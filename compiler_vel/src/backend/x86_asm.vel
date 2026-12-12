@@ -1,0 +1,854 @@
+//! Mini-assembler for validated AT&T x86-64 inline assembly templates.
+//!
+//! # When to use
+//! Use [`parseConstraints`] to inspect the register and memory constraints of an
+//! `SsaFunction.InlineAsm` node, and [`assemble`] to emit machine code bytes (and any
+//! symbolic call relocations) into a code buffer once each `$0..$N` operand has been assigned a
+//! physical GPR.
+//!
+//! # Details
+//! Supports the AT&T x86-64 instruction forms admitted by `NativeAssembly` across the standard
+//! library and compiler test suites: empty compiler barriers, `syscall`, `cpuid`, `rdtsc`,
+//! `xgetbv`, `ud2`, `nop`, `pause`, `mfence`/`lfence`/`sfence`, `ret`/`retq`, `movq`/`movl`,
+//! `addq`/`addl`/`subq`/`subl`/`andq`/`andl`/`orq`/`orl`/`xorq`/`xorl`,
+//! `shlq`/`shll`/`shrq`/`shrl`/`sarq`/`sarl`, `leaq`, `negq`/`notq`, `prefetch*`, `call <sym>`,
+//! and `jmp <sym>`. Statements may be separated by `\n` or `;`. Operand placeholders `$0..$9`
+//! resolve to either a register or memory indirect `[reg]` when the constraint is `m`; `$$imm`
+//! parses decimal or `0x` hexadecimal signed immediates.
+import backend.x86_encode { Alu, Mem as X86Mem, Shift }
+import backend.x86_encode as enc
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSliceEq,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+/// What kind of constraint one operand slot carries.
+pub enum ConstraintKind : u8 {
+  /// Allocator-chosen GPR (`=r`, `=&r`, or `r`).
+  AnyReg,
+  /// Fixed physical GPR (`={rax}`, `{rdi}`, ...).
+  FixedReg,
+  /// Memory address held in a GPR (`m`); `$k` in the template addresses `[reg]`.
+  Memory,
+  /// Tied to operand 0 (`0`).
+  TiedOutput,
+};
+
+/// One parsed operand constraint in `InlineAsm.constraints`.
+pub struct Constraint {
+  pub kind: ConstraintKind,
+  /// Physical GPR `0..15` when `kind == ConstraintKind.FixedReg`, else `255`.
+  pub reg: u8,
+  /// True for `=&r` / `=&{reg}` early-clobber outputs.
+  pub earlyClobber: bool,
+  /// True when this slot is the output operand (index 0 when `hasOutput`).
+  pub isOutput: bool,
+};
+
+/// One assigned operand for [`assemble`]: a physical GPR, or memory `[reg]`.
+pub struct OperandBinding {
+  pub reg: u8,
+  pub isMemory: bool,
+};
+
+/// One symbolic `call`/`jmp` relocation emitted by an inline assembly template.
+pub owned struct AsmCallReloc {
+  /// Byte offset of the 4-byte `rel32` field inside `code`.
+  pub offset: usize,
+  /// Target symbol name.
+  pub symbol: ByteBuf,
+};
+
+/// Error returned when an inline assembly template uses an instruction or operand form this
+/// assembler does not support yet.
+pub owned struct UnsupportedAsm {
+  pub detail: ByteBuf,
+};
+
+/// Unified error returned by [`assemble`].
+pub enum AsmError {
+  Unsupported(UnsupportedAsm),
+  Alloc(AllocError),
+};
+
+// One parsed AT&T operand.
+enum ParsedOperand {
+  Reg { reg: u8 },
+  Imm { value: i64 },
+  MemOp { mem: X86Mem },
+  Symbol { start: usize, length: usize },
+};
+
+fn isSpace(ch: u8) -> bool {
+  return ch == 32 || ch == 9 || ch == 13;
+}
+
+fn trim(text: &[u8]) -> &[u8] {
+  start: usize = 0;
+  end := text.len;
+  while (start < end && isSpace(text[start])) {
+    start = start + 1;
+  }
+  while (end > start && isSpace(text[end - 1])) {
+    end = end - 1;
+  }
+  return text[start..end];
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false;
+  }
+  at: usize = 0;
+  while (at < left.len) {
+    if (left[at] != right[at]) {
+      return false;
+    }
+    at = at + 1;
+  }
+  return true;
+}
+
+fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, AsmError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(AsmError.Alloc(e)),
+  };
+}
+
+fn mapAllocUsize(res: Result<usize, AllocError>) -> Result<usize, AsmError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(AsmError.Alloc(e)),
+  };
+}
+
+fn failAsm(a: AllocRef, prefix: &[u8], text: &[u8]) -> AsmError {
+  match ByteBuf.fromSlice(a, prefix) {
+    .Ok(detail) => {
+      match detail.pushBytes(text) {
+        .Ok(_) => {
+          bad: UnsupportedAsm = { .detail = detail };
+          return AsmError.Unsupported(bad);
+        },
+        .Err(e) => {
+          return AsmError.Alloc(e);
+        },
+      }
+    },
+    .Err(e) => {
+      return AsmError.Alloc(e);
+    },
+  }
+}
+
+/// Parses an x86-64 register name (`rax`, `eax`, `r8`, `r9d`, ...) without a leading `%` into
+/// its GPR index `0..15`, or `.None` if unrecognized.
+pub fn parseRegisterName(name: &[u8]) -> Option<u8> {
+  if (same(name, "rax") || same(name, "eax") || same(name, "ax") || same(name, "al")) { return .Some(0); }
+  if (same(name, "rcx") || same(name, "ecx") || same(name, "cx") || same(name, "cl")) { return .Some(1); }
+  if (same(name, "rdx") || same(name, "edx") || same(name, "dx") || same(name, "dl")) { return .Some(2); }
+  if (same(name, "rbx") || same(name, "ebx") || same(name, "bx") || same(name, "bl")) { return .Some(3); }
+  if (same(name, "rsp") || same(name, "esp") || same(name, "sp") || same(name, "spl")) { return .Some(4); }
+  if (same(name, "rbp") || same(name, "ebp") || same(name, "bp") || same(name, "bpl")) { return .Some(5); }
+  if (same(name, "rsi") || same(name, "esi") || same(name, "si") || same(name, "sil")) { return .Some(6); }
+  if (same(name, "rdi") || same(name, "edi") || same(name, "di") || same(name, "dil")) { return .Some(7); }
+  if (same(name, "r8") || same(name, "r8d") || same(name, "r8w") || same(name, "r8b")) { return .Some(8); }
+  if (same(name, "r9") || same(name, "r9d") || same(name, "r9w") || same(name, "r9b")) { return .Some(9); }
+  if (same(name, "r10") || same(name, "r10d") || same(name, "r10w") || same(name, "r10b")) { return .Some(10); }
+  if (same(name, "r11") || same(name, "r11d") || same(name, "r11w") || same(name, "r11b")) { return .Some(11); }
+  if (same(name, "r12") || same(name, "r12d") || same(name, "r12w") || same(name, "r12b")) { return .Some(12); }
+  if (same(name, "r13") || same(name, "r13d") || same(name, "r13w") || same(name, "r13b")) { return .Some(13); }
+  if (same(name, "r14") || same(name, "r14d") || same(name, "r14w") || same(name, "r14b")) { return .Some(14); }
+  if (same(name, "r15") || same(name, "r15d") || same(name, "r15w") || same(name, "r15b")) { return .Some(15); }
+  return .None;
+}
+
+/// Parses comma-separated operand constraints (`=r`, `=&r`, `={rax}`, `0`, `r`, `m`, `{rdi}`, ...).
+pub fn parseConstraints(a: AllocRef, constraints: &[u8], hasOutput: bool) -> Result<Vec<Constraint>, AllocError> {
+  result := Vec<Constraint>.new(a);
+  if (constraints.len == 0) {
+    return .Ok(result);
+  }
+  start: usize = 0;
+  index: usize = 0;
+  while (start <= constraints.len) {
+    end := start;
+    while (end < constraints.len && constraints[end] != 44) {
+      end = end + 1;
+    }
+    const part := constraints[start..end];
+    const isOut := hasOutput && index == 0;
+    early := false;
+    bodyStart: usize = 0;
+    if (isOut) {
+      if (bodyStart < part.len && part[bodyStart] == 61) {
+        bodyStart = bodyStart + 1;
+      }
+      if (bodyStart < part.len && part[bodyStart] == 38) {
+        early = true;
+        bodyStart = bodyStart + 1;
+      }
+    }
+    const body := part[bodyStart..part.len];
+    if (same(body, "r")) {
+      try result.push((Constraint){
+        .kind = ConstraintKind.AnyReg,
+        .reg = 255,
+        .earlyClobber = early,
+        .isOutput = isOut,
+      });
+    } else if (same(body, "m")) {
+      try result.push((Constraint){
+        .kind = ConstraintKind.Memory,
+        .reg = 255,
+        .earlyClobber = early,
+        .isOutput = isOut,
+      });
+    } else if (same(body, "0")) {
+      try result.push((Constraint){
+        .kind = ConstraintKind.TiedOutput,
+        .reg = 255,
+        .earlyClobber = false,
+        .isOutput = false,
+      });
+    } else if (body.len >= 2 && body[0] == 123 && body[body.len - 1] == 125) {
+      const regName := body[1..(body.len - 1)];
+      const reg: u8 = match parseRegisterName(regName) {
+        .Some(v) => v,
+        .None => 255,
+      };
+      try result.push((Constraint){
+        .kind = ConstraintKind.FixedReg,
+        .reg = reg,
+        .earlyClobber = early,
+        .isOutput = isOut,
+      });
+    } else {
+      try result.push((Constraint){
+        .kind = ConstraintKind.AnyReg,
+        .reg = 255,
+        .earlyClobber = early,
+        .isOutput = isOut,
+      });
+    }
+    if (end == constraints.len) {
+      break;
+    }
+    start = end + 1;
+    index = index + 1;
+  }
+  return .Ok(result);
+}
+
+/// Parses comma-separated clobbers (`rcx,r11,flags`) into a 16-bit GPR bitmask (bit `r` = GPR `r`).
+pub fn parseClobberMask(clobbers: &[u8]) -> u64 {
+  if (clobbers.len == 0) {
+    return 0;
+  }
+  mask: u64 = 0;
+  start: usize = 0;
+  while (start <= clobbers.len) {
+    end := start;
+    while (end < clobbers.len && clobbers[end] != 44) {
+      end = end + 1;
+    }
+    const part := clobbers[start..end];
+    if let .Some(reg) = parseRegisterName(part) {
+      mask = mask | (1ULL << (u32)reg);
+    }
+    if (end == clobbers.len) {
+      break;
+    }
+    start = end + 1;
+  }
+  return mask;
+}
+
+fn parseSignedInt(a: AllocRef, text: &[u8]) -> Result<i64, AsmError> {
+  if (text.len == 0) {
+    return .Err(failAsm(a, "empty immediate", text));
+  }
+  neg := false;
+  pos: usize = 0;
+  if (text[pos] == 45) {
+    neg = true;
+    pos = pos + 1;
+  } else if (text[pos] == 43) {
+    pos = pos + 1;
+  }
+  base: u64 = 10;
+  if (pos + 2 <= text.len && text[pos] == 48 && (text[pos + 1] == 120 || text[pos + 1] == 88)) {
+    base = 16;
+    pos = pos + 2;
+  }
+  if (pos >= text.len) {
+    return .Err(failAsm(a, "malformed immediate: ", text));
+  }
+  acc: u64 = 0;
+  while (pos < text.len) {
+    const ch := text[pos];
+    digit: u64 = 255;
+    if (ch >= 48 && ch <= 57) {
+      digit = (u64)(ch - 48);
+    } else if (base == 16 && ch >= 97 && ch <= 102) {
+      digit = (u64)(ch - 97) + 10;
+    } else if (base == 16 && ch >= 65 && ch <= 70) {
+      digit = (u64)(ch - 65) + 10;
+    }
+    if (digit >= base) {
+      return .Err(failAsm(a, "invalid digit in immediate: ", text));
+    }
+    acc = acc * base + digit;
+    pos = pos + 1;
+  }
+  if (neg) {
+    return .Ok((i64)(0ULL - acc));
+  }
+  return .Ok((i64)acc);
+}
+
+fn parsePlaceholder(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<usize, AsmError> {
+  if (text.len < 2 || text[0] != 36) {
+    return .Err(failAsm(a, "bad placeholder: ", text));
+  }
+  const digit := text[1];
+  if (text.len != 2 || digit < 48 || digit > 57) {
+    return .Err(failAsm(a, "bad placeholder index: ", text));
+  }
+  const idx := (usize)(digit - 48);
+  if (idx >= bindings.len) {
+    return .Err(failAsm(a, "placeholder out of range: ", text));
+  }
+  return .Ok(idx);
+}
+
+fn parseRegToken(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<u8, AsmError> {
+  if (text.len >= 2 && text[0] == 36) {
+    const idx := try parsePlaceholder(a, text, bindings);
+    return .Ok(bindings[idx].reg);
+  }
+  if (text.len >= 2 && text[0] == 37) {
+    start: usize = 1;
+    if (start < text.len && text[start] == 37) {
+      start = start + 1;
+    }
+    if let .Some(reg) = parseRegisterName(text[start..text.len]) {
+      return .Ok(reg);
+    }
+  }
+  return .Err(failAsm(a, "expected register in memory operand: ", text));
+}
+
+fn parseOperand(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<ParsedOperand, AsmError> {
+  if (text.len == 0) {
+    return .Err(failAsm(a, "empty inline asm operand", text));
+  }
+  // `$$imm`: AT&T immediate literal escaped with `$$` in inline asm templates.
+  if (text.len >= 2 && text[0] == 36 && text[1] == 36) {
+    const immText := text[2..text.len];
+    const v := try parseSignedInt(a, immText);
+    return .Ok(ParsedOperand.Imm { .value = v });
+  }
+  // `$N`: operand placeholder referencing `bindings[N]`.
+  if (text[0] == 36) {
+    const idx := try parsePlaceholder(a, text, bindings);
+    const bound := bindings[idx];
+    if (bound.isMemory) {
+      return .Ok(ParsedOperand.MemOp { .mem = X86Mem.baseDisp(bound.reg, 0) });
+    }
+    return .Ok(ParsedOperand.Reg { .reg = bound.reg });
+  }
+  // `%reg` / `%%reg` physical register, or `%fs:` / `%gs:` segment-override memory operand.
+  segment: u8 = 0;
+  memText := text;
+  if (text[0] == 37) {
+    start: usize = 1;
+    if (start < text.len && text[start] == 37) {
+      start = start + 1;
+    }
+    const NO_POS: usize = ~(usize)0;
+    colon := NO_POS;
+    scan := start;
+    while (scan < text.len) {
+      if (text[scan] == 58) {
+        colon = scan;
+        break;
+      }
+      scan = scan + 1;
+    }
+    if (colon == NO_POS) {
+      const name := text[start..text.len];
+      return match parseRegisterName(name) {
+        .Some(reg) => .Ok(ParsedOperand.Reg { .reg = reg }),
+        .None => .Err(failAsm(a, "unknown register in inline asm: ", text)),
+      };
+    }
+    const segName := text[start..colon];
+    if (same(segName, "fs")) {
+      segment = 0x64;
+    } else if (same(segName, "gs")) {
+      segment = 0x65;
+    } else {
+      return .Err(failAsm(a, "unknown segment register in inline asm: ", text));
+    }
+    memText = trim(text[(colon + 1)..text.len]);
+    if (memText.len == 0) {
+      return .Err(failAsm(a, "missing offset after segment override in inline asm: ", text));
+    }
+  }
+  // Memory form `[seg:][disp](base[,index[,scale]])`, or `seg:disp` when `segment != 0`.
+  const NO_POS: usize = ~(usize)0;
+  lparen := NO_POS;
+  at: usize = 0;
+  while (at < memText.len) {
+    if (memText[at] == 40) {
+      lparen = at;
+      break;
+    }
+    at = at + 1;
+  }
+  if (lparen != NO_POS && memText[memText.len - 1] == 41) {
+    disp: i32 = 0;
+    if (lparen > 0) {
+      disp = (i32)(try parseSignedInt(a, memText[0..lparen]));
+    }
+    const inside := trim(memText[(lparen + 1)..(memText.len - 1)]);
+    c1 := NO_POS;
+    at = 0;
+    while (at < inside.len) {
+      if (inside[at] == 44) {
+        c1 = at;
+        break;
+      }
+      at = at + 1;
+    }
+    if (c1 == NO_POS) {
+      const baseReg := try parseRegToken(a, inside, bindings);
+      return .Ok(ParsedOperand.MemOp { .mem = X86Mem.baseDisp(baseReg, disp).withSegment(segment) });
+    }
+    const baseText := trim(inside[0..c1]);
+    const afterBase := trim(inside[(c1 + 1)..inside.len]);
+    c2 := NO_POS;
+    at = 0;
+    while (at < afterBase.len) {
+      if (afterBase[at] == 44) {
+        c2 = at;
+        break;
+      }
+      at = at + 1;
+    }
+    scale: u8 = 1;
+    idxText := afterBase;
+    if (c2 != NO_POS) {
+      idxText = trim(afterBase[0..c2]);
+      const scaleText := trim(afterBase[(c2 + 1)..afterBase.len]);
+      scale = (u8)((u64)(try parseSignedInt(a, scaleText)) & 255ULL);
+    }
+    const baseReg := try parseRegToken(a, baseText, bindings);
+    const idxReg := try parseRegToken(a, idxText, bindings);
+    return .Ok(ParsedOperand.MemOp {
+      .mem = X86Mem.baseIndex(baseReg, idxReg, scale, disp).withSegment(segment),
+    });
+  }
+  if (segment != 0) {
+    const disp := (i32)(try parseSignedInt(a, memText));
+    return .Ok(ParsedOperand.MemOp { .mem = X86Mem.segDisp(segment, disp) });
+  }
+  // Plain symbol name (for `call sym` / `jmp sym`).
+  return .Ok(ParsedOperand.Symbol { .start = 0, .length = text.len });
+}
+
+fn emitMov(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  wide: bool,
+  src: ParsedOperand,
+  dst: ParsedOperand,
+  line: &[u8],
+) -> Result<bool, AsmError> {
+  return match dst {
+    ParsedOperand.Reg { reg: d } => match src {
+      ParsedOperand.Reg { reg: s } => {
+        if (wide) {
+          return mapAllocBool(enc.movRr64(out, d, s));
+        }
+        return mapAllocBool(enc.movRr32(out, d, s));
+      },
+      ParsedOperand.Imm { value } => {
+        if (wide) {
+          return mapAllocBool(enc.movImm64(out, d, (u64)value));
+        }
+        return mapAllocBool(enc.movImm32(out, d, (u64)value));
+      },
+      ParsedOperand.MemOp { mem } => {
+        if (wide) {
+          _ := try mapAllocUsize(enc.movRm64(out, d, mem));
+        } else {
+          _ := try mapAllocUsize(enc.movRm32(out, d, mem));
+        }
+        return .Ok(true);
+      },
+      _ => .Err(failAsm(a, "unsupported mov source: ", line)),
+    },
+    ParsedOperand.MemOp { mem } => match src {
+      ParsedOperand.Reg { reg: s } => {
+        if (wide) {
+          _ := try mapAllocUsize(enc.movMr64(out, mem, s));
+        } else {
+          _ := try mapAllocUsize(enc.movMr32(out, mem, s));
+        }
+        return .Ok(true);
+      },
+      _ => .Err(failAsm(a, "unsupported mov store source: ", line)),
+    },
+    _ => .Err(failAsm(a, "unsupported mov destination: ", line)),
+  };
+}
+
+fn emitAlu(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  wide: bool,
+  op: Alu,
+  src: ParsedOperand,
+  dst: ParsedOperand,
+  line: &[u8],
+) -> Result<bool, AsmError> {
+  return match dst {
+    ParsedOperand.Reg { reg: d } => match src {
+      ParsedOperand.Reg { reg: s } => {
+        if (wide) {
+          return mapAllocBool(enc.aluRr64(out, op, d, s));
+        }
+        return mapAllocBool(enc.aluRr32(out, op, d, s));
+      },
+      ParsedOperand.Imm { value } => {
+        if (wide) {
+          return mapAllocBool(enc.aluRi64(out, op, d, (i32)value));
+        }
+        return mapAllocBool(enc.aluRi32(out, op, d, (i32)value));
+      },
+      ParsedOperand.MemOp { mem } => {
+        if (wide) {
+          _ := try mapAllocUsize(enc.aluRm64(out, op, d, mem));
+          return .Ok(true);
+        }
+        return .Err(failAsm(a, "unsupported 32-bit memory ALU operand: ", line));
+      },
+      _ => .Err(failAsm(a, "unsupported ALU source: ", line)),
+    },
+    _ => .Err(failAsm(a, "unsupported ALU destination: ", line)),
+  };
+}
+
+fn emitShift(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  wide: bool,
+  op: Shift,
+  src: ParsedOperand,
+  dst: ParsedOperand,
+  line: &[u8],
+) -> Result<bool, AsmError> {
+  return match dst {
+    ParsedOperand.Reg { reg: d } => match src {
+      ParsedOperand.Imm { value } => {
+        const count := (u8)((u64)value & 63ULL);
+        if (wide) {
+          return mapAllocBool(enc.shiftImm64(out, op, d, count));
+        }
+        return mapAllocBool(enc.shiftImm32(out, op, d, count));
+      },
+      ParsedOperand.Reg { reg: s } => {
+        if (s != enc.rcx()) {
+          return .Err(failAsm(a, "shift register count must be %cl: ", line));
+        }
+        if (wide) {
+          return mapAllocBool(enc.shiftCl64(out, op, d));
+        }
+        return mapAllocBool(enc.shiftCl32(out, op, d));
+      },
+      _ => .Err(failAsm(a, "unsupported shift count: ", line)),
+    },
+    _ => .Err(failAsm(a, "unsupported shift destination: ", line)),
+  };
+}
+
+fn assembleLine(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  relocs: &mut Vec<AsmCallReloc>,
+  line: &[u8],
+  bindings: &[OperandBinding],
+) -> Result<bool, AsmError> {
+  // Split mnemonic and operand text.
+  sp: usize = 0;
+  while (sp < line.len && !isSpace(line[sp])) {
+    sp = sp + 1;
+  }
+  const mnemonic := line[0..sp];
+  const rest := trim(line[sp..line.len]);
+
+  // Zero-operand instructions.
+  if (rest.len == 0) {
+    if (same(mnemonic, "syscall")) { return mapAllocBool(enc.syscall(out)); }
+    if (same(mnemonic, "cpuid")) { return mapAllocBool(enc.cpuid(out)); }
+    if (same(mnemonic, "rdtsc")) { return mapAllocBool(enc.rdtsc(out)); }
+    if (same(mnemonic, "xgetbv")) { return mapAllocBool(enc.xgetbv(out)); }
+    if (same(mnemonic, "ud2")) { return mapAllocBool(enc.ud2(out)); }
+    if (same(mnemonic, "nop")) { return mapAllocBool(enc.nop(out)); }
+    if (same(mnemonic, "pause")) { return mapAllocBool(enc.pause(out)); }
+    if (same(mnemonic, "mfence")) { return mapAllocBool(enc.mfence(out)); }
+    if (same(mnemonic, "lfence")) { return mapAllocBool(enc.lfence(out)); }
+    if (same(mnemonic, "sfence")) { return mapAllocBool(enc.sfence(out)); }
+    if (same(mnemonic, "ret") || same(mnemonic, "retq")) { return mapAllocBool(enc.ret(out)); }
+    return .Err(failAsm(a, "unsupported zero-operand inline asm instruction: ", line));
+  }
+
+  // Split operands at top-level commas (outside parentheses).
+  const NO_POS: usize = ~(usize)0;
+  commaPos := NO_POS;
+  depth: usize = 0;
+  at: usize = 0;
+  while (at < rest.len) {
+    const ch := rest[at];
+    if (ch == 40) {
+      depth = depth + 1;
+    } else if (ch == 41 && depth > 0) {
+      depth = depth - 1;
+    } else if (ch == 44 && depth == 0) {
+      commaPos = at;
+      break;
+    }
+    at = at + 1;
+  }
+
+  // One-operand instructions (`call sym`, `jmp sym`, `negq`, `notq`, `prefetch*`).
+  if (commaPos == NO_POS) {
+    const op0 := try parseOperand(a, rest, bindings);
+    if (same(mnemonic, "call") || same(mnemonic, "callq")) {
+      return match op0 {
+        ParsedOperand.Symbol { start, length } => {
+          const relOffset := try mapAllocUsize(enc.callRel32(out));
+          sym := match ByteBuf.fromSlice(a, rest[start..(start + length)]) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(AsmError.Alloc(e)); },
+          };
+          rec: AsmCallReloc = { .offset = relOffset, .symbol = sym };
+          return mapAllocBool(relocs.push(rec));
+        },
+        ParsedOperand.Reg { reg } => mapAllocBool(enc.callReg(out, reg)),
+        _ => .Err(failAsm(a, "unsupported call operand: ", line)),
+      };
+    }
+    if (same(mnemonic, "jmp") || same(mnemonic, "jmpq")) {
+      return match op0 {
+        ParsedOperand.Symbol { start, length } => {
+          const relOffset := try mapAllocUsize(enc.jmpRel32(out));
+          sym := match ByteBuf.fromSlice(a, rest[start..(start + length)]) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(AsmError.Alloc(e)); },
+          };
+          rec: AsmCallReloc = { .offset = relOffset, .symbol = sym };
+          return mapAllocBool(relocs.push(rec));
+        },
+        ParsedOperand.Reg { reg } => mapAllocBool(enc.jmpReg(out, reg)),
+        _ => .Err(failAsm(a, "unsupported jmp operand: ", line)),
+      };
+    }
+    if (same(mnemonic, "negq")) {
+      if let ParsedOperand.Reg { reg } = op0 {
+        return mapAllocBool(enc.neg64(out, reg));
+      }
+    }
+    if (same(mnemonic, "notq")) {
+      if let ParsedOperand.Reg { reg } = op0 {
+        return mapAllocBool(enc.not64(out, reg));
+      }
+    }
+    if (same(mnemonic, "prefetchnta")) {
+      if let ParsedOperand.MemOp { mem } = op0 {
+        _ := try mapAllocUsize(enc.prefetch(out, 0, mem));
+        return .Ok(true);
+      }
+    }
+    if (same(mnemonic, "prefetcht0")) {
+      if let ParsedOperand.MemOp { mem } = op0 {
+        _ := try mapAllocUsize(enc.prefetch(out, 1, mem));
+        return .Ok(true);
+      }
+    }
+    if (same(mnemonic, "prefetcht1")) {
+      if let ParsedOperand.MemOp { mem } = op0 {
+        _ := try mapAllocUsize(enc.prefetch(out, 2, mem));
+        return .Ok(true);
+      }
+    }
+    if (same(mnemonic, "prefetcht2")) {
+      if let ParsedOperand.MemOp { mem } = op0 {
+        _ := try mapAllocUsize(enc.prefetch(out, 3, mem));
+        return .Ok(true);
+      }
+    }
+    if (same(mnemonic, "prefetchw")) {
+      if let ParsedOperand.MemOp { mem } = op0 {
+        _ := try mapAllocUsize(enc.prefetchw(out, mem));
+        return .Ok(true);
+      }
+    }
+    return .Err(failAsm(a, "unsupported unary inline asm instruction: ", line));
+  }
+
+  // Two-operand AT&T instructions: `mnemonic src, dst`.
+  const srcText := trim(rest[0..commaPos]);
+  const dstText := trim(rest[(commaPos + 1)..rest.len]);
+  const src := try parseOperand(a, srcText, bindings);
+  const dst := try parseOperand(a, dstText, bindings);
+
+  if (same(mnemonic, "movq")) { return emitMov(a, out, true, src, dst, line); }
+  if (same(mnemonic, "movl")) { return emitMov(a, out, false, src, dst, line); }
+  if (same(mnemonic, "leaq")) {
+    return match src {
+      ParsedOperand.MemOp { mem } => match dst {
+        ParsedOperand.Reg { reg } => {
+          _ := try mapAllocUsize(enc.lea64(out, reg, mem));
+          return .Ok(true);
+        },
+        _ => .Err(failAsm(a, "leaq requires register destination: ", line)),
+      },
+      _ => .Err(failAsm(a, "leaq requires memory source: ", line)),
+    };
+  }
+  if (same(mnemonic, "addq")) { return emitAlu(a, out, true, Alu.Add, src, dst, line); }
+  if (same(mnemonic, "addl")) { return emitAlu(a, out, false, Alu.Add, src, dst, line); }
+  if (same(mnemonic, "subq")) { return emitAlu(a, out, true, Alu.Sub, src, dst, line); }
+  if (same(mnemonic, "subl")) { return emitAlu(a, out, false, Alu.Sub, src, dst, line); }
+  if (same(mnemonic, "andq")) { return emitAlu(a, out, true, Alu.And, src, dst, line); }
+  if (same(mnemonic, "andl")) { return emitAlu(a, out, false, Alu.And, src, dst, line); }
+  if (same(mnemonic, "orq")) { return emitAlu(a, out, true, Alu.Or, src, dst, line); }
+  if (same(mnemonic, "orl")) { return emitAlu(a, out, false, Alu.Or, src, dst, line); }
+  if (same(mnemonic, "xorq")) { return emitAlu(a, out, true, Alu.Xor, src, dst, line); }
+  if (same(mnemonic, "xorl")) { return emitAlu(a, out, false, Alu.Xor, src, dst, line); }
+  if (same(mnemonic, "shlq")) { return emitShift(a, out, true, Shift.Shl, src, dst, line); }
+  if (same(mnemonic, "shll")) { return emitShift(a, out, false, Shift.Shl, src, dst, line); }
+  if (same(mnemonic, "shrq")) { return emitShift(a, out, true, Shift.Shr, src, dst, line); }
+  if (same(mnemonic, "shrl")) { return emitShift(a, out, false, Shift.Shr, src, dst, line); }
+  if (same(mnemonic, "sarq")) { return emitShift(a, out, true, Shift.Sar, src, dst, line); }
+  if (same(mnemonic, "sarl")) { return emitShift(a, out, false, Shift.Sar, src, dst, line); }
+  return .Err(failAsm(a, "unsupported inline asm instruction: ", line));
+}
+
+/// Assembles an AT&T x86-64 inline assembly `template` using `bindings` for `$0..$N`, appending
+/// encoded machine bytes to `out` and any symbolic `call`/`jmp` relocations to `relocs`.
+pub fn assemble(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  relocs: &mut Vec<AsmCallReloc>,
+  template: &[u8],
+  bindings: &[OperandBinding],
+) -> Result<bool, AsmError> {
+  pos: usize = 0;
+  while (pos < template.len) {
+    // Split on `\n` (10) or `;` (59).
+    end := pos;
+    while (end < template.len && template[end] != 10 && template[end] != 59) {
+      end = end + 1;
+    }
+    const line := trim(template[pos..end]);
+    if (line.len > 0) {
+      try assembleLine(a, out, relocs, line, bindings);
+    }
+    if (end == template.len) {
+      break;
+    }
+    pos = end + 1;
+  }
+  return .Ok(true);
+}
+
+test "backend.x86_asm register, constraint, and clobber parsing" {
+  const a := testAlloc();
+  expectEqual(expectSome(parseRegisterName("rax")), (u8)0);
+  expectEqual(expectSome(parseRegisterName("dil")), (u8)7);
+  expectEqual(expectSome(parseRegisterName("r15b")), (u8)15);
+  expectNone(parseRegisterName("xmm0"));
+
+  cs := expectOk(parseConstraints(a, "=&{rax},r,m,0,{rdi}", true));
+  expectEqual(cs.len(), (usize)5);
+  const s := cs.asSlice();
+  expectEqual(s[0].kind, ConstraintKind.FixedReg);
+  expectEqual(s[0].reg, (u8)0);
+  expectTrue(s[0].earlyClobber);
+  expectTrue(s[0].isOutput);
+  expectEqual(s[1].kind, ConstraintKind.AnyReg);
+  expectFalse(s[1].isOutput);
+  expectEqual(s[2].kind, ConstraintKind.Memory);
+  expectEqual(s[3].kind, ConstraintKind.TiedOutput);
+  expectEqual(s[4].kind, ConstraintKind.FixedReg);
+  expectEqual(s[4].reg, (u8)7);
+
+  const mask := parseClobberMask("rcx,r11,flags,memory,r15");
+  expectEqual(mask, (1ULL << 1) | (1ULL << 11) | (1ULL << 15));
+}
+
+test "backend.x86_asm assemble instructions, placeholders, segments, and relocs" {
+  const a := testAlloc();
+  out := ByteBuf.new(a);
+  relocs := Vec<AsmCallReloc>.new(a);
+  bindings: [2]OperandBinding = {
+    (OperandBinding){ .reg = enc.rax(), .isMemory = false },
+    (OperandBinding){ .reg = enc.rdi(), .isMemory = true },
+  };
+  const tmpl: str = "movq %fs:0, $0; addq $$0x10, $0; movq $0, $1\nleaq 8(%rdi,%rcx,4), %r8; syscall; call my_helper";
+  _ := expectOk(assemble(a, &mut out, &mut relocs, tmpl, bindings[..]));
+
+  // Verify exact machine code bytes:
+  // movq %fs:0, %rax        -> 64 48 8B 04 25 00 00 00 00
+  // addq $0x10, %rax        -> 48 83 C0 10
+  // movq %rax, (%rdi)       -> 48 89 07
+  // leaq 8(%rdi,%rcx,4),%r8 -> 4C 8D 44 8F 08
+  // syscall                 -> 0F 05
+  // call my_helper          -> E8 00 00 00 00
+  expected: [28]u8 = {
+    0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0xC0, 0x10,
+    0x48, 0x89, 0x07,
+    0x4C, 0x8D, 0x44, 0x8F, 0x08,
+    0x0F, 0x05,
+    0xE8, 0x00, 0x00, 0x00, 0x00,
+  };
+  expectSliceEq<u8>(out.asBytes(), expected[..]);
+  expectEqual(relocs.len(), (usize)1);
+  expectEqual(relocs.asSlice()[0].offset, (usize)24);
+  expectTrue(relocs.asSlice()[0].symbol.eqStr("my_helper"));
+}
+
+test "backend.x86_asm unsupported instruction error has zero leaks" {
+  const a := testAlloc();
+  out := ByteBuf.new(a);
+  relocs := Vec<AsmCallReloc>.new(a);
+  bindings: [1]OperandBinding = {
+    (OperandBinding){ .reg = enc.rax(), .isMemory = false },
+  };
+  const err := expectErr(assemble(a, &mut out, &mut relocs, "bogusop %rax", bindings[..]));
+  match &err {
+    AsmError.Unsupported(bad) => {
+      expectTrue(bad.detail.len() > 0);
+    },
+    AsmError.Alloc(_) => {
+      expectTrue(false);
+    },
+  }
+}

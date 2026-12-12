@@ -1,0 +1,1159 @@
+//! The structural checks of one finished `SsaFunction`, which a defect in the lowering or a pass
+//! breaks.
+//!
+//! # When to use
+//! Use [`verify`] after lowering and after each pass when the build asked for verification
+//! (`SILK_VERIFY_MIR`); it stops the compiler with the function's listing on the first violation.
+//! Use [`check`] to learn which rule a function breaks without stopping.
+//!
+//! # Details
+//! A function is well formed when every block is reached from the entry block 0, nothing jumps to
+//! the entry, every block has exactly one exit whose edges and value fit its kind, every edge
+//! passes one argument of the right kind per parameter of its target, every value is defined
+//! exactly once and before each use along every path, every operand has the kind its operation
+//! takes, and every slot and symbol named is declared. A violation is a compiler bug, never a
+//! diagnostic about the program.
+import backend.ssa_function {
+  ArchOperation,
+  Binary,
+  BlockExit,
+  Cast,
+  Definition,
+  Edge,
+  Kind,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_text as ssa_text
+import compiler_bug
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing as testing
+
+const NO_INDEX: usize = ~(usize)0;
+
+/// A rule a function breaks.
+pub enum Rule {
+  /// A block has no exit.
+  OpenBlock,
+  /// An exit's edge count or value does not fit its kind, or a returned value is not of the
+  /// function's result kind.
+  ExitShape,
+  /// An edge leads outside the function or to the entry.
+  EdgeTarget,
+  /// An edge passes a different number of arguments than its target has parameters.
+  ArgumentCount,
+  /// An edge passes an argument of another kind than its parameter's.
+  ArgumentKind,
+  /// No path from the entry reaches a block.
+  Unreached,
+  /// A use names no value, a builder variable, a value of a removed instruction, or a value whose
+  /// definition does not list it.
+  UndefinedValue,
+  /// A value is used where its definition does not dominate the use.
+  UseBeforeDefinition,
+  /// An instruction is listed in no block, twice, in a block it does not name, or removed.
+  Placement,
+  /// An instruction has the wrong number of operands.
+  OperandCount,
+  /// An operand's kind is not one its operation takes.
+  OperandKind,
+  /// An instruction's result kind does not follow from its operation and operands.
+  ResultKind,
+  /// An instruction names a slot or a symbol the function does not declare.
+  Range,
+};
+
+/// One violation: the rule, and the block, instruction and value it concerns, each `~(usize)0` or
+/// `none()` when it concerns none.
+pub struct Violation {
+  pub rule: Rule,
+  pub block: usize,
+  pub instruction: usize,
+  pub value: u64,
+};
+
+fn ruleNumber(rule: Rule) -> u64 {
+  return match rule {
+    Rule.OpenBlock => 1,
+    Rule.ExitShape => 2,
+    Rule.EdgeTarget => 3,
+    Rule.ArgumentCount => 4,
+    Rule.ArgumentKind => 5,
+    Rule.Unreached => 6,
+    Rule.UndefinedValue => 7,
+    Rule.UseBeforeDefinition => 8,
+    Rule.Placement => 9,
+    Rule.OperandCount => 10,
+    Rule.OperandKind => 11,
+    Rule.ResultKind => 12,
+    Rule.Range => 13,
+  };
+}
+
+fn violation(rule: Rule, block: usize, instruction: usize, value: u64) -> Option<Violation> {
+  return .Some((Violation){
+    .rule = rule,
+    .block = block,
+    .instruction = instruction,
+    .value = value,
+  });
+}
+
+fn isSomeViolation(opt: Option<Violation>) -> bool {
+  return match opt {
+    .Some(_) => true,
+    .None => false,
+  };
+}
+
+// Whether arithmetic applies to `kind`: an integer or a float, scalar or vector.
+fn arithmetic(kind: Kind) -> bool {
+  return kind.isInteger() || kind.isFloat();
+}
+
+// Whether `operation` converts a value of `source` to one of `output`, element by element.
+fn castFits(operation: Cast, source: Kind, output: Kind) -> bool {
+  if (operation == Cast.Trunc) {
+    return source.isInteger() && output.isInteger() && output.bits < source.bits;
+  }
+  if (operation == Cast.ZExt || operation == Cast.SExt) {
+    return source.isInteger() && output.isInteger() && output.bits > source.bits;
+  }
+  if (operation == Cast.FPToSI || operation == Cast.FPToUI) {
+    return source.isFloat() && output.isInteger();
+  }
+  if (operation == Cast.SIToFP || operation == Cast.UIToFP) {
+    return source.isInteger() && output.isFloat();
+  }
+  if (operation == Cast.FPTrunc) {
+    return source.isFloat() && output.isFloat() && output.bits < source.bits;
+  }
+  if (operation == Cast.FPExt) {
+    return source.isFloat() && output.isFloat() && output.bits > source.bits;
+  }
+  if (operation == Cast.IntToPtr) {
+    return source.isInteger() && output.isAddress() && !source.isVector();
+  }
+  if (operation == Cast.PtrToInt) {
+    return source.isAddress() && output.isInteger() && !output.isVector();
+  }
+  // A bitcast keeps the store size.
+  return !source.isUnit() && !output.isUnit() && source.storeSize() == output.storeSize();
+}
+
+// Whether `operation` is permitted to define two SSA results.
+fn allowsTwoResults(operation: Operation) -> bool {
+  return match operation {
+    Operation.Call { .. } => true,
+    Operation.CallIndirect { .. } => true,
+    Operation.Overflow { .. } => true,
+    Operation.CompareExchange => true,
+    _ => false,
+  };
+}
+
+// The operand count of target architecture intrinsic `operation`.
+fn archArity(operation: ArchOperation) -> usize {
+  return match operation {
+    ArchOperation.X86AesInverseMixColumns => 1,
+    ArchOperation.Aarch64AesMixColumns => 1,
+    ArchOperation.Aarch64AesInverseMixColumns => 1,
+    ArchOperation.X86Sha256Rounds2 => 3,
+    ArchOperation.Aarch64UnsignedDotProduct => 3,
+    ArchOperation.Aarch64SignedDotProduct => 3,
+    ArchOperation.Aarch64Sha256Hash => 3,
+    ArchOperation.Aarch64Sha256Hash2 => 3,
+    ArchOperation.Aarch64Sha256ScheduleUpdate1 => 3,
+    _ => 2,
+  };
+}
+
+// Verifies `ParameterAbi.groupRemaining` countdown and `stackAlignment` placement for `function.arguments`.
+fn checkArgumentAbis(function: &SsaFunction) -> Option<Violation> {
+  const count := function.arguments.len();
+  expected: u8 = 0;
+  at: usize = 0;
+  while (at < count) {
+    const p := function.argumentAbi(at);
+    const argValue := function.arguments.asSlice()[at];
+    if (expected > 0) {
+      if (p.groupRemaining != expected || p.stackAlignment != 0 || p.sret || p.byvalSize != 0) {
+        return violation(Rule.Range, 0, NO_INDEX, argValue);
+      }
+      expected = expected - 1;
+    } else if (p.groupRemaining > 0) {
+      if (p.sret || p.byvalSize != 0) {
+        return violation(Rule.Range, 0, NO_INDEX, argValue);
+      }
+      expected = p.groupRemaining - 1;
+    } else if (p.stackAlignment != 0) {
+      return violation(Rule.Range, 0, NO_INDEX, argValue);
+    }
+    at = at + 1;
+  }
+  if (expected != 0) {
+    return violation(Rule.Range, 0, NO_INDEX, none());
+  }
+  return .None;
+}
+
+// Verifies `ParameterAbi.groupRemaining` countdown and `stackAlignment` placement for call ABIs.
+fn checkParameterAbiSlice(parameters: &[ParameterAbi], block: usize, instruction: usize) -> Option<Violation> {
+  expected: u8 = 0;
+  at: usize = 0;
+  while (at < parameters.len) {
+    const p := parameters[at];
+    if (expected > 0) {
+      if (p.groupRemaining != expected || p.stackAlignment != 0 || p.sret || p.byvalSize != 0) {
+        return violation(Rule.Range, block, instruction, none());
+      }
+      expected = expected - 1;
+    } else if (p.groupRemaining > 0) {
+      if (p.sret || p.byvalSize != 0) {
+        return violation(Rule.Range, block, instruction, none());
+      }
+      expected = p.groupRemaining - 1;
+    } else if (p.stackAlignment != 0) {
+      return violation(Rule.Range, block, instruction, none());
+    }
+    at = at + 1;
+  }
+  if (expected != 0) {
+    return violation(Rule.Range, block, instruction, none());
+  }
+  return .None;
+}
+
+// Verifies operand and result vector shapes and zero immediate for AArch64 and Wasm `ArchOperation` variants.
+fn checkAarch64ArchShapes(
+  operation: ArchOperation,
+  immediate: u8,
+  of: &[Kind],
+  kind: Kind,
+  block: usize,
+  instruction: usize,
+  result: u64,
+) -> Option<Violation> {
+  const v16i8 := Kind.vector(Kind.integer(8), 16);
+  const v8i16 := Kind.vector(Kind.integer(16), 8);
+  const v4i32 := Kind.vector(Kind.integer(32), 4);
+  const v2i64 := Kind.vector(Kind.integer(64), 2);
+  const bad := violation(Rule.OperandKind, block, instruction, none());
+  const wrongResult := violation(Rule.ResultKind, block, instruction, result);
+  const badRange := violation(Rule.Range, block, instruction, none());
+  if (operation == ArchOperation.Aarch64TableLookup
+    || operation == ArchOperation.Aarch64AesEncrypt
+    || operation == ArchOperation.Aarch64AesDecrypt
+    || operation == ArchOperation.WasmSwizzle) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v16i8) || !of[1].equals(v16i8)) {
+      return bad;
+    }
+    if (!kind.equals(v16i8)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64AesMixColumns
+    || operation == ArchOperation.Aarch64AesInverseMixColumns) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v16i8)) {
+      return bad;
+    }
+    if (!kind.equals(v16i8)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64UnsignedDotProduct
+    || operation == ArchOperation.Aarch64SignedDotProduct) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v4i32) || !of[1].equals(v16i8) || !of[2].equals(v16i8)) {
+      return bad;
+    }
+    if (!kind.equals(v4i32)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64PairwiseAdd) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    const validLane := of[0].equals(v16i8) || of[0].equals(v8i16) || of[0].equals(v4i32);
+    if (!validLane || !of[1].equals(of[0])) {
+      return bad;
+    }
+    if (!kind.equals(of[0])) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64PolynomialMultiply
+    || operation == ArchOperation.Aarch64PolynomialMultiplyHigh) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v2i64) || !of[1].equals(v2i64)) {
+      return bad;
+    }
+    if (!kind.equals(v2i64)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64Sha256Hash
+    || operation == ArchOperation.Aarch64Sha256Hash2
+    || operation == ArchOperation.Aarch64Sha256ScheduleUpdate1) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v4i32) || !of[1].equals(v4i32) || !of[2].equals(v4i32)) {
+      return bad;
+    }
+    if (!kind.equals(v4i32)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.Aarch64Sha256ScheduleUpdate0) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v4i32) || !of[1].equals(v4i32)) {
+      return bad;
+    }
+    if (!kind.equals(v4i32)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.WasmDot) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v8i16) || !of[1].equals(v8i16)) {
+      return bad;
+    }
+    if (!kind.equals(v4i32)) {
+      return wrongResult;
+    }
+  } else if (operation == ArchOperation.WasmNarrowUnsigned
+    || operation == ArchOperation.WasmNarrowSigned) {
+    if (immediate != 0) {
+      return badRange;
+    }
+    if (!of[0].equals(v8i16) || !of[1].equals(v8i16)) {
+      return bad;
+    }
+    if (!kind.equals(v16i8)) {
+      return wrongResult;
+    }
+  }
+  return .None;
+}
+
+// The edges of block `block`'s exit: their count, targets and argument counts.
+fn checkExit(function: &SsaFunction, block: usize) -> Option<Violation> {
+  const found := function.block(block);
+  const edges := found.edges.asSlice();
+  wanted: usize = 0;
+  if (found.exit == BlockExit.Open) {
+    return violation(Rule.OpenBlock, block, NO_INDEX, none());
+  }
+  if (found.exit == BlockExit.Jump) {
+    wanted = 1;
+  }
+  if (found.exit == BlockExit.Branch) {
+    wanted = 2;
+  }
+  if (found.exit == BlockExit.Switch) {
+    wanted = found.cases.len() + 1;
+  }
+  if (found.exit == BlockExit.IndirectBranch) {
+    if (edges.len == 0) {
+      return violation(Rule.ExitShape, block, NO_INDEX, none());
+    }
+  } else if (edges.len != wanted) {
+    return violation(Rule.ExitShape, block, NO_INDEX, none());
+  }
+  const needsValue := found.exit == BlockExit.Branch
+    || found.exit == BlockExit.Switch
+    || found.exit == BlockExit.IndirectBranch;
+  if (needsValue && found.value == none()) {
+    return violation(Rule.ExitShape, block, NO_INDEX, none());
+  }
+  if ((found.exit == BlockExit.Jump || found.exit == BlockExit.Trap || found.exit == BlockExit.Unreachable)
+    && found.value != none()) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.value);
+  }
+  if (found.exit != BlockExit.Return && found.secondValue != none()) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.secondValue);
+  }
+  if (found.exit != BlockExit.Return && found.thirdValue != none()) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.thirdValue);
+  }
+  if (found.exit != BlockExit.Return && found.fourthValue != none()) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.fourthValue);
+  }
+  edge: usize = 0;
+  while (edge < edges.len) {
+    const target := edges[edge].block;
+    if (target >= function.blockCount() || target == 0) {
+      return violation(Rule.EdgeTarget, block, NO_INDEX, none());
+    }
+    if (edges[edge].arguments.len() != function.block(target).parameters.len()) {
+      return violation(Rule.ArgumentCount, block, NO_INDEX, none());
+    }
+    edge = edge + 1;
+  }
+  return .None;
+}
+
+// The kind of block `block`'s exit value: a branch's flag, a switch's integer, or the returned
+// value of the function's result kind.
+fn checkExitValue(function: &SsaFunction, block: usize) -> Option<Violation> {
+  const found := function.block(block);
+  const kind := function.kindOf(found.value);
+  if (found.exit == BlockExit.Branch && !kind.equals(Kind.flag())) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.value);
+  }
+  if (found.exit == BlockExit.Switch && (!kind.isInteger() || kind.isVector())) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.value);
+  }
+  if (found.exit == BlockExit.IndirectBranch && (!kind.isAddress() || kind.isVector())) {
+    return violation(Rule.ExitShape, block, NO_INDEX, found.value);
+  }
+  if (found.exit == BlockExit.Return) {
+    if (!kind.equals(function.result)) {
+      return violation(Rule.ExitShape, block, NO_INDEX, found.value);
+    }
+    if (!function.kindOf(found.secondValue).equals(function.secondResultKind)) {
+      return violation(Rule.ExitShape, block, NO_INDEX, found.secondValue);
+    }
+    if (!function.kindOf(found.thirdValue).equals(function.thirdResultKind)) {
+      return violation(Rule.ExitShape, block, NO_INDEX, found.thirdValue);
+    }
+    if (!function.kindOf(found.fourthValue).equals(function.fourthResultKind)) {
+      return violation(Rule.ExitShape, block, NO_INDEX, found.fourthValue);
+    }
+  }
+  return .None;
+}
+
+// Whether the use of `value` at position `at` of block `block`, by `instruction` or the exit, sees
+// one definition that dominates it.
+fn useViolation(
+  function: &SsaFunction,
+  graph: &SsaGraph,
+  position: &[usize],
+  block: usize,
+  at: usize,
+  instruction: usize,
+  value: u64,
+) -> Option<Violation> {
+  if (value == none() || value >= (u64)function.valueCount()) {
+    return violation(Rule.UndefinedValue, block, instruction, value);
+  }
+  const defined := function.value(value);
+  if (defined.definition == Definition.Const) {
+    return .None;
+  }
+  if (defined.definition == Definition.Variable) {
+    return violation(Rule.UndefinedValue, block, instruction, value);
+  }
+  if (defined.definition == Definition.Argument) {
+    const arguments := function.arguments.asSlice();
+    if (defined.owner >= arguments.len || arguments[defined.owner] != value) {
+      return violation(Rule.UndefinedValue, block, instruction, value);
+    }
+    return .None;
+  }
+  if (defined.definition == Definition.Parameter) {
+    const parameters := function.block(defined.owner).parameters.asSlice();
+    if (defined.index >= parameters.len || parameters[defined.index] != value) {
+      return violation(Rule.UndefinedValue, block, instruction, value);
+    }
+    if (!graph.dominates(defined.owner, block)) {
+      return violation(Rule.UseBeforeDefinition, block, instruction, value);
+    }
+    return .None;
+  }
+  // An instruction result.
+  if (defined.owner >= function.instructionCount()) {
+    return violation(Rule.UndefinedValue, block, instruction, value);
+  }
+  const producer := function.instruction(defined.owner);
+  if (producer.removed || producer.result + (u64)defined.index != value || position[defined.owner] == NO_INDEX) {
+    return violation(Rule.UndefinedValue, block, instruction, value);
+  }
+  if (producer.block == block) {
+    if (position[defined.owner] >= at) {
+      return violation(Rule.UseBeforeDefinition, block, instruction, value);
+    }
+    return .None;
+  }
+  if (!graph.dominates(producer.block, block)) {
+    return violation(Rule.UseBeforeDefinition, block, instruction, value);
+  }
+  return .None;
+}
+
+// The operand and result kinds of `instruction`.
+fn checkInstruction(a: AllocRef, function: &SsaFunction, instruction: usize) -> Result<Option<Violation>, AllocError> {
+  const found := function.instruction(instruction);
+  const operands := function.operandsOf(instruction);
+  const block := found.block;
+  const kind := found.kind;
+  const address := function.addressKind();
+  const count := operands.len;
+  kinds := try Vec<Kind>.withCapacity(a, count);
+  at: usize = 0;
+  while (at < count) {
+    try kinds.push(function.kindOf(operands[at]));
+    at = at + 1;
+  }
+  const of := kinds.asSlice();
+  const bad := violation(Rule.OperandKind, block, instruction, none());
+  const wrongCount := violation(Rule.OperandCount, block, instruction, none());
+  const wrongResult := violation(Rule.ResultKind, block, instruction, found.result);
+  const results := found.resultCount();
+  if (found.result != none()) {
+    const first := function.value(found.result);
+    if (first.definition != Definition.InstResult || first.owner != instruction || first.index != 0 || !first.kind.equals(kind)) {
+      return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result));
+    }
+    if (results >= 2) {
+      if (found.result + 1 >= (u64)function.valueCount()) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 1));
+      }
+      const second := function.value(found.result + 1);
+      if (second.definition != Definition.InstResult || second.owner != instruction || second.index != 1 || !second.kind.equals(found.secondKind)) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 1));
+      }
+    }
+    if (results >= 3) {
+      if (found.result + 2 >= (u64)function.valueCount()) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 2));
+      }
+      const third := function.value(found.result + 2);
+      if (third.definition != Definition.InstResult || third.owner != instruction || third.index != 2 || !third.kind.equals(found.thirdKind)) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 2));
+      }
+    }
+    if (results >= 4) {
+      if (found.result + 3 >= (u64)function.valueCount()) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 3));
+      }
+      const fourth := function.value(found.result + 3);
+      if (fourth.definition != Definition.InstResult || fourth.owner != instruction || fourth.index != 3 || !fourth.kind.equals(found.fourthKind)) {
+        return .Ok(violation(Rule.UndefinedValue, block, instruction, found.result + 3));
+      }
+    }
+  }
+  if (results == 0 && found.result != none()) {
+    return .Ok(wrongResult);
+  }
+  if (results != 0 && found.result == none()) {
+    return .Ok(wrongResult);
+  }
+  if (found.operation.resultCount(kind) == 2 && results != 2) {
+    return .Ok(wrongResult);
+  }
+  if (!found.secondKind.isUnit() && !allowsTwoResults(found.operation)) {
+    return .Ok(wrongResult);
+  }
+  if (!found.thirdKind.isUnit() || !found.fourthKind.isUnit()) {
+    const allowsMany := match found.operation {
+      Operation.Call { .. } => true,
+      Operation.CallIndirect { .. } => true,
+      _ => false,
+    };
+    if (!allowsMany || found.secondKind.isUnit()) {
+      return .Ok(wrongResult);
+    }
+    if (!found.fourthKind.isUnit() && found.thirdKind.isUnit()) {
+      return .Ok(wrongResult);
+    }
+  }
+  match found.operation {
+    Operation.Binary { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!arithmetic(of[0]) || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Negate => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].isFloat()) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Compare { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].equals(of[1]) || of[0].isUnit()) { return .Ok(bad); }
+      if (!kind.equals(of[0].flags())) { return .Ok(wrongResult); }
+    },
+    Operation.Select => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[1].equals(of[2]) || !of[0].isInteger() || of[0].bits != 1) { return .Ok(bad); }
+      if (of[0].isVector() && of[0].elements != of[1].elements) { return .Ok(bad); }
+      if (!kind.equals(of[1])) { return .Ok(wrongResult); }
+    },
+    Operation.Cast { operation } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (of[0].count() != kind.count() && operation != Cast.Bitcast) { return .Ok(bad); }
+      if (!castFits(operation, of[0], kind)) { return .Ok(bad); }
+    },
+    Operation.Load { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.Store { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (of[0].isUnit() || !of[1].equals(address)) { return .Ok(bad); }
+    },
+    Operation.Offset { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.Index => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].isInteger() || of[1].isVector()) { return .Ok(bad); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.CopyBytes { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].equals(address)) { return .Ok(bad); }
+    },
+    Operation.Fill { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+    },
+    Operation.CopyCounted => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].equals(address) || !of[2].equals(Kind.integer(address.bits))) { return .Ok(bad); }
+    },
+    Operation.FillCounted => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].equals(Kind.integer(8)) || !of[2].equals(Kind.integer(address.bits))) { return .Ok(bad); }
+    },
+    Operation.SlotAddress { slot } => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (slot >= function.slotCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.SlotStart { slot } => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (slot >= function.slotCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+      if (!kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.SlotEnd { slot } => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (slot >= function.slotCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+      if (!kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.FrameAddress => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.BlockAddress { block: targetBlock } => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (targetBlock >= function.blockCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.DynamicSlot { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].isInteger() || of[0].isVector()) { return .Ok(bad); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.StackSave => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (!kind.equals(address)) { return .Ok(wrongResult); }
+    },
+    Operation.StackRestore => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (!kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.Call { symbol, fixed, abi, .. } => {
+      if (symbol >= function.symbolCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+      if (abi != NO_INDEX) {
+        if (abi >= function.callAbiCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+        const callAbiViolation := checkParameterAbiSlice(function.callParameterAbisOf(abi), block, instruction);
+        if (isSomeViolation(callAbiViolation)) { return .Ok(callAbiViolation); }
+      }
+      if (fixed != NO_INDEX && fixed > count) { return .Ok(wrongCount); }
+    },
+    Operation.CallIndirect { fixed, abi, .. } => {
+      if (count == 0) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (abi != NO_INDEX) {
+        if (abi >= function.callAbiCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+        const callAbiViolation := checkParameterAbiSlice(function.callParameterAbisOf(abi), block, instruction);
+        if (isSomeViolation(callAbiViolation)) { return .Ok(callAbiViolation); }
+      }
+      if (fixed != NO_INDEX && fixed > count - 1) { return .Ok(wrongCount); }
+    },
+    Operation.Overflow { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isInteger() || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(of[0]) || !function.kindOf(found.result + 1).equals(of[0].flags())) { return .Ok(wrongResult); }
+    },
+    Operation.Saturate { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isInteger() || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Rotate { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isInteger() || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Count { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].isInteger()) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Extreme { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!arithmetic(of[0]) || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.FusedMultiplyAdd => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].isFloat() || !of[0].equals(of[1]) || !of[0].equals(of[2])) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.SquareRoot => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].isFloat()) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Reduce { .. } => {
+      if (count != 1 && count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isVector()) { return .Ok(bad); }
+      if (count == 2 && !of[1].equals(of[0].element())) { return .Ok(bad); }
+      if (!kind.equals(of[0].element())) { return .Ok(wrongResult); }
+    },
+    Operation.Shuffle { start, count: entries } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isVector() || !of[0].equals(of[1])) { return .Ok(bad); }
+      if (!kind.equals(Kind.vector(of[0].element(), entries))) { return .Ok(wrongResult); }
+      const mask := function.immediatesAt(start, entries);
+      entry: usize = 0;
+      while (entry < mask.len) {
+        if (mask[entry] != ~(u64)0 && mask[entry] >= (u64)(of[0].elements * 2)) {
+          return .Ok(violation(Rule.Range, block, instruction, none()));
+        }
+        entry = entry + 1;
+      }
+    },
+    Operation.Extract => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].isVector() || !of[1].isInteger() || of[1].isVector()) { return .Ok(bad); }
+      if (!kind.equals(of[0].element())) { return .Ok(wrongResult); }
+    },
+    Operation.Insert => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].isVector() || !of[1].equals(of[0].element()) || !of[2].isInteger() || of[2].isVector()) { return .Ok(bad); }
+      if (!kind.equals(of[0])) { return .Ok(wrongResult); }
+    },
+    Operation.Splat { count: elements } => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (of[0].isVector() || of[0].isUnit()) { return .Ok(bad); }
+      if (!kind.equals(Kind.vector(of[0], elements))) { return .Ok(wrongResult); }
+    },
+    Operation.ArchIntrinsic { operation: arch, immediate } => {
+      if (count != archArity(arch)) { return .Ok(wrongCount); }
+      operand: usize = 0;
+      while (operand < count) {
+        if (!of[operand].isVector()) { return .Ok(bad); }
+        operand = operand + 1;
+      }
+      if (!kind.isVector()) { return .Ok(wrongResult); }
+      const shapeViolation := checkAarch64ArchShapes(arch, immediate, of, kind, block, instruction, found.result);
+      if (isSomeViolation(shapeViolation)) { return .Ok(shapeViolation); }
+    },
+    Operation.InlineAsm { index, .. } => {
+      if (index >= function.asmCount()) { return .Ok(violation(Rule.Range, block, instruction, none())); }
+    },
+    Operation.VaStart => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (!kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.VaEnd => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (!kind.isUnit()) { return .Ok(wrongResult); }
+    },
+    Operation.AtomicLoad => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(address)) { return .Ok(bad); }
+      if (!(kind.isInteger() || kind.isAddress()) || kind.isVector()) { return .Ok(wrongResult); }
+      if (!found.atomicOrdering.isValidForLoad()) { return .Ok(bad); }
+    },
+    Operation.AtomicStore => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!(of[0].isInteger() || of[0].isAddress()) || of[0].isVector() || !of[1].equals(address)) { return .Ok(bad); }
+      if (!found.atomicOrdering.isValidForStore()) { return .Ok(bad); }
+    },
+    Operation.AtomicModify { .. } => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !(of[1].isInteger() || of[1].isAddress()) || of[1].isVector()) { return .Ok(bad); }
+      if (!kind.equals(of[1])) { return .Ok(wrongResult); }
+    },
+    Operation.CompareExchange => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].equals(of[2]) || !(of[1].isInteger() || of[1].isAddress()) || of[1].isVector()) { return .Ok(bad); }
+      if (!kind.equals(of[1]) || !function.kindOf(found.result + 1).equals(Kind.flag())) { return .Ok(wrongResult); }
+      if (!found.atomicFailureOrdering.isValidFailureFor(found.atomicOrdering)) { return .Ok(bad); }
+    },
+    Operation.Fence => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (!found.atomicOrdering.isValidForFence()) { return .Ok(bad); }
+    },
+    Operation.WasmGlobalGet { .. } => {
+      if (count != 0) { return .Ok(wrongCount); }
+    },
+    Operation.WasmGlobalSet { .. } => {
+      if (count != 1) { return .Ok(wrongCount); }
+    },
+    Operation.WasmMemorySize => {
+      if (count != 0) { return .Ok(wrongCount); }
+      if (!kind.equals(Kind.integer(function.addressBits))) { return .Ok(wrongResult); }
+    },
+    Operation.WasmMemoryGrow => {
+      if (count != 1) { return .Ok(wrongCount); }
+      if (!of[0].equals(Kind.integer(function.addressBits))) { return .Ok(bad); }
+      if (!kind.equals(Kind.integer(function.addressBits))) { return .Ok(wrongResult); }
+    },
+    Operation.WasmWait => {
+      if (count != 3) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].isInteger() || !of[2].equals(Kind.integer(64))) { return .Ok(bad); }
+      if (!kind.equals(Kind.integer(32))) { return .Ok(wrongResult); }
+    },
+    Operation.WasmNotify => {
+      if (count != 2) { return .Ok(wrongCount); }
+      if (!of[0].equals(address) || !of[1].equals(Kind.integer(32))) { return .Ok(bad); }
+      if (!kind.equals(Kind.integer(32))) { return .Ok(wrongResult); }
+    },
+  };
+  return .Ok(.None);
+}
+
+/// The first rule `function` breaks, or `.None` when it is well formed.
+pub fn check(a: AllocRef, function: &SsaFunction) -> Result<Option<Violation>, AllocError> {
+  const blocks := function.blockCount();
+  if (blocks == 0) {
+    return .Ok(violation(Rule.Unreached, 0, NO_INDEX, none()));
+  }
+  const argAbiViolation := checkArgumentAbis(function);
+  if (isSomeViolation(argAbiViolation)) {
+    return .Ok(argAbiViolation);
+  }
+
+  // Exits and edges.
+  block: usize = 0;
+  while (block < blocks) {
+    const found := checkExit(function, block);
+    if (isSomeViolation(found)) {
+      return .Ok(found);
+    }
+    block = block + 1;
+  }
+  graph := try SsaGraph.of(a, function);
+  block = 0;
+  while (block < blocks) {
+    if (!graph.reaches(block)) {
+      return .Ok(violation(Rule.Unreached, block, NO_INDEX, none()));
+    }
+    block = block + 1;
+  }
+
+  // Each instruction lies in exactly one block, at one position.
+  const instructions := function.instructionCount();
+  position := try Vec<usize>.withCapacity(a, instructions);
+  i: usize = 0;
+  while (i < instructions) {
+    try position.push(NO_INDEX);
+    i = i + 1;
+  }
+  block = 0;
+  while (block < blocks) {
+    const listed := function.block(block).instructions.asSlice();
+    at: usize = 0;
+    while (at < listed.len) {
+      const instruction := listed[at];
+      if (instruction >= instructions) {
+        return .Ok(violation(Rule.Placement, block, instruction, none()));
+      }
+      const found := function.instruction(instruction);
+      if (found.removed || found.block != block || position.asSlice()[instruction] != NO_INDEX) {
+        return .Ok(violation(Rule.Placement, block, instruction, none()));
+      }
+      position.asMutSlice()[instruction] = at;
+      at = at + 1;
+    }
+    block = block + 1;
+  }
+
+  // Parameters name their block and position.
+  block = 0;
+  while (block < blocks) {
+    const parameters := function.block(block).parameters.asSlice();
+    at: usize = 0;
+    while (at < parameters.len) {
+      const value := parameters[at];
+      if (value >= (u64)function.valueCount()) {
+        return .Ok(violation(Rule.UndefinedValue, block, NO_INDEX, value));
+      }
+      const defined := function.value(value);
+      if (defined.definition != Definition.Parameter || defined.owner != block || defined.index != at || defined.kind.isUnit()) {
+        return .Ok(violation(Rule.UndefinedValue, block, NO_INDEX, value));
+      }
+      at = at + 1;
+    }
+    block = block + 1;
+  }
+
+  // Uses, operand kinds and results.
+  block = 0;
+  while (block < blocks) {
+    const listed := function.block(block).instructions.asSlice();
+    at: usize = 0;
+    while (at < listed.len) {
+      const instruction := listed[at];
+      const operands := function.operandsOf(instruction);
+      operand: usize = 0;
+      while (operand < operands.len) {
+        const found := useViolation(function, &graph, position.asSlice(), block, at, instruction, operands[operand]);
+        if (isSomeViolation(found)) {
+          return .Ok(found);
+        }
+        operand = operand + 1;
+      }
+      const typed := try checkInstruction(a, function, instruction);
+      if (isSomeViolation(typed)) {
+        return .Ok(typed);
+      }
+      at = at + 1;
+    }
+    const found := function.block(block);
+    const end := found.instructions.len();
+    if (found.value != none()) {
+      const used := useViolation(function, &graph, position.asSlice(), block, end, NO_INDEX, found.value);
+      if (isSomeViolation(used)) {
+        return .Ok(used);
+      }
+    }
+    if (found.secondValue != none()) {
+      const used := useViolation(function, &graph, position.asSlice(), block, end, NO_INDEX, found.secondValue);
+      if (isSomeViolation(used)) {
+        return .Ok(used);
+      }
+    }
+    if (found.thirdValue != none()) {
+      const used := useViolation(function, &graph, position.asSlice(), block, end, NO_INDEX, found.thirdValue);
+      if (isSomeViolation(used)) {
+        return .Ok(used);
+      }
+    }
+    if (found.fourthValue != none()) {
+      const used := useViolation(function, &graph, position.asSlice(), block, end, NO_INDEX, found.fourthValue);
+      if (isSomeViolation(used)) {
+        return .Ok(used);
+      }
+    }
+    const edges := found.edges.asSlice();
+    edge: usize = 0;
+    while (edge < edges.len) {
+      const arguments := edges[edge].arguments.asSlice();
+      argument: usize = 0;
+      while (argument < arguments.len) {
+        const used := useViolation(function, &graph, position.asSlice(), block, end, NO_INDEX, arguments[argument]);
+        if (isSomeViolation(used)) {
+          return .Ok(used);
+        }
+        argument = argument + 1;
+      }
+      edge = edge + 1;
+    }
+    // Argument kinds, now that every argument is defined.
+    edge = 0;
+    while (edge < edges.len) {
+      const parameters := function.block(edges[edge].block).parameters.asSlice();
+      const arguments := edges[edge].arguments.asSlice();
+      argument: usize = 0;
+      while (argument < arguments.len) {
+        if (!function.kindOf(arguments[argument]).equals(function.kindOf(parameters[argument]))) {
+          return .Ok(violation(Rule.ArgumentKind, block, NO_INDEX, arguments[argument]));
+        }
+        argument = argument + 1;
+      }
+      edge = edge + 1;
+    }
+    const returned := checkExitValue(function, block);
+    if (isSomeViolation(returned)) {
+      return .Ok(returned);
+    }
+    block = block + 1;
+  }
+  return .Ok(.None);
+}
+
+/// Stops the compiler when `function` breaks a rule: a compiler bug whose report names `stage`,
+/// the lowering or the pass that ran last, the rule, and the function's listing.
+pub fn verify(a: AllocRef, function: &SsaFunction, stage: &[u8]) -> Result<bool, AllocError> {
+  const found := try check(a, function);
+  v := match found {
+    .Some(val) => val,
+    .None => { return .Ok(true); },
+  };
+  reason := try ByteBuf.fromSlice(a, "SSA of ");
+  try reason.pushBytes(function.name());
+  try reason.pushBytes(" after ");
+  try reason.pushBytes(stage);
+  try reason.pushBytes(" breaks rule ");
+  try ssa_text.appendDecimal(&mut reason, ruleNumber(v.rule));
+  try reason.pushBytes(" at block ");
+  try ssa_text.appendDecimal(&mut reason, (u64)v.block);
+  try reason.pushBytes(", instruction ");
+  try ssa_text.appendDecimal(&mut reason, (u64)v.instruction);
+  try reason.pushBytes(", value ");
+  try ssa_text.appendValue(&mut reason, function, v.value);
+  if (v.instruction != NO_INDEX && v.instruction < function.instructionCount()) {
+    try reason.pushBytes(" (");
+    try ssa_text.appendInstruction(&mut reason, function, v.instruction);
+    try reason.pushBytes(")");
+  }
+  try reason.pushBytes(":\n");
+  try ssa_text.append(&mut reason, function);
+  compiler_bug.panicBytes(reason.asBytes());
+}
+
+test "backend.ssa_verification accepts well-formed SSA and catches structural violations" {
+  const a := testing.testAlloc();
+
+  // 1. Valid function with branch, block parameter, loop, call, and return passes check() and verify()
+  {
+    f := testing.expectOk(SsaFunction.make(a, "valid_fn", 64));
+    f.setResult(Kind.integer(64));
+    arg := testing.expectOk(f.argument(Kind.integer(64)));
+    b0 := testing.expectOk(f.newBlock());
+    b1 := testing.expectOk(f.newBlock());
+    b2 := testing.expectOk(f.newBlock());
+
+    f.startBlock(b0);
+    zero := testing.expectOk(f.integer(64, 0));
+    cond := testing.expectOk(f.compare(Predicate.Sgt, arg, zero));
+    a1: [1]u64 = { arg };
+    a2: [1]u64 = { zero };
+    _ := testing.expectOk(f.branchWith(cond, b1, a1[..], b2, a2[..]));
+
+    p1 := testing.expectOk(f.addParameter(b1, Kind.integer(64)));
+    f.startBlock(b1);
+    one := testing.expectOk(f.integer(64, 1));
+    inc := testing.expectOk(f.binary(Binary.Add, p1, one));
+    a3: [1]u64 = { inc };
+    _ := testing.expectOk(f.jumpWith(b2, a3[..]));
+
+    p2 := testing.expectOk(f.addParameter(b2, Kind.integer(64)));
+    f.startBlock(b2);
+    _ := testing.expectOk(f.ret(p2));
+    _ := testing.expectOk(f.finish());
+
+    testing.expectNone(testing.expectOk(check(a, &f)));
+    _ := testing.expectOk(verify(a, &f, "test"));
+  }
+
+  // 2. OpenBlock: unfinished block fails with Rule.OpenBlock
+  {
+    f := testing.expectOk(SsaFunction.make(a, "open_blk", 64));
+    b0 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.OpenBlock);
+  }
+
+  // 3. EdgeTarget: edge targeting entry block 0 fails with Rule.EdgeTarget
+  {
+    f := testing.expectOk(SsaFunction.make(a, "edge_to_entry", 64));
+    b0 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    _ := testing.expectOk(f.jump(b0));
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.EdgeTarget);
+  }
+
+  // 4. ArgumentCount & ArgumentKind violations
+  {
+    f := testing.expectOk(SsaFunction.make(a, "bad_arg_kind", 64));
+    f.setResult(Kind.integer(64));
+    b0 := testing.expectOk(f.newBlock());
+    b1 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    c32 := testing.expectOk(f.integer(32, 7));
+    a0: [1]u64 = { c32 };
+    _ := testing.expectOk(f.jumpWith(b1, a0[..]));
+    p64 := testing.expectOk(f.addParameter(b1, Kind.integer(64)));
+    f.startBlock(b1);
+    _ := testing.expectOk(f.ret(p64));
+    _ := testing.expectOk(f.finish());
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.ArgumentKind);
+  }
+
+  // 5. UseBeforeDefinition: sibling branch value used across non-dominating block
+  {
+    f := testing.expectOk(SsaFunction.make(a, "bad_dom", 64));
+    f.setResult(Kind.integer(64));
+    flag := testing.expectOk(f.argument(Kind.flag()));
+    b0 := testing.expectOk(f.newBlock());
+    b1 := testing.expectOk(f.newBlock());
+    b2 := testing.expectOk(f.newBlock());
+    b3 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    _ := testing.expectOk(f.branchIf(flag, b1, b2));
+    f.startBlock(b1);
+    c1 := testing.expectOk(f.integer(64, 1));
+    c2 := testing.expectOk(f.integer(64, 2));
+    onlyInB1 := testing.expectOk(f.binary(Binary.Add, c1, c2));
+    _ := testing.expectOk(f.jump(b3));
+    f.startBlock(b2);
+    _ := testing.expectOk(f.jump(b3));
+    f.startBlock(b3);
+    _ := testing.expectOk(f.ret(onlyInB1));
+    _ := testing.expectOk(f.finish());
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.UseBeforeDefinition);
+  }
+
+  // 6. OperandKind: binary add with mismatched operand kinds
+  {
+    f := testing.expectOk(SsaFunction.make(a, "bad_op_kind", 64));
+    f.setResult(Kind.integer(64));
+    b0 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    c64 := testing.expectOk(f.integer(64, 1));
+    c32 := testing.expectOk(f.integer(32, 2));
+    badAdd := testing.expectOk(f.binary(Binary.Add, c64, c32));
+    _ := testing.expectOk(f.ret(badAdd));
+    _ := testing.expectOk(f.finish());
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.OperandKind);
+  }
+
+  // 7. ExitShape: return kind does not match function.result
+  {
+    f := testing.expectOk(SsaFunction.make(a, "bad_ret", 64));
+    f.setResult(Kind.integer(64));
+    b0 := testing.expectOk(f.newBlock());
+    f.startBlock(b0);
+    c32 := testing.expectOk(f.integer(32, 1));
+    _ := testing.expectOk(f.ret(c32));
+    _ := testing.expectOk(f.finish());
+    v := testing.expectSome(testing.expectOk(check(a, &f)));
+    testing.expectEqual(v.rule, Rule.ExitShape);
+  }
+}

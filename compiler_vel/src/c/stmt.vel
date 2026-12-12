@@ -1,0 +1,2307 @@
+//! C89–C23 function-body statement parser & semantic checker (`ST-1`–`ST-7`, `AT-3`, `CON-1`,
+//! `CON-2`, `CON-4`, `DE-7`, `DE-8`, `DE-11`, `TY-17`, `IN-5`, `LEG-4`, `LEG-7`, `LEG-8`,
+//! `LEG-14`, §3.2).
+//!
+//! Runs per function body over an isolated bounded `TokenStream` (`body.bodyRange`) and a
+//! private copy of the translation unit's file scope as it was at the body's ordinal (`BodyScope`),
+//! reusing `c.Parser` for all expressions, declarations, initializers, and constant evaluation.
+//! Never mutates the translation unit's file scope; records static locals, block-scope `extern`
+//! declarations, internal-linkage references, and reconciliation facts in [`TypedBody`] for
+//! `c.LowerData`, `c.LowerSsa`, and `c.Reconcile`.
+import c.diag { DiagCode, Severity }
+import c.embed { EmbedPool }
+import c.ident as Ident { IdentTable }
+import c.int128 { I128 }
+import c.literal { Keyword }
+import c.macro_table { ChunkPool, PpToken }
+import c.parser as P { DeclSession, Parser, ParserDiag }
+import c.pragma_state { StdcPragmaState }
+import c.scope as Scope { BodyScope, DeclKind, Linkage, ScopeKind, ScopeTable }
+import c.standard { LanguageMode }
+import c.token as Tok
+import c.token_stream { BodyRange, CToken, CTokenKind, StreamCheckpoint, TokenStream }
+import c.type { ArrayKind, QUAL_CONST, TypeArena, TypeId, TypeKind }
+import c.typed_tree as TT {
+  ExprKind,
+  FunctionBodyRecord,
+  InitKind,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  SC_AUTO,
+  SC_CONSTEXPR,
+  SC_EXTERN,
+  SC_NONE,
+  SC_STATIC,
+  SC_THREAD_LOCAL,
+  SC_TYPEDEF,
+  Span,
+  TypedUnit,
+}
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id as TargetId }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+pub const NO_STMT: u32 = ~(u32)0;
+pub const NO_LABEL: u32 = ~(u32)0;
+pub const NO_SWITCH: u32 = ~(u32)0;
+
+fn optIsSome<T>(opt: Option<T>) -> bool {
+  return match opt {
+    .Some(_) => true,
+    .None => false,
+  };
+}
+
+fn optIsNone<T>(opt: Option<T>) -> bool {
+  return match opt {
+    .Some(_) => false,
+    .None => true,
+  };
+}
+
+/// Body-level semantic diagnostic category (maps cleanly onto M4 `DiagCode`s during integration).
+pub enum BodyDiagKind {
+  DuplicateLabel,
+  UndefinedLabel,
+  UnusedLabel,
+  GotoIntoVlaScope,
+  CaseOutsideSwitch,
+  DefaultOutsideSwitch,
+  DuplicateCaseValue,
+  DuplicateDefault,
+  CaseJumpIntoVlaScope,
+  SwitchExprNotInteger,
+  BreakOutsideLoopOrSwitch,
+  ContinueOutsideLoop,
+  ReturnValueInVoidFunc,
+  EmptyReturnInNonVoidFunc,
+  ReturnTypeIncompatible,
+  ReturnInNoreturnFunc,
+  FallthroughInvalidPlacement,
+  FallthroughNotBeforeCase,
+  ForInitInvalidStorageClass,
+  MixedDeclAndStmtPreC99,
+  LabelBeforeDeclPreC23,
+  LabelAtBlockEndPreC23,
+  StaticLocalInitNotConst,
+  VlaWithInvalidStorageClass,
+  VlaInitializerNotEmpty,
+  InvalidBlockStorageClass,
+  ParserDiagnostic,
+};
+
+/// One diagnostic produced while checking a function body.
+pub struct BodyDiag {
+  pub kind: BodyDiagKind,
+  pub parserCode: DiagCode,
+  pub isError: bool,
+  pub span: Span,
+};
+
+/// Discriminant of a checked C statement in [`TypedBody.stmts`].
+pub enum StmtKind {
+  Compound,
+  Expr,
+  Null,
+  If,
+  Switch,
+  While,
+  DoWhile,
+  For,
+  Goto,
+  ComputedGoto,
+  Continue,
+  Break,
+  Return,
+  Label,
+  Case,
+  Default,
+  Decl,
+  StaticAssert,
+  Fallthrough,
+  Error,
+};
+
+/// One arena-allocated checked statement inside [`TypedBody.stmts`].
+pub struct TypedStmt {
+  pub kind: StmtKind,
+  /// Primary child statement (`If.then`, `Switch.body`, `While.body`, `DoWhile.body`, `For.body`,
+  /// `Label.sub`, `Case.sub`, `Default.sub`), or `NO_STMT`.
+  pub bodyStmt: u32,
+  /// Secondary child statement (`If.else`, `For.initStmt`), or `NO_STMT`.
+  pub auxStmt: u32,
+  /// Primary expression (`Expr.expr`, `If.cond`, `Switch.cond`, `While.cond`, `DoWhile.cond`,
+  /// `For.cond`, `Return.expr`), or `NO_EXPR`.
+  pub exprId: u32,
+  /// Secondary expression (`For.initExpr` when expression-init, or `NO_EXPR`).
+  pub expr2Id: u32,
+  /// Tertiary expression (`For.stepExpr`), or `NO_EXPR`.
+  pub expr3Id: u32,
+  /// Slice in `TypedBody.stmtChildren` for `Compound` (or `Decl` multi-declarator group).
+  pub childrenStart: u32,
+  pub childrenLen: u32,
+  /// Local declaration index into `TypedBody.localDecls` (for `StmtKind.Decl`).
+  pub localDeclIdx: u32,
+  /// Target label ID for `Goto` / `Label` / `Case` / `Default` (`NO_LABEL` if none).
+  pub labelId: u32,
+  /// Switch record index into `TypedBody.switches` (for `Switch`, `Case`, `Default`).
+  pub switchIdx: u32,
+  /// Evaluated case value (for `StmtKind.Case`).
+  pub caseValue: i64,
+  /// Number of enclosing VLA scopes active at this statement (for `goto` / `break` / `continue`
+  /// stack restoration).
+  pub vlaDepth: u32,
+  /// Whether this `Compound` block declares any VLA (triggers `StackSave`/`StackRestore` hook).
+  pub hasVla: bool,
+  pub span: Span,
+};
+
+/// One parameter or local variable declaration inside a function body.
+pub struct LocalDecl {
+  pub localId: u32,
+  pub name: u32,
+  pub ty: TypeId,
+  pub storageClass: u32,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isParam: bool,
+  pub paramIndex: u32,
+  pub isStaticLocal: bool,
+  pub staticLocalIdx: u32,
+  pub isExtern: bool,
+  pub isVla: bool,
+  /// Slice in `TypedBody.vlaDimExprs` holding runtime VLA dimension expressions.
+  pub vlaDimsStart: u32,
+  pub vlaDimsLen: u32,
+  pub vlaScopeId: u32,
+  pub span: Span,
+};
+
+/// One `static` or `_Thread_local` local object declared inside a function body.
+pub owned struct StaticLocalRecord {
+  pub localId: u32,
+  pub name: u32,
+  pub linkSymbol: ByteBuf,
+  pub ty: TypeId,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isThreadLocal: bool,
+  pub isConst: bool,
+  /// `true` when non-`const` (forbidden inside an external-linkage `inline` function, C23 6.7.5p3).
+  pub isModifiable: bool,
+  pub span: Span,
+};
+
+/// One block-scope `extern` declaration recorded without mutating file scope (§3.2).
+pub struct BlockExternRecord {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub ty: TypeId,
+  pub span: Span,
+};
+
+/// One reference to a file-scope internal-linkage identifier inside a function body (§3.2).
+pub struct InternalRefRecord {
+  pub name: u32,
+  pub fileDeclId: u32,
+  pub span: Span,
+};
+
+/// One `case` entry belonging to a `switch` statement (including nested Duff's-device cases!).
+pub struct SwitchCaseEntry {
+  pub switchIdx: u32,
+  pub isDefault: bool,
+  pub isRange: bool,
+  pub value: i64,
+  pub valueEnd: i64,
+  pub labelId: u32,
+  pub vlaDepth: u32,
+  pub span: Span,
+};
+
+/// Metadata for one `switch` statement in [`TypedBody.switches`].
+pub struct SwitchRecord {
+  pub switchIdx: u32,
+  pub ctrlTy: TypeId,
+  pub hasDefault: bool,
+  pub defaultLabelId: u32,
+  pub vlaDepthAtSwitch: u32,
+};
+
+/// Metadata for one function-scoped label (user label or synthetic `case`/`default` label).
+pub struct BodyLabelRecord {
+  pub labelId: u32,
+  pub name: u32,
+  pub isSynthetic: bool,
+  pub isDefined: bool,
+  pub isUsed: bool,
+  pub vlaDepthAtDef: u32,
+  pub vlaStackStart: u32,
+  pub vlaStackLen: u32,
+  pub span: Span,
+};
+
+struct VlaSnap {
+  start: u32,
+  len: u32,
+};
+
+struct PendingGoto {
+  stmtIdx: u32,
+  labelId: u32,
+  vlaStackStart: u32,
+  vlaStackLen: u32,
+  span: Span,
+  targetSpan: Span,
+};
+
+/// Whole-unit reconciliation facts returned by each function body (§3.2).
+pub struct BodyReconcileFacts {
+  pub declId: u32,
+  pub funcName: u32,
+  pub ordinal: u32,
+  pub definesModifiableStaticLocal: bool,
+  pub usesInternalLinkage: bool,
+  pub usesFuncName: bool,
+  pub hasReturnStmt: bool,
+  pub isMain: bool,
+  pub isVariadic: bool,
+  pub isNoreturn: bool,
+};
+
+/// Complete checked representation of one function body, ready for `c.LowerSsa`, `c.LowerData`,
+/// and `c.Reconcile`.
+pub owned struct TypedBody {
+  pub declId: u32,
+  pub funcName: u32,
+  pub funcTy: TypeId,
+  pub returnTy: TypeId,
+  pub ordinal: u32,
+  pub rootStmt: u32,
+  pub entryStdc: StdcPragmaState,
+  pub typed: TypedUnit,
+  pub stmts: Vec<TypedStmt>,
+  pub stmtChildren: Vec<u32>,
+  pub localDecls: Vec<LocalDecl>,
+  pub vlaDimExprs: Vec<u32>,
+  pub paramVlaExprs: Vec<u32>,
+  pub switches: Vec<SwitchRecord>,
+  pub switchCases: Vec<SwitchCaseEntry>,
+  pub labels: Vec<BodyLabelRecord>,
+  pub staticLocals: Vec<StaticLocalRecord>,
+  pub blockExterns: Vec<BlockExternRecord>,
+  pub internalRefs: Vec<InternalRefRecord>,
+  pub diags: Vec<BodyDiag>,
+  pub errorCount: u64,
+  pub reconcileFacts: BodyReconcileFacts,
+};
+
+fn makeStmt(kind: StmtKind, span: Span, vlaDepth: u32) -> TypedStmt {
+  return (TypedStmt){
+    .kind = kind,
+    .bodyStmt = NO_STMT,
+    .auxStmt = NO_STMT,
+    .exprId = NO_EXPR,
+    .expr2Id = NO_EXPR,
+    .expr3Id = NO_EXPR,
+    .childrenStart = 0,
+    .childrenLen = 0,
+    .localDeclIdx = NO_DECL,
+    .labelId = NO_LABEL,
+    .switchIdx = NO_SWITCH,
+    .caseValue = 0,
+    .vlaDepth = vlaDepth,
+    .hasVla = false,
+    .span = span,
+  };
+}
+
+fn appendDecimalU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  if (v >= 10) {
+    try appendDecimalU32(out, v / 10);
+  }
+  try out.push((u8)(v % 10) + '0');
+  return .Ok(true);
+}
+
+fn isConstQualified(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const n := types.node(ty);
+  if (n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_CONST) != 0) {
+    return true;
+  }
+  if (n.kind == TypeKind.Array) {
+    return isConstQualified(types, n.inner);
+  }
+  return false;
+}
+
+fn isVariablyModifiedType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const n := types.node(ty);
+  if (n.kind == TypeKind.Array) {
+    if (n.arrayKind == ArrayKind.Variable || n.arrayKind == ArrayKind.Star) {
+      return true;
+    }
+    return isVariablyModifiedType(types, n.inner);
+  }
+  if (n.kind == TypeKind.Qualified || n.kind == TypeKind.Pointer || n.kind == TypeKind.Atomic) {
+    return isVariablyModifiedType(types, n.inner);
+  }
+  return false;
+}
+
+owned struct BodyChecker {
+  alloc: AllocRef,
+  parser: Parser,
+  funcName: u32,
+  funcTy: TypeId,
+  returnTy: TypeId,
+  isNoreturn: bool,
+  isVariadic: bool,
+  stmts: Vec<TypedStmt>,
+  stmtChildren: Vec<u32>,
+  localDecls: Vec<LocalDecl>,
+  vlaDimExprs: Vec<u32>,
+  switches: Vec<SwitchRecord>,
+  switchCases: Vec<SwitchCaseEntry>,
+  labels: Vec<BodyLabelRecord>,
+  labelVlaStacks: Vec<u32>,
+  pendingGotos: Vec<PendingGoto>,
+  staticLocals: Vec<StaticLocalRecord>,
+  blockExterns: Vec<BlockExternRecord>,
+  diags: Vec<BodyDiag>,
+  errorCount: u64,
+  parserDiagCursor: usize,
+  loopDepth: u32,
+  switchStack: Vec<u32>,
+  /// Stack of active VLA scope IDs (`vlaScopeId` per live VLA in enclosing blocks).
+  activeVlas: Vec<u32>,
+  nextVlaId: u32,
+  hasReturnStmt: bool,
+  definesModifiableStaticLocal: bool,
+  usesFuncName: bool,
+};
+
+fn isAsciiSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn trimAsciiSpaces(raw: &[u8]) -> &[u8] {
+  start := (usize)0;
+  end := raw.len;
+  while (start < end && isAsciiSpace(raw[start])) {
+    start = start + (usize)1;
+  }
+  while (end > start && isAsciiSpace(raw[end - (usize)1])) {
+    end = end - (usize)1;
+  }
+  return (raw)[(start)..((start) + (end - start))];
+}
+
+fn isAllowedZeroOpAsmTemplate(raw: &[u8]) -> bool {
+  const t := trimAsciiSpaces(raw);
+  return t.len == (usize)0
+    || P.sameBytes(t, "pause")
+    || P.sameBytes(t, "yield")
+    || P.sameBytes(t, "nop")
+    || P.sameBytes(t, "rep; nop")
+    || P.sameBytes(t, "rep ; nop")
+    || P.sameBytes(t, "isb")
+    || P.sameBytes(t, "dmb ish")
+    || P.sameBytes(t, "mfence")
+    || P.sameBytes(t, "lfence")
+    || P.sameBytes(t, "sfence");
+}
+
+fn isAllowedAsmClobber(raw: &[u8]) -> bool {
+  const t := trimAsciiSpaces(raw);
+  return P.sameBytes(t, "memory") || P.sameBytes(t, "cc");
+}
+
+fn isAsmQualifierToken(tok: CToken, idents: &IdentTable) -> bool {
+  if (P.isKw(tok, Keyword.Volatile) || P.isKw(tok, Keyword.Inline)) {
+    return true;
+  }
+  if (tok.kind == CTokenKind.Ident) {
+    const sp := IdentTable.spelling(idents, tok.ident);
+    return P.sameBytes(sp, "volatile")
+    || P.sameBytes(sp, "__volatile")
+    || P.sameBytes(sp, "__volatile__")
+    || P.sameBytes(sp, "inline")
+    || P.sameBytes(sp, "__inline")
+    || P.sameBytes(sp, "__inline__");
+  }
+  return false;
+}
+
+impl BodyChecker {
+  fn emit(self: &mut Self, kind: BodyDiagKind, isError: bool, span: Span) -> Result<bool, AllocError> {
+    if (isError) {
+      self.errorCount = self.errorCount + 1;
+    }
+    try self.diags.push((BodyDiag){
+      .kind = kind,
+      .parserCode = DiagCode.UnexpectedToken,
+      .isError = isError,
+      .span = span,
+    });
+    return .Ok(true);
+  }
+
+  fn drainParserDiags(self: &mut Self) -> Result<bool, AllocError> {
+    try Parser.drainStreamDiags(&mut self.parser);
+    const total := self.parser.diags.len();
+    while (self.parserDiagCursor < total) {
+      const pd := self.parser.diags.asSlice()[self.parserDiagCursor];
+      self.parserDiagCursor = self.parserDiagCursor + (usize)1;
+      const isErr := pd.code.defaultSeverity() == Severity.Error;
+      if (isErr) {
+        self.errorCount = self.errorCount + 1;
+      }
+      try self.diags.push((BodyDiag){
+        .kind = BodyDiagKind.ParserDiagnostic,
+        .parserCode = pd.code,
+        .isError = isErr,
+        .span = pd.span,
+      });
+    }
+    return .Ok(true);
+  }
+
+  fn currentVlaDepth(self: &Self) -> u32 {
+    return (u32)(self.activeVlas.len());
+  }
+
+  fn snapshotActiveVlas(self: &mut Self) -> Result<VlaSnap, AllocError> {
+    const start := (u32)(self.labelVlaStacks.len());
+    const s := self.activeVlas.asSlice();
+    i := (usize)0;
+    while (i < s.len) {
+      try self.labelVlaStacks.push(s[i]);
+      i = i + (usize)1;
+    }
+    return .Ok((VlaSnap){ .start = start, .len = (u32)s.len });
+  }
+
+  /// Returns `true` if jumping from `srcStack` to `dstStack` enters any VLA scope not active at `src`.
+  fn jumpsIntoVla(self: &Self, srcStart: u32, srcLen: u32, dstStart: u32, dstLen: u32) -> bool {
+    if (dstLen == 0) {
+      return false;
+    }
+    const all := self.labelVlaStacks.asSlice();
+    j: u32 = 0;
+    while (j < dstLen) {
+      const targetVla := all[(usize)(dstStart + j)];
+      found := false;
+      i: u32 = 0;
+      while (i < srcLen) {
+        if (all[(usize)(srcStart + i)] == targetVla) {
+          found = true;
+          break;
+        }
+        i = i + 1;
+      }
+      if (!found) {
+        return true;
+      }
+      j = j + 1;
+    }
+    return false;
+  }
+
+  fn addStmt(self: &mut Self, st: TypedStmt) -> Result<u32, AllocError> {
+    const id := (u32)(self.stmts.len());
+    try self.stmts.push(st);
+    return .Ok(id);
+  }
+
+  fn allocSyntheticLabel(self: &mut Self, span: Span) -> Result<u32, AllocError> {
+    const id := (u32)(self.labels.len());
+    const snap := try BodyChecker.snapshotActiveVlas(&mut *self);
+    try self.labels.push((BodyLabelRecord){
+      .labelId = id,
+      .name = Ident.NONE,
+      .isSynthetic = true,
+      .isDefined = true,
+      .isUsed = true,
+      .vlaDepthAtDef = snap.len,
+      .vlaStackStart = snap.start,
+      .vlaStackLen = snap.len,
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  fn getOrCreateUserLabel(
+    self: &mut Self,
+    name: u32,
+    isDef: bool,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    const len := self.labels.len();
+    i := (usize)0;
+    while (i < len) {
+      const cur := self.labels.asSlice()[i];
+      if (!cur.isSynthetic && cur.name == name) {
+        if (isDef) {
+          if (cur.isDefined) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.DuplicateLabel, true, span);
+            return .Ok(cur.labelId);
+          }
+          const snap := try BodyChecker.snapshotActiveVlas(&mut *self);
+          updated := cur;
+          updated.isDefined = true;
+          updated.vlaDepthAtDef = snap.len;
+          updated.vlaStackStart = snap.start;
+          updated.vlaStackLen = snap.len;
+          updated.span = span;
+          self.labels.asMutSlice()[i] = updated;
+        } else {
+          updated := cur;
+          updated.isUsed = true;
+          self.labels.asMutSlice()[i] = updated;
+        }
+        return .Ok(cur.labelId);
+      }
+      i = i + (usize)1;
+    }
+    const id := (u32)len;
+    vStart: u32 = 0;
+    vLen: u32 = 0;
+    if (isDef) {
+      const snap := try BodyChecker.snapshotActiveVlas(&mut *self);
+      vStart = snap.start;
+      vLen = snap.len;
+    }
+    try self.labels.push((BodyLabelRecord){
+      .labelId = id,
+      .name = name,
+      .isSynthetic = false,
+      .isDefined = isDef,
+      .isUsed = !isDef,
+      .vlaDepthAtDef = vLen,
+      .vlaStackStart = vStart,
+      .vlaStackLen = vLen,
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  /// Checks whether the next non-pragma tokens are `<ident> :` (a labeled statement).
+  fn isUserLabelAhead(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const t0 := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (t0.kind != CTokenKind.Ident) {
+      return .Ok(false);
+    }
+    const cp := TokenStream.save(&self.parser.stream);
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const t1 := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    const isLbl := P.isPunct(t1, Tok.TK_COLON);
+    TokenStream.restore(&mut self.parser.stream, cp);
+    return .Ok(isLbl);
+  }
+
+  /// Checks whether the next tokens form a C23 `[[fallthrough]];` null statement (`AT-3`).
+  fn checkNextIsCaseOrDefault(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const cp := TokenStream.save(&self.parser.stream);
+    // Skip any leading attributes or user labels before checking for `case`/`default`.
+    found := false;
+    guard: u32 = 0;
+    while (guard < 16) {
+      guard = guard + 1;
+      const tok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (P.isKw(tok, Keyword.Case) || P.isKw(tok, Keyword.Default)) {
+        found = true;
+        break;
+      }
+      if (tok.kind == CTokenKind.Ident) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        if (P.isPunct(try Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_COLON)) {
+          _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+          continue;
+        }
+      }
+      break;
+    }
+    TokenStream.restore(&mut self.parser.stream, cp);
+    return .Ok(found);
+  }
+
+  /// Checks whether one or more GNU `__extension__` tokens are immediately followed by a declaration.
+  fn isDeclAfterExtension(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const t0 := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (!P.isKw(t0, Keyword.Extension)
+      && !(t0.kind == CTokenKind.Ident && P.sameBytes(IdentTable.spelling(idents, t0.ident), "__extension__"))) {
+      return .Ok(false);
+    }
+    const cp := TokenStream.save(&self.parser.stream);
+    while (true) {
+      const cur := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (P.isKw(cur, Keyword.Extension)
+        || (cur.kind == CTokenKind.Ident && P.sameBytes(IdentTable.spelling(idents, cur.ident), "__extension__"))) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        continue;
+      }
+      break;
+    }
+    const after := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    const isDecl := P.isKw(after, Keyword.StaticAssert)
+    || P.isKw(after, Keyword.UnderscoreStaticAssert)
+    || (try Parser.canStartDeclSpec(&mut self.parser, after, chunkPool, idents));
+    TokenStream.restore(&mut self.parser.stream, cp);
+    return .Ok(isDecl);
+  }
+
+  /// Attempts to parse a GNU zero-operand CPU hint or compiler memory-barrier `asm` statement
+  /// (e.g. `asm volatile("pause");`, `asm volatile("yield");`, `asm volatile("nop");`,
+  /// `asm volatile("" ::: "memory");`). Returns `true` and consumes through `;` on match,
+  /// or restores the stream to `cpStart` and returns `false` if any real operand or unsupported
+  /// instruction template is present.
+  fn tryParseZeroOpGnuAsm(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.parser.mode.gnuExtensions) {
+      return .Ok(false);
+    }
+    const cpStart := TokenStream.save(&self.parser.stream);
+    // Consume `asm` / `__asm` / `__asm__`.
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    // Consume optional qualifiers (`volatile`, `inline`, `__volatile__`, etc.); reject `goto`.
+    while (true) {
+      const q := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (isAsmQualifierToken(q, idents)) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        continue;
+      }
+      break;
+    }
+    const lp := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (!P.isPunct(lp, Tok.TK_LPAREN)) {
+      TokenStream.restore(&mut self.parser.stream, cpStart);
+      return .Ok(false);
+    }
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    // Read one or more adjacent string literals for the template.
+    tmpl := ByteBuf.new(self.alloc);
+    sawStr := false;
+    while (true) {
+      const st := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (st.kind != CTokenKind.StringLit) {
+        break;
+      }
+      sawStr = true;
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      const data := TokenStream.tokenData(&self.parser.stream, st);
+      const w := (usize)st.stringUnitWidth;
+      const content := (w > (usize)0 && data.len >= w) ? (data)[(usize)0..(data.len - w)] : data;
+      try tmpl.pushBytes(content);
+    }
+    if (!sawStr || !isAllowedZeroOpAsmTemplate(tmpl.asBytes())) {
+      TokenStream.restore(&mut self.parser.stream, cpStart);
+      return .Ok(false);
+    }
+    // Optional `: /*empty outputs*/ : /*empty inputs*/ : /*"memory"/"cc" clobbers*/`.
+    colonCount: u32 = 0;
+    while (true) {
+      const t := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (P.isPunct(t, Tok.TK_RPAREN)) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        break;
+      }
+      if (P.isPunct(t, Tok.TK_COLON)) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        colonCount = colonCount + 1;
+        if (colonCount > 3) {
+          TokenStream.restore(&mut self.parser.stream, cpStart);
+          return .Ok(false);
+        }
+        continue;
+      }
+      if (P.isPunct(t, Tok.TK_COLON_COLON)) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        colonCount = colonCount + 2;
+        if (colonCount > 3) {
+          TokenStream.restore(&mut self.parser.stream, cpStart);
+          return .Ok(false);
+        }
+        continue;
+      }
+      // Only section 3 (clobbers, `colonCount == 3`) may contain `"memory"` / `"cc"` strings!
+      if (colonCount == 3 && t.kind == CTokenKind.StringLit) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        const cdata := TokenStream.tokenData(&self.parser.stream, t);
+        const cw := (usize)t.stringUnitWidth;
+        const ccontent := (cw > (usize)0 && cdata.len >= cw) ? (cdata)[(usize)0..(cdata.len - cw)] : cdata;
+        if (!isAllowedAsmClobber(ccontent)) {
+          TokenStream.restore(&mut self.parser.stream, cpStart);
+          return .Ok(false);
+        }
+        const afterC := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+        if (P.isPunct(afterC, Tok.TK_COMMA)) {
+          _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        }
+        continue;
+      }
+      TokenStream.restore(&mut self.parser.stream, cpStart);
+      return .Ok(false);
+    }
+    // Expect terminating `;`.
+    const semi := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isPunct(semi, Tok.TK_SEMI)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      return .Ok(true);
+    }
+    TokenStream.restore(&mut self.parser.stream, cpStart);
+    return .Ok(false);
+  }
+
+  /// Checks whether the upcoming tokens form a standalone GNU statement-expression statement
+  /// `({ ... });` (as used by QuickJS's `DIRECT_DISPATCH` `SWITCH(pc)` / `BREAK` macros).
+  fn isStandaloneStmtExpr(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.parser.mode.gnuExtensions) {
+      return .Ok(false);
+    }
+    const cp := TokenStream.save(&self.parser.stream);
+    const t0 := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (!P.isPunct(t0, Tok.TK_LPAREN)) {
+      return .Ok(false);
+    }
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const t1 := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (!P.isPunct(t1, Tok.TK_LBRACE)) {
+      TokenStream.restore(&mut self.parser.stream, cp);
+      return .Ok(false);
+    }
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    depth: u32 = 1;
+    while (depth > 0) {
+      const cur := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      if (cur.kind == CTokenKind.Eof) {
+        TokenStream.restore(&mut self.parser.stream, cp);
+        return .Ok(false);
+      }
+      if (P.isPunct(cur, Tok.TK_LBRACE)) {
+        depth = depth + 1;
+      } else if (P.isPunct(cur, Tok.TK_RBRACE)) {
+        depth = depth - 1;
+      }
+    }
+    const afterRb := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (!P.isPunct(afterRb, Tok.TK_RPAREN)) {
+      TokenStream.restore(&mut self.parser.stream, cp);
+      return .Ok(false);
+    }
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const afterRp := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    const ok := P.isPunct(afterRp, Tok.TK_SEMI);
+    TokenStream.restore(&mut self.parser.stream, cp);
+    return .Ok(ok);
+  }
+
+  /// Parses one block-scope declaration (may contain multiple init-declarators) and appends
+  /// `StmtKind.Decl` statement IDs to `outStmts`.
+  fn parseBlockDeclaration(
+    self: &mut Self,
+    forInit: bool,
+    outStmts: &mut Vec<u32>,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const firstTok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isKw(firstTok, Keyword.StaticAssert) || P.isKw(firstTok, Keyword.UnderscoreStaticAssert)
+      || (firstTok.kind == CTokenKind.Ident && !P.isAtLeastC11(self.parser.mode)
+      && P.sameBytes(IdentTable.spelling(idents, firstTok.ident), "_Static_assert"))) {
+      try Parser.parseStaticAssert(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      const vd := BodyChecker.currentVlaDepth(&*self);
+      const stId := try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.StaticAssert, Span.fromToken(firstTok), vd));
+      try outStmts.push(stId);
+      return .Ok(true);
+    }
+
+    const specs := try Parser.parseDeclSpecs(&mut self.parser, false, &mut *session, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const afterSpecs := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isPunct(afterSpecs, Tok.TK_SEMI)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      return .Ok(true);
+    }
+
+    const isTypedef := (specs.storageClass & SC_TYPEDEF) != 0;
+    const isExtern := (specs.storageClass & SC_EXTERN) != 0;
+    const isStatic := (specs.storageClass & SC_STATIC) != 0;
+    const isThreadLocal := (specs.storageClass & SC_THREAD_LOCAL) != 0;
+    const isAuto := (specs.storageClass & SC_AUTO) != 0;
+    const isConstexpr := (specs.storageClass & SC_CONSTEXPR) != 0;
+    const isAutoInference := self.parser.mode.isC23() && isAuto && !specs.hasExplicitType;
+
+    if (forInit && (isTypedef || isExtern || isStatic || isThreadLocal)) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.ForInitInvalidStorageClass, true, specs.storageSpan);
+    }
+    if (isThreadLocal && !isStatic && !isExtern) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.InvalidBlockStorageClass, true, specs.storageSpan);
+    }
+
+    while (true) {
+      const decl := try Parser.parseDeclarator(&mut self.parser, specs.ty, false, &mut *session, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+
+      finalTy := decl.ty;
+      initId := NO_INIT;
+      constValIdx := NO_CONST;
+      isVla := !isTypedef && !isExtern && !isStatic && isVariablyModifiedType(&session.types, finalTy);
+
+      if (isVariablyModifiedType(&session.types, finalTy) && (isStatic || isExtern || isThreadLocal)) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.VlaWithInvalidStorageClass, true, Span.merge(specs.span, decl.span));
+      }
+      // ISO C23 `-fno-vla` (`__STDC_NO_VLA__`, `AN-V`): reject ONLY automatic VLA objects
+      // (outermost type is a variable-length array), while permitting variably modified types
+      // such as `int (*p)[n]`, `typedef int A[n]`, and `sizeof(int[n])`!
+      if (session.features.noVla && !isTypedef && !isExtern && !isStatic) {
+        const uqFinal := session.types.lvalueConvert(finalTy);
+        const fnNode := session.types.node(uqFinal);
+        if (fnNode.kind == TypeKind.Array && fnNode.arrayKind == ArrayKind.Variable) {
+          self.errorCount = self.errorCount + 1;
+          try self.diags.push((BodyDiag){
+            .kind = BodyDiagKind.ParserDiagnostic,
+            .parserCode = DiagCode.FeatureDisabledVla,
+            .isError = true,
+            .span = decl.span,
+          });
+        }
+      }
+
+      // Underspecified C23 `auto` / `constexpr` hides name during its own initializer (`CON-1`).
+      const hideDuringInit := (isAutoInference || isConstexpr) && decl.name != Ident.NONE;
+      if (hideDuringInit) {
+        try ScopeTable.beginUnderspecified(&mut self.parser.scope, decl.name);
+      } else if (!isTypedef && !isExtern && decl.name != Ident.NONE && !session.types.isFunction(finalTy)) {
+        // C23 6.2.1p7: a normal declarator's identifier enters scope immediately after its
+        // declarator, BEFORE its initializer (e.g. `T *p = malloc(sizeof(*p))`).
+        const preLocalIdx := (u32)(self.localDecls.len());
+        const preDig := Scope.computeDeclDigest(DeclKind.Object, Linkage.None, P.typeDigest(&session.types, finalTy), false, true, 0);
+        _ := try ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, DeclKind.Object, Linkage.None, finalTy.index, preLocalIdx, preDig, decl.nameSpan.toLoc(), false, true);
+      }
+
+      if (optIsSome(try Parser.eatPunct(&mut self.parser, Tok.TK_EQ, chunkPool, embedPool, idents))) {
+        if (isAutoInference) {
+          const eId := try Parser.parseAssignExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+          try BodyChecker.drainParserDiags(&mut *self);
+          const ex := self.parser.typed.getExpr(eId);
+          const lvTy := session.types.lvalueConvert(ex.ty);
+          const infTy := try session.types.decay(lvTy);
+          finalTy = infTy;
+          initId = try self.parser.typed.addInit((TT.TypedInit){
+            .kind = InitKind.Expr,
+            .ty = finalTy,
+            .exprId = eId,
+            .itemsStart = 0,
+            .itemsLen = 0,
+            .activeUnionMember = -1,
+            .embedRunId = 0,
+            .embedByteCount = 0,
+            .isConst = ex.isConstExpr,
+            .constValIdx = ex.constValIdx,
+            .span = ex.span,
+          });
+          constValIdx = ex.constValIdx;
+        } else {
+          const requireConst := isStatic || isThreadLocal || isConstexpr;
+          initId = try Parser.parseInitializer(&mut self.parser, finalTy, isConstexpr, requireConst, &mut *session, chunkPool, embedPool, idents);
+          try BodyChecker.drainParserDiags(&mut *self);
+          const ti := self.parser.typed.getInit(initId);
+          finalTy = ti.ty;
+          constValIdx = ti.constValIdx;
+          if (isExtern) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.InvalidBlockStorageClass, true, Span.merge(specs.span, ti.span));
+          }
+          if (isStatic && !ti.isConst && ti.kind != InitKind.Zero && ti.kind != InitKind.EmbedRun && ti.kind != InitKind.StringLit) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.StaticLocalInitNotConst, true, ti.span);
+          }
+          // `IN-5`: empty `{}` initializer is valid on VLAs in C23; non-empty init on VLA is rejected.
+          if (isVla && ti.kind != InitKind.Zero) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.VlaInitializerNotEmpty, true, ti.span);
+          }
+        }
+      }
+
+      if (hideDuringInit) {
+        ScopeTable.finishUnderspecified(&mut self.parser.scope, decl.name);
+      }
+
+      if (decl.name != Ident.NONE) {
+        const dKind := isTypedef
+          ? DeclKind.Typedef
+          : (session.types.isFunction(finalTy) ? DeclKind.Function : DeclKind.Object);
+        const linkage := (isExtern || dKind == DeclKind.Function) ? Linkage.External : Linkage.None;
+
+        if (isTypedef) {
+          const dDig := Scope.computeDeclDigest(dKind, Linkage.None, P.typeDigest(&session.types, finalTy), false, false, 0);
+          _ := try ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, Linkage.None, finalTy.index, NO_DECL, dDig, decl.nameSpan.toLoc(), false, false);
+        } else if (isExtern || (dKind == DeclKind.Function)) {
+          // Record block-scope `extern` for unit-end reconciliation WITHOUT mutating file scope!
+          try self.blockExterns.push((BlockExternRecord){
+            .name = decl.name,
+            .kind = dKind,
+            .ty = finalTy,
+            .span = decl.nameSpan,
+          });
+          const localIdx := (u32)(self.localDecls.len());
+          try self.localDecls.push((LocalDecl){
+            .localId = localIdx,
+            .name = decl.name,
+            .ty = finalTy,
+            .storageClass = specs.storageClass,
+            .initId = initId,
+            .constValIdx = constValIdx,
+            .alignasBytes = specs.alignasBytes,
+            .isParam = false,
+            .paramIndex = 0,
+            .isStaticLocal = false,
+            .staticLocalIdx = NO_DECL,
+            .isExtern = true,
+            .isVla = false,
+            .vlaDimsStart = 0,
+            .vlaDimsLen = 0,
+            .vlaScopeId = 0,
+            .span = decl.span,
+          });
+          const dDig := Scope.computeDeclDigest(dKind, Linkage.External, P.typeDigest(&session.types, finalTy), false, false, 0);
+          _ := try ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, Linkage.External, finalTy.index, localIdx, dDig, decl.nameSpan.toLoc(), false, false);
+        } else {
+          const localIdx := (u32)(self.localDecls.len());
+          slIdx := NO_DECL;
+          if (isStatic) {
+            slIdx = (u32)(self.staticLocals.len());
+            sym := try ByteBuf.fromSlice(self.alloc, "__c_sl_");
+            try sym.pushBytes(IdentTable.spelling(idents, self.funcName));
+            try sym.pushBytes("_");
+            try appendDecimalU32(&mut sym, slIdx);
+            const isCst := isConstQualified(&session.types, finalTy) || isConstexpr;
+            const isMod := !isCst;
+            if (isMod) {
+              self.definesModifiableStaticLocal = true;
+            }
+            try self.staticLocals.push((StaticLocalRecord){
+              .localId = localIdx,
+              .name = decl.name,
+              .linkSymbol = sym,
+              .ty = finalTy,
+              .initId = initId,
+              .constValIdx = constValIdx,
+              .alignasBytes = specs.alignasBytes,
+              .isThreadLocal = isThreadLocal,
+              .isConst = isCst,
+              .isModifiable = isMod,
+              .span = decl.span,
+            });
+          }
+
+          const vlaDimsStart := (u32)(self.vlaDimExprs.len());
+          const vds := decl.vlaDimExprs.asSlice();
+          vi := (usize)0;
+          while (vi < vds.len) {
+            try self.vlaDimExprs.push(vds[vi]);
+            vi = vi + (usize)1;
+          }
+          const vlaDimsLen := (u32)vds.len;
+          if (vlaDimsLen > 0) {
+            isVla = true;
+          }
+          vlaId: u32 = 0;
+          if (isVla) {
+            vlaId = self.nextVlaId;
+            self.nextVlaId = self.nextVlaId + 1;
+            try self.activeVlas.push(vlaId);
+          }
+
+          try self.localDecls.push((LocalDecl){
+            .localId = localIdx,
+            .name = decl.name,
+            .ty = finalTy,
+            .storageClass = specs.storageClass,
+            .initId = initId,
+            .constValIdx = constValIdx,
+            .alignasBytes = specs.alignasBytes,
+            .isParam = false,
+            .paramIndex = 0,
+            .isStaticLocal = isStatic,
+            .staticLocalIdx = slIdx,
+            .isExtern = false,
+            .isVla = isVla,
+            .vlaDimsStart = vlaDimsStart,
+            .vlaDimsLen = vlaDimsLen,
+            .vlaScopeId = vlaId,
+            .span = decl.span,
+          });
+          const dDig := Scope.computeDeclDigest(dKind, linkage, P.typeDigest(&session.types, finalTy), false, true, 0);
+          _ := try ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, linkage, finalTy.index, localIdx, dDig, decl.nameSpan.toLoc(), false, true);
+          if (specs.hasAlignas && specs.alignasBytes > 0) {
+            try Parser.recordDeclAlignas(&mut self.parser, decl.name, specs.alignasBytes);
+          }
+          if (isConstexpr && constValIdx != NO_CONST) {
+            try Parser.recordConstexprVal(&mut self.parser, decl.name, constValIdx);
+          }
+          // Static locals are initialized once statically in `LowerData`, not at runtime.
+          if (!isStatic) {
+            st := makeStmt(StmtKind.Decl, decl.span, BodyChecker.currentVlaDepth(&*self));
+            st.localDeclIdx = localIdx;
+            const stId := try BodyChecker.addStmt(&mut *self, st);
+            try outStmts.push(stId);
+          }
+        }
+      }
+
+      if (optIsNone(try Parser.eatPunct(&mut self.parser, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
+        break;
+      }
+    }
+
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    return .Ok(true);
+  }
+
+  /// Parses a compound statement `{ block-item-list }` (`ST-2`).
+  fn parseCompoundStmt(
+    self: &mut Self,
+    pushNewScope: bool,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    const lb := try Parser.expectPunct(&mut self.parser, Tok.TK_LBRACE, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const startSpan := Span.fromToken(lb);
+
+    if (pushNewScope) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    const savedVlaCount := self.activeVlas.len();
+    items := Vec<u32>.new(self.alloc);
+    sawStmt := false;
+
+    while (true) {
+      const tok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (tok.kind == CTokenKind.Eof || P.isPunct(tok, Tok.TK_RBRACE)) {
+        break;
+      }
+      const cpItem := TokenStream.save(&self.parser.stream);
+      // Disambiguate user label `<ident> :` vs declaration!
+      const isLabel := try BodyChecker.isUserLabelAhead(&mut *self, chunkPool, embedPool, idents);
+      const isExtDecl := try BodyChecker.isDeclAfterExtension(&mut *self, chunkPool, embedPool, idents);
+      if (!isLabel && !P.isKw(tok, Keyword.Case) && !P.isKw(tok, Keyword.Default)
+        && (isExtDecl || P.isKw(tok, Keyword.StaticAssert) || P.isKw(tok, Keyword.UnderscoreStaticAssert)
+        || (try Parser.canStartDeclSpec(&mut self.parser, tok, chunkPool, idents)))) {
+        // Check if `[[fallthrough]];` (attribute statement, NOT a declaration!).
+        const isFallthroughAttr := TokenStream.peekIsDoubleLBracket(&self.parser.stream, chunkPool);
+        parsedAsAttrStmt := false;
+        if (isFallthroughAttr) {
+          const cpAttr := TokenStream.save(&self.parser.stream);
+          const attrs := try Parser.parseAttrs(&mut self.parser, chunkPool, embedPool, idents);
+          const afterAttr := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+          if (P.isPunct(afterAttr, Tok.TK_SEMI)) {
+            parsedAsAttrStmt = true;
+            const semi := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+            const sp := Span.merge(Span.fromToken(tok), Span.fromToken(semi));
+            const vdAttr := BodyChecker.currentVlaDepth(&*self);
+            if (attrs.isFallthrough) {
+              if (self.switchStack.len() == (usize)0) {
+                try BodyChecker.emit(&mut *self, BodyDiagKind.FallthroughInvalidPlacement, true, sp);
+              } else if (!(try BodyChecker.checkNextIsCaseOrDefault(&mut *self, chunkPool, embedPool, idents))) {
+                try BodyChecker.emit(&mut *self, BodyDiagKind.FallthroughNotBeforeCase, true, sp);
+              }
+              const stId := try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Fallthrough, sp, vdAttr));
+              try items.push(stId);
+            } else {
+              const stId := try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, sp, vdAttr));
+              try items.push(stId);
+            }
+            sawStmt = true;
+          } else {
+            TokenStream.restore(&mut self.parser.stream, cpAttr);
+          }
+        }
+        if (!parsedAsAttrStmt) {
+          if (sawStmt && !P.isAtLeastC99(self.parser.mode)) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.MixedDeclAndStmtPreC99, true, Span.fromToken(tok));
+          }
+          try BodyChecker.parseBlockDeclaration(&mut *self, false, &mut items, &mut *session, chunkPool, embedPool, idents);
+        }
+      } else {
+        const stId := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+        try items.push(stId);
+        sawStmt = true;
+      }
+      if (StreamCheckpoint.samePosition(cpItem, TokenStream.save(&self.parser.stream))) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      }
+    }
+
+    const rb := try Parser.expectPunct(&mut self.parser, Tok.TK_RBRACE, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const blockHadVla := self.activeVlas.len() > savedVlaCount;
+    while (self.activeVlas.len() > savedVlaCount) {
+      _ := self.activeVlas.pop();
+    }
+    if (pushNewScope) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+
+    const cStart := (u32)(self.stmtChildren.len());
+    const itSlice := items.asSlice();
+    i := (usize)0;
+    while (i < itSlice.len) {
+      try self.stmtChildren.push(itSlice[i]);
+      i = i + (usize)1;
+    }
+    st := makeStmt(StmtKind.Compound, Span.merge(startSpan, Span.fromToken(rb)), (u32)savedVlaCount);
+    st.childrenStart = cStart;
+    st.childrenLen = (u32)itSlice.len;
+    st.hasVla = blockHadVla;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseAsmStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    if (try BodyChecker.tryParseZeroOpGnuAsm(&mut *self, chunkPool, embedPool, idents)) {
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, startSpan, vlaDepth)));
+    }
+    const bad := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    // Consume optional qualifiers (`volatile`, `__volatile`, `__volatile__`, `inline`, `goto`).
+    while (true) {
+      const q := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (P.isKw(q, Keyword.Volatile) || P.isKw(q, Keyword.Inline) || P.isKw(q, Keyword.Goto)) {
+        _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        continue;
+      }
+      if (q.kind == CTokenKind.Ident) {
+        const qs := IdentTable.spelling(idents, q.ident);
+        if (P.sameBytes(qs, "__volatile") || P.sameBytes(qs, "__volatile__")
+          || P.sameBytes(qs, "__inline") || P.sameBytes(qs, "__inline__")) {
+          _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+          continue;
+        }
+      }
+      break;
+    }
+    isEmptyBarrier := false;
+    const lp := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isPunct(lp, Tok.TK_LPAREN)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      sawStr := false;
+      nonEmpty := false;
+      while (true) {
+        const st := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+        if (st.kind == CTokenKind.StringLit) {
+          sawStr = true;
+          if (st.stringUnitCount > 0) { nonEmpty = true; }
+          _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+          continue;
+        }
+        break;
+      }
+      isEmptyBarrier = sawStr && !nonEmpty;
+    }
+    // Skip remaining parenthesized body up to `;`.
+    while (true) {
+      const p := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (p.kind == CTokenKind.Eof || P.isPunct(p, Tok.TK_SEMI) || P.isPunct(p, Tok.TK_RBRACE)) {
+        if (P.isPunct(p, Tok.TK_SEMI)) {
+          _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+        }
+        break;
+      }
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    }
+    if (isEmptyBarrier) {
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, Span.fromToken(bad), vlaDepth)));
+    }
+    try Parser.emitDiag(&mut self.parser, DiagCode.InlineAsmBodyNotSupported, Span.fromToken(bad));
+    try BodyChecker.drainParserDiags(&mut *self);
+    return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Error, Span.fromToken(bad), vlaDepth)));
+  }
+
+  fn parseLabeledStmt(
+    self: &mut Self,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    const idTok := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const colon := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const lblSpan := Span.merge(Span.fromToken(idTok), Span.fromToken(colon));
+    const labelId := try BodyChecker.getOrCreateUserLabel(&mut *self, idTok.ident, true, lblSpan);
+    const nextTok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    subStmt := NO_STMT;
+    if (P.isPunct(nextTok, Tok.TK_RBRACE)) {
+      // C23 allows label immediately before `}` (`ST-1`); pre-C23 rejects!
+      if (!self.parser.mode.isC23()) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.LabelAtBlockEndPreC23, true, lblSpan);
+      }
+      subStmt = try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, lblSpan, vlaDepth));
+    } else if (!(try BodyChecker.isUserLabelAhead(&mut *self, chunkPool, embedPool, idents))
+      && !P.isKw(nextTok, Keyword.Case) && !P.isKw(nextTok, Keyword.Default)
+      && (try Parser.canStartDeclSpec(&mut self.parser, nextTok, chunkPool, idents))) {
+      // C23 allows label before declaration (`ST-1`); pre-C23 rejects!
+      if (!self.parser.mode.isC23()) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.LabelBeforeDeclPreC23, true, lblSpan);
+      }
+      declStmts := Vec<u32>.new(self.alloc);
+      try BodyChecker.parseBlockDeclaration(&mut *self, false, &mut declStmts, &mut *session, chunkPool, embedPool, idents);
+      if (declStmts.len() == (usize)1) {
+        subStmt = declStmts.asSlice()[(usize)0];
+      } else {
+        const cStart := (u32)(self.stmtChildren.len());
+        const ds := declStmts.asSlice();
+        di := (usize)0;
+        while (di < ds.len) {
+          try self.stmtChildren.push(ds[di]);
+          di = di + (usize)1;
+        }
+        grp := makeStmt(StmtKind.Compound, lblSpan, vlaDepth);
+        grp.childrenStart = cStart;
+        grp.childrenLen = (u32)ds.len;
+        subStmt = try BodyChecker.addStmt(&mut *self, grp);
+      }
+    } else {
+      subStmt = try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+    st := makeStmt(StmtKind.Label, lblSpan, vlaDepth);
+    st.labelId = labelId;
+    st.bodyStmt = subStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseCaseStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const valExprId := try Parser.parseConditionalExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    caseVal: i64 = 0;
+    match try Parser.evalIntConstExpr(&mut self.parser, valExprId, &*session) {
+      .Some(iv) => {
+        caseVal = iv.toI64Trunc();
+      },
+      .None => {},
+    }
+    isRange := false;
+    caseEnd: i64 = caseVal;
+    if (optIsSome(try Parser.eatPunct(&mut self.parser, Tok.TK_ELLIPSIS, chunkPool, embedPool, idents))) {
+      isRange = true;
+      const hiExprId := try Parser.parseConditionalExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      match try Parser.evalIntConstExpr(&mut self.parser, hiExprId, &*session) {
+        .Some(hv) => {
+          caseEnd = hv.toI64Trunc();
+        },
+        .None => {},
+      }
+    }
+    const colon := try Parser.expectPunct(&mut self.parser, Tok.TK_COLON, chunkPool, embedPool, idents);
+    const caseSpan := Span.merge(startSpan, Span.fromToken(colon));
+    try BodyChecker.drainParserDiags(&mut *self);
+
+    swIdx := NO_SWITCH;
+    lblId := NO_LABEL;
+    if (self.switchStack.len() == (usize)0) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.CaseOutsideSwitch, true, caseSpan);
+    } else {
+      swIdx = self.switchStack.asSlice()[self.switchStack.len() - (usize)1];
+      const swRec := self.switches.asSlice()[(usize)swIdx];
+      if (vlaDepth > swRec.vlaDepthAtSwitch) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.CaseJumpIntoVlaScope, true, caseSpan);
+      }
+      // Check duplicate / overlapping case value in this `switch`.
+      isDupCase := false;
+      const cs := self.switchCases.asSlice();
+      ci := (usize)0;
+      while (ci < cs.len) {
+        if (cs[ci].switchIdx == swIdx && !cs[ci].isDefault) {
+          if (caseVal <= cs[ci].valueEnd && caseEnd >= cs[ci].value) {
+            isDupCase = true;
+            break;
+          }
+        }
+        ci = ci + (usize)1;
+      }
+      if (isDupCase) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.DuplicateCaseValue, true, caseSpan);
+      }
+      lblId = try BodyChecker.allocSyntheticLabel(&mut *self, caseSpan);
+      try self.switchCases.push((SwitchCaseEntry){
+        .switchIdx = swIdx,
+        .isDefault = false,
+        .isRange = isRange,
+        .value = caseVal,
+        .valueEnd = caseEnd,
+        .labelId = lblId,
+        .vlaDepth = vlaDepth,
+        .span = caseSpan,
+      });
+    }
+    const nextT := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    subStmt := NO_STMT;
+    if (P.isPunct(nextT, Tok.TK_RBRACE)) {
+      if (!self.parser.mode.isC23()) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.LabelAtBlockEndPreC23, true, caseSpan);
+      }
+      subStmt = try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, caseSpan, vlaDepth));
+    } else {
+      subStmt = try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+    st := makeStmt(StmtKind.Case, caseSpan, vlaDepth);
+    st.switchIdx = swIdx;
+    st.labelId = lblId;
+    st.caseValue = caseVal;
+    st.bodyStmt = subStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseDefaultStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const colon := try Parser.expectPunct(&mut self.parser, Tok.TK_COLON, chunkPool, embedPool, idents);
+    const defSpan := Span.merge(startSpan, Span.fromToken(colon));
+    swIdx := NO_SWITCH;
+    lblId := NO_LABEL;
+    if (self.switchStack.len() == (usize)0) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.DefaultOutsideSwitch, true, defSpan);
+    } else {
+      swIdx = self.switchStack.asSlice()[self.switchStack.len() - (usize)1];
+      swRec := self.switches.asSlice()[(usize)swIdx];
+      if (vlaDepth > swRec.vlaDepthAtSwitch) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.CaseJumpIntoVlaScope, true, defSpan);
+      }
+      if (swRec.hasDefault) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.DuplicateDefault, true, defSpan);
+      } else {
+        lblId = try BodyChecker.allocSyntheticLabel(&mut *self, defSpan);
+        swRec.hasDefault = true;
+        swRec.defaultLabelId = lblId;
+        self.switches.asMutSlice()[(usize)swIdx] = swRec;
+        try self.switchCases.push((SwitchCaseEntry){
+          .switchIdx = swIdx,
+          .isDefault = true,
+          .isRange = false,
+          .value = 0,
+          .valueEnd = 0,
+          .labelId = lblId,
+          .vlaDepth = vlaDepth,
+          .span = defSpan,
+        });
+      }
+    }
+    const nextT := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    subStmt := NO_STMT;
+    if (P.isPunct(nextT, Tok.TK_RBRACE)) {
+      if (!self.parser.mode.isC23()) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.LabelAtBlockEndPreC23, true, defSpan);
+      }
+      subStmt = try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, defSpan, vlaDepth));
+    } else {
+      subStmt = try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+    st := makeStmt(StmtKind.Default, defSpan, vlaDepth);
+    st.switchIdx = swIdx;
+    st.labelId = lblId;
+    st.bodyStmt = subStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseIfStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+    const condId := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const thenStmt := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    elseStmt := NO_STMT;
+    if (P.isKw(try Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Keyword.Else)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      elseStmt = try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+    if (P.isAtLeastC99(self.parser.mode)) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+    st := makeStmt(StmtKind.If, startSpan, vlaDepth);
+    st.exprId = condId;
+    st.bodyStmt = thenStmt;
+    st.auxStmt = elseStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseSwitchStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+    const ctrlId := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const ctrlEx := self.parser.typed.getExpr(ctrlId);
+    if (!session.types.isInteger(ctrlEx.ty) && ctrlEx.kind != ExprKind.Error) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.SwitchExprNotInteger, true, ctrlEx.span);
+    }
+    const swIdx := (u32)(self.switches.len());
+    try self.switches.push((SwitchRecord){
+      .switchIdx = swIdx,
+      .ctrlTy = ctrlEx.ty,
+      .hasDefault = false,
+      .defaultLabelId = NO_LABEL,
+      .vlaDepthAtSwitch = vlaDepth,
+    });
+    try self.switchStack.push(swIdx);
+    const bodyStmt := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    _ := self.switchStack.pop();
+    if (P.isAtLeastC99(self.parser.mode)) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+    st := makeStmt(StmtKind.Switch, startSpan, vlaDepth);
+    st.exprId = ctrlId;
+    st.bodyStmt = bodyStmt;
+    st.switchIdx = swIdx;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseWhileStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+    const condId := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    self.loopDepth = self.loopDepth + 1;
+    const bodyStmt := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    self.loopDepth = self.loopDepth - 1;
+    if (P.isAtLeastC99(self.parser.mode)) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+    st := makeStmt(StmtKind.While, startSpan, vlaDepth);
+    st.exprId = condId;
+    st.bodyStmt = bodyStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseDoWhileStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    self.loopDepth = self.loopDepth + 1;
+    const bodyStmt := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    self.loopDepth = self.loopDepth - 1;
+    const wTok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isKw(wTok, Keyword.While)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    } else {
+      try Parser.emitDiag(&mut self.parser, DiagCode.ExpectedToken, Span.fromToken(wTok));
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+    const condId := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+    st := makeStmt(StmtKind.DoWhile, startSpan, vlaDepth);
+    st.exprId = condId;
+    st.bodyStmt = bodyStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseForStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isAtLeastC99(self.parser.mode)) {
+      try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block);
+    }
+    const savedVlaFor := self.activeVlas.len();
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+    initStmt := NO_STMT;
+    initExpr := NO_EXPR;
+    const tInit := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isPunct(tInit, Tok.TK_SEMI)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    } else if (try Parser.canStartDeclSpec(&mut self.parser, tInit, chunkPool, idents)) {
+      if (!P.isAtLeastC99(self.parser.mode)) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.MixedDeclAndStmtPreC99, true, Span.fromToken(tInit));
+      }
+      declItems := Vec<u32>.new(self.alloc);
+      try BodyChecker.parseBlockDeclaration(&mut *self, true, &mut declItems, &mut *session, chunkPool, embedPool, idents);
+      if (declItems.len() == (usize)1) {
+        initStmt = declItems.asSlice()[(usize)0];
+      } else if (declItems.len() > (usize)1) {
+        const cStart := (u32)(self.stmtChildren.len());
+        const ds := declItems.asSlice();
+        di := (usize)0;
+        while (di < ds.len) {
+          try self.stmtChildren.push(ds[di]);
+          di = di + (usize)1;
+        }
+        grp := makeStmt(StmtKind.Compound, Span.fromToken(tInit), BodyChecker.currentVlaDepth(&*self));
+        grp.childrenStart = cStart;
+        grp.childrenLen = (u32)ds.len;
+        initStmt = try BodyChecker.addStmt(&mut *self, grp);
+      }
+    } else {
+      initExpr = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+      _ := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    }
+
+    condId := NO_EXPR;
+    if (!P.isPunct(try Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_SEMI)) {
+      condId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+
+    stepId := NO_EXPR;
+    if (!P.isPunct(try Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_RPAREN)) {
+      stepId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    }
+    _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+
+    self.loopDepth = self.loopDepth + 1;
+    const bodyStmt := try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    self.loopDepth = self.loopDepth - 1;
+
+    while (self.activeVlas.len() > savedVlaFor) {
+      _ := self.activeVlas.pop();
+    }
+    if (P.isAtLeastC99(self.parser.mode)) {
+      ScopeTable.popScope(&mut self.parser.scope);
+    }
+    st := makeStmt(StmtKind.For, startSpan, vlaDepth);
+    st.auxStmt = initStmt;
+    st.expr2Id = initExpr;
+    st.exprId = condId;
+    st.expr3Id = stepId;
+    st.bodyStmt = bodyStmt;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  fn parseGotoStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const afterGoto := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (self.parser.mode.gnuExtensions && P.isPunct(afterGoto, Tok.TK_STAR)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      const targetExpr := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+      const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      const sp := Span.merge(startSpan, Span.fromToken(semi));
+      st := makeStmt(StmtKind.ComputedGoto, sp, vlaDepth);
+      st.exprId = targetExpr;
+      return .Ok(try BodyChecker.addStmt(&mut *self, st));
+    }
+    const targetTok := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const sp := Span.merge(startSpan, Span.fromToken(semi));
+    const gotoSpan := Span.merge(startSpan, Span.fromToken(targetTok));
+    const targetSpan := Span.fromToken(targetTok);
+    lblId := NO_LABEL;
+    if (targetTok.kind == CTokenKind.Ident) {
+      lblId = try BodyChecker.getOrCreateUserLabel(&mut *self, targetTok.ident, false, gotoSpan);
+    } else {
+      try Parser.emitDiag(&mut self.parser, DiagCode.ExpectedToken, targetSpan);
+      try BodyChecker.drainParserDiags(&mut *self);
+    }
+    st := makeStmt(StmtKind.Goto, sp, vlaDepth);
+    st.labelId = lblId;
+    const stIdx := try BodyChecker.addStmt(&mut *self, st);
+    if (lblId != NO_LABEL) {
+      const snap := try BodyChecker.snapshotActiveVlas(&mut *self);
+      try self.pendingGotos.push((PendingGoto){
+        .stmtIdx = stIdx,
+        .labelId = lblId,
+        .vlaStackStart = snap.start,
+        .vlaStackLen = snap.len,
+        .span = gotoSpan,
+        .targetSpan = targetSpan,
+      });
+    }
+    return .Ok(stIdx);
+  }
+
+  fn parseReturnStmt(
+    self: &mut Self,
+    startSpan: Span,
+    vlaDepth: u32,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+    self.hasReturnStmt = true;
+    const isVoidRet := session.types.isVoid(self.returnTy);
+    retExpr := NO_EXPR;
+    const nextT := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    if (P.isPunct(nextT, Tok.TK_SEMI)) {
+      const semi := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      const sp := Span.merge(startSpan, Span.fromToken(semi));
+      if (!isVoidRet) {
+        // C90 permits `return;` in non-void functions (UB if caller uses value); C99+ constraint!
+        const isErr := P.isAtLeastC99(self.parser.mode);
+        try BodyChecker.emit(&mut *self, BodyDiagKind.EmptyReturnInNonVoidFunc, isErr, sp);
+      }
+      if (self.isNoreturn) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.ReturnInNoreturnFunc, false, sp);
+      }
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Return, sp, vlaDepth)));
+    }
+    retExpr = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    const sp := Span.merge(startSpan, Span.fromToken(semi));
+    if (isVoidRet) {
+      const retExprTy := self.parser.typed.getExpr(retExpr).ty;
+      if (!(self.parser.mode.gnuExtensions && session.types.isVoid(retExprTy))) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.ReturnValueInVoidFunc, true, sp);
+      }
+    }
+    if (self.isNoreturn) {
+      try BodyChecker.emit(&mut *self, BodyDiagKind.ReturnInNoreturnFunc, false, sp);
+    }
+    st := makeStmt(StmtKind.Return, sp, vlaDepth);
+    st.exprId = retExpr;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+
+  /// Parses one statement (`ST-1`–`ST-6`).
+  fn parseStmt(
+    self: &mut Self,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u32, AllocError> {
+    const tok := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+    const startSpan := Span.fromToken(tok);
+    const vlaDepth := BodyChecker.currentVlaDepth(&*self);
+
+    // Leading C23 statement attributes (`[[fallthrough]];`, `[[likely]]`, etc., `AT-3`).
+    if (TokenStream.peekIsDoubleLBracket(&self.parser.stream, chunkPool)) {
+      const attrs := try Parser.parseAttrs(&mut self.parser, chunkPool, embedPool, idents);
+      const after := try Parser.peek(&mut self.parser, chunkPool, embedPool, idents);
+      if (attrs.isFallthrough) {
+        if (P.isPunct(after, Tok.TK_SEMI)) {
+          const semi := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+          const sp := Span.merge(startSpan, Span.fromToken(semi));
+          if (self.switchStack.len() == (usize)0) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.FallthroughInvalidPlacement, true, sp);
+          } else if (!(try BodyChecker.checkNextIsCaseOrDefault(&mut *self, chunkPool, embedPool, idents))) {
+            try BodyChecker.emit(&mut *self, BodyDiagKind.FallthroughNotBeforeCase, true, sp);
+          }
+          return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Fallthrough, sp, vlaDepth)));
+        }
+        try BodyChecker.emit(&mut *self, BodyDiagKind.FallthroughInvalidPlacement, true, startSpan);
+      }
+      return BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // Cleanly reject MSVC SEH `__try` (`EXT-3`, C0193) without hanging or misparsing.
+    if (tok.kind == CTokenKind.Ident && P.sameBytes(IdentTable.spelling(idents, tok.ident), "__try")) {
+      const bad := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      try Parser.emitDiag(&mut self.parser, DiagCode.MsvcSehNotSupported, Span.fromToken(bad));
+      try BodyChecker.drainParserDiags(&mut *self);
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Error, Span.fromToken(bad), vlaDepth)));
+    }
+
+    // Inline `asm(...)` statements (`EXT-1`, C0194).
+    if (P.isKw(tok, Keyword.Asm)
+      || (tok.kind == CTokenKind.Ident
+      && (P.sameBytes(IdentTable.spelling(idents, tok.ident), "asm")
+      || P.sameBytes(IdentTable.spelling(idents, tok.ident), "__asm")
+      || P.sameBytes(IdentTable.spelling(idents, tok.ident), "__asm__")))) {
+      return BodyChecker.parseAsmStmt(&mut *self, startSpan, vlaDepth, chunkPool, embedPool, idents);
+    }
+
+    // GNU `__extension__` prefix on statements (`EXT-1`).
+    if (P.isKw(tok, Keyword.Extension)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      return BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // Standalone GNU statement-expression statement `({ ... });`.
+    if (try BodyChecker.isStandaloneStmtExpr(&mut *self, chunkPool, embedPool, idents)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents); // `(`
+      const compId := try BodyChecker.parseCompoundStmt(&mut *self, true, &mut *session, chunkPool, embedPool, idents);
+      _ := try Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+      _ := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      return .Ok(compId);
+    }
+
+    // Compound statement `{ ... }`.
+    if (P.isPunct(tok, Tok.TK_LBRACE)) {
+      return BodyChecker.parseCompoundStmt(&mut *self, true, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // Null statement `;`.
+    if (P.isPunct(tok, Tok.TK_SEMI)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Null, startSpan, vlaDepth)));
+    }
+
+    // Labeled statement `<ident> : [stmt | decl | }]` (`ST-1`).
+    if (try BodyChecker.isUserLabelAhead(&mut *self, chunkPool, embedPool, idents)) {
+      return BodyChecker.parseLabeledStmt(&mut *self, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `case const-expr : stmt` or GNU case range `case lo ... hi : stmt` (`ST-1`, `ST-4`, `EXT-1`).
+    if (P.isKw(tok, Keyword.Case)) {
+      return BodyChecker.parseCaseStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `default : stmt` (`ST-1`, `ST-4`).
+    if (P.isKw(tok, Keyword.Default)) {
+      return BodyChecker.parseDefaultStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `if ( cond ) then [else else]` (`ST-4`, C99+ block scope).
+    if (P.isKw(tok, Keyword.If)) {
+      return BodyChecker.parseIfStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `switch ( expr ) body` (`ST-4`, supports Duff's device!).
+    if (P.isKw(tok, Keyword.Switch)) {
+      return BodyChecker.parseSwitchStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `while ( cond ) body` (`ST-5`).
+    if (P.isKw(tok, Keyword.While)) {
+      return BodyChecker.parseWhileStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `do body while ( cond );` (`ST-5`).
+    if (P.isKw(tok, Keyword.Do)) {
+      return BodyChecker.parseDoWhileStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `for ( [decl | expr] ; [cond] ; [step] ) body` (`ST-5`, C99+ 6.8.6).
+    if (P.isKw(tok, Keyword.For)) {
+      return BodyChecker.parseForStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `goto ident ;` (`ST-6`) or GNU computed `goto *expr ;` (`EXT-1`).
+    if (P.isKw(tok, Keyword.Goto)) {
+      return BodyChecker.parseGotoStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // `continue ;` (`ST-6`).
+    if (P.isKw(tok, Keyword.Continue)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      const sp := Span.merge(startSpan, Span.fromToken(semi));
+      if (self.loopDepth == 0) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.ContinueOutsideLoop, true, sp);
+      }
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Continue, sp, vlaDepth)));
+    }
+
+    // `break ;` (`ST-6`).
+    if (P.isKw(tok, Keyword.Break)) {
+      _ := try Parser.next(&mut self.parser, chunkPool, embedPool, idents);
+      const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut *self);
+      const sp := Span.merge(startSpan, Span.fromToken(semi));
+      if (self.loopDepth == 0 && self.switchStack.len() == (usize)0) {
+        try BodyChecker.emit(&mut *self, BodyDiagKind.BreakOutsideLoopOrSwitch, true, sp);
+      }
+      return .Ok(try BodyChecker.addStmt(&mut *self, makeStmt(StmtKind.Break, sp, vlaDepth)));
+    }
+
+    // `return [expr] ;` (`ST-6`).
+    if (P.isKw(tok, Keyword.Return)) {
+      return BodyChecker.parseReturnStmt(&mut *self, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents);
+    }
+
+    // Expression statement `expr ;` (`ST-3`).
+    const eId := try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents);
+    const semi := try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
+    try BodyChecker.drainParserDiags(&mut *self);
+    st := makeStmt(StmtKind.Expr, Span.merge(startSpan, Span.fromToken(semi)), vlaDepth);
+    st.exprId = eId;
+    return .Ok(try BodyChecker.addStmt(&mut *self, st));
+  }
+}
+
+/// Parses and checks one function body (`body`) against the translation unit's file scope
+/// (`fileScope`) as it was at the body's ordinal, without mutating `fileScope` (§3.2). `bodyScope`
+/// holds the copy of the file scope the body is parsed in; pass the same one for every body of a
+/// unit, in the unit's body order, so the copy is made once.
+pub fn parseFunctionBody(
+  a: AllocRef,
+  unitChunks: &[u32],
+  body: &FunctionBodyRecord,
+  funcDecl: TT.TypedDecl,
+  fileScope: &ScopeTable,
+  bodyScope: &mut BodyScope,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<TypedBody, AllocError> {
+  const fnNode := session.types.node(session.types.unqualified(funcDecl.ty));
+  const retTy := (fnNode.kind == TypeKind.Function) ? fnNode.inner : session.types.intType();
+  const isVar := fnNode.kind == TypeKind.Function && fnNode.isVariadic;
+
+  parser := try Parser.makeForBody(a, unitChunks, body, fileScope, bodyScope, mode, target, hosted);
+
+  // Push parameter scope (depth 1) and bind every named parameter!
+  try ScopeTable.pushScope(&mut parser.scope, ScopeKind.Block);
+  localDecls := Vec<LocalDecl>.new(a);
+  const pNames := body.paramNames.asSlice();
+  const pTypes := body.paramTypes.asSlice();
+  pi: usize = 0;
+  while (pi < pTypes.len) {
+    const pName := (pi < pNames.len) ? pNames[pi] : Ident.NONE;
+    const pTy := pTypes[pi];
+    const localIdx := (u32)(localDecls.len());
+    try localDecls.push((LocalDecl){
+      .localId = localIdx,
+      .name = pName,
+      .ty = pTy,
+      .storageClass = SC_NONE,
+      .initId = NO_INIT,
+      .constValIdx = NO_CONST,
+      .alignasBytes = 0,
+      .isParam = true,
+      .paramIndex = (u32)pi,
+      .isStaticLocal = false,
+      .staticLocalIdx = NO_DECL,
+      .isExtern = false,
+      .isVla = false,
+      .vlaDimsStart = 0,
+      .vlaDimsLen = 0,
+      .vlaScopeId = 0,
+      .span = funcDecl.span,
+    });
+    if (pName != Ident.NONE) {
+      const dDig := Scope.computeDeclDigest(DeclKind.Object, Linkage.None, P.typeDigest(&session.types, pTy), false, true, 0);
+      _ := try ScopeTable.declareOrdinary(&mut parser.scope, pName, DeclKind.Object, Linkage.None, pTy.index, localIdx, dDig, funcDecl.span.toLoc(), false, true);
+    }
+    pi = pi + (usize)1;
+  }
+
+  checker := (BodyChecker){
+    .alloc = a,
+    .parser = parser,
+    .funcName = body.funcName,
+    .funcTy = funcDecl.ty,
+    .returnTy = retTy,
+    .isNoreturn = funcDecl.isNoreturn,
+    .isVariadic = isVar,
+    .stmts = Vec<TypedStmt>.new(a),
+    .stmtChildren = Vec<u32>.new(a),
+    .localDecls = localDecls,
+    .vlaDimExprs = Vec<u32>.new(a),
+    .switches = Vec<SwitchRecord>.new(a),
+    .switchCases = Vec<SwitchCaseEntry>.new(a),
+    .labels = Vec<BodyLabelRecord>.new(a),
+    .labelVlaStacks = Vec<u32>.new(a),
+    .pendingGotos = Vec<PendingGoto>.new(a),
+    .staticLocals = Vec<StaticLocalRecord>.new(a),
+    .blockExterns = Vec<BlockExternRecord>.new(a),
+    .diags = Vec<BodyDiag>.new(a),
+    .errorCount = 0,
+    .parserDiagCursor = (usize)0,
+    .loopDepth = 0,
+    .switchStack = Vec<u32>.new(a),
+    .activeVlas = Vec<u32>.new(a),
+    .nextVlaId = 1,
+    .hasReturnStmt = false,
+    .definesModifiableStaticLocal = false,
+    .usesFuncName = false,
+  };
+
+  // Evaluate any variably-modified parameter dimension expressions in parameter scope (`XD-1`, C23 6.9.2).
+  paramVlaExprs := Vec<u32>.new(a);
+  const pvRanges := body.paramVlaRanges.asSlice();
+  if (pvRanges.len > (usize)0) {
+    pvi: usize = 0;
+    while (pvi < pvRanges.len) {
+      TokenStream.resetToRange(&mut checker.parser.stream, pvRanges[pvi]);
+      const pvId := try Parser.parseAssignExpr(&mut checker.parser, session, chunkPool, embedPool, idents);
+      try BodyChecker.drainParserDiags(&mut checker);
+      try paramVlaExprs.push(pvId);
+      pvi = pvi + (usize)1;
+    }
+    TokenStream.resetToRange(&mut checker.parser.stream, body.bodyRange);
+  }
+
+  const rootStmt := try BodyChecker.parseCompoundStmt(&mut checker, true, session, chunkPool, embedPool, idents);
+  try BodyChecker.drainParserDiags(&mut checker);
+  ScopeTable.popScope(&mut checker.parser.scope);
+
+  // Post-body label & goto validation (`ST-1`, `ST-6`, `TY-17`):
+  // 1. Every `goto` must target a defined label and must NOT jump into any VLA scope.
+  const gotoCount := checker.pendingGotos.len();
+  gi: usize = 0;
+  while (gi < gotoCount) {
+    const g := checker.pendingGotos.asSlice()[gi];
+    const lbl := checker.labels.asSlice()[(usize)g.labelId];
+    if (!lbl.isDefined) {
+      try BodyChecker.emit(&mut checker, BodyDiagKind.UndefinedLabel, true, g.targetSpan);
+    } else if (BodyChecker.jumpsIntoVla(&checker, g.vlaStackStart, g.vlaStackLen, lbl.vlaStackStart, lbl.vlaStackLen)) {
+      try BodyChecker.emit(&mut checker, BodyDiagKind.GotoIntoVlaScope, true, g.span);
+    }
+    gi = gi + (usize)1;
+  }
+
+  // 2. Unused user labels produce a warning (`ST-1`).
+  const lblCount := checker.labels.len();
+  li: usize = 0;
+  while (li < lblCount) {
+    const lbl := checker.labels.asSlice()[li];
+    if (!lbl.isSynthetic && lbl.isDefined && !lbl.isUsed) {
+      try BodyChecker.emit(&mut checker, BodyDiagKind.UnusedLabel, false, lbl.span);
+    }
+    li = li + (usize)1;
+  }
+
+  // Check if `__func__` was referenced in any expression of this body.
+  const exprs := checker.parser.typed.exprs.asSlice();
+  ei: usize = 0;
+  while (ei < exprs.len) {
+    if (exprs[ei].kind == ExprKind.FuncName) {
+      checker.usesFuncName = true;
+      break;
+    }
+    ei = ei + (usize)1;
+  }
+
+  // Collect internal-linkage file-scope references recorded by `Parser`.
+  internalRefs := Vec<InternalRefRecord>.new(a);
+  const inNames := checker.parser.usedInternalNames.asSlice();
+  const inDecls := checker.parser.usedInternalDecls.asSlice();
+  const inSpans := checker.parser.usedInternalSpans.asSlice();
+  ii: usize = 0;
+  while (ii < inNames.len) {
+    try internalRefs.push((InternalRefRecord){
+      .name = inNames[ii],
+      .fileDeclId = inDecls[ii],
+      .span = inSpans[ii],
+    });
+    ii = ii + (usize)1;
+  }
+
+  const isMain := P.sameBytes(IdentTable.spelling(idents, body.funcName), "main");
+  const facts := (BodyReconcileFacts){
+    .declId = body.declId,
+    .funcName = body.funcName,
+    .ordinal = body.ordinal,
+    .definesModifiableStaticLocal = checker.definesModifiableStaticLocal,
+    .usesInternalLinkage = internalRefs.len() > (usize)0,
+    .usesFuncName = checker.usesFuncName,
+    .hasReturnStmt = checker.hasReturnStmt,
+    .isMain = isMain,
+    .isVariadic = checker.isVariadic,
+    .isNoreturn = checker.isNoreturn,
+  };
+
+  outStringData := replace<ByteBuf>(&mut checker.parser.stream.dataArena, ByteBuf.new(a));
+  bodyScope.restore(replace<ScopeTable>(&mut checker.parser.scope, try ScopeTable.make(a)));
+  outTyped := replace<TypedUnit>(&mut checker.parser.typed, TypedUnit.new(a));
+  oldStringData := replace<ByteBuf>(&mut outTyped.stringData, outStringData);
+  _ := &oldStringData;
+  outStmts := replace<Vec<TypedStmt>>(&mut checker.stmts, Vec<TypedStmt>.new(a));
+  outStmtChildren := replace<Vec<u32>>(&mut checker.stmtChildren, Vec<u32>.new(a));
+  outLocalDecls := replace<Vec<LocalDecl>>(&mut checker.localDecls, Vec<LocalDecl>.new(a));
+  outVlaDimExprs := replace<Vec<u32>>(&mut checker.vlaDimExprs, Vec<u32>.new(a));
+  outSwitches := replace<Vec<SwitchRecord>>(&mut checker.switches, Vec<SwitchRecord>.new(a));
+  outSwitchCases := replace<Vec<SwitchCaseEntry>>(&mut checker.switchCases, Vec<SwitchCaseEntry>.new(a));
+  outLabels := replace<Vec<BodyLabelRecord>>(&mut checker.labels, Vec<BodyLabelRecord>.new(a));
+  outStaticLocals := replace<Vec<StaticLocalRecord>>(&mut checker.staticLocals, Vec<StaticLocalRecord>.new(a));
+  outBlockExterns := replace<Vec<BlockExternRecord>>(&mut checker.blockExterns, Vec<BlockExternRecord>.new(a));
+  outDiags := replace<Vec<BodyDiag>>(&mut checker.diags, Vec<BodyDiag>.new(a));
+  return .Ok((TypedBody){
+    .declId = body.declId,
+    .funcName = body.funcName,
+    .funcTy = checker.funcTy,
+    .returnTy = checker.returnTy,
+    .ordinal = body.ordinal,
+    .rootStmt = rootStmt,
+    .entryStdc = body.entryStdc,
+    .typed = outTyped,
+    .stmts = outStmts,
+    .stmtChildren = outStmtChildren,
+    .localDecls = outLocalDecls,
+    .vlaDimExprs = outVlaDimExprs,
+    .paramVlaExprs = paramVlaExprs,
+    .switches = outSwitches,
+    .switchCases = outSwitchCases,
+    .labels = outLabels,
+    .staticLocals = outStaticLocals,
+    .blockExterns = outBlockExterns,
+    .internalRefs = internalRefs,
+    .diags = outDiags,
+    .errorCount = checker.errorCount,
+    .reconcileFacts = facts,
+  });
+}
+
+fn lexStmtTestChunk(
+  a: AllocRef,
+  src: &[u8],
+  mode: LanguageMode,
+  idents: &mut IdentTable,
+  chunkPool: &mut ChunkPool
+) -> Result<u32, AllocError> {
+  const tf := try Tok.TokenFile.lex(a, src, ContentHash.of(src), Tok.dialectFromMode(mode), idents);
+  toks := Vec<PpToken>.new(a);
+  text := ByteBuf.new(a);
+  const rawToks := tf.tokens.asSlice();
+  const rawIdents := tf.tokenIdents.asSlice();
+  i: usize = 0;
+  while (i < rawToks.len) {
+    const rt := rawToks[i];
+    if (rt.kind == Tok.TK_EOF) {
+      break;
+    }
+    tStart: u32 = 0;
+    tLen: u32 = 0;
+    if (rt.kind != Tok.TK_IDENT) {
+      const sp := tf.tokenBytes(i);
+      tStart = (u32)text.len();
+      tLen = (u32)sp.len;
+      try text.pushBytes(sp);
+    }
+    try toks.push((PpToken){
+      .kind = rt.kind,
+      .flags = rt.flags,
+      .pad = 0,
+      .ident = rawIdents[i],
+      .textStart = tStart,
+      .textLen = tLen,
+    });
+    i = i + (usize)1;
+  }
+  return chunkPool.add(toks, text);
+}
+
+test "c.stmt Duff switch, static local, VLA, goto/labels, and body diagnostics" {
+  a := testAlloc();
+  const target := CTarget.forTarget(TargetId.X8664UnknownLinuxGnu);
+  const mode := LanguageMode.defaultMode();
+  idents := expectOk(IdentTable.make(a));
+  chunkPool := ChunkPool.make(a);
+  embedPool := EmbedPool.make(a);
+  session := expectOk(DeclSession.make(a, true));
+
+  src: str = "int f(int n) {\n"
+  "  static int counter = 0;\n"
+  "  int vla[n];\n"
+  "  switch (n) {\n"
+  "    case 0: do { counter++; case 1: counter += 2; } while (0); break;\n"
+  "    default: goto done;\n"
+  "  }\n"
+  "done:\n"
+  "  return counter + (int)sizeof(vla);\n"
+  "}\n"
+  "int bad_body(void) { break; goto missing_lbl; return 0; }\n";
+  const cid := expectOk(lexStmtTestChunk(a, src, mode, &mut idents, &mut chunkPool));
+  chunks: [1]u32 = { cid };
+  chunkSl: &[u32] = { .ptr = &chunks[0], .len = 1 };
+  const modeHash := ContentHash.of("c23-stmt-test");
+
+  const unit := expectOk(P.parseTranslationUnit(
+    a,
+    chunkSl,
+    mode,
+    &target,
+    true,
+    modeHash,
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &idents
+    ));
+  expectEqual(unit.errorCount, 0ULL);
+  expectEqual(unit.typed.bodies.len(), (usize)2);
+
+  bodyScope := expectOk(BodyScope.make(a));
+  const b0 := &unit.typed.bodies.asSlice()[0];
+  const d0 := unit.typed.getDecl(b0.declId);
+  const tb0 := expectOk(parseFunctionBody(
+    a,
+    chunkSl,
+    b0,
+    d0,
+    &unit.scope,
+    &mut bodyScope,
+    mode,
+    &target,
+    true,
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &idents
+    ));
+  expectEqual(tb0.errorCount, 0ULL);
+  expectEqual(tb0.staticLocals.len(), (usize)1);
+  expectTrue(tb0.reconcileFacts.definesModifiableStaticLocal);
+  expectTrue(tb0.reconcileFacts.hasReturnStmt);
+  expectEqual(tb0.switches.len(), (usize)1);
+  expectEqual(tb0.switchCases.len(), (usize)3);
+  expectEqual(tb0.vlaDimExprs.len(), (usize)1);
+  expectTrue(tb0.labels.len() >= (usize)4);
+
+  // Second body verifies UndefinedLabel and BreakOutsideLoopOrSwitch diagnostics.
+  const b1 := &unit.typed.bodies.asSlice()[1];
+  const d1 := unit.typed.getDecl(b1.declId);
+  const tb1 := expectOk(parseFunctionBody(
+    a,
+    chunkSl,
+    b1,
+    d1,
+    &unit.scope,
+    &mut bodyScope,
+    mode,
+    &target,
+    true,
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &idents
+    ));
+  expectTrue(tb1.errorCount >= 2ULL);
+  sawBreakErr := false;
+  sawUndefLbl := false;
+  const bds := tb1.diags.asSlice();
+  bi: usize = 0;
+  while (bi < bds.len) {
+    if (bds[bi].kind == BodyDiagKind.BreakOutsideLoopOrSwitch) {
+      sawBreakErr = true;
+    }
+    if (bds[bi].kind == BodyDiagKind.UndefinedLabel) {
+      sawUndefLbl = true;
+    }
+    bi = bi + (usize)1;
+  }
+  expectTrue(sawBreakErr);
+  expectTrue(sawUndefLbl);
+}

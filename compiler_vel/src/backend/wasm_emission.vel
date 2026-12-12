@@ -1,0 +1,2208 @@
+//! WebAssembly code for one finished `SsaFunction`: the direct backend's last step, which drives
+//! the wasm body builder (`WasmBody`) instruction by instruction.
+//!
+//! # When to use
+//! Use [`emit`] on a function the direct backend lowered and promoted, for the body its fragment
+//! lists. Use [`wasmKind`] for the wasm kind of an SSA kind, such as a C signature's.
+//!
+//! # Details
+//! Each SSA value becomes one `WasmBody` value: an argument a parameter, an instruction result
+//! the result of the matching body operation, a constant a body constant, and a block parameter a
+//! variable. An address is an integer as wide as the memory's addresses, an `i128` two `i64`
+//! lanes. Blocks are emitted in reverse postorder, so every value is made before any use.
+//!
+//! An edge that passes arguments assigns its target's variables: before the jump for a jump, and
+//! in a block of its own for a branch or switch arm. The assignments of one edge happen at once:
+//! every argument is pushed on the wasm stack before any variable is set from it.
+//!
+//! With `trees`, a one-lane result whose only use is a later instruction of its own block, or the
+//! block's branch or return, is deferred (`WasmBody.beginDeferred`): its code goes where that use
+//! pushes it, so the value passes on the wasm stack and never through a local. An operation that
+//! reads state, or can trap, is deferred only when no operation with side effects lies between it
+//! and that use, since it then runs there. A result that is not deferred but read once also stays
+//! on the stack when that read is the code right after it (`WasmBody.soleUse`).
+import compiler_bug
+import backend.ssa_function {
+  ArchOperation,
+  AtomicOrdering,
+  Binary,
+  Block,
+  BlockExit,
+  Cast,
+  ConstantForm,
+  Definition,
+  Edge,
+  Form,
+  Instruction,
+  Kind as SsaKind,
+  MemoryEffect,
+  Operation,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_webs
+import backend.wasm_body
+import backend.wasm_body { Body, Kind }
+import backend.wasm_module
+import backend.wasm_object
+import backend.wasm_object { Fragment, Function, RelocationKind, Translated, Unsupported, WasmError }
+import backend.wasm_text
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+fn sliceView<T>(s: &[T], start: usize, count: usize) -> &[T] {
+  if (count == 0) {
+    empty: &[T] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  return s[start..start + count];
+}
+
+fn pushRepeated<T>(dst: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try dst.push(val);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecTruncate<T>(v: &mut Vec<T>, newLen: usize) {
+  while (v.len() > newLen) {
+    _ := v.pop();
+  }
+}
+
+fn lift<T>(r: Result<T, AllocError>) -> Result<T, WasmError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(WasmError.Alloc(e)),
+  };
+}
+
+/// The `WasmBody` kind of SSA kind `kind` on a target whose addresses are `addressBits` wide: an
+/// address is an integer that wide. When `simd128` is true, 128-bit numeric vectors and 2/4/8/16-lane
+/// masks use a single native `v128` lane.
+pub fn wasmKind(kind: SsaKind, addressBits: usize, simd128: bool) -> Kind {
+  if (kind.isUnit()) { return Kind.unit(); }
+  element := Kind.integer(kind.bits);
+  if (kind.form == Form.Float) { element = Kind.floating(kind.bits); }
+  if (kind.form == Form.Address) { element = Kind.integer(addressBits); }
+  if (kind.isVector()) {
+    if (simd128) { return Kind.simdVector(element, kind.elements); }
+    return Kind.vector(element, kind.elements);
+  }
+  return element;
+}
+
+/// The finished wasm body of `function`, for a memory threads share when `threaded`, and with
+/// WebAssembly 128-bit SIMD enabled when `simd128`.
+///
+/// # Errors
+///
+/// - `Unsupported` when the body builder cannot express an operation, such as a 128-bit
+///   division.
+///
+/// With `trees`, a value used once in its own block stays on the wasm stack where it can, and
+/// locals with disjoint live ranges can share a slot.
+fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool) -> Result<bool, WasmError>;
+
+pub fn emit(a: AllocRef, function: &SsaFunction, threaded: bool, trees: bool, simd128: bool) -> Result<Translated, WasmError> {
+  if (function.hasReturnsTwice()) {
+    return .Err(wasm_object.unsupportedError(a, "returns_twice (setjmp) unsupported in direct wasm backend", function.name()));
+  }
+  const graph := try lift(SsaGraph.of(a, function));
+  body := try lift(Body.make(a, function.name(), function.addressBits == 64, threaded, simd128));
+  try emitInto(&mut body, function, &graph, trees, simd128);
+  return wasm_body.finish(&mut body, trees);
+}
+
+// The state of one emission: the body value of each SSA value, the body block of each SSA block,
+// and the body slot of each stack slot, made at its first address.
+//
+// With `trees`: how often each SSA value is used, and for a value used once the block and the
+// position among its instructions of that use, the instruction count for the block's branch or
+// return, or `usize.MAX` for a use that cannot take a deferred value; whether each value is
+// deferred now, and the position in the current block of the earliest operation its code holds
+// that reads state or can trap, or `usize.MAX` without one; and for the current block, how many
+// instructions before each position have side effects.
+owned struct Emitter {
+  _alloc: AllocRef,
+  values: Vec<u64>,
+  blocks: Vec<usize>,
+  slots: Vec<u64>,
+  slotOffsets: Vec<u64>,
+  vaArg: u64,
+  addressBits: usize,
+  place: u64,
+  trees: bool,
+  simd128: bool,
+  uses: Vec<usize>,
+  userBlock: Vec<usize>,
+  userPosition: Vec<usize>,
+  firstBlock: Vec<usize>,
+  firstPosition: Vec<usize>,
+  sameBlockUses: Vec<usize>,
+  deferred: Vec<bool>,
+  readsFrom: Vec<usize>,
+  effectsBefore: Vec<usize>,
+  hoistArm: Vec<usize>,
+};
+
+// Forward declarations.
+fn computeHoistArms(emitter: &mut Emitter, function: &SsaFunction, graph: &SsaGraph, sequence: &[usize]) -> Result<bool, AllocError>;
+fn noteUse(emitter: &mut Emitter, value: u64, block: usize, position: usize);
+fn countUses(emitter: &mut Emitter, function: &SsaFunction, sequence: &[usize]) -> Result<bool, AllocError>;
+fn onlyUser(emitter: &Emitter, function: &SsaFunction, value: u64) -> usize;
+fn availableWordBits(emitter: &Emitter, function: &SsaFunction, value: u64) -> usize;
+fn memoryWordBits(emitter: &Emitter, function: &SsaFunction, instruction: Instruction) -> usize;
+fn defers(emitter: &Emitter, instruction: Instruction, block: usize, position: usize, from: usize) -> bool;
+fn defersTee(emitter: &Emitter, function: &SsaFunction, instruction: Instruction, block: usize, position: usize, from: usize) -> bool;
+fn locate(body: &mut Body, emitter: &mut Emitter, place: u64) -> Result<bool, AllocError>;
+fn emitBlock(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, emitter: &mut Emitter, block: usize) -> Result<bool, WasmError>;
+fn operand(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, value: u64) -> Result<u64, AllocError>;
+fn operands(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, instruction: usize) -> Result<Vec<u64>, AllocError>;
+fn emitCallResults(body: &mut Body, emitter: &mut Emitter, instruction: Instruction, symbol: &[u8], callee: u64, args: &[u64]) -> Result<u64, AllocError>;
+fn emitInstruction(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, emitter: &mut Emitter, number: usize, instruction: Instruction, block: usize,
+  position: usize) -> Result<bool, WasmError>;
+fn emitExit(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, block: usize, found: &Block) -> Result<bool, WasmError>;
+fn passArgumentsRedirected(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, edge: &Edge, hoisted: &Edge) -> Result<bool, AllocError>;
+fn passArguments(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, edge: &Edge) -> Result<bool, AllocError>;
+
+fn containsU64(items: &[u64], value: u64) -> bool {
+  at := (usize)0;
+  while (at < items.len) {
+    if (items[at] == value) { return true; }
+    at = at + (usize)1;
+  }
+  return false;
+}
+
+fn valueTouchesWritten(function: &SsaFunction, values: &[u64], block: usize, root: u64, written: &[u64], edgeArgs: &[u64], depth: usize) -> bool {
+  if (root == none() || depth == (usize)0) { return false; }
+  const bodyVal := values[(usize)root];
+  if (bodyVal != none() && containsU64(written, bodyVal)) { return true; }
+  if (containsU64(edgeArgs, root)) { return false; }
+  const prod := function.producerOf(root);
+  if (prod == ~(usize)0 || function.instruction(prod).block != block) { return false; }
+  const ops := function.operandsOf(prod);
+  at := (usize)0;
+  while (at < ops.len) {
+    if (valueTouchesWritten(function, values, block, ops[at], written, edgeArgs, depth - (usize)1)) { return true; }
+    at = at + (usize)1;
+  }
+  return false;
+}
+
+fn canHoistBranchArm(a: AllocRef, function: &SsaFunction, values: &[u64], block: usize, arm: usize) -> Result<bool, AllocError> {
+  const found := function.block(block);
+  const edges := found.edges.asSlice();
+  const other := (usize)1 - arm;
+  const target := edges[arm].block;
+  const otherTarget := edges[other].block;
+  if (target == otherTarget) { return .Ok(false); }
+  const params := function.block(target).parameters.asSlice();
+  const args := edges[arm].arguments.asSlice();
+  if (args.len == (usize)0) { return .Ok(false); }
+  written := Vec<u64>.new(a);
+  k := (usize)0;
+  while (k < args.len) {
+    if (args[k] != params[k]) {
+      const dst := values[(usize)params[k]];
+      const src := values[(usize)args[k]];
+      if (dst != none() && dst != src && !containsU64(written.asSlice(), dst)) {
+        try written.push(dst);
+      }
+    }
+    k = k + (usize)1;
+  }
+  const writtenSlice := written.asSlice();
+  if (writtenSlice.len == (usize)0) { return .Ok(true); }
+  // 1. Branch condition (and any single-use deferred tree feeding it) must not read written locals.
+  if (valueTouchesWritten(function, values, block, found.value, writtenSlice, args, 16)) { return .Ok(false); }
+  // 2. Other arm's edge arguments must not read written locals.
+  const otherArgs := edges[other].arguments.asSlice();
+  k = (usize)0;
+  while (k < otherArgs.len) {
+    const v := otherArgs[k];
+    if (v != none()) {
+      const bv := values[(usize)v];
+      if (bv != none() && containsU64(writtenSlice, bv)) { return .Ok(false); }
+    }
+    k = k + (usize)1;
+  }
+  // 3. No block reachable from `otherTarget` without passing through `target` may read a written
+  // local (except via `otherTarget`'s own parameters, which `edges[other]` overwrites on entry).
+  const otherParams := function.block(otherTarget).parameters.asSlice();
+  const count := function.blockCount();
+  seen := try Vec<bool>.withCapacity(a, count);
+  try pushRepeated<bool>(&mut seen, false, count);
+  stack := Vec<usize>.new(a);
+  seen.asMutSlice()[otherTarget] = true;
+  try stack.push(otherTarget);
+  while (stack.len() > (usize)0) {
+    const top := stack.len() - (usize)1;
+    const b := stack.asSlice()[top];
+    vecTruncate<usize>(&mut stack, top);
+    const blk := function.block(b);
+    exitVals: [4]u64 = { blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue };
+    ei := (usize)0;
+    while (ei < 4) {
+      const v := exitVals[ei];
+      if (v != none() && !containsU64(otherParams, v)) {
+        const bv := values[(usize)v];
+        if (bv != none() && containsU64(writtenSlice, bv)) { return .Ok(false); }
+      }
+      ei = ei + (usize)1;
+    }
+    const insts := blk.instructions.asSlice();
+    ii := (usize)0;
+    while (ii < insts.len) {
+      const ops := function.operandsOf(insts[ii]);
+      oi := (usize)0;
+      while (oi < ops.len) {
+        const v := ops[oi];
+        if (v != none() && !containsU64(otherParams, v)) {
+          const bv := values[(usize)v];
+          if (bv != none() && containsU64(writtenSlice, bv)) { return .Ok(false); }
+        }
+        oi = oi + (usize)1;
+      }
+      ii = ii + (usize)1;
+    }
+    const bEdges := blk.edges.asSlice();
+    bi := (usize)0;
+    while (bi < bEdges.len) {
+      const eArgs := bEdges[bi].arguments.asSlice();
+      ai := (usize)0;
+      while (ai < eArgs.len) {
+        const v := eArgs[ai];
+        if (v != none() && !containsU64(otherParams, v)) {
+          const bv := values[(usize)v];
+          if (bv != none() && containsU64(writtenSlice, bv)) { return .Ok(false); }
+        }
+        ai = ai + (usize)1;
+      }
+      const succ := bEdges[bi].block;
+      if (succ != target && !seen.asSlice()[succ]) {
+        seen.asMutSlice()[succ] = true;
+        try stack.push(succ);
+      }
+      bi = bi + (usize)1;
+    }
+  }
+  return .Ok(true);
+}
+
+fn computeHoistArms(emitter: &mut Emitter, function: &SsaFunction, graph: &SsaGraph, sequence: &[usize]) -> Result<bool, AllocError> {
+  try pushRepeated<usize>(&mut emitter.hoistArm, ~(usize)0, function.blockCount());
+  const values := emitter.values.asSlice();
+  step := (usize)0;
+  while (step < sequence.len) {
+    const block := sequence[step];
+    const found := function.block(block);
+    if (found.exit == BlockExit.Branch) {
+      const edges := found.edges.asSlice();
+      const t0 := edges[(usize)0].block;
+      const t1 := edges[(usize)1].block;
+      const a0 := edges[(usize)0].arguments.len();
+      const a1 := edges[(usize)1].arguments.len();
+      chosen := ~(usize)0;
+      if (graph.dominates(t0, block) && a0 > (usize)0) {
+        if (try canHoistBranchArm(emitter._alloc, function, values, block, (usize)0)) { chosen = (usize)0; }
+      } else if (graph.dominates(t1, block) && a1 > (usize)0) {
+        if (try canHoistBranchArm(emitter._alloc, function, values, block, (usize)1)) { chosen = (usize)1; }
+      }
+      emitter.hoistArm.asMutSlice()[block] = chosen;
+    }
+    step = step + (usize)1;
+  }
+  return .Ok(true);
+}
+
+// Counts a use of `value` by the instruction at `position` of `block`.
+fn noteUse(emitter: &mut Emitter, value: u64, block: usize, position: usize) {
+  if (value == none()) { return; }
+  const at := (usize)value;
+  const seen := emitter.uses.asSlice()[at];
+  if (seen == (usize)0) {
+    emitter.firstBlock.asMutSlice()[at] = block;
+    emitter.firstPosition.asMutSlice()[at] = position;
+  }
+  if (block != ~(usize)0 && block == emitter.firstBlock.asSlice()[at]) {
+    const inBlk := emitter.sameBlockUses.asSlice()[at];
+    emitter.sameBlockUses.asMutSlice()[at] = inBlk + (usize)1;
+  }
+  emitter.uses.asMutSlice()[at] = seen + (usize)1;
+  emitter.userBlock.asMutSlice()[at] = block;
+  emitter.userPosition.asMutSlice()[at] = position;
+  return;
+}
+
+// Fills the emitter's uses from every block of `function`.
+fn countUses(emitter: &mut Emitter, function: &SsaFunction, sequence: &[usize]) -> Result<bool, AllocError> {
+  const values := function.valueCount();
+  try pushRepeated<usize>(&mut emitter.uses, (usize)0, values);
+  try pushRepeated<usize>(&mut emitter.userBlock, ~(usize)0, values);
+  try pushRepeated<usize>(&mut emitter.userPosition, ~(usize)0, values);
+  try pushRepeated<usize>(&mut emitter.firstBlock, ~(usize)0, values);
+  try pushRepeated<usize>(&mut emitter.firstPosition, ~(usize)0, values);
+  try pushRepeated<usize>(&mut emitter.sameBlockUses, (usize)0, values);
+  try pushRepeated<bool>(&mut emitter.deferred, false, values);
+  try pushRepeated<usize>(&mut emitter.readsFrom, ~(usize)0, values);
+  step := (usize)0;
+  while (step < sequence.len) {
+    const block := sequence[step];
+    const found := function.block(block);
+    const listed := found.instructions.asSlice();
+    position := (usize)0;
+    while (position < listed.len) {
+      const used := function.operandsOf(listed[position]);
+      at := (usize)0;
+      while (at < used.len) {
+        noteUse(emitter, used[at], block, position);
+        at = at + (usize)1;
+      }
+      position = position + (usize)1;
+    }
+    if (found.exit == BlockExit.Branch || found.exit == BlockExit.Return) {
+      noteUse(emitter, found.value, block, listed.len);
+      noteUse(emitter, found.secondValue, block, listed.len);
+      noteUse(emitter, found.thirdValue, block, listed.len);
+      noteUse(emitter, found.fourthValue, block, listed.len);
+    } else {
+      noteUse(emitter, found.value, ~(usize)0, ~(usize)0);
+      noteUse(emitter, found.secondValue, ~(usize)0, ~(usize)0);
+      noteUse(emitter, found.thirdValue, ~(usize)0, ~(usize)0);
+      noteUse(emitter, found.fourthValue, ~(usize)0, ~(usize)0);
+    }
+    // A jump (or a hoisted branch arm) assigns its arguments in the block itself, so a deferred
+    // value can go there; other branch/switch arms assign them in a block of their own.
+    const hoisted := (emitter.hoistArm.len() > block) ? (emitter.hoistArm.asSlice()[block]) : (~(usize)0);
+    const edges := found.edges.asSlice();
+    edge := (usize)0;
+    while (edge < edges.len) {
+      const passed := edges[edge].arguments.asSlice();
+      at := (usize)0;
+      while (at < passed.len) {
+        if (found.exit == BlockExit.Jump || (found.exit == BlockExit.Branch && edge == hoisted)) {
+          noteUse(emitter, passed[at], block, listed.len);
+        } else if (found.exit == BlockExit.Branch && hoisted != ~(usize)0 && edge != hoisted) {
+          const hoistedArgs := edges[hoisted].arguments.asSlice();
+          const hoistedParams := function.block(edges[hoisted].block).parameters.asSlice();
+          redirected := passed[at];
+          hi := (usize)0;
+          while (hi < hoistedArgs.len) {
+            if (hoistedArgs[hi] == redirected) {
+              redirected = hoistedParams[hi];
+              break;
+            }
+            hi = hi + (usize)1;
+          }
+          noteUse(emitter, redirected, ~(usize)0, ~(usize)0);
+        } else {
+          noteUse(emitter, passed[at], ~(usize)0, ~(usize)0);
+        }
+        at = at + (usize)1;
+      }
+      edge = edge + (usize)1;
+    }
+    step = step + (usize)1;
+  }
+  return .Ok(true);
+}
+
+// Whether `kind` is one lane (scalar <= 64-bit, or a native `v128` vector when `simd128` is on),
+// which a deferred value is.
+fn oneLane(kind: SsaKind, simd128: bool) -> bool {
+  if (kind.isUnit()) { return false; }
+  if (!kind.isVector()) { return kind.bits <= 64; }
+  if (!simd128) { return false; }
+  return wasmKind(kind, 32, true).isV128();
+}
+
+// The only instruction using this value, or usize.MAX when an exit, edge or other use
+// needs its declared lane layout.
+fn onlyUser(emitter: &Emitter, function: &SsaFunction, value: u64) -> usize {
+  const at := (usize)value;
+  if (emitter.uses.asSlice()[at] != (usize)1) { return ~(usize)0; }
+  const block := emitter.userBlock.asSlice()[at];
+  if (block == ~(usize)0) { return ~(usize)0; }
+  const instructions := function.block(block).instructions.asSlice();
+  const position := emitter.userPosition.asSlice()[at];
+  if (position >= instructions.len) { return ~(usize)0; }
+  return instructions[position];
+}
+
+// A mask of the available lane widths: 32 for i32 and 64 for i64. A load can read
+// either width when it divides the vector. A bitcast can supply its existing source words
+// until the next block, where edge assignments can overwrite a block parameter's local.
+fn availableWordBits(emitter: &Emitter, function: &SsaFunction, value: u64) -> usize {
+  const number := function.producerOf(value);
+  if (number == ~(usize)0 || emitter.uses.asSlice()[(usize)value] != (usize)1) { return (usize)0; }
+  const operation := function.instruction(number).operation;
+  match operation {
+    Operation.Load { isVolatile, .. } => {
+      if (!isVolatile) {
+        const size := function.kindOf(value).storeSize();
+        if (size % 8 == (usize)0) { return 32 | 64; }
+        if (size % 4 == (usize)0) { return 32; }
+      }
+    }, _ => {}
+  };
+  match operation {
+    Operation.Cast { operation } => {
+      if (operation == Cast.Bitcast) {
+        if (emitter.userBlock.asSlice()[(usize)value] != function.instruction(number).block) { return (usize)0; }
+        const source := function.kindOf(function.operandsOf(number)[0]);
+        if (source.isInteger() && source.isVector() && (source.bits == 32 || source.bits == 64)) { return source.bits; }
+      }
+    }, _ => {}
+  };
+  return (usize)0;
+}
+
+// When only the bytes reach memory, a bitwise operation can run on the source words.
+// Choose a common layout for both operands before either is emitted, keeping loads at
+// their original positions even when the destination overlaps a source.
+fn memoryWordBits(emitter: &Emitter, function: &SsaFunction, instruction: Instruction) -> usize {
+  const kind := instruction.kind;
+  if (emitter.simd128 || !emitter.trees || !kind.isVector() || !kind.isInteger() || (kind.bits != 8 && kind.bits != 16)) { return (usize)0; }
+  const user := onlyUser(emitter, function, instruction.result);
+  if (user == ~(usize)0) { return (usize)0; }
+  const usedBy := function.instruction(user);
+  match usedBy.operation {
+    Operation.Cast { operation } => {
+      if (operation == Cast.Bitcast) {
+        match instruction.operation {
+          Operation.Load { isVolatile, .. } => {
+            if (!isVolatile) {
+              const target := usedBy.kind;
+              if (target.isVector() && target.isInteger() && (target.bits == 32 || target.bits == 64)) { return target.bits; }
+            }
+          }, _ => {}
+        };
+      }
+    }, _ => {}
+  };
+  match usedBy.operation {
+    Operation.Store { isVolatile, .. } => {
+      if (!isVolatile) {
+        match instruction.operation {
+          Operation.Cast { operation } => {
+            if (operation == Cast.Bitcast) {
+              return availableWordBits(emitter, function, instruction.result);
+            }
+          }, _ => {}
+        };
+      }
+    }, _ => {}
+  };
+  match usedBy.operation {
+    Operation.Binary { operation } => {
+      if (operation != Binary.And && operation != Binary.Or && operation != Binary.Xor) { return (usize)0; }
+      const sink := onlyUser(emitter, function, usedBy.result);
+      if (sink == ~(usize)0) { return (usize)0; }
+      match function.instruction(sink).operation {
+        Operation.Store { isVolatile, .. } => {
+          if (!isVolatile) {
+            const operands := function.operandsOf(user);
+            const common := availableWordBits(emitter, function, operands[0]) & availableWordBits(emitter, function, operands[1]);
+            if ((common & 64) != (usize)0) { return 64; }
+            if ((common & 32) != (usize)0) { return 32; }
+          }
+        }, _ => {}
+      };
+    }, _ => {}
+  };
+  return (usize)0;
+}
+
+// Whether the body operation of `instruction` pushes each scalar operand in straight-line code,
+// so a deferred operand's code can go where it is pushed. The operands of any other instruction
+// are settled before it.
+fn takesDeferred(function: &SsaFunction, number: usize, instruction: Instruction, simd128: bool) -> bool {
+  const used := function.operandsOf(number);
+  return match instruction.operation {
+    Operation.Binary { .. } => oneLane(instruction.kind, simd128) && (!instruction.kind.isVector() || simd128),
+    Operation.Rotate { .. } => !instruction.kind.isVector() && oneLane(instruction.kind, simd128) && (instruction.kind.bits == 32 || instruction.kind.bits == 64),
+    Operation.Negate => oneLane(instruction.kind, simd128),
+    Operation.Compare { .. } => oneLane(function.kindOf(used[0]), simd128),
+    Operation.Select => oneLane(instruction.kind, simd128) && oneLane(function.kindOf(used[0]), simd128),
+    Operation.Cast { .. } => oneLane(instruction.kind, simd128) && oneLane(function.kindOf(used[0]), simd128),
+    Operation.Splat { .. } => simd128 && oneLane(instruction.kind, true),
+    Operation.Extract => simd128 && oneLane(function.kindOf(used[0]), true) && function.isBits(used[1]),
+    Operation.Insert => simd128 && oneLane(instruction.kind, true) && function.isBits(used[2]),
+    Operation.Shuffle { .. } => simd128 && oneLane(instruction.kind, true) && oneLane(function.kindOf(used[0]), true),
+    Operation.Extreme { .. } => simd128 && oneLane(instruction.kind, true),
+    Operation.SquareRoot => simd128 && oneLane(instruction.kind, true),
+    Operation.Reduce { .. } => simd128 && oneLane(function.kindOf(used[0]), true) && function.kindOf(used[0]).bits == (usize)1,
+    Operation.Saturate { .. } => simd128 && oneLane(instruction.kind, true) && (instruction.kind.bits == 8 || instruction.kind.bits == 16),
+    Operation.ArchIntrinsic { .. } => simd128 && oneLane(instruction.kind, true),
+    Operation.Load { .. } => true,
+    Operation.Store { .. } => true,
+    Operation.Offset { .. } => true,
+    Operation.Index => true,
+    Operation.Call { fixed, .. } => fixed == ~(usize)0,
+    Operation.CallIndirect { fixed, .. } => fixed == ~(usize)0,
+    Operation.WasmGlobalSet { .. } => true,
+    _ => false,
+  };
+}
+
+// Whether the result of the instruction at `position` of `block` is deferred to its sole use,
+// and with `from`, the position of the earliest operation its code would hold that reads state or
+// can trap, or `usize.MAX` without one.
+fn defers(emitter: &Emitter, instruction: Instruction, block: usize, position: usize, from: usize) -> bool {
+  if (!emitter.trees || instruction.result == none() || !oneLane(instruction.kind, emitter.simd128)) { return false; }
+  if (instruction.operation.hasSideEffects() || instruction.resultCount() != (usize)1) { return false; }
+  const result := (usize)instruction.result;
+  if (emitter.uses.asSlice()[result] != (usize)1 || emitter.userBlock.asSlice()[result] != block) { return false; }
+  const user := emitter.userPosition.asSlice()[result];
+  if (user <= position) { return false; }
+  if (from == ~(usize)0) { return true; }
+  return emitter.effectsBefore.asSlice()[user] == emitter.effectsBefore.asSlice()[from + (usize)1];
+}
+
+// Whether the multi-use result of `instruction` at `position` of `block` can be sunk to its first
+// use in `block` and emitted with `local.tee`, eliminating a `local.set` + `local.get` pair.
+fn defersTee(emitter: &Emitter, function: &SsaFunction, instruction: Instruction, block: usize, position: usize, from: usize) -> bool {
+  if (!emitter.trees || instruction.result == none() || !oneLane(instruction.kind, emitter.simd128)) { return false; }
+  if (instruction.operation.hasSideEffects() || instruction.resultCount() != (usize)1) { return false; }
+  const result := (usize)instruction.result;
+  if (emitter.uses.asSlice()[result] < 2) { return false; }
+  if (emitter.firstBlock.asSlice()[result] != block) { return false; }
+  const first := emitter.firstPosition.asSlice()[result];
+  const listed := function.block(block).instructions.asSlice();
+  if (first <= position || first > listed.len) { return false; }
+  const inBlock := emitter.sameBlockUses.asSlice()[result];
+  if (first < listed.len) {
+    const firstId := listed[first];
+    const firstInst := function.instruction(firstId);
+    if (!takesDeferred(function, firstId, firstInst, emitter.simd128)) { return false; }
+    // `Offset` may fold a local and `Cast` may be a no-op returning its operand without pushing.
+    match firstInst.operation {
+      Operation.Offset { .. } => { return false; },
+      Operation.Cast { .. } => { return false; },
+      _ => {},
+    };
+    // When `result` has later uses in the same block, `firstInst` must execute in place (not be
+    // deferred past them).
+    if (inBlock >= 2) {
+      if (!firstInst.operation.hasSideEffects() && firstInst.result != none()) {
+        const fRes := (usize)firstInst.result;
+        if (emitter.firstBlock.asSlice()[fRes] == block) { return false; }
+      }
+    }
+  }
+  if (from == ~(usize)0) { return true; }
+  // When `inBlock == 1` and `first` might itself defer to block exit, guard against side effects
+  // all the way to `listed.length`.
+  const limit := (inBlock == (usize)1 && first < listed.len) ? (listed.len) : (first);
+  return emitter.effectsBefore.asSlice()[limit] == emitter.effectsBefore.asSlice()[from + (usize)1];
+}
+
+struct SlotBackEdge {
+  headerPoint: usize,
+  latchPoint: usize,
+};
+
+struct SlotInterval {
+  start: usize,
+  end: usize,
+};
+
+struct ReusableWasmSlot {
+  offset: u64,
+  size: u64,
+  align: u64,
+  freeAfter: usize,
+};
+
+fn alignFrameUp(value: u64, align: u64) -> u64 {
+  if (align <= 1) { return value; }
+  const rem := value % align;
+  if (rem == 0) { return value; }
+  return value + (align - rem);
+}
+
+fn slotUseKind(operation: Operation, operand: usize) -> usize {
+  // Returns 0 for address derivation (`Offset`/`Index` base), 1 for memory/call use, 2 for escape.
+  return match operation {
+    Operation.Offset { .. } => (usize)0,
+    Operation.Index => (operand == (usize)0) ? ((usize)0) : (2),
+    Operation.Load { .. } => (usize)1,
+    Operation.Store { .. } => (operand == (usize)1) ? ((usize)1) : (2),
+    Operation.Fill { .. } => (usize)1,
+    Operation.CopyBytes { .. } => (usize)1,
+    Operation.CopyCounted => (operand < 2) ? ((usize)1) : (2),
+    Operation.FillCounted => (operand == (usize)0) ? ((usize)1) : (2),
+    Operation.AtomicLoad => (usize)1,
+    Operation.AtomicStore => (operand == (usize)1) ? ((usize)1) : (2),
+    Operation.AtomicModify { .. } => (operand == (usize)0) ? ((usize)1) : (2),
+    Operation.CompareExchange => (operand == (usize)0) ? ((usize)1) : (2),
+    Operation.WasmWait => (operand == (usize)0) ? ((usize)1) : (2),
+    Operation.WasmNotify => (operand == (usize)0) ? ((usize)1) : (2),
+    Operation.Call { .. } => (usize)1,
+    Operation.CallIndirect { .. } => (operand != (usize)0) ? ((usize)1) : (2),
+    _ => 2,
+  };
+}
+
+fn extendSlotForLoops(iv: &mut SlotInterval, loops: &[SlotBackEdge]) -> bool {
+  changed := false;
+  at := (usize)0;
+  while (at < loops.len) {
+    const lp := loops[at];
+    if (iv.start <= lp.headerPoint && iv.end >= lp.headerPoint && iv.end < lp.latchPoint) {
+      iv.end = lp.latchPoint;
+      changed = true;
+    }
+    if (iv.start > lp.headerPoint && iv.start <= lp.latchPoint && iv.end > lp.latchPoint) {
+      iv.start = lp.headerPoint;
+      changed = true;
+    }
+    at = at + (usize)1;
+  }
+  return changed;
+}
+
+// Plans shared frame offsets for `SlotStart`/`SlotEnd`-marked stack slots with disjoint live
+// ranges. Slots with missing/unbalanced markers, derived address escapes, uses outside their
+// `[SlotStart, SlotEnd]` span, or any function using `FrameAddress`/`DynamicSlot`/SP get dedicated
+// unshared offsets.
+fn planSlotOffsets(emitter: &mut Emitter, function: &SsaFunction, sequence: &[usize]) -> Result<bool, AllocError> {
+  const slotCount := function.slotCount();
+  try pushRepeated<u64>(&mut emitter.slotOffsets, ~(u64)0, slotCount);
+  if (!emitter.trees || slotCount <= (usize)1) { return .Ok(true); }
+
+  const blockCount := function.blockCount();
+  rpoRank := try Vec<usize>.withCapacity(emitter._alloc, blockCount);
+  blockStart := try Vec<usize>.withCapacity(emitter._alloc, blockCount);
+  blockExit := try Vec<usize>.withCapacity(emitter._alloc, blockCount);
+  try pushRepeated<usize>(&mut rpoRank, ~(usize)0, blockCount);
+  try pushRepeated<usize>(&mut blockStart, (usize)0, blockCount);
+  try pushRepeated<usize>(&mut blockExit, (usize)0, blockCount);
+
+  pt := (usize)0;
+  step := (usize)0;
+  while (step < sequence.len) {
+    const b := sequence[step];
+    rpoRank.asMutSlice()[b] = step;
+    blockStart.asMutSlice()[b] = pt;
+    const listed := function.block(b).instructions.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      if (!function.instruction(listed[at]).removed) { pt = pt + (usize)1; }
+      at = at + (usize)1;
+    }
+    blockExit.asMutSlice()[b] = pt;
+    pt = pt + (usize)1;
+    step = step + (usize)1;
+  }
+
+  backEdges := Vec<SlotBackEdge>.new(emitter._alloc);
+  step = (usize)0;
+  while (step < sequence.len) {
+    const u := sequence[step];
+    const uRank := rpoRank.asSlice()[u];
+    const edges := function.block(u).edges.asSlice();
+    ei := (usize)0;
+    while (ei < edges.len) {
+      const target := edges[ei].block;
+      if (target < blockCount) {
+        const tRank := rpoRank.asSlice()[target];
+        if (tRank != ~(usize)0 && tRank <= uRank) {
+          try backEdges.push((SlotBackEdge){
+            .headerPoint = blockStart.asSlice()[target],
+            .latchPoint = blockExit.asSlice()[u],
+          });
+        }
+      }
+      ei = ei + (usize)1;
+    }
+    step = step + (usize)1;
+  }
+
+  const valueCount := function.valueCount();
+  derived := try Vec<usize>.withCapacity(emitter._alloc, valueCount);
+  try pushRepeated<usize>(&mut derived, ~(usize)0, valueCount);
+
+  used := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  hasStart := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  hasEnd := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  hasUse := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  passedToCall := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  bad := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  earliestStart := try Vec<usize>.withCapacity(emitter._alloc, slotCount);
+  latestEnd := try Vec<usize>.withCapacity(emitter._alloc, slotCount);
+  firstUse := try Vec<usize>.withCapacity(emitter._alloc, slotCount);
+  lastUse := try Vec<usize>.withCapacity(emitter._alloc, slotCount);
+  try pushRepeated<bool>(&mut used, false, slotCount);
+  try pushRepeated<bool>(&mut hasStart, false, slotCount);
+  try pushRepeated<bool>(&mut hasEnd, false, slotCount);
+  try pushRepeated<bool>(&mut hasUse, false, slotCount);
+  try pushRepeated<bool>(&mut passedToCall, false, slotCount);
+  try pushRepeated<bool>(&mut bad, false, slotCount);
+  try pushRepeated<usize>(&mut earliestStart, ~(usize)0, slotCount);
+  try pushRepeated<usize>(&mut latestEnd, (usize)0, slotCount);
+  try pushRepeated<usize>(&mut firstUse, ~(usize)0, slotCount);
+  try pushRepeated<usize>(&mut lastUse, (usize)0, slotCount);
+
+  curPt := (usize)0;
+  step = (usize)0;
+  while (step < sequence.len) {
+    const b := sequence[step];
+    const found := function.block(b);
+    const listed := found.instructions.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      const id := listed[at];
+      const inst := function.instruction(id);
+      at = at + (usize)1;
+      if (inst.removed) { continue; }
+      const ops := function.operandsOf(id);
+      match inst.operation {
+        Operation.FrameAddress => { return .Ok(true); },
+        Operation.DynamicSlot { .. } => { return .Ok(true); },
+        Operation.StackSave => { return .Ok(true); },
+        Operation.StackRestore => { return .Ok(true); },
+        Operation.WasmGlobalGet { index } => { if (index == (usize)0) { return .Ok(true); } },
+        Operation.SlotAddress { slot } => {
+          if (slot < slotCount) {
+            used.asMutSlice()[slot] = true;
+            if (inst.result != none()) { derived.asMutSlice()[(usize)inst.result] = slot; }
+          }
+        },
+        Operation.Offset { .. } => {
+          if (ops.len >= (usize)1 && ops[(usize)0] != none() && inst.result != none()) {
+            const from := derived.asSlice()[(usize)ops[(usize)0]];
+            derived.asMutSlice()[(usize)inst.result] = from;
+          }
+        },
+        Operation.Index => {
+          if (ops.len >= (usize)1 && ops[(usize)0] != none() && inst.result != none()) {
+            const from := derived.asSlice()[(usize)ops[(usize)0]];
+            derived.asMutSlice()[(usize)inst.result] = from;
+          }
+          if (ops.len >= 2 && ops[(usize)1] != none()) {
+            const idxFrom := derived.asSlice()[(usize)ops[(usize)1]];
+            if (idxFrom != ~(usize)0) { bad.asMutSlice()[idxFrom] = true; }
+          }
+        },
+        Operation.SlotStart { slot } => {
+          if (slot < slotCount) {
+            hasStart.asMutSlice()[slot] = true;
+            if (curPt < earliestStart.asSlice()[slot]) { earliestStart.asMutSlice()[slot] = curPt; }
+            if (curPt > latestEnd.asSlice()[slot]) { latestEnd.asMutSlice()[slot] = curPt; }
+          }
+        },
+        Operation.SlotEnd { slot } => {
+          if (slot < slotCount) {
+            hasEnd.asMutSlice()[slot] = true;
+            if (curPt > latestEnd.asSlice()[slot]) { latestEnd.asMutSlice()[slot] = curPt; }
+          }
+        },
+        _ => {
+          oi := (usize)0;
+          while (oi < ops.len) {
+            if (ops[oi] != none()) {
+              const from := derived.asSlice()[(usize)ops[oi]];
+              if (from != ~(usize)0) {
+                const uk := slotUseKind(inst.operation, oi);
+                if (uk == 2) {
+                  bad.asMutSlice()[from] = true;
+                } else if (uk == (usize)1) {
+                  hasUse.asMutSlice()[from] = true;
+                  if (curPt < firstUse.asSlice()[from]) { firstUse.asMutSlice()[from] = curPt; }
+                  if (curPt > lastUse.asSlice()[from]) { lastUse.asMutSlice()[from] = curPt; }
+                  match inst.operation {
+                    Operation.Call { .. } => { passedToCall.asMutSlice()[from] = true; },
+                    Operation.CallIndirect { .. } => { passedToCall.asMutSlice()[from] = true; },
+                    _ => {},
+                  };
+                }
+              }
+            }
+            oi = oi + (usize)1;
+          }
+        },
+      };
+      curPt = curPt + (usize)1;
+    }
+    exitVals: [4]u64 = { found.value, found.secondValue, found.thirdValue, found.fourthValue };
+    xi := (usize)0;
+    while (xi < 4) {
+      if (exitVals[xi] != none()) {
+        const from := derived.asSlice()[(usize)exitVals[xi]];
+        if (from != ~(usize)0) { bad.asMutSlice()[from] = true; }
+      }
+      xi = xi + (usize)1;
+    }
+    const edges := found.edges.asSlice();
+    ei := (usize)0;
+    while (ei < edges.len) {
+      const args := edges[ei].arguments.asSlice();
+      ai := (usize)0;
+      while (ai < args.len) {
+        if (args[ai] != none()) {
+          const from := derived.asSlice()[(usize)args[ai]];
+          if (from != ~(usize)0) { bad.asMutSlice()[from] = true; }
+        }
+        ai = ai + (usize)1;
+      }
+      ei = ei + (usize)1;
+    }
+    curPt = curPt + (usize)1;
+    step = step + (usize)1;
+  }
+
+  intervals := try Vec<SlotInterval>.withCapacity(emitter._alloc, slotCount);
+  colorable := Vec<usize>.new(emitter._alloc);
+  unmarkedColorable := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  try pushRepeated<bool>(&mut unmarkedColorable, false, slotCount);
+  s := (usize)0;
+  while (s < slotCount) {
+    iv := (SlotInterval){ .start = (usize)0, .end = (usize)0 };
+    const markedOk := used.asSlice()[s] && !bad.asSlice()[s]
+    && hasStart.asSlice()[s] && hasEnd.asSlice()[s]
+    && earliestStart.asSlice()[s] <= latestEnd.asSlice()[s]
+    && (!hasUse.asSlice()[s]
+      || (earliestStart.asSlice()[s] <= firstUse.asSlice()[s]
+      && lastUse.asSlice()[s] <= latestEnd.asSlice()[s]));
+    if (markedOk) {
+      iv = (SlotInterval){ .start = earliestStart.asSlice()[s], .end = latestEnd.asSlice()[s] };
+      try colorable.push(s);
+    } else if (used.asSlice()[s] && !bad.asSlice()[s] && !passedToCall.asSlice()[s] && hasUse.asSlice()[s]) {
+      iv = (SlotInterval){ .start = firstUse.asSlice()[s], .end = lastUse.asSlice()[s] };
+      unmarkedColorable.asMutSlice()[s] = true;
+      try colorable.push(s);
+    }
+    try intervals.push(iv);
+    s = s + (usize)1;
+  }
+
+  if (colorable.len() < 2) { return .Ok(true); }
+
+  const loops := backEdges.asSlice();
+  if (loops.len > (usize)0) {
+    const ivMut := intervals.asMutSlice();
+    const cSlice := colorable.asSlice();
+    again := true;
+    while (again) {
+      again = false;
+      ci := (usize)0;
+      while (ci < cSlice.len) {
+        const slotIdx := cSlice[ci];
+        if (extendSlotForLoops(&mut ivMut[slotIdx], loops)) { again = true; }
+        // Without `SlotStart`/`SlotEnd` markers proving intra-iteration death, a slot used inside
+        // a loop could carry state across the back-edge; expand it to cover any enclosing loop.
+        if (unmarkedColorable.asSlice()[slotIdx]) {
+          li := (usize)0;
+          while (li < loops.len) {
+            const lp := loops[li];
+            if (ivMut[slotIdx].start >= lp.headerPoint && ivMut[slotIdx].end <= lp.latchPoint) {
+              if (ivMut[slotIdx].start > lp.headerPoint) {
+                ivMut[slotIdx].start = lp.headerPoint;
+                again = true;
+              }
+              if (ivMut[slotIdx].end < lp.latchPoint) {
+                ivMut[slotIdx].end = lp.latchPoint;
+                again = true;
+              }
+            }
+            li = li + (usize)1;
+          }
+        }
+        ci = ci + (usize)1;
+      }
+    }
+  }
+
+  isColorable := try Vec<bool>.withCapacity(emitter._alloc, slotCount);
+  try pushRepeated<bool>(&mut isColorable, false, slotCount);
+  const cSlice := colorable.asSlice();
+  ci := (usize)0;
+  while (ci < cSlice.len) {
+    isColorable.asMutSlice()[cSlice[ci]] = true;
+    ci = ci + (usize)1;
+  }
+
+  // Place uncolorable used slots first at dedicated offsets.
+  frameSize: u64 = 0;
+  s = (usize)0;
+  while (s < slotCount) {
+    if (used.asSlice()[s] && !isColorable.asSlice()[s]) {
+      const declared := function.slot(s);
+      const align: u64 = (declared.alignment == 0) ? 1ULL : declared.alignment;
+      const off := alignFrameUp(frameSize, align);
+      emitter.slotOffsets.asMutSlice()[s] = off;
+      frameSize = off + declared.size;
+    }
+    s = s + (usize)1;
+  }
+
+  // Sort colorable slots by `(start ASC, size DESC)`.
+  const order := colorable.asMutSlice();
+  const ivSlice := intervals.asSlice();
+  k := (usize)1;
+  while (k < order.len) {
+    const key := order[k];
+    const keyStart := ivSlice[key].start;
+    const keySize := function.slot(key).size;
+    j := k;
+    while (j > (usize)0) {
+      const prev := order[j - (usize)1];
+      const prevStart := ivSlice[prev].start;
+      const prevSize := function.slot(prev).size;
+      if (prevStart > keyStart || (prevStart == keyStart && prevSize < keySize)) {
+        order[j] = prev;
+        j = j - (usize)1;
+      } else {
+        break;
+      }
+    }
+    order[j] = key;
+    k = k + (usize)1;
+  }
+
+  // Best-fit greedy interval coloring for colorable slots.
+  pool := Vec<ReusableWasmSlot>.new(emitter._alloc);
+  k = (usize)0;
+  while (k < order.len) {
+    const idx := order[k];
+    const declared := function.slot(idx);
+    const sz := declared.size;
+    const align: u64 = (declared.alignment == 0) ? 1ULL : declared.alignment;
+    const iv := ivSlice[idx];
+    const poolMut := pool.asMutSlice();
+    best := ~(usize)0;
+    bestSize := ~(u64)0;
+    pIdx := (usize)0;
+    while (pIdx < poolMut.len) {
+      const aligned := poolMut[pIdx].align >= align || (align <= 16 && (align <= 1 || poolMut[pIdx].offset % align == 0));
+      if (poolMut[pIdx].freeAfter < iv.start && poolMut[pIdx].size >= sz && aligned && poolMut[pIdx].size < bestSize) {
+        best = pIdx;
+        bestSize = poolMut[pIdx].size;
+      }
+      pIdx = pIdx + (usize)1;
+    }
+    if (best != ~(usize)0) {
+      emitter.slotOffsets.asMutSlice()[idx] = poolMut[best].offset;
+      poolMut[best].freeAfter = iv.end;
+    } else {
+      const off := alignFrameUp(frameSize, align);
+      emitter.slotOffsets.asMutSlice()[idx] = off;
+      frameSize = off + sz;
+      try pool.push((ReusableWasmSlot){ .offset = off, .size = sz, .align = align, .freeAfter = iv.end });
+    }
+    k = k + (usize)1;
+  }
+  return .Ok(true);
+}
+
+fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool) -> Result<bool, WasmError> {
+  const bits := function.addressBits;
+  const sequence := graph.reversePostorder();
+  emitter := (Emitter){
+    ._alloc = body.allocator(), .values = Vec<u64>.new(body.allocator()), .blocks = Vec<usize>.new(body.allocator()), .slots = Vec<u64>.new(body.allocator()), .slotOffsets = Vec<u64>.new(body.allocator()), .vaArg = none(), .addressBits = bits, .place = 0,
+    .trees = trees, .simd128 = simd128, .uses = Vec<usize>.new(body.allocator()), .userBlock = Vec<usize>.new(body.allocator()), .userPosition = Vec<usize>.new(body.allocator()),
+    .firstBlock = Vec<usize>.new(body.allocator()), .firstPosition = Vec<usize>.new(body.allocator()), .sameBlockUses = Vec<usize>.new(body.allocator()),
+    .deferred = Vec<bool>.new(body.allocator()), .readsFrom = Vec<usize>.new(body.allocator()), .effectsBefore = Vec<usize>.new(body.allocator()), .hoistArm = Vec<usize>.new(body.allocator())
+  };
+  try lift(pushRepeated<u64>(&mut emitter.values, none(), function.valueCount()));
+  try lift(pushRepeated<u64>(&mut emitter.slots, none(), function.slotCount()));
+  try lift(planSlotOffsets(&mut emitter, function, sequence));
+  try lift(body.result(wasmKind(function.result, bits, simd128)));
+  if (!function.secondResultKind.isUnit()) {
+    try lift(body.addResult(wasmKind(function.secondResultKind, bits, simd128)));
+    try lift(body.addResult(wasmKind(function.thirdResultKind, bits, simd128)));
+    try lift(body.addResult(wasmKind(function.fourthResultKind, bits, simd128)));
+  }
+  const arguments := function.arguments.asSlice();
+  at := (usize)0;
+  while (at < arguments.len) {
+    const made := try lift(body.parameter(wasmKind(function.kindOf(arguments[at]), bits, simd128)));
+    emitter.values.asMutSlice()[(usize)arguments[at]] = made;
+    at = at + (usize)1;
+  }
+  if (function.variadic) {
+    emitter.vaArg = try lift(body.parameter(Kind.integer(bits)));
+  }
+  const count := function.blockCount();
+  at = (usize)0;
+  while (at < count) {
+    try lift(emitter.blocks.push(try lift(wasm_body.newBlock(body))));
+    at = at + (usize)1;
+  }
+  // A block parameter is a variable; the parameters of one web share their leader's
+  // (`SsaWebs`), which is made first.
+  webs := Vec<u64>.new(body.allocator());
+  if (trees) { webs = try lift(ssa_webs.of(body.allocator(), function, graph)); }
+  pass := (usize)0;
+  while (pass < 2) {
+    at = (usize)0;
+    while (at < sequence.len) {
+      const parameters := function.block(sequence[at]).parameters.asSlice();
+      position := (usize)0;
+      while (position < parameters.len) {
+        const parameter := parameters[position];
+        leader := none();
+        if (trees) { leader = webs.asSlice()[(usize)parameter]; }
+        if (pass == (usize)0 && (leader == none() || leader == parameter)) {
+          const made := try lift(wasm_body.variable(body, wasmKind(function.kindOf(parameter), bits, simd128)));
+          emitter.values.asMutSlice()[(usize)parameter] = made;
+        }
+        if (pass == (usize)1 && leader != none() && leader != parameter) {
+          const led := emitter.values.asSlice()[(usize)leader];
+          emitter.values.asMutSlice()[(usize)parameter] = led;
+        }
+        position = position + (usize)1;
+      }
+      at = at + (usize)1;
+    }
+    pass = pass + (usize)1;
+  }
+  if (trees) {
+    try lift(computeHoistArms(&mut emitter, function, graph, sequence));
+    try lift(countUses(&mut emitter, function, sequence));
+  }
+  at = (usize)0;
+  while (at < sequence.len) {
+    try emitBlock(body, function, graph, &mut emitter, sequence[at]);
+    at = at + (usize)1;
+  }
+  return .Ok(true);
+}
+
+fn locate(body: &mut Body, emitter: &mut Emitter, place: u64) -> Result<bool, AllocError> {
+  if (place == 0 || place == emitter.place) { return .Ok(true); }
+  emitter.place = place;
+  try wasm_body.locate(body, place);
+  return .Ok(true);
+}
+
+fn emitBlock(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, emitter: &mut Emitter, block: usize) -> Result<bool, WasmError> {
+  const found := function.block(block);
+  try lift(locate(body, emitter, found.startPlace));
+  try lift(wasm_body.startBlock(body, emitter.blocks.asSlice()[block]));
+  const listed := found.instructions.asSlice();
+  at := (usize)0;
+  if (emitter.trees) {
+    emitter.effectsBefore.clear();
+    effects := (usize)0;
+    try lift(emitter.effectsBefore.push(effects));
+    while (at < listed.len) {
+      if (function.instruction(listed[at]).operation.hasSideEffects()) { effects = effects + (usize)1; }
+      try lift(emitter.effectsBefore.push(effects));
+      at = at + (usize)1;
+    }
+    at = (usize)0;
+  }
+  while (at < listed.len) {
+    const instruction := function.instruction(listed[at]);
+    try lift(locate(body, emitter, instruction.place));
+    try emitInstruction(body, function, graph, emitter, listed[at], instruction, block, at);
+    at = at + (usize)1;
+  }
+  try lift(locate(body, emitter, found.place));
+  try emitExit(body, function, emitter, block, found);
+  return .Ok(true);
+}
+
+// The body value of `value`: the one made for it, or a constant made now.
+fn operand(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, value: u64) -> Result<u64, AllocError> {
+  if (value == none()) { return .Ok(none()); }
+  const made := emitter.values.asSlice()[(usize)value];
+  if (made != none()) { return .Ok(made); }
+  if (!function.isConstant(value)) { return compiler_bug.panic("WasmEmission: a value used before its definition"); }
+  const kind := function.kindOf(value);
+  const constant := function.constantOf(value);
+  const wasm := wasmKind(kind, emitter.addressBits, emitter.simd128);
+  handle := none();
+  if (constant.form == ConstantForm.Bits) {
+    handle = try wasm_body.constant(body, wasm, constant.low, constant.high);
+  } else if (constant.form == ConstantForm.Link) {
+    handle = try wasm_body.linkConstant(body, function.symbolName(constant.symbol));
+  } else {
+    handle = try wasm_body.symbolAddress(body, function.symbolName(constant.symbol), constant.low, constant.form == ConstantForm.ThreadLocal);
+  }
+  emitter.values.asMutSlice()[(usize)value] = handle;
+  return .Ok(handle);
+}
+
+fn operands(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, instruction: usize) -> Result<Vec<u64>, AllocError> {
+  const listed := function.operandsOf(instruction);
+  out := try Vec<u64>.withCapacity(emitter._alloc, listed.len);
+  at := (usize)0;
+  while (at < listed.len) {
+    try out.push(try operand(body, function, emitter, listed[at]));
+    at = at + (usize)1;
+  }
+  return .Ok(out);
+}
+
+// An upper bound for a scalar integer from its bit width, constant masks, shifts, comparisons,
+// selects, narrowing/zero-extending casts, or acyclic block parameter inputs.
+fn maskedBound(function: &SsaFunction, graph: &SsaGraph, value: u64, depth: usize) -> u64 {
+  if (function.isBits(value)) { return masked(function.constantOf(value).low, function.kindOf(value).bits); }
+  const valKind := function.kindOf(value);
+  const kindBound := (valKind.isInteger() && !valKind.isVector() && valKind.bits > (usize)0 && valKind.bits < 64) ? (masked(~(u64)0, valKind.bits)) : (~(u64)0);
+  const val := function.value(value);
+  if (val.definition == Definition.Parameter) {
+    if (depth == (usize)0) { return kindBound; }
+    const preds := graph.predecessorsOf(val.owner);
+    if (preds.len == (usize)0) { return kindBound; }
+    maxBound: u64 = 0;
+    sawNonSelf := false;
+    pi := (usize)0;
+    while (pi < preds.len) {
+      const edges := function.block(preds[pi]).edges.asSlice();
+      ei := (usize)0;
+      while (ei < edges.len) {
+        if (edges[ei].block == val.owner && val.index < edges[ei].arguments.len()) {
+          const arg := edges[ei].arguments.asSlice()[val.index];
+          if (arg != value) {
+            sawNonSelf = true;
+            const b := maskedBound(function, graph, arg, depth - (usize)1);
+            if (b > maxBound) { maxBound = b; }
+            if (maxBound >= kindBound) { return kindBound; }
+          }
+        }
+        ei = ei + (usize)1;
+      }
+      pi = pi + (usize)1;
+    }
+    if (sawNonSelf && maxBound < kindBound) { return maxBound; }
+    return kindBound;
+  }
+  const producer := function.producerOf(value);
+  if (producer == ~(usize)0) { return kindBound; }
+  const operands := function.operandsOf(producer);
+  match function.instruction(producer).operation {
+    Operation.Binary { operation } => {
+      if (operation == Binary.And) {
+        bound := kindBound;
+        if (function.isBits(operands[0])) {
+          const c := masked(function.constantOf(operands[0]).low, valKind.bits);
+          if (c < bound) { bound = c; }
+        }
+        if (function.isBits(operands[1])) {
+          const c := masked(function.constantOf(operands[1]).low, valKind.bits);
+          if (c < bound) { bound = c; }
+        }
+        return bound;
+      } else if (operation == Binary.LShr) {
+        if (function.isBits(operands[1]) && valKind.isInteger() && !valKind.isVector() && valKind.bits > (usize)0 && valKind.bits <= 64) {
+          const shift := function.constantOf(operands[1]).low;
+          if (shift < (u64)valKind.bits) {
+            const shifted := masked(~(u64)0, valKind.bits) >> (u32)shift;
+            if (shifted < kindBound) { return shifted; }
+          }
+        }
+      } else if (operation == Binary.Shl) {
+        if (depth > (usize)0 && function.isBits(operands[1]) && valKind.isInteger() && !valKind.isVector() && valKind.bits > (usize)0 && valKind.bits <= 64) {
+          const shift := function.constantOf(operands[1]).low;
+          if (shift < (u64)valKind.bits) {
+            const b0 := maskedBound(function, graph, operands[0], depth - (usize)1);
+            if (b0 <= (kindBound >> (u32)shift)) {
+              const shifted := b0 << (u32)shift;
+              if (shifted < kindBound) { return shifted; }
+            }
+          }
+        }
+      } else if (operation == Binary.Or || operation == Binary.Xor) {
+        if (depth > (usize)0 && valKind.isInteger() && !valKind.isVector() && valKind.bits > (usize)0 && valKind.bits <= 64) {
+          m := maskedBound(function, graph, operands[0], depth - (usize)1) | maskedBound(function, graph, operands[1], depth - (usize)1);
+          m = m | (m >> 1);
+          m = m | (m >> 2);
+          m = m | (m >> 4);
+          m = m | (m >> 8);
+          m = m | (m >> 16);
+          m = m | (m >> 32);
+          if (m < kindBound) { return m; }
+        }
+      }
+    },
+    Operation.Compare { .. } => { return 1; },
+    Operation.Select => {
+      if (depth > (usize)0) {
+        const b1 := maskedBound(function, graph, operands[1], depth - (usize)1);
+        const b2 := maskedBound(function, graph, operands[2], depth - (usize)1);
+        const m := (b1 > b2) ? (b1) : (b2);
+        if (m < kindBound) { return m; }
+      }
+    },
+    Operation.Cast { operation } => {
+      if (depth > (usize)0 && (operation == Cast.Trunc || operation == Cast.ZExt) && function.kindOf(operands[0]).bits <= 64) {
+        const inner := maskedBound(function, graph, operands[0], depth - (usize)1);
+        if (inner < kindBound) { return inner; }
+      }
+    },
+    _ => {},
+  };
+  return kindBound;
+}
+
+fn emitCallResults(body: &mut Body, emitter: &mut Emitter, instruction: Instruction, symbol: &[u8], callee: u64, args: &[u64]) -> Result<u64, AllocError> {
+  kinds: [4]Kind = {
+    wasmKind(instruction.kind, emitter.addressBits, emitter.simd128),
+    wasmKind(instruction.secondKind, emitter.addressBits, emitter.simd128),
+    wasmKind(instruction.thirdKind, emitter.addressBits, emitter.simd128),
+    wasmKind(instruction.fourthKind, emitter.addressBits, emitter.simd128)
+  };
+  const count := instruction.resultCount();
+  kindSl: &[Kind] = { .ptr = &kinds[0], .len = count };
+  const handles := try wasm_body.callResults(body, symbol, callee, args, kindSl);
+  at := (usize)1;
+  while (at < count) {
+    emitter.values.asMutSlice()[(usize)instruction.result + at] = handles.asSlice()[at];
+    at = at + (usize)1;
+  }
+  return .Ok(handles.asSlice()[(usize)0]);
+}
+
+fn emitInstruction(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, emitter: &mut Emitter, number: usize, instruction: Instruction, block: usize,
+  position: usize) -> Result<bool, WasmError> {
+  const made := try lift(operands(body, function, emitter, number));
+  const of := made.asSlice();
+  const kind := wasmKind(instruction.kind, emitter.addressBits, emitter.simd128);
+  result := none();
+  second := none();
+  deferring := false;
+  deferringTee := false;
+  from := ~(usize)0;
+  if (emitter.trees) {
+    const used := function.operandsOf(number);
+    at := (usize)0;
+    if (!takesDeferred(function, number, instruction, emitter.simd128)) {
+      wasm_body.soleUse(body, none());
+      while (at < of.len) {
+        try lift(wasm_body.settle(body, of[at]));
+        at = at + (usize)1;
+      }
+    } else {
+      // The instruction's code holds what its still-deferred operands' does.
+      while (at < used.len) {
+        if (used[at] != none() && emitter.deferred.asSlice()[(usize)used[at]] && wasm_body.isDeferred(body, of[at])) {
+          const earliest := emitter.readsFrom.asSlice()[(usize)used[at]];
+          if (earliest < from) { from = earliest; }
+        }
+        at = at + (usize)1;
+      }
+    }
+    if (from == ~(usize)0 && (instruction.operation.readsState() || function.mayTrap(number))) { from = position; }
+    deferring = defers(emitter, instruction, block, position, from);
+    if (!deferring) {
+      deferringTee = defersTee(emitter, function, instruction, block, position, from);
+      deferring = deferringTee;
+    }
+    if (deferring) { wasm_body.beginDeferred(body); }
+  }
+  match instruction.operation {
+    Operation.Binary { operation } => {
+      fits := false;
+      if (operation == Binary.Shl && emitter.trees && kind.elements == (usize)0 && kind.bits < 32) {
+        const args := function.operandsOf(number);
+        const shift := maskedBound(function, graph, args[1], 3);
+        if (shift < (u64)kind.bits) {
+          fits = maskedBound(function, graph, args[0], 3) <= (masked(~(u64)0, kind.bits) >> (u32)shift);
+        }
+      } else if (operation == Binary.Sub && emitter.trees && kind.elements == (usize)0 && kind.bits > (usize)1 && kind.bits < 32
+        && instruction.result != none()) {
+        // For normalized unsigned `x` of `bits < 32` and constants `lo, span` with `lo + span <= maxVal`
+        // (or `<= maxVal + 1` for `<u`/`>=u`), `((x - lo) & maxVal) <=u span` equals `(x - lo) <=u span`
+        // in 32-bit unsigned arithmetic because any borrow wraps above `2^32 - maxVal > span`.
+        const res := (usize)instruction.result;
+        const args := function.operandsOf(number);
+        if (emitter.uses.asSlice()[res] == (usize)1 && function.isBits(args[1])) {
+          const ub := emitter.userBlock.asSlice()[res];
+          const up := emitter.userPosition.asSlice()[res];
+          if (ub < function.blockCount()) {
+            const uInsts := function.block(ub).instructions.asSlice();
+            if (up < uInsts.len) {
+              const uId := uInsts[up];
+              match function.instruction(uId).operation {
+                Operation.Compare { predicate } => {
+                  const uOps := function.operandsOf(uId);
+                  if (uOps.len == 2) {
+                    spanVal := none();
+                    cmpPred := predicate;
+                    if (uOps[0] == instruction.result && function.isBits(uOps[1])) {
+                      spanVal = uOps[1];
+                    } else if (uOps[1] == instruction.result && function.isBits(uOps[0])) {
+                      spanVal = uOps[0];
+                      cmpPred = match predicate {
+                        Predicate.Ule => Predicate.Uge,
+                        Predicate.Uge => Predicate.Ule,
+                        Predicate.Ult => Predicate.Ugt,
+                        Predicate.Ugt => Predicate.Ult,
+                        _ => predicate,
+                      };
+                    }
+                    if (spanVal != none()) {
+                      const maxVal := masked(~(u64)0, kind.bits);
+                      const lo := masked(function.constantOf(args[1]).low, kind.bits);
+                      const span := masked(function.constantOf(spanVal).low, kind.bits);
+                      if ((cmpPred == Predicate.Ule || cmpPred == Predicate.Ugt) && lo <= maxVal - span) {
+                        fits = true;
+                      } else if ((cmpPred == Predicate.Ult || cmpPred == Predicate.Uge) && lo + span <= maxVal + 1) {
+                        fits = true;
+                      }
+                    }
+                  }
+                }, _ => {}
+              };
+            }
+          }
+        }
+      }
+      result = try wasm_body.binary(body, operation, of[0], of[1], fits);
+    },
+    Operation.Negate => { result = try lift(wasm_body.negate(body, of[0])); },
+    Operation.Compare { predicate } => { result = try lift(wasm_body.compare(body, predicate, of[0], of[1])); },
+    Operation.Select => { result = try lift(wasm_body.select(body, of[0], of[1], of[2])); },
+    Operation.Cast { operation } => {
+      const source := body.kindOf(of[0]);
+      const loadedAsTarget := instruction.kind.isVector() && source.elements == kind.elements && source.bits == kind.bits && source.lane == kind.lane
+        && function.kindOf(function.operandsOf(number)[0]).bits != kind.bits;
+      if ((operation == Cast.ZExt || operation == Cast.SExt) && source.bits == kind.bits && !instruction.kind.isVector()) {
+        result = of[0];
+      } else if (operation == Cast.Trunc && emitter.trees && source.elements == (usize)0 && source.bits <= 64
+        && kind.bits < 64 && (kind.lane == source.lane || (source.bits > 32 && kind.bits <= 32))
+        && maskedBound(function, graph, function.operandsOf(number)[0], 3) <= masked(~(u64)0, kind.bits)) {
+        result = try lift(wasm_body.narrowInLane(body, of[0], kind));
+      } else if (operation == Cast.Bitcast && (loadedAsTarget || memoryWordBits(emitter, function, instruction) != (usize)0)) {
+        result = of[0];
+      } else {
+        result = try wasm_body.cast(body, operation, of[0], kind);
+      }
+    },
+    Operation.Load { offset, alignment, isVolatile } => {
+      layout := kind;
+      const bits := memoryWordBits(emitter, function, instruction);
+      if (bits != (usize)0) {
+        layout = Kind.vector(Kind.integer(bits), instruction.kind.storeSize() / (bits / 8));
+      }
+      widened := false;
+      if (!isVolatile && emitter.trees && instruction.kind.isInteger() && !instruction.kind.isVector() && (kind.bits == 8 || kind.bits == 16 || kind.bits == 32)) {
+        const user := onlyUser(emitter, function, instruction.result);
+        if (user != ~(usize)0) {
+          const cast := function.instruction(user);
+          match cast.operation {
+            Operation.Cast { operation } => {
+              if ((operation == Cast.SExt || operation == Cast.ZExt) && !cast.kind.isVector() && (cast.kind.bits == 32 || cast.kind.bits == 64) && cast.kind.bits > kind.bits) {
+                result = try lift(wasm_body.wideningLoad(body, Kind.integer(cast.kind.bits), kind.elementBytes(), operation == Cast.SExt, of[0], offset, alignment));
+                widened = true;
+              }
+            }, _ => {}
+          };
+        }
+      }
+      if (!widened) { result = try wasm_body.load(body, layout, of[0], offset, alignment); }
+    },
+    Operation.Store { offset, alignment, .. } => { try wasm_body.store(body, of[0], of[1], offset, alignment); },
+    Operation.Offset { offset } => {
+      const baseVal := function.operandsOf(number)[(usize)0];
+      foldable := emitter.trees && function.value(baseVal).definition != Definition.Parameter;
+      if (!foldable && emitter.trees && instruction.result != none()) {
+        const res := (usize)instruction.result;
+        const nUses := emitter.uses.asSlice()[res];
+        foldable = (nUses == (usize)1 && emitter.userBlock.asSlice()[res] == block)
+        || (nUses > (usize)0 && emitter.firstBlock.asSlice()[res] == block
+          && emitter.sameBlockUses.asSlice()[res] == nUses
+          && emitter.userPosition.asSlice()[res] < function.block(block).instructions.len());
+      }
+      result = try lift(wasm_body.offset(body, of[0], offset, foldable));
+    },
+    Operation.Index => {
+      const idxVal := function.operandsOf(number)[(usize)1];
+      foldable := emitter.trees && function.value(idxVal).definition != Definition.Parameter;
+      if (!foldable && emitter.trees && instruction.result != none()) {
+        const res := (usize)instruction.result;
+        const nUses := emitter.uses.asSlice()[res];
+        foldable = (nUses == (usize)1 && emitter.userBlock.asSlice()[res] == block)
+        || (nUses > (usize)0 && emitter.firstBlock.asSlice()[res] == block
+          && emitter.sameBlockUses.asSlice()[res] == nUses
+          && emitter.userPosition.asSlice()[res] < function.block(block).instructions.len());
+      }
+      result = try lift(wasm_body.indexed(body, of[0], of[1], foldable));
+    },
+    Operation.CopyBytes { size, .. } => { try lift(wasm_body.copyBytes(body, of[0], of[1], size)); },
+    Operation.Fill { byte, size, .. } => { try lift(wasm_body.fill(body, of[0], byte, size)); },
+    Operation.CopyCounted => { try lift(wasm_body.copyCounted(body, of[0], of[1], of[2])); },
+    Operation.FillCounted => { try lift(wasm_body.fillCounted(body, of[0], of[1], of[2])); },
+    Operation.SlotAddress { slot } => {
+      result = emitter.slots.asSlice()[slot];
+      if (result == none()) {
+        const declared := function.slot(slot);
+        const planned := emitter.slotOffsets.asSlice()[slot];
+        if (planned != ~(u64)0) {
+          result = try lift(wasm_body.slotAt(body, planned, declared.size));
+        } else {
+          result = try lift(wasm_body.slot(body, declared.size, declared.alignment));
+        }
+        emitter.slots.asMutSlice()[slot] = result;
+      }
+    },
+    Operation.SlotStart { .. } => {},
+    Operation.SlotEnd { .. } => {},
+    Operation.FrameAddress => { result = try lift(wasm_body.frameAddress(body)); },
+    Operation.BlockAddress { .. } => {
+      return .Err(wasm_object.unsupportedError(emitter._alloc, "blockaddress requires desugarIndirectBranch", function.name()));
+    },
+    Operation.DynamicSlot { alignment } => { result = try lift(wasm_body.dynamicSlot(body, of[0], alignment)); },
+    Operation.StackSave => { result = try lift(wasm_body.stackSave(body)); },
+    Operation.StackRestore => { try lift(wasm_body.stackRestore(body, of[0])); },
+    Operation.Call { symbol, fixed, .. } => {
+      if (!instruction.secondKind.isUnit()) {
+        if (fixed != ~(usize)0) {
+          return .Err(wasm_object.unsupportedError(emitter._alloc, "multi-value variadic call", function.name()));
+        }
+        result = try lift(emitCallResults(body, emitter, instruction, function.symbolName(symbol), none(), of));
+      } else if (fixed == ~(usize)0) {
+        result = try lift(wasm_body.call(body, function.symbolName(symbol), of, kind));
+      } else {
+        result = try wasm_body.callVariadic(body, function.symbolName(symbol), sliceView<u64>(of, (usize)0, fixed),
+          sliceView<u64>(of, fixed, of.len - fixed), kind);
+      }
+    },
+    Operation.CallIndirect { fixed, .. } => {
+      const args := sliceView<u64>(of, (usize)1, of.len - (usize)1);
+      if (!instruction.secondKind.isUnit()) {
+        if (fixed != ~(usize)0) {
+          return .Err(wasm_object.unsupportedError(emitter._alloc, "multi-value variadic indirect call", function.name()));
+        }
+        result = try lift(emitCallResults(body, emitter, instruction, "", of[0], args));
+      } else if (fixed == ~(usize)0) {
+        result = try lift(wasm_body.callIndirect(body, of[0], args, kind));
+      } else {
+        result = try wasm_body.callIndirectVariadic(body, of[0], sliceView<u64>(args, (usize)0, fixed),
+          sliceView<u64>(args, fixed, args.len - fixed), kind);
+      }
+    },
+    Operation.Overflow { operation, isSigned } => {
+      const pair := try wasm_body.overflowing(body, operation, isSigned, of[0], of[1]);
+      result = pair.value;
+      second = pair.overflow;
+    },
+    Operation.Saturate { operation, isSigned } => { result = try wasm_body.saturating(body, operation, isSigned, of[0], of[1]); },
+    Operation.Rotate { left } => { result = try wasm_body.rotate(body, left, of[0], of[1]); },
+    Operation.Count { which } => { result = try wasm_body.countBits(body, which, of[0]); },
+    Operation.Extreme { which } => { result = try lift(wasm_body.extreme(body, which, of[0], of[1])); },
+    Operation.FusedMultiplyAdd => { result = try lift(wasm_body.fusedMultiplyAdd(body, of[0], of[1], of[2])); },
+    Operation.SquareRoot => { result = try lift(wasm_body.squareRoot(body, of[0])); },
+    Operation.Reduce { which } => {
+      start := none();
+      if (of.len == 2) { start = of[1]; }
+      result = try wasm_body.reduce(body, which, of[0], start);
+    },
+    Operation.Shuffle { start, count } => {
+      result = try lift(wasm_body.shuffle(body, of[0], of[1], function.immediatesAt(start, count)));
+    },
+    Operation.Extract => { result = try lift(wasm_body.extractElement(body, of[0], of[1])); },
+    Operation.Insert => { result = try lift(wasm_body.insertElement(body, of[0], of[1], of[2])); },
+    Operation.Splat { count } => { result = try lift(wasm_body.splat(body, of[0], count)); },
+    Operation.ArchIntrinsic { operation, .. } => { result = try wasm_body.wasmSimdArch(body, operation, of[0], of[1], kind); },
+    Operation.InlineAsm { .. } => {
+      return .Err(wasm_object.unsupportedError(emitter._alloc, "native inline assembly", function.name()));
+    },
+    Operation.VaStart => {
+      if (emitter.vaArg == none()) {
+        return .Err(wasm_object.unsupportedError(emitter._alloc, "va.start outside a variadic function", function.name()));
+      }
+      try wasm_body.store(body, emitter.vaArg, of[0], 0, emitter.addressBits / 8);
+    },
+    Operation.VaEnd => {},
+    Operation.AtomicLoad => { result = try wasm_body.atomicLoad(body, kind, of[0]); },
+    Operation.AtomicStore => { try wasm_body.atomicStore(body, of[0], of[1]); },
+    Operation.AtomicModify { which } => { result = try wasm_body.atomicModify(body, which, of[0], of[1]); },
+    Operation.CompareExchange => {
+      const pair := try wasm_body.compareExchange(body, of[0], of[1], of[2]);
+      result = pair.value;
+      second = pair.overflow;
+    },
+    Operation.Fence => {
+      if (instruction.atomicOrdering != AtomicOrdering.Relaxed) {
+        try lift(wasm_body.fence(body));
+      }
+    },
+    Operation.WasmGlobalGet { index } => { result = try lift(wasm_body.globalGet(body, index, kind)); },
+    Operation.WasmGlobalSet { index } => { try lift(wasm_body.globalSet(body, index, of[0])); },
+    Operation.WasmMemorySize => { result = try lift(wasm_body.memorySize(body)); },
+    Operation.WasmMemoryGrow => { result = try lift(wasm_body.memoryGrow(body, of[0])); },
+    Operation.WasmWait => { result = try lift(wasm_body.atomicWait(body, of[0], of[1], of[2])); },
+    Operation.WasmNotify => { result = try lift(wasm_body.atomicNotify(body, of[0], of[1])); },
+  };
+  if (instruction.result != none()) {
+    emitter.values.asMutSlice()[(usize)instruction.result] = result;
+    if (second != none()) { emitter.values.asMutSlice()[(usize)instruction.result + (usize)1] = second; }
+    if (emitter.trees) {
+      if (deferring && try lift(wasm_body.endDeferred(body, result, deferringTee))) {
+        emitter.deferred.asMutSlice()[(usize)instruction.result] = true;
+        emitter.readsFrom.asMutSlice()[(usize)instruction.result] = from;
+      } else {
+        // An operation that answers its deferred operand as its result runs it here.
+        try lift(wasm_body.settle(body, result));
+        // The value the operation set last, when it is read once, can stay on the stack for a
+        // read that comes next.
+        last := instruction.result;
+        made := result;
+        if (second != none()) {
+          last = instruction.result + 1;
+          made = second;
+        }
+        if (emitter.uses.asSlice()[(usize)last] != (usize)1) { made = none(); }
+        // An operation that answers one of its operands, as a cast between an address and an
+        // integer of its width does, set nothing: the operand's other readers still read it.
+        operand := (usize)0;
+        while (operand < of.len) {
+          if (of[operand] == made) { made = none(); }
+          operand = operand + (usize)1;
+        }
+        wasm_body.soleUse(body, made);
+      }
+    }
+  } else if (emitter.trees) {
+    wasm_body.soleUse(body, none());
+  }
+  return .Ok(true);
+}
+
+fn emitExit(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, block: usize, found: &Block) -> Result<bool, WasmError> {
+  const edges := found.edges.asSlice();
+  if (found.exit == BlockExit.Return) {
+    if (found.secondValue != none()) {
+      values: [4]u64 = {
+        try lift(operand(body, function, emitter, found.value)),
+        try lift(operand(body, function, emitter, found.secondValue)),
+        try lift(operand(body, function, emitter, found.thirdValue)),
+        try lift(operand(body, function, emitter, found.fourthValue))
+      };
+      valSl: &[u64] = { .ptr = &values[0], .len = 4 };
+      try lift(wasm_body.retResults(body, valSl));
+      return .Ok(true);
+    }
+    const value := try lift(operand(body, function, emitter, found.value));
+    try lift(wasm_body.ret(body, value));
+    return .Ok(true);
+  }
+  if (found.exit == BlockExit.Trap || found.exit == BlockExit.Unreachable) {
+    try lift(wasm_body.trap(body));
+    return .Ok(true);
+  }
+  if (found.exit == BlockExit.Jump) {
+    try lift(passArguments(body, function, emitter, &edges[(usize)0]));
+    try lift(wasm_body.jump(body, emitter.blocks.asSlice()[edges[(usize)0].block]));
+    return .Ok(true);
+  }
+  const hoisted := (found.exit == BlockExit.Branch && emitter.hoistArm.len() > block) ? (emitter.hoistArm.asSlice()[block]) : (~(usize)0);
+  if (hoisted != ~(usize)0) {
+    try lift(passArguments(body, function, emitter, &edges[hoisted]));
+  }
+  const value := try lift(operand(body, function, emitter, found.value));
+  // Each arm that passes arguments goes through a block of its own that assigns them, except a
+  // hoisted branch arm whose arguments were already assigned inline above.
+  targets := try lift(Vec<usize>.withCapacity(emitter._alloc, edges.len));
+  at := (usize)0;
+  while (at < edges.len) {
+    if (at == hoisted || edges[at].arguments.len() == (usize)0) {
+      try lift(targets.push(emitter.blocks.asSlice()[edges[at].block]));
+    } else {
+      try lift(targets.push(try lift(wasm_body.newBlock(body))));
+    }
+    at = at + (usize)1;
+  }
+  if (found.exit == BlockExit.Branch) {
+    try lift(wasm_body.branchIf(body, value, targets.asSlice()[(usize)0], targets.asSlice()[(usize)1]));
+  } else {
+    const cases := found.cases.asSlice();
+    pairs := try lift(Vec<u64>.withCapacity(emitter._alloc, cases.len * 2));
+    at = (usize)0;
+    while (at < cases.len) {
+      try lift(pairs.push(cases[at]));
+      try lift(pairs.push((u64)(targets.asSlice()[at + (usize)1])));
+      at = at + (usize)1;
+    }
+    try lift(wasm_body.switchOn(body, value, pairs.asSlice(), targets.asSlice()[(usize)0]));
+  }
+  at = (usize)0;
+  while (at < edges.len) {
+    if (at != hoisted && edges[at].arguments.len() != (usize)0) {
+      try lift(wasm_body.startBlock(body, targets.asSlice()[at]));
+      if (hoisted != ~(usize)0) {
+        try lift(passArgumentsRedirected(body, function, emitter, &edges[at], &edges[hoisted]));
+      } else {
+        try lift(passArguments(body, function, emitter, &edges[at]));
+      }
+      try lift(wasm_body.jump(body, emitter.blocks.asSlice()[edges[at].block]));
+    }
+    at = at + (usize)1;
+  }
+  return .Ok(true);
+}
+
+// Like `passArguments`, redirecting any argument that was already assigned into a parameter of
+// `hoisted` to read that parameter's local directly.
+fn passArgumentsRedirected(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, edge: &Edge, hoisted: &Edge) -> Result<bool, AllocError> {
+  const parameters := function.block(edge.block).parameters.asSlice();
+  const arguments := edge.arguments.asSlice();
+  const hoistedArgs := hoisted.arguments.asSlice();
+  const hoistedParams := function.block(hoisted.block).parameters.asSlice();
+  sources := try Vec<u64>.withCapacity(emitter._alloc, arguments.len);
+  variables := try Vec<u64>.withCapacity(emitter._alloc, arguments.len);
+  at := (usize)0;
+  while (at < arguments.len) {
+    arg := arguments[at];
+    hi := (usize)0;
+    while (hi < hoistedArgs.len) {
+      if (hoistedArgs[hi] == arg) {
+        arg = hoistedParams[hi];
+        break;
+      }
+      hi = hi + (usize)1;
+    }
+    if (arg != parameters[at]) {
+      const source := try operand(body, function, emitter, arg);
+      const variable := emitter.values.asSlice()[(usize)parameters[at]];
+      if (source != variable) {
+        try sources.push(source);
+        try variables.push(variable);
+      }
+    }
+    at = at + (usize)1;
+  }
+  try wasm_body.assignAll(body, variables.asSlice(), sources.asSlice());
+  return .Ok(true);
+}
+
+// Assigns edge `edge`'s arguments to its target's parameters at once: every argument that is not
+// already its parameter is pushed, then the parameters are set from the stack.
+fn passArguments(body: &mut Body, function: &SsaFunction, emitter: &mut Emitter, edge: &Edge) -> Result<bool, AllocError> {
+  const parameters := function.block(edge.block).parameters.asSlice();
+  const arguments := edge.arguments.asSlice();
+  sources := try Vec<u64>.withCapacity(emitter._alloc, arguments.len);
+  variables := try Vec<u64>.withCapacity(emitter._alloc, arguments.len);
+  at := (usize)0;
+  while (at < arguments.len) {
+    if (arguments[at] != parameters[at]) {
+      const source := try operand(body, function, emitter, arguments[at]);
+      const variable := emitter.values.asSlice()[(usize)parameters[at]];
+      // A parameter of the same web is already where it goes.
+      if (source != variable) {
+        try sources.push(source);
+        try variables.push(variable);
+      }
+    }
+    at = at + (usize)1;
+  }
+  try wasm_body.assignAll(body, variables.asSlice(), sources.asSlice());
+  return .Ok(true);
+}
+
+static if (Build.isTest) {
+  fn emitTestContainsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if (needle.len == 0) {
+      return true;
+    }
+    if (needle.len > haystack.len) {
+      return false;
+    }
+    i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+      j: usize = 0;
+      while (j < needle.len && haystack[i + j] == needle[j]) {
+        j = j + 1;
+      }
+      if (j == needle.len) {
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  fn emitTestContainsStr(haystack: str, needle: str) -> bool {
+    return emitTestContainsBytes(haystack, needle);
+  }
+
+  fn emitTestDisassemble(a: AllocRef, tr: &Translated, wide: bool, importSig: &[u8]) -> ByteBuf {
+    patched := ByteBuf.new(a);
+    raw := tr.entry.asBytes();
+    rels := tr.relocations.asSlice();
+    cursor: usize = 0;
+    ri: usize = 0;
+    while (ri < rels.len) {
+      rel := rels[ri];
+      if (rel.offset > cursor) {
+        _ := expectOk(patched.pushBytes(raw[cursor..rel.offset]));
+      }
+      match rel.kind {
+        RelocationKind.Call => { _ := expectOk(wasm_module.index(&mut patched, 0)); },
+        RelocationKind.Signature => { _ := expectOk(wasm_module.index(&mut patched, rel.target)); },
+        RelocationKind.Address => { _ := expectOk(wasm_module.signedLeb(&mut patched, 1024ULL + rel.addend)); },
+        RelocationKind.WideAddress => { _ := expectOk(wasm_module.signedLeb(&mut patched, 1024ULL + rel.addend)); },
+        RelocationKind.MemoryOffset => { _ := expectOk(wasm_module.unsignedLeb(&mut patched, 1024ULL + rel.addend)); },
+      };
+      cursor = rel.offset;
+      ri = ri + 1;
+    }
+    if (cursor < raw.len) {
+      _ := expectOk(patched.pushBytes(raw[cursor..raw.len]));
+    }
+
+    mod := ByteBuf.new(a);
+    _ := expectOk(wasm_module.header(&mut mod));
+
+    hasImport := importSig.len > 0;
+    sigs := tr.signatures.asSlice();
+    typeCount := sigs.len + (hasImport ? (usize)1 : (usize)0);
+    tSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut tSec, typeCount));
+    si: usize = 0;
+    while (si < sigs.len) {
+      _ := expectOk(tSec.pushBytes(sigs[si].asBytes()));
+      si = si + 1;
+    }
+    if (hasImport) {
+      _ := expectOk(tSec.pushBytes(importSig));
+    }
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.typeSection(), &tSec));
+
+    if (hasImport) {
+      iSec := ByteBuf.new(a);
+      _ := expectOk(wasm_module.index(&mut iSec, 1));
+      _ := expectOk(wasm_module.name(&mut iSec, "env"));
+      _ := expectOk(wasm_module.name(&mut iSec, "ext"));
+      _ := expectOk(wasm_module.byte(&mut iSec, 0x00));
+      _ := expectOk(wasm_module.index(&mut iSec, sigs.len));
+      _ := expectOk(wasm_module.section(&mut mod, wasm_module.importSection(), &iSec));
+    }
+
+    fSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut fSec, 1));
+    _ := expectOk(wasm_module.index(&mut fSec, tr.signature));
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.functionSection(), &fSec));
+
+    tbSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut tbSec, 1));
+    _ := expectOk(wasm_module.byte(&mut tbSec, wasm_module.funcrefType()));
+    _ := expectOk(wasm_module.byte(&mut tbSec, 0x00));
+    _ := expectOk(wasm_module.index(&mut tbSec, 4));
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.tableSection(), &tbSec));
+
+    mSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut mSec, 1));
+    _ := expectOk(wasm_module.byte(&mut mSec, wide ? 0x04 : 0x00));
+    _ := expectOk(wasm_module.index(&mut mSec, 1));
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.memorySection(), &mSec));
+
+    gSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut gSec, 2));
+    addrTy := wide ? wasm_module.i64Type() : wasm_module.i32Type();
+    _ := expectOk(wasm_module.byte(&mut gSec, addrTy));
+    _ := expectOk(wasm_module.byte(&mut gSec, 1));
+    if (wide) {
+      _ := expectOk(wasm_module.i64Const(&mut gSec, 65536ULL));
+    } else {
+      _ := expectOk(wasm_module.i32Const(&mut gSec, 65536ULL));
+    }
+    _ := expectOk(wasm_module.op(&mut gSec, wasm_module.opEnd()));
+    _ := expectOk(wasm_module.byte(&mut gSec, addrTy));
+    _ := expectOk(wasm_module.byte(&mut gSec, 0));
+    if (wide) {
+      _ := expectOk(wasm_module.i64Const(&mut gSec, 0ULL));
+    } else {
+      _ := expectOk(wasm_module.i32Const(&mut gSec, 0ULL));
+    }
+    _ := expectOk(wasm_module.op(&mut gSec, wasm_module.opEnd()));
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.globalSection(), &gSec));
+
+    cSec := ByteBuf.new(a);
+    _ := expectOk(wasm_module.index(&mut cSec, 1));
+    _ := expectOk(wasm_module.index(&mut cSec, patched.len()));
+    _ := expectOk(cSec.pushBytes(patched.asBytes()));
+    _ := expectOk(wasm_module.section(&mut mod, wasm_module.codeSection(), &cSec));
+
+    printed := expectOk(wasm_text.print(a, mod.asBytes()));
+    match printed {
+      .Text { text } => { return text; },
+      .Refused { offset, detail } => {
+        _ := offset;
+        expectStrEqual(detail.asStr(), "unexpected WAT refusal");
+        return ByteBuf.new(a);
+      },
+    };
+    return ByteBuf.new(a);
+  }
+
+  fn expectUnsupported(res: &Result<Translated, WasmError>, expectedSubstr: str) {
+    matched := false;
+    match res {
+      .Err(err) => {
+        match err {
+          WasmError.Unsupported(u) => {
+            matched = emitTestContainsStr(u.detail.asStr(), expectedSubstr);
+          },
+          WasmError.Alloc(_) => {},
+        };
+      },
+      .Ok(_) => {},
+    };
+    expectTrue(matched);
+  }
+}
+
+test "backend.wasm_emission loops, branches, phis/webs, expression trees, fragment roundtrip, and WAT parity" {
+  a := testAlloc();
+
+  // Verify wasmKind mapping across scalar, address (32/64), scalar vector, and simd128 v128/mask.
+  expectTrue(wasmKind(SsaKind.unit(), 32, false).isUnit());
+  expectEqual(wasmKind(SsaKind.address(32), 32, false).lane, wasm_module.i32Type());
+  expectEqual(wasmKind(SsaKind.address(64), 64, false).lane, wasm_module.i64Type());
+  expectEqual(wasmKind(SsaKind.floating(64), 32, false).lane, wasm_module.f64Type());
+  expectTrue(wasmKind(SsaKind.vector(SsaKind.integer(32), 4), 32, true).isV128());
+  expectFalse(wasmKind(SsaKind.vector(SsaKind.integer(32), 4), 32, false).isV128());
+  expectTrue(wasmKind(SsaKind.vector(SsaKind.flag(), 4), 32, true).isV128());
+
+  // Build an SSA loop summing even numbers < n with conditional branch + join + back-edge phis:
+  // entry(n) -> header(i=0, acc=0)
+  // header(i, acc): if i < n -> body else exit(acc)
+  // body: if (i & 1) == 0 -> add_arm else latch(i+1, acc)
+  // add_arm: -> latch(i+1, acc+i)
+  // latch(ni, nacc): -> header(ni, nacc)
+  // exit(res): return res
+  f := expectOk(SsaFunction.make(a, "sum_evens", 32));
+  f.setResult(SsaKind.integer(32));
+  nArg := expectOk(f.argument(SsaKind.integer(32)));
+
+  bEntry := expectOk(f.newBlock());
+  bHeader := expectOk(f.newBlock());
+  bBody := expectOk(f.newBlock());
+  bAdd := expectOk(f.newBlock());
+  bLatch := expectOk(f.newBlock());
+  bExit := expectOk(f.newBlock());
+
+  pI := expectOk(f.addParameter(bHeader, SsaKind.integer(32)));
+  pAcc := expectOk(f.addParameter(bHeader, SsaKind.integer(32)));
+  pNextI := expectOk(f.addParameter(bLatch, SsaKind.integer(32)));
+  pNextAcc := expectOk(f.addParameter(bLatch, SsaKind.integer(32)));
+  pRes := expectOk(f.addParameter(bExit, SsaKind.integer(32)));
+
+  c0 := expectOk(f.integer(32, 0));
+  c1 := expectOk(f.integer(32, 1));
+
+  f.startBlock(bEntry);
+  f.locate((1ULL << 24) | 1ULL);
+  initArgs: [2]u64 = { c0, c0 };
+  _ := expectOk(f.jumpWith(bHeader, initArgs[..]));
+
+  f.startBlock(bHeader);
+  f.locate((2ULL << 24) | 1ULL);
+  cond := expectOk(f.compare(Predicate.Slt, pI, nArg));
+  noArgs: [0]u64 = {};
+  exitArgs: [1]u64 = { pAcc };
+  _ := expectOk(f.branchWith(cond, bBody, noArgs[..], bExit, exitArgs[..]));
+
+  f.startBlock(bBody);
+  bit := expectOk(f.binary(Binary.And, pI, c1));
+  isEven := expectOk(f.compare(Predicate.Eq, bit, c0));
+  incI := expectOk(f.binary(Binary.Add, pI, c1));
+  skipArgs: [2]u64 = { incI, pAcc };
+  _ := expectOk(f.branchWith(isEven, bAdd, noArgs[..], bLatch, skipArgs[..]));
+
+  f.startBlock(bAdd);
+  newAcc := expectOk(f.binary(Binary.Add, pAcc, pI));
+  addArgs: [2]u64 = { incI, newAcc };
+  _ := expectOk(f.jumpWith(bLatch, addArgs[..]));
+
+  f.startBlock(bLatch);
+  backArgs: [2]u64 = { pNextI, pNextAcc };
+  _ := expectOk(f.jumpWith(bHeader, backArgs[..]));
+
+  f.startBlock(bExit);
+  f.locate((10ULL << 24) | 1ULL);
+  _ := expectOk(f.ret(pRes));
+
+  _ := expectOk(f.finish());
+
+  // Emit both without and with expression trees + local coalescing.
+  trNoTrees := expectOk(emit(a, &f, false, false, false));
+  trTrees := expectOk(emit(a, &f, false, true, false));
+  expectTrue(trTrees.entry.len() <= trNoTrees.entry.len());
+
+  emptySig: [0]u8 = {};
+  wat := emitTestDisassemble(a, &trTrees, false, emptySig[..]);
+  expectedSumEvens: str =
+  "(module\n"
+  "  (type (;0;) (func (param i32) (result i32)))\n"
+  "  (table (;0;) 4 funcref)\n"
+  "  (memory (;0;) 1)\n"
+  "  (global (;0;) (mut i32) i32.const 65536)\n"
+  "  (global (;1;) i32 i32.const 0)\n"
+  "  (func (;0;) (type 0) (param i32) (result i32)\n"
+  "    (local i32 i32 i32)\n"
+  "    i32.const 0\n"
+  "    local.set 1\n"
+  "    i32.const 0\n"
+  "    local.set 2\n"
+  "    loop ;; label = @1\n"
+  "      local.get 1\n"
+  "      local.get 0\n"
+  "      i32.lt_s\n"
+  "      if ;; label = @2\n"
+  "        local.get 1\n"
+  "        i32.const 1\n"
+  "        i32.add\n"
+  "        local.set 3\n"
+  "        local.get 1\n"
+  "        i32.const 1\n"
+  "        i32.and\n"
+  "        i32.eqz\n"
+  "        if ;; label = @3\n"
+  "          local.get 3\n"
+  "          local.get 2\n"
+  "          local.get 1\n"
+  "          i32.add\n"
+  "          local.set 2\n"
+  "          local.set 1\n"
+  "        else\n"
+  "          local.get 3\n"
+  "          local.set 1\n"
+  "        end\n"
+  "        br 1 (;@1;)\n"
+  "      else\n"
+  "        local.get 2\n"
+  "        return\n"
+  "      end\n"
+  "    end\n"
+  "    unreachable\n"
+  "  )\n"
+  ")\n";
+  expectStrEqual(wat.asStr(), expectedSumEvens);
+
+  // Also test a direct back-edge loop (entry -> loop(i, sum): branch (i < n) -> loop(i+1, sum+i) else exit(sum))
+  // exercising computeHoistArms (hoisted back-edge phi copies) and br_if emission.
+  lf := expectOk(SsaFunction.make(a, "counted_loop", 32));
+  lf.setResult(SsaKind.integer(32));
+  ln := expectOk(lf.argument(SsaKind.integer(32)));
+  lbEntry := expectOk(lf.newBlock());
+  lbLoop := expectOk(lf.newBlock());
+  lbDone := expectOk(lf.newBlock());
+  lpI := expectOk(lf.addParameter(lbLoop, SsaKind.integer(32)));
+  lpS := expectOk(lf.addParameter(lbLoop, SsaKind.integer(32)));
+  lpOut := expectOk(lf.addParameter(lbDone, SsaKind.integer(32)));
+  lc0 := expectOk(lf.integer(32, 0));
+  lc1 := expectOk(lf.integer(32, 1));
+
+  lf.startBlock(lbEntry);
+  lInit: [2]u64 = { lc0, lc0 };
+  _ := expectOk(lf.jumpWith(lbLoop, lInit[..]));
+
+  lf.startBlock(lbLoop);
+  lNextS := expectOk(lf.binary(Binary.Add, lpS, lpI));
+  lNextI := expectOk(lf.binary(Binary.Add, lpI, lc1));
+  lMore := expectOk(lf.compare(Predicate.Slt, lNextI, ln));
+  lBack: [2]u64 = { lNextI, lNextS };
+  lDoneArgs: [1]u64 = { lNextS };
+  _ := expectOk(lf.branchWith(lMore, lbLoop, lBack[..], lbDone, lDoneArgs[..]));
+
+  lf.startBlock(lbDone);
+  _ := expectOk(lf.ret(lpOut));
+  _ := expectOk(lf.finish());
+
+  lTr := expectOk(emit(a, &lf, false, true, false));
+  lWat := emitTestDisassemble(a, &lTr, false, emptySig[..]);
+  expectTrue(emitTestContainsStr(lWat.asStr(), "loop"));
+  expectTrue(emitTestContainsStr(lWat.asStr(), "br_if 0"));
+  expectTrue(emitTestContainsStr(lWat.asStr(), "i32.add"));
+  expectTrue(emitTestContainsStr(lWat.asStr(), "return"));
+
+  // Roundtrip emitted Translated body through wasm_object.Fragment.
+  frag := Fragment.new(a);
+  fnDef: Function = { .body = trTrees, .exported = expectOk(ByteBuf.fromStr(a, "sum_evens")) };
+  _ := expectOk(frag.functions.push(fnDef));
+  enc := expectOk(frag.encode());
+  dec := Fragment.new(a);
+  _ := expectOk(Fragment.readAll(enc.asBytes(), &mut dec));
+  expectEqual(dec.functions.len(), (usize)1);
+  expectStrEqual(dec.functions.asSlice()[0].body.symbol.asStr(), "sum_evens");
+  expectEqual(dec.functions.asSlice()[0].body.entry.len(), frag.functions.asSlice()[0].body.entry.len());
+}
+
+test "backend.wasm_emission switches, slot coloring, widening loads, calls, i64/f64/i128, and SIMD128" {
+  a := testAlloc();
+
+  // Function 1: 4-case switch, disjoint SlotStart/SlotEnd stack slots, widening i8->i32 load,
+  // direct Call + CallIndirect, i64 + f64 sqrt + i128 Add/Mul.
+  f := expectOk(SsaFunction.make(a, "kitchen_sink", 32));
+  f.setResult(SsaKind.integer(64));
+  argSel := expectOk(f.argument(SsaKind.integer(32)));
+  argFn := expectOk(f.argument(SsaKind.address(32)));
+  arg64 := expectOk(f.argument(SsaKind.integer(64)));
+  argF64 := expectOk(f.argument(SsaKind.floating(64)));
+  arg128 := expectOk(f.argument(SsaKind.integer(128)));
+
+  s0 := expectOk(f.declareSlot(16, 8));
+  s1 := expectOk(f.declareSlot(16, 8));
+
+  b0 := expectOk(f.newBlock());
+  bC0 := expectOk(f.newBlock());
+  bC1 := expectOk(f.newBlock());
+  bC2 := expectOk(f.newBlock());
+  bDef := expectOk(f.newBlock());
+  bDone := expectOk(f.newBlock());
+  pDone := expectOk(f.addParameter(bDone, SsaKind.integer(64)));
+
+  f.startBlock(b0);
+  // Disjoint slot lifetimes exercised by planSlotOffsets:
+  _ := expectOk(f.slotStart(s0));
+  addr0 := expectOk(f.slotAddress(s0));
+  bByte := expectOk(f.cast(Cast.Trunc, argSel, SsaKind.integer(8)));
+  _ := expectOk(f.store(bByte, addr0, 0, 1));
+  ldByte := expectOk(f.load(SsaKind.integer(8), addr0, 0, 1));
+  // Widening load fusion target: single-use Load i8 followed by SExt to i32 -> i32.load8_s!
+  wideSel := expectOk(f.cast(Cast.SExt, ldByte, SsaKind.integer(32)));
+  _ := expectOk(f.slotEnd(s0));
+
+  _ := expectOk(f.slotStart(s1));
+  addr1 := expectOk(f.slotAddress(s1));
+  _ := expectOk(f.store(arg64, addr1, 0, 8));
+  ld64 := expectOk(f.load(SsaKind.integer(64), addr1, 0, 8));
+  _ := expectOk(f.slotEnd(s1));
+
+  swCases: [6]u64 = { 0, (u64)bC0, 1, (u64)bC1, 2, (u64)bC2 };
+  _ := expectOk(f.switchOn(wideSel, swCases[..], bDef));
+
+  f.startBlock(bC0);
+  cArgs: [1]u64 = { ld64 };
+  resC0 := expectOk(f.call("helper_i64", cArgs[..], SsaKind.integer(64)));
+  j0: [1]u64 = { resC0 };
+  _ := expectOk(f.jumpWith(bDone, j0[..]));
+
+  f.startBlock(bC1);
+  resC1 := expectOk(f.callIndirect(argFn, cArgs[..], SsaKind.integer(64)));
+  j1: [1]u64 = { resC1 };
+  _ := expectOk(f.jumpWith(bDone, j1[..]));
+
+  f.startBlock(bC2);
+  sq := expectOk(f.squareRoot(argF64));
+  sqSum := expectOk(f.binary(Binary.Add, sq, argF64));
+  sqBits := expectOk(f.cast(Cast.Bitcast, sqSum, SsaKind.integer(64)));
+  c128 := expectOk(f.wideConstant(5ULL, 1ULL));
+  sum128 := expectOk(f.binary(Binary.Add, arg128, c128));
+  mul128 := expectOk(f.binary(Binary.Mul, sum128, c128));
+  lo128 := expectOk(f.cast(Cast.Trunc, mul128, SsaKind.integer(64)));
+  comb := expectOk(f.binary(Binary.Add, sqBits, lo128));
+  j2: [1]u64 = { comb };
+  _ := expectOk(f.jumpWith(bDone, j2[..]));
+
+  f.startBlock(bDef);
+  jDef: [1]u64 = { ld64 };
+  _ := expectOk(f.jumpWith(bDone, jDef[..]));
+
+  f.startBlock(bDone);
+  _ := expectOk(f.ret(pDone));
+  _ := expectOk(f.finish());
+
+  tr := expectOk(emit(a, &f, false, true, false));
+  impParams: [1]Kind = { Kind.integer(64) };
+  impSig := expectOk(wasm_body.signatureOf(a, impParams[..], Kind.integer(64)));
+  wat := emitTestDisassemble(a, &tr, false, impSig.asBytes());
+  expectTrue(emitTestContainsStr(wat.asStr(), "br_table"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "i32.load8_s"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "call 0"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "call_indirect"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "f64.sqrt"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "i64.add"));
+  expectTrue(emitTestContainsStr(wat.asStr(), "i64.mul"));
+
+  // Function 2: SIMD128 SSA emission (Splat, Add, Compare, Select, WasmSwizzle) with trees=true, simd128=true.
+  vf := expectOk(SsaFunction.make(a, "simd_kernel", 32));
+  v4 := SsaKind.vector(SsaKind.integer(32), 4);
+  v16 := SsaKind.vector(SsaKind.integer(8), 16);
+  vf.setResult(v4);
+  va := expectOk(vf.argument(v4));
+  vb := expectOk(vf.argument(v4));
+  vb0 := expectOk(vf.newBlock());
+  vf.startBlock(vb0);
+  sc := expectOk(vf.integer(32, 3));
+  vs := expectOk(vf.splat(sc, 4));
+  vsum := expectOk(vf.binary(Binary.Add, va, vs));
+  vcmp := expectOk(vf.compare(Predicate.Sgt, vsum, vb));
+  vsel := expectOk(vf.select(vcmp, vsum, vb));
+  swOps: [2]u64 = { vsel, vs };
+  vswiz := expectOk(vf.archIntrinsic(ArchOperation.WasmSwizzle, 0, swOps[..], v16));
+  vout := expectOk(vf.cast(Cast.Bitcast, vswiz, v4));
+  _ := expectOk(vf.ret(vout));
+  _ := expectOk(vf.finish());
+
+  vtr := expectOk(emit(a, &vf, false, true, true));
+  vSig := vtr.signatures.asSlice()[vtr.signature].asBytes();
+  expectEqual(vSig.len, (usize)6); // 0x60, 2, v128, v128, 1, v128
+  expectEqual(vSig[2], wasm_module.v128Type());
+  expectEqual(vSig[3], wasm_module.v128Type());
+  expectEqual(vSig[5], wasm_module.v128Type());
+  opI32x4Add: [3]u8 = { 0xFD, 0xAE, 0x01 };
+  opBitselect: [2]u8 = { 0xFD, 0x52 };
+  opSwizzle: [2]u8 = { 0xFD, 0x0E };
+  expectTrue(emitTestContainsBytes(vtr.entry.asBytes(), opI32x4Add[..]));
+  expectTrue(emitTestContainsBytes(vtr.entry.asBytes(), opBitselect[..]));
+  expectTrue(emitTestContainsBytes(vtr.entry.asBytes(), opSwizzle[..]));
+}
+
+test "backend.wasm_emission refuses unsupported constructs cleanly with zero leaks" {
+  a := testAlloc();
+
+  // 1. i128 unsigned division -> WasmError.Unsupported
+  {
+    f := expectOk(SsaFunction.make(a, "bad_div128", 32));
+    f.setResult(SsaKind.integer(128));
+    x := expectOk(f.argument(SsaKind.integer(128)));
+    y := expectOk(f.argument(SsaKind.integer(128)));
+    b := expectOk(f.newBlock());
+    f.startBlock(b);
+    q := expectOk(f.binary(Binary.UDiv, x, y));
+    _ := expectOk(f.ret(q));
+    _ := expectOk(f.finish());
+    res := emit(a, &f, false, true, false);
+    expectUnsupported(&res, "128-bit division in bad_div128");
+  }
+
+  // 2. InlineAsm -> WasmError.Unsupported
+  {
+    f := expectOk(SsaFunction.make(a, "bad_asm", 32));
+    f.setResult(SsaKind.unit());
+    b := expectOk(f.newBlock());
+    f.startBlock(b);
+    noOps: [0]u64 = {};
+    _ := expectOk(f.inlineAsm("nop", "", "", MemoryEffect.None, true, false, SsaKind.unit(), noOps[..]));
+    _ := expectOk(f.ret(none()));
+    _ := expectOk(f.finish());
+    res := emit(a, &f, false, true, false);
+    expectUnsupported(&res, "native inline assembly in bad_asm");
+  }
+
+  // 3. BlockAddress -> WasmError.Unsupported
+  {
+    f := expectOk(SsaFunction.make(a, "bad_blkaddr", 32));
+    f.setResult(SsaKind.address(32));
+    b := expectOk(f.newBlock());
+    f.startBlock(b);
+    ba := expectOk(f.blockAddress(b));
+    _ := expectOk(f.ret(ba));
+    _ := expectOk(f.finish());
+    res := emit(a, &f, false, true, false);
+    expectUnsupported(&res, "blockaddress requires desugarIndirectBranch in bad_blkaddr");
+  }
+}

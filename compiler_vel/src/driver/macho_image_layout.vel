@@ -1,0 +1,451 @@
+//! Finalized Mach-O output section ordinals and independent file/VM placement (`driver.macho_image_layout`).
+import driver.macho_error { LinkError, linkError, mapAlloc }
+import driver.macho_input {
+  InputReloc,
+  InputSection,
+  InputSymbol,
+  InputUnit,
+  SectionKind,
+  SilkFuncMeta,
+  SilkObjMeta,
+}
+import semantic.intern_index { NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectOk,
+  expectStrEqual,
+  testAlloc,
+}
+
+/// One finalized Mach-O output section inside `__TEXT`, `__DATA_CONST`, or `__DATA`.
+pub owned struct Section {
+  pub name: ByteBuf,
+  pub segment: ByteBuf,
+  pub flags: u64,
+  pub alignment: u64,
+  pub size: u64,
+  pub fileSize: u64,
+  pub fileOff: u64,
+  pub vaddr: u64,
+  pub segOff: u64,
+  pub ordinal: u64,
+  pub input: usize,
+  /// `0` input, `1` GOT, `2` stubs, `3` synthesized TLV descriptors, `4` unwind info.
+  pub synthetic: u64,
+};
+
+/// Mapping from one [`InputSection`] ordinal to its placed output [`Section`] index and byte bias.
+pub struct Placement {
+  pub output: usize,
+  pub bias: u64,
+};
+
+/// Page-aligned Mach-O segment bounds computed by [`place`].
+pub struct Segment {
+  pub fileOff: u64,
+  pub vaddr: u64,
+  pub fileSize: u64,
+  pub vmSize: u64,
+  pub sectionCount: usize,
+};
+
+/// Complete segment and section layout plan for a Mach-O executable or dylib.
+pub owned struct Plan {
+  pub sections: Vec<Section>,
+  pub placements: Vec<Placement>,
+  pub text: Segment,
+  pub dataConst: Segment,
+  pub data: Segment,
+};
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Rounds `value` up to the next multiple of `alignment` (unchanged when `alignment <= 1`).
+pub fn align(value: u64, alignment: u64) -> u64 {
+  if (alignment <= 1ULL) {
+    return value;
+  }
+  const rem := value % alignment;
+  return (rem == 0ULL) ? value : (value + alignment - rem);
+}
+
+fn blank() -> Segment {
+  return (Segment){
+    .fileOff = 0ULL,
+    .vaddr = 0ULL,
+    .fileSize = 0ULL,
+    .vmSize = 0ULL,
+    .sectionCount = 0,
+  };
+}
+
+/// Maps a Mach-O segment name to its layout slot (`0` `__TEXT`, `1` `__DATA_CONST`, `2` `__DATA`/other).
+pub fn segmentIndex(name: &[u8]) -> usize {
+  if (same(name, "__TEXT")) {
+    return 0;
+  }
+  if (same(name, "__DATA_CONST")) {
+    return 1;
+  }
+  return 2;
+}
+
+fn rank(segment: &[u8], name: &[u8], flags: u64) -> u64 {
+  const seg := segmentIndex(segment);
+  if (seg == 0) {
+    if (same(name, "__text")) {
+      return 0ULL;
+    }
+    if (same(name, "__stubs")) {
+      return 1ULL;
+    }
+    return 2ULL;
+  }
+  if (seg == 1) {
+    return same(name, "__got") ? 0ULL : 1ULL;
+  }
+  if (same(name, "__thread_vars")) {
+    return 0ULL;
+  }
+  if (same(name, "__silk_frames")) {
+    return 1ULL;
+  }
+  if (same(name, "__silk_seen")) {
+    return 2ULL;
+  }
+  if (same(name, "__thread_data")) {
+    return 4ULL;
+  }
+  if (same(name, "__thread_bss")) {
+    return 5ULL;
+  }
+  if (same(name, "__bss")) {
+    return 6ULL;
+  }
+  if (same(name, "__common")) {
+    return 7ULL;
+  }
+  if ((flags & 255ULL) == 1ULL || (flags & 255ULL) == 0x12ULL) {
+    return 6ULL;
+  }
+  return 3ULL;
+}
+
+fn addSynthetic(
+  a: AllocRef,
+  plan: &mut Plan,
+  name: &[u8],
+  segment: &[u8],
+  size: u64,
+  alignment: u64,
+  flags: u64,
+  kind: u64,
+) -> Result<bool, AllocError> {
+  if (size == 0ULL) {
+    return .Ok(true);
+  }
+  sec: Section = {
+    .name = try ByteBuf.fromSlice(a, name),
+    .segment = try ByteBuf.fromSlice(a, segment),
+    .flags = flags,
+    .alignment = alignment,
+    .size = size,
+    .fileSize = size,
+    .fileOff = 0ULL,
+    .vaddr = 0ULL,
+    .segOff = 0ULL,
+    .ordinal = 0ULL,
+    .input = NO_ENTRY,
+    .synthetic = kind,
+  };
+  return plan.sections.push(sec);
+}
+
+/// Records all sections before load-command sizing. `sizes` includes incremental headroom.
+pub fn make(
+  a: AllocRef,
+  unit: &InputUnit,
+  sizes: &[u64],
+  gotSize: u64,
+  stubSize: u64,
+  tvSize: u64,
+  unwindSize: u64,
+) -> Result<Plan, LinkError> {
+  plan: Plan = {
+    .sections = Vec<Section>.new(a),
+    .placements = Vec<Placement>.new(a),
+    .text = blank(),
+    .dataConst = blank(),
+    .data = blank(),
+  };
+  const inputs := unit.sections.asSlice();
+  i: usize = 0;
+  nativeTv := false;
+  threadBssAlignment: u64 = 1ULL;
+  while (i < inputs.len) {
+    try mapAlloc(plan.placements.push((Placement){ .output = NO_ENTRY, .bias = 0ULL }));
+    if (same(inputs[i].name.asBytes(), "__thread_vars")) {
+      nativeTv = true;
+    }
+    if (same(inputs[i].name.asBytes(), "__thread_bss") && inputs[i].alignment > threadBssAlignment) {
+      threadBssAlignment = inputs[i].alignment;
+    }
+    i = i + 1;
+  }
+
+  seg: usize = 0;
+  while (seg < 3) {
+    sectionRank: u64 = 0ULL;
+    while (sectionRank < 8ULL) {
+      if (seg == 0 && sectionRank == 1ULL) {
+        try mapAlloc(addSynthetic(a, &mut plan, "__stubs", "__TEXT", stubSize, 4ULL, 0x80000408ULL, 2ULL));
+      }
+      if (seg == 1 && sectionRank == 0ULL) {
+        try mapAlloc(addSynthetic(a, &mut plan, "__got", "__DATA_CONST", gotSize, 8ULL, 6ULL, 1ULL));
+      }
+      if (seg == 2 && sectionRank == 0ULL && !nativeTv) {
+        try mapAlloc(addSynthetic(a, &mut plan, "__thread_vars", "__DATA", tvSize, 8ULL, 0x13ULL, 3ULL));
+      }
+      i = 0;
+      while (i < inputs.len) {
+        const input := &inputs[i];
+        const name := input.name.asBytes();
+        const segment := input.segment.asBytes();
+        const skipped := same(name, "__compact_unwind") || (sizes[i] == 0ULL && i != 0 && i != 2);
+        if (!skipped && segmentIndex(segment) == seg && rank(segment, name, input.flags) == sectionRank) {
+          const bias := same(name, "__thread_vars") ? tvSize : 0ULL;
+          const rawSize := sizes[i] + bias;
+          const size := same(name, "__thread_data") ? align(rawSize, threadBssAlignment) : rawSize;
+          const zeroFill := (input.flags & 255ULL) == 1ULL || (input.flags & 255ULL) == 0x12ULL;
+          const outIdx := plan.sections.len();
+          plan.placements.asMutSlice()[i] = (Placement){ .output = outIdx, .bias = bias };
+          sec: Section = {
+            .name = try mapAlloc(ByteBuf.fromSlice(a, name)),
+            .segment = try mapAlloc(ByteBuf.fromSlice(a, segment)),
+            .flags = input.flags,
+            .alignment = input.alignment,
+            .size = size,
+            .fileSize = zeroFill ? 0ULL : size,
+            .fileOff = 0ULL,
+            .vaddr = 0ULL,
+            .segOff = 0ULL,
+            .ordinal = 0ULL,
+            .input = i,
+            .synthetic = 0ULL,
+          };
+          try mapAlloc(plan.sections.push(sec));
+        }
+        i = i + 1;
+      }
+      if (seg == 0 && sectionRank == 2ULL) {
+        try mapAlloc(addSynthetic(a, &mut plan, "__unwind_info", "__TEXT", unwindSize, 4ULL, 0ULL, 4ULL));
+      }
+      sectionRank = sectionRank + 1ULL;
+    }
+    seg = seg + 1;
+  }
+  return .Ok(plan);
+}
+
+/// Places sections once command sizing is final, keeping zerofill out of the file cursor.
+pub fn place(a: AllocRef, plan: &mut Plan, headerSize: u64, imageBase: u64) -> Result<bool, LinkError> {
+  fileCursor: u64 = 0ULL;
+  vmCursor := imageBase;
+  ordinal: u64 = 1ULL;
+  seg: usize = 0;
+  while (seg < 3) {
+    const fileStart := align(fileCursor, 16384ULL);
+    const vmStart := align(vmCursor, 16384ULL);
+    fileCursor = (seg == 0) ? headerSize : fileStart;
+    vmCursor = (seg == 0) ? (imageBase + headerSize) : vmStart;
+    count: usize = 0;
+    zeroFill := false;
+    {
+      sections := plan.sections.asMutSlice();
+      i: usize = 0;
+      while (i < sections.len) {
+        section := &mut sections[i];
+        if (segmentIndex(section.segment.asBytes()) == seg) {
+          if (section.alignment == 0ULL || (section.alignment & (section.alignment - 1ULL)) != 0ULL) {
+            return .Err(linkError(a, "invalid Mach-O section alignment"));
+          }
+          if (section.fileSize == 0ULL && section.size > 0ULL) {
+            zeroFill = true;
+          }
+          if (zeroFill && section.fileSize > 0ULL) {
+            return .Err(linkError(a, "file-backed section follows zerofill"));
+          }
+          vmCursor = align(vmCursor, section.alignment);
+          section.vaddr = vmCursor;
+          section.segOff = vmCursor - vmStart;
+          section.ordinal = ordinal;
+          ordinal = ordinal + 1ULL;
+          if (ordinal > 256ULL) {
+            return .Err(linkError(a, "Mach-O supports at most 255 output sections"));
+          }
+          if (section.fileSize > 0ULL) {
+            fileCursor = align(fileCursor, section.alignment);
+            section.fileOff = fileCursor;
+            fileCursor = fileCursor + section.fileSize;
+          }
+          vmCursor = vmCursor + section.size;
+          count = count + 1;
+        }
+        i = i + 1;
+      }
+    }
+    const value: Segment = {
+      .fileOff = fileStart,
+      .vaddr = vmStart,
+      .fileSize = align(fileCursor - fileStart, 16384ULL),
+      .vmSize = align(vmCursor - vmStart, 16384ULL),
+      .sectionCount = count,
+    };
+    if (seg == 0) {
+      plan.text = value;
+    } else if (seg == 1) {
+      plan.dataConst = value;
+    } else {
+      plan.data = value;
+    }
+    fileCursor = fileStart + value.fileSize;
+    vmCursor = vmStart + value.vmSize;
+    seg = seg + 1;
+  }
+  return .Ok(true);
+}
+
+/// Returns the placed virtual address for input section `input` (including bias), or `0` if omitted.
+pub fn inputVaddr(plan: &Plan, input: usize) -> u64 {
+  const p := plan.placements.asSlice()[input];
+  if (p.output == NO_ENTRY) {
+    return 0ULL;
+  }
+  return plan.sections.asSlice()[p.output].vaddr + p.bias;
+}
+
+/// Returns the placed virtual address for synthetic section kind (`1` GOT, `2` stubs, `3` TLV, `4` unwind), or `0`.
+pub fn syntheticVaddr(plan: &Plan, kind: u64) -> u64 {
+  const sections := plan.sections.asSlice();
+  i: usize = 0;
+  while (i < sections.len) {
+    if (sections[i].synthetic == kind) {
+      return sections[i].vaddr;
+    }
+    i = i + 1;
+  }
+  return 0ULL;
+}
+
+static if (Build.isTest) {
+  fn makeTestSection(
+    a: AllocRef,
+    kind: SectionKind,
+    segment: str,
+    name: str,
+    flags: u64,
+    alignment: u64,
+    memSize: u64,
+  ) -> InputSection {
+    s: InputSection = {
+      .kind = kind,
+      .segment = expectOk(ByteBuf.fromStr(a, segment)),
+      .name = expectOk(ByteBuf.fromStr(a, name)),
+      .flags = flags,
+      .alignment = alignment,
+      .data = ByteBuf.new(a),
+      .memSize = memSize,
+      .relocs = Vec<InputReloc>.new(a),
+    };
+    return s;
+  }
+}
+
+test "driver.macho_image_layout orders and places TEXT, DATA_CONST, DATA, and zerofill sections" {
+  a := testAlloc();
+  unit: InputUnit = {
+    .sections = Vec<InputSection>.new(a),
+    .symbols = Vec<InputSymbol>.new(a),
+    .weakRefs = Vec<ByteBuf>.new(a),
+    .undefineds = Vec<ByteBuf>.new(a),
+    .linkerOptions = Vec<ByteBuf>.new(a),
+    .minos = 0ULL,
+    .silkFuncs = Vec<SilkFuncMeta>.new(a),
+    .silkObjs = Vec<SilkObjMeta>.new(a),
+  };
+  // 0: __text, 1: __const, 2: __data, 3: __bss (zerofill flag 1), 4: __compact_unwind (skipped)
+  _ := expectOk(unit.sections.push(makeTestSection(a, SectionKind.Text, "__TEXT", "__text", 0x80000400ULL, 4ULL, 64ULL)));
+  _ := expectOk(unit.sections.push(makeTestSection(a, SectionKind.Const, "__TEXT", "__const", 0ULL, 8ULL, 32ULL)));
+  _ := expectOk(unit.sections.push(makeTestSection(a, SectionKind.Data, "__DATA", "__data", 0ULL, 8ULL, 16ULL)));
+  _ := expectOk(unit.sections.push(makeTestSection(a, SectionKind.Bss, "__DATA", "__bss", 1ULL, 16ULL, 4096ULL)));
+  _ := expectOk(unit.sections.push(makeTestSection(a, SectionKind.Const, "__LD", "__compact_unwind", 0x02000000ULL, 8ULL, 32ULL)));
+
+  const sizesArr: [5]u64 = { 64ULL, 32ULL, 16ULL, 4096ULL, 32ULL };
+  sizes: &[u64] = { .ptr = &sizesArr[0], .len = 5 };
+
+  // Synthesize GOT=16, stubs=24, tv=24, unwind=4140.
+  plan := expectOk(make(a, &unit, sizes, 16ULL, 24ULL, 24ULL, 4140ULL));
+  // Expected output sections:
+  // __TEXT: __text (1), __stubs (2), __const (3), __unwind_info (4)
+  // __DATA_CONST: __got (5)
+  // __DATA: __thread_vars (6), __data (7), __bss (8)
+  expectEqual(plan.sections.len(), (usize)8);
+  expectEqual(plan.placements.asSlice()[4].output, NO_ENTRY); // __compact_unwind skipped
+  const imageBase: u64 = 0x100000000ULL;
+  _ := expectOk(place(a, &mut plan, 1024ULL, imageBase));
+
+  expectEqual(plan.text.vaddr, imageBase);
+  expectEqual(plan.text.fileOff, 0ULL);
+  expectEqual(plan.text.sectionCount, (usize)4);
+  expectEqual(plan.text.fileSize, 16384ULL);
+  expectEqual(plan.text.vmSize, 16384ULL);
+
+  expectEqual(plan.dataConst.vaddr, imageBase + 16384ULL);
+  expectEqual(plan.dataConst.fileOff, 16384ULL);
+  expectEqual(plan.dataConst.sectionCount, (usize)1);
+  expectEqual(plan.dataConst.fileSize, 16384ULL);
+
+  expectEqual(plan.data.vaddr, imageBase + 32768ULL);
+  expectEqual(plan.data.fileOff, 32768ULL);
+  expectEqual(plan.data.sectionCount, (usize)3);
+
+  const secs := plan.sections.asSlice();
+  expectStrEqual(secs[0].name.asStr(), "__text");
+  expectEqual(secs[0].ordinal, 1ULL);
+  expectEqual(secs[0].vaddr, imageBase + 1024ULL);
+  expectStrEqual(secs[1].name.asStr(), "__stubs");
+  expectEqual(secs[1].ordinal, 2ULL);
+  expectEqual(syntheticVaddr(&plan, 2ULL), secs[1].vaddr);
+  expectStrEqual(secs[3].name.asStr(), "__unwind_info");
+  expectEqual(syntheticVaddr(&plan, 4ULL), secs[3].vaddr);
+  expectStrEqual(secs[4].name.asStr(), "__got");
+  expectEqual(syntheticVaddr(&plan, 1ULL), secs[4].vaddr);
+  expectStrEqual(secs[5].name.asStr(), "__thread_vars");
+  expectEqual(syntheticVaddr(&plan, 3ULL), secs[5].vaddr);
+  expectStrEqual(secs[7].name.asStr(), "__bss");
+  expectEqual(secs[7].fileSize, 0ULL);
+  expectEqual(secs[7].fileOff, 0ULL); // zerofill stays out of file cursor
+  expectEqual(inputVaddr(&plan, 0), secs[0].vaddr);
+  expectEqual(inputVaddr(&plan, 4), 0ULL);
+
+  // Invalid non-power-of-two alignment is rejected.
+  plan.sections.asMutSlice()[0].alignment = 3ULL;
+  _ := expectErr(place(a, &mut plan, 1024ULL, imageBase));
+}

@@ -1,0 +1,2824 @@
+//! Variadic `va_arg` lowering, C-ABI function call marshalling, runtime initializer emission,
+//! compiler builtins, `Result`/`__vel_exit_wire__` builders, and ABI/drop/effect returns
+//! (`lang.lower_ssa.calls_builtins`).
+//!
+//! Level 2 of the strictly acyclic `lang.lower_ssa` DAG: imports only `lang.lower_ssa.{state,
+//! numeric}` and upstream modules, dispatching recursive expression/lvalue lowering through
+//! `ctx.callLowerExpr` / `ctx.callLowerLValue`.
+import backend.cabi_classifier as CAbi
+import backend.cabi_classifier { Classification, Extension, Passing, Piece, RegisterClass, Shape }
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  AtomicOrdering,
+  Binary,
+  CallingConvention,
+  Cast,
+  Count,
+  Kind,
+  Modify,
+  ParameterAbi,
+  Predicate,
+  none,
+}
+import c.embed { EmbedPool, EmbedRun }
+import c.ident { IdentTable }
+import lang.layout as Layout
+import lang.layout { FieldLayout, RecordLayout }
+import lang.lower_data as LD
+import lang.lower_ssa.numeric {
+  atomicIntToScalar,
+  convertToComplex,
+  convertToWideBitInt,
+  convertValue,
+  emitConstMemIntrinsic,
+  scalarToAtomicInt,
+  storeLValue,
+  storeValueAt,
+}
+import lang.lower_ssa.state {
+  LValue,
+  SsaLowerer,
+  alignUpU64,
+  cTypeToSsaKind,
+  clampLoadOrdering,
+  clampStoreOrdering,
+  coercedExtent,
+  constSmallSizeArg,
+  constSsaSmallSize,
+  directPointerClassification,
+  emitCallIndirect,
+  emptyU64,
+  extractAtomicOrdering,
+  ignoredClassification,
+  isAggregateType,
+  isComplexType,
+  isFloatCType,
+  isLocallyDefinedFunc,
+  isPointerLikeArg,
+  isReturnsTwiceTarget,
+  isScalarMemmoveSize,
+  isSignedCType,
+  isWideBitIntCType,
+  isX87LongDoubleCType,
+  maxU64,
+  pieceByteSize,
+  pieceToSsaKind,
+  plainLValue,
+  ptrSignedScalarForBits,
+  ptrUnsignedScalarForBits,
+  resolveDeclLinkSymbol,
+  resultWireInfo,
+  sameBytesSsa,
+  scalarBitWidth,
+  toAbiExtension,
+}
+import lang.parser { DeclSession }
+import lang.scope { DeclKind }
+import lang.stmt { TypedBody }
+import lang.type { FieldSpec, ScalarKind, TypeArena, TypeId, TypeKind }
+import lang.typed_tree {
+  BuiltinKind,
+  ExprKind,
+  InitItem,
+  InitKind,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  TypedDecl,
+  TypedExpr,
+}
+import semantic.ctarget { VaListShape }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+// ---------------------------------------------------------------------------
+// Forward declarations for internal / recursive helpers
+// ---------------------------------------------------------------------------
+fn emptyTypeIds() -> &'static [TypeId] {
+  empty: &'static [TypeId] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+pub fn lowerCallWithAbi(
+  ctx: &mut SsaLowerer,
+  fnTy: TypeId,
+  retTy: TypeId,
+  isDirect: bool,
+  isReturnsTwice: bool,
+  directSym: &[u8],
+  calleePtr: u64,
+  hasPrependPtrArg: bool,
+  prependPtrVal: u64,
+  prependPtrTy: TypeId,
+  argStart: usize,
+  argCount: usize,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError>;
+
+fn lowerCallCore(
+  ctx: &mut SsaLowerer,
+  fnTy: TypeId,
+  retTy: TypeId,
+  isDirect: bool,
+  isReturnsTwice: bool,
+  directSym: &[u8],
+  calleePtr: u64,
+  hasPrependPtrArg: bool,
+  prependPtrVal: u64,
+  prependPtrTy: TypeId,
+  argStart: usize,
+  argCount: usize,
+  usePre: bool,
+  preVals: &[u64],
+  preTys: &[TypeId],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError>;
+
+pub fn emitRuntimeInit(
+  ctx: &mut SsaLowerer,
+  dstAddr: u64,
+  ty: TypeId,
+  initId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError>;
+
+pub fn buildOkResult(
+  ctx: &mut SsaLowerer,
+  val: u64,
+  valTy: TypeId,
+  wireTy: TypeId,
+  types: &TypeArena,
+) -> Result<u64, AllocError>;
+
+pub fn emitEffectReturn(
+  ctx: &mut SsaLowerer,
+  retVal: u64,
+  retValTy: TypeId,
+  types: &TypeArena,
+) -> Result<bool, AllocError>;
+
+// ---------------------------------------------------------------------------
+// Variadic `va_list` / `va_arg` lowering (SysV AMD64, AAPCS64, Darwin/Win64/Wasm)
+// ---------------------------------------------------------------------------
+/// Computes the target-accurate pointer to a `va_list` object (`struct __va_list_tag *` on
+/// SysV AMD64 — handling both local array `va_list` and decayed parameter `va_list` — or the
+/// lvalue address on AAPCS64 Linux, Darwin ARM64, Win64, and Wasm).
+pub fn lowerVaListAddr(
+  ctx: &mut SsaLowerer,
+  exprId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  if (ctx.target.vaListShape() == VaListShape.SysVAMD64TagArray) {
+    const apEx := body.typed.getExpr(exprId);
+    const apTy := session.types.unbrandValue(apEx.ty);
+    const apKind := session.types.node(apTy).kind;
+    if (apKind == TypeKind.Pointer || apKind == TypeKind.Ref) {
+      return ctx.callLowerExpr(exprId, body, unitDecls, session, embedPool, idents);
+    }
+  }
+  const apLv := try ctx.callLowerLValue(exprId, body, unitDecls, session, embedPool, idents);
+  return .Ok(apLv.addr);
+}
+
+/// Adds a signed or unsigned 64-bit byte offset to a pointer value.
+fn addPtrDyn(ctx: &mut SsaLowerer, basePtr: u64, byteOffWord: u64) -> Result<u64, AllocError> {
+  const wordKind := Kind.integer(ctx.ptrBits);
+  const ptrKind := Kind.address(ctx.ptrBits);
+  const baseWord := try ctx.f.cast(Cast.PtrToInt, basePtr, wordKind);
+  const sumWord := try ctx.f.binary(Binary.Add, baseWord, byteOffWord);
+  return .Ok(try ctx.f.cast(Cast.IntToPtr, sumWord, ptrKind));
+}
+
+/// Aligns `ptr` upward to `alignBytes` (power of two >= `minAlign`).
+fn alignPtrUp(ctx: &mut SsaLowerer, ptr: u64, alignBytes: u64, minAlign: u64) -> Result<u64, AllocError> {
+  if (alignBytes <= minAlign) {
+    return .Ok(ptr);
+  }
+  const wordKind := Kind.integer(ctx.ptrBits);
+  const ptrKind := Kind.address(ctx.ptrBits);
+  const curWord := try ctx.f.cast(Cast.PtrToInt, ptr, wordKind);
+  const addC := try ctx.f.word(alignBytes - 1);
+  const maskC := try ctx.f.word(~(alignBytes - 1));
+  const bumped := try ctx.f.binary(Binary.Add, curWord, addC);
+  const alignedWord := try ctx.f.binary(Binary.And, bumped, maskC);
+  return .Ok(try ctx.f.cast(Cast.IntToPtr, alignedWord, ptrKind));
+}
+
+/// Finishes a `va_arg` load from `srcAddr`: copies into a fresh stack slot for aggregates,
+/// or loads the scalar SSA value.
+fn finishVaArgLoad(
+  ctx: &mut SsaLowerer,
+  srcAddr: u64,
+  argTy: TypeId,
+  sz: u64,
+  al: u64,
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  if (isAggregateType(&session.types, argTy)) {
+    const tmp := try ctx.f.slotOf(sz, al);
+    if (sz > 0) {
+      try ctx.f.copyBytes(tmp, srcAddr, sz);
+    }
+    return .Ok(tmp);
+  }
+  const k := cTypeToSsaKind(&session.types, argTy, &ctx.target);
+  if (k.isUnit()) {
+    return .Ok(none());
+  }
+  loadAl: usize = (usize)1;
+  if (al > 8) {
+    loadAl = 8;
+  } else if (al == 0) {
+    loadAl = 1;
+  } else {
+    loadAl = (usize)al;
+  }
+  return .Ok(try ctx.f.load(k, srcAddr, 0, loadAl));
+}
+
+/// Lowers `va_arg(ap, T)` per AMD64 SysV ABI §3.5.7 using the 24-byte `struct __va_list_tag`
+/// (`{ u32 gp_offset; u32 fp_offset; void *overflow_arg_area; void *reg_save_area; }`).
+fn lowerVaArgSysV(
+  ctx: &mut SsaLowerer,
+  vaPtr: u64,
+  argTy: TypeId,
+  sz: u64,
+  al: u64,
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  const tObj := ctx.target.target();
+  const sh := match try Layout.toAbiShape(ctx._alloc, &session.types, argTy, &ctx.target) {
+    .Some(value) => value,
+    .None => Shape.pointer(ctx._alloc, (usize)ctx.ptrBytes),
+  };
+  const cls := match try CAbi.classify(ctx._alloc, &sh, &tObj, false) {
+    .Some(value) => value,
+    .None => directPointerClassification(ctx._alloc, (usize)ctx.ptrBytes),
+  };
+
+  if (cls.passing == Passing.Ignore) {
+    return finishVaArgLoad(ctx, vaPtr, argTy, sz, al, session);
+  }
+
+  numGp: u64 = 0;
+  numFp: u64 = 0;
+  overflowOnly := false;
+  match cls.passing {
+    Passing.Indirect => {
+      overflowOnly = true;
+    },
+    Passing.Direct => {
+      if (cls.directClass == RegisterClass.X87) {
+        overflowOnly = true;
+      } else if (cls.directClass == RegisterClass.Floating) {
+        numFp = (u64)cls.directRegisters;
+      } else if (cls.directClass == RegisterClass.Integer || cls.directClass == RegisterClass.Pointer) {
+        numGp = (u64)cls.directRegisters;
+      } else {
+        overflowOnly = true;
+      }
+    },
+    Passing.Coerce => {
+      const pcs := cls.pieces.asSlice();
+      pi: usize = 0;
+      while (pi < pcs.len) {
+        if (pcs[pi].class == RegisterClass.X87) {
+          overflowOnly = true;
+        } else if (pcs[pi].class == RegisterClass.Floating) {
+          numFp = numFp + 1;
+        } else if (pcs[pi].class == RegisterClass.Integer || pcs[pi].class == RegisterClass.Pointer) {
+          numGp = numGp + 1;
+        }
+        pi = pi + (usize)1;
+      }
+      if (numGp == 0 && numFp == 0) {
+        overflowOnly = true;
+      }
+    },
+    Passing.Ignore => {
+      overflowOnly = true;
+    },
+  };
+
+  const ptrKind := Kind.address(64);
+  const i32Kind := Kind.integer(32);
+  const i64Kind := Kind.integer(64);
+  const ovfAlign := maxU64(8, al);
+  const ovfStep := alignUpU64(sz, 8);
+
+  if (overflowOnly) {
+    const curOvf := try ctx.f.load(ptrKind, vaPtr, 8, 8);
+    const alignedOvf := try alignPtrUp(ctx, curOvf, ovfAlign, 8);
+    const nextOvf := try ctx.f.offset(alignedOvf, ovfStep);
+    try ctx.f.store(nextOvf, vaPtr, 8, 8);
+    return finishVaArgLoad(ctx, alignedOvf, argTy, sz, al, session);
+  }
+
+  const inRegBlk := try ctx.f.newBlock();
+  const ovfBlk := try ctx.f.newBlock();
+  const mergeBlk := try ctx.f.newBlock();
+  const valAddrParam := try ctx.f.addParameter(mergeBlk, ptrKind);
+
+  gpOffVal := none();
+  fpOffVal := none();
+  if (numGp > 0 && numFp > 0) {
+    const checkFpBlk := try ctx.f.newBlock();
+    gpOffVal = try ctx.f.load(i32Kind, vaPtr, 0, 4);
+    const gpMax := try ctx.f.constant(i32Kind, 48 - numGp * 8);
+    const gpOk := try ctx.f.compare(Predicate.Ule, gpOffVal, gpMax);
+    try ctx.f.branchIf(gpOk, checkFpBlk, ovfBlk);
+
+    ctx.f.startBlock(checkFpBlk);
+    fpOffVal = try ctx.f.load(i32Kind, vaPtr, 4, 4);
+    const fpMax := try ctx.f.constant(i32Kind, 176 - numFp * 16);
+    const fpOk := try ctx.f.compare(Predicate.Ule, fpOffVal, fpMax);
+    try ctx.f.branchIf(fpOk, inRegBlk, ovfBlk);
+  } else if (numGp > 0) {
+    gpOffVal = try ctx.f.load(i32Kind, vaPtr, 0, 4);
+    const gpMax := try ctx.f.constant(i32Kind, 48 - numGp * 8);
+    const gpOk := try ctx.f.compare(Predicate.Ule, gpOffVal, gpMax);
+    try ctx.f.branchIf(gpOk, inRegBlk, ovfBlk);
+  } else {
+    fpOffVal = try ctx.f.load(i32Kind, vaPtr, 4, 4);
+    const fpMax := try ctx.f.constant(i32Kind, 176 - numFp * 16);
+    const fpOk := try ctx.f.compare(Predicate.Ule, fpOffVal, fpMax);
+    try ctx.f.branchIf(fpOk, inRegBlk, ovfBlk);
+  }
+
+  // In-register path: load from `reg_save_area` and advance `gp_offset` / `fp_offset`.
+  ctx.f.startBlock(inRegBlk);
+  const regSave := try ctx.f.load(ptrKind, vaPtr, 16, 8);
+  regResultAddr: u64 = 0;
+  if (numFp == 0) {
+    // 1 or 2 consecutive GP eightbytes are already contiguous at `reg_save_area + gp_offset`.
+    const off64 := try ctx.f.cast(Cast.ZExt, gpOffVal, i64Kind);
+    const slotAddr := try addPtrDyn(ctx, regSave, off64);
+    const gpInc := try ctx.f.constant(i32Kind, numGp * 8);
+    const newGp := try ctx.f.binary(Binary.Add, gpOffVal, gpInc);
+    try ctx.f.store(newGp, vaPtr, 0, 4);
+    regResultAddr = slotAddr;
+  } else if (numGp == 0 && numFp == 1) {
+    // Single FP / XMM register lives directly at `reg_save_area + fp_offset`.
+    const off64 := try ctx.f.cast(Cast.ZExt, fpOffVal, i64Kind);
+    const slotAddr := try addPtrDyn(ctx, regSave, off64);
+    const fpInc := try ctx.f.constant(i32Kind, 16);
+    const newFp := try ctx.f.binary(Binary.Add, fpOffVal, fpInc);
+    try ctx.f.store(newFp, vaPtr, 4, 4);
+    regResultAddr = slotAddr;
+  } else {
+    // 2 FP pieces (16-byte XMM stride in `reg_save_area`) or mixed GP+FP aggregate:
+    // assemble each piece into a contiguous temporary slot.
+    const stageSz := maxU64(sz, 16);
+    const stageAl := maxU64(al, 8);
+    const stage := try ctx.f.slotOf(stageSz, stageAl);
+    curGp := gpOffVal;
+    curFp := fpOffVal;
+    const pcs := cls.pieces.asSlice();
+    if (pcs.len > (usize)0) {
+      pi: usize = 0;
+      while (pi < pcs.len) {
+        const p := pcs[pi];
+        const pOff := (u64)p.offset;
+        const pBytes := pieceByteSize(p, 64);
+        const copyLen := (pOff + pBytes > sz) ? (sz - pOff) : pBytes;
+        dstAddr := stage;
+        if (pOff != 0) {
+          dstAddr = try ctx.f.offset(stage, pOff);
+        }
+        if (p.class == RegisterClass.Floating) {
+          const off64 := try ctx.f.cast(Cast.ZExt, curFp, i64Kind);
+          const srcAddr := try addPtrDyn(ctx, regSave, off64);
+          if (copyLen > 0) {
+            try ctx.f.copyBytes(dstAddr, srcAddr, copyLen);
+          }
+          const fpInc := try ctx.f.constant(i32Kind, 16);
+          curFp = try ctx.f.binary(Binary.Add, curFp, fpInc);
+        } else {
+          const off64 := try ctx.f.cast(Cast.ZExt, curGp, i64Kind);
+          const srcAddr := try addPtrDyn(ctx, regSave, off64);
+          if (copyLen > 0) {
+            try ctx.f.copyBytes(dstAddr, srcAddr, copyLen);
+          }
+          const gpInc := try ctx.f.constant(i32Kind, 8);
+          curGp = try ctx.f.binary(Binary.Add, curGp, gpInc);
+        }
+        pi = pi + (usize)1;
+      }
+    } else {
+      // Fallback for `Direct` 2-FP case (two 8-byte slots at 16-byte XMM stride).
+      fi: u64 = 0;
+      while (fi < numFp) {
+        const off64 := try ctx.f.cast(Cast.ZExt, curFp, i64Kind);
+        const srcAddr := try addPtrDyn(ctx, regSave, off64);
+        dstAddr := stage;
+        if (fi != 0) {
+          dstAddr = try ctx.f.offset(stage, fi * 8);
+        }
+        try ctx.f.copyBytes(dstAddr, srcAddr, 8);
+        const fpInc := try ctx.f.constant(i32Kind, 16);
+        curFp = try ctx.f.binary(Binary.Add, curFp, fpInc);
+        fi = fi + 1;
+      }
+    }
+    if (numGp > 0) {
+      try ctx.f.store(curGp, vaPtr, 0, 4);
+    }
+    if (numFp > 0) {
+      try ctx.f.store(curFp, vaPtr, 4, 4);
+    }
+    regResultAddr = stage;
+  }
+  const regArgs: [1]u64 = { regResultAddr };
+  try ctx.f.jumpWith(mergeBlk, regArgs[..]);
+
+  // Overflow path: align and advance `overflow_arg_area`.
+  ctx.f.startBlock(ovfBlk);
+  const curOvf := try ctx.f.load(ptrKind, vaPtr, 8, 8);
+  const alignedOvf := try alignPtrUp(ctx, curOvf, ovfAlign, 8);
+  const nextOvf := try ctx.f.offset(alignedOvf, ovfStep);
+  try ctx.f.store(nextOvf, vaPtr, 8, 8);
+  const ovfArgs: [1]u64 = { alignedOvf };
+  try ctx.f.jumpWith(mergeBlk, ovfArgs[..]);
+
+  ctx.f.startBlock(mergeBlk);
+  return finishVaArgLoad(ctx, valAddrParam, argTy, sz, al, session);
+}
+
+/// Lowers `va_arg(ap, T)` per AAPCS64 Appendix B (`aarch64-unknown-linux-gnu`) using the
+/// 32-byte `struct __va_list` (`{ void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; }`).
+fn lowerVaArgAapcs64(
+  ctx: &mut SsaLowerer,
+  vaPtr: u64,
+  argTy: TypeId,
+  sz: u64,
+  al: u64,
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  const tObj := ctx.target.target();
+  const sh := match try Layout.toAbiShape(ctx._alloc, &session.types, argTy, &ctx.target) {
+    .Some(value) => value,
+    .None => Shape.pointer(ctx._alloc, 8),
+  };
+  const cls := match try CAbi.classify(ctx._alloc, &sh, &tObj, false) {
+    .Some(value) => value,
+    .None => directPointerClassification(ctx._alloc, 8),
+  };
+
+  if (cls.passing == Passing.Ignore) {
+    return finishVaArgLoad(ctx, vaPtr, argTy, sz, al, session);
+  }
+
+  const ptrKind := Kind.address(64);
+  const i32Kind := Kind.integer(32);
+  const i64Kind := Kind.integer(64);
+  const zero32 := try ctx.f.constant(i32Kind, 0);
+
+  // Indirect aggregates (>16B non-HFA) pass a pointer in 1 GP slot (or on `__stack`).
+  if (cls.passing == Passing.Indirect) {
+    const inGrBlk := try ctx.f.newBlock();
+    const onStackBlk := try ctx.f.newBlock();
+    const mergeBlk := try ctx.f.newBlock();
+    const ptrSlotAddr := try ctx.f.addParameter(mergeBlk, ptrKind);
+
+    const grOffs := try ctx.f.load(i32Kind, vaPtr, 24, 4);
+    const eight32 := try ctx.f.constant(i32Kind, 8);
+    const nextGrOffs := try ctx.f.binary(Binary.Add, grOffs, eight32);
+    const inReg := try ctx.f.compare(Predicate.Slt, grOffs, zero32);
+    const fitCheckBlk := try ctx.f.newBlock();
+    try ctx.f.branchIf(inReg, fitCheckBlk, onStackBlk);
+
+    ctx.f.startBlock(fitCheckBlk);
+    const fits := try ctx.f.compare(Predicate.Sle, nextGrOffs, zero32);
+    try ctx.f.branchIf(fits, inGrBlk, onStackBlk);
+
+    ctx.f.startBlock(inGrBlk);
+    try ctx.f.store(nextGrOffs, vaPtr, 24, 4);
+    const grTop := try ctx.f.load(ptrKind, vaPtr, 8, 8);
+    const off64 := try ctx.f.cast(Cast.SExt, grOffs, i64Kind);
+    const regAddr := try addPtrDyn(ctx, grTop, off64);
+    const regArgs: [1]u64 = { regAddr };
+    try ctx.f.jumpWith(mergeBlk, regArgs[..]);
+
+    ctx.f.startBlock(onStackBlk);
+    try ctx.f.store(zero32, vaPtr, 24, 4);
+    const stk := try ctx.f.load(ptrKind, vaPtr, 0, 8);
+    const nextStk := try ctx.f.offset(stk, 8);
+    try ctx.f.store(nextStk, vaPtr, 0, 8);
+    const stkArgs: [1]u64 = { stk };
+    try ctx.f.jumpWith(mergeBlk, stkArgs[..]);
+
+    ctx.f.startBlock(mergeBlk);
+    const indirectPtr := try ctx.f.load(ptrKind, ptrSlotAddr, 0, 8);
+    return finishVaArgLoad(ctx, indirectPtr, argTy, sz, al, session);
+  }
+
+  // Check whether this argument uses FP/SIMD registers (`v0..v7`: scalar FP, `_Float128`, or HFA).
+  isFp := false;
+  fpCount: u64 = 0;
+  if (cls.passing == Passing.Direct && cls.directClass == RegisterClass.Floating) {
+    isFp = true;
+    fpCount = (u64)cls.directRegisters;
+  } else if (cls.passing == Passing.Coerce) {
+    const pcs := cls.pieces.asSlice();
+    if (pcs.len > (usize)0) {
+      allFp := true;
+      pi: usize = 0;
+      while (pi < pcs.len) {
+        if (pcs[pi].class != RegisterClass.Floating) {
+          allFp = false;
+        }
+        pi = pi + (usize)1;
+      }
+      if (allFp) {
+        isFp = true;
+        fpCount = (u64)pcs.len;
+      }
+    }
+  }
+
+  const inRegBlk := try ctx.f.newBlock();
+  const onStackBlk := try ctx.f.newBlock();
+  const mergeBlk := try ctx.f.newBlock();
+  const valAddrParam := try ctx.f.addParameter(mergeBlk, ptrKind);
+  const stkAlign := maxU64(8, al);
+  const stkStep := alignUpU64(sz, 8);
+
+  if (isFp && fpCount > 0) {
+    const vrOffs := try ctx.f.load(i32Kind, vaPtr, 28, 4);
+    const nsize := fpCount * 16;
+    const nsizeC := try ctx.f.constant(i32Kind, nsize);
+    const nextVrOffs := try ctx.f.binary(Binary.Add, vrOffs, nsizeC);
+    const fitCheckBlk := try ctx.f.newBlock();
+    const neg := try ctx.f.compare(Predicate.Slt, vrOffs, zero32);
+    try ctx.f.branchIf(neg, fitCheckBlk, onStackBlk);
+
+    ctx.f.startBlock(fitCheckBlk);
+    const fits := try ctx.f.compare(Predicate.Sle, nextVrOffs, zero32);
+    try ctx.f.branchIf(fits, inRegBlk, onStackBlk);
+
+    ctx.f.startBlock(inRegBlk);
+    try ctx.f.store(nextVrOffs, vaPtr, 28, 4);
+    const vrTop := try ctx.f.load(ptrKind, vaPtr, 16, 8);
+    regAddr: u64 = 0;
+    if (fpCount == 1) {
+      const off64 := try ctx.f.cast(Cast.SExt, vrOffs, i64Kind);
+      regAddr = try addPtrDyn(ctx, vrTop, off64);
+    } else {
+      // Multi-element HFA: each member sits in a 16-byte VR save slot; pack into staging slot.
+      const stage := try ctx.f.slotOf(maxU64(sz, 8), maxU64(al, 8));
+      const pcs := cls.pieces.asSlice();
+      curVr := vrOffs;
+      pi: usize = 0;
+      while (pi < pcs.len) {
+        const p := pcs[pi];
+        const pOff := (u64)p.offset;
+        const pBytes := pieceByteSize(p, 64);
+        const copyLen := (pOff + pBytes > sz) ? (sz - pOff) : pBytes;
+        const off64 := try ctx.f.cast(Cast.SExt, curVr, i64Kind);
+        const srcAddr := try addPtrDyn(ctx, vrTop, off64);
+        dstAddr := stage;
+        if (pOff != 0) {
+          dstAddr = try ctx.f.offset(stage, pOff);
+        }
+        if (copyLen > 0) {
+          try ctx.f.copyBytes(dstAddr, srcAddr, copyLen);
+        }
+        const sixteen32 := try ctx.f.constant(i32Kind, 16);
+        curVr = try ctx.f.binary(Binary.Add, curVr, sixteen32);
+        pi = pi + (usize)1;
+      }
+      regAddr = stage;
+    }
+    const regArgs: [1]u64 = { regAddr };
+    try ctx.f.jumpWith(mergeBlk, regArgs[..]);
+
+    ctx.f.startBlock(onStackBlk);
+    try ctx.f.store(zero32, vaPtr, 28, 4);
+    const curStk := try ctx.f.load(ptrKind, vaPtr, 0, 8);
+    const alignedStk := try alignPtrUp(ctx, curStk, stkAlign, 8);
+    const nextStk := try ctx.f.offset(alignedStk, stkStep);
+    try ctx.f.store(nextStk, vaPtr, 0, 8);
+    const stkArgs: [1]u64 = { alignedStk };
+    try ctx.f.jumpWith(mergeBlk, stkArgs[..]);
+  } else {
+    // GP scalar or <=16B composite in `x0..x7` (8-byte slots, 16-byte aligned if `al >= 16`).
+    const rawGrOffs := try ctx.f.load(i32Kind, vaPtr, 24, 4);
+    grOffs := rawGrOffs;
+    if (al >= 16) {
+      const fifteen32 := try ctx.f.constant(i32Kind, 15);
+      const bumped := try ctx.f.binary(Binary.Add, rawGrOffs, fifteen32);
+      const mask16 := try ctx.f.constant(i32Kind, 0xFFFFFFF0ULL);
+      grOffs = try ctx.f.binary(Binary.And, bumped, mask16);
+    }
+    const nsize := alignUpU64(sz, 8);
+    const nsizeC := try ctx.f.constant(i32Kind, nsize);
+    const nextGrOffs := try ctx.f.binary(Binary.Add, grOffs, nsizeC);
+    const fitCheckBlk := try ctx.f.newBlock();
+    const neg := try ctx.f.compare(Predicate.Slt, grOffs, zero32);
+    try ctx.f.branchIf(neg, fitCheckBlk, onStackBlk);
+
+    ctx.f.startBlock(fitCheckBlk);
+    const fits := try ctx.f.compare(Predicate.Sle, nextGrOffs, zero32);
+    try ctx.f.branchIf(fits, inRegBlk, onStackBlk);
+
+    ctx.f.startBlock(inRegBlk);
+    try ctx.f.store(nextGrOffs, vaPtr, 24, 4);
+    const grTop := try ctx.f.load(ptrKind, vaPtr, 8, 8);
+    const off64 := try ctx.f.cast(Cast.SExt, grOffs, i64Kind);
+    const regAddr := try addPtrDyn(ctx, grTop, off64);
+    const regArgs: [1]u64 = { regAddr };
+    try ctx.f.jumpWith(mergeBlk, regArgs[..]);
+
+    ctx.f.startBlock(onStackBlk);
+    try ctx.f.store(zero32, vaPtr, 24, 4);
+    const curStk := try ctx.f.load(ptrKind, vaPtr, 0, 8);
+    const alignedStk := try alignPtrUp(ctx, curStk, stkAlign, 8);
+    const nextStk := try ctx.f.offset(alignedStk, stkStep);
+    try ctx.f.store(nextStk, vaPtr, 0, 8);
+    const stkArgs: [1]u64 = { alignedStk };
+    try ctx.f.jumpWith(mergeBlk, stkArgs[..]);
+  }
+
+  ctx.f.startBlock(mergeBlk);
+  return finishVaArgLoad(ctx, valAddrParam, argTy, sz, al, session);
+}
+
+/// Lowers `va_arg(ap, T)` for SysV AMD64 (`struct __va_list_tag[1]`), AAPCS64 Linux
+/// (`struct __va_list`), Darwin ARM64 (`char *` 8-byte slots), Windows x64 (`char *`
+/// 8-byte slots with indirect pointers for `Passing.Indirect` aggregates), and WebAssembly
+/// (`void *` 4/8-byte slots with indirect pointers for `Passing.Indirect` aggregates).
+pub fn lowerVaArg(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  const vaAddr := try lowerVaListAddr(ctx, ex.lhs, body, unitDecls, session, embedPool, idents);
+  const argTy := (TypeId){ .index = ex.extra };
+  const lay := try ctx.layoutOf(&session.types, argTy);
+  const sz := lay.size;
+  const al := lay.align;
+  const shape := ctx.target.vaListShape();
+  if (shape == VaListShape.SysVAMD64TagArray) {
+    return lowerVaArgSysV(ctx, vaAddr, argTy, sz, al, session);
+  }
+  if (shape == VaListShape.Aapcs64Struct) {
+    return lowerVaArgAapcs64(ctx, vaAddr, argTy, sz, al, session);
+  }
+  const tid := ctx.target.id();
+  const isWasm := tid == Id.Wasm32UnknownUnknown
+    || tid == Id.Wasm32Wasip1
+    || tid == Id.Wasm32Wasip2
+    || tid == Id.Wasm64UnknownUnknown;
+  const isWin64 := tid == Id.X8664PcWindowsMsvc;
+  const ptrKind := Kind.address(ctx.ptrBits);
+  const curPtr := try ctx.f.load(ptrKind, vaAddr, 0, (usize)ctx.ptrBytes);
+
+  // On WebAssembly and Windows x64, arguments classified as `Passing.Indirect` (e.g. multi-field
+  // structs on Wasm, >8B / non-pow2 structs on Win64) are passed via pointer in the varargs slot.
+  if (isWasm || isWin64) {
+    const tObj := ctx.target.target();
+    const sh := match try Layout.toAbiShape(ctx._alloc, &session.types, argTy, &ctx.target) {
+      .Some(value) => value,
+      .None => Shape.pointer(ctx._alloc, (usize)ctx.ptrBytes),
+    };
+    const isIndirect := match try CAbi.classify(ctx._alloc, &sh, &tObj, false) {
+      .Some(cls) => cls.passing == Passing.Indirect,
+      .None => false,
+    };
+    if (isIndirect) {
+      const nextPtr := try ctx.f.offset(curPtr, ctx.ptrBytes);
+      try ctx.f.store(nextPtr, vaAddr, 0, (usize)ctx.ptrBytes);
+      const valPtr := try ctx.f.load(ptrKind, curPtr, 0, (usize)ctx.ptrBytes);
+      return finishVaArgLoad(ctx, valPtr, argTy, sz, al, session);
+    }
+  }
+
+  const minSlot: u64 = (ctx.ptrBits == (usize)32) ? 4ULL : 8ULL;
+  const slotAlign := isWin64 ? 8ULL : maxU64(minSlot, al);
+  const stepBytes := alignUpU64(sz, minSlot);
+
+  const alignedPtr := try alignPtrUp(ctx, curPtr, slotAlign, minSlot);
+  const nextPtr := try ctx.f.offset(alignedPtr, stepBytes);
+  try ctx.f.store(nextPtr, vaAddr, 0, (usize)ctx.ptrBytes);
+
+  return finishVaArgLoad(ctx, alignedPtr, argTy, sz, al, session);
+}
+
+// ---------------------------------------------------------------------------
+// Function call lowering (`lowerCall`, `lowerCallWithAbi`, `lowerCallValues`, `lowerCallCore`)
+// ---------------------------------------------------------------------------
+/// Lowers a direct or indirect C function call with full `backend.CAbiClassifier` marshalling
+/// (`sret`, coerced register structs/HFAs, `byval`/indirect structs, narrow extensions, and
+/// variadic default argument promotions!).
+pub fn lowerCall(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  ctx.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col);
+  const calleeEx := body.typed.getExpr(ex.lhs);
+  const calleeNode := session.types.node(session.types.unbrandValue(calleeEx.ty));
+  fnTy := TypeId.invalid();
+  if (calleeNode.kind == TypeKind.Pointer || calleeNode.kind == TypeKind.Ref) {
+    fnTy = session.types.unbrandValue(calleeNode.inner);
+  } else {
+    fnTy = session.types.unbrandValue(calleeEx.ty);
+  }
+  const retTy := ex.ty;
+
+  // Detect direct call to a known function symbol vs indirect call through function pointer.
+  isDirect := false;
+  isReturnsTwice := false;
+  directSym := ByteBuf.new(ctx._alloc);
+  if (calleeEx.kind == ExprKind.DeclRef && calleeEx.declKind == DeclKind.Function) {
+    isDirect = true;
+    directSym = try resolveDeclLinkSymbol(
+      ctx._alloc,
+      calleeEx.declId,
+      calleeEx.symIdent,
+      unitDecls,
+      ctx.linkFacts.asSlice(),
+      session,
+      idents,
+      &ctx.target
+    );
+    isReturnsTwice = isReturnsTwiceTarget(calleeEx.symIdent, ctx.linkFacts.asSlice(), idents);
+    if (!isReturnsTwice && calleeEx.declId != NO_DECL && (usize)calleeEx.declId < unitDecls.len) {
+      isReturnsTwice = unitDecls[(usize)calleeEx.declId].isReturnsTwice;
+    }
+  }
+  // Lower direct calls to standard `sqrt(double)` / `sqrtf(float)` (when not locally defined
+  // in this translation unit and `!ex.fenvAccess`) directly to `Operation.SquareRoot`, emitting
+  // hardware `fsqrt` (ARM64) / `sqrtsd`/`sqrtss` (baseline x86-64 SSE2) / `f64.sqrt`/`f32.sqrt`
+  // (Wasm) without clobbering caller-saved FP registers.
+  if (isDirect && !ex.fenvAccess && (usize)ex.extra == (usize)1) {
+    const symBytes := directSym.asBytes();
+    const sqrtSym: &[u8] = "sqrt";
+    const sqrtfSym: &[u8] = "sqrtf";
+    const isSqrt64 := sameBytesSsa(symBytes, sqrtSym);
+    const isSqrt32 := sameBytesSsa(symBytes, sqrtfSym);
+    if (isSqrt64 || isSqrt32) {
+      const uqRet := session.types.unbrandValue(retTy);
+      const rn := session.types.node(uqRet);
+      const retMatch := rn.kind == TypeKind.Scalar
+        && ((isSqrt64 && rn.scalar == ScalarKind.Double) || (isSqrt32 && rn.scalar == ScalarKind.Float));
+      if (retMatch && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+        const argId := body.typed.callArgs.asSlice()[(usize)ex.rhs];
+        const argEx := body.typed.getExpr(argId);
+        const argRaw := try ctx.callLowerExpr(argId, body, unitDecls, session, embedPool, idents);
+        const argConv := try convertValue(ctx, argRaw, argEx.ty, uqRet, &session.types);
+        return .Ok(try ctx.f.squareRoot(argConv));
+      }
+    }
+  }
+  // Lower direct calls to standard `memcpy` / `memset` (`0 <= N <= 64`) and `memmove`
+  // (`N in {0, 1, 2, 4, 8}`) with compile-time constant size directly to SSA `CopyBytes` /
+  // `Fill` / `FillCounted` / scalar `Load`+`Store`, eliminating libc calls and enabling
+  // `SsaMemory.expandCopies` + `SsaPromotion` to promote `memcpy(&v, p, 4)` to a single load.
+  const fnNode := session.types.node(fnTy);
+  const isVariadic := fnNode.kind == TypeKind.Function && fnNode.isVariadic;
+  const fixedParamCount := (fnNode.kind == TypeKind.Function) ? fnNode.params.len() : (usize)0;
+  if (isDirect && (usize)ex.extra == (usize)3 && session.types.isPointerOrRef(retTy)
+    && fnNode.kind == TypeKind.Function && !isVariadic
+    && (fixedParamCount == (usize)0 || fixedParamCount == (usize)3)) {
+    const symBytes := directSym.asBytes();
+    const memcpySym: &[u8] = "memcpy";
+    const memsetSym: &[u8] = "memset";
+    const memmoveSym: &[u8] = "memmove";
+    memKind: u8 = 255;
+    if (sameBytesSsa(symBytes, memcpySym)) {
+      memKind = 0;
+    } else if (sameBytesSsa(symBytes, memsetSym)) {
+      memKind = 1;
+    } else if (sameBytesSsa(symBytes, memmoveSym)) {
+      memKind = 2;
+    }
+    if (memKind != 255 && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+      const aStart := (usize)ex.rhs;
+      const cArgs := body.typed.callArgs.asSlice();
+      if (aStart + (usize)3 <= cArgs.len) {
+        const a0Id := cArgs[aStart];
+        const a1Id := cArgs[aStart + (usize)1];
+        const a2Id := cArgs[aStart + (usize)2];
+        const a0Ex := body.typed.getExpr(a0Id);
+        const a1Ex := body.typed.getExpr(a1Id);
+        const a2Ex := body.typed.getExpr(a2Id);
+        const arg0Ok := isPointerLikeArg(a0Ex, &session.types);
+        arg1Ok := false;
+        if (memKind == 1) {
+          arg1Ok = session.types.isInteger(a1Ex.ty) && !isWideBitIntCType(&session.types, a1Ex.ty);
+        } else {
+          arg1Ok = isPointerLikeArg(a1Ex, &session.types);
+        }
+        const maxSize: u64 = (memKind == 2) ? 8ULL : 64ULL;
+        if (arg0Ok && arg1Ok) {
+          match constSmallSizeArg(a2Ex, session, maxSize) {
+            .Some(szBytes) => {
+              if (memKind != 2 || isScalarMemmoveSize(szBytes)) {
+                const dstRaw := try ctx.callLowerExpr(a0Id, body, unitDecls, session, embedPool, idents);
+                const arg1Raw := try ctx.callLowerExpr(a1Id, body, unitDecls, session, embedPool, idents);
+                return emitConstMemIntrinsic(
+                  ctx,
+                  memKind,
+                  dstRaw,
+                  a0Ex.ty,
+                  arg1Raw,
+                  a1Ex.ty,
+                  retTy,
+                  szBytes,
+                  &session.types
+                );
+              }
+            },
+            .None => {},
+          };
+        }
+      }
+    }
+  }
+  calleePtr := none();
+  if (!isDirect) {
+    calleePtr = try ctx.callLowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents);
+  }
+  return lowerCallWithAbi(
+    ctx,
+    fnTy,
+    retTy,
+    isDirect,
+    isReturnsTwice,
+    directSym.asBytes(),
+    calleePtr,
+    false,
+    none(),
+    TypeId.invalid(),
+    (usize)ex.rhs,
+    (usize)ex.extra,
+    body,
+    unitDecls,
+    session,
+    embedPool,
+    idents
+  );
+}
+
+/// Shared C-ABI call marshalling for [`lowerCall`], `lowerDynCall` and friends: arguments are
+/// the expressions `callArgs[argStart..argStart + argCount)` (see [`lowerCallCore`]).
+pub fn lowerCallWithAbi(
+  ctx: &mut SsaLowerer,
+  fnTy: TypeId,
+  retTy: TypeId,
+  isDirect: bool,
+  isReturnsTwice: bool,
+  directSym: &[u8],
+  calleePtr: u64,
+  hasPrependPtrArg: bool,
+  prependPtrVal: u64,
+  prependPtrTy: TypeId,
+  argStart: usize,
+  argCount: usize,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  return lowerCallCore(
+    ctx,
+    fnTy,
+    retTy,
+    isDirect,
+    isReturnsTwice,
+    directSym,
+    calleePtr,
+    hasPrependPtrArg,
+    prependPtrVal,
+    prependPtrTy,
+    argStart,
+    argCount,
+    false,
+    emptyU64(),
+    emptyTypeIds(),
+    body,
+    unitDecls,
+    session,
+    embedPool,
+    idents
+  );
+}
+
+/// Like [`lowerCallWithAbi`] but with already evaluated arguments: `preVals[i]` has the C type
+/// `preTys[i]` (aggregates by address), used by synthetic effect thunks that have no argument
+/// expressions.
+pub fn lowerCallValues(
+  ctx: &mut SsaLowerer,
+  fnTy: TypeId,
+  retTy: TypeId,
+  isDirect: bool,
+  directSym: &[u8],
+  calleePtr: u64,
+  hasPrependPtrArg: bool,
+  prependPtrVal: u64,
+  prependPtrTy: TypeId,
+  preVals: &[u64],
+  preTys: &[TypeId],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  return lowerCallCore(
+    ctx,
+    fnTy,
+    retTy,
+    isDirect,
+    false,
+    directSym,
+    calleePtr,
+    hasPrependPtrArg,
+    prependPtrVal,
+    prependPtrTy,
+    (usize)0,
+    preVals.len,
+    true,
+    preVals,
+    preTys,
+    body,
+    unitDecls,
+    session,
+    embedPool,
+    idents
+  );
+}
+
+/// Shared C-ABI call marshalling core for [`lowerCall`] and `lowerDynCall` (`sret`, coerced
+/// register structs/HFAs, `byval`/indirect structs, narrow extensions, variadic default
+/// argument promotions, and optional prepended pointer receiver `arg0` for `*dyn` dispatch).
+fn lowerCallCore(
+  ctx: &mut SsaLowerer,
+  fnTy: TypeId,
+  retTy: TypeId,
+  isDirect: bool,
+  isReturnsTwice: bool,
+  directSym: &[u8],
+  calleePtr: u64,
+  hasPrependPtrArg: bool,
+  prependPtrVal: u64,
+  prependPtrTy: TypeId,
+  argStart: usize,
+  argCount: usize,
+  usePre: bool,
+  preVals: &[u64],
+  preTys: &[TypeId],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  const fnNode := session.types.node(fnTy);
+  const isVariadic := fnNode.kind == TypeKind.Function && fnNode.isVariadic;
+  const fixedParamCount := (fnNode.kind == TypeKind.Function) ? fnNode.params.len() : (usize)0;
+
+  const tObj := ctx.target.target();
+  const retShape := match try Layout.toAbiShape(ctx._alloc, &session.types, retTy, &ctx.target) {
+    .Some(value) => value,
+    .None => Shape.unit(ctx._alloc),
+  };
+  const retCls := match try CAbi.classify(ctx._alloc, &retShape, &tObj, true) {
+    .Some(value) => value,
+    .None => ignoredClassification(ctx._alloc),
+  };
+
+  // Collect & classify call arguments.
+  const callArgSlice := body.typed.callArgs.asSlice();
+
+  argClasses := Vec<Classification>.new(ctx._alloc);
+  argTargetTys := Vec<TypeId>.new(ctx._alloc);
+  if (hasPrependPtrArg) {
+    p0Ty := prependPtrTy;
+    if (fnNode.kind == TypeKind.Function && fixedParamCount > (usize)0) {
+      p0Ty = fnNode.params.asSlice()[0];
+    }
+    try argTargetTys.push(p0Ty);
+    const sh0 := match try Layout.toAbiShape(ctx._alloc, &session.types, p0Ty, &ctx.target) {
+      .Some(value) => value,
+      .None => Shape.pointer(ctx._alloc, (usize)ctx.ptrBytes),
+    };
+    const cls0 := match try CAbi.classify(ctx._alloc, &sh0, &tObj, false) {
+      .Some(value) => value,
+      .None => directPointerClassification(ctx._alloc, (usize)ctx.ptrBytes),
+    };
+    try argClasses.push(cls0);
+  }
+
+  ai: usize = 0;
+  while (ai < argCount) {
+    const paramIdx := hasPrependPtrArg ? (ai + (usize)1) : ai;
+    aTy := TypeId.invalid();
+    if (usePre) {
+      aTy = preTys[ai];
+    } else {
+      aTy = body.typed.getExpr(callArgSlice[argStart + ai]).ty;
+    }
+    dstTy := aTy;
+    if (fnNode.kind == TypeKind.Function && paramIdx < fixedParamCount) {
+      dstTy = session.types.transparentUnionPassing(fnNode.params.asSlice()[paramIdx], aTy);
+    } else {
+      // Default argument promotions for variadic / unprototyped args (`CV-1`)!
+      const u := session.types.unbrandValue(aTy);
+      const an := session.types.node(u);
+      if (an.kind == TypeKind.Scalar && an.scalar == ScalarKind.Float) {
+        dstTy = session.types.scalar(ScalarKind.Double);
+      } else if (session.types.isInteger(u) && scalarBitWidth(&session.types, u, &ctx.target) < (usize)32) {
+        dstTy = session.types.intType();
+      } else if (an.kind == TypeKind.Array || an.kind == TypeKind.Function) {
+        dstTy = session.types.scalar(ptrUnsignedScalarForBits(ctx.ptrBits));
+      }
+    }
+    try argTargetTys.push(dstTy);
+    const sh := match try Layout.toAbiShape(ctx._alloc, &session.types, dstTy, &ctx.target) {
+      .Some(value) => value,
+      .None => Shape.pointer(ctx._alloc, (usize)ctx.ptrBytes),
+    };
+    const cls := match try CAbi.classify(ctx._alloc, &sh, &tObj, false) {
+      .Some(value) => value,
+      .None => directPointerClassification(ctx._alloc, (usize)ctx.ptrBytes),
+    };
+    try argClasses.push(cls);
+    ai = ai + (usize)1;
+  }
+  CAbi.assignArguments(&mut argClasses, &retCls, &tObj);
+
+  // Marshal SSA call arguments & ParameterAbi descriptors!
+  fixedSsaArgs := Vec<u64>.new(ctx._alloc);
+  tailSsaArgs := Vec<u64>.new(ctx._alloc);
+  paramAbis := Vec<ParameterAbi>.new(ctx._alloc);
+  paramValueClasses := Vec<AbiValueClass>.new(ctx._alloc);
+
+  // Hidden `sret` pointer goes first when returning an indirect aggregate!
+  sretSlot := none();
+  if (retCls.passing == Passing.Indirect) {
+    const rLay := try ctx.layoutOf(&session.types, retTy);
+    const rSz := rLay.size;
+    const rAl := rLay.align;
+    sretSlot = try ctx.f.slotOf(rSz, rAl);
+    try fixedSsaArgs.push(sretSlot);
+    try paramAbis.push((ParameterAbi){
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = (usize)0,
+      .sret = true,
+      .groupRemaining = 0,
+      .stackAlignment = (usize)0,
+    });
+    try paramValueClasses.push(AbiValueClass.Default);
+  }
+
+  if (hasPrependPtrArg) {
+    const cls0 := &argClasses.asSlice()[0];
+    try fixedSsaArgs.push(prependPtrVal);
+    try paramAbis.push((ParameterAbi){
+      .extension = toAbiExtension(cls0.extension),
+      .byvalSize = 0,
+      .byvalAlignment = (usize)0,
+      .sret = false,
+      .groupRemaining = 0,
+      .stackAlignment = (usize)0,
+    });
+    try paramValueClasses.push(AbiValueClass.Default);
+  }
+
+  ai = 0;
+  while (ai < argCount) {
+    const clsIdx := hasPrependPtrArg ? (ai + (usize)1) : ai;
+    aTy := TypeId.invalid();
+    if (usePre) {
+      aTy = preTys[ai];
+    } else {
+      aTy = body.typed.getExpr(callArgSlice[argStart + ai]).ty;
+    }
+    const dstTy := argTargetTys.asSlice()[clsIdx];
+    const isTail := isVariadic && clsIdx >= fixedParamCount;
+    rawVal: u64 = 0;
+    if (usePre) {
+      rawVal = preVals[ai];
+    } else {
+      rawVal = try ctx.callLowerExpr(callArgSlice[argStart + ai], body, unitDecls, session, embedPool, idents);
+    }
+    const cls := &argClasses.asSlice()[clsIdx];
+
+    if (isX87LongDoubleCType(&session.types, dstTy, &ctx.target)) {
+      const conv := try convertValue(ctx, rawVal, aTy, dstTy, &session.types);
+      if (isTail) {
+        try tailSsaArgs.push(conv);
+      } else {
+        try fixedSsaArgs.push(conv);
+      }
+      try paramAbis.push((ParameterAbi){
+        .extension = AbiExtension.None,
+        .byvalSize = 0,
+        .byvalAlignment = (usize)0,
+        .sret = false,
+        .groupRemaining = 0,
+        .stackAlignment = (usize)0,
+      });
+      try paramValueClasses.push(AbiValueClass.X87);
+      ai = ai + (usize)1;
+      continue;
+    }
+
+    match cls.passing {
+      Passing.Ignore => {},
+      Passing.Direct => {
+        conv: u64 = 0;
+        if (session.types.isPointerOrRef(dstTy) || ctx.f.kindOf(rawVal).isAddress()) {
+          if (ctx.f.kindOf(rawVal).isAddress()) {
+            conv = rawVal;
+          } else {
+            conv = try convertValue(ctx, rawVal, aTy, dstTy, &session.types);
+          }
+        } else {
+          conv = try convertValue(ctx, rawVal, aTy, dstTy, &session.types);
+        }
+        if (isTail) {
+          try tailSsaArgs.push(conv);
+        } else {
+          try fixedSsaArgs.push(conv);
+        }
+        try paramAbis.push((ParameterAbi){
+          .extension = toAbiExtension(cls.extension),
+          .byvalSize = 0,
+          .byvalAlignment = (usize)0,
+          .sret = false,
+          .groupRemaining = 0,
+          .stackAlignment = (usize)0,
+        });
+        try paramValueClasses.push(AbiValueClass.Default);
+      },
+      Passing.Coerce => {
+        // Load each coerced register piece from the aggregate's (or spilled scalar's) address,
+        // converting `_Complex` or scalar arguments cleanly (e.g. Win64 `__int128` / `_BitInt`).
+        rawSrc: u64 = 0;
+        if (isComplexType(&session.types, dstTy)) {
+          rawSrc = try convertToComplex(ctx, rawVal, aTy, dstTy, &session.types);
+        } else {
+          rawSrc = rawVal;
+        }
+        const aLay := try ctx.layoutOf(&session.types, dstTy);
+        const pieces := cls.pieces.asSlice();
+        const ext := coercedExtent(aLay.size, pieces, ctx.ptrBits);
+        srcAddr: u64 = 0;
+        if (ctx.f.kindOf(rawSrc).isAddress()) {
+          srcAddr = rawSrc;
+        } else {
+          const spill := try ctx.f.slotOf(ext, maxU64(aLay.align, 8));
+          try ctx.f.fill(spill, 0, ext);
+          const convScalar := try convertValue(ctx, rawSrc, aTy, dstTy, &session.types);
+          const sAl: usize = (aLay.align > 8) ? (usize)8 : (usize)aLay.align;
+          try ctx.f.store(convScalar, spill, 0, sAl);
+          srcAddr = spill;
+        }
+        if (ctx.f.kindOf(rawSrc).isAddress() && ext > aLay.size) {
+          const staging := try ctx.f.slotOf(ext, maxU64(aLay.align, 8));
+          try ctx.f.fill(staging, 0, ext);
+          try ctx.f.copyBytes(staging, srcAddr, aLay.size);
+          srcAddr = staging;
+        }
+        pi: usize = 0;
+        while (pi < pieces.len) {
+          const p := pieces[pi];
+          const pk := pieceToSsaKind(p, ctx.ptrBits);
+          const pVal := try ctx.f.load(pk, srcAddr, (u64)p.offset, (usize)1);
+          if (isTail) {
+            try tailSsaArgs.push(pVal);
+          } else {
+            try fixedSsaArgs.push(pVal);
+          }
+          const grpRem: u8 = cls.grouped ? (u8)(pieces.len - pi) : (u8)0;
+          try paramAbis.push((ParameterAbi){
+            .extension = AbiExtension.None,
+            .byvalSize = 0,
+            .byvalAlignment = (usize)0,
+            .sret = false,
+            .groupRemaining = grpRem,
+            .stackAlignment = (cls.grouped && pi == (usize)0) ? cls.stackAlignment : (usize)0,
+          });
+          try paramValueClasses.push((p.class == RegisterClass.X87) ? AbiValueClass.X87 : AbiValueClass.Default);
+          pi = pi + (usize)1;
+        }
+      },
+      Passing.Indirect => {
+        // Copy aggregate into a fresh caller stack slot (callee may mutate its parameter copy!).
+        srcAddr: u64 = 0;
+        if (isComplexType(&session.types, dstTy)) {
+          srcAddr = try convertToComplex(ctx, rawVal, aTy, dstTy, &session.types);
+        } else if (isWideBitIntCType(&session.types, dstTy)) {
+          srcAddr = try convertToWideBitInt(ctx, rawVal, aTy, dstTy, &session.types);
+        } else {
+          srcAddr = rawVal;
+        }
+        const aLay := try ctx.layoutOf(&session.types, dstTy);
+        const aSz := aLay.size;
+        const aAl := aLay.align;
+        const copySlot := try ctx.f.slotOf(aSz, aAl);
+        if (ctx.f.kindOf(srcAddr).isAddress()) {
+          try ctx.f.copyBytes(copySlot, srcAddr, aSz);
+        } else {
+          try ctx.f.fill(copySlot, 0, aSz);
+          const convScalar := try convertValue(ctx, srcAddr, aTy, dstTy, &session.types);
+          const sAl: usize = (aAl > 8) ? (usize)8 : (usize)aAl;
+          try ctx.f.store(convScalar, copySlot, 0, sAl);
+        }
+        if (isTail) {
+          try tailSsaArgs.push(copySlot);
+        } else {
+          try fixedSsaArgs.push(copySlot);
+        }
+        try paramAbis.push((ParameterAbi){
+          .extension = AbiExtension.None,
+          .byvalSize = cls.byval ? aSz : 0ULL,
+          .byvalAlignment = cls.byval ? (usize)aAl : (usize)0,
+          .sret = false,
+          .groupRemaining = 0,
+          .stackAlignment = (usize)0,
+        });
+        try paramValueClasses.push(AbiValueClass.Default);
+      },
+    };
+    ai = ai + (usize)1;
+  }
+
+  // Determine SSA return result kinds (up to 4 coerced pieces!).
+  r1 := Kind.unit();
+  r2 := Kind.unit();
+  r3 := Kind.unit();
+  r4 := Kind.unit();
+  retValueClass := AbiValueClass.Default;
+  match retCls.passing {
+    Passing.Direct => {
+      r1 = cTypeToSsaKind(&session.types, retTy, &ctx.target);
+      if (retCls.directClass == RegisterClass.X87) {
+        retValueClass = AbiValueClass.X87;
+      }
+    },
+    Passing.Coerce => {
+      const ps := retCls.pieces.asSlice();
+      if (ps.len >= (usize)1) {
+        r1 = pieceToSsaKind(ps[0], ctx.ptrBits);
+        if (ps[0].class == RegisterClass.X87) {
+          retValueClass = AbiValueClass.X87;
+        }
+      }
+      if (ps.len >= (usize)2) {
+        r2 = pieceToSsaKind(ps[1], ctx.ptrBits);
+      }
+      if (ps.len >= (usize)3) {
+        r3 = pieceToSsaKind(ps[2], ctx.ptrBits);
+      }
+      if (ps.len >= (usize)4) {
+        r4 = pieceToSsaKind(ps[3], ctx.ptrBits);
+      }
+    },
+    Passing.Indirect | Passing.Ignore => {},
+  };
+
+  const abiIdx := try ctx.f.addCallAbiWithClasses(
+    CallingConvention.C,
+    toAbiExtension(retCls.extension),
+    retValueClass,
+    paramAbis.asSlice(),
+    paramValueClasses.asSlice()
+  );
+  firstRes: u64 = 0;
+  if (isDirect) {
+    if (isReturnsTwice && !isVariadic && r2.isUnit() && r3.isUnit() && r4.isUnit()) {
+      firstRes = try ctx.f.callReturnsTwiceWithAbi(
+        directSym,
+        fixedSsaArgs.asSlice(),
+        r1,
+        abiIdx
+      );
+    } else if (isVariadic) {
+      firstRes = try ctx.f.callVariadicWithAbi4(
+        directSym,
+        fixedSsaArgs.asSlice(),
+        tailSsaArgs.asSlice(),
+        r1,
+        r2,
+        r3,
+        r4,
+        abiIdx
+      );
+    } else {
+      firstRes = try ctx.f.callWithAbi4(
+        directSym,
+        fixedSsaArgs.asSlice(),
+        r1,
+        r2,
+        r3,
+        r4,
+        abiIdx
+      );
+    }
+  } else {
+    allArgs := try Vec<u64>.withCapacity(ctx._alloc, fixedSsaArgs.len() + tailSsaArgs.len());
+    {
+      const fs := fixedSsaArgs.asSlice();
+      fi: usize = 0;
+      while (fi < fs.len) {
+        try allArgs.push(fs[fi]);
+        fi = fi + (usize)1;
+      }
+      const ts := tailSsaArgs.asSlice();
+      ti: usize = 0;
+      while (ti < ts.len) {
+        try allArgs.push(ts[ti]);
+        ti = ti + (usize)1;
+      }
+    }
+    firstRes = try emitCallIndirect(
+      &mut ctx.f,
+      calleePtr,
+      allArgs.asSlice(),
+      isVariadic ? fixedSsaArgs.len() : ~(usize)0,
+      r1,
+      r2,
+      r3,
+      r4,
+      abiIdx
+    );
+  }
+
+  // Reconstruct aggregate (or coerced/indirect scalar, e.g. Win64 `i128`/`_BitInt(96)`) return value!
+  if (retCls.passing == Passing.Indirect) {
+    if (isAggregateType(&session.types, retTy)) {
+      return .Ok(sretSlot);
+    }
+    const rLay := try ctx.layoutOf(&session.types, retTy);
+    const rk := cTypeToSsaKind(&session.types, retTy, &ctx.target);
+    const rAl: usize = (rLay.align > 8) ? (usize)8 : (usize)rLay.align;
+    return .Ok(try ctx.f.load(rk, sretSlot, 0, rAl));
+  }
+  if (retCls.passing == Passing.Coerce) {
+    const rLay := try ctx.layoutOf(&session.types, retTy);
+    const rSz := rLay.size;
+    const rAl := rLay.align;
+    const ps := retCls.pieces.asSlice();
+    const ext := coercedExtent(rSz, ps, ctx.ptrBits);
+    const retSlot := try ctx.f.slotOf(ext, maxU64(rAl, 8));
+    if (ext > rSz) {
+      try ctx.f.fill(retSlot, 0, ext);
+    }
+    pi: usize = 0;
+    while (pi < ps.len && pi < (usize)4) {
+      try ctx.f.store(firstRes + (u64)pi, retSlot, (u64)ps[pi].offset, (usize)1);
+      pi = pi + (usize)1;
+    }
+    if (isAggregateType(&session.types, retTy)) {
+      return .Ok(retSlot);
+    }
+    const rk := cTypeToSsaKind(&session.types, retTy, &ctx.target);
+    const sAl: usize = (rAl > 8) ? (usize)8 : (usize)rAl;
+    return .Ok(try ctx.f.load(rk, retSlot, 0, sAl));
+  }
+  return .Ok(firstRes);
+}
+
+// ---------------------------------------------------------------------------
+// Runtime initializer emission (`emitRuntimeInit`)
+// ---------------------------------------------------------------------------
+/// Emits runtime initialization of object storage at `dstAddr` from `initId`.
+pub fn emitRuntimeInit(
+  ctx: &mut SsaLowerer,
+  dstAddr: u64,
+  ty: TypeId,
+  initId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  if (initId == NO_INIT) {
+    return .Ok(true);
+  }
+  const init := body.typed.getInit(initId);
+  const uq := session.types.unbrandValue(ty);
+
+  match init.kind {
+    InitKind.Zero | InitKind.Error => {
+      const sz := (try ctx.layoutOf(&session.types, uq)).size;
+      try ctx.f.fill(dstAddr, 0, sz);
+      return .Ok(true);
+    },
+    InitKind.EmbedRun => {
+      const runs := embedPool.runs.asSlice();
+      const rid := (usize)init.embedRunId;
+      if (rid < runs.len) {
+        const src := runs[rid].bytes.asBytes();
+        const sym := try LD.internStringLiteral(ctx._alloc, &mut ctx.localObjects, src, 1);
+        const symAddr := try ctx.f.definedSymbolAddress(sym.asBytes(), 0, false);
+        try ctx.f.copyBytes(dstAddr, symAddr, (u64)src.len);
+      }
+      return .Ok(true);
+    },
+    InitKind.StringLit => {
+      if (init.exprId != NO_EXPR) {
+        const ex := body.typed.getExpr(init.exprId);
+        const raw := body.typed.stringData.asBytes()[(usize)ex.stringDataStart..(usize)ex.stringDataStart + (usize)ex.stringDataLen];
+        const sym := try LD.internStringLiteral(ctx._alloc, &mut ctx.localObjects, raw, ex.stringUnitWidth);
+        const symAddr := try ctx.f.definedSymbolAddress(sym.asBytes(), 0, false);
+        const sz := (try ctx.layoutOf(&session.types, uq)).size;
+        const totalBytes := (u64)(raw.len + (usize)ex.stringUnitWidth);
+        const copyLen := (totalBytes < sz) ? totalBytes : sz;
+        try ctx.f.copyBytes(dstAddr, symAddr, copyLen);
+      }
+      return .Ok(true);
+    },
+    InitKind.Expr => {
+      const v := try ctx.callLowerExpr(init.exprId, body, unitDecls, session, embedPool, idents);
+      const ex := body.typed.getExpr(init.exprId);
+      _ := try storeLValue(ctx, plainLValue(dstAddr, uq, false), v, ex.ty, &session.types);
+      return .Ok(true);
+    },
+    InitKind.Aggregate => {
+      const sz := (try ctx.layoutOf(&session.types, uq)).size;
+      try ctx.f.fill(dstAddr, 0, sz);
+      const node := session.types.node(uq);
+      const items := body.typed.initItems.asSlice();
+      const start := (usize)init.itemsStart;
+      const len := (usize)init.itemsLen;
+
+      if (node.kind == TypeKind.Array) {
+        const elemSz := (try ctx.layoutOf(&session.types, node.inner)).size;
+        i: usize = 0;
+        while (i < len && start + i < items.len) {
+          const it := items[start + i];
+          const off := (u64)it.index * elemSz;
+          elemAddr := dstAddr;
+          if (off != 0) {
+            elemAddr = try ctx.f.offset(dstAddr, off);
+          }
+          try emitRuntimeInit(ctx, elemAddr, node.inner, it.initId, body, unitDecls, session, embedPool, idents);
+          i = i + (usize)1;
+        }
+        return .Ok(true);
+      }
+      if (node.kind == TypeKind.Tag) {
+        match try Layout.layoutRecord(ctx._alloc, &session.types, node.tag, &ctx.target) {
+          .Some(rlay) => {
+            const fields := session.types.tagRecord(node.tag).fields.asSlice();
+            const flays := rlay.fields.asSlice();
+            i: usize = 0;
+            while (i < len && start + i < items.len) {
+              const it := items[start + i];
+              const fi := (usize)it.index;
+              if (fi < fields.len && fi < flays.len) {
+                const fl := flays[fi];
+                if (fl.isBitField && fl.bitWidth > 0) {
+                  const subInit := body.typed.getInit(it.initId);
+                  if (subInit.kind == InitKind.Expr && subInit.exprId != NO_EXPR) {
+                    const subV := try ctx.callLowerExpr(subInit.exprId, body, unitDecls, session, embedPool, idents);
+                    const subEx := body.typed.getExpr(subInit.exprId);
+                    const unitBytes: u32 = (fl.storageUnitBytes == 0) ? (u32)4 : fl.storageUnitBytes;
+                    const unitBits := (u64)unitBytes * 8;
+                    const unitByteOff := (fl.bitOffset / unitBits) * (u64)unitBytes;
+                    const bitInUnit := (u32)(fl.bitOffset % unitBits);
+                    bfAddr := dstAddr;
+                    if (unitByteOff != 0) {
+                      bfAddr = try ctx.f.offset(dstAddr, unitByteOff);
+                    }
+                    const lv := (LValue){
+                      .addr = bfAddr,
+                      .ty = fields[fi].ty,
+                      .isVolatile = false,
+                      .isBitField = true,
+                      .bitOffsetInUnit = bitInUnit,
+                      .bitWidth = fl.bitWidth,
+                      .storageUnitBytes = unitBytes,
+                      .isSignedField = isSignedCType(&session.types, fields[fi].ty, &ctx.target),
+                    };
+                    _ := try storeLValue(ctx, lv, subV, subEx.ty, &session.types);
+                  }
+                } else {
+                  fAddr := dstAddr;
+                  if (fl.byteOffset != 0) {
+                    fAddr = try ctx.f.offset(dstAddr, fl.byteOffset);
+                  }
+                  try emitRuntimeInit(ctx, fAddr, fields[fi].ty, it.initId, body, unitDecls, session, embedPool, idents);
+                }
+              }
+              i = i + (usize)1;
+            }
+          },
+          .None => {},
+        };
+        return .Ok(true);
+      }
+      return .Ok(true);
+    },
+  };
+  return .Ok(true);
+}
+
+// ---------------------------------------------------------------------------
+// ABI / Drop / Effect returns and `Result` / `__vel_exit_wire__` builders
+// ---------------------------------------------------------------------------
+/// Emits a `return` terminator matching the function's C ABI classification (`Direct`, `Coerce`
+/// 1..4 pieces, `Indirect` `sret`, or `Ignore`/void).
+pub fn emitReturn(
+  ctx: &mut SsaLowerer,
+  retVal: u64,
+  retValTy: TypeId,
+  types: &TypeArena,
+) -> Result<bool, AllocError> {
+  match ctx.retClass.passing {
+    Passing.Ignore => {
+      try ctx.f.ret(none());
+      return .Ok(true);
+    },
+    Passing.Direct => {
+      if (retVal == none()) {
+        const k := cTypeToSsaKind(types, ctx.returnTy, &ctx.target);
+        z: u64 = 0;
+        if (k.isFloat()) {
+          z = try ctx.f.exactConstant(k, 0, 0);
+        } else if (k.isAddress()) {
+          z = try ctx.f.null();
+        } else {
+          z = try ctx.f.constant(k, 0);
+        }
+        try ctx.f.ret(z);
+        return .Ok(true);
+      }
+      const retTy := ctx.returnTy;
+      const conv := try convertValue(ctx, retVal, retValTy, retTy, types);
+      try ctx.f.ret(conv);
+      return .Ok(true);
+    },
+    Passing.Coerce => {
+      rawSrc: u64 = 0;
+      if (isComplexType(types, ctx.returnTy)) {
+        const rt := ctx.returnTy;
+        rawSrc = try convertToComplex(ctx, retVal, retValTy, rt, types);
+      } else {
+        rawSrc = retVal;
+      }
+      const rt := ctx.returnTy;
+      const rLay := try ctx.layoutOf(types, rt);
+      const ext := coercedExtent(rLay.size, ctx.retClass.pieces.asSlice(), ctx.ptrBits);
+      srcAddr: u64 = 0;
+      if (rawSrc == none()) {
+        const spill := try ctx.f.slotOf(ext, maxU64(rLay.align, 8));
+        try ctx.f.fill(spill, 0, ext);
+        srcAddr = spill;
+      } else if (ctx.f.kindOf(rawSrc).isAddress()) {
+        srcAddr = rawSrc;
+      } else {
+        const spill := try ctx.f.slotOf(ext, maxU64(rLay.align, 8));
+        try ctx.f.fill(spill, 0, ext);
+        const convScalar := try convertValue(ctx, rawSrc, retValTy, rt, types);
+        const sAl: usize = (rLay.align > 8) ? (usize)8 : (usize)rLay.align;
+        try ctx.f.store(convScalar, spill, 0, sAl);
+        srcAddr = spill;
+      }
+      if (rawSrc != none() && ctx.f.kindOf(rawSrc).isAddress() && ext > rLay.size) {
+        const staging := try ctx.f.slotOf(ext, maxU64(rLay.align, 8));
+        try ctx.f.fill(staging, 0, ext);
+        try ctx.f.copyBytes(staging, srcAddr, rLay.size);
+        srcAddr = staging;
+      }
+      const pieces := ctx.retClass.pieces.asSlice();
+      rVals: [4]u64 = { none(), none(), none(), none() };
+      pi: usize = 0;
+      while (pi < pieces.len && pi < (usize)4) {
+        const p := pieces[pi];
+        const pk := pieceToSsaKind(p, ctx.ptrBits);
+        rVals[pi] = try ctx.f.load(pk, srcAddr, (u64)p.offset, (usize)1);
+        pi = pi + (usize)1;
+      }
+      if (pieces.len == (usize)1) {
+        try ctx.f.ret(rVals[0]);
+      } else if (pieces.len == (usize)2) {
+        try ctx.f.retPair(rVals[0], rVals[1]);
+      } else {
+        try ctx.f.retValues(rVals[0], rVals[1], rVals[2], rVals[3]);
+      }
+      return .Ok(true);
+    },
+    Passing.Indirect => {
+      if (retVal != none() && ctx.sretPtr != none()) {
+        rawSrc: u64 = 0;
+        if (isComplexType(types, ctx.returnTy)) {
+          const rt := ctx.returnTy;
+          rawSrc = try convertToComplex(ctx, retVal, retValTy, rt, types);
+        } else if (isWideBitIntCType(types, ctx.returnTy)) {
+          const rt := ctx.returnTy;
+          rawSrc = try convertToWideBitInt(ctx, retVal, retValTy, rt, types);
+        } else {
+          rawSrc = retVal;
+        }
+        const rt := ctx.returnTy;
+        const rLay := try ctx.layoutOf(types, rt);
+        if (ctx.f.kindOf(rawSrc).isAddress()) {
+          try ctx.f.copyBytes(ctx.sretPtr, rawSrc, rLay.size);
+        } else {
+          try ctx.f.fill(ctx.sretPtr, 0, rLay.size);
+          const convScalar := try convertValue(ctx, rawSrc, retValTy, rt, types);
+          const sAl: usize = (rLay.align > 8) ? (usize)8 : (usize)rLay.align;
+          try ctx.f.store(convScalar, ctx.sretPtr, 0, sAl);
+        }
+      }
+      try ctx.f.ret(none());
+      return .Ok(true);
+    },
+  };
+  return .Ok(true);
+}
+
+/// Builds `Result.Ok(val)` / `__vel_exit_wire__.Ok(val)` of wire type `wireTy` into a fresh stack
+/// slot (a `void` or absent `val` leaves the zeroed placeholder payload).
+pub fn buildOkResult(
+  ctx: &mut SsaLowerer,
+  val: u64,
+  valTy: TypeId,
+  wireTy: TypeId,
+  types: &TypeArena,
+) -> Result<u64, AllocError> {
+  const info := try resultWireInfo(ctx._alloc, types, wireTy, &ctx.target);
+  const lay := try ctx.layoutOf(types, wireTy);
+  const slot := try ctx.f.slotOf(lay.size, lay.align);
+  try ctx.f.fill(slot, 0, lay.size);
+  if (!info.valid) {
+    return .Ok(slot);
+  }
+  const tagKind := cTypeToSsaKind(types, info.tagTy, &ctx.target);
+  const tagC := try ctx.f.constant(tagKind, (u64)info.okTagValue);
+  _ := try storeLValue(ctx, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types);
+  if (val != none() && valTy.isValid() && !types.isVoid(valTy) && info.okTy.isValid() && !types.isVoid(info.okTy)) {
+    dst := slot;
+    if (info.payloadOff != 0) {
+      dst = try ctx.f.offset(slot, info.payloadOff);
+    }
+    try storeValueAt(ctx, dst, val, valTy, info.okTy, types);
+  }
+  return .Ok(slot);
+}
+
+/// Builds `Result.Err` / `__vel_exit_wire__.Err` of wire type `wireTy` into a fresh stack slot; the
+/// error payload is `errSize` bytes copied from `errSrc` (`none()` leaves it zeroed).
+pub fn buildErrResultFrom(
+  ctx: &mut SsaLowerer,
+  wireTy: TypeId,
+  errSrc: u64,
+  errSize: u64,
+  types: &TypeArena,
+) -> Result<u64, AllocError> {
+  const info := try resultWireInfo(ctx._alloc, types, wireTy, &ctx.target);
+  const lay := try ctx.layoutOf(types, wireTy);
+  const slot := try ctx.f.slotOf(lay.size, lay.align);
+  try ctx.f.fill(slot, 0, lay.size);
+  if (!info.valid) {
+    return .Ok(slot);
+  }
+  const tagKind := cTypeToSsaKind(types, info.tagTy, &ctx.target);
+  const tagC := try ctx.f.constant(tagKind, (u64)info.errTagValue);
+  _ := try storeLValue(ctx, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types);
+  if (errSrc != none() && errSize > 0) {
+    dst := slot;
+    if (info.payloadOff != 0) {
+      dst = try ctx.f.offset(slot, info.payloadOff);
+    }
+    try ctx.f.copyBytes(dst, errSrc, errSize);
+  }
+  return .Ok(slot);
+}
+
+/// Builds `__vel_exit_wire__.Interrupted` (`tag == 2`, zeroed unit payload) of wire type `wireTy`.
+pub fn buildInterruptResult(
+  ctx: &mut SsaLowerer,
+  wireTy: TypeId,
+  types: &TypeArena,
+) -> Result<u64, AllocError> {
+  const info := try resultWireInfo(ctx._alloc, types, wireTy, &ctx.target);
+  const lay := try ctx.layoutOf(types, wireTy);
+  const slot := try ctx.f.slotOf(lay.size, lay.align);
+  try ctx.f.fill(slot, 0, lay.size);
+  if (!info.valid) {
+    return .Ok(slot);
+  }
+  const tagKind := cTypeToSsaKind(types, info.tagTy, &ctx.target);
+  const tagC := try ctx.f.constant(tagKind, 2);
+  _ := try storeLValue(ctx, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types);
+  return .Ok(slot);
+}
+
+/// `return` of `retVal` (of C type `retValTy`, invalid for `void`/bare) from a function whose physical
+/// return type is `ctx.returnTy`. In a fallible effect context (`effectWireTy`) a value that is not
+/// already the `Result` wire type is wrapped into `Result.Ok(..)` first (`S10`).
+pub fn emitEffectReturn(
+  ctx: &mut SsaLowerer,
+  retVal: u64,
+  retValTy: TypeId,
+  types: &TypeArena,
+) -> Result<bool, AllocError> {
+  const wire := ctx.effectWireTy;
+  if (wire.isValid()) {
+    const same := retValTy.isValid() && types.unbrandValue(retValTy).equals(types.unbrandValue(wire));
+    if (!same) {
+      const slot := try buildOkResult(ctx, retVal, retValTy, wire, types);
+      return emitReturn(ctx, slot, wire, types);
+    }
+  }
+  const rt := retValTy.isValid() ? retValTy : ctx.returnTy;
+  return emitReturn(ctx, retVal, rt, types);
+}
+
+/// Evaluates a `return [expr]` expression FIRST (clearing moved locals' drop flags and staging
+/// any aggregate/Ok return value), unwinds all active temps and drop scopes down to depth `0`
+/// in LIFO order, and then emits the ABI return (`#6` §3.3).
+pub fn emitReturnWithDrops(
+  ctx: &mut SsaLowerer,
+  exprId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  if (!ctx.f.isOpen()) {
+    return .Ok(true);
+  }
+  rv := none();
+  rTy := TypeId.invalid();
+  if (exprId != NO_EXPR) {
+    rv = try ctx.callLowerExpr(exprId, body, unitDecls, session, embedPool, idents);
+    rTy = body.typed.getExpr(exprId).ty;
+  }
+  if (!ctx.f.isOpen()) {
+    return .Ok(true);
+  }
+  if (!ctx.hasActiveDrops) {
+    return emitEffectReturn(ctx, rv, rTy, &session.types);
+  }
+  const types := &session.types;
+  const wire := ctx.effectWireTy;
+  if (wire.isValid()) {
+    const same := rTy.isValid() && types.unbrandValue(rTy).equals(types.unbrandValue(wire));
+    stagedWire := rv;
+    if (!same) {
+      stagedWire = try buildOkResult(ctx, rv, rTy, wire, types);
+    } else if (rv != none() && isAggregateType(types, wire)) {
+      const wLay := try ctx.layoutOf(types, wire);
+      const copySlot := try ctx.f.slotOf(wLay.size, wLay.align);
+      if (wLay.size > 0) {
+        try ctx.f.copyBytes(copySlot, rv, wLay.size);
+      }
+      stagedWire = copySlot;
+    }
+    try ctx.emitActiveTempDropsNoPop(types);
+    try ctx.emitUnwindDropsToDepth((usize)0, types);
+    return emitReturn(ctx, stagedWire, wire, types);
+  }
+  staged := rv;
+  if (rv != none() && rTy.isValid() && isAggregateType(types, rTy)) {
+    const rLay := try ctx.layoutOf(types, rTy);
+    const copySlot := try ctx.f.slotOf(rLay.size, rLay.align);
+    if (rLay.size > 0) {
+      try ctx.f.copyBytes(copySlot, rv, rLay.size);
+    }
+    staged = copySlot;
+  }
+  try ctx.emitActiveTempDropsNoPop(types);
+  try ctx.emitUnwindDropsToDepth((usize)0, types);
+  const rt := rTy.isValid() ? rTy : ctx.returnTy;
+  return emitReturn(ctx, staged, rt, types);
+}
+
+// ---------------------------------------------------------------------------
+// Compiler builtins (split per category so Direct `-O0` frames stay small)
+// ---------------------------------------------------------------------------
+/// Lowers miscellaneous, math-control, `alloca`, complex, FMA, and NaN/Inf builtins.
+fn lowerBuiltinMisc(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  match ex.builtinKind {
+    BuiltinKind.Expect => {
+      if (vSlice.len >= (usize)1) {
+        return convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+      }
+      return .Ok(try ctx.f.constant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0));
+    },
+    BuiltinKind.Unreachable => {
+      if (ctx.f.isOpen()) {
+        try ctx.f.unreachable();
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.Trap => {
+      if (ctx.f.isOpen()) {
+        try ctx.f.trap();
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.FrameAddress => {
+      return .Ok(try ctx.f.frameAddress());
+    },
+    BuiltinKind.Abs => {
+      const bits := (usize)session.types.integerWidthBits(ex.ty, &ctx.target);
+      if (vSlice.len >= (usize)1) {
+        const xv := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const z := try ctx.f.integer(bits, 0);
+        const isNeg := try ctx.f.compare(Predicate.Slt, xv, z);
+        const negV := try ctx.f.binary(Binary.Sub, z, xv);
+        return .Ok(try ctx.f.select(isNeg, negV, xv));
+      }
+      return .Ok(try ctx.f.integer(bits, 0));
+    },
+    BuiltinKind.Ceil => {
+      if (vSlice.len >= (usize)1) {
+        const dv := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const callArgs: [1]u64 = { dv };
+        const sym: &[u8] = "ceil";
+        return ctx.emitSimpleCCall(sym, callArgs[..], Kind.floating(64));
+      }
+      const z64 := try ctx.f.integer(64, 0);
+      return .Ok(try ctx.f.cast(Cast.SIToFP, z64, Kind.floating(64)));
+    },
+    BuiltinKind.Floor => {
+      if (vSlice.len >= (usize)1) {
+        const dv := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const callArgs: [1]u64 = { dv };
+        const sym: &[u8] = "floor";
+        return ctx.emitSimpleCCall(sym, callArgs[..], Kind.floating(64));
+      }
+      const z64 := try ctx.f.integer(64, 0);
+      return .Ok(try ctx.f.cast(Cast.SIToFP, z64, Kind.floating(64)));
+    },
+    BuiltinKind.Alloca => {
+      sz: u64 = 0;
+      if (vSlice.len >= (usize)1) {
+        const pwuTy := session.types.scalar(ptrUnsignedScalarForBits(ctx.ptrBits));
+        sz = try convertValue(ctx, vSlice[0], tSlice[0], pwuTy, &session.types);
+      } else {
+        sz = try ctx.f.word(1);
+      }
+      return .Ok(try ctx.f.dynamicSlot(sz, 16));
+    },
+    BuiltinKind.Complex => {
+      const elemTy := session.types.complexElementType(ex.ty);
+      const elemLay := try ctx.layoutOf(&session.types, elemTy);
+      const elemKind := cTypeToSsaKind(&session.types, elemTy, &ctx.target);
+      re: u64 = 0;
+      if (vSlice.len >= (usize)1) {
+        re = try convertValue(ctx, vSlice[0], tSlice[0], elemTy, &session.types);
+      } else {
+        re = try ctx.f.exactConstant(elemKind, 0, 0);
+      }
+      im: u64 = 0;
+      if (vSlice.len >= (usize)2) {
+        im = try convertValue(ctx, vSlice[1], tSlice[1], elemTy, &session.types);
+      } else {
+        im = try ctx.f.exactConstant(elemKind, 0, 0);
+      }
+      const slot := try ctx.f.slotOf(elemLay.size * 2, elemLay.align);
+      const al := (usize)elemLay.align;
+      try ctx.f.store(re, slot, 0, al);
+      try ctx.f.store(im, slot, elemLay.size, al);
+      return .Ok(slot);
+    },
+    BuiltinKind.Fma => {
+      if (vSlice.len >= (usize)3) {
+        const a := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const b := try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types);
+        const c := try convertValue(ctx, vSlice[2], tSlice[2], ex.ty, &session.types);
+        return .Ok(try ctx.f.fusedMultiplyAdd(a, b, c));
+      }
+      return .Ok(try ctx.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0, 0));
+    },
+    BuiltinKind.NanS => {
+      const k := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+      if (k.bits == (usize)32) {
+        return .Ok(try ctx.f.exactConstant(Kind.floating(32), 0x7F800001ULL, 0));
+      }
+      return .Ok(try ctx.f.exactConstant(Kind.floating(64), 0x7FF0000000000001ULL, 0));
+    },
+    BuiltinKind.DecNan | BuiltinKind.DecNanS | BuiltinKind.DecInf => {
+      const w := session.types.decimalWidthBits(ex.ty);
+      if (ex.builtinKind == BuiltinKind.DecInf) {
+        if (w == 32) {
+          return .Ok(try ctx.f.integer(32, 0x78000000ULL));
+        }
+        if (w == 64) {
+          return .Ok(try ctx.f.integer(64, 0x7800000000000000ULL));
+        }
+        return .Ok(try ctx.f.wideConstant(0, 0x7800000000000000ULL));
+      }
+      if (ex.builtinKind == BuiltinKind.DecNanS) {
+        if (w == 32) {
+          return .Ok(try ctx.f.integer(32, 0x7E000000ULL));
+        }
+        if (w == 64) {
+          return .Ok(try ctx.f.integer(64, 0x7E00000000000000ULL));
+        }
+        return .Ok(try ctx.f.wideConstant(0, 0x7E00000000000000ULL));
+      }
+      if (w == 32) {
+        return .Ok(try ctx.f.integer(32, 0x7C000000ULL));
+      }
+      if (w == 64) {
+        return .Ok(try ctx.f.integer(64, 0x7C00000000000000ULL));
+      }
+      return .Ok(try ctx.f.wideConstant(0, 0x7C00000000000000ULL));
+    },
+    _ => {
+      return .Ok(none());
+    },
+  };
+}
+
+/// Lowers checked overflow arithmetic and bit-counting / byte-swapping builtins.
+fn lowerBuiltinOverflowAndBitOps(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  match ex.builtinKind {
+    BuiltinKind.AddOverflow | BuiltinKind.SubOverflow | BuiltinKind.MulOverflow => {
+      if (vSlice.len >= (usize)3) {
+        const ptrNode := session.types.node(session.types.unbrandValue(tSlice[2]));
+        const resTy := (ptrNode.kind == TypeKind.Pointer || ptrNode.kind == TypeKind.Ref)
+        ? ptrNode.inner
+          : session.types.intType();
+        const isSig := isSignedCType(&session.types, resTy, &ctx.target);
+        const lhsC := try convertValue(ctx, vSlice[0], tSlice[0], resTy, &session.types);
+        const rhsC := try convertValue(ctx, vSlice[1], tSlice[1], resTy, &session.types);
+        const binOp := match ex.builtinKind {
+          BuiltinKind.AddOverflow => Binary.Add,
+          BuiltinKind.SubOverflow => Binary.Sub,
+          _ => Binary.Mul,
+        };
+        const chk := try ctx.f.overflowing(binOp, isSig, lhsC, rhsC);
+        const al := (try ctx.layoutOf(&session.types, resTy)).align;
+        try ctx.f.store(chk.value, vSlice[2], 0, (usize)al);
+        return .Ok(try ctx.f.cast(Cast.ZExt, chk.overflow, Kind.integer(8)));
+      }
+      return .Ok(try ctx.f.integer(8, 0));
+    },
+    BuiltinKind.Clz | BuiltinKind.Ctz | BuiltinKind.Popcount => {
+      if (vSlice.len >= (usize)1) {
+        const which := match ex.builtinKind {
+          BuiltinKind.Clz => Count.LeadingZeros,
+          BuiltinKind.Ctz => Count.TrailingZeros,
+          _ => Count.Ones,
+        };
+        const cnt := try ctx.f.countBits(which, vSlice[0]);
+        const ck := ctx.f.kindOf(cnt);
+        if (ck.bits == (usize)32) {
+          return .Ok(cnt);
+        }
+        if (ck.bits > (usize)32) {
+          return .Ok(try ctx.f.cast(Cast.Trunc, cnt, Kind.integer(32)));
+        }
+        return .Ok(try ctx.f.cast(Cast.ZExt, cnt, Kind.integer(32)));
+      }
+      return .Ok(try ctx.f.integer(32, 0));
+    },
+    BuiltinKind.Bswap16 => {
+      if (vSlice.len >= (usize)1) {
+        const x := try convertValue(ctx, vSlice[0], tSlice[0], session.types.scalar(ScalarKind.UnsignedShort), &session.types);
+        const k := Kind.integer(16);
+        const c8 := try ctx.f.constant(k, 8);
+        const lo := try ctx.f.binary(Binary.LShr, x, c8);
+        const hi := try ctx.f.binary(Binary.Shl, x, c8);
+        return .Ok(try ctx.f.binary(Binary.Or, lo, hi));
+      }
+      return .Ok(try ctx.f.integer(16, 0));
+    },
+    BuiltinKind.Bswap32 => {
+      if (vSlice.len >= (usize)1) {
+        const x := try convertValue(ctx, vSlice[0], tSlice[0], session.types.unsignedIntType(), &session.types);
+        const k := Kind.integer(32);
+        const m0 := try ctx.f.constant(k, 0x000000FFULL);
+        const m1 := try ctx.f.constant(k, 0x0000FF00ULL);
+        const m2 := try ctx.f.constant(k, 0x00FF0000ULL);
+        const c8 := try ctx.f.constant(k, 8);
+        const c24 := try ctx.f.constant(k, 24);
+        const b0m := try ctx.f.binary(Binary.And, x, m0);
+        const b0 := try ctx.f.binary(Binary.Shl, b0m, c24);
+        const b1m := try ctx.f.binary(Binary.And, x, m1);
+        const b1 := try ctx.f.binary(Binary.Shl, b1m, c8);
+        const b2m := try ctx.f.binary(Binary.And, x, m2);
+        const b2 := try ctx.f.binary(Binary.LShr, b2m, c8);
+        const b3 := try ctx.f.binary(Binary.LShr, x, c24);
+        const b01 := try ctx.f.binary(Binary.Or, b0, b1);
+        const b23 := try ctx.f.binary(Binary.Or, b2, b3);
+        return .Ok(try ctx.f.binary(Binary.Or, b01, b23));
+      }
+      return .Ok(try ctx.f.integer(32, 0));
+    },
+    BuiltinKind.Bswap64 => {
+      if (vSlice.len >= (usize)1) {
+        const x := try convertValue(ctx, vSlice[0], tSlice[0], session.types.scalar(ScalarKind.UnsignedLongLong), &session.types);
+        const k := Kind.integer(64);
+        const c8 := try ctx.f.constant(k, 8);
+        const c16 := try ctx.f.constant(k, 16);
+        const c32 := try ctx.f.constant(k, 32);
+        const m8 := try ctx.f.constant(k, 0x00FF00FF00FF00FFULL);
+        const m16 := try ctx.f.constant(k, 0x0000FFFF0000FFFFULL);
+        const xAndM8 := try ctx.f.binary(Binary.And, x, m8);
+        const s1a := try ctx.f.binary(Binary.Shl, xAndM8, c8);
+        const xShr8 := try ctx.f.binary(Binary.LShr, x, c8);
+        const s1b := try ctx.f.binary(Binary.And, xShr8, m8);
+        const s1 := try ctx.f.binary(Binary.Or, s1a, s1b);
+        const s1AndM16 := try ctx.f.binary(Binary.And, s1, m16);
+        const s2a := try ctx.f.binary(Binary.Shl, s1AndM16, c16);
+        const s1Shr16 := try ctx.f.binary(Binary.LShr, s1, c16);
+        const s2b := try ctx.f.binary(Binary.And, s1Shr16, m16);
+        const s2 := try ctx.f.binary(Binary.Or, s2a, s2b);
+        const s3a := try ctx.f.binary(Binary.Shl, s2, c32);
+        const s3b := try ctx.f.binary(Binary.LShr, s2, c32);
+        return .Ok(try ctx.f.binary(Binary.Or, s3a, s3b));
+      }
+      return .Ok(try ctx.f.integer(64, 0));
+    },
+    _ => {
+      return .Ok(none());
+    },
+  };
+}
+
+/// Lowers floating-point manipulation, ordered comparison, and IEEE-754 classification builtins.
+fn lowerBuiltinFloatOps(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  match ex.builtinKind {
+    BuiltinKind.Fabs => {
+      if (vSlice.len >= (usize)1) {
+        const fk := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+        const x := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const ik := Kind.integer(fk.bits);
+        const mask: u64 = (fk.bits == (usize)32) ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
+        const bits := try ctx.f.cast(Cast.Bitcast, x, ik);
+        const maskC := try ctx.f.constant(ik, mask);
+        const cleared := try ctx.f.binary(Binary.And, bits, maskC);
+        return .Ok(try ctx.f.cast(Cast.Bitcast, cleared, fk));
+      }
+      return .Ok(try ctx.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0, 0));
+    },
+    BuiltinKind.Copysign => {
+      if (vSlice.len >= (usize)2) {
+        const fk := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+        const x := try convertValue(ctx, vSlice[0], tSlice[0], ex.ty, &session.types);
+        const y := try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types);
+        const ik := Kind.integer(fk.bits);
+        const absMask: u64 = (fk.bits == (usize)32) ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
+        const sgnMask: u64 = (fk.bits == (usize)32) ? 0x80000000ULL : 0x8000000000000000ULL;
+        const xRaw := try ctx.f.cast(Cast.Bitcast, x, ik);
+        const absMC := try ctx.f.constant(ik, absMask);
+        const xb := try ctx.f.binary(Binary.And, xRaw, absMC);
+        const yRaw := try ctx.f.cast(Cast.Bitcast, y, ik);
+        const sgnMC := try ctx.f.constant(ik, sgnMask);
+        const yb := try ctx.f.binary(Binary.And, yRaw, sgnMC);
+        const merged := try ctx.f.binary(Binary.Or, xb, yb);
+        return .Ok(try ctx.f.cast(Cast.Bitcast, merged, fk));
+      }
+      return .Ok(try ctx.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0, 0));
+    },
+    BuiltinKind.IsUnordered | BuiltinKind.IsGreater | BuiltinKind.IsGreaterEqual
+      | BuiltinKind.IsLess | BuiltinKind.IsLessEqual | BuiltinKind.IsLessGreater => {
+      if (vSlice.len >= (usize)2) {
+        const cmpTy := ctx.commonArithType(tSlice[0], tSlice[1], &session.types);
+        const fTy := isFloatCType(&session.types, cmpTy) ? cmpTy : session.types.doubleType();
+        const lv := try convertValue(ctx, vSlice[0], tSlice[0], fTy, &session.types);
+        const rv := try convertValue(ctx, vSlice[1], tSlice[1], fTy, &session.types);
+        const pred := match ex.builtinKind {
+          BuiltinKind.IsUnordered => Predicate.Uno,
+          BuiltinKind.IsGreater => Predicate.Ogt,
+          BuiltinKind.IsGreaterEqual => Predicate.Oge,
+          BuiltinKind.IsLess => Predicate.Olt,
+          BuiltinKind.IsLessEqual => Predicate.Ole,
+          BuiltinKind.IsLessGreater => Predicate.One,
+          _ => Predicate.Uno,
+        };
+        const fl := try ctx.f.compare(pred, lv, rv);
+        return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)));
+      }
+      return .Ok(try ctx.f.integer(32, 0));
+    },
+    BuiltinKind.IsNan | BuiltinKind.IsInf | BuiltinKind.IsInfSign | BuiltinKind.IsFinite
+      | BuiltinKind.IsNormal | BuiltinKind.Signbit => {
+      if (vSlice.len >= (usize)1) {
+        const xVal := vSlice[0];
+        const fk := ctx.f.kindOf(xVal);
+        xF: u64 = 0;
+        if (fk.isFloat()) {
+          xF = xVal;
+        } else {
+          xF = try convertValue(ctx, xVal, tSlice[0], session.types.doubleType(), &session.types);
+        }
+        const isF32 := ctx.f.kindOf(xF).bits == (usize)32;
+        const ik := Kind.integer(isF32 ? (usize)32 : (usize)64);
+        const bits := try ctx.f.cast(Cast.Bitcast, xF, ik);
+        const absMask: u64 = isF32 ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
+        const infBits: u64 = isF32 ? 0x7F800000ULL : 0x7FF0000000000000ULL;
+        const minNorm: u64 = isF32 ? 0x00800000ULL : 0x0010000000000000ULL;
+        const signShift: u64 = isF32 ? 31ULL : 63ULL;
+        const absMC := try ctx.f.constant(ik, absMask);
+        const absB := try ctx.f.binary(Binary.And, bits, absMC);
+        const infC := try ctx.f.constant(ik, infBits);
+        if (ex.builtinKind == BuiltinKind.Signbit) {
+          const shC := try ctx.f.constant(ik, signShift);
+          const s := try ctx.f.binary(Binary.LShr, bits, shC);
+          if (isF32) {
+            return .Ok(s);
+          }
+          return .Ok(try ctx.f.cast(Cast.Trunc, s, Kind.integer(32)));
+        }
+        if (ex.builtinKind == BuiltinKind.IsNan) {
+          const fl := try ctx.f.compare(Predicate.Ugt, absB, infC);
+          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)));
+        }
+        if (ex.builtinKind == BuiltinKind.IsInf) {
+          const fl := try ctx.f.compare(Predicate.Eq, absB, infC);
+          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)));
+        }
+        if (ex.builtinKind == BuiltinKind.IsInfSign) {
+          const isInfF := try ctx.f.compare(Predicate.Eq, absB, infC);
+          const shC := try ctx.f.constant(ik, signShift);
+          const sBit := try ctx.f.binary(Binary.LShr, bits, shC);
+          s32: u64 = 0;
+          if (isF32) {
+            s32 = sBit;
+          } else {
+            s32 = try ctx.f.cast(Cast.Trunc, sBit, Kind.integer(32));
+          }
+          const negOne := try ctx.f.integer(32, 0xFFFFFFFFULL);
+          const posOne := try ctx.f.integer(32, 1);
+          const zero32 := try ctx.f.integer(32, 0);
+          const sFlag := try ctx.f.compare(Predicate.Ne, s32, zero32);
+          const signedOne := try ctx.f.select(sFlag, negOne, posOne);
+          return .Ok(try ctx.f.select(isInfF, signedOne, zero32));
+        }
+        if (ex.builtinKind == BuiltinKind.IsFinite) {
+          const fl := try ctx.f.compare(Predicate.Ult, absB, infC);
+          return .Ok(try ctx.f.cast(Cast.ZExt, fl, Kind.integer(32)));
+        }
+        // `IsNormal`: `absB >= minNorm && absB < infBits`
+        const minNormC := try ctx.f.constant(ik, minNorm);
+        const geMin := try ctx.f.compare(Predicate.Uge, absB, minNormC);
+        const ltInf := try ctx.f.compare(Predicate.Ult, absB, infC);
+        const both := try ctx.f.binary(Binary.And, geMin, ltInf);
+        return .Ok(try ctx.f.cast(Cast.ZExt, both, Kind.integer(32)));
+      }
+      return .Ok(try ctx.f.integer(32, 0));
+    },
+    BuiltinKind.FpClassify => {
+      if (vSlice.len >= (usize)6) {
+        const cNan := try convertValue(ctx, vSlice[0], tSlice[0], session.types.intType(), &session.types);
+        const cInf := try convertValue(ctx, vSlice[1], tSlice[1], session.types.intType(), &session.types);
+        const cNorm := try convertValue(ctx, vSlice[2], tSlice[2], session.types.intType(), &session.types);
+        const cSub := try convertValue(ctx, vSlice[3], tSlice[3], session.types.intType(), &session.types);
+        const cZero := try convertValue(ctx, vSlice[4], tSlice[4], session.types.intType(), &session.types);
+        const xVal := vSlice[5];
+        xF: u64 = 0;
+        if (ctx.f.kindOf(xVal).isFloat()) {
+          xF = xVal;
+        } else {
+          xF = try convertValue(ctx, xVal, tSlice[5], session.types.doubleType(), &session.types);
+        }
+        const isF32 := ctx.f.kindOf(xF).bits == (usize)32;
+        const ik := Kind.integer(isF32 ? (usize)32 : (usize)64);
+        const bits := try ctx.f.cast(Cast.Bitcast, xF, ik);
+        const absMC := try ctx.f.constant(ik, isF32 ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL);
+        const absB := try ctx.f.binary(Binary.And, bits, absMC);
+        const infC := try ctx.f.constant(ik, isF32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
+        const minNormC := try ctx.f.constant(ik, isF32 ? 0x00800000ULL : 0x0010000000000000ULL);
+        const zeroC := try ctx.f.constant(ik, 0);
+        const isZ := try ctx.f.compare(Predicate.Eq, absB, zeroC);
+        const isN := try ctx.f.compare(Predicate.Ugt, absB, infC);
+        const isI := try ctx.f.compare(Predicate.Eq, absB, infC);
+        const isS := try ctx.f.compare(Predicate.Ult, absB, minNormC);
+        const r1 := try ctx.f.select(isS, cSub, cNorm);
+        const r2 := try ctx.f.select(isI, cInf, r1);
+        const r3 := try ctx.f.select(isN, cNan, r2);
+        return .Ok(try ctx.f.select(isZ, cZero, r3));
+      }
+      return .Ok(try ctx.f.integer(32, 0));
+    },
+    _ => {
+      return .Ok(none());
+    },
+  };
+}
+
+/// Lowers `__builtin_mem*` and `__builtin_str*` builtins (with inline SSA fast paths for small
+/// constant-size `memcpy` / `memset` / `memmove`).
+fn lowerBuiltinMemStr(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  argStart: usize,
+  callArgs: &[u32],
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  body: &TypedBody,
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  if ((ex.builtinKind == BuiltinKind.Memcpy || ex.builtinKind == BuiltinKind.Memset
+    || ex.builtinKind == BuiltinKind.Memmove)
+    && vSlice.len >= (usize)3 && argStart + (usize)3 <= callArgs.len
+    && session.types.isPointerOrRef(ex.ty)) {
+    memKind: u8 = 2;
+    if (ex.builtinKind == BuiltinKind.Memcpy) {
+      memKind = 0;
+    } else if (ex.builtinKind == BuiltinKind.Memset) {
+      memKind = 1;
+    }
+    const a0Ex := body.typed.getExpr(callArgs[argStart]);
+    const a1Ex := body.typed.getExpr(callArgs[argStart + (usize)1]);
+    const a2Ex := body.typed.getExpr(callArgs[argStart + (usize)2]);
+    const arg0Ok := isPointerLikeArg(a0Ex, &session.types);
+    arg1Ok := false;
+    if (memKind == 1) {
+      arg1Ok = session.types.isInteger(tSlice[1]) && !isWideBitIntCType(&session.types, tSlice[1]);
+    } else {
+      arg1Ok = isPointerLikeArg(a1Ex, &session.types);
+    }
+    const maxSize: u64 = (memKind == 2) ? 8ULL : 64ULL;
+    if (arg0Ok && arg1Ok) {
+      const szOpt := match constSmallSizeArg(a2Ex, session, maxSize) {
+        .Some(value) => (Option<u64>).Some(value),
+        .None => constSsaSmallSize(&ctx.f, vSlice[2], tSlice[2], &session.types, maxSize),
+      };
+      match szOpt {
+        .Some(szBytes) => {
+          if (memKind != 2 || isScalarMemmoveSize(szBytes)) {
+            return emitConstMemIntrinsic(
+              ctx,
+              memKind,
+              vSlice[0],
+              tSlice[0],
+              vSlice[1],
+              tSlice[1],
+              ex.ty,
+              szBytes,
+              &session.types
+            );
+          }
+        },
+        .None => {},
+      };
+    }
+  }
+  sym: &[u8] = "strncat";
+  match ex.builtinKind {
+    BuiltinKind.Memcpy => { sym = "memcpy"; },
+    BuiltinKind.Memmove => { sym = "memmove"; },
+    BuiltinKind.Memset => { sym = "memset"; },
+    BuiltinKind.Memcmp => { sym = "memcmp"; },
+    BuiltinKind.Strlen => { sym = "strlen"; },
+    BuiltinKind.Strcmp => { sym = "strcmp"; },
+    BuiltinKind.Strcpy => { sym = "strcpy"; },
+    BuiltinKind.Strncpy => { sym = "strncpy"; },
+    BuiltinKind.Strcat => { sym = "strcat"; },
+    _ => {},
+  };
+  // Strip trailing `_chk` object-size parameter if present (e.g. `__builtin___memcpy_chk(d, s, n, os)`).
+  const wantArgs: usize = match ex.builtinKind {
+    BuiltinKind.Strlen => (usize)1,
+    BuiltinKind.Strcmp | BuiltinKind.Strcpy | BuiltinKind.Strcat => (usize)2,
+    _ => (usize)3,
+  };
+  cArgs := Vec<u64>.new(ctx._alloc);
+  i: usize = 0;
+  while (i < wantArgs && i < vSlice.len) {
+    av := vSlice[i];
+    if ((ex.builtinKind == BuiltinKind.Memcpy || ex.builtinKind == BuiltinKind.Memmove
+      || ex.builtinKind == BuiltinKind.Memset || ex.builtinKind == BuiltinKind.Memcmp
+      || ex.builtinKind == BuiltinKind.Strncpy || ex.builtinKind == BuiltinKind.Strncat)
+      && i == (usize)2) {
+      const szTy := session.types.sizeType(&ctx.target);
+      av = try convertValue(ctx, av, tSlice[i], szTy, &session.types);
+    } else if (ex.builtinKind == BuiltinKind.Memset && i == (usize)1) {
+      av = try convertValue(ctx, av, tSlice[i], session.types.intType(), &session.types);
+    }
+    try cArgs.push(av);
+    i = i + (usize)1;
+  }
+  const rk := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+  return ctx.emitSimpleCCall(sym, cArgs.asSlice(), rk);
+}
+
+/// Lowers atomic fence, lock-free query, init, load, store, exchange, test-and-set, and clear builtins.
+fn lowerBuiltinAtomicLoadStoreExch(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  body: &TypedBody,
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  match ex.builtinKind {
+    BuiltinKind.AtomicThreadFence => {
+      const ord := extractAtomicOrdering(body, ex, 0, session, AtomicOrdering.SeqCst);
+      if (ord != AtomicOrdering.Relaxed) {
+        try ctx.f.fenceOrdered(ord);
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicSignalFence => {
+      const ord := extractAtomicOrdering(body, ex, 0, session, AtomicOrdering.SeqCst);
+      if (ord != AtomicOrdering.Relaxed) {
+        try ctx.f.fenceOrdered(ord);
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicIsLockFree => {
+      if (vSlice.len >= (usize)1) {
+        const szTy := session.types.sizeType(&ctx.target);
+        const sz := try convertValue(ctx, vSlice[0], tSlice[0], szTy, &session.types);
+        const k := ctx.f.kindOf(sz);
+        const c1 := try ctx.f.constant(k, 1);
+        const c2 := try ctx.f.constant(k, 2);
+        const c4 := try ctx.f.constant(k, 4);
+        const c8 := try ctx.f.constant(k, 8);
+        const is1 := try ctx.f.compare(Predicate.Eq, sz, c1);
+        const is2 := try ctx.f.compare(Predicate.Eq, sz, c2);
+        const is4 := try ctx.f.compare(Predicate.Eq, sz, c4);
+        const is8 := try ctx.f.compare(Predicate.Eq, sz, c8);
+        const o12 := try ctx.f.binary(Binary.Or, is1, is2);
+        const o48 := try ctx.f.binary(Binary.Or, is4, is8);
+        const ok := try ctx.f.binary(Binary.Or, o12, o48);
+        return .Ok(try ctx.f.cast(Cast.ZExt, ok, Kind.integer(8)));
+      }
+      return .Ok(try ctx.f.integer(8, 1));
+    },
+    BuiltinKind.AtomicInit => {
+      if (vSlice.len >= (usize)2) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : tSlice[1];
+        _ := try storeLValue(ctx, plainLValue(vSlice[0], objTy, false), vSlice[1], tSlice[1], &session.types);
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicLoad => {
+      if (vSlice.len >= (usize)1) {
+        const lay := try ctx.layoutOf(&session.types, ex.ty);
+        const ord := clampLoadOrdering(extractAtomicOrdering(body, ex, 1, session, AtomicOrdering.SeqCst));
+        if (!isAggregateType(&session.types, ex.ty) && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8)) {
+          const raw := try ctx.f.atomicLoadOrdered(Kind.integer((usize)lay.size * (usize)8), vSlice[0], ord);
+          const dstK := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+          return atomicIntToScalar(ctx, raw, dstK);
+        }
+        const tmp := try ctx.f.slotOf(lay.size, lay.align);
+        const szW := try ctx.f.word(lay.size);
+        const ordC := try ctx.f.integer(32, 5);
+        const args: [4]u64 = { szW, vSlice[0], tmp, ordC };
+        const sym: &[u8] = "__atomic_load";
+        _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        return .Ok(tmp);
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicLoadPtr => {
+      if (vSlice.len >= (usize)2) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : session.types.intType();
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const ord := clampLoadOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst));
+        if (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8) {
+          const raw := try ctx.f.atomicLoadOrdered(Kind.integer((usize)lay.size * (usize)8), vSlice[0], ord);
+          try ctx.f.store(raw, vSlice[1], 0, (usize)lay.align);
+        } else {
+          const szW := try ctx.f.word(lay.size);
+          const ordC := try ctx.f.integer(32, 5);
+          const args: [4]u64 = { szW, vSlice[0], vSlice[1], ordC };
+          const sym: &[u8] = "__atomic_load";
+          _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        }
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicStore => {
+      if (vSlice.len >= (usize)2) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : tSlice[1];
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const ord := clampStoreOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst));
+        if (!isAggregateType(&session.types, objTy) && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8)) {
+          const conv := try convertValue(ctx, vSlice[1], tSlice[1], objTy, &session.types);
+          const iv := try scalarToAtomicInt(ctx, conv, lay.size);
+          try ctx.f.atomicStoreOrdered(iv, vSlice[0], ord);
+        } else {
+          const szW := try ctx.f.word(lay.size);
+          const ordC := try ctx.f.integer(32, 5);
+          const args: [4]u64 = { szW, vSlice[0], vSlice[1], ordC };
+          const sym: &[u8] = "__atomic_store";
+          _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        }
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicStorePtr => {
+      if (vSlice.len >= (usize)2) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : session.types.intType();
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const ord := clampStoreOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst));
+        if (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8) {
+          const iv := try ctx.f.load(Kind.integer((usize)lay.size * (usize)8), vSlice[1], 0, (usize)lay.align);
+          try ctx.f.atomicStoreOrdered(iv, vSlice[0], ord);
+        } else {
+          const szW := try ctx.f.word(lay.size);
+          const ordC := try ctx.f.integer(32, 5);
+          const args: [4]u64 = { szW, vSlice[0], vSlice[1], ordC };
+          const sym: &[u8] = "__atomic_store";
+          _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        }
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicExchange => {
+      if (vSlice.len >= (usize)2) {
+        const lay := try ctx.layoutOf(&session.types, ex.ty);
+        const ord := extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst);
+        if (!isAggregateType(&session.types, ex.ty) && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8)) {
+          const conv := try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types);
+          const iv := try scalarToAtomicInt(ctx, conv, lay.size);
+          const old := try ctx.f.atomicModifyOrdered(Modify.Exchange, vSlice[0], iv, ord);
+          const dstK := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+          return atomicIntToScalar(ctx, old, dstK);
+        }
+        const tmp := try ctx.f.slotOf(lay.size, lay.align);
+        const szW := try ctx.f.word(lay.size);
+        const ordC := try ctx.f.integer(32, 5);
+        const args: [5]u64 = { szW, vSlice[0], vSlice[1], tmp, ordC };
+        const sym: &[u8] = "__atomic_exchange";
+        _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        return .Ok(tmp);
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicExchangePtr => {
+      if (vSlice.len >= (usize)3) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : session.types.intType();
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const ord := extractAtomicOrdering(body, ex, 3, session, AtomicOrdering.SeqCst);
+        if (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8) {
+          const iv := try ctx.f.load(Kind.integer((usize)lay.size * (usize)8), vSlice[1], 0, (usize)lay.align);
+          const old := try ctx.f.atomicModifyOrdered(Modify.Exchange, vSlice[0], iv, ord);
+          try ctx.f.store(old, vSlice[2], 0, (usize)lay.align);
+        } else {
+          const szW := try ctx.f.word(lay.size);
+          const ordC := try ctx.f.integer(32, 5);
+          const args: [5]u64 = { szW, vSlice[0], vSlice[1], vSlice[2], ordC };
+          const sym: &[u8] = "__atomic_exchange";
+          _ := try ctx.emitSimpleCCall(sym, args[..], Kind.unit());
+        }
+      }
+      return .Ok(none());
+    },
+    BuiltinKind.AtomicTestAndSet => {
+      if (vSlice.len >= (usize)1) {
+        const ord := extractAtomicOrdering(body, ex, 1, session, AtomicOrdering.SeqCst);
+        const one8 := try ctx.f.integer(8, 1);
+        const old := try ctx.f.atomicModifyOrdered(Modify.Exchange, vSlice[0], one8, ord);
+        const zero8 := try ctx.f.integer(8, 0);
+        const nz := try ctx.f.compare(Predicate.Ne, old, zero8);
+        return .Ok(try ctx.f.cast(Cast.ZExt, nz, Kind.integer(8)));
+      }
+      return .Ok(try ctx.f.integer(8, 0));
+    },
+    BuiltinKind.AtomicClear => {
+      if (vSlice.len >= (usize)1) {
+        const ord := clampStoreOrdering(extractAtomicOrdering(body, ex, 1, session, AtomicOrdering.SeqCst));
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : session.types.charType();
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        bits: usize = 8;
+        if (lay.size == 2) {
+          bits = 16;
+        } else if (lay.size == 4) {
+          bits = 32;
+        } else if (lay.size == 8) {
+          bits = 64;
+        }
+        const zeroV := try ctx.f.integer(bits, 0);
+        try ctx.f.atomicStoreOrdered(zeroV, vSlice[0], ord);
+      }
+      return .Ok(none());
+    },
+    _ => {
+      return .Ok(none());
+    },
+  };
+}
+
+/// Lowers atomic compare-exchange, fetch-op/op-fetch RMW, and legacy `__sync_*_compare_and_swap`
+/// builtins.
+fn lowerBuiltinAtomicCasAndRmw(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  argCount: usize,
+  body: &TypedBody,
+  vSlice: &[u64],
+  tSlice: &[TypeId],
+  session: &DeclSession,
+) -> Result<u64, AllocError> {
+  match ex.builtinKind {
+    BuiltinKind.AtomicCompareExchangeStrong | BuiltinKind.AtomicCompareExchangeWeak => {
+      if (vSlice.len >= (usize)3) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : tSlice[2];
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const succIdx: usize = (argCount >= (usize)6) ? (usize)4 : (usize)3;
+        const failIdx: usize = (argCount >= (usize)6) ? (usize)5 : (usize)4;
+        const succOrd := extractAtomicOrdering(body, ex, succIdx, session, AtomicOrdering.SeqCst);
+        const rawFail := clampLoadOrdering(extractAtomicOrdering(body, ex, failIdx, session, succOrd));
+        failOrd := AtomicOrdering.Relaxed;
+        if (rawFail.isValidFailureFor(succOrd)) {
+          failOrd = rawFail;
+        } else if (succOrd.hasAcquire()) {
+          failOrd = AtomicOrdering.Acquire;
+        }
+        if (!isAggregateType(&session.types, objTy) && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8)) {
+          const ik := Kind.integer((usize)lay.size * (usize)8);
+          const expRaw := try ctx.f.load(ik, vSlice[1], 0, (usize)lay.align);
+          const desConv := try convertValue(ctx, vSlice[2], tSlice[2], objTy, &session.types);
+          const desRaw := try scalarToAtomicInt(ctx, desConv, lay.size);
+          const chk := try ctx.f.compareExchangeOrdered(vSlice[0], expRaw, desRaw, succOrd, failOrd);
+          const failBlk := try ctx.f.newBlock();
+          const doneBlk := try ctx.f.newBlock();
+          try ctx.f.branchIf(chk.overflow, doneBlk, failBlk);
+          ctx.f.startBlock(failBlk);
+          try ctx.f.store(chk.value, vSlice[1], 0, (usize)lay.align);
+          try ctx.f.jump(doneBlk);
+          ctx.f.startBlock(doneBlk);
+          return .Ok(try ctx.f.cast(Cast.ZExt, chk.overflow, Kind.integer(8)));
+        }
+        desSlot: u64 = 0;
+        if (isAggregateType(&session.types, objTy)) {
+          desSlot = vSlice[2];
+        } else {
+          const tmp := try ctx.f.slotOf(lay.size, lay.align);
+          try ctx.f.store(vSlice[2], tmp, 0, (usize)lay.align);
+          desSlot = tmp;
+        }
+        const szW := try ctx.f.word(lay.size);
+        const ord1 := try ctx.f.integer(32, 5);
+        const ord2 := try ctx.f.integer(32, 5);
+        const args: [6]u64 = { szW, vSlice[0], vSlice[1], desSlot, ord1, ord2 };
+        const sym: &[u8] = "__atomic_compare_exchange";
+        return ctx.emitSimpleCCall(sym, args[..], Kind.integer(8));
+      }
+      return .Ok(try ctx.f.integer(8, 0));
+    },
+    BuiltinKind.AtomicCompareExchangePtr => {
+      if (vSlice.len >= (usize)3) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : session.types.intType();
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const succIdx: usize = (argCount >= (usize)6) ? (usize)4 : (usize)3;
+        const failIdx: usize = (argCount >= (usize)6) ? (usize)5 : (usize)4;
+        const succOrd := extractAtomicOrdering(body, ex, succIdx, session, AtomicOrdering.SeqCst);
+        const rawFail := clampLoadOrdering(extractAtomicOrdering(body, ex, failIdx, session, succOrd));
+        failOrd := AtomicOrdering.Relaxed;
+        if (rawFail.isValidFailureFor(succOrd)) {
+          failOrd = rawFail;
+        } else if (succOrd.hasAcquire()) {
+          failOrd = AtomicOrdering.Acquire;
+        }
+        if (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8) {
+          const ik := Kind.integer((usize)lay.size * (usize)8);
+          const expRaw := try ctx.f.load(ik, vSlice[1], 0, (usize)lay.align);
+          const desRaw := try ctx.f.load(ik, vSlice[2], 0, (usize)lay.align);
+          const chk := try ctx.f.compareExchangeOrdered(vSlice[0], expRaw, desRaw, succOrd, failOrd);
+          const failBlk := try ctx.f.newBlock();
+          const doneBlk := try ctx.f.newBlock();
+          try ctx.f.branchIf(chk.overflow, doneBlk, failBlk);
+          ctx.f.startBlock(failBlk);
+          try ctx.f.store(chk.value, vSlice[1], 0, (usize)lay.align);
+          try ctx.f.jump(doneBlk);
+          ctx.f.startBlock(doneBlk);
+          return .Ok(try ctx.f.cast(Cast.ZExt, chk.overflow, Kind.integer(8)));
+        }
+        const szW := try ctx.f.word(lay.size);
+        const ord1 := try ctx.f.integer(32, 5);
+        const ord2 := try ctx.f.integer(32, 5);
+        const args: [6]u64 = { szW, vSlice[0], vSlice[1], vSlice[2], ord1, ord2 };
+        const sym: &[u8] = "__atomic_compare_exchange";
+        return ctx.emitSimpleCCall(sym, args[..], Kind.integer(8));
+      }
+      return .Ok(try ctx.f.integer(8, 0));
+    },
+    BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicFetchOr
+      | BuiltinKind.AtomicFetchXor | BuiltinKind.AtomicFetchAnd | BuiltinKind.AtomicAddFetch
+      | BuiltinKind.AtomicSubFetch | BuiltinKind.AtomicOrFetch | BuiltinKind.AtomicXorFetch
+      | BuiltinKind.AtomicAndFetch => {
+      if (vSlice.len >= (usize)2) {
+        const lay := try ctx.layoutOf(&session.types, ex.ty);
+        const dstKind := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+        const ord := extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst);
+        const isAddOrSub := ex.builtinKind == BuiltinKind.AtomicFetchAdd || ex.builtinKind == BuiltinKind.AtomicFetchSub
+          || ex.builtinKind == BuiltinKind.AtomicAddFetch || ex.builtinKind == BuiltinKind.AtomicSubFetch;
+        rawDelta: u64 = 0;
+        if (session.types.isPointerOrRef(ex.ty) && isAddOrSub) {
+          const pNode := session.types.node(session.types.unbrandValue(ex.ty));
+          const stride := (try ctx.layoutOf(&session.types, pNode.inner)).size;
+          const pwTy := session.types.scalar(ptrSignedScalarForBits(ctx.ptrBits));
+          const idxW := try convertValue(ctx, vSlice[1], tSlice[1], pwTy, &session.types);
+          if (stride == 1) {
+            rawDelta = idxW;
+          } else {
+            const strideW := try ctx.f.word(stride);
+            rawDelta = try ctx.f.binary(Binary.Mul, idxW, strideW);
+          }
+        } else {
+          rawDelta = try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types);
+        }
+        const dInt := try scalarToAtomicInt(ctx, rawDelta, lay.size);
+        const modOp := match ex.builtinKind {
+          BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicAddFetch => Modify.Add,
+          BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicSubFetch => Modify.Sub,
+          BuiltinKind.AtomicFetchOr | BuiltinKind.AtomicOrFetch => Modify.Or,
+          BuiltinKind.AtomicFetchXor | BuiltinKind.AtomicXorFetch => Modify.Xor,
+          _ => Modify.And,
+        };
+        const oldInt := try ctx.f.atomicModifyOrdered(modOp, vSlice[0], dInt, ord);
+        const isOpFetch := ex.builtinKind == BuiltinKind.AtomicAddFetch || ex.builtinKind == BuiltinKind.AtomicSubFetch
+          || ex.builtinKind == BuiltinKind.AtomicOrFetch || ex.builtinKind == BuiltinKind.AtomicXorFetch
+          || ex.builtinKind == BuiltinKind.AtomicAndFetch;
+        if (isOpFetch) {
+          const binOp := match ex.builtinKind {
+            BuiltinKind.AtomicAddFetch => Binary.Add,
+            BuiltinKind.AtomicSubFetch => Binary.Sub,
+            BuiltinKind.AtomicOrFetch => Binary.Or,
+            BuiltinKind.AtomicXorFetch => Binary.Xor,
+            _ => Binary.And,
+          };
+          const newInt := try ctx.f.binary(binOp, oldInt, dInt);
+          return atomicIntToScalar(ctx, newInt, dstKind);
+        }
+        return atomicIntToScalar(ctx, oldInt, dstKind);
+      }
+      return .Ok(try ctx.f.constant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0));
+    },
+    BuiltinKind.SyncValCompareAndSwap => {
+      if (vSlice.len >= (usize)3) {
+        const lay := try ctx.layoutOf(&session.types, ex.ty);
+        const expConv := try convertValue(ctx, vSlice[1], tSlice[1], ex.ty, &session.types);
+        const desConv := try convertValue(ctx, vSlice[2], tSlice[2], ex.ty, &session.types);
+        const expRaw := try scalarToAtomicInt(ctx, expConv, lay.size);
+        const desRaw := try scalarToAtomicInt(ctx, desConv, lay.size);
+        const chk := try ctx.f.compareExchangeOrdered(vSlice[0], expRaw, desRaw, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst);
+        const dstK := cTypeToSsaKind(&session.types, ex.ty, &ctx.target);
+        return atomicIntToScalar(ctx, chk.value, dstK);
+      }
+      return .Ok(try ctx.f.constant(cTypeToSsaKind(&session.types, ex.ty, &ctx.target), 0));
+    },
+    BuiltinKind.SyncBoolCompareAndSwap => {
+      if (vSlice.len >= (usize)3) {
+        const pNode := session.types.node(session.types.unbrandValue(tSlice[0]));
+        const objTy := (pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref)
+        ? session.types.unbrandValue(pNode.inner)
+        : tSlice[1];
+        const lay := try ctx.layoutOf(&session.types, objTy);
+        const expConv := try convertValue(ctx, vSlice[1], tSlice[1], objTy, &session.types);
+        const desConv := try convertValue(ctx, vSlice[2], tSlice[2], objTy, &session.types);
+        const expRaw := try scalarToAtomicInt(ctx, expConv, lay.size);
+        const desRaw := try scalarToAtomicInt(ctx, desConv, lay.size);
+        const chk := try ctx.f.compareExchangeOrdered(vSlice[0], expRaw, desRaw, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst);
+        return .Ok(try ctx.f.cast(Cast.ZExt, chk.overflow, Kind.integer(8)));
+      }
+      return .Ok(try ctx.f.integer(8, 0));
+    },
+    _ => {
+      return .Ok(none());
+    },
+  };
+}
+
+/// Lowers all M5 compiler builtins (`EXT-1`–`EXT-2`, `EX-18`, `LIB-5`).
+pub fn lowerBuiltinCall(
+  ctx: &mut SsaLowerer,
+  ex: TypedExpr,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  const argStart := (usize)ex.rhs;
+  const argCount := (usize)ex.extra;
+  const callArgs := body.typed.callArgs.asSlice();
+
+  // Evaluate all argument expressions into `vals` and `tys`.
+  vals := Vec<u64>.new(ctx._alloc);
+  tys := Vec<TypeId>.new(ctx._alloc);
+  ai: usize = 0;
+  while (ai < argCount && argStart + ai < callArgs.len) {
+    const aId := callArgs[argStart + ai];
+    const aEx := body.typed.getExpr(aId);
+    const v := try ctx.callLowerExpr(aId, body, unitDecls, session, embedPool, idents);
+    try vals.push(v);
+    try tys.push(aEx.ty);
+    ai = ai + (usize)1;
+  }
+  const vSlice := vals.asSlice();
+  const tSlice := tys.asSlice();
+
+  match ex.builtinKind {
+    BuiltinKind.Expect | BuiltinKind.Unreachable | BuiltinKind.Trap | BuiltinKind.FrameAddress
+      | BuiltinKind.Abs | BuiltinKind.Ceil | BuiltinKind.Floor | BuiltinKind.Alloca
+      | BuiltinKind.Complex | BuiltinKind.Fma | BuiltinKind.NanS | BuiltinKind.DecNan
+      | BuiltinKind.DecNanS | BuiltinKind.DecInf | BuiltinKind.None => {
+      return lowerBuiltinMisc(ctx, ex, vSlice, tSlice, session);
+    },
+    BuiltinKind.AddOverflow | BuiltinKind.SubOverflow | BuiltinKind.MulOverflow
+      | BuiltinKind.Clz | BuiltinKind.Ctz | BuiltinKind.Popcount
+      | BuiltinKind.Bswap16 | BuiltinKind.Bswap32 | BuiltinKind.Bswap64 => {
+      return lowerBuiltinOverflowAndBitOps(ctx, ex, vSlice, tSlice, session);
+    },
+    BuiltinKind.Fabs | BuiltinKind.Copysign
+      | BuiltinKind.IsUnordered | BuiltinKind.IsGreater | BuiltinKind.IsGreaterEqual
+      | BuiltinKind.IsLess | BuiltinKind.IsLessEqual | BuiltinKind.IsLessGreater
+      | BuiltinKind.IsNan | BuiltinKind.IsInf | BuiltinKind.IsInfSign | BuiltinKind.IsFinite
+      | BuiltinKind.IsNormal | BuiltinKind.Signbit | BuiltinKind.FpClassify => {
+      return lowerBuiltinFloatOps(ctx, ex, vSlice, tSlice, session);
+    },
+    BuiltinKind.Memcpy | BuiltinKind.Memmove | BuiltinKind.Memset | BuiltinKind.Memcmp
+      | BuiltinKind.Strlen | BuiltinKind.Strcmp | BuiltinKind.Strcpy | BuiltinKind.Strncpy
+      | BuiltinKind.Strcat | BuiltinKind.Strncat => {
+      return lowerBuiltinMemStr(ctx, ex, argStart, callArgs, vSlice, tSlice, body, session);
+    },
+    BuiltinKind.AtomicThreadFence | BuiltinKind.AtomicSignalFence | BuiltinKind.AtomicIsLockFree
+      | BuiltinKind.AtomicInit | BuiltinKind.AtomicLoad | BuiltinKind.AtomicLoadPtr
+      | BuiltinKind.AtomicStore | BuiltinKind.AtomicStorePtr | BuiltinKind.AtomicExchange
+      | BuiltinKind.AtomicExchangePtr | BuiltinKind.AtomicTestAndSet | BuiltinKind.AtomicClear => {
+      return lowerBuiltinAtomicLoadStoreExch(ctx, ex, body, vSlice, tSlice, session);
+    },
+    BuiltinKind.AtomicCompareExchangeStrong | BuiltinKind.AtomicCompareExchangeWeak
+      | BuiltinKind.AtomicCompareExchangePtr
+      | BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicFetchOr
+      | BuiltinKind.AtomicFetchXor | BuiltinKind.AtomicFetchAnd | BuiltinKind.AtomicAddFetch
+      | BuiltinKind.AtomicSubFetch | BuiltinKind.AtomicOrFetch | BuiltinKind.AtomicXorFetch
+      | BuiltinKind.AtomicAndFetch | BuiltinKind.SyncValCompareAndSwap | BuiltinKind.SyncBoolCompareAndSwap => {
+      return lowerBuiltinAtomicCasAndRmw(ctx, ex, argCount, body, vSlice, tSlice, session);
+    },
+  };
+}

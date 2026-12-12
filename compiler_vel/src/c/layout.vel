@@ -1,0 +1,1773 @@
+//! Target-accurate C record, union, bit-field, `_BitInt`, `_Atomic`, `alignas`, `#pragma pack`,
+//! and flexible-array-member layout engine (`CLayout`) for all nine compilation triples
+//! (`CON-6`, `CON-8`, `TY-4`, `TY-13`–`TY-16`, `TY-20`), plus conversion to
+//! `backend.cabi_classifier.Shape`.
+import backend.cabi_classifier { Field, FieldClass, Passing, Shape, classify }
+import c.type {
+  ArrayKind,
+  FieldSpec,
+  ScalarKind,
+  TagId,
+  TagIdentity,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { BitFieldRule, CTarget, IntKind, LongDoubleFormat }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Storage size and alignment of a complete C type in bytes.
+pub struct TypeLayout {
+  pub size: u64,
+  pub alignment: u32,
+};
+
+/// Computed byte and bit placement of one member in a `struct` or `union`.
+pub struct FieldLayout {
+  pub fieldIndex: u32,
+  /// Byte offset from the start of the enclosing record (`bitOffset / 8`).
+  pub byteOffset: u64,
+  /// Exact bit offset from the start of the enclosing record (matches Clang `FieldOffsets`).
+  pub bitOffset: u64,
+  /// Bit offset within `byteOffset` (`0..7`).
+  pub bitOffsetInByte: u32,
+  /// Declared bit-field width in bits (`0` for non-bit-fields or `: 0` zero-width bit-fields).
+  pub bitWidth: u32,
+  pub isBitField: bool,
+  pub isFlexibleArray: bool,
+  /// Byte width of a bit-field's underlying declared type (`0` for non-bit-fields).
+  pub storageUnitBytes: u32,
+};
+
+/// Full layout of a completed `struct` or `union` record.
+pub owned struct RecordLayout {
+  pub size: u64,
+  pub alignment: u32,
+  pub hasFlexibleArray: bool,
+  pub fields: Vec<FieldLayout>,
+};
+
+/// Per-target record/bit-field ABI layout knobs verified against Clang 23 across all 9 triples.
+struct AbiPolicy {
+  isMsvc: bool,
+  unnamedBitFieldAligns: bool,
+  zeroWidthBitFieldAlignsRecord: bool,
+  bitIntMaxAlign: u32,
+  atomicMaxPromoteBytes: u64,
+};
+
+fn policyFor(target: &CTarget) -> AbiPolicy {
+  const id := target.id();
+  const isMsvc := target.bitFieldRule() == BitFieldRule.Msvc;
+  const isAarch64 := id == Id.Aarch64AppleDarwin || id == Id.Aarch64UnknownLinuxGnu;
+  const isAarch64Linux := id == Id.Aarch64UnknownLinuxGnu;
+  const isWasm := id == Id.Wasm32UnknownUnknown
+    || id == Id.Wasm32Wasip1
+    || id == Id.Wasm32Wasip2
+    || id == Id.Wasm64UnknownUnknown;
+  return (AbiPolicy){
+    .isMsvc = isMsvc,
+    .unnamedBitFieldAligns = isAarch64Linux || isMsvc,
+    .zeroWidthBitFieldAlignsRecord = isAarch64Linux,
+    .bitIntMaxAlign = isAarch64 ? 16U : 8U,
+    .atomicMaxPromoteBytes = isWasm ? 8ULL : 16ULL,
+  };
+}
+
+fn alignUpU64(value: u64, align: u64) -> u64 {
+  if (align <= 1ULL) {
+    return value;
+  }
+  const rem := value % align;
+  if (rem == 0ULL) {
+    return value;
+  }
+  return value + (align - rem);
+}
+
+fn maxU32(a: u32, b: u32) -> u32 {
+  return (a >= b) ? a : b;
+}
+
+fn minU32(a: u32, b: u32) -> u32 {
+  return (a <= b) ? a : b;
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  return (a >= b) ? a : b;
+}
+
+fn applyPack(align: u32, pack: u32) -> u32 {
+  if (pack == 0) {
+    return align;
+  }
+  return minU32(align, pack);
+}
+
+fn nextPowerOfTwoU64(v: u64) -> u64 {
+  if (v <= 1ULL) {
+    return 1ULL;
+  }
+  p: u64 = 1ULL;
+  while (p < v) {
+    p = p << 1;
+  }
+  return p;
+}
+
+/// Returns the storage size and alignment of `_BitInt(width)` (`1..=BITINT_MAXWIDTH`) on `target`.
+pub fn bitIntLayout(width: u32, target: &CTarget) -> TypeLayout {
+  const policy := policyFor(target);
+  if (width <= 8) {
+    return (TypeLayout){ .size = 1, .alignment = 1 };
+  }
+  if (width <= 16) {
+    return (TypeLayout){ .size = 2, .alignment = 2 };
+  }
+  if (width <= 32) {
+    return (TypeLayout){ .size = 4, .alignment = 4 };
+  }
+  if (width <= 64) {
+    return (TypeLayout){ .size = 8, .alignment = 8 };
+  }
+  if (width <= 128) {
+    return (TypeLayout){ .size = 16, .alignment = policy.bitIntMaxAlign };
+  }
+  const rawBytes := ((u64)width + 7ULL) / 8ULL;
+  const unit := (u64)policy.bitIntMaxAlign;
+  return (TypeLayout){ .size = alignUpU64(rawBytes, unit), .alignment = policy.bitIntMaxAlign };
+}
+
+/// Computes the storage size and alignment of `_Atomic(inner)` (`TY-20`) on `target`.
+pub fn atomicLayout(inner: TypeLayout, target: &CTarget) -> TypeLayout {
+  const policy := policyFor(target);
+  if (inner.size > 0ULL && inner.size <= policy.atomicMaxPromoteBytes) {
+    const promoted := nextPowerOfTwoU64(inner.size);
+    const align := maxU32(inner.alignment, (u32)promoted);
+    return (TypeLayout){ .size = promoted, .alignment = align };
+  }
+  return inner;
+}
+
+/// Computes the storage size and alignment of any complete scalar type on `target`.
+pub fn scalarLayout(kind: ScalarKind, target: &CTarget) -> Option<TypeLayout> {
+  match kind {
+    ScalarKind.Void => {
+      return .None;
+    },
+    ScalarKind.Bool => {
+      return .Some((TypeLayout){ .size = 1, .alignment = 1 });
+    },
+    ScalarKind.Char => {
+      return .Some((TypeLayout){ .size = 1, .alignment = 1 });
+    },
+    ScalarKind.SignedChar => {
+      return .Some((TypeLayout){ .size = 1, .alignment = 1 });
+    },
+    ScalarKind.UnsignedChar => {
+      return .Some((TypeLayout){ .size = 1, .alignment = 1 });
+    },
+    ScalarKind.Short => {
+      return .Some((TypeLayout){ .size = 2, .alignment = 2 });
+    },
+    ScalarKind.UnsignedShort => {
+      return .Some((TypeLayout){ .size = 2, .alignment = 2 });
+    },
+    ScalarKind.Int => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.UnsignedInt => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.Long => {
+      const l := target.intLayout(IntKind.Long);
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.UnsignedLong => {
+      const l := target.intLayout(IntKind.UnsignedLong);
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.LongLong => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.UnsignedLongLong => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.Int128 => {
+      const l := target.int128Layout();
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.UnsignedInt128 => {
+      const l := target.int128Layout();
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.Float => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.Double => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.LongDouble => {
+      const l := target.longDoubleLayout();
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.NullPtrT => {
+      const l := target.pointerLayout();
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.ComplexFloat => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 4 });
+    },
+    ScalarKind.ComplexDouble => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 8 });
+    },
+    ScalarKind.ComplexLongDouble => {
+      const l := target.longDoubleLayout();
+      return .Some((TypeLayout){ .size = (u64)l.size * 2ULL, .alignment = l.alignment });
+    },
+    ScalarKind.Decimal32 => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.Decimal64 => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.Decimal128 => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.Decimal64x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.Decimal128x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.Float16 => {
+      return .Some((TypeLayout){ .size = 2, .alignment = 2 });
+    },
+    ScalarKind.Float32 => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.Float64 => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.Float128 => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.Float32x => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.Float64x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.Float128x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.ImaginaryFloat => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.ImaginaryDouble => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.ImaginaryLongDouble => {
+      const l := target.longDoubleLayout();
+      return .Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment });
+    },
+    ScalarKind.ImaginaryFloat16 => {
+      return .Some((TypeLayout){ .size = 2, .alignment = 2 });
+    },
+    ScalarKind.ImaginaryFloat32 => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 4 });
+    },
+    ScalarKind.ImaginaryFloat64 => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.ImaginaryFloat128 => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.ImaginaryFloat32x => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 8 });
+    },
+    ScalarKind.ImaginaryFloat64x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.ImaginaryFloat128x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 16 });
+    },
+    ScalarKind.ComplexFloat16 => {
+      return .Some((TypeLayout){ .size = 4, .alignment = 2 });
+    },
+    ScalarKind.ComplexFloat32 => {
+      return .Some((TypeLayout){ .size = 8, .alignment = 4 });
+    },
+    ScalarKind.ComplexFloat64 => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 8 });
+    },
+    ScalarKind.ComplexFloat128 => {
+      return .Some((TypeLayout){ .size = 32, .alignment = 16 });
+    },
+    ScalarKind.ComplexFloat32x => {
+      return .Some((TypeLayout){ .size = 16, .alignment = 8 });
+    },
+    ScalarKind.ComplexFloat64x => {
+      return .Some((TypeLayout){ .size = 32, .alignment = 16 });
+    },
+    ScalarKind.ComplexFloat128x => {
+      return .Some((TypeLayout){ .size = 32, .alignment = 16 });
+    },
+  };
+}
+
+pub fn layoutRecord(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+) -> Result<Option<RecordLayout>, AllocError>;
+
+/// Computes the storage size and alignment of any complete C type on `target`, or `.None` if the
+/// type is incomplete, a function type, or a variably modified array.
+pub fn typeLayout(
+  a: AllocRef,
+  arena: &TypeArena,
+  ty: TypeId,
+  target: &CTarget,
+) -> Result<Option<TypeLayout>, AllocError> {
+  const cur := arena.desugarTypedef(ty);
+  const n := arena.node(cur);
+  match n.kind {
+    TypeKind.Qualified => {
+      return typeLayout(a, arena, n.inner, target);
+    },
+    TypeKind.Atomic => {
+      match try typeLayout(a, arena, n.inner, target) {
+        .Some(value) => {
+          return .Ok(.Some(atomicLayout(value, target)));
+        },
+        .None => {
+          return .Ok(.None);
+        },
+      };
+    },
+    TypeKind.Scalar => {
+      return .Ok(scalarLayout(n.scalar, target));
+    },
+    TypeKind.BitInt => {
+      return .Ok(.Some(bitIntLayout(n.bitIntWidth, target)));
+    },
+    TypeKind.Pointer => {
+      const l := target.pointerLayout();
+      return .Ok(.Some((TypeLayout){ .size = (u64)l.size, .alignment = l.alignment }));
+    },
+    TypeKind.Array => {
+      if (n.arrayKind != ArrayKind.Constant) {
+        return .Ok(.None);
+      }
+      match try typeLayout(a, arena, n.inner, target) {
+        .Some(elem) => {
+          return .Ok(.Some((TypeLayout){
+            .size = elem.size * n.arrayLen,
+            .alignment = elem.alignment,
+          }));
+        },
+        .None => {
+          return .Ok(.None);
+        },
+      };
+    },
+    TypeKind.Tag => {
+      const rec := arena.tagRecord(n.tag);
+      if (!rec.isComplete) {
+        return .Ok(.None);
+      }
+      if (rec.kind == TagKind.Enum) {
+        return typeLayout(a, arena, rec.enumUnderlying, target);
+      }
+      match try layoutRecord(a, arena, n.tag, target) {
+        .Some(value) => {
+          return .Ok(.Some((TypeLayout){
+            .size = value.size,
+            .alignment = value.alignment,
+          }));
+        },
+        .None => {
+          return .Ok(.None);
+        },
+      };
+    },
+    _ => {
+      return .Ok(.None);
+    },
+  };
+}
+
+fn layoutSysVStruct(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+  policy: AbiPolicy,
+) -> Result<Option<RecordLayout>, AllocError> {
+  const rec := arena.tagRecord(tagId);
+  const pack := rec.packAlign;
+  cursorBits: u64 = 0;
+  structAlign: u32 = 1;
+  hasFam := false;
+  outFields := Vec<FieldLayout>.new(a);
+  const fields := rec.fields.asSlice();
+  i: usize = 0;
+  while (i < fields.len) {
+    const f := &fields[i];
+    if (f.isFlexibleArray) {
+      hasFam = true;
+      const arrNode := arena.node(arena.lvalueConvert(f.ty));
+      const elemLayout := match try typeLayout(a, arena, arrNode.inner, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const effAlign := applyPack(maxU32(elemLayout.alignment, f.explicitAlign), pack);
+      cursorBits = alignUpU64(cursorBits, (u64)effAlign * 8ULL);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = cursorBits / 8ULL,
+        .bitOffset = cursorBits,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = true,
+        .storageUnitBytes = 0,
+      });
+      structAlign = maxU32(structAlign, effAlign);
+    } else if (f.isBitField) {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const typeSizeBits := tyLayout.size * 8ULL;
+      const typeAlignBits := (u64)tyLayout.alignment * 8ULL;
+      const packedAlignBytes := applyPack(maxU32(tyLayout.alignment, f.explicitAlign), pack);
+      const isUnnamed := f.name.len() == 0;
+
+      if (f.bitWidth == 0) {
+        // Zero-width bit-field aligns the cursor to the declared type's natural alignment
+        // (even under `#pragma pack`). On AAPCS64 Linux it also raises struct alignment.
+        cursorBits = alignUpU64(cursorBits, typeAlignBits);
+        try outFields.push((FieldLayout){
+          .fieldIndex = (u32)i,
+          .byteOffset = cursorBits / 8ULL,
+          .bitOffset = cursorBits,
+          .bitOffsetInByte = (u32)(cursorBits % 8ULL),
+          .bitWidth = 0,
+          .isBitField = true,
+          .isFlexibleArray = false,
+          .storageUnitBytes = (u32)tyLayout.size,
+        });
+        if (policy.zeroWidthBitFieldAlignsRecord) {
+          structAlign = maxU32(structAlign, tyLayout.alignment);
+        }
+      } else {
+        // Under SysV/Itanium/AAPCS/Wasm, any active `#pragma pack(N)` (`pack > 0`) permits
+        // bit-fields to straddle storage unit boundaries; otherwise a bit-field must fit within
+        // a `typeSizeBits` unit starting at the current `typeAlignBits` boundary (covering both
+        // standard scalars where `align == size` and under-aligned `_BitInt(65..128)` on
+        // x86-64/Wasm where `align = 8B < size = 16B`).
+        if (pack == 0 && typeAlignBits > 0ULL && typeSizeBits > 0ULL) {
+          if ((cursorBits % typeAlignBits) + (u64)f.bitWidth > typeSizeBits) {
+            cursorBits = alignUpU64(cursorBits, typeAlignBits);
+          }
+        }
+        try outFields.push((FieldLayout){
+          .fieldIndex = (u32)i,
+          .byteOffset = cursorBits / 8ULL,
+          .bitOffset = cursorBits,
+          .bitOffsetInByte = (u32)(cursorBits % 8ULL),
+          .bitWidth = f.bitWidth,
+          .isBitField = true,
+          .isFlexibleArray = false,
+          .storageUnitBytes = (u32)tyLayout.size,
+        });
+        cursorBits = cursorBits + (u64)f.bitWidth;
+        if (!isUnnamed || policy.unnamedBitFieldAligns) {
+          structAlign = maxU32(structAlign, packedAlignBytes);
+        }
+      }
+    } else {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      // On SysV/Darwin/Linux/Wasm, `#pragma pack` caps member-level `alignas` as well.
+      const effAlign := applyPack(maxU32(tyLayout.alignment, f.explicitAlign), pack);
+      cursorBits = alignUpU64(cursorBits, (u64)effAlign * 8ULL);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = cursorBits / 8ULL,
+        .bitOffset = cursorBits,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = false,
+        .storageUnitBytes = 0,
+      });
+      cursorBits = cursorBits + tyLayout.size * 8ULL;
+      structAlign = maxU32(structAlign, effAlign);
+    }
+    i = i + 1;
+  }
+  if (rec.recordAlign > 0) {
+    structAlign = maxU32(structAlign, rec.recordAlign);
+  }
+  const dataBytes := (cursorBits + 7ULL) / 8ULL;
+  const totalSize := alignUpU64(dataBytes, (u64)structAlign);
+  res: RecordLayout = {
+    .size = totalSize,
+    .alignment = structAlign,
+    .hasFlexibleArray = hasFam,
+    .fields = outFields,
+  };
+  return .Ok(.Some(res));
+}
+
+fn layoutSysVUnion(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+  policy: AbiPolicy,
+) -> Result<Option<RecordLayout>, AllocError> {
+  const rec := arena.tagRecord(tagId);
+  const pack := rec.packAlign;
+  maxSizeBytes: u64 = 0;
+  unionAlign: u32 = 1;
+  outFields := Vec<FieldLayout>.new(a);
+  const fields := rec.fields.asSlice();
+  i: usize = 0;
+  while (i < fields.len) {
+    const f := &fields[i];
+    if (f.isBitField) {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const packedAlignBytes := applyPack(maxU32(tyLayout.alignment, f.explicitAlign), pack);
+      const isUnnamed := f.name.len() == 0;
+      const bfBytes := ((u64)f.bitWidth + 7ULL) / 8ULL;
+      maxSizeBytes = maxU64(maxSizeBytes, bfBytes);
+      if (f.bitWidth == 0) {
+        if (policy.zeroWidthBitFieldAlignsRecord) {
+          unionAlign = maxU32(unionAlign, tyLayout.alignment);
+        }
+      } else if (!isUnnamed || policy.unnamedBitFieldAligns) {
+        unionAlign = maxU32(unionAlign, packedAlignBytes);
+      }
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = 0,
+        .bitOffset = 0,
+        .bitOffsetInByte = 0,
+        .bitWidth = f.bitWidth,
+        .isBitField = true,
+        .isFlexibleArray = false,
+        .storageUnitBytes = (u32)tyLayout.size,
+      });
+    } else {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const effAlign := applyPack(maxU32(tyLayout.alignment, f.explicitAlign), pack);
+      maxSizeBytes = maxU64(maxSizeBytes, tyLayout.size);
+      unionAlign = maxU32(unionAlign, effAlign);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = 0,
+        .bitOffset = 0,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = false,
+        .storageUnitBytes = 0,
+      });
+    }
+    i = i + 1;
+  }
+  if (rec.recordAlign > 0) {
+    unionAlign = maxU32(unionAlign, rec.recordAlign);
+  }
+  const totalSize := alignUpU64(maxSizeBytes, (u64)unionAlign);
+  res: RecordLayout = {
+    .size = totalSize,
+    .alignment = unionAlign,
+    .hasFlexibleArray = false,
+    .fields = outFields,
+  };
+  return .Ok(.Some(res));
+}
+
+/// Computes the MSVC transitive required alignment (`alignas(N)` / `__attribute__((aligned(N)))`
+/// / `__declspec(align(N))`) carried by `ty`, which is never capped by `#pragma pack`.
+fn typeRequiredAlign(arena: &TypeArena, ty: TypeId) -> u32 {
+  const node := arena.node(ty);
+  match node.kind {
+    TypeKind.Typedef => {
+      return typeRequiredAlign(arena, node.inner);
+    },
+    TypeKind.Qualified => {
+      return typeRequiredAlign(arena, node.inner);
+    },
+    TypeKind.Array => {
+      return typeRequiredAlign(arena, node.inner);
+    },
+    TypeKind.Tag => {
+      const rec := arena.tagRecord(node.tag);
+      if (!rec.isComplete || rec.kind == TagKind.Enum) {
+        return 0;
+      }
+      req := rec.recordAlign;
+      const fields := rec.fields.asSlice();
+      i: usize = 0;
+      while (i < fields.len) {
+        const f := &fields[i];
+        req = maxU32(req, f.explicitAlign);
+        if (!f.isBitField) {
+          const innerTy := f.isFlexibleArray
+            ? arena.node(arena.lvalueConvert(f.ty)).inner
+            : f.ty;
+          req = maxU32(req, typeRequiredAlign(arena, innerTy));
+        }
+        i = i + 1;
+      }
+      return req;
+    },
+    _ => {
+      return 0;
+    },
+  };
+}
+
+fn layoutMsvcStruct(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+) -> Result<Option<RecordLayout>, AllocError> {
+  const rec := arena.tagRecord(tagId);
+  const pack := rec.packAlign;
+  sizeBytes: u64 = 0;
+  structAlign: u32 = 1;
+  hasFam := false;
+  inBitField := false;
+  bfUnitOffsetBytes: u64 = 0;
+  bfUnitSizeBytes: u64 = 0;
+  bfBitsUsed: u32 = 0;
+  outFields := Vec<FieldLayout>.new(a);
+  const fields := rec.fields.asSlice();
+  i: usize = 0;
+  while (i < fields.len) {
+    const f := &fields[i];
+    if (f.isFlexibleArray) {
+      hasFam = true;
+      inBitField = false;
+      const arrNode := arena.node(arena.lvalueConvert(f.ty));
+      const elemLayout := match try typeLayout(a, arena, arrNode.inner, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const reqAlign := maxU32(f.explicitAlign, typeRequiredAlign(arena, arrNode.inner));
+      const effAlign := maxU32(applyPack(elemLayout.alignment, pack), reqAlign);
+      sizeBytes = alignUpU64(sizeBytes, (u64)effAlign);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = sizeBytes,
+        .bitOffset = sizeBytes * 8ULL,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = true,
+        .storageUnitBytes = 0,
+      });
+      structAlign = maxU32(structAlign, effAlign);
+    } else if (f.isBitField) {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const unitBytes := tyLayout.size;
+      const effAlign := maxU32(applyPack(tyLayout.alignment, pack), f.explicitAlign);
+      if (f.bitWidth == 0) {
+        // MSVC: `: 0` closes an active bit-field storage unit and aligns to the declared type's
+        // packed alignment; when no bit-field is active it is a no-op.
+        if (inBitField) {
+          inBitField = false;
+          sizeBytes = alignUpU64(sizeBytes, (u64)effAlign);
+          structAlign = maxU32(structAlign, effAlign);
+        }
+        try outFields.push((FieldLayout){
+          .fieldIndex = (u32)i,
+          .byteOffset = sizeBytes,
+          .bitOffset = sizeBytes * 8ULL,
+          .bitOffsetInByte = 0,
+          .bitWidth = 0,
+          .isBitField = true,
+          .isFlexibleArray = false,
+          .storageUnitBytes = (u32)unitBytes,
+        });
+      } else {
+        const canPack := inBitField
+          && bfUnitSizeBytes == unitBytes
+          && (u64)bfBitsUsed + (u64)f.bitWidth <= unitBytes * 8ULL;
+        if (canPack) {
+          const bitOff := bfUnitOffsetBytes * 8ULL + (u64)bfBitsUsed;
+          try outFields.push((FieldLayout){
+            .fieldIndex = (u32)i,
+            .byteOffset = bitOff / 8ULL,
+            .bitOffset = bitOff,
+            .bitOffsetInByte = (u32)(bitOff % 8ULL),
+            .bitWidth = f.bitWidth,
+            .isBitField = true,
+            .isFlexibleArray = false,
+            .storageUnitBytes = (u32)unitBytes,
+          });
+          bfBitsUsed = bfBitsUsed + f.bitWidth;
+        } else {
+          sizeBytes = alignUpU64(sizeBytes, (u64)effAlign);
+          bfUnitOffsetBytes = sizeBytes;
+          bfUnitSizeBytes = unitBytes;
+          bfBitsUsed = f.bitWidth;
+          inBitField = true;
+          sizeBytes = sizeBytes + unitBytes;
+          structAlign = maxU32(structAlign, effAlign);
+          const bitOff := bfUnitOffsetBytes * 8ULL;
+          try outFields.push((FieldLayout){
+            .fieldIndex = (u32)i,
+            .byteOffset = bfUnitOffsetBytes,
+            .bitOffset = bitOff,
+            .bitOffsetInByte = 0,
+            .bitWidth = f.bitWidth,
+            .isBitField = true,
+            .isFlexibleArray = false,
+            .storageUnitBytes = (u32)unitBytes,
+          });
+        }
+      }
+    } else {
+      inBitField = false;
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      // On MSVC, explicit `alignas(N)` / `__attribute__((aligned(N)))` (including transitively
+      // from nested structs/unions/arrays) overrides `#pragma pack(M)`.
+      const reqAlign := maxU32(f.explicitAlign, typeRequiredAlign(arena, f.ty));
+      const effAlign := maxU32(applyPack(tyLayout.alignment, pack), reqAlign);
+      sizeBytes = alignUpU64(sizeBytes, (u64)effAlign);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = sizeBytes,
+        .bitOffset = sizeBytes * 8ULL,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = false,
+        .storageUnitBytes = 0,
+      });
+      sizeBytes = sizeBytes + tyLayout.size;
+      structAlign = maxU32(structAlign, effAlign);
+    }
+    i = i + 1;
+  }
+  if (rec.recordAlign > 0) {
+    structAlign = maxU32(structAlign, rec.recordAlign);
+  }
+  // MSVC C assigns empty (or zero-width-bit-field-only) records a 4-byte placeholder size.
+  const totalSize: u64 = (sizeBytes == 0ULL)
+  ? alignUpU64(4ULL, (u64)structAlign)
+  : alignUpU64(sizeBytes, (u64)structAlign);
+  res: RecordLayout = {
+    .size = totalSize,
+    .alignment = structAlign,
+    .hasFlexibleArray = hasFam,
+    .fields = outFields,
+  };
+  return .Ok(.Some(res));
+}
+
+fn layoutMsvcUnion(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+) -> Result<Option<RecordLayout>, AllocError> {
+  const rec := arena.tagRecord(tagId);
+  const pack := rec.packAlign;
+  maxSizeBytes: u64 = 0;
+  unionAlign: u32 = 1;
+  outFields := Vec<FieldLayout>.new(a);
+  const fields := rec.fields.asSlice();
+  i: usize = 0;
+  while (i < fields.len) {
+    const f := &fields[i];
+    if (f.isBitField) {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      if (f.bitWidth > 0) {
+        // MSVC union bit-fields contribute storage unit size without raising union alignment.
+        maxSizeBytes = maxU64(maxSizeBytes, tyLayout.size);
+      }
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = 0,
+        .bitOffset = 0,
+        .bitOffsetInByte = 0,
+        .bitWidth = f.bitWidth,
+        .isBitField = true,
+        .isFlexibleArray = false,
+        .storageUnitBytes = (u32)tyLayout.size,
+      });
+    } else {
+      const tyLayout := match try typeLayout(a, arena, f.ty, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(.None);
+        },
+      };
+      const reqAlign := maxU32(f.explicitAlign, typeRequiredAlign(arena, f.ty));
+      const effAlign := maxU32(applyPack(tyLayout.alignment, pack), reqAlign);
+      maxSizeBytes = maxU64(maxSizeBytes, tyLayout.size);
+      unionAlign = maxU32(unionAlign, effAlign);
+      try outFields.push((FieldLayout){
+        .fieldIndex = (u32)i,
+        .byteOffset = 0,
+        .bitOffset = 0,
+        .bitOffsetInByte = 0,
+        .bitWidth = 0,
+        .isBitField = false,
+        .isFlexibleArray = false,
+        .storageUnitBytes = 0,
+      });
+    }
+    i = i + 1;
+  }
+  if (rec.recordAlign > 0) {
+    unionAlign = maxU32(unionAlign, rec.recordAlign);
+  }
+  const totalSize: u64 = (maxSizeBytes == 0ULL)
+  ? alignUpU64(4ULL, (u64)unionAlign)
+  : alignUpU64(maxSizeBytes, (u64)unionAlign);
+  res: RecordLayout = {
+    .size = totalSize,
+    .alignment = unionAlign,
+    .hasFlexibleArray = false,
+    .fields = outFields,
+  };
+  return .Ok(.Some(res));
+}
+
+/// Computes the complete [`RecordLayout`] for a completed `struct` or `union` tag on `target`.
+pub fn layoutRecord(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  target: &CTarget,
+) -> Result<Option<RecordLayout>, AllocError> {
+  const rec := arena.tagRecord(tagId);
+  if (!rec.isComplete) {
+    return .Ok(.None);
+  }
+  if (rec.kind == TagKind.Enum) {
+    return .Ok(.None);
+  }
+  const policy := policyFor(target);
+  if (policy.isMsvc) {
+    if (rec.kind == TagKind.Union) {
+      return layoutMsvcUnion(a, arena, tagId, target);
+    }
+    return layoutMsvcStruct(a, arena, tagId, target);
+  }
+  if (rec.kind == TagKind.Union) {
+    return layoutSysVUnion(a, arena, tagId, target, policy);
+  }
+  return layoutSysVStruct(a, arena, tagId, target, policy);
+}
+
+/// Looks up the byte offset (`offsetof`) of named member `memberName` (searching into anonymous
+/// nested `struct`/`union` members recursively per `TY-13`).
+pub fn fieldByteOffset(
+  a: AllocRef,
+  arena: &TypeArena,
+  tagId: TagId,
+  memberName: &[u8],
+  target: &CTarget,
+) -> Result<Option<u64>, AllocError> {
+  const layout := match try layoutRecord(a, arena, tagId, target) {
+    .Some(value) => value,
+    .None => {
+      return .Ok(.None);
+    },
+  };
+  const rec := arena.tagRecord(tagId);
+  const specs := rec.fields.asSlice();
+  const placed := layout.fields.asSlice();
+  i: usize = 0;
+  while (i < specs.len) {
+    const f := &specs[i];
+    if (f.name.len() > 0 && bytesEqual(f.name.asBytes(), memberName)) {
+      if (f.isBitField) {
+        return .Ok(.None);
+      }
+      return .Ok(.Some(placed[i].byteOffset));
+    }
+    if (f.isAnonymousRecord) {
+      const inner := arena.lvalueConvert(f.ty);
+      if (arena.node(inner).kind == TypeKind.Tag) {
+        match try fieldByteOffset(a, arena, arena.node(inner).tag, memberName, target) {
+          .Some(subOff) => {
+            return .Ok(.Some(placed[i].byteOffset + subOff));
+          },
+          .None => {},
+        };
+      }
+    }
+    i = i + 1;
+  }
+  return .Ok(.None);
+}
+
+// ---------------------------------------------------------------------------
+// Bridge to `backend.cabi_classifier.Shape` (M4 readiness)
+// ---------------------------------------------------------------------------
+const MAX_ABI_LEAF_FIELDS: usize = 64;
+
+struct FlattenFlags {
+  hasEmptyMember: bool,
+  limitExceeded: bool,
+};
+
+fn scalarAbiField(
+  arena: &TypeArena,
+  u: TypeId,
+  sc: ScalarKind,
+  tl: TypeLayout,
+  baseOffset: u64,
+  target: &CTarget,
+) -> Field {
+  const off := (usize)baseOffset;
+  return match sc {
+    ScalarKind.Float => (Field){
+      .offset = off, .size = 4, .class = FieldClass.Float, .bits = 32, .lanes = 0, .floating = true
+    },
+    ScalarKind.Float32 => (Field){
+      .offset = off, .size = 4, .class = FieldClass.Float, .bits = 32, .lanes = 0, .floating = true
+    },
+    ScalarKind.ImaginaryFloat => (Field){
+      .offset = off, .size = 4, .class = FieldClass.Float, .bits = 32, .lanes = 0, .floating = true
+    },
+    ScalarKind.ImaginaryFloat32 => (Field){
+      .offset = off, .size = 4, .class = FieldClass.Float, .bits = 32, .lanes = 0, .floating = true
+    },
+    ScalarKind.Double => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.Float64 => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.Float32x => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.ImaginaryDouble => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.ImaginaryFloat64 => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.ImaginaryFloat32x => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+    },
+    ScalarKind.LongDouble => match target.longDoubleFormat() {
+      LongDoubleFormat.Binary64 => (Field){
+        .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+      },
+      LongDoubleFormat.X87Extended80 => (Field){
+        .offset = off, .size = 16, .class = FieldClass.ExtendedFloat, .bits = 80, .lanes = 0, .floating = true
+      },
+      LongDoubleFormat.Binary128 => (Field){
+        .offset = off, .size = 16, .class = FieldClass.Float, .bits = 128, .lanes = 0, .floating = true
+      },
+    },
+    ScalarKind.ImaginaryLongDouble => match target.longDoubleFormat() {
+      LongDoubleFormat.Binary64 => (Field){
+        .offset = off, .size = 8, .class = FieldClass.Float, .bits = 64, .lanes = 0, .floating = true
+      },
+      LongDoubleFormat.X87Extended80 => (Field){
+        .offset = off, .size = 16, .class = FieldClass.ExtendedFloat, .bits = 80, .lanes = 0, .floating = true
+      },
+      LongDoubleFormat.Binary128 => (Field){
+        .offset = off, .size = 16, .class = FieldClass.Float, .bits = 128, .lanes = 0, .floating = true
+      },
+    },
+    ScalarKind.Float16 => (Field){
+      .offset = off, .size = 2, .class = FieldClass.Integer, .bits = 16, .lanes = 0, .floating = false
+    },
+    ScalarKind.ImaginaryFloat16 => (Field){
+      .offset = off, .size = 2, .class = FieldClass.Integer, .bits = 16, .lanes = 0, .floating = false
+    },
+    ScalarKind.Float128 => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.Float64x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.Float128x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.ImaginaryFloat128 => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.ImaginaryFloat64x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.ImaginaryFloat128x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.Decimal32 => (Field){
+      .offset = off, .size = 4, .class = FieldClass.Integer, .bits = 32, .lanes = 0, .floating = false
+    },
+    ScalarKind.Decimal64 => (Field){
+      .offset = off, .size = 8, .class = FieldClass.Integer, .bits = 64, .lanes = 0, .floating = false
+    },
+    ScalarKind.Decimal128 => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.Decimal64x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.Decimal128x => (Field){
+      .offset = off, .size = 16, .class = FieldClass.Integer, .bits = 128, .lanes = 0, .floating = false
+    },
+    ScalarKind.NullPtrT => (Field){
+      .offset = off, .size = (usize)tl.size, .class = FieldClass.Pointer, .bits = (usize)tl.size * 8, .lanes = 0, .floating = false
+    },
+    _ => (Field){
+      .offset = off, .size = (usize)tl.size, .class = FieldClass.Integer, .bits = (usize)arena.integerWidthBits(u, target), .lanes = 0, .floating = false
+    },
+  };
+}
+
+fn flattenIntoAbiFields(
+  a: AllocRef,
+  arena: &TypeArena,
+  ty: TypeId,
+  baseOffset: u64,
+  target: &CTarget,
+  fields: &mut Vec<Field>,
+  flags: &mut FlattenFlags,
+) -> Result<bool, AllocError> {
+  if (flags.limitExceeded) {
+    return .Ok(true);
+  }
+  const u := arena.lvalueConvert(ty);
+  const n := arena.node(u);
+  if (n.kind == TypeKind.Scalar) {
+    if (arena.isComplex(u)) {
+      const elemTy := arena.complexElementType(u);
+      const elemLayout := match try typeLayout(a, arena, elemTy, target) {
+        .Some(value) => value,
+        .None => {
+          return .Ok(true);
+        },
+      };
+      _ := try flattenIntoAbiFields(a, arena, elemTy, baseOffset, target, fields, flags);
+      _ := try flattenIntoAbiFields(a, arena, elemTy, baseOffset + elemLayout.size, target, fields, flags);
+      return .Ok(true);
+    }
+    const tl := match scalarLayout(n.scalar, target) {
+      .Some(value) => value,
+      .None => {
+        return .Ok(true);
+      },
+    };
+    if (fields.len() >= MAX_ABI_LEAF_FIELDS) {
+      flags.limitExceeded = true;
+      return .Ok(true);
+    }
+    const field := scalarAbiField(arena, u, n.scalar, tl, baseOffset, target);
+    try fields.push(field);
+    return .Ok(true);
+  }
+  if (n.kind == TypeKind.BitInt) {
+    if (n.bitIntWidth > 128) {
+      flags.limitExceeded = true;
+      return .Ok(true);
+    }
+    if (fields.len() >= MAX_ABI_LEAF_FIELDS) {
+      flags.limitExceeded = true;
+      return .Ok(true);
+    }
+    const tl := bitIntLayout(n.bitIntWidth, target);
+    try fields.push((Field){
+      .offset = (usize)baseOffset,
+      .size = (usize)tl.size,
+      .class = FieldClass.Integer,
+      .bits = (usize)n.bitIntWidth,
+      .lanes = 0,
+      .floating = false,
+    });
+    return .Ok(true);
+  }
+  if (n.kind == TypeKind.Pointer) {
+    if (fields.len() >= MAX_ABI_LEAF_FIELDS) {
+      flags.limitExceeded = true;
+      return .Ok(true);
+    }
+    const pl := target.pointerLayout();
+    try fields.push((Field){
+      .offset = (usize)baseOffset,
+      .size = (usize)pl.size,
+      .class = FieldClass.Pointer,
+      .bits = (usize)pl.size * 8,
+      .lanes = 0,
+      .floating = false,
+    });
+    return .Ok(true);
+  }
+  if (n.kind == TypeKind.Array && n.arrayKind == ArrayKind.Constant) {
+    const elemLayout := match try typeLayout(a, arena, n.inner, target) {
+      .Some(value) => value,
+      .None => {
+        return .Ok(true);
+      },
+    };
+    if (n.arrayLen > (u64)MAX_ABI_LEAF_FIELDS) {
+      flags.limitExceeded = true;
+      return .Ok(true);
+    }
+    idx: u64 = 0;
+    while (idx < n.arrayLen) {
+      _ := try flattenIntoAbiFields(a, arena, n.inner, baseOffset + idx * elemLayout.size, target, fields, flags);
+      if (flags.limitExceeded) {
+        return .Ok(true);
+      }
+      idx = idx + 1ULL;
+    }
+    return .Ok(true);
+  }
+  if (n.kind == TypeKind.Tag) {
+    const rec := arena.tagRecord(n.tag);
+    if (rec.kind == TagKind.Enum) {
+      return flattenIntoAbiFields(a, arena, rec.enumUnderlying, baseOffset, target, fields, flags);
+    }
+    const rlayout := match try layoutRecord(a, arena, n.tag, target) {
+      .Some(value) => value,
+      .None => {
+        return .Ok(true);
+      },
+    };
+    if (rlayout.size == 0ULL) {
+      flags.hasEmptyMember = true;
+      return .Ok(true);
+    }
+    const specs := rec.fields.asSlice();
+    const placed := rlayout.fields.asSlice();
+    i: usize = 0;
+    while (i < specs.len) {
+      const f := &specs[i];
+      if (f.isFlexibleArray) {
+        i = i + 1;
+        continue;
+      }
+      if (f.isBitField) {
+        if (f.bitWidth > 0) {
+          if (fields.len() >= MAX_ABI_LEAF_FIELDS) {
+            flags.limitExceeded = true;
+            return .Ok(true);
+          }
+          const byteSpan := (((u64)placed[i].bitOffsetInByte + (u64)f.bitWidth) + 7ULL) / 8ULL;
+          try fields.push((Field){
+            .offset = (usize)(baseOffset + placed[i].byteOffset),
+            .size = (usize)byteSpan,
+            .class = FieldClass.Integer,
+            .bits = (usize)f.bitWidth,
+            .lanes = 0,
+            .floating = false,
+          });
+        }
+      } else {
+        _ := try flattenIntoAbiFields(a, arena, f.ty, baseOffset + placed[i].byteOffset, target, fields, flags);
+      }
+      i = i + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+/// Converts a C type in `arena` into a target-neutral [`backend.cabi_classifier.Shape`] for C
+/// calling-convention classification (M4 lowering readiness).
+pub fn toAbiShape(
+  a: AllocRef,
+  arena: &TypeArena,
+  ty: TypeId,
+  target: &CTarget,
+) -> Result<Option<Shape>, AllocError> {
+  const u := arena.lvalueConvert(ty);
+  const n := arena.node(u);
+  if (n.kind == TypeKind.Scalar && n.scalar == ScalarKind.Void) {
+    return .Ok(.Some(Shape.unit(a)));
+  }
+  const tl := match try typeLayout(a, arena, ty, target) {
+    .Some(value) => value,
+    .None => {
+      return .Ok(.None);
+    },
+  };
+  if (n.kind == TypeKind.Scalar) {
+    match n.scalar {
+      ScalarKind.Float => {
+        return .Ok(.Some(Shape.floating(a, 4, 4, 32)));
+      },
+      ScalarKind.Float32 => {
+        return .Ok(.Some(Shape.floating(a, 4, 4, 32)));
+      },
+      ScalarKind.ImaginaryFloat => {
+        return .Ok(.Some(Shape.floating(a, 4, 4, 32)));
+      },
+      ScalarKind.ImaginaryFloat32 => {
+        return .Ok(.Some(Shape.floating(a, 4, 4, 32)));
+      },
+      ScalarKind.Double => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.Float64 => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.Float32x => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.ImaginaryDouble => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.ImaginaryFloat64 => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.ImaginaryFloat32x => {
+        return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+      },
+      ScalarKind.LongDouble => {
+        match target.longDoubleFormat() {
+          LongDoubleFormat.Binary64 => {
+            return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+          },
+          LongDoubleFormat.X87Extended80 => {
+            return .Ok(.Some(Shape.extendedFloat(a, 16, 16)));
+          },
+          LongDoubleFormat.Binary128 => {
+            return .Ok(.Some(Shape.floating(a, 16, 16, 128)));
+          },
+        };
+      },
+      ScalarKind.ImaginaryLongDouble => {
+        match target.longDoubleFormat() {
+          LongDoubleFormat.Binary64 => {
+            return .Ok(.Some(Shape.floating(a, 8, 8, 64)));
+          },
+          LongDoubleFormat.X87Extended80 => {
+            return .Ok(.Some(Shape.extendedFloat(a, 16, 16)));
+          },
+          LongDoubleFormat.Binary128 => {
+            return .Ok(.Some(Shape.floating(a, 16, 16, 128)));
+          },
+        };
+      },
+      ScalarKind.Float16 => {
+        return .Ok(.Some(Shape.integer(a, 2, 2, 16, false)));
+      },
+      ScalarKind.ImaginaryFloat16 => {
+        return .Ok(.Some(Shape.integer(a, 2, 2, 16, false)));
+      },
+      ScalarKind.Float128 => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.Float64x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.Float128x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.ImaginaryFloat128 => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.ImaginaryFloat64x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.ImaginaryFloat128x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.Decimal32 => {
+        return .Ok(.Some(Shape.integer(a, 4, 4, 32, false)));
+      },
+      ScalarKind.Decimal64 => {
+        return .Ok(.Some(Shape.integer(a, 8, 8, 64, false)));
+      },
+      ScalarKind.Decimal128 => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.Decimal64x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.Decimal128x => {
+        return .Ok(.Some(Shape.integer(a, 16, 16, 128, false)));
+      },
+      ScalarKind.NullPtrT => {
+        return .Ok(.Some(Shape.pointer(a, (usize)tl.size)));
+      },
+      ScalarKind.ComplexFloat => {
+        return .Ok(.Some(Shape.complex(a, 8, 4, FieldClass.Float, 32)));
+      },
+      ScalarKind.ComplexFloat32 => {
+        return .Ok(.Some(Shape.complex(a, 8, 4, FieldClass.Float, 32)));
+      },
+      ScalarKind.ComplexDouble => {
+        return .Ok(.Some(Shape.complex(a, 16, 8, FieldClass.Float, 64)));
+      },
+      ScalarKind.ComplexFloat64 => {
+        return .Ok(.Some(Shape.complex(a, 16, 8, FieldClass.Float, 64)));
+      },
+      ScalarKind.ComplexFloat32x => {
+        return .Ok(.Some(Shape.complex(a, 16, 8, FieldClass.Float, 64)));
+      },
+      ScalarKind.ComplexLongDouble => {
+        match target.longDoubleFormat() {
+          LongDoubleFormat.Binary64 => {
+            return .Ok(.Some(Shape.complex(a, 16, 8, FieldClass.Float, 64)));
+          },
+          LongDoubleFormat.X87Extended80 => {
+            return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.ExtendedFloat, 80)));
+          },
+          LongDoubleFormat.Binary128 => {
+            return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Float, 128)));
+          },
+        };
+      },
+      ScalarKind.ComplexFloat16 => {
+        return .Ok(.Some(Shape.complex(a, 4, 2, FieldClass.Integer, 16)));
+      },
+      ScalarKind.ComplexFloat128 => {
+        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)));
+      },
+      ScalarKind.ComplexFloat64x => {
+        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)));
+      },
+      ScalarKind.ComplexFloat128x => {
+        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)));
+      },
+      _ => {
+        return .Ok(.Some(Shape.integer(
+          a,
+          (usize)tl.size,
+          (usize)tl.alignment,
+          (usize)arena.integerWidthBits(u, target),
+          arena.isSignedInteger(u, target)
+          )));
+      },
+    };
+  }
+  if (n.kind == TypeKind.BitInt) {
+    if (n.bitIntWidth > 128) {
+      return .Ok(.Some(Shape.composite(
+        a,
+        (usize)tl.size,
+        (usize)tl.alignment,
+        Vec<Field>.new(a),
+        false,
+        true
+        )));
+    }
+    return .Ok(.Some(Shape.integer(
+      a,
+      (usize)tl.size,
+      (usize)tl.alignment,
+      (usize)n.bitIntWidth,
+      n.bitIntSigned
+      )));
+  }
+  if (n.kind == TypeKind.Pointer) {
+    return .Ok(.Some(Shape.pointer(a, (usize)tl.size)));
+  }
+  if (n.kind == TypeKind.Tag && arena.tagRecord(n.tag).kind == TagKind.Enum) {
+    const under := arena.tagRecord(n.tag).enumUnderlying;
+    return toAbiShape(a, arena, under, target);
+  }
+  fields := Vec<Field>.new(a);
+  flags: FlattenFlags = {
+    .hasEmptyMember = false,
+    .limitExceeded = false,
+  };
+  _ := try flattenIntoAbiFields(a, arena, u, 0, target, &mut fields, &mut flags);
+  return .Ok(.Some(Shape.composite(
+    a,
+    (usize)tl.size,
+    (usize)tl.alignment,
+    fields,
+    flags.hasEmptyMember,
+    flags.limitExceeded
+    )));
+}
+
+test "c.layout struct, bit-field, pragma pack, and alignas across SysV, Win64, AAPCS64, Wasm32" {
+  const a := testAlloc();
+  arena := expectOk(TypeArena.make(a));
+  const sysv := expectSome(CTarget.resolve("x86_64-unknown-linux-gnu"));
+  const win64 := expectSome(CTarget.resolve("x86_64-pc-windows-msvc"));
+  const aapcs := expectSome(CTarget.resolve("aarch64-unknown-linux-gnu"));
+  const wasm32 := expectSome(CTarget.resolve("wasm32-unknown-unknown"));
+
+  // `_BitInt(128)` align is 8 on x86-64/Wasm32 vs 16 on AArch64; `_Atomic(struct 12B)` promotes to 16B on native vs 12B on Wasm32
+  expectEqual(bitIntLayout(128, &sysv).alignment, 8U);
+  expectEqual(bitIntLayout(128, &aapcs).alignment, 16U);
+  expectEqual(atomicLayout((TypeLayout){ .size = 12, .alignment = 4 }, &sysv).size, 16ULL);
+  expectEqual(atomicLayout((TypeLayout){ .size = 12, .alignment = 4 }, &wasm32).size, 12ULL);
+
+  // Mixed-type bit-fields: `struct BF { unsigned char a : 3; unsigned int b : 5; };`
+  // SysV/AAPCS/Wasm pack into 1 storage unit (size 4, align 4, b at bit 3);
+  // MSVC separates storage units by size (a at byte 0, b at byte 4, size 8, align 4).
+  const u8Ty := arena.scalar(ScalarKind.UnsignedChar);
+  const u32Ty := arena.unsignedIntType();
+  bfId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 1,
+    .declSpellingDigest = ContentHash.of("BF"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "BF")),
+    .scopeId = 0,
+  };
+  const bfTag := expectOk(arena.declareTag(TagKind.Struct, bfId));
+  bfFields := Vec<FieldSpec>.new(a);
+  fA: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "a")),
+    .ty = u8Ty,
+    .isBitField = true,
+    .bitWidth = 3,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  fB: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "b")),
+    .ty = u32Ty,
+    .isBitField = true,
+    .bitWidth = 5,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(bfFields.push(fA));
+  _ := expectOk(bfFields.push(fB));
+  _ := arena.completeRecord(bfTag, bfFields, 0, 0);
+
+  const lSysv := expectSome(expectOk(layoutRecord(a, &arena, bfTag, &sysv)));
+  expectEqual(lSysv.size, 4ULL);
+  expectEqual(lSysv.alignment, 4U);
+  expectEqual(lSysv.fields.asSlice()[1].bitOffset, 3ULL);
+
+  const lWin := expectSome(expectOk(layoutRecord(a, &arena, bfTag, &win64)));
+  expectEqual(lWin.size, 8ULL);
+  expectEqual(lWin.alignment, 4U);
+  expectEqual(lWin.fields.asSlice()[1].byteOffset, 4ULL);
+
+  // `#pragma pack(1)` with `alignas(8)` member: SysV caps alignment to 1, MSVC honors alignas(8)
+  pkId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 2,
+    .declSpellingDigest = ContentHash.of("PK"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "PK")),
+    .scopeId = 0,
+  };
+  const pkTag := expectOk(arena.declareTag(TagKind.Struct, pkId));
+  pkFields := Vec<FieldSpec>.new(a);
+  fC: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "c")),
+    .ty = u8Ty,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  fD: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "d")),
+    .ty = u32Ty,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 8,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(pkFields.push(fC));
+  _ := expectOk(pkFields.push(fD));
+  _ := arena.completeRecord(pkTag, pkFields, 1, 0);
+
+  const pkSysv := expectSome(expectOk(layoutRecord(a, &arena, pkTag, &sysv)));
+  expectEqual(pkSysv.size, 5ULL);
+  expectEqual(pkSysv.alignment, 1U);
+  expectEqual(expectSome(expectOk(fieldByteOffset(a, &arena, pkTag, "d", &sysv))), 1ULL);
+
+  const pkWin := expectSome(expectOk(layoutRecord(a, &arena, pkTag, &win64)));
+  expectEqual(pkWin.size, 16ULL);
+  expectEqual(pkWin.alignment, 8U);
+  expectEqual(expectSome(expectOk(fieldByteOffset(a, &arena, pkTag, "d", &win64))), 8ULL);
+
+  // Empty struct: 0B on SysV vs 4B placeholder on MSVC
+  empId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 3,
+    .declSpellingDigest = ContentHash.of("EMP"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "EMP")),
+    .scopeId = 0,
+  };
+  const empTag := expectOk(arena.declareTag(TagKind.Struct, empId));
+  _ := arena.completeRecord(empTag, Vec<FieldSpec>.new(a), 0, 0);
+  const empSysv := expectSome(expectOk(layoutRecord(a, &arena, empTag, &sysv)));
+  const empWin := expectSome(expectOk(layoutRecord(a, &arena, empTag, &win64)));
+  expectEqual(empSysv.size, 0ULL);
+  expectEqual(empWin.size, 4ULL);
+
+  // `toAbiShape` + `cabi_classifier.classify` end-to-end on `struct { double x; double y; }`
+  pairId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 4,
+    .declSpellingDigest = ContentHash.of("Pair"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "Pair")),
+    .scopeId = 0,
+  };
+  const pairTag := expectOk(arena.declareTag(TagKind.Struct, pairId));
+  pairFields := Vec<FieldSpec>.new(a);
+  fx: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "x")),
+    .ty = arena.doubleType(),
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  fy: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "y")),
+    .ty = arena.doubleType(),
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(pairFields.push(fx));
+  _ := expectOk(pairFields.push(fy));
+  _ := arena.completeRecord(pairTag, pairFields, 0, 0);
+  const pairTy := expectOk(arena.tagType(pairTag));
+
+  const shape := expectSome(expectOk(toAbiShape(a, &arena, pairTy, &sysv)));
+  const sysvTarget := sysv.target();
+  const cls := expectSome(expectOk(classify(a, &shape, &sysvTarget, false)));
+  expectEqual(cls.passing, Passing.Coerce);
+  expectEqual(cls.pieces.len(), (usize)2);
+  expectNone(expectOk(typeLayout(a, &arena, arena.voidType(), &sysv)));
+}
+
+test "c.layout unions, zero-width bit-field, flexible array, and anonymous member offsetof" {
+  const a := testAlloc();
+  arena := expectOk(TypeArena.make(a));
+  const sysv := expectSome(CTarget.resolve("x86_64-unknown-linux-gnu"));
+  const win64 := expectSome(CTarget.resolve("x86_64-pc-windows-msvc"));
+  const aapcs := expectSome(CTarget.resolve("aarch64-unknown-linux-gnu"));
+  const u8Ty := arena.scalar(ScalarKind.UnsignedChar);
+  const u32Ty := arena.unsignedIntType();
+
+  // Union with 1-bit `unsigned int` bit-field:
+  // SysV: size 4 (align 4 from named bitfield), MSVC: size 4, align 1 (MSVC union bitfield doesn't raise align).
+  uId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 10,
+    .declSpellingDigest = ContentHash.of("UBF"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "UBF")),
+    .scopeId = 0,
+  };
+  const uTag := expectOk(arena.declareTag(TagKind.Union, uId));
+  uFields := Vec<FieldSpec>.new(a);
+  uf0: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "b")),
+    .ty = u32Ty,
+    .isBitField = true,
+    .bitWidth = 1,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(uFields.push(uf0));
+  _ := arena.completeRecord(uTag, uFields, 0, 0);
+  const uSysv := expectSome(expectOk(layoutRecord(a, &arena, uTag, &sysv)));
+  expectEqual(uSysv.size, 4ULL);
+  expectEqual(uSysv.alignment, 4U);
+  const uWin := expectSome(expectOk(layoutRecord(a, &arena, uTag, &win64)));
+  expectEqual(uWin.size, 4ULL);
+  expectEqual(uWin.alignment, 1U);
+
+  // Zero-width bit-field (`unsigned char a; unsigned int : 0;`):
+  // SysV: align 1, size 4; AAPCS64 Linux: align 4, size 4.
+  zwId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 11,
+    .declSpellingDigest = ContentHash.of("ZW"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "ZW")),
+    .scopeId = 0,
+  };
+  const zwTag := expectOk(arena.declareTag(TagKind.Struct, zwId));
+  zwFields := Vec<FieldSpec>.new(a);
+  z0: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "a")),
+    .ty = u8Ty,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  z1: FieldSpec = {
+    .name = ByteBuf.new(a),
+    .ty = u32Ty,
+    .isBitField = true,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(zwFields.push(z0));
+  _ := expectOk(zwFields.push(z1));
+  _ := arena.completeRecord(zwTag, zwFields, 0, 0);
+  const zwSysv := expectSome(expectOk(layoutRecord(a, &arena, zwTag, &sysv)));
+  const zwAapcs := expectSome(expectOk(layoutRecord(a, &arena, zwTag, &aapcs)));
+  expectEqual(zwSysv.alignment, 1U);
+  expectEqual(zwAapcs.alignment, 4U);
+
+  // Nested anonymous struct + flexible array member (`struct Outer { unsigned char h; struct { unsigned int v; }; unsigned int fam[]; }`)
+  anonId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 12,
+    .declSpellingDigest = ContentHash.of("AnonInner"),
+    .sameDigestOrdinal = 0,
+    .tagName = ByteBuf.new(a),
+    .scopeId = 0,
+  };
+  const anonTag := expectOk(arena.declareTag(TagKind.Struct, anonId));
+  anonFields := Vec<FieldSpec>.new(a);
+  af: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "v")),
+    .ty = u32Ty,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(anonFields.push(af));
+  _ := arena.completeRecord(anonTag, anonFields, 0, 0);
+  const anonTy := expectOk(arena.tagType(anonTag));
+  const famTy := expectOk(arena.arrayOf(u32Ty, ArrayKind.Incomplete, 0));
+
+  outId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 13,
+    .declSpellingDigest = ContentHash.of("Outer"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "Outer")),
+    .scopeId = 0,
+  };
+  const outTag := expectOk(arena.declareTag(TagKind.Struct, outId));
+  outFields := Vec<FieldSpec>.new(a);
+  of0: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "h")),
+    .ty = u8Ty,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  of1: FieldSpec = {
+    .name = ByteBuf.new(a),
+    .ty = anonTy,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = true,
+    .isFlexibleArray = false,
+  };
+  of2: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "fam")),
+    .ty = famTy,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = true,
+  };
+  _ := expectOk(outFields.push(of0));
+  _ := expectOk(outFields.push(of1));
+  _ := expectOk(outFields.push(of2));
+  _ := arena.completeRecord(outTag, outFields, 0, 0);
+
+  const outLayout := expectSome(expectOk(layoutRecord(a, &arena, outTag, &sysv)));
+  expectTrue(outLayout.hasFlexibleArray);
+  expectEqual(outLayout.size, 8ULL);
+  expectEqual(expectSome(expectOk(fieldByteOffset(a, &arena, outTag, "v", &sysv))), 4ULL);
+  expectEqual(expectSome(expectOk(fieldByteOffset(a, &arena, outTag, "fam", &sysv))), 8ULL);
+}

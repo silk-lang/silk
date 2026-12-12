@@ -1,0 +1,2763 @@
+//! Incremental in-place Linux x86-64 ELF64 linker (`driver.elf_incremental`).
+//!
+//! # When to use
+//! Call [`linkOrPatch`] (or [`linkOrPatchPlain`]) in dev builds of Linux x86-64 PIE executables
+//! (`--backend direct -O0`). On the initial build, `driver.elf_link` emits an incremental-ready
+//! ELF64 executable with fixed-slot 8-byte call thunks (`.silk.thunks`), 2x over-allocated
+//! `.text`/`.rodata` headroom, and a compact `<output>.elfstate` sidecar. On subsequent rebuilds:
+//! - If 0 chunks and 0 native inputs changed, linking is skipped in under a millisecond with zero
+//!   fragment decoding.
+//! - If only dirty per-unit framed chunks changed (modified or newly added functions, data
+//!   objects, TLS objects, or `libc.so.6` imports within headroom), only the dirty chunks are
+//!   decoded and only the changed bytes, 5-byte `jmp rel32` thunk slots, and any moved
+//!   `.eh_frame` FDE / `silk_frames` entries are patched directly in place via POSIX `pwrite`
+//!   (with an automatic `ETXTBSY`-safe atomic copy/rename fallback if the executable is running).
+//! - If native inputs, incompatible objects, or segment headroom change, [`linkOrPatch`]
+//!   transparently falls back to a clean full [`elf_link.linkWithOptions`] build with fresh 2x
+//!   headroom.
+import backend.fragment_icf as fragment_icf
+import backend.fragment_icf { AddressSignificance }
+import backend.x86_encode as enc
+import backend.x86_encode { Alu }
+import backend.x86_object as x86_object
+import backend.x86_object {
+  Function,
+  Object,
+  Pointer as ObjectPointer,
+  RelocationKind,
+  RodataJumpEntry,
+}
+import backend.x86_unwind { UnwindInfo }
+import driver.elf_debug { DebugLineMap }
+import driver.elf_input as elf_input
+pub import driver.elf_input { ElfLinkError, LinkError }
+import driver.elf_input { DynamicExport, SharedLib }
+import driver.elf_link as elf_link
+import driver.elf_link {
+  IncDataRela,
+  IncEhEntry,
+  IncFreeBlock,
+  IncFuncRecord,
+  IncGlobalRecord,
+  IncObjRecord,
+  IncrementalState,
+  LinkOptions,
+}
+import driver.host_rename as host_rename
+import driver.host_rename { FilePatch, PatchOutcome }
+import driver.wasm_names { FunctionNames }
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian as endian
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.proc { Command }
+import std.testing {
+  expectEqual,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const USIZE_MAX: usize = ~(usize)0;
+
+/// How [`linkOrPatch`] satisfied a Linux x86-64 direct link request.
+pub enum LinkMode : u8 {
+  /// Output binary and sidecar were already completely up to date (zero bytes written).
+  Skipped,
+  /// Only modified/added functions or objects were patched in place via `pwrite` (or atomic swap on `ETXTBSY`).
+  Patched,
+  /// Performed a full `elf_link` build and wrote fresh incremental layout state.
+  Full,
+};
+
+/// Summary returned by [`linkOrPatch`] and [`linkOrPatchPlain`].
+pub struct IncrementalResult {
+  /// Which link path ran (`Skipped`, `Patched`, or `Full`).
+  pub mode: LinkMode,
+  /// Number of functions patched in place (non-zero when `mode == LinkMode.Patched`).
+  pub patchedCount: usize,
+};
+
+// Internal helper for sorting `.eh_frame_hdr` entries when a function moves.
+struct HdrPair {
+  funcVaddr: u64,
+  fdeVaddr: u64,
+};
+
+// Queued newly allocated, moved, or in-place edited `.data` / pointer-bearing object awaiting pointer relocation.
+struct PendingPtrObj {
+  objInIdx: usize,
+  vaddr: u64,
+  fileOff: u64,
+  padSize: u64,
+  inPlace: bool,
+};
+
+// Outcome of pure in-memory incremental patch planning before disk I/O.
+enum PatchPlan {
+  Fallback,
+  SkippedNoWrite,
+  SkippedUpdateState(ByteBuf),
+  Apply {
+    patches: Vec<FilePatch>,
+    patchedCount: usize,
+    encodedState: ByteBuf,
+  },
+};
+
+// ---- Byte Utilities ----
+fn subslice<'a>(src: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+  if (len == 0 || start >= src.len) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const avail := src.len - start;
+  const n := (len < avail) ? len : avail;
+  sl: &'a [u8] = { .ptr = &src[start], .len = n };
+  return sl;
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn startsWithBytes(haystack: &[u8], prefix: &[u8]) -> bool {
+  if (haystack.len < prefix.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < prefix.len) {
+    if (haystack[i] != prefix[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// Returns the byte index of `.constant.` inside `name` if `name` is a function-private constant
+// (`<fn>.constant.<N>`), or `.None` otherwise.
+fn findPrivateConstantPrefix(name: &[u8]) -> Option<usize> {
+  const needle: str = ".constant.";
+  if (name.len <= needle.len) {
+    return .None;
+  }
+  const limit := name.len - needle.len;
+  i: usize = 1;
+  while (i <= limit) {
+    k: usize = 0;
+    while (k < needle.len && name[i + k] == needle[k]) {
+      k = k + 1;
+    }
+    if (k == needle.len) {
+      return .Some(i);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+fn alignUp(v: u64, align: u64) -> u64 {
+  if (align <= 1ULL) {
+    return v;
+  }
+  const rem := v % align;
+  if (rem == 0ULL) {
+    return v;
+  }
+  return v + (align - rem);
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  return (a > b) ? a : b;
+}
+
+fn chunkHashMix(high: u64, low: u64) -> u64 {
+  return high ^ (low << 13) ^ (low >> 7);
+}
+
+fn putU32Le(out: &mut ByteBuf, at: usize, v: u64) {
+  endian.writeU32Le(out.asMutBytes(), at, (u32)(v & 0xFFFFFFFFULL));
+}
+
+fn putU64Le(out: &mut ByteBuf, at: usize, v: u64) {
+  endian.writeU64Le(out.asMutBytes(), at, v);
+}
+
+fn readU32Le(data: &[u8], at: usize) -> u64 {
+  return (u64)endian.readU32Le(data, at);
+}
+
+fn readU64Le(data: &[u8], at: usize) -> u64 {
+  return endian.readU64Le(data, at);
+}
+
+fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
+  buf := try ByteBuf.withCapacity(a, len);
+  i: usize = 0;
+  while (i < len) {
+    try buf.push(0);
+    i = i + 1;
+  }
+  return .Ok(buf);
+}
+
+// Scans raw concatenated `x86_object` chunks (`\0x86` magic `0x36387800`) without decoding and
+// appends each chunk's 128-bit `ContentHash`. Returns `false` if framing is malformed.
+fn collectChunkHashes(
+  fragments: &[u8],
+  outHigh: &mut Vec<u64>,
+  outLow: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  at: usize = 0;
+  while (at + 8 <= fragments.len) {
+    if (readU32Le(fragments, at) != 0x36387800ULL) {
+      return .Ok(false);
+    }
+    const length := (usize)readU32Le(fragments, at + 4);
+    if (length < 8 || at + length > fragments.len) {
+      return .Ok(false);
+    }
+    const ch := ContentHash.of(subslice(fragments, at, length));
+    try outHigh.push(ch.high);
+    try outLow.push(ch.low);
+    at = at + length;
+  }
+  return .Ok(at == fragments.len);
+}
+
+fn writeLenBytes(out: &mut ByteBuf, data: &[u8]) -> Result<bool, AllocError> {
+  try endian.appendU32Le(out, (u32)data.len);
+  return out.pushBytes(data);
+}
+
+fn readLenBytes(a: AllocRef, data: &[u8], pos: &mut usize) -> Result<Option<ByteBuf>, AllocError> {
+  if (*pos + 4 > data.len) {
+    return .Ok(.None);
+  }
+  const len := (usize)readU32Le(data, *pos);
+  *pos = *pos + 4;
+  if (*pos + len > data.len) {
+    return .Ok(.None);
+  }
+  out := try ByteBuf.fromSlice(a, subslice(data, *pos, len));
+  *pos = *pos + len;
+  return .Ok(.Some(out));
+}
+
+fn readU64Field(data: &[u8], pos: &mut usize) -> Option<u64> {
+  if (*pos + 8 > data.len) {
+    return .None;
+  }
+  const v := readU64Le(data, *pos);
+  *pos = *pos + 8;
+  return .Some(v);
+}
+
+// ---- Sidecar `<output>.elfstate` Path & Serialization ----
+/// Returns the sidecar incremental linker state path `<output>.elfstate`.
+pub fn statePathFor(a: AllocRef, output: str) -> Result<ByteBuf, AllocError> {
+  p := try ByteBuf.fromStr(a, output);
+  try p.pushStr(".elfstate");
+  return .Ok(p);
+}
+
+/// Serializes an [`IncrementalState`] to its compact binary `<output>.elfstate` format.
+pub fn encodeState(a: AllocRef, st: &IncrementalState) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  try out.pushStr("SILKELF3");
+  try endian.appendU32Le(&mut out, 3); // format version 3 (data, TLS, and dynamic import headroom)
+  try endian.appendU64Le(&mut out, st.inputsHashHigh);
+  try endian.appendU64Le(&mut out, st.inputsHashLow);
+  try endian.appendU64Le(&mut out, st.binarySize);
+  try endian.appendU64Le(&mut out, st.thunksVaddr);
+  try endian.appendU64Le(&mut out, st.thunksFileOff);
+  try endian.appendU64Le(&mut out, st.thunksCount);
+  try endian.appendU64Le(&mut out, st.thunksCap);
+  try endian.appendU64Le(&mut out, st.textCursorVaddr);
+  try endian.appendU64Le(&mut out, st.textCursorFileOff);
+  try endian.appendU64Le(&mut out, st.textLimitVaddr);
+  try endian.appendU64Le(&mut out, st.rodataCursorVaddr);
+  try endian.appendU64Le(&mut out, st.rodataCursorFileOff);
+  try endian.appendU64Le(&mut out, st.rodataLimitVaddr);
+  try endian.appendU64Le(&mut out, st.dataCursorVaddr);
+  try endian.appendU64Le(&mut out, st.dataCursorFileOff);
+  try endian.appendU64Le(&mut out, st.dataLimitVaddr);
+  try endian.appendU64Le(&mut out, st.relaCursorFileOff);
+  try endian.appendU64Le(&mut out, st.relaLimitFileOff);
+  try endian.appendU64Le(&mut out, st.ehFrameHdrVaddr);
+  try endian.appendU64Le(&mut out, st.ehFrameHdrFileOff);
+  try endian.appendU64Le(&mut out, st.ehFrameHdrCount);
+  try endian.appendU64Le(&mut out, st.tlsBlockSize);
+  try endian.appendU64Le(&mut out, st.tdataCursorVaddr);
+  try endian.appendU64Le(&mut out, st.tdataCursorFileOff);
+  try endian.appendU64Le(&mut out, st.tdataLimitVaddr);
+  try endian.appendU64Le(&mut out, st.dynsymFileOff);
+  try endian.appendU64Le(&mut out, st.dynsymCursorIdx);
+  try endian.appendU64Le(&mut out, st.dynsymLimitIdx);
+  try endian.appendU64Le(&mut out, st.dynstrFileOff);
+  try endian.appendU64Le(&mut out, st.dynstrCursorOff);
+  try endian.appendU64Le(&mut out, st.dynstrLimitOff);
+  try endian.appendU64Le(&mut out, st.versymFileOff);
+  try endian.appendU64Le(&mut out, st.gotCursorVaddr);
+  try endian.appendU64Le(&mut out, st.gotCursorFileOff);
+  try endian.appendU64Le(&mut out, st.gotLimitVaddr);
+  try endian.appendU64Le(&mut out, st.pltCursorVaddr);
+  try endian.appendU64Le(&mut out, st.pltCursorFileOff);
+  try endian.appendU64Le(&mut out, st.pltLimitVaddr);
+
+  const funcs := st.funcs.asSlice();
+  try endian.appendU64Le(&mut out, (u64)funcs.len);
+  i: usize = 0;
+  while (i < funcs.len) {
+    const f := &funcs[i];
+    try writeLenBytes(&mut out, f.symbol.asBytes());
+    try writeLenBytes(&mut out, f.exported.asBytes());
+    try endian.appendU64Le(&mut out, f.digestHigh);
+    try endian.appendU64Le(&mut out, f.digestLow);
+    try endian.appendU64Le(&mut out, f.bodyVaddr);
+    try endian.appendU64Le(&mut out, f.bodyFileOff);
+    try endian.appendU64Le(&mut out, f.bodySize);
+    try endian.appendU64Le(&mut out, f.bodyCap);
+    try endian.appendU64Le(&mut out, (u64)f.thunkSlot);
+    try endian.appendU64Le(&mut out, f.rodataVaddr);
+    try endian.appendU64Le(&mut out, f.rodataFileOff);
+    try endian.appendU64Le(&mut out, f.rodataSize);
+    try endian.appendU64Le(&mut out, f.rodataCap);
+    try endian.appendU64Le(&mut out, f.fdeFileOff);
+    try endian.appendU64Le(&mut out, f.fdeVaddr);
+    try endian.appendU64Le(&mut out, f.silkFrameFileOff);
+    try endian.appendU64Le(&mut out, f.silkFrameRelaAddendFileOff);
+    i = i + 1;
+  }
+
+  const objs := st.objs.asSlice();
+  try endian.appendU64Le(&mut out, (u64)objs.len);
+  i = 0;
+  while (i < objs.len) {
+    const o := &objs[i];
+    try writeLenBytes(&mut out, o.symbol.asBytes());
+    try endian.appendU64Le(&mut out, o.digestHigh);
+    try endian.appendU64Le(&mut out, o.digestLow);
+    try endian.appendU64Le(&mut out, o.vaddr);
+    try endian.appendU64Le(&mut out, o.fileOff);
+    try endian.appendU64Le(&mut out, o.size);
+    flags: u8 = 0;
+    if (o.isTls) { flags = flags | 1; }
+    if (o.isFramed) { flags = flags | 2; }
+    if (o.isSeen) { flags = flags | 4; }
+    try out.push(flags);
+    i = i + 1;
+  }
+
+  const globs := st.globals.asSlice();
+  try endian.appendU64Le(&mut out, (u64)globs.len);
+  i = 0;
+  while (i < globs.len) {
+    const g := &globs[i];
+    try writeLenBytes(&mut out, g.name.asBytes());
+    try endian.appendU64Le(&mut out, g.vaddr);
+    try endian.appendU64Le(&mut out, g.gotSlotVaddr);
+    try endian.appendU64Le(&mut out, g.pltSlotVaddr);
+    try endian.appendU64Le(&mut out, g.gotTpOffSlotVaddr);
+    flags: u8 = 0;
+    if (g.isDynamic) { flags = flags | 1; }
+    if (g.isTls) { flags = flags | 2; }
+    try out.push(flags);
+    i = i + 1;
+  }
+
+  const eh := st.nativeEhEntries.asSlice();
+  try endian.appendU64Le(&mut out, (u64)eh.len);
+  i = 0;
+  while (i < eh.len) {
+    try endian.appendU64Le(&mut out, eh[i].funcVaddr);
+    try endian.appendU64Le(&mut out, eh[i].fdeVaddr);
+    i = i + 1;
+  }
+
+  const tf := st.textFreeList.asSlice();
+  try endian.appendU64Le(&mut out, (u64)tf.len);
+  i = 0;
+  while (i < tf.len) {
+    try endian.appendU64Le(&mut out, tf[i].vaddr);
+    try endian.appendU64Le(&mut out, tf[i].fileOff);
+    try endian.appendU64Le(&mut out, tf[i].cap);
+    i = i + 1;
+  }
+
+  const rf := st.rodataFreeList.asSlice();
+  try endian.appendU64Le(&mut out, (u64)rf.len);
+  i = 0;
+  while (i < rf.len) {
+    try endian.appendU64Le(&mut out, rf[i].vaddr);
+    try endian.appendU64Le(&mut out, rf[i].fileOff);
+    try endian.appendU64Le(&mut out, rf[i].cap);
+    i = i + 1;
+  }
+
+  const chHigh := st.chunkHashHigh.asSlice();
+  const chLow := st.chunkHashLow.asSlice();
+  const chCount := (chHigh.len < chLow.len) ? chHigh.len : chLow.len;
+  try endian.appendU64Le(&mut out, (u64)chCount);
+  i = 0;
+  while (i < chCount) {
+    try endian.appendU64Le(&mut out, chHigh[i]);
+    try endian.appendU64Le(&mut out, chLow[i]);
+    i = i + 1;
+  }
+
+  const drs := st.dataRelas.asSlice();
+  try endian.appendU64Le(&mut out, (u64)drs.len);
+  i = 0;
+  while (i < drs.len) {
+    try endian.appendU64Le(&mut out, drs[i].ownerObjVaddr);
+    try endian.appendU64Le(&mut out, drs[i].slotVaddr);
+    try endian.appendU64Le(&mut out, drs[i].relaFileOff);
+    i = i + 1;
+  }
+
+  return .Ok(out);
+}
+
+/// Deserializes an [`IncrementalState`] from `<output>.elfstate` bytes; returns `.None` on version
+/// mismatch or truncation so the caller safely falls back to a full link.
+pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>, AllocError> {
+  if (data.len < 12) {
+    return .Ok(.None);
+  }
+  if (!sameBytes(subslice(data, 0, 8), "SILKELF3")) {
+    return .Ok(.None);
+  }
+  if (readU32Le(data, 8) != 3ULL) {
+    return .Ok(.None);
+  }
+  pos: usize = 12;
+
+  if (pos + 38 * 8 > data.len) {
+    return .Ok(.None);
+  }
+  const inputsHashHigh := readU64Le(data, pos);
+  pos = pos + 8;
+  const inputsHashLow := readU64Le(data, pos);
+  pos = pos + 8;
+  const binarySize := readU64Le(data, pos);
+  pos = pos + 8;
+  const thunksVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const thunksFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const thunksCount := readU64Le(data, pos);
+  pos = pos + 8;
+  const thunksCap := readU64Le(data, pos);
+  pos = pos + 8;
+  const textCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const textCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const textLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const rodataCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const rodataCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const rodataLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const dataCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const dataCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const dataLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const relaCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const relaLimitFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const ehFrameHdrVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const ehFrameHdrFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const ehFrameHdrCount := readU64Le(data, pos);
+  pos = pos + 8;
+  const tlsBlockSize := readU64Le(data, pos);
+  pos = pos + 8;
+  const tdataCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const tdataCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const tdataLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynsymFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynsymCursorIdx := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynsymLimitIdx := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynstrFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynstrCursorOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const dynstrLimitOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const versymFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const gotCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const gotCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const gotLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const pltCursorVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+  const pltCursorFileOff := readU64Le(data, pos);
+  pos = pos + 8;
+  const pltLimitVaddr := readU64Le(data, pos);
+  pos = pos + 8;
+
+  const fnCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  funcs := try Vec<IncFuncRecord>.withCapacity(a, fnCount);
+  i: usize = 0;
+  while (i < fnCount) {
+    sym := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None); },
+    };
+    exp := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None); },
+    };
+    if (pos + 15 * 8 > data.len) {
+      return .Ok(.None);
+    }
+    const dh := readU64Le(data, pos);
+    pos = pos + 8;
+    const dl := readU64Le(data, pos);
+    pos = pos + 8;
+    const bv := readU64Le(data, pos);
+    pos = pos + 8;
+    const bf := readU64Le(data, pos);
+    pos = pos + 8;
+    const bs := readU64Le(data, pos);
+    pos = pos + 8;
+    const bc := readU64Le(data, pos);
+    pos = pos + 8;
+    const ts := (usize)readU64Le(data, pos);
+    pos = pos + 8;
+    const rv := readU64Le(data, pos);
+    pos = pos + 8;
+    const rf := readU64Le(data, pos);
+    pos = pos + 8;
+    const rs := readU64Le(data, pos);
+    pos = pos + 8;
+    const rc := readU64Le(data, pos);
+    pos = pos + 8;
+    const fdf := readU64Le(data, pos);
+    pos = pos + 8;
+    const fdv := readU64Le(data, pos);
+    pos = pos + 8;
+    const sff := readU64Le(data, pos);
+    pos = pos + 8;
+    const sfr := readU64Le(data, pos);
+    pos = pos + 8;
+    try funcs.push((IncFuncRecord){
+      .symbol = sym,
+      .exported = exp,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .bodyVaddr = bv,
+      .bodyFileOff = bf,
+      .bodySize = bs,
+      .bodyCap = bc,
+      .thunkSlot = ts,
+      .rodataVaddr = rv,
+      .rodataFileOff = rf,
+      .rodataSize = rs,
+      .rodataCap = rc,
+      .fdeFileOff = fdf,
+      .fdeVaddr = fdv,
+      .silkFrameFileOff = sff,
+      .silkFrameRelaAddendFileOff = sfr,
+    });
+    i = i + 1;
+  }
+
+  const objCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  objs := try Vec<IncObjRecord>.withCapacity(a, objCount);
+  i = 0;
+  while (i < objCount) {
+    sym := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None); },
+    };
+    if (pos + 5 * 8 + 1 > data.len) {
+      return .Ok(.None);
+    }
+    const dh := readU64Le(data, pos);
+    pos = pos + 8;
+    const dl := readU64Le(data, pos);
+    pos = pos + 8;
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const fo := readU64Le(data, pos);
+    pos = pos + 8;
+    const sz := readU64Le(data, pos);
+    pos = pos + 8;
+    const fl := data[pos];
+    pos = pos + 1;
+    try objs.push((IncObjRecord){
+      .symbol = sym,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .vaddr = v,
+      .fileOff = fo,
+      .size = sz,
+      .isTls = (fl & 1) != 0,
+      .isFramed = (fl & 2) != 0,
+      .isSeen = (fl & 4) != 0,
+    });
+    i = i + 1;
+  }
+
+  const globCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  globals := try Vec<IncGlobalRecord>.withCapacity(a, globCount);
+  i = 0;
+  while (i < globCount) {
+    name := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(.None); },
+    };
+    if (pos + 4 * 8 + 1 > data.len) {
+      return .Ok(.None);
+    }
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const gv := readU64Le(data, pos);
+    pos = pos + 8;
+    const pv := readU64Le(data, pos);
+    pos = pos + 8;
+    const tv := readU64Le(data, pos);
+    pos = pos + 8;
+    const fl := data[pos];
+    pos = pos + 1;
+    try globals.push((IncGlobalRecord){
+      .name = name,
+      .vaddr = v,
+      .gotSlotVaddr = gv,
+      .pltSlotVaddr = pv,
+      .gotTpOffSlotVaddr = tv,
+      .isDynamic = (fl & 1) != 0,
+      .isTls = (fl & 2) != 0,
+    });
+    i = i + 1;
+  }
+
+  const ehCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  if (pos + ehCount * 16 > data.len) {
+    return .Ok(.None);
+  }
+  nativeEh := try Vec<IncEhEntry>.withCapacity(a, ehCount);
+  i = 0;
+  while (i < ehCount) {
+    const fv := readU64Le(data, pos);
+    pos = pos + 8;
+    const ev := readU64Le(data, pos);
+    pos = pos + 8;
+    try nativeEh.push((IncEhEntry){ .funcVaddr = fv, .fdeVaddr = ev });
+    i = i + 1;
+  }
+
+  const tfCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  if (pos + tfCount * 24 > data.len) {
+    return .Ok(.None);
+  }
+  textFree := try Vec<IncFreeBlock>.withCapacity(a, tfCount);
+  i = 0;
+  while (i < tfCount) {
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const fo := readU64Le(data, pos);
+    pos = pos + 8;
+    const cp := readU64Le(data, pos);
+    pos = pos + 8;
+    try textFree.push((IncFreeBlock){ .vaddr = v, .fileOff = fo, .cap = cp });
+    i = i + 1;
+  }
+
+  const rfCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  if (pos + rfCount * 24 > data.len) {
+    return .Ok(.None);
+  }
+  roFree := try Vec<IncFreeBlock>.withCapacity(a, rfCount);
+  i = 0;
+  while (i < rfCount) {
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const fo := readU64Le(data, pos);
+    pos = pos + 8;
+    const cp := readU64Le(data, pos);
+    pos = pos + 8;
+    try roFree.push((IncFreeBlock){ .vaddr = v, .fileOff = fo, .cap = cp });
+    i = i + 1;
+  }
+
+  const chCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  if (pos + chCount * 16 > data.len) {
+    return .Ok(.None);
+  }
+  chHigh := try Vec<u64>.withCapacity(a, chCount);
+  chLow := try Vec<u64>.withCapacity(a, chCount);
+  i = 0;
+  while (i < chCount) {
+    const hi := readU64Le(data, pos);
+    pos = pos + 8;
+    const lo := readU64Le(data, pos);
+    pos = pos + 8;
+    try chHigh.push(hi);
+    try chLow.push(lo);
+    i = i + 1;
+  }
+
+  const drCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(.None); },
+  };
+  if (pos + drCount * 24 > data.len) {
+    return .Ok(.None);
+  }
+  dataRelas := try Vec<IncDataRela>.withCapacity(a, drCount);
+  i = 0;
+  while (i < drCount) {
+    const ov := readU64Le(data, pos);
+    pos = pos + 8;
+    const sv := readU64Le(data, pos);
+    pos = pos + 8;
+    const rf := readU64Le(data, pos);
+    pos = pos + 8;
+    try dataRelas.push((IncDataRela){ .ownerObjVaddr = ov, .slotVaddr = sv, .relaFileOff = rf });
+    i = i + 1;
+  }
+
+  st: IncrementalState = {
+    .inputsHashHigh = inputsHashHigh,
+    .inputsHashLow = inputsHashLow,
+    .binarySize = binarySize,
+    .thunksVaddr = thunksVaddr,
+    .thunksFileOff = thunksFileOff,
+    .thunksCount = thunksCount,
+    .thunksCap = thunksCap,
+    .textCursorVaddr = textCursorVaddr,
+    .textCursorFileOff = textCursorFileOff,
+    .textLimitVaddr = textLimitVaddr,
+    .rodataCursorVaddr = rodataCursorVaddr,
+    .rodataCursorFileOff = rodataCursorFileOff,
+    .rodataLimitVaddr = rodataLimitVaddr,
+    .dataCursorVaddr = dataCursorVaddr,
+    .dataCursorFileOff = dataCursorFileOff,
+    .dataLimitVaddr = dataLimitVaddr,
+    .relaCursorFileOff = relaCursorFileOff,
+    .relaLimitFileOff = relaLimitFileOff,
+    .ehFrameHdrVaddr = ehFrameHdrVaddr,
+    .ehFrameHdrFileOff = ehFrameHdrFileOff,
+    .ehFrameHdrCount = ehFrameHdrCount,
+    .tlsBlockSize = tlsBlockSize,
+    .tdataCursorVaddr = tdataCursorVaddr,
+    .tdataCursorFileOff = tdataCursorFileOff,
+    .tdataLimitVaddr = tdataLimitVaddr,
+    .dynsymFileOff = dynsymFileOff,
+    .dynsymCursorIdx = dynsymCursorIdx,
+    .dynsymLimitIdx = dynsymLimitIdx,
+    .dynstrFileOff = dynstrFileOff,
+    .dynstrCursorOff = dynstrCursorOff,
+    .dynstrLimitOff = dynstrLimitOff,
+    .versymFileOff = versymFileOff,
+    .gotCursorVaddr = gotCursorVaddr,
+    .gotCursorFileOff = gotCursorFileOff,
+    .gotLimitVaddr = gotLimitVaddr,
+    .pltCursorVaddr = pltCursorVaddr,
+    .pltCursorFileOff = pltCursorFileOff,
+    .pltLimitVaddr = pltLimitVaddr,
+    .funcs = funcs,
+    .objs = objs,
+    .globals = globals,
+    .nativeEhEntries = nativeEh,
+    .textFreeList = textFree,
+    .rodataFreeList = roFree,
+    .chunkHashHigh = chHigh,
+    .chunkHashLow = chLow,
+    .dataRelas = dataRelas,
+  };
+  return .Ok(.Some(st));
+}
+
+// ---- Native Input Fingerprinting ----
+fn fingerprintInputs(
+  a: AllocRef,
+  options: &LinkOptions,
+  hasDebugLine: bool,
+) -> Result<ContentHash, ElfLinkError> {
+  st := ContentHash.stream();
+  flags: u64 = 0ULL;
+  if (options.shared) { flags = flags | 1ULL; }
+  if (options.includeStart) { flags = flags | 2ULL; }
+  if (options.incremental) { flags = flags | 4ULL; }
+  if (hasDebugLine) { flags = flags | 8ULL; }
+  ContentHash.appendWord(&mut st, flags, 1);
+  ContentHash.append(&mut st, options.soname.asBytes());
+  ContentHash.appendWord(&mut st, 0ULL, 1);
+
+  const rpaths := options.rpaths.asSlice();
+  ContentHash.appendWord(&mut st, (u64)rpaths.len, 8);
+  i: usize = 0;
+  while (i < rpaths.len) {
+    ContentHash.append(&mut st, rpaths[i].asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    i = i + 1;
+  }
+
+  const search := options.searchPaths.asSlice();
+  ContentHash.appendWord(&mut st, (u64)search.len, 8);
+  i = 0;
+  while (i < search.len) {
+    ContentHash.append(&mut st, search[i].asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    i = i + 1;
+  }
+
+  const libs := options.libraries.asSlice();
+  ContentHash.appendWord(&mut st, (u64)libs.len, 8);
+  i = 0;
+  while (i < libs.len) {
+    ContentHash.append(&mut st, libs[i].asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    i = i + 1;
+  }
+
+  // Hash native `.o` and `.a` contents when present (0 file reads for pure-Vel projects!).
+  const objs := options.objects.asSlice();
+  ContentHash.appendWord(&mut st, (u64)objs.len, 8);
+  i = 0;
+  while (i < objs.len) {
+    ContentHash.append(&mut st, objs[i].asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    raw := match fs.readFile(a, objs[i].asStr()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+    ContentHash.appendWord(&mut st, (u64)raw.len(), 8);
+    ContentHash.append(&mut st, raw.asBytes());
+    i = i + 1;
+  }
+
+  const archs := options.archives.asSlice();
+  ContentHash.appendWord(&mut st, (u64)archs.len, 8);
+  i = 0;
+  while (i < archs.len) {
+    ContentHash.append(&mut st, archs[i].asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    raw := match fs.readFile(a, archs[i].asStr()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+    ContentHash.appendWord(&mut st, (u64)raw.len(), 8);
+    ContentHash.append(&mut st, raw.asBytes());
+    i = i + 1;
+  }
+
+  return .Ok(ContentHash.finish(st));
+}
+
+// ---- Headroom & Free-List Allocator ----
+fn removeFreeBlockAt(freeList: &mut Vec<IncFreeBlock>, idx: usize) {
+  sl := freeList.asMutSlice();
+  k := idx;
+  while (k + 1 < sl.len) {
+    sl[k] = sl[k + 1];
+    k = k + 1;
+  }
+  _ := freeList.pop();
+}
+
+fn allocFromPool(
+  freeList: &mut Vec<IncFreeBlock>,
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+) -> Option<IncFreeBlock> {
+  const aligned := alignUp((needSize == 0ULL) ? 32ULL : needSize, 32ULL);
+  // First-fit scan over free list.
+  const count := freeList.len();
+  i: usize = 0;
+  while (i < count) {
+    const blk := freeList.asSlice()[i];
+    if (blk.cap >= aligned && (blk.vaddr & 31ULL) == 0ULL) {
+      removeFreeBlockAt(freeList, i);
+      return .Some(blk);
+    }
+    i = i + 1;
+  }
+  // Bump from segment headroom.
+  const startV := alignUp(*cursorVaddr, 32ULL);
+  const delta := startV - *cursorVaddr;
+  const startF := *cursorFileOff + delta;
+  if (startV + aligned > limitVaddr) {
+    return .None;
+  }
+  *cursorVaddr = startV + aligned;
+  *cursorFileOff = startF + aligned;
+  return .Some((IncFreeBlock){ .vaddr = startV, .fileOff = startF, .cap = aligned });
+}
+
+fn allocFromDataBump(
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+  alignment: u64,
+) -> Option<IncFreeBlock> {
+  const align := maxU64(32ULL, alignment);
+  const aligned := alignUp((needSize == 0ULL) ? 32ULL : needSize, 32ULL);
+  const startV := alignUp(*cursorVaddr, align);
+  const delta := startV - *cursorVaddr;
+  const startF := *cursorFileOff + delta;
+  if (startV + aligned > limitVaddr) {
+    return .None;
+  }
+  *cursorVaddr = startV + aligned;
+  *cursorFileOff = startF + aligned;
+  return .Some((IncFreeBlock){ .vaddr = startV, .fileOff = startF, .cap = aligned });
+}
+
+// ---- Core In-Place Patch Engine ----
+fn applyPatchesFallbackAtomic(
+  a: AllocRef,
+  output: str,
+  patches: &[FilePatch],
+) -> Result<bool, ElfLinkError> {
+  img := match fs.readFile(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Fs(e)); },
+  };
+  buf := img.asMutBytes();
+  pi: usize = 0;
+  while (pi < patches.len) {
+    const off := (usize)patches[pi].offset;
+    const src := patches[pi].bytes.asBytes();
+    k: usize = 0;
+    while (k < src.len) {
+      buf[off + k] = src[k];
+      k = k + 1;
+    }
+    pi = pi + 1;
+  }
+  pendingPath := match ByteBuf.fromStr(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match pendingPath.pushStr(".elf-partial") {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match fs.writeFile(a, pendingPath.asStr(), img.asBytes()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Fs(e)); },
+  };
+  _ := match host_rename.makeExecutable(a, pendingPath.asStr()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  replaced := match host_rename.replaceFile(a, pendingPath.asStr(), output) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  if (!replaced) {
+    match fs.writeFile(a, output, img.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+    _ := match host_rename.makeExecutable(a, output) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  return .Ok(true);
+}
+
+// Checks whether `name` is exported by `libc.so.6` (which is always already in `DT_NEEDED` for
+// PIE executables) so a brand-new libc import can be patched in place into spare `.dynsym` /
+// `.dynstr` / `.got` / `.plt` / `.rela.dyn` slots without rewriting `DT_NEEDED`.
+fn lookupLibcExport(libs: &[SharedLib], name: &[u8]) -> Option<bool> {
+  li: usize = 0;
+  while (li < libs.len) {
+    if (sameBytes(libs[li].soname.asBytes(), "libc.so.6")) {
+      const exports := libs[li].exports.asSlice();
+      const h := InternIndex.hashBytes(0ULL, name);
+      slot := libs[li].exportIndex.first(h);
+      while (slot != NO_ENTRY) {
+        if (sameBytes(exports[slot].name.asBytes(), name)) {
+          return .Some(exports[slot].isObject);
+        }
+        slot = libs[li].exportIndex.after(slot);
+      }
+    }
+    li = li + 1;
+  }
+  return .None;
+}
+
+// Allocates an 8-byte slot in `.got` headroom, returning `(slotVaddr, slotFileOff)`.
+fn allocGotSlot(state: &mut IncrementalState) -> Option<IncFreeBlock> {
+  if (state.gotCursorVaddr + 8ULL > state.gotLimitVaddr) {
+    return .None;
+  }
+  const v := state.gotCursorVaddr;
+  const f := state.gotCursorFileOff;
+  state.gotCursorVaddr = v + 8ULL;
+  state.gotCursorFileOff = f + 8ULL;
+  return .Some((IncFreeBlock){ .vaddr = v, .fileOff = f, .cap = 8ULL });
+}
+
+// Allocates an 8-byte stub in `.plt` headroom and emits `FF 25 <rel32 to gotSlotVaddr> 66 90`.
+fn allocPltStub(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  gotSlotVaddr: u64,
+  patches: &mut Vec<FilePatch>,
+) -> Result<Option<u64>, AllocError> {
+  if (state.pltCursorVaddr + 8ULL > state.pltLimitVaddr) {
+    return .Ok(.None);
+  }
+  const stubVaddr := state.pltCursorVaddr;
+  const stubFileOff := state.pltCursorFileOff;
+  state.pltCursorVaddr = stubVaddr + 8ULL;
+  state.pltCursorFileOff = stubFileOff + 8ULL;
+  const rel := (i64)gotSlotVaddr - (i64)(stubVaddr + 6ULL);
+  stub := ByteBuf.new(a);
+  try stub.push(0xFF);
+  try stub.push(0x25);
+  try endian.appendU32Le(&mut stub, (u32)((u64)rel & 0xFFFFFFFFULL));
+  try stub.push(0x66);
+  try stub.push(0x90);
+  try patches.push((FilePatch){ .offset = stubFileOff, .bytes = stub });
+  return .Ok(.Some(stubVaddr));
+}
+
+// Emits a brand-new dynamic import into spare `.dynstr`, `.dynsym`, `.gnu.version`, `.got`,
+// `.rela.dyn` (`R_X86_64_GLOB_DAT`), and (for functions) `.plt` headroom in place.
+fn patchNewDynamicImport(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  globIdx: &mut InternIndex,
+  name: &[u8],
+  isObject: bool,
+  patches: &mut Vec<FilePatch>,
+) -> Result<Option<usize>, AllocError> {
+  const nameBytesNeeded := (u64)name.len + 1ULL;
+  if (
+    state.dynsymCursorIdx >= state.dynsymLimitIdx
+    || state.dynstrCursorOff + nameBytesNeeded > state.dynstrLimitOff
+    || state.relaCursorFileOff + 24ULL > state.relaLimitFileOff
+  ) {
+    return .Ok(.None);
+  }
+  const gotBlk := match allocGotSlot(state) {
+    .Some(v) => v,
+    .None => { return .Ok(.None); },
+  };
+  const dynsymIdx := state.dynsymCursorIdx;
+  state.dynsymCursorIdx = dynsymIdx + 1ULL;
+  const nameOff := state.dynstrCursorOff;
+  state.dynstrCursorOff = nameOff + nameBytesNeeded;
+
+  // 1. Append `name\0` into `.dynstr` headroom.
+  strPatch := try ByteBuf.fromSlice(a, name);
+  try strPatch.push(0);
+  try patches.push((FilePatch){
+    .offset = state.dynstrFileOff + nameOff,
+    .bytes = strPatch,
+  });
+
+  // 2. Patch 24-byte `Elf64_Sym` into `.dynsym` spare slot (STB_GLOBAL = 1, STT_FUNC=2 / STT_OBJECT=1).
+  const symType: u8 = isObject ? 1 : 2;
+  const stInfo: u8 = (u8)((1 << 4) | symType);
+  symPatch := ByteBuf.new(a);
+  try endian.appendU32Le(&mut symPatch, (u32)(nameOff & 0xFFFFFFFFULL));
+  try symPatch.push(stInfo);
+  try symPatch.push(0);
+  try endian.appendU16Le(&mut symPatch, 0);
+  try endian.appendU64Le(&mut symPatch, 0ULL);
+  try endian.appendU64Le(&mut symPatch, 0ULL);
+  try patches.push((FilePatch){
+    .offset = state.dynsymFileOff + dynsymIdx * 24ULL,
+    .bytes = symPatch,
+  });
+
+  // 3. Patch `.gnu.version` entry to `VER_NDX_GLOBAL` (1).
+  verPatch := ByteBuf.new(a);
+  try endian.appendU16Le(&mut verPatch, 1);
+  try patches.push((FilePatch){
+    .offset = state.versymFileOff + dynsymIdx * 2ULL,
+    .bytes = verPatch,
+  });
+
+  // 4. Patch `.rela.dyn` spare slot with `R_X86_64_GLOB_DAT` (6) targeting `gotBlk.vaddr`.
+  relaPatch := ByteBuf.new(a);
+  try endian.appendU64Le(&mut relaPatch, gotBlk.vaddr);
+  try endian.appendU64Le(&mut relaPatch, (dynsymIdx << 32) | elf_input.rGlobDat());
+  try endian.appendU64Le(&mut relaPatch, 0ULL);
+  try patches.push((FilePatch){
+    .offset = state.relaCursorFileOff,
+    .bytes = relaPatch,
+  });
+  state.relaCursorFileOff = state.relaCursorFileOff + 24ULL;
+
+  // 5. Allocate `.plt` stub for function imports.
+  pltAddr: u64 = 0ULL;
+  if (!isObject) {
+    pltAddr = match try allocPltStub(a, state, gotBlk.vaddr, patches) {
+      .Some(v) => v,
+      .None => { return .Ok(.None); },
+    };
+  }
+
+  const newIdx := state.globals.len();
+  try state.globals.push((IncGlobalRecord){
+    .name = try ByteBuf.fromSlice(a, name),
+    .vaddr = 0ULL,
+    .gotSlotVaddr = gotBlk.vaddr,
+    .pltSlotVaddr = pltAddr,
+    .gotTpOffSlotVaddr = 0ULL,
+    .isDynamic = true,
+    .isTls = false,
+  });
+  _ := try globIdx.record(InternIndex.hashBytes(0ULL, name));
+  return .Ok(.Some(newIdx));
+}
+
+// Pure in-memory incremental patch planner: zero-decode chunk hashing, dirty-chunk decoding,
+// headroom allocation, relocation/thunk/FDE/eh_frame_hdr patching, and updated state encoding.
+fn prepareInPlacePatches(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  fragments: &[u8],
+) -> Result<PatchPlan, AllocError> {
+  // 2. O(dirty) chunk filter: scan raw `x86_object` chunk boundaries without decoding and skip
+  //    any chunk whose 128-bit `ContentHash` matches the previous link.
+  const oldChHigh := state.chunkHashHigh.asSlice();
+  const oldChLow := state.chunkHashLow.asSlice();
+  const oldChLen := (oldChHigh.len < oldChLow.len) ? oldChHigh.len : oldChLow.len;
+  oldChunkIdx := InternIndex.new(a);
+  ci0: usize = 0;
+  while (ci0 < oldChLen) {
+    _ := try oldChunkIdx.record(chunkHashMix(oldChHigh[ci0], oldChLow[ci0]));
+    ci0 = ci0 + 1;
+  }
+
+  newChunkHigh := try Vec<u64>.withCapacity(a, oldChLen);
+  newChunkLow := try Vec<u64>.withCapacity(a, oldChLen);
+  dirtyBytes := ByteBuf.new(a);
+  at: usize = 0;
+  while (at + 8 <= fragments.len) {
+    if (readU32Le(fragments, at) != 0x36387800ULL) {
+      return .Ok(PatchPlan.Fallback);
+    }
+    const length := (usize)readU32Le(fragments, at + 4);
+    if (length < 8 || at + length > fragments.len) {
+      return .Ok(PatchPlan.Fallback);
+    }
+    const chunk := subslice(fragments, at, length);
+    const ch := ContentHash.of(chunk);
+    try newChunkHigh.push(ch.high);
+    try newChunkLow.push(ch.low);
+    matchedChunk := false;
+    cSlot := oldChunkIdx.first(chunkHashMix(ch.high, ch.low));
+    while (cSlot != NO_ENTRY) {
+      if (oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low) {
+        matchedChunk = true;
+        break;
+      }
+      cSlot = oldChunkIdx.after(cSlot);
+    }
+    if (!matchedChunk) {
+      try dirtyBytes.pushBytes(chunk);
+    }
+    at = at + length;
+  }
+  if (at != fragments.len) {
+    return .Ok(PatchPlan.Fallback);
+  }
+  if (dirtyBytes.len() == 0) {
+    return .Ok(PatchPlan.SkippedNoWrite);
+  }
+
+  // 3. Decode ONLY the dirty `x86_object` chunks!
+  decoded := try x86_object.decode(a, dirtyBytes.asBytes());
+  if (decoded.refused.len() > 0) {
+    return .Ok(PatchPlan.Fallback);
+  }
+  noAddrSig := AddressSignificance.none(a);
+  _ := try fragment_icf.foldX86Fragment(a, &mut decoded, &noAddrSig);
+
+  // 4. Build O(1) indices over `state.funcs`, `state.objs`, and `state.globals`.
+  fnIdx := InternIndex.new(a);
+  i: usize = 0;
+  const existingFuncLen := state.funcs.len();
+  while (i < existingFuncLen) {
+    const fSlice := state.funcs.asSlice();
+    _ := try fnIdx.record(InternIndex.hashBytes(0ULL, fSlice[i].symbol.asBytes()));
+    i = i + 1;
+  }
+
+  objIdx := InternIndex.new(a);
+  const existingObjLen := state.objs.len();
+  i = 0;
+  while (i < existingObjLen) {
+    const oSlice := state.objs.asSlice();
+    _ := try objIdx.record(InternIndex.hashBytes(0ULL, oSlice[i].symbol.asBytes()));
+    i = i + 1;
+  }
+
+  globIdx := InternIndex.new(a);
+  const existingGlobLen := state.globals.len();
+  i = 0;
+  while (i < existingGlobLen) {
+    const gSlice := state.globals.asSlice();
+    _ := try globIdx.record(InternIndex.hashBytes(0ULL, gSlice[i].name.asBytes()));
+    i = i + 1;
+  }
+
+  // 5. Diff dirty functions first and pre-assign thunk slots for any brand-new functions
+  //    so both mutually recursive new functions and newly allocated pointer-bearing objects can
+  //    resolve their thunk addresses immediately.
+  const inFuncs := decoded.functions.asSlice();
+  seenFnNames := Vec<ByteBuf>.new(a);
+  seenFnIdx := InternIndex.new(a);
+  changedInIdx := Vec<usize>.new(a);
+  changedStateIdx := Vec<usize>.new(a);
+  changedHashHigh := Vec<u64>.new(a);
+  changedHashLow := Vec<u64>.new(a);
+
+  i = 0;
+  while (i < inFuncs.len) {
+    const f := &inFuncs[i];
+    const fName := f.symbol.asBytes();
+    const h := InternIndex.hashBytes(0ULL, fName);
+    dup := false;
+    s := seenFnIdx.first(h);
+    const seenS := seenFnNames.asSlice();
+    while (s != NO_ENTRY) {
+      if (sameBytes(seenS[s].asBytes(), fName)) {
+        dup = true;
+        break;
+      }
+      s = seenFnIdx.after(s);
+    }
+    if (!dup) {
+      try seenFnNames.push(try ByteBuf.fromSlice(a, fName));
+      _ := try seenFnIdx.record(h);
+      const fh := elf_input.hashFunction(f);
+      const fSlice := state.funcs.asSlice();
+      found := fnIdx.first(h);
+      while (found != NO_ENTRY && !sameBytes(fSlice[found].symbol.asBytes(), fName)) {
+        found = fnIdx.after(found);
+      }
+      if (found != NO_ENTRY) {
+        if (fSlice[found].digestHigh != fh.high || fSlice[found].digestLow != fh.low) {
+          try changedInIdx.push(i);
+          try changedStateIdx.push(found);
+          try changedHashHigh.push(fh.high);
+          try changedHashLow.push(fh.low);
+        }
+      } else {
+        // Brand-new function: pre-assign its thunk slot & register in `state.globals`.
+        if (state.thunksCount >= state.thunksCap) {
+          return .Ok(PatchPlan.Fallback);
+        }
+        const slot := (usize)state.thunksCount;
+        state.thunksCount = state.thunksCount + 1ULL;
+        const thunkVaddr := state.thunksVaddr + (u64)slot * 8ULL;
+        const newStateIdx := state.funcs.len();
+        const expName := f.exported.asBytes();
+        expCopy := ByteBuf.new(a);
+        if (expName.len > 0 && !sameBytes(expName, fName)) {
+          expCopy = try ByteBuf.fromSlice(a, expName);
+        }
+        try state.funcs.push((IncFuncRecord){
+          .symbol = try ByteBuf.fromSlice(a, fName),
+          .exported = expCopy,
+          .digestHigh = fh.high,
+          .digestLow = fh.low,
+          .bodyVaddr = 0ULL,
+          .bodyFileOff = 0ULL,
+          .bodySize = 0ULL,
+          .bodyCap = 0ULL,
+          .thunkSlot = slot,
+          .rodataVaddr = 0ULL,
+          .rodataFileOff = 0ULL,
+          .rodataSize = 0ULL,
+          .rodataCap = 0ULL,
+          .fdeFileOff = 0ULL,
+          .fdeVaddr = 0ULL,
+          .silkFrameFileOff = 0ULL,
+          .silkFrameRelaAddendFileOff = 0ULL,
+        });
+        _ := try fnIdx.record(h);
+        try state.globals.push((IncGlobalRecord){
+          .name = try ByteBuf.fromSlice(a, fName),
+          .vaddr = thunkVaddr,
+          .gotSlotVaddr = 0ULL,
+          .pltSlotVaddr = 0ULL,
+          .gotTpOffSlotVaddr = 0ULL,
+          .isDynamic = false,
+          .isTls = false,
+        });
+        _ := try globIdx.record(h);
+        if (expName.len > 0 && !sameBytes(expName, fName)) {
+          try state.globals.push((IncGlobalRecord){
+            .name = try ByteBuf.fromSlice(a, expName),
+            .vaddr = thunkVaddr,
+            .gotSlotVaddr = 0ULL,
+            .pltSlotVaddr = 0ULL,
+            .gotTpOffSlotVaddr = 0ULL,
+            .isDynamic = false,
+            .isTls = false,
+          });
+          _ := try globIdx.record(InternIndex.hashBytes(0ULL, expName));
+        }
+        try changedInIdx.push(i);
+        try changedStateIdx.push(newStateIdx);
+        try changedHashHigh.push(fh.high);
+        try changedHashLow.push(fh.low);
+      }
+    }
+    i = i + 1;
+  }
+
+  // 6. Diff dirty data objects:
+  //    - Pointer-free readonly `.rodata` objects use `.rodata` headroom.
+  //    - Mutable or pointer-bearing non-TLS, non-framed objects use bump-only `.data` headroom
+  //      + spare `R_X86_64_NONE` slots in `.rela.dyn` (patched to `R_X86_64_RELATIVE`).
+  //    - Existing `silk_seen` records are updated in-place.
+  patches := Vec<FilePatch>.new(a);
+  changedObjs: usize = 0;
+  const inObjs := decoded.objects.asSlice();
+  seenObjNames := Vec<ByteBuf>.new(a);
+  seenObjIdx := InternIndex.new(a);
+  pendingPtrObjs := Vec<PendingPtrObj>.new(a);
+  movedConstPrefixes := Vec<ByteBuf>.new(a);
+
+  i = 0;
+  while (i < inObjs.len) {
+    const o := &inObjs[i];
+    const oName := o.symbol.asBytes();
+    const h := InternIndex.hashBytes(0ULL, oName);
+    dup := false;
+    s := seenObjIdx.first(h);
+    const seenS := seenObjNames.asSlice();
+    while (s != NO_ENTRY) {
+      if (sameBytes(seenS[s].asBytes(), oName)) {
+        dup = true;
+        break;
+      }
+      s = seenObjIdx.after(s);
+    }
+    if (!dup) {
+      try seenObjNames.push(try ByteBuf.fromSlice(a, oName));
+      _ := try seenObjIdx.record(h);
+      const oh := elf_input.hashObject(o);
+      const ptrCount := o.pointers.len();
+      const imgSlice := o.image.asBytes();
+      const imgSz := (u64)imgSlice.len;
+      found := objIdx.first(h);
+      while (found != NO_ENTRY) {
+        const oSlice := state.objs.asSlice();
+        if (sameBytes(oSlice[found].symbol.asBytes(), oName)) {
+          break;
+        }
+        found = objIdx.after(found);
+      }
+      if (found == NO_ENTRY) {
+        // Brand-new object.
+        if (o.framed || o.seen) {
+          return .Ok(PatchPlan.Fallback);
+        }
+        if (o.local) {
+          // Brand-new TLS object: allocate inside `.tdata` headroom + spare `GOTTPOFF` slot.
+          if (ptrCount != 0) {
+            return .Ok(PatchPlan.Fallback);
+          }
+          const blk := match allocFromDataBump(
+            &mut state.tdataCursorVaddr,
+            &mut state.tdataCursorFileOff,
+            state.tdataLimitVaddr,
+            imgSz,
+            o.alignment
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback); },
+          };
+          const tpGot := match allocGotSlot(state) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback); },
+          };
+          if (imgSlice.len > 0) {
+            try patches.push((FilePatch){
+              .offset = blk.fileOff,
+              .bytes = try ByteBuf.fromSlice(a, imgSlice),
+            });
+          }
+          const tpOff := (i64)blk.vaddr - (i64)state.tlsBlockSize;
+          tpPatch := ByteBuf.new(a);
+          try endian.appendU64Le(&mut tpPatch, (u64)tpOff);
+          try patches.push((FilePatch){
+            .offset = tpGot.fileOff,
+            .bytes = tpPatch,
+          });
+          try state.objs.push((IncObjRecord){
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = true,
+            .isFramed = false,
+            .isSeen = false,
+          });
+          _ := try objIdx.record(h);
+          try state.globals.push((IncGlobalRecord){
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0ULL,
+            .pltSlotVaddr = 0ULL,
+            .gotTpOffSlotVaddr = tpGot.vaddr,
+            .isDynamic = false,
+            .isTls = true,
+          });
+          _ := try globIdx.record(h);
+          changedObjs = changedObjs + 1;
+        } else if (o.readonly && ptrCount == 0) {
+          const blk := match allocFromPool(
+            &mut state.rodataFreeList,
+            &mut state.rodataCursorVaddr,
+            &mut state.rodataCursorFileOff,
+            state.rodataLimitVaddr,
+            imgSz
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback); },
+          };
+          if (imgSlice.len > 0) {
+            try patches.push((FilePatch){
+              .offset = blk.fileOff,
+              .bytes = try ByteBuf.fromSlice(a, imgSlice),
+            });
+          }
+          try state.objs.push((IncObjRecord){
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = false,
+            .isFramed = false,
+            .isSeen = false,
+          });
+          _ := try objIdx.record(h);
+          try state.globals.push((IncGlobalRecord){
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0ULL,
+            .pltSlotVaddr = 0ULL,
+            .gotTpOffSlotVaddr = 0ULL,
+            .isDynamic = false,
+            .isTls = false,
+          });
+          _ := try globIdx.record(h);
+          changedObjs = changedObjs + 1;
+        } else {
+          // Allocate in bump-only `.data` headroom so any `R_X86_64_RELATIVE` entries stay valid.
+          const blk := match allocFromDataBump(
+            &mut state.dataCursorVaddr,
+            &mut state.dataCursorFileOff,
+            state.dataLimitVaddr,
+            imgSz,
+            o.alignment
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback); },
+          };
+          try state.objs.push((IncObjRecord){
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = false,
+            .isFramed = false,
+            .isSeen = false,
+          });
+          _ := try objIdx.record(h);
+          try state.globals.push((IncGlobalRecord){
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0ULL,
+            .pltSlotVaddr = 0ULL,
+            .gotTpOffSlotVaddr = 0ULL,
+            .isDynamic = false,
+            .isTls = false,
+          });
+          _ := try globIdx.record(h);
+          try pendingPtrObjs.push((PendingPtrObj){
+            .objInIdx = i,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .padSize = imgSz,
+            .inPlace = false,
+          });
+          changedObjs = changedObjs + 1;
+        }
+      } else {
+        const oldIsTls := state.objs.asSlice()[found].isTls;
+        const oldIsFramed := state.objs.asSlice()[found].isFramed;
+        const oldIsSeen := state.objs.asSlice()[found].isSeen;
+        const oldDh := state.objs.asSlice()[found].digestHigh;
+        const oldDl := state.objs.asSlice()[found].digestLow;
+        const oldVaddr := state.objs.asSlice()[found].vaddr;
+        const oldSz := state.objs.asSlice()[found].size;
+        const oldOff := state.objs.asSlice()[found].fileOff;
+        if (oldDh != oh.high || oldDl != oh.low) {
+          if (o.framed || oldIsFramed) {
+            return .Ok(PatchPlan.Fallback);
+          }
+          if (o.local || oldIsTls) {
+            // Existing TLS object edited in place (preserving TLS offset & `GOTTPOFF` slot).
+            if (!o.local || !oldIsTls || ptrCount != 0 || imgSz > oldSz || oldOff == 0ULL) {
+              return .Ok(PatchPlan.Fallback);
+            }
+            padded := try ByteBuf.fromSlice(a, imgSlice);
+            const padTarget := (usize)oldSz;
+            while (padded.len() < padTarget) {
+              try padded.push(0);
+            }
+            if (padded.len() > 0) {
+              try patches.push((FilePatch){
+                .offset = oldOff,
+                .bytes = padded,
+              });
+            }
+            oMut := state.objs.asMutSlice();
+            oMut[found].digestHigh = oh.high;
+            oMut[found].digestLow = oh.low;
+            changedObjs = changedObjs + 1;
+          } else if (o.seen || oldIsSeen) {
+            if (!o.seen || !oldIsSeen || ptrCount != 0 || imgSz > oldSz) {
+              return .Ok(PatchPlan.Fallback);
+            }
+            if (imgSlice.len > 0) {
+              try patches.push((FilePatch){
+                .offset = oldOff,
+                .bytes = try ByteBuf.fromSlice(a, imgSlice),
+              });
+            }
+            oMut := state.objs.asMutSlice();
+            oMut[found].digestHigh = oh.high;
+            oMut[found].digestLow = oh.low;
+            changedObjs = changedObjs + 1;
+          } else if (ptrCount == 0 && imgSz <= oldSz && oldOff != 0ULL) {
+            padded := try ByteBuf.fromSlice(a, imgSlice);
+            const padTarget := (usize)oldSz;
+            while (padded.len() < padTarget) {
+              try padded.push(0);
+            }
+            if (padded.len() > 0) {
+              try patches.push((FilePatch){
+                .offset = oldOff,
+                .bytes = padded,
+              });
+            }
+            // Clear any stale `R_X86_64_RELATIVE` entries if this object previously held pointers.
+            drMut := state.dataRelas.asMutSlice();
+            dri: usize = 0;
+            while (dri < drMut.len) {
+              if (drMut[dri].ownerObjVaddr == oldVaddr && drMut[dri].relaFileOff != 0ULL) {
+                zeroRela := try zeroedBuf(a, 24);
+                try patches.push((FilePatch){
+                  .offset = drMut[dri].relaFileOff,
+                  .bytes = zeroRela,
+                });
+                drMut[dri].ownerObjVaddr = 0ULL;
+                drMut[dri].slotVaddr = 0ULL;
+              }
+              dri = dri + 1;
+            }
+            oMut := state.objs.asMutSlice();
+            oMut[found].digestHigh = oh.high;
+            oMut[found].digestLow = oh.low;
+            changedObjs = changedObjs + 1;
+          } else if (imgSz <= oldSz && oldOff != 0ULL) {
+            // Existing pointer-bearing `.data` object edited in place.
+            try pendingPtrObjs.push((PendingPtrObj){
+              .objInIdx = i,
+              .vaddr = oldVaddr,
+              .fileOff = oldOff,
+              .padSize = oldSz,
+              .inPlace = true,
+            });
+            oMut := state.objs.asMutSlice();
+            oMut[found].digestHigh = oh.high;
+            oMut[found].digestLow = oh.low;
+            changedObjs = changedObjs + 1;
+          } else {
+            // An existing object grew past its slot capacity. Safe to relocate iff it is a
+            // function-private constant (`<fn>.constant.<N>`) whose owner is in `inFuncs`.
+            const prefLen := match findPrivateConstantPrefix(oName) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback); },
+            };
+            const prefix := subslice(oName, 0, prefLen);
+            ownerPresent := false;
+            fi: usize = 0;
+            while (fi < inFuncs.len) {
+              if (startsWithBytes(inFuncs[fi].symbol.asBytes(), prefix)) {
+                ownerPresent = true;
+                break;
+              }
+              fi = fi + 1;
+            }
+            if (!ownerPresent) {
+              return .Ok(PatchPlan.Fallback);
+            }
+            blk: IncFreeBlock = { .vaddr = 0ULL, .fileOff = 0ULL, .cap = 0ULL };
+            if (o.readonly && ptrCount == 0) {
+              blk = match allocFromPool(
+                &mut state.rodataFreeList,
+                &mut state.rodataCursorVaddr,
+                &mut state.rodataCursorFileOff,
+                state.rodataLimitVaddr,
+                imgSz
+              ) {
+                .Some(v) => v,
+                .None => { return .Ok(PatchPlan.Fallback); },
+              };
+              if (imgSlice.len > 0) {
+                try patches.push((FilePatch){
+                  .offset = blk.fileOff,
+                  .bytes = try ByteBuf.fromSlice(a, imgSlice),
+                });
+              }
+            } else {
+              blk = match allocFromDataBump(
+                &mut state.dataCursorVaddr,
+                &mut state.dataCursorFileOff,
+                state.dataLimitVaddr,
+                imgSz,
+                o.alignment
+              ) {
+                .Some(v) => v,
+                .None => { return .Ok(PatchPlan.Fallback); },
+              };
+              try pendingPtrObjs.push((PendingPtrObj){
+                .objInIdx = i,
+                .vaddr = blk.vaddr,
+                .fileOff = blk.fileOff,
+                .padSize = imgSz,
+                .inPlace = false,
+              });
+            }
+            oMut := state.objs.asMutSlice();
+            oMut[found].digestHigh = oh.high;
+            oMut[found].digestLow = oh.low;
+            oMut[found].vaddr = blk.vaddr;
+            oMut[found].fileOff = blk.fileOff;
+            oMut[found].size = blk.cap;
+            // Update `state.globals` entry for `oName` to point to `blk.vaddr`.
+            gMut := state.globals.asMutSlice();
+            gi := globIdx.first(h);
+            while (gi != NO_ENTRY && !sameBytes(gMut[gi].name.asBytes(), oName)) {
+              gi = globIdx.after(gi);
+            }
+            if (gi == NO_ENTRY) {
+              return .Ok(PatchPlan.Fallback);
+            }
+            gMut[gi].vaddr = blk.vaddr;
+            try movedConstPrefixes.push(try ByteBuf.fromSlice(a, prefix));
+            changedObjs = changedObjs + 1;
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  // Ensure any dirty function owning a moved `.constant.<N>` object is re-patched so its PC32
+  // relocation targets the new constant address even if its own code bytes did not change.
+  const movedPfx := movedConstPrefixes.asSlice();
+  if (movedPfx.len > 0) {
+    fi: usize = 0;
+    while (fi < inFuncs.len) {
+      const fSym := inFuncs[fi].symbol.asBytes();
+      needsRepatch := false;
+      mi: usize = 0;
+      while (mi < movedPfx.len) {
+        if (startsWithBytes(fSym, movedPfx[mi].asBytes())) {
+          needsRepatch = true;
+          break;
+        }
+        mi = mi + 1;
+      }
+      if (needsRepatch) {
+        already := false;
+        const chExisting := changedInIdx.asSlice();
+        ciCheck: usize = 0;
+        while (ciCheck < chExisting.len) {
+          if (chExisting[ciCheck] == fi) {
+            already = true;
+            break;
+          }
+          ciCheck = ciCheck + 1;
+        }
+        if (!already) {
+          const fh := elf_input.hashFunction(&inFuncs[fi]);
+          const fSlice := state.funcs.asSlice();
+          found := fnIdx.first(InternIndex.hashBytes(0ULL, fSym));
+          while (found != NO_ENTRY && !sameBytes(fSlice[found].symbol.asBytes(), fSym)) {
+            found = fnIdx.after(found);
+          }
+          if (found != NO_ENTRY) {
+            try changedInIdx.push(fi);
+            try changedStateIdx.push(found);
+            try changedHashHigh.push(fh.high);
+            try changedHashLow.push(fh.low);
+          }
+        }
+      }
+      fi = fi + 1;
+    }
+  }
+
+  // Resolve all newly allocated, moved, or in-place edited `.data` and pointer-bearing objects
+  // against `state.globals`, reusing existing `.rela.dyn` slots when patching in place and
+  // allocating spare `R_X86_64_NONE` slots for new pointers.
+  const pendSlice := pendingPtrObjs.asSlice();
+  const globsForObjs := state.globals.asSlice();
+  pi: usize = 0;
+  while (pi < pendSlice.len) {
+    const p := pendSlice[pi];
+    const o := &inObjs[p.objInIdx];
+    patchedImg := try ByteBuf.fromSlice(a, o.image.asBytes());
+    const padTarget := (usize)p.padSize;
+    while (patchedImg.len() < padTarget) {
+      try patchedImg.push(0);
+    }
+
+    reusableRelaIndices := Vec<usize>.new(a);
+    if (p.inPlace) {
+      const drSlice := state.dataRelas.asSlice();
+      dri: usize = 0;
+      while (dri < drSlice.len) {
+        if (drSlice[dri].ownerObjVaddr == p.vaddr && drSlice[dri].relaFileOff != 0ULL) {
+          try reusableRelaIndices.push(dri);
+        }
+        dri = dri + 1;
+      }
+    }
+    const reuseSlice := reusableRelaIndices.asSlice();
+    reusePos: usize = 0;
+
+    const ptrs := o.pointers.asSlice();
+    ri: usize = 0;
+    while (ri < ptrs.len) {
+      const ptr := &ptrs[ri];
+      if (ptr.size != 8 || ptr.offset + 8 > patchedImg.len()) {
+        return .Ok(PatchPlan.Fallback);
+      }
+      const tName := ptr.symbol.asBytes();
+      const th := InternIndex.hashBytes(0ULL, tName);
+      gIdx := globIdx.first(th);
+      while (gIdx != NO_ENTRY && !sameBytes(globsForObjs[gIdx].name.asBytes(), tName)) {
+        gIdx = globIdx.after(gIdx);
+      }
+      if (gIdx == NO_ENTRY) {
+        return .Ok(PatchPlan.Fallback);
+      }
+      const g := &globsForObjs[gIdx];
+      if (g.isDynamic || g.isTls || g.vaddr == 0ULL) {
+        return .Ok(PatchPlan.Fallback);
+      }
+      const targetAddr := g.vaddr + ptr.addend;
+      const slotVaddr := p.vaddr + (u64)ptr.offset;
+      putU64Le(&mut patchedImg, ptr.offset, targetAddr);
+
+      relaOff: u64 = 0ULL;
+      if (reusePos < reuseSlice.len) {
+        drMut := state.dataRelas.asMutSlice();
+        const drSlot := reuseSlice[reusePos];
+        relaOff = drMut[drSlot].relaFileOff;
+        drMut[drSlot].slotVaddr = slotVaddr;
+        reusePos = reusePos + 1;
+      } else {
+        if (state.relaCursorFileOff + 24ULL > state.relaLimitFileOff) {
+          return .Ok(PatchPlan.Fallback);
+        }
+        relaOff = state.relaCursorFileOff;
+        state.relaCursorFileOff = state.relaCursorFileOff + 24ULL;
+        try state.dataRelas.push((IncDataRela){
+          .ownerObjVaddr = p.vaddr,
+          .slotVaddr = slotVaddr,
+          .relaFileOff = relaOff,
+        });
+      }
+
+      relaPatch := ByteBuf.new(a);
+      try endian.appendU64Le(&mut relaPatch, slotVaddr);
+      try endian.appendU64Le(&mut relaPatch, elf_input.rRelative()); // R_X86_64_RELATIVE = 8
+      try endian.appendU64Le(&mut relaPatch, targetAddr);
+      try patches.push((FilePatch){
+        .offset = relaOff,
+        .bytes = relaPatch,
+      });
+      ri = ri + 1;
+    }
+    // Zero any surplus previously-owned `.rela.dyn` entries to `R_X86_64_NONE`.
+    while (reusePos < reuseSlice.len) {
+      drMut := state.dataRelas.asMutSlice();
+      const drSlot := reuseSlice[reusePos];
+      zeroRela := try zeroedBuf(a, 24);
+      try patches.push((FilePatch){
+        .offset = drMut[drSlot].relaFileOff,
+        .bytes = zeroRela,
+      });
+      drMut[drSlot].ownerObjVaddr = 0ULL;
+      drMut[drSlot].slotVaddr = 0ULL;
+      reusePos = reusePos + 1;
+    }
+    if (patchedImg.len() > 0) {
+      try patches.push((FilePatch){
+        .offset = p.fileOff,
+        .bytes = patchedImg,
+      });
+    }
+    pi = pi + 1;
+  }
+
+  const chCount := changedInIdx.len();
+  if (chCount == 0 && changedObjs == 0) {
+    oldHigh := replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh);
+    oldLow := replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow);
+    _ := &oldHigh;
+    _ := &oldLow;
+    encodedState := try encodeState(a, state);
+    return .Ok(PatchPlan.SkippedUpdateState(encodedState));
+  }
+
+  // 7. Allocate blocks and build `FilePatch` spans for every changed/new function.
+  //    Lazily load `virtualGlibcLibraries()` only if a dirty function introduces a brand-new
+  //    external symbol so steady-state code/data/TLS patches do zero library table work.
+  libcLibsLoaded := false;
+  libcLibs := Vec<SharedLib>.new(a);
+  const chInSlice := changedInIdx.asSlice();
+  const chStSlice := changedStateIdx.asSlice();
+  const chHighSlice := changedHashHigh.asSlice();
+  const chLowSlice := changedHashLow.asSlice();
+  anyMoved := false;
+  ci: usize = 0;
+
+  while (ci < chCount) {
+    const f := &inFuncs[chInSlice[ci]];
+    const stIdx := chStSlice[ci];
+    const fSyms := f.symbols.asSlice();
+    const rels := f.relocations.asSlice();
+
+    // Pre-check & lazily materialize any missing GOT / PLT / GOTTPOFF / `libc.so.6` dynamic import
+    // slots in place using incremental headroom.
+    ri: usize = 0;
+    while (ri < rels.len) {
+      const r := &rels[ri];
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {},
+        RelocationKind.Abs64 => {
+          return .Ok(PatchPlan.Fallback);
+        },
+        _ => {
+          if (r.target >= fSyms.len) {
+            return .Ok(PatchPlan.Fallback);
+          }
+          const tName := fSyms[r.target].asBytes();
+          const th := InternIndex.hashBytes(0ULL, tName);
+          gIdx := globIdx.first(th);
+          while (gIdx != NO_ENTRY) {
+            const gs := state.globals.asSlice();
+            if (sameBytes(gs[gIdx].name.asBytes(), tName)) {
+              break;
+            }
+            gIdx = globIdx.after(gIdx);
+          }
+          if (gIdx == NO_ENTRY) {
+            // Brand-new external symbol: check if `libc.so.6` exports it and patch in place!
+            if (!libcLibsLoaded) {
+              libcLibs = try elf_input.virtualGlibcLibraries(a);
+              libcLibsLoaded = true;
+            }
+            const isObj := match lookupLibcExport(libcLibs.asSlice(), tName) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback); },
+            };
+            gIdx = match try patchNewDynamicImport(a, state, &mut globIdx, tName, isObj, &mut patches) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback); },
+            };
+          }
+          const gIsDyn := state.globals.asSlice()[gIdx].isDynamic;
+          const gIsTls := state.globals.asSlice()[gIdx].isTls;
+          const gVaddr := state.globals.asSlice()[gIdx].vaddr;
+          const gGot := state.globals.asSlice()[gIdx].gotSlotVaddr;
+          const gPlt := state.globals.asSlice()[gIdx].pltSlotVaddr;
+          const gTp := state.globals.asSlice()[gIdx].gotTpOffSlotVaddr;
+          match r.kind {
+            RelocationKind.GotPcRel => {
+              const canRelax := !gIsDyn && gVaddr != 0ULL && r.offset >= 2 && f.code.asBytes()[r.offset - 2] == 0x8B;
+              if (gGot == 0ULL && !canRelax) {
+                if (gIsDyn || gVaddr == 0ULL || state.relaCursorFileOff + 24ULL > state.relaLimitFileOff) {
+                  return .Ok(PatchPlan.Fallback);
+                }
+                const gotBlk := match allocGotSlot(state) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback); },
+                };
+                gotPatch := ByteBuf.new(a);
+                try endian.appendU64Le(&mut gotPatch, gVaddr);
+                try patches.push((FilePatch){ .offset = gotBlk.fileOff, .bytes = gotPatch });
+                relaPatch := ByteBuf.new(a);
+                try endian.appendU64Le(&mut relaPatch, gotBlk.vaddr);
+                try endian.appendU64Le(&mut relaPatch, elf_input.rRelative());
+                try endian.appendU64Le(&mut relaPatch, gVaddr);
+                try patches.push((FilePatch){ .offset = state.relaCursorFileOff, .bytes = relaPatch });
+                state.relaCursorFileOff = state.relaCursorFileOff + 24ULL;
+                state.globals.asMutSlice()[gIdx].gotSlotVaddr = gotBlk.vaddr;
+              }
+            },
+            RelocationKind.GotTpOff => {
+              if (gTp == 0ULL) {
+                if (!gIsTls || gIsDyn) {
+                  return .Ok(PatchPlan.Fallback);
+                }
+                const gotBlk := match allocGotSlot(state) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback); },
+                };
+                const tpOff := (i64)gVaddr - (i64)state.tlsBlockSize;
+                tpPatch := ByteBuf.new(a);
+                try endian.appendU64Le(&mut tpPatch, (u64)tpOff);
+                try patches.push((FilePatch){ .offset = gotBlk.fileOff, .bytes = tpPatch });
+                state.globals.asMutSlice()[gIdx].gotTpOffSlotVaddr = gotBlk.vaddr;
+              }
+            },
+            RelocationKind.Plt32 => {
+              if (gIsDyn && gPlt == 0ULL) {
+                if (gGot == 0ULL) {
+                  return .Ok(PatchPlan.Fallback);
+                }
+                const pltAddr := match try allocPltStub(a, state, gGot, &mut patches) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback); },
+                };
+                state.globals.asMutSlice()[gIdx].pltSlotVaddr = pltAddr;
+              }
+            },
+            RelocationKind.Pc32 => {
+              if (gIsDyn && gPlt == 0ULL) {
+                if (gGot == 0ULL) {
+                  return .Ok(PatchPlan.Fallback);
+                }
+                const pltAddr := match try allocPltStub(a, state, gGot, &mut patches) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback); },
+                };
+                state.globals.asMutSlice()[gIdx].pltSlotVaddr = pltAddr;
+              }
+            },
+            _ => {},
+          };
+        },
+      };
+      ri = ri + 1;
+    }
+    const globsNow := state.globals.asSlice();
+
+    // Read current record fields before allocating.
+    const oldBodyVaddr := state.funcs.asSlice()[stIdx].bodyVaddr;
+    const oldBodyFileOff := state.funcs.asSlice()[stIdx].bodyFileOff;
+    const oldBodySize := state.funcs.asSlice()[stIdx].bodySize;
+    const oldBodyCap := state.funcs.asSlice()[stIdx].bodyCap;
+    const thunkSlot := state.funcs.asSlice()[stIdx].thunkSlot;
+    const oldRoVaddr := state.funcs.asSlice()[stIdx].rodataVaddr;
+    const oldRoFileOff := state.funcs.asSlice()[stIdx].rodataFileOff;
+    const oldRoCap := state.funcs.asSlice()[stIdx].rodataCap;
+    const fdeFileOff := state.funcs.asSlice()[stIdx].fdeFileOff;
+    const fdeVaddr := state.funcs.asSlice()[stIdx].fdeVaddr;
+    const silkFrameFileOff := state.funcs.asSlice()[stIdx].silkFrameFileOff;
+    const silkFrameRelaOff := state.funcs.asSlice()[stIdx].silkFrameRelaAddendFileOff;
+
+    const codeSlice := f.code.asBytes();
+    const newCodeSize := (u64)codeSlice.len;
+    newBodyVaddr := oldBodyVaddr;
+    newBodyFileOff := oldBodyFileOff;
+    newBodyCap := oldBodyCap;
+
+    if (oldBodyVaddr == 0ULL || newCodeSize > oldBodyCap) {
+      if (oldBodyVaddr != 0ULL && oldBodyCap >= 16ULL) {
+        try state.textFreeList.push((IncFreeBlock){
+          .vaddr = oldBodyVaddr,
+          .fileOff = oldBodyFileOff,
+          .cap = oldBodyCap,
+        });
+      }
+      const blk := match allocFromPool(
+        &mut state.textFreeList,
+        &mut state.textCursorVaddr,
+        &mut state.textCursorFileOff,
+        state.textLimitVaddr,
+        newCodeSize
+      ) {
+        .Some(v) => v,
+        .None => { return .Ok(PatchPlan.Fallback); },
+      };
+      newBodyVaddr = blk.vaddr;
+      newBodyFileOff = blk.fileOff;
+      newBodyCap = blk.cap;
+    }
+
+    const roSlice := f.rodata.asBytes();
+    const newRoSize := (u64)roSlice.len;
+    newRoVaddr := oldRoVaddr;
+    newRoFileOff := oldRoFileOff;
+    newRoCap := oldRoCap;
+    if (newRoSize > 0ULL) {
+      if (oldRoVaddr == 0ULL || newRoSize > oldRoCap) {
+        if (oldRoVaddr != 0ULL && oldRoCap >= 16ULL) {
+          try state.rodataFreeList.push((IncFreeBlock){
+            .vaddr = oldRoVaddr,
+            .fileOff = oldRoFileOff,
+            .cap = oldRoCap,
+          });
+        }
+        const blk := match allocFromPool(
+          &mut state.rodataFreeList,
+          &mut state.rodataCursorVaddr,
+          &mut state.rodataCursorFileOff,
+          state.rodataLimitVaddr,
+          newRoSize
+        ) {
+          .Some(v) => v,
+          .None => { return .Ok(PatchPlan.Fallback); },
+        };
+        newRoVaddr = blk.vaddr;
+        newRoFileOff = blk.fileOff;
+        newRoCap = blk.cap;
+      }
+    }
+
+    // Patch machine code bytes with all outgoing relocations.
+    patchedCode := try ByteBuf.fromSlice(a, codeSlice);
+    ri = 0;
+    while (ri < rels.len) {
+      const r := &rels[ri];
+      const pVaddr := newBodyVaddr + (u64)r.offset;
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {
+          const delta := (i64)newRoVaddr + (r.addend - 4) - (i64)pVaddr;
+          putU32Le(&mut patchedCode, r.offset, (u64)delta);
+        },
+        _ => {
+          const tName := fSyms[r.target].asBytes();
+          const th := InternIndex.hashBytes(0ULL, tName);
+          gIdx := globIdx.first(th);
+          while (gIdx != NO_ENTRY && !sameBytes(globsNow[gIdx].name.asBytes(), tName)) {
+            gIdx = globIdx.after(gIdx);
+          }
+          const g := &globsNow[gIdx];
+          targetAddr: u64 = g.vaddr;
+          match r.kind {
+            RelocationKind.GotPcRel => {
+              if (g.gotSlotVaddr != 0ULL) {
+                targetAddr = g.gotSlotVaddr;
+              } else {
+                // GOTPCRELX relaxation: `mov reg, [rip+sym@GOTPCREL]` (0x8B) -> `lea reg, [rip+sym]` (0x8D).
+                patchedCode.asMutBytes()[r.offset - 2] = 0x8D;
+                targetAddr = g.vaddr;
+              }
+            },
+            RelocationKind.GotTpOff => { targetAddr = g.gotTpOffSlotVaddr; },
+            RelocationKind.Plt32 => { targetAddr = g.isDynamic ? g.pltSlotVaddr : g.vaddr; },
+            RelocationKind.Pc32 => { targetAddr = g.isDynamic ? g.pltSlotVaddr : g.vaddr; },
+            _ => { targetAddr = g.vaddr; },
+          };
+          const delta := (i64)targetAddr + r.addend - (i64)pVaddr;
+          putU32Le(&mut patchedCode, r.offset, (u64)delta);
+        },
+      };
+      ri = ri + 1;
+    }
+    // Overwrite stale trailing bytes with `0xCC` (`int3`) when shrinking in place.
+    if (newBodyVaddr == oldBodyVaddr && newCodeSize < oldBodySize) {
+      const padEnd := (usize)((oldBodySize < newBodyCap) ? oldBodySize : newBodyCap);
+      while (patchedCode.len() < padEnd) {
+        try patchedCode.push(0xCC);
+      }
+    }
+    try patches.push((FilePatch){ .offset = newBodyFileOff, .bytes = patchedCode });
+
+    // Patch local `.rodata` + PIC switch jump-table entries if present.
+    if (newRoSize > 0ULL) {
+      patchedRo := try ByteBuf.fromSlice(a, roSlice);
+      const jumps := f.rodataJumps.asSlice();
+      ji: usize = 0;
+      while (ji < jumps.len) {
+        const je := jumps[ji];
+        const pVaddr := newRoVaddr + (u64)je.rodataOffset;
+        const targetVaddr := newBodyVaddr + (u64)je.targetCodeOffset;
+        const addend := (i64)je.rodataOffset - (i64)je.tableOffset;
+        const delta := (i64)targetVaddr + addend - (i64)pVaddr;
+        putU32Le(&mut patchedRo, je.rodataOffset, (u64)delta);
+        ji = ji + 1;
+      }
+      try patches.push((FilePatch){ .offset = newRoFileOff, .bytes = patchedRo });
+    }
+
+    // Patch 8-byte fixed thunk slot (`E9 <rel32> CC CC CC`) whenever body address changed or is new.
+    const moved := newBodyVaddr != oldBodyVaddr;
+    if (moved) {
+      anyMoved = true;
+      const thunkVaddr := state.thunksVaddr + (u64)thunkSlot * 8ULL;
+      const thunkFileOff := state.thunksFileOff + (u64)thunkSlot * 8ULL;
+      const jmpRel := (i64)newBodyVaddr - (i64)(thunkVaddr + 5ULL);
+      thunkPatch := ByteBuf.new(a);
+      try thunkPatch.push(0xE9);
+      try endian.appendU32Le(&mut thunkPatch, (u32)((u64)jmpRel & 0xFFFFFFFFULL));
+      try thunkPatch.push(0xCC);
+      try thunkPatch.push(0xCC);
+      try thunkPatch.push(0xCC);
+      try patches.push((FilePatch){ .offset = thunkFileOff, .bytes = thunkPatch });
+
+      // Update `silk_frames` entry pointer + `.rela.dyn` addend when tracked.
+      if (silkFrameFileOff != 0ULL) {
+        ptrPatch := ByteBuf.new(a);
+        try endian.appendU64Le(&mut ptrPatch, newBodyVaddr);
+        try patches.push((FilePatch){ .offset = silkFrameFileOff, .bytes = ptrPatch });
+      }
+      if (silkFrameRelaOff != 0ULL) {
+        relaPatch := ByteBuf.new(a);
+        try endian.appendU64Le(&mut relaPatch, newBodyVaddr);
+        try patches.push((FilePatch){ .offset = silkFrameRelaOff, .bytes = relaPatch });
+      }
+    }
+
+    // Update `.eh_frame` FDE `initial_location` + `address_range` (8 bytes at `fdeFileOff + 8`).
+    if (fdeFileOff != 0ULL && (moved || newCodeSize != oldBodySize)) {
+      const pcRel := (i64)newBodyVaddr - (i64)(fdeVaddr + 8ULL);
+      fdePatch := ByteBuf.new(a);
+      try endian.appendU32Le(&mut fdePatch, (u32)((u64)pcRel & 0xFFFFFFFFULL));
+      try endian.appendU32Le(&mut fdePatch, (u32)(newCodeSize & 0xFFFFFFFFULL));
+      try patches.push((FilePatch){ .offset = fdeFileOff + 8ULL, .bytes = fdePatch });
+    }
+
+    // Update the in-memory `IncFuncRecord`.
+    funcsMut := state.funcs.asMutSlice();
+    funcsMut[stIdx].digestHigh = chHighSlice[ci];
+    funcsMut[stIdx].digestLow = chLowSlice[ci];
+    funcsMut[stIdx].bodyVaddr = newBodyVaddr;
+    funcsMut[stIdx].bodyFileOff = newBodyFileOff;
+    funcsMut[stIdx].bodySize = newCodeSize;
+    funcsMut[stIdx].bodyCap = newBodyCap;
+    funcsMut[stIdx].rodataVaddr = newRoVaddr;
+    funcsMut[stIdx].rodataFileOff = newRoFileOff;
+    funcsMut[stIdx].rodataSize = newRoSize;
+    funcsMut[stIdx].rodataCap = newRoCap;
+
+    ci = ci + 1;
+  }
+
+  // 8. If any tracked function with an FDE moved, re-sort and patch `.eh_frame_hdr` search table.
+  if (anyMoved && state.ehFrameHdrCount > 0ULL) {
+    pairs := try Vec<HdrPair>.withCapacity(a, (usize)state.ehFrameHdrCount);
+    const fSlice := state.funcs.asSlice();
+    k: usize = 0;
+    while (k < fSlice.len) {
+      if (fSlice[k].fdeVaddr != 0ULL) {
+        try pairs.push((HdrPair){
+          .funcVaddr = fSlice[k].bodyVaddr,
+          .fdeVaddr = fSlice[k].fdeVaddr,
+        });
+      }
+      k = k + 1;
+    }
+    const nSlice := state.nativeEhEntries.asSlice();
+    k = 0;
+    while (k < nSlice.len) {
+      try pairs.push((HdrPair){
+        .funcVaddr = nSlice[k].funcVaddr,
+        .fdeVaddr = nSlice[k].fdeVaddr,
+      });
+      k = k + 1;
+    }
+    if ((u64)pairs.len() == state.ehFrameHdrCount) {
+      pMut := pairs.asMutSlice();
+      ai: usize = 1;
+      while (ai < pMut.len) {
+        const key := pMut[ai];
+        bi := ai;
+        while (bi > 0 && pMut[bi - 1].funcVaddr > key.funcVaddr) {
+          pMut[bi] = pMut[bi - 1];
+          bi = bi - 1;
+        }
+        pMut[bi] = key;
+        ai = ai + 1;
+      }
+      hdrTable := ByteBuf.new(a);
+      k = 0;
+      while (k < pMut.len) {
+        const fRel := (i64)pMut[k].funcVaddr - (i64)state.ehFrameHdrVaddr;
+        const eRel := (i64)pMut[k].fdeVaddr - (i64)state.ehFrameHdrVaddr;
+        try endian.appendU32Le(&mut hdrTable, (u32)((u64)fRel & 0xFFFFFFFFULL));
+        try endian.appendU32Le(&mut hdrTable, (u32)((u64)eRel & 0xFFFFFFFFULL));
+        k = k + 1;
+      }
+      try patches.push((FilePatch){
+        .offset = state.ehFrameHdrFileOff + 12ULL,
+        .bytes = hdrTable,
+      });
+    }
+  }
+
+  // 10. Prepare updated `<output>.elfstate` (including updated chunk hashes for O(dirty) skips).
+  oldHigh := replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh);
+  oldLow := replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow);
+  _ := &oldHigh;
+  _ := &oldLow;
+  encodedState := try encodeState(a, state);
+
+  return .Ok(PatchPlan.Apply {
+    .patches = patches,
+    .patchedCount = chCount,
+    .encodedState = encodedState,
+  });
+}
+
+fn tryPatchInPlace(
+  a: AllocRef,
+  output: str,
+  statePath: str,
+  state: &mut IncrementalState,
+  inputsHash: ContentHash,
+  fragments: &[u8],
+) -> Result<Option<IncrementalResult>, ElfLinkError> {
+  // 1. Validate fingerprint and existing output binary length.
+  if (state.inputsHashHigh != inputsHash.high || state.inputsHashLow != inputsHash.low) {
+    return .Ok(.None);
+  }
+  const fileLen: u64 = match fs.stat(a, output) {
+    .Ok(meta) => meta.isFile ? meta.size : 0ULL,
+    .Err(_) => { return .Ok(.None); },
+  };
+  if (fileLen != state.binarySize) {
+    return .Ok(.None);
+  }
+
+  plan := match prepareInPlacePatches(a, state, fragments) {
+    .Ok(p) => p,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  match plan {
+    .Fallback => {
+      return .Ok(.None);
+    },
+    .SkippedNoWrite => {
+      return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
+    },
+    .SkippedUpdateState(encodedState) => {
+      match fs.writeFile(a, statePath, encodedState.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Fs(e)); },
+      };
+      return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
+    },
+    .Apply { patches, patchedCount, encodedState } => {
+      // 9. Apply all patches in place via POSIX `pwrite` (atomic swap fallback on `ETXTBSY`).
+      const outcome := match host_rename.pwritePatches(a, output, patches.asSlice()) {
+        .Ok(o) => o,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match outcome {
+        PatchOutcome.Applied => {},
+        PatchOutcome.Busy => {
+          _ := try applyPatchesFallbackAtomic(a, output, patches.asSlice());
+        },
+        PatchOutcome.Unsupported => {
+          return .Ok(.None);
+        },
+      };
+      match fs.writeFile(a, statePath, encodedState.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Fs(e)); },
+      };
+      return .Ok(.Some((IncrementalResult){
+        .mode = LinkMode.Patched,
+        .patchedCount = patchedCount,
+      }));
+    },
+  };
+  return .Ok(.None);
+}
+
+/// Top-level incremental direct-link entry point: attempts in-place `pwrite` patching against an
+/// existing incremental-ready ELF64 binary and its `<output>.elfstate` sidecar, transparently
+/// falling back to a full [`elf_link.linkWithOptions`] build whenever needed.
+pub fn linkOrPatch(
+  a: AllocRef,
+  output: str,
+  fragments: &[u8],
+  options: &LinkOptions,
+  functionNames: &FunctionNames,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  const useInc := options.incremental && !options.shared;
+  const hasDebug := !debugLines.isEmpty();
+  inputsHash: ContentHash = { .high = 0ULL, .low = 0ULL };
+  statePath := match statePathFor(a, output) {
+    .Ok(p) => p,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  if (useInc) {
+    inputsHash = try fingerprintInputs(a, options, hasDebug);
+    rawState: Option<ByteBuf> = match fs.readFile(a, statePath.asStr()) {
+      .Ok(b) => .Some(b),
+      .Err(e) => {
+        if (e == fs.FsError.AllocFailed) {
+          return .Err(.Alloc(AllocError.OutOfMemory));
+        }
+        .None
+      },
+    };
+    if let .Some(stateBytes) = rawState {
+      decodedOpt := match decodeState(a, stateBytes.asBytes()) {
+        .Ok(opt) => opt,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      if let .Some(decodedSt) = decodedOpt {
+        st := decodedSt;
+        patchedOpt := try tryPatchInPlace(
+          a,
+          output,
+          statePath.asStr(),
+          &mut st,
+          inputsHash,
+          fragments
+        );
+        if let .Some(patched) = patchedOpt {
+          return .Ok(patched);
+        }
+      }
+    }
+  }
+
+  // Full link fallback (with incremental 2x headroom + thunks when `useInc == true`).
+  linked := try elf_link.linkWithOptions(a, fragments, options, functionNames, debugLines);
+  const parent := path_mod.parent(output);
+  if (parent.len > 0) {
+    match fs.mkdirAll(a, parent) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+  }
+  pendingPath := match ByteBuf.fromStr(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match pendingPath.pushStr(".elf-partial") {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match fs.writeFile(a, pendingPath.asStr(), linked.binary.asBytes()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Fs(e)); },
+  };
+  _ := match host_rename.makeExecutable(a, pendingPath.asStr()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  replaced := match host_rename.replaceFile(a, pendingPath.asStr(), output) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  if (!replaced) {
+    match fs.writeFile(a, output, linked.binary.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+    _ := match host_rename.makeExecutable(a, output) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  match &mut linked.state {
+    .Some(st) => {
+      st.inputsHashHigh = inputsHash.high;
+      st.inputsHashLow = inputsHash.low;
+      _ := match collectChunkHashes(fragments, &mut st.chunkHashHigh, &mut st.chunkHashLow) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      encoded := match encodeState(a, st) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match fs.writeFile(a, statePath.asStr(), encoded.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Fs(e)); },
+      };
+    },
+    .None => {},
+  };
+
+  return .Ok((IncrementalResult){ .mode = LinkMode.Full, .patchedCount = 0 });
+}
+
+/// Convenience wrapper over [`linkOrPatch`] for callers without `FunctionNames` (such as
+/// `vel cc` direct ELF64 links and project sessions).
+pub fn linkOrPatchPlain(
+  a: AllocRef,
+  output: str,
+  fragments: &[u8],
+  options: &LinkOptions,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  names := FunctionNames.make(a);
+  return linkOrPatch(a, output, fragments, options, &names, debugLines);
+}
+
+// ---- Tests ----
+fn buildMainChunk(a: AllocRef) -> ByteBuf {
+  frag := x86_object.Fragment.new(a);
+  code := ByteBuf.new(a);
+  _ := expectOk(enc.push(&mut code, enc.rbp()));
+  _ := expectOk(enc.movRr64(&mut code, enc.rbp(), enc.rsp()));
+  const callDisp := expectOk(enc.callRel32(&mut code));
+  _ := expectOk(enc.pop(&mut code, enc.rbp()));
+  _ := expectOk(enc.ret(&mut code));
+
+  rels := Vec<x86_object.Relocation>.new(a);
+  _ := expectOk(rels.push((x86_object.Relocation){
+    .offset = callDisp,
+    .kind = RelocationKind.Plt32,
+    .target = 0,
+    .addend = -4,
+  }));
+  syms := Vec<ByteBuf>.new(a);
+  _ := expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "get_value"))));
+  _ := expectOk(frag.functions.push((Function){
+    .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = rels,
+    .symbols = syms,
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.frameOnly(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  }));
+  return expectOk(frag.encode());
+}
+
+fn buildSimpleValueChunk(a: AllocRef, val: i32) -> ByteBuf {
+  frag := x86_object.Fragment.new(a);
+  code := ByteBuf.new(a);
+  _ := expectOk(enc.movImm32(&mut code, enc.rax(), val));
+  _ := expectOk(enc.ret(&mut code));
+  _ := expectOk(frag.functions.push((Function){
+    .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = Vec<x86_object.Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  }));
+  return expectOk(frag.encode());
+}
+
+fn buildLargerRelocatedValueChunk(a: AllocRef, baseVal: i32, deltaVal: i32) -> ByteBuf {
+  // Emit a noticeably larger body (> 32 bytes) so `get_value` exceeds its initial slot
+  // and must relocate into `.text` headroom, rewriting its `.silk.thunks` slot and `.eh_frame_hdr`.
+  frag := x86_object.Fragment.new(a);
+  code := ByteBuf.new(a);
+  _ := expectOk(enc.push(&mut code, enc.rbp()));
+  _ := expectOk(enc.movRr64(&mut code, enc.rbp(), enc.rsp()));
+  _ := expectOk(enc.nopPad(&mut code, 24));
+  _ := expectOk(enc.movImm32(&mut code, enc.rax(), baseVal));
+  _ := expectOk(enc.aluRi64(&mut code, Alu.Add, enc.rax(), deltaVal));
+  _ := expectOk(enc.pop(&mut code, enc.rbp()));
+  _ := expectOk(enc.ret(&mut code));
+  _ := expectOk(frag.functions.push((Function){
+    .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = Vec<x86_object.Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.frameOnly(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  }));
+  return expectOk(frag.encode());
+}
+
+fn buildTwoFuncValueChunk(a: AllocRef, bonusVal: i32, addVal: i32) -> ByteBuf {
+  frag := x86_object.Fragment.new(a);
+
+  bonusCode := ByteBuf.new(a);
+  _ := expectOk(enc.movImm32(&mut bonusCode, enc.rax(), bonusVal));
+  _ := expectOk(enc.ret(&mut bonusCode));
+  _ := expectOk(frag.functions.push((Function){
+    .symbol = expectOk(ByteBuf.fromStr(a, "bonus")),
+    .exported = ByteBuf.new(a),
+    .code = bonusCode,
+    .relocations = Vec<x86_object.Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  }));
+
+  gvCode := ByteBuf.new(a);
+  _ := expectOk(enc.push(&mut gvCode, enc.rbp()));
+  _ := expectOk(enc.movRr64(&mut gvCode, enc.rbp(), enc.rsp()));
+  const callDisp := expectOk(enc.callRel32(&mut gvCode));
+  _ := expectOk(enc.aluRi64(&mut gvCode, Alu.Add, enc.rax(), addVal));
+  _ := expectOk(enc.pop(&mut gvCode, enc.rbp()));
+  _ := expectOk(enc.ret(&mut gvCode));
+  gvRels := Vec<x86_object.Relocation>.new(a);
+  _ := expectOk(gvRels.push((x86_object.Relocation){
+    .offset = callDisp,
+    .kind = RelocationKind.Plt32,
+    .target = 0,
+    .addend = -4,
+  }));
+  gvSyms := Vec<ByteBuf>.new(a);
+  _ := expectOk(gvSyms.push(expectOk(ByteBuf.fromStr(a, "bonus"))));
+  _ := expectOk(frag.functions.push((Function){
+    .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+    .exported = ByteBuf.new(a),
+    .code = gvCode,
+    .relocations = gvRels,
+    .symbols = gvSyms,
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.frameOnly(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  }));
+  return expectOk(frag.encode());
+}
+
+fn concatChunks(a: AllocRef, c1: &[u8], c2: &[u8]) -> ByteBuf {
+  buf := expectOk(ByteBuf.fromSlice(a, c1));
+  _ := expectOk(buf.pushBytes(c2));
+  return buf;
+}
+
+fn runAndExpectExitCode(a: AllocRef, binPath: str, expected: i32) {
+  cmd := Command.new(a, binPath);
+  st := expectOk(cmd.status());
+  expectEqual(expectSome(st.code()), expected);
+}
+
+test "driver.elf_incremental sidecar encodeState/decodeState roundtrip" {
+  a := testAlloc();
+  funcs := Vec<IncFuncRecord>.new(a);
+  _ := expectOk(funcs.push((IncFuncRecord){
+    .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+    .exported = ByteBuf.new(a),
+    .digestHigh = 0x1122334455667788ULL,
+    .digestLow = 0x99AABBCCDDEEFF00ULL,
+    .bodyVaddr = 0x4000ULL,
+    .bodyFileOff = 0x4000ULL,
+    .bodySize = 16ULL,
+    .bodyCap = 32ULL,
+    .thunkSlot = 0,
+    .rodataVaddr = 0ULL,
+    .rodataFileOff = 0ULL,
+    .rodataSize = 0ULL,
+    .rodataCap = 0ULL,
+    .fdeFileOff = 0x1200ULL,
+    .fdeVaddr = 0x1200ULL,
+    .silkFrameFileOff = 0ULL,
+    .silkFrameRelaAddendFileOff = 0ULL,
+  }));
+  st: IncrementalState = {
+    .inputsHashHigh = 0xAAAABBBBCCCCDDDDULL,
+    .inputsHashLow = 0x123456789ABCDEF0ULL,
+    .binarySize = 65536ULL,
+    .thunksVaddr = 0x3000ULL,
+    .thunksFileOff = 0x3000ULL,
+    .thunksCount = 1ULL,
+    .thunksCap = 256ULL,
+    .textCursorVaddr = 0x5000ULL,
+    .textCursorFileOff = 0x5000ULL,
+    .textLimitVaddr = 0x45000ULL,
+    .rodataCursorVaddr = 0x2000ULL,
+    .rodataCursorFileOff = 0x2000ULL,
+    .rodataLimitVaddr = 0x12000ULL,
+    .dataCursorVaddr = 0x50000ULL,
+    .dataCursorFileOff = 0x48000ULL,
+    .dataLimitVaddr = 0x60000ULL,
+    .relaCursorFileOff = 0x800ULL,
+    .relaLimitFileOff = 0x3800ULL,
+    .ehFrameHdrVaddr = 0x1100ULL,
+    .ehFrameHdrFileOff = 0x1100ULL,
+    .ehFrameHdrCount = 1ULL,
+    .tlsBlockSize = 64ULL,
+    .tdataCursorVaddr = 0ULL,
+    .tdataCursorFileOff = 0x47000ULL,
+    .tdataLimitVaddr = 4096ULL,
+    .dynsymFileOff = 0x400ULL,
+    .dynsymCursorIdx = 2ULL,
+    .dynsymLimitIdx = 66ULL,
+    .dynstrFileOff = 0x600ULL,
+    .dynstrCursorOff = 32ULL,
+    .dynstrLimitOff = 2080ULL,
+    .versymFileOff = 0x700ULL,
+    .gotCursorVaddr = 0x46000ULL,
+    .gotCursorFileOff = 0x46000ULL,
+    .gotLimitVaddr = 0x46200ULL,
+    .pltCursorVaddr = 0x2800ULL,
+    .pltCursorFileOff = 0x2800ULL,
+    .pltLimitVaddr = 0x2A00ULL,
+    .funcs = funcs,
+    .objs = Vec<IncObjRecord>.new(a),
+    .globals = Vec<IncGlobalRecord>.new(a),
+    .nativeEhEntries = Vec<IncEhEntry>.new(a),
+    .textFreeList = Vec<IncFreeBlock>.new(a),
+    .rodataFreeList = Vec<IncFreeBlock>.new(a),
+    .chunkHashHigh = Vec<u64>.new(a),
+    .chunkHashLow = Vec<u64>.new(a),
+    .dataRelas = Vec<IncDataRela>.new(a),
+  };
+
+  raw := expectOk(encodeState(a, &st));
+  expectTrue(sameBytes(subslice(raw.asBytes(), 0, 8), "SILKELF3"));
+  decoded := expectSome(expectOk(decodeState(a, raw.asBytes())));
+  expectEqual(decoded.inputsHashHigh, st.inputsHashHigh);
+  expectEqual(decoded.binarySize, st.binarySize);
+  expectEqual(decoded.thunksCap, 256ULL);
+  expectEqual(decoded.funcs.len(), (usize)1);
+  expectEqual(decoded.funcs.asSlice()[0].bodyVaddr, 0x4000ULL);
+  expectEqual(decoded.pltLimitVaddr, 0x2A00ULL);
+
+  // Truncated and bad-magic state payloads safely return `.None`.
+  expectNone(expectOk(decodeState(a, "BADMAGIC")));
+  expectNone(expectOk(decodeState(a, subslice(raw.asBytes(), 0, 20))));
+}
+
+test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, relocation, and new function" {
+  a := testAlloc();
+  td := expectOk(tempDir());
+  binPath := expectOk(td.join("inc_app"));
+  opts := LinkOptions.executable(a);
+  opts.incremental = true;
+  debugMap := DebugLineMap.make(a);
+
+  // Build 1: Cold full link with two per-unit chunks -> executes and returns 42.
+  unitMain := buildMainChunk(a);
+  unitVal42 := buildSimpleValueChunk(a, 42);
+  stream1 := concatChunks(a, unitMain.asBytes(), unitVal42.asBytes());
+  r1 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream1.asBytes(), &opts, &debugMap));
+  expectEqual(r1.mode, LinkMode.Full);
+  expectEqual(r1.patchedCount, (usize)0);
+  statePath := expectOk(statePathFor(a, binPath.asStr()));
+  expectTrue(fs.exists(a, statePath.asStr()));
+  runAndExpectExitCode(a, binPath.asStr(), 42);
+
+  // Build 2: Identical chunks -> O(1) zero-decode skip!
+  r2 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream1.asBytes(), &opts, &debugMap));
+  expectEqual(r2.mode, LinkMode.Skipped);
+  expectEqual(r2.patchedCount, (usize)0);
+  runAndExpectExitCode(a, binPath.asStr(), 42);
+
+  // Build 3: Warm single-unit in-place patch (`get_value` 42 -> 77), `unitMain` untouched!
+  unitVal77 := buildSimpleValueChunk(a, 77);
+  stream3 := concatChunks(a, unitMain.asBytes(), unitVal77.asBytes());
+  r3 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream3.asBytes(), &opts, &debugMap));
+  expectEqual(r3.mode, LinkMode.Patched);
+  expectEqual(r3.patchedCount, (usize)1);
+  runAndExpectExitCode(a, binPath.asStr(), 77);
+
+  // Build 4: Warm relocating patch (`get_value` grows past initial slot -> moves to `.text`
+  // headroom, rewrites thunk jump + FDE + `.eh_frame_hdr`) -> 100 + (-11) = 89!
+  unitVal89 := buildLargerRelocatedValueChunk(a, 100, -11);
+  stream4 := concatChunks(a, unitMain.asBytes(), unitVal89.asBytes());
+  r4 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream4.asBytes(), &opts, &debugMap));
+  expectEqual(r4.mode, LinkMode.Patched);
+  expectEqual(r4.patchedCount, (usize)1);
+  runAndExpectExitCode(a, binPath.asStr(), 89);
+
+  // Build 5: Warm patch introducing a brand-new function `bonus` called by `get_value` -> 12 + 87 = 99!
+  unitVal99 := buildTwoFuncValueChunk(a, 12, 87);
+  stream5 := concatChunks(a, unitMain.asBytes(), unitVal99.asBytes());
+  r5 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap));
+  expectEqual(r5.mode, LinkMode.Patched);
+  expectEqual(r5.patchedCount, (usize)2);
+  runAndExpectExitCode(a, binPath.asStr(), 99);
+}

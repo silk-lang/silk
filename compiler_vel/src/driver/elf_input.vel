@@ -1,0 +1,2556 @@
+//! Unified ELF64 x86-64 linker input model and parsers for the Linux direct linker
+//! (`driver.elf_input`).
+//!
+//! # When to use
+//! `driver.elf_link` consumes [`backend.x86_object.Fragment`] streams directly from memory
+//! alongside any native C/C++ relocatable objects (`.o`), static archives (`.a` / thin
+//! archives), shared libraries (`.so` and GNU linker scripts), and the built-in glibc 2.28 /
+//! `libgcc_s.so.1` virtual DSOs and x86-64 `_start` startup code.
+import backend.fragment_icf as fragment_icf
+import backend.fragment_icf { AddressSignificance }
+import backend.x86_encode as enc
+import backend.x86_encode { Alu, X86Mem }
+import backend.x86_helpers as x86_helpers
+import backend.x86_object as x86_object
+import backend.x86_object {
+  Fragment,
+  Function,
+  Object,
+  Pointer as ObjectPointer,
+  Relocation,
+  RelocationKind,
+  RodataJumpEntry,
+}
+import backend.x86_unwind as x86_unwind
+import backend.x86_unwind { UnwindInfo }
+import driver.linux_link as linux_link
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian as endian
+import std.fs { FsError }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+const USIZE_MAX: usize = ~(usize)0;
+
+/// A link-time input or resolution error raised by the direct ELF64 linker.
+pub owned struct LinkError {
+  pub detail: ByteBuf,
+};
+
+/// Unified error returned across `elf_input`, `elf_link`, and `elf_incremental`.
+pub enum ElfLinkError {
+  Link(LinkError),
+  Fs(FsError),
+  Alloc(AllocError),
+};
+
+impl ElfLinkError {
+  /// Formats a human-readable diagnostic message for this error.
+  pub fn describe(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return match self {
+      .Link(le) => ByteBuf.fromSlice(a, le.detail.asBytes()),
+      .Fs(_) => ByteBuf.fromStr(a, "filesystem error during direct ELF64 link"),
+      .Alloc(_) => ByteBuf.fromStr(a, "out of memory during direct ELF64 link"),
+    };
+  }
+}
+
+/// Builds an [`ElfLinkError.Link`] containing `detail` (or `.Alloc` on OOM).
+pub fn linkError(a: AllocRef, detail: &[u8]) -> ElfLinkError {
+  return match ByteBuf.fromSlice(a, detail) {
+    .Ok(buf) => ElfLinkError.Link((LinkError){ .detail = buf }),
+    .Err(e) => ElfLinkError.Alloc(e),
+  };
+}
+
+/// Builds an [`ElfLinkError.Link`] concatenating `prefix` and `suffix` (or `.Alloc` on OOM).
+pub fn linkError2(a: AllocRef, prefix: &[u8], suffix: &[u8]) -> ElfLinkError {
+  msg := match ByteBuf.fromSlice(a, prefix) {
+    .Ok(b) => b,
+    .Err(e) => { return ElfLinkError.Alloc(e); },
+  };
+  match msg.pushBytes(suffix) {
+    .Ok(_) => {},
+    .Err(e) => { return ElfLinkError.Alloc(e); },
+  };
+  return ElfLinkError.Link((LinkError){ .detail = msg });
+}
+
+/// Output section classification for one input section.
+pub enum SectionKind : u8 {
+  Text,
+  Rodata,
+  Data,
+  Bss,
+  Tdata,
+  Tbss,
+  InitArray,
+  FiniArray,
+  SilkFrames,
+  SilkSeen,
+  EhFrame,
+};
+
+/// `R_X86_64_NONE` (0).
+pub fn rNone() -> u64 { return 0ULL; }
+/// `R_X86_64_64` (1).
+pub fn r64() -> u64 { return 1ULL; }
+/// `R_X86_64_PC32` (2).
+pub fn rPc32() -> u64 { return 2ULL; }
+/// `R_X86_64_GOT32` (3).
+pub fn rGot32() -> u64 { return 3ULL; }
+/// `R_X86_64_PLT32` (4).
+pub fn rPlt32() -> u64 { return 4ULL; }
+/// `R_X86_64_COPY` (5).
+pub fn rCopy() -> u64 { return 5ULL; }
+/// `R_X86_64_GLOB_DAT` (6).
+pub fn rGlobDat() -> u64 { return 6ULL; }
+/// `R_X86_64_JUMP_SLOT` (7).
+pub fn rJumpSlot() -> u64 { return 7ULL; }
+/// `R_X86_64_RELATIVE` (8).
+pub fn rRelative() -> u64 { return 8ULL; }
+/// `R_X86_64_GOTPCREL` (9).
+pub fn rGotPcRel() -> u64 { return 9ULL; }
+/// `R_X86_64_32` (10).
+pub fn r32() -> u64 { return 10ULL; }
+/// `R_X86_64_32S` (11).
+pub fn r32S() -> u64 { return 11ULL; }
+/// `R_X86_64_TPOFF64` (18).
+pub fn rTpoff64() -> u64 { return 18ULL; }
+/// `R_X86_64_TLSGD` (19).
+pub fn rTlsGd() -> u64 { return 19ULL; }
+/// `R_X86_64_TLSLD` (20).
+pub fn rTlsLd() -> u64 { return 20ULL; }
+/// `R_X86_64_DTPOFF32` (21).
+pub fn rDtpoff32() -> u64 { return 21ULL; }
+/// `R_X86_64_GOTTPOFF` (22).
+pub fn rGotTpOff() -> u64 { return 22ULL; }
+/// `R_X86_64_TPOFF32` (23).
+pub fn rTpoff32() -> u64 { return 23ULL; }
+/// `R_X86_64_PC64` (24).
+pub fn rPc64() -> u64 { return 24ULL; }
+/// `R_X86_64_GOTOFF64` (25).
+pub fn rGotOff64() -> u64 { return 25ULL; }
+/// `R_X86_64_GOTPC32` (26).
+pub fn rGotPc32() -> u64 { return 26ULL; }
+/// `R_X86_64_GOT64` (27).
+pub fn rGot64() -> u64 { return 27ULL; }
+/// `R_X86_64_GOTPC64` (29).
+pub fn rGotPc64() -> u64 { return 29ULL; }
+/// `R_X86_64_SIZE32` (32).
+pub fn rSize32() -> u64 { return 32ULL; }
+/// `R_X86_64_SIZE64` (33).
+pub fn rSize64() -> u64 { return 33ULL; }
+/// `R_X86_64_GOTPCRELX` (41).
+pub fn rGotPcRelX() -> u64 { return 41ULL; }
+/// `R_X86_64_REX_GOTPCRELX` (42).
+pub fn rRexGotPcRelX() -> u64 { return 42ULL; }
+
+/// One relocation inside an [`InputSection`].
+pub owned struct InputReloc {
+  pub offset: u64,
+  pub relType: u64,
+  pub addend: i64,
+  /// When true, targets `(localSection, localOffset)` inside the same [`InputUnit`].
+  pub targetLocal: bool,
+  pub localSection: usize,
+  pub localOffset: u64,
+  /// Global symbol name when `!targetLocal`.
+  pub symbol: ByteBuf,
+};
+
+/// One loadable or unwind section contributed by an [`InputUnit`].
+pub owned struct InputSection {
+  pub kind: SectionKind,
+  pub alignment: u64,
+  pub data: ByteBuf,
+  pub memSize: u64,
+  pub relocs: Vec<InputReloc>,
+  /// Non-empty when this section belongs to an ELF COMDAT group (`SHT_GROUP`).
+  pub comdatGroup: ByteBuf,
+};
+
+/// One defined or common symbol exported by an [`InputUnit`].
+pub owned struct InputSymbol {
+  pub name: ByteBuf,
+  /// Index in `InputUnit.sections`, or `~(usize)0` for `SHN_COMMON` tentative definitions.
+  pub section: usize,
+  pub offset: u64,
+  pub size: u64,
+  pub alignment: u64,
+  pub isFunc: bool,
+  pub isTls: bool,
+  pub weak: bool,
+  pub hidden: bool,
+  pub common: bool,
+};
+
+/// Per-function metadata retained from `x86_object.Fragment` for DWARF `.debug_line` and
+/// incremental ELF patching.
+pub owned struct SilkFuncMeta {
+  /// Primary symbol name.
+  pub symbol: ByteBuf,
+  /// Optional exported C alias (empty if none or identical to `symbol`).
+  pub exported: ByteBuf,
+  /// High 64 bits of the SipHash-1-3 content digest.
+  pub digestHigh: u64,
+  /// Low 64 bits of the SipHash-1-3 content digest.
+  pub digestLow: u64,
+  /// Byte offset of the function body inside the unit's `.text` section.
+  pub textOff: u64,
+  /// Byte length of the function's machine code.
+  pub codeSize: u64,
+  /// Byte offset of the function's local `.rodata` slice inside the unit's `.rodata` section.
+  pub rodataOff: u64,
+  /// Byte length of the function's local `.rodata` slice (0 if none).
+  pub rodataSize: u64,
+  /// Byte offset of this function's FDE `initial_location` field inside the unit's `.eh_frame`.
+  pub fdeInitInOff: u64,
+  /// `(codeOffset, relativePlace)` pairs recorded by codegen for `.debug_line`.
+  pub locations: Vec<u64>,
+};
+
+/// Per-data-object metadata retained from `x86_object.Fragment` for incremental ELF patching.
+pub owned struct SilkObjMeta {
+  /// Object symbol name.
+  pub symbol: ByteBuf,
+  /// High 64 bits of the SipHash-1-3 content digest.
+  pub digestHigh: u64,
+  /// Low 64 bits of the SipHash-1-3 content digest.
+  pub digestLow: u64,
+  /// Section index inside `InputUnit.sections`.
+  pub section: usize,
+  /// Byte offset inside that section.
+  pub offset: u64,
+  /// Byte length of the object's image.
+  pub size: u64,
+  /// True when placed in `.tdata` (TLS).
+  pub isTls: bool,
+  /// True when placed in `silk_frames`.
+  pub isFramed: bool,
+  /// True when placed in `silk_seen`.
+  pub isSeen: bool,
+};
+
+/// Which DWARF section a [`DebugReloc`] is in or points into.
+pub enum DebugSection : u8 {
+  Info,
+  Abbrev,
+  Strings,
+  Line,
+};
+
+/// One relocation of an object's `.debug_info` or `.debug_line`: the `width` bytes at `offset`
+/// of section `within` take an address.
+pub struct DebugReloc {
+  pub within: DebugSection,
+  pub offset: u64,
+  /// 8 for `R_X86_64_64`, 4 for `R_X86_64_32`.
+  pub width: usize,
+  /// True when the address is `value` bytes into the unit's section `unitSection`
+  /// (`InputUnit.sections`); false when it is `value` bytes into the unit's part of the debug
+  /// section `debugSection`.
+  pub inUnitSection: bool,
+  pub unitSection: usize,
+  pub debugSection: DebugSection,
+  pub value: u64,
+};
+
+/// The DWARF v4 sections of one object file: `.debug_info`, `.debug_abbrev`, `.debug_str` and
+/// `.debug_line`, with the relocations of the first and the last. Empty for a unit without
+/// them, and for an object with DWARF sections other than these four (DWARF v5 from another
+/// compiler), whose debug information the linker leaves out whole.
+pub owned struct DebugInput {
+  pub info: ByteBuf,
+  pub abbrev: ByteBuf,
+  pub strings: ByteBuf,
+  pub line: ByteBuf,
+  pub relocs: Vec<DebugReloc>,
+};
+
+impl DebugInput {
+  /// No debug sections.
+  pub fn none(a: AllocRef) -> DebugInput {
+    d: DebugInput = {
+      .info = ByteBuf.new(a),
+      .abbrev = ByteBuf.new(a),
+      .strings = ByteBuf.new(a),
+      .line = ByteBuf.new(a),
+      .relocs = Vec<DebugReloc>.new(a),
+    };
+    return d;
+  }
+}
+
+/// One linkable unit (fragment batch, C/C++ `.o`, archive member, or synthetic startup).
+pub owned struct InputUnit {
+  pub name: ByteBuf,
+  pub sections: Vec<InputSection>,
+  pub symbols: Vec<InputSymbol>,
+  pub undefinedSymbols: Vec<ByteBuf>,
+  /// True for the `x86_object.Fragment` batch unit; false for native `.o`/`.a`/startup units.
+  pub isSilk: bool,
+  /// Per-function metadata populated when `isSilk == true`.
+  pub silkFunctions: Vec<SilkFuncMeta>,
+  /// Per-object metadata populated when `isSilk == true`.
+  pub silkObjects: Vec<SilkObjMeta>,
+  /// The unit's DWARF sections, when it is an object file that has ones the linker can carry.
+  pub debug: DebugInput,
+};
+
+/// One member inside a static archive (`.a`).
+pub owned struct ArchiveMember {
+  pub name: ByteBuf,
+  pub offset: usize,
+  pub size: usize,
+  pub isThin: bool,
+};
+
+/// Parsed static archive with O(1) symbol-to-member lookup for lazy extraction.
+pub owned struct ArchiveIndex {
+  pub path: ByteBuf,
+  pub dir: ByteBuf,
+  pub raw: ByteBuf,
+  pub isThin: bool,
+  pub members: Vec<ArchiveMember>,
+  pub symNames: Vec<ByteBuf>,
+  pub symMemberIdx: Vec<usize>,
+  pub symIndex: InternIndex,
+};
+
+/// One exported symbol of a shared library (real `.so` or virtual glibc DSO).
+pub owned struct DynamicExport {
+  pub name: ByteBuf,
+  pub version: ByteBuf,
+  pub size: u64,
+  pub isObject: bool,
+};
+
+/// Parsed shared library (`ET_DYN` or virtual glibc DSO) with O(1) export lookup.
+pub owned struct SharedLib {
+  pub soname: ByteBuf,
+  pub asNeeded: bool,
+  pub exports: Vec<DynamicExport>,
+  pub exportIndex: InternIndex,
+};
+
+/// One input directive parsed from a GNU linker script (`GROUP`, `INPUT`, `AS_NEEDED`).
+pub owned struct ScriptEntry {
+  pub path: ByteBuf,
+  pub asNeeded: bool,
+};
+
+/// Result of parsing a `.so` file, which may be an ELF shared object or a GNU linker script.
+pub enum SharedFile {
+  Library(SharedLib),
+  Script(Vec<ScriptEntry>),
+};
+
+// ---- Byte Reading & Slice Helpers ----
+fn subslice<'a>(src: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+  if (len == 0 || start >= src.len) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const avail := src.len - start;
+  const n := (len < avail) ? len : avail;
+  sl: &'a [u8] = { .ptr = &src[start], .len = n };
+  return sl;
+}
+
+fn readU16Le(data: &[u8], at: usize) -> u64 {
+  return (u64)endian.readU16Le(data, at);
+}
+
+fn readU32Le(data: &[u8], at: usize) -> u64 {
+  return (u64)endian.readU32Le(data, at);
+}
+
+fn readU32Be(data: &[u8], at: usize) -> u64 {
+  return (u64)endian.readU32Be(data, at);
+}
+
+fn readU64Le(data: &[u8], at: usize) -> u64 {
+  return endian.readU64Le(data, at);
+}
+
+fn readU64Be(data: &[u8], at: usize) -> u64 {
+  return endian.readU64Be(data, at);
+}
+
+fn readI64Le(data: &[u8], at: usize) -> i64 {
+  return endian.readI64Le(data, at);
+}
+
+fn cstrAt<'a>(table: &'a [u8], off: usize) -> &'a [u8] {
+  if (off >= table.len) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  end := off;
+  while (end < table.len && table[end] != 0) {
+    end = end + 1;
+  }
+  return subslice(table, off, end - off);
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn startsWith(s: &[u8], prefix: &[u8]) -> bool {
+  if (s.len < prefix.len) {
+    return false;
+  }
+  return sameBytes(subslice(s, 0, prefix.len), prefix);
+}
+
+fn debugSectionCode(name: &[u8]) -> usize {
+  if (sameBytes(name, ".debug_info")) { return 1; }
+  if (sameBytes(name, ".debug_abbrev")) { return 2; }
+  if (sameBytes(name, ".debug_str")) { return 3; }
+  if (sameBytes(name, ".debug_line")) { return 4; }
+  if (startsWith(name, ".debug_")) { return 5; }
+  return 0;
+}
+
+fn debugSectionOf(code: usize) -> DebugSection {
+  if (code == 1) { return DebugSection.Info; }
+  if (code == 2) { return DebugSection.Abbrev; }
+  if (code == 3) { return DebugSection.Strings; }
+  return DebugSection.Line;
+}
+
+fn padZero(out: &mut ByteBuf, align: u64) -> Result<bool, AllocError> {
+  if (align <= 1ULL) {
+    return .Ok(true);
+  }
+  const al := (usize)align;
+  const rem := out.len() % al;
+  if (rem == 0) {
+    return .Ok(true);
+  }
+  pad := al - rem;
+  while (pad > 0) {
+    try out.push(0);
+    pad = pad - 1;
+  }
+  return .Ok(true);
+}
+
+fn padNop(out: &mut ByteBuf, align: u64) -> Result<bool, AllocError> {
+  if (align <= 1ULL) {
+    return .Ok(true);
+  }
+  const al := (usize)align;
+  const rem := out.len() % al;
+  if (rem == 0) {
+    return .Ok(true);
+  }
+  pad := al - rem;
+  while (pad > 0) {
+    try out.push(0x90);
+    pad = pad - 1;
+  }
+  return .Ok(true);
+}
+
+// ---- 1. Direct x86_object.Fragment Ingestion (Zero .o Round-Trip) ----
+owned struct NameSet {
+  _alloc: AllocRef,
+  names: Vec<ByteBuf>,
+  index: InternIndex,
+};
+
+fn nameSetNew(a: AllocRef) -> NameSet {
+  s: NameSet = {
+    ._alloc = a,
+    .names = Vec<ByteBuf>.new(a),
+    .index = InternIndex.new(a),
+  };
+  return s;
+}
+
+fn nameSetInsert(set: &mut NameSet, name: &[u8]) -> Result<bool, AllocError> {
+  const hash := InternIndex.hashBytes(0ULL, name);
+  const existing := set.names.asSlice();
+  at := set.index.first(hash);
+  while (at != NO_ENTRY) {
+    if (sameBytes(existing[at].asBytes(), name)) {
+      return .Ok(false);
+    }
+    at = set.index.after(at);
+  }
+  _ := try set.index.record(hash);
+  try set.names.push(try ByteBuf.fromSlice(set._alloc, name));
+  return .Ok(true);
+}
+
+fn nameSetContains(set: &NameSet, name: &[u8]) -> bool {
+  const hash := InternIndex.hashBytes(0ULL, name);
+  const existing := set.names.asSlice();
+  at := set.index.first(hash);
+  while (at != NO_ENTRY) {
+    if (sameBytes(existing[at].asBytes(), name)) {
+      return true;
+    }
+    at = set.index.after(at);
+  }
+  return false;
+}
+
+/// Computes a deterministic 128-bit SipHash digest of an emitted x86-64 function (code, rodata,
+/// relocations, jump tables, target symbol names, and unwind metadata) for incremental change
+/// detection.
+pub fn hashFunction(f: &Function) -> ContentHash {
+  st := ContentHash.stream();
+  ContentHash.append(&mut st, f.symbol.asBytes());
+  ContentHash.appendWord(&mut st, 0ULL, 1);
+  ContentHash.append(&mut st, f.exported.asBytes());
+  ContentHash.appendWord(&mut st, (u64)f.code.len(), 8);
+  ContentHash.append(&mut st, f.code.asBytes());
+  ContentHash.appendWord(&mut st, (u64)f.rodata.len(), 8);
+  ContentHash.append(&mut st, f.rodata.asBytes());
+  const rels := f.relocations.asSlice();
+  const syms := f.symbols.asSlice();
+  ContentHash.appendWord(&mut st, (u64)rels.len, 8);
+  i: usize = 0;
+  while (i < rels.len) {
+    const r := &rels[i];
+    const kTag: u64 = match r.kind {
+      RelocationKind.Pc32 => 1ULL,
+      RelocationKind.Plt32 => 2ULL,
+      RelocationKind.Abs64 => 3ULL,
+      RelocationKind.GotPcRel => 4ULL,
+      RelocationKind.GotTpOff => 5ULL,
+      RelocationKind.LocalRodataPc32 => 6ULL,
+    };
+    ContentHash.appendWord(&mut st, (u64)r.offset, 8);
+    ContentHash.appendWord(&mut st, kTag, 1);
+    ContentHash.appendWord(&mut st, (u64)r.addend, 8);
+    if (r.target < syms.len) {
+      ContentHash.append(&mut st, syms[r.target].asBytes());
+    }
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    i = i + 1;
+  }
+  const jumps := f.rodataJumps.asSlice();
+  ContentHash.appendWord(&mut st, (u64)jumps.len, 8);
+  i = 0;
+  while (i < jumps.len) {
+    const je := jumps[i];
+    ContentHash.appendWord(&mut st, (u64)je.rodataOffset, 8);
+    ContentHash.appendWord(&mut st, (u64)je.tableOffset, 8);
+    ContentHash.appendWord(&mut st, (u64)je.targetCodeOffset, 8);
+    i = i + 1;
+  }
+  uFlag: u64 = f.unwind.hasFramePointer ? 1ULL : 0ULL;
+  if (f.align32) {
+    uFlag = uFlag | 2ULL;
+  }
+  ContentHash.appendWord(&mut st, uFlag, 1);
+  ContentHash.appendWord(&mut st, (u64)f.unwind.pushRbpEnd, 1);
+  ContentHash.appendWord(&mut st, (u64)f.unwind.movRbpEnd, 1);
+  ContentHash.appendWord(&mut st, f.unwind.savedCalleeMask, 8);
+  ContentHash.appendWord(&mut st, (u64)f.unwind.savesEnd, 1);
+  return ContentHash.finish(st);
+}
+
+/// Computes a deterministic 128-bit SipHash digest of an emitted data object (image, flags,
+/// alignment, and pointer relocations) for incremental change detection.
+pub fn hashObject(o: &Object) -> ContentHash {
+  st := ContentHash.stream();
+  ContentHash.append(&mut st, o.symbol.asBytes());
+  ContentHash.appendWord(&mut st, o.alignment, 8);
+  flags: u64 = 0ULL;
+  if (o.framed) { flags = flags | 1ULL; }
+  if (o.local) { flags = flags | 2ULL; }
+  if (o.readonly) { flags = flags | 4ULL; }
+  if (o.seen) { flags = flags | 8ULL; }
+  ContentHash.appendWord(&mut st, flags, 1);
+  ContentHash.appendWord(&mut st, (u64)o.image.len(), 8);
+  ContentHash.append(&mut st, o.image.asBytes());
+  const ptrs := o.pointers.asSlice();
+  ContentHash.appendWord(&mut st, (u64)ptrs.len, 8);
+  i: usize = 0;
+  while (i < ptrs.len) {
+    const p := &ptrs[i];
+    ContentHash.appendWord(&mut st, (u64)p.offset, 8);
+    ContentHash.appendWord(&mut st, p.addend, 8);
+    ContentHash.append(&mut st, p.symbol.asBytes());
+    ContentHash.appendWord(&mut st, 0ULL, 1);
+    i = i + 1;
+  }
+  return ContentHash.finish(st);
+}
+
+fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment) -> Result<InputUnit, AllocError> {
+  noAddrSig := AddressSignificance.none(a);
+  _ := try fragment_icf.foldX86Fragment(a, decoded, &noAddrSig);
+
+  weakFuncs := nameSetNew(a);
+  const wfSlice := decoded.weakFunctions.asSlice();
+  at: usize = 0;
+  while (at < wfSlice.len) {
+    _ := try nameSetInsert(&mut weakFuncs, wfSlice[at].asBytes());
+    at = at + 1;
+  }
+  weakObjs := nameSetNew(a);
+  const woSlice := decoded.weakObjects.asSlice();
+  at = 0;
+  while (at < woSlice.len) {
+    _ := try nameSetInsert(&mut weakObjs, woSlice[at].asBytes());
+    at = at + 1;
+  }
+
+  // Fixed section slots inside the Silk InputUnit:
+  //   0: .text
+  //   1: .rodata
+  //   2: .data
+  //   3: .tdata
+  //   4: silk_frames
+  //   5: .eh_frame
+  //   6: silk_seen
+  const secText: usize = 0;
+  const secRodata: usize = 1;
+  const secData: usize = 2;
+  const secTdata: usize = 3;
+  const secFrames: usize = 4;
+  const secSeen: usize = 6;
+
+  textData := ByteBuf.new(a);
+  textRelocs := Vec<InputReloc>.new(a);
+  rodataData := ByteBuf.new(a);
+  rodataRelocs := Vec<InputReloc>.new(a);
+  dataData := ByteBuf.new(a);
+  dataRelocs := Vec<InputReloc>.new(a);
+  tdataData := ByteBuf.new(a);
+  tdataRelocs := Vec<InputReloc>.new(a);
+  framesData := ByteBuf.new(a);
+  framesRelocs := Vec<InputReloc>.new(a);
+  ehData := ByteBuf.new(a);
+  ehRelocs := Vec<InputReloc>.new(a);
+  seenData := ByteBuf.new(a);
+  symbols := Vec<InputSymbol>.new(a);
+  silkFunctions := Vec<SilkFuncMeta>.new(a);
+  silkObjects := Vec<SilkObjMeta>.new(a);
+  seenDefs := nameSetNew(a);
+  textAlign: u64 = 16ULL;
+  rodataAlign: u64 = 16ULL;
+  dataAlign: u64 = 16ULL;
+  tdataAlign: u64 = 16ULL;
+
+  const funcs := decoded.functions.asSlice();
+  if (funcs.len > 0) {
+    try x86_unwind.appendCie(&mut ehData);
+  }
+
+  at = 0;
+  while (at < funcs.len) {
+    const f := &funcs[at];
+    const fName := f.symbol.asBytes();
+    if (try nameSetInsert(&mut seenDefs, fName)) {
+      const fnAlign: u64 = f.align32 ? 32ULL : 16ULL;
+      if (f.align32) {
+        textAlign = 32ULL;
+      }
+      try padNop(&mut textData, fnAlign);
+      const fnOff := (u64)textData.len();
+      const codeSlice := f.code.asBytes();
+      const fnSize := (u64)codeSlice.len;
+      try textData.pushBytes(codeSlice);
+
+      // Append function-local `.rodata` constants (32-byte aligned when >= 32B for YMM constants, else 16B).
+      localRoBase: u64 = 0ULL;
+      const roSlice := f.rodata.asBytes();
+      if (roSlice.len > 0) {
+        const fnRoAlign: u64 = (roSlice.len >= 32) ? 32ULL : 16ULL;
+        if (fnRoAlign > rodataAlign) {
+          rodataAlign = fnRoAlign;
+        }
+        try padZero(&mut rodataData, fnRoAlign);
+        localRoBase = (u64)rodataData.len();
+        try rodataData.pushBytes(roSlice);
+      }
+
+      const isWeak := nameSetContains(&weakFuncs, fName);
+      try symbols.push((InputSymbol){
+        .name = try ByteBuf.fromSlice(a, fName),
+        .section = secText,
+        .offset = fnOff,
+        .size = fnSize,
+        .alignment = fnAlign,
+        .isFunc = true,
+        .isTls = false,
+        .weak = isWeak,
+        .hidden = false,
+        .common = false,
+      });
+      const expName := f.exported.asBytes();
+      expAlias := ByteBuf.new(a);
+      if (expName.len > 0 && !sameBytes(expName, fName)) {
+        if (try nameSetInsert(&mut seenDefs, expName)) {
+          expAlias = try ByteBuf.fromSlice(a, expName);
+          try symbols.push((InputSymbol){
+            .name = try ByteBuf.fromSlice(a, expName),
+            .section = secText,
+            .offset = fnOff,
+            .size = fnSize,
+            .alignment = fnAlign,
+            .isFunc = true,
+            .isTls = false,
+            .weak = isWeak,
+            .hidden = false,
+            .common = false,
+          });
+        }
+      }
+
+      // Translate function relocations.
+      const fSyms := f.symbols.asSlice();
+      const rels := f.relocations.asSlice();
+      r: usize = 0;
+      while (r < rels.len) {
+        const rel := &rels[r];
+        const rOff := fnOff + (u64)rel.offset;
+        match rel.kind {
+          RelocationKind.LocalRodataPc32 => {
+            try textRelocs.push((InputReloc){
+              .offset = rOff,
+              .relType = rPc32(),
+              .addend = rel.addend - 4,
+              .targetLocal = true,
+              .localSection = secRodata,
+              .localOffset = localRoBase,
+              .symbol = ByteBuf.new(a),
+            });
+          },
+          _ => {
+            const rType: u64 = match rel.kind {
+              RelocationKind.Pc32 => rPc32(),
+              RelocationKind.Plt32 => rPlt32(),
+              RelocationKind.Abs64 => r64(),
+              RelocationKind.GotPcRel => rGotPcRel(),
+              RelocationKind.GotTpOff => rGotTpOff(),
+              RelocationKind.LocalRodataPc32 => rPc32(),
+            };
+            try textRelocs.push((InputReloc){
+              .offset = rOff,
+              .relType = rType,
+              .addend = rel.addend,
+              .targetLocal = false,
+              .localSection = 0,
+              .localOffset = 0ULL,
+              .symbol = try ByteBuf.fromSlice(a, fSyms[rel.target].asBytes()),
+            });
+          },
+        };
+        r = r + 1;
+      }
+
+      // Translate function-local `.rodata` PIC jump-table entries.
+      const fJumps := f.rodataJumps.asSlice();
+      j: usize = 0;
+      while (j < fJumps.len) {
+        const je := fJumps[j];
+        const addend := (i64)je.rodataOffset - (i64)je.tableOffset;
+        try rodataRelocs.push((InputReloc){
+          .offset = localRoBase + (u64)je.rodataOffset,
+          .relType = rPc32(),
+          .addend = addend,
+          .targetLocal = true,
+          .localSection = secText,
+          .localOffset = fnOff + (u64)je.targetCodeOffset,
+          .symbol = ByteBuf.new(a),
+        });
+        j = j + 1;
+      }
+
+      // Emit `.eh_frame` FDE targeting `(secText, fnOff)`.
+      const fdeInitOff := try x86_unwind.appendFde(&mut ehData, fnSize, f.unwind);
+      try ehRelocs.push((InputReloc){
+        .offset = (u64)fdeInitOff,
+        .relType = rPc32(),
+        .addend = 0,
+        .targetLocal = true,
+        .localSection = secText,
+        .localOffset = fnOff,
+        .symbol = ByteBuf.new(a),
+      });
+
+      const fHash := hashFunction(f);
+      const srcLocs := f.locations.asSlice();
+      locsCopy := try Vec<u64>.withCapacity(a, srcLocs.len);
+      li: usize = 0;
+      while (li < srcLocs.len) {
+        try locsCopy.push(srcLocs[li]);
+        li = li + 1;
+      }
+      try silkFunctions.push((SilkFuncMeta){
+        .symbol = try ByteBuf.fromSlice(a, fName),
+        .exported = expAlias,
+        .digestHigh = fHash.high,
+        .digestLow = fHash.low,
+        .textOff = fnOff,
+        .codeSize = fnSize,
+        .rodataOff = localRoBase,
+        .rodataSize = (u64)roSlice.len,
+        .fdeInitInOff = (u64)fdeInitOff,
+        .locations = locsCopy,
+      });
+    }
+    at = at + 1;
+  }
+
+  const objs := decoded.objects.asSlice();
+  at = 0;
+  while (at < objs.len) {
+    const o := &objs[at];
+    const oName := o.symbol.asBytes();
+    if (try nameSetInsert(&mut seenDefs, oName)) {
+      const align: u64 = (o.alignment == 0ULL) ? 1ULL : o.alignment;
+      const img := o.image.asBytes();
+      secIdx: usize = secData;
+      objOff: u64 = 0ULL;
+      if (o.framed) {
+        secIdx = secFrames;
+        try padZero(&mut framesData, align);
+        objOff = (u64)framesData.len();
+        try framesData.pushBytes(img);
+      } else if (o.seen) {
+        secIdx = secSeen;
+        try padZero(&mut seenData, align);
+        objOff = (u64)seenData.len();
+        try seenData.pushBytes(img);
+      } else if (o.local) {
+        secIdx = secTdata;
+        if (align > tdataAlign) {
+          tdataAlign = align;
+        }
+        try padZero(&mut tdataData, align);
+        objOff = (u64)tdataData.len();
+        try tdataData.pushBytes(img);
+      } else if (o.readonly) {
+        secIdx = secRodata;
+        if (align > rodataAlign) {
+          rodataAlign = align;
+        }
+        try padZero(&mut rodataData, align);
+        objOff = (u64)rodataData.len();
+        try rodataData.pushBytes(img);
+      } else {
+        secIdx = secData;
+        if (align > dataAlign) {
+          dataAlign = align;
+        }
+        try padZero(&mut dataData, align);
+        objOff = (u64)dataData.len();
+        try dataData.pushBytes(img);
+      }
+      try symbols.push((InputSymbol){
+        .name = try ByteBuf.fromSlice(a, oName),
+        .section = secIdx,
+        .offset = objOff,
+        .size = (u64)img.len,
+        .alignment = align,
+        .isFunc = false,
+        .isTls = o.local,
+        .weak = nameSetContains(&weakObjs, oName),
+        .hidden = false,
+        .common = false,
+      });
+
+      const oHash := hashObject(o);
+      try silkObjects.push((SilkObjMeta){
+        .symbol = try ByteBuf.fromSlice(a, oName),
+        .digestHigh = oHash.high,
+        .digestLow = oHash.low,
+        .section = secIdx,
+        .offset = objOff,
+        .size = (u64)img.len,
+        .isTls = o.local,
+        .isFramed = o.framed,
+        .isSeen = o.seen,
+      });
+
+      const ptrs := o.pointers.asSlice();
+      p: usize = 0;
+      while (p < ptrs.len) {
+        const ptr := &ptrs[p];
+        rel: InputReloc = {
+          .offset = objOff + (u64)ptr.offset,
+          .relType = r64(),
+          .addend = (i64)ptr.addend,
+          .targetLocal = false,
+          .localSection = 0,
+          .localOffset = 0ULL,
+          .symbol = try ByteBuf.fromSlice(a, ptr.symbol.asBytes()),
+        };
+        if (secIdx == secFrames) {
+          try framesRelocs.push(rel);
+        } else if (secIdx == secTdata) {
+          try tdataRelocs.push(rel);
+        } else if (secIdx == secRodata) {
+          try rodataRelocs.push(rel);
+        } else {
+          try dataRelocs.push(rel);
+        }
+        p = p + 1;
+      }
+    }
+    at = at + 1;
+  }
+
+  sections := try Vec<InputSection>.withCapacity(a, 7);
+  const textSz := (u64)textData.len();
+  const roSz := (u64)rodataData.len();
+  const dataSz := (u64)dataData.len();
+  const tdataSz := (u64)tdataData.len();
+  const framesSz := (u64)framesData.len();
+  const ehSz := (u64)ehData.len();
+  const seenSz := (u64)seenData.len();
+  try sections.push((InputSection){
+    .kind = SectionKind.Text,
+    .alignment = textAlign,
+    .data = textData,
+    .memSize = textSz,
+    .relocs = textRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.Rodata,
+    .alignment = rodataAlign,
+    .data = rodataData,
+    .memSize = roSz,
+    .relocs = rodataRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.Data,
+    .alignment = dataAlign,
+    .data = dataData,
+    .memSize = dataSz,
+    .relocs = dataRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.Tdata,
+    .alignment = tdataAlign,
+    .data = tdataData,
+    .memSize = tdataSz,
+    .relocs = tdataRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.SilkFrames,
+    .alignment = 8ULL,
+    .data = framesData,
+    .memSize = framesSz,
+    .relocs = framesRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.EhFrame,
+    .alignment = 8ULL,
+    .data = ehData,
+    .memSize = ehSz,
+    .relocs = ehRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.SilkSeen,
+    .alignment = 1ULL,
+    .data = seenData,
+    .memSize = seenSz,
+    .relocs = Vec<InputReloc>.new(a),
+    .comdatGroup = ByteBuf.new(a),
+  });
+
+  unit: InputUnit = {
+    .name = try ByteBuf.fromStr(a, "<silk>"),
+    .sections = sections,
+    .symbols = symbols,
+    .undefinedSymbols = Vec<ByteBuf>.new(a),
+    .isSilk = true,
+    .silkFunctions = silkFunctions,
+    .silkObjects = silkObjects,
+    .debug = DebugInput.none(a),
+  };
+  return .Ok(unit);
+}
+
+/// Decodes concatenated [`x86_object.Fragment`] records directly into an [`InputUnit`],
+/// deduplicating content-addressed functions and objects and emitting standard `.eh_frame`
+/// CIE/FDE records without round-tripping through an intermediate `.o` file.
+pub fn ingestFragments(a: AllocRef, fragments: &[u8]) -> Result<InputUnit, ElfLinkError> {
+  decoded := match x86_object.decode(a, fragments) {
+    .Ok(d) => d,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  if (decoded.refused.len() > 0) {
+    const first := &decoded.refused.asSlice()[0];
+    return .Err(linkError2(a, "direct x86-64 backend unsupported: ", first.asBytes()));
+  }
+  return match ingestDecodedFragment(a, &mut decoded) {
+    .Ok(u) => .Ok(u),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+// ---- 2. Relocatable ELF64 `.o` Parser (C / C++ Native Inputs) ----
+fn classifyElfSection(name: &[u8], shType: u64, flags: u64) -> Option<SectionKind> {
+  // SHF_ALLOC = 0x2, SHF_WRITE = 0x1, SHF_EXECINSTR = 0x4, SHF_TLS = 0x400
+  if ((flags & 0x2ULL) == 0ULL) {
+    return .None;
+  }
+  if (sameBytes(name, ".eh_frame")) { return .Some(SectionKind.EhFrame); }
+  if (sameBytes(name, "silk_frames")) { return .Some(SectionKind.SilkFrames); }
+  if (sameBytes(name, "silk_seen")) { return .Some(SectionKind.SilkSeen); }
+  // SHT_INIT_ARRAY = 14, SHT_FINI_ARRAY = 15
+  if (shType == 14ULL || startsWith(name, ".init_array") || startsWith(name, ".ctors")) {
+    return .Some(SectionKind.InitArray);
+  }
+  if (shType == 15ULL || startsWith(name, ".fini_array") || startsWith(name, ".dtors")) {
+    return .Some(SectionKind.FiniArray);
+  }
+  // SHT_NOBITS = 8
+  if ((flags & 0x400ULL) != 0ULL) {
+    if (shType == 8ULL) { return .Some(SectionKind.Tbss); }
+    return .Some(SectionKind.Tdata);
+  }
+  if (shType == 8ULL) { return .Some(SectionKind.Bss); }
+  if ((flags & 0x4ULL) != 0ULL) { return .Some(SectionKind.Text); }
+  if ((flags & 0x1ULL) != 0ULL) { return .Some(SectionKind.Data); }
+  return .Some(SectionKind.Rodata);
+}
+
+fn parseRelocatableBody(
+  a: AllocRef,
+  bytes: &[u8],
+  unitName: &[u8],
+  shoff: usize,
+  shentsize: usize,
+  shnum: usize,
+  shstrndx: usize,
+) -> Result<InputUnit, AllocError> {
+  const shstrHdr := shoff + shstrndx * shentsize;
+  const shstrOff := (usize)readU64Le(bytes, shstrHdr + 24);
+  const shstrSz := (usize)readU64Le(bytes, shstrHdr + 32);
+  const shstrtab := (shstrOff + shstrSz <= bytes.len) ? subslice(bytes, shstrOff, shstrSz) : subslice(bytes, 0, 0);
+
+  // Locate `.symtab` and its `.strtab` (and optional `SHT_SYMTAB_SHNDX`).
+  symtabSh: usize = USIZE_MAX;
+  symShndxSh: usize = USIZE_MAX;
+  s: usize = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const shType := readU32Le(bytes, hdr + 4);
+    if (shType == 2ULL) {
+      symtabSh = s;
+    } else if (shType == 18ULL) {
+      symShndxSh = s;
+    }
+    s = s + 1;
+  }
+
+  symtabOff: usize = 0;
+  symtabSz: usize = 0;
+  symEntSz: usize = 24;
+  symCount: usize = 0;
+  strtab := subslice(bytes, 0, 0);
+  symShndxOff: usize = 0;
+  if (symtabSh != USIZE_MAX) {
+    const hdr := shoff + symtabSh * shentsize;
+    symtabOff = (usize)readU64Le(bytes, hdr + 24);
+    symtabSz = (usize)readU64Le(bytes, hdr + 32);
+    const strSh := (usize)readU32Le(bytes, hdr + 40);
+    symEntSz = (usize)readU64Le(bytes, hdr + 56);
+    if (symEntSz < 24) {
+      symEntSz = 24;
+    }
+    symCount = symtabSz / symEntSz;
+    if (strSh < shnum) {
+      const sHdr := shoff + strSh * shentsize;
+      const sOff := (usize)readU64Le(bytes, sHdr + 24);
+      const sSz := (usize)readU64Le(bytes, sHdr + 32);
+      if (sOff + sSz <= bytes.len) {
+        strtab = subslice(bytes, sOff, sSz);
+      }
+    }
+  }
+  if (symShndxSh != USIZE_MAX) {
+    symShndxOff = (usize)readU64Le(bytes, shoff + symShndxSh * shentsize + 24);
+  }
+
+  // Collect COMDAT group names per member section index (`SHT_GROUP = 17`).
+  comdatForSec := try Vec<ByteBuf>.withCapacity(a, shnum);
+  s = 0;
+  while (s < shnum) {
+    try comdatForSec.push(ByteBuf.new(a));
+    s = s + 1;
+  }
+  s = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const shType := readU32Le(bytes, hdr + 4);
+    if (shType == 17ULL) {
+      const gOff := (usize)readU64Le(bytes, hdr + 24);
+      const gSz := (usize)readU64Le(bytes, hdr + 32);
+      const sigSym := (usize)readU32Le(bytes, hdr + 44);
+      if (gOff + 4 <= bytes.len && gSz >= 4 && (readU32Le(bytes, gOff) & 1ULL) != 0ULL) {
+        // GRP_COMDAT = 1; group signature is the name of symbol `sigSym`.
+        groupName := subslice(bytes, 0, 0);
+        if (sigSym < symCount) {
+          const symOff := symtabOff + sigSym * symEntSz;
+          const nameOff := (usize)readU32Le(bytes, symOff);
+          groupName = cstrAt(strtab, nameOff);
+        }
+        if (groupName.len > 0) {
+          gAt: usize = 4;
+          while (gAt + 4 <= gSz && gOff + gAt + 4 <= bytes.len) {
+            const member := (usize)readU32Le(bytes, gOff + gAt);
+            if (member < shnum) {
+              copied := try ByteBuf.fromSlice(a, groupName);
+              old := replace<ByteBuf>(&mut comdatForSec.asMutSlice()[member], copied);
+              _ := &old;
+            }
+            gAt = gAt + 4;
+          }
+        }
+      }
+    }
+    s = s + 1;
+  }
+
+  // Create InputSections for all kept allocatable sections and build `secMap`.
+  sections := Vec<InputSection>.new(a);
+  secMap := try Vec<usize>.withCapacity(a, shnum);
+  s = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const nameOff := (usize)readU32Le(bytes, hdr);
+    const shType := readU32Le(bytes, hdr + 4);
+    const flags := readU64Le(bytes, hdr + 8);
+    const shFileOff := (usize)readU64Le(bytes, hdr + 24);
+    const shSize := readU64Le(bytes, hdr + 32);
+    const shAlign := readU64Le(bytes, hdr + 48);
+    const secName := cstrAt(shstrtab, nameOff);
+    match classifyElfSection(secName, shType, flags) {
+      .Some(kind) => {
+        const idx := sections.len();
+        try secMap.push(idx);
+        payload := ByteBuf.new(a);
+        if (shType != 8ULL && shSize > 0ULL) {
+          const sz := (usize)shSize;
+          if (shFileOff + sz <= bytes.len) {
+            payload = try ByteBuf.fromSlice(a, subslice(bytes, shFileOff, sz));
+          }
+        }
+        const comdatSlice := comdatForSec.asSlice();
+        groupCopy := try ByteBuf.fromSlice(a, comdatSlice[s].asBytes());
+        try sections.push((InputSection){
+          .kind = kind,
+          .alignment = (shAlign == 0ULL) ? 1ULL : shAlign,
+          .data = payload,
+          .memSize = shSize,
+          .relocs = Vec<InputReloc>.new(a),
+          .comdatGroup = groupCopy,
+        });
+      },
+      .None => {
+        try secMap.push(USIZE_MAX);
+      },
+    };
+    s = s + 1;
+  }
+  const secMapSlice := secMap.asSlice();
+
+  // The DWARF sections, which are not loaded and so not among `sections`.
+  debug := DebugInput.none(a);
+  debugCodes := try Vec<usize>.withCapacity(a, shnum);
+  foreignDebug := false;
+  s = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const shType := readU32Le(bytes, hdr + 4);
+    const fileOff := (usize)readU64Le(bytes, hdr + 24);
+    const size := (usize)readU64Le(bytes, hdr + 32);
+    code: usize = (shType == 1ULL) ? debugSectionCode(cstrAt(shstrtab, (usize)readU32Le(bytes, hdr))) : 0;
+    if (fileOff + size > bytes.len) {
+      code = 0;
+    }
+    if (code == 5 && size != 0) {
+      foreignDebug = true;
+    }
+    if (code >= 1 && code <= 4) {
+      const payload := subslice(bytes, fileOff, size);
+      if (code == 1) {
+        try debug.info.pushBytes(payload);
+      } else if (code == 2) {
+        try debug.abbrev.pushBytes(payload);
+      } else if (code == 3) {
+        try debug.strings.pushBytes(payload);
+      } else {
+        try debug.line.pushBytes(payload);
+      }
+    }
+    try debugCodes.push(code);
+    s = s + 1;
+  }
+  const debugCodeSlice := debugCodes.asSlice();
+
+  // Parse ELF symbols: export defined Global/Weak/Common symbols, track Undefined symbols.
+  symbols := Vec<InputSymbol>.new(a);
+  undefinedSymbols := Vec<ByteBuf>.new(a);
+  sym: usize = 1;
+  while (sym < symCount) {
+    const off := symtabOff + sym * symEntSz;
+    if (off + 24 > bytes.len) {
+      break;
+    }
+    const nameOff := (usize)readU32Le(bytes, off);
+    const info := bytes[off + 4];
+    const other := bytes[off + 5];
+    const rawShndx := readU16Le(bytes, off + 6);
+    const stValue := readU64Le(bytes, off + 8);
+    const stSize := readU64Le(bytes, off + 16);
+    const bind := info >> 4;
+    const symType := info & 15;
+    const vis := other & 3;
+    shndx := (usize)rawShndx;
+    if (rawShndx == 0xFFFFULL && symShndxSh != USIZE_MAX) {
+      const xOff := symShndxOff + sym * 4;
+      if (xOff + 4 <= bytes.len) {
+        shndx = (usize)readU32Le(bytes, xOff);
+      }
+    }
+    const name := cstrAt(strtab, nameOff);
+    if (bind == 1 || bind == 2) {
+      // STB_GLOBAL (1) or STB_WEAK (2)
+      if (rawShndx == 0ULL) {
+        if (name.len > 0) {
+          try undefinedSymbols.push(try ByteBuf.fromSlice(a, name));
+        }
+      } else if (rawShndx == 0xFFF2ULL) {
+        // SHN_COMMON tentative BSS definition
+        if (name.len > 0) {
+          try symbols.push((InputSymbol){
+            .name = try ByteBuf.fromSlice(a, name),
+            .section = USIZE_MAX,
+            .offset = 0ULL,
+            .size = stSize,
+            .alignment = (stValue == 0ULL) ? 1ULL : stValue,
+            .isFunc = false,
+            .isTls = false,
+            .weak = bind == 2,
+            .hidden = vis == 2,
+            .common = true,
+          });
+        }
+      } else if (rawShndx < 0xFF00ULL && shndx < shnum && secMapSlice[shndx] != USIZE_MAX) {
+        if (name.len > 0) {
+          try symbols.push((InputSymbol){
+            .name = try ByteBuf.fromSlice(a, name),
+            .section = secMapSlice[shndx],
+            .offset = stValue,
+            .size = stSize,
+            .alignment = 1ULL,
+            .isFunc = symType == 2,
+            .isTls = symType == 6,
+            .weak = bind == 2,
+            .hidden = vis == 2,
+            .common = false,
+          });
+        }
+      }
+    }
+    sym = sym + 1;
+  }
+
+  // Parse all `SHT_RELA` (4) sections targeting our kept sections.
+  s = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const shType := readU32Le(bytes, hdr + 4);
+    if (shType == 4ULL) {
+      const targetSh := (usize)readU32Le(bytes, hdr + 44);
+      if (targetSh < shnum && (debugCodeSlice[targetSh] == 1 || debugCodeSlice[targetSh] == 4)) {
+        // Relocations of `.debug_info` and `.debug_line`: an address in one of the unit's
+        // sections, or an offset into one of its DWARF sections, each through a local symbol.
+        const rOff := (usize)readU64Le(bytes, hdr + 24);
+        const rSz := (usize)readU64Le(bytes, hdr + 32);
+        rEnt := (usize)readU64Le(bytes, hdr + 56);
+        if (rEnt < 24) {
+          rEnt = 24;
+        }
+        ri: usize = 0;
+        while (ri < rSz / rEnt) {
+          const eOff := rOff + ri * rEnt;
+          ri = ri + 1;
+          if (eOff + 24 > bytes.len) {
+            break;
+          }
+          const rInfo := readU64Le(bytes, eOff + 8);
+          const rType := rInfo & 0xFFFFFFFFULL;
+          const symIdx := (usize)(rInfo >> 32);
+          // R_X86_64_64 = 1, R_X86_64_32 = 10
+          if ((rType != 1ULL && rType != 10ULL) || symIdx >= symCount) {
+            continue;
+          }
+          const sOff := symtabOff + symIdx * symEntSz;
+          const sRawSh := readU16Le(bytes, sOff + 6);
+          sSh := (usize)sRawSh;
+          if (sRawSh == 0xFFFFULL && symShndxSh != USIZE_MAX) {
+            const xOff := symShndxOff + symIdx * 4;
+            if (xOff + 4 <= bytes.len) {
+              sSh = (usize)readU32Le(bytes, xOff);
+            }
+          }
+          if ((bytes[sOff + 4] >> 4) != 0 || sRawSh >= 0xFF00ULL || sSh >= shnum) {
+            continue;
+          }
+          const value := readU64Le(bytes, sOff + 8) + (u64)readI64Le(bytes, eOff + 16);
+          const inUnit := secMapSlice[sSh] != USIZE_MAX;
+          const code := debugCodeSlice[sSh];
+          if (!inUnit && (code < 1 || code > 4)) {
+            continue;
+          }
+          try debug.relocs.push((DebugReloc){
+            .within = debugSectionOf(debugCodeSlice[targetSh]),
+            .offset = readU64Le(bytes, eOff),
+            .width = (rType == 1ULL) ? 8 : 4,
+            .inUnitSection = inUnit,
+            .unitSection = inUnit ? secMapSlice[sSh] : 0,
+            .debugSection = debugSectionOf(code),
+            .value = value,
+          });
+        }
+      }
+      if (targetSh < shnum && secMapSlice[targetSh] != USIZE_MAX) {
+        const dstSecIdx := secMapSlice[targetSh];
+        const rOff := (usize)readU64Le(bytes, hdr + 24);
+        const rSz := (usize)readU64Le(bytes, hdr + 32);
+        rEnt := (usize)readU64Le(bytes, hdr + 56);
+        if (rEnt < 24) {
+          rEnt = 24;
+        }
+        const rCount := rSz / rEnt;
+        ri: usize = 0;
+        while (ri < rCount) {
+          const eOff := rOff + ri * rEnt;
+          if (eOff + 24 > bytes.len) {
+            break;
+          }
+          const relOffset := readU64Le(bytes, eOff);
+          const rInfo := readU64Le(bytes, eOff + 8);
+          const rAddend := readI64Le(bytes, eOff + 16);
+          const rType := rInfo & 0xFFFFFFFFULL;
+          const symIdx := (usize)(rInfo >> 32);
+          if (rType != rNone() && symIdx < symCount) {
+            const sOff := symtabOff + symIdx * symEntSz;
+            const sNameOff := (usize)readU32Le(bytes, sOff);
+            const sInfo := bytes[sOff + 4];
+            const sRawSh := readU16Le(bytes, sOff + 6);
+            const sVal := readU64Le(bytes, sOff + 8);
+            const sBind := sInfo >> 4;
+            sSh := (usize)sRawSh;
+            if (sRawSh == 0xFFFFULL && symShndxSh != USIZE_MAX) {
+              const xOff := symShndxOff + symIdx * 4;
+              if (xOff + 4 <= bytes.len) {
+                sSh = (usize)readU32Le(bytes, xOff);
+              }
+            }
+            if (sBind == 0) {
+              // STB_LOCAL: resolve directly to `(secMap[sSh], sVal)`.
+              if (sRawSh < 0xFF00ULL && sSh < shnum && secMapSlice[sSh] != USIZE_MAX) {
+                rel: InputReloc = {
+                  .offset = relOffset,
+                  .relType = rType,
+                  .addend = rAddend,
+                  .targetLocal = true,
+                  .localSection = secMapSlice[sSh],
+                  .localOffset = sVal,
+                  .symbol = ByteBuf.new(a),
+                };
+                try sections.asMutSlice()[dstSecIdx].relocs.push(rel);
+              }
+            } else {
+              const symName := cstrAt(strtab, sNameOff);
+              rel: InputReloc = {
+                .offset = relOffset,
+                .relType = rType,
+                .addend = rAddend,
+                .targetLocal = false,
+                .localSection = 0,
+                .localOffset = 0ULL,
+                .symbol = try ByteBuf.fromSlice(a, symName),
+              };
+              try sections.asMutSlice()[dstSecIdx].relocs.push(rel);
+            }
+          }
+          ri = ri + 1;
+        }
+      }
+    }
+    s = s + 1;
+  }
+
+  // Only DWARF v4 in exactly the four sections: anything else would be carried in part.
+  const dropDebug := foreignDebug || debug.info.len() < 11 || readU16Le(debug.info.asBytes(), 4) != 4ULL;
+  if (dropDebug) {
+    debug = DebugInput.none(a);
+  }
+  unit: InputUnit = {
+    .name = try ByteBuf.fromSlice(a, unitName),
+    .sections = sections,
+    .symbols = symbols,
+    .undefinedSymbols = undefinedSymbols,
+    .isSilk = false,
+    .silkFunctions = Vec<SilkFuncMeta>.new(a),
+    .silkObjects = Vec<SilkObjMeta>.new(a),
+    .debug = debug,
+  };
+  return .Ok(unit);
+}
+
+/// Parses a standard Linux x86-64 relocatable ELF64 object file (`.o`) into an [`InputUnit`].
+/// Handles COMDAT groups (`SHT_GROUP`), `SHN_COMMON` tentative definitions, `.init_array`,
+/// `.fini_array`, `.eh_frame`, TLS sections, and all `SHT_RELA` relocations.
+pub fn parseRelocatable(a: AllocRef, bytes: &[u8], unitName: &[u8]) -> Result<InputUnit, ElfLinkError> {
+  if (bytes.len < 64 || bytes[0] != 0x7F || bytes[1] != 0x45 || bytes[2] != 0x4C || bytes[3] != 0x46) {
+    return .Err(linkError2(a, "not an ELF file: ", unitName));
+  }
+  if (bytes[4] != 2 || bytes[5] != 1) {
+    return .Err(linkError2(a, "unsupported ELF class/endianness (need ELF64 little-endian): ", unitName));
+  }
+  const eType := readU16Le(bytes, 16);
+  const eMachine := readU16Le(bytes, 18);
+  if (eType != 1ULL || eMachine != 62ULL) {
+    return .Err(linkError2(a, "expected relocatable x86-64 ELF64 object: ", unitName));
+  }
+  const shoff := (usize)readU64Le(bytes, 40);
+  const shentsize := (usize)readU16Le(bytes, 58);
+  shnum := (usize)readU16Le(bytes, 60);
+  shstrndx := (usize)readU16Le(bytes, 62);
+  if (shentsize < 64 || shoff + 64 > bytes.len) {
+    return .Err(linkError2(a, "invalid ELF section header table: ", unitName));
+  }
+  // Handle extended section numbering (SHN_XINDEX / shnum == 0).
+  if (shnum == 0) {
+    shnum = (usize)readU64Le(bytes, shoff + 32);
+  }
+  if (shstrndx == 0xFFFF) {
+    shstrndx = (usize)readU32Le(bytes, shoff + 40);
+  }
+  if (shoff + shnum * shentsize > bytes.len) {
+    return .Err(linkError2(a, "truncated ELF section headers: ", unitName));
+  }
+  return match parseRelocatableBody(a, bytes, unitName, shoff, shentsize, shnum, shstrndx) {
+    .Ok(u) => .Ok(u),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+// ---- 3. Static Archive (`.a` / thin archive) Parser ----
+fn parseArDecimal(field: &[u8]) -> usize {
+  val: usize = 0;
+  i: usize = 0;
+  while (i < field.len && field[i] == 32) {
+    i = i + 1;
+  }
+  while (i < field.len && field[i] >= 48 && field[i] <= 57) {
+    val = val * 10 + (usize)(field[i] - 48);
+    i = i + 1;
+  }
+  return val;
+}
+
+fn trimArName<'a>(raw: &'a [u8]) -> &'a [u8] {
+  end := raw.len;
+  while (end > 0 && raw[end - 1] == 32) {
+    end = end - 1;
+  }
+  if (end > 0 && raw[end - 1] == 47) {
+    end = end - 1;
+  }
+  return subslice(raw, 0, end);
+}
+
+fn parseArchiveBody(
+  a: AllocRef,
+  bytes: &[u8],
+  path: &[u8],
+  dir: &[u8],
+  isThin: bool,
+) -> Result<ArchiveIndex, AllocError> {
+  members := Vec<ArchiveMember>.new(a);
+  memberHdrOffsets := Vec<usize>.new(a);
+  symNames := Vec<ByteBuf>.new(a);
+  symMemberIdx := Vec<usize>.new(a);
+  symIndex := InternIndex.new(a);
+
+  symtabData := subslice(bytes, 0, 0);
+  symtabIs64 := false;
+  extNames := subslice(bytes, 0, 0);
+
+  // First pass: walk archive member headers to capture `/`, `/SYM64/`, `//`, and object members.
+  pos: usize = 8;
+  while (pos + 60 <= bytes.len) {
+    if (bytes[pos + 58] != 96 || bytes[pos + 59] != 10) {
+      break;
+    }
+    const rawName := subslice(bytes, pos, 16);
+    const memberSz := parseArDecimal(subslice(bytes, pos + 48, 10));
+    const payloadPos := pos + 60;
+    const trimmed := trimArName(rawName);
+    const isSym32 := rawName[0] == 47 && rawName[1] == 32;
+    const isSym64 := sameBytes(trimmed, "/SYM64");
+    const isExt := rawName[0] == 47 && rawName[1] == 47 && rawName[2] == 32;
+    if (isSym32) {
+      if (payloadPos + memberSz <= bytes.len) {
+        symtabData = subslice(bytes, payloadPos, memberSz);
+        symtabIs64 = false;
+      }
+    } else if (isSym64) {
+      if (payloadPos + memberSz <= bytes.len) {
+        symtabData = subslice(bytes, payloadPos, memberSz);
+        symtabIs64 = true;
+      }
+    } else if (isExt) {
+      if (payloadPos + memberSz <= bytes.len) {
+        extNames = subslice(bytes, payloadPos, memberSz);
+      }
+    } else {
+      // Regular or thin archive object member.
+      mName := ByteBuf.new(a);
+      if (rawName[0] == 47 && rawName[1] >= 48 && rawName[1] <= 57) {
+        const nameOff := parseArDecimal(subslice(rawName, 1, 15));
+        if (nameOff < extNames.len) {
+          end := nameOff;
+          while (end < extNames.len && extNames[end] != 10 && extNames[end] != 47 && extNames[end] != 0) {
+            end = end + 1;
+          }
+          mName = try ByteBuf.fromSlice(a, subslice(extNames, nameOff, end - nameOff));
+        }
+      } else {
+        mName = try ByteBuf.fromSlice(a, trimmed);
+      }
+      try memberHdrOffsets.push(pos);
+      try members.push((ArchiveMember){
+        .name = mName,
+        .offset = isThin ? 0 : payloadPos,
+        .size = memberSz,
+        .isThin = isThin,
+      });
+    }
+    if (isThin && !isSym32 && !isSym64 && !isExt) {
+      pos = payloadPos;
+    } else {
+      pos = payloadPos + memberSz;
+      if ((pos & (usize)1) != 0) {
+        pos = pos + 1;
+      }
+    }
+  }
+
+  // Second pass: index the archive symbol table (`/` or `/SYM64/`) mapping symbol -> member index.
+  const hdrOffs := memberHdrOffsets.asSlice();
+  if (symtabData.len >= 4) {
+    const entrySize: usize = symtabIs64 ? 8 : 4;
+    const count: usize = symtabIs64
+      ? ((symtabData.len >= 8) ? (usize)readU64Be(symtabData, 0) : 0)
+      : (usize)readU32Be(symtabData, 0);
+    const namesStart := entrySize + count * entrySize;
+    if (namesStart <= symtabData.len) {
+      nameAt := namesStart;
+      i: usize = 0;
+      while (i < count && nameAt < symtabData.len) {
+        const targetHdr: usize = symtabIs64
+          ? (usize)readU64Be(symtabData, entrySize + i * 8)
+          : (usize)readU32Be(symtabData, entrySize + i * 4);
+        const sName := cstrAt(symtabData, nameAt);
+        nameAt = nameAt + sName.len + 1;
+        // Binary search `hdrOffs` (strictly ascending) for `targetHdr`.
+        lo: usize = 0;
+        hi := hdrOffs.len;
+        while (lo < hi) {
+          const mid := lo + (hi - lo) / 2;
+          if (hdrOffs[mid] < targetHdr) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        if (lo < hdrOffs.len && hdrOffs[lo] == targetHdr && sName.len > 0) {
+          const hash := InternIndex.hashBytes(0ULL, sName);
+          _ := try symIndex.record(hash);
+          try symNames.push(try ByteBuf.fromSlice(a, sName));
+          try symMemberIdx.push(lo);
+        }
+        i = i + 1;
+      }
+    }
+  }
+
+  idx: ArchiveIndex = {
+    .path = try ByteBuf.fromSlice(a, path),
+    .dir = try ByteBuf.fromSlice(a, dir),
+    .raw = isThin ? ByteBuf.new(a) : try ByteBuf.fromSlice(a, bytes),
+    .isThin = isThin,
+    .members = members,
+    .symNames = symNames,
+    .symMemberIdx = symMemberIdx,
+    .symIndex = symIndex,
+  };
+  return .Ok(idx);
+}
+
+/// Parses a GNU or thin static archive (`.a`) into an [`ArchiveIndex`] for lazy member extraction.
+pub fn parseArchive(a: AllocRef, bytes: &[u8], path: &[u8], dir: &[u8]) -> Result<ArchiveIndex, ElfLinkError> {
+  const isRegular := startsWith(bytes, "!<arch>\n");
+  const isThin := startsWith(bytes, "!<thin>\n");
+  if (!isRegular && !isThin) {
+    return .Err(linkError2(a, "not a valid static archive: ", path));
+  }
+  return match parseArchiveBody(a, bytes, path, dir, isThin) {
+    .Ok(idx) => .Ok(idx),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+/// Looks up `symbol` in `archive` and returns the defining member index if present.
+pub fn archiveLookup(archive: &ArchiveIndex, symbol: &[u8]) -> Option<usize> {
+  const hash := InternIndex.hashBytes(0ULL, symbol);
+  const names := archive.symNames.asSlice();
+  const idxs := archive.symMemberIdx.asSlice();
+  at := archive.symIndex.first(hash);
+  while (at != NO_ENTRY) {
+    if (sameBytes(names[at].asBytes(), symbol)) {
+      return .Some(idxs[at]);
+    }
+    at = archive.symIndex.after(at);
+  }
+  return .None;
+}
+
+// ---- 4. Shared Object (`.so`) & GNU Linker Script Parser ----
+/// Looks up `symbol` in a [`SharedLib`] in O(1) amortized time.
+pub fn sharedLibLookup(lib: &SharedLib, symbol: &[u8]) -> Option<usize> {
+  const hash := InternIndex.hashBytes(0ULL, symbol);
+  const exports := lib.exports.asSlice();
+  at := lib.exportIndex.first(hash);
+  while (at != NO_ENTRY) {
+    if (sameBytes(exports[at].name.asBytes(), symbol)) {
+      return .Some(at);
+    }
+    at = lib.exportIndex.after(at);
+  }
+  return .None;
+}
+
+fn isScriptSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn isScriptDelim(b: u8) -> bool {
+  return isScriptSpace(b) || b == 40 || b == 41 || b == 44 || b == 59;
+}
+
+fn parseLinkerScript(a: AllocRef, bytes: &[u8], defaultAsNeeded: bool) -> Result<Vec<ScriptEntry>, AllocError> {
+  entries := Vec<ScriptEntry>.new(a);
+  at: usize = 0;
+  inGroupDepth: usize = 0;
+  asNeededDepth: usize = 0;
+  expectAsNeededParen := false;
+  expectGroupParen := false;
+  skipParen := false;
+  skipDepth: usize = 0;
+  while (at < bytes.len) {
+    // Skip whitespace and `/* ... */` or `# ...` comments.
+    if (isScriptSpace(bytes[at])) {
+      at = at + 1;
+      continue;
+    }
+    if (at + 1 < bytes.len && bytes[at] == 47 && bytes[at + 1] == 42) {
+      at = at + 2;
+      while (at + 1 < bytes.len && !(bytes[at] == 42 && bytes[at + 1] == 47)) {
+        at = at + 1;
+      }
+      if (at + 1 < bytes.len) {
+        at = at + 2;
+      }
+      continue;
+    }
+    if (bytes[at] == 35) {
+      while (at < bytes.len && bytes[at] != 10) {
+        at = at + 1;
+      }
+      continue;
+    }
+    if (bytes[at] == 40) {
+      if (skipParen) {
+        skipDepth = skipDepth + 1;
+        skipParen = false;
+      } else if (expectAsNeededParen) {
+        asNeededDepth = asNeededDepth + 1;
+        expectAsNeededParen = false;
+      } else if (expectGroupParen) {
+        inGroupDepth = inGroupDepth + 1;
+        expectGroupParen = false;
+      }
+      at = at + 1;
+      continue;
+    }
+    if (bytes[at] == 41) {
+      if (skipDepth > 0) {
+        skipDepth = skipDepth - 1;
+      } else if (asNeededDepth > 0) {
+        asNeededDepth = asNeededDepth - 1;
+      } else if (inGroupDepth > 0) {
+        inGroupDepth = inGroupDepth - 1;
+      }
+      at = at + 1;
+      continue;
+    }
+    if (bytes[at] == 44 || bytes[at] == 59) {
+      at = at + 1;
+      continue;
+    }
+    // Read quoted or bare token.
+    tokStart := at;
+    tokEnd := at;
+    if (bytes[at] == 34) {
+      tokStart = at + 1;
+      at = tokStart;
+      while (at < bytes.len && bytes[at] != 34) {
+        at = at + 1;
+      }
+      tokEnd = at;
+      if (at < bytes.len) {
+        at = at + 1;
+      }
+    } else {
+      while (at < bytes.len && !isScriptDelim(bytes[at])) {
+        at = at + 1;
+      }
+      tokEnd = at;
+    }
+    const tok := subslice(bytes, tokStart, tokEnd - tokStart);
+    if (skipDepth > 0) {
+      continue;
+    }
+    if (sameBytes(tok, "OUTPUT_FORMAT") || sameBytes(tok, "EXTERN")) {
+      skipParen = true;
+    } else if (sameBytes(tok, "GROUP") || sameBytes(tok, "INPUT")) {
+      expectGroupParen = true;
+    } else if (sameBytes(tok, "AS_NEEDED")) {
+      expectAsNeededParen = true;
+    } else if (inGroupDepth > 0 && tok.len > 0) {
+      try entries.push((ScriptEntry){
+        .path = try ByteBuf.fromSlice(a, tok),
+        .asNeeded = defaultAsNeeded || asNeededDepth > 0,
+      });
+    }
+  }
+  return .Ok(entries);
+}
+
+fn parseSharedObjectBody(
+  a: AllocRef,
+  bytes: &[u8],
+  fallbackName: &[u8],
+  asNeeded: bool,
+  shoff: usize,
+  shentsize: usize,
+  shnum: usize,
+) -> Result<SharedFile, AllocError> {
+  dynsymSh: usize = USIZE_MAX;
+  dynamicSh: usize = USIZE_MAX;
+  versymSh: usize = USIZE_MAX;
+  verdefSh: usize = USIZE_MAX;
+  s: usize = 0;
+  while (s < shnum) {
+    const hdr := shoff + s * shentsize;
+    const shType := readU32Le(bytes, hdr + 4);
+    if (shType == 11ULL) {
+      dynsymSh = s; // SHT_DYNSYM
+    } else if (shType == 6ULL) {
+      dynamicSh = s; // SHT_DYNAMIC
+    } else if (shType == 0x6FFFFFFFULL) {
+      versymSh = s; // SHT_GNU_versym
+    } else if (shType == 0x6FFFFFFDULL) {
+      verdefSh = s; // SHT_GNU_verdef
+    }
+    s = s + 1;
+  }
+
+  dynstr := subslice(bytes, 0, 0);
+  dynsymOff: usize = 0;
+  dynsymEnt: usize = 24;
+  dynsymCount: usize = 0;
+  if (dynsymSh != USIZE_MAX) {
+    const hdr := shoff + dynsymSh * shentsize;
+    dynsymOff = (usize)readU64Le(bytes, hdr + 24);
+    const sz := (usize)readU64Le(bytes, hdr + 32);
+    const strSh := (usize)readU32Le(bytes, hdr + 40);
+    dynsymEnt = (usize)readU64Le(bytes, hdr + 56);
+    if (dynsymEnt < 24) {
+      dynsymEnt = 24;
+    }
+    dynsymCount = sz / dynsymEnt;
+    if (strSh < shnum) {
+      const sHdr := shoff + strSh * shentsize;
+      const sOff := (usize)readU64Le(bytes, sHdr + 24);
+      const sSz := (usize)readU64Le(bytes, sHdr + 32);
+      if (sOff + sSz <= bytes.len) {
+        dynstr = subslice(bytes, sOff, sSz);
+      }
+    }
+  }
+
+  // Extract `DT_SONAME` (14) from `SHT_DYNAMIC`.
+  soname := try ByteBuf.fromSlice(a, fallbackName);
+  if (dynamicSh != USIZE_MAX) {
+    const hdr := shoff + dynamicSh * shentsize;
+    const dOff := (usize)readU64Le(bytes, hdr + 24);
+    const dSz := (usize)readU64Le(bytes, hdr + 32);
+    dAt: usize = 0;
+    while (dAt + 16 <= dSz && dOff + dAt + 16 <= bytes.len) {
+      const tag := readU64Le(bytes, dOff + dAt);
+      const val := readU64Le(bytes, dOff + dAt + 8);
+      if (tag == 0ULL) {
+        break;
+      }
+      if (tag == 14ULL) {
+        const name := cstrAt(dynstr, (usize)val);
+        if (name.len > 0) {
+          soname = try ByteBuf.fromSlice(a, name);
+        }
+      }
+      dAt = dAt + 16;
+    }
+  }
+
+  // Parse `SHT_GNU_verdef` mapping version index (`vd_ndx`) -> version string.
+  verNames := Vec<ByteBuf>.new(a);
+  if (verdefSh != USIZE_MAX) {
+    const hdr := shoff + verdefSh * shentsize;
+    const vOff := (usize)readU64Le(bytes, hdr + 24);
+    const vSz := (usize)readU64Le(bytes, hdr + 32);
+    vAt: usize = 0;
+    while (vAt + 20 <= vSz && vOff + vAt + 20 <= bytes.len) {
+      const vdNdx := (usize)readU16Le(bytes, vOff + vAt + 4);
+      const vdAux := (usize)readU32Le(bytes, vOff + vAt + 12);
+      const vdNext := (usize)readU32Le(bytes, vOff + vAt + 16);
+      if (vAt + vdAux + 8 <= vSz && vOff + vAt + vdAux + 8 <= bytes.len) {
+        const vdaName := (usize)readU32Le(bytes, vOff + vAt + vdAux);
+        const name := cstrAt(dynstr, vdaName);
+        while (verNames.len() <= vdNdx) {
+          try verNames.push(ByteBuf.new(a));
+        }
+        copied := try ByteBuf.fromSlice(a, name);
+        old := replace<ByteBuf>(&mut verNames.asMutSlice()[vdNdx], copied);
+        _ := &old;
+      }
+      if (vdNext == 0) {
+        break;
+      }
+      vAt = vAt + vdNext;
+    }
+  }
+  const verNameSlice := verNames.asSlice();
+
+  versymOff: usize = 0;
+  hasVersym := false;
+  if (versymSh != USIZE_MAX) {
+    versymOff = (usize)readU64Le(bytes, shoff + versymSh * shentsize + 24);
+    hasVersym = true;
+  }
+
+  exports := Vec<DynamicExport>.new(a);
+  exportIndex := InternIndex.new(a);
+  i: usize = 1;
+  while (i < dynsymCount) {
+    const off := dynsymOff + i * dynsymEnt;
+    if (off + 24 > bytes.len) {
+      break;
+    }
+    const nameOff := (usize)readU32Le(bytes, off);
+    const info := bytes[off + 4];
+    const shndx := readU16Le(bytes, off + 6);
+    const stSize := readU64Le(bytes, off + 16);
+    const bind := info >> 4;
+    const symType := info & 15;
+    if (shndx != 0ULL && (bind == 1 || bind == 2)) {
+      const name := cstrAt(dynstr, nameOff);
+      if (name.len > 0) {
+        skipHidden := false;
+        ver := ByteBuf.new(a);
+        if (hasVersym && versymOff + i * 2 + 2 <= bytes.len) {
+          const rawVer := readU16Le(bytes, versymOff + i * 2);
+          if ((rawVer & 0x8000ULL) != 0ULL) {
+            // Non-default hidden historical version (`foo@GLIBC_2.2.5`, not `@@`); skip for unversioned binding.
+            skipHidden = true;
+          } else {
+            const vIdx := (usize)(rawVer & 0x7FFFULL);
+            if (vIdx >= 2 && vIdx < verNameSlice.len) {
+              ver = try ByteBuf.fromSlice(a, verNameSlice[vIdx].asBytes());
+            }
+          }
+        }
+        if (!skipHidden) {
+          const hash := InternIndex.hashBytes(0ULL, name);
+          _ := try exportIndex.record(hash);
+          try exports.push((DynamicExport){
+            .name = try ByteBuf.fromSlice(a, name),
+            .version = ver,
+            .size = stSize,
+            .isObject = symType == 1,
+          });
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  lib: SharedLib = {
+    .soname = soname,
+    .asNeeded = asNeeded,
+    .exports = exports,
+    .exportIndex = exportIndex,
+  };
+  return .Ok(SharedFile.Library(lib));
+}
+
+/// Parses either a real ELF64 shared library (`.so`, extracting `DT_SONAME`, `.dynsym`,
+/// `.gnu.version`, and `.gnu.version_d`) or a GNU linker script (`GROUP`/`INPUT`/`AS_NEEDED`).
+pub fn parseSharedObject(
+  a: AllocRef,
+  bytes: &[u8],
+  fallbackName: &[u8],
+  asNeeded: bool,
+) -> Result<SharedFile, ElfLinkError> {
+  if (bytes.len < 64 || bytes[0] != 0x7F || bytes[1] != 0x45 || bytes[2] != 0x4C || bytes[3] != 0x46) {
+    entries := match parseLinkerScript(a, bytes, asNeeded) {
+      .Ok(e) => e,
+      .Err(err) => { return .Err(.Alloc(err)); },
+    };
+    if (entries.len() > 0) {
+      return .Ok(SharedFile.Script(entries));
+    }
+    return .Err(linkError2(a, "unrecognized shared library or linker script: ", fallbackName));
+  }
+  if (bytes[4] != 2 || bytes[5] != 1 || readU16Le(bytes, 16) != 3ULL || readU16Le(bytes, 18) != 62ULL) {
+    return .Err(linkError2(a, "expected x86-64 ELF64 shared object: ", fallbackName));
+  }
+  const shoff := (usize)readU64Le(bytes, 40);
+  const shentsize := (usize)readU16Le(bytes, 58);
+  const shnum := (usize)readU16Le(bytes, 60);
+  if (shentsize < 64 || shoff + shnum * shentsize > bytes.len) {
+    return .Err(linkError2(a, "invalid section headers in shared object: ", fallbackName));
+  }
+  return match parseSharedObjectBody(a, bytes, fallbackName, asNeeded, shoff, shentsize, shnum) {
+    .Ok(sf) => .Ok(sf),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+// ---- 5. Built-In Virtual glibc 2.28 + libgcc_s.so.1 DSOs & Native x86-64 Startup ----
+fn nextSpace(line: &[u8], start: usize) -> usize {
+  at := start;
+  while (at < line.len && line[at] != 32) {
+    at = at + 1;
+  }
+  return at;
+}
+
+/// Builds the 5 virtual Linux x86-64 system shared libraries (`libc.so.6`, `libpthread.so.0`,
+/// `libm.so.6`, `libdl.so.2`, `libgcc_s.so.1`) directly in memory from [`linux_link.symbols`],
+/// eliminating Clang stub compilation completely.
+pub fn virtualGlibcLibraries(a: AllocRef) -> Result<Vec<SharedLib>, AllocError> {
+  const libNames := linux_link.libraries();
+  libs := try Vec<SharedLib>.withCapacity(a, libNames.len);
+  li: usize = 0;
+  while (li < libNames.len) {
+    try libs.push((SharedLib){
+      .soname = try ByteBuf.fromSlice(a, libNames[li]),
+      .asNeeded = true,
+      .exports = Vec<DynamicExport>.new(a),
+      .exportIndex = InternIndex.new(a),
+    });
+    li = li + 1;
+  }
+
+  const table: &[u8] = linux_link.symbols();
+  start: usize = 0;
+  while (start < table.len) {
+    end := start;
+    while (end < table.len && table[end] != 10) {
+      end = end + 1;
+    }
+    const line := subslice(table, start, end - start);
+    start = end + 1;
+
+    pos: usize = 0;
+    while (pos < line.len && line[pos] == 32) {
+      pos = pos + 1;
+    }
+    if (pos >= line.len) {
+      continue;
+    }
+    tokEnd := nextSpace(line, pos);
+    const first := subslice(line, pos, tokEnd - pos);
+    if (sameBytes(first, "aarch64")) {
+      continue;
+    }
+    if (sameBytes(first, "x86_64")) {
+      pos = tokEnd + 1;
+      while (pos < line.len && line[pos] == 32) {
+        pos = pos + 1;
+      }
+      tokEnd = nextSpace(line, pos);
+    }
+    const libName := subslice(line, pos, tokEnd - pos);
+    pos = tokEnd + 1;
+    while (pos < line.len && line[pos] == 32) {
+      pos = pos + 1;
+    }
+    const verEnd := nextSpace(line, pos);
+    if (verEnd <= pos + 1) {
+      continue;
+    }
+    // Strip trailing `:` from version token.
+    const ver := subslice(line, pos, verEnd - pos - 1);
+
+    // Find matching library slot.
+    targetLib: usize = USIZE_MAX;
+    li = 0;
+    while (li < libNames.len) {
+      if (sameBytes(libNames[li], libName)) {
+        targetLib = li;
+        break;
+      }
+      li = li + 1;
+    }
+    if (targetLib == USIZE_MAX) {
+      continue;
+    }
+
+    symPos := verEnd + 1;
+    while (symPos < line.len) {
+      while (symPos < line.len && line[symPos] == 32) {
+        symPos = symPos + 1;
+      }
+      if (symPos >= line.len) {
+        break;
+      }
+      const symEnd := nextSpace(line, symPos);
+      const tok := subslice(line, symPos, symEnd - symPos);
+      symPos = symEnd + 1;
+
+      eq: usize = 0;
+      while (eq < tok.len && tok[eq] != 61) {
+        eq = eq + 1;
+      }
+      const sName := subslice(tok, 0, eq);
+      objSz: u64 = 0ULL;
+      if (eq < tok.len) {
+        d := eq + 1;
+        while (d < tok.len) {
+          objSz = objSz * 10ULL + (u64)(tok[d] - 48);
+          d = d + 1;
+        }
+      }
+      const hash := InternIndex.hashBytes(0ULL, sName);
+      libsMut := libs.asMutSlice();
+      _ := try libsMut[targetLib].exportIndex.record(hash);
+      try libsMut[targetLib].exports.push((DynamicExport){
+        .name = try ByteBuf.fromSlice(a, sName),
+        .version = try ByteBuf.fromSlice(a, ver),
+        .size = objSz,
+        .isObject = objSz > 0ULL,
+      });
+    }
+  }
+  return .Ok(libs);
+}
+
+/// Emits the native x86-64 Linux startup [`InputUnit`] defining `_start`, `silk_gnu_initialize`,
+/// and `__dso_handle` (matching [`linux_link.startSource`]) without invoking Clang.
+pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocError> {
+  code := ByteBuf.new(a);
+  relocs := Vec<InputReloc>.new(a);
+  data := ByteBuf.new(a);
+  dataRelocs := Vec<InputReloc>.new(a);
+  symbols := Vec<InputSymbol>.new(a);
+
+  // Weak hidden `__dso_handle` in `.data` (8 bytes holding its own address).
+  const zero8: [8]u8 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  zero8Slice: &[u8] = { .ptr = &zero8[0], .len = 8 };
+  try data.pushBytes(zero8Slice);
+  try symbols.push((InputSymbol){
+    .name = try ByteBuf.fromStr(a, "__dso_handle"),
+    .section = 1,
+    .offset = 0ULL,
+    .size = 8ULL,
+    .alignment = 8ULL,
+    .isFunc = false,
+    .isTls = false,
+    .weak = true,
+    .hidden = true,
+    .common = false,
+  });
+  try dataRelocs.push((InputReloc){
+    .offset = 0ULL,
+    .relType = r64(),
+    .addend = 0,
+    .targetLocal = false,
+    .localSection = 0,
+    .localOffset = 0ULL,
+    .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
+  });
+
+  if (includeEntry) {
+    // 1. `silk_gnu_initialize(int argc, char **argv, char **envp)`:
+    //    Runs every initializer pointer in `[__init_array_start, __init_array_end)`.
+    const initOff := (u64)code.len();
+    try enc.push(&mut code, enc.rbp());
+    try enc.movRr64(&mut code, enc.rbp(), enc.rsp());
+    try enc.push(&mut code, enc.rbx());
+    try enc.push(&mut code, enc.r12());
+    try enc.push(&mut code, enc.r13());
+    try enc.push(&mut code, enc.r14());
+    try enc.push(&mut code, enc.r15());
+    try enc.aluRi64(&mut code, Alu.Sub, enc.rsp(), 8);
+    try enc.movRr32(&mut code, enc.r12(), enc.rdi());
+    try enc.movRr64(&mut code, enc.r13(), enc.rsi());
+    try enc.movRr64(&mut code, enc.r14(), enc.rdx());
+    const startDisp := try enc.lea64(&mut code, enc.rbx(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)startDisp,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__init_array_start"),
+    });
+    const endDisp := try enc.lea64(&mut code, enc.r15(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)endDisp,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__init_array_end"),
+    });
+    const loopHead := code.len();
+    try enc.aluRr64(&mut code, Alu.Cmp, enc.rbx(), enc.r15());
+    const doneJcc := try enc.jccRel32(&mut code, enc.ccAe());
+    try enc.movRr32(&mut code, enc.rdi(), enc.r12());
+    try enc.movRr64(&mut code, enc.rsi(), enc.r13());
+    try enc.movRr64(&mut code, enc.rdx(), enc.r14());
+    _ := try enc.movRm64(&mut code, enc.rax(), X86Mem.baseDisp(enc.rbx(), 0));
+    try enc.callReg(&mut code, enc.rax());
+    try enc.aluRi64(&mut code, Alu.Add, enc.rbx(), 8);
+    const backJmp := try enc.jmpRel32(&mut code);
+    enc.patchRel32(&mut code, backJmp, loopHead);
+    const afterLoop := code.len();
+    enc.patchRel32(&mut code, doneJcc, afterLoop);
+    try enc.aluRi64(&mut code, Alu.Add, enc.rsp(), 8);
+    try enc.pop(&mut code, enc.r15());
+    try enc.pop(&mut code, enc.r14());
+    try enc.pop(&mut code, enc.r13());
+    try enc.pop(&mut code, enc.r12());
+    try enc.pop(&mut code, enc.rbx());
+    try enc.pop(&mut code, enc.rbp());
+    try enc.ret(&mut code);
+    const initSize := (u64)code.len() - initOff;
+    try symbols.push((InputSymbol){
+      .name = try ByteBuf.fromStr(a, "silk_gnu_initialize"),
+      .section = 0,
+      .offset = initOff,
+      .size = initSize,
+      .alignment = 16ULL,
+      .isFunc = true,
+      .isTls = false,
+      .weak = false,
+      .hidden = true,
+      .common = false,
+    });
+
+    // 2. `_start`: standard Linux x86-64 glibc entry calling `__libc_start_main`.
+    try padNop(&mut code, 16ULL);
+    const startOff := (u64)code.len();
+    // xor ebp, ebp
+    try enc.aluRr32(&mut code, Alu.Xor, enc.rbp(), enc.rbp());
+    // mov r9, rdx
+    try enc.movRr64(&mut code, enc.r9(), enc.rdx());
+    // pop rsi (argc)
+    try enc.pop(&mut code, enc.rsi());
+    // mov rdx, rsp (argv)
+    try enc.movRr64(&mut code, enc.rdx(), enc.rsp());
+    // and rsp, -16
+    try enc.aluRi64(&mut code, Alu.And, enc.rsp(), -16);
+    // push rax; push rsp (stack_end)
+    try enc.push(&mut code, enc.rax());
+    try enc.push(&mut code, enc.rsp());
+    // xor r8d, r8d (fini = NULL)
+    try enc.aluRr32(&mut code, Alu.Xor, enc.r8(), enc.r8());
+    // lea rcx, [rip + silk_gnu_initialize]
+    const initRef := try enc.lea64(&mut code, enc.rcx(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)initRef,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = true,
+      .localSection = 0,
+      .localOffset = initOff,
+      .symbol = ByteBuf.new(a),
+    });
+    // lea rdi, [rip + main]
+    const mainRef := try enc.lea64(&mut code, enc.rdi(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)mainRef,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "main"),
+    });
+    // call qword ptr [rip + __libc_start_main@GOTPCREL]: FF 15 <disp32>
+    try enc.byte(&mut code, 0xFF);
+    try enc.byte(&mut code, 0x15);
+    const callRef := code.len();
+    try enc.u32Le(&mut code, 0);
+    try relocs.push((InputReloc){
+      .offset = (u64)callRef,
+      .relType = rGotPcRel(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__libc_start_main"),
+    });
+    // hlt (0xF4)
+    try enc.byte(&mut code, 0xF4);
+    const startSize := (u64)code.len() - startOff;
+    try symbols.push((InputSymbol){
+      .name = try ByteBuf.fromStr(a, "_start"),
+      .section = 0,
+      .offset = startOff,
+      .size = startSize,
+      .alignment = 16ULL,
+      .isFunc = true,
+      .isTls = false,
+      .weak = false,
+      .hidden = false,
+      .common = false,
+    });
+  }
+
+  sections := try Vec<InputSection>.withCapacity(a, 2);
+  const codeSz := (u64)code.len();
+  const dataSz := (u64)data.len();
+  try sections.push((InputSection){
+    .kind = SectionKind.Text,
+    .alignment = 16ULL,
+    .data = code,
+    .memSize = codeSz,
+    .relocs = relocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  try sections.push((InputSection){
+    .kind = SectionKind.Data,
+    .alignment = 8ULL,
+    .data = data,
+    .memSize = dataSz,
+    .relocs = dataRelocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  unit: InputUnit = {
+    .name = try ByteBuf.fromStr(a, "<silk-start>"),
+    .sections = sections,
+    .symbols = symbols,
+    .undefinedSymbols = Vec<ByteBuf>.new(a),
+    .isSilk = false,
+    .silkFunctions = Vec<SilkFuncMeta>.new(a),
+    .silkObjects = Vec<SilkObjMeta>.new(a),
+    .debug = DebugInput.none(a),
+  };
+  return .Ok(unit);
+}
+
+// `x86_helpers.libraryHelper` as an input unit, defining `name` weak and hidden.
+fn libraryHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>, AllocError> {
+  helper := match try x86_helpers.libraryHelper(a, name) {
+    .Some(f) => f,
+    .None => { return .Ok(.None); },
+  };
+  relocs := Vec<InputReloc>.new(a);
+  const listed := helper.relocations.asSlice();
+  const targets := helper.symbols.asSlice();
+  at: usize = 0;
+  while (at < listed.len) {
+    try relocs.push((InputReloc){
+      .offset = (u64)listed[at].offset,
+      .relType = rPlt32(),
+      .addend = listed[at].addend,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromSlice(a, targets[listed[at].target].asBytes()),
+    });
+    at = at + 1;
+  }
+  const sz := (u64)helper.code.len();
+  codeBuf := replace<ByteBuf>(&mut helper.code, ByteBuf.new(a));
+  sections := Vec<InputSection>.new(a);
+  try sections.push((InputSection){
+    .kind = SectionKind.Text,
+    .alignment = 16ULL,
+    .data = codeBuf,
+    .memSize = sz,
+    .relocs = relocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  symbols := Vec<InputSymbol>.new(a);
+  try symbols.push((InputSymbol){
+    .name = try ByteBuf.fromSlice(a, name),
+    .section = 0,
+    .offset = 0ULL,
+    .size = sz,
+    .alignment = 16ULL,
+    .isFunc = true,
+    .isTls = false,
+    .weak = true,
+    .hidden = true,
+    .common = false,
+  });
+  unit: InputUnit = {
+    .name = try ByteBuf.fromStr(a, "<silk-library-helper>"),
+    .sections = sections,
+    .symbols = symbols,
+    .undefinedSymbols = Vec<ByteBuf>.new(a),
+    .isSilk = false,
+    .silkFunctions = Vec<SilkFuncMeta>.new(a),
+    .silkObjects = Vec<SilkObjMeta>.new(a),
+    .debug = DebugInput.none(a),
+  };
+  return .Ok(.Some(unit));
+}
+
+/// Emits an on-demand glibc nonshared helper unit (`atexit`, `at_quick_exit`, or `pthread_atfork`)
+/// or `x86_helpers.libraryHelper` thunk when referenced by linked C/C++ objects.
+pub fn nonsharedHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>, AllocError> {
+  code := ByteBuf.new(a);
+  relocs := Vec<InputReloc>.new(a);
+  target: &[u8] = "";
+  if (sameBytes(name, "atexit")) {
+    // xor esi, esi; lea rdx, [rip + __dso_handle]; jmp __cxa_atexit
+    try enc.aluRr32(&mut code, Alu.Xor, enc.rsi(), enc.rsi());
+    const dsoRef := try enc.lea64(&mut code, enc.rdx(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)dsoRef,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
+    });
+    target = "__cxa_atexit";
+  } else if (sameBytes(name, "at_quick_exit")) {
+    // lea rsi, [rip + __dso_handle]; jmp __cxa_at_quick_exit
+    const dsoRef := try enc.lea64(&mut code, enc.rsi(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)dsoRef,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
+    });
+    target = "__cxa_at_quick_exit";
+  } else if (sameBytes(name, "pthread_atfork")) {
+    // lea rcx, [rip + __dso_handle]; jmp __register_atfork
+    const dsoRef := try enc.lea64(&mut code, enc.rcx(), X86Mem.ripRel(0));
+    try relocs.push((InputReloc){
+      .offset = (u64)dsoRef,
+      .relType = rPc32(),
+      .addend = -4,
+      .targetLocal = false,
+      .localSection = 0,
+      .localOffset = 0ULL,
+      .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
+    });
+    target = "__register_atfork";
+  } else {
+    return libraryHelperUnit(a, name);
+  }
+  const jmpRef := try enc.jmpRel32(&mut code);
+  try relocs.push((InputReloc){
+    .offset = (u64)jmpRef,
+    .relType = rPlt32(),
+    .addend = -4,
+    .targetLocal = false,
+    .localSection = 0,
+    .localOffset = 0ULL,
+    .symbol = try ByteBuf.fromSlice(a, target),
+  });
+  const sz := (u64)code.len();
+  sections := Vec<InputSection>.new(a);
+  try sections.push((InputSection){
+    .kind = SectionKind.Text,
+    .alignment = 16ULL,
+    .data = code,
+    .memSize = sz,
+    .relocs = relocs,
+    .comdatGroup = ByteBuf.new(a),
+  });
+  symbols := Vec<InputSymbol>.new(a);
+  try symbols.push((InputSymbol){
+    .name = try ByteBuf.fromSlice(a, name),
+    .section = 0,
+    .offset = 0ULL,
+    .size = sz,
+    .alignment = 16ULL,
+    .isFunc = true,
+    .isTls = false,
+    .weak = true,
+    .hidden = true,
+    .common = false,
+  });
+  unit: InputUnit = {
+    .name = try ByteBuf.fromStr(a, "<silk-nonshared>"),
+    .sections = sections,
+    .symbols = symbols,
+    .undefinedSymbols = Vec<ByteBuf>.new(a),
+    .isSilk = false,
+    .silkFunctions = Vec<SilkFuncMeta>.new(a),
+    .silkObjects = Vec<SilkObjMeta>.new(a),
+    .debug = DebugInput.none(a),
+  };
+  return .Ok(.Some(unit));
+}
+
+test "driver.elf_input ingestFragments and hashes" {
+  a := testAlloc();
+  frag := Fragment.new(a);
+  code := ByteBuf.new(a);
+  _ := expectOk(enc.movImm32(&mut code, enc.rax(), 42));
+  _ := expectOk(enc.ret(&mut code));
+  f: Function = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = Vec<Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align32 = false,
+  };
+  const h1 := hashFunction(&f);
+  const h2 := hashFunction(&f);
+  expectEqual(h1.high, h2.high);
+  expectEqual(h1.low, h2.low);
+  _ := expectOk(frag.functions.push(f));
+
+  objImg := ByteBuf.new(a);
+  _ := expectOk(endian.appendU64Le(&mut objImg, 0x1122334455667788ULL));
+  obj: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "g_val")),
+    .alignment = 8ULL,
+    .image = objImg,
+    .pointers = Vec<ObjectPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .seen = false,
+  };
+  const oh := hashObject(&obj);
+  expectTrue(oh.high != 0ULL || oh.low != 0ULL);
+  _ := expectOk(frag.objects.push(obj));
+
+  encoded := expectOk(frag.encode());
+  unit := expectOk(ingestFragments(a, encoded.asBytes()));
+  expectTrue(unit.isSilk);
+  expectEqual(unit.sections.len(), (usize)7);
+  expectEqual(unit.silkFunctions.len(), (usize)1);
+  expectEqual(unit.silkObjects.len(), (usize)1);
+  expectEqual(unit.silkFunctions.asSlice()[0].digestHigh, h1.high);
+  expectEqual(unit.silkObjects.asSlice()[0].digestLow, oh.low);
+}
+
+test "driver.elf_input virtualGlibcLibraries" {
+  a := testAlloc();
+  vlibs := expectOk(virtualGlibcLibraries(a));
+  expectEqual(vlibs.len(), (usize)5);
+  const libc := &vlibs.asSlice()[0];
+  const startMainIdx := expectSome(sharedLibLookup(libc, "__libc_start_main"));
+  expectFalse(libc.exports.asSlice()[startMainIdx].isObject);
+  const envIdx := expectSome(sharedLibLookup(libc, "environ"));
+  expectTrue(libc.exports.asSlice()[envIdx].isObject);
+  expectEqual(libc.exports.asSlice()[envIdx].size, 8ULL);
+}
+
+test "driver.elf_input linker script" {
+  a := testAlloc();
+  const script: str = "/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\nGROUP ( /lib/x86_64-linux-gnu/libc.so.6 AS_NEEDED ( /lib64/ld-linux-x86-64.so.2 ) )\n";
+  parsed := expectOk(parseSharedObject(a, script, "libc.so", false));
+  match parsed {
+    .Script(entries) => {
+      expectEqual(entries.len(), (usize)2);
+      expectFalse(entries.asSlice()[0].asNeeded);
+      expectTrue(entries.asSlice()[1].asNeeded);
+    },
+    .Library(lib) => {
+      _ := &lib;
+      expectTrue(false);
+    },
+  };
+}
+
+test "driver.elf_input startupUnit, nonshared helpers, and invalid inputs" {
+  a := testAlloc();
+  start := expectOk(startupUnit(a, true));
+  expectEqual(start.sections.len(), (usize)2);
+  expectEqual(start.symbols.len(), (usize)3); // __dso_handle, silk_gnu_initialize, _start
+  atexitUnit := expectSome(expectOk(nonsharedHelperUnit(a, "atexit")));
+  expectEqual(atexitUnit.symbols.len(), (usize)1);
+  expectNone(expectOk(nonsharedHelperUnit(a, "definitely_not_a_helper")));
+
+  e1 := expectErr(parseRelocatable(a, "not-elf", "bad.o"));
+  _ := &e1;
+  e2 := expectErr(parseArchive(a, "not-ar", "bad.a", "."));
+  _ := &e2;
+}

@@ -1,0 +1,758 @@
+//! Debug sections for an ELF64 executable that the direct linker made from C units
+//! (`backend.dwarf_link`).
+//!
+//! # When to use
+//! After `driver.elf_link` has linked `-g` units: [`DebugImage.addUnit`] each unit's
+//! [`DwarfUnit`], then [`DebugImage.finish`] appends `.debug_info`, `.debug_abbrev`, `.debug_str`
+//! and `.debug_line` to the image. The linker itself carries its input objects' sections with
+//! [`withDebugSections`]. A function's address is the value of its link symbol in the
+//! image's `.symtab`; a function the image has no symbol for is left out, and so is one that an
+//! earlier unit already describes (an inline function two units define).
+//!
+//! The sections are not loaded, so the image's segments stay as they are: the new bytes, a new
+//! section name table and a new section header table go at the end of the file.
+import backend.dwarf_debug {
+  BaseEncoding,
+  DwarfReloc,
+  DwarfRelocKind,
+  DwarfUnit,
+  LineRow,
+  SubprogramDesc,
+  VarDesc,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian {
+  appendU16Le,
+  appendU32Le,
+  appendU64Le,
+  tryReadU16Le,
+  tryReadU32Le,
+  tryReadU64Le,
+  writeU16Le,
+  writeU32Le,
+}
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+const SHDR_SIZE: usize = 64;
+const SYM_SIZE: usize = 24;
+const SHT_SYMTAB: u64 = 2;
+const STT_FUNC: u64 = 2;
+const U64_MAX: u64 = ~(u64)0;
+const USIZE_MAX: usize = ~(usize)0;
+
+/// The debug sections of a linked image, gathered unit by unit.
+pub owned struct DebugImage {
+  _alloc: AllocRef,
+  info: ByteBuf,
+  abbrev: ByteBuf,
+  strings: ByteBuf,
+  line: ByteBuf,
+  /// `.symtab` function symbols of the image: name ranges in `names`, and addresses.
+  names: ByteBuf,
+  nameStarts: Vec<usize>,
+  nameLengths: Vec<usize>,
+  values: Vec<u64>,
+  /// Addresses some unit already describes.
+  claimed: Vec<u64>,
+  /// Offsets in `info` of the 32-bit offsets into `strings`, `line` and `abbrev`, which move
+  /// when the image already has debug sections of its own (`finish`).
+  stringRefs: Vec<usize>,
+  lineRefs: Vec<usize>,
+  abbrevRefs: Vec<usize>,
+};
+
+fn subslice<'a>(src: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+  if (len == 0 || start >= src.len) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const avail := src.len - start;
+  const n := (len < avail) ? len : avail;
+  sl: &'a [u8] = { .ptr = &src[start], .len = n };
+  return sl;
+}
+
+fn readU16(bytes: &[u8], at: usize) -> u64 {
+  return match tryReadU16Le(bytes, at) {
+    .Some(v) => (u64)v,
+    .None => 0ULL,
+  };
+}
+
+fn readU32(bytes: &[u8], at: usize) -> u64 {
+  return match tryReadU32Le(bytes, at) {
+    .Some(v) => (u64)v,
+    .None => 0ULL,
+  };
+}
+
+fn readU64(bytes: &[u8], at: usize) -> u64 {
+  return match tryReadU64Le(bytes, at) {
+    .Some(v) => v,
+    .None => 0ULL,
+  };
+}
+
+fn pushU32(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  return appendU32Le(out, (u32)value);
+}
+
+fn pushU64(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  return appendU64Le(out, value);
+}
+
+fn patchU32(out: &mut ByteBuf, at: usize, value: u64) {
+  bytes := out.asMutBytes();
+  if (at <= bytes.len && bytes.len - at >= 4) {
+    writeU32Le(bytes, at, (u32)value);
+    return;
+  }
+  i: usize = 0;
+  while (i < 4) {
+    if (at + i < bytes.len) {
+      bytes[at + i] = (u8)(value >> (u32)(i * 8));
+    }
+    i = i + 1;
+  }
+}
+
+fn patchU64(out: &mut ByteBuf, at: usize, value: u64) {
+  patchU32(out, at, value & 0xFFFFFFFFULL);
+  patchU32(out, at + 4, value >> 32);
+}
+
+// Adds `by` to the 32-bit value at each of `offsets` in `bytes`.
+fn addAt(bytes: &mut ByteBuf, offsets: &[usize], by: u64) {
+  if (by == 0) {
+    return;
+  }
+  i: usize = 0;
+  while (i < offsets.len) {
+    const now := readU32(bytes.asBytes(), offsets[i]);
+    patchU32(bytes, offsets[i], now + by);
+    i = i + 1;
+  }
+}
+
+// The section header of `name` in ELF64 `image`: its offset in `image`, or `USIZE_MAX`.
+fn headerNamed(image: &[u8], name: &[u8]) -> usize {
+  if (image.len < 64) {
+    return USIZE_MAX;
+  }
+  const shoff := (usize)readU64(image, 0x28);
+  const shnum := (usize)readU16(image, 0x3C);
+  const shstrndx := (usize)readU16(image, 0x3E);
+  if (shoff == 0 || shstrndx >= shnum || shoff > image.len || shnum * SHDR_SIZE > image.len - shoff) {
+    return USIZE_MAX;
+  }
+  const namesAt := (usize)readU64(image, shoff + shstrndx * SHDR_SIZE + 24);
+  si: usize = 0;
+  while (si < shnum) {
+    const nameAt := namesAt + (usize)readU32(image, shoff + si * SHDR_SIZE);
+    k: usize = 0;
+    while (k < name.len && nameAt + k < image.len && image[nameAt + k] == name[k]) {
+      k = k + 1;
+    }
+    if (k == name.len && nameAt + k < image.len && image[nameAt + k] == 0) {
+      return shoff + si * SHDR_SIZE;
+    }
+    si = si + 1;
+  }
+  return USIZE_MAX;
+}
+
+// The bytes of section `name` in ELF64 `image`, empty when it has none.
+fn sectionNamed<'a>(image: &'a [u8], name: &[u8]) -> &'a [u8] {
+  const header := headerNamed(image, name);
+  if (header == USIZE_MAX) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const at := (usize)readU64(image, header + 24);
+  const size := (usize)readU64(image, header + 32);
+  if (at > image.len || size > image.len - at) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  return subslice(image, at, size);
+}
+
+// One SHT_PROGBITS section header that is not loaded.
+fn pushSection(
+  out: &mut ByteBuf,
+  name: usize,
+  flags: u64,
+  at: usize,
+  size: usize,
+  entrySize: u64,
+) -> Result<bool, AllocError> {
+  try pushU32(out, (u64)name);
+  try pushU32(out, 1);
+  try pushU64(out, flags);
+  try pushU64(out, 0);
+  try pushU64(out, (u64)at);
+  try pushU64(out, (u64)size);
+  try pushU32(out, 0);
+  try pushU32(out, 0);
+  try pushU64(out, 1);
+  return pushU64(out, entrySize);
+}
+
+/// ELF64 `image` with `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line` set to the
+/// given bytes: four new sections, or the image's own four made to point at the new bytes. The
+/// sections are not loaded, so everything the image had stays where it was; the new bytes, and
+/// a new section name table and section header table, go at the end. A plain copy of `image`
+/// when it has no section headers to extend.
+pub fn withDebugSections(
+  a: AllocRef,
+  image: &[u8],
+  info: &[u8],
+  abbrev: &[u8],
+  strings: &[u8],
+  line: &[u8],
+) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromSlice(a, image);
+  if (image.len < 64) {
+    return .Ok(out);
+  }
+  const shoff := (usize)readU64(image, 0x28);
+  const shnum := (usize)readU16(image, 0x3C);
+  const shstrndx := (usize)readU16(image, 0x3E);
+  if (shoff == 0 || shnum == 0 || shstrndx >= shnum || shoff > image.len || shnum * SHDR_SIZE > image.len - shoff) {
+    return .Ok(out);
+  }
+  const strSh := shoff + shstrndx * SHDR_SIZE;
+  const oldNamesAt := (usize)readU64(image, strSh + 24);
+  const oldNamesSize := (usize)readU64(image, strSh + 32);
+  if (oldNamesAt > image.len || oldNamesSize > image.len - oldNamesAt) {
+    return .Ok(out);
+  }
+  const oldInfo := headerNamed(image, ".debug_info");
+  const oldAbbrev := headerNamed(image, ".debug_abbrev");
+  const oldStrings := headerNamed(image, ".debug_str");
+  const oldLine := headerNamed(image, ".debug_line");
+  const extend := oldInfo != USIZE_MAX && oldAbbrev != USIZE_MAX && oldStrings != USIZE_MAX && oldLine != USIZE_MAX;
+
+  // The four sections' bytes.
+  const infoAt := out.len();
+  try out.pushBytes(info);
+  const abbrevAt := out.len();
+  try out.pushBytes(abbrev);
+  const stringsAt := out.len();
+  try out.pushBytes(strings);
+  const lineAt := out.len();
+  try out.pushBytes(line);
+
+  if (extend) {
+    // The image's own headers point at the new bytes; its header table stays where it is.
+    patchU64(&mut out, oldInfo + 24, (u64)infoAt);
+    patchU64(&mut out, oldInfo + 32, (u64)info.len);
+    patchU64(&mut out, oldAbbrev + 24, (u64)abbrevAt);
+    patchU64(&mut out, oldAbbrev + 32, (u64)abbrev.len);
+    patchU64(&mut out, oldStrings + 24, (u64)stringsAt);
+    patchU64(&mut out, oldStrings + 32, (u64)strings.len);
+    patchU64(&mut out, oldLine + 24, (u64)lineAt);
+    patchU64(&mut out, oldLine + 32, (u64)line.len);
+    return .Ok(out);
+  }
+
+  // The section name table again, with the new names after the old ones.
+  const namesAt := out.len();
+  try out.pushBytes(subslice(image, oldNamesAt, oldNamesSize));
+  const infoName := out.len() - namesAt;
+  try out.pushStr(".debug_info");
+  try out.push(0);
+  const abbrevName := out.len() - namesAt;
+  try out.pushStr(".debug_abbrev");
+  try out.push(0);
+  const stringsName := out.len() - namesAt;
+  try out.pushStr(".debug_str");
+  try out.push(0);
+  const lineName := out.len() - namesAt;
+  try out.pushStr(".debug_line");
+  try out.push(0);
+  const namesSize := out.len() - namesAt;
+
+  // The section header table again, with the name table moved and four more entries.
+  while (out.len() % 8 != 0) {
+    try out.push(0);
+  }
+  const tableAt := out.len();
+  try out.pushBytes(subslice(image, shoff, shnum * SHDR_SIZE));
+  patchU64(&mut out, tableAt + shstrndx * SHDR_SIZE + 24, (u64)namesAt);
+  patchU64(&mut out, tableAt + shstrndx * SHDR_SIZE + 32, (u64)namesSize);
+  try pushSection(&mut out, infoName, 0, infoAt, info.len, 0);
+  try pushSection(&mut out, abbrevName, 0, abbrevAt, abbrev.len, 0);
+  // SHF_MERGE | SHF_STRINGS, entries of one byte.
+  try pushSection(&mut out, stringsName, 0x30, stringsAt, strings.len, 1);
+  try pushSection(&mut out, lineName, 0, lineAt, line.len, 0);
+  patchU64(&mut out, 0x28, (u64)tableAt);
+  writeU16Le(out.asMutBytes(), 0x3C, (u16)(shnum + 4));
+  return .Ok(out);
+}
+
+impl DebugImage {
+  /// Reads the function symbols of the ELF64 little-endian `image`. An image without a
+  /// `.symtab` gives a `DebugImage` that describes no function.
+  pub fn make(a: AllocRef, image: &[u8]) -> Result<DebugImage, AllocError> {
+    img: DebugImage = {
+      ._alloc = a,
+      .info = ByteBuf.new(a),
+      .abbrev = ByteBuf.new(a),
+      .strings = ByteBuf.new(a),
+      .line = ByteBuf.new(a),
+      .names = ByteBuf.new(a),
+      .nameStarts = Vec<usize>.new(a),
+      .nameLengths = Vec<usize>.new(a),
+      .values = Vec<u64>.new(a),
+      .claimed = Vec<u64>.new(a),
+      .stringRefs = Vec<usize>.new(a),
+      .lineRefs = Vec<usize>.new(a),
+      .abbrevRefs = Vec<usize>.new(a),
+    };
+    if (image.len < 64) {
+      return .Ok(img);
+    }
+    const shoff := (usize)readU64(image, 0x28);
+    const shnum := (usize)readU16(image, 0x3C);
+    si: usize = 0;
+    while (si < shnum) {
+      const sh := shoff + si * SHDR_SIZE;
+      if (shoff <= image.len && si * SHDR_SIZE <= image.len - shoff && image.len - sh >= SHDR_SIZE && readU32(image, sh + 4) == SHT_SYMTAB) {
+        const symOff := (usize)readU64(image, sh + 24);
+        const symSize := (usize)readU64(image, sh + 32);
+        const linkIdx := (usize)readU32(image, sh + 40);
+        const strSh := shoff + linkIdx * SHDR_SIZE;
+        if (linkIdx * SHDR_SIZE <= image.len - shoff && image.len - strSh >= SHDR_SIZE && symOff <= image.len && symSize <= image.len - symOff) {
+          const strOff := (usize)readU64(image, strSh + 24);
+          const strSize := (usize)readU64(image, strSh + 32);
+          at := symOff;
+          while (at + SYM_SIZE <= symOff + symSize) {
+            const kind := (u64)(image[at + 4] & (u8)0xF);
+            const nameAt := (usize)readU32(image, at);
+            if (kind == STT_FUNC && readU16(image, at + 6) != 0 && nameAt < strSize && strOff <= image.len && strSize <= image.len - strOff) {
+              end := strOff + nameAt;
+              while (end < strOff + strSize && image[end] != 0) {
+                end = end + 1;
+              }
+              const nameLen := end - (strOff + nameAt);
+              try img.nameStarts.push(img.names.len());
+              try img.nameLengths.push(nameLen);
+              try img.names.pushBytes(subslice(image, strOff + nameAt, nameLen));
+              try img.values.push(readU64(image, at + 8));
+            }
+            at = at + SYM_SIZE;
+          }
+        }
+      }
+      si = si + 1;
+    }
+    return .Ok(img);
+  }
+
+  // The address of function symbol `name`, or `U64_MAX`.
+  fn addressOf(self: &Self, name: &[u8]) -> u64 {
+    const names := self.names.asBytes();
+    const starts := self.nameStarts.asSlice();
+    const lengths := self.nameLengths.asSlice();
+    const values := self.values.asSlice();
+    i: usize = 0;
+    while (i < starts.len) {
+      if (lengths[i] == name.len) {
+        k: usize = 0;
+        while (k < name.len && names[starts[i] + k] == name[k]) {
+          k = k + 1;
+        }
+        if (k == name.len) {
+          return values[i];
+        }
+      }
+      i = i + 1;
+    }
+    return U64_MAX;
+  }
+
+  /// Adds `unit`, with each function at the address of its link symbol.
+  pub fn addUnit(self: &mut Self, unit: &DwarfUnit) -> Result<bool, AllocError> {
+    const subprograms := unit.subprograms.asSlice();
+    addresses := try Vec<u64>.withCapacity(self._alloc, subprograms.len);
+    si: usize = 0;
+    while (si < subprograms.len) {
+      address := self.addressOf(subprograms[si].symbol.asBytes());
+      if (address != U64_MAX) {
+        const claimed := self.claimed.asSlice();
+        ci: usize = 0;
+        while (ci < claimed.len && claimed[ci] != address) {
+          ci = ci + 1;
+        }
+        if (ci < claimed.len) {
+          address = U64_MAX;
+        } else {
+          try self.claimed.push(address);
+        }
+      }
+      try addresses.push(address);
+      si = si + 1;
+    }
+    encoded := try unit.encodeLinked(addresses.asSlice());
+    // Every unit has the same abbreviation table: one copy serves them all.
+    if (self.abbrev.isEmpty()) {
+      try self.abbrev.pushBytes(encoded.debugAbbrev.asBytes());
+    }
+    const infoBase := self.info.len();
+    const stringBase := (u64)self.strings.len();
+    const lineBase := (u64)self.line.len();
+    const relocs := encoded.infoRelocs.asSlice();
+    ri: usize = 0;
+    while (ri < relocs.len) {
+      const at := (usize)relocs[ri].offset;
+      match relocs[ri].kind {
+        DwarfRelocKind.DebugStr32 => {
+          patchU32(&mut encoded.debugInfo, at, stringBase + (u64)relocs[ri].addend);
+          try self.stringRefs.push(infoBase + at);
+        },
+        DwarfRelocKind.DebugLine32 => {
+          patchU32(&mut encoded.debugInfo, at, lineBase + (u64)relocs[ri].addend);
+          try self.lineRefs.push(infoBase + at);
+        },
+        DwarfRelocKind.DebugAbbrev32 => {
+          patchU32(&mut encoded.debugInfo, at, 0);
+          try self.abbrevRefs.push(infoBase + at);
+        },
+        DwarfRelocKind.TextAddr64 => {},
+      };
+      ri = ri + 1;
+    }
+    try self.info.pushBytes(encoded.debugInfo.asBytes());
+    try self.strings.pushBytes(encoded.debugStr.asBytes());
+    try self.line.pushBytes(encoded.debugLine.asBytes());
+    return .Ok(true);
+  }
+
+  /// `image` with the gathered sections, or a plain copy of `image` when no unit was added or
+  /// `image` has no section headers to extend. An image that has the four sections already
+  /// (the linker carried its input objects' ones) keeps them: the gathered units follow.
+  pub fn finish(self: &Self, image: &[u8]) -> Result<ByteBuf, AllocError> {
+    if (self.info.isEmpty()) {
+      return ByteBuf.fromSlice(self._alloc, image);
+    }
+    const oldInfo := sectionNamed(image, ".debug_info");
+    const oldAbbrev := sectionNamed(image, ".debug_abbrev");
+    const oldStrings := sectionNamed(image, ".debug_str");
+    const oldLine := sectionNamed(image, ".debug_line");
+    info := try ByteBuf.fromSlice(self._alloc, oldInfo);
+    abbrev := try ByteBuf.fromSlice(self._alloc, oldAbbrev);
+    strings := try ByteBuf.fromSlice(self._alloc, oldStrings);
+    line := try ByteBuf.fromSlice(self._alloc, oldLine);
+    mine := try ByteBuf.fromSlice(self._alloc, self.info.asBytes());
+    addAt(&mut mine, self.stringRefs.asSlice(), (u64)oldStrings.len);
+    addAt(&mut mine, self.lineRefs.asSlice(), (u64)oldLine.len);
+    addAt(&mut mine, self.abbrevRefs.asSlice(), (u64)oldAbbrev.len);
+    try info.pushBytes(mine.asBytes());
+    try abbrev.pushBytes(self.abbrev.asBytes());
+    try strings.pushBytes(self.strings.asBytes());
+    try line.pushBytes(self.line.asBytes());
+    return withDebugSections(
+      self._alloc,
+      image,
+      info.asBytes(),
+      abbrev.asBytes(),
+      strings.asBytes(),
+      line.asBytes()
+    );
+  }
+}
+
+// ---- Tests ----
+fn pushElf64Sym(
+  out: &mut ByteBuf,
+  nameOff: u32,
+  info: u8,
+  shndx: u16,
+  value: u64,
+  size: u64,
+) -> Result<bool, AllocError> {
+  try appendU32Le(out, nameOff);
+  try out.push(info);
+  try out.push(0);
+  try appendU16Le(out, shndx);
+  try appendU64Le(out, value);
+  return appendU64Le(out, size);
+}
+
+fn pushRawShdr(
+  out: &mut ByteBuf,
+  name: u32,
+  shType: u32,
+  flags: u64,
+  offset: u64,
+  size: u64,
+  link: u32,
+  info: u32,
+  align: u64,
+  entsize: u64,
+) -> Result<bool, AllocError> {
+  try appendU32Le(out, name);
+  try appendU32Le(out, shType);
+  try appendU64Le(out, flags);
+  try appendU64Le(out, 0);
+  try appendU64Le(out, offset);
+  try appendU64Le(out, size);
+  try appendU32Le(out, link);
+  try appendU32Le(out, info);
+  try appendU64Le(out, align);
+  return appendU64Le(out, entsize);
+}
+
+// Constructs a minimal valid ELF64 image with sections:
+// 0: NULL, 1: .symtab (link=2), 2: .strtab, 3: .shstrtab.
+fn buildMinimalElf64WithSymtab(a: AllocRef) -> Result<ByteBuf, AllocError> {
+  elf := ByteBuf.new(a);
+  // 64-byte ELF64 header
+  i: usize = 0;
+  while (i < 64) {
+    try elf.push(0);
+    i = i + 1;
+  }
+  hdr := elf.asMutBytes();
+  hdr[0] = 0x7F;
+  hdr[1] = 'E';
+  hdr[2] = 'L';
+  hdr[3] = 'F';
+  hdr[4] = 2; // ELFCLASS64
+  hdr[5] = 1; // ELFDATA2LSB
+  hdr[6] = 1; // EV_CURRENT
+  writeU16Le(hdr, 16, (u16)2); // ET_EXEC
+  writeU16Le(hdr, 18, (u16)62); // EM_X86_64
+  writeU16Le(hdr, 52, (u16)64); // e_ehsize
+  writeU16Le(hdr, 58, (u16)64); // e_shentsize
+  writeU16Le(hdr, 60, (u16)4); // e_shnum
+  writeU16Le(hdr, 62, (u16)3); // e_shstrndx = .shstrtab
+  // .strtab: "\0foo\0bar\0data_sym\0undef_fn\0"
+  const strtabOff := elf.len();
+  try elf.push(0);
+  const fooName := (u32)(elf.len() - strtabOff);
+  try elf.pushStr("foo");
+  try elf.push(0);
+  const barName := (u32)(elf.len() - strtabOff);
+  try elf.pushStr("bar");
+  try elf.push(0);
+  const dataName := (u32)(elf.len() - strtabOff);
+  try elf.pushStr("data_sym");
+  try elf.push(0);
+  const undefName := (u32)(elf.len() - strtabOff);
+  try elf.pushStr("undef_fn");
+  try elf.push(0);
+  const strtabSize := elf.len() - strtabOff;
+
+  // .symtab (8-byte aligned)
+  while (elf.len() % 8 != 0) {
+    try elf.push(0);
+  }
+  const symtabOff := elf.len();
+  try pushElf64Sym(&mut elf, 0, 0, 0, 0, 0); // STN_UNDEF
+  try pushElf64Sym(&mut elf, fooName, 0x12, 1, 0x401000ULL, 0x20); // STB_GLOBAL | STT_FUNC
+  try pushElf64Sym(&mut elf, barName, 0x12, 1, 0x401040ULL, 0x10); // STB_GLOBAL | STT_FUNC
+  try pushElf64Sym(&mut elf, dataName, 0x11, 1, 0x402000ULL, 0x04); // STB_GLOBAL | STT_OBJECT (ignored)
+  try pushElf64Sym(&mut elf, undefName, 0x12, 0, 0x0ULL, 0x0); // SHN_UNDEF (ignored)
+  const symtabSize := elf.len() - symtabOff;
+
+  // .shstrtab: "\0.symtab\0.strtab\0.shstrtab\0"
+  const shstrOff := elf.len();
+  try elf.push(0);
+  const shSymName := (u32)(elf.len() - shstrOff);
+  try elf.pushStr(".symtab");
+  try elf.push(0);
+  const shStrName := (u32)(elf.len() - shstrOff);
+  try elf.pushStr(".strtab");
+  try elf.push(0);
+  const shShstrName := (u32)(elf.len() - shstrOff);
+  try elf.pushStr(".shstrtab");
+  try elf.push(0);
+  const shstrSize := elf.len() - shstrOff;
+
+  // Section header table (8-byte aligned)
+  while (elf.len() % 8 != 0) {
+    try elf.push(0);
+  }
+  const shoff := elf.len();
+  try pushRawShdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: NULL
+  try pushRawShdr(&mut elf, shSymName, 2, 0, (u64)symtabOff, (u64)symtabSize, 2, 1, 8, 24); // 1: .symtab
+  try pushRawShdr(&mut elf, shStrName, 3, 0, (u64)strtabOff, (u64)strtabSize, 0, 0, 1, 0); // 2: .strtab
+  try pushRawShdr(&mut elf, shShstrName, 3, 0, (u64)shstrOff, (u64)shstrSize, 0, 0, 1, 0); // 3: .shstrtab
+  patchU64(&mut elf, 0x28, (u64)shoff);
+  return .Ok(elf);
+}
+
+fn expectSliceEq(a: &[u8], b: &[u8]) {
+  expectEqual(a.len, b.len);
+  i: usize = 0;
+  while (i < a.len) {
+    expectEqual(a[i], b[i]);
+    i = i + 1;
+  }
+}
+
+test "backend.dwarf_link withDebugSections fresh ELF and extending existing debug sections" {
+  const a := testAlloc();
+  base := expectOk(buildMinimalElf64WithSymtab(a));
+  const origShnum := readU16(base.asBytes(), 0x3C);
+
+  // Fresh ELF: appends 4 new debug sections, grows e_shnum by 4, moves e_shoff to 8-byte aligned table.
+  withDbg := expectOk(withDebugSections(a, base.asBytes(), "INFO1", "ABBR1", "STR1\0", "LINE1"));
+  const out1 := withDbg.asBytes();
+  expectEqual(readU16(out1, 0x3C), origShnum + 4);
+  expectEqual(readU64(out1, 0x28) % 8ULL, 0ULL);
+  expectSliceEq(sectionNamed(out1, ".debug_info"), "INFO1");
+  expectSliceEq(sectionNamed(out1, ".debug_abbrev"), "ABBR1");
+  expectSliceEq(sectionNamed(out1, ".debug_str"), "STR1\0");
+  expectSliceEq(sectionNamed(out1, ".debug_line"), "LINE1");
+  // .debug_str has SHF_MERGE | SHF_STRINGS (0x30) and sh_entsize == 1
+  const strSh := headerNamed(out1, ".debug_str");
+  expectTrue(strSh != USIZE_MAX);
+  expectEqual(readU64(out1, strSh + 8), 0x30ULL);
+  expectEqual(readU64(out1, strSh + 56), 1ULL);
+
+  // Extending existing debug sections: keeps e_shnum and e_shoff unchanged, repoints the 4 headers.
+  const shoffBefore := readU64(out1, 0x28);
+  const shnumBefore := readU16(out1, 0x3C);
+  extended := expectOk(withDebugSections(a, out1, "INFO_V2_LONGER", "ABBR2", "STR2\0", "LINE2"));
+  const out2 := extended.asBytes();
+  expectEqual(readU64(out2, 0x28), shoffBefore);
+  expectEqual(readU16(out2, 0x3C), shnumBefore);
+  expectSliceEq(sectionNamed(out2, ".debug_info"), "INFO_V2_LONGER");
+  expectSliceEq(sectionNamed(out2, ".debug_abbrev"), "ABBR2");
+  expectSliceEq(sectionNamed(out2, ".debug_str"), "STR2\0");
+  expectSliceEq(sectionNamed(out2, ".debug_line"), "LINE2");
+
+  // Truncated image without ELF header returns plain copy unchanged
+  plain := expectOk(withDebugSections(a, "short", "I", "A", "S", "L"));
+  expectSliceEq(plain.asBytes(), "short");
+}
+
+test "backend.dwarf_link DebugImage multi-unit linking, dedup, and extending pre-existing debug" {
+  const a := testAlloc();
+  elf := expectOk(buildMinimalElf64WithSymtab(a));
+
+  // Empty DebugImage.finish returns plain copy
+  emptyDbg := expectOk(DebugImage.make(a, elf.asBytes()));
+  unchanged := expectOk(emptyDbg.finish(elf.asBytes()));
+  expectSliceEq(unchanged.asBytes(), elf.asBytes());
+
+  // Unit 1: defines `foo` (found at 0x401000) and `missing` (not in symtab -> omitted)
+  unit1 := expectOk(DwarfUnit.make(a, "vel", "u1.c", "/work", 0x30, 6));
+  const u1Int := expectOk(unit1.addBaseType("int", BaseEncoding.signedInt(), 4));
+  spFoo1: SubprogramDesc = {
+    .name = expectOk(ByteBuf.fromStr(a, "foo")),
+    .returnType = u1Int,
+    .declLine = 5,
+    .textOffset = 0,
+    .codeSize = 0x20,
+    .external = true,
+    .vars = Vec<VarDesc>.new(a),
+    .symbol = expectOk(ByteBuf.fromStr(a, "foo")),
+    .lines = Vec<LineRow>.new(a),
+  };
+  spMissing: SubprogramDesc = {
+    .name = expectOk(ByteBuf.fromStr(a, "missing")),
+    .returnType = u1Int,
+    .declLine = 9,
+    .textOffset = 0x20,
+    .codeSize = 0x10,
+    .external = false,
+    .vars = Vec<VarDesc>.new(a),
+    .symbol = expectOk(ByteBuf.fromStr(a, "missing")),
+    .lines = Vec<LineRow>.new(a),
+  };
+  _ := expectOk(unit1.subprograms.push(spFoo1));
+  _ := expectOk(unit1.subprograms.push(spMissing));
+
+  // Unit 2: defines `foo` again (claimed by unit 1 -> deduplicated) and `bar` (0x401040)
+  unit2 := expectOk(DwarfUnit.make(a, "vel", "u2.c", "/work", 0x30, 6));
+  const u2Int := expectOk(unit2.addBaseType("int", BaseEncoding.signedInt(), 4));
+  spFoo2: SubprogramDesc = {
+    .name = expectOk(ByteBuf.fromStr(a, "foo")),
+    .returnType = u2Int,
+    .declLine = 2,
+    .textOffset = 0,
+    .codeSize = 0x20,
+    .external = true,
+    .vars = Vec<VarDesc>.new(a),
+    .symbol = expectOk(ByteBuf.fromStr(a, "foo")),
+    .lines = Vec<LineRow>.new(a),
+  };
+  spBar: SubprogramDesc = {
+    .name = expectOk(ByteBuf.fromStr(a, "bar")),
+    .returnType = u2Int,
+    .declLine = 12,
+    .textOffset = 0x20,
+    .codeSize = 0x10,
+    .external = true,
+    .vars = Vec<VarDesc>.new(a),
+    .symbol = expectOk(ByteBuf.fromStr(a, "bar")),
+    .lines = Vec<LineRow>.new(a),
+  };
+  _ := expectOk(unit2.subprograms.push(spFoo2));
+  _ := expectOk(unit2.subprograms.push(spBar));
+
+  dbg := expectOk(DebugImage.make(a, elf.asBytes()));
+  expectEqual(dbg.addressOf("foo"), 0x401000ULL);
+  expectEqual(dbg.addressOf("bar"), 0x401040ULL);
+  expectEqual(dbg.addressOf("data_sym"), U64_MAX);
+  expectEqual(dbg.addressOf("undef_fn"), U64_MAX);
+
+  _ := expectOk(dbg.addUnit(&unit1));
+  _ := expectOk(dbg.addUnit(&unit2));
+
+  // Link onto fresh ELF
+  linked := expectOk(dbg.finish(elf.asBytes()));
+  const lBytes := linked.asBytes();
+  const lInfo := sectionNamed(lBytes, ".debug_info");
+  const lAbbrev := sectionNamed(lBytes, ".debug_abbrev");
+  const lStr := sectionNamed(lBytes, ".debug_str");
+  const lLine := sectionNamed(lBytes, ".debug_line");
+  expectTrue(lInfo.len > 0);
+  expectTrue(lAbbrev.len > 0);
+  expectTrue(lStr.len > 0);
+  expectTrue(lLine.len > 0);
+
+  // Two CUs back-to-back in `.debug_info`: CU1 covers foo [0x401000, +0x20), CU2 covers bar [0x401040, +0x10)
+  const cu1Len := (usize)readU32(lInfo, 0);
+  const cu2Start := 4 + cu1Len;
+  expectTrue(cu2Start < lInfo.len);
+  const cu2Len := (usize)readU32(lInfo, cu2Start);
+  expectEqual(cu2Start + 4 + cu2Len, lInfo.len);
+  // CU1 low_pc / high_pc
+  expectEqual(readU64(lInfo, 26), 0x401000ULL);
+  expectEqual(readU32(lInfo, 34), 0x20ULL);
+  // CU2 low_pc / high_pc (foo was deduplicated so CU2 starts at bar = 0x401040!)
+  expectEqual(readU64(lInfo, cu2Start + 26), 0x401040ULL);
+  expectEqual(readU32(lInfo, cu2Start + 34), 0x10ULL);
+  // CU2 stmt_list points past CU1's line table; abbrev offset is 0 (shared abbrev table)
+  const cu1LineLen := (usize)readU32(lLine, 0) + 4;
+  expectEqual(readU32(lInfo, cu2Start + 38), (u64)cu1LineLen);
+  expectEqual(readU32(lInfo, cu2Start + 6), 0ULL);
+
+  // Now test extending an ELF that ALREADY has pre-existing debug sections:
+  // `finish` must keep old sections first and shift stringRefs/lineRefs/abbrevRefs by old sizes.
+  preSeeded := expectOk(withDebugSections(a, elf.asBytes(), "OLDINFO!", "OLDABB", "OLDSTR\0", "OLDLN"));
+  merged := expectOk(dbg.finish(preSeeded.asBytes()));
+  const mBytes := merged.asBytes();
+  const mInfo := sectionNamed(mBytes, ".debug_info");
+  const mAbbrev := sectionNamed(mBytes, ".debug_abbrev");
+  const mStr := sectionNamed(mBytes, ".debug_str");
+  const mLine := sectionNamed(mBytes, ".debug_line");
+  // Old prefix preserved verbatim
+  expectSliceEq(subslice(mInfo, 0, 8), "OLDINFO!");
+  expectSliceEq(subslice(mAbbrev, 0, 6), "OLDABB");
+  expectSliceEq(subslice(mStr, 0, 7), "OLDSTR\0");
+  expectSliceEq(subslice(mLine, 0, 5), "OLDLN");
+  // Relocated offsets in CU1 (starting at offset 8) shifted by old section sizes:
+  // debug_abbrev_offset (+6) == 6, DW_AT_producer strp (+12) == 7 + 1 (past leading NUL), DW_AT_stmt_list (+38) == 5
+  expectEqual(readU32(mInfo, 8 + 6), 6ULL);
+  expectEqual(readU32(mInfo, 8 + 12), 8ULL);
+  expectEqual(readU32(mInfo, 8 + 38), 5ULL);
+}

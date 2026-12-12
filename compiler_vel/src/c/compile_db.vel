@@ -1,0 +1,689 @@
+//! `compile_commands.json` compilation database parser for `vel cc --project` (§4.5).
+//!
+//! # Details
+//!
+//! Parses standard LLVM/Clang JSON Compilation Database files (`compile_commands.json`) into a
+//! list of [`CompileEntry`] records. Each entry supports either an `"arguments"` JSON string array
+//! or a POSIX shell-quoted `"command"` string (with `"arguments"` taking precedence if both are
+//! present), together with `"directory"`, `"file"`, and optional `"output"`. Relative `"file"`
+//! and `"output"` paths can be resolved against `"directory"` via [`CompileDb.resolveFile`] and
+//! [`CompileDb.resolveOutput`].
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.fs { FsError }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+/// One translation-unit compilation entry parsed from `compile_commands.json`.
+pub owned struct CompileEntry {
+  /// Working directory for the compiler invocation (`"directory"`).
+  pub directory: ByteBuf,
+  /// Main translation unit file path (`"file"`, absolute or relative to `directory`).
+  pub file: ByteBuf,
+  /// Optional output object file path (`"output"`).
+  pub output: Option<ByteBuf>,
+  /// Parsed compiler argv list (from `"arguments"` or tokenized `"command"`).
+  pub arguments: Vec<ByteBuf>,
+};
+
+/// Parse error produced while reading a `compile_commands.json` payload or `"command"` string.
+pub owned struct CompileDbError {
+  /// Zero-based byte offset in the input where parsing failed.
+  pub offset: usize,
+  /// Human-readable error message.
+  pub message: ByteBuf,
+};
+
+/// Unified error type returned by [`CompileDb`] parsing and loading routines.
+pub owned enum CompileDbFailure {
+  Parse(CompileDbError),
+  Fs(FsError),
+  Alloc(AllocError),
+};
+
+/// Namespace for loading and parsing `compile_commands.json` databases.
+pub struct CompileDb {
+  _reserved: u8,
+};
+
+struct Cursor {
+  pos: usize,
+};
+
+fn dbError(a: AllocRef, offset: usize, message: &[u8]) -> CompileDbFailure {
+  msg := match ByteBuf.fromSlice(a, message) {
+    .Ok(b) => b,
+    .Err(e) => { return .Alloc(e); },
+  };
+  return .Parse((CompileDbError){ .offset = offset, .message = msg });
+}
+
+fn pushByte(out: &mut ByteBuf, b: u8) -> Result<bool, CompileDbFailure> {
+  return match out.push(b) {
+    .Ok(ok) => .Ok(ok),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn pushSlice(out: &mut ByteBuf, s: &[u8]) -> Result<bool, CompileDbFailure> {
+  return match out.pushBytes(s) {
+    .Ok(ok) => .Ok(ok),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn pushBuf(v: &mut Vec<ByteBuf>, b: ByteBuf) -> Result<bool, CompileDbFailure> {
+  return match v.push(b) {
+    .Ok(ok) => .Ok(ok),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn pushEntry(v: &mut Vec<CompileEntry>, e: CompileEntry) -> Result<bool, CompileDbFailure> {
+  return match v.push(e) {
+    .Ok(ok) => .Ok(ok),
+    .Err(err) => .Err(.Alloc(err)),
+  };
+}
+
+fn isJsonSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn skipWs(src: &[u8], cur: &mut Cursor) {
+  while (cur.pos < src.len && isJsonSpace(src[cur.pos])) {
+    cur.pos = cur.pos + 1;
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) { return false; }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn hexVal(b: u8) -> Option<u32> {
+  if (b >= 48 && b <= 57) { return .Some((u32)(b - 48)); }
+  if (b >= 65 && b <= 70) { return .Some((u32)(b - 55)); }
+  if (b >= 97 && b <= 102) { return .Some((u32)(b - 87)); }
+  return .None;
+}
+
+fn parseHex4(a: AllocRef, src: &[u8], cur: &mut Cursor) -> Result<u32, CompileDbFailure> {
+  if (cur.pos + 4 > src.len) {
+    return .Err(dbError(a, cur.pos, "truncated \\uXXXX escape in JSON string"));
+  }
+  val: u32 = 0;
+  i: usize = 0;
+  while (i < 4) {
+    const digit := match hexVal(src[cur.pos + i]) {
+      .Some(value) => value,
+      .None => {
+        return .Err(dbError(a, cur.pos + i, "invalid hex digit in \\uXXXX escape"));
+      },
+    };
+    val = (val << 4) | digit;
+    i = i + 1;
+  }
+  cur.pos = cur.pos + 4;
+  return .Ok(val);
+}
+
+fn appendUtf8(out: &mut ByteBuf, cp: u32) -> Result<bool, CompileDbFailure> {
+  if (cp <= 0x7F) {
+    return pushByte(out, (u8)cp);
+  }
+  if (cp <= 0x7FF) {
+    _ := try pushByte(out, (u8)(0xC0 | (cp >> 6)));
+    return pushByte(out, (u8)(0x80 | (cp & 0x3F)));
+  }
+  if (cp <= 0xFFFF) {
+    _ := try pushByte(out, (u8)(0xE0 | (cp >> 12)));
+    _ := try pushByte(out, (u8)(0x80 | ((cp >> 6)&0x3F)));
+    return pushByte(out, (u8)(0x80 | (cp & 0x3F)));
+  }
+  _ := try pushByte(out, (u8)(0xF0 | (cp >> 18)));
+  _ := try pushByte(out, (u8)(0x80 | ((cp >> 12)&0x3F)));
+  _ := try pushByte(out, (u8)(0x80 | ((cp >> 6)&0x3F)));
+  return pushByte(out, (u8)(0x80 | (cp & 0x3F)));
+}
+
+fn parseString(a: AllocRef, src: &[u8], cur: &mut Cursor) -> Result<ByteBuf, CompileDbFailure> {
+  skipWs(src, cur);
+  if (cur.pos >= src.len || src[cur.pos] != 34) {
+    return .Err(dbError(a, cur.pos, "expected JSON string"));
+  }
+  const startOff := cur.pos;
+  cur.pos = cur.pos + 1;
+  out := ByteBuf.new(a);
+  segStart := cur.pos;
+  while (cur.pos < src.len) {
+    const b := src[cur.pos];
+    if (b == 34) {
+      if (cur.pos > segStart) {
+        _ := try pushSlice(&mut out, src[segStart..cur.pos]);
+      }
+      cur.pos = cur.pos + 1;
+      return .Ok(out);
+    }
+    if (b < 0x20) {
+      return .Err(dbError(a, cur.pos, "unescaped control character in JSON string"));
+    }
+    if (b == 92) {
+      if (cur.pos > segStart) {
+        _ := try pushSlice(&mut out, src[segStart..cur.pos]);
+      }
+      cur.pos = cur.pos + 1;
+      if (cur.pos >= src.len) {
+        return .Err(dbError(a, cur.pos, "unterminated escape sequence in JSON string"));
+      }
+      const esc := src[cur.pos];
+      cur.pos = cur.pos + 1;
+      if (esc == 34) { _ := try pushByte(&mut out, 34); }
+      else if (esc == 92) { _ := try pushByte(&mut out, 92); }
+      else if (esc == 47) { _ := try pushByte(&mut out, 47); }
+      else if (esc == 98) { _ := try pushByte(&mut out, 8); }
+      else if (esc == 102) { _ := try pushByte(&mut out, 12); }
+      else if (esc == 110) { _ := try pushByte(&mut out, 10); }
+      else if (esc == 114) { _ := try pushByte(&mut out, 13); }
+      else if (esc == 116) { _ := try pushByte(&mut out, 9); }
+      else if (esc == 117) {
+        cp := try parseHex4(a, src, cur);
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          if (cur.pos + 2 <= src.len && src[cur.pos] == 92 && src[cur.pos + 1] == 117) {
+            cur.pos = cur.pos + 2;
+            const lo := try parseHex4(a, src, cur);
+            if (lo < 0xDC00 || lo > 0xDFFF) {
+              return .Err(dbError(a, cur.pos, "invalid low surrogate in JSON string"));
+            }
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          } else {
+            return .Err(dbError(a, cur.pos, "unpaired high surrogate in JSON string"));
+          }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          return .Err(dbError(a, cur.pos, "unpaired low surrogate in JSON string"));
+        }
+        _ := try appendUtf8(&mut out, cp);
+      } else {
+        return .Err(dbError(a, cur.pos - 1, "invalid escape character in JSON string"));
+      }
+      segStart = cur.pos;
+    } else {
+      cur.pos = cur.pos + 1;
+    }
+  }
+  return .Err(dbError(a, startOff, "unterminated JSON string"));
+}
+
+fn skipNumber(a: AllocRef, src: &[u8], cur: &mut Cursor) -> Result<bool, CompileDbFailure> {
+  const start := cur.pos;
+  if (cur.pos < src.len && src[cur.pos] == 45) {
+    cur.pos = cur.pos + 1;
+  }
+  if (cur.pos >= src.len) {
+    return .Err(dbError(a, start, "expected JSON number"));
+  }
+  if (src[cur.pos] == 48) {
+    cur.pos = cur.pos + 1;
+  } else if (src[cur.pos] >= 49 && src[cur.pos] <= 57) {
+    while (cur.pos < src.len && src[cur.pos] >= 48 && src[cur.pos] <= 57) {
+      cur.pos = cur.pos + 1;
+    }
+  } else {
+    return .Err(dbError(a, cur.pos, "invalid JSON number"));
+  }
+  if (cur.pos < src.len && src[cur.pos] == 46) {
+    cur.pos = cur.pos + 1;
+    if (cur.pos >= src.len || src[cur.pos] < 48 || src[cur.pos] > 57) {
+      return .Err(dbError(a, cur.pos, "invalid fractional JSON number"));
+    }
+    while (cur.pos < src.len && src[cur.pos] >= 48 && src[cur.pos] <= 57) {
+      cur.pos = cur.pos + 1;
+    }
+  }
+  if (cur.pos < src.len && (src[cur.pos] == 101 || src[cur.pos] == 69)) {
+    cur.pos = cur.pos + 1;
+    if (cur.pos < src.len && (src[cur.pos] == 43 || src[cur.pos] == 45)) {
+      cur.pos = cur.pos + 1;
+    }
+    if (cur.pos >= src.len || src[cur.pos] < 48 || src[cur.pos] > 57) {
+      return .Err(dbError(a, cur.pos, "invalid exponent in JSON number"));
+    }
+    while (cur.pos < src.len && src[cur.pos] >= 48 && src[cur.pos] <= 57) {
+      cur.pos = cur.pos + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+fn expectKeyword(a: AllocRef, src: &[u8], cur: &mut Cursor, word: &[u8]) -> Result<bool, CompileDbFailure> {
+  if (cur.pos + word.len > src.len || !sameBytes(src[cur.pos..cur.pos + word.len], word)) {
+    return .Err(dbError(a, cur.pos, "invalid JSON literal"));
+  }
+  cur.pos = cur.pos + word.len;
+  return .Ok(true);
+}
+
+fn skipValue(a: AllocRef, src: &[u8], cur: &mut Cursor, depth: usize) -> Result<bool, CompileDbFailure> {
+  if (depth > MAX_JSON_DEPTH) {
+    return .Err(dbError(a, cur.pos, "JSON nesting depth limit exceeded"));
+  }
+  skipWs(src, cur);
+  if (cur.pos >= src.len) {
+    return .Err(dbError(a, cur.pos, "unexpected end of JSON value"));
+  }
+  const b := src[cur.pos];
+  if (b == 34) {
+    ignored := try parseString(a, src, cur);
+    _ := &ignored;
+    return .Ok(true);
+  }
+  if (b == 123) {
+    cur.pos = cur.pos + 1;
+    skipWs(src, cur);
+    if (cur.pos < src.len && src[cur.pos] == 125) {
+      cur.pos = cur.pos + 1;
+      return .Ok(true);
+    }
+    while (true) {
+      ignoredKey := try parseString(a, src, cur);
+      _ := &ignoredKey;
+      skipWs(src, cur);
+      if (cur.pos >= src.len || src[cur.pos] != 58) {
+        return .Err(dbError(a, cur.pos, "expected ':' after JSON object key"));
+      }
+      cur.pos = cur.pos + 1;
+      _ := try skipValue(a, src, cur, depth + 1);
+      skipWs(src, cur);
+      if (cur.pos >= src.len) {
+        return .Err(dbError(a, cur.pos, "unterminated JSON object"));
+      }
+      if (src[cur.pos] == 44) {
+        cur.pos = cur.pos + 1;
+      } else if (src[cur.pos] == 125) {
+        cur.pos = cur.pos + 1;
+        return .Ok(true);
+      } else {
+        return .Err(dbError(a, cur.pos, "expected ',' or '}' in JSON object"));
+      }
+    }
+  }
+  if (b == 91) {
+    cur.pos = cur.pos + 1;
+    skipWs(src, cur);
+    if (cur.pos < src.len && src[cur.pos] == 93) {
+      cur.pos = cur.pos + 1;
+      return .Ok(true);
+    }
+    while (true) {
+      _ := try skipValue(a, src, cur, depth + 1);
+      skipWs(src, cur);
+      if (cur.pos >= src.len) {
+        return .Err(dbError(a, cur.pos, "unterminated JSON array"));
+      }
+      if (src[cur.pos] == 44) {
+        cur.pos = cur.pos + 1;
+      } else if (src[cur.pos] == 93) {
+        cur.pos = cur.pos + 1;
+        return .Ok(true);
+      } else {
+        return .Err(dbError(a, cur.pos, "expected ',' or ']' in JSON array"));
+      }
+    }
+  }
+  if (b == 116) { return expectKeyword(a, src, cur, "true"); }
+  if (b == 102) { return expectKeyword(a, src, cur, "false"); }
+  if (b == 110) { return expectKeyword(a, src, cur, "null"); }
+  if (b == 45 || (b >= 48 && b <= 57)) {
+    return skipNumber(a, src, cur);
+  }
+  return .Err(dbError(a, cur.pos, "unexpected token in JSON"));
+}
+
+fn parseStringArray(a: AllocRef, src: &[u8], cur: &mut Cursor) -> Result<Vec<ByteBuf>, CompileDbFailure> {
+  skipWs(src, cur);
+  if (cur.pos >= src.len || src[cur.pos] != 91) {
+    return .Err(dbError(a, cur.pos, "expected JSON array for \"arguments\""));
+  }
+  cur.pos = cur.pos + 1;
+  items := Vec<ByteBuf>.new(a);
+  skipWs(src, cur);
+  if (cur.pos < src.len && src[cur.pos] == 93) {
+    cur.pos = cur.pos + 1;
+    return .Ok(items);
+  }
+  while (true) {
+    item := try parseString(a, src, cur);
+    _ := try pushBuf(&mut items, item);
+    skipWs(src, cur);
+    if (cur.pos >= src.len) {
+      return .Err(dbError(a, cur.pos, "unterminated \"arguments\" array"));
+    }
+    if (src[cur.pos] == 44) {
+      cur.pos = cur.pos + 1;
+    } else if (src[cur.pos] == 93) {
+      cur.pos = cur.pos + 1;
+      return .Ok(items);
+    } else {
+      return .Err(dbError(a, cur.pos, "expected ',' or ']' in \"arguments\" array"));
+    }
+  }
+}
+
+fn parseEntryObject(a: AllocRef, src: &[u8], cur: &mut Cursor) -> Result<CompileEntry, CompileDbFailure> {
+  skipWs(src, cur);
+  const objStart := cur.pos;
+  if (cur.pos >= src.len || src[cur.pos] != 123) {
+    return .Err(dbError(a, cur.pos, "expected JSON object for compile_commands entry"));
+  }
+  cur.pos = cur.pos + 1;
+
+  hasDirectory := false;
+  directory := ByteBuf.new(a);
+  hasFile := false;
+  file := ByteBuf.new(a);
+  output: Option<ByteBuf> = .None;
+  hasArgs := false;
+  arguments := Vec<ByteBuf>.new(a);
+  hasCommand := false;
+  command := ByteBuf.new(a);
+
+  skipWs(src, cur);
+  if (cur.pos < src.len && src[cur.pos] == 125) {
+    cur.pos = cur.pos + 1;
+  } else {
+    while (true) {
+      const key := try parseString(a, src, cur);
+      const keySlice := key.asBytes();
+      skipWs(src, cur);
+      if (cur.pos >= src.len || src[cur.pos] != 58) {
+        return .Err(dbError(a, cur.pos, "expected ':' after field name in compile_commands entry"));
+      }
+      cur.pos = cur.pos + 1;
+      if (sameBytes(keySlice, "directory")) {
+        nextDir := try parseString(a, src, cur);
+        oldDir := replace<ByteBuf>(&mut directory, nextDir);
+        _ := &oldDir;
+        hasDirectory = true;
+      } else if (sameBytes(keySlice, "file")) {
+        nextFile := try parseString(a, src, cur);
+        oldFile := replace<ByteBuf>(&mut file, nextFile);
+        _ := &oldFile;
+        hasFile = true;
+      } else if (sameBytes(keySlice, "output")) {
+        nextOut := try parseString(a, src, cur);
+        oldOut := replace<Option<ByteBuf>>(&mut output, .Some(nextOut));
+        _ := &oldOut;
+      } else if (sameBytes(keySlice, "arguments")) {
+        nextArgs := try parseStringArray(a, src, cur);
+        oldArgs := replace<Vec<ByteBuf>>(&mut arguments, nextArgs);
+        _ := &oldArgs;
+        hasArgs = true;
+      } else if (sameBytes(keySlice, "command")) {
+        nextCmd := try parseString(a, src, cur);
+        oldCmd := replace<ByteBuf>(&mut command, nextCmd);
+        _ := &oldCmd;
+        hasCommand = true;
+      } else {
+        _ := try skipValue(a, src, cur, 1);
+      }
+      skipWs(src, cur);
+      if (cur.pos >= src.len) {
+        return .Err(dbError(a, cur.pos, "unterminated compile_commands entry object"));
+      }
+      if (src[cur.pos] == 44) {
+        cur.pos = cur.pos + 1;
+      } else if (src[cur.pos] == 125) {
+        cur.pos = cur.pos + 1;
+        break;
+      } else {
+        return .Err(dbError(a, cur.pos, "expected ',' or '}' in compile_commands entry"));
+      }
+    }
+  }
+
+  if (!hasDirectory) {
+    return .Err(dbError(a, objStart, "compile_commands entry missing required \"directory\" field"));
+  }
+  if (!hasFile) {
+    return .Err(dbError(a, objStart, "compile_commands entry missing required \"file\" field"));
+  }
+  if (!hasArgs) {
+    if (!hasCommand) {
+      return .Err(dbError(a, objStart, "compile_commands entry missing \"arguments\" or \"command\""));
+    }
+    splitArgs := try CompileDb.splitCommand(a, command.asBytes());
+    oldArgs := replace<Vec<ByteBuf>>(&mut arguments, splitArgs);
+    _ := &oldArgs;
+  }
+
+  return .Ok((CompileEntry){
+    .directory = directory,
+    .file = file,
+    .output = output,
+    .arguments = arguments,
+  });
+}
+
+fn resolveAgainst(a: AllocRef, dirBytes: &[u8], target: &[u8]) -> Result<ByteBuf, AllocError> {
+  joined := try path_mod.join(a, dirBytes, target);
+  return path_mod.normalize(a, joined.asStr());
+}
+
+impl CompileDb {
+  /// Splits a POSIX shell-quoted `"command"` string into an argv list.
+  ///
+  /// Supports single quotes (`'...'`, literal), double quotes (`"..."`, unescaping `\"`, `\\`,
+  /// `\$`, `` \` ``, and `\<newline>`), unquoted backslash escapes, and concatenated quoted/unquoted
+  /// spans within a single argument (such as `-DFOO="bar baz"`).
+  pub fn splitCommand(a: AllocRef, command: &[u8]) -> Result<Vec<ByteBuf>, CompileDbFailure> {
+    out := Vec<ByteBuf>.new(a);
+    i: usize = 0;
+    while (i < command.len) {
+      while (i < command.len && isJsonSpace(command[i])) {
+        i = i + 1;
+      }
+      if (i >= command.len) { break; }
+      tok := ByteBuf.new(a);
+      while (i < command.len && !isJsonSpace(command[i])) {
+        const b := command[i];
+        if (b == 39) {
+          // Single-quoted literal span.
+          const qStart := i;
+          i = i + 1;
+          const segStart := i;
+          while (i < command.len && command[i] != 39) {
+            i = i + 1;
+          }
+          if (i >= command.len) {
+            return .Err(dbError(a, qStart, "unterminated single-quoted string in \"command\""));
+          }
+          if (i > segStart) {
+            _ := try pushSlice(&mut tok, command[segStart..i]);
+          }
+          i = i + 1;
+        } else if (b == 34) {
+          // Double-quoted span with POSIX escapes.
+          const qStart := i;
+          i = i + 1;
+          closed := false;
+          while (i < command.len) {
+            const c := command[i];
+            if (c == 34) {
+              i = i + 1;
+              closed = true;
+              break;
+            }
+            if (c == 92) {
+              i = i + 1;
+              if (i >= command.len) {
+                return .Err(dbError(a, qStart, "unterminated escape in double-quoted \"command\""));
+              }
+              const next := command[i];
+              if (next == 34 || next == 92 || next == 36 || next == 96) {
+                _ := try pushByte(&mut tok, next);
+              } else if (next == 10) {
+                // Line continuation: elide backslash-newline pair.
+              } else {
+                _ := try pushByte(&mut tok, 92);
+                _ := try pushByte(&mut tok, next);
+              }
+              i = i + 1;
+            } else {
+              _ := try pushByte(&mut tok, c);
+              i = i + 1;
+            }
+          }
+          if (!closed) {
+            return .Err(dbError(a, qStart, "unterminated double-quoted string in \"command\""));
+          }
+        } else if (b == 92) {
+          i = i + 1;
+          if (i < command.len) {
+            if (command[i] != 10) {
+              _ := try pushByte(&mut tok, command[i]);
+            }
+            i = i + 1;
+          } else {
+            _ := try pushByte(&mut tok, 92);
+          }
+        } else {
+          _ := try pushByte(&mut tok, b);
+          i = i + 1;
+        }
+      }
+      _ := try pushBuf(&mut out, tok);
+    }
+    return .Ok(out);
+  }
+
+  /// Parses raw `compile_commands.json` bytes into a list of [`CompileEntry`] records.
+  pub fn parse(a: AllocRef, json: &[u8]) -> Result<Vec<CompileEntry>, CompileDbFailure> {
+    cur := (Cursor){ .pos = 0 };
+    // Skip optional UTF-8 BOM.
+    if (json.len >= 3 && json[0] == 0xEF && json[1] == 0xBB && json[2] == 0xBF) {
+      cur.pos = 3;
+    }
+    skipWs(json, &mut cur);
+    if (cur.pos >= json.len || json[cur.pos] != 91) {
+      return .Err(dbError(a, cur.pos, "compile_commands.json must start with '['"));
+    }
+    cur.pos = cur.pos + 1;
+    entries := Vec<CompileEntry>.new(a);
+    skipWs(json, &mut cur);
+    if (cur.pos < json.len && json[cur.pos] == 93) {
+      cur.pos = cur.pos + 1;
+    } else {
+      while (true) {
+        entry := try parseEntryObject(a, json, &mut cur);
+        _ := try pushEntry(&mut entries, entry);
+        skipWs(json, &mut cur);
+        if (cur.pos >= json.len) {
+          return .Err(dbError(a, cur.pos, "unterminated top-level array in compile_commands.json"));
+        }
+        if (json[cur.pos] == 44) {
+          cur.pos = cur.pos + 1;
+        } else if (json[cur.pos] == 93) {
+          cur.pos = cur.pos + 1;
+          break;
+        } else {
+          return .Err(dbError(a, cur.pos, "expected ',' or ']' in compile_commands.json"));
+        }
+      }
+    }
+    skipWs(json, &mut cur);
+    if (cur.pos != json.len) {
+      return .Err(dbError(a, cur.pos, "unexpected trailing tokens after compile_commands.json array"));
+    }
+    return .Ok(entries);
+  }
+
+  /// Reads and parses a `compile_commands.json` file from `path`.
+  pub fn load(a: AllocRef, path: str) -> Result<Vec<CompileEntry>, CompileDbFailure> {
+    raw := match fs.readFile(a, path) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Fs(e)); },
+    };
+    return CompileDb.parse(a, raw.asBytes());
+  }
+
+  /// Resolves `entry.file` against `entry.directory` (handling both absolute and relative paths).
+  pub fn resolveFile(a: AllocRef, entry: &CompileEntry) -> Result<ByteBuf, AllocError> {
+    return resolveAgainst(a, entry.directory.asBytes(), entry.file.asBytes());
+  }
+
+  /// Resolves `entry.output` against `entry.directory` when present.
+  pub fn resolveOutput(a: AllocRef, entry: &CompileEntry) -> Result<Option<ByteBuf>, AllocError> {
+    match &entry.output {
+      .Some(value) => {
+        return .Ok(.Some(try resolveAgainst(a, entry.directory.asBytes(), value.asBytes())));
+      },
+      .None => { return .Ok(.None); },
+    };
+  }
+}
+
+test "CompileDb splitCommand" {
+  a := testAlloc();
+  args := expectOk<Vec<ByteBuf>, CompileDbFailure>(CompileDb.splitCommand(a, "cc -DFOO=\"hello world\" 'a b' -c src/a.c"));
+  expectEqual<usize>(args.len(), 5);
+  expectStrEqual(args.asSlice()[1].asStr(), "-DFOO=hello world");
+  expectStrEqual(args.asSlice()[2].asStr(), "a b");
+}
+
+test "CompileDb parse and resolve" {
+  a := testAlloc();
+  json: str = "[{\"directory\":\"/work/proj\",\"file\":\"src/../src/a.c\",\"output\":\"build/a.o\",\"command\":\"cc -DFOO=\\\"hello world\\\" 'a b' -c src/a.c\",\"extra\":[1,true,null]},{\"directory\":\"/work/proj\",\"file\":\"/abs/b.c\",\"arguments\":[\"cc\",\"-O2\",\"-c\",\"/abs/b.c\"]}]";
+  entries := expectOk<Vec<CompileEntry>, CompileDbFailure>(CompileDb.parse(a, json));
+  expectEqual<usize>(entries.len(), 2);
+
+  e0 := &entries.asSlice()[0];
+  expectStrEqual(e0.directory.asStr(), "/work/proj");
+  expectEqual<usize>(e0.arguments.len(), 5);
+  expectStrEqual(e0.arguments.asSlice()[1].asStr(), "-DFOO=hello world");
+  expectStrEqual(e0.arguments.asSlice()[2].asStr(), "a b");
+
+  rf0 := expectOk<ByteBuf, AllocError>(CompileDb.resolveFile(a, e0));
+  expectStrEqual(rf0.asStr(), "/work/proj/src/a.c");
+  ro0 := expectSome<ByteBuf>(expectOk<Option<ByteBuf>, AllocError>(CompileDb.resolveOutput(a, e0)));
+  expectStrEqual(ro0.asStr(), "/work/proj/build/a.o");
+
+  e1 := &entries.asSlice()[1];
+  rf1 := expectOk<ByteBuf, AllocError>(CompileDb.resolveFile(a, e1));
+  expectStrEqual(rf1.asStr(), "/abs/b.c");
+}
+
+test "CompileDb load and error" {
+  a := testAlloc();
+  json: str = "[{\"directory\":\"/work/proj\",\"file\":\"/abs/b.c\",\"arguments\":[\"cc\",\"-c\",\"/abs/b.c\"]}]";
+  td := expectOk(tempDir());
+  dbPath := expectOk(td.join("compile_commands.json"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, dbPath.asStr(), json));
+  loaded := expectOk<Vec<CompileEntry>, CompileDbFailure>(CompileDb.load(a, dbPath.asStr()));
+  expectEqual<usize>(loaded.len(), 1);
+
+  err := expectErr<Vec<CompileEntry>, CompileDbFailure>(CompileDb.parse(a, "{}"));
+  match &err {
+    .Parse(pe) => { expectTrue(pe.message.len() > 0); },
+    _ => { expectTrue(false); },
+  };
+}

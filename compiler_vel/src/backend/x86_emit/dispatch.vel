@@ -1,0 +1,2423 @@
+//! Block-level bswap/memtest idiom matching and SSA instruction dispatch (`backend.x86_emit.dispatch`).
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  ArchOperation,
+  AtomicOrdering,
+  Binary,
+  Block,
+  BlockExit,
+  CallAbi,
+  CallingConvention,
+  Cast,
+  Constant,
+  ConstantForm,
+  Count,
+  Definition,
+  Edge,
+  Extreme,
+  InlineAsm,
+  Instruction,
+  Kind,
+  Modify,
+  Operation,
+  OptLevel,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import backend.x86_encode as enc
+import backend.x86_encode { Alu, Mem as X86Mem, Shift }
+import backend.x86_frame.types as xf
+import backend.x86_frame.types { FramePlan }
+import backend.x86_object as xobj
+import backend.x86_object { Function, ObjectError, Relocation, RelocationKind, RodataJumpEntry, Unsupported }
+import backend.x86_unwind { UnwindInfo }
+import backend.x86_emit.arith as xarith
+import backend.x86_emit.memory as xmem
+import backend.x86_emit.ops as xops
+import backend.x86_emit.state as xst
+import backend.x86_emit.values as xval
+import backend.x86_emit.vector as xvec
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Forward declarations
+fn findSinkFlagInst(em: &xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, latchAdd: xst.LatchInPlace, hasBswap: bool, skipSlice: &[u8], bswapSlice: &[u64]) -> usize;
+fn matchShiftConst(function: &SsaFunction, val: u64, wantOp: Binary, wantAmt: u64) -> u64;
+fn matchRotateConst(function: &SsaFunction, val: u64, wantLeft: bool, wantAmt: u64) -> u64;
+fn matchAndConst(function: &SsaFunction, val: u64, wantMask: u64) -> u64;
+fn matchBswap32XorPair(function: &SsaFunction, rot8Side: u64, midSide: u64) -> u64;
+fn matchBswap32Xor(function: &SsaFunction, val: u64) -> u64;
+fn collectOr4(function: &SsaFunction, val: u64, terms: &mut [4]u64, count: &mut usize, depth: usize) -> bool;
+fn matchBswap32Or(function: &SsaFunction, val: u64) -> u64;
+fn matchBswap32(function: &SsaFunction, val: u64) -> u64;
+fn matchCastFrom(function: &SsaFunction, val: u64, wantOp: Cast, wantSrcBits: usize) -> u64;
+fn matchBswap64Pair(function: &SsaFunction, hiSide: u64, loSide: u64) -> xst.Bswap64Match;
+fn matchBswap64(function: &SsaFunction, val: u64) -> xst.Bswap64Match;
+fn findInstInBlockBefore(insts: &[usize], limit: usize, targetInst: usize) -> usize;
+fn markBswapDeadFixed(function: &SsaFunction, insts: &[usize], valueUses: &[usize], val: u64, stopVal: u64, allow4A: u64, allow4B: u64, limitPos: usize, deadBuf: &mut [32]usize, deadCount: &mut usize, earliestStopUse: &mut usize);
+fn isBswapSrcPreserved(em: &xst.Emitter, function: &SsaFunction, insts: &[usize], srcVal: u64, fromPos: usize, toPos: usize, skipSlice: &mut [u8], deadBuf: &[32]usize, deadCount: usize) -> bool;
+fn scanBlockMemTests(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, latchAdd: xst.LatchInPlace, hasBswap: bool, skipList: &mut Vec<u8>, bswapSlice: &[u64]) -> Result<bool, AllocError>;
+pub fn emitBlockInstructions(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, fusedRet: usize, tailCall: usize, latchAdd: xst.LatchInPlace) -> Result<bool, AllocError>;
+fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize) -> Result<bool, AllocError>;
+
+// Detects a pure same-block `Binary.{And,Sub,Add}` whose result is compared against 0 by `fusedCmp`
+// and has no other in-block consumers after it (e.g. `w &= w - 1` in `21_regex_nfa`), returning its
+// instruction index so `emitBlockInstructions` can sink it immediately before `fusedCmp` to reuse
+// hardware ZF/SF and macro-fuse with `jcc` (eliminating dead `testq`).
+fn findSinkFlagInst(
+  em: &xst.Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  fusedCmp: usize,
+  latchAdd: xst.LatchInPlace,
+  hasBswap: bool,
+  skipSlice: &[u8],
+  bswapSlice: &[u64]
+) -> usize {
+  if (em.frame.level.isNone() || fusedCmp == ~(usize)0 || latchAdd.selfLoopPreInc) {
+    return ~(usize)0;
+  }
+  const blk := function.block(blockIdx);
+  if (blk.exit != BlockExit.Branch) { return ~(usize)0; }
+  const cmpInst := function.instruction(fusedCmp);
+  const cmpOps := function.operandsOf(fusedCmp);
+  if (cmpOps.len < 2) { return ~(usize)0; }
+  const cmpKind := function.value(cmpOps[0]).kind;
+  if (cmpKind.isVector() || cmpKind.isFloat() || (cmpKind.bits != 32 && cmpKind.bits != 64)) {
+    return ~(usize)0;
+  }
+  const cmpBits := cmpKind.bits;
+  targetVal := none();
+  match cmpInst.operation {
+    Operation.Compare { predicate } => {
+      if (!function.isConstant(cmpOps[0]) && function.isBits(cmpOps[1])
+        && (predicate == Predicate.Eq || predicate == Predicate.Ne || predicate == Predicate.Slt || predicate == Predicate.Sge)) {
+        const zi := xst.constBitsImm32(function, cmpOps[1], cmpBits);
+        if (zi.ok && zi.value == 0) { targetVal = cmpOps[0]; }
+      } else if (!function.isConstant(cmpOps[1]) && function.isBits(cmpOps[0])
+        && (predicate == Predicate.Eq || predicate == Predicate.Ne)) {
+        const zi := xst.constBitsImm32(function, cmpOps[0], cmpBits);
+        if (zi.ok && zi.value == 0) { targetVal = cmpOps[1]; }
+      }
+    },
+    _ => {},
+  }
+  if (targetVal == none() || xst.findMemTestIdx(em, targetVal) != ~(usize)0) { return ~(usize)0; }
+  const sinkIdx := function.producerOf(targetVal);
+  if (sinkIdx == ~(usize)0 || sinkIdx == fusedCmp || sinkIdx == latchAdd.instIdx) {
+    return ~(usize)0;
+  }
+  const insts := blk.instructions.asSlice();
+  k := ~(usize)0;
+  idx := (usize)0;
+  while (idx < insts.len) {
+    if (insts[idx] == sinkIdx) {
+      k = idx;
+      break;
+    }
+    idx = idx + (usize)1;
+  }
+  if (k == ~(usize)0) { return ~(usize)0; }
+  if (hasBswap && (skipSlice[k] != 0 || bswapSlice[k] != none())) { return ~(usize)0; }
+  const sinkInst := function.instruction(sinkIdx);
+  if (sinkInst.removed || sinkInst.result != targetVal || sinkInst.kind.isVector() || sinkInst.kind.isFloat() || sinkInst.kind.bits != cmpBits) {
+    return ~(usize)0;
+  }
+  if (xst.foldedAddrKind(em, targetVal) != 0 || xst.isFoldedRmwBin(em, targetVal) || xst.isFoldedRmwInner(em, targetVal) || xst.isFusedNot(em, targetVal) || xst.mulPairRole(em, targetVal) != 0 || xst.fusedCarryRole(em, targetVal) != 0 || xst.foldedLeaScale(em, targetVal) != 0) {
+    return ~(usize)0;
+  }
+  const op := match sinkInst.operation {
+    Operation.Binary { operation } => operation,
+    _ => { return ~(usize)0; },
+  };
+  if (op != Binary.And && op != Binary.Sub && op != Binary.Add) {
+    return ~(usize)0;
+  }
+  const sOps := function.operandsOf(sinkIdx);
+  if (sOps.len < 2) { return ~(usize)0; }
+  const rDst := xst.valReg(em, targetVal);
+  if (rDst == xf.regNone() || (latchAdd.instIdx != ~(usize)0 && rDst == latchAdd.dstReg)) {
+    return ~(usize)0;
+  }
+  const op0 := sOps[0];
+  const op1 := sOps[1];
+  if (xst.isFoldedMemLoad(em, op0) || xst.isFoldedMemLoad(em, op1) || xst.isFoldedByteAluZext(em, op0) || xst.isFoldedByteAluZext(em, op1) || xst.isFusedNot(em, op0) || xst.isFusedNot(em, op1)) {
+    return ~(usize)0;
+  }
+  r0 := xf.regNone();
+  if (!xst.isFusedBlsrSub(em, op0) && !function.isConstant(op0) && xst.valSlotBase(em, op0) == 0) {
+    r0 = xst.valReg(em, op0);
+    if (r0 == xf.regNone()) { return ~(usize)0; }
+  }
+  r1 := xf.regNone();
+  if (!xst.isFusedBlsrSub(em, op1) && !function.isConstant(op1) && xst.valSlotBase(em, op1) == 0) {
+    r1 = xst.valReg(em, op1);
+    if (r1 == xf.regNone()) { return ~(usize)0; }
+  }
+  // Ensure `emitBinary` will emit a flag-setting ALU op (not `movzx` or `lea`).
+  if (op == Binary.And) {
+    const iv0 := xst.constBitsImm32(function, op0, cmpBits);
+    const iv1 := xst.constBitsImm32(function, op1, cmpBits);
+    if ((iv0.ok && (iv0.value == 0xFF || iv0.value == 0xFFFF)) || (iv1.ok && (iv1.value == 0xFF || iv1.value == 0xFFFF))) {
+      return ~(usize)0;
+    }
+  } else if (op == Binary.Add) {
+    if (!((rDst == r0 && rDst != r1) || (rDst == r1 && rDst != r0))) { return ~(usize)0; }
+  } else {
+    if (rDst != r0 || rDst == r1) { return ~(usize)0; }
+  }
+  // Verify at least one active instruction sits between `k` and `fusedCmp`, and no intervening
+  // instruction reads `targetVal` or overwrites/clobbers `rDst`, `r0`, or `r1`.
+  hasIntervening := false;
+  j := k + (usize)1;
+  while (j < insts.len) {
+    const jId := insts[j];
+    if (jId != fusedCmp) {
+      const jInst := function.instruction(jId);
+      if (!jInst.removed) {
+        const isMarker := match jInst.operation {
+          Operation.SlotStart { .. } => true,
+          Operation.SlotEnd { .. } => true,
+          _ => false,
+        };
+        if (!isMarker) {
+          hasIntervening = true;
+          if (jId == latchAdd.instIdx) { return ~(usize)0; }
+          const unsafeOp := match jInst.operation {
+            Operation.Call { .. } => true,
+            Operation.CallIndirect { .. } => true,
+            Operation.InlineAsm { .. } => true,
+            Operation.VaStart => true,
+            Operation.CopyBytes { .. } => true,
+            Operation.Fill { .. } => true,
+            Operation.CopyCounted => true,
+            Operation.FillCounted => true,
+            Operation.CompareExchange => true,
+            Operation.DynamicSlot { .. } => true,
+            Operation.StackRestore => true,
+            _ => false,
+          };
+          if (unsafeOp) { return ~(usize)0; }
+          const jOps := function.operandsOf(jId);
+          oi := (usize)0;
+          while (oi < jOps.len) {
+            if (jOps[oi] == targetVal) { return ~(usize)0; }
+            oi = oi + (usize)1;
+          }
+          if (jInst.result != none()) {
+            const rc := jInst.resultCount();
+            ro := (usize)0;
+            while (ro < rc) {
+              const rv := jInst.result + (u64)ro;
+              if (!xst.isZextAlias(em, rv)) {
+                const jr := xst.valReg(em, rv);
+                if (jr != xf.regNone() && (jr == rDst || jr == r0 || jr == r1)) {
+                  return ~(usize)0;
+                }
+              }
+              ro = ro + (usize)1;
+            }
+          }
+          if (xst.instCouldClobberReg(jInst, rDst)
+            || (r0 != xf.regNone() && xst.instCouldClobberReg(jInst, r0))
+            || (r1 != xf.regNone() && xst.instCouldClobberReg(jInst, r1))) {
+            return ~(usize)0;
+          }
+          if (jInst.result != none() && (xst.mulPairRole(em, jInst.result) == 1 || xst.mulPairRole(em, jInst.result) == 3)) {
+            const partR := xst.valReg(em, xst.mulPairPartner(em, jInst.result));
+            if (rDst == enc.rdx() || r0 == enc.rdx() || r1 == enc.rdx()
+              || (partR != xf.regNone() && (partR == rDst || partR == r0 || partR == r1))) {
+              return ~(usize)0;
+            }
+          }
+        }
+      }
+    }
+    j = j + (usize)1;
+  }
+  if (!hasIntervening) { return ~(usize)0; }
+  return sinkIdx;
+}
+
+// ---- Instruction Dispatch ----
+// ---- Block-Level Idiom Matching (`bswap32`/`bswap64`) & Fused `Compare -> Select` Dispatch ----
+fn matchShiftConst(function: &SsaFunction, val: u64, wantOp: Binary, wantAmt: u64) -> u64 {
+  if (val == none()) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Binary { operation } => {
+      if (operation == wantOp) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= 2 && function.isBits(ops[1])) {
+          if (function.constantOf(ops[1]).low == wantAmt) { return ops[0]; }
+        }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn matchRotateConst(function: &SsaFunction, val: u64, wantLeft: bool, wantAmt: u64) -> u64 {
+  if (val == none()) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Rotate { left } => {
+      const ops := function.operandsOf(prod);
+      if (ops.len >= 2 && function.isBits(ops[1])) {
+        const amt := function.constantOf(ops[1]).low & 31;
+        if (left == wantLeft && amt == wantAmt) { return ops[0]; }
+        if (left != wantLeft && amt == (32 - wantAmt) & 31) { return ops[0]; }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn matchAndConst(function: &SsaFunction, val: u64, wantMask: u64) -> u64 {
+  if (val == none()) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Binary { operation } => {
+      if (operation == Binary.And) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= 2) {
+          if (function.isBits(ops[1]) && (function.constantOf(ops[1]).low & 0xFFFFFFFF) == wantMask) { return ops[0]; }
+          if (function.isBits(ops[0]) && (function.constantOf(ops[0]).low & 0xFFFFFFFF) == wantMask) { return ops[1]; }
+        }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+// Matches `Xor(LShr(And(Xor(x, Rotate(x, 16)), 0xFF00FF00), 8), RotateRight(x, 8))` (the 6-op
+// SWAR `bswap32` form emitted by `SsaMemory.fuseWideLoads`, e.g. SHA-256 big-endian word loads).
+fn matchBswap32XorPair(function: &SsaFunction, rot8Side: u64, midSide: u64) -> u64 {
+  const x := matchRotateConst(function, rot8Side, false, 8);
+  if (x == none()) { return none(); }
+  const andNode := matchShiftConst(function, midSide, Binary.LShr, 8);
+  if (andNode == none()) { return none(); }
+  const xor16 := matchAndConst(function, andNode, 0xFF00FF00);
+  if (xor16 == none()) { return none(); }
+  const prod := function.producerOf(xor16);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Binary { operation: _m_operation } => {
+      if (_m_operation == Binary.Xor) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= 2) {
+          if (ops[0] == x && matchRotateConst(function, ops[1], false, 16) == x) { return x; }
+          if (ops[1] == x && matchRotateConst(function, ops[0], false, 16) == x) { return x; }
+        }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn matchBswap32Xor(function: &SsaFunction, val: u64) -> u64 {
+  if (val == none()) { return none(); }
+  const vk := function.value(val).kind;
+  if (vk.isVector() || vk.isFloat() || vk.bits != 32) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Binary { operation: _m_operation } => {
+      if (_m_operation == Binary.Xor) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= 2) {
+          const r1 := matchBswap32XorPair(function, ops[0], ops[1]);
+          if (r1 != none()) { return r1; }
+          return matchBswap32XorPair(function, ops[1], ops[0]);
+        }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn collectOr4(function: &SsaFunction, val: u64, terms: &mut [4]u64, count: &mut usize, depth: usize) -> bool {
+  if (depth > 4 || *count >= 4) { return false; }
+  const prod := function.producerOf(val);
+  if (prod != ~(usize)0) {
+    const inst := function.instruction(prod);
+    if (!inst.removed) {
+      match inst.operation {
+        Operation.Binary { operation: _m_operation } => {
+          if (_m_operation == Binary.Or) {
+            const ops := function.operandsOf(prod);
+            if (ops.len >= 2) {
+              if (!collectOr4(function, ops[0], &mut terms, &mut count, depth + (usize)1)) { return false; }
+              return collectOr4(function, ops[1], &mut terms, &mut count, depth + (usize)1);
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  if (*count >= 4) { return false; }
+  terms[*count] = val;
+  *count = *count + (usize)1;
+  return true;
+}
+
+fn matchBswap32Or(function: &SsaFunction, val: u64) -> u64 {
+  if (val == none()) { return none(); }
+  const vk := function.value(val).kind;
+  if (vk.isVector() || vk.isFloat() || vk.bits != 32) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Binary { operation } => {
+      if (operation != Binary.Or) { return none(); }
+    },
+    _ => {
+      return none();
+    },
+  }
+  terms: [4]u64 = { none(), none(), none(), none() };
+  count := (usize)0;
+  if (!collectOr4(function, val, &mut terms, &mut count, (usize)0) || count != 4) {
+    return none();
+  }
+  laneMask: u8 = 0;
+  src := none();
+  i := (usize)0;
+  while (i < 4) {
+    const t := terms[i];
+    laneBit: u8 = 0;
+    cand := none();
+    const s24 := matchShiftConst(function, t, Binary.Shl, 24);
+    if (s24 != none()) {
+      const inner := matchAndConst(function, s24, 0xFF);
+      cand = ((inner != none()) ? (inner) : (s24));
+      laneBit = 8;
+    }
+    if (laneBit == 0) {
+      const r24 := matchShiftConst(function, t, Binary.LShr, 24);
+      if (r24 != none()) {
+        cand = r24;
+        laneBit = 1;
+      } else {
+        const a := matchAndConst(function, t, 0xFF);
+        if (a != none()) {
+          const r24b := matchShiftConst(function, a, Binary.LShr, 24);
+          if (r24b != none()) {
+            cand = r24b;
+            laneBit = 1;
+          }
+        }
+      }
+    }
+    if (laneBit == 0) {
+      const a := matchAndConst(function, t, 0x00FF0000);
+      if (a != none()) {
+        const s8 := matchShiftConst(function, a, Binary.Shl, 8);
+        if (s8 != none()) {
+          cand = s8;
+          laneBit = 4;
+        }
+      } else {
+        const s8 := matchShiftConst(function, t, Binary.Shl, 8);
+        if (s8 != none()) {
+          const a2 := matchAndConst(function, s8, 0x0000FF00);
+          if (a2 != none()) {
+            cand = a2;
+            laneBit = 4;
+          }
+        }
+      }
+    }
+    if (laneBit == 0) {
+      const a := matchAndConst(function, t, 0x0000FF00);
+      if (a != none()) {
+        const r8 := matchShiftConst(function, a, Binary.LShr, 8);
+        if (r8 != none()) {
+          cand = r8;
+          laneBit = 2;
+        }
+      } else {
+        const r8 := matchShiftConst(function, t, Binary.LShr, 8);
+        if (r8 != none()) {
+          const a2 := matchAndConst(function, r8, 0x00FF0000);
+          if (a2 != none()) {
+            cand = a2;
+            laneBit = 2;
+          }
+        }
+      }
+    }
+    if (laneBit == 0 || cand == none()) { return none(); }
+    if (src == none()) { src = cand; }
+    else if (src != cand) { return none(); }
+    laneMask = laneMask | laneBit;
+    i = i + (usize)1;
+  }
+  if (laneMask == 15) { return src; }
+  return none();
+}
+
+fn matchBswap32(function: &SsaFunction, val: u64) -> u64 {
+  const x := matchBswap32Xor(function, val);
+  if (x != none()) { return x; }
+  return matchBswap32Or(function, val);
+}
+
+fn matchCastFrom(function: &SsaFunction, val: u64, wantOp: Cast, wantSrcBits: usize) -> u64 {
+  if (val == none()) { return none(); }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return none(); }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return none(); }
+  match inst.operation {
+    Operation.Cast { operation } => {
+      if (operation == wantOp) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= (usize)1) {
+          const sk := function.value(ops[0]).kind;
+          if (!sk.isVector() && !sk.isFloat() && sk.bits == wantSrcBits) { return ops[0]; }
+        }
+      }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn matchBswap64Pair(function: &SsaFunction, hiSide: u64, loSide: u64) -> xst.Bswap64Match {
+  const empty := (xst.Bswap64Match){ .src = none(), .truncA = none(), .truncB = none() };
+  const hiSh := matchShiftConst(function, hiSide, Binary.Shl, 32);
+  if (hiSh == none()) { return empty; }
+  const hiZ := matchCastFrom(function, hiSh, Cast.ZExt, 32);
+  if (hiZ == none()) { return empty; }
+  const hiSwapped := matchBswap32(function, hiZ);
+  if (hiSwapped == none()) { return empty; }
+  const x1 := matchCastFrom(function, hiSwapped, Cast.Trunc, 64);
+  if (x1 == none()) { return empty; }
+  const loZ := matchCastFrom(function, loSide, Cast.ZExt, 32);
+  if (loZ == none()) { return empty; }
+  const loSwapped := matchBswap32(function, loZ);
+  if (loSwapped == none()) { return empty; }
+  const loTrunc := matchCastFrom(function, loSwapped, Cast.Trunc, 64);
+  if (loTrunc == none()) { return empty; }
+  const x2 := matchShiftConst(function, loTrunc, Binary.LShr, 32);
+  if (x2 != x1) { return empty; }
+  return (xst.Bswap64Match){ .src = x1, .truncA = hiSwapped, .truncB = loSwapped };
+}
+
+fn matchBswap64(function: &SsaFunction, val: u64) -> xst.Bswap64Match {
+  const empty := (xst.Bswap64Match){ .src = none(), .truncA = none(), .truncB = none() };
+  if (val == none()) { return empty; }
+  const vk := function.value(val).kind;
+  if (vk.isVector() || vk.isFloat() || vk.bits != 64) { return empty; }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return empty; }
+  const inst := function.instruction(prod);
+  if (inst.removed) { return empty; }
+  match inst.operation {
+    Operation.Binary { operation: _m_operation } => {
+      if (_m_operation == Binary.Or) {
+        const ops := function.operandsOf(prod);
+        if (ops.len >= 2) {
+          const r1 := matchBswap64Pair(function, ops[0], ops[1]);
+          if (r1.src != none()) { return r1; }
+          return matchBswap64Pair(function, ops[1], ops[0]);
+        }
+      }
+    },
+    _ => {},
+  }
+  return empty;
+}
+
+fn findInstInBlockBefore(insts: &[usize], limit: usize, targetInst: usize) -> usize {
+  j := limit;
+  while (j > (usize)0) {
+    j = j - (usize)1;
+    if (insts[j] == targetInst) { return j; }
+  }
+  return ~(usize)0;
+}
+
+fn markBswapDeadFixed(
+  function: &SsaFunction,
+  insts: &[usize],
+  valueUses: &[usize],
+  val: u64,
+  stopVal: u64,
+  allow4A: u64,
+  allow4B: u64,
+  limitPos: usize,
+  deadBuf: &mut [32]usize,
+  deadCount: &mut usize,
+  earliestStopUse: &mut usize
+) {
+  if (val == none() || val == stopVal) { return; }
+  const vIdx := (usize)val;
+  if (vIdx >= valueUses.len) { return; }
+  const isAllowed4 := (val == allow4A || val == allow4B) && valueUses[vIdx] <= 4;
+  if (valueUses[vIdx] != (usize)1 && !isAllowed4) { return; }
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return; }
+  const pos := findInstInBlockBefore(insts, limitPos, prod);
+  if (pos == ~(usize)0) { return; }
+  k := (usize)0;
+  while (k < *deadCount) {
+    if (deadBuf[k] == pos) { return; }
+    k = k + (usize)1;
+  }
+  if (*deadCount >= 32) { return; }
+  deadBuf[*deadCount] = pos;
+  *deadCount = *deadCount + (usize)1;
+  const ops := function.operandsOf(prod);
+  opIdx := (usize)0;
+  while (opIdx < ops.len) {
+    if (ops[opIdx] == stopVal) {
+      if (pos < *earliestStopUse) { *earliestStopUse = pos; }
+    } else {
+      markBswapDeadFixed(function, insts, valueUses, ops[opIdx], stopVal, allow4A, allow4B, pos, deadBuf, deadCount, earliestStopUse);
+    }
+    opIdx = opIdx + (usize)1;
+  }
+}
+
+fn isBswapSrcPreserved(
+  em: &xst.Emitter,
+  function: &SsaFunction,
+  insts: &[usize],
+  srcVal: u64,
+  fromPos: usize,
+  toPos: usize,
+  skipSlice: &mut [u8],
+  deadBuf: &[32]usize,
+  deadCount: usize
+) -> bool {
+  if (srcVal == none()) { return false; }
+  const info := function.value(srcVal);
+  if (info.definition == Definition.Const) { return true; }
+  if (xst.valSlotBase(em, srcVal) != 0) { return true; }
+  const rSrc := xst.valReg(em, srcVal);
+  const offSrc := xst.valOff(em, srcVal);
+  if (rSrc == xf.regNone() && offSrc == 0) { return false; }
+  const isCallerSaved := rSrc == 1 || rSrc == 2 || rSrc == 6 || rSrc == 7 || rSrc == 8 || rSrc == 9;
+  j := fromPos;
+  while (j < toPos) {
+    isDead := skipSlice[j] != 0;
+    if (!isDead) {
+      d := (usize)0;
+      while (d < deadCount) {
+        if (deadBuf[d] == j) {
+          isDead = true;
+          break;
+        }
+        d = d + (usize)1;
+      }
+    }
+    if (!isDead) {
+      const inst := function.instruction(insts[j]);
+      if (!inst.removed) {
+        if (isCallerSaved) {
+          const mayClobber := match inst.operation {
+            Operation.Call { .. } => true,
+            Operation.CallIndirect { .. } => true,
+            Operation.InlineAsm { .. } => true,
+            Operation.CopyBytes { .. } => true,
+            Operation.Fill { .. } => true,
+            Operation.CopyCounted => true,
+            Operation.FillCounted => true,
+            Operation.Count { .. } => true,
+            Operation.Overflow { .. } => true,
+            Operation.Binary { operation } => operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem || operation == Binary.UMulHi || operation == Binary.SMulHi || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr,
+            Operation.Rotate { .. } => true,
+            _ => false,
+          };
+          if (mayClobber) { return false; }
+        }
+        if (inst.result != none()) {
+          const rc := inst.resultCount();
+          rIdx := (usize)0;
+          while (rIdx < rc) {
+            const rv := inst.result + (u64)rIdx;
+            if (rSrc != xf.regNone()) {
+              if (xst.valReg(em, rv) == rSrc) { return false; }
+            } else if (xst.valReg(em, rv) == xf.regNone() && xst.valOff(em, rv) == offSrc) {
+              return false;
+            }
+            rIdx = rIdx + (usize)1;
+          }
+        }
+      }
+    }
+    j = j + (usize)1;
+  }
+  return true;
+}
+
+// Scans `blockIdx` for sound `Compare(Eq/Ne, [Trunc|ZExt|SExt](And([ZExt|SExt](Load(addr)), imm)), 0)`
+// patterns whose single-use load+mask chain can be folded into a single `testb/testw/testl/testq
+// $imm, [mem]` without ever over-reading beyond the load's exact byte width.
+fn scanBlockMemTests(
+  em: &mut xst.Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  fusedCmp: usize,
+  latchAdd: xst.LatchInPlace,
+  hasBswap: bool,
+  skipList: &mut Vec<u8>,
+  bswapSlice: &[u64]
+) -> Result<bool, AllocError> {
+  hasSkip := hasBswap;
+  if (em.frame.level.isNone()) { return .Ok(hasSkip); }
+  const blk := function.block(blockIdx);
+  const insts := blk.instructions.asSlice();
+  if (insts.len < 3) { return .Ok(hasSkip); }
+
+  brSub0 := none();
+  brSub1 := none();
+  if (blk.exit == BlockExit.Branch && fusedCmp != ~(usize)0) {
+    const brKind := xst.fusedBranchCondKind(em, blk.value);
+    if (brKind >= 2 && brKind <= 5) {
+      const isAnd := brKind == 2 || brKind == 4;
+      const combInst := function.instruction(fusedCmp);
+      const combOps := function.operandsOf(fusedCmp);
+      if (combOps.len >= 2) {
+        brSub0 = combOps[0];
+        brSub1 = combOps[1];
+        match combInst.operation {
+          Operation.Compare { .. } => {
+            const selVal := ((function.isConstant(combOps[1])) ? (combOps[0]) : (combOps[1]));
+            const selProd := function.producerOf(selVal);
+            if (selProd != ~(usize)0) {
+              const selOps := function.operandsOf(selProd);
+              if (selOps.len >= 3) {
+                brSub0 = selOps[0];
+                const rawSub1 := ((isAnd) ? (selOps[1]) : (selOps[2]));
+                if (function.value(rawSub1).kind.bits == (usize)1) {
+                  brSub1 = rawSub1;
+                } else {
+                  const rProd := function.producerOf(rawSub1);
+                  if (rProd != ~(usize)0) {
+                    brSub1 = function.operandsOf(rProd)[0];
+                  }
+                }
+              }
+            }
+          },
+          Operation.Select => {
+            if (combOps.len >= 3) {
+              brSub1 = ((isAnd) ? (combOps[1]) : (combOps[2]));
+            }
+          },
+          _ => {},
+        };
+      }
+    }
+  }
+
+  ci := (usize)0;
+  while (ci < insts.len && em.memTestCount < 4) {
+    const cId := insts[ci];
+    const cInst := function.instruction(cId);
+    const cAlreadySkipped := hasSkip && skipList.asSlice()[ci] != 0;
+    if (!cInst.removed && !cAlreadySkipped && cInst.result != none()) {
+      match cInst.operation {
+        Operation.Compare { predicate } => {
+          if ((predicate == Predicate.Eq || predicate == Predicate.Ne)
+            && xst.fusedCarryRole(em, cInst.result) != 6
+            && xst.fusedBranchCondKind(em, cInst.result) != 7) {
+            const cOps := function.operandsOf(cId);
+            if (cOps.len >= 2) {
+              const cKind := function.value(cOps[0]).kind;
+              if (!cKind.isVector() && !cKind.isFloat() && cKind.bits <= 64) {
+                emitPos := ~(usize)0;
+                if (cId == fusedCmp) {
+                  emitPos = insts.len;
+                } else if (xst.fusedBranchCondKind(em, cInst.result) == 1) {
+                  if (cInst.result == brSub0 || cInst.result == brSub1) {
+                    emitPos = insts.len;
+                  }
+                } else if (xst.isFusedSelectCond(em, cInst.result)) {
+                  const cIdxU := (usize)cInst.result;
+                  const vUsesPre := em.frame.valueUses.asSlice();
+                  if (cIdxU < vUsesPre.len && vUsesPre[cIdxU] == (usize)1) {
+                    sq := ci + (usize)1;
+                    while (sq < insts.len) {
+                      const sInst := function.instruction(insts[sq]);
+                      if (!sInst.removed) {
+                        match sInst.operation {
+                          Operation.Select => {
+                            const sOps := function.operandsOf(insts[sq]);
+                            if (sOps.len >= 3 && sOps[0] == cInst.result) {
+                              if (!sInst.kind.isFloat() && !sInst.kind.isVector()) {
+                                emitPos = sq;
+                              }
+                              break;
+                            }
+                          },
+                          _ => {},
+                        }
+                      }
+                      sq = sq + (usize)1;
+                    }
+                  }
+                } else {
+                  emitPos = ci;
+                }
+
+                if (emitPos != ~(usize)0) {
+                  const z0 := function.isBits(cOps[0]) && xst.maskBits(function.constantOf(cOps[0]).low, cKind.bits) == 0;
+                  const z1 := function.isBits(cOps[1]) && xst.maskBits(function.constantOf(cOps[1]).low, cKind.bits) == 0;
+                  const cmpOpVal := ((z1 && !function.isConstant(cOps[0])) ? (cOps[0]) : (((z0 && !function.isConstant(cOps[1])) ? (cOps[1]) : (none()))));
+                  if (cmpOpVal != none() && xst.findMemTestIdx(em, cmpOpVal) == ~(usize)0) {
+                    const vUses := em.frame.valueUses.asSlice();
+                    curVal := cmpOpVal;
+                    outerPos := ~(usize)0;
+                    outerKind: u8 = 0;
+                    searchEnd := ci;
+                    // Optional outer `Trunc`/`ZExt`/`SExt` wrapping `Binary.And`.
+                    if (xst.isValDefinedInBlock(em, blockIdx, curVal) && curVal != blk.value) {
+                      const cuIdx := (usize)curVal;
+                      if (cuIdx < vUses.len && vUses[cuIdx] == (usize)1
+                        && !xst.isFoldedRmwInner(em, curVal) && !xst.isFoldedPromotedByteRmw(em, curVal)
+                        && xst.fusedCarryRole(em, curVal) == 0 && !xst.isFoldedMemLoad(em, curVal)
+                        && !xst.isFoldedByteCmpZext(em, curVal) && !xst.isFoldedByteAluZext(em, curVal)) {
+                        const oProd := function.producerOf(curVal);
+                        if (oProd != ~(usize)0) {
+                          const oInst := function.instruction(oProd);
+                          if (!oInst.removed && !oInst.kind.isVector() && !oInst.kind.isFloat() && oInst.kind.bits <= 64) {
+                            match oInst.operation {
+                              Operation.Cast { operation: oOp } => {
+                                if (oOp == Cast.Trunc || oOp == Cast.ZExt || oOp == Cast.SExt) {
+                                  const oOps := function.operandsOf(oProd);
+                                  if (oOps.len >= (usize)1 && !function.isConstant(oOps[0])) {
+                                    const oPos := findInstInBlockBefore(insts, ci, oProd);
+                                    if (oPos != ~(usize)0 && !(hasSkip && skipList.asSlice()[oPos] != 0) && !(hasBswap && bswapSlice[oPos] != none())) {
+                                      outerPos = oPos;
+                                      outerKind = ((oOp == Cast.Trunc) ? (1) : (2));
+                                      curVal = oOps[0];
+                                      searchEnd = oPos;
+                                    }
+                                  }
+                                }
+                              },
+                              _ => {},
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    // Require single-use same-block `Binary.And(src, constImm)`.
+                    andPos := ~(usize)0;
+                    andSrc := none();
+                    effMask: u64 = 0;
+                    if (xst.isValDefinedInBlock(em, blockIdx, curVal) && curVal != blk.value && curVal != latchAdd.resVal) {
+                      const aIdxU := (usize)curVal;
+                      if (aIdxU < vUses.len && vUses[aIdxU] == (usize)1
+                        && xst.foldedAddrKind(em, curVal) == 0 && xst.foldedLeaScale(em, curVal) == 0
+                        && !xst.isFoldedRmwBin(em, curVal) && !xst.isFoldedRmwInner(em, curVal)
+                        && !xst.isFusedBit7Mask(em, curVal) && xst.fusedBranchCondKind(em, curVal) == 0
+                        && xst.fusedCarryRole(em, curVal) == 0 && xst.mulPairRole(em, curVal) == 0) {
+                        const aProd := function.producerOf(curVal);
+                        if (aProd != ~(usize)0) {
+                          const aInst := function.instruction(aProd);
+                          if (!aInst.removed && !aInst.kind.isVector() && !aInst.kind.isFloat() && aInst.kind.bits <= 64) {
+                            match aInst.operation {
+                              Operation.Binary { operation: _m_operation } => {
+                                if (_m_operation == Binary.And) {
+                                  const aOps := function.operandsOf(aProd);
+                                  if (aOps.len >= 2) {
+                                    rawImm: u64 = 0;
+                                    gotImm := false;
+                                    if (function.isBits(aOps[1]) && !function.isConstant(aOps[0])) {
+                                      andSrc = aOps[0];
+                                      rawImm = function.constantOf(aOps[1]).low;
+                                      gotImm = true;
+                                    } else if (function.isBits(aOps[0]) && !function.isConstant(aOps[1])) {
+                                      andSrc = aOps[1];
+                                      rawImm = function.constantOf(aOps[0]).low;
+                                      gotImm = true;
+                                    }
+                                    if (gotImm) {
+                                      const ap := findInstInBlockBefore(insts, searchEnd, aProd);
+                                      if (ap != ~(usize)0 && !(hasSkip && skipList.asSlice()[ap] != 0) && !(hasBswap && bswapSlice[ap] != none())) {
+                                        effMask = xst.maskBits(rawImm, aInst.kind.bits);
+                                        if (outerKind == 1) {
+                                          effMask = effMask & xst.maskBits(~(u64)0, cKind.bits);
+                                        }
+                                        if (effMask != 0) {
+                                          andPos = ap;
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              _ => {},
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    if (andPos != ~(usize)0 && andSrc != none()) {
+                      // Optional inner `ZExt`/`SExt` wrapping `Load`.
+                      extPos := ~(usize)0;
+                      ldVal := andSrc;
+                      ldSearchEnd := andPos;
+                      if (xst.isValDefinedInBlock(em, blockIdx, andSrc) && andSrc != blk.value) {
+                        const eIdxU := (usize)andSrc;
+                        if (eIdxU < vUses.len && vUses[eIdxU] == (usize)1
+                          && !xst.isFoldedRmwInner(em, andSrc) && !xst.isFoldedPromotedByteRmw(em, andSrc)
+                          && xst.fusedCarryRole(em, andSrc) == 0 && !xst.isFoldedMemLoad(em, andSrc)
+                          && !xst.isFoldedByteCmpZext(em, andSrc) && !xst.isFoldedByteAluZext(em, andSrc)) {
+                          const eProd := function.producerOf(andSrc);
+                          if (eProd != ~(usize)0) {
+                            const eInst := function.instruction(eProd);
+                            if (!eInst.removed && !eInst.kind.isVector() && !eInst.kind.isFloat() && eInst.kind.bits <= 64) {
+                              match eInst.operation {
+                                Operation.Cast { operation: eOp } => {
+                                  if (eOp == Cast.ZExt || eOp == Cast.SExt) {
+                                    const eOps := function.operandsOf(eProd);
+                                    if (eOps.len >= (usize)1 && !function.isConstant(eOps[0])) {
+                                      const ep := findInstInBlockBefore(insts, andPos, eProd);
+                                      if (ep != ~(usize)0 && !(hasSkip && skipList.asSlice()[ep] != 0) && !(hasBswap && bswapSlice[ep] != none())) {
+                                        extPos = ep;
+                                        ldVal = eOps[0];
+                                        ldSearchEnd = ep;
+                                      }
+                                    }
+                                  }
+                                },
+                                _ => {},
+                              }
+                            }
+                          }
+                        }
+                      }
+
+                      // Require single-use, non-volatile, same-block `Load` with exact width >= mask.
+                      if (xst.isValDefinedInBlock(em, blockIdx, ldVal) && ldVal != blk.value) {
+                        const lIdxU := (usize)ldVal;
+                        const okFolded := !xst.isFoldedMemLoad(em, ldVal) || extPos != ~(usize)0;
+                        if (lIdxU < vUses.len && vUses[lIdxU] == (usize)1 && okFolded
+                          && xst.fusedLoadBytes(em, ldVal) == 0 && !xst.isFoldedRmwLoad(em, ldVal)) {
+                          const lProd := function.producerOf(ldVal);
+                          if (lProd != ~(usize)0) {
+                            const lInst := function.instruction(lProd);
+                            const ldBits := lInst.kind.bits;
+                            if (!lInst.removed && !lInst.kind.isVector() && !lInst.kind.isFloat()
+                              && (ldBits == 8 || ldBits == 16 || ldBits == 32 || ldBits == 64)
+                              && effMask <= xst.maskBits(~(u64)0, ldBits) && xst.canEncodeMemTest(ldBits, effMask)) {
+                              match lInst.operation {
+                                Operation.Load { offset, isVolatile, .. } => {
+                                  if (!isVolatile) {
+                                    const lOps := function.operandsOf(lProd);
+                                    if (lOps.len >= (usize)1) {
+                                      const ldPos := findInstInBlockBefore(insts, ldSearchEnd, lProd);
+                                      if (ldPos != ~(usize)0 && !(hasSkip && skipList.asSlice()[ldPos] != 0) && !(hasBswap && bswapSlice[ldPos] != none())) {
+                                        const addrVal := lOps[0];
+                                        safe := !(emitPos == insts.len && latchAdd.instIdx != ~(usize)0 && latchAdd.selfLoopPreInc && xst.addrValUsesReg(em, function, addrVal, latchAdd.dstReg));
+                                        hasIntervening := false;
+                                        if (safe) {
+                                          m := ldPos + (usize)1;
+                                          while (m < emitPos) {
+                                            if (m != extPos && m != andPos && m != outerPos && m != ci
+                                              && !(hasSkip && skipList.asSlice()[m] != 0)) {
+                                              const mInst := function.instruction(insts[m]);
+                                              if (!mInst.removed) {
+                                                const isMark := match mInst.operation {
+                                                  Operation.SlotStart { .. } => true,
+                                                  Operation.SlotEnd { .. } => true,
+                                                  Operation.VaEnd => true,
+                                                  _ => false,
+                                                };
+                                                if (!isMark) {
+                                                  if (!xst.instSafeAcrossMemTest(function, insts[m], mInst)) {
+                                                    safe = false;
+                                                    break;
+                                                  }
+                                                  hasIntervening = true;
+                                                }
+                                              }
+                                            }
+                                            m = m + (usize)1;
+                                          }
+                                        }
+                                        if (safe && hasIntervening) {
+                                          reg0 := xf.regNone();
+                                          reg1 := xf.regNone();
+                                          if (!xst.collectMemTestAddrRegs(em, function, addrVal, &mut reg0, &mut reg1)) {
+                                            safe = false;
+                                          } else {
+                                            m := ldPos + (usize)1;
+                                            while (m < emitPos) {
+                                              if (m != extPos && m != andPos && m != outerPos && m != ci
+                                                && !(hasSkip && skipList.asSlice()[m] != 0)) {
+                                                const mInst := function.instruction(insts[m]);
+                                                if (!mInst.removed) {
+                                                  if (reg0 != xf.regNone()) {
+                                                    const w0 := mInst.result != none() && (
+                                                      xst.valReg(em, mInst.result) == reg0
+                                                      || (mInst.resultCount() >= 2 && xst.valReg(em, mInst.result + 1) == reg0)
+                                                      || (xst.mulPairRole(em, mInst.result) != 0 && (reg0 == enc.rdx() || xst.valReg(em, xst.mulPairPartner(em, mInst.result)) == reg0))
+                                                    );
+                                                    if (w0 || xst.instCouldClobberReg(mInst, reg0)) {
+                                                      safe = false;
+                                                      break;
+                                                    }
+                                                  }
+                                                  if (reg1 != xf.regNone()) {
+                                                    const w1 := mInst.result != none() && (
+                                                      xst.valReg(em, mInst.result) == reg1
+                                                      || (mInst.resultCount() >= 2 && xst.valReg(em, mInst.result + 1) == reg1)
+                                                      || (xst.mulPairRole(em, mInst.result) != 0 && (reg1 == enc.rdx() || xst.valReg(em, xst.mulPairPartner(em, mInst.result)) == reg1))
+                                                    );
+                                                    if (w1 || xst.instCouldClobberReg(mInst, reg1)) {
+                                                      safe = false;
+                                                      break;
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                              m = m + (usize)1;
+                                            }
+                                          }
+                                        }
+                                        if (safe) {
+                                          if (!hasSkip) {
+                                            *skipList = try Vec<u8>.withCapacity(em.alloc, insts.len);
+                                            try xst.pushRepeated(&mut *skipList, 0, insts.len);
+                                            hasSkip = true;
+                                          }
+                                          const skipMut := skipList.asMutSlice();
+                                          skipMut[ldPos] = 1;
+                                          skipMut[andPos] = 1;
+                                          if (extPos != ~(usize)0) { skipMut[extPos] = 1; }
+                                          if (outerPos != ~(usize)0) { skipMut[outerPos] = 1; }
+                                          const mtIdx := em.memTestCount;
+                                          em.memTests[mtIdx] = (xst.MemTestEntry){
+                                            .cmpOpVal = cmpOpVal,
+                                            .addrVal = addrVal,
+                                            .loadOff = offset,
+                                            .loadBits = ldBits,
+                                            .mask = effMask,
+                                          };
+                                          em.memTestCount = mtIdx + (usize)1;
+                                        }
+                                      }
+                                    }
+                                  }
+                                },
+                                _ => {},
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+    ci = ci + (usize)1;
+  }
+  return .Ok(hasSkip);
+}
+
+pub fn emitBlockInstructions(
+  em: &mut xst.Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  fusedCmp: usize,
+  fusedRet: usize,
+  tailCall: usize,
+  latchAdd: xst.LatchInPlace
+) -> Result<bool, AllocError> {
+  em.curBlock = blockIdx;
+  em.lastCmpStartOff = ~(usize)0;
+  em.lastCmpEndOff = ~(usize)0;
+  em.flagsVal = none();
+  em.flagsBits = (usize)0;
+  em.flagsFromAnd = false;
+  em.flagsKnownMask = 0;
+  em.xmm1Zero = false;
+  em.lastSpillGpVal = none();
+  em.lastSpillUnsaved = false;
+  em.skipSpillStoreVal = none();
+  em.skipFlagSpillVal = none();
+  em.cmpFlagsVal = none();
+  em.cmpOpsLhs = none();
+  em.preZeroCmpVal = none();
+  em.preZeroCmpReg = xf.regNone();
+  em.curInstPos = ~(usize)0;
+  em.curFusedCmp = fusedCmp;
+  em.lastIntCmpVal = none();
+  em.r11CacheVal = none();
+  em.lastRcxVal = none();
+  em.lastXmm0Val = none();
+  em.memTestCount = (usize)0;
+  const blk := function.block(blockIdx);
+  const insts := blk.instructions.asSlice();
+
+  // Fast pre-scan for `bswap32` (Wasm/SWAR `Xor/Rotate` & 4-term `Or`) and `bswap64` -> `bswap`.
+  hasBswap := false;
+  scanI := (usize)0;
+  while (scanI < insts.len) {
+    const sInst := function.instruction(insts[scanI]);
+    if (!sInst.removed && sInst.result != none() && !sInst.kind.isVector() && !sInst.kind.isFloat() && (sInst.kind.bits == 32 || sInst.kind.bits == 64)) {
+      match sInst.operation {
+        Operation.Binary { operation } => {
+          if ((sInst.kind.bits == 32 && operation == Binary.Xor && matchBswap32Xor(function, sInst.result) != none())
+            || (sInst.kind.bits == 32 && operation == Binary.Or && matchBswap32Or(function, sInst.result) != none())
+            || (sInst.kind.bits == 64 && operation == Binary.Or && matchBswap64(function, sInst.result).src != none())) {
+            hasBswap = true;
+            break;
+          }
+        },
+        _ => {},
+      }
+    }
+    scanI = scanI + (usize)1;
+  }
+
+  skipList := Vec<u8>.new(em.alloc);
+  bswapSrcList := Vec<u64>.new(em.alloc);
+  if (hasBswap) {
+    skipList = try Vec<u8>.withCapacity(em.alloc, insts.len);
+    bswapSrcList = try Vec<u64>.withCapacity(em.alloc, insts.len);
+    k := (usize)0;
+    while (k < insts.len) {
+      try skipList.push(0);
+      try bswapSrcList.push(none());
+      k = k + (usize)1;
+    }
+    const skipMut := skipList.asMutSlice();
+    const bswapMut := bswapSrcList.asMutSlice();
+    k = insts.len;
+    while (k > (usize)0) {
+      k = k - (usize)1;
+      if (skipMut[k] != 0) { continue; }
+      const candIdx := insts[k];
+      const candInst := function.instruction(candIdx);
+      if (candInst.removed || candInst.result == none() || candIdx == fusedCmp) { continue; }
+      if (candInst.kind.isVector() || candInst.kind.isFloat()) { continue; }
+      if (candInst.kind.bits != 64 && candInst.kind.bits != 32) { continue; }
+      match candInst.operation {
+        Operation.Binary { operation } => {
+          srcVal := none();
+          allow4A := none();
+          allow4B := none();
+          if (candInst.kind.bits == 64 && operation == Binary.Or) {
+            const m64 := matchBswap64(function, candInst.result);
+            srcVal = m64.src;
+            allow4A = m64.truncA;
+            allow4B = m64.truncB;
+          } else if (candInst.kind.bits == 32 && operation == Binary.Xor) {
+            srcVal = matchBswap32Xor(function, candInst.result);
+          } else if (candInst.kind.bits == 32 && operation == Binary.Or) {
+            srcVal = matchBswap32Or(function, candInst.result);
+          }
+          if (srcVal != none()) {
+            deadBuf: [32]usize = {
+              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            };
+            deadCount := (usize)0;
+            earliestUse := k;
+            const rootOps := function.operandsOf(candIdx);
+            if (rootOps.len >= 2) {
+              const vUses := em.frame.valueUses.asSlice();
+              markBswapDeadFixed(function, insts, vUses, rootOps[0], srcVal, allow4A, allow4B, k, &mut deadBuf, &mut deadCount, &mut earliestUse);
+              markBswapDeadFixed(function, insts, vUses, rootOps[1], srcVal, allow4A, allow4B, k, &mut deadBuf, &mut deadCount, &mut earliestUse);
+            }
+            fromPos := ((earliestUse < k) ? (earliestUse) : ((usize)0));
+            const srcProd := function.producerOf(srcVal);
+            if (srcProd != ~(usize)0) {
+              const defPos := findInstInBlockBefore(insts, k, srcProd);
+              if (defPos != ~(usize)0 && defPos + (usize)1 > fromPos) {
+                fromPos = defPos + (usize)1;
+              }
+            }
+            if (isBswapSrcPreserved(em, function, insts, srcVal, fromPos, k, skipMut, &deadBuf, deadCount)) {
+              bswapMut[k] = srcVal;
+              d := (usize)0;
+              while (d < deadCount) {
+                skipMut[deadBuf[d]] = 1;
+                d = d + (usize)1;
+              }
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  const bswapSlice := bswapSrcList.asSlice();
+  const hasSkip := try scanBlockMemTests(em, function, blockIdx, fusedCmp, latchAdd, hasBswap, &mut skipList, bswapSlice);
+  const skipSlice := skipList.asSlice();
+  const sinkFlagInst := findSinkFlagInst(em, function, blockIdx, fusedCmp, latchAdd, hasBswap, skipSlice, bswapSlice);
+
+  activeSelCond := none();
+  activeSelCc: u8 = 0;
+  i := (usize)0;
+  while (i < insts.len) {
+    if (hasSkip && skipSlice[i] != 0) {
+      i = i + (usize)1;
+      continue;
+    }
+    const instIdx := insts[i];
+    const inst := function.instruction(instIdx);
+    if (!inst.removed && instIdx != fusedCmp && instIdx != sinkFlagInst) {
+      match inst.operation {
+        Operation.SlotStart { .. } => {
+          i = i + (usize)1;
+          continue;
+        },
+        _ => {},
+      }
+      match inst.operation {
+        Operation.SlotEnd { .. } => {
+          i = i + (usize)1;
+          continue;
+        },
+        _ => {},
+      }
+      if (inst.result != none() && (xst.fusedBranchCondKind(em, inst.result) == 6 || xst.isFusedBlsrSub(em, inst.result) || xst.isFusedFmaNeg(em, inst.result) || xst.isFusedVecMulAcc(em, inst.result) || xst.isFusedBit7Mask(em, inst.result))) {
+        i = i + (usize)1;
+        continue;
+      }
+      match inst.operation {
+        Operation.Compare { .. } => {
+          const brK := xst.fusedBranchCondKind(em, inst.result);
+          if (xst.isFusedSelectCond(em, inst.result) || brK == 1 || brK == 7) {
+            i = i + (usize)1;
+            continue;
+          }
+        },
+        _ => {},
+      }
+      if (inst.place != 0) {
+        try xst.recordLocation(em, inst.place);
+      }
+      if (instIdx == fusedRet) {
+        em.retTargetVal = blk.value;
+      }
+      if (instIdx == tailCall) {
+        activeSelCond = none();
+        em.flagsVal = none();
+        em.cmpFlagsVal = none();
+        em.cmpOpsLhs = none();
+        em.preZeroCmpVal = none();
+        em.preZeroCmpReg = xf.regNone();
+        em.lastIntCmpVal = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.xmm1Zero = false;
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+        match inst.operation {
+          Operation.Call { symbol, fixed, abi, .. } => {
+            const ops := function.operandsOf(instIdx);
+            try xmem.emitCall(em, function, instIdx, symbol, false, fixed, abi, inst, ops, true);
+          },
+          _ => {},
+        }
+        em.lastXmm0Val = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+      } else if (xst.vec8StoreKind(em, instIdx) == 1) {
+        // Paired `Store(vNxi8, off)` emitted together with its adjacent `off + N` partner.
+      } else if (xst.vec8StoreKind(em, instIdx) == 2) {
+        activeSelCond = none();
+        em.flagsVal = none();
+        em.cmpFlagsVal = none();
+        em.cmpOpsLhs = none();
+        em.preZeroCmpVal = none();
+        em.preZeroCmpReg = xf.regNone();
+        em.lastIntCmpVal = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastXmm0Val = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+        const stLoId := xst.vec8StoreLoInst(em, instIdx);
+        const stLoInst := function.instruction(stLoId);
+        const stLoOps := function.operandsOf(stLoId);
+        const stHiOps := function.operandsOf(instIdx);
+        const trLo := stLoOps[0];
+        const trHi := stHiOps[0];
+        const vLo := function.operandsOf(function.producerOf(trLo))[0];
+        const vHi := function.operandsOf(function.producerOf(trHi))[0];
+        const loNeedsMask := xst.vec16MaxBound(function, vLo, (usize)0) > 255;
+        const hiNeedsMask := xst.vec16MaxBound(function, vHi, (usize)0) > 255;
+        try xval.loadVec128(em, function, vLo, 0);
+        if (loNeedsMask) {
+          try xst.emitPsllImm(em, 2, 0, 8);
+          try xst.emitPsrlImm(em, 2, 0, 8);
+        }
+        const hiHome := ((function.value(vHi).definition != Definition.Const) ? (xst.valXmm(em, vHi)) : (xf.regNone()));
+        hiReg: u8 = 1;
+        if (!hiNeedsMask && hiHome != xf.regNone()) {
+          hiReg = hiHome;
+        } else {
+          em.xmm1Zero = false;
+          try xval.loadVec128(em, function, vHi, 1);
+          if (hiNeedsMask) {
+            try xst.emitPsllImm(em, 2, 1, 8);
+            try xst.emitPsrlImm(em, 2, 1, 8);
+          }
+        }
+        try xst.emitPackuswbRr(em, 0, hiReg);
+        offLo: u64 = 0;
+        match stLoInst.operation {
+          Operation.Store { offset, .. } => { offLo = offset; },
+          _ => {},
+        }
+        const memLo := try xval.resolveAddrMem(em, function, stLoOps[1], offLo, enc.r11());
+        _ := try xst.emitMovdquMr(em, memLo, 0);
+        em.r11CacheVal = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+      } else if (xst.vec8StoreKind(em, instIdx) == 3) {
+        // Paired AVX2 32B `Store(v16xi8, off, Trunc(vLo))` + `Store(v16xi8, off+16, Trunc(vHi))`:
+        // `vpackuswb ymm0, vLo, vHi; vpermq ymm0, ymm0, 0xD8; vmovdqu [memLo], ymm0`.
+        activeSelCond = none();
+        em.flagsVal = none();
+        em.cmpFlagsVal = none();
+        em.cmpOpsLhs = none();
+        em.preZeroCmpVal = none();
+        em.preZeroCmpReg = xf.regNone();
+        em.lastIntCmpVal = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastXmm0Val = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+        const stLoId := xst.vec8StoreLoInst(em, instIdx);
+        const stLoInst := function.instruction(stLoId);
+        const stLoOps := function.operandsOf(stLoId);
+        const stHiOps := function.operandsOf(instIdx);
+        const trLo := stLoOps[0];
+        const trHi := stHiOps[0];
+        const vLo := function.operandsOf(function.producerOf(trLo))[0];
+        const vHi := function.operandsOf(function.producerOf(trHi))[0];
+        const loNeedsMask := xst.vec16MaxBound(function, vLo, (usize)0) > 255;
+        const hiNeedsMask := xst.vec16MaxBound(function, vHi, (usize)0) > 255;
+        const loHome := ((function.value(vLo).definition != Definition.Const) ? (xst.valXmm(em, vLo)) : (xf.regNone()));
+        loReg: u8 = 0;
+        if (!loNeedsMask && loHome != xf.regNone()) {
+          loReg = loHome;
+        } else {
+          try xval.loadVec256(em, function, vLo, 0);
+          if (loNeedsMask) {
+            try enc.vpsllImmYmm(&mut em.code, 2, 0, 0, 8);
+            try enc.vpsrlImmYmm(&mut em.code, 2, 0, 0, 8);
+          }
+        }
+        const hiHome := ((function.value(vHi).definition != Definition.Const) ? (xst.valXmm(em, vHi)) : (xf.regNone()));
+        hiReg: u8 = 1;
+        if (!hiNeedsMask && hiHome != xf.regNone()) {
+          hiReg = hiHome;
+        } else {
+          em.xmm1Zero = false;
+          try xval.loadVec256(em, function, vHi, 1);
+          if (hiNeedsMask) {
+            try enc.vpsllImmYmm(&mut em.code, 2, 1, 1, 8);
+            try enc.vpsrlImmYmm(&mut em.code, 2, 1, 1, 8);
+          }
+        }
+        try enc.vpackuswbYmm(&mut em.code, 0, loReg, hiReg);
+        try enc.vpermqImm(&mut em.code, 0, 0, 0xD8);
+        offLo: u64 = 0;
+        match stLoInst.operation {
+          Operation.Store { offset, .. } => { offLo = offset; },
+          _ => {},
+        }
+        const memLo := try xval.resolveAddrMem(em, function, stLoOps[1], offLo, enc.r11());
+        _ := try enc.vmovdquYmmMr(&mut em.code, memLo, 0);
+        em.r11CacheVal = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+      } else if (inst.result != none() && xst.mulPairRole(em, inst.result) == 2) {
+        // Paired `Mul`/`UMulHi` follower: emitted together with its leader as one `mulq`.
+      } else if (inst.result != none() && (xst.mulPairRole(em, inst.result) == 1 || xst.mulPairRole(em, inst.result) == 3)) {
+        activeSelCond = none();
+        em.flagsVal = none();
+        em.cmpFlagsVal = none();
+        em.cmpOpsLhs = none();
+        em.preZeroCmpVal = none();
+        em.preZeroCmpReg = xf.regNone();
+        em.lastIntCmpVal = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastXmm0Val = none();
+        em.xmm1Zero = false;
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+        const mOps := function.operandsOf(instIdx);
+        const mRole := xst.mulPairRole(em, inst.result);
+        const part := xst.mulPairPartner(em, inst.result);
+        const loVal := ((mRole == 1) ? (part) : (inst.result));
+        const hiVal := ((mRole == 1) ? (inst.result) : (part));
+        try xarith.emitMul64Wide(em, function, mOps[0], mOps[1], loVal, hiVal);
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+      } else if (instIdx == latchAdd.instIdx) {
+        activeSelCond = none();
+      } else if (hasBswap && bswapSlice[i] != none()) {
+        activeSelCond = none();
+        em.flagsVal = none();
+        em.cmpFlagsVal = none();
+        em.cmpOpsLhs = none();
+        em.preZeroCmpVal = none();
+        em.preZeroCmpReg = xf.regNone();
+        em.lastIntCmpVal = none();
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastXmm0Val = none();
+        em.xmm1Zero = false;
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+        const dst := xst.dstRegOrScratch(em, inst.result, enc.rax());
+        try xval.loadGp(em, function, bswapSlice[i], dst);
+        if (inst.kind.bits == 32) {
+          try enc.bswap32(&mut em.code, dst);
+        } else {
+          try enc.bswap64(&mut em.code, dst);
+        }
+        try xval.storeGp(em, inst.result, dst);
+        em.r11CacheVal = none();
+        em.lastRcxVal = none();
+        em.lastSpillGpVal = none();
+        em.lastSpillUnsaved = false;
+      } else {
+        match inst.operation {
+          Operation.Select => {
+            em.r11CacheVal = none();
+            em.lastRcxVal = none();
+            em.xmm1Zero = false;
+            em.lastSpillGpVal = none();
+            em.lastSpillUnsaved = false;
+            const ops := function.operandsOf(instIdx);
+            if (ops.len >= 3 && xst.isFusedSelectCond(em, ops[0])) {
+              const cmpProdPre := function.producerOf(ops[0]);
+              const cmpInstPre := function.instruction(cmpProdPre);
+              const cmpOpsPre := function.operandsOf(cmpProdPre);
+              const isFloatEqNeSel := inst.kind.isFloat() && !inst.kind.isVector() && cmpOpsPre.len >= 2 && function.value(cmpOpsPre[0]).kind.isFloat() && match cmpInstPre.operation {
+                Operation.Compare { predicate } => predicate == Predicate.Oeq || predicate == Predicate.Une,
+                _ => false,
+              };
+              if (isFloatEqNeSel) {
+                const isOeq := match cmpInstPre.operation {
+                  Operation.Compare { predicate } => predicate == Predicate.Oeq,
+                  _ => true,
+                };
+                activeSelCond = none();
+                em.flagsVal = none();
+                em.cmpFlagsVal = none();
+                em.cmpOpsLhs = none();
+                try xarith.emitFusedFloatEqSelect(em, function, inst.kind, isOeq, cmpOpsPre[0], cmpOpsPre[1], ops[1], ops[2], inst.result);
+                em.lastXmm0Val = none();
+              } else if (inst.kind.isFloat() && !inst.kind.isVector() && try xarith.tryEmitFloatMinMaxSelect(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result)) {
+                em.flagsVal = none();
+                em.cmpFlagsVal = none();
+                em.cmpOpsLhs = none();
+                em.lastXmm0Val = none();
+              } else if (!inst.kind.isFloat() && !inst.kind.isVector() && (inst.kind.bits == 32 || inst.kind.bits == 64)
+                && ops[0] != activeSelCond && try xarith.tryEmitBit7MaskSelect(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result)) {
+                activeSelCond = none();
+                em.flagsVal = none();
+                em.cmpFlagsVal = none();
+                em.cmpOpsLhs = none();
+              } else {
+                if (ops[0] != activeSelCond) {
+                  trueCc := enc.ccNe();
+                  match cmpInstPre.operation {
+                    Operation.Compare { predicate } => {
+                      if (function.value(cmpOpsPre[0]).kind.isFloat()) {
+                        em.flagsVal = none();
+                        em.cmpOpsLhs = none();
+                        trueCc = try xarith.emitScalarFloatCmpFlags(em, function, predicate, cmpOpsPre[0], cmpOpsPre[1]);
+                      } else {
+                        trueCc = try xarith.emitScalarIntCmpFlags(em, function, predicate, cmpOpsPre[0], cmpOpsPre[1]);
+                      }
+                    },
+                    _ => {},
+                  }
+                  activeSelCond = ops[0];
+                  activeSelCc = trueCc;
+                }
+                em.flagsVal = none();
+                em.cmpFlagsVal = none();
+                // Zero-side reuse for `Select(v != 0, nz, 0)` / `Select(v == 0, 0, nz)` when `v` is
+                // already in `rDst` (`19_aes_ctr` `xtime`: `andl $0x80, %edx; movl $0x1b, %r11d; cmovnel %r11d, %edx`).
+                didZeroReuse := false;
+                if (!inst.kind.isFloat() && !inst.kind.isVector() && (inst.kind.bits == 32 || inst.kind.bits == 64) && cmpOpsPre.len >= 2) {
+                  match cmpInstPre.operation {
+                    Operation.Compare { predicate: cmpPredZ } => {
+                      if (cmpPredZ == Predicate.Ne || cmpPredZ == Predicate.Eq) {
+                        const rDstZ := xst.valReg(em, inst.result);
+                        if (rDstZ != xf.regNone()) {
+                          const c0Zero := function.isBits(cmpOpsPre[0]) && function.constantOf(cmpOpsPre[0]).low == 0;
+                          const c1Zero := function.isBits(cmpOpsPre[1]) && function.constantOf(cmpOpsPre[1]).low == 0;
+                          const cmpValZ := ((c1Zero && !function.isConstant(cmpOpsPre[0])) ? (cmpOpsPre[0]) : (((c0Zero && !function.isConstant(cmpOpsPre[1])) ? (cmpOpsPre[1]) : (none()))));
+                          if (cmpValZ != none() && xst.findMemTestIdx(em, cmpValZ) == ~(usize)0 && xst.valSlotBase(em, cmpValZ) == 0 && xst.valReg(em, cmpValZ) == rDstZ && function.value(cmpValZ).kind.bits == inst.kind.bits) {
+                            const zeroOnFalse := cmpPredZ == Predicate.Ne && function.isBits(ops[2]) && function.constantOf(ops[2]).low == 0;
+                            const zeroOnTrue := cmpPredZ == Predicate.Eq && function.isBits(ops[1]) && function.constantOf(ops[1]).low == 0;
+                            if (zeroOnFalse || zeroOnTrue) {
+                              const nzSide := ((zeroOnFalse) ? (ops[1]) : (ops[2]));
+                              const srcNz := try xval.regOrLoadNoFlags(em, function, nzSide, enc.r11());
+                              if (srcNz != rDstZ) {
+                                try xarith.emitCmov(em, inst.kind.bits, enc.ccNe(), rDstZ, srcNz);
+                              }
+                              didZeroReuse = true;
+                            }
+                          }
+                        }
+                      }
+                    },
+                    _ => {},
+                  }
+                }
+                if (!didZeroReuse) {
+                  try xarith.emitFusedSelectWithFlags(em, function, inst.kind, activeSelCc, ops[1], ops[2], inst.result);
+                }
+                em.lastXmm0Val = none();
+              }
+              if (em.lastIntCmpVal != none() && inst.result != none() && xst.valReg(em, inst.result) == em.lastIntCmpReg) {
+                em.lastIntCmpVal = none();
+              }
+            } else {
+              activeSelCond = none();
+              liveSelCc: u8 = 255;
+              if (!inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+                && ops.len >= 3 && ops[0] != none()
+                && xst.canLoadGpNoFlagsEmit(function, ops[1]) && xst.canLoadGpNoFlagsEmit(function, ops[2])
+                && !xst.isFoldedMemLoad(em, ops[1]) && !xst.isFoldedMemLoad(em, ops[2])) {
+                if (ops[0] == em.cmpFlagsVal) {
+                  liveSelCc = em.cmpFlagsCc;
+                } else if (em.cmpOpsLhs != none() && function.value(ops[0]).definition == Definition.InstResult) {
+                  const cProd := function.producerOf(ops[0]);
+                  if (cProd != ~(usize)0) {
+                    const cInst := function.instruction(cProd);
+                    match cInst.operation {
+                      Operation.Compare { predicate: cPred } => {
+                        const cOps := function.operandsOf(cProd);
+                        if (cOps.len >= 2) {
+                          const ck := function.value(cOps[0]).kind;
+                          if (!ck.isVector() && !ck.isFloat() && ck.bits == em.cmpOpsBits) {
+                            if (cOps[0] == em.cmpOpsLhs && cOps[1] == em.cmpOpsRhs) {
+                              liveSelCc = xarith.intPredCc(cPred);
+                            } else if (cOps[0] == em.cmpOpsRhs && cOps[1] == em.cmpOpsLhs) {
+                              liveSelCc = xarith.intPredCc(xarith.swapIntPred(cPred));
+                            }
+                          }
+                        }
+                      },
+                      _ => {},
+                    }
+                  }
+                }
+              }
+              if (liveSelCc != 255) {
+                em.flagsVal = none();
+                try xarith.emitFusedSelectWithFlags(em, function, inst.kind, liveSelCc, ops[1], ops[2], inst.result);
+              } else {
+                em.flagsVal = none();
+                em.cmpFlagsVal = none();
+                em.cmpOpsLhs = none();
+                try emitInstruction(em, function, instIdx);
+              }
+              if (em.lastIntCmpVal != none() && inst.result != none() && xst.valReg(em, inst.result) == em.lastIntCmpReg) {
+                em.lastIntCmpVal = none();
+              }
+              em.lastXmm0Val = none();
+            }
+            em.r11CacheVal = none();
+            em.lastRcxVal = none();
+            em.lastSpillGpVal = none();
+            em.lastSpillUnsaved = false;
+            if (em.preZeroCmpVal != none() && (em.cmpOpsLhs == none() || (inst.result != none() && xst.valReg(em, inst.result) == em.preZeroCmpReg))) {
+              em.preZeroCmpVal = none();
+              em.preZeroCmpReg = xf.regNone();
+            }
+          },
+          _ => {
+            activeSelCond = none();
+            const prevCodeLen := em.code.len();
+            const savedFlagsVal := em.flagsVal;
+            const savedFlagsBits := em.flagsBits;
+            const savedFlagsFromAnd := em.flagsFromAnd;
+            const savedFlagsKnownMask := em.flagsKnownMask;
+            const savedCmpVal := em.cmpFlagsVal;
+            const savedCmpCc := em.cmpFlagsCc;
+            const savedCmpOpsLhs := em.cmpOpsLhs;
+            const savedCmpOpsRhs := em.cmpOpsRhs;
+            const savedCmpOpsBits := em.cmpOpsBits;
+            const savedPreZeroVal := em.preZeroCmpVal;
+            const savedPreZeroReg := em.preZeroCmpReg;
+            const savedXmm0Val := em.lastXmm0Val;
+            const savedXmm1Zero := em.xmm1Zero;
+            const savedR11Val := em.r11CacheVal;
+            const savedRcxVal := em.lastRcxVal;
+            const savedSpillVal := em.lastSpillGpVal;
+            const savedSpillUnsaved := em.lastSpillUnsaved;
+            keepR11 := false;
+            match inst.operation {
+              Operation.SlotStart { .. } => { keepR11 = true; },
+              Operation.SlotEnd { .. } => { keepR11 = true; },
+              Operation.VaEnd => { keepR11 = true; },
+              Operation.SlotAddress { .. } => { keepR11 = true; },
+              Operation.FrameAddress => { keepR11 = true; },
+              Operation.StackSave => { keepR11 = true; },
+              Operation.Offset { .. } => { keepR11 = true; },
+              Operation.Index => { keepR11 = true; },
+              Operation.Load { .. } => { keepR11 = !inst.kind.isVector() && inst.kind.bits <= 64; },
+              Operation.Store { .. } => {
+                const sOps := function.operandsOf(instIdx);
+                keepR11 = sOps.len >= 2 && !function.value(sOps[0]).kind.isVector() && function.value(sOps[0]).kind.bits <= 64;
+              },
+              Operation.Binary { operation } => {
+                keepR11 = !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64 && (
+                  operation == Binary.Add || operation == Binary.Sub || operation == Binary.And
+                  || operation == Binary.Or || operation == Binary.Xor
+                  || ((operation == Binary.Mul || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)
+                  && (inst.kind.bits == 32 || inst.kind.bits == 64))
+                );
+              },
+              Operation.Negate => { keepR11 = !inst.kind.isVector(); },
+              Operation.Compare { .. } => {
+                const cOps := function.operandsOf(instIdx);
+                keepR11 = cOps.len >= 2 && !function.value(cOps[0]).kind.isVector() && function.value(cOps[0]).kind.bits <= 64;
+              },
+              Operation.Cast { operation } => {
+                const kOps := function.operandsOf(instIdx);
+                keepR11 = kOps.len >= (usize)1
+                  && !inst.kind.isVector() && inst.kind.bits <= 64
+                  && !function.value(kOps[0]).kind.isVector() && function.value(kOps[0]).kind.bits <= 64
+                  && (operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt
+                  || operation == Cast.IntToPtr || operation == Cast.PtrToInt || operation == Cast.Bitcast
+                  || operation == Cast.FPTrunc || operation == Cast.FPExt || operation == Cast.SIToFP);
+              },
+              _ => {},
+            }
+            keepRcx := false;
+            match inst.operation {
+              Operation.SlotStart { .. } => { keepRcx = true; },
+              Operation.SlotEnd { .. } => { keepRcx = true; },
+              Operation.VaEnd => { keepRcx = true; },
+              Operation.SlotAddress { .. } => { keepRcx = true; },
+              Operation.FrameAddress => { keepRcx = true; },
+              Operation.StackSave => { keepRcx = true; },
+              Operation.Offset { .. } => { keepRcx = true; },
+              Operation.Index => { keepRcx = true; },
+              Operation.Load { .. } => { keepRcx = !inst.kind.isVector() && inst.kind.bits <= 64; },
+              Operation.Store { .. } => {
+                const sOps := function.operandsOf(instIdx);
+                keepRcx = sOps.len >= 2 && !function.value(sOps[0]).kind.isVector() && function.value(sOps[0]).kind.bits <= 64;
+              },
+              Operation.Binary { operation } => {
+                keepRcx = !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64 && (
+                  operation == Binary.Add || operation == Binary.Sub || operation == Binary.And
+                  || operation == Binary.Or || operation == Binary.Xor
+                  || ((operation == Binary.Mul || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)
+                  && (inst.kind.bits == 32 || inst.kind.bits == 64))
+                );
+              },
+              Operation.Rotate { .. } => {
+                keepRcx = !inst.kind.isVector() && !inst.kind.isFloat() && (inst.kind.bits == 32 || inst.kind.bits == 64);
+              },
+              Operation.Negate => {
+                keepRcx = !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64;
+              },
+              Operation.Compare { .. } => {
+                const cOps := function.operandsOf(instIdx);
+                keepRcx = cOps.len >= 2 && !function.value(cOps[0]).kind.isVector() && function.value(cOps[0]).kind.bits <= 64;
+              },
+              Operation.Cast { operation } => {
+                const kOps := function.operandsOf(instIdx);
+                keepRcx = kOps.len >= (usize)1
+                  && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+                  && !function.value(kOps[0]).kind.isVector() && !function.value(kOps[0]).kind.isFloat() && function.value(kOps[0]).kind.bits <= 64
+                  && (operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt
+                  || operation == Cast.IntToPtr || operation == Cast.PtrToInt || operation == Cast.Bitcast);
+              },
+              _ => {},
+            }
+            keepXmm1Zero := false;
+            match inst.operation {
+              Operation.Cast { operation } => {
+                keepXmm1Zero = operation == Cast.ZExt && inst.kind.isVector() && inst.kind.isInteger() && inst.kind.bits == 16 && inst.kind.elements == 8;
+              },
+              _ => {},
+            }
+            keepSpillForStore := false;
+            if (em.lastSpillGpVal != none()) {
+              match inst.operation {
+                Operation.Store { .. } => {
+                  const sOps := function.operandsOf(instIdx);
+                  if (sOps.len >= 2 && sOps[1] != em.lastSpillGpVal && !xst.isFoldedRmwBin(em, sOps[0]) && !xst.isFoldedPromotedByteRmw(em, sOps[0]) && !xst.isFusedCallStore(em, sOps[0])) {
+                    const sVal0 := ((xst.isFusedTrunc(em, sOps[0])) ? (function.operandsOf(function.producerOf(sOps[0]))[(usize)0]) : (sOps[0]));
+                    const sk0 := function.value(sOps[0]).kind;
+                    keepSpillForStore = !sk0.isVector() && !sk0.isFloat() && sk0.bits <= 64 && sVal0 == em.lastSpillGpVal;
+                  }
+                },
+                _ => {},
+              }
+            }
+            const keepSpillIn := ((em.lastSpillUnsaved) ? (keepSpillForStore) : (em.lastSpillGpVal != none() && keepR11));
+            if (!keepR11) { em.r11CacheVal = none(); }
+            if (!keepRcx) { em.lastRcxVal = none(); }
+            if (!keepXmm1Zero) { em.xmm1Zero = false; }
+            if (!keepSpillIn) {
+              em.lastSpillGpVal = none();
+              em.lastSpillUnsaved = false;
+            }
+            em.skipSpillStoreVal = none();
+            em.skipFlagSpillVal = none();
+            if (inst.result != none() && inst.resultCount() == (usize)1 && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+              && inst.result != em.retTargetVal && xst.valReg(em, inst.result) == xf.regNone() && xst.valOff(em, inst.result) != 0) {
+              const rUses := em.frame.valueUses.asSlice();
+              const rIdxS := (usize)inst.result;
+              if (rIdxS < rUses.len && rUses[rIdxS] == (usize)1) {
+                ni := i + (usize)1;
+                skippedTrunc := false;
+                while (ni < insts.len) {
+                  const nId := insts[ni];
+                  const nInst := function.instruction(nId);
+                  if (!nInst.removed) {
+                    isSkipMarker := false;
+                    match nInst.operation {
+                      Operation.SlotStart { .. } => { isSkipMarker = true; },
+                      Operation.SlotEnd { .. } => { isSkipMarker = true; },
+                      Operation.Cast { operation } => {
+                        if (operation == Cast.Trunc && nInst.result != none() && xst.isFusedTrunc(em, nInst.result)) {
+                          skippedTrunc = true;
+                          isSkipMarker = true;
+                        }
+                      },
+                      _ => {},
+                    }
+                    if (!isSkipMarker) {
+                      match nInst.operation {
+                        Operation.Store { .. } => {
+                          if (xst.vec8StoreKind(em, nId) == 0) {
+                            const nOps := function.operandsOf(nId);
+                            if (nOps.len >= 2 && nOps[1] != inst.result && !xst.isFoldedRmwBin(em, nOps[0]) && !xst.isFoldedPromotedByteRmw(em, nOps[0]) && !xst.isFusedCallStore(em, nOps[0])) {
+                              const nVal0 := ((xst.isFusedTrunc(em, nOps[0])) ? (function.operandsOf(function.producerOf(nOps[0]))[(usize)0]) : (nOps[0]));
+                              const nk0 := function.value(nOps[0]).kind;
+                              const okBool := !(nk0.elementBytes() == 1 && nk0.bits == 1 && !xst.isKnownBool(em, nOps[0]));
+                              if (okBool && !nk0.isVector() && !nk0.isFloat() && nk0.bits <= 64 && nVal0 == inst.result) {
+                                em.skipSpillStoreVal = inst.result;
+                              }
+                            }
+                          }
+                        },
+                        _ => {
+                          if (!skippedTrunc && nId == fusedCmp && (inst.kind.bits == 32 || inst.kind.bits == 64)) {
+                            match nInst.operation {
+                              Operation.Compare { predicate } => {
+                                const nOps := function.operandsOf(nId);
+                                if (nOps.len >= 2 && function.value(nOps[0]).kind.bits == inst.kind.bits) {
+                                  zeroMatch := false;
+                                  if (nOps[0] == inst.result && function.isBits(nOps[1])
+                                    && (predicate == Predicate.Eq || predicate == Predicate.Ne || predicate == Predicate.Slt || predicate == Predicate.Sge)) {
+                                    const zi := xst.constBitsImm32(function, nOps[1], inst.kind.bits);
+                                    if (zi.ok && zi.value == 0) { zeroMatch = true; }
+                                  } else if (nOps[1] == inst.result && function.isBits(nOps[0])
+                                    && (predicate == Predicate.Eq || predicate == Predicate.Ne)) {
+                                    const zi := xst.constBitsImm32(function, nOps[0], inst.kind.bits);
+                                    if (zi.ok && zi.value == 0) { zeroMatch = true; }
+                                  }
+                                  if (zeroMatch) {
+                                    em.skipFlagSpillVal = inst.result;
+                                  }
+                                }
+                              },
+                              _ => {},
+                            }
+                          }
+                        },
+                      }
+                      break;
+                    }
+                  }
+                  ni = ni + (usize)1;
+                }
+              }
+            }
+            em.flagsVal = none();
+            const isCmpInst := match inst.operation {
+              Operation.Compare { .. } => true,
+              _ => false,
+            };
+            isBoolXorOp := false;
+            match inst.operation {
+              Operation.Binary { operation } => { isBoolXorOp = operation == Binary.Xor; },
+              _ => {},
+            }
+            const isBoolXor := !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits == (usize)1 && isBoolXorOp;
+            const keepScanStart := ((isBoolXor) ? (i) : (i + (usize)1));
+            const wantKeepCmp := !isCmpInst && (savedCmpVal != none() || savedCmpOpsLhs != none())
+            && xst.blockWantsLiveCmpFlags(em, function, blockIdx, keepScanStart, savedCmpVal, savedCmpOpsLhs, savedCmpOpsRhs, savedCmpOpsBits);
+            em.keepCmpFlags = wantKeepCmp;
+            em.preservedFlags = false;
+            if (!wantKeepCmp) {
+              em.cmpFlagsVal = none();
+              if (!isCmpInst) {
+                em.cmpOpsLhs = none();
+                em.preZeroCmpVal = none();
+                em.preZeroCmpReg = xf.regNone();
+              }
+            }
+            em.curInstPos = i;
+            try emitInstruction(em, function, instIdx);
+            em.curInstPos = ~(usize)0;
+            em.keepCmpFlags = false;
+            em.skipSpillStoreVal = none();
+            em.skipFlagSpillVal = none();
+            if (em.code.len() == prevCodeLen) {
+              em.flagsVal = savedFlagsVal;
+              em.flagsBits = savedFlagsBits;
+              em.flagsFromAnd = savedFlagsFromAnd;
+              em.flagsKnownMask = savedFlagsKnownMask;
+              em.cmpFlagsVal = savedCmpVal;
+              em.cmpFlagsCc = savedCmpCc;
+              em.cmpOpsLhs = savedCmpOpsLhs;
+              em.cmpOpsRhs = savedCmpOpsRhs;
+              em.cmpOpsBits = savedCmpOpsBits;
+              em.preZeroCmpVal = savedPreZeroVal;
+              em.preZeroCmpReg = savedPreZeroReg;
+              em.xmm1Zero = savedXmm1Zero;
+              em.r11CacheVal = savedR11Val;
+              em.lastRcxVal = savedRcxVal;
+              em.lastSpillGpVal = savedSpillVal;
+              em.lastSpillUnsaved = savedSpillUnsaved;
+            } else {
+              if (!keepR11) {
+                em.r11CacheVal = none();
+                if (!em.lastSpillUnsaved) {
+                  em.lastSpillGpVal = none();
+                }
+              }
+              if (!keepRcx) {
+                em.lastRcxVal = none();
+              } else if (em.lastRcxVal != none() && inst.result != none()) {
+                const writesRcx := xst.valReg(em, inst.result) == enc.rcx()
+                || (inst.resultCount() >= 2 && xst.valReg(em, inst.result + 1) == enc.rcx())
+                || xst.mulPairRole(em, inst.result) != 0
+                  || inst.result == em.lastRcxVal;
+                if (writesRcx) {
+                  em.lastRcxVal = none();
+                }
+              }
+              if (savedSpillUnsaved && em.lastSpillGpVal == savedSpillVal) {
+                em.lastSpillGpVal = none();
+                em.lastSpillUnsaved = false;
+              }
+              if (!keepSpillIn && em.lastSpillGpVal == savedSpillVal) {
+                em.lastSpillGpVal = none();
+                em.lastSpillUnsaved = false;
+              }
+              if (inst.result != none() && inst.result == em.retTargetVal) {
+                em.lastSpillGpVal = none();
+                em.lastSpillUnsaved = false;
+              }
+              if (!isCmpInst) {
+                if (em.preservedFlags) {
+                  if (em.flagsVal == none()) {
+                    em.flagsVal = savedFlagsVal;
+                    em.flagsBits = savedFlagsBits;
+                    em.flagsFromAnd = savedFlagsFromAnd;
+                    em.flagsKnownMask = savedFlagsKnownMask;
+                  }
+                  if (wantKeepCmp) {
+                    em.cmpFlagsVal = savedCmpVal;
+                    em.cmpFlagsCc = savedCmpCc;
+                    em.cmpOpsLhs = savedCmpOpsLhs;
+                    em.cmpOpsRhs = savedCmpOpsRhs;
+                    em.cmpOpsBits = savedCmpOpsBits;
+                    em.preZeroCmpVal = savedPreZeroVal;
+                    em.preZeroCmpReg = savedPreZeroReg;
+                    if (em.preZeroCmpVal != none()) {
+                      const writesPreZero := inst.result != none() && (
+                        xst.valReg(em, inst.result) == em.preZeroCmpReg
+                        || (inst.resultCount() >= 2 && xst.valReg(em, inst.result + 1) == em.preZeroCmpReg)
+                        || xst.mulPairRole(em, inst.result) != 0
+                      );
+                      if (writesPreZero || xst.instCouldClobberReg(inst, em.preZeroCmpReg)) {
+                        em.preZeroCmpVal = none();
+                        em.preZeroCmpReg = xf.regNone();
+                      }
+                    }
+                  }
+                } else {
+                  em.cmpFlagsVal = none();
+                  em.cmpOpsLhs = none();
+                  em.preZeroCmpVal = none();
+                  em.preZeroCmpReg = xf.regNone();
+                }
+              }
+              if (em.lastXmm0Val == savedXmm0Val) {
+                em.lastXmm0Val = none();
+              }
+              if (em.lastIntCmpVal != none() && inst.result != em.lastIntCmpVal) {
+                const writesLastReg := inst.result != none() && (
+                  xst.valReg(em, inst.result) == em.lastIntCmpReg
+                  || (inst.resultCount() >= 2 && xst.valReg(em, inst.result + 1) == em.lastIntCmpReg)
+                  || xst.mulPairRole(em, inst.result) != 0
+                );
+                if (writesLastReg || xst.instCouldClobberReg(inst, em.lastIntCmpReg)) {
+                  em.lastIntCmpVal = none();
+                }
+              }
+            }
+            em.preservedFlags = false;
+          },
+        }
+      }
+      if (instIdx == fusedRet) {
+        em.retTargetVal = none();
+      }
+    }
+    i = i + (usize)1;
+  }
+  if (sinkFlagInst != ~(usize)0) {
+    const sInst := function.instruction(sinkFlagInst);
+    if (sInst.place != 0) {
+      try xst.recordLocation(em, sInst.place);
+    }
+    em.flagsVal = none();
+    em.cmpFlagsVal = none();
+    em.cmpOpsLhs = none();
+    em.preZeroCmpVal = none();
+    em.preZeroCmpReg = xf.regNone();
+    em.curInstPos = ~(usize)0;
+    em.lastIntCmpVal = none();
+    em.r11CacheVal = none();
+    em.lastRcxVal = none();
+    em.lastXmm0Val = none();
+    em.xmm1Zero = false;
+    em.lastSpillGpVal = none();
+    em.lastSpillUnsaved = false;
+    try emitInstruction(em, function, sinkFlagInst);
+  }
+  if (latchAdd.instIdx != ~(usize)0 && latchAdd.selfLoopPreInc) {
+    em.flagsVal = none();
+    em.cmpFlagsVal = none();
+    em.cmpOpsLhs = none();
+    em.preZeroCmpVal = none();
+    em.preZeroCmpReg = xf.regNone();
+    em.lastIntCmpVal = none();
+    em.r11CacheVal = none();
+    em.lastRcxVal = none();
+    em.lastXmm0Val = none();
+    em.lastSpillGpVal = none();
+    em.lastSpillUnsaved = false;
+    if (latchAdd.is64) {
+      try enc.aluRi64(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm);
+    } else {
+      try enc.aluRi32(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm);
+    }
+    em.flagsVal = latchAdd.resVal;
+    em.flagsBits = ((latchAdd.is64) ? (64) : (32));
+    em.flagsFromAnd = false;
+    em.flagsKnownMask = ((latchAdd.is64) ? (~(u64)0) : (0xFFFFFFFF));
+  }
+  em.curInstPos = ~(usize)0;
+  em.curFusedCmp = ~(usize)0;
+  em.preZeroCmpVal = none();
+  em.preZeroCmpReg = xf.regNone();
+  return .Ok(true);
+}
+
+fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize) -> Result<bool, AllocError> {
+  const inst := function.instruction(instIdx);
+  const ops := function.operandsOf(instIdx);
+  match inst.operation {
+    Operation.SlotStart { .. } => { return .Ok(true); },
+    Operation.SlotEnd { .. } => { return .Ok(true); },
+    Operation.VaEnd => { return .Ok(true); },
+    Operation.VaStart => { return xmem.emitVaStart(em, function, ops[0]); },
+    Operation.SlotAddress { slot } => {
+      if (xst.valSlotBase(em, inst.result) != 0) { return .Ok(true); }
+      const sOff := xst.slotOff(em, slot);
+      const dst := xst.dstRegOrScratch(em, inst.result, enc.rax());
+      xst.clearRegCache(em, dst);
+      _ := try enc.lea64(&mut em.code, dst, xst.localMem(&em.frame, sOff));
+      em.preservedFlags = true;
+      return xval.storeGp(em, inst.result, dst);
+    },
+    Operation.FrameAddress => {
+      em.preservedFlags = true;
+      return xval.storeGp(em, inst.result, enc.rbp());
+    },
+    Operation.DynamicSlot { alignment } => {
+      return xmem.emitDynamicSlot(em, function, ops[0], alignment, inst.result);
+    },
+    Operation.StackSave => {
+      em.preservedFlags = true;
+      return xval.storeGp(em, inst.result, enc.rsp());
+    },
+    Operation.StackRestore => {
+      const src := try xval.regOrLoad(em, function, ops[0], enc.rax());
+      return enc.movRr64(&mut em.code, enc.rsp(), src);
+    },
+    Operation.Offset { offset } => {
+      if (xst.valSlotBase(em, inst.result) != 0 || xst.foldedAddrKind(em, inst.result) != 0) { return .Ok(true); }
+      const lScale := xst.foldedLeaScale(em, inst.result);
+      if (lScale != 0) {
+        const bVal := xst.foldedLeaBase(em, inst.result);
+        const iVal := xst.foldedLeaIndex(em, inst.result);
+        const lDisp := xst.foldedLeaDisp(em, inst.result);
+        const dst := xst.dstRegOrScratch(em, inst.result, enc.rax());
+        const bsb := xst.valSlotBase(em, bVal);
+        usedSlotMem := false;
+        flagsSafe := true;
+        if (bsb != 0 && iVal != bVal) {
+          const total := (i64)bsb + (i64)lDisp;
+          if (total >= -2147483648 && total <= 2147483647) {
+            if (!xst.regOrLoadPreservesFlags(em, function, iVal)) { flagsSafe = false; }
+            iReg := try xval.regOrLoad(em, function, iVal, enc.r11());
+            const iBits := function.value(iVal).kind.bits;
+            if (iBits < 64 && !(iBits == 32 && xst.isZeroExtendedInt(function, iVal, 32))) {
+              flagsSafe = false;
+              xst.clearRegCache(em, enc.r11());
+              if (iReg != enc.r11()) {
+                try enc.movRr64(&mut em.code, enc.r11(), iReg);
+                iReg = enc.r11();
+              }
+              try xval.normalizeInt(em, iReg, iBits, false);
+            }
+            xst.clearRegCache(em, dst);
+            _ := try enc.lea64(&mut em.code, dst, xst.localMemIndex(&em.frame, iReg, lScale, (i32)total));
+            usedSlotMem = true;
+          }
+        }
+        if (!usedSlotMem) {
+          bReg := xf.regNone();
+          effDisp := lDisp;
+          if (xst.foldedAddrKind(em, bVal) == 4 && iVal != bVal) {
+            const br := xst.rematOffsetBaseReg(em, bVal);
+            if (br != xf.regNone()) {
+              const total := (i64)xst.foldedAddrDisp(em, bVal) + (i64)lDisp;
+              if (total >= -2147483648 && total <= 2147483647) {
+                bReg = br;
+                effDisp = (i32)total;
+              }
+            }
+          }
+          if (bReg == xf.regNone()) {
+            if (!xst.regOrLoadPreservesFlags(em, function, bVal)) { flagsSafe = false; }
+            bReg = try xval.regOrLoad(em, function, bVal, enc.r10());
+          }
+          if (iVal != bVal && !xst.regOrLoadPreservesFlags(em, function, iVal)) { flagsSafe = false; }
+          iReg := ((iVal == bVal) ? (bReg) : (try xval.regOrLoad(em, function, iVal, enc.r11())));
+          const iBits := function.value(iVal).kind.bits;
+          if (iBits < 64 && !(iBits == 32 && xst.isZeroExtendedInt(function, iVal, 32))) {
+            flagsSafe = false;
+            xst.clearRegCache(em, enc.r11());
+            if (iReg != enc.r11()) {
+              try enc.movRr64(&mut em.code, enc.r11(), iReg);
+              iReg = enc.r11();
+            }
+            try xval.normalizeInt(em, iReg, iBits, false);
+          }
+          xst.clearRegCache(em, dst);
+          _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(bReg, iReg, lScale, effDisp));
+        }
+        if (flagsSafe) { em.preservedFlags = true; }
+        return xval.storeGp(em, inst.result, dst);
+      }
+      const dst := xst.dstRegOrScratch(em, inst.result, enc.rax());
+      if (offset == 0) {
+        const flagsSafe := xst.regOrLoadPreservesFlags(em, function, ops[0]);
+        try xval.loadGp(em, function, ops[0], dst);
+        if (flagsSafe) { em.preservedFlags = true; }
+        return xval.storeGp(em, inst.result, dst);
+      }
+      const isSigned := (i64)offset;
+      if (isSigned >= -2147483648 && isSigned <= 2147483647) {
+        if (xst.foldedAddrKind(em, ops[0]) == 4) {
+          const br := xst.rematOffsetBaseReg(em, ops[0]);
+          if (br != xf.regNone()) {
+            const total := (i64)xst.foldedAddrDisp(em, ops[0]) + isSigned;
+            if (total >= -2147483648 && total <= 2147483647) {
+              if (total == 0) {
+                if (dst != br) {
+                  xst.clearRegCache(em, dst);
+                  try enc.movRr64(&mut em.code, dst, br);
+                }
+              } else {
+                xst.clearRegCache(em, dst);
+                _ := try enc.lea64(&mut em.code, dst, X86Mem.baseDisp(br, (i32)total));
+              }
+              em.preservedFlags = true;
+              return xval.storeGp(em, inst.result, dst);
+            }
+          }
+        }
+        const flagsSafe := xst.regOrLoadPreservesFlags(em, function, ops[0]);
+        const base := try xval.regOrLoad(em, function, ops[0], enc.rax());
+        xst.clearRegCache(em, dst);
+        _ := try enc.lea64(&mut em.code, dst, X86Mem.baseDisp(base, (i32)isSigned));
+        if (flagsSafe) { em.preservedFlags = true; }
+        return xval.storeGp(em, inst.result, dst);
+      }
+      try xval.loadGp(em, function, ops[0], enc.rax());
+      xst.clearRegCache(em, enc.r11());
+      xst.clearRegCache(em, enc.rax());
+      try enc.movImm64(&mut em.code, enc.r11(), offset);
+      try enc.aluRr64(&mut em.code, Alu.Add, enc.rax(), enc.r11());
+      return xval.storeGp(em, inst.result, enc.rax());
+    },
+    Operation.Index => {
+      if (xst.valSlotBase(em, inst.result) != 0 || xst.foldedAddrKind(em, inst.result) != 0) { return .Ok(true); }
+      const idxBits := function.value(ops[1]).kind.bits;
+      const idxIsZext32 := idxBits == 32 && xst.isZeroExtendedInt(function, ops[1], 32);
+      if (idxBits == 64 || idxIsZext32) {
+        const dst := xst.dstRegOrScratch(em, inst.result, enc.rax());
+        const imm := ((idxBits == 64) ? (xst.constBitsImm32(function, ops[1], 64)) : (((function.isBits(ops[1]) && (function.constantOf(ops[1]).low & 0xFFFFFFFF) <= 2147483647) ? ((xst.Imm32){ .ok = true, .value = (i32)(function.constantOf(ops[1]).low & 0xFFFFFFFF) }) : ((xst.Imm32){ .ok = false, .value = 0 }))));
+        if (imm.ok) {
+          if (xst.foldedAddrKind(em, ops[0]) == 4) {
+            const br := xst.rematOffsetBaseReg(em, ops[0]);
+            if (br != xf.regNone()) {
+              const total := (i64)xst.foldedAddrDisp(em, ops[0]) + (i64)imm.value;
+              if (total >= -2147483648 && total <= 2147483647) {
+                if (total == 0) {
+                  if (dst != br) {
+                    xst.clearRegCache(em, dst);
+                    try enc.movRr64(&mut em.code, dst, br);
+                  }
+                } else {
+                  xst.clearRegCache(em, dst);
+                  _ := try enc.lea64(&mut em.code, dst, X86Mem.baseDisp(br, (i32)total));
+                }
+                em.preservedFlags = true;
+                return xval.storeGp(em, inst.result, dst);
+              }
+            }
+          }
+          const flagsSafe := xst.regOrLoadPreservesFlags(em, function, ops[0]);
+          const base := try xval.regOrLoad(em, function, ops[0], enc.rax());
+          if (imm.value == 0) {
+            if (dst != base) {
+              xst.clearRegCache(em, dst);
+              try enc.movRr64(&mut em.code, dst, base);
+            }
+          } else {
+            xst.clearRegCache(em, dst);
+            _ := try enc.lea64(&mut em.code, dst, X86Mem.baseDisp(base, imm.value));
+          }
+          if (flagsSafe) { em.preservedFlags = true; }
+          return xval.storeGp(em, inst.result, dst);
+        }
+        const hasFoldedNeg := idxBits == 64 && xst.foldedAddrKind(em, ops[1]) == 3
+          && xst.foldedAddrScale(em, ops[1]) == 255 && xst.foldedAddrIndex(em, ops[1]) != none();
+        if (hasFoldedNeg) {
+          const xVal := xst.foldedAddrIndex(em, ops[1]);
+          const baseVal := ops[0];
+          const baseInDst := !function.isConstant(baseVal) && xst.valSlotBase(em, baseVal) == 0 && (
+            (xst.foldedAddrKind(em, baseVal) != 4 && xst.valReg(em, baseVal) == dst)
+            || (xst.foldedAddrKind(em, baseVal) == 4 && xst.rematOffsetBaseReg(em, baseVal) == dst && xst.foldedAddrDisp(em, baseVal) == 0)
+          );
+          const xUsesDst := xst.addrValUsesReg(em, function, xVal, dst)
+          || (xst.isFoldedMemLoad(em, xVal) && xst.foldedLoadClashesReg(em, function, xVal, dst));
+          const workDst := ((baseInDst || (dst != enc.rax() && !xUsesDst)) ? (dst) : (enc.rax()));
+          if (!baseInDst) {
+            try xval.loadGp(em, function, baseVal, workDst);
+          }
+          const xSpill := xst.spilledGpOff(em, function, xVal);
+          const xInRaxCache := xSpill != 0 && !em.lastSpillUnsaved && em.lastSpillGpVal == xVal && xst.isCleanSpillCacheVal(function, xVal);
+          if (xSpill != 0 && !xInRaxCache) {
+            xst.clearRegCache(em, workDst);
+            _ := try enc.aluRm64(&mut em.code, Alu.Sub, workDst, xst.localMem(&em.frame, xSpill));
+          } else {
+            const xReg := ((xInRaxCache && workDst != enc.rax()) ? (enc.rax()) : (((xVal == baseVal && !baseInDst && workDst == enc.rax()) ? (enc.rax()) : (try xval.regOrLoad(em, function, xVal, enc.r11())))));
+            xst.clearRegCache(em, workDst);
+            try enc.aluRr64(&mut em.code, Alu.Sub, workDst, xReg);
+          }
+          return xval.storeGp(em, inst.result, workDst);
+        }
+        const hasFoldedScale := idxBits == 64 && xst.foldedAddrKind(em, ops[1]) == 3
+          && xst.foldedAddrScale(em, ops[1]) != 255 && xst.foldedAddrIndex(em, ops[1]) != none();
+        const sb := xst.valSlotBase(em, ops[0]);
+        if (sb != 0) {
+          if (hasFoldedScale) {
+            const rawIdx := xst.foldedAddrIndex(em, ops[1]);
+            const scale := xst.foldedAddrScale(em, ops[1]);
+            flagsSafe := xst.regOrLoadPreservesFlags(em, function, rawIdx);
+            idxReg := try xval.regOrLoad(em, function, rawIdx, enc.r11());
+            const rawBits := function.value(rawIdx).kind.bits;
+            if (rawBits < 64 && !(rawBits == 32 && xst.isZeroExtendedInt(function, rawIdx, 32))) {
+              flagsSafe = false;
+              xst.clearRegCache(em, enc.r11());
+              if (idxReg != enc.r11()) {
+                try enc.movRr64(&mut em.code, enc.r11(), idxReg);
+                idxReg = enc.r11();
+              }
+              try xval.normalizeInt(em, idxReg, rawBits, false);
+            }
+            xst.clearRegCache(em, dst);
+            _ := try enc.lea64(&mut em.code, dst, xst.localMemIndex(&em.frame, idxReg, scale, sb));
+            if (flagsSafe) { em.preservedFlags = true; }
+            return xval.storeGp(em, inst.result, dst);
+          }
+          const flagsSafe := xst.regOrLoadPreservesFlags(em, function, ops[1]);
+          const idx := try xval.regOrLoad(em, function, ops[1], enc.r11());
+          xst.clearRegCache(em, dst);
+          _ := try enc.lea64(&mut em.code, dst, xst.localMemIndex(&em.frame, idx, 1, sb));
+          if (flagsSafe) { em.preservedFlags = true; }
+          return xval.storeGp(em, inst.result, dst);
+        }
+        if (xst.foldedAddrKind(em, ops[0]) == 4) {
+          const br := xst.rematOffsetBaseReg(em, ops[0]);
+          if (br != xf.regNone()) {
+            const bDisp := xst.foldedAddrDisp(em, ops[0]);
+            if (hasFoldedScale) {
+              const rawIdx := xst.foldedAddrIndex(em, ops[1]);
+              const scale := xst.foldedAddrScale(em, ops[1]);
+              flagsSafe := xst.regOrLoadPreservesFlags(em, function, rawIdx);
+              idxReg := try xval.regOrLoad(em, function, rawIdx, enc.r11());
+              const rawBits := function.value(rawIdx).kind.bits;
+              if (rawBits < 64 && !(rawBits == 32 && xst.isZeroExtendedInt(function, rawIdx, 32))) {
+                flagsSafe = false;
+                xst.clearRegCache(em, enc.r11());
+                if (idxReg != enc.r11()) {
+                  try enc.movRr64(&mut em.code, enc.r11(), idxReg);
+                  idxReg = enc.r11();
+                }
+                try xval.normalizeInt(em, idxReg, rawBits, false);
+              }
+              xst.clearRegCache(em, dst);
+              _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(br, idxReg, scale, bDisp));
+              if (flagsSafe) { em.preservedFlags = true; }
+              return xval.storeGp(em, inst.result, dst);
+            }
+            const flagsSafe := xst.regOrLoadPreservesFlags(em, function, ops[1]);
+            const idx := try xval.regOrLoad(em, function, ops[1], enc.r11());
+            xst.clearRegCache(em, dst);
+            _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(br, idx, 1, bDisp));
+            if (flagsSafe) { em.preservedFlags = true; }
+            return xval.storeGp(em, inst.result, dst);
+          }
+        }
+        const baseSafe := xst.regOrLoadPreservesFlags(em, function, ops[0]);
+        const base := try xval.regOrLoad(em, function, ops[0], enc.rax());
+        if (hasFoldedScale) {
+          const rawIdx := xst.foldedAddrIndex(em, ops[1]);
+          const scale := xst.foldedAddrScale(em, ops[1]);
+          flagsSafe := baseSafe && (rawIdx == ops[0] || xst.regOrLoadPreservesFlags(em, function, rawIdx));
+          idxReg := ((rawIdx == ops[0]) ? (base) : (try xval.regOrLoad(em, function, rawIdx, enc.r11())));
+          const rawBits := function.value(rawIdx).kind.bits;
+          if (rawBits < 64 && !(rawBits == 32 && xst.isZeroExtendedInt(function, rawIdx, 32))) {
+            flagsSafe = false;
+            xst.clearRegCache(em, enc.r11());
+            if (idxReg != enc.r11()) {
+              try enc.movRr64(&mut em.code, enc.r11(), idxReg);
+              idxReg = enc.r11();
+            }
+            try xval.normalizeInt(em, idxReg, rawBits, false);
+          }
+          xst.clearRegCache(em, dst);
+          _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(base, idxReg, scale, 0));
+          if (flagsSafe) { em.preservedFlags = true; }
+          return xval.storeGp(em, inst.result, dst);
+        }
+        const flagsSafe := baseSafe && (ops[1] == ops[0] || xst.regOrLoadPreservesFlags(em, function, ops[1]));
+        const idx := ((ops[1] == ops[0]) ? (base) : (try xval.regOrLoad(em, function, ops[1], enc.r11())));
+        xst.clearRegCache(em, dst);
+        _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(base, idx, 1, 0));
+        if (flagsSafe) { em.preservedFlags = true; }
+        return xval.storeGp(em, inst.result, dst);
+      }
+      try xval.loadGp(em, function, ops[0], enc.rax());
+      try xval.loadGp(em, function, ops[1], enc.r11());
+      xst.clearRegCache(em, enc.r11());
+      try xval.normalizeInt(em, enc.r11(), idxBits, false);
+      xst.clearRegCache(em, enc.rax());
+      try enc.aluRr64(&mut em.code, Alu.Add, enc.rax(), enc.r11());
+      return xval.storeGp(em, inst.result, enc.rax());
+    },
+    Operation.Load { offset, .. } => {
+      if (xst.fusedLoadBytes(em, inst.result) != 0 || xst.isFoldedMemLoad(em, inst.result) || xst.isFoldedRmwLoad(em, inst.result)) { return .Ok(true); }
+      return xmem.emitLoad(em, function, ops[0], offset, inst.kind, inst.result);
+    },
+    Operation.Store { offset, .. } => {
+      return xmem.emitStore(em, function, ops[0], ops[1], offset);
+    },
+    Operation.CopyBytes { size, .. } => {
+      return xmem.emitCopyBytes(em, function, ops[0], ops[1], size);
+    },
+    Operation.Fill { byte, size, .. } => {
+      return xmem.emitFill(em, function, ops[0], byte, size);
+    },
+    Operation.CopyCounted => {
+      return xmem.emitCopyCounted(em, function, ops[0], ops[1], ops[2]);
+    },
+    Operation.FillCounted => {
+      return xmem.emitFillCounted(em, function, ops[0], ops[1], ops[2]);
+    },
+    Operation.Binary { operation } => {
+      if (xst.foldedAddrKind(em, inst.result) != 0 || xst.isFoldedRmwBin(em, inst.result) || xst.isFoldedRmwInner(em, inst.result)) { return .Ok(true); }
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorBinary(em, function, operation, inst.kind, ops[0], ops[1], inst.result);
+      }
+      return xarith.emitBinary(em, function, operation, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.Negate => {
+      if (xst.foldedAddrKind(em, inst.result) != 0) { return .Ok(true); }
+      if (inst.kind.isVector()) { return xvec.emitVectorUnary(em, function, 0, inst.kind, ops[0], inst.result); }
+      return xarith.emitNegate(em, function, inst.kind, ops[0], inst.result);
+    },
+    Operation.Compare { predicate } => {
+      const cmpOpKind := function.value(ops[0]).kind;
+      if (cmpOpKind.isVector()) {
+        return xvec.emitVectorCompare(em, function, predicate, cmpOpKind, ops[0], ops[1], inst.result);
+      }
+      return xarith.emitCompare(em, function, predicate, ops[0], ops[1], inst.result);
+    },
+    Operation.Select => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorSelect(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+      }
+      return xarith.emitSelect(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+    },
+    Operation.Cast { operation } => {
+      if (xst.isFoldedRmwInner(em, inst.result) || xst.isFoldedPromotedByteRmw(em, inst.result)) { return .Ok(true); }
+      if (operation == Cast.Trunc && xst.isFusedTrunc(em, inst.result)) { return .Ok(true); }
+      const castSrcKind := function.value(ops[0]).kind;
+      if (operation != Cast.Bitcast && (inst.kind.isVector() || castSrcKind.isVector())) {
+        return xvec.emitVectorCast(em, function, operation, castSrcKind, inst.kind, ops[0], inst.result);
+      }
+      return xops.emitCast(em, function, operation, inst.kind, ops[0], inst.result);
+    },
+    Operation.Overflow { operation, isSigned } => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorOverflow(em, function, operation, isSigned, inst.kind, ops[0], ops[1], inst.result);
+      }
+      return xops.emitOverflow(em, function, operation, isSigned, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.Saturate { operation, isSigned } => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorSaturate(em, function, operation, isSigned, inst.kind, ops[0], ops[1], inst.result);
+      }
+      return xops.emitSaturate(em, function, operation, isSigned, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.Rotate { left } => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorRotate(em, function, left, inst.kind, ops[0], ops[1], inst.result);
+      }
+      return xops.emitRotate(em, function, left, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.Count { which } => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorCount(em, function, which, inst.kind, ops[0], inst.result);
+      }
+      return xops.emitCount(em, function, which, inst.kind, ops[0], inst.result);
+    },
+    Operation.Extreme { which } => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorExtreme(em, function, which, inst.kind, ops[0], ops[1], inst.result);
+      }
+      return xops.emitExtreme(em, function, which, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.FusedMultiplyAdd => {
+      if (inst.kind.isVector()) {
+        return xvec.emitVectorFma(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+      }
+      return xops.emitFma(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+    },
+    Operation.SquareRoot => {
+      if (inst.kind.isVector()) { return xvec.emitVectorUnary(em, function, 1, inst.kind, ops[0], inst.result); }
+      return xops.emitSqrt(em, function, inst.kind, ops[0], inst.result);
+    },
+    Operation.Splat { .. } => {
+      return xvec.emitSplat(em, function, inst.kind, ops[0], inst.result);
+    },
+    Operation.Extract => {
+      return xvec.emitExtract(em, function, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.Insert => {
+      return xvec.emitInsert(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+    },
+    Operation.Shuffle { start, count } => {
+      return xvec.emitShuffle(em, function, inst.kind, ops[0], ops[1], start, count, inst.result);
+    },
+    Operation.Reduce { which } => {
+      const init := ((ops.len >= 2) ? (ops[1]) : (none()));
+      return xvec.emitReduce(em, function, which, inst.kind, ops[0], init, inst.result);
+    },
+    Operation.ArchIntrinsic { operation, immediate } => {
+      return xvec.emitArchIntrinsic(em, function, operation, immediate, inst.kind, ops, inst.result);
+    },
+    Operation.InlineAsm { index, .. } => {
+      return xmem.emitInlineAsm(em, function, index, inst.kind, ops, inst.result);
+    },
+    Operation.Call { symbol, fixed, abi, .. } => {
+      return xmem.emitCall(em, function, instIdx, symbol, false, fixed, abi, inst, ops, false);
+    },
+    Operation.CallIndirect { fixed, abi, .. } => {
+      return xmem.emitCall(em, function, instIdx, ~(usize)0, true, fixed, abi, inst, ops, false);
+    },
+    Operation.AtomicLoad => {
+      return xmem.emitAtomicLoad(em, function, inst.kind, ops[0], inst.result);
+    },
+    Operation.AtomicStore => {
+      return xmem.emitAtomicStore(em, function, ops[0], ops[1], inst.atomicOrdering);
+    },
+    Operation.AtomicModify { which } => {
+      return xmem.emitAtomicModify(em, function, which, inst.kind, ops[0], ops[1], inst.result);
+    },
+    Operation.CompareExchange => {
+      return xmem.emitCompareExchange(em, function, inst.kind, ops[0], ops[1], ops[2], inst.result);
+    },
+    Operation.Fence => {
+      if (inst.atomicOrdering == AtomicOrdering.SeqCst) {
+        return enc.mfence(&mut em.code);
+      }
+      // On x86-64 TSO, Acquire / Release / AcqRel fences are compiler barriers only.
+      return .Ok(true);
+    },
+    _ => {
+      return xst.failUnsupported(em, "wasm-only operation on x86-64");
+    },
+  };
+  return .Ok(true);
+}

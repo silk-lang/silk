@@ -1,0 +1,744 @@
+//! The direct backend's object fragments: what `WasmLower` makes of one instance, or of the
+//! program's shared definitions, and what `WasmLink` lays out as one WebAssembly module
+//! (`backend.wasm_object`).
+//!
+//! # Details
+//! A fragment holds finished function bodies (`Translated`), data objects, and the declarations
+//! the link needs to resolve what they name: wasm imports, weak functions and weak objects. Every
+//! function index, type index, object address and table slot a body or an object needs is left to
+//! a relocation by symbol, so a fragment depends on nothing but its own instance, and the build's
+//! semantic cache keeps it as it keeps any other emitted text.
+//!
+//! A fragment is the magic word `0x6F777302`, its length as a little-endian `u32` counting both,
+//! then its entries, each a tag byte and its fields. Program text is fragments back to back.
+import backend.wasm_module
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU32Le, readU32Le, writeU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// A construct the direct backend cannot lower yet, such as a 128-bit division, described for the
+/// build's refusal.
+pub owned struct Unsupported {
+  pub detail: ByteBuf,
+};
+
+/// Unified error type for direct WebAssembly lowering operations.
+pub enum WasmError {
+  Alloc(AllocError),
+  Unsupported(Unsupported),
+};
+
+/// Constructs an [`Unsupported`] refusal describing `what` in the definition `symbol`.
+pub fn unsupported(a: AllocRef, what: &[u8], symbol: &[u8]) -> Result<Unsupported, AllocError> {
+  detail := try ByteBuf.fromSlice(a, what);
+  try detail.pushStr(" in ");
+  try detail.pushBytes(symbol);
+  u: Unsupported = { .detail = detail };
+  return .Ok(u);
+}
+
+/// Convenience helper returning [`WasmError.Unsupported`] (or [`WasmError.Alloc`] on OOM).
+pub fn unsupportedError(a: AllocRef, what: &[u8], symbol: &[u8]) -> WasmError {
+  match unsupported(a, what, symbol) {
+    .Ok(u) => { return .Unsupported(u); },
+    .Err(e) => { return .Alloc(e); },
+  };
+  return .Alloc(AllocError.OutOfMemory);
+}
+
+/// What the link writes into a body's code at one relocation.
+pub enum RelocationKind : u8 {
+  /// A `call`'s unsigned function index of the symbol.
+  Call = 0,
+  /// A `call_indirect`'s unsigned type index of the signature.
+  Signature = 1,
+  /// An `i32.const`'s signed value of the symbol plus the addend, wrapped to 32 bits: a
+  /// function's table slot or an object's address.
+  Address = 2,
+  /// The same value as an `i64.const`'s.
+  WideAddress = 3,
+  /// A static address `target + addend` as an unsigned LEB128 memory access `offset` immediate.
+  MemoryOffset = 4,
+};
+
+/// One immediate a body leaves out of its code: it belongs at `offset` in the entry. `target`
+/// indexes the body's `symbols`, or its `signatures` for `Signature`.
+pub struct Relocation {
+  pub offset: usize,
+  pub kind: RelocationKind,
+  pub target: usize,
+  pub addend: u64,
+};
+
+/// One finished function body: its code entry, the locals then the instructions, without the
+/// entry's size prefix, and what the link fills in.
+pub owned struct Translated {
+  /// The function the body defines.
+  pub symbol: ByteBuf,
+  /// The body's own type, in `signatures`.
+  pub signature: usize,
+  pub entry: ByteBuf,
+  /// The immediates `entry` leaves out, in offset order.
+  pub relocations: Vec<Relocation>,
+  pub symbols: Vec<ByteBuf>,
+  pub signatures: Vec<ByteBuf>,
+  /// Pairs of an offset in `entry` and the source place, `line << 24 | column`, its code comes
+  /// from, by offset; empty in a build without line tables.
+  pub locations: Vec<u64>,
+};
+
+/// A defined function: its body, and the name the module exports it under, or empty.
+pub owned struct Function {
+  pub body: Translated,
+  pub exported: ByteBuf,
+};
+
+/// A function without a body that the host provides as the wasm import `module`.`name`.
+pub owned struct Import {
+  pub symbol: ByteBuf,
+  pub signature: ByteBuf,
+  pub module: ByteBuf,
+  pub name: ByteBuf,
+};
+
+/// A weak function declaration: a call to it reaches a stub that traps when nothing defines it.
+pub owned struct Weak {
+  pub symbol: ByteBuf,
+  pub signature: ByteBuf,
+};
+
+/// One address word in an object's image: the address of `symbol` plus `addend`, `size` bytes
+/// wide, at `offset`.
+pub owned struct Pointer {
+  pub offset: usize,
+  pub symbol: ByteBuf,
+  pub addend: u64,
+  pub size: usize,
+};
+
+/// A data object: its image, which its `pointers` complete, and where the link places it. A
+/// `framed` object is a frame table entry, laid out with the others between
+/// `__start_silk_frames` and `__stop_silk_frames`; a `local` one is thread-local.
+pub owned struct Object {
+  pub symbol: ByteBuf,
+  pub alignment: u64,
+  pub image: ByteBuf,
+  pub pointers: Vec<Pointer>,
+  pub framed: bool,
+  pub local: bool,
+  pub readonly: bool,
+};
+
+/// One fragment's entries.
+pub owned struct Fragment {
+  _alloc: AllocRef,
+  pub functions: Vec<Function>,
+  pub imports: Vec<Import>,
+  pub weak: Vec<Weak>,
+  pub objects: Vec<Object>,
+  /// Objects declared weak: the link resolves an undefined one to address zero.
+  pub weakObjects: Vec<ByteBuf>,
+  /// Definitions the backend refused, with the reason: a link that needs one refuses the build.
+  pub refused: Vec<ByteBuf>,
+  /// C objects declared without a definition, which only the build's checks read: the link
+  /// resolves a symbol only to a definition.
+  pub declaredObjects: Vec<ByteBuf>,
+};
+
+const FRAGMENT_MAGIC: u32 = 0x6F777302U;
+
+const TAG_FUNCTION: u8 = 1;
+const TAG_IMPORT: u8 = 2;
+const TAG_WEAK: u8 = 3;
+const TAG_OBJECT: u8 = 4;
+const TAG_WEAK_OBJECT: u8 = 5;
+const TAG_REFUSED: u8 = 6;
+const TAG_DECLARED_OBJECT: u8 = 7;
+
+fn kindCode(kind: RelocationKind) -> u8 {
+  return match kind {
+    RelocationKind.Call => 0,
+    RelocationKind.Signature => 1,
+    RelocationKind.Address => 2,
+    RelocationKind.WideAddress => 3,
+    RelocationKind.MemoryOffset => 4,
+  };
+}
+
+fn encodeNames(out: &mut ByteBuf, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  try wasm_module.index(out, names.len);
+  at: usize = 0;
+  while (at < names.len) {
+    try wasm_module.name(out, names[at].asBytes());
+    at = at + 1;
+  }
+  return .Ok(true);
+}
+
+// The readers below leave `at` past the end of `bytes` once they run out, and answer zero.
+/// Reads an unsigned LEB128 `u64` from `bytes` starting at `*at`.
+pub fn readUnsigned(bytes: &[u8], at: &mut usize) -> u64 {
+  value: u64 = 0;
+  shift: u32 = 0;
+  while (*at < bytes.len && shift < 64) {
+    b := bytes[*at];
+    *at = *at + 1;
+    value = value | ((u64)(b & 127) << shift);
+    if ((b & 128) == 0) {
+      return value;
+    }
+    shift = shift + 7;
+  }
+  *at = bytes.len + 1;
+  return 0;
+}
+
+/// A count or index, which cannot exceed the bytes left.
+pub fn readCount(bytes: &[u8], at: &mut usize) -> usize {
+  value := readUnsigned(bytes, at);
+  if (*at > bytes.len || value > (u64)bytes.len) {
+    *at = bytes.len + 1;
+    return 0;
+  }
+  return (usize)value;
+}
+
+/// Reads a length-prefixed byte slice from `bytes` at `*at`.
+pub fn readName<'a>(bytes: &'a [u8], at: &mut usize) -> &'a [u8] {
+  length := readCount(bytes, at);
+  if (*at > bytes.len || bytes.len - *at < length) {
+    *at = bytes.len + 1;
+    return bytes[0..0];
+  }
+  name := bytes[*at..*at + length];
+  *at = *at + length;
+  return name;
+}
+
+fn readNames(a: AllocRef, bytes: &[u8], at: &mut usize) -> Result<Vec<ByteBuf>, AllocError> {
+  count := readCount(bytes, at);
+  names := try Vec<ByteBuf>.withCapacity(a, count);
+  idx: usize = 0;
+  while (idx < count && *at <= bytes.len) {
+    entry := try ByteBuf.fromSlice(a, readName(bytes, at));
+    try names.push(entry);
+    idx = idx + 1;
+  }
+  return .Ok(names);
+}
+
+/// Reads one body `encodeBody` wrote at `*at`.
+pub fn decodeBody(a: AllocRef, bytes: &[u8], at: &mut usize) -> Result<Translated, AllocError> {
+  symbol := try ByteBuf.fromSlice(a, readName(bytes, at));
+  sig := readCount(bytes, at);
+  entry := try ByteBuf.fromSlice(a, readName(bytes, at));
+  count := readCount(bytes, at);
+  relocations := try Vec<Relocation>.withCapacity(a, count);
+  idx: usize = 0;
+  while (idx < count && *at <= bytes.len) {
+    offset := readCount(bytes, at);
+    code := readUnsigned(bytes, at);
+    target := readCount(bytes, at);
+    addend := readUnsigned(bytes, at);
+    kind := RelocationKind.Call;
+    if (code == 1) {
+      kind = RelocationKind.Signature;
+    } else if (code == 2) {
+      kind = RelocationKind.Address;
+    } else if (code == 3) {
+      kind = RelocationKind.WideAddress;
+    } else if (code == 4) {
+      kind = RelocationKind.MemoryOffset;
+    } else if (code != 0) {
+      *at = bytes.len + 1;
+    }
+    rel: Relocation = {
+      .offset = offset,
+      .kind = kind,
+      .target = target,
+      .addend = addend,
+    };
+    try relocations.push(rel);
+    idx = idx + 1;
+  }
+  symbols := try readNames(a, bytes, at);
+  signatures := try readNames(a, bytes, at);
+  places := readCount(bytes, at);
+  locations := try Vec<u64>.withCapacity(a, places);
+  idx = 0;
+  while (idx < places && *at <= bytes.len) {
+    try locations.push(readUnsigned(bytes, at));
+    idx = idx + 1;
+  }
+  body: Translated = {
+    .symbol = symbol,
+    .signature = sig,
+    .entry = entry,
+    .relocations = relocations,
+    .symbols = symbols,
+    .signatures = signatures,
+    .locations = locations,
+  };
+  return .Ok(body);
+}
+
+/// Writes `body`: its symbol, signature, entry, relocations, symbols, signatures and locations.
+pub fn encodeBody(out: &mut ByteBuf, body: &Translated) -> Result<bool, AllocError> {
+  try wasm_module.name(out, body.symbol.asBytes());
+  try wasm_module.index(out, body.signature);
+  try wasm_module.name(out, body.entry.asBytes());
+  relocations := body.relocations.asSlice();
+  try wasm_module.index(out, relocations.len);
+  at: usize = 0;
+  while (at < relocations.len) {
+    try wasm_module.index(out, relocations[at].offset);
+    try wasm_module.byte(out, kindCode(relocations[at].kind));
+    try wasm_module.index(out, relocations[at].target);
+    try wasm_module.unsignedLeb(out, relocations[at].addend);
+    at = at + 1;
+  }
+  try encodeNames(out, body.symbols.asSlice());
+  try encodeNames(out, body.signatures.asSlice());
+  locations := body.locations.asSlice();
+  try wasm_module.index(out, locations.len);
+  at = 0;
+  while (at < locations.len) {
+    try wasm_module.unsignedLeb(out, locations[at]);
+    at = at + 1;
+  }
+  return .Ok(true);
+}
+
+impl Fragment {
+  /// A fragment holding nothing.
+  pub fn new(a: AllocRef) -> Fragment {
+    frag: Fragment = {
+      ._alloc = a,
+      .functions = Vec<Function>.new(a),
+      .imports = Vec<Import>.new(a),
+      .weak = Vec<Weak>.new(a),
+      .objects = Vec<Object>.new(a),
+      .weakObjects = Vec<ByteBuf>.new(a),
+      .refused = Vec<ByteBuf>.new(a),
+      .declaredObjects = Vec<ByteBuf>.new(a),
+    };
+    return frag;
+  }
+
+  /// Alias for [`Fragment.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> Fragment {
+    return Fragment.new(a);
+  }
+
+  /// The fragment's bytes.
+  pub fn encode(self: &Self) -> Result<ByteBuf, AllocError> {
+    out := ByteBuf.new(self._alloc);
+    try appendU32Le(&mut out, FRAGMENT_MAGIC);
+    try appendU32Le(&mut out, 0U);
+
+    functions := self.functions.asSlice();
+    at: usize = 0;
+    while (at < functions.len) {
+      try wasm_module.byte(&mut out, TAG_FUNCTION);
+      try encodeBody(&mut out, &functions[at].body);
+      try wasm_module.name(&mut out, functions[at].exported.asBytes());
+      at = at + 1;
+    }
+
+    imports := self.imports.asSlice();
+    at = 0;
+    while (at < imports.len) {
+      try wasm_module.byte(&mut out, TAG_IMPORT);
+      try wasm_module.name(&mut out, imports[at].symbol.asBytes());
+      try wasm_module.name(&mut out, imports[at].signature.asBytes());
+      try wasm_module.name(&mut out, imports[at].module.asBytes());
+      try wasm_module.name(&mut out, imports[at].name.asBytes());
+      at = at + 1;
+    }
+
+    weak := self.weak.asSlice();
+    at = 0;
+    while (at < weak.len) {
+      try wasm_module.byte(&mut out, TAG_WEAK);
+      try wasm_module.name(&mut out, weak[at].symbol.asBytes());
+      try wasm_module.name(&mut out, weak[at].signature.asBytes());
+      at = at + 1;
+    }
+
+    objects := self.objects.asSlice();
+    at = 0;
+    while (at < objects.len) {
+      object := &objects[at];
+      try wasm_module.byte(&mut out, TAG_OBJECT);
+      try wasm_module.name(&mut out, object.symbol.asBytes());
+      try wasm_module.unsignedLeb(&mut out, object.alignment);
+      flags: u8 = 0;
+      if (object.framed) {
+        flags = flags | 1;
+      }
+      if (object.local) {
+        flags = flags | 2;
+      }
+      if (object.readonly) {
+        flags = flags | 4;
+      }
+      try wasm_module.byte(&mut out, flags);
+      try wasm_module.name(&mut out, object.image.asBytes());
+      pointers := object.pointers.asSlice();
+      try wasm_module.index(&mut out, pointers.len);
+      pointer: usize = 0;
+      while (pointer < pointers.len) {
+        try wasm_module.index(&mut out, pointers[pointer].offset);
+        try wasm_module.name(&mut out, pointers[pointer].symbol.asBytes());
+        try wasm_module.unsignedLeb(&mut out, pointers[pointer].addend);
+        try wasm_module.index(&mut out, pointers[pointer].size);
+        pointer = pointer + 1;
+      }
+      at = at + 1;
+    }
+
+    weakObjects := self.weakObjects.asSlice();
+    at = 0;
+    while (at < weakObjects.len) {
+      try wasm_module.byte(&mut out, TAG_WEAK_OBJECT);
+      try wasm_module.name(&mut out, weakObjects[at].asBytes());
+      at = at + 1;
+    }
+
+    refused := self.refused.asSlice();
+    at = 0;
+    while (at < refused.len) {
+      try wasm_module.byte(&mut out, TAG_REFUSED);
+      try wasm_module.name(&mut out, refused[at].asBytes());
+      at = at + 1;
+    }
+
+    declared := self.declaredObjects.asSlice();
+    at = 0;
+    while (at < declared.len) {
+      try wasm_module.byte(&mut out, TAG_DECLARED_OBJECT);
+      try wasm_module.name(&mut out, declared[at].asBytes());
+      at = at + 1;
+    }
+
+    totalLen := (u32)out.len();
+    writeU32Le(out.asMutBytes(), 4, totalLen);
+    return .Ok(out);
+  }
+
+  /// Appends the entries of every fragment in `text`, which fragments wrote back to back, in order.
+  /// Bytes that are not whole fragments are a compiler bug and stop the read.
+  pub fn readAll(text: &[u8], into: &mut Fragment) -> Result<bool, AllocError> {
+    a := into._alloc;
+    at: usize = 0;
+    while (at + 8 <= text.len) {
+      start := at;
+      if (readU32Le(text, at) != FRAGMENT_MAGIC) {
+        return .Ok(true);
+      }
+      fragLen := (usize)readU32Le(text, at + 4);
+      if (fragLen < 8 || fragLen > text.len - start) {
+        return .Ok(true);
+      }
+      end := start + fragLen;
+      bytes := text[0..end];
+      at = start + 8;
+      while (at < end) {
+        tag := bytes[at];
+        at = at + 1;
+        if (tag == TAG_FUNCTION) {
+          body := try decodeBody(a, bytes, &mut at);
+          exported := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          func: Function = { .body = body, .exported = exported };
+          try into.functions.push(func);
+        } else if (tag == TAG_IMPORT) {
+          symbol := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          sig := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          modName := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          impName := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          imp: Import = {
+            .symbol = symbol,
+            .signature = sig,
+            .module = modName,
+            .name = impName,
+          };
+          try into.imports.push(imp);
+        } else if (tag == TAG_WEAK) {
+          symbol := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          sig := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          w: Weak = { .symbol = symbol, .signature = sig };
+          try into.weak.push(w);
+        } else if (tag == TAG_OBJECT) {
+          symbol := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          alignment := readUnsigned(bytes, &mut at);
+          flags: u8 = 0;
+          if (at < bytes.len) {
+            flags = bytes[at];
+          }
+          at = at + 1;
+          image := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          count := readCount(bytes, &mut at);
+          pointers := try Vec<Pointer>.withCapacity(a, count);
+          pointer: usize = 0;
+          while (pointer < count && at <= bytes.len) {
+            offset := readCount(bytes, &mut at);
+            target := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+            addend := readUnsigned(bytes, &mut at);
+            size := readCount(bytes, &mut at);
+            ptr: Pointer = {
+              .offset = offset,
+              .symbol = target,
+              .addend = addend,
+              .size = size,
+            };
+            try pointers.push(ptr);
+            pointer = pointer + 1;
+          }
+          obj: Object = {
+            .symbol = symbol,
+            .alignment = alignment,
+            .image = image,
+            .pointers = pointers,
+            .framed = (flags & 1) != 0,
+            .local = (flags & 2) != 0,
+            .readonly = (flags & 4) != 0,
+          };
+          try into.objects.push(obj);
+        } else if (tag == TAG_WEAK_OBJECT) {
+          entry := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          try into.weakObjects.push(entry);
+        } else if (tag == TAG_REFUSED) {
+          entry := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          try into.refused.push(entry);
+        } else if (tag == TAG_DECLARED_OBJECT) {
+          entry := try ByteBuf.fromSlice(a, readName(bytes, &mut at));
+          try into.declaredObjects.push(entry);
+        } else {
+          return .Ok(true);
+        }
+        if (at > end) {
+          return .Ok(true);
+        }
+      }
+      at = end;
+    }
+    return .Ok(true);
+  }
+}
+
+/// Whether the fragments in `text` declare `symbol` as a C object.
+pub fn declaresObject(a: AllocRef, text: &[u8], symbol: &[u8]) -> Result<bool, AllocError> {
+  read := Fragment.new(a);
+  try Fragment.readAll(text, &mut read);
+  declared := read.declaredObjects.asSlice();
+  at: usize = 0;
+  while (at < declared.len) {
+    name := declared[at].asBytes();
+    if (name.len == symbol.len) {
+      idx: usize = 0;
+      while (idx < name.len && name[idx] == symbol[idx]) {
+        idx = idx + 1;
+      }
+      if (idx == name.len) {
+        return .Ok(true);
+      }
+    }
+    at = at + 1;
+  }
+  return .Ok(false);
+}
+
+/// The wasm function type `0x60`, the `parameters` lane types, then the `results` ones.
+pub fn signature(a: AllocRef, parameters: &[u8], results: &[u8]) -> Result<ByteBuf, AllocError> {
+  encoding := ByteBuf.new(a);
+  try wasm_module.byte(&mut encoding, 0x60);
+  try wasm_module.index(&mut encoding, parameters.len);
+  try encoding.pushBytes(parameters);
+  try wasm_module.index(&mut encoding, results.len);
+  try encoding.pushBytes(results);
+  return .Ok(encoding);
+}
+
+test "backend.wasm_object fragment encode/readAll full roundtrip and concatenation" {
+  a := testAlloc();
+
+  // Signature encoding: (i32, i64) -> (i32)
+  params: [2]u8 = { wasm_module.i32Type(), wasm_module.i64Type() };
+  results: [1]u8 = { wasm_module.i32Type() };
+  paramsSl: &[u8] = { .ptr = &params[0], .len = 2 };
+  resultsSl: &[u8] = { .ptr = &results[0], .len = 1 };
+  sig := expectOk(signature(a, paramsSl, resultsSl));
+  expectEqual(sig.len(), (usize)6);
+  expectEqual(sig.asBytes()[0], (u8)0x60);
+  expectEqual(sig.asBytes()[1], (u8)2);
+  expectEqual(sig.asBytes()[2], wasm_module.i32Type());
+  expectEqual(sig.asBytes()[3], wasm_module.i64Type());
+  expectEqual(sig.asBytes()[4], (u8)1);
+  expectEqual(sig.asBytes()[5], wasm_module.i32Type());
+
+  // Unsupported helper
+  u := expectOk(unsupported(a, "128-bit division", "math_div128"));
+  expectStrEqual(u.detail.asStr(), "128-bit division in math_div128");
+
+  // Build fragment 1 with every entry kind
+  frag1 := Fragment.make(a);
+
+  rels := Vec<Relocation>.new(a);
+  _ := expectOk(rels.push((Relocation){ .offset = 2, .kind = RelocationKind.Call, .target = 0, .addend = 0 }));
+  _ := expectOk(rels.push((Relocation){ .offset = 5, .kind = RelocationKind.Signature, .target = 0, .addend = 0 }));
+  _ := expectOk(rels.push((Relocation){ .offset = 9, .kind = RelocationKind.Address, .target = 1, .addend = 16 }));
+  _ := expectOk(rels.push((Relocation){ .offset = 12, .kind = RelocationKind.WideAddress, .target = 1, .addend = 32 }));
+  _ := expectOk(rels.push((Relocation){ .offset = 15, .kind = RelocationKind.MemoryOffset, .target = 1, .addend = 8 }));
+
+  syms := Vec<ByteBuf>.new(a);
+  _ := expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "helper"))));
+  _ := expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "g_table"))));
+
+  sigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(sigs.push(expectOk(sig.clone(a))));
+
+  locs := Vec<u64>.new(a);
+  _ := expectOk(locs.push(0));
+  _ := expectOk(locs.push((42ULL << 24) | 7ULL));
+
+  entryCode := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut entryCode, 0));
+  _ := expectOk(wasm_module.localGet(&mut entryCode, 0));
+  _ := expectOk(wasm_module.op(&mut entryCode, wasm_module.opEnd()));
+
+  body: Translated = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "my_func")),
+    .signature = 0,
+    .entry = entryCode,
+    .relocations = rels,
+    .symbols = syms,
+    .signatures = sigs,
+    .locations = locs,
+  };
+  fnEntry: Function = {
+    .body = body,
+    .exported = expectOk(ByteBuf.fromStr(a, "my_export")),
+  };
+  _ := expectOk(frag1.functions.push(fnEntry));
+
+  imp: Import = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "host_log")),
+    .signature = expectOk(sig.clone(a)),
+    .module = expectOk(ByteBuf.fromStr(a, "env")),
+    .name = expectOk(ByteBuf.fromStr(a, "log")),
+  };
+  _ := expectOk(frag1.imports.push(imp));
+
+  wk: Weak = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "weak_cb")),
+    .signature = expectOk(sig.clone(a)),
+  };
+  _ := expectOk(frag1.weak.push(wk));
+
+  ptrs := Vec<Pointer>.new(a);
+  ptrEntry: Pointer = {
+    .offset = 4,
+    .symbol = expectOk(ByteBuf.fromStr(a, "my_func")),
+    .addend = 0,
+    .size = 4,
+  };
+  _ := expectOk(ptrs.push(ptrEntry));
+  imgBytes: [8]u8 = { 1, 2, 3, 4, 0, 0, 0, 0 };
+  imgSl: &[u8] = { .ptr = &imgBytes[0], .len = 8 };
+  obj: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "g_table")),
+    .alignment = 8,
+    .image = expectOk(ByteBuf.fromSlice(a, imgSl)),
+    .pointers = ptrs,
+    .framed = true,
+    .local = false,
+    .readonly = true,
+  };
+  _ := expectOk(frag1.objects.push(obj));
+
+  _ := expectOk(frag1.weakObjects.push(expectOk(ByteBuf.fromStr(a, "opt_cfg"))));
+  _ := expectOk(frag1.refused.push(expectOk(ByteBuf.fromStr(a, "inline asm in bad_fn"))));
+  _ := expectOk(frag1.declaredObjects.push(expectOk(ByteBuf.fromStr(a, "ext_errno"))));
+
+  enc1 := expectOk(frag1.encode());
+  // Verify header magic (0x6F777302 LE) and exact encoded length
+  expectEqual(readU32Le(enc1.asBytes(), 0), FRAGMENT_MAGIC);
+  expectEqual((usize)readU32Le(enc1.asBytes(), 4), enc1.len());
+
+  // Build fragment 2 and concatenate back-to-back
+  frag2 := Fragment.new(a);
+  _ := expectOk(frag2.declaredObjects.push(expectOk(ByteBuf.fromStr(a, "ext_stdout"))));
+  enc2 := expectOk(frag2.encode());
+
+  combined := expectOk(enc1.clone(a));
+  _ := expectOk(combined.pushBytes(enc2.asBytes()));
+
+  // Decode concatenated fragments
+  decoded := Fragment.new(a);
+  _ := expectOk(Fragment.readAll(combined.asBytes(), &mut decoded));
+
+  expectEqual(decoded.functions.len(), (usize)1);
+  expectStrEqual(decoded.functions.asSlice()[0].body.symbol.asStr(), "my_func");
+  expectStrEqual(decoded.functions.asSlice()[0].exported.asStr(), "my_export");
+  expectEqual(decoded.functions.asSlice()[0].body.signature, (usize)0);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.len(), (usize)5);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[0].kind, RelocationKind.Call);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[1].kind, RelocationKind.Signature);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[2].kind, RelocationKind.Address);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[2].addend, 16ULL);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[3].kind, RelocationKind.WideAddress);
+  expectEqual(decoded.functions.asSlice()[0].body.relocations.asSlice()[4].kind, RelocationKind.MemoryOffset);
+  expectEqual(decoded.functions.asSlice()[0].body.locations.len(), (usize)2);
+  expectEqual(decoded.functions.asSlice()[0].body.locations.asSlice()[1], (42ULL << 24) | 7ULL);
+
+  expectEqual(decoded.imports.len(), (usize)1);
+  expectStrEqual(decoded.imports.asSlice()[0].module.asStr(), "env");
+  expectStrEqual(decoded.imports.asSlice()[0].name.asStr(), "log");
+
+  expectEqual(decoded.weak.len(), (usize)1);
+  expectStrEqual(decoded.weak.asSlice()[0].symbol.asStr(), "weak_cb");
+
+  expectEqual(decoded.objects.len(), (usize)1);
+  expectStrEqual(decoded.objects.asSlice()[0].symbol.asStr(), "g_table");
+  expectEqual(decoded.objects.asSlice()[0].alignment, 8ULL);
+  expectTrue(decoded.objects.asSlice()[0].framed);
+  expectFalse(decoded.objects.asSlice()[0].local);
+  expectTrue(decoded.objects.asSlice()[0].readonly);
+  expectEqual(decoded.objects.asSlice()[0].pointers.len(), (usize)1);
+  expectEqual(decoded.objects.asSlice()[0].pointers.asSlice()[0].offset, (usize)4);
+  expectStrEqual(decoded.objects.asSlice()[0].pointers.asSlice()[0].symbol.asStr(), "my_func");
+
+  expectEqual(decoded.weakObjects.len(), (usize)1);
+  expectStrEqual(decoded.weakObjects.asSlice()[0].asStr(), "opt_cfg");
+  expectEqual(decoded.refused.len(), (usize)1);
+  expectStrEqual(decoded.refused.asSlice()[0].asStr(), "inline asm in bad_fn");
+  expectEqual(decoded.declaredObjects.len(), (usize)2);
+  expectStrEqual(decoded.declaredObjects.asSlice()[0].asStr(), "ext_errno");
+  expectStrEqual(decoded.declaredObjects.asSlice()[1].asStr(), "ext_stdout");
+
+  // declaresObject checks
+  expectTrue(expectOk(declaresObject(a, combined.asBytes(), "ext_errno")));
+  expectTrue(expectOk(declaresObject(a, combined.asBytes(), "ext_stdout")));
+  expectFalse(expectOk(declaresObject(a, combined.asBytes(), "missing_sym")));
+
+  // Re-encoding decoded fragment1 produces byte-for-byte identical output
+  dec1 := Fragment.new(a);
+  _ := expectOk(Fragment.readAll(enc1.asBytes(), &mut dec1));
+  reenc1 := expectOk(dec1.encode());
+  expectEqual(reenc1.len(), enc1.len());
+  bi: usize = 0;
+  while (bi < enc1.len()) {
+    expectEqual(reenc1.asBytes()[bi], enc1.asBytes()[bi]);
+    bi = bi + 1;
+  }
+
+  // Malformed magic stops cleanly without crash or leaks
+  badFrag := Fragment.new(a);
+  badBytes: [10]u8 = { 0, 1, 2, 3, 10, 0, 0, 0, 1, 0 };
+  badSl: &[u8] = { .ptr = &badBytes[0], .len = 10 };
+  _ := expectOk(Fragment.readAll(badSl, &mut badFrag));
+  expectEqual(badFrag.functions.len(), (usize)0);
+}

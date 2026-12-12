@@ -1,0 +1,504 @@
+//! Preprocessor token chunks, shared macro definitions, and per-unit macro table (§4.0, §4.2).
+//!
+//! `MacroTable` maintains an O(1) `IdentId`-indexed active table, a dense list of currently
+//! defined macro IDs (for iterating the smaller side of the §4.2 bulk negative-lookup check),
+//! an order-independent 128-bit digest of the active macro table (for the §4.0 per-name fast
+//! path), and the `push_macro` / `pop_macro` stack.
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { LineCol, LineDirectiveMark }
+import c.token as Tok
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// Sentinel meaning "macro is not defined".
+pub const UNDEF_ID: u32 = ~(u32)0;
+
+/// Compact preprocessing token used in macro replacement lists, expansion buffers, and shared
+/// immutable output chunks.
+pub struct PpToken {
+  pub kind: u8,
+  pub flags: u8,
+  pub pad: u16,
+  pub ident: u32,
+  pub textStart: u32,
+  pub textLen: u32,
+};
+
+/// Immutable output chunk produced by preprocessing one file inclusion (§4.2).
+/// Carries chunk-local `(line, col)` positions and `#line` marks so moving or replaying a chunk
+/// never invalidates its identity (§3.3, §4.0).
+pub owned struct TokenChunk {
+  pub tokens: Vec<PpToken>,
+  pub text: ByteBuf,
+  pub locs: Vec<LineCol>,
+  pub lineMarks: Vec<LineDirectiveMark>,
+  pub lineFileStrings: ByteBuf,
+};
+
+/// Shared pool of immutable `TokenChunk`s referenced by memo entries and unit output streams.
+pub owned struct ChunkPool {
+  _alloc: AllocRef,
+  pub chunks: Vec<TokenChunk>,
+};
+
+/// One macro definition with its unexpanded replacement list and canonical 128-bit digest (§4.2).
+pub owned struct MacroDef {
+  pub name: u32,
+  pub isFunctionLike: bool,
+  pub isVariadic: bool,
+  pub hasGnuNamedVararg: bool,
+  pub definedInSystemHeader: bool,
+  pub params: Vec<u32>,
+  pub body: Vec<PpToken>,
+  pub bodyText: ByteBuf,
+  pub digest: ContentHash,
+  /// Precomputed `macroBindingContribution(name, digest)` so `#define`/`#undef`/replay update
+  /// the order-independent macro table digest with a single XOR and zero SipHash work.
+  pub bindingContrib: ContentHash,
+};
+
+/// Shared append-only pool of `MacroDef` values referenced by `u32` definition IDs.
+pub owned struct MacroPool {
+  pub defs: Vec<MacroDef>,
+};
+
+/// One entry on the `push_macro` stack.
+pub struct PushEntry {
+  pub name: u32,
+  pub defId: u32,
+};
+
+/// Per-unit active macro table with order-independent 128-bit digest (§4.0).
+pub owned struct MacroTable {
+  _alloc: AllocRef,
+  /// `IdentId -> defId` in `MacroPool`, or `UNDEF_ID` if undefined.
+  slots: Vec<u32>,
+  /// Dense list of currently defined `IdentId`s for O(|defined|) iteration.
+  pub definedNames: Vec<u32>,
+  /// `IdentId -> position in definedNames`, or `UNDEF_ID`.
+  definedPos: Vec<u32>,
+  /// Order-independent 128-bit XOR digest of all currently defined `(ident, def.digest)` pairs.
+  pub digestHigh: u64,
+  pub digestLow: u64,
+  /// Ordered stack of `push_macro` frames.
+  pub pushStack: Vec<PushEntry>,
+};
+
+/// Computes the 128-bit order-independent contribution of one `(ident, defDigest)` binding.
+pub fn macroBindingContribution(ident: u32, defDigest: ContentHash) -> ContentHash {
+  stream := ContentHash.stream();
+  ContentHash.appendWord(&mut stream, (u64)ident, 4);
+  ContentHash.appendWord(&mut stream, defDigest.high, 8);
+  ContentHash.appendWord(&mut stream, defDigest.low, 8);
+  return ContentHash.finish(stream);
+}
+
+/// Computes the canonical 128-bit digest of a macro definition (parameters + replacement list).
+pub fn computeMacroDigest(
+  isFunctionLike: bool,
+  isVariadic: bool,
+  hasGnuNamedVararg: bool,
+  params: &[u32],
+  body: &[PpToken],
+  bodyText: &[u8],
+) -> ContentHash {
+  stream := ContentHash.stream();
+  header: u64 = 0;
+  if (isFunctionLike) { header = header | 1ULL; }
+  if (isVariadic) { header = header | 2ULL; }
+  if (hasGnuNamedVararg) { header = header | 4ULL; }
+  ContentHash.appendWord(&mut stream, header, 1);
+  ContentHash.appendWord(&mut stream, (u64)params.len, 4);
+  p: usize = 0;
+  while (p < params.len) {
+    ContentHash.appendWord(&mut stream, (u64)params[p], 4);
+    p = p + 1;
+  }
+  ContentHash.appendWord(&mut stream, (u64)body.len, 4);
+  i: usize = 0;
+  while (i < body.len) {
+    const tok := body[i];
+    const spaceBit: u8 = (i > 0 && (tok.flags & Tok.FLAG_SPACE) != 0) ? (u8)1 : (u8)0;
+    ContentHash.appendByte(&mut stream, tok.kind);
+    ContentHash.appendByte(&mut stream, spaceBit);
+    if (tok.kind == Tok.TK_IDENT) {
+      ContentHash.appendWord(&mut stream, (u64)tok.ident, 4);
+    } else {
+      const s := (usize)tok.textStart;
+      const len := (usize)tok.textLen;
+      ContentHash.appendWord(&mut stream, (u64)len, 4);
+      ContentHash.append(&mut stream, bodyText[s..s + len]);
+    }
+    i = i + 1;
+  }
+  return ContentHash.finish(stream);
+}
+
+/// Returns the byte spelling of a `PpToken` (from `idents` for `TK_IDENT`, or `text` otherwise).
+pub fn ppTokenBytes<'a>(tok: PpToken, text: &'a [u8], idents: &'a IdentTable) -> &'a [u8] {
+  if (tok.kind == Tok.TK_IDENT && tok.ident != Ident.NONE) {
+    return idents.spelling(tok.ident);
+  }
+  if (tok.kind == Tok.TK_EMBED_RUN || tok.kind == Tok.TK_PLACEMARKER) {
+    empty: &[u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const s := (usize)tok.textStart;
+  const len := (usize)tok.textLen;
+  return text[s..s + len];
+}
+
+impl ChunkPool {
+  pub fn new(a: AllocRef) -> ChunkPool {
+    return (ChunkPool){
+      ._alloc = a,
+      .chunks = Vec<TokenChunk>.new(a),
+    };
+  }
+
+  pub fn make(a: AllocRef) -> ChunkPool {
+    return ChunkPool.new(a);
+  }
+
+  pub fn add(self: &mut Self, tokens: Vec<PpToken>, text: ByteBuf) -> Result<u32, AllocError> {
+    const id := (u32)self.chunks.len();
+    try self.chunks.push((TokenChunk){
+      .tokens = tokens,
+      .text = text,
+      .locs = Vec<LineCol>.new(self._alloc),
+      .lineMarks = Vec<LineDirectiveMark>.new(self._alloc),
+      .lineFileStrings = ByteBuf.new(self._alloc),
+    });
+    return .Ok(id);
+  }
+
+  pub fn addWithLocs(
+    self: &mut Self,
+    tokens: Vec<PpToken>,
+    text: ByteBuf,
+    locs: Vec<LineCol>,
+    lineMarks: Vec<LineDirectiveMark>,
+    lineFileStrings: ByteBuf,
+  ) -> Result<u32, AllocError> {
+    const id := (u32)self.chunks.len();
+    try self.chunks.push((TokenChunk){
+      .tokens = tokens,
+      .text = text,
+      .locs = locs,
+      .lineMarks = lineMarks,
+      .lineFileStrings = lineFileStrings,
+    });
+    return .Ok(id);
+  }
+}
+
+impl MacroPool {
+  pub fn new(a: AllocRef) -> MacroPool {
+    return (MacroPool){
+      .defs = Vec<MacroDef>.new(a),
+    };
+  }
+
+  pub fn make(a: AllocRef) -> MacroPool {
+    return MacroPool.new(a);
+  }
+
+  pub fn add(self: &mut Self, def: MacroDef) -> Result<u32, AllocError> {
+    const id := (u32)self.defs.len();
+    try self.defs.push(def);
+    return .Ok(id);
+  }
+}
+
+impl MacroTable {
+  pub fn new(a: AllocRef) -> MacroTable {
+    return (MacroTable){
+      ._alloc = a,
+      .slots = Vec<u32>.new(a),
+      .definedNames = Vec<u32>.new(a),
+      .definedPos = Vec<u32>.new(a),
+      .digestHigh = 0,
+      .digestLow = 0,
+      .pushStack = Vec<PushEntry>.new(a),
+    };
+  }
+
+  pub fn make(a: AllocRef) -> MacroTable {
+    return MacroTable.new(a);
+  }
+
+  /// Clones the macro table's active definitions and push stack using allocator `a`.
+  pub fn cloneWith(self: &Self, a: AllocRef) -> Result<MacroTable, AllocError> {
+    const sSlice := self.slots.asSlice();
+    slots := try Vec<u32>.withCapacity(a, sSlice.len);
+    i: usize = 0;
+    while (i < sSlice.len) {
+      try slots.push(sSlice[i]);
+      i = i + 1;
+    }
+    const dSlice := self.definedNames.asSlice();
+    definedNames := try Vec<u32>.withCapacity(a, dSlice.len);
+    i = 0;
+    while (i < dSlice.len) {
+      try definedNames.push(dSlice[i]);
+      i = i + 1;
+    }
+    const pSlice := self.definedPos.asSlice();
+    definedPos := try Vec<u32>.withCapacity(a, pSlice.len);
+    i = 0;
+    while (i < pSlice.len) {
+      try definedPos.push(pSlice[i]);
+      i = i + 1;
+    }
+    const psSlice := self.pushStack.asSlice();
+    pushStack := try Vec<PushEntry>.withCapacity(a, psSlice.len);
+    i = 0;
+    while (i < psSlice.len) {
+      try pushStack.push(psSlice[i]);
+      i = i + 1;
+    }
+    return .Ok((MacroTable){
+      ._alloc = a,
+      .slots = slots,
+      .definedNames = definedNames,
+      .definedPos = definedPos,
+      .digestHigh = self.digestHigh,
+      .digestLow = self.digestLow,
+      .pushStack = pushStack,
+    });
+  }
+
+  /// Clones the macro table's active definitions and push stack (used to snapshot predefs across
+  /// units within one `PpSession` without re-lexing or re-parsing predefined `#define` lines).
+  pub fn clone(self: &Self) -> Result<MacroTable, AllocError> {
+    return self.cloneWith(self._alloc);
+  }
+
+  fn ensureSlot(self: &mut Self, ident: u32) -> Result<bool, AllocError> {
+    const idx := (usize)ident;
+    const cur := self.slots.len();
+    if (idx >= cur) {
+      const need := idx + 1 - cur;
+      try self.slots.reserve(need);
+      try self.definedPos.reserve(need);
+      k: usize = 0;
+      while (k < need) {
+        try self.slots.push(UNDEF_ID);
+        try self.definedPos.push(UNDEF_ID);
+        k = k + 1;
+      }
+    }
+    return .Ok(true);
+  }
+
+  /// O(1) lookup of `ident`'s active definition ID, or `UNDEF_ID` if undefined.
+  pub fn get(self: &Self, ident: u32) -> u32 {
+    if (ident == Ident.NONE) {
+      return UNDEF_ID;
+    }
+    const idx := (usize)ident;
+    if (idx >= self.slots.len()) {
+      return UNDEF_ID;
+    }
+    return self.slots.asSlice()[idx];
+  }
+
+  /// O(1) test of whether `ident` is currently defined as a macro.
+  pub fn isDefined(self: &Self, ident: u32) -> bool {
+    return self.get(ident) != UNDEF_ID;
+  }
+
+  /// Current order-independent 128-bit digest of the entire active macro table (§4.0).
+  pub fn digest(self: &Self) -> ContentHash {
+    return (ContentHash){ .high = self.digestHigh, .low = self.digestLow };
+  }
+
+  /// Number of currently defined macros.
+  pub fn definedCount(self: &Self) -> usize {
+    return self.definedNames.len();
+  }
+
+  /// Defines (or redefines) `ident` to `defId` in `pool`, updating the order-independent digest.
+  pub fn define(self: &mut Self, ident: u32, defId: u32, pool: &MacroPool) -> Result<bool, AllocError> {
+    _ := try self.ensureSlot(ident);
+    const idx := (usize)ident;
+    const oldId := self.slots.asSlice()[idx];
+    if (oldId == defId) {
+      return .Ok(true);
+    }
+    const defsSlice := pool.defs.asSlice();
+    if (oldId != UNDEF_ID) {
+      const oldContrib := defsSlice[(usize)oldId].bindingContrib;
+      self.digestHigh = self.digestHigh ^ oldContrib.high;
+      self.digestLow = self.digestLow ^ oldContrib.low;
+    } else {
+      const pos := (u32)self.definedNames.len();
+      try self.definedNames.push(ident);
+      self.definedPos.asMutSlice()[idx] = pos;
+    }
+    const newContrib := defsSlice[(usize)defId].bindingContrib;
+    self.digestHigh = self.digestHigh ^ newContrib.high;
+    self.digestLow = self.digestLow ^ newContrib.low;
+    self.slots.asMutSlice()[idx] = defId;
+    return .Ok(true);
+  }
+
+  /// Undefines `ident`, updating the dense `definedNames` list and order-independent digest.
+  pub fn undef(self: &mut Self, ident: u32, pool: &MacroPool) {
+    if (ident == Ident.NONE) {
+      return;
+    }
+    const idx := (usize)ident;
+    if (idx >= self.slots.len()) {
+      return;
+    }
+    const oldId := self.slots.asSlice()[idx];
+    if (oldId == UNDEF_ID) {
+      return;
+    }
+    const defsSlice := pool.defs.asSlice();
+    const oldContrib := defsSlice[(usize)oldId].bindingContrib;
+    self.digestHigh = self.digestHigh ^ oldContrib.high;
+    self.digestLow = self.digestLow ^ oldContrib.low;
+    self.slots.asMutSlice()[idx] = UNDEF_ID;
+
+    const pos := (usize)self.definedPos.asSlice()[idx];
+    const lastIdx := self.definedNames.len() - 1;
+    if (pos != lastIdx) {
+      const movedIdent := self.definedNames.asSlice()[lastIdx];
+      self.definedNames.asMutSlice()[pos] = movedIdent;
+      self.definedPos.asMutSlice()[(usize)movedIdent] = (u32)pos;
+    }
+    _ := self.definedNames.pop();
+    self.definedPos.asMutSlice()[idx] = UNDEF_ID;
+  }
+
+  /// Pushes the current state of `ident` onto the `push_macro` stack.
+  pub fn pushMacro(self: &mut Self, ident: u32) -> Result<bool, AllocError> {
+    const cur := self.get(ident);
+    try self.pushStack.push((PushEntry){ .name = ident, .defId = cur });
+    return .Ok(true);
+  }
+
+  /// Finds the top `push_macro` entry for `ident` without popping; returns `~(usize)0` if none.
+  pub fn peekPushIndex(self: &Self, ident: u32) -> usize {
+    i := self.pushStack.len();
+    while (i > 0) {
+      i = i - 1;
+      if (self.pushStack.asSlice()[i].name == ident) {
+        return i;
+      }
+    }
+    return ~(usize)0;
+  }
+
+  /// Pops the most recent `push_macro` entry for `ident` and restores its macro binding.
+  pub fn popMacro(self: &mut Self, ident: u32, pool: &MacroPool) -> Result<bool, AllocError> {
+    const idx := self.peekPushIndex(ident);
+    if (idx == ~(usize)0) {
+      return .Ok(false);
+    }
+    const entry := self.pushStack.asSlice()[idx];
+    const n := self.pushStack.len();
+    k := idx;
+    while (k + 1 < n) {
+      const next := self.pushStack.asSlice()[k + 1];
+      self.pushStack.asMutSlice()[k] = next;
+      k = k + 1;
+    }
+    _ := self.pushStack.pop();
+    if (entry.defId == UNDEF_ID) {
+      self.undef(ident, pool);
+    } else {
+      _ := try self.define(ident, entry.defId, pool);
+    }
+    return .Ok(true);
+  }
+}
+
+test "c.macro_table order-independent digest, push/pop_macro, clone, and ppTokenBytes" {
+  a := testAlloc();
+  idents := expectOk(IdentTable.new(a));
+  const idA := expectOk(idents.intern("A"));
+  const idB := expectOk(idents.intern("B"));
+
+  pool := MacroPool.new(a);
+  bodyA := Vec<PpToken>.new(a);
+  textA := expectOk(ByteBuf.fromStr(a, "1"));
+  _ := expectOk(bodyA.push((PpToken){
+    .kind = Tok.TK_PP_NUMBER,
+    .flags = Tok.FLAG_NONE,
+    .pad = 0,
+    .ident = Ident.NONE,
+    .textStart = 0,
+    .textLen = 1,
+  }));
+  const digA := computeMacroDigest(false, false, false, Vec<u32>.new(a).asSlice(), bodyA.asSlice(), textA.asBytes());
+  const defA := expectOk(pool.add((MacroDef){
+    .name = idA,
+    .isFunctionLike = false,
+    .isVariadic = false,
+    .hasGnuNamedVararg = false,
+    .definedInSystemHeader = false,
+    .params = Vec<u32>.new(a),
+    .body = bodyA,
+    .bodyText = textA,
+    .digest = digA,
+    .bindingContrib = macroBindingContribution(idA, digA),
+  }));
+
+  bodyB := Vec<PpToken>.new(a);
+  textB := expectOk(ByteBuf.fromStr(a, "2"));
+  _ := expectOk(bodyB.push((PpToken){
+    .kind = Tok.TK_PP_NUMBER,
+    .flags = Tok.FLAG_NONE,
+    .pad = 0,
+    .ident = Ident.NONE,
+    .textStart = 0,
+    .textLen = 1,
+  }));
+  const digB := computeMacroDigest(false, false, false, Vec<u32>.new(a).asSlice(), bodyB.asSlice(), textB.asBytes());
+  const defB := expectOk(pool.add((MacroDef){
+    .name = idB,
+    .isFunctionLike = false,
+    .isVariadic = false,
+    .hasGnuNamedVararg = false,
+    .definedInSystemHeader = false,
+    .params = Vec<u32>.new(a),
+    .body = bodyB,
+    .bodyText = textB,
+    .digest = digB,
+    .bindingContrib = macroBindingContribution(idB, digB),
+  }));
+
+  // Order-independence: define(A); define(B) == define(B); define(A)
+  t1 := MacroTable.new(a);
+  _ := expectOk(t1.define(idA, defA, &pool));
+  _ := expectOk(t1.define(idB, defB, &pool));
+
+  t2 := MacroTable.new(a);
+  _ := expectOk(t2.define(idB, defB, &pool));
+  _ := expectOk(t2.define(idA, defA, &pool));
+  expectTrue(ContentHash.equals(t1.digest(), t2.digest()));
+  expectEqual(t1.definedCount(), (usize)2);
+
+  // push_macro / undef / pop_macro restores exact binding & digest
+  _ := expectOk(t1.pushMacro(idA));
+  t1.undef(idA, &pool);
+  expectFalse(t1.isDefined(idA));
+  expectEqual(t1.definedCount(), (usize)1);
+  expectTrue(expectOk(t1.popMacro(idA, &pool)));
+  expectEqual(t1.get(idA), defA);
+  expectTrue(ContentHash.equals(t1.digest(), t2.digest()));
+
+  // Clone preserves state
+  cloned := expectOk(t1.clone());
+  expectTrue(ContentHash.equals(cloned.digest(), t1.digest()));
+  expectEqual(cloned.get(idB), defB);
+  expectStrEqual(ppTokenBytes(pool.defs.asSlice()[(usize)defA].body.asSlice()[0], pool.defs.asSlice()[(usize)defA].bodyText.asBytes(), &idents), "1");
+}

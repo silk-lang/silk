@@ -1,0 +1,322 @@
+//! Built-in native AArch64 runtime helper functions emitted alongside macOS ARM64 direct builds.
+//!
+//! # When to use
+//! `aarch64_lower.declarations` appends these helpers into the shared declarations fragment so
+//! 128-bit integer division and remainder (`__silk_udivti3`, `__silk_umodti3`, `__silk_divti3`,
+//! `__silk_modti3`) work with zero dependency on `libgcc` or `compiler-rt`.
+//!
+//! # Details
+//! Every helper follows the AAPCS64 calling convention for `(u128, u128) -> u128` (and
+//! `(i128, i128) -> i128`): dividend `(lo=x0, hi=x1)`, divisor `(lo=x2, hi=x3)`, result
+//! `(lo=x0, hi=x1)`. Only caller-saved temporaries `x9..x14` and the `(x29, x30)` frame chain are
+//! used, strictly avoiding Darwin's reserved `x18` and callee-saved `x19..x28`/`d8..d15`.
+import backend.aarch64_encode as enc
+import backend.aarch64_encode { PairMode, ShiftKind }
+import backend.aarch64_object {
+  Fragment,
+  Function,
+  Relocation,
+  RelocationKind,
+  RodataJumpEntry,
+  UnwindInfo,
+  decode,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+// Emits a self-contained 128-bit unsigned restoring shift-subtract division with a 64-bit `udiv`
+// fast path and divide-by-zero `brk #1` trap:
+//   input:  (x0=numLo, x1=numHi), (x2=denLo, x3=denHi)
+//   output: quotient in (x0, x1) when `!wantRem`, else remainder in (x0, x1).
+fn buildUdivmod(a: AllocRef, name: &[u8], wantRem: bool) -> Result<Function, AllocError> {
+  code := ByteBuf.new(a);
+  const fp := enc.fp();
+  const lr := enc.lr();
+  const sp := enc.sp();
+  const x0 := enc.x0();
+  const x1 := enc.x1();
+  const x2 := enc.x2();
+  const x3 := enc.x3();
+  const x9 := enc.x9();
+  const x10 := enc.x10();
+  const x11 := enc.x11();
+  const x12 := enc.x12();
+  const x13 := enc.x13();
+  const x14 := enc.x14();
+
+  // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp
+  try enc.stpGp(&mut code, true, PairMode.PreIndex, fp, lr, sp, -16);
+  try enc.movSp64(&mut code, fp, sp);
+
+  // Divide-by-zero guard: orr x9, x2, x3; cbnz x9, nonzero; brk #1
+  try enc.orrReg(&mut code, true, x9, x2, x3, ShiftKind.Lsl, 0);
+  const nzAt := try enc.cbnz(&mut code, true, x9);
+  try enc.brk(&mut code, 1);
+  const nzTarget := code.len();
+  enc.patchCbz19(&mut code, nzAt, nzTarget);
+
+  // 64-bit fast path when both high halves are zero: orr x9, x1, x3; cbnz x9, slow
+  try enc.orrReg(&mut code, true, x9, x1, x3, ShiftKind.Lsl, 0);
+  const slowAt := try enc.cbnz(&mut code, true, x9);
+  if (!wantRem) {
+    try enc.udiv(&mut code, true, x0, x0, x2);
+  } else {
+    try enc.udiv(&mut code, true, x9, x0, x2);
+    try enc.msub(&mut code, true, x0, x9, x2, x0);
+  }
+  try enc.ldpGp(&mut code, true, PairMode.PostIndex, fp, lr, sp, 16);
+  try enc.ret(&mut code);
+
+  // 128-bit restoring division loop (`slow:`): x10 = remLo = 0, x11 = remHi = 0, x14 = 128.
+  const slowTarget := code.len();
+  enc.patchCbz19(&mut code, slowAt, slowTarget);
+  try enc.movz(&mut code, true, x10, 0, 0);
+  try enc.movz(&mut code, true, x11, 0, 0);
+  try enc.movz(&mut code, true, x14, 128, 0);
+
+  const loopHead := code.len();
+  // Shift 256-bit (x11:x10:x1:x0) left by 1 bit.
+  try enc.addsReg(&mut code, true, x0, x0, x0, ShiftKind.Lsl, 0);
+  try enc.adcs(&mut code, true, x1, x1, x1);
+  try enc.adcs(&mut code, true, x10, x10, x10);
+  try enc.adc(&mut code, true, x11, x11, x11);
+
+  // Branchless compare & conditional subtract: (x13:x12) = (x11:x10) - (x3:x2), C=1 iff >=.
+  try enc.subsReg(&mut code, true, x12, x10, x2, ShiftKind.Lsl, 0);
+  try enc.sbcs(&mut code, true, x13, x11, x3);
+  try enc.csel(&mut code, true, x10, x12, x10, enc.ccHs());
+  try enc.csel(&mut code, true, x11, x13, x11, enc.ccHs());
+  try enc.csinc(&mut code, true, x0, x0, x0, enc.ccLo());
+
+  try enc.subsImm(&mut code, true, x14, x14, 1, false);
+  const backAt := try enc.bCond(&mut code, enc.ccNe());
+  enc.patchBCond19(&mut code, backAt, loopHead);
+
+  if (wantRem) {
+    try enc.movRr64(&mut code, x0, x10);
+    try enc.movRr64(&mut code, x1, x11);
+  }
+  try enc.ldpGp(&mut code, true, PairMode.PostIndex, fp, lr, sp, 16);
+  try enc.ret(&mut code);
+
+  symbol := try ByteBuf.fromSlice(a, name);
+  f: Function = {
+    .symbol = symbol,
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = Vec<Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.frameOnly(),
+    .locations = Vec<u64>.new(a),
+  };
+  return .Ok(f);
+}
+
+// Emits a 128-bit signed division or remainder by spilling the result sign bit, taking absolute
+// values, calling the unsigned helper (`__silk_udivti3` or `__silk_umodti3`), and negating the
+// result when the sign bit requires it.
+fn buildSdivmod(a: AllocRef, name: &[u8], wantRem: bool) -> Result<Function, AllocError> {
+  code := ByteBuf.new(a);
+  const fp := enc.fp();
+  const lr := enc.lr();
+  const sp := enc.sp();
+  const xzr := enc.xzr();
+  const x0 := enc.x0();
+  const x1 := enc.x1();
+  const x2 := enc.x2();
+  const x3 := enc.x3();
+  const x9 := enc.x9();
+
+  // Prologue: stp x29, x30, [sp, #-32]!; mov x29, sp (16B aligned; [sp, #16] stores sign).
+  try enc.stpGp(&mut code, true, PairMode.PreIndex, fp, lr, sp, -32);
+  try enc.movSp64(&mut code, fp, sp);
+
+  // Result sign in x9 bit 63: numHi for rem, numHi ^ denHi for div.
+  if (wantRem) {
+    try enc.movRr64(&mut code, x9, x1);
+  } else {
+    try enc.eorReg(&mut code, true, x9, x1, x3, ShiftKind.Lsl, 0);
+  }
+  try enc.str64Imm(&mut code, x9, sp, 16);
+
+  // If dividend (x0:x1) < 0, negate: subs x0, xzr, x0; sbc x1, xzr, x1.
+  const numPosAt := try enc.tbz(&mut code, x1, 63);
+  try enc.subsReg(&mut code, true, x0, xzr, x0, ShiftKind.Lsl, 0);
+  try enc.sbc(&mut code, true, x1, xzr, x1);
+  const afterNum := code.len();
+  enc.patchTbz14(&mut code, numPosAt, afterNum);
+
+  // If divisor (x2:x3) < 0, negate: subs x2, xzr, x2; sbc x3, xzr, x3.
+  const denPosAt := try enc.tbz(&mut code, x3, 63);
+  try enc.subsReg(&mut code, true, x2, xzr, x2, ShiftKind.Lsl, 0);
+  try enc.sbc(&mut code, true, x3, xzr, x3);
+  const afterDen := code.len();
+  enc.patchTbz14(&mut code, denPosAt, afterDen);
+
+  // Call unsigned helper `__silk_udivti3` or `__silk_umodti3`.
+  const callAt := try enc.bl(&mut code);
+  relocs := Vec<Relocation>.new(a);
+  try relocs.push((Relocation){
+    .offset = callAt,
+    .kind = RelocationKind.Branch26,
+    .target = 0,
+    .addend = 0,
+  });
+  syms := Vec<ByteBuf>.new(a);
+  const calleeName: str = wantRem ? "__silk_umodti3" : "__silk_udivti3";
+  calleeBuf := try ByteBuf.fromStr(a, calleeName);
+  try syms.push(calleeBuf);
+
+  // Restore sign flag and negate (x0:x1) if bit 63 is set.
+  try enc.ldr64Imm(&mut code, x9, sp, 16);
+  const resPosAt := try enc.tbz(&mut code, x9, 63);
+  try enc.subsReg(&mut code, true, x0, xzr, x0, ShiftKind.Lsl, 0);
+  try enc.sbc(&mut code, true, x1, xzr, x1);
+  const afterRes := code.len();
+  enc.patchTbz14(&mut code, resPosAt, afterRes);
+
+  try enc.ldpGp(&mut code, true, PairMode.PostIndex, fp, lr, sp, 32);
+  try enc.ret(&mut code);
+
+  symbol := try ByteBuf.fromSlice(a, name);
+  f: Function = {
+    .symbol = symbol,
+    .exported = ByteBuf.new(a),
+    .code = code,
+    .relocations = relocs,
+    .symbols = syms,
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = (UnwindInfo){
+      .hasFramePointer = true,
+      .prologueEnd = 8,
+      .savesEnd = 8,
+      .savedGpMask = 0,
+      .savedFpMask = 0,
+      .frameBytes = 32,
+    },
+    .locations = Vec<u64>.new(a),
+  };
+  return .Ok(f);
+}
+
+/// Appends `__silk_udivti3`, `__silk_umodti3`, `__silk_divti3`, and `__silk_modti3` to `out`.
+pub fn appendAll(a: AllocRef, out: &mut Vec<Function>) -> Result<bool, AllocError> {
+  f0 := try buildUdivmod(a, "__silk_udivti3", false);
+  try out.push(f0);
+  f1 := try buildUdivmod(a, "__silk_umodti3", true);
+  try out.push(f1);
+  f2 := try buildSdivmod(a, "__silk_divti3", false);
+  try out.push(f2);
+  f3 := try buildSdivmod(a, "__silk_modti3", true);
+  try out.push(f3);
+  return .Ok(true);
+}
+
+test "aarch64_helpers: appendAll emits exact ARM64 128-bit div/mod routines and relocations" {
+  const a := testAlloc();
+  frag := Fragment.new(a);
+  _ := expectOk(appendAll(a, &mut frag.functions));
+  expectEqual(frag.functions.len(), (usize)4);
+
+  const fns := frag.functions.asSlice();
+  expectStrEqual(fns[0].symbol.asStr(), "__silk_udivti3");
+  expectStrEqual(fns[1].symbol.asStr(), "__silk_umodti3");
+  expectStrEqual(fns[2].symbol.asStr(), "__silk_divti3");
+  expectStrEqual(fns[3].symbol.asStr(), "__silk_modti3");
+
+  // Exact 26-instruction ARM64 reference encoding for __silk_udivti3 (including all patched branches).
+  udivExpected: [26]u32 = {
+    0xA9BF7BFDU,
+    0x910003FDU,
+    0xAA030049U,
+    0xB5000049U,
+    0xD4200020U,
+    0xAA030029U,
+    0xB5000089U,
+    0x9AC20800U,
+    0xA8C17BFDU,
+    0xD65F03C0U,
+    0xD280000AU,
+    0xD280000BU,
+    0xD280100EU,
+    0xAB000000U,
+    0xBA010021U,
+    0xBA0A014AU,
+    0x9A0B016BU,
+    0xEB02014CU,
+    0xFA03016DU,
+    0x9A8A218AU,
+    0x9A8B21ABU,
+    0x9A803400U,
+    0xF10005CEU,
+    0x54FFFEC1U,
+    0xA8C17BFDU,
+    0xD65F03C0U,
+  };
+  expectEqual(fns[0].code.len(), (usize)26 * 4);
+  expectEqual(fns[0].relocations.len(), (usize)0);
+  expectEqual(fns[0].unwind.frameBytes, (u64)16);
+  i: usize = 0;
+  while (i < 26) {
+    expectEqual(readU32Le(fns[0].code.asBytes(), i * 4), udivExpected[i]);
+    i = i + 1;
+  }
+
+  // __silk_umodti3 adds 1 msub in fast path + 2 movRr64 at slow exit = 29 instructions.
+  expectEqual(fns[1].code.len(), (usize)29 * 4);
+  expectEqual(fns[1].relocations.len(), (usize)0);
+  expectEqual(fns[1].unwind.frameBytes, (u64)16);
+
+  // Exact 17-instruction ARM64 reference encoding for __silk_divti3 (including tbz patches and bl placeholder).
+  divExpected: [17]u32 = {
+    0xA9BE7BFDU,
+    0x910003FDU,
+    0xCA030029U,
+    0xF9000BE9U,
+    0xB6F80061U,
+    0xEB0003E0U,
+    0xDA0103E1U,
+    0xB6F80063U,
+    0xEB0203E2U,
+    0xDA0303E3U,
+    0x94000000U,
+    0xF9400BE9U,
+    0xB6F80069U,
+    0xEB0003E0U,
+    0xDA0103E1U,
+    0xA8C27BFDU,
+    0xD65F03C0U,
+  };
+  expectEqual(fns[2].code.len(), (usize)17 * 4);
+  expectEqual(fns[2].relocations.len(), (usize)1);
+  expectEqual(fns[2].relocations.asSlice()[0].offset, (usize)40);
+  expectEqual(fns[2].relocations.asSlice()[0].kind, RelocationKind.Branch26);
+  expectStrEqual(fns[2].symbols.asSlice()[0].asStr(), "__silk_udivti3");
+  expectEqual(fns[2].unwind.frameBytes, (u64)32);
+  expectTrue(fns[2].unwind.hasFramePointer);
+  i = 0;
+  while (i < 17) {
+    expectEqual(readU32Le(fns[2].code.asBytes(), i * 4), divExpected[i]);
+    i = i + 1;
+  }
+
+  // __silk_modti3 has identical length and calls __silk_umodti3.
+  expectEqual(fns[3].code.len(), (usize)17 * 4);
+  expectEqual(fns[3].relocations.len(), (usize)1);
+  expectEqual(fns[3].relocations.asSlice()[0].offset, (usize)40);
+  expectStrEqual(fns[3].symbols.asSlice()[0].asStr(), "__silk_umodti3");
+  expectEqual(fns[3].unwind.frameBytes, (u64)32);
+
+  // Full fragment encode/decode roundtrip preserves all 4 helpers cleanly.
+  wire := expectOk(frag.encode());
+  dec := expectOk(decode(a, wire.asBytes()));
+  expectEqual(dec.functions.len(), (usize)4);
+  expectStrEqual(dec.functions.asSlice()[3].symbols.asSlice()[0].asStr(), "__silk_umodti3");
+}

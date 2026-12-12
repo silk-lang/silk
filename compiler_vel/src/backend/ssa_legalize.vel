@@ -1,0 +1,1014 @@
+//! Target legalization pass for one finished SSA function.
+//!
+//! # When to use
+//! Run [`legalize`] after target-neutral optimization passes and before direct backend emission
+//! when a function may contain non-power-of-two wide integers (`65..127` bits, e.g. C23
+//! `_BitInt(65..127)`) or 128-bit operations a backend lowers via compiler-rt runtime helpers
+//! (`__udivti3`, `__divti3`, `__umodti3`, `__modti3`, and 128-bit float conversions on wasm).
+//!
+//! # Details
+//! Legalization runs in two stages:
+//! 1. **Narrow-wide integer widening (`65..127` bits -> `i128`)**: Every scalar integer of width
+//!    `N` in `65..=127` is widened to `i128` maintaining the invariant that the upper `128 - N`
+//!    bits are zero. Arithmetic/shift results are masked to `N` bits; signed operations (`SDiv`,
+//!    `SRem`, `AShr`, `SExt`, signed `Compare`, `SIToFP`) sign-extend their inputs from `N` to
+//!    `128` bits first via `ashr(shl(x, 128 - N), 128 - N)`. Memory loads and stores of `N`-bit
+//!    integers decompose into exact-size 64-bit + tail accesses so adjacent bytes are never
+//!    over-read or overwritten.
+//! 2. **128-bit runtime helper lowering**: 128-bit `UDiv`, `SDiv`, `URem`, and `SRem` lower in
+//!    place to C-ABI `Operation.Call` instructions targeting `__udivti3`, `__divti3`, `__umodti3`,
+//!    and `__modti3`. When `lowerWideFloatCasts` is set, 128-bit integer/float conversions lower
+//!    to standard `__fix*ti` / `__float*ti*` calls.
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  CallingConvention,
+  Cast,
+  Definition,
+  Kind,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.ssa_verification as ssa_verification
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+const NO_INDEX: usize = ~(usize)0;
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  out := try Vec<T>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+/// Controls which legalizations [`legalize`] performs.
+pub struct LegalizeOptions {
+  /// Widen scalar integer widths `65..=127` to `i128` with exact masking and sign-extension.
+  pub widenNarrowWide: bool,
+  /// Lower 128-bit `UDiv`, `SDiv`, `URem`, and `SRem` to `__udivti3`/`__divti3`/`__umodti3`/`__modti3`.
+  pub lowerWideDivRem: bool,
+  /// Lower 128-bit integer<->float casts to standard compiler-rt calls (`__fix*ti`, `__float*ti*`).
+  pub lowerWideFloatCasts: bool,
+};
+
+impl LegalizeOptions {
+  /// Default legalization options for a target (`isWasm` enables 128-bit float-cast helper calls).
+  pub fn forTarget(isWasm: bool) -> LegalizeOptions {
+    return (LegalizeOptions){
+      .widenNarrowWide = true,
+      .lowerWideDivRem = true,
+      .lowerWideFloatCasts = isWasm,
+    };
+  }
+
+  /// Enables every legalization transformation.
+  pub fn all() -> LegalizeOptions {
+    return (LegalizeOptions){
+      .widenNarrowWide = true,
+      .lowerWideDivRem = true,
+      .lowerWideFloatCasts = true,
+    };
+  }
+}
+
+fn isNarrowWide(kind: Kind) -> bool {
+  return kind.isInteger() && !kind.isVector() && kind.bits > 64 && kind.bits < 128;
+}
+
+fn isSignedPredicate(predicate: Predicate) -> bool {
+  return predicate == Predicate.Slt
+    || predicate == Predicate.Sle
+    || predicate == Predicate.Sgt
+    || predicate == Predicate.Sge;
+}
+
+// High 64-bit mask for a width `bits` in `65..=127`.
+fn highMaskOf(bits: usize) -> u64 {
+  const hiBits := bits - 64;
+  if (hiBits >= 64) {
+    return ~(u64)0;
+  }
+  return (1ULL << (u32)hiBits) - 1ULL;
+}
+
+// Inserts `ashr(shl(val, 128 - bits), 128 - bits)` before `position` in `block` to sign-extend
+// an `i128` holding a `bits`-wide value (`65..=127`).
+fn insertSignExtend(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  bits: usize,
+  place: u64,
+) -> Result<u64, AllocError> {
+  const i128Kind := Kind.integer(128);
+  const shiftAmt := try function.wideConstant((u64)(128 - bits), 0);
+  shlOps: [2]u64 = { val, shiftAmt };
+  const shl := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.Shl },
+    i128Kind,
+    shlOps[..],
+    place
+  );
+  *position = *position + 1;
+  ashrOps: [2]u64 = { shl, shiftAmt };
+  const ashr := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.AShr },
+    i128Kind,
+    ashrOps[..],
+    place
+  );
+  *position = *position + 1;
+  return .Ok(ashr);
+}
+
+// Inserts `and(val, (1 << bits) - 1)` at `position` in `block`.
+fn insertMask(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  bits: usize,
+  place: u64,
+) -> Result<u64, AllocError> {
+  const i128Kind := Kind.integer(128);
+  const maskVal := try function.wideConstant(~(u64)0, highMaskOf(bits));
+  andOps: [2]u64 = { val, maskVal };
+  const maskedVal := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.And },
+    i128Kind,
+    andOps[..],
+    place
+  );
+  *position = *position + 1;
+  return .Ok(maskedVal);
+}
+
+// Emits exact-byte-width load for a `bits`-wide integer (`65..=127`, `storeSize` in `9..=16`)
+// at `address + offset`, returning the zero-masked `i128` value.
+fn insertNarrowWideLoad(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  address: u64,
+  offset: u64,
+  alignment: usize,
+  isVolatile: bool,
+  bits: usize,
+  place: u64,
+) -> Result<u64, AllocError> {
+  const i128Kind := Kind.integer(128);
+  const i64Kind := Kind.integer(64);
+  const loAlign := (alignment < 8) ? alignment : 8;
+  addrOps: [1]u64 = { address };
+  const lo64 := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Load { .offset = offset, .alignment = loAlign, .isVolatile = isVolatile },
+    i64Kind,
+    addrOps[..],
+    place
+  );
+  *position = *position + 1;
+  lo64Ops: [1]u64 = { lo64 };
+  const lo128 := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Cast { .operation = Cast.ZExt },
+    i128Kind,
+    lo64Ops[..],
+    place
+  );
+  *position = *position + 1;
+
+  const totalBytes := (bits + 7) / 8;
+  const remBytes := totalBytes - 8;
+  hiAcc := none();
+  curByte: usize = 0;
+  while (curByte < remBytes) {
+    const left := remBytes - curByte;
+    const chunkBytes: usize = (left >= 8) ? 8 : ((left >= 4) ? 4 : ((left >= 2) ? 2 : 1));
+    const chunkKind := Kind.integer(chunkBytes * 8);
+    const chunkOff := offset + 8 + (u64)curByte;
+    chunkAddrOps: [1]u64 = { address };
+    const chunkVal := try function.insertInstruction(
+      block,
+      *position,
+      Operation.Load { .offset = chunkOff, .alignment = 1, .isVolatile = isVolatile },
+      chunkKind,
+      chunkAddrOps[..],
+      place
+    );
+    *position = *position + 1;
+    part := chunkVal;
+    if (chunkBytes != 8) {
+      zOps: [1]u64 = { chunkVal };
+      part = try function.insertInstruction(
+        block,
+        *position,
+        Operation.Cast { .operation = Cast.ZExt },
+        i64Kind,
+        zOps[..],
+        place
+      );
+      *position = *position + 1;
+    }
+    if (curByte > 0) {
+      const sh := try function.integer(64, (u64)(curByte * 8));
+      shOps: [2]u64 = { part, sh };
+      part = try function.insertInstruction(
+        block,
+        *position,
+        Operation.Binary { .operation = Binary.Shl },
+        i64Kind,
+        shOps[..],
+        place
+      );
+      *position = *position + 1;
+    }
+    if (hiAcc == none()) {
+      hiAcc = part;
+    } else {
+      orOps: [2]u64 = { hiAcc, part };
+      hiAcc = try function.insertInstruction(
+        block,
+        *position,
+        Operation.Binary { .operation = Binary.Or },
+        i64Kind,
+        orOps[..],
+        place
+      );
+      *position = *position + 1;
+    }
+    curByte = curByte + chunkBytes;
+  }
+  hiAccOps: [1]u64 = { hiAcc };
+  const hi128 := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Cast { .operation = Cast.ZExt },
+    i128Kind,
+    hiAccOps[..],
+    place
+  );
+  *position = *position + 1;
+  const sh64 := try function.wideConstant(64, 0);
+  hiShOps: [2]u64 = { hi128, sh64 };
+  const hiShifted := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.Shl },
+    i128Kind,
+    hiShOps[..],
+    place
+  );
+  *position = *position + 1;
+  combOps: [2]u64 = { lo128, hiShifted };
+  const combined := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.Or },
+    i128Kind,
+    combOps[..],
+    place
+  );
+  *position = *position + 1;
+  return insertMask(function, block, position, combined, bits, place);
+}
+
+// Emits exact-byte-width store for a `bits`-wide integer (`65..=127`) held in `i128` value `val`
+// at `address + offset`.
+fn insertNarrowWideStore(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  address: u64,
+  offset: u64,
+  alignment: usize,
+  isVolatile: bool,
+  bits: usize,
+  place: u64,
+) -> Result<bool, AllocError> {
+  const i128Kind := Kind.integer(128);
+  const i64Kind := Kind.integer(64);
+  const loAlign := (alignment < 8) ? alignment : 8;
+  valOps: [1]u64 = { val };
+  const lo64 := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Cast { .operation = Cast.Trunc },
+    i64Kind,
+    valOps[..],
+    place
+  );
+  *position = *position + 1;
+  loStoreOps: [2]u64 = { lo64, address };
+  _ := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Store { .offset = offset, .alignment = loAlign, .isVolatile = isVolatile },
+    Kind.unit(),
+    loStoreOps[..],
+    place
+  );
+  *position = *position + 1;
+
+  const sh64 := try function.wideConstant(64, 0);
+  hiShrOps: [2]u64 = { val, sh64 };
+  const hiShifted := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Binary { .operation = Binary.LShr },
+    i128Kind,
+    hiShrOps[..],
+    place
+  );
+  *position = *position + 1;
+  hiTruncOps: [1]u64 = { hiShifted };
+  const hi64 := try function.insertInstruction(
+    block,
+    *position,
+    Operation.Cast { .operation = Cast.Trunc },
+    i64Kind,
+    hiTruncOps[..],
+    place
+  );
+  *position = *position + 1;
+
+  const totalBytes := (bits + 7) / 8;
+  const remBytes := totalBytes - 8;
+  curByte: usize = 0;
+  while (curByte < remBytes) {
+    const left := remBytes - curByte;
+    const chunkBytes: usize = (left >= 8) ? 8 : ((left >= 4) ? 4 : ((left >= 2) ? 2 : 1));
+    const chunkKind := Kind.integer(chunkBytes * 8);
+    part := hi64;
+    if (curByte > 0) {
+      const sh := try function.integer(64, (u64)(curByte * 8));
+      shrOps: [2]u64 = { part, sh };
+      part = try function.insertInstruction(
+        block,
+        *position,
+        Operation.Binary { .operation = Binary.LShr },
+        i64Kind,
+        shrOps[..],
+        place
+      );
+      *position = *position + 1;
+    }
+    if (chunkBytes < 8) {
+      tOps: [1]u64 = { part };
+      part = try function.insertInstruction(
+        block,
+        *position,
+        Operation.Cast { .operation = Cast.Trunc },
+        chunkKind,
+        tOps[..],
+        place
+      );
+      *position = *position + 1;
+    }
+    const chunkOff := offset + 8 + (u64)curByte;
+    stOps: [2]u64 = { part, address };
+    _ := try function.insertInstruction(
+      block,
+      *position,
+      Operation.Store { .offset = chunkOff, .alignment = 1, .isVolatile = isVolatile },
+      Kind.unit(),
+      stOps[..],
+      place
+    );
+    *position = *position + 1;
+    curByte = curByte + chunkBytes;
+  }
+  return .Ok(true);
+}
+
+// Stage 1: widen scalar integer widths `65..=127` to `i128` with exact masking & sign-extension.
+fn widenNarrowWideIntegers(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const origValueCount := function.valueCount();
+  origBits := try Vec<usize>.withCapacity(a, origValueCount);
+  any := false;
+  v: usize = 0;
+  while (v < origValueCount) {
+    const k := function.kindOf((u64)v);
+    if (isNarrowWide(k)) {
+      try origBits.push(k.bits);
+      any = true;
+    } else {
+      try origBits.push(0);
+    }
+    v = v + 1;
+  }
+  if (isNarrowWide(function.result)) {
+    any = true;
+  }
+  if (!any) {
+    return .Ok(false);
+  }
+
+  const i128Kind := Kind.integer(128);
+  const origInstCount := function.instructionCount();
+  instOp0Bits := try Vec<usize>.withCapacity(a, origInstCount);
+  ii0: usize = 0;
+  while (ii0 < origInstCount) {
+    const ops0 := function.operandsOf(ii0);
+    const ob: usize = (ops0.len > 0 && (usize)ops0[0] < origValueCount) ? origBits.asSlice()[(usize)ops0[0]] : 0;
+    try instOp0Bits.push(ob);
+    ii0 = ii0 + 1;
+  }
+
+  substitution := try fillVec<u64>(a, origValueCount, none());
+
+  // Widen function signature return kinds if narrow-wide.
+  if (isNarrowWide(function.result)) {
+    function.result = i128Kind;
+  }
+  if (isNarrowWide(function.secondResultKind)) {
+    function.secondResultKind = i128Kind;
+  }
+  if (isNarrowWide(function.thirdResultKind)) {
+    function.thirdResultKind = i128Kind;
+  }
+  if (isNarrowWide(function.fourthResultKind)) {
+    function.fourthResultKind = i128Kind;
+  }
+
+  // Widen constants (creating fresh `i128` constants) and arguments/parameters/results in place.
+  v = 0;
+  while (v < origValueCount) {
+    const bits := origBits.asSlice()[v];
+    if (bits != 0) {
+      const val := (u64)v;
+      const def := function.value(val);
+      if (def.definition == Definition.Const) {
+        const c := function.constantOf(val);
+        const wideC := try function.wideConstant(c.low, c.high & highMaskOf(bits));
+        substitution.asMutSlice()[v] = wideC;
+      } else {
+        function.setValueKind(val, i128Kind);
+      }
+    }
+    v = v + 1;
+  }
+  while (substitution.len() < function.valueCount()) {
+    try substitution.push(none());
+  }
+  function.substitute(&mut substitution);
+
+  // Mask widened function arguments at entry so the zero-extended invariant holds at C boundaries.
+  if (function.blockCount() > 0) {
+    entryPos: usize = 0;
+    argIdx: usize = 0;
+    const argCount := function.arguments.len();
+    while (argIdx < argCount) {
+      const argVal := function.arguments.asSlice()[argIdx];
+      const u := (usize)argVal;
+      if (u < origValueCount && origBits.asSlice()[u] != 0) {
+        const bits := origBits.asSlice()[u];
+        const maskedArg := try insertMask(function, 0, &mut entryPos, argVal, bits, 0);
+        // Substitute uses of `argVal` AFTER the mask instruction we just inserted.
+        const maskInst := function.producerOf(maskedArg);
+        const blocks := function.blockCount();
+        bi: usize = 0;
+        while (bi < blocks) {
+          const instLen := function.block(bi).instructions.len();
+          ii: usize = 0;
+          while (ii < instLen) {
+            const id := function.block(bi).instructions.asSlice()[ii];
+            if (id != maskInst) {
+              const opLen := function.operandsOf(id).len;
+              oi: usize = 0;
+              while (oi < opLen) {
+                if (function.operandsOf(id)[oi] == argVal) {
+                  function.setOperand(id, oi, maskedArg);
+                }
+                oi = oi + 1;
+              }
+            }
+            ii = ii + 1;
+          }
+          if (function.block(bi).value == argVal) {
+            function.setExitValue(bi, maskedArg);
+          }
+          if (function.block(bi).secondValue == argVal) {
+            function.setExitSecondValue(bi, maskedArg);
+          }
+          if (function.block(bi).thirdValue == argVal) {
+            function.setExitThirdValue(bi, maskedArg);
+          }
+          if (function.block(bi).fourthValue == argVal) {
+            function.setExitFourthValue(bi, maskedArg);
+          }
+          const eCount := function.block(bi).edges.len();
+          ei: usize = 0;
+          while (ei < eCount) {
+            const aCount := function.block(bi).edges.asSlice()[ei].arguments.len();
+            ai: usize = 0;
+            while (ai < aCount) {
+              if (function.block(bi).edges.asSlice()[ei].arguments.asSlice()[ai] == argVal) {
+                function.setArgument(bi, ei, ai, maskedArg);
+              }
+              ai = ai + 1;
+            }
+            ei = ei + 1;
+          }
+          bi = bi + 1;
+        }
+      }
+      argIdx = argIdx + 1;
+    }
+  }
+
+  // Rewrite instructions whose result or operands originally had width `65..=127`.
+  postSub := try fillVec<u64>(a, function.valueCount(), none());
+  anyPostSub := false;
+
+  const blockCount := function.blockCount();
+  b: usize = 0;
+  while (b < blockCount) {
+    pos: usize = 0;
+    while (pos < function.block(b).instructions.len()) {
+      const id := function.block(b).instructions.asSlice()[pos];
+      const inst := function.instruction(id);
+      if (inst.removed) {
+        pos = pos + 1;
+        continue;
+      }
+
+      const resBits: usize = (inst.result != none() && (usize)inst.result < origValueCount) ? origBits.asSlice()[(usize)inst.result] : 0;
+      const ops := function.operandsOf(id);
+      const op0 := (ops.len > 0) ? ops[0] : none();
+      const op1 := (ops.len > 1) ? ops[1] : none();
+      const op0Bits: usize = (id < origInstCount) ? instOp0Bits.asSlice()[id] : 0;
+
+      if (resBits == 0 && op0Bits == 0) {
+        pos = pos + 1;
+        continue;
+      }
+
+      if (resBits != 0) {
+        function.setInstructionKind(id, i128Kind);
+      }
+
+      handled := false;
+      match inst.operation {
+        Operation.Load { offset, alignment, isVolatile } => {
+          if (resBits != 0) {
+            const addr := op0;
+            insPos := pos;
+            const loaded := try insertNarrowWideLoad(function, b, &mut insPos, addr, offset, alignment, isVolatile, resBits, inst.place);
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = loaded;
+            anyPostSub = true;
+            function.remove(id);
+            pos = insPos + 1;
+            handled = true;
+          }
+        },
+        Operation.Store { offset, alignment, isVolatile } => {
+          if (op0Bits != 0) {
+            const val := op0;
+            const addr := op1;
+            insPos := pos;
+            _ := try insertNarrowWideStore(function, b, &mut insPos, val, addr, offset, alignment, isVolatile, op0Bits, inst.place);
+            function.remove(id);
+            pos = insPos + 1;
+            handled = true;
+          }
+        },
+        Operation.Binary { operation } => {
+          if (resBits != 0) {
+            const left := op0;
+            const right := op1;
+            insPos := pos;
+            if (operation == Binary.AShr) {
+              const sLeft := try insertSignExtend(function, b, &mut insPos, left, resBits, inst.place);
+              function.setOperand(id, 0, sLeft);
+            } else if (operation == Binary.SDiv || operation == Binary.SRem) {
+              const sLeft := try insertSignExtend(function, b, &mut insPos, left, resBits, inst.place);
+              const sRight := try insertSignExtend(function, b, &mut insPos, right, resBits, inst.place);
+              function.setOperand(id, 0, sLeft);
+              function.setOperand(id, 1, sRight);
+            }
+            // Advance past `id` and mask the result back to `resBits` if upper bits could be non-zero.
+            afterPos := insPos + 1;
+            if (operation != Binary.LShr
+              && operation != Binary.UDiv
+              && operation != Binary.URem
+              && operation != Binary.And
+              && operation != Binary.Or
+              && operation != Binary.Xor) {
+              const maskedRes := try insertMask(function, b, &mut afterPos, inst.result, resBits, inst.place);
+              while (postSub.len() < function.valueCount()) {
+                try postSub.push(none());
+              }
+              postSub.asMutSlice()[(usize)inst.result] = maskedRes;
+              anyPostSub = true;
+            }
+            pos = afterPos;
+            handled = true;
+          }
+        },
+        Operation.Compare { predicate } => {
+          if (op0Bits != 0 && isSignedPredicate(predicate)) {
+            const left := op0;
+            const right := op1;
+            insPos := pos;
+            const sLeft := try insertSignExtend(function, b, &mut insPos, left, op0Bits, inst.place);
+            const sRight := try insertSignExtend(function, b, &mut insPos, right, op0Bits, inst.place);
+            function.setOperand(id, 0, sLeft);
+            function.setOperand(id, 1, sRight);
+            pos = insPos + 1;
+            handled = true;
+          }
+        },
+        Operation.Cast { operation } => {
+          const srcVal := op0;
+          insPos := pos;
+          if (operation == Cast.ZExt && op0Bits != 0) {
+            // `srcVal` is already zero-extended in `i128` (whether widening to another narrow-wide or 128).
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = srcVal;
+            anyPostSub = true;
+            function.remove(id);
+            pos = pos + 1;
+            handled = true;
+          } else if (operation == Cast.SExt && op0Bits != 0) {
+            extended := try insertSignExtend(function, b, &mut insPos, srcVal, op0Bits, inst.place);
+            if (resBits != 0) {
+              extended = try insertMask(function, b, &mut insPos, extended, resBits, inst.place);
+            }
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = extended;
+            anyPostSub = true;
+            function.remove(id);
+            pos = insPos + 1;
+            handled = true;
+          } else if (operation == Cast.SExt && resBits != 0) {
+            // Sign-extending from `<= 64` bits to `resBits` (`65..127`): SExt to i128 then mask.
+            afterPos := pos + 1;
+            const maskedRes := try insertMask(function, b, &mut afterPos, inst.result, resBits, inst.place);
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = maskedRes;
+            anyPostSub = true;
+            pos = afterPos;
+            handled = true;
+          } else if (operation == Cast.Trunc && resBits != 0) {
+            // Truncating from `> resBits` (`i128`) to `resBits`: mask to `resBits`.
+            const maskedRes := try insertMask(function, b, &mut insPos, srcVal, resBits, inst.place);
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = maskedRes;
+            anyPostSub = true;
+            function.remove(id);
+            pos = insPos + 1;
+            handled = true;
+          } else if (operation == Cast.SIToFP && op0Bits != 0) {
+            const sVal := try insertSignExtend(function, b, &mut insPos, srcVal, op0Bits, inst.place);
+            function.setOperand(id, 0, sVal);
+            pos = insPos + 1;
+            handled = true;
+          } else if ((operation == Cast.FPToSI || operation == Cast.FPToUI) && resBits != 0) {
+            afterPos := pos + 1;
+            const maskedRes := try insertMask(function, b, &mut afterPos, inst.result, resBits, inst.place);
+            while (postSub.len() < function.valueCount()) {
+              try postSub.push(none());
+            }
+            postSub.asMutSlice()[(usize)inst.result] = maskedRes;
+            anyPostSub = true;
+            pos = afterPos;
+            handled = true;
+          }
+        },
+        _ => {},
+      };
+      if (!handled) {
+        pos = pos + 1;
+      }
+    }
+    b = b + 1;
+  }
+
+  if (anyPostSub) {
+    // Substitute each old result `r` with its post-masked value `m`, EXCEPT inside `m`'s own
+    // producer instruction (which consumes `r` to produce `m`).
+    const subSlice := postSub.asSlice();
+    bi: usize = 0;
+    while (bi < blockCount) {
+      const instLen := function.block(bi).instructions.len();
+      ii: usize = 0;
+      while (ii < instLen) {
+        const instId := function.block(bi).instructions.asSlice()[ii];
+        if (!function.instruction(instId).removed) {
+          const opLen := function.operandsOf(instId).len;
+          oi: usize = 0;
+          while (oi < opLen) {
+            const orig := function.operandsOf(instId)[oi];
+            if (orig != none() && (usize)orig < subSlice.len) {
+              const repl := subSlice[(usize)orig];
+              if (repl != none() && function.producerOf(repl) != instId) {
+                function.setOperand(instId, oi, repl);
+              }
+            }
+            oi = oi + 1;
+          }
+        }
+        ii = ii + 1;
+      }
+      const ex0 := function.block(bi).value;
+      if (ex0 != none() && (usize)ex0 < subSlice.len && subSlice[(usize)ex0] != none()) {
+        function.setExitValue(bi, subSlice[(usize)ex0]);
+      }
+      const ex1 := function.block(bi).secondValue;
+      if (ex1 != none() && (usize)ex1 < subSlice.len && subSlice[(usize)ex1] != none()) {
+        function.setExitSecondValue(bi, subSlice[(usize)ex1]);
+      }
+      const ex2 := function.block(bi).thirdValue;
+      if (ex2 != none() && (usize)ex2 < subSlice.len && subSlice[(usize)ex2] != none()) {
+        function.setExitThirdValue(bi, subSlice[(usize)ex2]);
+      }
+      const ex3 := function.block(bi).fourthValue;
+      if (ex3 != none() && (usize)ex3 < subSlice.len && subSlice[(usize)ex3] != none()) {
+        function.setExitFourthValue(bi, subSlice[(usize)ex3]);
+      }
+      const eCount := function.block(bi).edges.len();
+      ei: usize = 0;
+      while (ei < eCount) {
+        const aCount := function.block(bi).edges.asSlice()[ei].arguments.len();
+        ai: usize = 0;
+        while (ai < aCount) {
+          const aVal := function.block(bi).edges.asSlice()[ei].arguments.asSlice()[ai];
+          if (aVal != none() && (usize)aVal < subSlice.len && subSlice[(usize)aVal] != none()) {
+            function.setArgument(bi, ei, ai, subSlice[(usize)aVal]);
+          }
+          ai = ai + 1;
+        }
+        ei = ei + 1;
+      }
+      bi = bi + 1;
+    }
+  }
+
+  function.sweep();
+  return .Ok(true);
+}
+
+// Stage 2: lower 128-bit division/remainder (and optional 128-bit float casts) to C-ABI helper calls.
+fn lowerWideHelpers(function: &mut SsaFunction, lowerDivRem: bool, lowerFloatCasts: bool) -> Result<bool, AllocError> {
+  changed := false;
+  binAbi := NO_INDEX;
+  unaryAbi := NO_INDEX;
+  const blockCount := function.blockCount();
+  b: usize = 0;
+  while (b < blockCount) {
+    const count := function.block(b).instructions.len();
+    at: usize = 0;
+    while (at < count) {
+      const id := function.block(b).instructions.asSlice()[at];
+      const inst := function.instruction(id);
+      if (inst.removed) {
+        at = at + 1;
+        continue;
+      }
+      match inst.operation {
+        Operation.Binary { operation } => {
+          if (lowerDivRem && inst.kind.isInteger() && !inst.kind.isVector() && inst.kind.bits == 128) {
+            helper: &[u8] = "";
+            if (operation == Binary.UDiv) {
+              helper = "__udivti3";
+            } else if (operation == Binary.SDiv) {
+              helper = "__divti3";
+            } else if (operation == Binary.URem) {
+              helper = "__umodti3";
+            } else if (operation == Binary.SRem) {
+              helper = "__modti3";
+            }
+            if (helper.len != 0) {
+              if (binAbi == NO_INDEX) {
+                params: [2]ParameterAbi = { ParameterAbi.plain(), ParameterAbi.plain() };
+                binAbi = try function.addCallAbiWithClass(CallingConvention.C, AbiExtension.None, AbiValueClass.Default, params[..]);
+              }
+              const sym := try function.symbolIndex(helper);
+              function.setOperation(id, Operation.Call { .symbol = sym, .fixed = NO_INDEX, .abi = binAbi, .returnsTwice = false });
+              changed = true;
+            }
+          }
+        },
+        Operation.Cast { operation } => {
+          if (lowerFloatCasts) {
+            const ops := function.operandsOf(id);
+            const opLen := ops.len;
+            if (opLen == 1) {
+              const srcKind := function.kindOf(ops[0]);
+              const dstKind := inst.kind;
+              helper: &[u8] = "";
+              if (!srcKind.isVector() && !dstKind.isVector()) {
+                if (operation == Cast.FPToSI && dstKind.isInteger() && dstKind.bits == 128) {
+                  if (srcKind.bits == 32) {
+                    helper = "__fixsfti";
+                  } else if (srcKind.bits == 64) {
+                    helper = "__fixdfti";
+                  }
+                } else if (operation == Cast.FPToUI && dstKind.isInteger() && dstKind.bits == 128) {
+                  if (srcKind.bits == 32) {
+                    helper = "__fixunssfti";
+                  } else if (srcKind.bits == 64) {
+                    helper = "__fixunsdfti";
+                  }
+                } else if (operation == Cast.SIToFP && srcKind.isInteger() && srcKind.bits == 128) {
+                  if (dstKind.bits == 32) {
+                    helper = "__floattisf";
+                  } else if (dstKind.bits == 64) {
+                    helper = "__floattidf";
+                  }
+                } else if (operation == Cast.UIToFP && srcKind.isInteger() && srcKind.bits == 128) {
+                  if (dstKind.bits == 32) {
+                    helper = "__floatuntisf";
+                  } else if (dstKind.bits == 64) {
+                    helper = "__floatuntidf";
+                  }
+                }
+              }
+              if (helper.len != 0) {
+                if (unaryAbi == NO_INDEX) {
+                  params: [1]ParameterAbi = { ParameterAbi.plain() };
+                  unaryAbi = try function.addCallAbiWithClass(CallingConvention.C, AbiExtension.None, AbiValueClass.Default, params[..]);
+                }
+                const sym := try function.symbolIndex(helper);
+                function.setOperation(id, Operation.Call { .symbol = sym, .fixed = NO_INDEX, .abi = unaryAbi, .returnsTwice = false });
+                changed = true;
+              }
+            }
+          }
+        },
+        _ => {},
+      };
+      at = at + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(changed);
+}
+
+/// Legalizes `function` according to `options`: widens non-native `65..=127`-bit scalar integers
+/// to `i128` and lowers unsupported 128-bit operations to C-ABI compiler-rt helper calls. Answers
+/// whether it changed anything.
+pub fn legalize(function: &mut SsaFunction, options: LegalizeOptions) -> Result<bool, AllocError> {
+  changed := false;
+  if (options.widenNarrowWide) {
+    if (try widenNarrowWideIntegers(function)) {
+      changed = true;
+    }
+  }
+  if (options.lowerWideDivRem || options.lowerWideFloatCasts) {
+    if (try lowerWideHelpers(function, options.lowerWideDivRem, options.lowerWideFloatCasts)) {
+      changed = true;
+    }
+  }
+  return .Ok(changed);
+}
+
+fn isNoneViolation(opt: Option<ssa_verification.Violation>) -> bool {
+  return match opt {
+    .Some(_) => false,
+    .None => true,
+  };
+}
+
+fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+test "backend.ssa_legalize widens narrow-wide i100 ops, memory accesses, and lowers SDiv to __divti3" {
+  const a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "bitint100", 64));
+  const k100 := Kind.integer(100);
+  f.setResult(k100);
+  x := expectOk(f.argument(k100));
+  y := expectOk(f.argument(k100));
+  b0 := expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  slot := expectOk(f.slotOf(16, 8));
+  _ := expectOk(f.store(x, slot, 0, 8));
+  loaded := expectOk(f.load(k100, slot, 0, 8));
+  sum := expectOk(f.binary(Binary.Add, loaded, y));
+  quot := expectOk(f.binary(Binary.SDiv, sum, y));
+  cmp := expectOk(f.compare(Predicate.Slt, quot, x));
+  chosen := expectOk(f.select(cmp, quot, sum));
+  _ := expectOk(f.ret(chosen));
+  _ := expectOk(f.finish());
+
+  changed := expectOk(legalize(&mut f, LegalizeOptions.forTarget(false)));
+  expectTrue(changed);
+  expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))));
+  expectEqual(f.result.bits, (usize)128);
+  // Confirm `__divti3` call was emitted.
+  sawDiv := false;
+  const listed := f.block(0).instructions.asSlice();
+  i: usize = 0;
+  while (i < listed.len) {
+    match f.instruction(listed[i]).operation {
+      Operation.Call { symbol, .. } => {
+        if (bytesEqual(f.symbolName(symbol), "__divti3")) {
+          sawDiv = true;
+        }
+      },
+      _ => {},
+    };
+    i = i + 1;
+  }
+  expectTrue(sawDiv);
+}
+
+test "backend.ssa_legalize lowers 128-bit div/rem and float casts under LegalizeOptions.all" {
+  const a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "wasm_i128_helpers", 32));
+  f.setResult(Kind.floating(64));
+  x := expectOk(f.argument(Kind.integer(128)));
+  y := expectOk(f.argument(Kind.integer(128)));
+  flt := expectOk(f.argument(Kind.floating(32)));
+  b0 := expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  q := expectOk(f.binary(Binary.UDiv, x, y));
+  r := expectOk(f.binary(Binary.URem, q, y));
+  fromF := expectOk(f.cast(Cast.FPToSI, flt, Kind.integer(128)));
+  sum := expectOk(f.binary(Binary.Add, r, fromF));
+  outF := expectOk(f.cast(Cast.UIToFP, sum, Kind.floating(64)));
+  _ := expectOk(f.ret(outF));
+  _ := expectOk(f.finish());
+
+  changed := expectOk(legalize(&mut f, LegalizeOptions.all()));
+  expectTrue(changed);
+  expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))));
+  callCount: usize = 0;
+  const listed := f.block(0).instructions.asSlice();
+  i: usize = 0;
+  while (i < listed.len) {
+    match f.instruction(listed[i]).operation {
+      Operation.Call { .. } => {
+        callCount = callCount + 1;
+      },
+      _ => {},
+    };
+    i = i + 1;
+  }
+  expectEqual(callCount, (usize)4);
+}
+
+test "backend.ssa_legalize returns false on plain i64 function" {
+  const a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "plain_i64", 64));
+  f.setResult(Kind.integer(64));
+  x := expectOk(f.argument(Kind.integer(64)));
+  y := expectOk(f.argument(Kind.integer(64)));
+  b0 := expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  q := expectOk(f.binary(Binary.UDiv, x, y));
+  _ := expectOk(f.ret(q));
+  _ := expectOk(f.finish());
+
+  changed := expectOk(legalize(&mut f, LegalizeOptions.all()));
+  expectFalse(changed);
+  expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))));
+}

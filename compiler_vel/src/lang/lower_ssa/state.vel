@@ -1,0 +1,2436 @@
+//! Shared SSA lowering state, C/Vel type & ABI helpers, symbol mangling, and Drop-plan machinery
+//! (`lang.lower_ssa.state`).
+//!
+//! Level 0 of the strictly acyclic `lang.lower_ssa` DAG: holds `LoweredBodySsa`, `SsaLowerer`
+//! (with `lowerExprHook` / `lowerLValueHook` function-pointer dispatch hooks to keep expression
+//! recursion cleanly acyclic across submodules), ABI/layout/type predicates, `ResultWire`,
+//! `AllocatorDispatch`, drop-glue mangling, and lexical/dynamic drop-flag helpers.
+import backend.cabi_classifier { Classification, Extension, Passing, Piece, RegisterClass }
+import backend.ssa_function {
+  AbiExtension,
+  AtomicOrdering,
+  Binary,
+  CallingConvention,
+  Kind,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  attributeAlwaysInline,
+  attributeCold,
+  attributeInlineHint,
+  attributeNoInline,
+  attributeNoUnwind,
+  expectFalse,
+  expectNone,
+  expectTrue,
+  none,
+}
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc as Loc
+import c.standard { LanguageMode }
+import lang.const_val { ConstVal }
+import lang.generics { appendSanitized, encodeCanonicalTypeArg }
+import lang.interfaces { ImplRecord, InterfaceMethodSpec, InterfaceRecord }
+import lang.layout as Layout
+import lang.layout { FieldLayout, RecordLayout }
+import lang.lower_data { CDataObject }
+import lang.parser { DeclSession }
+import lang.scope { DeclKind }
+import lang.slices as Slices
+import lang.stmt {
+  OverwriteDropEntry,
+  OverwriteDropKind,
+  TempDropEntry,
+  TypedBody,
+}
+import lang.type {
+  ArrayKind,
+  EnumVariantSpec,
+  FieldSpec,
+  QUAL_VOLATILE,
+  ScalarKind,
+  TagId,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.typed_tree {
+  BinaryOpKind,
+  BuiltinKind,
+  EffectCombData,
+  EffectThunkKind,
+  EffectThunkRecord,
+  ExprKind,
+  LambdaCapture,
+  LambdaRecord,
+  MatchBinding,
+  MatchExprData,
+  NO_ASM_LABEL,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_LINK_NAME,
+  StmtExprNode,
+  StmtExprNodeKind,
+  TypedDecl,
+  TypedExpr,
+  UnaryOpKind,
+}
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget, LongDoubleFormat }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// Result of lowering one Vel/C function body into `SsaFunction` plus any function-local static
+/// data objects (static locals, string literals, `__func__`, constant slice/string tables).
+pub owned struct LoweredBodySsa {
+  pub function: SsaFunction,
+  pub localObjects: Vec<CDataObject>,
+  /// The stack slot of each `TypedBody.localDecls` entry, for debug information: `usize.MAX`
+  /// for a local without a slot of its own (a static, an extern, a variable-length array).
+  pub localSlots: Vec<usize>,
+};
+
+/// Size and alignment pair (clamped to `>= 1`).
+pub struct SizeAlign {
+  pub size: u64,
+  pub align: u64,
+};
+
+/// Representation of an evaluated Vel/C lvalue (address + optional bit-field geometry).
+pub struct LValue {
+  pub addr: u64,
+  pub ty: TypeId,
+  pub isVolatile: bool,
+  pub isBitField: bool,
+  pub bitOffsetInUnit: u32,
+  pub bitWidth: u32,
+  pub storageUnitBytes: u32,
+  pub isSignedField: bool,
+};
+
+/// What a file-scope declaration says about calls and references to its name: a GNU
+/// `__asm("label")` link name, a Vel mangled `linkNameIdx`, or `__attribute__((returns_twice))`.
+pub struct LinkFact {
+  pub name: u32,
+  pub asmLabelIdx: u32,
+  pub linkNameIdx: u32,
+  pub returnsTwice: bool,
+};
+
+/// Physical layout of a prelude `Result<T, E>` or 3-way `__vel_exit_wire__` value (`S10`): tag type
+/// and values, the byte offset of the payload union, and the `Ok` / `Err` payload types.
+pub struct ResultWire {
+  pub tagTy: TypeId,
+  pub okTagValue: i64,
+  pub errTagValue: i64,
+  pub payloadOff: u64,
+  pub okTy: TypeId,
+  pub errTy: TypeId,
+  pub hasErr: bool,
+  pub isExitWire: bool,
+  pub valid: bool,
+};
+
+/// One live value registered on `SsaLowerer.dropEntries` for deterministic LIFO drop (`#6` §3.3).
+pub struct DropEntry {
+  pub addr: u64,
+  pub ty: TypeId,
+  /// Index into `body.localDecls`, or `NO_DECL` for `stmtExprLocal` / `MatchBinding` / temp / capture env.
+  pub localId: u32,
+  /// Dynamic drop flag slot address (`none()` for static unconditional drop).
+  /// When `partialMask == 0`: 1-byte `u8` (`0` = dead/moved, `1` = live).
+  /// When `partialMask != 0`: 8-byte `u64` field-liveness bitmask.
+  pub flagAddr: u64,
+  /// `0` = whole-object drop via `__vel_drop__<ty>`; non-zero = bitmask of struct fields that may drop.
+  pub partialMask: u64,
+  /// `stmtExprLocalId` (for `StmtExprNodeKind.LocalDecl` / `MatchBinding`), or `NO_DECL`.
+  pub stmtLocalId: u32,
+};
+
+/// Resolved `Allocator.alloc` / `Allocator.free` dispatch metadata for `Closure.alloc` /
+/// `Effect.alloc` / `Effect.allocIn`.
+pub owned struct AllocatorDispatch {
+  pub isDyn: bool,
+  pub valid: bool,
+  pub allocMethodIdx: u32,
+  pub freeMethodIdx: u32,
+  pub allocFnTy: TypeId,
+  pub freeFnTy: TypeId,
+  pub allocDirectSym: ByteBuf,
+  pub freeDirectSym: ByteBuf,
+  pub layoutTy: TypeId,
+  pub allocRetTy: TypeId,
+};
+
+/// Tracks one heap-allocated node during `Effect.alloc` construction for OOM rollback cleanup.
+pub struct HeapAllocCleanupItem {
+  pub slotByteOff: u64,
+  pub ty: TypeId,
+  pub size: u64,
+  pub align: u64,
+};
+
+/// Lowered `(envPtr, runPtr, envSize, envAlign)` pair returned by `lowerHeapEffectNode`.
+pub struct EffectPair {
+  pub envPtr: u64,
+  pub runPtr: u64,
+  pub envSize: u64,
+  pub envAlign: u64,
+};
+
+/// Per-function mutable SSA lowering context shared across all `lang.lower_ssa.*` submodules.
+pub owned struct SsaLowerer {
+  pub _alloc: AllocRef,
+  pub f: SsaFunction,
+  pub localAddrs: Vec<u64>,
+  /// Runtime byte-size SSA values for VLA locals (`none()` for non-VLA locals).
+  pub vlaByteSizes: Vec<u64>,
+  /// Pre-created SSA basic block index for each `BodyLabelRecord` (user + `case`/`default` labels).
+  pub labelBlocks: Vec<usize>,
+  /// Break target stack (for loops & switches).
+  pub breakTargets: Vec<usize>,
+  /// Continue target stack (for loops only).
+  pub continueTargets: Vec<usize>,
+  /// Return ABI classification & hidden `sret` pointer value (`none()` if direct/coerced/void).
+  pub retClass: Classification,
+  pub sretPtr: u64,
+  /// Function-local static data objects (static locals, string literals, `__func__`).
+  pub localObjects: Vec<CDataObject>,
+  pub target: CTarget,
+  pub mode: LanguageMode,
+  pub ptrBytes: u64,
+  pub ptrBits: usize,
+  pub funcName: u32,
+  pub returnTy: TypeId,
+  pub isMain: bool,
+  pub cxLimitedRange: bool,
+  pub analyzable: bool,
+  pub funcNameSym: ByteBuf,
+  pub stmtExprLocalIds: Vec<u32>,
+  pub stmtExprLocalAddrs: Vec<u64>,
+  /// True when computed `goto` (`&&label` / `goto *p`) in this function lowers to native
+  /// `Operation.BlockAddress` + `BlockExit.IndirectBranch`.
+  pub useRealIndirectBr: bool,
+  /// The blocks of the labels whose address the function takes.
+  pub indirectDests: Vec<usize>,
+  /// The function's single dispatch block for computed `goto` (`usize.MAX` until created).
+  pub dispatchBlock: usize,
+  /// Whether statements and calls set source places (`lowerFunctionBodyWith`).
+  pub lines: bool,
+  /// True when x86-64 `+fma` hardware FMA3 contraction is enabled for this unit.
+  pub hasX86Fma: bool,
+  /// The unit's declarations carrying an asm label, mangled link name, or `returns_twice`.
+  pub linkFacts: Vec<LinkFact>,
+  /// Index of the active `LambdaRecord` when lowering a lambda body, or `u32.MAX` in a top-level fn.
+  pub activeLambdaIdx: u32,
+  /// SSA value of the leading `env: *void` argument inside a capturing lambda/thunk, or `none()`.
+  pub envParamVal: u64,
+  /// Top-level parent function's link symbol (for mangling nested lambda/thunk symbols).
+  pub parentLinkSym: ByteBuf,
+  /// Index of the active `EffectThunkRecord` when lowering an `effect { ... }` thunk body, or `u32.MAX`.
+  pub activeEffectThunkIdx: u32,
+  /// Physical `Result<T|u8, E>` or exit wire return type when `return`/tail values must be wrapped
+  /// into `Ok(..)`, else `TypeId.invalid()`.
+  pub effectWireTy: TypeId,
+  /// `true` while lowering a fallible top-level `test "name" ! Err { ... }` thunk (`VEL-T`).
+  pub isTestFallible: bool,
+  /// Display name of `Err` passed to `__vel_test_fail_unhandled` on unhandled test error (`VEL-T`).
+  pub testErrTypeName: ByteBuf,
+  /// O(1) fast-path guard for `DropPlan` lowering (`false` => zero drop SSA overhead).
+  pub hasActiveDrops: bool,
+  /// `true` iff `body.dropPlan.overwriteDrops` is non-empty.
+  pub hasOverwriteDrops: bool,
+  /// `true` iff `body.dropPlan.tempDropExprs` is non-empty.
+  pub hasTempDrops: bool,
+  /// Dynamic drop flag slot address per `body.localDecls` index (`none()` if static or no drop).
+  pub localDropFlags: Vec<u64>,
+  /// Partial-field drop mask per `body.localDecls` index (`0` = whole-object drop).
+  pub localPartialMasks: Vec<u64>,
+  /// Active lexical-scope drop entries in declaration order (unwound LIFO).
+  pub dropEntries: Vec<DropEntry>,
+  /// Start index into `dropEntries` for each nested lexical drop scope.
+  pub dropScopeStarts: Vec<usize>,
+  /// Saved `dropScopeStarts.len()` at each loop/switch entry (parallel to `breakTargets`/`continueTargets`).
+  pub breakDropDepths: Vec<usize>,
+  pub continueDropDepths: Vec<usize>,
+  /// Statement-level unconsumed `Drop` temporaries dropped LIFO at full-statement end.
+  pub tempDrops: Vec<DropEntry>,
+  /// Acyclic expression-lowering dispatch hook bound by `expr_stmt.bindExprHooks`.
+  pub lowerExprHook: *fn(&mut SsaLowerer, u32, &TypedBody, &[TypedDecl], &DeclSession, &EmbedPool, &IdentTable) -> Result<u64, AllocError>,
+  /// Acyclic lvalue-lowering dispatch hook bound by `expr_stmt.bindExprHooks`.
+  pub lowerLValueHook: *fn(&mut SsaLowerer, u32, &TypedBody, &[TypedDecl], &DeclSession, &EmbedPool, &IdentTable) -> Result<LValue, AllocError>,
+};
+
+pub fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+pub fn plainLValue(addr: u64, ty: TypeId, isVolatile: bool) -> LValue {
+  return (LValue){
+    .addr = addr,
+    .ty = ty,
+    .isVolatile = isVolatile,
+    .isBitField = false,
+    .bitOffsetInUnit = 0,
+    .bitWidth = 0,
+    .storageUnitBytes = 0,
+    .isSignedField = false,
+  };
+}
+
+pub fn dummyLowerExprHook(
+  _ctx: &mut SsaLowerer,
+  _exprId: u32,
+  _body: &TypedBody,
+  _unitDecls: &[TypedDecl],
+  _session: &DeclSession,
+  _embedPool: &EmbedPool,
+  _idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  return .Ok(none());
+}
+
+pub fn dummyLowerLValueHook(
+  _ctx: &mut SsaLowerer,
+  _exprId: u32,
+  _body: &TypedBody,
+  _unitDecls: &[TypedDecl],
+  _session: &DeclSession,
+  _embedPool: &EmbedPool,
+  _idents: &IdentTable,
+) -> Result<LValue, AllocError> {
+  return .Ok(plainLValue(none(), TypeId.invalid(), false));
+}
+
+pub fn targetSizeAlign(a: AllocRef, types: &TypeArena, ty: TypeId, target: &CTarget) -> Result<SizeAlign, AllocError> {
+  match try Layout.typeLayout(a, types, ty, target) {
+    .Some(value) => {
+      return .Ok((SizeAlign){
+        .size = (value.size == 0) ? 1ULL : value.size,
+        .align = (value.alignment == 0) ? 1ULL : (u64)value.alignment,
+      });
+    },
+    .None => {
+      return .Ok((SizeAlign){ .size = 1, .align = 1 });
+    },
+  };
+}
+
+pub fn maxU64(a: u64, b: u64) -> u64 {
+  return (a >= b) ? a : b;
+}
+
+pub fn alignUpU64(v: u64, align: u64) -> u64 {
+  if (align <= 1) {
+    return v;
+  }
+  const rem := v % align;
+  if (rem == 0) {
+    return v;
+  }
+  return v + (align - rem);
+}
+
+pub fn ignoredClassification(a: AllocRef) -> Classification {
+  return Classification.ignored(a);
+}
+
+pub fn directPointerClassification(a: AllocRef, ptrBytes: usize) -> Classification {
+  cls := Classification.ignored(a);
+  cls.size = ptrBytes;
+  cls.alignment = ptrBytes;
+  cls.passing = Passing.Direct;
+  cls.directClass = RegisterClass.Pointer;
+  cls.directRegisters = 1;
+  return cls;
+}
+
+pub fn toAbiExtension(ext: Extension) -> AbiExtension {
+  return match ext {
+    Extension.None => AbiExtension.None,
+    Extension.Signed => AbiExtension.Signed,
+    Extension.Unsigned => AbiExtension.Unsigned,
+  };
+}
+
+pub fn pieceToSsaKind(piece: Piece, ptrBits: usize) -> Kind {
+  if (piece.lanes != (usize)0) {
+    elem: Kind = Kind.unit();
+    if (piece.class == RegisterClass.Floating) {
+      elem = Kind.floating(piece.bits);
+    } else {
+      elem = Kind.integer(piece.bits);
+    }
+    return Kind.vector(elem, piece.lanes);
+  }
+  return match piece.class {
+    RegisterClass.Unit => Kind.unit(),
+    RegisterClass.Pointer => Kind.address(ptrBits),
+    RegisterClass.Floating => Kind.floating((piece.bits == 32) ? (usize)32 : (usize)64),
+    RegisterClass.X87 => Kind.integer(128),
+    RegisterClass.Integer => Kind.integer((piece.bits == 0) ? (usize)64 : piece.bits),
+  };
+}
+
+pub fn pieceByteSize(piece: Piece, ptrBits: usize) -> u64 {
+  if (piece.lanes != (usize)0) {
+    return (u64)((piece.bits / (usize)8) * piece.lanes);
+  }
+  return match piece.class {
+    RegisterClass.Unit => 0ULL,
+    RegisterClass.Pointer => (u64)(ptrBits / (usize)8),
+    RegisterClass.Floating => (piece.bits == 32) ? 4ULL : 8ULL,
+    RegisterClass.X87 => 16ULL,
+    RegisterClass.Integer => (u64)((piece.bits == 0) ? (usize)8 : ((piece.bits + (usize)7) / (usize)8)),
+  };
+}
+
+/// Minimum stack-slot byte extent needed to load or store every coerced ABI `Piece` in bounds.
+pub fn coercedExtent(minSize: u64, pieces: &[Piece], ptrBits: usize) -> u64 {
+  extent := minSize;
+  i: usize = 0;
+  while (i < pieces.len) {
+    const end := (u64)pieces[i].offset + pieceByteSize(pieces[i], ptrBits);
+    if (end > extent) {
+      extent = end;
+    }
+    i = i + (usize)1;
+  }
+  return extent;
+}
+
+pub fn isVolatileType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unwrapLifetimeApp(ty);
+  const n := types.node(u);
+  return n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_VOLATILE) != 0;
+}
+
+pub fn isAggregateType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  if (n.kind == TypeKind.Array) {
+    return true;
+  }
+  if (n.kind == TypeKind.BitInt && n.bitIntWidth > 128) {
+    return true;
+  }
+  if (n.kind == TypeKind.Tag) {
+    const tk := types.tagRecord(n.tag).kind;
+    return tk == TagKind.Struct || tk == TagKind.Union;
+  }
+  if (n.kind == TypeKind.Scalar) {
+    return types.isComplex(u);
+  }
+  return false;
+}
+
+pub fn isComplexType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  return types.isComplex(ty);
+}
+
+pub fn isWideBitIntCType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  return types.isWideBitInt(ty);
+}
+
+pub fn isDecimalCType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  return types.isDecimalFloat(ty);
+}
+
+pub fn isImaginaryCType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  return types.isImaginary(ty);
+}
+
+pub fn isFloat16CType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  return n.kind == TypeKind.Scalar && (n.scalar == ScalarKind.Float16 || n.scalar == ScalarKind.ImaginaryFloat16);
+}
+
+pub fn isFloat128CType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  if (n.kind != TypeKind.Scalar) {
+    return false;
+  }
+  return match n.scalar {
+    ScalarKind.Float128 | ScalarKind.Float64x | ScalarKind.Float128x
+      | ScalarKind.ImaginaryFloat128 | ScalarKind.ImaginaryFloat64x | ScalarKind.ImaginaryFloat128x => true,
+      _ => false,
+  };
+}
+
+pub fn isX87LongDoubleCType(types: &TypeArena, ty: TypeId, target: &CTarget) -> bool {
+  if (target.longDoubleFormat() != LongDoubleFormat.X87Extended80) {
+    return false;
+  }
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  return n.kind == TypeKind.Scalar
+    && (n.scalar == ScalarKind.LongDouble || n.scalar == ScalarKind.ImaginaryLongDouble);
+}
+
+pub fn f64BitsToX87LoSsa(bits: u64) -> u64 {
+  const exp := (bits >> 52)&0x7FFULL;
+  const frac := bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL) {
+    if (frac == 0) {
+      return 0x8000000000000000ULL;
+    }
+    return 0xC000000000000000ULL | (frac << 11);
+  }
+  if (exp == 0) {
+    if (frac == 0) {
+      return 0;
+    }
+    m := frac;
+    while ((m & 0x0010000000000000ULL) == 0) {
+      m = m << 1;
+    }
+    return m << 11;
+  }
+  return 0x8000000000000000ULL | (frac << 11);
+}
+
+pub fn f64BitsToX87HiSsa(bits: u64) -> u64 {
+  const sign := (bits >> 63) << 15;
+  const exp := (bits >> 52)&0x7FFULL;
+  const frac := bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL) {
+    return sign | 0x7FFFULL;
+  }
+  if (exp == 0) {
+    if (frac == 0) {
+      return sign;
+    }
+    m := frac;
+    e80: i64 = (1 - 1023) + 16383;
+    while ((m & 0x0010000000000000ULL) == 0) {
+      m = m << 1;
+      e80 = e80 - 1;
+    }
+    return sign | (u64)e80;
+  }
+  const e80 := ((i64)exp - 1023) + 16383;
+  return sign | (u64)e80;
+}
+
+pub fn sameBytesSsa(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + (usize)1;
+  }
+  return true;
+}
+
+/// Formats a GNU `__asm("label")` raw label with Darwin `\x01` verbatim prefixing.
+pub fn formatAsmLabel(a: AllocRef, raw: &[u8], target: &CTarget) -> Result<ByteBuf, AllocError> {
+  const tid := target.id();
+  if (tid == Id.Aarch64AppleDarwin || tid == Id.X8664AppleDarwin) {
+    out := try ByteBuf.withCapacity(a, raw.len + (usize)1);
+    try out.push(1);
+    try out.pushBytes(raw);
+    return .Ok(out);
+  }
+  return ByteBuf.fromSlice(a, raw);
+}
+
+/// Resolves the final link symbol name for a file-scope declaration by identifier spelling,
+/// applying GNU `__asm("label")` renaming (`\x01<raw>` on Darwin) or `linkNameIdx` (`V5`).
+pub fn resolveFileLinkSymbol(
+  a: AllocRef,
+  symIdent: u32,
+  facts: &[LinkFact],
+  session: &DeclSession,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<ByteBuf, AllocError> {
+  asmIdx := NO_ASM_LABEL;
+  linkIdx := NO_LINK_NAME;
+  i := facts.len;
+  while (i > (usize)0) {
+    i = i - (usize)1;
+    if (facts[i].name == symIdent) {
+      if (asmIdx == NO_ASM_LABEL && facts[i].asmLabelIdx != NO_ASM_LABEL) {
+        asmIdx = facts[i].asmLabelIdx;
+      }
+      if (linkIdx == NO_LINK_NAME && facts[i].linkNameIdx != NO_LINK_NAME) {
+        linkIdx = facts[i].linkNameIdx;
+      }
+      if (asmIdx != NO_ASM_LABEL) {
+        break;
+      }
+    }
+  }
+  if (asmIdx != NO_ASM_LABEL) {
+    const raw := session.getAsmLabel(asmIdx);
+    if (raw.len > (usize)0) {
+      return formatAsmLabel(a, raw, target);
+    }
+  }
+  if (linkIdx != NO_LINK_NAME) {
+    const raw := session.getLinkName(linkIdx);
+    if (raw.len > (usize)0) {
+      return ByteBuf.fromSlice(a, raw);
+    }
+  }
+  return ByteBuf.fromSlice(a, idents.spelling(symIdent));
+}
+
+/// Resolves the final link symbol name for a file-scope declaration, prioritizing `declId ->
+/// unitDecls[declId].linkNameIdx` / `asmLabelIdx` so distinct imported modules with identical
+/// member spellings (`A.foo()` vs `B.foo()`) never collide (`V5`).
+pub fn resolveDeclLinkSymbol(
+  a: AllocRef,
+  declId: u32,
+  symIdent: u32,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  session: &DeclSession,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<ByteBuf, AllocError> {
+  if (declId != NO_DECL) {
+    const di := (usize)declId;
+    if (di < unitDecls.len) {
+      const d := &unitDecls[di];
+      if (d.asmLabelIdx != NO_ASM_LABEL) {
+        const raw := session.getAsmLabel(d.asmLabelIdx);
+        if (raw.len > (usize)0) {
+          return formatAsmLabel(a, raw, target);
+        }
+      }
+      if (d.linkNameIdx != NO_LINK_NAME) {
+        const raw := session.getLinkName(d.linkNameIdx);
+        if (raw.len > (usize)0) {
+          return ByteBuf.fromSlice(a, raw);
+        }
+      }
+    }
+  }
+  return resolveFileLinkSymbol(a, symIdent, facts, session, idents, target);
+}
+
+/// Collects declarations that carry an asm label, mangled link name, or `returns_twice`.
+pub fn linkFactsOf(a: AllocRef, unitDecls: &[TypedDecl]) -> Result<Vec<LinkFact>, AllocError> {
+  facts := Vec<LinkFact>.new(a);
+  i: usize = 0;
+  while (i < unitDecls.len) {
+    const d := &unitDecls[i];
+    if (!d.isImported && (d.asmLabelIdx != NO_ASM_LABEL || d.linkNameIdx != NO_LINK_NAME || d.isReturnsTwice)) {
+      try facts.push((LinkFact){
+        .name = d.name,
+        .asmLabelIdx = d.asmLabelIdx,
+        .linkNameIdx = d.linkNameIdx,
+        .returnsTwice = d.isReturnsTwice,
+      });
+    }
+    i = i + (usize)1;
+  }
+  return .Ok(facts);
+}
+
+/// Returns `true` if `symIdent` names a function with a body defined in `unitDecls`.
+pub fn isLocallyDefinedFunc(symIdent: u32, unitDecls: &[TypedDecl]) -> bool {
+  i: usize = 0;
+  while (i < unitDecls.len) {
+    if (unitDecls[i].name == symIdent && unitDecls[i].kind == DeclKind.Function && unitDecls[i].isDefined) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+/// Returns `true` if `ex` has a pointer, ref, array, `nullptr_t`, or null-pointer-constant type.
+pub fn isPointerLikeArg(ex: TypedExpr, types: &TypeArena) -> bool {
+  const uq := types.unbrandValue(ex.ty);
+  if (types.isPointerOrRef(uq) || types.isNullPtrT(uq) || ex.isNullPtrConst) {
+    return true;
+  }
+  return types.node(uq).kind == TypeKind.Array;
+}
+
+/// Extracts a pure compile-time integer constant expression value in `[0, maxVal]`.
+pub fn constSmallSizeArg(ex: TypedExpr, session: &DeclSession, maxVal: u64) -> Option<u64> {
+  if (!ex.isIntConstExpr || ex.constValIdx == NO_CONST) {
+    return .None;
+  }
+  if (!session.types.isInteger(ex.ty)) {
+    return .None;
+  }
+  const cv := session.getConstVal(ex.constValIdx);
+  if (Type.isVariant(cv, .Int)) {
+    const p := &Type.payload(cv, .Int);
+    const lo := p.isSigned ? p.signedVal.lo : p.unsignedVal.lo;
+    const hi := p.isSigned ? p.signedVal.hi : p.unsignedVal.hi;
+    if (hi == 0 && lo <= maxVal) {
+      return .Some(lo);
+    }
+  }
+  return .None;
+}
+
+/// Fallback constant-size check on an already-lowered SSA integer value.
+pub fn constSsaSmallSize(f: &SsaFunction, val: u64, ty: TypeId, types: &TypeArena, maxVal: u64) -> Option<u64> {
+  if (val == none() || !types.isInteger(ty) || !f.isBits(val)) {
+    return .None;
+  }
+  const k := f.kindOf(val);
+  if (!k.isInteger() || k.isVector() || k.bits < 8 || k.bits > 64) {
+    return .None;
+  }
+  const c := f.constantOf(val);
+  if (c.high == 0 && c.low <= maxVal) {
+    return .Some(c.low);
+  }
+  return .None;
+}
+
+pub fn isScalarMemmoveSize(n: u64) -> bool {
+  return n == 0 || n == 1 || n == 2 || n == 4 || n == 8;
+}
+
+/// Returns `true` if `symIdent` names a `returns_twice` function (`setjmp`/etc.).
+pub fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) -> bool {
+  const sp := idents.spelling(symIdent);
+  if (sameBytesSsa(sp, "setjmp") || sameBytesSsa(sp, "_setjmp")
+    || sameBytesSsa(sp, "sigsetjmp") || sameBytesSsa(sp, "__sigsetjmp")
+    || sameBytesSsa(sp, "_setjmpex") || sameBytesSsa(sp, "vfork")) {
+    return true;
+  }
+  i: usize = 0;
+  while (i < facts.len) {
+    if (facts[i].name == symIdent && facts[i].returnsTwice) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+pub fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  if (n.kind == TypeKind.Pointer || n.kind == TypeKind.Ref) {
+    return (usize)target.pointerLayout().size * (usize)8;
+  }
+  if (n.kind == TypeKind.BitInt) {
+    return (usize)n.bitIntWidth;
+  }
+  if (n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum) {
+    const under := types.tagRecord(n.tag).enumUnderlying;
+    if (under.isValid()) {
+      return scalarBitWidth(types, under, target);
+    }
+    return 32;
+  }
+  if (n.kind == TypeKind.Scalar) {
+    if (n.scalar == ScalarKind.Bool) {
+      return 1;
+    }
+    if (n.scalar == ScalarKind.Void) {
+      return 0;
+    }
+    if (n.scalar == ScalarKind.NullPtrT) {
+      return (usize)target.pointerLayout().size * (usize)8;
+    }
+    return match Layout.scalarLayout(n.scalar, target) {
+      .Some(value) => (usize)value.size * (usize)8,
+      .None => (usize)32,
+    };
+  }
+  if (n.kind == TypeKind.Atomic) {
+    return scalarBitWidth(types, n.inner, target);
+  }
+  return 32;
+}
+
+/// Maps any scalar/pointer/ref Vel/C type to its SSA `Kind` (aggregates live in memory behind `Address`).
+pub fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
+  if (!ty.isValid()) {
+    return Kind.unit();
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  const ptrBits := (usize)target.pointerLayout().size * (usize)8;
+  if (n.kind == TypeKind.Scalar) {
+    match n.scalar {
+      ScalarKind.Void => { return Kind.unit(); },
+      ScalarKind.Bool => { return Kind.integer(8); },
+      ScalarKind.NullPtrT => { return Kind.address(ptrBits); },
+      ScalarKind.Float | ScalarKind.Float32 | ScalarKind.ImaginaryFloat | ScalarKind.ImaginaryFloat32 => {
+        return Kind.floating(32);
+      },
+      ScalarKind.Double | ScalarKind.Float64 | ScalarKind.Float32x
+        | ScalarKind.ImaginaryDouble | ScalarKind.ImaginaryFloat64 | ScalarKind.ImaginaryFloat32x => {
+        return Kind.floating(64);
+      },
+      ScalarKind.LongDouble | ScalarKind.ImaginaryLongDouble => {
+        if (target.longDoubleFormat() == LongDoubleFormat.X87Extended80) {
+          return Kind.integer(128);
+        }
+        return Kind.floating(64);
+      },
+      ScalarKind.Float16 | ScalarKind.ImaginaryFloat16 => { return Kind.integer(16); },
+      ScalarKind.Float128 | ScalarKind.Float64x | ScalarKind.Float128x
+        | ScalarKind.ImaginaryFloat128 | ScalarKind.ImaginaryFloat64x | ScalarKind.ImaginaryFloat128x => {
+        return Kind.integer(128);
+      },
+      ScalarKind.Decimal32 => { return Kind.integer(32); },
+      ScalarKind.Decimal64 => { return Kind.integer(64); },
+      ScalarKind.Decimal128 | ScalarKind.Decimal64x | ScalarKind.Decimal128x => { return Kind.integer(128); },
+      _ => {
+        const bits := scalarBitWidth(types, u, target);
+        return Kind.integer((bits == (usize)0) ? (usize)32 : bits);
+      },
+    };
+  }
+  if (n.kind == TypeKind.Pointer || n.kind == TypeKind.Ref || n.kind == TypeKind.Function) {
+    return Kind.address(ptrBits);
+  }
+  if (n.kind == TypeKind.BitInt) {
+    if (n.bitIntWidth > 128) {
+      return Kind.address(ptrBits);
+    }
+    const b := (usize)n.bitIntWidth;
+    if (b <= (usize)8) {
+      return Kind.integer(8);
+    }
+    if (b <= (usize)16) {
+      return Kind.integer(16);
+    }
+    if (b <= (usize)32) {
+      return Kind.integer(32);
+    }
+    if (b <= (usize)64) {
+      return Kind.integer(64);
+    }
+    return Kind.integer(128);
+  }
+  if (n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum) {
+    const bits := scalarBitWidth(types, u, target);
+    return Kind.integer((bits == (usize)0) ? (usize)32 : bits);
+  }
+  if (n.kind == TypeKind.Atomic) {
+    return cTypeToSsaKind(types, n.inner, target);
+  }
+  return Kind.address(ptrBits);
+}
+
+pub fn ptrSignedScalarForBits(ptrBits: usize) -> ScalarKind {
+  return (ptrBits == (usize)64) ? ScalarKind.LongLong : ScalarKind.Int;
+}
+
+pub fn ptrUnsignedScalarForBits(ptrBits: usize) -> ScalarKind {
+  return (ptrBits == (usize)64) ? ScalarKind.UnsignedLongLong : ScalarKind.UnsignedInt;
+}
+
+pub fn isSignedCType(types: &TypeArena, ty: TypeId, target: &CTarget) -> bool {
+  if (!ty.isValid()) {
+    return true;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  if (n.kind == TypeKind.BitInt) {
+    return n.bitIntSigned;
+  }
+  if (n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum) {
+    const under := types.tagRecord(n.tag).enumUnderlying;
+    if (under.isValid()) {
+      return isSignedCType(types, under, target);
+    }
+    return true;
+  }
+  if (n.kind == TypeKind.Scalar) {
+    return match n.scalar {
+      ScalarKind.Char => target.charSigned(),
+      ScalarKind.SignedChar | ScalarKind.Short | ScalarKind.Int | ScalarKind.Long | ScalarKind.LongLong | ScalarKind.Int128 => true,
+      _ => false,
+    };
+  }
+  return false;
+}
+
+pub fn isFloatCType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  if (n.kind == TypeKind.Scalar) {
+    return match n.scalar {
+      ScalarKind.Float | ScalarKind.Double | ScalarKind.LongDouble
+        | ScalarKind.Float32 | ScalarKind.Float64 | ScalarKind.Float32x
+        | ScalarKind.ImaginaryFloat | ScalarKind.ImaginaryDouble | ScalarKind.ImaginaryLongDouble
+        | ScalarKind.ImaginaryFloat32 | ScalarKind.ImaginaryFloat64 | ScalarKind.ImaginaryFloat32x => true,
+        _ => false,
+    };
+  }
+  return false;
+}
+
+pub fn isBoolCType(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unbrandValue(ty);
+  const n := types.node(u);
+  return n.kind == TypeKind.Scalar && n.scalar == ScalarKind.Bool;
+}
+
+// ---------------------------------------------------------------------------
+// M4 SSA IR helpers (`volatile`, `StackSave`/`StackRestore`, variadic `CallIndirect`, `strictFloat`)
+// ---------------------------------------------------------------------------
+pub fn emitLoad(
+  f: &mut SsaFunction,
+  kind: Kind,
+  addr: u64,
+  offset: u64,
+  align: usize,
+  isVolatile: bool,
+) -> Result<u64, AllocError> {
+  if (isVolatile) {
+    return f.loadVolatile(kind, addr, offset, align);
+  }
+  return f.load(kind, addr, offset, align);
+}
+
+pub fn emitStore(
+  f: &mut SsaFunction,
+  val: u64,
+  addr: u64,
+  offset: u64,
+  align: usize,
+  isVolatile: bool,
+) -> Result<bool, AllocError> {
+  if (isVolatile) {
+    try f.storeVolatile(val, addr, offset, align);
+    return .Ok(true);
+  }
+  try f.store(val, addr, offset, align);
+  return .Ok(true);
+}
+
+pub fn emitStackSave(f: &mut SsaFunction) -> Result<u64, AllocError> {
+  return f.stackSave();
+}
+
+pub fn emitStackRestore(f: &mut SsaFunction, savedSp: u64) -> Result<bool, AllocError> {
+  try f.stackRestore(savedSp);
+  return .Ok(true);
+}
+
+pub fn emitCallIndirect(
+  f: &mut SsaFunction,
+  callee: u64,
+  args: &[u64],
+  fixedCount: usize,
+  r1: Kind,
+  r2: Kind,
+  r3: Kind,
+  r4: Kind,
+  abi: usize,
+) -> Result<u64, AllocError> {
+  if (fixedCount != ~(usize)0 && fixedCount <= args.len) {
+    const fixed := args[0..fixedCount];
+    const tail := args[fixedCount..args.len];
+    return f.callIndirectVariadicWithAbi4(callee, fixed, tail, r1, r2, r3, r4, abi);
+  }
+  return f.callIndirectWithAbi4(callee, args, r1, r2, r3, r4, abi);
+}
+
+pub fn markFunctionAttributes(f: &mut SsaFunction, _returnsTwice: bool, strictFloat: bool) {
+  f.setStrictFloat(strictFloat);
+  return;
+}
+
+/// Reads the `Result` / `__vel_exit_wire__` layout of `wireTy` (`valid == false` otherwise).
+pub fn resultWireInfo(a: AllocRef, types: &TypeArena, wireTy: TypeId, target: &CTarget) -> Result<ResultWire, AllocError> {
+  const bad := (ResultWire){
+    .tagTy = TypeId.invalid(),
+    .okTagValue = 0,
+    .errTagValue = 1,
+    .payloadOff = 0,
+    .okTy = TypeId.invalid(),
+    .errTy = TypeId.invalid(),
+    .hasErr = false,
+    .isExitWire = false,
+    .valid = false,
+  };
+  const uq := types.unbrandValue(types.desugarTypedef(wireTy));
+  if (!uq.isValid() || types.node(uq).kind != TypeKind.Tag) {
+    return .Ok(bad);
+  }
+  const tag := types.node(uq).tag;
+  const rec := types.tagRecord(tag);
+  const vs := rec.variants.asSlice();
+  if (vs.len < (usize)2) {
+    return .Ok(bad);
+  }
+  payloadOff: u64 = 0;
+  if (rec.fields.len() > (usize)1) {
+    match try Layout.layoutRecord(a, types, tag, target) {
+      .Some(rl) => {
+        const fls := rl.fields.asSlice();
+        if (fls.len > (usize)1) {
+          payloadOff = fls[1].byteOffset;
+        }
+      },
+      .None => {},
+    };
+  }
+  if (rec.isExitWire) {
+    okTy := TypeId.invalid();
+    errTy := TypeId.invalid();
+    hasErr := false;
+    vi: usize = 0;
+    while (vi < vs.len) {
+      const tv := vs[vi].tagValue.toI64Trunc();
+      if (tv == 0) {
+        okTy = vs[vi].payloadTy;
+      } else if (tv == 1) {
+        errTy = vs[vi].payloadTy;
+        hasErr = true;
+      }
+      vi = vi + (usize)1;
+    }
+    return .Ok((ResultWire){
+      .tagTy = rec.enumUnderlying,
+      .okTagValue = 0,
+      .errTagValue = 1,
+      .payloadOff = payloadOff,
+      .okTy = okTy,
+      .errTy = errTy,
+      .hasErr = hasErr,
+      .isExitWire = true,
+      .valid = true,
+    });
+  }
+  if (rec.genericArgTypes.len() < (usize)2) {
+    return .Ok(bad);
+  }
+  const gArgs := rec.genericArgTypes.asSlice();
+  return .Ok((ResultWire){
+    .tagTy = rec.enumUnderlying,
+    .okTagValue = vs[0].tagValue.toI64Trunc(),
+    .errTagValue = vs[1].tagValue.toI64Trunc(),
+    .payloadOff = payloadOff,
+    .okTy = gArgs[0],
+    .errTy = gArgs[1],
+    .hasErr = true,
+    .isExitWire = false,
+    .valid = true,
+  });
+}
+
+pub fn appendDecU64Ssa(out: &mut ByteBuf, v: u64) -> Result<bool, AllocError> {
+  if (v == 0) {
+    try out.push(48);
+    return .Ok(true);
+  }
+  buf: [24]u8 = { 0 };
+  n: usize = 0;
+  rem := v;
+  while (rem > 0) {
+    buf[n] = (u8)(rem % 10) + 48;
+    rem = rem / 10;
+    n = n + (usize)1;
+  }
+  while (n > (usize)0) {
+    n = n - (usize)1;
+    try out.push(buf[n]);
+  }
+  return .Ok(true);
+}
+
+pub fn appendHexU64Ssa(out: &mut ByteBuf, v: u64) -> Result<bool, AllocError> {
+  const hex: &[u8] = "0123456789abcdef";
+  i: usize = 0;
+  while (i < (usize)16) {
+    const shift := (u64)(((usize)15 - i) * (usize)4);
+    const nib := (usize)((v >> shift)&0xFULL);
+    try out.push(hex[nib]);
+    i = i + (usize)1;
+  }
+  return .Ok(true);
+}
+
+/// Computes the canonical deduplicated per-type drop glue symbol `__vel_drop__<canonicalMangled>` (`#6` §3.3).
+pub fn mangleDropGlueSymbol(a: AllocRef, ty: TypeId, types: &TypeArena) -> Result<ByteBuf, AllocError> {
+  const uq := types.unbrandValue(ty);
+  enc := ByteBuf.new(a);
+  const tagPrefix: &[u8] = "vel-drop-v1:";
+  try enc.pushBytes(tagPrefix);
+  try encodeCanonicalTypeArg(&mut enc, uq, types, 0);
+  const h := ContentHash.of(enc.asBytes());
+  const dropPrefix: &[u8] = "__vel_drop__";
+  out := try ByteBuf.fromSlice(a, dropPrefix);
+  const n := types.node(uq);
+  if (n.kind == TypeKind.Tag) {
+    const rec := types.tagRecord(n.tag);
+    if (rec.identity.tagName.len() > (usize)0) {
+      try appendSanitized(&mut out, rec.identity.tagName.asBytes());
+      const sep: &[u8] = "__";
+      try out.pushBytes(sep);
+    }
+  }
+  try appendHexU64Ssa(&mut out, h.high);
+  return .Ok(out);
+}
+
+/// Computes the synthetic `dropEnv` thunk symbol for `Closure.alloc` site `allocIdx`.
+pub fn mangleHeapClosureDropSymbol(a: AllocRef, parentSym: &[u8], allocIdx: u32) -> Result<ByteBuf, AllocError> {
+  const prefix: &[u8] = "__vel_hclos_drop__";
+  out := try ByteBuf.fromSlice(a, prefix);
+  try appendSanitized(&mut out, parentSym);
+  const sep: &[u8] = "__";
+  try out.pushBytes(sep);
+  try appendDecU64Ssa(&mut out, (u64)allocIdx);
+  return .Ok(out);
+}
+
+/// Computes the synthetic `dropEnv` thunk symbol for `Effect.alloc` site `allocIdx`.
+pub fn mangleHeapEffectDropSymbol(a: AllocRef, parentSym: &[u8], allocIdx: u32) -> Result<ByteBuf, AllocError> {
+  const prefix: &[u8] = "__vel_heff_drop__";
+  out := try ByteBuf.fromSlice(a, prefix);
+  try appendSanitized(&mut out, parentSym);
+  const sep: &[u8] = "__";
+  try out.pushBytes(sep);
+  try appendDecU64Ssa(&mut out, (u64)allocIdx);
+  return .Ok(out);
+}
+
+/// Bitmask of all fields `< 64` of struct `ty` whose field type has `hasDrop` (`0` for non-structs).
+pub fn allDropFieldsMask(types: &TypeArena, ty: TypeId) -> u64 {
+  if (!ty.isValid()) {
+    return 0;
+  }
+  const uq := types.unbrandValue(ty);
+  const n := types.node(uq);
+  if (n.kind != TypeKind.Tag) {
+    return 0;
+  }
+  const rec := types.tagRecord(n.tag);
+  if (rec.kind != TagKind.Struct || rec.isTaggedEnum) {
+    return 0;
+  }
+  const fs := rec.fields.asSlice();
+  mask: u64 = 0;
+  i: usize = 0;
+  while (i < fs.len && i < (usize)64) {
+    if (!fs[i].isBitField && types.hasDrop(fs[i].ty)) {
+      mask = mask | (1ULL << (u64)i);
+    }
+    i = i + (usize)1;
+  }
+  return mask;
+}
+
+/// Returns `true` if `lam` packs its env inline in the `env` pointer word (`!hasDrop`,
+/// all captures by value and non-mutated, `size <= ptrBytes`).
+pub fn isInlineClosureEnv(
+  a: AllocRef,
+  lam: &LambdaRecord,
+  types: &TypeArena,
+  target: &CTarget,
+  ptrBytes: u64,
+) -> Result<bool, AllocError> {
+  const caps := lam.captures.asSlice();
+  if (caps.len == (usize)0 || !lam.envTy.isValid()) {
+    return .Ok(false);
+  }
+  ci: usize = 0;
+  while (ci < caps.len) {
+    if (!caps[ci].byValue || caps[ci].isMutated) {
+      return .Ok(false);
+    }
+    ci = ci + (usize)1;
+  }
+  if (types.hasDrop(lam.envTy)) {
+    return .Ok(false);
+  }
+  const envLay := try targetSizeAlign(a, types, lam.envTy, target);
+  return .Ok(envLay.size <= ptrBytes);
+}
+
+/// Returns `true` if lazy effect thunk `th` packs its env inline in the `env` pointer word.
+pub fn isInlineEffectEnv(
+  a: AllocRef,
+  th: &EffectThunkRecord,
+  types: &TypeArena,
+  target: &CTarget,
+  ptrBytes: u64,
+) -> Result<bool, AllocError> {
+  if (!th.envTy.isValid() || types.hasDrop(th.envTy)) {
+    return .Ok(false);
+  }
+  if (th.kind == EffectThunkKind.Block) {
+    const caps := th.captures.asSlice();
+    ci: usize = 0;
+    while (ci < caps.len) {
+      if (caps[ci].byValue && caps[ci].isMutated) {
+        return .Ok(false);
+      }
+      ci = ci + (usize)1;
+    }
+  }
+  const envLay := try targetSizeAlign(a, types, th.envTy, target);
+  return .Ok(envLay.size <= ptrBytes);
+}
+
+/// Fast O(small) check for whether `body` has any non-escaping closure/effect env or `stmtExpr`/`match`
+/// local that requires `Drop`, even if `body.dropPlan.hasAnyDrops` was `false`.
+pub fn bodyHasExtraDrops(body: &TypedBody, types: &TypeArena) -> bool {
+  const lams := body.typed.lambdas.asSlice();
+  i: usize = 0;
+  while (i < lams.len) {
+    if (lams[i].envTy.isValid() && types.hasDrop(lams[i].envTy)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  const thunks := body.typed.effectThunks.asSlice();
+  i = 0;
+  while (i < thunks.len) {
+    if (thunks[i].envTy.isValid() && types.hasDrop(thunks[i].envTy)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  const combs := body.typed.effectCombs.asSlice();
+  i = 0;
+  while (i < combs.len) {
+    if (combs[i].envTy.isValid() && types.hasDrop(combs[i].envTy)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  const seNodes := body.typed.stmtExprNodes.asSlice();
+  i = 0;
+  while (i < seNodes.len) {
+    if (seNodes[i].kind == StmtExprNodeKind.LocalDecl && types.hasDrop(seNodes[i].localTy)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  const mbs := body.typed.matchBindings.asSlice();
+  i = 0;
+  while (i < mbs.len) {
+    if (types.hasDrop(mbs[i].ty)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  const mes := body.typed.matchExprs.asSlice();
+  i = 0;
+  while (i < mes.len) {
+    if (!types.isRef(mes[i].scrutineeTy) && types.hasDrop(mes[i].scrutineeTy)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+/// Returns `true` iff `exprId` is an assignment target passing through a raw `*T` dereference
+/// (never a checked `&mut T` or checked `[]T` slice).
+pub fn isRawPointerDerefExpr(body: &TypedBody, exprId: u32, types: &TypeArena) -> bool {
+  cur := exprId;
+  depth: u32 = 0;
+  while (cur != NO_EXPR && depth < 32) {
+    const ex := body.typed.getExpr(cur);
+    match ex.kind {
+      ExprKind.UnaryOp => {
+        if (ex.unaryOp == UnaryOpKind.Deref && ex.lhs != NO_EXPR) {
+          const ptrEx := body.typed.getExpr(ex.lhs);
+          return types.isPointer(ptrEx.ty);
+        }
+        if (ex.unaryOp == UnaryOpKind.Move && ex.lhs != NO_EXPR) {
+          cur = ex.lhs;
+          depth = depth + 1;
+        } else {
+          return false;
+        }
+      },
+      ExprKind.MemberAccess => {
+        if (ex.isArrow && ex.lhs != NO_EXPR) {
+          const baseEx := body.typed.getExpr(ex.lhs);
+          return types.isPointer(baseEx.ty);
+        }
+        cur = ex.lhs;
+        depth = depth + 1;
+      },
+      ExprKind.Subscript => {
+        if (ex.lhs != NO_EXPR) {
+          const baseEx := body.typed.getExpr(ex.lhs);
+          if (Slices.isSliceFatPtrType(types, baseEx.ty)) {
+            return false;
+          }
+          if (types.isPointer(baseEx.ty)) {
+            return true;
+          }
+          if (ex.rhs != NO_EXPR && types.isPointer(body.typed.getExpr(ex.rhs).ty)) {
+            return true;
+          }
+          cur = ex.lhs;
+          depth = depth + 1;
+        } else {
+          return false;
+        }
+      },
+      ExprKind.BrandWrap => {
+        cur = ex.lhs;
+        depth = depth + 1;
+      },
+      _ => {
+        return false;
+      },
+    };
+  }
+  return false;
+}
+
+/// Unwraps transparent `UnaryOpKind.Move` / `ExprKind.BrandWrap` wrappers around `exprId`.
+pub fn unwrapMoveAndBrandExpr(body: &TypedBody, exprId: u32) -> u32 {
+  cur := exprId;
+  depth: u32 = 0;
+  while (cur != NO_EXPR && depth < 16) {
+    const ex := body.typed.getExpr(cur);
+    if ((ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Move) || ex.kind == ExprKind.BrandWrap) {
+      if (ex.lhs == NO_EXPR) {
+        break;
+      }
+      cur = ex.lhs;
+      depth = depth + 1;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+pub fn memberBytesEq(a: &[u8], b: &[u8]) -> bool {
+  return sameBytesSsa(a, b);
+}
+
+/// Resolves the field index of a member access expression on `recTy`.
+pub fn resolveMemberFieldIndex(
+  types: &TypeArena,
+  recTy: TypeId,
+  symIdent: u32,
+  fallbackIdx: u32,
+  idents: &IdentTable,
+) -> u32 {
+  if (!recTy.isValid()) {
+    return fallbackIdx;
+  }
+  const uq := types.unbrandValue(recTy);
+  const n := types.node(uq);
+  if (n.kind == TypeKind.Tag) {
+    const rec := types.tagRecord(n.tag);
+    if (symIdent != Ident.NONE) {
+      const sp := idents.spelling(symIdent);
+      const fs := rec.fields.asSlice();
+      i: usize = 0;
+      while (i < fs.len) {
+        if (memberBytesEq(fs[i].name.asBytes(), sp)) {
+          return (u32)i;
+        }
+        i = i + (usize)1;
+      }
+    }
+  }
+  return fallbackIdx;
+}
+
+/// Looks up `OverwriteDropEntry` for an assignment expression `exprId` in `body.dropPlan.overwriteDrops`.
+pub fn findOverwriteDropEntry(body: &TypedBody, exprId: u32) -> OverwriteDropEntry {
+  const entries := body.dropPlan.overwriteDrops.asSlice();
+  i: usize = 0;
+  while (i < entries.len) {
+    if (entries[i].exprId == exprId) {
+      return entries[i];
+    }
+    i = i + (usize)1;
+  }
+  return (OverwriteDropEntry){
+    .exprId = NO_EXPR,
+    .targetPlace = ~(u32)0,
+    .localId = NO_DECL,
+    .kind = OverwriteDropKind.None,
+  };
+}
+
+/// Returns `true` if `exprId` is registered as an unconsumed `Drop` temporary in `body.dropPlan.tempDropExprs`.
+pub fn isPlannedTempDropExpr(body: &TypedBody, exprId: u32) -> bool {
+  const temps := body.dropPlan.tempDropExprs.asSlice();
+  i: usize = 0;
+  while (i < temps.len) {
+    if (temps[i].exprId == exprId) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+/// Resolves `alloc` and `free` methods (either dynamic vtable dispatch for `&mut dyn Allocator` /
+/// `*dyn Allocator` or direct `impl Allocator` dispatch for `&mut ConcreteAlloc`).
+pub fn resolveAllocatorMethods(
+  a: AllocRef,
+  allocTy: TypeId,
+  session: &DeclSession,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<AllocatorDispatch, AllocError> {
+  out := (AllocatorDispatch){
+    .isDyn = false,
+    .valid = false,
+    .allocMethodIdx = ~(u32)0,
+    .freeMethodIdx = ~(u32)0,
+    .allocFnTy = TypeId.invalid(),
+    .freeFnTy = TypeId.invalid(),
+    .allocDirectSym = ByteBuf.new(a),
+    .freeDirectSym = ByteBuf.new(a),
+    .layoutTy = TypeId.invalid(),
+    .allocRetTy = TypeId.invalid(),
+  };
+  if (!allocTy.isValid()) {
+    return .Ok(out);
+  }
+  const types := &session.types;
+  const uq := types.unbrandValue(allocTy);
+  const uNode := types.node(uq);
+  const ifaces := session.interfaces.interfaces.asSlice();
+
+  // Case 1: `&mut dyn Allocator` or `*dyn Allocator` fat pointer struct.
+  if (uNode.kind == TypeKind.Tag && types.tagRecord(uNode.tag).isDynFatPtr) {
+    const rec := types.tagRecord(uNode.tag);
+    match session.interfaces.findInterfaceByCanonical(
+      rec.dynIfaceOwnerModule.asBytes(),
+      rec.dynIfaceName.asBytes()
+    ) {
+      .Some(ifaceIdx) => {
+        const iface := &ifaces[(usize)ifaceIdx];
+        const methods := iface.methods.asSlice();
+        const vFields := types.tagRecord(iface.vtableTagId).fields.asSlice();
+        mi: usize = 0;
+        while (mi < methods.len && mi < vFields.len) {
+          const mName := methods[mi].name.asBytes();
+          if (sameBytesSsa(mName, "alloc")) {
+            out.allocMethodIdx = (u32)mi;
+            const fpNode := types.node(types.unbrandValue(vFields[mi].ty));
+            const fnTy := (fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref)
+            ? types.unbrandValue(fpNode.inner)
+            : types.unbrandValue(vFields[mi].ty);
+            out.allocFnTy = fnTy;
+            const fNode := types.node(fnTy);
+            if (fNode.kind == TypeKind.Function) {
+              out.allocRetTy = fNode.inner;
+              if (fNode.params.len() >= (usize)2) {
+                out.layoutTy = fNode.params.asSlice()[1];
+              }
+            }
+          } else if (sameBytesSsa(mName, "free")) {
+            out.freeMethodIdx = (u32)mi;
+            const fpNode := types.node(types.unbrandValue(vFields[mi].ty));
+            out.freeFnTy = (fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref)
+            ? types.unbrandValue(fpNode.inner)
+            : types.unbrandValue(vFields[mi].ty);
+          }
+          mi = mi + (usize)1;
+        }
+        out.isDyn = true;
+        out.valid = out.allocMethodIdx != ~(u32)0 && out.allocFnTy.isValid() && out.layoutTy.isValid();
+        return .Ok(out);
+      },
+      .None => {},
+    };
+  }
+
+  // Case 2: Concrete allocator reference/pointer (`&mut ArenaAllocator<'a>`, `*ArenaAllocator`, etc.).
+  const concreteTy := (uNode.kind == TypeKind.Ref || uNode.kind == TypeKind.Pointer)
+  ? types.unbrandValue(uNode.inner)
+  : uq;
+  const impls := session.interfaces.impls.asSlice();
+  ii: usize = 0;
+  while (ii < impls.len) {
+    const imp := &impls[ii];
+    if (sameBytesSsa(imp.ifaceName.asBytes(), "Allocator")
+      && types.unbrandValue(imp.targetTy).equals(concreteTy)) {
+      match session.interfaces.findInterfaceByCanonical(
+        imp.ifaceOwnerModule.asBytes(),
+        imp.ifaceName.asBytes()
+      ) {
+        .Some(ifaceIdx) => {
+          const iface := &ifaces[(usize)ifaceIdx];
+          const methods := iface.methods.asSlice();
+          const vFields := types.tagRecord(iface.vtableTagId).fields.asSlice();
+          const mSyms := imp.methodLinkSymbols.asSlice();
+          const mDecls := imp.methodDeclIds.asSlice();
+          mi: usize = 0;
+          while (mi < methods.len && mi < vFields.len) {
+            const mName := methods[mi].name.asBytes();
+            if (sameBytesSsa(mName, "alloc")) {
+              out.allocMethodIdx = (u32)mi;
+              const fpNode := types.node(types.unbrandValue(vFields[mi].ty));
+              const vFnTy := (fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref)
+              ? types.unbrandValue(fpNode.inner)
+              : types.unbrandValue(vFields[mi].ty);
+              fnTy := vFnTy;
+              if (mi < mDecls.len && mDecls[mi] != NO_DECL && (usize)mDecls[mi] < unitDecls.len) {
+                const dTy := types.unbrandValue(unitDecls[(usize)mDecls[mi]].ty);
+                if (types.node(dTy).kind == TypeKind.Function) {
+                  fnTy = dTy;
+                }
+              }
+              out.allocFnTy = fnTy;
+              const fNode := types.node(fnTy);
+              if (fNode.kind == TypeKind.Function) {
+                out.allocRetTy = fNode.inner;
+                if (fNode.params.len() >= (usize)2) {
+                  out.layoutTy = fNode.params.asSlice()[1];
+                }
+              }
+              if (mi < mSyms.len && mSyms[mi].len() > (usize)0) {
+                out.allocDirectSym = try ByteBuf.fromSlice(a, mSyms[mi].asBytes());
+              } else if (mi < mDecls.len && mDecls[mi] != NO_DECL) {
+                const did := mDecls[mi];
+                const dName := ((usize)did < unitDecls.len) ? unitDecls[(usize)did].name : Ident.NONE;
+                out.allocDirectSym = try resolveDeclLinkSymbol(a, did, dName, unitDecls, facts, session, idents, target);
+              }
+            } else if (sameBytesSsa(mName, "free")) {
+              out.freeMethodIdx = (u32)mi;
+              const fpNode := types.node(types.unbrandValue(vFields[mi].ty));
+              const vFnTy := (fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref)
+              ? types.unbrandValue(fpNode.inner)
+              : types.unbrandValue(vFields[mi].ty);
+              fnTy := vFnTy;
+              if (mi < mDecls.len && mDecls[mi] != NO_DECL && (usize)mDecls[mi] < unitDecls.len) {
+                const dTy := types.unbrandValue(unitDecls[(usize)mDecls[mi]].ty);
+                if (types.node(dTy).kind == TypeKind.Function) {
+                  fnTy = dTy;
+                }
+              }
+              out.freeFnTy = fnTy;
+              if (mi < mSyms.len && mSyms[mi].len() > (usize)0) {
+                out.freeDirectSym = try ByteBuf.fromSlice(a, mSyms[mi].asBytes());
+              } else if (mi < mDecls.len && mDecls[mi] != NO_DECL) {
+                const did := mDecls[mi];
+                const dName := ((usize)did < unitDecls.len) ? unitDecls[(usize)did].name : Ident.NONE;
+                out.freeDirectSym = try resolveDeclLinkSymbol(a, did, dName, unitDecls, facts, session, idents, target);
+              }
+            }
+            mi = mi + (usize)1;
+          }
+          out.isDyn = false;
+          out.valid = out.allocMethodIdx != ~(u32)0 && out.allocFnTy.isValid() && out.layoutTy.isValid()
+          && out.allocDirectSym.len() > (usize)0;
+          return .Ok(out);
+        },
+        .None => {},
+      };
+    }
+    ii = ii + (usize)1;
+  }
+  return .Ok(out);
+}
+
+/// Which way a branch on condition `exprId` usually goes, from `__builtin_expect(x, c)`.
+pub fn conditionExpectation(exprId: u32, body: &TypedBody, session: &DeclSession) -> u8 {
+  at := exprId;
+  flipped := false;
+  depth: usize = 0;
+  while (at != NO_EXPR && depth < (usize)64) {
+    const ex := body.typed.getExpr(at);
+    if (ex.kind == ExprKind.Cast) {
+      at = ex.lhs;
+    } else if (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.LogNot) {
+      flipped = !flipped;
+      at = ex.lhs;
+    } else if (ex.kind == ExprKind.BuiltinCall && ex.builtinKind == BuiltinKind.Expect) {
+      const argStart := (usize)ex.rhs;
+      const callArgs := body.typed.callArgs.asSlice();
+      if ((usize)ex.extra < (usize)2 || argStart + (usize)1 >= callArgs.len) {
+        return expectNone;
+      }
+      const wanted := body.typed.getExpr(callArgs[argStart + (usize)1]);
+      if (wanted.constValIdx == NO_CONST) {
+        return expectNone;
+      }
+      const cv := session.getConstVal(wanted.constValIdx);
+      if (Type.isVariant(cv, .Int)) {
+        const p := &Type.payload(cv, .Int);
+        const zero := p.isSigned ? p.signedVal.isZero() : p.unsignedVal.isZero();
+        if (zero != flipped) {
+          return expectFalse;
+        }
+        return expectTrue;
+      }
+      return expectNone;
+    } else {
+      return expectNone;
+    }
+    depth = depth + (usize)1;
+  }
+  return expectNone;
+}
+
+/// Computes `SsaFunction.cAttributes` for the function `body` defines.
+pub fn cFunctionAttributes(body: &TypedBody, unitDecls: &[TypedDecl]) -> u8 {
+  bits := attributeNoUnwind;
+  const at := (usize)body.declId;
+  if (at >= unitDecls.len) {
+    return bits;
+  }
+  const name := unitDecls[at].name;
+  di: usize = 0;
+  while (di < unitDecls.len) {
+    const d := &unitDecls[di];
+    if (d.kind == DeclKind.Function && d.name == name) {
+      if (d.isInline) {
+        bits = bits | attributeInlineHint;
+      }
+      if (d.isAlwaysInline) {
+        bits = bits | attributeAlwaysInline;
+      }
+      if (d.isNoInline) {
+        bits = bits | attributeNoInline;
+      }
+      if (d.isCold) {
+        bits = bits | attributeCold;
+      }
+    }
+    di = di + (usize)1;
+  }
+  if ((bits & attributeNoInline) != 0) {
+    bits = bits & ~(attributeInlineHint | attributeAlwaysInline);
+  }
+  return bits;
+}
+
+pub fn bodyHasLabelDiff(body: &TypedBody) -> bool {
+  const exprs := body.typed.exprs.asSlice();
+  i: usize = 0;
+  while (i < exprs.len) {
+    if (exprs[i].kind == ExprKind.BinaryOp && exprs[i].binaryOp == BinaryOpKind.Sub) {
+      const l := exprs[i].lhs;
+      const r := exprs[i].rhs;
+      if (l != NO_EXPR && r != NO_EXPR) {
+        const lx := exprs[(usize)l];
+        const rx := exprs[(usize)r];
+        if (lx.kind == ExprKind.LabelAddr || rx.kind == ExprKind.LabelAddr) {
+          return true;
+        }
+      }
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+pub fn f64BitsToF16Ssa(bits: u64) -> u64 {
+  const sign := bits >> 63;
+  const exp := (bits >> 52)&0x7FFULL;
+  const frac := bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL) {
+    const f16Frac: u64 = (frac != 0) ? 0x0200ULL : 0ULL;
+    return (sign << 15) | (0x7C00ULL | f16Frac);
+  }
+  if (exp == 0 && frac == 0) {
+    return sign << 15;
+  }
+  const unbiased := (i64)exp - 1023;
+  const newExp := unbiased + 15;
+  if (newExp >= 31) {
+    return (sign << 15) | 0x7C00ULL;
+  }
+  if (newExp <= 0) {
+    const shift := 1 - newExp;
+    if (shift > 11) {
+      return sign << 15;
+    }
+    const fullSig := (1ULL << 52) | frac;
+    const mant := fullSig >> (u64)(42 + shift);
+    return (sign << 15) | mant;
+  }
+  const mant := frac >> 42;
+  const roundBit := (frac >> 41)&1ULL;
+  const sticky := (frac & 0x000001FFFFFFFFFFULL) != 0;
+  res := ((u64)newExp << 10) | mant;
+  if (roundBit != 0 && (sticky || (mant & 1ULL) != 0)) {
+    res = res + 1;
+  }
+  return (sign << 15) | res;
+}
+
+pub fn f64BitsToF128HiSsa(bits: u64) -> u64 {
+  const sign := (bits >> 63) << 63;
+  const exp := (bits >> 52)&0x7FFULL;
+  const frac := bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL) {
+    const qbit: u64 = (frac != 0) ? 0x0000800000000000ULL : 0ULL;
+    return sign | (0x7FFF000000000000ULL | qbit);
+  }
+  if (exp == 0 && frac == 0) {
+    return sign;
+  }
+  const exp128 := ((i64)exp - 1023) + 16383;
+  return sign | (((u64)exp128 << 48) | (frac >> 4));
+}
+
+pub fn f64BitsToF128LoSsa(bits: u64) -> u64 {
+  const exp := (bits >> 52)&0x7FFULL;
+  const frac := bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL || (exp == 0 && frac == 0)) {
+    return 0;
+  }
+  return (frac & 0xFULL) << 60;
+}
+
+pub fn atomicOrderingFromCode(code: u64) -> AtomicOrdering {
+  if (code == 0) {
+    return AtomicOrdering.Relaxed;
+  }
+  if (code == 1 || code == 2) {
+    return AtomicOrdering.Acquire;
+  }
+  if (code == 3) {
+    return AtomicOrdering.Release;
+  }
+  if (code == 4) {
+    return AtomicOrdering.AcqRel;
+  }
+  return AtomicOrdering.SeqCst;
+}
+
+pub fn extractAtomicOrdering(
+  body: &TypedBody,
+  ex: TypedExpr,
+  argIdx: usize,
+  session: &DeclSession,
+  defaultOrd: AtomicOrdering,
+) -> AtomicOrdering {
+  const argStart := (usize)ex.rhs;
+  const argCount := (usize)ex.extra;
+  const callArgs := body.typed.callArgs.asSlice();
+  if (argIdx >= argCount || argStart + argIdx >= callArgs.len) {
+    return defaultOrd;
+  }
+  const aEx := body.typed.getExpr(callArgs[argStart + argIdx]);
+  if (aEx.constValIdx != NO_CONST) {
+    const cv := session.getConstVal(aEx.constValIdx);
+    if (Type.isVariant(cv, .Int)) {
+      const p := &Type.payload(cv, .Int);
+      const v := p.isSigned ? p.signedVal.lo : p.unsignedVal.lo;
+      return atomicOrderingFromCode(v);
+    }
+  }
+  return defaultOrd;
+}
+
+pub fn clampLoadOrdering(ord: AtomicOrdering) -> AtomicOrdering {
+  if (ord == AtomicOrdering.Relaxed || ord == AtomicOrdering.Acquire || ord == AtomicOrdering.SeqCst) {
+    return ord;
+  }
+  return AtomicOrdering.SeqCst;
+}
+
+pub fn clampStoreOrdering(ord: AtomicOrdering) -> AtomicOrdering {
+  if (ord == AtomicOrdering.Relaxed || ord == AtomicOrdering.Release || ord == AtomicOrdering.SeqCst) {
+    return ord;
+  }
+  return AtomicOrdering.SeqCst;
+}
+
+pub fn decRoundCodeToRtMode(code: u8) -> u64 {
+  if (code == 1) {
+    return 3;
+  }
+  if (code == 2) {
+    return 0;
+  }
+  if (code == 3) {
+    return 4;
+  }
+  if (code == 4) {
+    return 1;
+  }
+  if (code == 5) {
+    return 2;
+  }
+  return 0;
+}
+
+/// Recursively resolves a member (including inside nested anonymous `struct`/`union`s) to its
+/// total byte/bit offset relative to the outermost record `tagId`.
+pub fn resolveMemberFieldLayout(
+  a: AllocRef,
+  types: &TypeArena,
+  tagId: TagId,
+  memberName: &[u8],
+  target: &CTarget,
+) -> Result<Option<FieldLayout>, AllocError> {
+  const rec := types.tagRecord(tagId);
+  if (!rec.isComplete || rec.kind == TagKind.Enum) {
+    return .Ok(.None);
+  }
+  const rlay := match try Layout.layoutRecord(a, types, tagId, target) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  const fspecs := rec.fields.asSlice();
+  const flays := rlay.fields.asSlice();
+  i: usize = 0;
+  while (i < fspecs.len && i < flays.len) {
+    const f := &fspecs[i];
+    const fl := flays[i];
+    if (memberBytesEq(f.name.asBytes(), memberName)) {
+      return .Ok(.Some(fl));
+    }
+    if (f.isAnonymousRecord) {
+      const fBase := types.unbrandValue(f.ty);
+      const fNode := types.node(fBase);
+      if (fNode.kind == TypeKind.Tag) {
+        match try resolveMemberFieldLayout(a, types, fNode.tag, memberName, target) {
+          .Some(sub) => {
+            return .Ok(.Some((FieldLayout){
+              .fieldIndex = sub.fieldIndex,
+              .byteOffset = fl.byteOffset + sub.byteOffset,
+              .bitOffset = fl.byteOffset * 8 + sub.bitOffset,
+              .bitOffsetInByte = sub.bitOffsetInByte,
+              .bitWidth = sub.bitWidth,
+              .isBitField = sub.isBitField,
+              .storageUnitBytes = sub.storageUnitBytes,
+              .isFlexibleArray = sub.isFlexibleArray,
+            }));
+          },
+          .None => {},
+        };
+      }
+    }
+    i = i + (usize)1;
+  }
+  return .Ok(.None);
+}
+
+pub fn vlaElementType(types: &TypeArena, ty: TypeId) -> TypeId {
+  cur := types.unbrandValue(ty);
+  while (cur.isValid() && types.node(cur).kind == TypeKind.Array && types.node(cur).arrayKind == ArrayKind.Variable) {
+    cur = types.unbrandValue(types.node(cur).inner);
+  }
+  return cur;
+}
+
+pub fn stmtExprTailType(nodeId: u32, body: &TypedBody, fallbackTy: TypeId) -> TypeId {
+  cur := nodeId;
+  depth: usize = 0;
+  while (cur != ~(u32)0 && depth < (usize)64) {
+    const nd := body.typed.getStmtExprNode(cur);
+    match nd.kind {
+      StmtExprNodeKind.Expr => {
+        if (nd.exprId != NO_EXPR) {
+          return body.typed.getExpr(nd.exprId).ty;
+        }
+        return fallbackTy;
+      },
+      StmtExprNodeKind.Block => {
+        if (nd.childrenLen == 0) {
+          return fallbackTy;
+        }
+        const children := body.typed.stmtExprChildren.asSlice();
+        const lastIdx := (usize)nd.childrenStart + (usize)nd.childrenLen - (usize)1;
+        if (lastIdx >= children.len) {
+          return fallbackTy;
+        }
+        cur = children[lastIdx];
+      },
+      _ => {
+        return fallbackTy;
+      },
+    };
+    depth = depth + (usize)1;
+  }
+  return fallbackTy;
+}
+
+impl SsaLowerer {
+  /// Acyclic expression lowering entrypoint (wired by `expr_stmt.bindExprHooks`).
+  pub fn callLowerExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    const hook := self.lowerExprHook;
+    return hook(self, exprId, body, unitDecls, session, embedPool, idents);
+  }
+
+  /// Acyclic lvalue lowering entrypoint (wired by `expr_stmt.bindExprHooks`).
+  pub fn callLowerLValue(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<LValue, AllocError> {
+    const hook := self.lowerLValueHook;
+    return hook(self, exprId, body, unitDecls, session, embedPool, idents);
+  }
+
+  /// Marks what is lowered next as coming from `line` and `col` of chunk instance `chunk`.
+  pub fn locateAt(self: &mut Self, chunk: u32, line: u32, col: u32) {
+    if (!self.lines || line == 0 || chunk == Loc.NO_INSTANCE) {
+      return;
+    }
+    const file := ((u64)chunk + 1) << 48;
+    self.f.locate(file | (((u64)line << 24) | (u64)col));
+    return;
+  }
+
+  /// Returns `(size, alignment)` of `ty` (clamped to `>= 1`).
+  pub fn layoutOf(self: &Self, types: &TypeArena, ty: TypeId) -> Result<SizeAlign, AllocError> {
+    return targetSizeAlign(self._alloc, types, ty, &self.target);
+  }
+
+  /// True while lowering a synthetic closure or effect-thunk body, whose parameters and locals live in
+  /// `stmtExprLocalIds` / `stmtExprLocalAddrs`.
+  pub fn inClosureScope(self: &Self) -> bool {
+    return self.activeLambdaIdx != ~(u32)0 || self.activeEffectThunkIdx != ~(u32)0;
+  }
+
+  /// Resolves the byte offset of field `fieldIdx` within a record tag or struct type.
+  pub fn recordTagOrTyFieldOffset(
+    self: &Self,
+    types: &TypeArena,
+    tagId: TagId,
+    recordTy: TypeId,
+    fieldIdx: u32,
+  ) -> Result<u64, AllocError> {
+    resolvedTag := tagId;
+    if (!resolvedTag.isValid()) {
+      const uq := types.unbrandValue(types.desugarTypedef(recordTy));
+      if (!uq.isValid() || types.node(uq).kind != TypeKind.Tag) {
+        return .Ok(0);
+      }
+      resolvedTag = types.node(uq).tag;
+    }
+    match try Layout.layoutRecord(self._alloc, types, resolvedTag, &self.target) {
+      .Some(rlay) => {
+        const flays := rlay.fields.asSlice();
+        const fi := (usize)fieldIdx;
+        if (fi < flays.len) {
+          return .Ok(flays[fi].byteOffset);
+        }
+      },
+      .None => {},
+    };
+    return .Ok(0);
+  }
+
+  /// Computes C usual arithmetic conversion common type.
+  pub fn commonArithType(self: &Self, a: TypeId, b: TypeId, types: &TypeArena) -> TypeId {
+    if (isDecimalCType(types, a) || isDecimalCType(types, b)) {
+      const wa := types.decimalWidthBits(a);
+      const wb := types.decimalWidthBits(b);
+      return (wa >= wb) ? a : b;
+    }
+    const anyComplex := isComplexType(types, a) || isComplexType(types, b);
+    const ea := types.realTypeOf(a);
+    const eb := types.realTypeOf(b);
+    if (anyComplex || types.isBinaryRealFloating(ea) || types.isBinaryRealFloating(eb)) {
+      const realRes := match types.commonBinaryRealFloat(ea, eb, &self.target) {
+        .Some(ct) => ct,
+        .None => types.doubleType(),
+      };
+      if (anyComplex) {
+        return types.complexOfReal(realRes);
+      }
+      if (isImaginaryCType(types, a) && isImaginaryCType(types, b)) {
+        return types.imaginaryOfReal(realRes);
+      }
+      return realRes;
+    }
+    const wa := scalarBitWidth(types, a, &self.target);
+    const wb := scalarBitWidth(types, b, &self.target);
+    if (wa < (usize)32 && wb < (usize)32) {
+      return types.intType();
+    }
+    if (wa > wb) {
+      return a;
+    }
+    if (wb > wa) {
+      return b;
+    }
+    if (!isSignedCType(types, a, &self.target)) {
+      return a;
+    }
+    return b;
+  }
+
+  /// Helper emitting a C-ABI direct helper call with `args` and returning `retKind`.
+  pub fn emitSimpleCCall(
+    self: &mut Self,
+    sym: &[u8],
+    args: &[u64],
+    retKind: Kind,
+  ) -> Result<u64, AllocError> {
+    pAbis := try Vec<ParameterAbi>.withCapacity(self._alloc, args.len);
+    i: usize = 0;
+    while (i < args.len) {
+      try pAbis.push((ParameterAbi){
+        .extension = AbiExtension.None,
+        .byvalSize = 0,
+        .byvalAlignment = 0,
+        .sret = false,
+        .groupRemaining = 0,
+        .stackAlignment = 0,
+      });
+      i = i + (usize)1;
+    }
+    const abi := try self.f.addCallAbi(CallingConvention.C, AbiExtension.None, pAbis.asSlice());
+    return self.f.callWithAbi4(sym, args, retKind, Kind.unit(), Kind.unit(), Kind.unit(), abi);
+  }
+
+  /// Calls the deduplicated per-type drop glue `__vel_drop__<T>(addr)` if `types.hasDrop(ty)`.
+  pub fn emitCallDropGlue(self: &mut Self, addr: u64, ty: TypeId, types: &TypeArena) -> Result<bool, AllocError> {
+    if (addr == none() || !ty.isValid() || !types.hasDrop(ty) || !self.f.isOpen()) {
+      return .Ok(true);
+    }
+    const sym := try mangleDropGlueSymbol(self._alloc, ty, types);
+    const args: [1]u64 = { addr };
+    _ := try self.emitSimpleCCall(sym.asBytes(), args[..], Kind.unit());
+    return .Ok(true);
+  }
+
+  /// Emits drop code for one `DropEntry` (handling whole-object static drop, 1-byte `u8` dynamic
+  /// drop flag, and partial-field `u64` mask drops on non-`impl Drop` structs, `#6` §3.3).
+  pub fn emitDropEntry(self: &mut Self, entry: DropEntry, types: &TypeArena) -> Result<bool, AllocError> {
+    if (entry.addr == none() || !entry.ty.isValid() || !types.hasDrop(entry.ty) || !self.f.isOpen()) {
+      return .Ok(true);
+    }
+    if (entry.partialMask != 0) {
+      const uq := types.unbrandValue(entry.ty);
+      const n := types.node(uq);
+      if (n.kind == TypeKind.Tag) {
+        const rec := types.tagRecord(n.tag);
+        if (rec.kind == TagKind.Struct && !rec.isTaggedEnum) {
+          match try Layout.layoutRecord(self._alloc, types, n.tag, &self.target) {
+            .Some(rlay) => {
+              const fields := rec.fields.asSlice();
+              const flays := rlay.fields.asSlice();
+              fi: usize = 0;
+              while (fi < fields.len && fi < flays.len && fi < (usize)64) {
+                const bit := 1ULL << (u64)fi;
+                if ((entry.partialMask & bit) != 0 && !flays[fi].isBitField && types.hasDrop(fields[fi].ty)) {
+                  const fAddr := (flays[fi].byteOffset == 0)
+                  ? entry.addr
+                    : try self.f.offset(entry.addr, flays[fi].byteOffset);
+                  if (entry.flagAddr != none()) {
+                    const curMask := try self.f.load(Kind.integer(64), entry.flagAddr, 0, 8);
+                    const bitC := try self.f.integer(64, bit);
+                    const masked := try self.f.binary(Binary.And, curMask, bitC);
+                    const z64 := try self.f.integer(64, 0);
+                    const isLive := try self.f.compare(Predicate.Ne, masked, z64);
+                    const doBlk := try self.f.newBlock();
+                    const skipBlk := try self.f.newBlock();
+                    try self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
+                    self.f.startBlock(doBlk);
+                    try self.emitCallDropGlue(fAddr, fields[fi].ty, types);
+                    try self.f.jump(skipBlk);
+                    self.f.startBlock(skipBlk);
+                  } else {
+                    try self.emitCallDropGlue(fAddr, fields[fi].ty, types);
+                  }
+                }
+                fi = fi + (usize)1;
+              }
+            },
+            .None => {},
+          };
+          if (entry.flagAddr != none()) {
+            const z64 := try self.f.integer(64, 0);
+            try self.f.store(z64, entry.flagAddr, 0, 8);
+          }
+          return .Ok(true);
+        }
+      }
+    }
+    if (entry.flagAddr != none()) {
+      const flag := try self.f.load(Kind.integer(8), entry.flagAddr, 0, 1);
+      const z8 := try self.f.integer(8, 0);
+      const isLive := try self.f.compare(Predicate.Ne, flag, z8);
+      const doBlk := try self.f.newBlock();
+      const skipBlk := try self.f.newBlock();
+      try self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
+      self.f.startBlock(doBlk);
+      try self.f.store(z8, entry.flagAddr, 0, 1);
+      try self.emitCallDropGlue(entry.addr, entry.ty, types);
+      try self.f.jump(skipBlk);
+      self.f.startBlock(skipBlk);
+      return .Ok(true);
+    }
+    try self.emitCallDropGlue(entry.addr, entry.ty, types);
+    return .Ok(true);
+  }
+
+  /// Pushes a new lexical drop scope marker onto `dropScopeStarts`.
+  pub fn pushDropScope(self: &mut Self) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops) {
+      return .Ok(true);
+    }
+    const mark := self.dropEntries.len();
+    try self.dropScopeStarts.push(mark);
+    return .Ok(true);
+  }
+
+  /// Pops the innermost lexical drop scope, emitting LIFO drops if the current SSA block is open.
+  pub fn popDropScope(self: &mut Self, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || self.dropScopeStarts.len() == (usize)0) {
+      return .Ok(true);
+    }
+    const scopeStart := match self.dropScopeStarts.pop() {
+      .Some(value) => value,
+      .None => (usize)0,
+    };
+    if (self.f.isOpen()) {
+      i := self.dropEntries.len();
+      while (i > scopeStart) {
+        i = i - (usize)1;
+        const ent := self.dropEntries.asSlice()[i];
+        try self.emitDropEntry(ent, types);
+      }
+    }
+    while (self.dropEntries.len() > scopeStart) {
+      _ := self.dropEntries.pop();
+    }
+    return .Ok(true);
+  }
+
+  /// Unwinds live drop scopes from top down to `targetDepth` (LIFO) without mutating scope stacks.
+  pub fn emitUnwindDropsToDepth(self: &mut Self, targetDepth: usize, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen()) {
+      return .Ok(true);
+    }
+    const scopeCount := self.dropScopeStarts.len();
+    stopIdx: usize = 0;
+    if (targetDepth == (usize)0) {
+      stopIdx = 0;
+    } else if (targetDepth < scopeCount) {
+      stopIdx = self.dropScopeStarts.asSlice()[targetDepth];
+    } else {
+      stopIdx = self.dropEntries.len();
+    }
+    i := self.dropEntries.len();
+    while (i > stopIdx) {
+      i = i - (usize)1;
+      const ent := self.dropEntries.asSlice()[i];
+      try self.emitDropEntry(ent, types);
+    }
+    return .Ok(true);
+  }
+
+  /// Drops statement-level unconsumed `Drop` temporaries accumulated since `tempStart` (LIFO) and pops them.
+  pub fn emitTempDropsSince(self: &mut Self, tempStart: usize, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops) {
+      return .Ok(true);
+    }
+    const curLen := self.tempDrops.len();
+    if (curLen <= tempStart) {
+      return .Ok(true);
+    }
+    if (self.f.isOpen()) {
+      i := curLen;
+      while (i > tempStart) {
+        i = i - (usize)1;
+        const ent := self.tempDrops.asSlice()[i];
+        try self.emitDropEntry(ent, types);
+      }
+    }
+    while (self.tempDrops.len() > tempStart) {
+      _ := self.tempDrops.pop();
+    }
+    return .Ok(true);
+  }
+
+  /// Drops all currently active temporaries (LIFO) without mutating `tempDrops` (for early-exit paths).
+  pub fn emitActiveTempDropsNoPop(self: &mut Self, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen()) {
+      return .Ok(true);
+    }
+    i := self.tempDrops.len();
+    while (i > (usize)0) {
+      i = i - (usize)1;
+      const ent := self.tempDrops.asSlice()[i];
+      try self.emitDropEntry(ent, types);
+    }
+    return .Ok(true);
+  }
+
+  /// Marks `body.localDecls[lid]` live in its dynamic drop flag (1-byte `u8` or `u64` field mask).
+  pub fn setLocalDropFlagLive(self: &mut Self, lid: usize, ty: TypeId, types: &TypeArena) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen() || lid >= self.localDropFlags.len()) {
+      return .Ok(true);
+    }
+    const flagAddr := self.localDropFlags.asSlice()[lid];
+    if (flagAddr == none()) {
+      return .Ok(true);
+    }
+    const pMask: u64 = (lid < self.localPartialMasks.len()) ? self.localPartialMasks.asSlice()[lid] : 0ULL;
+    if (pMask != 0) {
+      const fullMask := allDropFieldsMask(types, ty);
+      const v := try self.f.integer(64, fullMask);
+      try self.f.store(v, flagAddr, 0, 8);
+    } else {
+      const one8 := try self.f.integer(8, 1);
+      try self.f.store(one8, flagAddr, 0, 1);
+    }
+    return .Ok(true);
+  }
+
+  /// Clears `body.localDecls[lid]`'s dynamic drop flag to `0`.
+  pub fn clearLocalDropFlag(self: &mut Self, lid: usize) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen() || lid >= self.localDropFlags.len()) {
+      return .Ok(true);
+    }
+    const flagAddr := self.localDropFlags.asSlice()[lid];
+    if (flagAddr == none()) {
+      return .Ok(true);
+    }
+    const pMask: u64 = (lid < self.localPartialMasks.len()) ? self.localPartialMasks.asSlice()[lid] : 0ULL;
+    if (pMask != 0) {
+      const z64 := try self.f.integer(64, 0);
+      try self.f.store(z64, flagAddr, 0, 8);
+    } else {
+      const z8 := try self.f.integer(8, 0);
+      try self.f.store(z8, flagAddr, 0, 1);
+    }
+    return .Ok(true);
+  }
+
+  /// Updates the dynamic `u8` drop flag of a `stmtExprLocal` or `MatchBinding` local in `dropEntries`.
+  pub fn setStmtLocalDropFlag(self: &mut Self, stmtDeclId: u32, live: bool) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen() || stmtDeclId == NO_DECL) {
+      return .Ok(true);
+    }
+    i := self.dropEntries.len();
+    while (i > (usize)0) {
+      i = i - (usize)1;
+      const ent := self.dropEntries.asSlice()[i];
+      if (ent.stmtLocalId == stmtDeclId && ent.flagAddr != none()) {
+        const v := try self.f.integer(8, live ? 1ULL : 0ULL);
+        try self.f.store(v, ent.flagAddr, 0, 1);
+        return .Ok(true);
+      }
+    }
+    return .Ok(true);
+  }
+
+  /// Clears the dynamic drop flag (or single field bit for partial-move structs) when a non-`Copy`
+  /// local or struct field is moved (`#6` §3.3).
+  pub fn clearDropFlagOnMoveExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.f.isOpen() || exprId == NO_EXPR) {
+      return .Ok(true);
+    }
+    const innerId := unwrapMoveAndBrandExpr(body, exprId);
+    if (innerId == NO_EXPR) {
+      return .Ok(true);
+    }
+    const ex := body.typed.getExpr(innerId);
+    if (ex.kind == ExprKind.CaptureRef && self.activeEffectThunkIdx != ~(u32)0 && !types.isCopy(ex.ty)) {
+      const th := body.typed.getEffectThunk(self.activeEffectThunkIdx);
+      if (th.kind == EffectThunkKind.Block && th.envTy.isValid() && types.hasDrop(th.envTy)
+        && (usize)ex.rhs < th.captures.len()) {
+        const tcap := th.captures.asSlice()[(usize)ex.rhs];
+        if (tcap.byValue && tcap.envFieldIdx < 64) {
+          const maskIdx := (u32)th.captures.len();
+          const maskOff := try self.recordTagOrTyFieldOffset(types, th.envTagId, th.envTy, maskIdx);
+          const maskAddr := (maskOff == 0) ? self.envParamVal : try self.f.offset(self.envParamVal, maskOff);
+          const curMask := try self.f.load(Kind.integer(64), maskAddr, 0, 8);
+          const clrC := try self.f.integer(64, ~(1ULL << (u64)tcap.envFieldIdx));
+          const nextMask := try self.f.binary(Binary.And, curMask, clrC);
+          try self.f.store(nextMask, maskAddr, 0, 8);
+        }
+      }
+      return .Ok(true);
+    }
+    if (!self.hasActiveDrops) {
+      return .Ok(true);
+    }
+    if (ex.kind == ExprKind.DeclRef && ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
+      if (!types.isCopy(ex.ty)) {
+        if ((ex.declId & 0x80000000U) != 0 || self.inClosureScope()) {
+          try self.setStmtLocalDropFlag(ex.declId, false);
+        } else {
+          try self.clearLocalDropFlag((usize)ex.declId);
+        }
+      }
+      return .Ok(true);
+    }
+    if (ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR && !types.isCopy(ex.ty)) {
+      const baseId := unwrapMoveAndBrandExpr(body, ex.lhs);
+      if (baseId != NO_EXPR) {
+        const baseEx := body.typed.getExpr(baseId);
+        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
+          && (baseEx.declId & 0x80000000U) == 0 && !self.inClosureScope()) {
+          const lid := (usize)baseEx.declId;
+          if (lid < self.localDropFlags.len() && lid < self.localPartialMasks.len()) {
+            const flagAddr := self.localDropFlags.asSlice()[lid];
+            const pMask := self.localPartialMasks.asSlice()[lid];
+            if (flagAddr != none() && pMask != 0) {
+              const fi := resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents);
+              if (fi < 64) {
+                const cur := try self.f.load(Kind.integer(64), flagAddr, 0, 8);
+                const clearC := try self.f.integer(64, ~(1ULL << (u64)fi));
+                const next := try self.f.binary(Binary.And, cur, clearC);
+                try self.f.store(next, flagAddr, 0, 8);
+              }
+            }
+          }
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  /// Sets the dynamic drop flag (or single field bit for partial-move structs) to live when an
+  /// assignment initializes or re-initializes a local or struct field.
+  pub fn setDropFlagOnAssignLhs(
+    self: &mut Self,
+    lhsExprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.hasActiveDrops || !self.f.isOpen() || lhsExprId == NO_EXPR) {
+      return .Ok(true);
+    }
+    const innerId := unwrapMoveAndBrandExpr(body, lhsExprId);
+    if (innerId == NO_EXPR) {
+      return .Ok(true);
+    }
+    const ex := body.typed.getExpr(innerId);
+    if (ex.kind == ExprKind.DeclRef && ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
+      if ((ex.declId & 0x80000000U) != 0 || self.inClosureScope()) {
+        try self.setStmtLocalDropFlag(ex.declId, true);
+      } else {
+        try self.setLocalDropFlagLive((usize)ex.declId, ex.ty, types);
+      }
+      return .Ok(true);
+    }
+    if (ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR) {
+      const baseId := unwrapMoveAndBrandExpr(body, ex.lhs);
+      if (baseId != NO_EXPR) {
+        const baseEx := body.typed.getExpr(baseId);
+        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
+          && (baseEx.declId & 0x80000000U) == 0 && !self.inClosureScope()) {
+          const lid := (usize)baseEx.declId;
+          if (lid < self.localDropFlags.len() && lid < self.localPartialMasks.len()) {
+            const flagAddr := self.localDropFlags.asSlice()[lid];
+            const pMask := self.localPartialMasks.asSlice()[lid];
+            if (flagAddr != none() && pMask != 0) {
+              const fi := resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents);
+              if (fi < 64) {
+                const cur := try self.f.load(Kind.integer(64), flagAddr, 0, 8);
+                const setC := try self.f.integer(64, 1ULL << (u64)fi);
+                const next := try self.f.binary(Binary.Or, cur, setC);
+                try self.f.store(next, flagAddr, 0, 8);
+              }
+            }
+          }
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  /// Records `exprId` as a statement-level unconsumed `Drop` temporary if listed in `body.dropPlan.tempDropExprs`.
+  pub fn maybeRecordTempDrop(
+    self: &mut Self,
+    exprId: u32,
+    val: u64,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    if (!self.hasTempDrops || exprId == NO_EXPR || val == none() || !self.f.isOpen()) {
+      return .Ok(true);
+    }
+    if (!isPlannedTempDropExpr(body, exprId)) {
+      return .Ok(true);
+    }
+    const ex := body.typed.getExpr(exprId);
+    if (!types.hasDrop(ex.ty)) {
+      return .Ok(true);
+    }
+    addr := val;
+    if (!self.f.kindOf(val).isAddress()) {
+      const lay := try self.layoutOf(types, ex.ty);
+      const slot := try self.f.slotOf(lay.size, lay.align);
+      try self.f.store(val, slot, 0, (usize)lay.align);
+      addr = slot;
+    }
+    try self.tempDrops.push((DropEntry){
+      .addr = addr,
+      .ty = ex.ty,
+      .localId = NO_DECL,
+      .flagAddr = none(),
+      .partialMask = 0,
+      .stmtLocalId = NO_DECL,
+    });
+    return .Ok(true);
+  }
+}

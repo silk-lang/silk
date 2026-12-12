@@ -1,0 +1,583 @@
+//! Fast Bitset NLL Borrow Checker (`lang.borrow_check`).
+//!
+//! Barrel module re-exporting the full Stage 0 `lang.BorrowCheck` public API across four acyclic
+//! submodules:
+//! - `lang.borrow_check.cfg`: diagnostics, telemetry, place tree, loans, CFG ops, bitsets, RPO, `SolvedMeta`
+//! - `lang.borrow_check.init_drop`: Pass 1 init / move / partial-move / re-init / `DropPlan` elaboration
+//! - `lang.borrow_check.loans`: Pass 2 origin + backward NLL liveness & Pass 3 conflict/escape solver
+//! - `lang.borrow_check.lower`: O(1) trivial-body skip, `TypedBody` -> `BorrowCfg` lowering, `checkTypedBody`
+pub import lang.borrow_check.cfg {
+  BorrowBlock,
+  BorrowCfg,
+  BorrowCheckResult,
+  BorrowDiagKind,
+  BorrowFinding,
+  BorrowOp,
+  BorrowOpKind,
+  BorrowPercentiles,
+  BorrowSigSummary,
+  BorrowStats,
+  FieldOriginEdge,
+  Loan,
+  LoanKind,
+  NO_BLOCK,
+  NO_FIELD,
+  NO_LOAN,
+  NO_PLACE,
+  NO_SIG,
+  NO_SLOT,
+  ParamStoreEdge,
+  PlaceNode,
+  ProjKind,
+  computePercentiles,
+  elapsedNs,
+  formatBorrowFindingDetail,
+  makeFinding,
+  placesOverlap,
+}
+pub import lang.borrow_check.loans { solveBorrowCfg, solveBorrowCfgWithTiming }
+pub import lang.borrow_check.lower {
+  buildCfgFromTypedBody,
+  checkTypedBody,
+  isTrivialTypedBody,
+  typeNeedsBorrowCheck,
+}
+
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import lang.diag { DiagCode }
+import lang.module_graph { ModuleImportEdge }
+import lang.module_interface { ModuleInterface }
+import lang.parser { DeclSession, VelParseConfig, parseUnitWithVel }
+import lang.scope { BodyScope }
+import lang.stmt { OverwriteDropKind, TypedBody, parseFunctionBody }
+import lang.token_stream { lexVelUnit }
+import lang.typed_tree { Span }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+import std.time { Instant }
+
+fn makeTestSpan(line: u32, col: u32) -> Span {
+  return (Span){
+    .chunkInstance = 0,
+    .tokenIndex = line,
+    .line = line,
+    .col = col,
+    .endLine = line,
+    .endCol = col + 1,
+  };
+}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if (needle.len == 0) {
+    return true;
+  }
+  if (haystack.len < needle.len) {
+    return false;
+  }
+  limit := haystack.len - needle.len;
+  i: usize = 0;
+  while (i <= limit) {
+    ok: bool = true;
+    j: usize = 0;
+    while (j < needle.len) {
+      if (haystack[i + j] != needle[j]) {
+        ok = false;
+        break;
+      }
+      j = j + 1;
+    }
+    if (ok) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn hasFindingKind(res: &BorrowCheckResult, kind: BorrowDiagKind) -> bool {
+  fs := res.findings.asSlice();
+  i: usize = 0;
+  while (i < fs.len) {
+    if (fs[i].kind == kind) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn hasFindingCode(res: &BorrowCheckResult, code: DiagCode) -> bool {
+  fs := res.findings.asSlice();
+  i: usize = 0;
+  while (i < fs.len) {
+    if (fs[i].code == code) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+owned struct VelCheckSummary {
+  pub bodyCount: usize,
+  pub findingCodes: Vec<DiagCode>,
+  pub findingKinds: Vec<BorrowDiagKind>,
+  pub hasAnyDrops: bool,
+  pub overwriteStaticDrops: usize,
+  pub overwriteFlagDrops: usize,
+  pub skippedTrivialCount: usize,
+  pub singleWordCount: usize,
+  pub multiWordCount: usize,
+};
+
+fn checkVelSourceBodies(a: AllocRef, src: &[u8], strictUnsafe: bool) -> VelCheckSummary {
+  const mode := LanguageMode.defaultMode();
+  const target := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  idents := expectOk(IdentTable.new(a));
+  chunkPool := ChunkPool.new(a);
+  embedPool := EmbedPool.new(a);
+  const mainPath: &[u8] = "bc_test.vel";
+  const pp := expectOk(lexVelUnit(a, mainPath, src, &mut chunkPool, &mut idents));
+  session := expectOk(DeclSession.make(a, true));
+  const modName: &[u8] = "bc_test";
+  modPath := expectOk(ByteBuf.fromSlice(a, modName));
+  velCfg := (VelParseConfig){
+    .enabled = true,
+    .strictUnsafe = strictUnsafe,
+    .modulePath = modPath,
+    .moduleId = 0,
+    .isEntry = true,
+    .velOptLevel = 0,
+    .velDebugInfo = false,
+    .velIsTestBuild = false,
+    .velCfgFlags = Vec<ByteBuf>.new(a),
+  };
+  const noImports: [0]ModuleImportEdge = {};
+  const noIfaces: [0]ModuleInterface = {};
+  const noModIds: [0]u32 = {};
+  const parsed := expectOk(parseUnitWithVel(
+    a,
+    pp.unitChunks.asSlice(),
+    mode,
+    &target,
+    true,
+    ContentHash.of(src),
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &mut idents,
+    &velCfg,
+    noImports[..],
+    noIfaces[..],
+    noModIds[..]
+    ));
+  expectEqual(parsed.errorCount, 0ULL);
+
+  bodyScope := expectOk(BodyScope.new(a));
+  const bRecs := parsed.typed.bodies.asSlice();
+  const decls := parsed.typed.decls.asSlice();
+  out := (VelCheckSummary){
+    .bodyCount = bRecs.len,
+    .findingCodes = Vec<DiagCode>.new(a),
+    .findingKinds = Vec<BorrowDiagKind>.new(a),
+    .hasAnyDrops = false,
+    .overwriteStaticDrops = 0,
+    .overwriteFlagDrops = 0,
+    .skippedTrivialCount = 0,
+    .singleWordCount = 0,
+    .multiWordCount = 0,
+  };
+  bi: usize = 0;
+  while (bi < bRecs.len) {
+    const fDecl := parsed.typed.getDecl(bRecs[bi].declId);
+    const tb := expectOk(parseFunctionBody(
+      a,
+      pp.unitChunks.asSlice(),
+      &bRecs[bi],
+      fDecl,
+      &parsed.scope,
+      &mut bodyScope,
+      mode,
+      &target,
+      true,
+      &mut session,
+      &chunkPool,
+      &embedPool,
+      &idents
+      ));
+    expectEqual(tb.errorCount, 0ULL);
+    const res := expectOk(checkTypedBody(a, &tb, decls, &session.types, strictUnsafe, false));
+    if (res.skippedTrivial) {
+      out.skippedTrivialCount = out.skippedTrivialCount + 1;
+    } else if (res.usedSingleWord) {
+      out.singleWordCount = out.singleWordCount + 1;
+    } else {
+      out.multiWordCount = out.multiWordCount + 1;
+    }
+    if (res.dropPlan.hasAnyDrops) {
+      out.hasAnyDrops = true;
+    }
+    ods := res.dropPlan.overwriteDrops.asSlice();
+    oi: usize = 0;
+    while (oi < ods.len) {
+      if (ods[oi].kind == OverwriteDropKind.StaticDrop) {
+        out.overwriteStaticDrops = out.overwriteStaticDrops + 1;
+      } else if (ods[oi].kind == OverwriteDropKind.FlagDrop) {
+        out.overwriteFlagDrops = out.overwriteFlagDrops + 1;
+      }
+      oi = oi + 1;
+    }
+    fs := res.findings.asSlice();
+    fi: usize = 0;
+    while (fi < fs.len) {
+      _ := expectOk(out.findingCodes.push(fs[fi].code));
+      _ := expectOk(out.findingKinds.push(fs[fi].kind));
+      fi = fi + 1;
+    }
+    bi = bi + 1;
+  }
+  return out;
+}
+
+fn summaryHasCode(s: &VelCheckSummary, code: DiagCode) -> bool {
+  cs := s.findingCodes.asSlice();
+  i: usize = 0;
+  while (i < cs.len) {
+    if (cs[i] == code) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+test "lang.borrow_check direct CFG: use-before-init, use-after-move, and 3-span detail formatting" {
+  a := testAlloc();
+
+  // 1. UseBeforeInit (`V0069`)
+  cfgUbi := BorrowCfg.make(a);
+  b0 := expectOk(cfgUbi.newBlock());
+  x := expectOk(cfgUbi.addLocal(false, true, false, false, 0));
+  _ := expectOk(cfgUbi.emitRead(b0, x, makeTestSpan(10, 3)));
+  cfgUbi.markExit(b0);
+  resUbi := expectOk(solveBorrowCfg(a, &mut cfgUbi));
+  expectTrue(resUbi.usedSingleWord);
+  expectTrue(hasFindingKind(&resUbi, BorrowDiagKind.UseBeforeInit));
+  expectTrue(hasFindingCode(&resUbi, DiagCode.UseBeforeInit));
+
+  // 2. UseAfterMove (`DiagCode.UseAfterMove`) + 3-span detail string
+  cfgUam := BorrowCfg.make(a);
+  mb0 := expectOk(cfgUam.newBlock());
+  src := expectOk(cfgUam.addLocal(false, false, false, false, 0));
+  dst := expectOk(cfgUam.addLocal(false, false, false, false, 0));
+  _ := expectOk(cfgUam.emitInit(mb0, src, makeTestSpan(2, 1)));
+  _ := expectOk(cfgUam.emitMove(mb0, dst, src, makeTestSpan(3, 5)));
+  _ := expectOk(cfgUam.emitRead(mb0, src, makeTestSpan(4, 9)));
+  cfgUam.markExit(mb0);
+  resUam := expectOk(solveBorrowCfg(a, &mut cfgUam));
+  expectTrue(resUam.usedSingleWord);
+  expectTrue(hasFindingKind(&resUam, BorrowDiagKind.UseAfterMove));
+  expectTrue(hasFindingCode(&resUam, DiagCode.UseAfterMove));
+
+  const detail := expectOk(formatBorrowFindingDetail(a, &resUam.findings.asSlice()[0]));
+  const expectedMoved: &[u8] = "use of moved value";
+  const expectedLine: &[u8] = "value moved at line 3:5";
+  expectTrue(containsBytes(detail.asBytes(), expectedMoved));
+  expectTrue(containsBytes(detail.asBytes(), expectedLine));
+}
+
+test "lang.borrow_check direct CFG: exclusive &mut conflict, field-disjoint borrows, and placesOverlap" {
+  a := testAlloc();
+
+  // 1. Exclusive &mut borrow conflict while shared borrow is still live
+  cfgConflict := BorrowCfg.make(a);
+  b0 := expectOk(cfgConflict.newBlock());
+  x := expectOk(cfgConflict.addLocal(false, true, false, false, 0));
+  r1 := expectOk(cfgConflict.addLocal(false, true, false, true, 0));
+  r2 := expectOk(cfgConflict.addLocal(false, false, false, true, 0));
+  _ := expectOk(cfgConflict.emitInit(b0, x, makeTestSpan(1, 1)));
+  _ := expectOk(cfgConflict.emitBorrow(b0, r1, x, LoanKind.Shared, makeTestSpan(2, 3)));
+  _ := expectOk(cfgConflict.emitBorrow(b0, r2, x, LoanKind.Mut, makeTestSpan(3, 3)));
+  _ := expectOk(cfgConflict.emitRead(b0, r2, makeTestSpan(4, 3)));
+  _ := expectOk(cfgConflict.emitRead(b0, r1, makeTestSpan(5, 3)));
+  cfgConflict.markExit(b0);
+  resConflict := expectOk(solveBorrowCfg(a, &mut cfgConflict));
+  expectTrue(resConflict.usedSingleWord);
+  expectTrue(hasFindingKind(&resConflict, BorrowDiagKind.MutBorrowWhileBorrowed));
+  expectTrue(hasFindingCode(&resConflict, DiagCode.BorrowConflict));
+  expectEqual(resConflict.findings.asSlice()[0].borrowSpan.line, (u32)2);
+  expectEqual(resConflict.findings.asSlice()[0].laterUseSpan.line, (u32)5);
+
+  const detail := expectOk(formatBorrowFindingDetail(a, &resConflict.findings.asSlice()[0]));
+  const laterTxt: &[u8] = "borrow later used at line 5:3";
+  expectTrue(containsBytes(detail.asBytes(), laterTxt));
+
+  // 2. Field-disjoint &mut borrows of s.a and s.b simultaneously live -> OK
+  cfgDisjoint := BorrowCfg.make(a);
+  db0 := expectOk(cfgDisjoint.newBlock());
+  s := expectOk(cfgDisjoint.addLocal(false, true, false, false, 2));
+  sa := expectOk(cfgDisjoint.internField(s, 0, true, false, false, 0));
+  sb := expectOk(cfgDisjoint.internField(s, 1, true, false, false, 0));
+  ra := expectOk(cfgDisjoint.addLocal(false, false, false, true, 0));
+  rb := expectOk(cfgDisjoint.addLocal(false, false, false, true, 0));
+  dRa := expectOk(cfgDisjoint.internDeref(ra, true, false, false, 0));
+  expectTrue(placesOverlap(cfgDisjoint.places.asSlice(), s, sa));
+  expectFalse(placesOverlap(cfgDisjoint.places.asSlice(), sa, sb));
+  expectFalse(placesOverlap(cfgDisjoint.places.asSlice(), ra, dRa));
+  _ := expectOk(cfgDisjoint.emitInit(db0, s, makeTestSpan(1, 1)));
+  _ := expectOk(cfgDisjoint.emitBorrow(db0, ra, sa, LoanKind.Mut, makeTestSpan(2, 1)));
+  _ := expectOk(cfgDisjoint.emitBorrow(db0, rb, sb, LoanKind.Mut, makeTestSpan(3, 1)));
+  _ := expectOk(cfgDisjoint.emitRead(db0, ra, makeTestSpan(4, 1)));
+  _ := expectOk(cfgDisjoint.emitRead(db0, rb, makeTestSpan(5, 1)));
+  cfgDisjoint.markExit(db0);
+  resDisjoint := expectOk(solveBorrowCfg(a, &mut cfgDisjoint));
+  expectTrue(resDisjoint.usedSingleWord);
+  expectEqual(resDisjoint.findings.len(), (usize)0);
+}
+
+test "lang.borrow_check direct CFG: dangling return, stack-env escape, and &mut deref overwrite-drop" {
+  a := testAlloc();
+
+  // 1. Return reference to stack local -> DanglingReturn (`BorrowEscapesScope`)
+  cfgRet := BorrowCfg.make(a);
+  b0 := expectOk(cfgRet.newBlock());
+  loc := expectOk(cfgRet.addLocal(false, true, false, false, 0));
+  r := expectOk(cfgRet.addLocal(false, true, false, true, 0));
+  _ := expectOk(cfgRet.emitInit(b0, loc, makeTestSpan(1, 1)));
+  _ := expectOk(cfgRet.emitBorrow(b0, r, loc, LoanKind.Shared, makeTestSpan(2, 1)));
+  _ := expectOk(cfgRet.emitReturn(b0, r, makeTestSpan(3, 1)));
+  resRet := expectOk(solveBorrowCfg(a, &mut cfgRet));
+  expectTrue(hasFindingKind(&resRet, BorrowDiagKind.DanglingReturn));
+  expectTrue(hasFindingCode(&resRet, DiagCode.BorrowEscapesScope));
+
+  // 2. Stack-env closure escaping via return -> StackEnvEscape
+  cfgEnv := BorrowCfg.make(a);
+  eb0 := expectOk(cfgEnv.newBlock());
+  clo := expectOk(cfgEnv.addLocal(false, false, false, true, 0));
+  const noCaps: [0]u32 = {};
+  _ := expectOk(cfgEnv.emitClosurePack(eb0, clo, true, noCaps[..], makeTestSpan(5, 1)));
+  _ := expectOk(cfgEnv.emitReturn(eb0, clo, makeTestSpan(6, 1)));
+  resEnv := expectOk(solveBorrowCfg(a, &mut cfgEnv));
+  expectTrue(hasFindingKind(&resEnv, BorrowDiagKind.StackEnvEscape));
+  expectTrue(hasFindingCode(&resEnv, DiagCode.ClosureOrEffectEscapesStack));
+
+  // 3. Phase 0 #227: &mut deref field overwrite-drop for loan-bearing Drop type via emitStoreDeref
+  cfgDrop := BorrowCfg.make(a);
+  db0 := expectOk(cfgDrop.newBlock());
+  paramP := expectOk(cfgDrop.addLocal(true, false, false, true, 0));
+  nextVal := expectOk(cfgDrop.addLocal(true, false, true, true, 0));
+  derefP := expectOk(cfgDrop.internDeref(paramP, false, true, true, 1));
+  derefField := expectOk(cfgDrop.internField(derefP, 0, false, true, true, 0));
+  _ := expectOk(cfgDrop.emitInit(db0, paramP, makeTestSpan(1, 1)));
+  _ := expectOk(cfgDrop.emitInit(db0, nextVal, makeTestSpan(1, 10)));
+  _ := expectOk(cfgDrop.emitParamOrigin(db0, paramP, 0, makeTestSpan(1, 1)));
+  _ := expectOk(cfgDrop.emitParamOrigin(db0, nextVal, 1, makeTestSpan(1, 10)));
+  _ := expectOk(cfgDrop.emitStoreDeref(db0, derefField, nextVal, 42, makeTestSpan(2, 3)));
+  cfgDrop.markExit(db0);
+  resDrop := expectOk(solveBorrowCfg(a, &mut cfgDrop));
+  expectEqual(resDrop.findings.len(), (usize)0);
+  expectTrue(resDrop.dropPlan.hasAnyDrops);
+  expectEqual(resDrop.dropPlan.overwriteDrops.len(), (usize)1);
+  expectEqual(resDrop.dropPlan.overwriteDrops.asSlice()[0].exprId, (u32)42);
+  expectEqual(resDrop.dropPlan.overwriteDrops.asSlice()[0].kind, OverwriteDropKind.StaticDrop);
+}
+
+test "lang.borrow_check direct CFG: multi-word fallback (>64 places) and telemetry stats" {
+  a := testAlloc();
+  cfg := BorrowCfg.make(a);
+  b0 := expectOk(cfg.newBlock());
+
+  // Allocate 72 places so nPlaces > 64 triggers multi-word fallback (`usedSingleWord == false`).
+  i: u32 = 0;
+  while (i < 66) {
+    p := expectOk(cfg.addLocal(false, true, false, false, 0));
+    _ := expectOk(cfg.emitInit(b0, p, makeTestSpan(1, 1)));
+    i = i + 1;
+  }
+  // Place 66 & 67 (word 1): UseAfterMove
+  mvSrc := expectOk(cfg.addLocal(false, false, false, false, 0));
+  mvDst := expectOk(cfg.addLocal(false, false, false, false, 0));
+  _ := expectOk(cfg.emitInit(b0, mvSrc, makeTestSpan(10, 1)));
+  _ := expectOk(cfg.emitMove(b0, mvDst, mvSrc, makeTestSpan(11, 1)));
+  _ := expectOk(cfg.emitRead(b0, mvSrc, makeTestSpan(12, 1)));
+
+  // Place 68, 69, 70 (word 1): exclusive &mut conflict while shared borrow is live
+  bx := expectOk(cfg.addLocal(false, true, false, false, 0));
+  br1 := expectOk(cfg.addLocal(false, true, false, true, 0));
+  br2 := expectOk(cfg.addLocal(false, false, false, true, 0));
+  _ := expectOk(cfg.emitInit(b0, bx, makeTestSpan(20, 1)));
+  _ := expectOk(cfg.emitBorrow(b0, br1, bx, LoanKind.Shared, makeTestSpan(21, 1)));
+  _ := expectOk(cfg.emitBorrow(b0, br2, bx, LoanKind.Mut, makeTestSpan(22, 1)));
+  _ := expectOk(cfg.emitRead(b0, br2, makeTestSpan(23, 1)));
+  _ := expectOk(cfg.emitRead(b0, br1, makeTestSpan(24, 1)));
+
+  // Place 71 (word 1): clean init + read (no false positive)
+  okP := expectOk(cfg.addLocal(false, true, false, false, 0));
+  _ := expectOk(cfg.emitInit(b0, okP, makeTestSpan(30, 1)));
+  _ := expectOk(cfg.emitRead(b0, okP, makeTestSpan(31, 1)));
+  cfg.markExit(b0);
+
+  res := expectOk(solveBorrowCfgWithTiming(a, &mut cfg, true));
+  expectFalse(res.usedSingleWord);
+  expectEqual(res.numPlaces, (u32)72);
+  expectTrue(hasFindingKind(&res, BorrowDiagKind.UseAfterMove));
+  expectTrue(hasFindingKind(&res, BorrowDiagKind.MutBorrowWhileBorrowed));
+
+  // Verify BorrowStats, mergeFrom, computePercentiles, elapsedNs
+  stats1 := BorrowStats.empty(a);
+  _ := expectOk(stats1.recordResult(&res));
+  expectEqual(stats1.bodiesTotal, 1ULL);
+  expectEqual(stats1.bodiesChecked, 1ULL);
+  expectEqual(stats1.multiWordBodies, 1ULL);
+  expectEqual(stats1.singleWordBodies, 0ULL);
+
+  stats2 := BorrowStats.new(a);
+  _ := expectOk(stats2.mergeFrom(&stats1));
+  expectEqual(stats2.multiWordBodies, 1ULL);
+  expectEqual(stats2.checkedBodyNs.len(), (usize)1);
+
+  samples: [4]u64 = { 400, 100, 300, 200 };
+  pct := expectOk(computePercentiles(a, samples[..]));
+  expectEqual(pct.p50Ns, 200ULL);
+  expectEqual(pct.maxNs, 400ULL);
+
+  t0: Instant = { .ns = 1000 };
+  t1: Instant = { .ns = 1250 };
+  expectEqual(elapsedNs(&t0, &t1), 250ULL);
+  expectEqual(elapsedNs(&t1, &t0), 0ULL);
+}
+
+test "lang.borrow_check e2e Vel: use-before-init, use-after-move, and static const local OK (#227)" {
+  a := testAlloc();
+
+  const srcUbi: &[u8] = "fn f() -> i32 {\n  x: i32;\n  return x;\n}\n";
+  sUbi := checkVelSourceBodies(a, srcUbi, false);
+  expectTrue(summaryHasCode(&sUbi, DiagCode.UseBeforeInit));
+
+  const srcUam: &[u8] =
+  "owned struct Box { v: i32, };\n"
+  "fn f() -> i32 {\n"
+  "  a: Box = { 1 };\n"
+  "  b := a;\n"
+  "  return a.v + b.v;\n"
+  "}\n";
+  sUam := checkVelSourceBodies(a, srcUam, false);
+  expectTrue(summaryHasCode(&sUam, DiagCode.UseAfterMove));
+
+  const srcStaticConst: &[u8] =
+  "fn f(i: usize) -> i32 {\n"
+  "  static const tbl: [2]i32 = { 10, 32 };\n"
+  "  return tbl[i & 1];\n"
+  "}\n";
+  sStatic := checkVelSourceBodies(a, srcStaticConst, false);
+  expectEqual(sStatic.findingCodes.len(), (usize)0);
+}
+
+test "lang.borrow_check e2e Vel: exclusive &mut conflict, field-disjoint borrows OK, and dangling return" {
+  a := testAlloc();
+
+  const srcConflict: &[u8] =
+  "fn f() -> i32 {\n"
+  "  x: i32 = 1;\n"
+  "  r1: &i32 = &x;\n"
+  "  r2: &mut i32 = &mut x;\n"
+  "  *r2 = 2;\n"
+  "  return *r1;\n"
+  "}\n";
+  sConf := checkVelSourceBodies(a, srcConflict, false);
+  expectTrue(summaryHasCode(&sConf, DiagCode.BorrowConflict));
+
+  const srcDisjoint: &[u8] =
+  "struct Pair { a: i32, b: i32, };\n"
+  "fn f() -> i32 {\n"
+  "  p: Pair = { 1, 2 };\n"
+  "  ra: &mut i32 = &mut p.a;\n"
+  "  rb: &mut i32 = &mut p.b;\n"
+  "  *ra = 10;\n"
+  "  *rb = 20;\n"
+  "  return *ra + *rb;\n"
+  "}\n";
+  sDisj := checkVelSourceBodies(a, srcDisjoint, false);
+  expectEqual(sDisj.findingCodes.len(), (usize)0);
+
+  const srcEscape: &[u8] =
+  "fn bad(y: &i32) -> &i32 {\n"
+  "  x: i32 = 1;\n"
+  "  return &x;\n"
+  "}\n";
+  sEsc := checkVelSourceBodies(a, srcEscape, false);
+  expectTrue(summaryHasCode(&sEsc, DiagCode.BorrowEscapesScope));
+}
+
+test "lang.borrow_check e2e Vel: &mut field/deref overwrite-drop DropPlan elaboration (#227)" {
+  a := testAlloc();
+  const src: &[u8] =
+  "struct Holder<'a> { p: &'a i32, };\n"
+  "impl<'a> Drop for Holder<'a> {\n"
+  "  fn drop(self: &mut Self) {}\n"
+  "}\n"
+  "struct Boxed<'a> { h: Holder<'a>, };\n"
+  "fn overwrite<'a>(b: &mut Boxed<'a>, next: Holder<'a>) {\n"
+  "  b.h = next;\n"
+  "}\n";
+  s := checkVelSourceBodies(a, src, false);
+  expectEqual(s.findingCodes.len(), (usize)0);
+  expectTrue(s.hasAnyDrops);
+  expectTrue(s.overwriteStaticDrops >= 1);
+}
+
+test "lang.borrow_check e2e Vel: if let / while let and borrowed match scrutinees (#221)" {
+  a := testAlloc();
+
+  // 1. Repeated `if let` and `while let` over `&mut Option<i32>` without spurious move error
+  const srcOk: &[u8] =
+  "fn bump(opt: &mut Option<i32>) -> i32 {\n"
+  "  acc: i32 = 0;\n"
+  "  if let .Some(v) = opt {\n"
+  "    *v = *v + 1;\n"
+  "    acc = *v;\n"
+  "  }\n"
+  "  while let .Some(v2) = opt {\n"
+  "    acc = acc + *v2;\n"
+  "    break;\n"
+  "  }\n"
+  "  return acc;\n"
+  "}\n";
+  sOk := checkVelSourceBodies(a, srcOk, false);
+  expectEqual(sOk.findingCodes.len(), (usize)0);
+
+  // 2. Mutating `&mut Option<i32>` while `if let` binding is still live -> BorrowConflict
+  const srcBadMut: &[u8] =
+  "fn bad_mut(opt: &mut Option<i32>) -> i32 {\n"
+  "  if let .Some(x) = opt {\n"
+  "    *opt = Option<i32>.None;\n"
+  "    return *x;\n"
+  "  }\n"
+  "  return 0;\n"
+  "}\n";
+  sBadMut := checkVelSourceBodies(a, srcBadMut, false);
+  expectTrue(summaryHasCode(&sBadMut, DiagCode.BorrowConflict));
+
+  // 3. Owned `if let` consumes value -> second `if let` triggers UseAfterMove
+  const srcBadMove: &[u8] =
+  "owned struct Box { v: i32, };\n"
+  "fn bad_move(o: Option<Box>) -> i32 {\n"
+  "  if let .Some(b) = o {\n"
+  "    _ := b.v;\n"
+  "  }\n"
+  "  if let .Some(b2) = o {\n"
+  "    return b2.v;\n"
+  "  }\n"
+  "  return 0;\n"
+  "}\n";
+  sBadMove := checkVelSourceBodies(a, srcBadMove, false);
+  expectTrue(summaryHasCode(&sBadMove, DiagCode.UseAfterMove));
+}

@@ -1,0 +1,2497 @@
+//! M6 Cross-Target `SsaLlvm` Object Compilation, Linking (`lld-link`, `wasm-ld`, `ld.lld`,
+//! host Mach-O), WASI `setjmp`/`longjmp` Runtime Support, and Live Wasm/WASI Execution.
+//!
+//! Provides standalone, pure-C23 entry points usable both by `c.driver` on integration and
+//! directly by cross-target tests:
+//! - **9-triple `SsaLlvm` lowering**: runs the C23 frontend (`preprocessor` -> `parser` ->
+//!   `stmt` -> `reconcile` -> `lower_data`/`lower_ssa` -> `ssa_verification`/`ssa_legalize`/
+//!   `ssa_pipeline`) -> `ssa_llvm.emitUnitFragment` -> `bitcode.compile` ->
+//!   `clang -x ir -c -target <triple>` for all 9 supported triples.
+//! - **Windows (`x86_64-pc-windows-msvc`)**: generates SDK-free import libraries via
+//!   `llvm-dlltool` (`kernel32.lib`, `ntdll.lib`, `ucrtbase.lib`) and links COFF `.o` objects
+//!   through `lld-link` into verified PE/COFF `.exe` binaries (`MZ` + `PE\0\0`).
+//! - **WebAssembly (`wasm32-unknown-unknown`, `wasm64-unknown-unknown`, `wasm32-wasip1`,
+//!   `wasm32-wasip2`)**: links standard Wasm `.o` objects through `wasm-ld` (including `wasi-libc`
+//!   `crt1-command.o` / `libc.a` + Wasm EH SjLj `__c_longjmp` tag + `rt.c` for hosted WASI
+//!   `setjmp`/`longjmp`) and executes live on Node.js (`WebAssembly.instantiate` & `require("wasi")`).
+//! - **Linux ELF64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) & macOS Mach-O
+//!   (`aarch64-apple-darwin`, `x86_64-apple-darwin`)**: object magic verification, `ld.lld`
+//!   linking (including built-in glibc 2.28 stub DSOs), and live host execution.
+import backend.bitcode as bitcode_mod
+import backend.ssa_data { DataObject, DataPointer, Lowered, LoweredFunction }
+import backend.ssa_function { Kind, SsaFunction }
+import backend.ssa_legalize as ssa_legalize
+import backend.ssa_legalize { LegalizeOptions }
+import backend.ssa_llvm as ssa_llvm
+import backend.ssa_llvm { EmitError, EmitOptions }
+import backend.ssa_pipeline as ssa_pipeline
+import backend.ssa_pipeline { Level, Skipped }
+import backend.ssa_verification as ssa_verification
+import c.compile_unit as CU
+import c.decl_cache as DC
+import c.diag { ResolvedDiagnostic, Severity, WarningPolicy }
+import c.loc as Loc
+import c.loc { PpDiag }
+import c.lower_data as LD
+import c.lower_data { CDataObject }
+import c.lower_ssa as LS
+import c.parser as Parser
+import c.parser { DeclSession, ParserDiag }
+import c.predefs as Predefs
+import c.predefs { PpMode }
+import c.preprocessor as PP
+import c.preprocessor { PpSession, SearchPaths }
+import c.reconcile as Rec
+import c.reconcile { EmitFunctionSpec, EmitObjectSpec, ReconcileDiag, SymbolBinding }
+import c.scope { BodyScope, DeclKind }
+import c.standard { LanguageMode }
+import c.stmt as Stmt
+import c.stmt { TypedBody }
+import c.typed_tree { ExprKind, FunctionBodyRecord, TypedDecl, TypedExpr }
+import driver.linux_link as LinuxLink
+import driver.linux_link { LinuxLinkError }
+import driver.native_link_input { NativeLinkInput }
+import driver.native_toolchain as native_toolchain
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.env as env
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.os.fs as os_fs
+import std.os.fs { FsError }
+import std.os.toolchain as os_toolchain
+import std.path as path_mod
+import std.proc { Command, ProcError, Stdio }
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+/// Discovered cross-compilation and linking toolchain paths.
+pub owned struct TargetTools {
+  pub clang: Option<ByteBuf>,
+  pub wasmLd: Option<ByteBuf>,
+  pub lldLink: Option<ByteBuf>,
+  pub ldLld: Option<ByteBuf>,
+  pub llvmDlltool: Option<ByteBuf>,
+  pub node: Option<ByteBuf>,
+  pub zig: Option<ByteBuf>,
+};
+
+/// Discovered WASI sysroot headers and link archives (`crt1-command.o`, `libc.a`, helper archives).
+pub owned struct WasiSysroot {
+  pub includeDirs: Vec<ByteBuf>,
+  pub crt1: ByteBuf,
+  pub libs: Vec<ByteBuf>,
+  pub sjljRtSource: Option<ByteBuf>,
+};
+
+/// Outcome of compiling an object or linking an output artifact.
+pub owned struct LinkOutcome {
+  pub ok: bool,
+  pub exitCode: i32,
+  pub detail: ByteBuf,
+};
+
+/// Outcome of executing a linked binary or Wasm/WASI module.
+pub owned struct ExecOutcome {
+  pub exitCode: i32,
+  pub stdout: ByteBuf,
+  pub stderr: ByteBuf,
+};
+
+/// Error returned by C-to-SSA unit lowering ([`lowerCFileToSsaUnit`]).
+pub owned enum TargetLinkError {
+  Message(ByteBuf),
+  Alloc(AllocError),
+};
+
+impl TargetLinkError {
+  /// Returns the diagnostic message slice, or `"out of memory"` on allocation failure.
+  pub fn asBytes(self: &Self) -> &[u8] {
+    if (Type.isVariant(self, .Message)) {
+      msg := &Type.payload(self, .Message);
+      return msg.asBytes();
+    }
+    oom: &[u8] = "out of memory";
+    return oom;
+  }
+
+  /// Returns `true` when this error represents an allocation failure.
+  pub fn isAlloc(self: &Self) -> bool {
+    return Type.isVariant(self, .Alloc);
+  }
+
+  /// Consumes this error into an owned diagnostic `ByteBuf` (propagating `AllocError`).
+  pub fn intoMessage(self: Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return match self {
+      .Message(msg) => .Ok(msg),
+      .Alloc(e) => {
+        _ := a;
+        return .Err(e);
+      },
+    };
+  }
+}
+
+/// Options controlling `compileCSourceToSsaLlvmObject` and `compileCFileToSsaLlvmObject`.
+pub owned struct CompileSsaOptions {
+  pub optFlag: ByteBuf,
+  pub hosted: bool,
+  pub enableWasmSjlj: bool,
+  pub includeDirs: Vec<ByteBuf>,
+  pub systemIncludeDirs: Vec<ByteBuf>,
+  pub extraDefines: Vec<ByteBuf>,
+};
+
+impl CompileSsaOptions {
+  /// Default freestanding `-O0` compilation options.
+  pub fn freestanding(a: AllocRef) -> Result<CompileSsaOptions, AllocError> {
+    opt := try ByteBuf.fromStr(a, "-O0");
+    out: CompileSsaOptions = {
+      .optFlag = opt,
+      .hosted = false,
+      .enableWasmSjlj = false,
+      .includeDirs = Vec<ByteBuf>.new(a),
+      .systemIncludeDirs = Vec<ByteBuf>.new(a),
+      .extraDefines = Vec<ByteBuf>.new(a),
+    };
+    return .Ok(out);
+  }
+
+  /// Default hosted `-O0` compilation options.
+  pub fn hostedDefault(a: AllocRef) -> Result<CompileSsaOptions, AllocError> {
+    opt := try ByteBuf.fromStr(a, "-O0");
+    out: CompileSsaOptions = {
+      .optFlag = opt,
+      .hosted = true,
+      .enableWasmSjlj = false,
+      .includeDirs = Vec<ByteBuf>.new(a),
+      .systemIncludeDirs = Vec<ByteBuf>.new(a),
+      .extraDefines = Vec<ByteBuf>.new(a),
+    };
+    return .Ok(out);
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn readLe16(b: &[u8], off: usize) -> u16 {
+  return (u16)b[off] | ((u16)b[off + 1] << 8);
+}
+
+fn readLe32(b: &[u8], off: usize) -> u32 {
+  return (u32)b[off]
+  | ((u32)b[off + 1] << 8)
+  | ((u32)b[off + 2] << 16)
+  | ((u32)b[off + 3] << 24);
+}
+
+fn emptyDataObject(a: AllocRef) -> DataObject {
+  obj: DataObject = {
+    .symbol = ByteBuf.new(a),
+    .alignment = 1,
+    .image = ByteBuf.new(a),
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = false,
+    .exported = false,
+  };
+  return obj;
+}
+
+fn linkOk(a: AllocRef) -> LinkOutcome {
+  out: LinkOutcome = {
+    .ok = true,
+    .exitCode = 0,
+    .detail = ByteBuf.new(a),
+  };
+  return out;
+}
+
+fn linkErrStr(a: AllocRef, code: i32, msg: str) -> Result<LinkOutcome, AllocError> {
+  d := try ByteBuf.fromStr(a, msg);
+  out: LinkOutcome = {
+    .ok = false,
+    .exitCode = code,
+    .detail = d,
+  };
+  return .Ok(out);
+}
+
+fn linkErrBuf(code: i32, detail: ByteBuf) -> LinkOutcome {
+  out: LinkOutcome = {
+    .ok = false,
+    .exitCode = code,
+    .detail = detail,
+  };
+  return out;
+}
+
+fn cloneOptPath(a: AllocRef, opt: &Option<ByteBuf>) -> Result<Option<ByteBuf>, AllocError> {
+  if (Type.isVariant(opt, .Some)) {
+    p := &Type.payload(opt, .Some);
+    copied := try ByteBuf.fromSlice(a, p.asBytes());
+    return .Ok(.Some(copied));
+  }
+  return .Ok(.None);
+}
+
+fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, TargetLinkError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn mapAllocBuf(res: Result<ByteBuf, AllocError>) -> Result<ByteBuf, TargetLinkError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn mapAllocSsaFn(res: Result<SsaFunction, AllocError>) -> Result<SsaFunction, TargetLinkError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+/// Canonical LLVM target triple string for each of the 9 supported `Target.Id` values.
+pub fn targetTriple(id: Id) -> str<'static> {
+  match id {
+    Id.Aarch64AppleDarwin => { return "aarch64-apple-darwin"; },
+    Id.X8664AppleDarwin => { return "x86_64-apple-darwin"; },
+    Id.Aarch64UnknownLinuxGnu => { return "aarch64-unknown-linux-gnu"; },
+    Id.X8664UnknownLinuxGnu => { return "x86_64-unknown-linux-gnu"; },
+    Id.X8664PcWindowsMsvc => { return "x86_64-pc-windows-msvc"; },
+    Id.Wasm32UnknownUnknown => { return "wasm32-unknown-unknown"; },
+    Id.Wasm32Wasip1 => { return "wasm32-wasip1"; },
+    Id.Wasm32Wasip2 => { return "wasm32-wasip2"; },
+    Id.Wasm64UnknownUnknown => { return "wasm64-unknown-unknown"; },
+  };
+}
+
+/// Returns `true` for all four WebAssembly target triples.
+pub fn isWasmTarget(id: Id) -> bool {
+  return id == Id.Wasm32UnknownUnknown
+    || id == Id.Wasm32Wasip1
+    || id == Id.Wasm32Wasip2
+    || id == Id.Wasm64UnknownUnknown;
+}
+
+/// Returns `true` for WASI targets (`wasm32-wasip1`, `wasm32-wasip2`).
+pub fn isWasiTarget(id: Id) -> bool {
+  return id == Id.Wasm32Wasip1 || id == Id.Wasm32Wasip2;
+}
+
+/// Returns pointer width in bits for `id` (`32` for `wasm32-*`, `64` for all others).
+pub fn addressBitsForTarget(id: Id) -> usize {
+  if (id == Id.Wasm32UnknownUnknown || id == Id.Wasm32Wasip1 || id == Id.Wasm32Wasip2) {
+    return 32;
+  }
+  return 64;
+}
+
+/// Verifies a WebAssembly binary header (`\0asm` version 1).
+pub fn verifyWasmModule(bytes: &[u8]) -> bool {
+  if (bytes.len < 8) {
+    return false;
+  }
+  return bytes[0] == 0x00
+    && bytes[1] == 0x61
+    && bytes[2] == 0x73
+    && bytes[3] == 0x6D
+    && bytes[4] == 0x01
+    && bytes[5] == 0x00
+    && bytes[6] == 0x00
+    && bytes[7] == 0x00;
+}
+
+/// Verifies relocatable object-file magic and machine/CPU header for `id`.
+pub fn verifyObjectMagic(bytes: &[u8], id: Id) -> bool {
+  if (bytes.len < 16) {
+    return false;
+  }
+  return match id {
+    Id.Aarch64AppleDarwin => {
+      // MH_MAGIC_64 (0xFEEDFACF LE) + CPU_TYPE_ARM64 (0x0100000C LE)
+      readLe32(bytes, 0) == 0xFEEDFACF && readLe32(bytes, 4) == 0x0100000C
+    },
+    Id.X8664AppleDarwin => {
+      // MH_MAGIC_64 (0xFEEDFACF LE) + CPU_TYPE_X86_64 (0x01000007 LE)
+      readLe32(bytes, 0) == 0xFEEDFACF && readLe32(bytes, 4) == 0x01000007
+    },
+    Id.Aarch64UnknownLinuxGnu => {
+      // ELF64 LE ET_REL EM_AARCH64 (183)
+      bytes.len >= 20
+        && bytes[0] == 0x7F && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+        && bytes[4] == 2 && bytes[5] == 1
+        && readLe16(bytes, 16) == 1 && readLe16(bytes, 18) == 183
+    },
+    Id.X8664UnknownLinuxGnu => {
+      // ELF64 LE ET_REL EM_X86_64 (62)
+      bytes.len >= 20
+        && bytes[0] == 0x7F && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+        && bytes[4] == 2 && bytes[5] == 1
+        && readLe16(bytes, 16) == 1 && readLe16(bytes, 18) == 62
+    },
+    Id.X8664PcWindowsMsvc => {
+      // COFF IMAGE_FILE_MACHINE_AMD64 (0x8664)
+      readLe16(bytes, 0) == 0x8664
+    },
+    Id.Wasm32UnknownUnknown => verifyWasmModule(bytes),
+    Id.Wasm32Wasip1 => verifyWasmModule(bytes),
+    Id.Wasm32Wasip2 => verifyWasmModule(bytes),
+    Id.Wasm64UnknownUnknown => verifyWasmModule(bytes),
+  };
+}
+
+/// Verifies a Windows x86-64 PE/COFF executable (`MZ` DOS header -> `PE\0\0` + `0x8664`).
+pub fn verifyPeExecutable(bytes: &[u8]) -> bool {
+  if (bytes.len < 64) {
+    return false;
+  }
+  if (bytes[0] != 0x4D || bytes[1] != 0x5A) {
+    return false;
+  }
+  peOff := (usize)readLe32(bytes, 60);
+  if (peOff + 6 > bytes.len) {
+    return false;
+  }
+  return bytes[peOff] == 0x50
+    && bytes[peOff + 1] == 0x45
+    && bytes[peOff + 2] == 0
+    && bytes[peOff + 3] == 0
+    && readLe16(bytes, peOff + 4) == 0x8664;
+}
+
+/// Verifies an ELF64 executable or relocatable output (`\x7fELF`, class 64, LE, machine match).
+pub fn verifyElf64Binary(bytes: &[u8], id: Id) -> bool {
+  if (bytes.len < 20) {
+    return false;
+  }
+  if (bytes[0] != 0x7F || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70) {
+    return false;
+  }
+  if (bytes[4] != 2 || bytes[5] != 1) {
+    return false;
+  }
+  wantMachine: u16 = (id == Id.Aarch64UnknownLinuxGnu) ? 183 : 62;
+  return readLe16(bytes, 18) == wantMachine;
+}
+
+// =================================================================================================
+// Tool & WASI Sysroot Discovery
+// =================================================================================================
+fn firstExistingPath(a: AllocRef, candidates: &[str]) -> Result<Option<ByteBuf>, AllocError> {
+  i: usize = 0;
+  while (i < candidates.len) {
+    if (fs.exists(a, candidates[i])) {
+      found := try ByteBuf.fromStr(a, candidates[i]);
+      return .Ok(.Some(found));
+    }
+    i = i + 1;
+  }
+  return .Ok(.None);
+}
+
+fn homePrefixOfPath<'a>(raw: &'a [u8]) -> Option<&'a [u8]> {
+  // Match `/Users/<user>/...` or `/home/<user>/...` (3rd slash ends home prefix).
+  usersPref: &[u8] = "/Users/";
+  homePref: &[u8] = "/home/";
+  isUsers := raw.len >= 8 && sameBytes(raw[0..7], usersPref);
+  isHome := raw.len >= 7 && sameBytes(raw[0..6], homePref);
+  if (!isUsers && !isHome) {
+    return .None;
+  }
+  slashes: u32 = 0;
+  i: usize = 0;
+  while (i < raw.len) {
+    if (raw[i] == 47) {
+      slashes = slashes + 1;
+      if (slashes == 3 && i > 1) {
+        return .Some(raw[0..i]);
+      }
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+/// Derives the user's home directory from `HOME` when set, or from `/Users/<name>` / `/home/<name>`
+/// prefix of `hintPath` or working directory (when test harnesses sanitize `HOME`).
+fn resolveHomeDir(a: AllocRef, hintPath: &Option<ByteBuf>) -> Result<Option<ByteBuf>, AllocError> {
+  match try env.get(a, "HOME") {
+    .Some(homeBytes) => {
+      if (homeBytes.len() > 0) {
+        return .Ok(.Some(homeBytes));
+      }
+    },
+    .None => {},
+  };
+  if (Type.isVariant(hintPath, .Some)) {
+    hp := &Type.payload(hintPath, .Some);
+    match homePrefixOfPath(hp.asBytes()) {
+      .Some(pref) => {
+        copied := try ByteBuf.fromSlice(a, pref);
+        return .Ok(.Some(copied));
+      },
+      .None => {},
+    };
+  }
+  cwdBytes := try env.cwd(a);
+  match homePrefixOfPath(cwdBytes.asBytes()) {
+    .Some(pref2) => {
+      copied := try ByteBuf.fromSlice(a, pref2);
+      return .Ok(.Some(copied));
+    },
+    .None => {},
+  };
+  return .Ok(.None);
+}
+
+fn findSiblingOrFallback(
+  a: AllocRef,
+  clang: &Option<ByteBuf>,
+  siblingName: str,
+  fallbacks: &[str]
+) -> Result<Option<ByteBuf>, AllocError> {
+  if (Type.isVariant(clang, .Some)) {
+    clangPath := &Type.payload(clang, .Some);
+    binDir := path_mod.parent(clangPath.asStr());
+    if (binDir.len > 0) {
+      sib := try path_mod.join(a, binDir, siblingName);
+      if (fs.exists(a, sib.asStr())) {
+        return .Ok(.Some(sib));
+      }
+    }
+  }
+  match try os_toolchain.findOnPath(a, siblingName) {
+    .Some(found) => { return .Ok(.Some(found)); },
+    .None => {},
+  };
+  return firstExistingPath(a, fallbacks);
+}
+
+/// Discovers bundled LLVM tools (`clang`, `wasm-ld`, `lld-link`, `ld.lld`, `llvm-dlltool`),
+/// plus `node` and `zig`, with `PATH` and Homebrew/system fallbacks.
+pub fn discoverTools(a: AllocRef) -> Result<TargetTools, AllocError> {
+  clangFallbacks: [3]str = {
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  };
+  clang := match try native_toolchain.compiler(a, .None) {
+    .Some(value) => Option<ByteBuf>.Some(value),
+    .None => try firstExistingPath(a, clangFallbacks),
+  };
+
+  wasmLdFallbacks: [4]str = {
+    "/opt/homebrew/opt/lld/bin/wasm-ld",
+    "/opt/homebrew/opt/llvm/bin/wasm-ld",
+    "/usr/local/opt/lld/bin/wasm-ld",
+    "/usr/bin/wasm-ld",
+  };
+  wasmLd := try findSiblingOrFallback(a, &clang, "wasm-ld", wasmLdFallbacks);
+
+  lldLinkFallbacks: [4]str = {
+    "/opt/homebrew/opt/lld/bin/lld-link",
+    "/opt/homebrew/opt/llvm/bin/lld-link",
+    "/usr/local/opt/lld/bin/lld-link",
+    "/usr/bin/lld-link",
+  };
+  lldLink := try findSiblingOrFallback(a, &clang, "lld-link", lldLinkFallbacks);
+
+  ldLldFallbacks: [4]str = {
+    "/opt/homebrew/opt/lld/bin/ld.lld",
+    "/opt/homebrew/opt/llvm/bin/ld.lld",
+    "/usr/local/opt/lld/bin/ld.lld",
+    "/usr/bin/ld.lld",
+  };
+  ldLld := try findSiblingOrFallback(a, &clang, "ld.lld", ldLldFallbacks);
+
+  dlltoolFallbacks: [3]str = {
+    "/opt/homebrew/opt/llvm/bin/llvm-dlltool",
+    "/usr/local/opt/llvm/bin/llvm-dlltool",
+    "/usr/bin/llvm-dlltool",
+  };
+  llvmDlltool := try findSiblingOrFallback(a, &clang, "llvm-dlltool", dlltoolFallbacks);
+
+  nodeFallbacks: [3]str = {
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  };
+  node := match try os_toolchain.findOnPath(a, "node") {
+    .Some(value) => Option<ByteBuf>.Some(value),
+    .None => try firstExistingPath(a, nodeFallbacks),
+  };
+
+  zig: Option<ByteBuf> = .None;
+  match try resolveHomeDir(a, &clang) {
+    .Some(homePath) => {
+      homeZig := try path_mod.join(a, homePath.asStr(), "zig/zig");
+      if (fs.exists(a, homeZig.asStr())) {
+        zig = .Some(homeZig);
+      }
+    },
+    .None => {},
+  };
+  if (Type.isVariant(&zig, .None)) {
+    zig = try os_toolchain.findOnPath(a, "zig");
+  }
+  if (Type.isVariant(&zig, .None)) {
+    zigFallbacks: [3]str = {
+      "/opt/homebrew/bin/zig",
+      "/usr/local/bin/zig",
+      "/usr/bin/zig",
+    };
+    zig = try firstExistingPath(a, zigFallbacks);
+  }
+
+  out: TargetTools = {
+    .clang = clang,
+    .wasmLd = wasmLd,
+    .lldLink = lldLink,
+    .ldLld = ldLld,
+    .llvmDlltool = llvmDlltool,
+    .node = node,
+    .zig = zig,
+  };
+  return .Ok(out);
+}
+
+fn drainFd(a: AllocRef, fd: i32) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  if (fd < 0) {
+    return .Ok(out);
+  }
+  chunk: [4096]u8 = {};
+  while (true) {
+    n := unsafe { os_fs.read(fd, (*void)&mut chunk[0], 4096) };
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    sl: &[u8] = { .ptr = (*const u8)&chunk[0], .len = (usize)n };
+    try out.pushBytes(sl);
+  }
+  return .Ok(out);
+}
+
+fn toolCommand(a: AllocRef, tool: str) -> Result<Command, AllocError> {
+  cmd := Command.new(a, tool);
+  pathEnv := ByteBuf.new(a);
+  dir := path_mod.parent(tool);
+  if (dir.len > 0) {
+    try pathEnv.pushStr(dir);
+    try pathEnv.push(':');
+  }
+  try pathEnv.pushStr("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+  cmd.env("PATH", pathEnv.asStr());
+  return .Ok(cmd);
+}
+
+owned struct CmdCapture {
+  exitCode: i32,
+  stdout: ByteBuf,
+  stderr: ByteBuf,
+};
+
+fn takeStdout(a: AllocRef, cap: &mut CmdCapture) -> ByteBuf {
+  return replace<ByteBuf>(&mut cap.stdout, ByteBuf.new(a));
+}
+
+fn takeStderr(a: AllocRef, cap: &mut CmdCapture) -> ByteBuf {
+  return replace<ByteBuf>(&mut cap.stderr, ByteBuf.new(a));
+}
+
+fn runCommandStderr(a: AllocRef, cmd: &mut Command) -> Result<CmdCapture, AllocError> {
+  cmd.stdinMode(Stdio.Null);
+  cmd.stdoutMode(Stdio.Null);
+  cmd.stderrMode(Stdio.Pipe);
+  child := match cmd.spawn() {
+    .Ok(ch) => ch,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      errMsg := try ByteBuf.fromStr(a, "failed to spawn tool process");
+      cap: CmdCapture = {
+        .exitCode = -1,
+        .stdout = ByteBuf.new(a),
+        .stderr = errMsg,
+      };
+      return .Ok(cap);
+    },
+  };
+  errBytes := try drainFd(a, child.stderrFd);
+  st := match child.waitStatus() {
+    .Ok(s) => s,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      cap: CmdCapture = {
+        .exitCode = -1,
+        .stdout = ByteBuf.new(a),
+        .stderr = errBytes,
+      };
+      return .Ok(cap);
+    },
+  };
+  code: i32 = match st.code() {
+    .Some(c) => c,
+    .None => -1,
+  };
+  cap: CmdCapture = {
+    .exitCode = code,
+    .stdout = ByteBuf.new(a),
+    .stderr = errBytes,
+  };
+  return .Ok(cap);
+}
+
+fn runCommandBoth(a: AllocRef, cmd: &mut Command) -> Result<CmdCapture, AllocError> {
+  cmd.stdinMode(Stdio.Null);
+  cmd.stdoutMode(Stdio.Pipe);
+  cmd.stderrMode(Stdio.Pipe);
+  child := match cmd.spawn() {
+    .Ok(ch) => ch,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      errMsg := try ByteBuf.fromStr(a, "failed to spawn process");
+      cap: CmdCapture = {
+        .exitCode = -1,
+        .stdout = ByteBuf.new(a),
+        .stderr = errMsg,
+      };
+      return .Ok(cap);
+    },
+  };
+  outBytes := try drainFd(a, child.stdoutFd);
+  errBytes := try drainFd(a, child.stderrFd);
+  st := match child.waitStatus() {
+    .Ok(s) => s,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      cap: CmdCapture = {
+        .exitCode = -1,
+        .stdout = outBytes,
+        .stderr = errBytes,
+      };
+      return .Ok(cap);
+    },
+  };
+  code: i32 = match st.code() {
+    .Some(c) => c,
+    .None => -1,
+  };
+  cap: CmdCapture = {
+    .exitCode = code,
+    .stdout = outBytes,
+    .stderr = errBytes,
+  };
+  return .Ok(cap);
+}
+
+fn parseArMemberSize(hdr: &[u8], off: usize) -> usize {
+  acc: usize = 0;
+  i := off + 48;
+  end := off + 58;
+  while (i < end) {
+    ch := hdr[i];
+    if (ch >= 48 && ch <= 57) {
+      acc = acc * 10 + (usize)(ch - 48);
+    }
+    i = i + 1;
+  }
+  return acc;
+}
+
+fn isArArchiveWithWasmMember(bytes: &[u8]) -> bool {
+  if (bytes.len < 80) {
+    return false;
+  }
+  // Standard Unix ar magic: "!<arch>\n"
+  if (bytes[0] != 33 || bytes[1] != 60 || bytes[2] != 97 || bytes[3] != 114
+    || bytes[4] != 99 || bytes[5] != 104 || bytes[6] != 62 || bytes[7] != 10) {
+    return false;
+  }
+  // Walk ar member headers directly (skipping `/` symbol index and `//` GNU long-names table).
+  pos: usize = 8;
+  hops: u32 = 0;
+  while (pos + 60 <= bytes.len && hops < 16) {
+    memberSize := parseArMemberSize(bytes, pos);
+    bodyOff := pos + 60;
+    if (bodyOff + 8 <= bytes.len) {
+      // Skip special symbol/string-table members (`/` or `//`).
+      isSpecial := bytes[pos] == 47 && (bytes[pos + 1] == 32 || bytes[pos + 1] == 47);
+      if (!isSpecial) {
+        return verifyWasmModule(bytes[bodyOff..(bodyOff + 8)]);
+      }
+    }
+    padded := ((memberSize & 1) == 1) ? (memberSize + 1) : memberSize;
+    if (bodyOff + padded <= pos) {
+      break;
+    }
+    pos = bodyOff + padded;
+    hops = hops + 1;
+  }
+  return false;
+}
+
+owned struct ZigWasiCacheScan {
+  crt1: Option<ByteBuf>,
+  libcA: Option<ByteBuf>,
+  zigcA: Option<ByteBuf>,
+  rtA: Option<ByteBuf>,
+};
+
+fn scanZigCacheWasiLibs(a: AllocRef, cacheO: str) -> Result<ZigWasiCacheScan, AllocError> {
+  crt1: Option<ByteBuf> = .None;
+  libcA: Option<ByteBuf> = .None;
+  zigcA: Option<ByteBuf> = .None;
+  rtA: Option<ByteBuf> = .None;
+
+  entries := match fs.listDir(a, cacheO) {
+    .Ok(value) => value,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      emptyScan: ZigWasiCacheScan = {
+        .crt1 = crt1,
+        .libcA = libcA,
+        .zigcA = zigcA,
+        .rtA = rtA,
+      };
+      return .Ok(emptyScan);
+    },
+  };
+
+  slice := entries.asSlice();
+  i: usize = 0;
+  while (i < slice.len) {
+    dirPath := try path_mod.join(a, cacheO, slice[i].asStr());
+    if (Type.isVariant(&crt1, .None)) {
+      cand := try path_mod.join(a, dirPath.asStr(), "crt1-command.o");
+      match fs.readFile(a, cand.asStr()) {
+        .Ok(data) => {
+          if (verifyWasmModule(data.asBytes())) {
+            crt1 = .Some(cand);
+          }
+        },
+        .Err(err) => {
+          if (err == FsError.AllocFailed) {
+            return .Err(.OutOfMemory);
+          }
+        },
+      };
+    }
+    if (Type.isVariant(&libcA, .None)) {
+      cand := try path_mod.join(a, dirPath.asStr(), "libc.a");
+      match fs.readFile(a, cand.asStr()) {
+        .Ok(data) => {
+          if (isArArchiveWithWasmMember(data.asBytes())) {
+            libcA = .Some(cand);
+          }
+        },
+        .Err(err) => {
+          if (err == FsError.AllocFailed) {
+            return .Err(.OutOfMemory);
+          }
+        },
+      };
+    }
+    if (Type.isVariant(&zigcA, .None)) {
+      cand := try path_mod.join(a, dirPath.asStr(), "libzigc.a");
+      match fs.readFile(a, cand.asStr()) {
+        .Ok(data) => {
+          if (isArArchiveWithWasmMember(data.asBytes())) {
+            zigcA = .Some(cand);
+          }
+        },
+        .Err(err) => {
+          if (err == FsError.AllocFailed) {
+            return .Err(.OutOfMemory);
+          }
+        },
+      };
+    }
+    if (Type.isVariant(&rtA, .None)) {
+      cand := try path_mod.join(a, dirPath.asStr(), "libcompiler_rt.a");
+      match fs.readFile(a, cand.asStr()) {
+        .Ok(data) => {
+          if (isArArchiveWithWasmMember(data.asBytes())) {
+            rtA = .Some(cand);
+          }
+        },
+        .Err(err) => {
+          if (err == FsError.AllocFailed) {
+            return .Err(.OutOfMemory);
+          }
+        },
+      };
+    }
+    if (Type.isVariant(&crt1, .Some)
+      && Type.isVariant(&libcA, .Some)
+      && Type.isVariant(&zigcA, .Some)
+      && Type.isVariant(&rtA, .Some)) {
+      break;
+    }
+    i = i + 1;
+  }
+  scan: ZigWasiCacheScan = {
+    .crt1 = crt1,
+    .libcA = libcA,
+    .zigcA = zigcA,
+    .rtA = rtA,
+  };
+  return .Ok(scan);
+}
+
+/// Discovers a usable WASI sysroot (`wasi-libc` headers, `crt1-command.o`, `libc.a`, helper
+/// archives, and Wasm SjLj `rt.c`). Checks standard `wasi-sysroot` directories first, then Zig's
+/// bundled `wasi-libc` headers and cached archives (warming Zig's cache on demand if empty).
+pub fn discoverWasiSysroot(
+  a: AllocRef,
+  tools: &TargetTools,
+  workDir: str
+) -> Result<Option<WasiSysroot>, AllocError> {
+  // 1. Check standard wasi-sdk sysroot paths.
+  stdRoots: [3]str = {
+    "/opt/homebrew/share/wasi-sysroot",
+    "/opt/wasi-sdk/share/wasi-sysroot",
+    "/usr/share/wasi-sysroot",
+  };
+  ri: usize = 0;
+  while (ri < 3) {
+    root := stdRoots[ri];
+    crt1 := try path_mod.join(a, root, "lib/wasm32-wasi/crt1-command.o");
+    libcA := try path_mod.join(a, root, "lib/wasm32-wasi/libc.a");
+    inc := try path_mod.join(a, root, "include/wasm32-wasi");
+    hasCrt1 := fs.exists(a, crt1.asStr());
+    hasLibc := fs.exists(a, libcA.asStr());
+    if (hasCrt1 && hasLibc) {
+      incs := Vec<ByteBuf>.new(a);
+      if (fs.exists(a, inc.asStr())) {
+        try incs.push(inc);
+      } else {
+        incPlain := try path_mod.join(a, root, "include");
+        try incs.push(incPlain);
+      }
+      libs := Vec<ByteBuf>.new(a);
+      try libs.push(libcA);
+      sys: WasiSysroot = {
+        .includeDirs = incs,
+        .crt1 = crt1,
+        .libs = libs,
+        .sjljRtSource = Option<ByteBuf>.None,
+      };
+      return .Ok(.Some(sys));
+    }
+    ri = ri + 1;
+  }
+
+  // 2. Use Zig's bundled wasi-libc headers + cached wasm32-wasi crt1/libc archives.
+  zigPath := match try cloneOptPath(a, &tools.zig) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  zigDir := path_mod.parent(zigPath.asStr());
+  if (zigDir.len == 0) {
+    return .Ok(.None);
+  }
+  incWasi := try path_mod.join(a, zigDir, "lib/libc/include/wasm-wasi-musl");
+  incMusl := try path_mod.join(a, zigDir, "lib/libc/include/generic-musl");
+  if (!fs.exists(a, incWasi.asStr())) {
+    return .Ok(.None);
+  }
+  rtSrc := try path_mod.join(a, zigDir, "lib/libc/wasi/libc-top-half/musl/src/setjmp/wasm32/rt.c");
+  rtOpt: Option<ByteBuf> = .None;
+  if (fs.exists(a, rtSrc.asStr())) {
+    rtOpt = .Some(rtSrc);
+  }
+
+  homePath := match try resolveHomeDir(a, &tools.zig) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  cacheO := try path_mod.join(a, homePath.asStr(), ".cache/zig/o");
+
+  scanned := try scanZigCacheWasiLibs(a, cacheO.asStr());
+  if (Type.isVariant(&scanned.crt1, .None) || Type.isVariant(&scanned.libcA, .None)) {
+    // Warm Zig's wasm32-wasi libc cache once with a tiny hello program.
+    match fs.mkdirAll(a, workDir) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err == FsError.AllocFailed) {
+          return .Err(.OutOfMemory);
+        }
+      },
+    };
+    warmC := try path_mod.join(a, workDir, "_wasi_warm.c");
+    warmWasm := try path_mod.join(a, workDir, "_wasi_warm.wasm");
+    warmSrc: &[u8] = "#include <stdio.h>\nint main(void) { printf(\"w\"); return 0; }\n";
+    match fs.writeFile(a, warmC.asStr(), warmSrc) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err == FsError.AllocFailed) {
+          return .Err(.OutOfMemory);
+        }
+      },
+    };
+    cmd := try toolCommand(a, zigPath.asStr());
+    cmd.arg("cc");
+    cmd.arg("--target=wasm32-wasi");
+    cmd.arg(warmC.asStr());
+    cmd.arg("-o");
+    cmd.arg(warmWasm.asStr());
+    _ := try runCommandStderr(a, &mut cmd);
+    scanned = try scanZigCacheWasiLibs(a, cacheO.asStr());
+  }
+
+  crt1 := match replace<Option<ByteBuf>>(&mut scanned.crt1, .None) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  libcA := match replace<Option<ByteBuf>>(&mut scanned.libcA, .None) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+
+  incs := Vec<ByteBuf>.new(a);
+  try incs.push(incWasi);
+  if (fs.exists(a, incMusl.asStr())) {
+    try incs.push(incMusl);
+  }
+  libs := Vec<ByteBuf>.new(a);
+  libcCopy := try ByteBuf.fromSlice(a, libcA.asBytes());
+  try libs.push(libcCopy);
+  match replace<Option<ByteBuf>>(&mut scanned.zigcA, .None) {
+    .Some(zc) => { try libs.push(zc); },
+    .None => {},
+  };
+  match replace<Option<ByteBuf>>(&mut scanned.rtA, .None) {
+    .Some(rta) => { try libs.push(rta); },
+    .None => {},
+  };
+  // Repeat libc.a once to resolve cyclic libc <-> libzigc/libcompiler_rt references cleanly.
+  try libs.push(libcA);
+
+  sys: WasiSysroot = {
+    .includeDirs = incs,
+    .crt1 = crt1,
+    .libs = libs,
+    .sjljRtSource = rtOpt,
+  };
+  return .Ok(.Some(sys));
+}
+
+// =================================================================================================
+// C23 Frontend -> `SsaData.Lowered` -> `SsaLlvm` -> Target Object Compilation (All 9 Triples)
+// =================================================================================================
+fn appendMacroDefine(out: &mut ByteBuf, spec: &[u8]) -> Result<bool, AllocError> {
+  try out.pushStr("#define ");
+  eqAt := ~(usize)0;
+  i: usize = 0;
+  while (i < spec.len) {
+    if (spec[i] == 61) {
+      eqAt = i;
+      break;
+    }
+    i = i + 1;
+  }
+  if (eqAt == ~(usize)0) {
+    try out.pushBytes(spec);
+    try out.pushStr(" 1\n");
+  } else {
+    try out.pushBytes(spec[0..eqAt]);
+    try out.push(' ');
+    try out.pushBytes(spec[(eqAt + 1)..spec.len]);
+    try out.push('\n');
+  }
+  return .Ok(true);
+}
+
+/// Synthesizes WASI `crt1-command.o`'s 1-instruction `__main_void` wrapper calling `main`,
+/// so `wasi-libc` (`_start`) enters a compiled `int main(void)` or `int main(int, char **)` cleanly.
+pub fn buildWasiMainVoidShim(
+  a: AllocRef,
+  addressBits: usize,
+  mainParamCount: usize
+) -> Result<SsaFunction, AllocError> {
+  shimSym: &[u8] = "__main_void";
+  mainSym: &[u8] = "main";
+  f := try SsaFunction.make(a, shimSym, addressBits);
+  i32Kind := Kind.integer(32);
+  ptrKind := Kind.address(addressBits);
+  f.setResult(i32Kind);
+  entry := try f.newBlock();
+  f.startBlock(entry);
+  rc: u64 = 0;
+  if (mainParamCount == 0) {
+    noArgs: &[u64] = { .ptr = nullptr, .len = 0 };
+    rc = try f.call(mainSym, noArgs, i32Kind);
+  } else {
+    zeroI32 := try f.integer(32, 0);
+    nullPtr := try f.constant(ptrKind, 0);
+    twoArgs: [2]u64 = { zeroI32, nullPtr };
+    twoSl: &[u64] = { .ptr = &twoArgs[0], .len = 2 };
+    rc = try f.call(mainSym, twoSl, i32Kind);
+  }
+  _ := try f.ret(rc);
+  _ := try f.finish();
+  return .Ok(f);
+}
+
+/// Lowers one C23 source file on disk through the C23 frontend (`preprocessor` -> `parser` ->
+/// `stmt` -> `reconcile` -> `lower_data` -> `lower_ssa` -> `ssa_verification` -> `ssa_legalize` ->
+/// `ssa_pipeline`) into a target-neutral `ssa_data.Lowered` unit ready for `ssa_llvm`.
+pub fn lowerCFileToSsaUnit(
+  a: AllocRef,
+  srcPath: str,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8]
+) -> Result<Lowered, TargetLinkError> {
+  target := CTarget.forId(targetId);
+  c23Name: &[u8] = "c23";
+  mode := match LanguageMode.parse(c23Name) {
+    .Some(m) => m,
+    .None => LanguageMode.defaultMode(),
+  };
+  ppMode := PpMode.fromTarget(mode, &target, opts.hosted);
+
+  paths := SearchPaths.make(a);
+  incSlice := opts.includeDirs.asSlice();
+  i: usize = 0;
+  while (i < incSlice.len) {
+    _ := try mapAllocBool(paths.addDir(incSlice[i].asBytes()));
+    i = i + 1;
+  }
+  // Always discover compiler-owned headers (`compiler/headers/c`) before platform SDK headers.
+  _ := try mapAllocBool(CU.addBuiltinHeaderDirs(a, &mut paths, workingDir));
+  sysIncSlice := opts.systemIncludeDirs.asSlice();
+  i = 0;
+  while (i < sysIncSlice.len) {
+    _ := try mapAllocBool(paths.addSystemDir(sysIncSlice[i].asBytes()));
+    i = i + 1;
+  }
+  if (sysIncSlice.len == 0) {
+    _ := try mapAllocBool(CU.addDefaultSdkIncludeDirs(a, &mut paths, &target, opts.hosted));
+  }
+
+  predefs := try mapAllocBuf(Predefs.generateStandardPredefs(a, &ppMode));
+  if (opts.enableWasmSjlj) {
+    ehDef: &[u8] = "__wasm_exception_handling__=1";
+    _ := try mapAllocBool(appendMacroDefine(&mut predefs, ehDef));
+  }
+  defSlice := opts.extraDefines.asSlice();
+  i = 0;
+  while (i < defSlice.len) {
+    _ := try mapAllocBool(appendMacroDefine(&mut predefs, defSlice[i].asBytes()));
+    i = i + 1;
+  }
+
+  session := match PpSession.makeWithMode(a, ppMode, false) {
+    .Ok(s) => s,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  noForced: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+  ppUnit := match PP.preprocessUnitWithIncludes(
+    &mut session,
+    &paths,
+    predefs.asBytes(),
+    noForced,
+    srcPath
+  ) {
+    .Ok(u) => u,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  rawPpDiags := ppUnit.diagnostics.asSlice();
+  pdi: usize = 0;
+  while (pdi < rawPpDiags.len) {
+    if (rawPpDiags[pdi].defaultSeverity == Loc.SEV_ERROR) {
+      msg := try mapAllocBuf(ByteBuf.fromStr(a, "preprocess error: "));
+      off := (usize)rawPpDiags[pdi].messageStart;
+      len := (usize)rawPpDiags[pdi].messageLen;
+      dStrs := ppUnit.diagStrings.asBytes();
+      if (off + len <= dStrs.len) {
+        _ := try mapAllocBool(msg.pushBytes(dStrs[off..(off + len)]));
+      }
+      return .Err(.Message(msg));
+    }
+    pdi = pdi + 1;
+  }
+
+  declSess := match DeclSession.make(a, false) {
+    .Ok(ds) => ds,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  tObj := target.target();
+  hostedFlag: u64 = opts.hosted ? 1ULL : 0ULL;
+  semHash: ContentHash = { .high = hostedFlag, .low = 0 };
+  modeHash := DC.computeDeclModeHash(mode, tObj.name(), semHash);
+  parsed := match Parser.parseTranslationUnit(
+    a,
+    ppUnit.chunks.asSlice(),
+    mode,
+    &target,
+    opts.hosted,
+    modeHash,
+    &mut declSess,
+    &session.chunkPool,
+    &session.embedPool,
+    &session.idents
+  ) {
+    .Ok(p) => p,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  pDiags := parsed.diags.asSlice();
+  pi: usize = 0;
+  while (pi < pDiags.len) {
+    if (pDiags[pi].code.defaultSeverity() == Severity.Error) {
+      msg := try mapAllocBuf(ByteBuf.fromStr(a, "parse error: "));
+      _ := try mapAllocBool(msg.pushStr(pDiags[pi].code.spelling()));
+      return .Err(.Message(msg));
+    }
+    pi = pi + 1;
+  }
+
+  decls := parsed.typed.decls.asSlice();
+  bodyRecs := parsed.typed.bodies.asSlice();
+  bodies := Vec<TypedBody>.new(a);
+  bodyScope := match BodyScope.make(a) {
+    .Ok(bs) => bs,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  bi: usize = 0;
+  while (bi < bodyRecs.len) {
+    fDecl := decls[(usize)bodyRecs[bi].declId];
+    tb := match Stmt.parseFunctionBody(
+      a,
+      ppUnit.chunks.asSlice(),
+      &bodyRecs[bi],
+      fDecl,
+      &parsed.scope,
+      &mut bodyScope,
+      mode,
+      &target,
+      opts.hosted,
+      &mut declSess,
+      &session.chunkPool,
+      &session.embedPool,
+      &session.idents
+    ) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    _ := try mapAllocBool(bodies.push(tb));
+    bi = bi + 1;
+  }
+
+  plan := match Rec.reconcileUnitWithLabels(
+    a,
+    &parsed.typed,
+    bodies.asSlice(),
+    &declSess.types,
+    &session.idents,
+    declSess.asmLabels.asSlice(),
+    &target,
+    mode
+  ) {
+    .Ok(pl) => pl,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  policy := WarningPolicy.defaultPolicy(a);
+  resolvedDiags := Vec<ResolvedDiagnostic>.new(a);
+  _ := try mapAllocBool(CU.appendBodyAndReconcileDiags(
+    a,
+    &mut resolvedDiags,
+    &ppUnit,
+    bodies.asSlice(),
+    plan.diags.asSlice(),
+    &policy
+    ));
+  rdSlice := resolvedDiags.asSlice();
+  rdi: usize = 0;
+  while (rdi < rdSlice.len) {
+    if (rdSlice[rdi].severity == Severity.Error) {
+      msg := try mapAllocBuf(ByteBuf.fromStr(a, "body/reconcile error: "));
+      _ := try mapAllocBool(msg.pushStr(rdSlice[rdi].code.spelling()));
+      _ := try mapAllocBool(msg.pushStr(": "));
+      _ := try mapAllocBool(msg.pushBytes(rdSlice[rdi].message.asBytes()));
+      return .Err(.Message(msg));
+    }
+    rdi = rdi + 1;
+  }
+
+  loweredUnit := Lowered.make(a);
+  auxObjects := Vec<CDataObject>.new(a);
+
+  // File-scope data objects.
+  objSpecs := plan.objects.asSlice();
+  oi: usize = 0;
+  while (oi < objSpecs.len) {
+    os := &objSpecs[oi];
+    d := decls[os.declIndex];
+    cObj := match LD.lowerFileObject(
+      a,
+      os.linkSymbol.asBytes(),
+      d,
+      os.exported,
+      os.isInternal,
+      os.isTentativeZero,
+      &parsed.typed,
+      &declSess,
+      &session.embedPool,
+      &target,
+      &mut auxObjects
+    ) {
+      .Ok(co) => co,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    objData := replace<DataObject>(&mut cObj.data, emptyDataObject(a));
+    _ := try mapAllocBool(loweredUnit.objects.push(objData));
+    oi = oi + 1;
+  }
+
+  // Compute transitive demand for header `InlineOnly` functions.
+  fnSpecs := plan.functions.asSlice();
+  bodySlice := bodies.asSlice();
+  fnNeeded := Vec<bool>.new(a);
+  fnEmitAsLocal := Vec<bool>.new(a);
+  nfi: usize = 0;
+  while (nfi < fnSpecs.len) {
+    need := fnSpecs[nfi].binding != SymbolBinding.InlineOnly;
+    _ := try mapAllocBool(fnNeeded.push(need));
+    _ := try mapAllocBool(fnEmitAsLocal.push(false));
+    nfi = nfi + 1;
+  }
+  demandChanged := true;
+  while (demandChanged) {
+    demandChanged = false;
+    ci: usize = 0;
+    while (ci < fnSpecs.len) {
+      if (fnNeeded.asSlice()[ci]) {
+        exs := bodySlice[fnSpecs[ci].bodyIndex].typed.exprs.asSlice();
+        ei: usize = 0;
+        while (ei < exs.len) {
+          ex := exs[ei];
+          if (ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function && ex.declScopeDepth == 0) {
+            ji: usize = 0;
+            while (ji < fnSpecs.len) {
+              if (!fnNeeded.asSlice()[ji]
+                && fnSpecs[ji].binding == SymbolBinding.InlineOnly
+                && fnSpecs[ji].isHeaderInline
+                && fnSpecs[ji].name == ex.symIdent) {
+                fnNeeded.asMutSlice()[ji] = true;
+                fnEmitAsLocal.asMutSlice()[ji] = true;
+                demandChanged = true;
+              }
+              ji = ji + 1;
+            }
+          }
+          ei = ei + 1;
+        }
+      }
+      ci = ci + 1;
+    }
+  }
+
+  o0Bytes: &[u8] = "-O0";
+  optLevel := sameBytes(opts.optFlag.asBytes(), o0Bytes) ? Level.O0 : Level.O2;
+  skipped := Skipped.none(a);
+  isAarch64 := targetId == Id.Aarch64AppleDarwin || targetId == Id.Aarch64UnknownLinuxGnu;
+  hasMain := false;
+  mainParamCount: usize = 0;
+  hasMainVoid := false;
+  addrBits := addressBitsForTarget(targetId);
+
+  fi: usize = 0;
+  while (fi < fnSpecs.len) {
+    fspec := &fnSpecs[fi];
+    asLocalInline := fnEmitAsLocal.asSlice()[fi];
+    if (fspec.binding != SymbolBinding.InlineOnly || asLocalInline) {
+      lowered := match LS.lowerFunctionBody(
+        a,
+        fspec.linkSymbol.asBytes(),
+        &bodySlice[fspec.bodyIndex],
+        decls,
+        mode,
+        &target,
+        &declSess,
+        &session.embedPool,
+        &session.idents
+      ) {
+        .Ok(lb) => lb,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      stageTag: &[u8] = "c-lower";
+      _ := try mapAllocBool(ssa_verification.verify(a, &lowered.function, stageTag));
+      legOpts: LegalizeOptions = {
+        .widenNarrowWide = true,
+        .lowerWideDivRem = false,
+        .lowerWideFloatCasts = false,
+      };
+      _ := try mapAllocBool(ssa_legalize.legalize(&mut lowered.function, legOpts));
+      _ := try mapAllocBool(ssa_pipeline.prepare(&mut lowered.function, optLevel, &skipped, isAarch64, false));
+      if (opts.enableWasmSjlj && isWasmTarget(targetId)) {
+        ehFeat := try mapAllocBuf(ByteBuf.fromStr(a, "+exception-handling"));
+        _ := replace<ByteBuf>(&mut lowered.function.features, ehFeat);
+      }
+
+      exportedBytes := ByteBuf.new(a);
+      if (fspec.binding != SymbolBinding.Local && !asLocalInline) {
+        exportedBytes = try mapAllocBuf(ByteBuf.fromSlice(a, fspec.exportedSymbol.asBytes()));
+      }
+      mainBytes: &[u8] = "main";
+      mainVoidBytes: &[u8] = "__main_void";
+      if (sameBytes(exportedBytes.asBytes(), mainBytes)) {
+        hasMain = true;
+        mainParamCount = lowered.function.arguments.len();
+      } else if (sameBytes(exportedBytes.asBytes(), mainVoidBytes)) {
+        hasMainVoid = true;
+      }
+
+      // Move per-function local objects (`static` locals, string literals) into the unit.
+      revLoc := Vec<CDataObject>.new(a);
+      while (lowered.localObjects.len() > 0) {
+        match lowered.localObjects.pop() {
+          .Some(value) => { _ := try mapAllocBool(revLoc.push(value)); },
+          .None => { break; },
+        };
+      }
+      while (revLoc.len() > 0) {
+        match revLoc.pop() {
+          .Some(value) => {
+            v := value;
+            objData := replace<DataObject>(&mut v.data, emptyDataObject(a));
+            _ := try mapAllocBool(loweredUnit.objects.push(objData));
+          },
+          .None => { break; },
+        };
+      }
+
+      emptySym: &[u8] = "";
+      fnVal := replace<SsaFunction>(
+        &mut lowered.function,
+        try mapAllocSsaFn(SsaFunction.make(a, emptySym, addrBits))
+      );
+      lf: LoweredFunction = {
+        .function = fnVal,
+        .exported = exportedBytes,
+      };
+      _ := try mapAllocBool(loweredUnit.functions.push(lf));
+    }
+    fi = fi + 1;
+  }
+
+  // Move file-scope auxiliary objects into the unit.
+  revAux := Vec<CDataObject>.new(a);
+  while (auxObjects.len() > 0) {
+    match auxObjects.pop() {
+      .Some(value) => { _ := try mapAllocBool(revAux.push(value)); },
+      .None => { break; },
+    };
+  }
+  while (revAux.len() > 0) {
+    match revAux.pop() {
+      .Some(value) => {
+        v := value;
+        objData := replace<DataObject>(&mut v.data, emptyDataObject(a));
+        _ := try mapAllocBool(loweredUnit.objects.push(objData));
+      },
+      .None => { break; },
+    };
+  }
+
+  // WASI `crt1-command.o` enters `__main_void`; synthesize the 1-instruction wrapper when `main`
+  // is defined in a WASI translation unit.
+  if (isWasiTarget(targetId) && hasMain && !hasMainVoid) {
+    shim := try mapAllocSsaFn(buildWasiMainVoidShim(a, addrBits, mainParamCount));
+    if (opts.enableWasmSjlj) {
+      ehFeat := try mapAllocBuf(ByteBuf.fromStr(a, "+exception-handling"));
+      _ := replace<ByteBuf>(&mut shim.features, ehFeat);
+    }
+    shimExp := try mapAllocBuf(ByteBuf.fromStr(a, "__main_void"));
+    lfShim: LoweredFunction = {
+      .function = shim,
+      .exported = shimExp,
+    };
+    _ := try mapAllocBool(loweredUnit.functions.push(lfShim));
+  }
+
+  return .Ok(loweredUnit);
+}
+
+/// Emits `unit` through `ssa_llvm` -> `bitcode.compile` -> `clang -x ir -c -target <triple>`
+/// into a verified relocatable object file at `objPath`.
+pub fn compileSsaUnitToObject(
+  a: AllocRef,
+  tools: &TargetTools,
+  unit: &Lowered,
+  targetId: Id,
+  optFlag: &[u8],
+  enableWasmSjlj: bool,
+  unitPrefix: &[u8],
+  workDir: str,
+  objPath: str
+) -> Result<LinkOutcome, AllocError> {
+  clang := match try cloneOptPath(a, &tools.clang) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "clang not found"); },
+  };
+
+  emitOpts := EmitOptions.plain(a);
+  prefixBuf := try ByteBuf.fromSlice(a, unitPrefix);
+  _ := replace<ByteBuf>(&mut emitOpts.unitPrefix, prefixBuf);
+  emitOpts.allowStrictFloat = !isWasmTarget(targetId);
+  emitOpts.dsoLocalInternal = false;
+
+  frag := match ssa_llvm.emitUnitFragment(a, unit, addressBitsForTarget(targetId), &emitOpts) {
+    .Ok(value) => value,
+    .Err(error) => {
+      return match error {
+        EmitError.Unsupported(u) => {
+          d := try ByteBuf.fromStr(a, "SsaLlvm unsupported: ");
+          try d.pushStr(u.reason());
+          .Ok(linkErrBuf(-2, d))
+        },
+        EmitError.Alloc(e) => .Err(e),
+      };
+    },
+  };
+
+  bcBytes := try bitcode_mod.compile(a, frag.asBytes());
+  match fs.mkdirAll(a, workDir) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to create bitcode work directory");
+    },
+  };
+  bcPath := try path_mod.join(a, workDir, "_ssa_unit.bc");
+  match fs.writeFile(a, bcPath.asStr(), bcBytes.asBytes()) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to write bitcode file");
+    },
+  };
+
+  cmd := try toolCommand(a, clang.asStr());
+  cmd.arg("-x");
+  cmd.arg("ir");
+  cmd.arg("-c");
+  cmd.arg(optFlag);
+  cmd.arg("-Wno-override-module");
+  cmd.arg("-target");
+  cmd.arg(targetTriple(targetId));
+  if (enableWasmSjlj && isWasmTarget(targetId)) {
+    cmd.arg("-mexception-handling");
+    cmd.arg("-mllvm");
+    cmd.arg("-wasm-enable-sjlj");
+  }
+  cmd.arg(bcPath.asStr());
+  cmd.arg("-o");
+  cmd.arg(objPath);
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  objBytes := match fs.readFile(a, objPath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -3, "failed to read compiled object file");
+    },
+  };
+  if (!verifyObjectMagic(objBytes.asBytes(), targetId)) {
+    return linkErrStr(a, -3, "compiled object failed target magic/header verification");
+  }
+  return .Ok(linkOk(a));
+}
+
+/// End-to-end helper: compiles a C23 source file on disk via the C23 frontend + `ssa_llvm`
+/// into a target relocatable object file at `objPath`.
+pub fn compileCFileToSsaLlvmObject(
+  a: AllocRef,
+  tools: &TargetTools,
+  srcPath: str,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8],
+  workDir: str,
+  objPath: str
+) -> Result<LinkOutcome, AllocError> {
+  lowered := match lowerCFileToSsaUnit(a, srcPath, targetId, opts, workingDir) {
+    .Ok(value) => value,
+    .Err(error) => {
+      return match error {
+        TargetLinkError.Message(msg) => .Ok(linkErrBuf(-4, msg)),
+        TargetLinkError.Alloc(e) => .Err(e),
+      };
+    },
+  };
+  emptyPrefix: &[u8] = "";
+  return compileSsaUnitToObject(
+    a,
+    tools,
+    &lowered,
+    targetId,
+    opts.optFlag.asBytes(),
+    opts.enableWasmSjlj,
+    emptyPrefix,
+    workDir,
+    objPath
+  );
+}
+
+/// End-to-end helper: writes `source` to `workDir/<filename>` and compiles it via the C23
+/// frontend + `ssa_llvm` into `objPath`.
+pub fn compileCSourceToSsaLlvmObject(
+  a: AllocRef,
+  tools: &TargetTools,
+  source: &[u8],
+  filename: str,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8],
+  workDir: str,
+  objPath: str
+) -> Result<LinkOutcome, AllocError> {
+  match fs.mkdirAll(a, workDir) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to create source work directory");
+    },
+  };
+  srcPath := try path_mod.join(a, workDir, filename);
+  match fs.writeFile(a, srcPath.asStr(), source) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to write temporary C source file");
+    },
+  };
+  return compileCFileToSsaLlvmObject(a, tools, srcPath.asStr(), targetId, opts, workingDir, workDir, objPath);
+}
+
+// =================================================================================================
+// Cross-Target Linkers (`lld-link`, `wasm-ld`, `ld.lld`, host Mach-O)
+// =================================================================================================
+fn buildWindowsImportLib(
+  a: AllocRef,
+  dlltool: str,
+  defPath: str,
+  defBody: &[u8],
+  libPath: str
+) -> Result<LinkOutcome, AllocError> {
+  match fs.writeFile(a, defPath, defBody) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to write Windows .def file");
+    },
+  };
+  cmd := try toolCommand(a, dlltool);
+  cmd.arg("-m");
+  cmd.arg("i386:x86-64");
+  cmd.arg("-d");
+  cmd.arg(defPath);
+  cmd.arg("-l");
+  cmd.arg(libPath);
+  out := try runCommandStderr(a, &mut cmd);
+  res: LinkOutcome = {
+    .ok = out.exitCode == 0,
+    .exitCode = out.exitCode,
+    .detail = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+/// Links `x86_64-pc-windows-msvc` COFF `.o` objects through `lld-link` using SDK-free import
+/// libraries generated by `llvm-dlltool` (`kernel32.lib`, `ntdll.lib`, `ucrtbase.lib`) and
+/// verifies the resulting PE/COFF `.exe` header (`MZ` + `PE\0\0` + `0x8664`).
+pub fn linkWindowsPe(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  entrySymbol: &[u8],
+  workDir: str,
+  outExePath: str
+) -> Result<LinkOutcome, AllocError> {
+  lldLink := match try cloneOptPath(a, &tools.lldLink) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "lld-link not found"); },
+  };
+  dlltool := match try cloneOptPath(a, &tools.llvmDlltool) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "llvm-dlltool not found"); },
+  };
+
+  match fs.mkdirAll(a, workDir) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to create Windows link work directory");
+    },
+  };
+  k32Def := try path_mod.join(a, workDir, "kernel32.def");
+  k32Lib := try path_mod.join(a, workDir, "kernel32.lib");
+  k32Body: &[u8] = "LIBRARY kernel32.dll\nEXPORTS\nExitProcess\nGetStdHandle\nWriteFile\nReadFile\nGetProcessHeap\nHeapAlloc\nHeapFree\nGetLastError\n";
+  k32Res := try buildWindowsImportLib(a, dlltool.asStr(), k32Def.asStr(), k32Body, k32Lib.asStr());
+  if (!k32Res.ok) {
+    return .Ok(k32Res);
+  }
+
+  ntDef := try path_mod.join(a, workDir, "ntdll.def");
+  ntLib := try path_mod.join(a, workDir, "ntdll.lib");
+  ntBody: &[u8] = "LIBRARY ntdll.dll\nEXPORTS\nRtlExitUserProcess\n__chkstk\n_fltused\n";
+  ntRes := try buildWindowsImportLib(a, dlltool.asStr(), ntDef.asStr(), ntBody, ntLib.asStr());
+  if (!ntRes.ok) {
+    return .Ok(ntRes);
+  }
+
+  ucrtDef := try path_mod.join(a, workDir, "ucrtbase.def");
+  ucrtLib := try path_mod.join(a, workDir, "ucrtbase.lib");
+  ucrtBody: &[u8] = "LIBRARY ucrtbase.dll\nEXPORTS\nexit\nabort\nmalloc\nfree\nmemcpy\nmemset\nmemmove\nstrlen\nputs\nprintf\n";
+  ucrtRes := try buildWindowsImportLib(a, dlltool.asStr(), ucrtDef.asStr(), ucrtBody, ucrtLib.asStr());
+  if (!ucrtRes.ok) {
+    return .Ok(ucrtRes);
+  }
+
+  cmd := try toolCommand(a, lldLink.asStr());
+  cmd.arg("/machine:x64");
+  cmd.arg("/subsystem:console");
+  entryFlag := try ByteBuf.fromStr(a, "/entry:");
+  try entryFlag.pushBytes(entrySymbol);
+  cmd.arg(entryFlag.asStr());
+  outFlag := try ByteBuf.fromStr(a, "/out:");
+  try outFlag.pushStr(outExePath);
+  cmd.arg(outFlag.asStr());
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+  cmd.arg(k32Lib.asStr());
+  cmd.arg(ntLib.asStr());
+  cmd.arg(ucrtLib.asStr());
+
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  peBytes := match fs.readFile(a, outExePath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -5, "failed to read linked PE executable");
+    },
+  };
+  if (!verifyPeExecutable(peBytes.asBytes())) {
+    return linkErrStr(a, -5, "lld-link output failed PE/COFF MZ+PE header check");
+  }
+  return .Ok(linkOk(a));
+}
+
+/// Links freestanding `wasm32-unknown-unknown` or `wasm64-unknown-unknown` `.o` objects through
+/// `wasm-ld` (`--no-entry`, `-mwasm64` when `isWasm64`, explicit `--export=<sym>` exports) and
+/// verifies the `\0asm` module header.
+pub fn linkWasmFreestanding(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  exports: &[&[u8]],
+  isWasm64: bool,
+  outWasmPath: str
+) -> Result<LinkOutcome, AllocError> {
+  wasmLd := match try cloneOptPath(a, &tools.wasmLd) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "wasm-ld not found"); },
+  };
+  cmd := try toolCommand(a, wasmLd.asStr());
+  if (isWasm64) {
+    cmd.arg("-mwasm64");
+  }
+  cmd.arg("--no-entry");
+  ei: usize = 0;
+  while (ei < exports.len) {
+    flag := try ByteBuf.fromStr(a, "--export=");
+    try flag.pushBytes(exports[ei]);
+    cmd.arg(flag.asStr());
+    ei = ei + 1;
+  }
+  oi: usize = 0;
+  while (oi < objects.len) {
+    cmd.arg(objects[oi].asStr());
+    oi = oi + 1;
+  }
+  cmd.arg("-o");
+  cmd.arg(outWasmPath);
+
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  wasmBytes := match fs.readFile(a, outWasmPath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -5, "failed to read linked wasm output");
+    },
+  };
+  if (!verifyWasmModule(wasmBytes.asBytes())) {
+    return linkErrStr(a, -5, "wasm-ld output failed \\0asm header check");
+  }
+  return .Ok(linkOk(a));
+}
+
+/// Links hosted WASI (`wasm32-wasip1` / `wasm32-wasip2`) `.o` objects through `wasm-ld` against
+/// `sysroot` (`crt1-command.o` + `libc.a` + helper archives). When `enableSjlj` is true, compiles
+/// and links the Wasm EH `__c_longjmp` tag and `wasi-libc` SjLj runtime (`__wasm_setjmp`,
+/// `__wasm_setjmp_test`, `__wasm_longjmp`).
+pub fn linkWasmWasi(
+  a: AllocRef,
+  tools: &TargetTools,
+  sysroot: &WasiSysroot,
+  objects: &[ByteBuf],
+  enableSjlj: bool,
+  workDir: str,
+  outWasmPath: str
+) -> Result<LinkOutcome, AllocError> {
+  wasmLd := match try cloneOptPath(a, &tools.wasmLd) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "wasm-ld not found"); },
+  };
+
+  sjljObjs := Vec<ByteBuf>.new(a);
+  if (enableSjlj) {
+    clang := match try cloneOptPath(a, &tools.clang) {
+      .Some(value) => value,
+      .None => { return linkErrStr(a, -1, "clang not found for WASI SjLj tag"); },
+    };
+    match fs.mkdirAll(a, workDir) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err == FsError.AllocFailed) {
+          return .Err(.OutOfMemory);
+        }
+        return linkErrStr(a, -1, "failed to create WASI SjLj work directory");
+      },
+    };
+
+    // 1. Assemble the standard LLVM Wasm EH SjLj `__c_longjmp` exception tag (`i32` payload).
+    tagS := try path_mod.join(a, workDir, "_c_longjmp_tag.s");
+    tagO := try path_mod.join(a, workDir, "_c_longjmp_tag.o");
+    tagAsm: &[u8] = ".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n";
+    match fs.writeFile(a, tagS.asStr(), tagAsm) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err == FsError.AllocFailed) {
+          return .Err(.OutOfMemory);
+        }
+        return linkErrStr(a, -1, "failed to write WASI SjLj tag assembly");
+      },
+    };
+    tagCmd := try toolCommand(a, clang.asStr());
+    tagCmd.arg("--target=wasm32-wasip1");
+    tagCmd.arg("-mexception-handling");
+    tagCmd.arg("-c");
+    tagCmd.arg(tagS.asStr());
+    tagCmd.arg("-o");
+    tagCmd.arg(tagO.asStr());
+    tagOut := try runCommandStderr(a, &mut tagCmd);
+    if (tagOut.exitCode != 0) {
+      return .Ok(linkErrBuf(tagOut.exitCode, takeStderr(a, &mut tagOut)));
+    }
+    try sjljObjs.push(tagO);
+
+    // 2. Compile the WASI SjLj runtime (`__wasm_setjmp`, `__wasm_setjmp_test`, `__wasm_longjmp`).
+    if (Type.isVariant(&sysroot.sjljRtSource, .Some)) {
+      rtSrc := &Type.payload(&sysroot.sjljRtSource, .Some);
+      rtO := try path_mod.join(a, workDir, "_wasi_sjlj_rt.o");
+      rtCmd := try toolCommand(a, clang.asStr());
+      rtCmd.arg("--target=wasm32-wasip1");
+      rtCmd.arg("-mexception-handling");
+      rtCmd.arg("-mllvm");
+      rtCmd.arg("-wasm-enable-sjlj");
+      rtCmd.arg("-O2");
+      rtCmd.arg("-c");
+      incs := sysroot.includeDirs.asSlice();
+      ii: usize = 0;
+      while (ii < incs.len) {
+        rtCmd.arg("-isystem");
+        rtCmd.arg(incs[ii].asStr());
+        ii = ii + 1;
+      }
+      rtCmd.arg(rtSrc.asStr());
+      rtCmd.arg("-o");
+      rtCmd.arg(rtO.asStr());
+      rtOut := try runCommandStderr(a, &mut rtCmd);
+      if (rtOut.exitCode != 0) {
+        return .Ok(linkErrBuf(rtOut.exitCode, takeStderr(a, &mut rtOut)));
+      }
+      try sjljObjs.push(rtO);
+    }
+  }
+
+  cmd := try toolCommand(a, wasmLd.asStr());
+  cmd.arg(sysroot.crt1.asStr());
+  oi: usize = 0;
+  while (oi < objects.len) {
+    cmd.arg(objects[oi].asStr());
+    oi = oi + 1;
+  }
+  sjSlice := sjljObjs.asSlice();
+  si: usize = 0;
+  while (si < sjSlice.len) {
+    cmd.arg(sjSlice[si].asStr());
+    si = si + 1;
+  }
+  libSlice := sysroot.libs.asSlice();
+  li: usize = 0;
+  while (li < libSlice.len) {
+    cmd.arg(libSlice[li].asStr());
+    li = li + 1;
+  }
+  cmd.arg("-o");
+  cmd.arg(outWasmPath);
+
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  wasmBytes := match fs.readFile(a, outWasmPath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -5, "failed to read linked WASI wasm output");
+    },
+  };
+  if (!verifyWasmModule(wasmBytes.asBytes())) {
+    return linkErrStr(a, -5, "WASI wasm-ld output failed \\0asm header check");
+  }
+  return .Ok(linkOk(a));
+}
+
+/// Links Linux ELF64 objects (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) through
+/// `ld.lld` as a static freestanding ELF executable (or relocatable merged object when `entrySymbol`
+/// is empty) and verifies the ELF64 header and machine field.
+pub fn linkElfObjects(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  targetId: Id,
+  entrySymbol: &[u8],
+  outPath: str
+) -> Result<LinkOutcome, AllocError> {
+  ldLld := match try cloneOptPath(a, &tools.ldLld) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "ld.lld not found"); },
+  };
+  cmd := try toolCommand(a, ldLld.asStr());
+  if (entrySymbol.len == 0) {
+    cmd.arg("-r");
+  } else {
+    cmd.arg("-e");
+    cmd.arg(entrySymbol);
+  }
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+  cmd.arg("-o");
+  cmd.arg(outPath);
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  elfBytes := match fs.readFile(a, outPath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -5, "failed to read linked ELF64 output");
+    },
+  };
+  if (!verifyElf64Binary(elfBytes.asBytes(), targetId)) {
+    return linkErrStr(a, -5, "ld.lld output failed ELF64 header/machine verification");
+  }
+  return .Ok(linkOk(a));
+}
+
+fn isGlibcStubLibName(name: &[u8]) -> bool {
+  cName: &[u8] = "c";
+  mName: &[u8] = "m";
+  pthreadName: &[u8] = "pthread";
+  dlName: &[u8] = "dl";
+  rtName: &[u8] = "rt";
+  gccsName: &[u8] = "gcc_s";
+  return sameBytes(name, cName)
+  || sameBytes(name, mName)
+  || sameBytes(name, pthreadName)
+  || sameBytes(name, dlName)
+  || sameBytes(name, rtName)
+  || sameBytes(name, gccsName);
+}
+
+/// Links hosted Linux ELF64 objects (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`)
+/// with built-in glibc 2.28 stub DSOs (`libc.so.6`, `libm.so.6`, `libpthread.so.0`, `libdl.so.2`,
+/// `libgcc_s.so.1`) and CRT `_start` startup object (`driver.linux_link`), honoring user `-L<dir>`
+/// and `-l<name>` inputs.
+pub fn linkLinuxHostedExecutable(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  cacheDir: str,
+  outPath: str
+) -> Result<LinkOutcome, AllocError> {
+  clang := match try cloneOptPath(a, &tools.clang) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "clang not found for Linux glibc stub generation"); },
+  };
+  ldLld := match try cloneOptPath(a, &tools.ldLld) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "ld.lld not found"); },
+  };
+
+  targetObj := CTarget.forId(targetId).target();
+  linkerFlags := Vec<ByteBuf>.new(a);
+  ldFlag := try ByteBuf.fromStr(a, "--ld-path=");
+  try ldFlag.pushBytes(ldLld.asBytes());
+  try linkerFlags.push(ldFlag);
+
+  stubDir := try LinuxLink.stubDirectory(a, cacheDir, clang.asBytes(), linkerFlags.asSlice(), &targetObj);
+  match fs.mkdirAll(a, cacheDir) {
+    .Ok(_) => {},
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -1, "failed to create Linux stub cache directory");
+    },
+  };
+  stemPath := try path_mod.join(a, cacheDir, "glibc-stub-scratch");
+
+  match LinuxLink.build(
+    a,
+    clang.asStr(),
+    linkerFlags.asSlice(),
+    stubDir.asStr(),
+    stemPath.asBytes(),
+    &targetObj,
+    true
+  ) {
+    .Ok(rc) => {
+      if (rc != 0) {
+        return linkErrStr(a, rc, "failed to build glibc link stubs");
+      }
+    },
+    .Err(err) => {
+      return match err {
+        LinuxLinkError.AllocFailed => .Err(.OutOfMemory),
+        LinuxLinkError.FsFailed => linkErrStr(a, -1, "filesystem error building glibc link stubs"),
+        LinuxLinkError.ProcFailed => linkErrStr(a, -1, "process error building glibc link stubs"),
+      };
+    },
+  };
+
+  cmd := try toolCommand(a, ldLld.asStr());
+  cmd.arg("--eh-frame-hdr");
+  dynLink := try ByteBuf.fromStr(a, "--dynamic-linker=");
+  try dynLink.pushStr(LinuxLink.interpreter(&targetObj));
+  cmd.arg(dynLink.asStr());
+
+  startObj := try path_mod.join(a, stubDir.asStr(), "start.o");
+  cmd.arg(startObj.asStr());
+
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+
+  // Forward user `-L<dir>` search paths and non-glibc `-l<name>` libraries.
+  i = 0;
+  while (i < userInputs.len) {
+    inp := &userInputs[i];
+    if (Type.isVariant(inp, .SearchPath)) {
+      sp := &Type.payload(inp, .SearchPath);
+      arg := try ByteBuf.fromStr(a, "-L");
+      try arg.pushBytes(sp.path.asBytes());
+      cmd.arg(arg.asStr());
+    } else if (Type.isVariant(inp, .Library)) {
+      lib := &Type.payload(inp, .Library);
+      ln := lib.name.asBytes();
+      if (!isGlibcStubLibName(ln)) {
+        arg := try ByteBuf.fromStr(a, "-l");
+        try arg.pushBytes(ln);
+        cmd.arg(arg.asStr());
+      }
+    }
+    i = i + 1;
+  }
+
+  // Append glibc 2.28 + libgcc_s stub DSOs under `--as-needed` so only referenced DSOs become `DT_NEEDED`.
+  cmd.arg("--as-needed");
+  stubLibs := LinuxLink.libraries();
+  i = 0;
+  while (i < stubLibs.len) {
+    libPath := try path_mod.join(a, stubDir.asStr(), stubLibs[i]);
+    cmd.arg(libPath.asStr());
+    i = i + 1;
+  }
+  cmd.arg("--no-as-needed");
+
+  cmd.arg("-o");
+  cmd.arg(outPath);
+
+  out := try runCommandStderr(a, &mut cmd);
+  if (out.exitCode != 0) {
+    return .Ok(linkErrBuf(out.exitCode, takeStderr(a, &mut out)));
+  }
+  elfBytes := match fs.readFile(a, outPath) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return linkErrStr(a, -5, "failed to read linked Linux executable");
+    },
+  };
+  if (!verifyElf64Binary(elfBytes.asBytes(), targetId)) {
+    return linkErrStr(a, -5, "ld.lld output failed ELF64 header/machine verification");
+  }
+  _ := try CU.makeBinaryExecutable(a, outPath);
+  return .Ok(linkOk(a));
+}
+
+/// Links Darwin Mach-O objects (`aarch64-apple-darwin` or `x86_64-apple-darwin`) into a runnable
+/// macOS executable via Clang (supports Rosetta 2 execution for `x86_64-apple-darwin` on arm64 Macs).
+pub fn linkDarwinExecutable(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  outExePath: str
+) -> Result<LinkOutcome, AllocError> {
+  clang := match try cloneOptPath(a, &tools.clang) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "clang not found"); },
+  };
+  cmd := try toolCommand(a, clang.asStr());
+  targArg := try ByteBuf.fromStr(a, "--target=");
+  try targArg.pushStr(targetTriple(targetId));
+  cmd.arg(targArg.asStr());
+  cmd.arg("-B/usr/bin");
+  match try CU.detectMacOsSdkRoot(a) {
+    .Some(sdk) => {
+      cmd.arg("-isysroot");
+      cmd.arg(sdk.asStr());
+    },
+    .None => {},
+  };
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+  i = 0;
+  while (i < userInputs.len) {
+    inp := &userInputs[i];
+    if (Type.isVariant(inp, .SearchPath)) {
+      sp := &Type.payload(inp, .SearchPath);
+      arg := try ByteBuf.fromStr(a, "-L");
+      try arg.pushBytes(sp.path.asBytes());
+      cmd.arg(arg.asStr());
+    } else if (Type.isVariant(inp, .Library)) {
+      lib := &Type.payload(inp, .Library);
+      arg := try ByteBuf.fromStr(a, "-l");
+      try arg.pushBytes(lib.name.asBytes());
+      cmd.arg(arg.asStr());
+    } else if (Type.isVariant(inp, .Framework)) {
+      fw := &Type.payload(inp, .Framework);
+      cmd.arg("-framework");
+      cmd.arg(fw.name.asStr());
+    }
+    i = i + 1;
+  }
+  cmd.arg("-o");
+  cmd.arg(outExePath);
+  out := try runCommandStderr(a, &mut cmd);
+  res: LinkOutcome = {
+    .ok = out.exitCode == 0,
+    .exitCode = out.exitCode,
+    .detail = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+/// Links host `aarch64-apple-darwin` Mach-O objects into a runnable executable via Clang.
+pub fn linkHostDarwinExecutable(
+  a: AllocRef,
+  tools: &TargetTools,
+  objects: &[ByteBuf],
+  outExePath: str
+) -> Result<LinkOutcome, AllocError> {
+  clang := match try cloneOptPath(a, &tools.clang) {
+    .Some(value) => value,
+    .None => { return linkErrStr(a, -1, "clang not found"); },
+  };
+  cmd := try toolCommand(a, clang.asStr());
+  cmd.arg("-B/usr/bin");
+  match try CU.detectMacOsSdkRoot(a) {
+    .Some(sdk) => {
+      cmd.arg("-isysroot");
+      cmd.arg(sdk.asStr());
+    },
+    .None => {},
+  };
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+  cmd.arg("-o");
+  cmd.arg(outExePath);
+  out := try runCommandStderr(a, &mut cmd);
+  res: LinkOutcome = {
+    .ok = out.exitCode == 0,
+    .exitCode = out.exitCode,
+    .detail = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+// =================================================================================================
+// Live Execution Helpers (Host Native, Node.js Wasm, Node.js WASI)
+// =================================================================================================
+/// Executes a native host binary and returns its exit code, stdout, and stderr.
+pub fn runNativeBinary(a: AllocRef, exePath: str) -> Result<ExecOutcome, AllocError> {
+  cmd := Command.new(a, exePath);
+  out := try runCommandBoth(a, &mut cmd);
+  res: ExecOutcome = {
+    .exitCode = out.exitCode,
+    .stdout = takeStdout(a, &mut out),
+    .stderr = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+fn parseDecimalI32(raw: &[u8]) -> Option<i32> {
+  if (raw.len == 0) {
+    return .None;
+  }
+  i: usize = 0;
+  neg := false;
+  if (raw[0] == 45) {
+    neg = true;
+    i = 1;
+  }
+  if (i >= raw.len) {
+    return .None;
+  }
+  acc: u64 = 0;
+  any := false;
+  while (i < raw.len) {
+    ch := raw[i];
+    if (ch == 10 || ch == 13 || ch == 32) {
+      break;
+    }
+    if (ch < 48 || ch > 57) {
+      return .None;
+    }
+    acc = acc * 10 + (u64)(ch - 48);
+    any = true;
+    i = i + 1;
+  }
+  if (!any) {
+    return .None;
+  }
+  val: i32 = neg ? (i32)(0ULL - acc) : (i32)acc;
+  return .Some(val);
+}
+
+/// Instantiates a freestanding `.wasm` module in Node.js, calls `exportName()`, and returns its
+/// integer result as `exitCode` (or `-999` on Node/WebAssembly error).
+pub fn runWasmFreestandingInNode(
+  a: AllocRef,
+  tools: &TargetTools,
+  wasmPath: str,
+  exportName: &[u8]
+) -> Result<ExecOutcome, AllocError> {
+  node := match try cloneOptPath(a, &tools.node) {
+    .Some(value) => value,
+    .None => {
+      err := try ByteBuf.fromStr(a, "node not found");
+      res: ExecOutcome = { .exitCode = -998, .stdout = ByteBuf.new(a), .stderr = err };
+      return .Ok(res);
+    },
+  };
+  cmd := try toolCommand(a, node.asStr());
+  cmd.arg("-e");
+  cmd.arg("const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(r=>{const fn=r.instance.exports[process.argv[2]]; if(typeof fn!=='function'){process.stderr.write('missing export '+process.argv[2]); process.exit(99);} process.stdout.write(String(fn()));}).catch(e=>{process.stderr.write(String(e)); process.exit(98);});");
+  cmd.arg(wasmPath);
+  cmd.arg(exportName);
+  out := try runCommandBoth(a, &mut cmd);
+  if (out.exitCode != 0) {
+    res: ExecOutcome = {
+      .exitCode = -900 - out.exitCode,
+      .stdout = takeStdout(a, &mut out),
+      .stderr = takeStderr(a, &mut out),
+    };
+    return .Ok(res);
+  }
+  parsed: i32 = match parseDecimalI32(out.stdout.asBytes()) {
+    .Some(v) => v,
+    .None => -999,
+  };
+  res: ExecOutcome = {
+    .exitCode = parsed,
+    .stdout = takeStdout(a, &mut out),
+    .stderr = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+/// Executes a hosted WASI preview1 `.wasm` module live on Node.js `require("wasi").WASI`
+/// (with Wasm Exception Handling enabled for `setjmp`/`longjmp`), returning the WASI exit code
+/// and captured stdout/stderr.
+pub fn runWasiInNode(
+  a: AllocRef,
+  tools: &TargetTools,
+  wasmPath: str
+) -> Result<ExecOutcome, AllocError> {
+  node := match try cloneOptPath(a, &tools.node) {
+    .Some(value) => value,
+    .None => {
+      err := try ByteBuf.fromStr(a, "node not found");
+      res: ExecOutcome = { .exitCode = -998, .stdout = ByteBuf.new(a), .stderr = err };
+      return .Ok(res);
+    },
+  };
+  cmd := try toolCommand(a, node.asStr());
+  cmd.arg("--no-warnings");
+  cmd.arg("-e");
+  cmd.arg("const fs=require('fs'); const {WASI}=require('wasi'); (async()=>{const wasi=new WASI({version:'preview1'}); const mod=await WebAssembly.compile(fs.readFileSync(process.argv[1])); const inst=await WebAssembly.instantiate(mod, wasi.getImportObject()); const code=wasi.start(inst); process.exit(typeof code==='number'?code:0);})().catch(e=>{process.stderr.write(String(e)); process.exit(97);});");
+  cmd.arg(wasmPath);
+  out := try runCommandBoth(a, &mut cmd);
+  res: ExecOutcome = {
+    .exitCode = out.exitCode,
+    .stdout = takeStdout(a, &mut out),
+    .stderr = takeStderr(a, &mut out),
+  };
+  return .Ok(res);
+}
+
+// =================================================================================================
+// Unit Tests
+// =================================================================================================
+test "target_link targetTriple, wasm/wasi predicates, and addressBits" {
+  expectStrEqual(targetTriple(Id.Aarch64AppleDarwin), "aarch64-apple-darwin");
+  expectStrEqual(targetTriple(Id.X8664AppleDarwin), "x86_64-apple-darwin");
+  expectStrEqual(targetTriple(Id.Aarch64UnknownLinuxGnu), "aarch64-unknown-linux-gnu");
+  expectStrEqual(targetTriple(Id.X8664UnknownLinuxGnu), "x86_64-unknown-linux-gnu");
+  expectStrEqual(targetTriple(Id.X8664PcWindowsMsvc), "x86_64-pc-windows-msvc");
+  expectStrEqual(targetTriple(Id.Wasm32UnknownUnknown), "wasm32-unknown-unknown");
+  expectStrEqual(targetTriple(Id.Wasm32Wasip1), "wasm32-wasip1");
+  expectStrEqual(targetTriple(Id.Wasm32Wasip2), "wasm32-wasip2");
+  expectStrEqual(targetTriple(Id.Wasm64UnknownUnknown), "wasm64-unknown-unknown");
+
+  expectFalse(isWasmTarget(Id.X8664UnknownLinuxGnu));
+  expectFalse(isWasmTarget(Id.Aarch64AppleDarwin));
+  expectFalse(isWasmTarget(Id.X8664PcWindowsMsvc));
+  expectTrue(isWasmTarget(Id.Wasm32UnknownUnknown));
+  expectTrue(isWasmTarget(Id.Wasm32Wasip1));
+  expectTrue(isWasmTarget(Id.Wasm32Wasip2));
+  expectTrue(isWasmTarget(Id.Wasm64UnknownUnknown));
+
+  expectFalse(isWasiTarget(Id.Wasm32UnknownUnknown));
+  expectFalse(isWasiTarget(Id.Wasm64UnknownUnknown));
+  expectTrue(isWasiTarget(Id.Wasm32Wasip1));
+  expectTrue(isWasiTarget(Id.Wasm32Wasip2));
+
+  expectEqual(addressBitsForTarget(Id.Wasm32UnknownUnknown), (usize)32);
+  expectEqual(addressBitsForTarget(Id.Wasm32Wasip1), (usize)32);
+  expectEqual(addressBitsForTarget(Id.Wasm32Wasip2), (usize)32);
+  expectEqual(addressBitsForTarget(Id.Wasm64UnknownUnknown), (usize)64);
+  expectEqual(addressBitsForTarget(Id.X8664UnknownLinuxGnu), (usize)64);
+  expectEqual(addressBitsForTarget(Id.Aarch64AppleDarwin), (usize)64);
+  expectEqual(addressBitsForTarget(Id.X8664PcWindowsMsvc), (usize)64);
+}
+
+test "target_link binary magic verifiers (Mach-O, ELF64, COFF, PE, Wasm)" {
+  // Mach-O 64 ARM64 and x86_64.
+  machoArm: [16]u8 = {
+    0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  machoArmSl: &[u8] = { .ptr = &machoArm[0], .len = 16 };
+  expectTrue(verifyObjectMagic(machoArmSl, Id.Aarch64AppleDarwin));
+  expectFalse(verifyObjectMagic(machoArmSl, Id.X8664AppleDarwin));
+
+  machoX86: [16]u8 = {
+    0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  machoX86Sl: &[u8] = { .ptr = &machoX86[0], .len = 16 };
+  expectTrue(verifyObjectMagic(machoX86Sl, Id.X8664AppleDarwin));
+  expectFalse(verifyObjectMagic(machoX86Sl, Id.Aarch64AppleDarwin));
+
+  // ELF64 ET_REL x86_64 (62) and AArch64 (183).
+  elfX86: [20]u8 = {
+    0x7F, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 62, 0,
+  };
+  elfX86Sl: &[u8] = { .ptr = &elfX86[0], .len = 20 };
+  expectTrue(verifyObjectMagic(elfX86Sl, Id.X8664UnknownLinuxGnu));
+  expectFalse(verifyObjectMagic(elfX86Sl, Id.Aarch64UnknownLinuxGnu));
+  expectTrue(verifyElf64Binary(elfX86Sl, Id.X8664UnknownLinuxGnu));
+  expectFalse(verifyElf64Binary(elfX86Sl, Id.Aarch64UnknownLinuxGnu));
+
+  elfArm: [20]u8 = {
+    0x7F, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 183, 0,
+  };
+  elfArmSl: &[u8] = { .ptr = &elfArm[0], .len = 20 };
+  expectTrue(verifyObjectMagic(elfArmSl, Id.Aarch64UnknownLinuxGnu));
+  expectTrue(verifyElf64Binary(elfArmSl, Id.Aarch64UnknownLinuxGnu));
+  expectFalse(verifyElf64Binary(elfArmSl, Id.X8664UnknownLinuxGnu));
+
+  // COFF AMD64 object (0x8664).
+  coff: [16]u8 = {
+    0x64, 0x86, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  coffSl: &[u8] = { .ptr = &coff[0], .len = 16 };
+  expectTrue(verifyObjectMagic(coffSl, Id.X8664PcWindowsMsvc));
+  expectFalse(verifyObjectMagic(coffSl, Id.X8664UnknownLinuxGnu));
+
+  // Wasm module header (\0asm\1\0\0\0).
+  wasm: [16]u8 = {
+    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  wasmSl: &[u8] = { .ptr = &wasm[0], .len = 16 };
+  expectTrue(verifyWasmModule(wasmSl));
+  expectTrue(verifyObjectMagic(wasmSl, Id.Wasm32UnknownUnknown));
+  expectTrue(verifyObjectMagic(wasmSl, Id.Wasm32Wasip1));
+  expectTrue(verifyObjectMagic(wasmSl, Id.Wasm32Wasip2));
+  expectTrue(verifyObjectMagic(wasmSl, Id.Wasm64UnknownUnknown));
+  expectFalse(verifyWasmModule(coffSl));
+
+  // PE/COFF x86-64 executable (MZ + e_lfanew=64 + PE\0\0 + 0x8664).
+  pe: [72]u8 = {};
+  pe[0] = 0x4D;
+  pe[1] = 0x5A;
+  pe[60] = 64;
+  pe[64] = 0x50;
+  pe[65] = 0x45;
+  pe[66] = 0x00;
+  pe[67] = 0x00;
+  pe[68] = 0x64;
+  pe[69] = 0x86;
+  peSl: &[u8] = { .ptr = &pe[0], .len = 72 };
+  expectTrue(verifyPeExecutable(peSl));
+  pe[68] = 0x4C;
+  expectFalse(verifyPeExecutable(peSl));
+}
+
+test "target_link discoverTools and buildWasiMainVoidShim" {
+  a := testAlloc();
+  tools := expectOk(discoverTools(a));
+  // On Linux/macOS dev hosts, clang should be discovered cleanly without leaking.
+  if (Type.isVariant(&tools.clang, .Some)) {
+    cPath := &Type.payload(&tools.clang, .Some);
+    expectTrue(cPath.len() > 0);
+    expectTrue(fs.exists(a, cPath.asStr()));
+  }
+
+  shim0 := expectOk(buildWasiMainVoidShim(a, 32, 0));
+  expectStrEqual(shim0.symbol.asStr(), "__main_void");
+  expectEqual(shim0.addressBits, (usize)32);
+  stage: &[u8] = "wasi-shim-0";
+  expectTrue(expectOk(ssa_verification.verify(a, &shim0, stage)));
+
+  shim2 := expectOk(buildWasiMainVoidShim(a, 32, 2));
+  expectStrEqual(shim2.symbol.asStr(), "__main_void");
+  expectEqual(shim2.addressBits, (usize)32);
+  stage2: &[u8] = "wasi-shim-2";
+  expectTrue(expectOk(ssa_verification.verify(a, &shim2, stage2)));
+
+  neg42: &[u8] = "-42\n";
+  match parseDecimalI32(neg42) {
+    .Some(v) => { expectEqual(v, -42); },
+    .None => { expectTrue(false); },
+  };
+  pos123: &[u8] = "123";
+  match parseDecimalI32(pos123) {
+    .Some(v) => { expectEqual(v, 123); },
+    .None => { expectTrue(false); },
+  };
+}

@@ -1,0 +1,2105 @@
+//! Counted induction variables, counter widening/scaling, linear IV strength reduction, and loop rotation.
+import backend.ssa_folding
+import backend.ssa_function {
+  Binary, BlockExit, Cast, Definition, Edge, Kind, Operation, Predicate, SsaFunction, masked, none
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as ssa_verification
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  out := try Vec<T>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn vecAppendSlice<T>(dst: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
+  if (src.len == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(src.len);
+  i: usize = 0;
+  while (i < src.len) {
+    try dst.push(src[i]);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecAppendRepeated<T>(dst: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try dst.push(val);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecTruncate<T>(v: &mut Vec<T>, newLen: usize) {
+  while (v.len() > newLen) {
+    _ := v.pop();
+  }
+}
+
+fn insertInst1(
+  f: &mut SsaFunction,
+  block: usize,
+  pos: usize,
+  op: Operation,
+  kind: Kind,
+  a0: u64,
+  place: u64,
+) -> Result<u64, AllocError> {
+  ops: [1]u64 = { a0 };
+  return f.insertInstruction(block, pos, op, kind, ops[..], place);
+}
+
+fn insertInst2(
+  f: &mut SsaFunction,
+  block: usize,
+  pos: usize,
+  op: Operation,
+  kind: Kind,
+  a0: u64,
+  a1: u64,
+  place: u64,
+) -> Result<u64, AllocError> {
+  ops: [2]u64 = { a0, a1 };
+  return f.insertInstruction(block, pos, op, kind, ops[..], place);
+}
+
+fn insertInst3(
+  f: &mut SsaFunction,
+  block: usize,
+  pos: usize,
+  op: Operation,
+  kind: Kind,
+  a0: u64,
+  a1: u64,
+  a2: u64,
+  place: u64,
+) -> Result<u64, AllocError> {
+  ops: [3]u64 = { a0, a1, a2 };
+  return f.insertInstruction(block, pos, op, kind, ops[..], place);
+}
+
+fn replaceWith1(
+  f: &mut SsaFunction,
+  inst: usize,
+  op: Operation,
+  a0: u64,
+) -> Result<bool, AllocError> {
+  ops: [1]u64 = { a0 };
+  return f.replaceWith(inst, op, ops[..]);
+}
+
+fn replaceWith2(
+  f: &mut SsaFunction,
+  inst: usize,
+  op: Operation,
+  a0: u64,
+  a1: u64,
+) -> Result<bool, AllocError> {
+  ops: [2]u64 = { a0, a1 };
+  return f.replaceWith(inst, op, ops[..]);
+}
+
+fn replaceWith3(
+  f: &mut SsaFunction,
+  inst: usize,
+  op: Operation,
+  a0: u64,
+  a1: u64,
+  a2: u64,
+) -> Result<bool, AllocError> {
+  ops: [3]u64 = { a0, a1, a2 };
+  return f.replaceWith(inst, op, ops[..]);
+}
+
+/// A header parameter that takes every value from its initial constant up to its limit.
+pub struct Counter {
+  pub value: u64,
+  pub initial: u64,
+  pub limit: u64,
+  pub entry: usize,
+  pub next: u64,
+  pub step: u64,
+  pub latch: usize,
+  pub arm: usize,
+  pub isSigned: bool,
+};
+
+fn countEdgesTo(function: &SsaFunction, from: usize, target: usize) -> usize {
+  const edges := function.block(from).edges.asSlice();
+  count := (usize)0;
+  i := (usize)0;
+  while (i < edges.len) {
+    if (edges[i].block == target) { count = count + (usize)1; }
+    i = i + (usize)1;
+  }
+  return count;
+}
+
+fn signExtendBits(value: u64, bits: usize) -> u64 {
+  const low := masked(value, bits);
+  if (bits == (usize)0 || bits >= 64) { return low; }
+  const signBit := (1ULL << (u64)(bits - (usize)1));
+  if ((low & signBit) != 0) {
+    return low | ((~(u64)0) << (u64)bits);
+  }
+  return low;
+}
+
+// Whether `value` is defined strictly before `header` (not in `header` and dominating `header`).
+fn beforeHeader(function: &SsaFunction, graph: &SsaGraph, value: u64, header: usize) -> bool {
+  const info := function.value(value);
+  if (info.definition == Definition.Const || info.definition == Definition.Argument) { return true; }
+  if (info.definition == Definition.Parameter) { return info.owner != header && graph.dominates(info.owner, header); }
+  const prod := function.producerOf(value);
+  if (prod == ~(usize)0) { return true; }
+  const blk := function.instruction(prod).block;
+  return blk != header && graph.dominates(blk, header);
+}
+
+/// Finds a constant entry and a positive step that reaches the limit exactly, from the arm where the
+/// counter is below its limit (unsigned or signed). The upper bound includes the final visit to the header.
+pub fn find(function: &SsaFunction, graph: &SsaGraph, block: usize) -> Option<Counter> {
+  const head := function.block(block);
+  if (head.exit != BlockExit.Branch || head.parameters.len() == (usize)0) { return .None; }
+  const before := graph.predecessorsOf(block);
+  if (block == (usize)0 || before.len != 2 || before[(usize)0] == before[(usize)1]) { return .None; }
+  const cmpInst := function.producerOf(head.value);
+  if (cmpInst == ~(usize)0) { return .None; }
+  const predicate := match function.instruction(cmpInst).operation {
+    Operation.Compare { predicate: found } => found,
+    _ => { return .None; },
+  };
+  const args := function.operandsOf(cmpInst);
+  counter := args[(usize)0];
+  limit := args[(usize)1];
+  reversed := false;
+  if (function.isBits(counter)) {
+    counter = args[(usize)1];
+    limit = args[(usize)0];
+    reversed = true;
+  }
+  if (!function.isBits(limit)) { return .None; }
+  const kind := function.kindOf(counter);
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { return .None; }
+  arm := (usize)0;
+  isSigned := false;
+  if (reversed) {
+    if (predicate == Predicate.Ule) { arm = (usize)1; }
+    else if (predicate == Predicate.Ugt) { arm = (usize)0; }
+    else if (predicate == Predicate.Sle) {
+      arm = (usize)1;
+      isSigned = true;
+    }
+    else if (predicate == Predicate.Sgt) {
+      arm = (usize)0;
+      isSigned = true;
+    }
+    else { return .None; }
+  } else {
+    if (predicate == Predicate.Uge) { arm = (usize)1; }
+    else if (predicate == Predicate.Ult) { arm = (usize)0; }
+    else if (predicate == Predicate.Sge) {
+      arm = (usize)1;
+      isSigned = true;
+    }
+    else if (predicate == Predicate.Slt) {
+      arm = (usize)0;
+      isSigned = true;
+    }
+    else { return .None; }
+  }
+  if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { return .None; }
+  const body := head.edges.asSlice()[arm].block;
+  if (body == (usize)0 || body == block || graph.predecessorsOf(body).len != (usize)1) { return .None; }
+  latch := before[(usize)0];
+  entry := before[(usize)1];
+  if (!graph.dominates(body, latch)) {
+    latch = before[(usize)1];
+    entry = before[(usize)0];
+  }
+  if (!graph.dominates(body, latch) || graph.dominates(block, entry)) { return .None; }
+  if (countEdgesTo(function, entry, block) != (usize)1 || countEdgesTo(function, latch, block) != (usize)1) { return .None; }
+  const parameters := head.parameters.asSlice();
+  index := (usize)0;
+  while (index < parameters.len && parameters[index] != counter) { index = index + (usize)1; }
+  if (index == parameters.len) { return .None; }
+  const startEdge := function.block(entry).edgeTo(block);
+  const stepEdge := function.block(latch).edgeTo(block);
+  const initial := function.block(entry).edges.asSlice()[startEdge].arguments.asSlice()[index];
+  if (!function.isBits(initial)) { return .None; }
+  const initBits := masked(function.constantOf(initial).low, kind.bits);
+  const limBits := masked(function.constantOf(limit).low, kind.bits);
+  if (isSigned) {
+    if (!ssa_folding.holds(Predicate.Sle, initBits, limBits, kind.bits)) { return .None; }
+  } else {
+    if (initBits > limBits) { return .None; }
+  }
+  const next := function.block(latch).edges.asSlice()[stepEdge].arguments.asSlice()[index];
+  const producer := function.producerOf(next);
+  if (producer == ~(usize)0) { return .None; }
+  match function.instruction(producer).operation {
+    Operation.Binary { operation: _opv } => { if (_opv != Binary.Add) { return .None; } },
+    _ => { return .None; },
+  };
+  const sum := function.operandsOf(producer);
+  stride := sum[(usize)1];
+  if (sum[(usize)0] != counter) {
+    if (sum[(usize)1] != counter) { return .None; }
+    stride = sum[(usize)0];
+  }
+  if (!function.isBits(stride)) { return .None; }
+  const step := masked(function.constantOf(stride).low, kind.bits);
+  if (step == 0) { return .None; }
+  if (isSigned && !ssa_folding.holds(Predicate.Sgt, step, 0, kind.bits)) { return .None; }
+  const span := masked((limBits - initBits), kind.bits);
+  if (span % step != 0) { return .None; }
+  return .Some((Counter){
+    .value = counter, .initial = initial, .limit = limit, .entry = entry, .next = next, .step = step, .latch = latch, .arm = arm, .isSigned = isSigned
+  });
+}
+
+// Finds a rotated single-block constant-bound counted loop (`latch == block`, bottom-tested `next < limit`).
+fn findRotated(function: &SsaFunction, graph: &SsaGraph, block: usize) -> Option<Counter> {
+  const head := function.block(block);
+  if (head.exit != BlockExit.Branch || head.parameters.len() == (usize)0) { return .None; }
+  const before := graph.predecessorsOf(block);
+  if (block == (usize)0 || before.len != 2 || before[(usize)0] == before[(usize)1]) { return .None; }
+  if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { return .None; }
+  entry := ~(usize)0;
+  if (before[(usize)0] == block) { entry = before[(usize)1]; }
+  else if (before[(usize)1] == block) { entry = before[(usize)0]; }
+  else { return .None; }
+  if (graph.dominates(block, entry) || countEdgesTo(function, entry, block) != (usize)1 || countEdgesTo(function, block, block) != (usize)1) {
+    return .None;
+  }
+  const edges := head.edges.asSlice();
+  const arm := (edges[(usize)0].block == block) ? ((usize)0) : ((usize)1);
+  if (edges[arm].block != block || edges[(usize)1 - arm].block == block) { return .None; }
+  const cmpInst := function.producerOf(head.value);
+  if (cmpInst == ~(usize)0) { return .None; }
+  const predicate := match function.instruction(cmpInst).operation {
+    Operation.Compare { predicate: found } => found,
+    _ => { return .None; },
+  };
+  const args := function.operandsOf(cmpInst);
+  next := args[(usize)0];
+  limit := args[(usize)1];
+  reversed := false;
+  if (function.isBits(next)) {
+    next = args[(usize)1];
+    limit = args[(usize)0];
+    reversed = true;
+  }
+  if (!function.isBits(limit)) { return .None; }
+  const kind := function.kindOf(next);
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { return .None; }
+  expectArm := (usize)0;
+  isSigned := false;
+  if (reversed) {
+    if (predicate == Predicate.Ule) { expectArm = (usize)1; }
+    else if (predicate == Predicate.Ugt) { expectArm = (usize)0; }
+    else if (predicate == Predicate.Sle) {
+      expectArm = (usize)1;
+      isSigned = true;
+    }
+    else if (predicate == Predicate.Sgt) {
+      expectArm = (usize)0;
+      isSigned = true;
+    }
+    else { return .None; }
+  } else {
+    if (predicate == Predicate.Uge) { expectArm = (usize)1; }
+    else if (predicate == Predicate.Ult) { expectArm = (usize)0; }
+    else if (predicate == Predicate.Sge) {
+      expectArm = (usize)1;
+      isSigned = true;
+    }
+    else if (predicate == Predicate.Slt) {
+      expectArm = (usize)0;
+      isSigned = true;
+    }
+    else { return .None; }
+  }
+  if (arm != expectArm) { return .None; }
+  const backArgs := edges[arm].arguments.asSlice();
+  const parameters := head.parameters.asSlice();
+  index := (usize)0;
+  while (index < backArgs.len && backArgs[index] != next) { index = index + (usize)1; }
+  if (index >= parameters.len) { return .None; }
+  const counter := parameters[index];
+  const startEdge := function.block(entry).edgeTo(block);
+  const initial := function.block(entry).edges.asSlice()[startEdge].arguments.asSlice()[index];
+  if (!function.isBits(initial)) { return .None; }
+  const initBits := masked(function.constantOf(initial).low, kind.bits);
+  const limBits := masked(function.constantOf(limit).low, kind.bits);
+  if (isSigned) {
+    if (!ssa_folding.holds(Predicate.Slt, initBits, limBits, kind.bits)) { return .None; }
+  } else {
+    if (initBits >= limBits) { return .None; }
+  }
+  const producer := function.producerOf(next);
+  if (producer == ~(usize)0) { return .None; }
+  match function.instruction(producer).operation {
+    Operation.Binary { operation: _opv } => { if (_opv != Binary.Add) { return .None; } },
+    _ => { return .None; },
+  };
+  const sum := function.operandsOf(producer);
+  stride := sum[(usize)1];
+  if (sum[(usize)0] != counter) {
+    if (sum[(usize)1] != counter) { return .None; }
+    stride = sum[(usize)0];
+  }
+  if (!function.isBits(stride)) { return .None; }
+  const step := masked(function.constantOf(stride).low, kind.bits);
+  if (step == 0) { return .None; }
+  if (isSigned && !ssa_folding.holds(Predicate.Sgt, step, 0, kind.bits)) { return .None; }
+  const span := masked((limBits - initBits), kind.bits);
+  if (span % step != 0) { return .None; }
+  return .Some((Counter){
+    .value = counter, .initial = initial, .limit = limit, .entry = entry, .next = next, .step = step, .latch = block, .arm = arm, .isSigned = isSigned
+  });
+}
+
+/// The value `value` is one more than, when `value` is the sum of a value and the constant one;
+/// else `none()`, which no operand is.
+pub fn incrementOf(function: &SsaFunction, value: u64) -> u64 {
+  const producer := function.producerOf(value);
+  if (producer == ~(usize)0) { return none(); }
+  if let Operation.Binary { operation } = function.instruction(producer).operation {
+    if (operation == Binary.Add) {
+      const operands := function.operandsOf(producer);
+      if (function.isBits(operands[(usize)1]) && function.constantOf(operands[(usize)1]).low == 1 && !function.isConstant(operands[(usize)0])) {
+        return operands[(usize)0];
+      }
+      if (function.isBits(operands[(usize)0]) && function.constantOf(operands[(usize)0]).low == 1 && !function.isConstant(operands[(usize)1])) {
+        return operands[(usize)1];
+      }
+    }
+  }
+  return none();
+}
+
+/// Counts in bytes when multiplying (or shifting) by the same scale is the only use of the
+/// counter apart from its test and increment. Both scaled endpoints must fit.
+pub fn scaleCounters(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const uses := try function.useCounts();
+  replacements := Vec<u64>.new(a);
+  _ := try vecAppendRepeated(&mut replacements, none(), function.valueCount());
+  products := Vec<usize>.new(a);
+  changed := false;
+  const order := graph.reversePostorder();
+  at := (usize)0;
+  while (at < order.len) {
+    const header := order[at];
+    at = at + (usize)1;
+    rotated := false;
+    hasCounter := false;
+    counter := (Counter){
+      .value = none(),
+      .initial = none(),
+      .limit = none(),
+      .entry = 0,
+      .next = none(),
+      .step = 0,
+      .latch = 0,
+      .arm = 0,
+      .isSigned = false,
+    };
+    if let .Some(value) = find(function, graph, header) {
+      counter = value;
+      hasCounter = true;
+    } else if let .Some(value) = findRotated(function, graph, header) {
+      rotated = true;
+      counter = value;
+      hasCounter = true;
+    }
+    if (!hasCounter) { continue; }
+    if (counter.step != 1) { continue; }
+    const expectNextUses := (rotated) ? (2) : ((usize)1);
+    const baseCounterUses := (rotated) ? ((usize)1) : (2);
+    if (uses.asSlice()[(usize)counter.next] != expectNextUses) { continue; }
+    const needed := uses.asSlice()[(usize)counter.value];
+    if (needed <= baseCounterUses) { continue; }
+    const kind := function.kindOf(counter.value);
+    width: u64 = 0;
+    vecTruncate(&mut products, (usize)0);
+    id := (usize)0;
+    while (id < function.instructionCount()) {
+      const curId := id;
+      id = id + (usize)1;
+      const found := function.instruction(curId);
+      if (found.removed) { continue; }
+      instWidth: u64 = 0;
+      match found.operation {
+        Operation.Binary { operation } => {
+          if (operation == Binary.Mul) {
+            const args := function.operandsOf(curId);
+            fixed := args[(usize)1];
+            if (args[(usize)0] != counter.value) {
+              if (args[(usize)1] != counter.value) { continue; }
+              fixed = args[(usize)0];
+            }
+            if (!function.isBits(fixed)) { break; }
+            instWidth = masked(function.constantOf(fixed).low, kind.bits);
+          } else if (operation == Binary.Shl) {
+            const args := function.operandsOf(curId);
+            if (args[(usize)0] != counter.value) { continue; }
+            if (!function.isBits(args[(usize)1])) { break; }
+            const shift := function.constantOf(args[(usize)1]).low;
+            if (shift == 0 || shift >= (u64)kind.bits) { break; }
+            instWidth = (1ULL << (u32)shift);
+          } else {
+            continue;
+          }
+        },
+        _ => { continue; },
+      };
+      if (instWidth < 2 || (width != 0 && width != instWidth)) { break; }
+      width = instWidth;
+      try products.push(curId);
+    }
+    if (width < 2 || products.len() + baseCounterUses != needed) { continue; }
+    const initial := masked(function.constantOf(counter.initial).low, kind.bits);
+    const limit := masked(function.constantOf(counter.limit).low, kind.bits);
+    if (counter.isSigned) {
+      if (kind.bits < 2 || !ssa_folding.holds(Predicate.Sge, initial, 0, kind.bits)) { continue; }
+      const signedMax := masked(~(u64)0, kind.bits - (usize)1);
+      if (limit > signedMax / width) { continue; }
+    } else {
+      if (limit > masked(~(u64)0, kind.bits) / width) { continue; }
+    }
+    const start := try function.integer(kind.bits, initial * width);
+    const end := try function.integer(kind.bits, limit * width);
+    const scale := try function.integer(kind.bits, width);
+    const edge := function.block(counter.entry).edgeTo(header);
+    const parameter := function.value(counter.value).index;
+    function.setArgument(counter.entry, edge, parameter, start);
+    const cmpInst := function.producerOf(function.block(header).value);
+    const step := function.producerOf(counter.next);
+    const testTarget := (rotated) ? (counter.next) : (counter.value);
+    operand := (usize)0;
+    if (function.operandsOf(cmpInst)[(usize)0] == testTarget) { operand = (usize)1; }
+    function.setOperand(cmpInst, operand, end);
+    operand = (usize)0;
+    if (function.operandsOf(step)[(usize)0] == counter.value) { operand = (usize)1; }
+    function.setOperand(step, operand, scale);
+    i := (usize)0;
+    while (i < products.len()) {
+      const product := products.asSlice()[i];
+      const value := function.instruction(product).result;
+      replacements.asMutSlice()[(usize)value] = counter.value;
+      function.remove(product);
+      i = i + (usize)1;
+    }
+    changed = true;
+  }
+  if (changed) {
+    function.substitute(&mut replacements);
+    function.sweep();
+  }
+  return .Ok(changed);
+}
+
+// Whether `value` is defined before `block` (constant, argument, or in a block dominating `block`).
+fn availableAt(function: &SsaFunction, graph: &SsaGraph, value: u64, block: usize) -> bool {
+  const info := function.value(value);
+  if (info.definition == Definition.Const || info.definition == Definition.Argument) { return true; }
+  if (info.definition == Definition.Parameter) { return graph.dominates(info.owner, block); }
+  const prod := function.producerOf(value);
+  if (prod == ~(usize)0) { return true; }
+  return graph.dominates(function.instruction(prod).block, block);
+}
+
+// Finds a unit-step induction variable `counter < limit` (unsigned or signed) where `limit` may be
+// a runtime loop-invariant value dominating the entry block.
+fn findDynamic(function: &SsaFunction, graph: &SsaGraph, block: usize) -> Option<Counter> {
+  const head := function.block(block);
+  if (head.exit != BlockExit.Branch || head.parameters.len() == (usize)0) { return .None; }
+  const before := graph.predecessorsOf(block);
+  if (block == (usize)0 || before.len != 2 || before[(usize)0] == before[(usize)1]) { return .None; }
+  const cmpInst := function.producerOf(head.value);
+  if (cmpInst == ~(usize)0) { return .None; }
+  const predicate := match function.instruction(cmpInst).operation {
+    Operation.Compare { predicate: found } => found,
+    _ => { return .None; },
+  };
+  const args := function.operandsOf(cmpInst);
+  const parameters := head.parameters.asSlice();
+  side := (usize)0;
+  while (side < 2) {
+    const counter := args[side];
+    const limit := args[(usize)1 - side];
+    const kind := function.kindOf(counter);
+    if (kind.isInteger() && !kind.isVector() && kind.bits <= 64) {
+      index := (usize)0;
+      while (index < parameters.len && parameters[index] != counter) { index = index + (usize)1; }
+      if (index < parameters.len) {
+        arm := ~(usize)0;
+        isSigned := false;
+        if (side == (usize)0) {
+          if (predicate == Predicate.Ult) { arm = (usize)0; }
+          else if (predicate == Predicate.Uge) { arm = (usize)1; }
+          else if (predicate == Predicate.Slt) {
+            arm = (usize)0;
+            isSigned = true;
+          }
+          else if (predicate == Predicate.Sge) {
+            arm = (usize)1;
+            isSigned = true;
+          }
+        } else {
+          if (predicate == Predicate.Ugt) { arm = (usize)0; }
+          else if (predicate == Predicate.Ule) { arm = (usize)1; }
+          else if (predicate == Predicate.Sgt) {
+            arm = (usize)0;
+            isSigned = true;
+          }
+          else if (predicate == Predicate.Sle) {
+            arm = (usize)1;
+            isSigned = true;
+          }
+        }
+        if (arm != ~(usize)0 && graph.reaches(before[(usize)0]) && graph.reaches(before[(usize)1])) {
+          const body := head.edges.asSlice()[arm].block;
+          if (body != (usize)0 && body != block && graph.predecessorsOf(body).len == (usize)1) {
+            latch := before[(usize)0];
+            entry := before[(usize)1];
+            if (!graph.dominates(body, latch)) {
+              latch = before[(usize)1];
+              entry = before[(usize)0];
+            }
+            if (graph.dominates(body, latch) && !graph.dominates(block, entry)
+              && countEdgesTo(function, entry, block) == (usize)1 && countEdgesTo(function, latch, block) == (usize)1
+              && availableAt(function, graph, limit, entry)) {
+              const startEdge := function.block(entry).edgeTo(block);
+              const stepEdge := function.block(latch).edgeTo(block);
+              const initial := function.block(entry).edges.asSlice()[startEdge].arguments.asSlice()[index];
+              const next := function.block(latch).edges.asSlice()[stepEdge].arguments.asSlice()[index];
+              const producer := function.producerOf(next);
+              if (producer != ~(usize)0 && availableAt(function, graph, initial, entry)) {
+                isUnitAdd := false;
+                if let Operation.Binary { operation } = function.instruction(producer).operation {
+                  if (operation == Binary.Add) {
+                    const sum := function.operandsOf(producer);
+                    const leftStep := sum[(usize)0] == counter && function.isBits(sum[(usize)1]) && masked(function.constantOf(sum[(usize)1]).low, kind.bits) == 1;
+                    const rightStep := sum[(usize)1] == counter && function.isBits(sum[(usize)0]) && masked(function.constantOf(sum[(usize)0]).low, kind.bits) == 1;
+                    isUnitAdd = leftStep || rightStep;
+                  }
+                }
+                if (isUnitAdd && (!isSigned || kind.bits >= 2)) {
+                  return .Some((Counter){
+                    .value = counter, .initial = initial, .limit = limit, .entry = entry, .next = next, .step = 1, .latch = latch, .arm = arm, .isSigned = isSigned
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    side = side + (usize)1;
+  }
+  return .None;
+}
+
+// Finds a rotated single-block unit-step induction variable `next < limit` (constant or dynamic
+// invariant `limit`, signed or unsigned) where `latch == block`.
+fn findRotatedDynamic(function: &SsaFunction, graph: &SsaGraph, block: usize) -> Option<Counter> {
+  const head := function.block(block);
+  if (head.exit != BlockExit.Branch || head.parameters.len() == (usize)0) { return .None; }
+  const before := graph.predecessorsOf(block);
+  if (block == (usize)0 || before.len != 2 || before[(usize)0] == before[(usize)1]) { return .None; }
+  if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { return .None; }
+  entry := ~(usize)0;
+  if (before[(usize)0] == block) { entry = before[(usize)1]; }
+  else if (before[(usize)1] == block) { entry = before[(usize)0]; }
+  else { return .None; }
+  if (graph.dominates(block, entry) || countEdgesTo(function, entry, block) != (usize)1 || countEdgesTo(function, block, block) != (usize)1) {
+    return .None;
+  }
+  const edges := head.edges.asSlice();
+  const arm := (edges[(usize)0].block == block) ? ((usize)0) : ((usize)1);
+  if (edges[arm].block != block || edges[(usize)1 - arm].block == block) { return .None; }
+  const cmpInst := function.producerOf(head.value);
+  if (cmpInst == ~(usize)0) { return .None; }
+  const predicate := match function.instruction(cmpInst).operation {
+    Operation.Compare { predicate: found } => found,
+    _ => { return .None; },
+  };
+  const args := function.operandsOf(cmpInst);
+  const backArgs := edges[arm].arguments.asSlice();
+  const parameters := head.parameters.asSlice();
+  const startEdge := function.block(entry).edgeTo(block);
+  const entryArgs := function.block(entry).edges.asSlice()[startEdge].arguments.asSlice();
+  side := (usize)0;
+  while (side < 2) {
+    const next := args[side];
+    const limit := args[(usize)1 - side];
+    const kind := function.kindOf(next);
+    if (kind.isInteger() && !kind.isVector() && kind.bits <= 64 && beforeHeader(function, graph, limit, block)) {
+      expectArm := ~(usize)0;
+      isSigned := false;
+      if (side == (usize)0) {
+        if (predicate == Predicate.Ult) { expectArm = (usize)0; }
+        else if (predicate == Predicate.Uge) { expectArm = (usize)1; }
+        else if (predicate == Predicate.Slt) {
+          expectArm = (usize)0;
+          isSigned = true;
+        }
+        else if (predicate == Predicate.Sge) {
+          expectArm = (usize)1;
+          isSigned = true;
+        }
+      } else {
+        if (predicate == Predicate.Ugt) { expectArm = (usize)0; }
+        else if (predicate == Predicate.Ule) { expectArm = (usize)1; }
+        else if (predicate == Predicate.Sgt) {
+          expectArm = (usize)0;
+          isSigned = true;
+        }
+        else if (predicate == Predicate.Sle) {
+          expectArm = (usize)1;
+          isSigned = true;
+        }
+      }
+      if (expectArm == arm && (!isSigned || kind.bits >= 2)) {
+        index := (usize)0;
+        while (index < backArgs.len && backArgs[index] != next) { index = index + (usize)1; }
+        if (index < parameters.len) {
+          const counter := parameters[index];
+          const initial := entryArgs[index];
+          const producer := function.producerOf(next);
+          if (producer != ~(usize)0 && beforeHeader(function, graph, initial, block)) {
+            isUnitAdd := false;
+            if let Operation.Binary { operation } = function.instruction(producer).operation {
+              if (operation == Binary.Add) {
+                const sum := function.operandsOf(producer);
+                const leftStep := sum[(usize)0] == counter && function.isBits(sum[(usize)1]) && masked(function.constantOf(sum[(usize)1]).low, kind.bits) == 1;
+                const rightStep := sum[(usize)1] == counter && function.isBits(sum[(usize)0]) && masked(function.constantOf(sum[(usize)0]).low, kind.bits) == 1;
+                isUnitAdd = leftStep || rightStep;
+              }
+            }
+            if (isUnitAdd) {
+              return .Some((Counter){
+                .value = counter, .initial = initial, .limit = limit, .entry = entry, .next = next, .step = 1, .latch = block, .arm = arm, .isSigned = isSigned
+              });
+            }
+          }
+        }
+      }
+    }
+    side = side + (usize)1;
+  }
+  return .None;
+}
+
+/// Widens narrow unit-step counted loop counters (`bits < addressBits`, strict `<` guard) to
+/// address width when every use of the counter apart from its comparison and increment is an
+/// extension (`SExt`/`ZExt`) to address width. Works on both top-tested and rotated single-block
+/// loops. Strict `<` with unit step guarantees `c + 1` never overflows the narrow width.
+pub fn widenCounters(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const uses := try function.useCounts();
+  exts := Vec<usize>.new(a);
+  changed := false;
+  const wideBits := function.addressBits;
+  const wideKind := Kind.integer(wideBits);
+  const order := graph.reversePostorder();
+  at := (usize)0;
+  while (at < order.len) {
+    const header := order[at];
+    at = at + (usize)1;
+    rotated := false;
+    hasCounter := false;
+    counter := (Counter){
+      .value = none(),
+      .initial = none(),
+      .limit = none(),
+      .entry = 0,
+      .next = none(),
+      .step = 0,
+      .latch = 0,
+      .arm = 0,
+      .isSigned = false,
+    };
+    if let .Some(value) = find(function, graph, header) {
+      counter = value;
+      hasCounter = true;
+    } else if let .Some(value) = findDynamic(function, graph, header) {
+      counter = value;
+      hasCounter = true;
+    } else if let .Some(value) = findRotatedDynamic(function, graph, header) {
+      rotated = true;
+      counter = value;
+      hasCounter = true;
+    }
+    if (!hasCounter) { continue; }
+    if (counter.step != 1) { continue; }
+    const kind := function.kindOf(counter.value);
+    if (kind.bits >= wideBits || (counter.isSigned && kind.bits < 2)) { continue; }
+    if ((usize)counter.value >= uses.len() || (usize)counter.next >= uses.len()) { continue; }
+    const expectNextUses := (rotated) ? (2) : ((usize)1);
+    const baseCounterUses := (rotated) ? ((usize)1) : (2);
+    if (uses.asSlice()[(usize)counter.next] != expectNextUses) { continue; }
+    const needed := uses.asSlice()[(usize)counter.value];
+    if (needed <= baseCounterUses) { continue; }
+    // For rotated loops, ensure `counter.initial` is strictly `< limit` (or constant `init < limit`)
+    // so `counter + 1` cannot wrap on iteration 0 even for a `do-while` loop.
+    if (rotated) {
+      safeStart := false;
+      if (function.isBits(counter.initial) && function.isBits(counter.limit)) {
+        const ltPred := (counter.isSigned) ? (Predicate.Slt) : (Predicate.Ult);
+        safeStart = ssa_folding.holds(
+          ltPred,
+          masked(function.constantOf(counter.initial).low, kind.bits),
+          masked(function.constantOf(counter.limit).low, kind.bits),
+          kind.bits
+        );
+      } else if (function.isBits(counter.initial)) {
+        const initRaw := masked(function.constantOf(counter.initial).low, kind.bits);
+        // Non-negative constant below MAX (e.g. `0`) guarantees `init + 1` never wraps on iter 0;
+        // subsequent iterations only try when `next < limit`, so `next + 1` never wraps either.
+        if (counter.isSigned) {
+          safeStart = ssa_folding.holds(Predicate.Sge, initRaw, 0, kind.bits)
+          && ssa_folding.holds(Predicate.Slt, initRaw, masked(~(u64)0, kind.bits - (usize)1), kind.bits);
+        } else {
+          safeStart = initRaw < masked(~(u64)0, kind.bits);
+        }
+      }
+      if (!safeStart) { continue; }
+    }
+    const nonNegInit := !counter.isSigned
+      || (function.isBits(counter.initial) && ssa_folding.holds(Predicate.Sge, masked(function.constantOf(counter.initial).low, kind.bits), 0, kind.bits));
+    vecTruncate(&mut exts, (usize)0);
+    const instTotal := function.instructionCount();
+    id := (usize)0;
+    while (id < instTotal) {
+      const cur := id;
+      id = id + (usize)1;
+      const found := function.instruction(cur);
+      if (found.removed || !found.kind.equals(wideKind)) { continue; }
+      if let Operation.Cast { operation } = found.operation {
+        if (function.operandsOf(cur)[(usize)0] == counter.value) {
+          const ok := (counter.isSigned) ? (operation == Cast.SExt || (operation == Cast.ZExt && nonNegInit)) : (operation == Cast.ZExt);
+          if (!ok) { break; }
+          try exts.push(cur);
+        }
+      }
+    }
+    if (exts.len() == (usize)0 || exts.len() + baseCounterUses != needed) { continue; }
+    const extOp := (counter.isSigned) ? (Cast.SExt) : (Cast.ZExt);
+    const place := function.block(header).place;
+    initWide := none();
+    if (function.isBits(counter.initial)) {
+      const raw := masked(function.constantOf(counter.initial).low, kind.bits);
+      const widened := (counter.isSigned) ? (masked(signExtendBits(raw, kind.bits), wideBits)) : (raw);
+      initWide = try function.integer(wideBits, widened);
+    } else {
+      const entryEnd := function.block(counter.entry).instructions.len();
+      initWide = try insertInst1(function, counter.entry, entryEnd, Operation.Cast { .operation = extOp }, wideKind, counter.initial, place);
+    }
+    limWide := none();
+    if (function.isBits(counter.limit)) {
+      const raw := masked(function.constantOf(counter.limit).low, kind.bits);
+      const widened := (counter.isSigned) ? (masked(signExtendBits(raw, kind.bits), wideBits)) : (raw);
+      limWide = try function.integer(wideBits, widened);
+    } else {
+      const entryEnd := function.block(counter.entry).instructions.len();
+      limWide = try insertInst1(function, counter.entry, entryEnd, Operation.Cast { .operation = extOp }, wideKind, counter.limit, place);
+    }
+    const wide := try function.addParameter(header, wideKind);
+    const startEdge := function.block(counter.entry).edgeTo(header);
+    const stepEdge := function.block(counter.latch).edgeTo(header);
+    try function.appendArgument(counter.entry, startEdge, initWide);
+    const oneWide := try function.integer(wideBits, 1);
+    const cmpInst := function.producerOf(function.block(header).value);
+    insertPos := function.block(counter.latch).instructions.len();
+    if (rotated) {
+      // Place `nextWide` right before `test` inside `header` so `test` uses a defined value.
+      const hInsts := function.block(header).instructions.asSlice();
+      hi := (usize)0;
+      while (hi < hInsts.len) {
+        if (hInsts[hi] == cmpInst) {
+          insertPos = hi;
+          break;
+        }
+        hi = hi + (usize)1;
+      }
+    }
+    const nextWide := try insertInst2(function, counter.latch, insertPos, Operation.Binary { .operation = Binary.Add }, wideKind, wide, oneWide, place);
+    try function.appendArgument(counter.latch, stepEdge, nextWide);
+    const oldCmpVar := (rotated) ? (counter.next) : (counter.value);
+    const newCmpVar := (rotated) ? (nextWide) : (wide);
+    if (function.operandsOf(cmpInst)[(usize)0] == oldCmpVar) {
+      function.setOperand(cmpInst, (usize)0, newCmpVar);
+      function.setOperand(cmpInst, (usize)1, limWide);
+    } else {
+      function.setOperand(cmpInst, (usize)0, limWide);
+      function.setOperand(cmpInst, (usize)1, newCmpVar);
+    }
+    ei := (usize)0;
+    while (ei < exts.len()) {
+      const extId := exts.asSlice()[ei];
+      const extRes := function.instruction(extId).result;
+      try function.replaceAllUses(extRes, wide);
+      function.remove(extId);
+      ei = ei + (usize)1;
+    }
+    changed = true;
+  }
+  if (changed) { function.sweep(); }
+  return .Ok(changed);
+}
+
+// Collects the natural loop blocks reaching `latch` without passing `header`, into `inLoop`.
+fn collectLoopBlocks(a: AllocRef, graph: &SsaGraph, header: usize, latch: usize, blockCount: usize) -> Result<Vec<bool>, AllocError> {
+  inLoop := try Vec<bool>.withCapacity(a, blockCount);
+  _ := try vecAppendRepeated(&mut inLoop, false, blockCount);
+  inLoop.asMutSlice()[header] = true;
+  if (latch == header) { return .Ok(inLoop); }
+  inLoop.asMutSlice()[latch] = true;
+  stack := Vec<usize>.new(a);
+  try stack.push(latch);
+  while let .Some(blk) = stack.pop() {
+    const preds := graph.predecessorsOf(blk);
+    i := (usize)0;
+    while (i < preds.len) {
+      if (!inLoop.asSlice()[preds[i]] && graph.reaches(preds[i])) {
+        inLoop.asMutSlice()[preds[i]] = true;
+        try stack.push(preds[i]);
+      }
+      i = i + (usize)1;
+    }
+  }
+  return .Ok(inLoop);
+}
+
+// Whether `val` (a 64-bit extended index in `block`) feeds an `Index` -> `Load`/`Store` in `block`,
+// directly or through a constant-stride `Mul`/`Shl`.
+fn feedsBlockMemIndex(function: &SsaFunction, block: usize, val: u64) -> bool {
+  const list := function.block(block).instructions.asSlice();
+  i := (usize)0;
+  while (i < list.len) {
+    const id := list[i];
+    i = i + (usize)1;
+    const inst := function.instruction(id);
+    if (inst.removed) { continue; }
+    idxVal := none();
+    match inst.operation {
+      Operation.Index => {
+        if (function.operandsOf(id)[(usize)1] == val) { idxVal = inst.result; }
+      },
+      Operation.Binary { operation } => {
+        if (operation == Binary.Mul) {
+          const ops := function.operandsOf(id);
+          if ((ops[(usize)0] == val && function.isBits(ops[(usize)1]))
+            || (ops[(usize)1] == val && function.isBits(ops[(usize)0]))) {
+            if (feedsBlockMemIndex(function, block, inst.result)) { return true; }
+          }
+        } else if (operation == Binary.Shl) {
+          const ops := function.operandsOf(id);
+          if (ops[(usize)0] == val && function.isBits(ops[(usize)1])) {
+            if (feedsBlockMemIndex(function, block, inst.result)) { return true; }
+          }
+        }
+      },
+      _ => {},
+    };
+    if (idxVal != none()) {
+      j := i;
+      while (j < list.len) {
+        const uId := list[j];
+        j = j + (usize)1;
+        const uInst := function.instruction(uId);
+        if (uInst.removed) { continue; }
+        match uInst.operation {
+          Operation.Load { .. } => { if (function.operandsOf(uId)[(usize)0] == idxVal) { return true; } },
+          Operation.Store { .. } => { if (function.operandsOf(uId)[(usize)1] == idxVal) { return true; } },
+          _ => {},
+        };
+      }
+    }
+  }
+  return false;
+}
+
+// Whether a 32-bit unit-step counter (`init >= 0`, `step == 1`) is proven never to wrap signed
+// `i32` inside the loop (guarded by a signed `<s` upper-bound branch on `counter` or `next`).
+fn isSignedNonWrappingUnit32(
+  function: &SsaFunction,
+  inLoop: &[bool],
+  header: usize,
+  latch: usize,
+  counter: u64,
+  init: u64,
+  next: u64,
+  step: u64,
+) -> bool {
+  if (!function.isBits(init) || !function.isBits(step)) { return false; }
+  if (masked(function.constantOf(step).low, 32) != 1) { return false; }
+  const initRaw := masked(function.constantOf(init).low, 32);
+  if (initRaw >= 0x7FFFFFFF) { return false; }
+  pass := (usize)0;
+  while (pass < 2) {
+    const blk := (pass == (usize)0) ? (latch) : (header);
+    const expectVal := (pass == (usize)0) ? (next) : (counter);
+    pass = pass + (usize)1;
+    const b := function.block(blk);
+    if (b.exit != BlockExit.Branch || b.value == none()) { continue; }
+    const edges := b.edges.asSlice();
+    if (edges.len != 2) { continue; }
+    const in0 := inLoop[edges[(usize)0].block];
+    const in1 := inLoop[edges[(usize)1].block];
+    if (in0 == in1) { continue; }
+    const stayArm := (in0) ? ((usize)0) : ((usize)1);
+    const cmpId := function.producerOf(b.value);
+    if (cmpId == ~(usize)0) { continue; }
+    if let Operation.Compare { predicate } = function.instruction(cmpId).operation {
+      const ops := function.operandsOf(cmpId);
+      if (ops.len != 2) { continue; }
+      if (ops[(usize)0] == expectVal) {
+        if ((predicate == Predicate.Slt && stayArm == (usize)0) || (predicate == Predicate.Sge && stayArm == (usize)1)) {
+          return true;
+        }
+      } else if (ops[(usize)1] == expectVal) {
+        if ((predicate == Predicate.Sgt && stayArm == (usize)0) || (predicate == Predicate.Sle && stayArm == (usize)1)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// If `counter` is a non-negative 32-bit unit-step IV (`init >= 0`, `step == 1`) with a statically
+// known signed constant upper bound on `latch` (`next <s C` / `next <=s C`) or `header`
+// (`counter <s C` / `counter <=s C`), returns an upper bound on `counter` across all loop
+// iterations (including the final exiting iteration of `header`), else `u64.MAX`.
+fn signedUnit32MaxCounter(
+  function: &SsaFunction,
+  inLoop: &[bool],
+  header: usize,
+  latch: usize,
+  counter: u64,
+  init: u64,
+  next: u64,
+  step: u64,
+) -> u64 {
+  if (!function.isBits(init) || !function.isBits(step)) { return ~(u64)0; }
+  if (masked(function.constantOf(step).low, 32) != 1) { return ~(u64)0; }
+  const initRaw := masked(function.constantOf(init).low, 32);
+  if (initRaw >= 0x7FFFFFFF) { return ~(u64)0; }
+  pass := (usize)0;
+  while (pass < 2) {
+    const isLatch := pass == (usize)0;
+    const blk := (isLatch) ? (latch) : (header);
+    const expectVal := (isLatch) ? (next) : (counter);
+    pass = pass + (usize)1;
+    const b := function.block(blk);
+    if (b.exit != BlockExit.Branch || b.value == none()) { continue; }
+    const edges := b.edges.asSlice();
+    if (edges.len != 2) { continue; }
+    const in0 := inLoop[edges[(usize)0].block];
+    const in1 := inLoop[edges[(usize)1].block];
+    if (in0 == in1) { continue; }
+    const stayArm := (in0) ? ((usize)0) : ((usize)1);
+    const cmpId := function.producerOf(b.value);
+    if (cmpId == ~(usize)0) { continue; }
+    if let Operation.Compare { predicate } = function.instruction(cmpId).operation {
+      const ops := function.operandsOf(cmpId);
+      if (ops.len != 2) { continue; }
+      limitVal := none();
+      strict := false;
+      ok := false;
+      if (ops[(usize)0] == expectVal) {
+        limitVal = ops[(usize)1];
+        if ((predicate == Predicate.Slt && stayArm == (usize)0) || (predicate == Predicate.Sge && stayArm == (usize)1)) {
+          strict = true;
+          ok = true;
+        } else if ((predicate == Predicate.Sle && stayArm == (usize)0) || (predicate == Predicate.Sgt && stayArm == (usize)1)) {
+          strict = false;
+          ok = true;
+        }
+      } else if (ops[(usize)1] == expectVal) {
+        limitVal = ops[(usize)0];
+        if ((predicate == Predicate.Sgt && stayArm == (usize)0) || (predicate == Predicate.Sle && stayArm == (usize)1)) {
+          strict = true;
+          ok = true;
+        } else if ((predicate == Predicate.Sge && stayArm == (usize)0) || (predicate == Predicate.Slt && stayArm == (usize)1)) {
+          strict = false;
+          ok = true;
+        }
+      }
+      if (ok && function.isBits(limitVal)) {
+        const limRaw := masked(function.constantOf(limitVal).low, 32);
+        if (isLatch) {
+          if (strict) {
+            if (limRaw > 0 && limRaw <= 0x7FFFFFFF) {
+              const ub := limRaw - 1;
+              return (initRaw > ub) ? (initRaw) : (ub);
+            }
+          } else if (limRaw < 0x7FFFFFFF) {
+            return (initRaw > limRaw) ? (initRaw) : (limRaw);
+          }
+        } else {
+          // On `header`, the final exiting iteration still executes instructions before the branch:
+          // `counter <s C` reaches `C`, and `counter <=s C` reaches `C + 1`.
+          if (strict) {
+            if (limRaw < 0x7FFFFFFF) {
+              return (initRaw > limRaw) ? (initRaw) : (limRaw);
+            }
+          } else if (limRaw + 1 < 0x7FFFFFFF) {
+            const ub := limRaw + 1;
+            return (initRaw > ub) ? (initRaw) : (ub);
+          }
+        }
+      }
+    }
+  }
+  return ~(u64)0;
+}
+
+// Whether `val` is a loop-local `SExt(counter)` or `ZExt(counter)` widening a 32-bit counter to 64-bit.
+fn isWidenedCounter64(function: &SsaFunction, inLoop: &[bool], counter: u64, val: u64) -> bool {
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0) { return false; }
+  const inst := function.instruction(prod);
+  if (inst.removed || !inLoop[inst.block] || inst.kind.isVector() || !inst.kind.isInteger() || inst.kind.bits != 64) {
+    return false;
+  }
+  if let Operation.Cast { operation } = inst.operation {
+    if (operation == Cast.SExt || operation == Cast.ZExt) {
+      return function.operandsOf(prod)[(usize)0] == counter;
+    }
+  }
+  return false;
+}
+
+/// Replaces loop-body integer multiplies `counter * stride` (and `counter * stride + inv`) with
+/// running loop-carried additions (`iv += step * stride`) using exact two's-complement wrapping.
+/// When a 32-bit strided IV's sole use is `SExt64` feeding an in-loop memory `Index` (e.g.
+/// `b[k * n + j]` in `03_matmul_f64`), widens the strided IV directly to 64-bit to eliminate
+/// per-iteration `movslq`/`sxtw` casts. Also promotes `SExt64(i32_counter) * stride64` (and
+/// single-use `Index(invBase, mulVal)` -> pointer IV `ptr += constStride`) when the 32-bit unit
+/// counter is proven non-wrapping.
+/// Skips small power-of-two constant strides `{0, 1, 2, 4, 8}` that hardware addressing modes fold.
+pub fn strengthReduceMultiplies(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  // Zero-allocation fast exit: skip `useCounts()` on functions without any scalar integer `Mul`
+  // or `Shl(..., const >= 4)` (shifts `< 4` fold into hardware scaled addressing modes).
+  hasCandidate := false;
+  const ic := function.instructionCount();
+  ci := (usize)0;
+  while (ci < ic) {
+    const inst := function.instruction(ci);
+    if (!inst.removed && !inst.kind.isVector() && inst.kind.isInteger()) {
+      if let Operation.Binary { operation } = inst.operation {
+        if (operation == Binary.Mul) {
+          hasCandidate = true;
+          break;
+        } else if (operation == Binary.Shl) {
+          const sOps := function.operandsOf(ci);
+          if (sOps.len == 2 && function.isBits(sOps[(usize)1])) {
+            const sh := masked(function.constantOf(sOps[(usize)1]).low, inst.kind.bits);
+            if (sh >= 4 && sh < (u64)inst.kind.bits) {
+              hasCandidate = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    ci = ci + (usize)1;
+  }
+  if (!hasCandidate) { return .Ok(false); }
+  const uses := try function.useCounts();
+  changed := false;
+  const order := graph.reversePostorder();
+  const blockCount := function.blockCount();
+  hi := (usize)0;
+  while (hi < order.len) {
+    const header := order[hi];
+    hi = hi + (usize)1;
+    if (header == (usize)0 || function.block(header).parameters.len() == (usize)0) { continue; }
+    const before := graph.predecessorsOf(header);
+    if (before.len != 2 || before[(usize)0] == before[(usize)1]) { continue; }
+    if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { continue; }
+    entry := before[(usize)0];
+    latch := before[(usize)1];
+    if (graph.dominates(header, entry)) {
+      entry = before[(usize)1];
+      latch = before[(usize)0];
+    }
+    if (graph.dominates(header, entry) || !graph.dominates(header, latch) || !graph.dominates(entry, header)) { continue; }
+    if (countEdgesTo(function, entry, header) != (usize)1 || countEdgesTo(function, latch, header) != (usize)1) { continue; }
+    const inLoop := try collectLoopBlocks(a, graph, header, latch, blockCount);
+    const startEdge := function.block(entry).edgeTo(header);
+    const stepEdge := function.block(latch).edgeTo(header);
+    const origParamCount := function.block(header).parameters.len();
+    reduced := (usize)0;
+    pIdx := (usize)0;
+    while (pIdx < origParamCount && reduced < 4) {
+      const counter := function.block(header).parameters.asSlice()[pIdx];
+      const init := function.block(entry).edges.asSlice()[startEdge].arguments.asSlice()[pIdx];
+      const next := function.block(latch).edges.asSlice()[stepEdge].arguments.asSlice()[pIdx];
+      pIdx = pIdx + (usize)1;
+      const kind := function.kindOf(counter);
+      if (!kind.isInteger() || kind.isVector() || kind.bits > 64) { continue; }
+      if (!beforeHeader(function, graph, init, header)) { continue; }
+      const prod := function.producerOf(next);
+      if (prod == ~(usize)0) { continue; }
+      match function.instruction(prod).operation {
+        Operation.Binary { operation: _opv } => { if (_opv != Binary.Add) { continue; } },
+        _ => { continue; },
+      };
+      const addOps := function.operandsOf(prod);
+      step := none();
+      if (addOps[(usize)0] == counter) { step = addOps[(usize)1]; }
+      else if (addOps[(usize)1] == counter) { step = addOps[(usize)0]; }
+      if (step == none() || !beforeHeader(function, graph, step, header)) { continue; }
+      const allowWidened64 := kind.bits == 32 && function.addressBits == 64
+        && isSignedNonWrappingUnit32(function, inLoop.asSlice(), header, latch, counter, init, next, step);
+      const maxUnit32 := (kind.bits == 32 && function.addressBits == 64) ? (signedUnit32MaxCounter(function, inLoop.asSlice(), header, latch, counter, init, next, step)) : (~(u64)0);
+      // Scan instructions inside this loop for `counter * stride` (or `SExt64(counter32) * stride64`,
+      // or power-of-two `Shl(counter, shift >= 4)` feeding a sole `Index(invBase, ...)`).
+      bi := (usize)0;
+      while (bi < order.len && reduced < 4) {
+        const blk := order[bi];
+        bi = bi + (usize)1;
+        if (!inLoop.asSlice()[blk]) { continue; }
+        pos := (usize)0;
+        while (pos < function.block(blk).instructions.len() && reduced < 4) {
+          const mulId := function.block(blk).instructions.asSlice()[pos];
+          pos = pos + (usize)1;
+          const mulInst := function.instruction(mulId);
+          if (mulInst.removed) { continue; }
+          if let Operation.Binary { operation: shlOp } = mulInst.operation {
+            if (shlOp == Binary.Shl) {
+              if (mulInst.kind.equals(kind)) {
+                const sOps := function.operandsOf(mulId);
+                if (sOps.len == 2 && sOps[(usize)0] == counter && function.isBits(sOps[(usize)1])) {
+                  const shift := masked(function.constantOf(sOps[(usize)1]).low, kind.bits);
+                  const shlVal := mulInst.result;
+                  const place := mulInst.place;
+                  const shiftConstVal := sOps[(usize)1];
+                  if (shift >= 4 && shift < (u64)kind.bits
+                    && (usize)shlVal < uses.len()
+                    && uses.asSlice()[(usize)shlVal] == (usize)1) {
+                    if (kind.bits == 32 && function.addressBits == 64 && shift < 31
+                      && maxUnit32 != ~(u64)0 && maxUnit32 <= (0x7FFFFFFF >> shift)) {
+                      // `Index(invBase, SExt64/ZExt64(Shl32(counter, shift)))` -> pointer IV `ptr += (1ULL << shift)`.
+                      const wideKind := Kind.integer(64);
+                      extId := ~(usize)0;
+                      extVal := none();
+                      sbi := (usize)0;
+                      while (sbi < order.len && extId == ~(usize)0) {
+                        const sblk := order[sbi];
+                        sbi = sbi + (usize)1;
+                        if (!inLoop.asSlice()[sblk]) { continue; }
+                        const sList := function.block(sblk).instructions.asSlice();
+                        si := (usize)0;
+                        while (si < sList.len) {
+                          const cid := sList[si];
+                          const ci := function.instruction(cid);
+                          if (!ci.removed && ci.kind.equals(wideKind)) {
+                            isExt := false;
+                            if let Operation.Cast { operation: extOp } = ci.operation {
+                              isExt = extOp == Cast.SExt || extOp == Cast.ZExt;
+                            }
+                            if (isExt && function.operandsOf(cid)[(usize)0] == shlVal) {
+                              extId = cid;
+                              extVal = ci.result;
+                              break;
+                            }
+                          }
+                          si = si + (usize)1;
+                        }
+                      }
+                      if (extId != ~(usize)0 && (usize)extVal < uses.len()
+                        && uses.asSlice()[(usize)extVal] == (usize)1) {
+                        idxId := ~(usize)0;
+                        idxVal := none();
+                        invBase := none();
+                        ubi := (usize)0;
+                        while (ubi < order.len && idxId == ~(usize)0) {
+                          const ublk := order[ubi];
+                          ubi = ubi + (usize)1;
+                          if (!inLoop.asSlice()[ublk]) { continue; }
+                          const uList := function.block(ublk).instructions.asSlice();
+                          ui := (usize)0;
+                          while (ui < uList.len) {
+                            const cid := uList[ui];
+                            const cand := function.instruction(cid);
+                            if (!cand.removed) {
+                              if let Operation.Index = cand.operation {
+                                const cOps := function.operandsOf(cid);
+                                if (cOps.len == 2 && cOps[(usize)1] == extVal && beforeHeader(function, graph, cOps[(usize)0], header)) {
+                                  idxId = cid;
+                                  idxVal = cand.result;
+                                  invBase = cOps[(usize)0];
+                                  break;
+                                }
+                              }
+                            }
+                            ui = ui + (usize)1;
+                          }
+                        }
+                        if (idxId != ~(usize)0) {
+                          const addrKind := function.addressKind();
+                          const strideBits := (1ULL << shift);
+                          const init64Val := masked(function.constantOf(init).low, 32);
+                          ptrInit := invBase;
+                          if (init64Val != 0) {
+                            const initOff := (init64Val * strideBits);
+                            const eEnd := function.block(entry).instructions.len();
+                            ptrInit = try insertInst1(function, entry, eEnd, Operation.Offset { .offset = initOff }, addrKind, invBase, place);
+                          }
+                          const ptrIv := try function.addParameter(header, addrKind);
+                          try function.appendArgument(entry, startEdge, ptrInit);
+                          const lEnd := function.block(latch).instructions.len();
+                          const ptrNext := try insertInst1(function, latch, lEnd, Operation.Offset { .offset = strideBits }, addrKind, ptrIv, place);
+                          try function.appendArgument(latch, stepEdge, ptrNext);
+                          try function.replaceAllUses(idxVal, ptrIv);
+                          function.remove(idxId);
+                          function.remove(extId);
+                          function.remove(mulId);
+                          reduced = reduced + (usize)1;
+                          changed = true;
+                          continue;
+                        }
+                      }
+                    } else if (kind.bits == function.addressBits && function.isBits(step)) {
+                      // `Index(invBase, Shl64(counter, shift))` -> pointer IV `ptr += (step << shift)`.
+                      idxId := ~(usize)0;
+                      idxVal := none();
+                      invBase := none();
+                      ubi := (usize)0;
+                      while (ubi < order.len && idxId == ~(usize)0) {
+                        const ublk := order[ubi];
+                        ubi = ubi + (usize)1;
+                        if (!inLoop.asSlice()[ublk]) { continue; }
+                        const uList := function.block(ublk).instructions.asSlice();
+                        ui := (usize)0;
+                        while (ui < uList.len) {
+                          const cid := uList[ui];
+                          const cand := function.instruction(cid);
+                          if (!cand.removed) {
+                            if let Operation.Index = cand.operation {
+                              const cOps := function.operandsOf(cid);
+                              if (cOps.len == 2 && cOps[(usize)1] == shlVal && beforeHeader(function, graph, cOps[(usize)0], header)) {
+                                idxId = cid;
+                                idxVal = cand.result;
+                                invBase = cOps[(usize)0];
+                                break;
+                              }
+                            }
+                          }
+                          ui = ui + (usize)1;
+                        }
+                      }
+                      if (idxId != ~(usize)0) {
+                        const addrKind := function.addressKind();
+                        const strideBits := (1ULL << shift);
+                        const stepBits := masked(function.constantOf(step).low, kind.bits);
+                        const ptrStep := masked((stepBits * strideBits), kind.bits);
+                        const initIsZero := function.isBits(init) && masked(function.constantOf(init).low, kind.bits) == 0;
+                        ptrInit := invBase;
+                        if (!initIsZero) {
+                          const eEnd := function.block(entry).instructions.len();
+                          if (function.isBits(init)) {
+                            const initBits := masked(function.constantOf(init).low, kind.bits);
+                            const initOff := masked((initBits * strideBits), kind.bits);
+                            ptrInit = try insertInst1(function, entry, eEnd, Operation.Offset { .offset = initOff }, addrKind, invBase, place);
+                          } else {
+                            const baseProd := try insertInst2(function, entry, eEnd, Operation.Binary { .operation = Binary.Shl }, kind, init, shiftConstVal, place);
+                            ptrInit = try insertInst2(function, entry, eEnd + (usize)1, Operation.Index, addrKind, invBase, baseProd, place);
+                          }
+                        }
+                        const ptrIv := try function.addParameter(header, addrKind);
+                        try function.appendArgument(entry, startEdge, ptrInit);
+                        const lEnd := function.block(latch).instructions.len();
+                        const ptrNext := try insertInst1(function, latch, lEnd, Operation.Offset { .offset = ptrStep }, addrKind, ptrIv, place);
+                        try function.appendArgument(latch, stepEdge, ptrNext);
+                        try function.replaceAllUses(idxVal, ptrIv);
+                        function.remove(idxId);
+                        function.remove(mulId);
+                        reduced = reduced + (usize)1;
+                        changed = true;
+                        continue;
+                      }
+                    }
+                  }
+                }
+              }
+              continue;
+            }
+          }
+          match mulInst.operation {
+            Operation.Binary { operation: _opv } => { if (_opv != Binary.Mul) { continue; } },
+            _ => { continue; },
+          };
+          const mOps := function.operandsOf(mulId);
+          stride := none();
+          widenedFrom32 := false;
+          if (mulInst.kind.equals(kind)) {
+            if (mOps[(usize)0] == counter) { stride = mOps[(usize)1]; }
+            else if (mOps[(usize)1] == counter) { stride = mOps[(usize)0]; }
+          } else if (allowWidened64 && !mulInst.kind.isVector() && mulInst.kind.isInteger() && mulInst.kind.bits == 64) {
+            if (isWidenedCounter64(function, inLoop.asSlice(), counter, mOps[(usize)0])) {
+              stride = mOps[(usize)1];
+              widenedFrom32 = true;
+            } else if (isWidenedCounter64(function, inLoop.asSlice(), counter, mOps[(usize)1])) {
+              stride = mOps[(usize)0];
+              widenedFrom32 = true;
+            }
+          }
+          if (stride == none() || !beforeHeader(function, graph, stride, header)) { continue; }
+          const mulBits := mulInst.kind.bits;
+          if (function.isBits(stride)) {
+            const sVal := masked(function.constantOf(stride).low, mulBits);
+            if (sVal == 0 || sVal == 1 || sVal == 2 || sVal == 4 || sVal == 8) { continue; }
+          }
+          const mulVal := mulInst.result;
+          const place := mulInst.place;
+          if (widenedFrom32) {
+            // Promote `SExt64(i32_counter) * stride64` directly to a 64-bit IV (or a pointer IV
+            // `ptr += constStride` when feeding a sole in-loop `Index(invBase, mulVal)`).
+            const init64Val := masked(function.constantOf(init).low, 32);
+            const wideKind := Kind.integer(64);
+            idxId := ~(usize)0;
+            idxVal := none();
+            invBase := none();
+            if (function.isBits(stride) && (usize)mulVal < uses.len()
+              && uses.asSlice()[(usize)mulVal] == (usize)1) {
+              ubi := (usize)0;
+              while (ubi < order.len && idxId == ~(usize)0) {
+                const ublk := order[ubi];
+                ubi = ubi + (usize)1;
+                if (!inLoop.asSlice()[ublk]) { continue; }
+                const uList := function.block(ublk).instructions.asSlice();
+                ui := (usize)0;
+                while (ui < uList.len) {
+                  const cid := uList[ui];
+                  const cand := function.instruction(cid);
+                  if (!cand.removed) {
+                    if let Operation.Index = cand.operation {
+                      const cOps := function.operandsOf(cid);
+                      if (cOps.len == 2 && cOps[(usize)1] == mulVal && beforeHeader(function, graph, cOps[(usize)0], header)) {
+                        idxId = cid;
+                        idxVal = cand.result;
+                        invBase = cOps[(usize)0];
+                        break;
+                      }
+                    }
+                  }
+                  ui = ui + (usize)1;
+                }
+              }
+            }
+            if (idxId != ~(usize)0) {
+              const addrKind := function.addressKind();
+              const strideBits := masked(function.constantOf(stride).low, 64);
+              ptrInit := invBase;
+              if (init64Val != 0) {
+                const initOff := (init64Val * strideBits);
+                const eEnd := function.block(entry).instructions.len();
+                ptrInit = try insertInst1(function, entry, eEnd, Operation.Offset { .offset = initOff }, addrKind, invBase, place);
+              }
+              const ptrIv := try function.addParameter(header, addrKind);
+              try function.appendArgument(entry, startEdge, ptrInit);
+              const lEnd := function.block(latch).instructions.len();
+              const ptrNext := try insertInst1(function, latch, lEnd, Operation.Offset { .offset = strideBits }, addrKind, ptrIv, place);
+              try function.appendArgument(latch, stepEdge, ptrNext);
+              try function.replaceAllUses(idxVal, ptrIv);
+              function.remove(idxId);
+              function.remove(mulId);
+              reduced = reduced + (usize)1;
+              changed = true;
+              continue;
+            }
+            ivInit := none();
+            if (init64Val == 0) {
+              ivInit = try function.integer(64, 0);
+            } else {
+              const initC := try function.integer(64, init64Val);
+              const eEnd := function.block(entry).instructions.len();
+              ivInit = try insertInst2(function, entry, eEnd, Operation.Binary { .operation = Binary.Mul }, wideKind, initC, stride, place);
+            }
+            const iv := try function.addParameter(header, wideKind);
+            try function.appendArgument(entry, startEdge, ivInit);
+            const lEnd := function.block(latch).instructions.len();
+            const ivNext := try insertInst2(function, latch, lEnd, Operation.Binary { .operation = Binary.Add }, wideKind, iv, stride, place);
+            try function.appendArgument(latch, stepEdge, ivNext);
+            try function.replaceAllUses(mulVal, iv);
+            function.remove(mulId);
+            reduced = reduced + (usize)1;
+            changed = true;
+            continue;
+          }
+          // Check if `mulVal` has a single use `Add(mulVal, inv)` inside the loop with invariant `inv`.
+          targetId := mulId;
+          targetVal := mulVal;
+          hasInv := false;
+          invVal := none();
+          if ((usize)mulVal < uses.len() && uses.asSlice()[(usize)mulVal] == (usize)1) {
+            ubi := (usize)0;
+            while (ubi < order.len && !hasInv) {
+              const ublk := order[ubi];
+              ubi = ubi + (usize)1;
+              if (!inLoop.asSlice()[ublk]) { continue; }
+              const uList := function.block(ublk).instructions.asSlice();
+              ui := (usize)0;
+              while (ui < uList.len) {
+                const candId := uList[ui];
+                const cand := function.instruction(candId);
+                if (!cand.removed && cand.kind.equals(kind)) {
+                  if let Operation.Binary { operation: addOp } = cand.operation {
+                    if (addOp == Binary.Add) {
+                      const cOps := function.operandsOf(candId);
+                      other := none();
+                      if (cOps[(usize)0] == mulVal) { other = cOps[(usize)1]; }
+                      else if (cOps[(usize)1] == mulVal) { other = cOps[(usize)0]; }
+                      if (other != none() && beforeHeader(function, graph, other, header)) {
+                        targetId = candId;
+                        targetVal = cand.result;
+                        hasInv = true;
+                        invVal = other;
+                        break;
+                      }
+                    }
+                  }
+                }
+                ui = ui + (usize)1;
+              }
+            }
+          }
+          // Materialize `ivInit = init * stride (+ inv)` and `ivStep = step * stride` at end of `entry`.
+          const initIsZero := function.isBits(init) && masked(function.constantOf(init).low, kind.bits) == 0;
+          const stepIsOne := function.isBits(step) && masked(function.constantOf(step).low, kind.bits) == 1;
+          // When a 32-bit unit-step strided IV (`init == 0`, `step == 1`) has a sole use `SExt64`
+          // feeding an in-loop memory `Index` -> `Load`/`Store`, widen the strided IV directly to
+          // 64-bit (`bIv64 += SExt64(stride)`) to eliminate per-iteration `movslq`/`sxtw` casts.
+          sextId := ~(usize)0;
+          sextVal := none();
+          if (kind.bits == 32 && function.addressBits == 64 && initIsZero && stepIsOne
+            && (usize)targetVal < uses.len()
+            && uses.asSlice()[(usize)targetVal] == (usize)1) {
+            const wideKind := Kind.integer(64);
+            sbi := (usize)0;
+            while (sbi < order.len && sextId == ~(usize)0) {
+              const sblk := order[sbi];
+              sbi = sbi + (usize)1;
+              if (!inLoop.asSlice()[sblk]) { continue; }
+              const sList := function.block(sblk).instructions.asSlice();
+              si := (usize)0;
+              while (si < sList.len) {
+                const cid := sList[si];
+                const ci := function.instruction(cid);
+                if (!ci.removed && ci.kind.equals(wideKind)) {
+                  if let Operation.Cast { operation: castOp } = ci.operation {
+                    if (castOp == Cast.SExt && function.operandsOf(cid)[(usize)0] == targetVal && feedsBlockMemIndex(function, sblk, ci.result)) {
+                      sextId = cid;
+                      sextVal = ci.result;
+                      break;
+                    }
+                  }
+                }
+                si = si + (usize)1;
+              }
+            }
+          }
+          if (sextId != ~(usize)0) {
+            const wideKind := Kind.integer(64);
+            ivInit := none();
+            if (hasInv) {
+              if (function.isBits(invVal)) {
+                const raw := masked(function.constantOf(invVal).low, 32);
+                ivInit = try function.integer(64, signExtendBits(raw, 32));
+              } else {
+                const eEnd := function.block(entry).instructions.len();
+                ivInit = try insertInst1(function, entry, eEnd, Operation.Cast { .operation = Cast.SExt }, wideKind, invVal, place);
+              }
+            } else {
+              ivInit = try function.integer(64, 0);
+            }
+            ivStep := none();
+            if (function.isBits(stride)) {
+              const raw := masked(function.constantOf(stride).low, 32);
+              ivStep = try function.integer(64, signExtendBits(raw, 32));
+            } else {
+              const eEnd := function.block(entry).instructions.len();
+              ivStep = try insertInst1(function, entry, eEnd, Operation.Cast { .operation = Cast.SExt }, wideKind, stride, place);
+            }
+            const iv := try function.addParameter(header, wideKind);
+            try function.appendArgument(entry, startEdge, ivInit);
+            const lEnd := function.block(latch).instructions.len();
+            const ivNext := try insertInst2(function, latch, lEnd, Operation.Binary { .operation = Binary.Add }, wideKind, iv, ivStep, place);
+            try function.appendArgument(latch, stepEdge, ivNext);
+            try function.replaceAllUses(sextVal, iv);
+            function.remove(sextId);
+            function.remove(targetId);
+            if (targetId != mulId) { function.remove(mulId); }
+            reduced = reduced + (usize)1;
+            changed = true;
+            continue;
+          }
+          // When an address-width constant-stride `Mul` (`!hasInv`) feeds a sole in-loop
+          // `Index(invBase, mulVal)`, promote directly to a pointer IV (`ptr += step * stride`)
+          // to eliminate per-iteration `leaq (base, off)` / `add x, xBase, xOff` and free a GPR.
+          if (kind.bits == function.addressBits && !hasInv && function.isBits(stride) && function.isBits(step)
+            && (usize)mulVal < uses.len()
+            && uses.asSlice()[(usize)mulVal] == (usize)1) {
+            idxId := ~(usize)0;
+            idxVal := none();
+            invBase := none();
+            ubi := (usize)0;
+            while (ubi < order.len && idxId == ~(usize)0) {
+              const ublk := order[ubi];
+              ubi = ubi + (usize)1;
+              if (!inLoop.asSlice()[ublk]) { continue; }
+              const uList := function.block(ublk).instructions.asSlice();
+              ui := (usize)0;
+              while (ui < uList.len) {
+                const cid := uList[ui];
+                const cand := function.instruction(cid);
+                if (!cand.removed) {
+                  if let Operation.Index = cand.operation {
+                    const cOps := function.operandsOf(cid);
+                    if (cOps.len == 2 && cOps[(usize)1] == mulVal && beforeHeader(function, graph, cOps[(usize)0], header)) {
+                      idxId = cid;
+                      idxVal = cand.result;
+                      invBase = cOps[(usize)0];
+                      break;
+                    }
+                  }
+                }
+                ui = ui + (usize)1;
+              }
+            }
+            if (idxId != ~(usize)0) {
+              const addrKind := function.addressKind();
+              const strideBits := masked(function.constantOf(stride).low, kind.bits);
+              const stepBits := masked(function.constantOf(step).low, kind.bits);
+              const ptrStep := masked((stepBits * strideBits), kind.bits);
+              ptrInit := invBase;
+              if (!initIsZero) {
+                const eEnd := function.block(entry).instructions.len();
+                if (function.isBits(init)) {
+                  const initBits := masked(function.constantOf(init).low, kind.bits);
+                  const initOff := masked((initBits * strideBits), kind.bits);
+                  ptrInit = try insertInst1(function, entry, eEnd, Operation.Offset { .offset = initOff }, addrKind, invBase, place);
+                } else {
+                  const baseProd := try insertInst2(function, entry, eEnd, Operation.Binary { .operation = Binary.Mul }, kind, init, stride, place);
+                  ptrInit = try insertInst2(function, entry, eEnd + (usize)1, Operation.Index, addrKind, invBase, baseProd, place);
+                }
+              }
+              const ptrIv := try function.addParameter(header, addrKind);
+              try function.appendArgument(entry, startEdge, ptrInit);
+              const lEnd := function.block(latch).instructions.len();
+              const ptrNext := try insertInst1(function, latch, lEnd, Operation.Offset { .offset = ptrStep }, addrKind, ptrIv, place);
+              try function.appendArgument(latch, stepEdge, ptrNext);
+              try function.replaceAllUses(idxVal, ptrIv);
+              function.remove(idxId);
+              function.remove(mulId);
+              reduced = reduced + (usize)1;
+              changed = true;
+              continue;
+            }
+          }
+          ivInit := none();
+          if (initIsZero) {
+            if (hasInv) { ivInit = invVal; } else { ivInit = try function.integer(kind.bits, 0); }
+          } else {
+            const eEnd := function.block(entry).instructions.len();
+            const baseProd := try insertInst2(function, entry, eEnd, Operation.Binary { .operation = Binary.Mul }, kind, init, stride, place);
+            if (hasInv) {
+              ivInit = try insertInst2(function, entry, eEnd + (usize)1, Operation.Binary { .operation = Binary.Add }, kind, baseProd, invVal, place);
+            } else {
+              ivInit = baseProd;
+            }
+          }
+          ivStep := stride;
+          if (!stepIsOne) {
+            const eEnd := function.block(entry).instructions.len();
+            ivStep = try insertInst2(function, entry, eEnd, Operation.Binary { .operation = Binary.Mul }, kind, step, stride, place);
+          }
+          const iv := try function.addParameter(header, kind);
+          try function.appendArgument(entry, startEdge, ivInit);
+          const lEnd := function.block(latch).instructions.len();
+          const ivNext := try insertInst2(function, latch, lEnd, Operation.Binary { .operation = Binary.Add }, kind, iv, ivStep, place);
+          try function.appendArgument(latch, stepEdge, ivNext);
+          try function.replaceAllUses(targetVal, iv);
+          function.remove(targetId);
+          if (targetId != mulId) { function.remove(mulId); }
+          reduced = reduced + (usize)1;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) { function.sweep(); }
+  return .Ok(changed);
+}
+
+// Scans blocks outside `{header} ∪ dom(body)` for uses of `flag` or `values`.
+// Sets `liveInExit[k]` when `values[k]` is used in a block dominated by `exit`.
+// Returns `false` if rotation is blocked (`flag` is live outside, or a `values[k]` is live outside
+// `dom(exit)`, or live in `dom(exit)` when `exit` cannot safely receive an LCSSA parameter).
+fn scanExitUses(function: &SsaFunction, graph: &SsaGraph, header: usize, body: usize, exit: usize, values: &[u64], flag: u64,
+  canPromoteExit: bool, liveInExit: &mut [bool]) -> bool {
+  const order := graph.reversePostorder();
+  b := (usize)0;
+  while (b < order.len) {
+    const block := order[b];
+    b = b + (usize)1;
+    if (block == header || graph.dominates(body, block)) { continue; }
+    const inExit := graph.dominates(exit, block);
+    const found := function.block(block);
+    if (found.value == flag || found.secondValue == flag || found.thirdValue == flag || found.fourthValue == flag) { return false; }
+    v := (usize)0;
+    while (v < values.len) {
+      const val := values[v];
+      if (found.value == val || found.secondValue == val || found.thirdValue == val || found.fourthValue == val) {
+        if (!inExit || !canPromoteExit) { return false; }
+        liveInExit[v] = true;
+      }
+      v = v + (usize)1;
+    }
+    const listed := found.instructions.asSlice();
+    i := (usize)0;
+    while (i < listed.len) {
+      const operands := function.operandsOf(listed[i]);
+      j := (usize)0;
+      while (j < operands.len) {
+        if (operands[j] == flag) { return false; }
+        v = (usize)0;
+        while (v < values.len) {
+          if (operands[j] == values[v]) {
+            if (!inExit || !canPromoteExit) { return false; }
+            liveInExit[v] = true;
+          }
+          v = v + (usize)1;
+        }
+        j = j + (usize)1;
+      }
+      i = i + (usize)1;
+    }
+    const edges := found.edges.asSlice();
+    i = (usize)0;
+    while (i < edges.len) {
+      const args := edges[i].arguments.asSlice();
+      j := (usize)0;
+      while (j < args.len) {
+        if (args[j] == flag) { return false; }
+        v = (usize)0;
+        while (v < values.len) {
+          if (args[j] == values[v]) {
+            if (!inExit || !canPromoteExit) { return false; }
+            liveInExit[v] = true;
+          }
+          v = v + (usize)1;
+        }
+        j = j + (usize)1;
+      }
+      i = i + (usize)1;
+    }
+  }
+  return true;
+}
+
+fn mapSingleArg(val: u64, headerParams: &[u64], replacement: &[u64]) -> u64 {
+  k := (usize)0;
+  while (k < headerParams.len) {
+    if (headerParams[k] == val) { return replacement[k]; }
+    k = k + (usize)1;
+  }
+  return val;
+}
+
+// Maps each argument in `raw` that matches `headerParams[k]` to `replacement[k]`, once: a
+// replacement that is itself a header parameter, as a back edge argument holding the previous
+// iteration's value is, stays that parameter rather than taking its own replacement.
+fn mapEdgeArgs(a: AllocRef, raw: &[u64], headerParams: &[u64], replacement: &[u64]) -> Result<Vec<u64>, AllocError> {
+  out := try Vec<u64>.withCapacity(a, raw.len);
+  i := (usize)0;
+  while (i < raw.len) {
+    try out.push(mapSingleArg(raw[i], headerParams, replacement));
+    i = i + (usize)1;
+  }
+  return .Ok(out);
+}
+
+fn isParamOrAvailable(function: &SsaFunction, graph: &SsaGraph, val: u64, headerParams: &[u64], entry: usize) -> bool {
+  k := (usize)0;
+  while (k < headerParams.len) {
+    if (headerParams[k] == val) { return true; }
+    k = k + (usize)1;
+  }
+  return availableAt(function, graph, val, entry);
+}
+
+/// Moves the single-comparison guard of a natural loop (signed or unsigned, constant or dynamic
+/// bound/step, `for` or `while`) to its back edge, promoting header parameters live in a
+/// single-predecessor exit region into exit block parameters. Splits non-`Jump` entry edges (such
+/// as outer loop headers) with a fresh entry guard block so nested loops rotate cleanly.
+pub fn rotate(function: &mut SsaFunction, graph: &mut SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  headers := Vec<usize>.new(a);
+  _ := try vecAppendSlice(&mut headers, graph.reversePostorder());
+  changed := false;
+  while let .Some(header) = headers.pop() {
+    if (header == (usize)0) { continue; }
+    const head := function.block(header);
+    if (head.exit != BlockExit.Branch || head.parameters.len() == (usize)0 || head.instructions.len() != (usize)1) { continue; }
+    const before := graph.predecessorsOf(header);
+    if (before.len != 2 || before[(usize)0] == before[(usize)1]) { continue; }
+    if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { continue; }
+    const cmpInst := function.producerOf(head.value);
+    if (cmpInst != head.instructions.asSlice()[(usize)0]) { continue; }
+    if (function.isStrictFloatOp(cmpInst)) { continue; }
+    const predicate := match function.instruction(cmpInst).operation {
+      Operation.Compare { predicate: found } => found,
+      _ => { continue; },
+    };
+    const testOps := function.operandsOf(cmpInst);
+    if (testOps.len != 2 || function.kindOf(testOps[(usize)0]).isVector()) { continue; }
+    const lhs := testOps[(usize)0];
+    const rhs := testOps[(usize)1];
+    const edges := head.edges.asSlice();
+    arm := ~(usize)0;
+    body := ~(usize)0;
+    exit := ~(usize)0;
+    latch := ~(usize)0;
+    entry := ~(usize)0;
+    candArm := (usize)0;
+    while (candArm < 2) {
+      const cBody := edges[candArm].block;
+      const cExit := edges[(usize)1 - candArm].block;
+      if (cBody != (usize)0 && cBody != header && cExit != header && cBody != cExit && graph.predecessorsOf(cBody).len == (usize)1) {
+        cLatch := before[(usize)0];
+        cEntry := before[(usize)1];
+        if (!graph.dominates(cBody, cLatch)) {
+          cLatch = before[(usize)1];
+          cEntry = before[(usize)0];
+        }
+        if (graph.dominates(cBody, cLatch) && !graph.dominates(header, cEntry) && cExit != cEntry && cEntry != header) {
+          if (function.block(cLatch).exit == BlockExit.Jump
+            && countEdgesTo(function, cEntry, header) == (usize)1
+            && countEdgesTo(function, cLatch, header) == (usize)1) {
+            arm = candArm;
+            body = cBody;
+            exit = cExit;
+            latch = cLatch;
+            entry = cEntry;
+            break;
+          }
+        }
+      }
+      candArm = candArm + (usize)1;
+    }
+    if (arm == ~(usize)0) { continue; }
+    const headerParams := head.parameters.asSlice();
+    if (!isParamOrAvailable(function, graph, lhs, headerParams, entry)
+      || !isParamOrAvailable(function, graph, rhs, headerParams, entry)) { continue; }
+    exitUsesFlag := false;
+    const rawExit := edges[(usize)1 - arm].arguments.asSlice();
+    ei := (usize)0;
+    while (ei < rawExit.len) {
+      if (rawExit[ei] == head.value) { exitUsesFlag = true; }
+      ei = ei + (usize)1;
+    }
+    if (exitUsesFlag) { continue; }
+    // Allow LCSSA exit-parameter promotion when `header` dominates `exit` and every other
+    // predecessor of `exit` is reachable and strictly inside `dom(body)` (e.g. early `break`s).
+    // For multi-predecessor exits, require a single-predecessor latch (avoid breaking diamond
+    // merges/ccmp fallthrough into edge-copy trampolines) and avoid tiny `BlockExit.Jump` exits that
+    // `tailDuplicateTinyJumps` will split and un-coalesce.
+    otherExitPreds := Vec<usize>.new(a);
+    canPromoteExit := exit != (usize)0 && graph.reaches(exit) && graph.dominates(header, exit);
+    if (canPromoteExit) {
+      const ePreds := graph.predecessorsOf(exit);
+      epi := (usize)0;
+      while (epi < ePreds.len) {
+        const q := ePreds[epi];
+        epi = epi + (usize)1;
+        if (q == header) { continue; }
+        if (!graph.reaches(q) || q == latch || q == entry || !graph.dominates(body, q)) {
+          canPromoteExit = false;
+          break;
+        }
+        seenPred := false;
+        sIdx := (usize)0;
+        while (sIdx < otherExitPreds.len()) {
+          if (otherExitPreds.asSlice()[sIdx] == q) {
+            seenPred = true;
+            break;
+          }
+          sIdx = sIdx + (usize)1;
+        }
+        if (!seenPred) { try otherExitPreds.push(q); }
+      }
+      if (canPromoteExit && otherExitPreds.len() > (usize)0) {
+        const exitBlk := function.block(exit);
+        if (graph.predecessorsOf(latch).len != (usize)1
+          || (exitBlk.exit == BlockExit.Jump && exitBlk.instructions.len() <= 2)) {
+          canPromoteExit = false;
+        }
+      }
+    }
+    liveInExit := try Vec<bool>.withCapacity(a, headerParams.len);
+    _ := try vecAppendRepeated(&mut liveInExit, false, headerParams.len);
+    if (!scanExitUses(function, graph, header, body, exit, headerParams, head.value, canPromoteExit, liveInExit.asMutSlice())) { continue; }
+    bodyArgs := Vec<u64>.new(a);
+    _ := try vecAppendSlice(&mut bodyArgs, edges[arm].arguments.asSlice());
+    exitArgsCopy := Vec<u64>.new(a);
+    _ := try vecAppendSlice(&mut exitArgsCopy, rawExit);
+    paramsCopy := Vec<u64>.new(a);
+    _ := try vecAppendSlice(&mut paramsCopy, headerParams);
+    const startEdge := function.block(entry).edgeTo(header);
+    const stepEdge := function.block(latch).edgeTo(header);
+    entryArgs := Vec<u64>.new(a);
+    _ := try vecAppendSlice(&mut entryArgs, function.block(entry).edges.asSlice()[startEdge].arguments.asSlice());
+    backArgs := Vec<u64>.new(a);
+    _ := try vecAppendSlice(&mut backArgs, function.block(latch).edges.asSlice()[stepEdge].arguments.asSlice());
+    const entryLhs := mapSingleArg(lhs, paramsCopy.asSlice(), entryArgs.asSlice());
+    const entryRhs := mapSingleArg(rhs, paramsCopy.asSlice(), entryArgs.asSlice());
+    const backLhs := mapSingleArg(lhs, paramsCopy.asSlice(), backArgs.asSlice());
+    const backRhs := mapSingleArg(rhs, paramsCopy.asSlice(), backArgs.asSlice());
+    knownNonEmpty := false;
+    if (ssa_folding.isIntegerPredicate(predicate) && function.isBits(entryLhs) && function.isBits(entryRhs)) {
+      const cmpKind := function.kindOf(entryLhs);
+      if (cmpKind.isInteger() && !cmpKind.isVector() && cmpKind.bits <= 64) {
+        const condTrue := ssa_folding.holds(
+          predicate,
+          masked(function.constantOf(entryLhs).low, cmpKind.bits),
+          masked(function.constantOf(entryRhs).low, cmpKind.bits),
+          cmpKind.bits
+        );
+        if (condTrue != (arm == (usize)0)) { continue; }
+        knownNonEmpty = true;
+      }
+    }
+    latchExitArgs := try mapEdgeArgs(a, exitArgsCopy.asSlice(), paramsCopy.asSlice(), backArgs.asSlice());
+    entryExitArgs := Vec<u64>.new(a);
+    if (!knownNonEmpty) {
+      entryExitArgs = try mapEdgeArgs(a, exitArgsCopy.asSlice(), paramsCopy.asSlice(), entryArgs.asSlice());
+    }
+    const place := head.place;
+    // Promote any header parameters live in `dom(exit)` into LCSSA block parameters on `exit`.
+    pk := (usize)0;
+    while (pk < paramsCopy.len()) {
+      if (liveInExit.asSlice()[pk]) {
+        const oldParam := paramsCopy.asSlice()[pk];
+        const paramKind := function.kindOf(oldParam);
+        const exitParam := try function.addParameter(exit, paramKind);
+        try latchExitArgs.push(backArgs.asSlice()[pk]);
+        if (!knownNonEmpty) { try entryExitArgs.push(entryArgs.asSlice()[pk]); }
+        opi := (usize)0;
+        while (opi < otherExitPreds.len()) {
+          const q := otherExitPreds.asSlice()[opi];
+          const qEdgeCount := function.block(q).edges.len();
+          qei := (usize)0;
+          while (qei < qEdgeCount) {
+            if (function.block(q).edges.asSlice()[qei].block == exit) {
+              try function.appendArgument(q, qei, oldParam);
+            }
+            qei = qei + (usize)1;
+          }
+          opi = opi + (usize)1;
+        }
+        const order := graph.reversePostorder();
+        bi := (usize)0;
+        while (bi < order.len) {
+          if (graph.dominates(exit, order[bi])) { function.replaceInBlock(order[bi], oldParam, exitParam); }
+          bi = bi + (usize)1;
+        }
+      }
+      pk = pk + (usize)1;
+    }
+    if (!knownNonEmpty) {
+      guardBlock := entry;
+      if (function.block(entry).exit != BlockExit.Jump) {
+        guardBlock = try function.addJumpBlock(header, emptyU64(), place);
+        try function.setEdge(entry, startEdge, guardBlock, emptyU64());
+      }
+      const entryAt := function.block(guardBlock).instructions.len();
+      const enter := try insertInst2(function, guardBlock, entryAt, Operation.Compare { .predicate = predicate }, Kind.flag(), entryLhs, entryRhs, place);
+      if (arm == (usize)0) {
+        try function.setBranch(guardBlock, enter, header, entryArgs.asSlice(), exit, entryExitArgs.asSlice());
+      } else {
+        try function.setBranch(guardBlock, enter, exit, entryExitArgs.asSlice(), header, entryArgs.asSlice());
+      }
+    }
+    const at := function.block(latch).instructions.len();
+    const again := try insertInst2(function, latch, at, Operation.Compare { .predicate = predicate }, Kind.flag(), backLhs, backRhs, place);
+    if (arm == (usize)0) {
+      try function.setBranch(latch, again, header, backArgs.asSlice(), exit, latchExitArgs.asSlice());
+    } else {
+      try function.setBranch(latch, again, exit, latchExitArgs.asSlice(), header, backArgs.asSlice());
+    }
+    try function.setJump(header, body, bodyArgs.asSlice());
+    changed = true;
+    *graph = try SsaGraph.of(a, function);
+  }
+  return .Ok(changed);
+}
+
+test "ssa_induction find, incrementOf, scaleCounters, and rotate" {
+  const a := testAlloc();
+  // Top-tested counted loop: for (i = 0; i < 8; i++) sum += i * 4
+  f1 := expectOk(SsaFunction.make(a, "scale_loop", 64));
+  f1.setResult(Kind.integer(64));
+  const entry1 := expectOk(f1.newBlock());
+  const hdr1 := expectOk(f1.newBlock());
+  const body1 := expectOk(f1.newBlock());
+  const exit1 := expectOk(f1.newBlock());
+
+  f1.startBlock(entry1);
+  const zero64 := expectOk(f1.integer(64, 0));
+  init1: [2]u64 = { zero64, zero64 };
+  _ := expectOk(f1.jumpWith(hdr1, init1[..]));
+
+  const iv1 := expectOk(f1.addParameter(hdr1, Kind.integer(64)));
+  const acc1 := expectOk(f1.addParameter(hdr1, Kind.integer(64)));
+  f1.startBlock(hdr1);
+  const lim1 := expectOk(f1.integer(64, 8));
+  const cmp1 := expectOk(f1.compare(Predicate.Ult, iv1, lim1));
+  _ := expectOk(f1.branchIf(cmp1, body1, exit1));
+
+  f1.startBlock(body1);
+  const four64 := expectOk(f1.integer(64, 4));
+  const prod1 := expectOk(f1.binary(Binary.Mul, iv1, four64));
+  const accNext1 := expectOk(f1.binary(Binary.Add, acc1, prod1));
+  const one64 := expectOk(f1.integer(64, 1));
+  const ivNext1 := expectOk(f1.binary(Binary.Add, iv1, one64));
+  back1: [2]u64 = { ivNext1, accNext1 };
+  _ := expectOk(f1.jumpWith(hdr1, back1[..]));
+
+  f1.startBlock(exit1);
+  _ := expectOk(f1.ret(acc1));
+  _ := expectOk(f1.finish());
+
+  g1 := expectOk(SsaGraph.of(a, &f1));
+  expectEqual(incrementOf(&f1, ivNext1), iv1);
+  const found := find(&f1, &g1, hdr1);
+  expectTrue(match found {
+    .Some(c) => c.value == iv1 && c.step == 1 && !c.isSigned,
+    .None => false,
+  });
+  expectTrue(expectOk(scaleCounters(&mut f1, &g1)));
+  expectTrue(match expectOk(ssa_verification.check(a, &f1)) {
+    .None => true,
+    .Some(_) => false,
+  });
+  expectTrue(expectOk(rotate(&mut f1, &mut g1)));
+  expectTrue(match expectOk(ssa_verification.check(a, &f1)) {
+    .None => true,
+    .Some(_) => false,
+  });
+}
+
+test "ssa_induction widenCounters widens narrow i32 counter to i64" {
+  const a := testAlloc();
+  f2 := expectOk(SsaFunction.make(a, "widen_loop", 64));
+  const n32 := expectOk(f2.argument(Kind.integer(32)));
+  f2.setResult(Kind.integer(64));
+  const entry2 := expectOk(f2.newBlock());
+  const hdr2 := expectOk(f2.newBlock());
+  const body2 := expectOk(f2.newBlock());
+  const exit2 := expectOk(f2.newBlock());
+
+  f2.startBlock(entry2);
+  const z32 := expectOk(f2.integer(32, 0));
+  const z64 := expectOk(f2.integer(64, 0));
+  init2: [2]u64 = { z32, z64 };
+  _ := expectOk(f2.jumpWith(hdr2, init2[..]));
+
+  const iv2 := expectOk(f2.addParameter(hdr2, Kind.integer(32)));
+  const acc2 := expectOk(f2.addParameter(hdr2, Kind.integer(64)));
+  f2.startBlock(hdr2);
+  const cmp2 := expectOk(f2.compare(Predicate.Slt, iv2, n32));
+  _ := expectOk(f2.branchIf(cmp2, body2, exit2));
+
+  f2.startBlock(body2);
+  const ext2 := expectOk(f2.cast(Cast.SExt, iv2, Kind.integer(64)));
+  const accNext2 := expectOk(f2.binary(Binary.Add, acc2, ext2));
+  const one32 := expectOk(f2.integer(32, 1));
+  const ivNext2 := expectOk(f2.binary(Binary.Add, iv2, one32));
+  back2: [2]u64 = { ivNext2, accNext2 };
+  _ := expectOk(f2.jumpWith(hdr2, back2[..]));
+
+  f2.startBlock(exit2);
+  _ := expectOk(f2.ret(acc2));
+  _ := expectOk(f2.finish());
+
+  const g2 := expectOk(SsaGraph.of(a, &f2));
+  expectTrue(expectOk(widenCounters(&mut f2, &g2)));
+  expectTrue(match expectOk(ssa_verification.check(a, &f2)) {
+    .None => true,
+    .Some(_) => false,
+  });
+}
+
+test "ssa_induction strengthReduceMultiplies turns iv * stride into additive IV" {
+  const a := testAlloc();
+  f3 := expectOk(SsaFunction.make(a, "sr_mul_loop", 64));
+  const n3 := expectOk(f3.argument(Kind.integer(64)));
+  const stride3 := expectOk(f3.argument(Kind.integer(64)));
+  f3.setResult(Kind.integer(64));
+  const entry3 := expectOk(f3.newBlock());
+  const hdr3 := expectOk(f3.newBlock());
+  const body3 := expectOk(f3.newBlock());
+  const exit3 := expectOk(f3.newBlock());
+
+  f3.startBlock(entry3);
+  const z3 := expectOk(f3.integer(64, 0));
+  init3: [2]u64 = { z3, z3 };
+  _ := expectOk(f3.jumpWith(hdr3, init3[..]));
+
+  const iv3 := expectOk(f3.addParameter(hdr3, Kind.integer(64)));
+  const acc3 := expectOk(f3.addParameter(hdr3, Kind.integer(64)));
+  f3.startBlock(hdr3);
+  const cmp3 := expectOk(f3.compare(Predicate.Ult, iv3, n3));
+  _ := expectOk(f3.branchIf(cmp3, body3, exit3));
+
+  f3.startBlock(body3);
+  const mul3 := expectOk(f3.binary(Binary.Mul, iv3, stride3));
+  const accNext3 := expectOk(f3.binary(Binary.Add, acc3, mul3));
+  const one3 := expectOk(f3.integer(64, 1));
+  const ivNext3 := expectOk(f3.binary(Binary.Add, iv3, one3));
+  back3: [2]u64 = { ivNext3, accNext3 };
+  _ := expectOk(f3.jumpWith(hdr3, back3[..]));
+
+  f3.startBlock(exit3);
+  _ := expectOk(f3.ret(acc3));
+  _ := expectOk(f3.finish());
+
+  const g3 := expectOk(SsaGraph.of(a, &f3));
+  expectTrue(expectOk(strengthReduceMultiplies(&mut f3, &g3)));
+  expectTrue(match expectOk(ssa_verification.check(a, &f3)) {
+    .None => true,
+    .Some(_) => false,
+  });
+}

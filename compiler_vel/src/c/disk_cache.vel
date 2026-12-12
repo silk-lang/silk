@@ -1,0 +1,1364 @@
+//! Persistent content-addressed segment cache for `vel cc` (§4.5).
+//!
+//! # Details
+//!
+//! Stores compiler artifacts as immutable segment files under `<root>/segments/` (default
+//! `~/.silk/cache/v1/cc`, or `$SILK_HOME/cache/v1/cc` when `SILK_HOME` is set), mapped read-only
+//! via [`MappedFile`] on POSIX hosts with an automatic read-file fallback when mapping fails.
+//! An append-only logical index (`<root>/index.bin`) maps 128-bit content keys to
+//! `(segmentId, offset, length)` spans and is published atomically via temporary file + rename.
+//!
+//! A [`RetentionPolicy`] bounds total on-disk segment bytes (default 1 GiB), segment file count,
+//! and live entry count. When a flush exceeds the policy, [`DiskCache.compact`] rewrites the
+//! newest live entries (ordered via in-place iterative heapsort) into a fresh immutable segment,
+//! atomically publishes the new index, unmaps superseded segments, and removes obsolete segment
+//! files so long replay sessions do not grow without bound.
+//!
+//! Zero-copy reads are exposed via [`DiskCache.getSlice`], returning a `&[u8]` directly into
+//! the read-only `MappedFile` (or uncommitted staged buffer) without heap allocation.
+import c.host_env { CcHostInput }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.env as env
+import std.fs as fs
+import std.fs { FsError, MappedFile }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const SEGMENT_HEADER_BYTES: usize = 16;
+const INDEX_HEADER_BYTES: usize = 24;
+const INDEX_RECORD_BYTES: usize = 44;
+const EMPTY_HASH_SLOT: u32 = ~(u32)0;
+
+/// A 128-bit content key used to address cached records.
+pub struct Key128 {
+  /// High 64 bits of the key.
+  pub high: u64,
+  /// Low 64 bits of the key.
+  pub low: u64,
+};
+
+/// Transferable batch of uncommitted `(key, payload)` records staged inside a worker thread's
+/// `DiskCache` handle, merged into the parent thread's `DiskCache` before a single atomic `flush`.
+pub owned struct StagedDiskRecords {
+  pub keys: Vec<Key128>,
+  pub offsets: Vec<u32>,
+  pub lengths: Vec<u32>,
+  pub payload: ByteBuf,
+};
+
+impl StagedDiskRecords {
+  pub fn empty(a: AllocRef) -> StagedDiskRecords {
+    return (StagedDiskRecords){
+      .keys = Vec<Key128>.new(a),
+      .offsets = Vec<u32>.new(a),
+      .lengths = Vec<u32>.new(a),
+      .payload = ByteBuf.new(a),
+    };
+  }
+}
+
+fn rotl64(x: u64, bits: u32) -> u64 {
+  return (x << bits) | (x >> (64U - bits));
+}
+
+fn mix64(xIn: u64) -> u64 {
+  x := (xIn ^ (xIn >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+fn readU32Le(bytes: &[u8], at: usize) -> u32 {
+  const b0 := (u32)bytes[at];
+  const b1 := ((u32)bytes[at + 1]) << 8;
+  const b2 := ((u32)bytes[at + 2]) << 16;
+  const b3 := ((u32)bytes[at + 3]) << 24;
+  return b0 | b1 | b2 | b3;
+}
+
+fn readU64Le(bytes: &[u8], at: usize) -> u64 {
+  const lo := (u64)readU32Le(bytes, at);
+  const hi := (u64)readU32Le(bytes, at + 4);
+  return lo | (hi << 32);
+}
+
+impl Key128 {
+  /// Returns `true` when `a` and `b` carry the same 128-bit key.
+  pub fn equals(a: Key128, b: Key128) -> bool {
+    return a.high == b.high && a.low == b.low;
+  }
+
+  /// Computes a deterministic 128-bit hash of `bytes`.
+  pub fn hash(bytes: &[u8]) -> Key128 {
+    h1: u64 = 0x243F6A8885A308D3ULL ^ (u64)bytes.len;
+    h2: u64 = 0x13198A2E03707344ULL ^ ((u64)bytes.len * 0x9E3779B97F4A7C15ULL);
+    i: usize = 0;
+    while (i + 8 <= bytes.len) {
+      const w := readU64Le(bytes, i);
+      h1 = mix64(h1 ^ w);
+      h2 = mix64(h2 ^ (w + 0x9E3779B97F4A7C15ULL));
+      h1 = h1 + h2;
+      h2 = rotl64(h2, 19) + h1;
+      i = i + 8;
+    }
+    tail: u64 = 0;
+    shift: u32 = 0;
+    while (i < bytes.len) {
+      tail = tail | (((u64)bytes[i]) << shift);
+      shift = shift + 8;
+      i = i + 1;
+    }
+    h1 = mix64(h1 ^ tail ^ 0xA4093822299F31D0ULL);
+    h2 = mix64(h2 ^ rotl64(tail, 27) ^ 0x082EFA98EC4E6C89ULL);
+    const f1 := mix64(h1 ^ h2);
+    const f2 := mix64(h2 + f1);
+    return (Key128){ .high = f1, .low = f2 };
+  }
+}
+
+/// Retention bounds enforced automatically on flush and explicitly via [`DiskCache.compact`].
+pub struct RetentionPolicy {
+  /// Maximum total bytes across committed segment files.
+  pub maxTotalBytes: u64,
+  /// Maximum number of committed segment files retained before compaction.
+  pub maxSegments: usize,
+  /// Maximum number of live index entries retained during compaction.
+  pub maxEntries: usize,
+};
+
+impl RetentionPolicy {
+  /// Returns the default retention policy (1 GiB, 64 segments, 524,288 entries).
+  /// Renamed from `default`, a C keyword in Vel.
+  pub fn defaultPolicy() -> RetentionPolicy {
+    return (RetentionPolicy){
+      .maxTotalBytes = 1073741824ULL,
+      .maxSegments = 64,
+      .maxEntries = 524288,
+    };
+  }
+}
+
+/// Snapshot of on-disk cache state for diagnostics, telemetry, and tests.
+pub struct CacheStats {
+  /// Number of live committed keys in the index.
+  pub entryCount: usize,
+  /// Number of committed segment files currently referenced.
+  pub segmentCount: usize,
+  /// Number of referenced segments backed by an active read-only memory mapping.
+  pub mappedSegmentCount: usize,
+  /// Total byte length across referenced committed segments.
+  pub totalSegmentBytes: u64,
+  /// Total number of compaction passes executed by this handle.
+  pub compactions: u64,
+};
+
+/// Error returned when the on-disk cache cannot read, write, or atomically publish state.
+pub owned struct DiskCacheError {
+  /// Human-readable description of the failure.
+  pub detail: ByteBuf,
+};
+
+/// Unified error type returned by [`DiskCache`] operations.
+pub owned enum DiskCacheFailure {
+  Cache(DiskCacheError),
+  Alloc(AllocError),
+};
+
+struct IndexEntry {
+  key: Key128,
+  segmentId: u32,
+  offset: u32,
+  length: u32,
+  generation: u64,
+  contentHash: u64,
+};
+
+owned struct SegmentRecord {
+  segmentId: u32,
+  contentHash: u64,
+  byteLength: u64,
+  mapping: Option<MappedFile>,
+  fallback: ByteBuf,
+};
+
+/// Persistent content-addressed segment store backed by read-only `mmap` and atomic rename publish.
+pub owned struct DiskCache {
+  _alloc: AllocRef,
+  root: ByteBuf,
+  segmentsDir: ByteBuf,
+  indexPath: ByteBuf,
+  policy: RetentionPolicy,
+  nextSegmentId: u32,
+  nextGeneration: u64,
+  compactions: u64,
+  entries: Vec<IndexEntry>,
+  entryHashSlots: Vec<u32>,
+  segments: Vec<SegmentRecord>,
+  stagedKeys: Vec<Key128>,
+  stagedOffsets: Vec<u32>,
+  stagedLengths: Vec<u32>,
+  stagedPayload: ByteBuf,
+  stagedHashSlots: Vec<u32>,
+  stagedUniqueCount: usize,
+};
+
+fn pushU32Le(out: &mut ByteBuf, value: u32) -> Result<bool, AllocError> {
+  _ := try out.push((u8)(value & 0xff));
+  _ := try out.push((u8)((value >> 8)&0xff));
+  _ := try out.push((u8)((value >> 16)&0xff));
+  _ := try out.push((u8)((value >> 24)&0xff));
+  return .Ok(true);
+}
+
+fn pushU64Le(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  _ := try pushU32Le(out, (u32)(value & 0xffffffffULL));
+  return pushU32Le(out, (u32)(value >> 32));
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) { return false; }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn hexDigit(nibble: u8) -> u8 {
+  if (nibble < 10) {
+    return 48 + nibble;
+  }
+  return 87 + nibble;
+}
+
+fn appendHexU32(out: &mut ByteBuf, value: u32) -> Result<bool, AllocError> {
+  i: u32 = 0;
+  while (i < 8) {
+    const shift := 28U - i * 4U;
+    const nib := (u8)((value >> shift)&0xF);
+    _ := try out.push(hexDigit(nib));
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn appendHexU64(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  _ := try appendHexU32(out, (u32)(value >> 32));
+  return appendHexU32(out, (u32)(value & 0xffffffffULL));
+}
+
+fn segmentFileName(a: AllocRef, segmentId: u32, contentHash: u64) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.fromStr(a, "seg_");
+  _ := try appendHexU32(&mut name, segmentId);
+  _ := try name.push('_');
+  _ := try appendHexU64(&mut name, contentHash);
+  _ := try name.pushStr(".bin");
+  return .Ok(name);
+}
+
+fn segmentPathFor(a: AllocRef, segmentsDir: str, segmentId: u32, contentHash: u64) -> Result<ByteBuf, AllocError> {
+  name := try segmentFileName(a, segmentId, contentHash);
+  return path_mod.join(a, segmentsDir, name.asStr());
+}
+
+fn cacheError(a: AllocRef, message: &[u8]) -> DiskCacheFailure {
+  detail := match ByteBuf.fromSlice(a, message) {
+    .Ok(b) => b,
+    .Err(e) => { return .Alloc(e); },
+  };
+  return .Cache((DiskCacheError){ .detail = detail });
+}
+
+fn writeAtomicOrFail(a: AllocRef, path: str, bytes: &[u8], context: &[u8]) -> Result<bool, DiskCacheFailure> {
+  match fs.writeFileAtomic(a, path, bytes) {
+    .Ok(_) => { return .Ok(true); },
+    .Err(err) => {
+      match err {
+        FsError.AllocFailed => { return .Err(.Alloc(AllocError.OutOfMemory)); },
+        _ => { return .Err(cacheError(a, context)); },
+      };
+    },
+  };
+}
+
+fn loadSegmentRecord(
+  a: AllocRef,
+  segmentsDir: str,
+  segmentId: u32,
+  contentHash: u64,
+) -> Result<Option<SegmentRecord>, AllocError> {
+  segPath := try segmentPathFor(a, segmentsDir, segmentId, contentHash);
+  match MappedFile.openReadOnly(a, segPath.asStr()) {
+    .Ok(mapped) => {
+      const slice := mapped.asSlice();
+      if (
+        slice.len < SEGMENT_HEADER_BYTES
+        || !sameBytes(slice[0..8], "SLKSEG01")
+        || readU32Le(slice, 8) != segmentId
+      ) {
+        return .Ok(.None);
+      }
+      const len := (u64)slice.len;
+      return .Ok(.Some((SegmentRecord){
+        .segmentId = segmentId,
+        .contentHash = contentHash,
+        .byteLength = len,
+        .mapping = Option<MappedFile>.Some(mapped),
+        .fallback = ByteBuf.new(a),
+      }));
+    },
+    .Err(_) => {
+      // Fallback to readFile when mmap is unavailable or fails.
+      match fs.readFile(a, segPath.asStr()) {
+        .Ok(raw) => {
+          const slice := raw.asBytes();
+          if (
+            slice.len < SEGMENT_HEADER_BYTES
+            || !sameBytes(slice[0..8], "SLKSEG01")
+            || readU32Le(slice, 8) != segmentId
+          ) {
+            return .Ok(.None);
+          }
+          const len := (u64)slice.len;
+          return .Ok(.Some((SegmentRecord){
+            .segmentId = segmentId,
+            .contentHash = contentHash,
+            .byteLength = len,
+            .mapping = Option<MappedFile>.None,
+            .fallback = raw,
+          }));
+        },
+        .Err(err) => {
+          match err {
+            FsError.AllocFailed => { return .Err(AllocError.OutOfMemory); },
+            _ => { return .Ok(.None); },
+          };
+        },
+      };
+    },
+  };
+}
+
+fn segmentBytesView<'a>(seg: &'a SegmentRecord) -> &'a [u8] {
+  match &seg.mapping {
+    .Some(mapped) => { return mapped.asSlice(); },
+    .None => { return seg.fallback.asBytes(); },
+  };
+}
+
+fn nextPow2(minCap: usize) -> usize {
+  cap: usize = 16;
+  while (cap < minCap) {
+    cap = cap * 2;
+  }
+  return cap;
+}
+
+fn hashKey128Slot(key: Key128, mask: usize) -> usize {
+  const h := mix64(key.high ^ rotl64(key.low, 32));
+  return (usize)(h & (u64)mask);
+}
+
+fn fillSlots(a: AllocRef, cap: usize) -> Result<Vec<u32>, AllocError> {
+  table := try Vec<u32>.withCapacity(a, cap);
+  i: usize = 0;
+  while (i < cap) {
+    _ := try table.push(EMPTY_HASH_SLOT);
+    i = i + 1;
+  }
+  return .Ok(table);
+}
+
+fn lookupEntryIndex(slots: &[u32], entries: &[IndexEntry], key: Key128) -> Option<usize> {
+  if (slots.len == 0) {
+    return .None;
+  }
+  const mask := slots.len - 1;
+  slot := hashKey128Slot(key, mask);
+  while (true) {
+    const idx := slots[slot];
+    if (idx == EMPTY_HASH_SLOT) {
+      return .None;
+    }
+    const eu := (usize)idx;
+    if (Key128.equals(entries[eu].key, key)) {
+      return .Some(eu);
+    }
+    slot = (slot + 1) & mask;
+  }
+  return .None;
+}
+
+fn rebuildEntryIndex(
+  a: AllocRef,
+  slots: &mut Vec<u32>,
+  entries: &[IndexEntry],
+  minCap: usize,
+) -> Result<bool, AllocError> {
+  const need := entries.len * 2 + 1;
+  const cap := nextPow2((need > minCap) ? need : minCap);
+  table := try fillSlots(a, cap);
+  const mask := cap - 1;
+  {
+    tMut := table.asMutSlice();
+    i: usize = 0;
+    while (i < entries.len) {
+      slot := hashKey128Slot(entries[i].key, mask);
+      while (tMut[slot] != EMPTY_HASH_SLOT) {
+        slot = (slot + 1) & mask;
+      }
+      tMut[slot] = (u32)i;
+      i = i + 1;
+    }
+  }
+  old := replace<Vec<u32>>(slots, table);
+  _ := &old;
+  return .Ok(true);
+}
+
+fn insertEntryIndex(
+  a: AllocRef,
+  slots: &mut Vec<u32>,
+  entries: &[IndexEntry],
+  newIdx: usize,
+) -> Result<bool, AllocError> {
+  const curLen := slots.len();
+  if (curLen == 0 || (entries.len + 1) * 2 > curLen) {
+    return rebuildEntryIndex(a, slots, entries, curLen * 2);
+  }
+  const mask := curLen - 1;
+  sMut := slots.asMutSlice();
+  slot := hashKey128Slot(entries[newIdx].key, mask);
+  while (sMut[slot] != EMPTY_HASH_SLOT) {
+    slot = (slot + 1) & mask;
+  }
+  sMut[slot] = (u32)newIdx;
+  return .Ok(true);
+}
+
+fn lookupStagedIndex(slots: &[u32], keys: &[Key128], key: Key128) -> Option<usize> {
+  if (slots.len == 0) {
+    return .None;
+  }
+  const mask := slots.len - 1;
+  slot := hashKey128Slot(key, mask);
+  while (true) {
+    const idx := slots[slot];
+    if (idx == EMPTY_HASH_SLOT) {
+      return .None;
+    }
+    const su := (usize)idx;
+    if (Key128.equals(keys[su], key)) {
+      return .Some(su);
+    }
+    slot = (slot + 1) & mask;
+  }
+  return .None;
+}
+
+fn upsertStagedIndex(
+  a: AllocRef,
+  slots: &mut Vec<u32>,
+  uniqueCount: &mut usize,
+  keys: &[Key128],
+  newIdx: usize,
+) -> Result<bool, AllocError> {
+  const key := keys[newIdx];
+  const curLen := slots.len();
+  if (curLen > 0) {
+    const mask := curLen - 1;
+    sMut := slots.asMutSlice();
+    slot := hashKey128Slot(key, mask);
+    while (true) {
+      const idx := sMut[slot];
+      if (idx == EMPTY_HASH_SLOT) {
+        if ((*uniqueCount + 1) * 2 <= curLen) {
+          sMut[slot] = (u32)newIdx;
+          *uniqueCount = *uniqueCount + 1;
+          return .Ok(true);
+        }
+        break;
+      }
+      if (Key128.equals(keys[(usize)idx], key)) {
+        sMut[slot] = (u32)newIdx;
+        return .Ok(true);
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+  const need := (*uniqueCount + 1) * 2 + 1;
+  const cap := nextPow2((curLen * 2 > need) ? (curLen * 2) : need);
+  table := try fillSlots(a, cap);
+  const mask := cap - 1;
+  uniq: usize = 0;
+  {
+    tMut := table.asMutSlice();
+    i: usize = 0;
+    while (i < keys.len) {
+      const k := keys[i];
+      slot := hashKey128Slot(k, mask);
+      while (true) {
+        const idx := tMut[slot];
+        if (idx == EMPTY_HASH_SLOT) {
+          tMut[slot] = (u32)i;
+          uniq = uniq + 1;
+          break;
+        }
+        if (Key128.equals(keys[(usize)idx], k)) {
+          tMut[slot] = (u32)i;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+      i = i + 1;
+    }
+  }
+  old := replace<Vec<u32>>(slots, table);
+  _ := &old;
+  *uniqueCount = uniq;
+  return .Ok(true);
+}
+
+// Returns `true` when entry `a` belongs AFTER entry `b` in descending-generation order
+// (newest first, deterministic index tie-breaker).
+fn comesAfterForCompact(entries: &[IndexEntry], a: usize, b: usize) -> bool {
+  const ga := entries[a].generation;
+  const gb := entries[b].generation;
+  if (ga != gb) {
+    return ga < gb;
+  }
+  return a > b;
+}
+
+fn siftDownCompact(entries: &[IndexEntry], heap: &mut [usize], start: usize, end: usize) {
+  root := start;
+  while (true) {
+    const left := root * 2 + 1;
+    if (left >= end) {
+      return;
+    }
+    best := root;
+    if (comesAfterForCompact(entries, heap[left], heap[best])) {
+      best = left;
+    }
+    const right := left + 1;
+    if (right < end && comesAfterForCompact(entries, heap[right], heap[best])) {
+      best = right;
+    }
+    if (best == root) {
+      return;
+    }
+    const tmp := heap[root];
+    heap[root] = heap[best];
+    heap[best] = tmp;
+    root = best;
+  }
+}
+
+fn findSegmentIndex(segments: &[SegmentRecord], segmentId: u32) -> Option<usize> {
+  i: usize = 0;
+  while (i < segments.len) {
+    if (segments[i].segmentId == segmentId) {
+      return .Some(i);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+fn encodeIndex(
+  a: AllocRef,
+  nextSegmentId: u32,
+  nextGeneration: u64,
+  entries: &[IndexEntry],
+) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.withCapacity(a, INDEX_HEADER_BYTES + entries.len * INDEX_RECORD_BYTES);
+  _ := try out.pushStr("SLKIDX01");
+  _ := try pushU32Le(&mut out, 1); // format version
+  _ := try pushU32Le(&mut out, nextSegmentId);
+  _ := try pushU64Le(&mut out, nextGeneration);
+  i: usize = 0;
+  while (i < entries.len) {
+    const e := entries[i];
+    _ := try pushU64Le(&mut out, e.key.high);
+    _ := try pushU64Le(&mut out, e.key.low);
+    _ := try pushU32Le(&mut out, e.segmentId);
+    _ := try pushU32Le(&mut out, e.offset);
+    _ := try pushU32Le(&mut out, e.length);
+    _ := try pushU64Le(&mut out, e.generation);
+    _ := try pushU64Le(&mut out, e.contentHash);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn encodeSegment(a: AllocRef, segmentId: u32, payload: &[u8]) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.withCapacity(a, SEGMENT_HEADER_BYTES + payload.len);
+  _ := try out.pushStr("SLKSEG01");
+  _ := try pushU32Le(&mut out, segmentId);
+  _ := try pushU32Le(&mut out, 0);
+  _ := try out.pushBytes(payload);
+  return .Ok(out);
+}
+
+impl DiskCache {
+  /// Resolves the default on-disk cache directory (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`).
+  pub fn defaultRoot(a: AllocRef) -> Result<ByteBuf, AllocError> {
+    match try env.get(a, "SILK_HOME") {
+      .Some(val) => {
+        if (val.len() > 0) {
+          return path_mod.join(a, val.asStr(), "cache/v1/cc");
+        }
+      },
+      .None => {},
+    };
+    match try env.get(a, "HOME") {
+      .Some(val) => {
+        if (val.len() > 0) {
+          return path_mod.join(a, val.asStr(), ".silk/cache/v1/cc");
+        }
+      },
+      .None => {},
+    };
+    return ByteBuf.fromStr(a, "/tmp/.silk/cache/v1/cc");
+  }
+
+  /// Resolves the default on-disk cache directory using an explicit [`CcHostInput`].
+  pub fn defaultRootWith(a: AllocRef, host: &mut CcHostInput) -> Result<ByteBuf, AllocError> {
+    match host.variable(a, "SILK_HOME") {
+      .Ok(opt) => {
+        match &opt {
+          .Some(val) => {
+            if (val.len() > 0) {
+              return path_mod.join(a, val.asStr(), "cache/v1/cc");
+            }
+          },
+          .None => {},
+        };
+      },
+      .Err(_) => {},
+    };
+    match host.variable(a, "HOME") {
+      .Ok(opt) => {
+        match &opt {
+          .Some(val) => {
+            if (val.len() > 0) {
+              return path_mod.join(a, val.asStr(), ".silk/cache/v1/cc");
+            }
+          },
+          .None => {},
+        };
+      },
+      .Err(_) => {},
+    };
+    return ByteBuf.fromStr(a, "/tmp/.silk/cache/v1/cc");
+  }
+
+  /// Opens or initializes a persistent [`DiskCache`] at `root` with `policy`.
+  pub fn open(a: AllocRef, root: str, policy: RetentionPolicy) -> Result<DiskCache, DiskCacheFailure> {
+    segmentsDir := match path_mod.join(a, root, "segments") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    indexPath := match path_mod.join(a, root, "index.bin") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match fs.mkdirAll(a, segmentsDir.asStr()) {
+      .Ok(_) => {},
+      .Err(err) => {
+        match err {
+          FsError.AllocFailed => { return .Err(.Alloc(AllocError.OutOfMemory)); },
+          _ => { return .Err(cacheError(a, "failed to create cache segments directory")); },
+        };
+      },
+    };
+
+    nextSegmentId: u32 = 1;
+    nextGeneration: u64 = 1;
+    entries := Vec<IndexEntry>.new(a);
+    entryHashSlots := Vec<u32>.new(a);
+    segments := Vec<SegmentRecord>.new(a);
+
+    match fs.readFile(a, indexPath.asStr()) {
+      .Ok(rawBuf) => {
+        const raw := rawBuf.asBytes();
+        if (
+          raw.len >= INDEX_HEADER_BYTES
+          && sameBytes(raw[0..8], "SLKIDX01")
+          && readU32Le(raw, 8) == 1
+        ) {
+          const storedSegId := readU32Le(raw, 12);
+          if (storedSegId > nextSegmentId) { nextSegmentId = storedSegId; }
+          const storedGen := readU64Le(raw, 16);
+          if (storedGen > nextGeneration) { nextGeneration = storedGen; }
+          const approxCount := (raw.len - INDEX_HEADER_BYTES) / INDEX_RECORD_BYTES;
+          if (approxCount > 0) {
+            match entries.reserve(approxCount) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)); },
+            };
+            const initCap := nextPow2(approxCount * 2 + 1);
+            filled := match fillSlots(a, initCap) {
+              .Ok(t) => t,
+              .Err(e) => { return .Err(.Alloc(e)); },
+            };
+            oldSlots := replace<Vec<u32>>(&mut entryHashSlots, filled);
+            _ := &oldSlots;
+          }
+          lastSegId: u32 = ~(u32)0;
+          lastSegIdx: usize = ~(usize)0;
+          pos: usize = INDEX_HEADER_BYTES;
+          while (pos + INDEX_RECORD_BYTES <= raw.len) {
+            const entry := (IndexEntry){
+              .key = (Key128){ .high = readU64Le(raw, pos), .low = readU64Le(raw, pos + 8) },
+              .segmentId = readU32Le(raw, pos + 16),
+              .offset = readU32Le(raw, pos + 20),
+              .length = readU32Le(raw, pos + 24),
+              .generation = readU64Le(raw, pos + 28),
+              .contentHash = readU64Le(raw, pos + 36),
+            };
+            if (entry.segmentId >= nextSegmentId) {
+              nextSegmentId = entry.segmentId + 1;
+            }
+            if (entry.generation >= nextGeneration) {
+              nextGeneration = entry.generation + 1;
+            }
+            // Ensure the referenced segment exists and validates, loading & mapping it lazily once.
+            segOk := false;
+            const segIdxOpt: Option<usize> = (lastSegIdx != ~(usize)0 && entry.segmentId == lastSegId)
+            ? .Some(lastSegIdx)
+            : findSegmentIndex(segments.asSlice(), entry.segmentId);
+            match segIdxOpt {
+              .Some(sIdx) => {
+                lastSegId = entry.segmentId;
+                lastSegIdx = sIdx;
+                const seg := &segments.asSlice()[sIdx];
+                const end := (u64)entry.offset + (u64)entry.length;
+                segOk = seg.contentHash == entry.contentHash && end <= seg.byteLength;
+              },
+              .None => {
+                loadedOpt := match loadSegmentRecord(a, segmentsDir.asStr(), entry.segmentId, entry.contentHash) {
+                  .Ok(opt) => opt,
+                  .Err(e) => { return .Err(.Alloc(e)); },
+                };
+                match loadedOpt {
+                  .Some(rec) => {
+                    const end := (u64)entry.offset + (u64)entry.length;
+                    segOk = end <= rec.byteLength;
+                    const newSegIdx := segments.len();
+                    match segments.push(rec) {
+                      .Ok(_) => {},
+                      .Err(e) => { return .Err(.Alloc(e)); },
+                    };
+                    lastSegId = entry.segmentId;
+                    lastSegIdx = newSegIdx;
+                  },
+                  .None => { segOk = false; },
+                };
+              },
+            };
+            if (segOk) {
+              const foundOpt := lookupEntryIndex(entryHashSlots.asSlice(), entries.asSlice(), entry.key);
+              match foundOpt {
+                .Some(existing) => {
+                  mutSlice := entries.asMutSlice();
+                  if (entry.generation >= mutSlice[existing].generation) {
+                    mutSlice[existing] = entry;
+                  }
+                },
+                .None => {
+                  const newIdx := entries.len();
+                  match entries.push(entry) {
+                    .Ok(_) => {},
+                    .Err(e) => { return .Err(.Alloc(e)); },
+                  };
+                  match insertEntryIndex(a, &mut entryHashSlots, entries.asSlice(), newIdx) {
+                    .Ok(_) => {},
+                    .Err(e) => { return .Err(.Alloc(e)); },
+                  };
+                },
+              };
+            }
+            pos = pos + INDEX_RECORD_BYTES;
+          }
+        }
+      },
+      .Err(err) => {
+        match err {
+          FsError.AllocFailed => { return .Err(.Alloc(AllocError.OutOfMemory)); },
+          _ => {},
+        };
+      },
+    };
+
+    rootCopy := match ByteBuf.fromStr(a, root) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+
+    return .Ok((DiskCache){
+      ._alloc = a,
+      .root = rootCopy,
+      .segmentsDir = segmentsDir,
+      .indexPath = indexPath,
+      .policy = policy,
+      .nextSegmentId = nextSegmentId,
+      .nextGeneration = nextGeneration,
+      .compactions = 0,
+      .entries = entries,
+      .entryHashSlots = entryHashSlots,
+      .segments = segments,
+      .stagedKeys = Vec<Key128>.new(a),
+      .stagedOffsets = Vec<u32>.new(a),
+      .stagedLengths = Vec<u32>.new(a),
+      .stagedPayload = ByteBuf.new(a),
+      .stagedHashSlots = Vec<u32>.new(a),
+      .stagedUniqueCount = 0,
+    });
+  }
+
+  /// Stages a `(key, payload)` record for publication on the next [`DiskCache.flush`].
+  pub fn put(self: &mut Self, key: Key128, payload: &[u8]) -> Result<bool, DiskCacheFailure> {
+    a := self._alloc;
+    const baseOff := SEGMENT_HEADER_BYTES + self.stagedPayload.len();
+    if (baseOff + payload.len > 0x7FFFFFFF) {
+      return .Err(cacheError(a, "staged segment payload exceeds 32-bit offset limit"));
+    }
+    const newIdx := self.stagedKeys.len();
+    match self.stagedPayload.pushBytes(payload) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match self.stagedKeys.push(key) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match self.stagedOffsets.push((u32)baseOff) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match self.stagedLengths.push((u32)payload.len) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match upsertStagedIndex(
+      a,
+      &mut self.stagedHashSlots,
+      &mut self.stagedUniqueCount,
+      self.stagedKeys.asSlice(),
+      newIdx
+    ) {
+      .Ok(_) => { return .Ok(true); },
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  /// Drains all uncommitted in-memory staged writes from this handle without touching disk (used
+  /// by worker threads to hand staged L1–L4 records back to the parent thread for atomic publish).
+  pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
+    a := self._alloc;
+    keys := replace<Vec<Key128>>(&mut self.stagedKeys, Vec<Key128>.new(a));
+    offsets := replace<Vec<u32>>(&mut self.stagedOffsets, Vec<u32>.new(a));
+    lengths := replace<Vec<u32>>(&mut self.stagedLengths, Vec<u32>.new(a));
+    payload := replace<ByteBuf>(&mut self.stagedPayload, ByteBuf.new(a));
+    oldSlots := replace<Vec<u32>>(&mut self.stagedHashSlots, Vec<u32>.new(a));
+    _ := &oldSlots;
+    self.stagedUniqueCount = 0;
+    return (StagedDiskRecords){
+      .keys = keys,
+      .offsets = offsets,
+      .lengths = lengths,
+      .payload = payload,
+    };
+  }
+
+  /// Appends every `(key, payload)` record from `incoming` into this handle's staged buffer.
+  pub fn mergeStaged(self: &mut Self, incoming: &StagedDiskRecords) -> Result<bool, DiskCacheFailure> {
+    const ks := incoming.keys.asSlice();
+    const offs := incoming.offsets.asSlice();
+    const lens := incoming.lengths.asSlice();
+    const raw := incoming.payload.asBytes();
+    i: usize = 0;
+    while (i < ks.len && i < offs.len && i < lens.len) {
+      const off := (usize)offs[i];
+      const len := (usize)lens[i];
+      if (off >= SEGMENT_HEADER_BYTES) {
+        const start := off - SEGMENT_HEADER_BYTES;
+        if (start + len <= raw.len) {
+          _ := try self.put(ks[i], raw[start..start + len]);
+        }
+      }
+      i = i + 1;
+    }
+    return .Ok(true);
+  }
+
+  /// Zero-copy lookup of `key`, checking uncommitted staged records first and then read-only
+  /// mapped segments. Returns a slice directly into the mapped segment or staged buffer.
+  pub fn getSlice<'a>(self: &'a Self, key: Key128) -> Option<&'a [u8]> {
+    match lookupStagedIndex(self.stagedHashSlots.asSlice(), self.stagedKeys.asSlice(), key) {
+      .Some(si) => {
+        const sOffs := self.stagedOffsets.asSlice();
+        const sLens := self.stagedLengths.asSlice();
+        const stagedBytes := self.stagedPayload.asBytes();
+        const start := (usize)sOffs[si] - SEGMENT_HEADER_BYTES;
+        const len := (usize)sLens[si];
+        return .Some(stagedBytes[start..start + len]);
+      },
+      .None => {},
+    };
+
+    const entries := self.entries.asSlice();
+    const eIdx := match lookupEntryIndex(self.entryHashSlots.asSlice(), entries, key) {
+      .Some(value) => value,
+      .None => { return .None; },
+    };
+    const entry := entries[eIdx];
+    const segments := self.segments.asSlice();
+    const segIdx := match findSegmentIndex(segments, entry.segmentId) {
+      .Some(value) => value,
+      .None => { return .None; },
+    };
+    const view := segmentBytesView(&segments[segIdx]);
+    const start := (usize)entry.offset;
+    const len := (usize)entry.length;
+    if (start + len > view.len) {
+      return .None;
+    }
+    return .Some(view[start..start + len]);
+  }
+
+  /// Looks up `key`, copying its payload into a fresh [`ByteBuf`] (prefer [`getSlice`] for zero-copy reads).
+  pub fn get(self: &Self, a: AllocRef, key: Key128) -> Result<Option<ByteBuf>, AllocError> {
+    match self.getSlice(key) {
+      .Some(slice) => { return .Ok(.Some(try ByteBuf.fromSlice(a, slice))); },
+      .None => { return .Ok(.None); },
+    };
+  }
+
+  /// Returns `true` if `key` is currently present in staged or committed entries.
+  pub fn contains(self: &Self, key: Key128) -> bool {
+    match lookupStagedIndex(self.stagedHashSlots.asSlice(), self.stagedKeys.asSlice(), key) {
+      .Some(_) => { return true; },
+      .None => {},
+    };
+    return match lookupEntryIndex(self.entryHashSlots.asSlice(), self.entries.asSlice(), key) {
+      .Some(_) => true,
+      .None => false,
+    };
+  }
+
+  /// Returns current cache statistics, including active memory-mapped segment counts and bytes.
+  pub fn stats(self: &Self) -> CacheStats {
+    const segs := self.segments.asSlice();
+    totalBytes: u64 = 0;
+    mappedCount: usize = 0;
+    i: usize = 0;
+    while (i < segs.len) {
+      totalBytes = totalBytes + segs[i].byteLength;
+      match &segs[i].mapping {
+        .Some(mapped) => {
+          if (mapped.isMapped()) {
+            mappedCount = mappedCount + 1;
+          }
+        },
+        .None => {},
+      };
+      i = i + 1;
+    }
+    return (CacheStats){
+      .entryCount = self.entries.len(),
+      .segmentCount = segs.len,
+      .mappedSegmentCount = mappedCount,
+      .totalSegmentBytes = totalBytes,
+      .compactions = self.compactions,
+    };
+  }
+
+  /// Publishes all staged writes into a new immutable segment file, atomically updates `index.bin`,
+  /// and automatically compacts if the cache exceeds [`RetentionPolicy`].
+  pub fn flush(self: &mut Self) -> Result<bool, DiskCacheFailure> {
+    a := self._alloc;
+    const stagedCount := self.stagedKeys.len();
+    if (stagedCount > 0) {
+      const segId := self.nextSegmentId;
+      self.nextSegmentId = segId + 1;
+      segBytes := match encodeSegment(a, segId, self.stagedPayload.asBytes()) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      const segHash := Key128.hash(segBytes.asBytes()).low;
+      segPath := match segmentPathFor(a, self.segmentsDir.asStr(), segId, segHash) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      _ := try writeAtomicOrFail(a, segPath.asStr(), segBytes.asBytes(), "failed to atomically publish cache segment");
+      loadedOpt := match loadSegmentRecord(a, self.segmentsDir.asStr(), segId, segHash) {
+        .Ok(opt) => opt,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      loaded := match loadedOpt {
+        .Some(value) => value,
+        .None => { return .Err(cacheError(a, "failed to map published cache segment")); },
+      };
+      match self.segments.push(loaded) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+
+      const totalAfter := self.entries.len() + self.stagedUniqueCount;
+      if (totalAfter * 2 + 1 > self.entryHashSlots.len()) {
+        match rebuildEntryIndex(a, &mut self.entryHashSlots, self.entries.asSlice(), totalAfter * 2 + 1) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      }
+
+      {
+        const sKeys := self.stagedKeys.asSlice();
+        const sOffs := self.stagedOffsets.asSlice();
+        const sLens := self.stagedLengths.asSlice();
+        i: usize = 0;
+        while (i < sKeys.len) {
+          const gen := self.nextGeneration;
+          self.nextGeneration = gen + 1;
+          const rec := (IndexEntry){
+            .key = sKeys[i],
+            .segmentId = segId,
+            .offset = sOffs[i],
+            .length = sLens[i],
+            .generation = gen,
+            .contentHash = segHash,
+          };
+          const foundOpt := lookupEntryIndex(self.entryHashSlots.asSlice(), self.entries.asSlice(), rec.key);
+          match foundOpt {
+            .Some(existing) => {
+              entriesMut := self.entries.asMutSlice();
+              entriesMut[existing] = rec;
+            },
+            .None => {
+              const newIdx := self.entries.len();
+              match self.entries.push(rec) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+              match insertEntryIndex(a, &mut self.entryHashSlots, self.entries.asSlice(), newIdx) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+            },
+          };
+          i = i + 1;
+        }
+      }
+
+      oldKeys := replace<Vec<Key128>>(&mut self.stagedKeys, Vec<Key128>.new(a));
+      oldOffs := replace<Vec<u32>>(&mut self.stagedOffsets, Vec<u32>.new(a));
+      oldLens := replace<Vec<u32>>(&mut self.stagedLengths, Vec<u32>.new(a));
+      oldPay := replace<ByteBuf>(&mut self.stagedPayload, ByteBuf.new(a));
+      oldSlots := replace<Vec<u32>>(&mut self.stagedHashSlots, Vec<u32>.new(a));
+      _ := &oldKeys;
+      _ := &oldOffs;
+      _ := &oldLens;
+      _ := &oldPay;
+      _ := &oldSlots;
+      self.stagedUniqueCount = 0;
+    }
+
+    const st := self.stats();
+    if (
+      st.totalSegmentBytes > self.policy.maxTotalBytes
+      || st.segmentCount > self.policy.maxSegments
+      || st.entryCount > self.policy.maxEntries
+    ) {
+      return self.compact();
+    }
+
+    idxBytes := match encodeIndex(a, self.nextSegmentId, self.nextGeneration, self.entries.asSlice()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    return writeAtomicOrFail(a, self.indexPath.asStr(), idxBytes.asBytes(), "failed to publish cache index");
+  }
+
+  /// Rewrites the newest live entries that fit within [`RetentionPolicy`] into a single fresh
+  /// immutable segment, atomically publishes the new index, unmaps superseded segments, and
+  /// deletes obsolete segment files from disk.
+  pub fn compact(self: &mut Self) -> Result<bool, DiskCacheFailure> {
+    a := self._alloc;
+    const oldLen := self.entries.len();
+    // Order indices by `generation` descending (newest first) using in-place iterative heapsort (O(E log E)).
+    order := match Vec<usize>.withCapacity(a, oldLen) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    i: usize = 0;
+    while (i < oldLen) {
+      match order.push(i) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      i = i + 1;
+    }
+    const ordLen := order.len();
+    if (ordLen > 1) {
+      const oldEntries := self.entries.asSlice();
+      ordMut := order.asMutSlice();
+      start := ordLen / 2;
+      while (start > 0) {
+        start = start - 1;
+        siftDownCompact(oldEntries, ordMut, start, ordLen);
+      }
+      end := ordLen;
+      while (end > 1) {
+        end = end - 1;
+        const tmp := ordMut[0];
+        ordMut[0] = ordMut[end];
+        ordMut[end] = tmp;
+        siftDownCompact(oldEntries, ordMut, 0, end);
+      }
+    }
+
+    const maxBytes := self.policy.maxTotalBytes;
+    const maxEntries := self.policy.maxEntries;
+    newPayload := ByteBuf.new(a);
+    const capNewEntries := (oldLen < maxEntries) ? oldLen : maxEntries;
+    newEntries := match Vec<IndexEntry>.withCapacity(a, capNewEntries) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    const newSegId := self.nextSegmentId;
+    self.nextSegmentId = newSegId + 1;
+    usedBytes: u64 = (u64)SEGMENT_HEADER_BYTES;
+
+    {
+      const oldEntries := self.entries.asSlice();
+      const segsBefore := self.segments.asSlice();
+      const ordSlice := order.asSlice();
+      lastSegId: u32 = ~(u32)0;
+      lastSegIdx: usize = ~(usize)0;
+      i = 0;
+      while (i < ordSlice.len && newEntries.len() < maxEntries) {
+        const e := oldEntries[ordSlice[i]];
+        const recLen := (u64)e.length;
+        if (usedBytes + recLen <= maxBytes && usedBytes + recLen <= 0x7FFFFFFFULL) {
+          const segIdxOpt: Option<usize> = (lastSegIdx != ~(usize)0 && e.segmentId == lastSegId)
+          ? .Some(lastSegIdx)
+          : findSegmentIndex(segsBefore, e.segmentId);
+          match segIdxOpt {
+            .Some(sIdx) => {
+              lastSegId = e.segmentId;
+              lastSegIdx = sIdx;
+              const view := segmentBytesView(&segsBefore[sIdx]);
+              const start := (usize)e.offset;
+              const len := (usize)e.length;
+              if (start + len <= view.len) {
+                const newOff := SEGMENT_HEADER_BYTES + newPayload.len();
+                match newPayload.pushBytes(view[start..start + len]) {
+                  .Ok(_) => {},
+                  .Err(err) => { return .Err(.Alloc(err)); },
+                };
+                match newEntries.push((IndexEntry){
+                  .key = e.key,
+                  .segmentId = newSegId,
+                  .offset = (u32)newOff,
+                  .length = e.length,
+                  .generation = e.generation,
+                  .contentHash = 0,
+                }) {
+                  .Ok(_) => {},
+                  .Err(err) => { return .Err(.Alloc(err)); },
+                };
+                usedBytes = usedBytes + recLen;
+              }
+            },
+            .None => {},
+          };
+        }
+        i = i + 1;
+      }
+    }
+
+    newSegments := Vec<SegmentRecord>.new(a);
+    keepName := ByteBuf.new(a);
+    if (newEntries.len() > 0 && self.policy.maxSegments > 0) {
+      segBytes := match encodeSegment(a, newSegId, newPayload.asBytes()) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      const segHash := Key128.hash(segBytes.asBytes()).low;
+      nextKeep := match segmentFileName(a, newSegId, segHash) {
+        .Ok(n) => n,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      oldKeep := replace<ByteBuf>(&mut keepName, nextKeep);
+      _ := &oldKeep;
+      segPath := match segmentPathFor(a, self.segmentsDir.asStr(), newSegId, segHash) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      _ := try writeAtomicOrFail(a, segPath.asStr(), segBytes.asBytes(), "failed to publish compacted cache segment");
+      {
+        neMut := newEntries.asMutSlice();
+        k: usize = 0;
+        while (k < neMut.len) {
+          neMut[k].contentHash = segHash;
+          k = k + 1;
+        }
+      }
+      loadedOpt := match loadSegmentRecord(a, self.segmentsDir.asStr(), newSegId, segHash) {
+        .Ok(opt) => opt,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      loaded := match loadedOpt {
+        .Some(value) => value,
+        .None => { return .Err(cacheError(a, "failed to map compacted cache segment")); },
+      };
+      match newSegments.push(loaded) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    } else {
+      oldNew := replace<Vec<IndexEntry>>(&mut newEntries, Vec<IndexEntry>.new(a));
+      _ := &oldNew;
+    }
+
+    idxBytes := match encodeIndex(a, self.nextSegmentId, self.nextGeneration, newEntries.asSlice()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    _ := try writeAtomicOrFail(a, self.indexPath.asStr(), idxBytes.asBytes(), "failed to publish compacted cache index");
+
+    // Replace active entries & segments inside a tight scope so old mappings are unmapped before unlink.
+    {
+      oldEntries := replace<Vec<IndexEntry>>(&mut self.entries, newEntries);
+      oldSegments := replace<Vec<SegmentRecord>>(&mut self.segments, newSegments);
+      _ := &oldEntries;
+      _ := &oldSegments;
+    }
+    self.compactions = self.compactions + 1;
+    if (self.entries.len() > 0) {
+      match rebuildEntryIndex(a, &mut self.entryHashSlots, self.entries.asSlice(), 0) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    } else {
+      oldSlots := replace<Vec<u32>>(&mut self.entryHashSlots, Vec<u32>.new(a));
+      _ := &oldSlots;
+    }
+
+    // Remove every obsolete segment file in `<root>/segments/`.
+    match fs.listDir(a, self.segmentsDir.asStr()) {
+      .Ok(listing) => {
+        const items := listing.asSlice();
+        const keepSlice := keepName.asBytes();
+        li: usize = 0;
+        while (li < items.len) {
+          const base := items[li].asBytes();
+          if (keepSlice.len == 0 || !sameBytes(base, keepSlice)) {
+            match path_mod.join(a, self.segmentsDir.asStr(), items[li].asStr()) {
+              .Ok(fullPath) => { _ := fs.removeFile(a, fullPath.asStr()); },
+              .Err(_) => {},
+            };
+          }
+          li = li + 1;
+        }
+      },
+      .Err(_) => {},
+    };
+    return .Ok(true);
+  }
+}
+
+test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and compaction" {
+  a := testAlloc();
+  defPol := RetentionPolicy.defaultPolicy();
+  expectEqual<u64>(defPol.maxTotalBytes, 1073741824ULL);
+  expectEqual<usize>(defPol.maxSegments, 64);
+  expectEqual<usize>(defPol.maxEntries, 524288);
+
+  td := expectOk(tempDir());
+  k1 := Key128.hash("artifact-1");
+  k2 := Key128.hash("artifact-2");
+  k3 := Key128.hash("artifact-3");
+  expectFalse(Key128.equals(k1, k2));
+
+  // Open, stage, overwrite staged key, verify zero-copy getSlice, flush, and check mmap stats.
+  {
+    cache := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol));
+    _ := expectOk<bool, DiskCacheFailure>(cache.put(k1, "old-v1"));
+    _ := expectOk<bool, DiskCacheFailure>(cache.put(k1, "payload-one"));
+    _ := expectOk<bool, DiskCacheFailure>(cache.put(k2, "payload-two"));
+    expectTrue(cache.contains(k1));
+    match cache.getSlice(k1) {
+      .Some(s) => { expectStrEqual(s, "payload-one"); },
+      .None => { expectTrue(false); },
+    };
+
+    // Simulate worker thread staging via takeStaged + mergeStaged
+    worker := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol));
+    _ := expectOk<bool, DiskCacheFailure>(worker.put(k3, "payload-three"));
+    staged := worker.takeStaged();
+    _ := expectOk<bool, DiskCacheFailure>(cache.mergeStaged(&staged));
+
+    _ := expectOk<bool, DiskCacheFailure>(cache.flush());
+    st := cache.stats();
+    expectEqual<usize>(st.entryCount, 3);
+    expectEqual<usize>(st.segmentCount, 1);
+    expectEqual<usize>(st.mappedSegmentCount, 1);
+  }
+
+  // Reopen from disk and verify zero-copy read directly from MappedFile.
+  {
+    reopened := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol));
+    expectEqual<usize>(reopened.stats().entryCount, 3);
+    expectEqual<usize>(reopened.stats().mappedSegmentCount, 1);
+    match reopened.getSlice(k2) {
+      .Some(s) => { expectStrEqual(s, "payload-two"); },
+      .None => { expectTrue(false); },
+    };
+    got3 := expectOk<Option<ByteBuf>, AllocError>(reopened.get(a, k3));
+    match &got3 {
+      .Some(b) => { expectStrEqual(b.asStr(), "payload-three"); },
+      .None => { expectTrue(false); },
+    };
+  }
+
+  // Test retention policy compaction (keep newest 2 entries, drop oldest k1, delete obsolete segment).
+  tightPol := (RetentionPolicy){
+    .maxTotalBytes = 1024,
+    .maxSegments = 1,
+    .maxEntries = 2,
+  };
+  {
+    compactCache := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), tightPol));
+    k4 := Key128.hash("artifact-4");
+    _ := expectOk<bool, DiskCacheFailure>(compactCache.put(k4, "payload-four"));
+    _ := expectOk<bool, DiskCacheFailure>(compactCache.flush());
+    st := compactCache.stats();
+    expectEqual<u64>(st.compactions, 1);
+    expectEqual<usize>(st.entryCount, 2);
+    expectEqual<usize>(st.segmentCount, 1);
+    expectTrue(compactCache.contains(k4));
+    expectTrue(compactCache.contains(k3));
+    expectFalse(compactCache.contains(k1));
+    expectFalse(compactCache.contains(k2));
+
+    segDir := expectOk(td.join("segments"));
+    files := expectOk<Vec<ByteBuf>, FsError>(fs.listDir(a, segDir.asStr()));
+    expectEqual<usize>(files.len(), 1);
+  }
+}

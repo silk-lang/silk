@@ -1,0 +1,2952 @@
+//! Target-neutral SSA static data objects, lowered unit containers, and SSA lookup-table
+//! lowering shared across direct backends and front ends (`backend.ssa_data`).
+//!
+//! # When to use
+//! Use [`DataObject`] and [`DataPointer`] to describe static data, read-only tables, thread-local
+//! templates, and pointer relocations emitted alongside [`SsaFunction`]s in a [`Lowered`] unit.
+//! Call [`lowerConstantSwitches`] on any finished `SsaFunction` to turn dense constant-mapping
+//! switches into deduplicated read-only lookup table objects.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  ConstantForm,
+  Definition,
+  Edge,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Le, readU32Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { swap }
+import std.testing as testing
+
+const NO_INDEX: usize = ~(usize)0;
+const U64_MAX: u64 = ~(u64)0;
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  out := try Vec<T>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn vecAppendSlice<T>(dst: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
+  if (src.len == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(src.len);
+  i: usize = 0;
+  while (i < src.len) {
+    try dst.push(src[i]);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecAppendRepeated<T>(dst: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try dst.push(val);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn zeroedBytes(a: AllocRef, count: usize) -> Result<ByteBuf, AllocError> {
+  buf := try ByteBuf.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try buf.push(0);
+    i = i + 1;
+  }
+  return .Ok(buf);
+}
+
+fn equalBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < left.len) {
+    if (left[i] != right[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// One address relocation inside a static data object's byte image.
+pub owned struct DataPointer {
+  /// Byte offset within the owning [`DataObject`]'s `image` where the address is patched.
+  pub offset: usize,
+  /// Target symbol name referenced by this pointer (for `blockTag != 0`, the owning function's symbol).
+  pub symbol: ByteBuf,
+  /// Unsigned byte addend added to `symbol`'s address.
+  pub addend: u64,
+  /// Pointer width in bytes (4 on 32-bit targets, 8 on 64-bit targets).
+  pub size: usize,
+  /// When non-zero, references the address of the basic block with `Block.addressTag == blockTag`
+  /// inside function `symbol` (`blockaddress(@symbol, %bb)`); `0` for a normal symbol relocation.
+  pub blockTag: u32,
+};
+
+impl DataPointer {
+  /// Constructs a [`DataPointer`] copying `symbol` into owned storage.
+  pub fn make(
+    a: AllocRef,
+    offset: usize,
+    symbol: &[u8],
+    addend: u64,
+    size: usize,
+    blockTag: u32,
+  ) -> Result<DataPointer, AllocError> {
+    sym := try ByteBuf.fromSlice(a, symbol);
+    ptr: DataPointer = {
+      .offset = offset,
+      .symbol = sym,
+      .addend = addend,
+      .size = size,
+      .blockTag = blockTag,
+    };
+    return .Ok(ptr);
+  }
+
+  /// Deep-copies this relocation using allocator `a`.
+  pub fn clone(self: &Self, a: AllocRef) -> Result<DataPointer, AllocError> {
+    return DataPointer.make(a, self.offset, self.symbol.asBytes(), self.addend, self.size, self.blockTag);
+  }
+}
+
+/// One static data object emitted alongside lowered SSA functions.
+pub owned struct DataObject {
+  /// Link symbol name of this data object.
+  pub symbol: ByteBuf,
+  /// Minimum byte alignment (`1`, `2`, `4`, `8`, `16`, ...).
+  pub alignment: u64,
+  /// Initialized byte image of the object.
+  pub image: ByteBuf,
+  /// Address relocations inside `image`.
+  pub pointers: Vec<DataPointer>,
+  /// True when this object is a runtime frame-table entry.
+  pub framed: bool,
+  /// True when this object has thread-local storage duration.
+  pub local: bool,
+  /// True when this object is immutable and eligible for read-only storage.
+  pub readonly: bool,
+  /// True when this object is exported as part of the host ABI.
+  pub exported: bool,
+};
+
+impl DataObject {
+  /// Deep-copies this static data object (symbol, image, and all relocations) using allocator `a`.
+  pub fn clone(self: &Self, a: AllocRef) -> Result<DataObject, AllocError> {
+    sym := try ByteBuf.fromSlice(a, self.symbol.asBytes());
+    img := try ByteBuf.fromSlice(a, self.image.asBytes());
+    const srcPtrs := self.pointers.asSlice();
+    ptrs := try Vec<DataPointer>.withCapacity(a, srcPtrs.len);
+    i: usize = 0;
+    while (i < srcPtrs.len) {
+      try ptrs.push(try srcPtrs[i].clone(a));
+      i = i + 1;
+    }
+    obj: DataObject = {
+      .symbol = sym,
+      .alignment = self.alignment,
+      .image = img,
+      .pointers = ptrs,
+      .framed = self.framed,
+      .local = self.local,
+      .readonly = self.readonly,
+      .exported = self.exported,
+    };
+    return .Ok(obj);
+  }
+}
+
+/// One lowered and prepared SSA function paired with its optional host export symbol name.
+pub owned struct LoweredFunction {
+  /// Prepared SSA function ready for direct backend emission.
+  pub function: SsaFunction,
+  /// Host export symbol name, or empty for non-exported definitions.
+  pub exported: ByteBuf,
+};
+
+/// Target-neutral collection of lowered SSA functions, static data objects, and weak object
+/// declarations emitted together as one backend unit.
+pub owned struct Lowered {
+  _alloc: AllocRef,
+  /// Lowered SSA functions belonging to this unit.
+  pub functions: Vec<LoweredFunction>,
+  /// Static data objects emitted alongside `functions`.
+  pub objects: Vec<DataObject>,
+  /// Symbol names of weak data object declarations (resolved to null if undefined).
+  pub weakObjects: Vec<ByteBuf>,
+};
+
+impl Lowered {
+  /// Returns an empty lowered unit with no functions, objects, or weak declarations.
+  pub fn make(a: AllocRef) -> Lowered {
+    unit: Lowered = {
+      ._alloc = a,
+      .functions = Vec<LoweredFunction>.new(a),
+      .objects = Vec<DataObject>.new(a),
+      .weakObjects = Vec<ByteBuf>.new(a),
+    };
+    return unit;
+  }
+
+  /// Alias for [`Lowered.make`].
+  pub fn new(a: AllocRef) -> Lowered {
+    return Lowered.make(a);
+  }
+
+  /// Constructs a lowered unit from already-built collections.
+  pub fn fromParts(
+    a: AllocRef,
+    functions: Vec<LoweredFunction>,
+    objects: Vec<DataObject>,
+    weakObjects: Vec<ByteBuf>,
+  ) -> Lowered {
+    unit: Lowered = {
+      ._alloc = a,
+      .functions = functions,
+      .objects = objects,
+      .weakObjects = weakObjects,
+    };
+    return unit;
+  }
+
+  /// Returns the allocator backing this lowered unit.
+  pub fn allocator(self: &Self) -> AllocRef {
+    return self._alloc;
+  }
+}
+
+/// Writes the `size` least-significant bytes (up to 8) of `value` into `image` at `offset` in
+/// little-endian byte order.
+pub fn writeWord(image: &mut ByteBuf, offset: usize, size: usize, value: u64) {
+  slots := image.asMutBytes();
+  rest := value;
+  at: usize = 0;
+  while (at < size && at < 8) {
+    slots[offset + at] = (u8)rest;
+    rest = rest >> 8;
+    at = at + 1;
+  }
+}
+
+/// Builds a content-addressed private symbol name by appending the 128-bit hex digest of
+/// `content` to `stem`, so identical read-only data objects deduplicate by symbol across units.
+pub fn contentName(a: AllocRef, stem: &[u8], content: &[u8]) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.withCapacity(a, stem.len + 32);
+  try name.pushBytes(stem);
+  const digits := ContentHash.digits(ContentHash.of(content));
+  try name.pushBytes(digits.asStr());
+  return .Ok(name);
+}
+
+fn defineReadonlySwitchTable(
+  a: AllocRef,
+  objects: &mut Vec<DataObject>,
+  image: ByteBuf,
+  alignment: usize,
+) -> Result<ByteBuf, AllocError> {
+  name := try contentName(a, "silk.rodata.sw.", image.asBytes());
+  const existing := objects.asSlice();
+  i: usize = 0;
+  while (i < existing.len) {
+    if (equalBytes(existing[i].symbol.asBytes(), name.asBytes())) {
+      return .Ok(name);
+    }
+    i = i + 1;
+  }
+  aligned := alignment;
+  if (aligned == 0) {
+    aligned = 1;
+  }
+  symCopy := try ByteBuf.fromSlice(a, name.asBytes());
+  obj: DataObject = {
+    .symbol = symCopy,
+    .alignment = (u64)aligned,
+    .image = image,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  try objects.push(obj);
+  return .Ok(name);
+}
+
+fn fitsSignedRange(values: &[u64], pkBits: usize, posMax: u64, negCount: u64) -> bool {
+  if (pkBits < 8) {
+    return false;
+  }
+  const negMin := masked(U64_MAX - (negCount - 1ULL), pkBits);
+  i: usize = 0;
+  while (i < values.len) {
+    const v := values[i];
+    if (v > posMax && v < negMin) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn emitSwitchTableLoad(
+  function: &mut SsaFunction,
+  objects: &mut Vec<DataObject>,
+  idxWord: u64,
+  wordKind: Kind,
+  values: &[u64],
+  pk: Kind,
+) -> Result<u64, AllocError> {
+  const a := function.allocator();
+  elemBytes: usize = 8;
+  useSigned := false;
+  if (pk.equals(Kind.flag())) {
+    elemBytes = 1;
+  } else {
+    maxU: u64 = 0;
+    i: usize = 0;
+    while (i < values.len) {
+      if (values[i] > maxU) {
+        maxU = values[i];
+      }
+      i = i + 1;
+    }
+    if (maxU <= 255ULL) {
+      elemBytes = 1;
+    } else if (maxU <= 65535ULL) {
+      elemBytes = 2;
+    } else if (fitsSignedRange(values, pk.bits, 127ULL, 128ULL)) {
+      elemBytes = 1;
+      useSigned = true;
+    } else if (pk.bits >= 16 && fitsSignedRange(values, pk.bits, 32767ULL, 32768ULL)) {
+      elemBytes = 2;
+      useSigned = true;
+    } else if (pk.bits <= 32 || maxU <= 4294967295ULL) {
+      elemBytes = 4;
+    } else if (pk.bits == 64 && fitsSignedRange(values, 64, 2147483647ULL, 2147483648ULL)) {
+      elemBytes = 4;
+      useSigned = true;
+    } else {
+      elemBytes = 8;
+    }
+  }
+  image := try zeroedBytes(a, values.len * elemBytes);
+  k: usize = 0;
+  while (k < values.len) {
+    writeWord(&mut image, k * elemBytes, elemBytes, values[k]);
+    k = k + 1;
+  }
+  tableSym := try defineReadonlySwitchTable(a, objects, image, elemBytes);
+  const base := try function.definedSymbolAddress(tableSym.asBytes(), 0, false);
+  byteOff := idxWord;
+  if (elemBytes != 1) {
+    shift: u64 = 3ULL;
+    if (elemBytes == 2) {
+      shift = 1ULL;
+    } else if (elemBytes == 4) {
+      shift = 2ULL;
+    }
+    const shiftC := try function.constant(wordKind, shift);
+    byteOff = try function.binary(Binary.Shl, idxWord, shiftC);
+  }
+  const ptr := try function.indexed(base, byteOff);
+  const elemKind := Kind.integer(elemBytes * 8);
+  const raw := try function.load(elemKind, ptr, 0, elemBytes);
+  const prod := function.producerOf(raw);
+  if (prod != NO_INDEX) {
+    function.markNonTrappingLoad(prod);
+  }
+  if (pk.equals(Kind.flag())) {
+    const zero8 := try function.constant(elemKind, 0);
+    return function.compare(Predicate.Ne, raw, zero8);
+  }
+  if (pk.bits == elemBytes * 8) {
+    return .Ok(raw);
+  }
+  if (pk.bits < elemBytes * 8) {
+    return function.cast(Cast.Trunc, raw, pk);
+  }
+  if (useSigned) {
+    return function.cast(Cast.SExt, raw, pk);
+  }
+  return function.cast(Cast.ZExt, raw, pk);
+}
+
+fn isConstantReturnBlock(function: &SsaFunction, block: usize, switchBlock: usize) -> Option<u64> {
+  if (block == switchBlock) {
+    return .None;
+  }
+  const b := function.block(block);
+  if (b.exit != BlockExit.Return || b.value == none() || b.secondValue != none()) {
+    return .None;
+  }
+  if (b.instructions.len() != 0 || b.parameters.len() != 0) {
+    return .None;
+  }
+  if (!function.isBits(b.value)) {
+    return .None;
+  }
+  return .Some(b.value);
+}
+
+/// Lowers dense constant-mapping switches (both join-block phi switches and constant-return
+/// switches) into O(1) branchless `.rodata` lookup table loads deduplicated by content hash in
+/// `objects`. Returns true if any switch was rewritten.
+pub fn lowerConstantSwitches(function: &mut SsaFunction, objects: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const initialBlocks := function.blockCount();
+  const ptrBits := function.addressBits;
+  const wordKind := Kind.integer(ptrBits);
+  changed := false;
+  block: usize = 0;
+  while (block < initialBlocks) {
+    const exit := function.block(block).exit;
+    if (exit != BlockExit.Switch) {
+      block = block + 1;
+      continue;
+    }
+    const discr := function.block(block).value;
+    const caseCount := function.block(block).cases.len();
+    const edgeCount := function.block(block).edges.len();
+    if (discr == none() || caseCount < 4 || edgeCount != caseCount + 1) {
+      block = block + 1;
+      continue;
+    }
+    const discrKind := function.kindOf(discr);
+    if (!discrKind.isInteger() || discrKind.isVector() || discrKind.bits < 2 || discrKind.bits > 64) {
+      block = block + 1;
+      continue;
+    }
+    const maxVal := masked(U64_MAX, discrKind.bits);
+    lo := masked(function.block(block).cases.asSlice()[0], discrKind.bits);
+    hi := lo;
+    ci: usize = 1;
+    while (ci < caseCount) {
+      const c := masked(function.block(block).cases.asSlice()[ci], discrKind.bits);
+      if (c < lo) {
+        lo = c;
+      }
+      if (c > hi) {
+        hi = c;
+      }
+      ci = ci + 1;
+    }
+    const span := hi - lo;
+    if (span > 1024ULL) {
+      block = block + 1;
+      continue;
+    }
+    const tableLen := (usize)span + 1;
+    if (tableLen > caseCount * 8) {
+      block = block + 1;
+      continue;
+    }
+    // Check that all case values are distinct (O(tableLen)).
+    seen := try fillVec<bool>(a, tableLen, false);
+    duplicate := false;
+    ci = 0;
+    while (ci < caseCount) {
+      const off := (usize)(masked(function.block(block).cases.asSlice()[ci], discrKind.bits) - lo);
+      if (seen.asSlice()[off]) {
+        duplicate = true;
+        break;
+      }
+      seen.asMutSlice()[off] = true;
+      ci = ci + 1;
+    }
+    if (duplicate) {
+      block = block + 1;
+      continue;
+    }
+    const hasGaps := tableLen > caseCount;
+    const fullRange := lo == 0 && hi == maxVal;
+    const place := function.block(block).place;
+
+    // Pattern A: all case edges jump to the same `joinBlock` passing constant or invariant args.
+    const joinBlock := function.block(block).edges.asSlice()[1].block;
+    const nArgs := function.block(block).edges.asSlice()[1].arguments.len();
+    patternA := joinBlock != block && nArgs >= 1 && nArgs <= 64
+      && function.block(joinBlock).parameters.len() == nArgs;
+    if (patternA) {
+      const edges := function.block(block).edges.asSlice();
+      ci = 0;
+      while (ci < caseCount) {
+        if (edges[ci + 1].block != joinBlock || edges[ci + 1].arguments.len() != nArgs) {
+          patternA = false;
+          break;
+        }
+        ci = ci + 1;
+      }
+    }
+    paramVarying := Vec<bool>.new(a);
+    varyingCount: usize = 0;
+    sentinelGaps := false;
+    sentinelParam := NO_INDEX;
+    sentinelVal: u64 = 0;
+    validMask: u64 = 0;
+    if (patternA) {
+      const edges := function.block(block).edges.asSlice();
+      const defaultInJoin := edges[0].block == joinBlock && edges[0].arguments.len() == nArgs;
+      sentinelGaps = hasGaps && !defaultInJoin;
+      try vecAppendRepeated<bool>(&mut paramVarying, false, nArgs);
+      const joinParams := function.block(joinBlock).parameters.asSlice();
+      p: usize = 0;
+      while (p < nArgs && patternA) {
+        const firstArg := edges[1].arguments.asSlice()[p];
+        invariant := true;
+        ci = 1;
+        while (ci < caseCount) {
+          if (edges[ci + 1].arguments.asSlice()[p] != firstArg) {
+            invariant = false;
+            break;
+          }
+          ci = ci + 1;
+        }
+        if (invariant) {
+          if (hasGaps && !sentinelGaps && edges[0].arguments.asSlice()[p] != firstArg) {
+            patternA = false;
+          }
+        } else {
+          const pk := function.kindOf(joinParams[p]);
+          if ((!pk.isInteger() && !pk.equals(Kind.flag())) || pk.isVector() || pk.bits > 64) {
+            patternA = false;
+          } else {
+            if (hasGaps && !sentinelGaps && !function.isBits(edges[0].arguments.asSlice()[p])) {
+              patternA = false;
+            }
+            ci = 0;
+            while (ci < caseCount && patternA) {
+              if (!function.isBits(edges[ci + 1].arguments.asSlice()[p])) {
+                patternA = false;
+              }
+              ci = ci + 1;
+            }
+            if (patternA) {
+              paramVarying.asMutSlice()[p] = true;
+              varyingCount = varyingCount + 1;
+            }
+          }
+        }
+        p = p + 1;
+      }
+      if (varyingCount == 0 || varyingCount > 4) {
+        patternA = false;
+      }
+      // When the table has gaps whose default jumps to a different block than `joinBlock`,
+      // pick a free compact sentinel value for one varying integer parameter (keeping 1-byte
+      // packing when possible), or fall back to a 64-bit validity bitmask for `tableLen <= 64`.
+      if (patternA && sentinelGaps) {
+        p = 0;
+        while (p < nArgs && sentinelParam == NO_INDEX) {
+          if (paramVarying.asSlice()[p]) {
+            const pk := function.kindOf(joinParams[p]);
+            if (pk.isInteger() && !pk.isVector() && pk.bits >= 8 && pk.bits <= 64) {
+              const fullMax := masked(U64_MAX, pk.bits);
+              const secondCand := (pk.bits >= 16) ? 65535ULL : fullMax;
+              cands: [4]u64 = { 255ULL, secondCand, fullMax, 0ULL };
+              ck: usize = 0;
+              while (ck < 4 && sentinelParam == NO_INDEX) {
+                const cand := cands[ck];
+                if (cand <= fullMax) {
+                  used := false;
+                  ci = 0;
+                  while (ci < caseCount) {
+                    const av := edges[ci + 1].arguments.asSlice()[p];
+                    if (masked(function.constantOf(av).low, pk.bits) == cand) {
+                      used = true;
+                      break;
+                    }
+                    ci = ci + 1;
+                  }
+                  if (!used) {
+                    sentinelParam = p;
+                    sentinelVal = cand;
+                  }
+                }
+                ck = ck + 1;
+              }
+            }
+          }
+          p = p + 1;
+        }
+        if (sentinelParam == NO_INDEX) {
+          if (tableLen <= 64) {
+            si: usize = 0;
+            while (si < tableLen) {
+              if (seen.asSlice()[si]) {
+                validMask = validMask | (1ULL << (u32)si);
+              }
+              si = si + 1;
+            }
+          } else {
+            patternA = false;
+          }
+        }
+      }
+    }
+
+    if (patternA) {
+      // Snapshot case values, default edge, and per-param constant tables before mutating `function`.
+      caseOffsets := try Vec<usize>.withCapacity(a, caseCount);
+      ci = 0;
+      while (ci < caseCount) {
+        const off := (usize)(masked(function.block(block).cases.asSlice()[ci], discrKind.bits) - lo);
+        try caseOffsets.push(off);
+        ci = ci + 1;
+      }
+      const defBlock := function.block(block).edges.asSlice()[0].block;
+      defArgs := Vec<u64>.new(a);
+      try vecAppendSlice<u64>(&mut defArgs, function.block(block).edges.asSlice()[0].arguments.asSlice());
+      paramKinds := try Vec<Kind>.withCapacity(a, nArgs);
+      invArgs := try Vec<u64>.withCapacity(a, nArgs);
+      tables := Vec<Vec<u64>>.new(a);
+      sentinelTblIdx := NO_INDEX;
+      p: usize = 0;
+      while (p < nArgs) {
+        const pk := function.kindOf(function.block(joinBlock).parameters.asSlice()[p]);
+        try paramKinds.push(pk);
+        const firstArg := function.block(block).edges.asSlice()[1].arguments.asSlice()[p];
+        try invArgs.push(firstArg);
+        if (paramVarying.asSlice()[p]) {
+          defVal: u64 = 0;
+          if (hasGaps && !sentinelGaps) {
+            defVal = masked(function.constantOf(defArgs.asSlice()[p]).low, pk.bits);
+          } else if (sentinelGaps && p == sentinelParam) {
+            defVal = sentinelVal;
+          }
+          if (sentinelGaps && p == sentinelParam) {
+            sentinelTblIdx = tables.len();
+          }
+          vals := try fillVec<u64>(a, tableLen, defVal);
+          ci = 0;
+          while (ci < caseCount) {
+            const argVal := function.block(block).edges.asSlice()[ci + 1].arguments.asSlice()[p];
+            const bits := masked(function.constantOf(argVal).low, pk.bits);
+            vals.asMutSlice()[caseOffsets.asSlice()[ci]] = bits;
+            ci = ci + 1;
+          }
+          try tables.push(vals);
+        }
+        p = p + 1;
+      }
+
+      // Emit range check in `block` and table loads in fresh `loadBlock`.
+      pos := function.block(block).instructions.len();
+      idx := discr;
+      if (lo != 0) {
+        const loC := try function.constant(discrKind, lo);
+        subOps: [2]u64 = { discr, loC };
+        idx = try function.insertInstruction(
+          block,
+          pos,
+          Operation.Binary { .operation = Binary.Sub },
+          discrKind,
+          subOps[..],
+          place
+        );
+        pos = pos + 1;
+      }
+      const loadBlock := try function.newBlock();
+      if (fullRange) {
+        _ := try function.setJump(block, loadBlock, emptyU64());
+      } else {
+        const spanC := try function.constant(discrKind, span);
+        cmpOps: [2]u64 = { idx, spanC };
+        const inRange := try function.insertInstruction(
+          block,
+          pos,
+          Operation.Compare { .predicate = Predicate.Ule },
+          Kind.flag(),
+          cmpOps[..],
+          place
+        );
+        _ := try function.setBranch(block, inRange, loadBlock, emptyU64(), defBlock, defArgs.asSlice());
+      }
+      function.locate(place);
+      function.startBlock(loadBlock);
+      idxWord := idx;
+      if (discrKind.bits < ptrBits) {
+        idxWord = try function.cast(Cast.ZExt, idx, wordKind);
+      } else if (discrKind.bits > ptrBits) {
+        idxWord = try function.cast(Cast.Trunc, idx, wordKind);
+      }
+      if (sentinelGaps && sentinelParam != NO_INDEX) {
+        const sentKind := paramKinds.asSlice()[sentinelParam];
+        const loadedSent := try emitSwitchTableLoad(
+          function,
+          objects,
+          idxWord,
+          wordKind,
+          tables.asSlice()[sentinelTblIdx].asSlice(),
+          sentKind
+        );
+        const sentC := try function.constant(sentKind, sentinelVal);
+        const isValid := try function.compare(Predicate.Ne, loadedSent, sentC);
+        if (varyingCount == 1) {
+          loadArgs := try Vec<u64>.withCapacity(a, nArgs);
+          p = 0;
+          while (p < nArgs) {
+            if (p == sentinelParam) {
+              try loadArgs.push(loadedSent);
+            } else {
+              try loadArgs.push(invArgs.asSlice()[p]);
+            }
+            p = p + 1;
+          }
+          _ := try function.branchWith(isValid, joinBlock, loadArgs.asSlice(), defBlock, defArgs.asSlice());
+        } else {
+          const restBlock := try function.newBlock();
+          _ := try function.branchWith(isValid, restBlock, emptyU64(), defBlock, defArgs.asSlice());
+          function.startBlock(restBlock);
+          loadArgs := try Vec<u64>.withCapacity(a, nArgs);
+          tblIdx: usize = 0;
+          p = 0;
+          while (p < nArgs) {
+            if (paramVarying.asSlice()[p]) {
+              if (p == sentinelParam) {
+                try loadArgs.push(loadedSent);
+              } else {
+                const loaded := try emitSwitchTableLoad(
+                  function,
+                  objects,
+                  idxWord,
+                  wordKind,
+                  tables.asSlice()[tblIdx].asSlice(),
+                  paramKinds.asSlice()[p]
+                );
+                try loadArgs.push(loaded);
+              }
+              tblIdx = tblIdx + 1;
+            } else {
+              try loadArgs.push(invArgs.asSlice()[p]);
+            }
+            p = p + 1;
+          }
+          _ := try function.jumpWith(joinBlock, loadArgs.asSlice());
+        }
+      } else {
+        if (sentinelGaps) {
+          // `tableLen <= 64`: guard gap slots with a 64-bit validity bitmask before table loads.
+          const u64Kind := Kind.integer(64);
+          idx64 := idx;
+          if (discrKind.bits < 64) {
+            idx64 = try function.cast(Cast.ZExt, idx, u64Kind);
+          }
+          const maskC := try function.constant(u64Kind, validMask);
+          const shifted := try function.binary(Binary.LShr, maskC, idx64);
+          const one64 := try function.constant(u64Kind, 1ULL);
+          const bit := try function.binary(Binary.And, shifted, one64);
+          const zero64 := try function.constant(u64Kind, 0ULL);
+          const isValid := try function.compare(Predicate.Ne, bit, zero64);
+          const tableBlock := try function.newBlock();
+          _ := try function.branchWith(isValid, tableBlock, emptyU64(), defBlock, defArgs.asSlice());
+          function.startBlock(tableBlock);
+        }
+        loadArgs := try Vec<u64>.withCapacity(a, nArgs);
+        tblIdx: usize = 0;
+        p = 0;
+        while (p < nArgs) {
+          if (paramVarying.asSlice()[p]) {
+            const loaded := try emitSwitchTableLoad(
+              function,
+              objects,
+              idxWord,
+              wordKind,
+              tables.asSlice()[tblIdx].asSlice(),
+              paramKinds.asSlice()[p]
+            );
+            try loadArgs.push(loaded);
+            tblIdx = tblIdx + 1;
+          } else {
+            try loadArgs.push(invArgs.asSlice()[p]);
+          }
+          p = p + 1;
+        }
+        _ := try function.jumpWith(joinBlock, loadArgs.asSlice());
+      }
+      changed = true;
+      block = block + 1;
+      continue;
+    }
+
+    // Pattern B: all case edges jump with 0 args to 0-instruction constant `Return` blocks.
+    patternB := true;
+    retKind := Kind.unit();
+    firstRetSet := false;
+    ci = 0;
+    while (ci < caseCount) {
+      const edge := &function.block(block).edges.asSlice()[ci + 1];
+      if (edge.arguments.len() != 0) {
+        patternB = false;
+        break;
+      }
+      match isConstantReturnBlock(function, edge.block, block) {
+        .Some(rv) => {
+          const rk := function.kindOf(rv);
+          if ((!rk.isInteger() && !rk.equals(Kind.flag())) || rk.isVector() || rk.bits > 64) {
+            patternB = false;
+            break;
+          }
+          if (!firstRetSet) {
+            retKind = rk;
+            firstRetSet = true;
+          } else if (!rk.equals(retKind)) {
+            patternB = false;
+            break;
+          }
+        },
+        .None => {
+          patternB = false;
+          break;
+        },
+      };
+      ci = ci + 1;
+    }
+    defRetBits: u64 = 0;
+    if (patternB && hasGaps) {
+      const defEdge := &function.block(block).edges.asSlice()[0];
+      if (defEdge.arguments.len() != 0) {
+        patternB = false;
+      } else {
+        match isConstantReturnBlock(function, defEdge.block, block) {
+          .Some(drv) => {
+            if (!function.kindOf(drv).equals(retKind)) {
+              patternB = false;
+            } else {
+              defRetBits = masked(function.constantOf(drv).low, retKind.bits);
+            }
+          },
+          .None => { patternB = false; },
+        };
+      }
+    }
+    if (patternB) {
+      vals := try fillVec<u64>(a, tableLen, defRetBits);
+      ci = 0;
+      while (ci < caseCount) {
+        const off := (usize)(masked(function.block(block).cases.asSlice()[ci], discrKind.bits) - lo);
+        const tb := function.block(block).edges.asSlice()[ci + 1].block;
+        const rv := function.block(tb).value;
+        vals.asMutSlice()[off] = masked(function.constantOf(rv).low, retKind.bits);
+        ci = ci + 1;
+      }
+      const defBlock := function.block(block).edges.asSlice()[0].block;
+      defArgs := Vec<u64>.new(a);
+      try vecAppendSlice<u64>(&mut defArgs, function.block(block).edges.asSlice()[0].arguments.asSlice());
+      pos := function.block(block).instructions.len();
+      idx := discr;
+      if (lo != 0) {
+        const loC := try function.constant(discrKind, lo);
+        subOps: [2]u64 = { discr, loC };
+        idx = try function.insertInstruction(
+          block,
+          pos,
+          Operation.Binary { .operation = Binary.Sub },
+          discrKind,
+          subOps[..],
+          place
+        );
+        pos = pos + 1;
+      }
+      const loadBlock := try function.newBlock();
+      if (fullRange) {
+        _ := try function.setJump(block, loadBlock, emptyU64());
+      } else {
+        const spanC := try function.constant(discrKind, span);
+        cmpOps: [2]u64 = { idx, spanC };
+        const inRange := try function.insertInstruction(
+          block,
+          pos,
+          Operation.Compare { .predicate = Predicate.Ule },
+          Kind.flag(),
+          cmpOps[..],
+          place
+        );
+        _ := try function.setBranch(block, inRange, loadBlock, emptyU64(), defBlock, defArgs.asSlice());
+      }
+      function.locate(place);
+      function.startBlock(loadBlock);
+      idxWord := idx;
+      if (discrKind.bits < ptrBits) {
+        idxWord = try function.cast(Cast.ZExt, idx, wordKind);
+      } else if (discrKind.bits > ptrBits) {
+        idxWord = try function.cast(Cast.Trunc, idx, wordKind);
+      }
+      const loaded := try emitSwitchTableLoad(function, objects, idxWord, wordKind, vals.asSlice(), retKind);
+      _ := try function.ret(loaded);
+      changed = true;
+    }
+    block = block + 1;
+  }
+  return .Ok(changed);
+}
+
+fn writeLittleEndianU64(image: &mut ByteBuf, offset: usize, width: usize, value: u64) {
+  slice := image.asMutBytes();
+  i: usize = 0;
+  while (i < width && offset + i < slice.len) {
+    if (i < 8) {
+      slice[offset + i] = (u8)((value >> (u32)(i * 8)) & 255ULL);
+    } else {
+      slice[offset + i] = 0;
+    }
+    i = i + 1;
+  }
+}
+
+// 1 plus the position of `tag` in the sorted `tags`; past them all when it isn't there.
+fn tagRank(tags: &[u32], tag: u32) -> u64 {
+  low: usize = 0;
+  high := tags.len;
+  while (low < high) {
+    const middle := (low + high) / 2;
+    if (tags[middle] < tag) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  if (low < tags.len && tags[low] == tag) {
+    return (u64)low + 1ULL;
+  }
+  return (u64)tags.len + (u64)tag + 1ULL;
+}
+
+// The value a block's address becomes: the rank of its tag among the function's sorted `tags`,
+// or for a block without one, past them all.
+fn blockTagValue(tags: &[u32], tag: u32, block: usize) -> u64 {
+  if (tag == 0) {
+    return (u64)(tags.len + block) + 1ULL;
+  }
+  return tagRank(tags, tag);
+}
+
+fn sortTags(tags: &mut [u32]) {
+  i: usize = 1;
+  while (i < tags.len) {
+    const held := tags[i];
+    j := i;
+    while (j > 0 && tags[j - 1] > held) {
+      tags[j] = tags[j - 1];
+      j = j - 1;
+    }
+    tags[j] = held;
+    i = i + 1;
+  }
+}
+
+/// Lowers any `blockTag != 0` block-address relocations in `object` to integer tag values directly
+/// in `object.image` so direct backends (`AArch64Emit`, `X86Emit`, `WasmEmission`) can dispatch
+/// them via a desugared `BlockExit.Switch` without machine-level `blockaddress` relocations.
+/// `tags` are the owning function's, as [`desugarIndirectBranch`] filled them.
+pub fn desugarDataObjectBlockPointers(object: &mut DataObject, tags: &[u32]) -> bool {
+  const psLen := object.pointers.len();
+  anyBlockPtr := false;
+  i: usize = 0;
+  while (i < psLen) {
+    if (object.pointers.asSlice()[i].blockTag != 0) {
+      anyBlockPtr = true;
+      break;
+    }
+    i = i + 1;
+  }
+  if (!anyBlockPtr) {
+    return false;
+  }
+  kept: usize = 0;
+  i = 0;
+  while (i < psLen) {
+    const tag := object.pointers.asSlice()[i].blockTag;
+    if (tag != 0) {
+      const off := object.pointers.asSlice()[i].offset;
+      const sz := object.pointers.asSlice()[i].size;
+      writeLittleEndianU64(&mut object.image, off, sz, tagRank(tags, tag));
+    } else {
+      if (kept != i) {
+        psMut := object.pointers.asMutSlice();
+        unsafe {
+          pKept := psMut.ptr + kept;
+          pCur := psMut.ptr + i;
+          swap<DataPointer>(&mut *pKept, &mut *pCur);
+        }
+      }
+      kept = kept + 1;
+    }
+    i = i + 1;
+  }
+  while (object.pointers.len() > kept) {
+    _ := object.pointers.pop();
+  }
+  return true;
+}
+
+/// Desugars `Operation.BlockAddress` and `BlockExit.IndirectBranch` in `function` into integer
+/// block-tag constants and `BlockExit.Switch` terminators for direct backends (`AArch64Emit`,
+/// `X86Emit`, `WasmEmission`) while keeping LLVM (`SsaLlvm`) on native `blockaddress` +
+/// `indirectbr`. Must run before `SsaPromotion` so `BlockExit.Switch` targets carry no block
+/// parameters.
+///
+/// The function's address tags (C label names, sparse) become their rank among `tags`, which it
+/// fills sorted: 1 to n, so each switch is dense enough for a jump table. Pass `tags` to
+/// [`desugarDataObjectBlockPointers`] for the function's static objects.
+///
+/// With `copyDispatch`, each jump to the shared dispatch block gets its own switch, as an
+/// optimizing build wants for branch prediction. Without it, as at `-O0` and as clang does there,
+/// the one dispatch block stays: an interpreter loop keeps one jump table instead of one per
+/// handler, and one edge per label instead of one per handler and label.
+pub fn desugarIndirectBranch(
+  function: &mut SsaFunction,
+  tags: &mut Vec<u32>,
+  copyDispatch: bool,
+) -> Result<bool, AllocError> {
+  if (!function.hasIndirectBranch()) {
+    return .Ok(false);
+  }
+  const a := function.allocator();
+  const ptrBits := function.addressBits;
+  const addrKind := Kind.address(ptrBits);
+  const intKind := Kind.integer(ptrBits);
+  tags.clear();
+  tb: usize = 0;
+  while (tb < function.blockCount()) {
+    const tag := function.blockAddressTag(tb);
+    if (tag != 0) {
+      try tags.push(tag);
+    }
+    tb = tb + 1;
+  }
+  sortTags(tags.asMutSlice());
+  const ranks := tags.asSlice();
+
+  // 1. Replace every `Operation.BlockAddress { block }` with `constant(addrKind, block.addressTag)`.
+  const instCount := function.instructionCount();
+  subs := Vec<u64>.new(a);
+  anySub := false;
+  ii: usize = 0;
+  while (ii < instCount) {
+    const inst := function.instruction(ii);
+    if (!inst.removed) {
+      if let Operation.BlockAddress { block: targetBlk } = inst.operation {
+        if (!anySub) {
+          try vecAppendRepeated<u64>(&mut subs, none(), function.valueCount());
+          anySub = true;
+        }
+        const tagVal := blockTagValue(ranks, function.blockAddressTag(targetBlk), targetBlk);
+        const c := try function.constant(addrKind, tagVal);
+        const resIdx := (usize)inst.result;
+        while (subs.len() <= resIdx) {
+          try subs.push(none());
+        }
+        subs.asMutSlice()[resIdx] = c;
+        function.remove(ii);
+      }
+    }
+    ii = ii + 1;
+  }
+  if (anySub) {
+    function.substitute(&mut subs);
+    function.sweep();
+  }
+
+  // 2. Replace every `BlockExit.IndirectBranch` with `PtrToInt(target)` + `BlockExit.Switch` over `addressTag`.
+  const origBlocks := function.blockCount();
+  trapBlk := NO_INDEX;
+  bi: usize = 0;
+  while (bi < origBlocks) {
+    if (function.block(bi).exit == BlockExit.IndirectBranch) {
+      if (trapBlk == NO_INDEX) {
+        trapBlk = try function.newBlock();
+        function.startBlock(trapBlk);
+        _ := try function.trap();
+      }
+      const targetVal := function.block(bi).value;
+      const place := function.block(bi).place;
+      const pos := function.block(bi).instructions.len();
+      castOps: [1]u64 = { targetVal };
+      const tagInt := try function.insertInstruction(
+        bi,
+        pos,
+        Operation.Cast { .operation = Cast.PtrToInt },
+        intKind,
+        castOps[..],
+        place
+      );
+      cases := Vec<u64>.new(a);
+      newEdges := Vec<Edge>.new(a);
+      trapEdge: Edge = { .block = trapBlk, .arguments = Vec<u64>.new(a) };
+      try newEdges.push(trapEdge);
+      const origEdgeCount := function.block(bi).edges.len();
+      ei: usize = 0;
+      while (ei < origEdgeCount) {
+        const dst := function.block(bi).edges.asSlice()[ei].block;
+        const tagU64 := blockTagValue(ranks, function.blockAddressTag(dst), dst);
+        // Deduplicate case values so `SsaVerification` sees unique switch cases.
+        const existingCases := cases.asSlice();
+        dup := false;
+        ci: usize = 0;
+        while (ci < existingCases.len) {
+          if (existingCases[ci] == tagU64) {
+            dup = true;
+            break;
+          }
+          ci = ci + 1;
+        }
+        if (!dup) {
+          try cases.push(tagU64);
+          dstEdge: Edge = { .block = dst, .arguments = Vec<u64>.new(a) };
+          try newEdges.push(dstEdge);
+        }
+        ei = ei + 1;
+      }
+      function.setSwitch(bi, tagInt, cases, newEdges);
+    }
+    bi = bi + 1;
+  }
+
+  // 3. Copy a shared dispatch block back into each site, as LLVM's tail duplication does: a block
+  //    with no instructions but the cast, one parameter and the switch on it, reached by jumps
+  //    that pass the address. One switch per site keeps each site's branch history apart. The
+  //    dispatch block, left unreached, is removed.
+  copied := false;
+  const blockTotal := copyDispatch ? function.blockCount() : (usize)0;
+  bi = 0;
+  while (bi < blockTotal) {
+    doCopy := false;
+    address := none();
+    cases := Vec<u64>.new(a);
+    edges := Vec<Edge>.new(a);
+    {
+      const found := function.block(bi);
+      if (found.exit == BlockExit.Jump && found.edges.len() == 1) {
+        const shared := found.edges.asSlice()[0].block;
+        const passed := &found.edges.asSlice()[0].arguments;
+        const dispatch := function.block(shared);
+        if (shared != bi && shared < origBlocks && dispatch.exit == BlockExit.Switch
+          && passed.len() == 1 && dispatch.parameters.len() == 1 && dispatch.instructions.len() == 1) {
+          const castAt := dispatch.instructions.asSlice()[0];
+          const castOperands := function.operandsOf(castAt);
+          if (function.instruction(castAt).result == dispatch.value && castOperands.len == 1
+            && castOperands[0] == dispatch.parameters.asSlice()[0]) {
+            address = passed.asSlice()[0];
+            try vecAppendSlice<u64>(&mut cases, dispatch.cases.asSlice());
+            const shown := dispatch.edges.asSlice();
+            ei: usize = 0;
+            while (ei < shown.len) {
+              copyEdge: Edge = { .block = shown[ei].block, .arguments = Vec<u64>.new(a) };
+              try edges.push(copyEdge);
+              ei = ei + 1;
+            }
+            doCopy = true;
+          }
+        }
+      }
+    }
+    if (doCopy) {
+      const place := function.block(bi).place;
+      const pos := function.block(bi).instructions.len();
+      castOps: [1]u64 = { address };
+      const tagInt := try function.insertInstruction(
+        bi,
+        pos,
+        Operation.Cast { .operation = Cast.PtrToInt },
+        intKind,
+        castOps[..],
+        place
+      );
+      function.setSwitch(bi, tagInt, cases, edges);
+      copied = true;
+    }
+    bi = bi + 1;
+  }
+
+  // Clear addressTag after desugaring so CFG passes can freely optimize the switch.
+  bi = 0;
+  while (bi < origBlocks) {
+    if (function.blockAddressTag(bi) != 0) {
+      function.setBlockAddressTag(bi, 0);
+    }
+    bi = bi + 1;
+  }
+  // Drop the dispatch block a copy left unreached.
+  if (copied) {
+    _ := try function.compact();
+  }
+  return .Ok(true);
+}
+
+// The index `x` when `value` is `x * 8` (a multiply or a shift left by 3), else `none()`.
+fn scaledByEight(function: &SsaFunction, value: u64) -> u64 {
+  const producer := function.producerOf(value);
+  if (producer == NO_INDEX) {
+    return none();
+  }
+  const operands := function.operandsOf(producer);
+  if (operands.len != 2) {
+    return none();
+  }
+  match function.instruction(producer).operation {
+    Operation.Binary { operation } => {
+      if (operation == Binary.Mul) {
+        if (function.isBits(operands[1]) && function.constantOf(operands[1]).low == 8ULL) {
+          return operands[0];
+        }
+        if (function.isBits(operands[0]) && function.constantOf(operands[0]).low == 8ULL) {
+          return operands[1];
+        }
+      } else if (operation == Binary.Shl) {
+        if (function.isBits(operands[1]) && function.constantOf(operands[1]).low == 3ULL) {
+          return operands[0];
+        }
+      }
+    },
+    _ => {},
+  };
+  return none();
+}
+
+// The index `x` when `loaded` is the 8-byte entry `x` read from the object named `name`
+// (`load(index(@name, x * 8))`), else `none()`.
+fn tableIndexOf(function: &SsaFunction, loaded: u64, name: &[u8]) -> u64 {
+  const loadAt := function.producerOf(loaded);
+  if (loadAt == NO_INDEX) {
+    return none();
+  }
+  if let Operation.Load { offset, isVolatile, .. } = function.instruction(loadAt).operation {
+    if (offset != 0 || isVolatile || function.instruction(loadAt).kind.bits != 64) {
+      return none();
+    }
+    const indexAt := function.producerOf(function.operandsOf(loadAt)[0]);
+    if (indexAt == NO_INDEX) {
+      return none();
+    }
+    if let Operation.Index = function.instruction(indexAt).operation {
+      const base := function.operandsOf(indexAt)[0];
+      if (!function.isConstant(base)) {
+        return none();
+      }
+      const held := function.constantOf(base);
+      if (held.form != ConstantForm.Symbol || held.low != 0
+        || !equalBytes(function.symbolName(held.symbol), name)) {
+        return none();
+      }
+      const index := scaledByEight(function, function.operandsOf(indexAt)[1]);
+      if (index == none()) {
+        return none();
+      }
+      const kind := function.kindOf(index);
+      if (kind.bits != 64 || !kind.isInteger() || kind.isVector()) {
+        return none();
+      }
+      return index;
+    }
+  }
+  return none();
+}
+
+// How many operands, exit values and edge arguments of `function` are `value`.
+fn usesOf(function: &SsaFunction, value: u64) -> usize {
+  count: usize = 0;
+  b: usize = 0;
+  while (b < function.blockCount()) {
+    const blk := function.block(b);
+    const insts := blk.instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      if (!function.instruction(insts[i]).removed) {
+        const operands := function.operandsOf(insts[i]);
+        o: usize = 0;
+        while (o < operands.len) {
+          if (operands[o] == value) {
+            count = count + 1;
+          }
+          o = o + 1;
+        }
+      }
+      i = i + 1;
+    }
+    if (blk.value == value) {
+      count = count + 1;
+    }
+    if (blk.secondValue == value) {
+      count = count + 1;
+    }
+    if (blk.thirdValue == value) {
+      count = count + 1;
+    }
+    if (blk.fourthValue == value) {
+      count = count + 1;
+    }
+    const edges := blk.edges.asSlice();
+    e: usize = 0;
+    while (e < edges.len) {
+      const arguments := edges[e].arguments.asSlice();
+      ai: usize = 0;
+      while (ai < arguments.len) {
+        if (arguments[ai] == value) {
+          count = count + 1;
+        }
+        ai = ai + 1;
+      }
+      e = e + 1;
+    }
+    b = b + 1;
+  }
+  return count;
+}
+
+fn noteUse(counts: &mut Vec<u32>, value: u64) {
+  if (value == none()) {
+    return;
+  }
+  const at := (usize)value;
+  if (at < counts.len()) {
+    const seen := counts.asSlice()[at];
+    counts.asMutSlice()[at] = seen + 1;
+  }
+}
+
+fn unused(counts: &Vec<u32>, value: u64) -> bool {
+  const at := (usize)value;
+  return at < counts.len() && counts.asSlice()[at] == 0;
+}
+
+// The use count of every value of `function`: one pass, where `usesOf` is one pass per value.
+fn useCounts(a: AllocRef, function: &SsaFunction) -> Result<Vec<u32>, AllocError> {
+  counts := try fillVec<u32>(a, function.valueCount(), 0);
+  b: usize = 0;
+  while (b < function.blockCount()) {
+    const blk := function.block(b);
+    const insts := blk.instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      if (!function.instruction(insts[i]).removed) {
+        const operands := function.operandsOf(insts[i]);
+        o: usize = 0;
+        while (o < operands.len) {
+          noteUse(&mut counts, operands[o]);
+          o = o + 1;
+        }
+      }
+      i = i + 1;
+    }
+    noteUse(&mut counts, blk.value);
+    noteUse(&mut counts, blk.secondValue);
+    noteUse(&mut counts, blk.thirdValue);
+    noteUse(&mut counts, blk.fourthValue);
+    const edges := blk.edges.asSlice();
+    e: usize = 0;
+    while (e < edges.len) {
+      const arguments := edges[e].arguments.asSlice();
+      ai: usize = 0;
+      while (ai < arguments.len) {
+        noteUse(&mut counts, arguments[ai]);
+        ai = ai + 1;
+      }
+      e = e + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(counts);
+}
+
+// Removes the instruction that makes `value` when nothing uses `value`, and then the makers of
+// its operands that this leaves unused. `counts` is `useCounts` of the function.
+fn removeIfUnused(
+  function: &mut SsaFunction,
+  counts: &mut Vec<u32>,
+  value: u64,
+) -> Result<bool, AllocError> {
+  work := Vec<u64>.new(function.allocator());
+  try work.push(value);
+  while let .Some(next) = work.pop() {
+    if (next == none() || function.isConstant(next) || !unused(counts, next)) {
+      continue;
+    }
+    const at := function.producerOf(next);
+    if (at == NO_INDEX || function.instruction(at).removed) {
+      continue;
+    }
+    const made := function.instruction(at).operation;
+    const follows := match made {
+      Operation.Cast { .. } => true,
+      Operation.Load { isVolatile, .. } => !isVolatile,
+      _ => false,
+    };
+    if (!follows) {
+      continue;
+    }
+    {
+      const operands := function.operandsOf(at);
+      o: usize = 0;
+      while (o < operands.len) {
+        const operand := operands[o];
+        const slot := (usize)operand;
+        if (operand != none() && slot < counts.len() && counts.asSlice()[slot] > 0) {
+          const seen := counts.asSlice()[slot];
+          counts.asMutSlice()[slot] = seen - 1;
+          if (seen == 1) {
+            try work.push(operand);
+          }
+        }
+        o = o + 1;
+      }
+    }
+    function.remove(at);
+  }
+  return .Ok(true);
+}
+
+/// After [`desugarIndirectBranch`] and [`desugarDataObjectBlockPointers`]: a switch on a tag read
+/// from `table[x]`, where `table` is a read-only array of this function's block tags (the
+/// `goto *table[x]` of a threaded interpreter), becomes a switch on `x` itself. The cases are
+/// then 0 to n-1, one jump table reaches the blocks, and the read of the tag is dead. Entries
+/// that hold no case of the switch keep going to its default.
+///
+/// The tag may reach the switch directly, or as a block parameter that every incoming edge
+/// fills from the table; those edges then pass `x` instead.
+pub fn switchOnTableIndex(function: &mut SsaFunction, table: &DataObject) -> Result<bool, AllocError> {
+  if (!table.readonly || table.local || table.pointers.len() != 0) {
+    return .Ok(false);
+  }
+  const image := table.image.asBytes();
+  if (image.len == 0 || image.len % 8 != 0 || image.len > 8 * 1024) {
+    return .Ok(false);
+  }
+  const a := function.allocator();
+  const name := table.symbol.asBytes();
+  changed := false;
+  // Values the rewrite stopped reading: tags, and the loads that passed them along edges.
+  stale := Vec<u64>.new(a);
+  const blockTotal := function.blockCount();
+  bi: usize = 0;
+  while (bi < blockTotal) {
+    if (function.block(bi).exit != BlockExit.Switch) {
+      bi = bi + 1;
+      continue;
+    }
+    const tagInt := function.block(bi).value;
+    index := none();
+    parameter := NO_INDEX;
+    // Incoming edges that pass the tag as a block parameter: block, edge, index value.
+    fromBlocks := Vec<usize>.new(a);
+    fromEdges := Vec<usize>.new(a);
+    fromIndexes := Vec<u64>.new(a);
+    const castAt := function.producerOf(tagInt);
+    source := none();
+    if (castAt != NO_INDEX) {
+      if let Operation.Cast { operation } = function.instruction(castAt).operation {
+        if (operation == Cast.PtrToInt) {
+          source = function.operandsOf(castAt)[0];
+          index = tableIndexOf(function, source, name);
+        }
+      }
+    }
+    if (index == none() && source != none() && !function.isConstant(source)) {
+      const found := function.value(source);
+      if (found.definition == Definition.Parameter && found.owner == bi && usesOf(function, source) == 1) {
+        every := true;
+        pb: usize = 0;
+        while (pb < blockTotal && every) {
+          const edges := function.block(pb).edges.asSlice();
+          e: usize = 0;
+          while (e < edges.len) {
+            if (edges[e].block == bi) {
+              passed := none();
+              if (found.index < edges[e].arguments.len()) {
+                passed = tableIndexOf(function, edges[e].arguments.asSlice()[found.index], name);
+              }
+              if (passed == none()) {
+                every = false;
+                break;
+              }
+              try fromBlocks.push(pb);
+              try fromEdges.push(e);
+              try fromIndexes.push(passed);
+            }
+            e = e + 1;
+          }
+          pb = pb + 1;
+        }
+        if (every && fromBlocks.len() != 0) {
+          parameter = found.index;
+        }
+      }
+    }
+    if (index == none() && parameter == NO_INDEX) {
+      bi = bi + 1;
+      continue;
+    }
+    cases := Vec<u64>.new(a);
+    edges := Vec<Edge>.new(a);
+    {
+      const oldCases := function.block(bi).cases.asSlice();
+      const oldEdges := function.block(bi).edges.asSlice();
+      defEdge: Edge = { .block = oldEdges[0].block, .arguments = Vec<u64>.new(a) };
+      try edges.push(defEdge);
+      entry: usize = 0;
+      while (entry * 8 < image.len) {
+        const tag := readU64Le(image, entry * 8);
+        ci: usize = 0;
+        while (ci < oldCases.len) {
+          if (oldCases[ci] == tag) {
+            try cases.push((u64)entry);
+            caseEdge: Edge = { .block = oldEdges[ci + 1].block, .arguments = Vec<u64>.new(a) };
+            try edges.push(caseEdge);
+            break;
+          }
+          ci = ci + 1;
+        }
+        entry = entry + 1;
+      }
+    }
+    if (cases.len() != 0) {
+      if (parameter == NO_INDEX) {
+        function.setSwitch(bi, index, cases, edges);
+        // The tag is no longer read: its cast and its load are dropped at the end, where they
+        // would otherwise stay as a load that may trap.
+        try stale.push(tagInt);
+      } else {
+        // The parameter keeps its address kind: each edge passes its index as one, and the
+        // cast in front of the switch turns it back.
+        const addressKind := function.kindOf(source);
+        at: usize = 0;
+        while (at < fromBlocks.len()) {
+          const pb := fromBlocks.asSlice()[at];
+          const place := function.block(pb).place;
+          const pos := function.block(pb).instructions.len();
+          castOps: [1]u64 = { fromIndexes.asSlice()[at] };
+          const passed := try function.insertInstruction(
+            pb,
+            pos,
+            Operation.Cast { .operation = Cast.IntToPtr },
+            addressKind,
+            castOps[..],
+            place
+          );
+          const edgeAt := fromEdges.asSlice()[at];
+          const loaded := function.block(pb).edges.asSlice()[edgeAt].arguments.asSlice()[parameter];
+          function.setArgument(pb, edgeAt, parameter, passed);
+          try stale.push(loaded);
+          at = at + 1;
+        }
+        function.setSwitch(bi, tagInt, cases, edges);
+      }
+      changed = true;
+    }
+    bi = bi + 1;
+  }
+  if (stale.len() != 0) {
+    counts := try useCounts(a, function);
+    si: usize = 0;
+    while (si < stale.len()) {
+      _ := try removeIfUnused(function, &mut counts, stale.asSlice()[si]);
+      si = si + 1;
+    }
+    function.sweep();
+  }
+  return .Ok(changed);
+}
+
+/// Folds non-volatile scalar loads from constant byte offsets within immutable, relocation-free
+/// static data objects (`readonly && !local && pointers.len() == 0`) directly into SSA constants.
+///
+/// # Details
+///
+/// Follows chains of `Offset`, constant-index `Index`, and `Bitcast` back to a `ConstantForm.Symbol`
+/// matching an object in `objects`, checks bounds without overflow, reads the little-endian bytes,
+/// replaces all uses with `exactConstant`, and removes the load.
+pub fn foldReadonlyLoads(function: &mut SsaFunction, objects: &[DataObject]) -> Result<bool, AllocError> {
+  if (objects.len == 0) {
+    return .Ok(false);
+  }
+  anyEligible := false;
+  oi: usize = 0;
+  while (oi < objects.len) {
+    const obj := &objects[oi];
+    if (obj.readonly && !obj.local && obj.pointers.len() == 0 && obj.image.len() > 0) {
+      anyEligible = true;
+      break;
+    }
+    oi = oi + 1;
+  }
+  if (!anyEligible) {
+    return .Ok(false);
+  }
+  const addrBits := function.addressBits;
+  const count := function.instructionCount();
+  changed := false;
+  id: usize = 0;
+  while (id < count) {
+    const inst := function.instruction(id);
+    if (!inst.removed) {
+      if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+        if (!isVolatile) {
+          const kind := inst.kind;
+          const okKind := !kind.isVector() && ((kind.isInteger()
+            && (kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64))
+            || (kind.isFloat() && (kind.bits == 32 || kind.bits == 64)));
+          if (okKind) {
+            const loadResult := inst.result;
+            const loadBytes := kind.storeSize();
+            addr := function.operandsOf(id)[0];
+            totalOff := offset;
+            hops: usize = 0;
+            while (hops < 8 && !function.isConstant(addr)) {
+              const prod := function.producerOf(addr);
+              if (prod == NO_INDEX) {
+                break;
+              }
+              const pInst := function.instruction(prod);
+              if (pInst.removed) {
+                break;
+              }
+              const pOps := function.operandsOf(prod);
+              advanced := false;
+              match pInst.operation {
+                Operation.Offset { offset: off2 } => {
+                  totalOff = totalOff + off2;
+                  addr = pOps[0];
+                  advanced = true;
+                },
+                Operation.Index => {
+                  if (pOps.len == 2 && function.isBits(pOps[1])) {
+                    totalOff = totalOff + masked(function.constantOf(pOps[1]).low, addrBits);
+                    addr = pOps[0];
+                    advanced = true;
+                  }
+                },
+                Operation.Cast { operation } => {
+                  if (operation == Cast.Bitcast && pOps.len == 1) {
+                    addr = pOps[0];
+                    advanced = true;
+                  }
+                },
+                _ => {},
+              };
+              if (!advanced) {
+                break;
+              }
+              hops = hops + 1;
+            }
+            if (function.isConstant(addr)) {
+              const held := function.constantOf(addr);
+              if (held.form == ConstantForm.Symbol) {
+                const finalOff := masked(totalOff + held.low, addrBits);
+                foundRaw: u64 = 0;
+                matched := false;
+                {
+                  const sym := function.symbolName(held.symbol);
+                  ki: usize = 0;
+                  while (ki < objects.len) {
+                    const obj := &objects[ki];
+                    if (obj.readonly && !obj.local && obj.pointers.len() == 0
+                      && equalBytes(obj.symbol.asBytes(), sym)) {
+                      const img := obj.image.asBytes();
+                      const imgLen := (u64)img.len;
+                      if (finalOff <= imgLen && (u64)loadBytes <= imgLen - finalOff) {
+                        const baseIdx := (usize)finalOff;
+                        if (loadBytes == 1) {
+                          foundRaw = (u64)img[baseIdx];
+                        } else if (loadBytes == 2) {
+                          foundRaw = (u64)readU16Le(img, baseIdx);
+                        } else if (loadBytes == 4) {
+                          foundRaw = (u64)readU32Le(img, baseIdx);
+                        } else if (loadBytes == 8) {
+                          foundRaw = readU64Le(img, baseIdx);
+                        } else {
+                          raw: u64 = 0;
+                          bi: usize = 0;
+                          while (bi < loadBytes) {
+                            raw = raw | ((u64)img[baseIdx + bi] << (u32)(bi * 8));
+                            bi = bi + 1;
+                          }
+                          foundRaw = raw;
+                        }
+                        matched = true;
+                      }
+                      break;
+                    }
+                    ki = ki + 1;
+                  }
+                }
+                if (matched) {
+                  const cVal := try function.exactConstant(kind, foundRaw, 0);
+                  _ := try function.replaceAllUses(loadResult, cVal);
+                  function.remove(id);
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    id = id + 1;
+  }
+  if (changed) {
+    function.sweep();
+  }
+  return .Ok(changed);
+}
+
+fn maxUnsignedValue(function: &SsaFunction, val: u64, depth: usize) -> u64 {
+  if (val == none()) {
+    return U64_MAX;
+  }
+  const kind := function.kindOf(val);
+  if (!kind.isInteger() || kind.isVector() || kind.bits > 64) {
+    return U64_MAX;
+  }
+  const typeMax := masked(U64_MAX, kind.bits);
+  if (function.isBits(val)) {
+    return masked(function.constantOf(val).low, kind.bits);
+  }
+  if (depth == 0) {
+    return typeMax;
+  }
+  const prod := function.producerOf(val);
+  if (prod == NO_INDEX) {
+    return typeMax;
+  }
+  const inst := function.instruction(prod);
+  if (inst.removed || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits > 64) {
+    return typeMax;
+  }
+  const instMax := masked(U64_MAX, inst.kind.bits);
+  const ops := function.operandsOf(prod);
+  const nextDepth := depth - 1;
+  tighter := instMax;
+  match inst.operation {
+    Operation.Cast { operation } => {
+      if (ops.len >= 1) {
+        if (operation == Cast.ZExt) {
+          const inner := maxUnsignedValue(function, ops[0], nextDepth);
+          tighter = (inner < instMax) ? inner : instMax;
+        } else if (operation == Cast.SExt) {
+          const srcKind := function.kindOf(ops[0]);
+          if (srcKind.isInteger() && !srcKind.isVector() && srcKind.bits > 0 && srcKind.bits < 64) {
+            const inner := maxUnsignedValue(function, ops[0], nextDepth);
+            const signBit := 1ULL << (u32)(srcKind.bits - 1);
+            if (inner < signBit) {
+              tighter = inner;
+            }
+          }
+        }
+      }
+    },
+    Operation.Binary { operation } => {
+      if (ops.len >= 2) {
+        if (operation == Binary.And) {
+          const a := maxUnsignedValue(function, ops[0], nextDepth);
+          const b := maxUnsignedValue(function, ops[1], nextDepth);
+          const m := (a < b) ? a : b;
+          tighter = (m < instMax) ? m : instMax;
+        } else if (operation == Binary.Shl && function.isBits(ops[1])) {
+          const k := masked(function.constantOf(ops[1]).low, inst.kind.bits);
+          if (k < 64ULL) {
+            const a := maxUnsignedValue(function, ops[0], nextDepth);
+            if (a <= (instMax >> (u32)k)) {
+              tighter = a << (u32)k;
+            }
+          }
+        } else if (operation == Binary.LShr && function.isBits(ops[1])) {
+          const k := masked(function.constantOf(ops[1]).low, inst.kind.bits);
+          if (k < 64ULL) {
+            tighter = maxUnsignedValue(function, ops[0], nextDepth) >> (u32)k;
+          }
+        }
+      }
+    },
+    _ => {},
+  };
+  return (tighter < typeMax) ? tighter : typeMax;
+}
+
+// Returns true iff `loadId` is a non-volatile `Load` whose entire byte range is proved to lie
+// within a `readonly && !local` relocation-free `DataObject` in `objects` (100% non-trapping and
+// non-aliasing with every mutable store).
+fn isInBoundsReadonlyLoad(function: &SsaFunction, loadId: usize, objects: &[DataObject]) -> bool {
+  const inst := function.instruction(loadId);
+  if (inst.removed || inst.result == none() || inst.resultCount() != 1) {
+    return false;
+  }
+  isLoad := false;
+  loadOff: u64 = 0;
+  match inst.operation {
+    Operation.Load { offset, isVolatile, .. } => {
+      if (!isVolatile) {
+        isLoad = true;
+        loadOff = offset;
+      }
+    },
+    _ => {},
+  };
+  if (!isLoad) {
+    return false;
+  }
+  const loadBytes := (u64)inst.kind.storeSize();
+  if (loadBytes == 0) {
+    return false;
+  }
+  const addrBits := function.addressBits;
+  addr := function.operandsOf(loadId)[0];
+  totalOff := masked(loadOff, addrBits);
+  varMax: u64 = 0;
+  hops: usize = 0;
+  while (hops < 8 && !function.isConstant(addr)) {
+    const prod := function.producerOf(addr);
+    if (prod == NO_INDEX) {
+      return false;
+    }
+    const pInst := function.instruction(prod);
+    if (pInst.removed) {
+      return false;
+    }
+    const pOps := function.operandsOf(prod);
+    advanced := false;
+    match pInst.operation {
+      Operation.Offset { offset: off2 } => {
+        const m2 := masked(off2, addrBits);
+        if (m2 > U64_MAX - totalOff) {
+          return false;
+        }
+        totalOff = totalOff + m2;
+        addr = pOps[0];
+        advanced = true;
+      },
+      Operation.Index => {
+        if (pOps.len == 2) {
+          const idxM := maxUnsignedValue(function, pOps[1], 4);
+          if (idxM == U64_MAX || idxM > U64_MAX - varMax) {
+            return false;
+          }
+          varMax = varMax + idxM;
+          addr = pOps[0];
+          advanced = true;
+        }
+      },
+      Operation.Cast { operation } => {
+        if (operation == Cast.Bitcast && pOps.len == 1) {
+          addr = pOps[0];
+          advanced = true;
+        }
+      },
+      _ => {},
+    };
+    if (!advanced) {
+      return false;
+    }
+    hops = hops + 1;
+  }
+  if (!function.isConstant(addr)) {
+    return false;
+  }
+  const held := function.constantOf(addr);
+  if (held.form != ConstantForm.Symbol) {
+    return false;
+  }
+  const symOff := masked(held.low, addrBits);
+  if (symOff > U64_MAX - totalOff) {
+    return false;
+  }
+  const baseOff := totalOff + symOff;
+  if (varMax > U64_MAX - baseOff) {
+    return false;
+  }
+  const maxEndOff := baseOff + varMax;
+  const sym := function.symbolName(held.symbol);
+  ki: usize = 0;
+  while (ki < objects.len) {
+    const obj := &objects[ki];
+    if (obj.readonly && !obj.local && obj.pointers.len() == 0
+      && equalBytes(obj.symbol.asBytes(), sym)) {
+      const imgLen := (u64)obj.image.len();
+      return maxEndOff <= imgLen && loadBytes <= imgLen - maxEndOff;
+    }
+    ki = ki + 1;
+  }
+  return false;
+}
+
+fn isSafeMidOpForReadonlySink(function: &SsaFunction, id: usize) -> bool {
+  const inst := function.instruction(id);
+  if (inst.removed) {
+    return true;
+  }
+  return match inst.operation {
+    Operation.Load { isVolatile, .. } => !isVolatile,
+    Operation.Store { isVolatile, .. } => !isVolatile,
+    Operation.SlotStart { .. } => true,
+    Operation.SlotEnd { .. } => true,
+    _ => inst.operation.isPure() && !function.mayTrap(id),
+  };
+}
+
+fn instUsesValue(function: &SsaFunction, id: usize, val: u64) -> bool {
+  const inst := function.instruction(id);
+  if (inst.removed) {
+    return false;
+  }
+  const ops := function.operandsOf(id);
+  i: usize = 0;
+  while (i < ops.len) {
+    if (ops[i] == val) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn findInstPos(insts: &[usize], id: usize) -> usize {
+  i: usize = 0;
+  while (i < insts.len) {
+    if (insts[i] == id) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return NO_INDEX;
+}
+
+fn findFirstUsePos(function: &SsaFunction, insts: &[usize], afterPos: usize, val: u64) -> usize {
+  q := afterPos + 1;
+  while (q < insts.len) {
+    if (instUsesValue(function, insts[q], val)) {
+      return q;
+    }
+    q = q + 1;
+  }
+  return NO_INDEX;
+}
+
+fn isSinkablePureFeeder(function: &SsaFunction, id: usize, block: usize, counts: &[u32]) -> bool {
+  const inst := function.instruction(id);
+  if (inst.removed || inst.block != block || inst.result == none() || inst.resultCount() != 1) {
+    return false;
+  }
+  const rIdx := (usize)inst.result;
+  if (rIdx >= counts.len || counts[rIdx] != 1) {
+    return false;
+  }
+  return match inst.operation {
+    Operation.Index => true,
+    Operation.Offset { .. } => true,
+    Operation.Cast { operation } => operation == Cast.ZExt || operation == Cast.SExt
+      || operation == Cast.Trunc || operation == Cast.Bitcast,
+      Operation.Binary { operation } => (operation == Binary.And || operation == Binary.Shl
+      || operation == Binary.LShr) && function.operandsOf(id).len == 2
+      && function.isBits(function.operandsOf(id)[1]),
+      _ => false,
+  };
+}
+
+// Populates `valSlot`, `valSlotDisp`, and `slotEscaped` for all constant-offset stack-slot
+// addresses (`SlotAddress` + `Offset` chains). Any slot whose address is used outside constant-offset
+// `Offset`, non-volatile `Load`, or non-volatile `Store` address operand is marked escaped.
+fn analyzeNonEscapingSlots(
+  function: &SsaFunction,
+  valSlot: &mut Vec<usize>,
+  valSlotDisp: &mut Vec<u64>,
+  slotEscaped: &mut Vec<bool>,
+) -> Result<bool, AllocError> {
+  const sc := function.slotCount();
+  const vc := function.valueCount();
+  try vecAppendRepeated<usize>(valSlot, NO_INDEX, vc);
+  try vecAppendRepeated<u64>(valSlotDisp, 0, vc);
+  try vecAppendRepeated<bool>(slotEscaped, false, sc);
+  if (sc == 0) {
+    return .Ok(true);
+  }
+  const addrBits := function.addressBits;
+  const ic := function.instructionCount();
+  id: usize = 0;
+  while (id < ic) {
+    const inst := function.instruction(id);
+    if (!inst.removed && inst.result != none()) {
+      if let Operation.SlotAddress { slot } = inst.operation {
+        if (slot < sc) {
+          const rIdx := (usize)inst.result;
+          if (rIdx < vc) {
+            valSlot.asMutSlice()[rIdx] = slot;
+            valSlotDisp.asMutSlice()[rIdx] = 0;
+          }
+        }
+      }
+    }
+    id = id + 1;
+  }
+  pass: usize = 0;
+  converged := false;
+  while (pass < 16) {
+    anyNew := false;
+    id = 0;
+    while (id < ic) {
+      const inst := function.instruction(id);
+      if (!inst.removed && inst.result != none()) {
+        if let Operation.Offset { offset } = inst.operation {
+          const rIdx := (usize)inst.result;
+          if (rIdx < vc && valSlot.asSlice()[rIdx] == NO_INDEX) {
+            const ops := function.operandsOf(id);
+            if (ops.len >= 1 && ops[0] != none()) {
+              const bIdx := (usize)ops[0];
+              if (bIdx < vc) {
+                const sl := valSlot.asSlice()[bIdx];
+                if (sl != NO_INDEX) {
+                  const disp := masked(valSlotDisp.asSlice()[bIdx] + masked(offset, addrBits), addrBits);
+                  valSlot.asMutSlice()[rIdx] = sl;
+                  valSlotDisp.asMutSlice()[rIdx] = disp;
+                  anyNew = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      id = id + 1;
+    }
+    if (!anyNew) {
+      converged = true;
+      break;
+    }
+    pass = pass + 1;
+  }
+  if (!converged) {
+    si: usize = 0;
+    while (si < sc) {
+      slotEscaped.asMutSlice()[si] = true;
+      si = si + 1;
+    }
+    return .Ok(true);
+  }
+  const valSlotSlice := valSlot.asSlice();
+  const bc := function.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const blk := function.block(b);
+    if (blk.value != none() && (usize)blk.value < vc && valSlotSlice[(usize)blk.value] != NO_INDEX) {
+      slotEscaped.asMutSlice()[valSlotSlice[(usize)blk.value]] = true;
+    }
+    if (blk.secondValue != none() && (usize)blk.secondValue < vc && valSlotSlice[(usize)blk.secondValue] != NO_INDEX) {
+      slotEscaped.asMutSlice()[valSlotSlice[(usize)blk.secondValue]] = true;
+    }
+    if (blk.thirdValue != none() && (usize)blk.thirdValue < vc && valSlotSlice[(usize)blk.thirdValue] != NO_INDEX) {
+      slotEscaped.asMutSlice()[valSlotSlice[(usize)blk.thirdValue]] = true;
+    }
+    if (blk.fourthValue != none() && (usize)blk.fourthValue < vc && valSlotSlice[(usize)blk.fourthValue] != NO_INDEX) {
+      slotEscaped.asMutSlice()[valSlotSlice[(usize)blk.fourthValue]] = true;
+    }
+    const edges := blk.edges.asSlice();
+    ei: usize = 0;
+    while (ei < edges.len) {
+      const args := edges[ei].arguments.asSlice();
+      ai: usize = 0;
+      while (ai < args.len) {
+        const av := args[ai];
+        if (av != none() && (usize)av < vc && valSlotSlice[(usize)av] != NO_INDEX) {
+          slotEscaped.asMutSlice()[valSlotSlice[(usize)av]] = true;
+        }
+        ai = ai + 1;
+      }
+      ei = ei + 1;
+    }
+    const insts := blk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      const iid := insts[ii];
+      const inst := function.instruction(iid);
+      if (!inst.removed) {
+        const ops := function.operandsOf(iid);
+        oi: usize = 0;
+        while (oi < ops.len) {
+          const ov := ops[oi];
+          if (ov != none() && (usize)ov < vc) {
+            const sl := valSlotSlice[(usize)ov];
+            if (sl != NO_INDEX) {
+              const allowed := match inst.operation {
+                Operation.Offset { .. } => oi == 0,
+                Operation.Load { isVolatile, .. } => !isVolatile && oi == 0,
+                Operation.Store { isVolatile, .. } => !isVolatile && oi == 1,
+                _ => false,
+              };
+              if (!allowed) {
+                slotEscaped.asMutSlice()[sl] = true;
+              }
+            }
+          }
+          oi = oi + 1;
+        }
+      }
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(true);
+}
+
+/// Sinks provably in-bounds `readonly`-symbol `Load`s (e.g. AES `SBOX[s[i]]`) and any single-use
+/// pure address/cast feeders right before their earliest same-block consumer, and in any block
+/// where readonly loads sank, also sinks feeding non-escaping stack-slot `Load`s up to their
+/// earliest consumer or earliest overlapping store to that slot. Reduces register pressure across
+/// unrolled lookup-table rounds without changing observable traps or memory semantics.
+pub fn sinkReadonlyLoads(function: &mut SsaFunction, objects: &[DataObject]) -> Result<bool, AllocError> {
+  if (objects.len == 0) {
+    return .Ok(false);
+  }
+  anyEligible := false;
+  oi: usize = 0;
+  while (oi < objects.len) {
+    const obj := &objects[oi];
+    if (obj.readonly && !obj.local && obj.pointers.len() == 0 && obj.image.len() > 0) {
+      anyEligible = true;
+      break;
+    }
+    oi = oi + 1;
+  }
+  if (!anyEligible) {
+    return .Ok(false);
+  }
+  const bc := function.blockCount();
+  anyBusyBlock := false;
+  b: usize = 0;
+  while (b < bc) {
+    const insts := function.block(b).instructions.asSlice();
+    if (insts.len >= 16) {
+      loadCnt: usize = 0;
+      i: usize = 0;
+      while (i < insts.len) {
+        const inst := function.instruction(insts[i]);
+        if (!inst.removed) {
+          if let Operation.Load { .. } = inst.operation {
+            loadCnt = loadCnt + 1;
+            if (loadCnt >= 10) {
+              anyBusyBlock = true;
+              break;
+            }
+          }
+        }
+        i = i + 1;
+      }
+      if (anyBusyBlock) {
+        break;
+      }
+    }
+    b = b + 1;
+  }
+  if (!anyBusyBlock) {
+    return .Ok(false);
+  }
+
+  const a := function.allocator();
+  const counts := try useCounts(a, function);
+  const countsSlice := counts.asSlice();
+  slotAnalyzed := false;
+  valSlot := Vec<usize>.new(a);
+  valSlotDisp := Vec<u64>.new(a);
+  slotEscaped := Vec<bool>.new(a);
+  const addrBits := function.addressBits;
+  changed := false;
+
+  b = 0;
+  while (b < bc) {
+    const initLen := function.block(b).instructions.len();
+    if (initLen < 16) {
+      b = b + 1;
+      continue;
+    }
+    loadCnt: usize = 0;
+    i: usize = 0;
+    while (i < initLen) {
+      const iid := function.block(b).instructions.asSlice()[i];
+      const inst := function.instruction(iid);
+      if (!inst.removed) {
+        if let Operation.Load { .. } = inst.operation {
+          loadCnt = loadCnt + 1;
+        }
+      }
+      i = i + 1;
+    }
+    if (loadCnt < 10) {
+      b = b + 1;
+      continue;
+    }
+
+    // Snapshot original instruction order in block `b` before moving instructions.
+    origIds := try Vec<usize>.withCapacity(a, initLen);
+    try vecAppendSlice<usize>(&mut origIds, function.block(b).instructions.asSlice());
+
+    // Pass 1: sink provably in-bounds readonly-symbol `Load`s + single-use pure address/cast chain.
+    sunkRoInBlock := false;
+    oi2 := initLen;
+    while (oi2 > 0) {
+      oi2 = oi2 - 1;
+      const loadId := origIds.asSlice()[oi2];
+      if (!isInBoundsReadonlyLoad(function, loadId, objects)) {
+        continue;
+      }
+      const loadResult := function.instruction(loadId).result;
+      targetPos := NO_INDEX;
+      {
+        const curInsts := function.block(b).instructions.asSlice();
+        const curPos := findInstPos(curInsts, loadId);
+        if (curPos != NO_INDEX) {
+          const firstUse := findFirstUsePos(function, curInsts, curPos, loadResult);
+          if (firstUse != NO_INDEX && firstUse > curPos + 1) {
+            tp := firstUse;
+            k := curPos + 1;
+            while (k < firstUse) {
+              if (!isSafeMidOpForReadonlySink(function, curInsts[k])) {
+                tp = k;
+                break;
+              }
+              k = k + 1;
+            }
+            if (tp > curPos + 1) {
+              targetPos = tp;
+            }
+          }
+        }
+      }
+      if (targetPos == NO_INDEX) {
+        continue;
+      }
+
+      // Collect single-use same-block pure address/cast chain feeding `loadId` (innermost first).
+      chain: [5]usize = { NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX };
+      chainLen: usize = 0;
+      const addrVal := function.operandsOf(loadId)[0];
+      const addrProd := function.producerOf(addrVal);
+      if (addrProd != NO_INDEX && isSinkablePureFeeder(function, addrProd, b, countsSlice)) {
+        idxChain: [3]usize = { NO_INDEX, NO_INDEX, NO_INDEX };
+        idxChainLen: usize = 0;
+        if let Operation.Index = function.instruction(addrProd).operation {
+          iv := function.operandsOf(addrProd)[1];
+          while (idxChainLen < 3) {
+            const ip := function.producerOf(iv);
+            if (ip == NO_INDEX || !isSinkablePureFeeder(function, ip, b, countsSlice)) {
+              break;
+            }
+            if let Operation.Index = function.instruction(ip).operation {
+              break;
+            }
+            idxChain[idxChainLen] = ip;
+            idxChainLen = idxChainLen + 1;
+            const iOps := function.operandsOf(ip);
+            if (iOps.len == 0) {
+              break;
+            }
+            iv = iOps[0];
+          }
+        }
+        ij := idxChainLen;
+        while (ij > 0) {
+          ij = ij - 1;
+          chain[chainLen] = idxChain[ij];
+          chainLen = chainLen + 1;
+        }
+        chain[chainLen] = addrProd;
+        chainLen = chainLen + 1;
+      }
+      chain[chainLen] = loadId;
+      chainLen = chainLen + 1;
+
+      ci: usize = 0;
+      while (ci < chainLen) {
+        const cid := chain[ci];
+        const cPos := findInstPos(function.block(b).instructions.asSlice(), cid);
+        if (cPos != NO_INDEX && cPos < targetPos - 1) {
+          _ := try function.moveInstruction(cid, b, targetPos - 1);
+        }
+        ci = ci + 1;
+      }
+      sunkRoInBlock = true;
+      changed = true;
+    }
+
+    // Pass 2: in blocks where readonly loads sank, also sink non-escaping in-bounds stack-slot
+    // `Load`s right before their earliest consumer (or earliest overlapping store to that slot).
+    if (sunkRoInBlock && function.slotCount() > 0) {
+      if (!slotAnalyzed) {
+        _ := try analyzeNonEscapingSlots(function, &mut valSlot, &mut valSlotDisp, &mut slotEscaped);
+        slotAnalyzed = true;
+      }
+      const valSlotSlice := valSlot.asSlice();
+      const valDispSlice := valSlotDisp.asSlice();
+      const escSlice := slotEscaped.asSlice();
+      const vc := valSlotSlice.len;
+      oi2 = initLen;
+      while (oi2 > 0) {
+        oi2 = oi2 - 1;
+        const loadId := origIds.asSlice()[oi2];
+        const inst := function.instruction(loadId);
+        if (inst.removed || inst.result == none() || inst.resultCount() != 1) {
+          continue;
+        }
+        isLoad := false;
+        loadOff: u64 = 0;
+        match inst.operation {
+          Operation.Load { offset, isVolatile, .. } => {
+            if (!isVolatile) {
+              isLoad = true;
+              loadOff = offset;
+            }
+          },
+          _ => {},
+        };
+        if (!isLoad) {
+          continue;
+        }
+        const loadAddr := function.operandsOf(loadId)[0];
+        if (loadAddr == none() || (usize)loadAddr >= vc) {
+          continue;
+        }
+        const slot := valSlotSlice[(usize)loadAddr];
+        if (slot == NO_INDEX || escSlice[slot]) {
+          continue;
+        }
+        const slotSize := function.slot(slot).size;
+        const loadBytes := (u64)inst.kind.storeSize();
+        const loadStart := masked(valDispSlice[(usize)loadAddr] + masked(loadOff, addrBits), addrBits);
+        if (loadBytes == 0 || loadStart > slotSize || loadBytes > slotSize - loadStart) {
+          continue;
+        }
+        const loadEnd := loadStart + loadBytes;
+        const loadResult := inst.result;
+
+        targetPos := NO_INDEX;
+        {
+          const curInsts := function.block(b).instructions.asSlice();
+          const curPos := findInstPos(curInsts, loadId);
+          if (curPos != NO_INDEX) {
+            const firstUse := findFirstUsePos(function, curInsts, curPos, loadResult);
+            if (firstUse != NO_INDEX && firstUse > curPos + 1) {
+              tp := firstUse;
+              k := curPos + 1;
+              while (k < firstUse) {
+                const midId := curInsts[k];
+                if (!isSafeMidOpForReadonlySink(function, midId)) {
+                  tp = k;
+                  break;
+                }
+                const midInst := function.instruction(midId);
+                if (!midInst.removed) {
+                  blocked := false;
+                  match midInst.operation {
+                    Operation.SlotEnd { slot: endSlot } => {
+                      if (endSlot == slot) {
+                        blocked = true;
+                      }
+                    },
+                    Operation.Store { offset: stOff, .. } => {
+                      const stOps := function.operandsOf(midId);
+                      const stAddr := stOps[1];
+                      if (stAddr != none() && (usize)stAddr < vc && valSlotSlice[(usize)stAddr] == slot) {
+                        const stBytes := (u64)function.kindOf(stOps[0]).storeSize();
+                        const stStart := masked(valDispSlice[(usize)stAddr] + masked(stOff, addrBits), addrBits);
+                        if (stBytes == 0 || stStart > slotSize || stBytes > slotSize - stStart) {
+                          blocked = true;
+                        } else {
+                          const stEnd := stStart + stBytes;
+                          if (stStart < loadEnd && loadStart < stEnd) {
+                            blocked = true;
+                          }
+                        }
+                      }
+                    },
+                    _ => {},
+                  };
+                  if (blocked) {
+                    tp = k;
+                    // When stopped by an overlapping `Store`, step `targetPos` back past the store's
+                    // contiguous value-producer chain (`Cast.Trunc`, `Binary`, and an adjacent `Load`
+                    // operand) so sinking never splits `fusedTrunc`, `foldedMemLoad`, or `Trunc -> Store`
+                    // scratch-register reuse.
+                    if let Operation.Store { .. } = midInst.operation {
+                      trackVal := function.operandsOf(midId)[0];
+                      steps: usize = 0;
+                      while (steps < 3 && tp > curPos + 1 && trackVal != none()) {
+                        const prevId := curInsts[tp - 1];
+                        const prevInst := function.instruction(prevId);
+                        if (prevInst.removed || prevInst.result != trackVal) {
+                          break;
+                        }
+                        nextTrack := none();
+                        const prevOps := function.operandsOf(prevId);
+                        keepStepping := true;
+                        match prevInst.operation {
+                          Operation.Cast { operation } => {
+                            if ((operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt)
+                              && prevOps.len >= 1) {
+                              nextTrack = prevOps[0];
+                            }
+                          },
+                          Operation.Binary { .. } => {
+                            if (prevOps.len == 2 && tp >= 2) {
+                              const p2Id := curInsts[tp - 2];
+                              const p2Inst := function.instruction(p2Id);
+                              if (!p2Inst.removed && p2Inst.result != none()) {
+                                if let Operation.Load { .. } = p2Inst.operation {
+                                  if (p2Inst.result == prevOps[0] || p2Inst.result == prevOps[1]) {
+                                    nextTrack = p2Inst.result;
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          Operation.Load { .. } => {},
+                          _ => { keepStepping = false; },
+                        };
+                        if (!keepStepping) {
+                          break;
+                        }
+                        tp = tp - 1;
+                        trackVal = nextTrack;
+                        steps = steps + 1;
+                      }
+                    }
+                    break;
+                  }
+                }
+                k = k + 1;
+              }
+              if (tp > curPos + 1) {
+                targetPos = tp;
+              }
+            }
+          }
+        }
+        if (targetPos == NO_INDEX) {
+          continue;
+        }
+
+        const addrProd := function.producerOf(loadAddr);
+        if (addrProd != NO_INDEX && isSinkablePureFeeder(function, addrProd, b, countsSlice)) {
+          const aPos := findInstPos(function.block(b).instructions.asSlice(), addrProd);
+          if (aPos != NO_INDEX && aPos < targetPos - 1) {
+            _ := try function.moveInstruction(addrProd, b, targetPos - 1);
+          }
+        }
+        const lPos := findInstPos(function.block(b).instructions.asSlice(), loadId);
+        if (lPos != NO_INDEX && lPos < targetPos - 1) {
+          _ := try function.moveInstruction(loadId, b, targetPos - 1);
+          changed = true;
+        }
+      }
+    }
+    b = b + 1;
+  }
+  return .Ok(changed);
+}
+
+test "backend.ssa_data DataPointer, DataObject, Lowered, writeWord, and contentName" {
+  const a := testing.testAlloc();
+
+  // writeWord little-endian encoding across widths (1, 2, 3, 4, 8, and clamped > 8)
+  buf := testing.expectOk(zeroedBytes(a, 16));
+  writeWord(&mut buf, 0, 1, 0x1234ULL);
+  writeWord(&mut buf, 1, 2, 0xAABBULL);
+  writeWord(&mut buf, 3, 3, 0x11223344ULL);
+  writeWord(&mut buf, 6, 4, 0xDEADBEEFULL);
+  writeWord(&mut buf, 8, 12, 0x0102030405060708ULL);
+  const bytes := buf.asBytes();
+  testing.expectEqual(bytes[0], (u8)0x34);
+  testing.expectEqual(bytes[1], (u8)0xBB);
+  testing.expectEqual(bytes[2], (u8)0xAA);
+  testing.expectEqual(bytes[3], (u8)0x44);
+  testing.expectEqual(bytes[4], (u8)0x33);
+  testing.expectEqual(bytes[5], (u8)0x22);
+  testing.expectEqual(bytes[6], (u8)0xEF);
+  testing.expectEqual(bytes[7], (u8)0xBE);
+  testing.expectEqual(readU64Le(bytes, 8), 0x0102030405060708ULL);
+
+  // contentName exact SipHash-1-3-128 hex parity with Stage 0
+  cname := testing.expectOk(contentName(a, "silk.rodata.sw.", "abc"));
+  testing.expectStrEqual(cname.asBytes(), "silk.rodata.sw.f62f6f431c20d2cd64b4eeb45bb5ba18");
+  cname2 := testing.expectOk(contentName(a, "silk.rodata.sw.", "abc"));
+  testing.expectStrEqual(cname2.asBytes(), cname.asBytes());
+
+  // DataPointer, DataObject (with clone), LoweredFunction, and Lowered construction
+  p0 := testing.expectOk(DataPointer.make(a, 0, "target_sym", 16, 8, 0));
+  p1 := testing.expectOk(DataPointer.make(a, 8, "host_fn", 0, 8, 42));
+  ptrs := Vec<DataPointer>.new(a);
+  _ := testing.expectOk(ptrs.push(p0));
+  _ := testing.expectOk(ptrs.push(p1));
+  obj: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "g_table")),
+    .alignment = 8,
+    .image = testing.expectOk(zeroedBytes(a, 16)),
+    .pointers = ptrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = true,
+  };
+  cloned := testing.expectOk(obj.clone(a));
+  testing.expectStrEqual(cloned.symbol.asBytes(), "g_table");
+  testing.expectEqual(cloned.pointers.len(), (usize)2);
+  testing.expectEqual(cloned.pointers.asSlice()[0].addend, 16ULL);
+  testing.expectEqual(cloned.pointers.asSlice()[1].blockTag, (u32)42);
+
+  unit := Lowered.make(a);
+  f := testing.expectOk(SsaFunction.make(a, "sample_fn", 64));
+  lf: LoweredFunction = {
+    .function = f,
+    .exported = testing.expectOk(ByteBuf.fromStr(a, "sample_fn")),
+  };
+  _ := testing.expectOk(unit.functions.push(lf));
+  _ := testing.expectOk(unit.objects.push(obj));
+  _ := testing.expectOk(unit.weakObjects.push(testing.expectOk(ByteBuf.fromStr(a, "weak_sym"))));
+  testing.expectEqual(unit.functions.len(), (usize)1);
+  testing.expectEqual(unit.objects.len(), (usize)1);
+  testing.expectEqual(unit.weakObjects.len(), (usize)1);
+}
+
+test "backend.ssa_data lowerConstantSwitches Pattern B deduplication and Pattern A sentinels/bitmask" {
+  const a := testing.testAlloc();
+  objects := Vec<DataObject>.new(a);
+
+  // Pattern B: two identical dense 4-case constant-return switches deduplicate to one DataObject.
+  pass: usize = 0;
+  while (pass < 2) {
+    f := testing.expectOk(SsaFunction.make(a, (pass == 0) ? "sw_ret_a" : "sw_ret_b", 64));
+    f.setResult(Kind.integer(32));
+    x := testing.expectOk(f.argument(Kind.integer(32)));
+    bEntry := testing.expectOk(f.newBlock());
+    bC0 := testing.expectOk(f.newBlock());
+    bC1 := testing.expectOk(f.newBlock());
+    bC2 := testing.expectOk(f.newBlock());
+    bC3 := testing.expectOk(f.newBlock());
+    bDef := testing.expectOk(f.newBlock());
+
+    f.startBlock(bEntry);
+    swCases: [8]u64 = { 10, (u64)bC0, 11, (u64)bC1, 12, (u64)bC2, 13, (u64)bC3 };
+    _ := testing.expectOk(f.switchOn(x, swCases[..], bDef));
+
+    f.startBlock(bC0);
+    r0 := testing.expectOk(f.integer(32, 100));
+    _ := testing.expectOk(f.ret(r0));
+    f.startBlock(bC1);
+    r1 := testing.expectOk(f.integer(32, 200));
+    _ := testing.expectOk(f.ret(r1));
+    f.startBlock(bC2);
+    r2 := testing.expectOk(f.integer(32, 300));
+    _ := testing.expectOk(f.ret(r2));
+    f.startBlock(bC3);
+    r3 := testing.expectOk(f.integer(32, 400));
+    _ := testing.expectOk(f.ret(r3));
+    f.startBlock(bDef);
+    rDef := testing.expectOk(f.integer(32, 0));
+    _ := testing.expectOk(f.ret(rDef));
+    _ := testing.expectOk(f.finish());
+
+    testing.expectTrue(testing.expectOk(lowerConstantSwitches(&mut f, &mut objects)));
+    testing.expectEqual(f.block(0).exit, BlockExit.Branch);
+    pass = pass + 1;
+  }
+  // Content-hash deduplication: both functions share the exact same single read-only table object!
+  testing.expectEqual(objects.len(), (usize)1);
+  testing.expectTrue(objects.asSlice()[0].readonly);
+  testing.expectEqual(objects.asSlice()[0].alignment, 2ULL);
+  const tblImg := objects.asSlice()[0].image.asBytes();
+  testing.expectEqual(tblImg.len, (usize)8);
+  testing.expectEqual(readU16Le(tblImg, 0), (u16)100);
+  testing.expectEqual(readU16Le(tblImg, 2), (u16)200);
+  testing.expectEqual(readU16Le(tblImg, 4), (u16)300);
+  testing.expectEqual(readU16Le(tblImg, 6), (u16)400);
+
+  // Pattern A with gaps and sentinel guard (default jumps to separate block, signed 1-byte table).
+  fA := testing.expectOk(SsaFunction.make(a, "sw_phi_sentinel", 64));
+  fA.setResult(Kind.integer(32));
+  arg := testing.expectOk(fA.argument(Kind.integer(32)));
+  inv := testing.expectOk(fA.argument(Kind.integer(32)));
+  bSw := testing.expectOk(fA.newBlock());
+  bJoin := testing.expectOk(fA.newBlock());
+  bOther := testing.expectOk(fA.newBlock());
+  pVar := testing.expectOk(fA.addParameter(bJoin, Kind.integer(32)));
+  pInv := testing.expectOk(fA.addParameter(bJoin, Kind.integer(32)));
+
+  fA.startBlock(bSw);
+  cNeg1 := testing.expectOk(fA.integer(32, 0xFFFFFFFFULL));
+  cNeg10 := testing.expectOk(fA.integer(32, 0xFFFFFFF6ULL));
+  cPos5 := testing.expectOk(fA.integer(32, 5));
+  cPos12 := testing.expectOk(fA.integer(32, 12));
+  _ := testing.expectOk(fA.unreachable());
+  // Build switch exit manually with case args into bJoin and default into bOther (gap at case 2).
+  casesA := Vec<u64>.new(a);
+  _ := testing.expectOk(casesA.push(0));
+  _ := testing.expectOk(casesA.push(1));
+  _ := testing.expectOk(casesA.push(3));
+  _ := testing.expectOk(casesA.push(4));
+  edgesA := Vec<Edge>.new(a);
+  eDef: Edge = { .block = bOther, .arguments = Vec<u64>.new(a) };
+  _ := testing.expectOk(edgesA.push(eDef));
+  caseVals: [4]u64 = { cNeg1, cNeg10, cPos5, cPos12 };
+  ci: usize = 0;
+  while (ci < 4) {
+    ea := Vec<u64>.new(a);
+    _ := testing.expectOk(ea.push(caseVals[ci]));
+    _ := testing.expectOk(ea.push(inv));
+    eCase: Edge = { .block = bJoin, .arguments = ea };
+    _ := testing.expectOk(edgesA.push(eCase));
+    ci = ci + 1;
+  }
+  fA.setSwitch(bSw, arg, casesA, edgesA);
+
+  fA.startBlock(bJoin);
+  sum := testing.expectOk(fA.binary(Binary.Add, pVar, pInv));
+  _ := testing.expectOk(fA.ret(sum));
+  fA.startBlock(bOther);
+  c999 := testing.expectOk(fA.integer(32, 999));
+  _ := testing.expectOk(fA.ret(c999));
+  _ := testing.expectOk(fA.finish());
+
+  testing.expectTrue(testing.expectOk(lowerConstantSwitches(&mut fA, &mut objects)));
+  testing.expectEqual(objects.len(), (usize)2);
+  testing.expectEqual(fA.block(0).exit, BlockExit.Branch);
+
+  // Pattern A with gaps where all 4 sentinel candidates on i8 (0, 255) are used -> 64-bit bitmask guard.
+  fMask := testing.expectOk(SsaFunction.make(a, "sw_phi_bitmask", 64));
+  fMask.setResult(Kind.integer(8));
+  argM := testing.expectOk(fMask.argument(Kind.integer(32)));
+  bSwM := testing.expectOk(fMask.newBlock());
+  bJoinM := testing.expectOk(fMask.newBlock());
+  bDefM := testing.expectOk(fMask.newBlock());
+  pM := testing.expectOk(fMask.addParameter(bJoinM, Kind.integer(8)));
+
+  fMask.startBlock(bSwM);
+  v0 := testing.expectOk(fMask.integer(8, 0));
+  v255 := testing.expectOk(fMask.integer(8, 255));
+  v7 := testing.expectOk(fMask.integer(8, 7));
+  v9 := testing.expectOk(fMask.integer(8, 9));
+  _ := testing.expectOk(fMask.unreachable());
+  casesM := Vec<u64>.new(a);
+  _ := testing.expectOk(casesM.push(0));
+  _ := testing.expectOk(casesM.push(1));
+  _ := testing.expectOk(casesM.push(3));
+  _ := testing.expectOk(casesM.push(4));
+  edgesM := Vec<Edge>.new(a);
+  eDefM: Edge = { .block = bDefM, .arguments = Vec<u64>.new(a) };
+  _ := testing.expectOk(edgesM.push(eDefM));
+  mVals: [4]u64 = { v0, v255, v7, v9 };
+  ci = 0;
+  while (ci < 4) {
+    em := Vec<u64>.new(a);
+    _ := testing.expectOk(em.push(mVals[ci]));
+    eCaseM: Edge = { .block = bJoinM, .arguments = em };
+    _ := testing.expectOk(edgesM.push(eCaseM));
+    ci = ci + 1;
+  }
+  fMask.setSwitch(bSwM, argM, casesM, edgesM);
+
+  fMask.startBlock(bJoinM);
+  _ := testing.expectOk(fMask.ret(pM));
+  fMask.startBlock(bDefM);
+  cOne8 := testing.expectOk(fMask.integer(8, 1));
+  _ := testing.expectOk(fMask.ret(cOne8));
+  _ := testing.expectOk(fMask.finish());
+
+  testing.expectTrue(testing.expectOk(lowerConstantSwitches(&mut fMask, &mut objects)));
+  testing.expectEqual(objects.len(), (usize)3);
+}
+
+test "backend.ssa_data desugarIndirectBranch, desugarDataObjectBlockPointers, and switchOnTableIndex" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "interp", 64));
+  f.setResult(Kind.integer(64));
+  idxArg := testing.expectOk(f.argument(Kind.integer(64)));
+
+  bEntry := testing.expectOk(f.newBlock());
+  bL1 := testing.expectOk(f.newBlock());
+  bL2 := testing.expectOk(f.newBlock());
+  bL3 := testing.expectOk(f.newBlock());
+  // Assign non-monotonic address tags to verify sorting & 1-based ranking.
+  f.setBlockAddressTag(bL1, 300);
+  f.setBlockAddressTag(bL2, 100);
+  f.setBlockAddressTag(bL3, 200);
+
+  f.startBlock(bEntry);
+  _ := testing.expectOk(f.blockAddress(bL2));
+  tblBase := testing.expectOk(f.definedSymbolAddress("jump_tbl", 0, false));
+  sh3 := testing.expectOk(f.integer(64, 3));
+  scaled := testing.expectOk(f.binary(Binary.Shl, idxArg, sh3));
+  slotPtr := testing.expectOk(f.indexed(tblBase, scaled));
+  targetAddr := testing.expectOk(f.load(Kind.address(64), slotPtr, 0, 8));
+  dests: [3]usize = { bL1, bL2, bL3 };
+  _ := testing.expectOk(f.indirectBranch(targetAddr, dests[..]));
+
+  f.startBlock(bL1);
+  c11 := testing.expectOk(f.integer(64, 11));
+  _ := testing.expectOk(f.ret(c11));
+  f.startBlock(bL2);
+  c22 := testing.expectOk(f.integer(64, 22));
+  _ := testing.expectOk(f.ret(c22));
+  f.startBlock(bL3);
+  c33 := testing.expectOk(f.integer(64, 33));
+  _ := testing.expectOk(f.ret(c33));
+  _ := testing.expectOk(f.finish());
+
+  tags := Vec<u32>.new(a);
+  testing.expectTrue(testing.expectOk(desugarIndirectBranch(&mut f, &mut tags, false)));
+  testing.expectEqual(tags.len(), (usize)3);
+  testing.expectEqual(tags.asSlice()[0], (u32)100);
+  testing.expectEqual(tags.asSlice()[1], (u32)200);
+  testing.expectEqual(tags.asSlice()[2], (u32)300);
+  testing.expectEqual(f.block(0).exit, BlockExit.Switch);
+  testing.expectFalse(f.hasIndirectBranch());
+
+  // Mixed DataObject: verify block pointers are patched with sorted ranks while normal pointer stays.
+  mixedPtrs := Vec<DataPointer>.new(a);
+  _ := testing.expectOk(mixedPtrs.push(testing.expectOk(DataPointer.make(a, 0, "interp", 0, 8, 300))));
+  _ := testing.expectOk(mixedPtrs.push(testing.expectOk(DataPointer.make(a, 8, "keep_me", 4, 8, 0))));
+  _ := testing.expectOk(mixedPtrs.push(testing.expectOk(DataPointer.make(a, 16, "interp", 0, 8, 100))));
+  mixedObj: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "mixed_tbl")),
+    .alignment = 8,
+    .image = testing.expectOk(zeroedBytes(a, 24)),
+    .pointers = mixedPtrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  testing.expectTrue(desugarDataObjectBlockPointers(&mut mixedObj, tags.asSlice()));
+  testing.expectEqual(mixedObj.pointers.len(), (usize)1);
+  testing.expectStrEqual(mixedObj.pointers.asSlice()[0].symbol.asBytes(), "keep_me");
+  testing.expectEqual(readU64Le(mixedObj.image.asBytes(), 0), 3ULL);
+  testing.expectEqual(readU64Le(mixedObj.image.asBytes(), 16), 1ULL);
+  // Idempotent when no block pointers remain.
+  testing.expectFalse(desugarDataObjectBlockPointers(&mut mixedObj, tags.asSlice()));
+
+  // Pure jump table for switchOnTableIndex: entry 0 -> tag 300 (rank 3, bL1), entry 1 -> tag 100 (rank 1, bL2), entry 2 -> tag 200 (rank 2, bL3)
+  jPtrs := Vec<DataPointer>.new(a);
+  _ := testing.expectOk(jPtrs.push(testing.expectOk(DataPointer.make(a, 0, "interp", 0, 8, 300))));
+  _ := testing.expectOk(jPtrs.push(testing.expectOk(DataPointer.make(a, 8, "interp", 0, 8, 100))));
+  _ := testing.expectOk(jPtrs.push(testing.expectOk(DataPointer.make(a, 16, "interp", 0, 8, 200))));
+  jumpTbl: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "jump_tbl")),
+    .alignment = 8,
+    .image = testing.expectOk(zeroedBytes(a, 24)),
+    .pointers = jPtrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  testing.expectTrue(desugarDataObjectBlockPointers(&mut jumpTbl, tags.asSlice()));
+  testing.expectEqual(jumpTbl.pointers.len(), (usize)0);
+
+  testing.expectTrue(testing.expectOk(switchOnTableIndex(&mut f, &jumpTbl)));
+  // Switch now discriminates directly on `idxArg` with cases 0, 1, 2!
+  testing.expectEqual(f.block(0).value, idxArg);
+  testing.expectEqual(f.block(0).cases.len(), (usize)3);
+  testing.expectEqual(f.block(0).cases.asSlice()[0], 0ULL);
+  testing.expectEqual(f.block(0).cases.asSlice()[1], 1ULL);
+  testing.expectEqual(f.block(0).cases.asSlice()[2], 2ULL);
+
+  // Shared dispatch block passed via block parameter: test parameter-based `switchOnTableIndex`
+  // (with `copyDispatch = false`) and tail-duplication + compaction (with `copyDispatch = true`).
+  fShared := testing.expectOk(SsaFunction.make(a, "interp_shared", 64));
+  fShared.setResult(Kind.integer(64));
+  idxS := testing.expectOk(fShared.argument(Kind.integer(64)));
+  bsEntry := testing.expectOk(fShared.newBlock());
+  bsDisp := testing.expectOk(fShared.newBlock());
+  bsA := testing.expectOk(fShared.newBlock());
+  bsB := testing.expectOk(fShared.newBlock());
+  fShared.setBlockAddressTag(bsA, 10);
+  fShared.setBlockAddressTag(bsB, 20);
+  pDisp := testing.expectOk(fShared.addParameter(bsDisp, Kind.address(64)));
+
+  fShared.startBlock(bsEntry);
+  tblS := testing.expectOk(fShared.definedSymbolAddress("jump_tbl_s", 0, false));
+  c8 := testing.expectOk(fShared.integer(64, 8));
+  scS := testing.expectOk(fShared.binary(Binary.Mul, idxS, c8));
+  ptrS := testing.expectOk(fShared.indexed(tblS, scS));
+  ldS := testing.expectOk(fShared.load(Kind.address(64), ptrS, 0, 8));
+  jArgsS: [1]u64 = { ldS };
+  _ := testing.expectOk(fShared.jumpWith(bsDisp, jArgsS[..]));
+
+  fShared.startBlock(bsDisp);
+  destsS: [2]usize = { bsA, bsB };
+  _ := testing.expectOk(fShared.indirectBranch(pDisp, destsS[..]));
+
+  fShared.startBlock(bsA);
+  rA := testing.expectOk(fShared.integer(64, 1));
+  _ := testing.expectOk(fShared.ret(rA));
+  fShared.startBlock(bsB);
+  rB := testing.expectOk(fShared.integer(64, 2));
+  _ := testing.expectOk(fShared.ret(rB));
+  _ := testing.expectOk(fShared.finish());
+
+  tagsS := Vec<u32>.new(a);
+  testing.expectTrue(testing.expectOk(desugarIndirectBranch(&mut fShared, &mut tagsS, false)));
+  jPtrsS := Vec<DataPointer>.new(a);
+  _ := testing.expectOk(jPtrsS.push(testing.expectOk(DataPointer.make(a, 0, "interp_shared", 0, 8, 10))));
+  _ := testing.expectOk(jPtrsS.push(testing.expectOk(DataPointer.make(a, 8, "interp_shared", 0, 8, 20))));
+  jumpTblS: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "jump_tbl_s")),
+    .alignment = 8,
+    .image = testing.expectOk(zeroedBytes(a, 16)),
+    .pointers = jPtrsS,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  testing.expectTrue(desugarDataObjectBlockPointers(&mut jumpTblS, tagsS.asSlice()));
+  testing.expectTrue(testing.expectOk(switchOnTableIndex(&mut fShared, &jumpTblS)));
+  // Dispatch block switches on cases 0 and 1, and entry block passes IntToPtr(idxS) instead of load.
+  testing.expectEqual(fShared.block(1).cases.len(), (usize)2);
+  testing.expectEqual(fShared.block(1).cases.asSlice()[0], 0ULL);
+  testing.expectEqual(fShared.block(1).cases.asSlice()[1], 1ULL);
+
+  // Now verify `copyDispatch = true` tail-duplicates the shared dispatch block into entry and compacts it away.
+  fCopy := testing.expectOk(SsaFunction.make(a, "interp_copy", 64));
+  fCopy.setResult(Kind.integer(64));
+  addrC := testing.expectOk(fCopy.argument(Kind.address(64)));
+  bcEntry := testing.expectOk(fCopy.newBlock());
+  bcDisp := testing.expectOk(fCopy.newBlock());
+  bcT := testing.expectOk(fCopy.newBlock());
+  fCopy.setBlockAddressTag(bcT, 7);
+  pCopy := testing.expectOk(fCopy.addParameter(bcDisp, Kind.address(64)));
+  fCopy.startBlock(bcEntry);
+  jArgsC: [1]u64 = { addrC };
+  _ := testing.expectOk(fCopy.jumpWith(bcDisp, jArgsC[..]));
+  fCopy.startBlock(bcDisp);
+  destsC: [1]usize = { bcT };
+  _ := testing.expectOk(fCopy.indirectBranch(pCopy, destsC[..]));
+  fCopy.startBlock(bcT);
+  rT := testing.expectOk(fCopy.integer(64, 77));
+  _ := testing.expectOk(fCopy.ret(rT));
+  _ := testing.expectOk(fCopy.finish());
+
+  tagsC := Vec<u32>.new(a);
+  testing.expectTrue(testing.expectOk(desugarIndirectBranch(&mut fCopy, &mut tagsC, true)));
+  // Entry block now directly holds the duplicated Switch, and bcDisp was compacted away!
+  testing.expectEqual(fCopy.block(0).exit, BlockExit.Switch);
+  testing.expectEqual(fCopy.blockCount(), (usize)3);
+}
+
+test "backend.ssa_data foldReadonlyLoads and sinkReadonlyLoads" {
+  const a := testing.testAlloc();
+
+  // Build a 16-byte readonly lookup table.
+  img := testing.expectOk(zeroedBytes(a, 16));
+  i: usize = 0;
+  while (i < 16) {
+    img.asMutBytes()[i] = (u8)(i * 10 + 1);
+    i = i + 1;
+  }
+  roObj: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "ro_sbox")),
+    .alignment = 8,
+    .image = img,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  objs := Vec<DataObject>.new(a);
+  _ := testing.expectOk(objs.push(roObj));
+
+  // 1. foldReadonlyLoads: constant-offset i32 load folds; volatile load does not.
+  fFold := testing.expectOk(SsaFunction.make(a, "fold_test", 64));
+  fFold.setResult(Kind.integer(32));
+  b0 := testing.expectOk(fFold.newBlock());
+  fFold.startBlock(b0);
+  symBase := testing.expectOk(fFold.definedSymbolAddress("ro_sbox", 0, false));
+  offPtr := testing.expectOk(fFold.offset(symBase, 4));
+  loaded32 := testing.expectOk(fFold.load(Kind.integer(32), offPtr, 0, 4));
+  vol32 := testing.expectOk(fFold.loadVolatile(Kind.integer(32), symBase, 0, 4));
+  out := testing.expectOk(fFold.binary(Binary.Add, loaded32, vol32));
+  _ := testing.expectOk(fFold.ret(out));
+  _ := testing.expectOk(fFold.finish());
+
+  testing.expectTrue(testing.expectOk(foldReadonlyLoads(&mut fFold, objs.asSlice())));
+  // Expected little-endian bytes at offset 4..8: [41, 51, 61, 71]
+  const expected32: u64 = 41ULL | (51ULL << 8) | (61ULL << 16) | (71ULL << 24);
+  addInst := fFold.producerOf(out);
+  const addOps := fFold.operandsOf(addInst);
+  testing.expectTrue(fFold.isBits(addOps[0]));
+  testing.expectEqual(fFold.constantOf(addOps[0]).low, expected32);
+  // Volatile load must remain an instruction result, not folded.
+  testing.expectFalse(fFold.isConstant(addOps[1]));
+
+  // 2. sinkReadonlyLoads: busy block (>= 16 insts, >= 10 loads) sinks in-bounds readonly load
+  //    and non-escaping stack-slot load closer to their consumers.
+  fSink := testing.expectOk(SsaFunction.make(a, "sink_test", 64));
+  fSink.setResult(Kind.integer(64));
+  argX := testing.expectOk(fSink.argument(Kind.integer(64)));
+  bS := testing.expectOk(fSink.newBlock());
+  fSink.startBlock(bS);
+  slot := testing.expectOk(fSink.declareSlot(8, 8));
+  slotAddr := testing.expectOk(fSink.slotAddress(slot));
+  _ := testing.expectOk(fSink.store(argX, slotAddr, 0, 8));
+  // Early stack-slot load (to be sunk in Pass 2)
+  earlySlotLoad := testing.expectOk(fSink.load(Kind.integer(64), slotAddr, 0, 8));
+  const earlySlotId := fSink.producerOf(earlySlotLoad);
+
+  roBase := testing.expectOk(fSink.definedSymbolAddress("ro_sbox", 0, false));
+  mask15 := testing.expectOk(fSink.integer(64, 15));
+  // Emit 10 in-bounds readonly byte loads upfront, then consume them later so they can sink!
+  roVals := Vec<u64>.new(a);
+  k: usize = 0;
+  while (k < 10) {
+    ck := testing.expectOk(fSink.integer(64, (u64)k));
+    sumK := testing.expectOk(fSink.binary(Binary.Add, argX, ck));
+    idxK := testing.expectOk(fSink.binary(Binary.And, sumK, mask15));
+    ptrK := testing.expectOk(fSink.indexed(roBase, idxK));
+    lv := testing.expectOk(fSink.load(Kind.integer(8), ptrK, 0, 1));
+    _ := testing.expectOk(roVals.push(lv));
+    k = k + 1;
+  }
+  const firstRoId := fSink.producerOf(roVals.asSlice()[0]);
+  const beforeRoPos := findInstPos(fSink.block(bS).instructions.asSlice(), firstRoId);
+  const beforeSlotPos := findInstPos(fSink.block(bS).instructions.asSlice(), earlySlotId);
+
+  // Consume them in reverse order so the earliest load has many safe mid-ops before its consumer.
+  acc := testing.expectOk(fSink.integer(64, 0));
+  k = 10;
+  while (k > 0) {
+    k = k - 1;
+    ext := testing.expectOk(fSink.cast(Cast.ZExt, roVals.asSlice()[k], Kind.integer(64)));
+    acc = testing.expectOk(fSink.binary(Binary.Xor, acc, ext));
+  }
+  finalVal := testing.expectOk(fSink.binary(Binary.Add, acc, earlySlotLoad));
+  _ := testing.expectOk(fSink.ret(finalVal));
+  _ := testing.expectOk(fSink.finish());
+
+  testing.expectTrue(testing.expectOk(sinkReadonlyLoads(&mut fSink, objs.asSlice())));
+  const afterRoPos := findInstPos(fSink.block(0).instructions.asSlice(), firstRoId);
+  const afterSlotPos := findInstPos(fSink.block(0).instructions.asSlice(), earlySlotId);
+  testing.expectTrue(afterRoPos > beforeRoPos);
+  testing.expectTrue(afterSlotPos > beforeSlotPos);
+}

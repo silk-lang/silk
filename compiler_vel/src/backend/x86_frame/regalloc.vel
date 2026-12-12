@@ -1,0 +1,3279 @@
+//! XMM/YMM and GPR register allocation stage for `backend.x86_frame`.
+//!
+//! Performs priority-weighted linear-scan allocation with phi-web coalescing (`planXmmWebRegs`,
+//! `planWebRegs`), frameless-leaf (`canOmitFp`) and early-return shrink-wrap pre-detection,
+//! unified hot symbol/64-bit-int/switch-table pre-reservation, Track 2B bounded CFG backward-BFS
+//! clobber proving (`isCfgClobberFreeGp`), callee-saved profitability gating, Track 2C-1
+//! post-regalloc `phiPeer` re-homing, and `zextAlias` register propagation.
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  ConstantForm,
+  Definition,
+  Edge,
+  Operation,
+  SsaFunction,
+  none,
+}
+import backend.x86_frame.types {
+  FramePlan,
+  Interval,
+  PlanState,
+  Range,
+  USIZE_MAX,
+  fillVec,
+  hasPointInRange,
+  hasTwoAddrProdConflict,
+  heapSortByStart,
+  isGprMaskKind,
+  isMask16Kind,
+  rangesFree,
+  regNone,
+  switchTableShape,
+  sysvCallerHint,
+  unwrapFmaNeg,
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Bounded CFG backward-BFS check proving that no execution path from `(defBlk, defPt)` to any
+// recorded use `(useBlks[k], usePts[k])` crosses a caller-saved GP clobber point (allowing
+// `safeCallEnd` calls strictly AT `usePts[k]`). Caps visited intermediate blocks at 64 and
+// conservatively returns `false` if the cap is exceeded or if entry block 0 is reached without
+// encountering `defBlk`.
+fn isCfgClobberFreeGp(
+  defBlk: usize,
+  defPt: usize,
+  uStart: usize,
+  uEnd: usize,
+  useBlks: &[usize],
+  usePts: &[usize],
+  bStart: &[usize],
+  bExit: &[usize],
+  clobGp: &[usize],
+  safeCallEnd: &[usize],
+  blockHasClobGp: &[u8],
+  predStart: &[usize],
+  predList: &[usize],
+  visStamp: &mut [usize],
+  epoch: &mut usize,
+) -> bool {
+  if (uStart >= uEnd) { return false; }
+  const blockCount := bStart.len;
+  if (defBlk >= blockCount) { return false; }
+  const defHasPostClob := hasPointInRange(clobGp, defPt, bExit[defBlk]);
+  needBfs := false;
+  k := uStart;
+  while (k < uEnd) {
+    const ub := useBlks[k];
+    const up := usePts[k];
+    if (ub >= blockCount) { return false; }
+    const clobHi := (up > (usize)0 && hasPointInRange(safeCallEnd, up, up)) ? (up - (usize)1) : (up);
+    if (ub == defBlk) {
+      if (up <= defPt) { return false; }
+      if (clobHi >= defPt && hasPointInRange(clobGp, defPt, clobHi)) { return false; }
+    } else {
+      if (ub == (usize)0 || defHasPostClob) { return false; }
+      if (clobHi >= bStart[ub] && hasPointInRange(clobGp, bStart[ub], clobHi)) { return false; }
+      needBfs = true;
+    }
+    k = k + (usize)1;
+  }
+  if (!needBfs) { return true; }
+  nextEp := *epoch + (usize)1;
+  if (nextEp == USIZE_MAX) {
+    bi := (usize)0;
+    while (bi < visStamp.len) {
+      visStamp[bi] = (usize)0;
+      bi = bi + (usize)1;
+    }
+    nextEp = (usize)1;
+  }
+  *epoch = nextEp;
+  queue: [64]usize = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  qHead := (usize)0;
+  qTail := (usize)0;
+  k = uStart;
+  while (k < uEnd) {
+    const ub := useBlks[k];
+    if (ub != defBlk) {
+      const pLo := predStart[ub];
+      const pHi := predStart[ub + (usize)1];
+      pi := pLo;
+      while (pi < pHi) {
+        const pr := predList[pi];
+        if (pr != defBlk) {
+          if (pr >= blockCount) { return false; }
+          if (visStamp[pr] != nextEp) {
+            if (blockHasClobGp[pr] != 0) { return false; }
+            if (pr == (usize)0) { return false; }
+            if (qTail >= 64) { return false; }
+            visStamp[pr] = nextEp;
+            queue[qTail] = pr;
+            qTail = qTail + (usize)1;
+          }
+        }
+        pi = pi + (usize)1;
+      }
+    }
+    k = k + (usize)1;
+  }
+  while (qHead < qTail) {
+    const cur := queue[qHead];
+    qHead = qHead + (usize)1;
+    const pLo := predStart[cur];
+    const pHi := predStart[cur + (usize)1];
+    pi := pLo;
+    while (pi < pHi) {
+      const pr := predList[pi];
+      if (pr != defBlk) {
+        if (pr >= blockCount) { return false; }
+        if (visStamp[pr] != nextEp) {
+          if (blockHasClobGp[pr] != 0) { return false; }
+          if (pr == (usize)0) { return false; }
+          if (qTail >= 64) { return false; }
+          visStamp[pr] = nextEp;
+          queue[qTail] = pr;
+          qTail = qTail + (usize)1;
+        }
+      }
+      pi = pi + (usize)1;
+    }
+  }
+  return true;
+}
+
+// Returns true when candidate `a` has strictly lower priority than candidate `b` (for min-heap
+// extraction that produces descending-priority order). At `useDensity == true` (`level != None`),
+// orders by spill-weight density `weight / (span + 64)` via overflow-safe 64-bit cross-multiply so
+// long-span low-use values never starve active round/loop temporaries.
+fn candLess(a: usize, b: usize, weights: &[u64], ivs: &[Interval], bonus: &[u8], useDensity: bool) -> bool {
+  const spanA := ivs[a].end - ivs[a].start;
+  const spanB := ivs[b].end - ivs[b].start;
+  if (useDensity) {
+    const wA: u64 = (weights[a] > (u64)1000000000) ? (u64)1000000000 : weights[a];
+    const wB: u64 = (weights[b] > (u64)1000000000) ? (u64)1000000000 : weights[b];
+    const sA := (u64)spanA + 16;
+    const sB := (u64)spanB + 16;
+    const dA: u64 = (sA > (u64)1000000000) ? (u64)1000000000 : sA;
+    const dB: u64 = (sB > (u64)1000000000) ? (u64)1000000000 : sB;
+    const lhs := wA * dB;
+    const rhs := wB * dA;
+    if (lhs != rhs) { return lhs < rhs; }
+  }
+  if (weights[a] != weights[b]) { return weights[a] < weights[b]; }
+  if (spanA != spanB) { return spanA > spanB; }
+  if (bonus.len > (usize)0 && bonus[a] != bonus[b]) { return bonus[a] < bonus[b]; }
+  return a > b;
+}
+
+fn siftDownMin(list: &mut Vec<usize>, rootStart: usize, end: usize, weights: &[u64], ivs: &[Interval], bonus: &[u8], useDensity: bool) {
+  const cands := list.asMutSlice();
+  root := rootStart;
+  while (root * 2 + (usize)1 < end) {
+    const left := root * 2 + (usize)1;
+    const right := left + (usize)1;
+    smallest := root;
+    if (candLess(cands[left], cands[smallest], weights, ivs, bonus, useDensity)) {
+      smallest = left;
+    }
+    if (right < end && candLess(cands[right], cands[smallest], weights, ivs, bonus, useDensity)) {
+      smallest = right;
+    }
+    if (smallest == root) { return; }
+    const tmp := cands[root];
+    cands[root] = cands[smallest];
+    cands[smallest] = tmp;
+    root = smallest;
+  }
+}
+
+// In-place O(N log N) heapsort placing highest-priority candidates first.
+fn heapSortCandidates(list: &mut Vec<usize>, weights: &[u64], ivs: &[Interval], bonus: &[u8], useDensity: bool) {
+  const n := list.len();
+  if (n < 2) { return; }
+  // Build min-heap (smallest priority at root) so popping into the back leaves highest priority first.
+  start := n / 2;
+  while (start > (usize)0) {
+    start = start - (usize)1;
+    siftDownMin(list, start, n, weights, ivs, bonus, useDensity);
+  }
+  end := n;
+  while (end > (usize)1) {
+    end = end - (usize)1;
+    const cands := list.asMutSlice();
+    const tmp := cands[(usize)0];
+    cands[(usize)0] = cands[end];
+    cands[end] = tmp;
+    siftDownMin(list, (usize)0, end, weights, ivs, bonus, useDensity);
+  }
+}
+
+fn tryAssignReg(ranges: &mut Vec<Range>, start: usize, end: usize) -> Result<bool, AllocError> {
+  const slice := ranges.asSlice();
+  lo := (usize)0;
+  hi := slice.len;
+  while (lo < hi) {
+    const mid := lo + (hi - lo) / 2;
+    if (slice[mid].end < start) {
+      lo = mid + (usize)1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < slice.len && slice[lo].start <= end) {
+    return .Ok(false);
+  }
+  const insertAt := lo;
+  try ranges.push((Range){ .start = start, .end = end });
+  const mutSlice := ranges.asMutSlice();
+  k := mutSlice.len - (usize)1;
+  while (k > insertAt) {
+    mutSlice[k] = mutSlice[k - (usize)1];
+    k = k - (usize)1;
+  }
+  mutSlice[insertAt] = (Range){ .start = start, .end = end };
+  return .Ok(true);
+}
+
+fn tryAssignRegTouch(ranges: &mut Vec<Range>, start: usize, end: usize, allowTouch: bool) -> Result<bool, AllocError> {
+  if (!allowTouch || start >= end) { return tryAssignReg(ranges, start, end); }
+  const slice := ranges.asSlice();
+  lo := (usize)0;
+  hi := slice.len;
+  while (lo < hi) {
+    const mid := lo + (hi - lo) / 2;
+    if (slice[mid].end <= start) {
+      lo = mid + (usize)1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < slice.len && slice[lo].start <= end) {
+    return .Ok(false);
+  }
+  if (lo > (usize)0 && slice[lo - (usize)1].start >= start) {
+    return .Ok(false);
+  }
+  const insertAt := lo;
+  try ranges.push((Range){ .start = start, .end = end });
+  const mutSlice := ranges.asMutSlice();
+  k := mutSlice.len - (usize)1;
+  while (k > insertAt) {
+    mutSlice[k] = mutSlice[k - (usize)1];
+    k = k - (usize)1;
+  }
+  mutSlice[insertAt] = (Range){ .start = start, .end = end };
+  return .Ok(true);
+}
+
+fn webRoot(list: &mut Vec<usize>, value: usize) -> usize {
+  const parents := list.asMutSlice();
+  root := value;
+  while (parents[root] != root) { root = parents[root]; }
+  at := value;
+  while (parents[at] != root) {
+    const next := parents[at];
+    parents[at] = root;
+    at = next;
+  }
+  return root;
+}
+
+// Returns true when `dstVal` may safely reuse `srcVal`'s physical GPR `reg` at a touching
+// interval boundary (`ivs[srcVal].end == ivs[dstVal].start`): `dstVal` must be a non-degenerate
+// single-output `Definition.InstResult` whose producer reads `srcVal` before writing `dstVal` and
+// cannot clobber `reg` early (excluding calls, inline asm, multi-output ops, div/rem/mulhi,
+// float/vector casts, and variable shifts/rotates on `%rcx`).
+fn canWebTouch(
+  function: &SsaFunction,
+  srcVal: usize,
+  dstVal: usize,
+  ivs: &[Interval],
+  reg: u8,
+) -> bool {
+  if (dstVal == srcVal || srcVal >= ivs.len || dstVal >= ivs.len) { return false; }
+  const iv := ivs[dstVal];
+  if (iv.end <= iv.start || ivs[srcVal].end != iv.start) { return false; }
+  if (function.value((u64)dstVal).definition != Definition.InstResult) { return false; }
+  const producer := function.producerOf((u64)dstVal);
+  if (producer == USIZE_MAX) { return false; }
+  const inst := function.instruction(producer);
+  if (inst.removed || inst.resultCount() != (usize)1) { return false; }
+  const operands := function.operandsOf(producer);
+  const reuses := match inst.operation {
+    Operation.Binary { operation } =>
+    !(operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem || operation == Binary.UMulHi || operation == Binary.SMulHi)
+    && !((operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) && reg == 1 && (operands.len < 2 || !function.isBits(operands[1]))),
+    Operation.Rotate { .. } => reg != 1 || (operands.len >= 2 && function.isBits(operands[1])),
+    Operation.Negate => true,
+    Operation.Cast { .. } => operands.len >= (usize)1 && !function.value(operands[0]).kind.isFloat() && !function.value(operands[0]).kind.isVector(),
+    Operation.Offset { .. } => true,
+    _ => false,
+  };
+  if (!reuses) { return false; }
+  if (operands.len >= (usize)1 && !function.isConstant(operands[0]) && (usize)operands[0] == srcVal) {
+    return true;
+  }
+  if (operands.len >= 2 && !function.isConstant(operands[1]) && (usize)operands[1] == srcVal) {
+    const isCommW := match inst.operation {
+      Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+      _ => false,
+    };
+    if (isCommW) { return true; }
+  }
+  return false;
+}
+
+// Whether a value live over `iv` may sit in general register `reg`: a callee-saved one unless
+// inline assembly reserved it, a caller-saved one when nothing in the interval clobbers it.
+fn webRegAllowed(reg: u8, iv: Interval, clobGp: &[usize], clobRdx: &[usize], clobRcx: &[usize], safeCallEnd: &[usize], reserved: u64) -> bool {
+  if (reg == 3 || reg == 5 || reg >= 12) { return (reserved & ((u64)1 << (u64)reg)) == 0; }
+  const endsAtSafeCall := iv.end > (usize)0 && hasPointInRange(safeCallEnd, iv.end, iv.end);
+  const high := (endsAtSafeCall) ? (iv.end - (usize)1) : (iv.end);
+  if (reg == 2) { return !hasPointInRange(clobRdx, iv.start, high); }
+  if (reg == 1) { return !hasPointInRange(clobRcx, iv.start, high); }
+  return !hasPointInRange(clobGp, iv.start, high);
+}
+
+// Chooses one register for each large web of values: values joined by edge copies (an argument
+// and the block parameter it becomes), eight or more of them. An interpreter's dispatch gives
+// every handler its own block parameters for the stack pointer and the program counter; left to
+// per-value choice they land in different registers and stack slots, and every dispatch edge
+// copies between them (QuickJS's `JS_CallInternal` touched its frame 38,000 times). Webs go
+// heaviest first, each to the register that can hold the most of its weight, when that is at
+// least half of it. `regs[v]` is the choice for value `v` (`regNone()` for none) and `order`
+// lists the chosen values, to be assigned before all others.
+fn planWebRegs(
+  alloc: AllocRef,
+  function: &SsaFunction,
+  candidates: &Vec<usize>,
+  ivs: &[Interval],
+  weights: &[u64],
+  uses: &[usize],
+  clobGp: &[usize],
+  clobRdx: &[usize],
+  clobRcx: &[usize],
+  safeCallEnd: &[usize],
+  reserved: u64,
+  regs: &mut Vec<u8>,
+  order: &mut Vec<usize>,
+) -> Result<bool, AllocError> {
+  const valueCount := ivs.len;
+  try fillVec(regs, regNone(), valueCount);
+  const cands := candidates.asSlice();
+  if (cands.len < 2) { return .Ok(true); }
+  isCand := Vec<u8>.new(alloc);
+  try fillVec(&mut isCand, (u8)0, valueCount);
+  c := (usize)0;
+  while (c < cands.len) {
+    isCand.asMutSlice()[cands[c]] = 1;
+    c = c + (usize)1;
+  }
+  const candMask := isCand.asSlice();
+  parentList := Vec<usize>.new(alloc);
+  v := (usize)0;
+  while (v < valueCount) {
+    try parentList.push(v);
+    v = v + (usize)1;
+  }
+  const blockCount := function.blockCount();
+  joined := false;
+  b := (usize)0;
+  while (b < blockCount) {
+    const edges := function.block(b).edges.asSlice();
+    e := (usize)0;
+    while (e < edges.len) {
+      const arguments := edges[e].arguments.asSlice();
+      const parameters := function.block(edges[e].block).parameters.asSlice();
+      a := (usize)0;
+      while (a < arguments.len && a < parameters.len) {
+        const from := (usize)arguments[a];
+        const to := (usize)parameters[a];
+        if (!function.isConstant(arguments[a]) && from < valueCount && to < valueCount && candMask[from] != 0 && candMask[to] != 0) {
+          const left := webRoot(&mut parentList, from);
+          const right := webRoot(&mut parentList, to);
+          if (left != right) {
+            parentList.asMutSlice()[left] = right;
+            joined = true;
+          }
+        }
+        a = a + (usize)1;
+      }
+      e = e + (usize)1;
+    }
+    b = b + (usize)1;
+  }
+  if (!joined) { return .Ok(true); }
+  sizeList := Vec<usize>.new(alloc);
+  weightList := Vec<u64>.new(alloc);
+  try fillVec(&mut sizeList, (usize)0, valueCount);
+  try fillVec(&mut weightList, (u64)0, valueCount);
+  const sizes := sizeList.asMutSlice();
+  const webWeights := weightList.asMutSlice();
+  rootOfList := try Vec<usize>.withCapacity(alloc, cands.len);
+  c = (usize)0;
+  while (c < cands.len) {
+    const root := webRoot(&mut parentList, cands[c]);
+    try rootOfList.push(root);
+    sizes[root] = sizes[root] + (usize)1;
+    webWeights[root] = webWeights[root] + weights[cands[c]];
+    c = c + (usize)1;
+  }
+  const rootOf := rootOfList.asSlice();
+  webStartList := try Vec<usize>.withCapacity(alloc, valueCount + (usize)1);
+  webCursorList := try Vec<usize>.withCapacity(alloc, valueCount);
+  accW := (usize)0;
+  v = (usize)0;
+  while (v < valueCount) {
+    try webStartList.push(accW);
+    try webCursorList.push(accW);
+    accW = accW + sizes[v];
+    v = v + (usize)1;
+  }
+  try webStartList.push(accW);
+  webMembersList := try Vec<usize>.withCapacity(alloc, accW);
+  try fillVec(&mut webMembersList, (usize)0, accW);
+  const webCursor := webCursorList.asMutSlice();
+  const webMembersMut := webMembersList.asMutSlice();
+  c = (usize)0;
+  while (c < cands.len) {
+    const root := rootOf[c];
+    const pos := webCursor[root];
+    webMembersMut[pos] = cands[c];
+    webCursor[root] = pos + (usize)1;
+    c = c + (usize)1;
+  }
+  const webStart := webStartList.asSlice();
+  const webMembers := webMembersList.asSlice();
+  const pool: [12]u8 = { 8, 9, 6, 7, 2, 1, 3, 12, 13, 14, 15, 5 };
+  taken := Vec<Vec<Range>>.new(alloc);
+  r := (usize)0;
+  while (r < (usize)12) {
+    try taken.push(Vec<Range>.new(alloc));
+    r = r + (usize)1;
+  }
+  // Compute peak non-web inner-loop temporary weight so cold outer-loop phis (e.g. depth-1
+  // `total`/`it` in `16_json_parse`) never pre-claim registers ahead of much hotter depth-3 loops.
+  maxNonWebWeight: u64 = 0;
+  c = (usize)0;
+  while (c < cands.len) {
+    const cv := cands[c];
+    const root := rootOf[c];
+    if (sizes[root] == (usize)1 && function.value((u64)cv).definition != Definition.Argument) {
+      if (weights[cv] > maxNonWebWeight) { maxNonWebWeight = weights[cv]; }
+    }
+    c = c + (usize)1;
+  }
+  // Collect eligible roots once in O(V) so large dispatch functions (`JS_CallInternal`) can plan up
+  // to 256 disjoint local loop-phi webs (e.g. `OP_get_field`/`get_field2`/`put_field` hash-loop
+  // phis) in O(V + C + W * E) without quadratic rescans.
+  eligRootsList := Vec<usize>.new(alloc);
+  v = (usize)0;
+  while (v < valueCount) {
+    if (sizes[v] > (usize)0) {
+      const isDispWeb := sizes[v] >= 16;
+      const isArgInv := sizes[v] == (usize)1 && webWeights[v] >= 32
+        && function.value((u64)v).definition == Definition.Argument
+        && webWeights[v] * 8 >= maxNonWebWeight;
+      const isHotInv := sizes[v] == (usize)1 && webWeights[v] >= 256
+        && uses[v] >= 4 && ivs[v].end > ivs[v].start + 16 && webWeights[v] * 4 >= maxNonWebWeight;
+      const isHotWeb := isDispWeb
+        || (sizes[v] >= 2 && webWeights[v] * 4 >= maxNonWebWeight)
+        || (sizes[v] >= 4 && webWeights[v] * 16 >= maxNonWebWeight)
+        || (sizes[v] >= 2 && webWeights[v] >= 1024 && webWeights[v] * 16 >= maxNonWebWeight);
+      if (isHotWeb || isArgInv || isHotInv) {
+        try eligRootsList.push(v);
+      }
+    }
+    v = v + (usize)1;
+  }
+  const eligRoots := eligRootsList.asSlice();
+  // Heaviest webs AND hot loop-spanning invariants (e.g. `buf`/`len` args in `16_json_parse`)
+  // compete directly by weight so cold outer-loop phis (`total`, `it`) never starve hot pointers.
+  const maxRounds: usize = 256;
+  round := (usize)0;
+  consecutiveFails := (usize)0;
+  while (round < maxRounds) {
+    const allowSingleInv := round < (usize)12 * 2;
+    best := USIZE_MAX;
+    bestIsDisp := false;
+    ei := (usize)0;
+    while (ei < eligRoots.len) {
+      const rv := eligRoots[ei];
+      const sz := sizes[rv];
+      if (sz > (usize)0 && (sz >= 2 || allowSingleInv)) {
+        const isDispWeb := sz >= 16;
+        const beats := (best == USIZE_MAX) ? true : ((isDispWeb != bestIsDisp) ? isDispWeb : (webWeights[rv] > webWeights[best]));
+        if (beats) {
+          best = rv;
+          bestIsDisp = isDispWeb;
+        }
+      }
+      ei = ei + (usize)1;
+    }
+    if (best == USIZE_MAX) { break; }
+    sizes[best] = (usize)0;
+    const wLo := webStart[best];
+    const wHi := webStart[best + (usize)1];
+    members := try Vec<usize>.withCapacity(alloc, wHi - wLo);
+    wi := wLo;
+    while (wi < wHi) {
+      try members.push(webMembers[wi]);
+      wi = wi + (usize)1;
+    }
+    heapSortByStart(&mut members, ivs);
+    const listed := members.asMutSlice();
+    if (listed.len >= 2 && ivs[listed[0]].start > ivs[listed[listed.len - (usize)1]].start) {
+      low := (usize)0;
+      high := listed.len - (usize)1;
+      while (low < high) {
+        const held := listed[low];
+        listed[low] = listed[high];
+        listed[high] = held;
+        low = low + (usize)1;
+        high = high - (usize)1;
+      }
+    }
+    const isLargeWeb := listed.len >= 16;
+    hasCallCrossingParam := false;
+    effWebWeight: u64 = 0;
+    paramWebWeight: u64 = 0;
+    if (isLargeWeb) {
+      mi := (usize)0;
+      while (mi < listed.len) {
+        const mv := listed[mi];
+        const isPar := function.value((u64)mv).definition == Definition.Parameter;
+        if (isPar) {
+          const pw := weights[mv] * 16 + 1024;
+          effWebWeight = effWebWeight + pw;
+          paramWebWeight = paramWebWeight + pw;
+          const ivM := ivs[mv];
+          if (!hasCallCrossingParam && hasPointInRange(clobGp, ivM.start, ivM.end) && !webRegAllowed(pool[0], ivM, clobGp, clobRdx, clobRcx, safeCallEnd, reserved)) {
+            hasCallCrossingParam = true;
+          }
+        } else {
+          effWebWeight = effWebWeight + weights[mv];
+        }
+        mi = mi + (usize)1;
+      }
+    } else {
+      effWebWeight = webWeights[best];
+    }
+    bestReg := USIZE_MAX;
+    bestScore: u64 = 0;
+    if (isLargeWeb && hasCallCrossingParam) {
+      // Search callee-saved `pool[6..11]` first so large dispatch webs (`JS_CallInternal` `(sp, pc)`)
+      // unify both leaf and calling handlers in ONE callee-saved register instead of splitting onto `%r8`.
+      bestCalleeReg := USIZE_MAX;
+      bestCalleeScore: u64 = 0;
+      bestCalleeParamScore: u64 = 0;
+      r = 6;
+      while (r < (usize)12) {
+        const held := &taken.asSlice()[r];
+        score: u64 = 0;
+        pScore: u64 = 0;
+        m := (usize)0;
+        while (m < listed.len) {
+          const mv := listed[m];
+          const iv := ivs[mv];
+          if (webRegAllowed(pool[r], iv, clobGp, clobRdx, clobRcx, safeCallEnd, reserved) && rangesFree(held, iv.start, iv.end)) {
+            if (function.value((u64)mv).definition == Definition.Parameter) {
+              const pw := weights[mv] * 16 + 1024;
+              score = score + pw;
+              pScore = pScore + pw;
+            } else {
+              score = score + weights[mv];
+            }
+          }
+          m = m + (usize)1;
+        }
+        if (score > bestCalleeScore) {
+          bestCalleeScore = score;
+          bestCalleeParamScore = pScore;
+          bestCalleeReg = r;
+        }
+        r = r + (usize)1;
+      }
+      if (bestCalleeReg != USIZE_MAX && bestCalleeParamScore * 2 >= paramWebWeight) {
+        bestReg = bestCalleeReg;
+        bestScore = bestCalleeScore;
+      }
+    }
+    if (bestReg == USIZE_MAX) {
+      r = (usize)0;
+      while (r < (usize)12) {
+        const held := &taken.asSlice()[r];
+        score: u64 = 0;
+        m := (usize)0;
+        while (m < listed.len) {
+          const mv := listed[m];
+          const iv := ivs[mv];
+          if (webRegAllowed(pool[r], iv, clobGp, clobRdx, clobRcx, safeCallEnd, reserved) && rangesFree(held, iv.start, iv.end)) {
+            const memW := (isLargeWeb && function.value((u64)mv).definition == Definition.Parameter) ? (weights[mv] * 16 + 1024) : weights[mv];
+            score = score + memW;
+          }
+          m = m + (usize)1;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestReg = r;
+        }
+        r = r + (usize)1;
+      }
+    }
+    if (bestReg != USIZE_MAX && bestScore * 2 >= effWebWeight) {
+      reg := pool[bestReg];
+      // The members that overlap cannot all have the register: keep the set of members with
+      // the most weight whose intervals do not overlap (members are in start order). A touching
+      // interval `ivs[t].start == iv.end` may chain onto `iv` ONLY when `canWebTouch` proves `t`
+      // is a safe single-result `Definition.InstResult` reusing `bv`, transitioning directly into `t`
+      // (`takeGain[t]`) so non-reusing intervals at `iv.end` are never admitted.
+      gainList := Vec<u64>.new(alloc);
+      takeGainList := Vec<u64>.new(alloc);
+      nextStrictList := Vec<usize>.new(alloc);
+      nextChoiceList := Vec<usize>.new(alloc);
+      nextTouchList := Vec<u8>.new(alloc);
+      keepList := Vec<u8>.new(alloc);
+      try fillVec(&mut gainList, (u64)0, listed.len + (usize)1);
+      try fillVec(&mut takeGainList, (u64)0, listed.len);
+      try fillVec(&mut nextStrictList, (usize)0, listed.len);
+      try fillVec(&mut nextChoiceList, (usize)0, listed.len);
+      try fillVec(&mut nextTouchList, (u8)0, listed.len);
+      try fillVec(&mut keepList, (u8)0, listed.len);
+      const gain := gainList.asMutSlice();
+      const takeGain := takeGainList.asMutSlice();
+      const nextStrict := nextStrictList.asMutSlice();
+      const nextChoice := nextChoiceList.asMutSlice();
+      const nextTouch := nextTouchList.asMutSlice();
+      const keep := keepList.asMutSlice();
+      const heldRo := &taken.asSlice()[bestReg];
+      back := listed.len;
+      while (back > (usize)0) {
+        back = back - (usize)1;
+        const bv := listed[back];
+        const iv := ivs[bv];
+        lowGe := back + (usize)1;
+        highGe := listed.len;
+        while (lowGe < highGe) {
+          const mid := lowGe + (highGe - lowGe) / 2;
+          if (ivs[listed[mid]].start >= iv.end) { highGe = mid; } else { lowGe = mid + (usize)1; }
+        }
+        lowStrict := lowGe;
+        highStrict := listed.len;
+        while (lowStrict < highStrict) {
+          const mid := lowStrict + (highStrict - lowStrict) / 2;
+          if (ivs[listed[mid]].start > iv.end) { highStrict = mid; } else { lowStrict = mid + (usize)1; }
+        }
+        nextStrict[back] = lowStrict;
+        nextChoice[back] = lowStrict;
+        nextTouch[back] = 0;
+        gain[back] = gain[back + (usize)1];
+        if (webRegAllowed(reg, iv, clobGp, clobRdx, clobRcx, safeCallEnd, reserved) && rangesFree(heldRo, iv.start, iv.end)) {
+          const memW := (isLargeWeb && function.value((u64)bv).definition == Definition.Parameter) ? (weights[bv] * 16 + 1024) : weights[bv];
+          bestAfter := gain[lowStrict];
+          bestNext := lowStrict;
+          bestIsTouch: u8 = 0;
+          t := lowGe;
+          while (t < lowStrict) {
+            if (takeGain[t] > 0 && canWebTouch(function, bv, listed[t], ivs, reg)) {
+              if (takeGain[t] > bestAfter) {
+                bestAfter = takeGain[t];
+                bestNext = t;
+                bestIsTouch = 1;
+              }
+            }
+            t = t + (usize)1;
+          }
+          const with := memW + bestAfter;
+          takeGain[back] = with;
+          nextChoice[back] = bestNext;
+          nextTouch[back] = bestIsTouch;
+          if (with >= gain[back]) {
+            gain[back] = with;
+            keep[back] = 1;
+          }
+        }
+      }
+      // If a callee-saved reg (`bestReg >= 6`) was picked due to overlapping members, downgrade
+      // to a free caller-saved reg (`0..5`) whenever EVERY kept member fits there — preserving
+      // scarce callee-saved GPRs for values that actually cross calls (e.g. `04_quicksort` lo/hi).
+      // Keep the callee-saved reg for large call-crossing dispatch webs (`JS_CallInternal`).
+      if (bestReg >= 6 && !(isLargeWeb && hasCallCrossingParam)) {
+        cr := (usize)0;
+        while (cr < 6) {
+          const cHeld := &taken.asSlice()[cr];
+          const cReg := pool[cr];
+          allFit := true;
+          km := (usize)0;
+          kmForced := false;
+          prevKmVal := USIZE_MAX;
+          while (km < listed.len) {
+            if (!kmForced && keep[km] == 0) {
+              km = km + (usize)1;
+              continue;
+            }
+            const kv := listed[km];
+            const ivK := ivs[kv];
+            if (!webRegAllowed(cReg, ivK, clobGp, clobRdx, clobRcx, safeCallEnd, reserved)
+              || !rangesFree(cHeld, ivK.start, ivK.end)
+              || (kmForced && (prevKmVal == USIZE_MAX || !canWebTouch(function, prevKmVal, kv, ivs, cReg)))) {
+              allFit = false;
+              break;
+            }
+            if (nextTouch[km] != 0) {
+              prevKmVal = kv;
+              kmForced = true;
+              km = nextChoice[km];
+            } else {
+              prevKmVal = USIZE_MAX;
+              kmForced = false;
+              km = nextChoice[km];
+            }
+          }
+          if (allFit) {
+            bestReg = cr;
+            reg = cReg;
+            break;
+          }
+          cr = cr + (usize)1;
+        }
+      }
+      const held := &mut taken.asMutSlice()[bestReg];
+      m := (usize)0;
+      forced := false;
+      prevKept := USIZE_MAX;
+      while (m < listed.len) {
+        if (!forced && keep[m] == 0) {
+          m = m + (usize)1;
+          continue;
+        }
+        const value := listed[m];
+        const iv := ivs[value];
+        // A `Definition.InstResult` made from a web member that dies where it is defined may take
+        // over its register there (`lea r, [r + 8]`) only when `canWebTouch` verified it and
+        // `tryAssignRegTouch` verifies zero overlap with all other intervals in `held`.
+        const touch := forced && prevKept != USIZE_MAX && regs.asSlice()[prevKept] == reg && canWebTouch(function, prevKept, value, ivs, reg);
+        const placed := try tryAssignRegTouch(held, iv.start, iv.end, touch);
+        if (placed) {
+          regs.asMutSlice()[value] = reg;
+          try order.push(value);
+        }
+        if (nextTouch[m] != 0) {
+          if (placed) {
+            prevKept = value;
+            forced = true;
+            m = nextChoice[m];
+          } else {
+            prevKept = USIZE_MAX;
+            forced = false;
+            m = nextStrict[m];
+          }
+        } else {
+          prevKept = USIZE_MAX;
+          forced = false;
+          m = nextChoice[m];
+        }
+      }
+      // Rescue up to 3 rejected heavy loop-carried `Definition.Parameter`s (e.g. outer switch IV
+      // `i_outer` + sub-loop IV `i_num` in `16_json_parse` rejected by the DP because nested
+      // sub-loop phis took `bestReg`) onto free registers so `useDensity` never starves them.
+      // Skip on large call-crossing dispatch webs (`JS_CallInternal`), where rescuing giant-span
+      // cold-tail-extended `sp` params steals scarce callee-saved GPRs before `pc`'s web runs.
+      if (!(isLargeWeb && hasCallCrossingParam)) {
+        rescueRound := (usize)0;
+        while (rescueRound < 3) {
+          bestRej := USIZE_MAX;
+          rm := (usize)0;
+          while (rm < listed.len) {
+            const rv := listed[rm];
+            if (regs.asSlice()[rv] == regNone()
+              && function.value((u64)rv).definition == Definition.Parameter
+              && weights[rv] >= 32) {
+              if (bestRej == USIZE_MAX || weights[rv] > weights[bestRej]) {
+                bestRej = rv;
+              }
+            }
+            rm = rm + (usize)1;
+          }
+          if (bestRej == USIZE_MAX) { break; }
+          const rejIv := ivs[bestRej];
+          pickR := USIZE_MAX;
+          pr := (usize)0;
+          while (pr < (usize)12) {
+            if (pr != bestReg) {
+              const pHeld := &taken.asSlice()[pr];
+              if (webRegAllowed(pool[pr], rejIv, clobGp, clobRdx, clobRcx, safeCallEnd, reserved) && rangesFree(pHeld, rejIv.start, rejIv.end)) {
+                pickR = pr;
+                break;
+              }
+            }
+            pr = pr + (usize)1;
+          }
+          if (pickR == USIZE_MAX) { break; }
+          const rejHeld := &mut taken.asMutSlice()[pickR];
+          if (!try tryAssignReg(rejHeld, rejIv.start, rejIv.end)) { break; }
+          regs.asMutSlice()[bestRej] = pool[pickR];
+          try order.push(bestRej);
+          rescueRound = rescueRound + (usize)1;
+        }
+      }
+      consecutiveFails = (usize)0;
+    } else {
+      consecutiveFails = consecutiveFails + (usize)1;
+      if (round >= (usize)12 * 2 && consecutiveFails >= (usize)12 * 2) {
+        break;
+      }
+    }
+    round = round + (usize)1;
+  }
+  return .Ok(true);
+}
+
+// Coalesces XMM/YMM phi-webs (loop-carried scalar floats & vectors copied across CFG edges)
+// onto a single XMM register (`xmm4..xmm15`, plus `xmm2..xmm3` when unobstructed by `clobXmm23`).
+fn planXmmWebRegs(
+  alloc: AllocRef,
+  function: &SsaFunction,
+  candidates: &Vec<usize>,
+  ivs: &[Interval],
+  weights: &[u64],
+  clobXmm23: &[usize],
+  regs: &mut Vec<u8>,
+  order: &mut Vec<usize>,
+) -> Result<bool, AllocError> {
+  const valueCount := ivs.len;
+  try fillVec(regs, regNone(), valueCount);
+  const cands := candidates.asSlice();
+  if (cands.len < 2) { return .Ok(true); }
+  isCand := Vec<u8>.new(alloc);
+  try fillVec(&mut isCand, (u8)0, valueCount);
+  c := (usize)0;
+  while (c < cands.len) {
+    isCand.asMutSlice()[cands[c]] = 1;
+    c = c + (usize)1;
+  }
+  const candMask := isCand.asSlice();
+  parentList := Vec<usize>.new(alloc);
+  v := (usize)0;
+  while (v < valueCount) {
+    try parentList.push(v);
+    v = v + (usize)1;
+  }
+  const blockCount := function.blockCount();
+  joined := false;
+  b := (usize)0;
+  while (b < blockCount) {
+    const edges := function.block(b).edges.asSlice();
+    e := (usize)0;
+    while (e < edges.len) {
+      const arguments := edges[e].arguments.asSlice();
+      const parameters := function.block(edges[e].block).parameters.asSlice();
+      a := (usize)0;
+      while (a < arguments.len && a < parameters.len) {
+        const from := (usize)arguments[a];
+        const to := (usize)parameters[a];
+        if (!function.isConstant(arguments[a]) && from < valueCount && to < valueCount && candMask[from] != 0 && candMask[to] != 0) {
+          const left := webRoot(&mut parentList, from);
+          const right := webRoot(&mut parentList, to);
+          if (left != right) {
+            parentList.asMutSlice()[left] = right;
+            joined = true;
+          }
+        }
+        a = a + (usize)1;
+      }
+      e = e + (usize)1;
+    }
+    b = b + (usize)1;
+  }
+  if (!joined) { return .Ok(true); }
+  sizeList := Vec<usize>.new(alloc);
+  weightList := Vec<u64>.new(alloc);
+  try fillVec(&mut sizeList, (usize)0, valueCount);
+  try fillVec(&mut weightList, (u64)0, valueCount);
+  const sizes := sizeList.asMutSlice();
+  const webWeights := weightList.asMutSlice();
+  c = (usize)0;
+  while (c < cands.len) {
+    const root := webRoot(&mut parentList, cands[c]);
+    sizes[root] = sizes[root] + (usize)1;
+    webWeights[root] = webWeights[root] + weights[cands[c]];
+    c = c + (usize)1;
+  }
+  const pool: [14]u8 = { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 3 };
+  taken := Vec<Vec<Range>>.new(alloc);
+  r := (usize)0;
+  while (r < (usize)14) {
+    try taken.push(Vec<Range>.new(alloc));
+    r = r + (usize)1;
+  }
+  maxNonWebWeight: u64 = 0;
+  c = (usize)0;
+  while (c < cands.len) {
+    const cv := cands[c];
+    const root := webRoot(&mut parentList, cv);
+    if (sizes[root] == (usize)1 && !function.value((u64)cv).kind.isVector()) {
+      if (weights[cv] > maxNonWebWeight) { maxNonWebWeight = weights[cv]; }
+    }
+    c = c + (usize)1;
+  }
+  invUsed := (usize)0;
+  round := (usize)0;
+  while (round < (usize)14) {
+    best := USIZE_MAX;
+    v = (usize)0;
+    while (v < valueCount) {
+      const isHotWeb := sizes[v] >= 2;
+      const isHotInv := invUsed < 6 && sizes[v] == (usize)1 && webWeights[v] >= 256
+        && ivs[v].end > ivs[v].start + 16 && !function.value((u64)v).kind.isVector()
+        && webWeights[v] * 8 >= maxNonWebWeight;
+      if ((isHotWeb || isHotInv) && (best == USIZE_MAX || webWeights[v] > webWeights[best])) { best = v; }
+      v = v + (usize)1;
+    }
+    if (best == USIZE_MAX) { break; }
+    const pickedInv := sizes[best] == (usize)1;
+    sizes[best] = (usize)0;
+    if (pickedInv) { invUsed = invUsed + (usize)1; }
+    members := Vec<usize>.new(alloc);
+    c = (usize)0;
+    while (c < cands.len) {
+      if (webRoot(&mut parentList, cands[c]) == best) { try members.push(cands[c]); }
+      c = c + (usize)1;
+    }
+    heapSortByStart(&mut members, ivs);
+    const listed := members.asMutSlice();
+    if (listed.len >= 2 && ivs[listed[0]].start > ivs[listed[listed.len - (usize)1]].start) {
+      low := (usize)0;
+      high := listed.len - (usize)1;
+      while (low < high) {
+        const held := listed[low];
+        listed[low] = listed[high];
+        listed[high] = held;
+        low = low + (usize)1;
+        high = high - (usize)1;
+      }
+    }
+    bestReg := USIZE_MAX;
+    bestScore: u64 = 0;
+    r = (usize)0;
+    while (r < (usize)14) {
+      const held := &taken.asSlice()[r];
+      const isX23 := pool[r] == 2 || pool[r] == 3;
+      score: u64 = 0;
+      m := (usize)0;
+      while (m < listed.len) {
+        const iv := ivs[listed[m]];
+        const x23Lo := (iv.start > (usize)0) ? (iv.start - (usize)1) : ((usize)0);
+        const ok := !isX23 || !hasPointInRange(clobXmm23, x23Lo, iv.end);
+        if (ok && rangesFree(held, iv.start, iv.end)) {
+          score = score + weights[listed[m]];
+        }
+        m = m + (usize)1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestReg = r;
+      }
+      r = r + (usize)1;
+    }
+    if (bestReg != USIZE_MAX && bestScore * 2 >= webWeights[best]) {
+      const reg := pool[bestReg];
+      const isX23 := reg == 2 || reg == 3;
+      const held := &mut taken.asMutSlice()[bestReg];
+      gainList := Vec<u64>.new(alloc);
+      nextList := Vec<usize>.new(alloc);
+      keepList := Vec<u8>.new(alloc);
+      try fillVec(&mut gainList, (u64)0, listed.len + (usize)1);
+      try fillVec(&mut nextList, (usize)0, listed.len);
+      try fillVec(&mut keepList, (u8)0, listed.len);
+      const gain := gainList.asMutSlice();
+      const nextFree := nextList.asMutSlice();
+      const keep := keepList.asMutSlice();
+      back := listed.len;
+      while (back > (usize)0) {
+        back = back - (usize)1;
+        const iv := ivs[listed[back]];
+        low := back + (usize)1;
+        high := listed.len;
+        while (low < high) {
+          const mid := low + (high - low) / 2;
+          if (ivs[listed[mid]].start > iv.end) { high = mid; } else { low = mid + (usize)1; }
+        }
+        nextFree[back] = low;
+        gain[back] = gain[back + (usize)1];
+        const x23Lo := (iv.start > (usize)0) ? (iv.start - (usize)1) : ((usize)0);
+        const ok := !isX23 || !hasPointInRange(clobXmm23, x23Lo, iv.end);
+        if (ok && rangesFree(held, iv.start, iv.end)) {
+          const with := weights[listed[back]] + gain[low];
+          if (with >= gain[back]) {
+            gain[back] = with;
+            keep[back] = 1;
+          }
+        }
+      }
+      m := (usize)0;
+      while (m < listed.len) {
+        const value := listed[m];
+        const iv := ivs[value];
+        if (keep[m] == 0) {
+          m = m + (usize)1;
+          continue;
+        }
+        m = nextFree[m] - (usize)1;
+        touch := false;
+        const producer := function.producerOf((u64)value);
+        if (producer != USIZE_MAX && iv.end > iv.start) {
+          const operands := function.operandsOf(producer);
+          const reuses := match function.instruction(producer).operation {
+            Operation.Binary { operation } => operation != Binary.URem && operation != Binary.SRem,
+            Operation.Negate => true,
+            Operation.SquareRoot => true,
+            Operation.Cast { .. } => true,
+            _ => false,
+          };
+          if (reuses && operands.len >= (usize)1 && !function.isConstant(operands[0])) {
+            const source := (usize)operands[0];
+            touch = source < valueCount && regs.asSlice()[source] == reg && ivs[source].end == iv.start;
+          }
+          if (!touch && reuses && operands.len >= 2 && !function.isConstant(operands[1])) {
+            const isCommW := match function.instruction(producer).operation {
+              Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul,
+              _ => false,
+            };
+            if (isCommW) {
+              const source1 := (usize)operands[1];
+              touch = source1 < valueCount && regs.asSlice()[source1] == reg && ivs[source1].end == iv.start;
+            }
+          }
+        }
+        if (try tryAssignRegTouch(held, iv.start, iv.end, touch)) {
+          regs.asMutSlice()[value] = reg;
+          try order.push(value);
+        }
+        m = m + (usize)1;
+      }
+    }
+    round = round + (usize)1;
+  }
+  return .Ok(true);
+}
+
+/// Allocates XMM/YMM and GPR registers for all eligible SSA values in `function`, populating
+/// `plan.valueXmms`, `plan.valueRegs`, `plan.xmmMask16`, and register-allocation outputs on `st`.
+pub fn allocateRegs(
+  a: AllocRef,
+  function: &SsaFunction,
+  plan: &mut FramePlan,
+  st: &mut PlanState,
+) -> Result<bool, AllocError> {
+  const level := plan.level;
+  const blockCount := st.blockCount;
+  const valueCount := st.valueCount;
+  const hasAvx := st.hasAvx;
+  const hasAvx2 := st.hasAvx2;
+  const hasFma := st.hasFma;
+  const hasBmi2 := st.hasBmi2;
+  const useDensity := st.useDensity;
+  const anyZextAlias := st.anyZextAlias;
+  const allowColdCallSave := st.allowColdCallSave;
+  const hasCall := st.hasCall;
+  const hasDynamicSlot := plan.hasDynamicSlot;
+  const hasMidBodyRspAdjust := st.hasMidBodyRspAdjust;
+  const hasVaStart := plan.hasVaStart;
+  const hasInlineAsm := plan.hasInlineAsm;
+  const hasReturnsTwice := st.hasReturnsTwice;
+  const usesFrameAddress := st.usesFrameAddress;
+  const hasStackIncomingArgs := st.hasStackIncomingArgs;
+  const minHeader := st.minHeader;
+  const maxLatch := st.maxLatch;
+  reservedCalleeMask := st.reservedCalleeMask;
+
+  if (plan.valueRegs.len() < valueCount) {
+    try fillVec(&mut plan.valueRegs, regNone(), valueCount - plan.valueRegs.len());
+  }
+  if (plan.xmmMask16.len() < valueCount) {
+    try fillVec(&mut plan.xmmMask16, (u8)0, valueCount - plan.xmmMask16.len());
+  }
+
+  const orderSlice := plan.blockOrder.asSlice();
+  const valUsesSlice := plan.valueUses.asSlice();
+  const valSizeSlice := plan.valueSizes.asSlice();
+  const valDefBlockSlice := plan.valueDefBlock.asSlice();
+  const fusedNotSlicePre := plan.fusedNot.asSlice();
+  const zextAliasSlice := plan.zextAlias.asSlice();
+  const fusedLoadBytesMut := plan.fusedLoadBytes.asSlice();
+  const mulPairRoleSlice := plan.mulPairRole.asSlice();
+  const fusedCarryRoleSlice := plan.fusedCarryRole.asSlice();
+  const vec8PairRoleSlice := plan.vec8LoadPairRole.asSlice();
+
+  const visitedSlice := st.visited.asSlice();
+  const coldSlice := st.coldBlocks.asSlice();
+  const inLoop := st.inLoopBlock.asSlice();
+  const loopsHeader := st.loopsByHeader.asSlice();
+  const bStart := st.blockStart.asSlice();
+  const bExit := st.blockExit.asSlice();
+  const valIvSlice := st.valIv.asSlice();
+  const valWeightSlice := st.valWeights.asSlice();
+  const valNoXmmSlice := st.valNoXmm.asSlice();
+  const valNoXmmMask16Slice := st.valNoXmmMask16.asSlice();
+  const slotIdxSlice := st.valSlotIdx.asSlice();
+  const valDefPtPre := st.valDefPt.asSlice();
+  const prefCallerSlice := st.prefCallerReg.asSlice();
+  const rtPtSlice := st.returnsTwicePoints.asSlice();
+  const clobGpSlice := st.clobberGpPoints.asSlice();
+  const hardClobGpSlice := st.hardClobberGpPoints.asSlice();
+  const clobRdxSlice := st.clobberRdxPoints.asSlice();
+  const nonCallClobRdxSlice := st.nonCallClobRdxPoints.asSlice();
+  const hardClobRdxSlice := st.hardClobberRdxPoints.asSlice();
+  const clobRcxSlice := st.clobberRcxPoints.asSlice();
+  const nonCallClobRcxSlice := st.nonCallClobRcxPoints.asSlice();
+  const hardClobRcxSlice := st.hardClobberRcxPoints.asSlice();
+  const blkVarShiftSlice := st.blkVarShiftCount.asSlice();
+  const coldCallSlice := st.coldCalls.asSlice();
+  const safeCallEndSlice := st.safeCallEndGpPoints.asSlice();
+  const safeRcxEndSlice := st.safeRcxEndPoints.asSlice();
+  const clobXmmSlice := st.clobberXmmPoints.asSlice();
+  const clobXmm23Slice := st.clobberXmm23Points.asSlice();
+  const phiPeerSlice := st.phiPeer.asSlice();
+  const incomingArgs := function.arguments.asSlice();
+
+  v: usize = 0;
+  b: usize = 0;
+
+  // Linear-scan allocation onto caller-saved XMM/YMM registers (`xmm4..xmm15`, plus `xmm2..xmm3`
+  // at `level.isOptimized()` when unobstructed by `clobberXmm23Points` — up to 14 registers) for
+  // scalar floats, 128-bit SSE2 vectors, 256-bit AVX2 vectors, and XMM-resident `mask<16>` values
+  // whose live ranges cross no XMM-clobbering calls. Runs before GP regalloc so `mask<16>` values
+  // assigned to XMM do not also claim GPRs (spilled `mask<16>` values fall back cleanly to GPR).
+  valueXmms := try Vec<u8>.withCapacity(a, valueCount);
+  v = (usize)0;
+  while (v < valueCount) {
+    try valueXmms.push(regNone());
+    v = v + (usize)1;
+  }
+  xmmCands := Vec<usize>.new(a);
+  v = (usize)0;
+  while (v < valueCount) {
+    const iv := valIvSlice[v];
+    if (valUsesSlice[v] > (usize)0 && valWeightSlice[v] >= 1 && iv.start <= iv.end) {
+      const info := function.value((u64)v);
+      const kind := info.kind;
+      const isScalarFloat := valNoXmmSlice[v] == 0 && kind.isFloat() && !kind.isVector();
+      const isVec128Int := kind.isInteger() && (kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64);
+      const isVec128Float := kind.isFloat() && (kind.bits == 32 || kind.bits == 64);
+      const isVec128 := valNoXmmSlice[v] == 0 && kind.isVector() && kind.storeSize() == 16 && (isVec128Int || isVec128Float);
+      const isVec64Byte := valNoXmmSlice[v] == 0 && info.definition == Definition.InstResult && kind.isVector() && kind.storeSize() == 8 && kind.isInteger() && kind.bits == 8;
+      const isVec256 := hasAvx2 && valNoXmmSlice[v] == 0 && kind.isVector() && kind.storeSize() == 32 && (isVec128Int || isVec128Float);
+      const isCandMask16 := level.isOptimized() && valNoXmmMask16Slice[v] == 0 && isMask16Kind(kind) && info.definition == Definition.InstResult;
+      if (isScalarFloat || isVec128 || isVec64Byte || isVec256 || isCandMask16) {
+        const checkLo := iv.start;
+        const endsAtXmmClobber := iv.end > (usize)0 && hasPointInRange(clobXmmSlice, iv.end, iv.end);
+        const checkHi := (endsAtXmmClobber) ? (iv.end - (usize)1) : (iv.end);
+        if (!hasPointInRange(clobXmmSlice, checkLo, checkHi)) {
+          try xmmCands.push(v);
+        }
+      }
+    }
+    v = v + (usize)1;
+  }
+  const emptyBonus: &[u8] = { .ptr = nullptr, .len = 0 };
+  heapSortCandidates(&mut xmmCands, valWeightSlice, valIvSlice, emptyBonus, useDensity);
+  xmmWebRegs := Vec<u8>.new(a);
+  if (level.isOptimized()) {
+    xmmWebOrder := Vec<usize>.new(a);
+    try planXmmWebRegs(
+      a, function, &xmmCands, valIvSlice, valWeightSlice, clobXmm23Slice,
+      &mut xmmWebRegs, &mut xmmWebOrder
+    );
+    if (xmmWebOrder.len() > (usize)0) {
+      const chosenX := xmmWebRegs.asSlice();
+      const sortedX := xmmCands.asSlice();
+      restX := (usize)0;
+      while (restX < sortedX.len) {
+        if (chosenX[sortedX[restX]] == regNone()) { try xmmWebOrder.push(sortedX[restX]); }
+        restX = restX + (usize)1;
+      }
+      xmmCands = xmmWebOrder;
+    }
+  }
+  const xmmWebSlice := xmmWebRegs.asSlice();
+  const xmmCandSlice := xmmCands.asSlice();
+  xR2 := Vec<Range>.new(a);
+  xR3 := Vec<Range>.new(a);
+  xR4 := Vec<Range>.new(a);
+  xR5 := Vec<Range>.new(a);
+  xR6 := Vec<Range>.new(a);
+  xR7 := Vec<Range>.new(a);
+  xR8 := Vec<Range>.new(a);
+  xR9 := Vec<Range>.new(a);
+  xR10 := Vec<Range>.new(a);
+  xR11 := Vec<Range>.new(a);
+  xR12 := Vec<Range>.new(a);
+  xR13 := Vec<Range>.new(a);
+  xR14 := Vec<Range>.new(a);
+  xR15 := Vec<Range>.new(a);
+  const valXmmsMut := valueXmms.asMutSlice();
+  xmmPassesTo := Vec<usize>.new(a);
+  xmmAvoidConsumer := Vec<usize>.new(a);
+  if (level.isOptimized()) {
+    try fillVec(&mut xmmPassesTo, USIZE_MAX, valueCount);
+    try fillVec(&mut xmmAvoidConsumer, USIZE_MAX, valueCount);
+    const xPasses := xmmPassesTo.asMutSlice();
+    const xAvoidC := xmmAvoidConsumer.asMutSlice();
+    xOrd := (usize)0;
+    while (xOrd < orderSlice.len) {
+      const hBlk := orderSlice[xOrd];
+      const hInsts := function.block(hBlk).instructions.asSlice();
+      hi := (usize)0;
+      while (hi < hInsts.len) {
+        const hInst := function.instruction(hInsts[hi]);
+        const isVec128IntPass := hInst.kind.isVector() && hInst.kind.storeSize() == 16 && hInst.kind.isInteger();
+        const isVec128FloatPass := hInst.kind.isVector() && hInst.kind.storeSize() == 16 && hInst.kind.isFloat() && (hInst.kind.bits == 32 || hInst.kind.bits == 64);
+        const xFwds := !hInst.removed && hInst.result != none() && (
+          (hInst.kind.isFloat() && !hInst.kind.isVector() && match hInst.operation {
+          Operation.Binary { operation } => operation != Binary.URem && operation != Binary.SRem,
+          Operation.Negate => true,
+          Operation.SquareRoot => true,
+          Operation.FusedMultiplyAdd => hasFma,
+          _ => false,
+        }) || (isVec128IntPass && match hInst.operation {
+          Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr,
+          Operation.Negate => true,
+          _ => false,
+        }) || (isVec128FloatPass && match hInst.operation {
+          Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul || operation == Binary.UDiv || operation == Binary.SDiv,
+          Operation.Negate => true,
+          Operation.SquareRoot => true,
+          Operation.Splat { .. } => true,
+          _ => false,
+        })
+        );
+        const isFmaNegSkipped := hInst.result != none() && (usize)hInst.result < valueCount && fusedNotSlicePre[(usize)hInst.result] == 3;
+        if (xFwds && !isFmaNegSkipped) {
+          const hOps := function.operandsOf(hInsts[hi]);
+          const usePt := bStart[hBlk] + hi * 2 + (usize)1;
+          const isFmaInst := match hInst.operation {
+            Operation.FusedMultiplyAdd => hasFma,
+            _ => false,
+          };
+          if (hOps.len >= (usize)1) {
+            const eff0 := (isFmaInst) ? (unwrapFmaNeg(function, fusedNotSlicePre, hOps[0])) : (hOps[0]);
+            if (!function.isConstant(eff0)) {
+              const s0 := (usize)eff0;
+              if (s0 < valueCount && valIvSlice[s0].end == usePt) {
+                xPasses[s0] = (usize)hInst.result;
+              }
+            }
+          }
+          if (hOps.len >= 2 && !function.isConstant(hOps[1])) {
+            const isCommXPass := match hInst.operation {
+              Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || (isVec128IntPass && (operation == Binary.And || operation == Binary.Or || operation == Binary.Xor)),
+              _ => false,
+            };
+            const isNonCommXPass := (!hasAvx || hInst.kind.isVector()) && hOps[0] != hOps[1] && match hInst.operation {
+              Operation.Binary { operation } => operation == Binary.Sub || operation == Binary.UDiv || operation == Binary.SDiv || (isVec128IntPass && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)),
+              _ => false,
+            };
+            const s1 := (usize)hOps[1];
+            if (isCommXPass && s1 < valueCount && valIvSlice[s1].end == usePt && xPasses[s1] == USIZE_MAX) {
+              xPasses[s1] = (usize)hInst.result;
+            } else if (isNonCommXPass && s1 < valueCount && valIvSlice[s1].end == usePt && xAvoidC[s1] == USIZE_MAX) {
+              xAvoidC[s1] = (usize)hInst.result;
+            }
+          }
+          if (isFmaInst && hOps.len >= 3) {
+            const eff2 := unwrapFmaNeg(function, fusedNotSlicePre, hOps[2]);
+            if (!function.isConstant(eff2)) {
+              const s2 := (usize)eff2;
+              if (s2 < valueCount && valIvSlice[s2].end == usePt && xPasses[s2] == USIZE_MAX) {
+                xPasses[s2] = (usize)hInst.result;
+              }
+            }
+          }
+        } else if (!hInst.removed && hInst.result != none() && hInst.kind.isFloat() && !hInst.kind.isVector() && !hasAvx) {
+          const isSelH := match hInst.operation { Operation.Select => true, _ => false };
+          if (isSelH) {
+            const hOps := function.operandsOf(hInsts[hi]);
+            const usePt := bStart[hBlk] + hi * 2 + (usize)1;
+            if (hOps.len >= 3) {
+              if (!function.isConstant(hOps[1])) {
+                const s1 := (usize)hOps[1];
+                if (s1 < valueCount && valIvSlice[s1].end == usePt && xPasses[s1] == USIZE_MAX) {
+                  xPasses[s1] = (usize)hInst.result;
+                }
+              }
+              if (hOps[2] != hOps[1] && !function.isConstant(hOps[2])) {
+                const s2 := (usize)hOps[2];
+                if (s2 < valueCount && valIvSlice[s2].end == usePt && xAvoidC[s2] == USIZE_MAX) {
+                  xAvoidC[s2] = (usize)hInst.result;
+                }
+              }
+            }
+          }
+        }
+        hi = hi + (usize)1;
+      }
+      xOrd = xOrd + (usize)1;
+    }
+  }
+  const xmmPassesSlice := xmmPassesTo.asSlice();
+  const xmmAvoidCSlice := xmmAvoidConsumer.asSlice();
+  hasSpilledXmm := false;
+  xIdx := (usize)0;
+  while (xIdx < xmmCandSlice.len) {
+    const idx := xmmCandSlice[xIdx];
+    const iv := valIvSlice[idx];
+    const x23Lo := (iv.start > (usize)0) ? (iv.start - (usize)1) : ((usize)0);
+    const canXmm23 := level.isOptimized() && !hasPointInRange(clobXmm23Slice, x23Lo, iv.end);
+    assigned := false;
+    avoidX: u8 = regNone();
+    if (level.isOptimized()) {
+      affX: u8 = regNone();
+      affTouchX := false;
+      affX2: u8 = regNone();
+      affTouchX2 := false;
+      const peer := phiPeerSlice[idx];
+      if (idx < xmmWebSlice.len && xmmWebSlice[idx] != regNone()) {
+        affX = xmmWebSlice[idx];
+        if (peer != USIZE_MAX && peer < valueCount && valXmmsMut[peer] != regNone() && valXmmsMut[peer] != affX) {
+          affX2 = valXmmsMut[peer];
+        }
+      } else if (peer != USIZE_MAX && peer < valueCount && valXmmsMut[peer] != regNone()) {
+        affX = valXmmsMut[peer];
+      }
+      const prod := function.producerOf((u64)idx);
+      if (prod != USIZE_MAX) {
+        const pInst := function.instruction(prod);
+        const pOps := function.operandsOf(prod);
+        const safeTouchX := match pInst.operation {
+          Operation.Binary { operation } => operation != Binary.URem && operation != Binary.SRem,
+          Operation.Negate => true,
+          Operation.SquareRoot => true,
+          Operation.Cast { .. } => true,
+          Operation.FusedMultiplyAdd => hasFma,
+          _ => false,
+        };
+        if (!hasAvx && pOps.len >= 2 && pOps[0] != pOps[1] && !function.isConstant(pOps[1])) {
+          const isNonCommX := match pInst.operation {
+            Operation.Binary { operation } => operation == Binary.Sub || operation == Binary.UDiv || operation == Binary.SDiv,
+            _ => false,
+          };
+          if (isNonCommX) {
+            const o1a := (usize)pOps[1];
+            if (o1a < valueCount && valXmmsMut[o1a] != regNone()) {
+              avoidX = valXmmsMut[o1a];
+            }
+          }
+        }
+        if (!hasAvx && pInst.kind.isFloat() && !pInst.kind.isVector() && pOps.len >= 3) {
+          const isSelP := match pInst.operation { Operation.Select => true, _ => false };
+          if (isSelP) {
+            // Avoid colliding with `no` (`pOps[2]`) so `minsd`/`maxsd(dst=yes, src=no)` never
+            // bounces through `xmm0`, and coalesce with `yes` (`pOps[1]`) when possible.
+            if (pOps[2] != pOps[1] && !function.isConstant(pOps[2])) {
+              const o2a := (usize)pOps[2];
+              if (o2a < valueCount && valXmmsMut[o2a] != regNone()) {
+                avoidX = valXmmsMut[o2a];
+              }
+            }
+            if (!function.isConstant(pOps[1])) {
+              const o1s := (usize)pOps[1];
+              if (o1s < valueCount && valXmmsMut[o1s] != regNone() && valXmmsMut[o1s] != avoidX) {
+                const canTs := iv.end > iv.start && valIvSlice[o1s].end == iv.start;
+                if (affX == regNone()) {
+                  affX = valXmmsMut[o1s];
+                  affTouchX = canTs;
+                } else if (valXmmsMut[o1s] == affX) {
+                  if (canTs) { affTouchX = true; }
+                } else if (affX2 == regNone()) {
+                  affX2 = valXmmsMut[o1s];
+                  affTouchX2 = canTs;
+                }
+              }
+            }
+          }
+        }
+        const isFmaAff := hasFma && match pInst.operation {
+          Operation.FusedMultiplyAdd => true,
+          _ => false,
+        };
+        if (isFmaAff && pOps.len >= 3) {
+          const eff2 := unwrapFmaNeg(function, fusedNotSlicePre, pOps[2]);
+          if (!function.isConstant(eff2)) {
+            const o2 := (usize)eff2;
+            if (o2 < valueCount && valXmmsMut[o2] != regNone()) {
+              const canT2 := safeTouchX && iv.end > iv.start && valIvSlice[o2].end == iv.start;
+              if (affX == regNone()) {
+                affX = valXmmsMut[o2];
+                affTouchX = canT2;
+              } else if (valXmmsMut[o2] == affX) {
+                if (canT2) { affTouchX = true; }
+              } else if (affX2 == regNone()) {
+                affX2 = valXmmsMut[o2];
+                affTouchX2 = canT2;
+              }
+            }
+          }
+        }
+        if (pOps.len >= (usize)1) {
+          const eff0 := (isFmaAff) ? (unwrapFmaNeg(function, fusedNotSlicePre, pOps[0])) : (pOps[0]);
+          if (!function.isConstant(eff0)) {
+            const o0 := (usize)eff0;
+            if (o0 < valueCount && valXmmsMut[o0] != regNone()) {
+              const canT0 := safeTouchX && iv.end > iv.start && valIvSlice[o0].end == iv.start;
+              if (affX == regNone()) {
+                affX = valXmmsMut[o0];
+                affTouchX = canT0;
+              } else if (valXmmsMut[o0] == affX) {
+                if (canT0) { affTouchX = true; }
+              } else if (affX2 == regNone()) {
+                affX2 = valXmmsMut[o0];
+                affTouchX2 = canT0;
+              }
+            }
+          }
+        }
+        if (pOps.len >= 2 && !function.isConstant(pOps[1])) {
+          const isCommX := match pInst.operation {
+            Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+            _ => false,
+          };
+          if (isCommX) {
+            const o1 := (usize)pOps[1];
+            if (o1 < valueCount && valXmmsMut[o1] != regNone()) {
+              const canT1 := safeTouchX && iv.end > iv.start && valIvSlice[o1].end == iv.start;
+              if (affX == regNone()) {
+                affX = valXmmsMut[o1];
+                affTouchX = canT1;
+              } else if (valXmmsMut[o1] == affX) {
+                if (canT1) { affTouchX = true; }
+              } else if (affX2 == regNone()) {
+                affX2 = valXmmsMut[o1];
+                affTouchX2 = canT1;
+              }
+            }
+          }
+        }
+      }
+      const xAvoidC := xmmAvoidCSlice[idx];
+      if (avoidX == regNone() && xAvoidC != USIZE_MAX && xAvoidC < valueCount && valXmmsMut[xAvoidC] != regNone()) {
+        avoidX = valXmmsMut[xAvoidC];
+      }
+      const xPassed := xmmPassesSlice[idx];
+      if (xPassed != USIZE_MAX && xPassed < valueCount && valXmmsMut[xPassed] != regNone()) {
+        const xpR := valXmmsMut[xPassed];
+        if (xpR != avoidX) {
+          if (affX == regNone()) {
+            affX = xpR;
+          } else if (affX2 == regNone() && xpR != affX) {
+            affX2 = xpR;
+          }
+        }
+      }
+      affTryX := (usize)0;
+      while (affTryX < 2 && !assigned) {
+        const tryX := (affTryX == (usize)0) ? (affX) : (affX2);
+        const tryTX := (affTryX == (usize)0) ? (affTouchX) : (affTouchX2);
+        if (tryX != avoidX) {
+          if (tryX == 2 && canXmm23 && try tryAssignRegTouch(&mut xR2, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 2;
+            assigned = true;
+          }
+          else if (tryX == 3 && canXmm23 && try tryAssignRegTouch(&mut xR3, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 3;
+            assigned = true;
+          }
+          else if (tryX == 4 && try tryAssignRegTouch(&mut xR4, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 4;
+            assigned = true;
+          }
+          else if (tryX == 5 && try tryAssignRegTouch(&mut xR5, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 5;
+            assigned = true;
+          }
+          else if (tryX == 6 && try tryAssignRegTouch(&mut xR6, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 6;
+            assigned = true;
+          }
+          else if (tryX == 7 && try tryAssignRegTouch(&mut xR7, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 7;
+            assigned = true;
+          }
+          else if (tryX == 8 && try tryAssignRegTouch(&mut xR8, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 8;
+            assigned = true;
+          }
+          else if (tryX == 9 && try tryAssignRegTouch(&mut xR9, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 9;
+            assigned = true;
+          }
+          else if (tryX == 10 && try tryAssignRegTouch(&mut xR10, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 10;
+            assigned = true;
+          }
+          else if (tryX == 11 && try tryAssignRegTouch(&mut xR11, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 11;
+            assigned = true;
+          }
+          else if (tryX == 12 && try tryAssignRegTouch(&mut xR12, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 12;
+            assigned = true;
+          }
+          else if (tryX == 13 && try tryAssignRegTouch(&mut xR13, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 13;
+            assigned = true;
+          }
+          else if (tryX == 14 && try tryAssignRegTouch(&mut xR14, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 14;
+            assigned = true;
+          }
+          else if (tryX == 15 && try tryAssignRegTouch(&mut xR15, iv.start, iv.end, tryTX)) {
+            valXmmsMut[idx] = 15;
+            assigned = true;
+          }
+        }
+        affTryX = affTryX + (usize)1;
+      }
+    }
+    if (!assigned && avoidX != 4 && try tryAssignReg(&mut xR4, iv.start, iv.end)) {
+      valXmmsMut[idx] = 4;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 5 && try tryAssignReg(&mut xR5, iv.start, iv.end)) {
+      valXmmsMut[idx] = 5;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 6 && try tryAssignReg(&mut xR6, iv.start, iv.end)) {
+      valXmmsMut[idx] = 6;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 7 && try tryAssignReg(&mut xR7, iv.start, iv.end)) {
+      valXmmsMut[idx] = 7;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 8 && try tryAssignReg(&mut xR8, iv.start, iv.end)) {
+      valXmmsMut[idx] = 8;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 9 && try tryAssignReg(&mut xR9, iv.start, iv.end)) {
+      valXmmsMut[idx] = 9;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 10 && try tryAssignReg(&mut xR10, iv.start, iv.end)) {
+      valXmmsMut[idx] = 10;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 11 && try tryAssignReg(&mut xR11, iv.start, iv.end)) {
+      valXmmsMut[idx] = 11;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 12 && try tryAssignReg(&mut xR12, iv.start, iv.end)) {
+      valXmmsMut[idx] = 12;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 13 && try tryAssignReg(&mut xR13, iv.start, iv.end)) {
+      valXmmsMut[idx] = 13;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 14 && try tryAssignReg(&mut xR14, iv.start, iv.end)) {
+      valXmmsMut[idx] = 14;
+      assigned = true;
+    }
+    if (!assigned && avoidX != 15 && try tryAssignReg(&mut xR15, iv.start, iv.end)) {
+      valXmmsMut[idx] = 15;
+      assigned = true;
+    }
+    if (!assigned && canXmm23 && avoidX != 2 && try tryAssignReg(&mut xR2, iv.start, iv.end)) {
+      valXmmsMut[idx] = 2;
+      assigned = true;
+    }
+    if (!assigned && canXmm23 && avoidX != 3 && try tryAssignReg(&mut xR3, iv.start, iv.end)) {
+      valXmmsMut[idx] = 3;
+      assigned = true;
+    }
+    if (!assigned && avoidX != regNone()) {
+      if (avoidX == 2 && canXmm23 && try tryAssignReg(&mut xR2, iv.start, iv.end)) {
+        valXmmsMut[idx] = 2;
+        assigned = true;
+      }
+      else if (avoidX == 3 && canXmm23 && try tryAssignReg(&mut xR3, iv.start, iv.end)) {
+        valXmmsMut[idx] = 3;
+        assigned = true;
+      }
+      else if (avoidX == 4 && try tryAssignReg(&mut xR4, iv.start, iv.end)) {
+        valXmmsMut[idx] = 4;
+        assigned = true;
+      }
+      else if (avoidX == 5 && try tryAssignReg(&mut xR5, iv.start, iv.end)) {
+        valXmmsMut[idx] = 5;
+        assigned = true;
+      }
+      else if (avoidX == 6 && try tryAssignReg(&mut xR6, iv.start, iv.end)) {
+        valXmmsMut[idx] = 6;
+        assigned = true;
+      }
+      else if (avoidX == 7 && try tryAssignReg(&mut xR7, iv.start, iv.end)) {
+        valXmmsMut[idx] = 7;
+        assigned = true;
+      }
+      else if (avoidX == 8 && try tryAssignReg(&mut xR8, iv.start, iv.end)) {
+        valXmmsMut[idx] = 8;
+        assigned = true;
+      }
+      else if (avoidX == 9 && try tryAssignReg(&mut xR9, iv.start, iv.end)) {
+        valXmmsMut[idx] = 9;
+        assigned = true;
+      }
+      else if (avoidX == 10 && try tryAssignReg(&mut xR10, iv.start, iv.end)) {
+        valXmmsMut[idx] = 10;
+        assigned = true;
+      }
+      else if (avoidX == 11 && try tryAssignReg(&mut xR11, iv.start, iv.end)) {
+        valXmmsMut[idx] = 11;
+        assigned = true;
+      }
+      else if (avoidX == 12 && try tryAssignReg(&mut xR12, iv.start, iv.end)) {
+        valXmmsMut[idx] = 12;
+        assigned = true;
+      }
+      else if (avoidX == 13 && try tryAssignReg(&mut xR13, iv.start, iv.end)) {
+        valXmmsMut[idx] = 13;
+        assigned = true;
+      }
+      else if (avoidX == 14 && try tryAssignReg(&mut xR14, iv.start, iv.end)) {
+        valXmmsMut[idx] = 14;
+        assigned = true;
+      }
+      else if (avoidX == 15 && try tryAssignReg(&mut xR15, iv.start, iv.end)) {
+        valXmmsMut[idx] = 15;
+        assigned = true;
+      }
+    }
+    if (!assigned) { hasSpilledXmm = true; }
+    xIdx = xIdx + (usize)1;
+  }
+  const xmmMask16Mut := plan.xmmMask16.asMutSlice();
+  const noRegPostXmm := st.valNoReg.asMutSlice();
+  v = (usize)0;
+  while (v < valueCount) {
+    if (valXmmsMut[v] != regNone() && isMask16Kind(function.value((u64)v).kind)) {
+      xmmMask16Mut[v] = 1;
+      noRegPostXmm[v] = 1;
+    }
+    v = v + (usize)1;
+  }
+
+  const valNoRegSlice := st.valNoReg.asSlice();
+
+  regCands := Vec<usize>.new(a);
+  v = (usize)0;
+  while (v < valueCount) {
+    if (valNoRegSlice[v] == 0 && valUsesSlice[v] > (usize)0 && valWeightSlice[v] >= 1 && valIvSlice[v].start <= valIvSlice[v].end) {
+      const info := function.value((u64)v);
+      const kind := info.kind;
+      const isScalarGp := valSizeSlice[v] == 8 && !kind.isFloat() && !kind.isVector() && !kind.isUnit() && kind.bits <= 64;
+      const isMaskGp := level.isOptimized() && isGprMaskKind(kind) && info.definition != Definition.Argument;
+      if (isScalarGp || isMaskGp) {
+        try regCands.push(v);
+      }
+    }
+    v = v + (usize)1;
+  }
+  const nativeInSlice := st.nativeInCaller.asSlice();
+  heapSortCandidates(&mut regCands, valWeightSlice, valIvSlice, nativeInSlice, useDensity);
+  // Eligible frameless leaf functions omit `push rbp; mov rbp, rsp` and reclaim `rbp` (reg 5) as
+  // a 6th callee-saved GPR (12 allocatable GPRs total).
+  const canOmitFp := level.isOptimized() && !hasCall && !hasDynamicSlot && !hasMidBodyRspAdjust && !hasVaStart && !hasInlineAsm && !hasReturnsTwice && !usesFrameAddress && !hasStackIncomingArgs;
+  // Unified frequency-scored pre-reservation under high GPR pressure (`>= 10` candidates):
+  // - Slot 1 (at most 1 callee-saved GPR): compete hot non-Call loop `ConstantForm.Symbol`
+  //   (e.g. `SBOX` in `19_aes_ctr`, excluding cold error/format strings passed to `Call`) against
+  //   hot 64-bit `movabsq` integer constants outside signed/unsigned 32-bit `imm32` (e.g.
+  //   `0x7fffffffffff` in `JS_CallInternal` and FNV prime `0x100000001b3` in `16_json_parse`).
+  // - Switch-table base slot: allow a 2nd pre-reserved callee-saved GPR ONLY for massive
+  //   switch-table sharing (`>= 16` switches sharing a dominant shape, e.g. `JS_CallInternal`),
+  //   or use Slot 1 when empty for a call-free loop-resident switch (`10_vm`).
+  const hardReservedCalleeMask: u64 = reservedCalleeMask;
+  preHoistedSym := USIZE_MAX;
+  preHoistedSymReg := regNone();
+  hasPreHoistedInt := false;
+  preHoistedIntVal: u64 = 0;
+  preHoistedIntReg := regNone();
+  preHoistedSwitchReg := regNone();
+  if (level.isOptimized() && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len > (usize)0 && regCands.len() >= 10) {
+    preSymIds: [8]usize = { USIZE_MAX, USIZE_MAX, USIZE_MAX, USIZE_MAX, USIZE_MAX, USIZE_MAX, USIZE_MAX, USIZE_MAX };
+    preSymCounts: [8]usize = {
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0
+    };
+    preSymScores: [8]u64 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    preSymN := (usize)0;
+    preIntVals: [24]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    preIntCounts: [24]usize = {
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+    };
+    preIntLoopCounts: [24]usize = {
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+    };
+    preIntScores: [24]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    preIntN := (usize)0;
+    b = (usize)0;
+    while (b < blockCount) {
+      if (visitedSlice[b] != 0 && coldSlice[b] == 0) {
+        const depthClamped: u64 = (inLoop[b] > 3) ? (3) : ((u64)inLoop[b]);
+        const useW: u64 = ((u64)1 << depthClamped);
+        const insts := function.block(b).instructions.asSlice();
+        ii := (usize)0;
+        while (ii < insts.len) {
+          const inst := function.instruction(insts[ii]);
+          if (!inst.removed) {
+            const isCallOp := match inst.operation {
+              Operation.Call { .. } => true,
+              Operation.CallIndirect { .. } => true,
+              _ => false,
+            };
+            if (!isCallOp) {
+              const ops := function.operandsOf(insts[ii]);
+              oi := (usize)0;
+              while (oi < ops.len) {
+                const ov := ops[oi];
+                if (ov != none() && function.value(ov).definition == Definition.Const) {
+                  const c := function.constantOf(ov);
+                  if (inLoop[b] > 0 && c.form == ConstantForm.Symbol && c.low == 0) {
+                    found := false;
+                    si := (usize)0;
+                    while (si < preSymN) {
+                      if (preSymIds[si] == c.symbol) {
+                        preSymCounts[si] = preSymCounts[si] + (usize)1;
+                        preSymScores[si] = preSymScores[si] + useW;
+                        found = true;
+                        break;
+                      }
+                      si = si + (usize)1;
+                    }
+                    if (!found && preSymN < 8) {
+                      preSymIds[preSymN] = c.symbol;
+                      preSymCounts[preSymN] = (usize)1;
+                      preSymScores[preSymN] = useW;
+                      preSymN = preSymN + (usize)1;
+                    }
+                  } else if (c.form == ConstantForm.Bits) {
+                    const ok := function.value(ov).kind;
+                    if (!ok.isVector() && !ok.isFloat() && ok.bits == 64) {
+                      const sv := (i64)c.low;
+                      if (c.low > 0xFFFFFFFF && (sv < -2147483648 || sv > 2147483647)) {
+                        const skipConst := match inst.operation {
+                          Operation.Binary { operation } =>
+                          (oi == (usize)1 && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr))
+                          || (operation == Binary.Mul && c.low > 0 && (c.low & (c.low - 1)) == 0),
+                          Operation.Rotate { .. } => oi == (usize)1,
+                          _ => false,
+                        };
+                        if (!skipConst) {
+                          hitI := false;
+                          ki := (usize)0;
+                          while (ki < preIntN) {
+                            if (preIntVals[ki] == c.low) {
+                              preIntCounts[ki] = preIntCounts[ki] + (usize)1;
+                              if (inLoop[b] > 0) { preIntLoopCounts[ki] = preIntLoopCounts[ki] + (usize)1; }
+                              preIntScores[ki] = preIntScores[ki] + useW;
+                              hitI = true;
+                              break;
+                            }
+                            ki = ki + (usize)1;
+                          }
+                          if (!hitI && preIntN < 24) {
+                            preIntVals[preIntN] = c.low;
+                            preIntCounts[preIntN] = (usize)1;
+                            preIntLoopCounts[preIntN] = (inLoop[b] > 0) ? ((usize)1) : ((usize)0);
+                            preIntScores[preIntN] = useW;
+                            preIntN = preIntN + (usize)1;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                oi = oi + (usize)1;
+              }
+            }
+          }
+          ii = ii + (usize)1;
+        }
+      }
+      b = b + (usize)1;
+    }
+    bestPreSym := USIZE_MAX;
+    si := (usize)0;
+    while (si < preSymN) {
+      if (preSymCounts[si] >= 4 && (bestPreSym == USIZE_MAX || preSymScores[si] > preSymScores[bestPreSym])) {
+        bestPreSym = si;
+      }
+      si = si + (usize)1;
+    }
+    bestPreInt := USIZE_MAX;
+    ki := (usize)0;
+    while (ki < preIntN) {
+      const qualifiesInt := (preIntCounts[ki] >= 12 && preIntLoopCounts[ki] >= (usize)1)
+      || preIntLoopCounts[ki] >= 4
+        || (!hasCall && canOmitFp && preIntLoopCounts[ki] >= (usize)1 && preIntScores[ki] >= 4);
+      if (qualifiesInt && (bestPreInt == USIZE_MAX || preIntScores[ki] > preIntScores[bestPreInt])) {
+        bestPreInt = ki;
+      }
+      ki = ki + (usize)1;
+    }
+    const prePool: [5]u8 = { 15, 14, 13, 12, 3 };
+    preReservedCount := (usize)0;
+    if (bestPreSym != USIZE_MAX && (bestPreInt == USIZE_MAX || preSymScores[bestPreSym] * 2 >= preIntScores[bestPreInt])) {
+      pi := (usize)0;
+      while (pi < 5) {
+        const pr := prePool[pi];
+        if ((reservedCalleeMask & ((u64)1 << (u64)pr)) == 0) {
+          preHoistedSym = preSymIds[bestPreSym];
+          preHoistedSymReg = pr;
+          reservedCalleeMask = reservedCalleeMask | ((u64)1 << (u64)pr);
+          preReservedCount = preReservedCount + (usize)1;
+          break;
+        }
+        pi = pi + (usize)1;
+      }
+    } else if (bestPreInt != USIZE_MAX) {
+      pi := (usize)0;
+      while (pi < 5) {
+        const pr := prePool[pi];
+        if ((reservedCalleeMask & ((u64)1 << (u64)pr)) == 0) {
+          hasPreHoistedInt = true;
+          preHoistedIntVal = preIntVals[bestPreInt];
+          preHoistedIntReg = pr;
+          reservedCalleeMask = reservedCalleeMask | ((u64)1 << (u64)pr);
+          preReservedCount = preReservedCount + (usize)1;
+          break;
+        }
+        pi = pi + (usize)1;
+      }
+    }
+    // Check switch-table sharing / hot loop switch to decide whether to pre-reserve a jump-table base GPR.
+    swMinArr: [16]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    swSpanArr: [16]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    swArmArr: [16]usize = {
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+    };
+    swCntArr: [16]usize = {
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+      (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0, (usize)0,
+    };
+    swGroupN := (usize)0;
+    eligibleSwTotal := (usize)0;
+    hasLoopSwitch := false;
+    swRank := (usize)0;
+    while (swRank < orderSlice.len) {
+      const sb := orderSlice[swRank];
+      if (visitedSlice[sb] != 0) {
+        const sh := switchTableShape(function, sb);
+        if (sh.eligible) {
+          eligibleSwTotal = eligibleSwTotal + (usize)1;
+          if (inLoop[sb] > 0 && coldSlice[sb] == 0) { hasLoopSwitch = true; }
+          gHit := false;
+          gi := (usize)0;
+          while (gi < swGroupN) {
+            if (swMinArr[gi] == sh.minCase && swSpanArr[gi] == sh.span && swArmArr[gi] == sh.caseCount) {
+              swCntArr[gi] = swCntArr[gi] + (usize)1;
+              gHit = true;
+              break;
+            }
+            gi = gi + (usize)1;
+          }
+          if (!gHit && swGroupN < 16) {
+            swMinArr[swGroupN] = sh.minCase;
+            swSpanArr[swGroupN] = sh.span;
+            swArmArr[swGroupN] = sh.caseCount;
+            swCntArr[swGroupN] = (usize)1;
+            swGroupN = swGroupN + (usize)1;
+          }
+        }
+      }
+      swRank = swRank + (usize)1;
+    }
+    maxSwShapeCount := (usize)0;
+    gi := (usize)0;
+    while (gi < swGroupN) {
+      if (swCntArr[gi] > maxSwShapeCount) { maxSwShapeCount = swCntArr[gi]; }
+      gi = gi + (usize)1;
+    }
+    const hasMassiveSwitchShare := eligibleSwTotal >= 16 && maxSwShapeCount >= 16;
+    const hasLoopRcxClobber := minHeader <= maxLatch && hasPointInRange(clobRcxSlice, minHeader, maxLatch);
+    const wantPreSwitch := (hasMassiveSwitchShare && preReservedCount < 2)
+    || (!hasMassiveSwitchShare && preReservedCount == (usize)0 && hasLoopSwitch && !hasCall && !hasLoopRcxClobber && regCands.len() >= 12);
+    if (wantPreSwitch) {
+      pi := (usize)0;
+      while (pi < 5) {
+        const pr := prePool[pi];
+        if ((reservedCalleeMask & ((u64)1 << (u64)pr)) == 0) {
+          preHoistedSwitchReg = pr;
+          reservedCalleeMask = reservedCalleeMask | ((u64)1 << (u64)pr);
+          preReservedCount = preReservedCount + (usize)1;
+          break;
+        }
+        pi = pi + (usize)1;
+      }
+    }
+  }
+  const webReserved := (canOmitFp) ? (reservedCalleeMask) : (reservedCalleeMask | ((u64)1 << 5));
+
+  // Pre-detect early-return shrink-wrapping candidate (`block 0` pure compare -> single-pred pure
+  // leaf return block, e.g. `12_fib_tree`'s `tree_sum`) so values defined in `leafBlk` avoid
+  // callee-saved GPRs and avoid clobbering live incoming ABI arg registers.
+  shrinkLeafCand := USIZE_MAX;
+  shrinkLeafSide: u8 = 255;
+  shrinkCmpInst := USIZE_MAX;
+  shrinkLeafArgMask: u64 = 0;
+  if (level.isOptimized() && !canOmitFp && !hasDynamicSlot && !hasVaStart && !hasInlineAsm && !hasReturnsTwice && !hasStackIncomingArgs && blockCount >= 3 && !function.result.isVector() && !function.result.isFloat() && function.result.bits <= 64) {
+    const blk0 := function.block((usize)0);
+    const edges0 := blk0.edges.asSlice();
+    if (blk0.exit == BlockExit.Branch && blk0.parameters.len() == (usize)0 && edges0.len >= 2 && edges0[0].arguments.len() == (usize)0 && edges0[1].arguments.len() == (usize)0 && blk0.value != none()) {
+      const c0Idx := (usize)blk0.value;
+      const fusedBr0 := plan.fusedBranchCond.asSlice();
+      if (c0Idx < valueCount && fusedBr0[c0Idx] == 1) {
+        const insts0 := blk0.instructions.asSlice();
+        live0 := (usize)0;
+        onlyCmp := USIZE_MAX;
+        ii0 := (usize)0;
+        while (ii0 < insts0.len) {
+          const inst0 := function.instruction(insts0[ii0]);
+          if (!inst0.removed) {
+            const isSlot0 := match inst0.operation { Operation.SlotStart { .. } => true, Operation.SlotEnd { .. } => true, _ => false };
+            if (isSlot0) {
+              ii0 = ii0 + (usize)1;
+              continue;
+            }
+            live0 = live0 + (usize)1;
+            onlyCmp = insts0[ii0];
+          }
+          ii0 = ii0 + (usize)1;
+        }
+        if (live0 == (usize)1 && onlyCmp != USIZE_MAX) {
+          const cmpInst := function.instruction(onlyCmp);
+          const isCmp0 := match cmpInst.operation { Operation.Compare { .. } => true, _ => false };
+          if (isCmp0) {
+            const cmpOps := function.operandsOf(onlyCmp);
+            if (cmpOps.len >= 2) {
+              const ck := function.value(cmpOps[0]).kind;
+              const op0Ok := function.isBits(cmpOps[0]) || ((usize)cmpOps[0] < valueCount && nativeInSlice[(usize)cmpOps[0]] != 0);
+              const op1Ok := function.isBits(cmpOps[1]) || ((usize)cmpOps[1] < valueCount && nativeInSlice[(usize)cmpOps[1]] != 0);
+              if (!ck.isVector() && !ck.isFloat() && ck.bits <= 64 && op0Ok && op1Ok) {
+                trySide: usize = (usize)0;
+                while (trySide < 2 && shrinkLeafCand == USIZE_MAX) {
+                  const candBlk := edges0[trySide].block;
+                  if (candBlk != (usize)0 && candBlk < blockCount) {
+                    const lblk := function.block(candBlk);
+                    if (lblk.exit == BlockExit.Return && lblk.secondValue == none() && lblk.parameters.len() == (usize)0) {
+                      // Verify `candBlk` has block 0 as its sole predecessor across the CFG.
+                      predCnt := (usize)0;
+                      pb := (usize)0;
+                      while (pb < blockCount && predCnt <= (usize)1) {
+                        const pEdges := function.block(pb).edges.asSlice();
+                        pe := (usize)0;
+                        while (pe < pEdges.len) {
+                          if (pEdges[pe].block == candBlk) { predCnt = predCnt + (usize)1; }
+                          pe = pe + (usize)1;
+                        }
+                        pb = pb + (usize)1;
+                      }
+                      if (predCnt == (usize)1) {
+                        const lInsts := lblk.instructions.asSlice();
+                        lLive := (usize)0;
+                        leafOk := true;
+                        argMask: u64 = 0;
+                        li := (usize)0;
+                        while (li < lInsts.len && leafOk) {
+                          const lId := lInsts[li];
+                          const lInst := function.instruction(lId);
+                          if (!lInst.removed) {
+                            const isSlotL := match lInst.operation { Operation.SlotStart { .. } => true, Operation.SlotEnd { .. } => true, _ => false };
+                            if (isSlotL) {
+                              li = li + (usize)1;
+                              continue;
+                            }
+                            lLive = lLive + (usize)1;
+                            if (lLive > 12 || lInst.kind.isVector() || lInst.kind.isFloat() || lInst.kind.bits > 64) {
+                              leafOk = false;
+                              break;
+                            }
+                            const opSafe := match lInst.operation {
+                              Operation.Binary { operation } => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem && operation != Binary.UMulHi && operation != Binary.SMulHi,
+                              Operation.Negate => true,
+                              Operation.Rotate { .. } => true,
+                              Operation.Cast { operation } => operation != Cast.Bitcast,
+                              Operation.Compare { .. } => true,
+                              Operation.Select => true,
+                              _ => false,
+                            };
+                            if (!opSafe) {
+                              leafOk = false;
+                              break;
+                            }
+                            const lOps := function.operandsOf(lId);
+                            oi := (usize)0;
+                            while (oi < lOps.len) {
+                              const ov := lOps[oi];
+                              if (ov != none()) {
+                                const ok := function.value(ov).kind;
+                                if (ok.isVector() || ok.isFloat() || ok.bits > 64) {
+                                  leafOk = false;
+                                  break;
+                                }
+                                if (function.isConstant(ov)) {
+                                  if (!function.isBits(ov)) {
+                                    leafOk = false;
+                                    break;
+                                  }
+                                } else {
+                                  const oIdx := (usize)ov;
+                                  if (oIdx >= valueCount) {
+                                    leafOk = false;
+                                    break;
+                                  }
+                                  if (nativeInSlice[oIdx] != 0) {
+                                    // Record SysV ABI arg reg for this incoming arg.
+                                    aPos := (usize)0;
+                                    gpK := (usize)0;
+                                    while (aPos < incomingArgs.len) {
+                                      if (incomingArgs[aPos] == ov) {
+                                        const h := sysvCallerHint(gpK);
+                                        if (h < 16) { argMask = argMask | ((u64)1 << (u64)h); }
+                                        break;
+                                      }
+                                      const ak := function.value(incomingArgs[aPos]).kind;
+                                      if (!ak.isVector() && !ak.isFloat() && ak.bits <= 64) { gpK = gpK + (usize)1; }
+                                      aPos = aPos + (usize)1;
+                                    }
+                                  } else if (valDefBlockSlice[oIdx] != candBlk) {
+                                    leafOk = false;
+                                    break;
+                                  }
+                                }
+                              }
+                              oi = oi + (usize)1;
+                            }
+                          }
+                          li = li + (usize)1;
+                        }
+                        if (leafOk && lblk.value != none()) {
+                          const rv := lblk.value;
+                          if (function.isConstant(rv)) {
+                            if (!function.isBits(rv)) { leafOk = false; }
+                          } else {
+                            const rIdx := (usize)rv;
+                            if (rIdx >= valueCount) { leafOk = false; }
+                            else if (nativeInSlice[rIdx] != 0) {
+                              aPos := (usize)0;
+                              gpK := (usize)0;
+                              while (aPos < incomingArgs.len) {
+                                if (incomingArgs[aPos] == rv) {
+                                  const h := sysvCallerHint(gpK);
+                                  if (h < 16) { argMask = argMask | ((u64)1 << (u64)h); }
+                                  break;
+                                }
+                                const ak := function.value(incomingArgs[aPos]).kind;
+                                if (!ak.isVector() && !ak.isFloat() && ak.bits <= 64) { gpK = gpK + (usize)1; }
+                                aPos = aPos + (usize)1;
+                              }
+                            } else if (valDefBlockSlice[rIdx] != candBlk) {
+                              leafOk = false;
+                            }
+                          }
+                        }
+                        if (leafOk) {
+                          shrinkLeafCand = candBlk;
+                          shrinkLeafSide = (u8)trySide;
+                          shrinkCmpInst = onlyCmp;
+                          shrinkLeafArgMask = argMask;
+                        }
+                      }
+                    }
+                  }
+                  trySide = trySide + (usize)1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Values that edges copy into one another across many blocks (an interpreter's stack pointer
+  // and program counter, a block parameter per handler) are given one register per web first.
+  webRegs := Vec<u8>.new(a);
+  if (level.isOptimized()) {
+    webOrder := Vec<usize>.new(a);
+    effUsesList := Vec<usize>.new(a);
+    if (anyZextAlias) {
+      effUsesList = try Vec<usize>.withCapacity(a, valueCount);
+      eu := (usize)0;
+      while (eu < valueCount) {
+        try effUsesList.push(valUsesSlice[eu]);
+        eu = eu + (usize)1;
+      }
+      const effMut := effUsesList.asMutSlice();
+      const zSrcSlW := st.zextAliasSrc.asSlice();
+      eu = (usize)0;
+      while (eu < valueCount) {
+        if (zextAliasSlice[eu] != 0) {
+          const zr := zSrcSlW[eu];
+          if (zr < valueCount) { effMut[zr] = effMut[zr] + valUsesSlice[eu]; }
+        }
+        eu = eu + (usize)1;
+      }
+    }
+    const webUsesSlice := (anyZextAlias) ? (effUsesList.asSlice()) : (valUsesSlice);
+    try planWebRegs(
+      a, function, &regCands, valIvSlice, valWeightSlice, webUsesSlice, clobGpSlice, clobRdxSlice, clobRcxSlice, safeCallEndSlice,
+      webReserved, &mut webRegs, &mut webOrder
+    );
+    if (webOrder.len() > (usize)0) {
+      const chosen := webRegs.asSlice();
+      const sorted := regCands.asSlice();
+      rest := (usize)0;
+      while (rest < sorted.len) {
+        if (chosen[sorted[rest]] == regNone()) { try webOrder.push(sorted[rest]); }
+        rest = rest + (usize)1;
+      }
+      regCands = webOrder;
+    }
+  }
+  const webRegSlice := webRegs.asSlice();
+  const candMut := regCands.asSlice();
+
+  // Caller-saved GPR pool (zero prologue save/restore cost):
+  // r8=8, r9=9, rsi=6, rdi=7, rdx=2, rcx=1.
+  callerRanges0 := Vec<Range>.new(a);
+  callerRanges1 := Vec<Range>.new(a);
+  callerRanges2 := Vec<Range>.new(a);
+  callerRanges3 := Vec<Range>.new(a);
+  callerRanges4 := Vec<Range>.new(a);
+  callerRanges5 := Vec<Range>.new(a);
+
+  // Callee-saved GPR pool: rbx=3, r12=12, r13=13, r14=14, r15=15, plus rbp=5 when `canOmitFp`.
+  const poolRegs: [6]u8 = { 3, 12, 13, 14, 15, 5 };
+  ranges0 := Vec<Range>.new(a);
+  ranges1 := Vec<Range>.new(a);
+  ranges2 := Vec<Range>.new(a);
+  ranges3 := Vec<Range>.new(a);
+  ranges4 := Vec<Range>.new(a);
+  ranges5 := Vec<Range>.new(a);
+  slotWeights: [6]u64 = { 0, 0, 0, 0, 0, 0 };
+  slotMaxWeight: [6]u64 = { 0, 0, 0, 0, 0, 0 };
+  slotCountAssigned: [6]usize = { 0, 0, 0, 0, 0, 0 };
+  const valRegsMut := plan.valueRegs.asMutSlice();
+
+  // The value an operand's register can pass straight on to: the result of the two-address
+  // style instruction where the operand is first and has its last use.
+  passesTo := Vec<usize>.new(a);
+  if (level.isOptimized()) {
+    try fillVec(&mut passesTo, USIZE_MAX, valueCount);
+    const passes := passesTo.asMutSlice();
+    orderAt := (usize)0;
+    while (orderAt < orderSlice.len) {
+      const hintBlock := orderSlice[orderAt];
+      const hintInsts := function.block(hintBlock).instructions.asSlice();
+      hi := (usize)0;
+      while (hi < hintInsts.len) {
+        const hintInst := function.instruction(hintInsts[hi]);
+        const forwards := match hintInst.operation {
+          Operation.Binary { operation } => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem,
+          Operation.Rotate { .. } => true,
+          Operation.Negate => true,
+          Operation.Count { .. } => true,
+          Operation.Cast { .. } => true,
+          Operation.Offset { .. } => true,
+          _ => false,
+        };
+        if (forwards && !hintInst.removed && hintInst.result != none()) {
+          const hintOps := function.operandsOf(hintInsts[hi]);
+          const usePt := bStart[hintBlock] + hi * 2 + (usize)1;
+          if (hintOps.len >= (usize)1 && !function.isConstant(hintOps[0])) {
+            const source := (usize)hintOps[0];
+            if (source < valueCount && valIvSlice[source].end == usePt) {
+              passes[source] = (usize)hintInst.result;
+            }
+          }
+          if (hintOps.len >= 2 && !function.isConstant(hintOps[1])) {
+            const isCommPass := match hintInst.operation {
+              Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+              _ => false,
+            };
+            if (isCommPass) {
+              const source1 := (usize)hintOps[1];
+              if (source1 < valueCount && valIvSlice[source1].end == usePt && passes[source1] == USIZE_MAX) {
+                passes[source1] = (usize)hintInst.result;
+              }
+            }
+          }
+        }
+        hi = hi + (usize)1;
+      }
+      orderAt = orderAt + (usize)1;
+    }
+  }
+  const passesToSlice := passesTo.asSlice();
+
+  const bmi2MulxPtsSlice := st.bmi2MulxPts.asSlice();
+  const bmi2MulxOpsSlice := st.bmi2MulxOps.asSlice();
+  const bmi2MulxHisSlice := st.bmi2MulxHis.asSlice();
+  const varShiftPtsSlice := st.varShiftPts.asSlice();
+  varShiftOps := Vec<usize>.new(a);
+  varShiftRes := Vec<usize>.new(a);
+  if (varShiftPtsSlice.len > (usize)0) {
+    const vsInstsSl := st.varShiftInsts.asSlice();
+    const fKindVs := plan.foldedAddrKind.asSlice();
+    const zSrcVs := st.zextAliasSrc.asSlice();
+    try varShiftOps.reserve(vsInstsSl.len);
+    try varShiftRes.reserve(vsInstsSl.len);
+    vsi := (usize)0;
+    while (vsi < vsInstsSl.len) {
+      const vsInstId := vsInstsSl[vsi];
+      const vsInst := function.instruction(vsInstId);
+      const vsOps := function.operandsOf(vsInstId);
+      effAmt := (vsOps.len >= 2) ? (vsOps[1]) : (none());
+      if (effAmt != none() && !function.isConstant(effAmt)) {
+        const eaI := (usize)effAmt;
+        if (eaI < fKindVs.len && fKindVs[eaI] == 3) {
+          const mProd := function.producerOf(effAmt);
+          if (mProd != USIZE_MAX) {
+            const isAndMask := match function.instruction(mProd).operation { Operation.Binary { operation } => operation == Binary.And, _ => false };
+            if (isAndMask) {
+              const mOps := function.operandsOf(mProd);
+              if (mOps.len >= 2) {
+                if (function.isBits(mOps[1]) && !function.isConstant(mOps[0])) { effAmt = mOps[0]; }
+                else if (function.isBits(mOps[0]) && !function.isConstant(mOps[1])) { effAmt = mOps[1]; }
+              }
+            }
+          }
+        }
+      }
+      amtI := USIZE_MAX;
+      if (effAmt != none() && !function.isConstant(effAmt)) {
+        const rawI := (usize)effAmt;
+        if (rawI < valueCount) {
+          amtI = (zextAliasSlice[rawI] != 0 && zSrcVs[rawI] < valueCount) ? (zSrcVs[rawI]) : (rawI);
+        }
+      }
+      const resI := (vsInst.result != none()) ? ((usize)vsInst.result) : (USIZE_MAX);
+      try varShiftOps.push(amtI);
+      try varShiftRes.push(resI);
+      vsi = vsi + (usize)1;
+    }
+  }
+  const varShiftOpsSlice := varShiftOps.asSlice();
+  const varShiftResSlice := varShiftRes.asSlice();
+  const fMemRdxSlice := plan.foldedMemLoad.asSlice();
+
+  // Track registers already claimed by a value's `phiPeer` or `webRegs` for unallocated candidates
+  // in the same block so un-preferred temporaries in Tier A do not blindly steal them (`OP_get_field`).
+  peerOfHead := Vec<usize>.new(a);
+  peerOfNext := Vec<usize>.new(a);
+  blkWantMask := Vec<u64>.new(a);
+  if (level.isOptimized() && candMut.len >= 2) {
+    peerOfHead = try Vec<usize>.withCapacity(a, valueCount);
+    peerOfNext = try Vec<usize>.withCapacity(a, valueCount);
+    blkWantMask = try Vec<u64>.withCapacity(a, blockCount);
+    try fillVec(&mut peerOfHead, USIZE_MAX, valueCount);
+    try fillVec(&mut peerOfNext, USIZE_MAX, valueCount);
+    try fillVec(&mut blkWantMask, (u64)0, blockCount);
+    const pHeadMut := peerOfHead.asMutSlice();
+    const pNextMut := peerOfNext.asMutSlice();
+    const bWantInit := blkWantMask.asMutSlice();
+    piW := (usize)0;
+    while (piW < candMut.len) {
+      const u := candMut[piW];
+      if (u < valueCount) {
+        const p := phiPeerSlice[u];
+        if (p != USIZE_MAX && p < valueCount && p != u) {
+          pNextMut[u] = pHeadMut[p];
+          pHeadMut[p] = u;
+        }
+        if (u < webRegSlice.len && webRegSlice[u] < 16) {
+          const ub := valDefBlockSlice[u];
+          if (ub < blockCount) {
+            bWantInit[ub] = bWantInit[ub] | ((u64)1 << (u64)webRegSlice[u]);
+          }
+        }
+      }
+      piW = piW + (usize)1;
+    }
+  }
+  const peerHeadSlice := peerOfHead.asSlice();
+  const peerNextSlice := peerOfNext.asSlice();
+  const blkWantMut := blkWantMask.asMutSlice();
+
+  // Track 2B: Precompute per-block `clobGp` flags and per-value `(useBlk, usePt)` CSR so
+  // values whose flat linear interval only spans a sibling/deferred cold call (`OP_get_field`
+  // `val2`) can prove `canCallerFree = true` via bounded CFG backward-BFS (cap 64 blocks).
+  const hasCfgClob := level.isOptimized() && clobGpSlice.len > (usize)0 && rtPtSlice.len == (usize)0
+    && blockCount >= 3 && st.predStart.len() > blockCount;
+  cfgBlockClob := Vec<u8>.new(a);
+  valNoCfgExact := Vec<u8>.new(a);
+  cfgUseStart := Vec<usize>.new(a);
+  cfgUseBlk := Vec<usize>.new(a);
+  cfgUsePt := Vec<usize>.new(a);
+  cfgVisStamp := Vec<usize>.new(a);
+  if (hasCfgClob) {
+    cfgBlockClob = try Vec<u8>.withCapacity(a, blockCount);
+    valNoCfgExact = try Vec<u8>.withCapacity(a, valueCount);
+    cfgUseStart = try Vec<usize>.withCapacity(a, valueCount + (usize)1);
+    cfgVisStamp = try Vec<usize>.withCapacity(a, blockCount);
+    try fillVec(&mut cfgBlockClob, (u8)0, blockCount);
+    try fillVec(&mut valNoCfgExact, (u8)0, valueCount);
+    try fillVec(&mut cfgUseStart, (usize)0, valueCount + (usize)1);
+    try fillVec(&mut cfgVisStamp, (usize)0, blockCount);
+    const cfgBlkClobMut := cfgBlockClob.asMutSlice();
+    const noCfgMut := valNoCfgExact.asMutSlice();
+    const useCntMut := cfgUseStart.asMutSlice();
+    const fKindCfg := plan.foldedAddrKind.asSlice();
+    const fBaseCfg := plan.foldedAddrBase.asSlice();
+    const fIdxCfg := plan.foldedAddrIndex.asSlice();
+    const fRmwCfg := plan.foldedRmwVal.asSlice();
+    const fNotCfg := plan.fusedNot.asSlice();
+    const fTrCfg := plan.fusedTrunc.asSlice();
+    const fBrCfg := plan.fusedBranchCond.asSlice();
+    const fSelCfg := plan.fusedSelectCond.asSlice();
+    const fCallSCfg := plan.fusedCallStores.asSlice();
+    const fLeaSCfg := plan.foldedLeaScale.asSlice();
+    const fLeaBCfg := plan.foldedLeaBase.asSlice();
+    const fLeaICfg := plan.foldedLeaIndex.asSlice();
+    const zSrcCfg := st.zextAliasSrc.asSlice();
+    uv := (usize)0;
+    while (uv < valueCount) {
+      if (fKindCfg[uv] != 0) {
+        const fb := fBaseCfg[uv];
+        if (fb != none() && !function.isConstant(fb) && (usize)fb < valueCount) {
+          const fbI := (usize)fb;
+          const effFb := (zextAliasSlice[fbI] != 0 && zSrcCfg[fbI] < valueCount) ? (zSrcCfg[fbI]) : (fbI);
+          noCfgMut[effFb] = 1;
+        }
+        const fi := fIdxCfg[uv];
+        if (fi != none() && !function.isConstant(fi) && (usize)fi < valueCount) {
+          const fiI := (usize)fi;
+          const effFi := (zextAliasSlice[fiI] != 0 && zSrcCfg[fiI] < valueCount) ? (zSrcCfg[fiI]) : (fiI);
+          noCfgMut[effFi] = 1;
+        }
+      }
+      if (uv < fLeaSCfg.len && fLeaSCfg[uv] != 0) {
+        const lb := fLeaBCfg[uv];
+        if (lb != none() && !function.isConstant(lb) && (usize)lb < valueCount) {
+          const lbI := (usize)lb;
+          const effLb := (zextAliasSlice[lbI] != 0 && zSrcCfg[lbI] < valueCount) ? (zSrcCfg[lbI]) : (lbI);
+          noCfgMut[effLb] = 1;
+        }
+        const li := fLeaICfg[uv];
+        if (li != none() && !function.isConstant(li) && (usize)li < valueCount) {
+          const liI := (usize)li;
+          const effLi := (zextAliasSlice[liI] != 0 && zSrcCfg[liI] < valueCount) ? (zSrcCfg[liI]) : (liI);
+          noCfgMut[effLi] = 1;
+        }
+      }
+      uv = uv + (usize)1;
+    }
+    cb := (usize)0;
+    while (cb < blockCount) {
+      if (visitedSlice[cb] != 0) {
+        if (hasPointInRange(clobGpSlice, bStart[cb], bExit[cb])) {
+          cfgBlkClobMut[cb] = 1;
+        }
+        const blkG := function.block(cb);
+        const instsG := blkG.instructions.asSlice();
+        gi := (usize)0;
+        while (gi < instsG.len) {
+          const gInst := function.instruction(instsG[gi]);
+          if (!gInst.removed) {
+            isZextDef := false;
+            isOtherFold := false;
+            if (gInst.result != none()) {
+              const r0 := (usize)gInst.result;
+              if (r0 < valueCount) {
+                if (zextAliasSlice[r0] != 0) {
+                  isZextDef = true;
+                } else if (fKindCfg[r0] != 0 || fMemRdxSlice[r0] != 0 || fRmwCfg[r0] != 0 || fNotCfg[r0] != 0
+                  || fTrCfg[r0] != 0 || fusedLoadBytesMut[r0] != 0 || fCallSCfg[r0] != 0
+                  || (r0 < mulPairRoleSlice.len && mulPairRoleSlice[r0] != 0)
+                  || (r0 < fusedCarryRoleSlice.len && fusedCarryRoleSlice[r0] != 0)
+                  || (r0 < vec8PairRoleSlice.len && vec8PairRoleSlice[r0] != 0)
+                  || (r0 < fLeaSCfg.len && fLeaSCfg[r0] != 0)) {
+                  isOtherFold = true;
+                }
+                if (!isZextDef && !isOtherFold && gInst.resultCount() >= 2 && r0 + (usize)1 < valueCount) {
+                  const r1 := r0 + (usize)1;
+                  if (r1 < fusedCarryRoleSlice.len && fusedCarryRoleSlice[r1] != 0) {
+                    isOtherFold = true;
+                  }
+                }
+              }
+            }
+            if (!isZextDef) {
+              const gOps := function.operandsOf(instsG[gi]);
+              oi := (usize)0;
+              while (oi < gOps.len) {
+                const ov := gOps[oi];
+                if (ov != none() && !function.isConstant(ov)) {
+                  const oI := (usize)ov;
+                  if (oI < valueCount) {
+                    const effI := (zextAliasSlice[oI] != 0 && zSrcCfg[oI] < valueCount) ? (zSrcCfg[oI]) : (oI);
+                    if (isOtherFold) {
+                      noCfgMut[effI] = 1;
+                    } else {
+                      useCntMut[effI] = useCntMut[effI] + (usize)1;
+                    }
+                  }
+                }
+                oi = oi + (usize)1;
+              }
+            }
+          }
+          gi = gi + (usize)1;
+        }
+        const exitValsG: [4]u64 = { blkG.value, blkG.secondValue, blkG.thirdValue, blkG.fourthValue };
+        evi := (usize)0;
+        while (evi < 4) {
+          const ev := exitValsG[evi];
+          if (ev != none() && !function.isConstant(ev)) {
+            const bvI := (usize)ev;
+            if (bvI < valueCount) {
+              const effB := (zextAliasSlice[bvI] != 0 && zSrcCfg[bvI] < valueCount) ? (zSrcCfg[bvI]) : (bvI);
+              useCntMut[effB] = useCntMut[effB] + (usize)1;
+            }
+          }
+          evi = evi + (usize)1;
+        }
+        const gEdges := blkG.edges.asSlice();
+        ei := (usize)0;
+        while (ei < gEdges.len) {
+          const eArgsG := gEdges[ei].arguments.asSlice();
+          ai := (usize)0;
+          while (ai < eArgsG.len) {
+            const av := eArgsG[ai];
+            if (av != none() && !function.isConstant(av)) {
+              const aI := (usize)av;
+              if (aI < valueCount) {
+                const effA := (zextAliasSlice[aI] != 0 && zSrcCfg[aI] < valueCount) ? (zSrcCfg[aI]) : (aI);
+                useCntMut[effA] = useCntMut[effA] + (usize)1;
+              }
+            }
+            ai = ai + (usize)1;
+          }
+          ei = ei + (usize)1;
+        }
+      }
+      cb = cb + (usize)1;
+    }
+    cfgCursor := try Vec<usize>.withCapacity(a, valueCount);
+    totCfgUses := (usize)0;
+    uv = (usize)0;
+    while (uv < valueCount) {
+      const cN := useCntMut[uv];
+      useCntMut[uv] = totCfgUses;
+      try cfgCursor.push(totCfgUses);
+      totCfgUses = totCfgUses + cN;
+      uv = uv + (usize)1;
+    }
+    useCntMut[valueCount] = totCfgUses;
+    cfgUseBlk = try Vec<usize>.withCapacity(a, totCfgUses);
+    cfgUsePt = try Vec<usize>.withCapacity(a, totCfgUses);
+    try fillVec(&mut cfgUseBlk, (usize)0, totCfgUses);
+    try fillVec(&mut cfgUsePt, (usize)0, totCfgUses);
+    const curMut := cfgCursor.asMutSlice();
+    const uBlkMut := cfgUseBlk.asMutSlice();
+    const uPtMut := cfgUsePt.asMutSlice();
+    cb = (usize)0;
+    while (cb < blockCount) {
+      if (visitedSlice[cb] != 0) {
+        const blkG := function.block(cb);
+        const instsG := blkG.instructions.asSlice();
+        const bEntG := bStart[cb];
+        const bExG := bExit[cb];
+        gi := (usize)0;
+        while (gi < instsG.len) {
+          const gInst := function.instruction(instsG[gi]);
+          if (!gInst.removed) {
+            isZextDef := false;
+            isOtherFold := false;
+            isFusedEnd := false;
+            if (gInst.result != none()) {
+              const r0 := (usize)gInst.result;
+              if (r0 < valueCount) {
+                if (zextAliasSlice[r0] != 0) {
+                  isZextDef = true;
+                } else if (fKindCfg[r0] != 0 || fMemRdxSlice[r0] != 0 || fRmwCfg[r0] != 0 || fNotCfg[r0] != 0
+                  || fTrCfg[r0] != 0 || fusedLoadBytesMut[r0] != 0 || fCallSCfg[r0] != 0
+                  || (r0 < mulPairRoleSlice.len && mulPairRoleSlice[r0] != 0)
+                  || (r0 < fusedCarryRoleSlice.len && fusedCarryRoleSlice[r0] != 0)
+                  || (r0 < vec8PairRoleSlice.len && vec8PairRoleSlice[r0] != 0)
+                  || (r0 < fLeaSCfg.len && fLeaSCfg[r0] != 0)) {
+                  isOtherFold = true;
+                } else {
+                  if (fBrCfg[r0] != 0 || fSelCfg[r0] != 0) { isFusedEnd = true; }
+                  if (gInst.resultCount() >= 2 && r0 + (usize)1 < valueCount) {
+                    const r1 := r0 + (usize)1;
+                    if (r1 < fusedCarryRoleSlice.len && fusedCarryRoleSlice[r1] != 0) {
+                      isOtherFold = true;
+                    } else if (fBrCfg[r1] != 0) {
+                      isFusedEnd = true;
+                    }
+                  }
+                }
+              }
+            }
+            if (!isZextDef && !isOtherFold) {
+              const uPtG := (isFusedEnd) ? (bExG) : (bEntG + gi * 2 + (usize)1);
+              const gOps := function.operandsOf(instsG[gi]);
+              oi := (usize)0;
+              while (oi < gOps.len) {
+                const ov := gOps[oi];
+                if (ov != none() && !function.isConstant(ov)) {
+                  const oI := (usize)ov;
+                  if (oI < valueCount) {
+                    const effI := (zextAliasSlice[oI] != 0 && zSrcCfg[oI] < valueCount) ? (zSrcCfg[oI]) : (oI);
+                    const pos := curMut[effI];
+                    uBlkMut[pos] = cb;
+                    uPtMut[pos] = uPtG;
+                    curMut[effI] = pos + (usize)1;
+                  }
+                }
+                oi = oi + (usize)1;
+              }
+            }
+          }
+          gi = gi + (usize)1;
+        }
+        const exitValsG2: [4]u64 = { blkG.value, blkG.secondValue, blkG.thirdValue, blkG.fourthValue };
+        evi2 := (usize)0;
+        while (evi2 < 4) {
+          const ev := exitValsG2[evi2];
+          if (ev != none() && !function.isConstant(ev)) {
+            const bvI := (usize)ev;
+            if (bvI < valueCount) {
+              const effB := (zextAliasSlice[bvI] != 0 && zSrcCfg[bvI] < valueCount) ? (zSrcCfg[bvI]) : (bvI);
+              const pos := curMut[effB];
+              uBlkMut[pos] = cb;
+              uPtMut[pos] = bExG;
+              curMut[effB] = pos + (usize)1;
+            }
+          }
+          evi2 = evi2 + (usize)1;
+        }
+        const gEdges := blkG.edges.asSlice();
+        ei := (usize)0;
+        while (ei < gEdges.len) {
+          const eArgsG := gEdges[ei].arguments.asSlice();
+          ai := (usize)0;
+          while (ai < eArgsG.len) {
+            const av := eArgsG[ai];
+            if (av != none() && !function.isConstant(av)) {
+              const aI := (usize)av;
+              if (aI < valueCount) {
+                const effA := (zextAliasSlice[aI] != 0 && zSrcCfg[aI] < valueCount) ? (zSrcCfg[aI]) : (aI);
+                const pos := curMut[effA];
+                uBlkMut[pos] = cb;
+                uPtMut[pos] = bExG;
+                curMut[effA] = pos + (usize)1;
+              }
+            }
+            ai = ai + (usize)1;
+          }
+          ei = ei + (usize)1;
+        }
+      }
+      cb = cb + (usize)1;
+    }
+  }
+  const cfgBlkClobSl := cfgBlockClob.asSlice();
+  const valNoCfgExactSl := valNoCfgExact.asSlice();
+  const cfgUseStartSl := cfgUseStart.asSlice();
+  const cfgUseBlkSl := cfgUseBlk.asSlice();
+  const cfgUsePtSl := cfgUsePt.asSlice();
+  const predStartCfgSl := st.predStart.asSlice();
+  const predListCfgSl := st.predList.asSlice();
+  const cfgVisStampMut := cfgVisStamp.asMutSlice();
+  cfgEpoch := (usize)0;
+
+  cIdx := (usize)0;
+  while (cIdx < candMut.len) {
+    const idx := candMut[cIdx];
+    const iv := valIvSlice[idx];
+    assigned := false;
+    const checkLo := iv.start;
+    const endsAtSafeCallGp := iv.end > (usize)0 && hasPointInRange(safeCallEndSlice, iv.end, iv.end);
+    const endsAtSafeRcx := iv.end > (usize)0 && hasPointInRange(safeRcxEndSlice, iv.end, iv.end);
+    const checkHi := (endsAtSafeCallGp) ? (iv.end - (usize)1) : (iv.end);
+    const rcxCheckHi := (endsAtSafeCallGp || endsAtSafeRcx) ? (iv.end - (usize)1) : (iv.end);
+    canCallerFree := !hasPointInRange(clobGpSlice, checkLo, checkHi);
+    if (!canCallerFree && hasCfgClob && valNoCfgExactSl[idx] == 0) {
+      dBlk := USIZE_MAX;
+      dPt := (usize)0;
+      if (valDefBlockSlice[idx] != USIZE_MAX) {
+        dBlk = valDefBlockSlice[idx];
+        dPt = valDefPtPre[idx];
+      } else {
+        const vInfo := function.value((u64)idx);
+        if (vInfo.definition == Definition.Parameter) {
+          dBlk = vInfo.owner;
+          if (dBlk < blockCount) { dPt = bStart[dBlk]; }
+        } else if (vInfo.definition == Definition.Argument && predStartCfgSl[(usize)0] == predStartCfgSl[(usize)1]) {
+          dBlk = (usize)0;
+          dPt = (usize)0;
+        }
+      }
+      if (dBlk < blockCount && visitedSlice[dBlk] != 0) {
+        canCallerFree = isCfgClobberFreeGp(
+          dBlk,
+          dPt,
+          cfgUseStartSl[idx],
+          cfgUseStartSl[idx + (usize)1],
+          cfgUseBlkSl,
+          cfgUsePtSl,
+          bStart,
+          bExit,
+          clobGpSlice,
+          safeCallEndSlice,
+          cfgBlkClobSl,
+          predStartCfgSl,
+          predListCfgSl,
+          cfgVisStampMut,
+          &mut cfgEpoch
+        );
+      }
+    }
+    const effClobRdx := (canCallerFree) ? (nonCallClobRdxSlice) : (clobRdxSlice);
+    canRdxFree := !hasPointInRange(effClobRdx, checkLo, checkHi);
+    if (!canRdxFree && hasBmi2 && bmi2MulxPtsSlice.len > (usize)0 && canCallerFree
+      && fMemRdxSlice[idx] == 0 && slotIdxSlice[idx] == USIZE_MAX) {
+      allMulxSelf := true;
+      ciR := (usize)0;
+      while (ciR < effClobRdx.len && allMulxSelf) {
+        const cp := effClobRdx[ciR];
+        if (cp >= checkLo && cp <= checkHi) {
+          hitM := false;
+          mi := (usize)0;
+          while (mi < bmi2MulxPtsSlice.len) {
+            if (bmi2MulxPtsSlice[mi] == cp && bmi2MulxOpsSlice[mi] == idx) {
+              const hiI := bmi2MulxHisSlice[mi];
+              if (hiI >= mulPairRoleSlice.len || mulPairRoleSlice[hiI] == 0) {
+                hitM = true;
+                break;
+              }
+            }
+            mi = mi + (usize)1;
+          }
+          if (!hitM) { allMulxSelf = false; }
+        }
+        ciR = ciR + (usize)1;
+      }
+      if (allMulxSelf) { canRdxFree = true; }
+    }
+    const effClobRcx := (canCallerFree) ? (nonCallClobRcxSlice) : (clobRcxSlice);
+    canRcxFree := !hasPointInRange(effClobRcx, checkLo, rcxCheckHi);
+    isSelfShiftRcx := false;
+    if (!canRcxFree && varShiftPtsSlice.len > (usize)0 && canCallerFree
+      && fMemRdxSlice[idx] == 0 && slotIdxSlice[idx] == USIZE_MAX) {
+      allShiftSelf := true;
+      ciC := (usize)0;
+      while (ciC < effClobRcx.len && allShiftSelf) {
+        const cp := effClobRcx[ciC];
+        if (cp >= checkLo && cp <= rcxCheckHi) {
+          hitS := false;
+          si := (usize)0;
+          while (si < varShiftPtsSlice.len) {
+            if (varShiftPtsSlice[si] == cp && varShiftOpsSlice[si] == idx && varShiftResSlice[si] != idx) {
+              hitS = true;
+              break;
+            }
+            si = si + (usize)1;
+          }
+          if (!hitS) { allShiftSelf = false; }
+        }
+        ciC = ciC + (usize)1;
+      }
+      if (allShiftSelf) {
+        canRcxFree = true;
+        isSelfShiftRcx = true;
+      }
+    }
+    const canCallerCold := allowColdCallSave && coldCallSlice.len > (usize)0 && valWeightSlice[idx] >= 16 && !hasPointInRange(hardClobGpSlice, checkLo, checkHi);
+    const canRdxCold := allowColdCallSave && coldCallSlice.len > (usize)0 && valWeightSlice[idx] >= 16 && !hasPointInRange(hardClobRdxSlice, checkLo, checkHi);
+    const canRcxCold := allowColdCallSave && coldCallSlice.len > (usize)0 && valWeightSlice[idx] >= 16 && !hasPointInRange(hardClobRcxSlice, checkLo, rcxCheckHi);
+
+    const isLeafVal := shrinkLeafCand != USIZE_MAX && valDefBlockSlice[idx] == shrinkLeafCand;
+    const leafArgMask: u64 = (isLeafVal) ? (shrinkLeafArgMask) : (0);
+    // Speed-mode 2-address & phi affinity hint: coalesce with an already-assigned phi partner
+    // or 2-address source operand (trying commutative `op1` when `op0` is still live), allowing
+    // safe register reuse when the 2-address source operand's live range ends at `iv.start`.
+    if (level.isOptimized()) {
+      affReg: u8 = regNone();
+      affTouch := false;
+      affReg2: u8 = regNone();
+      affTouch2 := false;
+      const peer := phiPeerSlice[idx];
+      if (hasBmi2 && prefCallerSlice[idx] == 2 && canRdxFree) {
+        affReg = 2;
+      } else if (isSelfShiftRcx && canRcxFree) {
+        affReg = 1;
+        if (idx < webRegSlice.len && webRegSlice[idx] != regNone() && webRegSlice[idx] != 1) {
+          affReg2 = webRegSlice[idx];
+        } else if (peer != USIZE_MAX && peer < valueCount && valRegsMut[peer] != regNone() && valRegsMut[peer] != 1) {
+          affReg2 = valRegsMut[peer];
+        }
+      } else if (idx < webRegSlice.len && webRegSlice[idx] != regNone()) {
+        affReg = webRegSlice[idx];
+        if (peer != USIZE_MAX && peer < valueCount && valRegsMut[peer] != regNone() && valRegsMut[peer] != affReg) {
+          affReg2 = valRegsMut[peer];
+        }
+      } else if (peer != USIZE_MAX && peer < valueCount && valRegsMut[peer] != regNone()) {
+        affReg = valRegsMut[peer];
+      }
+      const prod := function.producerOf((u64)idx);
+      if (prod != USIZE_MAX) {
+        const pInst := function.instruction(prod);
+        const pOps := function.operandsOf(prod);
+        const try2Addr := match pInst.operation {
+          Operation.Binary { .. } => true,
+          Operation.Rotate { .. } => true,
+          Operation.Negate => true,
+          Operation.Cast { .. } => true,
+          Operation.Overflow { .. } => true,
+          Operation.Offset { .. } => true,
+          Operation.Index => true,
+          _ => false,
+        };
+        const safeTouch0 := pInst.resultCount() == (usize)1 && match pInst.operation {
+          Operation.Binary { operation } => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem && operation != Binary.UMulHi && operation != Binary.SMulHi,
+          Operation.Rotate { .. } => true,
+          Operation.Negate => true,
+          Operation.Cast { .. } => pOps.len >= (usize)1 && !function.value(pOps[0]).kind.isFloat() && !function.value(pOps[0]).kind.isVector(),
+          Operation.Offset { .. } => true,
+          _ => false,
+        };
+        const isVarShiftOp := match pInst.operation {
+          Operation.Binary { operation } => (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) && (pOps.len < 2 || !function.isBits(pOps[1])),
+          Operation.Rotate { .. } => pOps.len < 2 || !function.isBits(pOps[1]),
+          _ => false,
+        };
+        if (try2Addr && pOps.len >= (usize)1) {
+          const op0 := pOps[0];
+          if (!function.isConstant(op0)) {
+            const o0 := (usize)op0;
+            if (o0 < valueCount && valRegsMut[o0] != regNone()) {
+              const canT0 := safeTouch0 && (!isVarShiftOp || valRegsMut[o0] != 1) && iv.end > iv.start && valIvSlice[o0].end == iv.start;
+              if (affReg == regNone()) {
+                affReg = valRegsMut[o0];
+                affTouch = canT0;
+              } else if (valRegsMut[o0] == affReg) {
+                if (canT0) { affTouch = true; }
+              } else if (affReg2 == regNone()) {
+                affReg2 = valRegsMut[o0];
+                affTouch2 = canT0;
+              }
+            }
+          }
+          if (pOps.len >= 2) {
+            const isCommBin := match pInst.operation {
+              Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+              _ => false,
+            };
+            const isComm := isCommBin || match pInst.operation {
+              Operation.Overflow { operation, .. } => operation == Binary.Add || operation == Binary.Mul,
+              _ => false,
+            };
+            if (isComm && !function.isConstant(pOps[1])) {
+              const o1 := (usize)pOps[1];
+              if (o1 < valueCount && valRegsMut[o1] != regNone()) {
+                const canT1 := isCommBin && pInst.resultCount() == (usize)1 && iv.end > iv.start && valIvSlice[o1].end == iv.start;
+                if (affReg == regNone()) {
+                  affReg = valRegsMut[o1];
+                  affTouch = canT1;
+                } else if (valRegsMut[o1] == affReg) {
+                  if (canT1) { affTouch = true; }
+                } else if (affReg2 == regNone()) {
+                  affReg2 = valRegsMut[o1];
+                  affTouch2 = canT1;
+                }
+              }
+            }
+          }
+        }
+      }
+      const passed := passesToSlice[idx];
+      if (passed != USIZE_MAX && passed < valueCount && valRegsMut[passed] != regNone()) {
+        if (affReg == regNone()) {
+          affReg = valRegsMut[passed];
+        } else if (affReg2 == regNone() && valRegsMut[passed] != affReg) {
+          affReg2 = valRegsMut[passed];
+        }
+      }
+      affTry := (usize)0;
+      while (affTry < 2 && !assigned) {
+        const tryAff := (affTry == (usize)0) ? (affReg) : (affReg2);
+        const tryTouch := (affTry == (usize)0) ? (affTouch) : (affTouch2);
+        if (tryAff != regNone() && (leafArgMask & ((u64)1 << (u64)tryAff)) == 0) {
+          if (tryAff == 8 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges0, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 8;
+            assigned = true;
+          } else if (tryAff == 9 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges1, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 9;
+            assigned = true;
+          } else if (tryAff == 6 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges2, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 6;
+            assigned = true;
+          } else if (tryAff == 7 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges3, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 7;
+            assigned = true;
+          } else if (tryAff == 2 && (canRdxFree || canRdxCold) && try tryAssignRegTouch(&mut callerRanges4, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 2;
+            assigned = true;
+          } else if (tryAff == 1 && (canRcxFree || canRcxCold) && try tryAssignRegTouch(&mut callerRanges5, iv.start, iv.end, tryTouch)) {
+            valRegsMut[idx] = 1;
+            assigned = true;
+          } else if (!isLeafVal && valWeightSlice[idx] >= 1) {
+            if (tryAff == 3 && (reservedCalleeMask & ((u64)1 << 3)) == 0 && try tryAssignRegTouch(&mut ranges0, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 3;
+              slotWeights[0] = slotWeights[0] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[0]) { slotMaxWeight[0] = valWeightSlice[idx]; }
+              slotCountAssigned[0] = slotCountAssigned[0] + (usize)1;
+              assigned = true;
+            } else if (tryAff == 12 && (reservedCalleeMask & ((u64)1 << 12)) == 0 && try tryAssignRegTouch(&mut ranges1, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 12;
+              slotWeights[1] = slotWeights[1] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[1]) { slotMaxWeight[1] = valWeightSlice[idx]; }
+              slotCountAssigned[1] = slotCountAssigned[1] + (usize)1;
+              assigned = true;
+            } else if (tryAff == 13 && (reservedCalleeMask & ((u64)1 << 13)) == 0 && try tryAssignRegTouch(&mut ranges2, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 13;
+              slotWeights[2] = slotWeights[2] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[2]) { slotMaxWeight[2] = valWeightSlice[idx]; }
+              slotCountAssigned[2] = slotCountAssigned[2] + (usize)1;
+              assigned = true;
+            } else if (tryAff == 14 && (reservedCalleeMask & ((u64)1 << 14)) == 0 && try tryAssignRegTouch(&mut ranges3, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 14;
+              slotWeights[3] = slotWeights[3] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[3]) { slotMaxWeight[3] = valWeightSlice[idx]; }
+              slotCountAssigned[3] = slotCountAssigned[3] + (usize)1;
+              assigned = true;
+            } else if (tryAff == 15 && (reservedCalleeMask & ((u64)1 << 15)) == 0 && try tryAssignRegTouch(&mut ranges4, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 15;
+              slotWeights[4] = slotWeights[4] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[4]) { slotMaxWeight[4] = valWeightSlice[idx]; }
+              slotCountAssigned[4] = slotCountAssigned[4] + (usize)1;
+              assigned = true;
+            } else if (tryAff == 5 && canOmitFp && (reservedCalleeMask & ((u64)1 << 5)) == 0 && try tryAssignRegTouch(&mut ranges5, iv.start, iv.end, tryTouch)) {
+              valRegsMut[idx] = 5;
+              slotWeights[5] = slotWeights[5] + valWeightSlice[idx];
+              if (valWeightSlice[idx] > slotMaxWeight[5]) { slotMaxWeight[5] = valWeightSlice[idx]; }
+              slotCountAssigned[5] = slotCountAssigned[5] + (usize)1;
+              assigned = true;
+            }
+          }
+        }
+        affTry = affTry + (usize)1;
+      }
+    }
+
+    // Tier A: Zero-cost caller-saved GPRs (`r8, r9, rsi, rdi`, plus `rdx, rcx` when unclobbered).
+    // Under SSE2 (`!hasBmi2`), in hot loop blocks with `>= 2` variable shifts (`14_radix_sort`
+    // scatter loop), defer `%rcx` until after Tier B for non-shift-count values so `lastRcxVal`
+    // stays intact across consecutive `shl/shr/sar %cl` instructions without causing spills.
+    const deferRcx := level.isOptimized() && !hasBmi2 && !isSelfShiftRcx && prefCallerSlice[idx] != 1
+      && !isLeafVal && valWeightSlice[idx] >= 16
+      && valDefBlockSlice[idx] < blkVarShiftSlice.len && blkVarShiftSlice[valDefBlockSlice[idx]] >= 2;
+    if (!assigned) {
+      const pref := (isSelfShiftRcx) ? (1) : (prefCallerSlice[idx]);
+      if (canCallerFree) {
+        if (pref == 8 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+          valRegsMut[idx] = 8;
+          assigned = true;
+        }
+        else if (pref == 9 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+          valRegsMut[idx] = 9;
+          assigned = true;
+        }
+        else if (pref == 6 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+          valRegsMut[idx] = 6;
+          assigned = true;
+        }
+        else if (pref == 7 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+          valRegsMut[idx] = 7;
+          assigned = true;
+        }
+      }
+      if (!assigned && pref == 2 && canRdxFree && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+        valRegsMut[idx] = 2;
+        assigned = true;
+      }
+      if (!assigned && pref == 1 && canRcxFree && (leafArgMask & ((u64)1 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+        valRegsMut[idx] = 1;
+        assigned = true;
+      }
+      const defBlkA := valDefBlockSlice[idx];
+      const avoidMaskA: u64 = (!assigned && defBlkA < blkWantMut.len) ? (blkWantMut[defBlkA]) : (0);
+      if (!assigned && avoidMaskA != 0) {
+        const banA := leafArgMask | avoidMaskA;
+        if (canCallerFree) {
+          if (!assigned && (banA & ((u64)1 << 8)) == 0 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+            valRegsMut[idx] = 8;
+            assigned = true;
+          }
+          if (!assigned && (banA & ((u64)1 << 9)) == 0 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+            valRegsMut[idx] = 9;
+            assigned = true;
+          }
+          if (!assigned && (banA & ((u64)1 << 6)) == 0 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+            valRegsMut[idx] = 6;
+            assigned = true;
+          }
+          if (!assigned && (banA & ((u64)1 << 7)) == 0 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+            valRegsMut[idx] = 7;
+            assigned = true;
+          }
+        }
+        if (!assigned && canRdxFree && (banA & ((u64)1 << 2)) == 0 && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+          valRegsMut[idx] = 2;
+          assigned = true;
+        }
+        if (!assigned && !deferRcx && canRcxFree && (banA & ((u64)1 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+          valRegsMut[idx] = 1;
+          assigned = true;
+        }
+      }
+      if (!assigned && canCallerFree) {
+        if (!assigned && (leafArgMask & ((u64)1 << 8)) == 0 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+          valRegsMut[idx] = 8;
+          assigned = true;
+        }
+        if (!assigned && (leafArgMask & ((u64)1 << 9)) == 0 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+          valRegsMut[idx] = 9;
+          assigned = true;
+        }
+        if (!assigned && (leafArgMask & ((u64)1 << 6)) == 0 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+          valRegsMut[idx] = 6;
+          assigned = true;
+        }
+        if (!assigned && (leafArgMask & ((u64)1 << 7)) == 0 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+          valRegsMut[idx] = 7;
+          assigned = true;
+        }
+      }
+      if (!assigned && canRdxFree && (leafArgMask & ((u64)1 << 2)) == 0 && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+        valRegsMut[idx] = 2;
+        assigned = true;
+      }
+      if (!assigned && !deferRcx && canRcxFree && (leafArgMask & ((u64)1 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+        valRegsMut[idx] = 1;
+        assigned = true;
+      }
+    }
+    // Tier B: Callee-saved GPRs (`rbx, r12..r15`).
+    const minCalleeWeight: u64 = (level.isOptimized()) ? (1) : (2);
+    if (!assigned && !isLeafVal && valWeightSlice[idx] >= minCalleeWeight) {
+      if (!assigned && (reservedCalleeMask & ((u64)1 << 3)) == 0) {
+        if (try tryAssignReg(&mut ranges0, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[0];
+          slotWeights[0] = slotWeights[0] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[0]) { slotMaxWeight[0] = valWeightSlice[idx]; }
+          slotCountAssigned[0] = slotCountAssigned[0] + (usize)1;
+          assigned = true;
+        }
+      }
+      if (!assigned && (reservedCalleeMask & ((u64)1 << 12)) == 0) {
+        if (try tryAssignReg(&mut ranges1, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[1];
+          slotWeights[1] = slotWeights[1] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[1]) { slotMaxWeight[1] = valWeightSlice[idx]; }
+          slotCountAssigned[1] = slotCountAssigned[1] + (usize)1;
+          assigned = true;
+        }
+      }
+      if (!assigned && (reservedCalleeMask & ((u64)1 << 13)) == 0) {
+        if (try tryAssignReg(&mut ranges2, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[2];
+          slotWeights[2] = slotWeights[2] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[2]) { slotMaxWeight[2] = valWeightSlice[idx]; }
+          slotCountAssigned[2] = slotCountAssigned[2] + (usize)1;
+          assigned = true;
+        }
+      }
+      if (!assigned && (reservedCalleeMask & ((u64)1 << 14)) == 0) {
+        if (try tryAssignReg(&mut ranges3, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[3];
+          slotWeights[3] = slotWeights[3] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[3]) { slotMaxWeight[3] = valWeightSlice[idx]; }
+          slotCountAssigned[3] = slotCountAssigned[3] + (usize)1;
+          assigned = true;
+        }
+      }
+      if (!assigned && (reservedCalleeMask & ((u64)1 << 15)) == 0) {
+        if (try tryAssignReg(&mut ranges4, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[4];
+          slotWeights[4] = slotWeights[4] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[4]) { slotMaxWeight[4] = valWeightSlice[idx]; }
+          slotCountAssigned[4] = slotCountAssigned[4] + (usize)1;
+          assigned = true;
+        }
+      }
+      if (!assigned && canOmitFp && (reservedCalleeMask & ((u64)1 << 5)) == 0) {
+        if (try tryAssignReg(&mut ranges5, iv.start, iv.end)) {
+          valRegsMut[idx] = poolRegs[5];
+          slotWeights[5] = slotWeights[5] + valWeightSlice[idx];
+          if (valWeightSlice[idx] > slotMaxWeight[5]) { slotMaxWeight[5] = valWeightSlice[idx]; }
+          slotCountAssigned[5] = slotCountAssigned[5] + (usize)1;
+          assigned = true;
+        }
+      }
+    }
+    if (!assigned && deferRcx && canRcxFree && (leafArgMask & ((u64)1 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+      valRegsMut[idx] = 1;
+      assigned = true;
+    }
+    // Tier C: When all callee-saved GPRs are occupied, allow hot loop values (`weight >= 16`)
+    // that cross only cold (`depth == 0`) calls to use caller-saved GPRs saved/restored around
+    // those cold calls in `X86Emit.emitCall`.
+    if (!assigned && (canCallerCold || canRdxCold || canRcxCold)) {
+      const pref := prefCallerSlice[idx];
+      if (canCallerCold) {
+        if (pref == 8 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+          valRegsMut[idx] = 8;
+          assigned = true;
+        }
+        else if (pref == 9 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+          valRegsMut[idx] = 9;
+          assigned = true;
+        }
+        else if (pref == 6 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+          valRegsMut[idx] = 6;
+          assigned = true;
+        }
+        else if (pref == 7 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+          valRegsMut[idx] = 7;
+          assigned = true;
+        }
+      }
+      if (!assigned && pref == 2 && canRdxCold && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+        valRegsMut[idx] = 2;
+        assigned = true;
+      }
+      if (!assigned && pref == 1 && canRcxCold && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+        valRegsMut[idx] = 1;
+        assigned = true;
+      }
+      if (!assigned && canCallerCold) {
+        if (!assigned && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+          valRegsMut[idx] = 8;
+          assigned = true;
+        }
+        if (!assigned && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+          valRegsMut[idx] = 9;
+          assigned = true;
+        }
+        if (!assigned && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+          valRegsMut[idx] = 6;
+          assigned = true;
+        }
+        if (!assigned && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+          valRegsMut[idx] = 7;
+          assigned = true;
+        }
+      }
+      if (!assigned && canRdxCold && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+        valRegsMut[idx] = 2;
+        assigned = true;
+      }
+      if (!assigned && canRcxCold && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+        valRegsMut[idx] = 1;
+        assigned = true;
+      }
+    }
+    if (assigned && idx < peerHeadSlice.len && valRegsMut[idx] < 16) {
+      const rBit := ((u64)1 << (u64)valRegsMut[idx]);
+      pu := peerHeadSlice[idx];
+      while (pu != USIZE_MAX) {
+        if (valRegsMut[pu] == regNone()) {
+          const pb := valDefBlockSlice[pu];
+          if (pb < blkWantMut.len) {
+            blkWantMut[pb] = blkWantMut[pb] | rBit;
+          }
+        }
+        pu = peerNextSlice[pu];
+      }
+    }
+    cIdx = cIdx + (usize)1;
+  }
+
+  // Profitability gate: only commit a callee-saved GPR when its benefit strictly outweighs
+  // prologue push + epilogue pop (at least one value with weight >= 4, or total weight >= 6).
+  calleeMask: u64 = reservedCalleeMask;
+  rejectMask: u64 = 0;
+  regSlot := (usize)0;
+  while (regSlot < 6) {
+    if (slotCountAssigned[regSlot] > (usize)0) {
+      const profitable := slotMaxWeight[regSlot] >= 4 || slotWeights[regSlot] >= 6;
+      if (profitable) {
+        calleeMask = calleeMask | ((u64)1 << (u64)poolRegs[regSlot]);
+      } else {
+        rejectMask = rejectMask | ((u64)1 << (u64)poolRegs[regSlot]);
+      }
+    }
+    regSlot = regSlot + (usize)1;
+  }
+  if (rejectMask != 0) {
+    v = (usize)0;
+    while (v < valueCount) {
+      const reg := valRegsMut[v];
+      if (reg != regNone() && (rejectMask & ((u64)1 << (u64)reg)) != 0) {
+        valRegsMut[v] = regNone();
+      }
+      v = v + (usize)1;
+    }
+  }
+
+  // Track 2C-1: Post-regalloc `phiPeer` re-homing for priority-inverted forward merges (`OP_get_field`
+  // refcount diamond `JMP #1`): when an instruction result `v` was allocated before its call-crossing
+  // `Definition.Parameter` peer (landing in a caller-saved reg while its peer later took a committed
+  // callee-saved reg like `%r13`), re-home `v` directly into `dstR` if `dstR` is free across `valIv[v]`.
+  if (level.isOptimized()) {
+    ri := (usize)0;
+    while (ri < candMut.len) {
+      const vIdx := candMut[ri];
+      const curR := valRegsMut[vIdx];
+      if (curR < 16 && valNoRegSlice[vIdx] == 0 && zextAliasSlice[vIdx] == 0
+        && valDefBlockSlice[vIdx] != USIZE_MAX
+        && (shrinkLeafCand == USIZE_MAX || valDefBlockSlice[vIdx] != shrinkLeafCand)
+        && (vIdx >= mulPairRoleSlice.len || mulPairRoleSlice[vIdx] == 0)
+        && (vIdx >= fusedCarryRoleSlice.len || fusedCarryRoleSlice[vIdx] == 0)
+        && (vIdx >= vec8PairRoleSlice.len || vec8PairRoleSlice[vIdx] == 0)
+        && (vIdx >= webRegSlice.len || webRegSlice[vIdx] != curR)) {
+        const peer := phiPeerSlice[vIdx];
+        if (peer < valueCount && peer != vIdx) {
+          const dstR := valRegsMut[peer];
+          if (dstR < 16 && dstR != curR && function.value((u64)peer).definition == Definition.Parameter) {
+            const ivV := valIvSlice[vIdx];
+            const prod := function.producerOf((u64)vIdx);
+            if (ivV.start <= ivV.end && prod != USIZE_MAX) {
+              const pInst := function.instruction(prod);
+              breaks2Addr := false;
+              const is2AddrP := match pInst.operation {
+                Operation.Binary { operation } => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem && operation != Binary.UMulHi && operation != Binary.SMulHi,
+                Operation.Rotate { .. } => true,
+                Operation.Negate => true,
+                _ => false,
+              };
+              if (is2AddrP) {
+                const pOps := function.operandsOf(prod);
+                if (pOps.len >= (usize)1 && pOps[0] != none() && !function.isConstant(pOps[0])) {
+                  const o0 := (usize)pOps[0];
+                  if (o0 < valueCount && valRegsMut[o0] == curR) { breaks2Addr = true; }
+                }
+                if (!breaks2Addr && pOps.len >= 2 && pOps[1] != none() && !function.isConstant(pOps[1])) {
+                  const isCommP := match pInst.operation {
+                    Operation.Binary { operation } => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor,
+                    _ => false,
+                  };
+                  if (isCommP) {
+                    const o1 := (usize)pOps[1];
+                    if (o1 < valueCount && valRegsMut[o1] == curR) { breaks2Addr = true; }
+                  }
+                }
+              }
+              if (!breaks2Addr && !hasTwoAddrProdConflict(function, vIdx, dstR, valRegsMut, false, hasAvx)) {
+                const dstBit := ((u64)1 << (u64)dstR);
+                moved := false;
+                if (dstR == 3 || dstR == 12 || dstR == 13 || dstR == 14 || dstR == 15 || (dstR == 5 && canOmitFp)) {
+                  if ((calleeMask & dstBit) != 0 && (reservedCalleeMask & dstBit) == 0) {
+                    if (dstR == 3) { moved = try tryAssignReg(&mut ranges0, ivV.start, ivV.end); }
+                    else if (dstR == 12) { moved = try tryAssignReg(&mut ranges1, ivV.start, ivV.end); }
+                    else if (dstR == 13) { moved = try tryAssignReg(&mut ranges2, ivV.start, ivV.end); }
+                    else if (dstR == 14) { moved = try tryAssignReg(&mut ranges3, ivV.start, ivV.end); }
+                    else if (dstR == 15) { moved = try tryAssignReg(&mut ranges4, ivV.start, ivV.end); }
+                    else if (dstR == 5) { moved = try tryAssignReg(&mut ranges5, ivV.start, ivV.end); }
+                  }
+                } else {
+                  const endsSafeG := ivV.end > (usize)0 && hasPointInRange(safeCallEndSlice, ivV.end, ivV.end);
+                  const endsSafeC := ivV.end > (usize)0 && hasPointInRange(safeRcxEndSlice, ivV.end, ivV.end);
+                  const chkHi := (endsSafeG) ? (ivV.end - (usize)1) : (ivV.end);
+                  const rcxHi := (endsSafeG || endsSafeC) ? (ivV.end - (usize)1) : (ivV.end);
+                  if (dstR == 8 && !hasPointInRange(clobGpSlice, ivV.start, chkHi)) {
+                    moved = try tryAssignReg(&mut callerRanges0, ivV.start, ivV.end);
+                  } else if (dstR == 9 && !hasPointInRange(clobGpSlice, ivV.start, chkHi)) {
+                    moved = try tryAssignReg(&mut callerRanges1, ivV.start, ivV.end);
+                  } else if (dstR == 6 && !hasPointInRange(clobGpSlice, ivV.start, chkHi)) {
+                    moved = try tryAssignReg(&mut callerRanges2, ivV.start, ivV.end);
+                  } else if (dstR == 7 && !hasPointInRange(clobGpSlice, ivV.start, chkHi)) {
+                    moved = try tryAssignReg(&mut callerRanges3, ivV.start, ivV.end);
+                  } else if (dstR == 2 && !hasPointInRange(clobGpSlice, ivV.start, chkHi) && !hasPointInRange(clobRdxSlice, ivV.start, chkHi)) {
+                    moved = try tryAssignReg(&mut callerRanges4, ivV.start, ivV.end);
+                  } else if (dstR == 1 && !hasPointInRange(clobGpSlice, ivV.start, rcxHi) && !hasPointInRange(clobRcxSlice, ivV.start, rcxHi)) {
+                    moved = try tryAssignReg(&mut callerRanges5, ivV.start, ivV.end);
+                  }
+                }
+                if (moved) {
+                  valRegsMut[vIdx] = dstR;
+                }
+              }
+            }
+          }
+        }
+      }
+      ri = ri + (usize)1;
+    }
+  }
+
+  // An aliased cast lives in its source's register: give it that register now, so the
+  // coalescing below sees it when it checks which registers the other edge arguments hold.
+  if (level.isOptimized()) {
+    const zSrcPre := st.zextAliasSrc.asSlice();
+    zp := (usize)0;
+    while (zp < valueCount) {
+      if (zextAliasSlice[zp] != 0 && zSrcPre[zp] < valueCount) { valRegsMut[zp] = valRegsMut[zSrcPre[zp]]; }
+      zp = zp + (usize)1;
+    }
+  }
+
+  plan.valueXmms = valueXmms;
+  st.xmmCands = xmmCands;
+  st.hasSpilledXmm = hasSpilledXmm;
+  st.regCands = regCands;
+  st.canOmitFp = canOmitFp;
+  st.hardReservedCalleeMask = hardReservedCalleeMask;
+  st.reservedCalleeMask = reservedCalleeMask;
+  st.preHoistedSym = preHoistedSym;
+  st.preHoistedSymReg = preHoistedSymReg;
+  st.hasPreHoistedInt = hasPreHoistedInt;
+  st.preHoistedIntVal = preHoistedIntVal;
+  st.preHoistedIntReg = preHoistedIntReg;
+  st.preHoistedSwitchReg = preHoistedSwitchReg;
+  st.shrinkLeafCand = shrinkLeafCand;
+  st.shrinkLeafSide = shrinkLeafSide;
+  st.shrinkCmpInst = shrinkCmpInst;
+  st.shrinkLeafArgMask = shrinkLeafArgMask;
+  st.callerRanges0 = callerRanges0;
+  st.callerRanges1 = callerRanges1;
+  st.callerRanges2 = callerRanges2;
+  st.callerRanges3 = callerRanges3;
+  st.callerRanges4 = callerRanges4;
+  st.callerRanges5 = callerRanges5;
+  st.ranges0 = ranges0;
+  st.ranges1 = ranges1;
+  st.ranges2 = ranges2;
+  st.ranges3 = ranges3;
+  st.ranges4 = ranges4;
+  st.ranges5 = ranges5;
+  st.calleeMask = calleeMask;
+  return .Ok(true);
+}

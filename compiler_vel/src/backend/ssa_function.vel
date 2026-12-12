@@ -1,0 +1,4013 @@
+//! One function in the direct backends' target-neutral SSA form: typed values, basic blocks with
+//! parameters, and explicit memory, between MIR and a target's code.
+//!
+//! # When to use
+//! Build an [`SsaFunction`] with [`SsaFunction.make`], its arguments, blocks and instructions,
+//! then call [`SsaFunction.finish`] before any pass, printer, verifier or emitter reads it. A
+//! direct backend lowers MIR into one, `SsaPromotion` turns its stack slots into values, and a
+//! target's emitter (`WasmEmission`) turns it into code.
+//!
+//! # Details
+//! A value is a function argument, a block parameter, an instruction result or a constant, and
+//! is defined exactly once. Every value has a [`Kind`]: an integer of 1 to 128 bits, a float of
+//! 32 or 64 bits, an address as wide as the target's, or a vector of one of those. An aggregate is
+//! never a value: it lives in a stack slot or behind an address.
+//!
+//! A block lists its parameters, its instructions in order, and one exit: a jump, a branch, a
+//! switch, a return, a trap or an unreachable end. Each edge of an exit passes one argument per
+//! parameter of its target block, which is how a value joins at a merge instead of a phi.
+//!
+//! Memory is explicit. A stack slot is declared on the function with its size and alignment, and
+//! `SlotAddress` yields its address. A load or store names its kind, its alignment and a constant
+//! offset from its address operand.
+//!
+//! The IR is concrete for one target, as LLVM IR is: the lowering has already consumed the
+//! target's pointer width, layouts and C ABI. A few operations are specific to WebAssembly
+//! (`WasmGlobalGet`, `WasmMemoryGrow`, ...); only a wasm emitter accepts them.
+//!
+//! Numbers are positions in one function. Values, instructions, slots and symbols are numbered in
+//! the order the builder made them, and blocks in the order they were started, the entry first, so
+//! every number depends only on the function being lowered.
+//!
+//! The builder's variables (`variable`, `assign`) are stack slots marked as variables, read and
+//! written by loads and stores the builder emits at each use: `SsaPromotion.promote` turns them
+//! into values and block parameters.
+//!
+//! # Gotchas
+//! A function is not well formed until `finish` has closed every block, removed the blocks no path
+//! from the entry reaches and given the entry no predecessors. `SsaVerification.verify` checks a
+//! finished function.
+import compiler_bug
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing as testing
+
+/// Optimization level for direct backends and SSA optimization pipelines.
+pub enum OptLevel {
+  /// No optimization (`-O0`).
+  O0,
+  /// Basic optimizations (`-O1`).
+  O1,
+  /// Standard speed optimizations (`-O2`).
+  O2,
+  /// Aggressive speed optimizations (`-O3`).
+  O3,
+  /// Optimize for code size (`-Os`).
+  Os,
+  /// Optimize aggressively for code size (`-Oz`).
+  Oz,
+};
+
+impl OptLevel {
+  /// Whether this level requests any optimization passes (`!= OptLevel.O0`).
+  pub fn isOptimized(self: Self) -> bool {
+    return self != OptLevel.O0;
+  }
+
+  /// Whether this level disables optimization (`== OptLevel.O0`).
+  pub fn isNone(self: Self) -> bool {
+    return self == OptLevel.O0;
+  }
+
+  /// Whether this level optimizes for code size (`Os` or `Oz`).
+  pub fn isSize(self: Self) -> bool {
+    return self == OptLevel.Os || self == OptLevel.Oz;
+  }
+
+  /// Whether this level optimizes for speed (`O1`, `O2`, or `O3`).
+  pub fn isSpeed(self: Self) -> bool {
+    return self == OptLevel.O1 || self == OptLevel.O2 || self == OptLevel.O3;
+  }
+}
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emptyValueClasses() -> &'static [AbiValueClass] {
+  empty: &'static [AbiValueClass] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn sliceView<T>(s: &[T], start: usize, count: usize) -> &[T] {
+  if (count == 0) {
+    empty: &[T] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  return s[start..start + count];
+}
+
+fn vecAppendSlice<T>(dst: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
+  if (src.len == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(src.len);
+  i: usize = 0;
+  while (i < src.len) {
+    try dst.push(src[i]);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecAppendRepeated<T>(dst: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try dst.push(val);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn vecTruncate<T>(v: &mut Vec<T>, newLen: usize) {
+  while (v.len() > newLen) {
+    _ := v.pop();
+  }
+}
+
+fn vecInsertAt<T>(v: &mut Vec<T>, pos: usize, val: T) -> Result<bool, AllocError> {
+  const n := v.len();
+  try v.push(val);
+  if (pos < n) {
+    sl := v.asMutSlice();
+    i := n;
+    while (i > pos) {
+      sl[i] = sl[i - 1];
+      i = i - 1;
+    }
+    sl[pos] = val;
+  }
+  return .Ok(true);
+}
+
+fn vecRemoveOrdered<T>(v: &mut Vec<T>, pos: usize) {
+  const n := v.len();
+  if (pos >= n) {
+    return;
+  }
+  sl := v.asMutSlice();
+  i := pos;
+  while (i + 1 < n) {
+    sl[i] = sl[i + 1];
+    i = i + 1;
+  }
+  _ := v.pop();
+}
+
+/// The handle of no value: the result of an operation that yields nothing, such as a call that
+/// returns no value, or a missing optional operand.
+pub fn none() -> u64 { return ~(u64)0; }
+
+/// What sort of value a [`Kind`] describes.
+pub enum Form {
+  /// No value: the result kind of an operation or function that yields nothing.
+  Unit,
+  /// A two's complement integer `bits` wide, 1 to 128; signedness belongs to operations.
+  Integer,
+  /// An IEEE 754 binary float of 32 or 64 bits.
+  Float,
+  /// A memory address, as wide as the target's addresses.
+  Address,
+};
+
+/// The kind of a value: its form, its width in bits, and for a vector its element count.
+///
+/// # Details
+///
+/// A scalar has `elements` zero. A vector has `elements` above zero, each element of `form` and
+/// `bits`. In memory an `i1` is one byte holding 0 or 1, any other integer or float takes its
+/// width rounded up to bytes, and a vector of elements whose width is not a whole number of bytes
+/// is packed bits, element `i` at bit `i * bits`.
+pub struct Kind {
+  /// The form of the value or of each of its elements.
+  pub form: Form,
+  /// The width of the value or of each element in bits; zero for `Unit`.
+  pub bits: usize,
+  /// The element count of a vector, or zero for a scalar.
+  pub elements: usize,
+};
+
+impl Kind {
+  /// The kind of no value.
+  pub fn unit() -> Kind { return (Kind){ .form = Form.Unit, .bits = (usize)0, .elements = (usize)0 }; }
+
+  /// An integer `bits` wide.
+  pub fn integer(bits: usize) -> Kind { return (Kind){ .form = Form.Integer, .bits = bits, .elements = (usize)0 }; }
+
+  /// A `bool`: an `i1`.
+  pub fn flag() -> Kind { return Kind.integer((usize)1); }
+
+  /// A float `bits` wide, 32 or 64.
+  pub fn floating(bits: usize) -> Kind { return (Kind){ .form = Form.Float, .bits = bits, .elements = (usize)0 }; }
+
+  /// An address `bits` wide, the target's address width.
+  pub fn address(bits: usize) -> Kind { return (Kind){ .form = Form.Address, .bits = bits, .elements = (usize)0 }; }
+
+  /// A vector of `count` elements of the scalar kind `element`; a `count` of zero is `element`
+  /// itself.
+  pub fn vector(element: Kind, count: usize) -> Kind { return (Kind){ .form = element.form, .bits = element.bits, .elements = count }; }
+
+  /// The kind of one element of a vector, or a scalar kind itself.
+  pub fn element(self: Self) -> Kind { return (Kind){ .form = self.form, .bits = self.bits, .elements = (usize)0 }; }
+
+  /// Whether the kind is `Unit`, no value.
+  pub fn isUnit(self: Self) -> bool { return self.form == Form.Unit; }
+
+  /// Whether the value or each of its elements is an integer.
+  pub fn isInteger(self: Self) -> bool { return self.form == Form.Integer; }
+
+  /// Whether the value or each of its elements is a float.
+  pub fn isFloat(self: Self) -> bool { return self.form == Form.Float; }
+
+  /// Whether the value is an address, or a vector of them.
+  pub fn isAddress(self: Self) -> bool { return self.form == Form.Address; }
+
+  /// Whether the value is a vector.
+  pub fn isVector(self: Self) -> bool { return self.elements != (usize)0; }
+
+  /// The element count: a vector's elements, or one for a scalar.
+  pub fn count(self: Self) -> usize {
+    if (self.elements == (usize)0) { return (usize)1; }
+    return self.elements;
+  }
+
+  /// Whether two kinds are the same.
+  pub fn equals(self: Self, other: Kind) -> bool {
+    return self.form == other.form && self.bits == other.bits && self.elements == other.elements;
+  }
+
+  /// The kind of a comparison of values of this kind: a flag, or a vector of flags of the same
+  /// element count.
+  pub fn flags(self: Self) -> Kind { return Kind.vector(Kind.flag(), self.elements); }
+
+  /// The bytes one element occupies in memory: one for a `bool` or any width up to 8 bits, else
+  /// the width rounded up to bytes.
+  pub fn elementBytes(self: Self) -> usize {
+    if (self.bits <= 8) { return (usize)1; }
+    return (self.bits + 7) / 8;
+  }
+
+  /// The bytes a load or store of the whole value reads or writes; zero for `Unit`. A vector of
+  /// elements whose width is not a whole number of bytes is packed bits.
+  pub fn storeSize(self: Self) -> usize {
+    if (self.form == Form.Unit) { return (usize)0; }
+    if (self.elements == (usize)0) { return self.elementBytes(); }
+    if (self.bits % 8 != (usize)0) { return (self.elements * self.bits + 7) / 8; }
+    return self.elements * self.elementBytes();
+  }
+}
+
+/// A binary arithmetic or bitwise operation, element by element.
+///
+/// # Details
+///
+/// On integers, `UDiv`, `SDiv`, `URem` and `SRem` trap on a zero divisor, and the signed ones on
+/// the signed minimum divided by -1; a shift amount is taken modulo the width; `UMulHi` and
+/// `SMulHi` return the upper 64 bits of the full 128-bit unsigned or signed product of two 64-bit
+/// integers. On floats `Add`, `Sub` and `Mul` are IEEE 754's, `UDiv` and `SDiv` divide, and
+/// `URem` and `SRem` are C's `fmod`.
+pub enum Binary {
+  Add, Sub, Mul, UMulHi, SMulHi, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, And, Or, Xor
+};
+
+/// A comparison predicate: integer and address equality and unsigned and signed orders, and
+/// floats' ordered (`O`) and unordered (`U`, and `Ugtf` to `Ulef` for the orders) ones.
+pub enum Predicate {
+  Eq, Ne, Ugt, Uge, Ult, Ule, Sgt, Sge, Slt, Sle, Oeq, One, Ogt, Oge, Olt, Ole, Ord, Ueq, Une, Ugtf, Ugef, Ultf, Ulef, Uno
+};
+
+/// A conversion, element by element.
+///
+/// # Details
+///
+/// `Trunc`, `ZExt` and `SExt` change an integer's width; `FPToSI` and `FPToUI` convert a float to
+/// an integer, saturating at the integer's range with NaN as zero; `SIToFP` and `UIToFP` convert
+/// an integer to the nearest float; `FPTrunc` and `FPExt` change a float's width; `Bitcast`
+/// reinterprets the bits of a value of the same store size; `IntToPtr` and `PtrToInt` convert
+/// between an integer and an address, truncating or zero-extending.
+pub enum Cast {
+  Trunc, ZExt, SExt, FPToSI, FPToUI, SIToFP, UIToFP, FPTrunc, FPExt, Bitcast, IntToPtr, PtrToInt
+};
+
+/// A bit count: set bits, or zeros above the highest or below the lowest set bit; a zero's count
+/// is its width.
+pub enum Count { Ones, LeadingZeros, TrailingZeros };
+
+/// The smaller or larger of two values. A float's are IEEE 754 minimum and maximum: NaN
+/// propagates, and -0 is below +0.
+pub enum Extreme { SignedMinimum, SignedMaximum, UnsignedMinimum, UnsignedMaximum, FloatMinimum, FloatMaximum };
+
+/// A fold of a vector's elements in order.
+pub enum Reduction {
+  Add, Mul, And, Or, Xor, SignedMinimum, SignedMaximum, UnsignedMinimum, UnsignedMaximum, FloatAdd, FloatMul, FloatMinimum, FloatMaximum
+};
+
+/// The operation of an atomic read-modify-write.
+pub enum Modify {
+  Exchange, Add, Sub, And, Or, Xor, SignedMinimum, SignedMaximum, UnsignedMinimum, UnsignedMaximum
+};
+
+/// The calling convention a function or call uses.
+pub enum CallingConvention {
+  /// Silk's internal convention.
+  Silk,
+  /// The target's platform C ABI (for example System V AMD64 on x86-64 Linux).
+  C,
+};
+
+/// Whether a narrow integer lane must be extended to 32 bits at a C ABI boundary.
+pub enum AbiExtension {
+  /// No extension required.
+  None,
+  /// Sign-extend to 32 bits.
+  Signed,
+  /// Zero-extend to 32 bits.
+  Unsigned,
+};
+
+/// Register-class override for a C ABI parameter or return value.
+pub enum AbiValueClass {
+  /// Default register class inferred from the SSA `Kind`.
+  Default,
+  /// Pass or return a 128-bit scalar (`i128`) in a 128-bit vector/FP register (`xmm0..7` /
+  /// `q0..7`), used for IEEE binary128 `long double`, `_Float128`, and `_Decimal128`.
+  VectorRegister,
+  /// Return an 80-bit extended `long double` (carried in an `i128` container) on the x87 stack
+  /// (`st(0)`).
+  X87,
+};
+
+/// C ABI attributes for one parameter lane on a function or call.
+pub struct ParameterAbi {
+  /// Narrow integer extension requirement.
+  pub extension: AbiExtension,
+  /// When non-zero, the pointer argument points to a `byval` aggregate of this many bytes.
+  pub byvalSize: u64,
+  /// Required stack alignment of a `byval` aggregate in bytes, or zero when none.
+  pub byvalAlignment: usize,
+  /// Whether this pointer parameter is the hidden `sret` indirect return address.
+  pub sret: bool,
+  /// Remaining consecutive SSA parameter lanes in this grouped coerced aggregate (counting down
+  /// from `N` to `1`), or zero when ungrouped.
+  pub groupRemaining: u8,
+  /// Required stack alignment in bytes for a grouped coerced aggregate parameter (such as GNU
+  /// AAPCS64 HFA `alignstack(8)`), or zero when natural alignment applies.
+  pub stackAlignment: usize,
+};
+
+impl ParameterAbi {
+  /// Default parameter attributes with no extension, no `byval`, no `sret`, no grouping, and
+  /// zero explicit stack alignment.
+  pub fn plain() -> ParameterAbi {
+    return (ParameterAbi){
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = (usize)0,
+      .sret = false,
+      .groupRemaining = 0,
+      .stackAlignment = (usize)0,
+    };
+  }
+}
+
+/// C ABI descriptor for one call instruction, stored in `SsaFunction.callAbis`.
+pub struct CallAbi {
+  /// The calling convention of the callee.
+  pub callingConvention: CallingConvention,
+  /// Narrow integer extension requirement on the primary result.
+  pub resultExtension: AbiExtension,
+  /// Register-class override for the primary result.
+  pub resultClass: AbiValueClass,
+  /// First entry in `SsaFunction.callParameterAbis`, and how many entries belong to this call.
+  pub parameterStart: usize,
+  pub parameterCount: usize,
+};
+
+/// The declared memory effect of an inline assembly block.
+pub enum MemoryEffect {
+  /// Accesses no memory.
+  None,
+  /// Reads memory only.
+  Read,
+  /// Writes memory only.
+  Write,
+  /// Reads and writes memory.
+  ReadWrite,
+};
+
+/// One validated native inline assembly template and its register/effect contract.
+pub owned struct InlineAsm {
+  /// Assembly template text.
+  pub template: ByteBuf,
+  /// Comma-separated operand constraints (`=r`, `=&r`, `r`, `m`, `0`, `{reg}`).
+  pub constraints: ByteBuf,
+  /// Comma-separated clobbered registers and `flags`.
+  pub clobbers: ByteBuf,
+  /// Declared memory effect.
+  pub memory: MemoryEffect,
+  /// Whether the fragment has observable side effects beyond its result.
+  pub sideEffects: bool,
+  /// Whether control never returns from the fragment.
+  pub noReturn: bool,
+};
+
+/// Target-specific architecture intrinsic operations admitted in direct backends.
+pub enum ArchOperation {
+  /// x86-64 `pshufb` / `vpshufb`.
+  X86ShuffleBytes,
+  /// x86-64 `pmaddubsw` / `vpmaddubsw`.
+  X86MultiplyAddBytes,
+  /// x86-64 `pmaddwd` / `vpmaddwd`.
+  X86MultiplyAddWords,
+  /// x86-64 `packuswb` / `vpackuswb` / `packusdw`.
+  X86PackUnsignedSaturate,
+  /// x86-64 `packsswb` / `packssdw`.
+  X86PackSignedSaturate,
+  /// x86-64 `psadbw` / `vpsadbw`.
+  X86SumAbsoluteDifferences,
+  /// x86-64 AES-NI `aesenc`.
+  X86AesEncrypt,
+  /// x86-64 AES-NI `aesenclast`.
+  X86AesEncryptLast,
+  /// x86-64 AES-NI `aesdec`.
+  X86AesDecrypt,
+  /// x86-64 AES-NI `aesdeclast`.
+  X86AesDecryptLast,
+  /// x86-64 AES-NI `aesimc`.
+  X86AesInverseMixColumns,
+  /// x86-64 PCLMULQDQ `pclmulqdq` (immediate selects halves).
+  X86CarrylessMultiply,
+  /// x86-64 SHA `sha256rnds2`.
+  X86Sha256Rounds2,
+  /// x86-64 SHA `sha256msg1`.
+  X86Sha256Message1,
+  /// x86-64 SHA `sha256msg2`.
+  X86Sha256Message2,
+  /// x86-64 SHA `sha1rnds4` (immediate selects stage 0..3).
+  X86Sha1Rounds4,
+  /// x86-64 SHA `sha1nexte`.
+  X86Sha1NextE,
+  /// x86-64 SHA `sha1msg1`.
+  X86Sha1Message1,
+  /// x86-64 SHA `sha1msg2`.
+  X86Sha1Message2,
+  /// AArch64 NEON `tbl` 16-byte table lookup.
+  Aarch64TableLookup,
+  /// AArch64 `udot` unsigned 8-bit dot product accumulated into 32-bit lanes.
+  Aarch64UnsignedDotProduct,
+  /// AArch64 `sdot` signed 8-bit dot product accumulated into 32-bit lanes.
+  Aarch64SignedDotProduct,
+  /// AArch64 NEON `addp` pairwise vector addition.
+  Aarch64PairwiseAdd,
+  /// AArch64 crypto `aese` AES single round encryption.
+  Aarch64AesEncrypt,
+  /// AArch64 crypto `aesd` AES single round decryption.
+  Aarch64AesDecrypt,
+  /// AArch64 crypto `aesmc` AES MixColumns.
+  Aarch64AesMixColumns,
+  /// AArch64 crypto `aesimc` AES inverse MixColumns.
+  Aarch64AesInverseMixColumns,
+  /// AArch64 crypto `pmull` 64-bit carry-less multiply of low lanes.
+  Aarch64PolynomialMultiply,
+  /// AArch64 crypto `pmull2` 64-bit carry-less multiply of high lanes.
+  Aarch64PolynomialMultiplyHigh,
+  /// AArch64 SHA-2 `sha256h` first half of 4 SHA-256 rounds.
+  Aarch64Sha256Hash,
+  /// AArch64 SHA-2 `sha256h2` second half of 4 SHA-256 rounds.
+  Aarch64Sha256Hash2,
+  /// AArch64 SHA-2 `sha256su0` SHA-256 schedule update 0.
+  Aarch64Sha256ScheduleUpdate0,
+  /// AArch64 SHA-2 `sha256su1` SHA-256 schedule update 1.
+  Aarch64Sha256ScheduleUpdate1,
+  /// WebAssembly `i8x16.swizzle`.
+  WasmSwizzle,
+  /// WebAssembly `i32x4.dot_i16x8_s`.
+  WasmDot,
+  /// WebAssembly `i8x16.narrow_i16x8_u`.
+  WasmNarrowUnsigned,
+  /// WebAssembly `i8x16.narrow_i16x8_s`.
+  WasmNarrowSigned,
+};
+
+/// What one instruction does. Its operands are the instruction's operand list, in the order each
+/// variant states; its result kinds follow from `Instruction.kind` and `Instruction.secondKind`.
+pub enum Operation {
+  /// `left op right`, both of the result kind: integers, floats, or vectors of them.
+  Binary { operation: Binary },
+  /// `-value` of a float or float vector.
+  Negate,
+  /// `left predicate right`: a flag, or a vector of flags, of two operands of one kind.
+  Compare { predicate: Predicate },
+  /// `condition ? chosen : otherwise`; a vector condition selects element by element.
+  Select,
+  /// The operand converted to the result kind.
+  Cast { operation: Cast },
+  /// The value of the result kind stored `offset` bytes past the address operand, which is aligned
+  /// to `alignment` bytes there. When `isVolatile` is true, the access has observable side effects
+  /// and may not be deleted, folded, hoisted, sunk, merged, or reordered.
+  Load { offset: u64, alignment: usize, isVolatile: bool },
+  /// Stores the value operand `offset` bytes past the address operand: operands value, address.
+  /// When `isVolatile` is true, the access may not be deleted, merged, split, or reordered.
+  Store { offset: u64, alignment: usize, isVolatile: bool },
+  /// The address `offset` bytes past the address operand.
+  Offset { offset: u64 },
+  /// The address an integer operand's bytes past an address: operands address, index.
+  Index,
+  /// Copies `size` bytes from the second address operand to the first; they may overlap.
+  CopyBytes { size: u64, isVolatile: bool },
+  /// Sets `size` bytes at the address operand to `byte`.
+  Fill { byte: u8, size: u64, isVolatile: bool },
+  /// Copies as many bytes as an address-sized integer operand says from the second address
+  /// operand to the first; they may overlap: operands destination, source, count.
+  CopyCounted,
+  /// Sets as many bytes as an address-sized integer operand says, at the address operand, to an
+  /// 8-bit integer operand: operands destination, byte, count.
+  FillCounted,
+  /// The address of stack slot `slot`.
+  SlotAddress { slot: usize },
+  /// Marks the start of stack slot `slot`'s live range for stack-frame slot coloring.
+  SlotStart { slot: usize },
+  /// Marks the end of stack slot `slot`'s live range for stack-frame slot coloring.
+  SlotEnd { slot: usize },
+  /// The address of the running function's frame, which every call it makes lies below; it can
+  /// reach every stack slot.
+  FrameAddress,
+  /// The address of basic block `block` within this function (GNU `&&label` / LLVM `blockaddress`).
+  BlockAddress { block: usize },
+  /// The address of an integer operand's bytes of fresh stack, aligned to `alignment` and at least
+  /// 16, which the function's return or a matching `StackRestore` gives back.
+  DynamicSlot { alignment: u64 },
+  /// Saves the current stack pointer so a later `StackRestore` can reclaim dynamic stack
+  /// allocations made in an inner scope (such as a C VLA block).
+  StackSave,
+  /// Restores the stack pointer to the address returned by a dominating `StackSave`.
+  StackRestore,
+  /// Calls function `symbol` with the operands. A C variadic call passes its first `fixed`
+  /// operands as fixed arguments and the rest as its variadic tail; `fixed` is `usize.MAX` for an
+  /// ordinary call. `abi` indexes `SsaFunction.callAbis`, or `usize.MAX` for plain Silk linkage.
+  /// `returnsTwice` marks `setjmp`-like calls that may return a second time via `longjmp`.
+  Call { symbol: usize, fixed: usize, abi: usize, returnsTwice: bool },
+  /// Calls the function at the first operand's address with the rest. `fixed` is the fixed
+  /// argument count (excluding the callee pointer) for a variadic call, or `usize.MAX` for an
+  /// ordinary call. `abi` indexes `SsaFunction.callAbis`, or `usize.MAX` for plain Silk linkage.
+  /// `returnsTwice` marks `setjmp`-like indirect calls.
+  CallIndirect { fixed: usize, abi: usize, returnsTwice: bool },
+  /// `left op right`, `Add`, `Sub` or `Mul`, wrapped, and whether the exact result does not fit
+  /// the type, signed or unsigned: two results, the value and a flag or flag vector.
+  Overflow { operation: Binary, isSigned: bool },
+  /// `left op right`, `Add` or `Sub`, clamped to the type's signed or unsigned range.
+  Saturate { operation: Binary, isSigned: bool },
+  /// The first operand rotated left, or right, by the second modulo its width.
+  Rotate { left: bool },
+  /// The bits of the operand `which` counts.
+  Count { which: Count },
+  /// The smaller or larger of the two operands.
+  Extreme { which: Extreme },
+  /// `left * right + addend` rounded once, as C's `fma`.
+  FusedMultiplyAdd,
+  /// The square root of a float.
+  SquareRoot,
+  /// The elements of a vector folded by `which`; a second operand, when present, starts a float
+  /// sum or product.
+  Reduce { which: Reduction },
+  /// The vector of the first vector's elements followed by the second's, picked by the `count`
+  /// mask entries at `start` in the function's immediates: each result element is the one its
+  /// entry numbers, or zero for `u64.MAX`.
+  Shuffle { start: usize, count: usize },
+  /// Element `index` of a vector: operands vector, index; an index out of range gives zero.
+  Extract,
+  /// A vector with element `index` replaced: operands vector, element, index.
+  Insert,
+  /// A vector of `count` copies of the scalar operand.
+  Splat { count: usize },
+  /// A target architecture SIMD or crypto instruction indexed by `operation` and `immediate`.
+  ArchIntrinsic { operation: ArchOperation, immediate: u8 },
+  /// A validated native inline assembly fragment stored at `index` in `SsaFunction.assemblies`.
+  InlineAsm { index: usize, readsMemory: bool, writesMemory: bool, sideEffects: bool, noReturn: bool },
+  /// Initializes a C `va_list` at the address operand inside a variadic C export.
+  VaStart,
+  /// Ends a C `va_list` at the address operand before a variadic C export returns.
+  VaEnd,
+  /// An atomic load of the integer result kind at the address operand.
+  AtomicLoad,
+  /// An atomic store: operands value, address.
+  AtomicStore,
+  /// Applies `which` with the value to the integer at the address atomically and answers the old
+  /// value: operands address, value.
+  AtomicModify { which: Modify },
+  /// Replaces the integer at the address by the replacement when it holds the expected value,
+  /// atomically: operands address, expected, replacement. Two results: the old value and whether
+  /// it was replaced.
+  CompareExchange,
+  /// A sequentially consistent fence.
+  Fence,
+  /// WebAssembly only: the value of global `index` (0 `__stack_pointer`, 1 `__tls_base`).
+  WasmGlobalGet { index: usize },
+  /// WebAssembly only: sets global `index` to the operand.
+  WasmGlobalSet { index: usize },
+  /// WebAssembly only: the memory's size in pages, an address-sized integer.
+  WasmMemorySize,
+  /// WebAssembly only: grows the memory by the operand's pages; the old size, or all ones.
+  WasmMemoryGrow,
+  /// WebAssembly only: `memory.atomic.wait32(address, expected, timeout)`.
+  WasmWait,
+  /// WebAssembly only: `memory.atomic.notify(address, count)`.
+  WasmNotify,
+};
+
+impl Operation {
+  /// Whether running the operation can change memory, a global or the stack, or otherwise be
+  /// observed beyond its results, so a pass may not delete it when its results are unused nor
+  /// move it across another such operation.
+  pub fn hasSideEffects(self: Self) -> bool {
+    return match self {
+      Operation.Load { isVolatile, .. } => isVolatile,
+      Operation.Store { .. } => true,
+      Operation.CopyBytes { .. } => true,
+      Operation.Fill { .. } => true,
+      Operation.CopyCounted => true,
+      Operation.FillCounted => true,
+      Operation.SlotStart { .. } => true,
+      Operation.SlotEnd { .. } => true,
+      Operation.DynamicSlot { .. } => true,
+      Operation.StackSave => true,
+      Operation.StackRestore => true,
+      Operation.Call { .. } => true,
+      Operation.CallIndirect { .. } => true,
+      Operation.InlineAsm { writesMemory, sideEffects, noReturn, .. } => writesMemory || sideEffects || noReturn,
+      Operation.VaStart => true,
+      Operation.VaEnd => true,
+      Operation.AtomicLoad => true,
+      Operation.AtomicStore => true,
+      Operation.AtomicModify { .. } => true,
+      Operation.CompareExchange => true,
+      Operation.Fence => true,
+      Operation.WasmGlobalSet { .. } => true,
+      Operation.WasmMemoryGrow => true,
+      Operation.WasmWait => true,
+      Operation.WasmNotify => true,
+      _ => false,
+    };
+  }
+
+  /// Whether the operation is a `volatile` memory access (`Load`, `Store`, `CopyBytes`, or `Fill`).
+  pub fn isVolatile(self: Self) -> bool {
+    return match self {
+      Operation.Load { isVolatile, .. } => isVolatile,
+      Operation.Store { isVolatile, .. } => isVolatile,
+      Operation.CopyBytes { isVolatile, .. } => isVolatile,
+      Operation.Fill { isVolatile, .. } => isVolatile,
+      _ => false,
+    };
+  }
+
+  /// Whether the operation is a `returns_twice` call (`setjmp`-like).
+  pub fn isReturnsTwice(self: Self) -> bool {
+    return match self {
+      Operation.Call { returnsTwice, .. } => returnsTwice,
+      Operation.CallIndirect { returnsTwice, .. } => returnsTwice,
+      _ => false,
+    };
+  }
+
+  /// Whether the operation reads state another operation can change: memory, a global or the
+  /// memory's size. Such an operation may not move across one with side effects.
+  pub fn readsState(self: Self) -> bool {
+    return match self {
+      Operation.Load { .. } => true,
+      Operation.InlineAsm { readsMemory, .. } => readsMemory || self.hasSideEffects(),
+      Operation.WasmGlobalGet { .. } => true,
+      Operation.WasmMemorySize => true,
+      _ => self.hasSideEffects(),
+    };
+  }
+
+  /// Whether the operation can trap: a memory access out of bounds, an integer division by zero
+  /// or of the signed minimum by -1, or a call. `onIntegers` says whether the operands are
+  /// integers, which decides a division's.
+  pub fn canTrap(self: Self, onIntegers: bool) -> bool {
+    return match self {
+      Operation.Binary { operation } => onIntegers && (operation == Binary.UDiv || operation == Binary.SDiv
+        || operation == Binary.URem || operation == Binary.SRem),
+      Operation.Load { .. } => true,
+      Operation.Store { .. } => true,
+      Operation.CopyBytes { .. } => true,
+      Operation.Fill { .. } => true,
+      Operation.CopyCounted => true,
+      Operation.FillCounted => true,
+      Operation.Call { .. } => true,
+      Operation.CallIndirect { .. } => true,
+      Operation.InlineAsm { readsMemory, writesMemory, sideEffects, noReturn, .. } => readsMemory || writesMemory || sideEffects || noReturn,
+      Operation.VaStart => true,
+      Operation.AtomicLoad => true,
+      Operation.AtomicStore => true,
+      Operation.AtomicModify { .. } => true,
+      Operation.CompareExchange => true,
+      Operation.WasmWait => true,
+      Operation.WasmNotify => true,
+      _ => false,
+    };
+  }
+
+  /// Whether the operation depends on nothing but its operands and changes nothing: no side
+  /// effects and no state read, so two of them over the same operands yield the same results.
+  /// A pure operation can still trap (`canTrap`).
+  pub fn isPure(self: Self) -> bool { return !self.readsState(); }
+
+  /// How many results the operation yields when its first result's kind is `kind`: none for a
+  /// unit kind, two for `Overflow` and `CompareExchange`, one otherwise. For calls that return
+  /// two values, use `Instruction.resultCount`.
+  pub fn resultCount(self: Self, kind: Kind) -> usize {
+    if (kind.isUnit()) { return (usize)0; }
+    return match self {
+      Operation.Overflow { .. } => 2,
+      Operation.CompareExchange => 2,
+      _ => (usize)1,
+    };
+  }
+}
+
+/// Where a value comes from.
+pub enum Definition {
+  /// A function argument: `Value.owner` is its position.
+  Argument,
+  /// A block parameter: `Value.owner` is the block, `Value.index` its position.
+  Parameter,
+  /// An instruction result: `Value.owner` is the instruction, `Value.index` which result.
+  InstResult,
+  /// A constant: `Value.owner` is its position in the function's constants.
+  Const,
+  /// A builder variable, never an operand of a finished function: `Value.owner` is its slot.
+  Variable,
+};
+
+/// One value: its kind and its definition.
+pub struct Value {
+  pub kind: Kind,
+  pub definition: Definition,
+  pub owner: usize,
+  pub index: usize,
+};
+
+/// What a constant holds.
+pub enum ConstantForm {
+  /// Its bits: `Constant.low`, and an `i128`'s high 64 bits in `Constant.high`. A float's bits are
+  /// its own width's, and every element of a vector constant holds them.
+  Bits,
+  /// The address of `Constant.symbol` plus the addend `Constant.low`, which the link fills in.
+  Symbol,
+  /// The address of this thread's copy of the thread-local object `Constant.symbol`, plus the
+  /// addend `Constant.low`; in a program whose threads do not share memory, the object's own.
+  ThreadLocal,
+  /// A 32-bit value the link knows only once it lays out the program, such as the thread-local
+  /// block's size: what it gives `Constant.symbol`.
+  Link,
+};
+
+/// One constant value's content. A constant is defined at function entry and dominates every
+/// block.
+pub struct Constant {
+  pub form: ConstantForm,
+  pub low: u64,
+  pub high: u64,
+  /// The position of a symbol in the function's symbols, for every form but `Bits`.
+  pub symbol: usize,
+  /// Whether a `ConstantForm.Symbol` constant is guaranteed non-null (defined non-weak object or
+  /// non-weak function symbol, never resolving to address `0`).
+  pub nonNull: bool,
+};
+
+/// Memory ordering carried by atomic SSA operations (`AtomicLoad`, `AtomicStore`, `AtomicModify`,
+/// `CompareExchange`, and `Fence`).
+pub enum AtomicOrdering {
+  /// No inter-thread synchronization ordering (C11 `memory_order_relaxed` / LLVM `monotonic`).
+  Relaxed,
+  /// Acquire ordering on reads / read-modify-writes / fences (`memory_order_acquire`).
+  Acquire,
+  /// Release ordering on writes / read-modify-writes / fences (`memory_order_release`).
+  Release,
+  /// Combined acquire and release ordering (`memory_order_acq_rel`).
+  AcqRel,
+  /// Sequentially consistent total order (`memory_order_seq_cst`).
+  SeqCst,
+};
+
+impl AtomicOrdering {
+  /// True when this ordering enforces acquire semantics (`Acquire`, `AcqRel`, or `SeqCst`).
+  pub fn hasAcquire(self: Self) -> bool {
+    return self == AtomicOrdering.Acquire
+      || self == AtomicOrdering.AcqRel
+      || self == AtomicOrdering.SeqCst;
+  }
+
+  /// True when this ordering enforces release semantics (`Release`, `AcqRel`, or `SeqCst`).
+  pub fn hasRelease(self: Self) -> bool {
+    return self == AtomicOrdering.Release
+      || self == AtomicOrdering.AcqRel
+      || self == AtomicOrdering.SeqCst;
+  }
+
+  /// True when `self` is valid for an `AtomicLoad` (`Relaxed`, `Acquire`, or `SeqCst`).
+  pub fn isValidForLoad(self: Self) -> bool {
+    return self == AtomicOrdering.Relaxed
+      || self == AtomicOrdering.Acquire
+      || self == AtomicOrdering.SeqCst;
+  }
+
+  /// True when `self` is valid for an `AtomicStore` (`Relaxed`, `Release`, or `SeqCst`).
+  pub fn isValidForStore(self: Self) -> bool {
+    return self == AtomicOrdering.Relaxed
+      || self == AtomicOrdering.Release
+      || self == AtomicOrdering.SeqCst;
+  }
+
+  /// True when `self` is valid for a `Fence` (`Acquire`, `Release`, `AcqRel`, or `SeqCst`).
+  pub fn isValidForFence(self: Self) -> bool {
+    return self != AtomicOrdering.Relaxed;
+  }
+
+  /// True when `self` is a valid failure ordering for a `CompareExchange` whose success ordering
+  /// is `success` (per C11 7.17.7.4 / LLVM `cmpxchg`: no release component, and not stronger than
+  /// `success`).
+  pub fn isValidFailureFor(self: Self, success: AtomicOrdering) -> bool {
+    if (!self.isValidForLoad()) { return false; }
+    if (self == AtomicOrdering.SeqCst) { return success == AtomicOrdering.SeqCst; }
+    if (self == AtomicOrdering.Acquire) { return success.hasAcquire(); }
+    return true;
+  }
+}
+
+/// One instruction: its operation, its result kinds, its operands and results, and the
+/// source place its code comes from.
+pub struct Instruction {
+  pub operation: Operation,
+  /// The kind of its first result, or `Kind.unit()` when it yields none. A store's or a call's
+  /// is what it yields, not what it reads.
+  pub kind: Kind,
+  /// The kind of its second result, or `Kind.unit()` when it yields at most one result.
+  pub secondKind: Kind,
+  /// The kind of its third result, or `Kind.unit()` when it yields at most two results.
+  pub thirdKind: Kind,
+  /// The kind of its fourth result, or `Kind.unit()` when it yields at most three results.
+  pub fourthKind: Kind,
+  /// Its operands are `operandCount` entries from `operandStart` in the function's operand pool.
+  pub operandStart: usize,
+  pub operandCount: usize,
+  /// Its first result, `none()` without one; additional results are consecutive values.
+  pub result: u64,
+  /// The block it lies in.
+  pub block: usize,
+  /// The source place, `line << 24 | column`, or zero for none.
+  pub place: u64,
+  /// Whether a pass removed it; `SsaFunction.sweep` drops it from its block.
+  pub removed: bool,
+  /// Whether this `Operation.Call` targets a verified side-effect-free, non-trapping, terminating
+  /// callee whose dead call may be eliminated and that does not clobber memory.
+  pub pure: bool,
+  /// Memory ordering for `AtomicLoad`, `AtomicStore`, `AtomicModify`, `CompareExchange` (success),
+  /// and `Fence` (defaults to `AtomicOrdering.SeqCst`).
+  pub atomicOrdering: AtomicOrdering,
+  /// Failure memory ordering for `CompareExchange` (defaults to `AtomicOrdering.SeqCst`).
+  pub atomicFailureOrdering: AtomicOrdering,
+};
+
+impl Instruction {
+  /// How many results this instruction yields: zero for a unit `kind`, up to four when
+  /// `secondKind`/`thirdKind`/`fourthKind` are non-unit, one otherwise.
+  pub fn resultCount(self: Self) -> usize {
+    if (self.kind.isUnit()) { return (usize)0; }
+    if (!self.fourthKind.isUnit()) { return 4; }
+    if (!self.thirdKind.isUnit()) { return 3; }
+    if (!self.secondKind.isUnit()) { return 2; }
+    return (usize)1;
+  }
+}
+
+/// How a block ends.
+pub enum BlockExit {
+  /// Not ended yet: only while the builder fills the block.
+  Open,
+  /// A jump along edge 0.
+  Jump,
+  /// Along edge 0 when the flag `Block.value` holds, else along edge 1.
+  Branch,
+  /// Along the edge of the first case whose bits the integer `Block.value` equals, case `i`
+  /// taking edge `i + 1`, else along edge 0.
+  Switch,
+  /// Indirect branch to the block address held in `Block.value`, whose possible destinations are
+  /// `Block.edges` (GNU computed `goto *p` / LLVM `indirectbr`).
+  IndirectBranch,
+  /// Returns `Block.value` (and `Block.secondValue` when the function returns a pair), or nothing
+  /// when `Block.value` is `none()`.
+  Return,
+  /// Stops the program.
+  Trap,
+  /// Never reached: the end of a block that no execution leaves, such as one after a call that
+  /// never returns.
+  Unreachable,
+};
+
+/// One edge of a block's exit: its target and one argument per parameter of the target.
+pub owned struct Edge {
+  pub block: usize,
+  pub arguments: Vec<u64>,
+};
+
+/// One basic block.
+pub owned struct Block {
+  /// Its parameters, which each edge into it binds.
+  pub parameters: Vec<u64>,
+  /// Its instructions, by position in the function's instructions, in order.
+  pub instructions: Vec<usize>,
+  pub exit: BlockExit,
+  /// A branch's condition, a switch's value or a return's first value; `none()` otherwise.
+  pub value: u64,
+  /// A two-value return's second value; `none()` otherwise.
+  pub secondValue: u64,
+  /// A multi-value C HFA/HVA return's third value; `none()` otherwise.
+  pub thirdValue: u64,
+  /// A multi-value C HFA/HVA return's fourth value; `none()` otherwise.
+  pub fourthValue: u64,
+  /// The exit's edges: a jump's target, a branch's two, or a switch's default then its cases'.
+  pub edges: Vec<Edge>,
+  /// A switch's case bits, one per case edge.
+  pub cases: Vec<u64>,
+  /// The source place of its exit, and the one its code starts at.
+  pub place: u64,
+  pub startPlace: u64,
+  /// Non-zero stable tag when this block's address is taken (`&&label` / `blockaddress`),
+  /// surviving block renumbering across `finish`, `compact`, and CFG passes; `0` otherwise.
+  pub addressTag: u32,
+  /// Which way a branch usually goes, from C `__builtin_expect`: `expectNone`, `expectTrue`
+  /// (its first edge) or `expectFalse` (its second). Rewriting the branch keeps it only while the
+  /// edges keep their targets, swapping it when they swap.
+  pub expected: u8,
+  /// Whether the builder started it, and when: its position among the blocks started.
+  started: bool,
+  order: usize,
+};
+
+impl Block {
+  /// The position of the first edge that leads to `target`, or `usize.MAX`.
+  pub fn edgeTo(self: &Self, target: usize) -> usize {
+    const edges := self.edges.asSlice();
+    at := (usize)0;
+    while (at < edges.len) {
+      if (edges[at].block == target) { return at; }
+      at = at + (usize)1;
+    }
+    return ~(usize)0;
+  }
+}
+
+/// One stack slot: `size` bytes aligned to `alignment`, live for the whole call. A `variable` slot
+/// holds a builder variable.
+pub struct Slot {
+  pub size: u64,
+  pub alignment: u64,
+  pub variable: bool,
+};
+
+/// The two results of an `Overflow` or a `CompareExchange`: the value, and the overflow flag or
+/// whether the exchange happened.
+pub struct Checked {
+  pub value: u64,
+  pub overflow: u64,
+};
+
+/// The two results of a two-register call (for example a System V AMD64 9..16-byte C struct return).
+pub struct Pair {
+  pub first: u64,
+  pub second: u64,
+};
+
+/// The bits of the `float` nearest below the `double` whose bits are `double`, as a conversion of
+/// a constant truncates them.
+pub fn singleBits(doubleBits: u64) -> u64 {
+  const sign := (doubleBits >> 63) << 31;
+  const exponent := (doubleBits >> 52)&2047ULL;
+  const mantissa := doubleBits & 4503599627370495ULL;
+  if (exponent == 2047ULL) {
+    kept := mantissa >> 29;
+    if (mantissa != 0 && kept == 0) {
+      kept = 1ULL;
+    }
+    return sign | (2139095040ULL | kept);
+  }
+  if (exponent == 0) {
+    return sign;
+  }
+  if (exponent > 896ULL) {
+    return sign | (((exponent - 896ULL) << 23) | (mantissa >> 29));
+  }
+  // A subnormal single.
+  const shift := 29ULL + (897ULL - exponent);
+  if (shift >= 64ULL) {
+    return sign;
+  }
+  return sign | ((mantissa | 4503599627370496ULL) >> (u32)shift);
+}
+
+/// `value`'s low `bits` bits.
+pub fn masked(value: u64, bits: usize) -> u64 {
+  if (bits >= 64) {
+    return value;
+  }
+  return value & ((1ULL << (u32)bits) - 1ULL);
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false; }
+  at := (usize)0;
+  while (at < left.len) {
+    if (left[at] != right[at]) { return false; }
+    at = at + (usize)1;
+  }
+  return true;
+}
+
+/// `SsaFunction.cAttributes`: the function cannot unwind (`nounwind`).
+pub const attributeNoUnwind: u8 = 1;
+/// `SsaFunction.cAttributes`: C `inline` (`inlinehint`).
+pub const attributeInlineHint: u8 = 2;
+/// `SsaFunction.cAttributes`: `__attribute__((always_inline))` (`alwaysinline`).
+pub const attributeAlwaysInline: u8 = 4;
+/// `SsaFunction.cAttributes`: `__attribute__((noinline))` (`noinline`).
+pub const attributeNoInline: u8 = 8;
+/// `SsaFunction.cAttributes`: `__attribute__((cold))` (`cold`).
+pub const attributeCold: u8 = 16;
+
+/// A branch with no expectation.
+pub const expectNone: u8 = 0;
+/// A branch that usually takes its first edge.
+pub const expectTrue: u8 = 1;
+/// A branch that usually takes its second edge.
+pub const expectFalse: u8 = 2;
+
+fn emptyBlock(a: AllocRef) -> Block {
+  b: Block = {
+    .parameters = Vec<u64>.new(a),
+    .instructions = Vec<usize>.new(a),
+    .exit = BlockExit.Open,
+    .value = none(),
+    .secondValue = none(),
+    .thirdValue = none(),
+    .fourthValue = none(),
+    .edges = Vec<Edge>.new(a),
+    .cases = Vec<u64>.new(a),
+    .place = 0,
+    .startPlace = 0,
+    .addressTag = 0,
+    .expected = expectNone,
+    .started = false,
+    .order = 0,
+  };
+  return b;
+}
+
+/// One function in SSA form, and the state of the builder that makes it.
+///
+/// # Details
+///
+/// Its arguments, values, instructions, blocks, slots and symbols are numbered by position. The
+/// entry is block 0 once `finish` ran. The builder appends each instruction to the block it is
+/// filling and records the source place `locate` last set.
+pub owned struct SsaFunction {
+  _alloc: AllocRef,
+  /// The symbol the function defines.
+  pub symbol: ByteBuf,
+  /// Target-feature flags enabled for this function as comma-separated `+name` tokens (for
+  /// example `+bmi,+bmi2,+sse2`), copied from `MirFunction.features`. Empty for baseline
+  /// functions with no `@features(...)` directive.
+  pub features: ByteBuf,
+  /// The target's address width in bits, 32 or 64.
+  pub addressBits: usize,
+  /// Calling convention of this function (`Silk` by default, `C` for C exports).
+  pub callingConvention: CallingConvention,
+  /// Whether this function is a variadic C export (`...`).
+  pub variadic: bool,
+  /// The LLVM function attributes C gives it (`attributeNoUnwind` and the rest, or-ed together):
+  /// clang marks every C function `nounwind`, `inline` ones `inlinehint`, and GNU `noinline`,
+  /// `always_inline` and `cold` as written. `SsaLlvm` emits them; other backends ignore them.
+  pub cAttributes: u8,
+  /// Whether an `Operation.Index` address stays inside the object its address operand points
+  /// into, as C pointer arithmetic must: `SsaLlvm` marks it `inbounds`, as clang does. Constant
+  /// offsets (`Operation.Offset`) don't get it: with both, LLVM folded pointer compares into long
+  /// lived offsets and `JS_CallInternal` spilled (QuickJS Richards 10.81 to 11.08 G instructions;
+  /// variable indexes alone, 10.23 G).
+  pub inboundsIndex: bool,
+  /// Whether `#pragma STDC FENV_ACCESS ON` strict floating-point semantics apply to this function
+  /// (disables FP constant folding, hoisting, algebraic simplification, GVN, and DCE).
+  pub strictFloat: bool,
+  /// Narrow integer extension requirement on the primary result for C exports.
+  pub resultExtension: AbiExtension,
+  /// Register-class override on the primary result for C exports.
+  pub resultClass: AbiValueClass,
+  /// The argument values, in order.
+  pub arguments: Vec<u64>,
+  /// Per-argument C ABI attributes, parallel to `arguments`.
+  argumentAbis: Vec<ParameterAbi>,
+  /// The positions of the address arguments that are exclusive (`setExclusive`).
+  exclusive: Vec<usize>,
+  /// For each address argument `setReach` marked, its position and then the bytes it reaches.
+  reaches: Vec<u64>,
+  /// The internal indirect-return (`sret`) address argument, or `none()`.
+  returnAddress: u64,
+  /// What the function returns: `Kind.unit()` for nothing.
+  pub result: Kind,
+  /// Second return kind for multi-register C struct returns; `Kind.unit()` otherwise.
+  pub secondResultKind: Kind,
+  /// Third return kind for 3/4-register ARM64 HFA/HVA C struct returns; `Kind.unit()` otherwise.
+  pub thirdResultKind: Kind,
+  /// Fourth return kind for 4-register ARM64 HFA/HVA C struct returns; `Kind.unit()` otherwise.
+  pub fourthResultKind: Kind,
+  values: Vec<Value>,
+  constants: Vec<Constant>,
+  /// The constant values by content, an open-addressed table of values with `none()` for an
+  /// empty place, so that one kind and content is one value wherever it is asked for.
+  constantTable: Vec<u64>,
+  instructions: Vec<Instruction>,
+  operands: Vec<u64>,
+  immediates: Vec<u64>,
+  callAbis: Vec<CallAbi>,
+  callParameterAbis: Vec<ParameterAbi>,
+  argumentValueClasses: Vec<AbiValueClass>,
+  callParameterValueClasses: Vec<AbiValueClass>,
+  assemblies: Vec<InlineAsm>,
+  blocks: Vec<Block>,
+  slots: Vec<Slot>,
+  symbols: Vec<ByteBuf>,
+  /// The block the builder fills, or `usize.MAX`, and how many blocks it started.
+  current: usize,
+  startedCount: usize,
+  /// The source place of what the builder makes next.
+  place: u64,
+};
+
+fn markUsed(used: &mut Vec<bool>, value: u64) {
+  if (value == none()) { return; }
+  used.asMutSlice()[(usize)value] = true;
+}
+
+fn countUse(counts: &mut Vec<usize>, value: u64) {
+  if (value == none() || (usize)value >= counts.len()) { return; }
+  const index := (usize)value;
+  const counted := counts.asSlice()[index] + (usize)1;
+  counts.asMutSlice()[index] = counted;
+  return;
+}
+
+// `place` with its file renumbered through `files` (`SsaFunction.renumberPlaceFiles`).
+fn renumberedPlace(place: u64, files: &[u64]) -> u64 {
+  const file := (place >> 48);
+  if (file == 0) { return place; }
+  const index := (usize)(file - 1);
+  if (index >= files.len || files[index] == 0) { return 0; }
+  return ((files[index] << 48) | (place & 281474976710655ULL));
+}
+
+impl SsaFunction {
+  /// An empty function defining `symbol` for a target whose addresses are `addressBits` wide.
+  pub fn make(a: AllocRef, symbol: &[u8], addressBits: usize) -> Result<SsaFunction, AllocError> {
+    sym := try ByteBuf.fromSlice(a, symbol);
+    f: SsaFunction = {
+      ._alloc = a,
+      .symbol = sym,
+      .features = ByteBuf.new(a),
+      .addressBits = addressBits,
+      .callingConvention = CallingConvention.Silk,
+      .variadic = false,
+      .cAttributes = 0,
+      .inboundsIndex = false,
+      .strictFloat = false,
+      .resultExtension = AbiExtension.None,
+      .resultClass = AbiValueClass.Default,
+      .arguments = Vec<u64>.new(a),
+      .argumentAbis = Vec<ParameterAbi>.new(a),
+      .exclusive = Vec<usize>.new(a),
+      .reaches = Vec<u64>.new(a),
+      .returnAddress = none(),
+      .result = Kind.unit(),
+      .secondResultKind = Kind.unit(),
+      .thirdResultKind = Kind.unit(),
+      .fourthResultKind = Kind.unit(),
+      .values = Vec<Value>.new(a),
+      .constants = Vec<Constant>.new(a),
+      .constantTable = Vec<u64>.new(a),
+      .instructions = Vec<Instruction>.new(a),
+      .operands = Vec<u64>.new(a),
+      .immediates = Vec<u64>.new(a),
+      .callAbis = Vec<CallAbi>.new(a),
+      .callParameterAbis = Vec<ParameterAbi>.new(a),
+      .argumentValueClasses = Vec<AbiValueClass>.new(a),
+      .callParameterValueClasses = Vec<AbiValueClass>.new(a),
+      .assemblies = Vec<InlineAsm>.new(a),
+      .blocks = Vec<Block>.new(a),
+      .slots = Vec<Slot>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .current = ~(usize)0,
+      .startedCount = 0,
+      .place = 0,
+    };
+    return .Ok(f);
+  }
+
+  /// Alias for [`SsaFunction.make`].
+  pub fn new(a: AllocRef, symbol: str, addressBits: usize) -> Result<SsaFunction, AllocError> {
+    return SsaFunction.make(a, symbol, addressBits);
+  }
+
+  /// Returns the allocator backing this function's buffers.
+  pub fn allocator(self: &Self) -> AllocRef {
+    return self._alloc;
+  }
+
+  // Queries.
+  /// The symbol the function defines.
+  pub fn name(self: &Self) -> &[u8] { return self.symbol.asBytes(); }
+
+  /// Target-feature flags enabled for this function as comma-separated `+name` tokens, or empty
+  /// for baseline functions with no `@features(...)` directive.
+  pub fn targetFeatures(self: &Self) -> &[u8] { return self.features.asBytes(); }
+
+  /// The kind of an address on the function's target.
+  pub fn addressKind(self: &Self) -> Kind { return Kind.address(self.addressBits); }
+
+  /// How many values the function numbers, including those of removed instructions.
+  pub fn valueCount(self: &Self) -> usize { return self.values.len(); }
+
+  /// Value `value`'s kind and definition.
+  pub fn value(self: &Self, value: u64) -> Value { return self.values.asSlice()[(usize)value]; }
+
+  /// The kind of `value`, or `Kind.unit()` for `none()`.
+  pub fn kindOf(self: &Self, value: u64) -> Kind {
+    if (value == none()) { return Kind.unit(); }
+    return self.values.asSlice()[(usize)value].kind;
+  }
+
+  /// Whether `value` is a constant.
+  pub fn isConstant(self: &Self, value: u64) -> bool {
+    if (value == none()) { return false; }
+    return self.values.asSlice()[(usize)value].definition == Definition.Const;
+  }
+
+  /// Whether `value` is a constant of plain bits, and so `constantOf(value).low` its bits.
+  pub fn isBits(self: &Self, value: u64) -> bool {
+    if (!self.isConstant(value)) { return false; }
+    return self.constantOf(value).form == ConstantForm.Bits;
+  }
+
+  /// The content of the constant `value`.
+  pub fn constantOf(self: &Self, value: u64) -> Constant {
+    return self.constants.asSlice()[self.values.asSlice()[(usize)value].owner];
+  }
+
+  /// How many instructions the function numbers, including removed ones.
+  pub fn instructionCount(self: &Self) -> usize { return self.instructions.len(); }
+
+  /// Instruction `instruction`.
+  pub fn instruction(self: &Self, instruction: usize) -> Instruction { return self.instructions.asSlice()[instruction]; }
+
+  /// The operands of `instruction`, in its operation's order.
+  pub fn operandsOf(self: &Self, instruction: usize) -> &[u64] {
+    const found := self.instructions.asSlice()[instruction];
+    const all := self.operands.asSlice();
+    return sliceView<u64>(all, found.operandStart, found.operandCount);
+  }
+
+  /// The second result of `instruction`, which yields two.
+  pub fn secondResult(self: &Self, instruction: usize) -> u64 {
+    return self.instructions.asSlice()[instruction].result + 1;
+  }
+
+  /// The `count` immediates at `start`, such as a shuffle's mask.
+  pub fn immediatesAt(self: &Self, start: usize, count: usize) -> &[u64] {
+    return sliceView<u64>(self.immediates.asSlice(), start, count);
+  }
+
+  /// How many blocks the function has.
+  pub fn blockCount(self: &Self) -> usize { return self.blocks.len(); }
+
+  /// Block `block`.
+  pub fn block(self: &Self, block: usize) -> &Block { return &self.blocks.asSlice()[block]; }
+
+  /// How many stack slots the function declares.
+  pub fn slotCount(self: &Self) -> usize { return self.slots.len(); }
+
+  /// Stack slot `slot`.
+  pub fn slot(self: &Self, slot: usize) -> Slot { return self.slots.asSlice()[slot]; }
+
+  /// Raises stack slot `slot`'s alignment to at least `alignment`.
+  pub fn raiseSlotAlignment(self: &mut Self, slot: usize, alignment: u64) {
+    slots := self.slots.asMutSlice();
+    if (slot < slots.len && alignment > slots[slot].alignment) {
+      slots[slot].alignment = alignment;
+    }
+    return;
+  }
+
+  /// Marks `argument` as this function's fresh caller-owned indirect return buffer (`sret`).
+  pub fn setReturnAddress(self: &mut Self, argument: u64) {
+    self.returnAddress = argument;
+    return;
+  }
+
+  /// Whether `value` is this function's fresh caller-owned indirect return buffer (`sret`).
+  pub fn isReturnAddress(self: &Self, value: u64) -> bool {
+    return value != none() && value == self.returnAddress;
+  }
+
+  /// How many symbols the function names.
+  pub fn symbolCount(self: &Self) -> usize { return self.symbols.len(); }
+
+  /// The name of symbol `symbol`.
+  pub fn symbolName(self: &Self, symbol: usize) -> &[u8] { return self.symbols.asSlice()[symbol].asBytes(); }
+
+  /// How many call ABI descriptors the function stores.
+  pub fn callAbiCount(self: &Self) -> usize { return self.callAbis.len(); }
+
+  /// Call ABI descriptor `abi`.
+  pub fn callAbi(self: &Self, abi: usize) -> CallAbi { return self.callAbis.asSlice()[abi]; }
+
+  /// The parameter ABI slice for call ABI descriptor `abi`.
+  pub fn callParameterAbisOf(self: &Self, abi: usize) -> &[ParameterAbi] {
+    const found := self.callAbis.asSlice()[abi];
+    return sliceView<ParameterAbi>(self.callParameterAbis.asSlice(), found.parameterStart, found.parameterCount);
+  }
+
+  /// Register-class override for parameter `index` of call ABI descriptor `abi`.
+  pub fn callParameterValueClass(self: &Self, abi: usize, index: usize) -> AbiValueClass {
+    if (abi == ~(usize)0 || abi >= self.callAbis.len()) { return AbiValueClass.Default; }
+    const found := self.callAbis.asSlice()[abi];
+    if (index >= found.parameterCount) { return AbiValueClass.Default; }
+    const pos := found.parameterStart + index;
+    if (pos >= self.callParameterValueClasses.len()) { return AbiValueClass.Default; }
+    return self.callParameterValueClasses.asSlice()[pos];
+  }
+
+  /// How many inline assembly templates the function stores.
+  pub fn asmCount(self: &Self) -> usize { return self.assemblies.len(); }
+
+  /// Inline assembly descriptor `index`.
+  pub fn asmAt(self: &Self, index: usize) -> &InlineAsm { return &self.assemblies.asSlice()[index]; }
+
+  /// C ABI attributes of argument at position `index`.
+  pub fn argumentAbi(self: &Self, index: usize) -> ParameterAbi { return self.argumentAbis.asSlice()[index]; }
+
+  /// Register-class override of argument at position `index`.
+  pub fn argumentValueClass(self: &Self, index: usize) -> AbiValueClass {
+    if (index >= self.argumentValueClasses.len()) { return AbiValueClass.Default; }
+    return self.argumentValueClasses.asSlice()[index];
+  }
+
+  // Numbering.
+  fn addValue(self: &mut Self, kind: Kind, definition: Definition, owner: usize, index: usize) -> Result<u64, AllocError> {
+    const number := self.values.len();
+    try self.values.push((Value){ .kind = kind, .definition = definition, .owner = owner, .index = index });
+    return .Ok((u64)number);
+  }
+
+  /// The position of symbol `name` in the function's symbols, adding it on first use.
+  pub fn symbolIndex(self: &mut Self, name: &[u8]) -> Result<usize, AllocError> {
+    const listed := self.symbols.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      if (same(listed[at].asBytes(), name)) { return .Ok(at); }
+      at = at + (usize)1;
+    }
+    const index := listed.len;
+    try self.symbols.push(try ByteBuf.fromSlice(self._alloc, name));
+    return .Ok(index);
+  }
+
+  /// Records a call ABI descriptor with default result class and returns its index in `callAbis`.
+  pub fn addCallAbi(self: &mut Self, convention: CallingConvention, resultExtension: AbiExtension, parameters: &[ParameterAbi]) -> Result<usize, AllocError> {
+    return self.addCallAbiWithClass(convention, resultExtension, AbiValueClass.Default, parameters);
+  }
+
+  /// Records a call ABI descriptor with an explicit `resultClass` and returns its index in
+  /// `callAbis`.
+  pub fn addCallAbiWithClass(
+    self: &mut Self,
+    convention: CallingConvention,
+    resultExtension: AbiExtension,
+    resultClass: AbiValueClass,
+    parameters: &[ParameterAbi],
+  ) -> Result<usize, AllocError> {
+    return self.addCallAbiWithClasses(convention, resultExtension, resultClass, parameters, emptyValueClasses());
+  }
+
+  /// Records a call ABI descriptor with explicit `resultClass` and per-parameter
+  /// `parameterClasses` (missing trailing entries default to `AbiValueClass.Default`).
+  pub fn addCallAbiWithClasses(
+    self: &mut Self,
+    convention: CallingConvention,
+    resultExtension: AbiExtension,
+    resultClass: AbiValueClass,
+    parameters: &[ParameterAbi],
+    parameterClasses: &[AbiValueClass],
+  ) -> Result<usize, AllocError> {
+    const start := self.callParameterAbis.len();
+    try vecAppendSlice<ParameterAbi>(&mut self.callParameterAbis, parameters);
+    i := (usize)0;
+    while (i < parameters.len) {
+      const cls := (i < parameterClasses.len) ? parameterClasses[i] : AbiValueClass.Default;
+      try self.callParameterValueClasses.push(cls);
+      i = i + (usize)1;
+    }
+    const index := self.callAbis.len();
+    try self.callAbis.push((CallAbi){
+      .callingConvention = convention, .resultExtension = resultExtension,
+      .resultClass = resultClass, .parameterStart = start, .parameterCount = parameters.len
+    });
+    return .Ok(index);
+  }
+
+  // Arguments and the result.
+  /// Adds an argument of `kind` after the others; answers its value, or `none()` for a unit kind,
+  /// which takes no argument.
+  pub fn argument(self: &mut Self, kind: Kind) -> Result<u64, AllocError> {
+    if (kind.isUnit()) { return .Ok(none()); }
+    const position := self.arguments.len();
+    const made := try self.addValue(kind, Definition.Argument, position, (usize)0);
+    try self.arguments.push(made);
+    try self.argumentAbis.push(ParameterAbi.plain());
+    try self.argumentValueClasses.push(AbiValueClass.Default);
+    return .Ok(made);
+  }
+
+  /// Sets the C ABI attributes of `argument`.
+  pub fn setArgumentAbi(self: &mut Self, argument: u64, abi: ParameterAbi) {
+    if (argument == none()) { return; }
+    const found := self.values.asSlice()[(usize)argument];
+    if (found.definition != Definition.Argument) { return; }
+    self.argumentAbis.asMutSlice()[found.owner] = abi;
+    return;
+  }
+
+  /// Sets the register-class override of `argument`.
+  pub fn setArgumentValueClass(self: &mut Self, argument: u64, valueClass: AbiValueClass) {
+    if (argument == none()) { return; }
+    const found := self.values.asSlice()[(usize)argument];
+    if (found.definition != Definition.Argument) { return; }
+    self.argumentValueClasses.asMutSlice()[found.owner] = valueClass;
+    return;
+  }
+
+  /// Sets the calling convention, variadic flag, and primary result extension of this function.
+  pub fn setCallingConvention(self: &mut Self, convention: CallingConvention, variadic: bool, resultExtension: AbiExtension) {
+    self.callingConvention = convention;
+    self.variadic = variadic;
+    self.resultExtension = resultExtension;
+    return;
+  }
+
+  /// Sets the register-class override for this function's primary return value.
+  pub fn setResultClass(self: &mut Self, valueClass: AbiValueClass) {
+    self.resultClass = valueClass;
+    return;
+  }
+
+  /// Enables or disables `#pragma STDC FENV_ACCESS ON` strict floating-point semantics for this
+  /// function.
+  pub fn setStrictFloat(self: &mut Self, strict: bool) {
+    self.strictFloat = strict;
+    return;
+  }
+
+  /// Whether strict floating-point semantics are active for this function.
+  pub fn isStrictFloat(self: &Self) -> bool { return self.strictFloat; }
+
+  /// Whether `instruction` performs a floating-point arithmetic, conversion, or comparison
+  /// operation whose rounding mode or exception flags must be preserved under `strictFloat`.
+  pub fn isStrictFloatOp(self: &Self, instruction: usize) -> bool {
+    if (!self.strictFloat) { return false; }
+    const found := self.instructions.asSlice()[instruction];
+    return match found.operation {
+      Operation.Binary { .. } => found.kind.isFloat(),
+      Operation.Negate => found.kind.isFloat(),
+      Operation.Compare { .. } => {
+        if (found.operandCount == (usize)0) { return false; }
+        const op0 := self.operands.asSlice()[found.operandStart];
+        return self.kindOf(op0).isFloat();
+      },
+      Operation.Cast { operation } => {
+        return operation == Cast.FPToSI || operation == Cast.FPToUI || operation == Cast.SIToFP
+          || operation == Cast.UIToFP || operation == Cast.FPTrunc || operation == Cast.FPExt;
+      },
+      Operation.FusedMultiplyAdd => true,
+      Operation.SquareRoot => true,
+      Operation.Extreme { which } => which == Extreme.FloatMinimum || which == Extreme.FloatMaximum,
+      Operation.Reduce { which } => {
+        return which == Reduction.FloatAdd || which == Reduction.FloatMul
+          || which == Reduction.FloatMinimum || which == Reduction.FloatMaximum;
+      },
+      _ => false,
+    };
+  }
+
+  /// Whether any non-removed instruction in this function is a `returns_twice` call.
+  pub fn hasReturnsTwice(self: &Self) -> bool {
+    const items := self.instructions.asSlice();
+    at := (usize)0;
+    while (at < items.len) {
+      if (!items[at].removed && items[at].operation.isReturnsTwice()) { return true; }
+      at = at + (usize)1;
+    }
+    return false;
+  }
+
+  /// Sets the comma-separated target-feature flags enabled for this function, copying `features`
+  /// into owned storage. An empty slice marks a baseline function with no `@features(...)`
+  /// directive.
+  pub fn setFeatures(self: &mut Self, features: &[u8]) -> Result<bool, AllocError> {
+    if (features.len == (usize)0) {
+      self.features = ByteBuf.new(self._alloc);
+      return .Ok(true);
+    }
+    self.features = try ByteBuf.fromSlice(self._alloc, features);
+    return .Ok(true);
+  }
+
+  /// Says that the address argument `argument` is exclusive: while the function runs, the bytes it
+  /// reaches through that address are reached through no address that does not come from it, so
+  /// an access through another argument or a symbol never aliases one through it. A caller's
+  /// result address, a by-value aggregate passed by address and an exclusive borrow are.
+  pub fn setExclusive(self: &mut Self, argument: u64) -> Result<bool, AllocError> {
+    if (argument == none()) { return .Ok(true); }
+    const found := self.values.asSlice()[(usize)argument];
+    if (found.definition != Definition.Argument || !found.kind.isAddress()) { return .Ok(true); }
+    return self.exclusive.push(found.owner);
+  }
+
+  /// Says that a load or store of any of the first `bytes` bytes at the address argument
+  /// `argument` cannot trap while the function runs: a reference's referent is live and whole.
+  pub fn setReach(self: &mut Self, argument: u64, bytes: u64) -> Result<bool, AllocError> {
+    if (argument == none() || bytes == 0) { return .Ok(true); }
+    const found := self.values.asSlice()[(usize)argument];
+    if (found.definition != Definition.Argument || !found.kind.isAddress()) { return .Ok(true); }
+    try self.reaches.push((u64)found.owner);
+    return self.reaches.push(bytes);
+  }
+
+  /// How many bytes at the address `value` are known to be readable and writable: what
+  /// `setReach` said of an argument, and zero for any other value.
+  pub fn reachOf(self: &Self, value: u64) -> u64 {
+    if (value == none()) { return 0; }
+    const found := self.values.asSlice()[(usize)value];
+    if (found.definition != Definition.Argument) { return 0; }
+    const marked := self.reaches.asSlice();
+    at := (usize)0;
+    while (at + (usize)1 < marked.len) {
+      if (marked[at] == (u64)found.owner) { return marked[at + (usize)1]; }
+      at = at + 2;
+    }
+    return 0;
+  }
+
+  /// Whether `value` is an argument `setExclusive` marked.
+  pub fn isExclusive(self: &Self, value: u64) -> bool {
+    if (value == none()) { return false; }
+    const found := self.values.asSlice()[(usize)value];
+    if (found.definition != Definition.Argument) { return false; }
+    const marked := self.exclusive.asSlice();
+    at := (usize)0;
+    while (at < marked.len) {
+      if (marked[at] == found.owner) { return true; }
+      at = at + (usize)1;
+    }
+    return false;
+  }
+
+  /// Sets what the function returns; `Kind.unit()` returns nothing.
+  pub fn setResult(self: &mut Self, kind: Kind) {
+    self.result = kind;
+    self.secondResultKind = Kind.unit();
+    self.thirdResultKind = Kind.unit();
+    self.fourthResultKind = Kind.unit();
+    return;
+  }
+
+  /// Sets a two-register return kind pair (for example a System V AMD64 9..16-byte C struct).
+  pub fn setResults(self: &mut Self, first: Kind, second: Kind) {
+    self.result = first;
+    self.secondResultKind = second;
+    self.thirdResultKind = Kind.unit();
+    self.fourthResultKind = Kind.unit();
+    return;
+  }
+
+  /// Sets up to four return kinds (for example a 3- or 4-lane AAPCS64 HFA/HVA C struct).
+  pub fn setResults4(self: &mut Self, first: Kind, second: Kind, third: Kind, fourth: Kind) {
+    self.result = first;
+    self.secondResultKind = second;
+    self.thirdResultKind = third;
+    self.fourthResultKind = fourth;
+    return;
+  }
+
+  // Constants.
+  // The constant of `kind` and content `constant`: the value an equal one was given before, or a
+  // new one. Two passes then see `x + 1` twice as one operation on the same operands.
+  fn addConstant(self: &mut Self, kind: Kind, constant: Constant) -> Result<u64, AllocError> {
+    if (self.constantTable.len() == (usize)0) { try vecAppendRepeated<u64>(&mut self.constantTable, none(), 64); }
+    place := self.constantPlace(kind, constant);
+    const found := self.constantTable.asSlice()[place];
+    if (found != none()) { return .Ok(found); }
+    const position := self.constants.len();
+    try self.constants.push(constant);
+    const made := try self.addValue(kind, Definition.Const, position, (usize)0);
+    self.constantTable.asMutSlice()[place] = made;
+    // The table stays at most half full, so a search always ends at an empty place.
+    if ((position + (usize)1) * 2 > self.constantTable.len()) {
+      const size := self.constantTable.len() * 2;
+      self.constantTable.clear();
+      try vecAppendRepeated<u64>(&mut self.constantTable, none(), size);
+      value := (usize)0;
+      while (value < self.values.len()) {
+        const listed := self.values.asSlice()[value];
+        if (listed.definition == Definition.Const) {
+          place = self.constantPlace(listed.kind, self.constants.asSlice()[listed.owner]);
+          self.constantTable.asMutSlice()[place] = (u64)value;
+        }
+        value = value + (usize)1;
+      }
+    }
+    return .Ok(made);
+  }
+
+  // The place in the constant table of the constant of `kind` and content `constant`: the one
+  // that holds its value, or the empty one where it goes.
+  fn constantPlace(self: &Self, kind: Kind, constant: Constant) -> usize {
+    const mask := self.constantTable.len() - (usize)1;
+    hash := ((constant.low ^ (u64)(kind.bits * 131 + kind.elements)) * 11400714819323198485ULL);
+    hash = ((hash ^ (constant.high ^ (u64)constant.symbol)) * 1099511628211ULL);
+    // Mask before narrowing: on a 32-bit host, such as the playground's wasm32 compiler, the full
+    // hash does not fit a usize.
+    place := (usize)((hash ^ (hash >> 29)) & (u64)mask);
+    while (true) {
+      const held := self.constantTable.asSlice()[place];
+      if (held == none()) { return place; }
+      const listed := self.values.asSlice()[(usize)held];
+      const other := self.constants.asSlice()[listed.owner];
+      if (listed.kind.equals(kind) && other.form == constant.form && other.low == constant.low && other.high == constant.high
+        && other.symbol == constant.symbol && other.nonNull == constant.nonNull) {
+        return place;
+      }
+      place = (place + (usize)1) & mask;
+    }
+    return place;
+  }
+
+  /// The constant `bits` of `kind`, every element `bits` for a vector, or `none()` for a unit
+  /// kind. An integer keeps its low `bits` bits, and an `i128`'s high 64 bits are the sign of
+  /// `bits`. A float's `bits` are binary64 and narrow to a `float`'s.
+  pub fn constant(self: &mut Self, kind: Kind, bits: u64) -> Result<u64, AllocError> {
+    if (kind.isUnit()) { return .Ok(none()); }
+    low := bits;
+    high: u64 = 0;
+    if (kind.isFloat()) {
+      if (kind.bits == 32) { low = singleBits(bits); }
+    } else if (kind.bits > 64) {
+      if ((bits & 9223372036854775808ULL) != 0) { high = ~(u64)0; }
+    } else {
+      low = masked(bits, kind.bits);
+    }
+    return self.addConstant(kind, (Constant){
+      .form = ConstantForm.Bits, .low = low, .high = high, .symbol = (usize)0, .nonNull = false
+    });
+  }
+
+  /// The constant whose bits are `low` and `high` of `kind`, exactly: an `i128`'s low and high 64
+  /// bits, or a float's own bits in `low`.
+  pub fn exactConstant(self: &mut Self, kind: Kind, low: u64, high: u64) -> Result<u64, AllocError> {
+    return self.addConstant(kind, (Constant){
+      .form = ConstantForm.Bits, .low = low, .high = high, .symbol = (usize)0, .nonNull = false
+    });
+  }
+
+  /// The `i128` constant whose low and high 64 bits are `low` and `high`.
+  pub fn wideConstant(self: &mut Self, low: u64, high: u64) -> Result<u64, AllocError> {
+    return self.exactConstant(Kind.integer(128), low, high);
+  }
+
+  /// The integer constant `value`, `bits` wide.
+  pub fn integer(self: &mut Self, bits: usize, value: u64) -> Result<u64, AllocError> {
+    return self.constant(Kind.integer(bits), value);
+  }
+
+  /// The integer constant `value`, as wide as an address.
+  pub fn word(self: &mut Self, value: u64) -> Result<u64, AllocError> {
+    const bits := self.addressBits;
+    return self.constant(Kind.integer(bits), value);
+  }
+
+  /// The null address.
+  pub fn null(self: &mut Self) -> Result<u64, AllocError> {
+    const bits := self.addressBits;
+    return self.constant(Kind.address(bits), 0);
+  }
+
+  /// The `bool` constant `value`.
+  pub fn flag(self: &mut Self, value: bool) -> Result<u64, AllocError> {
+    if (value) { return self.constant(Kind.flag(), 1); }
+    return self.constant(Kind.flag(), 0);
+  }
+
+  /// The address of the object or function `symbol` plus `addend`: a function's address is its
+  /// table slot. With `local`, the address of this thread's copy of the thread-local object
+  /// `symbol`, which in a program whose threads do not share memory is the object itself.
+  pub fn symbolAddress(self: &mut Self, symbol: &[u8], addend: u64, local: bool) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    form := ConstantForm.Symbol;
+    if (local) { form = ConstantForm.ThreadLocal; }
+    const kind := self.addressKind();
+    return self.addConstant(kind, (Constant){ .form = form, .low = addend, .high = 0, .symbol = index, .nonNull = false });
+  }
+
+  /// The address of a defined, non-weak object or function `symbol` plus `addend`, guaranteed
+  /// never to resolve to null (`0`).
+  pub fn definedSymbolAddress(self: &mut Self, symbol: &[u8], addend: u64, local: bool) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    form := ConstantForm.Symbol;
+    if (local) { form = ConstantForm.ThreadLocal; }
+    const kind := self.addressKind();
+    return self.addConstant(kind, (Constant){
+      .form = form, .low = addend, .high = 0, .symbol = index, .nonNull = !local && addend == 0
+    });
+  }
+
+  /// A 32-bit integer the link knows only once it lays out the program, such as the thread-local
+  /// block's size (`__tls_size`) or alignment (`__tls_align`): the value it gives `symbol`.
+  pub fn linkConstant(self: &mut Self, symbol: &[u8]) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    return self.addConstant(Kind.integer(32), (Constant){ .form = ConstantForm.Link, .low = 0, .high = 0, .symbol = index, .nonNull = false });
+  }
+
+  // Blocks.
+  /// A new block, which `startBlock` later fills.
+  pub fn newBlock(self: &mut Self) -> Result<usize, AllocError> {
+    const index := self.blocks.len();
+    try self.blocks.push(emptyBlock(self._alloc));
+    return .Ok(index);
+  }
+
+  /// Starts filling `block`, which leaves the block filled before open until `finish` ends it as
+  /// unreachable. The first block started is the entry. A block is started once.
+  pub fn startBlock(self: &mut Self, block: usize) {
+    const order := self.startedCount;
+    const place := self.place;
+    blocks := self.blocks.asMutSlice();
+    if (blocks[block].started) { compiler_bug.panic("SsaFunction: a block started twice"); }
+    blocks[block].started = true;
+    blocks[block].order = order;
+    blocks[block].startPlace = place;
+    self.startedCount = order + (usize)1;
+    self.current = block;
+    return;
+  }
+
+  /// Whether the builder is filling a block: the last one started has not ended.
+  pub fn isOpen(self: &Self) -> bool { return self.current != ~(usize)0; }
+
+  /// The block the builder is filling. An instruction made after an exit and before the next
+  /// `startBlock` goes into a fresh block nothing reaches, which `finish` removes.
+  fn currentBlock(self: &mut Self) -> Result<usize, AllocError> {
+    if (self.current != ~(usize)0) { return .Ok(self.current); }
+    const block := try self.newBlock();
+    self.startBlock(block);
+    return .Ok(block);
+  }
+
+  /// Adds a parameter of `kind` to `block`; answers its value.
+  pub fn addParameter(self: &mut Self, block: usize, kind: Kind) -> Result<u64, AllocError> {
+    const position := self.blocks.asSlice()[block].parameters.len();
+    const made := try self.addValue(kind, Definition.Parameter, block, position);
+    try self.blocks.asMutSlice()[block].parameters.push(made);
+    return .Ok(made);
+  }
+
+  /// Marks what the builder makes next as coming from source place `place`, `line << 24 |
+  /// column`.
+  pub fn locate(self: &mut Self, place: u64) {
+    self.place = place;
+    return;
+  }
+
+  /// Renumbers the source file a place names above bit 48 (C lowering's chunk instance plus
+  /// one) through `files`: file `t` becomes `files[t - 1]`, where zero, or a file past its end,
+  /// drops the place. Places without a file stay.
+  pub fn renumberPlaceFiles(self: &mut Self, files: &[u64]) {
+    instructions := self.instructions.asMutSlice();
+    at := (usize)0;
+    while (at < instructions.len) {
+      instructions[at].place = renumberedPlace(instructions[at].place, files);
+      at = at + (usize)1;
+    }
+    blocks := self.blocks.asMutSlice();
+    at = (usize)0;
+    while (at < blocks.len) {
+      blocks[at].place = renumberedPlace(blocks[at].place, files);
+      blocks[at].startPlace = renumberedPlace(blocks[at].startPlace, files);
+      at = at + (usize)1;
+    }
+    return;
+  }
+
+  // Exits.
+  fn endWith(self: &mut Self, exit: BlockExit, value: u64) -> Result<usize, AllocError> {
+    const resolved := try self.resolved(value);
+    const block := try self.currentBlock();
+    const place := self.place;
+    blocks := self.blocks.asMutSlice();
+    blocks[block].exit = exit;
+    blocks[block].value = resolved;
+    blocks[block].place = place;
+    blocks[block].expected = expectNone;
+    self.current = ~(usize)0;
+    return .Ok(block);
+  }
+
+  fn addEdge(self: &mut Self, block: usize, target: usize, arguments: &[u64]) -> Result<bool, AllocError> {
+    passed := try Vec<u64>.withCapacity(self._alloc, arguments.len);
+    at := (usize)0;
+    while (at < arguments.len) {
+      try passed.push(try self.resolved(arguments[at]));
+      at = at + (usize)1;
+    }
+    edgeVal: Edge = { .block = target, .arguments = passed };
+    return self.blocks.asMutSlice()[block].edges.push(edgeVal);
+  }
+
+  /// Ends the current block with a jump to `target`, passing `arguments` to its parameters.
+  pub fn jumpWith(self: &mut Self, target: usize, arguments: &[u64]) -> Result<bool, AllocError> {
+    resolved := Vec<u64>.new(self._alloc);
+    at := (usize)0;
+    while (at < arguments.len) {
+      try resolved.push(try self.resolved(arguments[at]));
+      at = at + (usize)1;
+    }
+    const block := try self.endWith(BlockExit.Jump, none());
+    return self.addEdge(block, target, resolved.asSlice());
+  }
+
+  /// Ends the current block with a jump to `target`, which takes no parameters.
+  pub fn jump(self: &mut Self, target: usize) -> Result<bool, AllocError> {
+    return self.jumpWith(target, emptyU64());
+  }
+
+  /// Ends the current block with a branch to `onTrue`, passing `trueArguments`, when the flag
+  /// `condition` holds, else to `onFalse`, passing `falseArguments`.
+  pub fn branchWith(self: &mut Self, condition: u64, onTrue: usize, trueArguments: &[u64], onFalse: usize, falseArguments: &[u64]) -> Result<bool, AllocError> {
+    return self.branchWithExpecting(condition, onTrue, trueArguments, onFalse, falseArguments, expectNone);
+  }
+
+  /// `branchWith`, telling the backend which way the branch usually goes (`Block.expected`).
+  pub fn branchWithExpecting(self: &mut Self, condition: u64, onTrue: usize, trueArguments: &[u64], onFalse: usize, falseArguments: &[u64], expected: u8) -> Result<bool, AllocError> {
+    taken := Vec<u64>.new(self._alloc);
+    otherwise := Vec<u64>.new(self._alloc);
+    at := (usize)0;
+    while (at < trueArguments.len) {
+      try taken.push(try self.resolved(trueArguments[at]));
+      at = at + (usize)1;
+    }
+    at = (usize)0;
+    while (at < falseArguments.len) {
+      try otherwise.push(try self.resolved(falseArguments[at]));
+      at = at + (usize)1;
+    }
+    const block := try self.endWith(BlockExit.Branch, condition);
+    try self.addEdge(block, onTrue, taken.asSlice());
+    try self.addEdge(block, onFalse, otherwise.asSlice());
+    blocks := self.blocks.asMutSlice();
+    blocks[block].expected = expected;
+    return .Ok(true);
+  }
+
+  /// Ends the current block with a branch to `onTrue` when the flag `condition` holds, else to
+  /// `onFalse`, telling the backend it usually goes the way `expected` says (`expectNone`,
+  /// `expectTrue` or `expectFalse`). Two equal targets are a jump.
+  pub fn branchExpecting(self: &mut Self, condition: u64, onTrue: usize, onFalse: usize, expected: u8) -> Result<bool, AllocError> {
+    if (onTrue == onFalse) { return self.jump(onTrue); }
+    return self.branchWithExpecting(condition, onTrue, emptyU64(), onFalse, emptyU64(), expected);
+  }
+
+  /// Ends the current block with a branch to `onTrue` when the flag `condition` holds, else to
+  /// `onFalse`; neither takes parameters. Two equal targets are a jump.
+  pub fn branchIf(self: &mut Self, condition: u64, onTrue: usize, onFalse: usize) -> Result<bool, AllocError> {
+    if (onTrue == onFalse) { return self.jump(onTrue); }
+    return self.branchWith(condition, onTrue, emptyU64(), onFalse, emptyU64());
+  }
+
+  /// Ends the current block with a switch on the integer `value`: to the block of the first case
+  /// pair in `cases`, its bits then its block, whose bits `value` equals, else to `otherwise`. No
+  /// target takes parameters.
+  pub fn switchOn(self: &mut Self, value: u64, cases: &[u64], otherwise: usize) -> Result<bool, AllocError> {
+    const block := try self.endWith(BlockExit.Switch, value);
+    try self.addEdge(block, otherwise, emptyU64());
+    at := (usize)0;
+    while (at + (usize)1 < cases.len) {
+      try self.blocks.asMutSlice()[block].cases.push(cases[at]);
+      try self.addEdge(block, (usize)cases[at + (usize)1], emptyU64());
+      at = at + 2;
+    }
+    return .Ok(true);
+  }
+
+  /// Marks `block` as address-taken with stable non-zero tag `tag` (`&&label` / `blockaddress`).
+  pub fn setBlockAddressTag(self: &mut Self, block: usize, tag: u32) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].addressTag = tag;
+    return;
+  }
+
+  /// Returns the stable non-zero block-address tag of `block`, or `0` if not address-taken.
+  pub fn blockAddressTag(self: &Self, block: usize) -> u32 {
+    return self.blocks.asSlice()[block].addressTag;
+  }
+
+  /// Whether this function contains any `BlockExit.IndirectBranch`, `Operation.BlockAddress`, or
+  /// address-taken block (`addressTag != 0`).
+  pub fn hasIndirectBranch(self: &Self) -> bool {
+    const blocks := self.blocks.asSlice();
+    b := (usize)0;
+    while (b < blocks.len) {
+      if (blocks[b].exit == BlockExit.IndirectBranch || blocks[b].addressTag != 0) {
+        return true;
+      }
+      b = b + (usize)1;
+    }
+    const insts := self.instructions.asSlice();
+    i := (usize)0;
+    while (i < insts.len) {
+      if (!insts[i].removed) {
+        if let Operation.BlockAddress { .. } = insts[i].operation {
+          return true;
+        }
+      }
+      i = i + (usize)1;
+    }
+    return false;
+  }
+
+  /// Ends the current block with an indirect branch to the block address `target`, whose possible
+  /// destination blocks are `destinations`.
+  pub fn indirectBranch(self: &mut Self, target: u64, destinations: &[usize]) -> Result<bool, AllocError> {
+    const block := try self.endWith(BlockExit.IndirectBranch, target);
+    at := (usize)0;
+    while (at < destinations.len) {
+      try self.addEdge(block, destinations[at], emptyU64());
+      at = at + (usize)1;
+    }
+    return .Ok(true);
+  }
+
+  /// Ends the current block by returning `value`, or nothing for `none()`.
+  pub fn ret(self: &mut Self, value: u64) -> Result<bool, AllocError> {
+    _ := try self.endWith(BlockExit.Return, value);
+    return .Ok(true);
+  }
+
+  /// Ends the current block by returning the two-register pair `(first, second)`.
+  pub fn retPair(self: &mut Self, first: u64, second: u64) -> Result<bool, AllocError> {
+    return self.retValues(first, second, none(), none());
+  }
+
+  /// Ends the current block by returning up to four coerced C return register values.
+  pub fn retValues(self: &mut Self, first: u64, second: u64, third: u64, fourth: u64) -> Result<bool, AllocError> {
+    r2 := none();
+    if (second != none()) { r2 = try self.resolved(second); }
+    r3 := none();
+    if (third != none()) { r3 = try self.resolved(third); }
+    r4 := none();
+    if (fourth != none()) { r4 = try self.resolved(fourth); }
+    const block := try self.endWith(BlockExit.Return, first);
+    blocks := self.blocks.asMutSlice();
+    blocks[block].secondValue = r2;
+    blocks[block].thirdValue = r3;
+    blocks[block].fourthValue = r4;
+    return .Ok(true);
+  }
+
+  /// Ends the current block with a trap.
+  pub fn trap(self: &mut Self) -> Result<bool, AllocError> {
+    _ := try self.endWith(BlockExit.Trap, none());
+    return .Ok(true);
+  }
+
+  /// Ends the current block as never reached.
+  pub fn unreachable(self: &mut Self) -> Result<bool, AllocError> {
+    _ := try self.endWith(BlockExit.Unreachable, none());
+    return .Ok(true);
+  }
+
+  // Variables.
+  /// A new variable of `kind`, which `assign` sets and which starts zero: a value that is any
+  /// operand the builder takes reads where the builder takes it. It is a stack slot that
+  /// `SsaPromotion.promote` turns into values.
+  pub fn variable(self: &mut Self, kind: Kind) -> Result<u64, AllocError> {
+    if (kind.isUnit()) { return .Ok(none()); }
+    const size := (u64)kind.storeSize();
+    alignment: u64 = 1;
+    while (alignment < size && alignment < 16) { alignment = alignment * 2; }
+    const slot := self.slots.len();
+    try self.slots.push((Slot){ .size = size, .alignment = alignment, .variable = true });
+    return self.addValue(kind, Definition.Variable, slot, (usize)0);
+  }
+
+  /// Sets `variable` to `value`, which has its kind.
+  pub fn assign(self: &mut Self, variable: u64, value: u64) -> Result<bool, AllocError> {
+    if (variable == none()) { return .Ok(true); }
+    const found := self.value(variable);
+    if (found.definition != Definition.Variable) { return compiler_bug.panic("SsaFunction: an assignment to a value that is not a variable"); }
+    const resolved := try self.resolved(value);
+    const addressKind := self.addressKind();
+    const alignment := (usize)self.slot(found.owner).alignment;
+    const address := try self.addInstruction(Operation.SlotAddress { .slot = found.owner }, addressKind, emptyU64());
+    operands: [2]u64 = { resolved, address };
+    _ := try self.addInstruction(Operation.Store { .offset = 0, .alignment = alignment, .isVolatile = false }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  // The value `value` stands for at this point: a variable's current value is a load of its slot.
+  fn resolved(self: &mut Self, value: u64) -> Result<u64, AllocError> {
+    if (value == none()) { return .Ok(value); }
+    const found := self.value(value);
+    if (found.definition != Definition.Variable) { return .Ok(value); }
+    const addressKind := self.addressKind();
+    const alignment := (usize)self.slot(found.owner).alignment;
+    const address := try self.addInstruction(Operation.SlotAddress { .slot = found.owner }, addressKind, emptyU64());
+    operands: [1]u64 = { address };
+    return self.addInstruction(Operation.Load { .offset = 0, .alignment = alignment, .isVolatile = false }, found.kind, operands[..]);
+  }
+
+  // Instructions.
+  /// Appends to the current block an instruction of `operation` whose first result is of `kind`
+  /// over `operands`, each read where the builder takes it; answers its first result, or `none()`.
+  pub fn addInstruction(self: &mut Self, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+    second := Kind.unit();
+    if (!kind.isUnit() && operation.resultCount(kind) == 2) {
+      second = kind.flags();
+      if let Operation.CompareExchange = operation { second = Kind.flag(); }
+    }
+    return self.addInstructionWithSecond(operation, kind, second, operands);
+  }
+
+  /// Appends to the current block an instruction yielding results of kinds `kind` and `secondKind`
+  /// (when non-unit) over `operands`; answers its first result, or `none()`.
+  pub fn addInstructionWithSecond(self: &mut Self, operation: Operation, kind: Kind, secondKind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+    return self.addInstructionWithResults(operation, kind, secondKind, Kind.unit(), Kind.unit(), operands);
+  }
+
+  /// Appends to the current block an instruction yielding up to four results over `operands`;
+  /// answers its first result, or `none()`.
+  pub fn addInstructionWithResults(
+    self: &mut Self,
+    operation: Operation,
+    kind: Kind,
+    secondKind: Kind,
+    thirdKind: Kind,
+    fourthKind: Kind,
+    operands: &[u64],
+  ) -> Result<u64, AllocError> {
+    resolved := try Vec<u64>.withCapacity(self._alloc, operands.len);
+    at := (usize)0;
+    while (at < operands.len) {
+      try resolved.push(try self.resolved(operands[at]));
+      at = at + (usize)1;
+    }
+    const block := try self.currentBlock();
+    const number := self.instructions.len();
+    const start := self.operands.len();
+    try vecAppendSlice<u64>(&mut self.operands, resolved.asSlice());
+    result := none();
+    if (!kind.isUnit()) { result = try self.addValue(kind, Definition.InstResult, number, (usize)0); }
+    if (!kind.isUnit() && !secondKind.isUnit()) {
+      _ := try self.addValue(secondKind, Definition.InstResult, number, (usize)1);
+      if (!thirdKind.isUnit()) {
+        _ := try self.addValue(thirdKind, Definition.InstResult, number, 2);
+        if (!fourthKind.isUnit()) {
+          _ := try self.addValue(fourthKind, Definition.InstResult, number, 3);
+        }
+      }
+    }
+    try self.instructions.push((Instruction){
+      .operation = operation, .kind = kind, .secondKind = secondKind, .thirdKind = thirdKind, .fourthKind = fourthKind,
+      .operandStart = start, .operandCount = operands.len,
+      .result = result, .block = block, .place = self.place, .removed = false, .pure = false,
+      .atomicOrdering = AtomicOrdering.SeqCst,
+      .atomicFailureOrdering = AtomicOrdering.SeqCst,
+    });
+    try self.blocks.asMutSlice()[block].instructions.push(number);
+    return .Ok(result);
+  }
+
+  /// Sets the memory ordering (and failure ordering for `CompareExchange`) on `instruction`.
+  pub fn setAtomicOrdering(
+    self: &mut Self,
+    instruction: usize,
+    ordering: AtomicOrdering,
+    failureOrdering: AtomicOrdering,
+  ) {
+    items := self.instructions.asMutSlice();
+    if (instruction < items.len) {
+      items[instruction].atomicOrdering = ordering;
+      items[instruction].atomicFailureOrdering = failureOrdering;
+    }
+    return;
+  }
+
+  /// Marks `instruction` (`Operation.Call`) as targeting a verified pure, total, side-effect-free
+  /// callee whose unused call may be eliminated and that does not clobber memory.
+  pub fn markPureCall(self: &mut Self, instruction: usize) {
+    items := self.instructions.asMutSlice();
+    if (instruction < items.len) {
+      items[instruction].pure = true;
+    }
+    return;
+  }
+
+  /// Marks `instruction` (`Operation.Load`) as loading from storage guaranteed to be valid and
+  /// dereferenceable (e.g. a Silk local, reference, or bounds-checked element), so dead-code
+  /// elimination may remove it when unused. Volatile loads are never marked non-trapping.
+  pub fn markNonTrappingLoad(self: &mut Self, instruction: usize) {
+    items := self.instructions.asMutSlice();
+    if (instruction < items.len && !items[instruction].operation.isVolatile()) {
+      items[instruction].pure = true;
+    }
+    return;
+  }
+
+  /// Marks `instruction` (`Operation.Call` or `Operation.CallIndirect`) as `returns_twice`
+  /// (`setjmp`-like).
+  pub fn markReturnsTwice(self: &mut Self, instruction: usize) {
+    items := self.instructions.asMutSlice();
+    if (instruction >= items.len) { return; }
+    match items[instruction].operation {
+      Operation.Call { symbol, fixed, abi, .. } => {
+        items[instruction].operation = Operation.Call { .symbol = symbol, .fixed = fixed, .abi = abi, .returnsTwice = true };
+        items[instruction].pure = false;
+      },
+      Operation.CallIndirect { fixed, abi, .. } => {
+        items[instruction].operation = Operation.CallIndirect { .fixed = fixed, .abi = abi, .returnsTwice = true };
+        items[instruction].pure = false;
+      },
+      _ => {},
+    };
+    return;
+  }
+
+  /// `left op right`, element by element, of the kind of `left`.
+  pub fn binary(self: &mut Self, operation: Binary, left: u64, right: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { left, right };
+    const resultKind := self.kindOf(left);
+    return self.addInstruction(Operation.Binary { .operation = operation }, resultKind, operands[..]);
+  }
+
+  /// `-value` of a float, element by element.
+  pub fn negate(self: &mut Self, value: u64) -> Result<u64, AllocError> {
+    operands: [1]u64 = { value };
+    const resultKind := self.kindOf(value);
+    return self.addInstruction(Operation.Negate, resultKind, operands[..]);
+  }
+
+  /// `left predicate right`, element by element: a flag, or a vector of them.
+  pub fn compare(self: &mut Self, predicate: Predicate, left: u64, right: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { left, right };
+    const resultKind := self.kindOf(left).flags();
+    return self.addInstruction(Operation.Compare { .predicate = predicate }, resultKind, operands[..]);
+  }
+
+  /// `condition ? chosen : otherwise`, element by element when `condition` is a vector.
+  pub fn select(self: &mut Self, condition: u64, chosen: u64, otherwise: u64) -> Result<u64, AllocError> {
+    operands: [3]u64 = { condition, chosen, otherwise };
+    const resultKind := self.kindOf(chosen);
+    return self.addInstruction(Operation.Select, resultKind, operands[..]);
+  }
+
+  /// `value` converted to `output` by `operation`, element by element.
+  pub fn cast(self: &mut Self, operation: Cast, value: u64, output: Kind) -> Result<u64, AllocError> {
+    operands: [1]u64 = { value };
+    return self.addInstruction(Operation.Cast { .operation = operation }, output, operands[..]);
+  }
+
+  /// The `kind` value stored `offset` bytes past `address`, aligned to `alignment` there; `none()`
+  /// for a unit kind, which reads nothing.
+  pub fn load(self: &mut Self, kind: Kind, address: u64, offset: u64, alignment: usize) -> Result<u64, AllocError> {
+    if (kind.isUnit()) { return .Ok(none()); }
+    operands: [1]u64 = { address };
+    return self.addInstruction(Operation.Load { .offset = offset, .alignment = alignment, .isVolatile = false }, kind, operands[..]);
+  }
+
+  /// A volatile load of `kind` stored `offset` bytes past `address`, aligned to `alignment` there.
+  pub fn loadVolatile(self: &mut Self, kind: Kind, address: u64, offset: u64, alignment: usize) -> Result<u64, AllocError> {
+    if (kind.isUnit()) { return .Ok(none()); }
+    operands: [1]u64 = { address };
+    return self.addInstruction(Operation.Load { .offset = offset, .alignment = alignment, .isVolatile = true }, kind, operands[..]);
+  }
+
+  /// Stores `value` `offset` bytes past `address`, aligned to `alignment` there; a unit value
+  /// stores nothing.
+  pub fn store(self: &mut Self, value: u64, address: u64, offset: u64, alignment: usize) -> Result<bool, AllocError> {
+    if (value == none()) { return .Ok(true); }
+    operands: [2]u64 = { value, address };
+    _ := try self.addInstruction(Operation.Store { .offset = offset, .alignment = alignment, .isVolatile = false }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// A volatile store of `value` `offset` bytes past `address`, aligned to `alignment` there.
+  pub fn storeVolatile(self: &mut Self, value: u64, address: u64, offset: u64, alignment: usize) -> Result<bool, AllocError> {
+    if (value == none()) { return .Ok(true); }
+    operands: [2]u64 = { value, address };
+    _ := try self.addInstruction(Operation.Store { .offset = offset, .alignment = alignment, .isVolatile = true }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// The address `offset` bytes past `base`; `base` itself for zero.
+  pub fn offset(self: &mut Self, base: u64, offset: u64) -> Result<u64, AllocError> {
+    if (offset == 0) { return self.resolved(base); }
+    operands: [1]u64 = { base };
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.Offset { .offset = offset }, resultKind, operands[..]);
+  }
+
+  /// The address `index` bytes past `base`, for an integer `index`.
+  pub fn indexed(self: &mut Self, base: u64, index: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { base, index };
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.Index, resultKind, operands[..]);
+  }
+
+  /// Copies `size` bytes from `source` to `destination`; the two may overlap.
+  pub fn copyBytes(self: &mut Self, destination: u64, source: u64, size: u64) -> Result<bool, AllocError> {
+    operands: [2]u64 = { destination, source };
+    _ := try self.addInstruction(Operation.CopyBytes { .size = size, .isVolatile = false }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Volatile copy of `size` bytes from `source` to `destination`.
+  pub fn copyBytesVolatile(self: &mut Self, destination: u64, source: u64, size: u64) -> Result<bool, AllocError> {
+    operands: [2]u64 = { destination, source };
+    _ := try self.addInstruction(Operation.CopyBytes { .size = size, .isVolatile = true }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Sets `size` bytes at `destination` to `byte`.
+  pub fn fill(self: &mut Self, destination: u64, byte: u8, size: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { destination };
+    _ := try self.addInstruction(Operation.Fill { .byte = byte, .size = size, .isVolatile = false }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Volatile fill of `size` bytes at `destination` with `byte`.
+  pub fn fillVolatile(self: &mut Self, destination: u64, byte: u8, size: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { destination };
+    _ := try self.addInstruction(Operation.Fill { .byte = byte, .size = size, .isVolatile = true }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Copies `count` bytes, an address-sized integer, from `source` to `destination`; the two may
+  /// overlap.
+  pub fn copyCounted(self: &mut Self, destination: u64, source: u64, count: u64) -> Result<bool, AllocError> {
+    operands: [3]u64 = { destination, source, count };
+    _ := try self.addInstruction(Operation.CopyCounted, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Sets `count` bytes, an address-sized integer, at `destination` to `byte`, an 8-bit integer.
+  pub fn fillCounted(self: &mut Self, destination: u64, byte: u64, count: u64) -> Result<bool, AllocError> {
+    operands: [3]u64 = { destination, byte, count };
+    _ := try self.addInstruction(Operation.FillCounted, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Declares a stack slot of `size` bytes aligned to `alignment`; answers its position.
+  pub fn declareSlot(self: &mut Self, size: u64, alignment: u64) -> Result<usize, AllocError> {
+    aligned := alignment;
+    if (aligned == 0) { aligned = 1; }
+    const slot := self.slots.len();
+    try self.slots.push((Slot){ .size = size, .alignment = aligned, .variable = false });
+    return .Ok(slot);
+  }
+
+  /// The address of stack slot `slot`.
+  pub fn slotAddress(self: &mut Self, slot: usize) -> Result<u64, AllocError> {
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.SlotAddress { .slot = slot }, resultKind, emptyU64());
+  }
+
+  /// Marks the start of stack slot `slot`'s live range.
+  pub fn slotStart(self: &mut Self, slot: usize) -> Result<bool, AllocError> {
+    _ := try self.addInstruction(Operation.SlotStart { .slot = slot }, Kind.unit(), emptyU64());
+    return .Ok(true);
+  }
+
+  /// Marks the end of stack slot `slot`'s live range.
+  pub fn slotEnd(self: &mut Self, slot: usize) -> Result<bool, AllocError> {
+    _ := try self.addInstruction(Operation.SlotEnd { .slot = slot }, Kind.unit(), emptyU64());
+    return .Ok(true);
+  }
+
+  /// Declares a stack slot of `size` bytes aligned to `alignment`; answers its address.
+  pub fn slotOf(self: &mut Self, size: u64, alignment: u64) -> Result<u64, AllocError> {
+    const slot := try self.declareSlot(size, alignment);
+    return self.slotAddress(slot);
+  }
+
+  /// The address of the function's frame, which every call made while it runs lies below.
+  pub fn frameAddress(self: &mut Self) -> Result<u64, AllocError> {
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.FrameAddress, resultKind, emptyU64());
+  }
+
+  /// The address of basic block `block` within this function (GNU `&&label` / LLVM `blockaddress`).
+  pub fn blockAddress(self: &mut Self, block: usize) -> Result<u64, AllocError> {
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.BlockAddress { .block = block }, resultKind, emptyU64());
+  }
+
+  /// `count` bytes, an integer, of fresh stack aligned to `alignment` and at least 16; the
+  /// function's return or a matching `stackRestore` gives them back.
+  pub fn dynamicSlot(self: &mut Self, count: u64, alignment: u64) -> Result<u64, AllocError> {
+    operands: [1]u64 = { count };
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.DynamicSlot { .alignment = alignment }, resultKind, operands[..]);
+  }
+
+  /// Saves the current stack pointer so a later `stackRestore` can reclaim dynamic stack
+  /// allocations made in an inner scope (such as a C VLA block).
+  pub fn stackSave(self: &mut Self) -> Result<u64, AllocError> {
+    const resultKind := self.addressKind();
+    return self.addInstruction(Operation.StackSave, resultKind, emptyU64());
+  }
+
+  /// Restores the stack pointer to `saved`, the value returned by a dominating `stackSave`.
+  pub fn stackRestore(self: &mut Self, saved: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { saved };
+    _ := try self.addInstruction(Operation.StackRestore, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Calls the function `symbol` with `arguments`; answers its result of kind `result`, or
+  /// `none()` for a unit one.
+  pub fn call(self: &mut Self, symbol: &[u8], arguments: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.callWithAbi(symbol, arguments, result, Kind.unit(), ~(usize)0);
+  }
+
+  /// Calls `symbol` with `arguments` under call ABI `abi` (`usize.MAX` for Silk linkage), yielding
+  /// `result` and optionally `secondResult` (accessed via `first + 1`).
+  pub fn callWithAbi(self: &mut Self, symbol: &[u8], arguments: &[u64], result: Kind, secondResult: Kind, abi: usize) -> Result<u64, AllocError> {
+    return self.callWithAbi4(symbol, arguments, result, secondResult, Kind.unit(), Kind.unit(), abi);
+  }
+
+  /// Calls `symbol` with `arguments` under call ABI `abi`, yielding up to four register-coerced
+  /// return values (`first`, `first + 1`, `first + 2`, `first + 3`).
+  pub fn callWithAbi4(
+    self: &mut Self,
+    symbol: &[u8],
+    arguments: &[u64],
+    result: Kind,
+    secondResult: Kind,
+    thirdResult: Kind,
+    fourthResult: Kind,
+    abi: usize,
+  ) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    return self.addInstructionWithResults(Operation.Call { .symbol = index, .fixed = ~(usize)0, .abi = abi, .returnsTwice = false }, result, secondResult, thirdResult, fourthResult, arguments);
+  }
+
+  /// Calls `returns_twice` function `symbol` (e.g. `setjmp`) with `arguments`.
+  pub fn callReturnsTwice(self: &mut Self, symbol: &[u8], arguments: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.callReturnsTwiceWithAbi(symbol, arguments, result, ~(usize)0);
+  }
+
+  /// Calls `returns_twice` function `symbol` with `arguments` under call ABI `abi`.
+  pub fn callReturnsTwiceWithAbi(self: &mut Self, symbol: &[u8], arguments: &[u64], result: Kind, abi: usize) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    return self.addInstructionWithResults(
+      Operation.Call { .symbol = index, .fixed = ~(usize)0, .abi = abi, .returnsTwice = true },
+      result, Kind.unit(), Kind.unit(), Kind.unit(), arguments
+    );
+  }
+
+  /// Calls the variadic C function `symbol` with its `fixed` arguments and its variadic `tail`;
+  /// answers its result of kind `result`, or `none()` for a unit one.
+  pub fn callVariadic(self: &mut Self, symbol: &[u8], fixed: &[u64], tail: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.callVariadicWithAbi(symbol, fixed, tail, result, Kind.unit(), ~(usize)0);
+  }
+
+  /// Calls the variadic C function `symbol` under call ABI `abi` with its `fixed` arguments and
+  /// variadic `tail`, yielding `result` and optionally `secondResult`.
+  pub fn callVariadicWithAbi(self: &mut Self, symbol: &[u8], fixed: &[u64], tail: &[u64], result: Kind, secondResult: Kind, abi: usize) -> Result<u64, AllocError> {
+    return self.callVariadicWithAbi4(symbol, fixed, tail, result, secondResult, Kind.unit(), Kind.unit(), abi);
+  }
+
+  /// Calls the variadic C function `symbol` under call ABI `abi`, yielding up to four
+  /// register-coerced return values.
+  pub fn callVariadicWithAbi4(
+    self: &mut Self,
+    symbol: &[u8],
+    fixed: &[u64],
+    tail: &[u64],
+    result: Kind,
+    secondResult: Kind,
+    thirdResult: Kind,
+    fourthResult: Kind,
+    abi: usize,
+  ) -> Result<u64, AllocError> {
+    const index := try self.symbolIndex(symbol);
+    arguments := Vec<u64>.new(self._alloc);
+    try vecAppendSlice<u64>(&mut arguments, fixed);
+    try vecAppendSlice<u64>(&mut arguments, tail);
+    return self.addInstructionWithResults(
+      Operation.Call { .symbol = index, .fixed = fixed.len, .abi = abi, .returnsTwice = false },
+      result, secondResult, thirdResult, fourthResult,
+      arguments.asSlice()
+    );
+  }
+
+  /// Calls the function at address `callee` with `arguments`; answers its result of kind
+  /// `result`, or `none()` for a unit one. The callee's signature is the arguments' kinds and
+  /// `result`.
+  pub fn callIndirect(self: &mut Self, callee: u64, arguments: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.callIndirectWithAbi(callee, arguments, result, Kind.unit(), ~(usize)0);
+  }
+
+  /// Calls the function at address `callee` with `arguments` under call ABI `abi`, yielding
+  /// `result` and optionally `secondResult`.
+  pub fn callIndirectWithAbi(self: &mut Self, callee: u64, arguments: &[u64], result: Kind, secondResult: Kind, abi: usize) -> Result<u64, AllocError> {
+    return self.callIndirectWithAbi4(callee, arguments, result, secondResult, Kind.unit(), Kind.unit(), abi);
+  }
+
+  /// Calls the function at address `callee` with `arguments` under call ABI `abi`, yielding up to
+  /// four register-coerced return values.
+  pub fn callIndirectWithAbi4(
+    self: &mut Self,
+    callee: u64,
+    arguments: &[u64],
+    result: Kind,
+    secondResult: Kind,
+    thirdResult: Kind,
+    fourthResult: Kind,
+    abi: usize,
+  ) -> Result<u64, AllocError> {
+    operands := Vec<u64>.new(self._alloc);
+    try operands.push(callee);
+    try vecAppendSlice<u64>(&mut operands, arguments);
+    return self.addInstructionWithResults(
+      Operation.CallIndirect { .fixed = ~(usize)0, .abi = abi, .returnsTwice = false },
+      result, secondResult, thirdResult, fourthResult,
+      operands.asSlice()
+    );
+  }
+
+  /// Calls the variadic C function at address `callee` with `fixed` arguments and variadic `tail`.
+  pub fn callIndirectVariadic(self: &mut Self, callee: u64, fixed: &[u64], tail: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.callIndirectVariadicWithAbi(callee, fixed, tail, result, Kind.unit(), ~(usize)0);
+  }
+
+  /// Calls the variadic C function at address `callee` under call ABI `abi`, yielding `result` and
+  /// optionally `secondResult`.
+  pub fn callIndirectVariadicWithAbi(
+    self: &mut Self,
+    callee: u64,
+    fixed: &[u64],
+    tail: &[u64],
+    result: Kind,
+    secondResult: Kind,
+    abi: usize,
+  ) -> Result<u64, AllocError> {
+    return self.callIndirectVariadicWithAbi4(callee, fixed, tail, result, secondResult, Kind.unit(), Kind.unit(), abi);
+  }
+
+  /// Calls the variadic C function at address `callee` under call ABI `abi`, yielding up to four
+  /// register-coerced return values.
+  pub fn callIndirectVariadicWithAbi4(
+    self: &mut Self,
+    callee: u64,
+    fixed: &[u64],
+    tail: &[u64],
+    result: Kind,
+    secondResult: Kind,
+    thirdResult: Kind,
+    fourthResult: Kind,
+    abi: usize,
+  ) -> Result<u64, AllocError> {
+    operands := Vec<u64>.new(self._alloc);
+    try operands.push(callee);
+    try vecAppendSlice<u64>(&mut operands, fixed);
+    try vecAppendSlice<u64>(&mut operands, tail);
+    return self.addInstructionWithResults(
+      Operation.CallIndirect { .fixed = fixed.len, .abi = abi, .returnsTwice = false },
+      result, secondResult, thirdResult, fourthResult,
+      operands.asSlice()
+    );
+  }
+
+  /// Emits a target architecture SIMD or crypto instruction with optional `immediate` byte.
+  pub fn archIntrinsic(self: &mut Self, operation: ArchOperation, immediate: u8, operands: &[u64], result: Kind) -> Result<u64, AllocError> {
+    return self.addInstruction(Operation.ArchIntrinsic { .operation = operation, .immediate = immediate }, result, operands);
+  }
+
+  /// Emits a validated native inline assembly fragment with `operands` and optional result `result`.
+  pub fn inlineAsm(self: &mut Self, template: &[u8], constraints: &[u8], clobbers: &[u8], memory: MemoryEffect,
+    sideEffects: bool, noReturn: bool, operands: &[u64], result: Kind) -> Result<u64, AllocError> {
+    const index := self.assemblies.len();
+    tpl := try ByteBuf.fromSlice(self._alloc, template);
+    cns := try ByteBuf.fromSlice(self._alloc, constraints);
+    clb := try ByteBuf.fromSlice(self._alloc, clobbers);
+    asmRec: InlineAsm = {
+      .template = tpl,
+      .constraints = cns,
+      .clobbers = clb,
+      .memory = memory,
+      .sideEffects = sideEffects,
+      .noReturn = noReturn,
+    };
+    try self.assemblies.push(asmRec);
+    const readsMemory := memory == MemoryEffect.Read || memory == MemoryEffect.ReadWrite;
+    const writesMemory := memory == MemoryEffect.Write || memory == MemoryEffect.ReadWrite;
+    return self.addInstruction(Operation.InlineAsm {
+      .index = index,
+      .readsMemory = readsMemory,
+      .writesMemory = writesMemory,
+      .sideEffects = sideEffects,
+      .noReturn = noReturn,
+    }, result, operands);
+  }
+
+  /// Initializes a C `va_list` at `listAddress` inside a variadic C export.
+  pub fn vaStart(self: &mut Self, listAddress: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { listAddress };
+    _ := try self.addInstruction(Operation.VaStart, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// Ends a C `va_list` at `listAddress` before returning from a variadic C export.
+  pub fn vaEnd(self: &mut Self, listAddress: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { listAddress };
+    _ := try self.addInstruction(Operation.VaEnd, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// `left operation right`, `Add`, `Sub` or `Mul`, wrapped, and whether the exact result does
+  /// not fit, signed when `signed`.
+  pub fn overflowing(self: &mut Self, operation: Binary, isSigned: bool, left: u64, right: u64) -> Result<Checked, AllocError> {
+    operands: [2]u64 = { left, right };
+    const resultKind := self.kindOf(left);
+    const value := try self.addInstruction(Operation.Overflow { .operation = operation, .isSigned = isSigned }, resultKind, operands[..]);
+    return .Ok((Checked){ .value = value, .overflow = value + 1 });
+  }
+
+  /// `left operation right`, `Add` or `Sub`, clamped to the type's range, signed when `signed`.
+  pub fn saturating(self: &mut Self, operation: Binary, isSigned: bool, left: u64, right: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { left, right };
+    const resultKind := self.kindOf(left);
+    return self.addInstruction(Operation.Saturate { .operation = operation, .isSigned = isSigned }, resultKind, operands[..]);
+  }
+
+  /// `value` rotated left, or right, by `amount` modulo its width.
+  pub fn rotate(self: &mut Self, toLeft: bool, value: u64, amount: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { value, amount };
+    const resultKind := self.kindOf(value);
+    return self.addInstruction(Operation.Rotate { .left = toLeft }, resultKind, operands[..]);
+  }
+
+  /// The bits of `value` `which` counts, element by element; a zero's count is the width.
+  pub fn countBits(self: &mut Self, which: Count, value: u64) -> Result<u64, AllocError> {
+    operands: [1]u64 = { value };
+    const resultKind := self.kindOf(value);
+    return self.addInstruction(Operation.Count { .which = which }, resultKind, operands[..]);
+  }
+
+  /// The smaller or larger of `left` and `right`, element by element.
+  pub fn extreme(self: &mut Self, which: Extreme, left: u64, right: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { left, right };
+    const resultKind := self.kindOf(left);
+    return self.addInstruction(Operation.Extreme { .which = which }, resultKind, operands[..]);
+  }
+
+  /// `left * right + addend` rounded once, element by element.
+  pub fn fusedMultiplyAdd(self: &mut Self, left: u64, right: u64, addend: u64) -> Result<u64, AllocError> {
+    operands: [3]u64 = { left, right, addend };
+    const resultKind := self.kindOf(left);
+    return self.addInstruction(Operation.FusedMultiplyAdd, resultKind, operands[..]);
+  }
+
+  /// The square root of a float, element by element.
+  pub fn squareRoot(self: &mut Self, value: u64) -> Result<u64, AllocError> {
+    operands: [1]u64 = { value };
+    const resultKind := self.kindOf(value);
+    return self.addInstruction(Operation.SquareRoot, resultKind, operands[..]);
+  }
+
+  /// The elements of `vector` folded in order by `which`, from `start` for a float sum or product
+  /// when it is not `none()`.
+  pub fn reduce(self: &mut Self, which: Reduction, vector: u64, start: u64) -> Result<u64, AllocError> {
+    const element := self.kindOf(vector).element();
+    if (start == none()) {
+      operands: [1]u64 = { vector };
+      return self.addInstruction(Operation.Reduce { .which = which }, element, operands[..]);
+    }
+    operands: [2]u64 = { vector, start };
+    return self.addInstruction(Operation.Reduce { .which = which }, element, operands[..]);
+  }
+
+  /// The vector of `vector`'s elements followed by `other`'s, picked by `mask`: each result
+  /// element is the one its entry numbers, or zero for `u64.MAX`.
+  pub fn shuffle(self: &mut Self, vector: u64, other: u64, mask: &[u64]) -> Result<u64, AllocError> {
+    const start := self.immediates.len();
+    try vecAppendSlice<u64>(&mut self.immediates, mask);
+    operands: [2]u64 = { vector, other };
+    const kind := Kind.vector(self.kindOf(vector).element(), mask.len);
+    return self.addInstruction(Operation.Shuffle { .start = start, .count = mask.len }, kind, operands[..]);
+  }
+
+  /// Element `index` of `vector`, an integer; an index out of range gives zero.
+  pub fn extractElement(self: &mut Self, vector: u64, index: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { vector, index };
+    const resultKind := self.kindOf(vector).element();
+    return self.addInstruction(Operation.Extract, resultKind, operands[..]);
+  }
+
+  /// `vector` with element `index` replaced by `inserted`.
+  pub fn insertElement(self: &mut Self, vector: u64, inserted: u64, index: u64) -> Result<u64, AllocError> {
+    operands: [3]u64 = { vector, inserted, index };
+    const resultKind := self.kindOf(vector);
+    return self.addInstruction(Operation.Insert, resultKind, operands[..]);
+  }
+
+  /// A vector of `count` elements, each `value`.
+  pub fn splat(self: &mut Self, value: u64, count: usize) -> Result<u64, AllocError> {
+    operands: [1]u64 = { value };
+    const resultKind := Kind.vector(self.kindOf(value), count);
+    return self.addInstruction(Operation.Splat { .count = count }, resultKind, operands[..]);
+  }
+
+  /// An atomic load of the integer `kind` at `address` with sequentially consistent ordering.
+  pub fn atomicLoad(self: &mut Self, kind: Kind, address: u64) -> Result<u64, AllocError> {
+    return self.atomicLoadOrdered(kind, address, AtomicOrdering.SeqCst);
+  }
+
+  /// An atomic load of the integer `kind` at `address` with `ordering`.
+  pub fn atomicLoadOrdered(
+    self: &mut Self,
+    kind: Kind,
+    address: u64,
+    ordering: AtomicOrdering,
+  ) -> Result<u64, AllocError> {
+    operands: [1]u64 = { address };
+    const instIdx := self.instructions.len();
+    const res := try self.addInstruction(Operation.AtomicLoad, kind, operands[..]);
+    self.setAtomicOrdering(instIdx, ordering, AtomicOrdering.Relaxed);
+    return .Ok(res);
+  }
+
+  /// An atomic store of `value` at `address` with sequentially consistent ordering.
+  pub fn atomicStore(self: &mut Self, value: u64, address: u64) -> Result<bool, AllocError> {
+    return self.atomicStoreOrdered(value, address, AtomicOrdering.SeqCst);
+  }
+
+  /// An atomic store of `value` at `address` with `ordering`.
+  pub fn atomicStoreOrdered(
+    self: &mut Self,
+    value: u64,
+    address: u64,
+    ordering: AtomicOrdering,
+  ) -> Result<bool, AllocError> {
+    operands: [2]u64 = { value, address };
+    const instIdx := self.instructions.len();
+    _ := try self.addInstruction(Operation.AtomicStore, Kind.unit(), operands[..]);
+    self.setAtomicOrdering(instIdx, ordering, AtomicOrdering.Relaxed);
+    return .Ok(true);
+  }
+
+  /// Applies `which` with `value` to the integer at `address` atomically (`SeqCst`); answers the old value.
+  pub fn atomicModify(self: &mut Self, which: Modify, address: u64, value: u64) -> Result<u64, AllocError> {
+    return self.atomicModifyOrdered(which, address, value, AtomicOrdering.SeqCst);
+  }
+
+  /// Applies `which` with `value` to the integer at `address` atomically with `ordering`; answers the old value.
+  pub fn atomicModifyOrdered(
+    self: &mut Self,
+    which: Modify,
+    address: u64,
+    value: u64,
+    ordering: AtomicOrdering,
+  ) -> Result<u64, AllocError> {
+    operands: [2]u64 = { address, value };
+    const resultKind := self.kindOf(value);
+    const instIdx := self.instructions.len();
+    const res := try self.addInstruction(Operation.AtomicModify { .which = which }, resultKind, operands[..]);
+    self.setAtomicOrdering(instIdx, ordering, AtomicOrdering.Relaxed);
+    return .Ok(res);
+  }
+
+  /// Replaces the integer at `address` by `replacement` when it holds `expected`, atomically (`SeqCst`/`SeqCst`);
+  /// answers the old value and whether it was replaced.
+  pub fn compareExchange(self: &mut Self, address: u64, expected: u64, replacement: u64) -> Result<Checked, AllocError> {
+    return self.compareExchangeOrdered(address, expected, replacement, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst);
+  }
+
+  /// Replaces the integer at `address` by `replacement` when it holds `expected`, atomically with
+  /// `successOrdering` and `failureOrdering`; answers the old value and whether it was replaced.
+  pub fn compareExchangeOrdered(
+    self: &mut Self,
+    address: u64,
+    expected: u64,
+    replacement: u64,
+    successOrdering: AtomicOrdering,
+    failureOrdering: AtomicOrdering,
+  ) -> Result<Checked, AllocError> {
+    operands: [3]u64 = { address, expected, replacement };
+    const resultKind := self.kindOf(expected);
+    const instIdx := self.instructions.len();
+    const value := try self.addInstruction(Operation.CompareExchange, resultKind, operands[..]);
+    self.setAtomicOrdering(instIdx, successOrdering, failureOrdering);
+    return .Ok((Checked){ .value = value, .overflow = value + 1 });
+  }
+
+  /// A sequentially consistent fence.
+  pub fn fence(self: &mut Self) -> Result<bool, AllocError> {
+    return self.fenceOrdered(AtomicOrdering.SeqCst);
+  }
+
+  /// A memory fence with `ordering`.
+  pub fn fenceOrdered(self: &mut Self, ordering: AtomicOrdering) -> Result<bool, AllocError> {
+    const instIdx := self.instructions.len();
+    _ := try self.addInstruction(Operation.Fence, Kind.unit(), emptyU64());
+    self.setAtomicOrdering(instIdx, ordering, AtomicOrdering.Relaxed);
+    return .Ok(true);
+  }
+
+  /// WebAssembly only: the value of global `index`, of `kind`.
+  pub fn globalGet(self: &mut Self, index: usize, kind: Kind) -> Result<u64, AllocError> {
+    return self.addInstruction(Operation.WasmGlobalGet { .index = index }, kind, emptyU64());
+  }
+
+  /// WebAssembly only: sets global `index` to `value`.
+  pub fn globalSet(self: &mut Self, index: usize, value: u64) -> Result<bool, AllocError> {
+    operands: [1]u64 = { value };
+    _ := try self.addInstruction(Operation.WasmGlobalSet { .index = index }, Kind.unit(), operands[..]);
+    return .Ok(true);
+  }
+
+  /// WebAssembly only: the memory's size in pages, an address-sized integer.
+  pub fn memorySize(self: &mut Self) -> Result<u64, AllocError> {
+    const resultKind := Kind.integer(self.addressBits);
+    return self.addInstruction(Operation.WasmMemorySize, resultKind, emptyU64());
+  }
+
+  /// WebAssembly only: grows the memory by `pages`, an address-sized integer; answers the old size,
+  /// or all ones.
+  pub fn memoryGrow(self: &mut Self, pages: u64) -> Result<u64, AllocError> {
+    operands: [1]u64 = { pages };
+    const resultKind := Kind.integer(self.addressBits);
+    return self.addInstruction(Operation.WasmMemoryGrow, resultKind, operands[..]);
+  }
+
+  /// WebAssembly only: `memory.atomic.wait32(address, expected, timeout)`: 0 when woken, 1 when the
+  /// word differed, 2 on timeout.
+  pub fn atomicWait(self: &mut Self, address: u64, expected: u64, timeout: u64) -> Result<u64, AllocError> {
+    operands: [3]u64 = { address, expected, timeout };
+    return self.addInstruction(Operation.WasmWait, Kind.integer(32), operands[..]);
+  }
+
+  /// WebAssembly only: `memory.atomic.notify(address, count)`: how many waiters it woke.
+  pub fn atomicNotify(self: &mut Self, address: u64, count: u64) -> Result<u64, AllocError> {
+    operands: [2]u64 = { address, count };
+    return self.addInstruction(Operation.WasmNotify, Kind.integer(32), operands[..]);
+  }
+
+  // Finishing.
+  /// Ends the function's construction: every block still open, or never started, ends as
+  /// unreachable; the blocks are renumbered in the order they were started, the entry first, and
+  /// those no path from the entry reaches are removed with their instructions; and when an edge
+  /// leads back to the entry, a new entry block jumps to it, so the entry has no predecessors.
+  pub fn finish(self: &mut Self) -> Result<bool, AllocError> {
+    self.current = ~(usize)0;
+    if (self.blocks.len() == (usize)0) {
+      const only := try self.newBlock();
+      self.startBlock(only);
+    }
+    const count := self.blocks.len();
+    // Started blocks in start order, then the others in their own order.
+    sequence := try Vec<usize>.withCapacity(self._alloc, count);
+    try vecAppendRepeated<usize>(&mut sequence, ~(usize)0, count);
+    unstarted := Vec<usize>.new(self._alloc);
+    entry := ~(usize)0;
+    at := (usize)0;
+    while (at < count) {
+      blocks := self.blocks.asMutSlice();
+      if (blocks[at].exit == BlockExit.Open) {
+        blocks[at].exit = BlockExit.Unreachable;
+        blocks[at].value = none();
+        blocks[at].secondValue = none();
+        blocks[at].thirdValue = none();
+        blocks[at].fourthValue = none();
+      }
+      if (blocks[at].started) {
+        sequence.asMutSlice()[blocks[at].order] = at;
+        if (blocks[at].order == (usize)0) { entry = at; }
+      } else {
+        try unstarted.push(at);
+      }
+      at = at + (usize)1;
+    }
+    if (entry == ~(usize)0) { entry = unstarted.asSlice()[(usize)0]; }
+    // Reachability from the entry.
+    reached := try Vec<bool>.withCapacity(self._alloc, count);
+    try vecAppendRepeated<bool>(&mut reached, false, count);
+    stack := Vec<usize>.new(self._alloc);
+    try stack.push(entry);
+    reached.asMutSlice()[entry] = true;
+    backToEntry := false;
+    while let .Some(node) = stack.pop() {
+      const edges := self.blocks.asSlice()[node].edges.asSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        const target := edges[edge].block;
+        if (target == entry) { backToEntry = true; }
+        if (!reached.asSlice()[target]) {
+          reached.asMutSlice()[target] = true;
+          try stack.push(target);
+        }
+        edge = edge + (usize)1;
+      }
+      const listed := self.blocks.asSlice()[node].instructions.asSlice();
+      li := (usize)0;
+      while (li < listed.len) {
+        const inst := self.instructions.asSlice()[listed[li]];
+        if (!inst.removed) {
+          if let Operation.BlockAddress { block: target } = inst.operation {
+            if (target == entry) { backToEntry = true; }
+            if (target < count && !reached.asSlice()[target]) {
+              reached.asMutSlice()[target] = true;
+              try stack.push(target);
+            }
+          }
+        }
+        li = li + (usize)1;
+      }
+    }
+    // The new numbering: a fresh entry first when one is needed, then the reached blocks.
+    renumbered := try Vec<usize>.withCapacity(self._alloc, count);
+    try vecAppendRepeated<usize>(&mut renumbered, ~(usize)0, count);
+    order := Vec<usize>.new(self._alloc);
+    next := (usize)0;
+    if (backToEntry) { next = (usize)1; }
+    at = (usize)0;
+    while (at < count + unstarted.len()) {
+      block := ~(usize)0;
+      if (at < count) { block = sequence.asSlice()[at]; } else { block = unstarted.asSlice()[at - count]; }
+      if (block != ~(usize)0 && reached.asSlice()[block] && renumbered.asSlice()[block] == ~(usize)0) {
+        renumbered.asMutSlice()[block] = next;
+        try order.push(block);
+        next = next + (usize)1;
+      }
+      at = at + (usize)1;
+    }
+    try self.renumberBlocks(renumbered.asSlice(), order.asSlice(), backToEntry);
+    return .Ok(true);
+  }
+
+  // Rebuilds the blocks as `order` lists them, block `order[i]` becoming block `renumbered` of it,
+  // after a fresh entry jumping to the old one when `freshEntry`. Every other block is dropped
+  // with its instructions.
+  fn renumberBlocks(self: &mut Self, renumbered: &[usize], order: &[usize], freshEntry: bool) -> Result<bool, AllocError> {
+    rebuilt := Vec<Block>.new(self._alloc);
+    if (freshEntry) {
+      opening := emptyBlock(self._alloc);
+      opening.exit = BlockExit.Jump;
+      opening.started = true;
+      edges := Vec<Edge>.new(self._alloc);
+      edgeVal: Edge = { .block = (usize)1, .arguments = Vec<u64>.new(self._alloc) };
+      try edges.push(edgeVal);
+      opening.edges = edges;
+      opening.startPlace = self.blocks.asSlice()[order[(usize)0]].startPlace;
+      opening.place = opening.startPlace;
+      try rebuilt.push(opening);
+    }
+    at := (usize)0;
+    while (at < order.len) {
+      blocks := self.blocks.asMutSlice();
+      moved := replace<Block>(&mut blocks[order[at]], emptyBlock(self._alloc));
+      edges := moved.edges.asMutSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        edges[edge].block = renumbered[edges[edge].block];
+        edge = edge + (usize)1;
+      }
+      try rebuilt.push(moved);
+      at = at + (usize)1;
+    }
+    // What the dropped blocks held is removed.
+    dropped := (usize)0;
+    const old := self.blocks.asSlice();
+    while (dropped < old.len) {
+      if (renumbered[dropped] == ~(usize)0) {
+        const listed := old[dropped].instructions.asSlice();
+        position := (usize)0;
+        while (position < listed.len) {
+          instructions := self.instructions.asMutSlice();
+          instructions[listed[position]].removed = true;
+          position = position + (usize)1;
+        }
+      }
+      dropped = dropped + (usize)1;
+    }
+    self.blocks = rebuilt;
+    // Each instruction and parameter names its new block.
+    const blocks := self.blocks.asSlice();
+    block := (usize)0;
+    while (block < blocks.len) {
+      const listed := blocks[block].instructions.asSlice();
+      position := (usize)0;
+      while (position < listed.len) {
+        instructions := self.instructions.asMutSlice();
+        const instIdx := listed[position];
+        instructions[instIdx].block = block;
+        if let Operation.BlockAddress { block: oldTarget } = instructions[instIdx].operation {
+          if (oldTarget < renumbered.len && renumbered[oldTarget] != ~(usize)0) {
+            instructions[instIdx].operation = Operation.BlockAddress { .block = renumbered[oldTarget] };
+          }
+        }
+        position = position + (usize)1;
+      }
+      const parameters := blocks[block].parameters.asSlice();
+      position = (usize)0;
+      while (position < parameters.len) {
+        values := self.values.asMutSlice();
+        values[(usize)parameters[position]].owner = block;
+        position = position + (usize)1;
+      }
+      block = block + (usize)1;
+    }
+    return .Ok(true);
+  }
+
+  // Passes.
+  /// Sets operand `at` of `instruction` to `value`.
+  pub fn setOperand(self: &mut Self, instruction: usize, at: usize, value: u64) {
+    const found := self.instructions.asSlice()[instruction];
+    if (at >= found.operandCount) { compiler_bug.panic("SsaFunction: an operand past the instruction's operands"); }
+    self.operands.asMutSlice()[found.operandStart + at] = value;
+    return;
+  }
+
+  /// Replaces the operation of `instruction` by `operation`, which must take the same operands
+  /// and yield results of the same kinds.
+  pub fn setOperation(self: &mut Self, instruction: usize, operation: Operation) {
+    instructions := self.instructions.asMutSlice();
+    instructions[instruction].operation = operation;
+    return;
+  }
+
+  /// Updates the kind of `value` (used by legalization passes widening non-native integer widths).
+  pub fn setValueKind(self: &mut Self, value: u64, kind: Kind) {
+    if (value == none()) { return; }
+    values := self.values.asMutSlice();
+    values[(usize)value].kind = kind;
+    return;
+  }
+
+  /// Updates the primary result kind of `instruction` and its result value.
+  pub fn setInstructionKind(self: &mut Self, instruction: usize, kind: Kind) {
+    instructions := self.instructions.asMutSlice();
+    instructions[instruction].kind = kind;
+    const res := instructions[instruction].result;
+    if (res != none()) {
+      values := self.values.asMutSlice();
+      values[(usize)res].kind = kind;
+    }
+    return;
+  }
+
+  /// Replaces an instruction taking at least one operand with a unary operation of the same result kind.
+  pub fn replaceWithUnary(self: &mut Self, instruction: usize, operation: Operation, input: u64) {
+    self.setOperand(instruction, (usize)0, input);
+    entry := &mut self.instructions.asMutSlice()[instruction];
+    entry.operation = operation;
+    entry.operandCount = (usize)1;
+    return;
+  }
+
+  /// Replaces `instruction` in place with `operation` and `operands`, keeping its result value and block position.
+  pub fn replaceWith(self: &mut Self, instruction: usize, operation: Operation, operands: &[u64]) -> Result<bool, AllocError> {
+    const start := self.operands.len();
+    at := (usize)0;
+    while (at < operands.len) {
+      try self.operands.push(operands[at]);
+      at = at + (usize)1;
+    }
+    entry := &mut self.instructions.asMutSlice()[instruction];
+    entry.operation = operation;
+    entry.operandStart = start;
+    entry.operandCount = operands.len;
+    return .Ok(true);
+  }
+
+  /// Marks `instruction` removed; `sweep` drops it from its block. Its results must have no uses
+  /// left by then.
+  pub fn remove(self: &mut Self, instruction: usize) {
+    instructions := self.instructions.asMutSlice();
+    instructions[instruction].removed = true;
+    return;
+  }
+
+  /// Drops every removed instruction from its block.
+  pub fn sweep(self: &mut Self) {
+    const count := self.blocks.len();
+    block := (usize)0;
+    while (block < count) {
+      blocks := self.blocks.asMutSlice();
+      listed := blocks[block].instructions.asMutSlice();
+      kept := (usize)0;
+      at := (usize)0;
+      while (at < listed.len) {
+        if (!self.instructions.asSlice()[listed[at]].removed) {
+          listed[kept] = listed[at];
+          kept = kept + (usize)1;
+        }
+        at = at + (usize)1;
+      }
+      vecTruncate<usize>(&mut blocks[block].instructions, kept);
+      block = block + (usize)1;
+    }
+    return;
+  }
+
+  /// How many instructions the blocks hold: what is left of `instructionCount` once passes have
+  /// removed and replaced instructions.
+  pub fn heldCount(self: &Self) -> usize {
+    const blocks := self.blocks.asSlice();
+    total := (usize)0;
+    block := (usize)0;
+    while (block < blocks.len) {
+      total = total + blocks[block].instructions.len();
+      block = block + (usize)1;
+    }
+    return total;
+  }
+
+  /// Renumbers the instructions the blocks hold and the values the function still uses, each
+  /// densely and in its old order, and forgets every other one.
+  ///
+  /// # Details
+  ///
+  /// A pass removes instructions and replaces values but their numbers stay taken, and every pass
+  /// sizes its tables by `valueCount` and `instructionCount`. After the first cleanup of a large
+  /// function most numbers name nothing, so packing makes each later pass cost what the function
+  /// now holds. A value stays when it is an argument, a block parameter, a result of a held
+  /// instruction, or an operand, exit value or edge argument of the held code; a constant nothing
+  /// uses goes. Every value and instruction number from before is invalid afterwards.
+  pub fn pack(self: &mut Self) -> Result<bool, AllocError> {
+    self.sweep();
+    const valueCount := self.values.len();
+    const instructionCount := self.instructions.len();
+    held := try Vec<bool>.withCapacity(self._alloc, instructionCount);
+    try vecAppendRepeated<bool>(&mut held, false, instructionCount);
+    used := try Vec<bool>.withCapacity(self._alloc, valueCount);
+    try vecAppendRepeated<bool>(&mut used, false, valueCount);
+    at := (usize)0;
+    while (at < self.arguments.len()) {
+      markUsed(&mut used, self.arguments.asSlice()[at]);
+      at = at + (usize)1;
+    }
+    const blockCount := self.blocks.len();
+    block := (usize)0;
+    while (block < blockCount) {
+      const found := &self.blocks.asSlice()[block];
+      const parameters := found.parameters.asSlice();
+      at = (usize)0;
+      while (at < parameters.len) {
+        markUsed(&mut used, parameters[at]);
+        at = at + (usize)1;
+      }
+      const listed := found.instructions.asSlice();
+      at = (usize)0;
+      while (at < listed.len) {
+        held.asMutSlice()[listed[at]] = true;
+        const instruction := self.instructions.asSlice()[listed[at]];
+        const resCount := instruction.resultCount();
+        rIdx := (usize)0;
+        while (rIdx < resCount) {
+          markUsed(&mut used, instruction.result + (u64)rIdx);
+          rIdx = rIdx + (usize)1;
+        }
+        operand := (usize)0;
+        while (operand < instruction.operandCount) {
+          markUsed(&mut used, self.operands.asSlice()[instruction.operandStart + operand]);
+          operand = operand + (usize)1;
+        }
+        at = at + (usize)1;
+      }
+      markUsed(&mut used, found.value);
+      markUsed(&mut used, found.secondValue);
+      markUsed(&mut used, found.thirdValue);
+      markUsed(&mut used, found.fourthValue);
+      const edges := found.edges.asSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        const passed := edges[edge].arguments.asSlice();
+        at = (usize)0;
+        while (at < passed.len) {
+          markUsed(&mut used, passed[at]);
+          at = at + (usize)1;
+        }
+        edge = edge + (usize)1;
+      }
+      block = block + (usize)1;
+    }
+    // The held instructions in their old order, their operands together again.
+    instructionMap := try Vec<usize>.withCapacity(self._alloc, instructionCount);
+    instructions := Vec<Instruction>.new(self._alloc);
+    operands := Vec<u64>.new(self._alloc);
+    at = (usize)0;
+    while (at < instructionCount) {
+      if (held.asSlice()[at]) {
+        try instructionMap.push(instructions.len());
+        moved := self.instructions.asSlice()[at];
+        const start := operands.len();
+        operand := (usize)0;
+        while (operand < moved.operandCount) {
+          try operands.push(self.operands.asSlice()[moved.operandStart + operand]);
+          operand = operand + (usize)1;
+        }
+        moved.operandStart = start;
+        try instructions.push(moved);
+      } else {
+        try instructionMap.push(~(usize)0);
+      }
+      at = at + (usize)1;
+    }
+    // The used values in their old order, each constant with its content.
+    valueMap := try Vec<u64>.withCapacity(self._alloc, valueCount);
+    values := Vec<Value>.new(self._alloc);
+    constants := Vec<Constant>.new(self._alloc);
+    at = (usize)0;
+    while (at < valueCount) {
+      if (used.asSlice()[at]) {
+        try valueMap.push((u64)(values.len()));
+        moved := self.values.asSlice()[at];
+        if (moved.definition == Definition.InstResult) { moved.owner = instructionMap.asSlice()[moved.owner]; }
+        if (moved.definition == Definition.Const) {
+          const content := self.constants.asSlice()[moved.owner];
+          moved.owner = constants.len();
+          try constants.push(content);
+        }
+        try values.push(moved);
+      } else {
+        try valueMap.push(none());
+      }
+      at = at + (usize)1;
+    }
+    const map := valueMap.asSlice();
+    renamed := operands.asMutSlice();
+    at = (usize)0;
+    while (at < renamed.len) {
+      if (renamed[at] != none()) { renamed[at] = map[(usize)renamed[at]]; }
+      at = at + (usize)1;
+    }
+    moved := instructions.asMutSlice();
+    at = (usize)0;
+    while (at < moved.len) {
+      if (moved[at].result != none()) { moved[at].result = map[(usize)moved[at].result]; }
+      at = at + (usize)1;
+    }
+    arguments := self.arguments.asMutSlice();
+    at = (usize)0;
+    while (at < arguments.len) {
+      arguments[at] = map[(usize)arguments[at]];
+      at = at + (usize)1;
+    }
+    blocks := self.blocks.asMutSlice();
+    block = (usize)0;
+    while (block < blockCount) {
+      parameters := blocks[block].parameters.asMutSlice();
+      at = (usize)0;
+      while (at < parameters.len) {
+        parameters[at] = map[(usize)parameters[at]];
+        at = at + (usize)1;
+      }
+      listed := blocks[block].instructions.asMutSlice();
+      at = (usize)0;
+      while (at < listed.len) {
+        listed[at] = instructionMap.asSlice()[listed[at]];
+        at = at + (usize)1;
+      }
+      if (blocks[block].value != none()) { blocks[block].value = map[(usize)blocks[block].value]; }
+      if (blocks[block].secondValue != none()) { blocks[block].secondValue = map[(usize)blocks[block].secondValue]; }
+      if (blocks[block].thirdValue != none()) { blocks[block].thirdValue = map[(usize)blocks[block].thirdValue]; }
+      if (blocks[block].fourthValue != none()) { blocks[block].fourthValue = map[(usize)blocks[block].fourthValue]; }
+      edges := blocks[block].edges.asMutSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        passed := edges[edge].arguments.asMutSlice();
+        at = (usize)0;
+        while (at < passed.len) {
+          if (passed[at] != none()) { passed[at] = map[(usize)passed[at]]; }
+          at = at + (usize)1;
+        }
+        edge = edge + (usize)1;
+      }
+      block = block + (usize)1;
+    }
+    self.values = values;
+    self.instructions = instructions;
+    self.operands = operands;
+    self.constants = constants;
+    // The constant table again, at most half full.
+    size: usize = 64;
+    while (size < self.constants.len() * 2 + 2) { size = size * 2; }
+    self.constantTable.clear();
+    try vecAppendRepeated<u64>(&mut self.constantTable, none(), size);
+    at = (usize)0;
+    while (at < self.values.len()) {
+      const listed := self.values.asSlice()[at];
+      if (listed.definition == Definition.Const) {
+        const place := self.constantPlace(listed.kind, self.constants.asSlice()[listed.owner]);
+        self.constantTable.asMutSlice()[place] = (u64)at;
+      }
+      at = at + (usize)1;
+    }
+    return .Ok(true);
+  }
+
+  /// Appends `value` to the arguments of edge `edge` of `block`'s exit.
+  pub fn appendArgument(self: &mut Self, block: usize, edge: usize, value: u64) -> Result<bool, AllocError> {
+    blocks := self.blocks.asMutSlice();
+    return blocks[block].edges.asMutSlice()[edge].arguments.push(value);
+  }
+
+  /// Gives block `into` a copy of block `from`'s exit: its kind, value, edges with their
+  /// arguments, switch cases and source place.
+  pub fn copyExit(self: &mut Self, from: usize, into: usize) -> Result<bool, AllocError> {
+    edges := Vec<Edge>.new(self._alloc);
+    cases := Vec<u64>.new(self._alloc);
+    const source := &self.blocks.asSlice()[from];
+    const listed := source.edges.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      passed := Vec<u64>.new(self._alloc);
+      try vecAppendSlice<u64>(&mut passed, listed[at].arguments.asSlice());
+      edgeVal: Edge = { .block = listed[at].block, .arguments = passed };
+      try edges.push(edgeVal);
+      at = at + (usize)1;
+    }
+    try vecAppendSlice<u64>(&mut cases, source.cases.asSlice());
+    const exit := source.exit;
+    const value := source.value;
+    const secondValue := source.secondValue;
+    const thirdValue := source.thirdValue;
+    const fourthValue := source.fourthValue;
+    const place := source.place;
+    const expected := source.expected;
+    blocks := self.blocks.asMutSlice();
+    blocks[into].expected = expected;
+    blocks[into].exit = exit;
+    blocks[into].value = value;
+    blocks[into].secondValue = secondValue;
+    blocks[into].thirdValue = thirdValue;
+    blocks[into].fourthValue = fourthValue;
+    blocks[into].edges = edges;
+    blocks[into].cases = cases;
+    blocks[into].place = place;
+    return .Ok(true);
+  }
+
+  /// Sets the condition, switch value or returned value of `block`'s exit to `value`.
+  pub fn setExitValue(self: &mut Self, block: usize, value: u64) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].value = value;
+    return;
+  }
+
+  /// Sets the second returned value of `block`'s exit to `value`.
+  pub fn setExitSecondValue(self: &mut Self, block: usize, value: u64) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].secondValue = value;
+    return;
+  }
+
+  /// Sets the third returned value of `block`'s exit to `value`.
+  pub fn setExitThirdValue(self: &mut Self, block: usize, value: u64) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].thirdValue = value;
+    return;
+  }
+
+  /// Sets the fourth returned value of `block`'s exit to `value`.
+  pub fn setExitFourthValue(self: &mut Self, block: usize, value: u64) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].fourthValue = value;
+    return;
+  }
+
+  /// Sets argument `at` of edge `edge` of `block`'s exit to `value`.
+  pub fn setArgument(self: &mut Self, block: usize, edge: usize, at: usize, value: u64) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].edges.asMutSlice()[edge].arguments.asMutSlice()[at] = value;
+    return;
+  }
+
+  /// Removes the parameters of `block` at the positions `dropped` marks, and the arguments the
+  /// edges into it pass for them. `sources` names every block with an edge into `block`; a block
+  /// named twice is done once. The kept parameters keep their order.
+  pub fn dropParameters(self: &mut Self, block: usize, dropped: &[bool], sources: &[usize]) {
+    blocks := self.blocks.asMutSlice();
+    const before := blocks[block].parameters.len();
+    kept := (usize)0;
+    at := (usize)0;
+    while (at < before) {
+      if (!dropped[at]) {
+        const parameter := blocks[block].parameters.asSlice()[at];
+        blocks[block].parameters.asMutSlice()[kept] = parameter;
+        values := self.values.asMutSlice();
+        values[(usize)parameter].index = kept;
+        kept = kept + (usize)1;
+      }
+      at = at + (usize)1;
+    }
+    if (kept == before) { return; }
+    vecTruncate<u64>(&mut blocks[block].parameters, kept);
+    source := (usize)0;
+    while (source < sources.len) {
+      edges := blocks[sources[source]].edges.asMutSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        // An edge already done has fewer arguments than the block had parameters.
+        if (edges[edge].block == block && edges[edge].arguments.len() == before) {
+          written := (usize)0;
+          at = (usize)0;
+          while (at < before) {
+            if (!dropped[at]) {
+              const argument := edges[edge].arguments.asSlice()[at];
+              edges[edge].arguments.asMutSlice()[written] = argument;
+              written = written + (usize)1;
+            }
+            at = at + (usize)1;
+          }
+          vecTruncate<u64>(&mut edges[edge].arguments, written);
+        }
+        edge = edge + (usize)1;
+      }
+      source = source + (usize)1;
+    }
+    return;
+  }
+
+  /// Replaces every use of each value `v` with `substitution[v]`, where it is not `none()`: every
+  /// instruction operand, exit value and edge argument. A substitute that is itself substituted
+  /// is followed to its end.
+  pub fn substitute(self: &mut Self, substitution: &mut Vec<u64>) {
+    // Each chain is followed once and shortened to its end.
+    map := substitution.asMutSlice();
+    at := (usize)0;
+    while (at < map.len) {
+      end := map[at];
+      while (end != none() && (usize)end < map.len && map[(usize)end] != none()) { end = map[(usize)end]; }
+      map[at] = end;
+      at = at + (usize)1;
+    }
+    operands := self.operands.asMutSlice();
+    at = (usize)0;
+    while (at < operands.len) {
+      const used := operands[at];
+      if (used != none() && (usize)used < map.len && map[(usize)used] != none()) { operands[at] = map[(usize)used]; }
+      at = at + (usize)1;
+    }
+    blocks := self.blocks.asMutSlice();
+    block := (usize)0;
+    while (block < blocks.len) {
+      const value := blocks[block].value;
+      if (value != none() && (usize)value < map.len && map[(usize)value] != none()) { blocks[block].value = map[(usize)value]; }
+      const secondValue := blocks[block].secondValue;
+      if (secondValue != none() && (usize)secondValue < map.len && map[(usize)secondValue] != none()) {
+        blocks[block].secondValue = map[(usize)secondValue];
+      }
+      const thirdValue := blocks[block].thirdValue;
+      if (thirdValue != none() && (usize)thirdValue < map.len && map[(usize)thirdValue] != none()) {
+        blocks[block].thirdValue = map[(usize)thirdValue];
+      }
+      const fourthValue := blocks[block].fourthValue;
+      if (fourthValue != none() && (usize)fourthValue < map.len && map[(usize)fourthValue] != none()) {
+        blocks[block].fourthValue = map[(usize)fourthValue];
+      }
+      edges := blocks[block].edges.asMutSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        arguments := edges[edge].arguments.asMutSlice();
+        argument := (usize)0;
+        while (argument < arguments.len) {
+          const used := arguments[argument];
+          if (used != none() && (usize)used < map.len && map[(usize)used] != none()) { arguments[argument] = map[(usize)used]; }
+          argument = argument + (usize)1;
+        }
+        edge = edge + (usize)1;
+      }
+      block = block + (usize)1;
+    }
+    return;
+  }
+
+  /// Replaces every use of `from` with `to`.
+  pub fn replaceAllUses(self: &mut Self, from: u64, to: u64) -> Result<bool, AllocError> {
+    substitution := try Vec<u64>.withCapacity(self._alloc, self.values.len());
+    try vecAppendRepeated<u64>(&mut substitution, none(), self.values.len());
+    substitution.asMutSlice()[(usize)from] = to;
+    self.substitute(&mut substitution);
+    return .Ok(true);
+  }
+
+  /// Replaces every use of `from` with `to` inside `block` (its instructions, exit values, and
+  /// outgoing edge arguments).
+  pub fn replaceInBlock(self: &mut Self, block: usize, from: u64, to: u64) {
+    const listed := self.blocks.asSlice()[block].instructions.asSlice();
+    operands := self.operands.asMutSlice();
+    const instructions := self.instructions.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      const inst := instructions[listed[at]];
+      op := (usize)0;
+      while (op < inst.operandCount) {
+        if (operands[inst.operandStart + op] == from) { operands[inst.operandStart + op] = to; }
+        op = op + (usize)1;
+      }
+      at = at + (usize)1;
+    }
+    blocks := self.blocks.asMutSlice();
+    if (blocks[block].value == from) { blocks[block].value = to; }
+    if (blocks[block].secondValue == from) { blocks[block].secondValue = to; }
+    if (blocks[block].thirdValue == from) { blocks[block].thirdValue = to; }
+    if (blocks[block].fourthValue == from) { blocks[block].fourthValue = to; }
+    edges := blocks[block].edges.asMutSlice();
+    edge := (usize)0;
+    while (edge < edges.len) {
+      arguments := edges[edge].arguments.asMutSlice();
+      argument := (usize)0;
+      while (argument < arguments.len) {
+        if (arguments[argument] == from) { arguments[argument] = to; }
+        argument = argument + (usize)1;
+      }
+      edge = edge + (usize)1;
+    }
+    return;
+  }
+
+  /// The instruction whose result `value` is, or `usize.MAX` for an argument, a parameter, a
+  /// constant or `none()`.
+  pub fn producerOf(self: &Self, value: u64) -> usize {
+    if (value == none()) { return ~(usize)0; }
+    const found := self.values.asSlice()[(usize)value];
+    if (found.definition != Definition.InstResult) { return ~(usize)0; }
+    return found.owner;
+  }
+
+  /// Whether `instruction` can trap: as its operation's `canTrap` says, except that an integer
+  /// division by a constant other than zero, and for a signed one other than all ones, never
+  /// traps.
+  pub fn mayTrap(self: &Self, instruction: usize) -> bool {
+    const found := self.instructions.asSlice()[instruction];
+    if (!found.operation.canTrap(found.kind.isInteger())) { return false; }
+    if let Operation.Binary { operation } = found.operation {
+      const divisor := self.operandsOf(instruction)[(usize)1];
+      if (!self.isBits(divisor)) { return true; }
+      const constant := self.constantOf(divisor);
+      if (constant.low == 0 && constant.high == 0) { return true; }
+      if (operation == Binary.SDiv || operation == Binary.SRem) {
+        const bits := found.kind.bits;
+        if (bits > 64) { return constant.low == ~(u64)0 && constant.high == ~(u64)0; }
+        return constant.low == masked(~(u64)0, bits);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /// How many times each value is used, by value: once per instruction operand, exit value and
+  /// edge argument naming it, in the blocks as they are now.
+  pub fn useCounts(self: &Self) -> Result<Vec<usize>, AllocError> {
+    counts := try Vec<usize>.withCapacity(self._alloc, self.values.len());
+    try vecAppendRepeated<usize>(&mut counts, (usize)0, self.values.len());
+    const blocks := self.blocks.asSlice();
+    block := (usize)0;
+    while (block < blocks.len) {
+      const listed := blocks[block].instructions.asSlice();
+      at := (usize)0;
+      while (at < listed.len) {
+        const operands := self.operandsOf(listed[at]);
+        operand := (usize)0;
+        while (operand < operands.len) {
+          countUse(&mut counts, operands[operand]);
+          operand = operand + (usize)1;
+        }
+        at = at + (usize)1;
+      }
+      countUse(&mut counts, blocks[block].value);
+      countUse(&mut counts, blocks[block].secondValue);
+      countUse(&mut counts, blocks[block].thirdValue);
+      countUse(&mut counts, blocks[block].fourthValue);
+      const edges := blocks[block].edges.asSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        const arguments := edges[edge].arguments.asSlice();
+        argument := (usize)0;
+        while (argument < arguments.len) {
+          countUse(&mut counts, arguments[argument]);
+          argument = argument + (usize)1;
+        }
+        edge = edge + (usize)1;
+      }
+      block = block + (usize)1;
+    }
+    return .Ok(counts);
+  }
+
+  /// Inserts into `block`, before the instruction at `position` of its list (its length to
+  /// append), a new instruction of `operation` whose first result is of `kind` over `operands`,
+  /// from source place `place`; answers its first result, or `none()`.
+  ///
+  /// # Details
+  ///
+  /// The new instruction and its results take the next numbers, so a pass that inserts in a fixed
+  /// order numbers them by the function alone. Its operands must be values of the finished
+  /// function, never builder variables.
+  pub fn insertInstruction(self: &mut Self, block: usize, position: usize, operation: Operation, kind: Kind, operands: &[u64], place: u64) -> Result<u64, AllocError> {
+    second := Kind.unit();
+    if (!kind.isUnit() && operation.resultCount(kind) == 2) {
+      second = kind.flags();
+      if let Operation.CompareExchange = operation { second = Kind.flag(); }
+    }
+    return self.insertInstructionWithSecond(block, position, operation, kind, second, operands, place);
+  }
+
+  /// Inserts into `block` at `position` an instruction yielding results of kinds `kind` and
+  /// `secondKind` (when non-unit) over `operands`, from source place `place`.
+  pub fn insertInstructionWithSecond(self: &mut Self, block: usize, position: usize, operation: Operation, kind: Kind, secondKind: Kind, operands: &[u64], place: u64) -> Result<u64, AllocError> {
+    return self.insertInstructionWithResults(block, position, operation, kind, secondKind, Kind.unit(), Kind.unit(), operands, place);
+  }
+
+  /// Inserts into `block` at `position` an instruction yielding up to four results over `operands`,
+  /// from source place `place`.
+  pub fn insertInstructionWithResults(
+    self: &mut Self,
+    block: usize,
+    position: usize,
+    operation: Operation,
+    kind: Kind,
+    secondKind: Kind,
+    thirdKind: Kind,
+    fourthKind: Kind,
+    operands: &[u64],
+    place: u64,
+  ) -> Result<u64, AllocError> {
+    const number := self.instructions.len();
+    const start := self.operands.len();
+    try vecAppendSlice<u64>(&mut self.operands, operands);
+    result := none();
+    if (!kind.isUnit()) { result = try self.addValue(kind, Definition.InstResult, number, (usize)0); }
+    if (!kind.isUnit() && !secondKind.isUnit()) {
+      _ := try self.addValue(secondKind, Definition.InstResult, number, (usize)1);
+      if (!thirdKind.isUnit()) {
+        _ := try self.addValue(thirdKind, Definition.InstResult, number, 2);
+        if (!fourthKind.isUnit()) {
+          _ := try self.addValue(fourthKind, Definition.InstResult, number, 3);
+        }
+      }
+    }
+    try self.instructions.push((Instruction){
+      .operation = operation, .kind = kind, .secondKind = secondKind, .thirdKind = thirdKind, .fourthKind = fourthKind,
+      .operandStart = start, .operandCount = operands.len,
+      .result = result, .block = block, .place = place, .removed = false, .pure = false,
+      .atomicOrdering = AtomicOrdering.SeqCst,
+      .atomicFailureOrdering = AtomicOrdering.SeqCst,
+    });
+    try vecInsertAt<usize>(&mut self.blocks.asMutSlice()[block].instructions, position, number);
+    return .Ok(result);
+  }
+
+  /// Moves `instruction` out of its block into `block`, before the instruction at `position` of
+  /// that block's list once `instruction` has left it (its length to append).
+  pub fn moveInstruction(self: &mut Self, instruction: usize, block: usize, position: usize) -> Result<bool, AllocError> {
+    const from := self.instructions.asSlice()[instruction].block;
+    blocks := self.blocks.asMutSlice();
+    const listed := blocks[from].instructions.asSlice();
+    at := (usize)0;
+    while (at < listed.len && listed[at] != instruction) { at = at + (usize)1; }
+    if (at == listed.len) { return compiler_bug.panic("SsaFunction: a moved instruction is not in its block"); }
+    vecRemoveOrdered<usize>(&mut blocks[from].instructions, at);
+    try vecInsertAt<usize>(&mut blocks[block].instructions, position, instruction);
+    instructions := self.instructions.asMutSlice();
+    instructions[instruction].block = block;
+    return .Ok(true);
+  }
+
+  /// Replaces `block`'s exit with a jump to `target` passing `arguments`.
+  pub fn setJump(self: &mut Self, block: usize, target: usize, arguments: &[u64]) -> Result<bool, AllocError> {
+    passed := try Vec<u64>.withCapacity(self._alloc, arguments.len);
+    try vecAppendSlice<u64>(&mut passed, arguments);
+    edges := Vec<Edge>.new(self._alloc);
+    edgeVal: Edge = { .block = target, .arguments = passed };
+    try edges.push(edgeVal);
+    blocks := self.blocks.asMutSlice();
+    blocks[block].exit = BlockExit.Jump;
+    blocks[block].value = none();
+    blocks[block].secondValue = none();
+    blocks[block].thirdValue = none();
+    blocks[block].fourthValue = none();
+    blocks[block].edges = edges;
+    blocks[block].cases = Vec<u64>.new(self._alloc);
+    return .Ok(true);
+  }
+
+  /// A new stack slot that holds one value of `kind`, as a builder variable's does, for a pass
+  /// that stores and loads a value across blocks and has `SsaPromotion.promote` turn the slot
+  /// back into values; answers the slot.
+  pub fn addVariableSlot(self: &mut Self, kind: Kind) -> Result<usize, AllocError> {
+    const size := (u64)kind.storeSize();
+    alignment: u64 = 1;
+    while (alignment < size && alignment < 16) { alignment = alignment * 2; }
+    const slot := self.slots.len();
+    try self.slots.push((Slot){ .size = size, .alignment = alignment, .variable = true });
+    return .Ok(slot);
+  }
+
+  /// Replaces `block`'s exit with a branch on `condition`: to `onTrue` passing `trueArguments`
+  /// when it holds, else to `onFalse` passing `falseArguments`.
+  pub fn setBranch(self: &mut Self, block: usize, condition: u64, onTrue: usize, trueArguments: &[u64], onFalse: usize, falseArguments: &[u64]) -> Result<bool, AllocError> {
+    taken := try Vec<u64>.withCapacity(self._alloc, trueArguments.len);
+    try vecAppendSlice<u64>(&mut taken, trueArguments);
+    other := try Vec<u64>.withCapacity(self._alloc, falseArguments.len);
+    try vecAppendSlice<u64>(&mut other, falseArguments);
+    edges := Vec<Edge>.new(self._alloc);
+    trueEdge: Edge = { .block = onTrue, .arguments = taken };
+    try edges.push(trueEdge);
+    falseEdge: Edge = { .block = onFalse, .arguments = other };
+    try edges.push(falseEdge);
+    blocks := self.blocks.asMutSlice();
+    const was := blocks[block].expected;
+    blocks[block].expected = expectNone;
+    if (was != expectNone && blocks[block].exit == BlockExit.Branch && onTrue != onFalse) {
+      const old := blocks[block].edges.asSlice();
+      if (old[0].block == onTrue && old[1].block == onFalse) {
+        blocks[block].expected = was;
+      } else if (old[0].block == onFalse && old[1].block == onTrue) {
+        blocks[block].expected = (was == expectTrue) ? expectFalse : expectTrue;
+      }
+    }
+    blocks[block].exit = BlockExit.Branch;
+    blocks[block].value = condition;
+    blocks[block].secondValue = none();
+    blocks[block].thirdValue = none();
+    blocks[block].fourthValue = none();
+    blocks[block].edges = edges;
+    blocks[block].cases = Vec<u64>.new(self._alloc);
+    return .Ok(true);
+  }
+
+  /// Replaces `block`'s exit with a switch on `value`, with default edge `edges[0]` and case
+  /// edges `edges[1..]` corresponding to `cases`.
+  pub fn setSwitch(self: &mut Self, block: usize, value: u64, cases: Vec<u64>, edges: Vec<Edge>) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].exit = BlockExit.Switch;
+    blocks[block].value = value;
+    blocks[block].secondValue = none();
+    blocks[block].thirdValue = none();
+    blocks[block].fourthValue = none();
+    blocks[block].edges = edges;
+    blocks[block].cases = cases;
+    return;
+  }
+
+  /// Replaces `block`'s exit with an indirect branch on `target` to `edges`.
+  pub fn setIndirectBranch(self: &mut Self, block: usize, target: u64, edges: Vec<Edge>) {
+    blocks := self.blocks.asMutSlice();
+    blocks[block].exit = BlockExit.IndirectBranch;
+    blocks[block].value = target;
+    blocks[block].secondValue = none();
+    blocks[block].thirdValue = none();
+    blocks[block].fourthValue = none();
+    blocks[block].edges = edges;
+    blocks[block].cases = Vec<u64>.new(self._alloc);
+    return;
+  }
+
+  /// Points edge `edge` of `block`'s exit at `target`, passing `arguments`.
+  pub fn setEdge(self: &mut Self, block: usize, edge: usize, target: usize, arguments: &[u64]) -> Result<bool, AllocError> {
+    passed := try Vec<u64>.withCapacity(self._alloc, arguments.len);
+    try vecAppendSlice<u64>(&mut passed, arguments);
+    blocks := self.blocks.asMutSlice();
+    edges := blocks[block].edges.asMutSlice();
+    edges[edge].block = target;
+    edges[edge].arguments = passed;
+    return .Ok(true);
+  }
+
+  /// Appends block `from`'s instructions to block `into` and gives `into` the exit of `from`,
+  /// which is left empty and ending as unreachable, for `compact` to drop once no edge leads to
+  /// it. `from` must have no parameters left, and `into` must be its only predecessor, ending in
+  /// a jump to it.
+  pub fn mergeBlock(self: &mut Self, into: usize, from: usize) -> Result<bool, AllocError> {
+    blocks := self.blocks.asMutSlice();
+    if (blocks[from].parameters.len() != (usize)0) { return compiler_bug.panic("SsaFunction: a merged block keeps parameters"); }
+    moved := replace<Vec<usize>>(&mut blocks[from].instructions, Vec<usize>.new(self._alloc));
+    const listed := moved.asSlice();
+    try vecAppendSlice<usize>(&mut blocks[into].instructions, listed);
+    blocks[into].exit = blocks[from].exit;
+    blocks[into].value = blocks[from].value;
+    blocks[into].secondValue = blocks[from].secondValue;
+    blocks[into].thirdValue = blocks[from].thirdValue;
+    blocks[into].fourthValue = blocks[from].fourthValue;
+    blocks[into].place = blocks[from].place;
+    blocks[into].expected = blocks[from].expected;
+    blocks[into].edges = replace<Vec<Edge>>(&mut blocks[from].edges, Vec<Edge>.new(self._alloc));
+    blocks[into].cases = replace<Vec<u64>>(&mut blocks[from].cases, Vec<u64>.new(self._alloc));
+    blocks[from].exit = BlockExit.Unreachable;
+    blocks[from].value = none();
+    blocks[from].secondValue = none();
+    blocks[from].thirdValue = none();
+    blocks[from].fourthValue = none();
+    instructions := self.instructions.asMutSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      instructions[listed[at]].block = into;
+      at = at + (usize)1;
+    }
+    return .Ok(true);
+  }
+
+  /// A new block after the others, ending in a jump to `target` that passes `arguments`, for a
+  /// pass that splits an edge or adds a loop preheader.
+  pub fn addJumpBlock(self: &mut Self, target: usize, arguments: &[u64], place: u64) -> Result<usize, AllocError> {
+    const block := try self.newBlock();
+    blocks := self.blocks.asMutSlice();
+    blocks[block].started = true;
+    blocks[block].startPlace = place;
+    blocks[block].place = place;
+    try self.setJump(block, target, arguments);
+    return .Ok(block);
+  }
+
+  /// Removes the blocks no path from the entry reaches, with their instructions, and numbers the
+  /// others in their present order; answers whether it removed any.
+  pub fn compact(self: &mut Self) -> Result<bool, AllocError> {
+    const count := self.blocks.len();
+    reached := try Vec<bool>.withCapacity(self._alloc, count);
+    try vecAppendRepeated<bool>(&mut reached, false, count);
+    stack := Vec<usize>.new(self._alloc);
+    try stack.push((usize)0);
+    reached.asMutSlice()[(usize)0] = true;
+    kept := (usize)1;
+    while let .Some(node) = stack.pop() {
+      const edges := self.blocks.asSlice()[node].edges.asSlice();
+      edge := (usize)0;
+      while (edge < edges.len) {
+        const target := edges[edge].block;
+        if (!reached.asSlice()[target]) {
+          reached.asMutSlice()[target] = true;
+          try stack.push(target);
+          kept = kept + (usize)1;
+        }
+        edge = edge + (usize)1;
+      }
+      const listed := self.blocks.asSlice()[node].instructions.asSlice();
+      li := (usize)0;
+      while (li < listed.len) {
+        const inst := self.instructions.asSlice()[listed[li]];
+        if (!inst.removed) {
+          if let Operation.BlockAddress { block: target } = inst.operation {
+            if (target < count && !reached.asSlice()[target]) {
+              reached.asMutSlice()[target] = true;
+              try stack.push(target);
+              kept = kept + (usize)1;
+            }
+          }
+        }
+        li = li + (usize)1;
+      }
+    }
+    if (kept == count) { return .Ok(false); }
+    renumbered := try Vec<usize>.withCapacity(self._alloc, count);
+    order := try Vec<usize>.withCapacity(self._alloc, kept);
+    at := (usize)0;
+    while (at < count) {
+      if (reached.asSlice()[at]) {
+        try renumbered.push(order.len());
+        try order.push(at);
+      } else {
+        try renumbered.push(~(usize)0);
+      }
+      at = at + (usize)1;
+    }
+    try self.renumberBlocks(renumbered.asSlice(), order.asSlice(), false);
+    return .Ok(true);
+  }
+
+  /// Reorders the function's blocks into `order` (a permutation of `0..blockCount()` keeping
+  /// entry block `0` at index `0`), remapping all edge targets, `BlockAddress`es, instructions,
+  /// and parameters via `renumberBlocks`.
+  pub fn reorderBlocks(self: &mut Self, order: &[usize]) -> Result<bool, AllocError> {
+    const count := self.blocks.len();
+    if (order.len != count || count <= 2 || order[(usize)0] != (usize)0) { return .Ok(false); }
+    same := true;
+    renumbered := try Vec<usize>.withCapacity(self._alloc, count);
+    try vecAppendRepeated<usize>(&mut renumbered, ~(usize)0, count);
+    i := (usize)0;
+    while (i < count) {
+      const old := order[i];
+      if (old >= count || renumbered.asSlice()[old] != ~(usize)0) { return .Ok(false); }
+      renumbered.asMutSlice()[old] = i;
+      if (old != i) { same = false; }
+      i = i + (usize)1;
+    }
+    if (same) { return .Ok(false); }
+    try self.renumberBlocks(renumbered.asSlice(), order, false);
+    return .Ok(true);
+  }
+}
+
+test "backend.ssa_function kinds, OptLevel, singleBits, masked, and constants" {
+  testing.expectTrue(OptLevel.O0.isNone());
+  testing.expectFalse(OptLevel.O0.isOptimized());
+  testing.expectTrue(OptLevel.O2.isOptimized());
+  testing.expectTrue(OptLevel.O2.isSpeed());
+  testing.expectFalse(OptLevel.O2.isSize());
+  testing.expectTrue(OptLevel.Os.isSize());
+  testing.expectTrue(OptLevel.Oz.isSize());
+
+  testing.expectTrue(Kind.unit().isUnit());
+  testing.expectEqual(Kind.unit().storeSize(), (usize)0);
+  testing.expectEqual(Kind.integer(1).storeSize(), (usize)1);
+  testing.expectEqual(Kind.integer(32).storeSize(), (usize)4);
+  testing.expectEqual(Kind.integer(128).storeSize(), (usize)16);
+  testing.expectEqual(Kind.floating(32).storeSize(), (usize)4);
+  testing.expectEqual(Kind.floating(64).storeSize(), (usize)8);
+  testing.expectEqual(Kind.vector(Kind.integer(1), 16).storeSize(), (usize)2);
+  testing.expectEqual(Kind.vector(Kind.integer(32), 4).storeSize(), (usize)16);
+  testing.expectEqual(masked(0xFFULL, 4), 0xFULL);
+  testing.expectEqual(masked(0xDEADBEEFULL, 64), 0xDEADBEEFULL);
+  // 1.0 in f64 (0x3FF0000000000000) -> 1.0 in f32 (0x3F800000)
+  testing.expectEqual(singleBits(0x3FF0000000000000ULL), 0x3F800000ULL);
+  // -0.0 in f64 -> -0.0 in f32
+  testing.expectEqual(singleBits(0x8000000000000000ULL), 0x80000000ULL);
+
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "const_test", 64));
+  // Constant deduplication & i128 sign-extension
+  c1 := testing.expectOk(f.integer(32, 42));
+  c2 := testing.expectOk(f.integer(32, 42));
+  testing.expectEqual(c1, c2);
+  cNeg := testing.expectOk(f.constant(Kind.integer(128), 0xFFFFFFFFFFFFFFFFULL));
+  testing.expectEqual(f.constantOf(cNeg).high, ~(u64)0);
+  sym1 := testing.expectOk(f.definedSymbolAddress("global_x", 0, false));
+  sym2 := testing.expectOk(f.definedSymbolAddress("global_x", 0, false));
+  testing.expectEqual(sym1, sym2);
+  testing.expectTrue(f.constantOf(sym1).nonNull);
+  testing.expectStrEqual(f.symbolName(f.constantOf(sym1).symbol), "global_x");
+}
+
+test "backend.ssa_function branches, block params, memory, calls, switches, finish/pack/merge" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "compute", 64));
+  testing.expectStrEqual(f.name(), "compute");
+  _ := testing.expectOk(f.setFeatures("+sse2,+bmi2"));
+  testing.expectStrEqual(f.targetFeatures(), "+sse2,+bmi2");
+  f.setResult(Kind.integer(64));
+
+  argN := testing.expectOk(f.argument(Kind.integer(64)));
+  argPtr := testing.expectOk(f.argument(Kind.address(64)));
+  _ := testing.expectOk(f.setExclusive(argPtr));
+  _ := testing.expectOk(f.setReach(argPtr, 16));
+  testing.expectTrue(f.isExclusive(argPtr));
+  testing.expectEqual(f.reachOf(argPtr), 16ULL);
+
+  // Build loop header that also serves as initial entry -> finish() must prepend fresh entry
+  entryLoop := testing.expectOk(f.newBlock());
+  bodyBlk := testing.expectOk(f.newBlock());
+  mergeBlk := testing.expectOk(f.newBlock());
+  deadBlk := testing.expectOk(f.newBlock());
+  exitBlk := testing.expectOk(f.newBlock());
+
+  f.startBlock(entryLoop);
+  zero := testing.expectOk(f.integer(64, 0));
+  one := testing.expectOk(f.integer(64, 1));
+  slot := testing.expectOk(f.declareSlot(8, 8));
+  slotAddr := testing.expectOk(f.slotAddress(slot));
+  _ := testing.expectOk(f.store(argN, slotAddr, 0, 8));
+  loaded := testing.expectOk(f.load(Kind.integer(64), slotAddr, 0, 8));
+  cond := testing.expectOk(f.compare(Predicate.Sgt, loaded, zero));
+  _ := testing.expectOk(f.branchExpecting(cond, bodyBlk, exitBlk, expectTrue));
+
+  f.startBlock(bodyBlk);
+  sum := testing.expectOk(f.binary(Binary.Add, loaded, one));
+  callArgs: [1]u64 = { sum };
+  called := testing.expectOk(f.call("helper_fn", callArgs[..], Kind.integer(64)));
+  // Dead instruction to verify sweep + pack
+  deadVal := testing.expectOk(f.binary(Binary.Xor, called, one));
+  f.remove(f.producerOf(deadVal));
+  chk := testing.expectOk(f.overflowing(Binary.Add, true, called, one));
+  mArgs: [1]u64 = { chk.value };
+  _ := testing.expectOk(f.jumpWith(mergeBlk, mArgs[..]));
+
+  pMerged := testing.expectOk(f.addParameter(mergeBlk, Kind.integer(64)));
+  f.startBlock(mergeBlk);
+  // Switch on pMerged: case 0 -> entryLoop (back-edge to entry!), default -> exitBlk
+  swCases: [2]u64 = { 0, (u64)entryLoop };
+  _ := testing.expectOk(f.switchOn(pMerged, swCases[..], exitBlk));
+
+  f.startBlock(deadBlk);
+  _ := testing.expectOk(f.binary(Binary.Add, zero, one));
+  _ := testing.expectOk(f.trap());
+
+  f.startBlock(exitBlk);
+  _ := testing.expectOk(f.ret(loaded));
+
+  // finish() removes deadBlk and prepends a fresh entry block because entryLoop had a back-edge
+  _ := testing.expectOk(f.finish());
+  testing.expectEqual(f.blockCount(), (usize)5);
+  testing.expectEqual(f.block(0).exit, BlockExit.Jump);
+  testing.expectEqual(f.block(0).edges.asSlice()[0].block, (usize)1);
+
+  // useCounts & pack()
+  counts := testing.expectOk(f.useCounts());
+  testing.expectTrue(counts.len() == f.valueCount());
+  beforeVals := f.valueCount();
+  _ := testing.expectOk(f.pack());
+  testing.expectTrue(f.valueCount() <= beforeVals);
+
+  // Add a chain of two blocks, mergeBlock + compact
+  bExtra1 := testing.expectOk(f.addJumpBlock(0, emptyU64(), 0));
+  bExtra2 := testing.expectOk(f.addJumpBlock(4, emptyU64(), 0));
+  _ := testing.expectOk(f.setJump(bExtra1, bExtra2, emptyU64()));
+  _ := testing.expectOk(f.mergeBlock(bExtra1, bExtra2));
+  testing.expectTrue(testing.expectOk(f.compact()));
+  testing.expectEqual(f.blockCount(), (usize)5);
+}
+
+test "backend.ssa_function variables, inlineAsm, vectors, atomics, dropParameters, reorderBlocks" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.new(a, "extra_ops", 64));
+  f.setResult(Kind.integer(32));
+  b0 := testing.expectOk(f.newBlock());
+  b1 := testing.expectOk(f.newBlock());
+  b2 := testing.expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  v := testing.expectOk(f.variable(Kind.integer(32)));
+  c5 := testing.expectOk(f.integer(32, 5));
+  c9 := testing.expectOk(f.integer(32, 9));
+  _ := testing.expectOk(f.assign(v, c5));
+  _ := testing.expectOk(f.inlineAsm("nop", "", "cc", MemoryEffect.None, true, false, emptyU64(), Kind.unit()));
+  testing.expectEqual(f.asmCount(), (usize)1);
+  testing.expectStrEqual(f.asmAt(0).template.asBytes(), "nop");
+  vec1 := testing.expectOk(f.splat(c5, 4));
+  vec2 := testing.expectOk(f.splat(c9, 4));
+  shufMask: [4]u64 = { 0, 5, 2, 7 };
+  shuf := testing.expectOk(f.shuffle(vec1, vec2, shufMask[..]));
+  idx0 := testing.expectOk(f.integer(32, 0));
+  elem := testing.expectOk(f.extractElement(shuf, idx0));
+  jArgs: [2]u64 = { v, elem };
+  _ := testing.expectOk(f.jumpWith(b1, jArgs[..]));
+
+  p0 := testing.expectOk(f.addParameter(b1, Kind.integer(32)));
+  _ := testing.expectOk(f.addParameter(b1, Kind.integer(32)));
+  f.startBlock(b1);
+  sum := testing.expectOk(f.binary(Binary.Add, p0, c9));
+  slotAddr := testing.expectOk(f.slotOf(4, 4));
+  cmpx := testing.expectOk(f.compareExchange(slotAddr, c5, sum));
+  _ := testing.expectOk(f.jump(b2));
+
+  f.startBlock(b2);
+  _ := testing.expectOk(f.ret(cmpx.value));
+  _ := testing.expectOk(f.finish());
+
+  // Drop unused second parameter of b1
+  dropped: [2]bool = { false, true };
+  srcs: [1]usize = { 0 };
+  f.dropParameters(1, dropped[..], srcs[..]);
+  testing.expectEqual(f.block(1).parameters.len(), (usize)1);
+  testing.expectEqual(f.block(0).edges.asSlice()[0].arguments.len(), (usize)1);
+
+  // Move instruction and reorder blocks
+  sumInst := f.producerOf(sum);
+  _ := testing.expectOk(f.moveInstruction(sumInst, 1, 0));
+  testing.expectEqual(f.block(1).instructions.asSlice()[0], sumInst);
+
+  perm: [3]usize = { 0, 2, 1 };
+  testing.expectTrue(testing.expectOk(f.reorderBlocks(perm[..])));
+  testing.expectEqual(f.block(0).edges.asSlice()[0].block, (usize)2);
+  testing.expectEqual(f.block(2).edges.asSlice()[0].block, (usize)1);
+
+  // Replace uses
+  _ := testing.expectOk(f.replaceAllUses(c9, c5));
+  f.replaceInBlock(2, c5, p0);
+}

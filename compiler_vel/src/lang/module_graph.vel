@@ -1,0 +1,3396 @@
+//! Reachability-only module graph discovery, top-of-file import prefix scanner, exact-case file
+//! resolution, cycle detection, topological layering, and position-insensitive token hashing
+//! (`M1`–`M4`, `I1`–`I2`, `I4`–`I5`, `P4`, `P7`, `D1`).
+import c.disk_cache { RetentionPolicy }
+import lang.config as Config
+import lang.diag { DiagCode }
+import lang.persist_cache {
+  CachedScanImport,
+  CachedScanImportItem,
+  CachedVelScan,
+  PersistCache,
+  makeVelScanKeyMode,
+}
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.fs { FsError, StatBatchEntry }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+/// One named member binding inside an import statement (`import a.b { name [as alias] }`).
+pub owned struct ImportItem {
+  pub name: ByteBuf,
+  pub alias: ByteBuf,
+  pub isPublic: bool,
+  pub line: u32,
+  pub col: u32,
+};
+
+/// One resolved direct module dependency edge from a module to `targetModuleId` (`I2`, `I4`, `I5`).
+pub owned struct ModuleImportEdge {
+  pub targetModuleId: u32,
+  pub targetPath: ByteBuf,
+  pub aliasName: Option<ByteBuf>,
+  pub aliasIsPublic: bool,
+  pub items: Vec<ImportItem>,
+  pub useWholeNamespace: bool,
+  pub usedNamespaceMembers: Vec<ByteBuf>,
+  pub line: u32,
+  pub col: u32,
+  pub isCImport: bool,
+  pub cHeaderSpec: ByteBuf,
+  pub cHeaderAngled: bool,
+};
+
+/// One reachable module discovered in the build graph (`M1`–`M6`, `P7`).
+pub owned struct ModuleNode {
+  pub id: u32,
+  pub canonicalPath: ByteBuf,
+  pub filePath: ByteBuf,
+  pub isEntry: bool,
+  pub rawSource: ByteBuf,
+  pub blankedSource: ByteBuf,
+  pub headerEndOffset: usize,
+  pub tokensHash: ContentHash,
+  pub imports: Vec<ModuleImportEdge>,
+};
+
+/// Complete discovered module DAG with topological execution levels (`M4`, `M5`, `P4`).
+pub owned struct ModuleGraph {
+  pub rootDir: ByteBuf,
+  pub stdlibDir: ByteBuf,
+  pub entryId: u32,
+  pub modules: Vec<ModuleNode>,
+  pub levels: Vec<Vec<u32>>,
+  pub topoOrder: Vec<u32>,
+};
+
+/// One module discovery, syntax, resolution, collision, or cycle diagnostic.
+pub owned struct GraphDiagnostic {
+  pub code: DiagCode,
+  pub filePath: ByteBuf,
+  pub line: u32,
+  pub col: u32,
+  pub message: ByteBuf,
+};
+
+/// Result of [`discover`] over an entry module and root directory.
+pub owned struct ModuleGraphResult {
+  pub graph: ModuleGraph,
+  pub diagnostics: Vec<GraphDiagnostic>,
+  pub ok: bool,
+};
+
+/// Result of [`discoverWithTestRunner`]: the merged project + test-runner DAG plus the count of
+/// project-reachable modules (`0..projModCount - 1`).
+pub owned struct TestGraphResult {
+  pub result: ModuleGraphResult,
+  pub projModCount: usize,
+};
+
+/// Raw parsed import statement from the prefix scanner before module resolution.
+owned struct ParsedImport {
+  targetPath: ByteBuf,
+  aliasName: Option<ByteBuf>,
+  isPublic: bool,
+  items: Vec<ImportItem>,
+  useWholeNamespace: bool,
+  usedNamespaceMembers: Vec<ByteBuf>,
+  line: u32,
+  col: u32,
+  isCImport: bool,
+  cHeaderSpec: ByteBuf,
+  cHeaderAngled: bool,
+};
+
+/// File resolution verdict for one canonical module path (`M3`).
+enum ResolveKind {
+  Found,
+  NotFound,
+  Ambiguous,
+  CaseMismatch,
+  StdlibMissing,
+};
+
+/// Returns `true` if `modPath` belongs to the reserved `std` / `std.*` namespace.
+pub fn isStdModulePath(modPath: &[u8]) -> bool {
+  const root: &[u8] = Config.STD_ROOT;
+  if (modPath.len == root.len) {
+    i: usize = 0;
+    while (i < root.len) {
+      if (modPath[i] != root[i]) {
+        return false;
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+  if (modPath.len <= root.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < root.len) {
+    if (modPath[i] != root[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return modPath[root.len] == 46;
+}
+
+/// Strips the leading `std.` prefix (or returns empty slice for bare `std`).
+pub fn stripStdModulePath<'a>(modPath: &'a [u8]) -> &'a [u8] {
+  const rootLen := Config.STD_ROOT.len;
+  if (modPath.len <= rootLen + 1) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  return modPath[rootLen + 1..modPath.len];
+}
+
+// ---------------------------------------------------------------------------
+// Byte & path utilities
+// ---------------------------------------------------------------------------
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn endsWithBytes(s: &[u8], suffix: &[u8]) -> bool {
+  if (s.len < suffix.len) {
+    return false;
+  }
+  return sameBytes(s[s.len - suffix.len..s.len], suffix);
+}
+
+fn startsWithBytes(s: &[u8], prefix: &[u8]) -> bool {
+  if (s.len < prefix.len) {
+    return false;
+  }
+  return sameBytes(s[0..prefix.len], prefix);
+}
+
+fn isIdentStart(b: u8) -> bool {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn isIdentCont(b: u8) -> bool {
+  return isIdentStart(b) || (b >= 48 && b <= 57);
+}
+
+fn isHorizSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 13 || b == 11 || b == 12;
+}
+
+fn isAnySpace(b: u8) -> bool {
+  return isHorizSpace(b) || b == 10;
+}
+
+fn dirName<'a>(path: &'a [u8]) -> &'a [u8] {
+  slash := ~(usize)0;
+  i: usize = 0;
+  while (i < path.len) {
+    if (path[i] == 47) {
+      slash = i;
+    }
+    i = i + 1;
+  }
+  if (slash == ~(usize)0) {
+    dot: &'a [u8] = ".";
+    return dot;
+  }
+  if (slash == 0) {
+    rootSlash: &'a [u8] = "/";
+    return rootSlash;
+  }
+  return path[0..slash];
+}
+
+fn baseName<'a>(path: &'a [u8]) -> &'a [u8] {
+  slash := ~(usize)0;
+  i: usize = 0;
+  while (i < path.len) {
+    if (path[i] == 47) {
+      slash = i;
+    }
+    i = i + 1;
+  }
+  if (slash == ~(usize)0) {
+    return path;
+  }
+  return path[slash + 1..path.len];
+}
+
+fn joinPath(a: AllocRef, base: &[u8], rel: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (rel.len > 0 && rel[0] == 47) {
+    return ByteBuf.fromSlice(a, rel);
+  }
+  if (base.len == 0 || sameBytes(base, ".")) {
+    return ByteBuf.fromSlice(a, rel);
+  }
+  out := try ByteBuf.fromSlice(a, base);
+  if (base[base.len - 1] != 47) {
+    _ := try out.push(47);
+  }
+  _ := try out.pushBytes(rel);
+  return .Ok(out);
+}
+
+fn appendDecimalU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  if (v == 0) {
+    return out.push(48);
+  }
+  buf: [16]u8 = {};
+  n: usize = 0;
+  rem := v;
+  while (rem > 0) {
+    buf[n] = (u8)(rem % 10) + 48;
+    rem = rem / 10;
+    n = n + 1;
+  }
+  while (n > 0) {
+    n = n - 1;
+    _ := try out.push(buf[n]);
+  }
+  return .Ok(true);
+}
+
+fn addDiag(
+  a: AllocRef,
+  diags: &mut Vec<GraphDiagnostic>,
+  code: DiagCode,
+  filePath: &[u8],
+  line: u32,
+  col: u32,
+  message: ByteBuf,
+) -> Result<bool, AllocError> {
+  return diags.push((GraphDiagnostic){
+    .code = code,
+    .filePath = try ByteBuf.fromSlice(a, filePath),
+    .line = line,
+    .col = col,
+    .message = message,
+  });
+}
+
+fn readFileBytes(a: AllocRef, pathBytes: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  if (pathBytes.len == 0) {
+    return .Ok(.None);
+  }
+  return match fs.readFile(a, pathBytes) {
+    .Ok(data) => .Ok(.Some(data)),
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return .Ok(.None);
+    },
+  };
+}
+
+/// On macOS APFS (case-insensitive, case-preserving), returns the exact on-disk path via
+/// `fcntl(fd, F_GETPATH /* 50 */, buf)` without calling `readdir` (`M1`, `M3`, `P3`).
+fn exactOnDiskPath(a: AllocRef, pathBytes: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  static if (Target.os == TargetOs.Darwin) {
+    return match path_mod.exactCasePath(a, pathBytes) {
+      .Ok(b) => .Ok(.Some(b)),
+      .Err(err) => {
+        if (err == FsError.AllocFailed) {
+          return .Err(AllocError.OutOfMemory);
+        }
+        return .Ok(.None);
+      },
+    };
+  } else {
+    return .Ok(.Some(try ByteBuf.fromSlice(a, pathBytes)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic comment/whitespace-stripped token hashing (`P7`)
+// ---------------------------------------------------------------------------
+fn mgLiteralPrefixLen(src: &[u8], at: usize) -> usize {
+  const n := src.len;
+  const b := src[at];
+  if (b == 76 && at + 1 < n && (src[at + 1] == 34 || src[at + 1] == 39)) {
+    return 1;
+  }
+  if (b == 117
+    && at + 2 < n
+    && src[at + 1] == 56
+    && (src[at + 2] == 34 || src[at + 2] == 39)) {
+    return 2;
+  }
+  if ((b == 117 || b == 85)
+    && at + 1 < n
+    && (src[at + 1] == 34 || src[at + 1] == 39)) {
+    return 1;
+  }
+  return 0;
+}
+
+struct SkipTestRes {
+  matched: bool,
+  nextPos: usize,
+  nextLine: u64,
+};
+
+fn skipTriviaHash(source: &[u8], startPos: usize, startLine: u64) -> SkipTestRes {
+  i := startPos;
+  line := startLine;
+  while (i < source.len) {
+    const b := source[i];
+    if (isAnySpace(b)) {
+      if (b == 10) {
+        line = line + 1;
+      }
+      i = i + 1;
+      continue;
+    }
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 47) {
+      i = i + 2;
+      while (i < source.len && source[i] != 10) {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 42) {
+      i = i + 2;
+      closed := false;
+      while (i + 1 < source.len) {
+        if (source[i] == 10) {
+          line = line + 1;
+        }
+        if (source[i] == 42 && source[i + 1] == 47) {
+          i = i + 2;
+          closed = true;
+          break;
+        }
+        i = i + 1;
+      }
+      if (!closed) {
+        i = source.len;
+      }
+      continue;
+    }
+    break;
+  }
+  return (SkipTestRes){ .matched = true, .nextPos = i, .nextLine = line };
+}
+
+/// Attempts to skip a top-level `test "..." [! ErrType] { ... }` block starting right after the
+/// `test` keyword so editing tests never invalidates non-test `vel build` caches.
+fn trySkipTopLevelTestBlock(source: &[u8], afterTestPos: usize, afterTestLine: u64) -> SkipTestRes {
+  const t1 := skipTriviaHash(source, afterTestPos, afterTestLine);
+  i := t1.nextPos;
+  line := t1.nextLine;
+  if (i >= source.len || source[i] != 34) {
+    return (SkipTestRes){ .matched = false, .nextPos = afterTestPos, .nextLine = afterTestLine };
+  }
+  // Skip bare string literal `"..."`.
+  i = i + 1;
+  while (i < source.len) {
+    const ch := source[i];
+    if (ch == 10) {
+      line = line + 1;
+    }
+    if (ch == 92 && i + 1 < source.len) {
+      if (source[i + 1] == 10) {
+        line = line + 1;
+      }
+      i = i + 2;
+      continue;
+    }
+    i = i + 1;
+    if (ch == 34) {
+      break;
+    }
+  }
+  const t2 := skipTriviaHash(source, i, line);
+  i = t2.nextPos;
+  line = t2.nextLine;
+  // Optional `! ErrType` before `{`.
+  if (i < source.len && source[i] == 33) {
+    i = i + 1;
+    while (i < source.len) {
+      const t3 := skipTriviaHash(source, i, line);
+      i = t3.nextPos;
+      line = t3.nextLine;
+      if (i >= source.len) {
+        break;
+      }
+      const c := source[i];
+      if (c == 123) {
+        break;
+      }
+      if (c == 59) {
+        return (SkipTestRes){ .matched = false, .nextPos = afterTestPos, .nextLine = afterTestLine };
+      }
+      i = i + 1;
+    }
+  }
+  if (i >= source.len || source[i] != 123) {
+    return (SkipTestRes){ .matched = false, .nextPos = afterTestPos, .nextLine = afterTestLine };
+  }
+  // Balanced `{ ... }` skip respecting strings, char/lifetime literals, and comments.
+  depth: usize = 1;
+  i = i + 1;
+  while (i < source.len && depth > 0) {
+    const b := source[i];
+    if (b == 10) {
+      line = line + 1;
+      i = i + 1;
+      continue;
+    }
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 47) {
+      i = i + 2;
+      while (i < source.len && source[i] != 10) {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 42) {
+      i = i + 2;
+      closed := false;
+      while (i + 1 < source.len) {
+        if (source[i] == 10) {
+          line = line + 1;
+        }
+        if (source[i] == 42 && source[i + 1] == 47) {
+          i = i + 2;
+          closed = true;
+          break;
+        }
+        i = i + 1;
+      }
+      if (!closed) {
+        i = source.len;
+      }
+      continue;
+    }
+    if (b == 34) {
+      i = i + 1;
+      while (i < source.len) {
+        const ch := source[i];
+        if (ch == 10) {
+          line = line + 1;
+        }
+        if (ch == 92 && i + 1 < source.len) {
+          if (source[i + 1] == 10) {
+            line = line + 1;
+          }
+          i = i + 2;
+          continue;
+        }
+        i = i + 1;
+        if (ch == 34) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (b == 39) {
+      if (i + 1 < source.len && isIdentStart(source[i + 1])) {
+        end := i + 2;
+        while (end < source.len && isIdentCont(source[end])) {
+          end = end + 1;
+        }
+        if (end < source.len && source[end] == 39) {
+          i = end + 1;
+        } else {
+          i = end;
+        }
+      } else {
+        i = i + 1;
+        while (i < source.len) {
+          const ch := source[i];
+          if (ch == 10) {
+            break;
+          }
+          if (ch == 92 && i + 1 < source.len && source[i + 1] != 10) {
+            i = i + 2;
+            continue;
+          }
+          i = i + 1;
+          if (ch == 39) {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (b == 123) {
+      depth = depth + 1;
+    } else if (b == 125) {
+      depth = depth - 1;
+    }
+    i = i + 1;
+  }
+  return (SkipTestRes){ .matched = true, .nextPos = i, .nextLine = line };
+}
+
+/// Computes a 128-bit content hash over the comment- and whitespace-stripped tokens of `source`
+/// (`P7`). When `isTestBuild` is `false`, top-level `test "..." [! ...] { ... }` blocks are
+/// skipped so editing tests never invalidates non-test `vel build` caches.
+pub fn computeTokensHashExt(source: &[u8], includeLines: bool, isTestBuild: bool) -> ContentHash {
+  h := ContentHash.stream();
+  i: usize = 0;
+  line: u64 = 1;
+  braceDepth: usize = 0;
+  parenDepth: usize = 0;
+  bracketDepth: usize = 0;
+  prevWasPubOrExport := false;
+  while (i < source.len) {
+    const b := source[i];
+    // Skip whitespace.
+    if (isAnySpace(b)) {
+      if (b == 10) {
+        line = line + 1;
+      }
+      i = i + 1;
+      continue;
+    }
+    // Skip `//` line comments.
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 47) {
+      i = i + 2;
+      while (i < source.len && source[i] != 10) {
+        i = i + 1;
+      }
+      continue;
+    }
+    // Skip `/* ... */` block comments.
+    if (b == 47 && i + 1 < source.len && source[i + 1] == 42) {
+      i = i + 2;
+      closed := false;
+      while (i + 1 < source.len) {
+        if (source[i] == 10) {
+          line = line + 1;
+        }
+        if (source[i] == 42 && source[i + 1] == 47) {
+          i = i + 2;
+          closed = true;
+          break;
+        }
+        i = i + 1;
+      }
+      if (!closed) {
+        i = source.len;
+      }
+      continue;
+    }
+    const start := i;
+    const tokLine := line;
+    isIdentTok := false;
+    const prefLen := mgLiteralPrefixLen(source, i);
+    if ((b >= 48 && b <= 57)
+      || (b == 46 && i + 1 < source.len && source[i + 1] >= 48 && source[i + 1] <= 57)) {
+      // Numeric literal (C23 `1'000` digit separators; stops before `..` range tokens).
+      i = i + 1;
+      while (i < source.len) {
+        const c := source[i];
+        if ((c == 101 || c == 69 || c == 112 || c == 80) && i + 1 < source.len) {
+          const s := source[i + 1];
+          if (s == 43 || s == 45) {
+            i = i + 2;
+            continue;
+          }
+        }
+        if (c == 39 && i + 1 < source.len && isIdentCont(source[i + 1])) {
+          i = i + 2;
+          continue;
+        }
+        if (c == 46) {
+          if (i + 1 < source.len && source[i + 1] == 46) {
+            break;
+          }
+          i = i + 1;
+          continue;
+        }
+        if (isIdentCont(c)) {
+          i = i + 1;
+          continue;
+        }
+        break;
+      }
+    } else if (prefLen > 0 || b == 34) {
+      // Prefixed string/char literal (`L`, `u`, `U`, `u8`) or bare string literal (`"..."`).
+      const quote := source[i + prefLen];
+      i = i + prefLen + 1;
+      while (i < source.len) {
+        const ch := source[i];
+        if (ch == 10) {
+          if (quote == 39) {
+            break;
+          }
+          line = line + 1;
+        }
+        if (ch == 92 && i + 1 < source.len) {
+          if (source[i + 1] == 10) {
+            if (quote == 39) {
+              i = i + 1;
+              break;
+            }
+            line = line + 1;
+          }
+          i = i + 2;
+          continue;
+        }
+        i = i + 1;
+        if (ch == quote) {
+          break;
+        }
+      }
+    } else if (b == 39) {
+      // Bare `'`: `'ident` lifetime vs `'...'` char literal (exact §1.1 rule).
+      if (i + 1 < source.len && isIdentStart(source[i + 1])) {
+        end := i + 2;
+        while (end < source.len && isIdentCont(source[end])) {
+          end = end + 1;
+        }
+        if (end < source.len && source[end] == 39) {
+          i = end + 1;
+        } else {
+          i = end;
+        }
+      } else {
+        i = i + 1;
+        while (i < source.len) {
+          const ch := source[i];
+          if (ch == 10) {
+            break;
+          }
+          if (ch == 92 && i + 1 < source.len && source[i + 1] != 10) {
+            i = i + 2;
+            continue;
+          }
+          i = i + 1;
+          if (ch == 39) {
+            break;
+          }
+        }
+      }
+    } else if (isIdentStart(b)) {
+      // Identifier token.
+      isIdentTok = true;
+      i = i + 1;
+      while (i < source.len && isIdentCont(source[i])) {
+        i = i + 1;
+      }
+    } else {
+      // Multi-character C/vel punctuators (`<<=`, `>>=`, `...`, `==`, `!=`, `<=`, `>=`, `&&`,
+      // `||`, `<<`, `>>`, `->`, `++`, `--`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
+      const next: u8 = (i + 1 < source.len) ? source[i + 1] : (u8)0;
+      const next2: u8 = (i + 2 < source.len) ? source[i + 2] : (u8)0;
+      if ((b == 60 && next == 60 && next2 == 61)
+        || (b == 62 && next == 62 && next2 == 61)
+        || (b == 46 && next == 46 && next2 == 46)) {
+        i = i + 3;
+      } else if ((b == 61 && next == 61)
+        || (b == 33 && next == 61)
+        || (b == 60 && (next == 61 || next == 60))
+        || (b == 62 && (next == 61 || next == 62))
+        || (b == 38 && (next == 38 || next == 61))
+        || (b == 124 && (next == 124 || next == 61))
+        || (b == 45 && (next == 62 || next == 45 || next == 61))
+        || (b == 43 && (next == 43 || next == 61))
+        || (b == 42 && next == 61)
+        || (b == 47 && next == 61)
+        || (b == 37 && next == 61)
+        || (b == 94 && next == 61)) {
+        i = i + 2;
+      } else {
+        i = i + 1;
+        if (b == 123) {
+          braceDepth = braceDepth + 1;
+        } else if (b == 125 && braceDepth > 0) {
+          braceDepth = braceDepth - 1;
+        } else if (b == 40) {
+          parenDepth = parenDepth + 1;
+        } else if (b == 41 && parenDepth > 0) {
+          parenDepth = parenDepth - 1;
+        } else if (b == 91) {
+          bracketDepth = bracketDepth + 1;
+        } else if (b == 93 && bracketDepth > 0) {
+          bracketDepth = bracketDepth - 1;
+        }
+      }
+    }
+    const tokLen := i - start;
+    const tokView := source[start..start + tokLen];
+    if (!isTestBuild
+      && isIdentTok
+      && braceDepth == 0
+      && parenDepth == 0
+      && bracketDepth == 0
+      && !prevWasPubOrExport
+      && sameBytes(tokView, "test")) {
+      const skipped := trySkipTopLevelTestBlock(source, i, line);
+      if (skipped.matched) {
+        i = skipped.nextPos;
+        line = skipped.nextLine;
+        prevWasPubOrExport = false;
+        continue;
+      }
+    }
+    prevWasPubOrExport = isIdentTok && (sameBytes(tokView, "pub") || sameBytes(tokView, "export"));
+    ContentHash.appendByte(&mut h, 1);
+    ContentHash.appendWord(&mut h, (u64)tokLen, 8);
+    ContentHash.append(&mut h, tokView);
+    if (includeLines) {
+      ContentHash.appendWord(&mut h, tokLine, 8);
+    }
+  }
+  return ContentHash.finish(h);
+}
+
+/// Computes a 128-bit content hash over the comment- and whitespace-stripped tokens of `source`
+/// (`P7`). When `includeLines` is `false`, line numbers, blank lines, comments, and whitespace
+/// have zero effect on the hash. Top-level `test "..." [! ...] { ... }` blocks are excluded
+/// (non-test mode).
+pub fn computeTokensHash(source: &[u8], includeLines: bool) -> ContentHash {
+  return computeTokensHashExt(source, includeLines, false);
+}
+
+// ---------------------------------------------------------------------------
+// Top-of-file import header prefix scanner (`I1`, `I2`, `I4`, `M2`)
+// ---------------------------------------------------------------------------
+struct Cursor {
+  pos: usize,
+  line: u32,
+  col: u32,
+};
+
+fn snapCursor(c: &Cursor) -> Cursor {
+  return (Cursor){ .pos = c.pos, .line = c.line, .col = c.col };
+}
+
+fn advanceByte(src: &[u8], cur: &mut Cursor) -> u8 {
+  const b := src[cur.pos];
+  cur.pos = cur.pos + 1;
+  if (b == 10) {
+    cur.line = cur.line + 1;
+    cur.col = 1;
+  } else {
+    cur.col = cur.col + 1;
+  }
+  return b;
+}
+
+fn skipTrivia(src: &[u8], cur: &mut Cursor, stopAtNewline: bool) {
+  while (cur.pos < src.len) {
+    const b := src[cur.pos];
+    if (b == 10) {
+      if (stopAtNewline) {
+        return;
+      }
+      _ := advanceByte(src, cur);
+      continue;
+    }
+    if (isHorizSpace(b)) {
+      _ := advanceByte(src, cur);
+      continue;
+    }
+    if (b == 47 && cur.pos + 1 < src.len && src[cur.pos + 1] == 47) {
+      _ := advanceByte(src, cur);
+      _ := advanceByte(src, cur);
+      while (cur.pos < src.len && src[cur.pos] != 10) {
+        _ := advanceByte(src, cur);
+      }
+      continue;
+    }
+    if (b == 47 && cur.pos + 1 < src.len && src[cur.pos + 1] == 42) {
+      _ := advanceByte(src, cur);
+      _ := advanceByte(src, cur);
+      while (cur.pos + 1 < src.len) {
+        if (src[cur.pos] == 42 && src[cur.pos + 1] == 47) {
+          _ := advanceByte(src, cur);
+          _ := advanceByte(src, cur);
+          break;
+        }
+        _ := advanceByte(src, cur);
+      }
+      continue;
+    }
+    break;
+  }
+}
+
+fn readIdentSpan<'a>(src: &'a [u8], cur: &mut Cursor) -> &'a [u8] {
+  const start := cur.pos;
+  if (cur.pos < src.len && isIdentStart(src[cur.pos])) {
+    _ := advanceByte(src, cur);
+    while (cur.pos < src.len && isIdentCont(src[cur.pos])) {
+      _ := advanceByte(src, cur);
+    }
+  }
+  return src[start..cur.pos];
+}
+
+fn skipToLineEnd(src: &[u8], cur: &mut Cursor) {
+  while (cur.pos < src.len && src[cur.pos] != 10) {
+    _ := advanceByte(src, cur);
+  }
+  if (cur.pos < src.len && src[cur.pos] == 10) {
+    _ := advanceByte(src, cur);
+  }
+}
+
+/// Validates a canonical module path (`a.b.c`): non-empty, dot-separated valid identifiers (`M2`).
+pub fn isValidModulePath(path: &[u8]) -> bool {
+  if (path.len == 0) {
+    return false;
+  }
+  start: usize = 0;
+  at: usize = 0;
+  while (at <= path.len) {
+    if (at == path.len || path[at] == 46) {
+      const segLen := at - start;
+      if (segLen == 0) {
+        return false;
+      }
+      if (!isIdentStart(path[start])) {
+        return false;
+      }
+      k: usize = 1;
+      while (k < segLen) {
+        if (!isIdentCont(path[start + k])) {
+          return false;
+        }
+        k = k + 1;
+      }
+      start = at + 1;
+    }
+    at = at + 1;
+  }
+  return true;
+}
+
+/// Formats the canonical synthetic module path for a C header import (`c:"header.h"` or `c:<header.h>`).
+pub fn formatCImportTargetPath(
+  a: AllocRef,
+  headerSpec: &[u8],
+  isAngled: bool,
+) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  if (isAngled) {
+    _ := try out.pushStr("c:<");
+  } else {
+    _ := try out.pushStr("c:\"");
+  }
+  _ := try out.pushBytes(headerSpec);
+  if (isAngled) {
+    _ := try out.pushStr(">");
+  } else {
+    _ := try out.pushStr("\"");
+  }
+  return .Ok(out);
+}
+
+/// Computes the default Vel namespace alias from a C header spec (filename stem, non-ident chars -> `_`).
+/// Examples: `"my_lib.h"` -> `my_lib`, `<sys/stat.h>` -> `stat`, `"foo-bar.h"` -> `foo_bar`.
+fn defaultCImportAlias(a: AllocRef, headerSpec: &[u8]) -> Result<ByteBuf, AllocError> {
+  // Strip any directory prefix (`/` or `\`).
+  baseStart: usize = 0;
+  i: usize = 0;
+  while (i < headerSpec.len) {
+    if (headerSpec[i] == 47 || headerSpec[i] == 92) {
+      baseStart = i + 1;
+    }
+    i = i + 1;
+  }
+  const base := headerSpec[baseStart..headerSpec.len];
+  // Strip final `.ext` suffix when present and non-leading.
+  stemEnd := base.len;
+  dotIdx := ~(usize)0;
+  i = 0;
+  while (i < base.len) {
+    if (base[i] == 46) {
+      dotIdx = i;
+    }
+    i = i + 1;
+  }
+  if (dotIdx != ~(usize)0 && dotIdx > 0) {
+    stemEnd = dotIdx;
+  }
+  const stem := base[0..stemEnd];
+  if (stem.len == 0) {
+    return ByteBuf.fromStr(a, "c_header");
+  }
+  out := try ByteBuf.withCapacity(a, stem.len + 1);
+  if (!isIdentStart(stem[0]) && stem[0] >= 48 && stem[0] <= 57) {
+    _ := try out.push(95);
+  }
+  i = 0;
+  while (i < stem.len) {
+    const ch := stem[i];
+    const mapped: u8 = isIdentCont(ch) ? ch : (u8)95;
+    _ := try out.push(mapped);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn containsBytes(list: &[ByteBuf], needle: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < list.len) {
+    if (sameBytes(list[i].asBytes(), needle)) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn lessBytes(a: &[u8], b: &[u8]) -> bool {
+  const n := (a.len < b.len) ? a.len : b.len;
+  i: usize = 0;
+  while (i < n) {
+    if (a[i] != b[i]) {
+      return a[i] < b[i];
+    }
+    i = i + 1;
+  }
+  return a.len < b.len;
+}
+
+fn sortBytesList(a: AllocRef, items: &mut Vec<ByteBuf>) {
+  const len := items.len();
+  if (len <= 1) {
+    return;
+  }
+  slice := items.asMutSlice();
+  i: usize = 1;
+  while (i < len) {
+    j := i;
+    while (j > 0) {
+      if (lessBytes(slice[j].asBytes(), slice[j - 1].asBytes())) {
+        tmpA := replace<ByteBuf>(&mut slice[j], ByteBuf.new(a));
+        tmpB := replace<ByteBuf>(&mut slice[j - 1], tmpA);
+        _ := replace<ByteBuf>(&mut slice[j], tmpB);
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn skipWsAndComments(src: &[u8], startPos: usize) -> usize {
+  p := startPos;
+  while (p < src.len) {
+    const b := src[p];
+    if (isAnySpace(b)) {
+      p = p + 1;
+      continue;
+    }
+    if (b == 47 && p + 1 < src.len && src[p + 1] == 47) {
+      p = p + 2;
+      while (p < src.len && src[p] != 10) {
+        p = p + 1;
+      }
+      continue;
+    }
+    if (b == 47 && p + 1 < src.len && src[p + 1] == 42) {
+      p = p + 2;
+      closed := false;
+      while (p + 1 < src.len) {
+        if (src[p] == 42 && src[p + 1] == 47) {
+          p = p + 2;
+          closed = true;
+          break;
+        }
+        p = p + 1;
+      }
+      if (!closed) {
+        p = src.len;
+      }
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+/// Collects qualified `Alias.member` references outside comments, string/char literals, and `#`
+/// directives so non-public namespace imports only depend on the referenced members (`P3`).
+fn collectNamespaceMemberUses(
+  a: AllocRef,
+  src: &[u8],
+  headerEndOffset: usize,
+  imports: &mut Vec<ParsedImport>,
+) -> Result<bool, AllocError> {
+  anyPrivateAlias := false;
+  const impLen := imports.len();
+  {
+    impsMut := imports.asMutSlice();
+    ii: usize = 0;
+    while (ii < impLen) {
+      const hasAlias := match &impsMut[ii].aliasName {
+        .Some(_) => true,
+        .None => false,
+      };
+      if (hasAlias) {
+        if (impsMut[ii].isPublic) {
+          impsMut[ii].useWholeNamespace = true;
+        } else {
+          anyPrivateAlias = true;
+        }
+      }
+      ii = ii + 1;
+    }
+  }
+  if (!anyPrivateAlias) {
+    return .Ok(true);
+  }
+
+  p := headerEndOffset;
+  prevWasDotOrArrow := false;
+  while (p < src.len) {
+    const b := src[p];
+    if (isAnySpace(b)) {
+      p = p + 1;
+      continue;
+    }
+    if (b == 47 && p + 1 < src.len && src[p + 1] == 47) {
+      p = p + 2;
+      while (p < src.len && src[p] != 10) {
+        p = p + 1;
+      }
+      continue;
+    }
+    if (b == 47 && p + 1 < src.len && src[p + 1] == 42) {
+      p = p + 2;
+      closed := false;
+      while (p + 1 < src.len) {
+        if (src[p] == 42 && src[p + 1] == 47) {
+          p = p + 2;
+          closed = true;
+          break;
+        }
+        p = p + 1;
+      }
+      if (!closed) {
+        p = src.len;
+      }
+      continue;
+    }
+    const prefLen := mgLiteralPrefixLen(src, p);
+    if ((b >= 48 && b <= 57)
+      || (b == 46 && p + 1 < src.len && src[p + 1] >= 48 && src[p + 1] <= 57)) {
+      p = p + 1;
+      while (p < src.len) {
+        const c := src[p];
+        if ((c == 101 || c == 69 || c == 112 || c == 80) && p + 1 < src.len) {
+          const s := src[p + 1];
+          if (s == 43 || s == 45) {
+            p = p + 2;
+            continue;
+          }
+        }
+        if (c == 39 && p + 1 < src.len && isIdentCont(src[p + 1])) {
+          p = p + 2;
+          continue;
+        }
+        if (c == 46) {
+          if (p + 1 < src.len && src[p + 1] == 46) {
+            break;
+          }
+          p = p + 1;
+          continue;
+        }
+        if (isIdentCont(c)) {
+          p = p + 1;
+          continue;
+        }
+        break;
+      }
+      prevWasDotOrArrow = false;
+      continue;
+    }
+    if (prefLen > 0 || b == 34) {
+      const quote := src[p + prefLen];
+      p = p + prefLen + 1;
+      while (p < src.len) {
+        const ch := src[p];
+        if (ch == 10 && quote == 39) {
+          break;
+        }
+        if (ch == 92 && p + 1 < src.len) {
+          if (quote == 39 && src[p + 1] == 10) {
+            p = p + 1;
+            break;
+          }
+          p = p + 2;
+          continue;
+        }
+        p = p + 1;
+        if (ch == quote) {
+          break;
+        }
+      }
+      prevWasDotOrArrow = false;
+      continue;
+    }
+    if (b == 39) {
+      // Bare `'`: `'ident` lifetime vs `'...'` char literal (exact §1.1 rule).
+      if (p + 1 < src.len && isIdentStart(src[p + 1])) {
+        end := p + 2;
+        while (end < src.len && isIdentCont(src[end])) {
+          end = end + 1;
+        }
+        if (end < src.len && src[end] == 39) {
+          p = end + 1;
+        } else {
+          p = end;
+        }
+      } else {
+        p = p + 1;
+        while (p < src.len) {
+          const ch := src[p];
+          if (ch == 10) {
+            break;
+          }
+          if (ch == 92 && p + 1 < src.len && src[p + 1] != 10) {
+            p = p + 2;
+            continue;
+          }
+          p = p + 1;
+          if (ch == 39) {
+            break;
+          }
+        }
+      }
+      prevWasDotOrArrow = false;
+      continue;
+    }
+    if (b == 35) {
+      // C preprocessor directives may synthesize tokens/macros: fall back conservatively.
+      impsMut := imports.asMutSlice();
+      mi: usize = 0;
+      while (mi < impLen) {
+        const hasAlias := match &impsMut[mi].aliasName {
+          .Some(_) => true,
+          .None => false,
+        };
+        if (hasAlias) {
+          impsMut[mi].useWholeNamespace = true;
+        }
+        mi = mi + 1;
+      }
+      return .Ok(true);
+    }
+    if (b == 46) {
+      if (p + 1 < src.len && src[p + 1] == 46) {
+        if (p + 2 < src.len && src[p + 2] == 46) {
+          p = p + 3;
+        } else {
+          p = p + 2;
+        }
+        prevWasDotOrArrow = false;
+      } else {
+        p = p + 1;
+        prevWasDotOrArrow = true;
+      }
+      continue;
+    }
+    if (b == 45 && p + 1 < src.len && src[p + 1] == 62) {
+      p = p + 2;
+      prevWasDotOrArrow = true;
+      continue;
+    }
+    if (isIdentStart(b)) {
+      const start := p;
+      p = p + 1;
+      while (p < src.len && isIdentCont(src[p])) {
+        p = p + 1;
+      }
+      if (!prevWasDotOrArrow) {
+        const id := src[start..p];
+        mi: usize = 0;
+        while (mi < impLen) {
+          matchAlias := false;
+          {
+            const impsSlice := imports.asSlice();
+            if (!impsSlice[mi].isPublic && !impsSlice[mi].useWholeNamespace) {
+              match &impsSlice[mi].aliasName {
+                .Some(aliasBytes) => {
+                  if (sameBytes(aliasBytes.asBytes(), id)) {
+                    matchAlias = true;
+                  }
+                },
+                .None => {},
+              };
+            }
+          }
+          if (matchAlias) {
+            const pk := skipWsAndComments(src, p);
+            if (pk < src.len && src[pk] == 46
+              && !(pk + 1 < src.len && src[pk + 1] == 46)) {
+              const mk := skipWsAndComments(src, pk + 1);
+              if (mk < src.len && isIdentStart(src[mk])) {
+                mend := mk + 1;
+                while (mend < src.len && isIdentCont(src[mend])) {
+                  mend = mend + 1;
+                }
+                const mem := src[mk..mend];
+                impsMut := imports.asMutSlice();
+                if (!containsBytes(impsMut[mi].usedNamespaceMembers.asSlice(), mem)) {
+                  _ := try impsMut[mi].usedNamespaceMembers.push(try ByteBuf.fromSlice(a, mem));
+                }
+              }
+            }
+          }
+          mi = mi + 1;
+        }
+      }
+      prevWasDotOrArrow = false;
+      continue;
+    }
+    prevWasDotOrArrow = false;
+    p = p + 1;
+  }
+
+  {
+    impsMut := imports.asMutSlice();
+    si: usize = 0;
+    while (si < impLen) {
+      sortBytesList(a, &mut impsMut[si].usedNamespaceMembers);
+      si = si + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+/// Scans the contiguous top-of-file import block (`[pub] import ...`) without parsing bodies (`I1`).
+/// Appends parsed statements to `outImports` and returns `headerEndOffset`.
+fn scanImportHeader(
+  a: AllocRef,
+  src: &[u8],
+  filePath: &[u8],
+  diags: &mut Vec<GraphDiagnostic>,
+  outImports: &mut Vec<ParsedImport>,
+) -> Result<usize, AllocError> {
+  cur: Cursor = { .pos = 0, .line = 1, .col = 1 };
+  headerEnd: usize = 0;
+
+  while (true) {
+    skipTrivia(src, &mut cur, false);
+    if (cur.pos >= src.len) {
+      break;
+    }
+    const stmtStart := snapCursor(&cur);
+    const firstWord := readIdentSpan(src, &mut cur);
+    if (firstWord.len == 0) {
+      cur = stmtStart;
+      break;
+    }
+
+    isPublic := false;
+    if (sameBytes(firstWord, "pub")) {
+      skipTrivia(src, &mut cur, true);
+      const secondWord := readIdentSpan(src, &mut cur);
+      if (!sameBytes(secondWord, "import")) {
+        // `pub <non-import>` starts the file's declarations; rewind before `pub`.
+        cur = stmtStart;
+        break;
+      }
+      isPublic = true;
+    } else if (!sameBytes(firstWord, "import")) {
+      cur = stmtStart;
+      break;
+    }
+
+    // Check for C header import: `[pub] import c "header.h" | <header.h> ...`
+    skipTrivia(src, &mut cur, true);
+    const pathLine := cur.line;
+    const pathCol := cur.col;
+    isCImport := false;
+    cHeaderSpec := ByteBuf.new(a);
+    cHeaderAngled := false;
+    modPath := ByteBuf.new(a);
+    lastSeg := ByteBuf.new(a);
+    badPath := false;
+
+    const beforeMaybeC := snapCursor(&cur);
+    const maybeC := readIdentSpan(src, &mut cur);
+    if (sameBytes(maybeC, "c")) {
+      skipTrivia(src, &mut cur, true);
+      if (cur.pos < src.len && (src[cur.pos] == 34 || src[cur.pos] == 60)) {
+        isCImport = true;
+        const openByte := src[cur.pos];
+        const closeByte: u8 = (openByte == 60) ? (u8)62 : (u8)34;
+        cHeaderAngled = openByte == 60;
+        const specLine := cur.line;
+        const specCol := cur.col;
+        _ := advanceByte(src, &mut cur);
+        const specStart := cur.pos;
+        while (cur.pos < src.len && src[cur.pos] != closeByte && src[cur.pos] != 10 && src[cur.pos] != 13) {
+          _ := advanceByte(src, &mut cur);
+        }
+        if (cur.pos >= src.len || src[cur.pos] != closeByte) {
+          _ := try addDiag(
+            a,
+            diags,
+            DiagCode.CImportFailed,
+            filePath,
+            specLine,
+            specCol,
+            try ByteBuf.fromStr(a, "unterminated C header path in 'import c'")
+          );
+          badPath = true;
+        } else {
+          const rawSpec := src[specStart..cur.pos];
+          _ := advanceByte(src, &mut cur);
+          if (rawSpec.len == 0) {
+            _ := try addDiag(
+              a,
+              diags,
+              DiagCode.CImportFailed,
+              filePath,
+              specLine,
+              specCol,
+              try ByteBuf.fromStr(a, "empty C header path in 'import c'")
+            );
+            badPath = true;
+          } else {
+            cHeaderSpec = try ByteBuf.fromSlice(a, rawSpec);
+            modPath = try formatCImportTargetPath(a, rawSpec, cHeaderAngled);
+            lastSeg = try defaultCImportAlias(a, rawSpec);
+          }
+        }
+      } else {
+        cur = beforeMaybeC;
+      }
+    } else {
+      cur = beforeMaybeC;
+    }
+
+    if (!isCImport) {
+      // Parse module path `<seg>(.<seg>)*` (`M2`).
+      if (cur.pos < src.len && (src[cur.pos] == 46 || src[cur.pos] == 47)) {
+        _ := try addDiag(
+          a,
+          diags,
+          DiagCode.InvalidModulePath,
+          filePath,
+          pathLine,
+          pathCol,
+          try ByteBuf.fromStr(a, "relative or path-prefixed module imports are forbidden; use canonical 'a.b' form")
+        );
+        skipToLineEnd(src, &mut cur);
+        headerEnd = cur.pos;
+        continue;
+      }
+
+      while (true) {
+        const seg := readIdentSpan(src, &mut cur);
+        if (seg.len == 0) {
+          if (cur.pos < src.len && src[cur.pos] == 42) {
+            _ := try addDiag(
+              a,
+              diags,
+              DiagCode.WildcardImportForbidden,
+              filePath,
+              cur.line,
+              cur.col,
+              try ByteBuf.fromStr(a, "wildcard imports ('*') are forbidden")
+            );
+          } else {
+            _ := try addDiag(
+              a,
+              diags,
+              DiagCode.InvalidModulePath,
+              filePath,
+              cur.line,
+              cur.col,
+              try ByteBuf.fromStr(a, "expected module path identifier segment")
+            );
+          }
+          badPath = true;
+          break;
+        }
+        if (modPath.len() > 0) {
+          _ := try modPath.push(46);
+        }
+        _ := try modPath.pushBytes(seg);
+        lastSeg = try ByteBuf.fromSlice(a, seg);
+
+        if (cur.pos < src.len && src[cur.pos] == 46) {
+          _ := advanceByte(src, &mut cur);
+          continue;
+        }
+        if (cur.pos < src.len && src[cur.pos] == 47) {
+          _ := try addDiag(
+            a,
+            diags,
+            DiagCode.InvalidModulePath,
+            filePath,
+            cur.line,
+            cur.col,
+            try ByteBuf.fromStr(a, "use '.' separators in canonical module paths, not '/'")
+          );
+          badPath = true;
+        }
+        break;
+      }
+    }
+
+    if (badPath) {
+      skipToLineEnd(src, &mut cur);
+      headerEnd = cur.pos;
+      continue;
+    }
+
+    // Optional `as <Alias>` (contextual `as` keyword, `I2`).
+    skipTrivia(src, &mut cur, true);
+    explicitAlias: Option<ByteBuf> = .None;
+    const beforeAs := snapCursor(&cur);
+    const maybeAs := readIdentSpan(src, &mut cur);
+    if (sameBytes(maybeAs, "as")) {
+      skipTrivia(src, &mut cur, true);
+      const aliasSpan := readIdentSpan(src, &mut cur);
+      if (aliasSpan.len == 0) {
+        _ := try addDiag(
+          a,
+          diags,
+          DiagCode.InvalidModulePath,
+          filePath,
+          cur.line,
+          cur.col,
+          try ByteBuf.fromStr(a, "expected identifier alias after 'as'")
+        );
+        skipToLineEnd(src, &mut cur);
+        headerEnd = cur.pos;
+        continue;
+      }
+      explicitAlias = .Some(try ByteBuf.fromSlice(a, aliasSpan));
+    } else {
+      cur = beforeAs;
+    }
+
+    // Optional `{ item1, item2 as alias2 }` (may span multiple lines).
+    skipTrivia(src, &mut cur, true);
+    hasBraceList := false;
+    items := Vec<ImportItem>.new(a);
+    if (cur.pos < src.len && src[cur.pos] == 123) {
+      hasBraceList = true;
+      _ := advanceByte(src, &mut cur); // `{`
+      while (true) {
+        skipTrivia(src, &mut cur, false);
+        if (cur.pos >= src.len) {
+          _ := try addDiag(
+            a,
+            diags,
+            DiagCode.InvalidModulePath,
+            filePath,
+            cur.line,
+            cur.col,
+            try ByteBuf.fromStr(a, "unterminated '{ ... }' import member list")
+          );
+          break;
+        }
+        if (src[cur.pos] == 125) {
+          _ := advanceByte(src, &mut cur); // `}`
+          break;
+        }
+        if (src[cur.pos] == 42) {
+          _ := try addDiag(
+            a,
+            diags,
+            DiagCode.WildcardImportForbidden,
+            filePath,
+            cur.line,
+            cur.col,
+            try ByteBuf.fromStr(a, "wildcard imports ('*') are forbidden")
+          );
+          _ := advanceByte(src, &mut cur);
+          skipTrivia(src, &mut cur, false);
+          if (cur.pos < src.len && src[cur.pos] == 44) {
+            _ := advanceByte(src, &mut cur);
+          }
+          continue;
+        }
+        const itemLine := cur.line;
+        const itemCol := cur.col;
+        const memberName := readIdentSpan(src, &mut cur);
+        if (memberName.len == 0) {
+          _ := try addDiag(
+            a,
+            diags,
+            DiagCode.InvalidModulePath,
+            filePath,
+            itemLine,
+            itemCol,
+            try ByteBuf.fromStr(a, "expected member identifier inside import '{ ... }'")
+          );
+          // Advance past unexpected byte to guarantee forward progress.
+          _ := advanceByte(src, &mut cur);
+          continue;
+        }
+        memberAlias := try ByteBuf.fromSlice(a, memberName);
+        skipTrivia(src, &mut cur, false);
+        const beforeItemAs := snapCursor(&cur);
+        const maybeItemAs := readIdentSpan(src, &mut cur);
+        if (sameBytes(maybeItemAs, "as")) {
+          skipTrivia(src, &mut cur, false);
+          const aliased := readIdentSpan(src, &mut cur);
+          if (aliased.len == 0) {
+            _ := try addDiag(
+              a,
+              diags,
+              DiagCode.InvalidModulePath,
+              filePath,
+              cur.line,
+              cur.col,
+              try ByteBuf.fromStr(a, "expected identifier after 'as' in import item")
+            );
+          } else {
+            memberAlias = try ByteBuf.fromSlice(a, aliased);
+          }
+        } else {
+          cur = beforeItemAs;
+        }
+        _ := try items.push((ImportItem){
+          .name = try ByteBuf.fromSlice(a, memberName),
+          .alias = memberAlias,
+          .isPublic = isPublic,
+          .line = itemLine,
+          .col = itemCol,
+        });
+        skipTrivia(src, &mut cur, false);
+        if (cur.pos < src.len && src[cur.pos] == 44) {
+          _ := advanceByte(src, &mut cur);
+          continue;
+        }
+        if (cur.pos < src.len && src[cur.pos] == 125) {
+          _ := advanceByte(src, &mut cur);
+          break;
+        }
+        _ := try addDiag(
+          a,
+          diags,
+          DiagCode.InvalidModulePath,
+          filePath,
+          cur.line,
+          cur.col,
+          try ByteBuf.fromStr(a, "expected ',' or '}' in import member list")
+        );
+        if (cur.pos < src.len) {
+          _ := advanceByte(src, &mut cur);
+        }
+      }
+    }
+
+    // Silk-style newline-separated imports; `import c ...` permits an optional trailing `;`.
+    skipTrivia(src, &mut cur, true);
+    if (isCImport && cur.pos < src.len && src[cur.pos] == 59) {
+      _ := advanceByte(src, &mut cur);
+      skipTrivia(src, &mut cur, true);
+    }
+    if (cur.pos < src.len && src[cur.pos] != 10) {
+      if (src[cur.pos] == 59) {
+        _ := try addDiag(
+          a,
+          diags,
+          DiagCode.InvalidModulePath,
+          filePath,
+          cur.line,
+          cur.col,
+          try ByteBuf.fromStr(a, "unexpected ';' after import statement (imports are newline-separated)")
+        );
+      } else {
+        _ := try addDiag(
+          a,
+          diags,
+          DiagCode.InvalidModulePath,
+          filePath,
+          cur.line,
+          cur.col,
+          try ByteBuf.fromStr(a, "unexpected trailing token after import statement")
+        );
+      }
+      skipToLineEnd(src, &mut cur);
+    }
+
+    // Compute namespace binding per `I2`:
+    // - `import a.b` -> Some("b")
+    // - `import a.b as B` -> Some("B")
+    // - `import a.b { x }` -> None
+    // - `import a.b as B { x }` -> Some("B")
+    // - `import c "my_lib.h"` -> Some("my_lib")
+    // - `import c <sys/stat.h>` -> Some("stat")
+    boundAlias := match explicitAlias {
+      .Some(value) => Option<ByteBuf>.Some(value),
+      .None => hasBraceList ? Option<ByteBuf>.None : Option<ByteBuf>.Some(lastSeg),
+    };
+
+    _ := try outImports.push((ParsedImport){
+      .targetPath = modPath,
+      .aliasName = boundAlias,
+      .isPublic = isPublic,
+      .items = items,
+      .useWholeNamespace = false,
+      .usedNamespaceMembers = Vec<ByteBuf>.new(a),
+      .line = stmtStart.line,
+      .col = stmtStart.col,
+      .isCImport = isCImport,
+      .cHeaderSpec = cHeaderSpec,
+      .cHeaderAngled = cHeaderAngled,
+    });
+    headerEnd = cur.pos;
+  }
+
+  _ := try collectNamespaceMemberUses(a, src, headerEnd, outImports);
+  return .Ok(headerEnd);
+}
+
+/// Replaces bytes `0..headerEndOffset` with spaces while preserving every `\n`, keeping exact
+/// line and column numbers for all code after the import header (`I1`, `P7`).
+fn makeBlankedSource(a: AllocRef, raw: &[u8], headerEndOffset: usize) -> Result<ByteBuf, AllocError> {
+  const limit := (headerEndOffset <= raw.len) ? headerEndOffset : raw.len;
+  out := try ByteBuf.fromSlice(a, raw);
+  outMut := out.asMutBytes();
+  i: usize = 0;
+  while (i < limit) {
+    if (outMut[i] != 10) {
+      outMut[i] = 32;
+    }
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+/// Lazily produces the header-blanked source for `node` only when a module misses `VMF3` and must
+/// actually be compiled (avoids reading or copying untouched modules during `[1/discover]`).
+pub fn ensureBlankedSource(a: AllocRef, node: &ModuleNode) -> Result<Option<ByteBuf>, AllocError> {
+  if (node.blankedSource.len() > 0) {
+    return .Ok(.Some(try ByteBuf.fromSlice(a, node.blankedSource.asBytes())));
+  }
+  if (node.rawSource.len() > 0) {
+    return .Ok(.Some(try makeBlankedSource(a, node.rawSource.asBytes(), node.headerEndOffset)));
+  }
+  return match try readFileBytes(a, node.filePath.asBytes()) {
+    .Some(raw) => .Ok(.Some(try makeBlankedSource(a, raw.asBytes(), node.headerEndOffset))),
+    .None => .Ok(.None),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// File resolution with exact on-disk casing verification (`M1`–`M3`)
+// ---------------------------------------------------------------------------
+/// Converts canonical `a.b` into `a/b` relative path bytes.
+fn modulePathToRelStem(a: AllocRef, modPath: &[u8]) -> Result<ByteBuf, AllocError> {
+  rel := try ByteBuf.fromSlice(a, modPath);
+  relMut := rel.asMutBytes();
+  i: usize = 0;
+  while (i < relMut.len) {
+    if (relMut[i] == 46) {
+      relMut[i] = 47;
+    }
+    i = i + 1;
+  }
+  return .Ok(rel);
+}
+
+/// Checks exact casing of `expectedRel` at the end of `actualAbs` (preceded by `/`).
+fn matchesExactSuffix(actualAbs: &[u8], expectedRel: &[u8]) -> bool {
+  if (!endsWithBytes(actualAbs, expectedRel)) {
+    return false;
+  }
+  if (actualAbs.len == expectedRel.len) {
+    return true;
+  }
+  return actualAbs[actualAbs.len - expectedRel.len - 1] == 47;
+}
+
+/// Computes the canonical module path of the entry `.vel` file relative to `rootDir` (`M2`, `M6`).
+fn canonicalPathForEntry(a: AllocRef, rootDir: &[u8], entryAbs: &[u8]) -> Result<ByteBuf, AllocError> {
+  prefix := try ByteBuf.fromSlice(a, rootDir);
+  if (prefix.len() > 0 && prefix.asBytes()[prefix.len() - 1] != 47) {
+    _ := try prefix.push(47);
+  }
+  rel := startsWithBytes(entryAbs, prefix.asBytes())
+  ? (try ByteBuf.fromSlice(a, entryAbs[prefix.len()..entryAbs.len]))
+  : (try ByteBuf.fromSlice(a, baseName(entryAbs)));
+
+  slashMod := try ByteBuf.fromStr(a, "/");
+  _ := try slashMod.pushStr(Config.MOD_FILENAME);
+  const relSlice := rel.asBytes();
+  trimmedLen := relSlice.len;
+  if (endsWithBytes(relSlice, slashMod.asBytes())) {
+    trimmedLen = relSlice.len - slashMod.len();
+  } else if (endsWithBytes(relSlice, Config.SOURCE_EXT)) {
+    trimmedLen = relSlice.len - Config.SOURCE_EXT.len;
+  }
+  canonical := try ByteBuf.fromSlice(a, relSlice[0..trimmedLen]);
+  cMut := canonical.asMutBytes();
+  i: usize = 0;
+  while (i < cMut.len) {
+    if (cMut[i] == 47) {
+      cMut[i] = 46;
+    }
+    i = i + 1;
+  }
+  if (canonical.len() == 0) {
+    return ByteBuf.fromStr(a, "main");
+  }
+  return .Ok(canonical);
+}
+
+/// Returns `Some("std.<rel>")` (or `Some("std")`) when `entryAbs` lies inside `stdlibDir`.
+fn canonicalPathForStdlibFile(
+  a: AllocRef,
+  stdlibDir: &[u8],
+  entryAbs: &[u8],
+) -> Result<Option<ByteBuf>, AllocError> {
+  if (stdlibDir.len == 0) {
+    return .Ok(.None);
+  }
+  prefix := try ByteBuf.fromSlice(a, stdlibDir);
+  if (prefix.asBytes()[prefix.len() - 1] != 47) {
+    _ := try prefix.push(47);
+  }
+  if (!startsWithBytes(entryAbs, prefix.asBytes())) {
+    return .Ok(.None);
+  }
+  const relSlice := entryAbs[prefix.len()..entryAbs.len];
+  if (sameBytes(relSlice, Config.MOD_FILENAME)) {
+    return .Ok(.Some(try ByteBuf.fromStr(a, Config.STD_ROOT)));
+  }
+  slashMod := try ByteBuf.fromStr(a, "/");
+  _ := try slashMod.pushStr(Config.MOD_FILENAME);
+  trimmedLen := relSlice.len;
+  if (endsWithBytes(relSlice, slashMod.asBytes())) {
+    trimmedLen = relSlice.len - slashMod.len();
+  } else if (endsWithBytes(relSlice, Config.SOURCE_EXT)) {
+    trimmedLen = relSlice.len - Config.SOURCE_EXT.len;
+  }
+  if (trimmedLen == 0) {
+    return .Ok(.Some(try ByteBuf.fromStr(a, Config.STD_ROOT)));
+  }
+  out := try ByteBuf.fromStr(a, Config.STD_ROOT);
+  _ := try out.push(46);
+  const baseLen := out.len();
+  _ := try out.pushBytes(relSlice[0..trimmedLen]);
+  oMut := out.asMutBytes();
+  i := baseLen;
+  while (i < oMut.len) {
+    if (oMut[i] == 47) {
+      oMut[i] = 46;
+    }
+    i = i + 1;
+  }
+  return .Ok(.Some(out));
+}
+
+// ---------------------------------------------------------------------------
+// Graph lookup, duplicate import merging (`I5`), cycle detection (`M4`), levels (`P4`)
+// ---------------------------------------------------------------------------
+fn findModuleByPath(modules: &[ModuleNode], canonicalPath: &[u8]) -> Option<u32> {
+  i: usize = 0;
+  while (i < modules.len) {
+    if (sameBytes(modules[i].canonicalPath.asBytes(), canonicalPath)) {
+      return .Some(modules[i].id);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+fn findModuleByFilePath(modules: &[ModuleNode], filePath: &[u8]) -> Option<u32> {
+  i: usize = 0;
+  while (i < modules.len) {
+    if (sameBytes(modules[i].filePath.asBytes(), filePath)) {
+      return .Some(modules[i].id);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+fn copyImportItem(a: AllocRef, item: &ImportItem) -> Result<ImportItem, AllocError> {
+  return .Ok((ImportItem){
+    .name = try ByteBuf.fromSlice(a, item.name.asBytes()),
+    .alias = try ByteBuf.fromSlice(a, item.alias.asBytes()),
+    .isPublic = item.isPublic,
+    .line = item.line,
+    .col = item.col,
+  });
+}
+
+/// 3-color DFS cycle detection + topological order (`M4`, `M5`).
+/// Color: `0 = Unvisited`, `1 = Visiting`, `2 = Visited`.
+fn dfsTopo(
+  a: AllocRef,
+  nodeId: u32,
+  modules: &[ModuleNode],
+  colors: &mut Vec<u8>,
+  stack: &mut Vec<u32>,
+  topoOrder: &mut Vec<u32>,
+  diags: &mut Vec<GraphDiagnostic>,
+) -> Result<bool, AllocError> {
+  const idx := (usize)nodeId;
+  colors.asMutSlice()[idx] = 1;
+  _ := try stack.push(nodeId);
+
+  const edges := modules[idx].imports.asSlice();
+  ei: usize = 0;
+  hasCycle := false;
+  while (ei < edges.len) {
+    if (edges[ei].isCImport || edges[ei].targetModuleId == ~(u32)0) {
+      ei = ei + 1;
+      continue;
+    }
+    const depId := edges[ei].targetModuleId;
+    const depIdx := (usize)depId;
+    const depColor := colors.asSlice()[depIdx];
+    if (depColor == 1) {
+      // Found cycle: format `A -> B -> ... -> A`.
+      msg := try ByteBuf.fromStr(a, "cyclic module import: ");
+      {
+        const st := stack.asSlice();
+        start: usize = 0;
+        while (start < st.len && st[start] != depId) {
+          start = start + 1;
+        }
+        si := start;
+        while (si < st.len) {
+          if (si > start) {
+            _ := try msg.pushStr(" -> ");
+          }
+          _ := try msg.pushBytes(modules[(usize)st[si]].canonicalPath.asBytes());
+          si = si + 1;
+        }
+      }
+      _ := try msg.pushStr(" -> ");
+      _ := try msg.pushBytes(modules[depIdx].canonicalPath.asBytes());
+      _ := try addDiag(
+        a,
+        diags,
+        DiagCode.ModuleImportCycle,
+        modules[idx].filePath.asBytes(),
+        edges[ei].line,
+        edges[ei].col,
+        msg
+      );
+      hasCycle = true;
+    } else if (depColor == 0) {
+      if (try dfsTopo(a, depId, modules, colors, stack, topoOrder, diags)) {
+        hasCycle = true;
+      }
+    }
+    ei = ei + 1;
+  }
+
+  _ := stack.pop();
+  colors.asMutSlice()[idx] = 2;
+  _ := try topoOrder.push(nodeId);
+  return .Ok(hasCycle);
+}
+
+/// Partitions a valid acyclic `topoOrder` into parallelizable topological `levels` (`P4`):
+/// leaf modules (no imports) at level `0`, every importer at `1 + max(dep level)`.
+fn computeLevels(
+  a: AllocRef,
+  modules: &[ModuleNode],
+  topoOrder: &[u32],
+) -> Result<Vec<Vec<u32>>, AllocError> {
+  depth := try Vec<u32>.withCapacity(a, modules.len);
+  i: usize = 0;
+  while (i < modules.len) {
+    _ := try depth.push(0);
+    i = i + 1;
+  }
+
+  maxLevel: u32 = 0;
+  ti: usize = 0;
+  while (ti < topoOrder.len) {
+    const mid := topoOrder[ti];
+    const mIdx := (usize)mid;
+    const edges := modules[mIdx].imports.asSlice();
+    d: u32 = 0;
+    ei: usize = 0;
+    while (ei < edges.len) {
+      if (!edges[ei].isCImport && edges[ei].targetModuleId != ~(u32)0) {
+        const depDepth := depth.asSlice()[(usize)edges[ei].targetModuleId] + 1;
+        if (depDepth > d) {
+          d = depDepth;
+        }
+      }
+      ei = ei + 1;
+    }
+    depth.asMutSlice()[mIdx] = d;
+    if (d > maxLevel) {
+      maxLevel = d;
+    }
+    ti = ti + 1;
+  }
+
+  levels := try Vec<Vec<u32>>.withCapacity(a, (usize)maxLevel + 1);
+  lv: u32 = 0;
+  while (lv <= maxLevel) {
+    _ := try levels.push(Vec<u32>.new(a));
+    lv = lv + 1;
+  }
+
+  // Fill each level in deterministic `ModuleNode.id` order.
+  {
+    const depthSlice := depth.asSlice();
+    lvlMut := levels.asMutSlice();
+    mi: usize = 0;
+    while (mi < modules.len) {
+      const d := depthSlice[mi];
+      _ := try lvlMut[(usize)d].push(modules[mi].id);
+      mi = mi + 1;
+    }
+  }
+  return .Ok(levels);
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point: reachability-only discovery (`M1`–`M6`, `I1`–`I5`, `P4`, `P7`)
+// ---------------------------------------------------------------------------
+fn parsedFromCached(a: AllocRef, cached: &[CachedScanImport]) -> Result<Vec<ParsedImport>, AllocError> {
+  out := try Vec<ParsedImport>.withCapacity(a, cached.len);
+  i: usize = 0;
+  while (i < cached.len) {
+    const ci := &cached[i];
+    const cItems := ci.items.asSlice();
+    items := try Vec<ImportItem>.withCapacity(a, cItems.len);
+    j: usize = 0;
+    while (j < cItems.len) {
+      _ := try items.push((ImportItem){
+        .name = try ByteBuf.fromSlice(a, cItems[j].name.asBytes()),
+        .alias = try ByteBuf.fromSlice(a, cItems[j].alias.asBytes()),
+        .isPublic = cItems[j].isPublic,
+        .line = cItems[j].line,
+        .col = cItems[j].col,
+      });
+      j = j + 1;
+    }
+    aliasCopy := match &ci.aliasName {
+      .Some(value) => Option<ByteBuf>.Some(try ByteBuf.fromSlice(a, value.asBytes())),
+      .None => Option<ByteBuf>.None,
+    };
+    const cNs := ci.usedNamespaceMembers.asSlice();
+    usedNs := try Vec<ByteBuf>.withCapacity(a, cNs.len);
+    nj: usize = 0;
+    while (nj < cNs.len) {
+      _ := try usedNs.push(try ByteBuf.fromSlice(a, cNs[nj].asBytes()));
+      nj = nj + 1;
+    }
+    const tpSlice := ci.targetPath.asBytes();
+    isCImp := false;
+    cAngled := false;
+    cSpec := ByteBuf.new(a);
+    if (tpSlice.len >= 4 && startsWithBytes(tpSlice, "c:\"") && tpSlice[tpSlice.len - 1] == 34) {
+      isCImp = true;
+      cAngled = false;
+      cSpec = try ByteBuf.fromSlice(a, tpSlice[3..tpSlice.len - 1]);
+    } else if (tpSlice.len >= 4 && startsWithBytes(tpSlice, "c:<") && tpSlice[tpSlice.len - 1] == 62) {
+      isCImp = true;
+      cAngled = true;
+      cSpec = try ByteBuf.fromSlice(a, tpSlice[3..tpSlice.len - 1]);
+    }
+    _ := try out.push((ParsedImport){
+      .targetPath = try ByteBuf.fromSlice(a, tpSlice),
+      .aliasName = aliasCopy,
+      .isPublic = ci.isPublic,
+      .items = items,
+      .useWholeNamespace = ci.useWholeNamespace,
+      .usedNamespaceMembers = usedNs,
+      .line = ci.line,
+      .col = ci.col,
+      .isCImport = isCImp,
+      .cHeaderSpec = cSpec,
+      .cHeaderAngled = cAngled,
+    });
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn cachedFromParsed(a: AllocRef, parsed: &[ParsedImport]) -> Result<Vec<CachedScanImport>, AllocError> {
+  out := try Vec<CachedScanImport>.withCapacity(a, parsed.len);
+  i: usize = 0;
+  while (i < parsed.len) {
+    const pi := &parsed[i];
+    const pItems := pi.items.asSlice();
+    items := try Vec<CachedScanImportItem>.withCapacity(a, pItems.len);
+    j: usize = 0;
+    while (j < pItems.len) {
+      _ := try items.push((CachedScanImportItem){
+        .name = try ByteBuf.fromSlice(a, pItems[j].name.asBytes()),
+        .alias = try ByteBuf.fromSlice(a, pItems[j].alias.asBytes()),
+        .isPublic = pItems[j].isPublic,
+        .line = pItems[j].line,
+        .col = pItems[j].col,
+      });
+      j = j + 1;
+    }
+    aliasCopy := match &pi.aliasName {
+      .Some(value) => Option<ByteBuf>.Some(try ByteBuf.fromSlice(a, value.asBytes())),
+      .None => Option<ByteBuf>.None,
+    };
+    const pNs := pi.usedNamespaceMembers.asSlice();
+    usedNs := try Vec<ByteBuf>.withCapacity(a, pNs.len);
+    nj: usize = 0;
+    while (nj < pNs.len) {
+      _ := try usedNs.push(try ByteBuf.fromSlice(a, pNs[nj].asBytes()));
+      nj = nj + 1;
+    }
+    _ := try out.push((CachedScanImport){
+      .targetPath = try ByteBuf.fromSlice(a, pi.targetPath.asBytes()),
+      .aliasName = aliasCopy,
+      .isPublic = pi.isPublic,
+      .items = items,
+      .useWholeNamespace = pi.useWholeNamespace,
+      .usedNamespaceMembers = usedNs,
+      .line = pi.line,
+      .col = pi.col,
+    });
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+owned struct FrontierCandidate {
+  modPath: ByteBuf,
+  fileCand: ByteBuf,
+  modCand: ByteBuf,
+  fileRel: ByteBuf,
+  modRel: ByteBuf,
+  fileStatIdx: usize,
+  modStatIdx: usize,
+  kind: ResolveKind,
+  resolvedId: u32,
+  diagFilePath: ByteBuf,
+  diagActualPath: ByteBuf,
+  readFailed: bool,
+};
+
+fn findFrontierCandidate(cands: &[FrontierCandidate], modPath: &[u8]) -> Option<usize> {
+  i: usize = 0;
+  while (i < cands.len) {
+    if (sameBytes(cands[i].modPath.asBytes(), modPath)) {
+      return .Some(i);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+fn statSingleFile(a: AllocRef, pathBytes: &[u8]) -> Result<Option<StatBatchEntry>, AllocError> {
+  if (pathBytes.len == 0) {
+    return .Ok(.None);
+  }
+  const oneArr: [1]str = { pathBytes };
+  const oneSlice: []const str = { .ptr = &oneArr[0], .len = 1 };
+  res := match fs.statBatch(a, oneSlice) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return .Ok(.None);
+    },
+  };
+  const s := res.asSlice();
+  if (s.len == 1) {
+    return .Ok(.Some(s[0]));
+  }
+  return .Ok(.None);
+}
+
+fn statBatchBufs(a: AllocRef, bufs: &[ByteBuf]) -> Result<Vec<StatBatchEntry>, AllocError> {
+  strs := try Vec<str>.withCapacity(a, bufs.len);
+  i: usize = 0;
+  while (i < bufs.len) {
+    _ := try strs.push(bufs[i].asStr());
+    i = i + 1;
+  }
+  return match fs.statBatch(a, strs.asSlice()) {
+    .Ok(v) => .Ok(v),
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return .Ok(Vec<StatBatchEntry>.new(a));
+    },
+  };
+}
+
+/// Reachability-only DAG discovery parameterized by `isTestBuild` (`computeTokensHashExt` skips
+/// top-level `test "..." [! ...] { ... }` blocks when `!isTestBuild`).
+pub fn discoverWithStdlibMode(
+  a: AllocRef,
+  entryPath: &[u8],
+  rootDirOpt: Option<&[u8]>,
+  stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  isTestBuild: bool,
+  persist: &mut PersistCache,
+) -> Result<ModuleGraphResult, AllocError> {
+  rootDir := match rootDirOpt {
+    .Some(value) => try ByteBuf.fromSlice(a, value),
+    .None => try ByteBuf.fromSlice(a, dirName(entryPath)),
+  };
+  stdlibDir := match stdlibDirOpt {
+    .Some(value) => try ByteBuf.fromSlice(a, value),
+    .None => ByteBuf.new(a),
+  };
+
+  modules := Vec<ModuleNode>.new(a);
+  parsedPerModule := Vec<Vec<ParsedImport>>.new(a);
+  diags := Vec<GraphDiagnostic>.new(a);
+  const useScanCache := persist.isEnabled();
+
+  const entryStatOpt := try statSingleFile(a, entryPath);
+  const entryExists := match entryStatOpt {
+    .Some(value) => value.exists && !value.isDir,
+    .None => false,
+  };
+  if (!entryExists) {
+    msg := try ByteBuf.fromStr(a, "cannot read entry module '");
+    _ := try msg.pushBytes(entryPath);
+    _ := try msg.pushStr("'");
+    _ := try addDiag(a, &mut diags, DiagCode.ModuleNotFound, entryPath, 1, 1, msg);
+    return .Ok((ModuleGraphResult){
+      .graph = (ModuleGraph){
+        .rootDir = rootDir,
+        .stdlibDir = stdlibDir,
+        .entryId = 0,
+        .modules = modules,
+        .levels = Vec<Vec<u32>>.new(a),
+        .topoOrder = Vec<u32>.new(a),
+      },
+      .diagnostics = diags,
+      .ok = false,
+    });
+  }
+
+  entryCanonical := ByteBuf.new(a);
+  if (isTestBuild) {
+    match try canonicalPathForStdlibFile(a, stdlibDir.asBytes(), entryPath) {
+      .Some(value) => { entryCanonical = value; },
+      .None => { entryCanonical = try canonicalPathForEntry(a, rootDir.asBytes(), entryPath); },
+    };
+  } else {
+    entryCanonical = try canonicalPathForEntry(a, rootDir.asBytes(), entryPath);
+  }
+
+  entryLoaded := false;
+  if (useScanCache) {
+    match entryStatOpt {
+      .Some(entryStat) => {
+        const eScanKey := makeVelScanKeyMode(entryPath, debugInfo, isTestBuild);
+        match try persist.tryLoadVelScanWithStat(eScanKey, entryStat) {
+          .Some(cachedScan) => {
+            parsed := try parsedFromCached(a, cachedScan.imports.asSlice());
+            _ := try modules.push((ModuleNode){
+              .id = 0,
+              .canonicalPath = try ByteBuf.fromSlice(a, entryCanonical.asBytes()),
+              .filePath = try ByteBuf.fromSlice(a, entryPath),
+              .isEntry = true,
+              .rawSource = ByteBuf.new(a),
+              .blankedSource = ByteBuf.new(a),
+              .headerEndOffset = cachedScan.headerEndOffset,
+              .tokensHash = cachedScan.tokensHash,
+              .imports = Vec<ModuleImportEdge>.new(a),
+            });
+            _ := try parsedPerModule.push(parsed);
+            entryLoaded = true;
+          },
+          .None => {},
+        };
+      },
+      .None => {},
+    };
+  }
+
+  if (!entryLoaded) {
+    entryRaw := match try readFileBytes(a, entryPath) {
+      .Some(value) => value,
+      .None => {
+        msg := try ByteBuf.fromStr(a, "cannot read entry module '");
+        _ := try msg.pushBytes(entryPath);
+        _ := try msg.pushStr("'");
+        _ := try addDiag(a, &mut diags, DiagCode.ModuleNotFound, entryPath, 1, 1, msg);
+        return .Ok((ModuleGraphResult){
+          .graph = (ModuleGraph){
+            .rootDir = rootDir,
+            .stdlibDir = stdlibDir,
+            .entryId = 0,
+            .modules = modules,
+            .levels = Vec<Vec<u32>>.new(a),
+            .topoOrder = Vec<u32>.new(a),
+          },
+          .diagnostics = diags,
+          .ok = false,
+        });
+      },
+    };
+    const diagsBefore := diags.len();
+    entryImports := Vec<ParsedImport>.new(a);
+    const entryHeaderEnd := try scanImportHeader(a, entryRaw.asBytes(), entryPath, &mut diags, &mut entryImports);
+    const entryHash := computeTokensHashExt(entryRaw.asBytes(), debugInfo, isTestBuild);
+    if (useScanCache && diags.len() == diagsBefore) {
+      match entryStatOpt {
+        .Some(entryStat) => {
+          const eScanKey := makeVelScanKeyMode(entryPath, debugInfo, isTestBuild);
+          cImps := try cachedFromParsed(a, entryImports.asSlice());
+          _ := try persist.storeVelScan(eScanKey, entryStat, entryHeaderEnd, entryHash, cImps.asSlice());
+        },
+        .None => {},
+      };
+    }
+    _ := try modules.push((ModuleNode){
+      .id = 0,
+      .canonicalPath = entryCanonical,
+      .filePath = try ByteBuf.fromSlice(a, entryPath),
+      .isEntry = true,
+      .rawSource = entryRaw,
+      .blankedSource = ByteBuf.new(a),
+      .headerEndOffset = entryHeaderEnd,
+      .tokensHash = entryHash,
+      .imports = Vec<ModuleImportEdge>.new(a),
+    });
+    _ := try parsedPerModule.push(entryImports);
+  }
+
+  // Reachability-only frontier-batched BFS (`M1`, `M3`, `P3`):
+  // Each frontier resolves all newly referenced module paths in ONE `std.fs.statBatch` call
+  // (checking both `<stem>.vel` and `<stem>/mod.vel` for `M3`), reusing `VMS4` hits with zero
+  // file reads / `F_GETPATH` / lexing while preserving exact deterministic ID & diagnostic order!
+  cursor: usize = 0;
+  while (cursor < modules.len()) {
+    const frontierEnd := modules.len();
+
+    // Pass 1: collect unique unresolved target module paths across `cursor..frontierEnd`.
+    cands := Vec<FrontierCandidate>.new(a);
+    statPaths := Vec<ByteBuf>.new(a);
+    fIdx := cursor;
+    while (fIdx < frontierEnd) {
+      const stmtCount := parsedPerModule.asSlice()[fIdx].len();
+      si: usize = 0;
+      while (si < stmtCount) {
+        const isCImp := parsedPerModule.asSlice()[fIdx].asSlice()[si].isCImport;
+        if (isCImp) {
+          si = si + 1;
+          continue;
+        }
+        const targetPath := parsedPerModule.asSlice()[fIdx].asSlice()[si].targetPath.asBytes();
+        const knownMod := match findModuleByPath(modules.asSlice(), targetPath) {
+          .Some(_) => true,
+          .None => false,
+        };
+        const knownCand := match findFrontierCandidate(cands.asSlice(), targetPath) {
+          .Some(_) => true,
+          .None => false,
+        };
+        if (!knownMod && !knownCand) {
+          if (isStdModulePath(targetPath)) {
+            if (stdlibDir.len() == 0) {
+              _ := try cands.push((FrontierCandidate){
+                .modPath = try ByteBuf.fromSlice(a, targetPath),
+                .fileCand = ByteBuf.new(a),
+                .modCand = ByteBuf.new(a),
+                .fileRel = ByteBuf.new(a),
+                .modRel = ByteBuf.new(a),
+                .fileStatIdx = ~(usize)0,
+                .modStatIdx = ~(usize)0,
+                .kind = ResolveKind.StdlibMissing,
+                .resolvedId = ~(u32)0,
+                .diagFilePath = ByteBuf.new(a),
+                .diagActualPath = ByteBuf.new(a),
+                .readFailed = false,
+              });
+            } else {
+              const relStd := stripStdModulePath(targetPath);
+              fileRel := ByteBuf.new(a);
+              fileCand := ByteBuf.new(a);
+              modRel := ByteBuf.new(a);
+              modCand := ByteBuf.new(a);
+              fileStatIdx := ~(usize)0;
+              modStatIdx := ~(usize)0;
+              if (relStd.len == 0) {
+                fileRel = try ByteBuf.fromStr(a, Config.MOD_FILENAME);
+                fileCand = try joinPath(a, stdlibDir.asBytes(), fileRel.asBytes());
+                modRel = try ByteBuf.fromSlice(a, fileRel.asBytes());
+                modCand = try ByteBuf.fromSlice(a, fileCand.asBytes());
+                if (fileCand.len() > 0) {
+                  fileStatIdx = statPaths.len();
+                  _ := try statPaths.push(try ByteBuf.fromSlice(a, fileCand.asBytes()));
+                }
+              } else {
+                stem := try modulePathToRelStem(a, relStd);
+                fileRel = try ByteBuf.fromSlice(a, stem.asBytes());
+                _ := try fileRel.pushStr(Config.SOURCE_EXT);
+                fileCand = try joinPath(a, stdlibDir.asBytes(), fileRel.asBytes());
+
+                modRel = try ByteBuf.fromSlice(a, stem.asBytes());
+                _ := try modRel.push(47);
+                _ := try modRel.pushStr(Config.MOD_FILENAME);
+                modCand = try joinPath(a, stdlibDir.asBytes(), modRel.asBytes());
+
+                if (fileCand.len() > 0) {
+                  fileStatIdx = statPaths.len();
+                  _ := try statPaths.push(try ByteBuf.fromSlice(a, fileCand.asBytes()));
+                }
+                if (modCand.len() > 0) {
+                  modStatIdx = statPaths.len();
+                  _ := try statPaths.push(try ByteBuf.fromSlice(a, modCand.asBytes()));
+                }
+              }
+              _ := try cands.push((FrontierCandidate){
+                .modPath = try ByteBuf.fromSlice(a, targetPath),
+                .fileCand = fileCand,
+                .modCand = modCand,
+                .fileRel = fileRel,
+                .modRel = modRel,
+                .fileStatIdx = fileStatIdx,
+                .modStatIdx = modStatIdx,
+                .kind = ResolveKind.NotFound,
+                .resolvedId = ~(u32)0,
+                .diagFilePath = ByteBuf.new(a),
+                .diagActualPath = ByteBuf.new(a),
+                .readFailed = false,
+              });
+            }
+          } else {
+            stem := try modulePathToRelStem(a, targetPath);
+            fileRel := try ByteBuf.fromSlice(a, stem.asBytes());
+            _ := try fileRel.pushStr(Config.SOURCE_EXT);
+            fileCand := try joinPath(a, rootDir.asBytes(), fileRel.asBytes());
+
+            modRel := try ByteBuf.fromSlice(a, stem.asBytes());
+            _ := try modRel.push(47);
+            _ := try modRel.pushStr(Config.MOD_FILENAME);
+            modCand := try joinPath(a, rootDir.asBytes(), modRel.asBytes());
+
+            fileStatIdx := ~(usize)0;
+            if (fileCand.len() > 0) {
+              fileStatIdx = statPaths.len();
+              _ := try statPaths.push(try ByteBuf.fromSlice(a, fileCand.asBytes()));
+            }
+            modStatIdx := ~(usize)0;
+            if (modCand.len() > 0) {
+              modStatIdx = statPaths.len();
+              _ := try statPaths.push(try ByteBuf.fromSlice(a, modCand.asBytes()));
+            }
+            _ := try cands.push((FrontierCandidate){
+              .modPath = try ByteBuf.fromSlice(a, targetPath),
+              .fileCand = fileCand,
+              .modCand = modCand,
+              .fileRel = fileRel,
+              .modRel = modRel,
+              .fileStatIdx = fileStatIdx,
+              .modStatIdx = modStatIdx,
+              .kind = ResolveKind.NotFound,
+              .resolvedId = ~(u32)0,
+              .diagFilePath = ByteBuf.new(a),
+              .diagActualPath = ByteBuf.new(a),
+              .readFailed = false,
+            });
+          }
+        }
+        si = si + 1;
+      }
+      fIdx = fIdx + 1;
+    }
+
+    // Pass 2: ONE `std.fs.statBatch` over all `2 * cands.len()` paths, then VMS4-or-read!
+    const candCount := cands.len();
+    if (candCount > 0) {
+      stats := try statBatchBufs(a, statPaths.asSlice());
+      const statSlice := stats.asSlice();
+      ci: usize = 0;
+      while (ci < candCount) {
+        const skipStdMissing := cands.asSlice()[ci].kind == ResolveKind.StdlibMissing;
+        if (skipStdMissing) {
+          ci = ci + 1;
+          continue;
+        }
+        const fIdxSt := cands.asSlice()[ci].fileStatIdx;
+        const mIdxSt := cands.asSlice()[ci].modStatIdx;
+        const hasFile := fIdxSt < statSlice.len && statSlice[fIdxSt].exists && !statSlice[fIdxSt].isDir;
+        const hasMod := mIdxSt < statSlice.len && statSlice[mIdxSt].exists && !statSlice[mIdxSt].isDir;
+        if (hasFile && hasMod) {
+          cMut := cands.asMutSlice();
+          cMut[ci].kind = ResolveKind.Ambiguous;
+          cMut[ci].diagFilePath = try ByteBuf.fromSlice(a, cMut[ci].fileCand.asBytes());
+          cMut[ci].diagActualPath = try ByteBuf.fromSlice(a, cMut[ci].modCand.asBytes());
+        } else if (!hasFile && !hasMod) {
+          cMut := cands.asMutSlice();
+          cMut[ci].kind = ResolveKind.NotFound;
+          cMut[ci].diagFilePath = try ByteBuf.fromSlice(a, cMut[ci].fileCand.asBytes());
+          cMut[ci].diagActualPath = try ByteBuf.fromSlice(a, cMut[ci].modCand.asBytes());
+        } else {
+          chosenAbs := hasFile
+            ? (try ByteBuf.fromSlice(a, cands.asSlice()[ci].fileCand.asBytes()))
+            : (try ByteBuf.fromSlice(a, cands.asSlice()[ci].modCand.asBytes()));
+          chosenRel := hasFile
+            ? (try ByteBuf.fromSlice(a, cands.asSlice()[ci].fileRel.asBytes()))
+            : (try ByteBuf.fromSlice(a, cands.asSlice()[ci].modRel.asBytes()));
+          const chosenStat := hasFile ? statSlice[fIdxSt] : statSlice[mIdxSt];
+          chosenModPath := try ByteBuf.fromSlice(a, cands.asSlice()[ci].modPath.asBytes());
+
+          // Fast path: `VMS4` hit verified against `chosenStat` (zero `open`, `read`, `F_GETPATH`, or lexing!).
+          scanHit := false;
+          if (useScanCache) {
+            const scanKey := makeVelScanKeyMode(chosenAbs.asBytes(), debugInfo, isTestBuild);
+            match try persist.tryLoadVelScanWithStat(scanKey, chosenStat) {
+              .Some(cachedScan) => {
+                const newId := (u32)modules.len();
+                parsed := try parsedFromCached(a, cachedScan.imports.asSlice());
+                _ := try modules.push((ModuleNode){
+                  .id = newId,
+                  .canonicalPath = try ByteBuf.fromSlice(a, chosenModPath.asBytes()),
+                  .filePath = try ByteBuf.fromSlice(a, chosenAbs.asBytes()),
+                  .isEntry = false,
+                  .rawSource = ByteBuf.new(a),
+                  .blankedSource = ByteBuf.new(a),
+                  .headerEndOffset = cachedScan.headerEndOffset,
+                  .tokensHash = cachedScan.tokensHash,
+                  .imports = Vec<ModuleImportEdge>.new(a),
+                });
+                _ := try parsedPerModule.push(parsed);
+                cMut2 := cands.asMutSlice();
+                cMut2[ci].kind = ResolveKind.Found;
+                cMut2[ci].resolvedId = newId;
+                scanHit = true;
+              },
+              .None => {},
+            };
+          }
+
+          if (!scanHit) {
+            // `M3`: verify exact on-disk casing via `F_GETPATH` on Darwin before trusting/caching.
+            caseMismatchPath: Option<ByteBuf> = .None;
+            match try exactOnDiskPath(a, chosenAbs.asBytes()) {
+              .Some(diskPath) => {
+                if (!matchesExactSuffix(diskPath.asBytes(), chosenRel.asBytes())) {
+                  caseMismatchPath = .Some(diskPath);
+                }
+              },
+              .None => {},
+            };
+            match caseMismatchPath {
+              .Some(actualDisk) => {
+                cMut2 := cands.asMutSlice();
+                cMut2[ci].kind = ResolveKind.CaseMismatch;
+                cMut2[ci].diagFilePath = chosenAbs;
+                cMut2[ci].diagActualPath = actualDisk;
+              },
+              .None => {
+                match try readFileBytes(a, chosenAbs.asBytes()) {
+                  .Some(depRaw) => {
+                    const newId := (u32)modules.len();
+                    const diagsBefore := diags.len();
+                    depImports := Vec<ParsedImport>.new(a);
+                    const depHeaderEnd := try scanImportHeader(
+                      a,
+                      depRaw.asBytes(),
+                      chosenAbs.asBytes(),
+                      &mut diags,
+                      &mut depImports
+                    );
+                    const depHash := computeTokensHashExt(depRaw.asBytes(), debugInfo, isTestBuild);
+                    if (useScanCache && diags.len() == diagsBefore) {
+                      const scanKey := makeVelScanKeyMode(chosenAbs.asBytes(), debugInfo, isTestBuild);
+                      cImps := try cachedFromParsed(a, depImports.asSlice());
+                      _ := try persist.storeVelScan(scanKey, chosenStat, depHeaderEnd, depHash, cImps.asSlice());
+                    }
+                    _ := try modules.push((ModuleNode){
+                      .id = newId,
+                      .canonicalPath = chosenModPath,
+                      .filePath = chosenAbs,
+                      .isEntry = false,
+                      .rawSource = depRaw,
+                      .blankedSource = ByteBuf.new(a),
+                      .headerEndOffset = depHeaderEnd,
+                      .tokensHash = depHash,
+                      .imports = Vec<ModuleImportEdge>.new(a),
+                    });
+                    _ := try parsedPerModule.push(depImports);
+                    cMut2 := cands.asMutSlice();
+                    cMut2[ci].kind = ResolveKind.Found;
+                    cMut2[ci].resolvedId = newId;
+                  },
+                  .None => {
+                    cMut2 := cands.asMutSlice();
+                    cMut2[ci].kind = ResolveKind.Found;
+                    cMut2[ci].readFailed = true;
+                    cMut2[ci].diagFilePath = chosenAbs;
+                  },
+                };
+              },
+            };
+          }
+        }
+        ci = ci + 1;
+      }
+    }
+
+    // Pass 3: deterministic edge construction, collision checks (`I5`), and resolution diagnostics.
+    while (cursor < frontierEnd) {
+      curFilePath := try ByteBuf.fromSlice(a, modules.asSlice()[cursor].filePath.asBytes());
+      boundNames := Vec<ByteBuf>.new(a);
+      resolvedEdges := Vec<ModuleImportEdge>.new(a);
+
+      const stmtCount := parsedPerModule.asSlice()[cursor].len();
+      si: usize = 0;
+      while (si < stmtCount) {
+        stmtTargetPath := ByteBuf.new(a);
+        stmtLine: u32 = 0;
+        stmtCol: u32 = 0;
+        stmtIsPublic := false;
+        stmtUseWhole := false;
+        stmtIsCImport := false;
+        stmtCHeaderAngled := false;
+        stmtCHeaderSpec := ByteBuf.new(a);
+        stmtAlias: Option<ByteBuf> = .None;
+        stmtUsedMembers := Vec<ByteBuf>.new(a);
+        stmtItems := Vec<ImportItem>.new(a);
+        {
+          const stmt := &parsedPerModule.asSlice()[cursor].asSlice()[si];
+          stmtTargetPath = try ByteBuf.fromSlice(a, stmt.targetPath.asBytes());
+          stmtLine = stmt.line;
+          stmtCol = stmt.col;
+          stmtIsPublic = stmt.isPublic;
+          stmtUseWhole = stmt.useWholeNamespace;
+          stmtIsCImport = stmt.isCImport;
+          stmtCHeaderAngled = stmt.cHeaderAngled;
+          stmtCHeaderSpec = try ByteBuf.fromSlice(a, stmt.cHeaderSpec.asBytes());
+          match &stmt.aliasName {
+            .Some(value) => {
+              stmtAlias = .Some(try ByteBuf.fromSlice(a, value.asBytes()));
+            },
+            .None => {},
+          };
+          const rawNs := stmt.usedNamespaceMembers.asSlice();
+          nsi: usize = 0;
+          while (nsi < rawNs.len) {
+            _ := try stmtUsedMembers.push(try ByteBuf.fromSlice(a, rawNs[nsi].asBytes()));
+            nsi = nsi + 1;
+          }
+          const rawItems := stmt.items.asSlice();
+          ii: usize = 0;
+          while (ii < rawItems.len) {
+            _ := try stmtItems.push(try copyImportItem(a, &rawItems[ii]));
+            ii = ii + 1;
+          }
+        }
+
+        // Check local binding collisions (`I5`): namespace alias and named item aliases.
+        match &stmtAlias {
+          .Some(aliasBytes) => {
+            if (containsBytes(boundNames.asSlice(), aliasBytes.asBytes())) {
+              msg := try ByteBuf.fromStr(a, "duplicate local import binding '");
+              _ := try msg.pushBytes(aliasBytes.asBytes());
+              _ := try msg.pushStr("' (use 'as' to rename)");
+              _ := try addDiag(
+                a,
+                &mut diags,
+                DiagCode.ImportNameCollision,
+                curFilePath.asBytes(),
+                stmtLine,
+                stmtCol,
+                msg
+              );
+            } else {
+              _ := try boundNames.push(try ByteBuf.fromSlice(a, aliasBytes.asBytes()));
+            }
+          },
+          .None => {},
+        };
+        {
+          const itemsSlice := stmtItems.asSlice();
+          bi: usize = 0;
+          while (bi < itemsSlice.len) {
+            const itemAlias := itemsSlice[bi].alias.asBytes();
+            if (containsBytes(boundNames.asSlice(), itemAlias)) {
+              msg := try ByteBuf.fromStr(a, "duplicate local import binding '");
+              _ := try msg.pushBytes(itemAlias);
+              _ := try msg.pushStr("' (use 'as' to rename)");
+              _ := try addDiag(
+                a,
+                &mut diags,
+                DiagCode.ImportNameCollision,
+                curFilePath.asBytes(),
+                itemsSlice[bi].line,
+                itemsSlice[bi].col,
+                msg
+              );
+            } else {
+              _ := try boundNames.push(try ByteBuf.fromSlice(a, itemAlias));
+            }
+            bi = bi + 1;
+          }
+        }
+
+        targetIdOpt := stmtIsCImport
+          ? Option<u32>.Some(~(u32)0)
+          : findModuleByPath(modules.asSlice(), stmtTargetPath.asBytes());
+        const isTargetMissing := match targetIdOpt {
+          .Some(_) => false,
+          .None => true,
+        };
+        if (!stmtIsCImport && isTargetMissing) {
+          match findFrontierCandidate(cands.asSlice(), stmtTargetPath.asBytes()) {
+            .Some(ci) => {
+              const cand := &cands.asSlice()[ci];
+              match cand.kind {
+                ResolveKind.Found => {
+                  if (cand.readFailed) {
+                    msg := try ByteBuf.fromStr(a, "cannot read module file '");
+                    _ := try msg.pushBytes(cand.diagFilePath.asBytes());
+                    _ := try msg.pushStr("'");
+                    _ := try addDiag(a, &mut diags, DiagCode.ModuleNotFound, curFilePath.asBytes(), stmtLine, stmtCol, msg);
+                  } else {
+                    targetIdOpt = .Some(cand.resolvedId);
+                  }
+                },
+                ResolveKind.NotFound => {
+                  msg := try ByteBuf.fromStr(a, "module '");
+                  _ := try msg.pushBytes(stmtTargetPath.asBytes());
+                  _ := try msg.pushStr("' not found (expected '");
+                  _ := try msg.pushBytes(cand.diagFilePath.asBytes());
+                  _ := try msg.pushStr("' or '");
+                  _ := try msg.pushBytes(cand.diagActualPath.asBytes());
+                  _ := try msg.pushStr("')");
+                  _ := try addDiag(a, &mut diags, DiagCode.ModuleNotFound, curFilePath.asBytes(), stmtLine, stmtCol, msg);
+                },
+                ResolveKind.Ambiguous => {
+                  msg := try ByteBuf.fromStr(a, "ambiguous module '");
+                  _ := try msg.pushBytes(stmtTargetPath.asBytes());
+                  _ := try msg.pushStr("': both '");
+                  _ := try msg.pushBytes(cand.diagFilePath.asBytes());
+                  _ := try msg.pushStr("' and '");
+                  _ := try msg.pushBytes(cand.diagActualPath.asBytes());
+                  _ := try msg.pushStr("' exist");
+                  _ := try addDiag(a, &mut diags, DiagCode.AmbiguousModuleFile, curFilePath.asBytes(), stmtLine, stmtCol, msg);
+                },
+                ResolveKind.CaseMismatch => {
+                  msg := try ByteBuf.fromStr(a, "module '");
+                  _ := try msg.pushBytes(stmtTargetPath.asBytes());
+                  _ := try msg.pushStr("' path casing mismatch: expected '");
+                  _ := try msg.pushBytes(cand.diagFilePath.asBytes());
+                  _ := try msg.pushStr("', found '");
+                  _ := try msg.pushBytes(cand.diagActualPath.asBytes());
+                  _ := try msg.pushStr("' on disk");
+                  _ := try addDiag(a, &mut diags, DiagCode.ModuleCaseMismatch, curFilePath.asBytes(), stmtLine, stmtCol, msg);
+                },
+                ResolveKind.StdlibMissing => {
+                  msg := try ByteBuf.fromStr(a, "standard library module '");
+                  _ := try msg.pushBytes(stmtTargetPath.asBytes());
+                  _ := try msg.pushStr("' could not be resolved because no stdlib directory was found (pass '--stdlib <dir>')");
+                  _ := try addDiag(a, &mut diags, DiagCode.StdlibNotFound, curFilePath.asBytes(), stmtLine, stmtCol, msg);
+                },
+              };
+            },
+            .None => {},
+          };
+        }
+
+        match targetIdOpt {
+          .Some(targetId) => {
+            mergeIdx: Option<usize> = .None;
+            const stmtHasNoAlias := match &stmtAlias {
+              .Some(_) => false,
+              .None => true,
+            };
+            {
+              const edgesView := resolvedEdges.asSlice();
+              ei: usize = 0;
+              while (ei < edgesView.len) {
+                const sameTarget := stmtIsCImport
+                  ? (edgesView[ei].isCImport && sameBytes(edgesView[ei].targetPath.asBytes(), stmtTargetPath.asBytes()))
+                  : (!edgesView[ei].isCImport && edgesView[ei].targetModuleId == targetId);
+                const edgeHasNoAlias := match &edgesView[ei].aliasName {
+                  .Some(_) => false,
+                  .None => true,
+                };
+                if (sameTarget && (edgeHasNoAlias || stmtHasNoAlias)) {
+                  mergeIdx = .Some(ei);
+                  break;
+                }
+                ei = ei + 1;
+              }
+            }
+            match mergeIdx {
+              .Some(idx) => {
+                const hadAlias := match &resolvedEdges.asSlice()[idx].aliasName {
+                  .Some(_) => true,
+                  .None => false,
+                };
+                const hasNewAlias := !stmtHasNoAlias;
+                if (!hadAlias) {
+                  match stmtAlias {
+                    .Some(newAlias) => {
+                      edgesMut := resolvedEdges.asMutSlice();
+                      oldAl := replace<Option<ByteBuf>>(&mut edgesMut[idx].aliasName, Option<ByteBuf>.Some(newAlias));
+                      _ := &oldAl;
+                      edgesMut[idx].aliasIsPublic = stmtIsPublic;
+                      edgesMut[idx].useWholeNamespace = stmtUseWhole;
+                      oldNs := replace<Vec<ByteBuf>>(&mut edgesMut[idx].usedNamespaceMembers, stmtUsedMembers);
+                      _ := &oldNs;
+                    },
+                    .None => {},
+                  };
+                } else if (hasNewAlias) {
+                  edgesMut := resolvedEdges.asMutSlice();
+                  if (stmtIsPublic) {
+                    edgesMut[idx].aliasIsPublic = true;
+                  }
+                  if (stmtUseWhole) {
+                    edgesMut[idx].useWholeNamespace = true;
+                  }
+                  const addNs := stmtUsedMembers.asSlice();
+                  ui: usize = 0;
+                  while (ui < addNs.len) {
+                    const ms := addNs[ui].asBytes();
+                    if (!containsBytes(edgesMut[idx].usedNamespaceMembers.asSlice(), ms)) {
+                      _ := try edgesMut[idx].usedNamespaceMembers.push(try ByteBuf.fromSlice(a, ms));
+                    }
+                    ui = ui + 1;
+                  }
+                  sortBytesList(a, &mut edgesMut[idx].usedNamespaceMembers);
+                }
+                edgesMut := resolvedEdges.asMutSlice();
+                const addItems := stmtItems.asSlice();
+                ai: usize = 0;
+                while (ai < addItems.len) {
+                  _ := try edgesMut[idx].items.push(try copyImportItem(a, &addItems[ai]));
+                  ai = ai + 1;
+                }
+              },
+              .None => {
+                _ := try resolvedEdges.push((ModuleImportEdge){
+                  .targetModuleId = targetId,
+                  .targetPath = stmtTargetPath,
+                  .aliasName = stmtAlias,
+                  .aliasIsPublic = stmtIsPublic,
+                  .items = stmtItems,
+                  .useWholeNamespace = stmtUseWhole,
+                  .usedNamespaceMembers = stmtUsedMembers,
+                  .line = stmtLine,
+                  .col = stmtCol,
+                  .isCImport = stmtIsCImport,
+                  .cHeaderSpec = stmtCHeaderSpec,
+                  .cHeaderAngled = stmtCHeaderAngled,
+                });
+              },
+            };
+          },
+          .None => {},
+        };
+        si = si + 1;
+      }
+
+      oldImps := replace<Vec<ModuleImportEdge>>(&mut modules.asMutSlice()[cursor].imports, resolvedEdges);
+      _ := &oldImps;
+      cursor = cursor + 1;
+    }
+  }
+
+  // Run 3-color DFS cycle detection + topological order (`M4`, `M5`).
+  const modCount := modules.len();
+  colors := try Vec<u8>.withCapacity(a, modCount);
+  ci: usize = 0;
+  while (ci < modCount) {
+    _ := try colors.push(0);
+    ci = ci + 1;
+  }
+  stack := Vec<u32>.new(a);
+  topoOrder := Vec<u32>.new(a);
+  const hasCycle := try dfsTopo(a, 0, modules.asSlice(), &mut colors, &mut stack, &mut topoOrder, &mut diags);
+
+  levels := (!hasCycle && diags.len() == 0)
+  ? (try computeLevels(a, modules.asSlice(), topoOrder.asSlice()))
+  : Vec<Vec<u32>>.new(a);
+
+  const ok := !hasCycle && diags.len() == 0;
+  return .Ok((ModuleGraphResult){
+    .graph = (ModuleGraph){
+      .rootDir = rootDir,
+      .stdlibDir = stdlibDir,
+      .entryId = 0,
+      .modules = modules,
+      .levels = levels,
+      .topoOrder = topoOrder,
+    },
+    .diagnostics = diags,
+    .ok = ok,
+  });
+}
+
+/// Reachability-only DAG discovery with frontier-batched `std.fs.statBatch`, `VMS4`
+/// stat-memoized per-file scanning, and optional `--stdlib` root for `std.*` imports.
+pub fn discoverWithStdlib(
+  a: AllocRef,
+  entryPath: &[u8],
+  rootDirOpt: Option<&[u8]>,
+  stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  persist: &mut PersistCache,
+) -> Result<ModuleGraphResult, AllocError> {
+  return discoverWithStdlibMode(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, false, persist);
+}
+
+/// Reachability-only DAG discovery with frontier-batched `std.fs.statBatch` and `VMS4`
+/// stat-memoized per-file scanning (`M1`–`M4`, `I1`–`I2`, `P3`, `P4`, `P7`).
+pub fn discoverWithCache(
+  a: AllocRef,
+  entryPath: &[u8],
+  rootDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  persist: &mut PersistCache,
+) -> Result<ModuleGraphResult, AllocError> {
+  return discoverWithStdlib(a, entryPath, rootDirOpt, Option<&[u8]>.None, debugInfo, persist);
+}
+
+/// Discovers the reachable `vel` module DAG starting from `entryPath` (absolute path) anchored at
+/// `rootDirOpt` (defaulting to `dirName(entryPath)`). Unreachable files are never stat'd or read.
+pub fn discover(
+  a: AllocRef,
+  entryPath: &[u8],
+  rootDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+) -> Result<ModuleGraphResult, AllocError> {
+  noPersist := PersistCache.disabled(a);
+  return discoverWithCache(a, entryPath, rootDirOpt, debugInfo, &mut noPersist);
+}
+
+/// Discovers and merges the project DAG rooted at `entryPath` and the test-runner DAG rooted at
+/// `runnerPath` (`M1`, `M4`, `M5`).
+///
+/// Shared modules (including `std.*`) are deduplicated into a single `ModuleNode`. The runner
+/// entry module is the SOLE `isEntry = true` module (owning unmangled `main`); `entryPath` has
+/// `isEntry = false` so any `main` in the user's module is mangled harmlessly.
+pub fn discoverWithTestRunner(
+  a: AllocRef,
+  entryPath: &[u8],
+  runnerPath: &[u8],
+  runnerRootDirOpt: Option<&[u8]>,
+  runnerCanonicalOverride: Option<&[u8]>,
+  rootDirOpt: Option<&[u8]>,
+  stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  persist: &mut PersistCache,
+) -> Result<TestGraphResult, AllocError> {
+  projRes := try discoverWithStdlibMode(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist);
+  if (!projRes.ok) {
+    return .Ok((TestGraphResult){ .result = projRes, .projModCount = 0 });
+  }
+  runRes := try discoverWithStdlibMode(a, runnerPath, runnerRootDirOpt, stdlibDirOpt, debugInfo, true, persist);
+  if (!runRes.ok) {
+    return .Ok((TestGraphResult){ .result = runRes, .projModCount = 0 });
+  }
+
+  merged := replace<Vec<ModuleNode>>(&mut projRes.graph.modules, Vec<ModuleNode>.new(a));
+  projRootDir := replace<ByteBuf>(&mut projRes.graph.rootDir, ByteBuf.new(a));
+  projStdlibDir := replace<ByteBuf>(&mut projRes.graph.stdlibDir, ByteBuf.new(a));
+  const projModCount := merged.len();
+  {
+    mergedMut0 := merged.asMutSlice();
+    pi: usize = 0;
+    while (pi < mergedMut0.len) {
+      mergedMut0[pi].isEntry = false;
+      pi = pi + 1;
+    }
+  }
+
+  runMods := replace<Vec<ModuleNode>>(&mut runRes.graph.modules, Vec<ModuleNode>.new(a));
+  const runOrigCount := runMods.len();
+  const runEntryId := runRes.graph.entryId;
+  idMap := try Vec<u32>.withCapacity(a, runOrigCount);
+  ri: usize = 0;
+  while (ri < runOrigCount) {
+    _ := try idMap.push(~(u32)0);
+    ri = ri + 1;
+  }
+
+  // Reverse `runMods` so popping yields original indices `0..runOrigCount - 1` in O(N) time.
+  revRunMods := try Vec<ModuleNode>.withCapacity(a, runOrigCount);
+  while (runMods.len() > 0) {
+    match runMods.pop() {
+      .Some(m) => { _ := try revRunMods.push(m); },
+      .None => {},
+    };
+  }
+
+  mergedEntryId: u32 = 0;
+  origIdx: usize = 0;
+  while (revRunMods.len() > 0) {
+    rm := match revRunMods.pop() {
+      .Some(m) => m,
+      .None => { break; },
+    };
+    const isRunnerEntry := (u32)origIdx == runEntryId;
+    match findModuleByFilePath(merged.asSlice(), rm.filePath.asBytes()) {
+      .Some(existingId) => {
+        idMap.asMutSlice()[origIdx] = existingId;
+        if (isRunnerEntry) {
+          merged.asMutSlice()[(usize)existingId].isEntry = true;
+          mergedEntryId = existingId;
+        }
+        discardedRm := rm;
+        _ := &discardedRm;
+      },
+      .None => {
+        canon := replace<ByteBuf>(&mut rm.canonicalPath, ByteBuf.new(a));
+        if (isRunnerEntry) {
+          match runnerCanonicalOverride {
+            .Some(value) => {
+              oldC := replace<ByteBuf>(&mut canon, try ByteBuf.fromSlice(a, value));
+              _ := &oldC;
+            },
+            .None => {},
+          };
+        }
+        const canonExists := match findModuleByPath(merged.asSlice(), canon.asBytes()) {
+          .Some(_) => true,
+          .None => false,
+        };
+        if (canonExists) {
+          alt := ByteBuf.new(a);
+          if (isRunnerEntry) {
+            oldA := replace<ByteBuf>(&mut alt, try ByteBuf.fromStr(a, "__vel_test_runner"));
+            _ := &oldA;
+          } else {
+            oldA := replace<ByteBuf>(&mut alt, try ByteBuf.fromStr(a, "__vel_runner_"));
+            _ := &oldA;
+            _ := try alt.pushBytes(canon.asBytes());
+          }
+          while (match findModuleByPath(merged.asSlice(), alt.asBytes()) { .Some(_) => true, .None => false }) {
+            _ := try alt.push(95);
+          }
+          oldC2 := replace<ByteBuf>(&mut canon, alt);
+          _ := &oldC2;
+        }
+        const newId := (u32)merged.len();
+        rm.id = newId;
+        oldRmC := replace<ByteBuf>(&mut rm.canonicalPath, canon);
+        _ := &oldRmC;
+        rm.isEntry = isRunnerEntry;
+        if (isRunnerEntry) {
+          mergedEntryId = newId;
+        }
+        idMap.asMutSlice()[origIdx] = newId;
+        _ := try merged.push(rm);
+      },
+    };
+    origIdx = origIdx + 1;
+  }
+
+  // Remap runner-side import edges to merged module IDs.
+  const totalCount := merged.len();
+  {
+    const idMapSlice := idMap.asSlice();
+    mMut := merged.asMutSlice();
+    mi := projModCount;
+    while (mi < totalCount) {
+      edgesMut := mMut[mi].imports.asMutSlice();
+      ei: usize = 0;
+      while (ei < edgesMut.len) {
+        if (!edgesMut[ei].isCImport && edgesMut[ei].targetModuleId != ~(u32)0) {
+          const oldU := (usize)edgesMut[ei].targetModuleId;
+          if (oldU < idMapSlice.len) {
+            edgesMut[ei].targetModuleId = idMapSlice[oldU];
+          }
+        }
+        ei = ei + 1;
+      }
+      mi = mi + 1;
+    }
+  }
+
+  // Recompute topological order and parallel levels across the combined multi-root DAG.
+  diags := Vec<GraphDiagnostic>.new(a);
+  colors := try Vec<u8>.withCapacity(a, totalCount);
+  ci: usize = 0;
+  while (ci < totalCount) {
+    _ := try colors.push(0);
+    ci = ci + 1;
+  }
+  stack := Vec<u32>.new(a);
+  topoOrder := Vec<u32>.new(a);
+  hasCycle := false;
+  if (totalCount > 0) {
+    if (try dfsTopo(a, 0, merged.asSlice(), &mut colors, &mut stack, &mut topoOrder, &mut diags)) {
+      hasCycle = true;
+    }
+    if (colors.asSlice()[(usize)mergedEntryId] == 0) {
+      if (try dfsTopo(a, mergedEntryId, merged.asSlice(), &mut colors, &mut stack, &mut topoOrder, &mut diags)) {
+        hasCycle = true;
+      }
+    }
+    rem: usize = 0;
+    while (rem < totalCount) {
+      if (colors.asSlice()[rem] == 0) {
+        if (try dfsTopo(a, (u32)rem, merged.asSlice(), &mut colors, &mut stack, &mut topoOrder, &mut diags)) {
+          hasCycle = true;
+        }
+      }
+      rem = rem + 1;
+    }
+  }
+
+  levels := (!hasCycle && diags.len() == 0)
+  ? (try computeLevels(a, merged.asSlice(), topoOrder.asSlice()))
+  : Vec<Vec<u32>>.new(a);
+  const ok := !hasCycle && diags.len() == 0;
+  return .Ok((TestGraphResult){
+    .result = (ModuleGraphResult){
+      .graph = (ModuleGraph){
+        .rootDir = projRootDir,
+        .stdlibDir = projStdlibDir,
+        .entryId = mergedEntryId,
+        .modules = merged,
+        .levels = levels,
+        .topoOrder = topoOrder,
+      },
+      .diagnostics = diags,
+      .ok = ok,
+    },
+    .projModCount = projModCount,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// `--dump=graph` formatter (`D1`)
+// ---------------------------------------------------------------------------
+/// Formats `graph` as a deterministic, human-readable text dump for `--dump=graph` (`D1`).
+pub fn formatGraph(a: AllocRef, graph: &ModuleGraph) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, "=== Module Graph (root: ");
+  _ := try out.pushBytes(graph.rootDir.asBytes());
+  _ := try out.pushStr(") ===\n");
+
+  const mods := graph.modules.asSlice();
+  i: usize = 0;
+  while (i < mods.len) {
+    const m := &mods[i];
+    _ := try out.pushStr("  [");
+    _ := try appendDecimalU32(&mut out, m.id);
+    _ := try out.pushStr("] ");
+    _ := try out.pushBytes(m.canonicalPath.asBytes());
+    if (m.isEntry) {
+      _ := try out.pushStr(" (entry)");
+    }
+    _ := try out.pushStr(" -> ");
+    _ := try out.pushBytes(m.filePath.asBytes());
+    _ := try out.pushStr("\n");
+
+    const edges := m.imports.asSlice();
+    ei: usize = 0;
+    while (ei < edges.len) {
+      const e := &edges[ei];
+      _ := try out.pushStr("      ");
+      if (e.aliasIsPublic) {
+        _ := try out.pushStr("pub ");
+      }
+      if (e.isCImport) {
+        _ := try out.pushStr("import c ");
+        if (e.cHeaderAngled) {
+          _ := try out.pushStr("<");
+          _ := try out.pushBytes(e.cHeaderSpec.asBytes());
+          _ := try out.pushStr(">");
+        } else {
+          _ := try out.pushStr("\"");
+          _ := try out.pushBytes(e.cHeaderSpec.asBytes());
+          _ := try out.pushStr("\"");
+        }
+        if (e.targetModuleId != ~(u32)0) {
+          _ := try out.pushStr(" [");
+          _ := try appendDecimalU32(&mut out, e.targetModuleId);
+          _ := try out.pushStr("]");
+        } else {
+          _ := try out.pushStr(" [c-header]");
+        }
+      } else {
+        _ := try out.pushStr("import ");
+        _ := try out.pushBytes(e.targetPath.asBytes());
+        _ := try out.pushStr(" [");
+        _ := try appendDecimalU32(&mut out, e.targetModuleId);
+        _ := try out.pushStr("]");
+      }
+      match &e.aliasName {
+        .Some(al) => {
+          _ := try out.pushStr(" as ");
+          _ := try out.pushBytes(al.asBytes());
+        },
+        .None => {},
+      };
+      const items := e.items.asSlice();
+      if (items.len > 0) {
+        _ := try out.pushStr(" { ");
+        ii: usize = 0;
+        while (ii < items.len) {
+          if (ii > 0) {
+            _ := try out.pushStr(", ");
+          }
+          if (items[ii].isPublic) {
+            _ := try out.pushStr("pub ");
+          }
+          _ := try out.pushBytes(items[ii].name.asBytes());
+          if (!sameBytes(items[ii].name.asBytes(), items[ii].alias.asBytes())) {
+            _ := try out.pushStr(" as ");
+            _ := try out.pushBytes(items[ii].alias.asBytes());
+          }
+          ii = ii + 1;
+        }
+        _ := try out.pushStr(" }");
+      }
+      _ := try out.pushStr("\n");
+      ei = ei + 1;
+    }
+    i = i + 1;
+  }
+
+  const levels := graph.levels.asSlice();
+  if (levels.len > 0) {
+    _ := try out.pushStr("Topological levels:\n");
+    li: usize = 0;
+    while (li < levels.len) {
+      _ := try out.pushStr("  L");
+      _ := try appendDecimalU32(&mut out, (u32)li);
+      _ := try out.pushStr(": ");
+      const lv := levels[li].asSlice();
+      mi: usize = 0;
+      while (mi < lv.len) {
+        if (mi > 0) {
+          _ := try out.pushStr(", ");
+        }
+        _ := try out.pushBytes(mods[(usize)lv[mi]].canonicalPath.asBytes());
+        mi = mi + 1;
+      }
+      _ := try out.pushStr("\n");
+      li = li + 1;
+    }
+  }
+  return .Ok(out);
+}
+
+test "lang.module_graph multi-file DAG, topological levels, C imports, stdlib, and VMS4 scan cache" {
+  a := testAlloc();
+  expectTrue(isValidModulePath("a.b_1.c"));
+  expectFalse(isValidModulePath(""));
+  expectFalse(isValidModulePath("a..b"));
+  expectFalse(isValidModulePath("1bad"));
+  expectTrue(isStdModulePath("std"));
+  expectTrue(isStdModulePath("std.math"));
+  expectFalse(isStdModulePath("stdio"));
+  expectStrEqual(stripStdModulePath("std.math.vec"), "math.vec");
+  expectStrEqual(stripStdModulePath("std"), "");
+
+  // Position-insensitive + test-block-aware token hashing.
+  srcA: str = "pub fn f() -> i32 { return 1; }\ntest \"t\" { x := 1; }\n";
+  srcB: str = "// comment\n\npub fn f() -> i32 {   return 1; }\ntest \"t\" { x := 999; }\n";
+  expectTrue(ContentHash.equals(computeTokensHashExt(srcA, false, false), computeTokensHashExt(srcB, false, false)));
+  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, false, true), computeTokensHashExt(srcB, false, true)));
+  expectFalse(ContentHash.equals(computeTokensHashExt(srcA, true, false), computeTokensHashExt(srcB, true, false)));
+
+  td := expectOk(tempDir());
+  srcDir := expectOk(td.join("src"));
+  subDir := expectOk(td.join("src/sub"));
+  stdDir := expectOk(td.join("stdlib"));
+  cacheDir := expectOk(td.join("cache"));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, subDir.asStr()));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, stdDir.asStr()));
+
+  mainFile := expectOk(td.join("src/main.vel"));
+  utilFile := expectOk(td.join("src/util.vel"));
+  subModFile := expectOk(td.join("src/sub/mod.vel"));
+  leafFile := expectOk(td.join("src/leaf.vel"));
+  stdMathFile := expectOk(td.join("stdlib/math.vel"));
+
+  _ := expectOk<bool, FsError>(fs.writeFile(
+    a,
+    mainFile.asStr(),
+    "import util\nimport sub as S\nimport sub { helper as subHelp }\nimport std.math { add }\nimport c <stdio.h>;\nimport c \"my-lib.h\" as mylib\nfn main() -> i32 { return util.run() + S.ping() + subHelp() + add(1, 2); }\n"
+    ));
+  _ := expectOk<bool, FsError>(fs.writeFile(
+    a,
+    utilFile.asStr(),
+    "import leaf\npub fn run() -> i32 { return leaf.val(); }\n"
+    ));
+  _ := expectOk<bool, FsError>(fs.writeFile(
+    a,
+    subModFile.asStr(),
+    "import leaf\npub fn ping() -> i32 { return leaf.val(); }\npub fn helper() -> i32 { return 3; }\n"
+    ));
+  _ := expectOk<bool, FsError>(fs.writeFile(
+    a,
+    leafFile.asStr(),
+    "pub fn val() -> i32 { return 7; }\n"
+    ));
+  _ := expectOk<bool, FsError>(fs.writeFile(
+    a,
+    stdMathFile.asStr(),
+    "pub fn add(x: i32, y: i32) -> i32 { return x + y; }\n"
+    ));
+
+  // Cold discovery with PersistCache (populates VMS4 scan cache).
+  {
+    pc := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()));
+    res := expectOk(discoverWithStdlib(
+      a,
+      mainFile.asBytes(),
+      Option<&[u8]>.Some(srcDir.asBytes()),
+      Option<&[u8]>.Some(stdDir.asBytes()),
+      false,
+      &mut pc
+      ));
+    expectTrue(res.ok);
+    expectEqual<usize>(res.diagnostics.len(), 0);
+    // 5 modules: main, util, sub, std.math, leaf
+    expectEqual<usize>(res.graph.modules.len(), 5);
+    expectEqual<usize>(res.graph.levels.len(), 3);
+    // Level 0: std.math and leaf (leaf modules)
+    expectEqual<usize>(res.graph.levels.asSlice()[0].len(), 2);
+    // Level 1: util and sub
+    expectEqual<usize>(res.graph.levels.asSlice()[1].len(), 2);
+    // Level 2: main
+    expectEqual<usize>(res.graph.levels.asSlice()[2].len(), 1);
+    expectEqual<u32>(res.graph.levels.asSlice()[2].asSlice()[0], 0);
+
+    // Verify merged `sub` edge (alias `S` + item `helper as subHelp`), namespace uses, and C imports!
+    const mainEdges := res.graph.modules.asSlice()[0].imports.asSlice();
+    expectEqual<usize>(mainEdges.len, 5); // util, sub (merged), std.math, c:<stdio.h>, c:"my-lib.h"
+    expectEqual<usize>(mainEdges[0].usedNamespaceMembers.len(), 1);
+    expectStrEqual(mainEdges[0].usedNamespaceMembers.asSlice()[0].asStr(), "run");
+    expectEqual<usize>(mainEdges[1].items.len(), 1);
+    expectStrEqual(mainEdges[1].items.asSlice()[0].alias.asStr(), "subHelp");
+    expectTrue(mainEdges[3].isCImport);
+    expectTrue(mainEdges[3].cHeaderAngled);
+    expectStrEqual(mainEdges[3].cHeaderSpec.asStr(), "stdio.h");
+    expectStrEqual(mainEdges[3].targetPath.asStr(), "c:<stdio.h>");
+    expectTrue(mainEdges[4].isCImport);
+    expectFalse(mainEdges[4].cHeaderAngled);
+    expectStrEqual(mainEdges[4].cHeaderSpec.asStr(), "my-lib.h");
+
+    dump := expectOk(formatGraph(a, &res.graph));
+    expectTrue(dump.len() > 0);
+
+    expectEqual<u64>(pc.counters.scansBuilt, 5);
+    expectEqual<u64>(pc.counters.scansHit, 0);
+    _ := expectOk(pc.flush());
+  }
+
+  // Warm discovery after reopen: 5/5 VMS4 scan cache hits + lazy ensureBlankedSource!
+  {
+    pc2 := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()));
+    res2 := expectOk(discoverWithStdlib(
+      a,
+      mainFile.asBytes(),
+      Option<&[u8]>.Some(srcDir.asBytes()),
+      Option<&[u8]>.Some(stdDir.asBytes()),
+      false,
+      &mut pc2
+      ));
+    expectTrue(res2.ok);
+    expectEqual<u64>(pc2.counters.scansHit, 5);
+    expectEqual<u64>(pc2.counters.scansBuilt, 0);
+    // Scan cache hits avoid reading rawSource eagerly.
+    expectEqual<usize>(res2.graph.modules.asSlice()[0].rawSource.len(), 0);
+    // Lazy ensureBlankedSource reads file & blanks the import header preserving line count.
+    blanked := expectSome<ByteBuf>(expectOk(ensureBlankedSource(a, &res2.graph.modules.asSlice()[0])));
+    expectTrue(blanked.len() > 0);
+    expectEqual<u8>(blanked.asBytes()[0], 32); // 'import' blanked to spaces
+  }
+}
+
+test "lang.module_graph cycle rejection" {
+  a := testAlloc();
+  td := expectOk(tempDir());
+  cycDir := expectOk(td.join("cyc"));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, cycDir.asStr()));
+  aFile := expectOk(td.join("cyc/a.vel"));
+  bFile := expectOk(td.join("cyc/b.vel"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, aFile.asStr(), "import b\npub fn fa() -> i32 { return 1; }\n"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, bFile.asStr(), "import a\npub fn fb() -> i32 { return 2; }\n"));
+
+  cycRes := expectOk(discover(a, aFile.asBytes(), Option<&[u8]>.Some(cycDir.asBytes()), false));
+  expectFalse(cycRes.ok);
+  expectTrue(cycRes.diagnostics.len() >= 1);
+  expectEqual<DiagCode>(cycRes.diagnostics.asSlice()[0].code, DiagCode.ModuleImportCycle);
+}
+
+test "lang.module_graph invalid path and missing stdlib diagnostics" {
+  a := testAlloc();
+  td := expectOk(tempDir());
+  cycDir := expectOk(td.join("cyc"));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, cycDir.asStr()));
+  badFile := expectOk(td.join("cyc/bad.vel"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, badFile.asStr(), "import ./rel\nimport std.io\nfn f() {}\n"));
+  badRes := expectOk(discover(a, badFile.asBytes(), Option<&[u8]>.Some(cycDir.asBytes()), false));
+  expectFalse(badRes.ok);
+  expectEqual<usize>(badRes.diagnostics.len(), 2);
+  expectEqual<DiagCode>(badRes.diagnostics.asSlice()[0].code, DiagCode.InvalidModulePath);
+  expectEqual<DiagCode>(badRes.diagnostics.asSlice()[1].code, DiagCode.StdlibNotFound);
+}
+
+test "lang.module_graph discoverWithTestRunner dedup" {
+  a := testAlloc();
+  td := expectOk(tempDir());
+  trProjDir := expectOk(td.join("proj"));
+  trRunDir := expectOk(td.join("runner"));
+  trStdDir := expectOk(td.join("tstd"));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, trProjDir.asStr()));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, trRunDir.asStr()));
+  _ := expectOk<bool, FsError>(fs.mkdirAll(a, trStdDir.asStr()));
+  projEntry := expectOk(td.join("proj/main.vel"));
+  runnerEntry := expectOk(td.join("runner/main.vel"));
+  stdTestFile := expectOk(td.join("tstd/testing.vel"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, stdTestFile.asStr(), "pub fn ok() -> i32 { return 0; }\n"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, projEntry.asStr(), "import std.testing\nfn main() -> i32 { return testing.ok(); }\n"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, runnerEntry.asStr(), "import std.testing\nfn main() -> i32 { return testing.ok(); }\n"));
+
+  noPersist := PersistCache.disabled(a);
+  trRes := expectOk(discoverWithTestRunner(
+    a,
+    projEntry.asBytes(),
+    runnerEntry.asBytes(),
+    Option<&[u8]>.Some(trRunDir.asBytes()),
+    Option<&[u8]>.Some("__vel_test_runner"),
+    Option<&[u8]>.Some(trProjDir.asBytes()),
+    Option<&[u8]>.Some(trStdDir.asBytes()),
+    false,
+    &mut noPersist
+    ));
+  expectTrue(trRes.result.ok);
+  // Project has 2 modules (`main`, `std.testing`); runner adds only 1 new module (`__vel_test_runner`)
+  // because `std.testing` is deduplicated!
+  expectEqual<usize>(trRes.projModCount, 2);
+  expectEqual<usize>(trRes.result.graph.modules.len(), 3);
+  expectEqual<u32>(trRes.result.graph.entryId, 2);
+  expectFalse(trRes.result.graph.modules.asSlice()[0].isEntry);
+  expectFalse(trRes.result.graph.modules.asSlice()[1].isEntry);
+  expectTrue(trRes.result.graph.modules.asSlice()[2].isEntry);
+  expectStrEqual(trRes.result.graph.modules.asSlice()[2].canonicalPath.asStr(), "__vel_test_runner");
+}

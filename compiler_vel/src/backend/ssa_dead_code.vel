@@ -1,0 +1,536 @@
+//! Dead code elimination for one SSA function: instructions and block parameters whose values
+//! nothing observable needs.
+//!
+//! # When to use
+//! Run [`eliminate`] in an optimized build after the passes that leave values unused, such as
+//! value numbering and load forwarding. Dead stores are `SsaMemory`'s, which knows what memory a
+//! store can reach.
+//!
+//! # Details
+//! A value is live when an exit uses it, when a live instruction uses it, or when it is the
+//! argument an edge passes to a live parameter. An instruction is kept when it is live or
+//! observable: it has side effects (`Operation.hasSideEffects`) or it can trap
+//! (`SsaFunction.mayTrap`), since a trap is the program's behavior, with one exception: a load
+//! from a stack slot or from the frame, at a constant offset, cannot trap, so an unused one goes.
+//! Every other instruction and every parameter that is not live is removed.
+import backend.ssa_function {
+  Binary,
+  Cast,
+  Definition,
+  Edge,
+  Kind,
+  Operation,
+  SsaFunction,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as verify
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  out := try Vec<T>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+/// Whether `address` is a stack slot's or the frame's address, or a constant offset from one,
+/// which an access cannot find out of bounds.
+pub fn inFrame(function: &SsaFunction, address: u64) -> bool {
+  at := address;
+  steps: usize = 0;
+  while (steps < 64) {
+    const producer := function.producerOf(at);
+    if (producer == ~(usize)0) {
+      return false;
+    }
+    match function.instruction(producer).operation {
+      Operation.SlotAddress { .. } => { return true; },
+      Operation.FrameAddress => { return true; },
+      Operation.Offset { .. } => { at = function.operandsOf(producer)[0]; },
+      _ => { return false; },
+    };
+    steps = steps + 1;
+  }
+  return false;
+}
+
+// Whether loading `size` bytes at `address + offset` lies within bytes an argument is known to
+// reach (`SsaFunction.setReach`), so it cannot trap.
+fn inArgumentReach(function: &SsaFunction, address: u64, offset: u64, size: u64) -> bool {
+  at := address;
+  total := offset;
+  steps: usize = 0;
+  while (steps < 64) {
+    const producer := function.producerOf(at);
+    if (producer == ~(usize)0) {
+      const reach := function.reachOf(at);
+      return reach != 0 && total <= reach && size <= reach - total;
+    }
+    match function.instruction(producer).operation {
+      Operation.Offset { offset: step } => {
+        if (step > ~(u64)0 - total) {
+          return false;
+        }
+        total = total + step;
+        at = function.operandsOf(producer)[0];
+      },
+      _ => { return false; },
+    };
+    steps = steps + 1;
+  }
+  return false;
+}
+
+// Whether `instruction` must stay whether or not its results are used.
+fn observable(function: &SsaFunction, instruction: usize) -> bool {
+  const found := function.instruction(instruction);
+  if let Operation.Call { returnsTwice, .. } = found.operation {
+    if (found.pure && !returnsTwice) {
+      return false;
+    }
+  }
+  if (found.operation.hasSideEffects()) {
+    return true;
+  }
+  if (function.isStrictFloatOp(instruction)) {
+    return true;
+  }
+  if (!function.mayTrap(instruction)) {
+    return false;
+  }
+  if let Operation.Load { offset, isVolatile, .. } = found.operation {
+    if (isVolatile) {
+      return true;
+    }
+    if (found.pure) {
+      return false;
+    }
+    const addr := function.operandsOf(instruction)[0];
+    if (inFrame(function, addr)) {
+      return false;
+    }
+    if (inArgumentReach(function, addr, offset, (u64)found.kind.storeSize())) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+fn mark(live: &mut Vec<bool>, work: &mut Vec<u64>, value: u64) -> Result<bool, AllocError> {
+  if (value == none() || (usize)value >= live.len()) {
+    return .Ok(true);
+  }
+  if (live.asSlice()[(usize)value]) {
+    return .Ok(true);
+  }
+  live.asMutSlice()[(usize)value] = true;
+  try work.push(value);
+  return .Ok(true);
+}
+
+fn markOperands(function: &SsaFunction, instruction: usize, live: &mut Vec<bool>, work: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const operands := function.operandsOf(instruction);
+  at: usize = 0;
+  while (at < operands.len) {
+    _ := try mark(live, work, operands[at]);
+    at = at + 1;
+  }
+  return .Ok(true);
+}
+
+fn bumpDemanded(demanded: &mut Vec<u8>, value: u64, bits: u8) {
+  if (value == none()) {
+    return;
+  }
+  const idx := (usize)value;
+  if (idx >= demanded.len()) {
+    return;
+  }
+  const cur := demanded.asSlice()[idx];
+  if (bits > cur) {
+    demanded.asMutSlice()[idx] = bits;
+  }
+}
+
+// Single-pass reverse-RPO demanded-low-bits cleanup: eliminates redundant `ZExt(Trunc(x -> mid))`
+// and `And(x, lowMask)` instructions whose result is only ever consumed through low-bit-preserving
+// integer ops (`Add`/`Sub`/`Mul`/`And`/`Or`/`Xor`) feeding `Cast.Trunc` (e.g. AES `xtime` bytes).
+fn simplifyDemandedLowBits(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const values := function.valueCount();
+  demanded := try fillVec<u8>(a, values, 0);
+  const full: u8 = 128;
+  const rpo := graph.reversePostorder();
+  // Every exit value and edge argument demands full width (ensuring back-edges & phis stay sound).
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    const blk := function.block(rpo[ri]);
+    bumpDemanded(&mut demanded, blk.value, full);
+    bumpDemanded(&mut demanded, blk.secondValue, full);
+    bumpDemanded(&mut demanded, blk.thirdValue, full);
+    bumpDemanded(&mut demanded, blk.fourthValue, full);
+    const edges := blk.edges.asSlice();
+    ei: usize = 0;
+    while (ei < edges.len) {
+      const args := edges[ei].arguments.asSlice();
+      ai: usize = 0;
+      while (ai < args.len) {
+        bumpDemanded(&mut demanded, args[ai], full);
+        ai = ai + 1;
+      }
+      ei = ei + 1;
+    }
+    ri = ri + 1;
+  }
+  // Walk blocks in reverse RPO and instructions in reverse order so every use is visited before its def.
+  changed := false;
+  ri = rpo.len;
+  while (ri > 0) {
+    ri = ri - 1;
+    const blkId := rpo[ri];
+    at := function.block(blkId).instructions.len();
+    while (at > 0) {
+      at = at - 1;
+      const id := function.block(blkId).instructions.asSlice()[at];
+      const inst := function.instruction(id);
+      if (inst.removed) {
+        continue;
+      }
+      const res := inst.result;
+      dem := full;
+      if (res != none() && (usize)res < values) {
+        dem = demanded.asSlice()[(usize)res];
+      }
+      const kind := inst.kind;
+      const opKind := inst.operation;
+      const resCount := inst.resultCount();
+      handled := false;
+      if (!kind.isVector() && kind.isInteger() && kind.bits <= 64 && res != none() && resCount == 1) {
+        const kBits := (u8)kind.bits;
+        const opSlice := function.operandsOf(id);
+        const opCount := opSlice.len;
+        op0 := none();
+        if (opCount >= 1) {
+          op0 = opSlice[0];
+        }
+        op1 := none();
+        if (opCount >= 2) {
+          op1 = opSlice[1];
+        }
+        match opKind {
+          Operation.Cast { operation } => {
+            if (operation == Cast.Trunc) {
+              if (opCount == 1) {
+                need := kBits;
+                if (dem > 0 && dem < kBits) {
+                  need = dem;
+                }
+                bumpDemanded(&mut demanded, op0, need);
+                handled = true;
+              }
+            } else if (operation == Cast.ZExt) {
+              if (opCount == 1 && dem > 0 && dem < kBits) {
+                const sk := function.kindOf(op0);
+                if (!sk.isVector() && sk.isInteger() && sk.bits <= 64 && dem <= (u8)sk.bits) {
+                  const sProd := function.producerOf(op0);
+                  if (sProd != ~(usize)0 && !function.instruction(sProd).removed) {
+                    if let Operation.Cast { operation: srcOp } = function.instruction(sProd).operation {
+                      if (srcOp == Cast.Trunc) {
+                        const orig := function.operandsOf(sProd)[0];
+                        if (function.kindOf(orig).equals(kind)) {
+                          bumpDemanded(&mut demanded, orig, dem);
+                          _ := try function.replaceAllUses(res, orig);
+                          function.remove(id);
+                          changed = true;
+                          handled = true;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          Operation.Binary { operation } => {
+            if (
+              opCount == 2 && dem > 0 && dem < kBits
+              && (
+              operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul
+              || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+              )
+            ) {
+              if (operation == Binary.And) {
+                const demMask := masked(~(u64)0, (usize)dem);
+                passthrough := none();
+                if (function.isBits(op1) && (masked(function.constantOf(op1).low, kind.bits) & demMask) == demMask) {
+                  passthrough = op0;
+                } else if (function.isBits(op0) && (masked(function.constantOf(op0).low, kind.bits) & demMask) == demMask) {
+                  passthrough = op1;
+                }
+                if (passthrough != none()) {
+                  bumpDemanded(&mut demanded, passthrough, dem);
+                  _ := try function.replaceAllUses(res, passthrough);
+                  function.remove(id);
+                  changed = true;
+                  handled = true;
+                }
+              }
+              if (!handled) {
+                bumpDemanded(&mut demanded, op0, dem);
+                bumpDemanded(&mut demanded, op1, dem);
+                handled = true;
+              }
+            }
+          },
+          _ => {},
+        };
+      }
+      if (!handled) {
+        const ops := function.operandsOf(id);
+        oi: usize = 0;
+        while (oi < ops.len) {
+          bumpDemanded(&mut demanded, ops[oi], full);
+          oi = oi + 1;
+        }
+      }
+    }
+  }
+  return .Ok(changed);
+}
+
+/// Removes the instructions and block parameters of `function` that nothing observable needs;
+/// answers whether it removed any.
+pub fn eliminate(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const values := function.valueCount();
+  live := try fillVec<bool>(a, values, false);
+  kept := try fillVec<bool>(a, function.instructionCount(), false);
+  work := Vec<u64>.new(a);
+  hasTrunc := false;
+  hasSlotMarker := false;
+  const blocks := function.blockCount();
+  block: usize = 0;
+  while (block < blocks) {
+    const listed := function.block(block).instructions.asSlice();
+    at: usize = 0;
+    while (at < listed.len) {
+      const instruction := listed[at];
+      match function.instruction(instruction).operation {
+        Operation.Cast { operation } => {
+          if (operation == Cast.Trunc) {
+            hasTrunc = true;
+          }
+          if (observable(function, instruction)) {
+            kept.asMutSlice()[instruction] = true;
+            _ := try markOperands(function, instruction, &mut live, &mut work);
+          }
+        },
+        Operation.SlotStart { .. } => { hasSlotMarker = true; },
+        Operation.SlotEnd { .. } => { hasSlotMarker = true; },
+        _ => {
+          if (observable(function, instruction)) {
+            kept.asMutSlice()[instruction] = true;
+            _ := try markOperands(function, instruction, &mut live, &mut work);
+          }
+        },
+      };
+      at = at + 1;
+    }
+    _ := try mark(&mut live, &mut work, function.block(block).value);
+    _ := try mark(&mut live, &mut work, function.block(block).secondValue);
+    _ := try mark(&mut live, &mut work, function.block(block).thirdValue);
+    _ := try mark(&mut live, &mut work, function.block(block).fourthValue);
+    block = block + 1;
+  }
+  while let .Some(value) = work.pop() {
+    const defined := function.value(value);
+    if (defined.definition == Definition.InstResult) {
+      const instruction := defined.owner;
+      if (!kept.asSlice()[instruction]) {
+        kept.asMutSlice()[instruction] = true;
+        _ := try markOperands(function, instruction, &mut live, &mut work);
+      }
+    } else if (defined.definition == Definition.Parameter) {
+      const incoming := graph.predecessorsOf(defined.owner);
+      at: usize = 0;
+      while (at < incoming.len) {
+        // A predecessor with two edges into the block is listed twice and marks both each time.
+        const edges := function.block(incoming[at]).edges.asSlice();
+        edge: usize = 0;
+        while (edge < edges.len) {
+          if (edges[edge].block == defined.owner) {
+            _ := try mark(&mut live, &mut work, edges[edge].arguments.asSlice()[defined.index]);
+          }
+          edge = edge + 1;
+        }
+        at = at + 1;
+      }
+    }
+  }
+  const slots := function.slotCount();
+  if (hasSlotMarker && slots > 0) {
+    slotUsed := try fillVec<bool>(a, slots, false);
+    block = 0;
+    while (block < blocks) {
+      const listed := function.block(block).instructions.asSlice();
+      at: usize = 0;
+      while (at < listed.len) {
+        const instruction := listed[at];
+        if (kept.asSlice()[instruction]) {
+          if let Operation.SlotAddress { slot } = function.instruction(instruction).operation {
+            if (slot < slots) {
+              slotUsed.asMutSlice()[slot] = true;
+            }
+          }
+        }
+        at = at + 1;
+      }
+      block = block + 1;
+    }
+    block = 0;
+    while (block < blocks) {
+      const listed := function.block(block).instructions.asSlice();
+      at: usize = 0;
+      while (at < listed.len) {
+        const instruction := listed[at];
+        match function.instruction(instruction).operation {
+          Operation.SlotStart { slot } => {
+            if (slot < slots && slotUsed.asSlice()[slot]) {
+              kept.asMutSlice()[instruction] = true;
+            }
+          },
+          Operation.SlotEnd { slot } => {
+            if (slot < slots && slotUsed.asSlice()[slot]) {
+              kept.asMutSlice()[instruction] = true;
+            }
+          },
+          _ => {},
+        };
+        at = at + 1;
+      }
+      block = block + 1;
+    }
+  }
+  changed := false;
+  dead := Vec<bool>.new(a);
+  block = 0;
+  while (block < blocks) {
+    const listed := function.block(block).instructions.len();
+    at: usize = 0;
+    while (at < listed) {
+      const instruction := function.block(block).instructions.asSlice()[at];
+      if (!kept.asSlice()[instruction]) {
+        function.remove(instruction);
+        changed = true;
+      }
+      at = at + 1;
+    }
+    const count := function.block(block).parameters.len();
+    if (count > 0) {
+      dead.clear();
+      any := false;
+      position: usize = 0;
+      while (position < count) {
+        const parameter := function.block(block).parameters.asSlice()[position];
+        const unused := !live.asSlice()[(usize)parameter];
+        if (unused) {
+          any = true;
+        }
+        try dead.push(unused);
+        position = position + 1;
+      }
+      if (any) {
+        function.dropParameters(block, dead.asSlice(), graph.predecessorsOf(block));
+        changed = true;
+      }
+    }
+    block = block + 1;
+  }
+  if (hasTrunc && function.instructionCount() <= 4096) {
+    if (try simplifyDemandedLowBits(function, graph)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    function.sweep();
+  }
+  return .Ok(changed);
+}
+
+test "ssa_dead_code removes dead arithmetic, dead params, and unused frame loads" {
+  a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "dce_basic", 64));
+  f.setResult(Kind.integer(64));
+  x := expectOk(f.argument(Kind.integer(64)));
+  entry := expectOk(f.newBlock());
+  merge := expectOk(f.newBlock());
+  usedParam := expectOk(f.addParameter(merge, Kind.integer(64)));
+  deadParam := expectOk(f.addParameter(merge, Kind.integer(64)));
+  _ := deadParam;
+
+  f.startBlock(entry);
+  c1 := expectOk(f.integer(64, 1));
+  c2 := expectOk(f.integer(64, 2));
+  liveSum := expectOk(f.binary(Binary.Add, x, c1));
+  deadMul := expectOk(f.binary(Binary.Mul, x, c2));
+  slot := expectOk(f.declareSlot(8, 8));
+  slotAddr := expectOk(f.slotAddress(slot));
+  deadLoad := expectOk(f.load(Kind.integer(64), slotAddr, 0, 8));
+  _ := deadLoad;
+  expectTrue(inFrame(&f, slotAddr));
+  expectFalse(inFrame(&f, x));
+
+  args: [2]u64 = { liveSum, deadMul };
+  _ := expectOk(f.jumpWith(merge, args[..]));
+
+  f.startBlock(merge);
+  _ := expectOk(f.ret(usedParam));
+  _ := expectOk(f.finish());
+
+  graph := expectOk(SsaGraph.of(a, &f));
+  changed := expectOk(eliminate(&mut f, &graph));
+  expectTrue(changed);
+  expectEqual(f.block(merge).parameters.len(), (usize)1);
+  // deadMul, slotAddress, and deadLoad should all be removed, leaving only liveSum in entry.
+  expectEqual(f.block(entry).instructions.len(), (usize)1);
+  expectNone(expectOk(verify.check(a, &f)));
+}
+
+test "ssa_dead_code simplifies demanded low bits across ZExt(Trunc) and And mask" {
+  a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "dce_demanded", 64));
+  f.setResult(Kind.integer(8));
+  x := expectOk(f.argument(Kind.integer(64)));
+  entry := expectOk(f.newBlock());
+  f.startBlock(entry);
+  // Trunc 64->8, ZExt 8->64, And 0xFF, Add 1, Trunc 64->8.
+  t1 := expectOk(f.cast(Cast.Trunc, x, Kind.integer(8)));
+  z1 := expectOk(f.cast(Cast.ZExt, t1, Kind.integer(64)));
+  mask := expectOk(f.integer(64, 0xFF));
+  maskedVal := expectOk(f.binary(Binary.And, z1, mask));
+  one := expectOk(f.integer(64, 1));
+  added := expectOk(f.binary(Binary.Add, maskedVal, one));
+  out := expectOk(f.cast(Cast.Trunc, added, Kind.integer(8)));
+  _ := expectOk(f.ret(out));
+  _ := expectOk(f.finish());
+
+  graph := expectOk(SsaGraph.of(a, &f));
+  changed := expectOk(eliminate(&mut f, &graph));
+  expectTrue(changed);
+  expectNone(expectOk(verify.check(a, &f)));
+  // Second pass removes now-dead t1.
+  graph2 := expectOk(SsaGraph.of(a, &f));
+  changed2 := expectOk(eliminate(&mut f, &graph2));
+  expectTrue(changed2);
+  expectEqual(f.block(entry).instructions.len(), (usize)2);
+  expectNone(expectOk(verify.check(a, &f)));
+}

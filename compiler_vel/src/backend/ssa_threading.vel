@@ -1,0 +1,1290 @@
+//! Jump threading of one SSA function: an edge into a block that only tests one of its
+//! parameters against a constant, and that passes a constant for it, goes straight to where the
+//! test would send it.
+//!
+//! # When to use
+//! Run [`thread`] among the scalar passes of an optimized build. A function that returns a
+//! `Result` or an `Option` builds it on several paths that meet in one block, and the caller's
+//! `match` then tests its tag; once the callee is spliced in, each of those paths knows the tag it
+//! passes. Threading sends a path that built a success straight to the success arm, as LLVM's jump
+//! threading does, so the tag is neither passed nor tested.
+//!
+//! # Details
+//! A threaded block ends in a branch and holds at most [`chain`] instructions, each a cast, a
+//! comparison or a wrapping integer operation of one of its parameters, of constants and of the
+//! instructions before it; its condition is that parameter or one of them. It is not the entry
+//! and not a loop's header: a second way into a loop past its header would leave the loop with
+//! two entries.
+//!
+//! Each edge into it that passes a constant for the tested parameter is pointed at a new block
+//! that jumps where that constant sends the branch, with the arguments the branch would have
+//! passed. The values the threaded block defines, its parameters and its instructions' results,
+//! no longer reach every block that reads them along one path, so each one read outside the block
+//! moves into a variable slot: the block stores it, each new block stores what its edge passed
+//! or what the instruction makes of that constant, and each read loads it. `ssa_promotion.promote` then turns the slots back into values,
+//! with block parameters exactly where two of those stores meet.
+//!
+//! Nothing runs that did not try before, and no instruction is copied: a threaded path skips the
+//! block's instructions and its branch.
+import backend.ssa_folding
+import backend.ssa_function {
+  Binary,
+  Cast,
+  Definition,
+  Edge,
+  BlockExit,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_promotion
+import backend.ssa_verification as verify
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn appendSlice<T>(out: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
+  try out.reserve(src.len);
+  i: usize = 0;
+  while (i < src.len) {
+    try out.push(src[i]);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn appendRepeated<T>(out: &mut Vec<T>, value: T, count: usize) -> Result<bool, AllocError> {
+  try out.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+/// The most instructions a block may hold for edges to be threaded through it.
+pub fn chain() -> usize { return 6; }
+
+// The position of `value` among the parameters of `block`, or `usize.MAX`.
+fn parameterAt(function: &SsaFunction, block: usize, value: u64) -> usize {
+  const parameters := function.block(block).parameters.asSlice();
+  at := (usize)0;
+  while (at < parameters.len) {
+    if (parameters[at] == value) { return at; }
+    at = at + (usize)1;
+  }
+  return ~(usize)0;
+}
+
+// The position of `instruction` among the first `before` instructions of `block`, or `usize.MAX`.
+fn instructionAt(function: &SsaFunction, block: usize, instruction: usize, before: usize) -> usize {
+  const listed := function.block(block).instructions.asSlice();
+  at := (usize)0;
+  while (at < before && at < listed.len) {
+    if (listed[at] == instruction) { return at; }
+    at = at + (usize)1;
+  }
+  return ~(usize)0;
+}
+
+// Whether `kind` is one integer of at most 64 bits.
+fn plain(kind: Kind) -> bool {
+  return kind.isInteger() && !kind.isVector() && kind.bits <= 64 && kind.bits >= (usize)1;
+}
+
+// Whether `kind` is a scalar IEEE-754 binary32 or binary64 float.
+fn plainFloat(kind: Kind) -> bool {
+  return kind.isFloat() && !kind.isVector() && (kind.bits == 32 || kind.bits == 64);
+}
+
+// Whether `kind` is a scalar integer (`<= 64` bits) or scalar `f32`/`f64`.
+fn plainScalar(kind: Kind) -> bool { return plain(kind) || plainFloat(kind); }
+
+// Whether `id` is a pure, non-trapping single-result value operation safe to clone into a threaded edge.
+fn isPassThroughOp(function: &SsaFunction, id: usize) -> bool {
+  const inst := function.instruction(id);
+  if (inst.removed || inst.result == none() || inst.resultCount() != (usize)1 || function.mayTrap(id) || function.isStrictFloatOp(id)) { return false; }
+  return match inst.operation {
+    Operation.Binary { .. } => true,
+    Operation.Negate => true,
+    Operation.Compare { .. } => true,
+    Operation.Select => true,
+    Operation.Cast { .. } => true,
+    Operation.Saturate { .. } => true,
+    Operation.Rotate { .. } => true,
+    Operation.Count { .. } => true,
+    Operation.Extreme { .. } => true,
+    Operation.FusedMultiplyAdd => true,
+    Operation.SquareRoot => true,
+    Operation.Offset { .. } => true,
+    Operation.Index => true,
+    _ => false,
+  };
+}
+
+// Bitmask of instructions in `block` that transitively feed its branch condition.
+fn conditionChainMask(function: &SsaFunction, block: usize) -> u64 {
+  const found := function.block(block);
+  const listed := found.instructions.asSlice();
+  mask: u64 = 0;
+  const condProd := function.producerOf(found.value);
+  if (condProd != ~(usize)0) {
+    const idx := instructionAt(function, block, condProd, listed.len);
+    if (idx != ~(usize)0) { mask = (1ULL << (u32)idx); }
+  }
+  at := listed.len;
+  while (at > (usize)0) {
+    at = at - (usize)1;
+    if ((mask & (1ULL << (u32)at)) != 0) {
+      const ops := function.operandsOf(listed[at]);
+      oi := (usize)0;
+      while (oi < ops.len) {
+        const prod := function.producerOf(ops[oi]);
+        if (prod != ~(usize)0) {
+          const pIdx := instructionAt(function, block, prod, at);
+          if (pIdx != ~(usize)0) { mask = (mask | (1ULL << (u32)pIdx)); }
+        }
+        oi = oi + (usize)1;
+      }
+    }
+  }
+  return mask;
+}
+
+// The position, among the parameters of `block`, of the one its branch tests, when edges can be
+// threaded through the block; else `usize.MAX`.
+fn testedBy(function: &SsaFunction, block: usize) -> usize {
+  const found := function.block(block);
+  if (block == (usize)0 || found.exit != BlockExit.Branch || found.parameters.len() == (usize)0) { return ~(usize)0; }
+  const listed := found.instructions.asSlice();
+  if (listed.len > chain()) { return ~(usize)0; }
+  const condMask := conditionChainMask(function, block);
+  root := none();
+  at := (usize)0;
+  while (at < listed.len) {
+    const id := listed[at];
+    if ((condMask & (1ULL << (u32)at)) == 0) {
+      if (!isPassThroughOp(function, id)) { return ~(usize)0; }
+      at = at + (usize)1;
+      continue;
+    }
+    const one := function.instruction(id);
+    if (function.isStrictFloatOp(id)) { return ~(usize)0; }
+    const operands := function.operandsOf(id);
+    if (operands.len == (usize)0) { return ~(usize)0; }
+    const op0Kind := function.kindOf(operands[(usize)0]);
+    known := false;
+    match one.operation {
+      Operation.Cast { operation } => {
+        known = (operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt) && plain(one.kind) && plain(op0Kind);
+      },
+      Operation.Compare { predicate } => {
+        if (plain(op0Kind)) {
+          known = operands.len == 2 && ssa_folding.isIntegerPredicate(predicate);
+        } else if (plainFloat(op0Kind)) {
+          known = operands.len == 2 && plainFloat(function.kindOf(operands[(usize)1])) && !ssa_folding.isIntegerPredicate(predicate);
+        } else {
+          known = false;
+        }
+      },
+      Operation.Negate => {
+        known = plainFloat(one.kind) && plainFloat(op0Kind);
+      },
+      Operation.Binary { operation } => {
+        known = (operation == Binary.And || operation == Binary.Or || operation == Binary.Xor || operation == Binary.Add
+          || operation == Binary.Sub || operation == Binary.Mul || operation == Binary.Shl || operation == Binary.LShr) && plain(one.kind) && plain(op0Kind);
+      },
+      Operation.Select => {
+        known = operands.len == 3 && plain(one.kind) && plain(op0Kind);
+      },
+      _ => {
+        known = false;
+      },
+    };
+    if (!known) { return ~(usize)0; }
+    operand := (usize)0;
+    while (operand < operands.len) {
+      const read := operands[operand];
+      if (!function.isBits(read)) {
+        if (parameterAt(function, block, read) != ~(usize)0) {
+          if (root != none() && root != read) { return ~(usize)0; }
+          root = read;
+        } else {
+          const producer := function.producerOf(read);
+          if (producer == ~(usize)0 || instructionAt(function, block, producer, at) == ~(usize)0) { return ~(usize)0; }
+        }
+      }
+      operand = operand + (usize)1;
+    }
+    at = at + (usize)1;
+  }
+  if (condMask == 0) {
+    if (!plain(function.kindOf(found.value))) { return ~(usize)0; }
+    return parameterAt(function, block, found.value);
+  }
+  if (root == none()) { return ~(usize)0; }
+  if (found.value != root) {
+    const producer := function.producerOf(found.value);
+    if (producer == ~(usize)0 || instructionAt(function, block, producer, listed.len) == ~(usize)0) { return ~(usize)0; }
+  }
+  return parameterAt(function, block, root);
+}
+
+// Whether `left predicate right` holds for two integers of `bits` bits, or 2 for a predicate of
+// floats.
+fn holds(predicate: Predicate, left: u64, right: u64, bits: usize) -> usize {
+  const a := (ssa_folding.signExtended(left, bits) ^ 9223372036854775808ULL);
+  const b := (ssa_folding.signExtended(right, bits) ^ 9223372036854775808ULL);
+  held := false;
+  if (predicate == Predicate.Eq) { held = left == right; }
+  else if (predicate == Predicate.Ne) { held = left != right; }
+  else if (predicate == Predicate.Ult) { held = left < right; }
+  else if (predicate == Predicate.Ule) { held = left <= right; }
+  else if (predicate == Predicate.Ugt) { held = left > right; }
+  else if (predicate == Predicate.Uge) { held = left >= right; }
+  else if (predicate == Predicate.Slt) { held = a < b; }
+  else if (predicate == Predicate.Sle) { held = a <= b; }
+  else if (predicate == Predicate.Sgt) { held = a > b; }
+  else if (predicate == Predicate.Sge) { held = a >= b; }
+  else { return 2; }
+  if (held) { return (usize)1; }
+  return (usize)0;
+}
+
+// The bits of `read`, an operand of instruction `at` of `block`, when `arrived` are the bits of
+// the tested parameter `root` and `made` those of the instructions before.
+fn bitsOf(function: &SsaFunction, block: usize, at: usize, read: u64, root: u64, arrived: u64, made: &Vec<u64>) -> u64 {
+  if (read == root) { return arrived; }
+  if (function.isBits(read)) { return masked(function.constantOf(read).low, function.kindOf(read).bits); }
+  return made.asSlice()[instructionAt(function, block, function.producerOf(read), at)];
+}
+
+// Fills `made` with the bits each instruction of `block` gives when the constant `passed`
+// arrives for its tested parameter, at position `tested`; answers false when one is not decided.
+fn outcomes(function: &SsaFunction, block: usize, tested: usize, passed: u64, made: &mut Vec<u64>) -> Result<bool, AllocError> {
+  made.clear();
+  if (!function.isBits(passed) || !plainScalar(function.kindOf(passed))) { return .Ok(false); }
+  const root := function.block(block).parameters.asSlice()[tested];
+  const arrived := masked(function.constantOf(passed).low, function.kindOf(passed).bits);
+  const condMask := conditionChainMask(function, block);
+  const listed := function.block(block).instructions.asSlice();
+  at := (usize)0;
+  while (at < listed.len) {
+    if ((condMask & (1ULL << (u32)at)) == 0) {
+      try made.push(0);
+      at = at + (usize)1;
+      continue;
+    }
+    const one := function.instruction(listed[at]);
+    const operands := function.operandsOf(listed[at]);
+    const first := bitsOf(function, block, at, operands[(usize)0], root, arrived, made);
+    const from := function.kindOf(operands[(usize)0]);
+    bits: u64 = 0;
+    match one.operation {
+      Operation.Cast { operation } => {
+        bits = masked(first, one.kind.bits);
+        if (operation == Cast.SExt) { bits = masked(ssa_folding.signExtended(first, from.bits), one.kind.bits); }
+      },
+      Operation.Compare { predicate } => {
+        const second := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        const held := ((from.isFloat()) ? (ssa_folding.floatHolds(predicate, first, second, from.bits)) : (holds(predicate, first, second, from.bits)));
+        if (held == 2) { return .Ok(false); }
+        bits = (u64)held;
+      },
+      Operation.Negate => {
+        if (from.isFloat() && from.bits == 64) { bits = (first ^ 0x8000000000000000ULL); }
+        else if (from.isFloat() && from.bits == 32) { bits = (first ^ 0x80000000ULL); }
+        else { return .Ok(false); }
+      },
+      Operation.Binary { operation } => {
+        const second := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        if (operation == Binary.And) { bits = (first & second); }
+        else if (operation == Binary.Or) { bits = (first | second); }
+        else if (operation == Binary.Xor) { bits = (first ^ second); }
+        else if (operation == Binary.Add) { bits = masked((first + second), one.kind.bits); }
+        else if (operation == Binary.Sub) { bits = masked((first - second), one.kind.bits); }
+        else if (operation == Binary.Mul) { bits = masked((first * second), one.kind.bits); }
+        else if (operation == Binary.Shl) {
+          if (second >= (u64)one.kind.bits) { return .Ok(false); }
+          bits = masked((first << (u32)second), one.kind.bits);
+        } else {
+          if (second >= (u64)one.kind.bits) { return .Ok(false); }
+          bits = masked((first >> (u32)second), one.kind.bits);
+        }
+      },
+      Operation.Select => {
+        const onTrue := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        const onFalse := bitsOf(function, block, at, operands[2], root, arrived, made);
+        bits = ((first != 0) ? (onTrue) : (onFalse));
+      },
+      _ => { return .Ok(false); },
+    };
+    try made.push(bits);
+    at = at + (usize)1;
+  }
+  return .Ok(true);
+}
+
+// The block that defines `value`, or `usize.MAX` for an argument or a constant.
+fn definedIn(function: &SsaFunction, value: u64) -> usize {
+  if (value == none()) { return ~(usize)0; }
+  const found := function.value(value);
+  if (found.definition == Definition.Parameter) { return found.owner; }
+  if (found.definition == Definition.InstResult) { return function.instruction(found.owner).block; }
+  return ~(usize)0;
+}
+
+// One edge to thread: edge `edge` of block `from`, into block `through`, on along its edge
+// `taken`, by way of the new block `by`.
+struct Threaded {
+  from: usize,
+  edge: usize,
+  through: usize,
+  taken: usize,
+  by: usize,
+};
+
+// If `block` is a non-entry, 0-parameter `BlockExit.Branch` block with at most `chain()` pure
+// instructions whose results are never used outside `block` and whose condition depends on
+// exactly one outer integer value `root` (plus constants), returns `root`; else `none()`.
+fn outerTestedBy(function: &SsaFunction, uses: &[usize], block: usize) -> u64 {
+  const found := function.block(block);
+  if (block == (usize)0 || found.exit != BlockExit.Branch || found.parameters.len() != (usize)0) {
+    return none();
+  }
+  const edges := found.edges.asSlice();
+  if (edges.len != 2) { return none(); }
+  const listed := found.instructions.asSlice();
+  if (listed.len > chain()) { return none(); }
+  const condMask := conditionChainMask(function, block);
+  if (condMask == 0) {
+    if (listed.len != (usize)0 || found.value == none()) { return none(); }
+    if (plain(function.kindOf(found.value))) {
+      const cProd := function.producerOf(found.value);
+      if (cProd != ~(usize)0) {
+        if let Operation.Compare { predicate } = function.instruction(cProd).operation {
+          if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+            const cOps := function.operandsOf(cProd);
+            if (cOps.len == 2) {
+              if (function.isBits(cOps[(usize)1]) && !function.isBits(cOps[(usize)0]) && plain(function.kindOf(cOps[(usize)0]))) {
+                return cOps[(usize)0];
+              }
+              if (function.isBits(cOps[(usize)0]) && !function.isBits(cOps[(usize)1]) && plain(function.kindOf(cOps[(usize)1]))) {
+                return cOps[(usize)1];
+              }
+            }
+          }
+        }
+      }
+      return found.value;
+    }
+    return none();
+  }
+  // Every instruction in `block` must belong to the condition chain and have no external uses.
+  root := none();
+  at := (usize)0;
+  while (at < listed.len) {
+    if ((condMask & (1ULL << (u32)at)) == 0) { return none(); }
+    const id := listed[at];
+    const one := function.instruction(id);
+    if (one.removed || one.result == none() || one.resultCount() != (usize)1) { return none(); }
+    const operands := function.operandsOf(id);
+    const known := match one.operation {
+      Operation.Cast { operation } => (operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt) && plain(one.kind),
+      Operation.Compare { .. } => true,
+      Operation.Binary { operation } => (operation == Binary.And || operation == Binary.Or || operation == Binary.Xor || operation == Binary.Add
+        || operation == Binary.Sub || operation == Binary.Mul || operation == Binary.Shl || operation == Binary.LShr) && plain(one.kind),
+      Operation.Select => operands.len == 3 && plain(one.kind),
+      _ => false,
+    };
+    if (!known || !plain(function.kindOf(operands[(usize)0]))) { return none(); }
+    operand := (usize)0;
+    while (operand < operands.len) {
+      const read := operands[operand];
+      if (!function.isBits(read)) {
+        const producer := function.producerOf(read);
+        if (producer != ~(usize)0 && instructionAt(function, block, producer, at) != ~(usize)0) {
+          // Defined earlier in `block`.
+        } else {
+          if (!plain(function.kindOf(read))) { return none(); }
+          if (root != none() && root != read) { return none(); }
+          root = read;
+        }
+      }
+      operand = operand + (usize)1;
+    }
+    // Verify `one.result` is used only inside `block` (never escaping to another block).
+    const resIdx := (usize)one.result;
+    if (resIdx >= uses.len) { return none(); }
+    localUses := (usize)0;
+    later := at + (usize)1;
+    while (later < listed.len) {
+      const lOps := function.operandsOf(listed[later]);
+      oi := (usize)0;
+      while (oi < lOps.len) {
+        if (lOps[oi] == one.result) { localUses = localUses + (usize)1; }
+        oi = oi + (usize)1;
+      }
+      later = later + (usize)1;
+    }
+    if (found.value == one.result) { localUses = localUses + (usize)1; }
+    if (uses[resIdx] != localUses) { return none(); }
+    at = at + (usize)1;
+  }
+  if (root == none()) { return none(); }
+  if (found.value != root) {
+    const producer := function.producerOf(found.value);
+    if (producer == ~(usize)0 || instructionAt(function, block, producer, listed.len) == ~(usize)0) { return none(); }
+  }
+  return root;
+}
+
+// Evaluates the branch decision (0 = true edge, 1 = false edge, 2 = undecided) of an
+// `outerTestedBy` block when `root` equals constant bits `arrived`.
+fn evalOuterBranch(function: &SsaFunction, block: usize, root: u64, arrived: u64, made: &mut Vec<u64>) -> Result<usize, AllocError> {
+  made.clear();
+  const listed := function.block(block).instructions.asSlice();
+  at := (usize)0;
+  while (at < listed.len) {
+    const one := function.instruction(listed[at]);
+    const operands := function.operandsOf(listed[at]);
+    const first := bitsOf(function, block, at, operands[(usize)0], root, arrived, made);
+    const from := function.kindOf(operands[(usize)0]);
+    bits: u64 = 0;
+    match one.operation {
+      Operation.Cast { operation } => {
+        bits = masked(first, one.kind.bits);
+        if (operation == Cast.SExt) { bits = masked(ssa_folding.signExtended(first, from.bits), one.kind.bits); }
+      },
+      Operation.Compare { predicate } => {
+        const second := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        const held := holds(predicate, first, second, from.bits);
+        if (held == 2) { return .Ok(2); }
+        bits = (u64)held;
+      },
+      Operation.Binary { operation } => {
+        const second := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        if (operation == Binary.And) { bits = (first & second); }
+        else if (operation == Binary.Or) { bits = (first | second); }
+        else if (operation == Binary.Xor) { bits = (first ^ second); }
+        else if (operation == Binary.Add) { bits = masked((first + second), one.kind.bits); }
+        else if (operation == Binary.Sub) { bits = masked((first - second), one.kind.bits); }
+        else if (operation == Binary.Mul) { bits = masked((first * second), one.kind.bits); }
+        else if (operation == Binary.Shl) {
+          if (second >= (u64)one.kind.bits) { return .Ok(2); }
+          bits = masked((first << (u32)second), one.kind.bits);
+        } else {
+          if (second >= (u64)one.kind.bits) { return .Ok(2); }
+          bits = masked((first >> (u32)second), one.kind.bits);
+        }
+      },
+      Operation.Select => {
+        const onTrue := bitsOf(function, block, at, operands[(usize)1], root, arrived, made);
+        const onFalse := bitsOf(function, block, at, operands[2], root, arrived, made);
+        bits = ((first != 0) ? (onTrue) : (onFalse));
+      },
+      _ => { return .Ok(2); },
+    };
+    try made.push(bits);
+    at = at + (usize)1;
+  }
+  const target := function.block(block);
+  cond := arrived;
+  if (target.value != root) {
+    const producer := function.producerOf(target.value);
+    if (producer != ~(usize)0) {
+      const pos := instructionAt(function, block, producer, listed.len);
+      if (pos != ~(usize)0) {
+        cond = made.asSlice()[pos];
+      } else if (listed.len == (usize)0) {
+        if let Operation.Compare { predicate } = function.instruction(producer).operation {
+          if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+            const cOps := function.operandsOf(producer);
+            if (cOps.len == 2) {
+              const rBits := function.kindOf(root).bits;
+              if (cOps[(usize)0] == root && function.isBits(cOps[(usize)1])) {
+                const k := masked(function.constantOf(cOps[(usize)1]).low, rBits);
+                const h := holds(predicate, arrived, k, rBits);
+                if (h >= 2) { return .Ok(2); }
+                cond = (u64)h;
+              } else if (cOps[(usize)1] == root && function.isBits(cOps[(usize)0])) {
+                const k := masked(function.constantOf(cOps[(usize)0]).low, rBits);
+                const h := holds(predicate, k, arrived, rBits);
+                if (h >= 2) { return .Ok(2); }
+                cond = (u64)h;
+              } else {
+                return .Ok(2);
+              }
+            } else { return .Ok(2); }
+          } else { return .Ok(2); }
+        } else { return .Ok(2); }
+      } else { return .Ok(2); }
+    } else { return .Ok(2); }
+  }
+  return .Ok((cond != 0) ? (usize)0 : (usize)1);
+}
+
+fn isLoopHeaderBlock(graph: &SsaGraph, block: usize) -> bool {
+  if (!graph.reaches(block)) { return true; }
+  const incoming := graph.predecessorsOf(block);
+  i := (usize)0;
+  while (i < incoming.len) {
+    if (graph.reaches(incoming[i]) && graph.dominates(block, incoming[i])) { return true; }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+fn threadOuterEdge(
+  function: &mut SsaFunction,
+  blocks: usize,
+  outerRoot: &[u64],
+  made: &mut Vec<u64>,
+  from: usize,
+  edgeIdx: usize,
+  root: u64,
+  arrived: u64,
+) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  cur := function.block(from).edges.asSlice()[edgeIdx].block;
+  if (cur == from || cur >= blocks || outerRoot[cur] != root) { return .Ok(false); }
+  curArgs := Vec<u64>.new(a);
+  try appendSlice<u64>(&mut curArgs, function.block(from).edges.asSlice()[edgeIdx].arguments.asSlice());
+  if (curArgs.len() != (usize)0) { return .Ok(false); }
+  hops := (usize)0;
+  moved := false;
+  while (hops < 6 && cur != from && cur < blocks && outerRoot[cur] == root && curArgs.len() == (usize)0) {
+    const taken := try evalOuterBranch(function, cur, root, arrived, made);
+    if (taken >= 2) { break; }
+    const nextEdge := &function.block(cur).edges.asSlice()[taken];
+    if (nextEdge.block == cur) { break; }
+    cur = nextEdge.block;
+    curArgs.clear();
+    try appendSlice<u64>(&mut curArgs, nextEdge.arguments.asSlice());
+    moved = true;
+    hops = hops + (usize)1;
+  }
+  if (moved) {
+    try function.setEdge(from, edgeIdx, cur, curArgs.asSlice());
+    return .Ok(true);
+  }
+  return .Ok(false);
+}
+
+// Threads edges where `from` proves `root == K` (via `Compare.Eq`/`Compare.Ne` branch, `Switch`
+// case, `BlockExit.Branch` boolean condition itself, or a sole-predecessor `BlockExit.Branch` condition)
+// straight past up to 6 pure 0-parameter branch blocks that test `root` against constants.
+fn threadEqualityEdges(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const blocks := function.blockCount();
+  if (blocks < 3) { return .Ok(false); }
+  const uses := try function.useCounts();
+  const useSlice := uses.asSlice();
+  const graph := try SsaGraph.of(a, function);
+  outerRoot := try Vec<u64>.withCapacity(a, blocks);
+  anyOuter := false;
+  b := (usize)0;
+  while (b < blocks) {
+    const r := ((!isLoopHeaderBlock(&graph, b)) ? (outerTestedBy(function, useSlice, b)) : (none()));
+    if (r != none()) { anyOuter = true; }
+    try outerRoot.push(r);
+    b = b + (usize)1;
+  }
+  if (!anyOuter) { return .Ok(false); }
+  const outerSlice := outerRoot.asSlice();
+  made := Vec<u64>.new(a);
+  changed := false;
+  from := (usize)0;
+  while (from < blocks) {
+    if (graph.reaches(from)) {
+      const exit := function.block(from).exit;
+      const edgeCount := function.block(from).edges.len();
+      if (exit == BlockExit.Branch && edgeCount == 2) {
+        const cond := function.block(from).value;
+        if (cond != none() && plain(function.kindOf(cond))) {
+          if (try threadOuterEdge(function, blocks, outerSlice, &mut made, from, (usize)0, cond, 1)) { changed = true; }
+          if (try threadOuterEdge(function, blocks, outerSlice, &mut made, from, (usize)1, cond, 0)) { changed = true; }
+        }
+        const prod := function.producerOf(cond);
+        if (prod != ~(usize)0) {
+          if let Operation.Compare { predicate } = function.instruction(prod).operation {
+            if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+              const ops := function.operandsOf(prod);
+              if (ops.len == 2) {
+                root := none();
+                kVal := none();
+                if (function.isBits(ops[(usize)1]) && !function.isBits(ops[(usize)0])) {
+                  root = ops[(usize)0];
+                  kVal = ops[(usize)1];
+                } else if (function.isBits(ops[(usize)0]) && !function.isBits(ops[(usize)1])) {
+                  root = ops[(usize)1];
+                  kVal = ops[(usize)0];
+                }
+                if (root != none() && plain(function.kindOf(root))) {
+                  const edgeIdx := ((predicate == Predicate.Eq) ? ((usize)0) : ((usize)1));
+                  const arrived := masked(function.constantOf(kVal).low, function.kindOf(root).bits);
+                  if (try threadOuterEdge(function, blocks, outerSlice, &mut made, from, edgeIdx, root, arrived)) {
+                    changed = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (exit == BlockExit.Switch && edgeCount >= 2) {
+        const root := function.block(from).value;
+        if (root != none() && plain(function.kindOf(root))) {
+          const rBits := function.kindOf(root).bits;
+          edgeIdx := (usize)1;
+          while (edgeIdx < edgeCount) {
+            const arrived := masked(function.block(from).cases.asSlice()[edgeIdx - (usize)1], rBits);
+            if (try threadOuterEdge(function, blocks, outerSlice, &mut made, from, edgeIdx, root, arrived)) {
+              changed = true;
+            }
+            edgeIdx = edgeIdx + (usize)1;
+          }
+        }
+      }
+      // Single-predecessor branch dominance: if `from` is only reached from one arm of a
+      // predecessor `gp`'s `BlockExit.Branch(gpCond)`, `gpCond` is known `1` or `0` on every outgoing
+      // edge of `from` (e.g. `while (i < len && isdigit(s[i]))` followed by `if (i < len)`).
+      if (exit == BlockExit.Branch || exit == BlockExit.Jump) {
+        const preds := graph.predecessorsOf(from);
+        if (preds.len == (usize)1) {
+          const gp := preds[(usize)0];
+          if (gp != from && graph.reaches(gp) && function.block(gp).exit == BlockExit.Branch
+            && function.block(gp).edges.len() == 2) {
+            const gpEdges := function.block(gp).edges.asSlice();
+            if (gpEdges[(usize)0].block != gpEdges[(usize)1].block) {
+              const gpCond := function.block(gp).value;
+              if (gpCond != none() && plain(function.kindOf(gpCond))) {
+                const gpArrived: u64 = ((gpEdges[(usize)0].block == from) ? (1) : (0));
+                ei := (usize)0;
+                while (ei < edgeCount) {
+                  if (try threadOuterEdge(function, blocks, outerSlice, &mut made, from, ei, gpCond, gpArrived)) {
+                    changed = true;
+                  }
+                  ei = ei + (usize)1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    from = from + (usize)1;
+  }
+  if (changed) { _ := try function.compact(); }
+  return .Ok(changed);
+}
+
+// Whether `value` is defined in a threaded block other than `block`, which reads it.
+fn readElsewhere(function: &SsaFunction, threaded: &[bool], value: u64, block: usize) -> bool {
+  const home := definedIn(function, value);
+  return home != ~(usize)0 && home != block && home < threaded.len && threaded[home];
+}
+
+// Whether `value` moved to a slot and `block`, which reads it, is not the block that defines it.
+fn moved(function: &SsaFunction, needed: &[bool], value: u64, block: usize) -> bool {
+  if (value == none() || (usize)value >= needed.len || !needed[(usize)value]) { return false; }
+  return definedIn(function, value) != block;
+}
+
+// Puts a store of `value` to `address` at `position` of `block`.
+fn storeAt(function: &mut SsaFunction, block: usize, position: usize, value: u64, address: u64) -> Result<bool, AllocError> {
+  const place := function.block(block).place;
+  ops: [2]u64 = { value, address };
+  _ := try function.insertInstruction(block, position, Operation.Store { .offset = 0, .alignment = (usize)1, .isVolatile = false }, Kind.unit(), ops[..], place);
+  return .Ok(true);
+}
+
+// Puts a load of `kind` from `address` at `position` of `block`.
+fn loadAt(function: &mut SsaFunction, block: usize, position: usize, kind: Kind, address: u64, place: u64) -> Result<u64, AllocError> {
+  ops: [1]u64 = { address };
+  return function.insertInstruction(block, position, Operation.Load { .offset = 0, .alignment = (usize)1, .isVolatile = false }, kind, ops[..], place);
+}
+
+// Moves each value a threaded block defines and another block reads into a variable slot, stored
+// by the block and by each new block of `edges`, which passed `arrived` for the block's
+// parameters and on which its instructions make the constants `computed`, and loaded at each
+// read; then promotes the slots. `threaded` marks the blocks edges were threaded through.
+fn rebuild(function: &mut SsaFunction, edges: &[Threaded], arrived: &[Vec<u64>], computed: &[Vec<u64>], threaded: &[bool]) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const values := function.valueCount();
+  const blocks := function.blockCount();
+  // The values read outside the threaded block that defines them.
+  needed := try Vec<bool>.withCapacity(a, values);
+  try appendRepeated<bool>(&mut needed, false, values);
+  any := false;
+  block := (usize)0;
+  while (block < blocks) {
+    const found := function.block(block);
+    const listed := found.instructions.asSlice();
+    at := (usize)0;
+    while (at < listed.len) {
+      const operands := function.operandsOf(listed[at]);
+      operand := (usize)0;
+      while (operand < operands.len) {
+        if (readElsewhere(function, threaded, operands[operand], block)) {
+          needed.asMutSlice()[(usize)operands[operand]] = true;
+          any = true;
+        }
+        operand = operand + (usize)1;
+      }
+      at = at + (usize)1;
+    }
+    if (readElsewhere(function, threaded, found.value, block)) {
+      needed.asMutSlice()[(usize)found.value] = true;
+      any = true;
+    }
+    if (readElsewhere(function, threaded, found.secondValue, block)) {
+      needed.asMutSlice()[(usize)found.secondValue] = true;
+      any = true;
+    }
+    if (readElsewhere(function, threaded, found.thirdValue, block)) {
+      needed.asMutSlice()[(usize)found.thirdValue] = true;
+      any = true;
+    }
+    if (readElsewhere(function, threaded, found.fourthValue, block)) {
+      needed.asMutSlice()[(usize)found.fourthValue] = true;
+      any = true;
+    }
+    const leaving := found.edges.asSlice();
+    edge := (usize)0;
+    while (edge < leaving.len) {
+      const arguments := leaving[edge].arguments.asSlice();
+      argument := (usize)0;
+      while (argument < arguments.len) {
+        if (readElsewhere(function, threaded, arguments[argument], block)) {
+          needed.asMutSlice()[(usize)arguments[argument]] = true;
+          any = true;
+        }
+        argument = argument + (usize)1;
+      }
+      edge = edge + (usize)1;
+    }
+    block = block + (usize)1;
+  }
+  // What a threaded edge passed is read by its new block's stores.
+  passing := (usize)0;
+  while (passing < edges.len) {
+    const passed := arrived[passing].asSlice();
+    each := (usize)0;
+    while (each < passed.len) {
+      if (readElsewhere(function, threaded, passed[each], edges[passing].by)) {
+        needed.asMutSlice()[(usize)passed[each]] = true;
+        any = true;
+      }
+      each = each + (usize)1;
+    }
+    passing = passing + (usize)1;
+  }
+  if (!any) {
+    // A block every edge into which was threaded is no longer reached.
+    _ := try function.compact();
+    return .Ok(true);
+  }
+  // A slot for each, its address made once in the entry.
+  const pointer := function.addressKind();
+  addresses := try Vec<u64>.withCapacity(a, values);
+  try appendRepeated<u64>(&mut addresses, none(), values);
+  value := (usize)0;
+  while (value < values) {
+    if (needed.asSlice()[value]) {
+      const kind := function.kindOf((u64)value);
+      const slot := try function.addVariableSlot(kind);
+      const address := try function.insertInstruction((usize)0, (usize)0, Operation.SlotAddress { .slot = slot }, pointer, emptyU64(), 0);
+      addresses.asMutSlice()[value] = address;
+    }
+    value = value + (usize)1;
+  }
+  // Each new block stores what its edge passed, and what the instructions make of it. The
+  // threaded blocks still hold only their own instructions here.
+  at := (usize)0;
+  while (at < edges.len) {
+    const one := edges[at];
+    const passed := arrived[at].asSlice();
+    parameters := Vec<u64>.new(a);
+    try appendSlice<u64>(&mut parameters, function.block(one.through).parameters.asSlice());
+    position := function.block(one.by).instructions.len();
+    each := (usize)0;
+    while (each < parameters.len()) {
+      const parameter := parameters.asSlice()[each];
+      if (needed.asSlice()[(usize)parameter]) {
+        try storeAt(function, one.by, position, passed[each], addresses.asSlice()[(usize)parameter]);
+        position = position + (usize)1;
+      }
+      each = each + (usize)1;
+    }
+    const constants := computed[at].asSlice();
+    made := (usize)0;
+    while (made < constants.len) {
+      const result := function.instruction(function.block(one.through).instructions.asSlice()[made]).result;
+      if (needed.asSlice()[(usize)result]) {
+        try storeAt(function, one.by, position, constants[made], addresses.asSlice()[(usize)result]);
+        position = position + (usize)1;
+      }
+      made = made + (usize)1;
+    }
+    at = at + (usize)1;
+  }
+  // The threaded blocks store their parameters on entry and their instructions' results at
+  // their end.
+  block = (usize)1;
+  while (block < threaded.len) {
+    if (threaded[block]) {
+      parameters := Vec<u64>.new(a);
+      try appendSlice<u64>(&mut parameters, function.block(block).parameters.asSlice());
+      position := (usize)0;
+      index := (usize)0;
+      while (index < parameters.len()) {
+        const parameter := parameters.asSlice()[index];
+        if (needed.asSlice()[(usize)parameter]) {
+          try storeAt(function, block, position, parameter, addresses.asSlice()[(usize)parameter]);
+          position = position + (usize)1;
+        }
+        index = index + (usize)1;
+      }
+      const own := function.block(block).instructions.len();
+      each := position;
+      while (each < own) {
+        const result := function.instruction(function.block(block).instructions.asSlice()[each]).result;
+        if (needed.asSlice()[(usize)result]) {
+          const end := function.block(block).instructions.len();
+          try storeAt(function, block, end, result, addresses.asSlice()[(usize)result]);
+        }
+        each = each + (usize)1;
+      }
+    }
+    block = block + (usize)1;
+  }
+  // Each read outside the defining block loads the slot.
+  const all := function.blockCount();
+  block = (usize)0;
+  while (block < all) {
+    const place := function.block(block).place;
+    count := function.block(block).instructions.len();
+    position := (usize)0;
+    while (position < count) {
+      const instruction := function.block(block).instructions.asSlice()[position];
+      const operands := function.operandsOf(instruction).len;
+      operand := (usize)0;
+      while (operand < operands) {
+        const read := function.operandsOf(instruction)[operand];
+        if (moved(function, needed.asSlice(), read, block)) {
+          const kind := function.kindOf(read);
+          const loaded := try loadAt(function, block, position, kind, addresses.asSlice()[(usize)read], place);
+          function.setOperand(instruction, operand, loaded);
+          position = position + (usize)1;
+          count = count + (usize)1;
+        }
+        operand = operand + (usize)1;
+      }
+      position = position + (usize)1;
+    }
+    const exit := function.block(block).value;
+    if (moved(function, needed.asSlice(), exit, block)) {
+      const kind := function.kindOf(exit);
+      const loaded := try loadAt(function, block, count, kind, addresses.asSlice()[(usize)exit], place);
+      function.setExitValue(block, loaded);
+      count = count + (usize)1;
+    }
+    const exitSecond := function.block(block).secondValue;
+    if (moved(function, needed.asSlice(), exitSecond, block)) {
+      const kind := function.kindOf(exitSecond);
+      const loaded := try loadAt(function, block, count, kind, addresses.asSlice()[(usize)exitSecond], place);
+      function.setExitSecondValue(block, loaded);
+      count = count + (usize)1;
+    }
+    const exitThird := function.block(block).thirdValue;
+    if (moved(function, needed.asSlice(), exitThird, block)) {
+      const kind := function.kindOf(exitThird);
+      const loaded := try loadAt(function, block, count, kind, addresses.asSlice()[(usize)exitThird], place);
+      function.setExitThirdValue(block, loaded);
+      count = count + (usize)1;
+    }
+    const exitFourth := function.block(block).fourthValue;
+    if (moved(function, needed.asSlice(), exitFourth, block)) {
+      const kind := function.kindOf(exitFourth);
+      const loaded := try loadAt(function, block, count, kind, addresses.asSlice()[(usize)exitFourth], place);
+      function.setExitFourthValue(block, loaded);
+      count = count + (usize)1;
+    }
+    const leaving := function.block(block).edges.len();
+    edge := (usize)0;
+    while (edge < leaving) {
+      const arguments := function.block(block).edges.asSlice()[edge].arguments.len();
+      argument := (usize)0;
+      while (argument < arguments) {
+        const read := function.block(block).edges.asSlice()[edge].arguments.asSlice()[argument];
+        if (moved(function, needed.asSlice(), read, block)) {
+          const kind := function.kindOf(read);
+          const loaded := try loadAt(function, block, count, kind, addresses.asSlice()[(usize)read], place);
+          function.setArgument(block, edge, argument, loaded);
+          count = count + (usize)1;
+        }
+        argument = argument + (usize)1;
+      }
+      edge = edge + (usize)1;
+    }
+    block = block + (usize)1;
+  }
+  // A block every edge into which was threaded is no longer reached, and promotion passes
+  // arguments only along the edges of blocks it walks.
+  _ := try function.compact();
+  const graph := try SsaGraph.of(a, function);
+  return ssa_promotion.promote(function, &graph, false);
+}
+
+fn threadParameterEdges(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const blocks := function.blockCount();
+  // The parameter each block tests, found when an edge into it is first seen.
+  tests := try Vec<usize>.withCapacity(a, blocks);
+  try appendRepeated<usize>(&mut tests, ~(usize)0 - (usize)1, blocks);
+  // The edges that can go on, and what the block each enters makes of the constant it passes.
+  found := Vec<Threaded>.new(a);
+  results := Vec<Vec<u64>>.new(a);
+  made := Vec<u64>.new(a);
+  from := (usize)0;
+  while (from < blocks) {
+    const edges := function.block(from).edges.asSlice();
+    edge := (usize)0;
+    while (edge < edges.len) {
+      const through := edges[edge].block;
+      if (through != from) {
+        if (tests.asSlice()[through] == ~(usize)0 - (usize)1) { tests.asMutSlice()[through] = testedBy(function, through); }
+        const tested := tests.asSlice()[through];
+        if (tested != ~(usize)0 && try outcomes(function, through, tested, edges[edge].arguments.asSlice()[tested], &mut made)) {
+          // The condition is the parameter itself or one of the instructions.
+          const target := function.block(through);
+          condition := masked(function.constantOf(edges[edge].arguments.asSlice()[tested]).low, 64);
+          const producer := function.producerOf(target.value);
+          if (producer != ~(usize)0) { condition = made.asSlice()[instructionAt(function, through, producer, chain())]; }
+          taken := (usize)1;
+          if (condition != 0) { taken = (usize)0; }
+          try found.push((Threaded){ .from = from, .edge = edge, .through = through, .taken = taken, .by = ~(usize)0 });
+          copy := Vec<u64>.new(a);
+          try appendSlice<u64>(&mut copy, made.asSlice());
+          try results.push(copy);
+        }
+      }
+      edge = edge + (usize)1;
+    }
+    from = from + (usize)1;
+  }
+  if (found.len() == (usize)0) { return .Ok(false); }
+  // A loop's header keeps every edge into it.
+  const graph := try SsaGraph.of(a, function);
+  kept := Vec<Threaded>.new(a);
+  computed := Vec<Vec<u64>>.new(a);
+  at := (usize)0;
+  while (at < found.len()) {
+    const one := found.asSlice()[at];
+    header := !graph.reaches(one.through) || !graph.reaches(one.from);
+    if (!header) {
+      const incoming := graph.predecessorsOf(one.through);
+      each := (usize)0;
+      while (each < incoming.len) {
+        if (graph.reaches(incoming[each]) && graph.dominates(one.through, incoming[each])) { header = true; }
+        each = each + (usize)1;
+      }
+    }
+    if (!header) {
+      // The constants the block's condition-chain instructions make on this edge, as values
+      // (`none()` placeholder for pass-through instructions cloned into `one.by`).
+      const condMask := conditionChainMask(function, one.through);
+      const bits := results.asSlice()[at].asSlice();
+      values := try Vec<u64>.withCapacity(a, bits.len);
+      each := (usize)0;
+      while (each < bits.len) {
+        if ((condMask & (1ULL << (u32)each)) != 0) {
+          const kind := function.kindOf(function.instruction(function.block(one.through).instructions.asSlice()[each]).result);
+          const cVal := ((kind.isFloat()) ? (try function.exactConstant(kind, bits[each], 0)) : (try function.constant(kind, bits[each])));
+          try values.push(cVal);
+        } else {
+          try values.push(none());
+        }
+        each = each + (usize)1;
+      }
+      try kept.push(one);
+      try computed.push(values);
+    }
+    at = at + (usize)1;
+  }
+  const count := kept.len();
+  if (count == (usize)0) { return .Ok(false); }
+  // Which blocks edges are threaded through, whose values may need a slot.
+  threaded := try Vec<bool>.withCapacity(a, blocks);
+  try appendRepeated<bool>(&mut threaded, false, blocks);
+  at = (usize)0;
+  while (at < count) {
+    threaded.asMutSlice()[kept.asSlice()[at].through] = true;
+    at = at + (usize)1;
+  }
+  // Each edge goes to a new block that jumps on with what the branch would have passed; what the
+  // edge passed is kept for the new block's stores.
+  arrived := try Vec<Vec<u64>>.withCapacity(a, count);
+  at = (usize)0;
+  while (at < count) {
+    one := kept.asSlice()[at];
+    passed := Vec<u64>.new(a);
+    try appendSlice<u64>(&mut passed, function.block(one.from).edges.asSlice()[one.edge].arguments.asSlice());
+    const onward := function.block(one.through).edges.asSlice()[one.taken].block;
+    const place := function.block(one.through).place;
+    one.by = try function.addJumpBlock(onward, emptyU64(), place);
+    const condMask := conditionChainMask(function, one.through);
+    const throughCount := function.block(one.through).instructions.len();
+    insertPos := (usize)0;
+    each := (usize)0;
+    while (each < throughCount) {
+      if ((condMask & (1ULL << (u32)each)) == 0) {
+        const origId := function.block(one.through).instructions.asSlice()[each];
+        const orig := function.instruction(origId);
+        const origOps := function.operandsOf(origId);
+        clonedOps := try Vec<u64>.withCapacity(a, origOps.len);
+        oi := (usize)0;
+        while (oi < origOps.len) {
+          const op := origOps[oi];
+          const pPos := parameterAt(function, one.through, op);
+          if (pPos != ~(usize)0) {
+            try clonedOps.push(passed.asSlice()[pPos]);
+          } else {
+            const prod := function.producerOf(op);
+            if (prod != ~(usize)0) {
+              const idx := instructionAt(function, one.through, prod, each);
+              if (idx != ~(usize)0) {
+                try clonedOps.push(computed.asSlice()[at].asSlice()[idx]);
+              } else {
+                try clonedOps.push(op);
+              }
+            } else {
+              try clonedOps.push(op);
+            }
+          }
+          oi = oi + (usize)1;
+        }
+        const clonedVal := try function.insertInstruction(one.by, insertPos, orig.operation, orig.kind, clonedOps.asSlice(), orig.place);
+        insertPos = insertPos + (usize)1;
+        computed.asMutSlice()[at].asMutSlice()[each] = clonedVal;
+      }
+      each = each + (usize)1;
+    }
+    arguments := Vec<u64>.new(a);
+    try appendSlice<u64>(&mut arguments, function.block(one.through).edges.asSlice()[one.taken].arguments.asSlice());
+    argument := (usize)0;
+    while (argument < arguments.len()) {
+      const value := arguments.asSlice()[argument];
+      const position := parameterAt(function, one.through, value);
+      if (position != ~(usize)0) {
+        arguments.asMutSlice()[argument] = passed.asSlice()[position];
+      } else {
+        const producer := function.producerOf(value);
+        if (producer != ~(usize)0) {
+          const index := instructionAt(function, one.through, producer, chain());
+          if (index != ~(usize)0) { arguments.asMutSlice()[argument] = computed.asSlice()[at].asSlice()[index]; }
+        }
+      }
+      argument = argument + (usize)1;
+    }
+    try function.setEdge(one.by, (usize)0, onward, arguments.asSlice());
+    try function.setEdge(one.from, one.edge, one.by, emptyU64());
+    kept.asMutSlice()[at] = one;
+    try arrived.push(passed);
+    at = at + (usize)1;
+  }
+  try rebuild(function, kept.asSlice(), arrived.asSlice(), computed.asSlice(), threaded.asSlice());
+  return .Ok(true);
+}
+
+/// Threads every edge of `function` that passes a constant for the parameter its target tests,
+/// as well as equality-guarded edges (`v == K` / `Switch` cases) entering pure 0-parameter branch
+/// blocks that test `v` against constants; answers whether it threaded any.
+pub fn thread(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const eqChanged := try threadEqualityEdges(function);
+  const paramChanged := try threadParameterEdges(function);
+  return .Ok(eqChanged || paramChanged);
+}
+
+test "ssa_threading threads parameter constant edges and rebuilds escaping values" {
+  a := testAlloc();
+  expectEqual(chain(), (usize)6);
+  f := expectOk(SsaFunction.make(a, "thread_param", 64));
+  f.setResult(Kind.integer(64));
+  cond := expectOk(f.argument(Kind.flag()));
+  tagArg := expectOk(f.argument(Kind.integer(64)));
+  x := expectOk(f.argument(Kind.integer(64)));
+  y := expectOk(f.argument(Kind.integer(64)));
+
+  entry := expectOk(f.newBlock());
+  b1 := expectOk(f.newBlock());
+  b2 := expectOk(f.newBlock());
+  join := expectOk(f.newBlock());
+  okBlk := expectOk(f.newBlock());
+  errBlk := expectOk(f.newBlock());
+  tagParam := expectOk(f.addParameter(join, Kind.integer(64)));
+  valParam := expectOk(f.addParameter(join, Kind.integer(64)));
+
+  f.startBlock(entry);
+  _ := expectOk(f.branchIf(cond, b1, b2));
+
+  f.startBlock(b1);
+  c1 := expectOk(f.integer(64, 1));
+  args1: [2]u64 = { c1, x };
+  _ := expectOk(f.jumpWith(join, args1[..]));
+
+  f.startBlock(b2);
+  args2: [2]u64 = { tagArg, y };
+  _ := expectOk(f.jumpWith(join, args2[..]));
+
+  f.startBlock(join);
+  incOne := expectOk(f.integer(64, 1));
+  inc := expectOk(f.binary(Binary.Add, valParam, incOne));
+  eq1 := expectOk(f.compare(Predicate.Eq, tagParam, incOne));
+  _ := expectOk(f.branchIf(eq1, okBlk, errBlk));
+
+  f.startBlock(okBlk);
+  _ := expectOk(f.ret(inc));
+
+  f.startBlock(errBlk);
+  c99 := expectOk(f.integer(64, 99));
+  _ := expectOk(f.ret(c99));
+
+  _ := expectOk(f.finish());
+  expectNone(expectOk(verify.check(a, &f)));
+
+  changed := expectOk(thread(&mut f));
+  expectTrue(changed);
+  expectNone(expectOk(verify.check(a, &f)));
+  // b1's jump must now go to a newly inserted jump block bypassing `join`, straight to `okBlk`.
+  const b1Target := f.block(b1).edges.asSlice()[0].block;
+  expectTrue(b1Target != join);
+  expectEqual(f.block(b1Target).exit, BlockExit.Jump);
+  expectEqual(f.block(b1Target).edges.asSlice()[0].block, okBlk);
+}
+
+test "ssa_threading threads equality-guarded edges through zero-param branch" {
+  a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "thread_eq", 64));
+  f.setResult(Kind.integer(64));
+  x := expectOk(f.argument(Kind.integer(64)));
+
+  entry := expectOk(f.newBlock());
+  mid := expectOk(f.newBlock());
+  ret0 := expectOk(f.newBlock());
+  ret1 := expectOk(f.newBlock());
+  ret2 := expectOk(f.newBlock());
+
+  f.startBlock(entry);
+  c5 := expectOk(f.integer(64, 5));
+  eq5 := expectOk(f.compare(Predicate.Eq, x, c5));
+  _ := expectOk(f.branchIf(eq5, mid, ret0));
+
+  f.startBlock(mid);
+  c10 := expectOk(f.integer(64, 10));
+  lt10 := expectOk(f.compare(Predicate.Ult, x, c10));
+  _ := expectOk(f.branchIf(lt10, ret1, ret2));
+
+  f.startBlock(ret0);
+  v0 := expectOk(f.integer(64, 0));
+  _ := expectOk(f.ret(v0));
+
+  f.startBlock(ret1);
+  v1 := expectOk(f.integer(64, 1));
+  _ := expectOk(f.ret(v1));
+
+  f.startBlock(ret2);
+  v2 := expectOk(f.integer(64, 2));
+  _ := expectOk(f.ret(v2));
+
+  _ := expectOk(f.finish());
+  expectNone(expectOk(verify.check(a, &f)));
+
+  const beforeBlocks := f.blockCount();
+  changed := expectOk(thread(&mut f));
+  expectTrue(changed);
+  expectNone(expectOk(verify.check(a, &f)));
+  // `mid` and `ret2` became unreachable and were compacted out.
+  expectTrue(f.blockCount() < beforeBlocks);
+  const trueTarget := f.block(0).edges.asSlice()[0].block;
+  expectEqual(f.block(trueTarget).exit, BlockExit.Return);
+}
+
+test "ssa_threading threads switch case edges and preserves loop headers" {
+  a := testAlloc();
+  // Part A: switch case edge threads past zero-param branch testing same scrutinee.
+  f := expectOk(SsaFunction.make(a, "thread_switch", 64));
+  f.setResult(Kind.integer(64));
+  x := expectOk(f.argument(Kind.integer(64)));
+
+  entry := expectOk(f.newBlock());
+  mid := expectOk(f.newBlock());
+  ret0 := expectOk(f.newBlock());
+  ret1 := expectOk(f.newBlock());
+  ret2 := expectOk(f.newBlock());
+
+  f.startBlock(entry);
+  cases: [2]u64 = { 7, (u64)mid };
+  _ := expectOk(f.switchOn(x, cases[..], ret0));
+
+  f.startBlock(mid);
+  c7 := expectOk(f.integer(64, 7));
+  eq7 := expectOk(f.compare(Predicate.Eq, x, c7));
+  _ := expectOk(f.branchIf(eq7, ret1, ret2));
+
+  f.startBlock(ret0);
+  v0 := expectOk(f.integer(64, 10));
+  _ := expectOk(f.ret(v0));
+
+  f.startBlock(ret1);
+  v1 := expectOk(f.integer(64, 20));
+  _ := expectOk(f.ret(v1));
+
+  f.startBlock(ret2);
+  v2 := expectOk(f.integer(64, 30));
+  _ := expectOk(f.ret(v2));
+
+  _ := expectOk(f.finish());
+  expectNone(expectOk(verify.check(a, &f)));
+  expectTrue(expectOk(thread(&mut f)));
+  expectNone(expectOk(verify.check(a, &f)));
+  expectEqual(f.block(f.block(0).edges.asSlice()[1].block).exit, BlockExit.Return);
+
+  // Part B: loop header with constant incoming edge must NOT be threaded.
+  g := expectOk(SsaFunction.make(a, "thread_loop_hdr", 64));
+  g.setResult(Kind.integer(64));
+  gEntry := expectOk(g.newBlock());
+  hdr := expectOk(g.newBlock());
+  doneBlk := expectOk(g.newBlock());
+  p := expectOk(g.addParameter(hdr, Kind.integer(64)));
+
+  g.startBlock(gEntry);
+  initOne := expectOk(g.integer(64, 1));
+  initArgs: [1]u64 = { initOne };
+  _ := expectOk(g.jumpWith(hdr, initArgs[..]));
+
+  g.startBlock(hdr);
+  cZero := expectOk(g.integer(64, 0));
+  keepGoing := expectOk(g.compare(Predicate.Ne, p, cZero));
+  backArgs: [1]u64 = { cZero };
+  _ := expectOk(g.branchWith(keepGoing, hdr, backArgs[..], doneBlk, emptyU64()));
+
+  g.startBlock(doneBlk);
+  _ := expectOk(g.ret(p));
+
+  _ := expectOk(g.finish());
+  expectNone(expectOk(verify.check(a, &g)));
+  expectFalse(expectOk(thread(&mut g)));
+  expectNone(expectOk(verify.check(a, &g)));
+}

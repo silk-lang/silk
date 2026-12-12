@@ -1,0 +1,545 @@
+//! §4.2 preprocessing include memo store, read sets, bulk negative filter, per-name fast path,
+//! diagnostic pragma deltas/reads, and §4.6 telemetry counters.
+//!
+//! Each `MemoEntry` covers one inclusion of a file `F` (including everything `F` includes), keyed
+//! by `(F.contentHash, modeHash)` — never by path and never by warning options (§4.0).
+import c.ident { IdentTable }
+import c.loc { DiagPragmaOp, DiagPragmaRead, PpDiag }
+import c.macro_table as MT
+import c.macro_table { MacroDef, MacroPool, MacroTable }
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+// Include & embed resolution kinds stored in `IncludeRead.kind`.
+pub const INC_QUOTE: u8 = 0;
+pub const INC_ANGLE: u8 = 1;
+pub const INC_NEXT_QUOTE: u8 = 2;
+pub const INC_NEXT_ANGLE: u8 = 3;
+pub const INC_HAS_QUOTE: u8 = 4;
+pub const INC_HAS_ANGLE: u8 = 5;
+pub const INC_HAS_NEXT_QUOTE: u8 = 6;
+pub const INC_HAS_NEXT_ANGLE: u8 = 7;
+pub const INC_EMBED_QUOTE: u8 = 8;
+pub const INC_EMBED_ANGLE: u8 = 9;
+pub const INC_HAS_EMBED_QUOTE: u8 = 10;
+pub const INC_HAS_EMBED_ANGLE: u8 = 11;
+
+// Feature operator kinds stored in `FeatureRead.kind`.
+pub const FEAT_BUILTIN: u8 = 0;
+pub const FEAT_ATTRIBUTE: u8 = 1;
+pub const FEAT_FEATURE: u8 = 2;
+pub const FEAT_EXTENSION: u8 = 3;
+pub const FEAT_C_ATTRIBUTE: u8 = 4;
+pub const FEAT_DECLSPEC_ATTRIBUTE: u8 = 5;
+pub const FEAT_CPP_ATTRIBUTE: u8 = 6;
+pub const FEAT_WARNING: u8 = 7;
+pub const FEAT_CONSTEXPR_BUILTIN: u8 = 8;
+pub const FEAT_BUILDING_MODULE: u8 = 9;
+pub const FEAT_IS_IDENTIFIER: u8 = 10;
+
+/// One positive macro-name read recorded against the outer context (§4.2).
+pub struct MacroRead {
+  pub ident: u32,
+  pub wasDefined: bool,
+  pub defDigest: ContentHash,
+};
+
+/// One `#include` / `#include_next` / `__has_include*` / `#embed` / `__has_embed` resolution
+/// in the entry's include tree. `includerRef == 0` names the entry's root file `F`;
+/// `includerRef == k > 0` names the file resolved by `includeReads[k - 1]`.
+pub struct IncludeRead {
+  pub includerRef: u32,
+  pub kind: u8,
+  pub found: bool,
+  pub nameStart: u32,
+  pub nameLen: u32,
+  pub resolvedHash: ContentHash,
+};
+
+/// One `#pragma once` membership check recorded against this unit's resolved file identity.
+/// `fileRef == 0` names `F`; `fileRef == k > 0` names `includeReads[k - 1]`.
+pub struct OnceRead {
+  pub fileRef: u32,
+  pub alreadySeen: bool,
+};
+
+/// One `__has_builtin` / `__has_attribute` / `__has_feature` / `__has_extension` /
+/// `__has_c_attribute` answer recorded as a read (§4.0).
+pub struct FeatureRead {
+  pub kind: u8,
+  pub argIdent: u32,
+  pub result: i64,
+};
+
+/// One `pop_macro` that consumed a frame pushed outside this entry (§4.2).
+pub struct MacroStackRead {
+  pub name: u32,
+  pub wasPresent: bool,
+  pub wasDefined: bool,
+  pub defDigest: ContentHash,
+};
+
+/// One net macro-table effect applied on replay (`defId == MT.UNDEF_ID` means `#undef`).
+pub struct MacroDeltaOp {
+  pub name: u32,
+  pub defId: u32,
+};
+
+/// One ordered `push_macro` / `pop_macro` stack effect applied on replay.
+pub struct StackDeltaOp {
+  pub isPush: bool,
+  pub name: u32,
+  pub pushedDefId: u32,
+};
+
+/// Compact deduplicated set of identifier IDs passed through unexpanded as "not a macro" (§4.2).
+pub owned struct NegativeFilter {
+  pub idents: Vec<u32>,
+  table: Vec<u32>,
+};
+
+/// Result of one bulk negative-lookup intersection check.
+pub struct BulkCheckResult {
+  pub collided: bool,
+  pub comparisons: u64,
+  pub iteratedNegativeSide: bool,
+};
+
+fn hashU32(x: u32) -> usize {
+  h := (u64)x;
+  h = (h ^ (h >> 16)) * 73244475ULL;
+  h = (h ^ (h >> 16)) * 73244475ULL;
+  h = h ^ (h >> 16);
+  return (usize)h;
+}
+
+impl NegativeFilter {
+  pub fn empty(a: AllocRef) -> NegativeFilter {
+    return (NegativeFilter){
+      .idents = Vec<u32>.new(a),
+      .table = Vec<u32>.new(a),
+    };
+  }
+
+  /// Builds a deduplicated `NegativeFilter` with an open-addressed probe table from `rawIdents`.
+  pub fn fromSlice(a: AllocRef, rawIdents: &[u32]) -> Result<NegativeFilter, AllocError> {
+    const n := rawIdents.len;
+    if (n == 0) {
+      return .Ok(NegativeFilter.empty(a));
+    }
+    cap: usize = 8;
+    while (cap < n * 2) {
+      cap = cap + cap;
+    }
+    table := try Vec<u32>.withCapacity(a, cap);
+    fillIdx: usize = 0;
+    while (fillIdx < cap) {
+      try table.push(~(u32)0);
+      fillIdx = fillIdx + 1;
+    }
+    const mask := cap - 1;
+    unique := try Vec<u32>.withCapacity(a, n);
+    tableSlice := table.asMutSlice();
+    i: usize = 0;
+    while (i < n) {
+      const id := rawIdents[i];
+      slot := hashU32(id) & mask;
+      found := false;
+      while (true) {
+        const cur := tableSlice[slot];
+        if (cur == ~(u32)0) {
+          tableSlice[slot] = id;
+          break;
+        }
+        if (cur == id) {
+          found = true;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+      if (!found) {
+        try unique.push(id);
+      }
+      i = i + 1;
+    }
+    return .Ok((NegativeFilter){
+      .idents = unique,
+      .table = table,
+    });
+  }
+
+  /// Convenience wrapper accepting an owned `Vec<u32>` matching Stage 0 `fromList`.
+  pub fn fromList(a: AllocRef, rawIdents: Vec<u32>) -> Result<NegativeFilter, AllocError> {
+    return NegativeFilter.fromSlice(a, rawIdents.asSlice());
+  }
+
+  /// Number of unique negative identifier reads in this filter.
+  pub fn count(self: &Self) -> usize {
+    return self.idents.len();
+  }
+
+  /// Intersects `self` with `macros.definedNames`, iterating the smaller side (§4.2).
+  pub fn intersectsMacros(self: &Self, macros: &MacroTable) -> BulkCheckResult {
+    const negCount := self.idents.len();
+    const defCount := macros.definedCount();
+    if (negCount == 0 || defCount == 0) {
+      return (BulkCheckResult){
+        .collided = false,
+        .comparisons = 0,
+        .iteratedNegativeSide = negCount <= defCount,
+      };
+    }
+    if (negCount <= defCount) {
+      const negSlice := self.idents.asSlice();
+      i: usize = 0;
+      while (i < negSlice.len) {
+        if (macros.isDefined(negSlice[i])) {
+          return (BulkCheckResult){
+            .collided = true,
+            .comparisons = (u64)(i + 1),
+            .iteratedNegativeSide = true,
+          };
+        }
+        i = i + 1;
+      }
+      return (BulkCheckResult){
+        .collided = false,
+        .comparisons = (u64)negSlice.len,
+        .iteratedNegativeSide = true,
+      };
+    }
+    const defSlice := macros.definedNames.asSlice();
+    const tableSlice := self.table.asSlice();
+    const mask := tableSlice.len - 1;
+    probes: u64 = 0;
+    i: usize = 0;
+    while (i < defSlice.len) {
+      const id := defSlice[i];
+      slot := hashU32(id) & mask;
+      while (true) {
+        probes = probes + 1;
+        const cur := tableSlice[slot];
+        if (cur == ~(u32)0) {
+          break;
+        }
+        if (cur == id) {
+          return (BulkCheckResult){
+            .collided = true,
+            .comparisons = probes,
+            .iteratedNegativeSide = false,
+          };
+        }
+        slot = (slot + 1) & mask;
+      }
+      i = i + 1;
+    }
+    return (BulkCheckResult){
+      .collided = false,
+      .comparisons = probes,
+      .iteratedNegativeSide = false,
+    };
+  }
+}
+
+/// One cached inclusion of a file `F` (with everything `F` includes) (§4.2).
+pub owned struct MemoEntry {
+  pub contentHash: ContentHash,
+  pub modeHash: ContentHash,
+  pub samplePath: ByteBuf,
+  pub recordedRootFileId: u32,
+  pub recordedRootDirIdx: u32,
+  pub recordedSourceEpoch: u64,
+  pub recordedSearchPathsDigest: ContentHash,
+  pub recordedResolvedIds: Vec<u32>,
+  /// Order-independent macro table digest on entry (§4.0 per-name fast path).
+  pub entryMacroDigest: ContentHash,
+  pub positiveReads: Vec<MacroRead>,
+  pub negativeFilter: NegativeFilter,
+  pub includeReads: Vec<IncludeRead>,
+  pub strings: ByteBuf,
+  pub onceReads: Vec<OnceRead>,
+  pub featureReads: Vec<FeatureRead>,
+  pub stackReads: Vec<MacroStackRead>,
+  pub diagPragmaReads: Vec<DiagPragmaRead>,
+  pub usedFile: bool,
+  pub fileStart: u32,
+  pub fileLen: u32,
+  pub usedBaseFile: bool,
+  pub baseFileStart: u32,
+  pub baseFileLen: u32,
+  pub usedIncludeLevel: bool,
+  pub includeLevel: u32,
+  pub usedIncludeNextRoot: bool,
+  pub includeNextDirIdx: u32,
+  pub startsWithLParen: bool,
+  pub macroDelta: Vec<MacroDeltaOp>,
+  pub onceDelta: Vec<u32>,
+  pub stackDelta: Vec<StackDeltaOp>,
+  pub diagPragmaDelta: Vec<DiagPragmaOp>,
+  pub chunks: Vec<u32>,
+  /// Parallel to `chunks`: `fileRef` (`0` = root `F`, `k > 0` = `includeReads[k - 1]`) for
+  /// rebuilding per-unit `PositionMap` instances on replay without mutating shared chunks.
+  pub chunkFileRefs: Vec<u32>,
+  pub diagnostics: Vec<PpDiag>,
+  pub diagStrings: ByteBuf,
+  pub errorCount: u32,
+  pub totalOutputTokens: u64,
+};
+
+impl MemoEntry {
+  /// Returns the byte slice of `includeReads[idx]`'s written header/resource name.
+  pub fn includeName(self: &Self, idx: usize) -> &[u8] {
+    const r := self.includeReads.asSlice()[idx];
+    const s := (usize)r.nameStart;
+    const len := (usize)r.nameLen;
+    return self.strings.asBytes()[s..s + len];
+  }
+
+  /// Checks all positive macro reads against `macros` and `pool`.
+  pub fn checkPositiveReads(self: &Self, macros: &MacroTable, pool: &MacroPool) -> bool {
+    const reads := self.positiveReads.asSlice();
+    const defs := pool.defs.asSlice();
+    i: usize = 0;
+    while (i < reads.len) {
+      const r := reads[i];
+      const curId := macros.get(r.ident);
+      if (r.wasDefined) {
+        if (curId == MT.UNDEF_ID) {
+          return false;
+        }
+        if (!ContentHash.equals(defs[(usize)curId].digest, r.defDigest)) {
+          return false;
+        }
+      } else {
+        if (curId != MT.UNDEF_ID) {
+          return false;
+        }
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+}
+
+/// Per-unit §4.6 telemetry counters (for `--replay` step lines and differential checks).
+pub struct UnitTelemetry {
+  pub filesLexed: u64,
+  pub inclusionsReplayed: u64,
+  pub inclusionsRun: u64,
+  pub pragmaOnceSkips: u64,
+  pub includeGuardSkips: u64,
+  pub fastPathHits: u64,
+  pub slowPathHits: u64,
+  pub notReusableCount: u64,
+};
+
+impl UnitTelemetry {
+  pub fn zero() -> UnitTelemetry {
+    return (UnitTelemetry){
+      .filesLexed = 0,
+      .inclusionsReplayed = 0,
+      .inclusionsRun = 0,
+      .pragmaOnceSkips = 0,
+      .includeGuardSkips = 0,
+      .fastPathHits = 0,
+      .slowPathHits = 0,
+      .notReusableCount = 0,
+    };
+  }
+}
+
+/// Cumulative session-wide telemetry counters across preprocessing runs.
+pub struct MemoStats {
+  pub totalInclusions: u64,
+  pub pragmaOnceSkips: u64,
+  pub includeGuardSkips: u64,
+  pub memoLookups: u64,
+  pub memoHits: u64,
+  pub memoFastPathHits: u64,
+  pub memoSlowPathHits: u64,
+  pub memoMissesNoEntry: u64,
+  pub memoMissesValidated: u64,
+  pub candidatesChecked: u64,
+  pub failPositiveRead: u64,
+  pub failNegativeBulk: u64,
+  pub failIncludeTree: u64,
+  pub failOnceSet: u64,
+  pub failFeature: u64,
+  pub failMacroStack: u64,
+  pub failDiagPragma: u64,
+  pub failPosition: u64,
+  pub failPendingLParen: u64,
+  pub notReusableEntries: u64,
+  pub entriesRecorded: u64,
+  pub bulkChecksRun: u64,
+  pub bulkIteratedNeg: u64,
+  pub bulkIteratedDef: u64,
+  pub bulkComparisons: u64,
+  pub bulkCheckNanos: u64,
+  pub fastPathValidateNanos: u64,
+  pub slowPathPosValidateNanos: u64,
+  pub nonMacroValidateNanos: u64,
+  pub featureValidateNanos: u64,
+  pub includeTreeValidateNanos: u64,
+  pub featureChecksTotal: u64,
+  pub includeResolutionsTotal: u64,
+  pub includeTreeFastHits: u64,
+  pub includeTreeSlowWalks: u64,
+  pub replayApplyNanos: u64,
+  pub recordFreezeNanos: u64,
+};
+
+impl MemoStats {
+  pub fn new() -> MemoStats {
+    return (MemoStats){
+      .totalInclusions = 0,
+      .pragmaOnceSkips = 0,
+      .includeGuardSkips = 0,
+      .memoLookups = 0,
+      .memoHits = 0,
+      .memoFastPathHits = 0,
+      .memoSlowPathHits = 0,
+      .memoMissesNoEntry = 0,
+      .memoMissesValidated = 0,
+      .candidatesChecked = 0,
+      .failPositiveRead = 0,
+      .failNegativeBulk = 0,
+      .failIncludeTree = 0,
+      .failOnceSet = 0,
+      .failFeature = 0,
+      .failMacroStack = 0,
+      .failDiagPragma = 0,
+      .failPosition = 0,
+      .failPendingLParen = 0,
+      .notReusableEntries = 0,
+      .entriesRecorded = 0,
+      .bulkChecksRun = 0,
+      .bulkIteratedNeg = 0,
+      .bulkIteratedDef = 0,
+      .bulkComparisons = 0,
+      .bulkCheckNanos = 0,
+      .fastPathValidateNanos = 0,
+      .slowPathPosValidateNanos = 0,
+      .nonMacroValidateNanos = 0,
+      .featureValidateNanos = 0,
+      .includeTreeValidateNanos = 0,
+      .featureChecksTotal = 0,
+      .includeResolutionsTotal = 0,
+      .includeTreeFastHits = 0,
+      .includeTreeSlowWalks = 0,
+      .replayApplyNanos = 0,
+      .recordFreezeNanos = 0,
+    };
+  }
+
+  pub fn make() -> MemoStats {
+    return MemoStats.new();
+  }
+}
+
+/// Cross-unit §4.2 inclusion memo store keyed by `(contentHash, modeHash)`.
+pub owned struct IncludeMemoStore {
+  pub entries: Vec<MemoEntry>,
+  index: InternIndex,
+  pub stats: MemoStats,
+};
+
+fn memoKeyHash(contentHash: ContentHash, modeHash: ContentHash) -> u64 {
+  return (contentHash.high ^ modeHash.low) ^ ((contentHash.low ^ modeHash.high) * 11400714819323198485ULL);
+}
+
+impl IncludeMemoStore {
+  pub fn new(a: AllocRef) -> IncludeMemoStore {
+    return (IncludeMemoStore){
+      .entries = Vec<MemoEntry>.new(a),
+      .index = InternIndex.new(a),
+      .stats = MemoStats.new(),
+    };
+  }
+
+  pub fn make(a: AllocRef) -> IncludeMemoStore {
+    return IncludeMemoStore.new(a);
+  }
+
+  /// Returns the first candidate entry index for `(contentHash, modeHash)`, or `NO_ENTRY`.
+  pub fn firstCandidate(self: &Self, contentHash: ContentHash, modeHash: ContentHash) -> usize {
+    const hash := memoKeyHash(contentHash, modeHash);
+    return self.index.first(hash);
+  }
+
+  /// Returns the next candidate entry index after `prev` in the same hash chain, or `NO_ENTRY`.
+  pub fn nextCandidate(self: &Self, prev: usize) -> usize {
+    return self.index.after(prev);
+  }
+
+  /// Inserts a new `MemoEntry` into the store and returns its entry index.
+  pub fn insert(self: &mut Self, entry: MemoEntry) -> Result<usize, AllocError> {
+    const hash := memoKeyHash(entry.contentHash, entry.modeHash);
+    const idx := self.entries.len();
+    try self.entries.push(entry);
+    _ := try self.index.record(hash);
+    self.stats.entriesRecorded = self.stats.entriesRecorded + 1;
+    return .Ok(idx);
+  }
+}
+
+test "c.include_memo NegativeFilter deduplication and smaller-side intersection" {
+  a := testAlloc();
+  idents := expectOk(IdentTable.new(a));
+  const idX := expectOk(idents.intern("X"));
+  const idY := expectOk(idents.intern("Y"));
+  const idZ := expectOk(idents.intern("Z"));
+  const idW := expectOk(idents.intern("W"));
+
+  raw := Vec<u32>.new(a);
+  _ := expectOk(raw.push(idX));
+  _ := expectOk(raw.push(idY));
+  _ := expectOk(raw.push(idX));
+  _ := expectOk(raw.push(idZ));
+  const nf := expectOk(NegativeFilter.fromList(a, raw));
+  expectEqual(nf.count(), (usize)3);
+
+  pool := MacroPool.new(a);
+  const d0 := ContentHash.of("1");
+  const defW := expectOk(pool.add((MacroDef){
+    .name = idW,
+    .isFunctionLike = false,
+    .isVariadic = false,
+    .hasGnuNamedVararg = false,
+    .definedInSystemHeader = false,
+    .params = Vec<u32>.new(a),
+    .body = Vec<MT.PpToken>.new(a),
+    .bodyText = ByteBuf.new(a),
+    .digest = d0,
+    .bindingContrib = MT.macroBindingContribution(idW, d0),
+  }));
+  const defY := expectOk(pool.add((MacroDef){
+    .name = idY,
+    .isFunctionLike = false,
+    .isVariadic = false,
+    .hasGnuNamedVararg = false,
+    .definedInSystemHeader = false,
+    .params = Vec<u32>.new(a),
+    .body = Vec<MT.PpToken>.new(a),
+    .bodyText = ByteBuf.new(a),
+    .digest = d0,
+    .bindingContrib = MT.macroBindingContribution(idY, d0),
+  }));
+
+  mt := MacroTable.new(a);
+  _ := expectOk(mt.define(idW, defW, &pool));
+  // defCount (1) < negCount (3) -> iterates defined side, no collision
+  const r1 := nf.intersectsMacros(&mt);
+  expectFalse(r1.collided);
+  expectFalse(r1.iteratedNegativeSide);
+
+  _ := expectOk(mt.define(idY, defY, &pool));
+  const r2 := nf.intersectsMacros(&mt);
+  expectTrue(r2.collided);
+  expectFalse(r2.iteratedNegativeSide);
+}

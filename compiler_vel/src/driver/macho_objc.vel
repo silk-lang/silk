@@ -1,0 +1,1364 @@
+//! Objective-C section placement, coalescing, image metadata, and ARM64 message-send stubs
+//! (`driver.macho_objc`).
+import backend.aarch64_encode as enc
+import driver.macho_error { LinkError, linkError, mapAlloc }
+import driver.macho_input as macho_input
+import driver.macho_input {
+  InputReloc,
+  InputSection,
+  InputSymbol,
+  InputUnit,
+  SectionKind,
+}
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn prefix(value: &[u8], start: &[u8]) -> bool {
+  return value.len >= start.len && equal(value[0..start.len], start);
+}
+
+/// Returns the Darwin output segment, keeping runtime-mutated Objective-C metadata writable.
+pub fn classifySegment(segment: &[u8], name: &[u8]) -> &'static [u8] {
+  if (
+    equal(name, "__objc_methname")
+    || equal(name, "__objc_classname")
+    || equal(name, "__objc_methtype")
+    || equal(name, "__objc_methlist")
+    || equal(name, "__objc_stubs")
+  ) {
+    return "__TEXT";
+  }
+  if (
+    equal(name, "__objc_classlist")
+    || equal(name, "__objc_nlclslist")
+    || equal(name, "__objc_catlist")
+    || equal(name, "__objc_nlcatlist")
+    || equal(name, "__objc_protolist")
+    || equal(name, "__cfstring")
+    || equal(name, "__objc_imageinfo")
+  ) {
+    return "__DATA_CONST";
+  }
+  if (prefix(name, "__objc_")) {
+    return "__DATA";
+  }
+  if (equal(segment, "__TEXT")) {
+    return "__TEXT";
+  }
+  if (equal(name, "__const") || equal(name, "__mod_init_func")) {
+    return "__DATA_CONST";
+  }
+  return "__DATA";
+}
+
+/// Returns the record size of runtime-scanned tables that cannot contain inter-unit holes.
+pub fn pointerStride(name: &[u8]) -> u64 {
+  if (equal(name, "__cfstring")) {
+    return 32;
+  }
+  if (
+    equal(name, "__objc_classlist")
+    || equal(name, "__objc_nlclslist")
+    || equal(name, "__objc_selrefs")
+    || equal(name, "__objc_classrefs")
+    || equal(name, "__objc_superrefs")
+    || equal(name, "__objc_protorefs")
+    || equal(name, "__objc_catlist")
+    || equal(name, "__objc_nlcatlist")
+    || equal(name, "__objc_protolist")
+  ) {
+    return 8;
+  }
+  return 0;
+}
+
+struct Cut {
+  section: usize,
+  start: u64,
+  end: u64,
+  targetSection: usize,
+  targetOffset: u64,
+  discardSymbols: bool,
+};
+
+fn cutLess(a: Cut, b: Cut) -> bool {
+  if (a.section != b.section) {
+    return a.section < b.section;
+  }
+  if (a.start != b.start) {
+    return a.start < b.start;
+  }
+  return a.end < b.end;
+}
+
+fn siftDownCuts(arr: &mut [Cut], start: usize, end: usize) {
+  root := start;
+  while (true) {
+    child := root * 2 + 1;
+    if (child >= end) {
+      break;
+    }
+    swapIdx := root;
+    if (cutLess(arr[swapIdx], arr[child])) {
+      swapIdx = child;
+    }
+    if (child + 1 < end && cutLess(arr[swapIdx], arr[child + 1])) {
+      swapIdx = child + 1;
+    }
+    if (swapIdx == root) {
+      break;
+    }
+    tmp := arr[root];
+    arr[root] = arr[swapIdx];
+    arr[swapIdx] = tmp;
+    root = swapIdx;
+  }
+}
+
+fn sortCuts(arr: &mut [Cut]) {
+  n := arr.len;
+  if (n <= 1) {
+    return;
+  }
+  start := n / 2;
+  while (start > 0) {
+    start = start - 1;
+    siftDownCuts(arr, start, n);
+  }
+  end := n;
+  while (end > 1) {
+    end = end - 1;
+    tmp := arr[end];
+    arr[end] = arr[0];
+    arr[0] = tmp;
+    siftDownCuts(arr, 0, end);
+  }
+}
+
+struct SymbolPos {
+  section: usize,
+  offset: u64,
+};
+
+fn symbolPosLess(a: SymbolPos, b: SymbolPos) -> bool {
+  if (a.section != b.section) {
+    return a.section < b.section;
+  }
+  return a.offset < b.offset;
+}
+
+fn siftDownSymbolPos(arr: &mut [SymbolPos], start: usize, end: usize) {
+  root := start;
+  while (true) {
+    child := root * 2 + 1;
+    if (child >= end) {
+      break;
+    }
+    swapIdx := root;
+    if (symbolPosLess(arr[swapIdx], arr[child])) {
+      swapIdx = child;
+    }
+    if (child + 1 < end && symbolPosLess(arr[swapIdx], arr[child + 1])) {
+      swapIdx = child + 1;
+    }
+    if (swapIdx == root) {
+      break;
+    }
+    tmp := arr[root];
+    arr[root] = arr[swapIdx];
+    arr[swapIdx] = tmp;
+    root = swapIdx;
+  }
+}
+
+fn sortSymbolPos(arr: &mut [SymbolPos]) {
+  n := arr.len;
+  if (n <= 1) {
+    return;
+  }
+  start := n / 2;
+  while (start > 0) {
+    start = start - 1;
+    siftDownSymbolPos(arr, start, n);
+  }
+  end := n;
+  while (end > 1) {
+    end = end - 1;
+    tmp := arr[end];
+    arr[end] = arr[0];
+    arr[0] = tmp;
+    siftDownSymbolPos(arr, 0, end);
+  }
+}
+
+struct WeakCandidate {
+  section: usize,
+  offset: u64,
+  origIndex: usize,
+  winner: usize,
+};
+
+fn weakCandidateLess(a: WeakCandidate, b: WeakCandidate) -> bool {
+  if (a.section != b.section) {
+    return a.section < b.section;
+  }
+  if (a.offset != b.offset) {
+    return a.offset < b.offset;
+  }
+  return a.origIndex < b.origIndex;
+}
+
+fn siftDownWeakCandidates(arr: &mut [WeakCandidate], start: usize, end: usize) {
+  root := start;
+  while (true) {
+    child := root * 2 + 1;
+    if (child >= end) {
+      break;
+    }
+    swapIdx := root;
+    if (weakCandidateLess(arr[swapIdx], arr[child])) {
+      swapIdx = child;
+    }
+    if (child + 1 < end && weakCandidateLess(arr[swapIdx], arr[child + 1])) {
+      swapIdx = child + 1;
+    }
+    if (swapIdx == root) {
+      break;
+    }
+    tmp := arr[root];
+    arr[root] = arr[swapIdx];
+    arr[swapIdx] = tmp;
+    root = swapIdx;
+  }
+}
+
+fn sortWeakCandidates(arr: &mut [WeakCandidate]) {
+  n := arr.len;
+  if (n <= 1) {
+    return;
+  }
+  start := n / 2;
+  while (start > 0) {
+    start = start - 1;
+    siftDownWeakCandidates(arr, start, n);
+  }
+  end := n;
+  while (end > 1) {
+    end = end - 1;
+    tmp := arr[end];
+    arr[end] = arr[0];
+    arr[0] = tmp;
+    siftDownWeakCandidates(arr, 0, end);
+  }
+}
+
+owned struct CutIndex {
+  cuts: Vec<Cut>,
+  secStart: Vec<usize>,
+  prefixRemoved: Vec<u64>,
+};
+
+fn buildCutIndex(a: AllocRef, rawCuts: &[Cut], sectionCount: usize) -> Result<CutIndex, AllocError> {
+  cuts := try Vec<Cut>.withCapacity(a, rawCuts.len);
+  i: usize = 0;
+  while (i < rawCuts.len) {
+    try cuts.push(rawCuts[i]);
+    i = i + 1;
+  }
+  sortCuts(cuts.asMutSlice());
+  sorted := cuts.asSlice();
+  secStart := try Vec<usize>.withCapacity(a, sectionCount + 1);
+  prefixRemoved := try Vec<u64>.withCapacity(a, sorted.len + 1);
+  totalRemoved: u64 = 0;
+  try prefixRemoved.push(0);
+  cursor: usize = 0;
+  s: usize = 0;
+  while (s < sectionCount) {
+    try secStart.push(cursor);
+    while (cursor < sorted.len && sorted[cursor].section == s) {
+      totalRemoved = totalRemoved + (sorted[cursor].end - sorted[cursor].start);
+      try prefixRemoved.push(totalRemoved);
+      cursor = cursor + 1;
+    }
+    s = s + 1;
+  }
+  try secStart.push(cursor);
+  while (cursor < sorted.len) {
+    totalRemoved = totalRemoved + (sorted[cursor].end - sorted[cursor].start);
+    try prefixRemoved.push(totalRemoved);
+    cursor = cursor + 1;
+  }
+  idx: CutIndex = {
+    .cuts = cuts,
+    .secStart = secStart,
+    .prefixRemoved = prefixRemoved,
+  };
+  return .Ok(idx);
+}
+
+fn containingIndexed(index: &CutIndex, section: usize, offset: u64) -> usize {
+  starts := index.secStart.asSlice();
+  if (starts.len <= 1 || section >= starts.len - 1) {
+    return NO_ENTRY;
+  }
+  lo0 := starts[section];
+  hi0 := starts[section + 1];
+  if (lo0 == hi0) {
+    return NO_ENTRY;
+  }
+  cuts := index.cuts.asSlice();
+  lo := lo0;
+  hi := hi0;
+  while (lo < hi) {
+    mid := lo + (hi - lo) / 2;
+    if (cuts[mid].start <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == lo0) {
+    return NO_ENTRY;
+  }
+  cand := lo - 1;
+  if (offset < cuts[cand].end) {
+    return cand;
+  }
+  return NO_ENTRY;
+}
+
+fn shiftedIndexed(index: &CutIndex, section: usize, offset: u64) -> u64 {
+  starts := index.secStart.asSlice();
+  if (starts.len <= 1 || section >= starts.len - 1) {
+    return offset;
+  }
+  lo0 := starts[section];
+  hi0 := starts[section + 1];
+  if (lo0 == hi0) {
+    return offset;
+  }
+  cuts := index.cuts.asSlice();
+  lo := lo0;
+  hi := hi0;
+  while (lo < hi) {
+    mid := lo + (hi - lo) / 2;
+    if (cuts[mid].end <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  pref := index.prefixRemoved.asSlice();
+  return offset - (pref[lo] - pref[lo0]);
+}
+
+struct Address {
+  section: usize,
+  offset: u64,
+};
+
+fn remapIndexed(index: &CutIndex, section: usize, offset: u64) -> Address {
+  at := containingIndexed(index, section, offset);
+  if (at == NO_ENTRY) {
+    addr: Address = { .section = section, .offset = shiftedIndexed(index, section, offset) };
+    return addr;
+  }
+  cut := &index.cuts.asSlice()[at];
+  addr: Address = {
+    .section = cut.targetSection,
+    .offset = shiftedIndexed(index, cut.targetSection, cut.targetOffset + offset - cut.start),
+  };
+  return addr;
+}
+
+fn nextSymbolOffset(positions: &[SymbolPos], section: usize, offset: u64, sectionEnd: u64) -> u64 {
+  lo: usize = 0;
+  hi := positions.len;
+  while (lo < hi) {
+    mid := lo + (hi - lo) / 2;
+    p := positions[mid];
+    if (p.section < section || (p.section == section && p.offset <= offset)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < positions.len && positions[lo].section == section && positions[lo].offset < sectionEnd) {
+    return positions[lo].offset;
+  }
+  return sectionEnd;
+}
+
+fn collectWeakCuts(a: AllocRef, unit: &InputUnit, cuts: &mut Vec<Cut>) -> Result<bool, LinkError> {
+  symbols := unit.symbols.asSlice();
+  sections := unit.sections.asSlice();
+  // First pass: find the winning definition index per non-local, non-common name in O(N).
+  // Matches original tie-breaking: first non-weak wins, else lowest-index weak wins.
+  nameIdx := InternIndex.new(a);
+  winners := Vec<usize>.new(a);
+  i: usize = 0;
+  while (i < symbols.len) {
+    sym := &symbols[i];
+    if (!sym.local && !sym.common) {
+      name := sym.name.asBytes();
+      h := InternIndex.hashBytes(0, name);
+      slot := nameIdx.first(h);
+      while (slot != NO_ENTRY) {
+        prev := winners.asSlice()[slot];
+        if (equal(symbols[prev].name.asBytes(), name)) {
+          break;
+        }
+        slot = nameIdx.after(slot);
+      }
+      if (slot == NO_ENTRY) {
+        try mapAlloc(winners.push(i));
+        _ := try mapAlloc(nameIdx.record(h));
+      } else {
+        prev := winners.asSlice()[slot];
+        if (symbols[prev].weak && !sym.weak) {
+          winners.asMutSlice()[slot] = i;
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  candidates := Vec<WeakCandidate>.new(a);
+  needsPositions := false;
+  i = 0;
+  while (i < symbols.len) {
+    symbol := &symbols[i];
+    if (symbol.weak && symbol.privateExtern && !symbol.local && !symbol.common) {
+      name := symbol.name.asBytes();
+      h := InternIndex.hashBytes(0, name);
+      slot := nameIdx.first(h);
+      winner := i;
+      winSlice := winners.asSlice();
+      while (slot != NO_ENTRY) {
+        cand := winSlice[slot];
+        if (equal(symbols[cand].name.asBytes(), name)) {
+          winner = cand;
+          break;
+        }
+        slot = nameIdx.after(slot);
+      }
+      if (winner != i && (symbols[winner].section != symbol.section || symbols[winner].offset != symbol.offset)) {
+        if (symbol.size == 0) {
+          needsPositions = true;
+        }
+        wc: WeakCandidate = {
+          .section = symbol.section,
+          .offset = symbol.offset,
+          .origIndex = i,
+          .winner = winner,
+        };
+        try mapAlloc(candidates.push(wc));
+      }
+    }
+    i = i + 1;
+  }
+  if (candidates.len() == 0) {
+    return .Ok(true);
+  }
+
+  positions := Vec<SymbolPos>.new(a);
+  if (needsPositions) {
+    try mapAlloc(positions.reserve(symbols.len));
+    i = 0;
+    while (i < symbols.len) {
+      sp: SymbolPos = { .section = symbols[i].section, .offset = symbols[i].offset };
+      try mapAlloc(positions.push(sp));
+      i = i + 1;
+    }
+    sortSymbolPos(positions.asMutSlice());
+  }
+
+  sortWeakCandidates(candidates.asMutSlice());
+  cands := candidates.asSlice();
+  posSlice := positions.asSlice();
+  lastSection := NO_ENTRY;
+  lastEnd: u64 = 0;
+  i = 0;
+  while (i < cands.len) {
+    c := cands[i];
+    symbol := &symbols[c.origIndex];
+    sec := &sections[symbol.section];
+    end := (symbol.size == 0)
+    ? nextSymbolOffset(posSlice, symbol.section, symbol.offset, sec.memSize)
+    : (symbol.offset + symbol.size);
+    if (end > sec.memSize || end <= symbol.offset) {
+      return .Err(linkError(a, "invalid coalesced Objective-C atom extent"));
+    }
+    if (symbol.section != lastSection || symbol.offset >= lastEnd) {
+      cut: Cut = {
+        .section = symbol.section,
+        .start = symbol.offset,
+        .end = end,
+        .targetSection = symbols[c.winner].section,
+        .targetOffset = symbols[c.winner].offset,
+        .discardSymbols = true,
+      };
+      try mapAlloc(cuts.push(cut));
+      lastSection = symbol.section;
+      lastEnd = end;
+    }
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+// A compact-unwind row describes this copy of the function body, not the symbol
+// that prevailed. Remove its personality and LSDA relocations along with the row.
+fn collectUnwindCuts(a: AllocRef, unit: &InputUnit, cuts: &mut Vec<Cut>) -> Result<bool, LinkError> {
+  atoms := cuts.len();
+  if (atoms == 0) {
+    return .Ok(true);
+  }
+  sections := unit.sections.asSlice();
+  atomIndex := try mapAlloc(buildCutIndex(a, cuts.asSlice()[0..atoms], sections.len));
+  s: usize = 0;
+  while (s < sections.len) {
+    sec := &sections[s];
+    if (equal(sec.segment.asBytes(), "__LD") && equal(sec.name.asBytes(), "__compact_unwind")) {
+      relocs := sec.relocs.asSlice();
+      i: usize = 0;
+      while (i < relocs.len) {
+        rel := &relocs[i];
+        if (
+          (rel.offset % 32ULL) == 0ULL
+          && rel.targetLocal
+          && containingIndexed(&atomIndex, rel.localSection, rel.localOffset) != NO_ENTRY
+        ) {
+          if (rel.relType != macho_input.rAbs64() || rel.offset + 32ULL > sec.memSize) {
+            return .Err(linkError(a, "invalid compact unwind record for discarded function"));
+          }
+          cut: Cut = {
+            .section = s,
+            .start = rel.offset,
+            .end = rel.offset + 32ULL,
+            .targetSection = s,
+            .targetOffset = rel.offset,
+            .discardSymbols = true,
+          };
+          try mapAlloc(cuts.push(cut));
+        }
+        i = i + 1;
+      }
+    }
+    s = s + 1;
+  }
+  return .Ok(true);
+}
+
+fn read32(data: &[u8], offset: usize) -> u64 {
+  return (u64)readU32Le(data, offset);
+}
+
+fn collectImageInfo(a: AllocRef, unit: &mut InputUnit, cuts: &mut Vec<Cut>) -> Result<bool, LinkError> {
+  sections := unit.sections.asMutSlice();
+  first := NO_ENTRY;
+  flags: u64 = 0;
+  i: usize = 0;
+  while (i < sections.len) {
+    sec := &sections[i];
+    if (!equal(sec.name.asBytes(), "__objc_imageinfo")) {
+      i = i + 1;
+      continue;
+    }
+    if (sec.data.len() != 8 || sec.memSize != 8ULL || sec.relocs.len() != 0) {
+      return .Err(linkError(a, "Objective-C imageinfo must be one unrelocated 8-byte record"));
+    }
+    data := sec.data.asBytes();
+    incoming := read32(data, 4);
+    if (read32(data, 0) != 0ULL || (incoming & 6ULL) != 0ULL) {
+      return .Err(linkError(a, "unsupported Objective-C imageinfo ABI or garbage collection"));
+    }
+    if (first == NO_ENTRY) {
+      first = i;
+      flags = incoming;
+    } else {
+      // A zero Swift ABI field denotes a non-Swift object and does not constrain Swift inputs.
+      // Category-class-properties is promised only when every object has the extended layout.
+      swift := flags & 0x00FFFF00ULL;
+      incomingSwift := incoming & 0x00FFFF00ULL;
+      if (
+        ((flags ^ incoming) & 0xFF000020ULL) != 0ULL
+        || (swift != 0ULL && incomingSwift != 0ULL && swift != incomingSwift)
+      ) {
+        return .Err(linkError(a, "incompatible Objective-C imageinfo flags"));
+      }
+      flags = ((flags | incoming) & 0xFFFFFFBFULL) | (flags & incoming & 64ULL);
+      cut: Cut = {
+        .section = i,
+        .start = 0,
+        .end = 8,
+        .targetSection = first,
+        .targetOffset = 0,
+        .discardSymbols = false,
+      };
+      try mapAlloc(cuts.push(cut));
+    }
+    i = i + 1;
+  }
+  if (first != NO_ENTRY) {
+    enc.patchU32(&mut sections[first].data, 4, flags);
+  }
+  return .Ok(true);
+}
+
+fn relocation(a: AllocRef, offset: u64, kind: u64, sectionIdx: usize, target: u64) -> InputReloc {
+  ir: InputReloc = {
+    .offset = offset,
+    .relType = kind,
+    .addend = 0,
+    .targetLocal = true,
+    .localSection = sectionIdx,
+    .localOffset = target,
+    .symbol = ByteBuf.new(a),
+    .subtractSymbol = ByteBuf.new(a),
+    .subtractLocalSection = NO_ENTRY,
+    .subtractLocalOffset = 0,
+    .ownerChunk = macho_input.nativeOwnerChunk(),
+  };
+  return ir;
+}
+
+fn emptySymbol(a: AllocRef) -> InputSymbol {
+  sym: InputSymbol = {
+    .name = ByteBuf.new(a),
+    .section = 0,
+    .offset = 0,
+    .size = 0,
+    .alignment = 1,
+    .isFunc = false,
+    .isTls = false,
+    .weak = false,
+    .exported = false,
+    .privateExtern = false,
+    .local = false,
+    .common = false,
+  };
+  return sym;
+}
+
+fn compact(a: AllocRef, unit: &mut InputUnit, rawCuts: &[Cut]) -> Result<bool, LinkError> {
+  if (rawCuts.len == 0) {
+    return .Ok(true);
+  }
+  secCount := unit.sections.len();
+  index := try mapAlloc(buildCutIndex(a, rawCuts, secCount));
+  orderedCuts := index.cuts.asSlice();
+  secStarts := index.secStart.asSlice();
+  {
+    sections := unit.sections.asMutSlice();
+    s: usize = 0;
+    while (s < sections.len) {
+      sec := &mut sections[s];
+      relCount := sec.relocs.len();
+      writeRel: usize = 0;
+      readRel: usize = 0;
+      {
+        relsMut := sec.relocs.asMutSlice();
+        while (readRel < relCount) {
+          relOff := relsMut[readRel].offset;
+          if (containingIndexed(&index, s, relOff) == NO_ENTRY) {
+            relsMut[readRel].offset = shiftedIndexed(&index, s, relOff);
+            if (relsMut[readRel].targetLocal) {
+              address := remapIndexed(&index, relsMut[readRel].localSection, relsMut[readRel].localOffset);
+              relsMut[readRel].localSection = address.section;
+              relsMut[readRel].localOffset = address.offset;
+            }
+            if (relsMut[readRel].subtractLocalSection != NO_ENTRY) {
+              address := remapIndexed(
+                &index,
+                relsMut[readRel].subtractLocalSection,
+                relsMut[readRel].subtractLocalOffset
+              );
+              relsMut[readRel].subtractLocalSection = address.section;
+              relsMut[readRel].subtractLocalOffset = address.offset;
+            }
+            if (writeRel != readRel) {
+              moved := replace<InputReloc>(&mut relsMut[readRel], relocation(a, 0, 0, 0, 0));
+              old := replace<InputReloc>(&mut relsMut[writeRel], moved);
+              _ := &old;
+            }
+            writeRel = writeRel + 1;
+          }
+          readRel = readRel + 1;
+        }
+      }
+      while (sec.relocs.len() > writeRel) {
+        _ := sec.relocs.pop();
+      }
+
+      newSize := shiftedIndexed(&index, s, sec.memSize);
+      if (newSize != sec.memSize) {
+        lo0 := secStarts[s];
+        hi0 := secStarts[s + 1];
+        dst: usize = 0;
+        {
+          data := sec.data.asMutBytes();
+          dataLen := data.len;
+          cursor: usize = 0;
+          k := lo0;
+          while (k < hi0) {
+            cutStart := (usize)orderedCuts[k].start;
+            cutEnd := (usize)orderedCuts[k].end;
+            copyEnd := (cutStart < dataLen) ? cutStart : dataLen;
+            while (cursor < copyEnd) {
+              if (dst != cursor) {
+                data[dst] = data[cursor];
+              }
+              dst = dst + 1;
+              cursor = cursor + 1;
+            }
+            nextCursor := (cutEnd < dataLen) ? cutEnd : dataLen;
+            if (nextCursor > cursor) {
+              cursor = nextCursor;
+            }
+            k = k + 1;
+          }
+          while (cursor < dataLen) {
+            if (dst != cursor) {
+              data[dst] = data[cursor];
+            }
+            dst = dst + 1;
+            cursor = cursor + 1;
+          }
+        }
+        sec.data.truncate(dst);
+        sec.memSize = newSize;
+      }
+      s = s + 1;
+    }
+  }
+
+  symCount := unit.symbols.len();
+  writeSym: usize = 0;
+  readSym: usize = 0;
+  {
+    symsMut := unit.symbols.asMutSlice();
+    while (readSym < symCount) {
+      sec := symsMut[readSym].section;
+      off := symsMut[readSym].offset;
+      at := containingIndexed(&index, sec, off);
+      if (at == NO_ENTRY || !orderedCuts[at].discardSymbols) {
+        address := remapIndexed(&index, sec, off);
+        symsMut[readSym].section = address.section;
+        symsMut[readSym].offset = address.offset;
+        if (writeSym != readSym) {
+          moved := replace<InputSymbol>(&mut symsMut[readSym], emptySymbol(a));
+          old := replace<InputSymbol>(&mut symsMut[writeSym], moved);
+          _ := &old;
+        }
+        writeSym = writeSym + 1;
+      }
+      readSym = readSym + 1;
+    }
+  }
+  while (unit.symbols.len() > writeSym) {
+    _ := unit.symbols.pop();
+  }
+  return .Ok(true);
+}
+
+fn makeSection(
+  a: AllocRef,
+  name: &[u8],
+  segment: &[u8],
+  alignment: u64,
+  flags: u64,
+) -> Result<InputSection, AllocError> {
+  kind := ((flags & 0x80000400ULL) != 0ULL)
+  ? SectionKind.Text
+    : (equal(segment, "__TEXT") ? SectionKind.Const : SectionKind.Data);
+  sec: InputSection = {
+    .kind = kind,
+    .segment = try ByteBuf.fromSlice(a, segment),
+    .name = try ByteBuf.fromSlice(a, name),
+    .flags = flags,
+    .alignment = alignment,
+    .data = ByteBuf.new(a),
+    .memSize = 0,
+    .relocs = Vec<InputReloc>.new(a),
+  };
+  return .Ok(sec);
+}
+
+owned struct Reference {
+  name: ByteBuf,
+  section: usize,
+  offset: u64,
+};
+
+fn findReferenceIndexed(refs: &[Reference], index: &InternIndex, name: &[u8]) -> usize {
+  at := index.first(InternIndex.hashBytes(0, name));
+  while (at != NO_ENTRY) {
+    if (equal(refs[at].name.asBytes(), name)) {
+      return at;
+    }
+    at = index.after(at);
+  }
+  return NO_ENTRY;
+}
+
+fn definedIndexed(symbols: &[InputSymbol], index: &InternIndex, name: &[u8]) -> bool {
+  at := index.first(InternIndex.hashBytes(0, name));
+  while (at != NO_ENTRY) {
+    if (!symbols[at].local && equal(symbols[at].name.asBytes(), name)) {
+      return true;
+    }
+    at = index.after(at);
+  }
+  return false;
+}
+
+fn collectStubNames(
+  a: AllocRef,
+  unit: &InputUnit,
+  symIdx: &InternIndex,
+) -> Result<Vec<ByteBuf>, AllocError> {
+  names := Vec<ByteBuf>.new(a);
+  namesIdx := InternIndex.new(a);
+  symbols := unit.symbols.asSlice();
+  sections := unit.sections.asSlice();
+  s: usize = 0;
+  while (s < sections.len) {
+    relocs := sections[s].relocs.asSlice();
+    r: usize = 0;
+    while (r < relocs.len) {
+      name := relocs[r].symbol.asBytes();
+      if (
+        !relocs[r].targetLocal
+        && (prefix(name, "_objc_msgSend$") || prefix(name, "_objc_msgSendClass$"))
+        && !definedIndexed(symbols, symIdx, name)
+      ) {
+        h := InternIndex.hashBytes(0, name);
+        entries := names.asSlice();
+        at := namesIdx.first(h);
+        exists := false;
+        while (at != NO_ENTRY) {
+          if (equal(entries[at].asBytes(), name)) {
+            exists = true;
+            break;
+          }
+          at = namesIdx.after(at);
+        }
+        if (!exists) {
+          try names.push(try ByteBuf.fromSlice(a, name));
+          _ := try namesIdx.record(h);
+        }
+      }
+      r = r + 1;
+    }
+    s = s + 1;
+  }
+  undefineds := unit.undefineds.asSlice();
+  u: usize = 0;
+  while (u < undefineds.len) {
+    name := undefineds[u].asBytes();
+    if (
+      (prefix(name, "_objc_msgSend$") || prefix(name, "_objc_msgSendClass$"))
+      && !definedIndexed(symbols, symIdx, name)
+    ) {
+      h := InternIndex.hashBytes(0, name);
+      entries := names.asSlice();
+      at := namesIdx.first(h);
+      exists := false;
+      while (at != NO_ENTRY) {
+        if (equal(entries[at].asBytes(), name)) {
+          exists = true;
+          break;
+        }
+        at = namesIdx.after(at);
+      }
+      if (!exists) {
+        try names.push(try ByteBuf.fromSlice(a, name));
+        _ := try namesIdx.record(h);
+      }
+    }
+    u = u + 1;
+  }
+  return .Ok(names);
+}
+
+fn targetIndexed(symbols: &[InputSymbol], symIdx: &InternIndex, rel: &InputReloc) -> Address {
+  if (rel.targetLocal) {
+    addr: Address = { .section = rel.localSection, .offset = rel.localOffset };
+    return addr;
+  }
+  name := rel.symbol.asBytes();
+  best := NO_ENTRY;
+  at := symIdx.first(InternIndex.hashBytes(0, name));
+  while (at != NO_ENTRY) {
+    if (equal(symbols[at].name.asBytes(), name) && at < best) {
+      best = at;
+    }
+    at = symIdx.after(at);
+  }
+  if (best != NO_ENTRY) {
+    addr: Address = { .section = symbols[best].section, .offset = symbols[best].offset };
+    return addr;
+  }
+  missing: Address = { .section = NO_ENTRY, .offset = 0 };
+  return missing;
+}
+
+fn existingReferences(
+  a: AllocRef,
+  unit: &InputUnit,
+  symIdx: &InternIndex,
+  selectors: &mut Vec<Reference>,
+  selectorIdx: &mut InternIndex,
+  classes: &mut Vec<Reference>,
+  classIdx: &mut InternIndex,
+) -> Result<bool, AllocError> {
+  sections := unit.sections.asSlice();
+  symbols := unit.symbols.asSlice();
+  s: usize = 0;
+  while (s < sections.len) {
+    selrefs := equal(sections[s].name.asBytes(), "__objc_selrefs");
+    classrefs := equal(sections[s].name.asBytes(), "__objc_classrefs");
+    if (!selrefs && !classrefs) {
+      s = s + 1;
+      continue;
+    }
+    relocs := sections[s].relocs.asSlice();
+    r: usize = 0;
+    while (r < relocs.len) {
+      rel := &relocs[r];
+      if (rel.relType != macho_input.rAbs64() || rel.addend != 0) {
+        r = r + 1;
+        continue;
+      }
+      if (classrefs && !rel.targetLocal && prefix(rel.symbol.asBytes(), "_OBJC_CLASS_$_")) {
+        name := rel.symbol.asBytes();
+        if (findReferenceIndexed(classes.asSlice(), classIdx, name) == NO_ENTRY) {
+          refItem: Reference = {
+            .name = try ByteBuf.fromSlice(a, name),
+            .section = s,
+            .offset = rel.offset,
+          };
+          try classes.push(refItem);
+          _ := try classIdx.record(InternIndex.hashBytes(0, name));
+        }
+      }
+      if (selrefs) {
+        address := targetIndexed(symbols, symIdx, rel);
+        if (
+          address.section < sections.len
+          && address.offset < (u64)sections[address.section].data.len()
+        ) {
+          data := sections[address.section].data.asBytes();
+          start := (usize)address.offset;
+          end := start;
+          while (end < data.len && data[end] != 0) {
+            end = end + 1;
+          }
+          if (end < data.len) {
+            name := data[start..end];
+            if (findReferenceIndexed(selectors.asSlice(), selectorIdx, name) == NO_ENTRY) {
+              refItem: Reference = {
+                .name = try ByteBuf.fromSlice(a, name),
+                .section = s,
+                .offset = rel.offset,
+              };
+              try selectors.push(refItem);
+              _ := try selectorIdx.record(InternIndex.hashBytes(0, name));
+            }
+          }
+        }
+      }
+      r = r + 1;
+    }
+    s = s + 1;
+  }
+  return .Ok(true);
+}
+
+fn loadReference(
+  a: AllocRef,
+  stubs: &mut InputSection,
+  reg: u8,
+  sectionIndex: usize,
+  offset: u64,
+) -> Result<bool, AllocError> {
+  site := (u64)stubs.data.len();
+  _ := try enc.adrp(&mut stubs.data, reg);
+  _ := try enc.ldr64Imm(&mut stubs.data, reg, reg, 0);
+  try stubs.relocs.push(relocation(a, site, macho_input.rPage21(), sectionIndex, offset));
+  try stubs.relocs.push(relocation(a, site + 4ULL, macho_input.rPageOff12(), sectionIndex, offset));
+  return .Ok(true);
+}
+
+/// Index of the delimiter preceding Clang's canonical class symbol, or the length if absent.
+pub fn classDelimiter(stub: &[u8]) -> usize {
+  at: usize = (stub.len < 19) ? stub.len : 19;
+  while (at < stub.len && stub[at] != 36) {
+    at = at + 1;
+  }
+  return at;
+}
+
+fn synthesize(a: AllocRef, unit: &mut InputUnit) -> Result<bool, LinkError> {
+  symIdx := InternIndex.new(a);
+  {
+    syms := unit.symbols.asSlice();
+    si: usize = 0;
+    while (si < syms.len) {
+      _ := try mapAlloc(symIdx.record(InternIndex.hashBytes(0, syms[si].name.asBytes())));
+      si = si + 1;
+    }
+  }
+  names := try mapAlloc(collectStubNames(a, unit, &symIdx));
+  if (names.len() == 0) {
+    return .Ok(true);
+  }
+  base := unit.sections.len();
+  stubs := try mapAlloc(makeSection(a, "__objc_stubs", "__TEXT", 32, 0x80000400ULL));
+  methods := try mapAlloc(makeSection(a, "__objc_methname", "__TEXT", 1, 2ULL));
+  // Match Clang's NO_DEAD_STRIP reference tables; selectors are literal pointers, classes are regular data.
+  selectors := try mapAlloc(makeSection(a, "__objc_selrefs", "__DATA", 8, 0x10000005ULL));
+  classes := try mapAlloc(makeSection(a, "__objc_classrefs", "__DATA", 8, 0x10000000ULL));
+  selectorRefs := Vec<Reference>.new(a);
+  selectorIdx := InternIndex.new(a);
+  classRefs := Vec<Reference>.new(a);
+  classIdx := InternIndex.new(a);
+  _ := try mapAlloc(existingReferences(
+    a,
+    unit,
+    &symIdx,
+    &mut selectorRefs,
+    &mut selectorIdx,
+    &mut classRefs,
+    &mut classIdx
+    ));
+  entries := names.asSlice();
+  i: usize = 0;
+  while (i < entries.len) {
+    name := entries[i].asBytes();
+    classSend := prefix(name, "_objc_msgSendClass$");
+    start: usize = classSend ? 19 : 14;
+    end := name.len;
+    if (classSend) {
+      end = classDelimiter(name);
+      if (end == name.len || end + 1 == name.len) {
+        return .Err(linkError(a, "malformed Objective-C class message-send symbol"));
+      }
+    }
+    if (end == start) {
+      return .Err(linkError(a, "empty Objective-C message selector"));
+    }
+    selector := name[start..end];
+    sel := findReferenceIndexed(selectorRefs.asSlice(), &selectorIdx, selector);
+    if (sel == NO_ENTRY) {
+      methodOffset := (u64)methods.data.len();
+      try mapAlloc(methods.data.pushBytes(selector));
+      try mapAlloc(methods.data.push(0));
+      offset := (u64)selectors.data.len();
+      _ := try mapAlloc(enc.u64Le(&mut selectors.data, 0));
+      try mapAlloc(selectors.relocs.push(relocation(a, offset, macho_input.rAbs64(), base + 1, methodOffset)));
+      sel = selectorRefs.len();
+      refItem: Reference = {
+        .name = try mapAlloc(ByteBuf.fromSlice(a, selector)),
+        .section = base + 2,
+        .offset = offset,
+      };
+      try mapAlloc(selectorRefs.push(refItem));
+      _ := try mapAlloc(selectorIdx.record(InternIndex.hashBytes(0, selector)));
+    }
+    stubOffset := (u64)stubs.data.len();
+    if (classSend) {
+      className := name[end + 1..name.len];
+      if (!prefix(className, "_OBJC_CLASS_$_") || className.len == 14) {
+        return .Err(linkError(a, "Objective-C class message-send symbol has no canonical class operand"));
+      }
+      cls := findReferenceIndexed(classRefs.asSlice(), &classIdx, className);
+      if (cls == NO_ENTRY) {
+        offset := (u64)classes.data.len();
+        _ := try mapAlloc(enc.u64Le(&mut classes.data, 0));
+        rel := relocation(a, offset, macho_input.rAbs64(), 0, 0);
+        rel.targetLocal = false;
+        oldSym := replace<ByteBuf>(&mut rel.symbol, try mapAlloc(ByteBuf.fromSlice(a, className)));
+        _ := &oldSym;
+        try mapAlloc(classes.relocs.push(rel));
+        cls = classRefs.len();
+        refItem: Reference = {
+          .name = try mapAlloc(ByteBuf.fromSlice(a, className)),
+          .section = base + 3,
+          .offset = offset,
+        };
+        try mapAlloc(classRefs.push(refItem));
+        _ := try mapAlloc(classIdx.record(InternIndex.hashBytes(0, className)));
+      }
+      clsSec := classRefs.asSlice()[cls].section;
+      clsOff := classRefs.asSlice()[cls].offset;
+      _ := try mapAlloc(loadReference(a, &mut stubs, 0, clsSec, clsOff));
+    }
+    selSec := selectorRefs.asSlice()[sel].section;
+    selOff := selectorRefs.asSlice()[sel].offset;
+    _ := try mapAlloc(loadReference(a, &mut stubs, 1, selSec, selOff));
+    site := (u64)stubs.data.len();
+    _ := try mapAlloc(enc.adrp(&mut stubs.data, 16));
+    _ := try mapAlloc(enc.ldr64Imm(&mut stubs.data, 16, 16, 0));
+    page := relocation(a, site, macho_input.rGotLoadPage21(), 0, 0);
+    page.targetLocal = false;
+    oldPageSym := replace<ByteBuf>(&mut page.symbol, try mapAlloc(ByteBuf.fromStr(a, "_objc_msgSend")));
+    _ := &oldPageSym;
+    try mapAlloc(stubs.relocs.push(page));
+    low := relocation(a, site + 4ULL, macho_input.rGotLoadPageOff12(), 0, 0);
+    low.targetLocal = false;
+    oldLowSym := replace<ByteBuf>(&mut low.symbol, try mapAlloc(ByteBuf.fromStr(a, "_objc_msgSend")));
+    _ := &oldLowSym;
+    try mapAlloc(stubs.relocs.push(low));
+    _ := try mapAlloc(enc.br(&mut stubs.data, 16));
+    while ((u64)stubs.data.len() < stubOffset + 32ULL) {
+      _ := try mapAlloc(enc.brk(&mut stubs.data, 1));
+    }
+    stubSym: InputSymbol = {
+      .name = try mapAlloc(ByteBuf.fromSlice(a, name)),
+      .section = base,
+      .offset = stubOffset,
+      .size = 32,
+      .alignment = 32,
+      .isFunc = true,
+      .isTls = false,
+      .weak = false,
+      .exported = false,
+      .privateExtern = true,
+      .local = false,
+      .common = false,
+    };
+    try mapAlloc(unit.symbols.push(stubSym));
+    i = i + 1;
+  }
+  stubs.memSize = (u64)stubs.data.len();
+  methods.memSize = (u64)methods.data.len();
+  selectors.memSize = (u64)selectors.data.len();
+  classes.memSize = (u64)classes.data.len();
+  try mapAlloc(unit.sections.push(stubs));
+  try mapAlloc(unit.sections.push(methods));
+  try mapAlloc(unit.sections.push(selectors));
+  try mapAlloc(unit.sections.push(classes));
+  return .Ok(true);
+}
+
+/// Prepares the selected, append-merged input once, before final symbol resolution and layout.
+pub fn prepare(a: AllocRef, unit: &mut InputUnit) -> Result<bool, LinkError> {
+  cuts := Vec<Cut>.new(a);
+  _ := try collectWeakCuts(a, unit, &mut cuts);
+  _ := try collectUnwindCuts(a, unit, &mut cuts);
+  _ := try collectImageInfo(a, unit, &mut cuts);
+  _ := try compact(a, unit, cuts.asSlice());
+  {
+    sections := unit.sections.asMutSlice();
+    i: usize = 0;
+    while (i < sections.len) {
+      if (equal(sections[i].name.asBytes(), "__objc_stubs")) {
+        sections[i].alignment = 32;
+        sections[i].flags = 0x80000400ULL;
+        sections[i].kind = SectionKind.Text;
+      }
+      stride := pointerStride(sections[i].name.asBytes());
+      if (
+        stride != 0ULL
+        && ((sections[i].memSize % stride) != 0ULL || (u64)sections[i].data.len() != sections[i].memSize)
+      ) {
+        return .Err(linkError(a, "Objective-C pointer table contains a partial record"));
+      }
+      i = i + 1;
+    }
+  }
+  return synthesize(a, unit);
+}
+
+test "driver.macho_objc classifies segments, coalesces imageinfo/weak atoms, and synthesizes stubs" {
+  a := testAlloc();
+  expectStrEqual(classifySegment("__DATA", "__objc_methname"), "__TEXT");
+  expectStrEqual(classifySegment("__DATA", "__objc_classlist"), "__DATA_CONST");
+  expectStrEqual(classifySegment("__DATA", "__objc_selrefs"), "__DATA");
+  expectStrEqual(classifySegment("__TEXT", "__text"), "__TEXT");
+  expectStrEqual(classifySegment("__DATA", "__mod_init_func"), "__DATA_CONST");
+  expectStrEqual(classifySegment("__DATA", "__data"), "__DATA");
+  expectEqual(pointerStride("__cfstring"), 32ULL);
+  expectEqual(pointerStride("__objc_selrefs"), 8ULL);
+  expectEqual(pointerStride("__text"), 0ULL);
+
+  clsStub: str = "_objc_msgSendClass$alloc$_OBJC_CLASS_$_NSObject";
+  expectEqual(classDelimiter(clsStub), (usize)24);
+
+  // Build an InputUnit with two __objc_imageinfo sections, two weak privateExtern copies of _weak_fn,
+  // and references to _objc_msgSend$init and _objc_msgSendClass$alloc$_OBJC_CLASS_$_NSObject.
+  unit: InputUnit = {
+    .sections = Vec<InputSection>.new(a),
+    .symbols = Vec<InputSymbol>.new(a),
+    .weakRefs = Vec<ByteBuf>.new(a),
+    .undefineds = Vec<ByteBuf>.new(a),
+    .linkerOptions = Vec<ByteBuf>.new(a),
+    .minos = 0,
+    .silkFuncs = Vec<macho_input.SilkFuncMeta>.new(a),
+    .silkObjs = Vec<macho_input.SilkObjMeta>.new(a),
+  };
+
+  // Section 0: __TEXT,__text with two 8-byte weak functions at 0..8 and 8..16.
+  textData := ByteBuf.new(a);
+  _ := expectOk(enc.nop(&mut textData));
+  _ := expectOk(enc.nop(&mut textData));
+  _ := expectOk(enc.brk(&mut textData, 0));
+  _ := expectOk(enc.brk(&mut textData, 1));
+  textRelocs := Vec<InputReloc>.new(a);
+  callStub := relocation(a, 0, macho_input.rBranch26(), 0, 0);
+  callStub.targetLocal = false;
+  oldS := replace<ByteBuf>(&mut callStub.symbol, expectOk(ByteBuf.fromStr(a, "_objc_msgSend$init")));
+  _ := &oldS;
+  _ := expectOk(textRelocs.push(callStub));
+  textSec: InputSection = {
+    .kind = SectionKind.Text,
+    .segment = expectOk(ByteBuf.fromStr(a, "__TEXT")),
+    .name = expectOk(ByteBuf.fromStr(a, "__text")),
+    .flags = 0x80000400ULL,
+    .alignment = 4,
+    .data = textData,
+    .memSize = 16,
+    .relocs = textRelocs,
+  };
+  _ := expectOk(unit.sections.push(textSec));
+
+  // Section 1 & 2: two __objc_imageinfo sections (flags 0x40 and 0x50 -> merged 0x50 & keep cat-props bit 64).
+  info1 := ByteBuf.new(a);
+  _ := expectOk(enc.u64Le(&mut info1, 0x00000040ULL << 32));
+  img1: InputSection = {
+    .kind = SectionKind.Data,
+    .segment = expectOk(ByteBuf.fromStr(a, "__DATA_CONST")),
+    .name = expectOk(ByteBuf.fromStr(a, "__objc_imageinfo")),
+    .flags = 0,
+    .alignment = 4,
+    .data = info1,
+    .memSize = 8,
+    .relocs = Vec<InputReloc>.new(a),
+  };
+  _ := expectOk(unit.sections.push(img1));
+
+  info2 := ByteBuf.new(a);
+  _ := expectOk(enc.u64Le(&mut info2, 0x00000050ULL << 32));
+  img2: InputSection = {
+    .kind = SectionKind.Data,
+    .segment = expectOk(ByteBuf.fromStr(a, "__DATA_CONST")),
+    .name = expectOk(ByteBuf.fromStr(a, "__objc_imageinfo")),
+    .flags = 0,
+    .alignment = 4,
+    .data = info2,
+    .memSize = 8,
+    .relocs = Vec<InputReloc>.new(a),
+  };
+  _ := expectOk(unit.sections.push(img2));
+
+  // Two weak privateExtern defs of _weak_fn (offset 0 wins over offset 8 -> bytes 8..16 cut).
+  w1: InputSymbol = {
+    .name = expectOk(ByteBuf.fromStr(a, "_weak_fn")),
+    .section = 0,
+    .offset = 0,
+    .size = 8,
+    .alignment = 4,
+    .isFunc = true,
+    .isTls = false,
+    .weak = true,
+    .exported = false,
+    .privateExtern = true,
+    .local = false,
+    .common = false,
+  };
+  w2: InputSymbol = {
+    .name = expectOk(ByteBuf.fromStr(a, "_weak_fn")),
+    .section = 0,
+    .offset = 8,
+    .size = 8,
+    .alignment = 4,
+    .isFunc = true,
+    .isTls = false,
+    .weak = true,
+    .exported = false,
+    .privateExtern = true,
+    .local = false,
+    .common = false,
+  };
+  _ := expectOk(unit.symbols.push(w1));
+  _ := expectOk(unit.symbols.push(w2));
+  _ := expectOk(unit.undefineds.push(expectOk(ByteBuf.fromStr(a, clsStub))));
+
+  _ := expectOk(prepare(a, &mut unit));
+
+  // Weak duplicate atom (8..16) was compacted out, leaving 8 bytes of __text and 1 _weak_fn symbol.
+  secs := unit.sections.asSlice();
+  expectEqual(secs[0].memSize, 8ULL);
+  expectEqual(secs[0].data.len(), (usize)8);
+  // Second __objc_imageinfo was compacted to 0 bytes; first has merged flags 0x50.
+  expectEqual(secs[1].memSize, 8ULL);
+  expectEqual(readU32Le(secs[1].data.asBytes(), 4), 0x50U);
+  expectEqual(secs[2].memSize, 0ULL);
+  // 4 synthesized ObjC sections appended: __objc_stubs (2 * 32B = 64B), __objc_methname, __objc_selrefs, __objc_classrefs.
+  expectEqual(secs.len, (usize)7);
+  expectStrEqual(secs[3].name.asStr(), "__objc_stubs");
+  expectEqual(secs[3].memSize, 64ULL);
+  expectStrEqual(secs[4].name.asStr(), "__objc_methname");
+  expectStrEqual(secs[5].name.asStr(), "__objc_selrefs");
+  expectEqual(secs[5].memSize, 16ULL);
+  expectStrEqual(secs[6].name.asStr(), "__objc_classrefs");
+  expectEqual(secs[6].memSize, 8ULL);
+  // 1 surviving _weak_fn + 2 synthesized stub symbols.
+  expectEqual(unit.symbols.len(), (usize)3);
+
+  // Incompatible imageinfo flags must return an error.
+  badUnit: InputUnit = {
+    .sections = Vec<InputSection>.new(a),
+    .symbols = Vec<InputSymbol>.new(a),
+    .weakRefs = Vec<ByteBuf>.new(a),
+    .undefineds = Vec<ByteBuf>.new(a),
+    .linkerOptions = Vec<ByteBuf>.new(a),
+    .minos = 0,
+    .silkFuncs = Vec<macho_input.SilkFuncMeta>.new(a),
+    .silkObjs = Vec<macho_input.SilkObjMeta>.new(a),
+  };
+  badInfo := ByteBuf.new(a);
+  _ := expectOk(enc.u64Le(&mut badInfo, 2ULL << 32));
+  badSec: InputSection = {
+    .kind = SectionKind.Data,
+    .segment = expectOk(ByteBuf.fromStr(a, "__DATA_CONST")),
+    .name = expectOk(ByteBuf.fromStr(a, "__objc_imageinfo")),
+    .flags = 0,
+    .alignment = 4,
+    .data = badInfo,
+    .memSize = 8,
+    .relocs = Vec<InputReloc>.new(a),
+  };
+  _ := expectOk(badUnit.sections.push(badSec));
+  _ := expectErr(prepare(a, &mut badUnit));
+}

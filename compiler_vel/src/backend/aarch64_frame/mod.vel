@@ -1,0 +1,550 @@
+//! Darwin ARM64 frame layout, stack-slot coloring, def-use fusion, and register allocation.
+pub import backend.aarch64_frame.types {
+  FramePlan,
+  HoistedFpConst,
+  HoistedIntConst,
+  HoistedSlotAddr,
+  HoistedSymbol,
+  HoistedVecByte,
+  MemFuse,
+  PairF64Slp,
+  VecFuse,
+  VecStorePair,
+  instSupportsVec128,
+  isVec128,
+  isVec8x8,
+  regNone,
+  scratchGpAddr,
+  scratchGpCycle,
+  scratchGpVal,
+  scratchVecMask,
+  scratchVecPair0,
+  scratchVecPair1,
+  scratchVecTmp,
+  uniformVecConst,
+  valueSlotBytes,
+}
+pub import backend.aarch64_frame.alloc { plan }
+
+import backend.aarch64_frame.types { USIZE_MAX }
+import backend.ssa_function {
+  Binary,
+  Cast,
+  Kind,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import std.collections.vec { Vec }
+import std.testing as testing
+
+test "aarch64_frame: frameless leaf arithmetic keeps ABI args and reserves scratches" {
+  const a := testing.testAlloc();
+  testing.expectEqual(regNone(), (u8)255);
+  testing.expectEqual(scratchGpVal(), (u8)15);
+  testing.expectEqual(scratchGpCycle(), (u8)16);
+  testing.expectEqual(scratchGpAddr(), (u8)17);
+  testing.expectEqual(scratchVecPair0(), (u8)28);
+  testing.expectEqual(scratchVecPair1(), (u8)29);
+  testing.expectEqual(scratchVecMask(), (u8)30);
+  testing.expectEqual(scratchVecTmp(), (u8)31);
+  testing.expectTrue(isVec128(Kind.vector(Kind.integer(32), 4)));
+  testing.expectTrue(isVec128(Kind.vector(Kind.floating(64), 2)));
+  testing.expectFalse(isVec128(Kind.vector(Kind.integer(8), 8)));
+  testing.expectTrue(isVec8x8(Kind.vector(Kind.integer(8), 8)));
+  testing.expectEqual(valueSlotBytes(Kind.unit()), (usize)0);
+  testing.expectEqual(valueSlotBytes(Kind.integer(64)), (usize)8);
+  testing.expectEqual(valueSlotBytes(Kind.integer(128)), (usize)16);
+  testing.expectEqual(valueSlotBytes(Kind.vector(Kind.integer(32), 4)), (usize)16);
+
+  f := testing.expectOk(SsaFunction.make(a, "leaf_add_mul", 64));
+  f.setResult(Kind.integer(64));
+  v0 := testing.expectOk(f.argument(Kind.integer(64)));
+  v1 := testing.expectOk(f.argument(Kind.integer(64)));
+  b0 := testing.expectOk(f.newBlock());
+  f.startBlock(b0);
+  sum := testing.expectOk(f.binary(Binary.Add, v0, v1));
+  prod := testing.expectOk(f.binary(Binary.Mul, sum, v0));
+  _ := testing.expectOk(f.ret(prod));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectTrue(fp.isFramelessLeaf);
+  testing.expectFalse(fp.frameOverflow);
+  testing.expectFalse(fp.hasUsedSlot);
+  testing.expectEqual(fp.subSpBytes, (u64)0);
+  testing.expectEqual(fp.savedCount, (usize)0);
+  testing.expectEqual(fp.savedFpCount, (usize)0);
+  testing.expectEqual(fp.savedCalleeMask, (u64)0);
+  testing.expectEqual(fp.savedFpMask, (u64)0);
+  testing.expectEqual(fp.shrinkLeafBlock, USIZE_MAX);
+
+  const regs := fp.valueRegs.asSlice();
+  const offs := fp.valueOffsets.asSlice();
+  testing.expectEqual(regs[(usize)v0], (u8)0);
+  testing.expectEqual(regs[(usize)v1], (u8)1);
+  testing.expectNotEqual(regs[(usize)prod], regNone());
+  testing.expectTrue(regs[(usize)prod] <= 14);
+  testing.expectEqual(offs[(usize)v0], (i64)0);
+  testing.expectEqual(offs[(usize)v1], (i64)0);
+  testing.expectEqual(offs[(usize)sum], (i64)0);
+  testing.expectEqual(offs[(usize)prod], (i64)0);
+}
+
+test "aarch64_frame: callee-saved GPR/FP allocation and spills across calls" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "spill_and_callee", 64));
+  f.setResult(Kind.integer(64));
+  vPtr := testing.expectOk(f.argument(Kind.address(64)));
+  b0 := testing.expectOk(f.newBlock());
+  f.startBlock(b0);
+
+  // Load 12 live i64 values and 10 live f64 values, all surviving a call and used twice after.
+  gpVals: [12]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+  i := (usize)0;
+  while (i < 12) {
+    gpVals[i] = testing.expectOk(f.load(Kind.integer(64), vPtr, (u64)(i * 8), 8));
+    i = i + (usize)1;
+  }
+  fpVals: [10]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+  i = (usize)0;
+  while (i < 10) {
+    fpVals[i] = testing.expectOk(f.load(Kind.floating(64), vPtr, (u64)(96 + i * 8), 8));
+    i = i + (usize)1;
+  }
+
+  callArgs: [1]u64 = { vPtr };
+  cRes := testing.expectOk(f.call("clobber_all", callArgs[..], Kind.integer(64)));
+
+  // Use each value twice after the call so callee-saved profitability gate admits them,
+  // while the excess beyond 10 GPRs (x19..x28) and 8 FPRs (d8..d15) must spill.
+  gpAcc := cRes;
+  i = (usize)0;
+  while (i < 12) {
+    t1 := testing.expectOk(f.binary(Binary.Add, gpAcc, gpVals[i]));
+    gpAcc = testing.expectOk(f.binary(Binary.Xor, t1, gpVals[i]));
+    i = i + (usize)1;
+  }
+  fpAcc := fpVals[0];
+  i = (usize)0;
+  while (i < 10) {
+    t1 := testing.expectOk(f.binary(Binary.Add, fpAcc, fpVals[i]));
+    fpAcc = testing.expectOk(f.binary(Binary.Sub, t1, fpVals[i]));
+    i = i + (usize)1;
+  }
+  _ := testing.expectOk(f.store(fpAcc, vPtr, 256, 8));
+  _ := testing.expectOk(f.ret(gpAcc));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectFalse(fp.isFramelessLeaf);
+  testing.expectFalse(fp.frameOverflow);
+  testing.expectTrue(fp.savedCount > (usize)0 && fp.savedCount <= 10);
+  testing.expectTrue(fp.savedFpCount > (usize)0 && fp.savedFpCount <= 8);
+  testing.expectEqual(fp.savedCalleeMask & ~(0x3FFULL << 19), (u64)0);
+  testing.expectEqual(fp.savedFpMask & ~(0xFFULL << 8), (u64)0);
+  testing.expectTrue(fp.subSpBytes > 0 && (fp.subSpBytes % 16) == 0);
+
+  const regs := fp.valueRegs.asSlice();
+  const vecs := fp.valueVecs.asSlice();
+  const offs := fp.valueOffsets.asSlice();
+  gpCallee := (usize)0;
+  gpSpilled := (usize)0;
+  i = (usize)0;
+  while (i < 12) {
+    const vU := (usize)gpVals[i];
+    const r := regs[vU];
+    if (r != regNone()) {
+      // Must be callee-saved x19..x28 across the call.
+      testing.expectTrue(r >= 19 && r <= 28);
+      testing.expectNotEqual(fp.savedCalleeMask & (1ULL << (u64)r), (u64)0);
+      testing.expectEqual(offs[vU], (i64)0);
+      gpCallee = gpCallee + (usize)1;
+    } else {
+      testing.expectTrue(offs[vU] < 0);
+      gpSpilled = gpSpilled + (usize)1;
+    }
+    i = i + (usize)1;
+  }
+  testing.expectTrue(gpCallee > (usize)0);
+  testing.expectTrue(gpSpilled >= 2);
+
+  fpCallee := (usize)0;
+  fpSpilled := (usize)0;
+  i = (usize)0;
+  while (i < 10) {
+    const vU := (usize)fpVals[i];
+    const r := vecs[vU];
+    if (r != regNone()) {
+      // Must be callee-saved d8..d15 across the call.
+      testing.expectTrue(r >= 8 && r <= 15);
+      testing.expectNotEqual(fp.savedFpMask & (1ULL << (u64)r), (u64)0);
+      testing.expectEqual(offs[vU], (i64)0);
+      fpCallee = fpCallee + (usize)1;
+    } else {
+      testing.expectTrue(offs[vU] < 0);
+      fpSpilled = fpSpilled + (usize)1;
+    }
+    i = i + (usize)1;
+  }
+  testing.expectTrue(fpCallee > (usize)0);
+  testing.expectTrue(fpSpilled >= 2);
+}
+
+test "aarch64_frame: loop back-edge phi coalescing, trap sinking, and loop-invariant hoisting" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "loop_sum", 64));
+  f.setResult(Kind.integer(64));
+  vN := testing.expectOk(f.argument(Kind.integer(64)));
+
+  bEntry := testing.expectOk(f.newBlock());
+  bTrap := testing.expectOk(f.newBlock());
+  bLoop := testing.expectOk(f.newBlock());
+  bExit := testing.expectOk(f.newBlock());
+
+  pIdx := testing.expectOk(f.addParameter(bLoop, Kind.integer(64)));
+  pAcc := testing.expectOk(f.addParameter(bLoop, Kind.integer(64)));
+
+  f.startBlock(bEntry);
+  c0 := testing.expectOk(f.integer(64, 0));
+  c1 := testing.expectOk(f.integer(64, 1));
+  cSym := testing.expectOk(f.symbolAddress("g_table", 0, false));
+  cValid := testing.expectOk(f.compare(Predicate.Sge, vN, c0));
+  loopInit: [2]u64 = { c0, c0 };
+  noArgs: [0]u64 = {};
+  _ := testing.expectOk(f.branchWith(cValid, bLoop, loopInit[..], bTrap, noArgs[..]));
+
+  f.startBlock(bTrap);
+  _ := testing.expectOk(f.trap());
+
+  f.startBlock(bLoop);
+  c3 := testing.expectOk(f.integer(64, 3));
+  vOff := testing.expectOk(f.binary(Binary.Shl, pIdx, c3));
+  vAddr := testing.expectOk(f.indexed(cSym, vOff));
+  vElem := testing.expectOk(f.load(Kind.integer(64), vAddr, 0, 8));
+  vAccNext := testing.expectOk(f.binary(Binary.Add, pAcc, vElem));
+  vIdxNext := testing.expectOk(f.binary(Binary.Add, pIdx, c1));
+  vCont := testing.expectOk(f.compare(Predicate.Slt, vIdxNext, vN));
+  backArgs: [2]u64 = { vIdxNext, vAccNext };
+  _ := testing.expectOk(f.branchWith(vCont, bLoop, backArgs[..], bExit, noArgs[..]));
+
+  f.startBlock(bExit);
+  _ := testing.expectOk(f.ret(vAccNext));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectFalse(fp.frameOverflow);
+
+  // Cold Trap block is sunk to the end of blockOrder.
+  const order := fp.blockOrder.asSlice();
+  testing.expectEqual(order.len, (usize)4);
+  testing.expectEqual(order[0], bEntry);
+  testing.expectEqual(order[3], bTrap);
+
+  // Back-edge phi chains coalesce pIdx==vIdxNext and pAcc==vAccNext into distinct GPRs.
+  const regs := fp.valueRegs.asSlice();
+  testing.expectNotEqual(regs[(usize)pIdx], regNone());
+  testing.expectNotEqual(regs[(usize)pAcc], regNone());
+  testing.expectEqual(regs[(usize)pIdx], regs[(usize)vIdxNext]);
+  testing.expectEqual(regs[(usize)pAcc], regs[(usize)vAccNext]);
+  testing.expectNotEqual(regs[(usize)pIdx], regs[(usize)pAcc]);
+
+  // Loop-invariant symbol address `g_table` is hoisted to entry in a dedicated GPR.
+  testing.expectTrue(fp.hoistedSymbols.len() == (usize)1);
+  testing.expectEqual(fp.hoistedSymbols.asSlice()[0].value, cSym);
+  testing.expectEqual(regs[(usize)cSym], fp.hoistedSymbols.asSlice()[0].reg);
+}
+
+test "aarch64_frame: stack-slot coloring and valueSlotBase folding" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "slot_color", 64));
+  f.setResult(Kind.integer(64));
+  vA := testing.expectOk(f.argument(Kind.integer(64)));
+  vB := testing.expectOk(f.argument(Kind.integer(64)));
+  b0 := testing.expectOk(f.newBlock());
+  f.startBlock(b0);
+
+  s0 := testing.expectOk(f.declareSlot(16, 8));
+  s1 := testing.expectOk(f.declareSlot(16, 8));
+  s2 := testing.expectOk(f.declareSlot(16, 8));
+
+  _ := testing.expectOk(f.slotStart(s2));
+  p2 := testing.expectOk(f.slotAddress(s2));
+  _ := testing.expectOk(f.store(vA, p2, 0, 8));
+
+  // Disjoint slot s0 lifetime [start..end] with chained Offset(p0, 8).
+  _ := testing.expectOk(f.slotStart(s0));
+  p0 := testing.expectOk(f.slotAddress(s0));
+  p0Hi := testing.expectOk(f.offset(p0, 8));
+  _ := testing.expectOk(f.store(vA, p0, 0, 8));
+  _ := testing.expectOk(f.store(vB, p0Hi, 0, 8));
+  x0 := testing.expectOk(f.load(Kind.integer(64), p0, 0, 8));
+  x1 := testing.expectOk(f.load(Kind.integer(64), p0Hi, 0, 8));
+  _ := testing.expectOk(f.slotEnd(s0));
+
+  // Disjoint slot s1 lifetime [start..end] after s0 ended: must reuse s0's fp offset!
+  _ := testing.expectOk(f.slotStart(s1));
+  p1 := testing.expectOk(f.slotAddress(s1));
+  sum0 := testing.expectOk(f.binary(Binary.Add, x0, x1));
+  _ := testing.expectOk(f.store(sum0, p1, 0, 8));
+  y0 := testing.expectOk(f.load(Kind.integer(64), p1, 0, 8));
+  _ := testing.expectOk(f.slotEnd(s1));
+
+  z2 := testing.expectOk(f.load(Kind.integer(64), p2, 0, 8));
+  _ := testing.expectOk(f.slotEnd(s2));
+  res := testing.expectOk(f.binary(Binary.Add, y0, z2));
+  _ := testing.expectOk(f.ret(res));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectTrue(fp.hasUsedSlot);
+  testing.expectFalse(fp.isFramelessLeaf);
+  testing.expectFalse(fp.frameOverflow);
+
+  const sOffs := fp.slotOffsets.asSlice();
+  testing.expectTrue(sOffs[s0] < 0);
+  testing.expectEqual(sOffs[s1], sOffs[s0]);
+  testing.expectTrue(sOffs[s2] < 0);
+  testing.expectNotEqual(sOffs[s2], sOffs[s0]);
+
+  const sb := fp.valueSlotBase.asSlice();
+  const regs := fp.valueRegs.asSlice();
+  const vOffs := fp.valueOffsets.asSlice();
+  testing.expectEqual(sb[(usize)p0], sOffs[s0]);
+  testing.expectEqual(sb[(usize)p0Hi], sOffs[s0] + 8);
+  testing.expectEqual(sb[(usize)p1], sOffs[s1]);
+  testing.expectEqual(regs[(usize)p0], regNone());
+  testing.expectEqual(regs[(usize)p0Hi], regNone());
+  testing.expectEqual(vOffs[(usize)p0], (i64)0);
+  testing.expectEqual(vOffs[(usize)p0Hi], (i64)0);
+}
+
+test "aarch64_frame: NEON 128-bit vectors and masks never use callee-saved v8..v15" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "neon_vec_and_mask", 64));
+  f.setResult(Kind.integer(64));
+  vPtr := testing.expectOk(f.argument(Kind.address(64)));
+  b0 := testing.expectOk(f.newBlock());
+  f.startBlock(b0);
+
+  const vk := Kind.vector(Kind.integer(32), 4);
+  va := testing.expectOk(f.load(vk, vPtr, 0, 16));
+  vb := testing.expectOk(f.load(vk, vPtr, 16, 16));
+  vf := testing.expectOk(f.load(Kind.floating(64), vPtr, 32, 8));
+
+  // Native NEON mask: Compare(v4xi32) -> Binary.And(mask<4>) -> Select(v4xi32).
+  m1 := testing.expectOk(f.compare(Predicate.Slt, va, vb));
+  m2 := testing.expectOk(f.compare(Predicate.Ne, va, vb));
+  mAnd := testing.expectOk(f.binary(Binary.And, m1, m2));
+  vSel := testing.expectOk(f.select(mAnd, va, vb));
+  vSum := testing.expectOk(f.binary(Binary.Add, vSel, vb));
+  _ := testing.expectOk(f.store(vSum, vPtr, 48, 16));
+
+  // Call clobbers all caller-saved NEON regs: `va` (v4xi32) must spill (NEVER v8..v15),
+  // whereas scalar `vf` (f64) with multiple uses can stay in callee-saved d8..d15.
+  callArgs: [1]u64 = { vPtr };
+  _ := testing.expectOk(f.call("barrier", callArgs[..], Kind.unit()));
+
+  vAfter := testing.expectOk(f.binary(Binary.Add, va, va));
+  _ := testing.expectOk(f.store(vAfter, vPtr, 64, 16));
+  vf1 := testing.expectOk(f.binary(Binary.Add, vf, vf));
+  vf2 := testing.expectOk(f.binary(Binary.Mul, vf1, vf));
+  _ := testing.expectOk(f.store(vf2, vPtr, 80, 8));
+  vRed := testing.expectOk(f.reduce(Reduction.Add, vAfter, none()));
+  vRet := testing.expectOk(f.cast(Cast.SExt, vRed, Kind.integer(64)));
+  _ := testing.expectOk(f.ret(vRet));
+  _ := testing.expectOk(f.finish());
+
+  // Confirm instSupportsVec128 on the vector select/add instructions.
+  testing.expectTrue(instSupportsVec128(&f, f.producerOf(vSel)));
+  testing.expectTrue(instSupportsVec128(&f, f.producerOf(vSum)));
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectFalse(fp.frameOverflow);
+
+  const nm := fp.valueNeonMask.asSlice();
+  const vecs := fp.valueVecs.asSlice();
+  const offs := fp.valueOffsets.asSlice();
+  const sizes := fp.valueSizes.asSlice();
+
+  // Masks are promoted to native 128-bit NEON masks in caller-saved regs.
+  testing.expectEqual(nm[(usize)m1], (u8)1);
+  testing.expectEqual(nm[(usize)m2], (u8)1);
+  testing.expectEqual(nm[(usize)mAnd], (u8)1);
+  testing.expectNotEqual(vecs[(usize)mAnd], regNone());
+  testing.expectNotEqual(vecs[(usize)vSel], regNone());
+
+  // `va` (128-bit vector) is live across the call and MUST spill (never callee-saved v8..v15!).
+  testing.expectEqual(vecs[(usize)va], regNone());
+  testing.expectTrue(offs[(usize)va] < 0);
+  testing.expectEqual(sizes[(usize)va], (usize)16);
+  testing.expectEqual(offs[(usize)va] % 16, (i64)0);
+
+  // Scalar `vf` (f64) live across the call with weight >= 4 uses callee-saved d8..d15.
+  testing.expectTrue(vecs[(usize)vf] >= 8 && vecs[(usize)vf] <= 15);
+
+  // Global invariant: NO 128-bit vector or NEON mask EVER gets v8..v15 or scratch v28..v31.
+  v := (usize)0;
+  while (v < vecs.len) {
+    const k := f.value((u64)v).kind;
+    if (isVec128(k) || nm[v] != 0) {
+      const r := vecs[v];
+      testing.expectTrue(r == regNone() || r <= 7 || (r >= 16 && r <= 27));
+    }
+    v = v + (usize)1;
+  }
+}
+
+test "aarch64_frame: def-use fusions (Compare->Branch, Select+csinc, MemFuse const & scaled reg-off)" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "fusions", 64));
+  f.setResult(Kind.integer(64));
+  vBase := testing.expectOk(f.argument(Kind.address(64)));
+  vIdx32 := testing.expectOk(f.argument(Kind.integer(32)));
+  vX := testing.expectOk(f.argument(Kind.integer(64)));
+
+  b0 := testing.expectOk(f.newBlock());
+  bThen := testing.expectOk(f.newBlock());
+  bElse := testing.expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  c1 := testing.expectOk(f.integer(64, 1));
+  c1b := testing.expectOk(f.integer(1, 1));
+  c2 := testing.expectOk(f.integer(64, 2));
+  c0 := testing.expectOk(f.integer(64, 0));
+
+  // 1. Constant-offset MemFuse: Offset(vBase, 16) -> Load(p, +8) => offset 24.
+  pOff := testing.expectOk(f.offset(vBase, 16));
+  vLoadConst := testing.expectOk(f.load(Kind.integer(64), pOff, 8, 8));
+
+  // 2. 4-op scaled register-offset MemFuse: SExt(i32->i64) + Shl(2) + Index(vBase, sh) -> Load(i32, 0).
+  vExt := testing.expectOk(f.cast(Cast.SExt, vIdx32, Kind.integer(64)));
+  vSh := testing.expectOk(f.binary(Binary.Shl, vExt, c2));
+  pReg := testing.expectOk(f.indexed(vBase, vSh));
+  vLoadReg := testing.expectOk(f.load(Kind.integer(32), pReg, 0, 4));
+  vLoadReg64 := testing.expectOk(f.cast(Cast.ZExt, vLoadReg, Kind.integer(64)));
+
+  // 3. Compare -> Select with csinc modifier `Add(vX, 1)`.
+  vCmpSel := testing.expectOk(f.compare(Predicate.Sgt, vLoadConst, vLoadReg64));
+  vInc := testing.expectOk(f.binary(Binary.Add, vX, c1));
+  vSel := testing.expectOk(f.select(vCmpSel, vInc, vLoadConst));
+
+  // 4. Compare + Xor(cmp, 1) -> Branch.
+  vCmpBr := testing.expectOk(f.compare(Predicate.Eq, vSel, c0));
+  vNot := testing.expectOk(f.binary(Binary.Xor, vCmpBr, c1b));
+  _ := testing.expectOk(f.branchIf(vNot, bThen, bElse));
+
+  f.startBlock(bThen);
+  _ := testing.expectOk(f.ret(vSel));
+
+  f.startBlock(bElse);
+  _ := testing.expectOk(f.ret(vLoadConst));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectFalse(fp.frameOverflow);
+
+  const skip := fp.instFusedSkip.asSlice();
+  const imf := fp.instMemFuse.asSlice();
+  const mfs := fp.memFuses.asSlice();
+
+  // Check constant-offset MemFuse.
+  const loadConstInst := f.producerOf(vLoadConst);
+  testing.expectNotEqual(imf[loadConstInst], USIZE_MAX);
+  const mf0 := mfs[imf[loadConstInst]];
+  testing.expectFalse(mf0.isRegOff);
+  testing.expectEqual(mf0.base, vBase);
+  testing.expectEqual(mf0.offset, (u64)24);
+  testing.expectEqual(skip[f.producerOf(pOff)], (u8)1);
+
+  // Check 4-op SExt + Shl + Index register-offset MemFuse.
+  const loadRegInst := f.producerOf(vLoadReg);
+  testing.expectNotEqual(imf[loadRegInst], USIZE_MAX);
+  const mf1 := mfs[imf[loadRegInst]];
+  testing.expectTrue(mf1.isRegOff);
+  testing.expectEqual(mf1.base, vBase);
+  testing.expectEqual(mf1.idx, vIdx32);
+  testing.expectEqual(mf1.ext, (u8)2);
+  testing.expectTrue(mf1.scaled);
+  testing.expectEqual(skip[f.producerOf(pReg)], (u8)1);
+  testing.expectEqual(skip[f.producerOf(vSh)], (u8)1);
+  testing.expectEqual(skip[f.producerOf(vExt)], (u8)1);
+
+  // Check Compare -> Select + csinc modifier.
+  const selInst := f.producerOf(vSel);
+  const cmpSelInst := f.producerOf(vCmpSel);
+  testing.expectEqual(fp.selFusedCmp.asSlice()[selInst], cmpSelInst);
+  testing.expectEqual(fp.selEmitCmp.asSlice()[selInst], (u8)1);
+  testing.expectEqual(fp.selModKind.asSlice()[selInst], (u8)1);
+  testing.expectEqual(fp.selModSrc.asSlice()[selInst], vX);
+  testing.expectEqual(skip[cmpSelInst], (u8)1);
+  testing.expectEqual(skip[f.producerOf(vInc)], (u8)1);
+
+  // Check Compare + Xor(1) -> Branch.
+  const cmpBrInst := f.producerOf(vCmpBr);
+  const notInst := f.producerOf(vNot);
+  testing.expectEqual(fp.blockFusedNot.asSlice()[b0], notInst);
+  testing.expectEqual(fp.blockFusedCmp.asSlice()[b0], cmpBrInst);
+  testing.expectEqual(skip[notInst], (u8)1);
+  testing.expectEqual(skip[cmpBrInst], (u8)1);
+}
+
+test "aarch64_frame: early-return shrink-wrapping separates leaf return from slow call path" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "tree_sum_like", 64));
+  f.setResult(Kind.integer(64));
+  vArg := testing.expectOk(f.argument(Kind.integer(64)));
+
+  b0 := testing.expectOk(f.newBlock());
+  bLeaf := testing.expectOk(f.newBlock());
+  bSlow := testing.expectOk(f.newBlock());
+
+  f.startBlock(b0);
+  c0 := testing.expectOk(f.integer(64, 0));
+  cIsZero := testing.expectOk(f.compare(Predicate.Eq, vArg, c0));
+  _ := testing.expectOk(f.branchIf(cIsZero, bLeaf, bSlow));
+
+  f.startBlock(bLeaf);
+  _ := testing.expectOk(f.ret(c0));
+
+  f.startBlock(bSlow);
+  c1 := testing.expectOk(f.integer(64, 1));
+  vDec := testing.expectOk(f.binary(Binary.Sub, vArg, c1));
+  args1: [1]u64 = { vDec };
+  r1 := testing.expectOk(f.call("slow_helper", args1[..], Kind.integer(64)));
+  _ := testing.expectOk(f.ret(r1));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectFalse(fp.isFramelessLeaf);
+  testing.expectFalse(fp.frameOverflow);
+  testing.expectEqual(fp.valueRegs.asSlice()[(usize)vArg], (u8)0);
+  testing.expectEqual(fp.shrinkLeafBlock, bLeaf);
+  testing.expectEqual(fp.shrinkSlowBlock, bSlow);
+}
+
+test "aarch64_frame: frameOverflow refuses oversized stack frames without wrapping" {
+  const a := testing.testAlloc();
+  f := testing.expectOk(SsaFunction.make(a, "giant_frame", 64));
+  f.setResult(Kind.integer(64));
+  b0 := testing.expectOk(f.newBlock());
+  f.startBlock(b0);
+
+  // Two slots totaling 0x8000000000000000ULL exceed maxFrameBytes (0x7FFFFFFFFFFFFFF0ULL).
+  s0 := testing.expectOk(f.declareSlot(0x4000000000000000ULL, 16));
+  s1 := testing.expectOk(f.declareSlot(0x4000000000000000ULL, 16));
+  p0 := testing.expectOk(f.slotAddress(s0));
+  p1 := testing.expectOk(f.slotAddress(s1));
+  v0 := testing.expectOk(f.load(Kind.integer(64), p0, 0, 8));
+  v1 := testing.expectOk(f.load(Kind.integer(64), p1, 0, 8));
+  sum := testing.expectOk(f.binary(Binary.Add, v0, v1));
+  _ := testing.expectOk(f.ret(sum));
+  _ := testing.expectOk(f.finish());
+
+  fp := testing.expectOk(plan(a, &f));
+  testing.expectTrue(fp.frameOverflow);
+  testing.expectFalse(fp.isFramelessLeaf);
+  testing.expectTrue(fp.slotOffsets.asSlice()[s0] < 0);
+  testing.expectEqual(fp.slotOffsets.asSlice()[s1], (i64)0);
+}

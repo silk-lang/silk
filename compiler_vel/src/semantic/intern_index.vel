@@ -1,0 +1,420 @@
+//! Open-addressed hash index for append-only tables interned under a structural equality (`semantic.intern_index`).
+//!
+//! Use [`InternIndex`] beside a `Vec` whose entries are interned under a structural equality.
+//! Entries recorded under one hash are presented oldest first, so a lookup finds the same equal
+//! entry a full scan of the table finds first. Distinct hashes occupy one slot each in an
+//! `h2`-tagged open-addressed linear-probing table (1-byte control tag per slot plus 4-byte entry
+//! index) that doubles before exceeding 75% load, while entries sharing the exact same 64-bit hash
+//! link in insertion order via `successors`.
+import std.collections.vec { Vec }
+import std.encoding.endian { readU64Le }
+import std.hash { splitmix64 }
+import std.mem.allocator { Allocator, AllocRef }
+import std.mem.general { GeneralAllocator, deinitGeneralAllocator, makeGeneralAllocator }
+import std.mem.layout { AllocError, Layout }
+import std.mem.ops { replace }
+import std.testing { expectEqual, expectErr, expectFalse, expectOk, expectTrue, testAlloc }
+
+/// Sentinel returned by [`InternIndex.first`] and [`InternIndex.after`] when no entry exists.
+pub const NO_ENTRY: usize = ~(usize)0;
+
+const NO_NEXT: u32 = ~(u32)0;
+
+/// Combines `value` into `hashed` using the exact Stage 0 `silk.collections.hash.Hash.combine` fold.
+pub fn combineHash(hashed: u64, value: u64) -> u64 {
+  const mingled := hashed ^ (value + 11400714819323198485ULL);
+  const spread := mingled * 13787848793156543929ULL;
+  return spread ^ (spread >> 27);
+}
+
+// 7-bit fingerprint with high bit set so every occupied control byte is non-zero.
+fn controlTag(mixed: u64) -> u8 {
+  return (u8)((mixed >> 57) | 128ULL);
+}
+
+fn homeSlot(mixed: u64, mask: usize) -> usize {
+  return (usize)(mixed & (u64)mask);
+}
+
+fn insertSlot(
+  controls: &mut Vec<u8>,
+  slots: &mut Vec<u32>,
+  hashes: &[u64],
+  successors: &mut Vec<u32>,
+  entry: usize,
+  hash: u64,
+) {
+  ctrlSlice := controls.asMutSlice();
+  slotSlice := slots.asMutSlice();
+  succSlice := successors.asMutSlice();
+  const mask := ctrlSlice.len - 1;
+  const mixed := splitmix64(hash);
+  const tag := controlTag(mixed);
+  pos := homeSlot(mixed, mask);
+  while (true) {
+    const ctrl := ctrlSlice[pos];
+    if (ctrl == 0) {
+      ctrlSlice[pos] = tag;
+      slotSlice[pos] = (u32)entry;
+      return;
+    }
+    if (ctrl == tag) {
+      const head := (usize)slotSlice[pos];
+      if (hashes[head] == hash) {
+        tail := head;
+        while (succSlice[tail] != NO_NEXT) {
+          tail = (usize)succSlice[tail];
+        }
+        succSlice[tail] = (u32)entry;
+        return;
+      }
+    }
+    pos = (pos + 1) & mask;
+  }
+}
+
+fn emptyControls(a: AllocRef, width: usize) -> Result<Vec<u8>, AllocError> {
+  controls := try Vec<u8>.withCapacity(a, width);
+  i: usize = 0;
+  while (i < width) {
+    try controls.push(0);
+    i = i + 1;
+  }
+  return .Ok(controls);
+}
+
+fn emptySlots(a: AllocRef, width: usize) -> Result<Vec<u32>, AllocError> {
+  slots := try Vec<u32>.withCapacity(a, width);
+  i: usize = 0;
+  while (i < width) {
+    try slots.push(0);
+    i = i + 1;
+  }
+  return .Ok(slots);
+}
+
+/// The entries of one append-only table, indexed by caller-computed hashes.
+pub owned struct InternIndex {
+  _alloc: AllocRef,
+  // Open-addressed control bytes: `0` is empty; `0x80 | h2(mixed)` marks an occupied slot.
+  controls: Vec<u8>,
+  // For each occupied slot in `controls`, the oldest entry recorded under its exact 64-bit hash.
+  slots: Vec<u32>,
+  // For each recorded entry, its hash and the next newer entry with the exact same hash, or `NO_NEXT`.
+  hashes: Vec<u64>,
+  successors: Vec<u32>,
+};
+
+// Rebuilds the open-addressed table to `width` slots, relinking every recorded entry in order.
+fn rebuild(index: &mut InternIndex, width: usize) -> Result<bool, AllocError> {
+  controls := try emptyControls(index._alloc, width);
+  slots := try emptySlots(index._alloc, width);
+  const count := index.hashes.len();
+  entry: usize = 0;
+  while (entry < count) {
+    index.successors.asMutSlice()[entry] = NO_NEXT;
+    const h := index.hashes.asSlice()[entry];
+    insertSlot(&mut controls, &mut slots, index.hashes.asSlice(), &mut index.successors, entry, h);
+    entry = entry + 1;
+  }
+  oldControls := replace<Vec<u8>>(&mut index.controls, controls);
+  oldSlots := replace<Vec<u32>>(&mut index.slots, slots);
+  _ := &oldControls;
+  _ := &oldSlots;
+  return .Ok(true);
+}
+
+impl InternIndex {
+  /// Folds a byte string's length and then its bytes in 8-byte words into `start`.
+  ///
+  /// Matches Stage 0 `InternIndex.hashBytes` bit-for-bit.
+  pub fn hashBytes(start: u64, bytes: &[u8]) -> u64 {
+    hashed := combineHash(start, (u64)bytes.len);
+    at: usize = 0;
+    while (at + 8 <= bytes.len) {
+      hashed = combineHash(hashed, readU64Le(bytes, at));
+      at = at + 8;
+    }
+    if (at < bytes.len) {
+      tail: u64 = 0;
+      shift: u32 = 0;
+      while (at < bytes.len) {
+        tail = tail | ((u64)bytes[at] << shift);
+        shift = shift + 8;
+        at = at + 1;
+      }
+      hashed = combineHash(hashed, tail);
+    }
+    return hashed;
+  }
+
+  /// Creates an index that has recorded no entry. It allocates nothing until the first record.
+  pub fn new(a: AllocRef) -> InternIndex {
+    idx: InternIndex = {
+      ._alloc = a,
+      .controls = Vec<u8>.new(a),
+      .slots = Vec<u32>.new(a),
+      .hashes = Vec<u64>.new(a),
+      .successors = Vec<u32>.new(a),
+    };
+    return idx;
+  }
+
+  /// Alias for [`InternIndex.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> InternIndex {
+    return InternIndex.new(a);
+  }
+
+  /// Creates an index that records `entries` entries without growing.
+  pub fn withCapacity(a: AllocRef, entries: usize) -> Result<InternIndex, AllocError> {
+    width: usize = 16;
+    while (width * 3 < entries * 4) {
+      width = width + width;
+    }
+    controls := try emptyControls(a, width);
+    slots := try emptySlots(a, width);
+    hashes := try Vec<u64>.withCapacity(a, entries);
+    successors := try Vec<u32>.withCapacity(a, entries);
+    idx: InternIndex = {
+      ._alloc = a,
+      .controls = controls,
+      .slots = slots,
+      .hashes = hashes,
+      .successors = successors,
+    };
+    return .Ok(idx);
+  }
+
+  /// Returns the number of entries recorded in this index.
+  pub fn len(self: &Self) -> usize {
+    return self.hashes.len();
+  }
+
+  /// Reports whether no entries have been recorded yet.
+  pub fn isEmpty(self: &Self) -> bool {
+    return self.hashes.isEmpty();
+  }
+
+  /// Returns the oldest entry recorded under `hash`, or [`NO_ENTRY`] (`~(usize)0`) when none is.
+  pub fn first(self: &Self, hash: u64) -> usize {
+    const width := self.controls.len();
+    if (width == 0) {
+      return NO_ENTRY;
+    }
+    const controls := self.controls.asSlice();
+    const slots := self.slots.asSlice();
+    const hashes := self.hashes.asSlice();
+    const mask := width - 1;
+    const mixed := splitmix64(hash);
+    const tag := controlTag(mixed);
+    pos := homeSlot(mixed, mask);
+    while (true) {
+      const ctrl := controls[pos];
+      if (ctrl == 0) {
+        return NO_ENTRY;
+      }
+      if (ctrl == tag) {
+        const head := (usize)slots[pos];
+        if (hashes[head] == hash) {
+          return head;
+        }
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+
+  /// Returns the next newer entry recorded under the same hash as `entry`, or [`NO_ENTRY`].
+  pub fn after(self: &Self, entry: usize) -> usize {
+    const next := self.successors.asSlice()[entry];
+    if (next == NO_NEXT) {
+      return NO_ENTRY;
+    }
+    return (usize)next;
+  }
+
+  /// Records the table's next entry under `hash`, returning its ordinal (the number of earlier
+  /// records). Allocation failure publishes no entry, so retrying preserves the next ordinal.
+  pub fn record(self: &mut Self, hash: u64) -> Result<usize, AllocError> {
+    const entry := self.hashes.len();
+
+    // All allocations precede publication: a failed record must leave ordinal chains intact.
+    if (entry == self.hashes.cap()) {
+      try self.hashes.reserve(1);
+    }
+    if (entry == self.successors.cap()) {
+      try self.successors.reserve(1);
+    }
+    const width := self.controls.len();
+    if (width * 3 < (entry + 1) * 4) {
+      grown := width + width;
+      if (grown == 0) {
+        grown = 16;
+      }
+      try rebuild(self, grown);
+    }
+    try self.hashes.push(hash);
+    try self.successors.push(NO_NEXT);
+    insertSlot(
+      &mut self.controls,
+      &mut self.slots,
+      self.hashes.asSlice(),
+      &mut self.successors,
+      entry,
+      hash
+    );
+    return .Ok(entry);
+  }
+}
+
+static if (Build.isTest) {
+  owned struct FailingAlloc {
+    _inner: GeneralAllocator,
+    _failAllocs: bool,
+  };
+
+  impl Drop for FailingAlloc {
+    fn drop(self: &mut Self) {
+      deinitGeneralAllocator(&mut self._inner);
+    }
+  }
+
+  impl FailingAlloc {
+    fn new() -> Self {
+      fa: FailingAlloc = {
+        ._inner = makeGeneralAllocator(),
+        ._failAllocs = false,
+      };
+      return fa;
+    }
+  }
+
+  impl Allocator for FailingAlloc {
+    fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+      if (self._failAllocs) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return self._inner.alloc(layout);
+    }
+
+    fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+      if (self._failAllocs) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return self._inner.allocZeroed(layout);
+    }
+
+    unsafe fn realloc(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+      if (self._failAllocs && newLayout.size > oldLayout.size) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return self._inner.realloc(ptr, oldLayout, newLayout);
+    }
+
+    unsafe fn resizeInPlace(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+      if (self._failAllocs && newLayout.size > oldLayout.size) {
+        return false;
+      }
+      return self._inner.resizeInPlace(ptr, oldLayout, newLayout);
+    }
+
+    unsafe fn free(self: &mut Self, ptr: *void, layout: Layout) {
+      self._inner.free(ptr, layout);
+    }
+  }
+}
+
+test "semantic.intern_index hashBytes Stage 0 bit-for-bit parity" {
+  const seed: u64 = 14695981039346656037ULL;
+  expectEqual(InternIndex.hashBytes(seed, ""), 0x17B9FD9FE56D0A12ULL);
+  expectEqual(InternIndex.hashBytes(seed, "a"), 0xBFE286C79F548B2CULL);
+  expectEqual(InternIndex.hashBytes(seed, "main"), 0xE587736F9415D35FULL);
+  expectEqual(InternIndex.hashBytes(seed, "ContentHash"), 0x62B36214AF2B8022ULL);
+  expectEqual(InternIndex.hashBytes(seed, "x86_64-unknown-linux-gnu"), 0xFBFCE4A5DD8C5C72ULL);
+
+  seq17: [17]u8 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+  const s17: &[u8] = { .ptr = &seq17[0], .len = 17 };
+  expectEqual(InternIndex.hashBytes(seed, s17), 0x1EC89E6A1566913FULL);
+
+  // Length prefix keeps adjacent folds from colliding
+  const h1 := InternIndex.hashBytes(InternIndex.hashBytes(seed, "ab"), "c");
+  const h2 := InternIndex.hashBytes(InternIndex.hashBytes(seed, "a"), "bc");
+  expectTrue(h1 != h2);
+}
+
+test "semantic.intern_index growth, collision chains, withCapacity parity, and zero leaks" {
+  const a := testAlloc();
+
+  // Empty index does not allocate and returns NO_ENTRY
+  idx := InternIndex.new(a);
+  expectTrue(idx.isEmpty());
+  expectEqual(idx.len(), (usize)0);
+  expectEqual(idx.first(0), NO_ENTRY);
+  expectEqual(idx.first(42), NO_ENTRY);
+
+  // Record 260 entries across multiple table doublings (16 -> 32 -> 64 -> 128 -> 256 -> 512),
+  // with intentional duplicate hashes (mod 64) to test oldest-first successor chains.
+  pre := expectOk(InternIndex.withCapacity(a, 260));
+  i: usize = 0;
+  while (i < 260) {
+    const h := splitmix64((u64)(i % 64));
+    expectEqual(expectOk(idx.record(h)), i);
+    expectEqual(expectOk(pre.record(h)), i);
+    i = i + 1;
+  }
+  expectFalse(idx.isEmpty());
+  expectEqual(idx.len(), (usize)260);
+  expectEqual(pre.len(), (usize)260);
+
+  // Verify every bucket returns the exact same oldest-first chain in both `idx` and `pre`
+  b: usize = 0;
+  while (b < 64) {
+    const h := splitmix64((u64)b);
+    p1 := idx.first(h);
+    p2 := pre.first(h);
+    expected := b;
+    while (expected < 260) {
+      expectEqual(p1, expected);
+      expectEqual(p2, expected);
+      p1 = idx.after(p1);
+      p2 = pre.after(p2);
+      expected = expected + 64;
+    }
+    expectEqual(p1, NO_ENTRY);
+    expectEqual(p2, NO_ENTRY);
+    b = b + 1;
+  }
+
+  // Missing hashes return NO_ENTRY
+  expectEqual(idx.first(0xDEADBEEFCAFEBABEULL), NO_ENTRY);
+  expectEqual(pre.first(0xDEADBEEFCAFEBABEULL), NO_ENTRY);
+}
+
+test "semantic.intern_index record failure leaves table intact for retry" {
+  fa := FailingAlloc.new();
+  {
+    const a := AllocRef.from(&mut fa);
+    idx := InternIndex.make(a);
+    // Insert 12 entries (load 12/16 = 75%, next insert #12 triggers rebuild to 32)
+    i: usize = 0;
+    while (i < 12) {
+      expectEqual(expectOk(idx.record((u64)(i + 100))), i);
+      i = i + 1;
+    }
+
+    // Induce OOM on the 13th record (which must grow `controls`/`slots`)
+    fa._failAllocs = true;
+    const err := expectErr(idx.record(999ULL));
+    expectEqual(err, AllocError.OutOfMemory);
+    expectEqual(idx.len(), (usize)12);
+    expectEqual(idx.first(999ULL), NO_ENTRY);
+    expectEqual(idx.first(100ULL), (usize)0);
+    expectEqual(idx.first(111ULL), (usize)11);
+
+    // Restore allocator and retry — ordinal 12 publishes cleanly!
+    fa._failAllocs = false;
+    expectEqual(expectOk(idx.record(999ULL)), (usize)12);
+    expectEqual(idx.len(), (usize)13);
+    expectEqual(idx.first(999ULL), (usize)12);
+    expectEqual(idx.after(12), NO_ENTRY);
+  }
+}

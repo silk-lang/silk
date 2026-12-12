@@ -1,0 +1,360 @@
+//! Vel / C23 typed function body (`lang.stmt.TypedBody`) -> `backend.ssa_function.SsaFunction`
+//! lowering (`lang.lower_ssa`).
+//!
+//! Strictly acyclic 7-submodule split of Stage 0's `LowerSsa.silk`:
+//! - `state`: `LoweredBodySsa`, `SsaLowerer` + expression hooks, C/Vel type & ABI helpers, DropPlan
+//! - `numeric`: `convertValue`, `loadLValue`/`storeLValue`, WideBitInt (64-bit limbs), Decimal, f16/f128/x87, Complex
+//! - `calls_builtins`: C-ABI calls, `va_arg`, runtime initializers, `emitReturn`, Result/Exit wire builders, split `lowerBuiltinCall`
+//! - `vel_features`: `dyn` dispatch, closures, effects, ambient/service, heap alloc, slices, static vals, `Type` reflection
+//! - `expr_stmt`: `lowerLValue`, split `lowerExpr`/`lowerBinaryOp`/`lowerStmt`, `lowerMatch` (`if let`/`while let` + borrowed scrutinees)
+//! - `body`: `lowerFunctionBody`, `lowerFunctionBodyWith`, C-ABI param/ret marshalling, `lowerLambdaBody`, `lowerFnThunk`
+//! - `synth`: effect thunks, split combinator thunks, ambient frame helpers, per-type drop glue, heap drop thunks
+pub import lang.lower_ssa.body {
+  lowerFunctionBody,
+  lowerFunctionBodyWith,
+}
+pub import lang.lower_ssa.state {
+  LoweredBodySsa,
+  mangleDropGlueSymbol,
+  mangleHeapClosureDropSymbol,
+  mangleHeapEffectDropSymbol,
+}
+pub import lang.lower_ssa.synth {
+  lowerDropGlueFunctions,
+  lowerEffectFunctions,
+  lowerLambdaFunctions,
+}
+
+import backend.ssa_function { OptLevel }
+import backend.ssa_pipeline as SsaPipeline
+import backend.ssa_verification as SsaVerify
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import lang.module_graph { ModuleImportEdge }
+import lang.module_interface { ModuleInterface }
+import lang.parser { DeclSession, VelParseConfig, parseUnitWithVel }
+import lang.scope { BodyScope }
+import lang.stmt { TypedBody, parseFunctionBody }
+import lang.token_stream { lexVelUnit }
+import lang.type { TypeId }
+import lang.typed_tree { NO_LINK_NAME }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing as T
+
+fn verifyAndOptLowered(a: AllocRef, lb: &mut LoweredBodySsa) {
+  const vPre := T.expectOk(SsaVerify.check(a, &lb.function));
+  T.expectNone(vPre);
+  T.expectTrue(lb.function.blockCount() > (usize)0);
+  _ := T.expectOk(SsaPipeline.optimize(&mut lb.function, OptLevel.O2, true, false));
+  const vPost := T.expectOk(SsaVerify.check(a, &lb.function));
+  T.expectNone(vPost);
+  return;
+}
+
+fn lowerAndVerifyVelUnit(
+  a: AllocRef,
+  modName: &[u8],
+  filePath: &[u8],
+  src: &[u8],
+  isTestBuild: bool,
+  populateDropPlan: bool,
+) -> Result<usize, AllocError> {
+  const mode := LanguageMode.defaultMode();
+  const target := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  idents := try IdentTable.new(a);
+  chunkPool := ChunkPool.new(a);
+  embedPool := EmbedPool.new(a);
+  const pp := try lexVelUnit(a, filePath, src, &mut chunkPool, &mut idents);
+  T.expectEqual(pp.errorCount, 0ULL);
+
+  session := try DeclSession.make(a, true);
+  modPath := try ByteBuf.fromSlice(a, modName);
+  velCfg := (VelParseConfig){
+    .enabled = true,
+    .strictUnsafe = false,
+    .modulePath = modPath,
+    .moduleId = 0,
+    .isEntry = true,
+    .velOptLevel = 0,
+    .velDebugInfo = false,
+    .velIsTestBuild = isTestBuild,
+    .velCfgFlags = Vec<ByteBuf>.new(a),
+  };
+  const noImports: [0]ModuleImportEdge = {};
+  const noIfaces: [0]ModuleInterface = {};
+  const noModIds: [0]u32 = {};
+  const parsed := try parseUnitWithVel(
+    a,
+    pp.unitChunks.asSlice(),
+    mode,
+    &target,
+    true,
+    ContentHash.of(src),
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &mut idents,
+    &velCfg,
+    noImports[..],
+    noIfaces[..],
+    noModIds[..]
+  );
+  T.expectEqual(parsed.errorCount, 0ULL);
+
+  bodyScope := try BodyScope.new(a);
+  const bRecs := parsed.typed.bodies.asSlice();
+  const decls := parsed.typed.decls.asSlice();
+  seenSyms := Vec<ByteBuf>.new(a);
+  totalFns: usize = 0;
+
+  bi: usize = 0;
+  while (bi < bRecs.len) {
+    const fDecl := parsed.typed.getDecl(bRecs[bi].declId);
+    tb := try parseFunctionBody(
+      a,
+      pp.unitChunks.asSlice(),
+      &bRecs[bi],
+      fDecl,
+      &parsed.scope,
+      &mut bodyScope,
+      mode,
+      &target,
+      true,
+      &mut session,
+      &chunkPool,
+      &embedPool,
+      &idents
+    );
+    T.expectEqual(tb.errorCount, 0ULL);
+
+    if (populateDropPlan) {
+      const locals := tb.localDecls.asSlice();
+      li: usize = 0;
+      anyDrop := false;
+      while (li < locals.len) {
+        const needs := !locals[li].isExtern && !locals[li].isStaticLocal && session.types.hasDrop(locals[li].ty);
+        if (needs) {
+          anyDrop = true;
+        }
+        try tb.dropPlan.localNeedsDrop.push(needs);
+        try tb.dropPlan.localNeedsFlag.push(needs);
+        try tb.dropPlan.partialFieldMasks.push(0ULL);
+        li = li + (usize)1;
+      }
+      tb.dropPlan.hasAnyDrops = anyDrop;
+    }
+
+    sym: &[u8] = idents.spelling(tb.funcName);
+    if (fDecl.linkNameIdx != NO_LINK_NAME) {
+      const linked := session.getLinkName(fDecl.linkNameIdx);
+      if (linked.len > (usize)0) {
+        sym = linked;
+      }
+    }
+
+    effWire := TypeId.invalid();
+    match session.findEffectFn(bRecs[bi].declId) {
+      .Some(ei) => {
+        const spec := &session.effectFns.asSlice()[ei];
+        if (spec.errTy.isValid() || spec.isSuspendible) {
+          effWire = spec.wireRetTy;
+        }
+      },
+      .None => {},
+    };
+
+    lowered := try lowerFunctionBodyWith(
+      a,
+      sym,
+      &tb,
+      decls,
+      mode,
+      &target,
+      &session,
+      &embedPool,
+      &idents,
+      bi == (usize)0,
+      bi == (usize)0,
+      false,
+      effWire
+    );
+    verifyAndOptLowered(a, &mut lowered);
+    totalFns = totalFns + (usize)1;
+
+    lams := try lowerLambdaFunctions(
+      a,
+      sym,
+      &tb,
+      decls,
+      mode,
+      &target,
+      &session,
+      &embedPool,
+      &idents,
+      false,
+      false,
+      &mut seenSyms
+    );
+    {
+      const lamSlice := lams.asMutSlice();
+      li: usize = 0;
+      while (li < lamSlice.len) {
+        verifyAndOptLowered(a, &mut lamSlice[li]);
+        totalFns = totalFns + (usize)1;
+        li = li + (usize)1;
+      }
+    }
+
+    effs := Vec<LoweredBodySsa>.new(a);
+    try lowerEffectFunctions(
+      a,
+      sym,
+      &tb,
+      decls,
+      mode,
+      &target,
+      &session,
+      &embedPool,
+      &idents,
+      false,
+      false,
+      &mut effs
+    );
+    {
+      const effSlice := effs.asMutSlice();
+      ei: usize = 0;
+      while (ei < effSlice.len) {
+        verifyAndOptLowered(a, &mut effSlice[ei]);
+        totalFns = totalFns + (usize)1;
+        ei = ei + (usize)1;
+      }
+    }
+    bi = bi + (usize)1;
+  }
+  return .Ok(totalFns);
+}
+
+test "lang.lower_ssa lowers tagged enums, match/if-let/while-let, slices, generics, and test thunks with O2 verification" {
+  a := T.testAlloc();
+  const src: &[u8] =
+  "enum Shape {\n"
+  "  Circle(i32),\n"
+  "  Rect { w: i32, h: i32 },\n"
+  "  Empty,\n"
+  "};\n"
+  "fn id<T>(x: T) -> T {\n"
+  "  return x;\n"
+  "}\n"
+  "fn area(s: &Shape) -> i32 {\n"
+  "  return match s {\n"
+  "    .Circle(r) => r * r,\n"
+  "    .Rect { w, h } => w * h,\n"
+  "    .Empty => 0,\n"
+  "  };\n"
+  "}\n"
+  "fn sumSlice(xs: &[i32]) -> i32 {\n"
+  "  acc: i32 = 0;\n"
+  "  i: usize = 0;\n"
+  "  while (i < xs.len) {\n"
+  "    acc = acc + xs[i];\n"
+  "    i = i + (usize)1;\n"
+  "  }\n"
+  "  return acc;\n"
+  "}\n"
+  "fn unwrapDemo(v: Option<i32>) -> i32 {\n"
+  "  cur := v;\n"
+  "  acc: i32 = 0;\n"
+  "  if let .Some(x) = cur {\n"
+  "    acc = acc + id<i32>(x);\n"
+  "  }\n"
+  "  while let .Some(y) = cur {\n"
+  "    acc = acc + y;\n"
+  "    cur = .None;\n"
+  "  }\n"
+  "  return acc;\n"
+  "}\n"
+  "test \"vel_lower_ssa_smoke\" {\n"
+  "  arr: [3]i32 = { 1, 2, 3 };\n"
+  "  sh := Shape.Rect { .w = 3, .h = 4 };\n"
+  "  _ := area(&sh) + sumSlice(arr[0..3]) + unwrapDemo(.Some(5));\n"
+  "}\n";
+  const modName: &[u8] = "ssa_core_test";
+  const filePath: &[u8] = "ssa_core_test.vel";
+  const n := T.expectOk(lowerAndVerifyVelUnit(a, modName, filePath, src, true, false));
+  T.expectTrue(n >= (usize)5);
+
+  // Verify symbol mangling helpers (0 leaks!)
+  const hcSym := T.expectOk(mangleHeapClosureDropSymbol(a, "demo_fn", 2));
+  T.expectStrEqual(hcSym.asBytes(), "__vel_hclos_drop__demo_fn__2");
+  const heSym := T.expectOk(mangleHeapEffectDropSymbol(a, "demo_fn", 3));
+  T.expectStrEqual(heSym.asBytes(), "__vel_heff_drop__demo_fn__3");
+}
+
+test "lang.lower_ssa lowers owned Drop elaboration, closures, ambient interfaces, and effects with O2 verification" {
+  a := T.testAlloc();
+  const src: &[u8] =
+  "owned struct Guard {\n"
+  "  pub id: i32,\n"
+  "  pub out: *i32,\n"
+  "};\n"
+  "impl Drop for Guard {\n"
+  "  fn drop(self: &mut Self) {\n"
+  "    unsafe { *self.out = *self.out + self.id; }\n"
+  "  }\n"
+  "}\n"
+  "ambient interface Logger {\n"
+  "  fn log(self: &mut Self, code: i32);\n"
+  "}\n"
+  "impl Logger {\n"
+  "  fn log(code: i32) {}\n"
+  "}\n"
+  "struct MemLog {\n"
+  "  pub hits: i32,\n"
+  "};\n"
+  "impl Logger for MemLog {\n"
+  "  fn log(self: &mut Self, code: i32) {\n"
+  "    self.hits = self.hits + code;\n"
+  "  }\n"
+  "}\n"
+  "fn applyCl(f: fn(i32) -> i32, x: i32) -> i32 {\n"
+  "  return f(x);\n"
+  "}\n"
+  "fn addOne(x: i32) -> i32 {\n"
+  "  return x + 1;\n"
+  "}\n"
+  "effect fn compute(x: i32) -> i32 ! u8 {\n"
+  "  Logger.log(x);\n"
+  "  if (x < 0) {\n"
+  "    fail (u8)1;\n"
+  "  }\n"
+  "  return x * 2;\n"
+  "}\n"
+  "effect fn runAll(out: *i32) -> i32 {\n"
+  "  g := (Guard){ .id = 7, .out = out };\n"
+  "  bias: i32 = 3;\n"
+  "  c1 := applyCl(|v: i32| v + bias, 10);\n"
+  "  c2 := applyCl(addOne, c1);\n"
+  "  ml := (MemLog){ .hits = 0 };\n"
+  "  res := run compute(c2)\n"
+  "    |> Effect.map(|v| v + 1)\n"
+  "    |> Effect.provide(&mut ml)\n"
+  "    |> Effect.result();\n"
+  "  return match res {\n"
+  "    .Ok(v) => v + ml.hits + g.id,\n"
+  "    .Err(e) => (i32)e,\n"
+  "  };\n"
+  "}\n";
+  const modName: &[u8] = "ssa_feat_test";
+  const filePath: &[u8] = "ssa_feat_test.vel";
+  const n := T.expectOk(lowerAndVerifyVelUnit(a, modName, filePath, src, false, true));
+  // Bodies + lambdas + fn thunk + drop glue + effect thunks/combinators
+  T.expectTrue(n >= (usize)10);
+}

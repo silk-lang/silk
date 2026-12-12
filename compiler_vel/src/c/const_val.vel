@@ -1,0 +1,1162 @@
+//! C23 constant value representation (`CE-1`–`CE-6`), `constexpr` exact representability checks
+//! (`DE-4`), and target-independent `FENV_ROUND`-aware IEEE 754 constant floating-point
+//! operations (`FE_TONEAREST`, `FE_TOWARDZERO`, `FE_UPWARD`, `FE_DOWNWARD`,
+//! `FE_TONEARESTFROMZERO`).
+import c.int128 { I128, U128 }
+import c.type {
+  ArrayKind,
+  FieldSpec,
+  QUAL_VOLATILE,
+  Quals,
+  ScalarKind,
+  TagIdentity,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import compiler_bug
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { f64FromBits, f64ToBits }
+import std.num.decimal { Dec128, Dec32, Dec64, DecimalRounding }
+import std.num.wide_int { WideInt }
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+/// Translation-time IEEE 754 rounding direction (`#pragma STDC FENV_ROUND`, `CE-2`, `PP-15`).
+pub enum RoundMode {
+  /// Round to nearest, ties to even (`FE_TONEAREST`).
+  Tonearest,
+  /// Round toward zero / truncate (`FE_TOWARDZERO`).
+  TowardZero,
+  /// Round toward +infinity (`FE_UPWARD`).
+  Upward,
+  /// Round toward -infinity (`FE_DOWNWARD`).
+  Downward,
+  /// Round to nearest, ties away from zero (`FE_TONEARESTFROMZERO`).
+  TonearestFromZero,
+  /// Dynamic execution-time rounding (`FE_DYNAMIC`; defaults to `FE_TONEAREST` for constant folding).
+  Dynamic,
+};
+
+/// Binary floating-point operations supported by constant evaluation (`CE-2`).
+pub enum FloatBinOp {
+  Add,
+  Sub,
+  Mul,
+  Div,
+};
+
+/// Address constant target symbol plus signed byte addend (`CE-3`).
+pub owned struct ConstAddress {
+  pub symbolId: u32,
+  pub symbolName: ByteBuf,
+  pub byteAddend: i64,
+  pub isFunction: bool,
+};
+
+/// Evaluated C constant expression value (`CE-1`–`CE-6`).
+pub owned enum ConstVal {
+  /// Integer constant value (`I128` / `U128` + C type).
+  Int {
+    signedVal: I128,
+    unsignedVal: U128,
+    isSigned: bool,
+    ty: TypeId,
+  },
+  /// Real floating constant value (stored as IEEE `f64` + raw bits; `isFloat32` marks `float`).
+  Float {
+    value: f64,
+    bits: u64,
+    isFloat32: bool,
+    ty: TypeId,
+  },
+  /// Null pointer constant (`nullptr` or `(void *)0`, `CE-4`).
+  NullPtr {
+    ty: TypeId,
+  },
+  /// Relocation address constant (`&sym + byteAddend`, `CE-3`).
+  Address {
+    addr: ConstAddress,
+    ty: TypeId,
+  },
+  /// Constant aggregate (`constexpr` struct, union, array, or compound literal, `CE-4`/`CE-5`).
+  /// For unions, `activeUnionMember` holds the initialized member index (`>= 0`); for structs and
+  /// arrays it is `-1`.
+  Aggregate {
+    elements: Vec<ConstVal>,
+    activeUnionMember: i32,
+    isUnion: bool,
+    ty: TypeId,
+  },
+  /// Arbitrary-width C23 `_BitInt(N)` constant (`N > 128`, `TY-4`).
+  WideInt {
+    value: WideInt,
+    isSigned: bool,
+    ty: TypeId,
+  },
+  /// IEEE 754-2019 BID decimal floating-point constant (`_Decimal32`/`64`/`128`, `TY-7`, `AN-D`).
+  /// Preserves the exact BID bit pattern and preferred quantum exponent.
+  Decimal {
+    low: u64,
+    high: u64,
+    widthBits: u8,
+    ty: TypeId,
+  },
+  /// Pure imaginary constant (`float _Imaginary`, `double _Imaginary`, etc.; `TY-9`, `AN-G`).
+  Imaginary {
+    value: f64,
+    bits: u64,
+    isFloat32: bool,
+    ty: TypeId,
+  },
+  /// Complex floating-point constant (`_Complex`, `TY-8`).
+  Complex {
+    real: f64,
+    imag: f64,
+    isFloat32: bool,
+    ty: TypeId,
+  },
+};
+
+/// Converts [`RoundMode`] into [`DecimalRounding`].
+pub fn decimalRoundingFromRoundMode(mode: RoundMode) -> DecimalRounding {
+  return match mode {
+    RoundMode.Tonearest => DecimalRounding.Tonearest,
+    RoundMode.TowardZero => DecimalRounding.TowardZero,
+    RoundMode.Upward => DecimalRounding.Upward,
+    RoundMode.Downward => DecimalRounding.Downward,
+    RoundMode.TonearestFromZero => DecimalRounding.TonearestFromZero,
+    RoundMode.Dynamic => DecimalRounding.Tonearest,
+  };
+}
+
+fn decimalBitsIsZero(low: u64, high: u64, widthBits: u8) -> bool {
+  if (widthBits == 32) {
+    const b := (u32)low;
+    if ((b & 0x78000000U) == 0x78000000U) {
+      return false;
+    }
+    if ((b & 0x60000000U) == 0x60000000U) {
+      const sig := 0x00800000U | (b & 0x001FFFFFU);
+      return sig > 9999999U;
+    }
+    return (b & 0x007FFFFFU) == 0U;
+  }
+  if (widthBits == 64) {
+    if ((low & 0x7800000000000000ULL) == 0x7800000000000000ULL) {
+      return false;
+    }
+    if ((low & 0x6000000000000000ULL) == 0x6000000000000000ULL) {
+      const sig := 0x0020000000000000ULL | (low & 0x0007FFFFFFFFFFFFULL);
+      return sig > 9999999999999999ULL;
+    }
+    return (low & 0x001FFFFFFFFFFFFFULL) == 0ULL;
+  }
+  if ((high & 0x7800000000000000ULL) == 0x7800000000000000ULL) {
+    return false;
+  }
+  if ((high & 0x6000000000000000ULL) == 0x6000000000000000ULL) {
+    return false;
+  }
+  return (high & 0x0001FFFFFFFFFFFFULL) == 0ULL && low == 0ULL;
+}
+
+// ---------------------------------------------------------------------------
+// Exact target-independent IEEE 754 rounding (`FENV_ROUND`, `CE-2`)
+// ---------------------------------------------------------------------------
+const F64_SIGN_MASK: u64 = 0x8000000000000000ULL;
+const F64_MANT_MASK: u64 = 0x000fffffffffffffULL;
+const F64_INF_POS: u64 = 0x7ff0000000000000ULL;
+const F64_MAX_POS: u64 = 0x7fefffffffffffffULL;
+const F64_QNAN: u64 = 0x7ff8000000000000ULL;
+
+fn effectiveMode(mode: RoundMode) -> RoundMode {
+  return match mode {
+    RoundMode.Dynamic => RoundMode.Tonearest,
+    _ => mode,
+  };
+}
+
+fn shouldRoundUp(
+  negative: bool,
+  lsbOdd: bool,
+  roundBit: bool,
+  sticky: bool,
+  mode: RoundMode,
+) -> bool {
+  const eff := effectiveMode(mode);
+  return match eff {
+    RoundMode.Tonearest => roundBit && (sticky || lsbOdd),
+    RoundMode.TonearestFromZero => roundBit,
+    RoundMode.TowardZero => false,
+    RoundMode.Upward => !negative && (roundBit || sticky),
+    RoundMode.Downward => negative && (roundBit || sticky),
+    RoundMode.Dynamic => roundBit && (sticky || lsbOdd),
+  };
+}
+
+// Packs an exact positive magnitude `sig` (with binary point after bit 0, i.e., value = sig * 2^exp2)
+// into IEEE 754 binary32 (`isFloat32 = true`) or binary64 (`isFloat32 = false`) with exact
+// `RoundMode`, returning the value as `f64` (exact for binary32 too since binary32 is a subset).
+fn packFloatFromU128(
+  negative: bool,
+  sig: U128,
+  exp2In: i32,
+  stickyIn: bool,
+  isFloat32: bool,
+  mode: RoundMode,
+) -> f64 {
+  const signBit: u64 = negative ? F64_SIGN_MASK : 0ULL;
+  if (sig.isZero() && !stickyIn) {
+    return f64FromBits(signBit);
+  }
+  const prec: u32 = isFloat32 ? 24U : 53U;
+  const bias: i32 = isFloat32 ? 127 : 1023;
+  const minExp: i32 = isFloat32 ? -126 : -1022;
+  const maxExp: i32 = isFloat32 ? 127 : 1023;
+
+  const bl := sig.bitLength();
+  // True exponent of MSB: `msbExp = exp2In + (bl - 1)`.
+  msbExp: i32 = exp2In + (i32)bl - 1;
+  // Target shift so MSB sits at bit `prec - 1`, or lower for subnormals.
+  targetLsbExp: i32 = msbExp - (i32)prec + 1;
+  if (targetLsbExp < minExp - (i32)prec + 1) {
+    targetLsbExp = minExp - (i32)prec + 1;
+  }
+  const shiftAmt: i32 = targetLsbExp - exp2In;
+
+  mant: u64 = 0ULL;
+  roundBit := false;
+  sticky := stickyIn;
+
+  if (shiftAmt <= 0) {
+    const lsh := (u32)(-shiftAmt);
+    mant = sig.shl(lsh).lo;
+  } else {
+    const rsh := (u32)shiftAmt;
+    if (rsh >= 128) {
+      mant = 0ULL;
+      roundBit = false;
+      sticky = sticky || !sig.isZero();
+    } else {
+      mant = sig.shr(rsh).lo;
+      roundBit = sig.getBit(rsh - 1U);
+      if (rsh > 1U) {
+        const lowerMask := U128.max().maskWidth(rsh - 1U);
+        if (!sig.bitAnd(lowerMask).isZero()) {
+          sticky = true;
+        }
+      }
+    }
+  }
+
+  const lsbOdd := (mant & 1ULL) != 0ULL;
+  if (shouldRoundUp(negative, lsbOdd, roundBit, sticky, mode)) {
+    mant = mant + 1ULL;
+  }
+
+  const topBit := 1ULL << prec;
+  const implicitBit := 1ULL << (prec - 1U);
+  if (mant >= topBit) {
+    mant = mant >> 1;
+    targetLsbExp = targetLsbExp + 1;
+  }
+
+  // Handle subnormal promotion to normal or pure subnormal.
+  finalExp := targetLsbExp + (i32)prec - 1;
+  if (mant == 0ULL) {
+    return f64FromBits(signBit);
+  }
+
+  // Overflow check (`finalExp > maxExp`).
+  if (finalExp > maxExp) {
+    const eff := effectiveMode(mode);
+    const toMaxFinite := eff == RoundMode.TowardZero
+      || (eff == RoundMode.Upward && negative)
+      || (eff == RoundMode.Downward && !negative);
+    if (toMaxFinite) {
+      if (isFloat32) {
+        // Largest finite binary32 = (2 - 2^-23) * 2^127 = 0x47efffffe0000000 in f64 bits.
+        return f64FromBits(signBit | 0x47efffffe0000000ULL);
+      }
+      return f64FromBits(signBit | F64_MAX_POS);
+    }
+    return f64FromBits(signBit | F64_INF_POS);
+  }
+
+  if (isFloat32) {
+    // Convert exact binary32 bit pattern (normal or subnormal) back to exact `f64`.
+    f32Mant := mant;
+    f32Exp := finalExp;
+    if (f32Mant < implicitBit) {
+      // Subnormal binary32: normalize into `f64` (which represents all binary32 subnormals normally).
+      while ((f32Mant & implicitBit) == 0ULL) {
+        f32Mant = f32Mant << 1;
+        f32Exp = f32Exp - 1;
+      }
+    }
+    const f64Exp := (u64)(f32Exp + 1023);
+    const f64Frac := (f32Mant & (implicitBit - 1ULL)) << (u32)(52 - 23);
+    return f64FromBits(signBit | ((f64Exp << 52) | f64Frac));
+  }
+
+  // Binary64 packing.
+  if (mant < implicitBit) {
+    // Subnormal binary64: exponent field is 0.
+    return f64FromBits(signBit | mant);
+  }
+  const biasedExp := (u64)(finalExp + bias);
+  const frac := mant & (implicitBit - 1ULL);
+  return f64FromBits(signBit | ((biasedExp << 52) | frac));
+}
+
+struct UnpackedF64 {
+  negative: bool,
+  isZero: bool,
+  isInf: bool,
+  isNaN: bool,
+  sig: u64,
+  exp2: i32,
+};
+
+fn unpackF64(v: f64) -> UnpackedF64 {
+  const bits := f64ToBits(v);
+  const negative := (bits & F64_SIGN_MASK) != 0ULL;
+  const expBits := (bits >> 52)&0x7ffULL;
+  const frac := bits & F64_MANT_MASK;
+  if (expBits == 0x7ffULL) {
+    return (UnpackedF64){
+      .negative = negative,
+      .isZero = false,
+      .isInf = frac == 0ULL,
+      .isNaN = frac != 0ULL,
+      .sig = 0ULL,
+      .exp2 = 0,
+    };
+  }
+  if (expBits == 0ULL) {
+    if (frac == 0ULL) {
+      return (UnpackedF64){
+        .negative = negative,
+        .isZero = true,
+        .isInf = false,
+        .isNaN = false,
+        .sig = 0ULL,
+        .exp2 = 0,
+      };
+    }
+    // Subnormal: value = frac * 2^(-1074).
+    return (UnpackedF64){
+      .negative = negative,
+      .isZero = false,
+      .isInf = false,
+      .isNaN = false,
+      .sig = frac,
+      .exp2 = -1074,
+    };
+  }
+  const sig := (1ULL << 52) | frac;
+  const exp2 := (i32)expBits - 1023 - 52;
+  return (UnpackedF64){
+    .negative = negative,
+    .isZero = false,
+    .isInf = false,
+    .isNaN = false,
+    .sig = sig,
+    .exp2 = exp2,
+  };
+}
+
+/// Rounds an IEEE 754 `f64` value to IEEE 754 `f32` precision under `mode`, returning the exact
+/// resulting `f32` value widened back to `f64`.
+pub fn roundF64ToF32(v: f64, mode: RoundMode) -> f64 {
+  const u := unpackF64(v);
+  if (u.isNaN || u.isInf || u.isZero) {
+    return v;
+  }
+  return packFloatFromU128(u.negative, U128.fromU64(u.sig), u.exp2, false, true, mode);
+}
+
+/// Converts a 128-bit integer to `float` (`isFloat32 = true`) or `double` (`isFloat32 = false`)
+/// under exact `RoundMode` (`CV-3`, `CE-2`).
+pub fn intToFloat(
+  signedVal: I128,
+  unsignedVal: U128,
+  isSigned: bool,
+  isFloat32: bool,
+  mode: RoundMode,
+) -> f64 {
+  if (isSigned) {
+    const neg := signedVal.isNegative();
+    const mag := signedVal.absUnsigned();
+    return packFloatFromU128(neg, mag, 0, false, isFloat32, mode);
+  }
+  return packFloatFromU128(false, unsignedVal, 0, false, isFloat32, mode);
+}
+
+fn evalFloatAdd(a: f64, b: f64, isFloat32: bool, mode: RoundMode) -> f64 {
+  const ua := unpackF64(a);
+  const ub := unpackF64(b);
+  if (ua.isNaN || ub.isNaN) {
+    return f64FromBits(F64_QNAN);
+  }
+  if (ua.isInf && ub.isInf) {
+    if (ua.negative != ub.negative) {
+      return f64FromBits(F64_QNAN);
+    }
+    return a;
+  }
+  if (ua.isInf) {
+    return a;
+  }
+  if (ub.isInf) {
+    return b;
+  }
+  if (ua.isZero && ub.isZero) {
+    // IEEE 754: (+0) + (-0) = -0 only under FE_DOWNWARD; otherwise +0.
+    neg := false;
+    if (ua.negative && ub.negative) {
+      neg = true;
+    } else if (ua.negative != ub.negative) {
+      neg = effectiveMode(mode) == RoundMode.Downward;
+    }
+    return f64FromBits(neg ? F64_SIGN_MASK : 0ULL);
+  }
+  if (ua.isZero) {
+    return isFloat32 ? roundF64ToF32(b, mode) : b;
+  }
+  if (ub.isZero) {
+    return isFloat32 ? roundF64ToF32(a, mode) : a;
+  }
+
+  // Normalize exponents so `hi` has the larger exponent (with MSB alignment).
+  hi := ua;
+  lo := ub;
+  const hiMsb := hi.exp2 + (i32)U128.fromU64(hi.sig).bitLength() - 1;
+  const loMsb := lo.exp2 + (i32)U128.fromU64(lo.sig).bitLength() - 1;
+  if (loMsb > hiMsb || (loMsb == hiMsb && lo.exp2 > hi.exp2)) {
+    hi = ub;
+    lo = ua;
+  }
+
+  // Align `hi` and `lo` in a 128-bit window with sticky tracking for huge exponent deltas.
+  const diff := hi.exp2 - lo.exp2;
+  hiSig := U128.fromU64(hi.sig);
+  loSig := U128.fromU64(lo.sig);
+  baseExp := lo.exp2;
+  sticky := false;
+
+  if (diff >= 0) {
+    if (diff <= 60) {
+      hiSig = hiSig.shl((u32)diff);
+    } else {
+      // Shift hi left by 60 bits and fold excess low bits of lo into sticky.
+      const dropBits := (u32)(diff - 60);
+      hiSig = hiSig.shl(60);
+      baseExp = hi.exp2 - 60;
+      if (dropBits >= 64) {
+        sticky = !loSig.isZero();
+        loSig = U128.zero();
+      } else {
+        const mask := U128.max().maskWidth(dropBits);
+        sticky = !loSig.bitAnd(mask).isZero();
+        loSig = loSig.shr(dropBits);
+      }
+    }
+  } else {
+    const negDiff := (u32)(-diff);
+    baseExp = hi.exp2;
+    loSig = loSig.shl(negDiff);
+  }
+
+  if (hi.negative == lo.negative) {
+    const sum := hiSig.add(loSig);
+    return packFloatFromU128(hi.negative, sum, baseExp, sticky, isFloat32, mode);
+  }
+  // Opposite signs: subtract magnitudes carefully accounting for sticky bit.
+  const cmp := hiSig.compare(loSig);
+  if (cmp == 0 && !sticky) {
+    const neg := effectiveMode(mode) == RoundMode.Downward;
+    return f64FromBits(neg ? F64_SIGN_MASK : 0ULL);
+  }
+  if (cmp > 0) {
+    // Result has sign of `hi`: exact magnitude = hiSig - loSig - (sticky ? eps : 0).
+    mag := hiSig.sub(loSig);
+    if (sticky) {
+      // Shift left by 1 so `mag - eps` becomes `(2*mag - 1)` with sticky = true.
+      mag = mag.shl(1).sub(U128.one());
+      baseExp = baseExp - 1;
+    }
+    return packFloatFromU128(hi.negative, mag, baseExp, sticky, isFloat32, mode);
+  }
+  const mag := loSig.sub(hiSig);
+  return packFloatFromU128(lo.negative, mag, baseExp, sticky, isFloat32, mode);
+}
+
+fn evalFloatMul(a: f64, b: f64, isFloat32: bool, mode: RoundMode) -> f64 {
+  const ua := unpackF64(a);
+  const ub := unpackF64(b);
+  const neg := ua.negative != ub.negative;
+  if (ua.isNaN || ub.isNaN) {
+    return f64FromBits(F64_QNAN);
+  }
+  if ((ua.isInf && ub.isZero) || (ub.isInf && ua.isZero)) {
+    return f64FromBits(F64_QNAN);
+  }
+  if (ua.isInf || ub.isInf) {
+    return f64FromBits(neg ? (F64_SIGN_MASK | F64_INF_POS) : F64_INF_POS);
+  }
+  if (ua.isZero || ub.isZero) {
+    return f64FromBits(neg ? F64_SIGN_MASK : 0ULL);
+  }
+  const prod := U128.fromU64(ua.sig).mul(U128.fromU64(ub.sig));
+  return packFloatFromU128(neg, prod, ua.exp2 + ub.exp2, false, isFloat32, mode);
+}
+
+fn evalFloatDiv(a: f64, b: f64, isFloat32: bool, mode: RoundMode) -> f64 {
+  const ua := unpackF64(a);
+  const ub := unpackF64(b);
+  const neg := ua.negative != ub.negative;
+  if (ua.isNaN || ub.isNaN) {
+    return f64FromBits(F64_QNAN);
+  }
+  if ((ua.isInf && ub.isInf) || (ua.isZero && ub.isZero)) {
+    return f64FromBits(F64_QNAN);
+  }
+  if (ua.isInf || ub.isZero) {
+    return f64FromBits(neg ? (F64_SIGN_MASK | F64_INF_POS) : F64_INF_POS);
+  }
+  if (ua.isZero || ub.isInf) {
+    return f64FromBits(neg ? F64_SIGN_MASK : 0ULL);
+  }
+  // Scale numerator up by 60 bits so quotient has at least 58 significant bits + exact remainder sticky.
+  const num := U128.fromU64(ua.sig).shl(60);
+  const den := U128.fromU64(ub.sig);
+  const dr := match num.divRem(den) {
+    .Some(value) => value,
+    .None => {
+      return compiler_bug.panic("nonzero den");
+    },
+  };
+  return packFloatFromU128(neg, dr.quot, ua.exp2 - ub.exp2 - 60, !dr.rem.isZero(), isFloat32, mode);
+}
+
+/// Evaluates a binary IEEE 754 floating-point operation (`+`, `-`, `*`, `/`) in `float`
+/// (`isFloat32 = true`) or `double` (`isFloat32 = false`) with exact `RoundMode` (`CE-2`).
+pub fn evalFloatBinary(op: FloatBinOp, a: f64, b: f64, isFloat32: bool, mode: RoundMode) -> f64 {
+  return match op {
+    FloatBinOp.Add => evalFloatAdd(a, b, isFloat32, mode),
+    FloatBinOp.Sub => evalFloatAdd(a, -b, isFloat32, mode),
+    FloatBinOp.Mul => evalFloatMul(a, b, isFloat32, mode),
+    FloatBinOp.Div => evalFloatDiv(a, b, isFloat32, mode),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// ConstVal constructors, predicates, conversions, and DE-4 checks
+// ---------------------------------------------------------------------------
+impl ConstVal {
+  pub fn fromSigned(val: I128, ty: TypeId) -> ConstVal {
+    return ConstVal.Int {
+      .signedVal = val,
+      .unsignedVal = val.toU128Bits(),
+      .isSigned = true,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromUnsigned(val: U128, ty: TypeId) -> ConstVal {
+    return ConstVal.Int {
+      .signedVal = val.toI128Bits(),
+      .unsignedVal = val,
+      .isSigned = false,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromBool(flag: bool, boolTy: TypeId) -> ConstVal {
+    const v := flag ? U128.one() : U128.zero();
+    return ConstVal.Int {
+      .signedVal = v.toI128Bits(),
+      .unsignedVal = v,
+      .isSigned = false,
+      .ty = boolTy,
+    };
+  }
+
+  pub fn fromFloat(value: f64, isFloat32: bool, ty: TypeId) -> ConstVal {
+    return ConstVal.Float {
+      .value = value,
+      .bits = f64ToBits(value),
+      .isFloat32 = isFloat32,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromWideInt(value: WideInt, isSigned: bool, ty: TypeId) -> ConstVal {
+    return ConstVal.WideInt {
+      .value = value,
+      .isSigned = isSigned,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromDec32(value: Dec32, ty: TypeId) -> ConstVal {
+    return ConstVal.Decimal {
+      .low = (u64)value.toBits(),
+      .high = 0ULL,
+      .widthBits = 32,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromDec64(value: Dec64, ty: TypeId) -> ConstVal {
+    return ConstVal.Decimal {
+      .low = value.toBits(),
+      .high = 0ULL,
+      .widthBits = 64,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromDec128(value: Dec128, ty: TypeId) -> ConstVal {
+    return ConstVal.Decimal {
+      .low = value.low,
+      .high = value.high,
+      .widthBits = 128,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromImaginary(value: f64, isFloat32: bool, ty: TypeId) -> ConstVal {
+    return ConstVal.Imaginary {
+      .value = value,
+      .bits = f64ToBits(value),
+      .isFloat32 = isFloat32,
+      .ty = ty,
+    };
+  }
+
+  pub fn fromComplex(real: f64, imag: f64, isFloat32: bool, ty: TypeId) -> ConstVal {
+    return ConstVal.Complex {
+      .real = real,
+      .imag = imag,
+      .isFloat32 = isFloat32,
+      .ty = ty,
+    };
+  }
+
+  pub fn nullPtr(ty: TypeId) -> ConstVal {
+    return ConstVal.NullPtr { .ty = ty };
+  }
+
+  pub fn aggregate(
+    elements: Vec<ConstVal>,
+    activeUnionMember: i32,
+    isUnion: bool,
+    ty: TypeId,
+  ) -> ConstVal {
+    return ConstVal.Aggregate {
+      .elements = elements,
+      .activeUnionMember = activeUnionMember,
+      .isUnion = isUnion,
+      .ty = ty,
+    };
+  }
+
+  pub fn address(
+    a: AllocRef,
+    symbolId: u32,
+    name: &[u8],
+    byteAddend: i64,
+    isFunction: bool,
+    ty: TypeId,
+  ) -> Result<ConstVal, AllocError> {
+    symName := try ByteBuf.fromSlice(a, name);
+    addr: ConstAddress = {
+      .symbolId = symbolId,
+      .symbolName = symName,
+      .byteAddend = byteAddend,
+      .isFunction = isFunction,
+    };
+    return .Ok(ConstVal.Address {
+      .addr = addr,
+      .ty = ty,
+    });
+  }
+
+  pub fn typeId(self: &Self) -> TypeId {
+    if (Type.isVariant(self, .Int)) {
+      return (&Type.payload(self, .Int)).ty;
+    }
+    if (Type.isVariant(self, .Float)) {
+      return (&Type.payload(self, .Float)).ty;
+    }
+    if (Type.isVariant(self, .NullPtr)) {
+      return (&Type.payload(self, .NullPtr)).ty;
+    }
+    if (Type.isVariant(self, .Address)) {
+      return (&Type.payload(self, .Address)).ty;
+    }
+    if (Type.isVariant(self, .Aggregate)) {
+      return (&Type.payload(self, .Aggregate)).ty;
+    }
+    if (Type.isVariant(self, .WideInt)) {
+      return (&Type.payload(self, .WideInt)).ty;
+    }
+    if (Type.isVariant(self, .Decimal)) {
+      return (&Type.payload(self, .Decimal)).ty;
+    }
+    if (Type.isVariant(self, .Imaginary)) {
+      return (&Type.payload(self, .Imaginary)).ty;
+    }
+    return (&Type.payload(self, .Complex)).ty;
+  }
+
+  pub fn isZero(self: &Self) -> bool {
+    if (Type.isVariant(self, .Int)) {
+      return (&Type.payload(self, .Int)).unsignedVal.isZero();
+    }
+    if (Type.isVariant(self, .Float)) {
+      return (&Type.payload(self, .Float)).value == 0.0;
+    }
+    if (Type.isVariant(self, .NullPtr)) {
+      return true;
+    }
+    if (Type.isVariant(self, .WideInt)) {
+      return (&Type.payload(self, .WideInt)).value.isZero();
+    }
+    if (Type.isVariant(self, .Decimal)) {
+      d := &Type.payload(self, .Decimal);
+      return decimalBitsIsZero(d.low, d.high, d.widthBits);
+    }
+    if (Type.isVariant(self, .Imaginary)) {
+      return (&Type.payload(self, .Imaginary)).value == 0.0;
+    }
+    if (Type.isVariant(self, .Complex)) {
+      c := &Type.payload(self, .Complex);
+      return c.real == 0.0 && c.imag == 0.0;
+    }
+    return false;
+  }
+
+  /// Returns `true` if `self` is a C23 null pointer constant (`0` integer constant, `(void *)0`,
+  /// or `nullptr`, `CV-10`, `CE-4`).
+  pub fn isNullPointerConstant(self: &Self, arena: &TypeArena) -> bool {
+    if (Type.isVariant(self, .NullPtr)) {
+      return true;
+    }
+    if (Type.isVariant(self, .Int)) {
+      iv := &Type.payload(self, .Int);
+      return iv.unsignedVal.isZero() && arena.isInteger(iv.ty);
+    }
+    if (Type.isVariant(self, .WideInt)) {
+      wv := &Type.payload(self, .WideInt);
+      return wv.value.isZero() && arena.isInteger(wv.ty);
+    }
+    return false;
+  }
+
+  /// Evaluates truthiness for scalar constant values (`CV-2`).
+  pub fn toBool(self: &Self) -> Option<bool> {
+    if (Type.isVariant(self, .Int)) {
+      return .Some(!(&Type.payload(self, .Int)).unsignedVal.isZero());
+    }
+    if (Type.isVariant(self, .Float)) {
+      return .Some((&Type.payload(self, .Float)).value != 0.0);
+    }
+    if (Type.isVariant(self, .NullPtr)) {
+      return .Some(false);
+    }
+    if (Type.isVariant(self, .Address)) {
+      return .Some(true);
+    }
+    if (Type.isVariant(self, .WideInt)) {
+      return .Some(!(&Type.payload(self, .WideInt)).value.isZero());
+    }
+    if (Type.isVariant(self, .Decimal)) {
+      d := &Type.payload(self, .Decimal);
+      return .Some(!decimalBitsIsZero(d.low, d.high, d.widthBits));
+    }
+    if (Type.isVariant(self, .Imaginary)) {
+      return .Some((&Type.payload(self, .Imaginary)).value != 0.0);
+    }
+    if (Type.isVariant(self, .Complex)) {
+      c := &Type.payload(self, .Complex);
+      return .Some(c.real != 0.0 || c.imag != 0.0);
+    }
+    return .None;
+  }
+
+  /// Accesses member `memberIndex` of a `constexpr` struct or union aggregate (`CE-4`).
+  /// For unions, succeeds ONLY when `memberIndex` matches `activeUnionMember`.
+  pub fn accessMember(self: &Self, memberIndex: usize) -> Option<&ConstVal> {
+    if (!Type.isVariant(self, .Aggregate)) {
+      return .None;
+    }
+    agg := &Type.payload(self, .Aggregate);
+    if (agg.isUnion) {
+      if (agg.activeUnionMember < 0 || (usize)agg.activeUnionMember != memberIndex) {
+        return .None;
+      }
+    }
+    const slice := agg.elements.asSlice();
+    if (memberIndex >= slice.len) {
+      return .None;
+    }
+    return .Some(&slice[memberIndex]);
+  }
+}
+
+/// Converts a scalar constant integer or float into an integer constant of type `dstTy`
+/// (modular/sign-extending for integers, truncating for floats; `CV-2`, `CV-3`).
+pub fn convertToInt(
+  val: &ConstVal,
+  dstTy: TypeId,
+  arena: &TypeArena,
+  target: &CTarget,
+) -> Option<ConstVal> {
+  if (!arena.isInteger(dstTy)) {
+    return .None;
+  }
+  if (arena.isBool(dstTy)) {
+    return match val.toBool() {
+      .Some(b) => .Some(ConstVal.fromBool(b, dstTy)),
+      .None => .None,
+    };
+  }
+  const width := arena.integerWidthBits(dstTy, target);
+  const dstSigned := arena.isSignedInteger(dstTy, target);
+  if (Type.isVariant(val, .Int)) {
+    iv := &Type.payload(val, .Int);
+    if (dstSigned) {
+      const base := iv.isSigned ? iv.signedVal : iv.unsignedVal.toI128Bits();
+      return .Some(ConstVal.fromSigned(base.signExtendWidth(width), dstTy));
+    }
+    const base := iv.isSigned ? iv.signedVal.toU128Bits() : iv.unsignedVal;
+    return .Some(ConstVal.fromUnsigned(base.maskWidth(width), dstTy));
+  }
+  if (Type.isVariant(val, .Float)) {
+    const fval := (&Type.payload(val, .Float)).value;
+    if (dstSigned) {
+      match I128.fromF64Trunc(fval) {
+        .Some(iv) => {
+          if (!iv.fitsWidth(width)) {
+            return .None;
+          }
+          return .Some(ConstVal.fromSigned(iv, dstTy));
+        },
+        .None => {
+          return .None;
+        },
+      };
+    }
+    match U128.fromF64Trunc(fval) {
+      .Some(uv) => {
+        if (!uv.fitsWidth(width)) {
+          return .None;
+        }
+        return .Some(ConstVal.fromUnsigned(uv, dstTy));
+      },
+      .None => {
+        return .None;
+      },
+    };
+  }
+  return .None;
+}
+
+/// Checks ISO C23 6.7.1 `constexpr` type constraints (`DE-4`): rejects `volatile`, `restrict`,
+/// `_Atomic`, variably modified types, and recursively checks struct/union/array members.
+pub fn isValidConstexprType(arena: &TypeArena, ty: TypeId) -> bool {
+  const q := arena.topQuals(ty);
+  if (q.isVolatile() || q.isRestrict() || q.isAtomic()) {
+    return false;
+  }
+  if (arena.isVariablyModified(ty)) {
+    return false;
+  }
+  const u := arena.lvalueConvert(ty);
+  const n := arena.node(u);
+  if (n.kind == TypeKind.Array) {
+    if (n.arrayKind != ArrayKind.Constant) {
+      return false;
+    }
+    return isValidConstexprType(arena, n.inner);
+  }
+  if (n.kind == TypeKind.Tag) {
+    const rec := arena.tagRecord(n.tag);
+    if (!rec.isComplete) {
+      return false;
+    }
+    if (rec.kind == TagKind.Struct || rec.kind == TagKind.Union) {
+      const fields := rec.fields.asSlice();
+      i: usize = 0;
+      while (i < fields.len) {
+        if (fields[i].isFlexibleArray || !isValidConstexprType(arena, fields[i].ty)) {
+          return false;
+        }
+        i = i + 1;
+      }
+    }
+  }
+  return arena.isComplete(ty);
+}
+
+/// Checks whether `val` is **exactly representable** in `dstTy` as required by ISO C23 6.7.1
+/// `constexpr` initializers (`DE-4`).
+pub fn isExactlyRepresentable(
+  val: &ConstVal,
+  dstTy: TypeId,
+  arena: &TypeArena,
+  target: &CTarget,
+) -> bool {
+  // Pointer `constexpr` may ONLY be initialized by a null pointer constant (`DE-4`).
+  if (arena.isPointer(dstTy) || arena.isNullPtrT(dstTy)) {
+    return val.isNullPointerConstant(arena);
+  }
+  if (arena.isInteger(dstTy)) {
+    if (arena.isBool(dstTy)) {
+      if (Type.isVariant(val, .Int)) {
+        iv := &Type.payload(val, .Int);
+        if (iv.isSigned) {
+          return iv.signedVal.equals(I128.zero()) || iv.signedVal.equals(I128.one());
+        }
+        return iv.unsignedVal.isZero() || iv.unsignedVal.equals(U128.one());
+      }
+      if (Type.isVariant(val, .NullPtr)) {
+        return true;
+      }
+      return false;
+    }
+    const width := arena.integerWidthBits(dstTy, target);
+    const dstSigned := arena.isSignedInteger(dstTy, target);
+    if (Type.isVariant(val, .Int)) {
+      iv := &Type.payload(val, .Int);
+      if (iv.isSigned && dstSigned) {
+        return iv.signedVal.fitsWidth(width);
+      }
+      if (iv.isSigned && !dstSigned) {
+        return !iv.signedVal.isNegative() && iv.signedVal.absUnsigned().fitsWidth(width);
+      }
+      if (!iv.isSigned && !dstSigned) {
+        return iv.unsignedVal.fitsWidth(width);
+      }
+      // Unsigned source -> signed destination: must fit in `width - 1` value bits.
+      return width > 1 && iv.unsignedVal.fitsWidth(width - 1U);
+    }
+    if (Type.isVariant(val, .Float)) {
+      // Floating -> integer in `constexpr` must have zero fractional part and fit in range.
+      const fval := (&Type.payload(val, .Float)).value;
+      const u := unpackF64(fval);
+      if (u.isNaN || u.isInf) {
+        return false;
+      }
+      if (dstSigned) {
+        return match I128.fromF64Trunc(fval) {
+          .Some(iv) => iv.fitsWidth(width) && iv.toF64() == fval,
+          .None => false,
+        };
+      }
+      return match U128.fromF64Trunc(fval) {
+        .Some(uv) => uv.fitsWidth(width) && uv.toF64() == fval,
+        .None => false,
+      };
+    }
+    if (Type.isVariant(val, .WideInt)) {
+      wv := &Type.payload(val, .WideInt);
+      if (wv.isSigned && dstSigned) {
+        const active := (u32)wv.value.activeBits();
+        if (wv.value.isNegative()) {
+          // Negative wide int fits signed `width` if value >= -(2^(width-1))
+          return wv.value.bitWidth() <= (usize)width;
+        }
+        return width > 1 && active <= width - 1U;
+      }
+      if (!wv.isSigned && !dstSigned) {
+        return (u32)wv.value.activeBits() <= width;
+      }
+      if (wv.isSigned && !dstSigned) {
+        return !wv.value.isNegative() && (u32)wv.value.activeBits() <= width;
+      }
+      return width > 1 && (u32)wv.value.activeBits() <= width - 1U;
+    }
+    return false;
+  }
+  if (arena.isDecimalFloat(dstTy)) {
+    return Type.isVariant(val, .Decimal)
+    || Type.isVariant(val, .Int)
+    || Type.isVariant(val, .WideInt);
+  }
+  if (arena.isFloating(dstTy)) {
+    const dstNode := arena.node(arena.lvalueConvert(dstTy));
+    const isF32 := dstNode.scalar == ScalarKind.Float
+      || dstNode.scalar == ScalarKind.Float32
+      || dstNode.scalar == ScalarKind.ImaginaryFloat
+      || dstNode.scalar == ScalarKind.ImaginaryFloat32;
+    if (Type.isVariant(val, .Int)) {
+      iv := &Type.payload(val, .Int);
+      const f := intToFloat(iv.signedVal, iv.unsignedVal, iv.isSigned, isF32, RoundMode.Tonearest);
+      const uf := unpackF64(f);
+      if (uf.isInf || uf.isNaN) {
+        return false;
+      }
+      if (iv.isSigned) {
+        return match I128.fromF64Trunc(f) {
+          .Some(back) => back.equals(iv.signedVal),
+          .None => false,
+        };
+      }
+      return match U128.fromF64Trunc(f) {
+        .Some(back) => back.equals(iv.unsignedVal),
+        .None => false,
+      };
+    }
+    if (Type.isVariant(val, .Float)) {
+      const fval := (&Type.payload(val, .Float)).value;
+      const u := unpackF64(fval);
+      if (u.isNaN || u.isInf) {
+        return true;
+      }
+      if (isF32) {
+        const rounded := roundF64ToF32(fval, RoundMode.Tonearest);
+        return f64ToBits(rounded) == f64ToBits(fval);
+      }
+      return true;
+    }
+    if (Type.isVariant(val, .Imaginary)) {
+      const fval := (&Type.payload(val, .Imaginary)).value;
+      const u := unpackF64(fval);
+      if (u.isNaN || u.isInf) {
+        return true;
+      }
+      if (isF32) {
+        const rounded := roundF64ToF32(fval, RoundMode.Tonearest);
+        return f64ToBits(rounded) == f64ToBits(fval);
+      }
+      return true;
+    }
+    if (Type.isVariant(val, .Complex)) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+test "c.const_val FENV_ROUND IEEE 754 binary folding" {
+  // 1.0 / 3.0 differs between FE_DOWNWARD and FE_UPWARD in binary64
+  const dDown := evalFloatBinary(FloatBinOp.Div, 1.0, 3.0, false, RoundMode.Downward);
+  const dUp := evalFloatBinary(FloatBinOp.Div, 1.0, 3.0, false, RoundMode.Upward);
+  expectEqual(f64ToBits(dUp), f64ToBits(dDown) + 1ULL);
+
+  // (+0.0) + (-0.0) is +0.0 under Tonearest and -0.0 under Downward
+  const negZero := f64FromBits(F64_SIGN_MASK);
+  expectEqual(f64ToBits(evalFloatBinary(FloatBinOp.Add, 0.0, negZero, false, RoundMode.Tonearest)), 0ULL);
+  expectEqual(f64ToBits(evalFloatBinary(FloatBinOp.Add, 0.0, negZero, false, RoundMode.Downward)), F64_SIGN_MASK);
+
+  // Overflow under TowardZero clamps to largest finite f32, under Tonearest becomes +Inf
+  const big := f64FromBits(0x47e0000000000000ULL);
+  const ovZero := evalFloatBinary(FloatBinOp.Mul, big, 4.0, true, RoundMode.TowardZero);
+  expectEqual(f64ToBits(ovZero), 0x47efffffe0000000ULL);
+  const ovInf := evalFloatBinary(FloatBinOp.Mul, big, 4.0, true, RoundMode.Tonearest);
+  expectEqual(f64ToBits(ovInf), F64_INF_POS);
+
+  // Exact integer -> float tie breaking: (2^24 + 1) rounds to 2^24 under Tonearest, 2^24 + 2 under TonearestFromZero
+  const tie := U128.fromU64((1ULL << 24) + 1ULL);
+  const rEven := intToFloat(I128.zero(), tie, false, true, RoundMode.Tonearest);
+  const rAway := intToFloat(I128.zero(), tie, false, true, RoundMode.TonearestFromZero);
+  expectEqual(rEven, (f64)(1ULL << 24));
+  expectEqual(rAway, (f64)((1ULL << 24) + 2ULL));
+}
+
+test "c.const_val conversions, aggregate access, and DE-4 constexpr checks" {
+  const a := testAlloc();
+  arena := expectOk(TypeArena.make(a));
+  const lp64 := expectSome(CTarget.resolve("x86_64-unknown-linux-gnu"));
+  const intTy := arena.intType();
+  const u8Ty := arena.scalar(ScalarKind.UnsignedChar);
+  const i8Ty := arena.scalar(ScalarKind.SignedChar);
+  const f32Ty := arena.floatType();
+  const pInt := expectOk(arena.pointerTo(intTy));
+
+  // convertToInt: modular unsigned conversion and signed sign-extension
+  const neg1 := ConstVal.fromSigned(I128.fromI64(-1), intTy);
+  const asU8 := expectSome(convertToInt(&neg1, u8Ty, &arena, &lp64));
+  expectTrue(Type.isVariant(&asU8, .Int));
+  expectEqual((&Type.payload(&asU8, .Int)).unsignedVal.lo, 255ULL);
+
+  const fVal := ConstVal.fromFloat(-42.75, false, arena.doubleType());
+  const asInt := expectSome(convertToInt(&fVal, intTy, &arena, &lp64));
+  expectTrue((&Type.payload(&asInt, .Int)).signedVal.equals(I128.fromI64(-42)));
+  // Out-of-range float to signed char -> None
+  expectNone(convertToInt(&ConstVal.fromFloat(200.0, false, arena.doubleType()), i8Ty, &arena, &lp64));
+
+  // DE-4 exact representability checks
+  expectFalse(isExactlyRepresentable(&neg1, u8Ty, &arena, &lp64));
+  expectTrue(isExactlyRepresentable(&ConstVal.fromSigned(I128.fromI64(127), intTy), i8Ty, &arena, &lp64));
+  expectFalse(isExactlyRepresentable(&ConstVal.fromUnsigned(U128.fromU64(128), arena.unsignedIntType()), i8Ty, &arena, &lp64));
+  expectFalse(isExactlyRepresentable(&fVal, intTy, &arena, &lp64));
+  expectTrue(isExactlyRepresentable(&ConstVal.fromFloat(-42.0, false, arena.doubleType()), intTy, &arena, &lp64));
+  // 2^24 + 1 is NOT exactly representable in float32
+  const bigInt := ConstVal.fromSigned(I128.fromI64((i64)((1ULL << 24) + 1ULL)), intTy);
+  expectFalse(isExactlyRepresentable(&bigInt, f32Ty, &arena, &lp64));
+  // Pointer constexpr only allows null pointer constant, not symbol address
+  const zeroInt := ConstVal.fromSigned(I128.zero(), intTy);
+  expectTrue(isExactlyRepresentable(&zeroInt, pInt, &arena, &lp64));
+  const symAddr := expectOk(ConstVal.address(a, 7, "g_var", 4, false, pInt));
+  expectFalse(isExactlyRepresentable(&symAddr, pInt, &arena, &lp64));
+  expectTrue(expectSome(symAddr.toBool()));
+
+  // isValidConstexprType rejects volatile and flexible arrays
+  const volInt := expectOk(arena.qualify(intTy, Quals.fromBits(QUAL_VOLATILE)));
+  expectFalse(isValidConstexprType(&arena, volInt));
+  expectTrue(isValidConstexprType(&arena, intTy));
+
+  // Union aggregate access only succeeds on activeUnionMember
+  uElems := Vec<ConstVal>.new(a);
+  _ := expectOk(uElems.push(ConstVal.fromSigned(I128.fromI64(10), intTy)));
+  _ := expectOk(uElems.push(ConstVal.fromFloat(3.5, false, arena.doubleType())));
+  const uAgg := ConstVal.aggregate(uElems, 1, true, intTy);
+  expectNone(uAgg.accessMember(0));
+  const active := expectSome(uAgg.accessMember(1));
+  expectTrue(Type.isVariant(active, .Float));
+
+  // Verify volatile field inside struct invalidates constexpr
+  sId: TagIdentity = {
+    .chunkInstance = 0,
+    .localRecord = 1,
+    .declSpellingDigest = ContentHash.of("VolS"),
+    .sameDigestOrdinal = 0,
+    .tagName = expectOk(ByteBuf.fromStr(a, "VolS")),
+    .scopeId = 0,
+  };
+  const sTag := expectOk(arena.declareTag(TagKind.Struct, sId));
+  sFields := Vec<FieldSpec>.new(a);
+  sf: FieldSpec = {
+    .name = expectOk(ByteBuf.fromStr(a, "v")),
+    .ty = volInt,
+    .isBitField = false,
+    .bitWidth = 0,
+    .explicitAlign = 0,
+    .isAnonymousRecord = false,
+    .isFlexibleArray = false,
+  };
+  _ := expectOk(sFields.push(sf));
+  _ := arena.completeRecord(sTag, sFields, 0, 0);
+  const sTy := expectOk(arena.tagType(sTag));
+  expectFalse(isValidConstexprType(&arena, sTy));
+}

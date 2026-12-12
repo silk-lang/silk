@@ -1,0 +1,1674 @@
+//! Pure-Vel dynamic `libLLVM` codegen engine and resident Unix-socket daemon (`backend.llvm_native`).
+//!
+//! # When to use
+//! `lang.llvm_codegen` and `c.llvm_codegen` call [`compileBitcode`] to optimize and emit object
+//! files directly from LLVM bitcode in-process (or via the resident `vel --llvm-daemon` Unix
+//! socket daemon), avoiding `clang -cc1` process spawns. Call [`isAvailable`] to probe whether
+//! native `libLLVM` compilation is available without triggering `dlopen` when a warm daemon is
+//! already listening, [`ensureLoadedInProcess`] to pre-load `libLLVM` for parallel worker-pool
+//! compilation, [`setSelfExecutable`] from CLI entrypoints to allow detached daemon auto-spawn,
+//! and [`runDaemon`] to serve `vel --llvm-daemon <sockPath>`.
+import std.collections.bytes { ByteBuf }
+import std.encoding.endian { readU16Le, readU32Le, writeU16Le, writeU32Le }
+import std.env as env
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.general { deinitGeneralAllocator, makeGeneralAllocator }
+import std.mem.layout { AllocError }
+import std.mem.system { SystemAllocator }
+import std.net.unix { UnixError, UnixListener, UnixStream }
+import std.os.dl as os_dl
+import std.os.env as os_env
+import std.os.fs as os_fs
+import std.os.thread as os_thread
+import std.proc { Command, ProcError }
+import std.sync.atomic { AtomicU32, Ordering }
+import std.sync.locks { RawMutex }
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectStrEq,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+import std.thread as thread
+import std.time { Instant }
+
+/// Outcome of compiling an LLVM bitcode module to a native object file via `libLLVM`.
+pub owned enum NativeCompileResult {
+  /// Compilation succeeded and produced object file bytes.
+  Compiled { object: ByteBuf },
+  /// Native `libLLVM` is unavailable or disabled; caller should fall back to external Clang.
+  Unavailable,
+  /// `libLLVM` loaded and ran, but reported a compilation error.
+  Failed { detail: ByteBuf },
+};
+
+static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
+  const MAGIC_COMPILE: u32 = 0x564C4C56;
+  const MAGIC_PING: u32 = 0x564C4C50;
+  const PROTOCOL_VERSION: u32 = 1;
+  const MAX_META_LEN: usize = 1024;
+  const MAX_BITCODE_BYTES: usize = 268435456;
+  const MAX_ERR_BYTES: usize = 65536;
+  const CONNECT_TIMEOUT_MS: i32 = 50;
+  const PING_TIMEOUT_MS: i32 = 50;
+  const PING_TIMEOUT_NS: u64 = 50000000ULL;
+  const IO_TIMEOUT_NS: u64 = 120000000000ULL;
+  const DAEMON_IDLE_TIMEOUT_MS: i32 = 60000;
+
+  static if (Target.os == TargetOs.Darwin) {
+    const EADDRINUSE: i32 = 48;
+  } else {
+    const EADDRINUSE: i32 = 98;
+  }
+
+  struct LlvmApiTable {
+    contextCreate: *fn() -> *void,
+    contextDispose: *fn(*void),
+    createMemBufRange: *fn(*const u8, usize, *const u8, i32) -> *void,
+    disposeMemBuf: *fn(*void),
+    getBufStart: *fn(*void) -> *const u8,
+    getBufSize: *fn(*void) -> usize,
+    parseBitcode2: *fn(*void, *void, **void) -> i32,
+    disposeModule: *fn(*void),
+    setTarget: *fn(*void, *const u8),
+    createTargetDataLayout: *fn(*void) -> *void,
+    setModuleDataLayout: *fn(*void, *void),
+    disposeTargetData: *fn(*void),
+    getTargetFromTriple: *fn(*const u8, **void, **void) -> i32,
+    createTargetMachine: *fn(*void, *const u8, *const u8, *const u8, i32, i32, i32) -> *void,
+    disposeTargetMachine: *fn(*void),
+    createPassBuilderOptions: *fn() -> *void,
+    disposePassBuilderOptions: *fn(*void),
+    runPasses: *fn(*void, *const u8, *void, *void) -> *void,
+    emitToMemBuf: *fn(*void, *void, i32, **void, **void) -> i32,
+    disposeMessage: *fn(*void),
+    getErrorMessage: *fn(*void) -> *void,
+    disposeErrorMessage: *fn(*void),
+    setLoopVecRaw: *void,
+    setSlpVecRaw: *void,
+    setDiagnosticHandlerRaw: *void,
+  };
+
+  struct SelfExeBuf {
+    bytes: [512]u8,
+    len: usize,
+  };
+
+  enum ReadExactStatus : u8 {
+    Ok = 0,
+    CleanEof = 1,
+    Failed = 2,
+  };
+
+  owned enum DaemonAttempt {
+    Compiled { object: ByteBuf },
+    Failed { detail: ByteBuf },
+    Unavailable,
+  };
+
+  struct CompileRequestHeader {
+    version: u32,
+    optCode: u8,
+    relocMode: u8,
+    tripleLen: usize,
+    cpuLen: usize,
+    bitcodeLen: usize,
+  };
+
+  struct ResponseHeader {
+    status: u8,
+    payloadLen: usize,
+  };
+
+  // Process-global state backed by zero-initialized statics matching `RawMutex` and `AtomicU32` ABIs.
+  static assert(sizeof(RawMutex) == sizeof(u32) && alignof(RawMutex) <= alignof(u32));
+  static assert(sizeof(AtomicU32) == sizeof(u32) && alignof(AtomicU32) <= alignof(u32));
+
+  static _apiLockState: u32 = 0;
+  // 0 = uninitialized, 2 = loaded, 3 = failed.
+  static _apiStateRaw: u32 = 0;
+  static _apiTable: LlvmApiTable = {};
+  static _selfExeLockState: u32 = 0;
+  static _selfExeBuf: SelfExeBuf = {};
+  static _daemonSpawnedRaw: u32 = 0;
+
+  fn lockApi() {
+    unsafe {
+      m := &*((*const RawMutex)&_apiLockState);
+      m.lock();
+    }
+  }
+
+  fn unlockApi() {
+    unsafe {
+      m := &*((*const RawMutex)&_apiLockState);
+      m.unlock();
+    }
+  }
+
+  fn loadApiState(ord: Ordering) -> u32 {
+    return unsafe {
+      a := &*((*const AtomicU32)&_apiStateRaw);
+      a.load(ord)
+    };
+  }
+
+  fn storeApiState(val: u32, ord: Ordering) {
+    unsafe {
+      a := &*((*const AtomicU32)&_apiStateRaw);
+      a.store(val, ord);
+    }
+  }
+
+  fn lockSelfExe() {
+    unsafe {
+      m := &*((*const RawMutex)&_selfExeLockState);
+      m.lock();
+    }
+  }
+
+  fn unlockSelfExe() {
+    unsafe {
+      m := &*((*const RawMutex)&_selfExeLockState);
+      m.unlock();
+    }
+  }
+
+  fn claimDaemonSpawnSlot() -> bool {
+    return unsafe {
+      a := &*((*const AtomicU32)&_daemonSpawnedRaw);
+      match a.compareExchange(0, 1, Ordering.AcqRel, Ordering.Relaxed) {
+        .Ok(_) => true,
+        .Err(_) => false,
+      }
+    };
+  }
+
+  fn envEqualsOne(cname: str) -> bool {
+    raw := unsafe { os_env.getenv(cname.ptr) };
+    if (raw == nullptr) {
+      return false;
+    }
+    b0 := unsafe { *raw };
+    if (b0 != '1') {
+      return false;
+    }
+    b1 := unsafe { *(raw + 1) };
+    return b1 == 0;
+  }
+
+  fn dlopenFlags() -> i32 {
+    return os_dl.RTLD_LAZY | os_dl.RTLD_LOCAL;
+  }
+
+  fn loadSym(handle: *void, cname: str) -> *void {
+    return unsafe { os_dl.dlsym(handle, cname.ptr) };
+  }
+
+  fn callOptionalBoolSetter(raw: *void, pbo: *void, val: i32) {
+    if (raw == nullptr) {
+      return;
+    }
+    fp := unsafe { (*fn(*void, i32)) raw };
+    unsafe {
+      fp(pbo, val);
+    }
+  }
+
+  fn callIfPresent(handle: *void, cname: str) {
+    raw := loadSym(handle, cname);
+    if (raw != nullptr) {
+      initFn := unsafe { (*fn()) raw };
+      unsafe {
+        initFn();
+      }
+    }
+  }
+
+  fn cstrPtr(s: str) -> *const u8 {
+    return s.ptr;
+  }
+
+  fn openLibLlvmHandle() -> *void {
+    flags := dlopenFlags();
+    envPath := unsafe { os_env.getenv(cstrPtr("VEL_LIBLLVM\0")) };
+    if (envPath != nullptr) {
+      first := unsafe { *envPath };
+      if (first != 0) {
+        h := unsafe { os_dl.dlopen(envPath, flags) };
+        if (h != nullptr) {
+          return h;
+        }
+      }
+    }
+    static if (Target.os == TargetOs.Darwin) {
+      candidates: [3]str = {
+        "/opt/homebrew/opt/llvm/lib/libLLVM.dylib\0",
+        "/usr/local/opt/llvm/lib/libLLVM.dylib\0",
+        "libLLVM.dylib\0",
+      };
+      i: usize = 0;
+      while (i < 3) {
+        h := unsafe { os_dl.dlopen(candidates[i].ptr, flags) };
+        if (h != nullptr) {
+          return h;
+        }
+        i = i + 1;
+      }
+    } else {
+      candidates: [11]str = {
+        "libLLVM-18.so\0",
+        "libLLVM.so.18.1\0",
+        "libLLVM-20.so\0",
+        "libLLVM.so.20.1\0",
+        "libLLVM-19.so\0",
+        "libLLVM.so.19.1\0",
+        "libLLVM-21.so\0",
+        "libLLVM.so.21.1\0",
+        "libLLVM-17.so\0",
+        "libLLVM.so.17\0",
+        "libLLVM.so\0",
+      };
+      i: usize = 0;
+      while (i < 11) {
+        h := unsafe { os_dl.dlopen(candidates[i].ptr, flags) };
+        if (h != nullptr) {
+          return h;
+        }
+        i = i + 1;
+      }
+    }
+    return nullptr;
+  }
+
+  fn initializeTargets(handle: *void) {
+    callIfPresent(handle, "LLVMInitializeX86TargetInfo\0");
+    callIfPresent(handle, "LLVMInitializeX86Target\0");
+    callIfPresent(handle, "LLVMInitializeX86TargetMC\0");
+    callIfPresent(handle, "LLVMInitializeX86AsmPrinter\0");
+    callIfPresent(handle, "LLVMInitializeX86AsmParser\0");
+    callIfPresent(handle, "LLVMInitializeAArch64TargetInfo\0");
+    callIfPresent(handle, "LLVMInitializeAArch64Target\0");
+    callIfPresent(handle, "LLVMInitializeAArch64TargetMC\0");
+    callIfPresent(handle, "LLVMInitializeAArch64AsmPrinter\0");
+    callIfPresent(handle, "LLVMInitializeAArch64AsmParser\0");
+    callIfPresent(handle, "LLVMInitializeWebAssemblyTargetInfo\0");
+    callIfPresent(handle, "LLVMInitializeWebAssemblyTarget\0");
+    callIfPresent(handle, "LLVMInitializeWebAssemblyTargetMC\0");
+    callIfPresent(handle, "LLVMInitializeWebAssemblyAsmPrinter\0");
+    callIfPresent(handle, "LLVMInitializeWebAssemblyAsmParser\0");
+  }
+
+  fn loadLlvmTableUnderLock() -> bool {
+    handle := openLibLlvmHandle();
+    if (handle == nullptr) {
+      return false;
+    }
+    pContextCreate := loadSym(handle, "LLVMContextCreate\0");
+    pContextDispose := loadSym(handle, "LLVMContextDispose\0");
+    pCreateMemBufRange := loadSym(handle, "LLVMCreateMemoryBufferWithMemoryRange\0");
+    pDisposeMemBuf := loadSym(handle, "LLVMDisposeMemoryBuffer\0");
+    pGetBufStart := loadSym(handle, "LLVMGetBufferStart\0");
+    pGetBufSize := loadSym(handle, "LLVMGetBufferSize\0");
+    pParseBitcode2 := loadSym(handle, "LLVMParseBitcodeInContext2\0");
+    pDisposeModule := loadSym(handle, "LLVMDisposeModule\0");
+    pSetTarget := loadSym(handle, "LLVMSetTarget\0");
+    pCreateTargetDataLayout := loadSym(handle, "LLVMCreateTargetDataLayout\0");
+    pSetModuleDataLayout := loadSym(handle, "LLVMSetModuleDataLayout\0");
+    pDisposeTargetData := loadSym(handle, "LLVMDisposeTargetData\0");
+    pGetTargetFromTriple := loadSym(handle, "LLVMGetTargetFromTriple\0");
+    pCreateTargetMachine := loadSym(handle, "LLVMCreateTargetMachine\0");
+    pDisposeTargetMachine := loadSym(handle, "LLVMDisposeTargetMachine\0");
+    pCreatePassBuilderOptions := loadSym(handle, "LLVMCreatePassBuilderOptions\0");
+    pDisposePassBuilderOptions := loadSym(handle, "LLVMDisposePassBuilderOptions\0");
+    pRunPasses := loadSym(handle, "LLVMRunPasses\0");
+    pEmitToMemBuf := loadSym(handle, "LLVMTargetMachineEmitToMemoryBuffer\0");
+    pDisposeMessage := loadSym(handle, "LLVMDisposeMessage\0");
+    pGetErrorMessage := loadSym(handle, "LLVMGetErrorMessage\0");
+    pDisposeErrorMessage := loadSym(handle, "LLVMDisposeErrorMessage\0");
+
+    if (
+      pContextCreate == nullptr
+      || pContextDispose == nullptr
+      || pCreateMemBufRange == nullptr
+      || pDisposeMemBuf == nullptr
+      || pGetBufStart == nullptr
+      || pGetBufSize == nullptr
+      || pParseBitcode2 == nullptr
+      || pDisposeModule == nullptr
+      || pSetTarget == nullptr
+      || pCreateTargetDataLayout == nullptr
+      || pSetModuleDataLayout == nullptr
+      || pDisposeTargetData == nullptr
+      || pGetTargetFromTriple == nullptr
+      || pCreateTargetMachine == nullptr
+      || pDisposeTargetMachine == nullptr
+      || pCreatePassBuilderOptions == nullptr
+      || pDisposePassBuilderOptions == nullptr
+      || pRunPasses == nullptr
+      || pEmitToMemBuf == nullptr
+      || pDisposeMessage == nullptr
+      || pGetErrorMessage == nullptr
+      || pDisposeErrorMessage == nullptr
+    ) {
+      return false;
+    }
+
+    setLoopVecRaw := loadSym(handle, "LLVMPassBuilderOptionsSetLoopVectorization\0");
+    setSlpVecRaw := loadSym(handle, "LLVMPassBuilderOptionsSetSLPVectorization\0");
+    setDiagnosticHandlerRaw := loadSym(handle, "LLVMContextSetDiagnosticHandler\0");
+    initializeTargets(handle);
+
+    table: LlvmApiTable = {
+      .contextCreate = unsafe { (*fn() -> *void) pContextCreate },
+      .contextDispose = unsafe { (*fn(*void)) pContextDispose },
+      .createMemBufRange = unsafe { (*fn(*const u8, usize, *const u8, i32) -> *void) pCreateMemBufRange },
+      .disposeMemBuf = unsafe { (*fn(*void)) pDisposeMemBuf },
+      .getBufStart = unsafe { (*fn(*void) -> *const u8) pGetBufStart },
+      .getBufSize = unsafe { (*fn(*void) -> usize) pGetBufSize },
+      .parseBitcode2 = unsafe { (*fn(*void, *void, **void) -> i32) pParseBitcode2 },
+      .disposeModule = unsafe { (*fn(*void)) pDisposeModule },
+      .setTarget = unsafe { (*fn(*void, *const u8)) pSetTarget },
+      .createTargetDataLayout = unsafe { (*fn(*void) -> *void) pCreateTargetDataLayout },
+      .setModuleDataLayout = unsafe { (*fn(*void, *void)) pSetModuleDataLayout },
+      .disposeTargetData = unsafe { (*fn(*void)) pDisposeTargetData },
+      .getTargetFromTriple = unsafe { (*fn(*const u8, **void, **void) -> i32) pGetTargetFromTriple },
+      .createTargetMachine = unsafe {
+        (*fn(*void, *const u8, *const u8, *const u8, i32, i32, i32) -> *void) pCreateTargetMachine
+      },
+      .disposeTargetMachine = unsafe { (*fn(*void)) pDisposeTargetMachine },
+      .createPassBuilderOptions = unsafe { (*fn() -> *void) pCreatePassBuilderOptions },
+      .disposePassBuilderOptions = unsafe { (*fn(*void)) pDisposePassBuilderOptions },
+      .runPasses = unsafe { (*fn(*void, *const u8, *void, *void) -> *void) pRunPasses },
+      .emitToMemBuf = unsafe { (*fn(*void, *void, i32, **void, **void) -> i32) pEmitToMemBuf },
+      .disposeMessage = unsafe { (*fn(*void)) pDisposeMessage },
+      .getErrorMessage = unsafe { (*fn(*void) -> *void) pGetErrorMessage },
+      .disposeErrorMessage = unsafe { (*fn(*void)) pDisposeErrorMessage },
+      .setLoopVecRaw = setLoopVecRaw,
+      .setSlpVecRaw = setSlpVecRaw,
+      .setDiagnosticHandlerRaw = setDiagnosticHandlerRaw,
+    };
+    unsafe {
+      slot := (*LlvmApiTable)&_apiTable;
+      *slot = table;
+    }
+    return true;
+  }
+
+  fn quietDiagnosticHandler(_diagInfo: *void, _diagCtx: *void) {}
+
+  fn installQuietDiagnosticHandler(raw: *void, ctx: *void) {
+    if (raw == nullptr) {
+      return;
+    }
+    fp := unsafe { (*fn(*void, *fn(*void, *void), *void)) raw };
+    unsafe {
+      fp(ctx, quietDiagnosticHandler, nullptr);
+    }
+  }
+
+  /// Loads `libLLVM` into the current process and initializes targets once (thread-safe).
+  pub fn ensureLoadedInProcess() -> bool {
+    if (envEqualsOne("VEL_NO_LIBLLVM\0")) {
+      return false;
+    }
+    fast := loadApiState(Ordering.Acquire);
+    if (fast == 2) {
+      return true;
+    }
+    if (fast == 3) {
+      return false;
+    }
+    lockApi();
+    again := loadApiState(Ordering.Acquire);
+    if (again == 2) {
+      unlockApi();
+      return true;
+    }
+    if (again == 3) {
+      unlockApi();
+      return false;
+    }
+    ok := loadLlvmTableUnderLock();
+    if (ok) {
+      storeApiState(2, Ordering.Release);
+    } else {
+      storeApiState(3, Ordering.Release);
+    }
+    unlockApi();
+    return ok;
+  }
+
+  fn copyCStringOrFallback(a: AllocRef, raw: *void, fallback: str) -> Result<ByteBuf, AllocError> {
+    if (raw == nullptr) {
+      return ByteBuf.fromStr(a, fallback);
+    }
+    cstr := (*const u8)raw;
+    n := unsafe { os_env.strlen(cstr) };
+    if (n == 0) {
+      return ByteBuf.fromStr(a, fallback);
+    }
+    view: &[u8] = { .ptr = cstr, .len = n };
+    return ByteBuf.fromSlice(a, view);
+  }
+
+  fn codegenOptLevel(optCode: u8) -> i32 {
+    if (optCode == 0) {
+      return 0;
+    }
+    if (optCode == 1 || optCode == 6) {
+      return 1;
+    }
+    if (optCode == 3) {
+      return 3;
+    }
+    if (optCode == 2 || optCode == 4 || optCode == 5) {
+      return 2;
+    }
+    return 0;
+  }
+
+  fn passPipelineFor(optCode: u8) -> str<'static> {
+    if (optCode == 1 || optCode == 6) {
+      return "default<O1>\0";
+    }
+    if (optCode == 2) {
+      return "default<O2>\0";
+    }
+    if (optCode == 3) {
+      return "default<O3>\0";
+    }
+    if (optCode == 4) {
+      return "default<Os>\0";
+    }
+    if (optCode == 5) {
+      return "default<Oz>\0";
+    }
+    return "\0";
+  }
+
+  fn compileBitcodeInProcess(
+    a: AllocRef,
+    bitcode: &[u8],
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<NativeCompileResult, AllocError> {
+    if (!ensureLoadedInProcess()) {
+      return .Ok(.Unavailable);
+    }
+    if (bitcode.len == 0) {
+      detail := try ByteBuf.fromStr(a, "empty LLVM bitcode input");
+      return .Ok(.Failed { .detail = detail });
+    }
+    api := unsafe { *((*const LlvmApiTable)&_apiTable) };
+    tripleBuf := try ByteBuf.fromSlice(a, triple);
+    triplePtr := try tripleBuf.asCStr();
+    cpuBuf := try ByteBuf.fromSlice(a, cpu);
+    cpuPtr := try cpuBuf.asCStr();
+
+    ctx := unsafe { api.contextCreate() };
+    if (ctx == nullptr) {
+      detail := try ByteBuf.fromStr(a, "LLVMContextCreate failed");
+      return .Ok(.Failed { .detail = detail });
+    }
+    installQuietDiagnosticHandler(api.setDiagnosticHandlerRaw, ctx);
+
+    inBuf := unsafe { api.createMemBufRange(bitcode.ptr, bitcode.len, cstrPtr("mod\0"), 0) };
+    if (inBuf == nullptr) {
+      unsafe { api.contextDispose(ctx); }
+      detail := try ByteBuf.fromStr(a, "LLVMCreateMemoryBufferWithMemoryRange failed");
+      return .Ok(.Failed { .detail = detail });
+    }
+
+    modPtr: *void = nullptr;
+    parseStatus := unsafe { api.parseBitcode2(ctx, inBuf, &mut modPtr) };
+    unsafe { api.disposeMemBuf(inBuf); }
+
+    if (parseStatus != 0) {
+      if (modPtr != nullptr) {
+        unsafe { api.disposeModule(modPtr); }
+      }
+      unsafe { api.contextDispose(ctx); }
+      detail := try ByteBuf.fromStr(a, "LLVMParseBitcodeInContext2 failed");
+      return .Ok(.Failed { .detail = detail });
+    }
+    if (modPtr == nullptr) {
+      unsafe { api.contextDispose(ctx); }
+      detail := try ByteBuf.fromStr(a, "LLVMParseBitcodeInContext2 returned null module");
+      return .Ok(.Failed { .detail = detail });
+    }
+
+    unsafe { api.setTarget(modPtr, triplePtr); }
+
+    targetPtr: *void = nullptr;
+    targetErr: *void = nullptr;
+    tgtStatus := unsafe { api.getTargetFromTriple(triplePtr, &mut targetPtr, &mut targetErr) };
+    if (tgtStatus != 0 || targetPtr == nullptr) {
+      errRes := copyCStringOrFallback(a, targetErr, "LLVMGetTargetFromTriple failed");
+      if (targetErr != nullptr) {
+        unsafe { api.disposeMessage(targetErr); }
+      }
+      unsafe {
+        api.disposeModule(modPtr);
+        api.contextDispose(ctx);
+      }
+      detail := try errRes;
+      return .Ok(.Failed { .detail = detail });
+    }
+    if (targetErr != nullptr) {
+      unsafe { api.disposeMessage(targetErr); }
+    }
+
+    cgOpt := codegenOptLevel(optCode);
+    tm := unsafe {
+      api.createTargetMachine(
+        targetPtr,
+        triplePtr,
+        cpuPtr,
+        cstrPtr("\0"),
+        cgOpt,
+        (i32)relocMode,
+        0
+      )
+    };
+    if (tm == nullptr) {
+      unsafe {
+        api.disposeModule(modPtr);
+        api.contextDispose(ctx);
+      }
+      detail := try ByteBuf.fromStr(a, "LLVMCreateTargetMachine failed");
+      return .Ok(.Failed { .detail = detail });
+    }
+
+    dl := unsafe { api.createTargetDataLayout(tm) };
+    if (dl != nullptr) {
+      unsafe {
+        api.setModuleDataLayout(modPtr, dl);
+        api.disposeTargetData(dl);
+      }
+    }
+
+    if (optCode >= 1 && optCode <= 6) {
+      pbo := unsafe { api.createPassBuilderOptions() };
+      if (pbo == nullptr) {
+        unsafe {
+          api.disposeTargetMachine(tm);
+          api.disposeModule(modPtr);
+          api.contextDispose(ctx);
+        }
+        detail := try ByteBuf.fromStr(a, "LLVMCreatePassBuilderOptions failed");
+        return .Ok(.Failed { .detail = detail });
+      }
+      if (optCode == 2 || optCode == 3) {
+        callOptionalBoolSetter(api.setLoopVecRaw, pbo, 1);
+        callOptionalBoolSetter(api.setSlpVecRaw, pbo, 1);
+      }
+      passErr := unsafe { api.runPasses(modPtr, passPipelineFor(optCode).ptr, tm, pbo) };
+      unsafe { api.disposePassBuilderOptions(pbo); }
+      if (passErr != nullptr) {
+        msgRaw := unsafe { api.getErrorMessage(passErr) };
+        errRes := copyCStringOrFallback(a, msgRaw, "LLVMRunPasses failed");
+        if (msgRaw != nullptr) {
+          unsafe { api.disposeErrorMessage(msgRaw); }
+        }
+        unsafe {
+          api.disposeTargetMachine(tm);
+          api.disposeModule(modPtr);
+          api.contextDispose(ctx);
+        }
+        detail := try errRes;
+        return .Ok(.Failed { .detail = detail });
+      }
+    }
+
+    emitErr: *void = nullptr;
+    outBuf: *void = nullptr;
+    emitStatus := unsafe { api.emitToMemBuf(tm, modPtr, 1, &mut emitErr, &mut outBuf) };
+    if (emitStatus != 0 || outBuf == nullptr) {
+      errRes := copyCStringOrFallback(a, emitErr, "LLVMTargetMachineEmitToMemoryBuffer failed");
+      if (emitErr != nullptr) {
+        unsafe { api.disposeMessage(emitErr); }
+      }
+      if (outBuf != nullptr) {
+        unsafe { api.disposeMemBuf(outBuf); }
+      }
+      unsafe {
+        api.disposeTargetMachine(tm);
+        api.disposeModule(modPtr);
+        api.contextDispose(ctx);
+      }
+      detail := try errRes;
+      return .Ok(.Failed { .detail = detail });
+    }
+    if (emitErr != nullptr) {
+      unsafe { api.disposeMessage(emitErr); }
+    }
+
+    outSz := unsafe { api.getBufSize(outBuf) };
+    outPtr := unsafe { api.getBufStart(outBuf) };
+    copyRes: Result<ByteBuf, AllocError> = .Ok(ByteBuf.new(a));
+    if (outSz > 0 && outPtr != nullptr) {
+      view: &[u8] = { .ptr = outPtr, .len = outSz };
+      copyRes = ByteBuf.fromSlice(a, view);
+    }
+    unsafe {
+      api.disposeMemBuf(outBuf);
+      api.disposeTargetMachine(tm);
+      api.disposeModule(modPtr);
+      api.contextDispose(ctx);
+    }
+    obj := try copyRes;
+    return .Ok(.Compiled { .object = obj });
+  }
+
+  fn encodePingFrame(out: &mut [u8]) {
+    writeU32Le(out, 0, MAGIC_PING);
+  }
+
+  fn encodeCompileHeader(
+    out: &mut [u8],
+    optCode: u8,
+    relocMode: u8,
+    tripleLen: usize,
+    cpuLen: usize,
+    bitcodeLen: usize,
+  ) {
+    writeU32Le(out, 0, MAGIC_COMPILE);
+    writeU32Le(out, 4, PROTOCOL_VERSION);
+    out[8] = optCode;
+    out[9] = relocMode;
+    writeU16Le(out, 10, (u16)tripleLen);
+    writeU16Le(out, 12, (u16)cpuLen);
+    writeU16Le(out, 14, (u16)0);
+    writeU32Le(out, 16, (u32)bitcodeLen);
+  }
+
+  fn decodeCompileRestHeader(restHdr: &[u8]) -> Option<CompileRequestHeader> {
+    if (restHdr.len < 16) {
+      return .None;
+    }
+    version := readU32Le(restHdr, 0);
+    optCode := restHdr[4];
+    relocMode := restHdr[5];
+    tripleLen := (usize)readU16Le(restHdr, 6);
+    cpuLen := (usize)readU16Le(restHdr, 8);
+    bcLen := (usize)readU32Le(restHdr, 12);
+    if (
+      version != PROTOCOL_VERSION
+      || tripleLen > MAX_META_LEN
+      || cpuLen > MAX_META_LEN
+      || bcLen > MAX_BITCODE_BYTES
+    ) {
+      return .None;
+    }
+    hdr: CompileRequestHeader = {
+      .version = version,
+      .optCode = optCode,
+      .relocMode = relocMode,
+      .tripleLen = tripleLen,
+      .cpuLen = cpuLen,
+      .bitcodeLen = bcLen,
+    };
+    return .Some(hdr);
+  }
+
+  fn encodeResponseHeader(out: &mut [u8], status: u8, payloadLen: usize) {
+    out[0] = status;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    writeU32Le(out, 4, (u32)payloadLen);
+  }
+
+  fn decodeResponseHeader(respHdr: &[u8]) -> Option<ResponseHeader> {
+    if (respHdr.len < 8) {
+      return .None;
+    }
+    status := respHdr[0];
+    payloadLen := (usize)readU32Le(respHdr, 4);
+    if (payloadLen > MAX_BITCODE_BYTES) {
+      return .None;
+    }
+    hdr: ResponseHeader = {
+      .status = status,
+      .payloadLen = payloadLen,
+    };
+    return .Some(hdr);
+  }
+
+  fn defaultSocketPath(a: AllocRef) -> Result<ByteBuf, AllocError> {
+    out := try ByteBuf.withCapacity(a, 64);
+    try out.pushStr("/tmp/vel-llvm-daemon-");
+    uid := unsafe { os_env.getuid() };
+    try out.pushU64((u64)uid);
+    try out.pushStr("-v1.sock");
+    return .Ok(out);
+  }
+
+  fn readSelfExecutable(a: AllocRef) -> Result<ByteBuf, AllocError> {
+    lockSelfExe();
+    snap := unsafe { *((*const SelfExeBuf)&_selfExeBuf) };
+    unlockSelfExe();
+    if (snap.len == 0 || snap.len > 512) {
+      return .Ok(ByteBuf.new(a));
+    }
+    view: &[u8] = { .ptr = (*const u8)&snap.bytes[0], .len = snap.len };
+    return ByteBuf.fromSlice(a, view);
+  }
+
+  fn deadlineAfterNs(deltaNs: u64) -> u64 {
+    now := Instant.now().ns;
+    maxU64: u64 = 0xFFFFFFFFFFFFFFFFULL;
+    if (deltaNs > maxU64 - now) {
+      return maxU64;
+    }
+    return now + deltaNs;
+  }
+
+  fn remainingTimeoutMs(deadlineNs: u64) -> i32 {
+    now := Instant.now().ns;
+    if (now >= deadlineNs) {
+      return 0;
+    }
+    remNs := deadlineNs - now;
+    remMs := (remNs + 999999ULL) / 1000000ULL;
+    if (remMs > 0x7FFFFFFFULL) {
+      return 0x7FFFFFFF;
+    }
+    return (i32)remMs;
+  }
+
+  fn readExact(stream: &mut UnixStream, buf: []u8, deadlineNs: u64) -> ReadExactStatus {
+    off: usize = 0;
+    while (off < buf.len) {
+      remMs := remainingTimeoutMs(deadlineNs);
+      if (remMs <= 0) {
+        return .Failed;
+      }
+      stream.setReadTimeoutMs(remMs);
+      match stream.read(buf[off..buf.len]) {
+        .Ok(n) => {
+          if (n == 0) {
+            if (off == 0) {
+              return .CleanEof;
+            }
+            return .Failed;
+          }
+          off = off + n;
+        },
+        .Err(_) => {
+          return .Failed;
+        },
+      };
+    }
+    return .Ok;
+  }
+
+  fn readExactIntoBuf(
+    stream: &mut UnixStream,
+    out: &mut ByteBuf,
+    exactLen: usize,
+    deadlineNs: u64,
+  ) -> Result<ReadExactStatus, AllocError> {
+    if (exactLen == 0) {
+      return .Ok(.Ok);
+    }
+    initCap := (exactLen < 65536) ? exactLen : (usize)65536;
+    try out.reserve(initCap);
+    tmp: [16384]u8 = {};
+    rem := exactLen;
+    totalRead: usize = 0;
+    while (rem > 0) {
+      remMs := remainingTimeoutMs(deadlineNs);
+      if (remMs <= 0) {
+        return .Ok(.Failed);
+      }
+      stream.setReadTimeoutMs(remMs);
+      want := (rem < 16384) ? rem : (usize)16384;
+      match stream.read(tmp[0..want]) {
+        .Ok(n) => {
+          if (n == 0) {
+            if (totalRead == 0) {
+              return .Ok(.CleanEof);
+            }
+            return .Ok(.Failed);
+          }
+          try out.pushBytes(tmp[0..n]);
+          totalRead = totalRead + n;
+          rem = rem - n;
+        },
+        .Err(_) => {
+          return .Ok(.Failed);
+        },
+      };
+    }
+    return .Ok(.Ok);
+  }
+
+  fn writeExact(stream: &mut UnixStream, data: &[u8], deadlineNs: u64) -> bool {
+    off: usize = 0;
+    while (off < data.len) {
+      remMs := remainingTimeoutMs(deadlineNs);
+      if (remMs <= 0) {
+        return false;
+      }
+      stream.setWriteTimeoutMs(remMs);
+      match stream.write(data[off..data.len]) {
+        .Ok(n) => {
+          if (n == 0) {
+            return false;
+          }
+          off = off + n;
+        },
+        .Err(_) => {
+          return false;
+        },
+      };
+    }
+    return true;
+  }
+
+  fn tryPingDaemonAt(a: AllocRef, sockPath: &[u8]) -> bool {
+    deadlineNs := deadlineAfterNs(PING_TIMEOUT_NS);
+    stream := match UnixStream.connectTimeoutMs(a, sockPath, PING_TIMEOUT_MS) {
+      .Ok(s) => s,
+      .Err(_) => { return false; },
+    };
+    pingBuf: [4]u8 = {};
+    encodePingFrame(pingBuf[0..4]);
+    if (!writeExact(&mut stream, pingBuf[0..4], deadlineNs)) {
+      stream.close();
+      return false;
+    }
+    pongBuf: [1]u8 = { 1 };
+    got := readExact(&mut stream, pongBuf[0..1], deadlineNs);
+    stream.close();
+    return got == ReadExactStatus.Ok && pongBuf[0] == 0;
+  }
+
+  fn tryCompileViaDaemon(
+    a: AllocRef,
+    sockPath: &[u8],
+    bitcode: &[u8],
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<DaemonAttempt, AllocError> {
+    if (triple.len > MAX_META_LEN || cpu.len > MAX_META_LEN || bitcode.len > MAX_BITCODE_BYTES) {
+      return .Ok(.Unavailable);
+    }
+    stream := match UnixStream.connectTimeoutMs(a, sockPath, CONNECT_TIMEOUT_MS) {
+      .Ok(s) => s,
+      .Err(_) => { return .Ok(.Unavailable); },
+    };
+
+    ioDeadlineNs := deadlineAfterNs(IO_TIMEOUT_NS);
+    headBuf := try ByteBuf.withCapacity(a, 20 + triple.len + cpu.len);
+    reqHdr: [20]u8 = {};
+    encodeCompileHeader(reqHdr[0..20], optCode, relocMode, triple.len, cpu.len, bitcode.len);
+    try headBuf.pushBytes(reqHdr[0..20]);
+    if (triple.len > 0) {
+      try headBuf.pushBytes(triple);
+    }
+    if (cpu.len > 0) {
+      try headBuf.pushBytes(cpu);
+    }
+
+    if (!writeExact(&mut stream, headBuf.asBytes(), ioDeadlineNs)) {
+      stream.close();
+      return .Ok(.Unavailable);
+    }
+    if (bitcode.len > 0) {
+      if (!writeExact(&mut stream, bitcode, ioDeadlineNs)) {
+        stream.close();
+        return .Ok(.Unavailable);
+      }
+    }
+
+    respHdrBuf: [8]u8 = {};
+    if (readExact(&mut stream, respHdrBuf[0..8], ioDeadlineNs) != ReadExactStatus.Ok) {
+      stream.close();
+      return .Ok(.Unavailable);
+    }
+    respHdr := match decodeResponseHeader(respHdrBuf[0..8]) {
+      .Some(h) => h,
+      .None => {
+        stream.close();
+        return .Ok(.Unavailable);
+      },
+    };
+
+    payload := ByteBuf.new(a);
+    if (respHdr.payloadLen > 0) {
+      gotBody := try readExactIntoBuf(&mut stream, &mut payload, respHdr.payloadLen, ioDeadlineNs);
+      if (gotBody != ReadExactStatus.Ok) {
+        stream.close();
+        return .Ok(.Unavailable);
+      }
+    }
+    stream.close();
+
+    if (respHdr.status == 0) {
+      return .Ok(.Compiled { .object = payload });
+    }
+    if (respHdr.status == 1) {
+      return .Ok(.Failed { .detail = payload });
+    }
+    return .Ok(.Unavailable);
+  }
+
+  fn maybeSpawnDaemon(a: AllocRef, sockPath: &[u8]) -> Result<bool, AllocError> {
+    if (envEqualsOne("VEL_NO_LLVM_DAEMON\0") || envEqualsOne("VEL_NO_LIBLLVM\0")) {
+      return .Ok(false);
+    }
+    selfExe := try readSelfExecutable(a);
+    if (selfExe.isEmpty()) {
+      return .Ok(false);
+    }
+    if (!claimDaemonSpawnSlot()) {
+      return .Ok(false);
+    }
+    cmd := Command.new(a, selfExe.asStr());
+    cmd.arg("--llvm-daemon");
+    cmd.arg(sockPath);
+    cmd.detached(true);
+    match cmd.spawn() {
+      .Ok(_child) => { return .Ok(true); },
+      .Err(err) => {
+        if (err == ProcError.AllocFailed) {
+          return .Err(AllocError.OutOfMemory);
+        }
+        return .Ok(false);
+      },
+    };
+  }
+
+  fn unlinkSocketPath(a: AllocRef, sockPath: &[u8]) -> Result<bool, AllocError> {
+    if (sockPath.len == 0 || sockPath[0] != '/') {
+      return .Ok(false);
+    }
+    match fs.removeFile(a, sockPath) {
+      .Ok(_) => { return .Ok(true); },
+      .Err(err) => {
+        if (err == fs.FsError.AllocFailed) {
+          return .Err(AllocError.OutOfMemory);
+        }
+        return .Ok(false);
+      },
+    };
+  }
+
+  fn handleDaemonConnection(a: AllocRef, stream: &mut UnixStream) -> Result<bool, AllocError> {
+    while (true) {
+      ioDeadlineNs := deadlineAfterNs(IO_TIMEOUT_NS);
+      magicBuf: [4]u8 = {};
+      match readExact(stream, magicBuf[0..4], ioDeadlineNs) {
+        .Ok => {},
+        .CleanEof => { return .Ok(true); },
+        .Failed => { return .Ok(false); },
+      };
+      magic := readU32Le(magicBuf[0..4], 0);
+      if (magic == MAGIC_PING) {
+        pong: [1]u8 = { 0 };
+        if (!writeExact(stream, pong[0..1], ioDeadlineNs)) {
+          return .Ok(false);
+        }
+        continue;
+      }
+      if (magic != MAGIC_COMPILE) {
+        return .Ok(false);
+      }
+
+      restHdrBuf: [16]u8 = {};
+      if (readExact(stream, restHdrBuf[0..16], ioDeadlineNs) != ReadExactStatus.Ok) {
+        return .Ok(false);
+      }
+      req := match decodeCompileRestHeader(restHdrBuf[0..16]) {
+        .Some(h) => h,
+        .None => { return .Ok(false); },
+      };
+
+      tripleBytes := ByteBuf.new(a);
+      if (req.tripleLen > 0) {
+        gotTriple := try readExactIntoBuf(stream, &mut tripleBytes, req.tripleLen, ioDeadlineNs);
+        if (gotTriple != ReadExactStatus.Ok) {
+          return .Ok(false);
+        }
+      }
+      cpuBytes := ByteBuf.new(a);
+      if (req.cpuLen > 0) {
+        gotCpu := try readExactIntoBuf(stream, &mut cpuBytes, req.cpuLen, ioDeadlineNs);
+        if (gotCpu != ReadExactStatus.Ok) {
+          return .Ok(false);
+        }
+      }
+      bcBytes := ByteBuf.new(a);
+      if (req.bitcodeLen > 0) {
+        gotBc := try readExactIntoBuf(stream, &mut bcBytes, req.bitcodeLen, ioDeadlineNs);
+        if (gotBc != ReadExactStatus.Ok) {
+          return .Ok(false);
+        }
+      }
+
+      compiled := try compileBitcodeInProcess(
+        a,
+        bcBytes.asBytes(),
+        tripleBytes.asBytes(),
+        cpuBytes.asBytes(),
+        req.optCode,
+        req.relocMode
+      );
+      writeDeadlineNs := deadlineAfterNs(IO_TIMEOUT_NS);
+      respHdr: [8]u8 = {};
+      match compiled {
+        .Compiled { object } => {
+          objSlice := object.asBytes();
+          if (objSlice.len > MAX_BITCODE_BYTES) {
+            errMsg: str = "compiled object exceeded daemon frame limit";
+            encodeResponseHeader(respHdr[0..8], 1, errMsg.len);
+            if (!writeExact(stream, respHdr[0..8], writeDeadlineNs)) {
+              return .Ok(false);
+            }
+            if (!writeExact(stream, errMsg, writeDeadlineNs)) {
+              return .Ok(false);
+            }
+          } else {
+            encodeResponseHeader(respHdr[0..8], 0, objSlice.len);
+            if (!writeExact(stream, respHdr[0..8], writeDeadlineNs)) {
+              return .Ok(false);
+            }
+            if (objSlice.len > 0) {
+              if (!writeExact(stream, objSlice, writeDeadlineNs)) {
+                return .Ok(false);
+              }
+            }
+          }
+        },
+        .Failed { detail } => {
+          detSlice := detail.asBytes();
+          cappedLen := (detSlice.len > MAX_ERR_BYTES) ? MAX_ERR_BYTES : detSlice.len;
+          encodeResponseHeader(respHdr[0..8], 1, cappedLen);
+          if (!writeExact(stream, respHdr[0..8], writeDeadlineNs)) {
+            return .Ok(false);
+          }
+          if (cappedLen > 0) {
+            if (!writeExact(stream, detSlice[0..cappedLen], writeDeadlineNs)) {
+              return .Ok(false);
+            }
+          }
+        },
+        .Unavailable => {
+          errMsg: str = "libLLVM unavailable in daemon";
+          encodeResponseHeader(respHdr[0..8], 1, errMsg.len);
+          if (!writeExact(stream, respHdr[0..8], writeDeadlineNs)) {
+            return .Ok(false);
+          }
+          if (!writeExact(stream, errMsg, writeDeadlineNs)) {
+            return .Ok(false);
+          }
+        },
+      };
+    }
+    return .Ok(true);
+  }
+
+  fn runDaemonWithIdleMs(
+    a: AllocRef,
+    sockPath: &[u8],
+    idleTimeoutMs: i32,
+  ) -> Result<i32, AllocError> {
+    if (sockPath.len == 0) {
+      return .Ok(1);
+    }
+    if (!ensureLoadedInProcess()) {
+      return .Ok(1);
+    }
+    // Avoid disrupting an already-live daemon if two CLI processes raced to spawn one.
+    if (tryPingDaemonAt(a, sockPath)) {
+      return .Ok(0);
+    }
+    _ := try unlinkSocketPath(a, sockPath);
+    listener := match UnixListener.bind(a, sockPath, 128) {
+      .Ok(l) => l,
+      .Err(err) => {
+        if (err == UnixError.AllocFailed) {
+          return .Err(AllocError.OutOfMemory);
+        }
+        if (err == UnixError.BindFailed) {
+          bindErrno := unsafe { os_fs.errno() };
+          if (bindErrno == EADDRINUSE || tryPingDaemonAt(a, sockPath)) {
+            return .Ok(0);
+          }
+        }
+        return .Ok(1);
+      },
+    };
+
+    exitCode: i32 = 0;
+    while (true) {
+      match listener.acceptTimeoutMs(idleTimeoutMs) {
+        .Ok(optStream) => {
+          match optStream {
+            .Some(stream) => {
+              _ := try handleDaemonConnection(a, &mut stream);
+              stream.close();
+            },
+            .None => {
+              exitCode = 0;
+              break;
+            },
+          };
+        },
+        .Err(err) => {
+          if (err == UnixError.Timeout) {
+            exitCode = 0;
+          } else {
+            exitCode = 1;
+          }
+          break;
+        },
+      };
+    }
+    listener.close();
+    return .Ok(exitCode);
+  }
+
+  /// Records the current `vel` executable path so CLI invocations may auto-spawn a detached
+  /// `vel --llvm-daemon` helper process.
+  pub fn setSelfExecutable(path: &[u8]) {
+    if (path.len == 0 || path.len > 512) {
+      return;
+    }
+    lockSelfExe();
+    unsafe {
+      slot := (*SelfExeBuf)&_selfExeBuf;
+      i: usize = 0;
+      while (i < path.len) {
+        slot->bytes[i] = path[i];
+        i = i + 1;
+      }
+      slot->len = path.len;
+    }
+    unlockSelfExe();
+  }
+
+  /// Reports whether native `libLLVM` compilation is available (either via a warm daemon ping
+  /// without paying `dlopen` latency, or by loading `libLLVM` in-process).
+  pub fn isAvailable(a: AllocRef) -> Result<bool, AllocError> {
+    if (envEqualsOne("VEL_NO_LIBLLVM\0")) {
+      return .Ok(false);
+    }
+    state := loadApiState(Ordering.Acquire);
+    if (state == 2) {
+      return .Ok(true);
+    }
+    if (state == 3) {
+      return .Ok(false);
+    }
+    if (!envEqualsOne("VEL_NO_LLVM_DAEMON\0")) {
+      sockPath := try defaultSocketPath(a);
+      if (tryPingDaemonAt(a, sockPath.asBytes())) {
+        return .Ok(true);
+      }
+      if (ensureLoadedInProcess()) {
+        _ := try maybeSpawnDaemon(a, sockPath.asBytes());
+        return .Ok(true);
+      }
+      return .Ok(false);
+    }
+    return .Ok(ensureLoadedInProcess());
+  }
+
+  /// Compiles LLVM bitcode `bitcode` for `(triple, cpu, optCode, relocMode)` to an object file.
+  pub fn compileBitcode(
+    a: AllocRef,
+    bitcode: &[u8],
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<NativeCompileResult, AllocError> {
+    if (envEqualsOne("VEL_NO_LIBLLVM\0")) {
+      return .Ok(.Unavailable);
+    }
+    state := loadApiState(Ordering.Acquire);
+    if (state == 2) {
+      return compileBitcodeInProcess(a, bitcode, triple, cpu, optCode, relocMode);
+    }
+    if (state == 3) {
+      return .Ok(.Unavailable);
+    }
+    if (!envEqualsOne("VEL_NO_LLVM_DAEMON\0")) {
+      sockPath := try defaultSocketPath(a);
+      attempt := try tryCompileViaDaemon(
+        a,
+        sockPath.asBytes(),
+        bitcode,
+        triple,
+        cpu,
+        optCode,
+        relocMode
+      );
+      return match attempt {
+        .Compiled { object } => .Ok(.Compiled { .object = object }),
+        .Failed { detail } => .Ok(.Failed { .detail = detail }),
+        .Unavailable => {
+          if (!ensureLoadedInProcess()) {
+            return .Ok(.Unavailable);
+          }
+          _ := try maybeSpawnDaemon(a, sockPath.asBytes());
+          return compileBitcodeInProcess(a, bitcode, triple, cpu, optCode, relocMode);
+        },
+      };
+    }
+    return compileBitcodeInProcess(a, bitcode, triple, cpu, optCode, relocMode);
+  }
+
+  /// Runs the resident Unix-socket `libLLVM` compilation daemon bound to `sockPath`.
+  pub fn runDaemon(a: AllocRef, sockPath: &[u8]) -> Result<i32, AllocError> {
+    return runDaemonWithIdleMs(a, sockPath, DAEMON_IDLE_TIMEOUT_MS);
+  }
+} else {
+  pub fn setSelfExecutable(_path: &[u8]) {}
+
+  pub fn ensureLoadedInProcess() -> bool {
+    return false;
+  }
+
+  pub fn isAvailable(_a: AllocRef) -> Result<bool, AllocError> {
+    return .Ok(false);
+  }
+
+  pub fn compileBitcode(
+    _a: AllocRef,
+    _bitcode: &[u8],
+    _triple: &[u8],
+    _cpu: &[u8],
+    _optCode: u8,
+    _relocMode: u8,
+  ) -> Result<NativeCompileResult, AllocError> {
+    return .Ok(.Unavailable);
+  }
+
+  pub fn runDaemon(_a: AllocRef, _sockPath: &[u8]) -> Result<i32, AllocError> {
+    return .Ok(1);
+  }
+}
+
+static if (Build.isTest && (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin)) {
+  // Minimal valid LLVM bitcode module: `define i32 @answer() { ret i32 42 }` (112 bytes).
+  const MINIMAL_BITCODE: [112]u8 = {
+    0x42, 0x43, 0xC0, 0xDE, 0x21, 0x0C, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x0B, 0x02, 0x21, 0x11,
+    0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0B, 0x02, 0x61, 0x47, 0x00, 0x06, 0xAB, 0x04,
+    0x00, 0x00, 0x00, 0x00, 0x43, 0x26, 0xC0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xC2, 0x30, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0B, 0x82, 0x20, 0x0B,
+    0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0B, 0x02, 0x60, 0x44, 0x40, 0x0B, 0x00, 0x00,
+    0x53, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5D, 0x0C, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+    0x12, 0x03, 0x94, 0x06, 0x61, 0x6E, 0x73, 0x77, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+
+  struct DaemonWorkerArg {
+    pathPtr: *const u8,
+    pathLen: usize,
+    idleMs: i32,
+  };
+
+  unsafe impl Send for DaemonWorkerArg {}
+
+  fn daemonTestWorker(arg: DaemonWorkerArg) -> i32 {
+    ga := makeGeneralAllocator();
+    rc: i32 = 0;
+    {
+      a := AllocRef.from(&mut ga);
+      sockPath: &[u8] = { .ptr = arg.pathPtr, .len = arg.pathLen };
+      rc = match runDaemonWithIdleMs(a, sockPath, arg.idleMs) {
+        .Ok(code) => code,
+        .Err(_) => 91,
+      };
+    }
+    leaks: usize = 0;
+    static if (Build.cfg("allocChecks")) {
+      leaks = ga.liveAllocCount;
+    }
+    deinitGeneralAllocator(&mut ga);
+    if (leaks != 0) {
+      return 99;
+    }
+    return rc;
+  }
+
+  test "llvm_native protocol framing wire encoding and validation" {
+    ping: [4]u8 = {};
+    encodePingFrame(ping[0..4]);
+    expectEqual(readU32Le(ping[0..4], 0), MAGIC_PING);
+    expectEqual(ping[0], (u8)0x50);
+    expectEqual(ping[1], (u8)0x4C);
+    expectEqual(ping[2], (u8)0x4C);
+    expectEqual(ping[3], (u8)0x56);
+
+    reqHdr: [20]u8 = {};
+    encodeCompileHeader(reqHdr[0..20], 2, 2, 24, 7, 112);
+    expectEqual(readU32Le(reqHdr[0..20], 0), MAGIC_COMPILE);
+    parsed := expectSome(decodeCompileRestHeader(reqHdr[4..20]));
+    expectEqual(parsed.version, PROTOCOL_VERSION);
+    expectEqual(parsed.optCode, (u8)2);
+    expectEqual(parsed.relocMode, (u8)2);
+    expectEqual(parsed.tripleLen, (usize)24);
+    expectEqual(parsed.cpuLen, (usize)7);
+    expectEqual(parsed.bitcodeLen, (usize)112);
+
+    // Reject bad protocol version, oversized metadata, oversized bitcode, or short frame.
+    badVer: [20]u8 = {};
+    encodeCompileHeader(badVer[0..20], 2, 2, 24, 7, 112);
+    writeU32Le(badVer[0..20], 4, (u32)99);
+    expectNone(decodeCompileRestHeader(badVer[4..20]));
+
+    badMeta: [20]u8 = {};
+    encodeCompileHeader(badMeta[0..20], 2, 2, 24, 7, 112);
+    writeU16Le(badMeta[0..20], 10, (u16)(MAX_META_LEN + 1));
+    expectNone(decodeCompileRestHeader(badMeta[4..20]));
+
+    badBc: [20]u8 = {};
+    encodeCompileHeader(badBc[0..20], 2, 2, 24, 7, 112);
+    writeU32Le(badBc[0..20], 16, (u32)(MAX_BITCODE_BYTES + 1));
+    expectNone(decodeCompileRestHeader(badBc[4..20]));
+
+    expectNone(decodeCompileRestHeader(reqHdr[4..12]));
+
+    // Response header round-trip and bounds validation.
+    respOk: [8]u8 = {};
+    encodeResponseHeader(respOk[0..8], 0, 4096);
+    decOk := expectSome(decodeResponseHeader(respOk[0..8]));
+    expectEqual(decOk.status, (u8)0);
+    expectEqual(decOk.payloadLen, (usize)4096);
+
+    respBad: [8]u8 = {};
+    encodeResponseHeader(respBad[0..8], 1, MAX_BITCODE_BYTES + 1);
+    expectNone(decodeResponseHeader(respBad[0..8]));
+    expectNone(decodeResponseHeader(respOk[0..4]));
+
+    // Opt-level and pipeline mapping parity.
+    expectEqual(codegenOptLevel(0), 0);
+    expectEqual(codegenOptLevel(1), 1);
+    expectEqual(codegenOptLevel(2), 2);
+    expectEqual(codegenOptLevel(3), 3);
+    expectEqual(codegenOptLevel(4), 2);
+    expectEqual(codegenOptLevel(5), 2);
+    expectEqual(codegenOptLevel(6), 1);
+
+    // Self-executable path storage and default socket path formatting.
+    a := testAlloc();
+    sock := expectOk(defaultSocketPath(a));
+    expectTrue(sock.len() > 28);
+    expectEqual(sock.asBytes()[0], (u8)'/');
+
+    setSelfExecutable("/usr/local/bin/vel");
+    stored := expectOk(readSelfExecutable(a));
+    expectStrEq(stored.asStr(), "/usr/local/bin/vel", "setSelfExecutable should record path");
+    // Empty or oversized paths must not overwrite stored path.
+    setSelfExecutable("");
+    stored2 := expectOk(readSelfExecutable(a));
+    expectStrEq(stored2.asStr(), "/usr/local/bin/vel", "empty path must be ignored");
+    // Reset slot so later tests do not attempt to spawn `/usr/local/bin/vel`.
+    lockSelfExe();
+    unsafe {
+      slot := (*SelfExeBuf)&_selfExeBuf;
+      slot->len = 0;
+    }
+    unlockSelfExe();
+  }
+
+  test "llvm_native libLLVM discovery and in-process bitcode compilation" {
+    a := testAlloc();
+    expectTrue(ensureLoadedInProcess());
+    expectTrue(expectOk(isAvailable(a)));
+
+    // Compile minimal valid LLVM bitcode to x86_64 ELF object at -O0 and -O2.
+    resO0 := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "x86_64-unknown-linux-gnu", "x86-64", 0, 2)
+    );
+    match resO0 {
+      .Compiled { object } => {
+        bytes := object.asBytes();
+        expectTrue(bytes.len >= 64);
+        expectEqual(bytes[0], (u8)0x7F);
+        expectEqual(bytes[1], (u8)'E');
+        expectEqual(bytes[2], (u8)'L');
+        expectEqual(bytes[3], (u8)'F');
+      },
+      .Failed { detail } => {
+        _ := detail;
+        expectTrue(false);
+      },
+      .Unavailable => {
+        expectTrue(false);
+      },
+    };
+
+    resO2 := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "x86_64-unknown-linux-gnu", "x86-64", 2, 2)
+    );
+    match resO2 {
+      .Compiled { object } => {
+        bytes := object.asBytes();
+        expectTrue(bytes.len >= 64);
+        expectEqual(bytes[0], (u8)0x7F);
+        expectEqual(bytes[1], (u8)'E');
+        expectEqual(bytes[2], (u8)'L');
+        expectEqual(bytes[3], (u8)'F');
+      },
+      .Failed { detail } => {
+        _ := detail;
+        expectTrue(false);
+      },
+      .Unavailable => {
+        expectTrue(false);
+      },
+    };
+
+    // Verify AArch64 (ELF e_machine=183) and WebAssembly (\0asm) target initialization too.
+    resA64 := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "aarch64-unknown-linux-gnu", "generic", 1, 2)
+    );
+    match resA64 {
+      .Compiled { object } => {
+        bytes := object.asBytes();
+        expectTrue(bytes.len >= 64);
+        expectEqual(bytes[0], (u8)0x7F);
+        expectEqual(bytes[1], (u8)'E');
+        expectEqual(bytes[2], (u8)'L');
+        expectEqual(bytes[3], (u8)'F');
+        expectEqual(readU16Le(bytes, 18), (u16)183);
+      },
+      _ => { expectTrue(false); },
+    };
+
+    resWasm := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "wasm32-unknown-unknown", "generic", 1, 0)
+    );
+    match resWasm {
+      .Compiled { object } => {
+        bytes := object.asBytes();
+        expectTrue(bytes.len >= 8);
+        expectEqual(bytes[0], (u8)0x00);
+        expectEqual(bytes[1], (u8)'a');
+        expectEqual(bytes[2], (u8)'s');
+        expectEqual(bytes[3], (u8)'m');
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Empty bitcode returns Failed.
+    resEmpty := expectOk(compileBitcode(a, "", "x86_64-unknown-linux-gnu", "x86-64", 0, 2));
+    match resEmpty {
+      .Failed { detail } => {
+        expectTrue(detail.len() > 0);
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Corrupt bitcode returns Failed.
+    badBc: str = "not-valid-llvm-bitcode-bytes";
+    resBad := expectOk(compileBitcode(a, badBc, "x86_64-unknown-linux-gnu", "x86-64", 0, 2));
+    match resBad {
+      .Failed { detail } => {
+        expectTrue(detail.len() > 0);
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Unknown target triple returns Failed cleanly without leaking LLVM error message.
+    resBadTriple := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "nonexistent-arch-unknown-none", "", 0, 0)
+    );
+    match resBadTriple {
+      .Failed { detail } => {
+        expectTrue(detail.len() > 0);
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Graceful fallback when VEL_NO_LIBLLVM=1 is set.
+    prevNoLlvm := expectOk(env.get(a, "VEL_NO_LIBLLVM"));
+    _ := expectOk(env.setVar(a, "VEL_NO_LIBLLVM", "1"));
+    expectFalse(ensureLoadedInProcess());
+    expectFalse(expectOk(isAvailable(a)));
+    resDisabled := expectOk(
+      compileBitcode(a, MINIMAL_BITCODE[0..112], "x86_64-unknown-linux-gnu", "x86-64", 0, 2)
+    );
+    match resDisabled {
+      .Unavailable => {},
+      _ => { expectTrue(false); },
+    };
+    match prevNoLlvm {
+      .Some(oldVal) => { _ := expectOk(env.setVar(a, "VEL_NO_LIBLLVM", oldVal.asStr())); },
+      .None => { _ := expectOk(env.unsetVar(a, "VEL_NO_LIBLLVM")); },
+    };
+    expectTrue(ensureLoadedInProcess());
+  }
+
+  test "llvm_native Unix socket daemon round-trip and idle shutdown" {
+    a := testAlloc();
+    expectTrue(ensureLoadedInProcess());
+    expectEqual(expectOk(runDaemon(a, "")), 1);
+
+    td := expectOk(tempDir());
+    sockPath := expectOk(td.join("llvm-daemon-test.sock"));
+
+    sys := SystemAllocator.new();
+    arg: DaemonWorkerArg = {
+      .pathPtr = sockPath.asStr().ptr,
+      .pathLen = sockPath.len(),
+      .idleMs = 250,
+    };
+    handle := expectOk(
+      thread.spawnWith<DaemonWorkerArg, i32>(sys.syncAllocRef(), arg, daemonTestWorker)
+    );
+
+    // Wait for daemon listener to accept pings.
+    ready := false;
+    tries: u32 = 0;
+    while (tries < 200) {
+      if (tryPingDaemonAt(a, sockPath.asBytes())) {
+        ready = true;
+        break;
+      }
+      os_thread.sleepMs(5);
+      tries = tries + 1;
+    }
+    expectTrue(ready);
+
+    // A second daemon launched on the same live socket exits 0 without disrupting the first.
+    expectEqual(expectOk(runDaemonWithIdleMs(a, sockPath.asBytes(), 50)), 0);
+    expectTrue(tryPingDaemonAt(a, sockPath.asBytes()));
+
+    // Compile valid bitcode over Unix socket daemon.
+    dOk := expectOk(
+      tryCompileViaDaemon(
+      a,
+      sockPath.asBytes(),
+      MINIMAL_BITCODE[0..112],
+      "x86_64-unknown-linux-gnu",
+      "x86-64",
+      2,
+      2
+      )
+    );
+    match dOk {
+      .Compiled { object } => {
+        bytes := object.asBytes();
+        expectTrue(bytes.len >= 64);
+        expectEqual(bytes[0], (u8)0x7F);
+        expectEqual(bytes[1], (u8)'E');
+        expectEqual(bytes[2], (u8)'L');
+        expectEqual(bytes[3], (u8)'F');
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Compile invalid bitcode over Unix socket daemon -> Failed with detail.
+    badBc: str = "corrupt-bitcode-over-socket";
+    dFail := expectOk(
+      tryCompileViaDaemon(
+      a,
+      sockPath.asBytes(),
+      badBc,
+      "x86_64-unknown-linux-gnu",
+      "x86-64",
+      0,
+      2
+      )
+    );
+    match dFail {
+      .Failed { detail } => {
+        expectTrue(detail.len() > 0);
+      },
+      _ => { expectTrue(false); },
+    };
+
+    // Verify keep-alive: ping followed by compile on the same UnixStream connection.
+    kaStream := expectOk(UnixStream.connectTimeoutMs(a, sockPath.asStr(), 1000));
+    kaDeadline := deadlineAfterNs(IO_TIMEOUT_NS);
+    pingFrame: [4]u8 = {};
+    encodePingFrame(pingFrame[0..4]);
+    expectTrue(writeExact(&mut kaStream, pingFrame[0..4], kaDeadline));
+    pongByte: [1]u8 = { 9 };
+    expectEqual(readExact(&mut kaStream, pongByte[0..1], kaDeadline), ReadExactStatus.Ok);
+    expectEqual(pongByte[0], (u8)0);
+    kaReq: [20]u8 = {};
+    kaTriple: str = "x86_64-unknown-linux-gnu";
+    kaCpu: str = "x86-64";
+    encodeCompileHeader(kaReq[0..20], 0, 2, kaTriple.len, kaCpu.len, 112);
+    expectTrue(writeExact(&mut kaStream, kaReq[0..20], kaDeadline));
+    expectTrue(writeExact(&mut kaStream, kaTriple, kaDeadline));
+    expectTrue(writeExact(&mut kaStream, kaCpu, kaDeadline));
+    expectTrue(writeExact(&mut kaStream, MINIMAL_BITCODE[0..112], kaDeadline));
+    kaRespHdr: [8]u8 = {};
+    expectEqual(readExact(&mut kaStream, kaRespHdr[0..8], kaDeadline), ReadExactStatus.Ok);
+    kaDec := expectSome(decodeResponseHeader(kaRespHdr[0..8]));
+    expectEqual(kaDec.status, (u8)0);
+    expectTrue(kaDec.payloadLen >= 64);
+    kaObj := ByteBuf.new(a);
+    expectEqual(
+      expectOk(readExactIntoBuf(&mut kaStream, &mut kaObj, kaDec.payloadLen, kaDeadline)),
+      ReadExactStatus.Ok
+    );
+    expectEqual(kaObj.asBytes()[0], (u8)0x7F);
+    expectEqual(kaObj.asBytes()[1], (u8)'E');
+    kaStream.close();
+
+    // Daemon exits cleanly with code 0 (and 0 internal leaks) after idle timeout.
+    daemonRc := expectOk(handle.join());
+    expectEqual(daemonRc, 0);
+    expectFalse(tryPingDaemonAt(a, sockPath.asBytes()));
+  }
+}

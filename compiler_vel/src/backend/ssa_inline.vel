@@ -1,0 +1,4841 @@
+//! General SSA-to-SSA function inliner with cost model, cold-block awareness, Tarjan SCC
+//! bottom-up scheduling (`§4.4`), and trap-origin side-table remapping (`§6.2` item 10, `§6.4`).
+//!
+//! # When to use
+//! Call [`inlineModule`] on a batch of finished [`SsaFunction`] candidates (from the C front end
+//! or Silk's direct backend per `§6.4`) before running `SsaPipeline.prepare` on each function, or
+//! call [`inlineSingleCall`] to splice one verified call site directly.
+//!
+//! # Details
+//! - Pure SSA-to-SSA: imports only `backend.ssa_data`, `backend.ssa_function`, `backend.ssa_graph`,
+//!   and the standard library (zero MIR/HIR/semantic dependencies).
+//! - Tarjan SCC order: acyclic callees are inlined before callers so callers see each callee's
+//!   post-inlining SSA and digest; mutually recursive cycles are processed as one SCC where
+//!   intra-SCC decisions read pre-inlining snapshots and pre-inlining digests (`§4.4`).
+//! - Safety guards: refuses variadic calls/callees, `returns_twice` callers or callees,
+//!   `strictFloat` mismatches, incompatible `@features(...)`, `FrameAddress`, `byval` parameter
+//!   aliasing, and signature mismatches. Preserves `volatile` memory flags and brackets inlined
+//!   `DynamicSlot` callees with `StackSave` / `StackRestore`.
+//! - Trap-origin side tables (`§6.4`): remaps callee [`TrapOriginTable`] entries and synthesized
+//!   `BlockExit.Trap` sites into the caller's table so traps in inlined bodies preserve callee
+//!   origin.
+import backend.ssa_data { DataObject, DataPointer }
+import backend.ssa_function {
+  AbiValueClass,
+  Binary,
+  Block,
+  BlockExit,
+  CallingConvention,
+  Cast,
+  ConstantForm,
+  Count,
+  Definition,
+  Edge,
+  Extreme,
+  Form,
+  Instruction,
+  Kind,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as ssa_verification
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing as testing
+
+const NO_INDEX: usize = ~(usize)0;
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emptyUsize() -> &'static [usize] {
+  empty: &'static [usize] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  out := try Vec<T>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn vecAppendSlice<T>(dst: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
+  if (src.len == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(src.len);
+  i: usize = 0;
+  while (i < src.len) {
+    try dst.push(src[i]);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+// Exact Stage 0 `silk.collections.hash.Hash.combine` fold for bit-identical SSA digests.
+fn combineHash(hashed: u64, value: u64) -> u64 {
+  const mingled := hashed ^ (value + 11400714819323198485ULL);
+  const spread := mingled * 13787848793156543929ULL;
+  return spread ^ (spread >> 27);
+}
+
+/// Per-function inlining hint supplied by the front end (`inline`, `@inlineAlways`, `@inlineNever`).
+pub enum InlineHint {
+  /// Heuristic inlining governed by [`InlineBudget`].
+  Default,
+  /// Explicit `@inline` hint: boosted heuristic threshold.
+  Hint,
+  /// Strong preference to inline (still honors safety guards and recursion/size caps).
+  Always,
+  /// Never inline this function into any caller.
+  Never,
+};
+
+/// Tuning parameters and hard caps for the SSA inliner cost model.
+pub struct InlineBudget {
+  /// Base cost threshold for normal call sites (`Default` hint).
+  pub threshold: i64,
+  /// Additional threshold bonus when the call lies inside a loop (can reach a back edge).
+  pub loopBonus: i64,
+  /// Threshold bonus per constant argument passed at the call site.
+  pub constantArgBonus: i64,
+  /// Threshold bonus when the callee is a single straight-line basic block.
+  pub singleBlockBonus: i64,
+  /// Elevated cost threshold for `InlineHint.Always` callees.
+  pub alwaysThreshold: i64,
+  /// Hard ceiling on total caller instruction count after inlining.
+  pub maxCallerInstructions: usize,
+  /// Callees with at most this many instructions are inlined even into a caller past
+  /// `maxCallerInstructions` (whole-unit inlining only): they replace a call with about as much
+  /// code as the call itself, and a large interpreter loop is where they run most.
+  pub smallCalleeInstructions: usize,
+  /// Hard ceiling on total stack-slot bytes added to a caller by inlined callee slots.
+  pub maxStackGrowthBytes: u64,
+  /// Maximum inlining expansion depth per caller (prevents unbounded recursive unrolling).
+  pub maxDepth: usize,
+  /// When true, skip heuristic inlining inside cold blocks (blocks that can only reach
+  /// `BlockExit.Trap` or `BlockExit.Unreachable`).
+  pub skipColdBlocks: bool,
+  /// When true, automatically synthesize [`TrapOrigin`] records for any `BlockExit.Trap` blocks
+  /// spliced from a callee even if its input [`TrapOriginTable`] was empty.
+  pub recordTrapOrigins: bool,
+};
+
+impl InlineBudget {
+  /// Speed-oriented optimization budget (`-O2` / `Level.Speed`).
+  pub fn speed() -> InlineBudget {
+    return (InlineBudget){
+      .threshold = 80,
+      .loopBonus = 60,
+      .constantArgBonus = 12,
+      .singleBlockBonus = 16,
+      .alwaysThreshold = 1200,
+      .maxCallerInstructions = 2048,
+      .smallCalleeInstructions = 0,
+      .maxStackGrowthBytes = 4096,
+      .maxDepth = 6,
+      .skipColdBlocks = true,
+      .recordTrapOrigins = true,
+    };
+  }
+
+  /// The speed budget for the direct C backend, where nothing inlines after this pass: small
+  /// callees also go into callers past the size cap.
+  pub fn directSpeed() -> InlineBudget {
+    budget := InlineBudget.speed();
+    budget.smallCalleeInstructions = 96;
+    return budget;
+  }
+
+  /// Size-oriented optimization budget (`-Os` / `Level.Size`).
+  pub fn size() -> InlineBudget {
+    return (InlineBudget){
+      .threshold = 28,
+      .loopBonus = 12,
+      .constantArgBonus = 8,
+      .singleBlockBonus = 10,
+      .alwaysThreshold = 400,
+      .maxCallerInstructions = 1024,
+      .smallCalleeInstructions = 0,
+      .maxStackGrowthBytes = 1024,
+      .maxDepth = 3,
+      .skipColdBlocks = true,
+      .recordTrapOrigins = true,
+    };
+  }
+
+  /// Dev / unoptimized budget: only honors `InlineHint.Always` (`§4.4`).
+  pub fn alwaysOnly() -> InlineBudget {
+    return (InlineBudget){
+      .threshold = -1,
+      .loopBonus = 0,
+      .constantArgBonus = 0,
+      .singleBlockBonus = 0,
+      .alwaysThreshold = 1200,
+      .maxCallerInstructions = 2048,
+      .smallCalleeInstructions = 0,
+      .maxStackGrowthBytes = 4096,
+      .maxDepth = 4,
+      .skipColdBlocks = false,
+      .recordTrapOrigins = true,
+    };
+  }
+
+  /// Speed-oriented optimization budget for Silk direct backend two-stage SSA inlining (`§6.4`),
+  /// calibrated for pre-promoted SSA (where each SSA instruction costs 4 abstract units).
+  pub fn silkSpeed() -> InlineBudget {
+    return (InlineBudget){
+      .threshold = 176,
+      .loopBonus = 300,
+      .constantArgBonus = 28,
+      .singleBlockBonus = 48,
+      .alwaysThreshold = 16000,
+      .maxCallerInstructions = 6000,
+      .smallCalleeInstructions = 0,
+      .maxStackGrowthBytes = 16384,
+      .maxDepth = 8,
+      .skipColdBlocks = true,
+      .recordTrapOrigins = true,
+    };
+  }
+
+  /// Size-oriented optimization budget for Silk direct backend two-stage SSA inlining (`§6.4`),
+  /// calibrated for pre-promoted SSA.
+  pub fn silkSize() -> InlineBudget {
+    return (InlineBudget){
+      .threshold = 112,
+      .loopBonus = 72,
+      .constantArgBonus = 20,
+      .singleBlockBonus = 32,
+      .alwaysThreshold = 4000,
+      .maxCallerInstructions = 3200,
+      .smallCalleeInstructions = 0,
+      .maxStackGrowthBytes = 4096,
+      .maxDepth = 6,
+      .skipColdBlocks = true,
+      .recordTrapOrigins = true,
+    };
+  }
+}
+
+/// One trap-origin record attached to a block exit or trapping instruction (`§6.4`).
+pub owned struct TrapOrigin {
+  /// Block index in the owning `SsaFunction`, or `~(usize)0` when keyed solely by `instruction`.
+  pub block: usize,
+  /// Instruction index in the owning `SsaFunction`, or `~(usize)0` for a block-exit `BlockExit.Trap`.
+  pub instruction: usize,
+  /// Source place (`line << 24 | column`) where the trap originated.
+  pub originPlace: u64,
+  /// Symbol name of the function where the trap originated.
+  pub originSymbol: ByteBuf,
+  /// Call-site source place in the caller where this trap was spliced in (`0` for direct traps).
+  pub callSitePlace: u64,
+  /// Inline nesting depth (`0` for direct traps, `1+` for traps from inlined callees).
+  pub depth: usize,
+};
+
+/// Side table of trap origins accompanying one `SsaFunction` (`§6.4`).
+pub owned struct TrapOriginTable {
+  _alloc: AllocRef,
+  pub entries: Vec<TrapOrigin>,
+};
+
+impl TrapOriginTable {
+  /// Creates an empty trap-origin side table backed by `a`.
+  pub fn empty(a: AllocRef) -> TrapOriginTable {
+    t: TrapOriginTable = {
+      ._alloc = a,
+      .entries = Vec<TrapOrigin>.new(a),
+    };
+    return t;
+  }
+
+  /// Returns the allocator backing this table.
+  pub fn allocator(self: &Self) -> AllocRef {
+    return self._alloc;
+  }
+
+  /// Appends one trap-origin entry.
+  pub fn add(
+    self: &mut Self,
+    block: usize,
+    instruction: usize,
+    originPlace: u64,
+    originSymbol: &[u8],
+    callSitePlace: u64,
+    depth: usize,
+  ) -> Result<bool, AllocError> {
+    sym := try ByteBuf.fromSlice(self._alloc, originSymbol);
+    entry: TrapOrigin = {
+      .block = block,
+      .instruction = instruction,
+      .originPlace = originPlace,
+      .originSymbol = sym,
+      .callSitePlace = callSitePlace,
+      .depth = depth,
+    };
+    return self.entries.push(entry);
+  }
+
+  /// Deep-copies all entries in this side table using allocator `a`.
+  pub fn clone(self: &Self, a: AllocRef) -> Result<TrapOriginTable, AllocError> {
+    out := TrapOriginTable.empty(a);
+    const slice := self.entries.asSlice();
+    at: usize = 0;
+    while (at < slice.len) {
+      _ := try out.add(
+        slice[at].block,
+        slice[at].instruction,
+        slice[at].originPlace,
+        slice[at].originSymbol.asBytes(),
+        slice[at].callSitePlace,
+        slice[at].depth
+      );
+      at = at + 1;
+    }
+    return .Ok(out);
+  }
+}
+
+/// Outcome / reason recorded for each callee consulted by the inliner (`§4.4`).
+pub enum DeclineReason {
+  /// At least one call site to this callee was inlined.
+  Inlined,
+  /// The callee symbol has no definition in the current module/pool.
+  NoDefinition,
+  /// The callee is marked `InlineHint.Never`.
+  HintNever,
+  /// Direct or indirect recursion capped by SCC / depth policy.
+  RecursiveCap,
+  /// Callee or call site is variadic.
+  Variadic,
+  /// Caller or callee contains a `returns_twice` (`setjmp`-like) call.
+  ReturnsTwice,
+  /// Caller and callee disagree on `strictFloat` (`FENV_ACCESS`).
+  StrictFloatMismatch,
+  /// Callee requires `@features(...)` not enabled on the caller.
+  FeatureMismatch,
+  /// Callee uses `FrameAddress` or `byval` parameter semantics unsafe for direct splicing.
+  FrameOrByvalUnsafe,
+  /// Call operand or result kinds do not match the callee's SSA signature.
+  SignatureMismatch,
+  /// Call site lies inside a cold block (inevitably reaches `Trap`/`Unreachable`).
+  ColdBlock,
+  /// Estimated inline cost exceeded the call site's budget threshold.
+  CostExceeded,
+  /// Caller instruction-count cap (`maxCallerInstructions`) reached.
+  CallerSizeCap,
+  /// Caller stack-slot growth cap (`maxStackGrowthBytes`) reached.
+  StackGrowthCap,
+};
+
+/// One callee consulted during inlining of a caller (`§4.4` `BodyCache` read record).
+pub owned struct CalleeDecision {
+  /// Symbol name of the callee.
+  pub symbol: ByteBuf,
+  /// True when the callee was defined in the module pool; false for `"no definition in this unit"`.
+  pub defined: bool,
+  /// True when at least one call site targeting `symbol` was spliced in.
+  pub inlined: bool,
+  /// `DeclineReason.Inlined` if inlined, or the reason the callee was declined.
+  pub reason: DeclineReason,
+  /// Structural SSA digest of the callee consulted:
+  /// - `0` when `!defined`,
+  /// - post-inlining digest for acyclic callees outside the caller's SCC,
+  /// - pre-inlining digest for callees inside the same mutually recursive SCC (`§4.4`).
+  pub digest: u64,
+  /// True when caller and callee share a cyclic SCC (`digest` is pre-inlining).
+  pub sameScc: bool,
+};
+
+/// Per-function inlining decisions and digests for `BodyCache` dependency recording (`§4.4`).
+pub owned struct InlinerDecisions {
+  /// Caller symbol name.
+  pub caller: ByteBuf,
+  /// Tarjan SCC component id (processed bottom-up: `0, 1, ...`).
+  pub sccId: usize,
+  /// True when this function belongs to a recursive or mutually recursive SCC.
+  pub inCycle: bool,
+  /// Structural SSA digest of the function before inlining.
+  pub preDigest: u64,
+  /// Structural SSA digest of the function after inlining.
+  pub postDigest: u64,
+  /// Total number of call sites spliced into this function.
+  pub inlinedCallCount: usize,
+  /// Hash of the constant arguments propagated into this function by interprocedural constant
+  /// propagation (`0` when no parameters were specialized; mixed into `BodyCache` keys).
+  pub constArgHash: u64,
+  /// Every unique callee considered while inlining this function (inlined or declined).
+  pub reads: Vec<CalleeDecision>,
+};
+
+/// One function entering [`inlineModule`].
+pub owned struct InlineCandidate {
+  pub function: SsaFunction,
+  pub hint: InlineHint,
+  pub internal: bool,
+  pub addressTaken: bool,
+  pub trapOrigins: TrapOriginTable,
+};
+
+/// Result of [`inlineModule`]: updated candidates plus per-function [`InlinerDecisions`].
+pub owned struct InlineModuleResult {
+  /// Per-function decisions parallel to the input `candidates` slice.
+  pub decisions: Vec<InlinerDecisions>,
+  /// Total call sites inlined across the entire module.
+  pub totalInlined: usize,
+  /// Number of strongly connected components discovered by Tarjan's algorithm.
+  pub sccCount: usize,
+};
+
+// ============================================================================
+// Byte & Hash Helpers + Structural SSA Digest (§4.4)
+// ============================================================================
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false;
+  }
+  at: usize = 0;
+  while (at < left.len) {
+    if (left[at] != right[at]) {
+      return false;
+    }
+    at = at + 1;
+  }
+  return true;
+}
+
+fn hashBytes(seed: u64, data: &[u8]) -> u64 {
+  h := combineHash(seed, (u64)data.len);
+  at: usize = 0;
+  while (at < data.len) {
+    h = combineHash(h, (u64)data[at]);
+    at = at + 1;
+  }
+  return h;
+}
+
+fn hashKind(seed: u64, k: Kind) -> u64 {
+  const formTag: u64 = match k.form {
+    Form.Unit => 0,
+    Form.Integer => 1,
+    Form.Float => 2,
+    Form.Address => 3,
+  };
+  h := combineHash(seed, formTag);
+  h = combineHash(h, (u64)k.bits);
+  return combineHash(h, (u64)k.elements);
+}
+
+fn binaryTag(op: Binary) -> u64 {
+  return match op {
+    Binary.Add => 1,
+    Binary.Sub => 2,
+    Binary.Mul => 3,
+    Binary.UMulHi => 4,
+    Binary.SMulHi => 5,
+    Binary.UDiv => 6,
+    Binary.SDiv => 7,
+    Binary.URem => 8,
+    Binary.SRem => 9,
+    Binary.Shl => 10,
+    Binary.LShr => 11,
+    Binary.AShr => 12,
+    Binary.And => 13,
+    Binary.Or => 14,
+    Binary.Xor => 15,
+  };
+}
+
+fn predicateTag(p: Predicate) -> u64 {
+  return match p {
+    Predicate.Eq => 1,
+    Predicate.Ne => 2,
+    Predicate.Ugt => 3,
+    Predicate.Uge => 4,
+    Predicate.Ult => 5,
+    Predicate.Ule => 6,
+    Predicate.Sgt => 7,
+    Predicate.Sge => 8,
+    Predicate.Slt => 9,
+    Predicate.Sle => 10,
+    Predicate.Oeq => 11,
+    Predicate.One => 12,
+    Predicate.Ogt => 13,
+    Predicate.Oge => 14,
+    Predicate.Olt => 15,
+    Predicate.Ole => 16,
+    Predicate.Ord => 17,
+    Predicate.Ueq => 18,
+    Predicate.Une => 19,
+    Predicate.Ugtf => 20,
+    Predicate.Ugef => 21,
+    Predicate.Ultf => 22,
+    Predicate.Ulef => 23,
+    Predicate.Uno => 24,
+  };
+}
+
+fn castTag(c: Cast) -> u64 {
+  return match c {
+    Cast.Trunc => 1,
+    Cast.ZExt => 2,
+    Cast.SExt => 3,
+    Cast.FPToSI => 4,
+    Cast.FPToUI => 5,
+    Cast.SIToFP => 6,
+    Cast.UIToFP => 7,
+    Cast.FPTrunc => 8,
+    Cast.FPExt => 9,
+    Cast.Bitcast => 10,
+    Cast.IntToPtr => 11,
+    Cast.PtrToInt => 12,
+  };
+}
+
+fn hashValueRef(f: &SsaFunction, seed: u64, v: u64) -> u64 {
+  if (v == none()) {
+    return combineHash(seed, 0x9E3779B97F4A7C15ULL);
+  }
+  const val := f.value(v);
+  h := hashKind(seed, val.kind);
+  if (val.definition == Definition.Const) {
+    const c := f.constantOf(v);
+    const ftag: u64 = match c.form {
+      ConstantForm.Bits => 1,
+      ConstantForm.Symbol => 2,
+      ConstantForm.ThreadLocal => 3,
+      ConstantForm.Link => 4,
+    };
+    h = combineHash(h, ftag);
+    h = combineHash(h, c.low);
+    h = combineHash(h, c.high);
+    if (c.form != ConstantForm.Bits) {
+      h = hashBytes(h, f.symbolName(c.symbol));
+    }
+    return combineHash(h, c.nonNull ? 1ULL : 0ULL);
+  }
+  return combineHash(h, v);
+}
+
+fn hashOperation(f: &SsaFunction, seed: u64, op: Operation) -> u64 {
+  return match op {
+    Operation.Binary { operation } => combineHash(combineHash(seed, 1), binaryTag(operation)),
+    Operation.Negate => combineHash(seed, 2),
+    Operation.Compare { predicate } => combineHash(combineHash(seed, 3), predicateTag(predicate)),
+    Operation.Select => combineHash(seed, 4),
+    Operation.Cast { operation } => combineHash(combineHash(seed, 5), castTag(operation)),
+    Operation.Load { offset, alignment, isVolatile } => {
+      h := combineHash(seed, 6);
+      h = combineHash(h, offset);
+      h = combineHash(h, (u64)alignment);
+      return combineHash(h, isVolatile ? 1ULL : 0ULL);
+    },
+    Operation.Store { offset, alignment, isVolatile } => {
+      h := combineHash(seed, 7);
+      h = combineHash(h, offset);
+      h = combineHash(h, (u64)alignment);
+      return combineHash(h, isVolatile ? 1ULL : 0ULL);
+    },
+    Operation.Offset { offset } => combineHash(combineHash(seed, 8), offset),
+    Operation.Index => combineHash(seed, 9),
+    Operation.CopyBytes { size, isVolatile } => combineHash(combineHash(combineHash(seed, 10), size), isVolatile ? 1ULL : 0ULL),
+    Operation.Fill { byte, size, isVolatile } => combineHash(combineHash(combineHash(combineHash(seed, 11), (u64)byte), size), isVolatile ? 1ULL : 0ULL),
+    Operation.CopyCounted => combineHash(seed, 12),
+    Operation.FillCounted => combineHash(seed, 13),
+    Operation.SlotAddress { slot } => combineHash(combineHash(seed, 14), (u64)slot),
+    Operation.SlotStart { slot } => combineHash(combineHash(seed, 15), (u64)slot),
+    Operation.SlotEnd { slot } => combineHash(combineHash(seed, 16), (u64)slot),
+    Operation.FrameAddress => combineHash(seed, 17),
+    Operation.BlockAddress { block } => combineHash(combineHash(seed, 51), (u64)block),
+    Operation.DynamicSlot { alignment } => combineHash(combineHash(seed, 18), alignment),
+    Operation.StackSave => combineHash(seed, 19),
+    Operation.StackRestore => combineHash(seed, 20),
+    Operation.Call { symbol, fixed, abi, returnsTwice } => {
+      h := combineHash(seed, 21);
+      h = hashBytes(h, f.symbolName(symbol));
+      h = combineHash(h, (u64)fixed);
+      h = combineHash(h, (u64)abi);
+      return combineHash(h, returnsTwice ? 1ULL : 0ULL);
+    },
+    Operation.CallIndirect { fixed, abi, returnsTwice } => {
+      h := combineHash(seed, 22);
+      h = combineHash(h, (u64)fixed);
+      h = combineHash(h, (u64)abi);
+      return combineHash(h, returnsTwice ? 1ULL : 0ULL);
+    },
+    Operation.Overflow { operation, isSigned } => combineHash(combineHash(combineHash(seed, 23), binaryTag(operation)), isSigned ? 1ULL : 0ULL),
+    Operation.Saturate { operation, isSigned } => combineHash(combineHash(combineHash(seed, 24), binaryTag(operation)), isSigned ? 1ULL : 0ULL),
+    Operation.Rotate { left } => combineHash(combineHash(seed, 25), left ? 1ULL : 0ULL),
+    Operation.Count { which } => {
+      const wt: u64 = match which {
+        Count.Ones => 1,
+        Count.LeadingZeros => 2,
+        Count.TrailingZeros => 3,
+      };
+      return combineHash(combineHash(seed, 26), wt);
+    },
+    Operation.Extreme { which } => {
+      const wt: u64 = match which {
+        Extreme.SignedMinimum => 1,
+        Extreme.SignedMaximum => 2,
+        Extreme.UnsignedMinimum => 3,
+        Extreme.UnsignedMaximum => 4,
+        Extreme.FloatMinimum => 5,
+        Extreme.FloatMaximum => 6,
+      };
+      return combineHash(combineHash(seed, 27), wt);
+    },
+    Operation.FusedMultiplyAdd => combineHash(seed, 28),
+    Operation.SquareRoot => combineHash(seed, 29),
+    Operation.Reduce { .. } => combineHash(seed, 30),
+    Operation.Shuffle { start, count } => {
+      h := combineHash(combineHash(seed, 31), (u64)count);
+      const mask := f.immediatesAt(start, count);
+      i: usize = 0;
+      while (i < mask.len) {
+        h = combineHash(h, mask[i]);
+        i = i + 1;
+      }
+      return h;
+    },
+    Operation.Extract => combineHash(seed, 32),
+    Operation.Insert => combineHash(seed, 33),
+    Operation.Splat { count } => combineHash(combineHash(seed, 34), (u64)count),
+    Operation.ArchIntrinsic { immediate, .. } => combineHash(combineHash(seed, 35), (u64)immediate),
+    Operation.InlineAsm { index, readsMemory, writesMemory, sideEffects, noReturn } => {
+      const a := f.asmAt(index);
+      h := combineHash(seed, 36);
+      h = hashBytes(h, a.template.asBytes());
+      h = hashBytes(h, a.constraints.asBytes());
+      h = hashBytes(h, a.clobbers.asBytes());
+      h = combineHash(h, readsMemory ? 1ULL : 0ULL);
+      h = combineHash(h, writesMemory ? 2ULL : 0ULL);
+      h = combineHash(h, sideEffects ? 4ULL : 0ULL);
+      return combineHash(h, noReturn ? 8ULL : 0ULL);
+    },
+    Operation.VaStart => combineHash(seed, 37),
+    Operation.VaEnd => combineHash(seed, 38),
+    Operation.AtomicLoad => combineHash(seed, 39),
+    Operation.AtomicStore => combineHash(seed, 40),
+    Operation.AtomicModify { .. } => combineHash(seed, 41),
+    Operation.CompareExchange => combineHash(seed, 42),
+    Operation.Fence => combineHash(seed, 43),
+    Operation.WasmGlobalGet { index } => combineHash(combineHash(seed, 44), (u64)index),
+    Operation.WasmGlobalSet { index } => combineHash(combineHash(seed, 45), (u64)index),
+    Operation.WasmMemorySize => combineHash(seed, 46),
+    Operation.WasmMemoryGrow => combineHash(seed, 47),
+    Operation.WasmWait => combineHash(seed, 48),
+    Operation.WasmNotify => combineHash(seed, 49),
+  };
+}
+
+/// Computes a deterministic 64-bit structural SSA digest covering signature, flags, slots,
+/// blocks, instructions, constants, symbols, and exits (`§4.4` callee digest for `BodyCache`).
+pub fn computeSsaDigest(f: &SsaFunction) -> u64 {
+  h: u64 = 0x517CC1B727220A95ULL;
+  h = combineHash(h, (u64)f.addressBits);
+  h = combineHash(h, (f.callingConvention == CallingConvention.C) ? 1ULL : 0ULL);
+  h = combineHash(h, f.variadic ? 1ULL : 0ULL);
+  h = combineHash(h, f.strictFloat ? 1ULL : 0ULL);
+  h = hashBytes(h, f.targetFeatures());
+  h = hashKind(h, f.result);
+  h = hashKind(h, f.secondResultKind);
+  h = hashKind(h, f.thirdResultKind);
+  h = hashKind(h, f.fourthResultKind);
+  const args := f.arguments.asSlice();
+  h = combineHash(h, (u64)args.len);
+  i: usize = 0;
+  while (i < args.len) {
+    h = hashKind(h, f.kindOf(args[i]));
+    i = i + 1;
+  }
+  const sc := f.slotCount();
+  h = combineHash(h, (u64)sc);
+  i = 0;
+  while (i < sc) {
+    const sl := f.slot(i);
+    h = combineHash(h, sl.size);
+    h = combineHash(h, sl.alignment);
+    i = i + 1;
+  }
+  const bc := f.blockCount();
+  h = combineHash(h, (u64)bc);
+  b: usize = 0;
+  while (b < bc) {
+    const blk := f.block(b);
+    const params := blk.parameters.asSlice();
+    h = combineHash(h, (u64)params.len);
+    i = 0;
+    while (i < params.len) {
+      h = hashKind(h, f.kindOf(params[i]));
+      i = i + 1;
+    }
+    const insts := blk.instructions.asSlice();
+    h = combineHash(h, (u64)insts.len);
+    i = 0;
+    while (i < insts.len) {
+      const id := insts[i];
+      const inst := f.instruction(id);
+      h = hashOperation(f, h, inst.operation);
+      h = hashKind(h, inst.kind);
+      h = hashKind(h, inst.secondKind);
+      h = hashKind(h, inst.thirdKind);
+      h = hashKind(h, inst.fourthKind);
+      h = combineHash(h, inst.pure ? 1ULL : 0ULL);
+      const ops := f.operandsOf(id);
+      h = combineHash(h, (u64)ops.len);
+      oi: usize = 0;
+      while (oi < ops.len) {
+        h = hashValueRef(f, h, ops[oi]);
+        oi = oi + 1;
+      }
+      i = i + 1;
+    }
+    const exitTag: u64 = match blk.exit {
+      BlockExit.Open => 0,
+      BlockExit.Jump => 1,
+      BlockExit.Branch => 2,
+      BlockExit.Switch => 3,
+      BlockExit.IndirectBranch => 7,
+      BlockExit.Return => 4,
+      BlockExit.Trap => 5,
+      BlockExit.Unreachable => 6,
+    };
+    h = combineHash(h, exitTag);
+    h = hashValueRef(f, h, blk.value);
+    h = hashValueRef(f, h, blk.secondValue);
+    h = hashValueRef(f, h, blk.thirdValue);
+    h = hashValueRef(f, h, blk.fourthValue);
+    const cases := blk.cases.asSlice();
+    h = combineHash(h, (u64)cases.len);
+    i = 0;
+    while (i < cases.len) {
+      h = combineHash(h, cases[i]);
+      i = i + 1;
+    }
+    const edges := blk.edges.asSlice();
+    h = combineHash(h, (u64)edges.len);
+    i = 0;
+    while (i < edges.len) {
+      h = combineHash(h, (u64)edges[i].block);
+      const eargs := edges[i].arguments.asSlice();
+      h = combineHash(h, (u64)eargs.len);
+      ai: usize = 0;
+      while (ai < eargs.len) {
+        h = hashValueRef(f, h, eargs[ai]);
+        ai = ai + 1;
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return h;
+}
+
+// ============================================================================
+// Deep Clone Helper (for SCC pre-inlining snapshots)
+// ============================================================================
+fn mapValue(valMap: &[u64], v: u64) -> u64 {
+  if (v == none()) {
+    return none();
+  }
+  return valMap[(usize)v];
+}
+
+fn copyCallAbi(a: AllocRef, dst: &mut SsaFunction, src: &SsaFunction, abi: usize) -> Result<usize, AllocError> {
+  if (abi == NO_INDEX) {
+    return .Ok(NO_INDEX);
+  }
+  const ca := src.callAbi(abi);
+  const pAbis := src.callParameterAbisOf(abi);
+  pClasses := try Vec<AbiValueClass>.withCapacity(a, pAbis.len);
+  i: usize = 0;
+  while (i < pAbis.len) {
+    _ := try pClasses.push(src.callParameterValueClass(abi, i));
+    i = i + 1;
+  }
+  return dst.addCallAbiWithClasses(
+    ca.callingConvention,
+    ca.resultExtension,
+    ca.resultClass,
+    pAbis,
+    pClasses.asSlice()
+  );
+}
+
+fn cloneConstant(dst: &mut SsaFunction, src: &SsaFunction, value: u64) -> Result<u64, AllocError> {
+  const kind := src.kindOf(value);
+  const c := src.constantOf(value);
+  return match c.form {
+    ConstantForm.Bits => dst.exactConstant(kind, c.low, c.high),
+    ConstantForm.Symbol => {
+      if (c.nonNull) {
+        return dst.definedSymbolAddress(src.symbolName(c.symbol), c.low, false);
+      }
+      return dst.symbolAddress(src.symbolName(c.symbol), c.low, false);
+    },
+    ConstantForm.ThreadLocal => dst.symbolAddress(src.symbolName(c.symbol), c.low, true),
+    ConstantForm.Link => dst.linkConstant(src.symbolName(c.symbol)),
+  };
+}
+
+fn emitClonedExit(
+  a: AllocRef,
+  dst: &mut SsaFunction,
+  nb: usize,
+  blk: &Block,
+  valMap: &[u64],
+  blkMap: &[usize],
+) -> Result<bool, AllocError> {
+  const dstAlloc := dst.allocator();
+  match blk.exit {
+    BlockExit.Jump => {
+      const e := &blk.edges.asSlice()[0];
+      args := Vec<u64>.new(a);
+      const ea := e.arguments.asSlice();
+      k: usize = 0;
+      while (k < ea.len) {
+        _ := try args.push(mapValue(valMap, ea[k]));
+        k = k + 1;
+      }
+      return dst.jumpWith(blkMap[e.block], args.asSlice());
+    },
+    BlockExit.Branch => {
+      const edges := blk.edges.asSlice();
+      a0 := Vec<u64>.new(a);
+      a1 := Vec<u64>.new(a);
+      const ea0 := edges[0].arguments.asSlice();
+      k: usize = 0;
+      while (k < ea0.len) {
+        _ := try a0.push(mapValue(valMap, ea0[k]));
+        k = k + 1;
+      }
+      const ea1 := edges[1].arguments.asSlice();
+      k = 0;
+      while (k < ea1.len) {
+        _ := try a1.push(mapValue(valMap, ea1[k]));
+        k = k + 1;
+      }
+      return dst.branchWithExpecting(
+        mapValue(valMap, blk.value),
+        blkMap[edges[0].block],
+        a0.asSlice(),
+        blkMap[edges[1].block],
+        a1.asSlice(),
+        blk.expected
+      );
+    },
+    BlockExit.Switch => {
+      const edges := blk.edges.asSlice();
+      newEdges := Vec<Edge>.new(dstAlloc);
+      ei: usize = 0;
+      while (ei < edges.len) {
+        eargs := Vec<u64>.new(dstAlloc);
+        const ea := edges[ei].arguments.asSlice();
+        k: usize = 0;
+        while (k < ea.len) {
+          _ := try eargs.push(mapValue(valMap, ea[k]));
+          k = k + 1;
+        }
+        edgeVal: Edge = { .block = blkMap[edges[ei].block], .arguments = eargs };
+        _ := try newEdges.push(edgeVal);
+        ei = ei + 1;
+      }
+      casesCopy := Vec<u64>.new(dstAlloc);
+      _ := try vecAppendSlice<u64>(&mut casesCopy, blk.cases.asSlice());
+      _ := try dst.unreachable();
+      dst.setSwitch(nb, mapValue(valMap, blk.value), casesCopy, newEdges);
+      return .Ok(true);
+    },
+    BlockExit.IndirectBranch => {
+      const edges := blk.edges.asSlice();
+      newEdges := Vec<Edge>.new(dstAlloc);
+      ei: usize = 0;
+      while (ei < edges.len) {
+        eargs := Vec<u64>.new(dstAlloc);
+        const ea := edges[ei].arguments.asSlice();
+        k: usize = 0;
+        while (k < ea.len) {
+          _ := try eargs.push(mapValue(valMap, ea[k]));
+          k = k + 1;
+        }
+        edgeVal: Edge = { .block = blkMap[edges[ei].block], .arguments = eargs };
+        _ := try newEdges.push(edgeVal);
+        ei = ei + 1;
+      }
+      _ := try dst.unreachable();
+      dst.setIndirectBranch(nb, mapValue(valMap, blk.value), newEdges);
+      return .Ok(true);
+    },
+    BlockExit.Return => {
+      return dst.retValues(
+        mapValue(valMap, blk.value),
+        mapValue(valMap, blk.secondValue),
+        mapValue(valMap, blk.thirdValue),
+        mapValue(valMap, blk.fourthValue)
+      );
+    },
+    BlockExit.Trap => {
+      return dst.trap();
+    },
+    _ => {
+      return dst.unreachable();
+    },
+  };
+}
+
+fn emitRemappedInstruction(
+  a: AllocRef,
+  dst: &mut SsaFunction,
+  src: &SsaFunction,
+  inst: Instruction,
+  mappedOps: &[u64],
+  slotMap: &[usize],
+  remapSlots: bool,
+) -> Result<u64, AllocError> {
+  return match inst.operation {
+    Operation.Shuffle { start, count } => {
+      const mask := src.immediatesAt(start, count);
+      return dst.shuffle(mappedOps[0], mappedOps[1], mask);
+    },
+    Operation.InlineAsm { index, .. } => {
+      const asmDesc := src.asmAt(index);
+      return dst.inlineAsm(
+        asmDesc.template.asBytes(),
+        asmDesc.constraints.asBytes(),
+        asmDesc.clobbers.asBytes(),
+        asmDesc.memory,
+        asmDesc.sideEffects,
+        asmDesc.noReturn,
+        mappedOps,
+        inst.kind
+      );
+    },
+    Operation.SlotAddress { slot } => {
+      const ns := remapSlots ? slotMap[slot] : slot;
+      return dst.addInstructionWithResults(
+        Operation.SlotAddress { .slot = ns },
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+    Operation.SlotStart { slot } => {
+      const ns := remapSlots ? slotMap[slot] : slot;
+      return dst.addInstructionWithResults(
+        Operation.SlotStart { .slot = ns },
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+    Operation.SlotEnd { slot } => {
+      const ns := remapSlots ? slotMap[slot] : slot;
+      return dst.addInstructionWithResults(
+        Operation.SlotEnd { .slot = ns },
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+    Operation.Call { symbol, fixed, abi, returnsTwice } => {
+      const newSym := try dst.symbolIndex(src.symbolName(symbol));
+      const newAbi := try copyCallAbi(a, dst, src, abi);
+      return dst.addInstructionWithResults(
+        Operation.Call { .symbol = newSym, .fixed = fixed, .abi = newAbi, .returnsTwice = returnsTwice },
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+    Operation.CallIndirect { fixed, abi, returnsTwice } => {
+      const newAbi := try copyCallAbi(a, dst, src, abi);
+      return dst.addInstructionWithResults(
+        Operation.CallIndirect { .fixed = fixed, .abi = newAbi, .returnsTwice = returnsTwice },
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+    _ => {
+      return dst.addInstructionWithResults(
+        inst.operation,
+        inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind, mappedOps
+      );
+    },
+  };
+}
+
+fn cloneSsaFunction(a: AllocRef, src: &SsaFunction) -> Result<SsaFunction, AllocError> {
+  dst := try SsaFunction.make(a, src.name(), src.addressBits);
+  _ := try dst.setFeatures(src.targetFeatures());
+  dst.setCallingConvention(src.callingConvention, src.variadic, src.resultExtension);
+  dst.setResultClass(src.resultClass);
+  dst.setStrictFloat(src.strictFloat);
+  dst.cAttributes = src.cAttributes;
+  dst.inboundsIndex = src.inboundsIndex;
+  dst.setResults4(src.result, src.secondResultKind, src.thirdResultKind, src.fourthResultKind);
+
+  const vCount := src.valueCount();
+  valMap := try fillVec<u64>(a, vCount, none());
+
+  const srcArgs := src.arguments.asSlice();
+  i: usize = 0;
+  while (i < srcArgs.len) {
+    const oldArg := srcArgs[i];
+    const newArg := try dst.argument(src.kindOf(oldArg));
+    dst.setArgumentAbi(newArg, src.argumentAbi(i));
+    dst.setArgumentValueClass(newArg, src.argumentValueClass(i));
+    if (src.isExclusive(oldArg)) {
+      _ := try dst.setExclusive(newArg);
+    }
+    const r := src.reachOf(oldArg);
+    if (r > 0) {
+      _ := try dst.setReach(newArg, r);
+    }
+    if (src.isReturnAddress(oldArg)) {
+      dst.setReturnAddress(newArg);
+    }
+    valMap.asMutSlice()[(usize)oldArg] = newArg;
+    i = i + 1;
+  }
+
+  // Clone constants.
+  i = 0;
+  while (i < vCount) {
+    const v := (u64)i;
+    if (src.value(v).definition == Definition.Const) {
+      const cloned := try cloneConstant(&mut dst, src, v);
+      valMap.asMutSlice()[i] = cloned;
+    }
+    i = i + 1;
+  }
+
+  // Clone slots.
+  const sc := src.slotCount();
+  i = 0;
+  while (i < sc) {
+    const sl := src.slot(i);
+    _ := try dst.declareSlot(sl.size, sl.alignment);
+    i = i + 1;
+  }
+
+  // Allocate blocks and block parameters.
+  const bc := src.blockCount();
+  blkMap := try Vec<usize>.withCapacity(a, bc);
+  i = 0;
+  while (i < bc) {
+    const nb := try dst.newBlock();
+    _ := try blkMap.push(nb);
+    const params := src.block(i).parameters.asSlice();
+    pi: usize = 0;
+    while (pi < params.len) {
+      const np := try dst.addParameter(nb, src.kindOf(params[pi]));
+      valMap.asMutSlice()[(usize)params[pi]] = np;
+      pi = pi + 1;
+    }
+    i = i + 1;
+  }
+
+  // Populate instructions and exits in RPO order so every definition precedes its uses.
+  graph := try SsaGraph.of(a, src);
+  const rpo := graph.reversePostorder();
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    const cb := rpo[ri];
+    const nb := blkMap.asSlice()[cb];
+    const blk := src.block(cb);
+    if (blk.addressTag != 0) {
+      dst.setBlockAddressTag(nb, blk.addressTag);
+    }
+    dst.locate(blk.startPlace);
+    dst.startBlock(nb);
+    const insts := blk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      const ci := insts[ii];
+      const inst := src.instruction(ci);
+      const ops := src.operandsOf(ci);
+      mappedOps := try Vec<u64>.withCapacity(a, ops.len);
+      oi: usize = 0;
+      while (oi < ops.len) {
+        const ov := ops[oi];
+        const mv := (ov == none()) ? none() : valMap.asSlice()[(usize)ov];
+        _ := try mappedOps.push(mv);
+        oi = oi + 1;
+      }
+      dst.locate(inst.place);
+      const newInstIdx := dst.instructionCount();
+      res: u64 = none();
+      match inst.operation {
+        Operation.BlockAddress { block: targetBlk } => {
+          res = try dst.blockAddress(blkMap.asSlice()[targetBlk]);
+        },
+        _ => {
+          res = try emitRemappedInstruction(a, &mut dst, src, inst, mappedOps.asSlice(), emptyUsize(), false);
+        },
+      };
+      dst.setAtomicOrdering(newInstIdx, inst.atomicOrdering, inst.atomicFailureOrdering);
+      if (inst.pure) {
+        match inst.operation {
+          Operation.Call { .. } => { dst.markPureCall(newInstIdx); },
+          Operation.Load { .. } => { dst.markNonTrappingLoad(newInstIdx); },
+          _ => {},
+        };
+      }
+      const rc := inst.resultCount();
+      rj: usize = 0;
+      while (rj < rc) {
+        valMap.asMutSlice()[(usize)inst.result + rj] = res + (u64)rj;
+        rj = rj + 1;
+      }
+      ii = ii + 1;
+    }
+    dst.locate(blk.place);
+    _ := try emitClonedExit(a, &mut dst, nb, blk, valMap.asSlice(), blkMap.asSlice());
+    ri = ri + 1;
+  }
+  return .Ok(dst);
+}
+
+// ============================================================================
+// Cost Model, Safety Checks, Cold-Block & Loop-Block Analysis
+// ============================================================================
+// Returns `DeclineReason.Inlined` when `callee` is structurally compatible and safe to splice at
+// `callInst` in `caller`, or the specific decline reason otherwise.
+fn checkSafety(
+  caller: &SsaFunction,
+  callInst: usize,
+  callee: &SsaFunction,
+  hint: InlineHint,
+) -> DeclineReason {
+  if (hint == InlineHint.Never) {
+    return DeclineReason.HintNever;
+  }
+  const inst := caller.instruction(callInst);
+  fixed := NO_INDEX;
+  abi := NO_INDEX;
+  match inst.operation {
+    Operation.Call { fixed: callFixed, abi: callAbi, returnsTwice, .. } => {
+      if (returnsTwice) {
+        return DeclineReason.ReturnsTwice;
+      }
+      fixed = callFixed;
+      abi = callAbi;
+    },
+    _ => {
+      return DeclineReason.SignatureMismatch;
+    },
+  };
+  if (callee.variadic || fixed != NO_INDEX) {
+    return DeclineReason.Variadic;
+  }
+  if (caller.hasReturnsTwice() || callee.hasReturnsTwice()) {
+    return DeclineReason.ReturnsTwice;
+  }
+  if (caller.strictFloat != callee.strictFloat) {
+    return DeclineReason.StrictFloatMismatch;
+  }
+  // A baseline callee (`features == ""`) may inline into a feature-annotated caller,
+  // but a feature-requiring callee must match the caller's features.
+  const calleeFeat := callee.targetFeatures();
+  if (calleeFeat.len != 0 && !sameBytes(caller.targetFeatures(), calleeFeat)) {
+    return DeclineReason.FeatureMismatch;
+  }
+  // Signature & result-kind check.
+  const ops := caller.operandsOf(callInst);
+  const cArgs := callee.arguments.asSlice();
+  if (ops.len != cArgs.len) {
+    return DeclineReason.SignatureMismatch;
+  }
+  const addrKind := caller.addressKind();
+  i: usize = 0;
+  while (i < ops.len) {
+    if (!caller.kindOf(ops[i]).equals(callee.kindOf(cArgs[i]))) {
+      return DeclineReason.SignatureMismatch;
+    }
+    const calleeBvSize := callee.argumentAbi(i).byvalSize;
+    if (calleeBvSize != 0 && !caller.kindOf(ops[i]).equals(addrKind)) {
+      return DeclineReason.SignatureMismatch;
+    }
+    if (abi != NO_INDEX && abi < caller.callAbiCount()) {
+      const callAbis := caller.callParameterAbisOf(abi);
+      if (i < callAbis.len && callAbis[i].byvalSize != calleeBvSize) {
+        return DeclineReason.SignatureMismatch;
+      }
+    }
+    i = i + 1;
+  }
+  if (!inst.kind.equals(callee.result)
+    || !inst.secondKind.equals(callee.secondResultKind)
+    || !inst.thirdKind.equals(callee.thirdResultKind)
+    || !inst.fourthKind.equals(callee.fourthResultKind)) {
+    return DeclineReason.SignatureMismatch;
+  }
+  // Scan callee for `FrameAddress` or `BlockAddress`/`IndirectBranch` (unsafe to inline).
+  if (callee.hasIndirectBranch()) {
+    return DeclineReason.FrameOrByvalUnsafe;
+  }
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := callee.block(b).instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      const op := callee.instruction(insts[ii]).operation;
+      if let Operation.FrameAddress = op {
+        return DeclineReason.FrameOrByvalUnsafe;
+      }
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+  return DeclineReason.Inlined;
+}
+
+/// Estimates the inline expansion cost of `callee` in abstract instruction-weight units.
+pub fn estimateCalleeCost(callee: &SsaFunction) -> i64 {
+  const bc := callee.blockCount();
+  cost: i64 = 0;
+  b: usize = 0;
+  while (b < bc) {
+    const blk := callee.block(b);
+    // Cold trap blocks (bounds/overflow checks + diagnostic report calls) never run on the hot
+    // path; charge a small flat code-size weight instead of full call + constant overhead.
+    if (blk.exit == BlockExit.Trap) {
+      cost = cost + 2;
+      b = b + 1;
+      continue;
+    }
+    // Branch/switch control flow adds dispatch weight.
+    match blk.exit {
+      BlockExit.Branch => { cost = cost + 3; },
+      BlockExit.Switch => { cost = cost + 6 + (i64)blk.cases.len(); },
+      _ => {},
+    };
+    const insts := blk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      const op := callee.instruction(insts[ii]).operation;
+      const w: i64 = match op {
+        Operation.SlotAddress { .. } => 1,
+        Operation.SlotStart { .. } => 0,
+        Operation.SlotEnd { .. } => 0,
+        Operation.Call { .. } => 15,
+        Operation.CallIndirect { .. } => 18,
+        Operation.CopyBytes { size, .. } => (size > 64) ? (i64)16 : (i64)6,
+        Operation.Fill { size, .. } => (size > 64) ? (i64)14 : (i64)5,
+        Operation.CopyCounted => 16,
+        Operation.FillCounted => 14,
+        Operation.DynamicSlot { .. } => 25,
+        Operation.InlineAsm { .. } => 20,
+        Operation.AtomicLoad => 8,
+        Operation.AtomicStore => 8,
+        Operation.AtomicModify { .. } => 10,
+        Operation.CompareExchange => 12,
+        Operation.Fence => 8,
+        _ => 4,
+      };
+      cost = cost + w;
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+  return cost;
+}
+
+fn calleeByvalBytes(callee: &SsaFunction) -> u64 {
+  const ac := callee.arguments.len();
+  total: u64 = 0;
+  i: usize = 0;
+  while (i < ac) {
+    total = total + callee.argumentAbi(i).byvalSize;
+    i = i + 1;
+  }
+  return total;
+}
+
+fn calleeStackBytes(callee: &SsaFunction) -> u64 {
+  const sc := callee.slotCount();
+  total: u64 = 0;
+  i: usize = 0;
+  while (i < sc) {
+    total = total + callee.slot(i).size;
+    i = i + 1;
+  }
+  return total + calleeByvalBytes(callee);
+}
+
+// Computes per-block `cold[b]`: true when EVERY forward path from `b` terminates only in
+// `BlockExit.Trap` or `BlockExit.Unreachable` (cannot reach any `BlockExit.Return` or loop back-edge).
+fn computeColdBlocks(a: AllocRef, f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<bool>, AllocError> {
+  const bc := f.blockCount();
+  warm := try fillVec<bool>(a, bc, false);
+  b: usize = 0;
+  while (b < bc) {
+    if (!graph.reaches(b)) {
+      b = b + 1;
+      continue;
+    }
+    const blk := f.block(b);
+    if (blk.exit == BlockExit.Return) {
+      warm.asMutSlice()[b] = true;
+    } else {
+      // A block with a back-edge (infinite/long-running loop) is not treated as a trap-only cold path.
+      const edges := blk.edges.asSlice();
+      ei: usize = 0;
+      while (ei < edges.len) {
+        if (graph.reaches(edges[ei].block) && graph.dominates(edges[ei].block, b)) {
+          warm.asMutSlice()[b] = true;
+        }
+        ei = ei + 1;
+      }
+    }
+    b = b + 1;
+  }
+  changed := true;
+  while (changed) {
+    changed = false;
+    b = 0;
+    while (b < bc) {
+      if (!warm.asSlice()[b]) {
+        const edges := f.block(b).edges.asSlice();
+        ei: usize = 0;
+        while (ei < edges.len) {
+          if (warm.asSlice()[edges[ei].block]) {
+            warm.asMutSlice()[b] = true;
+            changed = true;
+            break;
+          }
+          ei = ei + 1;
+        }
+      }
+      b = b + 1;
+    }
+  }
+  cold := try Vec<bool>.withCapacity(a, bc);
+  const warmSlice := warm.asSlice();
+  b = 0;
+  while (b < bc) {
+    _ := try cold.push(!warmSlice[b]);
+    b = b + 1;
+  }
+  return .Ok(cold);
+}
+
+// Computes per-block `inLoop[b]`: true when `b` belongs to a natural loop (can reach a back-edge
+// latch dominated by a header `h` that dominates `b`).
+fn computeLoopBlocks(a: AllocRef, f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<bool>, AllocError> {
+  const bc := f.blockCount();
+  inLoop := try fillVec<bool>(a, bc, false);
+  if (!graph.hasBackEdge()) {
+    return .Ok(inLoop);
+  }
+  b: usize = 0;
+  while (b < bc) {
+    const edges := f.block(b).edges.asSlice();
+    ei: usize = 0;
+    while (ei < edges.len) {
+      const header := edges[ei].block;
+      if (graph.reaches(b) && graph.dominates(header, b)) {
+        inLoop.asMutSlice()[header] = true;
+        stack := Vec<usize>.new(a);
+        if (!inLoop.asSlice()[b]) {
+          inLoop.asMutSlice()[b] = true;
+          _ := try stack.push(b);
+        } else if (b != header) {
+          _ := try stack.push(b);
+        }
+        while let .Some(cur) = stack.pop() {
+          if (cur == header) {
+            continue;
+          }
+          const preds := graph.predecessorsOf(cur);
+          pi: usize = 0;
+          while (pi < preds.len) {
+            const p := preds[pi];
+            if (!inLoop.asSlice()[p] && graph.dominates(header, p)) {
+              inLoop.asMutSlice()[p] = true;
+              _ := try stack.push(p);
+            }
+            pi = pi + 1;
+          }
+        }
+      }
+      ei = ei + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(inLoop);
+}
+
+// ============================================================================
+// Core SSA Splicing Engine
+// ============================================================================
+fn calleeUsesDynamicSlot(callee: &SsaFunction) -> bool {
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := callee.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      if let Operation.DynamicSlot { .. } = callee.instruction(insts[i]).operation {
+        return true;
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return false;
+}
+
+fn computeLiveSlots(a: AllocRef, callee: &SsaFunction) -> Result<Vec<bool>, AllocError> {
+  const sc := callee.slotCount();
+  if (sc == 0) {
+    return .Ok(Vec<bool>.new(a));
+  }
+  live := try fillVec<bool>(a, sc, false);
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := callee.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      const inst := callee.instruction(insts[i]);
+      if (!inst.removed) {
+        if let Operation.SlotAddress { slot } = inst.operation {
+          if (slot < sc) {
+            live.asMutSlice()[slot] = true;
+          }
+        }
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(live);
+}
+
+fn liveSlotBytes(callee: &SsaFunction, live: &[bool]) -> u64 {
+  const sc := callee.slotCount();
+  total: u64 = 0;
+  i: usize = 0;
+  while (i < sc && i < live.len) {
+    if (live[i]) {
+      total = total + callee.slot(i).size;
+    }
+    i = i + 1;
+  }
+  return total;
+}
+
+fn computeMarkedSlots(a: AllocRef, callee: &SsaFunction) -> Result<Vec<bool>, AllocError> {
+  const sc := callee.slotCount();
+  if (sc == 0) {
+    return .Ok(Vec<bool>.new(a));
+  }
+  marked := try fillVec<bool>(a, sc, false);
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := callee.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      const inst := callee.instruction(insts[i]);
+      if (!inst.removed) {
+        match inst.operation {
+          Operation.SlotStart { slot } => {
+            if (slot < sc) {
+              marked.asMutSlice()[slot] = true;
+            }
+          },
+          Operation.SlotEnd { slot } => {
+            if (slot < sc) {
+              marked.asMutSlice()[slot] = true;
+            }
+          },
+          _ => {},
+        };
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return .Ok(marked);
+}
+
+/// Splices `callee` directly into `caller` at `callInst`, remapping blocks, values, slots,
+/// constants, symbols, ABI descriptors, `DynamicSlot` stack-save/restore, and `TrapOriginTable`.
+///
+/// Returns `true` if `callInst` was spliced, or `false` if safety checks rejected it.
+pub fn inlineSingleCall(
+  a: AllocRef,
+  caller: &mut SsaFunction,
+  callerTraps: &mut TrapOriginTable,
+  callInst: usize,
+  callee: &SsaFunction,
+  calleeTraps: &TrapOriginTable,
+  recordTrapOrigins: bool,
+) -> Result<bool, AllocError> {
+  if (checkSafety(caller, callInst, callee, InlineHint.Default) != DeclineReason.Inlined) {
+    return .Ok(false);
+  }
+  const callerAlloc := caller.allocator();
+  const inst := caller.instruction(callInst);
+  const callBlock := inst.block;
+  const callPlace := inst.place;
+  const resCount := inst.resultCount();
+  const res0 := inst.result;
+  const k0 := inst.kind;
+  const k1 := inst.secondKind;
+  const k2 := inst.thirdKind;
+  const k3 := inst.fourthKind;
+
+  // Snapshot call operands before mutating caller.
+  callOperands := Vec<u64>.new(a);
+  _ := try vecAppendSlice<u64>(&mut callOperands, caller.operandsOf(callInst));
+
+  // Locate `callInst` inside `callBlock` and snapshot instructions after it.
+  callPos := NO_INDEX;
+  postInsts := Vec<usize>.new(a);
+  {
+    const cbInsts := caller.block(callBlock).instructions.asSlice();
+    idx: usize = 0;
+    while (idx < cbInsts.len) {
+      if (cbInsts[idx] == callInst) {
+        callPos = idx;
+        break;
+      }
+      idx = idx + 1;
+    }
+    if (callPos == NO_INDEX) {
+      return .Ok(false);
+    }
+    idx = callPos + 1;
+    while (idx < cbInsts.len) {
+      _ := try postInsts.push(cbInsts[idx]);
+      idx = idx + 1;
+    }
+  }
+
+  // Create `contBlock` receiving `callBlock`'s exit and post-call instructions.
+  const contBlock := try caller.addJumpBlock(0, emptyU64(), callPlace);
+  _ := try caller.copyExit(callBlock, contBlock);
+  const postSlice := postInsts.asSlice();
+  idx: usize = 0;
+  while (idx < postSlice.len) {
+    _ := try caller.moveInstruction(postSlice[idx], contBlock, idx);
+    idx = idx + 1;
+  }
+
+  // Remap existing trap-origin entries on `callBlock`'s exit or moved post-call instructions.
+  {
+    existingTraps := callerTraps.entries.asMutSlice();
+    idx = 0;
+    while (idx < existingTraps.len) {
+      if (existingTraps[idx].block == callBlock) {
+        if (existingTraps[idx].instruction == NO_INDEX) {
+          existingTraps[idx].block = contBlock;
+        } else {
+          moved := false;
+          p: usize = 0;
+          while (p < postSlice.len) {
+            if (postSlice[p] == existingTraps[idx].instruction) {
+              moved = true;
+              break;
+            }
+            p = p + 1;
+          }
+          if (moved) {
+            existingTraps[idx].block = contBlock;
+          }
+        }
+      }
+      idx = idx + 1;
+    }
+  }
+
+  // Remove the call instruction from `callBlock`.
+  caller.remove(callInst);
+  caller.sweep();
+
+  // Add continuation block parameters for the call's results and replace all uses.
+  if (resCount >= 1) {
+    const p0 := try caller.addParameter(contBlock, k0);
+    _ := try caller.replaceAllUses(res0, p0);
+  }
+  if (resCount >= 2) {
+    const p1 := try caller.addParameter(contBlock, k1);
+    _ := try caller.replaceAllUses(res0 + 1, p1);
+  }
+  if (resCount >= 3) {
+    const p2 := try caller.addParameter(contBlock, k2);
+    _ := try caller.replaceAllUses(res0 + 2, p2);
+  }
+  if (resCount >= 4) {
+    const p3 := try caller.addParameter(contBlock, k3);
+    _ := try caller.replaceAllUses(res0 + 3, p3);
+  }
+
+  // Remap live callee stack slots and wrap unmarked live slots with `SlotStart`/`SlotEnd` for slot coloring.
+  const sc := callee.slotCount();
+  slotMap := try Vec<usize>.withCapacity(a, sc);
+  if (sc > 0) {
+    liveSlots := try computeLiveSlots(a, callee);
+    markedSlots := try computeMarkedSlots(a, callee);
+    const liveSlice := liveSlots.asSlice();
+    const markedSlice := markedSlots.asSlice();
+    wrappedSlots := Vec<usize>.new(a);
+    idx = 0;
+    while (idx < sc) {
+      if (!liveSlice[idx]) {
+        _ := try slotMap.push(NO_INDEX);
+        idx = idx + 1;
+        continue;
+      }
+      const sl := callee.slot(idx);
+      const newSlot := try caller.declareSlot(sl.size, sl.alignment);
+      _ := try slotMap.push(newSlot);
+      if (!markedSlice[idx]) {
+        const endPos := caller.block(callBlock).instructions.len();
+        _ := try caller.insertInstruction(callBlock, endPos, Operation.SlotStart { .slot = newSlot }, Kind.unit(), emptyU64(), callPlace);
+        _ := try wrappedSlots.push(newSlot);
+      }
+      idx = idx + 1;
+    }
+    const wrappedSlice := wrappedSlots.asSlice();
+    idx = 0;
+    while (idx < wrappedSlice.len) {
+      _ := try caller.insertInstruction(contBlock, idx, Operation.SlotEnd { .slot = wrappedSlice[idx] }, Kind.unit(), emptyU64(), callPlace);
+      idx = idx + 1;
+    }
+  }
+
+  // Bracket callees with `DynamicSlot` using `StackSave` / `StackRestore` so VLA memory is reclaimed.
+  const needsStackSave := calleeUsesDynamicSlot(callee);
+  savedSp := none();
+  if (needsStackSave) {
+    const endPos := caller.block(callBlock).instructions.len();
+    const addrKind := caller.addressKind();
+    savedSp = try caller.insertInstruction(callBlock, endPos, Operation.StackSave, addrKind, emptyU64(), callPlace);
+  }
+
+  // Prepare value map for callee arguments, constants, block parameters, and instruction results.
+  const cvCount := callee.valueCount();
+  valMap := try fillVec<u64>(a, cvCount, none());
+
+  const cArgs := callee.arguments.asSlice();
+  const opSlice := callOperands.asSlice();
+  idx = 0;
+  while (idx < cArgs.len) {
+    const argAbi := callee.argumentAbi(idx);
+    if (argAbi.byvalSize != 0) {
+      const bvAlign: u64 = (argAbi.byvalAlignment > 1) ? (u64)argAbi.byvalAlignment : 1ULL;
+      const bvSlot := try caller.declareSlot(argAbi.byvalSize, bvAlign);
+      const startPos := caller.block(callBlock).instructions.len();
+      _ := try caller.insertInstruction(callBlock, startPos, Operation.SlotStart { .slot = bvSlot }, Kind.unit(), emptyU64(), callPlace);
+      const addrKind := caller.addressKind();
+      const bvAddr := try caller.insertInstruction(callBlock, startPos + 1, Operation.SlotAddress { .slot = bvSlot }, addrKind, emptyU64(), callPlace);
+      copyOps: [2]u64 = { bvAddr, opSlice[idx] };
+      _ := try caller.insertInstruction(callBlock, startPos + 2, Operation.CopyBytes { .size = argAbi.byvalSize, .isVolatile = false }, Kind.unit(), copyOps[..], callPlace);
+      _ := try caller.insertInstruction(contBlock, 0, Operation.SlotEnd { .slot = bvSlot }, Kind.unit(), emptyU64(), callPlace);
+      valMap.asMutSlice()[(usize)cArgs[idx]] = bvAddr;
+    } else {
+      valMap.asMutSlice()[(usize)cArgs[idx]] = opSlice[idx];
+    }
+    idx = idx + 1;
+  }
+
+  idx = 0;
+  while (idx < cvCount) {
+    const v := (u64)idx;
+    if (callee.value(v).definition == Definition.Const) {
+      const cloned := try cloneConstant(caller, callee, v);
+      valMap.asMutSlice()[idx] = cloned;
+    }
+    idx = idx + 1;
+  }
+
+  // Allocate caller blocks for every callee block and map block parameters.
+  const cbc := callee.blockCount();
+  blockMap := try Vec<usize>.withCapacity(a, cbc);
+  idx = 0;
+  while (idx < cbc) {
+    const nb := try caller.newBlock();
+    _ := try blockMap.push(nb);
+    const params := callee.block(idx).parameters.asSlice();
+    pi: usize = 0;
+    while (pi < params.len) {
+      const np := try caller.addParameter(nb, callee.kindOf(params[pi]));
+      valMap.asMutSlice()[(usize)params[pi]] = np;
+      pi = pi + 1;
+    }
+    idx = idx + 1;
+  }
+
+  const ciCount := callee.instructionCount();
+  instMap := try fillVec<usize>(a, ciCount, NO_INDEX);
+
+  // Copy instructions and exits in callee RPO order so every definition precedes its uses.
+  cGraph := try SsaGraph.of(a, callee);
+  const rpo := cGraph.reversePostorder();
+  returnCount: usize = 0;
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    const cb := rpo[ri];
+    const nb := blockMap.asSlice()[cb];
+    const cBlk := callee.block(cb);
+    caller.locate(cBlk.startPlace);
+    caller.startBlock(nb);
+    const cInsts := cBlk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < cInsts.len) {
+      const ci := cInsts[ii];
+      const cInst := callee.instruction(ci);
+      if (cInst.removed) {
+        ii = ii + 1;
+        continue;
+      }
+      skipDeadMarker := false;
+      match cInst.operation {
+        Operation.SlotStart { slot } => {
+          if (slot < sc && slotMap.asSlice()[slot] == NO_INDEX) {
+            skipDeadMarker = true;
+          }
+        },
+        Operation.SlotEnd { slot } => {
+          if (slot < sc && slotMap.asSlice()[slot] == NO_INDEX) {
+            skipDeadMarker = true;
+          }
+        },
+        _ => {},
+      };
+      if (skipDeadMarker) {
+        ii = ii + 1;
+        continue;
+      }
+      const cOps := callee.operandsOf(ci);
+      mOps := try Vec<u64>.withCapacity(a, cOps.len);
+      oi: usize = 0;
+      while (oi < cOps.len) {
+        const ov := cOps[oi];
+        const mv := (ov == none()) ? none() : valMap.asSlice()[(usize)ov];
+        _ := try mOps.push(mv);
+        oi = oi + 1;
+      }
+      caller.locate(cInst.place);
+      const newInstIdx := caller.instructionCount();
+      const res := try emitRemappedInstruction(
+        a,
+        caller,
+        callee,
+        cInst,
+        mOps.asSlice(),
+        slotMap.asSlice(),
+        true
+      );
+      caller.setAtomicOrdering(newInstIdx, cInst.atomicOrdering, cInst.atomicFailureOrdering);
+      instMap.asMutSlice()[ci] = newInstIdx;
+      if (cInst.pure) {
+        match cInst.operation {
+          Operation.Call { .. } => { caller.markPureCall(newInstIdx); },
+          Operation.Load { .. } => { caller.markNonTrappingLoad(newInstIdx); },
+          _ => {},
+        };
+      }
+      const rc := cInst.resultCount();
+      rj: usize = 0;
+      while (rj < rc) {
+        valMap.asMutSlice()[(usize)cInst.result + rj] = res + (u64)rj;
+        rj = rj + 1;
+      }
+      ii = ii + 1;
+    }
+
+    caller.locate(cBlk.place);
+    match cBlk.exit {
+      BlockExit.Jump => {
+        const e := &cBlk.edges.asSlice()[0];
+        eargs := Vec<u64>.new(a);
+        const ea := e.arguments.asSlice();
+        k: usize = 0;
+        while (k < ea.len) {
+          _ := try eargs.push(valMap.asSlice()[(usize)ea[k]]);
+          k = k + 1;
+        }
+        _ := try caller.jumpWith(blockMap.asSlice()[e.block], eargs.asSlice());
+      },
+      BlockExit.Branch => {
+        const edges := cBlk.edges.asSlice();
+        a0 := Vec<u64>.new(a);
+        a1 := Vec<u64>.new(a);
+        const ea0 := edges[0].arguments.asSlice();
+        k: usize = 0;
+        while (k < ea0.len) {
+          _ := try a0.push(valMap.asSlice()[(usize)ea0[k]]);
+          k = k + 1;
+        }
+        const ea1 := edges[1].arguments.asSlice();
+        k = 0;
+        while (k < ea1.len) {
+          _ := try a1.push(valMap.asSlice()[(usize)ea1[k]]);
+          k = k + 1;
+        }
+        _ := try caller.branchWithExpecting(
+          valMap.asSlice()[(usize)cBlk.value],
+          blockMap.asSlice()[edges[0].block],
+          a0.asSlice(),
+          blockMap.asSlice()[edges[1].block],
+          a1.asSlice(),
+          cBlk.expected
+        );
+      },
+      BlockExit.Switch => {
+        const edges := cBlk.edges.asSlice();
+        newEdges := Vec<Edge>.new(callerAlloc);
+        ei: usize = 0;
+        while (ei < edges.len) {
+          eargs := Vec<u64>.new(callerAlloc);
+          const ea := edges[ei].arguments.asSlice();
+          k: usize = 0;
+          while (k < ea.len) {
+            _ := try eargs.push(valMap.asSlice()[(usize)ea[k]]);
+            k = k + 1;
+          }
+          edgeVal: Edge = { .block = blockMap.asSlice()[edges[ei].block], .arguments = eargs };
+          _ := try newEdges.push(edgeVal);
+          ei = ei + 1;
+        }
+        casesCopy := Vec<u64>.new(callerAlloc);
+        _ := try vecAppendSlice<u64>(&mut casesCopy, cBlk.cases.asSlice());
+        _ := try caller.unreachable();
+        caller.setSwitch(nb, valMap.asSlice()[(usize)cBlk.value], casesCopy, newEdges);
+      },
+      BlockExit.IndirectBranch => {
+        _ := try caller.trap();
+      },
+      BlockExit.Return => {
+        returnCount = returnCount + 1;
+        if (needsStackSave && savedSp != none()) {
+          _ := try caller.stackRestore(savedSp);
+        }
+        retArgs := Vec<u64>.new(a);
+        if (resCount >= 1) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.value]);
+        }
+        if (resCount >= 2) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.secondValue]);
+        }
+        if (resCount >= 3) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.thirdValue]);
+        }
+        if (resCount >= 4) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.fourthValue]);
+        }
+        _ := try caller.jumpWith(contBlock, retArgs.asSlice());
+      },
+      BlockExit.Trap => {
+        _ := try caller.trap();
+        if (recordTrapOrigins) {
+          // Synthesize a trap-origin entry if `calleeTraps` does not already list this block exit.
+          listed := false;
+          const cTraps := calleeTraps.entries.asSlice();
+          ti: usize = 0;
+          while (ti < cTraps.len) {
+            if (cTraps[ti].block == cb && cTraps[ti].instruction == NO_INDEX) {
+              listed = true;
+              break;
+            }
+            ti = ti + 1;
+          }
+          if (!listed) {
+            _ := try callerTraps.add(nb, NO_INDEX, cBlk.place, callee.name(), callPlace, 1);
+          }
+        }
+      },
+      _ => {
+        _ := try caller.unreachable();
+      },
+    };
+    ri = ri + 1;
+  }
+
+  // Wire `callBlock` to the spliced callee entry block.
+  _ := try caller.setJump(callBlock, blockMap.asSlice()[0], emptyU64());
+
+  // Remap all explicit `calleeTraps` entries into `callerTraps` (§6.4).
+  const cTrapSlice := calleeTraps.entries.asSlice();
+  idx = 0;
+  while (idx < cTrapSlice.len) {
+    const e := &cTrapSlice[idx];
+    const mappedBlock := (e.block == NO_INDEX) ? NO_INDEX : blockMap.asSlice()[e.block];
+    const mappedInst := (e.instruction == NO_INDEX) ? NO_INDEX : instMap.asSlice()[e.instruction];
+    const sym := (e.originSymbol.len() == 0) ? callee.name() : e.originSymbol.asBytes();
+    const site := (e.callSitePlace == 0) ? callPlace : e.callSitePlace;
+    _ := try callerTraps.add(mappedBlock, mappedInst, e.originPlace, sym, site, e.depth + 1);
+    idx = idx + 1;
+  }
+
+  // If the callee never returned (all paths trapped/unreachable), compact away unreachable `contBlock`.
+  if (returnCount == 0) {
+    const beforeBlocks := caller.blockCount();
+    graph := try SsaGraph.of(a, caller);
+    compactMap := try Vec<usize>.withCapacity(a, beforeBlocks);
+    nextIdx: usize = 0;
+    idx = 0;
+    while (idx < beforeBlocks) {
+      if (graph.reaches(idx)) {
+        _ := try compactMap.push(nextIdx);
+        nextIdx = nextIdx + 1;
+      } else {
+        _ := try compactMap.push(NO_INDEX);
+      }
+      idx = idx + 1;
+    }
+    _ := try caller.compact();
+    // Remap `callerTraps` block indices across `compact()`.
+    filtered := TrapOriginTable.empty(callerTraps.allocator());
+    const tSlice := callerTraps.entries.asSlice();
+    idx = 0;
+    while (idx < tSlice.len) {
+      const te := &tSlice[idx];
+      if (te.block == NO_INDEX) {
+        _ := try filtered.add(NO_INDEX, te.instruction, te.originPlace, te.originSymbol.asBytes(), te.callSitePlace, te.depth);
+      } else if (te.block < beforeBlocks) {
+        const nb := compactMap.asSlice()[te.block];
+        if (nb != NO_INDEX) {
+          _ := try filtered.add(nb, te.instruction, te.originPlace, te.originSymbol.asBytes(), te.callSitePlace, te.depth);
+        }
+      }
+      idx = idx + 1;
+    }
+    _ := replace<TrapOriginTable>(callerTraps, filtered);
+  }
+  return .Ok(true);
+}
+
+// ============================================================================
+// Call-Graph Tarjan SCC Computation (§4.4)
+// ============================================================================
+owned struct SccGraph {
+  // For each function `i`, its SCC id `0 .. sccCount - 1` (callees have smaller ids).
+  sccOf: Vec<usize>,
+  // For each SCC `c`, whether it is cyclic (`|SCC| > 1` or has a self-edge).
+  sccCyclic: Vec<bool>,
+  // Flat member list grouped by SCC in reverse-topological order.
+  sccStart: Vec<usize>,
+  sccMembers: Vec<usize>,
+  sccCount: usize,
+};
+
+fn findCandidateBySymbol(candidates: &[InlineCandidate], name: &[u8]) -> usize {
+  i: usize = 0;
+  while (i < candidates.len) {
+    if (sameBytes(candidates[i].function.name(), name)) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return NO_INDEX;
+}
+
+fn computeCallGraphSccs(a: AllocRef, candidates: &[InlineCandidate]) -> Result<SccGraph, AllocError> {
+  const n := candidates.len;
+  // Build adjacency list `adjStart` / `adjTargets` and self-loop flags.
+  adjStart := try Vec<usize>.withCapacity(a, n + 1);
+  adjTargets := Vec<usize>.new(a);
+  selfLoop := try fillVec<bool>(a, n, false);
+
+  u: usize = 0;
+  while (u < n) {
+    _ := try adjStart.push(adjTargets.len());
+    const f := &candidates[u].function;
+    const bc := f.blockCount();
+    b: usize = 0;
+    while (b < bc) {
+      const insts := f.block(b).instructions.asSlice();
+      ii: usize = 0;
+      while (ii < insts.len) {
+        if let Operation.Call { symbol, .. } = f.instruction(insts[ii]).operation {
+          const v := findCandidateBySymbol(candidates, f.symbolName(symbol));
+          if (v != NO_INDEX) {
+            if (v == u) {
+              selfLoop.asMutSlice()[u] = true;
+            }
+            // Avoid duplicate edges from u -> v.
+            const start := adjStart.asSlice()[u];
+            dup := false;
+            k := start;
+            while (k < adjTargets.len()) {
+              if (adjTargets.asSlice()[k] == v) {
+                dup = true;
+                break;
+              }
+              k = k + 1;
+            }
+            if (!dup) {
+              _ := try adjTargets.push(v);
+            }
+          }
+        }
+        ii = ii + 1;
+      }
+      b = b + 1;
+    }
+    u = u + 1;
+  }
+  _ := try adjStart.push(adjTargets.len());
+
+  // Iterative Tarjan's SCC algorithm (no recursion limit risk on deep call graphs).
+  index := try fillVec<usize>(a, n, NO_INDEX);
+  lowlink := try fillVec<usize>(a, n, NO_INDEX);
+  onStack := try fillVec<bool>(a, n, false);
+  sccOf := try fillVec<usize>(a, n, NO_INDEX);
+
+  tarjanStack := Vec<usize>.new(a);
+  dfsNode := Vec<usize>.new(a);
+  dfsEdge := Vec<usize>.new(a);
+  sccStart := Vec<usize>.new(a);
+  sccMembers := Vec<usize>.new(a);
+  sccCyclic := Vec<bool>.new(a);
+  nextIdx: usize = 0;
+  sccCount: usize = 0;
+
+  root: usize = 0;
+  while (root < n) {
+    if (index.asSlice()[root] == NO_INDEX) {
+      index.asMutSlice()[root] = nextIdx;
+      lowlink.asMutSlice()[root] = nextIdx;
+      nextIdx = nextIdx + 1;
+      _ := try tarjanStack.push(root);
+      onStack.asMutSlice()[root] = true;
+      _ := try dfsNode.push(root);
+      _ := try dfsEdge.push(adjStart.asSlice()[root]);
+
+      while (dfsNode.len() > 0) {
+        const top := dfsNode.len() - 1;
+        const cur := dfsNode.asSlice()[top];
+        const curEdge := dfsEdge.asSlice()[top];
+        const edgeEnd := adjStart.asSlice()[cur + 1];
+        if (curEdge < edgeEnd) {
+          dfsEdge.asMutSlice()[top] = curEdge + 1;
+          const nxt := adjTargets.asSlice()[curEdge];
+          if (index.asSlice()[nxt] == NO_INDEX) {
+            index.asMutSlice()[nxt] = nextIdx;
+            lowlink.asMutSlice()[nxt] = nextIdx;
+            nextIdx = nextIdx + 1;
+            _ := try tarjanStack.push(nxt);
+            onStack.asMutSlice()[nxt] = true;
+            _ := try dfsNode.push(nxt);
+            _ := try dfsEdge.push(adjStart.asSlice()[nxt]);
+          } else if (onStack.asSlice()[nxt]) {
+            const nl := index.asSlice()[nxt];
+            if (nl < lowlink.asSlice()[cur]) {
+              lowlink.asMutSlice()[cur] = nl;
+            }
+          }
+        } else {
+          _ := dfsNode.pop();
+          _ := dfsEdge.pop();
+          if (dfsNode.len() > 0) {
+            const parent := dfsNode.asSlice()[dfsNode.len() - 1];
+            const cl := lowlink.asSlice()[cur];
+            if (cl < lowlink.asSlice()[parent]) {
+              lowlink.asMutSlice()[parent] = cl;
+            }
+          }
+          if (lowlink.asSlice()[cur] == index.asSlice()[cur]) {
+            const memberStart := sccMembers.len();
+            _ := try sccStart.push(memberStart);
+            countInScc: usize = 0;
+            hasSelf := false;
+            while (true) {
+              popped: usize = 0;
+              match tarjanStack.pop() {
+                .Some(value) => { popped = value; },
+                .None => { break; },
+              };
+              onStack.asMutSlice()[popped] = false;
+              sccOf.asMutSlice()[popped] = sccCount;
+              _ := try sccMembers.push(popped);
+              if (selfLoop.asSlice()[popped]) {
+                hasSelf = true;
+              }
+              countInScc = countInScc + 1;
+              if (popped == cur) {
+                break;
+              }
+            }
+            _ := try sccCyclic.push(countInScc > 1 || hasSelf);
+            sccCount = sccCount + 1;
+          }
+        }
+      }
+    }
+    root = root + 1;
+  }
+  _ := try sccStart.push(sccMembers.len());
+  out: SccGraph = {
+    .sccOf = sccOf,
+    .sccCyclic = sccCyclic,
+    .sccStart = sccStart,
+    .sccMembers = sccMembers,
+    .sccCount = sccCount,
+  };
+  return .Ok(out);
+}
+
+// ============================================================================
+// Decision Tracking & Module-Level Bottom-Up SCC Inliner
+// ============================================================================
+fn hasSlotAddressOperand(caller: &SsaFunction, callInst: usize) -> bool {
+  const ops := caller.operandsOf(callInst);
+  i: usize = 0;
+  while (i < ops.len) {
+    const v := caller.value(ops[i]);
+    if (v.definition == Definition.InstResult) {
+      if let Operation.SlotAddress { .. } = caller.instruction(v.owner).operation {
+        return true;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn recordDecision(
+  a: AllocRef,
+  reads: &mut Vec<CalleeDecision>,
+  symbol: &[u8],
+  defined: bool,
+  inlined: bool,
+  reason: DeclineReason,
+  digest: u64,
+  sameScc: bool,
+) -> Result<bool, AllocError> {
+  {
+    slice := reads.asMutSlice();
+    i: usize = 0;
+    while (i < slice.len) {
+      if (sameBytes(slice[i].symbol.asBytes(), symbol)) {
+        if (inlined) {
+          slice[i].inlined = true;
+          slice[i].reason = DeclineReason.Inlined;
+        }
+        return .Ok(true);
+      }
+      i = i + 1;
+    }
+  }
+  sym := try ByteBuf.fromSlice(a, symbol);
+  entry: CalleeDecision = {
+    .symbol = sym,
+    .defined = defined,
+    .inlined = inlined,
+    .reason = reason,
+    .digest = digest,
+    .sameScc = sameScc,
+  };
+  return reads.push(entry);
+}
+
+struct ConstArgEval {
+  ok: bool,
+  low: u64,
+  high: u64,
+};
+
+// Evaluates a scalar `ConstantForm.Bits` argument, unwrapping up to 4 pure scalar
+// `Cast.{ZExt, SExt, Trunc, Bitcast}` instructions (e.g. C `int` literals widened via `Cast.SExt`
+// to `size_t` before full `SsaFolding` runs in `prepare`).
+fn evalConstArgBits(f: &SsaFunction, val: u64, depth: usize) -> ConstArgEval {
+  const no: ConstArgEval = { .ok = false, .low = 0, .high = 0 };
+  if (val == none()) {
+    return no;
+  }
+  const kind := f.kindOf(val);
+  if (kind.isVector() || kind.isAddress() || (!kind.isInteger() && !kind.isFloat())
+    || kind.bits == 0 || kind.bits > 64) {
+    return no;
+  }
+  if (f.isBits(val)) {
+    const kc := f.constantOf(val);
+    const low := kind.isInteger() ? masked(kc.low, kind.bits) : kc.low;
+    return (ConstArgEval){ .ok = true, .low = low, .high = kc.high };
+  }
+  if (depth == 0) {
+    return no;
+  }
+  const prod := f.producerOf(val);
+  if (prod == NO_INDEX) {
+    return no;
+  }
+  const inst := f.instruction(prod);
+  if (inst.removed) {
+    return no;
+  }
+  if let Operation.Cast { operation } = inst.operation {
+    const ops := f.operandsOf(prod);
+    if (ops.len != 1) {
+      return no;
+    }
+    const src := ops[0];
+    const srcKind := f.kindOf(src);
+    const inner := evalConstArgBits(f, src, depth - 1);
+    if (!inner.ok) {
+      return no;
+    }
+    if (operation == Cast.ZExt && kind.isInteger() && srcKind.isInteger() && srcKind.bits <= kind.bits) {
+      return (ConstArgEval){ .ok = true, .low = masked(inner.low, srcKind.bits), .high = 0 };
+    }
+    if (operation == Cast.SExt && kind.isInteger() && srcKind.isInteger() && srcKind.bits <= kind.bits) {
+      const raw := masked(inner.low, srcKind.bits);
+      const signBit := 1ULL << (u32)(srcKind.bits - 1);
+      const ext := ((raw & signBit) != 0) ? (raw | (~masked(~(u64)0, srcKind.bits))) : raw;
+      return (ConstArgEval){ .ok = true, .low = masked(ext, kind.bits), .high = 0 };
+    }
+    if (operation == Cast.Trunc && kind.isInteger() && srcKind.isInteger() && kind.bits <= srcKind.bits) {
+      return (ConstArgEval){ .ok = true, .low = masked(inner.low, kind.bits), .high = 0 };
+    }
+    if (operation == Cast.Bitcast && srcKind.bits == kind.bits) {
+      const low := kind.isInteger() ? masked(inner.low, kind.bits) : inner.low;
+      return (ConstArgEval){ .ok = true, .low = low, .high = inner.high };
+    }
+  }
+  return no;
+}
+
+// Propagates uniform scalar `ConstantForm.Bits` call-site arguments into non-exported,
+// non-address-taken, non-variadic internal callees (handling self-recursive invariant pass-through
+// and up to 4 transitive rounds) without altering callee ABI/signatures. Returns a per-candidate
+// specialization hash (`0` when unspecialized) for `BodyCache` key invalidation.
+fn propagateInternalConstArgs(
+  a: AllocRef,
+  candidates: &mut Vec<InlineCandidate>,
+  addrTaken: &[bool],
+  callSiteCounts: &[usize],
+) -> Result<Vec<u64>, AllocError> {
+  const n := candidates.len();
+  hashes := try fillVec<u64>(a, n, 0);
+  if (n == 0) {
+    return .Ok(hashes);
+  }
+
+  // Zero-alloc fast exit: skip if any candidate uses inline asm (conservatively might reference a
+  // local symbol by raw name) or if no internal non-address-taken callee with scalar params exists.
+  anyEligible := false;
+  {
+    const candSlice0 := candidates.asSlice();
+    ci0: usize = 0;
+    while (ci0 < n) {
+      const f0 := &candSlice0[ci0].function;
+      if (f0.asmCount() > 0) {
+        return .Ok(hashes);
+      }
+      if (candSlice0[ci0].internal && !addrTaken[ci0] && callSiteCounts[ci0] > 0
+        && !f0.variadic && !f0.hasReturnsTwice() && f0.blockCount() > 0
+        && f0.arguments.len() > 0) {
+        anyEligible = true;
+      }
+      ci0 = ci0 + 1;
+    }
+  }
+  if (!anyEligible) {
+    return .Ok(hashes);
+  }
+
+  // Build flat CSR parameter index table across all `n` candidates.
+  paramStart := try Vec<usize>.withCapacity(a, n + 1);
+  totalParams: usize = 0;
+  {
+    const candSlice := candidates.asSlice();
+    ci: usize = 0;
+    while (ci < n) {
+      _ := try paramStart.push(totalParams);
+      totalParams = totalParams + candSlice[ci].function.arguments.len();
+      ci = ci + 1;
+    }
+  }
+  _ := try paramStart.push(totalParams);
+  if (totalParams == 0) {
+    return .Ok(hashes);
+  }
+
+  eligible := try fillVec<bool>(a, totalParams, false);
+  appliedState := try fillVec<u8>(a, totalParams, 0);
+  appliedLow := try fillVec<u64>(a, totalParams, 0);
+  appliedHigh := try fillVec<u64>(a, totalParams, 0);
+  pState := try fillVec<u8>(a, totalParams, 2);
+  pLow := try fillVec<u64>(a, totalParams, 0);
+  pHigh := try fillVec<u64>(a, totalParams, 0);
+
+  anyParamEligible := false;
+  {
+    const candSlice := candidates.asSlice();
+    ci: usize = 0;
+    while (ci < n) {
+      const f := &candSlice[ci].function;
+      if (candSlice[ci].internal && !addrTaken[ci] && callSiteCounts[ci] > 0
+        && !f.variadic && !f.hasReturnsTwice() && f.blockCount() > 0) {
+        const cStart := paramStart.asSlice()[ci];
+        const args := f.arguments.asSlice();
+        p: usize = 0;
+        while (p < args.len) {
+          const pKind := f.kindOf(args[p]);
+          const okKind := !pKind.isVector() && !pKind.isAddress()
+          && (pKind.isInteger() || pKind.isFloat())
+          && pKind.bits > 0 && pKind.bits <= 64;
+          if (okKind && f.argumentAbi(p).byvalSize == 0) {
+            eligible.asMutSlice()[cStart + p] = true;
+            anyParamEligible = true;
+          }
+          p = p + 1;
+        }
+      }
+      ci = ci + 1;
+    }
+  }
+  if (!anyParamEligible) {
+    return .Ok(hashes);
+  }
+
+  const eligSlice := eligible.asSlice();
+  const pStartSlice := paramStart.asSlice();
+  round: usize = 0;
+  while (round < 4) {
+    // Reset non-applied eligible parameters to `Unseen` (`0`).
+    slot: usize = 0;
+    while (slot < totalParams) {
+      if (eligSlice[slot] && appliedState.asSlice()[slot] == 0) {
+        pState.asMutSlice()[slot] = 0;
+      } else {
+        pState.asMutSlice()[slot] = 2;
+      }
+      slot = slot + 1;
+    }
+
+    // Scan every direct `Operation.Call` site across every candidate in the module.
+    {
+      const candSlice := candidates.asSlice();
+      callerIdx: usize = 0;
+      while (callerIdx < n) {
+        const caller := &candSlice[callerIdx].function;
+        const bc := caller.blockCount();
+        b: usize = 0;
+        while (b < bc) {
+          const insts := caller.block(b).instructions.asSlice();
+          ii: usize = 0;
+          while (ii < insts.len) {
+            const id := insts[ii];
+            const inst := caller.instruction(id);
+            if (!inst.removed) {
+              if let Operation.Call { symbol, fixed, abi, .. } = inst.operation {
+                const calleeIdx := findCandidateBySymbol(candSlice, caller.symbolName(symbol));
+                if (calleeIdx != NO_INDEX) {
+                  const cStart := pStartSlice[calleeIdx];
+                  const cEnd := pStartSlice[calleeIdx + 1];
+                  const pCount := cEnd - cStart;
+                  if (pCount > 0) {
+                    const callee := &candSlice[calleeIdx].function;
+                    const ops := caller.operandsOf(id);
+                    const cArgs := callee.arguments.asSlice();
+                    if (fixed != NO_INDEX || ops.len != pCount) {
+                      p: usize = 0;
+                      while (p < pCount) {
+                        pState.asMutSlice()[cStart + p] = 2;
+                        p = p + 1;
+                      }
+                    } else {
+                      const hasAbi := abi != NO_INDEX && abi < caller.callAbiCount();
+                      p: usize = 0;
+                      while (p < pCount) {
+                        const ps := cStart + p;
+                        if (pState.asSlice()[ps] != 2) {
+                          okParam := true;
+                          if (hasAbi) {
+                            const callAbis := caller.callParameterAbisOf(abi);
+                            if (p < callAbis.len && callAbis[p].byvalSize != 0) {
+                              okParam = false;
+                            }
+                          }
+                          const arg := ops[p];
+                          const cParam := cArgs[p];
+                          const cKind := callee.kindOf(cParam);
+                          if (!okParam || !caller.kindOf(arg).equals(cKind)) {
+                            pState.asMutSlice()[ps] = 2;
+                          } else if (callerIdx == calleeIdx && arg == cParam) {
+                            // Self-recursive invariant pass-through leaves the lattice state unchanged.
+                          } else {
+                            const ev := evalConstArgBits(caller, arg, 4);
+                            if (!ev.ok) {
+                              pState.asMutSlice()[ps] = 2;
+                            } else {
+                              const curSt := pState.asSlice()[ps];
+                              if (curSt == 0) {
+                                pState.asMutSlice()[ps] = 1;
+                                pLow.asMutSlice()[ps] = ev.low;
+                                pHigh.asMutSlice()[ps] = ev.high;
+                              } else if (pLow.asSlice()[ps] != ev.low || pHigh.asSlice()[ps] != ev.high) {
+                                pState.asMutSlice()[ps] = 2;
+                              }
+                            }
+                          }
+                        }
+                        p = p + 1;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            ii = ii + 1;
+          }
+          b = b + 1;
+        }
+        callerIdx = callerIdx + 1;
+      }
+    }
+
+    // Replace all uses of every newly constant parameter inside its callee.
+    roundChanged := false;
+    ci: usize = 0;
+    while (ci < n) {
+      const cStart := pStartSlice[ci];
+      const cEnd := pStartSlice[ci + 1];
+      const pCount := cEnd - cStart;
+      hasConst := false;
+      p: usize = 0;
+      while (p < pCount) {
+        if (pState.asSlice()[cStart + p] == 1) {
+          hasConst = true;
+          break;
+        }
+        p = p + 1;
+      }
+      if (hasConst) {
+        candMut := candidates.asMutSlice();
+        f := &mut candMut[ci].function;
+        uses := try f.useCounts();
+        const usesSlice := uses.asSlice();
+        replParams := Vec<u64>.new(a);
+        replConsts := Vec<u64>.new(a);
+        p = 0;
+        while (p < pCount) {
+          const ps := cStart + p;
+          if (pState.asSlice()[ps] == 1) {
+            const paramVal := f.arguments.asSlice()[p];
+            const pIdx := (usize)paramVal;
+            if (pIdx < usesSlice.len && usesSlice[pIdx] > 0) {
+              const pKind := f.kindOf(paramVal);
+              const low := pLow.asSlice()[ps];
+              const high := pHigh.asSlice()[ps];
+              const cVal := try f.exactConstant(pKind, low, high);
+              _ := try replParams.push(paramVal);
+              _ := try replConsts.push(cVal);
+              appliedState.asMutSlice()[ps] = 1;
+              appliedLow.asMutSlice()[ps] = low;
+              appliedHigh.asMutSlice()[ps] = high;
+            }
+          }
+          p = p + 1;
+        }
+        const rLen := replParams.len();
+        if (rLen > 0) {
+          const vc := f.valueCount();
+          sub := try fillVec<u64>(a, vc, none());
+          ri: usize = 0;
+          while (ri < rLen) {
+            sub.asMutSlice()[(usize)replParams.asSlice()[ri]] = replConsts.asSlice()[ri];
+            ri = ri + 1;
+          }
+          f.substitute(&mut sub);
+          roundChanged = true;
+        }
+      }
+      ci = ci + 1;
+    }
+    if (!roundChanged) {
+      break;
+    }
+    round = round + 1;
+  }
+
+  // Compute deterministic per-candidate specialization hashes for `BodyCache` invalidation.
+  {
+    const candSliceFinal := candidates.asSlice();
+    ci: usize = 0;
+    while (ci < n) {
+      const cStart := pStartSlice[ci];
+      const cEnd := pStartSlice[ci + 1];
+      const pCount := cEnd - cStart;
+      const f := &candSliceFinal[ci].function;
+      h: u64 = 0xcbf29ce484222325ULL;
+      anyApplied := false;
+      p: usize = 0;
+      while (p < pCount) {
+        const ps := cStart + p;
+        if (appliedState.asSlice()[ps] == 1) {
+          anyApplied = true;
+          const paramVal := f.arguments.asSlice()[p];
+          h = combineHash(h, (u64)p);
+          h = hashKind(h, f.kindOf(paramVal));
+          h = combineHash(h, appliedLow.asSlice()[ps]);
+          h = combineHash(h, appliedHigh.asSlice()[ps]);
+        }
+        p = p + 1;
+      }
+      if (anyApplied) {
+        if (h == 0) {
+          h = 1;
+        }
+        hashes.asMutSlice()[ci] = h;
+      }
+      ci = ci + 1;
+    }
+  }
+  return .Ok(hashes);
+}
+
+struct ModuleCallEval {
+  reason: DeclineReason,
+  slotBytes: u64,
+};
+
+fn evaluateModuleCallSite(
+  candidates: &[InlineCandidate],
+  sccSnapshots: &[SsaFunction],
+  addrTaken: &[bool],
+  callSiteCounts: &[usize],
+  coldBlocks: &[bool],
+  loopBlocks: &[bool],
+  callerIdx: usize,
+  calleeIdx: usize,
+  instId: usize,
+  callBlk: usize,
+  sameScc: bool,
+  snapPos: usize,
+  calleeHint: InlineHint,
+  addedStackBytes: u64,
+  budget: &InlineBudget,
+) -> ModuleCallEval {
+  const callerRef := &candidates[callerIdx].function;
+  const calleeRef := (sameScc && snapPos != NO_INDEX)
+  ? &sccSnapshots[snapPos]
+  : &candidates[calleeIdx].function;
+
+  // Safety check.
+  const safety := checkSafety(callerRef, instId, calleeRef, calleeHint);
+  if (safety != DeclineReason.Inlined) {
+    return (ModuleCallEval){ .reason = safety, .slotBytes = 0 };
+  }
+
+  // Cold-block check (skip heuristic inlining in cold trap/error blocks).
+  const isCold := callBlk < coldBlocks.len && coldBlocks[callBlk];
+  if (budget.skipColdBlocks && isCold && calleeHint != InlineHint.Always) {
+    return (ModuleCallEval){ .reason = DeclineReason.ColdBlock, .slotBytes = 0 };
+  }
+
+  // Caller growth & stack growth hard caps.
+  const callerHeld := callerRef.heldCount();
+  const calleeHeld := calleeRef.heldCount();
+  if (calleeHeld > budget.smallCalleeInstructions && callerHeld + calleeHeld > budget.maxCallerInstructions) {
+    return (ModuleCallEval){ .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 };
+  }
+  // A small callee's slots hold its parameters and locals, which promotion removes; still
+  // bound giant `byval` parameter copies against `maxStackGrowthBytes`.
+  const slotBytes := (calleeHeld > budget.smallCalleeInstructions)
+  ? calleeStackBytes(calleeRef)
+  : calleeByvalBytes(calleeRef);
+  if (addedStackBytes + slotBytes > budget.maxStackGrowthBytes) {
+    return (ModuleCallEval){ .reason = DeclineReason.StackGrowthCap, .slotBytes = 0 };
+  }
+
+  // Cost model evaluation.
+  const cost := estimateCalleeCost(calleeRef);
+  thresh := (calleeHint == InlineHint.Always) ? budget.alwaysThreshold : budget.threshold;
+  if (calleeHint != InlineHint.Always) {
+    if (calleeHint == InlineHint.Hint) {
+      thresh = thresh + 80;
+    }
+    if (!sameScc && candidates[calleeIdx].internal && !addrTaken[calleeIdx]) {
+      const siteCount := callSiteCounts[calleeIdx];
+      if (siteCount == 1) {
+        thresh = thresh + 160;
+      } else if (siteCount <= 3 && hasSlotAddressOperand(callerRef, instId)) {
+        thresh = thresh + 120;
+      }
+    }
+    if (callBlk < loopBlocks.len && loopBlocks[callBlk]) {
+      thresh = thresh + budget.loopBonus;
+    }
+    if (calleeRef.blockCount() == 1) {
+      thresh = thresh + budget.singleBlockBonus;
+    }
+    if (hasSlotAddressOperand(callerRef, instId)) {
+      thresh = thresh + 40;
+    }
+    const ops := callerRef.operandsOf(instId);
+    oi: usize = 0;
+    while (oi < ops.len) {
+      if (callerRef.isConstant(ops[oi])) {
+        thresh = thresh + budget.constantArgBonus;
+      }
+      oi = oi + 1;
+    }
+  }
+  if (cost > thresh) {
+    return (ModuleCallEval){ .reason = DeclineReason.CostExceeded, .slotBytes = 0 };
+  }
+  return (ModuleCallEval){ .reason = DeclineReason.Inlined, .slotBytes = slotBytes };
+}
+
+fn cloneModuleCallee(
+  a: AllocRef,
+  candidates: &[InlineCandidate],
+  sccSnapshots: &[SsaFunction],
+  sameScc: bool,
+  snapPos: usize,
+  calleeIdx: usize,
+) -> Result<SsaFunction, AllocError> {
+  if (sameScc && snapPos != NO_INDEX) {
+    return cloneSsaFunction(a, &sccSnapshots[snapPos]);
+  }
+  return cloneSsaFunction(a, &candidates[calleeIdx].function);
+}
+
+fn cloneModuleCalleeTraps(
+  a: AllocRef,
+  candidates: &[InlineCandidate],
+  sccTrapSnapshots: &[TrapOriginTable],
+  sameScc: bool,
+  snapPos: usize,
+  calleeIdx: usize,
+) -> Result<TrapOriginTable, AllocError> {
+  if (sameScc && snapPos != NO_INDEX) {
+    return sccTrapSnapshots[snapPos].clone(a);
+  }
+  return candidates[calleeIdx].trapOrigins.clone(a);
+}
+
+/// Runs bottom-up SCC-ordered SSA inlining across `candidates` under `budget`.
+///
+/// - Acyclic callees are inlined before callers; callers record each consulted callee's
+///   **post-inlining** SSA digest (`§4.4`).
+/// - Mutually recursive cycles are processed as one SCC; intra-SCC callees are consulted from
+///   their **pre-inlining** snapshots and record **pre-inlining** digests (`§4.4`).
+/// - Returns [`InlineModuleResult`] with exact [`InlinerDecisions`] for every function.
+pub fn inlineModule(
+  a: AllocRef,
+  candidates: &mut Vec<InlineCandidate>,
+  budget: InlineBudget,
+) -> Result<InlineModuleResult, AllocError> {
+  const n := candidates.len();
+  scc := try computeCallGraphSccs(a, candidates.asSlice());
+
+  // Count direct call sites and address-taken symbols across the module so single-callsite
+  // internal (`static`) callees receive a zero-growth inlining bonus and constant-arg propagation.
+  callSiteCounts := try fillVec<usize>(a, n, 0);
+  addrTaken := try Vec<bool>.withCapacity(a, n);
+  {
+    const candSlice := candidates.asSlice();
+    initIdx: usize = 0;
+    while (initIdx < n) {
+      _ := try addrTaken.push(candSlice[initIdx].addressTaken);
+      initIdx = initIdx + 1;
+    }
+    scanIdx: usize = 0;
+    while (scanIdx < n) {
+      const f := &candSlice[scanIdx].function;
+      const bc := f.blockCount();
+      b: usize = 0;
+      while (b < bc) {
+        const blk := f.block(b);
+        const insts := blk.instructions.asSlice();
+        ii: usize = 0;
+        while (ii < insts.len) {
+          const id := insts[ii];
+          const inst := f.instruction(id);
+          if (!inst.removed) {
+            if let Operation.Call { symbol, .. } = inst.operation {
+              const ci := findCandidateBySymbol(candSlice, f.symbolName(symbol));
+              if (ci != NO_INDEX) {
+                const prevCount := callSiteCounts.asSlice()[ci];
+                callSiteCounts.asMutSlice()[ci] = prevCount + 1;
+              }
+            }
+            const ops := f.operandsOf(id);
+            oi: usize = 0;
+            while (oi < ops.len) {
+              if (f.isConstant(ops[oi])) {
+                const kc := f.constantOf(ops[oi]);
+                if (kc.form == ConstantForm.Symbol) {
+                  const ci := findCandidateBySymbol(candSlice, f.symbolName(kc.symbol));
+                  if (ci != NO_INDEX) {
+                    addrTaken.asMutSlice()[ci] = true;
+                  }
+                }
+              }
+              oi = oi + 1;
+            }
+          }
+          ii = ii + 1;
+        }
+        exitVals: [4]u64 = { blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue };
+        xvi: usize = 0;
+        while (xvi < 4) {
+          const xv := exitVals[xvi];
+          if (xv != none() && f.isConstant(xv)) {
+            const kc := f.constantOf(xv);
+            if (kc.form == ConstantForm.Symbol) {
+              const ci := findCandidateBySymbol(candSlice, f.symbolName(kc.symbol));
+              if (ci != NO_INDEX) {
+                addrTaken.asMutSlice()[ci] = true;
+              }
+            }
+          }
+          xvi = xvi + 1;
+        }
+        const edges := blk.edges.asSlice();
+        ei: usize = 0;
+        while (ei < edges.len) {
+          const args := edges[ei].arguments.asSlice();
+          ai: usize = 0;
+          while (ai < args.len) {
+            if (f.isConstant(args[ai])) {
+              const kc := f.constantOf(args[ai]);
+              if (kc.form == ConstantForm.Symbol) {
+                const ci := findCandidateBySymbol(candSlice, f.symbolName(kc.symbol));
+                if (ci != NO_INDEX) {
+                  addrTaken.asMutSlice()[ci] = true;
+                }
+              }
+            }
+            ai = ai + 1;
+          }
+          ei = ei + 1;
+        }
+        b = b + 1;
+      }
+      scanIdx = scanIdx + 1;
+    }
+  }
+
+  // Propagate uniform constant arguments into non-address-taken internal callees before
+  // snapshotting pre-inlining digests and running SCC inlining.
+  constArgHashes := try propagateInternalConstArgs(
+    a,
+    candidates,
+    addrTaken.asSlice(),
+    callSiteCounts.asSlice()
+  );
+
+  // Snapshot pre-inlining digests for all functions.
+  preDigests := try Vec<u64>.withCapacity(a, n);
+  postDigests := try Vec<u64>.withCapacity(a, n);
+  decisions := try Vec<InlinerDecisions>.withCapacity(a, n);
+  {
+    const candSlice := candidates.asSlice();
+    i: usize = 0;
+    while (i < n) {
+      const d := computeSsaDigest(&candSlice[i].function);
+      _ := try preDigests.push(d);
+      _ := try postDigests.push(d);
+      const sid := scc.sccOf.asSlice()[i];
+      callerName := try ByteBuf.fromSlice(a, candSlice[i].function.name());
+      dec: InlinerDecisions = {
+        .caller = callerName,
+        .sccId = sid,
+        .inCycle = scc.sccCyclic.asSlice()[sid],
+        .preDigest = d,
+        .postDigest = d,
+        .inlinedCallCount = 0,
+        .constArgHash = constArgHashes.asSlice()[i],
+        .reads = Vec<CalleeDecision>.new(a),
+      };
+      _ := try decisions.push(dec);
+      i = i + 1;
+    }
+  }
+
+  totalInlined: usize = 0;
+  c: usize = 0;
+  while (c < scc.sccCount) {
+    const mStart := scc.sccStart.asSlice()[c];
+    const mEnd := scc.sccStart.asSlice()[c + 1];
+    const isCyclic := scc.sccCyclic.asSlice()[c];
+
+    // For a cyclic SCC, snapshot pre-inlining copies of all SCC members so intra-SCC inlining
+    // reads pre-inlining SSA and pre-inlining digests (§4.4).
+    sccSnapshots := Vec<SsaFunction>.new(a);
+    sccTrapSnapshots := Vec<TrapOriginTable>.new(a);
+    if (isCyclic) {
+      const candSlice := candidates.asSlice();
+      m := mStart;
+      while (m < mEnd) {
+        const memberIdx := scc.sccMembers.asSlice()[m];
+        _ := try sccSnapshots.push(try cloneSsaFunction(a, &candSlice[memberIdx].function));
+        _ := try sccTrapSnapshots.push(try candSlice[memberIdx].trapOrigins.clone(a));
+        m = m + 1;
+      }
+    }
+
+    m := mStart;
+    while (m < mEnd) {
+      const callerIdx := scc.sccMembers.asSlice()[m];
+      addedStackBytes: u64 = 0;
+      inlinedHere: usize = 0;
+      depth: usize = 0;
+
+      // Iterative rounds up to `budget.maxDepth` to catch newly exposed calls after splicing.
+      while (depth < budget.maxDepth) {
+        graph := try SsaGraph.of(a, &candidates.asSlice()[callerIdx].function);
+        coldBlocks := try computeColdBlocks(a, &candidates.asSlice()[callerIdx].function, &graph);
+        loopBlocks := try computeLoopBlocks(a, &candidates.asSlice()[callerIdx].function, &graph);
+
+        // Collect all non-removed direct call instructions in current caller.
+        callInsts := Vec<usize>.new(a);
+        {
+          const callerRef := &candidates.asSlice()[callerIdx].function;
+          const bc := callerRef.blockCount();
+          b: usize = 0;
+          while (b < bc) {
+            const insts := callerRef.block(b).instructions.asSlice();
+            ii: usize = 0;
+            while (ii < insts.len) {
+              if let Operation.Call { .. } = callerRef.instruction(insts[ii]).operation {
+                _ := try callInsts.push(insts[ii]);
+              }
+              ii = ii + 1;
+            }
+            b = b + 1;
+          }
+        }
+
+        splicedInRound := false;
+        const callSlice := callInsts.asSlice();
+        ci: usize = 0;
+        while (ci < callSlice.len) {
+          const instId := callSlice[ci];
+          if (candidates.asSlice()[callerIdx].function.instruction(instId).removed) {
+            ci = ci + 1;
+            continue;
+          }
+          const callBlk := candidates.asSlice()[callerIdx].function.instruction(instId).block;
+          symIdx := NO_INDEX;
+          if let Operation.Call { symbol, .. } = candidates.asSlice()[callerIdx].function.instruction(instId).operation {
+            symIdx = symbol;
+          }
+          if (symIdx == NO_INDEX) {
+            ci = ci + 1;
+            continue;
+          }
+          calleeName := try ByteBuf.fromSlice(a, candidates.asSlice()[callerIdx].function.symbolName(symIdx));
+          const calleeIdx := findCandidateBySymbol(candidates.asSlice(), calleeName.asBytes());
+          if (calleeIdx == NO_INDEX) {
+            decSlice := decisions.asMutSlice();
+            _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), false, false, DeclineReason.NoDefinition, 0, false);
+            ci = ci + 1;
+            continue;
+          }
+
+          const sameScc := scc.sccOf.asSlice()[calleeIdx] == c;
+          const calleeDigest := sameScc ? preDigests.asSlice()[calleeIdx] : postDigests.asSlice()[calleeIdx];
+          const calleeHint := candidates.asSlice()[calleeIdx].hint;
+
+          // Do not self-inline directly into self; intra-SCC non-self calls allowed once (depth == 0)
+          // from pre-inlining snapshot, and calls to recursive callees (`calleeInCycle`) from an
+          // external caller are capped at `depth == 0` (at most 1 level) to prevent exponential 2^D
+          // tree-recursion blowup and spill frames.
+          const calleeInCycle := scc.sccCyclic.asSlice()[scc.sccOf.asSlice()[calleeIdx]];
+          if (calleeIdx == callerIdx || ((sameScc || calleeInCycle) && depth > 0)) {
+            decSlice := decisions.asMutSlice();
+            _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, DeclineReason.RecursiveCap, calleeDigest, sameScc);
+            ci = ci + 1;
+            continue;
+          }
+
+          snapPos := NO_INDEX;
+          if (sameScc) {
+            sm := mStart;
+            while (sm < mEnd) {
+              if (scc.sccMembers.asSlice()[sm] == calleeIdx) {
+                snapPos = sm - mStart;
+                break;
+              }
+              sm = sm + 1;
+            }
+          }
+
+          const evalRes := evaluateModuleCallSite(
+            candidates.asSlice(),
+            sccSnapshots.asSlice(),
+            addrTaken.asSlice(),
+            callSiteCounts.asSlice(),
+            coldBlocks.asSlice(),
+            loopBlocks.asSlice(),
+            callerIdx,
+            calleeIdx,
+            instId,
+            callBlk,
+            sameScc,
+            snapPos,
+            calleeHint,
+            addedStackBytes,
+            &budget
+          );
+          if (evalRes.reason != DeclineReason.Inlined) {
+            decSlice := decisions.asMutSlice();
+            _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc);
+            ci = ci + 1;
+            continue;
+          }
+
+          // Clone callee (needed to avoid aliasing `candidates[callerIdx]` and `candidates[calleeIdx]`).
+          calleeCopy := try cloneModuleCallee(a, candidates.asSlice(), sccSnapshots.asSlice(), sameScc, snapPos, calleeIdx);
+          calleeTrapsCopy := try cloneModuleCalleeTraps(a, candidates.asSlice(), sccTrapSnapshots.asSlice(), sameScc, snapPos, calleeIdx);
+
+          spliced := false;
+          {
+            candSliceMut := candidates.asMutSlice();
+            spliced = try inlineSingleCall(
+              a,
+              &mut candSliceMut[callerIdx].function,
+              &mut candSliceMut[callerIdx].trapOrigins,
+              instId,
+              &calleeCopy,
+              &calleeTrapsCopy,
+              budget.recordTrapOrigins
+            );
+          }
+          if (spliced) {
+            addedStackBytes = addedStackBytes + evalRes.slotBytes;
+            inlinedHere = inlinedHere + 1;
+            totalInlined = totalInlined + 1;
+            splicedInRound = true;
+            {
+              decSlice := decisions.asMutSlice();
+              _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, true, DeclineReason.Inlined, calleeDigest, sameScc);
+            }
+            // Recompute CFG/cold/loop facts after splitting `callBlock` while continuing this pass.
+            nextGraph := try SsaGraph.of(a, &candidates.asSlice()[callerIdx].function);
+            coldBlocks = try computeColdBlocks(a, &candidates.asSlice()[callerIdx].function, &nextGraph);
+            loopBlocks = try computeLoopBlocks(a, &candidates.asSlice()[callerIdx].function, &nextGraph);
+          }
+          ci = ci + 1;
+        }
+        if (!splicedInRound) {
+          break;
+        }
+        depth = depth + 1;
+      }
+
+      const postD := computeSsaDigest(&candidates.asSlice()[callerIdx].function);
+      postDigests.asMutSlice()[callerIdx] = postD;
+      {
+        decSlice := decisions.asMutSlice();
+        decSlice[callerIdx].postDigest = postD;
+        decSlice[callerIdx].inlinedCallCount = inlinedHere;
+      }
+      m = m + 1;
+    }
+    c = c + 1;
+  }
+
+  result: InlineModuleResult = {
+    .decisions = decisions,
+    .totalInlined = totalInlined,
+    .sccCount = scc.sccCount,
+  };
+  return .Ok(result);
+}
+
+// ============================================================================
+// Immutable Read-Only SSA Callee Pool for Parallel Two-Stage Direct Emission (§6.4)
+// ============================================================================
+/// One pre-analyzed, immutable callee stored in [`SsaInlinePool`] for lock-free concurrent
+/// inlining across parallel direct-emission workers.
+pub owned struct PoolCallee {
+  pub function: SsaFunction,
+  /// Non-framed `DataObject`s (e.g. content-addressed `silk.string.*` trap site labels and
+  /// constants) owned by this callee's lowered unit.
+  pub objects: Vec<DataObject>,
+  pub hint: InlineHint,
+  pub trapOrigins: TrapOriginTable,
+  pub packageName: ByteBuf,
+  pub cost: i64,
+  pub stackBytes: u64,
+  pub instCount: usize,
+  pub blockCount: usize,
+  pub hasDynamicSlot: bool,
+  pub hasFrameAddr: bool,
+  pub hasReturnsTwice: bool,
+  pub hasByvalParam: bool,
+  pub isLeaf: bool,
+  pub isSelfRecursive: bool,
+  pub hasReturn: bool,
+  pub rpo: Vec<usize>,
+  pub liveSlots: Vec<bool>,
+  pub markedSlots: Vec<bool>,
+};
+
+/// Immutable, symbol-indexed pool of raw lowered SSA callees shared read-only across Stage-2
+/// parallel emission workers (§6.4).
+pub owned struct SsaInlinePool {
+  _alloc: AllocRef,
+  pub callees: Vec<PoolCallee>,
+  buckets: Vec<usize>,
+  next: Vec<usize>,
+};
+
+fn calleeHasFrameAddress(callee: &SsaFunction) -> bool {
+  if (callee.hasIndirectBranch()) {
+    return true;
+  }
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := callee.block(b).instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      if let Operation.FrameAddress = callee.instruction(insts[ii]).operation {
+        return true;
+      }
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+  return false;
+}
+
+fn calleeHasByval(callee: &SsaFunction) -> bool {
+  const ac := callee.arguments.len();
+  i: usize = 0;
+  while (i < ac) {
+    if (callee.argumentAbi(i).byvalSize != 0) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn calleeHasReturn(callee: &SsaFunction, rpo: &[usize]) -> bool {
+  i: usize = 0;
+  while (i < rpo.len) {
+    if (callee.block(rpo[i]).exit == BlockExit.Return) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn calleeIsSelfRecursive(callee: &SsaFunction) -> bool {
+  const selfName := callee.name();
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const blk := callee.block(b);
+    if (blk.exit == BlockExit.Trap) {
+      b = b + 1;
+      continue;
+    }
+    const insts := blk.instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      if let Operation.Call { symbol, .. } = callee.instruction(insts[i]).operation {
+        if (sameBytes(callee.symbolName(symbol), selfName)) {
+          return true;
+        }
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return false;
+}
+
+fn calleeIsLeaf(callee: &SsaFunction) -> bool {
+  const bc := callee.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const blk := callee.block(b);
+    // Ignore diagnostic trap-report calls inside cold `BlockExit.Trap` blocks.
+    if (blk.exit == BlockExit.Trap) {
+      b = b + 1;
+      continue;
+    }
+    const insts := blk.instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      match callee.instruction(insts[i]).operation {
+        Operation.Call { .. } => { return false; },
+        Operation.CallIndirect { .. } => { return false; },
+        _ => {},
+      };
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return true;
+}
+
+/// Builds one pre-analyzed [`PoolCallee`] from a finished raw `SsaFunction` and its non-framed
+/// `DataObject`s. Safe to call in parallel across Stage-1 worker threads.
+pub fn buildPoolCallee(
+  a: AllocRef,
+  function: SsaFunction,
+  objects: Vec<DataObject>,
+  hint: InlineHint,
+  trapOrigins: TrapOriginTable,
+  packageName: &[u8],
+) -> Result<PoolCallee, AllocError> {
+  const cost := estimateCalleeCost(&function);
+  liveSlots := try computeLiveSlots(a, &function);
+  const stackBytes := liveSlotBytes(&function, liveSlots.asSlice()) + calleeByvalBytes(&function);
+  const instCount := function.heldCount();
+  const blockCount := function.blockCount();
+  const hasDynamicSlot := calleeUsesDynamicSlot(&function);
+  const hasFrameAddr := calleeHasFrameAddress(&function);
+  const hasReturnsTwice := function.hasReturnsTwice();
+  const hasByvalParam := calleeHasByval(&function);
+  const isLeaf := calleeIsLeaf(&function);
+  const isSelfRecursive := !isLeaf && calleeIsSelfRecursive(&function);
+  graph := try SsaGraph.of(a, &function);
+  rpo := Vec<usize>.new(a);
+  _ := try vecAppendSlice<usize>(&mut rpo, graph.reversePostorder());
+  const hasReturn := calleeHasReturn(&function, rpo.asSlice());
+  markedSlots := try computeMarkedSlots(a, &function);
+  // Keep only non-framed DataObjects (framed objects describe the callee's own stack frame).
+  keptObjects := Vec<DataObject>.new(a);
+  {
+    const rawObjs := objects.asSlice();
+    oi: usize = 0;
+    while (oi < rawObjs.len) {
+      if (!rawObjs[oi].framed) {
+        _ := try keptObjects.push(try rawObjs[oi].clone(a));
+      }
+      oi = oi + 1;
+    }
+  }
+  pkgCopy := try ByteBuf.fromSlice(a, packageName);
+  out: PoolCallee = {
+    .function = function,
+    .objects = keptObjects,
+    .hint = hint,
+    .trapOrigins = trapOrigins,
+    .packageName = pkgCopy,
+    .cost = cost,
+    .stackBytes = stackBytes,
+    .instCount = instCount,
+    .blockCount = blockCount,
+    .hasDynamicSlot = hasDynamicSlot,
+    .hasFrameAddr = hasFrameAddr,
+    .hasReturnsTwice = hasReturnsTwice,
+    .hasByvalParam = hasByvalParam,
+    .isLeaf = isLeaf,
+    .isSelfRecursive = isSelfRecursive,
+    .hasReturn = hasReturn,
+    .rpo = rpo,
+    .liveSlots = liveSlots,
+    .markedSlots = markedSlots,
+  };
+  return .Ok(out);
+}
+
+impl SsaInlinePool {
+  /// Creates an empty pool backed by `a`.
+  pub fn empty(a: AllocRef) -> SsaInlinePool {
+    p: SsaInlinePool = {
+      ._alloc = a,
+      .callees = Vec<PoolCallee>.new(a),
+      .buckets = Vec<usize>.new(a),
+      .next = Vec<usize>.new(a),
+    };
+    return p;
+  }
+
+  /// Creates an immutable indexed pool from a list of Stage-1 [`PoolCallee`]s.
+  pub fn fromCallees(a: AllocRef, callees: Vec<PoolCallee>) -> Result<SsaInlinePool, AllocError> {
+    const count := callees.len();
+    if (count == 0) {
+      return .Ok(SsaInlinePool.empty(a));
+    }
+    cap: usize = 64;
+    while (cap < count * 2) {
+      cap = cap * 2;
+    }
+    buckets := try fillVec<usize>(a, cap, NO_INDEX);
+    next := try fillVec<usize>(a, count, NO_INDEX);
+    const mask := cap - 1;
+    {
+      const slice := callees.asSlice();
+      i: usize = 0;
+      while (i < count) {
+        const name := slice[i].function.name();
+        const h := (usize)hashBytes(0x9E3779B97F4A7C15ULL, name);
+        const b := h & mask;
+        // Preserve first-wins lookup on duplicate symbol names so later extra jobs cannot shadow
+        // an earlier emitted definition.
+        dup := false;
+        cur := buckets.asSlice()[b];
+        while (cur != NO_INDEX) {
+          if (sameBytes(slice[cur].function.name(), name)) {
+            dup = true;
+            break;
+          }
+          cur = next.asSlice()[cur];
+        }
+        if (!dup) {
+          const prev := buckets.asSlice()[b];
+          next.asMutSlice()[i] = prev;
+          buckets.asMutSlice()[b] = i;
+        }
+        i = i + 1;
+      }
+    }
+    pool: SsaInlinePool = {
+      ._alloc = a,
+      .callees = callees,
+      .buckets = buckets,
+      .next = next,
+    };
+    return .Ok(pool);
+  }
+
+  /// Returns the number of callees in the pool.
+  pub fn count(self: &Self) -> usize {
+    return self.callees.len();
+  }
+
+  /// O(1) read-only lookup of a callee by symbol name; returns `~(usize)0` if absent.
+  pub fn find(self: &Self, symbol: &[u8]) -> usize {
+    const cap := self.buckets.len();
+    if (cap == 0) {
+      return NO_INDEX;
+    }
+    const mask := cap - 1;
+    const h := (usize)hashBytes(0x9E3779B97F4A7C15ULL, symbol);
+    const b := h & mask;
+    const slice := self.callees.asSlice();
+    cur := self.buckets.asSlice()[b];
+    while (cur != NO_INDEX) {
+      if (sameBytes(slice[cur].function.name(), symbol)) {
+        return cur;
+      }
+      cur = self.next.asSlice()[cur];
+    }
+    return NO_INDEX;
+  }
+}
+
+fn checkPoolSafety(
+  caller: &SsaFunction,
+  callerHasReturnsTwice: bool,
+  callInst: usize,
+  callee: &PoolCallee,
+) -> bool {
+  if (callee.hint == InlineHint.Never) {
+    return false;
+  }
+  if (callee.isSelfRecursive) {
+    return false;
+  }
+  if (!callee.hasReturn) {
+    return false;
+  }
+  if (callee.hasFrameAddr || callee.hasReturnsTwice || callerHasReturnsTwice) {
+    return false;
+  }
+  const inst := caller.instruction(callInst);
+  fixed := NO_INDEX;
+  abi := NO_INDEX;
+  match inst.operation {
+    Operation.Call { fixed: callFixed, abi: callAbi, returnsTwice, .. } => {
+      if (returnsTwice) {
+        return false;
+      }
+      fixed = callFixed;
+      abi = callAbi;
+    },
+    _ => {
+      return false;
+    },
+  };
+  if (callee.function.variadic || fixed != NO_INDEX) {
+    return false;
+  }
+  if (caller.strictFloat != callee.function.strictFloat) {
+    return false;
+  }
+  const calleeFeat := callee.function.targetFeatures();
+  if (calleeFeat.len != 0 && !sameBytes(caller.targetFeatures(), calleeFeat)) {
+    return false;
+  }
+  const ops := caller.operandsOf(callInst);
+  const cArgs := callee.function.arguments.asSlice();
+  if (ops.len != cArgs.len) {
+    return false;
+  }
+  const addrKind := caller.addressKind();
+  i: usize = 0;
+  while (i < ops.len) {
+    if (!caller.kindOf(ops[i]).equals(callee.function.kindOf(cArgs[i]))) {
+      return false;
+    }
+    const calleeBvSize := callee.function.argumentAbi(i).byvalSize;
+    if (calleeBvSize != 0 && !caller.kindOf(ops[i]).equals(addrKind)) {
+      return false;
+    }
+    if (abi != NO_INDEX && abi < caller.callAbiCount()) {
+      const callAbis := caller.callParameterAbisOf(abi);
+      if (i < callAbis.len && callAbis[i].byvalSize != calleeBvSize) {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return inst.kind.equals(callee.function.result)
+  && inst.secondKind.equals(callee.function.secondResultKind)
+  && inst.thirdKind.equals(callee.function.thirdResultKind)
+  && inst.fourthKind.equals(callee.function.fourthResultKind);
+}
+
+fn hasObjectSymbol(objects: &[DataObject], symbol: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < objects.len) {
+    if (sameBytes(objects[i].symbol.asBytes(), symbol)) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn mergeCalleeObjects(
+  a: AllocRef,
+  callerObjects: &mut Vec<DataObject>,
+  calleeObjects: &[DataObject],
+) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < calleeObjects.len) {
+    if (!calleeObjects[i].framed) {
+      const sym := calleeObjects[i].symbol.asBytes();
+      if (!hasObjectSymbol(callerObjects.asSlice(), sym)) {
+        _ := try callerObjects.push(try calleeObjects[i].clone(a));
+      }
+    }
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+// Fast pool-backed splice using precomputed `callee.rpo`, `callee.markedSlots`, and
+// `callee.hasDynamicSlot` without cloning `callee` or sweeping the entire caller per call.
+fn splicePoolCallee(
+  a: AllocRef,
+  caller: &mut SsaFunction,
+  callerTraps: &mut TrapOriginTable,
+  callInst: usize,
+  callee: &PoolCallee,
+  recordTrapOrigins: bool,
+) -> Result<usize, AllocError> {
+  const callerAlloc := caller.allocator();
+  const cf := &callee.function;
+  const inst := caller.instruction(callInst);
+  const callBlock := inst.block;
+  const callPlace := inst.place;
+  const resCount := inst.resultCount();
+  const res0 := inst.result;
+  const k0 := inst.kind;
+  const k1 := inst.secondKind;
+  const k2 := inst.thirdKind;
+  const k3 := inst.fourthKind;
+
+  callOperands := Vec<u64>.new(a);
+  _ := try vecAppendSlice<u64>(&mut callOperands, caller.operandsOf(callInst));
+
+  callPos := NO_INDEX;
+  postInsts := Vec<usize>.new(a);
+  {
+    const cbInsts := caller.block(callBlock).instructions.asSlice();
+    idx: usize = 0;
+    while (idx < cbInsts.len) {
+      if (cbInsts[idx] == callInst) {
+        callPos = idx;
+        break;
+      }
+      idx = idx + 1;
+    }
+    if (callPos == NO_INDEX) {
+      return .Ok(NO_INDEX);
+    }
+    idx = callPos + 1;
+    while (idx < cbInsts.len) {
+      _ := try postInsts.push(cbInsts[idx]);
+      idx = idx + 1;
+    }
+  }
+
+  const contBlock := try caller.addJumpBlock(0, emptyU64(), callPlace);
+  _ := try caller.copyExit(callBlock, contBlock);
+  const postSlice := postInsts.asSlice();
+  idx: usize = 0;
+  while (idx < postSlice.len) {
+    _ := try caller.moveInstruction(postSlice[idx], contBlock, idx);
+    idx = idx + 1;
+  }
+
+  // Remap caller trap-origin entries moved to `contBlock`.
+  {
+    existingTraps := callerTraps.entries.asMutSlice();
+    idx = 0;
+    while (idx < existingTraps.len) {
+      if (existingTraps[idx].block == callBlock) {
+        if (existingTraps[idx].instruction == NO_INDEX) {
+          existingTraps[idx].block = contBlock;
+        } else {
+          moved := false;
+          p: usize = 0;
+          while (p < postSlice.len) {
+            if (postSlice[p] == existingTraps[idx].instruction) {
+              moved = true;
+              break;
+            }
+            p = p + 1;
+          }
+          if (moved) {
+            existingTraps[idx].block = contBlock;
+          }
+        }
+      }
+      idx = idx + 1;
+    }
+  }
+
+  caller.remove(callInst);
+
+  if (resCount >= 1) {
+    const p0 := try caller.addParameter(contBlock, k0);
+    _ := try caller.replaceAllUses(res0, p0);
+  }
+  if (resCount >= 2) {
+    const p1 := try caller.addParameter(contBlock, k1);
+    _ := try caller.replaceAllUses(res0 + 1, p1);
+  }
+  if (resCount >= 3) {
+    const p2 := try caller.addParameter(contBlock, k2);
+    _ := try caller.replaceAllUses(res0 + 2, p2);
+  }
+  if (resCount >= 4) {
+    const p3 := try caller.addParameter(contBlock, k3);
+    _ := try caller.replaceAllUses(res0 + 3, p3);
+  }
+
+  const sc := cf.slotCount();
+  slotMap := try Vec<usize>.withCapacity(a, sc);
+  wrappedSlots := Vec<usize>.new(a);
+  const liveSlice := callee.liveSlots.asSlice();
+  const markedSlice := callee.markedSlots.asSlice();
+  idx = 0;
+  while (idx < sc) {
+    if (idx < liveSlice.len && !liveSlice[idx]) {
+      _ := try slotMap.push(NO_INDEX);
+      idx = idx + 1;
+      continue;
+    }
+    const sl := cf.slot(idx);
+    const newSlot := try caller.declareSlot(sl.size, sl.alignment);
+    _ := try slotMap.push(newSlot);
+    if (idx < markedSlice.len && !markedSlice[idx]) {
+      const endPos := caller.block(callBlock).instructions.len();
+      _ := try caller.insertInstruction(callBlock, endPos, Operation.SlotStart { .slot = newSlot }, Kind.unit(), emptyU64(), callPlace);
+      _ := try wrappedSlots.push(newSlot);
+    }
+    idx = idx + 1;
+  }
+  const wrappedSlice := wrappedSlots.asSlice();
+  idx = 0;
+  while (idx < wrappedSlice.len) {
+    _ := try caller.insertInstruction(contBlock, idx, Operation.SlotEnd { .slot = wrappedSlice[idx] }, Kind.unit(), emptyU64(), callPlace);
+    idx = idx + 1;
+  }
+
+  savedSp := none();
+  if (callee.hasDynamicSlot) {
+    const endPos := caller.block(callBlock).instructions.len();
+    const addrKind := caller.addressKind();
+    savedSp = try caller.insertInstruction(callBlock, endPos, Operation.StackSave, addrKind, emptyU64(), callPlace);
+  }
+
+  const cvCount := cf.valueCount();
+  valMap := try fillVec<u64>(a, cvCount, none());
+
+  const cArgs := cf.arguments.asSlice();
+  const opSlice := callOperands.asSlice();
+  idx = 0;
+  while (idx < cArgs.len) {
+    const argAbi := cf.argumentAbi(idx);
+    if (argAbi.byvalSize != 0) {
+      const bvAlign: u64 = (argAbi.byvalAlignment > 1) ? (u64)argAbi.byvalAlignment : 1ULL;
+      const bvSlot := try caller.declareSlot(argAbi.byvalSize, bvAlign);
+      const startPos := caller.block(callBlock).instructions.len();
+      _ := try caller.insertInstruction(callBlock, startPos, Operation.SlotStart { .slot = bvSlot }, Kind.unit(), emptyU64(), callPlace);
+      const addrKind := caller.addressKind();
+      const bvAddr := try caller.insertInstruction(callBlock, startPos + 1, Operation.SlotAddress { .slot = bvSlot }, addrKind, emptyU64(), callPlace);
+      copyOps: [2]u64 = { bvAddr, opSlice[idx] };
+      _ := try caller.insertInstruction(callBlock, startPos + 2, Operation.CopyBytes { .size = argAbi.byvalSize, .isVolatile = false }, Kind.unit(), copyOps[..], callPlace);
+      _ := try caller.insertInstruction(contBlock, 0, Operation.SlotEnd { .slot = bvSlot }, Kind.unit(), emptyU64(), callPlace);
+      valMap.asMutSlice()[(usize)cArgs[idx]] = bvAddr;
+    } else {
+      valMap.asMutSlice()[(usize)cArgs[idx]] = opSlice[idx];
+    }
+    idx = idx + 1;
+  }
+
+  idx = 0;
+  while (idx < cvCount) {
+    const v := (u64)idx;
+    if (cf.value(v).definition == Definition.Const) {
+      const cloned := try cloneConstant(caller, cf, v);
+      valMap.asMutSlice()[idx] = cloned;
+    }
+    idx = idx + 1;
+  }
+
+  const cbc := cf.blockCount();
+  blockMap := try fillVec<usize>(a, cbc, NO_INDEX);
+  const rpo := callee.rpo.asSlice();
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    const cb := rpo[ri];
+    const nb := try caller.newBlock();
+    blockMap.asMutSlice()[cb] = nb;
+    const params := cf.block(cb).parameters.asSlice();
+    pi: usize = 0;
+    while (pi < params.len) {
+      const np := try caller.addParameter(nb, cf.kindOf(params[pi]));
+      valMap.asMutSlice()[(usize)params[pi]] = np;
+      pi = pi + 1;
+    }
+    ri = ri + 1;
+  }
+
+  const ciCount := cf.instructionCount();
+  instMap := try fillVec<usize>(a, ciCount, NO_INDEX);
+
+  returnCount: usize = 0;
+  ri = 0;
+  while (ri < rpo.len) {
+    const cb := rpo[ri];
+    const nb := blockMap.asSlice()[cb];
+    const cBlk := cf.block(cb);
+    caller.locate(cBlk.startPlace);
+    caller.startBlock(nb);
+    const cInsts := cBlk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < cInsts.len) {
+      const ci := cInsts[ii];
+      const cInst := cf.instruction(ci);
+      if (cInst.removed) {
+        ii = ii + 1;
+        continue;
+      }
+      skipDeadMarker := false;
+      match cInst.operation {
+        Operation.SlotStart { slot } => {
+          if (slot < sc && slotMap.asSlice()[slot] == NO_INDEX) {
+            skipDeadMarker = true;
+          }
+        },
+        Operation.SlotEnd { slot } => {
+          if (slot < sc && slotMap.asSlice()[slot] == NO_INDEX) {
+            skipDeadMarker = true;
+          }
+        },
+        _ => {},
+      };
+      if (skipDeadMarker) {
+        ii = ii + 1;
+        continue;
+      }
+      const cOps := cf.operandsOf(ci);
+      mOps := try Vec<u64>.withCapacity(a, cOps.len);
+      oi: usize = 0;
+      while (oi < cOps.len) {
+        const ov := cOps[oi];
+        const mv := (ov == none()) ? none() : valMap.asSlice()[(usize)ov];
+        _ := try mOps.push(mv);
+        oi = oi + 1;
+      }
+      caller.locate(cInst.place);
+      const newInstIdx := caller.instructionCount();
+      const res := try emitRemappedInstruction(
+        a,
+        caller,
+        cf,
+        cInst,
+        mOps.asSlice(),
+        slotMap.asSlice(),
+        true
+      );
+      caller.setAtomicOrdering(newInstIdx, cInst.atomicOrdering, cInst.atomicFailureOrdering);
+      instMap.asMutSlice()[ci] = newInstIdx;
+      if (cInst.pure) {
+        match cInst.operation {
+          Operation.Call { .. } => { caller.markPureCall(newInstIdx); },
+          Operation.Load { .. } => { caller.markNonTrappingLoad(newInstIdx); },
+          _ => {},
+        };
+      }
+      const rc := cInst.resultCount();
+      rj: usize = 0;
+      while (rj < rc) {
+        valMap.asMutSlice()[(usize)cInst.result + rj] = res + (u64)rj;
+        rj = rj + 1;
+      }
+      ii = ii + 1;
+    }
+
+    caller.locate(cBlk.place);
+    match cBlk.exit {
+      BlockExit.Jump => {
+        const e := &cBlk.edges.asSlice()[0];
+        eargs := Vec<u64>.new(a);
+        const ea := e.arguments.asSlice();
+        k: usize = 0;
+        while (k < ea.len) {
+          _ := try eargs.push(valMap.asSlice()[(usize)ea[k]]);
+          k = k + 1;
+        }
+        _ := try caller.jumpWith(blockMap.asSlice()[e.block], eargs.asSlice());
+      },
+      BlockExit.Branch => {
+        const edges := cBlk.edges.asSlice();
+        a0 := Vec<u64>.new(a);
+        a1 := Vec<u64>.new(a);
+        const ea0 := edges[0].arguments.asSlice();
+        k: usize = 0;
+        while (k < ea0.len) {
+          _ := try a0.push(valMap.asSlice()[(usize)ea0[k]]);
+          k = k + 1;
+        }
+        const ea1 := edges[1].arguments.asSlice();
+        k = 0;
+        while (k < ea1.len) {
+          _ := try a1.push(valMap.asSlice()[(usize)ea1[k]]);
+          k = k + 1;
+        }
+        const cond := valMap.asSlice()[(usize)cBlk.value];
+        _ := try caller.branchWithExpecting(
+          cond,
+          blockMap.asSlice()[edges[0].block], a0.asSlice(),
+          blockMap.asSlice()[edges[1].block], a1.asSlice(),
+          cBlk.expected
+        );
+      },
+      BlockExit.Switch => {
+        const edges := cBlk.edges.asSlice();
+        newEdges := Vec<Edge>.new(callerAlloc);
+        ei: usize = 0;
+        while (ei < edges.len) {
+          eargs := Vec<u64>.new(callerAlloc);
+          const ea := edges[ei].arguments.asSlice();
+          k: usize = 0;
+          while (k < ea.len) {
+            _ := try eargs.push(valMap.asSlice()[(usize)ea[k]]);
+            k = k + 1;
+          }
+          edgeVal: Edge = { .block = blockMap.asSlice()[edges[ei].block], .arguments = eargs };
+          _ := try newEdges.push(edgeVal);
+          ei = ei + 1;
+        }
+        casesCopy := Vec<u64>.new(callerAlloc);
+        _ := try vecAppendSlice<u64>(&mut casesCopy, cBlk.cases.asSlice());
+        const sel := valMap.asSlice()[(usize)cBlk.value];
+        _ := try caller.unreachable();
+        caller.setSwitch(nb, sel, casesCopy, newEdges);
+      },
+      BlockExit.IndirectBranch => {
+        _ := try caller.trap();
+      },
+      BlockExit.Return => {
+        returnCount = returnCount + 1;
+        if (callee.hasDynamicSlot && savedSp != none()) {
+          _ := try caller.stackRestore(savedSp);
+        }
+        retArgs := Vec<u64>.new(a);
+        if (resCount >= 1) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.value]);
+        }
+        if (resCount >= 2) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.secondValue]);
+        }
+        if (resCount >= 3) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.thirdValue]);
+        }
+        if (resCount >= 4) {
+          _ := try retArgs.push(valMap.asSlice()[(usize)cBlk.fourthValue]);
+        }
+        _ := try caller.jumpWith(contBlock, retArgs.asSlice());
+      },
+      BlockExit.Trap => {
+        _ := try caller.trap();
+        if (recordTrapOrigins) {
+          covered := false;
+          const cTraps := callee.trapOrigins.entries.asSlice();
+          ti: usize = 0;
+          while (ti < cTraps.len) {
+            if (cTraps[ti].block == cb && cTraps[ti].instruction == NO_INDEX) {
+              covered = true;
+              break;
+            }
+            ti = ti + 1;
+          }
+          if (!covered) {
+            _ := try callerTraps.add(nb, NO_INDEX, cBlk.place, cf.name(), callPlace, 1);
+          }
+        }
+      },
+      _ => {
+        _ := try caller.unreachable();
+      },
+    };
+    ri = ri + 1;
+  }
+
+  // Remap explicit callee `TrapOriginTable` entries into caller's table.
+  const cTraps := callee.trapOrigins.entries.asSlice();
+  ti: usize = 0;
+  while (ti < cTraps.len) {
+    const ct := &cTraps[ti];
+    const mappedBlk := (ct.block < cbc) ? blockMap.asSlice()[ct.block] : NO_INDEX;
+    const mappedInst := (ct.instruction < ciCount) ? instMap.asSlice()[ct.instruction] : NO_INDEX;
+    const mappedCallSite := (ct.depth == 0) ? callPlace : ct.callSitePlace;
+    _ := try callerTraps.add(
+      mappedBlk,
+      mappedInst,
+      ct.originPlace,
+      ct.originSymbol.asBytes(),
+      mappedCallSite,
+      ct.depth + 1
+    );
+    ti = ti + 1;
+  }
+
+  const calleeEntry := blockMap.asSlice()[0];
+  _ := try caller.setJump(callBlock, calleeEntry, emptyU64());
+  if (returnCount == 0) {
+    // All callee paths trapped/diverged: compact away unreachable `contBlock` (and any blocks only
+    // reached through it) immediately so downstream passes like `SsaPromotion.pruneParameters`
+    // never see unreachable blocks with stale outgoing edges or zero-predecessor parameters.
+    const beforeBlocks := caller.blockCount();
+    graph := try SsaGraph.of(a, caller);
+    compactMap := try Vec<usize>.withCapacity(a, beforeBlocks);
+    nextIdx: usize = 0;
+    idx = 0;
+    while (idx < beforeBlocks) {
+      if (graph.reaches(idx)) {
+        _ := try compactMap.push(nextIdx);
+        nextIdx = nextIdx + 1;
+      } else {
+        _ := try compactMap.push(NO_INDEX);
+      }
+      idx = idx + 1;
+    }
+    _ := try caller.compact();
+    filtered := TrapOriginTable.empty(callerTraps.allocator());
+    const tSlice := callerTraps.entries.asSlice();
+    idx = 0;
+    while (idx < tSlice.len) {
+      const te := &tSlice[idx];
+      if (te.block == NO_INDEX) {
+        _ := try filtered.add(NO_INDEX, te.instruction, te.originPlace, te.originSymbol.asBytes(), te.callSitePlace, te.depth);
+      } else if (te.block < beforeBlocks) {
+        const nb := compactMap.asSlice()[te.block];
+        if (nb != NO_INDEX) {
+          _ := try filtered.add(nb, te.instruction, te.originPlace, te.originSymbol.asBytes(), te.callSitePlace, te.depth);
+        }
+      }
+      idx = idx + 1;
+    }
+    _ := replace<TrapOriginTable>(callerTraps, filtered);
+    return .Ok(NO_INDEX - 1);
+  }
+  return .Ok(contBlock);
+}
+
+fn callerHasDirectCall(caller: &SsaFunction) -> bool {
+  const bc := caller.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const blk := caller.block(b);
+    if (blk.exit == BlockExit.Trap) {
+      b = b + 1;
+      continue;
+    }
+    const insts := blk.instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      if let Operation.Call { fixed, returnsTwice, .. } = caller.instruction(insts[ii]).operation {
+        if (fixed == NO_INDEX && !returnsTwice) {
+          return true;
+        }
+      }
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+  return false;
+}
+
+/// Stage-1b parallel helper (§6.4): splices tiny leaf helpers (`isLeaf && cost <= 40`) and tiny
+/// `@inlineAlways` wrappers (`cost <= 80`) into a non-leaf `PoolCallee` in one pass so Stage-2
+/// callers see true bottom-up callee cost (e.g., `usize.toU64 -> checkedToU64` collapses to a
+/// 1-instruction leaf in the pool).
+pub fn inlinePoolLeaves(
+  a: AllocRef,
+  caller: &mut SsaFunction,
+  callerObjects: &mut Vec<DataObject>,
+  pool: &SsaInlinePool,
+  callerPackage: &[u8],
+  enforceSamePackage: bool,
+) -> Result<usize, AllocError> {
+  if (pool.count() == 0) {
+    return .Ok(0);
+  }
+  const callerHasRT := caller.hasReturnsTwice();
+  if (callerHasRT || !callerHasDirectCall(caller)) {
+    return .Ok(0);
+  }
+
+  const callerAlloc := caller.allocator();
+  callerSym := try ByteBuf.fromSlice(a, caller.name());
+  const poolSlice := pool.callees.asSlice();
+  traps := TrapOriginTable.empty(a);
+  totalInlined: usize = 0;
+  addedInsts: usize = 0;
+
+  graph := try SsaGraph.of(a, caller);
+  work := Vec<usize>.new(a);
+  const bc := caller.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    if (!graph.reaches(b) || caller.block(b).exit == BlockExit.Trap) {
+      b = b + 1;
+      continue;
+    }
+    const insts := caller.block(b).instructions.asSlice();
+    ii: usize = 0;
+    while (ii < insts.len) {
+      const id := insts[ii];
+      if let Operation.Call { fixed, returnsTwice, .. } = caller.instruction(id).operation {
+        if (fixed == NO_INDEX && !returnsTwice) {
+          _ := try work.push(id);
+        }
+      }
+      ii = ii + 1;
+    }
+    b = b + 1;
+  }
+
+  const workSlice := work.asSlice();
+  wi: usize = 0;
+  while (wi < workSlice.len) {
+    const instId := workSlice[wi];
+    wi = wi + 1;
+    if (caller.instruction(instId).removed) {
+      continue;
+    }
+    symIdx := NO_INDEX;
+    if let Operation.Call { symbol, .. } = caller.instruction(instId).operation {
+      symIdx = symbol;
+    }
+    if (symIdx == NO_INDEX) {
+      continue;
+    }
+    const calleeSym := caller.symbolName(symIdx);
+    if (sameBytes(calleeSym, callerSym.asBytes())) {
+      continue;
+    }
+    const calleeIdx := pool.find(calleeSym);
+    if (calleeIdx == NO_INDEX) {
+      continue;
+    }
+    const callee := &poolSlice[calleeIdx];
+    const ok := (callee.isLeaf && callee.cost <= 40)
+    || (callee.hint == InlineHint.Always && callee.cost <= 80);
+    if (!ok) {
+      continue;
+    }
+    if (enforceSamePackage && !sameBytes(callee.packageName.asBytes(), callerPackage)) {
+      continue;
+    }
+    if (!checkPoolSafety(caller, callerHasRT, instId, callee)) {
+      continue;
+    }
+    if (addedInsts + callee.instCount > 320) {
+      continue;
+    }
+    const contBlock := try splicePoolCallee(
+      a,
+      caller,
+      &mut traps,
+      instId,
+      callee,
+      false
+    );
+    if (contBlock == NO_INDEX) {
+      continue;
+    }
+    _ := try mergeCalleeObjects(callerAlloc, callerObjects, callee.objects.asSlice());
+    addedInsts = addedInsts + callee.instCount;
+    totalInlined = totalInlined + 1;
+    if (contBlock == NO_INDEX - 1) {
+      break;
+    }
+  }
+  if (totalInlined > 0) {
+    caller.sweep();
+  }
+  return .Ok(totalInlined);
+}
+
+/// Result of Stage-1b leaf-folding on one pool callee ([`inlinePoolLeavesCopy`]).
+pub owned struct RefinedCallee {
+  pub function: SsaFunction,
+  pub objects: Vec<DataObject>,
+};
+
+/// Checks if `pool.callees[index]` calls at least one eligible tiny leaf or `@inlineAlways` wrapper
+/// in `pool`, and if so clones and splices those leaf calls into a [`RefinedCallee`] copy.
+/// Safe to call concurrently across Stage-1b worker threads against an immutable `pool`.
+pub fn inlinePoolLeavesCopy(
+  a: AllocRef,
+  pool: &SsaInlinePool,
+  index: usize,
+  enforceSamePackage: bool,
+) -> Result<Option<RefinedCallee>, AllocError> {
+  const poolSlice := pool.callees.asSlice();
+  if (index >= poolSlice.len) {
+    return .Ok(.None);
+  }
+  const entry := &poolSlice[index];
+  if (entry.isLeaf || entry.cost > 700) {
+    return .Ok(.None);
+  }
+  const cf := &entry.function;
+  if (cf.hasReturnsTwice()) {
+    return .Ok(.None);
+  }
+  const pkg := entry.packageName.asBytes();
+  // Quick scan before cloning: verify at least one call targets a tiny leaf / `@inlineAlways`.
+  found := false;
+  const bc := cf.blockCount();
+  b: usize = 0;
+  while (b < bc && !found) {
+    const blk := cf.block(b);
+    if (blk.exit != BlockExit.Trap) {
+      const insts := blk.instructions.asSlice();
+      ii: usize = 0;
+      while (ii < insts.len) {
+        if let Operation.Call { symbol, fixed, returnsTwice, .. } = cf.instruction(insts[ii]).operation {
+          if (fixed == NO_INDEX && !returnsTwice) {
+            const sym := cf.symbolName(symbol);
+            if (!sameBytes(sym, cf.name())) {
+              const ci := pool.find(sym);
+              if (ci != NO_INDEX) {
+                const target := &poolSlice[ci];
+                const ok := (target.isLeaf && target.cost <= 40)
+                || (target.hint == InlineHint.Always && target.cost <= 80);
+                if (ok && (!enforceSamePackage || sameBytes(target.packageName.asBytes(), pkg))) {
+                  if (checkPoolSafety(cf, false, insts[ii], target)) {
+                    found = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+        ii = ii + 1;
+      }
+    }
+    b = b + 1;
+  }
+  if (!found) {
+    return .Ok(.None);
+  }
+
+  fnCopy := try cloneSsaFunction(a, cf);
+  objsCopy := Vec<DataObject>.new(a);
+  const rawObjs := entry.objects.asSlice();
+  oi: usize = 0;
+  while (oi < rawObjs.len) {
+    _ := try objsCopy.push(try rawObjs[oi].clone(a));
+    oi = oi + 1;
+  }
+  const spliced := try inlinePoolLeaves(a, &mut fnCopy, &mut objsCopy, pool, pkg, enforceSamePackage);
+  if (spliced == 0) {
+    return .Ok(.None);
+  }
+  refined: RefinedCallee = { .function = fnCopy, .objects = objsCopy };
+  return .Ok(.Some(refined));
+}
+
+/// Lock-free parallel Stage-2 inliner (§6.4): inlines eligible callees from the immutable
+/// [`SsaInlinePool`] into `caller` (up to `budget.maxDepth` rounds), merging callee non-framed
+/// `DataObject`s (including trap site labels) into `callerObjects` and remapping `callerTraps`.
+pub fn inlineFromPool(
+  a: AllocRef,
+  caller: &mut SsaFunction,
+  callerObjects: &mut Vec<DataObject>,
+  callerTraps: &mut TrapOriginTable,
+  pool: &SsaInlinePool,
+  callerPackage: &[u8],
+  enforceSamePackage: bool,
+  budget: &InlineBudget,
+) -> Result<usize, AllocError> {
+  if (pool.count() == 0) {
+    return .Ok(0);
+  }
+  const callerHasRT := caller.hasReturnsTwice();
+  if (callerHasRT || !callerHasDirectCall(caller)) {
+    return .Ok(0);
+  }
+
+  const callerAlloc := caller.allocator();
+  callerSym := try ByteBuf.fromSlice(a, caller.name());
+  callerInstCount := caller.heldCount();
+  addedInstCount: usize = 0;
+  addedStackBytes: u64 = 0;
+  totalInlined: usize = 0;
+  const poolSlice := pool.callees.asSlice();
+  const isSpeed := budget.threshold >= 150;
+  // Stage-2 callers enter unpromoted (~3-4x raw SSA instruction density), while `addedInstCount`
+  // sums pre-promoted callee instructions against `budget.maxCallerInstructions`.
+  const hardInstCap: usize = isSpeed ? (usize)48000 : (usize)20000;
+  const slotBonus: i64 = isSpeed ? 160 : 40;
+  const hintBonus: i64 = isSpeed ? 280 : 150;
+  const leafBypassCost: i64 = isSpeed ? 64 : 40;
+
+  // Track per-callee splice count inside this caller to bound mutual recursion cleanly.
+  calleeCounts := Vec<usize>.new(a);
+  calleeIds := Vec<usize>.new(a);
+
+  depth: usize = 0;
+  while (depth < budget.maxDepth) {
+    graph := try SsaGraph.of(a, caller);
+    coldBlocks := try computeColdBlocks(a, caller, &graph);
+    loopBlocks := try computeLoopBlocks(a, caller, &graph);
+
+    // Snapshot candidate direct calls in reachable caller blocks.
+    work := Vec<usize>.new(a);
+    const bc := caller.blockCount();
+    b: usize = 0;
+    while (b < bc) {
+      if (!graph.reaches(b)) {
+        b = b + 1;
+        continue;
+      }
+      const insts := caller.block(b).instructions.asSlice();
+      ii: usize = 0;
+      while (ii < insts.len) {
+        const id := insts[ii];
+        if let Operation.Call { fixed, returnsTwice, .. } = caller.instruction(id).operation {
+          if (fixed == NO_INDEX && !returnsTwice) {
+            _ := try work.push(id);
+          }
+        }
+        ii = ii + 1;
+      }
+      b = b + 1;
+    }
+
+    splicedInRound := false;
+    const workSlice := work.asSlice();
+    wi: usize = 0;
+    while (wi < workSlice.len) {
+      const instId := workSlice[wi];
+      wi = wi + 1;
+      if (caller.instruction(instId).removed) {
+        continue;
+      }
+      symIdx := NO_INDEX;
+      if let Operation.Call { symbol, .. } = caller.instruction(instId).operation {
+        symIdx = symbol;
+      }
+      if (symIdx == NO_INDEX) {
+        continue;
+      }
+      const calleeSym := caller.symbolName(symIdx);
+      // Never inline direct self-recursion.
+      if (sameBytes(calleeSym, callerSym.asBytes())) {
+        continue;
+      }
+      const calleeIdx := pool.find(calleeSym);
+      if (calleeIdx == NO_INDEX) {
+        continue;
+      }
+      const callee := &poolSlice[calleeIdx];
+
+      if (enforceSamePackage && !sameBytes(callee.packageName.asBytes(), callerPackage)) {
+        continue;
+      }
+      if (!checkPoolSafety(caller, callerHasRT, instId, callee)) {
+        continue;
+      }
+
+      // Guard against mutual recursion blowup in the same caller. Non-recursive leaf callees,
+      // `@inlineAlways` wrappers (e.g. `usize.toU64 -> checkedToU64`), and tiny call-sized helpers
+      // are never artificially capped.
+      prevSplices: usize = 0;
+      seenSlot := NO_INDEX;
+      const uncapped := callee.isLeaf || callee.hint == InlineHint.Always || callee.cost <= leafBypassCost;
+      if (!uncapped) {
+        const idSlice := calleeIds.asSlice();
+        si: usize = 0;
+        while (si < idSlice.len) {
+          if (idSlice[si] == calleeIdx) {
+            seenSlot = si;
+            prevSplices = calleeCounts.asSlice()[si];
+            break;
+          }
+          si = si + 1;
+        }
+        if (prevSplices >= 32) {
+          continue;
+        }
+      }
+
+      const callBlock := caller.instruction(instId).block;
+      const isCold := callBlock < coldBlocks.len() && coldBlocks.asSlice()[callBlock];
+      const inLoop := callBlock < loopBlocks.len() && loopBlocks.asSlice()[callBlock];
+
+      if (budget.skipColdBlocks && isCold && callee.hint != InlineHint.Always) {
+        continue;
+      }
+
+      threshold: i64 = 0;
+      if (callee.hint == InlineHint.Always) {
+        threshold = budget.alwaysThreshold;
+      } else {
+        t := budget.threshold;
+        if (callee.hint == InlineHint.Hint) {
+          t = t + hintBonus;
+        }
+        if (inLoop) {
+          t = t + budget.loopBonus;
+        }
+        if (callee.blockCount == 1) {
+          t = t + budget.singleBlockBonus;
+        }
+        const ops := caller.operandsOf(instId);
+        oi: usize = 0;
+        while (oi < ops.len) {
+          if (caller.isConstant(ops[oi])) {
+            t = t + budget.constantArgBonus;
+          }
+          oi = oi + 1;
+        }
+        if (hasSlotAddressOperand(caller, instId)) {
+          t = t + slotBonus;
+        }
+        threshold = t;
+      }
+      // `@inlineAlways` and tiny call-sized wrappers always inline regardless of caller growth cap
+      // (matching `MirInline.alwaysBody` and `MirInline.callSized`), preventing hot inner-loop
+      // conversions and slice/list accessors from remaining out-of-line.
+      if (callee.cost > threshold) {
+        continue;
+      }
+      const bypassGrowth := (callee.hint == InlineHint.Always && callee.cost <= 240)
+      || (callee.isLeaf && callee.cost <= leafBypassCost)
+      || callee.cost <= leafBypassCost;
+      if (!bypassGrowth && (addedInstCount + callee.instCount > budget.maxCallerInstructions || callerInstCount + callee.instCount > hardInstCap)) {
+        continue;
+      }
+      if (!bypassGrowth && addedStackBytes + callee.stackBytes > budget.maxStackGrowthBytes) {
+        continue;
+      }
+
+      const contBlock := try splicePoolCallee(
+        a,
+        caller,
+        callerTraps,
+        instId,
+        callee,
+        budget.recordTrapOrigins
+      );
+      if (contBlock == NO_INDEX) {
+        continue;
+      }
+
+      _ := try mergeCalleeObjects(callerAlloc, callerObjects, callee.objects.asSlice());
+      callerInstCount = callerInstCount + callee.instCount;
+      addedInstCount = addedInstCount + callee.instCount;
+      addedStackBytes = addedStackBytes + callee.stackBytes;
+      totalInlined = totalInlined + 1;
+      splicedInRound = true;
+
+      if (!uncapped) {
+        if (seenSlot != NO_INDEX) {
+          calleeCounts.asMutSlice()[seenSlot] = prevSplices + 1;
+        } else {
+          _ := try calleeIds.push(calleeIdx);
+          _ := try calleeCounts.push(1);
+        }
+      }
+
+      if (contBlock == NO_INDEX - 1) {
+        // `splicePoolCallee` compacted away a diverging continuation; restart the round so
+        // `SsaGraph`, `coldBlocks`, `loopBlocks`, and the call worklist reflect compacted blocks.
+        break;
+      }
+
+      // Propagate cold/inLoop flags to `contBlock` and all spliced callee blocks without rebuilding CFG!
+      const blocksAfter := caller.blockCount();
+      while (coldBlocks.len() < blocksAfter) {
+        _ := try coldBlocks.push(isCold);
+        _ := try loopBlocks.push(inLoop);
+      }
+    }
+
+    if (splicedInRound) {
+      caller.sweep();
+    } else {
+      break;
+    }
+    depth = depth + 1;
+  }
+
+  // Final bounded cleanup (up to 2 sweeps): splice any remaining non-cold calls to tiny helpers
+  // or `@inlineAlways` wrappers (e.g. `usize.toU64 -> checkedToU64`) exposed on the final round.
+  if (depth == budget.maxDepth) {
+    sweepRound: usize = 0;
+    while (sweepRound < 2) {
+      graph := try SsaGraph.of(a, caller);
+      coldBlocks := try computeColdBlocks(a, caller, &graph);
+      work := Vec<usize>.new(a);
+      const bc := caller.blockCount();
+      b: usize = 0;
+      while (b < bc) {
+        if (!graph.reaches(b)) {
+          b = b + 1;
+          continue;
+        }
+        const insts := caller.block(b).instructions.asSlice();
+        ii: usize = 0;
+        while (ii < insts.len) {
+          const id := insts[ii];
+          if let Operation.Call { fixed, returnsTwice, .. } = caller.instruction(id).operation {
+            if (fixed == NO_INDEX && !returnsTwice) {
+              _ := try work.push(id);
+            }
+          }
+          ii = ii + 1;
+        }
+        b = b + 1;
+      }
+      swept := false;
+      const workSlice := work.asSlice();
+      wi: usize = 0;
+      while (wi < workSlice.len) {
+        const instId := workSlice[wi];
+        wi = wi + 1;
+        if (caller.instruction(instId).removed) {
+          continue;
+        }
+        symIdx := NO_INDEX;
+        if let Operation.Call { symbol, .. } = caller.instruction(instId).operation {
+          symIdx = symbol;
+        }
+        if (symIdx == NO_INDEX) {
+          continue;
+        }
+        const calleeSym := caller.symbolName(symIdx);
+        if (sameBytes(calleeSym, callerSym.asBytes())) {
+          continue;
+        }
+        const calleeIdx := pool.find(calleeSym);
+        if (calleeIdx == NO_INDEX) {
+          continue;
+        }
+        const callee := &poolSlice[calleeIdx];
+        const eligible := (callee.isLeaf && callee.cost <= leafBypassCost)
+        || (callee.hint == InlineHint.Always && callee.cost <= 120);
+        if (!eligible) {
+          continue;
+        }
+        if (enforceSamePackage && !sameBytes(callee.packageName.asBytes(), callerPackage)) {
+          continue;
+        }
+        if (!checkPoolSafety(caller, callerHasRT, instId, callee)) {
+          continue;
+        }
+        const callBlock := caller.instruction(instId).block;
+        const isCold := callBlock < coldBlocks.len() && coldBlocks.asSlice()[callBlock];
+        if (budget.skipColdBlocks && isCold && callee.hint != InlineHint.Always) {
+          continue;
+        }
+        const contBlock := try splicePoolCallee(
+          a,
+          caller,
+          callerTraps,
+          instId,
+          callee,
+          budget.recordTrapOrigins
+        );
+        if (contBlock == NO_INDEX) {
+          continue;
+        }
+        _ := try mergeCalleeObjects(callerAlloc, callerObjects, callee.objects.asSlice());
+        totalInlined = totalInlined + 1;
+        swept = true;
+        if (contBlock == NO_INDEX - 1) {
+          break;
+        }
+        const blocksAfter := caller.blockCount();
+        while (coldBlocks.len() < blocksAfter) {
+          _ := try coldBlocks.push(isCold);
+        }
+      }
+      if (swept) {
+        caller.sweep();
+      } else {
+        break;
+      }
+      sweepRound = sweepRound + 1;
+    }
+  }
+
+  return .Ok(totalInlined);
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+fn testHasCallTo(f: &SsaFunction, target: &[u8]) -> bool {
+  const bc := f.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := f.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      const inst := f.instruction(insts[i]);
+      if (!inst.removed) {
+        if let Operation.Call { symbol, .. } = inst.operation {
+          if (sameBytes(f.symbolName(symbol), target)) {
+            return true;
+          }
+        }
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return false;
+}
+
+fn testFindFirstCall(f: &SsaFunction) -> usize {
+  const bc := f.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := f.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      if let Operation.Call { .. } = f.instruction(insts[i]).operation {
+        return insts[i];
+      }
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return NO_INDEX;
+}
+
+fn testHasStackSaveAndRestore(f: &SsaFunction) -> bool {
+  hasSave := false;
+  hasRestore := false;
+  const bc := f.blockCount();
+  b: usize = 0;
+  while (b < bc) {
+    const insts := f.block(b).instructions.asSlice();
+    i: usize = 0;
+    while (i < insts.len) {
+      match f.instruction(insts[i]).operation {
+        Operation.StackSave => { hasSave = true; },
+        Operation.StackRestore => { hasRestore = true; },
+        _ => {},
+      };
+      i = i + 1;
+    }
+    b = b + 1;
+  }
+  return hasSave && hasRestore;
+}
+
+fn testMakeAddOne(a: AllocRef, name: &[u8], addend: u64) -> Result<SsaFunction, AllocError> {
+  f := try SsaFunction.make(a, name, 64);
+  f.setResult(Kind.integer(64));
+  x := try f.argument(Kind.integer(64));
+  entry := try f.newBlock();
+  f.startBlock(entry);
+  k := try f.integer(64, addend);
+  sum := try f.binary(Binary.Add, x, k);
+  _ := try f.ret(sum);
+  _ := try f.finish();
+  return .Ok(f);
+}
+
+fn testExpectValid(a: AllocRef, f: &SsaFunction) {
+  const viol := testing.expectOk(ssa_verification.check(a, f));
+  ok := match viol {
+    .None => true,
+    .Some(_) => false,
+  };
+  testing.expectTrue(ok);
+}
+
+test "backend.ssa_inline computeSsaDigest determinism and estimateCalleeCost weights" {
+  const a := testing.testAlloc();
+  f1 := testing.expectOk(testMakeAddOne(a, "inc_a", 1));
+  f2 := testing.expectOk(testMakeAddOne(a, "inc_b", 1));
+  f3 := testing.expectOk(testMakeAddOne(a, "inc_c", 2));
+
+  // Identical structure yields identical digest regardless of function symbol name; different constant differs.
+  testing.expectEqual(computeSsaDigest(&f1), computeSsaDigest(&f2));
+  testing.expectTrue(computeSsaDigest(&f1) != computeSsaDigest(&f3));
+  // Single `Binary.Add` instruction costs 4 abstract units.
+  testing.expectEqual(estimateCalleeCost(&f1), (i64)4);
+
+  // Branch + cold trap block: branch (+3), compare (+4), cold trap (+2), return block add (+4) = 13.
+  g := testing.expectOk(SsaFunction.make(a, "checked_inc", 64));
+  g.setResult(Kind.integer(64));
+  arg := testing.expectOk(g.argument(Kind.integer(64)));
+  b0 := testing.expectOk(g.newBlock());
+  bOk := testing.expectOk(g.newBlock());
+  bTrap := testing.expectOk(g.newBlock());
+  g.startBlock(b0);
+  zero := testing.expectOk(g.integer(64, 0));
+  cond := testing.expectOk(g.compare(Predicate.Ne, arg, zero));
+  _ := testing.expectOk(g.branchIf(cond, bOk, bTrap));
+  g.startBlock(bOk);
+  one := testing.expectOk(g.integer(64, 1));
+  res := testing.expectOk(g.binary(Binary.Add, arg, one));
+  _ := testing.expectOk(g.ret(res));
+  g.startBlock(bTrap);
+  // Call inside cold trap block is ignored by cost estimator (flat +2 for BlockExit.Trap).
+  _ := testing.expectOk(g.call("abort_helper", emptyU64(), Kind.unit()));
+  _ := testing.expectOk(g.trap());
+  _ := testing.expectOk(g.finish());
+  testing.expectEqual(estimateCalleeCost(&g), (i64)13);
+  testExpectValid(a, &g);
+}
+
+test "backend.ssa_inline inlineSingleCall splices branch/trap/slot/DynamicSlot and enforces guards" {
+  const a := testing.testAlloc();
+
+  // Callee with branch, cold trap, stack slot, and DynamicSlot.
+  callee := testing.expectOk(SsaFunction.make(a, "checked_alloc_add", 64));
+  callee.setResult(Kind.integer(64));
+  cArg := testing.expectOk(callee.argument(Kind.integer(64)));
+  cb0 := testing.expectOk(callee.newBlock());
+  cbOk := testing.expectOk(callee.newBlock());
+  cbTrap := testing.expectOk(callee.newBlock());
+
+  callee.locate(100);
+  callee.startBlock(cb0);
+  cZero := testing.expectOk(callee.integer(64, 0));
+  cCond := testing.expectOk(callee.compare(Predicate.Ne, cArg, cZero));
+  _ := testing.expectOk(callee.branchIf(cCond, cbOk, cbTrap));
+
+  callee.locate(110);
+  callee.startBlock(cbOk);
+  slotAddr := testing.expectOk(callee.slotOf(8, 8));
+  _ := testing.expectOk(callee.store(cArg, slotAddr, 0, 8));
+  loaded := testing.expectOk(callee.load(Kind.integer(64), slotAddr, 0, 8));
+  cSixteen := testing.expectOk(callee.integer(64, 16));
+  _ := testing.expectOk(callee.dynamicSlot(cSixteen, 16));
+  cSeven := testing.expectOk(callee.integer(64, 7));
+  sum := testing.expectOk(callee.binary(Binary.Add, loaded, cSeven));
+  _ := testing.expectOk(callee.ret(sum));
+
+  callee.locate(120);
+  callee.startBlock(cbTrap);
+  _ := testing.expectOk(callee.trap());
+  _ := testing.expectOk(callee.finish());
+  testExpectValid(a, &callee);
+
+  // Caller calling `checked_alloc_add` and adding 1 afterwards.
+  caller := testing.expectOk(SsaFunction.make(a, "driver", 64));
+  caller.setResult(Kind.integer(64));
+  x := testing.expectOk(caller.argument(Kind.integer(64)));
+  eb := testing.expectOk(caller.newBlock());
+  caller.locate(200);
+  caller.startBlock(eb);
+  callArgs: [1]u64 = { x };
+  caller.locate(205);
+  called := testing.expectOk(caller.call("checked_alloc_add", callArgs[..], Kind.integer(64)));
+  cOne := testing.expectOk(caller.integer(64, 1));
+  finalVal := testing.expectOk(caller.binary(Binary.Add, called, cOne));
+  _ := testing.expectOk(caller.ret(finalVal));
+  _ := testing.expectOk(caller.finish());
+
+  callerTraps := TrapOriginTable.empty(a);
+  calleeTraps := TrapOriginTable.empty(a);
+  const callIdx := testFindFirstCall(&caller);
+  testing.expectTrue(callIdx != NO_INDEX);
+
+  // Safety guard check: mismatched strictFloat must refuse.
+  calleeStrict := testing.expectOk(cloneSsaFunction(a, &callee));
+  calleeStrict.setStrictFloat(true);
+  testing.expectFalse(testing.expectOk(inlineSingleCall(a, &mut caller, &mut callerTraps, callIdx, &calleeStrict, &calleeTraps, true)));
+
+  // Safety guard check: mismatched @features must refuse.
+  calleeFeat := testing.expectOk(cloneSsaFunction(a, &callee));
+  _ := testing.expectOk(calleeFeat.setFeatures("+avx2"));
+  testing.expectFalse(testing.expectOk(inlineSingleCall(a, &mut caller, &mut callerTraps, callIdx, &calleeFeat, &calleeTraps, true)));
+
+  // Perform the real splice.
+  testing.expectTrue(testing.expectOk(inlineSingleCall(a, &mut caller, &mut callerTraps, callIdx, &callee, &calleeTraps, true)));
+  testExpectValid(a, &caller);
+  testing.expectFalse(testHasCallTo(&caller, "checked_alloc_add"));
+  testing.expectTrue(testHasStackSaveAndRestore(&caller));
+  testing.expectEqual(callerTraps.entries.len(), (usize)1);
+  testing.expectStrEqual(callerTraps.entries.asSlice()[0].originSymbol.asStr(), "checked_alloc_add");
+  testing.expectEqual(callerTraps.entries.asSlice()[0].originPlace, 120ULL);
+  testing.expectEqual(callerTraps.entries.asSlice()[0].callSitePlace, 205ULL);
+  testing.expectEqual(callerTraps.entries.asSlice()[0].depth, (usize)1);
+}
+
+test "backend.ssa_inline inlineModule bottom-up SCC, mutual recursion snapshot, and IPCP" {
+  const a := testing.testAlloc();
+
+  // Internal leaf callee called with a uniform constant argument (42) -> triggers IPCP + inlining.
+  leaf := testing.expectOk(SsaFunction.make(a, "leaf_const", 64));
+  leaf.setResult(Kind.integer(64));
+  lArg := testing.expectOk(leaf.argument(Kind.integer(64)));
+  lb := testing.expectOk(leaf.newBlock());
+  leaf.startBlock(lb);
+  lTwo := testing.expectOk(leaf.integer(64, 2));
+  lMul := testing.expectOk(leaf.binary(Binary.Mul, lArg, lTwo));
+  _ := testing.expectOk(leaf.ret(lMul));
+  _ := testing.expectOk(leaf.finish());
+
+  // Acyclic caller `top` -> calls `leaf_const(42)` and external `ext_sink`.
+  top := testing.expectOk(SsaFunction.make(a, "top", 64));
+  top.setResult(Kind.integer(64));
+  tb := testing.expectOk(top.newBlock());
+  top.startBlock(tb);
+  c42 := testing.expectOk(top.integer(64, 42));
+  tArgs: [1]u64 = { c42 };
+  tRes := testing.expectOk(top.call("leaf_const", tArgs[..], Kind.integer(64)));
+  extArgs: [1]u64 = { tRes };
+  extRes := testing.expectOk(top.call("ext_sink", extArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(top.ret(extRes));
+  _ := testing.expectOk(top.finish());
+
+  // Mutually recursive SCC: `even` <-> `odd`.
+  evenFn := testing.expectOk(SsaFunction.make(a, "even", 64));
+  evenFn.setResult(Kind.integer(64));
+  en := testing.expectOk(evenFn.argument(Kind.integer(64)));
+  eb0 := testing.expectOk(evenFn.newBlock());
+  ebBase := testing.expectOk(evenFn.newBlock());
+  ebRec := testing.expectOk(evenFn.newBlock());
+  evenFn.startBlock(eb0);
+  ez := testing.expectOk(evenFn.integer(64, 0));
+  eCmp := testing.expectOk(evenFn.compare(Predicate.Eq, en, ez));
+  _ := testing.expectOk(evenFn.branchIf(eCmp, ebBase, ebRec));
+  evenFn.startBlock(ebBase);
+  eOne := testing.expectOk(evenFn.integer(64, 1));
+  _ := testing.expectOk(evenFn.ret(eOne));
+  evenFn.startBlock(ebRec);
+  eDec := testing.expectOk(evenFn.binary(Binary.Sub, en, eOne));
+  eCallArgs: [1]u64 = { eDec };
+  eCall := testing.expectOk(evenFn.call("odd", eCallArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(evenFn.ret(eCall));
+  _ := testing.expectOk(evenFn.finish());
+
+  oddFn := testing.expectOk(SsaFunction.make(a, "odd", 64));
+  oddFn.setResult(Kind.integer(64));
+  on := testing.expectOk(oddFn.argument(Kind.integer(64)));
+  ob0 := testing.expectOk(oddFn.newBlock());
+  obBase := testing.expectOk(oddFn.newBlock());
+  obRec := testing.expectOk(oddFn.newBlock());
+  oddFn.startBlock(ob0);
+  oz := testing.expectOk(oddFn.integer(64, 0));
+  oCmp := testing.expectOk(oddFn.compare(Predicate.Eq, on, oz));
+  _ := testing.expectOk(oddFn.branchIf(oCmp, obBase, obRec));
+  oddFn.startBlock(obBase);
+  _ := testing.expectOk(oddFn.ret(oz));
+  oddFn.startBlock(obRec);
+  oOne := testing.expectOk(oddFn.integer(64, 1));
+  oDec := testing.expectOk(oddFn.binary(Binary.Sub, on, oOne));
+  oCallArgs: [1]u64 = { oDec };
+  oCall := testing.expectOk(oddFn.call("even", oCallArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(oddFn.ret(oCall));
+  _ := testing.expectOk(oddFn.finish());
+
+  candidates := Vec<InlineCandidate>.new(a);
+  cTop: InlineCandidate = {
+    .function = top, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  cLeaf: InlineCandidate = {
+    .function = leaf, .hint = InlineHint.Default, .internal = true, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  cEven: InlineCandidate = {
+    .function = evenFn, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  cOdd: InlineCandidate = {
+    .function = oddFn, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  _ := testing.expectOk(candidates.push(cTop));
+  _ := testing.expectOk(candidates.push(cLeaf));
+  _ := testing.expectOk(candidates.push(cEven));
+  _ := testing.expectOk(candidates.push(cOdd));
+
+  res := testing.expectOk(inlineModule(a, &mut candidates, InlineBudget.speed()));
+
+  // Every function after module inlining must pass SSA verification.
+  ci: usize = 0;
+  while (ci < candidates.len()) {
+    testExpectValid(a, &candidates.asSlice()[ci].function);
+    ci = ci + 1;
+  }
+
+  // `leaf_const` was inlined into `top` and specialized by IPCP (`constArgHash != 0`).
+  testing.expectFalse(testHasCallTo(&candidates.asSlice()[0].function, "leaf_const"));
+  testing.expectTrue(testHasCallTo(&candidates.asSlice()[0].function, "ext_sink"));
+  testing.expectTrue(res.totalInlined >= 1);
+  // 3 SCCs: {leaf_const}, {top}, {even, odd}.
+  testing.expectEqual(res.sccCount, (usize)3);
+  const decs := res.decisions.asSlice();
+  testing.expectTrue(decs[1].constArgHash != 0);
+  testing.expectTrue(decs[1].sccId < decs[0].sccId);
+  testing.expectFalse(decs[0].inCycle);
+  testing.expectFalse(decs[1].inCycle);
+  testing.expectTrue(decs[2].inCycle);
+  testing.expectTrue(decs[3].inCycle);
+  testing.expectEqual(decs[2].sccId, decs[3].sccId);
+}
+
+test "backend.ssa_inline SsaInlinePool buildPoolCallee, inlinePoolLeaves, inlinePoolLeavesCopy, inlineFromPool" {
+  const a := testing.testAlloc();
+
+  // Leaf callee `tiny_inc` with one non-framed DataObject and one framed DataObject.
+  leaf := testing.expectOk(testMakeAddOne(a, "tiny_inc", 3));
+  leafObjs := Vec<DataObject>.new(a);
+  roObj: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "silk.str.leaf_msg")),
+    .alignment = 1,
+    .image = testing.expectOk(ByteBuf.fromStr(a, "ok")),
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  framedObj: DataObject = {
+    .symbol = testing.expectOk(ByteBuf.fromStr(a, "silk.frame.tiny_inc")),
+    .alignment = 8,
+    .image = testing.expectOk(ByteBuf.fromStr(a, "fr")),
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = true,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  _ := testing.expectOk(leafObjs.push(roObj));
+  _ := testing.expectOk(leafObjs.push(framedObj));
+  pcLeaf := testing.expectOk(buildPoolCallee(a, leaf, leafObjs, InlineHint.Default, TrapOriginTable.empty(a), "pkg_a"));
+  testing.expectTrue(pcLeaf.isLeaf);
+  testing.expectFalse(pcLeaf.isSelfRecursive);
+  testing.expectTrue(pcLeaf.hasReturn);
+  // Framed DataObject filtered out; non-framed retained.
+  testing.expectEqual(pcLeaf.objects.len(), (usize)1);
+
+  // Mid callee `mid_wrap` calling `tiny_inc`.
+  mid := testing.expectOk(SsaFunction.make(a, "mid_wrap", 64));
+  mid.setResult(Kind.integer(64));
+  mx := testing.expectOk(mid.argument(Kind.integer(64)));
+  mb := testing.expectOk(mid.newBlock());
+  mid.startBlock(mb);
+  mArgs: [1]u64 = { mx };
+  mCall := testing.expectOk(mid.call("tiny_inc", mArgs[..], Kind.integer(64)));
+  mTen := testing.expectOk(mid.integer(64, 10));
+  mRes := testing.expectOk(mid.binary(Binary.Add, mCall, mTen));
+  _ := testing.expectOk(mid.ret(mRes));
+  _ := testing.expectOk(mid.finish());
+  pcMid := testing.expectOk(buildPoolCallee(a, mid, Vec<DataObject>.new(a), InlineHint.Default, TrapOriginTable.empty(a), "pkg_a"));
+  testing.expectFalse(pcMid.isLeaf);
+
+  callees := Vec<PoolCallee>.new(a);
+  _ := testing.expectOk(callees.push(pcLeaf));
+  _ := testing.expectOk(callees.push(pcMid));
+  pool := testing.expectOk(SsaInlinePool.fromCallees(a, callees));
+  testing.expectEqual(pool.count(), (usize)2);
+  const leafIdx := pool.find("tiny_inc");
+  const midIdx := pool.find("mid_wrap");
+  testing.expectTrue(leafIdx != NO_INDEX);
+  testing.expectTrue(midIdx != NO_INDEX);
+  testing.expectEqual(pool.find("missing_sym"), NO_INDEX);
+
+  // Stage-1b: `inlinePoolLeavesCopy` folds `tiny_inc` into a refined copy of `mid_wrap`.
+  refinedOpt := testing.expectOk(inlinePoolLeavesCopy(a, &pool, midIdx, true));
+  gotRefined := false;
+  match refinedOpt {
+    .Some(refVal) => {
+      gotRefined = true;
+      testExpectValid(a, &refVal.function);
+      testing.expectFalse(testHasCallTo(&refVal.function, "tiny_inc"));
+      testing.expectEqual(refVal.objects.len(), (usize)1);
+    },
+    .None => {},
+  };
+  testing.expectTrue(gotRefined);
+
+  // Stage-2: `inlineFromPool` splices `mid_wrap` and transitively `tiny_inc` into `entry_caller`.
+  caller := testing.expectOk(SsaFunction.make(a, "entry_caller", 64));
+  caller.setResult(Kind.integer(64));
+  cx := testing.expectOk(caller.argument(Kind.integer(64)));
+  cb := testing.expectOk(caller.newBlock());
+  caller.startBlock(cb);
+  cArgs: [1]u64 = { cx };
+  cCall := testing.expectOk(caller.call("mid_wrap", cArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(caller.ret(cCall));
+  _ := testing.expectOk(caller.finish());
+
+  callerObjs := Vec<DataObject>.new(a);
+  callerTraps := TrapOriginTable.empty(a);
+  const budget := InlineBudget.silkSpeed();
+  // Cross-package enforcement skips when package differs.
+  const skipped := testing.expectOk(inlineFromPool(a, &mut caller, &mut callerObjs, &mut callerTraps, &pool, "pkg_other", true, &budget));
+  testing.expectEqual(skipped, (usize)0);
+
+  // Same package inlines both `mid_wrap` (round 0) and `tiny_inc` (round 1).
+  const inlined := testing.expectOk(inlineFromPool(a, &mut caller, &mut callerObjs, &mut callerTraps, &pool, "pkg_a", true, &budget));
+  testing.expectEqual(inlined, (usize)2);
+  testExpectValid(a, &caller);
+  testing.expectFalse(testHasCallTo(&caller, "mid_wrap"));
+  testing.expectFalse(testHasCallTo(&caller, "tiny_inc"));
+  testing.expectEqual(callerObjs.len(), (usize)1);
+  testing.expectStrEqual(callerObjs.asSlice()[0].symbol.asStr(), "silk.str.leaf_msg");
+}
+
+test "backend.ssa_inline switch exit, byval param, diverging trap compaction, and cold-block skip" {
+  const a := testing.testAlloc();
+
+  // 1. Callee with a `byval` parameter and a `BlockExit.Switch` exit.
+  swCallee := testing.expectOk(SsaFunction.make(a, "byval_switch", 64));
+  swCallee.setResult(Kind.integer(64));
+  bvPtr := testing.expectOk(swCallee.argument(Kind.address(64)));
+  bvAbi := ParameterAbi.plain();
+  bvAbi.byvalSize = 8;
+  bvAbi.byvalAlignment = 8;
+  swCallee.setArgumentAbi(bvPtr, bvAbi);
+  sb0 := testing.expectOk(swCallee.newBlock());
+  sbDef := testing.expectOk(swCallee.newBlock());
+  sbCase1 := testing.expectOk(swCallee.newBlock());
+  swCallee.startBlock(sb0);
+  loaded := testing.expectOk(swCallee.load(Kind.integer(64), bvPtr, 0, 8));
+  swCases: [2]u64 = { 1, (u64)sbCase1 };
+  _ := testing.expectOk(swCallee.switchOn(loaded, swCases[..], sbDef));
+  swCallee.startBlock(sbCase1);
+  c100 := testing.expectOk(swCallee.integer(64, 100));
+  _ := testing.expectOk(swCallee.ret(c100));
+  swCallee.startBlock(sbDef);
+  c200 := testing.expectOk(swCallee.integer(64, 200));
+  _ := testing.expectOk(swCallee.ret(c200));
+  _ := testing.expectOk(swCallee.finish());
+  testExpectValid(a, &swCallee);
+
+  // Caller passing a stack slot address to `byval_switch`.
+  swCaller := testing.expectOk(SsaFunction.make(a, "sw_caller", 64));
+  swCaller.setResult(Kind.integer(64));
+  scb := testing.expectOk(swCaller.newBlock());
+  swCaller.startBlock(scb);
+  sAddr := testing.expectOk(swCaller.slotOf(8, 8));
+  cOne := testing.expectOk(swCaller.integer(64, 1));
+  _ := testing.expectOk(swCaller.store(cOne, sAddr, 0, 8));
+  swArgs: [1]u64 = { sAddr };
+  swRes := testing.expectOk(swCaller.call("byval_switch", swArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(swCaller.ret(swRes));
+  _ := testing.expectOk(swCaller.finish());
+
+  swTraps := TrapOriginTable.empty(a);
+  emptyTraps := TrapOriginTable.empty(a);
+  const swCallIdx := testFindFirstCall(&swCaller);
+  testing.expectTrue(testing.expectOk(inlineSingleCall(a, &mut swCaller, &mut swTraps, swCallIdx, &swCallee, &emptyTraps, true)));
+  testExpectValid(a, &swCaller);
+  testing.expectFalse(testHasCallTo(&swCaller, "byval_switch"));
+
+  // 2. Diverging (trap-only) callee compacts away unreachable continuation and filters TrapOriginTable.
+  divCallee := testing.expectOk(SsaFunction.make(a, "always_trap", 64));
+  divCallee.setResult(Kind.integer(64));
+  db0 := testing.expectOk(divCallee.newBlock());
+  divCallee.locate(300);
+  divCallee.startBlock(db0);
+  _ := testing.expectOk(divCallee.trap());
+  _ := testing.expectOk(divCallee.finish());
+
+  divCaller := testing.expectOk(SsaFunction.make(a, "calls_trap", 64));
+  divCaller.setResult(Kind.integer(64));
+  dcb := testing.expectOk(divCaller.newBlock());
+  divCaller.locate(400);
+  divCaller.startBlock(dcb);
+  divRes := testing.expectOk(divCaller.call("always_trap", emptyU64(), Kind.integer(64)));
+  _ := testing.expectOk(divCaller.ret(divRes));
+  _ := testing.expectOk(divCaller.finish());
+
+  divTraps := TrapOriginTable.empty(a);
+  // Pre-seed a trap origin on `dcb` exit (which moves to dead `contBlock` and gets compacted away).
+  _ := testing.expectOk(divTraps.add(0, NO_INDEX, 401, "calls_trap", 0, 0));
+  const divCallIdx := testFindFirstCall(&divCaller);
+  testing.expectTrue(testing.expectOk(inlineSingleCall(a, &mut divCaller, &mut divTraps, divCallIdx, &divCallee, &emptyTraps, true)));
+  testExpectValid(a, &divCaller);
+  testing.expectEqual(divTraps.entries.len(), (usize)1);
+  testing.expectStrEqual(divTraps.entries.asSlice()[0].originSymbol.asStr(), "always_trap");
+
+  // 3. Cold-block skipping in `inlineModule`: heuristic callee in a trap-only block is declined with `ColdBlock`.
+  coldHelper := testing.expectOk(testMakeAddOne(a, "cold_helper", 5));
+  coldCaller := testing.expectOk(SsaFunction.make(a, "cold_caller", 64));
+  coldCaller.setResult(Kind.integer(64));
+  flag := testing.expectOk(coldCaller.argument(Kind.flag()));
+  xArg := testing.expectOk(coldCaller.argument(Kind.integer(64)));
+  cbEntry := testing.expectOk(coldCaller.newBlock());
+  cbHot := testing.expectOk(coldCaller.newBlock());
+  cbCold := testing.expectOk(coldCaller.newBlock());
+  coldCaller.startBlock(cbEntry);
+  _ := testing.expectOk(coldCaller.branchIf(flag, cbHot, cbCold));
+  coldCaller.startBlock(cbHot);
+  _ := testing.expectOk(coldCaller.ret(xArg));
+  coldCaller.startBlock(cbCold);
+  chArgs: [1]u64 = { xArg };
+  _ := testing.expectOk(coldCaller.call("cold_helper", chArgs[..], Kind.integer(64)));
+  _ := testing.expectOk(coldCaller.trap());
+  _ := testing.expectOk(coldCaller.finish());
+
+  cands := Vec<InlineCandidate>.new(a);
+  cc1: InlineCandidate = {
+    .function = coldCaller, .hint = InlineHint.Default, .internal = false, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  cc2: InlineCandidate = {
+    .function = coldHelper, .hint = InlineHint.Default, .internal = true, .addressTaken = false, .trapOrigins = TrapOriginTable.empty(a)
+  };
+  _ := testing.expectOk(cands.push(cc1));
+  _ := testing.expectOk(cands.push(cc2));
+
+  coldRes := testing.expectOk(inlineModule(a, &mut cands, InlineBudget.speed()));
+  testing.expectEqual(coldRes.totalInlined, (usize)0);
+  testExpectValid(a, &cands.asSlice()[0].function);
+  testing.expectTrue(testHasCallTo(&cands.asSlice()[0].function, "cold_helper"));
+  const reads := coldRes.decisions.asSlice()[0].reads.asSlice();
+  testing.expectEqual(reads.len, (usize)1);
+  testing.expectEqual(reads[0].reason, DeclineReason.ColdBlock);
+}

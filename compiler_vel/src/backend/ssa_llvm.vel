@@ -1,0 +1,3863 @@
+//! Target-neutral `SsaFunction` and `SsaData` emitter over `backend.bitcode`.
+//!
+//! # When to use
+//! Call [`emitInto`], [`emitFunction`], [`emitDataObject`], [`emitUnit`], [`emitUnitWithSeen`],
+//! [`emitFragment`], [`emitUnitFragment`], or [`emitUnitFragmentWithSeen`] to translate finished
+//! SSA functions and static data objects directly into LLVM bitcode (`bitcode.Module` / `SLKF`
+//! fragments) for LLVM optimization (`-O0`..`-O3`, ThinLTO) without going through MIR or any
+//! semantic module.
+//!
+//! # Details
+//! - Block parameters lower to LLVM `phi` instructions with forward-reference reservation.
+//! - Stack slots lower to entry-block `alloca`s; `DynamicSlot` lowers to dynamic `alloca`, and
+//!   `StackSave` / `StackRestore` lower to `@llvm.stacksave.p0` / `@llvm.stackrestore.p0`.
+//! - Volatile loads, stores, copies, fills, and `returns_twice` calls preserve their LLVM
+//!   attributes and volatile flags.
+//! - Functions with `strictFloat` enabled carry the `strictfp` function attribute, attach
+//!   `strictfp` to every call site, and lower floating-point arithmetic, comparisons, conversions,
+//!   FMA, and square root to `@llvm.experimental.constrained.*` intrinsics with
+//!   `metadata !"round.dynamic"` and `metadata !"fpexcept.strict"`.
+//! - Wide integers (`> 64` bits) use `CST_CODE_WIDE_INTEGER`; `half` (16), `float` (32),
+//!   `double` (64), `x86_fp80` (80), and `fp128` (128) constants and ABI coercions (`VectorRegister`
+//!   -> `fp128`, `X87` -> `x86_fp80`) are encoded directly.
+//! - `ssa_data.DataObject` globals emit zero-initialized `.bss` arrays, byte string initializers,
+//!   or packed structs mixing byte runs with symbol-plus-addend constant GEPs, honoring alignment,
+//!   mutability, thread-local storage, and internal vs external linkage.
+import backend.bitcode as Bitcode
+import backend.bitcode { Module }
+import backend.bitcode_text as BitcodeText
+import backend.llvm_native as LlvmNative
+import backend.ssa_data { DataObject, DataPointer, Lowered, LoweredFunction }
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  ArchOperation,
+  AtomicOrdering,
+  Binary,
+  Block,
+  BlockExit,
+  Cast,
+  ConstantForm,
+  Count,
+  Edge,
+  Extreme,
+  Form,
+  Instruction,
+  Kind,
+  MemoryEffect,
+  Modify,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  attributeAlwaysInline,
+  attributeCold,
+  attributeInlineHint,
+  attributeNoInline,
+  attributeNoUnwind,
+  expectNone,
+  expectTrue as ssaExpectTrue,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+const U64_MAX: u64 = ~(u64)0;
+const USIZE_MAX: usize = ~(usize)0;
+const PLACE_LOW_MASK: u64 = 281474976710655ULL;
+
+/// Classification of SSA constructs this LLVM emitter does not support.
+pub enum UnsupportedKind : u8 {
+  ArchIntrinsic,
+  WasmGlobalGet,
+  WasmGlobalSet,
+  OpenBlock,
+  FloatBitWidth,
+  FloatConstantBitWidth,
+  LinkConstantSymbol,
+  FloatIdentityWidth,
+  ConstrainedFloatBinary,
+  ConstrainedFloatCompare,
+  OverflowBinary,
+  SaturateBinary,
+  FloatBinary,
+  UMulHiSeparate,
+  SMulHiSeparate,
+};
+
+/// An SSA construct this LLVM emitter does not support.
+pub struct Unsupported {
+  /// Classification of the unsupported construct.
+  pub kind: UnsupportedKind,
+};
+
+impl Unsupported {
+  /// Short static description of the unsupported construct.
+  pub fn reason(self: Self) -> str<'static> {
+    match self.kind {
+      UnsupportedKind.ArchIntrinsic => { return "direct-backend ArchIntrinsic is not lowered by SsaLlvm"; },
+      UnsupportedKind.WasmGlobalGet => { return "WasmGlobalGet is only supported by the direct Wasm backend"; },
+      UnsupportedKind.WasmGlobalSet => { return "WasmGlobalSet is only supported by the direct Wasm backend"; },
+      UnsupportedKind.OpenBlock => { return "open block in unfinished SsaFunction"; },
+      UnsupportedKind.FloatBitWidth => { return "unsupported float bit width"; },
+      UnsupportedKind.FloatConstantBitWidth => { return "unsupported float constant bit width"; },
+      UnsupportedKind.LinkConstantSymbol => { return "unsupported link-time constant symbol"; },
+      UnsupportedKind.FloatIdentityWidth => { return "unsupported float width for identity 1.0"; },
+      UnsupportedKind.ConstrainedFloatBinary => { return "unsupported constrained floating binary op"; },
+      UnsupportedKind.ConstrainedFloatCompare => { return "non-float predicate in constrained float compare"; },
+      UnsupportedKind.OverflowBinary => { return "unsupported overflow binary op"; },
+      UnsupportedKind.SaturateBinary => { return "unsupported saturating binary op"; },
+      UnsupportedKind.FloatBinary => { return "unsupported floating binary op"; },
+      UnsupportedKind.UMulHiSeparate => { return "UMulHi handled separately"; },
+      UnsupportedKind.SMulHiSeparate => { return "SMulHi handled separately"; },
+    };
+  }
+}
+
+/// Error returned while lowering SSA functions or units to LLVM bitcode.
+pub enum EmitError {
+  /// The SSA input contains a construct not supported by this LLVM emitter.
+  Unsupported(Unsupported),
+  /// Memory allocation failed while constructing LLVM bitcode records.
+  Alloc(AllocError),
+};
+
+/// Options controlling unit-level LLVM bitcode emission.
+pub owned struct EmitOptions {
+  /// Optional prefix prepended to internal (non-exported) function and data symbols and their
+  /// intra-unit references so multiple `SLKF` units merge cleanly without internal name collisions.
+  pub unitPrefix: ByteBuf,
+  /// Optional `source_filename` recorded in the LLVM bitcode module.
+  pub sourceFilename: ByteBuf,
+  /// Whether `SsaFunction.strictFloat` emits LLVM `strictfp` constrained FP intrinsics. Set to
+  /// `false` for targets whose LLVM SelectionDAG backend lacks constrained FP lowering (such as
+  /// WebAssembly).
+  pub allowStrictFloat: bool,
+  /// Whether to mark internal definitions `dso_local`.
+  pub dsoLocalInternal: bool,
+  /// Whether instruction places become `Module.location` markers for a line table. A place is
+  /// then `(file + 1) << 48 | line << 24 | column`, absolute, and its marker's position is
+  /// `fileBase + file`; a place of zero keeps the previous one.
+  pub lines: bool,
+  /// What `lines` adds to each place's file.
+  pub fileBase: u64,
+  /// Whether the link has no C runtime string functions, so LLVM must not turn a loop into a
+  /// `strlen` or `wcslen` call (`no-builtin-strlen`, `no-builtin-wcslen`). Windows links reach
+  /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
+  /// `/DEFAULTLIB` directives, which these objects lack.
+  pub noStringBuiltins: bool,
+};
+
+impl EmitOptions {
+  /// Default emission options: no unit prefix, no source filename, `strictfp` enabled, and
+  /// `dso_local` on internal definitions.
+  pub fn plain(a: AllocRef) -> EmitOptions {
+    opts: EmitOptions = {
+      .unitPrefix = ByteBuf.new(a),
+      .sourceFilename = ByteBuf.new(a),
+      .allowStrictFloat = true,
+      .dsoLocalInternal = true,
+      .lines = false,
+      .fileBase = 0,
+      .noStringBuiltins = false,
+    };
+    return opts;
+  }
+}
+
+/// One `silk_seen` function-execution coverage record emitted into an LLVM bitcode unit.
+pub owned struct SeenRecord {
+  pub fnName: ByteBuf,
+  pub seenSym: ByteBuf,
+  pub digest: [16]u8,
+};
+
+impl SeenRecord {
+  /// Constructs a [`SeenRecord`] copying `fnName`, `seenSym`, and up to 16 bytes of `digest`.
+  pub fn make(
+    a: AllocRef,
+    fnName: &[u8],
+    seenSym: &[u8],
+    digest: &[u8]
+  ) -> Result<SeenRecord, AllocError> {
+    fnBuf := try ByteBuf.fromSlice(a, fnName);
+    symBuf := try ByteBuf.fromSlice(a, seenSym);
+    rec: SeenRecord = {
+      .fnName = fnBuf,
+      .seenSym = symBuf,
+      .digest = {},
+    };
+    i: usize = 0;
+    while (i < 16 && i < digest.len) {
+      rec.digest[i] = digest[i];
+      i = i + 1;
+    }
+    return .Ok(rec);
+  }
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+fn unsupported(kind: UnsupportedKind) -> EmitError {
+  u: Unsupported = { .kind = kind };
+  return EmitError.Unsupported(u);
+}
+
+fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, EmitError> {
+  match res {
+    .Ok(v) => { return .Ok(v); },
+    .Err(e) => { return .Err(EmitError.Alloc(e)); },
+  };
+}
+
+fn mapAllocU64(res: Result<u64, AllocError>) -> Result<u64, EmitError> {
+  match res {
+    .Ok(v) => { return .Ok(v); },
+    .Err(e) => { return .Err(EmitError.Alloc(e)); },
+  };
+}
+
+fn mapAllocBuf(res: Result<ByteBuf, AllocError>) -> Result<ByteBuf, EmitError> {
+  match res {
+    .Ok(v) => { return .Ok(v); },
+    .Err(e) => { return .Err(EmitError.Alloc(e)); },
+  };
+}
+
+fn mapAllocGraph(res: Result<SsaGraph, AllocError>) -> Result<SsaGraph, EmitError> {
+  match res {
+    .Ok(v) => { return .Ok(v); },
+    .Err(e) => { return .Err(EmitError.Alloc(e)); },
+  };
+}
+
+fn mapAllocVecU64(res: Result<Vec<u64>, AllocError>) -> Result<Vec<u64>, EmitError> {
+  match res {
+    .Ok(v) => { return .Ok(v); },
+    .Err(e) => { return .Err(EmitError.Alloc(e)); },
+  };
+}
+
+fn emptyU64() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emptyU8() -> &'static [u8] {
+  empty: &'static [u8] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emptySeenRecords() -> &'static [SeenRecord] {
+  empty: &'static [SeenRecord] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn vecAppendRepeated<T>(dst: &mut Vec<T>, value: T, count: usize) -> Result<bool, AllocError> {
+  if (count == 0) {
+    return .Ok(true);
+  }
+  try dst.reserve(count);
+  i: usize = 0;
+  while (i < count) {
+    try dst.push(value);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn sliceView<'a>(data: &'a [u8], start: usize, length: usize) -> &'a [u8] {
+  if (length == 0) {
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  return data[start..start + length];
+}
+
+fn equalBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < left.len) {
+    if (left[i] != right[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn allZero(bytes: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < bytes.len) {
+    if (bytes[i] != 0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn isStrictFloatCast(op: Cast) -> bool {
+  return match op {
+    Cast.FPToSI => true,
+    Cast.FPToUI => true,
+    Cast.SIToFP => true,
+    Cast.UIToFP => true,
+    Cast.FPTrunc => true,
+    Cast.FPExt => true,
+    _ => false,
+  };
+}
+
+fn isSignalingFloatPredicate(pred: Predicate) -> bool {
+  return match pred {
+    Predicate.Ogt => true,
+    Predicate.Oge => true,
+    Predicate.Olt => true,
+    Predicate.Ole => true,
+    Predicate.Ugtf => true,
+    Predicate.Ugef => true,
+    Predicate.Ultf => true,
+    Predicate.Ulef => true,
+    _ => false,
+  };
+}
+
+fn constrainedBinaryStem(op: Binary) -> Result<str<'static>, EmitError> {
+  match op {
+    Binary.Add => { return .Ok("experimental.constrained.fadd"); },
+    Binary.Sub => { return .Ok("experimental.constrained.fsub"); },
+    Binary.Mul => { return .Ok("experimental.constrained.fmul"); },
+    Binary.UDiv => { return .Ok("experimental.constrained.fdiv"); },
+    Binary.SDiv => { return .Ok("experimental.constrained.fdiv"); },
+    Binary.URem => { return .Ok("experimental.constrained.frem"); },
+    Binary.SRem => { return .Ok("experimental.constrained.frem"); },
+    _ => { return .Err(unsupported(UnsupportedKind.ConstrainedFloatBinary)); },
+  };
+}
+
+fn extremeStem(which: Extreme) -> str<'static> {
+  match which {
+    Extreme.SignedMinimum => { return "smin"; },
+    Extreme.SignedMaximum => { return "smax"; },
+    Extreme.UnsignedMinimum => { return "umin"; },
+    Extreme.UnsignedMaximum => { return "umax"; },
+    Extreme.FloatMinimum => { return "minimum"; },
+    Extreme.FloatMaximum => { return "maximum"; },
+  };
+}
+
+fn floatPredicateName(pred: Predicate) -> Result<str<'static>, EmitError> {
+  match pred {
+    Predicate.Oeq => { return .Ok("oeq"); },
+    Predicate.One => { return .Ok("one"); },
+    Predicate.Ogt => { return .Ok("ogt"); },
+    Predicate.Oge => { return .Ok("oge"); },
+    Predicate.Olt => { return .Ok("olt"); },
+    Predicate.Ole => { return .Ok("ole"); },
+    Predicate.Ord => { return .Ok("ord"); },
+    Predicate.Ueq => { return .Ok("ueq"); },
+    Predicate.Une => { return .Ok("une"); },
+    Predicate.Ugtf => { return .Ok("ugt"); },
+    Predicate.Ugef => { return .Ok("uge"); },
+    Predicate.Ultf => { return .Ok("ult"); },
+    Predicate.Ulef => { return .Ok("ule"); },
+    Predicate.Uno => { return .Ok("uno"); },
+    _ => { return .Err(unsupported(UnsupportedKind.ConstrainedFloatCompare)); },
+  };
+}
+
+fn overflowStem(op: Binary, isSigned: bool) -> Result<str<'static>, EmitError> {
+  match op {
+    Binary.Add => {
+      if (isSigned) {
+        return .Ok("sadd.with.overflow");
+      }
+      return .Ok("uadd.with.overflow");
+    },
+    Binary.Sub => {
+      if (isSigned) {
+        return .Ok("ssub.with.overflow");
+      }
+      return .Ok("usub.with.overflow");
+    },
+    Binary.Mul => {
+      if (isSigned) {
+        return .Ok("smul.with.overflow");
+      }
+      return .Ok("umul.with.overflow");
+    },
+    _ => { return .Err(unsupported(UnsupportedKind.OverflowBinary)); },
+  };
+}
+
+fn saturateStem(op: Binary, isSigned: bool) -> Result<str<'static>, EmitError> {
+  match op {
+    Binary.Add => {
+      if (isSigned) {
+        return .Ok("sadd.sat");
+      }
+      return .Ok("uadd.sat");
+    },
+    Binary.Sub => {
+      if (isSigned) {
+        return .Ok("ssub.sat");
+      }
+      return .Ok("usub.sat");
+    },
+    _ => { return .Err(unsupported(UnsupportedKind.SaturateBinary)); },
+  };
+}
+
+fn reductionStem(which: Reduction) -> str<'static> {
+  match which {
+    Reduction.Add => { return "vector.reduce.add"; },
+    Reduction.Mul => { return "vector.reduce.mul"; },
+    Reduction.And => { return "vector.reduce.and"; },
+    Reduction.Or => { return "vector.reduce.or"; },
+    Reduction.Xor => { return "vector.reduce.xor"; },
+    Reduction.SignedMinimum => { return "vector.reduce.smin"; },
+    Reduction.SignedMaximum => { return "vector.reduce.smax"; },
+    Reduction.UnsignedMinimum => { return "vector.reduce.umin"; },
+    Reduction.UnsignedMaximum => { return "vector.reduce.umax"; },
+    Reduction.FloatAdd => { return "vector.reduce.fadd"; },
+    Reduction.FloatMul => { return "vector.reduce.fmul"; },
+    Reduction.FloatMinimum => { return "vector.reduce.fmin"; },
+    Reduction.FloatMaximum => { return "vector.reduce.fmax"; },
+  };
+}
+
+fn binaryOpcode(op: Binary, isFloat: bool) -> Result<u64, EmitError> {
+  if (isFloat) {
+    match op {
+      Binary.Add => { return .Ok(Bitcode.opAdd()); },
+      Binary.Sub => { return .Ok(Bitcode.opSub()); },
+      Binary.Mul => { return .Ok(Bitcode.opMul()); },
+      Binary.UDiv => { return .Ok(Bitcode.opSDiv()); },
+      Binary.SDiv => { return .Ok(Bitcode.opSDiv()); },
+      Binary.URem => { return .Ok(Bitcode.opSRem()); },
+      Binary.SRem => { return .Ok(Bitcode.opSRem()); },
+      _ => { return .Err(unsupported(UnsupportedKind.FloatBinary)); },
+    };
+  }
+  match op {
+    Binary.Add => { return .Ok(Bitcode.opAdd()); },
+    Binary.Sub => { return .Ok(Bitcode.opSub()); },
+    Binary.Mul => { return .Ok(Bitcode.opMul()); },
+    Binary.UDiv => { return .Ok(Bitcode.opUDiv()); },
+    Binary.SDiv => { return .Ok(Bitcode.opSDiv()); },
+    Binary.URem => { return .Ok(Bitcode.opURem()); },
+    Binary.SRem => { return .Ok(Bitcode.opSRem()); },
+    Binary.Shl => { return .Ok(Bitcode.opShl()); },
+    Binary.LShr => { return .Ok(Bitcode.opLShr()); },
+    Binary.AShr => { return .Ok(Bitcode.opAShr()); },
+    Binary.And => { return .Ok(Bitcode.opAnd()); },
+    Binary.Or => { return .Ok(Bitcode.opOr()); },
+    Binary.Xor => { return .Ok(Bitcode.opXor()); },
+    Binary.UMulHi => { return .Err(unsupported(UnsupportedKind.UMulHiSeparate)); },
+    Binary.SMulHi => { return .Err(unsupported(UnsupportedKind.SMulHiSeparate)); },
+  };
+}
+
+fn predicateCode(pred: Predicate) -> u64 {
+  return match pred {
+    Predicate.Eq => Bitcode.intEq(),
+    Predicate.Ne => Bitcode.intNe(),
+    Predicate.Ugt => Bitcode.intUgt(),
+    Predicate.Uge => Bitcode.intUge(),
+    Predicate.Ult => Bitcode.intUlt(),
+    Predicate.Ule => Bitcode.intUle(),
+    Predicate.Sgt => Bitcode.intSgt(),
+    Predicate.Sge => Bitcode.intSge(),
+    Predicate.Slt => Bitcode.intSlt(),
+    Predicate.Sle => Bitcode.intSle(),
+    Predicate.Oeq => Bitcode.floatOeq(),
+    Predicate.One => Bitcode.floatOne(),
+    Predicate.Ogt => Bitcode.floatOgt(),
+    Predicate.Oge => Bitcode.floatOge(),
+    Predicate.Olt => Bitcode.floatOlt(),
+    Predicate.Ole => Bitcode.floatOle(),
+    Predicate.Ord => Bitcode.floatOrd(),
+    Predicate.Ueq => Bitcode.floatUeq(),
+    Predicate.Une => Bitcode.floatUne(),
+    Predicate.Ugtf => Bitcode.floatUgt(),
+    Predicate.Ugef => Bitcode.floatUge(),
+    Predicate.Ultf => Bitcode.floatUlt(),
+    Predicate.Ulef => Bitcode.floatUle(),
+    Predicate.Uno => Bitcode.floatUno(),
+  };
+}
+
+fn castOpcode(op: Cast) -> u64 {
+  return match op {
+    Cast.Trunc => Bitcode.castTrunc(),
+    Cast.ZExt => Bitcode.castZExt(),
+    Cast.SExt => Bitcode.castSExt(),
+    Cast.FPToSI => Bitcode.castFPToSI(),
+    Cast.FPToUI => Bitcode.castFPToUI(),
+    Cast.SIToFP => Bitcode.castSIToFP(),
+    Cast.UIToFP => Bitcode.castUIToFP(),
+    Cast.FPTrunc => Bitcode.castFPTrunc(),
+    Cast.FPExt => Bitcode.castFPExt(),
+    Cast.Bitcast => Bitcode.castBitcast(),
+    Cast.IntToPtr => Bitcode.castIntToPtr(),
+    Cast.PtrToInt => Bitcode.castPtrToInt(),
+  };
+}
+
+fn bitcodeOrdering(ordering: AtomicOrdering) -> u64 {
+  return match ordering {
+    AtomicOrdering.Relaxed => Bitcode.orderMonotonic(),
+    AtomicOrdering.Acquire => Bitcode.orderAcquire(),
+    AtomicOrdering.Release => Bitcode.orderRelease(),
+    AtomicOrdering.AcqRel => Bitcode.orderAcquireRelease(),
+    AtomicOrdering.SeqCst => Bitcode.orderSequential(),
+  };
+}
+
+fn rmwOpcode(op: Modify) -> u64 {
+  return match op {
+    Modify.Exchange => Bitcode.rmwXchg(),
+    Modify.Add => Bitcode.rmwAdd(),
+    Modify.Sub => Bitcode.rmwSub(),
+    Modify.And => Bitcode.rmwAnd(),
+    Modify.Or => Bitcode.rmwOr(),
+    Modify.Xor => Bitcode.rmwXor(),
+    Modify.SignedMinimum => Bitcode.rmwMin(),
+    Modify.SignedMaximum => Bitcode.rmwMax(),
+    Modify.UnsignedMinimum => Bitcode.rmwUMin(),
+    Modify.UnsignedMaximum => Bitcode.rmwUMax(),
+  };
+}
+
+fn appendDecimal(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  if (value == 0) {
+    return out.pushStr("0");
+  }
+  digits: [20]u8 = {};
+  at: usize = 20;
+  rest := value;
+  while (rest > 0) {
+    at = at - 1;
+    digits[at] = (u8)(48 + rest % 10);
+    rest = rest / 10;
+  }
+  const digSlice: &[u8] = { .ptr = &digits[at], .len = 20 - at };
+  return out.pushBytes(digSlice);
+}
+
+fn appendMangledKind(out: &mut ByteBuf, kind: Kind) -> Result<bool, AllocError> {
+  if (kind.isVector()) {
+    try out.pushStr("v");
+    try appendDecimal(out, (u64)kind.elements);
+  }
+  match kind.form {
+    Form.Integer => {
+      try out.pushStr("i");
+      try appendDecimal(out, (u64)kind.bits);
+    },
+    Form.Float => {
+      try out.pushStr("f");
+      try appendDecimal(out, (u64)kind.bits);
+    },
+    Form.Address => {
+      try out.pushStr("p0");
+    },
+    Form.Unit => {},
+  };
+  return .Ok(true);
+}
+
+fn intrinsicName(a: AllocRef, stem: &[u8], kind: Kind) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.fromStr(a, "llvm.");
+  try name.pushBytes(stem);
+  try name.pushStr(".");
+  try appendMangledKind(&mut name, kind);
+  return .Ok(name);
+}
+
+fn intrinsicName2(a: AllocRef, stem: &[u8], first: Kind, second: Kind) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.fromStr(a, "llvm.");
+  try name.pushBytes(stem);
+  try name.pushStr(".");
+  try appendMangledKind(&mut name, first);
+  try name.pushStr(".");
+  try appendMangledKind(&mut name, second);
+  return .Ok(name);
+}
+
+fn byteOffset(module: &mut Module, addressBits: usize, base: u64, offset: u64) -> Result<u64, AllocError> {
+  if (offset == 0) {
+    return .Ok(base);
+  }
+  const i8Ty := try module.integer(8);
+  const wordTy := try module.integer(addressBits);
+  const idx := try module.intConst(wordTy, offset);
+  indices: [1]u64 = { idx };
+  const idxSlice: &[u64] = { .ptr = &indices[0], .len = 1 };
+  return module.gep(0, i8Ty, base, idxSlice);
+}
+
+fn floatOne(module: &mut Module, kind: Kind) -> Result<u64, EmitError> {
+  if (kind.bits == 16) {
+    return mapAllocU64(module.halfBits(15360));
+  }
+  if (kind.bits == 32) {
+    return mapAllocU64(module.float32Bits(1065353216));
+  }
+  if (kind.bits == 64) {
+    const f64Ty := try mapAllocU64(module.floating(64));
+    return mapAllocU64(module.floatConst(f64Ty, 4607182418800017408ULL));
+  }
+  if (kind.bits == 80) {
+    return mapAllocU64(module.x86Fp80Bits(16383, 9223372036854775808ULL));
+  }
+  if (kind.bits == 128) {
+    return mapAllocU64(module.fp128Bits(0, 4611404543450677248ULL));
+  }
+  return .Err(unsupported(UnsupportedKind.FloatIdentityWidth));
+}
+
+fn maskShiftAmount(module: &mut Module, kind: Kind, rhs: u64) -> Result<u64, AllocError> {
+  const width := (u64)kind.bits;
+  const elemTy := try module.integer(kind.bits);
+  vecTy := elemTy;
+  if (kind.isVector()) {
+    vecTy = try module.vector(kind.elements, elemTy);
+  }
+  if (width > 0 && (width & (width - 1)) == 0) {
+    const maskLane := try module.intConst(elemTy, width - 1);
+    maskVal := maskLane;
+    if (kind.isVector()) {
+      maskVal = try module.splat(vecTy, maskLane);
+    }
+    return module.binary(Bitcode.opAnd(), rhs, maskVal, 0);
+  }
+  const widthLane := try module.intConst(elemTy, width);
+  widthVal := widthLane;
+  if (kind.isVector()) {
+    widthVal = try module.splat(vecTy, widthLane);
+  }
+  return module.binary(Bitcode.opURem(), rhs, widthVal, 0);
+}
+
+fn emitMulHi(
+  module: &mut Module,
+  kind: Kind,
+  isSigned: bool,
+  lhs: u64,
+  rhs: u64
+) -> Result<u64, AllocError> {
+  const wideScalar := try module.integer(kind.bits * 2);
+  wideTy := wideScalar;
+  if (kind.isVector()) {
+    wideTy = try module.vector(kind.elements, wideScalar);
+  }
+  const extOp: u64 = isSigned ? Bitcode.castSExt() : Bitcode.castZExt();
+  const extL := try module.cast(extOp, lhs, wideTy);
+  const extR := try module.cast(extOp, rhs, wideTy);
+  const prod := try module.binary(Bitcode.opMul(), extL, extR, 0);
+  const shiftLane := try module.intConst(wideScalar, (u64)kind.bits);
+  shiftVal := shiftLane;
+  if (kind.isVector()) {
+    shiftVal = try module.splat(wideTy, shiftLane);
+  }
+  const hi := try module.binary(Bitcode.opLShr(), prod, shiftVal, 0);
+  const narrowScalar := try module.integer(kind.bits);
+  narrowTy := narrowScalar;
+  if (kind.isVector()) {
+    narrowTy = try module.vector(kind.elements, narrowScalar);
+  }
+  return module.cast(Bitcode.castTrunc(), hi, narrowTy);
+}
+
+fn strictFpCallAttributes(module: &mut Module) -> Result<u64, AllocError> {
+  module.beginAttributes();
+  enc: [2]u64 = { 0, Bitcode.attrStrictFP() };
+  const encSlice: &[u64] = { .ptr = &enc[0], .len = 2 };
+  try module.attributeGroup(Bitcode.positionFunction(), encSlice);
+  return module.endAttributes();
+}
+
+fn appendStringAttribute(enc: &mut Vec<u64>, key: &[u8], val: &[u8]) -> Result<bool, AllocError> {
+  try enc.push(4);
+  i: usize = 0;
+  while (i < key.len) {
+    try enc.push((u64)key[i]);
+    i = i + 1;
+  }
+  try enc.push(0);
+  i = 0;
+  while (i < val.len) {
+    try enc.push((u64)val[i]);
+    i = i + 1;
+  }
+  try enc.push(0);
+  return .Ok(true);
+}
+
+fn addExtensionAttr(module: &mut Module, position: u64, extension: AbiExtension) -> Result<bool, AllocError> {
+  match extension {
+    AbiExtension.None => {},
+    AbiExtension.Signed => {
+      enc: [2]u64 = { 0, Bitcode.attrSignExt() };
+      const encSlice: &[u64] = { .ptr = &enc[0], .len = 2 };
+      try module.attributeGroup(position, encSlice);
+    },
+    AbiExtension.Unsigned => {
+      enc: [2]u64 = { 0, Bitcode.attrZeroExt() };
+      const encSlice: &[u64] = { .ptr = &enc[0], .len = 2 };
+      try module.attributeGroup(position, encSlice);
+    },
+  };
+  return .Ok(true);
+}
+
+fn addParameterAbi(module: &mut Module, position: u64, abi: ParameterAbi) -> Result<bool, AllocError> {
+  enc := Vec<u64>.new(module.alloc());
+  match abi.extension {
+    AbiExtension.None => {},
+    AbiExtension.Signed => {
+      try enc.push(0);
+      try enc.push(Bitcode.attrSignExt());
+    },
+    AbiExtension.Unsigned => {
+      try enc.push(0);
+      try enc.push(Bitcode.attrZeroExt());
+    },
+  };
+  if (abi.byvalSize > 0) {
+    const i8Ty := try module.integer(8);
+    const arrTy := try module.array((usize)abi.byvalSize, i8Ty);
+    try enc.push(6);
+    try enc.push(Bitcode.attrByVal());
+    try enc.push(arrTy);
+    if (abi.byvalAlignment > 0) {
+      try enc.push(1);
+      try enc.push(Bitcode.attrAlign());
+      try enc.push((u64)abi.byvalAlignment);
+    }
+  }
+  if (abi.sret) {
+    const i8Ty := try module.integer(8);
+    try enc.push(6);
+    try enc.push(Bitcode.attrStructRet());
+    try enc.push(i8Ty);
+  }
+  if (abi.stackAlignment > 0) {
+    try enc.push(1);
+    try enc.push(Bitcode.attrAlignStack());
+    try enc.push((u64)abi.stackAlignment);
+  }
+  if (enc.len() > 0) {
+    try module.attributeGroup(position, enc.asSlice());
+  }
+  return .Ok(true);
+}
+
+// How many consecutive ABI parameters from `at` form one grouped C aggregate: the head's
+// `groupRemaining`, or 1 for an ungrouped parameter.
+fn groupLength(params: &[ParameterAbi], at: usize) -> usize {
+  const remaining := (usize)params[at].groupRemaining;
+  if (remaining <= 1 || at + remaining > params.len) {
+    return 1;
+  }
+  return remaining;
+}
+
+// `groupLength` for the defined function's own arguments, when every member has the head's kind
+// and value class (the members of one `[N x T]` parameter).
+fn argumentGroup(f: &SsaFunction, at: usize, count: usize) -> usize {
+  const remaining := (usize)f.argumentAbi(at).groupRemaining;
+  if (remaining <= 1 || at + remaining > count) {
+    return 1;
+  }
+  const args := f.arguments.asSlice();
+  const head := f.kindOf(args[at]);
+  member: usize = 1;
+  while (member < remaining) {
+    if (!f.kindOf(args[at + member]).equals(head)
+      || f.argumentValueClass(at + member) != f.argumentValueClass(at)) {
+      return 1;
+    }
+    member = member + 1;
+  }
+  return remaining;
+}
+
+// `groupLength` for the arguments `ops[argStart..]` of a call through ABI descriptor `abi`, when
+// every member has the head's kind and value class.
+fn callGroup(f: &SsaFunction, abi: usize, ops: &[u64], argStart: usize, at: usize) -> usize {
+  const params := f.callParameterAbisOf(abi);
+  if (at >= params.len) {
+    return 1;
+  }
+  const remaining := groupLength(params, at);
+  if (remaining <= 1 || argStart + at + remaining > ops.len) {
+    return 1;
+  }
+  const head := f.kindOf(ops[argStart + at]);
+  member: usize = 1;
+  while (member < remaining) {
+    if (!f.kindOf(ops[argStart + at + member]).equals(head)
+      || f.callParameterValueClass(abi, at + member) != f.callParameterValueClass(abi, at)) {
+      return 1;
+    }
+    member = member + 1;
+  }
+  return remaining;
+}
+
+fn emitFunctionAttributes(
+  module: &mut Module,
+  f: &SsaFunction,
+  paramCount: usize,
+  strictFloat: bool,
+  noStringBuiltins: bool
+) -> Result<u64, AllocError> {
+  const a := module.alloc();
+  module.beginAttributes();
+  try addExtensionAttr(module, Bitcode.positionResult(), f.resultExtension);
+  at: usize = 0;
+  position: u64 = 1;
+  while (at < paramCount) {
+    const abi := f.argumentAbi(at);
+    try addParameterAbi(module, position, abi);
+    at = at + argumentGroup(f, at, paramCount);
+    position = position + 1;
+  }
+  fnEnc := Vec<u64>.new(a);
+  if (strictFloat) {
+    try fnEnc.push(0);
+    try fnEnc.push(Bitcode.attrStrictFP());
+  }
+  cFlags: [5]u8 = {
+    attributeNoUnwind,
+    attributeInlineHint,
+    attributeAlwaysInline,
+    attributeNoInline,
+    attributeCold,
+  };
+  cKinds: [5]u64 = {
+    Bitcode.attrNoUnwind(),
+    Bitcode.attrInlineHint(),
+    Bitcode.attrAlwaysInline(),
+    Bitcode.attrNoInline(),
+    Bitcode.attrCold(),
+  };
+  ca: usize = 0;
+  while (ca < 5) {
+    if ((f.cAttributes & cFlags[ca]) != 0) {
+      try fnEnc.push(0);
+      try fnEnc.push(cKinds[ca]);
+    }
+    ca = ca + 1;
+  }
+  const features := f.targetFeatures();
+  if (features.len > 0) {
+    try appendStringAttribute(&mut fnEnc, "target-features", features);
+  }
+  if (noStringBuiltins) {
+    try appendStringAttribute(&mut fnEnc, "no-builtin-strlen", "");
+    try appendStringAttribute(&mut fnEnc, "no-builtin-wcslen", "");
+  }
+  if (fnEnc.len() > 0) {
+    try module.attributeGroup(Bitcode.positionFunction(), fnEnc.asSlice());
+  }
+  return module.endAttributes();
+}
+
+fn emitCallAttributes(
+  module: &mut Module,
+  f: &SsaFunction,
+  abiIndex: usize,
+  groups: &[usize],
+  returnsTwice: bool,
+  strictFloat: bool
+) -> Result<u64, AllocError> {
+  if (abiIndex == USIZE_MAX && !returnsTwice && !strictFloat) {
+    return .Ok(0);
+  }
+  const a := module.alloc();
+  module.beginAttributes();
+  if (abiIndex != USIZE_MAX) {
+    const abi := f.callAbi(abiIndex);
+    const params := f.callParameterAbisOf(abiIndex);
+    try addExtensionAttr(module, Bitcode.positionResult(), abi.resultExtension);
+    // `groups` holds how many ABI parameters each LLVM argument carries, as the call built them.
+    at: usize = 0;
+    argument: usize = 0;
+    while (at < params.len) {
+      try addParameterAbi(module, (u64)argument + 1, params[at]);
+      const group: usize = argument < groups.len ? groups[argument] : 1;
+      at = at + group;
+      argument = argument + 1;
+    }
+  }
+  fnEnc := Vec<u64>.new(a);
+  if (returnsTwice) {
+    try fnEnc.push(0);
+    try fnEnc.push(Bitcode.attrReturnsTwice());
+  }
+  if (strictFloat) {
+    try fnEnc.push(0);
+    try fnEnc.push(Bitcode.attrStrictFP());
+  }
+  if (fnEnc.len() > 0) {
+    try module.attributeGroup(Bitcode.positionFunction(), fnEnc.asSlice());
+  }
+  return module.endAttributes();
+}
+
+fn emitKind(module: &mut Module, kind: Kind) -> Result<u64, EmitError> {
+  base: u64 = 0;
+  match kind.form {
+    Form.Unit => {
+      base = try mapAllocU64(module.voidType());
+    },
+    Form.Integer => {
+      base = try mapAllocU64(module.integer(kind.bits));
+    },
+    Form.Float => {
+      if (kind.bits != 16 && kind.bits != 32 && kind.bits != 64 && kind.bits != 80 && kind.bits != 128) {
+        return .Err(unsupported(UnsupportedKind.FloatBitWidth));
+      }
+      base = try mapAllocU64(module.floating(kind.bits));
+    },
+    Form.Address => {
+      base = try mapAllocU64(module.pointer());
+    },
+  };
+  if (kind.isVector()) {
+    return mapAllocU64(module.vector(kind.elements, base));
+  }
+  return .Ok(base);
+}
+
+fn emitAbiKind(module: &mut Module, kind: Kind, cls: AbiValueClass) -> Result<u64, EmitError> {
+  if (kind.isInteger() && !kind.isVector() && kind.bits == 128) {
+    if (cls == AbiValueClass.VectorRegister) {
+      return mapAllocU64(module.fp128());
+    }
+    if (cls == AbiValueClass.X87) {
+      return mapAllocU64(module.x86Fp80());
+    }
+  }
+  return emitKind(module, kind);
+}
+
+fn boxAbiValue(module: &mut Module, value: u64, kind: Kind, cls: AbiValueClass) -> Result<u64, AllocError> {
+  if (kind.isInteger() && !kind.isVector() && kind.bits == 128) {
+    if (cls == AbiValueClass.VectorRegister) {
+      const fp128Ty := try module.fp128();
+      return module.cast(Bitcode.castBitcast(), value, fp128Ty);
+    }
+    if (cls == AbiValueClass.X87) {
+      const i80Ty := try module.integer(80);
+      const x87Ty := try module.x86Fp80();
+      const low80 := try module.cast(Bitcode.castTrunc(), value, i80Ty);
+      return module.cast(Bitcode.castBitcast(), low80, x87Ty);
+    }
+  }
+  return .Ok(value);
+}
+
+fn unboxAbiValue(module: &mut Module, value: u64, kind: Kind, cls: AbiValueClass) -> Result<u64, AllocError> {
+  if (kind.isInteger() && !kind.isVector() && kind.bits == 128) {
+    if (cls == AbiValueClass.VectorRegister) {
+      const i128Ty := try module.integer(128);
+      return module.cast(Bitcode.castBitcast(), value, i128Ty);
+    }
+    if (cls == AbiValueClass.X87) {
+      const i80Ty := try module.integer(80);
+      const i128Ty := try module.integer(128);
+      const raw80 := try module.cast(Bitcode.castBitcast(), value, i80Ty);
+      return module.cast(Bitcode.castZExt(), raw80, i128Ty);
+    }
+  }
+  return .Ok(value);
+}
+
+fn emitResultType(
+  module: &mut Module,
+  kinds: &[Kind],
+  count: usize,
+  primaryClass: AbiValueClass
+) -> Result<u64, EmitError> {
+  if (count == 0) {
+    return mapAllocU64(module.voidType());
+  }
+  if (count == 1) {
+    return emitAbiKind(module, kinds[0], primaryClass);
+  }
+  fields := Vec<u64>.new(module.alloc());
+  at: usize = 0;
+  while (at < count) {
+    const cls := at == 0 ? primaryClass : AbiValueClass.Default;
+    const fTy := try emitAbiKind(module, kinds[at], cls);
+    _ := try mapAllocBool(fields.push(fTy));
+    at = at + 1;
+  }
+  return mapAllocU64(module.structure(fields.asSlice()));
+}
+
+owned struct SymbolMap {
+  _alloc: AllocRef,
+  from: Vec<ByteBuf>,
+  to: Vec<ByteBuf>,
+};
+
+impl SymbolMap {
+  fn empty(a: AllocRef) -> SymbolMap {
+    m: SymbolMap = {
+      ._alloc = a,
+      .from = Vec<ByteBuf>.new(a),
+      .to = Vec<ByteBuf>.new(a),
+    };
+    return m;
+  }
+
+  fn add(self: &mut Self, orig: &[u8], replacement: ByteBuf) -> Result<bool, AllocError> {
+    const froms := self.from.asSlice();
+    at: usize = 0;
+    while (at < froms.len) {
+      if (equalBytes(froms[at].asBytes(), orig)) {
+        return .Ok(true);
+      }
+      at = at + 1;
+    }
+    origCopy := try ByteBuf.fromSlice(self._alloc, orig);
+    try self.from.push(origCopy);
+    try self.to.push(replacement);
+    return .Ok(true);
+  }
+
+  fn resolve<'a>(self: &'a Self, name: &'a [u8]) -> &'a [u8] {
+    const froms := self.from.asSlice();
+    const tos := self.to.asSlice();
+    at: usize = 0;
+    while (at < froms.len) {
+      if (equalBytes(froms[at].asBytes(), name)) {
+        return tos[at].asBytes();
+      }
+      at = at + 1;
+    }
+    return name;
+  }
+}
+
+fn emitConstant(
+  module: &mut Module,
+  f: &SsaFunction,
+  value: u64,
+  renames: &SymbolMap,
+  strictFloat: bool
+) -> Result<u64, EmitError> {
+  const kind := f.kindOf(value);
+  const c := f.constantOf(value);
+  const ty := try emitKind(module, kind);
+  match c.form {
+    ConstantForm.Bits => {
+      match kind.form {
+        Form.Unit => { return .Ok(Bitcode.none()); },
+        Form.Integer => {
+          elemTy := ty;
+          if (kind.isVector()) {
+            elemTy = try mapAllocU64(module.integer(kind.bits));
+          }
+          lane: u64 = 0;
+          if (kind.bits > 64) {
+            lane = try mapAllocU64(module.wideInt(elemTy, c.low, c.high));
+          } else {
+            lane = try mapAllocU64(module.intConst(elemTy, c.low));
+          }
+          if (kind.isVector()) {
+            return mapAllocU64(module.splat(ty, lane));
+          }
+          return .Ok(lane);
+        },
+        Form.Float => {
+          elemTy := ty;
+          if (kind.isVector()) {
+            elemTy = try mapAllocU64(module.floating(kind.bits));
+          }
+          lane: u64 = 0;
+          if (kind.bits == 16) {
+            lane = try mapAllocU64(module.halfBits(c.low));
+          } else if (kind.bits == 32) {
+            lane = try mapAllocU64(module.float32Bits(c.low));
+          } else if (kind.bits == 64) {
+            lane = try mapAllocU64(module.floatConst(elemTy, c.low));
+          } else if (kind.bits == 80) {
+            lane = try mapAllocU64(module.x86Fp80Bits(c.high, c.low));
+          } else if (kind.bits == 128) {
+            lane = try mapAllocU64(module.fp128Bits(c.low, c.high));
+          } else {
+            return .Err(unsupported(UnsupportedKind.FloatConstantBitWidth));
+          }
+          if (kind.isVector()) {
+            return mapAllocU64(module.splat(ty, lane));
+          }
+          return .Ok(lane);
+        },
+        Form.Address => {
+          elemTy := ty;
+          if (kind.isVector()) {
+            elemTy = try mapAllocU64(module.pointer());
+          }
+          lane: u64 = 0;
+          if (c.low == 0) {
+            lane = try mapAllocU64(module.zero(elemTy));
+          } else {
+            const wordTy := try mapAllocU64(module.integer(f.addressBits));
+            const wordConst := try mapAllocU64(module.intConst(wordTy, c.low));
+            lane = try mapAllocU64(module.constantCastOf(Bitcode.castIntToPtr(), wordConst, elemTy));
+          }
+          if (kind.isVector()) {
+            return mapAllocU64(module.splat(ty, lane));
+          }
+          return .Ok(lane);
+        },
+      };
+    },
+    ConstantForm.Symbol => {
+      const i8Ty := try mapAllocU64(module.integer(8));
+      const symName := renames.resolve(f.symbolName(c.symbol));
+      const sym := try mapAllocU64(module.objectRef(symName, i8Ty));
+      if (c.low == 0) {
+        return .Ok(sym);
+      }
+      const wordTy := try mapAllocU64(module.integer(f.addressBits));
+      const ptrTy := try mapAllocU64(module.pointer());
+      const off := try mapAllocU64(module.intConst(wordTy, c.low));
+      gepWords: [8]u64 = { ty, Bitcode.constantGep(), 5, i8Ty, ptrTy, sym, wordTy, off };
+      const gepSlice: &[u64] = { .ptr = &gepWords[0], .len = 8 };
+      return mapAllocU64(module.constantOf(gepSlice));
+    },
+    ConstantForm.ThreadLocal => {
+      const i8Ty := try mapAllocU64(module.integer(8));
+      const symName := renames.resolve(f.symbolName(c.symbol));
+      const sym := try mapAllocU64(module.objectRef(symName, i8Ty));
+      module.setThreadLocal(sym, 1);
+      if (c.low == 0) {
+        return .Ok(sym);
+      }
+      const wordTy := try mapAllocU64(module.integer(f.addressBits));
+      const ptrTy := try mapAllocU64(module.pointer());
+      const off := try mapAllocU64(module.intConst(wordTy, c.low));
+      gepWords: [8]u64 = { ty, Bitcode.constantGep(), 5, i8Ty, ptrTy, sym, wordTy, off };
+      const gepSlice: &[u64] = { .ptr = &gepWords[0], .len = 8 };
+      return mapAllocU64(module.constantOf(gepSlice));
+    },
+    ConstantForm.Link => {
+      const linkSym := f.symbolName(c.symbol);
+      const i32Ty := try mapAllocU64(module.integer(32));
+      const fnType := try mapAllocU64(module.function(i32Ty, emptyU64(), false));
+      attrs: u64 = 0;
+      if (strictFloat) {
+        attrs = try mapAllocU64(strictFpCallAttributes(module));
+      }
+      if (equalBytes(linkSym, "__tls_size")) {
+        const callee := try mapAllocU64(module.functionRef("llvm.wasm.tls.size.i32", fnType));
+        return mapAllocU64(module.call(fnType, callee, emptyU64(), attrs, false));
+      }
+      if (equalBytes(linkSym, "__tls_align")) {
+        const callee := try mapAllocU64(module.functionRef("llvm.wasm.tls.align.i32", fnType));
+        return mapAllocU64(module.call(fnType, callee, emptyU64(), attrs, false));
+      }
+      return .Err(unsupported(UnsupportedKind.LinkConstantSymbol));
+    },
+  };
+}
+
+owned struct EmittedFunctionBlocks {
+  origName: ByteBuf,
+  emittedName: ByteBuf,
+  fnType: u64,
+  fnRef: u64,
+  blockTags: Vec<u32>,
+  blockRpoPos: Vec<u64>,
+};
+
+fn emptyEmittedFns() -> &'static [EmittedFunctionBlocks] {
+  empty: &'static [EmittedFunctionBlocks] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emitDataObjectWith(
+  module: &mut Module,
+  object: &DataObject,
+  emittedName: &[u8],
+  linkage: u64,
+  addressBits: usize,
+  dsoLocal: bool,
+  renames: &SymbolMap,
+  emittedFns: &[EmittedFunctionBlocks]
+) -> Result<u64, AllocError> {
+  const a := module.alloc();
+  const image := object.image.asBytes();
+  const pointers := object.pointers.asSlice();
+  const i8Ty := try module.integer(8);
+
+  objType: u64 = 0;
+  initVal: u64 = 0;
+
+  if (pointers.len == 0) {
+    objType = try module.array(image.len, i8Ty);
+    if (allZero(image)) {
+      initVal = try module.zero(objType);
+    } else {
+      initVal = try module.string(image);
+    }
+  } else {
+    // Build an index permutation sorted by ascending pointer offset so byte runs stay ordered.
+    order := try Vec<usize>.withCapacity(a, pointers.len);
+    i: usize = 0;
+    while (i < pointers.len) {
+      try order.push(i);
+      i = i + 1;
+    }
+    ordMut := order.asMutSlice();
+    i = 1;
+    while (i < ordMut.len) {
+      const key := ordMut[i];
+      const keyOff := pointers[key].offset;
+      j: usize = i;
+      while (j > 0 && pointers[ordMut[j - 1]].offset > keyOff) {
+        ordMut[j] = ordMut[j - 1];
+        j = j - 1;
+      }
+      ordMut[j] = key;
+      i = i + 1;
+    }
+
+    const ord := order.asSlice();
+    const ptrTy := try module.pointer();
+    const wordTy := try module.integer(addressBits);
+    fieldTypes := Vec<u64>.new(a);
+    fieldVals := Vec<u64>.new(a);
+    cursor: usize = 0;
+    i = 0;
+    while (i < ord.len) {
+      const p := &pointers[ord[i]];
+      if (p.offset > cursor && p.offset <= image.len) {
+        const sliceLen := p.offset - cursor;
+        const seg := sliceView(image, cursor, sliceLen);
+        const segTy := try module.array(sliceLen, i8Ty);
+        segVal: u64 = 0;
+        if (allZero(seg)) {
+          segVal = try module.zero(segTy);
+        } else {
+          segVal = try module.string(seg);
+        }
+        try fieldTypes.push(segTy);
+        try fieldVals.push(segVal);
+        cursor = p.offset;
+      }
+      const targetName := renames.resolve(p.symbol.asBytes());
+      ptrVal: u64 = 0;
+      if (p.blockTag != 0) {
+        resolvedBa: u64 = U64_MAX;
+        fi: usize = 0;
+        while (fi < emittedFns.len) {
+          const ef := &emittedFns[fi];
+          if (equalBytes(ef.origName.asBytes(), p.symbol.asBytes())
+            || equalBytes(ef.emittedName.asBytes(), targetName)) {
+            const bTags := ef.blockTags.asSlice();
+            const bPoss := ef.blockRpoPos.asSlice();
+            bi: usize = 0;
+            while (bi < bTags.len) {
+              if (bTags[bi] == p.blockTag) {
+                resolvedBa = try module.blockAddress(ef.fnType, ef.fnRef, bPoss[bi]);
+                break;
+              }
+              bi = bi + 1;
+            }
+            break;
+          }
+          fi = fi + 1;
+        }
+        if (resolvedBa != U64_MAX) {
+          ptrVal = resolvedBa;
+        } else {
+          ptrVal = try module.zero(ptrTy);
+        }
+      } else {
+        const symRef := try module.objectRef(targetName, i8Ty);
+        if (p.addend == 0) {
+          ptrVal = symRef;
+        } else {
+          const offVal := try module.intConst(wordTy, p.addend);
+          gepWords: [8]u64 = { ptrTy, Bitcode.constantGep(), 5, i8Ty, ptrTy, symRef, wordTy, offVal };
+          const gepSlice: &[u64] = { .ptr = &gepWords[0], .len = 8 };
+          ptrVal = try module.constantOf(gepSlice);
+        }
+      }
+      const slotBytes: usize = p.size > 0 ? p.size : addressBits / 8;
+      const ptrBytes := addressBits / 8;
+      if (slotBytes == ptrBytes) {
+        try fieldTypes.push(ptrTy);
+        try fieldVals.push(ptrVal);
+      } else {
+        const intTy := try module.integer(slotBytes * 8);
+        const castVal := try module.constantCastOf(Bitcode.castPtrToInt(), ptrVal, intTy);
+        try fieldTypes.push(intTy);
+        try fieldVals.push(castVal);
+      }
+      cursor = cursor + slotBytes;
+      i = i + 1;
+    }
+    if (cursor < image.len) {
+      const tailLen := image.len - cursor;
+      const tail := sliceView(image, cursor, tailLen);
+      const tailTy := try module.array(tailLen, i8Ty);
+      tailVal: u64 = 0;
+      if (allZero(tail)) {
+        tailVal = try module.zero(tailTy);
+      } else {
+        tailVal = try module.string(tail);
+      }
+      try fieldTypes.push(tailTy);
+      try fieldVals.push(tailVal);
+    }
+    objType = try module.packed(fieldTypes.asSlice());
+    initVal = try module.aggregate(objType, fieldVals.asSlice());
+  }
+
+  const objRef := try module.defineObject(emittedName, objType, linkage, object.readonly, initVal);
+  if (object.alignment > 0) {
+    module.setAlignment(objRef, object.alignment);
+  }
+  if (object.local) {
+    module.setThreadLocal(objRef, 1);
+  }
+  if (dsoLocal) {
+    module.setDsoLocal(objRef);
+  }
+  return .Ok(objRef);
+}
+
+owned struct Emitter {
+  /// `SsaFunction` value id -> `bitcode` value reference (or `U64_MAX` before defined/reserved).
+  valueMap: Vec<u64>,
+  /// Whether `valueMap[v]` currently holds an unbound `bitcode.Module.reserve()` token.
+  reserved: Vec<bool>,
+  /// Entry-block `alloca` pointer for each `SsaFunction` stack slot.
+  slotPointers: Vec<u64>,
+  /// `bitcode` block handle for each `SsaFunction` block.
+  blockHandles: Vec<u64>,
+  /// Emitted LLVM RPO block position for each `SsaFunction` block (`U64_MAX` if unreachable).
+  rpoPos: Vec<u64>,
+  /// LLVM function type and global value reference of the function being emitted.
+  fnType: u64,
+  fnRef: u64,
+  /// LLVM return type of the function being emitted.
+  resultType: u64,
+  /// Number of return values (0 for `void`, 1 for scalar/vector, 2..4 for aggregate struct).
+  resultCount: usize,
+  /// Whether LLVM `strictfp` constrained FP lowering is active for this function.
+  strictFloat: bool,
+  /// `EmitOptions.lines` and `EmitOptions.fileBase`, and the place the last marker set.
+  lines: bool,
+  fileBase: u64,
+  located: u64,
+  /// `EmitOptions.noStringBuiltins`.
+  noStringBuiltins: bool,
+  /// Optional `silk_seen` global reference to mark executed (`store volatile i8 1`) at function
+  /// entry (`U64_MAX` if none).
+  seenGlobalRef: u64,
+};
+
+impl Emitter {
+  fn defineValue(self: &mut Self, module: &mut Module, value: u64, actual: u64) {
+    if (value == none()) {
+      return;
+    }
+    const index := (usize)value;
+    if (self.reserved.asSlice()[index]) {
+      const token := self.valueMap.asSlice()[index];
+      module.bind(token, actual);
+      self.reserved.asMutSlice()[index] = false;
+    }
+    self.valueMap.asMutSlice()[index] = actual;
+  }
+
+  // Marks what is emitted next as coming from `place` (`EmitOptions.lines`).
+  fn locate(self: &mut Self, module: &mut Module, place: u64) -> Result<bool, AllocError> {
+    if (!self.lines || place == 0 || place == self.located) {
+      return .Ok(true);
+    }
+    const file := place >> 48;
+    if (file == 0) {
+      return .Ok(true);
+    }
+    self.located = place;
+    return module.location(self.fileBase + file - 1, place & PLACE_LOW_MASK);
+  }
+
+  // Calls an LLVM intrinsic, automatically attaching `strictfp` on the call site when inside a
+  // `strictfp` function so LLVM's verifier accepts every call.
+  fn callIntrinsic(
+    self: &Self,
+    module: &mut Module,
+    name: &[u8],
+    fnType: u64,
+    args: &[u64]
+  ) -> Result<u64, AllocError> {
+    const callee := try module.functionRef(name, fnType);
+    attrs: u64 = 0;
+    if (self.strictFloat) {
+      attrs = try strictFpCallAttributes(module);
+    }
+    return module.call(fnType, callee, args, attrs, false);
+  }
+
+  fn getValue(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    value: u64,
+    renames: &SymbolMap
+  ) -> Result<u64, EmitError> {
+    const index := (usize)value;
+    const existing := self.valueMap.asSlice()[index];
+    if (existing != U64_MAX) {
+      return .Ok(existing);
+    }
+    if (f.isConstant(value)) {
+      const emitted := try emitConstant(module, f, value, renames, self.strictFloat);
+      self.valueMap.asMutSlice()[index] = emitted;
+      return .Ok(emitted);
+    }
+    const forward := try mapAllocU64(module.reserve());
+    self.valueMap.asMutSlice()[index] = forward;
+    self.reserved.asMutSlice()[index] = true;
+    return .Ok(forward);
+  }
+
+  fn emitMemMove(
+    self: &Self,
+    module: &mut Module,
+    addressBits: usize,
+    dst: u64,
+    src: u64,
+    lenVal: u64,
+    isVolatile: bool
+  ) -> Result<bool, AllocError> {
+    const ptrTy := try module.pointer();
+    const wordTy := try module.integer(addressBits);
+    const i1Ty := try module.integer(1);
+    const voidTy := try module.voidType();
+    params: [4]u64 = { ptrTy, ptrTy, wordTy, i1Ty };
+    const paramsSlice: &[u64] = { .ptr = &params[0], .len = 4 };
+    const fnType := try module.function(voidTy, paramsSlice, false);
+    const volVal := try module.intConst(i1Ty, isVolatile ? 1 : 0);
+    args: [4]u64 = { dst, src, lenVal, volVal };
+    const argsSlice: &[u64] = { .ptr = &args[0], .len = 4 };
+    const name: str<'static> = addressBits == 32 ? "llvm.memmove.p0.p0.i32" : "llvm.memmove.p0.p0.i64";
+    _ := try self.callIntrinsic(module, name, fnType, argsSlice);
+    return .Ok(true);
+  }
+
+  fn emitMemSet(
+    self: &Self,
+    module: &mut Module,
+    addressBits: usize,
+    dst: u64,
+    byteVal: u64,
+    lenVal: u64,
+    isVolatile: bool
+  ) -> Result<bool, AllocError> {
+    const ptrTy := try module.pointer();
+    const i8Ty := try module.integer(8);
+    const wordTy := try module.integer(addressBits);
+    const i1Ty := try module.integer(1);
+    const voidTy := try module.voidType();
+    params: [4]u64 = { ptrTy, i8Ty, wordTy, i1Ty };
+    const paramsSlice: &[u64] = { .ptr = &params[0], .len = 4 };
+    const fnType := try module.function(voidTy, paramsSlice, false);
+    const volVal := try module.intConst(i1Ty, isVolatile ? 1 : 0);
+    args: [4]u64 = { dst, byteVal, lenVal, volVal };
+    const argsSlice: &[u64] = { .ptr = &args[0], .len = 4 };
+    const name: str<'static> = addressBits == 32 ? "llvm.memset.p0.i32" : "llvm.memset.p0.i64";
+    _ := try self.callIntrinsic(module, name, fnType, argsSlice);
+    return .Ok(true);
+  }
+
+  fn emitConstrainedBinary(
+    self: &Self,
+    module: &mut Module,
+    op: Binary,
+    kind: Kind,
+    lhs: u64,
+    rhs: u64
+  ) -> Result<u64, EmitError> {
+    const a := module.alloc();
+    const stem := try constrainedBinaryStem(op);
+    const name := try mapAllocBuf(intrinsicName(a, stem, kind));
+    const valTy := try emitKind(module, kind);
+    const mdTy := try mapAllocU64(module.metadata());
+    params: [4]u64 = { valTy, valTy, mdTy, mdTy };
+    const paramsSlice: &[u64] = { .ptr = &params[0], .len = 4 };
+    const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+    const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+    const exceptMd := try mapAllocU64(module.metadataString("fpexcept.strict"));
+    args: [4]u64 = { lhs, rhs, roundMd, exceptMd };
+    const argsSlice: &[u64] = { .ptr = &args[0], .len = 4 };
+    return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+  }
+
+  fn emitConstrainedCompare(
+    self: &Self,
+    module: &mut Module,
+    predicate: Predicate,
+    opKind: Kind,
+    lhs: u64,
+    rhs: u64
+  ) -> Result<u64, EmitError> {
+    const a := module.alloc();
+    const signaling := isSignalingFloatPredicate(predicate);
+    const stem: str<'static> = signaling ? "experimental.constrained.fcmps" : "experimental.constrained.fcmp";
+    const name := try mapAllocBuf(intrinsicName(a, stem, opKind));
+    const valTy := try emitKind(module, opKind);
+    const resTy := try emitKind(module, opKind.flags());
+    const mdTy := try mapAllocU64(module.metadata());
+    params: [4]u64 = { valTy, valTy, mdTy, mdTy };
+    const paramsSlice: &[u64] = { .ptr = &params[0], .len = 4 };
+    const fnType := try mapAllocU64(module.function(resTy, paramsSlice, false));
+    const predText := try floatPredicateName(predicate);
+    const predMd := try mapAllocU64(module.metadataString(predText));
+    const exceptMd := try mapAllocU64(module.metadataString("fpexcept.strict"));
+    args: [4]u64 = { lhs, rhs, predMd, exceptMd };
+    const argsSlice: &[u64] = { .ptr = &args[0], .len = 4 };
+    return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+  }
+
+  fn emitConstrainedCast(
+    self: &Self,
+    module: &mut Module,
+    op: Cast,
+    srcKind: Kind,
+    dstKind: Kind,
+    operand: u64
+  ) -> Result<u64, EmitError> {
+    const a := module.alloc();
+    const srcTy := try emitKind(module, srcKind);
+    const dstTy := try emitKind(module, dstKind);
+    const mdTy := try mapAllocU64(module.metadata());
+    const exceptMd := try mapAllocU64(module.metadataString("fpexcept.strict"));
+    match op {
+      Cast.FPToSI => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.fptosi", dstKind, srcKind));
+        params: [2]u64 = { srcTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [2]u64 = { operand, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      Cast.FPToUI => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.fptoui", dstKind, srcKind));
+        params: [2]u64 = { srcTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [2]u64 = { operand, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      Cast.SIToFP => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.sitofp", dstKind, srcKind));
+        const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+        params: [3]u64 = { srcTy, mdTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [3]u64 = { operand, roundMd, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      Cast.UIToFP => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.uitofp", dstKind, srcKind));
+        const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+        params: [3]u64 = { srcTy, mdTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [3]u64 = { operand, roundMd, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      Cast.FPTrunc => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.fptrunc", dstKind, srcKind));
+        const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+        params: [3]u64 = { srcTy, mdTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [3]u64 = { operand, roundMd, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      Cast.FPExt => {
+        const name := try mapAllocBuf(intrinsicName2(a, "experimental.constrained.fpext", dstKind, srcKind));
+        params: [2]u64 = { srcTy, mdTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(dstTy, paramsSlice, false));
+        args: [2]u64 = { operand, exceptMd };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        return mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+      },
+      _ => {
+        return mapAllocU64(module.cast(castOpcode(op), operand, dstTy));
+      },
+    };
+  }
+
+  fn emitInlineAsm(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    inst: Instruction,
+    ops: &[u64],
+    index: usize,
+    readsMemory: bool,
+    writesMemory: bool,
+    sideEffects: bool,
+    noReturn: bool,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const a := module.alloc();
+    const desc := f.asmAt(index);
+    paramTypes := Vec<u64>.new(a);
+    callArgs := Vec<u64>.new(a);
+    _ := try mapAllocBool(paramTypes.reserve(ops.len));
+    _ := try mapAllocBool(callArgs.reserve(ops.len));
+    at: usize = 0;
+    while (at < ops.len) {
+      const pTy := try emitKind(module, f.kindOf(ops[at]));
+      const arg := try self.getValue(module, f, ops[at], renames);
+      _ := try mapAllocBool(paramTypes.push(pTy));
+      _ := try mapAllocBool(callArgs.push(arg));
+      at = at + 1;
+    }
+    retKinds: [4]Kind = { inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind };
+    const retKindsSlice: &[Kind] = { .ptr = &retKinds[0], .len = 4 };
+    const resCount := inst.resultCount();
+    const retTy := try emitResultType(module, retKindsSlice, resCount, AbiValueClass.Default);
+    const fnType := try mapAllocU64(module.function(retTy, paramTypes.asSlice(), false));
+
+    // Combine operand constraints with clobbers (`~{reg}`) and memory clobber (`~{memory}`).
+    combined := try mapAllocBuf(ByteBuf.fromSlice(a, desc.constraints.asBytes()));
+    const clobbers := desc.clobbers.asBytes();
+    if (clobbers.len > 0) {
+      start: usize = 0;
+      while (start < clobbers.len) {
+        end: usize = start;
+        while (end < clobbers.len && clobbers[end] != 44) {
+          end = end + 1;
+        }
+        if (end > start) {
+          if (combined.len() > 0) {
+            _ := try mapAllocBool(combined.pushStr(","));
+          }
+          const tok := sliceView(clobbers, start, end - start);
+          if (tok[0] == 126) {
+            _ := try mapAllocBool(combined.pushBytes(tok));
+          } else {
+            _ := try mapAllocBool(combined.pushStr("~{"));
+            _ := try mapAllocBool(combined.pushBytes(tok));
+            _ := try mapAllocBool(combined.pushStr("}"));
+          }
+        }
+        start = end + 1;
+      }
+    }
+    const touchesMem := readsMemory || writesMemory || desc.memory != MemoryEffect.None;
+    if (touchesMem) {
+      if (combined.len() > 0) {
+        _ := try mapAllocBool(combined.pushStr(","));
+      }
+      _ := try mapAllocBool(combined.pushStr("~{memory}"));
+    }
+
+    const flags: u64 = (sideEffects || desc.sideEffects || writesMemory || noReturn || desc.noReturn) ? 1 : 0;
+    const callee := try mapAllocU64(module.inlineAssembly(
+      fnType,
+      desc.template.asBytes(),
+      combined.asBytes(),
+      flags
+      ));
+    callAttrs: u64 = 0;
+    if (self.strictFloat || noReturn || desc.noReturn) {
+      module.beginAttributes();
+      fnEnc := Vec<u64>.new(a);
+      if (self.strictFloat) {
+        _ := try mapAllocBool(fnEnc.push(0));
+        _ := try mapAllocBool(fnEnc.push(Bitcode.attrStrictFP()));
+      }
+      if (noReturn || desc.noReturn) {
+        _ := try mapAllocBool(fnEnc.push(0));
+        _ := try mapAllocBool(fnEnc.push(Bitcode.attrNoReturn()));
+      }
+      _ := try mapAllocBool(module.attributeGroup(Bitcode.positionFunction(), fnEnc.asSlice()));
+      callAttrs = try mapAllocU64(module.endAttributes());
+    }
+    const res := try mapAllocU64(module.call(fnType, callee, callArgs.asSlice(), callAttrs, false));
+    if (resCount == 1) {
+      self.defineValue(module, inst.result, res);
+    } else if (resCount > 1) {
+      idx: usize = 0;
+      while (idx < resCount) {
+        const extracted := try mapAllocU64(module.extractValue(res, idx));
+        self.defineValue(module, inst.result + (u64)idx, extracted);
+        idx = idx + 1;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn emitCall(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    inst: Instruction,
+    ops: &[u64],
+    direct: bool,
+    symbol: usize,
+    fixed: usize,
+    abi: usize,
+    returnsTwice: bool,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const a := module.alloc();
+    const argStart: usize = direct ? 0 : 1;
+    const totalArgs := ops.len - argStart;
+    const variadic := fixed != USIZE_MAX;
+    const fixedCount: usize = variadic ? fixed : totalArgs;
+
+    fixedParamTypes := Vec<u64>.new(a);
+    callArgs := Vec<u64>.new(a);
+    groups := Vec<usize>.new(a);
+    _ := try mapAllocBool(fixedParamTypes.reserve(fixedCount));
+    _ := try mapAllocBool(callArgs.reserve(totalArgs));
+
+    at: usize = 0;
+    while (at < totalArgs) {
+      const ssaArg := ops[argStart + at];
+      const argKind := f.kindOf(ssaArg);
+      const cls := f.callParameterValueClass(abi, at);
+      const elementTy := try emitAbiKind(module, argKind, cls);
+      group: usize = 1;
+      if (abi != USIZE_MAX && at < fixedCount) {
+        group = callGroup(f, abi, ops, argStart, at);
+      }
+      if (at + group > fixedCount) {
+        group = 1;
+      }
+      if (group > 1) {
+        // Pass a grouped C aggregate as one `[N x T]` argument, matching the callee's parameter.
+        const arrayTy := try mapAllocU64(module.array(group, elementTy));
+        _ := try mapAllocBool(fixedParamTypes.push(arrayTy));
+        aggregate := try mapAllocU64(module.poison(arrayTy));
+        member: usize = 0;
+        while (member < group) {
+          const memberArg := ops[argStart + at + member];
+          const memberKind := f.kindOf(memberArg);
+          const memberClass := f.callParameterValueClass(abi, at + member);
+          const rawMember := try self.getValue(module, f, memberArg, renames);
+          const boxedMember := try mapAllocU64(boxAbiValue(module, rawMember, memberKind, memberClass));
+          aggregate = try mapAllocU64(module.insertValue(aggregate, boxedMember, member));
+          member = member + 1;
+        }
+        _ := try mapAllocBool(callArgs.push(aggregate));
+        _ := try mapAllocBool(groups.push(group));
+        at = at + group;
+        continue;
+      }
+      if (at < fixedCount) {
+        _ := try mapAllocBool(fixedParamTypes.push(elementTy));
+      }
+      const rawVal := try self.getValue(module, f, ssaArg, renames);
+      const boxedVal := try mapAllocU64(boxAbiValue(module, rawVal, argKind, cls));
+      _ := try mapAllocBool(callArgs.push(boxedVal));
+      _ := try mapAllocBool(groups.push(1));
+      at = at + 1;
+    }
+
+    const resultClass := abi != USIZE_MAX ? f.callAbi(abi).resultClass : AbiValueClass.Default;
+    retKinds: [4]Kind = { inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind };
+    const retKindsSlice: &[Kind] = { .ptr = &retKinds[0], .len = 4 };
+    const resCount := inst.resultCount();
+    const retTy := try emitResultType(module, retKindsSlice, resCount, resultClass);
+    const fnType := try mapAllocU64(module.function(retTy, fixedParamTypes.asSlice(), variadic));
+    callee: u64 = 0;
+    if (direct) {
+      const targetName := renames.resolve(f.symbolName(symbol));
+      callee = try mapAllocU64(module.functionRef(targetName, fnType));
+    } else {
+      callee = try self.getValue(module, f, ops[0], renames);
+    }
+    const callAttrs := try mapAllocU64(emitCallAttributes(
+      module,
+      f,
+      abi,
+      groups.asSlice(),
+      returnsTwice,
+      self.strictFloat
+      ));
+    const res := try mapAllocU64(module.call(fnType, callee, callArgs.asSlice(), callAttrs, false));
+    if (resCount == 1) {
+      const unboxed := try mapAllocU64(unboxAbiValue(module, res, inst.kind, resultClass));
+      self.defineValue(module, inst.result, unboxed);
+    } else if (resCount > 1) {
+      idx: usize = 0;
+      while (idx < resCount) {
+        const extracted := try mapAllocU64(module.extractValue(res, idx));
+        unboxed := extracted;
+        if (idx == 0) {
+          unboxed = try mapAllocU64(unboxAbiValue(module, extracted, inst.kind, resultClass));
+        }
+        self.defineValue(module, inst.result + (u64)idx, unboxed);
+        idx = idx + 1;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn emitInstruction(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    instIndex: usize,
+    inst: Instruction,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const a := module.alloc();
+    const ops := f.operandsOf(instIndex);
+    match inst.operation {
+      Operation.Binary { operation } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        if (inst.kind.isFloat() && self.strictFloat) {
+          const res := try self.emitConstrainedBinary(module, operation, inst.kind, lhs, rhs);
+          self.defineValue(module, inst.result, res);
+        } else if (!inst.kind.isFloat() && (operation == Binary.UMulHi || operation == Binary.SMulHi)) {
+          const res := try mapAllocU64(emitMulHi(module, inst.kind, operation == Binary.SMulHi, lhs, rhs));
+          self.defineValue(module, inst.result, res);
+        } else {
+          effRhs := rhs;
+          if (!inst.kind.isFloat()
+            && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)) {
+            effRhs = try mapAllocU64(maskShiftAmount(module, inst.kind, rhs));
+          }
+          const code := try binaryOpcode(operation, inst.kind.isFloat());
+          const res := try mapAllocU64(module.binary(code, lhs, effRhs, 0));
+          self.defineValue(module, inst.result, res);
+        }
+      },
+      Operation.Negate => {
+        const operand := try self.getValue(module, f, ops[0], renames);
+        const res := try mapAllocU64(module.fneg(operand, 0));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Compare { predicate } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        const opKind := f.kindOf(ops[0]);
+        if (opKind.isFloat() && self.strictFloat) {
+          const res := try self.emitConstrainedCompare(module, predicate, opKind, lhs, rhs);
+          self.defineValue(module, inst.result, res);
+        } else {
+          const pred := predicateCode(predicate);
+          const res := try mapAllocU64(module.compare(pred, lhs, rhs, 0));
+          self.defineValue(module, inst.result, res);
+        }
+      },
+      Operation.Select => {
+        const cond := try self.getValue(module, f, ops[0], renames);
+        const chosen := try self.getValue(module, f, ops[1], renames);
+        const otherwise := try self.getValue(module, f, ops[2], renames);
+        const res := try mapAllocU64(module.select(cond, chosen, otherwise));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Cast { operation } => {
+        const operand := try self.getValue(module, f, ops[0], renames);
+        const srcKind := f.kindOf(ops[0]);
+        const dstTy := try emitKind(module, inst.kind);
+        if (self.strictFloat && isStrictFloatCast(operation)) {
+          const res := try self.emitConstrainedCast(module, operation, srcKind, inst.kind, operand);
+          self.defineValue(module, inst.result, res);
+        } else {
+          const res := try mapAllocU64(module.cast(castOpcode(operation), operand, dstTy));
+          self.defineValue(module, inst.result, res);
+        }
+      },
+      Operation.Load { offset, alignment, isVolatile } => {
+        const base := try self.getValue(module, f, ops[0], renames);
+        const addr := try mapAllocU64(byteOffset(module, f.addressBits, base, offset));
+        const resTy := try emitKind(module, inst.kind);
+        const res := try mapAllocU64(module.load(resTy, addr, (u64)alignment, isVolatile));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Store { offset, alignment, isVolatile } => {
+        const val := try self.getValue(module, f, ops[0], renames);
+        const base := try self.getValue(module, f, ops[1], renames);
+        const addr := try mapAllocU64(byteOffset(module, f.addressBits, base, offset));
+        _ := try mapAllocBool(module.store(val, addr, (u64)alignment, isVolatile));
+      },
+      Operation.Offset { offset } => {
+        const base := try self.getValue(module, f, ops[0], renames);
+        res: u64 = 0;
+        if (offset == 0 && !self.reserved.asSlice()[(usize)ops[0]]) {
+          res = base;
+        } else {
+          const i8Ty := try mapAllocU64(module.integer(8));
+          const wordTy := try mapAllocU64(module.integer(f.addressBits));
+          const idx := try mapAllocU64(module.intConst(wordTy, offset));
+          indices: [1]u64 = { idx };
+          const idxSlice: &[u64] = { .ptr = &indices[0], .len = 1 };
+          res = try mapAllocU64(module.gep(0, i8Ty, base, idxSlice));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Index => {
+        const base := try self.getValue(module, f, ops[0], renames);
+        const index := try self.getValue(module, f, ops[1], renames);
+        const i8Ty := try mapAllocU64(module.integer(8));
+        indices: [1]u64 = { index };
+        const idxSlice: &[u64] = { .ptr = &indices[0], .len = 1 };
+        // C pointer arithmetic stays in its object; an integer constant base (`(char *)0 + n`)
+        // points into none, so it gets no `inbounds`, as in clang.
+        const inbounds := f.inboundsIndex && !f.isBits(ops[0]);
+        const gepFlags: u64 = inbounds ? 1 : 0;
+        const res := try mapAllocU64(module.gep(gepFlags, i8Ty, base, idxSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.CopyBytes { size, isVolatile } => {
+        const dst := try self.getValue(module, f, ops[0], renames);
+        const src := try self.getValue(module, f, ops[1], renames);
+        const wordTy := try mapAllocU64(module.integer(f.addressBits));
+        const lenVal := try mapAllocU64(module.intConst(wordTy, size));
+        _ := try mapAllocBool(self.emitMemMove(module, f.addressBits, dst, src, lenVal, isVolatile));
+      },
+      Operation.Fill { byte, size, isVolatile } => {
+        const dst := try self.getValue(module, f, ops[0], renames);
+        const i8Ty := try mapAllocU64(module.integer(8));
+        const wordTy := try mapAllocU64(module.integer(f.addressBits));
+        const byteVal := try mapAllocU64(module.intConst(i8Ty, (u64)byte));
+        const lenVal := try mapAllocU64(module.intConst(wordTy, size));
+        _ := try mapAllocBool(self.emitMemSet(module, f.addressBits, dst, byteVal, lenVal, isVolatile));
+      },
+      Operation.CopyCounted => {
+        const dst := try self.getValue(module, f, ops[0], renames);
+        const src := try self.getValue(module, f, ops[1], renames);
+        const count := try self.getValue(module, f, ops[2], renames);
+        _ := try mapAllocBool(self.emitMemMove(module, f.addressBits, dst, src, count, false));
+      },
+      Operation.FillCounted => {
+        const dst := try self.getValue(module, f, ops[0], renames);
+        const byteVal := try self.getValue(module, f, ops[1], renames);
+        const count := try self.getValue(module, f, ops[2], renames);
+        _ := try mapAllocBool(self.emitMemSet(module, f.addressBits, dst, byteVal, count, false));
+      },
+      Operation.SlotAddress { slot: _ } => {},
+      Operation.SlotStart { slot: _ } => {},
+      Operation.SlotEnd { slot: _ } => {},
+      Operation.FrameAddress => {
+        const ptrTy := try mapAllocU64(module.pointer());
+        const i32Ty := try mapAllocU64(module.integer(32));
+        params: [1]u64 = { i32Ty };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+        const fnType := try mapAllocU64(module.function(ptrTy, paramsSlice, false));
+        const zero := try mapAllocU64(module.intConst(i32Ty, 0));
+        args: [1]u64 = { zero };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+        const res := try mapAllocU64(self.callIntrinsic(module, "llvm.frameaddress.p0", fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.BlockAddress { block: targetBlk } => {
+        const ptrTy := try mapAllocU64(module.pointer());
+        pos: u64 = U64_MAX;
+        if (targetBlk < self.rpoPos.len()) {
+          pos = self.rpoPos.asSlice()[targetBlk];
+        }
+        res: u64 = 0;
+        if (pos != U64_MAX) {
+          res = try mapAllocU64(module.blockAddress(self.fnType, self.fnRef, pos));
+        } else {
+          res = try mapAllocU64(module.zero(ptrTy));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.DynamicSlot { alignment } => {
+        const count := try self.getValue(module, f, ops[0], renames);
+        const i8Ty := try mapAllocU64(module.integer(8));
+        const effAlign: u64 = alignment < 16 ? 16 : alignment;
+        const res := try mapAllocU64(module.allocaCount(i8Ty, count, effAlign));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.StackSave => {
+        const ptrTy := try mapAllocU64(module.pointer());
+        const fnType := try mapAllocU64(module.function(ptrTy, emptyU64(), false));
+        const res := try mapAllocU64(self.callIntrinsic(module, "llvm.stacksave.p0", fnType, emptyU64()));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.StackRestore => {
+        const saved := try self.getValue(module, f, ops[0], renames);
+        const ptrTy := try mapAllocU64(module.pointer());
+        const voidTy := try mapAllocU64(module.voidType());
+        params: [1]u64 = { ptrTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+        const fnType := try mapAllocU64(module.function(voidTy, paramsSlice, false));
+        args: [1]u64 = { saved };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+        _ := try mapAllocU64(self.callIntrinsic(module, "llvm.stackrestore.p0", fnType, argsSlice));
+      },
+      Operation.Call { symbol, fixed, abi, returnsTwice } => {
+        _ := try self.emitCall(module, f, inst, ops, true, symbol, fixed, abi, returnsTwice, renames);
+      },
+      Operation.CallIndirect { fixed, abi, returnsTwice } => {
+        _ := try self.emitCall(module, f, inst, ops, false, 0, fixed, abi, returnsTwice, renames);
+      },
+      Operation.Overflow { operation, isSigned } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        const stem := try overflowStem(operation, isSigned);
+        const name := try mapAllocBuf(intrinsicName(a, stem, inst.kind));
+        const valTy := try emitKind(module, inst.kind);
+        const flagTy := try emitKind(module, inst.kind.flags());
+        const pairTy := try mapAllocU64(module.pair(valTy, flagTy));
+        params: [2]u64 = { valTy, valTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(pairTy, paramsSlice, false));
+        args: [2]u64 = { lhs, rhs };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        const pair := try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        const wrapped := try mapAllocU64(module.extractValue(pair, 0));
+        const ovf := try mapAllocU64(module.extractValue(pair, 1));
+        self.defineValue(module, inst.result, wrapped);
+        self.defineValue(module, inst.result + 1, ovf);
+      },
+      Operation.Saturate { operation, isSigned } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        const stem := try saturateStem(operation, isSigned);
+        const name := try mapAllocBuf(intrinsicName(a, stem, inst.kind));
+        const valTy := try emitKind(module, inst.kind);
+        params: [2]u64 = { valTy, valTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+        args: [2]u64 = { lhs, rhs };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        const res := try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Rotate { left } => {
+        const val := try self.getValue(module, f, ops[0], renames);
+        const amt := try self.getValue(module, f, ops[1], renames);
+        const stem: str<'static> = left ? "fshl" : "fshr";
+        const name := try mapAllocBuf(intrinsicName(a, stem, inst.kind));
+        const valTy := try emitKind(module, inst.kind);
+        params: [3]u64 = { valTy, valTy, valTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+        const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+        args: [3]u64 = { val, val, amt };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+        const res := try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Count { which } => {
+        const val := try self.getValue(module, f, ops[0], renames);
+        const valTy := try emitKind(module, inst.kind);
+        res: u64 = 0;
+        match which {
+          Count.Ones => {
+            const name := try mapAllocBuf(intrinsicName(a, "ctpop", inst.kind));
+            params: [1]u64 = { valTy };
+            const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+            const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+            args: [1]u64 = { val };
+            const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+            res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+          },
+          Count.LeadingZeros => {
+            const name := try mapAllocBuf(intrinsicName(a, "ctlz", inst.kind));
+            const i1Ty := try mapAllocU64(module.integer(1));
+            params: [2]u64 = { valTy, i1Ty };
+            const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+            const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+            const notPoison := try mapAllocU64(module.intConst(i1Ty, 0));
+            args: [2]u64 = { val, notPoison };
+            const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+            res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+          },
+          Count.TrailingZeros => {
+            const name := try mapAllocBuf(intrinsicName(a, "cttz", inst.kind));
+            const i1Ty := try mapAllocU64(module.integer(1));
+            params: [2]u64 = { valTy, i1Ty };
+            const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+            const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+            const notPoison := try mapAllocU64(module.intConst(i1Ty, 0));
+            args: [2]u64 = { val, notPoison };
+            const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+            res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+          },
+        };
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Extreme { which } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        const stem := extremeStem(which);
+        const name := try mapAllocBuf(intrinsicName(a, stem, inst.kind));
+        const valTy := try emitKind(module, inst.kind);
+        params: [2]u64 = { valTy, valTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+        args: [2]u64 = { lhs, rhs };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        const res := try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.FusedMultiplyAdd => {
+        const opA := try self.getValue(module, f, ops[0], renames);
+        const opB := try self.getValue(module, f, ops[1], renames);
+        const opC := try self.getValue(module, f, ops[2], renames);
+        const valTy := try emitKind(module, inst.kind);
+        res: u64 = 0;
+        if (self.strictFloat) {
+          const name := try mapAllocBuf(intrinsicName(a, "experimental.constrained.fma", inst.kind));
+          const mdTy := try mapAllocU64(module.metadata());
+          params: [5]u64 = { valTy, valTy, valTy, mdTy, mdTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 5 };
+          const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+          const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+          const exceptMd := try mapAllocU64(module.metadataString("fpexcept.strict"));
+          args: [5]u64 = { opA, opB, opC, roundMd, exceptMd };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 5 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        } else {
+          const name := try mapAllocBuf(intrinsicName(a, "fma", inst.kind));
+          params: [3]u64 = { valTy, valTy, valTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+          const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+          args: [3]u64 = { opA, opB, opC };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.SquareRoot => {
+        const x := try self.getValue(module, f, ops[0], renames);
+        const valTy := try emitKind(module, inst.kind);
+        res: u64 = 0;
+        if (self.strictFloat) {
+          const name := try mapAllocBuf(intrinsicName(a, "experimental.constrained.sqrt", inst.kind));
+          const mdTy := try mapAllocU64(module.metadata());
+          params: [3]u64 = { valTy, mdTy, mdTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+          const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+          const roundMd := try mapAllocU64(module.metadataString("round.dynamic"));
+          const exceptMd := try mapAllocU64(module.metadataString("fpexcept.strict"));
+          args: [3]u64 = { x, roundMd, exceptMd };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        } else {
+          const name := try mapAllocBuf(intrinsicName(a, "sqrt", inst.kind));
+          params: [1]u64 = { valTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+          const fnType := try mapAllocU64(module.function(valTy, paramsSlice, false));
+          args: [1]u64 = { x };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Reduce { which } => {
+        const vec := try self.getValue(module, f, ops[0], renames);
+        const vecKind := f.kindOf(ops[0]);
+        const vecTy := try emitKind(module, vecKind);
+        const resTy := try emitKind(module, inst.kind);
+        const stem := reductionStem(which);
+        const name := try mapAllocBuf(intrinsicName(a, stem, vecKind));
+        res: u64 = 0;
+        if (which == Reduction.FloatAdd || which == Reduction.FloatMul) {
+          init: u64 = 0;
+          if (ops.len > 1) {
+            init = try self.getValue(module, f, ops[1], renames);
+          } else if (which == Reduction.FloatAdd) {
+            init = try mapAllocU64(module.zero(resTy));
+          } else {
+            init = try floatOne(module, inst.kind);
+          }
+          params: [2]u64 = { resTy, vecTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+          const fnType := try mapAllocU64(module.function(resTy, paramsSlice, false));
+          args: [2]u64 = { init, vec };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        } else {
+          params: [1]u64 = { vecTy };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+          const fnType := try mapAllocU64(module.function(resTy, paramsSlice, false));
+          args: [1]u64 = { vec };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+          res = try mapAllocU64(self.callIntrinsic(module, name.asBytes(), fnType, argsSlice));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Shuffle { start, count } => {
+        const lhs := try self.getValue(module, f, ops[0], renames);
+        const rhs := try self.getValue(module, f, ops[1], renames);
+        const maskImms := f.immediatesAt(start, count);
+        const i32Ty := try mapAllocU64(module.integer(32));
+        const maskVecTy := try mapAllocU64(module.vector(count, i32Ty));
+        maskElems := try mapAllocVecU64(Vec<u64>.withCapacity(a, count));
+        hasZeroLane := false;
+        at: usize = 0;
+        while (at < count) {
+          if (maskImms[at] == U64_MAX) {
+            hasZeroLane = true;
+            const z := try mapAllocU64(module.intConst(i32Ty, 0));
+            _ := try mapAllocBool(maskElems.push(z));
+          } else {
+            const idx := try mapAllocU64(module.intConst(i32Ty, maskImms[at]));
+            _ := try mapAllocBool(maskElems.push(idx));
+          }
+          at = at + 1;
+        }
+        const maskConst := try mapAllocU64(module.aggregate(maskVecTy, maskElems.asSlice()));
+        const shuffled := try mapAllocU64(module.shuffle(lhs, rhs, maskConst));
+        res := shuffled;
+        if (hasZeroLane) {
+          const i1Ty := try mapAllocU64(module.integer(1));
+          const flagVecTy := try mapAllocU64(module.vector(count, i1Ty));
+          keepElems := try mapAllocVecU64(Vec<u64>.withCapacity(a, count));
+          at = 0;
+          while (at < count) {
+            const bit: u64 = maskImms[at] == U64_MAX ? 0 : 1;
+            const elem := try mapAllocU64(module.intConst(i1Ty, bit));
+            _ := try mapAllocBool(keepElems.push(elem));
+            at = at + 1;
+          }
+          const keepMask := try mapAllocU64(module.aggregate(flagVecTy, keepElems.asSlice()));
+          const resTy := try emitKind(module, inst.kind);
+          const zeroVec := try mapAllocU64(module.zero(resTy));
+          res = try mapAllocU64(module.select(keepMask, shuffled, zeroVec));
+        }
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Extract => {
+        const vec := try self.getValue(module, f, ops[0], renames);
+        const idx := try self.getValue(module, f, ops[1], renames);
+        const vecKind := f.kindOf(ops[0]);
+        const idxKind := f.kindOf(ops[1]);
+        const idxTy := try emitKind(module, idxKind);
+        const bound := try mapAllocU64(module.intConst(idxTy, (u64)vecKind.count()));
+        const inRange := try mapAllocU64(module.compare(Bitcode.intUlt(), idx, bound, 0));
+        const zeroIdx := try mapAllocU64(module.intConst(idxTy, 0));
+        const safeIdx := try mapAllocU64(module.select(inRange, idx, zeroIdx));
+        const extracted := try mapAllocU64(module.extractElement(vec, safeIdx));
+        const resTy := try emitKind(module, inst.kind);
+        const zeroElem := try mapAllocU64(module.zero(resTy));
+        const res := try mapAllocU64(module.select(inRange, extracted, zeroElem));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Insert => {
+        const vec := try self.getValue(module, f, ops[0], renames);
+        const elem := try self.getValue(module, f, ops[1], renames);
+        const idx := try self.getValue(module, f, ops[2], renames);
+        const res := try mapAllocU64(module.insertElement(vec, elem, idx));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.Splat { count } => {
+        const scalar := try self.getValue(module, f, ops[0], renames);
+        const vecTy := try emitKind(module, inst.kind);
+        const i32Ty := try mapAllocU64(module.integer(32));
+        const poisonVec := try mapAllocU64(module.poison(vecTy));
+        const zeroIdx := try mapAllocU64(module.intConst(i32Ty, 0));
+        const inserted := try mapAllocU64(module.insertElement(poisonVec, scalar, zeroIdx));
+        const maskTy := try mapAllocU64(module.vector(count, i32Ty));
+        const zeroMask := try mapAllocU64(module.zero(maskTy));
+        const res := try mapAllocU64(module.shuffle(inserted, poisonVec, zeroMask));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.ArchIntrinsic { operation: _, immediate: _ } => {
+        return .Err(unsupported(UnsupportedKind.ArchIntrinsic));
+      },
+      Operation.InlineAsm { index, readsMemory, writesMemory, sideEffects, noReturn } => {
+        _ := try self.emitInlineAsm(
+          module,
+          f,
+          inst,
+          ops,
+          index,
+          readsMemory,
+          writesMemory,
+          sideEffects,
+          noReturn,
+          renames
+        );
+      },
+      Operation.VaStart => {
+        const ap := try self.getValue(module, f, ops[0], renames);
+        const ptrTy := try mapAllocU64(module.pointer());
+        const voidTy := try mapAllocU64(module.voidType());
+        params: [1]u64 = { ptrTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+        const fnType := try mapAllocU64(module.function(voidTy, paramsSlice, false));
+        args: [1]u64 = { ap };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+        _ := try mapAllocU64(self.callIntrinsic(module, "llvm.va_start.p0", fnType, argsSlice));
+      },
+      Operation.VaEnd => {
+        const ap := try self.getValue(module, f, ops[0], renames);
+        const ptrTy := try mapAllocU64(module.pointer());
+        const voidTy := try mapAllocU64(module.voidType());
+        params: [1]u64 = { ptrTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+        const fnType := try mapAllocU64(module.function(voidTy, paramsSlice, false));
+        args: [1]u64 = { ap };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+        _ := try mapAllocU64(self.callIntrinsic(module, "llvm.va_end.p0", fnType, argsSlice));
+      },
+      Operation.AtomicLoad => {
+        const addr := try self.getValue(module, f, ops[0], renames);
+        const resTy := try emitKind(module, inst.kind);
+        const align := (u64)inst.kind.storeSize();
+        const res := try mapAllocU64(module.loadAtomic(resTy, addr, align, bitcodeOrdering(inst.atomicOrdering)));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.AtomicStore => {
+        const val := try self.getValue(module, f, ops[0], renames);
+        const addr := try self.getValue(module, f, ops[1], renames);
+        const align := (u64)f.kindOf(ops[0]).storeSize();
+        _ := try mapAllocBool(module.storeAtomic(val, addr, align, bitcodeOrdering(inst.atomicOrdering)));
+      },
+      Operation.AtomicModify { which } => {
+        const addr := try self.getValue(module, f, ops[0], renames);
+        const val := try self.getValue(module, f, ops[1], renames);
+        const align := (u64)inst.kind.storeSize();
+        const res := try mapAllocU64(module.atomicRmw(
+          rmwOpcode(which),
+          addr,
+          val,
+          bitcodeOrdering(inst.atomicOrdering),
+          align
+          ));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.CompareExchange => {
+        const addr := try self.getValue(module, f, ops[0], renames);
+        const expected := try self.getValue(module, f, ops[1], renames);
+        const replacement := try self.getValue(module, f, ops[2], renames);
+        const align := (u64)inst.kind.storeSize();
+        const pair := try mapAllocU64(module.compareExchange(
+          addr,
+          expected,
+          replacement,
+          bitcodeOrdering(inst.atomicOrdering),
+          bitcodeOrdering(inst.atomicFailureOrdering),
+          false,
+          align
+          ));
+        const oldVal := try mapAllocU64(module.extractValue(pair, 0));
+        const okVal := try mapAllocU64(module.extractValue(pair, 1));
+        self.defineValue(module, inst.result, oldVal);
+        self.defineValue(module, inst.result + 1, okVal);
+      },
+      Operation.Fence => {
+        _ := try mapAllocBool(module.fence(bitcodeOrdering(inst.atomicOrdering)));
+      },
+      Operation.WasmGlobalGet { index: _ } => {
+        return .Err(unsupported(UnsupportedKind.WasmGlobalGet));
+      },
+      Operation.WasmGlobalSet { index: _ } => {
+        return .Err(unsupported(UnsupportedKind.WasmGlobalSet));
+      },
+      Operation.WasmMemorySize => {
+        const wordTy := try mapAllocU64(module.integer(f.addressBits));
+        const i32Ty := try mapAllocU64(module.integer(32));
+        params: [1]u64 = { i32Ty };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 1 };
+        const fnType := try mapAllocU64(module.function(wordTy, paramsSlice, false));
+        const zero := try mapAllocU64(module.intConst(i32Ty, 0));
+        args: [1]u64 = { zero };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 1 };
+        const name: str<'static> = f.addressBits == 32 ? "llvm.wasm.memory.size.i32" : "llvm.wasm.memory.size.i64";
+        const res := try mapAllocU64(self.callIntrinsic(module, name, fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.WasmMemoryGrow => {
+        const delta := try self.getValue(module, f, ops[0], renames);
+        const wordTy := try mapAllocU64(module.integer(f.addressBits));
+        const i32Ty := try mapAllocU64(module.integer(32));
+        params: [2]u64 = { i32Ty, wordTy };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(wordTy, paramsSlice, false));
+        const zero := try mapAllocU64(module.intConst(i32Ty, 0));
+        args: [2]u64 = { zero, delta };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        const name: str<'static> = f.addressBits == 32 ? "llvm.wasm.memory.grow.i32" : "llvm.wasm.memory.grow.i64";
+        const res := try mapAllocU64(self.callIntrinsic(module, name, fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.WasmWait => {
+        const addr := try self.getValue(module, f, ops[0], renames);
+        const exp := try self.getValue(module, f, ops[1], renames);
+        const timeout := try self.getValue(module, f, ops[2], renames);
+        const ptrTy := try mapAllocU64(module.pointer());
+        const i32Ty := try mapAllocU64(module.integer(32));
+        const i64Ty := try mapAllocU64(module.integer(64));
+        params: [3]u64 = { ptrTy, i32Ty, i64Ty };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 3 };
+        const fnType := try mapAllocU64(module.function(i32Ty, paramsSlice, false));
+        args: [3]u64 = { addr, exp, timeout };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 3 };
+        const res := try mapAllocU64(self.callIntrinsic(module, "llvm.wasm.memory.atomic.wait32", fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+      Operation.WasmNotify => {
+        const addr := try self.getValue(module, f, ops[0], renames);
+        const count := try self.getValue(module, f, ops[1], renames);
+        const ptrTy := try mapAllocU64(module.pointer());
+        const i32Ty := try mapAllocU64(module.integer(32));
+        params: [2]u64 = { ptrTy, i32Ty };
+        const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+        const fnType := try mapAllocU64(module.function(i32Ty, paramsSlice, false));
+        args: [2]u64 = { addr, count };
+        const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+        const res := try mapAllocU64(self.callIntrinsic(module, "llvm.wasm.memory.atomic.notify", fnType, argsSlice));
+        self.defineValue(module, inst.result, res);
+      },
+    };
+    return .Ok(true);
+  }
+
+  fn emitExit(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    block: &Block,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const a := module.alloc();
+    const edges := block.edges.asSlice();
+    match block.exit {
+      BlockExit.Open => {
+        return .Err(unsupported(UnsupportedKind.OpenBlock));
+      },
+      BlockExit.Jump => {
+        const target := self.blockHandles.asSlice()[edges[0].block];
+        _ := try mapAllocBool(module.br(target));
+      },
+      BlockExit.Branch => {
+        const cond := try self.getValue(module, f, block.value, renames);
+        const onTrue := self.blockHandles.asSlice()[edges[0].block];
+        const onFalse := self.blockHandles.asSlice()[edges[1].block];
+        if (block.expected == expectNone) {
+          _ := try mapAllocBool(module.condBr(cond, onTrue, onFalse));
+        } else {
+          // `llvm.expect.i1` as clang emits for `__builtin_expect`: LLVM turns it into branch
+          // weights, which steer block placement and which calls the inliner counts as cold.
+          const flag := try mapAllocU64(module.integer(1));
+          const likely := try mapAllocU64(module.intConst(flag, block.expected == ssaExpectTrue ? 1 : 0));
+          params: [2]u64 = { flag, flag };
+          const paramsSlice: &[u64] = { .ptr = &params[0], .len = 2 };
+          const fnType := try mapAllocU64(module.function(flag, paramsSlice, false));
+          args: [2]u64 = { cond, likely };
+          const argsSlice: &[u64] = { .ptr = &args[0], .len = 2 };
+          const hinted := try mapAllocU64(self.callIntrinsic(module, "llvm.expect.i1", fnType, argsSlice));
+          _ := try mapAllocBool(module.condBr(hinted, onTrue, onFalse));
+        }
+      },
+      BlockExit.Switch => {
+        const cond := try self.getValue(module, f, block.value, renames);
+        const condKind := f.kindOf(block.value);
+        const condTy := try emitKind(module, condKind);
+        const otherwise := self.blockHandles.asSlice()[edges[0].block];
+        const caseBits := block.cases.asSlice();
+        pairs := Vec<u64>.new(a);
+        _ := try mapAllocBool(pairs.reserve(caseBits.len * 2));
+        at: usize = 0;
+        while (at < caseBits.len) {
+          caseConst: u64 = 0;
+          if (condKind.bits > 64) {
+            caseConst = try mapAllocU64(module.wideInt(condTy, caseBits[at], 0));
+          } else {
+            caseConst = try mapAllocU64(module.intConst(condTy, caseBits[at]));
+          }
+          const target := self.blockHandles.asSlice()[edges[at + 1].block];
+          _ := try mapAllocBool(pairs.push(caseConst));
+          _ := try mapAllocBool(pairs.push(target));
+          at = at + 1;
+        }
+        _ := try mapAllocBool(module.switchInstr(cond, otherwise, pairs.asSlice()));
+      },
+      BlockExit.IndirectBranch => {
+        const targetAddr := try self.getValue(module, f, block.value, renames);
+        targets := Vec<u64>.new(a);
+        _ := try mapAllocBool(targets.reserve(edges.len));
+        at: usize = 0;
+        while (at < edges.len) {
+          const h := self.blockHandles.asSlice()[edges[at].block];
+          _ := try mapAllocBool(targets.push(h));
+          at = at + 1;
+        }
+        _ := try mapAllocBool(module.indirectBranch(targetAddr, targets.asSlice()));
+      },
+      BlockExit.Return => {
+        if (self.resultCount == 0) {
+          _ := try mapAllocBool(module.retVoid());
+        } else if (self.resultCount == 1) {
+          const val := try self.getValue(module, f, block.value, renames);
+          const boxed := try mapAllocU64(boxAbiValue(module, val, f.result, f.resultClass));
+          _ := try mapAllocBool(module.ret(boxed));
+        } else {
+          retVals: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue };
+          agg := try mapAllocU64(module.undef(self.resultType));
+          at: usize = 0;
+          while (at < self.resultCount) {
+            const elem := try self.getValue(module, f, retVals[at], renames);
+            boxed := elem;
+            if (at == 0) {
+              boxed = try mapAllocU64(boxAbiValue(module, elem, f.result, f.resultClass));
+            }
+            agg = try mapAllocU64(module.insertValue(agg, boxed, at));
+            at = at + 1;
+          }
+          _ := try mapAllocBool(module.ret(agg));
+        }
+      },
+      BlockExit.Trap => {
+        const voidTy := try mapAllocU64(module.voidType());
+        const fnType := try mapAllocU64(module.function(voidTy, emptyU64(), false));
+        _ := try mapAllocU64(self.callIntrinsic(module, "llvm.trap", fnType, emptyU64()));
+        _ := try mapAllocBool(module.unreachable());
+      },
+      BlockExit.Unreachable => {
+        _ := try mapAllocBool(module.unreachable());
+      },
+    };
+    return .Ok(true);
+  }
+
+  // Binds SSA argument values to LLVM parameter locals, unboxing any `AbiValueClass` coercion
+  // (`fp128` -> `i128`, `x86_fp80` -> `i128`) at entry.
+  fn bindEntryArguments(self: &mut Self, module: &mut Module, f: &SsaFunction) -> Result<bool, EmitError> {
+    const args := f.arguments.asSlice();
+    at: usize = 0;
+    parameter: usize = 0;
+    while (at < args.len) {
+      const raw := Bitcode.local(parameter);
+      const group := argumentGroup(f, at, args.len);
+      if (group > 1) {
+        // A grouped C aggregate (AAPCS64 HFA/HVA or a 9..16-byte integer pair) arrives as one
+        // `[N x T]` parameter, as Clang passes it, and its members bind to consecutive arguments.
+        member: usize = 0;
+        while (member < group) {
+          const element := try mapAllocU64(module.extractValue(raw, member));
+          const bound := try mapAllocU64(unboxAbiValue(
+            module,
+            element,
+            f.kindOf(args[at + member]),
+            f.argumentValueClass(at + member)
+            ));
+          self.valueMap.asMutSlice()[(usize)args[at + member]] = bound;
+          member = member + 1;
+        }
+      } else {
+        const argKind := f.kindOf(args[at]);
+        const cls := f.argumentValueClass(at);
+        const bound := try mapAllocU64(unboxAbiValue(module, raw, argKind, cls));
+        self.valueMap.asMutSlice()[(usize)args[at]] = bound;
+      }
+      at = at + group;
+      parameter = parameter + 1;
+    }
+    return .Ok(true);
+  }
+
+  // Allocates every function stack slot at the start of the entry block and pre-binds every
+  // `SlotAddress` instruction result to its `alloca` pointer so backward-referenced phis see a
+  // concrete entry-block local value.
+  fn emitEntryAllocas(self: &mut Self, module: &mut Module, f: &SsaFunction) -> Result<bool, AllocError> {
+    const slotCount := f.slotCount();
+    try self.slotPointers.reserve(slotCount);
+    const i8Ty := try module.integer(8);
+    slot: usize = 0;
+    while (slot < slotCount) {
+      const info := f.slot(slot);
+      const size: usize = info.size == 0 ? 1 : (usize)info.size;
+      const arrTy := try module.array(size, i8Ty);
+      const ptr := try module.alloca(arrTy, info.alignment);
+      module.setName(ptr, Bitcode.named(Bitcode.prefixLocal, slot));
+      try self.slotPointers.push(ptr);
+      slot = slot + 1;
+    }
+    const instCount := f.instructionCount();
+    instIndex: usize = 0;
+    while (instIndex < instCount) {
+      const inst := f.instruction(instIndex);
+      if (!inst.removed) {
+        match inst.operation {
+          Operation.SlotAddress { slot: s } => {
+            const ptr := self.slotPointers.asSlice()[s];
+            self.defineValue(module, inst.result, ptr);
+          },
+          _ => {},
+        };
+      }
+      instIndex = instIndex + 1;
+    }
+    return .Ok(true);
+  }
+
+  // Lowers block parameters of `targetBlock` to LLVM `phi` instructions by scanning every
+  // predecessor edge that targets `targetBlock`.
+  fn emitBlockPhis(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    graph: &SsaGraph,
+    targetBlock: usize,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const a := module.alloc();
+    const block := f.block(targetBlock);
+    const params := block.parameters.asSlice();
+    if (params.len == 0) {
+      return .Ok(true);
+    }
+    const blockCount := f.blockCount();
+    paramIndex: usize = 0;
+    while (paramIndex < params.len) {
+      const paramVal := params[paramIndex];
+      const ty := try emitKind(module, f.kindOf(paramVal));
+      incoming := Vec<u64>.new(a);
+      pred: usize = 0;
+      while (pred < blockCount) {
+        if (!graph.reaches(pred)) {
+          pred = pred + 1;
+          continue;
+        }
+        const predBlock := f.block(pred);
+        const edges := predBlock.edges.asSlice();
+        edgeIndex: usize = 0;
+        while (edgeIndex < edges.len) {
+          if (edges[edgeIndex].block == targetBlock) {
+            const argVal := edges[edgeIndex].arguments.asSlice()[paramIndex];
+            const bcVal := try self.getValue(module, f, argVal, renames);
+            const predHandle := self.blockHandles.asSlice()[pred];
+            _ := try mapAllocBool(incoming.push(bcVal));
+            _ := try mapAllocBool(incoming.push(predHandle));
+          }
+          edgeIndex = edgeIndex + 1;
+        }
+        pred = pred + 1;
+      }
+      const phiRef := try mapAllocU64(module.phi(ty, incoming.asSlice()));
+      self.defineValue(module, paramVal, phiRef);
+      paramIndex = paramIndex + 1;
+    }
+    return .Ok(true);
+  }
+
+  fn emitBlockBody(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    blockIndex: usize,
+    renames: &SymbolMap
+  ) -> Result<bool, EmitError> {
+    const block := f.block(blockIndex);
+    const insts := block.instructions.asSlice();
+    at: usize = 0;
+    while (at < insts.len) {
+      const instIndex := insts[at];
+      const inst := f.instruction(instIndex);
+      if (!inst.removed) {
+        _ := try mapAllocBool(self.locate(module, inst.place));
+        _ := try self.emitInstruction(module, f, instIndex, inst, renames);
+      }
+      at = at + 1;
+    }
+    _ := try mapAllocBool(self.locate(module, block.place));
+    return self.emitExit(module, f, block, renames);
+  }
+
+  fn emitFunction(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    emittedName: &[u8],
+    linkage: u64,
+    renames: &SymbolMap
+  ) -> Result<u64, EmitError> {
+    const a := module.alloc();
+    retKinds: [4]Kind = { f.result, f.secondResultKind, f.thirdResultKind, f.fourthResultKind };
+    retCount: usize = 0;
+    while (retCount < 4 && !retKinds[retCount].isUnit()) {
+      retCount = retCount + 1;
+    }
+    const retKindsSlice: &[Kind] = { .ptr = &retKinds[0], .len = 4 };
+    self.resultCount = retCount;
+    self.resultType = try emitResultType(module, retKindsSlice, retCount, f.resultClass);
+
+    const args := f.arguments.asSlice();
+    paramTypes := Vec<u64>.new(a);
+    paramNames := Vec<u64>.new(a);
+    _ := try mapAllocBool(paramTypes.reserve(args.len));
+    _ := try mapAllocBool(paramNames.reserve(args.len));
+    at: usize = 0;
+    while (at < args.len) {
+      const argKind := f.kindOf(args[at]);
+      const argClass := f.argumentValueClass(at);
+      const elementTy := try emitAbiKind(module, argKind, argClass);
+      const group := argumentGroup(f, at, args.len);
+      if (group > 1) {
+        const arrTy := try mapAllocU64(module.array(group, elementTy));
+        _ := try mapAllocBool(paramTypes.push(arrTy));
+      } else {
+        _ := try mapAllocBool(paramTypes.push(elementTy));
+      }
+      const parameter := paramNames.len();
+      _ := try mapAllocBool(paramNames.push(Bitcode.named(Bitcode.prefixParameter, parameter)));
+      at = at + group;
+    }
+
+    const fnType := try mapAllocU64(module.function(self.resultType, paramTypes.asSlice(), f.variadic));
+    const attrs := try mapAllocU64(emitFunctionAttributes(
+      module,
+      f,
+      args.len,
+      self.strictFloat,
+      self.noStringBuiltins
+      ));
+    const fnRef := try mapAllocU64(module.defineFunction(emittedName, fnType, linkage, attrs));
+    self.fnType = fnType;
+    self.fnRef = fnRef;
+
+    const valueCount := f.valueCount();
+    _ := try mapAllocBool(vecAppendRepeated<u64>(&mut self.valueMap, U64_MAX, valueCount));
+    _ := try mapAllocBool(vecAppendRepeated<bool>(&mut self.reserved, false, valueCount));
+
+    _ := try mapAllocBool(module.beginBody(fnRef, paramTypes.asSlice(), paramNames.asSlice()));
+
+    const blockCount := f.blockCount();
+    _ := try mapAllocBool(self.blockHandles.reserve(blockCount));
+    at = 0;
+    while (at < blockCount) {
+      const name: u64 = at == 0 ? Bitcode.plain(Bitcode.prefixEntry) : Bitcode.named(Bitcode.prefixBlock, at);
+      const handle := try mapAllocU64(module.newBlock(name));
+      _ := try mapAllocBool(self.blockHandles.push(handle));
+      at = at + 1;
+    }
+
+    const graph := try mapAllocGraph(SsaGraph.of(a, f));
+    const rpo := graph.reversePostorder();
+    _ := try mapAllocBool(vecAppendRepeated<u64>(&mut self.rpoPos, U64_MAX, blockCount));
+    at = 0;
+    while (at < rpo.len) {
+      self.rpoPos.asMutSlice()[rpo[at]] = (u64)at;
+      at = at + 1;
+    }
+    at = 0;
+    while (at < rpo.len) {
+      const blk := rpo[at];
+      const handle := self.blockHandles.asSlice()[blk];
+      module.startBlock(handle);
+      if (blk == 0) {
+        _ := try self.bindEntryArguments(module, f);
+        _ := try mapAllocBool(self.emitEntryAllocas(module, f));
+        if (self.seenGlobalRef != U64_MAX) {
+          const i8Ty := try mapAllocU64(module.integer(8));
+          const one := try mapAllocU64(module.intConst(i8Ty, 1));
+          _ := try mapAllocBool(module.store(one, self.seenGlobalRef, 1, true));
+        }
+      } else {
+        _ := try self.emitBlockPhis(module, f, &graph, blk, renames);
+      }
+      _ := try self.emitBlockBody(module, f, blk, renames);
+      at = at + 1;
+    }
+
+    _ := try mapAllocBool(module.endBody());
+    return .Ok(fnRef);
+  }
+}
+
+fn emitFunctionRecordingBlocksWithSeen(
+  module: &mut Module,
+  function: &SsaFunction,
+  emittedName: &[u8],
+  linkage: u64,
+  options: &EmitOptions,
+  renames: &SymbolMap,
+  recorded: &mut Vec<EmittedFunctionBlocks>,
+  seenGlobalRef: u64
+) -> Result<u64, EmitError> {
+  const a := module.alloc();
+  module.setPointerBits((u64)function.addressBits);
+  state: Emitter = {
+    .valueMap = Vec<u64>.new(a),
+    .reserved = Vec<bool>.new(a),
+    .slotPointers = Vec<u64>.new(a),
+    .blockHandles = Vec<u64>.new(a),
+    .rpoPos = Vec<u64>.new(a),
+    .fnType = 0,
+    .fnRef = 0,
+    .resultType = 0,
+    .resultCount = 0,
+    .strictFloat = function.strictFloat && options.allowStrictFloat,
+    .lines = options.lines,
+    .fileBase = options.fileBase,
+    .located = 0,
+    .noStringBuiltins = options.noStringBuiltins,
+    .seenGlobalRef = seenGlobalRef,
+  };
+  const fnRef := try state.emitFunction(module, function, emittedName, linkage, renames);
+  if (function.hasIndirectBranch()) {
+    tags := Vec<u32>.new(a);
+    positions := Vec<u64>.new(a);
+    const bc := function.blockCount();
+    b: usize = 0;
+    while (b < bc) {
+      const tag := function.blockAddressTag(b);
+      if (tag != 0 && b < state.rpoPos.len()) {
+        const pos := state.rpoPos.asSlice()[b];
+        if (pos != U64_MAX) {
+          _ := try mapAllocBool(tags.push(tag));
+          _ := try mapAllocBool(positions.push(pos));
+        }
+      }
+      b = b + 1;
+    }
+    origCopy := try mapAllocBuf(ByteBuf.fromSlice(a, function.name()));
+    emittedCopy := try mapAllocBuf(ByteBuf.fromSlice(a, emittedName));
+    rec: EmittedFunctionBlocks = {
+      .origName = origCopy,
+      .emittedName = emittedCopy,
+      .fnType = state.fnType,
+      .fnRef = fnRef,
+      .blockTags = tags,
+      .blockRpoPos = positions,
+    };
+    _ := try mapAllocBool(recorded.push(rec));
+  }
+  return .Ok(fnRef);
+}
+
+fn emitFunctionRecordingBlocks(
+  module: &mut Module,
+  function: &SsaFunction,
+  emittedName: &[u8],
+  linkage: u64,
+  options: &EmitOptions,
+  renames: &SymbolMap,
+  recorded: &mut Vec<EmittedFunctionBlocks>
+) -> Result<u64, EmitError> {
+  return emitFunctionRecordingBlocksWithSeen(
+    module,
+    function,
+    emittedName,
+    linkage,
+    options,
+    renames,
+    recorded,
+    U64_MAX
+  );
+}
+
+fn emitFunctionWith(
+  module: &mut Module,
+  function: &SsaFunction,
+  emittedName: &[u8],
+  linkage: u64,
+  options: &EmitOptions,
+  renames: &SymbolMap
+) -> Result<u64, EmitError> {
+  unused := Vec<EmittedFunctionBlocks>.new(module.alloc());
+  return emitFunctionRecordingBlocks(module, function, emittedName, linkage, options, renames, &mut unused);
+}
+
+// ============================================================================
+// Public API
+// ============================================================================
+/// Emits one finished `SsaFunction` into `module` with the given `bitcode` linkage (for example
+/// `bitcode.linkExternal()` or `bitcode.linkInternal()`), returning the function's global value
+/// reference in `module`.
+pub fn emitInto(module: &mut Module, function: &SsaFunction, linkage: u64) -> Result<u64, EmitError> {
+  const a := module.alloc();
+  opts := EmitOptions.plain(a);
+  renames := SymbolMap.empty(a);
+  return emitFunctionWith(module, function, function.name(), linkage, &opts, &renames);
+}
+
+/// Emits one finished `SsaFunction` into `module` with explicit linkage and options.
+pub fn emitFunction(
+  module: &mut Module,
+  function: &SsaFunction,
+  linkage: u64,
+  options: &EmitOptions
+) -> Result<u64, EmitError> {
+  const a := module.alloc();
+  renames := SymbolMap.empty(a);
+  return emitFunctionWith(module, function, function.name(), linkage, options, &renames);
+}
+
+/// Emits one `ssa_data.DataObject` into `module` with `linkage` and pointer width `addressBits`,
+/// returning its global value reference.
+pub fn emitDataObject(
+  module: &mut Module,
+  object: &DataObject,
+  linkage: u64,
+  addressBits: usize
+) -> Result<u64, AllocError> {
+  const a := module.alloc();
+  renames := SymbolMap.empty(a);
+  return emitDataObjectWith(
+    module,
+    object,
+    object.symbol.asBytes(),
+    linkage,
+    addressBits,
+    false,
+    &renames,
+    emptyEmittedFns()
+  );
+}
+
+/// Emits an entire `ssa_data.Lowered` unit into `module`, additionally emitting 17-byte mutable
+/// `silk_seen` coverage globals in `seenSectionName` and entry `store volatile i8 1` probes for
+/// every function matched in `seenRecords`.
+pub fn emitUnitWithSeen(
+  module: &mut Module,
+  unit: &Lowered,
+  seenRecords: &[SeenRecord],
+  addressBits: usize,
+  options: &EmitOptions,
+  seenSectionName: &[u8]
+) -> Result<bool, EmitError> {
+  const a := module.alloc();
+  module.setPointerBits((u64)addressBits);
+  const srcName := options.sourceFilename.asBytes();
+  if (srcName.len > 0) {
+    _ := try mapAllocBool(module.setSourceFilename(srcName));
+  }
+
+  renames := SymbolMap.empty(a);
+  const prefix := options.unitPrefix.asBytes();
+
+  // Register internal-symbol rewrites and export aliases before emitting definitions or bodies.
+  const objects := unit.objects.asSlice();
+  at: usize = 0;
+  while (at < objects.len) {
+    if (!objects[at].exported && prefix.len > 0) {
+      const orig := objects[at].symbol.asBytes();
+      qualified := try mapAllocBuf(ByteBuf.fromSlice(a, prefix));
+      _ := try mapAllocBool(qualified.pushBytes(orig));
+      _ := try mapAllocBool(renames.add(orig, qualified));
+    }
+    at = at + 1;
+  }
+
+  const functions := unit.functions.asSlice();
+  at = 0;
+  while (at < functions.len) {
+    const orig := functions[at].function.name();
+    const exp := functions[at].exported.asBytes();
+    if (exp.len > 0) {
+      if (!equalBytes(orig, exp)) {
+        expCopy := try mapAllocBuf(ByteBuf.fromSlice(a, exp));
+        _ := try mapAllocBool(renames.add(orig, expCopy));
+      }
+    } else if (prefix.len > 0) {
+      qualified := try mapAllocBuf(ByteBuf.fromSlice(a, prefix));
+      _ := try mapAllocBool(qualified.pushBytes(orig));
+      _ := try mapAllocBool(renames.add(orig, qualified));
+    }
+    at = at + 1;
+  }
+
+  // Declare weak external objects.
+  const i8Ty := try mapAllocU64(module.integer(8));
+  const weaks := unit.weakObjects.asSlice();
+  at = 0;
+  while (at < weaks.len) {
+    _ := try mapAllocU64(module.declareWeakObject(weaks[at].asBytes(), i8Ty));
+    at = at + 1;
+  }
+
+  const emitSeen := seenRecords.len > 0 && seenSectionName.len > 0;
+  seenSecId: u64 = 0;
+  seenArrTy: u64 = 0;
+  if (emitSeen) {
+    seenSecId = try mapAllocU64(module.section(seenSectionName));
+    seenArrTy = try mapAllocU64(module.array(17, i8Ty));
+  }
+
+  // Emit functions first so address-taken blocks' LLVM RPO positions are known before
+  // static dispatch tables (`blockaddress(@fn, %bb)`) are emitted as global initializers.
+  emittedFns := Vec<EmittedFunctionBlocks>.new(a);
+  at = 0;
+  while (at < functions.len) {
+    const lf := &functions[at];
+    const exp := lf.exported.asBytes();
+    const isExternal := exp.len > 0;
+    const linkage: u64 = isExternal ? Bitcode.linkExternal() : Bitcode.linkInternal();
+    const origName := lf.function.name();
+    const emittedName := isExternal ? exp : renames.resolve(origName);
+
+    seenGlobalRef: u64 = U64_MAX;
+    if (emitSeen) {
+      si: usize = 0;
+      while (si < seenRecords.len) {
+        const recFn := seenRecords[si].fnName.asBytes();
+        if (equalBytes(recFn, origName) || equalBytes(recFn, emittedName)) {
+          recBytes: [17]u8 = {};
+          bi: usize = 0;
+          while (bi < 16) {
+            recBytes[bi + 1] = seenRecords[si].digest[bi];
+            bi = bi + 1;
+          }
+          const recSlice: &[u8] = { .ptr = &recBytes[0], .len = 17 };
+          seenInit: u64 = 0;
+          if (allZero(recSlice)) {
+            seenInit = try mapAllocU64(module.zero(seenArrTy));
+          } else {
+            seenInit = try mapAllocU64(module.string(recSlice));
+          }
+          const rawSeenSym := seenRecords[si].seenSym.asBytes();
+          qualSeenSym := ByteBuf.new(a);
+          if (prefix.len > 0) {
+            _ := try mapAllocBool(qualSeenSym.pushBytes(prefix));
+          }
+          _ := try mapAllocBool(qualSeenSym.pushBytes(rawSeenSym));
+          const sRef := try mapAllocU64(module.defineObject(
+            qualSeenSym.asBytes(),
+            seenArrTy,
+            Bitcode.linkInternal(),
+            false,
+            seenInit
+            ));
+          module.setAlignment(sRef, 1);
+          module.setSection(sRef, seenSecId);
+          if (options.dsoLocalInternal) {
+            module.setDsoLocal(sRef);
+          }
+          seenGlobalRef = sRef;
+          break;
+        }
+        si = si + 1;
+      }
+    }
+
+    const fnRes := try emitFunctionRecordingBlocksWithSeen(
+      module,
+      &lf.function,
+      emittedName,
+      linkage,
+      options,
+      &renames,
+      &mut emittedFns,
+      seenGlobalRef
+    );
+    if (!isExternal && options.dsoLocalInternal) {
+      module.setDsoLocal(fnRes);
+    }
+    at = at + 1;
+  }
+
+  // Emit static data objects (resolving any `DataPointer.blockTag != 0` via `emittedFns`).
+  const emittedFnSlice := emittedFns.asSlice();
+  at = 0;
+  while (at < objects.len) {
+    const obj := &objects[at];
+    const linkage: u64 = obj.exported ? Bitcode.linkExternal() : Bitcode.linkInternal();
+    const emittedName := renames.resolve(obj.symbol.asBytes());
+    _ := try mapAllocU64(emitDataObjectWith(
+      module,
+      obj,
+      emittedName,
+      linkage,
+      addressBits,
+      !obj.exported && options.dsoLocalInternal,
+      &renames,
+      emittedFnSlice
+      ));
+    at = at + 1;
+  }
+
+  return .Ok(true);
+}
+
+/// Emits an entire `ssa_data.Lowered` unit (weak object declarations, static data objects, and
+/// functions) into `module`.
+pub fn emitUnit(
+  module: &mut Module,
+  unit: &Lowered,
+  addressBits: usize,
+  options: &EmitOptions
+) -> Result<bool, EmitError> {
+  return emitUnitWithSeen(module, unit, emptySeenRecords(), addressBits, options, emptyU8());
+}
+
+/// Emits one finished `SsaFunction` into a fresh `bitcode.Module` with `linkage` and serializes it
+/// as an `SLKF` fragment suitable for `bitcode.compile` or `CodegenCache`.
+pub fn emitFragment(a: AllocRef, function: &SsaFunction, linkage: u64) -> Result<ByteBuf, EmitError> {
+  module := Module.make(a);
+  _ := try emitInto(&mut module, function, linkage);
+  return mapAllocBuf(module.serialize());
+}
+
+/// Emits an entire `ssa_data.Lowered` unit with `silk_seen` function coverage probes into a fresh
+/// `bitcode.Module` and serializes it as an `SLKF` fragment.
+pub fn emitUnitFragmentWithSeen(
+  a: AllocRef,
+  unit: &Lowered,
+  seenRecords: &[SeenRecord],
+  addressBits: usize,
+  options: &EmitOptions,
+  seenSectionName: &[u8]
+) -> Result<ByteBuf, EmitError> {
+  module := Module.make(a);
+  _ := try emitUnitWithSeen(&mut module, unit, seenRecords, addressBits, options, seenSectionName);
+  return mapAllocBuf(module.serialize());
+}
+
+/// Emits an entire `ssa_data.Lowered` unit into a fresh `bitcode.Module` and serializes it as an
+/// `SLKF` fragment compatible with `bitcode.compile`, `bitcode.compileDebug`, `CodegenCache`, and
+/// `ReleaseUnits`.
+pub fn emitUnitFragment(
+  a: AllocRef,
+  unit: &Lowered,
+  addressBits: usize,
+  options: &EmitOptions
+) -> Result<ByteBuf, EmitError> {
+  return emitUnitFragmentWithSeen(a, unit, emptySeenRecords(), addressBits, options, emptyU8());
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if (needle.len == 0) {
+    return true;
+  }
+  if (needle.len > haystack.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i + needle.len <= haystack.len) {
+    j: usize = 0;
+    matched := true;
+    while (j < needle.len) {
+      if (haystack[i + j] != needle[j]) {
+        matched = false;
+        break;
+      }
+      j = j + 1;
+    }
+    if (matched) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+test "backend.ssa_llvm lowers control flow, phis, switches, memory, calls, data objects, and seen probes" {
+  const a := testAlloc();
+  unit := Lowered.make(a);
+
+  // Weak external declaration.
+  _ := expectOk(unit.weakObjects.push(expectOk(ByteBuf.fromStr(a, "weak_hook"))));
+
+  // Static data objects: zeroed BSS, readonly byte string + symbol-plus-addend relocation, and TLS.
+  bssImg := ByteBuf.new(a);
+  bi: usize = 0;
+  while (bi < 16) {
+    _ := expectOk(bssImg.push(0));
+    bi = bi + 1;
+  }
+  bssObj: DataObject = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "bss_buf")),
+    .alignment = 8,
+    .image = bssImg,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = false,
+    .exported = false,
+  };
+  _ := expectOk(unit.objects.push(bssObj));
+
+  relocImg := ByteBuf.new(a);
+  _ := expectOk(relocImg.pushStr("HEAD"));
+  pi: usize = 0;
+  while (pi < 8) {
+    _ := expectOk(relocImg.push(0));
+    pi = pi + 1;
+  }
+  _ := expectOk(relocImg.pushStr("TAIL"));
+  relocPtrs := Vec<DataPointer>.new(a);
+  _ := expectOk(relocPtrs.push(expectOk(DataPointer.make(a, 4, "bss_buf", 8, 8, 0))));
+  relocObj: DataObject = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "ro_table")),
+    .alignment = 8,
+    .image = relocImg,
+    .pointers = relocPtrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = true,
+  };
+  _ := expectOk(unit.objects.push(relocObj));
+
+  tlsImg := expectOk(ByteBuf.fromStr(a, "\x01\x02\x03\x04"));
+  tlsObj: DataObject = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "tls_word")),
+    .alignment = 4,
+    .image = tlsImg,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = true,
+    .readonly = false,
+    .exported = false,
+  };
+  _ := expectOk(unit.objects.push(tlsObj));
+
+  // Internal helper `helper(i64, i64) -> { i64, i64 }` exercising arithmetic, intrinsics, stack
+  // slots, volatile ops, dynamic stack save/restore, and multi-value return.
+  helper := expectOk(SsaFunction.new(a, "helper", 64));
+  helper.cAttributes = attributeNoUnwind | attributeInlineHint;
+  helper.inboundsIndex = true;
+  const i64K := Kind.integer(64);
+  const f64K := Kind.floating(64);
+  const hA := expectOk(helper.argument(i64K));
+  const hB := expectOk(helper.argument(i64K));
+  helper.setResults(i64K, i64K);
+
+  const hEntry := expectOk(helper.newBlock());
+  helper.startBlock(hEntry);
+  helper.locate((1ULL << 48) | (10ULL << 24) | 2ULL);
+
+  const slot := expectOk(helper.declareSlot(16, 8));
+  const slotPtr := expectOk(helper.slotAddress(slot));
+  _ := expectOk(helper.storeVolatile(hA, slotPtr, 0, 8));
+  const loaded := expectOk(helper.loadVolatile(i64K, slotPtr, 0, 8));
+  const dstPtr := expectOk(helper.offset(slotPtr, 8));
+  _ := expectOk(helper.copyBytesVolatile(dstPtr, slotPtr, 8));
+  _ := expectOk(helper.fillVolatile(dstPtr, 0x5A, 4));
+  const indexedPtr := expectOk(helper.indexed(slotPtr, hB));
+  _ := expectOk(helper.store(hB, indexedPtr, 0, 1));
+
+  // Dynamic stack slot + stacksave/stackrestore.
+  const sp := expectOk(helper.stackSave());
+  dynArgs: [1]u64 = { hB };
+  const dynPtr := expectOk(helper.addInstruction(
+    Operation.DynamicSlot { .alignment = 8 },
+    Kind.address(64),
+    dynArgs[0..1]
+    ));
+  _ := expectOk(helper.store(hA, dynPtr, 0, 8));
+  _ := expectOk(helper.stackRestore(sp));
+
+  // Integer intrinsics: shift masking, SMulHi, overflow, saturate, rotate, bit count, extreme.
+  const shlVal := expectOk(helper.binary(Binary.Shl, loaded, hB));
+  const hiMul := expectOk(helper.binary(Binary.SMulHi, shlVal, hB));
+  const ovf := expectOk(helper.overflowing(Binary.Add, true, hiMul, hA));
+  const sat := expectOk(helper.saturating(Binary.Sub, false, ovf.value, hB));
+  const rot := expectOk(helper.rotate(true, sat, hB));
+  const pop := expectOk(helper.countBits(Count.Ones, rot));
+  const lzc := expectOk(helper.countBits(Count.LeadingZeros, pop));
+  const mx := expectOk(helper.extreme(Extreme.SignedMaximum, lzc, hA));
+
+  // Plain FP FMA + sqrt + fneg.
+  const fa := expectOk(helper.cast(Cast.SIToFP, mx, f64K));
+  const fb := expectOk(helper.cast(Cast.SIToFP, hB, f64K));
+  const negFa := expectOk(helper.negate(fa));
+  const fmaVal := expectOk(helper.fusedMultiplyAdd(negFa, fb, fa));
+  const sqVal := expectOk(helper.squareRoot(fmaVal));
+  const backI := expectOk(helper.cast(Cast.FPToSI, sqVal, i64K));
+  _ := expectOk(helper.retPair(mx, backI));
+  _ := expectOk(helper.finish());
+
+  lfHelper: LoweredFunction = {
+    .function = helper,
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(unit.functions.push(lfHelper));
+
+  // Exported driver `driver(i64) -> i64` exercising loop phi (with forward-ref backedge),
+  // expected branch (`llvm.expect.i1`), switch, call to internal `helper`, and `returns_twice`.
+  driver := expectOk(SsaFunction.new(a, "driver_internal", 64));
+  const dN := expectOk(driver.argument(i64K));
+  driver.setResult(i64K);
+
+  const bEntry := expectOk(driver.newBlock());
+  const bLoop := expectOk(driver.newBlock());
+  const bBody := expectOk(driver.newBlock());
+  const bSwitch := expectOk(driver.newBlock());
+  const bCase1 := expectOk(driver.newBlock());
+  const bDefault := expectOk(driver.newBlock());
+
+  const pIdx := expectOk(driver.addParameter(bLoop, i64K));
+  const pAcc := expectOk(driver.addParameter(bLoop, i64K));
+
+  driver.startBlock(bEntry);
+  const c0 := expectOk(driver.integer(64, 0));
+  const c1 := expectOk(driver.integer(64, 1));
+  entryJumpArgs: [2]u64 = { c0, c0 };
+  _ := expectOk(driver.jumpWith(bLoop, entryJumpArgs[0..2]));
+
+  driver.startBlock(bLoop);
+  const cond := expectOk(driver.compare(Predicate.Slt, pIdx, dN));
+  _ := expectOk(driver.branchExpecting(cond, bBody, bSwitch, ssaExpectTrue));
+
+  driver.startBlock(bBody);
+  helperArgs: [2]u64 = { pAcc, pIdx };
+  const callRes := expectOk(driver.callWithAbi(
+    "helper",
+    helperArgs[0..2],
+    i64K,
+    i64K,
+    USIZE_MAX
+    ));
+  const nextIdx := expectOk(driver.binary(Binary.Add, pIdx, c1));
+  const nextAcc := expectOk(driver.binary(Binary.Add, callRes, pAcc));
+  backJumpArgs: [2]u64 = { nextIdx, nextAcc };
+  _ := expectOk(driver.jumpWith(bLoop, backJumpArgs[0..2]));
+
+  driver.startBlock(bSwitch);
+  const sj := expectOk(driver.callReturnsTwice("my_setjmp", emptyU64(), Kind.integer(32)));
+  const sj64 := expectOk(driver.cast(Cast.SExt, sj, i64K));
+  swCases: [2]u64 = { 1, (u64)bCase1 };
+  _ := expectOk(driver.switchOn(sj64, swCases[0..2], bDefault));
+
+  driver.startBlock(bCase1);
+  const sum1 := expectOk(driver.binary(Binary.Add, pAcc, c1));
+  _ := expectOk(driver.ret(sum1));
+
+  driver.startBlock(bDefault);
+  const tlsPtr := expectOk(driver.symbolAddress("tls_word", 0, true));
+  const tlsVal := expectOk(driver.load(Kind.integer(32), tlsPtr, 0, 4));
+  const tls64 := expectOk(driver.cast(Cast.ZExt, tlsVal, i64K));
+  const finalVal := expectOk(driver.binary(Binary.Xor, pAcc, tls64));
+  _ := expectOk(driver.ret(finalVal));
+  _ := expectOk(driver.finish());
+
+  lfDriver: LoweredFunction = {
+    .function = driver,
+    .exported = expectOk(ByteBuf.fromStr(a, "driver")),
+  };
+  _ := expectOk(unit.functions.push(lfDriver));
+
+  opts := EmitOptions.plain(a);
+  _ := expectOk(opts.unitPrefix.pushStr("u0_"));
+  _ := expectOk(opts.sourceFilename.pushStr("demo.vel"));
+  opts.lines = true;
+  opts.fileBase = 10;
+  opts.noStringBuiltins = true;
+
+  digest: [16]u8 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+  seenRecs := Vec<SeenRecord>.new(a);
+  _ := expectOk(seenRecs.push(expectOk(SeenRecord.make(a, "driver", "__seen_driver", digest[0..16]))));
+
+  mod := Module.make(a);
+  _ := expectOk(emitUnitWithSeen(&mut mod, &unit, seenRecs.asSlice(), 64, &opts, ".silk_seen"));
+
+  ir := expectOk(BitcodeText.print(&mod));
+  const irBytes := ir.asBytes();
+
+  // Verify global objects, internal prefixing, export rename, weak decl, TLS, and seen global.
+  expectTrue(containsBytes(irBytes, "@weak_hook = extern_weak global i8"));
+  expectTrue(containsBytes(irBytes, "@u0_bss_buf = internal dso_local global [16 x i8] zeroinitializer, align 8"));
+  expectTrue(containsBytes(irBytes, "@ro_table = constant <{ [4 x i8], ptr, [4 x i8] }>"));
+  expectTrue(containsBytes(irBytes, "getelementptr (i8, ptr @u0_bss_buf, i64 8)"));
+  expectTrue(containsBytes(irBytes, "@u0_tls_word = internal dso_local thread_local global [4 x i8]"));
+  expectTrue(containsBytes(irBytes, "@u0___seen_driver = internal dso_local global [17 x i8]"));
+  expectTrue(containsBytes(irBytes, "section \".silk_seen\""));
+
+  // Verify helper lowering: attributes, volatile ops, intrinsics, multi-value return, shift mask.
+  expectTrue(containsBytes(irBytes, "define internal dso_local { i64, i64 } @u0_helper(i64 %p0, i64 %p1)"));
+  expectTrue(containsBytes(irBytes, "nounwind"));
+  expectTrue(containsBytes(irBytes, "inlinehint"));
+  expectTrue(containsBytes(irBytes, "\"no-builtin-strlen\"=\"\""));
+  expectTrue(containsBytes(irBytes, "store volatile i64"));
+  expectTrue(containsBytes(irBytes, "load volatile i64"));
+  expectTrue(containsBytes(irBytes, "getelementptr inbounds i8"));
+  expectTrue(containsBytes(irBytes, "@llvm.memmove.p0.p0.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.memset.p0.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.stacksave.p0"));
+  expectTrue(containsBytes(irBytes, "@llvm.stackrestore.p0"));
+  expectTrue(containsBytes(irBytes, "@llvm.sadd.with.overflow.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.usub.sat.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.fshl.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.ctpop.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.ctlz.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.smax.i64"));
+  expectTrue(containsBytes(irBytes, "@llvm.fma.f64"));
+  expectTrue(containsBytes(irBytes, "@llvm.sqrt.f64"));
+  expectTrue(containsBytes(irBytes, "fneg double"));
+
+  // Verify driver lowering: seen store, phi, expect, switch, returns_twice, internal call rewrite.
+  expectTrue(containsBytes(irBytes, "define i64 @driver(i64 %p0)"));
+  expectTrue(containsBytes(irBytes, "store volatile i8 1, ptr @u0___seen_driver, align 1"));
+  expectTrue(containsBytes(irBytes, "phi i64 ["));
+  expectTrue(containsBytes(irBytes, "@llvm.expect.i1"));
+  expectTrue(containsBytes(irBytes, "call { i64, i64 } @u0_helper("));
+  expectTrue(containsBytes(irBytes, "returns_twice"));
+  expectTrue(containsBytes(irBytes, "switch i64 "));
+
+  // Verify SLKF fragment round-trip preserves identical IR.
+  frag := expectOk(emitUnitFragmentWithSeen(a, &unit, seenRecs.asSlice(), 64, &opts, ".silk_seen"));
+  irFromFrag := expectOk(BitcodeText.printFragments(a, frag.asBytes()));
+  expectEqual(irFromFrag.len(), ir.len());
+}
+
+test "backend.ssa_llvm lowers vectors, atomics, strictFloat, ABI coercions, indirectbr, inlineAsm, and refusals" {
+  const a := testAlloc();
+  unit := Lowered.make(a);
+
+  // 1. Vectors + atomics + inline asm function.
+  vecFn := expectOk(SsaFunction.new(a, "vec_atomic_asm", 64));
+  const ptrK := Kind.address(64);
+  const i32K := Kind.integer(32);
+  const f32K := Kind.floating(32);
+  const vPtr := expectOk(vecFn.argument(ptrK));
+  const vScalar := expectOk(vecFn.argument(i32K));
+  const vF := expectOk(vecFn.argument(f32K));
+  vecFn.setResult(i32K);
+
+  const vb0 := expectOk(vecFn.newBlock());
+  vecFn.startBlock(vb0);
+  const splatted := expectOk(vecFn.splat(vScalar, 4));
+  const c1 := expectOk(vecFn.integer(32, 1));
+  const ins := expectOk(vecFn.insertElement(splatted, vScalar, c1));
+  shufMask: [4]u64 = { 0, U64_MAX, 2, 5 };
+  const shuf := expectOk(vecFn.shuffle(ins, splatted, shufMask[0..4]));
+  const ext := expectOk(vecFn.extractElement(shuf, c1));
+  const redSum := expectOk(vecFn.reduce(Reduction.Add, shuf, none()));
+  const fSplat := expectOk(vecFn.splat(vF, 4));
+  const redFmul := expectOk(vecFn.reduce(Reduction.FloatMul, fSplat, none()));
+  const fAsI := expectOk(vecFn.cast(Cast.FPToSI, redFmul, i32K));
+
+  // Atomics: load, store, RMW, cmpxchg, fence.
+  const aOld := expectOk(vecFn.atomicLoadOrdered(i32K, vPtr, AtomicOrdering.Acquire));
+  _ := expectOk(vecFn.atomicStoreOrdered(redSum, vPtr, AtomicOrdering.Release));
+  const rmw := expectOk(vecFn.atomicModifyOrdered(Modify.Add, vPtr, ext, AtomicOrdering.AcqRel));
+  const cas := expectOk(vecFn.compareExchangeOrdered(vPtr, aOld, rmw, AtomicOrdering.SeqCst, AtomicOrdering.Acquire));
+  _ := expectOk(vecFn.fenceOrdered(AtomicOrdering.SeqCst));
+
+  // Inline asm with clobber + memory clobber.
+  asmOps: [1]u64 = { cas.value };
+  const asmOut := expectOk(vecFn.inlineAsm(
+    "nop",
+    "=r,r",
+    "cc",
+    MemoryEffect.ReadWrite,
+    true,
+    false,
+    asmOps[0..1],
+    i32K
+    ));
+  const total := expectOk(vecFn.binary(Binary.Add, asmOut, fAsI));
+  _ := expectOk(vecFn.ret(total));
+  _ := expectOk(vecFn.finish());
+
+  lfVec: LoweredFunction = {
+    .function = vecFn,
+    .exported = expectOk(ByteBuf.fromStr(a, "vec_atomic_asm")),
+  };
+  _ := expectOk(unit.functions.push(lfVec));
+
+  // 2. strictFloat function exercising constrained FP binary, compare, cast, FMA, and sqrt.
+  strictFn := expectOk(SsaFunction.new(a, "strict_fp_fn", 64));
+  strictFn.setStrictFloat(true);
+  const f64K := Kind.floating(64);
+  const sfA := expectOk(strictFn.argument(f64K));
+  const sfB := expectOk(strictFn.argument(f64K));
+  strictFn.setResult(Kind.integer(64));
+
+  const sb0 := expectOk(strictFn.newBlock());
+  strictFn.startBlock(sb0);
+  const sfAdd := expectOk(strictFn.binary(Binary.Add, sfA, sfB));
+  const sfCmp := expectOk(strictFn.compare(Predicate.Olt, sfAdd, sfB));
+  const sfFma := expectOk(strictFn.fusedMultiplyAdd(sfA, sfB, sfAdd));
+  const sfSqrt := expectOk(strictFn.squareRoot(sfFma));
+  const sfInt := expectOk(strictFn.cast(Cast.FPToSI, sfSqrt, Kind.integer(64)));
+  const sfZext := expectOk(strictFn.cast(Cast.ZExt, sfCmp, Kind.integer(64)));
+  const sfRes := expectOk(strictFn.binary(Binary.Add, sfInt, sfZext));
+  _ := expectOk(strictFn.ret(sfRes));
+  _ := expectOk(strictFn.finish());
+
+  lfStrict: LoweredFunction = {
+    .function = strictFn,
+    .exported = expectOk(ByteBuf.fromStr(a, "strict_fp_fn")),
+  };
+  _ := expectOk(unit.functions.push(lfStrict));
+
+  // 3. Wide i128 ABI coercion (VectorRegister -> fp128) + grouped [2 x f64] HFA parameter.
+  abiFn := expectOk(SsaFunction.new(a, "abi_coerced", 64));
+  const i128K := Kind.integer(128);
+  const a128 := expectOk(abiFn.argument(i128K));
+  abiFn.setArgumentValueClass(a128, AbiValueClass.VectorRegister);
+  const hfa0 := expectOk(abiFn.argument(f64K));
+  const hfa1 := expectOk(abiFn.argument(f64K));
+  g0 := ParameterAbi.plain();
+  g0.groupRemaining = 2;
+  g1 := ParameterAbi.plain();
+  g1.groupRemaining = 1;
+  abiFn.setArgumentAbi(hfa0, g0);
+  abiFn.setArgumentAbi(hfa1, g1);
+  abiFn.setResult(i128K);
+  abiFn.setResultClass(AbiValueClass.VectorRegister);
+
+  const ab0 := expectOk(abiFn.newBlock());
+  abiFn.startBlock(ab0);
+  const wideOne := expectOk(abiFn.wideConstant(1, 2));
+  const hfaSum := expectOk(abiFn.binary(Binary.Add, hfa0, hfa1));
+  const hfaBits := expectOk(abiFn.cast(Cast.Bitcast, hfaSum, Kind.integer(64)));
+  const hfa128 := expectOk(abiFn.cast(Cast.ZExt, hfaBits, i128K));
+  const abiOut := expectOk(abiFn.binary(Binary.Xor, a128, wideOne));
+  const abiFinal := expectOk(abiFn.binary(Binary.Add, abiOut, hfa128));
+  _ := expectOk(abiFn.ret(abiFinal));
+  _ := expectOk(abiFn.finish());
+
+  lfAbi: LoweredFunction = {
+    .function = abiFn,
+    .exported = expectOk(ByteBuf.fromStr(a, "abi_coerced")),
+  };
+  _ := expectOk(unit.functions.push(lfAbi));
+
+  // 4. Indirect branch + static blockaddress table.
+  ibrFn := expectOk(SsaFunction.new(a, "computed_goto", 64));
+  const iIdx := expectOk(ibrFn.argument(Kind.integer(64)));
+  ibrFn.setResult(Kind.integer(64));
+  const ibEntry := expectOk(ibrFn.newBlock());
+  const ibT0 := expectOk(ibrFn.newBlock());
+  const ibT1 := expectOk(ibrFn.newBlock());
+  ibrFn.setBlockAddressTag(ibT0, 11);
+  ibrFn.setBlockAddressTag(ibT1, 22);
+
+  ibrFn.startBlock(ibEntry);
+  const ba0 := expectOk(ibrFn.blockAddress(ibT0));
+  const ba1 := expectOk(ibrFn.blockAddress(ibT1));
+  const z0 := expectOk(ibrFn.integer(64, 0));
+  const isZero := expectOk(ibrFn.compare(Predicate.Eq, iIdx, z0));
+  const target := expectOk(ibrFn.select(isZero, ba0, ba1));
+  ibTargets: [2]usize = { ibT0, ibT1 };
+  _ := expectOk(ibrFn.indirectBranch(target, ibTargets[0..2]));
+
+  ibrFn.startBlock(ibT0);
+  const r10 := expectOk(ibrFn.integer(64, 10));
+  _ := expectOk(ibrFn.ret(r10));
+
+  ibrFn.startBlock(ibT1);
+  const r20 := expectOk(ibrFn.integer(64, 20));
+  _ := expectOk(ibrFn.ret(r20));
+  _ := expectOk(ibrFn.finish());
+
+  lfIbr: LoweredFunction = {
+    .function = ibrFn,
+    .exported = expectOk(ByteBuf.fromStr(a, "computed_goto")),
+  };
+  _ := expectOk(unit.functions.push(lfIbr));
+
+  // Static dispatch table referencing `computed_goto`'s tagged blocks via `blockTag != 0`.
+  jtImg := ByteBuf.new(a);
+  ji: usize = 0;
+  while (ji < 16) {
+    _ := expectOk(jtImg.push(0));
+    ji = ji + 1;
+  }
+  jtPtrs := Vec<DataPointer>.new(a);
+  _ := expectOk(jtPtrs.push(expectOk(DataPointer.make(a, 0, "computed_goto", 0, 8, 11))));
+  _ := expectOk(jtPtrs.push(expectOk(DataPointer.make(a, 8, "computed_goto", 0, 8, 22))));
+  jtObj: DataObject = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "jt_computed")),
+    .alignment = 8,
+    .image = jtImg,
+    .pointers = jtPtrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = true,
+  };
+  _ := expectOk(unit.objects.push(jtObj));
+
+  opts := EmitOptions.plain(a);
+  mod := Module.make(a);
+  _ := expectOk(emitUnit(&mut mod, &unit, 64, &opts));
+  ir := expectOk(BitcodeText.print(&mod));
+  const irBytes := ir.asBytes();
+
+  // Vectors & atomics & inline asm checks.
+  expectTrue(containsBytes(irBytes, "shufflevector <4 x i32>"));
+  expectTrue(containsBytes(irBytes, "select <4 x i1>"));
+  expectTrue(containsBytes(irBytes, "extractelement <4 x i32>"));
+  expectTrue(containsBytes(irBytes, "@llvm.vector.reduce.add.v4i32"));
+  expectTrue(containsBytes(irBytes, "@llvm.vector.reduce.fmul.v4f32"));
+  expectTrue(containsBytes(irBytes, "load atomic i32, ptr %p0 acquire, align 4"));
+  expectTrue(containsBytes(irBytes, "store atomic i32"));
+  expectTrue(containsBytes(irBytes, "atomicrmw add ptr %p0"));
+  expectTrue(containsBytes(irBytes, "cmpxchg ptr %p0"));
+  expectTrue(containsBytes(irBytes, "fence seq_cst"));
+  expectTrue(containsBytes(irBytes, "asm sideeffect \"nop\", \"=r,r,~{cc},~{memory}\""));
+
+  // strictFloat checks.
+  expectTrue(containsBytes(irBytes, "@llvm.experimental.constrained.fadd.f64"));
+  expectTrue(containsBytes(irBytes, "@llvm.experimental.constrained.fcmps.f64"));
+  expectTrue(containsBytes(irBytes, "@llvm.experimental.constrained.fma.f64"));
+  expectTrue(containsBytes(irBytes, "@llvm.experimental.constrained.sqrt.f64"));
+  expectTrue(containsBytes(irBytes, "@llvm.experimental.constrained.fptosi.i64.f64"));
+  expectTrue(containsBytes(irBytes, "strictfp"));
+
+  // ABI coercion checks: fp128 + [2 x double].
+  expectTrue(containsBytes(irBytes, "define fp128 @abi_coerced(fp128 %p0, [2 x double] %p1)"));
+  expectTrue(containsBytes(irBytes, "bitcast fp128 %p0 to i128"));
+  expectTrue(containsBytes(irBytes, "extractvalue [2 x double] %p1, 0"));
+
+  // Indirect branch + blockaddress checks.
+  expectTrue(containsBytes(irBytes, "indirectbr ptr"));
+  expectTrue(containsBytes(irBytes, "blockaddress(@computed_goto,"));
+
+  // Direct single-item entrypoints (`emitInto`, `emitFunction` with `allowStrictFloat = false`,
+  // and `emitDataObject`).
+  singleMod := Module.make(a);
+  _ := expectOk(emitDataObject(&mut singleMod, &unit.objects.asSlice()[0], Bitcode.linkInternal(), 64));
+  _ := expectOk(emitInto(&mut singleMod, &unit.functions.asSlice()[2].function, Bitcode.linkExternal()));
+  noStrictOpts := EmitOptions.plain(a);
+  noStrictOpts.allowStrictFloat = false;
+  _ := expectOk(emitFunction(
+    &mut singleMod,
+    &unit.functions.asSlice()[1].function,
+    Bitcode.linkExternal(),
+    &noStrictOpts
+    ));
+  singleIr := expectOk(BitcodeText.print(&singleMod));
+  const singleBytes := singleIr.asBytes();
+  expectTrue(containsBytes(singleBytes, "@jt_computed = internal constant"));
+  expectTrue(containsBytes(singleBytes, "define fp128 @abi_coerced("));
+  expectTrue(containsBytes(singleBytes, "fadd double %p0, %p1"));
+  expectTrue(!containsBytes(singleBytes, "experimental.constrained.fadd"));
+
+  // Refusal checks: ArchIntrinsic, WasmGlobalGet, and Open block must return Unsupported with 0 leaks.
+  badArch := expectOk(SsaFunction.new(a, "bad_arch", 64));
+  const badArg := expectOk(badArch.argument(Kind.vector(Kind.integer(8), 16)));
+  badArch.setResult(Kind.vector(Kind.integer(8), 16));
+  const badB0 := expectOk(badArch.newBlock());
+  badArch.startBlock(badB0);
+  badArchArgs: [2]u64 = { badArg, badArg };
+  const badRes := expectOk(badArch.archIntrinsic(
+    ArchOperation.X86ShuffleBytes,
+    0,
+    badArchArgs[0..2],
+    Kind.vector(Kind.integer(8), 16)
+    ));
+  _ := expectOk(badArch.ret(badRes));
+  _ := expectOk(badArch.finish());
+
+  match emitFragment(a, &badArch, Bitcode.linkExternal()) {
+    .Ok(_) => { expectTrue(false); },
+    .Err(err) => {
+      match err {
+        EmitError.Unsupported(u) => {
+          expectEqual(u.kind, UnsupportedKind.ArchIntrinsic);
+          expectTrue(equalBytes(u.reason(), "direct-backend ArchIntrinsic is not lowered by SsaLlvm"));
+        },
+        EmitError.Alloc(_) => { expectTrue(false); },
+      };
+    },
+  };
+
+  badWasm := expectOk(SsaFunction.new(a, "bad_wasm", 32));
+  badWasm.setResult(Kind.integer(32));
+  const wb0 := expectOk(badWasm.newBlock());
+  badWasm.startBlock(wb0);
+  const wg := expectOk(badWasm.globalGet(0, Kind.integer(32)));
+  _ := expectOk(badWasm.ret(wg));
+  _ := expectOk(badWasm.finish());
+
+  match emitFragment(a, &badWasm, Bitcode.linkExternal()) {
+    .Ok(_) => { expectTrue(false); },
+    .Err(err) => {
+      match err {
+        EmitError.Unsupported(u) => {
+          expectEqual(u.kind, UnsupportedKind.WasmGlobalGet);
+          expectTrue(equalBytes(u.reason(), "WasmGlobalGet is only supported by the direct Wasm backend"));
+        },
+        EmitError.Alloc(_) => { expectTrue(false); },
+      };
+    },
+  };
+
+  badOpen := expectOk(SsaFunction.new(a, "bad_open", 64));
+  const ob0 := expectOk(badOpen.newBlock());
+  badOpen.startBlock(ob0);
+  match emitFragment(a, &badOpen, Bitcode.linkExternal()) {
+    .Ok(_) => { expectTrue(false); },
+    .Err(err) => {
+      match err {
+        EmitError.Unsupported(u) => {
+          expectEqual(u.kind, UnsupportedKind.OpenBlock);
+          expectTrue(equalBytes(u.reason(), "open block in unfinished SsaFunction"));
+        },
+        EmitError.Alloc(_) => { expectTrue(false); },
+      };
+    },
+  };
+}
+
+test "backend.ssa_llvm end-to-end bitcode compiles via llvm_native to x86_64 and AArch64 ELF objects" {
+  const a := testAlloc();
+  unit := Lowered.make(a);
+
+  // Readonly global seed table.
+  seedImg := ByteBuf.new(a);
+  _ := expectOk(seedImg.push(42));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  _ := expectOk(seedImg.push(0));
+  seedObj: DataObject = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "seed_val")),
+    .alignment = 8,
+    .image = seedImg,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .exported = false,
+  };
+  _ := expectOk(unit.objects.push(seedObj));
+
+  // Function with loop phi, switch, stack slot, atomic load, vector splat+reduce, and global load.
+  f := expectOk(SsaFunction.new(a, "compute_kernel", 64));
+  f.cAttributes = attributeNoUnwind;
+  const i64K := Kind.integer(64);
+  const nArg := expectOk(f.argument(i64K));
+  const ptrArg := expectOk(f.argument(Kind.address(64)));
+  f.setResult(i64K);
+
+  const b0 := expectOk(f.newBlock());
+  const bLoop := expectOk(f.newBlock());
+  const bStep := expectOk(f.newBlock());
+  const bDone := expectOk(f.newBlock());
+  const bC0 := expectOk(f.newBlock());
+  const bC1 := expectOk(f.newBlock());
+
+  const pI := expectOk(f.addParameter(bLoop, i64K));
+  const pSum := expectOk(f.addParameter(bLoop, i64K));
+
+  f.startBlock(b0);
+  const slot := expectOk(f.declareSlot(8, 8));
+  const slotPtr := expectOk(f.slotAddress(slot));
+  const seedPtr := expectOk(f.symbolAddress("seed_val", 0, false));
+  const seed := expectOk(f.load(i64K, seedPtr, 0, 8));
+  _ := expectOk(f.store(seed, slotPtr, 0, 8));
+  const initVal := expectOk(f.load(i64K, slotPtr, 0, 8));
+  const zero := expectOk(f.integer(64, 0));
+  const one := expectOk(f.integer(64, 1));
+  initJump: [2]u64 = { zero, initVal };
+  _ := expectOk(f.jumpWith(bLoop, initJump[0..2]));
+
+  f.startBlock(bLoop);
+  const lt := expectOk(f.compare(Predicate.Slt, pI, nArg));
+  _ := expectOk(f.branchIf(lt, bStep, bDone));
+
+  f.startBlock(bStep);
+  const nextI := expectOk(f.binary(Binary.Add, pI, one));
+  const nextSum := expectOk(f.binary(Binary.Add, pSum, pI));
+  stepJump: [2]u64 = { nextI, nextSum };
+  _ := expectOk(f.jumpWith(bLoop, stepJump[0..2]));
+
+  f.startBlock(bDone);
+  const atomicV := expectOk(f.atomicLoadOrdered(i64K, ptrArg, AtomicOrdering.Acquire));
+  const splatV := expectOk(f.splat(atomicV, 2));
+  const redV := expectOk(f.reduce(Reduction.Add, splatV, none()));
+  const mixed := expectOk(f.binary(Binary.Add, pSum, redV));
+  const mask1 := expectOk(f.binary(Binary.And, nArg, one));
+  swCases: [2]u64 = { 0, (u64)bC0 };
+  _ := expectOk(f.switchOn(mask1, swCases[0..2], bC1));
+
+  f.startBlock(bC0);
+  _ := expectOk(f.ret(mixed));
+
+  f.startBlock(bC1);
+  const bumped := expectOk(f.binary(Binary.Xor, mixed, one));
+  _ := expectOk(f.ret(bumped));
+  _ := expectOk(f.finish());
+
+  lf: LoweredFunction = {
+    .function = f,
+    .exported = expectOk(ByteBuf.fromStr(a, "compute_kernel")),
+  };
+  _ := expectOk(unit.functions.push(lf));
+
+  opts := EmitOptions.plain(a);
+  _ := expectOk(opts.unitPrefix.pushStr("e2e_"));
+  frag := expectOk(emitUnitFragment(a, &unit, 64, &opts));
+  bc := expectOk(Bitcode.compile(a, frag.asBytes()));
+  const bcBytes := bc.asBytes();
+  expectTrue(bcBytes.len >= 4);
+  expectEqual(bcBytes[0], (u8)'B');
+  expectEqual(bcBytes[1], (u8)'C');
+  expectEqual(bcBytes[2], (u8)0xC0);
+  expectEqual(bcBytes[3], (u8)0xDE);
+
+  expectTrue(LlvmNative.ensureLoadedInProcess());
+
+  // Compile lowered LLVM bitcode to x86_64 ELF object (`e_machine == 62`).
+  x86Res := expectOk(LlvmNative.compileBitcode(a, bcBytes, "x86_64-unknown-linux-gnu", "x86-64", 2, 2));
+  match x86Res {
+    .Compiled { object } => {
+      const obj := object.asBytes();
+      expectTrue(obj.len >= 64);
+      expectEqual(obj[0], (u8)0x7F);
+      expectEqual(obj[1], (u8)'E');
+      expectEqual(obj[2], (u8)'L');
+      expectEqual(obj[3], (u8)'F');
+      expectEqual(readU16Le(obj, 18), (u16)62);
+    },
+    .Failed { detail } => {
+      _ := detail;
+      expectTrue(false);
+    },
+    .Unavailable => {
+      expectTrue(false);
+    },
+  };
+
+  // Compile lowered LLVM bitcode to AArch64 ELF object (`e_machine == 183`).
+  a64Res := expectOk(LlvmNative.compileBitcode(a, bcBytes, "aarch64-unknown-linux-gnu", "generic", 2, 2));
+  match a64Res {
+    .Compiled { object } => {
+      const obj := object.asBytes();
+      expectTrue(obj.len >= 64);
+      expectEqual(obj[0], (u8)0x7F);
+      expectEqual(obj[1], (u8)'E');
+      expectEqual(obj[2], (u8)'L');
+      expectEqual(obj[3], (u8)'F');
+      expectEqual(readU16Le(obj, 18), (u16)183);
+    },
+    .Failed { detail } => {
+      _ := detail;
+      expectTrue(false);
+    },
+    .Unavailable => {
+      expectTrue(false);
+    },
+  };
+}

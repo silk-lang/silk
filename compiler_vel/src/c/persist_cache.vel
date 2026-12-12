@@ -1,0 +1,2503 @@
+//! §4.5 Persistent 4-Layer `DiskCache` Bridge & Batch-`stat` No-Op Build Cache (`PersistCache`).
+//!
+//! Wires `c.disk_cache` (immutable segments under `~/.silk/cache/v1/cc` mapped read-only via
+//! `MappedFile`, atomic index publish, bounded `RetentionPolicy`) into all four `vel cc` cache
+//! layers and into per-invocation/project-session no-op validation:
+//! - **Layer 1 (`TokenFile`, §4.1)**: skips C lexing, splice scanning, and conditional-branch
+//!   linking across separate processes, re-interning identifier tokens into the active `IdentTable`.
+//! - **Layer 2 (`IncludeMemo`, §4.2)**: portable spelling-keyed inclusion summaries and read/delta
+//!   digests persisted across invocations.
+//! - **Layer 3 (`DeclCache`, §4.3)**: portable spelling-keyed file-scope declaration chunk summaries
+//!   persisted across invocations.
+//! - **Layer 4 (`BodyCache`, §4.4)**: full compiled `FragmentTemplate` (encoded machine-code
+//!   fragment + local data metadata + reconciliation facts) and `BodyReadSet` (stored by identifier
+//!   spelling, validated against the live `BodyReadEnv` on load), enabling cross-process per-function
+//!   reuse without re-parsing, SSA lowering, or machine-code emission.
+//! - **No-Op Build Cache (`BuildInputs` + `std.fs.statBatch`, §4.5)**: validates every watched
+//!   source/header/embed file, include directory, and output file in a single `statBatch` pass,
+//!   returning immediately (or restoring missing `.o` artifacts from `DiskCache`) when unchanged —
+//!   strictly bypassed whenever `isTimeDependent` (`__DATE__`/`__TIME__`/`__TIMESTAMP__`) is set.
+import c.body_cache {
+  BlockExternFact,
+  BodyCacheKey,
+  BodyCacheStore,
+  BodyCalleeRead,
+  BodyConstInitRead,
+  BodyIdentRead,
+  BodyReadEnv,
+  BodyReadSet,
+  BodyReconcileFacts,
+  BodyTagRead,
+  CalleeSsaBinding,
+  ConstInitBinding,
+  FragmentTemplate,
+  LocalDataKind,
+  LocalDataPointerTemplate,
+  LocalDataTemplate,
+  TemplateDebugRow,
+  TemplateReloc,
+  computeTemplateDigest,
+}
+import c.diag { StoredDiagnostic }
+import c.disk_cache {
+  CacheStats,
+  DiskCache,
+  DiskCacheFailure,
+  Key128,
+  RetentionPolicy,
+  StagedDiskRecords,
+}
+import c.host_env { CcHostInput, HostEnvError }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { Loc as SourceLoc, PpDiag }
+import c.scope { DeclKind, Linkage, ScopeTable, TagKind }
+import c.token as Tok
+import c.token { Token, TokenFile }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.fs { FsError, StatBatchEntry }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const MAGIC_L1: u32 = 0x314C4343; // "CCL1"
+const MAGIC_L2: u32 = 0x324C4343; // "CCL2"
+const MAGIC_L3: u32 = 0x334C4343; // "CCL3"
+const MAGIC_L4: u32 = 0x344C4343; // "CCL4"
+const MAGIC_NOOP: u32 = 0x504F4E43; // "CNOP"
+const MAGIC_FRAG: u32 = 0x33524643; // "CFR3"
+/// Cached per-unit compiled fragment returned by [`PersistCache.tryLoadUnitFragment`] on a
+/// `std.fs.statBatch` hit (§4.5 project session and multi-TU driver fast path).
+pub owned struct CachedUnitFragment {
+  pub encodedA64: ByteBuf,
+  pub encodedX86: ByteBuf,
+  pub encodedDwarf: ByteBuf,
+  pub encodedLlvm: ByteBuf,
+  pub llvmFiles: Vec<ByteBuf>,
+  pub localSymbols: Vec<ByteBuf>,
+  pub stderrBytes: ByteBuf,
+  pub watchedPaths: Vec<ByteBuf>,
+};
+
+/// Portable cross-process Layer 2 (`IncludeMemo`, §4.2) summary stored in `DiskCache`.
+pub owned struct IncludeDiskSummary {
+  pub fileHash: ContentHash,
+  pub modeHash: ContentHash,
+  pub macroReadNames: Vec<ByteBuf>,
+  pub negativeNames: Vec<ByteBuf>,
+  pub includeReadHashes: Vec<ContentHash>,
+  pub producedDigest: ContentHash,
+  pub isTimeDependent: bool,
+};
+
+/// Portable cross-process Layer 3 (`DeclCache`, §4.3) summary stored in `DiskCache`.
+pub owned struct DeclDiskSummary {
+  pub chunkDigest: ContentHash,
+  pub modeHash: ContentHash,
+  pub entryPragmaDigest: ContentHash,
+  pub entryScopeDigest: ContentHash,
+  pub exitPragmaDigest: ContentHash,
+  pub declNames: Vec<ByteBuf>,
+  pub declDigests: Vec<ContentHash>,
+  pub bodyCount: u32,
+};
+
+/// Per-layer persistent disk cache hit counters for telemetry and tests.
+pub struct PersistCounters {
+  pub l1Hits: u64,
+  pub l1Stores: u64,
+  pub l2Hits: u64,
+  pub l2Stores: u64,
+  pub l3Hits: u64,
+  pub l3Stores: u64,
+  pub l4Hits: u64,
+  pub l4Stores: u64,
+  pub noopHits: u64,
+  pub noopStores: u64,
+};
+
+/// Persistent 4-layer + no-op cache backed by `c.disk_cache.DiskCache` (mapped read-only segments).
+pub owned struct PersistCache {
+  _alloc: AllocRef,
+  disk: Option<DiskCache>,
+  pub counters: PersistCounters,
+};
+
+// =================================================================================================
+// Binary Encoding / Decoding Primitives
+// =================================================================================================
+struct Reader {
+  pos: usize,
+  ok: bool,
+};
+
+fn pushU8(out: &mut ByteBuf, v: u8) -> Result<bool, AllocError> {
+  return out.push(v);
+}
+
+fn pushU16(out: &mut ByteBuf, v: u16) -> Result<bool, AllocError> {
+  _ := try out.push((u8)(v & 0xFF));
+  return out.push((u8)((v >> 8)&0xFF));
+}
+
+fn pushU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  _ := try out.push((u8)(v & 0xFF));
+  _ := try out.push((u8)((v >> 8)&0xFF));
+  _ := try out.push((u8)((v >> 16)&0xFF));
+  return out.push((u8)((v >> 24)&0xFF));
+}
+
+fn pushU64(out: &mut ByteBuf, v: u64) -> Result<bool, AllocError> {
+  _ := try pushU32(out, (u32)(v & 0xFFFFFFFFULL));
+  return pushU32(out, (u32)(v >> 32));
+}
+
+fn pushHash(out: &mut ByteBuf, h: ContentHash) -> Result<bool, AllocError> {
+  _ := try pushU64(out, h.high);
+  return pushU64(out, h.low);
+}
+
+fn pushKey128(out: &mut ByteBuf, k: Key128) -> Result<bool, AllocError> {
+  _ := try pushU64(out, k.high);
+  return pushU64(out, k.low);
+}
+
+fn pushBytes(out: &mut ByteBuf, slice: &[u8]) -> Result<bool, AllocError> {
+  _ := try pushU32(out, (u32)slice.len);
+  if (slice.len > 0) {
+    _ := try out.pushBytes(slice);
+  }
+  return .Ok(true);
+}
+
+fn readU8(src: &[u8], r: &mut Reader) -> u8 {
+  if (!r.ok || src.len - r.pos < 1) {
+    r.ok = false;
+    return 0;
+  }
+  const v := src[r.pos];
+  r.pos = r.pos + 1;
+  return v;
+}
+
+fn readU16(src: &[u8], r: &mut Reader) -> u16 {
+  if (!r.ok || src.len - r.pos < 2) {
+    r.ok = false;
+    return 0;
+  }
+  const v := (u16)src[r.pos] | (((u16)src[r.pos + 1]) << 8);
+  r.pos = r.pos + 2;
+  return v;
+}
+
+fn readU32(src: &[u8], r: &mut Reader) -> u32 {
+  if (!r.ok || src.len - r.pos < 4) {
+    r.ok = false;
+    return 0;
+  }
+  const v := (u32)src[r.pos]
+  | (((u32)src[r.pos + 1]) << 8)
+  | (((u32)src[r.pos + 2]) << 16)
+  | (((u32)src[r.pos + 3]) << 24);
+  r.pos = r.pos + 4;
+  return v;
+}
+
+fn readU64(src: &[u8], r: &mut Reader) -> u64 {
+  const lo := (u64)readU32(src, r);
+  const hi := (u64)readU32(src, r);
+  return lo | (hi << 32);
+}
+
+fn readHash(src: &[u8], r: &mut Reader) -> ContentHash {
+  const hi := readU64(src, r);
+  const lo := readU64(src, r);
+  return (ContentHash){ .high = hi, .low = lo };
+}
+
+fn readKey128(src: &[u8], r: &mut Reader) -> Key128 {
+  const hi := readU64(src, r);
+  const lo := readU64(src, r);
+  return (Key128){ .high = hi, .low = lo };
+}
+
+fn readBytesView<'a>(src: &'a [u8], r: &mut Reader) -> &'a [u8] {
+  const len := (usize)readU32(src, r);
+  if (!r.ok || len > src.len - r.pos) {
+    r.ok = false;
+    empty: &'a [u8] = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  const start := r.pos;
+  r.pos = start + len;
+  return src[start..start + len];
+}
+
+fn readBytes(a: AllocRef, src: &[u8], r: &mut Reader) -> Result<ByteBuf, AllocError> {
+  const view := readBytesView(src, r);
+  if (!r.ok || view.len == 0) {
+    return .Ok(ByteBuf.new(a));
+  }
+  return ByteBuf.fromSlice(a, view);
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn tagKindToU8(k: TagKind) -> u8 {
+  return match k {
+    TagKind.Struct => 0,
+    TagKind.Union => 1,
+    TagKind.Enum => 2,
+  };
+}
+
+fn tagKindFromU8(v: u8) -> TagKind {
+  if (v == 1) { return TagKind.Union; }
+  if (v == 2) { return TagKind.Enum; }
+  return TagKind.Struct;
+}
+
+fn localDataKindToU8(k: LocalDataKind) -> u8 {
+  return match k {
+    LocalDataKind.StaticLocal => 0,
+    LocalDataKind.StringLiteral => 1,
+    LocalDataKind.CompoundLiteral => 2,
+    LocalDataKind.FuncName => 3,
+  };
+}
+
+fn localDataKindFromU8(v: u8) -> LocalDataKind {
+  if (v == 1) { return LocalDataKind.StringLiteral; }
+  if (v == 2) { return LocalDataKind.CompoundLiteral; }
+  if (v == 3) { return LocalDataKind.FuncName; }
+  return LocalDataKind.StaticLocal;
+}
+
+// =================================================================================================
+// Key Construction Helpers
+// =================================================================================================
+// Appends `value` as 16 lowercase hex digits.
+fn appendHexWord(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  shift: u32 = 60;
+  while (true) {
+    const nibble := (u8)((value >> shift)&15ULL);
+    const digit: u8 = (nibble < 10) ? (nibble + 48) : (nibble + 87);
+    _ := try out.push(digit);
+    if (shift == 0) {
+      break;
+    }
+    shift = shift - 4;
+  }
+  return .Ok(true);
+}
+
+// The running compiler's identity for the persistent cache: the size, modification and change
+// times of its executable (`exePath`, OS current executable, `/proc/self/exe`), or none when
+// none can be read.
+fn compilerIdentityWithExe(
+  a: AllocRef,
+  host: &mut CcHostInput,
+  exePath: &[u8],
+) -> Result<Option<ByteBuf>, AllocError> {
+  candidates := Vec<ByteBuf>.new(a);
+  if (exePath.len > 0) {
+    _ := try candidates.push(try ByteBuf.fromSlice(a, exePath));
+  }
+  match host.currentExecutable(a) {
+    .Ok(curExe) => {
+      if (curExe.len() > 0) {
+        _ := try candidates.push(curExe);
+      }
+    },
+    .Err(err) => {
+      match err {
+        HostEnvError.Alloc(e) => { return .Err(e); },
+        HostEnvError.Unavailable => {},
+      };
+    },
+  };
+  static if (Target.os == TargetOs.Linux) {
+    _ := try candidates.push(try ByteBuf.fromStr(a, "/proc/self/exe"));
+  }
+  if (candidates.len() == 0) {
+    return .Ok(.None);
+  }
+  candStrs := try Vec<str>.withCapacity(a, candidates.len());
+  {
+    const cSlice := candidates.asSlice();
+    ci: usize = 0;
+    while (ci < cSlice.len) {
+      _ := try candStrs.push(cSlice[ci].asStr());
+      ci = ci + 1;
+    }
+  }
+  stats := match fs.statBatch(a, candStrs.asSlice()) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return .Ok(.None);
+    },
+  };
+  const listed := stats.asSlice();
+  at: usize = 0;
+  while (at < listed.len) {
+    const entry := listed[at];
+    if (entry.exists && !entry.isDir) {
+      identity := try ByteBuf.fromStr(a, "silk-cc-compiler");
+      _ := try identity.push(0);
+      _ := try appendHexWord(&mut identity, entry.size);
+      _ := try appendHexWord(&mut identity, (entry.mtimeSec >= 0) ? (u64)entry.mtimeSec : 0ULL);
+      _ := try appendHexWord(&mut identity, (entry.mtimeNsec >= 0) ? (u64)(u32)entry.mtimeNsec : 0ULL);
+      _ := try appendHexWord(&mut identity, (entry.ctimeSec >= 0) ? (u64)entry.ctimeSec : 0ULL);
+      _ := try appendHexWord(&mut identity, (entry.ctimeNsec >= 0) ? (u64)(u32)entry.ctimeNsec : 0ULL);
+      return .Ok(.Some(identity));
+    }
+    at = at + 1;
+  }
+  return .Ok(.None);
+}
+
+fn writePrefixZ(buf: &mut [u8], prefix: &[u8]) -> usize {
+  i: usize = 0;
+  while (i < prefix.len) {
+    buf[i] = prefix[i];
+    i = i + 1;
+  }
+  buf[i] = 0;
+  return i + 1;
+}
+
+fn writeU32Le(buf: &mut [u8], at: usize, v: u32) -> usize {
+  buf[at] = (u8)(v & 0xFF);
+  buf[at + 1] = (u8)((v >> 8)&0xFF);
+  buf[at + 2] = (u8)((v >> 16)&0xFF);
+  buf[at + 3] = (u8)((v >> 24)&0xFF);
+  return at + 4;
+}
+
+fn writeU64Le(buf: &mut [u8], at: usize, v: u64) -> usize {
+  const next := writeU32Le(buf, at, (u32)(v & 0xFFFFFFFFULL));
+  return writeU32Le(buf, next, (u32)(v >> 32));
+}
+
+fn writeHashLe(buf: &mut [u8], at: usize, h: ContentHash) -> usize {
+  const next := writeU64Le(buf, at, h.high);
+  return writeU64Le(buf, next, h.low);
+}
+
+fn makeL1Key(contentHash: ContentHash, dialect: u32) -> Key128 {
+  buf: [33]u8 = {};
+  sl: &mut [u8] = { .ptr = &mut buf[0], .len = 33 };
+  pos := writePrefixZ(sl, "CC_L1_TOK_V1");
+  pos = writeHashLe(sl, pos, contentHash);
+  _ := writeU32Le(sl, pos, dialect);
+  ro: &[u8] = { .ptr = &buf[0], .len = 33 };
+  return Key128.hash(ro);
+}
+
+fn makeL2Key(fileHash: ContentHash, modeHash: ContentHash) -> Key128 {
+  buf: [45]u8 = {};
+  sl: &mut [u8] = { .ptr = &mut buf[0], .len = 45 };
+  pos := writePrefixZ(sl, "CC_L2_INC_V1");
+  pos = writeHashLe(sl, pos, fileHash);
+  _ := writeHashLe(sl, pos, modeHash);
+  ro: &[u8] = { .ptr = &buf[0], .len = 45 };
+  return Key128.hash(ro);
+}
+
+fn makeL3Key(chunkDigest: ContentHash, modeHash: ContentHash) -> Key128 {
+  buf: [46]u8 = {};
+  sl: &mut [u8] = { .ptr = &mut buf[0], .len = 46 };
+  pos := writePrefixZ(sl, "CC_L3_DECL_V1");
+  pos = writeHashLe(sl, pos, chunkDigest);
+  _ := writeHashLe(sl, pos, modeHash);
+  ro: &[u8] = { .ptr = &buf[0], .len = 46 };
+  return Key128.hash(ro);
+}
+
+fn makeL4Key(key: BodyCacheKey, targetTag: u32, optTag: u32) -> Key128 {
+  buf: [86]u8 = {};
+  sl: &mut [u8] = { .ptr = &mut buf[0], .len = 86 };
+  pos := writePrefixZ(sl, "CC_L4_BODY_V1");
+  pos = writeHashLe(sl, pos, key.declDigest);
+  pos = writeHashLe(sl, pos, key.tokensDigest);
+  pos = writeHashLe(sl, pos, key.modeHash);
+  pos = writeHashLe(sl, pos, key.pragmaDigest);
+  pos = writeU32Le(sl, pos, targetTag);
+  _ := writeU32Le(sl, pos, optTag);
+  ro: &[u8] = { .ptr = &buf[0], .len = 86 };
+  return Key128.hash(ro);
+}
+
+/// Computes the deterministic 128-bit no-op build key for one `vel cc` invocation (§4.5).
+pub fn makeNoOpBuildKey(
+  a: AllocRef,
+  actionTag: u32,
+  targetTriple: &[u8],
+  optTag: u32,
+  backendTag: u32,
+  modeHash: ContentHash,
+  predefsHash: ContentHash,
+  flagsHash: ContentHash,
+  inputPaths: &[ByteBuf],
+  outputPaths: &[ByteBuf],
+) -> Result<Key128, AllocError> {
+  buf := try ByteBuf.fromStr(a, "CC_NOOP_V1");
+  _ := try buf.push(0);
+  _ := try pushU32(&mut buf, actionTag);
+  _ := try pushBytes(&mut buf, targetTriple);
+  _ := try pushU32(&mut buf, optTag);
+  _ := try pushU32(&mut buf, backendTag);
+  _ := try pushHash(&mut buf, modeHash);
+  _ := try pushHash(&mut buf, predefsHash);
+  _ := try pushHash(&mut buf, flagsHash);
+  _ := try pushU32(&mut buf, (u32)inputPaths.len);
+  i: usize = 0;
+  while (i < inputPaths.len) {
+    _ := try pushBytes(&mut buf, inputPaths[i].asBytes());
+    i = i + 1;
+  }
+  _ := try pushU32(&mut buf, (u32)outputPaths.len);
+  i = 0;
+  while (i < outputPaths.len) {
+    _ := try pushBytes(&mut buf, outputPaths[i].asBytes());
+    i = i + 1;
+  }
+  return .Ok(Key128.hash(buf.asBytes()));
+}
+
+// =================================================================================================
+// Layer 1 (`TokenFile`, §4.1) Serialization
+// =================================================================================================
+fn encodeTokenFile(
+  a: AllocRef,
+  tf: &TokenFile,
+  rawBytes: &[u8],
+  idents: &IdentTable,
+) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  _ := try pushU32(&mut out, MAGIC_L1);
+  _ := try pushU32(&mut out, tf.dialect);
+  const tfBytes := tf.bytes.asBytes();
+  const sameRaw := sameBytes(tfBytes, rawBytes);
+  _ := try pushU8(&mut out, sameRaw ? (u8)1 : (u8)0);
+  if (!sameRaw) {
+    _ := try pushBytes(&mut out, tfBytes);
+  }
+  _ := try pushU8(&mut out, tf.hasPragmaOnce ? (u8)1 : (u8)0);
+  if (tf.includeGuard != Ident.NONE) {
+    _ := try pushBytes(&mut out, idents.spelling(tf.includeGuard));
+  } else {
+    empty: &[u8] = { .ptr = nullptr, .len = 0 };
+    _ := try pushBytes(&mut out, empty);
+  }
+
+  const toks := tf.tokens.asSlice();
+  const lines := tf.tokenLines.asSlice();
+  const cols := tf.tokenCols.asSlice();
+  const bNext := tf.branchNext.asSlice();
+  const bEnd := tf.branchEndif.asSlice();
+  _ := try pushU32(&mut out, (u32)toks.len);
+  i: usize = 0;
+  while (i < toks.len) {
+    const t := toks[i];
+    _ := try pushU8(&mut out, t.kind);
+    _ := try pushU8(&mut out, t.flags);
+    _ := try pushU16(&mut out, t.length);
+    _ := try pushU32(&mut out, t.start);
+    _ := try pushU32(&mut out, (i < lines.len) ? lines[i] : 0);
+    _ := try pushU32(&mut out, (i < cols.len) ? cols[i] : 0);
+    _ := try pushU32(&mut out, (i < bNext.len) ? bNext[i] : ~(u32)0);
+    _ := try pushU32(&mut out, (i < bEnd.len) ? bEnd[i] : ~(u32)0);
+    i = i + 1;
+  }
+
+  const longs := tf.longLengths.asSlice();
+  _ := try pushU32(&mut out, (u32)longs.len);
+  i = 0;
+  while (i < longs.len) {
+    _ := try pushU32(&mut out, longs[i]);
+    i = i + 1;
+  }
+
+  const diags := tf.lexDiags.asSlice();
+  _ := try pushU32(&mut out, (u32)diags.len);
+  i = 0;
+  while (i < diags.len) {
+    const d := diags[i];
+    _ := try pushU16(&mut out, d.code);
+    _ := try pushU16(&mut out, d.warningGroup);
+    _ := try pushU8(&mut out, d.defaultSeverity);
+    _ := try pushU8(&mut out, d.localPragmaOverride);
+    _ := try pushU8(&mut out, d.fromSystemHeaderMacro ? (u8)1 : (u8)0);
+    _ := try pushU8(&mut out, d.inSystemHeader ? (u8)1 : (u8)0);
+    _ := try pushU32(&mut out, d.chunkInstance);
+    _ := try pushU32(&mut out, d.tokenIndex);
+    _ := try pushU32(&mut out, d.line);
+    _ := try pushU32(&mut out, d.col);
+    _ := try pushU32(&mut out, d.messageStart);
+    _ := try pushU32(&mut out, d.messageLen);
+    i = i + 1;
+  }
+  _ := try pushBytes(&mut out, tf.diagStrings.asBytes());
+  return .Ok(out);
+}
+
+fn decodeTokenFile(
+  a: AllocRef,
+  data: &[u8],
+  rawBytes: &[u8],
+  contentHash: ContentHash,
+  dialect: u32,
+  idents: &mut IdentTable,
+) -> Result<Option<TokenFile>, AllocError> {
+  r: Reader = { .pos = 0, .ok = true };
+  const magic := readU32(data, &mut r);
+  const storedDialect := readU32(data, &mut r);
+  if (!r.ok || magic != MAGIC_L1 || storedDialect != dialect) {
+    return .Ok(.None);
+  }
+  const sameRaw := readU8(data, &mut r) != 0;
+  bytes := sameRaw ? (try ByteBuf.fromSlice(a, rawBytes)) : (try readBytes(a, data, &mut r));
+  const hasPragmaOnce := readU8(data, &mut r) != 0;
+  const guardView := readBytesView(data, &mut r);
+  if (!r.ok) {
+    return .Ok(.None);
+  }
+  const includeGuard := (guardView.len > 0) ? (try idents.intern(guardView)) : Ident.NONE;
+
+  const tokCount := (usize)readU32(data, &mut r);
+  if (!r.ok || tokCount > (data.len - r.pos) / 24) {
+    return .Ok(.None);
+  }
+  tokens := try Vec<Token>.withCapacity(a, tokCount);
+  tokenIdents := try Vec<u32>.withCapacity(a, tokCount);
+  tokenLines := try Vec<u32>.withCapacity(a, tokCount);
+  tokenCols := try Vec<u32>.withCapacity(a, tokCount);
+  branchNext := try Vec<u32>.withCapacity(a, tokCount);
+  branchEndif := try Vec<u32>.withCapacity(a, tokCount);
+
+  i: usize = 0;
+  while (i < tokCount && r.ok) {
+    const kind := readU8(data, &mut r);
+    const flags := readU8(data, &mut r);
+    const length := readU16(data, &mut r);
+    const start := readU32(data, &mut r);
+    const line := readU32(data, &mut r);
+    const col := readU32(data, &mut r);
+    const bn := readU32(data, &mut r);
+    const be := readU32(data, &mut r);
+    _ := try tokens.push((Token){ .kind = kind, .flags = flags, .length = length, .start = start });
+    _ := try tokenLines.push(line);
+    _ := try tokenCols.push(col);
+    _ := try branchNext.push(bn);
+    _ := try branchEndif.push(be);
+    _ := try tokenIdents.push(Ident.NONE);
+    i = i + 1;
+  }
+
+  const longCount := (usize)readU32(data, &mut r);
+  if (!r.ok || longCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  longLengths := try Vec<u32>.withCapacity(a, longCount);
+  i = 0;
+  while (i < longCount && r.ok) {
+    _ := try longLengths.push(readU32(data, &mut r));
+    i = i + 1;
+  }
+
+  const diagCount := (usize)readU32(data, &mut r);
+  if (!r.ok || diagCount > (data.len - r.pos) / 32) {
+    return .Ok(.None);
+  }
+  lexDiags := try Vec<PpDiag>.withCapacity(a, diagCount);
+  i = 0;
+  while (i < diagCount && r.ok) {
+    const code := readU16(data, &mut r);
+    const wGroup := readU16(data, &mut r);
+    const defSev := readU8(data, &mut r);
+    const locOv := readU8(data, &mut r);
+    const fromSys := readU8(data, &mut r) != 0;
+    const inSys := readU8(data, &mut r) != 0;
+    const cInst := readU32(data, &mut r);
+    const tIdx := readU32(data, &mut r);
+    const dLine := readU32(data, &mut r);
+    const dCol := readU32(data, &mut r);
+    const mStart := readU32(data, &mut r);
+    const mLen := readU32(data, &mut r);
+    _ := try lexDiags.push((PpDiag){
+      .code = code,
+      .warningGroup = wGroup,
+      .defaultSeverity = defSev,
+      .localPragmaOverride = locOv,
+      .fromSystemHeaderMacro = fromSys,
+      .inSystemHeader = inSys,
+      .chunkInstance = cInst,
+      .tokenIndex = tIdx,
+      .line = dLine,
+      .col = dCol,
+      .messageStart = mStart,
+      .messageLen = mLen,
+    });
+    i = i + 1;
+  }
+  diagStrings := try readBytes(a, data, &mut r);
+  if (!r.ok) {
+    return .Ok(.None);
+  }
+
+  // Re-intern every identifier token into this process's `IdentTable` directly from `bytes`.
+  {
+    const srcBytes := bytes.asBytes();
+    const tokSlice := tokens.asSlice();
+    const longSlice := longLengths.asSlice();
+    identMut := tokenIdents.asMutSlice();
+    i = 0;
+    while (i < tokSlice.len) {
+      const t := tokSlice[i];
+      if (t.kind == Tok.TK_IDENT) {
+        const st := (usize)t.start;
+        const len: usize = (t.length == ~(u16)0 && i < longSlice.len)
+        ? (usize)longSlice[i]
+        : (usize)t.length;
+        if (st <= srcBytes.len && len <= srcBytes.len - st) {
+          identMut[i] = try idents.intern(srcBytes[st..st + len]);
+        }
+      }
+      i = i + 1;
+    }
+  }
+
+  return .Ok(.Some((TokenFile){
+    .contentHash = contentHash,
+    .dialect = dialect,
+    .bytes = bytes,
+    .tokens = tokens,
+    .tokenIdents = tokenIdents,
+    .tokenLines = tokenLines,
+    .tokenCols = tokenCols,
+    .longLengths = longLengths,
+    .lexDiags = lexDiags,
+    .diagStrings = diagStrings,
+    .branchNext = branchNext,
+    .branchEndif = branchEndif,
+    .includeGuard = includeGuard,
+    .hasPragmaOnce = hasPragmaOnce,
+  }));
+}
+
+// =================================================================================================
+// Layer 2 & Layer 3 Summary Serialization
+// =================================================================================================
+fn encodeIncludeSummary(a: AllocRef, s: &IncludeDiskSummary) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  _ := try pushU32(&mut out, MAGIC_L2);
+  _ := try pushHash(&mut out, s.fileHash);
+  _ := try pushHash(&mut out, s.modeHash);
+  _ := try pushHash(&mut out, s.producedDigest);
+  _ := try pushU8(&mut out, s.isTimeDependent ? (u8)1 : (u8)0);
+  const mrs := s.macroReadNames.asSlice();
+  _ := try pushU32(&mut out, (u32)mrs.len);
+  i: usize = 0;
+  while (i < mrs.len) {
+    _ := try pushBytes(&mut out, mrs[i].asBytes());
+    i = i + 1;
+  }
+  const negs := s.negativeNames.asSlice();
+  _ := try pushU32(&mut out, (u32)negs.len);
+  i = 0;
+  while (i < negs.len) {
+    _ := try pushBytes(&mut out, negs[i].asBytes());
+    i = i + 1;
+  }
+  const incs := s.includeReadHashes.asSlice();
+  _ := try pushU32(&mut out, (u32)incs.len);
+  i = 0;
+  while (i < incs.len) {
+    _ := try pushHash(&mut out, incs[i]);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn decodeIncludeSummary(a: AllocRef, data: &[u8]) -> Result<Option<IncludeDiskSummary>, AllocError> {
+  r: Reader = { .pos = 0, .ok = true };
+  if (readU32(data, &mut r) != MAGIC_L2 || !r.ok) {
+    return .Ok(.None);
+  }
+  const fileHash := readHash(data, &mut r);
+  const modeHash := readHash(data, &mut r);
+  const producedDigest := readHash(data, &mut r);
+  const isTimeDependent := readU8(data, &mut r) != 0;
+  const mrCount := (usize)readU32(data, &mut r);
+  if (!r.ok || mrCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  macroReadNames := try Vec<ByteBuf>.withCapacity(a, mrCount);
+  i: usize = 0;
+  while (i < mrCount && r.ok) {
+    _ := try macroReadNames.push(try readBytes(a, data, &mut r));
+    i = i + 1;
+  }
+  const negCount := (usize)readU32(data, &mut r);
+  if (!r.ok || negCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  negativeNames := try Vec<ByteBuf>.withCapacity(a, negCount);
+  i = 0;
+  while (i < negCount && r.ok) {
+    _ := try negativeNames.push(try readBytes(a, data, &mut r));
+    i = i + 1;
+  }
+  const incCount := (usize)readU32(data, &mut r);
+  if (!r.ok || incCount > (data.len - r.pos) / 16) {
+    return .Ok(.None);
+  }
+  includeReadHashes := try Vec<ContentHash>.withCapacity(a, incCount);
+  i = 0;
+  while (i < incCount && r.ok) {
+    _ := try includeReadHashes.push(readHash(data, &mut r));
+    i = i + 1;
+  }
+  if (!r.ok) {
+    return .Ok(.None);
+  }
+  return .Ok(.Some((IncludeDiskSummary){
+    .fileHash = fileHash,
+    .modeHash = modeHash,
+    .macroReadNames = macroReadNames,
+    .negativeNames = negativeNames,
+    .includeReadHashes = includeReadHashes,
+    .producedDigest = producedDigest,
+    .isTimeDependent = isTimeDependent,
+  }));
+}
+
+fn encodeDeclSummary(a: AllocRef, s: &DeclDiskSummary) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  _ := try pushU32(&mut out, MAGIC_L3);
+  _ := try pushHash(&mut out, s.chunkDigest);
+  _ := try pushHash(&mut out, s.modeHash);
+  _ := try pushHash(&mut out, s.entryPragmaDigest);
+  _ := try pushHash(&mut out, s.entryScopeDigest);
+  _ := try pushHash(&mut out, s.exitPragmaDigest);
+  _ := try pushU32(&mut out, s.bodyCount);
+  const names := s.declNames.asSlice();
+  const digests := s.declDigests.asSlice();
+  const n := (names.len < digests.len) ? names.len : digests.len;
+  _ := try pushU32(&mut out, (u32)n);
+  i: usize = 0;
+  while (i < n) {
+    _ := try pushBytes(&mut out, names[i].asBytes());
+    _ := try pushHash(&mut out, digests[i]);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn decodeDeclSummary(a: AllocRef, data: &[u8]) -> Result<Option<DeclDiskSummary>, AllocError> {
+  r: Reader = { .pos = 0, .ok = true };
+  if (readU32(data, &mut r) != MAGIC_L3 || !r.ok) {
+    return .Ok(.None);
+  }
+  const chunkDigest := readHash(data, &mut r);
+  const modeHash := readHash(data, &mut r);
+  const entryPragmaDigest := readHash(data, &mut r);
+  const entryScopeDigest := readHash(data, &mut r);
+  const exitPragmaDigest := readHash(data, &mut r);
+  const bodyCount := readU32(data, &mut r);
+  const n := (usize)readU32(data, &mut r);
+  if (!r.ok || n > (data.len - r.pos) / 20) {
+    return .Ok(.None);
+  }
+  declNames := try Vec<ByteBuf>.withCapacity(a, n);
+  declDigests := try Vec<ContentHash>.withCapacity(a, n);
+  i: usize = 0;
+  while (i < n && r.ok) {
+    _ := try declNames.push(try readBytes(a, data, &mut r));
+    _ := try declDigests.push(readHash(data, &mut r));
+    i = i + 1;
+  }
+  if (!r.ok) {
+    return .Ok(.None);
+  }
+  return .Ok(.Some((DeclDiskSummary){
+    .chunkDigest = chunkDigest,
+    .modeHash = modeHash,
+    .entryPragmaDigest = entryPragmaDigest,
+    .entryScopeDigest = entryScopeDigest,
+    .exitPragmaDigest = exitPragmaDigest,
+    .declNames = declNames,
+    .declDigests = declDigests,
+    .bodyCount = bodyCount,
+  }));
+}
+
+// =================================================================================================
+// Layer 4 (`BodyCache`, §4.4) Serialization (Spelling-Keyed ReadSet + Encoded FragmentTemplate)
+// =================================================================================================
+fn encodeBodyRecord(
+  a: AllocRef,
+  reads: &BodyReadSet,
+  tmpl: &FragmentTemplate,
+  idents: &IdentTable,
+) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  _ := try pushU32(&mut out, MAGIC_L4);
+
+  // 1. BodyReadSet (identifier spellings so lookups survive across separate processes).
+  const idReads := reads.identReads.asSlice();
+  _ := try pushU32(&mut out, (u32)idReads.len);
+  i: usize = 0;
+  while (i < idReads.len) {
+    const ir := idReads[i];
+    _ := try pushBytes(&mut out, idents.spelling(ir.name));
+    _ := try pushU8(&mut out, ir.found ? (u8)1 : (u8)0);
+    _ := try pushU8(&mut out, ir.isTypedef ? (u8)1 : (u8)0);
+    _ := try pushHash(&mut out, ir.declDigest);
+    i = i + 1;
+  }
+
+  const tagReads := reads.tagReads.asSlice();
+  _ := try pushU32(&mut out, (u32)tagReads.len);
+  i = 0;
+  while (i < tagReads.len) {
+    const tr := tagReads[i];
+    _ := try pushBytes(&mut out, idents.spelling(tr.name));
+    _ := try pushU8(&mut out, tr.found ? (u8)1 : (u8)0);
+    _ := try pushU8(&mut out, tagKindToU8(tr.kind));
+    _ := try pushU32(&mut out, tr.version);
+    _ := try pushU8(&mut out, tr.isComplete ? (u8)1 : (u8)0);
+    _ := try pushHash(&mut out, tr.contentDigest);
+    i = i + 1;
+  }
+
+  const ciReads := reads.constInitReads.asSlice();
+  _ := try pushU32(&mut out, (u32)ciReads.len);
+  i = 0;
+  while (i < ciReads.len) {
+    const cr := ciReads[i];
+    _ := try pushBytes(&mut out, idents.spelling(cr.name));
+    _ := try pushU8(&mut out, cr.found ? (u8)1 : (u8)0);
+    _ := try pushHash(&mut out, cr.initDigest);
+    i = i + 1;
+  }
+
+  const calReads := reads.calleeReads.asSlice();
+  _ := try pushU32(&mut out, (u32)calReads.len);
+  i = 0;
+  while (i < calReads.len) {
+    const clr := calReads[i];
+    _ := try pushBytes(&mut out, idents.spelling(clr.calleeName));
+    _ := try pushU8(&mut out, clr.hasDefinition ? (u8)1 : (u8)0);
+    _ := try pushHash(&mut out, clr.ssaDigest);
+    i = i + 1;
+  }
+
+  // 2. FragmentTemplate (`codeBytes` holds the encoded AArch64/x86-64 fragment + local objects).
+  _ := try pushBytes(&mut out, tmpl.codeBytes.asBytes());
+  _ := try pushHash(&mut out, tmpl.templateDigest);
+
+  const locs := tmpl.localData.asSlice();
+  _ := try pushU32(&mut out, (u32)locs.len);
+  i = 0;
+  while (i < locs.len) {
+    const ld := &locs[i];
+    _ := try pushU32(&mut out, ld.slotId);
+    _ := try pushU8(&mut out, localDataKindToU8(ld.kind));
+    _ := try pushBytes(&mut out, ld.stem.asBytes());
+    _ := try pushBytes(&mut out, ld.bytes.asBytes());
+    _ := try pushU32(&mut out, ld.align);
+    _ := try pushU8(&mut out, ld.isReadOnly ? (u8)1 : (u8)0);
+    _ := try pushU8(&mut out, ld.isZeroFill ? (u8)1 : (u8)0);
+    _ := try pushU8(&mut out, ld.isThreadLocal ? (u8)1 : (u8)0);
+    i = i + 1;
+  }
+
+  const urefs := tmpl.undefinedRefs.asSlice();
+  _ := try pushU32(&mut out, (u32)urefs.len);
+  i = 0;
+  while (i < urefs.len) {
+    _ := try pushBytes(&mut out, urefs[i].asBytes());
+    i = i + 1;
+  }
+
+  const irefs := tmpl.internalRefs.asSlice();
+  _ := try pushU32(&mut out, (u32)irefs.len);
+  i = 0;
+  while (i < irefs.len) {
+    _ := try pushBytes(&mut out, irefs[i].asBytes());
+    i = i + 1;
+  }
+
+  _ := try pushBytes(&mut out, tmpl.reconcileFacts.funcName.asBytes());
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.isInline ? (u8)1 : (u8)0);
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.hasStaticStorage ? (u8)1 : (u8)0);
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.hasExternDecl ? (u8)1 : (u8)0);
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.addressTaken ? (u8)1 : (u8)0);
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.usesModifiableStaticLocal ? (u8)1 : (u8)0);
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.usesInternalLinkageRef ? (u8)1 : (u8)0);
+
+  const places := tmpl.localPlaces.asSlice();
+  _ := try pushU32(&mut out, (u32)places.len);
+  i = 0;
+  while (i < places.len) {
+    _ := try pushU32(&mut out, (u32)places[i]);
+    i = i + 1;
+  }
+
+  return .Ok(out);
+}
+
+fn decodeBodyRecord(
+  a: AllocRef,
+  data: &[u8],
+  idents: &IdentTable,
+  outReads: &mut BodyReadSet,
+) -> Result<Option<FragmentTemplate>, AllocError> {
+  r: Reader = { .pos = 0, .ok = true };
+  if (readU32(data, &mut r) != MAGIC_L4 || !r.ok) {
+    return .Ok(.None);
+  }
+
+  const idCount := (usize)readU32(data, &mut r);
+  if (!r.ok || idCount > (data.len - r.pos) / 22) {
+    return .Ok(.None);
+  }
+  identReads := try Vec<BodyIdentRead>.withCapacity(a, idCount);
+  i: usize = 0;
+  while (i < idCount && r.ok) {
+    const sp := readBytesView(data, &mut r);
+    const found := readU8(data, &mut r) != 0;
+    const isTypedef := readU8(data, &mut r) != 0;
+    const declDigest := readHash(data, &mut r);
+    if (!r.ok) {
+      return .Ok(.None);
+    }
+    const id := match idents.lookup(sp) {
+      .Some(value) => value,
+      .None => {
+        if (found) {
+          return .Ok(.None);
+        }
+        Ident.NONE
+      },
+    };
+    if (id != Ident.NONE) {
+      _ := try identReads.push((BodyIdentRead){
+        .name = id,
+        .found = found,
+        .isTypedef = isTypedef,
+        .declDigest = declDigest,
+      });
+    }
+    i = i + 1;
+  }
+
+  const tagCount := (usize)readU32(data, &mut r);
+  if (!r.ok || tagCount > (data.len - r.pos) / 27) {
+    return .Ok(.None);
+  }
+  tagReads := try Vec<BodyTagRead>.withCapacity(a, tagCount);
+  i = 0;
+  while (i < tagCount && r.ok) {
+    const sp := readBytesView(data, &mut r);
+    const found := readU8(data, &mut r) != 0;
+    const kind := tagKindFromU8(readU8(data, &mut r));
+    const version := readU32(data, &mut r);
+    const isComplete := readU8(data, &mut r) != 0;
+    const contentDigest := readHash(data, &mut r);
+    if (!r.ok) {
+      return .Ok(.None);
+    }
+    const id := match idents.lookup(sp) {
+      .Some(value) => value,
+      .None => {
+        if (found) {
+          return .Ok(.None);
+        }
+        Ident.NONE
+      },
+    };
+    if (id != Ident.NONE) {
+      _ := try tagReads.push((BodyTagRead){
+        .name = id,
+        .found = found,
+        .kind = kind,
+        .version = version,
+        .isComplete = isComplete,
+        .contentDigest = contentDigest,
+      });
+    }
+    i = i + 1;
+  }
+
+  const ciCount := (usize)readU32(data, &mut r);
+  if (!r.ok || ciCount > (data.len - r.pos) / 21) {
+    return .Ok(.None);
+  }
+  constInitReads := try Vec<BodyConstInitRead>.withCapacity(a, ciCount);
+  i = 0;
+  while (i < ciCount && r.ok) {
+    const sp := readBytesView(data, &mut r);
+    const found := readU8(data, &mut r) != 0;
+    const initDigest := readHash(data, &mut r);
+    if (!r.ok) {
+      return .Ok(.None);
+    }
+    const id := match idents.lookup(sp) {
+      .Some(value) => value,
+      .None => {
+        if (found) {
+          return .Ok(.None);
+        }
+        Ident.NONE
+      },
+    };
+    if (id != Ident.NONE) {
+      _ := try constInitReads.push((BodyConstInitRead){
+        .name = id,
+        .found = found,
+        .initDigest = initDigest,
+      });
+    }
+    i = i + 1;
+  }
+
+  const calCount := (usize)readU32(data, &mut r);
+  if (!r.ok || calCount > (data.len - r.pos) / 21) {
+    return .Ok(.None);
+  }
+  calleeReads := try Vec<BodyCalleeRead>.withCapacity(a, calCount);
+  i = 0;
+  while (i < calCount && r.ok) {
+    const sp := readBytesView(data, &mut r);
+    const hasDef := readU8(data, &mut r) != 0;
+    const ssaDigest := readHash(data, &mut r);
+    if (!r.ok) {
+      return .Ok(.None);
+    }
+    const id := match idents.lookup(sp) {
+      .Some(value) => value,
+      .None => {
+        if (hasDef) {
+          return .Ok(.None);
+        }
+        Ident.NONE
+      },
+    };
+    if (id != Ident.NONE) {
+      _ := try calleeReads.push((BodyCalleeRead){
+        .calleeName = id,
+        .hasDefinition = hasDef,
+        .ssaDigest = ssaDigest,
+      });
+    }
+    i = i + 1;
+  }
+
+  codeBytes := try readBytes(a, data, &mut r);
+  const templateDigest := readHash(data, &mut r);
+
+  const locCount := (usize)readU32(data, &mut r);
+  if (!r.ok || locCount > (data.len - r.pos) / 20) {
+    return .Ok(.None);
+  }
+  localData := try Vec<LocalDataTemplate>.withCapacity(a, locCount);
+  i = 0;
+  while (i < locCount && r.ok) {
+    const slotId := readU32(data, &mut r);
+    const kind := localDataKindFromU8(readU8(data, &mut r));
+    stem := try readBytes(a, data, &mut r);
+    bytes := try readBytes(a, data, &mut r);
+    const align := readU32(data, &mut r);
+    const isReadOnly := readU8(data, &mut r) != 0;
+    const isZeroFill := readU8(data, &mut r) != 0;
+    const isThreadLocal := readU8(data, &mut r) != 0;
+    _ := try localData.push((LocalDataTemplate){
+      .slotId = slotId,
+      .kind = kind,
+      .stem = stem,
+      .bytes = bytes,
+      .align = align,
+      .isReadOnly = isReadOnly,
+      .isZeroFill = isZeroFill,
+      .isThreadLocal = isThreadLocal,
+      .pointers = Vec<LocalDataPointerTemplate>.new(a),
+    });
+    i = i + 1;
+  }
+
+  const urefCount := (usize)readU32(data, &mut r);
+  if (!r.ok || urefCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  undefinedRefs := try Vec<ByteBuf>.withCapacity(a, urefCount);
+  i = 0;
+  while (i < urefCount && r.ok) {
+    _ := try undefinedRefs.push(try readBytes(a, data, &mut r));
+    i = i + 1;
+  }
+
+  const irefCount := (usize)readU32(data, &mut r);
+  if (!r.ok || irefCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  internalRefs := try Vec<ByteBuf>.withCapacity(a, irefCount);
+  i = 0;
+  while (i < irefCount && r.ok) {
+    _ := try internalRefs.push(try readBytes(a, data, &mut r));
+    i = i + 1;
+  }
+
+  funcName := try readBytes(a, data, &mut r);
+  const isInline := readU8(data, &mut r) != 0;
+  const hasStaticStorage := readU8(data, &mut r) != 0;
+  const hasExternDecl := readU8(data, &mut r) != 0;
+  const addressTaken := readU8(data, &mut r) != 0;
+  const usesModStatic := readU8(data, &mut r) != 0;
+  const usesInternalRef := readU8(data, &mut r) != 0;
+  // A record written before local places existed ends here and is not reused.
+  const placeCount := (usize)readU32(data, &mut r);
+  if (!r.ok || placeCount > (data.len - r.pos) / 4) {
+    return .Ok(.None);
+  }
+  localPlaces := try Vec<i32>.withCapacity(a, placeCount);
+  i = 0;
+  while (i < placeCount && r.ok) {
+    _ := try localPlaces.push((i32)readU32(data, &mut r));
+    i = i + 1;
+  }
+  if (!r.ok) {
+    return .Ok(.None);
+  }
+
+  const decodedReads: BodyReadSet = {
+    .identReads = identReads,
+    .tagReads = tagReads,
+    .constInitReads = constInitReads,
+    .calleeReads = calleeReads,
+  };
+  oldReads := replace<BodyReadSet>(outReads, decodedReads);
+  _ := &oldReads;
+
+  return .Ok(.Some((FragmentTemplate){
+    .codeBytes = codeBytes,
+    .relocs = Vec<TemplateReloc>.new(a),
+    .localData = localData,
+    .undefinedRefs = undefinedRefs,
+    .internalRefs = internalRefs,
+    .diagnostics = Vec<StoredDiagnostic>.new(a),
+    .debugRows = Vec<TemplateDebugRow>.new(a),
+    .localPlaces = localPlaces,
+    .reconcileFacts = (BodyReconcileFacts){
+      .funcName = funcName,
+      .isInline = isInline,
+      .hasStaticStorage = hasStaticStorage,
+      .hasExternDecl = hasExternDecl,
+      .addressTaken = addressTaken,
+      .usesModifiableStaticLocal = usesModStatic,
+      .usesInternalLinkageRef = usesInternalRef,
+      .blockExternDecls = Vec<BlockExternFact>.new(a),
+    },
+    .templateDigest = templateDigest,
+  }));
+}
+
+// =================================================================================================
+// No-Op Build Record (`BuildInputs` + `std.fs.statBatch`, §4.5)
+// =================================================================================================
+fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
+  if (a.exists != b.exists) {
+    return false;
+  }
+  if (!a.exists) {
+    return true;
+  }
+  return a.isDir == b.isDir
+    && a.size == b.size
+    && a.mtimeSec == b.mtimeSec
+    && (u32)a.mtimeNsec == (u32)b.mtimeNsec
+    && a.ctimeSec == b.ctimeSec
+    && (u32)a.ctimeNsec == (u32)b.ctimeNsec;
+}
+
+fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocError> {
+  _ := try pushU8(out, st.exists ? (u8)1 : (u8)0);
+  _ := try pushU8(out, st.isDir ? (u8)1 : (u8)0);
+  _ := try pushU64(out, st.size);
+  _ := try pushU64(out, (u64)st.mtimeSec);
+  _ := try pushU32(out, (u32)st.mtimeNsec);
+  _ := try pushU64(out, (u64)st.ctimeSec);
+  return pushU32(out, (u32)st.ctimeNsec);
+}
+
+fn readStatEntry(src: &[u8], r: &mut Reader) -> StatBatchEntry {
+  const exists := readU8(src, r) != 0;
+  const isDir := readU8(src, r) != 0;
+  const size := readU64(src, r);
+  const mSec := (i64)readU64(src, r);
+  const mNsec := (i64)readU32(src, r);
+  const cSec := (i64)readU64(src, r);
+  const cNsec := (i64)readU32(src, r);
+  return (StatBatchEntry){
+    .exists = exists,
+    .isDir = isDir,
+    .isFile = exists && !isDir,
+    .size = size,
+    .mtimeSec = mSec,
+    .mtimeNsec = mNsec,
+    .ctimeSec = cSec,
+    .ctimeNsec = cNsec,
+  };
+}
+
+fn emptyCounters() -> PersistCounters {
+  return (PersistCounters){
+    .l1Hits = 0,
+    .l1Stores = 0,
+    .l2Hits = 0,
+    .l2Stores = 0,
+    .l3Hits = 0,
+    .l3Stores = 0,
+    .l4Hits = 0,
+    .l4Stores = 0,
+    .noopHits = 0,
+    .noopStores = 0,
+  };
+}
+
+fn runStatBatchOnBufs(a: AllocRef, bufs: &[ByteBuf]) -> Result<Option<Vec<StatBatchEntry>>, AllocError> {
+  pathStrs := try Vec<str>.withCapacity(a, bufs.len);
+  i: usize = 0;
+  while (i < bufs.len) {
+    _ := try pathStrs.push(bufs[i].asStr());
+    i = i + 1;
+  }
+  return match fs.statBatch(a, pathStrs.asSlice()) {
+    .Ok(v) => .Ok(.Some(v)),
+    .Err(err) => {
+      if (err == FsError.AllocFailed) {
+        return .Err(AllocError.OutOfMemory);
+      }
+      return .Ok(.None);
+    },
+  };
+}
+
+impl PersistCache {
+  /// Returns a disabled cache handle (used under `--no-cache` and `--differential`).
+  pub fn disabled(a: AllocRef) -> PersistCache {
+    return (PersistCache){
+      ._alloc = a,
+      .disk = Option<DiskCache>.None,
+      .counters = emptyCounters(),
+    };
+  }
+
+  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`).
+  /// Falls back cleanly to a disabled handle if the host environment cannot open the cache.
+  pub fn openDefault(a: AllocRef) -> Result<PersistCache, AllocError> {
+    empty: &[u8] = { .ptr = nullptr, .len = 0 };
+    return PersistCache.openDefaultWithExe(a, empty);
+  }
+
+  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`),
+  /// preferring `exePath` (then OS current executable / `/proc/self/exe`) to fingerprint
+  /// the running compiler binary.
+  pub fn openDefaultWithExe(a: AllocRef, exePath: &[u8]) -> Result<PersistCache, AllocError> {
+    host := match CcHostInput.capture() {
+      .Some(value) => value,
+      .None => { return .Ok(PersistCache.disabled(a)); },
+    };
+    root := try DiskCache.defaultRootWith(a, &mut host);
+    // Entries hold what one compiler made of a file: a rebuilt compiler, which may lower the same
+    // tokens differently, reads and writes its own directory, named by the size and times of the
+    // running executable.
+    identityOpt := try compilerIdentityWithExe(a, &mut host, exePath);
+    identity := match identityOpt {
+      .Some(value) => value,
+      .None => { return .Ok(PersistCache.disabled(a)); },
+    };
+    const digest := ContentHash.of(identity.asBytes());
+    name := ByteBuf.new(a);
+    _ := try appendHexWord(&mut name, digest.high);
+    _ := try appendHexWord(&mut name, digest.low);
+    scoped := try path_mod.join(a, root.asStr(), name.asStr());
+    return PersistCache.openAt(a, scoped.asStr(), RetentionPolicy.defaultPolicy());
+  }
+
+  /// Opens a persistent cache rooted at `root` with an explicit [`RetentionPolicy`].
+  pub fn openAt(a: AllocRef, root: str, policy: RetentionPolicy) -> Result<PersistCache, AllocError> {
+    return match DiskCache.open(a, root, policy) {
+      .Ok(value) => .Ok((PersistCache){
+        ._alloc = a,
+        .disk = Option<DiskCache>.Some(value),
+        .counters = emptyCounters(),
+      }),
+      .Err(err) => match err {
+        DiskCacheFailure.Cache(_) => .Ok(PersistCache.disabled(a)),
+        DiskCacheFailure.Alloc(oom) => .Err(oom),
+      },
+    };
+  }
+
+  /// Returns `true` when backed by an active on-disk `DiskCache`.
+  pub fn isEnabled(self: &Self) -> bool {
+    return match &self.disk {
+      .Some(_) => true,
+      .None => false,
+    };
+  }
+
+  /// Returns current on-disk `DiskCache` statistics when enabled.
+  pub fn stats(self: &Self) -> Option<CacheStats> {
+    return match &self.disk {
+      .Some(value) => .Some(value.stats()),
+      .None => .None,
+    };
+  }
+
+  /// Atomically flushes all staged writes into an immutable segment and publishes `index.bin`
+  /// (compacting automatically if the [`RetentionPolicy`] is exceeded).
+  pub fn flush(self: &mut Self) -> Result<bool, AllocError> {
+    match &mut self.disk {
+      .Some(value) => {
+        match value.flush() {
+          .Ok(_) => {},
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    return .Ok(true);
+  }
+
+  /// Drains uncommitted in-memory staged writes from a worker's read-only `PersistCache` handle.
+  pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
+    return match &mut self.disk {
+      .Some(value) => value.takeStaged(),
+      .None => StagedDiskRecords.empty(self._alloc),
+    };
+  }
+
+  /// Merges uncommitted staged writes from a worker thread into this parent handle prior to `flush`.
+  pub fn mergeStaged(self: &mut Self, incoming: &StagedDiskRecords) -> Result<bool, AllocError> {
+    match &mut self.disk {
+      .Some(value) => {
+        match value.mergeStaged(incoming) {
+          .Ok(_) => {},
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    return .Ok(true);
+  }
+
+  // ---- Layer 1: TokenFile (§4.1) ----
+  /// Attempts to load a cached Layer 1 `TokenFile` for `(contentHash, dialect)` from `DiskCache`
+  /// via zero-copy `getSlice`.
+  pub fn loadTokenFile(
+    self: &mut Self,
+    rawBytes: &[u8],
+    contentHash: ContentHash,
+    dialect: u32,
+    idents: &mut IdentTable,
+  ) -> Result<Option<TokenFile>, AllocError> {
+    const key := makeL1Key(contentHash, dialect);
+    decoded := match &self.disk {
+      .Some(disk) => match disk.getSlice(key) {
+        .Some(payload) => try decodeTokenFile(self._alloc, payload, rawBytes, contentHash, dialect, idents),
+        .None => Option<TokenFile>.None,
+      },
+      .None => Option<TokenFile>.None,
+    };
+    hit := false;
+    match &decoded {
+      .Some(_) => { hit = true; },
+      .None => {},
+    };
+    if (hit) {
+      self.counters.l1Hits = self.counters.l1Hits + 1;
+    }
+    return .Ok(decoded);
+  }
+
+  /// Stages a freshly lexed Layer 1 `TokenFile` into `DiskCache`.
+  pub fn storeTokenFile(
+    self: &mut Self,
+    tf: &TokenFile,
+    rawBytes: &[u8],
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.isEnabled()) {
+      return .Ok(true);
+    }
+    const key := makeL1Key(tf.contentHash, tf.dialect);
+    encoded := try encodeTokenFile(self._alloc, tf, rawBytes, idents);
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(key, encoded.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.l1Stores = self.counters.l1Stores + 1;
+    }
+    return .Ok(true);
+  }
+
+  // ---- Layer 2: IncludeMemo summary (§4.2) ----
+  /// Loads a persisted Layer 2 inclusion summary for `(fileHash, modeHash)` via zero-copy `getSlice`.
+  pub fn loadIncludeSummary(
+    self: &mut Self,
+    fileHash: ContentHash,
+    modeHash: ContentHash,
+  ) -> Result<Option<IncludeDiskSummary>, AllocError> {
+    const key := makeL2Key(fileHash, modeHash);
+    decoded := match &self.disk {
+      .Some(disk) => match disk.getSlice(key) {
+        .Some(payload) => try decodeIncludeSummary(self._alloc, payload),
+        .None => Option<IncludeDiskSummary>.None,
+      },
+      .None => Option<IncludeDiskSummary>.None,
+    };
+    hit := false;
+    match &decoded {
+      .Some(_) => { hit = true; },
+      .None => {},
+    };
+    if (hit) {
+      self.counters.l2Hits = self.counters.l2Hits + 1;
+    }
+    return .Ok(decoded);
+  }
+
+  /// Stages a portable Layer 2 inclusion summary into `DiskCache`.
+  pub fn storeIncludeSummary(self: &mut Self, summary: &IncludeDiskSummary) -> Result<bool, AllocError> {
+    if (!self.isEnabled() || summary.isTimeDependent) {
+      return .Ok(true);
+    }
+    const key := makeL2Key(summary.fileHash, summary.modeHash);
+    encoded := try encodeIncludeSummary(self._alloc, summary);
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(key, encoded.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.l2Stores = self.counters.l2Stores + 1;
+    }
+    return .Ok(true);
+  }
+
+  // ---- Layer 3: DeclCache summary (§4.3) ----
+  /// Loads a persisted Layer 3 declaration-chunk summary for `(chunkDigest, modeHash)` via zero-copy `getSlice`.
+  pub fn loadDeclSummary(
+    self: &mut Self,
+    chunkDigest: ContentHash,
+    modeHash: ContentHash,
+  ) -> Result<Option<DeclDiskSummary>, AllocError> {
+    const key := makeL3Key(chunkDigest, modeHash);
+    decoded := match &self.disk {
+      .Some(disk) => match disk.getSlice(key) {
+        .Some(payload) => try decodeDeclSummary(self._alloc, payload),
+        .None => Option<DeclDiskSummary>.None,
+      },
+      .None => Option<DeclDiskSummary>.None,
+    };
+    hit := false;
+    match &decoded {
+      .Some(_) => { hit = true; },
+      .None => {},
+    };
+    if (hit) {
+      self.counters.l3Hits = self.counters.l3Hits + 1;
+    }
+    return .Ok(decoded);
+  }
+
+  /// Stages a portable Layer 3 declaration-chunk summary into `DiskCache`.
+  pub fn storeDeclSummary(self: &mut Self, summary: &DeclDiskSummary) -> Result<bool, AllocError> {
+    if (!self.isEnabled()) {
+      return .Ok(true);
+    }
+    const key := makeL3Key(summary.chunkDigest, summary.modeHash);
+    encoded := try encodeDeclSummary(self._alloc, summary);
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(key, encoded.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.l3Stores = self.counters.l3Stores + 1;
+    }
+    return .Ok(true);
+  }
+
+  // ---- Layer 4: BodyCache (§4.4) ----
+  /// Attempts to load and validate a compiled Layer 4 [`FragmentTemplate`] from `DiskCache`
+  /// via zero-copy `getSlice`. When valid against `env`, inserts it into `store` (incrementing
+  /// `bodiesReplayed`) and returns its `entryIdx`.
+  pub fn loadBodyTemplate<'a>(
+    self: &mut Self,
+    key: BodyCacheKey,
+    targetTag: u32,
+    optTag: u32,
+    env: &BodyReadEnv<'a>,
+    idents: &IdentTable,
+    store: &mut BodyCacheStore,
+  ) -> Result<Option<u32>, AllocError> {
+    const dKey := makeL4Key(key, targetTag, optTag);
+    reads := BodyReadSet.empty(self._alloc);
+    tmplOpt := match &self.disk {
+      .Some(disk) => match disk.getSlice(dKey) {
+        .Some(payload) => try decodeBodyRecord(self._alloc, payload, idents, &mut reads),
+        .None => Option<FragmentTemplate>.None,
+      },
+      .None => Option<FragmentTemplate>.None,
+    };
+    tmpl := match tmplOpt {
+      .Some(value) => value,
+      .None => { return .Ok(.None); },
+    };
+    if (!BodyCacheStore.validateReads(&reads, env)) {
+      return .Ok(.None);
+    }
+    const idx := try store.insertReplayed(key, reads, tmpl);
+    self.counters.l4Hits = self.counters.l4Hits + 1;
+    return .Ok(.Some(idx));
+  }
+
+  /// Stages a freshly compiled Layer 4 body (`BodyReadSet` + `FragmentTemplate`) into `DiskCache`.
+  pub fn storeBodyTemplate(
+    self: &mut Self,
+    key: BodyCacheKey,
+    targetTag: u32,
+    optTag: u32,
+    reads: &BodyReadSet,
+    tmpl: &FragmentTemplate,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.isEnabled()) {
+      return .Ok(true);
+    }
+    const dKey := makeL4Key(key, targetTag, optTag);
+    encoded := try encodeBodyRecord(self._alloc, reads, tmpl, idents);
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(dKey, encoded.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.l4Stores = self.counters.l4Stores + 1;
+    }
+    return .Ok(true);
+  }
+
+  // ---- No-Op Build Cache (`BuildInputs` + `std.fs.statBatch`, §4.5) ----
+  /// Validates a recorded build for `buildKey` using a single `std.fs.statBatch` pass across
+  /// every watched input file/directory and every declared output file.
+  ///
+  /// Returns `Some(cachedStderr)` on a verified no-op hit (restoring missing object artifacts from
+  /// `DiskCache` when available), or `None` when any input changed or no record exists.
+  pub fn tryNoOpHit(self: &mut Self, buildKey: Key128) -> Result<Option<ByteBuf>, AllocError> {
+    a := self._alloc;
+    result := match &self.disk {
+      .None => Option<ByteBuf>.None,
+      .Some(disk) => {
+        hitOpt: Option<ByteBuf> = .None;
+        match disk.getSlice(buildKey) {
+          .None => {},
+          .Some(src) => {
+            r: Reader = { .pos = 0, .ok = true };
+            if (readU32(src, &mut r) == MAGIC_NOOP && r.ok) {
+              const watchCount := (usize)readU32(src, &mut r);
+              if (r.ok && watchCount <= (src.len - r.pos) / 38) {
+                allPaths := try Vec<ByteBuf>.withCapacity(a, watchCount + 4);
+                watchExpected := try Vec<StatBatchEntry>.withCapacity(a, watchCount);
+                valid := true;
+                i: usize = 0;
+                while (i < watchCount && r.ok && valid) {
+                  pBytes := try readBytes(a, src, &mut r);
+                  const st := readStatEntry(src, &mut r);
+                  if (!r.ok || pBytes.len() == 0) {
+                    valid = false;
+                  } else {
+                    _ := try allPaths.push(pBytes);
+                    _ := try watchExpected.push(st);
+                  }
+                  i = i + 1;
+                }
+
+                const outCount := valid ? (usize)readU32(src, &mut r) : (usize)0;
+                if (valid && r.ok && outCount <= (src.len - r.pos) / 39) {
+                  outPaths := try Vec<ByteBuf>.withCapacity(a, outCount);
+                  outExpected := try Vec<StatBatchEntry>.withCapacity(a, outCount);
+                  outHasArtifact := try Vec<bool>.withCapacity(a, outCount);
+                  outArtKeys := try Vec<Key128>.withCapacity(a, outCount);
+                  i = 0;
+                  while (i < outCount && r.ok && valid) {
+                    pBytes := try readBytes(a, src, &mut r);
+                    const st := readStatEntry(src, &mut r);
+                    const hasArt := readU8(src, &mut r) != 0;
+                    const artKey := hasArt ? readKey128(src, &mut r) : (Key128){ .high = 0, .low = 0 };
+                    if (!r.ok || pBytes.len() == 0) {
+                      valid = false;
+                    } else {
+                      pCopy := try ByteBuf.fromSlice(a, pBytes.asBytes());
+                      _ := try allPaths.push(pCopy);
+                      _ := try outPaths.push(pBytes);
+                      _ := try outExpected.push(st);
+                      _ := try outHasArtifact.push(hasArt);
+                      _ := try outArtKeys.push(artKey);
+                    }
+                    i = i + 1;
+                  }
+
+                  stderrBytes := valid ? (try readBytes(a, src, &mut r)) : ByteBuf.new(a);
+                  if (valid && r.ok) {
+                    // Single batched `stat` pass over every watched input AND output path!
+                    liveOpt := try runStatBatchOnBufs(a, allPaths.asSlice());
+                    match &liveOpt {
+                      .None => {},
+                      .Some(liveStats) => {
+                        const liveSlice := liveStats.asSlice();
+                        if (liveSlice.len == watchCount + outCount) {
+                          const wExpSlice := watchExpected.asSlice();
+                          allGood := true;
+                          i = 0;
+                          while (i < watchCount && allGood) {
+                            if (!sameStatEntry(liveSlice[i], wExpSlice[i])) {
+                              allGood = false;
+                            }
+                            i = i + 1;
+                          }
+
+                          const oExpSlice := outExpected.asSlice();
+                          const oPathSlice := outPaths.asSlice();
+                          const oHasSlice := outHasArtifact.asSlice();
+                          const oKeySlice := outArtKeys.asSlice();
+                          i = 0;
+                          while (i < outCount && allGood) {
+                            const liveOut := liveSlice[watchCount + i];
+                            if (!sameStatEntry(liveOut, oExpSlice[i])) {
+                              if (!oHasSlice[i]) {
+                                allGood = false;
+                              } else {
+                                match disk.getSlice(oKeySlice[i]) {
+                                  .None => { allGood = false; },
+                                  .Some(artSlice) => {
+                                    match fs.writeFile(a, oPathSlice[i].asStr(), artSlice) {
+                                      .Ok(_) => {},
+                                      .Err(err) => {
+                                        if (err == FsError.AllocFailed) {
+                                          return .Err(AllocError.OutOfMemory);
+                                        }
+                                        allGood = false;
+                                      },
+                                    };
+                                  },
+                                };
+                              }
+                            }
+                            i = i + 1;
+                          }
+
+                          if (allGood) {
+                            hitOpt = .Some(stderrBytes);
+                          }
+                        }
+                      },
+                    };
+                  }
+                }
+              }
+            }
+          },
+        };
+        hitOpt
+      },
+    };
+    hit := false;
+    match &result {
+      .Some(_) => { hit = true; },
+      .None => {},
+    };
+    if (hit) {
+      self.counters.noopHits = self.counters.noopHits + 1;
+    }
+    return .Ok(result);
+  }
+
+  /// Records watched input paths, output stats, and optional cached object artifacts for a clean
+  /// build. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
+  /// `__TIMESTAMP__`, per §4.2 / §4.5).
+  pub fn recordNoOpBuild(
+    self: &mut Self,
+    buildKey: Key128,
+    isTimeDependent: bool,
+    watchedPaths: &[ByteBuf],
+    outputPaths: &[ByteBuf],
+    outputArtifacts: &[ByteBuf],
+    stderrBytes: &[u8],
+  ) -> Result<bool, AllocError> {
+    if (!self.isEnabled() || isTimeDependent) {
+      return .Ok(true);
+    }
+    a := self._alloc;
+    allPaths := try Vec<ByteBuf>.withCapacity(a, watchedPaths.len + outputPaths.len);
+    validWatched := try Vec<ByteBuf>.withCapacity(a, watchedPaths.len);
+    i: usize = 0;
+    while (i < watchedPaths.len) {
+      const raw := watchedPaths[i].asBytes();
+      if (raw.len > 0) {
+        _ := try allPaths.push(try ByteBuf.fromSlice(a, raw));
+        _ := try validWatched.push(try ByteBuf.fromSlice(a, raw));
+      }
+      i = i + 1;
+    }
+    const watchCount := validWatched.len();
+    validOut := try Vec<ByteBuf>.withCapacity(a, outputPaths.len);
+    validOutIdx := try Vec<usize>.withCapacity(a, outputPaths.len);
+    const devNull: str = "/dev/null";
+    i = 0;
+    while (i < outputPaths.len) {
+      const raw := outputPaths[i].asBytes();
+      if (raw.len > 0 && !sameBytes(raw, devNull)) {
+        _ := try allPaths.push(try ByteBuf.fromSlice(a, raw));
+        _ := try validOut.push(try ByteBuf.fromSlice(a, raw));
+        _ := try validOutIdx.push(i);
+      }
+      i = i + 1;
+    }
+
+    snappedOpt := try runStatBatchOnBufs(a, allPaths.asSlice());
+    snapped := match snappedOpt {
+      .Some(v) => v,
+      .None => { return .Ok(true); },
+    };
+    const snapSlice := snapped.asSlice();
+    const outCount := validOut.len();
+    if (snapSlice.len != watchCount + outCount) {
+      return .Ok(true);
+    }
+
+    enc := ByteBuf.new(a);
+    _ := try pushU32(&mut enc, MAGIC_NOOP);
+    _ := try pushU32(&mut enc, (u32)watchCount);
+    const wSlice := validWatched.asSlice();
+    i = 0;
+    while (i < watchCount) {
+      _ := try pushBytes(&mut enc, wSlice[i].asBytes());
+      _ := try pushStatEntry(&mut enc, snapSlice[i]);
+      i = i + 1;
+    }
+
+    _ := try pushU32(&mut enc, (u32)outCount);
+    const oSlice := validOut.asSlice();
+    const oIdxSlice := validOutIdx.asSlice();
+    i = 0;
+    while (i < outCount) {
+      _ := try pushBytes(&mut enc, oSlice[i].asBytes());
+      _ := try pushStatEntry(&mut enc, snapSlice[watchCount + i]);
+      const origIdx := oIdxSlice[i];
+      if (origIdx < outputArtifacts.len && outputArtifacts[origIdx].len() > 0) {
+        const artBytes := outputArtifacts[origIdx].asBytes();
+        const artKey := Key128.hash(artBytes);
+        match &mut self.disk {
+          .Some(disk) => {
+            match disk.put(artKey, artBytes) {
+              .Ok(_) => {},
+              .Err(err) => {
+                match err {
+                  DiskCacheFailure.Cache(_) => {},
+                  DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+                };
+              },
+            };
+          },
+          .None => {},
+        };
+        _ := try pushU8(&mut enc, 1);
+        _ := try pushKey128(&mut enc, artKey);
+      } else {
+        _ := try pushU8(&mut enc, 0);
+      }
+      i = i + 1;
+    }
+    _ := try pushBytes(&mut enc, stderrBytes);
+
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(buildKey, enc.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.noopStores = self.counters.noopStores + 1;
+    }
+    return .Ok(true);
+  }
+
+  /// Validates watched input stats via a single `std.fs.statBatch` pass and returns the cached
+  /// encoded unit fragment (`AArch64` / `X86` + `localSymbols`) for linked `--project` sessions.
+  pub fn tryLoadUnitFragment(
+    self: &mut Self,
+    fragKey: Key128,
+  ) -> Result<Option<CachedUnitFragment>, AllocError> {
+    a := self._alloc;
+    result := match &self.disk {
+      .None => Option<CachedUnitFragment>.None,
+      .Some(disk) => {
+        fragOpt: Option<CachedUnitFragment> = .None;
+        match disk.getSlice(fragKey) {
+          .None => {},
+          .Some(src) => {
+            r: Reader = { .pos = 0, .ok = true };
+            if (readU32(src, &mut r) == MAGIC_FRAG && r.ok) {
+              const watchCount := (usize)readU32(src, &mut r);
+              if (r.ok && watchCount <= (src.len - r.pos) / 38) {
+                watchedPaths := try Vec<ByteBuf>.withCapacity(a, watchCount);
+                expected := try Vec<StatBatchEntry>.withCapacity(a, watchCount);
+                valid := true;
+                i: usize = 0;
+                while (i < watchCount && r.ok && valid) {
+                  pBytes := try readBytes(a, src, &mut r);
+                  const st := readStatEntry(src, &mut r);
+                  if (!r.ok || pBytes.len() == 0) {
+                    valid = false;
+                  } else {
+                    _ := try watchedPaths.push(pBytes);
+                    _ := try expected.push(st);
+                  }
+                  i = i + 1;
+                }
+                if (valid && r.ok) {
+                  liveOpt := try runStatBatchOnBufs(a, watchedPaths.asSlice());
+                  match &liveOpt {
+                    .None => {},
+                    .Some(liveStats) => {
+                      const liveSlice := liveStats.asSlice();
+                      const expSlice := expected.asSlice();
+                      if (liveSlice.len == expSlice.len) {
+                        allMatch := true;
+                        i = 0;
+                        while (i < expSlice.len && allMatch) {
+                          if (!sameStatEntry(liveSlice[i], expSlice[i])) {
+                            allMatch = false;
+                          }
+                          i = i + 1;
+                        }
+                        if (allMatch) {
+                          encodedA64 := try readBytes(a, src, &mut r);
+                          encodedX86 := try readBytes(a, src, &mut r);
+                          encodedDwarf := try readBytes(a, src, &mut r);
+                          encodedLlvm := try readBytes(a, src, &mut r);
+                          const llvmFileCount := (usize)readU32(src, &mut r);
+                          if (r.ok && llvmFileCount <= (src.len - r.pos) / 4) {
+                            llvmFiles := try Vec<ByteBuf>.withCapacity(a, llvmFileCount);
+                            i = 0;
+                            while (i < llvmFileCount && r.ok) {
+                              _ := try llvmFiles.push(try readBytes(a, src, &mut r));
+                              i = i + 1;
+                            }
+                            const locCount := (usize)readU32(src, &mut r);
+                            if (r.ok && locCount <= (src.len - r.pos) / 4) {
+                              localSymbols := try Vec<ByteBuf>.withCapacity(a, locCount);
+                              i = 0;
+                              while (i < locCount && r.ok) {
+                                _ := try localSymbols.push(try readBytes(a, src, &mut r));
+                                i = i + 1;
+                              }
+                              stderrBytes := try readBytes(a, src, &mut r);
+                              if (r.ok) {
+                                fragOpt = .Some((CachedUnitFragment){
+                                  .encodedA64 = encodedA64,
+                                  .encodedX86 = encodedX86,
+                                  .encodedDwarf = encodedDwarf,
+                                  .encodedLlvm = encodedLlvm,
+                                  .llvmFiles = llvmFiles,
+                                  .localSymbols = localSymbols,
+                                  .stderrBytes = stderrBytes,
+                                  .watchedPaths = watchedPaths,
+                                });
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                  };
+                }
+              }
+            }
+          },
+        };
+        fragOpt
+      },
+    };
+    hit := false;
+    match &result {
+      .Some(_) => { hit = true; },
+      .None => {},
+    };
+    if (hit) {
+      self.counters.noopHits = self.counters.noopHits + 1;
+    }
+    return .Ok(result);
+  }
+
+  /// Stages a unit's watched input stats and encoded direct/LLVM fragments (plus optional `-g`
+  /// DWARF and LLVM debug file list) into `DiskCache` (skipped when `isTimeDependent == true`).
+  pub fn storeUnitFragment(
+    self: &mut Self,
+    fragKey: Key128,
+    isTimeDependent: bool,
+    watchedPaths: &[ByteBuf],
+    encodedA64: &[u8],
+    encodedX86: &[u8],
+    encodedDwarf: &[u8],
+    encodedLlvm: &[u8],
+    llvmFiles: &[ByteBuf],
+    localSymbols: &[ByteBuf],
+    stderrBytes: &[u8],
+  ) -> Result<bool, AllocError> {
+    if (!self.isEnabled() || isTimeDependent) {
+      return .Ok(true);
+    }
+    a := self._alloc;
+    validPaths := try Vec<ByteBuf>.withCapacity(a, watchedPaths.len);
+    i: usize = 0;
+    while (i < watchedPaths.len) {
+      const raw := watchedPaths[i].asBytes();
+      if (raw.len > 0) {
+        _ := try validPaths.push(try ByteBuf.fromSlice(a, raw));
+      }
+      i = i + 1;
+    }
+    snappedOpt := try runStatBatchOnBufs(a, validPaths.asSlice());
+    snapped := match snappedOpt {
+      .Some(v) => v,
+      .None => { return .Ok(true); },
+    };
+    const snapSlice := snapped.asSlice();
+    const vpSlice := validPaths.asSlice();
+    if (snapSlice.len != vpSlice.len) {
+      return .Ok(true);
+    }
+
+    enc := ByteBuf.new(a);
+    _ := try pushU32(&mut enc, MAGIC_FRAG);
+    _ := try pushU32(&mut enc, (u32)vpSlice.len);
+    i = 0;
+    while (i < vpSlice.len) {
+      _ := try pushBytes(&mut enc, vpSlice[i].asBytes());
+      _ := try pushStatEntry(&mut enc, snapSlice[i]);
+      i = i + 1;
+    }
+    _ := try pushBytes(&mut enc, encodedA64);
+    _ := try pushBytes(&mut enc, encodedX86);
+    _ := try pushBytes(&mut enc, encodedDwarf);
+    _ := try pushBytes(&mut enc, encodedLlvm);
+    _ := try pushU32(&mut enc, (u32)llvmFiles.len);
+    i = 0;
+    while (i < llvmFiles.len) {
+      _ := try pushBytes(&mut enc, llvmFiles[i].asBytes());
+      i = i + 1;
+    }
+    _ := try pushU32(&mut enc, (u32)localSymbols.len);
+    i = 0;
+    while (i < localSymbols.len) {
+      _ := try pushBytes(&mut enc, localSymbols[i].asBytes());
+      i = i + 1;
+    }
+    _ := try pushBytes(&mut enc, stderrBytes);
+
+    stored := false;
+    match &mut self.disk {
+      .Some(disk) => {
+        match disk.put(fragKey, enc.asBytes()) {
+          .Ok(_) => { stored = true; },
+          .Err(err) => {
+            match err {
+              DiskCacheFailure.Cache(_) => {},
+              DiskCacheFailure.Alloc(oom) => { return .Err(oom); },
+            };
+          },
+        };
+      },
+      .None => {},
+    };
+    if (stored) {
+      self.counters.noopStores = self.counters.noopStores + 1;
+    }
+    return .Ok(true);
+  }
+
+  /// Stages a direct-backend unit's watched input stats and encoded fragment (plus optional `-g`
+  /// DWARF) into `DiskCache` (skipped when `isTimeDependent == true`).
+  pub fn recordUnitFragment(
+    self: &mut Self,
+    fragKey: Key128,
+    isTimeDependent: bool,
+    watchedPaths: &[ByteBuf],
+    encodedA64: &[u8],
+    encodedX86: &[u8],
+    encodedDwarf: &[u8],
+    localSymbols: &[ByteBuf],
+    stderrBytes: &[u8],
+  ) -> Result<bool, AllocError> {
+    emptyLlvm: &[u8] = { .ptr = nullptr, .len = 0 };
+    noFiles: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+    return self.storeUnitFragment(
+      fragKey,
+      isTimeDependent,
+      watchedPaths,
+      encodedA64,
+      encodedX86,
+      encodedDwarf,
+      emptyLlvm,
+      noFiles,
+      localSymbols,
+      stderrBytes
+    );
+  }
+}
+
+test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged, and DiskCache reopen" {
+  a := testAlloc();
+
+  // Disabled cache behavior.
+  dis := PersistCache.disabled(a);
+  expectFalse(dis.isEnabled());
+  expectNone<CacheStats>(dis.stats());
+  disStaged := dis.takeStaged();
+  expectEqual<usize>(disStaged.keys.len(), 0);
+
+  td := expectOk(tempDir());
+  cacheDir := expectOk(td.join("cache"));
+  const pol := RetentionPolicy.defaultPolicy();
+
+  // --- Layer 1: TokenFile (clean + splice non-raw + include guard + lex diag) ---
+  srcClean: str = "#ifndef DEMO_H\n#define DEMO_H\nint alpha = 1;\n#endif";
+  const hashClean := ContentHash.of(srcClean);
+  srcSplice: str = "int be\\\nta = 2;\n";
+  const hashSplice := ContentHash.of(srcSplice);
+
+  // --- Layer 2 / Layer 3 / Layer 4 test keys ---
+  const modeHash := ContentHash.of("c23-x86_64");
+  const declChunkDig := ContentHash.of("decl-chunk-1");
+  const bodyKey: BodyCacheKey = {
+    .declDigest = ContentHash.of("int fn_a(void)"),
+    .tokensDigest = ContentHash.of("{ return g_x; }"),
+    .modeHash = modeHash,
+    .pragmaDigest = ContentHash.of("pragma-0"),
+  };
+  const gVarDig := ContentHash.of("int g_x");
+  const tagDig := ContentHash.of("struct Box { int v; }");
+  const constDig := ContentHash.of("const 7");
+  const calleeDig := ContentHash.of("ssa-sub");
+
+  {
+    pc := expectOk(PersistCache.openAt(a, cacheDir.asStr(), pol));
+    expectTrue(pc.isEnabled());
+
+    // L1: lex and store both clean and spliced TokenFiles.
+    idents1 := expectOk(IdentTable.new(a));
+    tfClean := expectOk(TokenFile.lex(a, srcClean, hashClean, Tok.DIALECT_C23, &mut idents1));
+    expectTrue(tfClean.lexDiags.len() > 0); // missing newline at EOF
+    _ := expectOk(pc.storeTokenFile(&tfClean, srcClean, &idents1));
+
+    tfSplice := expectOk(TokenFile.lex(a, srcSplice, hashSplice, Tok.DIALECT_C23, &mut idents1));
+    _ := expectOk(pc.storeTokenFile(&tfSplice, srcSplice, &idents1));
+    expectEqual<u64>(pc.counters.l1Stores, 2);
+
+    // L2: store non-time-dependent via worker + mergeStaged; time-dependent must be skipped.
+    worker := expectOk(PersistCache.openAt(a, cacheDir.asStr(), pol));
+    macroNames := Vec<ByteBuf>.new(a);
+    _ := expectOk(macroNames.push(expectOk(ByteBuf.fromStr(a, "DEMO_H"))));
+    negNames := Vec<ByteBuf>.new(a);
+    _ := expectOk(negNames.push(expectOk(ByteBuf.fromStr(a, "UNDEF_MACRO"))));
+    incHashes := Vec<ContentHash>.new(a);
+    _ := expectOk(incHashes.push(hashSplice));
+    const incSum: IncludeDiskSummary = {
+      .fileHash = hashClean,
+      .modeHash = modeHash,
+      .macroReadNames = macroNames,
+      .negativeNames = negNames,
+      .includeReadHashes = incHashes,
+      .producedDigest = ContentHash.of("prod-l2"),
+      .isTimeDependent = false,
+    };
+    _ := expectOk(worker.storeIncludeSummary(&incSum));
+    const tdSum: IncludeDiskSummary = {
+      .fileHash = hashSplice,
+      .modeHash = modeHash,
+      .macroReadNames = Vec<ByteBuf>.new(a),
+      .negativeNames = Vec<ByteBuf>.new(a),
+      .includeReadHashes = Vec<ContentHash>.new(a),
+      .producedDigest = ContentHash.of("prod-td"),
+      .isTimeDependent = true,
+    };
+    _ := expectOk(worker.storeIncludeSummary(&tdSum));
+    expectEqual<u64>(worker.counters.l2Stores, 1);
+
+    // L3: store declaration chunk summary in worker too.
+    declNames := Vec<ByteBuf>.new(a);
+    _ := expectOk(declNames.push(expectOk(ByteBuf.fromStr(a, "alpha"))));
+    declDigests := Vec<ContentHash>.new(a);
+    _ := expectOk(declDigests.push(gVarDig));
+    const declSum: DeclDiskSummary = {
+      .chunkDigest = declChunkDig,
+      .modeHash = modeHash,
+      .entryPragmaDigest = ContentHash.of("ep"),
+      .entryScopeDigest = ContentHash.of("es"),
+      .exitPragmaDigest = ContentHash.of("xp"),
+      .declNames = declNames,
+      .declDigests = declDigests,
+      .bodyCount = 3,
+    };
+    _ := expectOk(worker.storeDeclSummary(&declSum));
+    staged := worker.takeStaged();
+    _ := expectOk(pc.mergeStaged(&staged));
+
+    // L4: store BodyReadSet + FragmentTemplate.
+    const idG := expectOk(idents1.intern("g_x"));
+    const idBox := expectOk(idents1.intern("Box"));
+    const idK := expectOk(idents1.intern("K_VAL"));
+    const idSub := expectOk(idents1.intern("sub_fn"));
+    reads1 := BodyReadSet.empty(a);
+    _ := expectOk(reads1.recordIdent(idG, true, false, gVarDig));
+    _ := expectOk(reads1.recordTag(idBox, true, TagKind.Struct, 2, true, tagDig));
+    _ := expectOk(reads1.recordConstInit(idK, true, constDig));
+    _ := expectOk(reads1.recordCallee(idSub, true, calleeDig));
+
+    localData := Vec<LocalDataTemplate>.new(a);
+    _ := expectOk(localData.push((LocalDataTemplate){
+      .slotId = 0,
+      .kind = LocalDataKind.FuncName,
+      .stem = expectOk(ByteBuf.fromStr(a, "__func__")),
+      .bytes = expectOk(ByteBuf.fromStr(a, "fn_a")),
+      .align = 1,
+      .isReadOnly = true,
+      .isZeroFill = false,
+      .isThreadLocal = false,
+      .pointers = Vec<LocalDataPointerTemplate>.new(a),
+    }));
+    uRefs := Vec<ByteBuf>.new(a);
+    _ := expectOk(uRefs.push(expectOk(ByteBuf.fromStr(a, "ext_sym"))));
+    iRefs := Vec<ByteBuf>.new(a);
+    _ := expectOk(iRefs.push(expectOk(ByteBuf.fromStr(a, "int_sym"))));
+    places := Vec<i32>.new(a);
+    _ := expectOk(places.push(-16));
+    _ := expectOk(places.push(0));
+    _ := expectOk(places.push(-32));
+    codeBuf := expectOk(ByteBuf.fromStr(a, "\x55\x48\x89\xe5\x5d\xc3"));
+    const tDig := computeTemplateDigest(
+      codeBuf.asBytes(),
+      Vec<TemplateReloc>.new(a).asSlice(),
+      localData.asSlice(),
+      Vec<TemplateDebugRow>.new(a).asSlice()
+    );
+    const tmpl1: FragmentTemplate = {
+      .codeBytes = codeBuf,
+      .relocs = Vec<TemplateReloc>.new(a),
+      .localData = localData,
+      .undefinedRefs = uRefs,
+      .internalRefs = iRefs,
+      .diagnostics = Vec<StoredDiagnostic>.new(a),
+      .debugRows = Vec<TemplateDebugRow>.new(a),
+      .localPlaces = places,
+      .reconcileFacts = (BodyReconcileFacts){
+        .funcName = expectOk(ByteBuf.fromStr(a, "fn_a")),
+        .isInline = true,
+        .hasStaticStorage = false,
+        .hasExternDecl = true,
+        .addressTaken = false,
+        .usesModifiableStaticLocal = false,
+        .usesInternalLinkageRef = true,
+        .blockExternDecls = Vec<BlockExternFact>.new(a),
+      },
+      .templateDigest = tDig,
+    };
+    _ := expectOk(pc.storeBodyTemplate(bodyKey, 1, 2, &reads1, &tmpl1, &idents1));
+    expectEqual<u64>(pc.counters.l4Stores, 1);
+
+    _ := expectOk(pc.flush());
+  }
+
+  // Reopen in a fresh process context (brand new IdentTable with different intern order!).
+  {
+    pc2 := expectOk(PersistCache.openAt(a, cacheDir.asStr(), pol));
+    expectTrue(pc2.isEnabled());
+    st := expectSome<CacheStats>(pc2.stats());
+    expectEqual<usize>(st.entryCount, 5);
+
+    idents2 := expectOk(IdentTable.new(a));
+    // Pre-intern a dummy name so every ID differs from process 1!
+    _ := expectOk(idents2.intern("shift_all_ids"));
+
+    // Verify L1 clean + spliced decode and re-interning.
+    decCleanOpt := expectOk(pc2.loadTokenFile(srcClean, hashClean, Tok.DIALECT_C23, &mut idents2));
+    decClean := expectSome<TokenFile>(decCleanOpt);
+    expectEqual<u32>(decClean.includeGuard, expectSome<u32>(idents2.lookup("DEMO_H")));
+    expectTrue(decClean.lexDiags.len() > 0);
+    expectEqual<u8>(decClean.tokens.asSlice()[0].kind, Tok.TK_HASH);
+    expectTrue(decClean.branchEndif.asSlice()[0] != ~(u32)0);
+
+    decSpliceOpt := expectOk(pc2.loadTokenFile(srcSplice, hashSplice, Tok.DIALECT_C23, &mut idents2));
+    decSplice := expectSome<TokenFile>(decSpliceOpt);
+    expectStrEqual(decSplice.bytes.asStr(), "int beta = 2;\n");
+    expectEqual<u64>(pc2.counters.l1Hits, 2);
+
+    // Wrong dialect misses.
+    expectNone<TokenFile>(expectOk(pc2.loadTokenFile(srcClean, hashClean, Tok.DIALECT_GNU11, &mut idents2)));
+
+    // Verify L2 hit & time-dependent miss.
+    decInc := expectSome<IncludeDiskSummary>(expectOk(pc2.loadIncludeSummary(hashClean, modeHash)));
+    expectEqual<usize>(decInc.macroReadNames.len(), 1);
+    expectStrEqual(decInc.macroReadNames.asSlice()[0].asStr(), "DEMO_H");
+    expectEqual<usize>(decInc.negativeNames.len(), 1);
+    expectStrEqual(decInc.negativeNames.asSlice()[0].asStr(), "UNDEF_MACRO");
+    expectEqual<usize>(decInc.includeReadHashes.len(), 1);
+    expectNone<IncludeDiskSummary>(expectOk(pc2.loadIncludeSummary(hashSplice, modeHash)));
+    expectEqual<u64>(pc2.counters.l2Hits, 1);
+
+    // Verify L3 hit.
+    decDecl := expectSome<DeclDiskSummary>(expectOk(pc2.loadDeclSummary(declChunkDig, modeHash)));
+    expectEqual<u32>(decDecl.bodyCount, 3);
+    expectEqual<usize>(decDecl.declNames.len(), 1);
+    expectStrEqual(decDecl.declNames.asSlice()[0].asStr(), "alpha");
+    expectEqual<u64>(pc2.counters.l3Hits, 1);
+
+    // Verify L4 hit with re-mapped IdentTable + BodyReadEnv validation.
+    const idG2 := expectOk(idents2.intern("g_x"));
+    const idBox2 := expectOk(idents2.intern("Box"));
+    const idK2 := expectOk(idents2.intern("K_VAL"));
+    const idSub2 := expectOk(idents2.intern("sub_fn"));
+    scope2 := expectOk(ScopeTable.new(a));
+    const loc0: SourceLoc = { .chunkInstance = 0, .tokenIndex = 0 };
+    _ := expectOk(scope2.declareOrdinary(idG2, DeclKind.Object, Linkage.External, 1, 1, gVarDig, loc0, false, true));
+    const tagId2 := expectOk(scope2.declareTagInCurrentScope(idBox2, TagKind.Struct, 2, loc0));
+    _ := expectOk(scope2.completeTag(tagId2, 2, tagDig, loc0));
+    const constB: [1]ConstInitBinding = { { .name = idK2, .initDigest = constDig } };
+    const calleeB: [1]CalleeSsaBinding = { { .calleeName = idSub2, .ssaDigest = calleeDig } };
+    const envOk: BodyReadEnv = {
+      .scope = &scope2,
+      .constInits = { .ptr = &constB[0], .len = 1 },
+      .calleeSsas = { .ptr = &calleeB[0], .len = 1 },
+    };
+
+    bodyStore := expectOk(BodyCacheStore.new(a, false));
+    idxOpt := expectOk(pc2.loadBodyTemplate(bodyKey, 1, 2, &envOk, &idents2, &mut bodyStore));
+    const idx := expectSome<u32>(idxOpt);
+    expectEqual<u64>(pc2.counters.l4Hits, 1);
+    expectEqual<u64>(bodyStore.counters().bodiesReplayed, 1);
+    expectEqual<u64>(bodyStore.counters().bodiesRun, 0);
+    const loadedTmpl := bodyStore.templateAt(idx);
+    expectStrEqual(loadedTmpl.reconcileFacts.funcName.asStr(), "fn_a");
+    expectTrue(loadedTmpl.reconcileFacts.isInline);
+    expectTrue(loadedTmpl.reconcileFacts.usesInternalLinkageRef);
+    expectEqual<usize>(loadedTmpl.localPlaces.len(), 3);
+    expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[0], -16);
+    expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[2], -32);
+    expectEqual<usize>(loadedTmpl.localData.len(), 1);
+    expectStrEqual(loadedTmpl.localData.asSlice()[0].bytes.asStr(), "fn_a");
+
+    // Mismatched env must miss and NOT insert.
+    const badConst: [1]ConstInitBinding = { { .name = idK2, .initDigest = ContentHash.of("changed") } };
+    const envBad: BodyReadEnv = {
+      .scope = &scope2,
+      .constInits = { .ptr = &badConst[0], .len = 1 },
+      .calleeSsas = { .ptr = &calleeB[0], .len = 1 },
+    };
+    expectNone<u32>(expectOk(pc2.loadBodyTemplate(bodyKey, 1, 2, &envBad, &idents2, &mut bodyStore)));
+  }
+}
+
+test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation, and unit fragment" {
+  a := testAlloc();
+  td := expectOk(tempDir());
+  cacheDir := expectOk(td.join("cache"));
+  inPath := expectOk(td.join("main.c"));
+  outPath := expectOk(td.join("main.o"));
+
+  _ := expectOk<bool, FsError>(fs.writeFile(a, inPath.asStr(), "int main(void) { return 0; }\n"));
+  _ := expectOk<bool, FsError>(fs.writeFile(a, outPath.asStr(), "OBJ_BYTES_V1"));
+
+  inPaths := Vec<ByteBuf>.new(a);
+  _ := expectOk(inPaths.push(expectOk(ByteBuf.fromSlice(a, inPath.asBytes()))));
+  outPaths := Vec<ByteBuf>.new(a);
+  _ := expectOk(outPaths.push(expectOk(ByteBuf.fromSlice(a, outPath.asBytes()))));
+  outArts := Vec<ByteBuf>.new(a);
+  _ := expectOk(outArts.push(expectOk(ByteBuf.fromStr(a, "OBJ_BYTES_V1"))));
+
+  const buildKey := expectOk(makeNoOpBuildKey(
+    a,
+    1,
+    "x86_64-unknown-linux-gnu",
+    2,
+    0,
+    ContentHash.of("mode"),
+    ContentHash.of("predefs"),
+    ContentHash.of("flags"),
+    inPaths.asSlice(),
+    outPaths.asSlice()
+    ));
+  const fragKey := Key128.hash("unit-frag-main");
+
+  {
+    pc := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()));
+    _ := expectOk(pc.recordNoOpBuild(
+      buildKey,
+      false,
+      inPaths.asSlice(),
+      outPaths.asSlice(),
+      outArts.asSlice(),
+      "warning: sample\n"
+      ));
+    localSyms := Vec<ByteBuf>.new(a);
+    _ := expectOk(localSyms.push(expectOk(ByteBuf.fromStr(a, "static_helper"))));
+    _ := expectOk(pc.recordUnitFragment(
+      fragKey,
+      false,
+      inPaths.asSlice(),
+      "A64",
+      "X86",
+      "DWARF",
+      localSyms.asSlice(),
+      "frag-warn\n"
+      ));
+    _ := expectOk(pc.recordNoOpBuild(
+      Key128.hash("noop-time-dependent"),
+      true,
+      inPaths.asSlice(),
+      outPaths.asSlice(),
+      outArts.asSlice(),
+      "skip\n"
+      ));
+    expectEqual<u64>(pc.counters.noopStores, 2);
+    _ := expectOk(pc.flush());
+  }
+
+  // Reopen: clean hit on both no-op build and unit fragment.
+  {
+    pc2 := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()));
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(Key128.hash("noop-time-dependent"))));
+    err1 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)));
+    expectStrEqual(err1.asStr(), "warning: sample\n");
+
+    frag1 := expectSome<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)));
+    expectStrEqual(frag1.encodedA64.asStr(), "A64");
+    expectStrEqual(frag1.encodedX86.asStr(), "X86");
+    expectStrEqual(frag1.encodedDwarf.asStr(), "DWARF");
+    expectEqual<usize>(frag1.localSymbols.len(), 1);
+    expectStrEqual(frag1.localSymbols.asSlice()[0].asStr(), "static_helper");
+    expectStrEqual(frag1.stderrBytes.asStr(), "frag-warn\n");
+    expectEqual<usize>(frag1.watchedPaths.len(), 1);
+    expectStrEqual(frag1.watchedPaths.asSlice()[0].asStr(), inPath.asStr());
+
+    // Remove output file -> tryNoOpHit restores it from DiskCache!
+    _ := expectOk<bool, FsError>(fs.removeFile(a, outPath.asStr()));
+    expectFalse(fs.exists(a, outPath.asStr()));
+    err2 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)));
+    expectStrEqual(err2.asStr(), "warning: sample\n");
+    restored := expectOk<ByteBuf, FsError>(fs.readFile(a, outPath.asStr()));
+    expectStrEqual(restored.asStr(), "OBJ_BYTES_V1");
+
+    // Mutate watched input file -> both no-op and unit fragment must miss!
+    _ := expectOk<bool, FsError>(fs.writeFile(a, inPath.asStr(), "int main(void) { return 42; }\n"));
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)));
+    expectNone<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)));
+  }
+}

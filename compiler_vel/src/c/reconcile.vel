@@ -1,0 +1,724 @@
+//! Serial unit-end reconciliation pass (§3.2, `XD-1`–`XD-5`, C23 6.7.5, 6.9, 6.9.3).
+//!
+//! Runs once per translation unit after all file-scope declarations and parallel function-body
+//! tasks complete:
+//! 1. Determines `inline` vs external definition symbol emission and binding (C23 6.7.5).
+//! 2. Resolves tentative definitions to zero-filled objects or merges them with explicit
+//!    definitions (C23 6.9.3), checking completeness at end of TU.
+//! 3. Reports whole-unit diagnostics:
+//!    - Used-but-undefined internal-linkage identifiers (C23 6.9p3).
+//!    - External-linkage `inline` definitions with modifiable `static`/`_Thread_local` locals or
+//!      references to internal-linkage identifiers (C23 6.7.5p3).
+//!    - External-linkage `inline` declarations never defined in the TU (C23 6.7.4p7, warning).
+//! 4. Validates all block-scope `extern` declarations collected across body tasks against file
+//!    scope and against each other for type/linkage conflicts.
+import c.embed { EmbedPool }
+import c.ident as cident
+import c.ident { IdentTable }
+import c.loc { LineCol, LineDirectiveMark }
+import c.macro_table { ChunkPool, PpToken }
+import c.parser { DeclSession, parseTranslationUnit }
+import c.scope { BodyScope, DeclKind, Linkage }
+import c.standard { LanguageMode }
+import c.stmt { BlockExternRecord, InternalRefRecord, TypedBody, parseFunctionBody }
+import c.token as Tok
+import c.token { TokenFile, dialectFromMode }
+import c.type { TypeArena, TypeId }
+import c.typed_tree { NO_ASM_LABEL, SC_EXTERN, SC_THREAD_LOCAL, Span, TypedDecl, TypedUnit }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// Whole-unit reconciliation diagnostic kind (`XD-1`–`XD-5`).
+pub enum ReconcileDiagKind {
+  UndefinedInternalLinkage,
+  InlineDefModifiableStaticLocal,
+  InlineDefRefersToInternal,
+  InlineDeclNeverDefined,
+  TentativeDefIncompleteType,
+  BlockExternTypeConflict,
+};
+
+/// One diagnostic produced by unit-end reconciliation.
+pub struct ReconcileDiag {
+  pub kind: ReconcileDiagKind,
+  pub isError: bool,
+  pub name: u32,
+  pub span: Span,
+};
+
+/// Final symbol emission binding determined by reconciliation.
+pub enum SymbolBinding {
+  /// Exported external-linkage symbol.
+  External,
+  /// Internal-linkage (`static`) TU-local symbol.
+  Local,
+  /// Pure C99/C23 `inline` definition (no external symbol emitted unless an external declaration
+  /// forces emission).
+  InlineOnly,
+};
+
+/// One function definition selected for emission by reconciliation.
+pub owned struct EmitFunctionSpec {
+  pub bodyIndex: usize,
+  pub declId: u32,
+  pub name: u32,
+  pub linkSymbol: ByteBuf,
+  pub exportedSymbol: ByteBuf,
+  pub binding: SymbolBinding,
+  /// `true` when the function carries `__attribute__((gnu_inline))` or `__attribute__((always_inline))`.
+  pub isHeaderInline: bool,
+};
+
+/// One file-scope data object selected for emission by reconciliation.
+pub owned struct EmitObjectSpec {
+  pub declIndex: usize,
+  pub declId: u32,
+  pub name: u32,
+  pub linkSymbol: ByteBuf,
+  pub exported: bool,
+  pub isInternal: bool,
+  pub isTentativeZero: bool,
+  pub isThreadLocal: bool,
+};
+
+/// Complete reconciliation output for one translation unit (§3.2).
+pub owned struct UnitReconcilePlan {
+  pub functions: Vec<EmitFunctionSpec>,
+  pub objects: Vec<EmitObjectSpec>,
+  pub diags: Vec<ReconcileDiag>,
+  pub errorCount: u64,
+};
+
+struct NameSummary {
+  name: u32,
+  kind: DeclKind,
+  linkage: Linkage,
+  hasAnyInline: bool,
+  hasAnyNonInline: bool,
+  hasAnyExternInline: bool,
+  hasAnyGnuInline: bool,
+  hasAnyAlwaysInline: bool,
+  hasBodyDef: bool,
+  bodyIndex: usize,
+  bodyDeclId: u32,
+  hasExplicitObjDef: bool,
+  explicitObjDeclIdx: usize,
+  hasTentativeObj: bool,
+  tentativeObjDeclIdx: usize,
+  latestTy: TypeId,
+  latestSpan: Span,
+  isThreadLocal: bool,
+  asmLabelIdx: u32,
+};
+
+fn formatReconcileSymbol(
+  a: AllocRef,
+  spelling: &[u8],
+  asmLabelIdx: u32,
+  asmLabels: &[ByteBuf],
+  target: &CTarget,
+) -> Result<ByteBuf, AllocError> {
+  if (asmLabelIdx != NO_ASM_LABEL) {
+    const idx := (usize)asmLabelIdx;
+    if (idx < asmLabels.len) {
+      const raw := asmLabels[idx].asBytes();
+      if (raw.len > (usize)0) {
+        const tid := target.id();
+        if (tid == Id.Aarch64AppleDarwin || tid == Id.X8664AppleDarwin) {
+          // Mach-O object emitter strips leading `\x01` and emits the label verbatim.
+          out := try ByteBuf.withCapacity(a, raw.len + (usize)1);
+          try out.push(1);
+          try out.pushBytes(raw);
+          return .Ok(out);
+        }
+        return ByteBuf.fromSlice(a, raw);
+      }
+    }
+  }
+  return ByteBuf.fromSlice(a, spelling);
+}
+
+fn findSummary(list: &Vec<NameSummary>, name: u32) -> usize {
+  const s := list.asSlice();
+  i: usize = 0;
+  while (i < s.len) {
+    if (s[i].name == name) {
+      return i;
+    }
+    i = i + (usize)1;
+  }
+  return ~(usize)0;
+}
+
+/// Runs serial whole-unit reconciliation applying GNU `__asm("label")` symbol renames (`EXT-2`).
+pub fn reconcileUnitWithLabels(
+  a: AllocRef,
+  unit: &TypedUnit,
+  bodies: &[TypedBody],
+  types: &TypeArena,
+  idents: &IdentTable,
+  asmLabels: &[ByteBuf],
+  target: &CTarget,
+  mode: LanguageMode,
+) -> Result<UnitReconcilePlan, AllocError> {
+  summaries := Vec<NameSummary>.new(a);
+  diags := Vec<ReconcileDiag>.new(a);
+  errorCount: u64 = 0;
+
+  // 1. Fold all file-scope declarations by identifier name.
+  const decls := unit.decls.asSlice();
+  di: usize = 0;
+  while (di < decls.len) {
+    const d := decls[di];
+    if (d.kind == DeclKind.Function || d.kind == DeclKind.Object) {
+      const idx := findSummary(&summaries, d.name);
+      const isExt := (d.storageClass & SC_EXTERN) != 0;
+      const isTls := (d.storageClass & SC_THREAD_LOCAL) != 0;
+      if (idx == ~(usize)0) {
+        const isFnDef := d.kind == DeclKind.Function && d.isDefined;
+        const isExplObj := d.kind == DeclKind.Object && d.isDefined && !d.isTentative;
+        const isTentObj := d.kind == DeclKind.Object && d.isTentative;
+        try summaries.push((NameSummary){
+          .name = d.name,
+          .kind = d.kind,
+          .linkage = d.linkage,
+          .hasAnyInline = d.isInline,
+          .hasAnyNonInline = !d.isInline,
+          .hasAnyExternInline = d.isInline && isExt,
+          .hasAnyGnuInline = d.isGnuInline,
+          .hasAnyAlwaysInline = d.isAlwaysInline,
+          .hasBodyDef = isFnDef,
+          .bodyIndex = ~(usize)0,
+          .bodyDeclId = isFnDef ? d.declId : ~(u32)0,
+          .hasExplicitObjDef = isExplObj,
+          .explicitObjDeclIdx = isExplObj ? di : ~(usize)0,
+          .hasTentativeObj = isTentObj,
+          .tentativeObjDeclIdx = isTentObj ? di : ~(usize)0,
+          .latestTy = d.ty,
+          .latestSpan = d.span,
+          .isThreadLocal = isTls,
+          .asmLabelIdx = d.asmLabelIdx,
+        });
+      } else {
+        s := summaries.asSlice()[idx];
+        if (d.isInline) {
+          s.hasAnyInline = true;
+          if (isExt) {
+            s.hasAnyExternInline = true;
+          }
+        } else {
+          s.hasAnyNonInline = true;
+        }
+        if (d.isGnuInline) {
+          s.hasAnyGnuInline = true;
+        }
+        if (d.isAlwaysInline) {
+          s.hasAnyAlwaysInline = true;
+        }
+        if (d.kind == DeclKind.Function && d.isDefined) {
+          s.hasBodyDef = true;
+          s.bodyDeclId = d.declId;
+        }
+        if (d.kind == DeclKind.Object) {
+          if (d.isDefined && !d.isTentative) {
+            s.hasExplicitObjDef = true;
+            s.explicitObjDeclIdx = di;
+          } else if (d.isTentative) {
+            s.hasTentativeObj = true;
+            s.tentativeObjDeclIdx = di;
+          }
+        }
+        if (isTls) {
+          s.isThreadLocal = true;
+        }
+        if (d.asmLabelIdx != NO_ASM_LABEL) {
+          s.asmLabelIdx = d.asmLabelIdx;
+        }
+        s.latestTy = d.ty;
+        s.latestSpan = d.span;
+        summaries.asMutSlice()[idx] = s;
+      }
+    }
+    di = di + (usize)1;
+  }
+
+  // Attach parsed `TypedBody` indices to their corresponding summaries.
+  bi: usize = 0;
+  while (bi < bodies.len) {
+    const bName := bodies[bi].funcName;
+    const idx := findSummary(&summaries, bName);
+    if (idx != ~(usize)0) {
+      s := summaries.asSlice()[idx];
+      s.hasBodyDef = true;
+      s.bodyIndex = bi;
+      s.bodyDeclId = bodies[bi].declId;
+      summaries.asMutSlice()[idx] = s;
+    }
+    bi = bi + (usize)1;
+  }
+
+  // 2. Emit functions & objects according to C23 6.7.5 (`inline`) & 6.9.3 (tentative defs).
+  functions := Vec<EmitFunctionSpec>.new(a);
+  objects := Vec<EmitObjectSpec>.new(a);
+
+  const sumLen := summaries.len();
+  si: usize = 0;
+  while (si < sumLen) {
+    const s := summaries.asSlice()[si];
+    const spelling := idents.spelling(s.name);
+
+    if (s.kind == DeclKind.Function) {
+      if (s.hasBodyDef && s.bodyIndex != ~(usize)0) {
+        const facts := bodies[s.bodyIndex].reconcileFacts;
+        binding := SymbolBinding.External;
+        if (s.linkage == Linkage.Internal) {
+          binding = SymbolBinding.Local;
+        } else if (s.hasAnyGnuInline && s.hasAnyExternInline && !s.hasAnyNonInline) {
+          binding = SymbolBinding.InlineOnly;
+        } else if (!s.hasAnyGnuInline && s.hasAnyInline && !s.hasAnyNonInline && !s.hasAnyExternInline) {
+          binding = SymbolBinding.InlineOnly;
+        }
+
+        // C23 6.7.5p3: external-linkage `inline` definition cannot define modifiable static/TLS
+        // locals or reference internal-linkage identifiers!
+        if (s.linkage == Linkage.External && s.hasAnyInline) {
+          if (facts.definesModifiableStaticLocal) {
+            errorCount = errorCount + 1;
+            try diags.push((ReconcileDiag){
+              .kind = ReconcileDiagKind.InlineDefModifiableStaticLocal,
+              .isError = true,
+              .name = s.name,
+              .span = s.latestSpan,
+            });
+          }
+          if (facts.usesInternalLinkage) {
+            errorCount = errorCount + 1;
+            const iRefs := bodies[s.bodyIndex].internalRefs.asSlice();
+            refSpan := s.latestSpan;
+            if (iRefs.len > (usize)0) {
+              refSpan = iRefs[0].span;
+            }
+            try diags.push((ReconcileDiag){
+              .kind = ReconcileDiagKind.InlineDefRefersToInternal,
+              .isError = true,
+              .name = s.name,
+              .span = refSpan,
+            });
+          }
+        }
+
+        linkSym := try formatReconcileSymbol(a, spelling, s.asmLabelIdx, asmLabels, target);
+        expSym := ByteBuf.new(a);
+        if (binding == SymbolBinding.External) {
+          try expSym.pushBytes(linkSym.asBytes());
+        }
+        try functions.push((EmitFunctionSpec){
+          .bodyIndex = s.bodyIndex,
+          .declId = s.bodyDeclId,
+          .name = s.name,
+          .linkSymbol = linkSym,
+          .exportedSymbol = expSym,
+          .binding = binding,
+          .isHeaderInline = s.hasAnyGnuInline || s.hasAnyAlwaysInline,
+        });
+      } else if (s.linkage == Linkage.External && s.hasAnyInline) {
+        // C23 6.7.4p7: external-linkage `inline` function declared without definition in TU!
+        try diags.push((ReconcileDiag){
+          .kind = ReconcileDiagKind.InlineDeclNeverDefined,
+          .isError = false,
+          .name = s.name,
+          .span = s.latestSpan,
+        });
+      }
+    } else if (s.kind == DeclKind.Object) {
+      const isInternal := s.linkage == Linkage.Internal;
+      if (s.hasExplicitObjDef && s.explicitObjDeclIdx != ~(usize)0) {
+        const d := decls[s.explicitObjDeclIdx];
+        linkSym := try formatReconcileSymbol(a, spelling, s.asmLabelIdx, asmLabels, target);
+        try objects.push((EmitObjectSpec){
+          .declIndex = s.explicitObjDeclIdx,
+          .declId = d.declId,
+          .name = s.name,
+          .linkSymbol = linkSym,
+          .exported = !isInternal,
+          .isInternal = isInternal,
+          .isTentativeZero = false,
+          .isThreadLocal = s.isThreadLocal,
+        });
+      } else if (s.hasTentativeObj && s.tentativeObjDeclIdx != ~(usize)0) {
+        const d := decls[s.tentativeObjDeclIdx];
+        if (!types.isComplete(d.ty)) {
+          errorCount = errorCount + 1;
+          try diags.push((ReconcileDiag){
+            .kind = ReconcileDiagKind.TentativeDefIncompleteType,
+            .isError = true,
+            .name = s.name,
+            .span = d.span,
+          });
+        } else {
+          linkSym := try formatReconcileSymbol(a, spelling, s.asmLabelIdx, asmLabels, target);
+          try objects.push((EmitObjectSpec){
+            .declIndex = s.tentativeObjDeclIdx,
+            .declId = d.declId,
+            .name = s.name,
+            .linkSymbol = linkSym,
+            .exported = !isInternal,
+            .isInternal = isInternal,
+            .isTentativeZero = true,
+            .isThreadLocal = s.isThreadLocal,
+          });
+        }
+      }
+    }
+    si = si + (usize)1;
+  }
+
+  // 3. Check used-but-undefined internal-linkage identifiers across all bodies (C23 6.9p3).
+  bi = (usize)0;
+  while (bi < bodies.len) {
+    const refs := bodies[bi].internalRefs.asSlice();
+    ri: usize = 0;
+    while (ri < refs.len) {
+      const r := refs[ri];
+      const idx := findSummary(&summaries, r.name);
+      if (idx != ~(usize)0) {
+        const s := summaries.asSlice()[idx];
+        const isDef := (s.kind == DeclKind.Function) ? s.hasBodyDef : (s.hasExplicitObjDef || s.hasTentativeObj);
+        if (s.linkage == Linkage.Internal && !isDef) {
+          errorCount = errorCount + 1;
+          try diags.push((ReconcileDiag){
+            .kind = ReconcileDiagKind.UndefinedInternalLinkage,
+            .isError = true,
+            .name = r.name,
+            .span = s.latestSpan,
+          });
+        }
+      }
+      ri = ri + (usize)1;
+    }
+    bi = bi + (usize)1;
+  }
+
+  // 4. Validate block-scope `extern` declarations across bodies against file scope and each other!
+  seenBlockExterns := Vec<BlockExternRecord>.new(a);
+  bi = (usize)0;
+  while (bi < bodies.len) {
+    const beSlice := bodies[bi].blockExterns.asSlice();
+    ei: usize = 0;
+    while (ei < beSlice.len) {
+      const be := beSlice[ei];
+      // Check against file-scope declaration of the same name.
+      const idx := findSummary(&summaries, be.name);
+      if (idx != ~(usize)0) {
+        const s := summaries.asSlice()[idx];
+        if (s.kind != be.kind || !types.isCompatible(s.latestTy, be.ty, target, mode)) {
+          errorCount = errorCount + 1;
+          try diags.push((ReconcileDiag){
+            .kind = ReconcileDiagKind.BlockExternTypeConflict,
+            .isError = true,
+            .name = be.name,
+            .span = be.span,
+          });
+        }
+      }
+      // Check against earlier block-scope `extern` declarations across all bodies.
+      {
+        const prevSlice := seenBlockExterns.asSlice();
+        pi: usize = 0;
+        while (pi < prevSlice.len) {
+          if (prevSlice[pi].name == be.name) {
+            if (prevSlice[pi].kind != be.kind || !types.isCompatible(prevSlice[pi].ty, be.ty, target, mode)) {
+              errorCount = errorCount + 1;
+              try diags.push((ReconcileDiag){
+                .kind = ReconcileDiagKind.BlockExternTypeConflict,
+                .isError = true,
+                .name = be.name,
+                .span = be.span,
+              });
+            }
+            break;
+          }
+          pi = pi + (usize)1;
+        }
+      }
+      try seenBlockExterns.push(be);
+      ei = ei + (usize)1;
+    }
+    bi = bi + (usize)1;
+  }
+
+  return .Ok((UnitReconcilePlan){
+    .functions = functions,
+    .objects = objects,
+    .diags = diags,
+    .errorCount = errorCount,
+  });
+}
+
+/// Runs serial whole-unit reconciliation over `unit` and its checked `bodies` (§3.2).
+pub fn reconcileUnit(
+  a: AllocRef,
+  unit: &TypedUnit,
+  bodies: &[TypedBody],
+  types: &TypeArena,
+  idents: &IdentTable,
+  target: &CTarget,
+  mode: LanguageMode,
+) -> Result<UnitReconcilePlan, AllocError> {
+  emptyLabels := Vec<ByteBuf>.new(a);
+  return reconcileUnitWithLabels(a, unit, bodies, types, idents, emptyLabels.asSlice(), target, mode);
+}
+
+fn testLexToChunk(
+  a: AllocRef,
+  src: &[u8],
+  mode: LanguageMode,
+  idents: &mut IdentTable,
+  chunkPool: &mut ChunkPool,
+) -> Result<u32, AllocError> {
+  const tf := try TokenFile.lex(a, src, ContentHash.of(src), dialectFromMode(mode), idents);
+  const rawToks := tf.tokens.asSlice();
+  const idArr := tf.tokenIdents.asSlice();
+  const linesArr := tf.tokenLines.asSlice();
+  const colsArr := tf.tokenCols.asSlice();
+  ppToks := Vec<PpToken>.new(a);
+  text := ByteBuf.new(a);
+  locs := Vec<LineCol>.new(a);
+  i: usize = 0;
+  while (i < rawToks.len) {
+    const tk := rawToks[i];
+    if (tk.kind == Tok.TK_EOF) {
+      break;
+    }
+    const idVal := (i < idArr.len) ? idArr[i] : cident.NONE;
+    tStart: u32 = 0;
+    tLen: u32 = 0;
+    if (tk.kind != Tok.TK_IDENT) {
+      tStart = (u32)text.len();
+      const sp := tf.tokenBytes(i);
+      try text.pushBytes(sp);
+      tLen = (u32)sp.len;
+    }
+    try ppToks.push((PpToken){
+      .kind = tk.kind,
+      .flags = tk.flags,
+      .pad = 0,
+      .ident = idVal,
+      .textStart = tStart,
+      .textLen = tLen,
+    });
+    const ln := (i < linesArr.len) ? linesArr[i] : 1U;
+    const cl := (i < colsArr.len) ? colsArr[i] : 1U;
+    try locs.push((LineCol){ .line = ln, .col = cl });
+    i = i + (usize)1;
+  }
+  return chunkPool.addWithLocs(
+    ppToks,
+    text,
+    locs,
+    Vec<LineDirectiveMark>.new(a),
+    ByteBuf.new(a)
+  );
+}
+
+test "c.reconcile C23 inline/tentative/internal-ref/block-extern reconciliation and Darwin asm labels" {
+  a := testAlloc();
+  const mode := LanguageMode.defaultMode();
+  const linuxTarget := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  const darwinTarget := CTarget.forId(Id.Aarch64AppleDarwin);
+
+  // Case 1: Clean TU with external, static, pure inline, extern-inline, tentative + explicit globals,
+  // and GNU __asm("custom_sym") label renaming on Darwin (`\x01custom_sym`).
+  {
+    const src: &[u8] =
+    "static int s_helper(void) { return 7; }\n"
+    "inline int pure_inl(int x) { return x + 1; }\n"
+    "extern inline int ext_inl(int x) { return x + 2; }\n"
+    "int pub_fn(void) __asm(\"custom_pub\");\n"
+    "int pub_fn(void) { return s_helper() + pure_inl(1) + ext_inl(2); }\n"
+    "int tent_only;\n"
+    "int tent_merged;\n"
+    "int tent_merged = 42;\n"
+    "static int priv_obj = 9;\n";
+    idents := expectOk(IdentTable.new(a));
+    chunkPool := ChunkPool.new(a);
+    embedPool := EmbedPool.new(a);
+    const cid := expectOk(testLexToChunk(a, src, mode, &mut idents, &mut chunkPool));
+    const cids: [1]u32 = { cid };
+    session := expectOk(DeclSession.make(a, true));
+    const parsed := expectOk(parseTranslationUnit(
+      a,
+      cids[..],
+      mode,
+      &darwinTarget,
+      true,
+      ContentHash.of(src),
+      &mut session,
+      &chunkPool,
+      &embedPool,
+      &idents
+      ));
+    expectEqual(parsed.errorCount, 0ULL);
+
+    bodies := Vec<TypedBody>.new(a);
+    bodyScope := expectOk(BodyScope.new(a));
+    const bRecs := parsed.typed.bodies.asSlice();
+    bi: usize = 0;
+    while (bi < bRecs.len) {
+      const fDecl := parsed.typed.getDecl(bRecs[bi].declId);
+      const tb := expectOk(parseFunctionBody(
+        a,
+        cids[..],
+        &bRecs[bi],
+        fDecl,
+        &parsed.scope,
+        &mut bodyScope,
+        mode,
+        &darwinTarget,
+        true,
+        &mut session,
+        &chunkPool,
+        &embedPool,
+        &idents
+        ));
+      _ := expectOk(bodies.push(tb));
+      bi = bi + (usize)1;
+    }
+
+    const plan := expectOk(reconcileUnitWithLabels(
+      a,
+      &parsed.typed,
+      bodies.asSlice(),
+      &session.types,
+      &idents,
+      session.asmLabels.asSlice(),
+      &darwinTarget,
+      mode
+      ));
+    expectEqual(plan.errorCount, 0ULL);
+    expectEqual(plan.functions.len(), (usize)4);
+    expectEqual(plan.objects.len(), (usize)3);
+
+    const fns := plan.functions.asSlice();
+    expectTrue(fns[0].binding == SymbolBinding.Local);
+    expectTrue(fns[1].binding == SymbolBinding.InlineOnly);
+    expectEqual(fns[1].exportedSymbol.len(), (usize)0);
+    expectTrue(fns[2].binding == SymbolBinding.External);
+    expectTrue(fns[3].binding == SymbolBinding.External);
+    // Darwin prefixes GNU __asm("custom_pub") with `\x01`
+    const pubLink := fns[3].linkSymbol.asBytes();
+    expectEqual(pubLink.len, (usize)11);
+    expectEqual(pubLink[0], (u8)1);
+    expectStrEqual(pubLink[1..11], "custom_pub");
+
+    const objs := plan.objects.asSlice();
+    expectTrue(objs[0].isTentativeZero);
+    expectTrue(objs[0].exported);
+    expectFalse(objs[1].isTentativeZero);
+    expectTrue(objs[2].isInternal);
+    expectFalse(objs[2].exported);
+  }
+
+  // Case 2: Whole-unit error & warning diagnostics (C23 6.7.5p3, 6.7.4p7, 6.9p3, 6.9.3, block extern).
+  {
+    const badSrc: &[u8] =
+    "static int missing_internal(void);\n"
+    "static int s_var = 1;\n"
+    "inline int never_defined(int x);\n"
+    "inline int bad_inl(void) {\n"
+    "  static int mutable_local = 0;\n"
+    "  return mutable_local + s_var + missing_internal();\n"
+    "}\n"
+    "struct Opaque;\n"
+    "struct Opaque incomplete_tent;\n"
+    "int conflict_fn(void) {\n"
+    "  extern double tent_x;\n"
+    "  return 0;\n"
+    "}\n"
+    "int tent_x = 3;\n";
+    idents := expectOk(IdentTable.new(a));
+    chunkPool := ChunkPool.new(a);
+    embedPool := EmbedPool.new(a);
+    const cid := expectOk(testLexToChunk(a, badSrc, mode, &mut idents, &mut chunkPool));
+    const cids: [1]u32 = { cid };
+    session := expectOk(DeclSession.make(a, true));
+    const parsed := expectOk(parseTranslationUnit(
+      a,
+      cids[..],
+      mode,
+      &linuxTarget,
+      true,
+      ContentHash.of(badSrc),
+      &mut session,
+      &chunkPool,
+      &embedPool,
+      &idents
+      ));
+    bodies := Vec<TypedBody>.new(a);
+    bodyScope := expectOk(BodyScope.new(a));
+    const bRecs := parsed.typed.bodies.asSlice();
+    bi: usize = 0;
+    while (bi < bRecs.len) {
+      const fDecl := parsed.typed.getDecl(bRecs[bi].declId);
+      const tb := expectOk(parseFunctionBody(
+        a,
+        cids[..],
+        &bRecs[bi],
+        fDecl,
+        &parsed.scope,
+        &mut bodyScope,
+        mode,
+        &linuxTarget,
+        true,
+        &mut session,
+        &chunkPool,
+        &embedPool,
+        &idents
+        ));
+      _ := expectOk(bodies.push(tb));
+      bi = bi + (usize)1;
+    }
+
+    const plan := expectOk(reconcileUnit(
+      a,
+      &parsed.typed,
+      bodies.asSlice(),
+      &session.types,
+      &idents,
+      &linuxTarget,
+      mode
+      ));
+    expectTrue(plan.errorCount >= 5ULL);
+    sawUndefInt := false;
+    sawModStatic := false;
+    sawRefInt := false;
+    sawInlUndef := false;
+    sawIncTent := false;
+    sawBlkExt := false;
+    const ds := plan.diags.asSlice();
+    di: usize = 0;
+    while (di < ds.len) {
+      match ds[di].kind {
+        ReconcileDiagKind.UndefinedInternalLinkage => { sawUndefInt = true; },
+        ReconcileDiagKind.InlineDefModifiableStaticLocal => { sawModStatic = true; },
+        ReconcileDiagKind.InlineDefRefersToInternal => { sawRefInt = true; },
+        ReconcileDiagKind.InlineDeclNeverDefined => { sawInlUndef = true; },
+        ReconcileDiagKind.TentativeDefIncompleteType => { sawIncTent = true; },
+        ReconcileDiagKind.BlockExternTypeConflict => { sawBlkExt = true; },
+      };
+      di = di + (usize)1;
+    }
+    expectTrue(sawUndefInt);
+    expectTrue(sawModStatic);
+    expectTrue(sawRefInt);
+    expectTrue(sawInlUndef);
+    expectTrue(sawIncTent);
+    expectTrue(sawBlkExt);
+  }
+}

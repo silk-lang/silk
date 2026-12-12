@@ -1,0 +1,3502 @@
+//! Fast Bitset NLL Borrow Checker — Pass 2 (Origin Propagation & Backward NLL Liveness),
+//! Pass 3 (Single Forward Conflict & Escape Scan), and Top-Level Solver Entry Points
+//! (`lang.borrow_check.loans`).
+//!
+//! Covers two-phase borrows, auto-reborrowing, early-return Polonius NLL, `BorrowSigSummary`
+//! call sites with multi-lifetime `FieldOriginEdge` and `ParamStoreEdge` propagation,
+//! transitive out-param deref resolution, `L_env` stack-environment escape checking, and
+//! `V0075` `LifetimeMismatch` checking on both the single-`u64` fast path and the flat
+//! multi-word fallback.
+import lang.borrow_check.cfg {
+  BorrowBlock,
+  BorrowCfg,
+  BorrowCheckResult,
+  BorrowDiagKind,
+  BorrowFinding,
+  BorrowOp,
+  BorrowOpKind,
+  BorrowSigSummary,
+  FieldOriginEdge,
+  Loan,
+  LoanKind,
+  NO_FIELD,
+  NO_LOAN,
+  NO_PLACE,
+  NO_SIG,
+  NO_SLOT,
+  ParamStoreEdge,
+  PlaceNode,
+  ProjKind,
+  SolvedMeta,
+  allocZeroU64,
+  bit64,
+  elapsedNs,
+  isWeakUpdatePlace,
+  makeFinding,
+  mwClearList,
+  mwCopyListList,
+  mwCopyListSlice,
+  mwEquals,
+  mwFirstIntersectionBit,
+  mwFirstIntersectionBit3,
+  mwIsNonZero,
+  mwOrListList,
+  mwOrListSlice,
+  mwSetList,
+  mwTest,
+  mwZeroList,
+  placesOverlap,
+  prepareSolvedMeta,
+  wordsForCount,
+}
+import lang.borrow_check.init_drop { Pass1Output, runPass1Multi, runPass1Single }
+import lang.stmt { DropPlan }
+import lang.typed_tree { Span }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.num { ctz64 }
+import std.time { Instant }
+
+// =================================================================================================
+// 1. Transitive Deref Resolution & Cold-Path 3-Span Later-Use Helpers
+// =================================================================================================
+struct StoreDerefResolution {
+  targets: [16]u32,
+  count: usize,
+  escapesToCaller: bool,
+};
+
+/// Resolves the target place(s) pointed to by `dstDerefPlace` (`*p`, `**pp`, etc.) by walking its
+/// deref chain transitively through `curOrigin` loans (single-word path).
+/// Sets `escapesToCaller = true` if ANY pointer step is rooted in a function parameter or non-local loan.
+fn resolveStoreDerefTargetsSingle(
+  cfg: &BorrowCfg,
+  curOrigin: &[u64],
+  dstDerefPlace: u32,
+) -> StoreDerefResolution {
+  out := (StoreDerefResolution){ .targets = { 0 }, .count = 0, .escapesToCaller = false };
+  if (dstDerefPlace == NO_PLACE) {
+    return out;
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  dstNode := places[(usize)dstDerefPlace];
+  if (dstNode.isParam) {
+    out.escapesToCaller = true;
+  }
+  derefs := dstNode.derefCount;
+  if (derefs == 0) {
+    return out;
+  }
+  base: u32 = dstDerefPlace;
+  while (base != NO_PLACE && places[(usize)base].derefCount > 0) {
+    base = places[(usize)base].parent;
+  }
+  if (base == NO_PLACE) {
+    return out;
+  }
+  cur: [16]u32 = { 0 };
+  cur[0] = base;
+  curLen: usize = 1;
+  step: u16 = 0;
+  while (step < derefs && step < 8) {
+    nxt: [16]u32 = { 0 };
+    nxtLen: usize = 0;
+    ci: usize = 0;
+    while (ci < curLen) {
+      cp := cur[ci];
+      cn := places[(usize)cp];
+      if (cn.isParam) {
+        out.escapesToCaller = true;
+      }
+      if (cn.originSlot != NO_SLOT) {
+        mask: u64 = curOrigin[(usize)cn.originSlot];
+        while (mask != 0) {
+          lid := ctz64(mask);
+          mask = mask & (mask - 1);
+          ln := loans[(usize)lid];
+          if (!ln.isLocal) {
+            out.escapesToCaller = true;
+          }
+          if (ln.place != NO_PLACE) {
+            if (places[(usize)ln.place].isParam) {
+              out.escapesToCaller = true;
+            }
+            if (nxtLen < 16) {
+              dup: bool = false;
+              di: usize = 0;
+              while (di < nxtLen) {
+                if (nxt[di] == ln.place) {
+                  dup = true;
+                  break;
+                }
+                di = di + 1;
+              }
+              if (!dup) {
+                nxt[nxtLen] = ln.place;
+                nxtLen = nxtLen + 1;
+              }
+            }
+          }
+        }
+      }
+      ci = ci + 1;
+    }
+    ki: usize = 0;
+    while (ki < nxtLen) {
+      cur[ki] = nxt[ki];
+      ki = ki + 1;
+    }
+    curLen = nxtLen;
+    step = step + 1;
+  }
+  ti: usize = 0;
+  while (ti < curLen) {
+    out.targets[ti] = cur[ti];
+    ti = ti + 1;
+  }
+  out.count = curLen;
+  return out;
+}
+
+/// Transitive deref target resolver for multi-word `curOrigin` (`nLoans > 64`).
+fn resolveStoreDerefTargetsMulti(
+  cfg: &BorrowCfg,
+  lWords: usize,
+  curOrigin: &[u64],
+  dstDerefPlace: u32,
+) -> StoreDerefResolution {
+  out := (StoreDerefResolution){ .targets = { 0 }, .count = 0, .escapesToCaller = false };
+  if (dstDerefPlace == NO_PLACE) {
+    return out;
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  dstNode := places[(usize)dstDerefPlace];
+  if (dstNode.isParam) {
+    out.escapesToCaller = true;
+  }
+  derefs := dstNode.derefCount;
+  if (derefs == 0) {
+    return out;
+  }
+  base: u32 = dstDerefPlace;
+  while (base != NO_PLACE && places[(usize)base].derefCount > 0) {
+    base = places[(usize)base].parent;
+  }
+  if (base == NO_PLACE) {
+    return out;
+  }
+  cur: [16]u32 = { 0 };
+  cur[0] = base;
+  curLen: usize = 1;
+  step: u16 = 0;
+  while (step < derefs && step < 8) {
+    nxt: [16]u32 = { 0 };
+    nxtLen: usize = 0;
+    ci: usize = 0;
+    while (ci < curLen) {
+      cp := cur[ci];
+      cn := places[(usize)cp];
+      if (cn.isParam) {
+        out.escapesToCaller = true;
+      }
+      if (cn.originSlot != NO_SLOT) {
+        baseW := (usize)cn.originSlot * lWords;
+        w: usize = 0;
+        while (w < lWords) {
+          mask: u64 = curOrigin[baseW + w];
+          while (mask != 0) {
+            lid := ((u32)(w * 64)) + ctz64(mask);
+            mask = mask & (mask - 1);
+            ln := loans[(usize)lid];
+            if (!ln.isLocal) {
+              out.escapesToCaller = true;
+            }
+            if (ln.place != NO_PLACE) {
+              if (places[(usize)ln.place].isParam) {
+                out.escapesToCaller = true;
+              }
+              if (nxtLen < 16) {
+                dup: bool = false;
+                di: usize = 0;
+                while (di < nxtLen) {
+                  if (nxt[di] == ln.place) {
+                    dup = true;
+                    break;
+                  }
+                  di = di + 1;
+                }
+                if (!dup) {
+                  nxt[nxtLen] = ln.place;
+                  nxtLen = nxtLen + 1;
+                }
+              }
+            }
+          }
+          w = w + 1;
+        }
+      }
+      ci = ci + 1;
+    }
+    ki: usize = 0;
+    while (ki < nxtLen) {
+      cur[ki] = nxt[ki];
+      ki = ki + 1;
+    }
+    curLen = nxtLen;
+    step = step + 1;
+  }
+  ti: usize = 0;
+  while (ti < curLen) {
+    out.targets[ti] = cur[ti];
+    ti = ti + 1;
+  }
+  out.count = curLen;
+  return out;
+}
+
+/// Returns `true` iff `op` directly uses `targetPlace` (or its pointer ancestor / call args).
+fn opUsesPlace(cfg: &BorrowCfg, op: &BorrowOp, targetPlace: u32) -> bool {
+  if (targetPlace == NO_PLACE) {
+    return false;
+  }
+  places := cfg.places.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  checkP := op.srcPlace;
+  if (checkP == targetPlace) {
+    return true;
+  }
+  if (checkP != NO_PLACE) {
+    anc: u32 = places[(usize)checkP].parent;
+    while (anc != NO_PLACE) {
+      if (anc == targetPlace) {
+        return true;
+      }
+      anc = places[(usize)anc].parent;
+    }
+  }
+  if (op.dstPlace != NO_PLACE && places[(usize)op.dstPlace].derefCount > 0) {
+    anc: u32 = places[(usize)op.dstPlace].parent;
+    while (anc != NO_PLACE) {
+      if (anc == targetPlace) {
+        return true;
+      }
+      anc = places[(usize)anc].parent;
+    }
+  }
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    if (argsAll[(usize)(op.argsStart + ai)] == targetPlace) {
+      return true;
+    }
+    ai = ai + 1;
+  }
+  return false;
+}
+
+/// Cold-path helper (called ONLY when a Pass 3 conflict fires — zero hot-path overhead!):
+/// finds the `Span` of the next reachable use of any live slot holding `conflictLoanId`.
+fn findLaterUseSpanSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  curOrigin: &[u64],
+  blockId: u32,
+  afterOpIdx: usize,
+  liveSlots: u64,
+  conflictLoanId: u32,
+) -> Span {
+  lBit := bit64(conflictLoanId);
+  slotToPlace := meta.slotToPlace.asSlice();
+  holders: [16]u32 = { 0 };
+  hCount: usize = 0;
+  m: u64 = liveSlots;
+  while (m != 0 && hCount < 16) {
+    s := ctz64(m);
+    m = m & (m - 1);
+    if ((curOrigin[(usize)s] & lBit) != 0) {
+      holders[hCount] = slotToPlace[(usize)s];
+      hCount = hCount + 1;
+    }
+  }
+  if (hCount == 0) {
+    return Span.empty();
+  }
+  blocks := cfg.blocks.asSlice();
+  ops := blocks[(usize)blockId].ops.asSlice();
+  k: usize = afterOpIdx + 1;
+  while (k < ops.len) {
+    hi: usize = 0;
+    while (hi < hCount) {
+      if (opUsesPlace(cfg, &ops[k], holders[hi])) {
+        return ops[k].span;
+      }
+      hi = hi + 1;
+    }
+    k = k + 1;
+  }
+  q: [32]u32 = { 0 };
+  qHead: usize = 0;
+  qTail: usize = 0;
+  succs := blocks[(usize)blockId].succs.asSlice();
+  si: usize = 0;
+  while (si < succs.len && qTail < 32) {
+    q[qTail] = succs[si];
+    qTail = qTail + 1;
+    si = si + 1;
+  }
+  while (qHead < qTail) {
+    nb := q[qHead];
+    qHead = qHead + 1;
+    nOps := blocks[(usize)nb].ops.asSlice();
+    oi: usize = 0;
+    while (oi < nOps.len) {
+      hi: usize = 0;
+      while (hi < hCount) {
+        if (opUsesPlace(cfg, &nOps[oi], holders[hi])) {
+          return nOps[oi].span;
+        }
+        hi = hi + 1;
+      }
+      oi = oi + 1;
+    }
+    nSuccs := blocks[(usize)nb].succs.asSlice();
+    ns: usize = 0;
+    while (ns < nSuccs.len && qTail < 32) {
+      cand := nSuccs[ns];
+      seen: bool = false;
+      qi: usize = 0;
+      while (qi < qTail) {
+        if (q[qi] == cand) {
+          seen = true;
+          break;
+        }
+        qi = qi + 1;
+      }
+      if (!seen && cand != blockId) {
+        q[qTail] = cand;
+        qTail = qTail + 1;
+      }
+      ns = ns + 1;
+    }
+  }
+  return Span.empty();
+}
+
+/// Cold-path 3-span `laterUseSpan` finder for multi-word Pass 3 conflicts.
+fn findLaterUseSpanMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  liveBase: usize,
+  blockId: u32,
+  afterOpIdx: usize,
+  conflictLoanId: u32,
+) -> Span {
+  slotToPlace := meta.slotToPlace.asSlice();
+  holders: [16]u32 = { 0 };
+  hCount: usize = 0;
+  sw: usize = 0;
+  while (sw < sWords && hCount < 16) {
+    m: u64 = lbSlice[liveBase + sw];
+    while (m != 0 && hCount < 16) {
+      s := sw * 64 + (usize)ctz64(m);
+      m = m & (m - 1);
+      if (mwTest(curOrigin, s * lWords, conflictLoanId)) {
+        holders[hCount] = slotToPlace[s];
+        hCount = hCount + 1;
+      }
+    }
+    sw = sw + 1;
+  }
+  if (hCount == 0) {
+    return Span.empty();
+  }
+  blocks := cfg.blocks.asSlice();
+  ops := blocks[(usize)blockId].ops.asSlice();
+  k: usize = afterOpIdx + 1;
+  while (k < ops.len) {
+    hi: usize = 0;
+    while (hi < hCount) {
+      if (opUsesPlace(cfg, &ops[k], holders[hi])) {
+        return ops[k].span;
+      }
+      hi = hi + 1;
+    }
+    k = k + 1;
+  }
+  return Span.empty();
+}
+
+/// Extra resolved field-use edge for `Call` ops with `FieldOriginEdge` (links `dstTargetSlot`
+/// liveness back to `srcFieldSlot`, e.g. `getConfig(&ctx)` keeping `ctx.config` live).
+struct CallFieldUseEdge {
+  blockId: u32,
+  opIdx: u32,
+  dstSlot: u32,
+  srcFieldSlot: u32,
+};
+
+fn isStrongDefKillOp(kind: BorrowOpKind) -> bool {
+  return match kind {
+    BorrowOpKind.Init => true,
+    BorrowOpKind.Write => true,
+    BorrowOpKind.BorrowShared => true,
+    BorrowOpKind.BorrowMut => true,
+    BorrowOpKind.BorrowTwoPhase => true,
+    BorrowOpKind.ReborrowShared => true,
+    BorrowOpKind.ReborrowMut => true,
+    BorrowOpKind.Move => true,
+    BorrowOpKind.AssignOrigin => true,
+    BorrowOpKind.Call => true,
+    BorrowOpKind.ClosurePack => true,
+    BorrowOpKind.EffectPack => true,
+    _ => false,
+  };
+}
+
+// =================================================================================================
+// 2. Single-Word Pass 2 (Origin Propagation + Backward NLL Liveness) & Pass 3 (Conflict & Escape)
+// =================================================================================================
+/// Collects origin loans of `place` plus all its storage-descendant slots (single-word).
+fn collectFullOriginSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  curOrigin: &[u64],
+  place: u32,
+) -> u64 {
+  if (place == NO_PLACE) {
+    return 0;
+  }
+  places := cfg.places.asSlice();
+  pu := (usize)place;
+  mask: u64 = 0;
+  pSlot := places[pu].originSlot;
+  if (pSlot != NO_SLOT) {
+    mask = curOrigin[(usize)pSlot];
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[pu];
+  dLen := meta.placeDescSlotsLen.asSlice()[pu];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    mask = mask | curOrigin[(usize)dSlots[(usize)(dStart + k)]];
+    k = k + 1;
+  }
+  return mask;
+}
+
+fn setSlotOriginSingle(curOrigin: &mut Vec<u64>, idx: usize, val: u64, weak: bool) {
+  sl := curOrigin.asMutSlice();
+  sl[idx] = weak ? (sl[idx] | val) : val;
+}
+
+/// Copies origin of `srcPlace` (and its child struct field slots, if any) into `dstPlace` on the
+/// single-word fast path.
+fn copyPlaceOriginsSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  curOrigin: &mut Vec<u64>,
+  dstPlace: u32,
+  srcPlace: u32,
+  weakUpdate: bool,
+) {
+  if (dstPlace == NO_PLACE || srcPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  dSlot := places[(usize)dstPlace].originSlot;
+  sSlot := places[(usize)srcPlace].originSlot;
+  if (dSlot != NO_SLOT) {
+    sv: u64 = 0;
+    if (sSlot != NO_SLOT) {
+      sv = curOrigin.asSlice()[(usize)sSlot];
+    }
+    du := (usize)dSlot;
+    coMut := curOrigin.asMutSlice();
+    coMut[du] = weakUpdate ? (coMut[du] | sv) : sv;
+  }
+  // Propagate per-field/element origins; fold unmatched child origins into `dstPlace`'s root slot
+  // so fresh return temps, match results, and unprojected wrappers never drop nested borrow loans.
+  firstChild := cfg.placeFirstChild.asSlice();
+  nextSib := cfg.placeNextSibling.asSlice();
+  ch: u32 = firstChild[(usize)srcPlace];
+  while (ch != NO_PLACE) {
+    chNode := places[(usize)ch];
+    if (chNode.projKind != ProjKind.Deref) {
+      dChild := cfg.findChild(dstPlace, chNode.projKind, chNode.fieldIdx);
+      if (dChild != NO_PLACE) {
+        copyPlaceOriginsSingle(cfg, meta, curOrigin, dChild, ch, weakUpdate);
+      } else if (dSlot != NO_SLOT) {
+        chOrig := collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), ch);
+        if (chOrig != 0) {
+          du := (usize)dSlot;
+          coMut := curOrigin.asMutSlice();
+          coMut[du] = coMut[du] | chOrig;
+        }
+      }
+    }
+    ch = nextSib[(usize)ch];
+  }
+}
+
+fn clearPlaceAndDescOriginSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  curOrigin: &mut Vec<u64>,
+  place: u32,
+) {
+  places := cfg.places.asSlice();
+  if (place == NO_PLACE || places[(usize)place].derefCount != 0) {
+    return;
+  }
+  pu := (usize)place;
+  slot := places[pu].originSlot;
+  coMut := curOrigin.asMutSlice();
+  if (slot != NO_SLOT) {
+    coMut[(usize)slot] = 0;
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[pu];
+  dLen := meta.placeDescSlotsLen.asSlice()[pu];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    ds := (usize)dSlots[(usize)(dStart + k)];
+    coMut[ds] = 0;
+    k = k + 1;
+  }
+}
+
+fn stepOriginSingleBorrow(
+  places: &[PlaceNode],
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut u64,
+  activateMode: i32,
+) {
+  if (op.dstPlace == NO_PLACE || op.loanId == NO_LOAN) {
+    return;
+  }
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  b := bit64(op.loanId);
+  if (dSlot != NO_SLOT) {
+    weak := isWeakUpdatePlace(places, op.dstPlace);
+    setSlotOriginSingle(curOrigin, (usize)dSlot, b, weak);
+  }
+  if (activateMode > 0) {
+    *curActivated = *curActivated | b;
+  } else if (activateMode < 0) {
+    // Reserved (NOT activated yet!): clear bit in curActivated.
+    *curActivated = *curActivated & (~b);
+  }
+}
+
+fn stepOriginSingleActivate(
+  places: &[PlaceNode],
+  op: &BorrowOp,
+  curOrigin: &Vec<u64>,
+  curActivated: &mut u64,
+) {
+  if (op.loanId != NO_LOAN) {
+    *curActivated = *curActivated | bit64(op.loanId);
+  }
+  if (op.srcPlace != NO_PLACE) {
+    sSlot := places[(usize)op.srcPlace].originSlot;
+    if (sSlot != NO_SLOT) {
+      *curActivated = *curActivated | curOrigin.asSlice()[(usize)sSlot];
+    }
+  }
+}
+
+fn stepOriginSingleReborrow(
+  places: &[PlaceNode],
+  op: &BorrowOp,
+  isMut: bool,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut u64,
+) {
+  if (op.dstPlace == NO_PLACE || op.loanId == NO_LOAN) {
+    return;
+  }
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  sOrig: u64 = 0;
+  if (op.srcPlace != NO_PLACE) {
+    ss := places[(usize)op.srcPlace].originSlot;
+    if (ss != NO_SLOT) {
+      sOrig = curOrigin.asSlice()[(usize)ss];
+    }
+  }
+  b := bit64(op.loanId);
+  val := sOrig | b;
+  if (dSlot != NO_SLOT) {
+    weak := isWeakUpdatePlace(places, op.dstPlace);
+    setSlotOriginSingle(curOrigin, (usize)dSlot, val, weak);
+  }
+  if (isMut) {
+    *curActivated = *curActivated | b;
+  }
+}
+
+fn stepOriginSingleStoreOutParam(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+) {
+  if (op.dstPlace == NO_PLACE || op.srcPlace == NO_PLACE) {
+    return;
+  }
+  copyPlaceOriginsSingle(cfg, meta, curOrigin, op.dstPlace, op.srcPlace, true);
+  resolved := resolveStoreDerefTargetsSingle(cfg, curOrigin.asSlice(), op.dstPlace);
+  ti: usize = 0;
+  while (ti < resolved.count) {
+    copyPlaceOriginsSingle(cfg, meta, curOrigin, resolved.targets[ti], op.srcPlace, true);
+    ti = ti + 1;
+  }
+}
+
+fn stepOriginSingleCallFieldEdges(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  sig: &BorrowSigSummary,
+  curOrigin: &mut Vec<u64>,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  fieldEdges := cfg.fieldOriginEdges.asSlice();
+
+  fi: u32 = 0;
+  while (fi < sig.fieldEdgesLen) {
+    edge: FieldOriginEdge = fieldEdges[(usize)(sig.fieldEdgesStart + fi)];
+    foundField: u32 = edge.dstFieldIdx == NO_FIELD
+      ? op.dstPlace
+      : cfg.findChild(op.dstPlace, ProjKind.Field, edge.dstFieldIdx);
+    targetPlace := foundField != NO_PLACE ? foundField : op.dstPlace;
+    srcIdx := (u32)edge.srcParamIdx;
+    if (targetPlace != NO_PLACE && srcIdx < op.argCount) {
+      tSlot := places[(usize)targetPlace].originSlot;
+      argPlace := argsAll[(usize)(op.argsStart + srcIdx)];
+      if (tSlot != NO_SLOT && argPlace != NO_PLACE) {
+        edgeOrig: u64 = 0;
+        if (edge.srcFieldIdx == NO_FIELD) {
+          edgeOrig = collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), argPlace);
+          aSlot := places[(usize)argPlace].originSlot;
+          if (aSlot != NO_SLOT && recordFieldUses) {
+            try fieldUses.push(
+              (CallFieldUseEdge){
+              .blockId = blockId,
+              .opIdx = opIdx,
+              .dstSlot = tSlot,
+              .srcFieldSlot = aSlot,
+            }
+            );
+          }
+        } else {
+          // Direct field on argPlace (by-value struct arg).
+          directField := cfg.findChild(argPlace, ProjKind.Field, edge.srcFieldIdx);
+          if (directField != NO_PLACE) {
+            dfSlot := places[(usize)directField].originSlot;
+            if (dfSlot != NO_SLOT) {
+              edgeOrig = edgeOrig | curOrigin.asSlice()[(usize)dfSlot];
+              if (recordFieldUses) {
+                try fieldUses.push(
+                  (CallFieldUseEdge){
+                  .blockId = blockId,
+                  .opIdx = opIdx,
+                  .dstSlot = tSlot,
+                  .srcFieldSlot = dfSlot,
+                }
+                );
+              }
+            }
+          }
+          // Indirect field through reference argPlace (`&ctx` -> `ctx.field`).
+          aSlot := places[(usize)argPlace].originSlot;
+          if (aSlot != NO_SLOT) {
+            aLoans: u64 = curOrigin.asSlice()[(usize)aSlot];
+            while (aLoans != 0) {
+              lid := ctz64(aLoans);
+              aLoans = aLoans & (aLoans - 1);
+              lp := loans[(usize)lid].place;
+              indField := cfg.findChild(lp, ProjKind.Field, edge.srcFieldIdx);
+              if (indField != NO_PLACE) {
+                ifSlot := places[(usize)indField].originSlot;
+                if (ifSlot != NO_SLOT) {
+                  edgeOrig = edgeOrig | curOrigin.asSlice()[(usize)ifSlot];
+                  if (recordFieldUses) {
+                    try fieldUses.push(
+                      (CallFieldUseEdge){
+                      .blockId = blockId,
+                      .opIdx = opIdx,
+                      .dstSlot = tSlot,
+                      .srcFieldSlot = ifSlot,
+                    }
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+        tu := (usize)tSlot;
+        if (edge.dstFieldIdx == NO_FIELD || targetPlace == op.dstPlace) {
+          setSlotOriginSingle(curOrigin, tu, edgeOrig, true);
+        } else {
+          weak := isWeakUpdatePlace(places, targetPlace);
+          setSlotOriginSingle(curOrigin, tu, edgeOrig, weak);
+        }
+      }
+    }
+    fi = fi + 1;
+  }
+  return .Ok(true);
+}
+
+fn stepOriginSingleCall(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut u64,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  if (op.sigIdx == NO_SIG) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  sig := cfg.sigs.asSlice()[(usize)op.sigIdx];
+
+  // Activate two-phase borrow args at call site.
+  actMask: u64 = sig.activateArgMask;
+  while (actMask != 0) {
+    ai := ctz64(actMask);
+    actMask = actMask & (actMask - 1);
+    if (ai < op.argCount) {
+      ap := argsAll[(usize)(op.argsStart + ai)];
+      if (ap != NO_PLACE) {
+        aSlot := places[(usize)ap].originSlot;
+        if (aSlot != NO_SLOT) {
+          *curActivated = *curActivated | curOrigin.asSlice()[(usize)aSlot];
+        }
+      }
+    }
+  }
+
+  // Compute primary return origin from `returnOriginMask`.
+  if (op.dstPlace != NO_PLACE) {
+    dSlot := places[(usize)op.dstPlace].originSlot;
+    retOrig: u64 = 0;
+    rMask: u64 = sig.returnOriginMask;
+    while (rMask != 0) {
+      ai := ctz64(rMask);
+      rMask = rMask & (rMask - 1);
+      if (ai < op.argCount) {
+        ap := argsAll[(usize)(op.argsStart + ai)];
+        if (ap != NO_PLACE) {
+          retOrig = retOrig | collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), ap);
+        }
+      }
+    }
+    if (dSlot != NO_SLOT) {
+      weak := isWeakUpdatePlace(places, op.dstPlace);
+      setSlotOriginSingle(curOrigin, (usize)dSlot, retOrig, weak);
+    }
+    // Apply multi-lifetime `FieldOriginEdge` mappings (e.g. `RequestCtx<'cfg, 'req>`).
+    if (sig.fieldEdgesLen > 0) {
+      _ := try stepOriginSingleCallFieldEdges(cfg, meta, blockId, opIdx, op, &sig, curOrigin, recordFieldUses, fieldUses);
+    }
+  }
+
+  // Apply `paramStoreEdges` (`*args[dst] <- args[src]`).
+  storeEdges := cfg.paramStoreEdges.asSlice();
+  si: u32 = 0;
+  while (si < sig.storeEdgesLen) {
+    se: ParamStoreEdge = storeEdges[(usize)(sig.storeEdgesStart + si)];
+    dIdx := (u32)se.dstParamIdx;
+    sIdx := (u32)se.srcParamIdx;
+    if (dIdx < op.argCount && sIdx < op.argCount) {
+      dArg := argsAll[(usize)(op.argsStart + dIdx)];
+      sArg := argsAll[(usize)(op.argsStart + sIdx)];
+      derefDst := cfg.findChild(dArg, ProjKind.Deref, 0);
+      if (derefDst != NO_PLACE && sArg != NO_PLACE) {
+        copyPlaceOriginsSingle(cfg, meta, curOrigin, derefDst, sArg, true);
+      }
+    }
+    si = si + 1;
+  }
+  return .Ok(true);
+}
+
+fn stepOriginSinglePack(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+) {
+  if (op.dstPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  if (dSlot == NO_SLOT) {
+    return;
+  }
+  argsAll := cfg.callArgs.asSlice();
+  orig: u64 = op.loanId != NO_LOAN ? bit64(op.loanId) : 0;
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    ap := argsAll[(usize)(op.argsStart + ai)];
+    if (ap != NO_PLACE) {
+      orig = orig | collectFullOriginSingle(cfg, meta, curOrigin.asSlice(), ap);
+    }
+    ai = ai + 1;
+  }
+  weak := isWeakUpdatePlace(places, op.dstPlace);
+  setSlotOriginSingle(curOrigin, (usize)dSlot, orig, weak);
+}
+
+/// Applies one single-word forward origin + activation step for `op`.
+fn stepOriginSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut u64,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  match op.kind {
+    BorrowOpKind.Init | BorrowOpKind.Write => {
+      clearPlaceAndDescOriginSingle(cfg, meta, curOrigin, op.dstPlace);
+    },
+    BorrowOpKind.BorrowShared => {
+      stepOriginSingleBorrow(places, op, curOrigin, curActivated, 0);
+    },
+    BorrowOpKind.BorrowMut => {
+      stepOriginSingleBorrow(places, op, curOrigin, curActivated, 1);
+    },
+    BorrowOpKind.BorrowTwoPhase => {
+      stepOriginSingleBorrow(places, op, curOrigin, curActivated, -1);
+    },
+    BorrowOpKind.ActivateLoan => {
+      stepOriginSingleActivate(places, op, &*curOrigin, curActivated);
+    },
+    BorrowOpKind.ReborrowShared => {
+      stepOriginSingleReborrow(places, op, false, curOrigin, curActivated);
+    },
+    BorrowOpKind.ReborrowMut => {
+      stepOriginSingleReborrow(places, op, true, curOrigin, curActivated);
+    },
+    BorrowOpKind.Move | BorrowOpKind.AssignOrigin => {
+      if (op.dstPlace != NO_PLACE && op.srcPlace != NO_PLACE) {
+        weak := isWeakUpdatePlace(places, op.dstPlace);
+        copyPlaceOriginsSingle(cfg, meta, curOrigin, op.dstPlace, op.srcPlace, weak);
+      }
+    },
+    BorrowOpKind.StoreOutParam => {
+      stepOriginSingleStoreOutParam(cfg, meta, op, curOrigin);
+    },
+    BorrowOpKind.Call => {
+      _ := try stepOriginSingleCall(cfg, meta, blockId, opIdx, op, curOrigin, curActivated, recordFieldUses, fieldUses);
+    },
+    BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+      stepOriginSinglePack(cfg, meta, op, curOrigin);
+    },
+    BorrowOpKind.StorageDead => {
+      clearPlaceAndDescOriginSingle(cfg, meta, curOrigin, op.srcPlace);
+    },
+    BorrowOpKind.Read | BorrowOpKind.Return => {},
+  }
+  return .Ok(true);
+}
+
+fn addUsePlaceSingle(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  p: u32,
+  cur: u64,
+  includeSubtree: bool,
+) -> u64 {
+  if (p == NO_PLACE) {
+    return cur;
+  }
+  res: u64 = cur;
+  pu := (usize)p;
+  ps := places[pu].originSlot;
+  if (ps != NO_SLOT) {
+    res = res | bit64(ps);
+  }
+  if (includeSubtree) {
+    k: u32 = 0;
+    while (k < dLenArr[pu]) {
+      res = res | bit64(dSlotsArr[(usize)(dStartArr[pu] + k)]);
+      k = k + 1;
+    }
+  }
+  anc: u32 = places[pu].parent;
+  while (anc != NO_PLACE) {
+    au := (usize)anc;
+    aSlot := places[au].originSlot;
+    if (aSlot != NO_SLOT && places[pu].derefCount > places[au].derefCount) {
+      res = res | bit64(aSlot);
+    }
+    anc = places[au].parent;
+  }
+  return res;
+}
+
+fn killStrongDefSingle(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  dstPlace: u32,
+  curLive: u64,
+) -> u64 {
+  live: u64 = curLive;
+  du := (usize)dstPlace;
+  dSlot := places[du].originSlot;
+  if (dSlot != NO_SLOT) {
+    live = live & (~bit64(dSlot));
+  }
+  k: u32 = 0;
+  while (k < dLenArr[du]) {
+    cs := dSlotsArr[(usize)(dStartArr[du] + k)];
+    live = live & (~bit64(cs));
+    k = k + 1;
+  }
+  return live;
+}
+
+fn stepLivenessStorageDeadSingle(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  p1: &Pass1Output,
+  blockId: u32,
+  opIdx: u32,
+  srcPlace: u32,
+  curLive: u64,
+) -> u64 {
+  live: u64 = curLive;
+  su := (usize)srcPlace;
+  sSlot := places[su].originSlot;
+  opFlatIdx := p1.blockOpBase.asSlice()[(usize)blockId] + (usize)opIdx;
+  dropActiveSlice := p1.dropOpActive.asSlice();
+  dropActive := opFlatIdx < dropActiveSlice.len && dropActiveSlice[opFlatIdx];
+  if (dropActive) {
+    if (sSlot != NO_SLOT) {
+      live = live | bit64(sSlot);
+    }
+    k: u32 = 0;
+    while (k < dLenArr[su]) {
+      live = live | bit64(dSlotsArr[(usize)(dStartArr[su] + k)]);
+      k = k + 1;
+    }
+  } else {
+    if (sSlot != NO_SLOT) {
+      live = live & (~bit64(sSlot));
+    }
+    k: u32 = 0;
+    while (k < dLenArr[su]) {
+      live = live & (~bit64(dSlotsArr[(usize)(dStartArr[su] + k)]));
+      k = k + 1;
+    }
+  }
+  return live;
+}
+
+fn stepLivenessCallSingle(
+  cfg: &BorrowCfg,
+  places: &[PlaceNode],
+  argsAll: &[u32],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  fieldUses: &[CallFieldUseEdge],
+  liveAfter: u64,
+  curLive: u64,
+) -> u64 {
+  live: u64 = curLive;
+  hasFieldEdges := op.sigIdx != NO_SIG && cfg.sigs.asSlice()[(usize)op.sigIdx].fieldEdgesLen > 0;
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    ap := argsAll[(usize)(op.argsStart + ai)];
+    live = addUsePlaceSingle(places, dStartArr, dLenArr, dSlotsArr, ap, live, !hasFieldEdges);
+    ai = ai + 1;
+  }
+  fi: usize = 0;
+  while (fi < fieldUses.len) {
+    fe := fieldUses[fi];
+    if (fe.blockId == blockId && fe.opIdx == opIdx) {
+      if ((liveAfter & bit64(fe.dstSlot)) != 0) {
+        live = live | bit64(fe.srcFieldSlot);
+      }
+    }
+    fi = fi + 1;
+  }
+  return live;
+}
+
+fn stepLivenessPackSingle(
+  places: &[PlaceNode],
+  argsAll: &[u32],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  op: &BorrowOp,
+  curLive: u64,
+) -> u64 {
+  live: u64 = curLive;
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    live = addUsePlaceSingle(places, dStartArr, dLenArr, dSlotsArr, argsAll[(usize)(op.argsStart + ai)], live, true);
+    ai = ai + 1;
+  }
+  return live;
+}
+
+/// Computes the slot mask killed and used by `op` for backward NLL liveness (single-word path).
+fn stepLivenessBackwardSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  fieldUses: &[CallFieldUseEdge],
+  liveAfter: u64,
+) -> u64 {
+  places := cfg.places.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  dStartArr := meta.placeDescSlotsStart.asSlice();
+  dLenArr := meta.placeDescSlotsLen.asSlice();
+  dSlotsArr := meta.placeDescSlots.asSlice();
+
+  live: u64 = liveAfter;
+
+  if (isStrongDefKillOp(op.kind) && op.dstPlace != NO_PLACE && !isWeakUpdatePlace(places, op.dstPlace)) {
+    live = killStrongDefSingle(places, dStartArr, dLenArr, dSlotsArr, op.dstPlace, live);
+  }
+
+  if (
+    op.kind == BorrowOpKind.StorageDead
+    && op.srcPlace != NO_PLACE
+    && places[(usize)op.srcPlace].derefCount == 0
+  ) {
+    return stepLivenessStorageDeadSingle(places, dStartArr, dLenArr, dSlotsArr, p1, blockId, opIdx, op.srcPlace, live);
+  }
+
+  if (op.dstPlace != NO_PLACE && places[(usize)op.dstPlace].derefCount > 0) {
+    anc: u32 = places[(usize)op.dstPlace].parent;
+    while (anc != NO_PLACE) {
+      au := (usize)anc;
+      aSlot := places[au].originSlot;
+      if (aSlot != NO_SLOT) {
+        live = live | bit64(aSlot);
+      }
+      anc = places[au].parent;
+    }
+  }
+
+  match op.kind {
+    BorrowOpKind.Read | BorrowOpKind.Move | BorrowOpKind.AssignOrigin | BorrowOpKind.Return | BorrowOpKind.StoreOutParam => {
+      live = addUsePlaceSingle(places, dStartArr, dLenArr, dSlotsArr, op.srcPlace, live, true);
+    },
+    BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase | BorrowOpKind.ActivateLoan | BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+      live = addUsePlaceSingle(places, dStartArr, dLenArr, dSlotsArr, op.srcPlace, live, false);
+    },
+    BorrowOpKind.Call => {
+      live = stepLivenessCallSingle(cfg, places, argsAll, dStartArr, dLenArr, dSlotsArr, blockId, opIdx, op, fieldUses, liveAfter, live);
+    },
+    BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+      live = stepLivenessPackSingle(places, argsAll, dStartArr, dLenArr, dSlotsArr, op, live);
+    },
+    BorrowOpKind.Init | BorrowOpKind.Write | BorrowOpKind.StorageDead => {},
+  }
+  return live;
+}
+
+/// Computes `liveLoans = union_{s in liveSlots} curOrigin[s]` using sparse `ctz64` scan.
+fn computeLiveLoansSingle(liveSlots: u64, curOrigin: &[u64]) -> u64 {
+  loans: u64 = 0;
+  m: u64 = liveSlots;
+  while (m != 0) {
+    s := ctz64(m);
+    m = m & (m - 1);
+    loans = loans | curOrigin[(usize)s];
+  }
+  return loans;
+}
+
+/// Checks if any loan in `loanMask` is a local-stack or stack-env loan and records the escape.
+fn checkEscapeMaskSingle(
+  loans: &[Loan],
+  allowedReturnParamMask: u64,
+  loanMask: u64,
+  placeId: u32,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  isOutParamStore: bool,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  envLoan: u32 = NO_LOAN;
+  localLoan: u32 = NO_LOAN;
+  ltMismatchLoan: u32 = NO_LOAN;
+  m: u64 = loanMask;
+  while (m != 0) {
+    lid := ctz64(m);
+    m = m & (m - 1);
+    ln := loans[(usize)lid];
+    if (ln.isStackEnv) {
+      if (envLoan == NO_LOAN) {
+        envLoan = lid;
+      }
+    } else if (ln.isLocal) {
+      if (localLoan == NO_LOAN) {
+        localLoan = lid;
+      }
+    } else if (!isOutParamStore && ln.paramIdx != ~(u16)0 && (u32)ln.paramIdx < 64) {
+      if ((allowedReturnParamMask & bit64((u32)ln.paramIdx)) == 0) {
+        if (ltMismatchLoan == NO_LOAN) {
+          ltMismatchLoan = lid;
+        }
+      }
+    }
+  }
+  if (envLoan != NO_LOAN) {
+    try findings.push(
+      makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[(usize)envLoan].span, Span.empty())
+    );
+  }
+  if (localLoan != NO_LOAN) {
+    dk := isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn;
+    try findings.push(
+      makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[(usize)localLoan].span, Span.empty())
+    );
+  }
+  if (ltMismatchLoan != NO_LOAN) {
+    try findings.push(
+      makeFinding(BorrowDiagKind.LifetimeMismatch, placeId, ltMismatchLoan, blockId, opIdx, span, loans[(usize)ltMismatchLoan].span, Span.empty())
+    );
+  }
+  return .Ok(true);
+}
+
+fn recordConflictSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  curOrigin: &[u64],
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  kind: BorrowDiagKind,
+  placeId: u32,
+  conflictLoanId: u32,
+  span: Span,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  loans := cfg.loans.asSlice();
+  useSp := findLaterUseSpanSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, conflictLoanId);
+  try findings.push(
+    makeFinding(kind, placeId, conflictLoanId, blockId, (u32)oi, span, loans[(usize)conflictLoanId].span, useSp)
+  );
+  return .Ok(true);
+}
+
+fn scanMutConflictSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  pmlSlice: &[u64],
+  curOrigin: &[u64],
+  curAct: u64,
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  placeId: u32,
+  diagKind: BorrowDiagKind,
+  span: Span,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (placeId == NO_PLACE) {
+    return .Ok(true);
+  }
+  mutMask := pmlSlice[(usize)placeId];
+  if (mutMask == 0) {
+    return .Ok(true);
+  }
+  liveLoans := computeLiveLoansSingle(liveSlots, curOrigin);
+  conflict := (liveLoans & curAct) & mutMask;
+  if (conflict != 0) {
+    cLid := ctz64(conflict);
+    _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, diagKind, placeId, cLid, span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanAnyConflictSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  curOrigin: &[u64],
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  placeId: u32,
+  diagKind: BorrowDiagKind,
+  span: Span,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (placeId == NO_PLACE) {
+    return .Ok(true);
+  }
+  allMask := palSlice[(usize)placeId];
+  if (allMask == 0) {
+    return .Ok(true);
+  }
+  liveLoans := computeLiveLoansSingle(liveSlots, curOrigin);
+  conflict := liveLoans & allMask;
+  if (conflict != 0) {
+    cLid := ctz64(conflict);
+    _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, diagKind, placeId, cLid, span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanMoveSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  curOrigin: &[u64],
+  curAct: u64,
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  su := (usize)op.srcPlace;
+  isCopy := places[su].isCopy;
+  mask := isCopy ? pmlSlice[su] : palSlice[su];
+  if (mask == 0) {
+    return .Ok(true);
+  }
+  liveLoans := computeLiveLoansSingle(liveSlots, curOrigin);
+  conflict := isCopy ? ((liveLoans & curAct) & mask) : (liveLoans & mask);
+  if (conflict != 0) {
+    cLid := ctz64(conflict);
+    dk := isCopy ? BorrowDiagKind.ReadWhileMutBorrowed : BorrowDiagKind.MoveWhileBorrowed;
+    _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, dk, op.srcPlace, cLid, op.span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanActivateLoanSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  curOrigin: &[u64],
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  toAct: u64 = op.loanId != NO_LOAN ? bit64(op.loanId) : 0;
+  if (op.srcPlace != NO_PLACE) {
+    ss := places[(usize)op.srcPlace].originSlot;
+    if (ss != NO_SLOT) {
+      toAct = toAct | curOrigin[(usize)ss];
+    }
+  }
+  if (toAct == 0) {
+    return .Ok(true);
+  }
+  liveLoans := computeLiveLoansSingle(liveSlots, curOrigin);
+  m: u64 = toAct;
+  while (m != 0) {
+    lid := ctz64(m);
+    m = m & (m - 1);
+    lp := loans[(usize)lid].place;
+    if (lp != NO_PLACE) {
+      others := liveLoans & (~bit64(lid));
+      conflict := others & palSlice[(usize)lp];
+      if (conflict != 0) {
+        cLid := ctz64(conflict);
+        _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, BorrowDiagKind.MutBorrowWhileBorrowed, lp, cLid, op.span, findings);
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+fn scanReborrowSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  curOrigin: &[u64],
+  curAct: u64,
+  lbSlice: &[u64],
+  blockLiveOut: u64,
+  opsLen: usize,
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  isMut: bool,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.loanId == NO_LOAN) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  derefPlace := loans[(usize)op.loanId].place;
+  if (derefPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  placeMask := isMut ? palSlice[(usize)derefPlace] : pmlSlice[(usize)derefPlace];
+  if (placeMask == 0) {
+    return .Ok(true);
+  }
+  liveAfter := (oi + 1 < opsLen) ? lbSlice[oi + 1] : blockLiveOut;
+  checkSlots: u64 = liveSlots;
+  if (op.srcPlace != NO_PLACE) {
+    ss := places[(usize)op.srcPlace].originSlot;
+    if (ss != NO_SLOT && (liveAfter & bit64(ss)) == 0) {
+      checkSlots = checkSlots & (~bit64(ss));
+    }
+  }
+  liveLoans := computeLiveLoansSingle(checkSlots, curOrigin);
+  conflict := isMut ? (liveLoans & placeMask) : ((liveLoans & curAct) & placeMask);
+  if (conflict != 0) {
+    cLid := ctz64(conflict);
+    dk := isMut ? BorrowDiagKind.MutBorrowWhileBorrowed : BorrowDiagKind.BorrowWhileMutBorrowed;
+    _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, dk, derefPlace, cLid, op.span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanCallSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  curOrigin: &[u64],
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.sigIdx == NO_SIG) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  sig := cfg.sigs.asSlice()[(usize)op.sigIdx];
+  opIdx := (u32)oi;
+
+  // Check two-phase activations at call site!
+  if (sig.activateArgMask != 0) {
+    liveLoans := computeLiveLoansSingle(liveSlots, curOrigin);
+    am: u64 = sig.activateArgMask;
+    while (am != 0) {
+      ai := ctz64(am);
+      am = am & (am - 1);
+      if (ai < op.argCount) {
+        ap := argsAll[(usize)(op.argsStart + ai)];
+        if (ap != NO_PLACE) {
+          aSlot := places[(usize)ap].originSlot;
+          if (aSlot != NO_SLOT) {
+            aLoans: u64 = curOrigin[(usize)aSlot];
+            while (aLoans != 0) {
+              lid := ctz64(aLoans);
+              aLoans = aLoans & (aLoans - 1);
+              if (loans[(usize)lid].kind == LoanKind.TwoPhase) {
+                lp := loans[(usize)lid].place;
+                if (lp != NO_PLACE) {
+                  others := liveLoans & (~bit64(lid));
+                  conflict := others & palSlice[(usize)lp];
+                  if (conflict != 0) {
+                    cLid := ctz64(conflict);
+                    _ := try recordConflictSingle(cfg, meta, curOrigin, blockId, oi, liveSlots, BorrowDiagKind.MutBorrowWhileBorrowed, lp, cLid, op.span, findings);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Check escaping loans stored via `paramStoreEdges`!
+  storeEdges := cfg.paramStoreEdges.asSlice();
+  si: u32 = 0;
+  while (si < sig.storeEdgesLen) {
+    se: ParamStoreEdge = storeEdges[(usize)(sig.storeEdgesStart + si)];
+    dIdx := (u32)se.dstParamIdx;
+    sIdx := (u32)se.srcParamIdx;
+    if (dIdx < op.argCount && sIdx < op.argCount) {
+      dArg := argsAll[(usize)(op.argsStart + dIdx)];
+      sArg := argsAll[(usize)(op.argsStart + sIdx)];
+      if (dArg != NO_PLACE && places[(usize)dArg].isParam && sArg != NO_PLACE) {
+        srcOrig := collectFullOriginSingle(cfg, meta, curOrigin, sArg);
+        _ := try checkEscapeMaskSingle(loans, cfg.allowedReturnParamMask, srcOrig, sArg, blockId, opIdx, op.span, true, findings);
+      }
+    }
+    si = si + 1;
+  }
+  return .Ok(true);
+}
+
+fn scanStoreOutParamSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  curOrigin: &[u64],
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.dstPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  _ := try scanAnyConflictSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, findings);
+  if (op.srcPlace != NO_PLACE) {
+    places := cfg.places.asSlice();
+    loans := cfg.loans.asSlice();
+    resolved := resolveStoreDerefTargetsSingle(cfg, curOrigin, op.dstPlace);
+    if (places[(usize)op.dstPlace].isParam || resolved.escapesToCaller) {
+      srcOrig := collectFullOriginSingle(cfg, meta, curOrigin, op.srcPlace);
+      _ := try checkEscapeMaskSingle(loans, cfg.allowedReturnParamMask, srcOrig, op.srcPlace, blockId, (u32)oi, op.span, true, findings);
+    }
+  }
+  return .Ok(true);
+}
+
+fn scanOpSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  curOrigin: &[u64],
+  curAct: u64,
+  lbSlice: &[u64],
+  blockLiveOut: u64,
+  opsLen: usize,
+  blockId: u32,
+  oi: usize,
+  liveSlots: u64,
+  op: &BorrowOp,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  match op.kind {
+    BorrowOpKind.Read => {
+      _ := try scanMutConflictSingle(cfg, meta, pmlSlice, curOrigin, curAct, blockId, oi, liveSlots, op.srcPlace, BorrowDiagKind.ReadWhileMutBorrowed, op.span, findings);
+    },
+    BorrowOpKind.Write => {
+      _ := try scanAnyConflictSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, findings);
+    },
+    BorrowOpKind.Move => {
+      _ := try scanMoveSingle(cfg, meta, palSlice, pmlSlice, curOrigin, curAct, blockId, oi, liveSlots, op, findings);
+    },
+    BorrowOpKind.BorrowShared => {
+      _ := try scanMutConflictSingle(cfg, meta, pmlSlice, curOrigin, curAct, blockId, oi, liveSlots, op.srcPlace, BorrowDiagKind.BorrowWhileMutBorrowed, op.span, findings);
+    },
+    BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => {
+      _ := try scanAnyConflictSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op.srcPlace, BorrowDiagKind.MutBorrowWhileBorrowed, op.span, findings);
+    },
+    BorrowOpKind.ActivateLoan => {
+      _ := try scanActivateLoanSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op, findings);
+    },
+    BorrowOpKind.ReborrowShared => {
+      _ := try scanReborrowSingle(cfg, meta, palSlice, pmlSlice, curOrigin, curAct, lbSlice, blockLiveOut, opsLen, blockId, oi, liveSlots, op, false, findings);
+    },
+    BorrowOpKind.ReborrowMut => {
+      _ := try scanReborrowSingle(cfg, meta, palSlice, pmlSlice, curOrigin, curAct, lbSlice, blockLiveOut, opsLen, blockId, oi, liveSlots, op, true, findings);
+    },
+    BorrowOpKind.Call => {
+      _ := try scanCallSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op, findings);
+    },
+    BorrowOpKind.StorageDead => {
+      _ := try scanAnyConflictSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op.srcPlace, BorrowDiagKind.DropWhileBorrowed, op.span, findings);
+    },
+    BorrowOpKind.Return => {
+      if (op.srcPlace != NO_PLACE) {
+        retOrig := collectFullOriginSingle(cfg, meta, curOrigin, op.srcPlace);
+        _ := try checkEscapeMaskSingle(cfg.loans.asSlice(), cfg.allowedReturnParamMask, retOrig, op.srcPlace, blockId, (u32)oi, op.span, false, findings);
+      }
+    },
+    BorrowOpKind.StoreOutParam => {
+      _ := try scanStoreOutParamSingle(cfg, meta, palSlice, curOrigin, blockId, oi, liveSlots, op, findings);
+    },
+    BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {},
+  }
+  return .Ok(true);
+}
+
+fn solveOriginPass2aSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blocks: &[BorrowBlock],
+  rpo: &[u32],
+  nSlots: usize,
+  originIn: &mut Vec<u64>,
+  originOut: &mut Vec<u64>,
+  curOrigin: &mut Vec<u64>,
+  actIn: &mut Vec<u64>,
+  actOut: &mut Vec<u64>,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  changed: bool = true;
+  iter: u32 = 0;
+  while (changed && iter < 64) {
+    changed = false;
+    iter = iter + 1;
+    ri: usize = 0;
+    while (ri < rpo.len) {
+      b := rpo[ri];
+      bu := (usize)b;
+      bBase := bu * nSlots;
+      mwZeroList(curOrigin, 0, nSlots);
+      curAct: u64 = 0;
+      preds := blocks[bu].preds.asSlice();
+      pk: usize = 0;
+      while (pk < preds.len) {
+        pu := (usize)preds[pk];
+        _ := mwOrListList(curOrigin, 0, &*originOut, pu * nSlots, nSlots);
+        curAct = curAct | actOut.asSlice()[pu];
+        pk = pk + 1;
+      }
+      mwCopyListList(originIn, bBase, &*curOrigin, 0, nSlots);
+      actIn.asMutSlice()[bu] = curAct;
+
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = 0;
+      while (oi < ops.len) {
+        _ := try stepOriginSingle(cfg, meta, b, (u32)oi, &ops[oi], curOrigin, &mut curAct, false, fieldUses);
+        oi = oi + 1;
+      }
+
+      if (
+        !mwEquals(curOrigin.asSlice(), 0, originOut.asSlice(), bBase, nSlots)
+        || curAct != actOut.asSlice()[bu]
+      ) {
+        mwCopyListList(originOut, bBase, &*curOrigin, 0, nSlots);
+        actOut.asMutSlice()[bu] = curAct;
+        changed = true;
+      }
+      ri = ri + 1;
+    }
+  }
+
+  // Record exact resolved `CallFieldUseEdge`s (only if any sig in the CFG has `fieldEdgesLen > 0`).
+  if (cfg.fieldOriginEdges.len() > 0) {
+    ri: usize = 0;
+    while (ri < rpo.len) {
+      b := rpo[ri];
+      bu := (usize)b;
+      mwCopyListList(curOrigin, 0, &*originIn, bu * nSlots, nSlots);
+      curAct: u64 = actIn.asSlice()[bu];
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = 0;
+      while (oi < ops.len) {
+        _ := try stepOriginSingle(cfg, meta, b, (u32)oi, &ops[oi], curOrigin, &mut curAct, true, fieldUses);
+        oi = oi + 1;
+      }
+      ri = ri + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+fn solveLivenessPass2bSingle(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  places: &[PlaceNode],
+  blocks: &[BorrowBlock],
+  rpo: &[u32],
+  nBlocks: usize,
+  nSlots: usize,
+  fuSlice: &[CallFieldUseEdge],
+  liveIn: &mut Vec<u64>,
+  liveOut: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  // Out-parameter deref slots (`*out`) stay live at every function exit!
+  exitLiveMask: u64 = 0;
+  outParams := cfg.outParamPlaces.asSlice();
+  opi: usize = 0;
+  while (opi < outParams.len) {
+    oSlot := places[(usize)outParams[opi]].originSlot;
+    if (oSlot != NO_SLOT) {
+      exitLiveMask = exitLiveMask | bit64(oSlot);
+    }
+    opi = opi + 1;
+  }
+
+  edgeAliveMask := try allocZeroU64(a, nBlocks);
+  slotToPlace := meta.slotToPlace.asSlice();
+  mayOutSlice := p1.mayInitOut.asSlice();
+  ebi: usize = 0;
+  while (ebi < nBlocks) {
+    alive: u64 = ~(u64)0;
+    if (ebi < mayOutSlice.len) {
+      bMay := mayOutSlice[ebi];
+      si: usize = 0;
+      while (si < nSlots) {
+        spId := slotToPlace[si];
+        spNode := places[(usize)spId];
+        if (spNode.derefCount == 0 && spNode.hasDrop && (bMay & bit64(spId)) == 0) {
+          alive = alive & (~bit64((u32)si));
+        }
+        si = si + 1;
+      }
+    }
+    edgeAliveMask.asMutSlice()[ebi] = alive;
+    ebi = ebi + 1;
+  }
+
+  changed: bool = true;
+  iter: u32 = 0;
+  while (changed && iter < 64) {
+    changed = false;
+    iter = iter + 1;
+    ri: usize = rpo.len;
+    while (ri > 0) {
+      ri = ri - 1;
+      b := rpo[ri];
+      bu := (usize)b;
+      eMask := edgeAliveMask.asSlice()[bu];
+      curLive: u64 = blocks[bu].isExit ? exitLiveMask : 0;
+      succs := blocks[bu].succs.asSlice();
+      if (succs.len == 0) {
+        curLive = curLive | exitLiveMask;
+      }
+      sk: usize = 0;
+      while (sk < succs.len) {
+        curLive = curLive | (liveIn.asSlice()[(usize)succs[sk]] & eMask);
+        sk = sk + 1;
+      }
+      liveOut.asMutSlice()[bu] = curLive;
+
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = ops.len;
+      while (oi > 0) {
+        oi = oi - 1;
+        curLive = stepLivenessBackwardSingle(cfg, meta, p1, b, (u32)oi, &ops[oi], fuSlice, curLive);
+      }
+      if (curLive != liveIn.asSlice()[bu]) {
+        liveIn.asMutSlice()[bu] = curLive;
+        changed = true;
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+/// Runs Pass 2 (Forward Origin + Backward NLL Liveness) and Pass 3 (Single Forward Conflict &
+/// Escape Scan) on the zero-overhead single-`u64` fast path (`nPlaces, nLoans, nSlots <= 64`).
+fn runPass2And3Single(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  nBlocks := cfg.blocks.len();
+  nPlaces := meta.nPlaces;
+  nLoans := meta.nLoans;
+  nSlots := meta.nOriginSlots;
+  if (nBlocks == 0 || nLoans == 0 || nSlots == 0) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  blocks := cfg.blocks.asSlice();
+  rpo := meta.rpo.asSlice();
+
+  // --- Pass 2a: Forward Origin-Set & Activated-TwoPhase Propagation ---
+  originIn := try allocZeroU64(a, nBlocks * nSlots);
+  originOut := try allocZeroU64(a, nBlocks * nSlots);
+  curOrigin := try allocZeroU64(a, nSlots);
+  actIn := try allocZeroU64(a, nBlocks);
+  actOut := try allocZeroU64(a, nBlocks);
+  fieldUses := Vec<CallFieldUseEdge>.new(a);
+
+  _ := try solveOriginPass2aSingle(cfg, meta, blocks, rpo, nSlots, &mut originIn, &mut originOut, &mut curOrigin, &mut actIn, &mut actOut, &mut fieldUses);
+
+  // --- Pass 2b: Backward NLL Liveness ---
+  liveIn := try allocZeroU64(a, nBlocks);
+  liveOut := try allocZeroU64(a, nBlocks);
+  fuSlice := fieldUses.asSlice();
+
+  _ := try solveLivenessPass2bSingle(a, cfg, meta, p1, places, blocks, rpo, nBlocks, nSlots, fuSlice, &mut liveIn, &mut liveOut);
+
+  // --- Precompute per-place conflict masks (ONE `u64` per place!) ---
+  placeAllLoans := try allocZeroU64(a, nPlaces);
+  placeMutLoans := try allocZeroU64(a, nPlaces);
+  pi: usize = 0;
+  while (pi < nPlaces) {
+    pId := (u32)pi;
+    allM: u64 = 0;
+    mutM: u64 = 0;
+    li: usize = 0;
+    while (li < nLoans) {
+      ln := loans[li];
+      if (ln.place != NO_PLACE && placesOverlap(places, pId, ln.place)) {
+        lb := bit64((u32)li);
+        allM = allM | lb;
+        if (ln.kind == LoanKind.Mut || ln.kind == LoanKind.TwoPhase) {
+          mutM = mutM | lb;
+        }
+      }
+      li = li + 1;
+    }
+    placeAllLoans.asMutSlice()[pi] = allM;
+    placeMutLoans.asMutSlice()[pi] = mutM;
+    pi = pi + 1;
+  }
+  palSlice := placeAllLoans.asSlice();
+  pmlSlice := placeMutLoans.asSlice();
+
+  // --- Pass 3: Single Forward Conflict & Escape Scan ---
+  liveBeforeBuf := Vec<u64>.new(a);
+  dummyFu := Vec<CallFieldUseEdge>.new(a);
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    b := rpo[ri];
+    bu := (usize)b;
+    ops := blocks[bu].ops.asSlice();
+    if (ops.len == 0) {
+      ri = ri + 1;
+      continue;
+    }
+    // Compute per-op `liveBefore[oi]` in one backward sweep over this block.
+    liveBeforeBuf.clear();
+    zi: usize = 0;
+    while (zi < ops.len) {
+      try liveBeforeBuf.push(0);
+      zi = zi + 1;
+    }
+    blockLiveOut := liveOut.asSlice()[bu];
+    curLive: u64 = blockLiveOut;
+    oi: usize = ops.len;
+    while (oi > 0) {
+      oi = oi - 1;
+      curLive = stepLivenessBackwardSingle(cfg, meta, p1, b, (u32)oi, &ops[oi], fuSlice, curLive);
+      liveBeforeBuf.asMutSlice()[oi] = curLive;
+    }
+
+    mwCopyListList(&mut curOrigin, 0, &originIn, bu * nSlots, nSlots);
+    curAct: u64 = actIn.asSlice()[bu];
+    lbSlice := liveBeforeBuf.asSlice();
+
+    oi = 0;
+    while (oi < ops.len) {
+      liveSlots := lbSlice[oi];
+      _ := try scanOpSingle(cfg, meta, palSlice, pmlSlice, curOrigin.asSlice(), curAct, lbSlice, blockLiveOut, ops.len, b, oi, liveSlots, &ops[oi], findings);
+
+      // Advance forward origin & activated state past `op`.
+      _ := try stepOriginSingle(cfg, meta, b, (u32)oi, &ops[oi], &mut curOrigin, &mut curAct, false, &mut dummyFu);
+      oi = oi + 1;
+    }
+    ri = ri + 1;
+  }
+  return .Ok(true);
+}
+
+// =================================================================================================
+// 3. Multi-Word Pass 2 & Pass 3 (`nPlaces > 64 || nLoans > 64 || nOriginSlots > 64`)
+// =================================================================================================
+fn foldFullOriginIntoSlotMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &mut Vec<u64>,
+  dstSlot: u32,
+  srcPlace: u32,
+) {
+  if (dstSlot == NO_SLOT || srcPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  dBase := (usize)dstSlot * lWords;
+  su := (usize)srcPlace;
+  sSlot := places[su].originSlot;
+  coMut := curOrigin.asMutSlice();
+  if (sSlot != NO_SLOT) {
+    sBase := (usize)sSlot * lWords;
+    if (dBase != sBase) {
+      w: usize = 0;
+      while (w < lWords) {
+        coMut[dBase + w] = coMut[dBase + w] | coMut[sBase + w];
+        w = w + 1;
+      }
+    }
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[su];
+  dLen := meta.placeDescSlotsLen.asSlice()[su];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    dsBase := (usize)dSlots[(usize)(dStart + k)] * lWords;
+    if (dBase != dsBase) {
+      w: usize = 0;
+      while (w < lWords) {
+        coMut[dBase + w] = coMut[dBase + w] | coMut[dsBase + w];
+        w = w + 1;
+      }
+    }
+    k = k + 1;
+  }
+}
+
+fn foldFullOriginIntoScratchMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &Vec<u64>,
+  srcPlace: u32,
+  scratch: &mut Vec<u64>,
+) {
+  if (srcPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  su := (usize)srcPlace;
+  sSlot := places[su].originSlot;
+  if (sSlot != NO_SLOT) {
+    _ := mwOrListList(scratch, 0, curOrigin, (usize)sSlot * lWords, lWords);
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[su];
+  dLen := meta.placeDescSlotsLen.asSlice()[su];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    ds := (usize)dSlots[(usize)(dStart + k)];
+    _ := mwOrListList(scratch, 0, curOrigin, ds * lWords, lWords);
+    k = k + 1;
+  }
+}
+
+fn copyPlaceOriginsMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &mut Vec<u64>,
+  dstPlace: u32,
+  srcPlace: u32,
+  weakUpdate: bool,
+) {
+  if (dstPlace == NO_PLACE || srcPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  dSlot := places[(usize)dstPlace].originSlot;
+  sSlot := places[(usize)srcPlace].originSlot;
+  if (dSlot != NO_SLOT) {
+    dBase := (usize)dSlot * lWords;
+    if (sSlot != NO_SLOT) {
+      sBase := (usize)sSlot * lWords;
+      if (dBase != sBase) {
+        coMut := curOrigin.asMutSlice();
+        w: usize = 0;
+        while (w < lWords) {
+          sv := coMut[sBase + w];
+          coMut[dBase + w] = weakUpdate ? (coMut[dBase + w] | sv) : sv;
+          w = w + 1;
+        }
+      }
+    } else if (!weakUpdate) {
+      mwZeroList(curOrigin, dBase, lWords);
+    }
+  }
+  firstChild := cfg.placeFirstChild.asSlice();
+  nextSib := cfg.placeNextSibling.asSlice();
+  ch: u32 = firstChild[(usize)srcPlace];
+  while (ch != NO_PLACE) {
+    chNode := places[(usize)ch];
+    if (chNode.projKind != ProjKind.Deref) {
+      dChild := cfg.findChild(dstPlace, chNode.projKind, chNode.fieldIdx);
+      if (dChild != NO_PLACE) {
+        copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, dChild, ch, weakUpdate);
+      } else if (dSlot != NO_SLOT) {
+        foldFullOriginIntoSlotMulti(cfg, meta, lWords, curOrigin, dSlot, ch);
+      }
+    }
+    ch = nextSib[(usize)ch];
+  }
+}
+
+fn clearPlaceAndDescOriginMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &mut Vec<u64>,
+  place: u32,
+) {
+  places := cfg.places.asSlice();
+  if (place == NO_PLACE || places[(usize)place].derefCount != 0) {
+    return;
+  }
+  pu := (usize)place;
+  slot := places[pu].originSlot;
+  if (slot != NO_SLOT) {
+    mwZeroList(curOrigin, (usize)slot * lWords, lWords);
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[pu];
+  dLen := meta.placeDescSlotsLen.asSlice()[pu];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    mwZeroList(curOrigin, (usize)dSlots[(usize)(dStart + k)] * lWords, lWords);
+    k = k + 1;
+  }
+}
+
+fn stepOriginMultiBorrow(
+  places: &[PlaceNode],
+  lWords: usize,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut Vec<u64>,
+  activateMode: i32,
+) {
+  if (op.dstPlace == NO_PLACE || op.loanId == NO_LOAN) {
+    return;
+  }
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  if (dSlot != NO_SLOT) {
+    dBase := (usize)dSlot * lWords;
+    if (!isWeakUpdatePlace(places, op.dstPlace)) {
+      mwZeroList(curOrigin, dBase, lWords);
+    }
+    mwSetList(curOrigin, dBase, op.loanId);
+  }
+  if (activateMode > 0) {
+    mwSetList(curActivated, 0, op.loanId);
+  } else if (activateMode < 0) {
+    mwClearList(curActivated, 0, op.loanId);
+  }
+}
+
+fn stepOriginMultiActivate(
+  places: &[PlaceNode],
+  lWords: usize,
+  op: &BorrowOp,
+  curOrigin: &Vec<u64>,
+  curActivated: &mut Vec<u64>,
+) {
+  if (op.loanId != NO_LOAN) {
+    mwSetList(curActivated, 0, op.loanId);
+  }
+  if (op.srcPlace != NO_PLACE) {
+    sSlot := places[(usize)op.srcPlace].originSlot;
+    if (sSlot != NO_SLOT) {
+      _ := mwOrListList(curActivated, 0, curOrigin, (usize)sSlot * lWords, lWords);
+    }
+  }
+}
+
+fn stepOriginMultiReborrow(
+  places: &[PlaceNode],
+  lWords: usize,
+  op: &BorrowOp,
+  isMut: bool,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+) {
+  if (op.dstPlace == NO_PLACE || op.loanId == NO_LOAN) {
+    return;
+  }
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  if (dSlot != NO_SLOT) {
+    mwZeroList(scratch, 0, lWords);
+    if (op.srcPlace != NO_PLACE) {
+      ss := places[(usize)op.srcPlace].originSlot;
+      if (ss != NO_SLOT) {
+        mwCopyListList(scratch, 0, &*curOrigin, (usize)ss * lWords, lWords);
+      }
+    }
+    mwSetList(scratch, 0, op.loanId);
+    dBase := (usize)dSlot * lWords;
+    if (isWeakUpdatePlace(places, op.dstPlace)) {
+      _ := mwOrListList(curOrigin, dBase, &*scratch, 0, lWords);
+    } else {
+      mwCopyListList(curOrigin, dBase, &*scratch, 0, lWords);
+    }
+  }
+  if (isMut) {
+    mwSetList(curActivated, 0, op.loanId);
+  }
+}
+
+fn stepOriginMultiStoreOutParam(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+) {
+  if (op.dstPlace == NO_PLACE || op.srcPlace == NO_PLACE) {
+    return;
+  }
+  copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, op.dstPlace, op.srcPlace, true);
+  resolved := resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin.asSlice(), op.dstPlace);
+  ti: usize = 0;
+  while (ti < resolved.count) {
+    copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, resolved.targets[ti], op.srcPlace, true);
+    ti = ti + 1;
+  }
+}
+
+fn stepOriginMultiCallFieldEdges(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  sig: &BorrowSigSummary,
+  curOrigin: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  fieldEdges := cfg.fieldOriginEdges.asSlice();
+
+  fi: u32 = 0;
+  while (fi < sig.fieldEdgesLen) {
+    edge: FieldOriginEdge = fieldEdges[(usize)(sig.fieldEdgesStart + fi)];
+    foundField: u32 = edge.dstFieldIdx == NO_FIELD
+      ? op.dstPlace
+      : cfg.findChild(op.dstPlace, ProjKind.Field, edge.dstFieldIdx);
+    targetPlace := foundField != NO_PLACE ? foundField : op.dstPlace;
+    srcIdx := (u32)edge.srcParamIdx;
+    if (targetPlace != NO_PLACE && srcIdx < op.argCount) {
+      tSlot := places[(usize)targetPlace].originSlot;
+      argPlace := argsAll[(usize)(op.argsStart + srcIdx)];
+      if (tSlot != NO_SLOT && argPlace != NO_PLACE) {
+        mwZeroList(scratch, 0, lWords);
+        if (edge.srcFieldIdx == NO_FIELD) {
+          foldFullOriginIntoScratchMulti(cfg, meta, lWords, &*curOrigin, argPlace, scratch);
+          aSlot := places[(usize)argPlace].originSlot;
+          if (aSlot != NO_SLOT && recordFieldUses) {
+            try fieldUses.push(
+              (CallFieldUseEdge){
+              .blockId = blockId,
+              .opIdx = opIdx,
+              .dstSlot = tSlot,
+              .srcFieldSlot = aSlot,
+            }
+            );
+          }
+        } else {
+          directField := cfg.findChild(argPlace, ProjKind.Field, edge.srcFieldIdx);
+          if (directField != NO_PLACE) {
+            dfSlot := places[(usize)directField].originSlot;
+            if (dfSlot != NO_SLOT) {
+              _ := mwOrListList(scratch, 0, &*curOrigin, (usize)dfSlot * lWords, lWords);
+              if (recordFieldUses) {
+                try fieldUses.push(
+                  (CallFieldUseEdge){
+                  .blockId = blockId,
+                  .opIdx = opIdx,
+                  .dstSlot = tSlot,
+                  .srcFieldSlot = dfSlot,
+                }
+                );
+              }
+            }
+          }
+          aSlot := places[(usize)argPlace].originSlot;
+          if (aSlot != NO_SLOT) {
+            aBase := (usize)aSlot * lWords;
+            w: usize = 0;
+            while (w < lWords) {
+              bits: u64 = curOrigin.asSlice()[aBase + w];
+              while (bits != 0) {
+                lid := ((u32)(w * 64)) + ctz64(bits);
+                bits = bits & (bits - 1);
+                lp := loans[(usize)lid].place;
+                indField := cfg.findChild(lp, ProjKind.Field, edge.srcFieldIdx);
+                if (indField != NO_PLACE) {
+                  ifSlot := places[(usize)indField].originSlot;
+                  if (ifSlot != NO_SLOT) {
+                    _ := mwOrListList(scratch, 0, &*curOrigin, (usize)ifSlot * lWords, lWords);
+                    if (recordFieldUses) {
+                      try fieldUses.push(
+                        (CallFieldUseEdge){
+                        .blockId = blockId,
+                        .opIdx = opIdx,
+                        .dstSlot = tSlot,
+                        .srcFieldSlot = ifSlot,
+                      }
+                      );
+                    }
+                  }
+                }
+              }
+              w = w + 1;
+            }
+          }
+        }
+        tBase := (usize)tSlot * lWords;
+        if (
+          edge.dstFieldIdx == NO_FIELD
+          || targetPlace == op.dstPlace
+          || isWeakUpdatePlace(places, targetPlace)
+        ) {
+          _ := mwOrListList(curOrigin, tBase, &*scratch, 0, lWords);
+        } else {
+          mwCopyListList(curOrigin, tBase, &*scratch, 0, lWords);
+        }
+      }
+    }
+    fi = fi + 1;
+  }
+  return .Ok(true);
+}
+
+fn stepOriginMultiCall(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  if (op.sigIdx == NO_SIG) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  sig := cfg.sigs.asSlice()[(usize)op.sigIdx];
+
+  actMask: u64 = sig.activateArgMask;
+  while (actMask != 0) {
+    ai := ctz64(actMask);
+    actMask = actMask & (actMask - 1);
+    if (ai < op.argCount) {
+      ap := argsAll[(usize)(op.argsStart + ai)];
+      if (ap != NO_PLACE) {
+        aSlot := places[(usize)ap].originSlot;
+        if (aSlot != NO_SLOT) {
+          _ := mwOrListList(curActivated, 0, &*curOrigin, (usize)aSlot * lWords, lWords);
+        }
+      }
+    }
+  }
+
+  if (op.dstPlace != NO_PLACE) {
+    dSlot := places[(usize)op.dstPlace].originSlot;
+    mwZeroList(scratch, 0, lWords);
+    rMask: u64 = sig.returnOriginMask;
+    while (rMask != 0) {
+      ai := ctz64(rMask);
+      rMask = rMask & (rMask - 1);
+      if (ai < op.argCount) {
+        ap := argsAll[(usize)(op.argsStart + ai)];
+        if (ap != NO_PLACE) {
+          foldFullOriginIntoScratchMulti(cfg, meta, lWords, &*curOrigin, ap, scratch);
+        }
+      }
+    }
+    if (dSlot != NO_SLOT) {
+      dBase := (usize)dSlot * lWords;
+      if (places[(usize)op.dstPlace].derefCount > 0) {
+        _ := mwOrListList(curOrigin, dBase, &*scratch, 0, lWords);
+      } else {
+        mwCopyListList(curOrigin, dBase, &*scratch, 0, lWords);
+      }
+    }
+    if (sig.fieldEdgesLen > 0) {
+      _ := try stepOriginMultiCallFieldEdges(cfg, meta, lWords, blockId, opIdx, op, &sig, curOrigin, scratch, recordFieldUses, fieldUses);
+    }
+  }
+
+  storeEdges := cfg.paramStoreEdges.asSlice();
+  si: u32 = 0;
+  while (si < sig.storeEdgesLen) {
+    se: ParamStoreEdge = storeEdges[(usize)(sig.storeEdgesStart + si)];
+    dIdx := (u32)se.dstParamIdx;
+    sIdx := (u32)se.srcParamIdx;
+    if (dIdx < op.argCount && sIdx < op.argCount) {
+      dArg := argsAll[(usize)(op.argsStart + dIdx)];
+      sArg := argsAll[(usize)(op.argsStart + sIdx)];
+      derefDst := cfg.findChild(dArg, ProjKind.Deref, 0);
+      if (derefDst != NO_PLACE && sArg != NO_PLACE) {
+        copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, derefDst, sArg, true);
+      }
+    }
+    si = si + 1;
+  }
+  return .Ok(true);
+}
+
+fn stepOriginMultiPack(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+) {
+  if (op.dstPlace == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  dSlot := places[(usize)op.dstPlace].originSlot;
+  if (dSlot == NO_SLOT) {
+    return;
+  }
+  argsAll := cfg.callArgs.asSlice();
+  mwZeroList(scratch, 0, lWords);
+  if (op.loanId != NO_LOAN) {
+    mwSetList(scratch, 0, op.loanId);
+  }
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    ap := argsAll[(usize)(op.argsStart + ai)];
+    if (ap != NO_PLACE) {
+      foldFullOriginIntoScratchMulti(cfg, meta, lWords, &*curOrigin, ap, scratch);
+    }
+    ai = ai + 1;
+  }
+  dBase := (usize)dSlot * lWords;
+  if (isWeakUpdatePlace(places, op.dstPlace)) {
+    _ := mwOrListList(curOrigin, dBase, &*scratch, 0, lWords);
+  } else {
+    mwCopyListList(curOrigin, dBase, &*scratch, 0, lWords);
+  }
+}
+
+fn stepOriginMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  curOrigin: &mut Vec<u64>,
+  curActivated: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+  recordFieldUses: bool,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  match op.kind {
+    BorrowOpKind.Init | BorrowOpKind.Write => {
+      clearPlaceAndDescOriginMulti(cfg, meta, lWords, curOrigin, op.dstPlace);
+    },
+    BorrowOpKind.BorrowShared => {
+      stepOriginMultiBorrow(places, lWords, op, curOrigin, curActivated, 0);
+    },
+    BorrowOpKind.BorrowMut => {
+      stepOriginMultiBorrow(places, lWords, op, curOrigin, curActivated, 1);
+    },
+    BorrowOpKind.BorrowTwoPhase => {
+      stepOriginMultiBorrow(places, lWords, op, curOrigin, curActivated, -1);
+    },
+    BorrowOpKind.ActivateLoan => {
+      stepOriginMultiActivate(places, lWords, op, &*curOrigin, curActivated);
+    },
+    BorrowOpKind.ReborrowShared => {
+      stepOriginMultiReborrow(places, lWords, op, false, curOrigin, curActivated, scratch);
+    },
+    BorrowOpKind.ReborrowMut => {
+      stepOriginMultiReborrow(places, lWords, op, true, curOrigin, curActivated, scratch);
+    },
+    BorrowOpKind.Move | BorrowOpKind.AssignOrigin => {
+      if (op.dstPlace != NO_PLACE && op.srcPlace != NO_PLACE) {
+        weak := isWeakUpdatePlace(places, op.dstPlace);
+        copyPlaceOriginsMulti(cfg, meta, lWords, curOrigin, op.dstPlace, op.srcPlace, weak);
+      }
+    },
+    BorrowOpKind.StoreOutParam => {
+      stepOriginMultiStoreOutParam(cfg, meta, lWords, op, curOrigin);
+    },
+    BorrowOpKind.Call => {
+      _ := try stepOriginMultiCall(cfg, meta, lWords, blockId, opIdx, op, curOrigin, curActivated, scratch, recordFieldUses, fieldUses);
+    },
+    BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+      stepOriginMultiPack(cfg, meta, lWords, op, curOrigin, scratch);
+    },
+    BorrowOpKind.StorageDead => {
+      clearPlaceAndDescOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace);
+    },
+    BorrowOpKind.Read | BorrowOpKind.Return => {},
+  }
+  return .Ok(true);
+}
+
+fn addUsePlaceMulti(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  p: u32,
+  buf: &mut Vec<u64>,
+  includeSubtree: bool,
+) {
+  if (p == NO_PLACE) {
+    return;
+  }
+  pu := (usize)p;
+  ps := places[pu].originSlot;
+  if (ps != NO_SLOT) {
+    mwSetList(buf, 0, ps);
+  }
+  if (includeSubtree) {
+    k: u32 = 0;
+    while (k < dLenArr[pu]) {
+      mwSetList(buf, 0, dSlotsArr[(usize)(dStartArr[pu] + k)]);
+      k = k + 1;
+    }
+  }
+  anc: u32 = places[pu].parent;
+  while (anc != NO_PLACE) {
+    au := (usize)anc;
+    aSlot := places[au].originSlot;
+    if (aSlot != NO_SLOT && places[pu].derefCount > places[au].derefCount) {
+      mwSetList(buf, 0, aSlot);
+    }
+    anc = places[au].parent;
+  }
+}
+
+fn killStrongDefMulti(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  dstPlace: u32,
+  live: &mut Vec<u64>,
+) {
+  du := (usize)dstPlace;
+  dSlot := places[du].originSlot;
+  if (dSlot != NO_SLOT) {
+    mwClearList(live, 0, dSlot);
+  }
+  k: u32 = 0;
+  while (k < dLenArr[du]) {
+    mwClearList(live, 0, dSlotsArr[(usize)(dStartArr[du] + k)]);
+    k = k + 1;
+  }
+}
+
+fn stepLivenessStorageDeadMulti(
+  places: &[PlaceNode],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  p1: &Pass1Output,
+  blockId: u32,
+  opIdx: u32,
+  srcPlace: u32,
+  live: &mut Vec<u64>,
+) {
+  su := (usize)srcPlace;
+  sSlot := places[su].originSlot;
+  opFlatIdx := p1.blockOpBase.asSlice()[(usize)blockId] + (usize)opIdx;
+  dropActiveSlice := p1.dropOpActive.asSlice();
+  dropActive := opFlatIdx < dropActiveSlice.len && dropActiveSlice[opFlatIdx];
+  if (dropActive) {
+    if (sSlot != NO_SLOT) {
+      mwSetList(live, 0, sSlot);
+    }
+    k: u32 = 0;
+    while (k < dLenArr[su]) {
+      mwSetList(live, 0, dSlotsArr[(usize)(dStartArr[su] + k)]);
+      k = k + 1;
+    }
+  } else {
+    if (sSlot != NO_SLOT) {
+      mwClearList(live, 0, sSlot);
+    }
+    k: u32 = 0;
+    while (k < dLenArr[su]) {
+      mwClearList(live, 0, dSlotsArr[(usize)(dStartArr[su] + k)]);
+      k = k + 1;
+    }
+  }
+}
+
+fn stepLivenessCallMulti(
+  cfg: &BorrowCfg,
+  places: &[PlaceNode],
+  argsAll: &[u32],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  fieldUses: &[CallFieldUseEdge],
+  liveAfterSnap: &[u64],
+  live: &mut Vec<u64>,
+) {
+  hasFieldEdges := op.sigIdx != NO_SIG && cfg.sigs.asSlice()[(usize)op.sigIdx].fieldEdgesLen > 0;
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    addUsePlaceMulti(places, dStartArr, dLenArr, dSlotsArr, argsAll[(usize)(op.argsStart + ai)], live, !hasFieldEdges);
+    ai = ai + 1;
+  }
+  fi: usize = 0;
+  while (fi < fieldUses.len) {
+    fe := fieldUses[fi];
+    if (fe.blockId == blockId && fe.opIdx == opIdx) {
+      if (mwTest(liveAfterSnap, 0, fe.dstSlot)) {
+        mwSetList(live, 0, fe.srcFieldSlot);
+      }
+    }
+    fi = fi + 1;
+  }
+}
+
+fn stepLivenessPackMulti(
+  places: &[PlaceNode],
+  argsAll: &[u32],
+  dStartArr: &[u32],
+  dLenArr: &[u32],
+  dSlotsArr: &[u32],
+  op: &BorrowOp,
+  live: &mut Vec<u64>,
+) {
+  ai: u32 = 0;
+  while (ai < op.argCount) {
+    addUsePlaceMulti(places, dStartArr, dLenArr, dSlotsArr, argsAll[(usize)(op.argsStart + ai)], live, true);
+    ai = ai + 1;
+  }
+}
+
+fn stepLivenessBackwardMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  blockId: u32,
+  opIdx: u32,
+  op: &BorrowOp,
+  fieldUses: &[CallFieldUseEdge],
+  liveAfterSnap: &[u64],
+  live: &mut Vec<u64>,
+) {
+  places := cfg.places.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  dStartArr := meta.placeDescSlotsStart.asSlice();
+  dLenArr := meta.placeDescSlotsLen.asSlice();
+  dSlotsArr := meta.placeDescSlots.asSlice();
+
+  if (isStrongDefKillOp(op.kind) && op.dstPlace != NO_PLACE && !isWeakUpdatePlace(places, op.dstPlace)) {
+    killStrongDefMulti(places, dStartArr, dLenArr, dSlotsArr, op.dstPlace, live);
+  }
+
+  if (
+    op.kind == BorrowOpKind.StorageDead
+    && op.srcPlace != NO_PLACE
+    && places[(usize)op.srcPlace].derefCount == 0
+  ) {
+    stepLivenessStorageDeadMulti(places, dStartArr, dLenArr, dSlotsArr, p1, blockId, opIdx, op.srcPlace, live);
+    return;
+  }
+
+  if (op.dstPlace != NO_PLACE && places[(usize)op.dstPlace].derefCount > 0) {
+    anc: u32 = places[(usize)op.dstPlace].parent;
+    while (anc != NO_PLACE) {
+      au := (usize)anc;
+      aSlot := places[au].originSlot;
+      if (aSlot != NO_SLOT) {
+        mwSetList(live, 0, aSlot);
+      }
+      anc = places[au].parent;
+    }
+  }
+
+  match op.kind {
+    BorrowOpKind.Read | BorrowOpKind.Move | BorrowOpKind.AssignOrigin | BorrowOpKind.Return | BorrowOpKind.StoreOutParam => {
+      addUsePlaceMulti(places, dStartArr, dLenArr, dSlotsArr, op.srcPlace, live, true);
+    },
+    BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase | BorrowOpKind.ActivateLoan | BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+      addUsePlaceMulti(places, dStartArr, dLenArr, dSlotsArr, op.srcPlace, live, false);
+    },
+    BorrowOpKind.Call => {
+      stepLivenessCallMulti(cfg, places, argsAll, dStartArr, dLenArr, dSlotsArr, blockId, opIdx, op, fieldUses, liveAfterSnap, live);
+    },
+    BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+      stepLivenessPackMulti(places, argsAll, dStartArr, dLenArr, dSlotsArr, op, live);
+    },
+    BorrowOpKind.Init | BorrowOpKind.Write | BorrowOpKind.StorageDead => {},
+  }
+}
+
+fn computeLiveLoansMulti(
+  liveSlots: &[u64],
+  liveBase: usize,
+  sWords: usize,
+  curOrigin: &[u64],
+  lWords: usize,
+  outLoans: &mut Vec<u64>,
+) {
+  mwZeroList(outLoans, 0, lWords);
+  sw: usize = 0;
+  while (sw < sWords) {
+    m: u64 = liveSlots[liveBase + sw];
+    while (m != 0) {
+      slot := sw * 64 + (usize)ctz64(m);
+      m = m & (m - 1);
+      _ := mwOrListSlice(outLoans, 0, curOrigin, slot * lWords, lWords);
+    }
+    sw = sw + 1;
+  }
+}
+
+fn collectFullOriginMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  curOrigin: &[u64],
+  place: u32,
+  outMask: &mut Vec<u64>,
+) {
+  mwZeroList(outMask, 0, lWords);
+  if (place == NO_PLACE) {
+    return;
+  }
+  places := cfg.places.asSlice();
+  pu := (usize)place;
+  pSlot := places[pu].originSlot;
+  if (pSlot != NO_SLOT) {
+    mwCopyListSlice(outMask, 0, curOrigin, (usize)pSlot * lWords, lWords);
+  }
+  dStart := meta.placeDescSlotsStart.asSlice()[pu];
+  dLen := meta.placeDescSlotsLen.asSlice()[pu];
+  dSlots := meta.placeDescSlots.asSlice();
+  k: u32 = 0;
+  while (k < dLen) {
+    s := (usize)dSlots[(usize)(dStart + k)];
+    _ := mwOrListSlice(outMask, 0, curOrigin, s * lWords, lWords);
+    k = k + 1;
+  }
+}
+
+fn checkEscapeMaskMulti(
+  loans: &[Loan],
+  allowedReturnParamMask: u64,
+  loanMask: &[u64],
+  lWords: usize,
+  placeId: u32,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  isOutParamStore: bool,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  envLoan: u32 = NO_LOAN;
+  localLoan: u32 = NO_LOAN;
+  ltMismatchLoan: u32 = NO_LOAN;
+  w: usize = 0;
+  while (w < lWords) {
+    m: u64 = loanMask[w];
+    while (m != 0) {
+      lid := ((u32)(w * 64)) + ctz64(m);
+      m = m & (m - 1);
+      ln := loans[(usize)lid];
+      if (ln.isStackEnv) {
+        if (envLoan == NO_LOAN) {
+          envLoan = lid;
+        }
+      } else if (ln.isLocal) {
+        if (localLoan == NO_LOAN) {
+          localLoan = lid;
+        }
+      } else if (!isOutParamStore && ln.paramIdx != ~(u16)0 && (u32)ln.paramIdx < 64) {
+        if ((allowedReturnParamMask & bit64((u32)ln.paramIdx)) == 0) {
+          if (ltMismatchLoan == NO_LOAN) {
+            ltMismatchLoan = lid;
+          }
+        }
+      }
+    }
+    w = w + 1;
+  }
+  if (envLoan != NO_LOAN) {
+    try findings.push(
+      makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[(usize)envLoan].span, Span.empty())
+    );
+  }
+  if (localLoan != NO_LOAN) {
+    dk := isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn;
+    try findings.push(
+      makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[(usize)localLoan].span, Span.empty())
+    );
+  }
+  if (ltMismatchLoan != NO_LOAN) {
+    try findings.push(
+      makeFinding(BorrowDiagKind.LifetimeMismatch, placeId, ltMismatchLoan, blockId, opIdx, span, loans[(usize)ltMismatchLoan].span, Span.empty())
+    );
+  }
+  return .Ok(true);
+}
+
+fn recordConflictMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  kind: BorrowDiagKind,
+  placeId: u32,
+  conflictLoanId: u32,
+  span: Span,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  loans := cfg.loans.asSlice();
+  useSp := findLaterUseSpanMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, oi * sWords, blockId, oi, conflictLoanId);
+  try findings.push(
+    makeFinding(kind, placeId, conflictLoanId, blockId, (u32)oi, span, loans[(usize)conflictLoanId].span, useSp)
+  );
+  return .Ok(true);
+}
+
+fn scanMutConflictMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  pmlSlice: &[u64],
+  hasMutSlice: &[bool],
+  curOrigin: &[u64],
+  curAct: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  placeId: u32,
+  diagKind: BorrowDiagKind,
+  span: Span,
+  liveLoans: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (placeId == NO_PLACE || !hasMutSlice[(usize)placeId]) {
+    return .Ok(true);
+  }
+  computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans);
+  c := mwFirstIntersectionBit3(liveLoans.asSlice(), 0, curAct, 0, pmlSlice, (usize)placeId * lWords, lWords);
+  if (c != NO_LOAN) {
+    _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, diagKind, placeId, c, span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanAnyConflictMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  hasAnySlice: &[bool],
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  placeId: u32,
+  diagKind: BorrowDiagKind,
+  span: Span,
+  liveLoans: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (placeId == NO_PLACE || !hasAnySlice[(usize)placeId]) {
+    return .Ok(true);
+  }
+  computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans);
+  c := mwFirstIntersectionBit(liveLoans.asSlice(), 0, palSlice, (usize)placeId * lWords, lWords);
+  if (c != NO_LOAN) {
+    _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, diagKind, placeId, c, span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanMoveMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  hasAnySlice: &[bool],
+  hasMutSlice: &[bool],
+  curOrigin: &[u64],
+  curAct: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  liveLoans: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  su := (usize)op.srcPlace;
+  isCopy := places[su].isCopy;
+  if (!((isCopy && hasMutSlice[su]) || (!isCopy && hasAnySlice[su]))) {
+    return .Ok(true);
+  }
+  computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans);
+  c: u32 = NO_LOAN;
+  if (isCopy) {
+    c = mwFirstIntersectionBit3(liveLoans.asSlice(), 0, curAct, 0, pmlSlice, su * lWords, lWords);
+  } else {
+    c = mwFirstIntersectionBit(liveLoans.asSlice(), 0, palSlice, su * lWords, lWords);
+  }
+  if (c != NO_LOAN) {
+    dk := isCopy ? BorrowDiagKind.ReadWhileMutBorrowed : BorrowDiagKind.MoveWhileBorrowed;
+    _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, dk, op.srcPlace, c, op.span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanActivateLoanMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  hasAnySlice: &[bool],
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  scratch: &mut Vec<u64>,
+  liveLoans: &mut Vec<u64>,
+  tmpOthers: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  mwZeroList(scratch, 0, lWords);
+  if (op.loanId != NO_LOAN) {
+    mwSetList(scratch, 0, op.loanId);
+  }
+  if (op.srcPlace != NO_PLACE) {
+    ss := places[(usize)op.srcPlace].originSlot;
+    if (ss != NO_SLOT) {
+      _ := mwOrListSlice(scratch, 0, curOrigin, (usize)ss * lWords, lWords);
+    }
+  }
+  if (!mwIsNonZero(scratch.asSlice(), 0, lWords)) {
+    return .Ok(true);
+  }
+  computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans);
+  w: usize = 0;
+  while (w < lWords) {
+    m: u64 = scratch.asSlice()[w];
+    while (m != 0) {
+      lid := ((u32)(w * 64)) + ctz64(m);
+      m = m & (m - 1);
+      lp := loans[(usize)lid].place;
+      if (lp != NO_PLACE && hasAnySlice[(usize)lp]) {
+        mwCopyListList(tmpOthers, 0, &*liveLoans, 0, lWords);
+        mwClearList(tmpOthers, 0, lid);
+        c := mwFirstIntersectionBit(tmpOthers.asSlice(), 0, palSlice, (usize)lp * lWords, lWords);
+        if (c != NO_LOAN) {
+          _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, BorrowDiagKind.MutBorrowWhileBorrowed, lp, c, op.span, findings);
+        }
+      }
+    }
+    w = w + 1;
+  }
+  return .Ok(true);
+}
+
+fn scanReborrowMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  hasAnySlice: &[bool],
+  hasMutSlice: &[bool],
+  curOrigin: &[u64],
+  curAct: &[u64],
+  lbSlice: &[u64],
+  liveOutSlice: &[u64],
+  bu: usize,
+  opsLen: usize,
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  isMut: bool,
+  snapLive: &mut Vec<u64>,
+  liveLoans: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.loanId == NO_LOAN) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  derefPlace := loans[(usize)op.loanId].place;
+  if (derefPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  hasMask := isMut ? hasAnySlice[(usize)derefPlace] : hasMutSlice[(usize)derefPlace];
+  if (!hasMask) {
+    return .Ok(true);
+  }
+  mwCopyListSlice(snapLive, 0, lbSlice, oi * sWords, sWords);
+  if (op.srcPlace != NO_PLACE) {
+    ss := places[(usize)op.srcPlace].originSlot;
+    if (ss != NO_SLOT) {
+      isLiveAfter: bool = false;
+      if (oi + 1 < opsLen) {
+        isLiveAfter = mwTest(lbSlice, (oi + 1) * sWords, ss);
+      } else {
+        isLiveAfter = mwTest(liveOutSlice, bu * sWords, ss);
+      }
+      if (!isLiveAfter) {
+        mwClearList(snapLive, 0, ss);
+      }
+    }
+  }
+  computeLiveLoansMulti(snapLive.asSlice(), 0, sWords, curOrigin, lWords, liveLoans);
+  c: u32 = NO_LOAN;
+  if (isMut) {
+    c = mwFirstIntersectionBit(liveLoans.asSlice(), 0, palSlice, (usize)derefPlace * lWords, lWords);
+  } else {
+    c = mwFirstIntersectionBit3(liveLoans.asSlice(), 0, curAct, 0, pmlSlice, (usize)derefPlace * lWords, lWords);
+  }
+  if (c != NO_LOAN) {
+    dk := isMut ? BorrowDiagKind.MutBorrowWhileBorrowed : BorrowDiagKind.BorrowWhileMutBorrowed;
+    _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, dk, derefPlace, c, op.span, findings);
+  }
+  return .Ok(true);
+}
+
+fn scanCallMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  hasAnySlice: &[bool],
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  scratch: &mut Vec<u64>,
+  liveLoans: &mut Vec<u64>,
+  tmpOthers: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.sigIdx == NO_SIG) {
+    return .Ok(true);
+  }
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  argsAll := cfg.callArgs.asSlice();
+  sig := cfg.sigs.asSlice()[(usize)op.sigIdx];
+  opIdx := (u32)oi;
+
+  if (sig.activateArgMask != 0) {
+    computeLiveLoansMulti(lbSlice, oi * sWords, sWords, curOrigin, lWords, liveLoans);
+    am: u64 = sig.activateArgMask;
+    while (am != 0) {
+      ai := ctz64(am);
+      am = am & (am - 1);
+      if (ai < op.argCount) {
+        ap := argsAll[(usize)(op.argsStart + ai)];
+        if (ap != NO_PLACE) {
+          aSlot := places[(usize)ap].originSlot;
+          if (aSlot != NO_SLOT) {
+            aBase := (usize)aSlot * lWords;
+            w: usize = 0;
+            while (w < lWords) {
+              m: u64 = curOrigin[aBase + w];
+              while (m != 0) {
+                lid := ((u32)(w * 64)) + ctz64(m);
+                m = m & (m - 1);
+                if (loans[(usize)lid].kind == LoanKind.TwoPhase) {
+                  lp := loans[(usize)lid].place;
+                  if (lp != NO_PLACE && hasAnySlice[(usize)lp]) {
+                    mwCopyListList(tmpOthers, 0, &*liveLoans, 0, lWords);
+                    mwClearList(tmpOthers, 0, lid);
+                    c := mwFirstIntersectionBit(tmpOthers.asSlice(), 0, palSlice, (usize)lp * lWords, lWords);
+                    if (c != NO_LOAN) {
+                      _ := try recordConflictMulti(cfg, meta, lWords, sWords, curOrigin, lbSlice, blockId, oi, BorrowDiagKind.MutBorrowWhileBorrowed, lp, c, op.span, findings);
+                    }
+                  }
+                }
+              }
+              w = w + 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  storeEdges := cfg.paramStoreEdges.asSlice();
+  si: u32 = 0;
+  while (si < sig.storeEdgesLen) {
+    se: ParamStoreEdge = storeEdges[(usize)(sig.storeEdgesStart + si)];
+    dIdx := (u32)se.dstParamIdx;
+    sIdx := (u32)se.srcParamIdx;
+    if (dIdx < op.argCount && sIdx < op.argCount) {
+      dArg := argsAll[(usize)(op.argsStart + dIdx)];
+      sArg := argsAll[(usize)(op.argsStart + sIdx)];
+      if (dArg != NO_PLACE && places[(usize)dArg].isParam && sArg != NO_PLACE) {
+        collectFullOriginMulti(cfg, meta, lWords, curOrigin, sArg, scratch);
+        _ := try checkEscapeMaskMulti(loans, cfg.allowedReturnParamMask, scratch.asSlice(), lWords, sArg, blockId, opIdx, op.span, true, findings);
+      }
+    }
+    si = si + 1;
+  }
+  return .Ok(true);
+}
+
+fn scanStoreOutParamMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  hasAnySlice: &[bool],
+  curOrigin: &[u64],
+  lbSlice: &[u64],
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  scratch: &mut Vec<u64>,
+  liveLoans: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.dstPlace == NO_PLACE) {
+    return .Ok(true);
+  }
+  _ := try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings);
+  if (op.srcPlace != NO_PLACE) {
+    places := cfg.places.asSlice();
+    loans := cfg.loans.asSlice();
+    resolved := resolveStoreDerefTargetsMulti(cfg, lWords, curOrigin, op.dstPlace);
+    if (places[(usize)op.dstPlace].isParam || resolved.escapesToCaller) {
+      collectFullOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace, scratch);
+      _ := try checkEscapeMaskMulti(loans, cfg.allowedReturnParamMask, scratch.asSlice(), lWords, op.srcPlace, blockId, (u32)oi, op.span, true, findings);
+    }
+  }
+  return .Ok(true);
+}
+
+fn scanOpMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  lWords: usize,
+  sWords: usize,
+  palSlice: &[u64],
+  pmlSlice: &[u64],
+  hasAnySlice: &[bool],
+  hasMutSlice: &[bool],
+  curOrigin: &[u64],
+  curAct: &[u64],
+  lbSlice: &[u64],
+  liveOutSlice: &[u64],
+  bu: usize,
+  opsLen: usize,
+  blockId: u32,
+  oi: usize,
+  op: &BorrowOp,
+  scratch: &mut Vec<u64>,
+  snapLive: &mut Vec<u64>,
+  liveLoans: &mut Vec<u64>,
+  tmpOthers: &mut Vec<u64>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  match op.kind {
+    BorrowOpKind.Read => {
+      _ := try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.ReadWhileMutBorrowed, op.span, liveLoans, findings);
+    },
+    BorrowOpKind.Write => {
+      _ := try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.dstPlace, BorrowDiagKind.AssignWhileBorrowed, op.span, liveLoans, findings);
+    },
+    BorrowOpKind.Move => {
+      _ := try scanMoveMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op, liveLoans, findings);
+    },
+    BorrowOpKind.BorrowShared => {
+      _ := try scanMutConflictMulti(cfg, meta, lWords, sWords, pmlSlice, hasMutSlice, curOrigin, curAct, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.BorrowWhileMutBorrowed, op.span, liveLoans, findings);
+    },
+    BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => {
+      _ := try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.MutBorrowWhileBorrowed, op.span, liveLoans, findings);
+    },
+    BorrowOpKind.ActivateLoan => {
+      _ := try scanActivateLoanMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings);
+    },
+    BorrowOpKind.ReborrowShared => {
+      _ := try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, false, snapLive, liveLoans, findings);
+    },
+    BorrowOpKind.ReborrowMut => {
+      _ := try scanReborrowMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin, curAct, lbSlice, liveOutSlice, bu, opsLen, blockId, oi, op, true, snapLive, liveLoans, findings);
+    },
+    BorrowOpKind.Call => {
+      _ := try scanCallMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, tmpOthers, findings);
+    },
+    BorrowOpKind.StorageDead => {
+      _ := try scanAnyConflictMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op.srcPlace, BorrowDiagKind.DropWhileBorrowed, op.span, liveLoans, findings);
+    },
+    BorrowOpKind.Return => {
+      if (op.srcPlace != NO_PLACE) {
+        collectFullOriginMulti(cfg, meta, lWords, curOrigin, op.srcPlace, scratch);
+        _ := try checkEscapeMaskMulti(cfg.loans.asSlice(), cfg.allowedReturnParamMask, scratch.asSlice(), lWords, op.srcPlace, blockId, (u32)oi, op.span, false, findings);
+      }
+    },
+    BorrowOpKind.StoreOutParam => {
+      _ := try scanStoreOutParamMulti(cfg, meta, lWords, sWords, palSlice, hasAnySlice, curOrigin, lbSlice, blockId, oi, op, scratch, liveLoans, findings);
+    },
+    BorrowOpKind.Init | BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {},
+  }
+  return .Ok(true);
+}
+
+fn solveOriginPass2aMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blocks: &[BorrowBlock],
+  rpo: &[u32],
+  lWords: usize,
+  blkOriginStride: usize,
+  originIn: &mut Vec<u64>,
+  originOut: &mut Vec<u64>,
+  curOrigin: &mut Vec<u64>,
+  actIn: &mut Vec<u64>,
+  actOut: &mut Vec<u64>,
+  curAct: &mut Vec<u64>,
+  scratch: &mut Vec<u64>,
+  fieldUses: &mut Vec<CallFieldUseEdge>,
+) -> Result<bool, AllocError> {
+  changed: bool = true;
+  iter: u32 = 0;
+  while (changed && iter < 64) {
+    changed = false;
+    iter = iter + 1;
+    ri: usize = 0;
+    while (ri < rpo.len) {
+      b := rpo[ri];
+      bu := (usize)b;
+      bOriginBase := bu * blkOriginStride;
+      bActBase := bu * lWords;
+      mwZeroList(curOrigin, 0, blkOriginStride);
+      mwZeroList(curAct, 0, lWords);
+      preds := blocks[bu].preds.asSlice();
+      pk: usize = 0;
+      while (pk < preds.len) {
+        pu := (usize)preds[pk];
+        _ := mwOrListList(curOrigin, 0, &*originOut, pu * blkOriginStride, blkOriginStride);
+        _ := mwOrListList(curAct, 0, &*actOut, pu * lWords, lWords);
+        pk = pk + 1;
+      }
+      mwCopyListList(originIn, bOriginBase, &*curOrigin, 0, blkOriginStride);
+      mwCopyListList(actIn, bActBase, &*curAct, 0, lWords);
+
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = 0;
+      while (oi < ops.len) {
+        _ := try stepOriginMulti(cfg, meta, lWords, b, (u32)oi, &ops[oi], curOrigin, curAct, scratch, false, fieldUses);
+        oi = oi + 1;
+      }
+
+      if (
+        !mwEquals(curOrigin.asSlice(), 0, originOut.asSlice(), bOriginBase, blkOriginStride)
+        || !mwEquals(curAct.asSlice(), 0, actOut.asSlice(), bActBase, lWords)
+      ) {
+        mwCopyListList(originOut, bOriginBase, &*curOrigin, 0, blkOriginStride);
+        mwCopyListList(actOut, bActBase, &*curAct, 0, lWords);
+        changed = true;
+      }
+      ri = ri + 1;
+    }
+  }
+
+  if (cfg.fieldOriginEdges.len() > 0) {
+    ri: usize = 0;
+    while (ri < rpo.len) {
+      b := rpo[ri];
+      bu := (usize)b;
+      mwCopyListList(curOrigin, 0, &*originIn, bu * blkOriginStride, blkOriginStride);
+      mwCopyListList(curAct, 0, &*actIn, bu * lWords, lWords);
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = 0;
+      while (oi < ops.len) {
+        _ := try stepOriginMulti(cfg, meta, lWords, b, (u32)oi, &ops[oi], curOrigin, curAct, scratch, true, fieldUses);
+        oi = oi + 1;
+      }
+      ri = ri + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+fn solveLivenessPass2bMulti(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  places: &[PlaceNode],
+  blocks: &[BorrowBlock],
+  rpo: &[u32],
+  nBlocks: usize,
+  nSlots: usize,
+  sWords: usize,
+  fuSlice: &[CallFieldUseEdge],
+  liveIn: &mut Vec<u64>,
+  liveOut: &mut Vec<u64>,
+  curLive: &mut Vec<u64>,
+  snapLive: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  exitLive := try allocZeroU64(a, sWords);
+  outParams := cfg.outParamPlaces.asSlice();
+  opi: usize = 0;
+  while (opi < outParams.len) {
+    oSlot := places[(usize)outParams[opi]].originSlot;
+    if (oSlot != NO_SLOT) {
+      mwSetList(&mut exitLive, 0, oSlot);
+    }
+    opi = opi + 1;
+  }
+
+  edgeAliveMask := try allocZeroU64(a, nBlocks * sWords);
+  slotToPlace := meta.slotToPlace.asSlice();
+  mayOutSlice := p1.mayInitOut.asSlice();
+  pWords := p1.pWords;
+  ebi: usize = 0;
+  while (ebi < nBlocks) {
+    ebBase := ebi * sWords;
+    w: usize = 0;
+    while (w < sWords) {
+      edgeAliveMask.asMutSlice()[ebBase + w] = ~(u64)0;
+      w = w + 1;
+    }
+    mayBase := ebi * pWords;
+    if (mayBase + pWords <= mayOutSlice.len) {
+      si: usize = 0;
+      while (si < nSlots) {
+        spId := slotToPlace[si];
+        spNode := places[(usize)spId];
+        if (spNode.derefCount == 0 && spNode.hasDrop && !mwTest(mayOutSlice, mayBase, spId)) {
+          mwClearList(&mut edgeAliveMask, ebBase, (u32)si);
+        }
+        si = si + 1;
+      }
+    }
+    ebi = ebi + 1;
+  }
+
+  changed: bool = true;
+  iter: u32 = 0;
+  while (changed && iter < 64) {
+    changed = false;
+    iter = iter + 1;
+    ri: usize = rpo.len;
+    while (ri > 0) {
+      ri = ri - 1;
+      b := rpo[ri];
+      bu := (usize)b;
+      bLiveBase := bu * sWords;
+      succs := blocks[bu].succs.asSlice();
+      if (blocks[bu].isExit || succs.len == 0) {
+        mwCopyListList(curLive, 0, &exitLive, 0, sWords);
+      } else {
+        mwZeroList(curLive, 0, sWords);
+      }
+      sk: usize = 0;
+      while (sk < succs.len) {
+        sBase := (usize)succs[sk] * sWords;
+        eBase := bu * sWords;
+        clMut := curLive.asMutSlice();
+        liSl := liveIn.asSlice();
+        emSl := edgeAliveMask.asSlice();
+        w: usize = 0;
+        while (w < sWords) {
+          clMut[w] = clMut[w] | (liSl[sBase + w] & emSl[eBase + w]);
+          w = w + 1;
+        }
+        sk = sk + 1;
+      }
+      mwCopyListList(liveOut, bLiveBase, &*curLive, 0, sWords);
+
+      ops := blocks[bu].ops.asSlice();
+      oi: usize = ops.len;
+      while (oi > 0) {
+        oi = oi - 1;
+        mwCopyListList(snapLive, 0, &*curLive, 0, sWords);
+        stepLivenessBackwardMulti(cfg, meta, p1, b, (u32)oi, &ops[oi], fuSlice, snapLive.asSlice(), curLive);
+      }
+      if (!mwEquals(curLive.asSlice(), 0, liveIn.asSlice(), bLiveBase, sWords)) {
+        mwCopyListList(liveIn, bLiveBase, &*curLive, 0, sWords);
+        changed = true;
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+/// Runs Pass 2 & Pass 3 on the flat multi-word `Vec<u64>` path (`nPlaces/nLoans/nSlots > 64`).
+fn runPass2And3Multi(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  p1: &Pass1Output,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  nBlocks := cfg.blocks.len();
+  nPlaces := meta.nPlaces;
+  nLoans := meta.nLoans;
+  nSlots := meta.nOriginSlots;
+  if (nBlocks == 0 || nLoans == 0 || nSlots == 0) {
+    return .Ok(true);
+  }
+  lWords := wordsForCount(nLoans);
+  sWords := wordsForCount(nSlots);
+  blkOriginStride := nSlots * lWords;
+
+  places := cfg.places.asSlice();
+  loans := cfg.loans.asSlice();
+  blocks := cfg.blocks.asSlice();
+  rpo := meta.rpo.asSlice();
+
+  // --- Pass 2a: Forward Origin-Set & Activated-TwoPhase Propagation ---
+  originIn := try allocZeroU64(a, nBlocks * blkOriginStride);
+  originOut := try allocZeroU64(a, nBlocks * blkOriginStride);
+  curOrigin := try allocZeroU64(a, blkOriginStride);
+  actIn := try allocZeroU64(a, nBlocks * lWords);
+  actOut := try allocZeroU64(a, nBlocks * lWords);
+  curAct := try allocZeroU64(a, lWords);
+  scratch := try allocZeroU64(a, lWords);
+  fieldUses := Vec<CallFieldUseEdge>.new(a);
+
+  _ := try solveOriginPass2aMulti(cfg, meta, blocks, rpo, lWords, blkOriginStride, &mut originIn, &mut originOut, &mut curOrigin, &mut actIn, &mut actOut, &mut curAct, &mut scratch, &mut fieldUses);
+
+  // --- Pass 2b: Backward NLL Liveness ---
+  liveIn := try allocZeroU64(a, nBlocks * sWords);
+  liveOut := try allocZeroU64(a, nBlocks * sWords);
+  curLive := try allocZeroU64(a, sWords);
+  snapLive := try allocZeroU64(a, sWords);
+  fuSlice := fieldUses.asSlice();
+
+  _ := try solveLivenessPass2bMulti(a, cfg, meta, p1, places, blocks, rpo, nBlocks, nSlots, sWords, fuSlice, &mut liveIn, &mut liveOut, &mut curLive, &mut snapLive);
+
+  // --- Precompute per-place conflict masks (flat `nPlaces * lWords`) ---
+  placeAllLoans := try allocZeroU64(a, nPlaces * lWords);
+  placeMutLoans := try allocZeroU64(a, nPlaces * lWords);
+  placeHasAnyLoan := try Vec<bool>.withCapacity(a, nPlaces);
+  placeHasMutLoan := try Vec<bool>.withCapacity(a, nPlaces);
+  pi: usize = 0;
+  while (pi < nPlaces) {
+    pId := (u32)pi;
+    pBase := pi * lWords;
+    anyL: bool = false;
+    mutL: bool = false;
+    li: usize = 0;
+    while (li < nLoans) {
+      ln := loans[li];
+      if (ln.place != NO_PLACE && placesOverlap(places, pId, ln.place)) {
+        lid := (u32)li;
+        mwSetList(&mut placeAllLoans, pBase, lid);
+        anyL = true;
+        if (ln.kind == LoanKind.Mut || ln.kind == LoanKind.TwoPhase) {
+          mwSetList(&mut placeMutLoans, pBase, lid);
+          mutL = true;
+        }
+      }
+      li = li + 1;
+    }
+    try placeHasAnyLoan.push(anyL);
+    try placeHasMutLoan.push(mutL);
+    pi = pi + 1;
+  }
+  palSlice := placeAllLoans.asSlice();
+  pmlSlice := placeMutLoans.asSlice();
+  hasAnySlice := placeHasAnyLoan.asSlice();
+  hasMutSlice := placeHasMutLoan.asSlice();
+
+  // --- Pass 3: Single Forward Conflict & Escape Scan ---
+  liveBeforeBuf := Vec<u64>.new(a);
+  liveLoans := try allocZeroU64(a, lWords);
+  tmpOthers := try allocZeroU64(a, lWords);
+  dummyFu := Vec<CallFieldUseEdge>.new(a);
+
+  ri: usize = 0;
+  while (ri < rpo.len) {
+    b := rpo[ri];
+    bu := (usize)b;
+    ops := blocks[bu].ops.asSlice();
+    if (ops.len == 0) {
+      ri = ri + 1;
+      continue;
+    }
+    liveBeforeBuf.clear();
+    totalLiveWords := ops.len * sWords;
+    zi: usize = 0;
+    while (zi < totalLiveWords) {
+      try liveBeforeBuf.push(0);
+      zi = zi + 1;
+    }
+    mwCopyListList(&mut curLive, 0, &liveOut, bu * sWords, sWords);
+    oi: usize = ops.len;
+    while (oi > 0) {
+      oi = oi - 1;
+      mwCopyListList(&mut snapLive, 0, &curLive, 0, sWords);
+      stepLivenessBackwardMulti(cfg, meta, p1, b, (u32)oi, &ops[oi], fuSlice, snapLive.asSlice(), &mut curLive);
+      mwCopyListList(&mut liveBeforeBuf, oi * sWords, &curLive, 0, sWords);
+    }
+
+    mwCopyListList(&mut curOrigin, 0, &originIn, bu * blkOriginStride, blkOriginStride);
+    mwCopyListList(&mut curAct, 0, &actIn, bu * lWords, lWords);
+    lbSlice := liveBeforeBuf.asSlice();
+
+    oi = 0;
+    while (oi < ops.len) {
+      _ := try scanOpMulti(cfg, meta, lWords, sWords, palSlice, pmlSlice, hasAnySlice, hasMutSlice, curOrigin.asSlice(), curAct.asSlice(), lbSlice, liveOut.asSlice(), bu, ops.len, b, oi, &ops[oi], &mut scratch, &mut snapLive, &mut liveLoans, &mut tmpOthers, findings);
+
+      _ := try stepOriginMulti(cfg, meta, lWords, b, (u32)oi, &ops[oi], &mut curOrigin, &mut curAct, &mut scratch, false, &mut dummyFu);
+      oi = oi + 1;
+    }
+    ri = ri + 1;
+  }
+  return .Ok(true);
+}
+
+// =================================================================================================
+// 4. Top-Level 3-Pass Borrow-Checker Entry Points
+// =================================================================================================
+fn runPass1Dispatch(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  findings: &mut Vec<BorrowFinding>,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<Pass1Output, AllocError> {
+  if (meta.nPlaces <= 64) {
+    return runPass1Single(a, cfg, meta, findings, dropFlagPlaces);
+  }
+  return runPass1Multi(a, cfg, meta, findings, dropFlagPlaces);
+}
+
+/// Runs the complete 3-pass Fast Bitset NLL Borrow Checker on a constructed `BorrowCfg`,
+/// gating `Instant.now()` syscalls strictly on `traceEnabled` (`D1` zero-overhead when off).
+pub fn solveBorrowCfgWithTiming(
+  a: AllocRef,
+  cfg: &mut BorrowCfg,
+  traceEnabled: bool,
+) -> Result<BorrowCheckResult, AllocError> {
+  t0 := traceEnabled ? Instant.now() : (Instant){ .ns = 0 };
+  meta := try prepareSolvedMeta(a, cfg);
+
+  findings := Vec<BorrowFinding>.new(a);
+  {
+    early := cfg.earlyFindings.asSlice();
+    ei: usize = 0;
+    while (ei < early.len) {
+      try findings.push(early[ei]);
+      ei = ei + 1;
+    }
+  }
+  dropFlagPlaces := Vec<u32>.new(a);
+
+  p1 := try runPass1Dispatch(a, &*cfg, &meta, &mut findings, &mut dropFlagPlaces);
+
+  if (meta.useSingleWord) {
+    _ := try runPass2And3Single(a, &*cfg, &meta, &p1, &mut findings);
+  } else {
+    _ := try runPass2And3Multi(a, &*cfg, &meta, &p1, &mut findings);
+  }
+
+  totalOps: u32 = 0;
+  numBlocks: u32 = 0;
+  {
+    blocks := cfg.blocks.asSlice();
+    numBlocks = (u32)blocks.len;
+    bi: usize = 0;
+    while (bi < blocks.len) {
+      totalOps = totalOps + (u32)blocks[bi].ops.len();
+      bi = bi + 1;
+    }
+  }
+  elNs: u64 = 0;
+  if (traceEnabled) {
+    t1 := Instant.now();
+    elNs = elapsedNs(&t0, &t1);
+  }
+  outDropPlan := replace(&mut p1.dropPlan, DropPlan.empty(a));
+  return .Ok(
+    (BorrowCheckResult){
+    .findings = findings,
+    .dropFlagPlaces = dropFlagPlaces,
+    .dropPlan = outDropPlan,
+    .skippedTrivial = false,
+    .usedSingleWord = meta.useSingleWord,
+    .numBlocks = numBlocks,
+    .numOps = totalOps,
+    .numPlaces = (u32)meta.nPlaces,
+    .numLoans = (u32)meta.nLoans,
+    .numOriginSlots = (u32)meta.nOriginSlots,
+    .elapsedNs = elNs,
+  }
+  );
+}
+
+/// Runs the complete 3-pass Fast Bitset NLL Borrow Checker with timing enabled.
+pub fn solveBorrowCfg(a: AllocRef, cfg: &mut BorrowCfg) -> Result<BorrowCheckResult, AllocError> {
+  return solveBorrowCfgWithTiming(a, cfg, true);
+}

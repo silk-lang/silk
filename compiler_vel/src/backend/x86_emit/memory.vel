@@ -1,0 +1,1753 @@
+//! Memory loads/stores, bulk copy/fill, dynamic slots, va_start, atomics, inline asm, and ABI calls (`backend.x86_emit.memory`).
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  ArchOperation,
+  AtomicOrdering,
+  Binary,
+  Block,
+  BlockExit,
+  CallAbi,
+  CallingConvention,
+  Cast,
+  Constant,
+  ConstantForm,
+  Count,
+  Definition,
+  Edge,
+  Extreme,
+  InlineAsm,
+  Instruction,
+  Kind,
+  Modify,
+  Operation,
+  OptLevel,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import backend.x86_asm as xasm
+import backend.x86_asm { AsmCallReloc, AsmError, Constraint, ConstraintKind, OperandBinding }
+import backend.x86_encode as enc
+import backend.x86_encode { Alu, Mem as X86Mem, Shift }
+import backend.x86_frame.types as xf
+import backend.x86_frame.types { FramePlan }
+import backend.x86_object as xobj
+import backend.x86_object { Function, ObjectError, Relocation, RelocationKind, RodataJumpEntry, Unsupported }
+import backend.x86_unwind { UnwindInfo }
+import backend.x86_emit.state as xst
+import backend.x86_emit.values as xval
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Forward declarations
+pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Result<bool, AllocError>;
+pub fn emitLoad(em: &mut xst.Emitter, function: &SsaFunction, addrVal: u64, offset: u64, kind: Kind, result: u64) -> Result<bool, AllocError>;
+pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal: u64, offset: u64) -> Result<bool, AllocError>;
+pub fn emitDynamicSlot(em: &mut xst.Emitter, function: &SsaFunction, sizeVal: u64, alignment: u64, result: u64) -> Result<bool, AllocError>;
+pub fn emitCopyBytes(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, srcVal: u64, size: u64) -> Result<bool, AllocError>;
+pub fn emitFill(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, fillByte: u8, size: u64) -> Result<bool, AllocError>;
+pub fn emitCopyCounted(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, srcVal: u64, countVal: u64) -> Result<bool, AllocError>;
+pub fn emitFillCounted(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, byteVal: u64, countVal: u64) -> Result<bool, AllocError>;
+pub fn emitVaStart(em: &mut xst.Emitter, function: &SsaFunction, vaPtrVal: u64) -> Result<bool, AllocError>;
+pub fn emitAtomicLoad(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, addrVal: u64, result: u64) -> Result<bool, AllocError>;
+pub fn emitAtomicStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal: u64, ordering: AtomicOrdering) -> Result<bool, AllocError>;
+pub fn emitAtomicModify(em: &mut xst.Emitter, function: &SsaFunction, which: Modify, kind: Kind, addrVal: u64, val: u64, result: u64) -> Result<bool, AllocError>;
+pub fn emitCompareExchange(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, addrVal: u64, expected: u64, replacement: u64, result: u64) -> Result<bool, AllocError>;
+pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize, kind: Kind, ops: &[u64], result: u64) -> Result<bool, AllocError>;
+pub fn emitCall(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, symbolIdx: usize, indirect: bool, fixed: usize, abiIdx: usize, inst: Instruction, ops: &[u64], isTailCall: bool) -> Result<bool, AllocError>;
+fn storeReturnPiece(em: &mut xst.Emitter, kind: Kind, dstVal: u64, valueClass: AbiValueClass, gpRet: &mut usize, fpRet: &mut usize) -> Result<bool, AllocError>;
+
+pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Result<bool, AllocError> {
+  const argCount := function.arguments.len();
+  gpMoves := Vec<xst.GpMove>.new(em.alloc);
+  xmmMoves := Vec<xst.XmmMove>.new(em.alloc);
+  xmmReserved: u64 = 0;
+  gpIdx := (usize)0;
+  fpIdx := (usize)0;
+  stackOff: i32 = 16; // [rbp + 16] is first incoming stack argument
+  a := (usize)0;
+  // Phase A: perform all immediate stack/`i128` stores (writing zero allocated GP/XMM registers)
+  // and defer all register-targeted moves into `gpMoves`/`xmmMoves` for parallel resolution.
+  while (a < argCount) {
+    const val := function.arguments.asSlice()[a];
+    const kind := function.value(val).kind;
+    const abi := function.argumentAbi(a);
+    const home := xst.valOff(em, val);
+    const homeReg := xst.valReg(em, val);
+    const homeXmm := xst.valXmm(em, val);
+    if (abi.byvalSize > 0) {
+      // `byval` aggregate lives on the caller's stack; the SSA argument is its address!
+      const align: i32 = ((abi.byvalAlignment > 8) ? ((i32)abi.byvalAlignment) : (8));
+      stackOff = xst.alignI32(stackOff, align);
+      if (homeReg != xf.regNone()) {
+        try gpMoves.push((xst.GpMove){
+          .srcKind = 4, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = stackOff,
+          .dstIsReg = true, .dstReg = homeReg, .dstOff = 0, .done = false,
+        });
+      } else if (home != 0) {
+        _ := try enc.lea64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+      }
+      stackOff = stackOff + (i32)(((abi.byvalSize + 7) / 8) * 8);
+    } else if (kind.isVector()) {
+      const sz := kind.storeSize();
+      if (sz <= 16 && fpIdx < 8) {
+        if (homeXmm != xf.regNone()) {
+          const srcXmm := (u8)fpIdx;
+          if (homeXmm != srcXmm) {
+            try xmmMoves.push((xst.XmmMove){
+              .srcKind = 0, .width = 16, .srcVal = 0, .srcReg = srcXmm, .srcOff = 0,
+              .dstIsReg = true, .dstReg = homeXmm, .dstOff = 0, .done = false,
+            });
+          } else if (homeXmm < 16) {
+            xmmReserved = xmmReserved | (1ULL << (u64)homeXmm);
+          }
+        } else if (home != 0) {
+          const lm0 := xst.localMem(&em.frame, home);
+          _ := try xst.emitMovdqaMr(em, lm0, (u8)fpIdx);
+        }
+        fpIdx = fpIdx + (usize)1;
+      } else {
+        const align: i32 = ((sz >= 16) ? (16) : (8));
+        stackOff = xst.alignI32(stackOff, align);
+        if (homeXmm != xf.regNone() && (sz == 16 || (sz == 32 && xst.hasFeat(em, xf.featAvx2())))) {
+          try xmmMoves.push((xst.XmmMove){
+            .srcKind = 1, .width = (u8)sz, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = stackOff,
+            .dstIsReg = true, .dstReg = homeXmm, .dstOff = 0, .done = false,
+          });
+        } else if (home != 0) {
+          off := (usize)0;
+          while (off < sz) {
+            _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff + (i32)off));
+            _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home + (i32)off), enc.r11());
+            off = off + 8;
+          }
+        }
+        stackOff = stackOff + (i32)(((sz + 7) / 8) * 8);
+      }
+    } else if (kind.isFloat()) {
+      if (fpIdx < 8) {
+        if (homeXmm != xf.regNone()) {
+          const srcXmm := (u8)fpIdx;
+          if (homeXmm != srcXmm) {
+            const w: u8 = ((kind.bits == 64) ? (8) : (4));
+            try xmmMoves.push((xst.XmmMove){
+              .srcKind = 0, .width = w, .srcVal = 0, .srcReg = srcXmm, .srcOff = 0,
+              .dstIsReg = true, .dstReg = homeXmm, .dstOff = 0, .done = false,
+            });
+          } else if (homeXmm < 16) {
+            xmmReserved = xmmReserved | (1ULL << (u64)homeXmm);
+          }
+        } else if (home != 0) {
+          if (kind.bits == 64) {
+            const lm1 := xst.localMem(&em.frame, home);
+            _ := try xst.emitMovsdMr(em, lm1, (u8)fpIdx);
+          } else {
+            const lm2 := xst.localMem(&em.frame, home);
+            _ := try xst.emitMovssMr(em, lm2, (u8)fpIdx);
+          }
+        }
+        fpIdx = fpIdx + (usize)1;
+      } else {
+        if (homeXmm != xf.regNone()) {
+          const w: u8 = ((kind.bits == 64) ? (8) : (4));
+          try xmmMoves.push((xst.XmmMove){
+            .srcKind = 1, .width = w, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = stackOff,
+            .dstIsReg = true, .dstReg = homeXmm, .dstOff = 0, .done = false,
+          });
+        } else if (home != 0) {
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+        }
+        stackOff = stackOff + 8;
+      }
+    } else if (kind.bits > 64) {
+      if (function.argumentValueClass(a) == AbiValueClass.X87) {
+        // 80-bit x87 `long double` is always passed in 16-byte-aligned stack memory on SysV AMD64.
+        stackOff = xst.alignI32(stackOff, 16);
+        if (home != 0) {
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff + 8));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home + 8), enc.r11());
+        }
+        stackOff = stackOff + 16;
+      } else if (function.argumentValueClass(a) == AbiValueClass.VectorRegister) {
+        // 128-bit scalar passed in `xmm0..xmm7` (`_Float128` / `_Decimal128` / binary128).
+        if (fpIdx < 8) {
+          if (home != 0) {
+            const lm3 := xst.localMem(&em.frame, home);
+            _ := try xst.emitMovdqaMr(em, lm3, (u8)fpIdx);
+          }
+          fpIdx = fpIdx + (usize)1;
+        } else {
+          stackOff = xst.alignI32(stackOff, 16);
+          if (home != 0) {
+            _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+            _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+            _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff + 8));
+            _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home + 8), enc.r11());
+          }
+          stackOff = stackOff + 16;
+        }
+      } else if (gpIdx + 2 <= 6) {
+        // `i128`: two consecutive GP registers if both fit, else 16 bytes on stack.
+        if (home != 0) {
+          _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, home), xst.sysvGpArg(gpIdx));
+          _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, home + 8), xst.sysvGpArg(gpIdx + (usize)1));
+        }
+        gpIdx = gpIdx + 2;
+      } else {
+        stackOff = xst.alignI32(stackOff, 16);
+        if (home != 0) {
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff + 8));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home + 8), enc.r11());
+        }
+        stackOff = stackOff + 16;
+      }
+    } else {
+      // Ordinary <=64-bit integer or address.
+      if (gpIdx < 6) {
+        const srcReg := xst.sysvGpArg(gpIdx);
+        if (homeReg != xf.regNone()) {
+          if (homeReg != srcReg) {
+            try gpMoves.push((xst.GpMove){
+              .srcKind = 0, .srcBytes = 8, .srcVal = 0, .srcReg = srcReg, .srcOff = 0,
+              .dstIsReg = true, .dstReg = homeReg, .dstOff = 0, .done = false,
+            });
+          }
+        } else if (home != 0) {
+          _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, home), srcReg);
+        }
+        gpIdx = gpIdx + (usize)1;
+      } else {
+        if (homeReg != xf.regNone()) {
+          try gpMoves.push((xst.GpMove){
+            .srcKind = 1, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = stackOff,
+            .dstIsReg = true, .dstReg = homeReg, .dstOff = 0, .done = false,
+          });
+        } else if (home != 0) {
+          _ := try enc.movRm64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
+        }
+        stackOff = stackOff + 8;
+      }
+    }
+    a = a + (usize)1;
+  }
+  // Phase B: execute all register-targeted XMM and GP moves in parallel.
+  if (xmmMoves.len() > (usize)0) {
+    try xval.resolveXmmMoves(em, function, &mut xmmMoves, xmmReserved);
+  }
+  if (gpMoves.len() > (usize)0) {
+    try xval.resolveGpMoves(em, function, &mut gpMoves);
+  }
+  em.fixedGpCount = gpIdx;
+  em.fixedFpCount = fpIdx;
+  em.fixedStackBytes = (u64)(stackOff - 16);
+  return .Ok(true);
+}
+
+pub fn emitLoad(em: &mut xst.Emitter, function: &SsaFunction, addrVal: u64, offset: u64, kind: Kind, result: u64) -> Result<bool, AllocError> {
+  if (kind.isVector()) {
+    const sz := kind.storeSize();
+    if (sz == (usize)0) { return .Ok(true); }
+    const dstXmm := xst.valXmm(em, result);
+    const dstOff := xst.valOff(em, result);
+    if (dstXmm == xf.regNone() && dstOff == 0) { return .Ok(true); }
+    if (sz == 16) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      const targetXmm := ((dstXmm != xf.regNone()) ? (dstXmm) : (0));
+      const useAvx := xst.hasFeat(em, xf.featAvx());
+      if (kind.isFloat()) {
+        if (kind.bits == 64) {
+          if (useAvx) { _ := try enc.vmovupdXmmRm(&mut em.code, targetXmm, mem); }
+          else { _ := try enc.movupdRm(&mut em.code, targetXmm, mem); }
+        } else {
+          if (useAvx) { _ := try enc.vmovupsXmmRm(&mut em.code, targetXmm, mem); }
+          else { _ := try enc.movupsRm(&mut em.code, targetXmm, mem); }
+        }
+      } else {
+        if (useAvx) { _ := try enc.vmovdquXmmRm(&mut em.code, targetXmm, mem); }
+        else { _ := try enc.movdquRm(&mut em.code, targetXmm, mem); }
+      }
+      if (dstXmm == xf.regNone()) {
+        if (useAvx) { _ := try enc.vmovdquXmmMr(&mut em.code, xst.localMem(&em.frame, dstOff), 0); }
+        else { _ := try enc.movdqaMr(&mut em.code, xst.localMem(&em.frame, dstOff), 0); }
+      }
+      return .Ok(true);
+    }
+    if (sz == 32) {
+      if (xst.hasFeat(em, xf.featAvx2()) && (kind.isInteger() || (kind.isFloat() && (kind.bits == 32 || kind.bits == 64)))) {
+        const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+        const targetYmm := ((dstXmm != xf.regNone()) ? (dstXmm) : (0));
+        if (kind.isFloat()) {
+          if (kind.bits == 64) { _ := try enc.vmovupdYmmRm(&mut em.code, targetYmm, mem); }
+          else { _ := try enc.vmovupsYmmRm(&mut em.code, targetYmm, mem); }
+        } else {
+          _ := try enc.vmovdquYmmRm(&mut em.code, targetYmm, mem);
+        }
+        if (dstXmm == xf.regNone()) {
+          if (kind.isFloat()) {
+            if (kind.bits == 64) { _ := try enc.vmovupdYmmMr(&mut em.code, xst.localMem(&em.frame, dstOff), 0); }
+            else { _ := try enc.vmovupsYmmMr(&mut em.code, xst.localMem(&em.frame, dstOff), 0); }
+          } else {
+            _ := try enc.vmovdquYmmMr(&mut em.code, xst.localMem(&em.frame, dstOff), 0);
+          }
+        }
+        return .Ok(true);
+      }
+      try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.r11());
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r11(), 0));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(enc.r11(), 16));
+      const lm10 := xst.localMem(&em.frame, dstOff);
+      _ := try xst.emitMovdqaMr(em, lm10, 0);
+      const lm11 := xst.localMem(&em.frame, dstOff + 16);
+      _ := try xst.emitMovdqaMr(em, lm11, 1);
+      return .Ok(true);
+    }
+    if (sz == 8 && kind.isInteger() && kind.bits == 8 && dstXmm != xf.regNone()) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      _ := try xst.emitMovqRmXmm(em, dstXmm, mem);
+      return .Ok(true);
+    }
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      xst.clearRegCache(em, enc.rax());
+      if (sz == 1) { _ := try enc.movzxRm8(&mut em.code, enc.rax(), mem); }
+      else if (sz == 2) { _ := try enc.movzxRm16(&mut em.code, enc.rax(), mem); }
+      else if (sz == 4) { _ := try enc.movRm32(&mut em.code, enc.rax(), mem); }
+      else { _ := try enc.movRm64(&mut em.code, enc.rax(), mem); }
+      const dstMem := xst.localMem(&em.frame, dstOff);
+      return xval.storeSmallVecMem(em, sz, dstMem, enc.rax());
+    }
+    try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.rsi());
+    // Copy exact `sz` bytes from `[rsi]` into `[rbp + dstOff]`.
+    _ := try enc.lea64(&mut em.code, enc.rdi(), xst.localMem(&em.frame, dstOff));
+    try enc.movImm64(&mut em.code, enc.rcx(), (u64)sz);
+    return enc.repMovsb(&mut em.code);
+  }
+  if (kind.isFloat()) {
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    const targetXmm := xst.dstXmmOrScratch(em, result, 0);
+    if (kind.bits == 64) {
+      _ := try xst.emitMovsdRm(em, targetXmm, mem);
+      return xval.storeFloat(em, result, targetXmm, true);
+    }
+    _ := try xst.emitMovssRm(em, targetXmm, mem);
+    return xval.storeFloat(em, result, targetXmm, false);
+  }
+  if (kind.bits > 64) {
+    try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.rsi());
+    xst.clearRegCache(em, enc.rax());
+    _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(enc.rsi(), 0));
+    _ := try enc.movRm64(&mut em.code, enc.rdx(), X86Mem.baseDisp(enc.rsi(), 8));
+    return xval.storePair(em, result, enc.rax(), enc.rdx());
+  }
+  const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+  const dst := xst.dstRegOrScratch(em, result, enc.rax());
+  xst.clearRegCache(em, dst);
+  const bytes := kind.elementBytes();
+  if (bytes == 1) {
+    _ := try enc.movzxRm8(&mut em.code, dst, mem);
+    if (kind.bits == 1) { try enc.aluRi32(&mut em.code, Alu.And, dst, 1); }
+  } else if (bytes == 2) {
+    _ := try enc.movzxRm16(&mut em.code, dst, mem);
+  } else if (bytes == 4) {
+    _ := try enc.movRm32(&mut em.code, dst, mem);
+  } else {
+    _ := try enc.movRm64(&mut em.code, dst, mem);
+  }
+  return xval.storeGp(em, result, dst);
+}
+
+pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal: u64, offset: u64) -> Result<bool, AllocError> {
+  const kind := function.value(val).kind;
+  if (kind.isVector()) {
+    const sz := kind.storeSize();
+    if (sz == (usize)0) { return .Ok(true); }
+    if (sz == 16) {
+      const mem := try xval.resolveAddrMemNoRax(em, function, addrVal, offset, enc.r11());
+      const srcXmm := try xval.xmmOrLoadVec128(em, function, val, 0);
+      const useAvx := xst.hasFeat(em, xf.featAvx());
+      if (kind.isFloat()) {
+        if (kind.bits == 64) {
+          if (useAvx) { _ := try enc.vmovupdXmmMr(&mut em.code, mem, srcXmm); }
+          else { _ := try enc.movupdMr(&mut em.code, mem, srcXmm); }
+        } else {
+          if (useAvx) { _ := try enc.vmovupsXmmMr(&mut em.code, mem, srcXmm); }
+          else { _ := try enc.movupsMr(&mut em.code, mem, srcXmm); }
+        }
+      } else {
+        if (useAvx) { _ := try enc.vmovdquXmmMr(&mut em.code, mem, srcXmm); }
+        else { _ := try enc.movdquMr(&mut em.code, mem, srcXmm); }
+      }
+      return .Ok(true);
+    }
+    if (sz == 32) {
+      if (xst.hasFeat(em, xf.featAvx2()) && (kind.isInteger() || (kind.isFloat() && (kind.bits == 32 || kind.bits == 64)))) {
+        const mem := try xval.resolveAddrMemNoRax(em, function, addrVal, offset, enc.r11());
+        const srcYmm := try xval.ymmOrLoadVec256(em, function, val, 0);
+        if (kind.isFloat()) {
+          if (kind.bits == 64) { _ := try enc.vmovupdYmmMr(&mut em.code, mem, srcYmm); }
+          else { _ := try enc.vmovupsYmmMr(&mut em.code, mem, srcYmm); }
+        } else {
+          _ := try enc.vmovdquYmmMr(&mut em.code, mem, srcYmm);
+        }
+        return .Ok(true);
+      }
+      try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.r11());
+      try xval.vectorAddr(em, function, val, enc.r10());
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r10(), 0));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(enc.r10(), 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r11(), 0), 0);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r11(), 16), 1);
+      return .Ok(true);
+    }
+    if (sz == 8 && kind.isInteger() && kind.bits == 8 && function.value(val).definition != Definition.Const) {
+      const srcXmm := xst.valXmm(em, val);
+      if (srcXmm != xf.regNone()) {
+        const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+        _ := try xst.emitMovqMrXmm(em, mem, srcXmm);
+        return .Ok(true);
+      }
+    }
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+      const mem := try xval.resolveAddrMemNoRax(em, function, addrVal, offset, enc.r11());
+      try xval.loadSmallVecGp(em, function, val, enc.rax());
+      return xval.storeSmallVecMem(em, sz, mem, enc.rax());
+    }
+    try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.rdi());
+    try xval.vectorAddr(em, function, val, enc.rsi());
+    try enc.movImm64(&mut em.code, enc.rcx(), (u64)sz);
+    return enc.repMovsb(&mut em.code);
+  }
+  if (kind.isFloat()) {
+    const mem := try xval.resolveAddrMemNoRax(em, function, addrVal, offset, enc.r11());
+    const homeXmm := ((function.value(val).definition != Definition.Const) ? (xst.valXmm(em, val)) : (xf.regNone()));
+    const srcXmm := ((homeXmm != xf.regNone()) ? (homeXmm) : (0));
+    if (homeXmm == xf.regNone()) {
+      try xval.loadFloat(em, function, val, 0, enc.rax());
+    }
+    if (kind.bits == 64) {
+      _ := try xst.emitMovsdMr(em, mem, srcXmm);
+    } else {
+      _ := try xst.emitMovssMr(em, mem, srcXmm);
+    }
+    return .Ok(true);
+  }
+  if (kind.bits > 64) {
+    try xval.emitAddrWithOffset(em, function, addrVal, offset, enc.rdi());
+    try xval.loadPair(em, function, val, enc.rax(), enc.rdx());
+    _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rax());
+    _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rdi(), 8), enc.rdx());
+    return .Ok(true);
+  }
+  const bytes := kind.elementBytes();
+  if (xst.isFoldedPromotedByteRmw(em, val) && bytes == 1) {
+    const tProd := function.producerOf(val);
+    const binVal := function.operandsOf(tProd)[0];
+    const bProd := function.producerOf(binVal);
+    const bInst := function.instruction(bProd);
+    const bOps := function.operandsOf(bProd);
+    const aluOp := match bInst.operation {
+      Operation.Binary { operation } => match operation {
+        Binary.Add => Alu.Add,
+        Binary.Sub => Alu.Sub,
+        Binary.And => Alu.And,
+        Binary.Or => Alu.Or,
+        _ => Alu.Xor,
+      },
+      _ => Alu.Add,
+    };
+    const rhsVal := ((xst.isFoldedRmwInner(em, bOps[0])) ? (bOps[1]) : (bOps[0]));
+    if (function.isBits(rhsVal)) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      const imm8 := (u8)(function.constantOf(rhsVal).low & 0xFF);
+      _ := try enc.aluMi8(&mut em.code, aluOp, mem, imm8);
+      return .Ok(true);
+    }
+    const srcReg := try xval.regOrLoad(em, function, rhsVal, enc.rax());
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    _ := try enc.aluMr8(&mut em.code, aluOp, mem, srcReg);
+    return .Ok(true);
+  }
+  if (xst.isFoldedRmwBin(em, val) && (bytes == 1 || bytes == 4 || bytes == 8)) {
+    const rProd := function.producerOf(val);
+    const rInst := function.instruction(rProd);
+    const rOps := function.operandsOf(rProd);
+    const aluOp := match rInst.operation {
+      Operation.Binary { operation } => match operation {
+        Binary.Add => Alu.Add,
+        Binary.Sub => Alu.Sub,
+        Binary.And => Alu.And,
+        Binary.Or => Alu.Or,
+        _ => Alu.Xor,
+      },
+      _ => Alu.Add,
+    };
+    const rhsVal := ((xst.isFoldedRmwLoad(em, rOps[0])) ? (rOps[1]) : (rOps[0]));
+    if (bytes == 1 && function.isBits(rhsVal)) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      const imm8 := (u8)(function.constantOf(rhsVal).low & 0xFF);
+      _ := try enc.aluMi8(&mut em.code, aluOp, mem, imm8);
+      return .Ok(true);
+    }
+    const imm := ((bytes != 1) ? (xst.constBitsImm32(function, rhsVal, kind.bits)) : ((xst.Imm32){ .ok = false, .value = 0 }));
+    if (imm.ok) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      if (bytes == 8) {
+        _ := try enc.aluMi64(&mut em.code, aluOp, mem, imm.value);
+      } else {
+        _ := try enc.aluMi32(&mut em.code, aluOp, mem, imm.value);
+      }
+      return .Ok(true);
+    }
+    const srcReg := try xval.regOrLoad(em, function, rhsVal, enc.rax());
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    if (bytes == 8) {
+      _ := try enc.aluMr64(&mut em.code, aluOp, mem, srcReg);
+    } else if (bytes == 4) {
+      _ := try enc.aluMr32(&mut em.code, aluOp, mem, srcReg);
+    } else {
+      _ := try enc.aluMr8(&mut em.code, aluOp, mem, srcReg);
+    }
+    return .Ok(true);
+  }
+  if (xst.isFusedCallStore(em, val)) {
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    if (bytes == 1) {
+      _ := try enc.movMr8(&mut em.code, mem, enc.rax());
+    } else if (bytes == 2) {
+      _ := try enc.movMr16(&mut em.code, mem, enc.rax());
+    } else if (bytes == 4) {
+      _ := try enc.movMr32(&mut em.code, mem, enc.rax());
+    } else {
+      _ := try enc.movMr64(&mut em.code, mem, enc.rax());
+    }
+    return .Ok(true);
+  }
+  if (bytes == 8) {
+    const imm := xst.constBitsImm32(function, val, 64);
+    if (imm.ok) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      _ := try enc.movMi64(&mut em.code, mem, imm.value);
+      return .Ok(true);
+    }
+  } else if (bytes == 4) {
+    const imm := xst.constBitsImm32(function, val, 32);
+    if (imm.ok) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      _ := try enc.movMi32(&mut em.code, mem, (u64)imm.value & 0xFFFFFFFF);
+      return .Ok(true);
+    }
+  } else if (bytes == 1 && function.isBits(val)) {
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    const imm8 := (u8)xst.maskBits(function.constantOf(val).low, kind.bits);
+    _ := try enc.movMi8(&mut em.code, mem, imm8);
+    return .Ok(true);
+  }
+  // Load `srcReg` into `rax` (or home GPR) BEFORE `resolveAddrMem` so `ConstantForm.Symbol`/
+  // `ThreadLocal` with large offsets using `r11` scratch never clobber `mem`'s base register.
+  if (bytes == 1 && kind.bits == 1 && !xst.isKnownBool(em, val)) {
+    try xval.loadGp(em, function, val, enc.rax());
+    xst.clearRegCache(em, enc.rax());
+    try enc.aluRi32(&mut em.code, Alu.And, enc.rax(), 1);
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    _ := try enc.movMr8(&mut em.code, mem, enc.rax());
+    return .Ok(true);
+  }
+  const storeVal := ((xst.isFusedTrunc(em, val)) ? (function.operandsOf(function.producerOf(val))[(usize)0]) : (val));
+  const srcReg := ((storeVal != none() && storeVal == em.lastSpillGpVal && xst.valReg(em, storeVal) == xf.regNone()) ? (enc.rax()) : (try xval.regOrLoad(em, function, storeVal, enc.rax())));
+  const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+  if (bytes == 1) {
+    _ := try enc.movMr8(&mut em.code, mem, srcReg);
+  } else if (bytes == 2) {
+    _ := try enc.movMr16(&mut em.code, mem, srcReg);
+  } else if (bytes == 4) {
+    _ := try enc.movMr32(&mut em.code, mem, srcReg);
+  } else {
+    _ := try enc.movMr64(&mut em.code, mem, srcReg);
+  }
+  return .Ok(true);
+}
+
+pub fn emitDynamicSlot(em: &mut xst.Emitter, function: &SsaFunction, sizeVal: u64, alignment: u64, result: u64) -> Result<bool, AllocError> {
+  const align := ((alignment < 16) ? (16) : (alignment));
+  try xval.loadGp(em, function, sizeVal, enc.rax());
+  // Round size up to multiple of `align` (power of 2 >= 16).
+  try enc.movImm64(&mut em.code, enc.rcx(), align - 1);
+  try enc.aluRr64(&mut em.code, Alu.Add, enc.rax(), enc.rcx());
+  try enc.not64(&mut em.code, enc.rcx());
+  try enc.aluRr64(&mut em.code, Alu.And, enc.rax(), enc.rcx());
+  try enc.aluRr64(&mut em.code, Alu.Sub, enc.rsp(), enc.rax());
+  if (align > 16) {
+    try enc.aluRr64(&mut em.code, Alu.And, enc.rsp(), enc.rcx());
+  }
+  return xval.storeGp(em, result, enc.rsp());
+}
+
+pub fn emitCopyBytes(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, srcVal: u64, size: u64) -> Result<bool, AllocError> {
+  if (size == 0) { return .Ok(true); }
+  if (size <= 64) {
+    // Load all bytes into scratch regs (`rax, rcx, xmm0..xmm3`) BEFORE emitting any stores so
+    // arbitrary overlapping `src`/`dst` regions are 100% `memmove`-exact, and never clobber
+    // caller-saved GPRs (`rdi, rsi, r8, r9`) or XMMs (`xmm4..xmm15`).
+    const dstSb := xst.valSlotBase(em, dstVal);
+    const dstBase := ((dstSb != 0) ? (xst.frameBaseReg(&em.frame)) : (try xval.regOrLoad(em, function, dstVal, enc.r11())));
+    const dstDisp: i32 = ((dstSb != 0) ? (em.frame.frameBaseOff + dstSb) : (0));
+    const srcSb := xst.valSlotBase(em, srcVal);
+    const srcBase := ((srcSb != 0) ? (xst.frameBaseReg(&em.frame)) : (try xval.regOrLoad(em, function, srcVal, enc.r10())));
+    const srcDisp: i32 = ((srcSb != 0) ? (em.frame.frameBaseOff + srcSb) : (0));
+    const s := (i32)size;
+    if (size == 1) {
+      _ := try enc.movzxRm8(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 2) {
+      _ := try enc.movzxRm16(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 3) {
+      _ := try enc.movzxRm16(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm8(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 2));
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 2), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 4) {
+      _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 5) {
+      _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm8(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 4));
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 4), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 6) {
+      _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm16(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 4));
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 4), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 7) {
+      _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movRm32(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 3));
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 3), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 8) {
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 9) {
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm8(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 8));
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 10) {
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm16(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 8));
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 12) {
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movRm32(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + 8));
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rcx());
+      return .Ok(true);
+    }
+    if (size < 16) {
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movRm64(&mut em.code, enc.rcx(), X86Mem.baseDisp(srcBase, srcDisp + s - 8));
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + s - 8), enc.rcx());
+      return .Ok(true);
+    }
+    if (size == 16) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      return .Ok(true);
+    }
+    if (size == 17) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm8(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 16), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 18) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movzxRm16(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 16), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 20) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 16), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 24) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 16), enc.rax());
+      return .Ok(true);
+    }
+    if (size <= 32) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(srcBase, srcDisp + s - 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 1);
+      return .Ok(true);
+    }
+    if (size == 40) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 32));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 1);
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 32), enc.rax());
+      return .Ok(true);
+    }
+    if (size <= 48) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquRm(em, 2, X86Mem.baseDisp(srcBase, srcDisp + s - 16));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 1);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 2);
+      return .Ok(true);
+    }
+    if (size == 56) {
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+      _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(srcBase, srcDisp + 16));
+      _ := try xst.emitMovdquRm(em, 2, X86Mem.baseDisp(srcBase, srcDisp + 32));
+      _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(srcBase, srcDisp + 48));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 1);
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 32), 2);
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 48), enc.rax());
+      return .Ok(true);
+    }
+    _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(srcBase, srcDisp));
+    _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(srcBase, srcDisp + 16));
+    _ := try xst.emitMovdquRm(em, 2, X86Mem.baseDisp(srcBase, srcDisp + 32));
+    _ := try xst.emitMovdquRm(em, 3, X86Mem.baseDisp(srcBase, srcDisp + s - 16));
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 1);
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 32), 2);
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 3);
+    return .Ok(true);
+  }
+  if (size <= 2048) {
+    const dstSb := xst.valSlotBase(em, dstVal);
+    const srcSb := xst.valSlotBase(em, srcVal);
+    if (dstSb != 0) {
+      _ := try enc.lea64(&mut em.code, enc.r10(), xst.localMem(&em.frame, dstSb));
+    } else {
+      try xval.loadGp(em, function, dstVal, enc.r10());
+    }
+    if (srcSb != 0) {
+      _ := try enc.lea64(&mut em.code, enc.r11(), xst.localMem(&em.frame, srcSb));
+    } else {
+      try xval.loadGp(em, function, srcVal, enc.r11());
+    }
+    const chunks16 := size / 16;
+    const rem := size % 16;
+    try enc.aluRr64(&mut em.code, Alu.Cmp, enc.r10(), enc.r11());
+    const toBwd := try xst.emitJcc(em, enc.ccA());
+    // Forward path (`dst <= src`).
+    try enc.movImm64(&mut em.code, enc.rcx(), chunks16);
+    const fwdStart := em.code.len();
+    _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r11(), 0));
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), 0), 0);
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.r11(), 16);
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.r10(), 16);
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.rcx(), 1);
+    const fwdBack := try xst.emitJcc(em, enc.ccNe());
+    xst.patchTo(em, fwdBack, fwdStart);
+    if (rem != 0) {
+      const backDisp := (i32)rem - 16;
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r11(), backDisp));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), backDisp), 0);
+    }
+    const toDone := try xst.emitJmp(em);
+    // Backward path (`dst > src`).
+    xst.patchHere(em, toBwd);
+    const endOff := (i32)(size - 16);
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.r11(), endOff);
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.r10(), endOff);
+    try enc.movImm64(&mut em.code, enc.rcx(), chunks16);
+    const bwdStart := em.code.len();
+    _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r11(), 0));
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), 0), 0);
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.r11(), 16);
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.r10(), 16);
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.rcx(), 1);
+    const bwdBack := try xst.emitJcc(em, enc.ccNe());
+    xst.patchTo(em, bwdBack, bwdStart);
+    if (rem != 0) {
+      const fwdDisp := 16 - (i32)rem;
+      _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r11(), fwdDisp));
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), fwdDisp), 0);
+    }
+    xst.patchHere(em, toDone);
+    return .Ok(true);
+  }
+  // Use `memmove` to guarantee overlapping-copy safety per `SsaFunction` specification.
+  if (xst.addrValUsesReg(em, function, srcVal, enc.rdi())) {
+    try xval.loadGp(em, function, dstVal, enc.r10());
+    try xval.loadGp(em, function, srcVal, enc.rsi());
+    try enc.movRr64(&mut em.code, enc.rdi(), enc.r10());
+  } else {
+    try xval.loadGp(em, function, dstVal, enc.rdi());
+    try xval.loadGp(em, function, srcVal, enc.rsi());
+  }
+  try enc.movImm64(&mut em.code, enc.rdx(), size);
+  return xst.callExternal(em, "memmove");
+}
+
+pub fn emitFill(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, fillByte: u8, size: u64) -> Result<bool, AllocError> {
+  if (size == 0) { return .Ok(true); }
+  if (size <= 64) {
+    const dstSb := xst.valSlotBase(em, dstVal);
+    const dstBase := ((dstSb != 0) ? (xst.frameBaseReg(&em.frame)) : (try xval.regOrLoad(em, function, dstVal, enc.r10())));
+    const dstDisp: i32 = ((dstSb != 0) ? (em.frame.frameBaseOff + dstSb) : (0));
+    const b16: u64 = (u64)fillByte * 0x0101;
+    const b32: u64 = (u64)fillByte * 0x01010101;
+    const b64: u64 = (u64)fillByte * 0x0101010101010101;
+    const s := (i32)size;
+    if (size == 1) {
+      _ := try enc.movMi8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), fillByte);
+      return .Ok(true);
+    }
+    if (size == 2) {
+      try enc.movImm64(&mut em.code, enc.rax(), b16);
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 3) {
+      try enc.movImm64(&mut em.code, enc.rax(), b16);
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 2), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 4) {
+      _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), b32);
+      return .Ok(true);
+    }
+    if (size == 5) {
+      _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), b32);
+      _ := try enc.movMi8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 4), fillByte);
+      return .Ok(true);
+    }
+    if (size == 6) {
+      try enc.movImm64(&mut em.code, enc.rax(), b32);
+      _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 4), enc.rax());
+      return .Ok(true);
+    }
+    if (size == 7) {
+      _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), b32);
+      _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 3), b32);
+      return .Ok(true);
+    }
+    if (size == 8) {
+      if (fillByte == 0 || fillByte == 0xFF) {
+        const imm64: i32 = ((fillByte == 0) ? (0) : (-1));
+        _ := try enc.movMi64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), imm64);
+        return .Ok(true);
+      }
+      try enc.movImm64(&mut em.code, enc.rax(), b64);
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      return .Ok(true);
+    }
+    if (size < 16) {
+      if (fillByte == 0 || fillByte == 0xFF) {
+        const imm64: i32 = ((fillByte == 0) ? (0) : (-1));
+        _ := try enc.movMi64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), imm64);
+        if (size == 9) {
+          _ := try enc.movMi8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), fillByte);
+        } else if (size == 12) {
+          _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), b32);
+        } else {
+          _ := try enc.movMi64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + s - 8), imm64);
+        }
+        return .Ok(true);
+      }
+      try enc.movImm64(&mut em.code, enc.rax(), b64);
+      _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp), enc.rax());
+      if (size == 9) {
+        _ := try enc.movMr8(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rax());
+      } else if (size == 10) {
+        _ := try enc.movMr16(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rax());
+      } else if (size == 12) {
+        _ := try enc.movMr32(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + 8), enc.rax());
+      } else {
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(dstBase, dstDisp + s - 8), enc.rax());
+      }
+      return .Ok(true);
+    }
+    // 16..64 bytes: broadcast pattern into `xmm0` and emit unaligned SSE2/AVX stores.
+    if (fillByte == 0) {
+      try xst.emitPxorRr(em, 0, 0);
+    } else {
+      try enc.movImm64(&mut em.code, enc.rax(), b64);
+      try xst.emitMovqToXmm(em, 0, enc.rax());
+      try xst.emitPunpcklqdqRr(em, 0, 0);
+    }
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp), 0);
+    if (size == 16) { return .Ok(true); }
+    if (size <= 32) {
+      if (size == 20) { _ := try xst.emitMovssMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 0); }
+      else if (size == 24) { _ := try xst.emitMovsdMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 0); }
+      else { _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 0); }
+      return .Ok(true);
+    }
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 16), 0);
+    if (size <= 48) {
+      if (size == 36) { _ := try xst.emitMovssMr(em, X86Mem.baseDisp(dstBase, dstDisp + 32), 0); }
+      else if (size == 40) { _ := try xst.emitMovsdMr(em, X86Mem.baseDisp(dstBase, dstDisp + 32), 0); }
+      else { _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 0); }
+      return .Ok(true);
+    }
+    _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + 32), 0);
+    if (size == 52) { _ := try xst.emitMovssMr(em, X86Mem.baseDisp(dstBase, dstDisp + 48), 0); }
+    else if (size == 56) { _ := try xst.emitMovsdMr(em, X86Mem.baseDisp(dstBase, dstDisp + 48), 0); }
+    else { _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(dstBase, dstDisp + s - 16), 0); }
+    return .Ok(true);
+  }
+  // > 64 bytes: 32B/iter SSE2/AVX fill loop using ONLY scratch regs (`r10`, `rcx`, `rax`, `xmm0`),
+  // so caller-saved GPRs (`rdi`, `rsi`, `r8`, `r9`) and allocatable XMMs (`xmm4..xmm15`) stay live!
+  const dstSb := xst.valSlotBase(em, dstVal);
+  if (dstSb != 0) {
+    _ := try enc.lea64(&mut em.code, enc.r10(), xst.localMem(&em.frame, dstSb));
+  } else {
+    try xval.loadGp(em, function, dstVal, enc.r10());
+  }
+  if (fillByte == 0) {
+    try xst.emitPxorRr(em, 0, 0);
+  } else {
+    const b64: u64 = (u64)fillByte * 0x0101010101010101;
+    try enc.movImm64(&mut em.code, enc.rax(), b64);
+    try xst.emitMovqToXmm(em, 0, enc.rax());
+    try xst.emitPunpcklqdqRr(em, 0, 0);
+  }
+  const chunks32 := size / 32;
+  const rem := size % 32;
+  try enc.movImm64(&mut em.code, enc.rcx(), chunks32);
+  const loopStart := em.code.len();
+  _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), 0), 0);
+  _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), 16), 0);
+  try enc.aluRi64(&mut em.code, Alu.Add, enc.r10(), 32);
+  try enc.aluRi64(&mut em.code, Alu.Sub, enc.rcx(), 1);
+  const back := try xst.emitJcc(em, enc.ccNe());
+  xst.patchTo(em, back, loopStart);
+  if (rem != 0) {
+    if (rem <= 16) {
+      const tailDisp := (i32)rem - 16;
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), tailDisp), 0);
+    } else {
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), 0), 0);
+      const tailDisp := (i32)rem - 16;
+      _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.r10(), tailDisp), 0);
+    }
+  }
+  return .Ok(true);
+}
+
+pub fn emitCopyCounted(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, srcVal: u64, countVal: u64) -> Result<bool, AllocError> {
+  if (xst.addrValUsesReg(em, function, srcVal, enc.rdi())
+    || xst.addrValUsesReg(em, function, countVal, enc.rdi())
+    || xst.addrValUsesReg(em, function, countVal, enc.rsi())) {
+    try xval.loadGp(em, function, dstVal, enc.r10());
+    try xval.loadGp(em, function, srcVal, enc.r11());
+    try xval.loadGp(em, function, countVal, enc.rdx());
+    try enc.movRr64(&mut em.code, enc.rdi(), enc.r10());
+    try enc.movRr64(&mut em.code, enc.rsi(), enc.r11());
+  } else {
+    try xval.loadGp(em, function, dstVal, enc.rdi());
+    try xval.loadGp(em, function, srcVal, enc.rsi());
+    try xval.loadGp(em, function, countVal, enc.rdx());
+  }
+  return xst.callExternal(em, "memmove");
+}
+
+pub fn emitFillCounted(em: &mut xst.Emitter, function: &SsaFunction, dstVal: u64, byteVal: u64, countVal: u64) -> Result<bool, AllocError> {
+  if (xst.addrValUsesReg(em, function, byteVal, enc.rdi()) || xst.addrValUsesReg(em, function, countVal, enc.rdi())) {
+    try xval.loadGp(em, function, dstVal, enc.r10());
+    try xval.loadGp(em, function, byteVal, enc.rax());
+    try xval.loadGp(em, function, countVal, enc.rcx());
+    try enc.movRr64(&mut em.code, enc.rdi(), enc.r10());
+  } else {
+    try xval.loadGp(em, function, dstVal, enc.rdi());
+    try xval.loadGp(em, function, byteVal, enc.rax());
+    try xval.loadGp(em, function, countVal, enc.rcx());
+  }
+  return enc.repStosb(&mut em.code);
+}
+
+// ---- VaStart ----
+pub fn emitVaStart(em: &mut xst.Emitter, function: &SsaFunction, vaPtrVal: u64) -> Result<bool, AllocError> {
+  try xval.loadGp(em, function, vaPtrVal, enc.r11());
+  const gpOff: u64 = ((em.fixedGpCount < 6) ? ((u64)(em.fixedGpCount * 8)) : (48));
+  const fpOff: u64 = ((em.fixedFpCount < 8) ? (48 + (u64)(em.fixedFpCount * 16)) : (176));
+  _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(enc.r11(), 0), gpOff);
+  _ := try enc.movMi32(&mut em.code, X86Mem.baseDisp(enc.r11(), 4), fpOff);
+  // overflow_arg_area = rbp + 16 + fixedStackBytes
+  _ := try enc.lea64(&mut em.code, enc.rax(), xst.localMem(&em.frame, 16 + (i32)em.fixedStackBytes));
+  _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.r11(), 8), enc.rax());
+  // reg_save_area = rbp + regSaveOffset
+  _ := try enc.lea64(&mut em.code, enc.rax(), xst.localMem(&em.frame, em.frame.regSaveOffset));
+  _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.r11(), 16), enc.rax());
+  return .Ok(true);
+}
+
+// ---- Atomics ----
+pub fn emitAtomicLoad(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, addrVal: u64, result: u64) -> Result<bool, AllocError> {
+  // On x86-64 TSO, naturally aligned loads are acquire-atomic; `emitLoad` reads directly.
+  return emitLoad(em, function, addrVal, 0, kind, result);
+}
+
+pub fn emitAtomicStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal: u64, ordering: AtomicOrdering) -> Result<bool, AllocError> {
+  // On x86-64 TSO, naturally aligned `mov` stores are Relaxed and Release atomic; SeqCst uses `xchg`.
+  if (ordering != AtomicOrdering.SeqCst) {
+    return emitStore(em, function, val, addrVal, 0);
+  }
+  const kind := function.value(val).kind;
+  try xval.loadGp(em, function, val, enc.rax());
+  try xval.loadGp(em, function, addrVal, enc.rdi());
+  const w := kind.elementBytes();
+  _ := try enc.xchgMr(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rax(), w);
+  return .Ok(true);
+}
+
+pub fn emitAtomicModify(em: &mut xst.Emitter, function: &SsaFunction, which: Modify, kind: Kind, addrVal: u64, val: u64, result: u64) -> Result<bool, AllocError> {
+  if (xst.addrValUsesReg(em, function, val, enc.rdi())) {
+    try xval.loadGp(em, function, addrVal, enc.r10());
+    try xval.loadGp(em, function, val, enc.rsi());
+    try enc.movRr64(&mut em.code, enc.rdi(), enc.r10());
+  } else {
+    try xval.loadGp(em, function, addrVal, enc.rdi());
+    try xval.loadGp(em, function, val, enc.rsi());
+  }
+  const w := kind.elementBytes();
+  if (which == Modify.Exchange) {
+    try enc.movRr64(&mut em.code, enc.rax(), enc.rsi());
+    _ := try enc.xchgMr(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rax(), w);
+    try xval.normalizeInt(em, enc.rax(), kind.bits, false);
+    return xval.storeGp(em, result, enc.rax());
+  }
+  if (which == Modify.Add) {
+    try enc.movRr64(&mut em.code, enc.rax(), enc.rsi());
+    _ := try enc.lockXadd(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rax(), w);
+    try xval.normalizeInt(em, enc.rax(), kind.bits, false);
+    return xval.storeGp(em, result, enc.rax());
+  }
+  if (which == Modify.Sub) {
+    try enc.movRr64(&mut em.code, enc.rax(), enc.rsi());
+    try enc.neg64(&mut em.code, enc.rax());
+    _ := try enc.lockXadd(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rax(), w);
+    try xval.normalizeInt(em, enc.rax(), kind.bits, false);
+    return xval.storeGp(em, result, enc.rax());
+  }
+  // General `lock cmpxchg` retry loop for And/Or/Xor/SignedMin/Max/UnsignedMin/Max.
+  if (w == 1) {
+    _ := try enc.movzxRm8(&mut em.code, enc.rax(), X86Mem.baseDisp(enc.rdi(), 0));
+  }
+  else if (w == 2) {
+    _ := try enc.movzxRm16(&mut em.code, enc.rax(), X86Mem.baseDisp(enc.rdi(), 0));
+  }
+  else if (w == 4) {
+    _ := try enc.movRm32(&mut em.code, enc.rax(), X86Mem.baseDisp(enc.rdi(), 0));
+  }
+  else {
+    _ := try enc.movRm64(&mut em.code, enc.rax(), X86Mem.baseDisp(enc.rdi(), 0));
+  }
+  const retry := em.code.len();
+  try enc.movRr64(&mut em.code, enc.rcx(), enc.rax());
+  match which {
+    Modify.And => { try enc.aluRr64(&mut em.code, Alu.And, enc.rcx(), enc.rsi()); },
+    Modify.Or => { try enc.aluRr64(&mut em.code, Alu.Or, enc.rcx(), enc.rsi()); },
+    Modify.Xor => { try enc.aluRr64(&mut em.code, Alu.Xor, enc.rcx(), enc.rsi()); },
+    _ => {
+      const isSigned := which == Modify.SignedMinimum || which == Modify.SignedMaximum;
+      const cc := match which {
+        Modify.SignedMinimum => enc.ccG(),
+        Modify.SignedMaximum => enc.ccL(),
+        Modify.UnsignedMinimum => enc.ccA(),
+        _ => enc.ccB(),
+      };
+      try enc.movRr64(&mut em.code, enc.r8(), enc.rcx());
+      try enc.movRr64(&mut em.code, enc.r9(), enc.rsi());
+      try xval.normalizeInt(em, enc.r8(), kind.bits, isSigned);
+      try xval.normalizeInt(em, enc.r9(), kind.bits, isSigned);
+      try enc.aluRr64(&mut em.code, Alu.Cmp, enc.r8(), enc.r9());
+      try enc.cmov64(&mut em.code, cc, enc.rcx(), enc.rsi());
+    },
+  };
+  _ := try enc.lockCmpxchg(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rcx(), w);
+  const back := try xst.emitJcc(em, enc.ccNe());
+  xst.patchTo(em, back, retry);
+  try xval.normalizeInt(em, enc.rax(), kind.bits, false);
+  return xval.storeGp(em, result, enc.rax());
+}
+
+pub fn emitCompareExchange(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, addrVal: u64, expected: u64, replacement: u64, result: u64) -> Result<bool, AllocError> {
+  if (kind.bits > 64) {
+    try xval.loadGp(em, function, addrVal, enc.rdi());
+    try xval.loadPair(em, function, expected, enc.rax(), enc.rdx());
+    try xval.loadPair(em, function, replacement, enc.rbx(), enc.rcx());
+    _ := try enc.lockCmpxchg16b(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0));
+    try enc.setcc(&mut em.code, enc.ccE(), enc.r8());
+    try enc.movzxRr8(&mut em.code, enc.r8(), enc.r8());
+    try xval.storePair(em, result, enc.rax(), enc.rdx());
+    return xval.storeGp(em, result + 1, enc.r8());
+  }
+  if (xst.addrValUsesReg(em, function, expected, enc.rdi()) || xst.addrValUsesReg(em, function, replacement, enc.rdi())) {
+    try xval.loadGp(em, function, addrVal, enc.r10());
+    try xval.loadGp(em, function, expected, enc.rax());
+    try xval.loadGp(em, function, replacement, enc.rcx());
+    try enc.movRr64(&mut em.code, enc.rdi(), enc.r10());
+  } else {
+    try xval.loadGp(em, function, addrVal, enc.rdi());
+    try xval.loadGp(em, function, expected, enc.rax());
+    try xval.loadGp(em, function, replacement, enc.rcx());
+  }
+  const w := kind.elementBytes();
+  _ := try enc.lockCmpxchg(&mut em.code, X86Mem.baseDisp(enc.rdi(), 0), enc.rcx(), w);
+  try enc.setcc(&mut em.code, enc.ccE(), enc.r10());
+  try xval.normalizeInt(em, enc.rax(), kind.bits, false);
+  try enc.movzxRr8(&mut em.code, enc.r10(), enc.r10());
+  try xval.storeGp(em, result, enc.rax());
+  return xval.storeGp(em, result + 1, enc.r10());
+}
+
+// ---- Inline Assembly ----
+pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize, kind: Kind, ops: &[u64], result: u64) -> Result<bool, AllocError> {
+  const asmInfo: &InlineAsm = function.asmAt(asmIdx);
+  const hasOut := !kind.isUnit();
+  const parsed := try xasm.parseConstraints(em.alloc, asmInfo.constraints.asBytes(), hasOut);
+  const cs := parsed.asSlice();
+  const clobMask := xasm.parseClobberMask(asmInfo.clobbers.asBytes());
+
+  // Reserve all fixed registers + clobbers + rsp(4) + rbp(5).
+  used: u64 = clobMask | (1ULL << 4) | (1ULL << 5);
+  c := (usize)0;
+  while (c < cs.len) {
+    if (cs[c].kind == ConstraintKind.FixedReg && cs[c].reg < 16) {
+      used = used | (1ULL << (u64)cs[c].reg);
+    }
+    c = c + (usize)1;
+  }
+
+  // Assign a physical GPR to every operand slot `$0..$N`.
+  bindings := try Vec<OperandBinding>.withCapacity(em.alloc, cs.len);
+  const allocOrder: [9]u8 = { 0, 7, 6, 2, 1, 8, 9, 10, 11 };
+  c = (usize)0;
+  while (c < cs.len) {
+    const cur := cs[c];
+    if (cur.kind == ConstraintKind.FixedReg) {
+      try bindings.push((OperandBinding){ .reg = cur.reg, .isMemory = false });
+    } else if (cur.kind == ConstraintKind.TiedOutput) {
+      const outReg := bindings.asSlice()[(usize)0].reg;
+      try bindings.push((OperandBinding){ .reg = outReg, .isMemory = false });
+    } else {
+      chosen: u8 = 0;
+      k := (usize)0;
+      while (k < 9) {
+        const cand := allocOrder[k];
+        if ((used & (1ULL << (u64)cand)) == 0) {
+          chosen = cand;
+          used = used | (1ULL << (u64)cand);
+          break;
+        }
+        k = k + (usize)1;
+      }
+      try bindings.push((OperandBinding){ .reg = chosen, .isMemory = cur.kind == ConstraintKind.Memory });
+    }
+    c = c + (usize)1;
+  }
+
+  // Load input operands into their assigned GPRs.
+  const bound := bindings.asSlice();
+  opAt := (usize)0;
+  while (opAt < ops.len) {
+    const slotIdx := ((hasOut) ? (opAt + (usize)1) : (opAt));
+    if (slotIdx < bound.len) {
+      try xval.loadGp(em, function, ops[opAt], bound[slotIdx].reg);
+    }
+    opAt = opAt + (usize)1;
+  }
+
+  // Assemble the template directly into `em.code`.
+  asmRelocs := Vec<AsmCallReloc>.new(em.alloc);
+  match xasm.assemble(em.alloc, &mut em.code, &mut asmRelocs, asmInfo.template.asBytes(), bound) {
+    .Ok(_) => {},
+    .Err(err) => {
+      match err {
+        AsmError.Unsupported(bad) => { return xst.failUnsupported(em, bad.detail.asBytes()); },
+        AsmError.Alloc(e) => { return .Err(e); },
+      }
+    },
+  }
+  const rels := asmRelocs.asSlice();
+  r := (usize)0;
+  while (r < rels.len) {
+    try xst.addReloc(em, rels[r].offset, RelocationKind.Plt32, rels[r].symbol.asBytes(), -4);
+    r = r + (usize)1;
+  }
+
+  // Store the output GPR into `result`'s home slot.
+  if (hasOut && bound.len > (usize)0) {
+    try xval.storeGp(em, result, bound[(usize)0].reg);
+  }
+  return .Ok(true);
+}
+
+// ---- Calls (SysV AMD64 C & Silk ABI, Direct & Indirect, 0/1/2-Value Returns) ----
+pub fn emitCall(
+  em: &mut xst.Emitter,
+  function: &SsaFunction,
+  instIdx: usize,
+  symbolIdx: usize,
+  indirect: bool,
+  fixed: usize,
+  abiIdx: usize,
+  inst: Instruction,
+  ops: &[u64],
+  isTailCall: bool
+) -> Result<bool, AllocError> {
+  const ccMasks := em.frame.coldCallSaveMask.asSlice();
+  const coldSaveMask: u8 = ((instIdx < ccMasks.len) ? (ccMasks[instIdx]) : (0));
+  if (coldSaveMask != 0) {
+    const baseOff := em.frame.callerSaveOffset;
+    if ((coldSaveMask & 1) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff), enc.r8());
+    }
+    if ((coldSaveMask & 2) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff + 8), enc.r9());
+    }
+    if ((coldSaveMask & 4) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff + 16), enc.rsi());
+    }
+    if ((coldSaveMask & 8) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff + 24), enc.rdi());
+    }
+    if ((coldSaveMask & 16) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff + 32), enc.rdx());
+    }
+    if ((coldSaveMask & 32) != 0) {
+      _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, baseOff + 40), enc.rcx());
+    }
+  }
+  const argStart := ((indirect) ? ((usize)1) : ((usize)0));
+  const argCount := ops.len - argStart;
+  const hasAbi := abiIdx != ~(usize)0;
+  const callAbi := ((hasAbi) ? (function.callAbi(abiIdx)) : ((CallAbi){
+    .callingConvention = CallingConvention.Silk, .resultExtension = AbiExtension.None, .resultClass = AbiValueClass.Default, .parameterStart = (usize)0, .parameterCount = (usize)0
+  }));
+
+  // First pass: plan how each argument is passed (GP reg, XMM reg, or stack offset).
+  gpCount := (usize)0;
+  fpCount := (usize)0;
+  stackSize: u64 = 0;
+  argClass := try Vec<u8>.withCapacity(em.alloc, argCount); // 0=GP, 1=FP, 2=I128_GP, 3=STACK, 4=BYVAL, 5=VEC_FP, 6=VEC_STACK, 7=I128_XMM
+  argLoc := try Vec<u64>.withCapacity(em.alloc, argCount); // reg index or stack byte offset
+  a := (usize)0;
+  while (a < argCount) {
+    const opVal := ops[argStart + a];
+    const k := function.value(opVal).kind;
+    const pAbi := ((hasAbi && a < callAbi.parameterCount) ? (function.callParameterAbisOf(abiIdx)[a]) : (ParameterAbi.plain()));
+    if (pAbi.byvalSize > 0) {
+      const align: u64 = ((pAbi.byvalAlignment > 8) ? ((u64)pAbi.byvalAlignment) : (8));
+      stackSize = xst.alignUpU64(stackSize, align);
+      try argClass.push(4);
+      try argLoc.push(stackSize);
+      stackSize = stackSize + ((pAbi.byvalSize + 7) / 8) * 8;
+    } else if (k.isVector()) {
+      const sz := (u64)k.storeSize();
+      if (sz <= 16 && fpCount < 8) {
+        try argClass.push(5);
+        try argLoc.push((u64)fpCount);
+        fpCount = fpCount + (usize)1;
+      } else {
+        const align: u64 = ((sz >= 16) ? (16) : (8));
+        stackSize = xst.alignUpU64(stackSize, align);
+        try argClass.push(6);
+        try argLoc.push(stackSize);
+        stackSize = stackSize + ((sz + 7) / 8) * 8;
+      }
+    } else if (k.isFloat()) {
+      if (fpCount < 8) {
+        try argClass.push(1);
+        try argLoc.push((u64)fpCount);
+        fpCount = fpCount + (usize)1;
+      } else {
+        try argClass.push(3);
+        try argLoc.push(stackSize);
+        stackSize = stackSize + 8;
+      }
+    } else if (k.bits > 64) {
+      if (function.callParameterValueClass(abiIdx, a) == AbiValueClass.X87) {
+        // 80-bit x87 `long double` is always passed in 16-byte-aligned stack memory on SysV AMD64.
+        stackSize = xst.alignUpU64(stackSize, 16);
+        try argClass.push(3);
+        try argLoc.push(stackSize);
+        stackSize = stackSize + 16;
+      } else if (function.callParameterValueClass(abiIdx, a) == AbiValueClass.VectorRegister) {
+        if (fpCount < 8) {
+          try argClass.push(7);
+          try argLoc.push((u64)fpCount);
+          fpCount = fpCount + (usize)1;
+        } else {
+          stackSize = xst.alignUpU64(stackSize, 16);
+          try argClass.push(3);
+          try argLoc.push(stackSize);
+          stackSize = stackSize + 16;
+        }
+      } else if (gpCount + 2 <= 6) {
+        try argClass.push(2);
+        try argLoc.push((u64)gpCount);
+        gpCount = gpCount + 2;
+      } else {
+        stackSize = xst.alignUpU64(stackSize, 16);
+        try argClass.push(3);
+        try argLoc.push(stackSize);
+        stackSize = stackSize + 16;
+      }
+    } else {
+      if (gpCount < 6) {
+        try argClass.push(0);
+        try argLoc.push((u64)gpCount);
+        gpCount = gpCount + (usize)1;
+      } else {
+        try argClass.push(3);
+        try argLoc.push(stackSize);
+        stackSize = stackSize + 8;
+      }
+    }
+    a = a + (usize)1;
+  }
+
+  const outgoingStack := xst.alignUpU64(stackSize, 16);
+  if (outgoingStack > 0) {
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), (i32)outgoingStack);
+  }
+
+  // Second pass: populate outgoing stack arguments first (so scratch regs are completely free).
+  const cls := argClass.asSlice();
+  const loc := argLoc.asSlice();
+  a = (usize)0;
+  while (a < argCount) {
+    const opVal := ops[argStart + a];
+    const k := function.value(opVal).kind;
+    const pAbi := ((hasAbi && a < callAbi.parameterCount) ? (function.callParameterAbisOf(abiIdx)[a]) : (ParameterAbi.plain()));
+    const off := (i32)loc[a];
+    if (cls[a] == 4) {
+      // `byval`: copy `pAbi.byvalSize` bytes from pointer operand to `[rsp + off]`.
+      try xval.loadGp(em, function, opVal, enc.rsi());
+      _ := try enc.lea64(&mut em.code, enc.rdi(), X86Mem.baseDisp(enc.rsp(), off));
+      try enc.movImm64(&mut em.code, enc.rcx(), pAbi.byvalSize);
+      try enc.repMovsb(&mut em.code);
+    } else if (cls[a] == 6) {
+      // Vector passed on stack (wide vector or 9th+ XMM vector argument).
+      const sz := k.storeSize();
+      if (sz == 16) {
+        const srcXmm := try xval.xmmOrLoadVec128(em, function, opVal, 0);
+        _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.rsp(), off), srcXmm);
+      } else if (sz == 32) {
+        if (xst.hasFeat(em, xf.featAvx2()) && (k.isInteger() || (k.isFloat() && (k.bits == 32 || k.bits == 64)))) {
+          const srcYmm := try xval.ymmOrLoadVec256(em, function, opVal, 0);
+          _ := try enc.vmovdquYmmMr(&mut em.code, X86Mem.baseDisp(enc.rsp(), off), srcYmm);
+        } else {
+          try xval.vectorAddr(em, function, opVal, enc.r10());
+          _ := try xst.emitMovdquRm(em, 0, X86Mem.baseDisp(enc.r10(), 0));
+          _ := try xst.emitMovdquRm(em, 1, X86Mem.baseDisp(enc.r10(), 16));
+          _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.rsp(), off), 0);
+          _ := try xst.emitMovdquMr(em, X86Mem.baseDisp(enc.rsp(), off + 16), 1);
+        }
+      } else if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+        try xval.loadSmallVecGp(em, function, opVal, enc.rax());
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), off), enc.rax());
+      } else if (sz > (usize)0) {
+        try xval.vectorAddr(em, function, opVal, enc.rsi());
+        _ := try enc.lea64(&mut em.code, enc.rdi(), X86Mem.baseDisp(enc.rsp(), off));
+        try enc.movImm64(&mut em.code, enc.rcx(), (u64)sz);
+        try enc.repMovsb(&mut em.code);
+      }
+    } else if (cls[a] == 3) {
+      if (k.isFloat()) {
+        try xval.loadFloat(em, function, opVal, 0, enc.rax());
+        if (k.bits == 64) { _ := try xst.emitMovsdMr(em, X86Mem.baseDisp(enc.rsp(), off), 0); }
+        else { _ := try xst.emitMovssMr(em, X86Mem.baseDisp(enc.rsp(), off), 0); }
+      } else if (k.bits > 64) {
+        try xval.loadPair(em, function, opVal, enc.rax(), enc.r10());
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), off), enc.rax());
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), off + 8), enc.r10());
+      } else {
+        try xval.loadGp(em, function, opVal, enc.rax());
+        try xval.applyParamExt(em, enc.rax(), k.bits, pAbi.extension);
+        _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), off), enc.rax());
+      }
+    }
+    a = a + (usize)1;
+  }
+
+  // Third pass: stage XMM register arguments conflict-free via `resolveXmmMoves` (may clobber
+  // `rax` for float/small-vec constants; never clobbers allocated GPRs).
+  xmmMoves := Vec<xst.XmmMove>.new(em.alloc);
+  xmmReserved: u64 = 0;
+  a = (usize)0;
+  while (a < argCount) {
+    const opVal := ops[argStart + a];
+    if (cls[a] == 1) {
+      const dstXmm := (u8)loc[a];
+      const k := function.value(opVal).kind;
+      const w: u8 = ((k.bits == 64) ? (8) : (4));
+      const srcInfo := function.value(opVal);
+      srcKind: u8 = 2;
+      srcReg: u8 = xf.regNone();
+      srcOff: i32 = 0;
+      if (srcInfo.definition != Definition.Const) {
+        const sx := xst.valXmm(em, opVal);
+        if (sx != xf.regNone()) {
+          srcKind = 0;
+          srcReg = sx;
+        } else {
+          const so := xst.valOff(em, opVal);
+          if (so != 0) {
+            srcKind = 1;
+            srcOff = so;
+          }
+        }
+      }
+      if (!(srcKind == 0 && srcReg == dstXmm)) {
+        try xmmMoves.push((xst.XmmMove){
+          .srcKind = srcKind, .width = w, .srcVal = opVal, .srcReg = srcReg, .srcOff = srcOff,
+          .dstIsReg = true, .dstReg = dstXmm, .dstOff = 0, .done = false,
+        });
+      } else if (dstXmm < 16) {
+        xmmReserved = xmmReserved | (1ULL << (u64)dstXmm);
+      }
+    } else if (cls[a] == 5) {
+      const dstXmm := (u8)loc[a];
+      const sz := function.value(opVal).kind.storeSize();
+      if (sz == 16) {
+        const srcInfo := function.value(opVal);
+        srcKind: u8 = 2;
+        srcReg: u8 = xf.regNone();
+        srcOff: i32 = 0;
+        if (srcInfo.definition != Definition.Const) {
+          const sx := xst.valXmm(em, opVal);
+          if (sx != xf.regNone()) {
+            srcKind = 0;
+            srcReg = sx;
+          } else {
+            const so := xst.valOff(em, opVal);
+            if (so != 0) {
+              srcKind = 1;
+              srcOff = so;
+            }
+          }
+        }
+        if (!(srcKind == 0 && srcReg == dstXmm)) {
+          try xmmMoves.push((xst.XmmMove){
+            .srcKind = srcKind, .width = 16, .srcVal = opVal, .srcReg = srcReg, .srcOff = srcOff,
+            .dstIsReg = true, .dstReg = dstXmm, .dstOff = 0, .done = false,
+          });
+        } else if (dstXmm < 16) {
+          xmmReserved = xmmReserved | (1ULL << (u64)dstXmm);
+        }
+      } else if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+        try xmmMoves.push((xst.XmmMove){
+          .srcKind = 4, .width = 16, .srcVal = opVal, .srcReg = xf.regNone(), .srcOff = 0,
+          .dstIsReg = true, .dstReg = dstXmm, .dstOff = 0, .done = false,
+        });
+      } else {
+        try xmmMoves.push((xst.XmmMove){
+          .srcKind = 5, .width = 16, .srcVal = opVal, .srcReg = xf.regNone(), .srcOff = 0,
+          .dstIsReg = true, .dstReg = dstXmm, .dstOff = 0, .done = false,
+        });
+      }
+    }
+    a = a + (usize)1;
+  }
+  if (xmmMoves.len() > (usize)0) {
+    try xval.resolveXmmMoves(em, function, &mut xmmMoves, xmmReserved);
+  }
+  // Load 128-bit scalar arguments passed in `xmm0..xmm7` (`AbiValueClass.VectorRegister`).
+  a = (usize)0;
+  while (a < argCount) {
+    if (cls[a] == 7) {
+      try xval.loadI128ToXmm(em, function, ops[argStart + a], (u8)loc[a]);
+    }
+    a = a + (usize)1;
+  }
+
+  // Fourth pass: stage GP register arguments conflict-free via `resolveGpMoves`.
+  // For indirect calls, pre-load the callee pointer into `rax` before `resolveGpMoves` overwrites
+  // `rdi..r9` (`resolveGpMoves` + `applyParamExt` never clobber `rax` when all `dstIsReg == true`).
+  if (indirect) {
+    try xval.loadGp(em, function, ops[0], enc.rax());
+  }
+  gpMoves := Vec<xst.GpMove>.new(em.alloc);
+  a = (usize)0;
+  while (a < argCount) {
+    const opVal := ops[argStart + a];
+    if (cls[a] == 0) {
+      const dstReg := xst.sysvGpArg((usize)loc[a]);
+      const fBytes := xst.fusedLoadBytes(em, opVal);
+      if (fBytes != 0) {
+        try gpMoves.push((xst.GpMove){
+          .srcKind = 6, .srcBytes = fBytes, .srcVal = opVal, .srcReg = xf.regNone(), .srcOff = xst.fusedLoadOff(em, opVal),
+          .dstIsReg = true, .dstReg = dstReg, .dstOff = 0, .done = false,
+        });
+      } else {
+        const srcInfo := function.value(opVal);
+        srcKind: u8 = 3;
+        srcReg: u8 = xf.regNone();
+        srcOff: i32 = 0;
+        if (srcInfo.definition == Definition.Const) {
+          srcKind = 2;
+        } else {
+          const sb := xst.valSlotBase(em, opVal);
+          if (sb != 0) {
+            srcKind = 4;
+            srcOff = sb;
+          } else if (xst.foldedAddrKind(em, opVal) == 4) {
+            srcKind = 7;
+            srcReg = xst.rematOffsetBaseReg(em, opVal);
+            srcOff = xst.foldedAddrDisp(em, opVal);
+          } else {
+            const sr := xst.valReg(em, opVal);
+            if (sr != xf.regNone()) {
+              srcKind = 0;
+              srcReg = sr;
+            } else {
+              const so := xst.valOff(em, opVal);
+              if (so != 0) {
+                srcKind = 1;
+                srcOff = so;
+              }
+            }
+          }
+        }
+        if (!((srcKind == 0 && srcReg == dstReg) || (srcKind == 7 && srcReg == dstReg && srcOff == 0))) {
+          try gpMoves.push((xst.GpMove){
+            .srcKind = srcKind, .srcBytes = 8, .srcVal = opVal, .srcReg = srcReg, .srcOff = srcOff,
+            .dstIsReg = true, .dstReg = dstReg, .dstOff = 0, .done = false,
+          });
+        }
+      }
+    } else if (cls[a] == 2) {
+      const g := (usize)loc[a];
+      const loDst := xst.sysvGpArg(g);
+      const hiDst := xst.sysvGpArg(g + (usize)1);
+      const srcInfo := function.value(opVal);
+      if (srcInfo.definition == Definition.Const) {
+        const c := function.constantOf(opVal);
+        try gpMoves.push((xst.GpMove){
+          .srcKind = 5, .srcBytes = 8, .srcVal = c.low, .srcReg = xf.regNone(), .srcOff = 0,
+          .dstIsReg = true, .dstReg = loDst, .dstOff = 0, .done = false,
+        });
+        try gpMoves.push((xst.GpMove){
+          .srcKind = 5, .srcBytes = 8, .srcVal = c.high, .srcReg = xf.regNone(), .srcOff = 0,
+          .dstIsReg = true, .dstReg = hiDst, .dstOff = 0, .done = false,
+        });
+      } else {
+        const off := xst.valOff(em, opVal);
+        if (off != 0) {
+          try gpMoves.push((xst.GpMove){
+            .srcKind = 1, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = off,
+            .dstIsReg = true, .dstReg = loDst, .dstOff = 0, .done = false,
+          });
+          try gpMoves.push((xst.GpMove){
+            .srcKind = 1, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = off + 8,
+            .dstIsReg = true, .dstReg = hiDst, .dstOff = 0, .done = false,
+          });
+        } else {
+          try gpMoves.push((xst.GpMove){
+            .srcKind = 3, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = 0,
+            .dstIsReg = true, .dstReg = loDst, .dstOff = 0, .done = false,
+          });
+          try gpMoves.push((xst.GpMove){
+            .srcKind = 3, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = 0,
+            .dstIsReg = true, .dstReg = hiDst, .dstOff = 0, .done = false,
+          });
+        }
+      }
+    }
+    a = a + (usize)1;
+  }
+  if (gpMoves.len() > (usize)0) {
+    try xval.resolveGpMoves(em, function, &mut gpMoves);
+  }
+
+  // Apply ABI parameter extensions after parallel moves settle so aliased values are never corrupted.
+  a = (usize)0;
+  while (a < argCount) {
+    if (cls[a] == 0) {
+      const pAbi := ((hasAbi && a < callAbi.parameterCount) ? (function.callParameterAbisOf(abiIdx)[a]) : (ParameterAbi.plain()));
+      if (pAbi.extension != AbiExtension.None) {
+        const k := function.value(ops[argStart + a]).kind;
+        try xval.applyParamExt(em, xst.sysvGpArg((usize)loc[a]), k.bits, pAbi.extension);
+      }
+    }
+    a = a + (usize)1;
+  }
+
+  // SysV AMD64 variadic ABI (`al` = XMM arg count) + `call` (or tail-call `jmp`).
+  if (em.frame.usesYmm) {
+    try enc.vzeroupper(&mut em.code);
+  }
+  if (isTailCall) {
+    try xst.emitEpilogueNoRet(em);
+    const sym := function.symbolName(symbolIdx);
+    const jmpAt := try enc.jmpRel32(&mut em.code);
+    try xst.addReloc(em, jmpAt, RelocationKind.Plt32, sym, -4);
+    return .Ok(true);
+  }
+  if (indirect) {
+    if (fixed != ~(usize)0) {
+      try enc.movRr64(&mut em.code, enc.r11(), enc.rax());
+      try enc.movImm32(&mut em.code, enc.rax(), (u64)fpCount);
+      try enc.callReg(&mut em.code, enc.r11());
+    } else {
+      try enc.callReg(&mut em.code, enc.rax());
+    }
+  } else {
+    if (fixed != ~(usize)0) {
+      try enc.movImm32(&mut em.code, enc.rax(), (u64)fpCount);
+    }
+    const sym := function.symbolName(symbolIdx);
+    const callAt := try enc.callRel32(&mut em.code);
+    try xst.addReloc(em, callAt, RelocationKind.Plt32, sym, -4);
+  }
+
+  if (outgoingStack > 0) {
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), (i32)outgoingStack);
+  }
+
+  // Store 0, 1, or 2; return values per SysV AMD64 register assignment (`rax`/`rdx`, `xmm0`/`xmm1`,
+  // or x87 `st(0)` for 80-bit `long double`).
+  const rc := inst.resultCount();
+  if (rc != (usize)0 && !(rc == (usize)1 && xst.isFusedCallStore(em, inst.result))) {
+    const isTwoGpRet := rc >= 2
+      && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+      && !inst.secondKind.isVector() && !inst.secondKind.isFloat() && inst.secondKind.bits <= 64;
+    if (isTwoGpRet) {
+      try xval.storeGpPairRaxRdx(em, inst.result, inst.result + 1);
+    } else {
+      gpRet := (usize)0;
+      fpRet := (usize)0;
+      try storeReturnPiece(em, inst.kind, inst.result, callAbi.resultClass, &mut gpRet, &mut fpRet);
+      if (rc >= 2) {
+        const secondClass := ((callAbi.resultClass == AbiValueClass.X87 && !inst.secondKind.isVector() && !inst.secondKind.isFloat() && inst.secondKind.bits > 64) ? (AbiValueClass.X87) : (AbiValueClass.Default));
+        try storeReturnPiece(em, inst.secondKind, inst.result + 1, secondClass, &mut gpRet, &mut fpRet);
+      }
+    }
+  } else if (rc == (usize)0 && callAbi.resultClass == AbiValueClass.X87) {
+    // Discard unused x87 `st(0)` return so the x87 stack stays balanced.
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), 16);
+    _ := try enc.fstptMem(&mut em.code, X86Mem.baseDisp(enc.rsp(), 0));
+    try enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), 16);
+  }
+
+  if (coldSaveMask != 0) {
+    const baseOff := em.frame.callerSaveOffset;
+    if ((coldSaveMask & 1) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.r8(), xst.localMem(&em.frame, baseOff));
+    }
+    if ((coldSaveMask & 2) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.r9(), xst.localMem(&em.frame, baseOff + 8));
+    }
+    if ((coldSaveMask & 4) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.rsi(), xst.localMem(&em.frame, baseOff + 16));
+    }
+    if ((coldSaveMask & 8) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.rdi(), xst.localMem(&em.frame, baseOff + 24));
+    }
+    if ((coldSaveMask & 16) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.rdx(), xst.localMem(&em.frame, baseOff + 32));
+    }
+    if ((coldSaveMask & 32) != 0) {
+      _ := try enc.movRm64(&mut em.code, enc.rcx(), xst.localMem(&em.frame, baseOff + 40));
+    }
+  }
+  return .Ok(true);
+}
+
+fn storeReturnPiece(em: &mut xst.Emitter, kind: Kind, dstVal: u64, valueClass: AbiValueClass, gpRet: &mut usize, fpRet: &mut usize) -> Result<bool, AllocError> {
+  if (kind.isVector()) {
+    const xmm := (u8)(*fpRet);
+    *fpRet = *fpRet + (usize)1;
+    if (kind.storeSize() == 16) {
+      return xval.storeVec128(em, dstVal, xmm);
+    }
+    const off := xst.valOff(em, dstVal);
+    if (off != 0) {
+      const lm18 := xst.localMem(&em.frame, off);
+      _ := try xst.emitMovdqaMr(em, lm18, xmm);
+    }
+    return .Ok(true);
+  }
+  if (kind.isFloat()) {
+    const xmm := (u8)(*fpRet);
+    *fpRet = *fpRet + (usize)1;
+    return xval.storeFloat(em, dstVal, xmm, kind.bits == 64);
+  }
+  if (kind.bits > 64) {
+    if (valueClass == AbiValueClass.X87) {
+      const off := xst.valOff(em, dstVal);
+      if (off != 0) {
+        try enc.aluRr32(&mut em.code, Alu.Xor, enc.r10(), enc.r10());
+        _ := try enc.movMr64(&mut em.code, xst.localMem(&em.frame, off + 8), enc.r10());
+        _ := try enc.fstptMem(&mut em.code, xst.localMem(&em.frame, off));
+      } else {
+        try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), 16);
+        _ := try enc.fstptMem(&mut em.code, X86Mem.baseDisp(enc.rsp(), 0));
+        try enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), 16);
+      }
+      return .Ok(true);
+    }
+    if (valueClass == AbiValueClass.VectorRegister) {
+      const xmm := (u8)(*fpRet);
+      *fpRet = *fpRet + (usize)1;
+      const off := xst.valOff(em, dstVal);
+      if (off != 0) {
+        const lm19 := xst.localMem(&em.frame, off);
+        _ := try xst.emitMovdqaMr(em, lm19, xmm);
+      }
+      return .Ok(true);
+    }
+    *gpRet = *gpRet + 2;
+    return xval.storePair(em, dstVal, enc.rax(), enc.rdx());
+  }
+  const reg := ((*gpRet == (usize)0) ? (enc.rax()) : (enc.rdx()));
+  *gpRet = *gpRet + (usize)1;
+  return xval.storeGp(em, dstVal, reg);
+}

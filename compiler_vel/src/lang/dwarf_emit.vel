@@ -1,0 +1,842 @@
+//! Vel / C23 typed-unit -> DWARF v4 debug info builder (`lang.dwarf_emit`, `-g`).
+//!
+//! Translates `lang.type.TypeArena` types (base types including `DW_ATE_decimal_float` for
+//! `_Decimal32`/`64`/`128`, `DW_ATE_complex_float`, `_BitInt(N)`, pointers, checked references
+//! `&T`/`&mut T`, brand/lifetime wrappers, qualifiers, typedefs, structs/unions with byte and
+//! bit-field members, enums, arrays), file-scope globals (respecting `isImported` and canonical
+//! `linkNameIdx`), and defined functions (with parameters and local variables) into a
+//! `backend.dwarf_debug.DwarfUnit` ready for `AArch64MachOObject.packFragmentWithDwarf` and
+//! `X86ElfObject.packFragmentWithDwarf`.
+import backend.aarch64_object { Fragment as A64Fragment, Function as A64Function }
+import backend.dwarf_debug {
+  BaseEncoding,
+  DwarfUnit,
+  EnumeratorDesc,
+  GlobalVarDesc,
+  LineRow,
+  MemberDesc,
+  SubprogramDesc,
+  TypeKind as DwarfTypeKind,
+  VarDesc,
+  voidTypeId,
+}
+import backend.x86_object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Relocation as X86Relocation,
+  RodataJumpEntry as X86RodataJump,
+}
+import backend.x86_unwind { UnwindInfo as X86UnwindInfo }
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { NO_INSTANCE, PositionMap }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import lang.layout as Layout
+import lang.layout { FieldLayout, RecordLayout }
+import lang.module_graph { ModuleImportEdge }
+import lang.module_interface { ModuleInterface }
+import lang.parser { DeclSession, VelParseConfig, parseUnitWithVel }
+import lang.scope { BodyScope, DeclKind, Linkage }
+import lang.stmt { LocalDecl, TypedBody, parseFunctionBody }
+import lang.token_stream { lexVelUnit }
+import lang.type {
+  ArrayKind,
+  EnumeratorSpec,
+  FieldSpec,
+  QUAL_CONST,
+  QUAL_RESTRICT,
+  QUAL_VOLATILE,
+  ScalarKind,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.typed_tree { NO_LINK_NAME, TypedDecl, TypedUnit }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+const CACHE_UNSEEN: usize = ~(usize)0 - (usize)1;
+const CACHE_IN_PROGRESS: usize = ~(usize)0 - (usize)2;
+
+fn sameBytesDwarf(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + (usize)1;
+  }
+  return true;
+}
+
+fn alignUpU64(v: u64, align: u64) -> u64 {
+  if (align <= 1) {
+    return v;
+  }
+  const rem := v % align;
+  if (rem == 0) {
+    return v;
+  }
+  return v + (align - rem);
+}
+
+fn scalarDebugName(kind: ScalarKind) -> str<'static> {
+  match kind {
+    ScalarKind.Void => { return "void"; },
+    ScalarKind.Bool => { return "_Bool"; },
+    ScalarKind.Char => { return "char"; },
+    ScalarKind.SignedChar => { return "signed char"; },
+    ScalarKind.UnsignedChar => { return "unsigned char"; },
+    ScalarKind.Short => { return "short"; },
+    ScalarKind.UnsignedShort => { return "unsigned short"; },
+    ScalarKind.Int => { return "int"; },
+    ScalarKind.UnsignedInt => { return "unsigned int"; },
+    ScalarKind.Long => { return "long"; },
+    ScalarKind.UnsignedLong => { return "unsigned long"; },
+    ScalarKind.LongLong => { return "long long"; },
+    ScalarKind.UnsignedLongLong => { return "unsigned long long"; },
+    ScalarKind.Int128 => { return "__int128"; },
+    ScalarKind.UnsignedInt128 => { return "unsigned __int128"; },
+    ScalarKind.Float => { return "float"; },
+    ScalarKind.Double => { return "double"; },
+    ScalarKind.LongDouble => { return "long double"; },
+    ScalarKind.NullPtrT => { return "nullptr_t"; },
+    ScalarKind.ComplexFloat => { return "complex float"; },
+    ScalarKind.ComplexDouble => { return "complex double"; },
+    ScalarKind.ComplexLongDouble => { return "complex long double"; },
+    ScalarKind.Decimal32 => { return "_Decimal32"; },
+    ScalarKind.Decimal64 => { return "_Decimal64"; },
+    ScalarKind.Decimal128 => { return "_Decimal128"; },
+    ScalarKind.Decimal64x => { return "_Decimal64x"; },
+    ScalarKind.Decimal128x => { return "_Decimal128x"; },
+    ScalarKind.Float16 => { return "_Float16"; },
+    ScalarKind.Float32 => { return "_Float32"; },
+    ScalarKind.Float64 => { return "_Float64"; },
+    ScalarKind.Float128 => { return "_Float128"; },
+    ScalarKind.Float32x => { return "_Float32x"; },
+    ScalarKind.Float64x => { return "_Float64x"; },
+    ScalarKind.Float128x => { return "_Float128x"; },
+    ScalarKind.ImaginaryFloat => { return "float _Imaginary"; },
+    ScalarKind.ImaginaryDouble => { return "double _Imaginary"; },
+    ScalarKind.ImaginaryLongDouble => { return "long double _Imaginary"; },
+    ScalarKind.ImaginaryFloat16 => { return "_Float16 _Imaginary"; },
+    ScalarKind.ImaginaryFloat32 => { return "_Float32 _Imaginary"; },
+    ScalarKind.ImaginaryFloat64 => { return "_Float64 _Imaginary"; },
+    ScalarKind.ImaginaryFloat128 => { return "_Float128 _Imaginary"; },
+    ScalarKind.ImaginaryFloat32x => { return "_Float32x _Imaginary"; },
+    ScalarKind.ImaginaryFloat64x => { return "_Float64x _Imaginary"; },
+    ScalarKind.ImaginaryFloat128x => { return "_Float128x _Imaginary"; },
+    ScalarKind.ComplexFloat16 => { return "complex _Float16"; },
+    ScalarKind.ComplexFloat32 => { return "complex _Float32"; },
+    ScalarKind.ComplexFloat64 => { return "complex _Float64"; },
+    ScalarKind.ComplexFloat128 => { return "complex _Float128"; },
+    ScalarKind.ComplexFloat32x => { return "complex _Float32x"; },
+    ScalarKind.ComplexFloat64x => { return "complex _Float64x"; },
+    ScalarKind.ComplexFloat128x => { return "complex _Float128x"; },
+  };
+}
+
+fn scalarDebugEncoding(kind: ScalarKind, target: &CTarget) -> u8 {
+  match kind {
+    ScalarKind.Bool => { return BaseEncoding.boolean(); },
+    ScalarKind.Char => {
+      return target.charSigned() ? BaseEncoding.signedChar() : BaseEncoding.unsignedChar();
+    },
+    ScalarKind.SignedChar => { return BaseEncoding.signedChar(); },
+    ScalarKind.UnsignedChar => { return BaseEncoding.unsignedChar(); },
+    ScalarKind.Short => { return BaseEncoding.signedInt(); },
+    ScalarKind.Int => { return BaseEncoding.signedInt(); },
+    ScalarKind.Long => { return BaseEncoding.signedInt(); },
+    ScalarKind.LongLong => { return BaseEncoding.signedInt(); },
+    ScalarKind.Int128 => { return BaseEncoding.signedInt(); },
+    ScalarKind.UnsignedShort => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.UnsignedInt => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.UnsignedLong => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.UnsignedLongLong => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.UnsignedInt128 => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.NullPtrT => { return BaseEncoding.unsignedInt(); },
+    ScalarKind.Decimal32 => { return BaseEncoding.decimalFloat(); },
+    ScalarKind.Decimal64 => { return BaseEncoding.decimalFloat(); },
+    ScalarKind.Decimal128 => { return BaseEncoding.decimalFloat(); },
+    ScalarKind.Decimal64x => { return BaseEncoding.decimalFloat(); },
+    ScalarKind.Decimal128x => { return BaseEncoding.decimalFloat(); },
+    ScalarKind.ComplexFloat => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexDouble => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexLongDouble => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat16 => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat32 => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat64 => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat128 => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat32x => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat64x => { return BaseEncoding.complexFloat(); },
+    ScalarKind.ComplexFloat128x => { return BaseEncoding.complexFloat(); },
+    _ => { return BaseEncoding.floating(); },
+  };
+}
+
+fn appendDecimalU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  if (v >= 10) {
+    try appendDecimalU32(out, v / 10);
+  }
+  try out.push((u8)(48 + (v % 10)));
+  return .Ok(true);
+}
+
+owned struct DwarfTypeMapper {
+  typeCache: Vec<usize>,
+  arrayIndexType: usize,
+  ptrBytes: u64,
+};
+
+impl DwarfTypeMapper {
+  fn make(a: AllocRef, arena: &TypeArena, target: &CTarget) -> Result<DwarfTypeMapper, AllocError> {
+    const n := arena.typeCount();
+    cache := try Vec<usize>.withCapacity(a, n);
+    i: usize = 0;
+    while (i < n) {
+      try cache.push(CACHE_UNSEEN);
+      i = i + (usize)1;
+    }
+    return .Ok((DwarfTypeMapper){
+      .typeCache = cache,
+      .arrayIndexType = CACHE_UNSEEN,
+      .ptrBytes = (u64)target.pointerLayout().size,
+    });
+  }
+
+  fn ensureIndexType(self: &mut Self, cu: &mut DwarfUnit) -> Result<usize, AllocError> {
+    if (self.arrayIndexType == CACHE_UNSEEN) {
+      const idxName: &[u8] = "__ARRAY_SIZE_TYPE__";
+      self.arrayIndexType = try cu.addBaseType(idxName, BaseEncoding.unsignedInt(), self.ptrBytes);
+    }
+    return .Ok(self.arrayIndexType);
+  }
+
+  fn emitType(
+    self: &mut Self,
+    a: AllocRef,
+    ty: TypeId,
+    arena: &TypeArena,
+    target: &CTarget,
+    cu: &mut DwarfUnit,
+    depth: u32,
+  ) -> Result<usize, AllocError> {
+    if (!ty.isValid() || depth > 24) {
+      return .Ok(voidTypeId());
+    }
+    const idx := (usize)ty.index;
+    if (idx >= self.typeCache.len()) {
+      return .Ok(voidTypeId());
+    }
+    const cached := self.typeCache.asSlice()[idx];
+    if (cached == CACHE_IN_PROGRESS) {
+      return .Ok(voidTypeId());
+    }
+    if (cached != CACHE_UNSEEN) {
+      return .Ok(cached);
+    }
+    self.typeCache.asMutSlice()[idx] = CACHE_IN_PROGRESS;
+
+    const node := arena.node(ty);
+    result: usize = voidTypeId();
+    match node.kind {
+      TypeKind.Scalar => {
+        if (node.scalar == ScalarKind.Void) {
+          result = voidTypeId();
+        } else {
+          sz: u64 = 1;
+          match Layout.scalarLayout(node.scalar, target) {
+            .Some(value) => { sz = value.size; },
+            .None => {},
+          };
+          result = try cu.addBaseType(scalarDebugName(node.scalar), scalarDebugEncoding(node.scalar, target), sz);
+        }
+      },
+      TypeKind.BitInt => {
+        name := ByteBuf.new(a);
+        if (!node.bitIntSigned) {
+          const unsPrefix: &[u8] = "unsigned ";
+          try name.pushBytes(unsPrefix);
+        }
+        const biPrefix: &[u8] = "_BitInt(";
+        try name.pushBytes(biPrefix);
+        try appendDecimalU32(&mut name, node.bitIntWidth);
+        try name.push(41); // ')'
+        const lay := Layout.bitIntLayout(node.bitIntWidth, target);
+        const enc := node.bitIntSigned ? BaseEncoding.signedInt() : BaseEncoding.unsignedInt();
+        result = try cu.addBaseType(name.asBytes(), enc, lay.size);
+      },
+      TypeKind.Pointer => {
+        const innerId := try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+        result = try cu.addPointerType(innerId, self.ptrBytes);
+      },
+      TypeKind.Ref => {
+        const innerId := try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+        result = try cu.addPointerType(innerId, self.ptrBytes);
+      },
+      TypeKind.Qualified => {
+        curId := try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+        if ((node.quals.bits & QUAL_CONST) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Const, curId);
+        }
+        if ((node.quals.bits & QUAL_VOLATILE) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Volatile, curId);
+        }
+        if ((node.quals.bits & QUAL_RESTRICT) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Restrict, curId);
+        }
+        result = curId;
+      },
+      TypeKind.Atomic => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+      },
+      TypeKind.Brand => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+      },
+      TypeKind.LifetimeApp => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+      },
+      TypeKind.Typedef => {
+        const innerId := try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+        const tdName := node.typedefName.asBytes();
+        if (tdName.len > (usize)0) {
+          result = try cu.addTypedef(tdName, innerId);
+        } else {
+          result = innerId;
+        }
+      },
+      TypeKind.Array => {
+        const elemId := try self.emitType(a, node.inner, arena, target, cu, depth + 1);
+        const idxTy := try self.ensureIndexType(cu);
+        const count: u64 = (node.arrayKind == ArrayKind.Constant && node.arrayLen > 0) ? node.arrayLen : 1;
+        result = try cu.addArray(elemId, idxTy, count);
+      },
+      TypeKind.Tag => {
+        const rec := arena.tagRecord(node.tag);
+        if (!rec.isComplete) {
+          result = voidTypeId();
+        } else if (rec.kind == TagKind.Enum) {
+          const underId := try self.emitType(a, rec.enumUnderlying, arena, target, cu, depth + 1);
+          lay: u64 = 4;
+          match try Layout.typeLayout(a, arena, rec.enumUnderlying, target) {
+            .Some(value) => { lay = value.size; },
+            .None => {},
+          };
+          const enc := arena.isSignedInteger(rec.enumUnderlying, target)
+          ? BaseEncoding.signedInt()
+          : BaseEncoding.unsignedInt();
+          enums := Vec<EnumeratorDesc>.new(a);
+          const eSlice := rec.enumerators.asSlice();
+          ei: usize = 0;
+          while (ei < eSlice.len) {
+            eNameBuf := try ByteBuf.fromSlice(a, eSlice[ei].name.asBytes());
+            try enums.push((EnumeratorDesc){
+              .name = eNameBuf,
+              .value = eSlice[ei].value.toI64Trunc(),
+            });
+            ei = ei + (usize)1;
+          }
+          eName: &[u8] = "(anonymous enum)";
+          if (rec.identity.tagName.len() > (usize)0) {
+            eName = rec.identity.tagName.asBytes();
+          }
+          result = try cu.addEnum(eName, enc, lay, underId, enums);
+        } else {
+          const isUnion := rec.kind == TagKind.Union;
+          const optRlay := try Layout.layoutRecord(a, arena, node.tag, target);
+          match optRlay {
+            .Some(rlay) => {
+              const fSpecs := rec.fields.asSlice();
+              const fLays := rlay.fields.asSlice();
+              members := Vec<MemberDesc>.new(a);
+              fi: usize = 0;
+              while (fi < fSpecs.len && fi < fLays.len) {
+                const fs := &fSpecs[fi];
+                const fl := fLays[fi];
+                if (fl.isBitField && fl.bitWidth == 0) {
+                  fi = fi + (usize)1;
+                  continue;
+                }
+                const mTyId := try self.emitType(a, fs.ty, arena, target, cu, depth + 1);
+                mName: &[u8] = "";
+                if (fs.name.len() > (usize)0) {
+                  mName = fs.name.asBytes();
+                }
+                if (mTyId != voidTypeId()) {
+                  mNameBuf := try ByteBuf.fromSlice(a, mName);
+                  try members.push((MemberDesc){
+                    .name = mNameBuf,
+                    .typeId = mTyId,
+                    .byteOffset = fl.byteOffset,
+                    .isBitField = fl.isBitField,
+                    .bitOffset = fl.bitOffset,
+                    .bitSize = (u64)fl.bitWidth,
+                  });
+                }
+                fi = fi + (usize)1;
+              }
+              rName: &[u8] = "(anonymous struct)";
+              if (rec.identity.tagName.len() > (usize)0) {
+                rName = rec.identity.tagName.asBytes();
+              } else if (isUnion) {
+                rName = "(anonymous union)";
+              }
+              result = try cu.addAggregate(isUnion, rName, rlay.size, members);
+            },
+            .None => {
+              result = voidTypeId();
+            },
+          };
+        }
+      },
+      TypeKind.Function => {
+        result = voidTypeId();
+      },
+    };
+    self.typeCache.asMutSlice()[idx] = result;
+    return .Ok(result);
+  }
+}
+
+owned struct TextFnSpan {
+  symbol: ByteBuf,
+  offset: u64,
+  size: u64,
+};
+
+fn containsSymbol(spans: &[TextFnSpan], sym: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < spans.len) {
+    if (sameBytesDwarf(spans[i].symbol.asBytes(), sym)) {
+      return true;
+    }
+    i = i + (usize)1;
+  }
+  return false;
+}
+
+fn findSpan(spans: &[TextFnSpan], sym: &[u8]) -> Option<usize> {
+  i: usize = 0;
+  while (i < spans.len) {
+    if (sameBytesDwarf(spans[i].symbol.asBytes(), sym)) {
+      return .Some(i);
+    }
+    i = i + (usize)1;
+  }
+  return .None;
+}
+
+/// Builds a `DwarfUnit` with full Vel/C type DIEs, functions (with parameters & locals), and
+/// file-scope globals for one compiled direct-backend translation unit (`-g`).
+pub fn buildDwarfUnit(
+  a: AllocRef,
+  sourceName: &[u8],
+  compDir: &[u8],
+  parsedUnit: &TypedUnit,
+  bodies: &[TypedBody],
+  session: &DeclSession,
+  idents: &IdentTable,
+  a64Frag: &A64Fragment,
+  x86Frag: &X86Fragment,
+  target: &CTarget,
+  positions: &PositionMap,
+  bodySymbols: &[ByteBuf],
+  localPlaces: &[Vec<i32>],
+) -> Result<DwarfUnit, AllocError> {
+  const tid := target.id();
+  const isAarch64 := tid == Id.Aarch64AppleDarwin || tid == Id.Aarch64UnknownLinuxGnu;
+  const frameReg: u8 = isAarch64 ? 29 : 6;
+
+  // 1. Compute exact `.text` function offsets & total `.text` size matching `AArch64MachOObject` / `X86ElfObject`.
+  spans := Vec<TextFnSpan>.new(a);
+  textCursor: u64 = 0;
+  if (isAarch64) {
+    const fns := a64Frag.functions.asSlice();
+    if (fns.len > (usize)0) {
+      textCursor = 4; // 4-byte `brk #1` personality stub
+    }
+    fi: usize = 0;
+    while (fi < fns.len) {
+      const sym := fns[fi].symbol.asBytes();
+      if (!containsSymbol(spans.asSlice(), sym)) {
+        textCursor = alignUpU64(textCursor, 16);
+        const sz := (u64)fns[fi].code.len();
+        symCopy := try ByteBuf.fromSlice(a, sym);
+        try spans.push((TextFnSpan){
+          .symbol = symCopy,
+          .offset = textCursor,
+          .size = sz,
+        });
+        textCursor = textCursor + sz;
+      }
+      fi = fi + (usize)1;
+    }
+  } else {
+    const fns := x86Frag.functions.asSlice();
+    fi: usize = 0;
+    while (fi < fns.len) {
+      const sym := fns[fi].symbol.asBytes();
+      if (!containsSymbol(spans.asSlice(), sym)) {
+        const fnAlign: u64 = fns[fi].align32 ? 32 : 16;
+        textCursor = alignUpU64(textCursor, fnAlign);
+        const sz := (u64)fns[fi].code.len();
+        symCopy := try ByteBuf.fromSlice(a, sym);
+        try spans.push((TextFnSpan){
+          .symbol = symCopy,
+          .offset = textCursor,
+          .size = sz,
+        });
+        textCursor = textCursor + sz;
+      }
+      fi = fi + (usize)1;
+    }
+  }
+  if (textCursor == 0) {
+    textCursor = 4;
+  }
+
+  const producer: &[u8] = "vel";
+  cu := try DwarfUnit.make(a, producer, sourceName, compDir, textCursor, frameReg);
+  mapper := try DwarfTypeMapper.make(a, &session.types, target);
+  const spanSlice := spans.asSlice();
+
+  // 2. Emit file-scope typedefs, tagged types, and globals defined in this module.
+  const decls := parsedUnit.decls.asSlice();
+  di: usize = 0;
+  while (di < decls.len) {
+    const d := decls[di];
+    if (!d.isImported) {
+      if (d.kind == DeclKind.Typedef && d.ty.isValid()) {
+        const inner := try mapper.emitType(a, d.ty, &session.types, target, &mut cu, 0);
+        if (d.name != Ident.NONE) {
+          _ := try cu.addTypedef(idents.spelling(d.name), inner);
+        }
+      } else if (d.kind == DeclKind.Object && d.name != Ident.NONE && d.ty.isValid()) {
+        const tyId := try mapper.emitType(a, d.ty, &session.types, target, &mut cu, 0);
+        if (tyId != voidTypeId()) {
+          gNameSlice: &[u8] = idents.spelling(d.name);
+          if (d.linkNameIdx != NO_LINK_NAME) {
+            const linked := session.getLinkName(d.linkNameIdx);
+            if (linked.len > (usize)0) {
+              gNameSlice = linked;
+            }
+          }
+          gName := try ByteBuf.fromSlice(a, gNameSlice);
+          try cu.globals.push((GlobalVarDesc){
+            .name = gName,
+            .typeId = tyId,
+            .declLine = (u64)((d.span.line == 0) ? 1U : d.span.line),
+            .external = d.linkage == Linkage.External,
+          });
+        }
+      }
+    }
+    di = di + (usize)1;
+  }
+
+  // 3. Emit `DW_TAG_subprogram` + parameters & local variables for each defined function body.
+  bi: usize = 0;
+  while (bi < bodies.len) {
+    const b := &bodies[bi];
+    const fnName := idents.spelling(b.funcName);
+    textOff: u64 = 0;
+    codeSz: u64 = 0;
+    // A body's code is under its link symbol, which for an internal function may not be its name.
+    linkName: &[u8] = fnName;
+    if (bi < bodySymbols.len && bodySymbols[bi].len() != (usize)0) {
+      linkName = bodySymbols[bi].asBytes();
+    }
+    match findSpan(spanSlice, linkName) {
+      .Some(si) => {
+        textOff = spanSlice[si].offset;
+        codeSz = spanSlice[si].size;
+      },
+      .None => {},
+    };
+    if (codeSz > 0) {
+      const retId := try mapper.emitType(a, b.returnTy, &session.types, target, &mut cu, 0);
+      vars := Vec<VarDesc>.new(a);
+      const locals := b.localDecls.asSlice();
+      li: usize = 0;
+      estFbOff: i64 = -8;
+      while (li < locals.len) {
+        const ld := locals[li];
+        if (!ld.isExtern && !ld.isStaticLocal && ld.name != Ident.NONE && ld.ty.isValid()) {
+          const vTyId := try mapper.emitType(a, ld.ty, &session.types, target, &mut cu, 0);
+          if (vTyId != voidTypeId()) {
+            sz: u64 = 8;
+            match try Layout.typeLayout(a, &session.types, ld.ty, target) {
+              .Some(value) => {
+                sz = (value.size == 0) ? 8ULL : alignUpU64(value.size, 8);
+              },
+              .None => {},
+            };
+            estFbOff = estFbOff - (i64)sz;
+            // On x86-64 a local is described only where its stack slot is known: a wrong place
+            // shows a wrong value, which is worse than none. AArch64 keeps its estimate.
+            fbOffset := estFbOff;
+            known := isAarch64;
+            if (!isAarch64 && bi < localPlaces.len && li < localPlaces[bi].len()) {
+              const place := localPlaces[bi].asSlice()[li];
+              if (place != 0) {
+                fbOffset = (i64)place;
+                known = true;
+              }
+            }
+            if (known) {
+              vName := try ByteBuf.fromSlice(a, idents.spelling(ld.name));
+              try vars.push((VarDesc){
+                .name = vName,
+                .typeId = vTyId,
+                .declLine = (u64)((ld.span.line == 0) ? 1U : ld.span.line),
+                .fbOffset = fbOffset,
+                .isParam = ld.isParam,
+              });
+            }
+          }
+        }
+        li = li + (usize)1;
+      }
+      const fnDeclIdx := (usize)b.declId;
+      const rawLine: u32 = (fnDeclIdx < decls.len) ? decls[fnDeclIdx].span.line : 1U;
+      const declLine := (u64)((rawLine == 0) ? 1U : rawLine);
+      // The line table: an x86-64 function's `(codeOffset, place)` pairs, where a place of Vel/C
+      // lowering is `(chunkInstance + 1) << 48 | line << 24 | column` (`lowerFunctionBodyWith`).
+      lines := Vec<LineRow>.new(a);
+      if (!isAarch64) {
+        const fns := x86Frag.functions.asSlice();
+        fi: usize = 0;
+        while (fi < fns.len && !sameBytesDwarf(fns[fi].symbol.asBytes(), linkName)) {
+          fi = fi + (usize)1;
+        }
+        if (fi < fns.len) {
+          const pairs := fns[fi].locations.asSlice();
+          pi: usize = 0;
+          while (pi + (usize)1 < pairs.len) {
+            const place := pairs[pi + (usize)1];
+            const tag := place >> 48;
+            const line := (place >> 24)&0xFFFFFFULL;
+            if (tag != 0 && line != 0) {
+              const path := positions.instancePath((u32)(tag - 1));
+              file: u64 = 1;
+              if (!sameBytesDwarf(path, sourceName)) {
+                ki: usize = 0;
+                foundFile := false;
+                {
+                  const known := cu.files.asSlice();
+                  while (ki < known.len) {
+                    if (sameBytesDwarf(known[ki].asBytes(), path)) {
+                      foundFile = true;
+                      break;
+                    }
+                    ki = ki + (usize)1;
+                  }
+                }
+                if (!foundFile) {
+                  pathCopy := try ByteBuf.fromSlice(a, path);
+                  try cu.files.push(pathCopy);
+                }
+                file = (u64)ki + 2;
+              }
+              // The code before a function's first place, its prologue, takes that place: one
+              // row with it, so that a debugger's breakpoint on the function lands on the next
+              // line, after the parameters are in their slots.
+              if (lines.len() == (usize)0 && pairs[pi] != 0) {
+                try lines.push((LineRow){
+                  .codeOffset = 0,
+                  .file = file,
+                  .line = line,
+                  .column = place & 0xFFFFFFULL,
+                });
+              }
+              try lines.push((LineRow){
+                .codeOffset = pairs[pi],
+                .file = file,
+                .line = line,
+                .column = place & 0xFFFFFFULL,
+              });
+            }
+            pi = pi + (usize)2;
+          }
+        }
+      }
+      spName := try ByteBuf.fromSlice(a, fnName);
+      spSym := try ByteBuf.fromSlice(a, linkName);
+      try cu.subprograms.push((SubprogramDesc){
+        .name = spName,
+        .returnType = retId,
+        .declLine = declLine,
+        .textOffset = textOff,
+        .codeSize = codeSz,
+        .external = true,
+        .vars = vars,
+        .symbol = spSym,
+        .lines = lines,
+      });
+    }
+    bi = bi + (usize)1;
+  }
+
+  return .Ok(cu);
+}
+
+test "lang.dwarf_emit builds DWARF v4 DIEs for Vel refs, structs, enums, globals, subprograms, and multi-file lines" {
+  a := testAlloc();
+  const mode := LanguageMode.defaultMode();
+  const target := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  const src: &[u8] =
+  "struct Packet { tag: u32, len: i32 };\n"
+  "enum Color { Red = 1, Blue = 2 };\n"
+  "static g_pkt: Packet = (Packet){ .tag = 3, .len = 10 };\n"
+  "export fn sum_pkt(p: &Packet, c: Color) -> i32 {\n"
+  "  local_v: i32 = p.len + (i32)c;\n"
+  "  return local_v;\n"
+  "}\n";
+  idents := expectOk(IdentTable.new(a));
+  chunkPool := ChunkPool.new(a);
+  embedPool := EmbedPool.new(a);
+  const mainPath: &[u8] = "demo.vel";
+  const pp := expectOk(lexVelUnit(a, mainPath, src, &mut chunkPool, &mut idents));
+  session := expectOk(DeclSession.make(a, true));
+  modPath := expectOk(ByteBuf.fromSlice(a, "demo"));
+  velCfg := (VelParseConfig){
+    .enabled = true,
+    .strictUnsafe = false,
+    .modulePath = modPath,
+    .moduleId = 0,
+    .isEntry = true,
+    .velOptLevel = 0,
+    .velDebugInfo = true,
+    .velIsTestBuild = false,
+    .velCfgFlags = Vec<ByteBuf>.new(a),
+  };
+  const noImports: [0]ModuleImportEdge = {};
+  const noIfaces: [0]ModuleInterface = {};
+  const noModIds: [0]u32 = {};
+  const parsed := expectOk(parseUnitWithVel(
+    a,
+    pp.unitChunks.asSlice(),
+    mode,
+    &target,
+    true,
+    ContentHash.of(src),
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &mut idents,
+    &velCfg,
+    noImports[..],
+    noIfaces[..],
+    noModIds[..]
+    ));
+  expectEqual(parsed.errorCount, 0ULL);
+
+  bodies := Vec<TypedBody>.new(a);
+  bodyScope := expectOk(BodyScope.new(a));
+  const bRecs := parsed.typed.bodies.asSlice();
+  expectEqual(bRecs.len, (usize)1);
+  const fDecl := parsed.typed.getDecl(bRecs[0].declId);
+  const tb := expectOk(parseFunctionBody(
+    a,
+    pp.unitChunks.asSlice(),
+    &bRecs[0],
+    fDecl,
+    &parsed.scope,
+    &mut bodyScope,
+    mode,
+    &target,
+    true,
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &idents
+    ));
+  _ := expectOk(bodies.push(tb));
+
+  a64Frag := A64Fragment.new(a);
+  x86Frag := X86Fragment.new(a);
+  codeBytes := ByteBuf.new(a);
+  ci: usize = 0;
+  while (ci < (usize)24) {
+    _ := expectOk(codeBytes.push(0x90));
+    ci = ci + (usize)1;
+  }
+  locs := Vec<u64>.new(a);
+  _ := expectOk(locs.push(4ULL));
+  _ := expectOk(locs.push((1ULL << 48) | (5ULL << 24) | 3ULL));
+  _ := expectOk(locs.push(12ULL));
+  _ := expectOk(locs.push((2ULL << 48) | (9ULL << 24) | 5ULL));
+  fnSym := expectOk(ByteBuf.fromSlice(a, "sum_pkt"));
+  fnExp := expectOk(ByteBuf.fromSlice(a, "sum_pkt"));
+  _ := expectOk(x86Frag.functions.push((X86Function){
+    .symbol = fnSym,
+    .exported = fnExp,
+    .code = codeBytes,
+    .relocations = Vec<X86Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<X86RodataJump>.new(a),
+    .unwind = X86UnwindInfo.frameOnly(),
+    .locations = locs,
+    .align32 = false,
+  }));
+
+  positions := PositionMap.new(a);
+  const auxPath: &[u8] = "aux.vel";
+  _ := expectOk(positions.addInstance(0, 0, mainPath, NO_INSTANCE, 0, false));
+  _ := expectOk(positions.addInstance(1, 1, auxPath, 0, 0, false));
+
+  bodySyms := Vec<ByteBuf>.new(a);
+  _ := expectOk(bodySyms.push(expectOk(ByteBuf.fromSlice(a, "sum_pkt"))));
+  localPlaces := Vec<Vec<i32>>.new(a);
+  fnPlaces := Vec<i32>.new(a);
+  _ := expectOk(fnPlaces.push(-8));
+  _ := expectOk(fnPlaces.push(-16));
+  _ := expectOk(fnPlaces.push(-24));
+  _ := expectOk(localPlaces.push(fnPlaces));
+
+  const compDir: &[u8] = "/work";
+  const cu := expectOk(buildDwarfUnit(
+    a,
+    mainPath,
+    compDir,
+    &parsed.typed,
+    bodies.asSlice(),
+    &session,
+    &idents,
+    &a64Frag,
+    &x86Frag,
+    &target,
+    &positions,
+    bodySyms.asSlice(),
+    localPlaces.asSlice()
+    ));
+
+  expectEqual(cu.frameReg, (u8)6);
+  expectStrEqual(cu.producer.asBytes(), "vel");
+  expectEqual(cu.globals.len(), (usize)1);
+  expectEqual(cu.subprograms.len(), (usize)1);
+  expectStrEqual(cu.subprograms.asSlice()[0].name.asBytes(), "sum_pkt");
+  expectEqual(cu.subprograms.asSlice()[0].vars.len(), (usize)3);
+  expectEqual(cu.subprograms.asSlice()[0].lines.len(), (usize)3);
+  expectEqual(cu.files.len(), (usize)1);
+  expectStrEqual(cu.files.asSlice()[0].asBytes(), "aux.vel");
+
+  const enc := expectOk(cu.encode());
+  expectTrue(enc.debugInfo.len() > (usize)0);
+  expectTrue(enc.debugAbbrev.len() > (usize)0);
+  expectTrue(enc.debugStr.len() > (usize)0);
+  expectTrue(enc.debugLine.len() > (usize)0);
+}

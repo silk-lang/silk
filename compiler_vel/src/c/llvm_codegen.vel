@@ -1,0 +1,1611 @@
+//! The LLVM code generation path of `silk cc` (§6.3, §5, §7 M6).
+//!
+//! # When to use
+//! `c.driver` routes `-O1`..`-Oz` builds, every target the direct backend does not cover
+//! (`x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and Wasm), and
+//! `--backend=llvm` here: [`emitUnitFragment`] turns one compiled unit's inlined SSA functions and
+//! data objects into an `SLKF` bitcode fragment through `backend.ssa_llvm`, [`compileModule`] and
+//! [`compileModulesParallel`] merge fragments into one bitcode module (`backend.bitcode.compile`)
+//! and optimize/code-generate it via native `libLLVM` (`backend.llvm_native`) or Clang into a
+//! cached object, and [`thinLink`] links ThinLTO bitcode objects.
+//!
+//! # Details
+//! - Objects are cached by `driver.codegen_cache.wholeObject`: an object is named by a digest of
+//!   the compiler identity (`libllvm-v1` or Clang path), target, flags, and module fragment/debug
+//!   digest, so an unchanged unit links its cached object without running bitcode compilation or
+//!   Clang again.
+//! - Each unit is its own codegen unit by default (`CcLto.None`); `-flto` merges every unit into
+//!   one whole-program module before optimization; `-flto=thin` emits ThinLTO bitcode objects that
+//!   [`thinLink`] links through Clang and LLD.
+//! - WASI units that call `setjmp`/`longjmp` compile with LLVM's Wasm SjLj lowering
+//!   (`-mllvm -wasm-enable-sjlj`), which links against wasi-libc's `libsetjmp`.
+import backend.bitcode as bitcode_mod
+import backend.bitcode {
+  DebugFunction,
+  DebugInfo,
+  MarkedFunction,
+  Module as BitcodeModule,
+  SiteOrigin,
+}
+import backend.llvm_native as llvm_native
+import backend.llvm_native { NativeCompileResult }
+import backend.ssa_data { DataObject, Lowered, LoweredFunction }
+import backend.ssa_function { Kind, SsaFunction }
+import backend.ssa_llvm as ssa_llvm
+import backend.ssa_llvm { EmitError, EmitOptions }
+import c.options { CcLto, CcOptLevel }
+import driver.codegen_cache as codegen_cache
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as os_fs
+import std.os.fs { FsError }
+import std.proc { Command, ProcError, Stdio }
+import std.sync { SyncAllocator }
+import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+import std.thread as thread
+import std.thread { JoinHandle }
+
+/// Host tools the LLVM backend invokes when external Clang is needed.
+pub owned struct CcTools {
+  /// Absolute path of the Clang executable, or empty when none was found.
+  pub clang: ByteBuf,
+  /// `PATH` forwarded to Clang so it finds its linkers (`ld64.lld`, `wasm-ld`, `lld-link`).
+  pub pathEnv: ByteBuf,
+};
+
+impl CcTools {
+  /// No tools: the LLVM backend reports that no Clang is available.
+  pub fn none(a: AllocRef) -> CcTools {
+    tools: CcTools = {
+      .clang = ByteBuf.new(a),
+      .pathEnv = ByteBuf.new(a),
+    };
+    return tools;
+  }
+
+  /// Constructs [`CcTools`] by copying `clang` and `pathEnv`.
+  pub fn make(a: AllocRef, clang: &[u8], pathEnv: &[u8]) -> Result<CcTools, AllocError> {
+    c := try ByteBuf.fromSlice(a, clang);
+    p := try ByteBuf.fromSlice(a, pathEnv);
+    tools: CcTools = {
+      .clang = c,
+      .pathEnv = p,
+    };
+    return .Ok(tools);
+  }
+
+  /// Whether a Clang executable was found.
+  pub fn hasClang(self: &Self) -> bool {
+    return self.clang.len() > 0;
+  }
+}
+
+/// Unified error returned by LLVM emission, module compilation, and ThinLTO linking.
+pub owned enum LlvmCodegenError {
+  /// Diagnostic failure message from SSA emission, libLLVM, Clang, or cache I/O.
+  Message(ByteBuf),
+  /// Memory allocation failed.
+  Alloc(AllocError),
+};
+
+impl LlvmCodegenError {
+  /// Returns the diagnostic message slice, or `"out of memory"` for allocation failures.
+  pub fn asBytes(self: &Self) -> &[u8] {
+    if (Type.isVariant(self, .Message)) {
+      msg := &Type.payload(self, .Message);
+      return msg.asBytes();
+    }
+    oom: &[u8] = "out of memory";
+    return oom;
+  }
+
+  /// Returns `true` when this error represents an allocation failure.
+  pub fn isAlloc(self: &Self) -> bool {
+    return Type.isVariant(self, .Alloc);
+  }
+
+  /// Consumes this error into an owned diagnostic `ByteBuf` (propagating `AllocError`).
+  pub fn intoMessage(self: Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    return match self {
+      .Message(msg) => .Ok(msg),
+      .Alloc(e) => {
+        _ := a;
+        return .Err(e);
+      },
+    };
+  }
+}
+
+fn failMsg(a: AllocRef, text: &[u8]) -> LlvmCodegenError {
+  return match ByteBuf.fromSlice(a, text) {
+    .Ok(b) => LlvmCodegenError.Message(b),
+    .Err(e) => LlvmCodegenError.Alloc(e),
+  };
+}
+
+fn mapAllocBuf(res: Result<ByteBuf, AllocError>) -> Result<ByteBuf, LlvmCodegenError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, LlvmCodegenError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// The Clang `-target` triple for `target` (Apple triples carry the deployment version the
+/// direct linker records, so Clang never warns that an object is newer than the image).
+pub fn clangTriple(target: &CTarget) -> str<'static> {
+  match target.id() {
+    Id.Aarch64AppleDarwin => { return "arm64-apple-macosx14.0.0"; },
+    Id.X8664AppleDarwin => { return "x86_64-apple-macosx14.0.0"; },
+    Id.X8664UnknownLinuxGnu => { return "x86_64-unknown-linux-gnu"; },
+    Id.Aarch64UnknownLinuxGnu => { return "aarch64-unknown-linux-gnu"; },
+    Id.X8664PcWindowsMsvc => { return "x86_64-pc-windows-msvc"; },
+    Id.Wasm32UnknownUnknown => { return "wasm32-unknown-unknown"; },
+    Id.Wasm32Wasip1 => { return "wasm32-wasip1"; },
+    Id.Wasm32Wasip2 => { return "wasm32-wasip2"; },
+    Id.Wasm64UnknownUnknown => { return "wasm64-unknown-unknown"; },
+  };
+}
+
+/// Whether `target` is a WebAssembly target.
+pub fn isWasm(target: &CTarget) -> bool {
+  tid := target.id();
+  return tid == Id.Wasm32UnknownUnknown || tid == Id.Wasm32Wasip1 || tid == Id.Wasm32Wasip2 || tid == Id.Wasm64UnknownUnknown;
+}
+
+/// Whether `target` is a WASI target (hosted Wasm with wasi-libc).
+pub fn isWasi(target: &CTarget) -> bool {
+  tid := target.id();
+  return tid == Id.Wasm32Wasip1 || tid == Id.Wasm32Wasip2;
+}
+
+/// Whether the direct backend can generate code for `target`.
+pub fn isDirectTarget(target: &CTarget) -> bool {
+  tid := target.id();
+  return tid == Id.Aarch64AppleDarwin || tid == Id.X8664UnknownLinuxGnu;
+}
+
+/// The Clang optimization flag for `level`.
+pub fn optFlag(level: CcOptLevel) -> str<'static> {
+  match level {
+    CcOptLevel.O0 => { return "-O0"; },
+    CcOptLevel.O1 => { return "-O1"; },
+    CcOptLevel.O2 => { return "-O2"; },
+    CcOptLevel.O3 => { return "-O3"; },
+    CcOptLevel.Os => { return "-Os"; },
+    CcOptLevel.Oz => { return "-Oz"; },
+    CcOptLevel.Og => { return "-Og"; },
+  };
+}
+
+fn ssaCallsAny(functions: &[LoweredFunction], names: &[&[u8]]) -> bool {
+  fi: usize = 0;
+  while (fi < functions.len) {
+    f := &functions[fi].function;
+    count := f.symbolCount();
+    si: usize = 0;
+    while (si < count) {
+      sym := f.symbolName(si);
+      ni: usize = 0;
+      while (ni < names.len) {
+        if (sameBytes(sym, names[ni])) {
+          return true;
+        }
+        ni = ni + 1;
+      }
+      si = si + 1;
+    }
+    fi = fi + 1;
+  }
+  return false;
+}
+
+/// Whether `functions` call `setjmp`/`longjmp` (selecting Wasm SjLj lowering on WASI).
+pub fn usesSetjmp(functions: &[LoweredFunction]) -> bool {
+  n0: &[u8] = "setjmp";
+  n1: &[u8] = "_setjmp";
+  n2: &[u8] = "sigsetjmp";
+  n3: &[u8] = "longjmp";
+  n4: &[u8] = "_longjmp";
+  n5: &[u8] = "siglongjmp";
+  names: [6]&[u8] = { n0, n1, n2, n3, n4, n5 };
+  return ssaCallsAny(functions, names[0..6]);
+}
+
+/// Whether `functions` reference any symbol in `names` (runtime helper demand on the LLVM path).
+pub fn referencesAny(functions: &[LoweredFunction], names: &[&[u8]]) -> bool {
+  return ssaCallsAny(functions, names);
+}
+
+/// Emits one unit's inlined SSA `functions` and data `objects` as an `SLKF` bitcode fragment.
+///
+/// `unitPrefix` (for example `__cc0_`) qualifies the unit's internal symbols when several units
+/// merge into one whole-program module (`-flto`); it is empty for a unit compiled on its own.
+/// `lines` (`-g`) gives the functions' places line markers, their files counted from it
+/// (`ssa_llvm.EmitOptions.lines`).
+pub fn emitUnitFragment(
+  a: AllocRef,
+  functions: Vec<LoweredFunction>,
+  objects: Vec<DataObject>,
+  target: &CTarget,
+  unitPrefix: &[u8],
+  sourceName: &[u8],
+  lines: Option<u64>
+) -> Result<ByteBuf, LlvmCodegenError> {
+  unit := Lowered.make(a);
+  unit.functions = functions;
+  unit.objects = objects;
+
+  options := EmitOptions.plain(a);
+  options.unitPrefix = try mapAllocBuf(ByteBuf.fromSlice(a, unitPrefix));
+  options.sourceFilename = try mapAllocBuf(ByteBuf.fromSlice(a, sourceName));
+  match lines {
+    .Some(fileBase) => {
+      options.lines = true;
+      options.fileBase = fileBase;
+    },
+    .None => {},
+  };
+  // Wasm's SelectionDAG lacks constrained FP lowering (`ssa_llvm.EmitOptions.allowStrictFloat`).
+  options.allowStrictFloat = !isWasm(target);
+  options.noStringBuiltins = target.id() == Id.X8664PcWindowsMsvc;
+  addressBits := (usize)target.pointerLayout().size * 8;
+
+  return match ssa_llvm.emitUnitFragment(a, &unit, addressBits, &options) {
+    .Ok(value) => .Ok(value),
+    .Err(err) => match err {
+      EmitError.Unsupported(u) => {
+        msg := try mapAllocBuf(ByteBuf.fromStr(a, "LLVM emission unsupported: "));
+        _ := try mapAllocBool(msg.pushStr(u.reason()));
+        return .Err(.Message(msg));
+      },
+      EmitError.Alloc(oom) => .Err(.Alloc(oom)),
+    },
+  };
+}
+
+fn appendI32(out: &mut ByteBuf, v: i32) -> Result<bool, AllocError> {
+  if (v < 0) {
+    try out.push('-');
+    // Handle `i32.MIN` safely using `i64`.
+    return out.pushU64((u64)(0 - (i64)v));
+  }
+  return out.pushU64((u64)v);
+}
+
+fn clangDir(path: &[u8]) -> &[u8] {
+  slash := ~(usize)0;
+  i: usize = 0;
+  while (i < path.len) {
+    if (path[i] == '/') {
+      slash = i;
+    }
+    i = i + 1;
+  }
+  if (slash == ~(usize)0) {
+    empty: &[u8] = "";
+    return empty;
+  }
+  if (slash == 0) {
+    root: &[u8] = "/";
+    return root;
+  }
+  return path[0..slash];
+}
+
+fn startsWith(s: &[u8], prefix: &[u8]) -> bool {
+  if (s.len < prefix.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < prefix.len) {
+    if (s[i] != prefix[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn drainFd(a: AllocRef, fd: i32) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  if (fd < 0) {
+    return .Ok(out);
+  }
+  chunk: [4096]u8 = {};
+  while (true) {
+    n := unsafe { os_fs.read(fd, (*void)&mut chunk[0], 4096) };
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    sl: &[u8] = { .ptr = (*const u8)&chunk[0], .len = (usize)n };
+    try out.pushBytes(sl);
+  }
+  return .Ok(out);
+}
+
+fn toolCommand(a: AllocRef, tools: &CcTools) -> Result<Command, AllocError> {
+  cmd := Command.new(a, tools.clang.asStr());
+  clangBytes := tools.clang.asBytes();
+  cDir := clangDir(clangBytes);
+  effectivePath := ByteBuf.new(a);
+  if (cDir.len > 0) {
+    try effectivePath.pushBytes(cDir);
+  }
+  hbPrefix: &[u8] = "/opt/homebrew/";
+  if (startsWith(clangBytes, hbPrefix)) {
+    if (effectivePath.len() > 0) {
+      try effectivePath.push(':');
+    }
+    try effectivePath.pushStr("/opt/homebrew/opt/lld/bin");
+  }
+  if (tools.pathEnv.len() > 0) {
+    if (effectivePath.len() > 0) {
+      try effectivePath.push(':');
+    }
+    try effectivePath.pushBytes(tools.pathEnv.asBytes());
+  }
+  if (effectivePath.len() > 0) {
+    cmd.env("PATH", effectivePath.asStr());
+  }
+  return .Ok(cmd);
+}
+
+fn runTool(a: AllocRef, cmd: &mut Command, what: &[u8]) -> Result<bool, LlvmCodegenError> {
+  cmd.stdinMode(Stdio.Null);
+  cmd.stdoutMode(Stdio.Null);
+  cmd.stderrMode(Stdio.Pipe);
+  child := match cmd.spawn() {
+    .Ok(ch) => ch,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory));
+      }
+      msg := try mapAllocBuf(ByteBuf.fromSlice(a, what));
+      _ := try mapAllocBool(msg.pushStr(" could not be started"));
+      return .Err(.Message(msg));
+    },
+  };
+  errBytes := try mapAllocBuf(drainFd(a, child.stderrFd));
+  st := match child.waitStatus() {
+    .Ok(s) => s,
+    .Err(e) => {
+      if (e == ProcError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory));
+      }
+      msg := try mapAllocBuf(ByteBuf.fromSlice(a, what));
+      _ := try mapAllocBool(msg.pushStr(" could not be waited on"));
+      return .Err(.Message(msg));
+    },
+  };
+  code: i32 = match st.code() {
+    .Some(c) => c,
+    .None => -1,
+  };
+  if (code == 0) {
+    return .Ok(true);
+  }
+  msg := try mapAllocBuf(ByteBuf.fromSlice(a, what));
+  _ := try mapAllocBool(msg.pushStr(" failed (exit "));
+  _ := try mapAllocBool(appendI32(&mut msg, code));
+  _ := try mapAllocBool(msg.push(')'));
+  if (errBytes.len() > 0) {
+    _ := try mapAllocBool(msg.pushStr(":\n"));
+    _ := try mapAllocBool(msg.pushBytes(errBytes.asBytes()));
+  }
+  return .Err(.Message(msg));
+}
+
+/// One `compileModule` request: the target, optimization level, and LTO mode a module compiles
+/// with, plus whether it needs Wasm SjLj lowering.
+pub struct ModuleOptions {
+  pub optLevel: CcOptLevel,
+  pub lto: CcLto,
+  pub wasmSjlj: bool,
+};
+
+fn ltoTag(lto: CcLto) -> str<'static> {
+  match lto {
+    CcLto.None => { return "none"; },
+    CcLto.Thin => { return "thin"; },
+    CcLto.Full => { return "full"; },
+  };
+}
+
+/// The line-table debug information (`bitcode.DebugInfo`) of the functions in `fragments` that
+/// have line markers (`emitUnitFragment` with `lines`): each one's file is its first marker's
+/// position, into `files`. Empty when no function has a marker.
+pub fn debugInfo(
+  a: AllocRef,
+  fragments: &[u8],
+  files: &[ByteBuf],
+  directory: &[u8],
+  optimized: bool
+) -> Result<ByteBuf, AllocError> {
+  module := BitcodeModule.make(a);
+  _ := try module.mergeAll(fragments);
+  marked := try module.markedFunctions();
+  listed := marked.asSlice();
+  if (listed.len == 0) {
+    return .Ok(ByteBuf.new(a));
+  }
+  functions := Vec<DebugFunction>.new(a);
+  at: usize = 0;
+  while (at < listed.len) {
+    if (listed[at].position < (u64)files.len) {
+      sym := try ByteBuf.fromSlice(a, listed[at].symbol.asBytes());
+      name := try ByteBuf.fromSlice(a, listed[at].symbol.asBytes());
+      df: DebugFunction = {
+        .symbol = sym,
+        .name = name,
+        .file = (usize)listed[at].position,
+        .line = listed[at].line,
+        .origin = 0,
+      };
+      try functions.push(df);
+    }
+    at = at + 1;
+  }
+  paths := Vec<ByteBuf>.new(a);
+  at = 0;
+  while (at < files.len) {
+    p := try ByteBuf.fromSlice(a, files[at].asBytes());
+    try paths.push(p);
+    at = at + 1;
+  }
+  producer := try ByteBuf.fromStr(a, "silk cc");
+  dirBuf := try ByteBuf.fromSlice(a, directory);
+  info: DebugInfo = {
+    .producer = producer,
+    .directory = dirBuf,
+    .optimized = optimized,
+    .files = paths,
+    .functions = functions,
+    .sites = Vec<SiteOrigin>.new(a),
+  };
+  return info.encode(a);
+}
+
+fn fragmentDigest(fragments: &[u8], debug: &[u8]) -> ContentHash {
+  stream := ContentHash.stream();
+  stream.append(fragments);
+  sep: [5]u8 = { 0, 'd', 'b', 'g', 0 };
+  sepSl: &[u8] = { .ptr = &sep[0], .len = 5 };
+  stream.append(sepSl);
+  stream.append(debug);
+  return stream.finish();
+}
+
+fn optCode(level: CcOptLevel) -> u8 {
+  return match level {
+    CcOptLevel.O0 => 0,
+    CcOptLevel.O1 => 1,
+    CcOptLevel.O2 => 2,
+    CcOptLevel.O3 => 3,
+    CcOptLevel.Os => 4,
+    CcOptLevel.Oz => 5,
+    CcOptLevel.Og => 6,
+  };
+}
+
+fn nativeRelocMode(target: &CTarget) -> u8 {
+  return match target.id() {
+    Id.Aarch64AppleDarwin => 2,
+    Id.X8664AppleDarwin => 2,
+    Id.X8664UnknownLinuxGnu => 2,
+    Id.Aarch64UnknownLinuxGnu => 2,
+    _ => 0,
+  };
+}
+
+/// Whether the in-process / resident-daemon `libLLVM` backend is active for `(target, options)`.
+pub fn nativeBackendActive(
+  a: AllocRef,
+  _target: &CTarget,
+  options: ModuleOptions
+) -> Result<bool, AllocError> {
+  if (options.lto == CcLto.Thin || options.wasmSjlj) {
+    return .Ok(false);
+  }
+  return llvm_native.isAvailable(a);
+}
+
+fn moduleIdentity(
+  a: AllocRef,
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+  useNative: bool
+) -> Result<ByteBuf, AllocError> {
+  identity := ByteBuf.new(a);
+  if (useNative) {
+    try identity.pushStr("libllvm-v1");
+  } else {
+    try identity.pushBytes(tools.clang.asBytes());
+  }
+  try identity.push(0);
+  try identity.pushStr("c-llvm-v3");
+  try identity.push(0);
+  try identity.pushStr(clangTriple(target));
+  try identity.push(0);
+  try identity.pushStr(optFlag(options.optLevel));
+  try identity.push(0);
+  try identity.pushStr("lto=");
+  try identity.pushStr(ltoTag(options.lto));
+  try identity.push(0);
+  if (options.wasmSjlj) {
+    try identity.pushStr("sjlj");
+  }
+  return .Ok(identity);
+}
+
+fn supportsCc1FastPath(target: &CTarget, options: ModuleOptions) -> bool {
+  if (options.wasmSjlj) {
+    return false;
+  }
+  tid := target.id();
+  return tid == Id.X8664UnknownLinuxGnu || tid == Id.Aarch64UnknownLinuxGnu || tid == Id.Aarch64AppleDarwin || tid == Id.X8664AppleDarwin;
+}
+
+fn cc1TargetCpu(tid: Id) -> str<'static> {
+  match tid {
+    Id.X8664UnknownLinuxGnu => { return "x86-64"; },
+    Id.Aarch64UnknownLinuxGnu => { return "generic"; },
+    Id.X8664AppleDarwin => { return "penryn"; },
+    Id.Aarch64AppleDarwin => { return "apple-m1"; },
+    Id.X8664PcWindowsMsvc => { return "x86-64"; },
+    _ => { return "generic"; },
+  };
+}
+
+fn formatJobTag(a: AllocRef, idx: usize) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, "j");
+  try out.pushU64((u64)idx);
+  return .Ok(out);
+}
+
+fn buildCc1Command(
+  a: AllocRef,
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+  bcPath: str,
+  pending: str
+) -> Result<Command, AllocError> {
+  cmd := try toolCommand(a, tools);
+  tid := target.id();
+  cmd.arg("-cc1");
+  cmd.arg("-triple");
+  cmd.arg(clangTriple(target));
+  if (options.lto == CcLto.Thin) {
+    cmd.arg("-emit-llvm-bc");
+    cmd.arg("-flto=thin");
+    cmd.arg("-flto-unit");
+  } else {
+    cmd.arg("-emit-obj");
+  }
+  cmd.arg("-disable-free");
+  cmd.arg("-disable-llvm-verifier");
+  cmd.arg("-discard-value-names");
+  cmd.arg("-mrelocation-model");
+  cmd.arg("pic");
+  cmd.arg("-pic-level");
+  cmd.arg("2");
+  if (tid == Id.X8664UnknownLinuxGnu || tid == Id.Aarch64UnknownLinuxGnu) {
+    cmd.arg("-pic-is-pie");
+  }
+  cmd.arg("-funwind-tables=2");
+  cmd.arg("-target-cpu");
+  cmd.arg(cc1TargetCpu(tid));
+  cmd.arg(optFlag(options.optLevel));
+  if (options.optLevel == CcOptLevel.O0) {
+    cmd.arg("-mrelax-all");
+  }
+  if (options.optLevel == CcOptLevel.O2 || options.optLevel == CcOptLevel.O3) {
+    cmd.arg("-vectorize-loops");
+    cmd.arg("-vectorize-slp");
+  }
+  cmd.arg("-Wno-override-module");
+  cmd.arg("-o");
+  cmd.arg(pending);
+  cmd.arg("-x");
+  cmd.arg("ir");
+  cmd.arg(bcPath);
+  return .Ok(cmd);
+}
+
+fn buildDriverCommand(
+  a: AllocRef,
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+  bcPath: str,
+  pending: str
+) -> Result<Command, AllocError> {
+  cmd := try toolCommand(a, tools);
+  cmd.arg("-x");
+  cmd.arg("ir");
+  cmd.arg("-c");
+  cmd.arg(optFlag(options.optLevel));
+  cmd.arg("-Wno-override-module");
+  cmd.arg("-target");
+  cmd.arg(clangTriple(target));
+  if (options.lto == CcLto.Thin) {
+    cmd.arg("-flto=thin");
+  }
+  if (options.wasmSjlj) {
+    cmd.arg("-mexception-handling");
+    cmd.arg("-mllvm");
+    cmd.arg("-wasm-enable-sjlj");
+  }
+  cmd.arg(bcPath);
+  cmd.arg("-o");
+  cmd.arg(pending);
+  return .Ok(cmd);
+}
+
+fn compileUncachedModule(
+  a: AllocRef,
+  tools: &CcTools,
+  fragments: &[u8],
+  debug: &[u8],
+  target: &CTarget,
+  options: ModuleOptions,
+  objectPath: str,
+  tag: &[u8]
+) -> Result<bool, LlvmCodegenError> {
+  bitcode := ByteBuf.new(a);
+  if (debug.len > 0) {
+    bitcode = try mapAllocBuf(bitcode_mod.compileDebug(a, fragments, debug));
+  } else {
+    bitcode = try mapAllocBuf(bitcode_mod.compile(a, fragments));
+  }
+  pending := try mapAllocBuf(codegen_cache.pending(a, objectPath, tag));
+
+  nativeFailure := ByteBuf.new(a);
+  if (options.lto != CcLto.Thin && !options.wasmSjlj) {
+    triple: &[u8] = clangTriple(target);
+    cpu: &[u8] = cc1TargetCpu(target.id());
+    nativeRes := match llvm_native.compileBitcode(
+      a,
+      bitcode.asBytes(),
+      triple,
+      cpu,
+      optCode(options.optLevel),
+      nativeRelocMode(target)
+    ) {
+      .Ok(r) => r,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match nativeRes {
+      NativeCompileResult.Compiled { object: objBytes } => {
+        match fs.writeFile(a, pending.asStr(), objBytes.asBytes()) {
+          .Ok(_) => {},
+          .Err(fe) => {
+            _ := fs.removeFile(a, pending.asStr());
+            if (fe == FsError.AllocFailed) {
+              return .Err(.Alloc(.OutOfMemory));
+            }
+            return .Err(failMsg(a, "cannot write compiled LLVM object"));
+          },
+        };
+        published := try mapAllocBool(codegen_cache.publish(a, objectPath, tag, false));
+        if (!published) {
+          _ := fs.removeFile(a, pending.asStr());
+          return .Err(failMsg(a, "cannot publish the compiled LLVM object"));
+        }
+        return .Ok(true);
+      },
+      NativeCompileResult.Failed { detail } => {
+        nativeFailure = detail;
+      },
+      NativeCompileResult.Unavailable => {},
+    };
+  }
+
+  if (!tools.hasClang()) {
+    _ := fs.removeFile(a, pending.asStr());
+    if (nativeFailure.len() > 0) {
+      return .Err(.Message(nativeFailure));
+    }
+    return .Err(failMsg(
+      a,
+      "no Clang or libLLVM found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"
+      ));
+  }
+
+  bcName := try mapAllocBuf(ByteBuf.fromStr(a, objectPath));
+  if (tag.len > 0) {
+    _ := try mapAllocBool(bcName.push('.'));
+    _ := try mapAllocBool(bcName.pushBytes(tag));
+  }
+  _ := try mapAllocBool(bcName.pushStr(".bc"));
+
+  match fs.writeFile(a, bcName.asStr(), bitcode.asBytes()) {
+    .Ok(_) => {},
+    .Err(fe) => {
+      _ := fs.removeFile(a, pending.asStr());
+      if (fe == FsError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory));
+      }
+      return .Err(failMsg(a, "cannot write LLVM bitcode"));
+    },
+  };
+
+  compiledOk := false;
+  if (supportsCc1FastPath(target, options)) {
+    match buildCc1Command(a, tools, target, options, bcName.asStr(), pending.asStr()) {
+      .Ok(cc1Cmd) => {
+        cc1What: &[u8] = "clang -cc1";
+        match runTool(a, &mut cc1Cmd, cc1What) {
+          .Ok(_) => { compiledOk = true; },
+          .Err(err) => {
+            if (err.isAlloc()) {
+              _ := fs.removeFile(a, bcName.asStr());
+              _ := fs.removeFile(a, pending.asStr());
+              return .Err(err);
+            }
+          },
+        };
+      },
+      .Err(e) => {
+        _ := fs.removeFile(a, bcName.asStr());
+        _ := fs.removeFile(a, pending.asStr());
+        return .Err(.Alloc(e));
+      },
+    };
+  }
+
+  if (!compiledOk) {
+    drvCmd := match buildDriverCommand(a, tools, target, options, bcName.asStr(), pending.asStr()) {
+      .Ok(c) => c,
+      .Err(e) => {
+        _ := fs.removeFile(a, bcName.asStr());
+        _ := fs.removeFile(a, pending.asStr());
+        return .Err(.Alloc(e));
+      },
+    };
+    drvWhat: &[u8] = "clang -x ir -c";
+    match runTool(a, &mut drvCmd, drvWhat) {
+      .Ok(_) => {},
+      .Err(err) => {
+        _ := fs.removeFile(a, bcName.asStr());
+        _ := fs.removeFile(a, pending.asStr());
+        return .Err(err);
+      },
+    };
+  }
+
+  _ := fs.removeFile(a, bcName.asStr());
+  published := try mapAllocBool(codegen_cache.publish(a, objectPath, tag, false));
+  if (!published) {
+    _ := fs.removeFile(a, pending.asStr());
+    return .Err(failMsg(a, "cannot publish the compiled LLVM object"));
+  }
+  return .Ok(true);
+}
+
+/// Merges `fragments` into one bitcode module (`bitcode.compile`) and compiles it via `libLLVM`
+/// (falling back to Clang) into an object in `cacheDir`, returning the object's path. An object
+/// already cached for the same compiler identity, target, flags, fragments, and debug info is
+/// returned immediately without running `bitcode.compile` or codegen (`codegen_cache`). A
+/// non-empty `debug` (`debugInfo`) adds its line table to the module.
+pub fn compileModule(
+  a: AllocRef,
+  tools: &CcTools,
+  fragments: &[u8],
+  debug: &[u8],
+  target: &CTarget,
+  options: ModuleOptions,
+  cacheDir: str
+) -> Result<ByteBuf, LlvmCodegenError> {
+  useNative := try mapAllocBool(nativeBackendActive(a, target, options));
+  if (!useNative && !tools.hasClang()) {
+    return .Err(failMsg(
+      a,
+      "no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"
+      ));
+  }
+  identity := try mapAllocBuf(moduleIdentity(a, tools, target, options, useNative));
+  fragDigest := fragmentDigest(fragments, debug);
+  object := match codegen_cache.wholeObject(a, cacheDir, identity.asBytes(), fragDigest, false) {
+    .Ok(p) => p,
+    .Err(fe) => {
+      if (fe == FsError.AllocFailed) {
+        return .Err(.Alloc(.OutOfMemory));
+      }
+      return .Err(failMsg(a, "cannot create the LLVM object cache directory"));
+    },
+  };
+  if (fs.exists(a, object.asStr())) {
+    return .Ok(object);
+  }
+  emptyTag: &[u8] = "";
+  _ := try compileUncachedModule(a, tools, fragments, debug, target, options, object.asStr(), emptyTag);
+  return .Ok(object);
+}
+
+/// One module compilation job passed to [`compileModulesParallel`].
+pub owned struct ModuleCompileJob {
+  pub fragments: ByteBuf,
+  pub debug: ByteBuf,
+  pub options: ModuleOptions,
+};
+
+owned struct LlvmWorkerItem {
+  jobIndex: usize,
+  fragments: ByteBuf,
+  debug: ByteBuf,
+  options: ModuleOptions,
+  objectPath: ByteBuf,
+};
+
+unsafe impl Send for LlvmWorkerItem {}
+
+owned struct LlvmWorkerBatchSpec {
+  alloc: AllocRef,
+  clang: ByteBuf,
+  pathEnv: ByteBuf,
+  targetId: Id,
+  items: Vec<LlvmWorkerItem>,
+};
+
+unsafe impl Send for LlvmWorkerBatchSpec {}
+
+owned struct LlvmWorkerResult {
+  jobIndex: usize,
+  ok: bool,
+  oom: bool,
+  error: ByteBuf,
+};
+
+unsafe impl Send for LlvmWorkerResult {}
+
+owned struct LlvmWorkerResultBatch {
+  items: Vec<LlvmWorkerResult>,
+  oom: bool,
+};
+
+unsafe impl Send for LlvmWorkerResultBatch {}
+
+fn runLlvmWorkerBatch(spec: LlvmWorkerBatchSpec) -> LlvmWorkerResultBatch {
+  wa := spec.alloc;
+  tools := match CcTools.make(wa, spec.clang.asBytes(), spec.pathEnv.asBytes()) {
+    .Ok(t) => t,
+    .Err(_) => {
+      rb: LlvmWorkerResultBatch = {
+        .items = Vec<LlvmWorkerResult>.new(wa),
+        .oom = true,
+      };
+      return rb;
+    },
+  };
+  target := CTarget.forId(spec.targetId);
+  itemSlice := spec.items.asSlice();
+  out := match Vec<LlvmWorkerResult>.withCapacity(wa, itemSlice.len) {
+    .Ok(v) => v,
+    .Err(_) => {
+      rb: LlvmWorkerResultBatch = {
+        .items = Vec<LlvmWorkerResult>.new(wa),
+        .oom = true,
+      };
+      return rb;
+    },
+  };
+  i: usize = 0;
+  while (i < itemSlice.len) {
+    item := &itemSlice[i];
+    tag := match formatJobTag(wa, item.jobIndex) {
+      .Ok(t) => t,
+      .Err(_) => {
+        rb: LlvmWorkerResultBatch = {
+          .items = out,
+          .oom = true,
+        };
+        return rb;
+      },
+    };
+    res := compileUncachedModule(
+      wa,
+      &tools,
+      item.fragments.asBytes(),
+      item.debug.asBytes(),
+      &target,
+      item.options,
+      item.objectPath.asStr(),
+      tag.asBytes()
+    );
+    entry: LlvmWorkerResult = match res {
+      .Ok(_) => (LlvmWorkerResult){
+        .jobIndex = item.jobIndex,
+        .ok = true,
+        .oom = false,
+        .error = ByteBuf.new(wa),
+      },
+      .Err(err) => match err {
+        LlvmCodegenError.Message(msg) => (LlvmWorkerResult){
+          .jobIndex = item.jobIndex,
+          .ok = false,
+          .oom = false,
+          .error = msg,
+        },
+        LlvmCodegenError.Alloc(_) => (LlvmWorkerResult){
+          .jobIndex = item.jobIndex,
+          .ok = false,
+          .oom = true,
+          .error = ByteBuf.new(wa),
+        },
+      },
+    };
+    match out.push(entry) {
+      .Ok(_) => {},
+      .Err(_) => {
+        rb: LlvmWorkerResultBatch = {
+          .items = out,
+          .oom = true,
+        };
+        return rb;
+      },
+    };
+    i = i + 1;
+  }
+  rb: LlvmWorkerResultBatch = {
+    .items = out,
+    .oom = false,
+  };
+  return rb;
+}
+
+/// Compiles `jobs` into cached objects in `cacheDir` using `codegen_cache`, running cache lookups
+/// on the current thread (skipping `bitcode.compile` and Clang on hits) and compiling cache misses
+/// inline (for 1 miss or `workerCount <= 1`) or in parallel across OS worker threads. Returns
+/// object paths in original job order, or the first compilation error (by lowest `jobIndex`).
+pub fn compileModulesParallel(
+  a: AllocRef,
+  tools: &CcTools,
+  jobs: &[ModuleCompileJob],
+  target: &CTarget,
+  cacheDir: str,
+  workerCount: usize
+) -> Result<Vec<ByteBuf>, LlvmCodegenError> {
+  if (jobs.len == 0) {
+    return .Ok(Vec<ByteBuf>.new(a));
+  }
+  anyCanUseNative := false;
+  allCanUseNative := true;
+  ji: usize = 0;
+  while (ji < jobs.len) {
+    eligible := jobs[ji].options.lto != CcLto.Thin && !jobs[ji].options.wasmSjlj;
+    if (eligible) {
+      anyCanUseNative = true;
+    } else {
+      allCanUseNative = false;
+    }
+    ji = ji + 1;
+  }
+  nativeAvail := false;
+  if (anyCanUseNative) {
+    nativeAvail = try mapAllocBool(llvm_native.isAvailable(a));
+  }
+  if (!tools.hasClang() && !(nativeAvail && allCanUseNative)) {
+    return .Err(failMsg(
+      a,
+      "no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"
+      ));
+  }
+
+  // Phase 1 (parent thread): resolve cached object paths via `fragDigest` and collect misses.
+  paths := match Vec<ByteBuf>.withCapacity(a, jobs.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  missedIndices := Vec<usize>.new(a);
+  anyMissedNative := false;
+  i: usize = 0;
+  while (i < jobs.len) {
+    jobNative := nativeAvail && jobs[i].options.lto != CcLto.Thin && !jobs[i].options.wasmSjlj;
+    identity := try mapAllocBuf(moduleIdentity(a, tools, target, jobs[i].options, jobNative));
+    fragDigest := fragmentDigest(jobs[i].fragments.asBytes(), jobs[i].debug.asBytes());
+    object := match codegen_cache.wholeObject(a, cacheDir, identity.asBytes(), fragDigest, false) {
+      .Ok(p) => p,
+      .Err(fe) => {
+        if (fe == FsError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory));
+        }
+        return .Err(failMsg(a, "cannot create the LLVM object cache directory"));
+      },
+    };
+    hit := fs.exists(a, object.asStr());
+    if (!hit) {
+      objBytes := object.asBytes();
+      alreadyQueued := false;
+      queuedSlice := missedIndices.asSlice();
+      existingPaths := paths.asSlice();
+      qi: usize = 0;
+      while (qi < queuedSlice.len) {
+        if (sameBytes(existingPaths[queuedSlice[qi]].asBytes(), objBytes)) {
+          alreadyQueued = true;
+          break;
+        }
+        qi = qi + 1;
+      }
+      if (!alreadyQueued) {
+        _ := try mapAllocBool(missedIndices.push(i));
+        if (jobNative) {
+          anyMissedNative = true;
+        }
+      }
+    }
+    _ := try mapAllocBool(paths.push(object));
+    i = i + 1;
+  }
+
+  missCount := missedIndices.len();
+  if (missCount == 0) {
+    return .Ok(paths);
+  }
+
+  // Phase 2: compile missed jobs inline (1 miss / single worker) or across parallel worker threads.
+  // When fanning out >= 4 native misses, pre-load `libLLVM` once on the parent thread so all
+  // workers compile in-process with zero lock contention or socket round-trips; for small warm
+  // edits (`missCount < 4`), let `llvm_native.compileBitcode` hit the resident daemon without
+  // paying `dlopen` latency.
+  missSlice := missedIndices.asSlice();
+  ranParallel := false;
+  if (missCount > 1 && workerCount > 1) {
+    if (anyMissedNative && missCount >= 4) {
+      _ := llvm_native.ensureLoadedInProcess();
+    }
+    effective := (workerCount > missCount) ? missCount : workerCount;
+    syncAlloc := SyncAllocator.new();
+    syncRef := syncAlloc.syncAllocRef();
+    wa := syncRef.asAllocRef();
+
+    // Inner scope ensures all worker-allocated batches/results drop before `syncAlloc` drops.
+    parOom := false;
+    parErrMsg := ByteBuf.new(a);
+    parHasErr := false;
+    {
+      batches := match Vec<LlvmWorkerBatchSpec>.withCapacity(wa, effective) {
+        .Ok(v) => v,
+        .Err(_) => {
+          parOom = true;
+          Vec<LlvmWorkerBatchSpec>.new(wa)
+        },
+      };
+      if (!parOom) {
+        bi: usize = 0;
+        while (bi < effective) {
+          bClang := match ByteBuf.fromSlice(wa, tools.clang.asBytes()) {
+            .Ok(b) => b,
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          bPath := match ByteBuf.fromSlice(wa, tools.pathEnv.asBytes()) {
+            .Ok(b) => b,
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          spec: LlvmWorkerBatchSpec = {
+            .alloc = wa,
+            .clang = bClang,
+            .pathEnv = bPath,
+            .targetId = target.id(),
+            .items = Vec<LlvmWorkerItem>.new(wa),
+          };
+          match batches.push(spec) {
+            .Ok(_) => {},
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          bi = bi + 1;
+        }
+      }
+      if (!parOom) {
+        pathSlice := paths.asSlice();
+        mi: usize = 0;
+        while (mi < missSlice.len) {
+          jobIdx := missSlice[mi];
+          shard := mi % effective;
+          bMut := batches.asMutSlice();
+          fBuf := match ByteBuf.fromSlice(wa, jobs[jobIdx].fragments.asBytes()) {
+            .Ok(b) => b,
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          dBuf := match ByteBuf.fromSlice(wa, jobs[jobIdx].debug.asBytes()) {
+            .Ok(b) => b,
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          oBuf := match ByteBuf.fromSlice(wa, pathSlice[jobIdx].asBytes()) {
+            .Ok(b) => b,
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          item: LlvmWorkerItem = {
+            .jobIndex = jobIdx,
+            .fragments = fBuf,
+            .debug = dBuf,
+            .options = jobs[jobIdx].options,
+            .objectPath = oBuf,
+          };
+          match bMut[shard].items.push(item) {
+            .Ok(_) => {},
+            .Err(_) => {
+              parOom = true;
+              break;
+            },
+          };
+          mi = mi + 1;
+        }
+      }
+
+      if (!parOom) {
+        handles := match Vec<JoinHandle<LlvmWorkerResultBatch>>.withCapacity(a, effective) {
+          .Ok(v) => v,
+          .Err(_) => {
+            parOom = true;
+            Vec<JoinHandle<LlvmWorkerResultBatch>>.new(a)
+          },
+        };
+        failedShards := match Vec<usize>.withCapacity(a, effective) {
+          .Ok(v) => v,
+          .Err(_) => {
+            parOom = true;
+            Vec<usize>.new(a)
+          },
+        };
+        allResults := match Vec<LlvmWorkerResultBatch>.withCapacity(wa, effective) {
+          .Ok(v) => v,
+          .Err(_) => {
+            parOom = true;
+            Vec<LlvmWorkerResultBatch>.new(wa)
+          },
+        };
+        if (!parOom) {
+          // Spawn OS threads for shards `1..effective-1`; run shard `0` inline on parent thread.
+          while (batches.len() > 1) {
+            shardIdx := batches.len() - 1;
+            match batches.pop() {
+              .Some(wb) => {
+                match thread.spawnWith<LlvmWorkerBatchSpec, LlvmWorkerResultBatch>(
+                  syncRef,
+                  wb,
+                  runLlvmWorkerBatch
+                ){
+                  .Ok(h) => { _ := handles.push(h); },
+                  .Err(_) => { _ := failedShards.push(shardIdx); },
+                };
+              },
+              .None => { break; },
+            };
+          }
+
+          match batches.pop() {
+            .Some(localBatch) => {
+              localRes := runLlvmWorkerBatch(localBatch);
+              _ := allResults.push(localRes);
+            },
+            .None => {},
+          };
+
+          joinFailed := false;
+          while (true) {
+            match handles.pop() {
+              .Some(h) => {
+                match h.join() {
+                  .Ok(rb) => { _ := allResults.push(rb); },
+                  .Err(_) => { joinFailed = true; },
+                };
+              },
+              .None => { break; },
+            };
+          }
+
+          // Compile any shard whose OS thread failed to spawn inline on the parent thread.
+          failedSlice := failedShards.asSlice();
+          pathSlice2 := paths.asSlice();
+          fsi: usize = 0;
+          while (fsi < failedSlice.len) {
+            shard := failedSlice[fsi];
+            mi2: usize = 0;
+            while (mi2 < missSlice.len) {
+              if (mi2 % effective == shard) {
+                jobIdx := missSlice[mi2];
+                tag := match formatJobTag(a, jobIdx) {
+                  .Ok(t) => t,
+                  .Err(_) => {
+                    parOom = true;
+                    break;
+                  },
+                };
+                match compileUncachedModule(
+                  a,
+                  tools,
+                  jobs[jobIdx].fragments.asBytes(),
+                  jobs[jobIdx].debug.asBytes(),
+                  target,
+                  jobs[jobIdx].options,
+                  pathSlice2[jobIdx].asStr(),
+                  tag.asBytes()
+                ) {
+                  .Ok(_) => {},
+                  .Err(err) => {
+                    match err {
+                      LlvmCodegenError.Message(msg) => {
+                        if (!parHasErr) {
+                          parErrMsg = msg;
+                          parHasErr = true;
+                        }
+                      },
+                      LlvmCodegenError.Alloc(_) => { parOom = true; },
+                    };
+                  },
+                };
+              }
+              mi2 = mi2 + 1;
+            }
+            if (parOom) {
+              break;
+            }
+            fsi = fsi + 1;
+          }
+
+          if (!parOom) {
+            firstErrIdx := ~(usize)0;
+            firstBatchPos := ~(usize)0;
+            firstItemPos := ~(usize)0;
+            resBatches := allResults.asSlice();
+            rbi: usize = 0;
+            while (rbi < resBatches.len) {
+              if (resBatches[rbi].oom) {
+                parOom = true;
+                break;
+              }
+              resItems := resBatches[rbi].items.asSlice();
+              ri: usize = 0;
+              while (ri < resItems.len) {
+                if (resItems[ri].oom) {
+                  parOom = true;
+                  break;
+                }
+                if (!resItems[ri].ok && resItems[ri].jobIndex < firstErrIdx) {
+                  firstErrIdx = resItems[ri].jobIndex;
+                  firstBatchPos = rbi;
+                  firstItemPos = ri;
+                }
+                ri = ri + 1;
+              }
+              if (parOom) {
+                break;
+              }
+              rbi = rbi + 1;
+            }
+            if (!parOom) {
+              if (firstBatchPos != ~(usize)0) {
+                errSl := resBatches[firstBatchPos].items.asSlice()[firstItemPos].error.asBytes();
+                match ByteBuf.fromSlice(a, errSl) {
+                  .Ok(copied) => {
+                    parErrMsg = copied;
+                    parHasErr = true;
+                  },
+                  .Err(_) => { parOom = true; },
+                };
+              } else if (joinFailed && !parHasErr) {
+                match ByteBuf.fromStr(a, "LLVM compile worker thread failed") {
+                  .Ok(copied) => {
+                    parErrMsg = copied;
+                    parHasErr = true;
+                  },
+                  .Err(_) => { parOom = true; },
+                };
+              }
+              ranParallel = true;
+            }
+          }
+        }
+      }
+    }
+    if (parOom) {
+      return .Err(.Alloc(.OutOfMemory));
+    }
+    if (parHasErr) {
+      return .Err(.Message(parErrMsg));
+    }
+  }
+
+  if (!ranParallel) {
+    pathSlice := paths.asSlice();
+    mi: usize = 0;
+    while (mi < missSlice.len) {
+      jobIdx := missSlice[mi];
+      tag := try mapAllocBuf(formatJobTag(a, jobIdx));
+      _ := try compileUncachedModule(
+        a,
+        tools,
+        jobs[jobIdx].fragments.asBytes(),
+        jobs[jobIdx].debug.asBytes(),
+        target,
+        jobs[jobIdx].options,
+        pathSlice[jobIdx].asStr(),
+        tag.asBytes()
+      );
+      mi = mi + 1;
+    }
+  }
+
+  return .Ok(paths);
+}
+
+/// Links ThinLTO bitcode `objects` (plus native `extraArgs` such as `-L`/`-l`) into `output`
+/// through Clang and LLD (`-flto=thin -fuse-ld=lld`); `sdkRoot` is the macOS SDK for Apple
+/// targets.
+pub fn thinLink(
+  a: AllocRef,
+  tools: &CcTools,
+  objects: &[ByteBuf],
+  extraArgs: &[ByteBuf],
+  target: &CTarget,
+  optLevel: CcOptLevel,
+  sdkRoot: &[u8],
+  output: &[u8]
+) -> Result<bool, LlvmCodegenError> {
+  if (!tools.hasClang()) {
+    return .Err(failMsg(a, "no Clang found for the ThinLTO link"));
+  }
+  cmd := match toolCommand(a, tools) {
+    .Ok(c) => c,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  cmd.arg("-target");
+  cmd.arg(clangTriple(target));
+  cmd.arg("-flto=thin");
+  cmd.arg("-fuse-ld=lld");
+  cmd.arg(optFlag(optLevel));
+  if (sdkRoot.len > 0) {
+    sdkBuf := try mapAllocBuf(ByteBuf.fromSlice(a, sdkRoot));
+    cmd.arg("-isysroot");
+    cmd.arg(sdkBuf.asStr());
+    syslib := try mapAllocBuf(ByteBuf.fromStr(a, "-Wl,-syslibroot,"));
+    _ := try mapAllocBool(syslib.pushBytes(sdkRoot));
+    cmd.arg(syslib.asStr());
+    libDir := try mapAllocBuf(ByteBuf.fromStr(a, "-L"));
+    _ := try mapAllocBool(libDir.pushBytes(sdkRoot));
+    _ := try mapAllocBool(libDir.pushStr("/usr/lib"));
+    cmd.arg(libDir.asStr());
+  }
+  i: usize = 0;
+  while (i < objects.len) {
+    cmd.arg(objects[i].asStr());
+    i = i + 1;
+  }
+  i = 0;
+  while (i < extraArgs.len) {
+    cmd.arg(extraArgs[i].asStr());
+    i = i + 1;
+  }
+  outBuf := try mapAllocBuf(ByteBuf.fromSlice(a, output));
+  cmd.arg("-o");
+  cmd.arg(outBuf.asStr());
+  what: &[u8] = "clang -flto=thin link";
+  return runTool(a, &mut cmd, what);
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+fn makeConstRetFunction(a: AllocRef, name: str, retVal: u64) -> LoweredFunction {
+  f := expectOk(SsaFunction.new(a, name, 64));
+  i32K := Kind.integer(32);
+  f.setResult(i32K);
+  b0 := expectOk(f.newBlock());
+  f.startBlock(b0);
+  c := expectOk(f.integer(32, retVal));
+  _ := expectOk(f.ret(c));
+  exp := expectOk(ByteBuf.fromStr(a, name));
+  lf: LoweredFunction = {
+    .function = f,
+    .exported = exp,
+  };
+  return lf;
+}
+
+test "c.llvm_codegen target triples, flags, setjmp detection, and debugInfo" {
+  a := testAlloc();
+  linux := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  darwin := CTarget.forId(Id.Aarch64AppleDarwin);
+  wasi := CTarget.forId(Id.Wasm32Wasip1);
+  win := CTarget.forId(Id.X8664PcWindowsMsvc);
+
+  expectStrEqual(clangTriple(&linux), "x86_64-unknown-linux-gnu");
+  expectStrEqual(clangTriple(&darwin), "arm64-apple-macosx14.0.0");
+  expectStrEqual(clangTriple(&wasi), "wasm32-wasip1");
+  expectStrEqual(clangTriple(&win), "x86_64-pc-windows-msvc");
+
+  expectTrue(isDirectTarget(&linux));
+  expectTrue(isDirectTarget(&darwin));
+  expectFalse(isDirectTarget(&wasi));
+  expectTrue(isWasm(&wasi));
+  expectTrue(isWasi(&wasi));
+  expectFalse(isWasm(&linux));
+
+  expectStrEqual(optFlag(CcOptLevel.O0), "-O0");
+  expectStrEqual(optFlag(CcOptLevel.O2), "-O2");
+  expectStrEqual(optFlag(CcOptLevel.Oz), "-Oz");
+  expectStrEqual(optFlag(CcOptLevel.Og), "-Og");
+
+  tools := CcTools.none(a);
+  expectFalse(tools.hasClang());
+
+  // Setjmp symbol detection and referencesAny.
+  fns := Vec<LoweredFunction>.new(a);
+  _ := expectOk(fns.push(makeConstRetFunction(a, "plain_fn", 7)));
+  expectFalse(usesSetjmp(fns.asSlice()));
+
+  sjFn := expectOk(SsaFunction.new(a, "uses_sj", 64));
+  i32K := Kind.integer(32);
+  sjFn.setResult(i32K);
+  sb := expectOk(sjFn.newBlock());
+  sjFn.startBlock(sb);
+  _ := expectOk(sjFn.symbolAddress("setjmp", 0, false));
+  z := expectOk(sjFn.integer(32, 0));
+  _ := expectOk(sjFn.ret(z));
+  sjLf: LoweredFunction = {
+    .function = sjFn,
+    .exported = expectOk(ByteBuf.fromStr(a, "uses_sj")),
+  };
+  _ := expectOk(fns.push(sjLf));
+  expectTrue(usesSetjmp(fns.asSlice()));
+  refSym: &[u8] = "setjmp";
+  refNames: [1]&[u8] = { refSym };
+  expectTrue(referencesAny(fns.asSlice(), refNames[0..1]));
+
+  // Emit SLKF fragment and verify debugInfo is empty without line markers.
+  emptyPrefix: &[u8] = "";
+  srcName: &[u8] = "unit.c";
+  frag := expectOk(emitUnitFragment(
+    a,
+    fns,
+    Vec<DataObject>.new(a),
+    &linux,
+    emptyPrefix,
+    srcName,
+    .None
+    ));
+  expectTrue(frag.len() >= 4);
+  files := Vec<ByteBuf>.new(a);
+  _ := expectOk(files.push(expectOk(ByteBuf.fromStr(a, "unit.c"))));
+  dirSlice: &[u8] = "/tmp";
+  dbg := expectOk(debugInfo(a, frag.asBytes(), files.asSlice(), dirSlice, false));
+  expectEqual(dbg.len(), (usize)0);
+}
+
+test "c.llvm_codegen compileModule and compileModulesParallel cache hit and parallel execution" {
+  a := testAlloc();
+  linux := CTarget.forId(Id.X8664UnknownLinuxGnu);
+  opts: ModuleOptions = {
+    .optLevel = CcOptLevel.O2,
+    .lto = CcLto.None,
+    .wasmSjlj = false,
+  };
+  if (!expectOk(nativeBackendActive(a, &linux, opts))) {
+    return;
+  }
+
+  td := expectOk(tempDir());
+  tools := CcTools.none(a);
+  emptyPrefix: &[u8] = "";
+
+  // Build 2 distinct units + 1 duplicate to test dedup, parallel worker threads, and cache hits.
+  fns1 := Vec<LoweredFunction>.new(a);
+  _ := expectOk(fns1.push(makeConstRetFunction(a, "cc_unit_a", 11)));
+  s1: &[u8] = "a.c";
+  frag1 := expectOk(emitUnitFragment(a, fns1, Vec<DataObject>.new(a), &linux, emptyPrefix, s1, .None));
+
+  fns2 := Vec<LoweredFunction>.new(a);
+  _ := expectOk(fns2.push(makeConstRetFunction(a, "cc_unit_b", 29)));
+  s2: &[u8] = "b.c";
+  frag2 := expectOk(emitUnitFragment(a, fns2, Vec<DataObject>.new(a), &linux, emptyPrefix, s2, .None));
+
+  // Single-module cold compile + warm cache hit.
+  emptyDbg: &[u8] = "";
+  obj1 := expectOk(compileModule(a, &tools, frag1.asBytes(), emptyDbg, &linux, opts, td.path()));
+  expectTrue(fs.exists(a, obj1.asStr()));
+  obj1Bytes := expectOk(fs.readFile(a, obj1.asStr()));
+  expectTrue(obj1Bytes.len() >= 64);
+  // ELF64 magic check (\x7fELF).
+  expectEqual(obj1Bytes.asBytes()[0], (u8)0x7F);
+  expectEqual(obj1Bytes.asBytes()[1], (u8)'E');
+  expectEqual(obj1Bytes.asBytes()[2], (u8)'L');
+  expectEqual(obj1Bytes.asBytes()[3], (u8)'F');
+
+  obj1Warm := expectOk(compileModule(a, &tools, frag1.asBytes(), emptyDbg, &linux, opts, td.path()));
+  expectStrEqual(obj1.asStr(), obj1Warm.asStr());
+
+  // Parallel multi-module compile across 2 worker threads in a fresh cache dir.
+  tdPar := expectOk(tempDir());
+  jobs := Vec<ModuleCompileJob>.new(a);
+  j0: ModuleCompileJob = {
+    .fragments = expectOk(ByteBuf.fromSlice(a, frag1.asBytes())),
+    .debug = ByteBuf.new(a),
+    .options = opts,
+  };
+  j1: ModuleCompileJob = {
+    .fragments = expectOk(ByteBuf.fromSlice(a, frag2.asBytes())),
+    .debug = ByteBuf.new(a),
+    .options = opts,
+  };
+  j2: ModuleCompileJob = {
+    .fragments = expectOk(ByteBuf.fromSlice(a, frag1.asBytes())),
+    .debug = ByteBuf.new(a),
+    .options = opts,
+  };
+  _ := expectOk(jobs.push(j0));
+  _ := expectOk(jobs.push(j1));
+  _ := expectOk(jobs.push(j2));
+
+  parObjs := expectOk(compileModulesParallel(a, &tools, jobs.asSlice(), &linux, tdPar.path(), 2));
+  expectEqual(parObjs.len(), (usize)3);
+  expectTrue(fs.exists(a, parObjs.asSlice()[0].asStr()));
+  expectTrue(fs.exists(a, parObjs.asSlice()[1].asStr()));
+  // Duplicate fragment must resolve to the identical cached object path.
+  expectStrEqual(parObjs.asSlice()[0].asStr(), parObjs.asSlice()[2].asStr());
+  // Second parallel call is 100% cache hit.
+  parWarm := expectOk(compileModulesParallel(a, &tools, jobs.asSlice(), &linux, tdPar.path(), 2));
+  expectEqual(parWarm.len(), (usize)3);
+  expectStrEqual(parWarm.asSlice()[0].asStr(), parObjs.asSlice()[0].asStr());
+  expectStrEqual(parWarm.asSlice()[1].asStr(), parObjs.asSlice()[1].asStr());
+}

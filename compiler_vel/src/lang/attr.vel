@@ -1,0 +1,1163 @@
+//! C23 `[[ ... ]]` attribute parser (`AT-1`–`AT-8`) plus GNU `__attribute__((...))` and
+//! `__extension__` parsing needed by real platform headers.
+//!
+//! Handles:
+//! - Standard C23 attributes (`AT-2`–`AT-7`): `deprecated`, `fallthrough`, `maybe_unused`,
+//!   `nodiscard`, `noreturn`, `_Noreturn`, `unsequenced`, `reproducible`, including their
+//!   double-underscore spellings (`__deprecated__`, `___Noreturn__`, etc.) and optional string
+//!   reason arguments for `deprecated("reason")` / `nodiscard("reason")`.
+//! - Prefixed attributes (`AT-1`): `prefix::name` (e.g. `gnu::packed`, `gnu::aligned(16)`,
+//!   `gnu::visibility("hidden")`, `vendor::custom(...)`) with balanced `( ... )` token sequences
+//!   (handling nested `()`, `[]`, `{}`).
+//! - Unknown attributes (`AT-8`): cleanly parses balanced arguments and emits a warning
+//!   (`AttrDiagKind.UnknownAttribute`) without failing compilation.
+//! - Empty attribute clauses (`[[]]`, `[[,]]`) and consecutive sequences (`[[a]] [[b]]`).
+//! - GNU `__attribute__((...))` (recognizing `packed`, `aligned(N)`, `deprecated`, `unused`,
+//!   `warn_unused_result`, `noreturn`, `visibility("...")`, `fallthrough`, and cleanly skipping
+//!   balanced arguments for all other platform attributes such as `format`/`availability`/
+//!   `nonnull`/`always_inline`) and `__extension__`.
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { LineCol, Loc as SourceLoc }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import c.token as Tok
+import lang.literal { Keyword }
+import lang.pragma_state { Visibility }
+import lang.token_stream { CToken, CTokenKind, TokenStream, lexVelUnit }
+import semantic.ctarget { CTarget }
+import semantic.target { Id as TargetId }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// Diagnostic kind produced while parsing C23 or GNU attributes.
+pub enum AttrDiagKind {
+  /// Unknown standard or vendor attribute (`AT-8`, warning).
+  UnknownAttribute,
+  /// Invalid argument clause for a recognized attribute (error).
+  InvalidAttrArgs,
+  /// Malformed attribute syntax such as missing `]]` or `))` (error).
+  MalformedAttrSyntax,
+  /// C23 `[[_Noreturn]]` is deprecated in favor of `[[noreturn]]` (`AT-6`, warning).
+  DeprecatedUnderscoreNoreturn,
+  /// Invalid visibility argument string (error).
+  InvalidVisibilityArg,
+  /// Invalid or non-power-of-two alignment argument (error).
+  InvalidAlignArg,
+};
+
+/// One diagnostic recorded while parsing attributes.
+pub struct AttrDiag {
+  pub kind: AttrDiagKind,
+  pub isError: bool,
+  pub loc: SourceLoc,
+  pub lineCol: LineCol,
+  pub endLine: u32,
+  pub endCol: u32,
+};
+
+/// Aggregated semantic flags and diagnostics parsed from one or more attribute specifier sequences.
+pub owned struct AttrSet {
+  _alloc: AllocRef,
+  pub isDeprecated: bool,
+  pub hasDeprecatedReason: bool,
+  pub deprecatedReason: ByteBuf,
+  pub isFallthrough: bool,
+  pub isMaybeUnused: bool,
+  pub isNodiscard: bool,
+  pub hasNodiscardReason: bool,
+  pub nodiscardReason: ByteBuf,
+  pub isNoreturn: bool,
+  pub noreturnLoc: SourceLoc,
+  pub noreturnLineCol: LineCol,
+  pub noreturnEndLine: u32,
+  pub noreturnEndCol: u32,
+  pub isUnsequenced: bool,
+  pub isReproducible: bool,
+  pub isPacked: bool,
+  pub hasExplicitAlign: bool,
+  pub explicitAlign: u32,
+  pub hasAlignedDefault: bool,
+  pub hasVisibility: bool,
+  pub visibility: Visibility,
+  pub isReturnsTwice: bool,
+  pub isGnuInline: bool,
+  pub isAlwaysInline: bool,
+  pub isNoInline: bool,
+  pub isCold: bool,
+  pub isTransparentUnion: bool,
+  pub isWeak: bool,
+  pub hasAlias: bool,
+  pub aliasTarget: ByteBuf,
+  pub hasGnuExtension: bool,
+  pub parsedCount: u32,
+  pub unknownCount: u32,
+  pub diags: Vec<AttrDiag>,
+};
+
+impl AttrSet {
+  pub fn new(a: AllocRef) -> AttrSet {
+    return (AttrSet){
+      ._alloc = a,
+      .isDeprecated = false,
+      .hasDeprecatedReason = false,
+      .deprecatedReason = ByteBuf.new(a),
+      .isFallthrough = false,
+      .isMaybeUnused = false,
+      .isNodiscard = false,
+      .hasNodiscardReason = false,
+      .nodiscardReason = ByteBuf.new(a),
+      .isNoreturn = false,
+      .noreturnLoc = (SourceLoc){ .chunkInstance = 0, .tokenIndex = 0 },
+      .noreturnLineCol = (LineCol){ .line = 1, .col = 1 },
+      .noreturnEndLine = 1,
+      .noreturnEndCol = 2,
+      .isUnsequenced = false,
+      .isReproducible = false,
+      .isPacked = false,
+      .hasExplicitAlign = false,
+      .explicitAlign = 0,
+      .hasAlignedDefault = false,
+      .hasVisibility = false,
+      .visibility = Visibility.Default,
+      .isReturnsTwice = false,
+      .isGnuInline = false,
+      .isAlwaysInline = false,
+      .isNoInline = false,
+      .isCold = false,
+      .isTransparentUnion = false,
+      .isWeak = false,
+      .hasAlias = false,
+      .aliasTarget = ByteBuf.new(a),
+      .hasGnuExtension = false,
+      .parsedCount = 0,
+      .unknownCount = 0,
+      .diags = Vec<AttrDiag>.new(a),
+    };
+  }
+
+  pub fn make(a: AllocRef) -> AttrSet {
+    return AttrSet.new(a);
+  }
+
+  pub fn hasErrors(self: &Self) -> bool {
+    const s := self.diags.asSlice();
+    i: usize = 0;
+    while (i < s.len) {
+      if (s[i].isError) {
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  }
+
+  fn recordDiagSpan(
+    self: &mut Self,
+    kind: AttrDiagKind,
+    isError: bool,
+    loc: SourceLoc,
+    lc: LineCol,
+    endLine: u32,
+    endCol: u32,
+  ) -> Result<bool, AllocError> {
+    try self.diags.push((AttrDiag){
+      .kind = kind,
+      .isError = isError,
+      .loc = loc,
+      .lineCol = lc,
+      .endLine = endLine,
+      .endCol = endCol,
+    });
+    return .Ok(true);
+  }
+
+  fn recordDiag(
+    self: &mut Self,
+    kind: AttrDiagKind,
+    isError: bool,
+    loc: SourceLoc,
+    lc: LineCol,
+  ) -> Result<bool, AllocError> {
+    return self.recordDiagSpan(kind, isError, loc, lc, lc.line, lc.col + 1);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Internal name-normalization & token helpers
+// ---------------------------------------------------------------------------
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i := (usize)0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + (usize)1;
+  }
+  return true;
+}
+
+/// Strips surrounding `__...__` from an attribute name or prefix (e.g. `__deprecated__` ->
+/// `deprecated`, `___Noreturn__` -> `_Noreturn`) per ISO C23 6.7.12.1p2 and GNU attribute rules.
+fn stripUnderscores<'a>(name: &'a [u8]) -> &'a [u8] {
+  if (name.len >= 4
+    && name[0] == 95
+    && name[(usize)1] == 95
+    && name[name.len - 2] == 95
+    && name[name.len - (usize)1] == 95) {
+    return name[2..name.len - 2];
+  }
+  return name;
+}
+
+fn isNameToken(tok: CToken) -> bool {
+  return (tok.kind == CTokenKind.Ident || tok.kind == CTokenKind.Keyword)
+  && tok.ident != Ident.NONE;
+}
+
+fn isPunct(tok: CToken, p: u8) -> bool {
+  return tok.kind == CTokenKind.Punct && tok.punct == p;
+}
+
+fn isPowerOfTwoU64(v: u64) -> bool {
+  return v > 0 && (v & (v - 1)) == 0;
+}
+
+fn parseVisibilityBytes(bytes: &[u8]) -> Option<Visibility> {
+  if (sameBytes(bytes, "default")) {
+    return .Some(Visibility.Default);
+  }
+  if (sameBytes(bytes, "hidden")) {
+    return .Some(Visibility.Hidden);
+  }
+  if (sameBytes(bytes, "internal")) {
+    return .Some(Visibility.Internal);
+  }
+  if (sameBytes(bytes, "protected")) {
+    return .Some(Visibility.Protected);
+  }
+  return .None;
+}
+
+/// Extracts UTF-8 / plain string content without the trailing NUL byte from a `StringLit` token.
+fn stringLiteralContent<'a>(stream: &'a TokenStream, tok: CToken) -> &'a [u8] {
+  const raw := stream.tokenData(tok);
+  const w := (usize)tok.stringUnitWidth;
+  if (w > (usize)0 && raw.len >= w) {
+    return raw[0..raw.len - w];
+  }
+  return raw;
+}
+
+struct ParenSkipResult {
+  balanced: bool,
+  endLine: u32,
+  endCol: u32,
+};
+
+/// Skips a balanced `( ... )` argument token sequence starting AFTER the opening `(` has been
+/// consumed, matching nested `()`, `[]`, and `{}` iteratively.
+fn skipBalancedParensSpan(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  startLc: LineCol,
+) -> Result<ParenSkipResult, AllocError> {
+  parenDepth: u32 = 1;
+  bracketDepth: u32 = 0;
+  braceDepth: u32 = 0;
+  lastEndLine := startLc.line;
+  lastEndCol := startLc.col + 1;
+  const prevSuppress := stream.suppressLiteralDiags;
+  stream.suppressLiteralDiags = true;
+  while (true) {
+    const tok := try stream.next(chunkPool, embedPool, idents, target);
+    if (tok.kind == CTokenKind.Eof) {
+      stream.suppressLiteralDiags = prevSuppress;
+      return .Ok((ParenSkipResult){ .balanced = false, .endLine = lastEndLine, .endCol = lastEndCol });
+    }
+    lastEndLine = tok.endLine;
+    lastEndCol = tok.endCol;
+    if (tok.kind == CTokenKind.Punct) {
+      if (tok.punct == Tok.TK_LPAREN) {
+        parenDepth = parenDepth + 1;
+      } else if (tok.punct == Tok.TK_RPAREN) {
+        parenDepth = parenDepth - 1;
+        if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+          stream.suppressLiteralDiags = prevSuppress;
+          return .Ok((ParenSkipResult){ .balanced = true, .endLine = lastEndLine, .endCol = lastEndCol });
+        }
+        if (parenDepth == 0) {
+          stream.suppressLiteralDiags = prevSuppress;
+          return .Ok((ParenSkipResult){ .balanced = false, .endLine = lastEndLine, .endCol = lastEndCol });
+        }
+      } else if (tok.punct == Tok.TK_LBRACKET) {
+        bracketDepth = bracketDepth + 1;
+      } else if (tok.punct == Tok.TK_RBRACKET) {
+        if (bracketDepth > 0) {
+          bracketDepth = bracketDepth - 1;
+        }
+      } else if (tok.punct == Tok.TK_LBRACE) {
+        braceDepth = braceDepth + 1;
+      } else if (tok.punct == Tok.TK_RBRACE) {
+        if (braceDepth > 0) {
+          braceDepth = braceDepth - 1;
+        }
+      }
+    }
+  }
+  stream.suppressLiteralDiags = prevSuppress;
+  return .Ok((ParenSkipResult){ .balanced = false, .endLine = lastEndLine, .endCol = lastEndCol });
+}
+
+fn skipBalancedParens(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<bool, AllocError> {
+  const res := try skipBalancedParensSpan(
+    stream,
+    chunkPool,
+    embedPool,
+    idents,
+    target,
+    (LineCol){ .line = 1, .col = 1 }
+  );
+  return .Ok(res.balanced);
+}
+
+/// Parses an optional single-string argument clause `( "reason" )` (after `(` is verified present)
+/// for `deprecated` / `nodiscard`. Returns `Some(Bytes)` on valid string, `None` on invalid args.
+fn parseOptionalStringArg(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> Result<Option<ByteBuf>, AllocError> {
+  // Consume `(`.
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+  const arg := try stream.peek(chunkPool, embedPool, idents, target);
+  if (arg.kind != CTokenKind.StringLit) {
+    _ := try attrs.recordDiag(AttrDiagKind.InvalidAttrArgs, true, attrLoc, attrLc);
+    _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    return .Ok(.None);
+  }
+  const strTok := try stream.next(chunkPool, embedPool, idents, target);
+  copied := try ByteBuf.fromSlice(attrs._alloc, stringLiteralContent(stream, strTok));
+  const close := try stream.peek(chunkPool, embedPool, idents, target);
+  if (!isPunct(close, Tok.TK_RPAREN)) {
+    _ := try attrs.recordDiag(AttrDiagKind.InvalidAttrArgs, true, attrLoc, attrLc);
+    _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    return .Ok(.None);
+  }
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+  return .Ok(.Some(copied));
+}
+
+/// Parses GNU/vendor `aligned` / `aligned(N)` argument clause (when `(` may or may not follow).
+fn parseAlignedAttr(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> Result<bool, AllocError> {
+  const next := try stream.peek(chunkPool, embedPool, idents, target);
+  if (!isPunct(next, Tok.TK_LPAREN)) {
+    attrs.hasAlignedDefault = true;
+    return .Ok(true);
+  }
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+  const arg := try stream.peek(chunkPool, embedPool, idents, target);
+  if (arg.kind == CTokenKind.IntConst) {
+    const intTok := try stream.next(chunkPool, embedPool, idents, target);
+    const close := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(close, Tok.TK_RPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      const v := intTok.intVal.value;
+      if (isPowerOfTwoU64(v) && v <= 0x10000000) {
+        const align := (u32)v;
+        if (!attrs.hasExplicitAlign || align > attrs.explicitAlign) {
+          attrs.hasExplicitAlign = true;
+          attrs.explicitAlign = align;
+        }
+      } else {
+        _ := try attrs.recordDiag(AttrDiagKind.InvalidAlignArg, true, attrLoc, attrLc);
+      }
+      return .Ok(true);
+    }
+  }
+  // Complex constant expression or invalid syntax inside `aligned(...)` — skip balanced parens.
+  _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+  _ := try attrs.recordDiag(AttrDiagKind.InvalidAlignArg, true, attrLoc, attrLc);
+  return .Ok(true);
+}
+
+/// Parses `visibility("default"|"hidden"|"internal"|"protected")`.
+fn parseVisibilityAttr(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> Result<bool, AllocError> {
+  const next := try stream.peek(chunkPool, embedPool, idents, target);
+  if (!isPunct(next, Tok.TK_LPAREN)) {
+    _ := try attrs.recordDiag(AttrDiagKind.InvalidVisibilityArg, true, attrLoc, attrLc);
+    return .Ok(true);
+  }
+  optVal := try parseOptionalStringArg(stream, chunkPool, embedPool, idents, target, attrs, attrLoc, attrLc);
+  match &optVal {
+    .Some(value) => {
+      match parseVisibilityBytes(value.asBytes()) {
+        .Some(vis) => {
+          attrs.hasVisibility = true;
+          attrs.visibility = vis;
+        },
+        .None => {
+          _ := try attrs.recordDiag(AttrDiagKind.InvalidVisibilityArg, true, attrLoc, attrLc);
+        },
+      };
+    },
+    .None => {},
+  };
+  return .Ok(true);
+}
+
+/// Parses a single GNU attribute (used both inside `__attribute__((...))` and `[[gnu::...]]`).
+fn applyGnuAttribute(
+  rawName: &[u8],
+  loc: SourceLoc,
+  lc: LineCol,
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> Result<bool, AllocError> {
+  const name := stripUnderscores(rawName);
+  if (sameBytes(name, "packed")) {
+    attrs.isPacked = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "aligned")) {
+    _ := try parseAlignedAttr(stream, chunkPool, embedPool, idents, target, attrs, loc, lc);
+    return .Ok(true);
+  }
+  if (sameBytes(name, "deprecated")) {
+    attrs.isDeprecated = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      // GNU/Clang `deprecated("msg")` or 2-arg `deprecated("msg", "replacement")`.
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      const arg := try stream.peek(chunkPool, embedPool, idents, target);
+      if (arg.kind == CTokenKind.StringLit) {
+        const strTok := try stream.next(chunkPool, embedPool, idents, target);
+        attrs.hasDeprecatedReason = true;
+        attrs.deprecatedReason.clear();
+        try attrs.deprecatedReason.pushBytes(stringLiteralContent(stream, strTok));
+        const sep := try stream.peek(chunkPool, embedPool, idents, target);
+        if (isPunct(sep, Tok.TK_COMMA)) {
+          _ := try stream.next(chunkPool, embedPool, idents, target);
+          const rep := try stream.peek(chunkPool, embedPool, idents, target);
+          if (rep.kind == CTokenKind.StringLit) {
+            _ := try stream.next(chunkPool, embedPool, idents, target);
+          }
+        }
+        const close := try stream.peek(chunkPool, embedPool, idents, target);
+        if (isPunct(close, Tok.TK_RPAREN)) {
+          _ := try stream.next(chunkPool, embedPool, idents, target);
+        } else {
+          _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+        }
+      } else {
+        _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+      }
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "returns_twice")) {
+    attrs.isReturnsTwice = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "transparent_union")) {
+    attrs.isTransparentUnion = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "weak")) {
+    attrs.isWeak = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "gnu_inline")) {
+    attrs.isGnuInline = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "always_inline")) {
+    attrs.isAlwaysInline = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "noinline")) {
+    attrs.isNoInline = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "cold")) {
+    attrs.isCold = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "alias")) {
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      optVal := try parseOptionalStringArg(stream, chunkPool, embedPool, idents, target, attrs, loc, lc);
+      match &optVal {
+        .Some(value) => {
+          attrs.hasAlias = true;
+          attrs.aliasTarget.clear();
+          try attrs.aliasTarget.pushBytes(value.asBytes());
+        },
+        .None => {},
+      };
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "unused")) {
+    attrs.isMaybeUnused = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "warn_unused_result")) {
+    attrs.isNodiscard = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "noreturn")) {
+    attrs.isNoreturn = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "fallthrough")) {
+    attrs.isFallthrough = true;
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(p, Tok.TK_LPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    }
+    return .Ok(true);
+  }
+  if (sameBytes(name, "visibility")) {
+    _ := try parseVisibilityAttr(stream, chunkPool, embedPool, idents, target, attrs, loc, lc);
+    return .Ok(true);
+  }
+
+  // All other platform/GNU attributes (`format`, `availability`, `nonnull`, `weak`, `const`, `pure`, `malloc`, `section`, `used`, etc.): cleanly skip any
+  // balanced `( ... )` argument list without emitting false errors.
+  const p := try stream.peek(chunkPool, embedPool, idents, target);
+  if (isPunct(p, Tok.TK_LPAREN)) {
+    _ := try stream.next(chunkPool, embedPool, idents, target);
+    okSkip := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    if (!okSkip) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, loc, lc);
+    }
+  }
+  return .Ok(true);
+}
+
+/// Parses one C23 `[[ ... ]]` attribute specifier (after confirming `peekIsDoubleLBracket`).
+fn parseC23AttributeSpecifier(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> Result<bool, AllocError> {
+  // Consume `[` and `[`.
+  const lb1 := try stream.next(chunkPool, embedPool, idents, target);
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+
+  while (true) {
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (p.kind == CTokenKind.Eof) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, lb1.loc, lb1.lineCol);
+      return .Ok(true);
+    }
+    if (isPunct(p, Tok.TK_RBRACKET)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      const rb2 := try stream.peek(chunkPool, embedPool, idents, target);
+      if (isPunct(rb2, Tok.TK_RBRACKET)) {
+        _ := try stream.next(chunkPool, embedPool, idents, target);
+      } else {
+        _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, rb2.loc, rb2.lineCol);
+      }
+      return .Ok(true);
+    }
+    if (isPunct(p, Tok.TK_COMMA)) {
+      // Empty attribute clause permitted by ISO C23 6.7.12.1.
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      continue;
+    }
+    if (!isNameToken(p)) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, p.loc, p.lineCol);
+      // Recover until `,` or `]`.
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      continue;
+    }
+
+    const firstTok := try stream.next(chunkPool, embedPool, idents, target);
+    attrs.parsedCount = attrs.parsedCount + 1;
+
+    // Check for `prefix::name` (`AT-1`).
+    const afterFirst := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(afterFirst, Tok.TK_COLON_COLON)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      const secondTok := try stream.peek(chunkPool, embedPool, idents, target);
+      if (!isNameToken(secondTok)) {
+        _ := try attrs.recordDiag(
+          AttrDiagKind.MalformedAttrSyntax,
+          true,
+          secondTok.loc,
+          secondTok.lineCol
+        );
+        continue;
+      }
+      const nameTok := try stream.next(chunkPool, embedPool, idents, target);
+      const prefRaw := idents.spelling(firstTok.ident);
+      const nameRaw := idents.spelling(nameTok.ident);
+      const pref := stripUnderscores(prefRaw);
+      if (sameBytes(pref, "gnu")) {
+        _ := try applyGnuAttribute(
+          nameRaw,
+          firstTok.loc,
+          firstTok.lineCol,
+          stream,
+          chunkPool,
+          embedPool,
+          idents,
+          target,
+          attrs
+        );
+      } else {
+        // Vendor/unknown prefixed attribute (`AT-8`): parse balanced args and warn.
+        attrs.unknownCount = attrs.unknownCount + 1;
+        const argOpen := try stream.peek(chunkPool, embedPool, idents, target);
+        if (isPunct(argOpen, Tok.TK_LPAREN)) {
+          _ := try stream.next(chunkPool, embedPool, idents, target);
+          okSkip := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+          if (!okSkip) {
+            _ := try attrs.recordDiag(
+              AttrDiagKind.MalformedAttrSyntax,
+              true,
+              firstTok.loc,
+              firstTok.lineCol
+            );
+            return .Ok(true);
+          }
+        }
+        _ := try attrs.recordDiag(
+          AttrDiagKind.UnknownAttribute,
+          false,
+          firstTok.loc,
+          firstTok.lineCol
+        );
+      }
+    } else {
+      // Unprefixed standard C23 attribute (`AT-2`–`AT-7`) or unknown (`AT-8`).
+      const rawName := idents.spelling(firstTok.ident);
+      const norm := stripUnderscores(rawName);
+      const hasArgs := isPunct(afterFirst, Tok.TK_LPAREN);
+
+      if (sameBytes(norm, "deprecated")) {
+        attrs.isDeprecated = true;
+        if (hasArgs) {
+          optVal := try parseOptionalStringArg(
+            stream,
+            chunkPool,
+            embedPool,
+            idents,
+            target,
+            attrs,
+            firstTok.loc,
+            firstTok.lineCol
+          );
+          match &optVal {
+            .Some(value) => {
+              attrs.hasDeprecatedReason = true;
+              attrs.deprecatedReason.clear();
+              try attrs.deprecatedReason.pushBytes(value.asBytes());
+            },
+            .None => {},
+          };
+        }
+      } else if (sameBytes(norm, "nodiscard")) {
+        attrs.isNodiscard = true;
+        if (hasArgs) {
+          optVal := try parseOptionalStringArg(
+            stream,
+            chunkPool,
+            embedPool,
+            idents,
+            target,
+            attrs,
+            firstTok.loc,
+            firstTok.lineCol
+          );
+          match &optVal {
+            .Some(value) => {
+              attrs.hasNodiscardReason = true;
+              attrs.nodiscardReason.clear();
+              try attrs.nodiscardReason.pushBytes(value.asBytes());
+            },
+            .None => {},
+          };
+        }
+      } else if (sameBytes(norm, "fallthrough")) {
+        attrs.isFallthrough = true;
+        if (hasArgs) {
+          const lp := try stream.next(chunkPool, embedPool, idents, target);
+          const sk := try skipBalancedParensSpan(stream, chunkPool, embedPool, idents, target, lp.lineCol);
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol
+          );
+        }
+      } else if (sameBytes(norm, "maybe_unused")) {
+        attrs.isMaybeUnused = true;
+        if (hasArgs) {
+          const lp := try stream.next(chunkPool, embedPool, idents, target);
+          const sk := try skipBalancedParensSpan(stream, chunkPool, embedPool, idents, target, lp.lineCol);
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol
+          );
+        }
+      } else if (sameBytes(norm, "noreturn") || sameBytes(norm, "_Noreturn")) {
+        attrs.isNoreturn = true;
+        attrs.noreturnLoc = firstTok.loc;
+        attrs.noreturnLineCol = firstTok.lineCol;
+        attrs.noreturnEndLine = firstTok.endLine;
+        attrs.noreturnEndCol = firstTok.endCol;
+        if (sameBytes(norm, "_Noreturn")) {
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.DeprecatedUnderscoreNoreturn,
+            false,
+            firstTok.loc,
+            firstTok.lineCol,
+            firstTok.endLine,
+            firstTok.endCol
+          );
+        }
+        if (hasArgs) {
+          const lp := try stream.next(chunkPool, embedPool, idents, target);
+          const sk := try skipBalancedParensSpan(stream, chunkPool, embedPool, idents, target, lp.lineCol);
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol
+          );
+        }
+      } else if (sameBytes(norm, "unsequenced")) {
+        attrs.isUnsequenced = true;
+        if (hasArgs) {
+          const lp := try stream.next(chunkPool, embedPool, idents, target);
+          const sk := try skipBalancedParensSpan(stream, chunkPool, embedPool, idents, target, lp.lineCol);
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol
+          );
+        }
+      } else if (sameBytes(norm, "reproducible")) {
+        attrs.isReproducible = true;
+        if (hasArgs) {
+          const lp := try stream.next(chunkPool, embedPool, idents, target);
+          const sk := try skipBalancedParensSpan(stream, chunkPool, embedPool, idents, target, lp.lineCol);
+          _ := try attrs.recordDiagSpan(
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol
+          );
+        }
+      } else {
+        // Unknown standard attribute (`AT-8`): skip balanced args and warn.
+        attrs.unknownCount = attrs.unknownCount + 1;
+        if (hasArgs) {
+          _ := try stream.next(chunkPool, embedPool, idents, target);
+          okSkip := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+          if (!okSkip) {
+            _ := try attrs.recordDiag(
+              AttrDiagKind.MalformedAttrSyntax,
+              true,
+              firstTok.loc,
+              firstTok.lineCol
+            );
+            return .Ok(true);
+          }
+        }
+        _ := try attrs.recordDiag(
+          AttrDiagKind.UnknownAttribute,
+          false,
+          firstTok.loc,
+          firstTok.lineCol
+        );
+      }
+    }
+
+    // After one attribute: expect `,` or `]]`.
+    const sep := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(sep, Tok.TK_COMMA)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+    } else if (!isPunct(sep, Tok.TK_RBRACKET)) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, sep.loc, sep.lineCol);
+    }
+  }
+  return .Ok(true);
+}
+
+/// Parses one GNU `__attribute__(( ... ))` specifier (after consuming `__attribute__`).
+fn parseGnuAttributeSpecifier(
+  kwLoc: SourceLoc,
+  kwLc: LineCol,
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> Result<bool, AllocError> {
+  const lp1 := try stream.peek(chunkPool, embedPool, idents, target);
+  if (!isPunct(lp1, Tok.TK_LPAREN)) {
+    _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, kwLoc, kwLc);
+    return .Ok(true);
+  }
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+
+  const lp2 := try stream.peek(chunkPool, embedPool, idents, target);
+  if (!isPunct(lp2, Tok.TK_LPAREN)) {
+    _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, lp2.loc, lp2.lineCol);
+    _ := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+    return .Ok(true);
+  }
+  _ := try stream.next(chunkPool, embedPool, idents, target);
+
+  while (true) {
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (p.kind == CTokenKind.Eof) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, kwLoc, kwLc);
+      return .Ok(true);
+    }
+    if (isPunct(p, Tok.TK_RPAREN)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      const rp2 := try stream.peek(chunkPool, embedPool, idents, target);
+      if (isPunct(rp2, Tok.TK_RPAREN)) {
+        _ := try stream.next(chunkPool, embedPool, idents, target);
+      } else {
+        _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, rp2.loc, rp2.lineCol);
+      }
+      return .Ok(true);
+    }
+    if (isPunct(p, Tok.TK_COMMA)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      continue;
+    }
+    if (!isNameToken(p)) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, p.loc, p.lineCol);
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      continue;
+    }
+
+    const nameTok := try stream.next(chunkPool, embedPool, idents, target);
+    attrs.parsedCount = attrs.parsedCount + 1;
+    const rawName := idents.spelling(nameTok.ident);
+    _ := try applyGnuAttribute(
+      rawName,
+      nameTok.loc,
+      nameTok.lineCol,
+      stream,
+      chunkPool,
+      embedPool,
+      idents,
+      target,
+      attrs
+    );
+
+    const sep := try stream.peek(chunkPool, embedPool, idents, target);
+    if (isPunct(sep, Tok.TK_COMMA)) {
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+    } else if (!isPunct(sep, Tok.TK_RPAREN)) {
+      _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, sep.loc, sep.lineCol);
+    }
+  }
+  return .Ok(true);
+}
+
+fn isNullabilityOrCallConv(sp: &[u8]) -> bool {
+  return sameBytes(sp, "_Nonnull")
+  || sameBytes(sp, "_Nullable")
+  || sameBytes(sp, "_Null_unspecified")
+  || sameBytes(sp, "_Nullable_result")
+  || sameBytes(sp, "__nonnull")
+  || sameBytes(sp, "__nullable")
+  || sameBytes(sp, "__null_unspecified")
+  || sameBytes(sp, "__cdecl")
+  || sameBytes(sp, "__stdcall")
+  || sameBytes(sp, "__fastcall")
+  || sameBytes(sp, "__thiscall")
+  || sameBytes(sp, "__vectorcall")
+  || sameBytes(sp, "__w64")
+  || sameBytes(sp, "__unaligned");
+}
+
+fn isParenExtensionAttr(sp: &[u8]) -> bool {
+  return sameBytes(sp, "__declspec") || sameBytes(sp, "__ptrauth");
+}
+
+/// Returns `true` if the current stream position begins a C23 `[[...]]` attribute specifier, GNU
+/// `__attribute__((...))`, `__extension__`, `__declspec(...)`, `__ptrauth(...)`, Apple nullability
+/// qualifier, or MSVC calling convention specifier.
+pub fn startsAttrSpecifier(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<bool, AllocError> {
+  if (stream.peekIsDoubleLBracket(chunkPool)) {
+    return .Ok(true);
+  }
+  const p := try stream.peek(chunkPool, embedPool, idents, target);
+  if (p.kind == CTokenKind.Keyword
+    && (p.keyword == Keyword.Attribute || p.keyword == Keyword.Extension)) {
+    return .Ok(true);
+  }
+  if (p.kind == CTokenKind.Ident && p.ident != Ident.NONE) {
+    const sp := idents.spelling(p.ident);
+    if (isNullabilityOrCallConv(sp) || isParenExtensionAttr(sp)) {
+      return .Ok(true);
+    }
+  }
+  return .Ok(false);
+}
+
+/// Parses zero or more consecutive C23 `[[...]]`, GNU `__attribute__((...))`, `__extension__`,
+/// `__declspec(...)`, `__ptrauth(...)`, Apple nullability, and MSVC calling-convention specifiers
+/// into `attrs`. Returns `true` if at least one specifier was consumed.
+pub fn parseAttrSpecSeqInto(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> Result<bool, AllocError> {
+  any := false;
+  while (true) {
+    if (stream.peekIsDoubleLBracket(chunkPool)) {
+      any = true;
+      _ := try parseC23AttributeSpecifier(stream, chunkPool, embedPool, idents, target, attrs);
+      continue;
+    }
+    const p := try stream.peek(chunkPool, embedPool, idents, target);
+    if (p.kind == CTokenKind.Keyword && p.keyword == Keyword.Attribute) {
+      any = true;
+      const kw := try stream.next(chunkPool, embedPool, idents, target);
+      _ := try parseGnuAttributeSpecifier(
+        kw.loc,
+        kw.lineCol,
+        stream,
+        chunkPool,
+        embedPool,
+        idents,
+        target,
+        attrs
+      );
+      continue;
+    }
+    if (p.kind == CTokenKind.Keyword && p.keyword == Keyword.Extension) {
+      any = true;
+      _ := try stream.next(chunkPool, embedPool, idents, target);
+      attrs.hasGnuExtension = true;
+      continue;
+    }
+    if (p.kind == CTokenKind.Ident && p.ident != Ident.NONE) {
+      const sp := idents.spelling(p.ident);
+      if (isNullabilityOrCallConv(sp)) {
+        any = true;
+        _ := try stream.next(chunkPool, embedPool, idents, target);
+        continue;
+      }
+      if (isParenExtensionAttr(sp)) {
+        any = true;
+        const extTok := try stream.next(chunkPool, embedPool, idents, target);
+        const lp := try stream.peek(chunkPool, embedPool, idents, target);
+        if (isPunct(lp, Tok.TK_LPAREN)) {
+          _ := try stream.next(chunkPool, embedPool, idents, target);
+          okSkip := try skipBalancedParens(stream, chunkPool, embedPool, idents, target);
+          if (!okSkip) {
+            _ := try attrs.recordDiag(AttrDiagKind.MalformedAttrSyntax, true, extTok.loc, extTok.lineCol);
+          }
+        }
+        continue;
+      }
+    }
+    break;
+  }
+  return .Ok(any);
+}
+
+/// Convenience wrapper parsing an attribute specifier sequence into a fresh `AttrSet`.
+pub fn parseAttrSpecSeq(
+  a: AllocRef,
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Result<AttrSet, AllocError> {
+  attrs := AttrSet.new(a);
+  _ := try parseAttrSpecSeqInto(stream, chunkPool, embedPool, idents, target, &mut attrs);
+  return .Ok(attrs);
+}
+
+test "lang.attr C23 [[...]], GNU __attribute__, and Vel/prefixed attributes" {
+  a := testAlloc();
+  idents := expectOk(IdentTable.new(a));
+  const target := CTarget.forId(TargetId.X8664UnknownLinuxGnu);
+  const c23 := LanguageMode.defaultMode();
+  chunkPool := ChunkPool.new(a);
+  embedPool := EmbedPool.new(a);
+
+  filePath: &[u8] = "attr_test.vel";
+  src: &[u8] = "[[deprecated(\"old\"), nodiscard(\"check\"), maybe_unused, unsequenced, reproducible, gnu::aligned(16), vel::custom(1, 2)]] __attribute__((packed, visibility(\"hidden\"), always_inline, weak, alias(\"sym_target\"))) __extension__";
+  unit := expectOk(lexVelUnit(a, filePath, src, &mut chunkPool, &mut idents));
+  ts := expectOk(TokenStream.new(a, unit.chunks.asSlice(), c23));
+
+  expectTrue(expectOk(startsAttrSpecifier(&mut ts, &chunkPool, &embedPool, &idents, &target)));
+  attrs := expectOk(parseAttrSpecSeq(a, &mut ts, &chunkPool, &embedPool, &idents, &target));
+  expectFalse(attrs.hasErrors());
+  expectTrue(attrs.isDeprecated);
+  expectTrue(attrs.hasDeprecatedReason);
+  expectStrEqual(attrs.deprecatedReason.asStr(), "old");
+  expectTrue(attrs.isNodiscard);
+  expectTrue(attrs.hasNodiscardReason);
+  expectStrEqual(attrs.nodiscardReason.asStr(), "check");
+  expectTrue(attrs.isMaybeUnused);
+  expectTrue(attrs.isUnsequenced);
+  expectTrue(attrs.isReproducible);
+  expectTrue(attrs.hasExplicitAlign);
+  expectEqual(attrs.explicitAlign, (u32)16);
+  expectTrue(attrs.isPacked);
+  expectTrue(attrs.hasVisibility);
+  expectTrue(attrs.visibility == Visibility.Hidden);
+  expectTrue(attrs.isAlwaysInline);
+  expectTrue(attrs.isWeak);
+  expectTrue(attrs.hasAlias);
+  expectStrEqual(attrs.aliasTarget.asStr(), "sym_target");
+  expectTrue(attrs.hasGnuExtension);
+  expectEqual(attrs.unknownCount, (u32)1);
+  expectEqual(attrs.parsedCount, (u32)12);
+  expectTrue(ts.isAtEnd(&chunkPool));
+
+  // Verify diagnostics for deprecated [[_Noreturn]] and non-power-of-two alignment.
+  src2: &[u8] = "[[_Noreturn, gnu::aligned(3)]]";
+  unit2 := expectOk(lexVelUnit(a, filePath, src2, &mut chunkPool, &mut idents));
+  ts2 := expectOk(TokenStream.new(a, unit2.chunks.asSlice(), c23));
+  attrs2 := expectOk(parseAttrSpecSeq(a, &mut ts2, &chunkPool, &embedPool, &idents, &target));
+  expectTrue(attrs2.isNoreturn);
+  expectTrue(attrs2.hasErrors());
+  expectEqual(attrs2.diags.len(), (usize)2);
+  expectTrue(attrs2.diags.asSlice()[0].kind == AttrDiagKind.DeprecatedUnderscoreNoreturn);
+  expectFalse(attrs2.diags.asSlice()[0].isError);
+  expectTrue(attrs2.diags.asSlice()[1].kind == AttrDiagKind.InvalidAlignArg);
+  expectTrue(attrs2.diags.asSlice()[1].isError);
+}

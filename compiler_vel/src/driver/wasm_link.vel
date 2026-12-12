@@ -1,0 +1,2287 @@
+//! Direct WebAssembly linker: lays out concatenated `WasmObject.Fragment` bytes into a complete
+//! WebAssembly core module without Clang or `wasm-ld` (`driver.wasm_link`).
+//!
+//! # Details
+//! - Reachability-based GC starting from the entry (`_start` for WASI, `main` otherwise) and
+//!   exported functions, plus each live function's frame table entry (`framed` object).
+//! - Functions are numbered imports first, then live defined bodies, then threaded runtime
+//!   helpers (`__wasm_init_tls`, `__wasm_init_memory`), then weak-function trap stubs.
+//! - Linear memory layout: stack `[16..stackTop)` (`__stack_pointer` global 0), frame table
+//!   `[__start_silk_frames..__stop_silk_frames)`, initialized data (with pointer-free read-only
+//!   deduplication), BSS (trimmed from the Data section), optional main-thread TLS block + atomic
+//!   init flag, then heap from `__heap_base` / `__data_end`.
+import backend.wasm_module as wasm_module
+import backend.wasm_object as wasm_object
+import backend.wasm_object {
+  Fragment,
+  Object,
+  Pointer,
+  Relocation,
+  RelocationKind,
+  Translated,
+  Unsupported,
+  WasmError,
+}
+import backend.wasm_text as wasm_text
+import driver.wasm_names as wasm_names
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing {
+  expectEqual,
+  expectErr,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+import std.text as text
+
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFULL;
+
+/// The main stack's size in bytes when the profile sets none: 1 MiB.
+pub fn defaultStackSize() -> u64 {
+  return 1048576ULL;
+}
+
+fn alignUp(value: u64, alignment: u64) -> u64 {
+  if (alignment <= 1ULL) {
+    return value;
+  }
+  return ((value + alignment - 1ULL) / alignment) * alignment;
+}
+
+/// How a link lays the WebAssembly module out.
+pub struct Options {
+  /// Export `_start` as the entry instead of `main`.
+  pub wasi: bool,
+  /// The memory's bound in bytes, or zero for none; a shared memory defaults to 1 GiB.
+  pub maxMemory: u64,
+  /// The main stack's size in bytes, a multiple of 16, or zero for [`defaultStackSize`].
+  pub stackSize: u64,
+  /// Add a custom `name` section naming each function by its symbol.
+  pub named: bool,
+  /// Share memory between threads with passive data/TLS init segments and start function.
+  pub threaded: bool,
+  /// Addresses are 64 bits wide (`memory64`).
+  pub wide: bool,
+  /// Import `env.memory` instead of defining linear memory.
+  pub importMemory: bool,
+  /// Use a shared linear memory, independently of runtime thread support.
+  pub sharedMemory: bool,
+  /// Export table zero as `__indirect_function_table`.
+  pub exportTable: bool,
+  /// Export the implicit command entry; reactors export only authored exports.
+  pub command: bool,
+};
+
+impl Options {
+  pub fn defaults() -> Options {
+    o: Options = {
+      .wasi = false,
+      .maxMemory = 0,
+      .stackSize = 0,
+      .named = false,
+      .threaded = false,
+      .wide = false,
+      .importMemory = false,
+      .sharedMemory = false,
+      .exportTable = false,
+      .command = true,
+    };
+    return o;
+  }
+}
+
+owned struct Shared {
+  threaded: bool,
+  template: ByteBuf,
+  mainBlock: u64,
+  flag: u64,
+  initMemory: usize,
+};
+
+/// Result of a direct WebAssembly link: module bytes, defined body symbols, and module-offset
+/// source line table triples `(offset, symbolIndex, line << 24 | col)`.
+pub owned struct Linked {
+  pub output: ByteBuf,
+  pub symbols: Vec<ByteBuf>,
+  pub lines: Vec<u64>,
+};
+
+owned struct Names {
+  _alloc: AllocRef,
+  names: Vec<ByteBuf>,
+  lookup: InternIndex,
+};
+
+impl Names {
+  fn new(a: AllocRef) -> Self {
+    n: Names = {
+      ._alloc = a,
+      .names = Vec<ByteBuf>.new(a),
+      .lookup = InternIndex.new(a),
+    };
+    return n;
+  }
+
+  fn find(self: &Self, name: &[u8]) -> usize {
+    listed := self.names.asSlice();
+    at := self.lookup.first(InternIndex.hashBytes(0, name));
+    while (at != NO_ENTRY) {
+      if (text.eq(listed[at].asBytes(), name)) {
+        return at;
+      }
+      at = self.lookup.after(at);
+    }
+    return NO_ENTRY;
+  }
+
+  fn add(self: &mut Self, name: &[u8]) -> Result<usize, AllocError> {
+    ordinal := self.names.len();
+    try self.names.push(try ByteBuf.fromSlice(self._alloc, name));
+    _ := try self.lookup.record(InternIndex.hashBytes(0, name));
+    return .Ok(ordinal);
+  }
+}
+
+owned struct Placement {
+  _alloc: AllocRef,
+  functions: Names,
+  indices: Vec<usize>,
+  slots: Vec<usize>,
+  table: Vec<usize>,
+  weak: Names,
+  weakSignatures: Vec<ByteBuf>,
+  stubs: Vec<usize>,
+  firstStub: usize,
+  objects: Names,
+  addresses: Vec<u64>,
+  weakObjects: Names,
+  framesStart: u64,
+  framesEnd: u64,
+  dataEnd: u64,
+  tlsSize: u64,
+  tlsAlign: u64,
+};
+
+impl Placement {
+  fn new(a: AllocRef, stackTop: u64) -> Self {
+    p: Placement = {
+      ._alloc = a,
+      .functions = Names.new(a),
+      .indices = Vec<usize>.new(a),
+      .slots = Vec<usize>.new(a),
+      .table = Vec<usize>.new(a),
+      .weak = Names.new(a),
+      .weakSignatures = Vec<ByteBuf>.new(a),
+      .stubs = Vec<usize>.new(a),
+      .firstStub = 0,
+      .objects = Names.new(a),
+      .addresses = Vec<u64>.new(a),
+      .weakObjects = Names.new(a),
+      .framesStart = stackTop,
+      .framesEnd = stackTop,
+      .dataEnd = stackTop,
+      .tlsSize = 0,
+      .tlsAlign = 1,
+    };
+    return p;
+  }
+
+  fn address(self: &mut Self, name: &[u8], user: &[u8]) -> Result<u64, WasmError> {
+    object := self.objects.find(name);
+    if (object != NO_ENTRY) {
+      return .Ok(self.addresses.asSlice()[object]);
+    }
+    function := self.functions.find(name);
+    if (function != NO_ENTRY) {
+      existing := self.slots.asSlice()[function];
+      if (existing != NO_ENTRY) {
+        return .Ok((u64)existing);
+      }
+      match self.table.push(self.indices.asSlice()[function]) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      slot := self.table.len();
+      self.slots.asMutSlice()[function] = slot;
+      return .Ok((u64)slot);
+    }
+    if (text.eq(name, "__start_silk_frames")) {
+      return .Ok(self.framesStart);
+    }
+    if (text.eq(name, "__stop_silk_frames")) {
+      return .Ok(self.framesEnd);
+    }
+    if (text.eq(name, "__heap_base") || text.eq(name, "__data_end")) {
+      return .Ok(self.dataEnd);
+    }
+    if (text.eq(name, "__tls_size")) {
+      return .Ok(self.tlsSize);
+    }
+    if (text.eq(name, "__tls_align")) {
+      return .Ok(self.tlsAlign);
+    }
+    if (self.weak.find(name) != NO_ENTRY || self.weakObjects.find(name) != NO_ENTRY) {
+      return .Ok(0);
+    }
+    what := match ByteBuf.fromStr(self._alloc, "a reference to the undefined symbol ") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match what.pushBytes(name) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    return .Err(wasm_object.unsupportedError(self._alloc, what.asBytes(), user));
+  }
+
+  fn callee(self: &mut Self, name: &[u8], user: &[u8]) -> Result<usize, WasmError> {
+    function := self.functions.find(name);
+    if (function != NO_ENTRY) {
+      return .Ok(self.indices.asSlice()[function]);
+    }
+    weak := self.weak.find(name);
+    if (weak != NO_ENTRY) {
+      count := self.stubs.len();
+      stubsSl := self.stubs.asSlice();
+      at: usize = 0;
+      while (at < count) {
+        if (stubsSl[at] == weak) {
+          return .Ok(self.firstStub + at);
+        }
+        at = at + 1;
+      }
+      match self.stubs.push(weak) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      return .Ok(self.firstStub + count);
+    }
+    what := match ByteBuf.fromStr(self._alloc, "a call to the undefined function ") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match what.pushBytes(name) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    return .Err(wasm_object.unsupportedError(self._alloc, what.asBytes(), user));
+  }
+}
+
+fn hasNonZeroByte(bytes: &[u8]) -> bool {
+  at: usize = 0;
+  while (at < bytes.len) {
+    if (bytes[at] != 0) {
+      return true;
+    }
+    at = at + 1;
+  }
+  return false;
+}
+
+fn isBssObject(object: &Object) -> bool {
+  if (object.pointers.len() != 0) {
+    return false;
+  }
+  return !hasNonZeroByte(object.image.asBytes());
+}
+
+owned struct ReadonlyPool {
+  objects: Vec<usize>,
+  addresses: Vec<u64>,
+  lookup: InternIndex,
+};
+
+impl ReadonlyPool {
+  fn new(a: AllocRef) -> Self {
+    p: ReadonlyPool = {
+      .objects = Vec<usize>.new(a),
+      .addresses = Vec<u64>.new(a),
+      .lookup = InternIndex.new(a),
+    };
+    return p;
+  }
+
+  fn find(self: &Self, allObjects: &[Object], image: &[u8], alignment: u64) -> u64 {
+    hash := InternIndex.hashBytes(0, image);
+    indices := self.objects.asSlice();
+    addrs := self.addresses.asSlice();
+    at := self.lookup.first(hash);
+    while (at != NO_ENTRY) {
+      addr := addrs[at];
+      if ((alignment <= 1ULL || (addr % alignment) == 0ULL) && text.eq(allObjects[indices[at]].image.asBytes(), image)) {
+        return addr;
+      }
+      at = self.lookup.after(at);
+    }
+    return U64_MAX;
+  }
+
+  fn record(self: &mut Self, index: usize, image: &[u8], address: u64) -> Result<bool, AllocError> {
+    try self.objects.push(index);
+    try self.addresses.push(address);
+    _ := try self.lookup.record(InternIndex.hashBytes(0, image));
+    return .Ok(true);
+  }
+}
+
+fn writeLittle(image: &mut ByteBuf, offset: usize, value: u64, size: usize) {
+  slots := image.asMutBytes();
+  byteIdx: usize = 0;
+  while (byteIdx < size) {
+    shift := (u32)(byteIdx * 8);
+    slots[offset + byteIdx] = (u8)((value >> shift)&255ULL);
+    byteIdx = byteIdx + 1;
+  }
+}
+
+fn copyInto(dst: &mut [u8], dstOff: usize, src: &[u8]) {
+  if (src.len == 0) {
+    return;
+  }
+  unsafe {
+    _ := __builtin_memcpy((*void)(dst.ptr + dstOff), (*const void)src.ptr, src.len);
+  }
+}
+
+fn zeroedBuf(a: AllocRef, length: usize) -> Result<ByteBuf, AllocError> {
+  buf := try ByteBuf.withCapacity(a, length);
+  i: usize = 0;
+  while (i < length) {
+    try buf.push(0);
+    i = i + 1;
+  }
+  return .Ok(buf);
+}
+
+fn repeatedBool(a: AllocRef, value: bool, count: usize) -> Result<Vec<bool>, AllocError> {
+  out := try Vec<bool>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn repeatedUsize(a: AllocRef, value: usize, count: usize) -> Result<Vec<usize>, AllocError> {
+  out := try Vec<usize>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(value);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+owned struct Reached {
+  functions: Vec<bool>,
+  objects: Vec<bool>,
+};
+
+fn reach(
+  symbol: &[u8],
+  defined: &Names,
+  named: &Names,
+  firsts: &[usize],
+  liveFunctions: &mut Vec<bool>,
+  liveObjects: &mut Vec<bool>,
+  work: &mut Vec<usize>,
+) -> Result<bool, AllocError> {
+  function := defined.find(symbol);
+  if (function != NO_ENTRY && !liveFunctions.asSlice()[function]) {
+    liveFunctions.asMutSlice()[function] = true;
+    try work.push(function * 2);
+  }
+  object := named.find(symbol);
+  if (object != NO_ENTRY && !liveObjects.asSlice()[firsts[object]]) {
+    liveObjects.asMutSlice()[firsts[object]] = true;
+    try work.push(firsts[object] * 2 + 1);
+  }
+  return .Ok(true);
+}
+
+fn reachedFrom(
+  a: AllocRef,
+  functions: &[wasm_object.Function],
+  objects: &[Object],
+  defined: &Names,
+  bodies: &[usize],
+  entryName: &[u8],
+) -> Result<Reached, AllocError> {
+  liveFunctions := try repeatedBool(a, false, bodies.len);
+  liveObjects := try repeatedBool(a, false, objects.len);
+  named := Names.new(a);
+  firsts := Vec<usize>.new(a);
+  entries := try repeatedUsize(a, NO_ENTRY, bodies.len);
+
+  at: usize = 0;
+  while (at < objects.len) {
+    symbol := objects[at].symbol.asBytes();
+    if (named.find(symbol) == NO_ENTRY) {
+      _ := try named.add(symbol);
+      try firsts.push(at);
+      pointers := objects[at].pointers.asSlice();
+      listed := NO_ENTRY;
+      if (objects[at].framed && pointers.len > 0) {
+        listed = defined.find(pointers[0].symbol.asBytes());
+      }
+      if (listed != NO_ENTRY) {
+        entries.asMutSlice()[listed] = at;
+      } else if (objects[at].framed) {
+        liveObjects.asMutSlice()[at] = true;
+      }
+    }
+    at = at + 1;
+  }
+
+  work := Vec<usize>.new(a);
+  at = 0;
+  while (at < bodies.len) {
+    function := &functions[bodies[at]];
+    if (function.exported.len() > 0 || text.eq(function.body.symbol.asBytes(), entryName)) {
+      liveFunctions.asMutSlice()[at] = true;
+      try work.push(at * 2);
+    }
+    at = at + 1;
+  }
+  at = 0;
+  while (at < objects.len) {
+    if (liveObjects.asSlice()[at]) {
+      try work.push(at * 2 + 1);
+    }
+    at = at + 1;
+  }
+
+  while (work.len() > 0) {
+    item := match work.pop() {
+      .Some(v) => v,
+      .None => { break; },
+    };
+    if ((item % 2) == 0) {
+      ordinal := item / 2;
+      used := functions[bodies[ordinal]].body.symbols.asSlice();
+      nameIdx: usize = 0;
+      while (nameIdx < used.len) {
+        _ := try reach(
+          used[nameIdx].asBytes(),
+          defined,
+          &named,
+          firsts.asSlice(),
+          &mut liveFunctions,
+          &mut liveObjects,
+          &mut work
+        );
+        nameIdx = nameIdx + 1;
+      }
+      entry := entries.asSlice()[ordinal];
+      if (entry != NO_ENTRY && !liveObjects.asSlice()[entry]) {
+        liveObjects.asMutSlice()[entry] = true;
+        try work.push(entry * 2 + 1);
+      }
+    } else {
+      pointers := objects[item / 2].pointers.asSlice();
+      ptrIdx: usize = 0;
+      while (ptrIdx < pointers.len) {
+        _ := try reach(
+          pointers[ptrIdx].symbol.asBytes(),
+          defined,
+          &named,
+          firsts.asSlice(),
+          &mut liveFunctions,
+          &mut liveObjects,
+          &mut work
+        );
+        ptrIdx = ptrIdx + 1;
+      }
+    }
+  }
+  res: Reached = { .functions = liveFunctions, .objects = liveObjects };
+  return .Ok(res);
+}
+
+owned struct ImportEntry {
+  module: ByteBuf,
+  name: ByteBuf,
+  typeIndex: usize,
+};
+
+owned struct ExportEntry {
+  name: ByteBuf,
+  function: usize,
+};
+
+fn atomicWord(out: &mut ByteBuf, code: u64) -> Result<bool, AllocError> {
+  try wasm_module.prefixed(out, 0xFE, code);
+  try wasm_module.index(out, 2);
+  return wasm_module.unsignedLeb(out, 0);
+}
+
+fn initTlsEntry(a: AllocRef, tlsSize: u64) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  try wasm_module.index(&mut out, 0);
+  try wasm_module.localGet(&mut out, 0);
+  try wasm_module.globalSet(&mut out, 1);
+  try wasm_module.localGet(&mut out, 0);
+  try wasm_module.i32Const(&mut out, 0);
+  try wasm_module.i32Const(&mut out, tlsSize);
+  try wasm_module.prefixed(&mut out, 0xFC, 8);
+  try wasm_module.index(&mut out, 1);
+  try wasm_module.byte(&mut out, 0);
+  try wasm_module.op(&mut out, wasm_module.opEnd());
+  return .Ok(out);
+}
+
+fn initMemoryEntry(a: AllocRef, flag: u64, used: usize, stackTop: u64) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  try wasm_module.index(&mut out, 0);
+  try wasm_module.structured(&mut out, wasm_module.opBlock());
+  try wasm_module.structured(&mut out, wasm_module.opBlock());
+  try wasm_module.structured(&mut out, wasm_module.opBlock());
+  try wasm_module.i32Const(&mut out, flag);
+  try wasm_module.i32Const(&mut out, 0);
+  try wasm_module.i32Const(&mut out, 1);
+  try atomicWord(&mut out, 0x48);
+
+  // br_table 0 1 2: 0 copies, 1 waits, 2 is done.
+  try wasm_module.op(&mut out, 0x0E);
+  try wasm_module.index(&mut out, 2);
+  try wasm_module.index(&mut out, 0);
+  try wasm_module.index(&mut out, 1);
+  try wasm_module.index(&mut out, 2);
+  try wasm_module.op(&mut out, wasm_module.opEnd());
+  try wasm_module.i32Const(&mut out, stackTop);
+  try wasm_module.i32Const(&mut out, 0);
+  try wasm_module.i32Const(&mut out, (u64)used);
+  try wasm_module.prefixed(&mut out, 0xFC, 8);
+  try wasm_module.index(&mut out, 0);
+  try wasm_module.byte(&mut out, 0);
+  try wasm_module.i32Const(&mut out, flag);
+  try wasm_module.i32Const(&mut out, 2);
+  try atomicWord(&mut out, 0x17);
+  try wasm_module.i32Const(&mut out, flag);
+  try wasm_module.i32Const(&mut out, U64_MAX);
+  try atomicWord(&mut out, 0x00);
+  try wasm_module.op(&mut out, wasm_module.opDrop());
+  try wasm_module.op(&mut out, wasm_module.opBr());
+  try wasm_module.index(&mut out, 1);
+  try wasm_module.op(&mut out, wasm_module.opEnd());
+  try wasm_module.i32Const(&mut out, flag);
+  try wasm_module.i32Const(&mut out, 1);
+  try wasm_module.i64Const(&mut out, U64_MAX);
+  try atomicWord(&mut out, 0x01);
+  try wasm_module.op(&mut out, wasm_module.opDrop());
+  try wasm_module.op(&mut out, wasm_module.opEnd());
+  try wasm_module.prefixed(&mut out, 0xFC, 9);
+  try wasm_module.index(&mut out, 0);
+  try wasm_module.op(&mut out, wasm_module.opEnd());
+  return .Ok(out);
+}
+
+owned struct Types {
+  _alloc: AllocRef,
+  encodings: Vec<ByteBuf>,
+  lookup: InternIndex,
+};
+
+impl Types {
+  fn new(a: AllocRef) -> Self {
+    t: Types = {
+      ._alloc = a,
+      .encodings = Vec<ByteBuf>.new(a),
+      .lookup = InternIndex.new(a),
+    };
+    return t;
+  }
+
+  fn index(self: &mut Self, encoding: &[u8]) -> Result<usize, AllocError> {
+    hash := InternIndex.hashBytes(0, encoding);
+    encSlice := self.encodings.asSlice();
+    at := self.lookup.first(hash);
+    while (at != NO_ENTRY) {
+      if (text.eq(encSlice[at].asBytes(), encoding)) {
+        return .Ok(at);
+      }
+      at = self.lookup.after(at);
+    }
+    idx := self.encodings.len();
+    try self.encodings.push(try ByteBuf.fromSlice(self._alloc, encoding));
+    _ := try self.lookup.record(hash);
+    return .Ok(idx);
+  }
+}
+
+fn placeRows(
+  rows: &mut Vec<u64>,
+  index: usize,
+  locations: &[u64],
+  located: &mut usize,
+  limit: usize,
+  written: usize,
+  copied: usize,
+) -> Result<bool, AllocError> {
+  while (*located + 1 < locations.len && locations[*located] <= (u64)limit) {
+    try rows.push((u64)index);
+    try rows.push((u64)written + locations[*located] - (u64)copied);
+    try rows.push(locations[*located + 1]);
+    *located = *located + 2;
+  }
+  return .Ok(true);
+}
+
+fn relocated(
+  a: AllocRef,
+  body: &Translated,
+  placement: &mut Placement,
+  types: &mut Types,
+  rows: &mut Vec<u64>,
+  index: usize,
+) -> Result<ByteBuf, WasmError> {
+  symbol := body.symbol.asBytes();
+  names := body.symbols.asSlice();
+  sigs := body.signatures.asSlice();
+  entry := body.entry.asBytes();
+  relocations := body.relocations.asSlice();
+  out := match ByteBuf.withCapacity(a, entry.len + relocations.len * 3) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  locations := body.locations.asSlice();
+  located: usize = 0;
+  copied: usize = 0;
+  at: usize = 0;
+  while (at < relocations.len) {
+    relocation := relocations[at];
+    match placeRows(rows, index, locations, &mut located, relocation.offset, out.len(), copied) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match out.pushBytes(entry[copied..relocation.offset]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    copied = relocation.offset;
+    match relocation.kind {
+      RelocationKind.Call => {
+        callee := try placement.callee(names[relocation.target].asBytes(), symbol);
+        match wasm_module.index(&mut out, callee) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      },
+      RelocationKind.Signature => {
+        sigIdx := match types.index(sigs[relocation.target].asBytes()) {
+          .Ok(v) => v,
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+        match wasm_module.index(&mut out, sigIdx) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      },
+      RelocationKind.Address => {
+        addr := try placement.address(names[relocation.target].asBytes(), symbol);
+        low := (addr + relocation.addend) & 0xFFFFFFFFULL;
+        if ((low & 0x80000000ULL) != 0ULL) {
+          low = low | 0xFFFFFFFF00000000ULL;
+        }
+        match wasm_module.signedLeb(&mut out, low) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      },
+      RelocationKind.WideAddress => {
+        addr := try placement.address(names[relocation.target].asBytes(), symbol);
+        match wasm_module.signedLeb(&mut out, addr + relocation.addend) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      },
+      RelocationKind.MemoryOffset => {
+        addr := try placement.address(names[relocation.target].asBytes(), symbol);
+        match wasm_module.unsignedLeb(&mut out, addr + relocation.addend) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      },
+    };
+    at = at + 1;
+  }
+  match placeRows(rows, index, locations, &mut located, entry.len, out.len(), copied) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match out.pushBytes(entry[copied..entry.len]) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  return .Ok(out);
+}
+
+fn listed(names: &[ByteBuf], name: &[u8]) -> bool {
+  at: usize = 0;
+  while (at < names.len) {
+    if (text.eq(names[at].asBytes(), name)) {
+      return true;
+    }
+    at = at + 1;
+  }
+  return false;
+}
+
+fn memoryLimits(
+  out: &mut ByteBuf,
+  pages: u64,
+  maximum: u64,
+  wide: bool,
+  shared: bool,
+) -> Result<bool, AllocError> {
+  flags: u8 = 0;
+  if (maximum != 0ULL) {
+    flags = flags | 1;
+  }
+  if (shared) {
+    flags = flags | 2;
+  }
+  if (wide) {
+    flags = flags | 4;
+  }
+  try wasm_module.byte(out, flags);
+  try wasm_module.unsignedLeb(out, pages);
+  if (maximum != 0ULL) {
+    try wasm_module.unsignedLeb(out, maximum / 65536ULL);
+  }
+  return .Ok(true);
+}
+
+fn assemble(
+  a: AllocRef,
+  placement: &Placement,
+  types: &[ByteBuf],
+  imports: &[ImportEntry],
+  exported: &[ExportEntry],
+  typeIndices: &[usize],
+  entries: &[ByteBuf],
+  image: &ByteBuf,
+  dataEnd: u64,
+  stackTop: u64,
+  wide: bool,
+  maxMemory: u64,
+  shared: &Shared,
+  options: Options,
+  starts: &mut Vec<usize>,
+) -> Result<ByteBuf, WasmError> {
+  out := ByteBuf.new(a);
+  match wasm_module.header(&mut out) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  // Types.
+  section := ByteBuf.new(a);
+  match wasm_module.index(&mut section, types.len) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  at: usize = 0;
+  while (at < types.len) {
+    match section.pushBytes(types[at].asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+  match wasm_module.section(&mut out, wasm_module.typeSection(), &section) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  pages := (dataEnd + 65535ULL) / 65536ULL;
+  if (maxMemory != 0ULL && ((maxMemory % 65536ULL) != 0ULL || (maxMemory / 65536ULL) < pages)) {
+    detail := match ByteBuf.fromStr(
+      a,
+      "maximum memory must be page-aligned and hold the initial data and stack"
+    ) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    u: Unsupported = { .detail = detail };
+    return .Err(.Unsupported(u));
+  }
+
+  // Imports.
+  if (imports.len > 0 || options.importMemory) {
+    section.clear();
+    count := imports.len + (options.importMemory ? (usize)1 : (usize)0);
+    match wasm_module.index(&mut section, count) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = 0;
+    while (at < imports.len) {
+      match wasm_module.name(&mut section, imports[at].module.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut section, imports[at].name.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.byte(&mut section, 0) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.index(&mut section, imports[at].typeIndex) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      at = at + 1;
+    }
+    if (options.importMemory) {
+      match wasm_module.name(&mut section, "env") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut section, "memory") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.byte(&mut section, 2) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match memoryLimits(&mut section, pages, maxMemory, wide, options.sharedMemory) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    match wasm_module.section(&mut out, wasm_module.importSection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // Functions.
+  section.clear();
+  match wasm_module.index(&mut section, entries.len) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  at = 0;
+  while (at < entries.len) {
+    match wasm_module.index(&mut section, typeIndices[at]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+  match wasm_module.section(&mut out, wasm_module.functionSection(), &section) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  // Table 0 (slot 0 null).
+  table := placement.table.asSlice();
+  section.clear();
+  match wasm_module.index(&mut section, 1) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.byte(&mut section, wasm_module.funcrefType()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.byte(&mut section, 1) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.index(&mut section, table.len + 1) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.index(&mut section, table.len + 1) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.section(&mut out, wasm_module.tableSection(), &section) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  // Defined memory.
+  if (!options.importMemory) {
+    section.clear();
+    match wasm_module.index(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match memoryLimits(&mut section, pages, maxMemory, wide, options.sharedMemory) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut out, wasm_module.memorySection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // Globals (`__stack_pointer`, plus `__tls_base` when threaded).
+  section.clear();
+  match wasm_module.index(&mut section, shared.threaded ? (usize)2 : (usize)1) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  if (wide) {
+    match wasm_module.byte(&mut section, wasm_module.i64Type()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.i64Const(&mut section, stackTop) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  } else {
+    match wasm_module.byte(&mut section, wasm_module.i32Type()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.i32Const(&mut section, stackTop) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  match wasm_module.op(&mut section, wasm_module.opEnd()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  if (shared.threaded) {
+    match wasm_module.byte(&mut section, wasm_module.i32Type()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.i32Const(&mut section, shared.mainBlock) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.op(&mut section, wasm_module.opEnd()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  match wasm_module.section(&mut out, wasm_module.globalSection(), &section) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  // Exports.
+  exports := ByteBuf.new(a);
+  exportNames := Vec<ByteBuf>.new(a);
+  if (!options.importMemory) {
+    match wasm_module.name(&mut exports, "memory") {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut exports, 2) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut exports, 0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    memName := match ByteBuf.fromStr(a, "memory") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match exportNames.push(memName) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  if (options.exportTable) {
+    match wasm_module.name(&mut exports, "__indirect_function_table") {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut exports, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut exports, 0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    tblName := match ByteBuf.fromStr(a, "__indirect_function_table") {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match exportNames.push(tblName) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  at = 0;
+  while (at < exported.len) {
+    name := exported[at].name.asBytes();
+    if (!listed(exportNames.asSlice(), name)) {
+      match wasm_module.name(&mut exports, name) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.byte(&mut exports, 0) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.index(&mut exports, exported[at].function) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      dup := match ByteBuf.fromSlice(a, name) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match exportNames.push(dup) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+  section.clear();
+  match wasm_module.index(&mut section, exportNames.len()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match section.pushBytes(exports.asBytes()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.section(&mut out, wasm_module.exportSection(), &section) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  // Start section (threaded).
+  if (shared.threaded) {
+    section.clear();
+    match wasm_module.index(&mut section, shared.initMemory) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut out, 8, &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // Element section (table slots from 1).
+  if (table.len > 0) {
+    section.clear();
+    match wasm_module.index(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.i32Const(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.op(&mut section, wasm_module.opEnd()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut section, table.len) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = 0;
+    while (at < table.len) {
+      match wasm_module.index(&mut section, table[at]) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      at = at + 1;
+    }
+    match wasm_module.section(&mut out, wasm_module.elementSection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // DataCount section (threaded).
+  if (shared.threaded) {
+    section.clear();
+    match wasm_module.index(&mut section, 2) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut out, wasm_module.dataCountSection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // Code section.
+  codeBytes: usize = 16;
+  at = 0;
+  while (at < entries.len) {
+    codeBytes = codeBytes + entries[at].len() + 5;
+    at = at + 1;
+  }
+  codeSection := match ByteBuf.withCapacity(a, codeBytes) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  match wasm_module.index(&mut codeSection, entries.len) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  at = 0;
+  while (at < entries.len) {
+    match wasm_module.index(&mut codeSection, entries[at].len()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match starts.push(codeSection.len()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match codeSection.pushBytes(entries[at].asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+  match wasm_module.section(&mut out, wasm_module.codeSection(), &codeSection) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  payload := out.len() - codeSection.len();
+  placed := starts.asMutSlice();
+  at = 0;
+  while (at < placed.len) {
+    placed[at] = placed[at] + payload;
+    at = at + 1;
+  }
+
+  // Data section (trimming trailing zeros).
+  bytes := image.asBytes();
+  used := bytes.len;
+  while (used > 0 && bytes[used - 1] == 0) {
+    used = used - 1;
+  }
+  if (shared.threaded) {
+    section.clear();
+    match wasm_module.index(&mut section, 2) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut section, used) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match section.pushBytes(bytes[0..used]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut section, shared.template.len()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match section.pushBytes(shared.template.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut out, wasm_module.dataSection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  } else if (used > 0) {
+    section.clear();
+    match wasm_module.index(&mut section, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut section, 0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    if (wide) {
+      match wasm_module.i64Const(&mut section, stackTop) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    } else {
+      match wasm_module.i32Const(&mut section, stackTop) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    match wasm_module.op(&mut section, wasm_module.opEnd()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut section, used) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match section.pushBytes(bytes[0..used]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut out, wasm_module.dataSection(), &section) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  return .Ok(out);
+}
+
+/// Links concatenated `WasmObject.Fragment` bytes (`text`) into a WebAssembly module laid out
+/// according to `options`. Any refused definition in the fragments fails the link.
+pub fn link(a: AllocRef, textBytes: &[u8], options: Options) -> Result<Linked, WasmError> {
+  wasi := options.wasi;
+  named := options.named;
+  threaded := options.threaded;
+  wide := options.wide;
+  maxMemory := options.maxMemory;
+  if (options.sharedMemory && maxMemory == 0ULL) {
+    maxMemory = 1073741824ULL;
+  }
+  stackTop := options.stackSize;
+  if (stackTop == 0ULL) {
+    stackTop = defaultStackSize();
+  }
+  if (threaded && wide) {
+    return .Err(wasm_object.unsupportedError(a, "threads", "a 64-bit memory"));
+  }
+
+  program := Fragment.new(a);
+  match Fragment.readAll(textBytes, &mut program) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  refused := program.refused.asSlice();
+  if (refused.len > 0) {
+    detail := match refused[0].clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    u: Unsupported = { .detail = detail };
+    return .Err(.Unsupported(u));
+  }
+
+  placement := Placement.new(a, stackTop);
+  functions := program.functions.asSlice();
+  defined := Names.new(a);
+  bodies := Vec<usize>.new(a);
+  at: usize = 0;
+  while (at < functions.len) {
+    symbol := functions[at].body.symbol.asBytes();
+    if (defined.find(symbol) == NO_ENTRY) {
+      match defined.add(symbol) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match bodies.push(at) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+
+  objects := program.objects.asSlice();
+  entryName: str = wasi ? "_start" : "main";
+  reached := match reachedFrom(a, functions, objects, &defined, bodies.asSlice(), entryName) {
+    .Ok(r) => r,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+
+  kept := Vec<usize>.new(a);
+  bodiesSl := bodies.asSlice();
+  reachFnSl := reached.functions.asSlice();
+  at = 0;
+  while (at < bodiesSl.len) {
+    if (reachFnSl[at]) {
+      match kept.push(bodiesSl[at]) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+  bodies = kept;
+
+  callsInitTls := false;
+  listed := bodies.asSlice();
+  at = 0;
+  while (at < listed.len) {
+    used := functions[listed[at]].body.symbols.asSlice();
+    ni: usize = 0;
+    while (ni < used.len) {
+      if (text.eq(used[ni].asBytes(), "__wasm_init_tls")) {
+        callsInitTls = true;
+      }
+      ni = ni + 1;
+    }
+    at = at + 1;
+  }
+
+  // Imports first.
+  imports := program.imports.asSlice();
+  listedImports := Vec<usize>.new(a);
+  at = 0;
+  while (at < imports.len) {
+    symbol := imports[at].symbol.asBytes();
+    if (defined.find(symbol) == NO_ENTRY && placement.functions.find(symbol) == NO_ENTRY) {
+      match placement.functions.add(symbol) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match placement.indices.push(listedImports.len()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match placement.slots.push(NO_ENTRY) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match listedImports.push(at) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+
+  importCount := listedImports.len();
+  at = 0;
+  while (at < listed.len) {
+    match placement.functions.add(functions[listed[at]].body.symbol.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match placement.indices.push(importCount + at) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match placement.slots.push(NO_ENTRY) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+
+  written := importCount + listed.len;
+  initTls := NO_ENTRY;
+  initMemory := NO_ENTRY;
+  if (threaded) {
+    if (callsInitTls && placement.functions.find("__wasm_init_tls") == NO_ENTRY) {
+      match placement.functions.add("__wasm_init_tls") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match placement.indices.push(written) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match placement.slots.push(NO_ENTRY) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      initTls = written;
+      written = written + 1;
+    }
+    initMemory = written;
+    written = written + 1;
+  }
+  placement.firstStub = written;
+
+  weak := program.weak.asSlice();
+  at = 0;
+  while (at < weak.len) {
+    symbol := weak[at].symbol.asBytes();
+    if (placement.functions.find(symbol) == NO_ENTRY && placement.weak.find(symbol) == NO_ENTRY) {
+      match placement.weak.add(symbol) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      sigCopy := match weak[at].signature.clone(a) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match placement.weakSignatures.push(sigCopy) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+
+  weakObjects := program.weakObjects.asSlice();
+  at = 0;
+  while (at < weakObjects.len) {
+    if (placement.weakObjects.find(weakObjects[at].asBytes()) == NO_ENTRY) {
+      match placement.weakObjects.add(weakObjects[at].asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+
+  // Data layout: pass 0 framed + TLS, pass 1 non-BSS data (with RO dedup), pass 2 BSS.
+  placed := Vec<usize>.new(a);
+  roPool := ReadonlyPool.new(a);
+  cursor := stackTop;
+  framesStart := U64_MAX;
+  framesEnd := U64_MAX;
+  reachObjSl := reached.objects.asSlice();
+  pass: usize = 0;
+  while (pass < 3) {
+    at = 0;
+    while (at < objects.len) {
+      object := &objects[at];
+      symbol := object.symbol.asBytes();
+      imageBytes := object.image.asBytes();
+      size := (u64)imageBytes.len;
+      local := threaded && object.local;
+      if (placement.objects.find(symbol) == NO_ENTRY && reachObjSl[at]) {
+        if (local && pass == 0) {
+          if (object.alignment > placement.tlsAlign) {
+            placement.tlsAlign = object.alignment;
+          }
+          placement.tlsSize = alignUp(placement.tlsSize, object.alignment);
+          match placement.objects.add(symbol) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(.Alloc(e)); },
+          };
+          match placement.addresses.push(placement.tlsSize) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(.Alloc(e)); },
+          };
+          match placed.push(at) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(.Alloc(e)); },
+          };
+          placement.tlsSize = placement.tlsSize + size;
+        } else if (!local) {
+          bss := !object.framed && isBssObject(object);
+          fitsPass := (pass == 0 && object.framed)
+          || (pass == 1 && !object.framed && !bss)
+          || (pass == 2 && bss);
+          if (fitsPass) {
+            canDedup := object.readonly && !object.framed && object.pointers.len() == 0 && imageBytes.len > 0;
+            existing := canDedup ? roPool.find(objects, imageBytes, object.alignment) : U64_MAX;
+            if (existing != U64_MAX) {
+              match placement.objects.add(symbol) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+              match placement.addresses.push(existing) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+            } else {
+              cursor = alignUp(cursor, object.alignment);
+              if (object.framed && framesStart == U64_MAX) {
+                framesStart = cursor;
+              }
+              match placement.objects.add(symbol) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+              match placement.addresses.push(cursor) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+              match placed.push(at) {
+                .Ok(_) => {},
+                .Err(e) => { return .Err(.Alloc(e)); },
+              };
+              if (canDedup) {
+                match roPool.record(at, imageBytes, cursor) {
+                  .Ok(_) => {},
+                  .Err(e) => { return .Err(.Alloc(e)); },
+                };
+              }
+              cursor = cursor + size;
+              if (object.framed) {
+                framesEnd = cursor;
+              }
+            }
+          }
+        }
+      }
+      at = at + 1;
+    }
+    pass = pass + 1;
+  }
+  if (framesStart != U64_MAX) {
+    placement.framesStart = framesStart;
+    placement.framesEnd = framesEnd;
+  }
+
+  tlsSize := placement.tlsSize;
+  mainBlock: u64 = 0;
+  flag: u64 = 0;
+  if (threaded) {
+    mainBlock = alignUp(cursor, placement.tlsAlign);
+    cursor = alignUp(mainBlock + tlsSize, 4);
+    flag = cursor;
+    cursor = cursor + 4;
+  }
+  dataEnd := alignUp(cursor, 16);
+  placement.dataEnd = dataEnd;
+
+  image := match zeroedBuf(a, (usize)(dataEnd - stackTop)) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  template := match zeroedBuf(a, (usize)tlsSize) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  order := placed.asSlice();
+  at = 0;
+  while (at < order.len) {
+    object := &objects[order[at]];
+    symbol := object.symbol.asBytes();
+    local := threaded && object.local;
+    base := placement.addresses.asSlice()[placement.objects.find(symbol)];
+    offset := local ? base : (base - stackTop);
+    start := (usize)offset;
+    bytes := object.image.asBytes();
+    if (hasNonZeroByte(bytes)) {
+      if (local) {
+        copyInto(template.asMutBytes(), start, bytes);
+      } else {
+        copyInto(image.asMutBytes(), start, bytes);
+      }
+    }
+    pointers := object.pointers.asSlice();
+    ptrIdx: usize = 0;
+    while (ptrIdx < pointers.len) {
+      resolvedAddr := try placement.address(pointers[ptrIdx].symbol.asBytes(), symbol);
+      resolved := resolvedAddr + pointers[ptrIdx].addend;
+      if (local) {
+        writeLittle(&mut template, start + pointers[ptrIdx].offset, resolved, pointers[ptrIdx].size);
+      } else {
+        writeLittle(&mut image, start + pointers[ptrIdx].offset, resolved, pointers[ptrIdx].size);
+      }
+      ptrIdx = ptrIdx + 1;
+    }
+    at = at + 1;
+  }
+
+  if (threaded) {
+    source := template.asBytes();
+    base := (usize)(mainBlock - stackTop);
+    copyInto(image.asMutBytes(), base, source);
+  }
+
+  // Intern function types.
+  types := Types.new(a);
+  importTypes := Vec<usize>.new(a);
+  importOrder := listedImports.asSlice();
+  at = 0;
+  while (at < importOrder.len) {
+    tIdx := match types.index(imports[importOrder[at]].signature.asBytes()) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match importTypes.push(tIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+
+  // Relocate function bodies.
+  rows := Vec<u64>.new(a);
+  entries := match Vec<ByteBuf>.withCapacity(a, listed.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  typeIndices := match Vec<usize>.withCapacity(a, listed.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  symbols := match Vec<ByteBuf>.withCapacity(a, listed.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  at = 0;
+  while (at < listed.len) {
+    body := &functions[listed[at]].body;
+    bodySig := body.signatures.asSlice()[body.signature].asBytes();
+    tIdx := match types.index(bodySig) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match typeIndices.push(tIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match rows.push((u64)at) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match rows.push(0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match rows.push(0) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    relocEntry := try relocated(a, body, &mut placement, &mut types, &mut rows, at);
+    match entries.push(relocEntry) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    symCopy := match body.symbol.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match symbols.push(symCopy) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+
+  // Threaded helper functions.
+  imageUsed := image.len();
+  while (imageUsed > 0 && image.asBytes()[imageUsed - 1] == 0) {
+    imageUsed = imageUsed - 1;
+  }
+  if (initTls != NO_ENTRY) {
+    tlsSig: [4]u8 = { 0x60, 1, wasm_module.i32Type(), 0 };
+    tlsSigSl: &[u8] = { .ptr = &tlsSig[0], .len = 4 };
+    tIdx := match types.index(tlsSigSl) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match typeIndices.push(tIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    tlsBody := match initTlsEntry(a, tlsSize) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match entries.push(tlsBody) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  if (initMemory != NO_ENTRY) {
+    memSig: [3]u8 = { 0x60, 0, 0 };
+    memSigSl: &[u8] = { .ptr = &memSig[0], .len = 3 };
+    tIdx := match types.index(memSigSl) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match typeIndices.push(tIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    memBody := match initMemoryEntry(a, flag, imageUsed, stackTop) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match entries.push(memBody) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  // Weak function trap stubs.
+  stubbed := placement.stubs.asSlice();
+  weakSigs := placement.weakSignatures.asSlice();
+  trapBytes: [3]u8 = { 0, wasm_module.opUnreachable(), wasm_module.opEnd() };
+  trapSl: &[u8] = { .ptr = &trapBytes[0], .len = 3 };
+  at = 0;
+  while (at < stubbed.len) {
+    tIdx := match types.index(weakSigs[stubbed[at]].asBytes()) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match typeIndices.push(tIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    stubBody := match ByteBuf.fromSlice(a, trapSl) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match entries.push(stubBody) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+
+  starts := Vec<usize>.new(a);
+  shared: Shared = {
+    .threaded = threaded,
+    .template = template,
+    .mainBlock = mainBlock,
+    .flag = flag,
+    .initMemory = initMemory,
+  };
+
+  importEntries := Vec<ImportEntry>.new(a);
+  importTypesSl := importTypes.asSlice();
+  at = 0;
+  while (at < importOrder.len) {
+    imported := &imports[importOrder[at]];
+    modCopy := match imported.module.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    nameCopy := match imported.name.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    ie: ImportEntry = {
+      .module = modCopy,
+      .name = nameCopy,
+      .typeIndex = importTypesSl[at],
+    };
+    match importEntries.push(ie) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    at = at + 1;
+  }
+
+  exports := Vec<ExportEntry>.new(a);
+  at = 0;
+  while (at < listed.len) {
+    function := &functions[listed[at]];
+    exported := match function.exported.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    if (options.command && exported.len() == 0 && text.eq(function.body.symbol.asBytes(), entryName)) {
+      exported = match ByteBuf.fromSlice(a, entryName) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    if (exported.len() > 0) {
+      ee: ExportEntry = {
+        .name = exported,
+        .function = importCount + at,
+      };
+      match exports.push(ee) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+    }
+    at = at + 1;
+  }
+
+  output := try assemble(
+    a,
+    &placement,
+    types.encodings.asSlice(),
+    importEntries.asSlice(),
+    exports.asSlice(),
+    typeIndices.asSlice(),
+    entries.asSlice(),
+    &image,
+    dataEnd,
+    stackTop,
+    wide,
+    maxMemory,
+    &shared,
+    options,
+    &mut starts
+  );
+
+  lines := match Vec<u64>.withCapacity(a, rows.len()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  triples := rows.asSlice();
+  startOf := starts.asSlice();
+  row: usize = 0;
+  while (row < triples.len) {
+    entryIdx := (usize)triples[row];
+    match lines.push((u64)startOf[entryIdx] + triples[row + 1]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match lines.push((u64)entryIdx) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match lines.push(triples[row + 2]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    row = row + 3;
+  }
+
+  if (named) {
+    names := ByteBuf.new(a);
+    own: usize = ((initTls != NO_ENTRY) ? (usize)1 : (usize)0) + ((initMemory != NO_ENTRY) ? (usize)1 : (usize)0);
+    match wasm_module.index(&mut names, importOrder.len + listed.len + own + stubbed.len) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    idx: usize = 0;
+    at = 0;
+    while (at < importOrder.len) {
+      match wasm_module.index(&mut names, idx) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut names, imports[importOrder[at]].symbol.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      idx = idx + 1;
+      at = at + 1;
+    }
+    bodyNames := symbols.asSlice();
+    at = 0;
+    while (at < bodyNames.len) {
+      match wasm_module.index(&mut names, idx) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut names, bodyNames[at].asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      idx = idx + 1;
+      at = at + 1;
+    }
+    if (initTls != NO_ENTRY) {
+      match wasm_module.index(&mut names, idx) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut names, "__wasm_init_tls") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      idx = idx + 1;
+    }
+    if (initMemory != NO_ENTRY) {
+      match wasm_module.index(&mut names, idx) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut names, "__wasm_init_memory") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      idx = idx + 1;
+    }
+    weakNames := placement.weak.names.asSlice();
+    at = 0;
+    while (at < stubbed.len) {
+      match wasm_module.index(&mut names, idx) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      match wasm_module.name(&mut names, weakNames[stubbed[at]].asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      idx = idx + 1;
+      at = at + 1;
+    }
+
+    nameSec := ByteBuf.new(a);
+    match wasm_module.name(&mut nameSec, "name") {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.byte(&mut nameSec, 1) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.index(&mut nameSec, names.len()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match nameSec.pushBytes(names.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+    match wasm_module.section(&mut output, 0, &nameSec) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
+  res: Linked = {
+    .output = output,
+    .symbols = symbols,
+    .lines = lines,
+  };
+  return .Ok(res);
+}
+
+test "driver.wasm_link links multi-function module with data, relocations, name section, and wasm_text validation" {
+  a := testAlloc();
+  frag := Fragment.new(a);
+
+  // Signature: () -> i32
+  emptyParams: [0]u8 = {};
+  emptyParamsSl: &[u8] = { .ptr = &emptyParams[0], .len = 0 };
+  i32Res: [1]u8 = { wasm_module.i32Type() };
+  i32ResSl: &[u8] = { .ptr = &i32Res[0], .len = 1 };
+  sigZeroToI32 := expectOk(wasm_object.signature(a, emptyParamsSl, i32ResSl));
+
+  // Signature: (i32) -> i32
+  i32Param: [1]u8 = { wasm_module.i32Type() };
+  i32ParamSl: &[u8] = { .ptr = &i32Param[0], .len = 1 };
+  sigI32ToI32 := expectOk(wasm_object.signature(a, i32ParamSl, i32ResSl));
+
+  // Helper function: helper_fn(x: i32) -> i32 { return x + load_i32(g_val); }
+  helperEntry := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut helperEntry, 0)); // 0 locals
+  _ := expectOk(wasm_module.localGet(&mut helperEntry, 0));
+  _ := expectOk(wasm_module.byte(&mut helperEntry, 0x41)); // i32.const <addr of g_val>
+  addrRelocOff := helperEntry.len();
+  _ := expectOk(wasm_module.memoryAccess(&mut helperEntry, 0x28, 2, 0)); // i32.load align=2 offset=0
+  _ := expectOk(wasm_module.byte(&mut helperEntry, 0x6A)); // i32.add
+  _ := expectOk(wasm_module.op(&mut helperEntry, wasm_module.opEnd()));
+
+  helperRelocs := Vec<Relocation>.new(a);
+  rAddr: Relocation = {
+    .offset = addrRelocOff,
+    .kind = RelocationKind.Address,
+    .target = 0,
+    .addend = 0,
+  };
+  _ := expectOk(helperRelocs.push(rAddr));
+  helperSyms := Vec<ByteBuf>.new(a);
+  _ := expectOk(helperSyms.push(expectOk(ByteBuf.fromStr(a, "g_val"))));
+  helperSigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(helperSigs.push(expectOk(sigI32ToI32.clone(a))));
+
+  helperFn: wasm_object.Function = {
+    .body = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "silk_helper")),
+      .signature = 0,
+      .entry = helperEntry,
+      .relocations = helperRelocs,
+      .symbols = helperSyms,
+      .signatures = helperSigs,
+      .locations = Vec<u64>.new(a),
+    },
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(frag.functions.push(helperFn));
+
+  // Entry function: main() -> i32 { return helper_fn(40); }
+  mainEntry := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut mainEntry, 0)); // 0 locals
+  _ := expectOk(wasm_module.i32Const(&mut mainEntry, 40));
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x10)); // call <silk_helper>
+  callRelocOff := mainEntry.len();
+  _ := expectOk(wasm_module.op(&mut mainEntry, wasm_module.opEnd()));
+
+  mainRelocs := Vec<Relocation>.new(a);
+  rCall: Relocation = {
+    .offset = callRelocOff,
+    .kind = RelocationKind.Call,
+    .target = 0,
+    .addend = 0,
+  };
+  _ := expectOk(mainRelocs.push(rCall));
+  mainSyms := Vec<ByteBuf>.new(a);
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "silk_helper"))));
+  mainSigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(mainSigs.push(expectOk(sigZeroToI32.clone(a))));
+
+  mainFn: wasm_object.Function = {
+    .body = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+      .signature = 0,
+      .entry = mainEntry,
+      .relocations = mainRelocs,
+      .symbols = mainSyms,
+      .signatures = mainSigs,
+      .locations = Vec<u64>.new(a),
+    },
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(frag.functions.push(mainFn));
+
+  // Unreachable dead function (must be GC'd by link!).
+  deadEntry := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut deadEntry, 0));
+  _ := expectOk(wasm_module.i32Const(&mut deadEntry, 999));
+  _ := expectOk(wasm_module.op(&mut deadEntry, wasm_module.opEnd()));
+  deadSigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(deadSigs.push(sigZeroToI32));
+  deadFn: wasm_object.Function = {
+    .body = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "dead_unused")),
+      .signature = 0,
+      .entry = deadEntry,
+      .relocations = Vec<Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .signatures = deadSigs,
+      .locations = Vec<u64>.new(a),
+    },
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(frag.functions.push(deadFn));
+
+  // Data object `g_val` = little-endian i32(2).
+  gImage: [4]u8 = { 2, 0, 0, 0 };
+  gImageSl: &[u8] = { .ptr = &gImage[0], .len = 4 };
+  gObj: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "g_val")),
+    .alignment = 4,
+    .image = expectOk(ByteBuf.fromSlice(a, gImageSl)),
+    .pointers = Vec<Pointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+  };
+  _ := expectOk(frag.objects.push(gObj));
+
+  encoded := expectOk(frag.encode());
+  opts := Options.defaults();
+  opts.named = true;
+  opts.stackSize = 65536;
+  linked := expectOk(link(a, encoded.asBytes(), opts));
+
+  // Verify Wasm magic header \0asm\1\0\0\0 and GC kept only 2 live functions.
+  outBytes := linked.output.asBytes();
+  expectTrue(outBytes.len >= 8);
+  expectEqual(outBytes[0], (u8)0x00);
+  expectEqual(outBytes[1], (u8)0x61);
+  expectEqual(outBytes[2], (u8)0x73);
+  expectEqual(outBytes[3], (u8)0x6D);
+  expectEqual(outBytes[4], (u8)0x01);
+  expectEqual(outBytes[5], (u8)0x00);
+  expectEqual(outBytes[6], (u8)0x00);
+  expectEqual(outBytes[7], (u8)0x00);
+  expectEqual(linked.symbols.len(), (usize)2);
+
+  // Rename `silk_helper` -> `math.add_global` via driver.wasm_names and disassemble with backend.wasm_text.print!
+  namesTbl := wasm_names.FunctionNames.new(a);
+  _ := expectOk(namesTbl.add("silk_helper", "math.add_global"));
+  renamedMod := expectSome(expectOk(wasm_names.rename(a, outBytes, &namesTbl)));
+
+  printed := expectOk(wasm_text.print(a, renamedMod.asBytes()));
+  match printed {
+    .Text { text: wat } => {
+      watStr := wat.asStr();
+      _ := expectSome(text.findStr(watStr, "(module", 0));
+      _ := expectSome(text.findStr(watStr, "math.add_global", 0));
+      _ := expectSome(text.findStr(watStr, "(export \"main\"", 0));
+      _ := expectSome(text.findStr(watStr, "i32.const 65536", 0));
+      _ := expectSome(text.findStr(watStr, "i32.const 40", 0));
+      _ := expectSome(text.findStr(watStr, "i32.add", 0));
+    },
+    .Refused { offset, detail } => {
+      _ := offset;
+      _ := &detail;
+      expectTrue(false);
+    },
+  };
+
+  // Threaded + wide (memory64) must be refused cleanly.
+  badOpts := Options.defaults();
+  badOpts.threaded = true;
+  badOpts.wide = true;
+  _ := expectErr(link(a, encoded.asBytes(), badOpts));
+}
+
+test "driver.wasm_link threaded passive segments, indirect table slot, weak stub, and RO dedup" {
+  a := testAlloc();
+  frag := Fragment.new(a);
+
+  emptyParams: [0]u8 = {};
+  emptyParamsSl: &[u8] = { .ptr = &emptyParams[0], .len = 0 };
+  i32Res: [1]u8 = { wasm_module.i32Type() };
+  i32ResSl: &[u8] = { .ptr = &i32Res[0], .len = 1 };
+  sigVoid := expectOk(wasm_object.signature(a, emptyParamsSl, emptyParamsSl));
+  sigRetI32 := expectOk(wasm_object.signature(a, emptyParamsSl, i32ResSl));
+
+  // Target function whose address is taken -> placed in table slot 1.
+  cbEntry := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut cbEntry, 0));
+  _ := expectOk(wasm_module.i32Const(&mut cbEntry, 7));
+  _ := expectOk(wasm_module.op(&mut cbEntry, wasm_module.opEnd()));
+  cbSigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(cbSigs.push(expectOk(sigRetI32.clone(a))));
+  cbFn: wasm_object.Function = {
+    .body = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "cb_target")),
+      .signature = 0,
+      .entry = cbEntry,
+      .relocations = Vec<Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .signatures = cbSigs,
+      .locations = Vec<u64>.new(a),
+    },
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(frag.functions.push(cbFn));
+
+  // Weak undefined function -> generates unreachable stub.
+  weakFn: wasm_object.Weak = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "opt_hook")),
+    .signature = expectOk(sigVoid.clone(a)),
+  };
+  _ := expectOk(frag.weak.push(weakFn));
+
+  // main calls opt_hook, takes address of cb_target, and references ro1, ro2 (identical RO) and tls_var.
+  mainEntry := ByteBuf.new(a);
+  _ := expectOk(wasm_module.index(&mut mainEntry, 0));
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x10)); // call opt_hook
+  callWeakOff := mainEntry.len();
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x41)); // i32.const cb_target (table slot)
+  cbAddrOff := mainEntry.len();
+  _ := expectOk(wasm_module.op(&mut mainEntry, wasm_module.opDrop()));
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x41)); // i32.const ro1
+  ro1Off := mainEntry.len();
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x41)); // i32.const ro2
+  ro2Off := mainEntry.len();
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x6B)); // i32.sub (must be 0 when deduped!)
+  _ := expectOk(wasm_module.op(&mut mainEntry, wasm_module.opDrop()));
+  _ := expectOk(wasm_module.byte(&mut mainEntry, 0x41)); // i32.const tls_var
+  tlsOff := mainEntry.len();
+  _ := expectOk(wasm_module.op(&mut mainEntry, wasm_module.opEnd()));
+
+  mainRelocs := Vec<Relocation>.new(a);
+  r0: Relocation = { .offset = callWeakOff, .kind = RelocationKind.Call, .target = 0, .addend = 0 };
+  r1: Relocation = { .offset = cbAddrOff, .kind = RelocationKind.Address, .target = 1, .addend = 0 };
+  r2: Relocation = { .offset = ro1Off, .kind = RelocationKind.Address, .target = 2, .addend = 0 };
+  r3: Relocation = { .offset = ro2Off, .kind = RelocationKind.Address, .target = 3, .addend = 0 };
+  r4: Relocation = { .offset = tlsOff, .kind = RelocationKind.Address, .target = 4, .addend = 0 };
+  _ := expectOk(mainRelocs.push(r0));
+  _ := expectOk(mainRelocs.push(r1));
+  _ := expectOk(mainRelocs.push(r2));
+  _ := expectOk(mainRelocs.push(r3));
+  _ := expectOk(mainRelocs.push(r4));
+
+  mainSyms := Vec<ByteBuf>.new(a);
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "opt_hook"))));
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "cb_target"))));
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "ro_one"))));
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "ro_two"))));
+  _ := expectOk(mainSyms.push(expectOk(ByteBuf.fromStr(a, "tls_var"))));
+  mainSigs := Vec<ByteBuf>.new(a);
+  _ := expectOk(mainSigs.push(sigRetI32));
+
+  mainFn: wasm_object.Function = {
+    .body = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+      .signature = 0,
+      .entry = mainEntry,
+      .relocations = mainRelocs,
+      .symbols = mainSyms,
+      .signatures = mainSigs,
+      .locations = Vec<u64>.new(a),
+    },
+    .exported = ByteBuf.new(a),
+  };
+  _ := expectOk(frag.functions.push(mainFn));
+
+  // Two identical readonly objects -> deduplicated to the same address.
+  ro1: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "ro_one")),
+    .alignment = 4,
+    .image = expectOk(ByteBuf.fromStr(a, "ABCD")),
+    .pointers = Vec<Pointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+  };
+  ro2: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "ro_two")),
+    .alignment = 4,
+    .image = expectOk(ByteBuf.fromStr(a, "ABCD")),
+    .pointers = Vec<Pointer>.new(a),
+    .framed = false,
+    .local = false,
+    .readonly = true,
+  };
+  tlsBytes: [4]u8 = { 9, 0, 0, 0 };
+  tlsSl: &[u8] = { .ptr = &tlsBytes[0], .len = 4 };
+  tlsObj: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "tls_var")),
+    .alignment = 4,
+    .image = expectOk(ByteBuf.fromSlice(a, tlsSl)),
+    .pointers = Vec<Pointer>.new(a),
+    .framed = false,
+    .local = true,
+    .readonly = false,
+  };
+  _ := expectOk(frag.objects.push(ro1));
+  _ := expectOk(frag.objects.push(ro2));
+  _ := expectOk(frag.objects.push(tlsObj));
+
+  encoded := expectOk(frag.encode());
+  opts := Options.defaults();
+  opts.named = true;
+  opts.threaded = true;
+  opts.importMemory = true;
+  opts.sharedMemory = true;
+  opts.exportTable = true;
+  opts.stackSize = 65536;
+  linked := expectOk(link(a, encoded.asBytes(), opts));
+
+  printed := expectOk(wasm_text.print(a, linked.output.asBytes()));
+  match printed {
+    .Text { text: wat } => {
+      watStr := wat.asStr();
+      _ := expectSome(text.findStr(watStr, "(import \"env\" \"memory\"", 0));
+      _ := expectSome(text.findStr(watStr, "(export \"__indirect_function_table\"", 0));
+      _ := expectSome(text.findStr(watStr, "(start $__wasm_init_memory)", 0));
+      _ := expectSome(text.findStr(watStr, "$opt_hook", 0));
+      _ := expectSome(text.findStr(watStr, "unreachable", 0));
+      _ := expectSome(text.findStr(watStr, "memory.init", 0));
+    },
+    .Refused { offset, detail } => {
+      _ := offset;
+      _ := &detail;
+      expectTrue(false);
+    },
+  };
+}

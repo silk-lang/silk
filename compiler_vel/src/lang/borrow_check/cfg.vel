@@ -1,0 +1,2000 @@
+//! Fast Bitset NLL Borrow Checker — CFG, Place Tree, Diagnostics & Precomputed Metadata (`lang.borrow_check.cfg`).
+//!
+//! 100% intraprocedural (per function body), running directly on `TypedBody` right after
+//! `stmt.parseFunctionBody` strictly on `BodyCache` miss (never on hit).
+import lang.diag { DiagCode }
+import lang.stmt { DropPlan, TempDropEntry }
+import lang.typed_tree { NO_EXPR, Span }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { ctz64 }
+import std.time { Instant }
+
+pub const NO_PLACE: u32 = ~(u32)0;
+pub const NO_LOAN: u32 = ~(u32)0;
+pub const NO_FIELD: u32 = ~(u32)0;
+pub const NO_BLOCK: u32 = ~(u32)0;
+pub const NO_SLOT: u32 = ~(u32)0;
+pub const NO_SIG: u32 = ~(u32)0;
+
+pub fn bit64(idx: u32) -> u64;
+
+// =================================================================================================
+// 1. Diagnostics, Results & Telemetry
+// =================================================================================================
+/// Concrete borrow / move / escape / drop error category detected by the solver.
+pub enum BorrowDiagKind {
+  UseBeforeInit,
+  UseAfterMove,
+  UseAfterPartialMove,
+  AssignWhileBorrowed,
+  ReadWhileMutBorrowed,
+  BorrowWhileMutBorrowed,
+  MutBorrowWhileBorrowed,
+  MoveWhileBorrowed,
+  DropWhileBorrowed,
+  DanglingReturn,
+  StoreEscapingLoan,
+  StackEnvEscape,
+  CannotMoveOutOfRef,
+  MoveOutOfDropType,
+  GotoAcrossDropScope,
+  InvalidPartialBorrow,
+  LifetimeMismatch,
+  CannotBorrowConstAsMut,
+  UnsafeOperationRequired,
+  InvalidRefOperation,
+};
+
+impl BorrowDiagKind {
+  /// Maps each fine-grained solver finding to its canonical `V0069`–`V0084` `DiagCode`.
+  pub fn diagCode(self: &Self) -> DiagCode {
+    return match *self {
+      BorrowDiagKind.UseBeforeInit => DiagCode.UseBeforeInit,
+      BorrowDiagKind.UseAfterMove => DiagCode.UseAfterMove,
+      BorrowDiagKind.UseAfterPartialMove => DiagCode.UseAfterMove,
+      BorrowDiagKind.AssignWhileBorrowed => DiagCode.BorrowConflict,
+      BorrowDiagKind.ReadWhileMutBorrowed => DiagCode.BorrowConflict,
+      BorrowDiagKind.BorrowWhileMutBorrowed => DiagCode.BorrowConflict,
+      BorrowDiagKind.MutBorrowWhileBorrowed => DiagCode.BorrowConflict,
+      BorrowDiagKind.MoveWhileBorrowed => DiagCode.BorrowConflict,
+      BorrowDiagKind.DropWhileBorrowed => DiagCode.BorrowEscapesScope,
+      BorrowDiagKind.DanglingReturn => DiagCode.BorrowEscapesScope,
+      BorrowDiagKind.StoreEscapingLoan => DiagCode.BorrowEscapesScope,
+      BorrowDiagKind.StackEnvEscape => DiagCode.ClosureOrEffectEscapesStack,
+      BorrowDiagKind.CannotMoveOutOfRef => DiagCode.CannotMoveOutOfRef,
+      BorrowDiagKind.MoveOutOfDropType => DiagCode.MoveOutOfDropType,
+      BorrowDiagKind.GotoAcrossDropScope => DiagCode.InvalidDropUsage,
+      BorrowDiagKind.InvalidPartialBorrow => DiagCode.InvalidPartialBorrow,
+      BorrowDiagKind.LifetimeMismatch => DiagCode.LifetimeMismatch,
+      BorrowDiagKind.CannotBorrowConstAsMut => DiagCode.CannotBorrowConstAsMut,
+      BorrowDiagKind.UnsafeOperationRequired => DiagCode.UnsafeOperationRequired,
+      BorrowDiagKind.InvalidRefOperation => DiagCode.InvalidRefOperation,
+    };
+  }
+}
+
+/// One diagnostic finding produced by `BorrowCheck`, carrying full 3-span provenance:
+/// primary conflict/error `span`, borrow/move origin `borrowSpan`, and `laterUseSpan`.
+pub struct BorrowFinding {
+  pub kind: BorrowDiagKind,
+  pub code: DiagCode,
+  pub placeId: u32,
+  pub loanId: u32,
+  pub blockId: u32,
+  pub opIdx: u32,
+  /// Primary error/conflict span.
+  pub span: Span,
+  /// Secondary span #1: where the conflicting borrow started or where the value was moved.
+  pub borrowSpan: Span,
+  /// Secondary span #2: later use that kept the conflicting borrow live across `span`.
+  pub laterUseSpan: Span,
+};
+
+pub fn makeFinding(
+  kind: BorrowDiagKind,
+  placeId: u32,
+  loanId: u32,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  borrowSpan: Span,
+  laterUseSpan: Span,
+) -> BorrowFinding {
+  return (BorrowFinding){
+    .kind = kind,
+    .code = kind.diagCode(),
+    .placeId = placeId,
+    .loanId = loanId,
+    .blockId = blockId,
+    .opIdx = opIdx,
+    .span = span,
+    .borrowSpan = borrowSpan,
+    .laterUseSpan = laterUseSpan,
+  };
+}
+
+fn appendDecU32Bc(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  if (v == 0) {
+    try out.push((u8)48);
+    return .Ok(true);
+  }
+  buf: [16]u8 = { 0 };
+  n: usize = 0;
+  rem: u32 = v;
+  while (rem > 0) {
+    buf[n] = (u8)(rem % 10) + (u8)48;
+    rem = rem / 10;
+    n = n + 1;
+  }
+  while (n > 0) {
+    n = n - 1;
+    try out.push(buf[n]);
+  }
+  return .Ok(true);
+}
+
+/// Formats a clear diagnostic detail string including 3-span borrow/move/use notes when present.
+pub fn formatBorrowFindingDetail(a: AllocRef, f: &BorrowFinding) -> Result<ByteBuf, AllocError> {
+  msg: str = "";
+  match f.kind {
+    BorrowDiagKind.UseBeforeInit => {
+      msg = "use of uninitialized local variable";
+    },
+    BorrowDiagKind.UseAfterMove => {
+      msg = "use of moved value";
+    },
+    BorrowDiagKind.UseAfterPartialMove => {
+      msg = "use of partially moved value";
+    },
+    BorrowDiagKind.AssignWhileBorrowed => {
+      msg = "cannot assign to value while it is borrowed";
+    },
+    BorrowDiagKind.ReadWhileMutBorrowed => {
+      msg = "cannot read value while it is mutably borrowed";
+    },
+    BorrowDiagKind.BorrowWhileMutBorrowed => {
+      msg = "cannot borrow value while it is mutably borrowed";
+    },
+    BorrowDiagKind.MutBorrowWhileBorrowed => {
+      msg = "cannot mutably borrow value while it is already borrowed";
+    },
+    BorrowDiagKind.MoveWhileBorrowed => {
+      msg = "cannot move out of value while it is borrowed";
+    },
+    BorrowDiagKind.DropWhileBorrowed => {
+      msg = "borrowed value does not live long enough (dropped while still borrowed)";
+    },
+    BorrowDiagKind.DanglingReturn => {
+      msg = "cannot return reference to local stack value";
+    },
+    BorrowDiagKind.StoreEscapingLoan => {
+      msg = "cannot store reference to local stack value into escaping reference";
+    },
+    BorrowDiagKind.StackEnvEscape => {
+      msg = "stack-allocated closure or lazy Effect environment cannot escape its defining function; use Closure.alloc, Effect.alloc, or Effect.allocIn";
+    },
+    BorrowDiagKind.CannotMoveOutOfRef => {
+      msg = "cannot move non-Copy value out of a reference";
+    },
+    BorrowDiagKind.MoveOutOfDropType => {
+      msg = "cannot move out of a field of a type implementing Drop";
+    },
+    BorrowDiagKind.GotoAcrossDropScope => {
+      msg = "goto cannot jump across a scope containing a Drop local";
+    },
+    BorrowDiagKind.InvalidPartialBorrow => {
+      msg = "field access outside partial-field borrow mask";
+    },
+    BorrowDiagKind.LifetimeMismatch => {
+      msg = "reference lifetime does not satisfy required lifetime bound";
+    },
+    BorrowDiagKind.CannotBorrowConstAsMut => {
+      msg = "cannot mutably borrow immutable value or shared reference";
+    },
+    BorrowDiagKind.UnsafeOperationRequired => {
+      msg = "operation requires an unsafe block or unsafe fn";
+    },
+    BorrowDiagKind.InvalidRefOperation => {
+      msg = "invalid operation on checked reference";
+    },
+  }
+  out := try ByteBuf.fromStr(a, msg);
+  if (f.borrowSpan.chunkInstance != ~(u32)0 && f.borrowSpan.line > 0) {
+    label: str = " (borrow starts at line ";
+    match f.kind {
+      BorrowDiagKind.UseAfterMove | BorrowDiagKind.UseAfterPartialMove => {
+        label = " (value moved at line ";
+      },
+      BorrowDiagKind.GotoAcrossDropScope => {
+        label = " (Drop scope at line ";
+      },
+      _ => {},
+    }
+    try out.pushStr(label);
+    try appendDecU32Bc(&mut out, f.borrowSpan.line);
+    if (f.borrowSpan.col > 0) {
+      colon: str = ":";
+      try out.pushStr(colon);
+      try appendDecU32Bc(&mut out, f.borrowSpan.col);
+    }
+    rparen: str = ")";
+    try out.pushStr(rparen);
+  }
+  if (f.laterUseSpan.chunkInstance != ~(u32)0 && f.laterUseSpan.line > 0) {
+    laterPrefix: str = " (borrow later used at line ";
+    try out.pushStr(laterPrefix);
+    try appendDecU32Bc(&mut out, f.laterUseSpan.line);
+    if (f.laterUseSpan.col > 0) {
+      colon2: str = ":";
+      try out.pushStr(colon2);
+      try appendDecU32Bc(&mut out, f.laterUseSpan.col);
+    }
+    rparen2: str = ")";
+    try out.pushStr(rparen2);
+  }
+  return .Ok(out);
+}
+
+/// Per-body solver result (diagnostics, `DropPlan`, drop-flag places, and profiling metrics).
+pub owned struct BorrowCheckResult {
+  pub findings: Vec<BorrowFinding>,
+  /// Places that are conditionally initialized (`mayInit && !mustInit`) at `StorageDead` and
+  /// therefore require a dynamic drop flag during lowering.
+  pub dropFlagPlaces: Vec<u32>,
+  /// Complete `B3` drop elaboration plan for `lower_ssa`.
+  pub dropPlan: DropPlan,
+  pub skippedTrivial: bool,
+  pub usedSingleWord: bool,
+  pub numBlocks: u32,
+  pub numOps: u32,
+  pub numPlaces: u32,
+  pub numLoans: u32,
+  pub numOriginSlots: u32,
+  pub elapsedNs: u64,
+};
+
+/// Aggregated borrow-checker telemetry across a unit or full multi-module build.
+pub owned struct BorrowStats {
+  pub bodiesTotal: u64,
+  pub bodiesSkippedTrivial: u64,
+  pub bodiesChecked: u64,
+  pub singleWordBodies: u64,
+  pub multiWordBodies: u64,
+  pub totalBlocks: u64,
+  pub totalOps: u64,
+  pub totalPlaces: u64,
+  pub totalLoans: u64,
+  pub totalFindings: u64,
+  pub totalNs: u64,
+  pub maxBodyNs: u64,
+  pub checkedBodyNs: Vec<u64>,
+};
+
+impl BorrowStats {
+  pub fn empty(a: AllocRef) -> BorrowStats {
+    return (BorrowStats){
+      .bodiesTotal = 0,
+      .bodiesSkippedTrivial = 0,
+      .bodiesChecked = 0,
+      .singleWordBodies = 0,
+      .multiWordBodies = 0,
+      .totalBlocks = 0,
+      .totalOps = 0,
+      .totalPlaces = 0,
+      .totalLoans = 0,
+      .totalFindings = 0,
+      .totalNs = 0,
+      .maxBodyNs = 0,
+      .checkedBodyNs = Vec<u64>.new(a),
+    };
+  }
+
+  pub fn new(a: AllocRef) -> BorrowStats {
+    return BorrowStats.empty(a);
+  }
+
+  pub fn recordResult(self: &mut Self, r: &BorrowCheckResult) -> Result<bool, AllocError> {
+    self.bodiesTotal = self.bodiesTotal + 1;
+    self.totalNs = self.totalNs + r.elapsedNs;
+    if (r.elapsedNs > self.maxBodyNs) {
+      self.maxBodyNs = r.elapsedNs;
+    }
+    if (r.skippedTrivial) {
+      self.bodiesSkippedTrivial = self.bodiesSkippedTrivial + 1;
+      return .Ok(true);
+    }
+    self.bodiesChecked = self.bodiesChecked + 1;
+    if (r.usedSingleWord) {
+      self.singleWordBodies = self.singleWordBodies + 1;
+    } else {
+      self.multiWordBodies = self.multiWordBodies + 1;
+    }
+    self.totalBlocks = self.totalBlocks + (u64)r.numBlocks;
+    self.totalOps = self.totalOps + (u64)r.numOps;
+    self.totalPlaces = self.totalPlaces + (u64)r.numPlaces;
+    self.totalLoans = self.totalLoans + (u64)r.numLoans;
+    self.totalFindings = self.totalFindings + (u64)r.findings.len();
+    try self.checkedBodyNs.push(r.elapsedNs);
+    return .Ok(true);
+  }
+
+  pub fn mergeFrom(self: &mut Self, other: &BorrowStats) -> Result<bool, AllocError> {
+    self.bodiesTotal = self.bodiesTotal + other.bodiesTotal;
+    self.bodiesSkippedTrivial = self.bodiesSkippedTrivial + other.bodiesSkippedTrivial;
+    self.bodiesChecked = self.bodiesChecked + other.bodiesChecked;
+    self.singleWordBodies = self.singleWordBodies + other.singleWordBodies;
+    self.multiWordBodies = self.multiWordBodies + other.multiWordBodies;
+    self.totalBlocks = self.totalBlocks + other.totalBlocks;
+    self.totalOps = self.totalOps + other.totalOps;
+    self.totalPlaces = self.totalPlaces + other.totalPlaces;
+    self.totalLoans = self.totalLoans + other.totalLoans;
+    self.totalFindings = self.totalFindings + other.totalFindings;
+    self.totalNs = self.totalNs + other.totalNs;
+    if (other.maxBodyNs > self.maxBodyNs) {
+      self.maxBodyNs = other.maxBodyNs;
+    }
+    samples := other.checkedBodyNs.asSlice();
+    i: usize = 0;
+    while (i < samples.len) {
+      try self.checkedBodyNs.push(samples[i]);
+      i = i + 1;
+    }
+    return .Ok(true);
+  }
+}
+
+/// Summary percentiles (in nanoseconds) over sorted `checkedBodyNs` samples.
+pub struct BorrowPercentiles {
+  pub p50Ns: u64,
+  pub p95Ns: u64,
+  pub maxNs: u64,
+};
+
+pub fn computePercentiles(a: AllocRef, samples: &[u64]) -> Result<BorrowPercentiles, AllocError> {
+  if (samples.len == 0) {
+    return .Ok((BorrowPercentiles){ .p50Ns = 0, .p95Ns = 0, .maxNs = 0 });
+  }
+  sorted := try Vec<u64>.withCapacity(a, samples.len);
+  i: usize = 0;
+  while (i < samples.len) {
+    try sorted.push(samples[i]);
+    i = i + 1;
+  }
+  // Simple shell sort (O(N log^2 N), zero recursion, fast for up to 10k bodies).
+  s := sorted.asMutSlice();
+  gap: usize = s.len / 2;
+  while (gap > 0) {
+    j: usize = gap;
+    while (j < s.len) {
+      key := s[j];
+      k: usize = j;
+      while (k >= gap && s[k - gap] > key) {
+        s[k] = s[k - gap];
+        k = k - gap;
+      }
+      s[k] = key;
+      j = j + 1;
+    }
+    gap = gap / 2;
+  }
+  p50Idx := (s.len - 1) / 2;
+  p95Idx := ((s.len - 1) * 95) / 100;
+  res: BorrowPercentiles = {
+    .p50Ns = s[p50Idx],
+    .p95Ns = s[p95Idx],
+    .maxNs = s[s.len - 1],
+  };
+  return .Ok(res);
+}
+
+pub fn elapsedNs(start: &Instant, end: &Instant) -> u64 {
+  if (end.ns <= start.ns) {
+    return 0;
+  }
+  return end.ns - start.ns;
+}
+
+// =================================================================================================
+// 2. Field-Sensitive Place Tree, Loans, Opcodes & BorrowSigSummary
+// =================================================================================================
+/// Projection step inside the interned field-sensitive `PlaceId` tree.
+pub enum ProjKind {
+  Root,
+  Field,
+  UnionField,
+  Deref,
+  Index,
+};
+
+/// One interned place (`local`, `local.field`, `*local`, `local[*]`).
+pub struct PlaceNode {
+  pub parent: u32,
+  pub rootLocal: u32,
+  pub projKind: ProjKind,
+  pub fieldIdx: u32,
+  pub depth: u16,
+  pub derefCount: u16,
+  /// Known number of struct fields on this place (`0` if scalar/unknown), enabling exact
+  /// whole-struct re-init restoration after partial moves.
+  pub numFields: u32,
+  pub isCopy: bool,
+  pub hasDrop: bool,
+  /// `true` iff this place's type itself has `impl Drop for T` (forbids moving out of fields, `V0080`).
+  pub hasOwnDrop: bool,
+  /// `true` iff this place is a raw pointer deref `*rawPtr` (never emits overwrite-drop, `#9` #3).
+  pub isRawDeref: bool,
+  pub isParam: bool,
+  pub canHoldLoan: bool,
+  /// For partial-field borrows (`&mut Self.{a, b}`), bit `k` is set iff field `k` is accessible (`0` = whole).
+  pub partialFieldMask: u64,
+  /// Compact index into origin tables (`NO_SLOT` when this place never holds loans).
+  pub originSlot: u32,
+};
+
+/// Kind of borrow loan tracked by the NLL solver.
+pub enum LoanKind {
+  Shared,
+  Mut,
+  TwoPhase,
+  StackEnv,
+};
+
+/// One concrete borrow/stack-env loan created inside a function body.
+pub struct Loan {
+  pub place: u32,
+  pub kind: LoanKind,
+  /// `true` if rooted in a stack local or stack env (cannot escape via return or out-param).
+  pub isLocal: bool,
+  /// `true` specifically for stack closure / lazy `Effect` environment frames (`L_env`).
+  pub isStackEnv: bool,
+  /// Source parameter index (`0..63`) for synthetic incoming parameter-lifetime loans (`~(u16)0` otherwise).
+  pub paramIdx: u16,
+  pub originBlock: u32,
+  pub originOp: u32,
+  pub span: Span,
+};
+
+/// O(1) call-site parameter store edge: callee may store `args[srcParamIdx]` into `*args[dstParamIdx]`.
+pub struct ParamStoreEdge {
+  pub dstParamIdx: u16,
+  pub srcParamIdx: u16,
+};
+
+/// O(1) call-site multi-lifetime field origin edge (e.g. `RequestCtx<'cfg, 'req>`).
+///
+/// Propagates origin from `args[srcParamIdx]` (or its field `srcFieldIdx` when `!= NO_FIELD`)
+/// into `dst` (or `dst.dstFieldIdx` when `!= NO_FIELD`).
+pub struct FieldOriginEdge {
+  pub dstFieldIdx: u32,
+  pub srcParamIdx: u16,
+  pub srcFieldIdx: u32,
+};
+
+/// Precomputed O(1) callee borrow signature summary.
+pub struct BorrowSigSummary {
+  /// Bit `i` set => return value's primary origin includes `args[i]`'s origin.
+  pub returnOriginMask: u64,
+  /// Bit `i` set => `args[i]` is a two-phase borrow activated at this call site.
+  pub activateArgMask: u64,
+  /// Bit `i` set => `args[i]` is passed as an exclusive mutable reference.
+  pub mutArgMask: u64,
+  pub storeEdgesStart: u32,
+  pub storeEdgesLen: u32,
+  pub fieldEdgesStart: u32,
+  pub fieldEdgesLen: u32,
+};
+
+impl BorrowSigSummary {
+  pub fn pure() -> BorrowSigSummary {
+    return (BorrowSigSummary){
+      .returnOriginMask = 0,
+      .activateArgMask = 0,
+      .mutArgMask = 0,
+      .storeEdgesStart = 0,
+      .storeEdgesLen = 0,
+      .fieldEdgesStart = 0,
+      .fieldEdgesLen = 0,
+    };
+  }
+}
+
+/// Compact `BorrowCfg` instruction opcodes (~17 ops covering full move/borrow/escape semantics).
+pub enum BorrowOpKind {
+  Init,
+  Move,
+  Read,
+  Write,
+  BorrowShared,
+  BorrowMut,
+  BorrowTwoPhase,
+  ActivateLoan,
+  ReborrowShared,
+  ReborrowMut,
+  AssignOrigin,
+  Call,
+  ClosurePack,
+  EffectPack,
+  StorageDead,
+  Return,
+  StoreOutParam,
+};
+
+/// One compact instruction inside a `BorrowBlock`.
+pub struct BorrowOp {
+  pub kind: BorrowOpKind,
+  pub dstPlace: u32,
+  pub srcPlace: u32,
+  pub loanId: u32,
+  pub sigIdx: u32,
+  pub argsStart: u32,
+  pub argCount: u32,
+  /// Originating `TypedUnit.exprs` index (for `DropPlan.overwriteDrops`; `NO_EXPR` if none).
+  pub sourceExprId: u32,
+  pub span: Span,
+};
+
+/// One basic block in the compact `BorrowCfg`.
+pub owned struct BorrowBlock {
+  pub ops: Vec<BorrowOp>,
+  pub succs: Vec<u32>,
+  pub preds: Vec<u32>,
+  pub isExit: bool,
+};
+
+impl BorrowBlock {
+  pub fn make(a: AllocRef) -> BorrowBlock {
+    return (BorrowBlock){
+      .ops = Vec<BorrowOp>.new(a),
+      .succs = Vec<u32>.new(a),
+      .preds = Vec<u32>.new(a),
+      .isExit = false,
+    };
+  }
+
+  pub fn new(a: AllocRef) -> BorrowBlock {
+    return BorrowBlock.make(a);
+  }
+}
+
+/// Compact intraprocedural borrow-checking CFG.
+pub owned struct BorrowCfg {
+  pub alloc: AllocRef,
+  pub places: Vec<PlaceNode>,
+  pub placeFirstChild: Vec<u32>,
+  pub placeNextSibling: Vec<u32>,
+  pub loans: Vec<Loan>,
+  pub blocks: Vec<BorrowBlock>,
+  pub callArgs: Vec<u32>,
+  pub sigs: Vec<BorrowSigSummary>,
+  pub paramStoreEdges: Vec<ParamStoreEdge>,
+  pub fieldOriginEdges: Vec<FieldOriginEdge>,
+  /// Places (`*param`) whose stored loans remain live at function exit.
+  pub outParamPlaces: Vec<u32>,
+  /// Number of declared root locals/params (aligned with `DropPlan.localNeedsDrop`).
+  pub rootLocalCount: u32,
+  /// Unconsumed `hasDrop` rvalue temporaries collected during CFG build.
+  pub tempDropExprs: Vec<TempDropEntry>,
+  /// Structural front-end borrow/drop findings collected during CFG build (e.g. `V0081` goto, `V0082` partial field).
+  pub earlyFindings: Vec<BorrowFinding>,
+  /// Allowed parameter indices whose incoming loans may flow into `Return` (`~(u64)0` = unrestricted).
+  pub allowedReturnParamMask: u64,
+  pub entryBlock: u32,
+};
+
+impl BorrowCfg {
+  pub fn make(a: AllocRef) -> BorrowCfg {
+    return (BorrowCfg){
+      .alloc = a,
+      .places = Vec<PlaceNode>.new(a),
+      .placeFirstChild = Vec<u32>.new(a),
+      .placeNextSibling = Vec<u32>.new(a),
+      .loans = Vec<Loan>.new(a),
+      .blocks = Vec<BorrowBlock>.new(a),
+      .callArgs = Vec<u32>.new(a),
+      .sigs = Vec<BorrowSigSummary>.new(a),
+      .paramStoreEdges = Vec<ParamStoreEdge>.new(a),
+      .fieldOriginEdges = Vec<FieldOriginEdge>.new(a),
+      .outParamPlaces = Vec<u32>.new(a),
+      .rootLocalCount = 0,
+      .tempDropExprs = Vec<TempDropEntry>.new(a),
+      .earlyFindings = Vec<BorrowFinding>.new(a),
+      .allowedReturnParamMask = ~(u64)0,
+      .entryBlock = 0,
+    };
+  }
+
+  pub fn new(a: AllocRef) -> BorrowCfg {
+    return BorrowCfg.make(a);
+  }
+
+  /// Adds a root local or parameter place with full `hasDrop`/`hasOwnDrop` metadata.
+  pub fn addLocalEx(
+    self: &mut Self,
+    isParam: bool,
+    isCopy: bool,
+    hasDrop: bool,
+    hasOwnDrop: bool,
+    canHoldLoan: bool,
+    numFields: u32,
+  ) -> Result<u32, AllocError> {
+    id := (u32)self.places.len();
+    try self.places.push(
+      (PlaceNode){
+      .parent = NO_PLACE,
+      .rootLocal = id,
+      .projKind = ProjKind.Root,
+      .fieldIdx = 0,
+      .depth = 0,
+      .derefCount = 0,
+      .numFields = numFields,
+      .isCopy = isCopy,
+      .hasDrop = hasDrop || hasOwnDrop,
+      .hasOwnDrop = hasOwnDrop,
+      .isRawDeref = false,
+      .isParam = isParam,
+      .canHoldLoan = canHoldLoan,
+      .partialFieldMask = 0,
+      .originSlot = NO_SLOT,
+    }
+    );
+    try self.placeFirstChild.push(NO_PLACE);
+    try self.placeNextSibling.push(NO_PLACE);
+    self.rootLocalCount = self.rootLocalCount + 1;
+    return .Ok(id);
+  }
+
+  /// Adds a root local or parameter place and returns its `PlaceId`.
+  pub fn addLocal(
+    self: &mut Self,
+    isParam: bool,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+    numFields: u32,
+  ) -> Result<u32, AllocError> {
+    return self.addLocalEx(isParam, isCopy, hasDrop, false, canHoldLoan, numFields);
+  }
+
+  pub fn setOwnDrop(self: &mut Self, placeId: u32, hasOwnDrop: bool) {
+    pMut := self.places.asMutSlice();
+    pu := (usize)placeId;
+    pMut[pu].hasOwnDrop = hasOwnDrop;
+    if (hasOwnDrop) {
+      pMut[pu].hasDrop = true;
+      pMut[pu].isCopy = false;
+    }
+  }
+
+  pub fn setRawDeref(self: &mut Self, placeId: u32, isRaw: bool) {
+    self.places.asMutSlice()[(usize)placeId].isRawDeref = isRaw;
+  }
+
+  pub fn setPartialFieldMask(self: &mut Self, placeId: u32, mask: u64) {
+    self.places.asMutSlice()[(usize)placeId].partialFieldMask = mask;
+  }
+
+  /// Finds an existing projected child place of `parent`, or `NO_PLACE` if not interned.
+  pub fn findChild(self: &Self, parent: u32, kind: ProjKind, fieldIdx: u32) -> u32 {
+    if (parent == NO_PLACE) {
+      return NO_PLACE;
+    }
+    pu := (usize)parent;
+    if (pu >= self.places.len()) {
+      return NO_PLACE;
+    }
+    places := self.places.asSlice();
+    nexts := self.placeNextSibling.asSlice();
+    cur: u32 = self.placeFirstChild.asSlice()[pu];
+    while (cur != NO_PLACE) {
+      node := places[(usize)cur];
+      if (node.projKind == kind && node.fieldIdx == fieldIdx) {
+        return cur;
+      }
+      cur = nexts[(usize)cur];
+    }
+    return NO_PLACE;
+  }
+
+  /// Interns a projected child place under `parent` in O(degree) time.
+  pub fn internProj(
+    self: &mut Self,
+    parent: u32,
+    kind: ProjKind,
+    fieldIdx: u32,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+    numFields: u32,
+  ) -> Result<u32, AllocError> {
+    existing := self.findChild(parent, kind, fieldIdx);
+    if (existing != NO_PLACE) {
+      pSlice := self.places.asMutSlice();
+      eu := (usize)existing;
+      if (canHoldLoan) {
+        pSlice[eu].canHoldLoan = true;
+      }
+      if (hasDrop) {
+        pSlice[eu].hasDrop = true;
+      }
+      if (numFields > pSlice[eu].numFields) {
+        pSlice[eu].numFields = numFields;
+      }
+      return .Ok(existing);
+    }
+    pNode := self.places.asSlice()[(usize)parent];
+    id := (u32)self.places.len();
+    newDerefs: u16 = kind == ProjKind.Deref ? pNode.derefCount + 1 : pNode.derefCount;
+    try self.places.push(
+      (PlaceNode){
+      .parent = parent,
+      .rootLocal = pNode.rootLocal,
+      .projKind = kind,
+      .fieldIdx = fieldIdx,
+      .depth = pNode.depth + 1,
+      .derefCount = newDerefs,
+      .numFields = numFields,
+      .isCopy = isCopy,
+      .hasDrop = hasDrop,
+      .hasOwnDrop = false,
+      .isRawDeref = pNode.isRawDeref,
+      .isParam = pNode.isParam,
+      .canHoldLoan = canHoldLoan,
+      .partialFieldMask = 0,
+      .originSlot = NO_SLOT,
+    }
+    );
+    prevHead := self.placeFirstChild.asSlice()[(usize)parent];
+    try self.placeFirstChild.push(NO_PLACE);
+    try self.placeNextSibling.push(prevHead);
+    fc := self.placeFirstChild.asMutSlice();
+    fc[(usize)parent] = id;
+    return .Ok(id);
+  }
+
+  pub fn internField(
+    self: &mut Self,
+    parent: u32,
+    fieldIdx: u32,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+    numFields: u32,
+  ) -> Result<u32, AllocError> {
+    return self.internProj(parent, ProjKind.Field, fieldIdx, isCopy, hasDrop, canHoldLoan, numFields);
+  }
+
+  pub fn internUnionField(
+    self: &mut Self,
+    parent: u32,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+  ) -> Result<u32, AllocError> {
+    return self.internProj(parent, ProjKind.UnionField, 0, isCopy, hasDrop, canHoldLoan, 0);
+  }
+
+  pub fn internDeref(
+    self: &mut Self,
+    parent: u32,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+    numFields: u32,
+  ) -> Result<u32, AllocError> {
+    return self.internProj(parent, ProjKind.Deref, 0, isCopy, hasDrop, canHoldLoan, numFields);
+  }
+
+  pub fn internIndex(
+    self: &mut Self,
+    parent: u32,
+    isCopy: bool,
+    hasDrop: bool,
+    canHoldLoan: bool,
+  ) -> Result<u32, AllocError> {
+    return self.internProj(parent, ProjKind.Index, 0, isCopy, hasDrop, canHoldLoan, 0);
+  }
+
+  /// Creates a new basic block and returns its `BlockId`.
+  pub fn newBlock(self: &mut Self) -> Result<u32, AllocError> {
+    id := (u32)self.blocks.len();
+    try self.blocks.push(BorrowBlock.make(self.alloc));
+    return .Ok(id);
+  }
+
+  /// Connects CFG edge `from -> to` (deduplicated).
+  pub fn addEdge(self: &mut Self, from: u32, to: u32) -> Result<bool, AllocError> {
+    if (from == NO_BLOCK || to == NO_BLOCK) {
+      return .Ok(true);
+    }
+    blocks := self.blocks.asMutSlice();
+    {
+      succs := blocks[(usize)from].succs.asSlice();
+      i: usize = 0;
+      while (i < succs.len) {
+        if (succs[i] == to) {
+          return .Ok(true);
+        }
+        i = i + 1;
+      }
+    }
+    try blocks[(usize)from].succs.push(to);
+    try blocks[(usize)to].preds.push(from);
+    return .Ok(true);
+  }
+
+  pub fn markExit(self: &mut Self, blockId: u32) {
+    blocks := self.blocks.asMutSlice();
+    blocks[(usize)blockId].isExit = true;
+  }
+
+  /// Registers a loan and returns its `LoanId`.
+  pub fn addLoan(
+    self: &mut Self,
+    place: u32,
+    kind: LoanKind,
+    blockId: u32,
+    opIdx: u32,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    isEnv := kind == LoanKind.StackEnv;
+    isLocal: bool = false;
+    if (isEnv) {
+      isLocal = true;
+    } else if (place != NO_PLACE) {
+      pn := self.places.asSlice()[(usize)place];
+      // A borrow of a stack local's own storage (`derefCount == 0 && !isParam`) is local;
+      // a borrow through a parameter pointer (`derefCount > 0 && isParam`) outlives this frame.
+      isLocal = !pn.isParam && pn.derefCount == 0;
+    }
+    id := (u32)self.loans.len();
+    try self.loans.push(
+      (Loan){
+      .place = place,
+      .kind = kind,
+      .isLocal = isLocal,
+      .isStackEnv = isEnv,
+      .paramIdx = ~(u16)0,
+      .originBlock = blockId,
+      .originOp = opIdx,
+      .span = span,
+    }
+    );
+    return .Ok(id);
+  }
+
+  /// Registers a `BorrowSigSummary` (with optional store/field edges) and returns its `sigIdx`.
+  pub fn addSig(
+    self: &mut Self,
+    returnOriginMask: u64,
+    activateArgMask: u64,
+    mutArgMask: u64,
+    storeEdges: &[ParamStoreEdge],
+    fieldEdges: &[FieldOriginEdge],
+  ) -> Result<u32, AllocError> {
+    seStart := (u32)self.paramStoreEdges.len();
+    si: usize = 0;
+    while (si < storeEdges.len) {
+      try self.paramStoreEdges.push(storeEdges[si]);
+      si = si + 1;
+    }
+    feStart := (u32)self.fieldOriginEdges.len();
+    fi: usize = 0;
+    while (fi < fieldEdges.len) {
+      try self.fieldOriginEdges.push(fieldEdges[fi]);
+      fi = fi + 1;
+    }
+    id := (u32)self.sigs.len();
+    try self.sigs.push(
+      (BorrowSigSummary){
+      .returnOriginMask = returnOriginMask,
+      .activateArgMask = activateArgMask,
+      .mutArgMask = mutArgMask,
+      .storeEdgesStart = seStart,
+      .storeEdgesLen = (u32)storeEdges.len,
+      .fieldEdgesStart = feStart,
+      .fieldEdgesLen = (u32)fieldEdges.len,
+    }
+    );
+    return .Ok(id);
+  }
+
+  /// Marks a `*param` place as an out-parameter slot whose stored loans remain live at function exit.
+  pub fn registerOutParamPlace(self: &mut Self, derefPlace: u32) -> Result<bool, AllocError> {
+    if (derefPlace == NO_PLACE) {
+      return .Ok(true);
+    }
+    {
+      existing := self.outParamPlaces.asSlice();
+      i: usize = 0;
+      while (i < existing.len) {
+        if (existing[i] == derefPlace) {
+          return .Ok(true);
+        }
+        i = i + 1;
+      }
+    }
+    pMut := self.places.asMutSlice();
+    pMut[(usize)derefPlace].canHoldLoan = true;
+    try self.outParamPlaces.push(derefPlace);
+    return .Ok(true);
+  }
+
+  /// Appends a raw `BorrowOp` to `blockId` and returns its op index within the block.
+  pub fn emitOp(self: &mut Self, blockId: u32, op: BorrowOp) -> Result<u32, AllocError> {
+    blocks := self.blocks.asMutSlice();
+    idx := (u32)blocks[(usize)blockId].ops.len();
+    try blocks[(usize)blockId].ops.push(op);
+    return .Ok(idx);
+  }
+
+  /// Seeds an incoming reference/lifetime-carrying parameter with a synthetic non-local origin loan
+  /// carrying `paramIdx` (`place = NO_PLACE` so it never conflicts with deref reads/writes, ONLY
+  /// tracks return-lifetime provenance for `V0075` `LifetimeMismatch` checking!).
+  pub fn emitParamOrigin(
+    self: &mut Self,
+    blockId: u32,
+    paramPlace: u32,
+    paramIdx: u16,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (paramPlace == NO_PLACE) {
+      return .Ok(NO_LOAN);
+    }
+    self.places.asMutSlice()[(usize)paramPlace].canHoldLoan = true;
+    lid := (u32)self.loans.len();
+    opIdx := (u32)self.blocks.asSlice()[(usize)blockId].ops.len();
+    try self.loans.push(
+      (Loan){
+      .place = NO_PLACE,
+      .kind = LoanKind.Shared,
+      .isLocal = false,
+      .isStackEnv = false,
+      .paramIdx = paramIdx,
+      .originBlock = blockId,
+      .originOp = opIdx,
+      .span = span,
+    }
+    );
+    _ := try self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.BorrowShared,
+      .dstPlace = paramPlace,
+      .srcPlace = NO_PLACE,
+      .loanId = lid,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+    return .Ok(lid);
+  }
+
+  pub fn emitInit(self: &mut Self, blockId: u32, dst: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Init,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitRead(self: &mut Self, blockId: u32, src: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Read,
+      .dstPlace = NO_PLACE,
+      .srcPlace = src,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitWrite(self: &mut Self, blockId: u32, dst: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Write,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitMove(self: &mut Self, blockId: u32, dst: u32, src: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Move,
+      .dstPlace = dst,
+      .srcPlace = src,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitAssignOrigin(self: &mut Self, blockId: u32, dst: u32, src: u32, span: Span) -> Result<u32, AllocError> {
+    if (dst != NO_PLACE) {
+      self.places.asMutSlice()[(usize)dst].canHoldLoan = true;
+    }
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.AssignOrigin,
+      .dstPlace = dst,
+      .srcPlace = src,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitBorrow(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    src: u32,
+    kind: LoanKind,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (dst != NO_PLACE) {
+      self.places.asMutSlice()[(usize)dst].canHoldLoan = true;
+    }
+    opIdx := (u32)self.blocks.asSlice()[(usize)blockId].ops.len();
+    loanId := try self.addLoan(src, kind, blockId, opIdx, span);
+    opKind := match kind {
+      LoanKind.Shared => BorrowOpKind.BorrowShared,
+      LoanKind.Mut => BorrowOpKind.BorrowMut,
+      LoanKind.TwoPhase => BorrowOpKind.BorrowTwoPhase,
+      LoanKind.StackEnv => BorrowOpKind.BorrowShared,
+    };
+    _ := try self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = opKind,
+      .dstPlace = dst,
+      .srcPlace = src,
+      .loanId = loanId,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+    return .Ok(loanId);
+  }
+
+  pub fn emitActivateLoan(self: &mut Self, blockId: u32, refPlace: u32, loanId: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.ActivateLoan,
+      .dstPlace = NO_PLACE,
+      .srcPlace = refPlace,
+      .loanId = loanId,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitReborrow(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    srcRef: u32,
+    isMut: bool,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    derefPlace := try self.internDeref(srcRef, true, false, false, 0);
+    if (dst != NO_PLACE) {
+      pMut := self.places.asMutSlice();
+      pMut[(usize)dst].canHoldLoan = true;
+      pMut[(usize)srcRef].canHoldLoan = true;
+    }
+    opIdx := (u32)self.blocks.asSlice()[(usize)blockId].ops.len();
+    lKind := isMut ? LoanKind.Mut : LoanKind.Shared;
+    loanId := try self.addLoan(derefPlace, lKind, blockId, opIdx, span);
+    opKind := isMut ? BorrowOpKind.ReborrowMut : BorrowOpKind.ReborrowShared;
+    _ := try self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = opKind,
+      .dstPlace = dst,
+      .srcPlace = srcRef,
+      .loanId = loanId,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+    return .Ok(loanId);
+  }
+
+  pub fn emitCall(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    sigIdx: u32,
+    args: &[u32],
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (dst != NO_PLACE) {
+      sig := self.sigs.asSlice()[(usize)sigIdx];
+      if (sig.returnOriginMask != 0 || sig.fieldEdgesLen > 0) {
+        self.places.asMutSlice()[(usize)dst].canHoldLoan = true;
+      }
+      // Pre-intern destination field places for multi-lifetime struct returns.
+      fi: u32 = 0;
+      while (fi < sig.fieldEdgesLen) {
+        edge := self.fieldOriginEdges.asSlice()[(usize)(sig.fieldEdgesStart + fi)];
+        if (edge.dstFieldIdx != NO_FIELD) {
+          _ := try self.internField(dst, edge.dstFieldIdx, true, false, true, 0);
+        }
+        fi = fi + 1;
+      }
+    }
+    // Pre-intern `*arg` out-param places for `paramStoreEdges`.
+    sig2 := self.sigs.asSlice()[(usize)sigIdx];
+    si: u32 = 0;
+    while (si < sig2.storeEdgesLen) {
+      edge := self.paramStoreEdges.asSlice()[(usize)(sig2.storeEdgesStart + si)];
+      dstIdx := (usize)edge.dstParamIdx;
+      if (dstIdx < args.len && args[dstIdx] != NO_PLACE) {
+        dp := try self.internDeref(args[dstIdx], true, false, true, 0);
+        if (self.places.asSlice()[(usize)args[dstIdx]].isParam) {
+          _ := try self.registerOutParamPlace(dp);
+        }
+      }
+      si = si + 1;
+    }
+    start := (u32)self.callArgs.len();
+    i: usize = 0;
+    while (i < args.len) {
+      try self.callArgs.push(args[i]);
+      i = i + 1;
+    }
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Call,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = NO_LOAN,
+      .sigIdx = sigIdx,
+      .argsStart = start,
+      .argCount = (u32)args.len,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  /// Emits a stack-environment closure (`L_env` loan + capture loan origins).
+  pub fn emitClosurePack(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    hasStackEnv: bool,
+    capturePlaces: &[u32],
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (dst != NO_PLACE) {
+      self.places.asMutSlice()[(usize)dst].canHoldLoan = true;
+    }
+    opIdx := (u32)self.blocks.asSlice()[(usize)blockId].ops.len();
+    envLoan: u32 = NO_LOAN;
+    if (hasStackEnv) {
+      envLoan = try self.addLoan(NO_PLACE, LoanKind.StackEnv, blockId, opIdx, span);
+    }
+    start := (u32)self.callArgs.len();
+    i: usize = 0;
+    while (i < capturePlaces.len) {
+      try self.callArgs.push(capturePlaces[i]);
+      i = i + 1;
+    }
+    _ := try self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.ClosurePack,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = envLoan,
+      .sigIdx = NO_SIG,
+      .argsStart = start,
+      .argCount = (u32)capturePlaces.len,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+    return .Ok(envLoan);
+  }
+
+  /// Emits a lazy `Effect` thunk / combinator pack (`L_env` loan + operand/provided-service origins).
+  pub fn emitEffectPack(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    hasStackEnv: bool,
+    operandPlaces: &[u32],
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (dst != NO_PLACE) {
+      self.places.asMutSlice()[(usize)dst].canHoldLoan = true;
+    }
+    opIdx := (u32)self.blocks.asSlice()[(usize)blockId].ops.len();
+    envLoan: u32 = NO_LOAN;
+    if (hasStackEnv) {
+      envLoan = try self.addLoan(NO_PLACE, LoanKind.StackEnv, blockId, opIdx, span);
+    }
+    start := (u32)self.callArgs.len();
+    i: usize = 0;
+    while (i < operandPlaces.len) {
+      try self.callArgs.push(operandPlaces[i]);
+      i = i + 1;
+    }
+    _ := try self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.EffectPack,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = envLoan,
+      .sigIdx = NO_SIG,
+      .argsStart = start,
+      .argCount = (u32)operandPlaces.len,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+    return .Ok(envLoan);
+  }
+
+  pub fn emitStorageDead(self: &mut Self, blockId: u32, place: u32, span: Span) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.StorageDead,
+      .dstPlace = NO_PLACE,
+      .srcPlace = place,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  pub fn emitReturn(self: &mut Self, blockId: u32, src: u32, span: Span) -> Result<u32, AllocError> {
+    self.markExit(blockId);
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Return,
+      .dstPlace = NO_PLACE,
+      .srcPlace = src,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = NO_EXPR,
+      .span = span,
+    }
+    );
+  }
+
+  /// Stores reference `src` into `*dstPtrPlace` (rejects local/stack-env escapes when `dstPtrPlace`
+  /// originates from a parameter and keeps non-local stored loans live until function exit).
+  pub fn emitStoreOutParam(
+    self: &mut Self,
+    blockId: u32,
+    dstPtrPlace: u32,
+    src: u32,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    derefDst := try self.internDeref(dstPtrPlace, true, false, true, 0);
+    return self.emitStoreDeref(blockId, derefDst, src, NO_EXPR, span);
+  }
+
+  /// Stores reference `src` into an already-projected deref place (`*p`, `**pp`, `(*p).f`, etc.).
+  /// Handles transitive deref origin propagation (`**pp = &local` -> `V0072`/`V0077`) cleanly!
+  pub fn emitStoreDeref(
+    self: &mut Self,
+    blockId: u32,
+    dstDerefPlace: u32,
+    src: u32,
+    sourceExprId: u32,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    if (dstDerefPlace != NO_PLACE) {
+      isParam: bool = false;
+      {
+        pMut := self.places.asMutSlice();
+        pMut[(usize)dstDerefPlace].canHoldLoan = true;
+        isParam = pMut[(usize)dstDerefPlace].isParam;
+      }
+      if (isParam) {
+        _ := try self.registerOutParamPlace(dstDerefPlace);
+      }
+    }
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.StoreOutParam,
+      .dstPlace = dstDerefPlace,
+      .srcPlace = src,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = sourceExprId,
+      .span = span,
+    }
+    );
+  }
+
+  /// Emits a `Write` tagged with its originating `TypedUnit.exprs` index for `DropPlan.overwriteDrops`.
+  pub fn emitWriteExpr(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    sourceExprId: u32,
+    span: Span,
+  ) -> Result<u32, AllocError> {
+    return self.emitOp(
+      blockId,
+      (BorrowOp){
+      .kind = BorrowOpKind.Write,
+      .dstPlace = dst,
+      .srcPlace = NO_PLACE,
+      .loanId = NO_LOAN,
+      .sigIdx = NO_SIG,
+      .argsStart = 0,
+      .argCount = 0,
+      .sourceExprId = sourceExprId,
+      .span = span,
+    }
+    );
+  }
+
+  /// Emits a partial-field borrow (`&mut Self.{a, b}` / `&Self.{a, b}`): borrows ONLY the fields
+  /// whose bits are set in `fieldMask`, unions their loans into `dst`, and records `partialFieldMask`
+  /// on `dst` so out-of-mask field accesses emit `V0082` (`InvalidPartialBorrow`).
+  pub fn emitPartialBorrow(
+    self: &mut Self,
+    blockId: u32,
+    dst: u32,
+    basePlace: u32,
+    fieldMask: u64,
+    isMut: bool,
+    span: Span,
+  ) -> Result<bool, AllocError> {
+    if (dst == NO_PLACE || basePlace == NO_PLACE || fieldMask == 0) {
+      return .Ok(true);
+    }
+    self.setPartialFieldMask(dst, fieldMask);
+    tmps := Vec<u32>.new(self.alloc);
+    lKind := isMut ? LoanKind.Mut : LoanKind.Shared;
+    m: u64 = fieldMask;
+    while (m != 0) {
+      fIdx := ctz64(m);
+      m = m & (m - 1);
+      fp := try self.internField(basePlace, fIdx, true, false, false, 0);
+      tmp := try self.addLocal(false, true, false, true, 0);
+      _ := try self.emitBorrow(blockId, tmp, fp, lKind, span);
+      try tmps.push(tmp);
+    }
+    _ := try self.emitClosurePack(blockId, dst, false, tmps.asSlice(), span);
+    return .Ok(true);
+  }
+
+  /// Checks that accessing `fieldIdx` through partial-field borrow `refPlace` is permitted by its
+  /// `partialFieldMask`, recording `V0082` (`InvalidPartialBorrow`) if outside the mask.
+  pub fn emitPartialFieldAccessCheck(
+    self: &mut Self,
+    blockId: u32,
+    refPlace: u32,
+    fieldIdx: u32,
+    span: Span,
+  ) -> Result<bool, AllocError> {
+    if (refPlace == NO_PLACE) {
+      return .Ok(true);
+    }
+    mask := self.places.asSlice()[(usize)refPlace].partialFieldMask;
+    if (mask == 0) {
+      return .Ok(true);
+    }
+    if (fieldIdx >= 64 || (mask & bit64(fieldIdx)) == 0) {
+      try self.earlyFindings.push(
+        makeFinding(
+        BorrowDiagKind.InvalidPartialBorrow,
+        refPlace,
+        NO_LOAN,
+        blockId,
+        0,
+        span,
+        Span.empty(),
+        Span.empty()
+        )
+      );
+      return .Ok(false);
+    }
+    return .Ok(true);
+  }
+
+  /// Records a `V0081` (`GotoAcrossDropScope`) diagnostic when `goto` crosses a `hasDrop` scope boundary.
+  pub fn recordGotoAcrossDropScope(
+    self: &mut Self,
+    blockId: u32,
+    placeId: u32,
+    gotoSpan: Span,
+    dropDeclSpan: Span,
+  ) -> Result<bool, AllocError> {
+    try self.earlyFindings.push(
+      makeFinding(
+      BorrowDiagKind.GotoAcrossDropScope,
+      placeId,
+      NO_LOAN,
+      blockId,
+      0,
+      gotoSpan,
+      dropDeclSpan,
+      Span.empty()
+      )
+    );
+    return .Ok(true);
+  }
+
+  /// Records an unconsumed `hasDrop` rvalue temporary for `DropPlan.tempDropExprs`.
+  pub fn recordTempDrop(self: &mut Self, stmtId: u32, exprId: u32) -> Result<bool, AllocError> {
+    try self.tempDropExprs.push((TempDropEntry){ .stmtId = stmtId, .exprId = exprId });
+    return .Ok(true);
+  }
+}
+
+// =================================================================================================
+// 3. Field-Sensitive Overlap, Bitset Primitives & RPO Ordering
+// =================================================================================================
+/// Returns `true` iff two interned places can alias in memory.
+///
+/// Key invariants:
+/// - Disjoint root locals never overlap.
+/// - Crossing a `Deref` boundary separates pointer storage (`p`) from referent storage (`*p`),
+///   so `p` and `*p` do NOT overlap (`p = &mut (*p).next` is valid, while `*p` overlaps `(*p).a`).
+/// - Distinct struct `Field` projections at the same depth are disjoint (`s.a` vs `s.b`,
+///   `(*p).a` vs `(*p).b`), while a prefix (`s` vs `s.a`) overlaps.
+/// - `UnionField` overlaps all siblings; `Index` (`[*]`) overlaps any other `Index` at the same level.
+pub fn placesOverlap(places: &[PlaceNode], a: u32, b: u32) -> bool {
+  if (a == NO_PLACE || b == NO_PLACE) {
+    return false;
+  }
+  if (a == b) {
+    return true;
+  }
+  pa := places[(usize)a];
+  pb := places[(usize)b];
+  if (pa.rootLocal != pb.rootLocal) {
+    return false;
+  }
+  if (pa.derefCount != pb.derefCount) {
+    return false;
+  }
+  pathA: [24]u32 = { 0 };
+  lenA: usize = 0;
+  cur: u32 = a;
+  while (cur != NO_PLACE && places[(usize)cur].projKind != ProjKind.Root) {
+    if (lenA >= 24) {
+      return true;
+    }
+    pathA[lenA] = cur;
+    lenA = lenA + 1;
+    cur = places[(usize)cur].parent;
+  }
+  pathB: [24]u32 = { 0 };
+  lenB: usize = 0;
+  cur = b;
+  while (cur != NO_PLACE && places[(usize)cur].projKind != ProjKind.Root) {
+    if (lenB >= 24) {
+      return true;
+    }
+    pathB[lenB] = cur;
+    lenB = lenB + 1;
+    cur = places[(usize)cur].parent;
+  }
+  // Compare from root downward (paths were collected leaf-to-root).
+  minLen := lenA < lenB ? lenA : lenB;
+  step: usize = 0;
+  while (step < minLen) {
+    na := places[(usize)pathA[lenA - 1 - step]];
+    nb := places[(usize)pathB[lenB - 1 - step]];
+    if (na.projKind == ProjKind.UnionField || nb.projKind == ProjKind.UnionField) {
+      return true;
+    }
+    if (na.projKind == ProjKind.Field && nb.projKind == ProjKind.Field) {
+      if (na.fieldIdx != nb.fieldIdx) {
+        return false;
+      }
+    } else if (na.projKind == ProjKind.Deref && nb.projKind == ProjKind.Deref) {
+      // Same deref step; continue down the path.
+    } else if (na.projKind == ProjKind.Index && nb.projKind == ProjKind.Index) {
+      // Conservative array/slice indexing: `a[i]` and `a[j]` may refer to the same element.
+    } else {
+      return true;
+    }
+    step = step + 1;
+  }
+  return true;
+}
+
+/// Returns `true` iff `anc` is a strict storage-containing ancestor of `desc` (same `derefCount`,
+/// e.g. `s` is ancestor of `s.a` and `s.a.b`, but `p` is NOT a storage ancestor of `*p`).
+pub fn isStrictStorageAncestor(places: &[PlaceNode], anc: u32, desc: u32) -> bool {
+  if (anc == NO_PLACE || desc == NO_PLACE || anc == desc) {
+    return false;
+  }
+  if (places[(usize)anc].derefCount != places[(usize)desc].derefCount) {
+    return false;
+  }
+  cur: u32 = places[(usize)desc].parent;
+  while (cur != NO_PLACE) {
+    if (cur == anc) {
+      return true;
+    }
+    if (places[(usize)cur].projKind == ProjKind.Deref) {
+      return false;
+    }
+    cur = places[(usize)cur].parent;
+  }
+  return false;
+}
+
+/// Returns `true` if writing to `p` must be treated as a weak update (cannot kill prior origins
+/// or liveness of `p`), i.e., `p` is behind a deref, array/slice index `[*]`, or union field.
+pub fn isWeakUpdatePlace(places: &[PlaceNode], p: u32) -> bool {
+  if (p == NO_PLACE) {
+    return false;
+  }
+  if (places[(usize)p].derefCount > 0) {
+    return true;
+  }
+  cur: u32 = p;
+  while (cur != NO_PLACE) {
+    pk := places[(usize)cur].projKind;
+    if (pk == ProjKind.Index || pk == ProjKind.UnionField || pk == ProjKind.Deref) {
+      return true;
+    }
+    cur = places[(usize)cur].parent;
+  }
+  return false;
+}
+
+pub fn bit64(idx: u32) -> u64 {
+  return ((u64)1) << (u64)idx;
+}
+
+pub fn wordsForCount(count: usize) -> usize {
+  if (count == 0) {
+    return 1;
+  }
+  return (count + 63) / 64;
+}
+
+pub fn mwTest(buf: &[u64], base: usize, bit: u32) -> bool {
+  w := (usize)bit / 64;
+  b := (u64)(bit % 64);
+  return (buf[base + w] & (((u64)1) << b)) != 0;
+}
+
+pub fn mwTestList(buf: &Vec<u64>, base: usize, bit: u32) -> bool {
+  return mwTest(buf.asSlice(), base, bit);
+}
+
+pub fn mwSet(buf: &mut [u64], base: usize, bit: u32) {
+  w := (usize)bit / 64;
+  b := (u64)(bit % 64);
+  buf[base + w] = buf[base + w] | (((u64)1) << b);
+}
+
+pub fn mwSetList(buf: &mut Vec<u64>, base: usize, bit: u32) {
+  mwSet(buf.asMutSlice(), base, bit);
+}
+
+pub fn mwClear(buf: &mut [u64], base: usize, bit: u32) {
+  w := (usize)bit / 64;
+  b := (u64)(bit % 64);
+  buf[base + w] = buf[base + w] & ~(((u64)1) << b);
+}
+
+pub fn mwClearList(buf: &mut Vec<u64>, base: usize, bit: u32) {
+  mwClear(buf.asMutSlice(), base, bit);
+}
+
+pub fn mwZero(buf: &mut [u64], base: usize, words: usize) {
+  w: usize = 0;
+  while (w < words) {
+    buf[base + w] = 0;
+    w = w + 1;
+  }
+}
+
+pub fn mwZeroList(buf: &mut Vec<u64>, base: usize, words: usize) {
+  mwZero(buf.asMutSlice(), base, words);
+}
+
+pub fn mwCopy(dst: &mut [u64], dstBase: usize, src: &[u64], srcBase: usize, words: usize) {
+  w: usize = 0;
+  while (w < words) {
+    dst[dstBase + w] = src[srcBase + w];
+    w = w + 1;
+  }
+}
+
+pub fn mwCopyListSlice(dst: &mut Vec<u64>, dstBase: usize, src: &[u64], srcBase: usize, words: usize) {
+  mwCopy(dst.asMutSlice(), dstBase, src, srcBase, words);
+}
+
+pub fn mwCopyListList(dst: &mut Vec<u64>, dstBase: usize, src: &Vec<u64>, srcBase: usize, words: usize) {
+  mwCopy(dst.asMutSlice(), dstBase, src.asSlice(), srcBase, words);
+}
+
+pub fn mwOrInto(dst: &mut [u64], dstBase: usize, src: &[u64], srcBase: usize, words: usize) -> bool {
+  changed: bool = false;
+  w: usize = 0;
+  while (w < words) {
+    old := dst[dstBase + w];
+    nv := old | src[srcBase + w];
+    if (nv != old) {
+      dst[dstBase + w] = nv;
+      changed = true;
+    }
+    w = w + 1;
+  }
+  return changed;
+}
+
+pub fn mwOrListSlice(dst: &mut Vec<u64>, dstBase: usize, src: &[u64], srcBase: usize, words: usize) -> bool {
+  return mwOrInto(dst.asMutSlice(), dstBase, src, srcBase, words);
+}
+
+pub fn mwOrListList(dst: &mut Vec<u64>, dstBase: usize, src: &Vec<u64>, srcBase: usize, words: usize) -> bool {
+  return mwOrInto(dst.asMutSlice(), dstBase, src.asSlice(), srcBase, words);
+}
+
+pub fn mwAndInto(dst: &mut [u64], dstBase: usize, src: &[u64], srcBase: usize, words: usize) {
+  w: usize = 0;
+  while (w < words) {
+    dst[dstBase + w] = dst[dstBase + w] & src[srcBase + w];
+    w = w + 1;
+  }
+}
+
+pub fn mwAndNotInto(dst: &mut [u64], dstBase: usize, mask: &[u64], maskBase: usize, words: usize) {
+  w: usize = 0;
+  while (w < words) {
+    dst[dstBase + w] = dst[dstBase + w] & ~mask[maskBase + w];
+    w = w + 1;
+  }
+}
+
+pub fn mwAndNotListSlice(dst: &mut Vec<u64>, dstBase: usize, mask: &[u64], maskBase: usize, words: usize) {
+  mwAndNotInto(dst.asMutSlice(), dstBase, mask, maskBase, words);
+}
+
+pub fn mwEquals(a: &[u64], aBase: usize, b: &[u64], bBase: usize, words: usize) -> bool {
+  w: usize = 0;
+  while (w < words) {
+    if (a[aBase + w] != b[bBase + w]) {
+      return false;
+    }
+    w = w + 1;
+  }
+  return true;
+}
+
+pub fn mwIsNonZero(a: &[u64], aBase: usize, words: usize) -> bool {
+  w: usize = 0;
+  while (w < words) {
+    if (a[aBase + w] != 0) {
+      return true;
+    }
+    w = w + 1;
+  }
+  return false;
+}
+
+pub fn mwFirstIntersectionBit(a: &[u64], aBase: usize, b: &[u64], bBase: usize, words: usize) -> u32 {
+  w: usize = 0;
+  while (w < words) {
+    both := a[aBase + w] & b[bBase + w];
+    if (both != 0) {
+      return (u32)(w * 64)+ctz64(both);
+    }
+    w = w + 1;
+  }
+  return NO_LOAN;
+}
+
+pub fn mwFirstIntersectionBit3(
+  a: &[u64],
+  aBase: usize,
+  b: &[u64],
+  bBase: usize,
+  c: &[u64],
+  cBase: usize,
+  words: usize,
+) -> u32 {
+  w: usize = 0;
+  while (w < words) {
+    all := a[aBase + w] & b[bBase + w] & c[cBase + w];
+    if (all != 0) {
+      return (u32)(w * 64)+ctz64(all);
+    }
+    w = w + 1;
+  }
+  return NO_LOAN;
+}
+
+pub fn allocZeroU64(a: AllocRef, count: usize) -> Result<Vec<u64>, AllocError> {
+  out := try Vec<u64>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(0);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+/// Computes Reverse Post-Order (RPO) over reachable blocks starting at `cfg.entryBlock`.
+pub fn computeRpo(a: AllocRef, cfg: &BorrowCfg) -> Result<Vec<u32>, AllocError> {
+  nBlocks := cfg.blocks.len();
+  if (nBlocks == 0) {
+    return .Ok(Vec<u32>.new(a));
+  }
+  visited := try Vec<bool>.withCapacity(a, nBlocks);
+  i: usize = 0;
+  while (i < nBlocks) {
+    try visited.push(false);
+    i = i + 1;
+  }
+  // Iterative DFS post-order (safe even on deeply nested CFGs, zero call-stack overflow).
+  stackBlk := Vec<u32>.new(a);
+  stackEdge := Vec<usize>.new(a);
+  post := try Vec<u32>.withCapacity(a, nBlocks);
+  entry := cfg.entryBlock;
+  if ((usize)entry < nBlocks) {
+    visited.asMutSlice()[(usize)entry] = true;
+    try stackBlk.push(entry);
+    try stackEdge.push(0);
+    blocks := cfg.blocks.asSlice();
+    while (stackBlk.len() > 0) {
+      topIdx := stackBlk.len() - 1;
+      b := stackBlk.asSlice()[topIdx];
+      eIdx := stackEdge.asSlice()[topIdx];
+      succs := blocks[(usize)b].succs.asSlice();
+      if (eIdx < succs.len) {
+        stackEdge.asMutSlice()[topIdx] = eIdx + 1;
+        nxt := succs[eIdx];
+        nu := (usize)nxt;
+        if (nu < nBlocks && !visited.asSlice()[nu]) {
+          visited.asMutSlice()[nu] = true;
+          try stackBlk.push(nxt);
+          try stackEdge.push(0);
+        }
+      } else {
+        _ := stackBlk.pop();
+        _ := stackEdge.pop();
+        try post.push(b);
+      }
+    }
+  }
+  pSlice := post.asSlice();
+  rpo := try Vec<u32>.withCapacity(a, pSlice.len);
+  k: usize = pSlice.len;
+  while (k > 0) {
+    k = k - 1;
+    try rpo.push(pSlice[k]);
+  }
+  return .Ok(rpo);
+}
+
+// =================================================================================================
+// 4. Precomputation & Origin-Slot Compaction
+// =================================================================================================
+pub owned struct SolvedMeta {
+  pub nPlaces: usize,
+  pub nLoans: usize,
+  pub nOriginSlots: usize,
+  pub useSingleWord: bool,
+  pub slotToPlace: Vec<u32>,
+  /// Flat child origin-slot lists for every place (used when copying/returning whole structs).
+  pub placeDescSlotsStart: Vec<u32>,
+  pub placeDescSlotsLen: Vec<u32>,
+  pub placeDescSlots: Vec<u32>,
+  /// Direct child field place lists for every place (used for partial-move re-init restoration).
+  pub placeDirectFieldsStart: Vec<u32>,
+  pub placeDirectFieldsLen: Vec<u32>,
+  pub placeDirectFields: Vec<u32>,
+  pub rpo: Vec<u32>,
+};
+
+/// Assigns compact `originSlot` IDs to places that can hold loans and builds helper tables.
+pub fn prepareSolvedMeta(a: AllocRef, cfg: &mut BorrowCfg) -> Result<SolvedMeta, AllocError> {
+  nPlaces := cfg.places.len();
+  nLoans := cfg.loans.len();
+
+  // Ensure every place that appears as destination of a borrow/origin op or out-param has `canHoldLoan`.
+  nBlocks := cfg.blocks.len();
+  bi: usize = 0;
+  while (bi < nBlocks) {
+    ops := cfg.blocks.asSlice()[bi].ops.asSlice();
+    oi: usize = 0;
+    while (oi < ops.len) {
+      op := ops[oi];
+      markDst := match op.kind {
+        BorrowOpKind.BorrowShared => true,
+        BorrowOpKind.BorrowMut => true,
+        BorrowOpKind.BorrowTwoPhase => true,
+        BorrowOpKind.ReborrowShared => true,
+        BorrowOpKind.ReborrowMut => true,
+        BorrowOpKind.AssignOrigin => true,
+        BorrowOpKind.ClosurePack => true,
+        BorrowOpKind.EffectPack => true,
+        BorrowOpKind.StoreOutParam => true,
+        _ => false,
+      };
+      if (markDst && op.dstPlace != NO_PLACE) {
+        cfg.places.asMutSlice()[(usize)op.dstPlace].canHoldLoan = true;
+      }
+      if (op.kind == BorrowOpKind.ReborrowShared || op.kind == BorrowOpKind.ReborrowMut) {
+        if (op.srcPlace != NO_PLACE) {
+          cfg.places.asMutSlice()[(usize)op.srcPlace].canHoldLoan = true;
+        }
+      }
+      if (op.kind == BorrowOpKind.Move && op.dstPlace != NO_PLACE && op.srcPlace != NO_PLACE) {
+        if (cfg.places.asSlice()[(usize)op.srcPlace].canHoldLoan) {
+          cfg.places.asMutSlice()[(usize)op.dstPlace].canHoldLoan = true;
+        }
+      }
+      oi = oi + 1;
+    }
+    bi = bi + 1;
+  }
+
+  slotToPlace := Vec<u32>.new(a);
+  pi: usize = 0;
+  while (pi < nPlaces) {
+    pMut := cfg.places.asMutSlice();
+    if (pMut[pi].canHoldLoan) {
+      slot := (u32)slotToPlace.len();
+      pMut[pi].originSlot = slot;
+      try slotToPlace.push((u32)pi);
+    } else {
+      pMut[pi].originSlot = NO_SLOT;
+    }
+    pi = pi + 1;
+  }
+
+  // Build per-place storage-descendant origin-slot list and direct struct-field place list.
+  descStart := try Vec<u32>.withCapacity(a, nPlaces);
+  descLen := try Vec<u32>.withCapacity(a, nPlaces);
+  descSlots := Vec<u32>.new(a);
+  dfStart := try Vec<u32>.withCapacity(a, nPlaces);
+  dfLen := try Vec<u32>.withCapacity(a, nPlaces);
+  dfPlaces := Vec<u32>.new(a);
+
+  places := cfg.places.asSlice();
+  firstChild := cfg.placeFirstChild.asSlice();
+  nextSib := cfg.placeNextSibling.asSlice();
+
+  stack := Vec<u32>.new(a);
+  pi = 0;
+  while (pi < nPlaces) {
+    // Direct struct fields.
+    fStart := (u32)dfPlaces.len();
+    ch: u32 = firstChild[pi];
+    while (ch != NO_PLACE) {
+      if (places[(usize)ch].projKind == ProjKind.Field) {
+        try dfPlaces.push(ch);
+      }
+      ch = nextSib[(usize)ch];
+    }
+    try dfStart.push(fStart);
+    try dfLen.push((u32)dfPlaces.len() - fStart);
+
+    // Storage-descendant origin slots (same derefCount, skipping Deref edges).
+    dStart := (u32)descSlots.len();
+    stack.clear();
+    ch = firstChild[pi];
+    while (ch != NO_PLACE) {
+      if (places[(usize)ch].projKind != ProjKind.Deref) {
+        try stack.push(ch);
+      }
+      ch = nextSib[(usize)ch];
+    }
+    while (stack.len() > 0) {
+      cur: u32 = NO_PLACE;
+      if let .Some(v) = stack.pop() {
+        cur = v;
+      }
+      if (cur == NO_PLACE) {
+        break;
+      }
+      cNode := places[(usize)cur];
+      if (cNode.originSlot != NO_SLOT) {
+        try descSlots.push(cNode.originSlot);
+      }
+      sub: u32 = firstChild[(usize)cur];
+      while (sub != NO_PLACE) {
+        if (places[(usize)sub].projKind != ProjKind.Deref) {
+          try stack.push(sub);
+        }
+        sub = nextSib[(usize)sub];
+      }
+    }
+    try descStart.push(dStart);
+    try descLen.push((u32)descSlots.len() - dStart);
+    pi = pi + 1;
+  }
+
+  nSlots := slotToPlace.len();
+  rpo := try computeRpo(a, cfg);
+  single := nPlaces <= 64 && nLoans <= 64 && nSlots <= 64;
+  return .Ok(
+    (SolvedMeta){
+    .nPlaces = nPlaces,
+    .nLoans = nLoans,
+    .nOriginSlots = nSlots,
+    .useSingleWord = single,
+    .slotToPlace = slotToPlace,
+    .placeDescSlotsStart = descStart,
+    .placeDescSlotsLen = descLen,
+    .placeDescSlots = descSlots,
+    .placeDirectFieldsStart = dfStart,
+    .placeDirectFieldsLen = dfLen,
+    .placeDirectFields = dfPlaces,
+    .rpo = rpo,
+  }
+  );
+}
