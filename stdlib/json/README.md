@@ -130,7 +130,16 @@ Every matching property pattern applies in addition to an explicit
 Unsupported regex constructs such as Unicode property escapes yield
 `InvalidPattern`.
 
-Other dialects, formats and unevaluated keywords are outside this subset.
+### Evaluated children
+
+`unevaluatedItems` and `unevaluatedProperties` apply last, independently
+of keyword order. Successful adjacent subschemas contribute evaluated
+children, including references, matching `contains` elements and all
+passing `anyOf` branches. Failed branches and sibling subschemas do not
+leak annotations into one another. Annotations are collected only when a
+schema requests one of these checks.
+
+Other dialects and format assertions are outside this subset.
 Numeric checks use exact decimals, including in `const`, `enum` and
 `uniqueItems`. Uniqueness checks are pairwise. Use bounded
 inputs and trusted schemas when validating potentially large documents.
