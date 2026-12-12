@@ -148,8 +148,8 @@ Patterns compile once with [std.text.regex](../text/README.md#comparing-and-matc
 Use its supported syntax and semantics. Matching is unanchored by default.
 Every matching property pattern applies in addition to an explicit
 `properties` rule. `additionalProperties` applies only to unmatched keys.
-Unsupported regex constructs such as Unicode property escapes yield
-`InvalidPattern`.
+Unicode general category escapes such as `\p{Letter}` are supported.
+Unsupported regex constructs such as backreferences yield `InvalidPattern`.
 
 ### Evaluated children
 
