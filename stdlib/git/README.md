@@ -71,10 +71,71 @@ fn lookup<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, output: &'a mut [u8
 
 ## List remote references
 
-Supply the transport and authentication. For a Git smart HTTP service, send the `Git-Protocol: version=2` header on both requests and check HTTP status and response types before decoding.
+Use [the smart HTTP client](smart_http.vel) below or provide another transport. For a Git smart HTTP service, send the `Git-Protocol: version=2` header on both requests and check HTTP status and response types before decoding.
 
 1. Fetch `info/refs?service=git-upload-pack` under the repository URL. Call `remote.capabilities(body)`. The parser also accepts the raw v2 advertisement of a stateless upload-pack service.
 2. Call `remote.lsRefsRequest(a, caps, prefixes)`. Use an empty slice for all references. Servers can return extra names, so apply any required filtering locally. The request asks for symbolic targets, peeled IDs and unborn references where supported.
 3. POST the resulting bytes to `git-upload-pack` with content type `application/x-git-upload-pack-request`. Pass the decoded response body to `remote.nextRef(body, caps, &mut offset)` starting at zero. Read through `Ok(None)` to verify the terminating flush. Names and targets borrow the response body.
 
-The [packet module](pkt_line.vel) provides lower-level framing. The remote module handles discovery and listing only. It does not negotiate fetches, parse older protocol versions or follow redirects.
+The [packet module](pkt_line.vel) provides lower-level framing. Use [std.git.fetch](fetch.vel) to encode requests and decode replies independently of HTTP.
+
+## Fetch a pack over HTTPS
+
+The following read-only example fetches one commit at the remote HEAD. Link OpenSSL 3 with `-lssl -lcrypto` for HTTPS. A plain HTTP pool works for local test servers.
+
+```vel
+import std.git.smart_http { Service }
+import std.git.remote
+import std.git.refs { ObjectId }
+import std.git.pack { Limits }
+import std.git.objects
+import std.text
+import std.http
+import std.http.https
+import std.http.pool
+import std.mem.allocator { AllocRef }
+import std.io
+
+fn printHead(a: AllocRef, address: str, output: &mut [u8], temp: &mut [u8], delta: &mut [u8]) -> i32 {
+  client := https.pool(a, http.Options.defaults(), pool.Limits.defaults());
+  service := match Service.new(a, address) { .Ok(s) => s, .Err(_) => { return 1; }, };
+  caps := match service.discover(&mut client) { .Ok(c) => c, .Err(_) => { return 2; }, };
+  prefixes: [1]str = { "HEAD" };
+  listing := match service.lsRefs(&mut client, caps, prefixes[..]) {
+    .Ok(m) => m, .Err(_) => { return 3; },
+  };
+  offset: usize = 0;
+  head: Option<ObjectId> = .None;
+  while (true) {
+    row := match remote.nextRef(listing.body(), caps, &mut offset) {
+      .Ok(r) => r, .Err(_) => { return 4; },
+    };
+    match row {
+      .None => { break; },
+      .Some(r) => { if (text.eq(r.name, "HEAD")) head = r.object; },
+    };
+  }
+  wanted := match head { .Some(id) => id, .None => { return 5; }, };
+  wants: [1]ObjectId = { wanted };
+  haves: [1]ObjectId = {};
+  response := match service.fetchPack(&mut client, caps, wants[..], haves[..0], 1, 16777216) {
+    .Ok(r) => r, .Err(_) => { return 6; },
+  };
+  pack := match response.open(a, Limits.defaults(), output, temp, delta) {
+    .Ok(p) => p, .Err(_) => { return 7; },
+  };
+  obj := match pack.read(&wanted, output, temp, delta) {
+    .Ok(o) => o, .Err(_) => { return 8; },
+  };
+  commit := match objects.commit(obj) { .Ok(c) => c, .Err(_) => { return 9; }, };
+  io.println(commit.message);
+  return 0;
+}
+```
+
+`Service.new` takes the repository base URL without user info, query or fragment. The helper sends protocol v2 headers, checks status and response media types and rejects redirects and encoded responses. No authentication, cookies or credentials are added. To authenticate separately use `remote.lsRefsRequest`, `fetch.request` and your transport's header policy.
+
+- `caps.canFetch()` checks the fetch capability. A positive depth also requires `caps.canShallow()`. Use depth zero for the entire requested history. `haves` lets the server omit objects available locally. The client asks for self-contained packs, even for incremental requests.
+- `fetch.receive(a, caps, body, maxPackBytes)` and `service.fetchPack` reassemble the binary pack, discard progress, reject fatal sideband messages and record at most 65,536 shallow boundary IDs. `response.shallow()` borrows these IDs. Keep the response alive for the duration of any open pack.
+- Set the HTTP pool's body limit independently of the reassembled pack limit. Call `response.open` before trusting `response.packBytes()`. Verification checks content integrity. Verify expected IDs, ancestry and reference policy separately.
+- The implementation sends `done` in one round. Thin packs, deepen-relative updates, filtering, external packfile URIs and protocol v0/v1 fetches are unsupported.
