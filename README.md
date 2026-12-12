@@ -4,6 +4,7 @@
 
 ## Repository Layout
 
+- [`compiler_vel/`](compiler_vel/README.md) — self-hosted Vel compiler, bootstrap checks and benchmarks
 - `compiler/src/lang/` — `vel` language compiler, formatter (`vel fmt`), persistent analysis server (`--analyze-server`), task/build runner, and benchmark suite
 - `compiler/src/c/` — pure-C baseline compiler (`vel cc`) kept free of `vel`-specific features as an honest A/B reference
 - `compiler/src/backend/` & `compiler/src/driver/` — shared SSA IR, optimization passes, direct native backends/linkers (x86_64/ELF, AArch64/Mach-O, WebAssembly), and LLVM bitcode backend
