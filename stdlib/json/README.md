@@ -8,6 +8,39 @@ entries. `std.schema.json` reads or writes typed records directly. Use
 `JsonDoc.fromString(alloc, text)` copies already decoded string bytes into
 a single-node document.
 
+## Exact numbers
+
+`JsonDoc.parse` keeps the original spelling of every number in the document.
+`stringify` reproduces it, including trailing zeros, negative zero and large
+exponents. Use `doc.asNumber(id)` for a borrowed `std.json.Number`, or
+`Number.parse(text)` for an independent view of a strict JSON number token.
+Keep the source alive and unchanged while using a view.
+
+```vel
+import std.json { Number }
+import std.mem.allocator { AllocRef }
+
+fn exactCents(a: AllocRef, input: str) -> bool {
+  amount := match Number.parse(input) { .Ok(n) => n, .Err(_) => { return false; }, };
+  cent := match Number.parse("0.01") { .Ok(n) => n, .Err(_) => { return false; }, };
+  return match amount.multipleOf(a, &cent) { .Ok(v) => v, .Err(_) => false, };
+}
+```
+
+- `number.source()` borrows the token. `compare(&other)` returns -1, 0 or 1
+  in mathematical order. `isInteger()`, `asI64()` and `asU64()` on a number
+  recognize mathematically integral values including `1.0` and `10e-1`.
+  Integer conversion fails on fractions and overflow.
+- `multipleOf(alloc, &divisor)` uses decimal integer arithmetic with storage
+  proportional to significand sizes. It returns false for a nonpositive
+  divisor. Long division can take quadratic time in significand length.
+- `JsonDoc.asI64`, `JsonDoc.asU64` and the integer fields of `std.json.typed`
+  require integer token syntax. Unsigned fields support the full u64 range.
+  The existing node kinds are preserved. Plain integers fitting i64 use
+  `Int`. Other numbers use `Float`, even when their mathematical value is
+  integral. `asF64` is an approximation and returns None on overflow.
+  Raw `floatVal` can hold infinity. Use `asNumber` for exact arithmetic.
+
 ## std.json.pointer
 
 Use `pointer.resolve(alloc, &doc, "/services/0/name")` for an RFC 6901
@@ -51,7 +84,7 @@ Supported draft 2020-12 keywords include the following.
   `maxItems`, `uniqueItems`
 - `pattern`, plus `minLength` and `maxLength` counting Unicode scalar values
 - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and
-  `multipleOf` with a positive integral divisor representable as i64
+  `multipleOf` with any positive decimal divisor
 - `$schema` for the 2020-12 dialect, root `$id`, `$defs`, `$ref`, `$anchor`,
   `$comment`, `title`,
   `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`.
@@ -98,6 +131,6 @@ Unsupported regex constructs such as Unicode property escapes yield
 `InvalidPattern`.
 
 Other dialects, formats and unevaluated keywords are outside this subset.
-The numeric model is i64 and f64. Comparisons use the parsed numbers, so
-decimal inputs can round. Uniqueness checks are pairwise. Use bounded
+Numeric checks use exact decimals, including in `const`, `enum` and
+`uniqueItems`. Uniqueness checks are pairwise. Use bounded
 inputs and trusted schemas when validating potentially large documents.
