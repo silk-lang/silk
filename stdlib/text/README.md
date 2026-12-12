@@ -50,3 +50,12 @@ done
 ```
 
 The runners check grapheme, word, sentence, line break and normalization test rows, bidi character tests and every direction selected by each bidi class test. Use verified fixture files only.
+
+## Comparing and matching text
+
+`std.text.edit_distance` exports `levenshtein`, `optimalStringAlignment` and `damerauLevenshtein`. Each takes an allocator and two strings and counts edits of Unicode scalars. The latter two count adjacent swaps. Only the unrestricted Damerau distance permits editing an already swapped pair. Suffix a name with `Bytes` for binary input. The dynamic program takes quadratic time, linear storage in the shorter byte length, and no heap allocation when at most 64 bytes remain on the shorter side after trimming shared ends.
+
+`std.text.regex` and `std.text.glob` both offer `matches(alloc, pattern, text)` and `compile(alloc, pattern)`. Errors distinguish malformed input, unsupported constructs, resource limits and allocation failure. Neither normalizes or case-folds text.
+
+- Regex is an unanchored, ordered Thompson NFA over Unicode scalars. Reuse a pattern with `pattern.test(alloc, text)` or `pattern.find(alloc, text)`. Matches have byte offsets `start` and `end`. The grammar includes alternation, grouping, character ranges, anchors, word boundaries, decimal counted repetitions and greedy or lazy quantifiers. Word and digit escapes use ASCII. Lookaround, backreferences, Unicode property escapes, flags and capture extraction are outside this subset. The compiler limits nesting to 64 and instructions and ranges to 16,384 each. The matcher keeps the first thread at a given instruction and input offset, so empty alternatives inside repetitions can differ from backtracking engines.
+- Globs match complete paths, including dotfiles by default. A compiled pattern supports `pattern.matches(path, Dots.Hide)` or `pattern.matchesWith(path, dots, Separators.SlashOrBackslash)`. Use `*` and `?` within a component, `**` as a whole component, classes such as `[!a-z]`, nested brace lists and leading `!` for negation. Hidden entries require a literal leading dot in hide mode. A class cannot consume a separator. Extglobs and brace ranges are unsupported. Compilation caps expansion at 16 brace decisions per branch, 4,096 total segments and 65,536 bytes. Matching a compiled glob allocates nothing.
