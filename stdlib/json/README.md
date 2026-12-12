@@ -87,7 +87,7 @@ Supported draft 2020-12 keywords include the following.
 - `pattern`, plus `minLength` and `maxLength` counting Unicode scalar values
 - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and
   `multipleOf` with any positive decimal divisor
-- `$schema` for the 2020-12 dialect, `$id`, `$defs`, `$ref`, `$anchor`,
+- `$schema` for the 2020-12 dialect, `$vocabulary`, `$id`, `$defs`, `$ref`, `$anchor`,
   `$dynamicRef`, `$dynamicAnchor`, `$comment`, `title`,
   `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`.
   Annotations do not change the instance.
@@ -162,11 +162,39 @@ passing `anyOf` branches. Failed branches and sibling subschemas do not
 leak annotations into one another. Annotations are collected only when a
 schema requests one of these checks.
 
+### Offline meta-schemas and custom dialects
+
+`std.json.schema_metas.documents()` supplies nine [official 2020-12
+meta-schemas](LICENSE-json-schema) with static JSON sources. They can be
+used to validate schemas as data, including recursive schema positions.
+
+```vel
+import std.json.schema { Schema, SchemaError }
+import std.json.schema_metas
+import std.mem.allocator { AllocRef }
+
+fn meta(a: AllocRef) -> Result<Schema, SchemaError> {
+  docs := schema_metas.documents();
+  ref := "{\"$ref\":\"https://json-schema.org/draft/2020-12/schema\"}";
+  return Schema.parseWithResources(a, ref, docs.resources[..]);
+}
+```
+
+A custom `$schema` may select an explicitly supplied resource by its absolute
+retrieval URI or absolute `$id`. The resource must declare the 2020-12 dialect.
+Its `$vocabulary` selects active keyword groups. Required unknown vocabularies
+are rejected. Optional unknown vocabularies are ignored. A supported vocabulary
+is enabled even if marked optional. Include any referenced official documents in
+the supplied resources. The validator uses this declaration to select keywords.
+To apply additional assertions in a custom meta-schema, validate the schema
+document as data separately.
+
 ### String formats
 
 `Schema.validate` treats format names as annotations by default.
 Use `validateWithOptions` to check recognized formats on string instances.
-Unknown format names remain annotations.
+Unknown format names remain annotations. A custom dialect that selects the
+format assertion vocabulary forces checks and rejects unknown format names.
 
 ```vel
 import std.json { JsonDoc }
@@ -190,7 +218,7 @@ No check looks up a host or fetches a resource.
 ### Limits and verification
 
 See the [optional conformance runner](../../tools/json/README.md).
-Other dialects and custom vocabularies are outside this subset.
+Earlier drafts and cross-draft references are outside this subset.
 Numeric checks use exact decimals, including in `const`, `enum` and
 `uniqueItems`. Uniqueness checks are pairwise. Use bounded
 inputs and trusted schemas when validating potentially large documents.
