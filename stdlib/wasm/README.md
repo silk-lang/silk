@@ -9,10 +9,13 @@ The [working example](../../examples/wasm_bridge/) compiles a freestanding Vel g
 | [`std.wasm.handles`](handles.vel) | Guest and host | Generation-checked keys into caller-owned slots |
 | [`std.wasm.async_bridge`](async_bridge.vel) | Guest and host | Deferred completion, cancellation, stream credit and polling |
 | [`std.wasm.trace_bridge`](trace_bridge.vel) | Guest and host | Explicit trace contexts and completed span records |
+| [`std.wasm.memory`](memory.vel) | Freestanding wasm32 guest | Optional linker support for compiler-generated memory operations |
 | [`std.wasm.trace_host`](trace_host.vel) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
 | [`std.wasm.bindgen`](bindgen.vel) | Native host | Generate a TypeScript `GuestExports` interface |
 
 The first five modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
+
+When linking LLVM objects directly with `wasm-ld` and no C library, add `import std.wasm.memory` at the guest root. This supplies `memset`, `memcpy`, `memmove` and `memcmp` for operations like clearing slot arrays on the stack. Omit the import if the linker already has these symbols. Leave these unchecked functions out of the module's public exports.
 
 ## Wire format
 

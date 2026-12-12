@@ -15,9 +15,17 @@ wasm-ld --no-entry --export=requestPtr --export=replyPtr --export=capacity \
 node examples/wasm_bridge/host.mjs "$work/guest.wasm"
 ```
 
-The current Vel direct backend targets native machines. The automatic freestanding link expects `main`, so this library module uses LLVM object emission and explicit exports. Keep large scratch buffers in static memory for this single-threaded example. Aggregate initialization on the stack can require a separate C runtime `memset` symbol on this target.
+The current Vel direct backend targets native machines. The automatic freestanding link expects `main`, so this library module uses LLVM object emission and explicit exports. The guest imports `std.wasm.memory` to supply compiler-generated memory operations without linking a C library.
 
 The [guest](guest.vel) exposes fixed request and reply buffers and bounds-checks lengths before slicing. The [host](host.mjs) verifies Unicode, embedded zero bytes, malformed payloads and a full buffer. It then resolves deferred calls in reverse order across an event-loop turn and checks cancellation, stale keys and trace propagation. No WASI runtime or npm packages are needed.
+
+To check the memory helpers themselves, link a separate test module and compare its results with JavaScript typed arrays. Keep these raw address exports out of the application module.
+
+```sh
+wasm-ld --no-entry --export=memset --export=memcpy --export=memmove --export=memcmp \
+  "$work/objects"/*.o -o "$work/memory.wasm"
+node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
+```
 
 ## Generate TypeScript declarations
 

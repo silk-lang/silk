@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 const bytes = await readFile(process.argv[2] || 'guest.wasm')
 const { instance } = await WebAssembly.instantiate(bytes)
 const guest = instance.exports
+for (const name of ['memset', 'memcpy', 'memmove', 'memcmp']) assert.equal(guest[name], undefined)
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const request = () => new DataView(guest.memory.buffer, guest.requestPtr(), guest.capacity())
