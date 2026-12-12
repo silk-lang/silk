@@ -5,13 +5,14 @@ The [working example](../../examples/wasm_bridge/) compiles a freestanding Vel g
 | Import | Runs in | Purpose |
 | --- | --- | --- |
 | [`std.wasm.bridge`](bridge.vel) | Guest and host | Checked positional wire format and result headers |
+| [`std.wasm.codec`](codec.vel) | Guest and host | Reflection-driven positional record codecs |
 | [`std.wasm.handles`](handles.vel) | Guest and host | Generation-checked keys into caller-owned slots |
 | [`std.wasm.async_bridge`](async_bridge.vel) | Guest and host | Deferred completion, cancellation, stream credit and polling |
 | [`std.wasm.trace_bridge`](trace_bridge.vel) | Guest and host | Explicit trace contexts and completed span records |
 | [`std.wasm.trace_host`](trace_host.vel) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
 | [`std.wasm.bindgen`](bindgen.vel) | Native host | Generate a TypeScript `GuestExports` interface |
 
-The first four modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
+The first five modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
 
 ## Wire format
 
@@ -24,6 +25,25 @@ Create a `WireReader.new(input)` or `WireWriter.new(output)` with a caller-owned
 - With `cap == 0`, the second and third words can represent a scalar's low and high bits or a handle's slot and generation. Use the function's ABI to distinguish the representations. For a byte payload use `header.payload(memory)`, which checks the entire capacity, rejects nonempty null ranges and returns the populated prefix. Empty payloads use three zero words.
 
 The application owns storage. Header and handle copies never allocate or release memory. Keep a payload alive while it is queued. Copy guest results before the next call if buffers are shared. Do not hold a JS view across memory growth. Reject out-of-bounds inputs before building a guest slice. The example has the guest choose both addresses so the host supplies only a checked length.
+
+## Typed records
+
+Use `codec.encodeInto(&value, output)` for the written prefix length and `codec.decode(input, &mut value)` to decode exactly one complete value. Decoding commits to the destination only on success. Strings borrow the input. Discard partial output on encoding failure. For concatenated values, `codec.readValue` and `codec.writeValue` operate on existing cursors. Discard the cursor and partially decoded data if either fails.
+
+Define Copy records with **public fields** and fixed-width numeric types. Reflection walks fields in declaration order without native alignment or padding. Arrays contain consecutive elements with no count. An option adds a one-byte boolean, followed by its value for Some. Other enums use a u32 zero-based declaration index followed by the active payload, regardless of explicit native discriminants. Reordering fields or variants changes the wire contract. Use `u32` for a wasm32 size on both sides to avoid differences in native pointer width.
+
+```vel
+import std.wasm.codec
+import std.wasm.bridge { WireError }
+
+struct Packet { pub sequence: u32, pub payload: str }
+
+fn roundTrip(input: &[u8], output: &mut [u8]) -> Result<usize, WireError> {
+  packet: Packet = {};
+  try codec.decode(input, &mut packet);
+  return codec.encodeInto(&packet, output);
+}
+```
 
 ## Resources and asynchronous results
 
