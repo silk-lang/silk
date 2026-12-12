@@ -91,6 +91,8 @@ Supported draft 2020-12 keywords include the following.
   `$dynamicRef`, `$dynamicAnchor`, `$comment`, `title`,
   `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`.
   Annotations do not change the instance.
+- `format`, `contentEncoding`, `contentMediaType`, `contentSchema`. The
+  validator checks keyword shapes and leaves encoded content untouched.
 
 ### References and patterns
 
@@ -160,7 +162,35 @@ passing `anyOf` branches. Failed branches and sibling subschemas do not
 leak annotations into one another. Annotations are collected only when a
 schema requests one of these checks.
 
-Other dialects and format assertions are outside this subset.
+### String formats
+
+`Schema.validate` treats format names as annotations by default.
+Use `validateWithOptions` to check recognized formats on string instances.
+Unknown format names remain annotations.
+
+```vel
+import std.json { JsonDoc }
+import std.json.schema { Schema, SchemaError, ValidationOptions }
+import std.mem.allocator { AllocRef }
+
+fn checkFormats(a: AllocRef, schema: &Schema, doc: &JsonDoc) -> Result<bool, SchemaError> {
+  options: ValidationOptions = { .assertFormats = true };
+  return schema.validateWithOptions(a, doc, options);
+}
+```
+
+Use `std.json.schema_format.known(name)` and `check(a, name, value)` for
+individual strings. Supported names include `date`, `time`, `date-time`,
+`duration`, `email`, `idn-email`, `hostname`, `idn-hostname`, `ipv4`, `ipv6`,
+`uri`, `uri-reference`, `iri`, `iri-reference`, `uri-template`, `uuid`,
+`json-pointer`, `relative-json-pointer` and `regex`. Regex checks use
+the syntax accepted by `std.text.regex`. Hostnames use [IDNA2008](../text/IDNA.md).
+No check looks up a host or fetches a resource.
+
+### Limits and verification
+
+See the [optional conformance runner](../../tools/json/README.md).
+Other dialects and custom vocabularies are outside this subset.
 Numeric checks use exact decimals, including in `const`, `enum` and
 `uniqueItems`. Uniqueness checks are pairwise. Use bounded
 inputs and trusted schemas when validating potentially large documents.
