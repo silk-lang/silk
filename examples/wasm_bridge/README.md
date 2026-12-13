@@ -1,6 +1,6 @@
 # Vel guest and Node.js host
 
-This example uses [the WebAssembly standard library](../../stdlib/wasm/). Run from the repository root with Node.js and the [self-hosted compiler](../../compiler_vel/README.md) on your path.
+This example uses [the WebAssembly standard library](../../stdlib/wasm/). Run from the repository root with Node.js and the [self-hosted compiler](../../compiler/README.md) on your path.
 
 ## Direct Wasm32
 
@@ -30,9 +30,9 @@ vel --stdlib "$PWD/stdlib" --root stdlib/wasm \
 node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
 ```
 
-## Stage 0 with LLVM
+## LLVM
 
-With the Silk-built stage 0 compiler as `vel`, use LLVM and `wasm-ld` to choose the guest exports. Stage 0 writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
+Use LLVM and `wasm-ld` to choose the guest exports. Vel writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
 
 ```sh
 set -e

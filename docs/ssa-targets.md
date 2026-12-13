@@ -7,7 +7,7 @@ optimizations disabled. LLVM runs its own optimization pipeline.
 
 ## Where to add a transformation
 
-1. Put the loop match and its legality checks in `compiler_vel/src/backend/ssa_idioms.vel`.
+1. Put the loop match and its legality checks in `compiler/src/backend/ssa_idioms.vel`.
    For example, `streamReduction` proves bounds for every input and keeps a
    scalar tail. Use the function's address width for arithmetic and the
    explicit target for instruction availability.

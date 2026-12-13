@@ -4,7 +4,7 @@
 
 ## Repository Layout
 
-- [`compiler_vel/`](compiler_vel/README.md) — self-hosted Vel compiler, bootstrap checks and benchmarks
+- [`compiler/`](compiler/README.md) — self-hosted Vel compiler, bootstrap checks and benchmarks
 - `compiler/src/lang/` — `vel` language compiler, formatter (`vel fmt`), persistent analysis server (`--analyze-server`), task/build runner, and benchmark suite
 - `compiler/src/c/` — pure-C baseline compiler (`vel cc`) kept free of `vel`-specific features as an honest A/B reference
 - `compiler/src/backend/` & `compiler/src/driver/` — shared SSA IR, optimization passes, direct native backends/linkers (x86_64/ELF, AArch64/Mach-O, WebAssembly), and LLVM bitcode backend
@@ -25,7 +25,7 @@ curl -fsSL https://releases.silklang.org/install.sh | sh
 curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --latest
 
 # A specific ID from releases.json
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 359-4ffc44502c07
 ```
 
 Add `$HOME/.vel/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.vel/versions`, and switches the `vel` symlink. Set `VEL_HOME` to change the install directory.
@@ -36,23 +36,24 @@ Each push to `main` builds the self-hosted Vel compiler on Linux and macOS with 
 
 To change the default or roll back, open **Actions → Pin release → Run workflow** on `main` and enter an ID from `releases.json`. Publishing never changes the pin.
 
-The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/release.yml) runs `vel task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses a known compiler and archive checksum from `pin.yml` to run `vel task pin` even if the current compiler fails to build.
+The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/release.yml) runs `vel task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses the checksum-pinned bootstrap compiler from `tools/build-stage0.sh` to run `vel task pin` even if the current compiler fails to build.
 
 ## Building `vel`
 
-Requires the Silk toolchain (`silk`):
+Vel builds itself. On Linux x86-64 or Apple Silicon macOS, install Clang
+and LLVM, then run these commands from the repository root.
 
 ```sh
-cd compiler && silk build --release
+tools/build-vel.sh
+./build/release/vel --help
 ```
 
-This builds the compiler binary at `build/<target>/release/vel` (for example, `build/x86_64-unknown-linux-gnu/release/vel`).
+This downloads the checksum-pinned Vel bootstrap into `build/stage0` and
+builds `vel` and `vel-lsp` in `build/release`. To use an existing compatible
+compiler offline, run `tools/build-vel.sh /path/to/vel`.
 
-To also build the companion Vel + C language server (`vel-lsp`) alongside `vel`:
-
-```sh
-cd compiler && silk task build-lsp --release
-```
+See [the compiler guide](compiler/README.md) for the three-stage bootstrap,
+test suites and benchmark commands.
 
 ## Using `vel`
 
@@ -60,15 +61,15 @@ cd compiler && silk task build-lsp --release
 
 ```sh
 # Single-file build
-./build/<target>/release/vel -O2 -o /tmp/vel-hello examples/hello/main.vel
+./build/release/vel -O2 -o /tmp/vel-hello examples/hello/main.vel
 /tmp/vel-hello
 
 # Multi-module build with explicit root, cache dir, and cache trace
-./build/<target>/release/vel --root examples/pipeline --cache-dir /tmp/vel-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel
+./build/release/vel --root examples/pipeline --cache-dir /tmp/vel-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel
 
 # Select backend explicitly (direct or llvm)
-./build/<target>/release/vel --backend=direct -O0 -o /tmp/app main.vel
-./build/<target>/release/vel --backend=llvm -O2 -o /tmp/app main.vel
+./build/release/vel --backend=direct -O0 -o /tmp/app main.vel
+./build/release/vel --backend=llvm -O2 -o /tmp/app main.vel
 ```
 
 ### Preprocessor-free C interop (`import c`, mixed `.vel` + `.c`, `export fn`)
@@ -77,7 +78,7 @@ cd compiler && silk task build-lsp --release
 
 ```sh
 # Compile mixed .vel + .c together and emit a C header for exported Vel symbols
-./build/<target>/release/vel --root examples/c_interop --emit-header /tmp/vel_exports.h -O2 -o /tmp/vel-cinterop examples/c_interop/main.vel examples/c_interop/mylib.c
+./build/release/vel --root examples/c_interop --emit-header /tmp/vel_exports.h -O2 -o /tmp/vel-cinterop examples/c_interop/main.vel examples/c_interop/mylib.c
 /tmp/vel-cinterop
 ```
 
@@ -185,11 +186,11 @@ For a package project, open the directory containing `vel.toml` as the workspace
 `vel-lsp` is a dual Vel (`.vel`) + C (`.c`/`.h`) LSP 3.17 server written in Vel (`lsp/`) and backed by the persistent `vel --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Vel modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
 
 ```sh
-# Build both vel and vel-lsp into build/<target>/release/
-cd compiler && silk task build-lsp --release
+# Build both vel and vel-lsp into build/release/
+tools/build-vel.sh
 
 # Launch over stdio (invoked by your editor)
-./build/<target>/release/vel lsp
+./build/release/vel lsp
 
 # Optional CLI flags (supported by `vel lsp` and `vel-lsp` directly):
 #   --vel <path>       compiler binary path (or VEL_BIN env var)
@@ -207,7 +208,7 @@ cd compiler && silk task build-lsp --release
     callback = function()
       vim.lsp.start({
         name = "vel-lsp",
-        cmd = { "/path/to/build/<target>/release/vel", "lsp" },
+        cmd = { "/path/to/build/release/vel", "lsp" },
         root_dir = vim.fs.root(0, { "vel.toml", "tasks.vel", "compile_commands.json", ".git" }),
       })
     end,
@@ -216,7 +217,7 @@ cd compiler && silk task build-lsp --release
 - **Helix** (`languages.toml`):
   ```toml
   [language-server.vel-lsp]
-  command = "/path/to/build/<target>/release/vel"
+  command = "/path/to/build/release/vel"
   args = ["lsp"]
   ```
 - **VS Code / generic LSP clients**: configure the server command as `vel` with args `["lsp"]` (or invoke `vel-lsp` directly with `--vel /path/to/vel`) for `.vel`, `.c`, and `.h` files.
@@ -226,8 +227,8 @@ cd compiler && silk task build-lsp --release
 Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
 
 ```sh
-./build/<target>/release/vel cc -O2 -o /tmp/hello hello.c
-./build/<target>/release/vel cc --backend=llvm -O2 -o /tmp/hello hello.c
+./build/release/vel cc -O2 -o /tmp/hello hello.c
+./build/release/vel cc --backend=llvm -O2 -o /tmp/hello hello.c
 ```
 
 ## Running Benchmarks
@@ -237,12 +238,13 @@ The opt-in 61-module, 30-scenario warm-edit benchmark suite (`BenchVel`) compare
 ```sh
 # Default: runs both direct and llvm backends vs vel cc, clang+ninja, silk, and rust at -O0
 # and prints a unified side-by-side comparison table + summary footer
-cd compiler && silk task bench-vel --release
+build/release/vel --root compiler/src --stdlib stdlib --backend=llvm -O2 -o build/bench-vel compiler/src/bench_vel.vel
+build/bench-vel
 
 # Single-backend runs
-cd compiler && silk task bench-vel --release -- --backend=direct
-cd compiler && silk task bench-vel --release -- --backend=llvm
+build/bench-vel --backend=direct
+build/bench-vel --backend=llvm
 
 # Optimized (-O2) run across all 5 compilers (combinable with --backend=...)
-cd compiler && silk task bench-vel --release -- --opt=O2
+build/bench-vel --opt=O2
 ```
