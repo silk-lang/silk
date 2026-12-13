@@ -1,0 +1,54 @@
+# Sharing SIMD optimizations in Vel
+
+The Vel and C direct frontends pass an explicit `SsaTarget` into
+`ssa_pipeline.prepareWithData`. The Wasm frontend selects scalar or SIMD
+mode in `prepareWasm`. The generic entry point keeps target-specific
+optimizations disabled. LLVM runs its own optimization pipeline.
+
+## Where to add a transformation
+
+1. Put the loop match and its legality checks in `compiler_vel/src/backend/ssa_idioms.vel`.
+   For example, `streamReduction` proves bounds for every input and keeps a
+   scalar tail. Use the function's address width for arithmetic and the
+   explicit target for instruction availability.
+2. Describe the computation with ordinary SSA instructions when possible.
+   For a shared SIMD intrinsic, document the lane and overflow rules in
+   `ssa_function.vel`, check its shape in `ssa_verification.vel`, and update
+   `ssa_text.vel` and `ssa_value_numbering.vel`.
+3. Supply the instruction selection in each participating emitter. On
+   AArch64, also list supported operations in `aarch64_frame/types.vel` so
+   the allocator and emitter agree about vector registers.
+4. Gate the transformation before mutating the graph. Use a scalar fallback
+   when a target lacks a lowering. Preserve feature checks for optional
+   instructions and update fragment cache keys for changed output.
+
+## Example lowerings
+
+| SSA operation | x86-64 | AArch64 NEON | Wasm SIMD |
+|---|---|---|---|
+| `DotI16Pairs` | `PMADDWD` | `SMULL`, `SMULL2`, `ADDP` | `i32x4.dot_i16x8_s` |
+| `EqualMaskI32` and `GreaterMaskI32` | `PCMPEQD`, `PCMPGTD` | `CMEQ`, `CMGT` | Uses ordinary vector comparisons instead |
+| `SwizzleBytes` | Uses a restricted arithmetic mapping for hex | `TBL` | `i8x16.swizzle` |
+
+For the dot product, the two inputs each contain eight signed halfwords.
+Adjacent products sum modulo 2³² into four words. The pair of products
+`(-32768)² + (-32768)²` must produce `0x80000000`. The ARM emitter keeps
+both inputs intact until it has multiplied the high half, even when the
+result shares a register with an input.
+
+At `-O3` the ARM path also enables scanning, guarded sums, prefix reductions,
+memory forwarding, late stack promotion and switch threading. SSE2-specific
+strategies, including sign correction for unsigned halfword multiplication,
+remain local to x86-64.
+
+## Inspect the generated ARM code on Linux
+
+With a rebuilt compiler in `$VEL` and LLVM tools on the path, the following
+commands compile the existing native probe without a Mac SDK.
+
+```sh
+src=examples/bench/x86/guard
+"$VEL" --stdlib stdlib --root "$src" --target aarch64-apple-darwin \
+  --backend=direct -O3 --no-cache -c "$src/probe.vel" -o /tmp/vel-probe.o
+llvm-objdump -d --disassemble-symbols=_dotSigned /tmp/vel-probe.o
+```

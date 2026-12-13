@@ -1,6 +1,38 @@
 # Vel guest and Node.js host
 
-This example uses [the WebAssembly standard library](../../stdlib/wasm/). It requires Vel with LLVM, `wasm-ld` and Node.js. Run from the repository root. Use a fresh object directory so another build's objects cannot enter the module.
+This example uses [the WebAssembly standard library](../../stdlib/wasm/). Run from the repository root with Node.js and the [self-hosted compiler](../../compiler_vel/README.md) on your path.
+
+## Direct Wasm32
+
+```sh
+set -e
+work=$(mktemp -d)
+vel --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
+  --backend=direct --target wasm32-unknown-unknown -O3 \
+  -o "$work/guest.wasm" examples/wasm_bridge/guest.vel
+node examples/wasm_bridge/host.mjs "$work/guest.wasm"
+```
+
+Direct links a freestanding core module in process. It exposes memory, `main` when present, and explicit `export` functions from the entry module. Functions imported from dependencies remain internal to the module, including the raw memory helpers. At `-O3` the compiler enables SIMD128. Pass `-mno-simd128` for an engine without SIMD. Use LLVM for WASI, Wasm64, relocatable objects, mixed C inputs, debug info or threads.
+
+For throughput, `-O3` can generate extra lookup tables and expand loops whose branches depend on a known iteration count. These optimizations can increase download size even with SIMD disabled. Use `-Os` or `-Oz` when module size matters most.
+
+The [guest](guest.vel) exposes fixed request and reply buffers and bounds-checks lengths before slicing. The [host](host.mjs) verifies Unicode, embedded zero bytes, malformed payloads and a full buffer. It then resolves deferred calls in reverse order across an event-loop turn and checks cancellation, stale keys and trace propagation. No WASI runtime or npm packages are needed.
+
+The host pulls a countdown stream two items at a time. The guest only advances while the host has granted credit and the previous delivery has been consumed. A pending or deferred reply is a 16-byte result header. A stream delivery appends a 4-byte status for an item, stream end, error or batch boundary.
+
+To check the memory helpers themselves, link a separate test module and compare its results with JavaScript typed arrays. Keep these raw address exports out of the application module.
+
+```sh
+vel --stdlib "$PWD/stdlib" --root stdlib/wasm \
+  --backend=direct --target wasm32-unknown-unknown -O3 \
+  -o "$work/memory.wasm" stdlib/wasm/memory.vel
+node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
+```
+
+## Stage 0 with LLVM
+
+With the Silk-built stage 0 compiler as `vel`, use LLVM and `wasm-ld` to choose the guest exports. Stage 0 writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
 
 ```sh
 set -e
@@ -14,20 +46,6 @@ wasm-ld --no-entry --export=requestPtr --export=replyPtr --export=capacity \
   --export=countdown --export=pull --export=advance \
   --export=traceChild "$work/objects"/*.o -o "$work/guest.wasm"
 node examples/wasm_bridge/host.mjs "$work/guest.wasm"
-```
-
-The current Vel direct backend targets native machines. The automatic freestanding link expects `main`, so this library module uses LLVM object emission and explicit exports. The guest imports `std.wasm.memory` to supply compiler-generated memory operations without linking a C library.
-
-The [guest](guest.vel) exposes fixed request and reply buffers and bounds-checks lengths before slicing. The [host](host.mjs) verifies Unicode, embedded zero bytes, malformed payloads and a full buffer. It then resolves deferred calls in reverse order across an event-loop turn and checks cancellation, stale keys and trace propagation. No WASI runtime or npm packages are needed.
-
-The host pulls a countdown stream two items at a time. The guest only advances while the host has granted credit and the previous delivery has been consumed. A pending or deferred reply is a 16-byte result header. A stream delivery appends a 4-byte status for an item, stream end, error or batch boundary.
-
-To check the memory helpers themselves, link a separate test module and compare its results with JavaScript typed arrays. Keep these raw address exports out of the application module.
-
-```sh
-wasm-ld --no-entry --export=memset --export=memcpy --export=memmove --export=memcmp \
-  "$work/objects"/*.o -o "$work/memory.wasm"
-node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
 ```
 
 ## Generate TypeScript declarations

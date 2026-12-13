@@ -57,8 +57,11 @@ import backend.ssa_inline {
 import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_pipeline as ssa_pipeline
-import backend.ssa_pipeline { Level, Skipped }
+import backend.ssa_pipeline { Level, Skipped, SsaTarget }
 import backend.ssa_verification as ssa_verification
+import backend.wasm_inline as WI
+import backend.wasm_emission as WE
+import backend.wasm_object as WO
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_emit as x86_emit
 import backend.x86_frame as x86_frame
@@ -827,6 +830,40 @@ fn specializeBodyKey(
   return .Ok(true);
 }
 
+// A slice parameter has a stable pointer/length ABI even if its element
+// changes size. Indexing the slice embeds that stride in the body. The
+// nominal signature and field read set can both stay unchanged.
+fn hashSliceStrides(
+  key: &mut BodyCacheKey,
+  visited: &mut Vec<u32>,
+  types: &TypeArena,
+  target: &CTarget,
+  signature: TypeId,
+) -> Result<bool, AllocError> {
+  const fnType := types.node(types.unbrandValue(signature));
+  if (fnType.kind != TypeKind.Function) { return .Ok(true); }
+  const params := fnType.params.asSlice();
+  visited.clear();
+  stream := ContentHash.stream();
+  for (i: usize = 0; i < params.len; i++) {
+    // Lifetime applications may wrap either the slice or the reference.
+    const ty := types.unbrandValue(params[i]);
+    const param := types.node(ty);
+    const inner := param.kind == TypeKind.Ref ? types.unbrandValue(param.inner) : ty;
+    const node := types.node(inner);
+    if (node.kind != TypeKind.Tag) { continue; }
+    const rec := types.tagRecord(node.tag);
+    if (rec.isSliceFatPtr) { try hashArgumentLayout(&mut stream, visited, types, target, rec.sliceElemTy); }
+  }
+  if (visited.len() != 0) {
+    stream.appendStr("vel-slice-layout-v1");
+    stream.appendWord(key.tokensDigest.high, 8);
+    stream.appendWord(key.tokensDigest.low, 8);
+    key.tokensDigest = stream.finish();
+  }
+  return .Ok(true);
+}
+
 /// Computes the canonical `BodyCacheKey` for one function definition in a TU.
 pub fn computeBodyKey(
   unitChunks: &[u32],
@@ -1223,6 +1260,8 @@ pub enum UnitBackend : u8 {
   Direct,
   /// SSA functions and data objects handed to `lang.llvm_codegen` (`ssa_llvm` -> libLLVM/Clang).
   Llvm,
+  /// Direct WebAssembly shares whole-unit SSA collection with LLVM.
+  Wasm,
 };
 
 /// Per-unit code generation configuration (§6.2 items 10–11, §6.3, §7 M6).
@@ -1239,10 +1278,19 @@ pub struct UnitCodegenConfig {
   pub emitDebug: bool,
   /// Resolved x86-64 ISA feature bitmask (`x86_frame.feat*`, `0` = strict baseline SSE2 default).
   pub x86Features: u64,
+  pub wasmSimd: bool,
   pub emitSeenTable: bool,
 };
 
 impl UnitCodegenConfig {
+  /// LLVM and direct Wasm both collect SSA before encoding a whole unit.
+  pub fn stagesSsa(self: &Self) -> bool { return self.backend != UnitBackend.Direct; }
+
+  /// Keep the existing native and LLVM cache namespaces stable.
+  pub fn cacheTag(self: &Self) -> u8 {
+    return match self.backend { UnitBackend.Direct => 0, UnitBackend.Llvm => 2, UnitBackend.Wasm => 3 };
+  }
+
   /// The direct-backend configuration for `level`: `Level.O0` keeps the M4 per-body path;
   /// `Speed`/`Size` inline with the matching budget and fold identical functions.
   pub fn forLevel(level: Level) -> UnitCodegenConfig {
@@ -1256,6 +1304,7 @@ impl UnitCodegenConfig {
       .icf = optimizing,
       .emitDebug = false,
       .x86Features = 0,
+      .wasmSimd = false,
       .emitSeenTable = false,
     };
     return cfg;
@@ -1273,6 +1322,7 @@ impl UnitCodegenConfig {
       .icf = false,
       .emitDebug = false,
       .x86Features = 0,
+      .wasmSimd = false,
       .emitSeenTable = false,
     };
     return cfg;
@@ -1281,9 +1331,9 @@ impl UnitCodegenConfig {
 
 /// Results of the optimized (`-O1`..`-Oz`) and LLVM unit paths.
 pub owned struct OptOutputs {
-  /// Inlined SSA functions for `lang.llvm_codegen` (`UnitBackend.Llvm` only).
+  /// Inlined SSA functions staged for LLVM or direct Wasm emission.
   pub llvmFunctions: Vec<LoweredFunction>,
-  /// Static data objects for `lang.llvm_codegen` (`UnitBackend.Llvm` only).
+  /// Static data staged alongside the functions.
   pub llvmObjects: Vec<DataObject>,
   /// The source files `llvmFunctions`' places name (`-g`, `UnitBackend.Llvm` only): file `i`
   /// of a place is `llvmFiles[i - 1]`.
@@ -1296,7 +1346,11 @@ pub owned struct OptOutputs {
   pub icfFolded: u64,
   /// C names of internal functions whose address is significant (ISO C 6.5.10).
   pub addressSignificant: Vec<ByteBuf>,
+  /// Encoded unit in the staged fragment slot. The backend cache tag
+  /// distinguishes LLVM bitcode from direct Wasm fragments.
   pub cachedBitcode: ByteBuf,
+  /// Cross-module leaf records staged until Wasm encoding.
+  pub wasmRecords: ByteBuf,
   pub seenRecords: Vec<SeenRecord>,
 };
 
@@ -1311,6 +1365,7 @@ impl OptOutputs {
       .icfFolded = 0,
       .addressSignificant = Vec<ByteBuf>.new(a),
       .cachedBitcode = ByteBuf.new(a),
+      .wasmRecords = ByteBuf.new(a),
       .seenRecords = Vec<SeenRecord>.new(a),
     };
     return out;
@@ -1367,6 +1422,71 @@ pub owned struct CompiledVelUnit {
   pub iface: ModuleInterface,
   pub ssaDump: ByteBuf,
 };
+
+// Qualify both definitions and relocations. Local spellings can occur in many
+// modules (including synthetic lambdas and string literals).
+fn qualifyWasmName(a: AllocRef, name: &mut ByteBuf, slots: &[u32], locals: &[ByteBuf], prefix: &[u8]) -> Result<bool, AllocError> {
+  if let .Some(q) = try qualifyNameWithPrefix(a, name.asBytes(), slots, locals, prefix) {
+    _ := replace(name, q);
+  }
+  return .Ok(true);
+}
+
+pub fn encodeWasmUnit(a: AllocRef, entry: bool, simd: bool, unit: &mut CompiledUnit, path: &[u8], errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  prefix := try modulePrefix(a, path);
+  locals := unit.localSymbols.asSlice();
+  slots := try buildLocalNameSet(a, locals);
+  frag := WO.Fragment.make(a);
+  funcs := unit.opt.llvmFunctions.asSlice();
+  for (i: usize = 0; i < funcs.len; i++) {
+    f := &funcs[i];
+    body := match WE.emit(a, &f.function, false, true, simd) {
+      .Ok(value) => value,
+      .Err(err) => {
+        match err {
+          .Alloc(e) => { return .Err(e); },
+          .Unsupported(u) => {
+            try errors.pushStr("vel: direct wasm: ");
+            try errors.pushBytes(u.detail.asBytes());
+            try errors.push('\n');
+            return .Ok(false);
+          },
+        }
+        return .Ok(false);
+      },
+    };
+    try qualifyWasmName(a, &mut body.symbol, slots.asSlice(), locals, prefix.asBytes());
+    try WE.attachLiteralPool(a, &f.function, &mut body, &mut frag);
+    symbols := body.symbols.asMutSlice();
+    for (j: usize = 0; j < symbols.len; j++) {
+      try qualifyWasmName(a, &mut symbols[j], slots.asSlice(), locals, prefix.asBytes());
+    }
+    try frag.functions.push((WO.Function){ .body = body, .exported = entry ? try f.exported.clone(a) : ByteBuf.new(a) });
+  }
+  objs := unit.opt.llvmObjects.asMutSlice();
+  for (i: usize = 0; i < objs.len; i++) {
+    obj := &mut objs[i];
+    try qualifyWasmName(a, &mut obj.symbol, slots.asSlice(), locals, prefix.asBytes());
+    ptrs := obj.pointers.asMutSlice();
+    out := Vec<WO.Pointer>.new(a);
+    for (j: usize = 0; j < ptrs.len; j++) {
+      p := &mut ptrs[j];
+      try qualifyWasmName(a, &mut p.symbol, slots.asSlice(), locals, prefix.asBytes());
+      try out.push((WO.Pointer){
+        .offset = p.offset, .symbol = replace(&mut p.symbol, ByteBuf.new(a)), .addend = p.addend, .size = p.size
+      });
+    }
+    try frag.objects.push((WO.Object){
+      .symbol = replace(&mut obj.symbol, ByteBuf.new(a)), .image = replace(&mut obj.image, ByteBuf.new(a)),
+      .alignment = obj.alignment, .pointers = out, .framed = obj.framed, .local = obj.local, .readonly = obj.readonly,
+    });
+  }
+  // The fragment length excludes the optional inline records for importers.
+  encoded := try frag.encode();
+  try encoded.pushBytes(unit.opt.wasmRecords.asBytes());
+  _ := replace(&mut unit.opt.cachedBitcode, encoded);
+  return .Ok(true);
+}
 
 fn a64FragNeedsInt128Helpers(frag: &A64Fragment) -> bool {
   h0: &[u8] = "__silk_udivti3";
@@ -2054,7 +2174,7 @@ fn emitSynthetics(
   hasFma := (cfg.x86Features & x86_frame.featFma()) != 0;
   syn := try LS.lowerLambdaFunctions(a, parent, body, decls, mode, target, session, embedPool, idents, cfg.emitDebug, hasFma, seenThunks);
   try LS.lowerEffectFunctions(a, parent, body, decls, mode, target, session, embedPool, idents, cfg.emitDebug, hasFma, &mut syn);
-  isLlvm := cfg.backend == UnitBackend.Llvm;
+  stageSsa := cfg.stagesSsa();
   isA64 := target.id() == Id.Aarch64AppleDarwin;
   isX86 := target.id() == Id.X8664UnknownLinuxGnu;
   skipped := Skipped.none(a);
@@ -2066,7 +2186,7 @@ fn emitSynthetics(
     if (features.len > 0) { try f.setFeatures(features); }
     try ssa_verification.verify(a, f, "vel-synthetic");
     if (dumpSsa) { try appendDump(a, dump, f); }
-    if (!isLlvm) {
+    if (cfg.backend != UnitBackend.Llvm) {
       tags := Vec<u32>.new(a);
       if (try ssa_data.desugarIndirectBranch(f, &mut tags, cfg.optLevel != Level.O0)) {
         objs := item.localObjects.asMutSlice();
@@ -2080,13 +2200,13 @@ fn emitSynthetics(
       }
     }
     try ssa_legalize.legalize(f, (LegalizeOptions){ .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false });
-    try ssa_pipeline.prepare(f, isLlvm ? Level.O0 : cfg.optLevel, &skipped, !isLlvm && isA64, false);
+    try ssa_pipeline.prepare(f, cfg.backend == UnitBackend.Llvm ? Level.O0 : cfg.optLevel, &skipped, !stageSsa && isA64, cfg.backend == UnitBackend.Wasm);
     name := f.name();
     objs := item.localObjects.asSlice();
     try addUniqueLocal(a, localSymbols, name);
     base := (ContentHash){ .high = 0, .low = 0 };
     if (cfg.emitSeenTable) { base = Seen.computeSynBaseSeenDigest(rawBase, name, objs); }
-    if (isLlvm) {
+    if (stageSsa) {
       if (cfg.emitSeenTable) { try llvmSeen(a, opt, cov, f, base); }
       oi: usize = 0;
       while (oi < objs.len) {
@@ -2200,6 +2320,19 @@ fn recordScalarLeaf(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction) -
   return .Ok(false);
 }
 
+// Keep the full record path subject to the same visibility and ABI checks
+// on both direct backends. Compact scalar summaries take precedence.
+fn eligibleInlineBody(iface: &ModuleInterface, f: &SsaFunction) -> bool {
+  const exports := iface.exports.asSlice();
+  for (i: usize = 0; i < exports.len; i++) {
+    if (exports[i].kind == ExportKind.Function && !exports[i].isEffectFn && !exports[i].isExportC
+      && sameBytes(exports[i].canonicalLinkSymbol.asBytes(), f.name())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 fn scalarOperation(tag: u8) -> Option<Operation> {
   return match tag {
     1 => .Some(Operation.Rotate { .left = true }),
@@ -2266,8 +2399,26 @@ fn inlineScalarLeaves(f: &mut SsaFunction, deps: &[ModuleInterface]) -> Result<b
 }
 
 pub fn importScalarOps(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
-  return cfg.optLevel == Level.O3 && cfg.backend == UnitBackend.Direct && cfg.enableInline
-    && target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitDebug && !cfg.emitSeenTable;
+  return cfg.optLevel == Level.O3 && cfg.enableInline && !cfg.emitDebug && !cfg.emitSeenTable
+    && ((cfg.backend == UnitBackend.Direct && (target.id() == Id.X8664UnknownLinuxGnu || target.id() == Id.Aarch64AppleDarwin))
+    || (cfg.backend == UnitBackend.Wasm && target.id() == Id.Wasm32UnknownUnknown));
+}
+
+fn addSharedTables(a: AllocRef, f: &SsaFunction, localRo: &mut Vec<DataObject>, tables: &[DataObject]) -> Result<bool, AllocError> {
+  for (ti: usize = 0; ti < tables.len; ti++) {
+    const table := &tables[ti];
+    const name := table.symbol.asBytes();
+    if (!ssaReferencesSymbol(f, name)) { continue; }
+    listed := false;
+    for (li: usize = 0; li < localRo.len(); li++) {
+      if (sameBytes(localRo.asSlice()[li].symbol.asBytes(), name)) {
+        listed = true;
+        break;
+      }
+    }
+    if (!listed) { try localRo.push(try copyDataObject(a, table)); }
+  }
+  return .Ok(true);
 }
 
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
@@ -2276,6 +2427,7 @@ pub fn importScalarOps(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
 /// address-insignificant internal functions with `fragment_icf`. With `UnitBackend.Llvm`, returns
 /// the inlined SSA in `opt.llvmFunctions` instead. Returns `true` when emission failed.
 fn emitUnitWhole(
+  wasmImports: &[u8],
   deps: &[ModuleInterface],
   iface: &mut ModuleInterface,
   cov: &Coverage,
@@ -2307,14 +2459,14 @@ fn emitUnitWhole(
   targetId := target.id();
   isAarch64 := targetId == Id.Aarch64AppleDarwin;
   isX86Linux := targetId == Id.X8664UnknownLinuxGnu;
-  isLlvm := cfg.backend == UnitBackend.Llvm;
+  stageSsa := cfg.stagesSsa();
   decls := parsed.typed.decls.asSlice();
   bodyRecs := parsed.typed.bodies.asSlice();
   skipped := Skipped.none(a);
 
   // With `-g`, places name a chunk instance; each instance's file is `instanceFiles` (one-based
   // into `opt.llvmFiles`).
-  lines := cfg.emitDebug && isLlvm;
+  lines := cfg.emitDebug && stageSsa;
   instanceFiles := Vec<u64>.new(a);
   if (lines) {
     instances := unit.positionMap.instances.asSlice();
@@ -2340,11 +2492,13 @@ fn emitUnitWhole(
   hasX86Fma := (cfg.x86Features & x86_frame.featFma()) != 0;
   addrTakenIds := try collectAddressTakenFunctions(a, bodies, &parsed.typed);
   const scalarOps := importScalarOps(cfg, target);
+  const nativeOps := scalarOps && cfg.backend == UnitBackend.Direct;
   hasImports := false;
+  nativeImports := ByteBuf.new(a);
   for (i: usize = 0; scalarOps && i < deps.len; i++) {
-    if (deps[i].scalarLeaves.len() != 0) {
-      hasImports = true;
-      break;
+    if (deps[i].scalarLeaves.len() != 0) { hasImports = true; }
+    if (nativeOps) {
+      try nativeImports.pushBytes(deps[i].inlineBodies.asBytes());
     }
   }
   cands := Vec<InlineCandidate>.new(a);
@@ -2394,6 +2548,12 @@ fn emitUnitWhole(
         _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, &skipped, false, false);
       }
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps); }
+      if (nativeImports.len() != 0) {
+        _ := try WI.inlineImports(a, &mut lowered.function, nativeImports.asBytes());
+      }
+      if (wasmImports.len != 0 && cfg.backend == UnitBackend.Wasm && scalarOps) {
+        _ := try WI.inlineImports(a, &mut lowered.function, wasmImports);
+      }
       attributes := lowered.function.cAttributes;
       declInline := decls[(usize)bodies[fs.bodyIndex].declId].isInline;
       hint := InlineHint.Default;
@@ -2433,7 +2593,7 @@ fn emitUnitWhole(
   if (cfg.enableInline && n > 0) {
     candSymSlice := candSyms.asSlice();
     candsMut := cands.asMutSlice();
-    if (isLlvm) {
+    if (stageSsa) {
       objs := opt.llvmObjects.asSlice();
       oi: usize = 0;
       while (oi < objs.len) {
@@ -2555,8 +2715,15 @@ fn emitUnitWhole(
   }
   calleeBindings := Vec<CalleeSsaBinding>.new(a);
   if (cfg.enableInline && n > 0) {
-    const specialize := cfg.backend == UnitBackend.Direct && cfg.optLevel == Level.O3;
-    res := try ssa_inline.inlineModuleWithWrappers(a, &mut cands, cfg.inlineBudget, specialize);
+    const specialize := cfg.backend != UnitBackend.Llvm && cfg.optLevel == Level.O3;
+    budget := cfg.inlineBudget;
+    // The caller owns the aggregate return slot. Inlining a bounded leaf
+    // into its small wrapper lets promotion remove the tag and payload
+    // round trip before we consider sharing the wrapper with importers.
+    if (specialize && (cfg.backend == UnitBackend.Wasm || nativeOps)) {
+      budget.localResultThreshold = nativeOps ? budget.alwaysThreshold : 640;
+    }
+    res := try ssa_inline.inlineModuleWithWrappers(a, &mut cands, budget, specialize);
     opt.inlinedCalls = (u64)res.totalInlined;
     opt.inlineDecisions = replace<Vec<InlinerDecisions>>(&mut res.decisions, Vec<InlinerDecisions>.new(a));
     ds := opt.inlineDecisions.asSlice();
@@ -2581,7 +2748,7 @@ fn emitUnitWhole(
   // into a caller whose own local objects do not include them. Keep these
   // immutable tables visible to SSA until every function has been emitted.
   sharedTables := Vec<DataObject>.new(a);
-  if (!isLlvm && isX86Linux && cfg.optLevel == Level.O3 && opt.inlinedCalls != 0) {
+  if (((!stageSsa && (isX86Linux || isAarch64)) || cfg.backend == UnitBackend.Wasm) && cfg.optLevel == Level.O3 && opt.inlinedCalls != 0) {
     const all := infos.asSlice();
     for (i: usize = 0; i < all.len; i++) {
       const objs := all[i].localObjects.asSlice();
@@ -2636,8 +2803,21 @@ fn emitUnitWhole(
     fs := &fnSpecs[info.specIndex];
     bIdx := fs.bodyIndex;
     reads := try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents);
-    if (isLlvm) {
-      if (cfg.enableInline) {
+    const summarize := scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
+      cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
+      && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
+      && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
+    if (stageSsa) {
+      if (cfg.backend == UnitBackend.Wasm) {
+        localRo := try collectLocalRoObjects(a, info.localObjects.asSlice());
+        try addSharedTables(a, &cand.function, &mut localRo, sharedTables.asSlice());
+        try ssa_pipeline.prepareWasm(&mut cand.function, cfg.optLevel, &skipped, cfg.wasmSimd, fileRoObjects, localRo.asSlice());
+        if (scalarOps && !cand.internal && cand.hint != InlineHint.Never && !decls[fs.declId].isExportC) {
+          if ((!summarize || !(try recordScalarLeaf(a, iface, &cand.function))) && eligibleInlineBody(iface, &cand.function)) {
+            _ := try WI.record(a, &mut opt.wasmRecords, &cand.function);
+          }
+        }
+      } else if (cfg.enableInline) {
         _ := try ssa_pipeline.prepare(&mut cand.function, Level.O0, &skipped, false, false);
       }
       li: usize = 0;
@@ -2676,7 +2856,9 @@ fn emitUnitWhole(
       fnOut := replace<SsaFunction>(&mut cand.function, try SsaFunction.new(a, emptyName, 64));
       lfOut: LoweredFunction = {
         .function = fnOut,
-        .exported = try ByteBuf.fromSlice(a, fs.exportedSymbol.asBytes()),
+        // Public Vel symbols must resolve across fragments, but only
+        // explicit exports belong in the Wasm host ABI.
+        .exported = (cfg.backend == UnitBackend.Wasm && !decls[fs.declId].isExportC) ? ByteBuf.new(a) : try ByteBuf.fromSlice(a, fs.exportedSymbol.asBytes()),
       };
       try opt.llvmFunctions.push(lfOut);
       tmpA64 := A64Fragment.new(a);
@@ -2714,13 +2896,14 @@ fn emitUnitWhole(
     }
     key := optBodyKey(bodyKeys[bIdx], cfg, constArgHash);
     const cached := bodyCache.lookup(key, &env);
-    const summarize := scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
-      cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
-      && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
-      && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
     // A cached fragment holds machine code only. Rebuild small public
     // descriptions from SSA on body hits too, keeping warm and cold builds identical.
-    if (summarize || Type.isVariant(&cached, .Miss)) {
+    // A wrapper with a register pair may have just absorbed an aggregate
+    // producer. Run promotion before applying the compact-record budget.
+    const pair := !cand.function.secondResultKind.isUnit();
+    const nativeLeaf := nativeOps && !cand.internal && cand.hint != InlineHint.Never &&
+      !decls[fs.declId].isExportC && cand.function.heldCount() <= (pair ? 320 : 128) && !cand.function.hasIndirectBranch();
+    if (summarize || nativeLeaf || Type.isVariant(&cached, .Miss)) {
       blockTags := Vec<u32>.new(a);
       if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, cfg.optLevel != Level.O0)) {
         locMut := info.localObjects.asMutSlice();
@@ -2735,20 +2918,7 @@ fn emitUnitWhole(
       localRo := (cfg.optLevel != Level.O0)
       ? try collectLocalRoObjects(a, info.localObjects.asSlice())
       : Vec<DataObject>.new(a);
-      const tables := sharedTables.asSlice();
-      for (ti: usize = 0; ti < tables.len; ti++) {
-        const table := &tables[ti];
-        const name := table.symbol.asBytes();
-        if (!ssaReferencesSymbol(&cand.function, name)) { continue; }
-        listed := false;
-        for (li: usize = 0; li < localRo.len(); li++) {
-          if (sameBytes(localRo.asSlice()[li].symbol.asBytes(), name)) {
-            listed = true;
-            break;
-          }
-        }
-        if (!listed) { try localRo.push(try copyDataObject(a, table)); }
-      }
+      try addSharedTables(a, &cand.function, &mut localRo, sharedTables.asSlice());
       _ := try ssa_pipeline.prepareWithData(
         &mut cand.function,
         cfg.optLevel,
@@ -2757,9 +2927,17 @@ fn emitUnitWhole(
         false,
         fileRoObjects,
         localRo.asSlice(),
-        isX86Linux
+        isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
       );
-      if (summarize) { _ := try recordScalarLeaf(a, iface, &cand.function); }
+      const simple := summarize && try recordScalarLeaf(a, iface, &cand.function);
+      if (nativeLeaf && !simple && eligibleInlineBody(iface, &cand.function)) {
+        // Dead temporaries still occupy SSA numbers. Reclaim them before
+        // deciding whether the byte-sized value namespace is sufficient.
+        if (pair && cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
+          _ := try cand.function.pack();
+        }
+        _ := try WI.record(a, &mut iface.inlineBodies, &cand.function);
+      }
     }
     match cached {
       BodyLookupResult.Hit { entryIdx } => {
@@ -2847,7 +3025,7 @@ fn emitUnitWhole(
   }
 
   // 4. LLVM: define the arm64 Annex G division helpers the unit calls but nothing defines.
-  if (isLlvm && isAarch64) {
+  if (stageSsa && isAarch64) {
     h0: &[u8] = "__divdc3";
     h1: &[u8] = "__divsc3";
     helperSyms: [2]&[u8] = { h0, h1 };
@@ -2881,7 +3059,7 @@ fn emitUnitWhole(
 
   // 5. fragment_icf (§6.2 item 11): content-name the unit's internal functions, mark the ones whose
   // address is taken as address-significant, and fold identical address-insignificant ones.
-  if (cfg.icf && !isLlvm && !emitFailed) {
+  if (cfg.icf && !stageSsa && !emitFailed) {
     unitFile := defaultUnitFile(unit);
     from := Vec<ByteBuf>.new(a);
     to := Vec<ByteBuf>.new(a);
@@ -3157,6 +3335,7 @@ fn parseBodiesWithCache(
     if (bodyRecs[bi].monoTemplateIdx != NO_MONO_TEMPLATE) {
       try specializeBodyKey(&mut key, &mut visitedLayoutTags, &declSess.types, target, bodyRecs[bi].monoArgTypes.asSlice());
     }
+    try hashSliceStrides(&mut key, &mut visitedLayoutTags, &declSess.types, target, fDecl.ty);
     try bodyKeys.push(key);
     skipFrontCache := wholeUnit;
     frontLookup := skipFrontCache ? BodyLookupResult.Miss : bodyCache.lookup(key, &readEnv);
@@ -3254,7 +3433,7 @@ fn lowerUnitFileObjects(
   parsed: &ParseUnitResult,
   objSpecs: &[EmitObjectSpec],
   cfg: &UnitCodegenConfig,
-  isLlvm: bool,
+  stageSsa: bool,
   isAarch64: bool,
   isX86Linux: bool,
   declSess: &DeclSession,
@@ -3289,7 +3468,7 @@ fn lowerUnitFileObjects(
     if (os.isInternal) {
       _ := try addUniqueLocal(a, localSymbols, os.linkSymbol.asBytes());
       if (
-        !isLlvm
+        cfg.backend != UnitBackend.Llvm
         && cfg.optLevel != Level.O0
         && cObj.data.readonly
         && !cObj.data.local
@@ -3301,7 +3480,7 @@ fn lowerUnitFileObjects(
         try fileRoObjects.push(try copyDataObject(a, &cObj.data));
       }
     }
-    if (isLlvm) {
+    if (stageSsa) {
       try opt.llvmObjects.push(try copyDataObject(a, &cObj.data));
     } else if (isAarch64) {
       try a64Frag.objects.push(try LD.toAArch64Object(a, &cObj));
@@ -3403,7 +3582,7 @@ fn emitSingleDirectBodyMiss(
     false,
     fileRoObjects,
     localRo.asSlice(),
-    isX86Linux
+    isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
   );
 
   singleA64 := A64Fragment.new(a);
@@ -3820,6 +3999,7 @@ fn computeHeaderInlineDemand(
 
 /// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
 fn compileParsedUnit(
+  wasmImports: &[u8],
   deps: &[ModuleInterface],
   iface: &mut ModuleInterface,
   parsed: ParseUnitResult,
@@ -3844,11 +4024,11 @@ fn compileParsedUnit(
   extraDefinedSyms: &[ByteBuf],
 ) -> Result<CompiledUnit, AllocError> {
   optLevel := cfg.optLevel;
-  wholeUnit := cfg.enableInline || cfg.backend == UnitBackend.Llvm;
+  wholeUnit := cfg.enableInline || cfg.stagesSsa();
   targetId := target.id();
   isAarch64 := targetId == Id.Aarch64AppleDarwin;
   isX86Linux := targetId == Id.X8664UnknownLinuxGnu;
-  persistTargetTag: u32 = isAarch64 ? 1 : (isX86Linux ? 2 : 0);
+  persistTargetTag: u32 = isAarch64 ? 3 : (isX86Linux ? 2 : 0);
   persistOptTag: u32 = match optLevel {
     Level.O0 => 0,
     Level.O1 => 1,
@@ -3955,7 +4135,7 @@ fn compileParsedUnit(
     return .Ok(cuErr2);
   }
 
-  isLlvm := cfg.backend == UnitBackend.Llvm;
+  stageSsa := cfg.stagesSsa();
   opt := OptOutputs.empty(a);
   auxObjects := Vec<CDataObject>.new(a);
   fileRoObjects := Vec<DataObject>.new(a);
@@ -3966,7 +4146,7 @@ fn compileParsedUnit(
     &parsed,
     plan.objects.asSlice(),
     cfg,
-    isLlvm,
+    stageSsa,
     isAarch64,
     isX86Linux,
     declSess,
@@ -3991,7 +4171,7 @@ fn compileParsedUnit(
         && sameBytes(idents.spelling(md.name), "main") && (declSess.velIsEntry || md.linkNameIdx == NO_LINK_NAME)) {
         trace := try Seen.errorTraceDataObject(a);
         ambient := try Seen.ambientCtxDataObject(a);
-        if (isLlvm) {
+        if (stageSsa) {
           try opt.llvmObjects.push(try copyDataObject(a, &trace.data));
           try opt.llvmObjects.push(try copyDataObject(a, &ambient .data));
         } else if (isAarch64) {
@@ -4015,7 +4195,7 @@ fn compileParsedUnit(
   emitFailed := false;
   if (wholeUnit) {
     emitFailed = try emitUnitWhole(
-      deps, iface,
+      wasmImports, deps, iface,
       &cov, dumpSsa, ssaDump, chunkPool,
       a,
       cfg,
@@ -4072,7 +4252,7 @@ fn compileParsedUnit(
     );
   }
 
-  if (cfg.emitSeenTable && !isLlvm) {
+  if (cfg.emitSeenTable && !stageSsa) {
     if (isAarch64) { Seen.applyUnitDataDigestToA64Frag(&mut a64Frag, cov.dataDigest); }
     if (isX86Linux) { Seen.applyUnitDataDigestToX86Frag(&mut x86Frag, cov.dataDigest); }
   }
@@ -4080,7 +4260,7 @@ fn compileParsedUnit(
   ai: usize = 0;
   while (ai < auxSlice.len) {
     _ := try addUniqueLocal(a, &mut localSymbols, auxSlice[ai].data.symbol.asBytes());
-    if (isLlvm) {
+    if (stageSsa) {
       try opt.llvmObjects.push(try copyDataObject(a, &auxSlice[ai].data));
     } else if (isAarch64) {
       try a64Frag.objects.push(try LD.toAArch64Object(a, &auxSlice[ai]));
@@ -4091,7 +4271,7 @@ fn compileParsedUnit(
   }
 
   dwarfUnit: Option<DwarfUnit> = .None;
-  if (cfg.emitDebug && !emitFailed && !isLlvm) {
+  if (cfg.emitDebug && !emitFailed && !stageSsa) {
     du := try buildUnitDwarfIfNeeded(
       a,
       unit,
@@ -4182,7 +4362,7 @@ pub fn compileUnitWithPersist(
   empty := Vec<ByteBuf>.new(a);
   deps := Vec<ModuleInterface>.new(a);
   iface := try ModuleInterface.empty(a, "");
-  return compileParsedUnit(deps.asSlice(), &mut iface, parsed, a, unit, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, false, &mut dummy, false, "", empty.asSlice());
+  return compileParsedUnit("", deps.asSlice(), &mut iface, parsed, a, unit, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, false, &mut dummy, false, "", empty.asSlice());
 }
 
 /// Compiles one preprocessed translation unit with an explicit [`UnitCodegenConfig`].
@@ -5041,6 +5221,7 @@ pub fn compiledUnitFromVelCache(a: AllocRef, cached: &CachedVelFragment, target:
 }
 
 pub fn compileVelUnitWithSyms(
+  wasmImports: &[u8],
   a: AllocRef,
   unit: &PreprocessedUnit,
   velCfg: &VelParseConfig,
@@ -5097,17 +5278,18 @@ pub fn compileVelUnitWithSyms(
   hash.appendByte(velCfg.isEntry ? 1 : 0);
   hash.appendByte(velCfg.velIsTestBuild ? 1 : 0);
   hash.append(path);
+  if (wasmImports.len != 0) { hash.append(wasmImports); }
   dump := ByteBuf.new(a);
   if (importScalarOps(cfg, target)) {
     for (i: usize = 0; i < depInterfaces.len; i++) {
-      if (depInterfaces[i].scalarLeaves.len() != 0) {
+      if (depInterfaces[i].scalarLeaves.len() != 0 || depInterfaces[i].inlineBodies.len() != 0) {
         const digest := depInterfaces[i].scalarDigest();
         hash.appendWord(digest.high, 8);
         hash.appendWord(digest.low, 8);
       }
     }
   }
-  result := try compileParsedUnit(depInterfaces, &mut iface, parsed, a, unit, mode, target, hosted, cfg, hash.finish(), declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, &mut dump, traceBorrow, path, defined.asSlice());
+  result := try compileParsedUnit(wasmImports, depInterfaces, &mut iface, parsed, a, unit, mode, target, hosted, cfg, hash.finish(), declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, &mut dump, traceBorrow, path, defined.asSlice());
   return .Ok((CompiledVelUnit){ .unit = result, .iface = iface, .ssaDump = dump });
 }
 
@@ -5134,5 +5316,5 @@ pub fn compileVelUnit(
   traceBorrow: bool,
 ) -> Result<CompiledVelUnit, AllocError> {
   empty := Vec<ByteBuf>.new(a);
-  return compileVelUnitWithSyms(a, unit, velCfg, imports, depInterfaces, depModuleIds, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, traceBorrow, empty.asSlice());
+  return compileVelUnitWithSyms("", a, unit, velCfg, imports, depInterfaces, depModuleIds, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist, chunkPool, embedPool, idents, policy, dumpSsa, traceBorrow, empty.asSlice());
 }

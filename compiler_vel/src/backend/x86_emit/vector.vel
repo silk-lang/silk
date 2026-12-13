@@ -586,6 +586,18 @@ fn emitVector128Rotate(em: &mut xst.Emitter, function: &SsaFunction, left: bool,
   return xval.storeVec128(em, result, workDst);
 }
 
+// Legacy packed SSE instructions require a 16-byte aligned memory operand.
+// Only fold constants from the aligned function pool. Zero is cheaper to
+// synthesize with PXOR, and arbitrary vector loads may be unaligned.
+fn foldableVectorConstant(function: &SsaFunction, value: u64) -> bool {
+  return function.value(value).definition == Definition.Const && function.constantOf(value).low != 0;
+}
+
+fn packedConstantOffset(em: &mut xst.Emitter, function: &SsaFunction, value: u64) -> Result<usize, AllocError> {
+  const img := try xval.buildVectorConstantBytes(em.alloc, function.value(value).kind, function.constantOf(value).low);
+  return xst.addRodata16(em, img.asBytes());
+}
+
 pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary, kind: Kind, left: u64, right: u64, result: u64) -> Result<bool, AllocError> {
   const sz := kind.storeSize();
   // Fast XMM-resident 16-byte lane-mask bitwise ops for `mask<16>` (`v16xi1`).
@@ -929,6 +941,23 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
         else if (op == Binary.And) { try enc.vpandXmm(&mut em.code, workDst, lhsXmm, rhsXmm); }
         else if (op == Binary.Or) { try enc.vporXmm(&mut em.code, workDst, lhsXmm, rhsXmm); }
         else { try enc.vpxorXmm(&mut em.code, workDst, lhsXmm, rhsXmm); }
+        return xval.storeVec128(em, result, workDst);
+      }
+      const foldRight := foldableVectorConstant(function, right);
+      const foldLeft := op != Binary.Sub && foldableVectorConstant(function, left);
+      if ((foldRight || foldLeft) && !(op == Binary.Mul && laneBytes == 4)) {
+        const workDst := xst.dstXmmOrScratch(em, result, 0);
+        try xval.loadVec128(em, function, foldRight ? left : right, workDst);
+        const roOff := try packedConstantOffset(em, function, foldRight ? right : left);
+        const mem := X86Mem.ripRel(0);
+        dispAt := (usize)0;
+        if (op == Binary.Add) { dispAt = try enc.paddRm(&mut em.code, laneBytes, workDst, mem); }
+        else if (op == Binary.Sub) { dispAt = try enc.psubRm(&mut em.code, laneBytes, workDst, mem); }
+        else if (op == Binary.Mul) { dispAt = try enc.pmullwRm(&mut em.code, workDst, mem); }
+        else if (op == Binary.And) { dispAt = try enc.pandRm(&mut em.code, workDst, mem); }
+        else if (op == Binary.Or) { dispAt = try enc.porRm(&mut em.code, workDst, mem); }
+        else { dispAt = try enc.pxorRm(&mut em.code, workDst, mem); }
+        try xst.addRodataReloc(em, dispAt, roOff);
         return xval.storeVec128(em, result, workDst);
       }
       lhs := left;
@@ -1319,6 +1348,15 @@ pub fn emitVectorCompare(em: &mut xst.Emitter, function: &SsaFunction, pred: Pre
         try xst.emitPcmpgtRr(em, laneBytes, 0, 1);
         resXmm = 0;
       }
+    } else if (!xst.hasFeat(em, xf.featAvx()) && ((!swapOps && foldableVectorConstant(function, right))
+        || ((isEq || swapOps) && foldableVectorConstant(function, left)))) {
+      const foldLeft := swapOps || (isEq && foldableVectorConstant(function, left));
+      resXmm = dstXmm != xf.regNone() ? dstXmm : 0;
+      try xval.loadVec128(em, function, foldLeft ? right : left, resXmm);
+      const roOff := try packedConstantOffset(em, function, foldLeft ? left : right);
+      const dispAt := isEq ? try enc.pcmpeqRm(&mut em.code, laneBytes, resXmm, X86Mem.ripRel(0))
+        : try enc.pcmpgtRm(&mut em.code, laneBytes, resXmm, X86Mem.ripRel(0));
+      try xst.addRodataReloc(em, dispAt, roOff);
     } else if (isEq) {
       if (xst.hasFeat(em, xf.featAvx())) {
         const work := ((dstXmm != xf.regNone()) ? (dstXmm) : (0));
@@ -1988,7 +2026,63 @@ pub fn emitVectorCount(em: &mut xst.Emitter, function: &SsaFunction, which: Coun
   return enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), 32);
 }
 
+// The SSE2 fallback compares signed dwords. With the sign bit toggled
+// the same ordering implements unsigned min/max, so reductions bias once.
+fn emitExtremeI32x4(em: &mut xst.Emitter, isUnsigned: bool, maximum: bool, dst: u8, lhs: u8, rhs: u8) -> Result<bool, AllocError> {
+  if (xst.hasFeat(em, xf.featAvx())) {
+    return enc.vpExtremeDXmm(&mut em.code, isUnsigned, maximum, dst, lhs, rhs);
+  }
+  // Two-address SSE forms require lhs == dst.
+  if (lhs == rhs) { return .Ok(true); }
+  if (xst.hasFeat(em, xf.featSse41())) {
+    return enc.pExtremeD(&mut em.code, isUnsigned, maximum, dst, rhs);
+  }
+  try xst.emitMovapsRr(em, 2, maximum ? lhs : rhs);
+  try xst.emitPcmpgtRr(em, 4, 2, maximum ? rhs : lhs);
+  try xst.emitPandRr(em, dst, 2);
+  try xst.emitPandnRr(em, 2, rhs);
+  return xst.emitPorRr(em, dst, 2);
+}
+
+fn biasU32x4(em: &mut xst.Emitter, dst: u8) -> Result<bool, AllocError> {
+  try xst.emitPcmpeqRr(em, 4, 3, 3);
+  try xst.emitPsllImm(em, 4, 3, 31);
+  return xst.emitPxorRr(em, dst, 3);
+}
+
 pub fn emitVectorExtreme(em: &mut xst.Emitter, function: &SsaFunction, which: Extreme, kind: Kind, left: u64, right: u64, result: u64) -> Result<bool, AllocError> {
+  const isUnsigned := which == Extreme.UnsignedMinimum || which == Extreme.UnsignedMaximum;
+  const byteLanes := isUnsigned && kind.bits == 8 && kind.elements == 16;
+  if (kind.isInteger() && (byteLanes || (kind.bits == 32 && kind.elements == 4))) {
+    const maximum := which == Extreme.SignedMaximum || which == Extreme.UnsignedMaximum;
+    const avx := xst.hasFeat(em, xf.featAvx());
+    const useMask := !byteLanes && !avx && !xst.hasFeat(em, xf.featSse41());
+    const bias := useMask && isUnsigned;
+    const home := xst.dstXmmOrScratch(em, result, 0);
+    const dst := useMask && (home == 2 || home == 3) ? (u8)0 : home;
+    // Min and max commute. Put the dying operand in the SSE destination.
+    const swap := !avx && xst.valXmm(em, right) == dst;
+    lhs := dst;
+    if (avx) { lhs = try xval.xmmOrLoadVec128(em, function, left, 0); }
+    else { try xval.loadVec128(em, function, swap ? right : left, dst); }
+    rhs := (u8)1;
+    if (bias) {
+      try xval.loadVec128(em, function, swap ? left : right, 1);
+      try biasU32x4(em, dst);
+      try xst.emitPxorRr(em, 1, 3);
+    } else {
+      rhs = try xval.xmmOrLoadVec128(em, function, swap ? left : right, 1);
+    }
+    if (!byteLanes) {
+      try emitExtremeI32x4(em, isUnsigned, maximum, dst, lhs, rhs);
+      if (bias) { try xst.emitPxorRr(em, dst, 3); }
+    } else if (avx) {
+      if (maximum) { try enc.vpmaxubXmm(&mut em.code, dst, lhs, rhs); }
+      else { try enc.vpminubXmm(&mut em.code, dst, lhs, rhs); }
+    } else if (maximum) { try enc.pmaxub(&mut em.code, dst, rhs); }
+    else { try enc.pminub(&mut em.code, dst, rhs); }
+    return xval.storeVec128(em, result, dst);
+  }
   const dstOff := xst.valOff(em, result);
   if (dstOff == 0) { return .Ok(true); }
   try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), 32);
@@ -2476,6 +2570,24 @@ pub fn emitInsert(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, vecV
 pub fn emitShuffle(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, first: u64, second: u64, start: usize, count: usize, result: u64) -> Result<bool, AllocError> {
   const srcKind := function.value(first).kind;
   const mask := function.immediatesAt(start, count);
+  // Widen the low four bytes or halfwords to dwords. The original
+  // narrow load stays narrow, including immediately before a guard page.
+  if (kind.bits == 8 && srcKind.bits == 8 && count == 16 && srcKind.elements == 16) {
+    const size: usize = mask[1] == 1 ? 2 : 1;
+    expand := true;
+    for (i: usize = 0; i < 16; i++) {
+      const expected := i % 4 < size ? (u64)((i / 4) * size + i % 4) : none();
+      if (mask[i] != expected) { expand = false; break; }
+    }
+    if (expand) {
+      const dst := xst.dstXmmOrScratch(em, result, 0);
+      try xval.loadVec128(em, function, first, dst);
+      try xst.emitPxorRr(em, 1, 1);
+      if (size == 1) { try xst.emitPunpcklbwRr(em, dst, 1); }
+      try xst.emitPunpcklwdRr(em, dst, 1);
+      return xval.storeVec128(em, result, dst);
+    }
+  }
   // Native single-instruction SSE2 `pshufd` for 4x32-bit single-source shuffles.
   if (kind.isVector() && kind.storeSize() == 16 && srcKind.isVector() && srcKind.storeSize() == 16
     && kind.bits == 32 && srcKind.bits == 32 && count == 4
@@ -2741,6 +2853,24 @@ pub fn emitReduce(em: &mut xst.Emitter, function: &SsaFunction, which: Reduction
   const vecKind := function.value(vecVal).kind;
   const isFloat := kind.isFloat();
   const vecSz := vecKind.storeSize();
+  if (initVal == none() && kind.isInteger() && kind.bits == 32
+    && vecKind.isInteger() && vecKind.bits == 32 && vecKind.elements == 4
+    && (which == Reduction.SignedMinimum || which == Reduction.SignedMaximum
+      || which == Reduction.UnsignedMinimum || which == Reduction.UnsignedMaximum)) {
+    const isUnsigned := which == Reduction.UnsignedMinimum || which == Reduction.UnsignedMaximum;
+    const maximum := which == Reduction.SignedMaximum || which == Reduction.UnsignedMaximum;
+    try xval.loadVec128(em, function, vecVal, 0);
+    const bias := isUnsigned && !xst.hasFeat(em, xf.featAvx()) && !xst.hasFeat(em, xf.featSse41());
+    if (bias) { try biasU32x4(em, 0); }
+    try xst.emitPshufdRr(em, 1, 0, 0xEE);
+    try emitExtremeI32x4(em, isUnsigned, maximum, 0, 0, 1);
+    try xst.emitPshufdRr(em, 1, 0, 0x55);
+    try emitExtremeI32x4(em, isUnsigned, maximum, 0, 0, 1);
+    if (bias) { try xst.emitPxorRr(em, 0, 3); }
+    const dst := xst.dstRegOrScratch(em, result, enc.rax());
+    try xst.emitMovdFromXmm(em, dst, 0);
+    return xval.storeGp(em, result, dst);
+  }
   // Fast XMM-resident `mask<16>` (`any` / `all`) reduction via `pmovmskb`.
   if (initVal == none() && !isFloat && xst.isXmmMask16(em, vecVal) && (which == Reduction.Or || which == Reduction.And)) {
     const mx := xst.valXmm(em, vecVal);
@@ -2912,12 +3042,13 @@ pub fn emitReduce(em: &mut xst.Emitter, function: &SsaFunction, which: Reduction
 pub fn emitArchIntrinsic(
   em: &mut xst.Emitter,
   function: &SsaFunction,
-  op: ArchOperation,
+  intrinsic: ArchOperation,
   imm: u8,
   kind: Kind,
   ops: &[u64],
   result: u64
 ) -> Result<bool, AllocError> {
+  const op := intrinsic == ArchOperation.DotI16Pairs ? ArchOperation.X86MultiplyAddWords : intrinsic;
   const rDst := xst.valXmm(em, result);
   const dstOff := xst.valOff(em, result);
   if (rDst == xf.regNone() && dstOff == 0) { return .Ok(true); }
@@ -2956,11 +3087,24 @@ pub fn emitArchIntrinsic(
           const rRhs := ((function.value(ops[1]).definition != Definition.Const) ? (xst.valXmm(em, ops[1])) : (xf.regNone()));
           const workDst := ((rDst != xf.regNone() && rDst != rRhs) ? (rDst) : (1));
           try xval.loadVec128(em, function, ops[0], workDst);
+          if ((op == ArchOperation.EqualMaskI32 || op == ArchOperation.GreaterMaskI32 || op == ArchOperation.X86MultiplyAddWords)
+              && !xst.hasFeat(em, xf.featAvx()) && foldableVectorConstant(function, ops[1])) {
+            const roOff := try packedConstantOffset(em, function, ops[1]);
+            const mem := X86Mem.ripRel(0);
+            dispAt := (usize)0;
+            if (op == ArchOperation.EqualMaskI32) { dispAt = try enc.pcmpeqRm(&mut em.code, 4, workDst, mem); }
+            else if (op == ArchOperation.GreaterMaskI32) { dispAt = try enc.pcmpgtRm(&mut em.code, 4, workDst, mem); }
+            else { dispAt = try enc.pmaddwdRm(&mut em.code, workDst, mem); }
+            try xst.addRodataReloc(em, dispAt, roOff);
+            return xval.storeVec128(em, result, workDst);
+          }
           const rhsXmm := try xval.xmmOrLoadVec128(em, function, ops[1], 0);
           match op {
             ArchOperation.X86ShuffleBytes => { try xst.emitPshufbRr(em, workDst, rhsXmm); },
             ArchOperation.X86MultiplyAddBytes => { try enc.pmaddubsw(&mut em.code, workDst, rhsXmm); },
             ArchOperation.X86MultiplyAddWords => { try enc.pmaddwd(&mut em.code, workDst, rhsXmm); },
+            ArchOperation.EqualMaskI32 => { try enc.pcmpeq(&mut em.code, 4, workDst, rhsXmm); },
+            ArchOperation.GreaterMaskI32 => { try xst.emitPcmpgtRr(em, 4, workDst, rhsXmm); },
             ArchOperation.X86PackUnsignedSaturate => {
               if (kind.bits == 8) { try xst.emitPackuswbRr(em, workDst, rhsXmm); }
               else { try enc.packusdw(&mut em.code, workDst, rhsXmm); }
@@ -3020,6 +3164,8 @@ pub fn emitArchIntrinsic(
           ArchOperation.X86ShuffleBytes => { try xst.emitPshufbRr(em, 1, 2); },
           ArchOperation.X86MultiplyAddBytes => { try enc.pmaddubsw(&mut em.code, 1, 2); },
           ArchOperation.X86MultiplyAddWords => { try enc.pmaddwd(&mut em.code, 1, 2); },
+          ArchOperation.EqualMaskI32 => { try enc.pcmpeq(&mut em.code, 4, 1, 2); },
+          ArchOperation.GreaterMaskI32 => { try xst.emitPcmpgtRr(em, 4, 1, 2); },
           ArchOperation.X86PackUnsignedSaturate => {
             if (kind.bits == 8) { try xst.emitPackuswbRr(em, 1, 2); }
             else { try enc.packusdw(&mut em.code, 1, 2); }
