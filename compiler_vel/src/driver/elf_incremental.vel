@@ -52,6 +52,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian as endian
 import std.fs as fs
+import std.fs { MappedFile }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
@@ -357,6 +358,7 @@ owned struct PackedState {
   objs: PackedTable,
   globals: PackedTable,
   originalSize: usize,
+  compact: bool,
   updates: Vec<FileRange>,
 };
 
@@ -370,6 +372,7 @@ fn packedState(a: AllocRef, enabled: bool) -> PackedState {
     .objs = packedTable(a),
     .globals = packedTable(a),
     .originalSize = 0,
+    .compact = false,
     .updates = Vec<FileRange>.new(a),
   };
 }
@@ -1492,47 +1495,54 @@ fn encodeUpdatedState(
   a: AllocRef,
   state: &IncrementalState,
   packed: &mut PackedState,
-  raw: &mut ByteBuf,
+  raw: &[u8],
   changed: &[usize],
 ) -> Result<ByteBuf, AllocError> {
   if (!packed.enabled) { return encodeState(a, state); }
-  packed.originalSize = raw.len();
+  packed.originalSize = raw.len;
   if (packed.rebuild) {
-    return encodeStateImpl(a, state, packed, raw);
+    image := try ByteBuf.fromSlice(a, raw);
+    return encodeStateImpl(a, state, packed, &mut image);
   }
 
-  // For sparse edits, write one small span per function plus the hash table. A dense edit
-  // is cheaper as a single sequential write. Clear the magic before changing the first record
-  // and restore it last so an interrupted update cannot leave a valid-looking partial state.
-  const sparseWrite := changed.len + 3 < raw.len() / 4096;
-  // The only fields that change for existing, unmoved functions are their digest and sizes.
+  // With fixed offsets we only need the changed records and chunk hashes.
+  // Never materialize the complete file for a sparse edit.
+  packed.compact = changed.len + 3 < raw.len / 4096;
+  image := ByteBuf.new(a);
+  if (packed.compact) {
+    try image.push(raw[0]);
+  } else {
+    image = try ByteBuf.fromSlice(a, raw);
+  }
   const spans := packed.funcs.selected.asSlice();
   const funcs := state.funcs.asSlice();
-  i: usize = 0;
-  while (i < changed.len) {
+  for (i: usize = 0; i < changed.len; i++) {
     const off := spans[changed[i]].end - 15 * 8;
     const f := &funcs[changed[i]];
-    putU64Le(raw, off, f.digestHigh);
-    putU64Le(raw, off + 8, f.digestLow);
-    putU64Le(raw, off + 4 * 8, f.bodySize);
-    putU64Le(raw, off + 9 * 8, f.rodataSize);
-    if (sparseWrite) {
-      try packed.updates.push((FileRange){ .start = off, .end = off + 10 * 8 });
+    dest := off;
+    if (packed.compact) {
+      dest = image.len();
+      try image.pushBytes(raw[off..(off + 80)]);
+      try packed.updates.push((FileRange){ .start = off, .end = off + 80 });
     }
-    i = i + 1;
+    putU64Le(&mut image, dest, f.digestHigh);
+    putU64Le(&mut image, dest + 8, f.digestLow);
+    putU64Le(&mut image, dest + 4 * 8, f.bodySize);
+    putU64Le(&mut image, dest + 9 * 8, f.rodataSize);
   }
   const high := state.chunkHashHigh.asSlice();
   const low := state.chunkHashLow.asSlice();
-  i = 0;
-  while (i < high.len) {
-    putU64Le(raw, packed.chunkStart + 16 * i, high[i]);
-    putU64Le(raw, packed.chunkStart + 16 * i + 8, low[i]);
-    i = i + 1;
-  }
-  if (sparseWrite) {
+  start := packed.chunkStart;
+  if (packed.compact) {
+    start = image.len();
+    try image.pushRepeated(0, high.len * 16);
     try packed.updates.push((FileRange){ .start = packed.chunkStart, .end = packed.chunkStart + high.len * 16 });
   }
-  return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)));
+  for (i: usize = 0; i < high.len; i++) {
+    putU64Le(&mut image, start + 16 * i, high[i]);
+    putU64Le(&mut image, start + 16 * i + 8, low[i]);
+  }
+  return .Ok(image);
 }
 
 // Pure in-memory incremental patch planner: zero-decode chunk hashing, dirty-chunk decoding,
@@ -1541,7 +1551,7 @@ fn prepareInPlacePatches(
   a: AllocRef,
   state: &mut IncrementalState,
   packed: &mut PackedState,
-  raw: &mut ByteBuf,
+  raw: &[u8],
   parts: []const str,
 ) -> Result<PatchPlan, AllocError> {
   // 2. O(dirty) chunk filter: scan raw `x86_object` chunk boundaries without decoding and skip
@@ -1637,7 +1647,7 @@ fn prepareInPlacePatches(
     }
     pos := packed.symbolStart;
     const valid := try readSymbols(
-      a, raw.asBytes(), &mut pos, packed, filter.asSlice(), &mut state.funcs, &mut state.objs, &mut state.globals
+      a, raw, &mut pos, packed, filter.asSlice(), &mut state.funcs, &mut state.objs, &mut state.globals
     );
     if (!valid) {
       return .Ok(PatchPlan.Fallback);
@@ -2718,6 +2728,15 @@ fn writeUpdatedState(
   packed: &PackedState,
   encoded: &[u8],
 ) -> Result<bool, ElfLinkError> {
+  if (packed.compact) {
+    observe.note(observe.NOTE_WRITE, statePath);
+    // A partial edit leaves invalid magic. Fall back to the full linker,
+    // which can regenerate a complete sidecar without reading this mapping.
+    return match host_rename.pwriteGuardedEdits(a, statePath, packed.originalSize, encoded, packed.updates.asSlice(), '?') {
+      .Ok(o) => .Ok(o == PatchOutcome.Applied),
+      .Err(_) => .Ok(false),
+    };
+  }
   if (packed.updates.len() != 0) {
     observe.note(observe.NOTE_WRITE, statePath);
     // Keep the entire updated state for the same sequential-write fallback even on a short
@@ -2744,7 +2763,7 @@ fn tryPatchInPlace(
   state: &mut IncrementalState,
   inputsHash: ContentHash,
   packed: &mut PackedState,
-  raw: &mut ByteBuf,
+  raw: &[u8],
   parts: []const str,
 ) -> Result<Option<IncrementalResult>, ElfLinkError> {
   // 1. Validate fingerprint and existing output binary length.
@@ -2772,7 +2791,7 @@ fn tryPatchInPlace(
       return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
     },
     .SkippedUpdateState(encodedState) => {
-      try writeUpdatedState(a, statePath, packed, encodedState.asBytes());
+      if (!(try writeUpdatedState(a, statePath, packed, encodedState.asBytes()))) { return .Ok(.None); }
       return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
     },
     .Apply { patches, patchedCount, encodedState } => {
@@ -2790,7 +2809,7 @@ fn tryPatchInPlace(
           return .Ok(.None);
         },
       };
-      try writeUpdatedState(a, statePath, packed, encodedState.asBytes());
+      if (!(try writeUpdatedState(a, statePath, packed, encodedState.asBytes()))) { return .Ok(.None); }
       return .Ok(.Some((IncrementalResult){
         .mode = LinkMode.Patched,
         .patchedCount = patchedCount,
@@ -2839,7 +2858,7 @@ fn linkOrPatchParts(
 
   if (useInc) {
     inputsHash = try fingerprintInputs(a, options, hasDebug);
-    rawState: Option<ByteBuf> = match fs.readFile(a, statePath.asStr()) {
+    rawState: Option<MappedFile> = match MappedFile.openReadOnly(a, statePath.asStr()) {
       .Ok(b) => .Some(b),
       .Err(e) => {
         if (e == fs.FsError.AllocFailed) {
@@ -2849,16 +2868,16 @@ fn linkOrPatchParts(
       },
     };
     if let .Some(stateBytes) = rawState {
-      raw := stateBytes;
+      raw := stateBytes.asSlice();
       packed := packedState(a, true);
-      decodedOpt := match decodeStateImpl(a, raw.asBytes(), &mut packed) {
+      decodedOpt := match decodeStateImpl(a, raw, &mut packed) {
         .Ok(opt) => opt,
         .Err(e) => { return .Err(.Alloc(e)); },
       };
       if let .Some(decodedSt) = decodedOpt {
         st := decodedSt;
         patchedOpt := try tryPatchInPlace(
-          a, output, statePath.asStr(), &mut st, inputsHash, &mut packed, &mut raw, parts
+          a, output, statePath.asStr(), &mut st, inputsHash, &mut packed, raw, parts
         );
         if let .Some(patched) = patchedOpt {
           return .Ok(patched);
@@ -3166,7 +3185,7 @@ static if (Build.isTest) {
     unpacked := packedState(a, false);
     const one: [1]str = { fragments };
     const parts: []const str = { .ptr = &one[0], .len = 1 };
-    plan := expectOk(prepareInPlacePatches(a, &mut full, &mut unpacked, &mut raw, parts));
+    plan := expectOk(prepareInPlacePatches(a, &mut full, &mut unpacked, raw.asBytes(), parts));
     match plan {
       .Apply { patches, patchedCount, encodedState } => {
         _ := &patches;
