@@ -13,6 +13,31 @@
 - `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.vel)) (see [examples/README.md](examples/README.md))
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 
+## Install a dev build
+
+Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://releases.silklang.org/releases.json) lists all builds and their SHA-256 checksums.
+
+```sh
+# Last manually pinned compiler
+curl -fsSL https://releases.silklang.org/install.sh | sh
+
+# Newest successful build
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --latest
+
+# A specific ID from releases.json
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
+```
+
+Add `$HOME/.vel/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.vel/versions`, and switches the `vel` symlink. Set `VEL_HOME` to change the install directory.
+
+### Publish and pin
+
+Each push to `main` builds the self-hosted Vel compiler on Linux and macOS with LLVM at `-O2`. The release ID combines `git rev-list --count HEAD` and the first 12 characters of the commit SHA. Only after both archives upload does `releases.json` list the new ID and its checksums. The highest commit count wins `latest`, even when jobs finish out of order. A new ID with the same count wins a tie.
+
+To change the default or roll back, open **Actions → Pin release → Run workflow** on `main` and enter an ID from `releases.json`. Publishing never changes the pin.
+
+The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/release.yml) runs `vel task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses a known compiler and archive checksum from `pin.yml` to run `vel task pin` even if the current compiler fails to build.
+
 ## Building `vel`
 
 Requires the Silk toolchain (`silk`):
