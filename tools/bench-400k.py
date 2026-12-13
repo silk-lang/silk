@@ -2,6 +2,8 @@
 """Measure a reproducible 400,000-line build and verify each generated binary."""
 
 import argparse
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,7 +31,22 @@ def generate(root):
     (root / "main.vel").write_text("\n".join(lines) + "\n")
 
 
-def measure(compiler, backend, root):
+def run_compiler(command, root, resources):
+    if not resources:
+        subprocess.run(command, check=True, cwd=root)
+        return ""
+    # Wait for this build alone. RUSAGE_CHILDREN would retain the cold peak
+    # across both incremental runs and include the generated test binaries.
+    with subprocess.Popen(command, cwd=root) as process:
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+    mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
+    return f", {mib:.1f} MiB peak RSS, {usage.ru_utime + usage.ru_stime:.3f} CPU s"
+
+
+def measure(compiler, backend, root, resources=False):
     output = root / "app"
     source = root / "leaf0.vel"
     command = [
@@ -41,21 +58,25 @@ def measure(compiler, backend, root):
         if phase == "leaf edit":
             source.write_text(source.read_text().replace("v += 1;", "v += 2;", 1))
         start = time.perf_counter()
-        subprocess.run(command, check=True, cwd=root)
+        stats = run_compiler(command, root, resources)
         elapsed = time.perf_counter() - start
         status = subprocess.run([output], cwd=root).returncode
         expected = 1 if phase == "leaf edit" else 0
         if status != expected:
             raise SystemExit(f"{phase} produced exit code {status}, expected {expected}")
-        print(f"{backend} {phase} {elapsed * 1000:.1f} ms", flush=True)
+        print(f"{backend} {phase} {elapsed * 1000:.1f} ms{stats}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--backend", choices=["direct", "llvm"], default="direct")
+    parser.add_argument("--resources", action="store_true",
+                        help="report per-build peak RSS and CPU time on Linux and macOS")
     args = parser.parse_args()
+    if args.resources and (sys.platform not in ("linux", "darwin") or not hasattr(os, "wait4")):
+        parser.error("--resources requires Linux or macOS with wait4")
     with tempfile.TemporaryDirectory(prefix="vel-400k-") as directory:
         root = Path(directory)
         generate(root)
-        measure(args.compiler.resolve(strict=True), args.backend, root)
+        measure(args.compiler.resolve(strict=True), args.backend, root, args.resources)

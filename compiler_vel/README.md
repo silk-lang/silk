@@ -77,4 +77,6 @@ The scale benchmark generates 200 leaf modules of 2,000 lines each plus an
 entry module. It times a cold build, an unchanged rebuild and a single leaf
 edit. Each build runs in the same temporary project, and each binary must
 produce the expected exit code. Compare two compilers with the same generator
-and host.
+and host. On Linux and macOS, add `--resources` to report peak resident
+memory and CPU time separately for each compiler invocation. The peak includes
+process startup, which can dominate very small incremental builds.
