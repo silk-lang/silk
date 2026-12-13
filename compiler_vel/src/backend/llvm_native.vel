@@ -8,13 +8,16 @@
 //! already listening, [`ensureLoadedInProcess`] to pre-load `libLLVM` for parallel worker-pool
 //! compilation, [`setSelfExecutable`] from CLI entrypoints to allow detached daemon auto-spawn,
 //! and [`runDaemon`] to serve `vel --llvm-daemon <sockPath>`.
+import backend.bitcode as bitcode_mod
 import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
 import std.encoding.endian { readU16Le, readU32Le, writeU16Le, writeU32Le }
 import std.env as env
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.general { deinitGeneralAllocator, makeGeneralAllocator }
 import std.mem.layout { AllocError }
+import std.mem.ops { replace }
 import std.mem.system { SystemAllocator }
 import std.net.unix { UnixError, UnixListener, UnixStream }
 import std.os.dl as os_dl
@@ -23,7 +26,8 @@ import std.os.fs as os_fs
 import std.os.thread as os_thread
 import std.proc { Command, ProcError }
 import std.sync.atomic { AtomicU32, Ordering }
-import std.sync.locks { RawMutex }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex, RawMutex }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -36,6 +40,7 @@ test import std.testing {
   testAlloc,
 }
 import std.thread as thread
+import std.thread { JoinHandle }
 import std.time { Instant }
 
 /// Outcome of compiling an LLVM bitcode module to a native object file via `libLLVM`.
@@ -48,8 +53,24 @@ pub owned enum NativeCompileResult {
   Failed { detail: ByteBuf },
 };
 
+owned struct DaemonRequest {
+  stream: UnixStream,
+  deadlineNs: u64,
+};
+
+/// An encoded codegen unit. Its optional outstanding daemon request owns the
+/// connection, so a failed cache scan also releases the socket.
+pub owned struct PreparedModule {
+  pub bytes: ByteBuf,
+  request: Option<DaemonRequest>,
+};
+
 static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
   const MAGIC_COMPILE: u32 = 0x564C4C56;
+  // An older serial daemon closes a connection with an unknown frame. Treat
+  // that as no parallel capacity and use the existing in-process worker path.
+  const MAGIC_CAPACITY: u32 = 0x564C4C43;
+  const DAEMON_WORKERS: usize = 4;
   const MAGIC_PING: u32 = 0x564C4C50;
   const PROTOCOL_VERSION: u32 = 1;
   const MAX_META_LEN: usize = 1024;
@@ -876,25 +897,49 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     return true;
   }
 
-  fn tryPingDaemonAt(a: AllocRef, sockPath: &[u8]) -> bool {
+  fn queryDaemon(a: AllocRef, sockPath: &[u8], magic: u32) -> Option<u8> {
     deadlineNs := deadlineAfterNs(PING_TIMEOUT_NS);
     stream := match UnixStream.connectTimeoutMs(a, sockPath, PING_TIMEOUT_MS) {
       .Ok(s) => s,
-      .Err(_) => { return false; },
+      .Err(_) => { return .None; },
     };
     pingBuf: [4]u8 = {};
-    encodePingFrame(pingBuf[0..4]);
+    writeU32Le(pingBuf[0..4], 0, magic);
     if (!writeExact(&mut stream, pingBuf[0..4], deadlineNs)) {
       stream.close();
-      return false;
+      return .None;
     }
     pongBuf: [1]u8 = { 1 };
     got := readExact(&mut stream, pongBuf[0..1], deadlineNs);
     stream.close();
-    return got == ReadExactStatus.Ok && pongBuf[0] == 0;
+    if (got != ReadExactStatus.Ok) { return .None; }
+    return .Some(pongBuf[0]);
   }
 
-  fn tryCompileViaDaemon(
+  fn tryPingDaemonAt(a: AllocRef, sockPath: &[u8]) -> bool {
+    return match queryDaemon(a, sockPath, MAGIC_PING) {
+      .Some(value) => value == 0,
+      .None => false,
+    };
+  }
+
+  /// Keep an already running daemon when it can service the whole worker
+  /// batch in parallel. Otherwise load libLLVM once before starting workers.
+  pub fn prepareParallel(a: AllocRef, workers: usize, fragmentBytes: usize) {
+    if (loadApiState(Ordering.Acquire) != 0 || envEqualsOne("VEL_NO_LIBLLVM\0")) { return; }
+    // Bound the bytes sent to the shared service. For large batches, local
+    // compilation amortizes loading the library and avoids the socket copies.
+    if (workers <= DAEMON_WORKERS && fragmentBytes <= 1048576 && !envEqualsOne("VEL_NO_LLVM_DAEMON\0")) {
+      if let .Ok(path) = defaultSocketPath(a) {
+        if let .Some(count) = queryDaemon(a, path.asBytes(), MAGIC_CAPACITY) {
+          if ((usize)count >= workers) { return; }
+        }
+      }
+    }
+    _ := ensureLoadedInProcess();
+  }
+
+  fn sendCompile(
     a: AllocRef,
     sockPath: &[u8],
     bitcode: &[u8],
@@ -902,13 +947,13 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     cpu: &[u8],
     optCode: u8,
     relocMode: u8,
-  ) -> Result<DaemonAttempt, AllocError> {
+  ) -> Result<Option<DaemonRequest>, AllocError> {
     if (triple.len > MAX_META_LEN || cpu.len > MAX_META_LEN || bitcode.len > MAX_BITCODE_BYTES) {
-      return .Ok(.Unavailable);
+      return .Ok(.None);
     }
     stream := match UnixStream.connectTimeoutMs(a, sockPath, CONNECT_TIMEOUT_MS) {
       .Ok(s) => s,
-      .Err(_) => { return .Ok(.Unavailable); },
+      .Err(_) => { return .Ok(.None); },
     };
 
     ioDeadlineNs := deadlineAfterNs(IO_TIMEOUT_NS);
@@ -925,37 +970,38 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
 
     if (!writeExact(&mut stream, headBuf.asBytes(), ioDeadlineNs)) {
       stream.close();
-      return .Ok(.Unavailable);
+      return .Ok(.None);
     }
     if (bitcode.len > 0) {
       if (!writeExact(&mut stream, bitcode, ioDeadlineNs)) {
         stream.close();
-        return .Ok(.Unavailable);
+        return .Ok(.None);
       }
     }
 
+    return .Ok(.Some((DaemonRequest){ .stream = stream, .deadlineNs = ioDeadlineNs }));
+  }
+
+  fn receiveCompile(a: AllocRef, request: DaemonRequest) -> Result<DaemonAttempt, AllocError> {
+    ioDeadlineNs := request.deadlineNs;
     respHdrBuf: [8]u8 = {};
-    if (readExact(&mut stream, respHdrBuf[0..8], ioDeadlineNs) != ReadExactStatus.Ok) {
-      stream.close();
+    if (readExact(&mut request.stream, respHdrBuf[0..8], ioDeadlineNs) != ReadExactStatus.Ok) {
       return .Ok(.Unavailable);
     }
     respHdr := match decodeResponseHeader(respHdrBuf[0..8]) {
       .Some(h) => h,
       .None => {
-        stream.close();
         return .Ok(.Unavailable);
       },
     };
 
     payload := ByteBuf.new(a);
     if (respHdr.payloadLen > 0) {
-      gotBody := try readExactIntoBuf(&mut stream, &mut payload, respHdr.payloadLen, ioDeadlineNs);
+      gotBody := try readExactIntoBuf(&mut request.stream, &mut payload, respHdr.payloadLen, ioDeadlineNs);
       if (gotBody != ReadExactStatus.Ok) {
-        stream.close();
         return .Ok(.Unavailable);
       }
     }
-    stream.close();
 
     if (respHdr.status == 0) {
       return .Ok(.Compiled { .object = payload });
@@ -964,6 +1010,21 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       return .Ok(.Failed { .detail = payload });
     }
     return .Ok(.Unavailable);
+  }
+
+  fn tryCompileViaDaemon(
+    a: AllocRef,
+    sockPath: &[u8],
+    bitcode: &[u8],
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<DaemonAttempt, AllocError> {
+    return match try sendCompile(a, sockPath, bitcode, triple, cpu, optCode, relocMode) {
+      .Some(request) => receiveCompile(a, request),
+      .None => .Ok(.Unavailable),
+    };
   }
 
   fn maybeSpawnDaemon(a: AllocRef, sockPath: &[u8]) -> Result<bool, AllocError> {
@@ -1007,7 +1068,7 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     };
   }
 
-  fn handleDaemonConnection(a: AllocRef, stream: &mut UnixStream) -> Result<bool, AllocError> {
+  fn handleDaemonConnection(a: AllocRef, stream: &mut UnixStream, capacity: u8) -> Result<bool, AllocError> {
     while (true) {
       ioDeadlineNs := deadlineAfterNs(IO_TIMEOUT_NS);
       magicBuf: [4]u8 = {};
@@ -1017,8 +1078,8 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
         .Failed => { return .Ok(false); },
       };
       magic := readU32Le(magicBuf[0..4], 0);
-      if (magic == MAGIC_PING) {
-        pong: [1]u8 = { 0 };
+      if (magic == MAGIC_PING || magic == MAGIC_CAPACITY) {
+        pong: [1]u8 = { magic == MAGIC_PING ? (u8)0 : capacity };
         if (!writeExact(stream, pong[0..1], ioDeadlineNs)) {
           return .Ok(false);
         }
@@ -1121,6 +1182,66 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     return .Ok(true);
   }
 
+  owned struct DaemonPool {
+    listener: Mutex<UnixListener>,
+    idleMs: i32,
+    active: AtomicU32,
+    workers: AtomicU32,
+  };
+
+  // Serialize accept and shutdown, releasing the listener lock before reading
+  // or compiling. Each accepted connection keeps its own context and buffers.
+  fn daemonAccept(pool: &DaemonPool) -> Result<Option<UnixStream>, UnixError> {
+    guard := pool.listener.lock();
+    listener := guard.getMut();
+    if (listener.fd() < 0) { return .Ok(.None); }
+    while (true) {
+      match listener.acceptTimeoutMs(pool.idleMs) {
+        .Ok(opt) => {
+          if let .Some(stream) = opt {
+            _ := pool.active.fetchAdd(1, Ordering.Relaxed);
+            return .Ok(.Some(stream));
+          }
+        },
+        .Err(err) => {
+          if (err != UnixError.Timeout) {
+            listener.close();
+            return .Err(err);
+          }
+        },
+      };
+      if (pool.active.load(Ordering.Acquire) == 0) {
+        listener.close();
+        return .Ok(.None);
+      }
+    }
+    return .Ok(.None);
+  }
+
+  fn serveDaemon(pool: Arc<DaemonPool>) -> i32 {
+    sys := SystemAllocator.new();
+    a := sys.syncAllocRef().asAllocRef();
+    while (true) {
+      opt := match daemonAccept(pool.get()) {
+        .Ok(value) => value,
+        .Err(_) => { return 1; },
+      };
+      if let .Some(stream) = opt {
+        capacity := (u8)pool.get().workers.load(Ordering.Acquire);
+        served := handleDaemonConnection(a, &mut stream, capacity);
+        stream.close();
+        _ := pool.get().active.fetchSub(1, Ordering.Release);
+        if (Type.isVariant(&served, .Err)) {
+          _ := pool.get().workers.fetchSub(1, Ordering.Release);
+          return 2;
+        }
+      } else {
+        return 0;
+      }
+    }
+    return 0;
+  }
+
   fn runDaemonWithIdleMs(
     a: AllocRef,
     sockPath: &[u8],
@@ -1137,7 +1258,9 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       return .Ok(0);
     }
     _ := try unlinkSocketPath(a, sockPath);
-    listener := match UnixListener.bind(a, sockPath, 128) {
+    sys := SystemAllocator.new();
+    sync := sys.syncAllocRef();
+    listener := match UnixListener.bind(sync.asAllocRef(), sockPath, 128) {
       .Ok(l) => l,
       .Err(err) => {
         if (err == UnixError.AllocFailed) {
@@ -1153,32 +1276,32 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       },
     };
 
-    exitCode: i32 = 0;
-    while (true) {
-      match listener.acceptTimeoutMs(idleTimeoutMs) {
-        .Ok(optStream) => {
-          match optStream {
-            .Some(stream) => {
-              _ := try handleDaemonConnection(a, &mut stream);
-              stream.close();
-            },
-            .None => {
-              exitCode = 0;
-              break;
-            },
-          };
+    pool := try Arc<DaemonPool>.new(sync, (DaemonPool){
+      .listener = Mutex<UnixListener>.new(listener),
+      .idleMs = idleTimeoutMs,
+      .active = AtomicU32.new(0),
+      .workers = AtomicU32.new(1),
+    });
+    handles := try Vec<JoinHandle<i32>>.withCapacity(a, DAEMON_WORKERS - 1);
+    while (handles.len() < DAEMON_WORKERS - 1) {
+      match thread.spawnWith<Arc<DaemonPool>, i32>(sync, pool.clone(), serveDaemon) {
+        .Ok(h) => {
+          _ := handles.push(h);
+          _ := pool.get().workers.fetchAdd(1, Ordering.Release);
         },
-        .Err(err) => {
-          if (err == UnixError.Timeout) {
-            exitCode = 0;
-          } else {
-            exitCode = 1;
-          }
-          break;
-        },
+        .Err(_) => { break; },
       };
     }
-    listener.close();
+    exitCode := serveDaemon(pool.clone());
+    while (handles.len() > 0) {
+      if let .Some(handle) = handles.pop() {
+        match handle.join() {
+          .Ok(code) => { if (code > exitCode) { exitCode = code; } },
+          .Err(_) => { if (exitCode == 0) { exitCode = 1; } },
+        };
+      }
+    }
+    if (exitCode == 2) { return .Err(AllocError.OutOfMemory); }
     return .Ok(exitCode);
   }
 
@@ -1228,6 +1351,16 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     return .Ok(ensureLoadedInProcess());
   }
 
+  // Once a daemon attempt loses its connection, switch to in-process codegen
+  // for this invocation. Subsequent requests need no second daemon timeout.
+  fn daemonUnavailable(a: AllocRef, sockPath: &[u8]) -> Result<bool, AllocError> {
+    if (!ensureLoadedInProcess()) {
+      return .Ok(false);
+    }
+    _ := try maybeSpawnDaemon(a, sockPath);
+    return .Ok(true);
+  }
+
   /// Compiles LLVM bitcode `bitcode` for `(triple, cpu, optCode, relocMode)` to an object file.
   pub fn compileBitcode(
     a: AllocRef,
@@ -1262,10 +1395,9 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
         .Compiled { object } => .Ok(.Compiled { .object = object }),
         .Failed { detail } => .Ok(.Failed { .detail = detail }),
         .Unavailable => {
-          if (!ensureLoadedInProcess()) {
+          if (!try daemonUnavailable(a, sockPath.asBytes())) {
             return .Ok(.Unavailable);
           }
-          _ := try maybeSpawnDaemon(a, sockPath.asBytes());
           return compileBitcodeInProcess(a, bitcode, triple, cpu, optCode, relocMode);
         },
       };
@@ -1278,6 +1410,8 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     return runDaemonWithIdleMs(a, sockPath, DAEMON_IDLE_TIMEOUT_MS);
   }
 } else {
+  pub fn prepareParallel(_a: AllocRef, _workers: usize, _fragmentBytes: usize) {}
+
   pub fn setSelfExecutable(_path: &[u8]) {}
 
   pub fn ensureLoadedInProcess() -> bool {
@@ -1301,6 +1435,74 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
 
   pub fn runDaemon(_a: AllocRef, _sockPath: &[u8]) -> Result<i32, AllocError> {
     return .Ok(1);
+  }
+}
+
+impl PreparedModule {
+  pub fn encode(a: AllocRef, fragments: &[u8], debug: &[u8]) -> Result<PreparedModule, AllocError> {
+    bytes := ByteBuf.new(a);
+    if (debug.len > 0) {
+      bytes = try bitcode_mod.compileDebug(a, fragments, debug);
+    } else {
+      bytes = try bitcode_mod.compile(a, fragments);
+    }
+    return .Ok((PreparedModule){ .bytes = bytes, .request = Option<DaemonRequest>.None });
+  }
+
+  /// Send the first miss while the caller continues checking the object cache.
+  /// When libLLVM is already loaded, leave encoding to the parallel workers.
+  pub fn start(
+    a: AllocRef,
+    fragments: &[u8],
+    debug: &[u8],
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<Option<PreparedModule>, AllocError> {
+    static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
+      if (loadApiState(Ordering.Acquire) == 0 && !envEqualsOne("VEL_NO_LLVM_DAEMON\0")
+        && !envEqualsOne("VEL_NO_LIBLLVM\0")) {
+        sock := try defaultSocketPath(a);
+        module := try PreparedModule.encode(a, fragments, debug);
+        module.request = try sendCompile(
+          a, sock.asBytes(), module.bytes.asBytes(), triple, cpu, optCode, relocMode
+        );
+        if let .Some(request) = &mut module.request {
+          // The first job may still be in flight when prepareParallel probes
+          // capacity on a second connection. Let a serial daemon finish serving
+          // this socket without waiting for us to collect the reply.
+          request.stream.shutdownWrite();
+        } else {
+          _ := try daemonUnavailable(a, sock.asBytes());
+        }
+        return .Ok(.Some(module));
+      }
+    }
+    return .Ok(.None);
+  }
+
+  pub fn compile(
+    self: &mut Self,
+    a: AllocRef,
+    triple: &[u8],
+    cpu: &[u8],
+    optCode: u8,
+    relocMode: u8,
+  ) -> Result<NativeCompileResult, AllocError> {
+    static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
+      if let .Some(request) = replace(&mut self.request, .None) {
+        match try receiveCompile(a, request) {
+          .Compiled { object } => { return .Ok(.Compiled { .object = object }); },
+          .Failed { detail } => { return .Ok(.Failed { .detail = detail }); },
+          .Unavailable => {
+            sock := try defaultSocketPath(a);
+            _ := try daemonUnavailable(a, sock.asBytes());
+          },
+        };
+      }
+    }
+    return compileBitcode(a, self.bytes.asBytes(), triple, cpu, optCode, relocMode);
   }
 }
 

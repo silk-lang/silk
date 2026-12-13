@@ -2,11 +2,13 @@
 import driver.cache_gc as cache_gc
 import driver.host_rename as host_rename
 import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.os.fs { FsError }
+import std.os.fs { FsError, realtimeNowNs }
 import std.path as path_mod
 test import std.testing {
   expectFalse,
@@ -35,6 +37,60 @@ fn shardedPath(a: AllocRef, directory: str, filename: str) -> Result<ByteBuf, Al
   return path_mod.join(a, directory, relative.asStr());
 }
 
+fn objectPath(
+  a: AllocRef,
+  directory: str,
+  identity: &[u8],
+  module: ContentHash,
+  sharded: bool,
+) -> Result<ByteBuf, FsError> {
+  stream := ContentHash.stream();
+  wholeTag: [6]u8 = { 'w', 'h', 'o', 'l', 'e', 0 };
+  wholeSl: &[u8] = { .ptr = &wholeTag[0], .len = 6 };
+  stream.append(wholeSl);
+  stream.append(identity);
+  stream.appendByte(0);
+  bodyHex := ContentHash.digits(module);
+  stream.appendStr(bodyHex.asStr());
+  digest := stream.finish();
+
+  name: [34]u8 = {};
+  _ := ContentHash.writeDigits(digest, name[0..32]);
+  name[32] = '.';
+  name[33] = 'o';
+  object := ByteBuf.new(a);
+  if (sharded) {
+    object = match shardedPath(a, directory, name[..]) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(.AllocFailed); },
+    };
+    parent := path_mod.parent(object.asStr());
+    if (parent.len > 0) {
+      _ := try fs.mkdirAll(a, parent);
+    }
+  } else {
+    object = match path_mod.join(a, directory, name[..]) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(.AllocFailed); },
+    };
+  }
+  return .Ok(object);
+}
+
+// The existence probe already has the mtime. Only older objects need a second
+// stat in touchIfStale to check the timestamp again before updating it.
+fn probeObject(a: AllocRef, path: str) -> bool {
+  const meta := match fs.stat(a, path) {
+    .Ok(value) => value,
+    .Err(_) => { return false; },
+  };
+  const now := (i64)(realtimeNowNs() / 1000000000ULL);
+  if (meta.mtimeSec <= now - cache_gc.TOUCH_INTERVAL_SECONDS) {
+    cache_gc.touchIfStale(a, path);
+  }
+  return true;
+}
+
 /// Computes the cached object path in `directory` named by a SipHash-1-3-128 digest of
 /// `identity` and the module's `ContentHash`, ensuring parent directories exist.
 /// When `sharded` is true, the object lives under `<directory>/<xx>/<hash>.o`.
@@ -46,46 +102,69 @@ pub fn wholeObject(
   sharded: bool,
 ) -> Result<ByteBuf, FsError> {
   _ := try fs.mkdirAll(a, directory);
-  stream := ContentHash.stream();
-  wholeTag: [6]u8 = { 'w', 'h', 'o', 'l', 'e', 0 };
-  wholeSl: &[u8] = { .ptr = &wholeTag[0], .len = 6 };
-  stream.append(wholeSl);
-  stream.append(identity);
-  stream.appendByte(0);
-  bodyHex := ContentHash.digits(module);
-  stream.appendStr(bodyHex.asStr());
-  digest := stream.finish();
-
-  digestHex := ContentHash.digits(digest);
-  name := match ByteBuf.fromStr(a, digestHex.asStr()) {
-    .Ok(b) => b,
-    .Err(_) => { return .Err(.AllocFailed); },
-  };
-  match name.pushStr(".o") {
-    .Ok(_) => {},
-    .Err(_) => { return .Err(.AllocFailed); },
-  };
-
-  object := ByteBuf.new(a);
-  if (sharded) {
-    object = match shardedPath(a, directory, name.asStr()) {
-      .Ok(b) => b,
-      .Err(_) => { return .Err(.AllocFailed); },
-    };
-    parent := path_mod.parent(object.asStr());
-    if (parent.len > 0) {
-      _ := try fs.mkdirAll(a, parent);
-    }
-  } else {
-    object = match path_mod.join(a, directory, name.asStr()) {
-      .Ok(b) => b,
-      .Err(_) => { return .Err(.AllocFailed); },
-    };
-  }
-  if (fs.exists(a, object.asStr())) {
-    cache_gc.touchIfStale(a, object.asStr());
-  }
+  object := try objectPath(a, directory, identity, module, sharded);
+  _ := probeObject(a, object.asStr());
   return .Ok(object);
+}
+
+/// Unique object cache misses in original job order, indexed by object path.
+pub owned struct MissQueue {
+  indices: Vec<usize>,
+  lookup: InternIndex,
+};
+
+impl MissQueue {
+  pub fn new(a: AllocRef) -> MissQueue {
+    return (MissQueue){ .indices = Vec<usize>.new(a), .lookup = InternIndex.new(a) };
+  }
+
+  pub fn asSlice(self: &Self) -> &[usize] {
+    return self.indices.asSlice();
+  }
+
+  // Verify full paths on hash collisions. The index's ordinals correspond to misses,
+  // while each entry in indices names the first job that will produce that object.
+  fn enqueue(self: &mut Self, paths: &[ByteBuf], object: &ByteBuf) -> Result<bool, AllocError> {
+    const hash := InternIndex.hashBytes(0, object.asBytes());
+    pos := self.lookup.first(hash);
+    while (pos != NO_ENTRY) {
+      if (paths[self.indices.asSlice()[pos]].eqStr(object.asStr())) {
+        return .Ok(false);
+      }
+      pos = self.lookup.after(pos);
+    }
+    try self.indices.push(paths.len);
+    try self.lookup.record(hash);
+    return .Ok(true);
+  }
+
+  /// Appends a flat cache path to `paths`, returning whether this job must build it.
+  /// The batch shares one directory, created once at the first job.
+  pub fn add(
+    self: &mut Self,
+    a: AllocRef,
+    directory: str,
+    identity: &[u8],
+    module: ContentHash,
+    paths: &mut Vec<ByteBuf>,
+  ) -> Result<bool, FsError> {
+    if (paths.len() == 0) {
+      _ := try fs.mkdirAll(a, directory);
+    }
+    object := try objectPath(a, directory, identity, module, false);
+    scheduled := false;
+    if (!probeObject(a, object.asStr())) {
+      scheduled = match self.enqueue(paths.asSlice(), &object) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(.AllocFailed); },
+      };
+    }
+    match paths.push(object) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(.AllocFailed); },
+    };
+    return .Ok(scheduled);
+  }
 }
 
 /// Returns the temporary path an object is compiled to before it is renamed over `object`:

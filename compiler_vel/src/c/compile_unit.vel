@@ -20,7 +20,6 @@ import backend.aarch64_macho_object as aarch64_macho_object
 import backend.aarch64_object {
   Fragment as A64Fragment,
   Function as A64Function,
-  Object as A64Object,
   ObjectError as A64ObjectError,
   Pointer as A64Pointer,
   decode as decodeA64,
@@ -61,8 +60,6 @@ import backend.x86_frame as x86_frame
 import backend.x86_helpers as x86_helpers
 import backend.x86_object {
   Fragment as X86Fragment,
-  Function as X86Function,
-  Object as X86DataObject,
   ObjectError as X86ObjectError,
   Pointer as X86Pointer,
   decode as decodeX86,
@@ -172,9 +169,11 @@ import driver.macho_resolve as macho_resolve
 import driver.native_link_input { NativeLinkInput }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
+import semantic.intern_index { InternIndex }
 import semantic.target { Id }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
+import std.collections.slice { reverse }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -755,6 +754,46 @@ fn recordTagReadsFromType(
   return .Ok(true);
 }
 
+// A folded layout query reads by-value field layouts transitively. The digest of a
+// containing struct alone names the nested tags but does not include their fields.
+fn recordLayoutReads(
+  reads: &mut BodyReadSet,
+  ty: TypeId,
+  types: &TypeArena,
+  scope: &ScopeTable,
+  idents: &IdentTable,
+  visited: &mut Vec<u32>,
+) -> Result<bool, AllocError> {
+  if (!ty.isValid()) { return .Ok(true); }
+  node := types.node(ty);
+  match node.kind {
+    TypeKind.Qualified | TypeKind.Array | TypeKind.Atomic | TypeKind.Typedef => {
+      if (node.kind == TypeKind.Typedef) {
+        if let .Some(name) = idents.lookup(node.typedefName.asBytes()) {
+          if let .Some(dr) = scope.peekFileOrdinary(name) {
+            _ := try reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+          }
+        }
+      }
+      return recordLayoutReads(reads, node.inner, types, scope, idents, visited);
+    },
+    TypeKind.Tag => {
+      const seen := visited.asSlice();
+      for (i: usize = 0; i < seen.len; i++) {
+        if (seen[i] == node.tag.index) { return .Ok(true); }
+      }
+      _ := try visited.push(node.tag.index);
+      _ := try recordTagReadsFromType(reads, ty, types, scope, idents, 0);
+      const fields := types.tagRecord(node.tag).fields.asSlice();
+      for (i: usize = 0; i < fields.len; i++) {
+        _ := try recordLayoutReads(reads, fields[i].ty, types, scope, idents, visited);
+      }
+    },
+    _ => {},
+  };
+  return .Ok(true);
+}
+
 /// Slots in `collectBodyReads`'s table of expression types whose tag reads are already recorded.
 const WALKED_TYPES: usize = 256;
 
@@ -784,6 +823,7 @@ fn collectBodyReads(
     try walked.push(U32_MAX);
     wi = wi + 1;
   }
+  layoutTags := Vec<u32>.new(a);
   walkedMut := walked.asMutSlice();
   exprs := tb.typed.exprs.asSlice();
   ei: usize = 0;
@@ -793,6 +833,10 @@ fn collectBodyReads(
     if (walkedMut[walkedAt] != ex.ty.index) {
       _ := try recordTagReadsFromType(&mut reads, ex.ty, types, scope, idents, 0);
       walkedMut[walkedAt] = ex.ty.index;
+    }
+    if (ex.kind == ExprKind.SizeofType || ex.kind == ExprKind.SizeofExpr || ex.kind == ExprKind.AlignofType) {
+      const operand := (TypeId){ .index = ex.extra };
+      _ := try recordLayoutReads(&mut reads, operand, types, scope, idents, &mut layoutTags);
     }
     // File-scope objects/functions AND enumeration constants: an enumerator's value is folded into
     // the body's code, so its declaration digest (which hashes the value) must be a read (§4.4).
@@ -848,74 +892,76 @@ pub fn computeBodyKey(
 // ---------------------------------------------------------------------------
 // Multi-TU internal-linkage symbol qualification & fragment helpers
 // ---------------------------------------------------------------------------
-fn hashNameBytesSlot(bytes: &[u8], mask: usize) -> usize {
-  h: u64 = 0xCBF29CE484222325ULL;
-  i: usize = 0;
-  while (i < bytes.len) {
-    h = (h ^ (u64)bytes[i]) * 0x100000001B3ULL;
-    i = i + 1;
-  }
-  h = h ^ (h >> 33);
-  return (usize)(h & (u64)mask);
-}
-
-fn buildLocalNameSet(a: AllocRef, locals: &[ByteBuf]) -> Result<Vec<u32>, AllocError> {
-  cap: usize = 32;
-  const need := locals.len * 2 + 1;
-  while (cap < need) {
-    cap = cap * 2;
-  }
-  table := try Vec<u32>.withCapacity(a, cap);
-  i: usize = 0;
-  while (i < cap) {
-    try table.push(U32_MAX);
-    i = i + 1;
-  }
-  const mask := cap - 1;
-  tMut := table.asMutSlice();
-  i = 0;
-  while (i < locals.len) {
-    const nm := locals[i].asBytes();
-    slot := hashNameBytesSlot(nm, mask);
-    while (true) {
-      const cur := tMut[slot];
-      if (cur == U32_MAX) {
-        tMut[slot] = (u32)i;
-        break;
-      }
-      if (sameBytes(locals[(usize)cur].asBytes(), nm)) {
-        break;
-      }
-      slot = (slot + 1) & mask;
-    }
-    i = i + 1;
-  }
-  return .Ok(table);
-}
-
-fn isInLocalNameSet(slots: &[u32], locals: &[ByteBuf], name: &[u8]) -> bool {
-  if (slots.len == 0) {
-    return false;
-  }
+// Zero denotes a vacant slot. All other entries use one-based indices into
+// the ordered list, and a hash collision always checks the complete spelling.
+fn localNameSlot(slots: &[usize], names: &[ByteBuf], name: &[u8]) -> usize {
   const mask := slots.len - 1;
-  slot := hashNameBytesSlot(name, mask);
-  while (true) {
-    const idx := slots[slot];
-    if (idx == U32_MAX) {
-      return false;
-    }
-    if (sameBytes(locals[(usize)idx].asBytes(), name)) {
-      return true;
-    }
+  slot := (usize)InternIndex.hashBytes(0, name) & mask;
+  while (slots[slot] != 0 && !sameBytes(names[slots[slot] - 1].asBytes(), name)) {
     slot = (slot + 1) & mask;
   }
-  return false;
+  return slot;
+}
+
+/// Index a list of symbols for local name qualification or further insertions.
+pub fn buildLocalNameSet(a: AllocRef, names: &[ByteBuf]) -> Result<Vec<usize>, AllocError> {
+  cap: usize = 16;
+  while (cap <= names.len * 2) { cap = cap * 2; }
+  slots := try Vec<usize>.zeroed(a, cap);
+  i: usize = 0;
+  while (i < names.len) {
+    const pos := localNameSlot(slots.asSlice(), names, names[i].asBytes());
+    slots.asMutSlice()[pos] = i + 1;
+    i = i + 1;
+  }
+  return .Ok(slots);
+}
+
+pub fn isInLocalNameSet(slots: &[usize], names: &[ByteBuf], name: &[u8]) -> bool {
+  return slots.len > 0 && slots[localNameSlot(slots, names, name)] != 0;
+}
+
+/// Preserve first-use order in the emitted list without scanning it for each
+/// new function, static object or string literal.
+pub struct LocalNames {
+  names: Vec<ByteBuf>,
+  slots: Vec<usize>,
+};
+
+impl LocalNames {
+  pub fn new(a: AllocRef) -> Self {
+    return (Self){ .names = Vec<ByteBuf>.new(a), .slots = Vec<usize>.new(a) };
+  }
+
+  pub fn add(self: &mut Self, a: AllocRef, name: &[u8]) -> Result<bool, AllocError> {
+    if (name.len == 0) { return .Ok(true); }
+    if (self.slots.len() <= self.names.len() * 2) {
+      self.slots = try buildLocalNameSet(a, self.names.asSlice());
+    }
+    const pos := localNameSlot(self.slots.asSlice(), self.names.asSlice(), name);
+    if (self.slots.asSlice()[pos] == 0) {
+      try self.names.push(try ByteBuf.fromSlice(a, name));
+      self.slots.asMutSlice()[pos] = self.names.len();
+    }
+    return .Ok(true);
+  }
+
+  /// Identical code folding renames symbols. Reindex on the next insertion.
+  pub fn forRename(self: &mut Self) -> &mut [ByteBuf] {
+    self.slots.clear();
+    return self.names.asMutSlice();
+  }
+
+  pub fn take(self: &mut Self, a: AllocRef) -> Vec<ByteBuf> {
+    self.slots.clear();
+    return replace<Vec<ByteBuf>>(&mut self.names, Vec<ByteBuf>.new(a));
+  }
 }
 
 fn qualifyNameWithIndex(
   a: AllocRef,
   name: &[u8],
-  slots: &[u32],
+  slots: &[usize],
   locals: &[ByteBuf],
   prefix: &[u8],
 ) -> Result<Option<ByteBuf>, AllocError> {
@@ -1524,65 +1570,17 @@ pub fn a64UnitsNeedIntRt(units: &[CompiledUnit]) -> bool {
   return false;
 }
 
-fn appendA64Fragment(a: AllocRef, dst: &mut A64Fragment, src: A64Fragment) -> Result<bool, AllocError> {
+fn appendA64Fragment(dst: &mut A64Fragment, src: A64Fragment) -> Result<bool, AllocError> {
   moved := src;
-  revFns := Vec<A64Function>.new(a);
-  while (true) {
-    match moved.functions.pop() {
-      .Some(v) => { try revFns.push(v); },
-      .None => { break; },
-    };
-  }
-  while (true) {
-    match revFns.pop() {
-      .Some(v) => { try dst.functions.push(v); },
-      .None => { break; },
-    };
-  }
-  revObjs := Vec<A64Object>.new(a);
-  while (true) {
-    match moved.objects.pop() {
-      .Some(v) => { try revObjs.push(v); },
-      .None => { break; },
-    };
-  }
-  while (true) {
-    match revObjs.pop() {
-      .Some(v) => { try dst.objects.push(v); },
-      .None => { break; },
-    };
-  }
+  try dst.functions.append(&mut moved.functions);
+  try dst.objects.append(&mut moved.objects);
   return .Ok(true);
 }
 
-fn appendX86Fragment(a: AllocRef, dst: &mut X86Fragment, src: X86Fragment) -> Result<bool, AllocError> {
+fn appendX86Fragment(dst: &mut X86Fragment, src: X86Fragment) -> Result<bool, AllocError> {
   moved := src;
-  revFns := Vec<X86Function>.new(a);
-  while (true) {
-    match moved.functions.pop() {
-      .Some(v) => { try revFns.push(v); },
-      .None => { break; },
-    };
-  }
-  while (true) {
-    match revFns.pop() {
-      .Some(v) => { try dst.functions.push(v); },
-      .None => { break; },
-    };
-  }
-  revObjs := Vec<X86DataObject>.new(a);
-  while (true) {
-    match moved.objects.pop() {
-      .Some(v) => { try revObjs.push(v); },
-      .None => { break; },
-    };
-  }
-  while (true) {
-    match revObjs.pop() {
-      .Some(v) => { try dst.objects.push(v); },
-      .None => { break; },
-    };
-  }
+  try dst.functions.append(&mut moved.functions);
+  try dst.objects.append(&mut moved.objects);
   return .Ok(true);
 }
 
@@ -1834,12 +1832,7 @@ fn collectAddressTakenIn(
 ) -> Result<bool, AllocError> {
   exprs := typed.exprs.asSlice();
   // Direct call targets (`f(...)`) do not take `f`'s address; every other reference does.
-  direct := try Vec<bool>.withCapacity(a, exprs.len);
-  di: usize = 0;
-  while (di < exprs.len) {
-    try direct.push(false);
-    di = di + 1;
-  }
+  direct := try Vec<bool>.zeroed(a, exprs.len);
   directMut := direct.asMutSlice();
   i: usize = 0;
   while (i < exprs.len) {
@@ -1853,7 +1846,7 @@ fn collectAddressTakenIn(
   }
   i = 0;
   while (i < exprs.len) {
-    ex := exprs[i];
+    const ex := &exprs[i];
     if (ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function && !directMut[i] && ex.symIdent != U32_MAX) {
       _ := try appendUniqueU32(out, ex.symIdent);
     }
@@ -1957,7 +1950,7 @@ fn emitDirectFunction(
   isX86Linux: bool,
   optLevel: Level,
   localData: &mut Vec<LocalDataTemplate>,
-  localSymbols: &mut Vec<ByteBuf>,
+  localSymbols: &mut LocalNames,
   errorDetail: &mut ByteBuf,
 ) -> Result<Option<ByteBuf>, AllocError> {
   singleA64 := A64Fragment.new(a);
@@ -2001,7 +1994,7 @@ fn emitDirectFunction(
   li: usize = 0;
   while (li < localObjects.len) {
     symBytes := localObjects[li].data.symbol.asBytes();
-    _ := try addUniqueLocal(a, localSymbols, symBytes);
+    _ := try localSymbols.add(a, symBytes);
     ldt: LocalDataTemplate = {
       .slotId = (u32)li,
       .kind = LocalDataKind.StaticLocal,
@@ -2082,7 +2075,7 @@ fn emitUnitWhole(
   idents: &IdentTable,
   a64Frag: &mut A64Fragment,
   x86Frag: &mut X86Fragment,
-  localSymbols: &mut Vec<ByteBuf>,
+  localSymbols: &mut LocalNames,
   fileRoObjects: &[DataObject],
   opt: &mut OptOutputs,
   errorDetail: &mut ByteBuf,
@@ -2121,21 +2114,25 @@ fn emitUnitWhole(
   x86FeatStr := (cfg.x86Features != 0) ? try x86_frame.formatFeatures(a, cfg.x86Features) : ByteBuf.new(a);
   x86FeatSlice := x86FeatStr.asBytes();
   hasX86Fma := (cfg.x86Features & x86_frame.featFma()) != 0;
-  addrTakenIds := try collectAddressTakenFunctions(a, bodies, &parsed.typed);
+  addrTakenIds := cfg.enableInline || (cfg.icf && !isLlvm)
+  ? try collectAddressTakenFunctions(a, bodies, &parsed.typed) : Vec<u32>.new(a);
   cands := Vec<InlineCandidate>.new(a);
   infos := Vec<WholeUnitFn>.new(a);
   candSyms := Vec<ByteBuf>.new(a);
   candNames := Vec<u32>.new(a);
   cLowerStage: &[u8] = "c-lower";
+  unitFacts := try LS.linkFactsOf(a, decls);
+  lowered := try LS.emptyBody(a, target);
   fi: usize = 0;
   while (fi < fnSpecs.len) {
     fs := &fnSpecs[fi];
     if (fnNeeded[fi]) {
       asLocalInline := fnAsLocal[fi];
       if (fs.binding == SymbolBinding.Local || asLocalInline) {
-        _ := try addUniqueLocal(a, localSymbols, fs.linkSymbol.asBytes());
+        _ := try localSymbols.add(a, fs.linkSymbol.asBytes());
       }
-      lowered := try LS.lowerFunctionBodyWith(
+      try LS.lowerFunctionBodyInto(
+        &mut lowered,
         a,
         fs.linkSymbol.asBytes(),
         &bodies[fs.bodyIndex],
@@ -2147,7 +2144,9 @@ fn emitUnitWhole(
         idents,
         lines,
         false,
-        hasX86Fma
+        hasX86Fma,
+        &mut unitFacts,
+        false
       );
       if (x86FeatSlice.len > 0) {
         _ := try lowered.function.setFeatures(x86FeatSlice);
@@ -2178,8 +2177,10 @@ fn emitUnitWhole(
       }
       isInternal := (fs.binding == SymbolBinding.Local || asLocalInline) && fs.exportedSymbol.len() == 0;
       isAddrTaken := containsU32(addrTakenIds.asSlice(), fs.name);
-      try candSyms.push(try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()));
-      try candNames.push(fs.name);
+      if (cfg.enableInline) {
+        try candSyms.push(try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()));
+        if (!isLlvm) { try candNames.push(fs.name); }
+      }
       emptyName: &[u8] = "";
       fnMoved := replace<SsaFunction>(&mut lowered.function, try SsaFunction.new(a, emptyName, 64));
       locMoved := replace<Vec<CDataObject>>(&mut lowered.localObjects, Vec<CDataObject>.new(a));
@@ -2280,7 +2281,7 @@ fn emitUnitWhole(
     ds := opt.inlineDecisions.asSlice();
     names := candNames.asSlice();
     di: usize = 0;
-    while (di < ds.len) {
+    while (!isLlvm && di < ds.len) {
       bPost: CalleeSsaBinding = {
         .calleeName = names[di],
         .ssaDigest = (ContentHash){ .high = 0, .low = ds[di].postDigest },
@@ -2295,21 +2296,10 @@ fn emitUnitWhole(
     }
   }
 
-  // 3. Take the functions back out in unit order.
-  revFns := Vec<InlineCandidate>.new(a);
-  while (true) {
-    match cands.pop() {
-      .Some(v) => { try revFns.push(v); },
-      .None => { break; },
-    };
-  }
-  revInfos := Vec<WholeUnitFn>.new(a);
-  while (true) {
-    match infos.pop() {
-      .Some(v) => { try revInfos.push(v); },
-      .None => { break; },
-    };
-  }
+  // Pop in unit order, releasing each processed candidate without a second vector.
+  reverse<InlineCandidate>(cands.asMutSlice());
+  reverse<WholeUnitFn>(infos.asMutSlice());
+  if (isLlvm) { try opt.llvmFunctions.reserve(n); }
 
   noConsts: &[ConstInitBinding] = { .ptr = nullptr, .len = 0 };
   env: BodyReadEnv = {
@@ -2320,11 +2310,11 @@ fn emitUnitWhole(
   emitFailed := false;
   ci: usize = 0;
   while (ci < n) {
-    cand := match revFns.pop() {
+    cand := match cands.pop() {
       .Some(v) => v,
       .None => { break; },
     };
-    info := match revInfos.pop() {
+    info := match infos.pop() {
       .Some(v) => v,
       .None => { break; },
     };
@@ -2338,7 +2328,7 @@ fn emitUnitWhole(
       li: usize = 0;
       lobjs := info.localObjects.asSlice();
       while (li < lobjs.len) {
-        _ := try addUniqueLocal(a, localSymbols, lobjs[li].data.symbol.asBytes());
+        _ := try localSymbols.add(a, lobjs[li].data.symbol.asBytes());
         try opt.llvmObjects.push(try copyDataObject(a, &lobjs[li].data));
         li = li + 1;
       }
@@ -2404,13 +2394,13 @@ fn emitUnitWhole(
         locDatas := tmpl.localData.asSlice();
         ldi: usize = 0;
         while (ldi < locDatas.len) {
-          _ := try addUniqueLocal(a, localSymbols, locDatas[ldi].stem.asBytes());
+          _ := try localSymbols.add(a, locDatas[ldi].stem.asBytes());
           ldi = ldi + 1;
         }
         if (isAarch64) {
-          _ := try appendA64Fragment(a, a64Frag, try decodeA64(a, tmpl.codeBytes.asBytes()));
+          _ := try appendA64Fragment(a64Frag, try decodeA64(a, tmpl.codeBytes.asBytes()));
         } else if (isX86Linux) {
-          _ := try appendX86Fragment(a, x86Frag, try decodeX86(a, tmpl.codeBytes.asBytes()));
+          _ := try appendX86Fragment(x86Frag, try decodeX86(a, tmpl.codeBytes.asBytes()));
         }
       },
       BodyLookupResult.Miss => {
@@ -2455,9 +2445,9 @@ fn emitUnitWhole(
         match encodedOpt {
           .Some(encodedBody) => {
             if (isAarch64) {
-              _ := try appendA64Fragment(a, a64Frag, try decodeA64(a, encodedBody.asBytes()));
+              _ := try appendA64Fragment(a64Frag, try decodeA64(a, encodedBody.asBytes()));
             } else {
-              _ := try appendX86Fragment(a, x86Frag, try decodeX86(a, encodedBody.asBytes()));
+              _ := try appendX86Fragment(x86Frag, try decodeX86(a, encodedBody.asBytes()));
             }
             irSlice := bodies[bIdx].internalRefs.asSlice();
             intRefNames := Vec<ByteBuf>.new(a);
@@ -2556,7 +2546,7 @@ fn emitUnitWhole(
     }
     fromS := from.asSlice();
     toS := to.asSlice();
-    locals := localSymbols.asMutSlice();
+    locals := localSymbols.forRename();
     li: usize = 0;
     while (li < locals.len) {
       k := renameLookup(locals[li].asBytes(), fromS);
@@ -2754,8 +2744,10 @@ fn parseBodiesWithCache(
     .calleeSsas = noCallees,
   };
 
+  // LLVM emits whole modules and never consumes individual body cache keys.
+  needKeys := cfg.backend != UnitBackend.Llvm;
   bodyModeHash := modeHash;
-  if (cfg.x86Features != 0) {
+  if (needKeys && cfg.x86Features != 0) {
     fStream := ContentHash.stream();
     featTag: &[u8] = "x86-feat-v1";
     fStream.append(featTag);
@@ -2769,39 +2761,43 @@ fn parseBodiesWithCache(
   bi: usize = 0;
   while (bi < bodyRecs.len) {
     fDecl := decls[(usize)bodyRecs[bi].declId];
-    key := computeBodyKey(
-      unit.chunks.asSlice(),
-      &bodyRecs[bi],
-      &fDecl,
-      &parsed.scope,
-      bodyModeHash,
-      chunkPool,
-      embedPool,
-      idents,
-      cfg.emitDebug && !wholeUnit
-    );
-    try bodyKeys.push(key);
-    skipFrontCache := wholeUnit;
-    frontLookup := skipFrontCache ? BodyLookupResult.Miss : bodyCache.lookup(key, &readEnv);
-    if (!skipFrontCache && !bodyCache.disableCache && persist.isEnabled()) {
-      match frontLookup {
-        BodyLookupResult.Miss => {
-          match try persist.loadBodyTemplate(
-            key,
-            persistTargetTag,
-            persistOptTag,
-            &readEnv,
-            idents,
-            bodyCache
-          ) {
-            .Some(diskIdx) => {
-              frontLookup = BodyLookupResult.Hit { .entryIdx = diskIdx };
-            },
-            .None => {},
-          };
-        },
-        BodyLookupResult.Hit { .. } => {},
-      };
+    frontLookup := BodyLookupResult.Miss;
+    if (needKeys) {
+      key := computeBodyKey(
+        unit.chunks.asSlice(),
+        &bodyRecs[bi],
+        &fDecl,
+        &parsed.scope,
+        bodyModeHash,
+        chunkPool,
+        embedPool,
+        idents,
+        cfg.emitDebug && !wholeUnit
+      );
+      try bodyKeys.push(key);
+      if (!wholeUnit) {
+        frontLookup = bodyCache.lookup(key, &readEnv);
+      }
+      if (!wholeUnit && !bodyCache.disableCache && persist.isEnabled()) {
+        match frontLookup {
+          BodyLookupResult.Miss => {
+            match try persist.loadBodyTemplate(
+              key,
+              persistTargetTag,
+              persistOptTag,
+              &readEnv,
+              idents,
+              bodyCache
+            ) {
+              .Some(diskIdx) => {
+                frontLookup = BodyLookupResult.Hit { .entryIdx = diskIdx };
+              },
+              .None => {},
+            };
+          },
+          BodyLookupResult.Hit { .. } => {},
+        };
+      }
     }
     parsedHit := U32_MAX;
     if (cfg.emitDebug) {
@@ -2821,7 +2817,7 @@ fn parseBodiesWithCache(
         try bodies.push(stub);
       },
       BodyLookupResult.Miss => {
-        try cacheHitIdx.push(parsedHit);
+        if (!wholeUnit) { try cacheHitIdx.push(parsedHit); }
         tb := try Stmt.parseFunctionBody(
           a,
           unit.chunks.asSlice(),
@@ -2858,7 +2854,7 @@ fn lowerUnitFileObjects(
   target: &CTarget,
   auxObjects: &mut Vec<CDataObject>,
   fileRoObjects: &mut Vec<DataObject>,
-  localSymbols: &mut Vec<ByteBuf>,
+  localSymbols: &mut LocalNames,
   opt: &mut OptOutputs,
   a64Frag: &mut A64Fragment,
   x86Frag: &mut X86Fragment,
@@ -2882,7 +2878,7 @@ fn lowerUnitFileObjects(
       auxObjects
     );
     if (os.isInternal) {
-      _ := try addUniqueLocal(a, localSymbols, os.linkSymbol.asBytes());
+      _ := try localSymbols.add(a, os.linkSymbol.asBytes());
       if (
         !isLlvm
         && cfg.optLevel != Level.O0
@@ -2928,6 +2924,8 @@ fn emitSingleDirectBodyMiss(
   x86FeatSlice: &[u8],
   hasX86Fma: bool,
   declSess: &DeclSession,
+  unitFacts: &mut Vec<LS.LinkFact>,
+  lowered: &mut LS.LoweredBodySsa,
   bodyCache: &mut BodyCacheStore,
   persist: &mut PersistCache,
   embedPool: &EmbedPool,
@@ -2936,7 +2934,7 @@ fn emitSingleDirectBodyMiss(
   fileRoObjects: &[DataObject],
   a64Frag: &mut A64Fragment,
   x86Frag: &mut X86Fragment,
-  localSymbols: &mut Vec<ByteBuf>,
+  localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
@@ -2945,7 +2943,8 @@ fn emitSingleDirectBodyMiss(
   cLowerStage: &[u8] = "c-lower";
   emitFailed := false;
 
-  lowered := try LS.lowerFunctionBodyWith(
+  try LS.lowerFunctionBodyInto(
+    lowered,
     a,
     fs.linkSymbol.asBytes(),
     body,
@@ -2957,7 +2956,9 @@ fn emitSingleDirectBodyMiss(
     idents,
     cfg.emitDebug,
     cfg.emitDebug && optLevel == Level.O0,
-    hasX86Fma
+    hasX86Fma,
+    unitFacts,
+    cfg.emitDebug && isX86Linux
   );
   if (x86FeatSlice.len > 0) {
     _ := try lowered.function.setFeatures(x86FeatSlice);
@@ -3069,7 +3070,7 @@ fn emitSingleDirectBodyMiss(
     li: usize = 0;
     while (li < locObjs.len) {
       symBytes := locObjs[li].data.symbol.asBytes();
-      _ := try addUniqueLocal(a, localSymbols, symBytes);
+      _ := try localSymbols.add(a, symBytes);
       ldt: LocalDataTemplate = {
         .slotId = (u32)li,
         .kind = LocalDataKind.StaticLocal,
@@ -3145,9 +3146,9 @@ fn emitSingleDirectBodyMiss(
     }
 
     if (isAarch64) {
-      _ := try appendA64Fragment(a, a64Frag, singleA64);
+      _ := try appendA64Fragment(a64Frag, singleA64);
     } else if (isX86Linux) {
-      _ := try appendX86Fragment(a, x86Frag, singleX86);
+      _ := try appendX86Fragment(x86Frag, singleX86);
     }
   }
   return .Ok(emitFailed);
@@ -3178,7 +3179,7 @@ fn emitUnitDirectBodies(
   fileRoObjects: &[DataObject],
   a64Frag: &mut A64Fragment,
   x86Frag: &mut X86Fragment,
-  localSymbols: &mut Vec<ByteBuf>,
+  localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
@@ -3191,13 +3192,15 @@ fn emitUnitDirectBodies(
   hasX86Fma := (cfg.x86Features & x86_frame.featFma()) != 0;
   emitFailed := false;
 
+  unitFacts := Vec<LS.LinkFact>.new(a);
+  lowered := try LS.emptyBody(a, target);
   fi: usize = 0;
   while (fi < fnSpecs.len) {
     fs := &fnSpecs[fi];
     bIdx := fs.bodyIndex;
     asLocalInline := fnEmitAsLocal[fi];
     if (fs.binding == SymbolBinding.Local || asLocalInline) {
-      _ := try addUniqueLocal(a, localSymbols, fs.linkSymbol.asBytes());
+      _ := try localSymbols.add(a, fs.linkSymbol.asBytes());
     }
     if (fs.binding != SymbolBinding.InlineOnly || asLocalInline) {
       hit := hitSlice[bIdx];
@@ -3208,12 +3211,12 @@ fn emitUnitDirectBodies(
         locDatas := tmpl.localData.asSlice();
         ldi: usize = 0;
         while (ldi < locDatas.len) {
-          _ := try addUniqueLocal(a, localSymbols, locDatas[ldi].stem.asBytes());
+          _ := try localSymbols.add(a, locDatas[ldi].stem.asBytes());
           ldi = ldi + 1;
         }
         if (isAarch64) {
           cachedFrag := try decodeA64(a, tmpl.codeBytes.asBytes());
-          _ := try appendA64Fragment(a, a64Frag, cachedFrag);
+          _ := try appendA64Fragment(a64Frag, cachedFrag);
         } else if (isX86Linux) {
           cachedFrag := try decodeX86(a, tmpl.codeBytes.asBytes());
           if (cfg.emitDebug) {
@@ -3230,9 +3233,12 @@ fn emitUnitDirectBodies(
             }
             localPlaces.asMutSlice()[bIdx] = places;
           }
-          _ := try appendX86Fragment(a, x86Frag, cachedFrag);
+          _ := try appendX86Fragment(x86Frag, cachedFrag);
         }
       } else {
+        if (unitFacts.len() == 0) {
+          unitFacts = try LS.linkFactsOf(a, parsed.typed.decls.asSlice());
+        }
         bodyFailed := try emitSingleDirectBodyMiss(
           a,
           fs,
@@ -3253,6 +3259,8 @@ fn emitUnitDirectBodies(
           x86FeatSlice,
           hasX86Fma,
           declSess,
+          &mut unitFacts,
+          &mut lowered,
           bodyCache,
           persist,
           embedPool,
@@ -3449,7 +3457,7 @@ pub fn compileUnitWithPersist(
 
   a64Frag := A64Fragment.new(a);
   x86Frag := X86Fragment.new(a);
-  localSymbols := Vec<ByteBuf>.new(a);
+  localSymbols := LocalNames.new(a);
   errorDetail := ByteBuf.new(a);
 
   if (hasResolvedError(allDiags.asSlice())) {
@@ -3459,7 +3467,7 @@ pub fn compileUnitWithPersist(
       .diagnostics = allDiags,
       .a64Fragment = a64Frag,
       .x86Fragment = x86Frag,
-      .localSymbols = localSymbols,
+      .localSymbols = localSymbols.take(a),
       .declChunksReplayed = parsed.declChunksReplayed,
       .declChunksRun = parsed.declChunksRun,
       .opt = OptOutputs.empty(a),
@@ -3519,7 +3527,7 @@ pub fn compileUnitWithPersist(
       .diagnostics = allDiags,
       .a64Fragment = a64Frag,
       .x86Fragment = x86Frag,
-      .localSymbols = localSymbols,
+      .localSymbols = localSymbols.take(a),
       .declChunksReplayed = parsed.declChunksReplayed,
       .declChunksRun = parsed.declChunksRun,
       .opt = OptOutputs.empty(a),
@@ -3618,7 +3626,7 @@ pub fn compileUnitWithPersist(
   auxSlice := auxObjects.asSlice();
   ai: usize = 0;
   while (ai < auxSlice.len) {
-    _ := try addUniqueLocal(a, &mut localSymbols, auxSlice[ai].data.symbol.asBytes());
+    _ := try localSymbols.add(a, auxSlice[ai].data.symbol.asBytes());
     if (isLlvm) {
       try opt.llvmObjects.push(try copyDataObject(a, &auxSlice[ai].data));
     } else if (isAarch64) {
@@ -3656,7 +3664,7 @@ pub fn compileUnitWithPersist(
     .diagnostics = allDiags,
     .a64Fragment = a64Frag,
     .x86Fragment = x86Frag,
-    .localSymbols = localSymbols,
+    .localSymbols = localSymbols.take(a),
     .declChunksReplayed = parsed.declChunksReplayed,
     .declChunksRun = parsed.declChunksRun,
     .opt = opt,
@@ -3845,7 +3853,7 @@ pub fn linkA64Executable(
       .Ok(d) => d,
       .Err(e) => { return .Err(.Alloc(e)); },
     };
-    _ := try cuMapAllocBool(appendA64Fragment(a, &mut merged, dec));
+    _ := try cuMapAllocBool(appendA64Fragment(&mut merged, dec));
     i = i + 1;
   }
   if (a64FragNeedsInt128Helpers(&merged)) {
@@ -3880,7 +3888,7 @@ pub fn linkA64HostedExecutable(
       .Ok(d) => d,
       .Err(e) => { return .Err(.Alloc(e)); },
     };
-    _ := try cuMapAllocBool(appendA64Fragment(a, &mut merged, dec));
+    _ := try cuMapAllocBool(appendA64Fragment(&mut merged, dec));
     i = i + 1;
   }
   if (a64FragNeedsInt128Helpers(&merged)) {
@@ -4116,7 +4124,7 @@ pub fn linkX86ElfExecutable(
         qualifyX86LocalSymbols(a, &mut dec, units[i].localSymbols.asSlice(), i)
       );
     }
-    _ := try cuMapAllocBool(appendX86Fragment(a, &mut merged, dec));
+    _ := try cuMapAllocBool(appendX86Fragment(&mut merged, dec));
     i = i + 1;
   }
   if (x86FragNeedsInt128Helpers(&merged)) {

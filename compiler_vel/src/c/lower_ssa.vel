@@ -35,6 +35,7 @@ import backend.ssa_function {
   expectFalse,
   expectNone,
   expectTrue,
+  noValue,
   none,
 }
 import backend.ssa_pipeline as SsaPipeline
@@ -106,7 +107,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, swap }
 test import std.testing as T
 
 /// Result of lowering one C function body into `SsaFunction` plus any function-local static data
@@ -269,6 +270,25 @@ fn isComplexType(types: &TypeArena, ty: TypeId) -> bool {
   return types.isComplex(ty);
 }
 
+// Only these types use native scalar SSA conversions directly. The conversion
+// still checks the actual SSA kind, normalizes booleans and masks narrow bit-ints.
+fn usesPlainConversion(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) { return false; }
+  n := types.node(ty);
+  if (n.kind == TypeKind.BitInt) { return n.bitIntWidth <= 128; }
+  if (n.kind != TypeKind.Scalar) {
+    return n.kind == TypeKind.Pointer || n.kind == TypeKind.Function;
+  }
+  return match n.scalar {
+    ScalarKind.Bool | ScalarKind.Char | ScalarKind.SignedChar | ScalarKind.UnsignedChar
+      | ScalarKind.Short | ScalarKind.UnsignedShort | ScalarKind.Int | ScalarKind.UnsignedInt
+      | ScalarKind.Long | ScalarKind.UnsignedLong | ScalarKind.LongLong | ScalarKind.UnsignedLongLong
+      | ScalarKind.Int128 | ScalarKind.UnsignedInt128 | ScalarKind.NullPtrT
+      | ScalarKind.Float | ScalarKind.Double | ScalarKind.Float32 | ScalarKind.Float64 | ScalarKind.Float32x => true,
+      _ => false,
+  };
+}
+
 fn isWideBitIntCType(types: &TypeArena, ty: TypeId) -> bool {
   if (!ty.isValid()) { return false; }
   return types.isWideBitInt(ty);
@@ -366,14 +386,24 @@ fn emptyU64() -> &'static [u64] {
   return empty;
 }
 
-/// What a file-scope declaration says about calls and references to its name: a GNU
-/// `__asm("label")` link name, or `__attribute__((returns_twice))`. Only declarations that say
-/// either are kept, in declaration order (`linkFactsOf`).
-struct LinkFact {
+/// Unit-local lookup by identifier. Multiple declarations contribute to a single
+/// entry, including function attributes from earlier prototypes.
+pub struct LinkFact {
   name: u32,
   asmLabelIdx: u32,
   returnsTwice: bool,
+  attributes: u8,
+  occupied: bool,
 };
+
+fn linkFactSlot(facts: &[LinkFact], name: u32) -> usize {
+  const mask := facts.len - 1;
+  slot := ((usize)name * (usize)2654435761) & mask;
+  while (facts[slot].occupied && facts[slot].name != name) {
+    slot = (slot + 1) & mask;
+  }
+  return slot;
+}
 
 /// Resolves the final link symbol name for a file-scope declaration, applying GNU `__asm("label")`
 /// renaming (`\x01<raw>` verbatim prefix on Darwin Mach-O, verbatim on ELF/Windows/Wasm).
@@ -385,15 +415,8 @@ fn resolveFileLinkSymbol(
   idents: &IdentTable,
   target: &CTarget,
 ) -> Result<ByteBuf, AllocError> {
-  asmIdx := NO_ASM_LABEL;
-  i := facts.len;
-  while (i > (usize)0) {
-    i = i - (usize)1;
-    if (facts[i].name == symIdent && facts[i].asmLabelIdx != NO_ASM_LABEL) {
-      asmIdx = facts[i].asmLabelIdx;
-      break;
-    }
-  }
+  const fact := &facts[linkFactSlot(facts, symIdent)];
+  const asmIdx := fact.asmLabelIdx;
   if (asmIdx != NO_ASM_LABEL) {
     const raw := session.getAsmLabel(asmIdx);
     if (raw.len > (usize)0) {
@@ -410,17 +433,46 @@ fn resolveFileLinkSymbol(
   return .Ok(try ByteBuf.fromSlice(a, idents.spelling(symIdent)));
 }
 
-/// The unit's declarations that carry an asm label or `returns_twice`, in order, so that resolving
-/// a symbol reference looks through a few of them instead of every declaration of the unit.
-fn linkFactsOf(a: AllocRef, unitDecls: &[TypedDecl]) -> Result<Vec<LinkFact>, AllocError> {
-  facts := Vec<LinkFact>.new(a);
-  i := (usize)0;
+/// Build once per emitted unit. At most half the slots are occupied, so each
+/// probe ends at a matching entry or an empty slot carrying the default facts.
+pub fn linkFactsOf(a: AllocRef, unitDecls: &[TypedDecl]) -> Result<Vec<LinkFact>, AllocError> {
+  count: usize = 1;
+  while (count < unitDecls.len * 2) {
+    count = count * 2;
+  }
+  facts := try Vec<LinkFact>.withCapacity(a, count);
+  const empty := (LinkFact){
+    .name = 0,
+    .asmLabelIdx = NO_ASM_LABEL,
+    .returnsTwice = false,
+    .attributes = attributeNoUnwind,
+    .occupied = false,
+  };
+  while (facts.len() < count) {
+    try facts.push(empty);
+  }
+  i: usize = 0;
   while (i < unitDecls.len) {
     const d := &unitDecls[i];
-    if (d.asmLabelIdx != NO_ASM_LABEL || d.isReturnsTwice) {
-      try facts.push((LinkFact){ .name = d.name, .asmLabelIdx = d.asmLabelIdx, .returnsTwice = d.isReturnsTwice });
+    i = i + 1;
+    const slot := linkFactSlot(facts.asSlice(), d.name);
+    fact := &mut facts.asMutSlice()[slot];
+    fact.occupied = true;
+    fact.name = d.name;
+    if (d.kind == DeclKind.Function) {
+      bits := fact.attributes;
+      if (d.isInline) { bits = bits | attributeInlineHint; }
+      if (d.isAlwaysInline) { bits = bits | attributeAlwaysInline; }
+      if (d.isNoInline) { bits = bits | attributeNoInline; }
+      if (d.isCold) { bits = bits | attributeCold; }
+      // LLVM rejects noinline together with either inline hint.
+      if ((bits & attributeNoInline) != 0) {
+        bits = bits & ~(attributeInlineHint | attributeAlwaysInline);
+      }
+      fact.attributes = bits;
     }
-    i = i + (usize)1;
+    if (d.asmLabelIdx != NO_ASM_LABEL) { fact.asmLabelIdx = d.asmLabelIdx; }
+    if (d.isReturnsTwice) { fact.returnsTwice = true; }
   }
   return .Ok(facts);
 }
@@ -499,14 +551,7 @@ fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) 
     || sameBytesSsa(sp, "_setjmpex") || sameBytesSsa(sp, "vfork")) {
     return true;
   }
-  i := (usize)0;
-  while (i < facts.len) {
-    if (facts[i].name == symIdent && facts[i].returnsTwice) {
-      return true;
-    }
-    i = i + (usize)1;
-  }
-  return false;
+  return facts[linkFactSlot(facts, symIdent)].returnsTwice;
 }
 
 fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
@@ -545,12 +590,11 @@ fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
   if (!ty.isValid()) { return Kind.unit(); }
   const u := types.unqualified(ty);
   const n := types.node(u);
-  const ptrBits := (usize)target.pointerLayout().size * 8;
   if (n.kind == TypeKind.Scalar) {
     match n.scalar {
       ScalarKind.Void => { return Kind.unit(); },
       ScalarKind.Bool => { return Kind.integer(8); },
-      ScalarKind.NullPtrT => { return Kind.address(ptrBits); },
+      ScalarKind.NullPtrT => { return Kind.address((usize)target.pointerLayout().size * 8); },
       ScalarKind.Float | ScalarKind.Float32 | ScalarKind.ImaginaryFloat | ScalarKind.ImaginaryFloat32 => {
         return Kind.floating(32);
       },
@@ -573,11 +617,15 @@ fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
       ScalarKind.Decimal64 => { return Kind.integer(64); },
       ScalarKind.Decimal128 | ScalarKind.Decimal64x | ScalarKind.Decimal128x => { return Kind.integer(128); },
       _ => {
-        const bits := scalarBitWidth(types, u, target);
+        const bits := match Layout.scalarLayout(n.scalar, target) {
+          .Some(layout) => (usize)layout.size * (usize)8,
+          .None => (usize)32,
+        };
         return Kind.integer((bits == (usize)0) ? (usize)32 : bits);
       },
     };
   }
+  const ptrBits := (usize)target.pointerLayout().size * 8;
   if (n.kind == TypeKind.Pointer || n.kind == TypeKind.Function) {
     return Kind.address(ptrBits);
   }
@@ -809,27 +857,10 @@ fn conditionExpectation(exprId: u32, body: &TypedBody, session: &DeclSession) ->
 /// The LLVM function attributes of the function `body` defines (`SsaFunction.cAttributes`), from
 /// every declaration of it: C cannot unwind, `inline` hints, and GNU `noinline`, `always_inline`
 /// and `cold` (QuickJS keeps its `*_slow` paths out of the interpreter loop with `noinline`).
-fn cFunctionAttributes(body: &TypedBody, unitDecls: &[TypedDecl]) -> u8 {
-  bits := attributeNoUnwind;
+fn cFunctionAttributes(body: &TypedBody, unitDecls: &[TypedDecl], facts: &[LinkFact]) -> u8 {
   const at := (usize)body.declId;
-  if (at >= unitDecls.len) { return bits; }
-  const name := unitDecls[at].name;
-  di := (usize)0;
-  while (di < unitDecls.len) {
-    const d := &unitDecls[di];
-    if (d.kind == DeclKind.Function && d.name == name) {
-      if (d.isInline) { bits = (bits | attributeInlineHint); }
-      if (d.isAlwaysInline) { bits = (bits | attributeAlwaysInline); }
-      if (d.isNoInline) { bits = (bits | attributeNoInline); }
-      if (d.isCold) { bits = (bits | attributeCold); }
-    }
-    di = di + (usize)1;
-  }
-  // `noinline` wins over the hints, as in clang, and LLVM rejects both together.
-  if ((bits & attributeNoInline) != 0) {
-    bits = (bits & (~(attributeInlineHint | attributeAlwaysInline)));
-  }
-  return bits;
+  if (at >= unitDecls.len) { return attributeNoUnwind; }
+  return facts[linkFactSlot(facts, unitDecls[at].name)].attributes;
 }
 
 fn bodyHasLabelDiff(body: &TypedBody) -> bool {
@@ -1053,6 +1084,9 @@ impl SsaLowerer {
       return .Ok(none());
     }
     const dstU := types.lvalueConvert(dstTy);
+    if (usesPlainConversion(types, dstU) && (dstU.index == srcTy.index || usesPlainConversion(types, srcTy))) {
+      return self.convertPlainValue(val, srcTy, dstU, types);
+    }
     if (types.isVoid(dstU)) {
       return .Ok(none());
     }
@@ -1157,6 +1191,16 @@ impl SsaLowerer {
       const re := try self.f.load(elemKind, val, 0, (usize)elemAl);
       return .Ok(try self.convertValue(re, elemTy, dstU, types));
     }
+    return self.convertPlainValue(val, srcTy, dstU, types);
+  }
+
+  fn convertPlainValue(
+    self: &mut Self,
+    val: u64,
+    srcTy: TypeId,
+    dstU: TypeId,
+    types: &TypeArena,
+  ) -> Result<u64, AllocError> {
     const srcKind := self.f.kindOf(val);
     const dstKind := cTypeToSsaKind(types, dstU, &self.target);
     if (dstKind.isUnit()) {
@@ -7209,14 +7253,19 @@ impl SsaLowerer {
   }
 }
 
-/// `lowerFunctionBody`, giving statements and calls source places when `lines` is set: `(chunk
-/// instance + 1) << 48 | line << 24 | column`, for a line table (`SsaFunction.renumberPlaceFiles`,
-/// `SsaLlvm.EmitOptions.lines`).
-///
-/// `keepLocals` keeps every named local in its stack slot, for a debugger to read at any line
-/// of an unoptimized build: the slot's lifetime is marked from the function's start, and
-/// `SsaPromotion.promoteScalars` leaves a marked slot in memory.
-pub fn lowerFunctionBodyWith(
+/// Empty storage for the first function in a unit.
+pub fn emptyBody(a: AllocRef, target: &CTarget) -> Result<LoweredBodySsa, AllocError> {
+  return .Ok((LoweredBodySsa){
+    .function = try SsaFunction.make(a, "", (usize)target.pointerLayout().size * (usize)8),
+    .localObjects = Vec<CDataObject>.new(a),
+    .localSlots = Vec<usize>.new(a),
+  });
+}
+
+/// Reuse storage after the previous function has been emitted. The output
+/// belongs to the unit and is only borrowed by the direct emitters.
+pub fn lowerFunctionBodyInto(
+  out: &mut LoweredBodySsa,
   a: AllocRef,
   linkSymbol: &[u8],
   body: &TypedBody,
@@ -7229,13 +7278,16 @@ pub fn lowerFunctionBodyWith(
   lines: bool,
   keepLocals: bool,
   hasX86Fma: bool,
-) -> Result<LoweredBodySsa, AllocError> {
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+) -> Result<bool, AllocError> {
   const ptrBytes := (u64)target.pointerLayout().size;
   const ptrBits := (usize)target.pointerLayout().size * 8;
   const tObj := target.target();
 
-  f := try SsaFunction.make(a, linkSymbol, ptrBits);
-  f.cAttributes = cFunctionAttributes(body, unitDecls);
+  f := &mut out.function;
+  try f.restart(linkSymbol, ptrBits);
+  f.cAttributes = cFunctionAttributes(body, unitDecls, unitFacts.asSlice());
   f.inboundsIndex = true;
   rootSpan: Span = Span.empty();
   if (body.rootStmt == NO_STMT) {
@@ -7259,7 +7311,7 @@ pub fn lowerFunctionBodyWith(
   };
 
   f.setCallingConvention(CallingConvention.C, body.reconcileFacts.isVariadic, toAbiExtension(retCls.extension));
-  markFunctionAttributes(&mut f, false, false);
+  markFunctionAttributes(f, false, false);
 
   match retCls.passing {
     Passing.Ignore | Passing.Indirect => { f.setResult(Kind.unit()); },
@@ -7323,8 +7375,8 @@ pub fn lowerFunctionBodyWith(
   }
 
   // Track SSA argument value indices per parameter (up to 4 coerced pieces per parameter).
-  paramArgStart := Vec<usize>.new(a);
-  paramArgCount := Vec<usize>.new(a);
+  paramArgStart := try Vec<usize>.withCapacity(a, paramLocalIndices.len());
+  paramArgCount := try Vec<usize>.withCapacity(a, paramLocalIndices.len());
   allParamSsaVals := Vec<u64>.new(a);
   pi := (usize)0;
   while (pi < paramLocalIndices.len()) {
@@ -7405,23 +7457,24 @@ pub fn lowerFunctionBodyWith(
 
   // 2. Create entry block, pre-create basic blocks for all user & switch labels, and allocate
   //    stack slots for all non-VLA automatic locals & parameters!
-  const useRealIndirectBr := !bodyHasLabelDiff(body);
   const entryBlk := try f.newBlock();
-  labelBlocks := Vec<usize>.new(a);
   const lblsSlice := body.labels.asSlice();
+  labelBlocks := try Vec<usize>.withCapacity(a, lblsSlice.len);
   const exprsSlice := body.typed.exprs.asSlice();
-  // The names whose address `&&name` takes, gathered once: computed goto in an interpreter loop
-  // has hundreds of labels and thousands of expressions.
   takenNames := Vec<u32>.new(a);
-  if (useRealIndirectBr) {
-    ei := (usize)0;
-    while (ei < exprsSlice.len) {
-      if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
-        try takenNames.push(exprsSlice[ei].symIdent);
-      }
-      ei = ei + (usize)1;
+  strictFloat := session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On;
+  ei: usize = 0;
+  while (ei < exprsSlice.len) {
+    if (exprsSlice[ei].fenvAccess) { strictFloat = true; }
+    if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
+      try takenNames.push(exprsSlice[ei].symIdent);
     }
+    ei += 1;
   }
+  // Label subtraction requires a label address. Ordinary bodies need
+  // only the scan above, preserving first-use order for computed gotos.
+  const useRealIndirectBr := takenNames.isEmpty() || !bodyHasLabelDiff(body);
+  if (!useRealIndirectBr) { takenNames.clear(); }
   indirectDests := Vec<usize>.new(a);
   {
     const takenSlice := takenNames.asSlice();
@@ -7482,7 +7535,8 @@ pub fn lowerFunctionBodyWith(
   if (useRealIndirectBr) {
     ownerSym = linkSymbol;
   }
-  localObjects := Vec<CDataObject>.new(a);
+  out.localObjects.clear();
+  localObjects := replace<Vec<CDataObject>>(&mut out.localObjects, Vec<CDataObject>.new(a));
   const slSlice := body.staticLocals.asSlice();
   sli := (usize)0;
   while (sli < slSlice.len) {
@@ -7491,18 +7545,18 @@ pub fn lowerFunctionBodyWith(
     sli = sli + (usize)1;
   }
 
-  localAddrs := Vec<u64>.new(a);
+  localAddrs := try Vec<u64>.withCapacity(a, ldSlice.len);
   vlaByteSizes := Vec<u64>.new(a);
+  try vlaByteSizes.pushRepeated(noValue, ldSlice.len);
   li = (usize)0;
   while (li < ldSlice.len) {
-    const ld := ldSlice[li];
-    try vlaByteSizes.push(none());
+    const ld := &ldSlice[li];
     if (ld.isStaticLocal && ld.staticLocalIdx != NO_DECL) {
       const sl := &slSlice[(usize)ld.staticLocalIdx];
       const addr := try f.definedSymbolAddress(sl.linkSymbol.asBytes(), 0, sl.isThreadLocal);
       try localAddrs.push(addr);
     } else if (ld.isExtern || ld.isVla) {
-      try localAddrs.push(none());
+      try localAddrs.push(noValue);
     } else {
       const lLay := try targetSizeAlign(a, &session.types, ld.ty, target);
       const sz := lLay.size;
@@ -7510,7 +7564,7 @@ pub fn lowerFunctionBodyWith(
       const align := maxU64(natAl, (u64)ld.alignasBytes);
       const slot := try f.slotOf(sz, align);
       if (keepLocals && ld.name != Ident.NONE) {
-        match f.instruction(f.producerOf(slot)).operation {
+        match f.instructionRef(f.producerOf(slot)).operation {
           Operation.SlotAddress { slot: index } => {
             try f.slotStart(index);
           },
@@ -7582,7 +7636,7 @@ pub fn lowerFunctionBodyWith(
 
   lowerer := (SsaLowerer){
     ._alloc = a,
-    .f = f,
+    .f = replace<SsaFunction>(f, try SsaFunction.make(a, "", ptrBits)),
     .localAddrs = localAddrs,
     .vlaByteSizes = vlaByteSizes,
     .labelBlocks = labelBlocks,
@@ -7608,21 +7662,9 @@ pub fn lowerFunctionBodyWith(
     .dispatchBlock = ~(usize)0,
     .lines = lines,
     .hasX86Fma = hasX86Fma,
-    .linkFacts = try linkFactsOf(a, unitDecls),
+    .linkFacts = replace<Vec<LinkFact>>(unitFacts, Vec<LinkFact>.new(a)),
   };
-  if (session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On) {
-    lowerer.f.setStrictFloat(true);
-  } else {
-    const eSlice := body.typed.exprs.asSlice();
-    ei := (usize)0;
-    while (ei < eSlice.len) {
-      if (eSlice[ei].fenvAccess) {
-        lowerer.f.setStrictFloat(true);
-        break;
-      }
-      ei = ei + (usize)1;
-    }
-  }
+  if (strictFloat) { lowerer.f.setStrictFloat(true); }
 
   // 3. Evaluate variably-modified parameter size expressions in prologue (`XD-1`, C23 6.9.2),
   //    then lower the root compound statement of the function body!
@@ -7652,32 +7694,80 @@ pub fn lowerFunctionBodyWith(
 
   try lowerer.f.finish();
 
-  localSlots := Vec<usize>.new(a);
-  const addresses := lowerer.localAddrs.asSlice();
-  ai := (usize)0;
-  while (ai < addresses.len) {
-    slot := ~(usize)0;
-    if (addresses[ai] != none() && !lowerer.f.isConstant(addresses[ai])) {
-      const made := lowerer.f.producerOf(addresses[ai]);
-      if (made != ~(usize)0) {
-        match lowerer.f.instruction(made).operation {
-          Operation.SlotAddress { slot: index } => { slot = index; },
-          _ => {},
-        };
+  swap<Vec<LinkFact>>(unitFacts, &mut lowerer.linkFacts);
+  out.localSlots.clear();
+  if (collectLocalSlots) {
+    const addresses := lowerer.localAddrs.asSlice();
+    ai := (usize)0;
+    while (ai < addresses.len) {
+      slot := ~(usize)0;
+      if (addresses[ai] != none() && !lowerer.f.isConstant(addresses[ai])) {
+        const made := lowerer.f.producerOf(addresses[ai]);
+        if (made != ~(usize)0) {
+          match lowerer.f.instructionRef(made).operation {
+            Operation.SlotAddress { slot: index } => { slot = index; },
+            _ => {},
+          };
+        }
       }
+      try out.localSlots.push(slot);
+      ai = ai + (usize)1;
     }
-    try localSlots.push(slot);
-    ai = ai + (usize)1;
   }
 
-  const emptySym: &[u8] = "";
-  outFn := replace<SsaFunction>(&mut lowerer.f, try SsaFunction.make(a, emptySym, ptrBits));
-  outObjs := replace<Vec<CDataObject>>(&mut lowerer.localObjects, Vec<CDataObject>.new(a));
-  return .Ok((LoweredBodySsa){
-    .function = outFn,
-    .localObjects = outObjs,
-    .localSlots = localSlots,
-  });
+  swap<SsaFunction>(&mut out.function, &mut lowerer.f);
+  swap<Vec<CDataObject>>(&mut out.localObjects, &mut lowerer.localObjects);
+  return .Ok(true);
+}
+
+/// Lower against the same declarations for all functions in a unit. Only the
+/// direct debug emitter consumes the mapping from locals to stack slots.
+pub fn lowerFunctionBodyInUnit(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+) -> Result<LoweredBodySsa, AllocError> {
+  out := try emptyBody(a, target);
+  try lowerFunctionBodyInto(&mut out, a, linkSymbol, body, unitDecls, mode, target, session,
+    embedPool, idents, lines, keepLocals, hasX86Fma, unitFacts, collectLocalSlots);
+  return .Ok(out);
+}
+
+/// `lowerFunctionBody`, giving statements and calls source places when `lines` is set: `(chunk
+/// instance + 1) << 48 | line << 24 | column`, for a line table (`SsaFunction.renumberPlaceFiles`,
+/// `SsaLlvm.EmitOptions.lines`).
+///
+/// `keepLocals` keeps every named local in its stack slot, for a debugger to read at any line
+/// of an unoptimized build: the slot's lifetime is marked from the function's start, and
+/// `SsaPromotion.promoteScalars` leaves a marked slot in memory.
+pub fn lowerFunctionBodyWith(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+) -> Result<LoweredBodySsa, AllocError> {
+  facts := try linkFactsOf(a, unitDecls);
+  return lowerFunctionBodyInUnit(a, linkSymbol, body, unitDecls, mode, target, session, embedPool,
+    idents, lines, keepLocals, hasX86Fma, &mut facts, true);
 }
 
 /// Lowers one checked [`TypedBody`] into a finished, verified `backend.SsaFunction` + any

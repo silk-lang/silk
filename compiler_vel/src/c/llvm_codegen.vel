@@ -19,7 +19,6 @@
 //!   [`thinLink`] links through Clang and LLD.
 //! - WASI units that call `setjmp`/`longjmp` compile with LLVM's Wasm SjLj lowering
 //!   (`-mllvm -wasm-enable-sjlj`), which links against wasi-libc's `libsetjmp`.
-import backend.bitcode as bitcode_mod
 import backend.bitcode {
   DebugFunction,
   DebugInfo,
@@ -28,13 +27,15 @@ import backend.bitcode {
   SiteOrigin,
 }
 import backend.llvm_native as llvm_native
-import backend.llvm_native { NativeCompileResult }
+import backend.llvm_native { NativeCompileResult, PreparedModule }
 import backend.ssa_data { DataObject, Lowered, LoweredFunction }
 import backend.ssa_function { Kind, SsaFunction }
 import backend.ssa_llvm as ssa_llvm
 import backend.ssa_llvm { EmitError, EmitOptions }
 import c.options { CcLto, CcOptLevel }
+import c.worker_allocator { makeWorkerAllocator }
 import driver.codegen_cache as codegen_cache
+import driver.codegen_cache { MissQueue }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
 import semantic.target { Id }
@@ -43,10 +44,10 @@ import std.collections.vec { Vec }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { replace }
 import std.os.fs as os_fs
 import std.os.fs { FsError }
 import std.proc { Command, ProcError, Stdio }
-import std.sync { SyncAllocator }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -692,23 +693,24 @@ fn compileUncachedModule(
   target: &CTarget,
   options: ModuleOptions,
   objectPath: str,
-  tag: &[u8]
+  tag: &[u8],
+  prepared: Option<PreparedModule>,
 ) -> Result<bool, LlvmCodegenError> {
-  bitcode := ByteBuf.new(a);
-  if (debug.len > 0) {
-    bitcode = try mapAllocBuf(bitcode_mod.compileDebug(a, fragments, debug));
-  } else {
-    bitcode = try mapAllocBuf(bitcode_mod.compile(a, fragments));
-  }
+  bitcode := match prepared {
+    .Some(module) => module,
+    .None => match PreparedModule.encode(a, fragments, debug) {
+      .Ok(module) => module,
+      .Err(e) => { return .Err(.Alloc(e)); },
+    },
+  };
   pending := try mapAllocBuf(codegen_cache.pending(a, objectPath, tag));
 
   nativeFailure := ByteBuf.new(a);
   if (options.lto != CcLto.Thin && !options.wasmSjlj) {
     triple: &[u8] = clangTriple(target);
     cpu: &[u8] = cc1TargetCpu(target.id());
-    nativeRes := match llvm_native.compileBitcode(
+    nativeRes := match bitcode.compile(
       a,
-      bitcode.asBytes(),
       triple,
       cpu,
       optCode(options.optLevel),
@@ -761,7 +763,7 @@ fn compileUncachedModule(
   }
   _ := try mapAllocBool(bcName.pushStr(".bc"));
 
-  match fs.writeFile(a, bcName.asStr(), bitcode.asBytes()) {
+  match fs.writeFile(a, bcName.asStr(), bitcode.bytes.asBytes()) {
     .Ok(_) => {},
     .Err(fe) => {
       _ := fs.removeFile(a, pending.asStr());
@@ -861,7 +863,7 @@ pub fn compileModule(
     return .Ok(object);
   }
   emptyTag: &[u8] = "";
-  _ := try compileUncachedModule(a, tools, fragments, debug, target, options, object.asStr(), emptyTag);
+  _ := try compileUncachedModule(a, tools, fragments, debug, target, options, object.asStr(), emptyTag, .None);
   return .Ok(object);
 }
 
@@ -908,7 +910,7 @@ owned struct LlvmWorkerResultBatch {
 
 unsafe impl Send for LlvmWorkerResultBatch {}
 
-fn runLlvmWorkerBatch(spec: LlvmWorkerBatchSpec) -> LlvmWorkerResultBatch {
+fn runPreparedBatch(spec: LlvmWorkerBatchSpec, prepared: Option<PreparedModule>) -> LlvmWorkerResultBatch {
   wa := spec.alloc;
   tools := match CcTools.make(wa, spec.clang.asBytes(), spec.pathEnv.asBytes()) {
     .Ok(t) => t,
@@ -953,7 +955,8 @@ fn runLlvmWorkerBatch(spec: LlvmWorkerBatchSpec) -> LlvmWorkerResultBatch {
       &target,
       item.options,
       item.objectPath.asStr(),
-      tag.asBytes()
+      tag.asBytes(),
+      replace(&mut prepared, .None)
     );
     entry: LlvmWorkerResult = match res {
       .Ok(_) => (LlvmWorkerResult){
@@ -996,17 +999,20 @@ fn runLlvmWorkerBatch(spec: LlvmWorkerBatchSpec) -> LlvmWorkerResultBatch {
   return rb;
 }
 
-/// Compiles `jobs` into cached objects in `cacheDir` using `codegen_cache`, running cache lookups
-/// on the current thread (skipping `bitcode.compile` and Clang on hits) and compiling cache misses
-/// inline (for 1 miss or `workerCount <= 1`) or in parallel across OS worker threads. Returns
-/// object paths in original job order, or the first compilation error (by lowest `jobIndex`).
-pub fn compileModulesParallel(
+fn runLlvmWorkerBatch(spec: LlvmWorkerBatchSpec) -> LlvmWorkerResultBatch {
+  return runPreparedBatch(spec, .None);
+}
+
+/// Like `compileModulesParallel`, reusing the driver's native backend probe when available.
+/// A mixed batch with no probe for eligible jobs must pass `.None`.
+pub fn compileModulesWithNative(
   a: AllocRef,
   tools: &CcTools,
   jobs: &[ModuleCompileJob],
   target: &CTarget,
   cacheDir: str,
-  workerCount: usize
+  workerCount: usize,
+  nativeAvail: Option<bool>,
 ) -> Result<Vec<ByteBuf>, LlvmCodegenError> {
   if (jobs.len == 0) {
     return .Ok(Vec<ByteBuf>.new(a));
@@ -1023,11 +1029,14 @@ pub fn compileModulesParallel(
     }
     ji = ji + 1;
   }
-  nativeAvail := false;
+  available := false;
   if (anyCanUseNative) {
-    nativeAvail = try mapAllocBool(llvm_native.isAvailable(a));
+    available = match nativeAvail {
+      .Some(value) => value,
+      .None => try mapAllocBool(llvm_native.isAvailable(a)),
+    };
   }
-  if (!tools.hasClang() && !(nativeAvail && allCanUseNative)) {
+  if (!tools.hasClang() && !(available && allCanUseNative)) {
     return .Err(failMsg(
       a,
       "no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"
@@ -1039,15 +1048,26 @@ pub fn compileModulesParallel(
     .Ok(v) => v,
     .Err(e) => { return .Err(.Alloc(e)); },
   };
-  missedIndices := Vec<usize>.new(a);
+  first: Option<PreparedModule> = .None;
+  nativeBytes: usize = 0;
+  misses := MissQueue.new(a);
   anyMissedNative := false;
+  // Tools and target are fixed for the batch. Reuse the identity across
+  // adjacent jobs with the same options, including the native eligibility.
+  identity := ByteBuf.new(a);
+  previous := jobs[0].options;
   i: usize = 0;
   while (i < jobs.len) {
-    jobNative := nativeAvail && jobs[i].options.lto != CcLto.Thin && !jobs[i].options.wasmSjlj;
-    identity := try mapAllocBuf(moduleIdentity(a, tools, target, jobs[i].options, jobNative));
+    options := jobs[i].options;
+    jobNative := available && options.lto != CcLto.Thin && !options.wasmSjlj;
+    if (i == 0 || previous.optLevel != options.optLevel || previous.lto != options.lto
+      || previous.wasmSjlj != options.wasmSjlj) {
+      identity = try mapAllocBuf(moduleIdentity(a, tools, target, options, jobNative));
+      previous = options;
+    }
     fragDigest := fragmentDigest(jobs[i].fragments.asBytes(), jobs[i].debug.asBytes());
-    object := match codegen_cache.wholeObject(a, cacheDir, identity.asBytes(), fragDigest, false) {
-      .Ok(p) => p,
+    scheduled := match misses.add(a, cacheDir, identity.asBytes(), fragDigest, &mut paths) {
+      .Ok(v) => v,
       .Err(fe) => {
         if (fe == FsError.AllocFailed) {
           return .Err(.Alloc(.OutOfMemory));
@@ -1055,49 +1075,38 @@ pub fn compileModulesParallel(
         return .Err(failMsg(a, "cannot create the LLVM object cache directory"));
       },
     };
-    hit := fs.exists(a, object.asStr());
-    if (!hit) {
-      objBytes := object.asBytes();
-      alreadyQueued := false;
-      queuedSlice := missedIndices.asSlice();
-      existingPaths := paths.asSlice();
-      qi: usize = 0;
-      while (qi < queuedSlice.len) {
-        if (sameBytes(existingPaths[queuedSlice[qi]].asBytes(), objBytes)) {
-          alreadyQueued = true;
-          break;
-        }
-        qi = qi + 1;
+    if (scheduled && jobNative) {
+      nativeBytes += jobs[i].fragments.len() + jobs[i].debug.len();
+      // The parent thread handles the first miss, including in the sharded
+      // path. Its daemon request can run during the remaining cache probes.
+      if (workerCount > 1 && misses.asSlice().len == 1 && i + 1 < jobs.len) {
+        first = match PreparedModule.start(
+          a, jobs[i].fragments.asBytes(), jobs[i].debug.asBytes(), clangTriple(target),
+          cc1TargetCpu(target.id()), optCode(options.optLevel), nativeRelocMode(target)
+        ) {
+          .Ok(value) => value,
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
       }
-      if (!alreadyQueued) {
-        _ := try mapAllocBool(missedIndices.push(i));
-        if (jobNative) {
-          anyMissedNative = true;
-        }
-      }
+      anyMissedNative = true;
     }
-    _ := try mapAllocBool(paths.push(object));
     i = i + 1;
   }
 
-  missCount := missedIndices.len();
+  missCount := misses.asSlice().len;
   if (missCount == 0) {
     return .Ok(paths);
   }
 
   // Phase 2: compile missed jobs inline (1 miss / single worker) or across parallel worker threads.
-  // When fanning out >= 4 native misses, pre-load `libLLVM` once on the parent thread so all
-  // workers compile in-process with zero lock contention or socket round-trips; for small warm
-  // edits (`missCount < 4`), let `llvm_native.compileBitcode` hit the resident daemon without
-  // paying `dlopen` latency.
-  missSlice := missedIndices.asSlice();
+  missSlice := misses.asSlice();
   ranParallel := false;
   if (missCount > 1 && workerCount > 1) {
-    if (anyMissedNative && missCount >= 4) {
-      _ := llvm_native.ensureLoadedInProcess();
-    }
     effective := (workerCount > missCount) ? missCount : workerCount;
-    syncAlloc := SyncAllocator.new();
+    if (anyMissedNative && missCount >= 4) {
+      llvm_native.prepareParallel(a, effective, nativeBytes);
+    }
+    syncAlloc := makeWorkerAllocator();
     syncRef := syncAlloc.syncAllocRef();
     wa := syncRef.asAllocRef();
 
@@ -1236,7 +1245,7 @@ pub fn compileModulesParallel(
 
           match batches.pop() {
             .Some(localBatch) => {
-              localRes := runLlvmWorkerBatch(localBatch);
+              localRes := runPreparedBatch(localBatch, replace(&mut first, .None));
               _ := allResults.push(localRes);
             },
             .None => {},
@@ -1280,7 +1289,8 @@ pub fn compileModulesParallel(
                   target,
                   jobs[jobIdx].options,
                   pathSlice2[jobIdx].asStr(),
-                  tag.asBytes()
+                  tag.asBytes(),
+                  .None
                 ) {
                   .Ok(_) => {},
                   .Err(err) => {
@@ -1381,13 +1391,29 @@ pub fn compileModulesParallel(
         target,
         jobs[jobIdx].options,
         pathSlice[jobIdx].asStr(),
-        tag.asBytes()
+        tag.asBytes(),
+        replace(&mut first, .None)
       );
       mi = mi + 1;
     }
   }
 
   return .Ok(paths);
+}
+
+/// Compiles `jobs` into cached objects in `cacheDir` using `codegen_cache`, running cache lookups
+/// on the current thread (skipping `bitcode.compile` and Clang on hits) and compiling cache misses
+/// inline (for 1 miss or `workerCount <= 1`) or in parallel across OS worker threads. Returns
+/// object paths in original job order, or the first compilation error (by lowest `jobIndex`).
+pub fn compileModulesParallel(
+  a: AllocRef,
+  tools: &CcTools,
+  jobs: &[ModuleCompileJob],
+  target: &CTarget,
+  cacheDir: str,
+  workerCount: usize
+) -> Result<Vec<ByteBuf>, LlvmCodegenError> {
+  return compileModulesWithNative(a, tools, jobs, target, cacheDir, workerCount, .None);
 }
 
 /// Links ThinLTO bitcode `objects` (plus native `extraArgs` such as `-L`/`-l`) into `output`

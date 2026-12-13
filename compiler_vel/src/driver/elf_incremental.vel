@@ -44,7 +44,7 @@ import driver.elf_link {
   LinkOptions,
 }
 import driver.host_rename as host_rename
-import driver.host_rename { FilePatch, PatchOutcome }
+import driver.host_rename { FilePatch, FileRange, PatchOutcome }
 import driver.wasm_names { FunctionNames }
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
@@ -57,6 +57,7 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
 import std.proc { Command }
+import std.testing.observe as observe
 test import std.testing {
   expectEqual,
   expectNone,
@@ -213,11 +214,7 @@ fn readU64Le(data: &[u8], at: usize) -> u64 {
 
 fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
   buf := try ByteBuf.withCapacity(a, len);
-  i: usize = 0;
-  while (i < len) {
-    try buf.push(0);
-    i = i + 1;
-  }
+  try buf.pushRepeated(0, len);
   return .Ok(buf);
 }
 
@@ -281,17 +278,224 @@ pub fn statePathFor(a: AllocRef, output: str) -> Result<ByteBuf, AllocError> {
   return .Ok(p);
 }
 
-// Same little-endian representation as endian.appendU64Le. Copy the
-// explicitly ordered words together, without serializing struct padding.
+// Serialize explicitly ordered words without struct padding.
 fn appendWords(out: &mut ByteBuf, words: &[u64]) -> Result<bool, AllocError> {
   const view: &[u8] = { .ptr = (*const u8)words.ptr, .len = words.len * sizeof(u64) };
   return out.pushBytes(view);
 }
 
-// A patched state has usually changed only a few records. Reuse the
-// previous file's allocation after decodeState has copied its contents.
-fn encodeInto(out: ByteBuf, st: &IncrementalState) -> Result<ByteBuf, AllocError> {
-  out.clear();
+fn appendStateTail(out: &mut ByteBuf, st: &IncrementalState) -> Result<bool, AllocError> {
+  const tf := st.textFreeList.asSlice();
+  try endian.appendU64Le(out, (u64)tf.len);
+  i: usize = 0;
+  while (i < tf.len) {
+    const words: [3]u64 = { tf[i].vaddr, tf[i].fileOff, tf[i].cap };
+    try appendWords(out, words[..]);
+    i = i + 1;
+  }
+
+  const rf := st.rodataFreeList.asSlice();
+  try endian.appendU64Le(out, (u64)rf.len);
+  i = 0;
+  while (i < rf.len) {
+    const words: [3]u64 = { rf[i].vaddr, rf[i].fileOff, rf[i].cap };
+    try appendWords(out, words[..]);
+    i = i + 1;
+  }
+
+  const chHigh := st.chunkHashHigh.asSlice();
+  const chLow := st.chunkHashLow.asSlice();
+  const chCount := (chHigh.len < chLow.len) ? chHigh.len : chLow.len;
+  try endian.appendU64Le(out, (u64)chCount);
+  i = 0;
+  while (i < chCount) {
+    const words: [2]u64 = { chHigh[i], chLow[i] };
+    try appendWords(out, words[..]);
+    i = i + 1;
+  }
+
+  const drs := st.dataRelas.asSlice();
+  try endian.appendU64Le(out, (u64)drs.len);
+  i = 0;
+  while (i < drs.len) {
+    // Use the same little-endian word representation as endian.appendU64Le,
+    // grouping each record into a single append. Arrays have no padding.
+    const words: [3]u64 = {
+      drs[i].ownerObjVaddr, drs[i].slotVaddr, drs[i].relaFileOff,
+    };
+    try appendWords(out, words[..]);
+    i = i + 1;
+  }
+
+  return .Ok(true);
+}
+
+// A dirty chunk only needs its own records and the symbols referenced by its relocations.
+// The selected records stay in file order. Any new symbols are appended after that prefix.
+struct RecordSpan {
+  start: usize,
+  end: usize,
+};
+
+owned struct PackedTable {
+  start: usize,
+  end: usize,
+  count: usize,
+  selected: Vec<RecordSpan>,
+};
+
+fn packedTable(a: AllocRef) -> PackedTable {
+  return (PackedTable){ .start = 0, .end = 0, .count = 0, .selected = Vec<RecordSpan>.new(a) };
+}
+
+owned struct PackedState {
+  enabled: bool,
+  rebuild: bool,
+  symbolStart: usize,
+  chunkStart: usize,
+  funcs: PackedTable,
+  objs: PackedTable,
+  globals: PackedTable,
+  originalSize: usize,
+  updates: Vec<FileRange>,
+};
+
+fn packedState(a: AllocRef, enabled: bool) -> PackedState {
+  return (PackedState){
+    .enabled = enabled,
+    .rebuild = false,
+    .symbolStart = 0,
+    .chunkStart = 0,
+    .funcs = packedTable(a),
+    .objs = packedTable(a),
+    .globals = packedTable(a),
+    .originalSize = 0,
+    .updates = Vec<FileRange>.new(a),
+  };
+}
+
+// Encode only selected records into a small scratch buffer. Each gap is a
+// run of unselected records to retain from the original sidecar at that point.
+struct PackedGap {
+  at: usize,
+  start: usize,
+  end: usize,
+};
+
+fn recordPackedGap(
+  gaps: &mut Vec<PackedGap>,
+  at: usize,
+  table: &PackedTable,
+  i: usize,
+) -> Result<bool, AllocError> {
+  const spans := table.selected.asSlice();
+  const start := i == 0 ? table.start : spans[i - 1].end;
+  const end := i == spans.len ? table.end : spans[i].start;
+  if (start < end) { try gaps.push((PackedGap){ .at = at, .start = start, .end = end }); }
+  return .Ok(true);
+}
+
+// Until the first inserted record the gaps stay at exactly their original
+// offsets. Compare only the selected records between them. After insertion,
+// write the entire shifted suffix, including the free lists and hash tables.
+fn recordRebuildRanges(
+  raw: &[u8],
+  encoded: &[u8],
+  gaps: &[PackedGap],
+  total: usize,
+  updates: &mut Vec<FileRange>,
+) -> Result<bool, AllocError> {
+  if (total < raw.len || raw.len < 4 * 4096) { return .Ok(false); }
+  pos: usize = 0;
+  src: usize = 0;
+  for (i: usize = 0; i < gaps.len; i++) {
+    const gap := gaps[i];
+    if (gap.at < src || gap.at > encoded.len || gap.start < pos || gap.start > raw.len) {
+      return .Err(AllocError.InvalidLayout);
+    }
+    const size := gap.at - src;
+    if (size != gap.start - pos) { break; }
+    if (size > 0 && unsafe {
+      __builtin_memcmp((*const void)(raw.ptr + pos), (*const void)(encoded.ptr + src), size) != 0
+    }) {
+      try updates.push((FileRange){ .start = pos, .end = gap.start });
+    }
+    pos = gap.end;
+    src = gap.at;
+  }
+  // Prefer one sequential write when only a short prefix could be reused
+  // or when the number of small writes approaches the number of pages.
+  if (pos < total / 2 || updates.len() + 3 >= pos / 4096) {
+    updates.clear();
+    return .Ok(false);
+  }
+  try updates.push((FileRange){ .start = pos, .end = total });
+  return .Ok(true);
+}
+
+// An existing record keeps its names and fixed-width fields. New records are
+// appended to each table, so retained runs can only stay put or shift right.
+// Work backwards to keep every unread run intact, even if the tail shrinks.
+fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap], updates: &mut Vec<FileRange>) -> Result<bool, AllocError> {
+  total := encoded.len;
+  const oldLen := raw.len();
+  i: usize = 0;
+  while (i < gaps.len) {
+    const gap := gaps[i];
+    if (gap.start > gap.end || gap.end > oldLen) { return .Err(AllocError.InvalidLayout); }
+    const len := gap.end - gap.start;
+    if (len > USIZE_MAX - total) { return .Err(AllocError.Overflow); }
+    total += len;
+    i += 1;
+  }
+  _ := try recordRebuildRanges(raw.asBytes(), encoded, gaps, total, updates);
+  if (total > oldLen) { try raw.pushRepeated(0, total - oldLen); }
+  bytes := raw.asMutBytes();
+  end := total;
+  srcEnd := encoded.len;
+  while (i > 0) {
+    i -= 1;
+    const gap := gaps[i];
+    if (gap.at > srcEnd) { return .Err(AllocError.InvalidLayout); }
+    const written := srcEnd - gap.at;
+    const kept := gap.end - gap.start;
+    if (written > end || gap.end > end - written) { return .Err(AllocError.InvalidLayout); }
+    end -= written;
+    if (written > 0) {
+      // The scratch bytes are disjoint from the destination. Both offsets
+      // descend from the lengths of the respective buffers.
+      unsafe {
+        _ := __builtin_memcpy((*void)(bytes.ptr + end), (*const void)(encoded.ptr + gap.at), written);
+      }
+    }
+    srcEnd = gap.at;
+    end -= kept;
+    if (end != gap.start) {
+      // The source is a validated sidecar span. Its new position may overlap it.
+      unsafe {
+        _ := __builtin_memmove((*void)(bytes.ptr + end), (*const void)(bytes.ptr + gap.start), kept);
+      }
+    }
+  }
+  if (end != srcEnd) { return .Err(AllocError.InvalidLayout); }
+  if (end > 0) {
+    unsafe { _ := __builtin_memcpy((*void)bytes.ptr, (*const void)encoded.ptr, end); }
+  }
+  raw.truncate(total);
+  return .Ok(true);
+}
+
+fn encodeStateImpl(
+  a: AllocRef,
+  st: &IncrementalState,
+  packed: &mut PackedState,
+  raw: &mut ByteBuf,
+) -> Result<ByteBuf, AllocError> {
+  gaps := Vec<PackedGap>.new(a);
+  // Only materialized records go into this buffer. Unchanged packed ranges
+  // are copied from the original state when the gaps are restored.
+  const fixed := st.funcs.len() * (8 + 15 * 8) + st.objs.len() * (5 + 5 * 8) + st.globals.len() * (5 + 4 * 8);
+  out := try ByteBuf.withCapacity(a, fixed);
   try out.pushStr("SILKELF3");
   try endian.appendU32Le(&mut out, 3); // format version 3 (data, TLS, and dynamic import headroom)
   header: [38]u64 = {
@@ -312,32 +516,40 @@ fn encodeInto(out: ByteBuf, st: &IncrementalState) -> Result<ByteBuf, AllocError
   try appendWords(&mut out, header[..]);
 
   const funcs := st.funcs.asSlice();
-  try endian.appendU64Le(&mut out, (u64)funcs.len);
+  const funcsSelected := packed.funcs.selected.len();
+  try endian.appendU64Le(&mut out, (u64)(packed.funcs.count - funcsSelected + funcs.len));
   i: usize = 0;
-  while (i < funcs.len) {
+  while (true) {
+    if (packed.enabled && i <= funcsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.funcs, i);
+    }
+    if (i == funcs.len) { break; }
     const f := &funcs[i];
     try writeLenBytes(&mut out, f.symbol.asBytes());
     try writeLenBytes(&mut out, f.exported.asBytes());
-    words: [15]u64 = {
-      f.digestHigh, f.digestLow, f.bodyVaddr,
-      f.bodyFileOff, f.bodySize, f.bodyCap,
-      (u64)f.thunkSlot, f.rodataVaddr, f.rodataFileOff,
-      f.rodataSize, f.rodataCap, f.fdeFileOff,
-      f.fdeVaddr, f.silkFrameFileOff, f.silkFrameRelaAddendFileOff,
+    // Append the fixed fields of each symbol as one little-endian word array.
+    const words: [15]u64 = {
+      f.digestHigh, f.digestLow, f.bodyVaddr, f.bodyFileOff, f.bodySize, f.bodyCap,
+      (u64)f.thunkSlot, f.rodataVaddr, f.rodataFileOff, f.rodataSize, f.rodataCap,
+      f.fdeFileOff, f.fdeVaddr, f.silkFrameFileOff, f.silkFrameRelaAddendFileOff,
     };
     try appendWords(&mut out, words[..]);
     i = i + 1;
   }
 
   const objs := st.objs.asSlice();
-  try endian.appendU64Le(&mut out, (u64)objs.len);
+  const objsSelected := packed.objs.selected.len();
+  try endian.appendU64Le(&mut out, (u64)(packed.objs.count - objsSelected + objs.len));
   i = 0;
-  while (i < objs.len) {
+  while (true) {
+    if (packed.enabled && i <= objsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.objs, i);
+    }
+    if (i == objs.len) { break; }
     const o := &objs[i];
     try writeLenBytes(&mut out, o.symbol.asBytes());
-    words: [5]u64 = {
-      o.digestHigh, o.digestLow, o.vaddr,
-      o.fileOff, o.size,
+    const words: [5]u64 = {
+      o.digestHigh, o.digestLow, o.vaddr, o.fileOff, o.size,
     };
     try appendWords(&mut out, words[..]);
     flags: u8 = 0;
@@ -349,14 +561,18 @@ fn encodeInto(out: ByteBuf, st: &IncrementalState) -> Result<ByteBuf, AllocError
   }
 
   const globs := st.globals.asSlice();
-  try endian.appendU64Le(&mut out, (u64)globs.len);
+  const globsSelected := packed.globals.selected.len();
+  try endian.appendU64Le(&mut out, (u64)(packed.globals.count - globsSelected + globs.len));
   i = 0;
-  while (i < globs.len) {
+  while (true) {
+    if (packed.enabled && i <= globsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.globals, i);
+    }
+    if (i == globs.len) { break; }
     const g := &globs[i];
     try writeLenBytes(&mut out, g.name.asBytes());
-    words: [4]u64 = {
-      g.vaddr, g.gotSlotVaddr, g.pltSlotVaddr,
-      g.gotTpOffSlotVaddr,
+    const words: [4]u64 = {
+      g.vaddr, g.gotSlotVaddr, g.pltSlotVaddr, g.gotTpOffSlotVaddr,
     };
     try appendWords(&mut out, words[..]);
     flags: u8 = 0;
@@ -377,66 +593,298 @@ fn encodeInto(out: ByteBuf, st: &IncrementalState) -> Result<ByteBuf, AllocError
     i = i + 1;
   }
 
-  const tf := st.textFreeList.asSlice();
-  try endian.appendU64Le(&mut out, (u64)tf.len);
-  i = 0;
-  while (i < tf.len) {
-    words: [3]u64 = {
-      tf[i].vaddr, tf[i].fileOff, tf[i].cap,
-    };
-    try appendWords(&mut out, words[..]);
-    i = i + 1;
-  }
-
-  const rf := st.rodataFreeList.asSlice();
-  try endian.appendU64Le(&mut out, (u64)rf.len);
-  i = 0;
-  while (i < rf.len) {
-    words: [3]u64 = {
-      rf[i].vaddr, rf[i].fileOff, rf[i].cap,
-    };
-    try appendWords(&mut out, words[..]);
-    i = i + 1;
-  }
-
-  const chHigh := st.chunkHashHigh.asSlice();
-  const chLow := st.chunkHashLow.asSlice();
-  const chCount := (chHigh.len < chLow.len) ? chHigh.len : chLow.len;
-  try endian.appendU64Le(&mut out, (u64)chCount);
-  i = 0;
-  while (i < chCount) {
-    words: [2]u64 = {
-      chHigh[i], chLow[i],
-    };
-    try appendWords(&mut out, words[..]);
-    i = i + 1;
-  }
-
-  const drs := st.dataRelas.asSlice();
-  try endian.appendU64Le(&mut out, (u64)drs.len);
-  i = 0;
-  while (i < drs.len) {
-    words: [3]u64 = {
-      drs[i].ownerObjVaddr, drs[i].slotVaddr, drs[i].relaFileOff,
-    };
-    try appendWords(&mut out, words[..]);
-    i = i + 1;
-  }
-
-  return .Ok(out);
+  try appendStateTail(&mut out, st);
+  if (gaps.len() == 0) { return .Ok(out); }
+  try restorePackedGaps(raw, out.asBytes(), gaps.asSlice(), &mut packed.updates);
+  return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)));
 }
 
 /// Serializes an [`IncrementalState`] to its compact binary `<output>.elfstate` format.
 pub fn encodeState(a: AllocRef, st: &IncrementalState) -> Result<ByteBuf, AllocError> {
-  // Reserve the fixed part of each record up front. Variable-sized names
-  // may need another growth, but do not require a separate sizing pass.
-  const fixed := st.funcs.len() * (8 + 15 * 8) + st.objs.len() * (5 + 5 * 8) + st.globals.len() * (5 + 4 * 8);
-  return encodeInto(try ByteBuf.withCapacity(a, fixed), st);
+  packed := packedState(a, false);
+  raw := ByteBuf.new(a);
+  return encodeStateImpl(a, st, &mut packed, &mut raw);
 }
 
-/// Deserializes an [`IncrementalState`] from `<output>.elfstate` bytes; returns `.None` on version
-/// mismatch or truncation so the caller safely falls back to a full link.
-pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>, AllocError> {
+fn skipName(data: &[u8], pos: &mut usize) -> bool {
+  const offset := *pos;
+  if (offset > data.len || data.len - offset < 4) { return false; }
+  // The packed scan visits every symbol twice. Read its unaligned length
+  // directly after the bounds check, then validate the full name.
+  len: u32 = 0;
+  unsafe { _ := __builtin_memcpy((*void)&mut len, (*const void)(data.ptr + offset), 4); }
+  if ((usize)len > data.len - offset - 4) { return false; }
+  * pos = offset + 4 + (usize)len;
+  return true;
+}
+
+// A compact bitset only selects records to decode. Lookups still compare complete names.
+// Sample near the beginning as well as the middle and end: many generated local symbols
+// share the entire suffix and differ only in their module qualifier.
+const NAME_FILTER_BYTES: usize = 65536;
+
+fn nameBucket(name: &[u8]) -> usize {
+  const mask := (u64)(NAME_FILTER_BYTES * 8 - 1);
+  if (name.len < 8) { return (usize)(InternIndex.hashBytes(0ULL, name) & mask); }
+  prefix: u64 = 0ULL;
+  tail: u64 = 0ULL;
+  mid: u64 = 0ULL;
+  // All three unaligned samples lie inside the name. The middle and
+  // tail windows may overlap on short names.
+  unsafe {
+    if (name.len >= 16) {
+      _ := __builtin_memcpy((*void)&mut prefix, (*const void)(name.ptr + 8), 8);
+    }
+    _ := __builtin_memcpy((*void)&mut tail, (*const void)(name.ptr + (name.len - 8)), 8);
+    _ := __builtin_memcpy((*void)&mut mid, (*const void)(name.ptr + (name.len / 2 - 4)), 8);
+  }
+  const key := (chunkHashMix(tail, mid) ^ prefix ^ (u64)name.len) * 0x9E3779B97F4A7C15ULL;
+  return (usize)((key ^ (key >> 32)) & mask);
+}
+
+fn markName(filter: &mut [u8], name: &[u8]) {
+  const bit := nameBucket(name);
+  filter[bit >> 3] |= (u8)(1U << (u32)(bit & 7));
+}
+
+fn wantedName(filter: &[u8], data: &[u8], start: usize, end: usize) -> bool {
+  if (filter.len == 0) { return false; }
+  const bit := nameBucket(subslice(data, start + 4, end - start - 4));
+  return (filter[bit >> 3] & (u8)(1U << (u32)(bit & 7))) != 0;
+}
+
+fn readSymbols(
+  a: AllocRef,
+  data: &[u8],
+  cursor: &mut usize,
+  packed: &mut PackedState,
+  filter: &[u8],
+  funcs: &mut Vec<IncFuncRecord>,
+  objs: &mut Vec<IncObjRecord>,
+  globals: &mut Vec<IncGlobalRecord>,
+) -> Result<bool, AllocError> {
+  pos := *cursor;
+  const fnCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(false); },
+  };
+  if (fnCount > (data.len - pos) / 128) {
+    return .Ok(false);
+  }
+  if (!packed.enabled) {
+    try funcs.reserve(fnCount);
+  } else {
+    packed.funcs.start = pos;
+    packed.funcs.count = fnCount;
+  }
+  i: usize = 0;
+  while (i < fnCount) {
+    const start := pos;
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false); }
+      if (!wantedName(filter, data, start, pos)) {
+        if (!skipName(data, &mut pos)) { return .Ok(false); }
+        if (data.len - pos < 120) { return .Ok(false); }
+        pos = pos + 120;
+        i = i + 1;
+        continue;
+      }
+      pos = start;
+    }
+    sym := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false); },
+    };
+    exp := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false); },
+    };
+    if (pos + 15 * 8 > data.len) {
+      return .Ok(false);
+    }
+    const dh := readU64Le(data, pos);
+    pos = pos + 8;
+    const dl := readU64Le(data, pos);
+    pos = pos + 8;
+    const bv := readU64Le(data, pos);
+    pos = pos + 8;
+    const bf := readU64Le(data, pos);
+    pos = pos + 8;
+    const bs := readU64Le(data, pos);
+    pos = pos + 8;
+    const bc := readU64Le(data, pos);
+    pos = pos + 8;
+    const ts := (usize)readU64Le(data, pos);
+    pos = pos + 8;
+    const rv := readU64Le(data, pos);
+    pos = pos + 8;
+    const rf := readU64Le(data, pos);
+    pos = pos + 8;
+    const rs := readU64Le(data, pos);
+    pos = pos + 8;
+    const rc := readU64Le(data, pos);
+    pos = pos + 8;
+    const fdf := readU64Le(data, pos);
+    pos = pos + 8;
+    const fdv := readU64Le(data, pos);
+    pos = pos + 8;
+    const sff := readU64Le(data, pos);
+    pos = pos + 8;
+    const sfr := readU64Le(data, pos);
+    pos = pos + 8;
+    try funcs.push((IncFuncRecord){
+      .symbol = sym,
+      .exported = exp,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .bodyVaddr = bv,
+      .bodyFileOff = bf,
+      .bodySize = bs,
+      .bodyCap = bc,
+      .thunkSlot = ts,
+      .rodataVaddr = rv,
+      .rodataFileOff = rf,
+      .rodataSize = rs,
+      .rodataCap = rc,
+      .fdeFileOff = fdf,
+      .fdeVaddr = fdv,
+      .silkFrameFileOff = sff,
+      .silkFrameRelaAddendFileOff = sfr,
+    });
+    if (packed.enabled) {
+      try packed.funcs.selected.push((RecordSpan){ .start = start, .end = pos });
+    }
+    i = i + 1;
+  }
+  if (packed.enabled) { packed.funcs.end = pos; }
+
+  const objCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(false); },
+  };
+  if (objCount > (data.len - pos) / 45) {
+    return .Ok(false);
+  }
+  if (!packed.enabled) {
+    try objs.reserve(objCount);
+  } else {
+    packed.objs.start = pos;
+    packed.objs.count = objCount;
+  }
+  i = 0;
+  while (i < objCount) {
+    const start := pos;
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false); }
+      if (!wantedName(filter, data, start, pos)) {
+        if (data.len - pos < 41) { return .Ok(false); }
+        pos = pos + 41;
+        i = i + 1;
+        continue;
+      }
+      pos = start;
+    }
+    sym := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false); },
+    };
+    if (pos + 5 * 8 + 1 > data.len) {
+      return .Ok(false);
+    }
+    const dh := readU64Le(data, pos);
+    pos = pos + 8;
+    const dl := readU64Le(data, pos);
+    pos = pos + 8;
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const fo := readU64Le(data, pos);
+    pos = pos + 8;
+    const sz := readU64Le(data, pos);
+    pos = pos + 8;
+    const fl := data[pos];
+    pos = pos + 1;
+    try objs.push((IncObjRecord){
+      .symbol = sym,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .vaddr = v,
+      .fileOff = fo,
+      .size = sz,
+      .isTls = (fl & 1) != 0,
+      .isFramed = (fl & 2) != 0,
+      .isSeen = (fl & 4) != 0,
+    });
+    if (packed.enabled) {
+      try packed.objs.selected.push((RecordSpan){ .start = start, .end = pos });
+    }
+    i = i + 1;
+  }
+  if (packed.enabled) { packed.objs.end = pos; }
+
+  const globCount := match readU64Field(data, &mut pos) {
+    .Some(v) => (usize)v,
+    .None => { return .Ok(false); },
+  };
+  if (globCount > (data.len - pos) / 37) {
+    return .Ok(false);
+  }
+  if (!packed.enabled) {
+    try globals.reserve(globCount);
+  } else {
+    packed.globals.start = pos;
+    packed.globals.count = globCount;
+  }
+  i = 0;
+  while (i < globCount) {
+    const start := pos;
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false); }
+      if (!wantedName(filter, data, start, pos)) {
+        if (data.len - pos < 33) { return .Ok(false); }
+        pos = pos + 33;
+        i = i + 1;
+        continue;
+      }
+      pos = start;
+    }
+    name := match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false); },
+    };
+    if (pos + 4 * 8 + 1 > data.len) {
+      return .Ok(false);
+    }
+    const v := readU64Le(data, pos);
+    pos = pos + 8;
+    const gv := readU64Le(data, pos);
+    pos = pos + 8;
+    const pv := readU64Le(data, pos);
+    pos = pos + 8;
+    const tv := readU64Le(data, pos);
+    pos = pos + 8;
+    const fl := data[pos];
+    pos = pos + 1;
+    try globals.push((IncGlobalRecord){
+      .name = name,
+      .vaddr = v,
+      .gotSlotVaddr = gv,
+      .pltSlotVaddr = pv,
+      .gotTpOffSlotVaddr = tv,
+      .isDynamic = (fl & 1) != 0,
+      .isTls = (fl & 2) != 0,
+    });
+    if (packed.enabled) {
+      try packed.globals.selected.push((RecordSpan){ .start = start, .end = pos });
+    }
+    i = i + 1;
+  }
+  if (packed.enabled) { packed.globals.end = pos; }
+
+  * cursor = pos;
+  return .Ok(true);
+}
+
+fn decodeStateImpl(a: AllocRef, data: &[u8], packed: &mut PackedState) -> Result<Option<IncrementalState>, AllocError> {
   if (data.len < 12) {
     return .Ok(.None);
   }
@@ -528,157 +976,20 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
   const pltLimitVaddr := readU64Le(data, pos);
   pos = pos + 8;
 
-  const fnCount := match readU64Field(data, &mut pos) {
-    .Some(v) => (usize)v,
-    .None => { return .Ok(.None); },
-  };
-  funcs := try Vec<IncFuncRecord>.withCapacity(a, fnCount);
+  funcs := Vec<IncFuncRecord>.new(a);
+  objs := Vec<IncObjRecord>.new(a);
+  globals := Vec<IncGlobalRecord>.new(a);
+  packed.symbolStart = pos;
+  const valid := try readSymbols(a, data, &mut pos, packed, "", &mut funcs, &mut objs, &mut globals);
+  if (!valid) {
+    return .Ok(.None);
+  }
   i: usize = 0;
-  while (i < fnCount) {
-    sym := match try readLenBytes(a, data, &mut pos) {
-      .Some(v) => v,
-      .None => { return .Ok(.None); },
-    };
-    exp := match try readLenBytes(a, data, &mut pos) {
-      .Some(v) => v,
-      .None => { return .Ok(.None); },
-    };
-    if (pos + 15 * 8 > data.len) {
-      return .Ok(.None);
-    }
-    const dh := readU64Le(data, pos);
-    pos = pos + 8;
-    const dl := readU64Le(data, pos);
-    pos = pos + 8;
-    const bv := readU64Le(data, pos);
-    pos = pos + 8;
-    const bf := readU64Le(data, pos);
-    pos = pos + 8;
-    const bs := readU64Le(data, pos);
-    pos = pos + 8;
-    const bc := readU64Le(data, pos);
-    pos = pos + 8;
-    const ts := (usize)readU64Le(data, pos);
-    pos = pos + 8;
-    const rv := readU64Le(data, pos);
-    pos = pos + 8;
-    const rf := readU64Le(data, pos);
-    pos = pos + 8;
-    const rs := readU64Le(data, pos);
-    pos = pos + 8;
-    const rc := readU64Le(data, pos);
-    pos = pos + 8;
-    const fdf := readU64Le(data, pos);
-    pos = pos + 8;
-    const fdv := readU64Le(data, pos);
-    pos = pos + 8;
-    const sff := readU64Le(data, pos);
-    pos = pos + 8;
-    const sfr := readU64Le(data, pos);
-    pos = pos + 8;
-    try funcs.push((IncFuncRecord){
-      .symbol = sym,
-      .exported = exp,
-      .digestHigh = dh,
-      .digestLow = dl,
-      .bodyVaddr = bv,
-      .bodyFileOff = bf,
-      .bodySize = bs,
-      .bodyCap = bc,
-      .thunkSlot = ts,
-      .rodataVaddr = rv,
-      .rodataFileOff = rf,
-      .rodataSize = rs,
-      .rodataCap = rc,
-      .fdeFileOff = fdf,
-      .fdeVaddr = fdv,
-      .silkFrameFileOff = sff,
-      .silkFrameRelaAddendFileOff = sfr,
-    });
-    i = i + 1;
-  }
-
-  const objCount := match readU64Field(data, &mut pos) {
-    .Some(v) => (usize)v,
-    .None => { return .Ok(.None); },
-  };
-  objs := try Vec<IncObjRecord>.withCapacity(a, objCount);
-  i = 0;
-  while (i < objCount) {
-    sym := match try readLenBytes(a, data, &mut pos) {
-      .Some(v) => v,
-      .None => { return .Ok(.None); },
-    };
-    if (pos + 5 * 8 + 1 > data.len) {
-      return .Ok(.None);
-    }
-    const dh := readU64Le(data, pos);
-    pos = pos + 8;
-    const dl := readU64Le(data, pos);
-    pos = pos + 8;
-    const v := readU64Le(data, pos);
-    pos = pos + 8;
-    const fo := readU64Le(data, pos);
-    pos = pos + 8;
-    const sz := readU64Le(data, pos);
-    pos = pos + 8;
-    const fl := data[pos];
-    pos = pos + 1;
-    try objs.push((IncObjRecord){
-      .symbol = sym,
-      .digestHigh = dh,
-      .digestLow = dl,
-      .vaddr = v,
-      .fileOff = fo,
-      .size = sz,
-      .isTls = (fl & 1) != 0,
-      .isFramed = (fl & 2) != 0,
-      .isSeen = (fl & 4) != 0,
-    });
-    i = i + 1;
-  }
-
-  const globCount := match readU64Field(data, &mut pos) {
-    .Some(v) => (usize)v,
-    .None => { return .Ok(.None); },
-  };
-  globals := try Vec<IncGlobalRecord>.withCapacity(a, globCount);
-  i = 0;
-  while (i < globCount) {
-    name := match try readLenBytes(a, data, &mut pos) {
-      .Some(v) => v,
-      .None => { return .Ok(.None); },
-    };
-    if (pos + 4 * 8 + 1 > data.len) {
-      return .Ok(.None);
-    }
-    const v := readU64Le(data, pos);
-    pos = pos + 8;
-    const gv := readU64Le(data, pos);
-    pos = pos + 8;
-    const pv := readU64Le(data, pos);
-    pos = pos + 8;
-    const tv := readU64Le(data, pos);
-    pos = pos + 8;
-    const fl := data[pos];
-    pos = pos + 1;
-    try globals.push((IncGlobalRecord){
-      .name = name,
-      .vaddr = v,
-      .gotSlotVaddr = gv,
-      .pltSlotVaddr = pv,
-      .gotTpOffSlotVaddr = tv,
-      .isDynamic = (fl & 1) != 0,
-      .isTls = (fl & 2) != 0,
-    });
-    i = i + 1;
-  }
-
   const ehCount := match readU64Field(data, &mut pos) {
     .Some(v) => (usize)v,
     .None => { return .Ok(.None); },
   };
-  if (pos + ehCount * 16 > data.len) {
+  if (ehCount > (data.len - pos) / 16) {
     return .Ok(.None);
   }
   nativeEh := try Vec<IncEhEntry>.withCapacity(a, ehCount);
@@ -696,7 +1007,7 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
     .Some(v) => (usize)v,
     .None => { return .Ok(.None); },
   };
-  if (pos + tfCount * 24 > data.len) {
+  if (tfCount > (data.len - pos) / 24) {
     return .Ok(.None);
   }
   textFree := try Vec<IncFreeBlock>.withCapacity(a, tfCount);
@@ -716,7 +1027,7 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
     .Some(v) => (usize)v,
     .None => { return .Ok(.None); },
   };
-  if (pos + rfCount * 24 > data.len) {
+  if (rfCount > (data.len - pos) / 24) {
     return .Ok(.None);
   }
   roFree := try Vec<IncFreeBlock>.withCapacity(a, rfCount);
@@ -736,9 +1047,10 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
     .Some(v) => (usize)v,
     .None => { return .Ok(.None); },
   };
-  if (pos + chCount * 16 > data.len) {
+  if (chCount > (data.len - pos) / 16) {
     return .Ok(.None);
   }
+  packed.chunkStart = pos;
   chHigh := try Vec<u64>.withCapacity(a, chCount);
   chLow := try Vec<u64>.withCapacity(a, chCount);
   i = 0;
@@ -756,7 +1068,7 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
     .Some(v) => (usize)v,
     .None => { return .Ok(.None); },
   };
-  if (pos + drCount * 24 > data.len) {
+  if (drCount > (data.len - pos) / 24) {
     return .Ok(.None);
   }
   dataRelas := try Vec<IncDataRela>.withCapacity(a, drCount);
@@ -822,6 +1134,13 @@ pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>,
     .dataRelas = dataRelas,
   };
   return .Ok(.Some(st));
+}
+
+/// Deserializes an [`IncrementalState`] from `<output>.elfstate` bytes; returns `.None` on version
+/// mismatch or truncation so the caller safely falls back to a full link.
+pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>, AllocError> {
+  packed := packedState(a, false);
+  return decodeStateImpl(a, data, &mut packed);
 }
 
 // ---- Native Input Fingerprinting ----
@@ -1029,7 +1348,7 @@ fn lookupLibcExport(libs: &[SharedLib], name: &[u8]) -> Option<bool> {
       const h := InternIndex.hashBytes(0ULL, name);
       slot := libs[li].exportIndex.first(h);
       while (slot != NO_ENTRY) {
-        if (sameBytes(exports[slot].name.asBytes(), name)) {
+        if (exports[slot].name.eqStr(name)) {
           return .Some(exports[slot].isObject);
         }
         slot = libs[li].exportIndex.after(slot);
@@ -1169,13 +1488,61 @@ fn patchNewDynamicImport(
   return .Ok(.Some(newIdx));
 }
 
+fn encodeUpdatedState(
+  a: AllocRef,
+  state: &IncrementalState,
+  packed: &mut PackedState,
+  raw: &mut ByteBuf,
+  changed: &[usize],
+) -> Result<ByteBuf, AllocError> {
+  if (!packed.enabled) { return encodeState(a, state); }
+  packed.originalSize = raw.len();
+  if (packed.rebuild) {
+    return encodeStateImpl(a, state, packed, raw);
+  }
+
+  // For sparse edits, write one small span per function plus the hash table. A dense edit
+  // is cheaper as a single sequential write. Clear the magic before changing the first record
+  // and restore it last so an interrupted update cannot leave a valid-looking partial state.
+  const sparseWrite := changed.len + 3 < raw.len() / 4096;
+  // The only fields that change for existing, unmoved functions are their digest and sizes.
+  const spans := packed.funcs.selected.asSlice();
+  const funcs := state.funcs.asSlice();
+  i: usize = 0;
+  while (i < changed.len) {
+    const off := spans[changed[i]].end - 15 * 8;
+    const f := &funcs[changed[i]];
+    putU64Le(raw, off, f.digestHigh);
+    putU64Le(raw, off + 8, f.digestLow);
+    putU64Le(raw, off + 4 * 8, f.bodySize);
+    putU64Le(raw, off + 9 * 8, f.rodataSize);
+    if (sparseWrite) {
+      try packed.updates.push((FileRange){ .start = off, .end = off + 10 * 8 });
+    }
+    i = i + 1;
+  }
+  const high := state.chunkHashHigh.asSlice();
+  const low := state.chunkHashLow.asSlice();
+  i = 0;
+  while (i < high.len) {
+    putU64Le(raw, packed.chunkStart + 16 * i, high[i]);
+    putU64Le(raw, packed.chunkStart + 16 * i + 8, low[i]);
+    i = i + 1;
+  }
+  if (sparseWrite) {
+    try packed.updates.push((FileRange){ .start = packed.chunkStart, .end = packed.chunkStart + high.len * 16 });
+  }
+  return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)));
+}
+
 // Pure in-memory incremental patch planner: zero-decode chunk hashing, dirty-chunk decoding,
 // headroom allocation, relocation/thunk/FDE/eh_frame_hdr patching, and updated state encoding.
 fn prepareInPlacePatches(
   a: AllocRef,
   state: &mut IncrementalState,
-  fragments: &[u8],
-  stateBytes: ByteBuf,
+  packed: &mut PackedState,
+  raw: &mut ByteBuf,
+  parts: []const str,
 ) -> Result<PatchPlan, AllocError> {
   // 2. O(dirty) chunk filter: scan raw `x86_object` chunk boundaries without decoding and skip
   //    any chunk whose 128-bit `ContentHash` matches the previous link.
@@ -1191,48 +1558,91 @@ fn prepareInPlacePatches(
 
   newChunkHigh := try Vec<u64>.withCapacity(a, oldChLen);
   newChunkLow := try Vec<u64>.withCapacity(a, oldChLen);
-  dirtyBytes := ByteBuf.new(a);
-  at: usize = 0;
-  while (at + 8 <= fragments.len) {
-    if (readU32Le(fragments, at) != 0x36387800ULL) {
-      return .Ok(PatchPlan.Fallback);
-    }
-    const length := (usize)readU32Le(fragments, at + 4);
-    if (length < 8 || at + length > fragments.len) {
-      return .Ok(PatchPlan.Fallback);
-    }
-    const chunk := subslice(fragments, at, length);
-    const ch := ContentHash.of(chunk);
-    try newChunkHigh.push(ch.high);
-    try newChunkLow.push(ch.low);
-    matchedChunk := false;
-    cSlot := oldChunkIdx.first(chunkHashMix(ch.high, ch.low));
-    while (cSlot != NO_ENTRY) {
-      if (oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low) {
-        matchedChunk = true;
-        break;
+  // Each validated chunk stays alive in parts until decoding finishes.
+  dirtyParts := Vec<str>.new(a);
+  part: usize = 0;
+  while (part < parts.len) {
+    const fragments := parts[part];
+    at: usize = 0;
+    while (at + 8 <= fragments.len) {
+      if (readU32Le(fragments, at) != 0x36387800ULL) {
+        return .Ok(PatchPlan.Fallback);
       }
-      cSlot = oldChunkIdx.after(cSlot);
+      const length := (usize)readU32Le(fragments, at + 4);
+      if (length < 8 || at + length > fragments.len) {
+        return .Ok(PatchPlan.Fallback);
+      }
+      const chunk := subslice(fragments, at, length);
+      const ch := ContentHash.of(chunk);
+      try newChunkHigh.push(ch.high);
+      try newChunkLow.push(ch.low);
+      matchedChunk := false;
+      cSlot := oldChunkIdx.first(chunkHashMix(ch.high, ch.low));
+      while (cSlot != NO_ENTRY) {
+        if (oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low) {
+          matchedChunk = true;
+          break;
+        }
+        cSlot = oldChunkIdx.after(cSlot);
+      }
+      if (!matchedChunk) {
+        try dirtyParts.push(chunk);
+      }
+      at = at + length;
     }
-    if (!matchedChunk) {
-      try dirtyBytes.pushBytes(chunk);
+    if (at != fragments.len) {
+      return .Ok(PatchPlan.Fallback);
     }
-    at = at + length;
+    part = part + 1;
   }
-  if (at != fragments.len) {
-    return .Ok(PatchPlan.Fallback);
-  }
-  if (dirtyBytes.len() == 0) {
+  if (dirtyParts.len() == 0) {
     return .Ok(PatchPlan.SkippedNoWrite);
   }
 
   // 3. Decode ONLY the dirty `x86_object` chunks!
-  decoded := try x86_object.decode(a, dirtyBytes.asBytes());
+  decoded := try x86_object.decodeParts(a, dirtyParts.asSlice());
   if (decoded.refused.len() > 0) {
     return .Ok(PatchPlan.Fallback);
   }
   noAddrSig := AddressSignificance.none(a);
   _ := try fragment_icf.foldX86Fragment(a, &mut decoded, &noAddrSig);
+
+  if (packed.enabled) {
+    packed.rebuild = newChunkHigh.len() != oldChLen;
+    filter := try Vec<u8>.zeroed(a, NAME_FILTER_BYTES);
+    bits := filter.asMutSlice();
+    const dirty := decoded.functions.asSlice();
+    fi: usize = 0;
+    while (fi < dirty.len) {
+      markName(bits, dirty[fi].symbol.asBytes());
+      const refs := dirty[fi].symbols.asSlice();
+      ri: usize = 0;
+      while (ri < refs.len) {
+        markName(bits, refs[ri].asBytes());
+        ri = ri + 1;
+      }
+      fi = fi + 1;
+    }
+    const dirtyObjects := decoded.objects.asSlice();
+    fi = 0;
+    while (fi < dirtyObjects.len) {
+      markName(bits, dirtyObjects[fi].symbol.asBytes());
+      const pointers := dirtyObjects[fi].pointers.asSlice();
+      pi: usize = 0;
+      while (pi < pointers.len) {
+        markName(bits, pointers[pi].symbol.asBytes());
+        pi = pi + 1;
+      }
+      fi = fi + 1;
+    }
+    pos := packed.symbolStart;
+    const valid := try readSymbols(
+      a, raw.asBytes(), &mut pos, packed, filter.asSlice(), &mut state.funcs, &mut state.objs, &mut state.globals
+    );
+    if (!valid) {
+      return .Ok(PatchPlan.Fallback);
+    }
+  }
 
   // 4. Build O(1) indices over `state.funcs`, `state.objs`, and `state.globals`.
   const existingFuncLen := state.funcs.len();
@@ -1266,8 +1676,8 @@ fn prepareInPlacePatches(
   //    so both mutually recursive new functions and newly allocated pointer-bearing objects can
   //    resolve their thunk addresses immediately.
   const inFuncs := decoded.functions.asSlice();
-  seenFnNames := Vec<ByteBuf>.new(a);
-  seenFnIdx := InternIndex.new(a);
+  seenFnInputs := try Vec<usize>.withCapacity(a, inFuncs.len);
+  seenFnIdx := try InternIndex.withCapacity(a, inFuncs.len);
   changedInIdx := Vec<usize>.new(a);
   changedStateIdx := Vec<usize>.new(a);
   changedHashHigh := Vec<u64>.new(a);
@@ -1280,21 +1690,21 @@ fn prepareInPlacePatches(
     const h := InternIndex.hashBytes(0ULL, fName);
     dup := false;
     s := seenFnIdx.first(h);
-    const seenS := seenFnNames.asSlice();
+    const seenS := seenFnInputs.asSlice();
     while (s != NO_ENTRY) {
-      if (sameBytes(seenS[s].asBytes(), fName)) {
+      if (inFuncs[seenS[s]].symbol.eqStr(fName)) {
         dup = true;
         break;
       }
       s = seenFnIdx.after(s);
     }
     if (!dup) {
-      try seenFnNames.push(try ByteBuf.fromSlice(a, fName));
+      try seenFnInputs.push(i);
       _ := try seenFnIdx.record(h);
       const fh := elf_input.hashFunction(f);
       const fSlice := state.funcs.asSlice();
       found := fnIdx.first(h);
-      while (found != NO_ENTRY && !sameBytes(fSlice[found].symbol.asBytes(), fName)) {
+      while (found != NO_ENTRY && !fSlice[found].symbol.eqStr(fName)) {
         found = fnIdx.after(found);
       }
       if (found != NO_ENTRY) {
@@ -1306,6 +1716,7 @@ fn prepareInPlacePatches(
         }
       } else {
         // Brand-new function: pre-assign its thunk slot & register in `state.globals`.
+        packed.rebuild = true;
         if (state.thunksCount >= state.thunksCap) {
           return .Ok(PatchPlan.Fallback);
         }
@@ -1377,8 +1788,8 @@ fn prepareInPlacePatches(
   patches := Vec<FilePatch>.new(a);
   changedObjs: usize = 0;
   const inObjs := decoded.objects.asSlice();
-  seenObjNames := Vec<ByteBuf>.new(a);
-  seenObjIdx := InternIndex.new(a);
+  seenObjInputs := try Vec<usize>.withCapacity(a, inObjs.len);
+  seenObjIdx := try InternIndex.withCapacity(a, inObjs.len);
   pendingPtrObjs := Vec<PendingPtrObj>.new(a);
   movedConstPrefixes := Vec<ByteBuf>.new(a);
 
@@ -1389,16 +1800,16 @@ fn prepareInPlacePatches(
     const h := InternIndex.hashBytes(0ULL, oName);
     dup := false;
     s := seenObjIdx.first(h);
-    const seenS := seenObjNames.asSlice();
+    const seenS := seenObjInputs.asSlice();
     while (s != NO_ENTRY) {
-      if (sameBytes(seenS[s].asBytes(), oName)) {
+      if (inObjs[seenS[s]].symbol.eqStr(oName)) {
         dup = true;
         break;
       }
       s = seenObjIdx.after(s);
     }
     if (!dup) {
-      try seenObjNames.push(try ByteBuf.fromSlice(a, oName));
+      try seenObjInputs.push(i);
       _ := try seenObjIdx.record(h);
       const oh := elf_input.hashObject(o);
       const ptrCount := o.pointers.len();
@@ -1407,13 +1818,14 @@ fn prepareInPlacePatches(
       found := objIdx.first(h);
       while (found != NO_ENTRY) {
         const oSlice := state.objs.asSlice();
-        if (sameBytes(oSlice[found].symbol.asBytes(), oName)) {
+        if (oSlice[found].symbol.eqStr(oName)) {
           break;
         }
         found = objIdx.after(found);
       }
       if (found == NO_ENTRY) {
         // Brand-new object.
+        packed.rebuild = true;
         if (o.framed || o.seen) {
           return .Ok(PatchPlan.Fallback);
         }
@@ -1565,6 +1977,7 @@ fn prepareInPlacePatches(
         const oldSz := state.objs.asSlice()[found].size;
         const oldOff := state.objs.asSlice()[found].fileOff;
         if (oldDh != oh.high || oldDl != oh.low) {
+          packed.rebuild = true;
           if (o.framed || oldIsFramed) {
             return .Ok(PatchPlan.Fallback);
           }
@@ -1712,7 +2125,7 @@ fn prepareInPlacePatches(
             // Update `state.globals` entry for `oName` to point to `blk.vaddr`.
             gMut := state.globals.asMutSlice();
             gi := globIdx.first(h);
-            while (gi != NO_ENTRY && !sameBytes(gMut[gi].name.asBytes(), oName)) {
+            while (gi != NO_ENTRY && !gMut[gi].name.eqStr(oName)) {
               gi = globIdx.after(gi);
             }
             if (gi == NO_ENTRY) {
@@ -1759,7 +2172,7 @@ fn prepareInPlacePatches(
           const fh := elf_input.hashFunction(&inFuncs[fi]);
           const fSlice := state.funcs.asSlice();
           found := fnIdx.first(InternIndex.hashBytes(0ULL, fSym));
-          while (found != NO_ENTRY && !sameBytes(fSlice[found].symbol.asBytes(), fSym)) {
+          while (found != NO_ENTRY && !fSlice[found].symbol.eqStr(fSym)) {
             found = fnIdx.after(found);
           }
           if (found != NO_ENTRY) {
@@ -1813,7 +2226,7 @@ fn prepareInPlacePatches(
       const tName := ptr.symbol.asBytes();
       const th := InternIndex.hashBytes(0ULL, tName);
       gIdx := globIdx.first(th);
-      while (gIdx != NO_ENTRY && !sameBytes(globsForObjs[gIdx].name.asBytes(), tName)) {
+      while (gIdx != NO_ENTRY && !globsForObjs[gIdx].name.eqStr(tName)) {
         gIdx = globIdx.after(gIdx);
       }
       if (gIdx == NO_ENTRY) {
@@ -1885,7 +2298,7 @@ fn prepareInPlacePatches(
     oldLow := replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow);
     _ := &oldHigh;
     _ := &oldLow;
-    encodedState := try encodeInto(stateBytes, state);
+    encodedState := try encodeUpdatedState(a, state, packed, raw, changedStateIdx.asSlice());
     return .Ok(PatchPlan.SkippedUpdateState(encodedState));
   }
 
@@ -1926,13 +2339,14 @@ fn prepareInPlacePatches(
           gIdx := globIdx.first(th);
           while (gIdx != NO_ENTRY) {
             const gs := state.globals.asSlice();
-            if (sameBytes(gs[gIdx].name.asBytes(), tName)) {
+            if (gs[gIdx].name.eqStr(tName)) {
               break;
             }
             gIdx = globIdx.after(gIdx);
           }
           if (gIdx == NO_ENTRY) {
             // Brand-new external symbol: check if `libc.so.6` exports it and patch in place!
+            packed.rebuild = true;
             if (!libcLibsLoaded) {
               libcLibs = try elf_input.virtualGlibcLibraries(a);
               libcLibsLoaded = true;
@@ -1956,6 +2370,7 @@ fn prepareInPlacePatches(
             RelocationKind.GotPcRel => {
               const canRelax := !gIsDyn && gVaddr != 0ULL && r.offset >= 2 && f.code.asBytes()[r.offset - 2] == 0x8B;
               if (gGot == 0ULL && !canRelax) {
+                packed.rebuild = true;
                 if (gIsDyn || gVaddr == 0ULL || state.relaCursorFileOff + 24ULL > state.relaLimitFileOff) {
                   return .Ok(PatchPlan.Fallback);
                 }
@@ -1977,6 +2392,7 @@ fn prepareInPlacePatches(
             },
             RelocationKind.GotTpOff => {
               if (gTp == 0ULL) {
+                packed.rebuild = true;
                 if (!gIsTls || gIsDyn) {
                   return .Ok(PatchPlan.Fallback);
                 }
@@ -1993,6 +2409,7 @@ fn prepareInPlacePatches(
             },
             RelocationKind.Plt32 => {
               if (gIsDyn && gPlt == 0ULL) {
+                packed.rebuild = true;
                 if (gGot == 0ULL) {
                   return .Ok(PatchPlan.Fallback);
                 }
@@ -2005,6 +2422,7 @@ fn prepareInPlacePatches(
             },
             RelocationKind.Pc32 => {
               if (gIsDyn && gPlt == 0ULL) {
+                packed.rebuild = true;
                 if (gGot == 0ULL) {
                   return .Ok(PatchPlan.Fallback);
                 }
@@ -2044,6 +2462,7 @@ fn prepareInPlacePatches(
     newBodyCap := oldBodyCap;
 
     if (oldBodyVaddr == 0ULL || newCodeSize > oldBodyCap) {
+      packed.rebuild = true;
       if (oldBodyVaddr != 0ULL && oldBodyCap >= 16ULL) {
         try state.textFreeList.push((IncFreeBlock){
           .vaddr = oldBodyVaddr,
@@ -2073,6 +2492,7 @@ fn prepareInPlacePatches(
     newRoCap := oldRoCap;
     if (newRoSize > 0ULL) {
       if (oldRoVaddr == 0ULL || newRoSize > oldRoCap) {
+        packed.rebuild = true;
         if (oldRoVaddr != 0ULL && oldRoCap >= 16ULL) {
           try state.rodataFreeList.push((IncFreeBlock){
             .vaddr = oldRoVaddr,
@@ -2111,7 +2531,7 @@ fn prepareInPlacePatches(
           const tName := fSyms[r.target].asBytes();
           const th := InternIndex.hashBytes(0ULL, tName);
           gIdx := globIdx.first(th);
-          while (gIdx != NO_ENTRY && !sameBytes(globsNow[gIdx].name.asBytes(), tName)) {
+          while (gIdx != NO_ENTRY && !globsNow[gIdx].name.eqStr(tName)) {
             gIdx = globIdx.after(gIdx);
           }
           const g := &globsNow[gIdx];
@@ -2216,18 +2636,35 @@ fn prepareInPlacePatches(
     ci = ci + 1;
   }
 
+  // Assemble the updated sidecar before rebuilding unwind metadata from it.
+  oldHigh := replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh);
+  oldLow := replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow);
+  _ := &oldHigh;
+  _ := &oldLow;
+  encodedState := try encodeUpdatedState(a, state, packed, raw, changedStateIdx.asSlice());
+
   // 8. If any tracked function with an FDE moved, re-sort and patch `.eh_frame_hdr` search table.
   if (anyMoved && state.ehFrameHdrCount > 0ULL) {
     pairs := try Vec<HdrPair>.withCapacity(a, (usize)state.ehFrameHdrCount);
-    const fSlice := state.funcs.asSlice();
+    // Read only the two addresses needed for the search table. This includes functions
+    // left packed in the original sidecar and reflects all moves planned above.
+    const records := encodedState.asBytes();
+    pos: usize = 12 + 38 * 8;
+    const fnCount := (usize)readU64Le(records, pos);
+    pos = pos + 8;
     k: usize = 0;
-    while (k < fSlice.len) {
-      if (fSlice[k].fdeVaddr != 0ULL) {
+    while (k < fnCount) {
+      if (!skipName(records, &mut pos) || !skipName(records, &mut pos) || records.len - pos < 15 * 8) {
+        return .Ok(PatchPlan.Fallback);
+      }
+      const fde := readU64Le(records, pos + 12 * 8);
+      if (fde != 0ULL) {
         try pairs.push((HdrPair){
-          .funcVaddr = fSlice[k].bodyVaddr,
-          .fdeVaddr = fSlice[k].fdeVaddr,
+          .funcVaddr = readU64Le(records, pos + 2 * 8),
+          .fdeVaddr = fde,
         });
       }
+      pos = pos + 15 * 8;
       k = k + 1;
     }
     const nSlice := state.nativeEhEntries.asSlice();
@@ -2268,18 +2705,36 @@ fn prepareInPlacePatches(
     }
   }
 
-  // 10. Prepare updated `<output>.elfstate` (including updated chunk hashes for O(dirty) skips).
-  oldHigh := replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh);
-  oldLow := replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow);
-  _ := &oldHigh;
-  _ := &oldLow;
-  encodedState := try encodeInto(stateBytes, state);
-
   return .Ok(PatchPlan.Apply {
     .patches = patches,
     .patchedCount = chCount,
     .encodedState = encodedState,
   });
+}
+
+fn writeUpdatedState(
+  a: AllocRef,
+  statePath: str,
+  packed: &PackedState,
+  encoded: &[u8],
+) -> Result<bool, ElfLinkError> {
+  if (packed.updates.len() != 0) {
+    observe.note(observe.NOTE_WRITE, statePath);
+    // Keep the entire updated state for the same sequential-write fallback even on a short
+    // write or platforms without pwrite.
+    match host_rename.pwriteGuardedRanges(a, statePath, packed.originalSize, encoded, packed.updates.asSlice(), '?') {
+      .Ok(o) => {
+        if (o == PatchOutcome.Applied) {
+          return .Ok(true);
+        }
+      },
+      .Err(_) => {},
+    };
+  }
+  match fs.writeFile(a, statePath, encoded) {
+    .Ok(_) => { return .Ok(true); },
+    .Err(e) => { return .Err(.Fs(e)); },
+  };
 }
 
 fn tryPatchInPlace(
@@ -2288,8 +2743,9 @@ fn tryPatchInPlace(
   statePath: str,
   state: &mut IncrementalState,
   inputsHash: ContentHash,
-  fragments: &[u8],
-  stateBytes: ByteBuf,
+  packed: &mut PackedState,
+  raw: &mut ByteBuf,
+  parts: []const str,
 ) -> Result<Option<IncrementalResult>, ElfLinkError> {
   // 1. Validate fingerprint and existing output binary length.
   if (state.inputsHashHigh != inputsHash.high || state.inputsHashLow != inputsHash.low) {
@@ -2303,7 +2759,7 @@ fn tryPatchInPlace(
     return .Ok(.None);
   }
 
-  plan := match prepareInPlacePatches(a, state, fragments, stateBytes) {
+  plan := match prepareInPlacePatches(a, state, packed, raw, parts) {
     .Ok(p) => p,
     .Err(e) => { return .Err(.Alloc(e)); },
   };
@@ -2316,10 +2772,7 @@ fn tryPatchInPlace(
       return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
     },
     .SkippedUpdateState(encodedState) => {
-      match fs.writeFile(a, statePath, encodedState.asBytes()) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Fs(e)); },
-      };
+      try writeUpdatedState(a, statePath, packed, encodedState.asBytes());
       return .Ok(.Some((IncrementalResult){ .mode = LinkMode.Skipped, .patchedCount = 0 }));
     },
     .Apply { patches, patchedCount, encodedState } => {
@@ -2337,10 +2790,7 @@ fn tryPatchInPlace(
           return .Ok(.None);
         },
       };
-      match fs.writeFile(a, statePath, encodedState.asBytes()) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Fs(e)); },
-      };
+      try writeUpdatedState(a, statePath, packed, encodedState.asBytes());
       return .Ok(.Some((IncrementalResult){
         .mode = LinkMode.Patched,
         .patchedCount = patchedCount,
@@ -2350,13 +2800,31 @@ fn tryPatchInPlace(
   return .Ok(.None);
 }
 
-/// Top-level incremental direct-link entry point: attempts in-place `pwrite` patching against an
-/// existing incremental-ready ELF64 binary and its `<output>.elfstate` sidecar, transparently
-/// falling back to a full [`elf_link.linkWithOptions`] build whenever needed.
-pub fn linkOrPatch(
+/// Assemble the contiguous input required by the full linker. Checked before allocating
+/// so a stream that exceeds the host address space reports the usual overflow error.
+pub fn joinFragmentParts(a: AllocRef, parts: []const str) -> Result<ByteBuf, AllocError> {
+  size: usize = 0;
+  i: usize = 0;
+  while (i < parts.len) {
+    if (parts[i].len > USIZE_MAX - size) { return .Err(AllocError.Overflow); }
+    size += parts[i].len;
+    i += 1;
+  }
+  out := try ByteBuf.withCapacity(a, size);
+  i = 0;
+  while (i < parts.len) {
+    try out.pushBytes(parts[i]);
+    i += 1;
+  }
+  return .Ok(out);
+}
+
+/// Link complete framed chunks borrowed from separate buffers. Buffers
+/// splitting a single frame are joined on the full-link fallback.
+fn linkOrPatchParts(
   a: AllocRef,
   output: str,
-  fragments: &[u8],
+  parts: []const str,
   options: &LinkOptions,
   functionNames: &FunctionNames,
   debugLines: &DebugLineMap,
@@ -2381,20 +2849,16 @@ pub fn linkOrPatch(
       },
     };
     if let .Some(stateBytes) = rawState {
-      decodedOpt := match decodeState(a, stateBytes.asBytes()) {
+      raw := stateBytes;
+      packed := packedState(a, true);
+      decodedOpt := match decodeStateImpl(a, raw.asBytes(), &mut packed) {
         .Ok(opt) => opt,
         .Err(e) => { return .Err(.Alloc(e)); },
       };
       if let .Some(decodedSt) = decodedOpt {
         st := decodedSt;
         patchedOpt := try tryPatchInPlace(
-          a,
-          output,
-          statePath.asStr(),
-          &mut st,
-          inputsHash,
-          fragments,
-          stateBytes
+          a, output, statePath.asStr(), &mut st, inputsHash, &mut packed, &mut raw, parts
         );
         if let .Some(patched) = patchedOpt {
           return .Ok(patched);
@@ -2404,7 +2868,26 @@ pub fn linkOrPatch(
   }
 
   // Full link fallback (with incremental 2x headroom + thunks when `useInc == true`).
-  linked := try elf_link.linkWithOptions(a, fragments, options, functionNames, debugLines);
+  // The driver normally supplies whole frames, including one trailing buffer
+  // for C units and the runtime. Only a frame crossing buffers needs a copy.
+  joined := ByteBuf.new(a);
+  split := false;
+  if (parts.len > 1) {
+    for (i: usize = 0; i < parts.len; i++) {
+      if (!x86_object.wholeFrames(parts[i])) {
+        split = true;
+        joined = match joinFragmentParts(a, parts) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+        break;
+      }
+    }
+  }
+  const one: [1]str = { joined.asStr() };
+  const contiguous: []const str = { .ptr = &one[0], .len = 1 };
+  const inputs := split ? contiguous : parts;
+  linked := try elf_link.linkPartsWithOptions(a, inputs, options, functionNames, debugLines);
   const parent := path_mod.parent(output);
   if (parent.len > 0) {
     match fs.mkdirAll(a, parent) {
@@ -2447,10 +2930,12 @@ pub fn linkOrPatch(
     .Some(st) => {
       st.inputsHashHigh = inputsHash.high;
       st.inputsHashLow = inputsHash.low;
-      _ := match collectChunkHashes(fragments, &mut st.chunkHashHigh, &mut st.chunkHashLow) {
-        .Ok(v) => v,
-        .Err(e) => { return .Err(.Alloc(e)); },
-      };
+      for (part: usize = 0; part < inputs.len; part++) {
+        _ := match collectChunkHashes(inputs[part], &mut st.chunkHashHigh, &mut st.chunkHashLow) {
+          .Ok(v) => v,
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+      }
       encoded := match encodeState(a, st) {
         .Ok(b) => b,
         .Err(e) => { return .Err(.Alloc(e)); },
@@ -2466,6 +2951,22 @@ pub fn linkOrPatch(
   return .Ok((IncrementalResult){ .mode = LinkMode.Full, .patchedCount = 0 });
 }
 
+/// Top-level incremental direct-link entry point: attempts in-place `pwrite` patching against an
+/// existing incremental-ready ELF64 binary and its `<output>.elfstate` sidecar, transparently
+/// falling back to a full [`elf_link.linkWithOptions`] build whenever needed.
+pub fn linkOrPatch(
+  a: AllocRef,
+  output: str,
+  fragments: &[u8],
+  options: &LinkOptions,
+  functionNames: &FunctionNames,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  const one: [1]str = { fragments };
+  const parts: []const str = { .ptr = &one[0], .len = 1 };
+  return linkOrPatchParts(a, output, parts, options, functionNames, debugLines);
+}
+
 /// Convenience wrapper over [`linkOrPatch`] for callers without `FunctionNames` (such as
 /// `vel cc` direct ELF64 links and project sessions).
 pub fn linkOrPatchPlain(
@@ -2477,6 +2978,18 @@ pub fn linkOrPatchPlain(
 ) -> Result<IncrementalResult, ElfLinkError> {
   names := FunctionNames.make(a);
   return linkOrPatch(a, output, fragments, options, &names, debugLines);
+}
+
+/// Like linkOrPatchPlain, borrowing separately encoded units for the duration of the link.
+pub fn linkOrPatchPartsPlain(
+  a: AllocRef,
+  output: str,
+  parts: []const str,
+  options: &LinkOptions,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  names := FunctionNames.make(a);
+  return linkOrPatchParts(a, output, parts, options, &names, debugLines);
 }
 
 // ---- Tests ----
@@ -2552,7 +3065,7 @@ static if (Build.isTest) {
       .code = code,
       .relocations = Vec<x86_object.Relocation>.new(a),
       .symbols = Vec<ByteBuf>.new(a),
-      .rodata = ByteBuf.new(a),
+      .rodata = expectOk(ByteBuf.fromStr(a, "new readonly bytes")),
       .rodataJumps = Vec<RodataJumpEntry>.new(a),
       .unwind = UnwindInfo.frameOnly(),
       .locations = Vec<u64>.new(a),
@@ -2608,6 +3121,36 @@ static if (Build.isTest) {
       .locations = Vec<u64>.new(a),
       .align32 = false,
     }));
+
+    // A changed string can introduce both a new constant and a descriptor that
+    // references it. A pointer to main also requires a symbol from an unchanged chunk.
+    _ := expectOk(frag.objects.push((Object){
+      .symbol = expectOk(ByteBuf.fromStr(a, "label")),
+      .alignment = 1ULL,
+      .image = expectOk(ByteBuf.fromStr(a, "bonus")),
+      .pointers = Vec<ObjectPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .seen = false,
+    }));
+    refs := Vec<ObjectPointer>.new(a);
+    _ := expectOk(refs.push((ObjectPointer){
+      .offset = 0, .symbol = expectOk(ByteBuf.fromStr(a, "label")), .addend = 0ULL, .size = 8,
+    }));
+    _ := expectOk(refs.push((ObjectPointer){
+      .offset = 8, .symbol = expectOk(ByteBuf.fromStr(a, "main")), .addend = 0ULL, .size = 8,
+    }));
+    _ := expectOk(frag.objects.push((Object){
+      .symbol = expectOk(ByteBuf.fromStr(a, "descriptor")),
+      .alignment = 8ULL,
+      .image = expectOk(zeroedBuf(a, 16)),
+      .pointers = refs,
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .seen = false,
+    }));
     return expectOk(frag.encode());
   }
 
@@ -2615,6 +3158,23 @@ static if (Build.isTest) {
     buf := expectOk(ByteBuf.fromSlice(a, c1));
     _ := expectOk(buf.pushBytes(c2));
     return buf;
+  }
+
+  fn expectFullPlanState(a: AllocRef, before: &[u8], fragments: &[u8], actual: &[u8], count: usize) {
+    full := expectSome(expectOk(decodeState(a, before)));
+    raw := ByteBuf.new(a);
+    unpacked := packedState(a, false);
+    const one: [1]str = { fragments };
+    const parts: []const str = { .ptr = &one[0], .len = 1 };
+    plan := expectOk(prepareInPlacePatches(a, &mut full, &mut unpacked, &mut raw, parts));
+    match plan {
+      .Apply { patches, patchedCount, encodedState } => {
+        _ := &patches;
+        expectEqual(patchedCount, count);
+        expectTrue(sameBytes(actual, encodedState.asBytes()));
+      },
+      _ => { expectTrue(false); },
+    };
   }
 
   fn runAndExpectExitCode(a: AllocRef, binPath: str, expected: i32) {
@@ -2723,26 +3283,54 @@ test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, re
   unitMain := buildMainChunk(a);
   unitVal42 := buildSimpleValueChunk(a, 42);
   stream1 := concatChunks(a, unitMain.asBytes(), unitVal42.asBytes());
-  r1 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream1.asBytes(), &opts, &debugMap));
+  const parts1: [2]str = { unitMain.asStr(), unitVal42.asStr() };
+  const same: []const str = { .ptr = &parts1[0], .len = 2 };
+  r1 := expectOk(linkOrPatchPartsPlain(a, binPath.asStr(), same, &opts, &debugMap));
   expectEqual(r1.mode, LinkMode.Full);
   expectEqual(r1.patchedCount, (usize)0);
   statePath := expectOk(statePathFor(a, binPath.asStr()));
   expectTrue(fs.exists(a, statePath.asStr()));
   runAndExpectExitCode(a, binPath.asStr(), 42);
 
-  // Build 2: Identical chunks -> O(1) zero-decode skip!
+  // Build 2: The same chunks in one buffer produce the same hashes and skip decoding.
   r2 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream1.asBytes(), &opts, &debugMap));
   expectEqual(r2.mode, LinkMode.Skipped);
   expectEqual(r2.patchedCount, (usize)0);
   runAndExpectExitCode(a, binPath.asStr(), 42);
 
+  // Include enough unrelated symbols to exercise sparse sidecar writes. Use the complete
+  // planner as a byte-for-byte oracle for the next update, including the chunk hash table.
+  initial := expectOk(fs.readFile(a, statePath.asStr()));
+  full := expectSome(expectOk(decodeState(a, initial.asBytes())));
+  i: usize = 0;
+  while (i < 512) {
+    name := expectOk(ByteBuf.fromStr(a, "unrelated_"));
+    _ := expectOk(name.pushU64((u64)i));
+    _ := expectOk(full.globals.push((IncGlobalRecord){
+      .name = name,
+      .vaddr = 1ULL,
+      .gotSlotVaddr = 0ULL,
+      .pltSlotVaddr = 0ULL,
+      .gotTpOffSlotVaddr = 0ULL,
+      .isDynamic = false,
+      .isTls = false,
+    }));
+    i = i + 1;
+  }
+  enlarged := expectOk(encodeState(a, &full));
+  _ := expectOk(fs.writeFile(a, statePath.asStr(), enlarged.asBytes()));
+
   // Build 3: Warm single-unit in-place patch (`get_value` 42 -> 77), `unitMain` untouched!
   unitVal77 := buildSimpleValueChunk(a, 77);
   stream3 := concatChunks(a, unitMain.asBytes(), unitVal77.asBytes());
-  r3 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream3.asBytes(), &opts, &debugMap));
+  const parts3: [2]str = { unitMain.asStr(), unitVal77.asStr() };
+  const edited: []const str = { .ptr = &parts3[0], .len = 2 };
+  r3 := expectOk(linkOrPatchPartsPlain(a, binPath.asStr(), edited, &opts, &debugMap));
   expectEqual(r3.mode, LinkMode.Patched);
   expectEqual(r3.patchedCount, (usize)1);
   runAndExpectExitCode(a, binPath.asStr(), 77);
+  actual := expectOk(fs.readFile(a, statePath.asStr()));
+  expectFullPlanState(a, enlarged.asBytes(), stream3.asBytes(), actual.asBytes(), 1);
 
   // Build 4: Warm relocating patch (`get_value` grows past initial slot -> moves to `.text`
   // headroom, rewrites thunk jump + FDE + `.eh_frame_hdr`) -> 100 + (-11) = 89!
@@ -2752,6 +3340,8 @@ test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, re
   expectEqual(r4.mode, LinkMode.Patched);
   expectEqual(r4.patchedCount, (usize)1);
   runAndExpectExitCode(a, binPath.asStr(), 89);
+  grown := expectOk(fs.readFile(a, statePath.asStr()));
+  expectFullPlanState(a, actual.asBytes(), stream4.asBytes(), grown.asBytes(), 1);
 
   // Build 5: Warm patch introducing a brand-new function `bonus` called by `get_value` -> 12 + 87 = 99!
   unitVal99 := buildTwoFuncValueChunk(a, 12, 87);
@@ -2759,5 +3349,24 @@ test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, re
   r5 := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap));
   expectEqual(r5.mode, LinkMode.Patched);
   expectEqual(r5.patchedCount, (usize)2);
+  runAndExpectExitCode(a, binPath.asStr(), 99);
+  inserted := expectOk(fs.readFile(a, statePath.asStr()));
+  expectFullPlanState(a, grown.asBytes(), stream5.asBytes(), inserted.asBytes(), 2);
+
+  // Simulate interruption after the header patch but before the growing
+  // suffix. A short file must retain the invalid magic and force a full link.
+  const oldSize := inserted.len();
+  _ := expectOk(inserted.push(0));
+  prefix := Vec<FileRange>.new(a);
+  _ := expectOk(prefix.push((FileRange){ .start = 0, .end = 16 }));
+  const outcome := expectOk(host_rename.pwriteGuardedRanges(
+    a, statePath.asStr(), oldSize, inserted.asBytes(), prefix.asSlice(), '?'
+    ));
+  expectEqual(outcome, PatchOutcome.Busy);
+  interrupted := expectOk(fs.readFile(a, statePath.asStr()));
+  expectEqual(interrupted.asBytes()[0], (u8)'?');
+  expectNone(expectOk(decodeState(a, interrupted.asBytes())));
+  recovered := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap));
+  expectEqual(recovered.mode, LinkMode.Full);
   runAndExpectExitCode(a, binPath.asStr(), 99);
 }

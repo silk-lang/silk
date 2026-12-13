@@ -16,7 +16,7 @@ import backend.ssa_function {
   Operation,
   ParameterAbi,
   SsaFunction,
-  none,
+  noValue,
 }
 import c.embed { EmbedPool }
 import c.ident as Ident
@@ -30,6 +30,7 @@ import lang.lower_ssa.calls_builtins as Calls
 import lang.lower_ssa.expr_stmt as ExprStmt
 import lang.lower_ssa.state {
   DropEntry,
+  LinkFact,
   LoweredBodySsa,
   SsaLowerer,
   allDropFieldsMask,
@@ -82,7 +83,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, swap }
 
 pub fn classifyCAbiReturn(
   a: AllocRef,
@@ -288,10 +289,19 @@ pub fn copyAbiParamToSlot(
   return .Ok(true);
 }
 
-/// `lowerFunctionBody`, giving statements and calls source places when `lines` is set:
-/// `(chunkInstance + 1) << 48 | line << 24 | column`, for debug line tables.
-/// `keepLocals` keeps named locals in their stack slots for unoptimized debugging.
-pub fn lowerFunctionBodyWith(
+/// Empty storage for the first function in a unit.
+pub fn emptyBody(a: AllocRef, target: &CTarget) -> Result<LoweredBodySsa, AllocError> {
+  return .Ok((LoweredBodySsa){
+    .function = try SsaFunction.make(a, "", (usize)target.pointerLayout().size * (usize)8),
+    .localObjects = Vec<CDataObject>.new(a),
+    .localSlots = Vec<usize>.new(a),
+  });
+}
+
+/// Reuse storage after the previous function has been emitted. The output
+/// belongs to the unit and is only borrowed by the direct emitters.
+pub fn lowerFunctionBodyInto(
+  out: &mut LoweredBodySsa,
   a: AllocRef,
   linkSymbol: &[u8],
   body: &TypedBody,
@@ -305,13 +315,16 @@ pub fn lowerFunctionBodyWith(
   keepLocals: bool,
   hasX86Fma: bool,
   effectWireTy: TypeId,
-) -> Result<LoweredBodySsa, AllocError> {
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+) -> Result<bool, AllocError> {
   const ptrBytes := (u64)target.pointerLayout().size;
   const ptrBits := (usize)target.pointerLayout().size * (usize)8;
   const tObj := target.target();
 
-  f := try SsaFunction.make(a, linkSymbol, ptrBits);
-  f.cAttributes = cFunctionAttributes(body, unitDecls);
+  f := &mut out.function;
+  try f.restart(linkSymbol, ptrBits);
+  f.cAttributes = cFunctionAttributes(body, unitDecls, unitFacts.asSlice());
   f.inboundsIndex = true;
   rootSpan := (body.rootStmt == NO_STMT)
   ? Span.empty()
@@ -324,8 +337,8 @@ pub fn lowerFunctionBodyWith(
   // 1. Classify return type & parameters using `backend.cabi_classifier` + `lang.layout.toAbiShape`.
   retCls := try classifyCAbiReturn(a, &session.types, body.returnTy, target);
   f.setCallingConvention(CallingConvention.C, body.reconcileFacts.isVariadic, toAbiExtension(retCls.extension));
-  markFunctionAttributes(&mut f, false, false);
-  setFunctionReturnAbi(&mut f, &session.types, body.returnTy, &retCls, ptrBits, target);
+  markFunctionAttributes(f, false, false);
+  setFunctionReturnAbi(f, &session.types, body.returnTy, &retCls, ptrBits, target);
 
   // Classify every parameter local (`ld.isParam`).
   const ldSlice := body.localDecls.asSlice();
@@ -343,7 +356,7 @@ pub fn lowerFunctionBodyWith(
   CAbi.assignArguments(&mut paramClasses, &retCls, &tObj);
 
   // Declare SSA function arguments: hidden `sret` first if indirect return, then each param.
-  sretPtr := none();
+  sretPtr := noValue;
   if (retCls.passing == Passing.Indirect) {
     sretPtr = try f.argument(Kind.address(ptrBits));
     f.setArgumentAbi(
@@ -360,8 +373,8 @@ pub fn lowerFunctionBodyWith(
     f.setReturnAddress(sretPtr);
   }
 
-  paramArgStart := Vec<usize>.new(a);
-  paramArgCount := Vec<usize>.new(a);
+  paramArgStart := try Vec<usize>.withCapacity(a, paramLocalIndices.len());
+  paramArgCount := try Vec<usize>.withCapacity(a, paramLocalIndices.len());
   allParamSsaVals := Vec<u64>.new(a);
   {
     const plSlice := paramLocalIndices.asSlice();
@@ -371,7 +384,7 @@ pub fn lowerFunctionBodyWith(
       const localIdx := plSlice[pi];
       const pTy := ldSlice[localIdx].ty;
       const start := allParamSsaVals.len();
-      try declareAbiParam(a, &mut f, &session.types, pTy, &pcSlice[pi], ptrBits, target, &mut allParamSsaVals);
+      try declareAbiParam(a, f, &session.types, pTy, &pcSlice[pi], ptrBits, target, &mut allParamSsaVals);
       try paramArgStart.push(start);
       try paramArgCount.push(allParamSsaVals.len() - start);
       pi = pi + (usize)1;
@@ -380,21 +393,24 @@ pub fn lowerFunctionBodyWith(
 
   // 2. Create entry block, pre-create basic blocks for all user & switch labels, and allocate
   //    stack slots for all non-VLA automatic locals & parameters.
-  const useRealIndirectBr := !bodyHasLabelDiff(body);
   const entryBlk := try f.newBlock();
-  labelBlocks := Vec<usize>.new(a);
   const lblsSlice := body.labels.asSlice();
+  labelBlocks := try Vec<usize>.withCapacity(a, lblsSlice.len);
   const exprsSlice := body.typed.exprs.asSlice();
   takenNames := Vec<u32>.new(a);
-  if (useRealIndirectBr) {
-    ei: usize = 0;
-    while (ei < exprsSlice.len) {
-      if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
-        try takenNames.push(exprsSlice[ei].symIdent);
-      }
-      ei = ei + (usize)1;
+  strictFloat := session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On;
+  ei: usize = 0;
+  while (ei < exprsSlice.len) {
+    if (exprsSlice[ei].fenvAccess) { strictFloat = true; }
+    if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
+      try takenNames.push(exprsSlice[ei].symIdent);
     }
+    ei += 1;
   }
+  // Label subtraction requires a label address. Ordinary bodies need
+  // only the scan above, preserving first-use order for computed gotos.
+  const useRealIndirectBr := takenNames.isEmpty() || !bodyHasLabelDiff(body);
+  if (!useRealIndirectBr) { takenNames.clear(); }
   indirectDests := Vec<usize>.new(a);
   {
     const takenSlice := takenNames.asSlice();
@@ -449,7 +465,8 @@ pub fn lowerFunctionBodyWith(
   // Lower static locals into `localObjects` first so their symbols are ready.
   const emptyOwner: &[u8] = "";
   const ownerSym: &[u8] = useRealIndirectBr ? linkSymbol : emptyOwner;
-  localObjects := Vec<CDataObject>.new(a);
+  out.localObjects.clear();
+  localObjects := replace<Vec<CDataObject>>(&mut out.localObjects, Vec<CDataObject>.new(a));
   const slSlice := body.staticLocals.asSlice();
   sli: usize = 0;
   while (sli < slSlice.len) {
@@ -458,24 +475,24 @@ pub fn lowerFunctionBodyWith(
     sli = sli + (usize)1;
   }
 
-  localAddrs := Vec<u64>.new(a);
+  localAddrs := try Vec<u64>.withCapacity(a, ldSlice.len);
   vlaByteSizes := Vec<u64>.new(a);
+  try vlaByteSizes.pushRepeated(noValue, ldSlice.len);
   li = 0;
   while (li < ldSlice.len) {
-    const ld := ldSlice[li];
-    try vlaByteSizes.push(none());
+    const ld := &ldSlice[li];
     if (ld.isStaticLocal && ld.staticLocalIdx != NO_DECL) {
       const sl := &slSlice[(usize)ld.staticLocalIdx];
       const addr := try f.definedSymbolAddress(sl.linkSymbol.asBytes(), 0, sl.isThreadLocal);
       try localAddrs.push(addr);
     } else if (ld.isExtern || ld.isVla) {
-      try localAddrs.push(none());
+      try localAddrs.push(noValue);
     } else {
       const lLay := try targetSizeAlign(a, &session.types, ld.ty, target);
       const align := maxU64(lLay.align, (u64)ld.alignasBytes);
       const slot := try f.slotOf(lLay.size, align);
       if (keepLocals && ld.name != Ident.NONE) {
-        match f.instruction(f.producerOf(slot)).operation {
+        match f.instructionRef(f.producerOf(slot)).operation {
           Operation.SlotAddress { slot: index } => {
             try f.slotStart(index);
           },
@@ -500,7 +517,7 @@ pub fn lowerFunctionBodyWith(
       const localIdx := plSlice[pi];
       const slot := laSlice[localIdx];
       const pTy := ldSlice[localIdx].ty;
-      try copyAbiParamToSlot(a, &mut f, &session.types, pTy, &pcSlice[pi], slot, allSsa, psStart[pi], psCount[pi], ptrBits, target);
+      try copyAbiParamToSlot(a, f, &session.types, pTy, &pcSlice[pi], slot, allSsa, psStart[pi], psCount[pi], ptrBits, target);
       pi = pi + (usize)1;
     }
   }
@@ -521,11 +538,11 @@ pub fn lowerFunctionBodyWith(
     const laSlice := localAddrs.asSlice();
     di: usize = 0;
     while (di < ldSlice.len) {
-      const ld := ldSlice[di];
+      const ld := &ldSlice[di];
       const needsDrop := di < needsDropSlice.len && needsDropSlice[di];
       const needsFlag := (di < needsFlagSlice.len && needsFlagSlice[di]) || needsDrop;
       const pMask: u64 = (di < pMaskSlice.len) ? pMaskSlice[di] : 0ULL;
-      flagSlot := none();
+      flagSlot := noValue;
       if (!ld.isStaticLocal && !ld.isExtern && !ld.isVla && (needsFlag || pMask != 0)) {
         if (pMask != 0) {
           flagSlot = try f.slotOf(8, 8);
@@ -542,7 +559,7 @@ pub fn lowerFunctionBodyWith(
       try localPartialMasks.push(pMask);
       if (ld.isParam && needsDrop) {
         const pAddr := laSlice[di];
-        if (pAddr != none()) {
+        if (pAddr != noValue) {
           try dropEntries.push((DropEntry){
             .addr = pAddr,
             .ty = ld.ty,
@@ -569,11 +586,17 @@ pub fn lowerFunctionBodyWith(
   };
   const effWireFinal := isTestFallible ? TypeId.invalid() : effectWireTy;
 
-  linkFacts := try linkFactsOf(a, unitDecls);
-  parentSymBuf := try ByteBuf.fromSlice(a, linkSymbol);
+  // Only nested closures and effect thunks (including their drop
+  // helpers) mangle names relative to the enclosing function.
+  parentSymBuf := ByteBuf.new(a);
+  if (!body.typed.lambdas.isEmpty() || !body.typed.effectThunks.isEmpty()
+    || !body.typed.effectCombs.isEmpty() || !body.typed.heapClosureAllocs.isEmpty()
+    || !body.typed.heapEffectAllocs.isEmpty()) {
+    parentSymBuf = try ByteBuf.fromSlice(a, linkSymbol);
+  }
   lowerer := (SsaLowerer){
     ._alloc = a,
-    .f = f,
+    .f = replace<SsaFunction>(f, try SsaFunction.make(a, "", ptrBits)),
     .localAddrs = localAddrs,
     .vlaByteSizes = vlaByteSizes,
     .labelBlocks = labelBlocks,
@@ -599,9 +622,9 @@ pub fn lowerFunctionBodyWith(
     .dispatchBlock = ~(usize)0,
     .lines = lines,
     .hasX86Fma = hasX86Fma,
-    .linkFacts = linkFacts,
+    .linkFacts = replace<Vec<LinkFact>>(unitFacts, Vec<LinkFact>.new(a)),
     .activeLambdaIdx = ~(u32)0,
-    .envParamVal = none(),
+    .envParamVal = noValue,
     .parentLinkSym = parentSymBuf,
     .activeEffectThunkIdx = ~(u32)0,
     .effectWireTy = effWireFinal,
@@ -622,19 +645,7 @@ pub fn lowerFunctionBodyWith(
   };
   ExprStmt.bindExprHooks(&mut lowerer);
 
-  if (session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On) {
-    lowerer.f.setStrictFloat(true);
-  } else {
-    const eSlice := body.typed.exprs.asSlice();
-    ei: usize = 0;
-    while (ei < eSlice.len) {
-      if (eSlice[ei].fenvAccess) {
-        lowerer.f.setStrictFloat(true);
-        break;
-      }
-      ei = ei + (usize)1;
-    }
-  }
+  if (strictFloat) { lowerer.f.setStrictFloat(true); }
 
   // 3. Evaluate variably-modified parameter size expressions in prologue (`XD-1`), then lower body.
   const pVlaExprs := body.paramVlaExprs.asSlice();
@@ -655,42 +666,86 @@ pub fn lowerFunctionBodyWith(
       const z := try lowerer.f.constant(cTypeToSsaKind(&session.types, body.returnTy, target), 0);
       try Calls.emitReturn(&mut lowerer, z, body.returnTy, &session.types);
     } else if (session.types.isVoid(body.returnTy)) {
-      try lowerer.f.ret(none());
+      try lowerer.f.ret(noValue);
     } else {
-      try Calls.emitEffectReturn(&mut lowerer, none(), TypeId.invalid(), &session.types);
+      try Calls.emitEffectReturn(&mut lowerer, noValue, TypeId.invalid(), &session.types);
     }
   }
 
   try lowerer.f.finish();
 
-  localSlots := Vec<usize>.new(a);
-  {
+  swap<Vec<LinkFact>>(unitFacts, &mut lowerer.linkFacts);
+  out.localSlots.clear();
+  if (collectLocalSlots) {
     const addresses := lowerer.localAddrs.asSlice();
     ai: usize = 0;
     while (ai < addresses.len) {
       slot := ~(usize)0;
-      if (addresses[ai] != none() && !lowerer.f.isConstant(addresses[ai])) {
+      if (addresses[ai] != noValue && !lowerer.f.isConstant(addresses[ai])) {
         const made := lowerer.f.producerOf(addresses[ai]);
         if (made != ~(usize)0) {
-          match lowerer.f.instruction(made).operation {
+          match lowerer.f.instructionRef(made).operation {
             Operation.SlotAddress { slot: index } => { slot = index; },
             _ => {},
           };
         }
       }
-      try localSlots.push(slot);
+      try out.localSlots.push(slot);
       ai = ai + (usize)1;
     }
   }
 
-  const emptySym: &[u8] = "";
-  outFn := replace<SsaFunction>(&mut lowerer.f, try SsaFunction.make(a, emptySym, ptrBits));
-  outObjs := replace<Vec<CDataObject>>(&mut lowerer.localObjects, Vec<CDataObject>.new(a));
-  return .Ok((LoweredBodySsa){
-    .function = outFn,
-    .localObjects = outObjs,
-    .localSlots = localSlots,
-  });
+  swap<SsaFunction>(&mut out.function, &mut lowerer.f);
+  swap<Vec<CDataObject>>(&mut out.localObjects, &mut lowerer.localObjects);
+  return .Ok(true);
+}
+
+/// Lower against the same declarations for all functions in a unit. Only the
+/// direct debug emitter consumes the mapping from locals to stack slots.
+pub fn lowerFunctionBodyInUnit(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  effectWireTy: TypeId,
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+) -> Result<LoweredBodySsa, AllocError> {
+  out := try emptyBody(a, target);
+  try lowerFunctionBodyInto(&mut out, a, linkSymbol, body, unitDecls, mode, target, session,
+    embedPool, idents, lines, keepLocals, hasX86Fma, effectWireTy, unitFacts, collectLocalSlots);
+  return .Ok(out);
+}
+
+/// `lowerFunctionBody`, giving statements and calls source places when `lines` is set:
+/// `(chunkInstance + 1) << 48 | line << 24 | column`, for debug line tables.
+/// `keepLocals` keeps named locals in their stack slots for unoptimized debugging.
+pub fn lowerFunctionBodyWith(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  effectWireTy: TypeId,
+) -> Result<LoweredBodySsa, AllocError> {
+  facts := try linkFactsOf(a, unitDecls);
+  return lowerFunctionBodyInUnit(a, linkSymbol, body, unitDecls, mode, target, session, embedPool,
+    idents, lines, keepLocals, hasX86Fma, effectWireTy, &mut facts, true);
 }
 
 /// Lowers one checked [`TypedBody`] into a finished, verified `backend.SsaFunction` + any
@@ -778,7 +833,7 @@ pub fn lowerLambdaBody(
   }
   CAbi.assignArguments(&mut paramClasses, &retCls, &tObj);
 
-  sretPtr := none();
+  sretPtr := noValue;
   if (retCls.passing == Passing.Indirect) {
     sretPtr = try f.argument(Kind.address(ptrBits));
     f.setArgumentAbi(
@@ -795,7 +850,7 @@ pub fn lowerLambdaBody(
     f.setReturnAddress(sretPtr);
   }
 
-  envParamVal := none();
+  envParamVal := noValue;
   if (!isDirect) {
     const envCls := &paramClasses.asSlice()[0];
     envParamVal = try f.argument(Kind.address(ptrBits));
@@ -839,13 +894,13 @@ pub fn lowerLambdaBody(
   li: usize = 0;
   while (li < ldSlice.len) {
     const ld := ldSlice[li];
-    try vlaByteSizes.push(none());
+    try vlaByteSizes.push(noValue);
     if (ld.isStaticLocal && ld.staticLocalIdx != NO_DECL) {
       const sl := &slSlice[(usize)ld.staticLocalIdx];
       const addr := try f.definedSymbolAddress(sl.linkSymbol.asBytes(), 0, sl.isThreadLocal);
       try localAddrs.push(addr);
     } else {
-      try localAddrs.push(none());
+      try localAddrs.push(noValue);
     }
     li = li + (usize)1;
   }
@@ -871,7 +926,7 @@ pub fn lowerLambdaBody(
   }
 
   // An 8-byte inline `move` closure env arrives bit-packed in `envParamVal`: spill it so `captureVarAddr` works.
-  if (!isDirect && envParamVal != none() && try isInlineClosureEnv(a, lam, &session.types, target, ptrBytes)) {
+  if (!isDirect && envParamVal != noValue && try isInlineClosureEnv(a, lam, &session.types, target, ptrBytes)) {
     const spill := try f.slotOf(ptrBytes, ptrBytes);
     const word := try f.cast(Cast.PtrToInt, envParamVal, Kind.integer(ptrBits));
     try f.store(word, spill, 0, (usize)ptrBytes);
@@ -987,12 +1042,12 @@ pub fn lowerLambdaBody(
         if (lowerer.hasActiveDrops) {
           try lowerer.emitUnwindDropsToDepth(0, &session.types);
         }
-        try lowerer.f.ret(none());
+        try lowerer.f.ret(noValue);
       } else {
         const tailTy := stmtExprTailType(lam.bodyStmtNode, body, lam.retTy);
         staged := tailVal;
         if (lowerer.hasActiveDrops) {
-          if (tailVal != none() && isAggregateType(&session.types, tailTy)) {
+          if (tailVal != noValue && isAggregateType(&session.types, tailTy)) {
             const lay := try lowerer.layoutOf(&session.types, tailTy);
             const cp := try lowerer.f.slotOf(lay.size, lay.align);
             if (lay.size > 0) {
@@ -1012,12 +1067,12 @@ pub fn lowerLambdaBody(
         if (lowerer.hasActiveDrops) {
           try lowerer.emitUnwindDropsToDepth(0, &session.types);
         }
-        try lowerer.f.ret(none());
+        try lowerer.f.ret(noValue);
       } else {
         const exprTy := (lam.bodyExprId != NO_EXPR) ? body.typed.getExpr(lam.bodyExprId).ty : lam.retTy;
         staged := exprVal;
         if (lowerer.hasActiveDrops) {
-          if (exprVal != none() && isAggregateType(&session.types, exprTy)) {
+          if (exprVal != noValue && isAggregateType(&session.types, exprTy)) {
             const lay := try lowerer.layoutOf(&session.types, exprTy);
             const cp := try lowerer.f.slotOf(lay.size, lay.align);
             if (lay.size > 0) {
@@ -1093,7 +1148,7 @@ pub fn lowerFnThunk(
   CAbi.assignArguments(&mut inClasses, &retCls, &tObj);
   CAbi.assignArguments(&mut outClasses, &retCls, &tObj);
 
-  sretPtr := none();
+  sretPtr := noValue;
   if (retCls.passing == Passing.Indirect) {
     sretPtr = try f.argument(Kind.address(ptrBits));
     f.setArgumentAbi(
@@ -1167,7 +1222,7 @@ pub fn lowerFnThunk(
   paramAbis := Vec<ParameterAbi>.new(a);
   paramValueClasses := Vec<AbiValueClass>.new(a);
 
-  callSretSlot := none();
+  callSretSlot := noValue;
   if (retCls.passing == Passing.Indirect) {
     const rLay := try targetSizeAlign(a, &session.types, retTy, target);
     callSretSlot = try f.slotOf(rLay.size, rLay.align);
@@ -1316,7 +1371,7 @@ pub fn lowerFnThunk(
   );
 
   const noTail: [0]u64 = {};
-  firstRes: u64 = none();
+  firstRes: u64 = noValue;
   if (th.isDirectFn) {
     if (isVariadic) {
       firstRes = try f.callVariadicWithAbi4(targetSym, fixedSsaArgs.asSlice(), noTail[..], r1, r2, r3, r4, abiIdx);
@@ -1339,14 +1394,14 @@ pub fn lowerFnThunk(
 
   match retCls.passing {
     Passing.Ignore => {
-      try f.ret(none());
+      try f.ret(noValue);
     },
     Passing.Indirect => {
       const rLay := try targetSizeAlign(a, &session.types, retTy, target);
-      if (sretPtr != none() && callSretSlot != none() && rLay.size > 0) {
+      if (sretPtr != noValue && callSretSlot != noValue && rLay.size > 0) {
         try f.copyBytes(sretPtr, callSretSlot, rLay.size);
       }
-      try f.ret(none());
+      try f.ret(noValue);
     },
     Passing.Direct => {
       try f.ret(firstRes);
@@ -1354,14 +1409,14 @@ pub fn lowerFnThunk(
     Passing.Coerce => {
       const ps := retCls.pieces.asSlice();
       if (ps.len == (usize)0) {
-        try f.ret(none());
+        try f.ret(noValue);
       } else if (ps.len == (usize)1) {
         try f.ret(firstRes);
       } else if (ps.len == (usize)2) {
         try f.retPair(firstRes, firstRes + 1);
       } else {
-        const v2 := (ps.len >= (usize)3) ? (firstRes + 2) : none();
-        const v3 := (ps.len >= (usize)4) ? (firstRes + 3) : none();
+        const v2 := (ps.len >= (usize)3) ? (firstRes + 2) : noValue;
+        const v3 := (ps.len >= (usize)4) ? (firstRes + 3) : noValue;
         try f.retValues(firstRes, firstRes + 1, v2, v3);
       }
     },
