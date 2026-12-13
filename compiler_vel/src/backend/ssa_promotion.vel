@@ -38,6 +38,7 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
+test import backend.ssa_value_numbering as vn
 test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
 
 const NO_INDEX: usize = ~(usize)0;
@@ -965,6 +966,47 @@ fn storePieces(
   return .Ok(true);
 }
 
+// An expanded aggregate copy may start one byte after the tag. In
+// that case the ordinary layout can find a seven-byte interval, or
+// different cuts for two accesses that have the same starting byte.
+// For small, non-escaping integer slots we can instead partition at
+// *both* ends of every access. The low 33 bits describe byte boundaries.
+// Zero leaves the slot alone, and ORDINARY_CUT selects the ordinary cut.
+const ORDINARY_CUT: u64 = ~(u64)0;
+fn integerBoundaries(listed: &[Field], size: u64) -> u64 {
+  if (size > sharedSlot() || listed.len > 16) { return 0; }
+  boundaries: u64 = 0;
+  for (i: usize = 0; i < listed.len; i++) {
+    const field := listed[i];
+    const width := field.kind.storeSize();
+    if (!sliced(field.kind) || field.kind.bits != width * 8 ||
+      field.offset > size || (u64)width > size - field.offset) { return 0; }
+    const first := (usize)field.offset;
+    boundaries = boundaries | ((u64)1 << first) | ((u64)1 << (first + width));
+  }
+  return boundaries;
+}
+
+fn slotPieces(listed: &[Field], access: Field, boundaries: u64, pieces: &mut Vec<Field>) -> Result<Cut, AllocError> {
+  if (boundaries == ORDINARY_CUT) { return cutOf(listed, access, pieces); }
+  pieces.clear();
+  from := (usize)access.offset;
+  const end := from + access.kind.storeSize();
+  while (from < end) {
+    next := from + 1;
+    while (next < end && (boundaries & ((u64)1 << next)) == 0) { next++; }
+    if (next == end && from == (usize)access.offset) { return .Ok(Cut.Whole); }
+    // Every access covering this interval sees exactly the same endpoints.
+    // Decompose non-power-of-two lengths in the same order for every use.
+    while (from < next) {
+      const width: usize = next - from >= 4 ? 4 : (next - from >= 2 ? 2 : 1);
+      try pieces.push((Field){ .offset = (u64)from, .kind = Kind.integer(width * 8) });
+      from += width;
+    }
+  }
+  return .Ok(Cut.Pieces);
+}
+
 // Rewrites each access of a promotable slot that the slot's other accesses cut (`cutOf`) as
 // accesses of its pieces: a load reads each piece and puts the whole together, lowest byte first,
 // and a store writes each piece taken out of the whole, or the piece itself when the whole was put
@@ -974,22 +1016,27 @@ fn storePieces(
 fn splitWide(function: &mut SsaFunction, derived: &Derived, scanned: &Scanned) -> Result<bool, AllocError> {
   const a := function.allocator();
   const slots := function.slotCount();
-  cutSlots := try Vec<bool>.withCapacity(a, slots);
+  cutSlots := try Vec<u64>.withCapacity(a, slots);
   fields := Vec<Field>.new(a);
   any := false;
   slot: usize = 0;
   while (slot < slots) {
-    cut := false;
+    boundaries: u64 = 0;
     if (!scanned.escaped.asSlice()[slot]) {
       const listed := scanned.accesses.asSlice()[slot].asSlice();
-      if (allowsSharedFields(function.slot(slot).size, listed)) {
+      const size := function.slot(slot).size;
+      if (allowsSharedFields(size, listed)) {
         fields.clear();
-        const laid := try layOut(a, listed, true, &mut fields, &mut cut);
-        cut = cut && laid;
+        cut := false;
+        if (try layOut(a, listed, true, &mut fields, &mut cut)) {
+          if (cut) { boundaries = ORDINARY_CUT; }
+        } else if (function.addressBits == 64) {
+          boundaries = integerBoundaries(listed, size);
+        }
       }
     }
-    try cutSlots.push(cut);
-    any = any || cut;
+    try cutSlots.push(boundaries);
+    any = any || boundaries != 0;
     slot = slot + 1;
   }
   if (!any) {
@@ -1019,12 +1066,12 @@ fn splitWide(function: &mut SsaFunction, derived: &Derived, scanned: &Scanned) -
           if (!isVolatile) {
             const address := function.operandsOf(instruction)[0];
             const from := slotOf[(usize)address];
-            if (from != NO_INDEX && cutSlots.asSlice()[from]) {
+            if (from != NO_INDEX && cutSlots.asSlice()[from] != 0) {
               const start := offsets[(usize)address] + offset;
-              const how := try cutOf(
+              const how := try slotPieces(
                 scanned.accesses.asSlice()[from].asSlice(),
                 (Field){ .offset = start, .kind = found.kind },
-                &mut pieces
+                cutSlots.asSlice()[from], &mut pieces
               );
               if (how == Cut.Pieces) {
                 const whole := try loadPieces(
@@ -1053,12 +1100,12 @@ fn splitWide(function: &mut SsaFunction, derived: &Derived, scanned: &Scanned) -
             const address := function.operandsOf(instruction)[1];
             const value := resolve(substitution.asSlice(), function.operandsOf(instruction)[0]);
             const from := slotOf[(usize)address];
-            if (from != NO_INDEX && cutSlots.asSlice()[from]) {
+            if (from != NO_INDEX && cutSlots.asSlice()[from] != 0) {
               const start := offsets[(usize)address] + offset;
-              const how := try cutOf(
+              const how := try slotPieces(
                 scanned.accesses.asSlice()[from].asSlice(),
                 (Field){ .offset = start, .kind = function.kindOf(value) },
-                &mut pieces
+                cutSlots.asSlice()[from], &mut pieces
               );
               if (how == Cut.Pieces) {
                 _ := try storePieces(
@@ -1978,53 +2025,71 @@ pub fn promote(function: &mut SsaFunction, graph: &SsaGraph, all: bool) -> Resul
   return promoteWith(function, graph, Scope.Variables);
 }
 
-// A straight-line body has no merges. For ordinary scalar slots scan has
-// already proved that every access uses one kind at offset zero, and excluded
-// marked, volatile and escaping slots. Track the last store by slot number
-// without constructing a graph, field layout or per-instruction access table.
+// With no edges and just one field per promoted slot, the slot index itself
+// names the variable. Use the same address and escape analysis as the CFG path,
+// but rename directly in instruction order without building a dominator tree,
+// laying out fields, or indexing stores and definitions. An unusual builder
+// variable with several fields still needs the general pass.
 fn promoteStraightLine(function: &mut SsaFunction) -> Result<bool, AllocError> {
-  const a := function.allocator();
-  entry: [1]usize = { 0 };
-  pointing := try derive(function, entry[..]);
+  const entry: [1]usize = { 0 };
+  const pointing := try derive(function, entry[..]);
   if (!pointing.anySlot) { return .Ok(true); }
   scanned := try scan(function, &pointing, Scope.Scalars);
-  const accesses := scanned.accesses.asSlice();
-  const escaped := scanned.escaped.asSlice();
-  slot: usize = 0;
-  while (slot < accesses.len && (escaped[slot] || accesses[slot].isEmpty())) {
-    slot += 1;
+  const slots := function.slotCount();
+  any := false;
+  for (slot: usize = 0; slot < slots; slot++) {
+    if (scanned.escaped.asSlice()[slot]) { continue; }
+    const accesses := scanned.accesses.asSlice()[slot].asSlice();
+    if (accesses.len == 0) {
+      if (!function.slot(slot).variable) { scanned.escaped.asMutSlice()[slot] = true; }
+    } else {
+      if (accesses.len != 1 || accesses[0].offset != 0) { return .Ok(false); }
+      any = true;
+    }
   }
-  if (slot == accesses.len) { return .Ok(true); }
-  current := try fillVec<u64>(a, accesses.len, noValue);
+  if (!any) { return .Ok(true); }
+
+  const a := function.allocator();
+  current := try fillVec<u64>(a, slots, noValue);
   substitution := try fillVec<u64>(a, function.valueCount(), noValue);
   const derived := pointing.slot.asSlice();
-  const listed := function.block(0).instructions.asSlice();
-  at: usize = 0;
-  while (at < listed.len) {
-    const id := listed[at];
-    at += 1;
+  const escaped := scanned.escaped.asSlice();
+  const count := function.block(0).instructions.len();
+  for (at: usize = 0; at < count; at++) {
+    const id := function.block(0).instructions.asSlice()[at];
     const inst := function.instructionRef(id);
-    const from := match inst.operation {
-      Operation.SlotAddress { slot: owner } => owner,
-      Operation.Index | Operation.Offset { .. } | Operation.Load { .. } => derived[(usize)function.operandsOf(id)[0]],
-      Operation.Store { .. } => derived[(usize)function.operandsOf(id)[1]],
-      _ => NO_INDEX,
-    };
-    if (from == NO_INDEX || escaped[from] || accesses[from].isEmpty()) { continue; }
+    owner := NO_INDEX;
     match inst.operation {
+      Operation.SlotAddress { slot } => { owner = slot; },
+      Operation.SlotStart { slot } => {
+        owner = slot;
+        current.asMutSlice()[slot] = noValue;
+      },
+      Operation.SlotEnd { slot } => {
+        owner = slot;
+        current.asMutSlice()[slot] = noValue;
+      },
+      Operation.Offset { .. } => { owner = derived[(usize)function.operandsOfInst(inst)[0]]; },
+      Operation.Index => { owner = derived[(usize)function.operandsOfInst(inst)[0]]; },
       Operation.Store { .. } => {
-        current.asMutSlice()[from] = resolve(substitution.asSlice(), function.operandsOf(id)[0]);
+        const ops := function.operandsOfInst(inst);
+        owner = derived[(usize)ops[1]];
+        if (owner == NO_INDEX || escaped[owner]) { continue; }
+        current.asMutSlice()[owner] = resolve(substitution.asSlice(), ops[0]);
       },
       Operation.Load { .. } => {
-        const result := (usize)inst.result;
-        if (current.asSlice()[from] == noValue) {
-          current.asMutSlice()[from] = try function.constant(accesses[from].asSlice()[0].kind, 0);
+        owner = derived[(usize)function.operandsOfInst(inst)[0]];
+        if (owner == NO_INDEX || escaped[owner]) { continue; }
+        const result := inst.result;
+        const kind := inst.kind;
+        if (current.asSlice()[owner] == noValue) {
+          current.asMutSlice()[owner] = try function.constant(kind, 0);
         }
-        substitution.asMutSlice()[result] = current.asSlice()[from];
+        substitution.asMutSlice()[(usize)result] = current.asSlice()[owner];
       },
-      _ => {},
-    };
-    function.remove(id);
+      _ => { continue; },
+    }
+    if (owner != NO_INDEX && !escaped[owner]) { function.remove(id); }
   }
   function.substitute(&mut substitution);
   function.sweep();
@@ -2038,11 +2103,9 @@ pub fn promoteScalars(function: &mut SsaFunction) -> Result<bool, AllocError> {
   if (function.slotCount() == 0) {
     return .Ok(true);
   }
-  if (function.blockCount() == 1 && function.block(0).edges.isEmpty() && function.slotCount() <= scalarCrossBudget()) {
-    // Builder variables can have lifetime markers and partial accesses.
-    i: usize = 0;
-    while (i < function.slotCount() && !function.slot(i).variable) { i += 1; }
-    if (i == function.slotCount()) { return promoteStraightLine(function); }
+  // Stay below the normal pass's limit for slots loaded before their first store.
+  if (function.blockCount() == 1 && function.block(0).edges.len() == 0 && function.slotCount() <= scalarCrossBudget()) {
+    if (try promoteStraightLine(function)) { return .Ok(true); }
   }
   graph := try SsaGraph.of(function.allocator(), function);
   return promoteWith(function, &graph, Scope.Scalars);
@@ -2882,4 +2945,32 @@ test "backend.ssa_promotion promotes shared-field partial read/write and partial
   g := expectOk(SsaGraph.of(a, &f));
   _ := expectOk(promote(&mut f, &g, true));
   expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))));
+}
+
+test "backend.ssa_promotion preserves bytes around an unaligned store spanning two fields" {
+  a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "crossing", 64));
+  word := Kind.integer(64);
+  f.setResults(word, word);
+  entry := expectOk(f.newBlock());
+  f.startBlock(entry);
+  p := expectOk(f.slotOf(16, 8));
+  first := expectOk(f.integer(64, 0x7766554433221100));
+  second := expectOk(f.integer(64, 0xffeeddccbbaa9988));
+  inside := expectOk(f.integer(64, 0x0807060504030201));
+  _ := expectOk(f.store(first, p, 0, 8));
+  _ := expectOk(f.store(second, p, 8, 8));
+  _ := expectOk(f.store(inside, p, 1, 1));
+  lo := expectOk(f.load(word, p, 0, 8));
+  hi := expectOk(f.load(word, p, 8, 8));
+  _ := expectOk(f.retPair(lo, hi));
+  _ := expectOk(f.finish());
+  graph := expectOk(SsaGraph.of(a, &f));
+  _ := expectOk(promote(&mut f, &graph, true));
+  expectTrue(isNoneViolation(expectOk(ssa_verification.check(a, &f))));
+  _ := expectOk(vn.number(&mut f, &graph));
+  const result := f.block(entry);
+  expectTrue(f.isBits(result.value) && f.isBits(result.secondValue));
+  expectEqual(f.constantOf(result.value).low, (u64)0x0706050403020100);
+  expectEqual(f.constantOf(result.secondValue).low, (u64)0xffeeddccbbaa9908);
 }

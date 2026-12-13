@@ -45,6 +45,20 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace, swap }
 test import std.testing as testing
 
+/// Instruction families available to the SSA optimizer. Generic leaves
+/// target-specific transforms off, even for functions with 64-bit pointers.
+pub enum SsaTarget { Generic, X86, Neon, WasmScalar, WasmSimd }
+
+impl SsaTarget {
+  pub fn native(self: Self) -> bool {
+    return self == SsaTarget.X86 || self == SsaTarget.Neon;
+  }
+
+  pub fn streams(self: Self) -> bool {
+    return self.native() || self == SsaTarget.WasmSimd;
+  }
+}
+
 /// Optimization level for direct backends and SSA optimization pipelines.
 pub enum OptLevel {
   /// No optimization (`-O0`).
@@ -99,10 +113,6 @@ fn sliceView<T>(s: &[T], start: usize, count: usize) -> &[T] {
     return empty;
   }
   return s[start..start + count];
-}
-
-fn vecAppendSlice<T>(dst: &mut Vec<T>, src: &[T]) -> Result<bool, AllocError> {
-  return dst.pushSlice(src);
 }
 
 fn vecAppendRepeated<T>(dst: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
@@ -398,7 +408,7 @@ pub owned struct InlineAsm {
   pub noReturn: bool,
 };
 
-/// Target-specific architecture intrinsic operations admitted in direct backends.
+/// Direct backend intrinsics, including portable SIMD operations.
 pub enum ArchOperation {
   /// x86-64 `pshufb` / `vpshufb`.
   X86ShuffleBytes,
@@ -466,14 +476,18 @@ pub enum ArchOperation {
   Aarch64Sha256ScheduleUpdate0,
   /// AArch64 SHA-2 `sha256su1` SHA-256 schedule update 1.
   Aarch64Sha256ScheduleUpdate1,
-  /// WebAssembly `i8x16.swizzle`.
-  WasmSwizzle,
-  /// WebAssembly `i32x4.dot_i16x8_s`.
-  WasmDot,
+  /// Select bytes from one 16-byte vector, yielding zero for indices >= 16.
+  SwizzleBytes,
+  /// Multiply eight signed i16 pairs and sum adjacent products, wrapping in four i32 lanes.
+  DotI16Pairs,
   /// WebAssembly `i8x16.narrow_i16x8_u`.
   WasmNarrowUnsigned,
   /// WebAssembly `i8x16.narrow_i16x8_s`.
   WasmNarrowSigned,
+  /// Four i32 comparison masks, all ones for true and zero for false.
+  EqualMaskI32,
+  /// Signed greater-than with the same full-width mask representation.
+  GreaterMaskI32,
 };
 
 /// What one instruction does. Its operands are the instruction's operand list, in the order each
@@ -1063,6 +1077,9 @@ pub owned struct SsaFunction {
   _alloc: AllocRef,
   /// The symbol the function defines.
   pub symbol: ByteBuf,
+  /// Optional private read-only data for x86 code or a Wasm data segment.
+  pub literalPool: ByteBuf,
+  pub literalSymbol: usize,
   /// Target-feature flags enabled for this function as comma-separated `+name` tokens (for
   /// example `+bmi,+bmi2,+sse2`), copied from `MirFunction.features`. Empty for baseline
   /// functions with no `@features(...)` directive.
@@ -1155,6 +1172,8 @@ impl SsaFunction {
     f: SsaFunction = {
       ._alloc = a,
       .symbol = sym,
+      .literalPool = ByteBuf.new(a),
+      .literalSymbol = ~(usize)0,
       .features = ByteBuf.new(a),
       .addressBits = addressBits,
       .callingConvention = CallingConvention.Silk,
@@ -1474,7 +1493,7 @@ impl SsaFunction {
     parameterClasses: &[AbiValueClass],
   ) -> Result<usize, AllocError> {
     const start := self.callParameterAbis.len();
-    try vecAppendSlice<ParameterAbi>(&mut self.callParameterAbis, parameters);
+    try self.callParameterAbis.pushSlice(parameters);
     i := (usize)0;
     while (i < parameters.len) {
       const cls := (i < parameterClasses.len) ? parameterClasses[i] : AbiValueClass.Default;
@@ -1684,7 +1703,7 @@ impl SsaFunction {
   // The constant of `kind` and content `constant`: the value an equal one was given before, or a
   // new one. Two passes then see `x + 1` twice as one operation on the same operands.
   fn addConstant(self: &mut Self, kind: Kind, constant: Constant) -> Result<u64, AllocError> {
-    if (self.constantTable.len() == (usize)0) { try vecAppendRepeated<u64>(&mut self.constantTable, none(), 64); }
+    if (self.constantTable.len() == (usize)0) { try vecAppendRepeated<u64>(&mut self.constantTable, none(), 8); }
     place := self.constantPlace(kind, &constant);
     const found := self.constantTable.asSlice()[place];
     if (found != none()) { return .Ok(found); }
@@ -2795,14 +2814,20 @@ impl SsaFunction {
     return self.addInstruction(Operation.Reduce { .which = which }, element, operands[..]);
   }
 
+  /// Store the lane indices for a shuffle inserted into an existing block.
+  pub fn shuffleOperation(self: &mut Self, mask: &[u64]) -> Result<Operation, AllocError> {
+    const start := self.immediates.len();
+    try self.immediates.pushSlice(mask);
+    return .Ok(Operation.Shuffle { .start = start, .count = mask.len });
+  }
+
   /// The vector of `vector`'s elements followed by `other`'s, picked by `mask`: each result
   /// element is the one its entry numbers, or zero for `u64.MAX`.
   pub fn shuffle(self: &mut Self, vector: u64, other: u64, mask: &[u64]) -> Result<u64, AllocError> {
-    const start := self.immediates.len();
-    try vecAppendSlice<u64>(&mut self.immediates, mask);
+    const op := try self.shuffleOperation(mask);
     operands: [2]u64 = { vector, other };
     const kind := Kind.vector(self.kindOf(vector).element(), mask.len);
-    return self.addInstruction(Operation.Shuffle { .start = start, .count = mask.len }, kind, operands[..]);
+    return self.addInstruction(op, kind, operands[..]);
   }
 
   /// Element `index` of `vector`, an integer; an index out of range gives zero.
@@ -3221,15 +3246,15 @@ impl SsaFunction {
 
   /// Drops every removed instruction from its block.
   pub fn sweep(self: &mut Self) {
-    const count := self.blocks.len();
+    const instructions := self.instructions.asSlice();
+    blocks := self.blocks.asMutSlice();
     block := (usize)0;
-    while (block < count) {
-      blocks := self.blocks.asMutSlice();
+    while (block < blocks.len) {
       listed := blocks[block].instructions.asMutSlice();
       kept := (usize)0;
       at := (usize)0;
       while (at < listed.len) {
-        if (!self.instructions.asSlice()[listed[at]].removed) {
+        if (!instructions[listed[at]].removed) {
           listed[kept] = listed[at];
           kept = kept + (usize)1;
         }
@@ -3930,7 +3955,7 @@ impl SsaFunction {
   /// Points edge `edge` of `block`'s exit at `target`, passing `arguments`.
   pub fn setEdge(self: &mut Self, block: usize, edge: usize, target: usize, arguments: &[u64]) -> Result<bool, AllocError> {
     passed := try Vec<u64>.withCapacity(self._alloc, arguments.len);
-    try vecAppendSlice<u64>(&mut passed, arguments);
+    try passed.pushSlice(arguments);
     blocks := self.blocks.asMutSlice();
     edges := blocks[block].edges.asMutSlice();
     edges[edge].block = target;
@@ -3947,7 +3972,7 @@ impl SsaFunction {
     if (blocks[from].parameters.len() != (usize)0) { return compiler_bug.panic("SsaFunction: a merged block keeps parameters"); }
     moved := replace<Vec<usize>>(&mut blocks[from].instructions, Vec<usize>.new(self._alloc));
     const listed := moved.asSlice();
-    try vecAppendSlice<usize>(&mut blocks[into].instructions, listed);
+    try blocks[into].instructions.pushSlice(listed);
     blocks[into].exit = blocks[from].exit;
     blocks[into].value = blocks[from].value;
     blocks[into].secondValue = blocks[from].secondValue;

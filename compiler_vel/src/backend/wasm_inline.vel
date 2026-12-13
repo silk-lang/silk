@@ -1,0 +1,484 @@
+//! Serialized leaf SSA for cross-module inlining in the direct Wasm, x86-64 and AArch64 backends.
+//! Wasm records follow the fragment. Native records live in the private
+//! part of the interface. Neither carries references to external symbols,
+//! slots, local data or source locations.
+import backend.ssa_function { Binary, BlockExit, Cast, Kind, Operation, ParameterAbi, Predicate, SsaFunction, none }
+import backend.ssa_inline { TrapOriginTable, inlineSingleCall }
+import backend.ssa_verification
+import backend.ssa_graph { SsaGraph }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU16Le, appendU64Le, readU16Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectOk, expectFalse, expectTrue, expectNone, testAlloc }
+
+// Limit code growth across all imported calls in one caller, including
+// the temporary stack copies required by aggregate arguments.
+const INLINE_BUDGET: usize = 320;
+const STACK_BUDGET: u64 = 4096;
+
+fn kindTag(k: Kind) -> u8 {
+  if (k.isVector()) { return 255; }
+  if (k.isUnit()) { return 0; }
+  if (k.isInteger() && (k.bits == 1 || k.bits == 8 || k.bits == 16 || k.bits == 32 || k.bits == 64)) { return (u8)k.bits; }
+  if (k.isAddress() && k.bits == 32) { return 65; }
+  if (k.isAddress() && k.bits == 64) { return 68; }
+  if (k.isFloat() && (k.bits == 32 || k.bits == 64)) { return k.bits == 32 ? 66 : 67; }
+  return 255;
+}
+
+fn readKind(tag: u8) -> Kind {
+  return match tag {
+    1 => Kind.flag(), 8 => Kind.integer(8), 16 => Kind.integer(16),
+    32 => Kind.integer(32), 64 => Kind.integer(64),
+    65 => Kind.address(32), 66 => Kind.floating(32), 67 => Kind.floating(64), 68 => Kind.address(64),
+    _ => Kind.unit(),
+  };
+}
+
+fn opcode(op: Operation) -> u8 {
+  return match op {
+    Operation.Binary { operation } => match operation {
+      Binary.Add => 1,
+      Binary.Sub => 2,
+      Binary.Mul => 3,
+      Binary.Shl => 4,
+      Binary.LShr => 5,
+      Binary.AShr => 6,
+      Binary.And => 7,
+      Binary.Or => 8,
+      Binary.Xor => 9,
+      _ => 0,
+    },
+    Operation.Cast { operation } => match operation {
+      Cast.ZExt => 10,
+      Cast.SExt => 11,
+      Cast.Trunc => 12,
+      Cast.Bitcast => 13,
+      Cast.IntToPtr => 14,
+      Cast.PtrToInt => 15,
+      Cast.UIToFP => 16,
+      Cast.SIToFP => 17,
+      _ => 0,
+    },
+    Operation.Compare { predicate } => match predicate {
+      Predicate.Eq => 18,
+      Predicate.Ne => 19,
+      Predicate.Ult => 20,
+      Predicate.Ule => 21,
+      Predicate.Ugt => 22,
+      Predicate.Uge => 23,
+      Predicate.Slt => 24,
+      Predicate.Sle => 25,
+      Predicate.Sgt => 26,
+      Predicate.Sge => 27,
+      _ => 0,
+    },
+    Operation.Select => 28,
+    Operation.Index => 29,
+    Operation.Load { offset, isVolatile, .. } => !isVolatile && offset <= 255 ? 30 : 0,
+    Operation.Store { offset, isVolatile, .. } => !isVolatile && offset <= 255 ? 31 : 0,
+    _ => 0,
+  };
+}
+
+fn operation(tag: u8) -> Option<Operation> {
+  return match tag {
+    1 => .Some(Operation.Binary { .operation = Binary.Add }),
+    2 => .Some(Operation.Binary { .operation = Binary.Sub }),
+    3 => .Some(Operation.Binary { .operation = Binary.Mul }),
+    4 => .Some(Operation.Binary { .operation = Binary.Shl }),
+    5 => .Some(Operation.Binary { .operation = Binary.LShr }),
+    6 => .Some(Operation.Binary { .operation = Binary.AShr }),
+    7 => .Some(Operation.Binary { .operation = Binary.And }),
+    8 => .Some(Operation.Binary { .operation = Binary.Or }),
+    9 => .Some(Operation.Binary { .operation = Binary.Xor }),
+    10 => .Some(Operation.Cast { .operation = Cast.ZExt }),
+    11 => .Some(Operation.Cast { .operation = Cast.SExt }),
+    12 => .Some(Operation.Cast { .operation = Cast.Trunc }),
+    13 => .Some(Operation.Cast { .operation = Cast.Bitcast }),
+    14 => .Some(Operation.Cast { .operation = Cast.IntToPtr }),
+    15 => .Some(Operation.Cast { .operation = Cast.PtrToInt }),
+    16 => .Some(Operation.Cast { .operation = Cast.UIToFP }),
+    17 => .Some(Operation.Cast { .operation = Cast.SIToFP }),
+    18 => .Some(Operation.Compare { .predicate = Predicate.Eq }),
+    19 => .Some(Operation.Compare { .predicate = Predicate.Ne }),
+    20 => .Some(Operation.Compare { .predicate = Predicate.Ult }),
+    21 => .Some(Operation.Compare { .predicate = Predicate.Ule }),
+    22 => .Some(Operation.Compare { .predicate = Predicate.Ugt }),
+    23 => .Some(Operation.Compare { .predicate = Predicate.Uge }),
+    24 => .Some(Operation.Compare { .predicate = Predicate.Slt }),
+    25 => .Some(Operation.Compare { .predicate = Predicate.Sle }),
+    26 => .Some(Operation.Compare { .predicate = Predicate.Sgt }),
+    27 => .Some(Operation.Compare { .predicate = Predicate.Sge }),
+    28 => .Some(Operation.Select),
+    29 => .Some(Operation.Index),
+    _ => .None,
+  };
+}
+
+// Byte-sized value numbers keep the summary bounded. Literals use 255 as
+// an escape followed by their kind and bits. No relocation can be a literal.
+fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64) -> Result<bool, AllocError> {
+  if (v == none() || kindTag(f.kindOf(v)) == 255) { return .Ok(false); }
+  if (!f.isConstant(v)) { return out.push((u8)v); }
+  if (!f.isBits(v)) { return .Ok(false); }
+  try out.push(255);
+  try out.push(kindTag(f.kindOf(v)));
+  return appendU64Le(out, f.constantOf(v).low);
+}
+
+pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  const args := f.arguments.asSlice();
+  const native := f.addressBits == 64;
+  const pair := native && !f.secondResultKind.isUnit();
+  if (f.variadic || f.hasReturnsTwice() || f.hasIndirectBranch() || f.targetFeatures().len > (native ? 255 : 0)
+    || (!native && !f.secondResultKind.isUnit()) || !f.thirdResultKind.isUnit() || !f.fourthResultKind.isUnit()
+    || kindTag(f.secondResultKind) == 255 || kindTag(f.result) == 255 || args.len > 8 || (!native && f.addressBits != 32)
+    || f.valueCount() > 255 || f.blockCount() > 24 || f.heldCount() > (pair ? 96 : 72) || f.name().len > 1024
+    || records.len() >= 65536) { return .Ok(false); }
+  buf := ByteBuf.new(a);
+  if (native) {
+    try buf.push((u8)f.targetFeatures().len);
+    try buf.pushBytes(f.targetFeatures());
+    // The System V ABI can return small aggregates in a pair of registers.
+    try buf.push(kindTag(f.secondResultKind));
+  }
+  try buf.push(kindTag(f.result));
+  try buf.push(f.strictFloat ? 1 : 0);
+  try buf.push((u8)args.len);
+  for (i: usize = 0; i < args.len; i++) {
+    const abi := f.argumentAbi(i);
+    const k := kindTag(f.kindOf(args[i]));
+    if (k == 255 || abi.byvalSize > 128 || abi.byvalAlignment > 16) { return .Ok(false); }
+    try buf.push((u8)args[i]);
+    try buf.push(k);
+    try buf.push((u8)abi.byvalSize);
+    try buf.push((u8)abi.byvalAlignment);
+    try buf.push(abi.sret ? 1 : 0);
+  }
+  try buf.push((u8)f.blockCount());
+  for (b: usize = 0; b < f.blockCount(); b++) {
+    const block := f.block(b);
+    const params := block.parameters.asSlice();
+    if (params.len > 8) { return .Ok(false); }
+    try buf.push((u8)params.len);
+    for (i: usize = 0; i < params.len; i++) {
+      try buf.push((u8)params[i]);
+      const k := kindTag(f.kindOf(params[i]));
+      if (k == 255) { return .Ok(false); }
+      try buf.push(k);
+    }
+    const ids := block.instructions.asSlice();
+    try buf.push((u8)ids.len);
+    for (j: usize = 0; j < ids.len; j++) {
+      const inst := f.instruction(ids[j]);
+      const op := opcode(inst.operation);
+      if (op == 0 || inst.resultCount() > 1 || kindTag(inst.kind) == 255) { return .Ok(false); }
+      try buf.push(op);
+      try buf.push(kindTag(inst.kind));
+      if (!inst.kind.isUnit()) { try buf.push((u8)inst.result); }
+      match inst.operation {
+        Operation.Load { offset, .. } => { try buf.push((u8)offset); },
+        Operation.Store { offset, .. } => { try buf.push((u8)offset); },
+        _ => {},
+      };
+      const ops := f.operandsOf(ids[j]);
+      for (i: usize = 0; i < ops.len; i++) {
+        if (!(try writeValue(&mut buf, f, ops[i]))) { return .Ok(false); }
+      }
+    }
+    const exit := match block.exit { BlockExit.Return => 0, BlockExit.Jump => 1, BlockExit.Branch => 2, _ => 3 };
+    if (exit == 3) { return .Ok(false); }
+    try buf.push((u8)exit);
+    if (exit == 2 || (exit == 0 && !f.result.isUnit())) {
+      if (!(try writeValue(&mut buf, f, block.value))) { return .Ok(false); }
+    }
+    if (exit == 0 && !f.secondResultKind.isUnit()) {
+      if (!(try writeValue(&mut buf, f, block.secondValue))) { return .Ok(false); }
+    }
+    const edges := block.edges.asSlice();
+    for (i: usize = 0; i < edges.len; i++) {
+      const passed := edges[i].arguments.asSlice();
+      try buf.push((u8)edges[i].block);
+      try buf.push((u8)passed.len);
+      for (j: usize = 0; j < passed.len; j++) {
+        if (!(try writeValue(&mut buf, f, passed[j]))) { return .Ok(false); }
+      }
+    }
+  }
+  try appendU16Le(records, (u16)f.name().len);
+  try appendU16Le(records, (u16)buf.len());
+  try records.pushBytes(f.name());
+  return records.pushBytes(buf.asBytes());
+}
+
+fn find<'a>(records: &'a [u8], name: &[u8]) -> &'a [u8] {
+  pos: usize = 0;
+  while (pos + 4 <= records.len) {
+    const n := (usize)readU16Le(records, pos);
+    const size := (usize)readU16Le(records, pos + 2);
+    pos += 4;
+    if (n + size > records.len - pos) { break; }
+    if (name.len == n) {
+      i: usize = 0;
+      while (i < n && records[pos+i] == name[i]) { i++; }
+      if (i == n) { return records[pos+n..pos+n+size]; }
+    }
+    pos += n + size;
+  }
+  return records[0..0];
+}
+
+fn take(data: &[u8], pos: &mut usize) -> u8 {
+  if (*pos >= data.len) { *pos = data.len + 1; return 255; }
+  const b := data[*pos];
+  *pos += 1;
+  return b;
+}
+
+fn readValue(data: &[u8], pos: &mut usize, f: &mut SsaFunction, values: &[u64]) -> Result<u64, AllocError> {
+  const id := take(data, pos);
+  if (id != 255) { return .Ok(values[(usize)id]); }
+  const k := readKind(take(data, pos));
+  if (k.isUnit() || *pos + 8 > data.len) { return .Ok(none()); }
+  const bits := readU64Le(data, *pos);
+  *pos += 8;
+  return f.exactConstant(k, bits, 0);
+}
+
+// Rebuild into a temporary function. If a definition is out of order or the
+// record is incomplete, leave the original call and its ABI untouched.
+fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocError> {
+  pos: usize = 0;
+  values: [256]u64 = {};
+  for (i: usize = 0; i < 256; i++) { values[i] = none(); }
+  extra := Kind.unit();
+  if (f.addressBits == 64) {
+    const size := (usize)take(data, &mut pos);
+    if (pos + size > data.len) { return .Ok(false); }
+    _ := try f.setFeatures(data[pos..pos+size]);
+    pos += size;
+    const tag := take(data, &mut pos);
+    extra = readKind(tag);
+    if (kindTag(extra) != tag) { return .Ok(false); }
+  }
+  f.setResults(readKind(take(data, &mut pos)), extra);
+  f.setStrictFloat(take(data, &mut pos) != 0);
+  const argc := (usize)take(data, &mut pos);
+  if (argc > 8) { return .Ok(false); }
+  for (i: usize = 0; i < argc; i++) {
+    const id := (usize)take(data, &mut pos);
+    const k := readKind(take(data, &mut pos));
+    if (k.isUnit()) { return .Ok(false); }
+    abi := ParameterAbi.plain();
+    abi.byvalSize = (u64)take(data, &mut pos);
+    abi.byvalAlignment = (usize)take(data, &mut pos);
+    abi.sret = take(data, &mut pos) != 0;
+    if (abi.byvalSize > 128 || abi.byvalAlignment > 16) { return .Ok(false); }
+    if (abi.byvalAlignment != 0 && (abi.byvalAlignment & (abi.byvalAlignment - 1)) != 0) { return .Ok(false); }
+    if ((abi.byvalSize != 0 || abi.sret) && !k.isAddress()) { return .Ok(false); }
+    const arg := try f.argument(k);
+    f.setArgumentAbi(arg, abi);
+    if (abi.sret) { f.setReturnAddress(arg); }
+    values[id] = arg;
+  }
+  const blocks := (usize)take(data, &mut pos);
+  const pair := f.addressBits == 64 && !extra.isUnit();
+  if (blocks == 0 || blocks > 24) { return .Ok(false); }
+  for (i: usize = 0; i < blocks; i++) { _ := try f.newBlock(); }
+  for (b: usize = 0; b < blocks; b++) {
+    f.startBlock(b);
+    const params := (usize)take(data, &mut pos);
+    if (params > 8 || (b == 0 && params != 0)) { return .Ok(false); }
+    for (i: usize = 0; i < params; i++) {
+      const id := (usize)take(data, &mut pos);
+      const k := readKind(take(data, &mut pos));
+      if (k.isUnit()) { return .Ok(false); }
+      values[id] = try f.addParameter(b, k);
+    }
+    const count := (usize)take(data, &mut pos);
+    if (count > (pair ? 96 : 72)) { return .Ok(false); }
+    for (i: usize = 0; i < count; i++) {
+      const tag := take(data, &mut pos);
+      const k := readKind(take(data, &mut pos));
+      if ((tag == 31) != k.isUnit()) { return .Ok(false); }
+      const id := k.isUnit() ? (usize)255 : (usize)take(data, &mut pos);
+      // Conservative alignment is valid at every call site.
+      op := match tag {
+        30 => Operation.Load { .offset = (u64)take(data, &mut pos), .alignment = 1, .isVolatile = false },
+        31 => Operation.Store { .offset = (u64)take(data, &mut pos), .alignment = 1, .isVolatile = false },
+        _ => match operation(tag) { .Some(v) => v, .None => { return .Ok(false); } },
+      };
+      const n: usize = tag == 28 ? 3 : ((tag >= 10 && tag <= 17) || tag == 30 ? 1 : 2);
+      args: [3]u64 = {};
+      for (j: usize = 0; j < n; j++) {
+        args[j] = try readValue(data, &mut pos, f, values[..]);
+        if (args[j] == none()) { return .Ok(false); }
+      }
+      values[id] = try f.addInstruction(op, k, args[0..n]);
+    }
+    const exit := (usize)take(data, &mut pos);
+    if (exit > 2) { return .Ok(false); }
+    v := none();
+    if (exit == 2 || (exit == 0 && !f.result.isUnit())) {
+      v = try readValue(data, &mut pos, f, values[..]);
+      if (v == none()) { return .Ok(false); }
+    }
+    targets: [2]usize = {};
+    counts: [2]usize = {};
+    first: [8]u64 = {}; second: [8]u64 = {};
+    for (i: usize = 0; i < exit; i++) {
+      targets[i] = (usize)take(data, &mut pos);
+      counts[i] = (usize)take(data, &mut pos);
+      if (targets[i] == 0 || targets[i] >= blocks || counts[i] > 8) { return .Ok(false); }
+      for (j: usize = 0; j < counts[i]; j++) {
+        const arg := try readValue(data, &mut pos, f, values[..]);
+        if (arg == none()) { return .Ok(false); }
+        if (i == 0) { first[j] = arg; } else { second[j] = arg; }
+      }
+    }
+    if (exit == 0 && !extra.isUnit()) {
+      const other := try readValue(data, &mut pos, f, values[..]);
+      if (other == none() || v == none()) { return .Ok(false); }
+      _ := try f.retPair(v, other);
+    } else if (exit == 0) { _ := try f.ret(v); }
+    else if (exit == 1) { _ := try f.jumpWith(targets[0], first[0..counts[0]]); }
+    else { _ := try f.branchWith(v, targets[0], first[0..counts[0]], targets[1], second[0..counts[1]]); }
+  }
+  if (pos != data.len) { return .Ok(false); }
+  _ := try f.finish();
+  if let .Some(_) = try ssa_verification.check(a, f) { return .Ok(false); }
+  return .Ok(true);
+}
+
+pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> Result<bool, AllocError> {
+  if (caller.hasIndirectBranch() || caller.hasReturnsTwice() || caller.heldCount() > 1024) { return .Ok(false); }
+  const count := caller.instructionCount();
+  traps := TrapOriginTable.empty(a);
+  empty := TrapOriginTable.empty(a);
+  budget := INLINE_BUDGET;
+  stack := STACK_BUDGET;
+  checkedLoops := false;
+  hasLoops := false;
+  for (i: usize = 0; i < count && budget != 0; i++) {
+    const inst := caller.instruction(i);
+    if (inst.removed) { continue; }
+    if let Operation.Call { symbol, .. } = inst.operation {
+      const name := caller.symbolName(symbol);
+      const data := find(records, name);
+      if (data.len == 0) { continue; }
+      callee := try SsaFunction.make(a, name, caller.addressBits);
+      if (!(try decode(a, &mut callee, data))) { continue; }
+      const cost := callee.heldCount() + 2 * callee.blockCount();
+      if (cost > budget) { continue; }
+      // A large imported body can push a small wrapper over the local
+      // inliner budget. Reserve that expansion for callers with loops.
+      if (caller.addressBits == 64 && cost > 72) {
+        if (!checkedLoops) {
+          const graph := try SsaGraph.of(a, caller);
+          hasLoops = graph.hasBackEdge();
+          checkedLoops = true;
+        }
+        if (!hasLoops) { continue; }
+      }
+      bytes: u64 = 0;
+      for (j: usize = 0; j < callee.arguments.len(); j++) {
+        const size := callee.argumentAbi(j).byvalSize;
+        if (size != 0) { bytes += (size + 15) & ~(u64)15; }
+      }
+      if (bytes > stack) { continue; }
+      if (try inlineSingleCall(a, caller, &mut traps, i, &callee, &empty, false)) {
+        budget -= cost;
+        stack -= bytes;
+      }
+    }
+  }
+  return .Ok(budget != INLINE_BUDGET);
+}
+
+test "wasm_inline round trips a branch and declines truncated or incompatible records" {
+  a := testAlloc();
+  leaf := expectOk(SsaFunction.make(a, "leaf", 32));
+  leaf.setResult(Kind.integer(32));
+  x := expectOk(leaf.argument(Kind.integer(32)));
+  entry := expectOk(leaf.newBlock());
+  yes := expectOk(leaf.newBlock());
+  no := expectOk(leaf.newBlock());
+  leaf.startBlock(entry);
+  limit := expectOk(leaf.integer(32, 7));
+  pred := expectOk(leaf.compare(Predicate.Ult, x, limit));
+  _ := expectOk(leaf.branchIf(pred, yes, no));
+  leaf.startBlock(yes);
+  _ := expectOk(leaf.ret(x));
+  leaf.startBlock(no);
+  _ := expectOk(leaf.ret(limit));
+  _ := expectOk(leaf.finish());
+  buf := ByteBuf.new(a);
+  expectTrue(expectOk(record(a, &mut buf, &leaf)));
+  caller := expectOk(SsaFunction.make(a, "caller", 32));
+  caller.setResult(Kind.integer(32));
+  args: [1]u64 = { expectOk(caller.argument(Kind.integer(32))) };
+  start := expectOk(caller.newBlock());
+  caller.startBlock(start);
+  result := expectOk(caller.call("leaf", args[..], Kind.integer(32)));
+  _ := expectOk(caller.ret(result));
+  _ := expectOk(caller.finish());
+  n := buf.len();
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes()[0..n-1])));
+  caller.setStrictFloat(true);
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  caller.setStrictFloat(false);
+  expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  expectNone(expectOk(ssa_verification.check(a, &caller)));
+}
+
+test "x86 inline records preserve 64-bit addresses and target feature requirements" {
+  a := testAlloc();
+  leaf := expectOk(SsaFunction.make(a, "read", 64));
+  leaf.setResult(Kind.integer(64));
+  _ := expectOk(leaf.setFeatures("+bmi2"));
+  addr := expectOk(leaf.argument(Kind.address(64)));
+  entry := expectOk(leaf.newBlock());
+  leaf.startBlock(entry);
+  v := expectOk(leaf.load(Kind.integer(64), addr, 8, 8));
+  _ := expectOk(leaf.ret(v));
+  _ := expectOk(leaf.finish());
+  buf := ByteBuf.new(a);
+  expectTrue(expectOk(record(a, &mut buf, &leaf)));
+
+  caller := expectOk(SsaFunction.make(a, "caller", 64));
+  caller.setResult(Kind.integer(64));
+  args: [1]u64 = { expectOk(caller.argument(Kind.address(64))) };
+  start := expectOk(caller.newBlock());
+  caller.startBlock(start);
+  result := expectOk(caller.call("read", args[..], Kind.integer(64)));
+  _ := expectOk(caller.ret(result));
+  _ := expectOk(caller.finish());
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  _ := expectOk(caller.setFeatures("+bmi2"));
+  expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  expectNone(expectOk(ssa_verification.check(a, &caller)));
+}
+
+test "x86 inline body round trip preserves both register results" {
+  a := testAlloc();
+  leaf := expectOk(SsaFunction.make(a, "pair", 64));
+  leaf.setResults(Kind.floating(64), Kind.integer(32));
+  x := expectOk(leaf.argument(Kind.floating(64)));
+  y := expectOk(leaf.argument(Kind.integer(32)));
+  entry := expectOk(leaf.newBlock());
+  leaf.startBlock(entry);
+  _ := expectOk(leaf.retPair(x, y));
+  _ := expectOk(leaf.finish());
+  buf := ByteBuf.new(a);
+  expectTrue(expectOk(record(a, &mut buf, &leaf)));
+  data := find(buf.asBytes(), "pair");
+  copy := expectOk(SsaFunction.make(a, "pair", 64));
+  expectTrue(expectOk(decode(a, &mut copy, data)));
+  expectTrue(copy.result.equals(Kind.floating(64)));
+  expectTrue(copy.secondResultKind.equals(Kind.integer(32)));
+  expectTrue(copy.block(0).secondValue == copy.arguments.asSlice()[1]);
+  expectNone(expectOk(ssa_verification.check(a, &copy)));
+}
