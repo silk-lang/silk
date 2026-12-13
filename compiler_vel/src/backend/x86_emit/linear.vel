@@ -1,0 +1,178 @@
+//! Single-register selection for unoptimized scalar functions.
+import backend.ssa_function {
+  AbiExtension, AbiValueClass, Binary, BlockExit, Kind, Operation, ParameterAbi, SsaFunction, none,
+}
+import backend.x86_emit.state as xst
+import backend.x86_encode as enc
+import backend.x86_encode { Alu }
+import backend.x86_frame { regNone }
+import backend.x86_object { Function, Relocation, RelocationKind, RodataJumpEntry }
+import backend.x86_unwind { UnwindInfo }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectNone, expectOk, expectSome, testAlloc }
+
+fn scalarWord(kind: Kind) -> bool {
+  return kind.isInteger() && !kind.isVector() && (kind.bits == 32 || kind.bits == 64);
+}
+
+fn plain(abi: ParameterAbi) -> bool {
+  return abi.extension == AbiExtension.None && abi.byvalSize == 0 && !abi.sret &&
+    abi.groupRemaining == 0 && abi.stackAlignment == 0;
+}
+
+fn argumentRegister(args: &[u64], value: u64) -> u8 {
+  for (i: usize = 0; i < args.len; i++) {
+    if (args[i] == value) { return xst.sysvGpArg(i); }
+  }
+  return regNone();
+}
+
+// A call may reuse the incoming registers only if it forwards a prefix of
+// the arguments unchanged. The frame pointer push aligns the stack for it.
+fn canForward(f: &SsaFunction, abi: usize, ops: &[u64]) -> bool {
+  const args := f.arguments.asSlice();
+  if (ops.len > args.len) { return false; }
+  for (i: usize = 0; i < ops.len; i++) {
+    if (ops[i] != args[i]) { return false; }
+  }
+  if (abi == ~(usize)0) { return true; }
+  const desc := f.callAbi(abi);
+  if (desc.resultClass != AbiValueClass.Default || desc.resultExtension != AbiExtension.None ||
+    desc.parameterCount != ops.len) { return false; }
+  const params := f.callParameterAbisOf(abi);
+  for (i: usize = 0; i < params.len; i++) {
+    if (!plain(params[i]) || f.callParameterValueClass(abi, i) != AbiValueClass.Default) { return false; }
+  }
+  return true;
+}
+
+fn record(locations: &mut Vec<u64>, offset: usize, place: u64) -> Result<bool, AllocError> {
+  if (place != 0) {
+    try locations.push((u64)offset);
+    try locations.push(place);
+  }
+  return .Ok(true);
+}
+
+/// Selects a single basic block directly when each instruction consumes the
+/// previous result in rax and an immediate or live argument. Any other data
+/// flow needs the general frame planner. No partial output escapes on a miss.
+pub fn select(a: AllocRef, f: &SsaFunction, symbol: &[u8], exported: &[u8]) -> Result<Option<Function>, AllocError> {
+  if (f.blockCount() != 1 || f.variadic || !scalarWord(f.result) ||
+    !f.secondResultKind.isUnit() || f.resultClass != AbiValueClass.Default ||
+    f.resultExtension != AbiExtension.None) { return .Ok(.None); }
+  const b := f.block(0);
+  if (b.exit != BlockExit.Return || b.value == none() || b.addressTag != 0 || b.parameters.len() != 0) {
+    return .Ok(.None);
+  }
+  const args := f.arguments.asSlice();
+  if (args.len > 6) { return .Ok(.None); }
+  for (i: usize = 0; i < args.len; i++) {
+    if (!scalarWord(f.kindOf(args[i])) || !plain(f.argumentAbi(i)) ||
+      f.argumentValueClass(i) != AbiValueClass.Default) { return .Ok(.None); }
+  }
+
+  const ids := b.instructions.asSlice();
+  code := try ByteBuf.withCapacity(a, 16 + ids.len * 4);
+  locations := Vec<u64>.new(a);
+  symbols := Vec<ByteBuf>.new(a);
+  relocs := Vec<Relocation>.new(a);
+  try enc.push(&mut code, enc.rbp());
+  try enc.movRr64(&mut code, enc.rbp(), enc.rsp());
+  try record(&mut locations, code.len(), b.startPlace);
+  acc := none();
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i]);
+    if (inst.removed) { continue; }
+    if (!scalarWord(inst.kind) || inst.resultCount() != 1) { return .Ok(.None); }
+    const ops := f.operandsOfInst(inst);
+    try record(&mut locations, code.len(), inst.place);
+    match inst.operation {
+      Operation.Call { fixed, abi, symbol: target, .. } => {
+        if (acc != none() || fixed != ~(usize)0 || inst.operation.isReturnsTwice() ||
+          !canForward(f, abi, ops)) { return .Ok(.None); }
+        const at := try enc.callRel32(&mut code);
+        try symbols.push(try ByteBuf.fromSlice(a, f.symbolName(target)));
+        try relocs.push((Relocation){ .offset = at, .kind = RelocationKind.Plt32, .target = 0, .addend = -4 });
+      },
+      Operation.Binary { operation } => {
+        const op := match operation {
+          Binary.Add => Alu.Add,
+          Binary.Sub => Alu.Sub,
+          Binary.And => Alu.And,
+          Binary.Or => Alu.Or,
+          Binary.Xor => Alu.Xor,
+          _ => { return .Ok(.None); },
+        };
+        if (acc == none()) {
+          const src := argumentRegister(args, ops[0]);
+          if (src == regNone()) { return .Ok(.None); }
+          try enc.movRr64(&mut code, enc.rax(), src);
+        } else if (acc != ops[0]) { return .Ok(.None); }
+        const imm := xst.constBitsImm32(f, ops[1], inst.kind.bits);
+        if (imm.ok) {
+          if (inst.kind.bits == 64) { try enc.aluRi64(&mut code, op, enc.rax(), imm.value); }
+          else { try enc.aluRi32(&mut code, op, enc.rax(), imm.value); }
+        } else {
+          // A call clobbers every incoming argument register.
+          if (relocs.len() != 0) { return .Ok(.None); }
+          const src := argumentRegister(args, ops[1]);
+          if (src == regNone()) { return .Ok(.None); }
+          if (inst.kind.bits == 64) { try enc.aluRr64(&mut code, op, enc.rax(), src); }
+          else { try enc.aluRr32(&mut code, op, enc.rax(), src); }
+        }
+      },
+      _ => { return .Ok(.None); },
+    }
+    acc = inst.result;
+  }
+  try record(&mut locations, code.len(), b.place);
+  if (acc == none()) {
+    if (f.isBits(b.value)) {
+      try enc.movImm64(&mut code, enc.rax(), f.constantOf(b.value).low);
+    } else {
+      const src := argumentRegister(args, b.value);
+      if (src == regNone()) { return .Ok(.None); }
+      if (f.result.bits == 64) { try enc.movRr64(&mut code, enc.rax(), src); }
+      else { try enc.movRr32(&mut code, enc.rax(), src); }
+    }
+  } else if (acc != b.value) { return .Ok(.None); }
+  try enc.pop(&mut code, enc.rbp());
+  try enc.ret(&mut code);
+  return .Ok(.Some((Function){
+    .symbol = try ByteBuf.fromSlice(a, symbol),
+    .exported = try ByteBuf.fromSlice(a, exported),
+    .code = code, .relocations = relocs, .symbols = symbols,
+    .rodata = ByteBuf.new(a), .rodataJumps = Vec<RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.frameOnly(), .locations = locations, .align32 = false,
+  }));
+}
+
+test "x86_emit single-register selection rejects a live input after a call" {
+  const a := testAlloc();
+  const word := Kind.integer(64);
+  for (reuse: usize = 0; reuse < 2; reuse++) {
+    f := expectOk(SsaFunction.new(a, "forward", 64));
+    const input := expectOk(f.argument(word));
+    f.setResult(word);
+    const entry := expectOk(f.newBlock());
+    f.startBlock(entry);
+    const args: [1]u64 = { input };
+    const call := expectOk(f.call("callee", args[..], word));
+    const operand := reuse == 0 ? expectOk(f.integer(64, 42)) : input;
+    const sum := expectOk(f.binary(Binary.Add, call, operand));
+    _ := expectOk(f.ret(sum));
+    _ := expectOk(f.finish());
+    result := expectOk(select(a, &f, "forward", ""));
+    if (reuse == 0) {
+      body := expectSome(result);
+      expectEqual(body.relocations.asSlice()[0].kind, RelocationKind.Plt32);
+      expectEqual(body.unwind.movRbpEnd, (u8)4);
+    } else {
+      expectNone(result);
+    }
+  }
+}

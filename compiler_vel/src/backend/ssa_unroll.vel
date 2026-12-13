@@ -31,9 +31,11 @@
 //! The header's instructions try once more than the body's, as they did, and every instruction of
 //! every iteration runs in the order it did. Blocks are only added after the others, in the
 //! loop's own order, so the result depends only on the function.
+import backend.ssa_data { DataObject }
+import std.encoding.endian { readU32Le }
 import backend.ssa_folding
 import backend.ssa_function {
-  Binary, BlockExit, Definition, Edge, Kind, Operation, Predicate, SsaFunction, masked, none
+  Binary, BlockExit, Cast, ConstantForm, Definition, Edge, Kind, Operation, Predicate, SsaFunction, masked, none
 }
 import backend.ssa_graph { SsaGraph }
 import backend.ssa_induction
@@ -385,6 +387,30 @@ fn tryPartialUnroll4xSelf(
 fn recordPromote(blocks: &mut Vec<usize>, values: &mut Vec<u64>, block: usize, value: u64) -> Result<bool, AllocError>;
 fn cloneInstruction(f: &mut SsaFunction, map: &mut Vec<u64>, id: usize, block: usize, at: usize) -> Result<bool, AllocError>;
 
+// Constant iteration numbers can turn a local array into disjoint scalar
+// accesses. Favor short loops with many such indexing operations.
+fn indexesLocalArray(f: &SsaFunction, blocks: &[usize]) -> bool {
+  hits: usize = 0;
+  for (bi: usize = 0; bi < blocks.len; bi++) {
+    const ids := f.block(blocks[bi]).instructions.asSlice();
+    for (ii: usize = 0; ii < ids.len; ii++) {
+      const id := ids[ii];
+      const inst := f.instructionRef(id);
+      if (inst.removed) { continue; }
+      if let Operation.Index = inst.operation {
+        const base := f.producerOf(f.operandsOf(id)[0]);
+        if (base != ~(usize)0) {
+          if let Operation.SlotAddress { .. } = f.instructionRef(base).operation {
+            hits++;
+            if (hits >= 4) { return true; }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Unrolls the loop whose header is `header`, when it is one and fits the module's conditions;
 // answers whether it did.
 fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize, unrolledOuter: &mut bool, remainingGrowth: &mut usize) -> Result<bool, AllocError> {
@@ -528,8 +554,16 @@ fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize, unrol
   if (runs > 8 && head.parameters.len() >= 3 && maxGrowth > 256) {
     maxGrowth = 256;
   }
-  if (maxGrowth > *remainingGrowth) { maxGrowth = *remainingGrowth; }
   if (runs == 0) { return .Ok(false); }
+  allowance := *remainingGrowth;
+  if (runs <= 8 && !hasInnerLoop && !shiftStep && step.amount == 1
+    && head.parameters.len() == 1 && size > allowance / runs && size <= maxGrowth / runs
+    && indexesLocalArray(function, blocks)) {
+    // Spend up to twice the remaining allowance on this loop. A full
+    // unroll still charges its entire cost and exhausts the ordinary budget.
+    allowance *= 2;
+  }
+  if (maxGrowth > allowance) { maxGrowth = allowance; }
   if (size > maxGrowth / runs) {
     if (shiftStep) { return .Ok(false); }
     const startVal := function.constantOf(started).low;
@@ -1820,11 +1854,580 @@ struct SplitAcc {
   op: Binary,
 };
 
-/// Unrolls tight rotated single-block counted loops (`step == 1`, strict `<u`/`<s`, body `<= 28`
-/// instructions) by 4×, emitting either a zero-epilogue loop (when constant trip count is a
-/// multiple of 4 and `>= 8`) or a runtime overflow-free 4× main loop with the original scalar
-/// loop as epilogue (`0..3` tail). Splits up to 2 associative integer reduction accumulators
-/// (`Add`/`Xor`/`Or`/`And`) into independent dual accumulators and combines them on loop exit.
+// A product reduction (acc *= term) or an affine recurrence (acc = acc*k + term).
+// For both, only the fourth result escapes the unrolled group.
+struct GroupedAcc {
+  paramIdx: usize,
+  update: usize,
+  multiply: usize,
+  shift: usize,
+  term: u64,
+  scale: u64,
+};
+
+fn groupCandidate(f: &SsaFunction, uses: &[usize], paramIdx: usize, param: u64, update: usize, op: Binary) -> Option<GroupedAcc> {
+  const ops := f.operandsOf(update);
+  const single := uses[(usize)param] == 1;
+  if (single && op == Binary.Mul && (ops[0] == param || ops[1] == param)) {
+    const term := (ops[0] == param) ? (ops[1]) : (ops[0]);
+    return .Some((GroupedAcc){
+      .paramIdx = paramIdx, .update = update, .multiply = update, .shift = ~(usize)0, .term = term, .scale = 0
+    });
+  }
+  if (op == Binary.Add) {
+    side := (usize)0;
+    while (side < 2) {
+      const prod := ops[side];
+      const id := f.producerOf(prod);
+      if (id != ~(usize)0 && f.instruction(id).block == f.instruction(update).block && uses[(usize)prod] == 1) {
+        if let Operation.Binary { operation } = f.instruction(id).operation {
+          const args := f.operandsOf(id);
+          if (single && operation == Binary.Mul) {
+            if (args[0] == param || args[1] == param) {
+              const k := (args[0] == param) ? (args[1]) : (args[0]);
+              if (f.isBits(k)) {
+                return .Some((GroupedAcc){
+                  .paramIdx = paramIdx, .update = update, .multiply = id, .shift = ~(usize)0,
+                  .term = ops[1 - side], .scale = f.constantOf(k).low
+                });
+              }
+            }
+          }
+          // Value numbering may have rewritten k*acc to (acc << s) +/- acc.
+          if (!single && (operation == Binary.Add || operation == Binary.Sub)) {
+            const shift := (args[1] == param) ? (args[0]) : (args[1]);
+            const sh := f.producerOf(shift);
+            if ((args[1] == param || (operation == Binary.Add && args[0] == param))
+              && sh != ~(usize)0 && f.instruction(sh).block == f.instruction(id).block && uses[(usize)shift] == 1) {
+              if let Operation.Binary { operation: shiftOp } = f.instruction(sh).operation {
+                const shArgs := f.operandsOf(sh);
+                if (shiftOp == Binary.Shl && shArgs[0] == param && f.isBits(shArgs[1])) {
+                  const n := f.constantOf(shArgs[1]).low;
+                  if (n < (u64)f.kindOf(param).bits) {
+                    const power := 1ULL << (u32)n;
+                    const scale := (operation == Binary.Add) ? (power + 1) : (power - 1);
+                    return .Some((GroupedAcc){
+                      .paramIdx = paramIdx, .update = update, .multiply = id, .shift = sh,
+                      .term = ops[1 - side], .scale = scale
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      side = side + (usize)1;
+    }
+  }
+  return .None;
+}
+
+// Balance the four independent terms, keeping just one multiply on the
+// product's loop-carried path. For a constant multiplier k, expand Horner's
+// rule into acc*k^4 + ((x0*k^3 + x1*k^2) + (x2*k + x3)). All arithmetic
+// wraps at the original integer width. Floating point is never reassociated.
+fn combineGroup(
+  f: &mut SsaFunction,
+  block: usize,
+  acc: u64,
+  group: GroupedAcc,
+  terms: &mut [u64],
+  compose16: bool,
+  place: u64,
+) -> Result<u64, AllocError> {
+  const kind := f.kindOf(acc);
+  const mul := Operation.Binary { .operation = Binary.Mul };
+  op := mul;
+  initial := acc;
+  at := f.block(block).instructions.len();
+  if (group.multiply != group.update) {
+    op = Operation.Binary { .operation = Binary.Add };
+    if (f.isBits(group.term)) {
+      // Squaring x -> k*x+b gives x -> k*k*x + b*(1+k).
+      k := group.scale;
+      bias := f.constantOf(group.term).low;
+      rounds := (compose16) ? ((usize)4) : ((usize)2);
+      while (rounds > 0) {
+        bias = bias * (1 + k);
+        k = k * k;
+        rounds = rounds - (usize)1;
+      }
+      const weight := try f.constant(kind, masked(k, kind.bits));
+      const offset := try f.constant(kind, masked(bias, kind.bits));
+      const scaled := try insertInst2(f, block, at, mul, kind, acc, weight, place);
+      return insertInst2(f, block, at + 1, op, kind, scaled, offset, place);
+    }
+    power := group.scale;
+    i := (usize)3;
+    while (i > 0) {
+      i = i - (usize)1;
+      const weight := try f.constant(kind, masked(power, kind.bits));
+      terms[i] = try insertInst2(f, block, at, mul, kind, terms[i], weight, place);
+      at = at + (usize)1;
+      power = power * group.scale;
+    }
+    const weight := try f.constant(kind, masked(power, kind.bits));
+    initial = try insertInst2(f, block, at, mul, kind, acc, weight, place);
+    at = at + (usize)1;
+  }
+  const lo := try insertInst2(f, block, at, op, kind, terms[0], terms[1], place);
+  const hi := try insertInst2(f, block, at + 1, op, kind, terms[2], terms[3], place);
+  const all := try insertInst2(f, block, at + 2, op, kind, lo, hi, place);
+  return insertInst2(f, block, at + 3, op, kind, initial, all, place);
+}
+
+// For four iterations of s' = (s >> 8) ^ F((s ^ byte) & 255), move
+// the four input XORs to a single XOR with a little-endian word. At
+// iteration j, the high bytes contain the future inputs shifted down
+// by 8*j. Only the low byte is observed by F and the rest pass through
+// the logical shift. No property of F or its lookup tables is needed.
+struct PackedInput {
+  base: u64,
+  load: usize,
+  extend: usize,
+  mix: usize,
+};
+
+fn matchPackedInput(
+  f: &SsaFunction, graph: &SsaGraph, header: usize, uses: &[usize],
+  counter: u64, state: u64, next: u64, exits: &[u64],
+) -> Option<PackedInput> {
+  const k := f.kindOf(state);
+  if (!k.isInteger() || k.isVector() || (k.bits != 32 && k.bits != 64) || uses[(usize)state] != 2) { return .None; }
+  const update := f.producerOf(next);
+  if (update == ~(usize)0 || f.instruction(update).block != header) { return .None; }
+  match f.instruction(update).operation {
+    Operation.Binary { operation } => { if (operation != Binary.Xor) { return .None; } },
+    _ => { return .None; },
+  };
+  expected := (usize)1;
+  j := (usize)0;
+  while (j < exits.len) {
+    if (exits[j] == next) { expected = expected + 1; }
+    j = j + 1;
+  }
+  if (uses[(usize)next] != expected) { return .None; }
+
+  // Follow the state's two uses and require every intermediate to be
+  // private to this chain. Ordinary loads may alias each other since
+  // the caller rejects volatile accesses and all stores.
+  const body := f.block(header).instructions.asSlice();
+  const resultOps := f.operandsOf(update);
+  shiftFound := false;
+  mix := ~(usize)0;
+  data := none();
+  lowByte := false;
+  j = 0;
+  while (j < body.len) {
+    const id := body[j];
+    j = j + 1;
+    const inst := f.instruction(id);
+    if (inst.removed) { continue; }
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (inst.operation.canTrap(true) || inst.kind.isFloat()) { return .None; }
+        const ops := f.operandsOf(id);
+        if (operation == Binary.LShr && ops[0] == state && f.isBits(ops[1]) && f.constantOf(ops[1]).low == 8
+          && uses[(usize)inst.result] == 1 && (resultOps[0] == inst.result || resultOps[1] == inst.result)) {
+          shiftFound = true;
+        } else if (operation == Binary.Xor && (ops[0] == state || ops[1] == state) && uses[(usize)inst.result] == 1) {
+          mix = id;
+          data = (ops[0] == state) ? (ops[1]) : (ops[0]);
+        } else if (operation == Binary.And && mix != ~(usize)0) {
+          const combined := f.instruction(mix).result;
+          if ((ops[0] == combined && f.isBits(ops[1]) && f.constantOf(ops[1]).low <= 255)
+            || (ops[1] == combined && f.isBits(ops[0]) && f.constantOf(ops[0]).low <= 255)) {
+            lowByte = true;
+          }
+        }
+      },
+      Operation.Cast { operation } => {
+        if (operation == Cast.Trunc && inst.kind.bits == 8 && mix != ~(usize)0
+          && f.operandsOf(id)[0] == f.instruction(mix).result) { lowByte = true; }
+        else if (operation != Cast.ZExt && operation != Cast.IntToPtr) { return .None; }
+      },
+      Operation.Index => {},
+      Operation.Compare { .. } => {
+        if (f.kindOf(f.operandsOf(id)[0]).isFloat()) { return .None; }
+      },
+      Operation.Load { isVolatile, .. } => { if (isVolatile) { return .None; } },
+      _ => { return .None; },
+    };
+  }
+  if (!shiftFound || !lowByte || uses[(usize)data] != 1) { return .None; }
+  const extend := f.producerOf(data);
+  if (extend == ~(usize)0 || f.instruction(extend).block != header) { return .None; }
+  match f.instruction(extend).operation {
+    Operation.Cast { operation } => { if (operation != Cast.ZExt) { return .None; } },
+    _ => { return .None; },
+  };
+  const byteVal := f.operandsOf(extend)[0];
+  const load := f.producerOf(byteVal);
+  if (load == ~(usize)0 || f.instruction(load).block != header || uses[(usize)byteVal] != 1 || f.kindOf(byteVal).bits != 8) { return .None; }
+  match f.instruction(load).operation {
+    Operation.Load { offset, .. } => { if (offset != 0) { return .None; } },
+    _ => { return .None; },
+  };
+  const addr := f.producerOf(f.operandsOf(load)[0]);
+  if (addr == ~(usize)0 || f.instruction(addr).block != header) { return .None; }
+  if let Operation.Index = f.instruction(addr).operation {
+    const ops := f.operandsOf(addr);
+    if (ops[1] == counter && unrollBeforeHeader(f, graph, ops[0], header)) {
+      return .Some((PackedInput){ .base = ops[0], .load = load, .extend = extend, .mix = mix });
+    }
+  }
+  return .None;
+}
+
+// For T[x ^ y] = T[x] ^ T[y], L(s) = (s >> 8) ^ T[s & 255] is
+// linear over GF(2). After packing four input bytes into the state,
+// L^4(s) is the XOR of four independent lookups L^(4-i)(byte_i).
+// Require the exact indexing expression and prove linearity for all 256
+// entries. A nonlinear or mutable table still uses ordinary unrolling.
+fn tableBase(f: &SsaFunction, next: u64, mix: usize) -> u64 {
+  const ops := f.operandsOf(f.producerOf(next));
+  for (j: usize = 0; j < 2; j++) {
+    const load := f.producerOf(ops[j]);
+    if (load == ~(usize)0) { continue; }
+    match f.instruction(load).operation {
+      Operation.Load { offset, isVolatile, .. } => { if (offset != 0 || isVolatile) { continue; } },
+      _ => { continue; },
+    }
+    const addr := f.producerOf(f.operandsOf(load)[0]);
+    if (addr == ~(usize)0) { continue; }
+    match f.instruction(addr).operation {
+      Operation.Index => {},
+      _ => { continue; },
+    }
+    const index := f.operandsOf(addr);
+    if (!f.isConstant(index[0]) || f.kindOf(index[1]).bits != 64) { continue; }
+    const scale := f.producerOf(index[1]);
+    if (scale == ~(usize)0) { continue; }
+    match f.instruction(scale).operation {
+      Operation.Binary { operation } => {
+        const pair := f.operandsOf(scale);
+        if (!f.isBits(pair[1])) { continue; }
+        const amount := f.constantOf(pair[1]).low;
+        if (!((operation == Binary.Mul && amount == 4) || (operation == Binary.Shl && amount == 2))) { continue; }
+        const ext := f.producerOf(pair[0]);
+        if (ext == ~(usize)0) { continue; }
+        if let Operation.Cast { operation: how } = f.instruction(ext).operation {
+          if (how != Cast.ZExt) { continue; }
+          const mask := f.producerOf(f.operandsOf(ext)[0]);
+          if (mask == ~(usize)0) { continue; }
+          if let Operation.Binary { operation: op } = f.instruction(mask).operation {
+            const args := f.operandsOf(mask);
+            if (op == Binary.And && args[0] == f.instruction(mix).result && f.isBits(args[1])
+              && f.constantOf(args[1]).low == 255) { return index[0]; }
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  return none();
+}
+
+fn linearTable(f: &mut SsaFunction, base: u64, objects: &[DataObject]) -> Result<u64, AllocError> {
+  const c := f.constantOf(base);
+  if (c.form != ConstantForm.Symbol || c.low != 0 || f.literalPool.len() != 0) { return .Ok(none()); }
+  const name := f.symbolName(c.symbol);
+  for (j: usize = 0; j < objects.len; j++) {
+    const obj := &objects[j];
+    if (!obj.readonly || obj.exported || obj.local || obj.framed || obj.pointers.len() != 0 || obj.image.len() != 1024) { continue; }
+    const symbol := obj.symbol.asBytes();
+    if (name.len != symbol.len) { continue; }
+    n: usize = 0;
+    while (n < name.len && name[n] == symbol[n]) { n++; }
+    if (n != name.len) { continue; }
+    tab: [256]u32 = {};
+    for (i: usize = 0; i < 256; i++) {
+      tab[i] = readU32Le(obj.image.asBytes(), 4 * i);
+      if (i == 0) {
+        if (tab[0] != 0) { return .Ok(none()); }
+      } else {
+        const rest := i & (i - 1);
+        if (tab[i] != (tab[rest] ^ tab[i ^ rest])) { return .Ok(none()); }
+      }
+    }
+    // Reserve a private symbol index before attaching any bytes. Never
+    // reinterpret a symbol that already belongs to this function.
+    const expected := f.symbolCount();
+    const addr := try f.definedSymbolAddress(".Lvel.literal.pool", 0, false);
+    if (f.constantOf(addr).symbol != expected) { return .Ok(none()); }
+    f.literalSymbol = expected;
+    for (power: usize = 0; power < 4; power++) {
+      for (i: usize = 0; i < 256; i++) {
+        v := tab[i];
+        for (k: usize = 0; k < power; k++) { v = (v >> 8) ^ tab[(usize)(v & 255)]; }
+        for (k: usize = 0; k < 4; k++) { try f.literalPool.push((u8)(v >> (u32)(8 * k))); }
+      }
+    }
+    return .Ok(addr);
+  }
+  return .Ok(none());
+}
+
+fn slicedUpdate(f: &mut SsaFunction, b: usize, state: u64, table: u64, place: u64) -> Result<u64, AllocError> {
+  const word := Kind.integer(32);
+  const wide := Kind.integer(64);
+  const mask := try f.constant(word, 255);
+  const four := try f.constant(wide, 4);
+  const ptrKind := f.kindOf(table);
+  terms: [4]u64 = {};
+  for (i: usize = 0; i < 4; i++) {
+    part := state;
+    if (i > 0) {
+      const shift := try f.constant(word, (u64)(8 * i));
+      const pos := f.block(b).instructions.len();
+      part = try insertInst2(f, b, pos, Operation.Binary { .operation = Binary.LShr }, word, state, shift, place);
+    }
+    const start := f.block(b).instructions.len();
+    const lo := try insertInst2(f, b, start, Operation.Binary { .operation = Binary.And }, word, part, mask, place);
+    const idx := try insertInst1(f, b, start + 1, Operation.Cast { .operation = Cast.ZExt }, wide, lo, place);
+    const scale := try insertInst2(f, b, start + 2, Operation.Binary { .operation = Binary.Mul }, wide, idx, four, place);
+    const addr := try insertInst2(f, b, start + 3, Operation.Index, ptrKind, table, scale, place);
+    terms[i] = try insertInst1(f, b, start + 4, Operation.Load {
+      .offset = (u64)((3 - i) * 1024), .alignment = 4, .isVolatile = false
+    }, word, addr, place);
+  }
+  const xor := Operation.Binary { .operation = Binary.Xor };
+  const end := f.block(b).instructions.len();
+  const x := try insertInst2(f, b, end, xor, word, terms[0], terms[1], place);
+  const y := try insertInst2(f, b, end + 1, xor, word, terms[2], terms[3], place);
+  return insertInst2(f, b, end + 2, xor, word, x, y, place);
+}
+
+// Clone one known edge of a short periodic loop. Snapshot the edge arguments
+// before rebinding its parameters since parallel copies can form cycles.
+fn clonePeriodicStep(f: &mut SsaFunction, from: usize, arm: usize, fast: usize, map: &mut Vec<u64>) -> Result<bool, AllocError> {
+  const count := f.block(from).instructions.len();
+  i := (usize)0;
+  while (i < count) {
+    const id := f.block(from).instructions.asSlice()[i];
+    if (!f.instruction(id).removed) {
+      const pos := f.block(fast).instructions.len();
+      try cloneInstruction(f, map, id, fast, pos);
+    }
+    i = i + 1;
+  }
+  const edge := &f.block(from).edges.asSlice()[arm];
+  const args := edge.arguments.asSlice();
+  const params := f.block(edge.block).parameters.asSlice();
+  next: [8]u64 = {};
+  i = 0;
+  while (i < args.len) {
+    next[i] = mapped(map, args[i]);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < args.len) {
+    map.asMutSlice()[(usize)params[i]] = next[i];
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn periodicParam(f: &SsaFunction, block: usize, v: u64) -> usize {
+  const params := f.block(block).parameters.asSlice();
+  i := (usize)0;
+  while (i < params.len) {
+    if (params[i] == v) { return i; }
+    i = i + 1;
+  }
+  return ~(usize)0;
+}
+
+fn periodicCost(f: &SsaFunction, block: usize) -> usize {
+  const ids := f.block(block).instructions.asSlice();
+  if (f.block(block).parameters.len() > 8 || ids.len > 25) { return 1000; }
+  i := (usize)0;
+  while (i < ids.len) {
+    const inst := f.instruction(ids[i]);
+    if (!inst.removed) {
+      match inst.operation {
+        Operation.Load { isVolatile, .. } => { if (isVolatile) { return 1000; } },
+        Operation.Store { isVolatile, .. } => { if (isVolatile) { return 1000; } },
+        _ => { if (!inst.operation.isPure()) { return 1000; } },
+      }
+    }
+    i = i + 1;
+  }
+  return ids.len;
+}
+
+fn periodicGuard(f: &SsaFunction, block: usize, pred: Predicate) -> usize {
+  const id := f.producerOf(f.block(block).value);
+  if (id != ~(usize)0 && f.instruction(id).block == block) {
+    if let Operation.Compare { predicate } = f.instruction(id).operation {
+      if (predicate == pred) { return id; }
+    }
+  }
+  return ~(usize)0;
+}
+
+// Specialize a nested loop whose inner trip counts repeat after a short
+// period. Each outer iteration adds a fixed amount to a remainder; the
+// inner loop subtracts a fixed amount until the remainder is small again.
+// Keep the original loop for the final 1..period iterations, so every
+// externally visible value and all exits still go through the same blocks.
+fn tryPeriodicLoop(
+  f: &mut SsaFunction, graph: &SsaGraph, outer: usize, inner: usize, latch: usize,
+  budget: &mut usize,
+) -> Result<bool, AllocError> {
+  const fail := ~(usize)0;
+  if (outer == latch || outer == 0 || f.block(outer).exit != BlockExit.Branch || f.block(latch).exit != BlockExit.Branch) { return .Ok(false); }
+  const oe := f.block(outer).edges.asSlice();
+  const ie := f.block(inner).edges.asSlice();
+  const le := f.block(latch).edges.asSlice();
+  if (oe[0].block != inner || oe[1].block != latch || ie[0].block != inner || ie[1].block != latch
+    || le[0].block != outer || le[1].block == outer || graph.predecessorsOf(latch).len != 2) { return .Ok(false); }
+  const sources := graph.predecessorsOf(outer);
+  if (sources.len != 2 || !graph.dominates(outer, latch)) { return .Ok(false); }
+  const entry := (sources[0] == latch) ? (sources[1]) : (sources[0]);
+  if (graph.dominates(outer, entry) || !graph.reaches(entry) || unrollCountEdgesTo(f, entry, outer) != 1) { return .Ok(false); }
+  const edge := f.block(entry).edgeTo(outer);
+  const preArgs := f.block(entry).edges.asSlice()[edge].arguments.asSlice();
+  const outerCost := periodicCost(f, outer);
+  const innerCost := periodicCost(f, inner);
+  const latchCost := periodicCost(f, latch);
+  if (outerCost + innerCost + latchCost > 40) { return .Ok(false); }
+  const enter := periodicGuard(f, outer, Predicate.Uge);
+  const repeat := periodicGuard(f, inner, Predicate.Uge);
+  if (enter == fail || repeat == fail) { return .Ok(false); }
+  const cond := f.operandsOf(enter);
+  const more := f.operandsOf(repeat);
+  if (!f.isBits(cond[1]) || cond[1] != more[1]) { return .Ok(false); }
+  const amount := f.constantOf(cond[1]).low;
+  const kind := f.kindOf(cond[0]);
+  if (amount < 2 || amount > 64 || !kind.isInteger() || kind.isVector() || kind.bits < 16 || kind.bits > 64) { return .Ok(false); }
+  const p := f.block(outer).parameters.asSlice();
+  const q := f.block(inner).parameters.asSlice();
+  const back := le[0].arguments.asSlice();
+  phase := fail;
+  stride := (u64)0;
+  i := (usize)0;
+  while (i < p.len) {
+    const s := matchCounterStep(f, cond[0], p[i], kind.bits);
+    if (s.kind == StepKind.Add && s.amount > 0 && s.amount <= 64 && f.isBits(preArgs[i])) {
+      phase = i;
+      stride = s.amount;
+      break;
+    }
+    i = i + 1;
+  }
+  if (phase == fail) { return .Ok(false); }
+  const initial := f.constantOf(preArgs[phase]).low;
+  if (initial >= amount) { return .Ok(false); }
+  const route := periodicParam(f, latch, back[phase]);
+  if (route == fail || oe[1].arguments.asSlice()[route] != cond[0] || ie[1].arguments.asSlice()[route] != more[0]) { return .Ok(false); }
+  matched := false;
+  i = 0;
+  while (i < q.len) {
+    if (oe[0].arguments.asSlice()[i] == cond[0] && ie[0].arguments.asSlice()[i] == more[0]) {
+      const s := matchCounterStep(f, more[0], q[i], kind.bits);
+      if (s.kind == StepKind.Sub && s.amount == amount) {
+        matched = true;
+        break;
+      }
+    }
+    i = i + 1;
+  }
+  if (!matched) { return .Ok(false); }
+
+  // The counted outer loop must make exactly one unsigned step.
+  cmp := periodicGuard(f, latch, Predicate.Ult);
+  side := (usize)0;
+  if (cmp == fail) {
+    cmp = periodicGuard(f, latch, Predicate.Ugt);
+    side = 1;
+  }
+  if (cmp == fail) { return .Ok(false); }
+  const testOps := f.operandsOf(cmp);
+  const limit := testOps[1 - side];
+  const ck := f.kindOf(limit);
+  if (ck.bits != 64 || !ck.isInteger() || ck.isVector() || !unrollBeforeHeader(f, graph, limit, outer)) { return .Ok(false); }
+  counter := fail;
+  i = 0;
+  while (i < p.len) {
+    if (i != phase && back[i] == testOps[side] && f.isBits(preArgs[i]) && f.constantOf(preArgs[i]).low == 0) {
+      const s := matchCounterStep(f, back[i], p[i], 64);
+      if (s.kind == StepKind.Add && s.amount == 1) {
+        counter = i;
+        break;
+      }
+    }
+    i = i + 1;
+  }
+  if (counter == fail) { return .Ok(false); }
+  trips: [8]usize = {};
+  period := (usize)0;
+  rem := initial;
+  cost := (usize)0;
+  while (period < 8) {
+    rem = rem + stride;
+    trips[period] = (usize)(rem / amount);
+    rem = rem % amount;
+    cost = cost + outerCost + latchCost + trips[period] * innerCost;
+    period = period + 1;
+    if (rem == initial) { break; }
+  }
+  if (rem != initial || cost > *budget || cost > 120) { return .Ok(false); }
+
+  const a := f.allocator();
+  const place := f.block(outer).place;
+  const n := p.len;
+  orig: [8]u64 = {};
+  args: [8]u64 = {};
+  i = 0;
+  while (i < n) {
+    orig[i] = p[i];
+    args[i] = preArgs[i];
+    i = i + 1;
+  }
+  map := try fillVec<u64>(a, f.valueCount(), none());
+  const pre := try f.addJumpBlock(outer, emptyU64(), place);
+  const fast := try f.addJumpBlock(outer, emptyU64(), place);
+  const width := try f.constant(ck, (u64)period);
+  const enough := try insertInst2(f, pre, 0, Operation.Compare { .predicate = Predicate.Ugt }, Kind.flag(), limit, width, place);
+  const last := try insertInst2(f, pre, 1, Operation.Binary { .operation = Binary.Sub }, ck, limit, width, place);
+  try f.setEdge(entry, edge, pre, emptyU64());
+  i = 0;
+  while (i < n) {
+    const pk := f.kindOf(orig[i]);
+    const v := try f.addParameter(fast, pk);
+    map.asMutSlice()[(usize)orig[i]] = (i == phase) ? (args[i]) : (v);
+    i = i + 1;
+  }
+  const initialArgs: &[u64] = args[..n];
+  try f.setBranch(pre, enough, fast, initialArgs, outer, initialArgs);
+  i = 0;
+  while (i < period) {
+    const arm := (trips[i] == 0) ? ((usize)1) : ((usize)0);
+    try clonePeriodicStep(f, outer, arm, fast, &mut map);
+    j := (usize)0;
+    while (j < trips[i]) {
+      j = j + 1;
+      const armIn := (j == trips[i]) ? ((usize)1) : ((usize)0);
+      try clonePeriodicStep(f, inner, armIn, fast, &mut map);
+    }
+    try clonePeriodicStep(f, latch, 0, fast, &mut map);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < n) {
+    if (i != phase) { args[i] = mapped(&map, orig[i]); }
+    i = i + 1;
+  }
+  const pos := f.block(fast).instructions.len();
+  const again := try insertInst2(f, fast, pos, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), args[counter], last, place);
+  const nextArgs: &[u64] = args[..n];
+  try f.setBranch(fast, again, fast, nextArgs, outer, nextArgs);
+  *budget = *budget - cost;
+  return .Ok(true);
+}
+
 fn hasSelfLoopBlock(f: &SsaFunction) -> bool {
   const bc := f.blockCount();
   b := (usize)1;
@@ -1842,7 +2445,14 @@ fn hasSelfLoopBlock(f: &SsaFunction) -> bool {
   return false;
 }
 
-pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
+/// Unrolls tight rotated single-block counted loops (steps 1, 2, 4 or 8, strict `<u`/`<s`, body `<= 28`
+/// instructions) by 4×, emitting either a zero-epilogue loop (when constant trip count is a
+/// multiple of 4 and `>= 8`) or a runtime overflow-free 4× main loop with the original scalar
+/// loop as epilogue (`0..3` tail). Splits up to 2 associative integer reduction accumulators
+/// (`Add`/`Xor`/`Or`/`And`) into independent dual accumulators and combines them on loop exit.
+/// Groups integer products and affine updates into balanced trees. For an isolated
+/// constant affine update and runtime bound, composes 16 steps with a 0..15 scalar tail.
+pub fn unrollRuntime4x(f: &mut SsaFunction, isX86Linux: bool, allowTables: bool, globalRo: &[DataObject], localRo: &[DataObject]) -> Result<bool, AllocError> {
   const a := f.allocator();
   if (!hasSelfLoopBlock(f)) { return .Ok(false); }
   skipHeader := Vec<bool>.new(a);
@@ -1862,9 +2472,9 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
       oi = oi - (usize)1;
       const header := order[oi];
       if (header == (usize)0 || skipHeader.asSlice()[header]) { continue; }
-      const head := f.block(header);
-      const paramCount := head.parameters.len();
-      if (head.exit != BlockExit.Branch || paramCount == (usize)0 || paramCount > 8) { continue; }
+      const candidate := f.block(header);
+      const paramCount := candidate.parameters.len();
+      if (candidate.exit != BlockExit.Branch || paramCount == (usize)0 || paramCount > 8) { continue; }
       const before := graph.predecessorsOf(header);
       if (before.len != 2 || before[(usize)0] == before[(usize)1]) { continue; }
       if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { continue; }
@@ -1874,10 +2484,19 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
       else { continue; }
       if (graph.dominates(header, entry)) { continue; }
       if (unrollCountEdgesTo(f, entry, header) != (usize)1 || unrollCountEdgesTo(f, header, header) != (usize)1) { continue; }
+      const initialEdges := candidate.edges.asSlice();
+      const arm := (initialEdges[(usize)0].block == header) ? ((usize)0) : ((usize)1);
+      if (initialEdges[arm].block != header || initialEdges[(usize)1 - arm].block == header) { continue; }
+      const exit := initialEdges[(usize)1 - arm].block;
+      if (isX86Linux && arm == 0 && try tryPeriodicLoop(f, &graph, entry, header, exit, &mut instBudget)) {
+        skipHeader.asMutSlice()[header] = true;
+        loopsDone = loopsDone + 1;
+        changed = true;
+        didOne = true;
+        break;
+      }
+      const head := f.block(header);
       const hEdges := head.edges.asSlice();
-      const arm := (hEdges[(usize)0].block == header) ? ((usize)0) : ((usize)1);
-      if (hEdges[arm].block != header || hEdges[(usize)1 - arm].block == header) { continue; }
-      const exit := hEdges[(usize)1 - arm].block;
       const cmpInst := f.producerOf(head.value);
       if (cmpInst == ~(usize)0 || f.instruction(cmpInst).block != header) { continue; }
       if (uses.asSlice()[(usize)head.value] != (usize)1) { continue; }
@@ -2035,7 +2654,7 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
       const initVal := entryArgsSlice[cIdx];
       const ltPred := (isSigned) ? (Predicate.Slt) : (Predicate.Ult);
       const lePred := (isSigned) ? (Predicate.Sle) : (Predicate.Ule);
-      const step4 := step * 4;
+      groupStep := step * 4;
       isConstExact4 := false;
       if (f.isBits(initVal) && f.isBits(limitVal)) {
         const initBits := masked(f.constantOf(initVal).low, cKind.bits);
@@ -2043,34 +2662,40 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
         if (!ssa_folding.holds(ltPred, initBits, limBits, cKind.bits)) { continue; }
         const rem := masked((limBits - initBits), cKind.bits);
         if (rem < step * 8) { continue; }
-        if (rem % step4 == 0) { isConstExact4 = true; }
+        if (rem % groupStep == 0) { isConstExact4 = true; }
       }
       // Identify up to 2 associative integer reduction accumulators for dual-accumulator ILP.
       const exitArgsSlice := hEdges[(usize)1 - arm].arguments.asSlice();
       splitSlot := try Vec<usize>.withCapacity(a, paramCount);
       _ := try vecAppendRepeated(&mut splitSlot, ~(usize)0, paramCount);
       splits := Vec<SplitAcc>.new(a);
+      group := (GroupedAcc){
+        .paramIdx = ~(usize)0, .update = ~(usize)0, .multiply = ~(usize)0, .shift = ~(usize)0, .term = none(), .scale = 0
+      };
+      groupTerms: [4]u64 = { 0, 0, 0, 0 };
       pk := (usize)0;
       while (pk < paramCount && splits.len() < 2) {
         if (pk != cIdx) {
           const pVal := hParamsSlice[pk];
           const pKind := f.kindOf(pVal);
-          if (pKind.isInteger() && !pKind.isVector() && pKind.bits <= 64
-            && uses.asSlice()[(usize)pVal] == (usize)1) {
+          // A shift/add expansion of a constant multiply reads the accumulator twice.
+          const paramUses := uses.asSlice()[(usize)pVal];
+          if (pKind.isInteger() && !pKind.isVector() && pKind.bits <= 64 && paramUses <= 2) {
             const bArg := backArgsSlice[pk];
             const rProd := f.producerOf(bArg);
             if (rProd != ~(usize)0 && f.instruction(rProd).block == header) {
               isAssoc := false;
               assocOp := Binary.Add;
               if let Operation.Binary { operation: candOp } = f.instruction(rProd).operation {
-                if (candOp == Binary.Add || candOp == Binary.Xor || candOp == Binary.Or || candOp == Binary.And) {
+                if (candOp == Binary.Mul || candOp == Binary.Add || candOp == Binary.Xor || candOp == Binary.Or || candOp == Binary.And) {
                   isAssoc = true;
                   assocOp = candOp;
                 }
               }
               if (isAssoc) {
                 const rOps := f.operandsOf(rProd);
-                if ((rOps[(usize)0] == pVal && rOps[(usize)1] != pVal) || (rOps[(usize)1] == pVal && rOps[(usize)0] != pVal)) {
+                const direct := rOps[0] == pVal || rOps[1] == pVal;
+                if (direct || assocOp == Binary.Add) {
                   exitHits := (usize)0;
                   ei := (usize)0;
                   while (ei < exitArgsSlice.len) {
@@ -2087,8 +2712,14 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
                     bk = bk + (usize)1;
                   }
                   if (!dupBack && uses.asSlice()[(usize)bArg] == (usize)1 + exitHits) {
-                    splitSlot.asMutSlice()[pk] = splits.len();
-                    try splits.push((SplitAcc){ .paramIdx = pk, .op = assocOp });
+                    if (direct && paramUses == 1 && assocOp != Binary.Mul) {
+                      splitSlot.asMutSlice()[pk] = splits.len();
+                      try splits.push((SplitAcc){ .paramIdx = pk, .op = assocOp });
+                    } else if (group.term == none() && (pKind.bits == 32 || pKind.bits == 64)) {
+                      if let .Some(candidate) = groupCandidate(f, uses.asSlice(), pk, pVal, rProd, assocOp) {
+                        group = candidate;
+                      }
+                    }
                   }
                 }
               }
@@ -2096,6 +2727,19 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
           }
         }
         pk = pk + (usize)1;
+      }
+      // With only a counter and a constant affine update, compose sixteen
+      // iterations. The reduced body is still a single multiply and add.
+      const compose16 := group.term != none() && f.isBits(group.term) && group.update != group.multiply
+        && paramCount == 2 && activeCount == 3 && rawInsts.len == 4 && !f.isBits(limitVal);
+      if (compose16) { groupStep = step * 16; }
+      packed := (PackedInput){ .base = none(), .load = ~(usize)0, .extend = ~(usize)0, .mix = ~(usize)0 };
+      if (isX86Linux && f.addressBits == 64 && cKind.bits == 64 && paramCount == 2 && step == 1 && storeCount == 0 && loadCount > 0) {
+        const s := 1 - cIdx;
+        if let .Some(input) = matchPackedInput(f, &graph, header, uses.asSlice(), hParamsSlice[cIdx],
+          hParamsSlice[s], backArgsSlice[s], exitArgsSlice) {
+          packed = input;
+        }
       }
       // Snapshot header metadata before mutating `f`.
       const origValueCount := f.valueCount();
@@ -2141,10 +2785,10 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
         try h4EntryArgs.push(identVal);
         si = si + (usize)1;
       }
-      const c4Const := try f.constant(cKind, step4);
+      const c4Const := try f.constant(cKind, groupStep);
       limit4 := none();
       if (isConstExact4) {
-        const lim4Bits := masked((f.constantOf(limitVal).low - step4), cKind.bits);
+        const lim4Bits := masked((f.constantOf(limitVal).low - groupStep), cKind.bits);
         limit4 = try f.constant(cKind, lim4Bits);
         try f.setEdge(entry, startEdge, h4, h4EntryArgs.asSlice());
       } else {
@@ -2160,6 +2804,49 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
       // Clone body 4 times into `h4`, routing even copies to `accA` and odd copies to `accB`.
       curParams := try Vec<u64>.withCapacity(a, paramCount);
       _ := try vecAppendSlice(&mut curParams, h4Params.asSlice());
+      sliced := none();
+      if (packed.base != none()) {
+        // The unroller's bounds check proves all four bytes are accessible.
+        const s := 1 - cIdx;
+        const word := Kind.integer(32);
+        const addrKind := f.kindOf(packed.base);
+        const addr := try insertInst2(f, h4, 0, Operation.Index, addrKind, packed.base, h4Params.asSlice()[cIdx], place);
+        const input := try insertInst1(f, h4, 1, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, word, addr, place);
+        const state := h4Params.asSlice()[s];
+        const stateKind := f.kindOf(state);
+        bits := input;
+        if (stateKind.bits == 64) {
+          bits = try insertInst1(f, h4, 2, Operation.Cast { .operation = Cast.ZExt }, stateKind, input, place);
+        }
+        const pos := f.block(h4).instructions.len();
+        curParams.asMutSlice()[s] = try insertInst2(f, h4, pos, Operation.Binary { .operation = Binary.Xor },
+          stateKind, state, bits, place);
+        // Do not clone the serial chain if the two known loads are
+        // the only memory reads and no intermediate value escapes.
+        canSlice := stateKind.bits == 32 && splitCount == 0 && loadCount == 2 && allowTables;
+        for (i: usize = 0; i < origExitArgs.len() && canSlice; i++) {
+          const value := origExitArgs.asSlice()[i];
+          if (value != origBackArgs.asSlice()[s] && value != nextVal
+            && !unrollBeforeHeader(f, &graph, value, header)) { canSlice = false; }
+        }
+        if (canSlice) {
+          const base := tableBase(f, origBackArgs.asSlice()[s], packed.mix);
+          if (base != none()) {
+            table := try linearTable(f, base, globalRo);
+            if (table == none()) { table = try linearTable(f, base, localRo); }
+            if (table != none()) {
+              sliced = try slicedUpdate(f, h4, curParams.asSlice()[s], table, place);
+            }
+          }
+        }
+      }
+      if (compose16) {
+        // Skip the first twelve counter advances. No intermediate value
+        // escapes, and the last of the four clones sees the original i+15.
+        const skip := try f.constant(cKind, step * 12);
+        curParams.asMutSlice()[cIdx] = try insertInst2(f, h4, 0, Operation.Binary { .operation = Binary.Add },
+          cKind, h4Params.asSlice()[cIdx], skip, place);
+      }
       accA := try Vec<u64>.withCapacity(a, splitCount);
       accB := try Vec<u64>.withCapacity(a, splitCount);
       si = (usize)0;
@@ -2173,7 +2860,7 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
       _ := try vecAppendRepeated(&mut map, none(), origValueCount);
       const bodyLen := origBody.len();
       copyIdx := (usize)0;
-      while (copyIdx < 4) {
+      while (copyIdx < 4 && sliced == none()) {
         mi := (usize)0;
         while (mi < origValueCount) {
           map.asMutSlice()[mi] = none();
@@ -2191,9 +2878,26 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
         }
         ci := (usize)0;
         while (ci < bodyLen) {
-          const endPos := f.block(h4).instructions.len();
-          try cloneInstruction(f, &mut map, origBody.asSlice()[ci], h4, endPos);
+          const id := origBody.asSlice()[ci];
           ci = ci + (usize)1;
+          if (id == group.update || id == group.multiply || id == group.shift) { continue; }
+          if (packed.base != none()) {
+            if (id == packed.load || id == packed.extend) { continue; }
+            if (id == packed.mix) {
+              const mixed := f.instruction(id).result;
+              map.asMutSlice()[(usize)mixed] = curParams.asSlice()[1 - cIdx];
+              continue;
+            }
+          }
+          const endPos := f.block(h4).instructions.len();
+          try cloneInstruction(f, &mut map, id, h4, endPos);
+        }
+        if (group.term != none()) {
+          groupTerms[copyIdx] = mapped(&map, group.term);
+          if (copyIdx == 3) {
+            const result := try combineGroup(f, h4, h4Params.asSlice()[group.paramIdx], group, groupTerms[..], compose16, place);
+            map.asMutSlice()[(usize)origBackArgs.asSlice()[group.paramIdx]] = result;
+          }
         }
         pk = (usize)0;
         while (pk < paramCount) {
@@ -2211,6 +2915,15 @@ pub fn unrollRuntime4x(f: &mut SsaFunction) -> Result<bool, AllocError> {
           pk = pk + (usize)1;
         }
         copyIdx = copyIdx + (usize)1;
+      }
+      if (sliced != none()) {
+        const end := f.block(h4).instructions.len();
+        const advance := try insertInst2(f, h4, end, Operation.Binary { .operation = Binary.Add },
+          cKind, h4Params.asSlice()[cIdx], c4Const, place);
+        curParams.asMutSlice()[cIdx] = advance;
+        map.asMutSlice()[(usize)nextVal] = advance;
+        curParams.asMutSlice()[1 - cIdx] = sliced;
+        map.asMutSlice()[(usize)origBackArgs.asSlice()[1 - cIdx]] = sliced;
       }
       const c4Val := mapped(&map, nextVal);
       const h4End := f.block(h4).instructions.len();
@@ -2341,38 +3054,235 @@ test "ssa_unroll unrolls small constant-trip loop and passes verification" {
 
 test "ssa_unroll unrollRuntime4x unrolls rotated dynamic counted loop cleanly" {
   const a := testAlloc();
-  // Rotated 1-block loop: do { acc += i; i += 1; } while (i < n);
-  f := expectOk(SsaFunction.make(a, "unroll_rt4", 64));
-  const n := expectOk(f.argument(Kind.integer(64)));
-  f.setResult(Kind.integer(64));
-  const entry := expectOk(f.newBlock());
-  const hdr := expectOk(f.newBlock());
-  const exit := expectOk(f.newBlock());
+  affine := false;
+  while (true) {
+    // Exercise an ordinary sum and a constant affine recurrence in the same loop shape.
+    f := expectOk(SsaFunction.make(a, "unroll_rt4", 64));
+    const n := expectOk(f.argument(Kind.integer(64)));
+    f.setResult(Kind.integer(64));
+    const entry := expectOk(f.newBlock());
+    const hdr := expectOk(f.newBlock());
+    const exit := expectOk(f.newBlock());
 
-  f.startBlock(entry);
-  const z := expectOk(f.integer(64, 0));
-  initArgs: [2]u64 = { z, z };
-  _ := expectOk(f.jumpWith(hdr, initArgs[..]));
+    f.startBlock(entry);
+    const z := expectOk(f.integer(64, 0));
+    initArgs: [2]u64 = { z, z };
+    _ := expectOk(f.jumpWith(hdr, initArgs[..]));
 
-  const iv := expectOk(f.addParameter(hdr, Kind.integer(64)));
-  const acc := expectOk(f.addParameter(hdr, Kind.integer(64)));
-  f.startBlock(hdr);
-  const accNext := expectOk(f.binary(Binary.Add, acc, iv));
-  const one := expectOk(f.integer(64, 1));
-  const ivNext := expectOk(f.binary(Binary.Add, iv, one));
-  const cmp := expectOk(f.compare(Predicate.Ult, ivNext, n));
-  backArgs: [2]u64 = { ivNext, accNext };
-  exitArgs: [1]u64 = { accNext };
-  _ := expectOk(f.branchWith(cmp, hdr, backArgs[..], exit, exitArgs[..]));
+    const iv := expectOk(f.addParameter(hdr, Kind.integer(64)));
+    const acc := expectOk(f.addParameter(hdr, Kind.integer(64)));
+    f.startBlock(hdr);
+    const one := expectOk(f.integer(64, 1));
+    accNext := none();
+    if (affine) {
+      const k := expectOk(f.integer(64, 3));
+      const prod := expectOk(f.binary(Binary.Mul, acc, k));
+      accNext = expectOk(f.binary(Binary.Add, prod, one));
+    } else {
+      accNext = expectOk(f.binary(Binary.Add, acc, iv));
+    }
+    const ivNext := expectOk(f.binary(Binary.Add, iv, one));
+    const cmp := expectOk(f.compare(Predicate.Ult, ivNext, n));
+    backArgs: [2]u64 = { ivNext, accNext };
+    exitArgs: [1]u64 = { accNext };
+    _ := expectOk(f.branchWith(cmp, hdr, backArgs[..], exit, exitArgs[..]));
 
-  const outVal := expectOk(f.addParameter(exit, Kind.integer(64)));
-  f.startBlock(exit);
-  _ := expectOk(f.ret(outVal));
-  _ := expectOk(f.finish());
+    const outVal := expectOk(f.addParameter(exit, Kind.integer(64)));
+    f.startBlock(exit);
+    _ := expectOk(f.ret(outVal));
+    _ := expectOk(f.finish());
 
-  expectTrue(expectOk(unrollRuntime4x(&mut f)));
-  expectTrue(match expectOk(ssa_verification.check(a, &f)) {
-    .None => true,
-    .Some(_) => false,
-  });
+    const empty: &[DataObject] = { .ptr = nullptr, .len = 0 };
+    expectTrue(expectOk(unrollRuntime4x(&mut f, true, true, empty, empty)));
+    expectTrue(match expectOk(ssa_verification.check(a, &f)) {
+      .None => true,
+      .Some(_) => false,
+    });
+    if (affine) {
+      // Composing x -> 3*x+1 sixteen times gives 43046721*x+21523360.
+      found := false;
+      id := (usize)0;
+      while (id < f.instructionCount()) {
+        if let Operation.Binary { operation } = f.instruction(id).operation {
+          const ops := f.operandsOf(id);
+          if (operation == Binary.Add && f.isBits(ops[1]) && f.constantOf(ops[1]).low == 21523360) {
+            const mul := f.producerOf(ops[0]);
+            expectTrue(mul != ~(usize)0);
+            const factor := f.operandsOf(mul)[1];
+            expectTrue(f.isBits(factor) && f.constantOf(factor).low == 43046721);
+            found = true;
+          }
+        }
+        id = id + (usize)1;
+      }
+      expectTrue(found);
+    }
+    if (affine) { break; }
+    affine = true;
+  }
+}
+fn emitWord(f: &mut SsaFunction, b: usize, op: Binary, x: u64, y: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(b).instructions.len();
+  return insertInst2(f, b, pos, Operation.Binary { .operation = op }, Kind.integer(64), x, y, place);
+}
+
+fn emitRangeTest(f: &mut SsaFunction, b: usize, pred: Predicate, x: u64, y: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(b).instructions.len();
+  return insertInst2(f, b, pos, Operation.Compare { .predicate = pred }, Kind.flag(), x, y, place);
+}
+
+fn bothFlags(f: &mut SsaFunction, b: usize, x: u64, y: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(b).instructions.len();
+  return insertInst2(f, b, pos, Operation.Binary { .operation = Binary.And }, Kind.flag(), x, y, place);
+}
+
+fn bufferLoad(f: &SsaFunction, id: usize, bits: usize) -> u64 {
+  const inst := f.instructionRef(id);
+  if (!inst.kind.equals(Kind.integer(bits))) { return none(); }
+  if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+    if (!isVolatile && offset == 0) { return f.operandsOf(id)[0]; }
+  }
+  return none();
+}
+
+fn bufferStore(f: &SsaFunction, id: usize, value: u64, address: u64) -> bool {
+  if let Operation.Store { offset, isVolatile, .. } = f.instruction(id).operation {
+    const ops := f.operandsOf(id);
+    return !isVolatile && offset == 0 && ops[0] == value && ops[1] == address;
+  }
+  return false;
+}
+
+fn bufferBase(f: &SsaFunction, id: usize, index: u64) -> u64 {
+  if let Operation.Index = f.instruction(id).operation {
+    const ops := f.operandsOf(id);
+    if (ops[1] == index) { return ops[0]; }
+  }
+  return none();
+}
+
+fn copyVector(f: &mut SsaFunction, b: usize, dst: u64, src: u64, off: u64, place: u64) -> Result<bool, AllocError> {
+  const ptr := Kind.address(64);
+  const x := try insertInst2(f, b, 0, Operation.Index, ptr, src, off, place);
+  const y := try insertInst2(f, b, 1, Operation.Index, ptr, dst, off, place);
+  const vec := Kind.vector(Kind.integer(8), 16);
+  const bytes := try insertInst1(f, b, 2, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, vec, x, place);
+  _ := try insertInst2(f, b, 3, Operation.Store { .offset = 0, .alignment = 1, .isVolatile = false }, Kind.unit(), bytes, y, place);
+  return .Ok(true);
+}
+
+// Recognize a byte stream appended to a buffer, with an arbitrary handler
+// when the buffer fills. Only bypass the handler for a group wholly before
+// the next boundary. Leave at least one original iteration to produce all
+// live-out values and run the original exit condition.
+pub fn widenBufferCopies(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || !graph.hasBackEdge() || f.hasReturnsTwice()) { return .Ok(false); }
+  const word := Kind.integer(64);
+  for (h: usize = 1; h < f.blockCount(); h++) {
+    const head := f.block(h);
+    if (head.exit != BlockExit.Branch || head.parameters.len() != 1 || head.instructions.len() != 2 || !graph.reaches(h)) { continue; }
+    const i := head.parameters.asSlice()[0];
+    if (!f.kindOf(i).equals(word)) { continue; }
+    const guard := head.instructions.asSlice();
+    if (f.instruction(guard[0]).removed || f.instruction(guard[1]).removed) { continue; }
+    const countPtr := bufferLoad(f, guard[0], 64);
+    if (countPtr == none() || periodicGuard(f, h, Predicate.Eq) != guard[1]) { continue; }
+    const count := f.instruction(guard[0]).result;
+    const eq := f.operandsOf(guard[1]);
+    if (eq[1] != count || !unrollBeforeHeader(f, graph, eq[0], h)) { continue; }
+    const width := eq[0];
+    const b := head.edges.asSlice()[1].block;
+    const body := f.block(b);
+    if (b == h || !graph.dominates(h, b) || body.parameters.len() != 0 || body.exit != BlockExit.Branch
+      || body.edges.asSlice()[0].block != h || body.instructions.len() != 10) { continue; }
+    const ids := body.instructions.asSlice();
+    live := true;
+    for (j: usize = 0; j < ids.len; j++) {
+      if (f.instruction(ids[j]).removed) { live = false; }
+    }
+    if (!live) { continue; }
+    const next := body.edges.asSlice()[0].arguments.asSlice()[0];
+    if (periodicGuard(f, b, Predicate.Ugt) != ids[9] || bufferLoad(f, ids[0], 64) != countPtr
+      || bufferLoad(f, ids[5], 64) != countPtr) { continue; }
+    const cmp := f.operandsOf(ids[9]);
+    const limit := cmp[0];
+    if (cmp[1] != next || !unrollBeforeHeader(f, graph, limit, h)) { continue; }
+    const dst := bufferBase(f, ids[1], f.instruction(ids[0]).result);
+    const src := bufferBase(f, ids[2], i);
+    if (dst == none() || src == none() || !unrollBeforeHeader(f, graph, dst, h)
+      || !unrollBeforeHeader(f, graph, src, h) || !unrollBeforeHeader(f, graph, countPtr, h)) { continue; }
+    if (bufferLoad(f, ids[3], 8) != f.instruction(ids[2]).result
+      || !bufferStore(f, ids[4], f.instruction(ids[3]).result, f.instruction(ids[1]).result)) { continue; }
+    const advance := matchCounterStep(f, next, i, 64);
+    const updated := f.instruction(ids[6]).result;
+    if (updated == none() || !bufferStore(f, ids[7], updated, countPtr)) { continue; }
+    const increment := matchCounterStep(f, updated, f.instruction(ids[5]).result, 64);
+    if (advance.stepper != ids[8] || advance.kind != StepKind.Add || advance.amount != 1
+      || increment.stepper != ids[6] || increment.kind != StepKind.Add || increment.amount != 1) { continue; }
+
+    const place := head.place;
+    const probe := try f.addJumpBlock(b, emptyU64(), place);
+    const wide := try f.addJumpBlock(b, emptyU64(), place);
+    try f.setEdge(h, 1, probe, emptyU64());
+    const ptr := Kind.address(64);
+    const width16 := try f.constant(word, 16);
+    const from := try insertInst2(f, probe, 0, Operation.Index, ptr, src, i, place);
+    const to := try insertInst2(f, probe, 1, Operation.Index, ptr, dst, count, place);
+    const cast := Operation.Cast { .operation = Cast.PtrToInt };
+    const x := try insertInst1(f, probe, 2, cast, word, from, place);
+    const y := try insertInst1(f, probe, 3, cast, word, to, place);
+    const z := try insertInst1(f, probe, 4, cast, word, countPtr, place);
+    const one := try f.constant(word, 1);
+    const rem := try emitWord(f, probe, Binary.Sub, limit, i, place);
+    const input := try emitWord(f, probe, Binary.Sub, rem, one, place);
+    const room := try emitWord(f, probe, Binary.Sub, width, count, place);
+    const shorter := try emitRangeTest(f, probe, Predicate.Ult, input, room, place);
+    const pos := f.block(probe).instructions.len();
+    const length := try insertInst3(f, probe, pos, Operation.Select, word, shorter, input, room, place);
+    // Neither span may overlap the eight-byte count. For a length L,
+    // [p,p+L) overlaps [z,z+8) exactly when z-p is in [-7,L-1].
+    const seven := try f.constant(word, 7);
+    const span := try emitWord(f, probe, Binary.Add, length, seven, place);
+    const last := try emitWord(f, probe, Binary.Add, z, seven, place);
+    const xDist := try emitWord(f, probe, Binary.Sub, last, x, place);
+    const yDist := try emitWord(f, probe, Binary.Sub, last, y, place);
+    const xOk := try emitRangeTest(f, probe, Predicate.Uge, xDist, span, place);
+    const yOk := try emitRangeTest(f, probe, Predicate.Uge, yDist, span, place);
+    const clear := try bothFlags(f, probe, xOk, yOk, place);
+    // Exclude overlap in both directions. The last vector may
+    // revisit bytes already copied by the preceding vector.
+    const delta := try emitWord(f, probe, Binary.Sub, y, x, place);
+    const reverse := try emitWord(f, probe, Binary.Sub, x, y, place);
+    const forwardOk := try emitRangeTest(f, probe, Predicate.Uge, delta, length, place);
+    const reverseOk := try emitRangeTest(f, probe, Predicate.Uge, reverse, length, place);
+    const independent := try bothFlags(f, probe, forwardOk, reverseOk, place);
+    const safe := try bothFlags(f, probe, clear, independent, place);
+    const within := try emitRangeTest(f, probe, Predicate.Ugt, limit, i, place);
+    const before := try emitRangeTest(f, probe, Predicate.Ugt, width, count, place);
+    const ordered := try bothFlags(f, probe, within, before, place);
+    // Reject short copies and wraparound in length + 7.
+    const minSpan := try f.constant(word, 23);
+    const enough := try emitRangeTest(f, probe, Predicate.Ugt, span, minSpan, place);
+    const bounded := try bothFlags(f, probe, enough, ordered, place);
+    const take := try bothFlags(f, probe, bounded, safe, place);
+    const end := try emitWord(f, probe, Binary.Sub, length, width16, place);
+    const tail := try f.addJumpBlock(b, emptyU64(), place);
+    const offset := try f.addParameter(wide, word);
+    start: [1]u64 = { try f.constant(word, 0) };
+    try f.setBranch(probe, take, wide, start[..], b, emptyU64());
+    try copyVector(f, wide, to, from, offset, place);
+    const step := try emitWord(f, wide, Binary.Add, offset, width16, place);
+    const more := try emitRangeTest(f, wide, Predicate.Ult, step, end, place);
+    back: [1]u64 = { step };
+    try f.setBranch(wide, more, wide, back[..], tail, emptyU64());
+    try copyVector(f, tail, to, from, end, place);
+    const used := try emitWord(f, tail, Binary.Add, count, length, place);
+    const store := Operation.Store { .offset = 0, .alignment = 1, .isVolatile = false };
+    _ := try insertInst2(f, tail, 5, store, Kind.unit(), used, countPtr, place);
+    const after := try emitWord(f, tail, Binary.Add, i, length, place);
+    args: [1]u64 = { after };
+    try f.setJump(tail, h, args[..]);
+    return .Ok(true);
+  }
+  return .Ok(false);
 }

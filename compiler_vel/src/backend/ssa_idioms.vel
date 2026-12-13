@@ -32,11 +32,13 @@
 //!
 //! A fill or copy checks its whole range before it writes, where the loop wrote up to the first
 //! byte out of bounds and then trapped; either way the program traps.
+import backend.ssa_data { DataObject }
 import backend.ssa_folding
 import backend.ssa_function {
   Binary,
   Cast,
   Count,
+  ConstantForm,
   Definition,
   Edge,
   BlockExit,
@@ -946,14 +948,456 @@ fn hasSelfLoopCandidate(function: &SsaFunction, minParams: usize, maxParams: usi
   return false;
 }
 
+// Look for two coupled reductions over a byte stream:
+//   a += zext(byte[i]); b += a;  (inclusive)
+//   b += a; a += zext(byte[i]);  (exclusive)
+// The ordinary predicate counter path requires independent accumulators.
+fn byteAccDelta(f: &SsaFunction, header: usize, param: u64, next: u64) -> u64 {
+  const k := f.kindOf(param);
+  if (!k.isInteger() || k.isVector() || k.bits != 32) { return none(); }
+  const prod := f.producerOf(next);
+  if (prod == ~(usize)0 || f.instruction(prod).block != header) { return none(); }
+  if let Operation.Binary { operation } = f.instruction(prod).operation {
+    if (operation == Binary.Add) {
+      const ops := f.operandsOf(prod);
+      if (ops[0] == param) { return ops[1]; }
+      if (ops[1] == param) { return ops[0]; }
+    }
+  }
+  return none();
+}
+
+fn prefixAccumulator(f: &SsaFunction, header: usize, params: &[u64], back: &[u64], counter: usize, byteVal: u64) -> usize {
+  if (params.len != 3) { return ~(usize)0; }
+  a := (usize)0;
+  while (a < 3) {
+    if (a != counter) {
+      const b := 3 - counter - a;
+      const delta := byteAccDelta(f, header, params[a], back[a]);
+      const term := byteAccDelta(f, header, params[b], back[b]);
+      if (delta != none() && (term == back[a] || term == params[a])) {
+        const prod := f.producerOf(delta);
+        if (prod != ~(usize)0 && f.instruction(prod).block == header) {
+          if let Operation.Cast { operation } = f.instruction(prod).operation {
+            if (operation == Cast.ZExt && f.operandsOf(prod)[0] == byteVal) { return a; }
+          }
+        }
+      }
+    }
+    a = a + 1;
+  }
+  return ~(usize)0;
+}
+
+fn appendBinary(f: &mut SsaFunction, block: usize, op: Binary, x: u64, y: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(block).instructions.len();
+  const kind := f.kindOf(x);
+  return insertInst2(f, block, pos, Operation.Binary { .operation = op }, kind, x, y, place);
+}
+
+// Each 16-byte row is four little-endian i32 lanes. Keep separate sums for
+// each byte position within the lanes. For each completed row, every byte
+// in all earlier rows contributes 16 more times to the sum of prefixes.
+// Its own row contributes (16 - 4*lane - position) times for an inclusive
+// prefix, or once less for an exclusive prefix. Defer those fixed
+// weights until after the loop. All sums wrap in i32, just as in the source.
+fn tryPrefixReduction(
+  f: &mut SsaFunction,
+  entry: usize, startEdge: usize, header: usize, arm: usize,
+  counter: usize, ptr: u64, baseInt: u64, a: usize, limit: u64, isSigned: bool,
+) -> Result<usize, AllocError> {
+  const head := f.block(header);
+  const params := head.parameters.asSlice();
+  const edges := head.edges.asSlice();
+  const args := edges[arm].arguments.asSlice();
+  // Exactly one index, byte load, zero extension, three additions, compare
+  // and optionally an invariant address cast. Never skip an extra operation,
+  // even a pure one that could trap or affect floating-point exceptions.
+  const expected := (baseInt == none()) ? ((usize)7) : ((usize)8);
+  const ids := head.instructions.asSlice();
+  active := (usize)0;
+  scan := (usize)0;
+  while (scan < ids.len) {
+    if (!f.instruction(ids[scan]).removed) { active = active + 1; }
+    scan = scan + 1;
+  }
+  if (active != expected) { return .Ok(~(usize)0); }
+  const b := 3 - counter - a;
+  const inclusive := byteAccDelta(f, header, params[b], args[b]) == args[a];
+  const firstWeight: u64 = (inclusive) ? (16) : (15);
+  const place := head.place;
+  const exit := edges[1 - arm].block;
+  const exitArgs := edges[1 - arm].arguments.asSlice();
+  const entryArgs := f.block(entry).edges.asSlice()[startEdge].arguments.asSlice();
+  initial: [3]u64 = { entryArgs[0], entryArgs[1], entryArgs[2] };
+  back: [3]u64 = { args[0], args[1], args[2] };
+  result := try Vec<u64>.withCapacity(f.allocator(), exitArgs.len);
+  _ := try vecAppendSlice(&mut result, exitArgs);
+  const init := initial[counter];
+  const ck := f.kindOf(init);
+  const word := Kind.integer(32);
+  const vec := Kind.vector(word, 4);
+  const lt := (isSigned) ? (Predicate.Slt) : (Predicate.Ult);
+  const le := (isSigned) ? (Predicate.Sle) : (Predicate.Ule);
+  const pre := try f.addJumpBlock(header, emptyU64(), place);
+  const body := try f.addJumpBlock(exit, emptyU64(), place);
+  const post := try f.addJumpBlock(exit, emptyU64(), place);
+  try f.setEdge(entry, startEdge, pre, emptyU64());
+  // The signed comparison rules out a reversed range. The unsigned
+  // difference is then exact even across zero. Once admitted, limit-16
+  // and every i+16 tested in the main loop are representable.
+  const stride := try f.constant(ck, 16);
+  const valid := try insertInst2(f, pre, 0, Operation.Compare { .predicate = lt }, Kind.flag(), init, limit, place);
+  const remaining := try appendBinary(f, pre, Binary.Sub, limit, init, place);
+  const enough := try insertInst2(f, pre, 2, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), remaining, stride, place);
+  const enter := try appendBinary(f, pre, Binary.And, valid, enough, place);
+  const end := try appendBinary(f, pre, Binary.Sub, limit, stride, place);
+  const zero := try f.constant(vec, 0);
+  const byteMask := try f.integer(32, 255);
+  const mask := try insertInst1(f, pre, 5, Operation.Splat { .count = 4 }, vec, byteMask, place);
+  base := ptr;
+  if (baseInt != none()) {
+    const kind := f.kindOf(ptr);
+    base = try insertInst1(f, pre, 6, Operation.Cast { .operation = Cast.IntToPtr }, kind, baseInt, place);
+  }
+  start: [6]u64 = { init, zero, zero, zero, zero, zero };
+  const i := try f.addParameter(body, ck);
+  columns: [4]u64 = { 0, 0, 0, 0 };
+  j := (usize)0;
+  while (j < 4) {
+    columns[j] = try f.addParameter(body, vec);
+    j = j + 1;
+  }
+  const prev := try f.addParameter(body, vec);
+  try f.setBranch(pre, enter, body, start[..], header, initial[..]);
+  const addrKind := f.kindOf(base);
+  const addr := try insertInst2(f, body, 0, Operation.Index, addrKind, base, i, place);
+  const row := try insertInst1(f, body, 1, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, vec, addr, place);
+  const lo := try appendBinary(f, body, Binary.Add, columns[0], columns[1], place);
+  const hi := try appendBinary(f, body, Binary.Add, columns[2], columns[3], place);
+  const total := try appendBinary(f, body, Binary.Add, lo, hi, place);
+  const prevNext := try appendBinary(f, body, Binary.Add, prev, total, place);
+  j = 0;
+  while (j < 4) {
+    x := row;
+    if (j != 0) {
+      const shift := try f.constant(vec, (u64)j * 8);
+      x = try appendBinary(f, body, Binary.LShr, row, shift, place);
+    }
+    if (j != 3) { x = try appendBinary(f, body, Binary.And, x, mask, place); }
+    columns[j] = try appendBinary(f, body, Binary.Add, columns[j], x, place);
+    j = j + 1;
+  }
+  const next := try appendBinary(f, body, Binary.Add, i, stride, place);
+  const pos := f.block(body).instructions.len();
+  const again := try insertInst2(f, body, pos, Operation.Compare { .predicate = le }, Kind.flag(), next, end, place);
+  repeatArgs: [6]u64 = { next, columns[0], columns[1], columns[2], columns[3], prevNext };
+  try f.setBranch(body, again, body, repeatArgs[..], post, emptyU64());
+
+  const lowPair := try appendBinary(f, post, Binary.Add, columns[0], columns[1], place);
+  const highPair := try appendBinary(f, post, Binary.Add, columns[2], columns[3], place);
+  const sums := try appendBinary(f, post, Binary.Add, lowPair, highPair, place);
+  const delta := try insertInst1(f, post, 3, Operation.Reduce { .which = Reduction.Add }, word, sums, place);
+  const aNext := try appendBinary(f, post, Binary.Add, initial[a], delta, place);
+  const twice := try appendBinary(f, post, Binary.Add, highPair, highPair, place);
+  const odd := try appendBinary(f, post, Binary.Add, columns[1], columns[3], place);
+  const position := try appendBinary(f, post, Binary.Add, twice, odd, place);
+  const four := try f.constant(vec, 4);
+  const carry := try appendBinary(f, post, Binary.Shl, prevNext, four, place);
+  const adjusted := try appendBinary(f, post, Binary.Sub, carry, position, place);
+  weighted := try insertInst1(f, post, 10, Operation.Reduce { .which = Reduction.Add }, word, adjusted, place);
+  j = 0;
+  while (j < 4) {
+    const idx := try f.integer(64, (u64)j);
+    const at := f.block(post).instructions.len();
+    const lane := try insertInst2(f, post, at, Operation.Extract, word, sums, idx, place);
+    const weight := try f.integer(32, firstWeight - (u64)j * 4);
+    const term := try appendBinary(f, post, Binary.Mul, lane, weight, place);
+    weighted = try appendBinary(f, post, Binary.Add, weighted, term, place);
+    j = j + 1;
+  }
+  count := try appendBinary(f, post, Binary.Sub, next, init, place);
+  if (ck.bits > 32) {
+    const at := f.block(post).instructions.len();
+    count = try insertInst1(f, post, at, Operation.Cast { .operation = Cast.Trunc }, word, count, place);
+  }
+  const bias := try appendBinary(f, post, Binary.Mul, initial[a], count, place);
+  const baseB := try appendBinary(f, post, Binary.Add, initial[b], bias, place);
+  const bNext := try appendBinary(f, post, Binary.Add, baseB, weighted, place);
+  scalar: [3]u64 = { 0, 0, 0 };
+  scalar[counter] = next;
+  scalar[a] = aNext;
+  scalar[b] = bNext;
+  j = 0;
+  while (j < result.len()) {
+    value := result.asSlice()[j];
+    k := (usize)0;
+    while (k < 3) {
+      if (value == back[k]) {
+        value = scalar[k];
+        break;
+      }
+      k = k + 1;
+    }
+    result.asMutSlice()[j] = value;
+    j = j + 1;
+  }
+  const last := f.block(post).instructions.len();
+  const tail := try insertInst2(f, post, last, Operation.Compare { .predicate = lt }, Kind.flag(), next, limit, place);
+  try f.setBranch(post, tail, header, scalar[..], exit, result.asSlice());
+  return .Ok(body);
+}
+
+struct NibbleMap {
+  split: u64,
+  first: u64,
+  second: u64,
+};
+
+// A read-only sixteen-entry mapping can be implemented with one compare
+// and byte addition when the offset changes at most once.
+fn nibbleMap(f: &SsaFunction, base: u64, objects: &[DataObject]) -> Option<NibbleMap> {
+  if (!f.isConstant(base)) { return .None; }
+  const c := f.constantOf(base);
+  if (c.form != ConstantForm.Symbol || c.low != 0) { return .None; }
+  const name := f.symbolName(c.symbol);
+  for (j: usize = 0; j < objects.len; j++) {
+    const obj := &objects[j];
+    if (!obj.readonly || obj.exported || obj.local || obj.framed || obj.pointers.len() != 0 || obj.image.len() < 16) { continue; }
+    const symbol := obj.symbol.asBytes();
+    if (name.len != symbol.len) { continue; }
+    n: usize = 0;
+    while (n < name.len && name[n] == symbol[n]) { n++; }
+    if (n != name.len) { continue; }
+    const bytes := obj.image.asBytes();
+    const first := (u64)bytes[0];
+    second := first;
+    split := (u64)16;
+    for (i: usize = 1; i < 16; i++) {
+      const offset := ((u64)bytes[i] + 256 - (u64)i) & 255;
+      if (offset != second) {
+        if (split != 16) { return .None; }
+        split = (u64)i;
+        second = offset;
+      }
+    }
+    return .Some((NibbleMap){ .split = split, .first = first, .second = second });
+  }
+  return .None;
+}
+
+fn nibbleSplat(f: &mut SsaFunction, block: usize, bits: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(block).instructions.len();
+  const x := try f.integer(8, bits);
+  return insertInst1(f, block, pos, Operation.Splat { .count = 16 }, Kind.vector(Kind.integer(8), 16), x, place);
+}
+
+// Widen eight bytes to words. Each low byte holds the upper nibble and
+// each high byte the lower nibble after the shifts and mask. All target
+// bytes are then computed together with SSE2 byte operations.
+fn emitNibbleLoop(f: &mut SsaFunction, entry: usize, header: usize, src: u64, dst: u64, limit: u64, table: NibbleMap) -> Result<usize, AllocError> {
+  const edge := f.block(entry).edgeTo(header);
+  const place := f.block(header).place;
+  const word := Kind.integer(64);
+  const ptrKind := Kind.address(64);
+  const v16 := Kind.vector(Kind.integer(8), 16);
+  const v8 := Kind.vector(Kind.integer(16), 8);
+  const pre := try f.addJumpBlock(header, emptyU64(), place);
+  const body := try f.addJumpBlock(header, emptyU64(), place);
+  try f.setEdge(entry, edge, pre, emptyU64());
+  const i := try f.addParameter(body, word);
+  const zero := try f.integer(64, 0);
+  const eight := try f.integer(64, 8);
+  const one := try f.integer(64, 1);
+  // Both unsigned distances must cover the corresponding range. Fall
+  // back for overlap or if twice the source length cannot be represented.
+  const source := try insertInst1(f, pre, 0, Operation.Cast { .operation = Cast.PtrToInt }, word, src, place);
+  const target := try insertInst1(f, pre, 1, Operation.Cast { .operation = Cast.PtrToInt }, word, dst, place);
+  const d1 := try appendBinary(f, pre, Binary.Sub, source, target, place);
+  const d2 := try appendBinary(f, pre, Binary.Sub, target, source, place);
+  const half := try appendBinary(f, pre, Binary.LShr, d1, one, place);
+  const safe1 := try insertInst2(f, pre, 5, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), half, limit, place);
+  const safe2 := try insertInst2(f, pre, 6, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), d2, limit, place);
+  const enough := try insertInst2(f, pre, 7, Operation.Compare { .predicate = Predicate.Ugt }, Kind.flag(), limit, eight, place);
+  const safe := try appendBinary(f, pre, Binary.And, safe1, safe2, place);
+  const enter := try appendBinary(f, pre, Binary.And, safe, enough, place);
+  const end := try appendBinary(f, pre, Binary.Sub, limit, eight, place);
+  const threshold := try nibbleSplat(f, pre, table.split - 1, place);
+  const first := try nibbleSplat(f, pre, table.first, place);
+  const second := try nibbleSplat(f, pre, (table.second + 256 - table.first) & 255, place);
+  init: [1]u64 = { zero };
+  const initial: &[u64] = init[..];
+  try f.setBranch(pre, enter, body, initial, header, initial);
+  const addr := try insertInst2(f, body, 0, Operation.Index, ptrKind, src, i, place);
+  const bytes := try insertInst1(f, body, 1, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false },
+    Kind.vector(Kind.integer(8), 8), addr, place);
+  const widened := try insertInst1(f, body, 2, Operation.Cast { .operation = Cast.ZExt }, v8, bytes, place);
+  const v4shift := try f.constant(v8, 4);
+  const v8shift := try f.constant(v8, 8);
+  const maskBits := try f.integer(16, 0x0f0f);
+  const vMask := try insertInst1(f, pre, 14, Operation.Splat { .count = 8 }, v8, maskBits, place);
+  const left := try appendBinary(f, body, Binary.Shl, widened, v8shift, place);
+  const right := try appendBinary(f, body, Binary.LShr, widened, v4shift, place);
+  const pair := try appendBinary(f, body, Binary.Or, left, right, place);
+  const maskedPair := try appendBinary(f, body, Binary.And, pair, vMask, place);
+  const digits := try insertInst1(f, body, 7, Operation.Cast { .operation = Cast.Bitcast }, v16, maskedPair, place);
+  const above := try insertInst2(f, body, 8, Operation.Compare { .predicate = Predicate.Sgt }, v16.flags(), digits, threshold, place);
+  const noBias := try f.constant(v16, 0);
+  const extra := try insertInst3(f, body, 9, Operation.Select, v16, above, second, noBias, place);
+  const bias := try appendBinary(f, body, Binary.Add, extra, first, place);
+  const value := try appendBinary(f, body, Binary.Add, digits, bias, place);
+  const off := try appendBinary(f, body, Binary.Add, i, i, place);
+  const out := try insertInst2(f, body, 13, Operation.Index, ptrKind, dst, off, place);
+  _ := try insertInst2(f, body, 14, Operation.Store { .offset = 0, .alignment = 1, .isVolatile = false }, Kind.unit(), value, out, place);
+  const next := try appendBinary(f, body, Binary.Add, i, eight, place);
+  // Leave one through eight scalar iterations to supply every exit value.
+  const again := try insertInst2(f, body, 16, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), next, end, place);
+  back: [1]u64 = { next };
+  const passed: &[u64] = back[..];
+  try f.setBranch(body, again, body, passed, header, passed);
+  return .Ok(body);
+}
+
+struct NibbleLookup {
+  src: u64,
+  table: u64,
+  input: usize,
+};
+
+fn nibbleLoad(f: &SsaFunction, header: usize, value: u64) -> usize {
+  const id := f.producerOf(value);
+  if (id == ~(usize)0 || f.instruction(id).block != header) { return ~(usize)0; }
+  const kind := f.kindOf(value);
+  if (!kind.isInteger() || kind.isVector() || kind.bits != 8) { return ~(usize)0; }
+  if let Operation.Load { offset, isVolatile, .. } = f.instruction(id).operation {
+    if (offset == 0 && !isVolatile) { return id; }
+  }
+  return ~(usize)0;
+}
+
+// Match table[zext(input[i]) >> 4] or table[zext(input[i]) & 15].
+fn nibbleLookup(f: &SsaFunction, header: usize, counter: u64, value: u64, upper: bool) -> Option<NibbleLookup> {
+  const fail := ~(usize)0;
+  const load := nibbleLoad(f, header, value);
+  if (load == fail) { return .None; }
+  const addr := f.producerOf(f.operandsOf(load)[0]);
+  if (addr == fail) { return .None; }
+  match f.instruction(addr).operation { Operation.Index => {}, _ => { return .None; }, };
+  const lookup := f.operandsOf(addr);
+  const ext := f.producerOf(lookup[1]);
+  if (ext == fail) { return .None; }
+  match f.instruction(ext).operation {
+    Operation.Cast { operation } => { if (operation != Cast.ZExt && operation != Cast.SExt) { return .None; } },
+    _ => { return .None; },
+  };
+  const op := f.producerOf(f.operandsOf(ext)[0]);
+  if (op == fail) { return .None; }
+  const which := match f.instruction(op).operation {
+    Operation.Binary { operation } => operation,
+    _ => { return .None; },
+  };
+  const parts := f.operandsOf(op);
+  if (upper) {
+    if ((which != Binary.LShr && which != Binary.AShr) || !isConstant(f, parts[1], 4)) { return .None; }
+  } else if (which != Binary.And || !isConstant(f, parts[1], 15)) { return .None; }
+  const widen := f.producerOf(parts[0]);
+  if (widen == fail) { return .None; }
+  match f.instruction(widen).operation {
+    Operation.Cast { operation } => { if (operation != Cast.ZExt) { return .None; } },
+    _ => { return .None; },
+  };
+  const input := nibbleLoad(f, header, f.operandsOf(widen)[0]);
+  if (input == fail) { return .None; }
+  const ptr := f.producerOf(f.operandsOf(input)[0]);
+  if (ptr == fail) { return .None; }
+  if let Operation.Index = f.instruction(ptr).operation {
+    const src := f.operandsOf(ptr);
+    if (src[1] == counter) {
+      return .Some((NibbleLookup){ .src = src[0], .table = lookup[0], .input = input });
+    }
+  }
+  return .None;
+}
+
+fn tryNibbleLoop(f: &mut SsaFunction, graph: &SsaGraph, entry: usize, header: usize, counter: u64, limit: u64,
+  globalRo: &[DataObject], localRo: &[DataObject]) -> Result<usize, AllocError> {
+  const fail := ~(usize)0;
+  const ids := f.block(header).instructions.asSlice();
+  if (ids.len < 12 || ids.len > 30) { return .Ok(fail); }
+  stores: [2]usize = {};
+  n := (usize)0;
+  loads := (usize)0;
+  for (j: usize = 0; j < ids.len; j++) {
+    const inst := f.instruction(ids[j]);
+    if (inst.removed) { continue; }
+    match inst.operation {
+      Operation.Store { offset, isVolatile, .. } => {
+        if (n == 2 || isVolatile || offset != 0) { return .Ok(fail); }
+        stores[n] = ids[j];
+        n++;
+      },
+      Operation.Load { isVolatile, .. } => {
+        if (isVolatile) { return .Ok(fail); }
+        loads++;
+      },
+      Operation.Cast { operation } => { if (operation != Cast.ZExt && operation != Cast.SExt) { return .Ok(fail); } },
+      Operation.Binary { .. } => {
+        if (inst.operation.canTrap(true) || inst.kind.isFloat()) { return .Ok(fail); }
+      },
+      Operation.Index => {},
+      Operation.Offset { .. } => {},
+      Operation.Compare { .. } => { if (inst.result != f.block(header).value) { return .Ok(fail); } },
+      _ => { return .Ok(fail); },
+    };
+  }
+  if (n != 2) { return .Ok(fail); }
+  const first := f.operandsOf(stores[0]);
+  const second := f.operandsOf(stores[1]);
+  const adj := f.producerOf(second[1]);
+  const addr := f.producerOf(first[1]);
+  if (adj == fail || addr == fail) { return .Ok(fail); }
+  match f.instruction(adj).operation {
+    Operation.Offset { offset } => { if (offset != 1 || f.operandsOf(adj)[0] != first[1]) { return .Ok(fail); } },
+    _ => { return .Ok(fail); },
+  };
+  match f.instruction(addr).operation { Operation.Index => {}, _ => { return .Ok(fail); }, };
+  const dest := f.operandsOf(addr);
+  const dst := dest[0];
+  const scale := f.producerOf(dest[1]);
+  if (scale == fail || !idiomBeforeHeader(f, graph, dst, header)) { return .Ok(fail); }
+  match f.instruction(scale).operation {
+    Operation.Binary { operation } => {
+      const ops := f.operandsOf(scale);
+      if (operation != Binary.Shl || ops[0] != counter || !isConstant(f, ops[1], 1)) { return .Ok(fail); }
+    },
+    _ => { return .Ok(fail); },
+  };
+  const hi := match nibbleLookup(f, header, counter, first[0], true) { .Some(v) => v, .None => { return .Ok(fail); }, };
+  const lo := match nibbleLookup(f, header, counter, second[0], false) { .Some(v) => v, .None => { return .Ok(fail); }, };
+  if (hi.src != lo.src || hi.table != lo.table || !idiomBeforeHeader(f, graph, hi.src, header)
+    || loads != ((hi.input == lo.input) ? ((usize)3) : ((usize)4))) { return .Ok(fail); }
+  table := nibbleMap(f, hi.table, localRo);
+  if let .None = table { table = nibbleMap(f, hi.table, globalRo); }
+  if let .Some(mapping) = table {
+    return emitNibbleLoop(f, entry, header, hi.src, dst, limit, mapping);
+  }
+  return .Ok(fail);
+}
+
+pub fn vectorizeByteReductionsWithData(function: &mut SsaFunction, isX86Linux: bool, globalRo: &[DataObject], localRo: &[DataObject]) -> Result<bool, AllocError>;
 /// Vectorizes tight rotated single-block byte-array counting loops (`for (i = 0; i < n; i++)`
 /// loading `u8` from `base[i]` and accumulating 1..4 integer counters from pure byte predicates)
 /// into a 16-byte SIMD (`v16xi8`) two-level loop (15-iter = 240-byte chunks with `Reduce.Add`
 /// once per chunk so 8-bit lane sums never overflow) plus the original scalar loop for `0..15`
 /// tail bytes. Uses only 128-bit vector ops natively supported on both AArch64 NEON and x86-64 SSE2.
-pub fn vectorizeByteReductions(function: &mut SsaFunction) -> Result<bool, AllocError> {
+pub fn vectorizeByteReductions(function: &mut SsaFunction, isX86Linux: bool) -> Result<bool, AllocError> {
+  const empty: &[DataObject] = { .ptr = nullptr, .len = 0 };
+  return vectorizeByteReductionsWithData(function, isX86Linux, empty, empty);
+}
+
+pub fn vectorizeByteReductionsWithData(function: &mut SsaFunction, isX86Linux: bool, globalRo: &[DataObject], localRo: &[DataObject]) -> Result<bool, AllocError> {
   const a := function.allocator();
-  if (!hasSelfLoopCandidate(function, 2, 5)) { return .Ok(false); }
+  if (!hasSelfLoopCandidate(function, 1, 5)) { return .Ok(false); }
   skipHeader := Vec<bool>.new(a);
   loopsDone := (usize)0;
   changed := false;
@@ -972,7 +1416,7 @@ pub fn vectorizeByteReductions(function: &mut SsaFunction) -> Result<bool, Alloc
       if (header == (usize)0 || skipHeader.asSlice()[header]) { continue; }
       const head := function.block(header);
       const paramCount := head.parameters.len();
-      if (head.exit != BlockExit.Branch || paramCount < 2 || paramCount > 5) { continue; }
+      if (head.exit != BlockExit.Branch || paramCount < 1 || paramCount > 5) { continue; }
       const before := graph.predecessorsOf(header);
       if (before.len != 2 || before[(usize)0] == before[(usize)1]) { continue; }
       if (!graph.reaches(before[(usize)0]) || !graph.reaches(before[(usize)1])) { continue; }
@@ -1064,10 +1508,23 @@ pub fn vectorizeByteReductions(function: &mut SsaFunction) -> Result<bool, Alloc
       }
       if (cIdx == ~(usize)0) { continue; }
       const counterVal := hParamsSlice[cIdx];
+      if (paramCount == 1) {
+        if (!isX86Linux || isSigned || function.addressBits != 64 || !isConstant(function, entryArgsSlice[cIdx], 0)) { continue; }
+        const body := try tryNibbleLoop(function, &graph, entry, header, counterVal, limitVal, globalRo, localRo);
+        if (body == ~(usize)0) { continue; }
+        while (skipHeader.len() < function.blockCount()) { try skipHeader.push(false); }
+        skipHeader.asMutSlice()[body] = true;
+        skipHeader.asMutSlice()[header] = true;
+        loopsDone = loopsDone + 1;
+        changed = true;
+        didOne = true;
+        continue;
+      }
       // Scan body: require pure ops + exactly one non-volatile `i8` load from `Index(base, counter)`.
       const rawInsts := head.instructions.asSlice();
       loadId := ~(usize)0;
       basePtr := none();
+      baseInt := none();
       okBody := true;
       bi := (usize)0;
       while (bi < rawInsts.len) {
@@ -1089,9 +1546,23 @@ pub fn vectorizeByteReductions(function: &mut SsaFunction) -> Result<bool, Alloc
             }
             if let Operation.Index = function.instruction(aProd).operation {
               const idxOps := function.operandsOf(aProd);
-              if (idxOps[(usize)1] != counterVal || !idiomBeforeHeader(function, &graph, idxOps[(usize)0], header)) {
+              if (idxOps[1] != counterVal) {
                 okBody = false;
                 break;
+              }
+              if (!idiomBeforeHeader(function, &graph, idxOps[0], header)) {
+                // Slice arguments can hold the address in an integer register
+                // with a loop-local cast. Its source must still be invariant.
+                const p := function.producerOf(idxOps[0]);
+                if (p != ~(usize)0 && function.instruction(p).block == header) {
+                  if let Operation.Cast { operation } = function.instruction(p).operation {
+                    if (operation == Cast.IntToPtr) { baseInt = function.operandsOf(p)[0]; }
+                  }
+                }
+                if (baseInt == none() || !idiomBeforeHeader(function, &graph, baseInt, header)) {
+                  okBody = false;
+                  break;
+                }
               }
               loadId = id;
               basePtr = idxOps[(usize)0];
@@ -1135,6 +1606,22 @@ pub fn vectorizeByteReductions(function: &mut SsaFunction) -> Result<bool, Alloc
         ei = ei + (usize)1;
       }
       if (!exitOk) { continue; }
+      prefix := ~(usize)0;
+      if (isX86Linux && function.addressBits == 64 && paramCount == 3) {
+        prefix = prefixAccumulator(function, header, hParamsSlice, backArgsSlice, cIdx, byteVal);
+      }
+      if (prefix != ~(usize)0) {
+        const body := try tryPrefixReduction(function, entry, startEdge, header, arm, cIdx, basePtr, baseInt, prefix, limitVal, isSigned);
+        if (body == ~(usize)0) { continue; }
+        while (skipHeader.len() < function.blockCount()) { try skipHeader.push(false); }
+        skipHeader.asMutSlice()[header] = true;
+        skipHeader.asMutSlice()[body] = true;
+        loopsDone = loopsDone + 1;
+        changed = true;
+        didOne = true;
+        continue;
+      }
+      if (baseInt != none()) { continue; }
       // Validate every non-counter parameter is an additive byte-predicate counter.
       accs := Vec<ByteAcc>.new(a);
       allAccsOk := true;
@@ -6366,25 +6853,20 @@ pub fn vectorizeFloat64Slp(function: &mut SsaFunction, graph: &SsaGraph) -> Resu
   return .Ok(changed);
 }
 
-/// Vectorizes tight rotated single-block `i64` dot-product and sum-reduction loops
-/// (`for (i = init; i < limit; i++) acc += a[i] * b[i]` / `a[i] * a[i]` / `a[i]`) into a
-/// 4x-unrolled 256-bit `v4i64` YMM loop (16 `i64`s = 128B/iter across 4 independent vector
-/// accumulators) with exit horizontal sum via `Extract(0..3)` and scalar tail epilogue.
-///
-/// # Details
-/// Strictly gated on `+avx2` in `function.targetFeatures()` (and `!packBytes` in the pipeline),
-/// with a zero-allocation fast exit on baseline SSE2/ARM64/Wasm32 or when no 2-param self-loop
-/// exists. Wrapping 64-bit integer addition is associative and commutative, so results are
-/// bit-exact with scalar execution for all inputs.
-pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError> {
+/// Vectorizes rotated x86-64 loops reducing contiguous i32 or i64 words.
+/// Four independent accumulators hide add latency. Each full iteration reads
+/// 64 bytes with SSE2, or 128 with AVX2. A second loop processes up to
+/// three remaining full vectors before returning to the original scalar loop.
+/// Integer addition wraps at the original width, so regrouping is exact.
+/// SSE2 synthesizes 32-bit lane products. The i64 expansion requires AVX2.
+pub fn vectorizeIntegerReductions(function: &mut SsaFunction) -> Result<bool, AllocError> {
   const a := function.allocator();
-  if (!hasTargetFeature(function, "avx2")) { return .Ok(false); }
+  const avx2 := hasTargetFeature(function, "avx2");
+  const vecBytes: u64 = avx2 ? 32 : 16;
   if (!hasSelfLoopCandidate(function, 2, 2)) { return .Ok(false); }
   const addrBits := function.addressBits;
   const wordKind := Kind.integer(addrBits);
   const addrKind := function.addressKind();
-  const i64Kind := Kind.integer(64);
-  const v4i64 := Kind.vector(i64Kind, 4);
   skipHeader := Vec<bool>.new(a);
   loopsDone := (usize)0;
   changed := false;
@@ -6431,7 +6913,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       const params := head.parameters.asSlice();
       if (entryArgs.len != 2 || backArgs.len != 2) { continue; }
 
-      // Identify counter parameter `cIdx` and `i64` accumulator parameter `accIdx = 1 - cIdx`.
+      // Identify counter parameter `cIdx` and integer accumulator parameter `accIdx = 1 - cIdx`.
       cIdx := ~(usize)0;
       alreadyByteScaled := false;
       limitVal := none();
@@ -6443,7 +6925,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         const av := params[(usize)1 - cand];
         const ak := function.kindOf(av);
         if (ck.isInteger() && !ck.isVector() && (ck.bits == 32 || ck.bits == addrBits)
-          && ak.isInteger() && !ak.isVector() && ak.bits == 64
+          && ak.isInteger() && !ak.isVector() && (ak.bits == 32 || ak.bits == 64)
           && idiomBeforeHeader(function, &graph, entryArgs[cand], header)
           && idiomBeforeHeader(function, &graph, entryArgs[(usize)1 - cand], header)) {
           const bArg := backArgs[cand];
@@ -6459,7 +6941,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
                   } else if (sOps[(usize)1] == cv && function.isBits(sOps[(usize)0])) {
                     stepAmt = masked(function.constantOf(sOps[(usize)0]).low, ck.bits);
                   }
-                  if (stepAmt == 1 || stepAmt == 8) {
+                  if (stepAmt == 1 || stepAmt == (u64)(ak.bits / 8)) {
                     side := (usize)0;
                     while (side < 2 && limitVal == none()) {
                       const cNext := tOps[side];
@@ -6492,7 +6974,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
                         }
                         if (expectArm == arm) {
                           cIdx = cand;
-                          alreadyByteScaled = stepAmt == 8;
+                          alreadyByteScaled = stepAmt == (u64)(ak.bits / 8);
                           limitVal = cLim;
                           isSigned = signedPred;
                         }
@@ -6512,6 +6994,11 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       const counterVal := params[cIdx];
       const accVal := params[accIdx];
       const cKind := function.kindOf(counterVal);
+      const elemKind := function.kindOf(accVal);
+      const elemBytes: u64 = (u64)(elemKind.bits / 8);
+      const elemShift: u64 = elemKind.bits == 32 ? 2 : 3;
+      const lanes := (usize)(vecBytes / elemBytes);
+      const vecKind := Kind.vector(elemKind, lanes);
       const initVal := entryArgs[cIdx];
       const accInit := entryArgs[accIdx];
       const counterBack := backArgs[cIdx];
@@ -6532,7 +7019,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       else if (aOps[(usize)1] == accVal) { termVal = aOps[(usize)0]; }
       else { continue; }
 
-      // Scan body: require pure non-trapping ops + 1..2 non-volatile `i64` loads, zero stores.
+      // Scan body: require pure non-trapping ops + 1..2 non-volatile same-width loads, zero stores.
       const rawInsts := head.instructions.asSlice();
       loads := Vec<FloatMapLoad>.new(a);
       anyNarrowNoWrap := false;
@@ -6546,11 +7033,11 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         if (inst.removed) { continue; }
         match inst.operation {
           Operation.Load { offset, isVolatile, .. } => {
-            if (isVolatile || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != 64 || loads.len() >= 2) {
+            if (isVolatile || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != elemKind.bits || loads.len() >= 2) {
               okBody = false;
               break;
             }
-            const matched := matchAffineFloatAddr(function, &graph, header, counterVal, isSigned, alreadyByteScaled, 8, 3, function.operandsOf(id)[(usize)0], offset);
+            const matched := matchAffineFloatAddr(function, &graph, header, counterVal, isSigned, alreadyByteScaled, elemBytes, elemShift, function.operandsOf(id)[(usize)0], offset);
             if (!matched.ok) {
               okBody = false;
               break;
@@ -6605,6 +7092,7 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         }
       }
       if (mode == (usize)0) { continue; }
+      if (mode != 3 && elemKind.bits == 64 && !avx2) { continue; }
 
       // Verify exit edge args are all loop-invariant, `counterBack`, or `accBack`.
       const exitArgsSlice := hEdges[(usize)1 - arm].arguments.asSlice();
@@ -6627,10 +7115,13 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       origExitArgs := try Vec<u64>.withCapacity(a, exitArgsSlice.len);
       _ := try vecAppendSlice(&mut origExitArgs, exitArgsSlice);
 
-      // Build `vPre -> { vecLoop, header }`, `vecLoop -> { vecLoop, vPost }`, `vPost -> { header, exit }`.
-      const vecElems: u64 = 16;
-      const vecByteStep: u64 = 128;
-      const vecCounterStep: u64 = (alreadyByteScaled) ? (vecByteStep) : (vecElems);
+      // Keep offsets and bounds in the original counter units. Only addresses
+      // need scaling, which x86 can fold into an indexed load. Checking
+      // offset <= remaining - step before each iteration keeps the increment
+      // in range without imposing a cap on the size of the input.
+      const singleStep := alreadyByteScaled ? vecBytes : (u64)lanes;
+      const cSingle := try function.constant(wordKind, singleStep);
+      const cUnrolled := try function.constant(wordKind, 4 * singleStep);
       const ltPredOrig := (isSigned) ? (Predicate.Slt) : (Predicate.Ult);
       const vPre := try function.addJumpBlock(header, emptyU64(), place);
       const vecLoop := try function.addJumpBlock(exit, emptyU64(), place);
@@ -6645,17 +7136,13 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         init64 = try insertInst1(function, vPre, p0, Operation.Cast { .operation = extOp }, wordKind, initVal, place);
         limit64 = try insertInst1(function, vPre, p0 + (usize)1, Operation.Cast { .operation = extOp }, wordKind, limitVal, place);
       }
-      const cCounterStep := try function.constant(wordKind, vecCounterStep);
-      const cMaxRem := try function.constant(wordKind, 0x0FFFFFFFFFFFFFFF);
       const pChk := function.block(vPre).instructions.len();
       const okLt := try insertInst2(function, vPre, pChk, Operation.Compare { .predicate = ltPredOrig }, Kind.flag(), initVal, limitVal, place);
       const rem64 := try insertInst2(function, vPre, pChk + (usize)1, Operation.Binary { .operation = Binary.Sub }, wordKind, limit64, init64, place);
-      const okLen := try insertInst2(function, vPre, pChk + 2, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), rem64, cCounterStep, place);
-      const okCap := try insertInst2(function, vPre, pChk + 3, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), rem64, cMaxRem, place);
-      const g0 := try insertInst2(function, vPre, pChk + 4, Operation.Binary { .operation = Binary.And }, Kind.flag(), okLt, okLen, place);
-      enterVec := try insertInst2(function, vPre, pChk + 5, Operation.Binary { .operation = Binary.And }, Kind.flag(), g0, okCap, place);
+      const okLen := try insertInst2(function, vPre, pChk + 2, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), rem64, cSingle, place);
+      enterVec := try insertInst2(function, vPre, pChk + 3, Operation.Binary { .operation = Binary.And }, Kind.flag(), okLt, okLen, place);
       if (alreadyByteScaled) {
-        const cAlignMask := try function.constant(wordKind, 7);
+        const cAlignMask := try function.constant(wordKind, elemBytes - 1);
         const cZeroW := try function.constant(wordKind, 0);
         const pAm := function.block(vPre).instructions.len();
         const remLow := try insertInst2(function, vPre, pAm, Operation.Binary { .operation = Binary.And }, wordKind, rem64, cAlignMask, place);
@@ -6668,29 +7155,29 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         const okNn := try insertInst2(function, vPre, pZ, Operation.Compare { .predicate = Predicate.Sge }, Kind.flag(), initVal, zero32, place);
         enterVec = try insertInst2(function, vPre, pZ + (usize)1, Operation.Binary { .operation = Binary.And }, Kind.flag(), enterVec, okNn, place);
       }
-      if (cKind.bits == 32 && anyNarrowNoWrap) {
+      // An unsigned 32-bit index may have been sign-extended for addressing.
+      // Stay in the common positive range where both extensions agree.
+      if (cKind.bits == 32 && (anyNarrowNoWrap || !isSigned)) {
         if (isSigned) {
           const zero64 := try function.constant(wordKind, 0);
-          const maxElem32 := try function.constant(wordKind, (0x7FFFFFFF >> 3));
+          const maxElem32 := try function.constant(wordKind, (0x7FFFFFFFULL >> (u32)elemShift));
           const pW := function.block(vPre).instructions.len();
           const okLo := try insertInst2(function, vPre, pW, Operation.Compare { .predicate = Predicate.Sge }, Kind.flag(), init64, zero64, place);
           const okHi := try insertInst2(function, vPre, pW + (usize)1, Operation.Compare { .predicate = Predicate.Sle }, Kind.flag(), limit64, maxElem32, place);
           const okW := try insertInst2(function, vPre, pW + 2, Operation.Binary { .operation = Binary.And }, Kind.flag(), okLo, okHi, place);
           enterVec = try insertInst2(function, vPre, pW + 3, Operation.Binary { .operation = Binary.And }, Kind.flag(), enterVec, okW, place);
         } else {
-          const maxElemU32 := try function.constant(wordKind, (0xFFFFFFFF >> 3));
+          const maxElemU32 := try function.constant(wordKind, anyNarrowNoWrap ? (0x7FFFFFFFULL >> (u32)elemShift) : 0x7FFFFFFFULL);
           const pW := function.block(vPre).instructions.len();
           const okHi := try insertInst2(function, vPre, pW, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), limit64, maxElemU32, place);
           enterVec = try insertInst2(function, vPre, pW + (usize)1, Operation.Binary { .operation = Binary.And }, Kind.flag(), enterVec, okHi, place);
         }
       }
       initBytes := init64;
-      remBytes := rem64;
       if (!alreadyByteScaled) {
-        const cShift := try function.constant(wordKind, 3);
+        const cShift := try function.constant(wordKind, elemShift);
         const pSh := function.block(vPre).instructions.len();
         initBytes = try insertInst2(function, vPre, pSh, Operation.Binary { .operation = Binary.Shl }, wordKind, init64, cShift, place);
-        remBytes = try insertInst2(function, vPre, pSh + (usize)1, Operation.Binary { .operation = Binary.Shl }, wordKind, rem64, cShift, place);
       }
       adj0 := ld0.base;
       if (ld0.offset != 0) {
@@ -6712,38 +7199,50 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
           base1AtInit = try insertInst2(function, vPre, pB1, Operation.Index, addrKind, adj1, initBytes, place);
         }
       }
-      const cByteStep := try function.constant(wordKind, vecByteStep);
-      const pVe := function.block(vPre).instructions.len();
-      const vecEndBytes := try insertInst2(function, vPre, pVe, Operation.Binary { .operation = Binary.Sub }, wordKind, remBytes, cByteStep, place);
+      // Enter the four-way loop only when all four vectors fit. Smaller
+      // ranges start directly in the single-vector loop with a zero sum.
+      const dispatch := try function.addJumpBlock(exit, emptyU64(), place);
+      const vTail := try function.addJumpBlock(exit, emptyU64(), place);
+      const vecEnd := try insertInst2(function, dispatch, 0, Operation.Binary { .operation = Binary.Sub }, wordKind, rem64, cUnrolled, place);
+      const tailEnd := try insertInst2(function, dispatch, 1, Operation.Binary { .operation = Binary.Sub }, wordKind, rem64, cSingle, place);
+      const full := try insertInst2(function, dispatch, 2, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), rem64, cUnrolled, place);
       const zeroWord := try function.constant(wordKind, 0);
-      const vZero := try function.constant(v4i64, 0);
-      _sl44: [5]u64 = { zeroWord, vZero, vZero, vZero, vZero };
-      _sl45: [2]u64 = { entryArg0, entryArg1 };
-      try function.setBranch(vPre, enterVec, vecLoop, _sl44[..], header, _sl45[..]);
+      const vZero := try function.constant(vecKind, 0);
+      const initial: [2]u64 = { entryArg0, entryArg1 };
+      const mainInit: [5]u64 = { zeroWord, vZero, vZero, vZero, vZero };
+      const shortInit: [2]u64 = { zeroWord, vZero };
+      try function.setBranch(vPre, enterVec, dispatch, emptyU64(), header, initial[..]);
+      try function.setBranch(dispatch, full, vecLoop, mainInit[..], vTail, shortInit[..]);
 
-      // Populate `vecLoop`: 4 independent `v4i64` YMM accumulators (`128` bytes/iter).
+      // Populate `vecLoop`: four independent vector accumulators.
       const offIn := try function.addParameter(vecLoop, wordKind);
-      const vAcc0 := try function.addParameter(vecLoop, v4i64);
-      const vAcc1 := try function.addParameter(vecLoop, v4i64);
-      const vAcc2 := try function.addParameter(vecLoop, v4i64);
-      const vAcc3 := try function.addParameter(vecLoop, v4i64);
-      const ptr0 := try insertInst2(function, vecLoop, (usize)0, Operation.Index, addrKind, base0AtInit, offIn, place);
+      const vAcc0 := try function.addParameter(vecLoop, vecKind);
+      const vAcc1 := try function.addParameter(vecLoop, vecKind);
+      const vAcc2 := try function.addParameter(vecLoop, vecKind);
+      const vAcc3 := try function.addParameter(vecLoop, vecKind);
+      addrOff := offIn;
+      if (!alreadyByteScaled) {
+        const cShift := try function.constant(wordKind, elemShift);
+        addrOff = try insertInst2(function, vecLoop, 0, Operation.Binary { .operation = Binary.Shl }, wordKind, offIn, cShift, place);
+      }
+      const pIdx := function.block(vecLoop).instructions.len();
+      const ptr0 := try insertInst2(function, vecLoop, pIdx, Operation.Index, addrKind, base0AtInit, addrOff, place);
       ptr1 := ptr0;
       if (mode == (usize)1 && base1AtInit != base0AtInit) {
-        ptr1 = try insertInst2(function, vecLoop, (usize)1, Operation.Index, addrKind, base1AtInit, offIn, place);
+        ptr1 = try insertInst2(function, vecLoop, pIdx + 1, Operation.Index, addrKind, base1AtInit, addrOff, place);
       }
-      // Emit all 4 unrolled `v4i64` load pairs upfront into distinct YMMs before the 4 adjacent
-      // `Mul` + `Add(acc, mul)` MAC pairs so memory loads overlap and match `v4i64` MAC fusion.
+      // Emit the unrolled loads before the 4 adjacent
+      // `Mul` + `Add(acc, mul)` MAC pairs so memory loads overlap and match i64 MAC fusion.
       vaVecs := try Vec<u64>.withCapacity(a, 4);
       vbVecs := try Vec<u64>.withCapacity(a, 4);
       u := (usize)0;
       while (u < 4) {
-        const uOff: u64 = (u64)u * 32;
+        const uOff: u64 = (u64)u * vecBytes;
         const pU := function.block(vecLoop).instructions.len();
-        const va := try insertInst1(function, vecLoop, pU, Operation.Load { .offset = uOff, .alignment = 8, .isVolatile = false }, v4i64, ptr0, place);
+        const va := try insertInst1(function, vecLoop, pU, Operation.Load { .offset = uOff, .alignment = 1, .isVolatile = false }, vecKind, ptr0, place);
         try vaVecs.push(va);
         if (mode == (usize)1) {
-          const vb := try insertInst1(function, vecLoop, pU + (usize)1, Operation.Load { .offset = uOff, .alignment = 8, .isVolatile = false }, v4i64, ptr1, place);
+          const vb := try insertInst1(function, vecLoop, pU + (usize)1, Operation.Load { .offset = uOff, .alignment = 1, .isVolatile = false }, vecKind, ptr1, place);
           try vbVecs.push(vb);
         }
         u = u + (usize)1;
@@ -6757,13 +7256,13 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
         if (mode == (usize)1) {
           const vb := vbVecs.asSlice()[u];
           const pMul := function.block(vecLoop).instructions.len();
-          vTerm = try insertInst2(function, vecLoop, pMul, Operation.Binary { .operation = Binary.Mul }, v4i64, va, vb, place);
+          vTerm = try insertInst2(function, vecLoop, pMul, Operation.Binary { .operation = Binary.Mul }, vecKind, va, vb, place);
         } else if (mode == 2) {
           const pMul := function.block(vecLoop).instructions.len();
-          vTerm = try insertInst2(function, vecLoop, pMul, Operation.Binary { .operation = Binary.Mul }, v4i64, va, va, place);
+          vTerm = try insertInst2(function, vecLoop, pMul, Operation.Binary { .operation = Binary.Mul }, vecKind, va, va, place);
         }
         const pAdd := function.block(vecLoop).instructions.len();
-        const vN := try insertInst2(function, vecLoop, pAdd, Operation.Binary { .operation = Binary.Add }, v4i64, accsArr[u], vTerm, place);
+        const vN := try insertInst2(function, vecLoop, pAdd, Operation.Binary { .operation = Binary.Add }, vecKind, accsArr[u], vTerm, place);
         try vNexts.push(vN);
         u = u + (usize)1;
       }
@@ -6772,40 +7271,61 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       const vn2 := vNexts.asSlice()[2];
       const vn3 := vNexts.asSlice()[3];
       const pEnd := function.block(vecLoop).instructions.len();
-      const offNext := try insertInst2(function, vecLoop, pEnd, Operation.Binary { .operation = Binary.Add }, wordKind, offIn, cByteStep, place);
-      const vecAgain := try insertInst2(function, vecLoop, pEnd + (usize)1, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), offNext, vecEndBytes, place);
+      const offNext := try insertInst2(function, vecLoop, pEnd, Operation.Binary { .operation = Binary.Add }, wordKind, offIn, cUnrolled, place);
+      const vecAgain := try insertInst2(function, vecLoop, pEnd + (usize)1, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), offNext, vecEnd, place);
       _sl46: [5]u64 = { offNext, vn0, vn1, vn2, vn3 };
       try function.setBranch(vecLoop, vecAgain, vecLoop, _sl46[..], vPost, emptyU64());
 
-      // Populate `vPost`: fold 4 YMM accumulators -> scalar `i64` sum via `Extract(0..3)` + tail dispatch.
-      const c0 := try function.constant(i64Kind, 0);
-      const c1 := try function.constant(i64Kind, 1);
-      const c2 := try function.constant(i64Kind, 2);
-      const c3 := try function.constant(i64Kind, 3);
-      const s01 := try insertInst2(function, vPost, (usize)0, Operation.Binary { .operation = Binary.Add }, v4i64, vn0, vn1, place);
-      const s23 := try insertInst2(function, vPost, (usize)1, Operation.Binary { .operation = Binary.Add }, v4i64, vn2, vn3, place);
-      const sAll := try insertInst2(function, vPost, 2, Operation.Binary { .operation = Binary.Add }, v4i64, s01, s23, place);
-      const e0 := try insertInst2(function, vPost, 3, Operation.Extract, i64Kind, sAll, c0, place);
-      const e1 := try insertInst2(function, vPost, 4, Operation.Extract, i64Kind, sAll, c1, place);
-      const e2 := try insertInst2(function, vPost, 5, Operation.Extract, i64Kind, sAll, c2, place);
-      const e3 := try insertInst2(function, vPost, 6, Operation.Extract, i64Kind, sAll, c3, place);
-      const h01 := try insertInst2(function, vPost, 7, Operation.Binary { .operation = Binary.Add }, i64Kind, e0, e1, place);
-      const h23 := try insertInst2(function, vPost, 8, Operation.Binary { .operation = Binary.Add }, i64Kind, e2, e3, place);
-      const hAll := try insertInst2(function, vPost, 9, Operation.Binary { .operation = Binary.Add }, i64Kind, h01, h23, place);
-      const accDone := try insertInst2(function, vPost, 10, Operation.Binary { .operation = Binary.Add }, i64Kind, accInit, hAll, place);
+      // Combine accumulators before consuming any remaining vectors.
+      const s01 := try insertInst2(function, vPost, (usize)0, Operation.Binary { .operation = Binary.Add }, vecKind, vn0, vn1, place);
+      const s23 := try insertInst2(function, vPost, (usize)1, Operation.Binary { .operation = Binary.Add }, vecKind, vn2, vn3, place);
+      const sAll := try insertInst2(function, vPost, 2, Operation.Binary { .operation = Binary.Add }, vecKind, s01, s23, place);
+      const vReduce := try function.addJumpBlock(exit, emptyU64(), place);
+      const done := try function.addParameter(vReduce, wordKind);
+      const total := try function.addParameter(vReduce, vecKind);
+      const hasVector := try insertInst2(function, vPost, 3, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), offNext, tailEnd, place);
+      const mainResult: [2]u64 = { offNext, sAll };
+      try function.setBranch(vPost, hasVector, vTail, mainResult[..], vReduce, mainResult[..]);
 
-      doneDelta := offNext;
+      // This loop handles one to three vectors, with the same full-width
+      // bounds check on entry from the dispatch and from the unrolled loop.
+      const tailOff := try function.addParameter(vTail, wordKind);
+      const tailAcc := try function.addParameter(vTail, vecKind);
+      tailAddr := tailOff;
       if (!alreadyByteScaled) {
-        const cShift := try function.constant(wordKind, 3);
-        const pDr := function.block(vPost).instructions.len();
-        doneDelta = try insertInst2(function, vPost, pDr, Operation.Binary { .operation = Binary.LShr }, wordKind, offNext, cShift, place);
+        const cShift := try function.constant(wordKind, elemShift);
+        tailAddr = try insertInst2(function, vTail, 0, Operation.Binary { .operation = Binary.Shl }, wordKind, tailOff, cShift, place);
       }
-      const pIn := function.block(vPost).instructions.len();
-      const iNext64 := try insertInst2(function, vPost, pIn, Operation.Binary { .operation = Binary.Add }, wordKind, init64, doneDelta, place);
+      const pIdxTail := function.block(vTail).instructions.len();
+      const atA := try insertInst2(function, vTail, pIdxTail, Operation.Index, addrKind, base0AtInit, tailAddr, place);
+      const x := try insertInst1(function, vTail, pIdxTail + 1, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, vecKind, atA, place);
+      y := x;
+      if (mode == 1) {
+        const atB := try insertInst2(function, vTail, pIdxTail + 2, Operation.Index, addrKind, base1AtInit, tailAddr, place);
+        y = try insertInst1(function, vTail, pIdxTail + 3, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, vecKind, atB, place);
+      }
+      const pTail := function.block(vTail).instructions.len();
+      product := x;
+      if (mode != 3) {
+        product = try insertInst2(function, vTail, pTail, Operation.Binary { .operation = Binary.Mul }, vecKind, x, y, place);
+      }
+      const pAcc := function.block(vTail).instructions.len();
+      const accNext := try insertInst2(function, vTail, pAcc, Operation.Binary { .operation = Binary.Add }, vecKind, tailAcc, product, place);
+      const next := try insertInst2(function, vTail, pAcc + 1, Operation.Binary { .operation = Binary.Add }, wordKind, tailOff, cSingle, place);
+      const again := try insertInst2(function, vTail, pAcc + 2, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), next, tailEnd, place);
+      const tailResult: [2]u64 = { next, accNext };
+      try function.setBranch(vTail, again, vTail, tailResult[..], vReduce, tailResult[..]);
+
+      const pSum := function.block(vReduce).instructions.len();
+      const sum := try insertInst1(function, vReduce, pSum, Operation.Reduce { .which = Reduction.Add }, elemKind, total, place);
+      const accDone := try insertInst2(function, vReduce, pSum + 1, Operation.Binary { .operation = Binary.Add }, elemKind, accInit, sum, place);
+
+      const pIn := function.block(vReduce).instructions.len();
+      const iNext64 := try insertInst2(function, vReduce, pIn, Operation.Binary { .operation = Binary.Add }, wordKind, init64, done, place);
       iNextOrig := iNext64;
       if (cKind.bits < addrBits) {
-        const pTr := function.block(vPost).instructions.len();
-        iNextOrig = try insertInst1(function, vPost, pTr, Operation.Cast { .operation = Cast.Trunc }, cKind, iNext64, place);
+        const pTr := function.block(vReduce).instructions.len();
+        iNextOrig = try insertInst1(function, vReduce, pTr, Operation.Cast { .operation = Cast.Trunc }, cKind, iNext64, place);
       }
       directExitArgs := try Vec<u64>.withCapacity(a, origExitArgs.len());
       ei = (usize)0;
@@ -6818,16 +7338,17 @@ pub fn vectorizeInt64Dot(function: &mut SsaFunction) -> Result<bool, AllocError>
       }
       const hArg0 := (cIdx == (usize)0) ? (iNextOrig) : (accDone);
       const hArg1 := (cIdx == (usize)0) ? (accDone) : (iNextOrig);
-      const pMore := function.block(vPost).instructions.len();
-      const more := try insertInst2(function, vPost, pMore, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), offNext, remBytes, place);
+      const pMore := function.block(vReduce).instructions.len();
+      const more := try insertInst2(function, vReduce, pMore, Operation.Compare { .predicate = Predicate.Ult }, Kind.flag(), done, rem64, place);
       _sl47: [2]u64 = { hArg0, hArg1 };
-      try function.setBranch(vPost, more, header, _sl47[..], exit, directExitArgs.asSlice());
+      try function.setBranch(vReduce, more, header, _sl47[..], exit, directExitArgs.asSlice());
 
       while (skipHeader.len() < function.blockCount()) {
         try skipHeader.push(false);
       }
       skipHeader.asMutSlice()[header] = true;
       skipHeader.asMutSlice()[vecLoop] = true;
+      skipHeader.asMutSlice()[vTail] = true;
       loopsDone = loopsDone + (usize)1;
       changed = true;
       didOne = true;
@@ -6937,6 +7458,54 @@ test "ssa_idioms recognize rewrites shift-until-zero loop via ssa_loop_util.preh
     i = i + 1;
   }
   expectTrue(hasClz);
+  expectTrue(match expectOk(ssa_verification.check(a, &f)) {
+    .None => true,
+    .Some(_) => false,
+  });
+}
+
+test "ssa_idioms checks exact prefix reduction and target before vectorizing" {
+  const a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "prefix", 64));
+  const ptr := expectOk(f.argument(Kind.address(64)));
+  const start := expectOk(f.argument(Kind.integer(64)));
+  const n := expectOk(f.argument(Kind.integer(64)));
+  f.setResult(Kind.integer(32));
+  const entry := expectOk(f.newBlock());
+  const hdr := expectOk(f.newBlock());
+  const exit := expectOk(f.newBlock());
+
+  f.startBlock(entry);
+  const z := expectOk(f.integer(32, 0));
+  initial: [3]u64 = { z, start, z };
+  _ := expectOk(f.jumpWith(hdr, initial[..]));
+  const b := expectOk(f.addParameter(hdr, Kind.integer(32)));
+  const iv := expectOk(f.addParameter(hdr, Kind.integer(64)));
+  const sum := expectOk(f.addParameter(hdr, Kind.integer(32)));
+  f.startBlock(hdr);
+  const addr := expectOk(f.indexed(ptr, iv));
+  const byteVal := expectOk(f.load(Kind.integer(8), addr, 0, 1));
+  const x := expectOk(f.cast(Cast.ZExt, byteVal, Kind.integer(32)));
+  const nextSum := expectOk(f.binary(Binary.Add, sum, x));
+  const trap := expectOk(f.binary(Binary.UDiv, nextSum, x));
+  const nextB := expectOk(f.binary(Binary.Add, b, nextSum));
+  const one := expectOk(f.integer(64, 1));
+  const next := expectOk(f.binary(Binary.Add, iv, one));
+  const cmp := expectOk(f.compare(Predicate.Slt, next, n));
+  back: [3]u64 = { nextB, next, nextSum };
+  out: [1]u64 = { nextB };
+  _ := expectOk(f.branchWith(cmp, hdr, back[..], exit, out[..]));
+  const ret := expectOk(f.addParameter(exit, Kind.integer(32)));
+  f.startBlock(exit);
+  _ := expectOk(f.ret(ret));
+  _ := expectOk(f.finish());
+
+  expectTrue(!expectOk(vectorizeByteReductions(&mut f, true)));
+  const id := f.producerOf(trap);
+  f.remove(id);
+  f.sweep();
+  expectTrue(!expectOk(vectorizeByteReductions(&mut f, false)));
+  expectTrue(expectOk(vectorizeByteReductions(&mut f, true)));
   expectTrue(match expectOk(ssa_verification.check(a, &f)) {
     .None => true,
     .Some(_) => false,
