@@ -1,7 +1,7 @@
-// Dynamic shared library loading via POSIX dlopen/dlsym/dlclose/dlerror (`std.os.dl`).
-import std.mem.allocator { AllocRef }
+// Dynamic shared library loading via POSIX or Windows APIs (`std.os.dl`).
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.system { SystemAllocator }
 import std.collections.bytes { ByteBuf }
-import std.os.env as os_env
 import std.testing.observe as observe
 test import std.testing {
   expectEqual,
@@ -14,6 +14,14 @@ test import std.testing {
   testAlloc,
 }
 
+extern fn strlen(s: *const u8) -> usize;
+
+pub enum DlError {
+  OpenFailed,
+  InvalidName,
+  AllocFailed,
+};
+
 static if (Target.os == TargetOs.Linux) {
   pub const RTLD_LAZY: i32 = 1;
   pub const RTLD_NOW: i32 = 2;
@@ -24,20 +32,125 @@ static if (Target.os == TargetOs.Linux) {
   pub const RTLD_NOW: i32 = 2;
   pub const RTLD_LOCAL: i32 = 4;
   pub const RTLD_GLOBAL: i32 = 8;
+} else static if (Target.os == TargetOs.Windows) {
+  // LoadLibrary resolves eagerly and Win32 exports belong to a module.
+  // Accept the POSIX flags for source compatibility.
+  pub const RTLD_LAZY: i32 = 1;
+  pub const RTLD_NOW: i32 = 2;
+  pub const RTLD_LOCAL: i32 = 0;
+  pub const RTLD_GLOBAL: i32 = 256;
 } else {
   @compileError("std.os.dl: unsupported target OS");
 }
 
-pub extern fn dlopen(filename: *const u8, flags: i32) -> *void;
-pub extern fn dlsym(handle: *void, symbol: *const u8) -> *void;
-pub extern fn dlclose(handle: *void) -> i32;
-pub extern fn dlerror() -> *const u8;
+static if (Target.os == TargetOs.Windows) {
+  extern fn LoadLibraryW(path: *const u16) -> *void;
+  extern fn FreeLibrary(handle: *void) -> i32;
+  extern fn GetProcAddress(handle: *void, name: *const u8) -> *void;
+  extern fn GetModuleHandleA(name: *const u8) -> *void;
+  extern fn MultiByteToWideChar(codepage: u32, flags: u32, src: *const u8, size: i32,
+    dst: *u16, capacity: i32) -> i32;
+  extern fn TlsAlloc() -> u32;
+  extern fn TlsFree(index: u32) -> i32;
+  extern fn TlsSetValue(index: u32, value: *void) -> i32;
+  extern fn TlsGetValue(index: u32) -> *void;
 
-pub enum DlError {
-  OpenFailed,
-  InvalidName,
-  AllocFailed,
-};
+  // A thread's last loader error must survive unrelated Win32 calls, such
+  // as freeing a temporary path. Store only pointers to static messages.
+  static loaderSlot: u32 = 0xffffffffu32;
+  unsafe fn failed(message: str<'static>) {
+    slot := __atomic_load_n(@cast<*u32>(&loaderSlot), 2);
+    if (slot == 0xffffffffu32) {
+      next := TlsAlloc();
+      if (next == 0xffffffffu32) return;
+      if (__atomic_compare_exchange_n(@cast<*u32>(&mut loaderSlot), @cast<*u32>(&mut slot), next, false, 4, 2)) {
+        slot = next;
+      } else {
+        _ := TlsFree(next);
+      }
+    }
+    _ := TlsSetValue(slot, @cast<*void>(message.ptr));
+  }
+
+  pub unsafe fn dlerror() -> *const u8 {
+    slot := __atomic_load_n(@cast<*u32>(&loaderSlot), 2);
+    if (slot == 0xffffffffu32) return nullptr;
+    value := TlsGetValue(slot);
+    _ := TlsSetValue(slot, nullptr);
+    return @cast<*const u8>(value);
+  }
+
+  fn openWindows(a: AllocRef, path: str) -> Result<*void, DlError> {
+    // CP_UTF8 with MB_ERR_INVALID_CHARS. The number of UTF-16 code
+    // units cannot exceed the number of input bytes.
+    if (path.len >= 0x7fffffffusize) return .Err(.InvalidName);
+    wide := match allocRawArray<u16>(a, path.len + 1) {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(.AllocFailed); },
+    };
+    unsafe {
+      n := MultiByteToWideChar(65001, 8, path.ptr, @cast<i32>(path.len), wide, @cast<i32>(path.len));
+      h: *void = nullptr;
+      if (n > 0) {
+        wide[n] = 0;
+        h = LoadLibraryW(wide);
+      }
+      freeRawArray<u16>(a, wide, path.len + 1);
+      if (n == 0) return .Err(.InvalidName);
+      if (h == nullptr) return .Err(.OpenFailed);
+      return .Ok(h);
+    }
+  }
+
+  unsafe fn rememberFailure(error: DlError) {
+    match error {
+      .InvalidName => failed("Invalid UTF-8 library path\0"),
+      .AllocFailed => failed("Library path allocation failed\0"),
+      .OpenFailed => failed("LoadLibraryW failed\0"),
+    }
+  }
+
+  pub unsafe fn dlopen(filename: *const u8, flags: i32) -> *void {
+    if (filename == nullptr) return GetModuleHandleA(nullptr);
+    mem := SystemAllocator.new();
+    path: str = { .ptr = filename, .len = strlen(filename) };
+    return match openWindows(AllocRef.from(&mut mem), path) {
+      .Ok(h) => h,
+      .Err(e) => {
+        rememberFailure(e);
+        return nullptr;
+      },
+    };
+  }
+
+  pub unsafe fn dlsym(handle: *void, name: *const u8) -> *void {
+    result := GetProcAddress(handle, name);
+    if (result == nullptr && handle == GetModuleHandleA(nullptr)) {
+      // The executable imports its C runtime functions instead of
+      // exporting them. Search already-loaded CRTs for openSelf lookups.
+      crt := GetModuleHandleA("ucrtbase.dll\0");
+      if (crt != nullptr) result = GetProcAddress(crt, name);
+      if (result == nullptr) {
+        crt = GetModuleHandleA("msvcrt.dll\0");
+        if (crt != nullptr) result = GetProcAddress(crt, name);
+      }
+    }
+    if (result == nullptr) failed("GetProcAddress failed\0");
+    return result;
+  }
+
+  pub unsafe fn dlclose(handle: *void) -> i32 {
+    // openSelf borrows the process module without incrementing its count.
+    if (handle == GetModuleHandleA(nullptr) || FreeLibrary(handle) != 0) return 0;
+    failed("FreeLibrary failed\0");
+    return -1;
+  }
+} else {
+  pub extern fn dlopen(filename: *const u8, flags: i32) -> *void;
+  pub extern fn dlsym(handle: *void, symbol: *const u8) -> *void;
+  pub extern fn dlclose(handle: *void) -> i32;
+  pub extern fn dlerror() -> *const u8;
+}
 
 fn hasNul(s: str) -> bool {
   i: usize = 0;
@@ -69,17 +182,25 @@ impl DynamicLib {
     if (path.len == 0 || hasNul(path)) {
       return .Err(.InvalidName);
     }
-    buf := match ByteBuf.fromStr(a, path) {
-      .Ok(b) => b,
-      .Err(_) => { return .Err(.AllocFailed); },
-    };
-    cpath := match buf.asCStr() {
-      .Ok(p) => p,
-      .Err(_) => { return .Err(.AllocFailed); },
-    };
-    h := unsafe { dlopen(cpath, flags) };
-    if (h == nullptr) {
-      return .Err(.OpenFailed);
+    h: *void = nullptr;
+    static if (Target.os == TargetOs.Windows) {
+      h = match openWindows(a, path) {
+        .Ok(v) => v,
+        .Err(e) => { unsafe { rememberFailure(e); } return .Err(e); },
+      };
+    } else {
+      buf := match ByteBuf.fromStr(a, path) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(.AllocFailed); },
+      };
+      cpath := match buf.asCStr() {
+        .Ok(p) => p,
+        .Err(_) => { return .Err(.AllocFailed); },
+      };
+      h = unsafe { dlopen(cpath, flags) };
+      if (h == nullptr) {
+        return .Err(.OpenFailed);
+      }
     }
     lib: DynamicLib = { ._handle = h };
     return .Ok(lib);
@@ -138,8 +259,10 @@ pub fn lastError() -> Option<str<'static>> {
   if (p == nullptr) {
     return .None;
   }
-  s: str<'static> = unsafe { os_env.cstrToStaticStr(p) };
-  return .Some(s);
+  unsafe {
+    s: str<'static> = { .ptr = p, .len = strlen(p) };
+    return .Some(s);
+  }
 }
 
 test "dl openSelf resolves strlen and calls it" {
@@ -179,4 +302,19 @@ test "dl open error handling" {
     .Some(errMsg) => { expectTrue(errMsg.len > 0); },
     .None => { expectTrue(false); },
   };
+}
+
+test "dl Windows resolves an exported function and consumes errors once" {
+  static if (Target.os == TargetOs.Windows) {
+    a := testAlloc();
+    lib := expectOk(DynamicLib.open(a, "kernel32.dll", RTLD_NOW));
+    p := expectSome(lib.symbol(a, "GetCurrentProcessId"));
+    id := unsafe { (*fn() -> u32) p };
+    expectTrue(unsafe { id() != 0 });
+    lib.close();
+    expectFalse(lib.isOpen());
+    expectEqual(expectErr(DynamicLib.open(a, "missing-🌍-module.dll", RTLD_NOW)), DlError.OpenFailed);
+    expectSome(lastError());
+    expectNone(lastError());
+  }
 }
