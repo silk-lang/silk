@@ -40,6 +40,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+test import std.testing { expectTrue }
 
 // Forward declarations
 pub fn emitMemTest(em: &mut st.Emitter, function: &SsaFunction, entry: st.MemTestEntry) -> Result<bool, AllocError>;
@@ -2527,6 +2528,31 @@ pub fn hasEffectiveEdgeCopies(em: &st.Emitter, function: &SsaFunction, edge: &Ed
   return false;
 }
 
+// The two register banks are disjoint, but frame coloring reuses the same
+// eight-byte spill homes for integers and floats. Read a reused home before
+// the other bank overwrites it. Cycles across both banks need staging.
+enum CopyOrder { XmmFirst, GpFirst, Stage }
+
+fn copyOrder(xmm: &[st.XmmMove], gp: &[st.GpMove]) -> CopyOrder {
+  gpFirst := false;
+  xmmFirst := false;
+  for (i: usize = 0; i < xmm.len; i++) {
+    x := xmm[i];
+    if (x.width > 8 || (x.dstIsReg && x.srcKind != 1)) { continue; }
+    for (j: usize = 0; j < gp.len; j++) {
+      g := gp[j];
+      if (!x.dstIsReg && (g.srcKind == 1 || g.srcKind == 6) && g.srcOff == x.dstOff) {
+        gpFirst = true;
+      }
+      if (!g.dstIsReg && x.srcKind == 1 && x.srcOff == g.dstOff) {
+        xmmFirst = true;
+      }
+      if (gpFirst && xmmFirst) { return .Stage; }
+    }
+  }
+  return gpFirst ? .GpFirst : .XmmFirst;
+}
+
 // Emits parallel copies from `edge.arguments` into `targetBlock.parameters`. Uses zero-stack
 // parallel move scheduling for GP, GPR-homed mask<N>, scalar float, 128-bit SSE2, and 256-bit
 // AVX2 vector edges, falling back to stack staging only for `i128` or non-SIMD wide vectors.
@@ -2588,10 +2614,9 @@ pub fn emitEdgeCopiesSlices(em: &mut st.Emitter, function: &SsaFunction, args: &
         return emitParallelGpMoves(em, function, args, params);
       }
     }
-    // Emit XMM/YMM/float moves first (uses only `rax` and XMM/YMM regs; never clobbers allocated GPRs),
-    // then GP / GPR-homed-mask moves (never clobbers XMM/YMM regs).
+    xmmMoves := try Vec<st.XmmMove>.withCapacity(em.alloc, hasXmm ? args.len : 0usize);
+    gpMoves := try Vec<st.GpMove>.withCapacity(em.alloc, hasGp ? args.len : 0usize);
     if (hasXmm) {
-      xmmMoves := try Vec<st.XmmMove>.withCapacity(em.alloc, args.len);
       i = 0usize;
       while (i < args.len) {
         const dstParam := params[i];
@@ -2634,12 +2659,8 @@ pub fn emitEdgeCopiesSlices(em: &mut st.Emitter, function: &SsaFunction, args: &
         }
         i = i + 1usize;
       }
-      if (xmmMoves.len() > 0usize) {
-        try resolveXmmMoves(em, function, &mut xmmMoves, 0xFFFC);
-      }
     }
     if (hasGp) {
-      gpMoves := try Vec<st.GpMove>.withCapacity(em.alloc, args.len);
       i = 0usize;
       while (i < args.len) {
         const dstParam := params[i];
@@ -2704,11 +2725,14 @@ pub fn emitEdgeCopiesSlices(em: &mut st.Emitter, function: &SsaFunction, args: &
         }
         i = i + 1usize;
       }
-      if (gpMoves.len() > 0usize) {
-        try resolveGpMoves(em, function, &mut gpMoves);
-      }
     }
-    return .Ok(true);
+    const order := copyOrder(xmmMoves.asSlice(), gpMoves.asSlice());
+    if (order != .Stage) {
+      if (order == .GpFirst) { try resolveGpMoves(em, function, &mut gpMoves); }
+      if (xmmMoves.len() != 0) { try resolveXmmMoves(em, function, &mut xmmMoves, 0xFFFC); }
+      if (order == .XmmFirst && gpMoves.len() != 0) { try resolveGpMoves(em, function, &mut gpMoves); }
+      return .Ok(true);
+    }
   }
   // Mixed / wide edge fallback: stage all source values on `rsp` (16-byte aligned).
   stageBytes: u64 = 0;
@@ -2724,7 +2748,13 @@ pub fn emitEdgeCopiesSlices(em: &mut st.Emitter, function: &SsaFunction, args: &
   }
   const totalStage := st.alignUpU64(stageBytes, 16);
   if (totalStage == 0) { return .Ok(true); }
-  try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), @cast<i32>(totalStage));
+  // A frameless leaf may have live spills in the red zone. Keep the staging
+  // area below them and preserve the original addresses of rsp-based locals.
+  const baseOff := em.frame.frameBaseOff;
+  const redZone: i32 = em.frame.omitFramePointer && baseOff == 0 ? 128 : 0;
+  const adjustment := @cast<i32>(totalStage) + redZone;
+  try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), adjustment);
+  if (em.frame.omitFramePointer) { em.frame.frameBaseOff = baseOff + adjustment; }
   const offs := stageOffs.asSlice();
   // Pass 1: copy every edge argument into its staging slot on `[rsp + offs[i]]`.
   i = 0usize;
@@ -2804,7 +2834,8 @@ pub fn emitEdgeCopiesSlices(em: &mut st.Emitter, function: &SsaFunction, args: &
     }
     i = i + 1usize;
   }
-  return enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), @cast<i32>(totalStage));
+  em.frame.frameBaseOff = baseOff;
+  return enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), adjustment);
 }
 
 // Copies `sz` bytes from `[r10]` to `[r11]` using ONLY scratch registers (`r10`, `r11`, `rax`, `xmm0`).
@@ -2943,4 +2974,17 @@ fn copyValueToMem(em: &mut st.Emitter, function: &SsaFunction, src: u64, kind: K
   const srcReg := try regOrLoad(em, function, src, enc.rax());
   _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(baseReg, disp), srcReg);
   return .Ok(true);
+}
+
+test "mixed scalar edge copies read live spills before reusing them" {
+  // A descriptor's split integer payload moves from a spill to a callee-save
+  // register on the same edge that spills a double to the integer's old home.
+  gp: [1]st.GpMove = { { .srcKind = 1, .srcOff = -168, .dstIsReg = true, .dstReg = 12 } };
+  fp: [1]st.XmmMove = { { .srcKind = 1, .srcOff = -152, .dstOff = -168, .width = 8 } };
+  expectTrue(copyOrder(fp[..], gp[..]) == .GpFirst);
+  gp[0].dstIsReg = false;
+  gp[0].dstOff = -152;
+  expectTrue(copyOrder(fp[..], gp[..]) == .Stage);
+  gp[0].srcOff = -160;
+  expectTrue(copyOrder(fp[..], gp[..]) == .XmmFirst);
 }
