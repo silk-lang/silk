@@ -117,7 +117,7 @@ reached packages must be acyclic. See [the module invariants](invariants.md) (`M
 ### Optional imports
 
 A file can select imports before dependency resolution. In the import header, wrap
-one or more imports in a guard using a single literal flag name.
+one or more imports in a guard using a literal flag name or the target OS.
 
 ```vel
 import std.io
@@ -127,14 +127,21 @@ static if (!Build.cfg("withoutDatabase")) {
 static if (Build.cfg("embedded")) {
   pub import assets { manifest }
 }
+static if (Target.os == TargetOs.Windows) {
+  import filesystem.windows as fs
+} else {
+  import filesystem.posix as fs
+}
 ```
 
 Use the same guard at declaration or statement sites that refer to these names.
 Pass flags with `--cfg` or the target's `cfgs` list. A disabled block contributes no
 import edges, exported names or package dependencies to a plan. The manifest
-alias remains reserved. The scan cache includes the selected flags.
+alias remains reserved. The scan cache includes the selected flags and target OS.
 
-The header scanner recognizes `Build.cfg("name")` and its negation. Use a braced
+The header scanner recognizes `Build.cfg("name")`, `!Build.cfg("name")` and
+`Target.os` compared with a literal `TargetOs` variant using `==` or `!=`.
+For a cross-build the comparison uses the requested target. Use a braced
 `else` to select a fallback import. Both arms can bind the same alias. Each group
 contains only newline-separated imports, including public, test and C imports.
 Nested guards and general expressions belong in declarations after the import header.
