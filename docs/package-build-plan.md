@@ -114,6 +114,31 @@ target, reaching the same package by two aliases shares one definition. Reaching
 source roots with the same package name is an error. Both the module graph and the graph of
 reached packages must be acyclic. See [the module invariants](invariants.md) (`M1`–`M6`).
 
+### Optional imports
+
+A file can select imports before dependency resolution. In the import header, wrap
+one or more imports in a guard using a single literal flag name.
+
+```vel
+import std.io
+static if (!Build.cfg("withoutDatabase")) {
+  import database { Connection }
+}
+static if (Build.cfg("embedded")) {
+  pub import assets { manifest }
+}
+```
+
+Use the same guard at declaration or statement sites that refer to these names.
+Pass flags with `--cfg` or the target's `cfgs` list. A disabled block contributes no
+import edges, exported names or package dependencies to a plan. The manifest
+alias remains reserved. The scan cache includes the selected flags.
+
+The header scanner recognizes `Build.cfg("name")` and its negation. Use distinct
+blocks for complementary choices. Nested guards, `else` and general expressions
+belong in declarations after the import header. A guarded import group contains
+only newline-separated imports, including public, test and C imports.
+
 ## From task to compiler
 
 1. **Bootstrap.** Compile only the root `tasks.vel` for the host, with its local helpers and `std`.
