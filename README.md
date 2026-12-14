@@ -109,6 +109,8 @@ vel task --list   # List custom tasks defined in tasks.vel
 vel task <name>   # Run a named task (pass task args directly)
 ```
 
+For LLVM link-time optimization, use `vel build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `vel compile` can replay them.
+
 ### Local packages
 
 Declare local dependencies in `vel.toml`. Each path points to a directory with its own `vel.toml`, relative to the declaring manifest. Without `tasks.vel`, the default entry is `<source>/main.vel`; `source` defaults to `src`.
