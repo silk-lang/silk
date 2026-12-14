@@ -2963,6 +2963,249 @@ pub fn widenGuardedBytes(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, 
   return .Ok(false);
 }
 
+fn byteScanMask(f: &mut SsaFunction, scan: usize, vec: u64, stops: &[u64], place: u64) -> Result<u64, AllocError> {
+  const word := Kind.integer(f.addressBits);
+  const bytes := Kind.vector(Kind.integer(8), 16);
+  const masks := Kind.vector(Kind.flag(), 16);
+  matches := none();
+  for (j: usize = 0; j < stops.len; j++) {
+    const c := try f.constant(bytes, stops[j]);
+    const at := f.block(scan).instructions.len();
+    const eq := try insertInst2(f, scan, at, Operation.Compare { .predicate = Predicate.Eq }, masks, vec, c, place);
+    matches = j == 0 ? eq : try appendBinary(f, scan, Binary.Or, matches, eq, place);
+  }
+  const at := f.block(scan).instructions.len();
+  const raw := try insertInst1(f, scan, at, Operation.Cast { .operation = Cast.Bitcast }, Kind.integer(16), matches, place);
+  return insertInst1(f, scan, at + 1, Operation.Cast { .operation = Cast.ZExt }, word, raw, place);
+}
+
+fn runEntry(graph: &SsaGraph, h: usize) -> usize {
+  const preds := graph.predecessorsOf(h);
+  if (preds.len < 2) { return ~(usize)0; }
+  entry := ~(usize)0;
+  for (j: usize = 0; j < preds.len; j++) {
+    if (graph.dominates(h, preds[j])) { continue; }
+    if (entry != ~(usize)0 || !graph.reaches(preds[j])) { return ~(usize)0; }
+    entry = preds[j];
+  }
+  return entry;
+}
+
+// Look through a run of byte tests on a plain pointer increment. Only
+// instructions on the no-match path may be skipped. All other paths,
+// including escape handling and any change to carried state, stay scalar.
+fn plainByteRun(f: &SsaFunction, h: usize, first: usize, cursor: usize, dst: usize, stops: &mut [u64]) -> usize {
+  const params := f.block(h).parameters.asSlice();
+  const ptr := params[cursor];
+  b := first;
+  byte := none();
+  count: usize = 0;
+  while (b != h) {
+    const block := f.block(b);
+    if (block.parameters.len() != 0) { return 0; }
+    const ids := block.instructions.asSlice();
+    if (block.exit == BlockExit.Jump) {
+      const edge := &block.edges.asSlice()[0];
+      if (edge.block != h || ids.len != (dst < params.len ? 3 : 1)) { return 0; }
+      const next := edge.arguments.asSlice();
+      // Require exactly the cursor step and, for copies, the destination
+      // step and the unmodified byte store. Their order may vary.
+      srcStep := false;
+      dstStep := false;
+      store := false;
+      for (i: usize = 0; i < ids.len; i++) {
+        const inst := f.instructionRef(ids[i]);
+        const ops := f.operandsOf(ids[i]);
+        match inst.operation {
+          Operation.Offset { offset } => {
+            if (offset != 1) { return 0; }
+            if (ops[0] == ptr && inst.result == next[cursor]) { srcStep = true; }
+            else if (dst < params.len && ops[0] == params[dst] && inst.result == next[dst]) { dstStep = true; }
+            else { return 0; }
+          },
+          Operation.Store { offset, isVolatile, .. } => {
+            if (dst >= params.len || offset != 0 || isVolatile || ops[0] != byte || ops[1] != params[dst]) { return 0; }
+            store = true;
+          },
+          _ => { return 0; },
+        }
+      }
+      if (!srcStep || (dst < params.len && (!dstStep || !store))) { return 0; }
+      for (j: usize = 0; j < params.len; j++) {
+        if (j != cursor && j != dst && next[j] != params[j]) { return 0; }
+      }
+      return count;
+    }
+    if (count >= stops.len || (count == 0 && ids.len == 0)) { return 0; }
+    if (count == 0) {
+      const inst := f.instructionRef(ids[0]);
+      if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+        if (offset != 0 || isVolatile || f.operandsOf(ids[0])[0] != ptr || !inst.kind.equals(Kind.integer(8))) { return 0; }
+        byte = inst.result;
+      } else { return 0; }
+    }
+    // Control-flow simplification can merge consecutive byte tests.
+    if (block.exit == BlockExit.Switch && block.value == byte) {
+      const cases := block.cases.asSlice();
+      if (ids.len != (count == 0 ? 1 : 0) || cases.len == 0 || cases.len > stops.len - count) { return 0; }
+      for (j: usize = 0; j < cases.len; j++) { stops[count + j] = cases[j]; }
+      count += cases.len;
+      b = block.edges.asSlice()[0].block;
+      continue;
+    }
+    if (block.exit != BlockExit.Branch || ids.len != (count == 0 ? 2 : 1)) { return 0; }
+    const test := ids[ids.len - 1];
+    if (f.producerOf(block.value) != test) { return 0; }
+    const pred := match f.instructionRef(test).operation {
+      Operation.Compare { predicate } => predicate, _ => { return 0; },
+    };
+    if (pred != Predicate.Eq && pred != Predicate.Ne) { return 0; }
+    const args := f.operandsOf(test);
+    if (args[0] != byte || !f.isBits(args[1])) { return 0; }
+    stops[count] = f.constantOf(args[1]).low;
+    count++;
+    b = block.edges.asSlice()[pred == Predicate.Ne ? 0 : 1].block;
+  }
+  return 0;
+}
+
+fn emitPointerRun(f: &mut SsaFunction, h: usize, entry: usize, cursor: usize, dst: usize,
+  base: u64, limit: u64, stops: &[u64]) -> Result<bool, AllocError> {
+  const ptr := f.addressKind();
+  const word := Kind.integer(64);
+  const n := f.block(h).parameters.len();
+  const place := f.block(h).place;
+  const edge := f.block(entry).edgeTo(h);
+  const initial := f.block(entry).edges.asSlice()[edge].arguments.asSlice();
+  args: [6]u64 = {};
+  for (j: usize = 0; j < n; j++) { args[j] = initial[j]; }
+  pre := entry;
+  if (f.block(entry).exit != BlockExit.Jump) {
+    pre = try f.addJumpBlock(h, emptyU64(), place);
+    try f.setEdge(entry, edge, pre, emptyU64());
+  }
+  const guard := try f.addJumpBlock(h, emptyU64(), place);
+  const scan := try f.addJumpBlock(h, emptyU64(), place);
+  const finish := try f.addJumpBlock(h, emptyU64(), place);
+  const iv := try f.addParameter(guard, ptr);
+  const cast := Operation.Cast { .operation = Cast.PtrToInt };
+  const before := f.block(pre).instructions.len();
+  const bound := try insertInst1(f, pre, before, cast, word, base == none() ? limit : base, place);
+  const length := base == none() ? bound : limit;
+  const sixteen := try f.integer(64, 16);
+  const last := try appendBinary(f, pre, Binary.Sub, length, sixteen, place);
+  ok := try insertInst2(f, pre, before + 2, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), length, sixteen, place);
+  state: [2]u64 = { args[cursor], 0 };
+  arity: usize = 1;
+  if (dst < n) {
+    // Small forward overlaps can affect the stop tests themselves.
+    // Both pointers advance together, so check the distance just once.
+    const src := try insertInst1(f, pre, before + 3, cast, word, args[cursor], place);
+    const dest := try insertInst1(f, pre, before + 4, cast, word, args[dst], place);
+    const gap := try appendBinary(f, pre, Binary.Sub, dest, src, place);
+    const apart := try insertInst2(f, pre, before + 6, Operation.Compare { .predicate = Predicate.Uge }, Kind.flag(), gap, sixteen, place);
+    ok = try appendBinary(f, pre, Binary.And, ok, apart, place);
+    state[1] = args[dst];
+    arity = 2;
+  }
+  try f.setBranch(pre, ok, guard, state[0..arity], h, args[0..n]);
+  args[cursor] = iv;
+  if (dst < n) { args[dst] = try f.addParameter(guard, ptr); }
+  // Even when the bound is generous, the scalar search might stop
+  // just before an unreadable page. Never speculate across a page.
+  const address := try insertInst1(f, guard, 0, cast, word, iv, place);
+  offset := address;
+  if (base != none()) { offset = try appendBinary(f, guard, Binary.Sub, address, bound, place); }
+  const pos := f.block(guard).instructions.len();
+  const fits := try insertInst2(f, guard, pos, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), offset, last, place);
+  const page := try f.integer(64, 4095);
+  const low := try appendBinary(f, guard, Binary.And, address, page, place);
+  const end := try f.integer(64, 4080);
+  const same := try insertInst2(f, guard, pos + 2, Operation.Compare { .predicate = Predicate.Ule }, Kind.flag(), low, end, place);
+  const safe := try appendBinary(f, guard, Binary.And, fits, same, place);
+  try f.setBranch(guard, safe, scan, emptyU64(), h, args[0..n]);
+  const bytes := Kind.vector(Kind.integer(8), 16);
+  const vec := try insertInst1(f, scan, 0, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, bytes, iv, place);
+  const bits := try byteScanMask(f, scan, vec, stops, place);
+  const at := f.block(scan).instructions.len();
+  const zero := try f.integer(64, 0);
+  const clean := try insertInst2(f, scan, at, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), bits, zero, place);
+  const advance := Operation.Offset { .offset = 16 };
+  if (dst < n) {
+    // Commit only a completely clean window. Replay a partial window
+    // in the original loop so no byte at or after a stop is written.
+    try f.setBranch(scan, clean, finish, emptyU64(), h, args[0..n]);
+    _ := try insertInst2(f, finish, 0, Operation.Store { .offset = 0, .alignment = 1, .isVolatile = false }, Kind.unit(), vec, args[dst], place);
+    state[0] = try insertInst1(f, finish, 1, advance, ptr, iv, place);
+    state[1] = try insertInst1(f, finish, 2, advance, ptr, args[dst], place);
+    try f.setJump(finish, guard, state[..]);
+  } else {
+    state[0] = try insertInst1(f, scan, at + 1, advance, ptr, iv, place);
+    try f.setBranch(scan, clean, guard, state[0..1], finish, emptyU64());
+    const skip := try insertInst1(f, finish, 0, Operation.Count { .which = Count.TrailingZeros }, word, bits, place);
+    args[cursor] = try insertInst2(f, finish, 1, Operation.Index, ptr, iv, skip, place);
+    try f.setJump(finish, h, args[0..n]);
+  }
+  return .Ok(true);
+}
+
+/// Vectorize the initial run of ordinary bytes, then resume the scalar loop.
+/// A pointer bound compares the cursor directly with end. A byte count
+/// compares the unsigned difference cursor - base with the length.
+pub fn vectorizePointerRun(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch()) { return .Ok(false); }
+  for (h: usize = 1; h < f.blockCount(); h++) {
+    const head := f.block(h);
+    const params := head.parameters.asSlice();
+    const ids := head.instructions.asSlice();
+    if (head.exit != BlockExit.Branch || params.len == 0 || params.len > 6) { continue; }
+    if ((ids.len != 4 && ids.len != 1) || !graph.reaches(h)) { continue; }
+    const cmp := f.producerOf(head.value);
+    if (cmp != ids[ids.len - 1]) { continue; }
+    const pred := match f.instructionRef(cmp).operation {
+      Operation.Compare { predicate } => predicate, _ => { continue; },
+    };
+    if (pred != Predicate.Ult && pred != Predicate.Ugt) { continue; }
+    const test := f.operandsOf(cmp);
+    const limit := test[pred == Predicate.Ult ? 1 : 0];
+    if (!idiomBeforeHeader(f, graph, limit, h)) { continue; }
+    p := test[pred == Predicate.Ult ? 0 : 1];
+    base := none();
+    const word := Kind.integer(64);
+    const ptr := f.addressKind();
+    if (ids.len == 4) {
+      const diff := f.producerOf(p);
+      if (diff != ids[2] || !f.kindOf(p).equals(word)) { continue; }
+      if let Operation.Binary { operation } = f.instructionRef(diff).operation {
+        if (operation != Binary.Sub) { continue; }
+      } else { continue; }
+      const pair := f.operandsOf(diff);
+      if (f.producerOf(pair[0]) != ids[0] || f.producerOf(pair[1]) != ids[1]) { continue; }
+      p = streamWidenedInput(f, pair[0], Cast.PtrToInt);
+      base = streamWidenedInput(f, pair[1], Cast.PtrToInt);
+      if (base == none() || !idiomBeforeHeader(f, graph, base, h)) { continue; }
+    }
+    if (p == none() || !f.kindOf(p).equals(ptr)) { continue; }
+    const current := f.value(p);
+    if (current.definition != Definition.Parameter || current.owner != h) { continue; }
+    const cursor := current.index;
+    const entry := runEntry(graph, h);
+    if (entry == ~(usize)0 || idiomCountEdgesTo(f, entry, h) != 1) { continue; }
+    stops: [4]u64 = {};
+    const n := params.len;
+    const first := head.edges.asSlice()[0].block;
+    dst := n;
+    count := plainByteRun(f, h, first, cursor, dst, stops[..]);
+    if (count == 0 && n == 2 && f.kindOf(params[1 - cursor]).equals(ptr)) {
+      dst = 1 - cursor;
+      count = plainByteRun(f, h, first, cursor, dst, stops[..]);
+    }
+    if (count == 0) { continue; }
+    return emitPointerRun(f, h, entry, cursor, dst, base, limit, stops[0..count]);
+  }
+  return .Ok(false);
+}
+
 // A scanner may skip a run only when every carried value except the
 // cursor is unchanged. Record the byte equalities excluded by that proof.
 struct ScanProof {
@@ -3140,25 +3383,16 @@ fn emitScan(f: &mut SsaFunction, header: usize, entry: usize, latch: usize, coun
   args[n] = no;
   try f.setBranch(guard, ok, scan, emptyU64(), header, args[0..n+1]);
   const byteVec := Kind.vector(Kind.integer(8), 16);
-  const masks := Kind.vector(Kind.flag(), 16);
   const bytes := try insertInst1(f, scan, 0, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, byteVec, addr, place);
-  matches := none();
-  for (j: usize = 0; j < proof.count; j++) {
-    const c := try f.constant(byteVec, proof.excluded[j]);
-    const at := f.block(scan).instructions.len();
-    const eq := try insertInst2(f, scan, at, Operation.Compare { .predicate = Predicate.Eq }, masks, bytes, c, place);
-    matches = j == 0 ? eq : try appendBinary(f, scan, Binary.Or, matches, eq, place);
-  }
+  const mask := try byteScanMask(f, scan, bytes, proof.excluded[0..proof.count], place);
   const pos := f.block(scan).instructions.len();
-  const packed := try insertInst1(f, scan, pos, Operation.Cast { .operation = Cast.Bitcast }, Kind.integer(16), matches, place);
-  const mask := try insertInst1(f, scan, pos+1, Operation.Cast { .operation = Cast.ZExt }, word, packed, place);
   if (width == 64) {
     // Most windows on a sparse scan need only a mask test and a
     // fixed advance. Keep both bit counts off the hot path, especially
     // when the CPU has no hardware population count.
     const hit := try f.addJumpBlock(header, emptyU64(), place);
     const zero := try f.integer(width, 0);
-    const clean := try insertInst2(f, scan, pos+2, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), mask, zero, place);
+    const clean := try insertInst2(f, scan, pos, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), mask, zero, place);
     state[counter] = try appendBinary(f, scan, Binary.Add, iv, sixteen, place);
     try f.setBranch(scan, clean, guard, state[0..n], hit, emptyU64());
     const skip := try insertInst1(f, hit, 0, Operation.Count { .which = Count.TrailingZeros }, word, mask, place);
@@ -3171,14 +3405,14 @@ fn emitScan(f: &mut SsaFunction, header: usize, entry: usize, latch: usize, coun
   }
   const sentinel := try f.integer(32, 65536);
   const marked := try appendBinary(f, scan, Binary.Or, mask, sentinel, place);
-  const skip := try insertInst1(f, scan, pos+3, Operation.Count { .which = Count.TrailingZeros }, word, marked, place);
+  const skip := try insertInst1(f, scan, pos + 1, Operation.Count { .which = Count.TrailingZeros }, word, marked, place);
   state[counter] = try appendBinary(f, scan, Binary.Add, iv, skip, place);
   const zero := try f.integer(32, 0);
-  const clean := try insertInst2(f, scan, pos+5, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), mask, zero, place);
+  const clean := try insertInst2(f, scan, pos + 3, Operation.Compare { .predicate = Predicate.Eq }, Kind.flag(), mask, zero, place);
   for (j: usize = 0; j < n; j++) { args[j] = state[j]; }
-  const hits := try insertInst1(f, scan, pos+6, Operation.Count { .which = Count.Ones }, word, mask, place);
+  const hits := try insertInst1(f, scan, pos + 4, Operation.Count { .which = Count.Ones }, word, mask, place);
   const threshold := try f.integer(32, 5);
-  args[n] = try insertInst2(f, scan, pos+7, Operation.Compare { .predicate = Predicate.Ugt }, Kind.flag(), hits, threshold, place);
+  args[n] = try insertInst2(f, scan, pos + 5, Operation.Compare { .predicate = Predicate.Ugt }, Kind.flag(), hits, threshold, place);
   try f.setBranch(scan, clean, guard, state[0..n], header, args[0..n+1]);
   return .Ok(true);
 }
@@ -9540,4 +9774,48 @@ test "ssa_idioms rejects scanning past early exits and changed state" {
   expectTrue(!scanUnchanged(&f, &mut proof, always, sum, 4));
   expectTrue(scanUnchanged(&f, &mut proof, add, sum, 4));
   expectTrue(proof.count == 1 && proof.excluded[0] == 42);
+}
+
+test "ssa_idioms only widens pointer copies that preserve the loaded byte" {
+  const a := testAlloc();
+  const ptr := Kind.address(64);
+  for (variant: usize = 0; variant < 3; variant++) {
+    f := expectOk(SsaFunction.make(a, "copy_until", 64));
+    const src := expectOk(f.argument(ptr));
+    const end := expectOk(f.argument(ptr));
+    const dst := expectOk(f.argument(ptr));
+    f.setResult(ptr);
+    const entry := expectOk(f.newBlock());
+    const header := expectOk(f.newBlock());
+    const body := expectOk(f.newBlock());
+    const copy := expectOk(f.newBlock());
+    const exit := expectOk(f.newBlock());
+    f.startBlock(entry);
+    initial: [2]u64 = { src, dst };
+    _ := expectOk(f.jumpWith(header, initial[..]));
+    const p := expectOk(f.addParameter(header, ptr));
+    const q := expectOk(f.addParameter(header, ptr));
+    f.startBlock(header);
+    const more := expectOk(f.compare(Predicate.Ugt, end, p));
+    _ := expectOk(f.branchIf(more, body, exit));
+    f.startBlock(body);
+    const byte := expectOk(f.load(Kind.integer(8), p, 0, 1));
+    const stop := expectOk(f.integer(8, 42));
+    const clean := expectOk(f.compare(Predicate.Ne, byte, stop));
+    _ := expectOk(f.branchIf(clean, copy, exit));
+    f.startBlock(copy);
+    if (variant == 2) { _ := expectOk(f.storeVolatile(byte, q, 0, 1)); }
+    else { _ := expectOk(f.store(variant == 1 ? stop : byte, q, 0, 1)); }
+    back: [2]u64 = { expectOk(f.offset(p, 1)), expectOk(f.offset(q, 1)) };
+    _ := expectOk(f.jumpWith(header, back[..]));
+    f.startBlock(exit);
+    _ := expectOk(f.ret(q));
+    _ := expectOk(f.finish());
+    const graph := expectOk(SsaGraph.of(a, &f));
+    expectTrue(expectOk(vectorizePointerRun(&mut f, &graph)) == (variant == 0));
+    expectTrue(match expectOk(ssa_verification.check(a, &f)) {
+      .None => true,
+      .Some(_) => false,
+    });
+  }
 }
