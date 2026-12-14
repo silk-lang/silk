@@ -65,7 +65,29 @@ fn markBswapDeadFixed(function: &SsaFunction, insts: &[usize], valueUses: &[usiz
 fn isBswapSrcPreserved(em: &xst.Emitter, function: &SsaFunction, insts: &[usize], srcVal: u64, fromPos: usize, toPos: usize, skipSlice: &mut [u8], deadBuf: &[32]usize, deadCount: usize) -> bool;
 fn scanBlockMemTests(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, latchAdd: xst.LatchInPlace, hasBswap: bool, skipList: &mut Vec<u8>, bswapSlice: &[u64]) -> Result<bool, AllocError>;
 pub fn emitBlockInstructions(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, fusedRet: usize, tailCall: usize, latchAdd: xst.LatchInPlace) -> Result<bool, AllocError>;
-fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, inst: &Instruction) -> Result<bool, AllocError>;
+// A multi-use address still needs an LEA for its later users. An immediately
+// following load can use the LEA's inputs directly and execute in parallel.
+struct RecentLea {
+  value: u64,
+  end: usize,
+  mem: X86Mem,
+};
+
+fn emitIndexLea(em: &mut xst.Emitter, recent: &mut RecentLea, value: u64, dst: u8, mem: X86Mem) -> Result<bool, AllocError> {
+  _ := try enc.lea64(&mut em.code, dst, mem);
+  // Duplicating the addressing mode can cost a SIB byte. Spend it at
+  // inner loop headers, where load latency can delay the next iteration.
+  const headers := em.frame.isTrueLoopHeader.asSlice();
+  if (dst != mem.base && dst != mem.index && em.frame.level.isOptimized()
+    && em.curBlock < headers.len && headers[em.curBlock] == 2) {
+    recent.value = value;
+    recent.end = em.code.len();
+    recent.mem = mem;
+  }
+  return .Ok(true);
+}
+
+fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, inst: &Instruction, recent: &mut RecentLea) -> Result<bool, AllocError>;
 
 // Detects a pure same-block `Binary.{And,Sub,Add}` whose result is compared against 0 by `fusedCmp`
 // and has no other in-block consumers after it (e.g. `w &= w - 1` in `21_regex_nfa`), returning its
@@ -309,6 +331,25 @@ fn matchAndConst(function: &SsaFunction, val: u64, wantMask: u64) -> u64 {
   return none();
 }
 
+// Moving the even bytes left and the odd bytes right is a byte swap
+// followed by exchanging the two halfwords. Masking before or after a
+// shift is equivalent here. The two outputs never share a set bit.
+fn matchPairHalf(function: &SsaFunction, val: u64, op: Binary, before: u64, after: u64) -> u64 {
+  const x := matchAndConst(function, matchShiftConst(function, val, op, 8), before);
+  if (x != none()) { return x; }
+  return matchShiftConst(function, matchAndConst(function, val, after), op, 8);
+}
+
+fn matchPairSwap(function: &SsaFunction, instIdx: usize) -> u64 {
+  const args := function.operandsOf(instIdx);
+  if (args.len != 2) { return none(); }
+  for (i: usize = 0; i < 2; i++) {
+    const x := matchPairHalf(function, args[i], Binary.Shl, 0x00FF00FF, 0xFF00FF00);
+    if (x != none() && x == matchPairHalf(function, args[1 - i], Binary.LShr, 0xFF00FF00, 0x00FF00FF)) { return x; }
+  }
+  return none();
+}
+
 // Matches `Xor(LShr(And(Xor(x, Rotate(x, 16)), 0xFF00FF00), 8), RotateRight(x, 8))` (the 6-op
 // SWAR `bswap32` form emitted by `SsaMemory.fuseWideLoads`, e.g. SHA-256 big-endian word loads).
 fn matchBswap32XorPair(function: &SsaFunction, rot8Side: u64, midSide: u64) -> u64 {
@@ -533,6 +574,52 @@ fn matchBswap64Pair(function: &SsaFunction, hiSide: u64, loSide: u64) -> xst.Bsw
   return (xst.Bswap64Match){ .src = x1, .truncA = hiSwapped, .truncB = loSwapped };
 }
 
+// Recognize the eight disjoint byte lanes of a 64-bit reversal, in
+// arbitrary OR-tree order. For a lane shifted by d, input + output = 56
+// and output - input = d, so the shift uniquely determines both masks.
+// Require a single SSA source and exactly one occurrence of every lane.
+fn collectReversedBytes(function: &SsaFunction, val: u64, depth: usize, seen: &mut u64) -> u64 {
+  const prod := function.producerOf(val);
+  if (prod == ~(usize)0 || depth > 7) { return none(); }
+  const inst := function.instructionRef(prod);
+  if (inst.removed) { return none(); }
+  shift := prod;
+  masked := false;
+  if let Operation.Binary { operation } = inst.operation {
+    const ops := function.operandsOf(prod);
+    if (operation == Binary.Or) {
+      const first := collectReversedBytes(function, ops[0], depth + 1, seen);
+      if (first == none() || first != collectReversedBytes(function, ops[1], depth + 1, seen)) { return none(); }
+      return first;
+    }
+    if (operation == Binary.And) {
+      masked = true;
+      shift = function.producerOf(function.isBits(ops[1]) ? ops[0] : ops[1]);
+      if (shift == ~(usize)0 || function.instructionRef(shift).removed) { return none(); }
+    }
+  } else { return none(); }
+  if let Operation.Binary { operation } = function.instructionRef(shift).operation {
+    if (operation != Binary.Shl && operation != Binary.LShr) { return none(); }
+    const args := function.operandsOf(shift);
+    if (!function.isBits(args[1])) { return none(); }
+    const d := function.constantOf(args[1]).low;
+    if (d > 56 || (d & 15) != 8) { return none(); }
+    const outBit := (operation == Binary.Shl ? 56 + d : 56 - d) >> 1;
+    const mask := 255ULL << outBit;
+    if ((*seen & mask) != 0) { return none(); }
+    *seen |= mask;
+    if (masked) {
+      if (matchAndConst(function, val, mask) != function.instructionRef(shift).result) { return none(); }
+      return args[0];
+    }
+    const src := matchAndConst(function, args[0], 255ULL << (56 - outBit));
+    // A 56-bit shift already discards the other seven lanes.
+    if (d == 56 && src == none()) { return args[0]; }
+    return src;
+  }
+  return none();
+}
+
 fn matchBswap64(function: &SsaFunction, val: u64) -> xst.Bswap64Match {
   const empty := (xst.Bswap64Match){ .src = none(), .truncA = none(), .truncB = none() };
   if (val == none()) { return empty; }
@@ -549,7 +636,13 @@ fn matchBswap64(function: &SsaFunction, val: u64) -> xst.Bswap64Match {
         if (ops.len >= 2) {
           const r1 := matchBswap64Pair(function, ops[0], ops[1]);
           if (r1.src != none()) { return r1; }
-          return matchBswap64Pair(function, ops[1], ops[0]);
+          const r2 := matchBswap64Pair(function, ops[1], ops[0]);
+          if (r2.src != none()) { return r2; }
+          lanes: u64 = 0;
+          const source := collectReversedBytes(function, val, 0, &mut lanes);
+          if (source != none() && lanes == ~(u64)0) {
+            return (xst.Bswap64Match){ .src = source, .truncA = none(), .truncB = none() };
+          }
         }
       }
     },
@@ -1144,6 +1237,7 @@ pub fn emitBlockInstructions(
         Operation.Binary { operation } => {
           if ((sInst.kind.bits == 32 && operation == Binary.Xor && matchBswap32Xor(function, sInst.result) != none())
             || (sInst.kind.bits == 32 && operation == Binary.Or && matchBswap32Or(function, sInst.result) != none())
+            || (sInst.kind.bits == 32 && (operation == Binary.Or || operation == Binary.Xor) && matchPairSwap(function, insts[scanI]) != none())
             || (sInst.kind.bits == 64 && operation == Binary.Or && matchBswap64(function, sInst.result).src != none())) {
             hasBswap = true;
             break;
@@ -1201,6 +1295,9 @@ pub fn emitBlockInstructions(
           } else if (candInst.kind.bits == 32 && operation == Binary.Or) {
             srcVal = matchBswap32Or(function, candInst.result);
           }
+          if (srcVal == none() && candInst.kind.bits == 32 && (operation == Binary.Or || operation == Binary.Xor)) {
+            srcVal = matchPairSwap(function, candIdx);
+          }
           if (srcVal != none()) {
             deadBuf: [32]usize = {
               0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
@@ -1243,6 +1340,7 @@ pub fn emitBlockInstructions(
   const hasVecStores := em.frame.vec8StorePairKind.len() != 0;
   const hasMulPairs := em.frame.mulPairRole.len() != 0;
   const optimized := em.frame.level.isOptimized();
+  recent: RecentLea = { .value = none(), .end = 0, .mem = X86Mem.baseDisp(0, 0) };
   activeSelCond := none();
   activeSelCc: u8 = 0;
   i := (usize)0;
@@ -1474,6 +1572,7 @@ pub fn emitBlockInstructions(
         try xval.loadGp(em, function, bswapSlice[i], dst);
         if (inst.kind.bits == 32) {
           try enc.bswap32(&mut em.code, dst);
+          if (matchPairSwap(function, instIdx) != none()) { try enc.shiftImm32(&mut em.code, Shift.Ror, dst, 16); }
         } else {
           try enc.bswap64(&mut em.code, dst);
         }
@@ -1618,7 +1717,7 @@ pub fn emitBlockInstructions(
                 em.flagsVal = none();
                 em.cmpFlagsVal = none();
                 em.cmpOpsLhs = none();
-                try emitInstruction(em, function, instIdx, inst);
+                try emitInstruction(em, function, instIdx, inst, &mut recent);
               }
               if (em.lastIntCmpVal != none() && inst.result != none() && xst.valReg(em, inst.result) == em.lastIntCmpReg) {
                 em.lastIntCmpVal = none();
@@ -1863,7 +1962,7 @@ pub fn emitBlockInstructions(
               }
             }
             em.curInstPos = i;
-            try emitInstruction(em, function, instIdx, inst);
+            try emitInstruction(em, function, instIdx, inst, &mut recent);
             em.curInstPos = ~(usize)0;
             em.keepCmpFlags = false;
             em.skipSpillStoreVal = none();
@@ -1992,7 +2091,7 @@ pub fn emitBlockInstructions(
     em.xmm1Zero = false;
     em.lastSpillGpVal = none();
     em.lastSpillUnsaved = false;
-    try emitInstruction(em, function, sinkFlagInst, sInst);
+    try emitInstruction(em, function, sinkFlagInst, sInst, &mut recent);
   }
   if (latchAdd.instIdx != ~(usize)0 && latchAdd.selfLoopPreInc) {
     em.flagsVal = none();
@@ -2023,7 +2122,7 @@ pub fn emitBlockInstructions(
   return .Ok(true);
 }
 
-fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, inst: &Instruction) -> Result<bool, AllocError> {
+fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, inst: &Instruction, recent: &mut RecentLea) -> Result<bool, AllocError> {
   const ops := function.operandsOf(instIdx);
   match inst.operation {
     Operation.SlotStart { .. } => { return .Ok(true); },
@@ -2311,14 +2410,14 @@ fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize,
             try xval.normalizeInt(em, idxReg, rawBits, false);
           }
           xst.clearRegCache(em, dst);
-          _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(base, idxReg, scale, 0));
+          try emitIndexLea(em, recent, inst.result, dst, X86Mem.baseIndex(base, idxReg, scale, 0));
           if (flagsSafe) { em.preservedFlags = true; }
           return xval.storeGp(em, inst.result, dst);
         }
         const flagsSafe := baseSafe && (ops[1] == ops[0] || xst.regOrLoadPreservesFlags(em, function, ops[1]));
         const idx := ((ops[1] == ops[0]) ? (base) : (try xval.regOrLoad(em, function, ops[1], enc.r11())));
         xst.clearRegCache(em, dst);
-        _ := try enc.lea64(&mut em.code, dst, X86Mem.baseIndex(base, idx, 1, 0));
+        try emitIndexLea(em, recent, inst.result, dst, X86Mem.baseIndex(base, idx, 1, 0));
         if (flagsSafe) { em.preservedFlags = true; }
         return xval.storeGp(em, inst.result, dst);
       }
@@ -2332,6 +2431,12 @@ fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize,
     },
     Operation.Load { offset, .. } => {
       if (xst.fusedLoadBytes(em, inst.result) != 0 || xst.isFoldedMemLoad(em, inst.result) || xst.isFoldedRmwLoad(em, inst.result)) { return .Ok(true); }
+      // Block-local, exact code adjacency: no intervening instruction can
+      // clobber either input, even when it came from a scratch register.
+      if (recent.value == ops[0] && recent.end == em.code.len() && offset == 0
+        && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64) {
+        return xmem.emitGpLoad(em, recent.mem, inst.kind, inst.result);
+      }
       return xmem.emitLoad(em, function, ops[0], offset, inst.kind, inst.result);
     },
     Operation.Store { offset, .. } => {

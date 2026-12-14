@@ -92,7 +92,7 @@ import lang.body_cache {
   TemplateDebugRow,
   TemplateReloc,
 }
-import c.compile_unit { LocalNames, buildLocalNameSet, isInLocalNameSet }
+import c.compile_unit { LocalNames, renameLookup, renameIndex, buildLocalNameSet, isInLocalNameSet }
 import c.depfile { DepEntry }
 import lang.diag as Diag
 import lang.diag {
@@ -118,6 +118,8 @@ import lang.options { CcOptLevel }
 import lang.parser as Parser
 import lang.parser { DeclSession, ParseUnitResult, ParserDiag }
 import lang.persist_cache { PersistCache }
+import c.disk_cache { Key128 }
+import c.optimized_cache as OC
 import c.preprocessor as PP
 import c.preprocessor { PreprocessedUnit, SearchPaths }
 import lang.reconcile as Rec
@@ -209,6 +211,8 @@ pub import c.compile_unit {
   buildComplexDivHelperSsa,
   copyDataObject,
   contentSymbolFor,
+  contentSymbolPrefix,
+  contentSymbolFromPrefix,
   renameA64Symbols,
   renameX86Symbols,
   makeBinaryExecutable,
@@ -219,17 +223,6 @@ const U32_MAX: u32 = ~(u32)0;
 const USIZE_MAX: usize = ~(usize)0;
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool;
-
-fn renameLookup(name: &[u8], from: &[ByteBuf]) -> usize {
-  i: usize = 0;
-  while (i < from.len) {
-    if (sameBytes(from[i].asBytes(), name)) {
-      return i;
-    }
-    i = i + 1;
-  }
-  return USIZE_MAX;
-}
 
 fn parentDir(path: &[u8]) -> &[u8] {
   end := path.len;
@@ -1237,6 +1230,8 @@ pub struct UnitCodegenConfig {
   pub x86Features: u64,
   pub wasmSimd: bool,
   pub emitSeenTable: bool,
+  /// Native executable with C sources in the same link.
+  pub mixedLink: bool,
 };
 
 impl UnitCodegenConfig {
@@ -1263,6 +1258,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .wasmSimd = false,
       .emitSeenTable = false,
+      .mixedLink = false,
     };
     return cfg;
   }
@@ -1281,6 +1277,7 @@ impl UnitCodegenConfig {
       .x86Features = 0,
       .wasmSimd = false,
       .emitSeenTable = false,
+      .mixedLink = false,
     };
     return cfg;
   }
@@ -1308,6 +1305,9 @@ pub owned struct OptOutputs {
   pub cachedBitcode: ByteBuf,
   /// Cross-module leaf records staged until Wasm encoding.
   pub wasmRecords: ByteBuf,
+  /// Link-local C definitions and small callers awaiting Vel exports.
+  pub cLeaves: ByteBuf,
+  pub pendingC: Vec<SsaFunction>,
   pub seenRecords: Vec<SeenRecord>,
 };
 
@@ -1323,6 +1323,8 @@ impl OptOutputs {
       .addressSignificant = Vec<ByteBuf>.new(a),
       .cachedBitcode = ByteBuf.new(a),
       .wasmRecords = ByteBuf.new(a),
+      .cLeaves = ByteBuf.new(a),
+      .pendingC = Vec<SsaFunction>.new(a),
       .seenRecords = Vec<SeenRecord>.new(a),
     };
     return out;
@@ -1823,17 +1825,25 @@ fn appendUniqueU32(list: &mut Vec<u32>, v: u32) -> Result<bool, AllocError> {
 }
 
 fn collectAddressTakenIn(
-  a: AllocRef,
+  direct: &mut Vec<bool>,
   typed: &TypedUnit,
   out: &mut Vec<u32>,
 ) -> Result<bool, AllocError> {
   exprs := typed.exprs.asSlice();
   // Direct call targets (`f(...)`) do not take `f`'s address; every other reference does.
-  direct := try Vec<bool>.zeroed(a, exprs.len);
+  direct.clear();
+  try direct.pushRepeated(false, exprs.len);
   directMut := direct.asMutSlice();
+  // Most function bodies contain few function references. Bound the
+  // second pass to the span that can actually contribute an address.
+  first := exprs.len;
+  end: usize = 0;
   i: usize = 0;
   while (i < exprs.len) {
-    if (exprs[i].kind == ExprKind.Call) {
+    if (exprs[i].kind == ExprKind.DeclRef && exprs[i].declKind == DeclKind.Function) {
+      if (first == exprs.len) { first = i; }
+      end = i + 1;
+    } else if (exprs[i].kind == ExprKind.Call) {
       callee := (usize)exprs[i].lhs;
       if (callee < exprs.len && exprs[callee].kind == ExprKind.DeclRef && exprs[callee].declKind == DeclKind.Function) {
         directMut[callee] = true;
@@ -1841,8 +1851,8 @@ fn collectAddressTakenIn(
     }
     i = i + 1;
   }
-  i = 0;
-  while (i < exprs.len) {
+  i = first;
+  while (i < end) {
     const ex := &exprs[i];
     if (ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function && !directMut[i] && ex.symIdent != U32_MAX) {
       _ := try appendUniqueU32(out, ex.symIdent);
@@ -1860,10 +1870,11 @@ pub fn collectAddressTakenFunctions(
   fileTyped: &TypedUnit,
 ) -> Result<Vec<u32>, AllocError> {
   out := Vec<u32>.new(a);
-  _ := try collectAddressTakenIn(a, fileTyped, &mut out);
+  direct := Vec<bool>.new(a);
+  _ := try collectAddressTakenIn(&mut direct, fileTyped, &mut out);
   bi: usize = 0;
   while (bi < bodies.len) {
-    _ := try collectAddressTakenIn(a, &bodies[bi].typed, &mut out);
+    _ := try collectAddressTakenIn(&mut direct, &bodies[bi].typed, &mut out);
     bi = bi + 1;
   }
   return .Ok(out);
@@ -1913,8 +1924,8 @@ fn symbolHashId(symbol: &[u8]) -> u32 {
 
 /// The callee-read name of `symbol`: the unit's identifier of the function defining it, else the
 /// identifier spelled `symbol`, else a flagged hash of the symbol.
-fn calleeReadName(symbol: &[u8], candSyms: &[ByteBuf], candNames: &[u32], idents: &IdentTable) -> u32 {
-  k := renameLookup(symbol, candSyms);
+fn calleeReadName(symbol: &[u8], candSyms: &[ByteBuf], slots: &[usize], candNames: &[u32], idents: &IdentTable) -> u32 {
+  k := renameLookup(symbol, candSyms, slots);
   if (k != USIZE_MAX) {
     return candNames[k];
   }
@@ -2041,23 +2052,13 @@ fn appendDump(dump: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
   return .Ok(true);
 }
 
-fn emitDirectFunction(
-  a: AllocRef,
-  function: &SsaFunction,
-  linkSymbol: &[u8],
-  exportedSymbol: &[u8],
-  localObjects: &[CDataObject],
-  isAarch64: bool,
-  isX86Linux: bool,
-  optLevel: Level,
-  localData: &mut Vec<LocalDataTemplate>,
-  localSymbols: &mut LocalNames,
-  errorDetail: &mut ByteBuf,
-  singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, emitSeen: bool, cov: &Coverage, base: ContentHash,
+fn emitNativeCode(
+  a: AllocRef, function: &SsaFunction, linkSymbol: &[u8], exportedSymbol: &[u8],
+  isAarch64: bool, isX86Linux: bool, optLevel: Level, errorDetail: &mut ByteBuf,
+  singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, seen: &[u8],
 ) -> Result<bool, AllocError> {
-  seen := emitSeen ? try Seen.makeSeenSymName(a, linkSymbol) : ByteBuf.new(a);
   if (isAarch64) {
-    match aarch64_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen.asBytes()) {
+    match aarch64_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen) {
       .Ok(emitted) => { try singleA64.functions.push(emitted); },
       .Err(err) => {
         match err {
@@ -2072,7 +2073,7 @@ fn emitDirectFunction(
       },
     };
   } else if (isX86Linux) {
-    match x86_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen.asBytes(), optLevel) {
+    match x86_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen, optLevel) {
       .Ok(emitted) => { try singleX86.functions.push(emitted); },
       .Err(err) => {
         match err {
@@ -2092,6 +2093,26 @@ fn emitDirectFunction(
     );
     return .Ok(true);
   }
+  return .Ok(false);
+}
+
+fn emitDirectFunction(
+  a: AllocRef,
+  function: &SsaFunction,
+  linkSymbol: &[u8],
+  exportedSymbol: &[u8],
+  localObjects: &[CDataObject],
+  isAarch64: bool,
+  isX86Linux: bool,
+  optLevel: Level,
+  localData: &mut Vec<LocalDataTemplate>,
+  localSymbols: &mut LocalNames,
+  errorDetail: &mut ByteBuf,
+  singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, emitSeen: bool, cov: &Coverage, base: ContentHash,
+) -> Result<bool, AllocError> {
+  seen := emitSeen ? try Seen.makeSeenSymName(a, linkSymbol) : ByteBuf.new(a);
+  if (try emitNativeCode(a, function, linkSymbol, exportedSymbol, isAarch64, isX86Linux, optLevel,
+    errorDetail, singleA64, singleX86, seen.asBytes())) { return .Ok(true); }
   if (emitSeen) {
     obj := try LD.makeSeenObject(a, seen.asBytes(), trackedDigest(cov, function, base));
     try addDirectObject(a, &obj, singleA64, singleX86, isAarch64, localData, localSymbols);
@@ -2102,6 +2123,26 @@ fn emitDirectFunction(
     li = li + 1;
   }
   return .Ok(false);
+}
+
+fn hasClosureOrEffectThunks(body: &TypedBody) -> bool {
+  const typed := &body.typed;
+  return typed.lambdas.len() > 0 || typed.effectThunks.len() > 0 || typed.effectCombs.len() > 0
+        || typed.fnThunks.len() > 0 || typed.heapEffectAllocs.len() > 0 || typed.heapClosureAllocs.len() > 0;
+}
+
+// Keep cache hits conservative. Drop glue can be synthesized even if
+// the parent has no closures and its own drop plan is empty. See
+// lowerDropGlueFunctions in lang.lower_ssa.synth.
+fn hasSyntheticFunctions(body: &TypedBody) -> bool {
+  if (body.dropPlan.hasAnyDrops || hasClosureOrEffectThunks(body)
+    || body.typed.stmtExprNodes.len() != 0 || body.typed.matchBindings.len() != 0
+    || body.typed.matchExprs.len() != 0) { return true; }
+  const exprs := body.typed.exprs.asSlice();
+  for (i: usize = 0; i < exprs.len; i++) {
+    if (exprs[i].kind == ExprKind.DropInPlace) { return true; }
+  }
+  return false;
 }
 
 /// Emit closure, effect and destructor thunks with the parent so cached bodies remain
@@ -2347,6 +2388,39 @@ pub fn importScalarOps(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
     || (cfg.backend == UnitBackend.Wasm && target.id() == Id.Wasm32UnknownUnknown));
 }
 
+// Defer only externally visible C functions with a single unresolved call
+// symbol and no local data. Their code can be emitted after module compilation
+// without retaining a parser, remapping internal symbols or compiling twice.
+fn externalCaller(f: &SsaFunction, defined: &[ByteBuf], slots: &[usize]) -> bool {
+  if (f.heldCount() > 320 || f.hasIndirectBranch() || f.hasReturnsTwice() || f.symbolCount() != 1
+    || renameLookup(f.symbolName(0), defined, slots) != USIZE_MAX) { return false; }
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i);
+    if (!inst.removed) {
+      if let Operation.Call { symbol, .. } = inst.operation { return symbol == 0; }
+    }
+  }
+  return false;
+}
+
+pub fn finishMixedCallers(
+  a: AllocRef, unit: &mut CompiledUnit, records: &[u8], target: &CTarget, errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const arm := target.id() == Id.Aarch64AppleDarwin;
+  const skipped := Skipped.none(a);
+  empty: &[DataObject] = { .ptr = nullptr, .len = 0 };
+  while (unit.opt.pendingC.len() != 0) {
+    f := match unit.opt.pendingC.pop() { .Some(fnBody) => fnBody, .None => { break; } };
+    if (records.len != 0) { _ := try WI.inlineImports(a, &mut f, records); }
+    _ := try ssa_pipeline.prepareWithData(&mut f, Level.O3, &skipped, false, false,
+      empty, empty, arm ? SsaTarget.Neon : SsaTarget.X86);
+    const name := f.name();
+    if (try emitNativeCode(a, &f, name, name, arm, !arm, Level.O3, errors,
+      &mut unit.a64Fragment, &mut unit.x86Fragment, "")) { return .Ok(false); }
+  }
+  return .Ok(true);
+}
+
 fn addSharedTables(a: AllocRef, f: &SsaFunction, localRo: &mut Vec<DataObject>, tables: &[DataObject]) -> Result<bool, AllocError> {
   for (ti: usize = 0; ti < tables.len; ti++) {
     const table := &tables[ti];
@@ -2389,6 +2463,8 @@ fn emitUnitWhole<'a>(
   mode: LanguageMode,
   target: &CTarget,
   declSess: &DeclSession,
+  persist: &mut PersistCache,
+  modeHash: ContentHash,
   bodyCache: &mut BodyCacheStore,
   embedPool: &EmbedPool,
   idents: &IdentTable,
@@ -2446,9 +2522,15 @@ fn emitUnitWhole<'a>(
       try nativeImports.pushBytes(dep.inlineBodies.asBytes());
     }
   }
-  cands := Vec<InlineCandidate>.new(a);
-  infos := Vec<WholeUnitFn>.new(a);
-  candSyms := Vec<ByteBuf>.new(a);
+  // InlineCandidate owns a full SSA function. Count live definitions so
+  // vector growth never copies those records or reserves for unused headers.
+  needed: usize = 0;
+  for (i: usize = 0; i < fnSpecs.len; i++) {
+    if (fnNeeded[i]) { needed++; }
+  }
+  cands := try Vec<InlineCandidate>.withCapacity(a, needed);
+  infos := try Vec<WholeUnitFn>.withCapacity(a, needed);
+  candSyms := try Vec<ByteBuf>.withCapacity(a, cfg.enableInline ? needed : 0);
   candNames := Vec<u32>.new(a);
   cLowerStage: &[u8] = "c-lower";
   unitFacts := try LS.linkFactsOf(a, decls);
@@ -2518,7 +2600,7 @@ fn emitUnitWhole<'a>(
       isAddrTaken := containsU32(addrTakenIds.asSlice(), fs.name);
       if (cfg.enableInline) {
         try candSyms.push(try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()));
-        if (!stageSsa) { try candNames.push(fs.name); }
+        if (!stageSsa && (!bodyCache.discardTemplates || cfg.emitSeenTable)) { try candNames.push(fs.name); }
       }
       emptyName: &[u8] = "";
       fnMoved := replace<SsaFunction>(&mut lowered.function, try SsaFunction.new(a, emptyName, 64));
@@ -2542,6 +2624,7 @@ fn emitUnitWhole<'a>(
 
   // 2. Inline across the unit (Tarjan SCC bottom-up) and publish every function's digests.
   n := cands.len();
+  candIndex := try renameIndex(a, candSyms.asSlice());
   if (cfg.enableInline && n > 0) {
     candSymSlice := candSyms.asSlice();
     candsMut := cands.asMutSlice();
@@ -2552,7 +2635,7 @@ fn emitUnitWhole<'a>(
         ptrs := objs[oi].pointers.asSlice();
         pi: usize = 0;
         while (pi < ptrs.len) {
-          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice);
+          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice, candIndex.asSlice());
           if (k != USIZE_MAX) {
             candsMut[k].addressTaken = true;
           }
@@ -2567,7 +2650,7 @@ fn emitUnitWhole<'a>(
         ptrs := objs[oi].pointers.asSlice();
         pi: usize = 0;
         while (pi < ptrs.len) {
-          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice);
+          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice, candIndex.asSlice());
           if (k != USIZE_MAX) {
             candsMut[k].addressTaken = true;
           }
@@ -2582,7 +2665,7 @@ fn emitUnitWhole<'a>(
         ptrs := objs[oi].pointers.asSlice();
         pi: usize = 0;
         while (pi < ptrs.len) {
-          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice);
+          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice, candIndex.asSlice());
           if (k != USIZE_MAX) {
             candsMut[k].addressTaken = true;
           }
@@ -2600,7 +2683,7 @@ fn emitUnitWhole<'a>(
         ptrs := lobjs[li2].data.pointers.asSlice();
         pi: usize = 0;
         while (pi < ptrs.len) {
-          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice);
+          k := renameLookup(ptrs[pi].symbol.asBytes(), candSymSlice, candIndex.asSlice());
           if (k != USIZE_MAX) {
             candsMut[k].addressTaken = true;
           }
@@ -2616,8 +2699,7 @@ fn emitUnitWhole<'a>(
     bi: usize = 0;
     while (bi < bodies.len) {
       typed := &bodies[bi].typed;
-      if (typed.lambdas.len() > 0 || typed.effectThunks.len() > 0 || typed.effectCombs.len() > 0
-        || typed.fnThunks.len() > 0 || typed.heapEffectAllocs.len() > 0 || typed.heapClosureAllocs.len() > 0) {
+      if (hasClosureOrEffectThunks(&bodies[bi])) {
         exs := typed.exprs.asSlice();
         ei: usize = 0;
         while (ei < exs.len) {
@@ -2707,7 +2789,7 @@ fn emitUnitWhole<'a>(
       for (j: usize = 0; j < objs.len; j++) {
         const obj := &objs[j];
         const data := &obj.data;
-        if (obj.immutableRelocations && obj.isInternalLinkage && !obj.isZeroFill && data.readonly
+        if (obj.isInternalLinkage && !obj.isZeroFill && data.readonly
           && !data.framed && !data.local && !data.exported && data.pointers.len() == 0
           && data.image.len() >= 256 && data.image.len() <= 4096) {
           try sharedTables.push(try copyDataObject(a, data));
@@ -2720,6 +2802,8 @@ fn emitUnitWhole<'a>(
   reverse<InlineCandidate>(cands.asMutSlice());
   reverse<WholeUnitFn>(infos.asMutSlice());
   if (stageSsa) { try opt.llvmFunctions.reserve(n); }
+  else if (isAarch64) { try a64Frag.functions.reserve(n); }
+  else if (isX86Linux) { try x86Frag.functions.reserve(n); }
 
   noConsts: &[ConstInitBinding] = { .ptr = nullptr, .len = 0 };
   ifaceHashes := (stageSsa || bodyCache.discardTemplates) ? Vec<IfaceHashBinding>.new(a) : try buildIfaceHashBindings(a, &declSess.interfaces);
@@ -2729,6 +2813,15 @@ fn emitUnitWhole<'a>(
     .calleeSsas = calleeBindings.asSlice(),
     .ifaceHashes = ifaceHashes.asSlice(),
   };
+  const reuse := !stageSsa && cfg.enableInline && !cfg.emitDebug && !cfg.emitSeenTable
+    && bodyCache.discardTemplates && !bodyCache.disableCache && persist.isEnabled() && (isAarch64 || isX86Linux);
+  seed := reuse ? OC.prefix(modeHash, isAarch64, cfg.optLevel, cfg.x86Features, fileRoObjects) : ContentHash.stream();
+  if (reuse) {
+    seed.appendByte(1);
+    const tables := sharedTables.asSlice();
+    seed.appendWord((u64)tables.len, 8);
+    for (i: usize = 0; i < tables.len; i++) { OC.object(&mut seed, &tables[i]); }
+  }
   emitFailed := false;
   llvmThunks := Vec<ByteBuf>.new(a);
   ci: usize = 0;
@@ -2743,6 +2836,15 @@ fn emitUnitWhole<'a>(
     };
     fs := &fnSpecs[info.specIndex];
     bIdx := fs.bodyIndex;
+    const cInput := cfg.mixedLink && cov.modulePath.len() == 0;
+    const external := fs.binding == SymbolBinding.External && fs.exportedSymbol.len() != 0
+      && sameBytes(fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes());
+    if (cInput && external && opt.pendingC.len() < 32 && info.localObjects.len() == 0
+      && externalCaller(&cand.function, candSyms.asSlice(), candIndex.asSlice())) {
+      try opt.pendingC.push(replace(&mut cand.function, try SsaFunction.new(a, "", 64)));
+      ci++;
+      continue;
+    }
     const summarize := scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
       cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
       && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
@@ -2826,6 +2928,7 @@ fn emitUnitWhole<'a>(
           baseName := calleeReadName(
             cd.symbol.asBytes(),
             candSyms.asSlice(),
+            candIndex.asSlice(),
             candNames.asSlice(),
             idents
           );
@@ -2848,8 +2951,39 @@ fn emitUnitWhole<'a>(
     // A wrapper with a register pair may have just absorbed an aggregate
     // producer. Run promotion before applying the compact-record budget.
     const pair := !cand.function.secondResultKind.isUnit();
+    const mixedLeaf := cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC);
     const nativeLeaf := nativeOps && !cand.internal && cand.hint != InlineHint.Never &&
-      !decls[fs.declId].isExportC && cand.function.heldCount() <= (pair ? 320 : 128) && !cand.function.hasIndirectBranch();
+      (mixedLeaf || !decls[fs.declId].isExportC) && cand.function.heldCount() <= (pair ? 320 : 128) && !cand.function.hasIndirectBranch();
+    // A fragment cannot replace a public summary or reproduce synthetic
+    // functions owned by the source body but absent from its SSA digest.
+    saved := Option<Key128>.None;
+    if (reuse && !summarize && !nativeLeaf && ci < opt.inlineDecisions.len() && OC.eligible(&cand.function)) {
+      if (!hasSyntheticFunctions(&bodies[bIdx])) {
+        localSeed := seed;
+        const objs := info.localObjects.asSlice();
+        localSeed.appendWord((u64)objs.len, 8);
+        for (j: usize = 0; j < objs.len; j++) {
+          OC.object(&mut localSeed, &objs[j].data);
+          localSeed.appendWord(objs[j].size, 8);
+          localSeed.appendByte(objs[j].isZeroFill ? 1 : 0);
+          localSeed.appendByte(objs[j].isInternalLinkage ? 1 : 0);
+          localSeed.appendByte(objs[j].seen ? 1 : 0);
+          localSeed.appendByte(objs[j].immutableRelocations ? 1 : 0);
+        }
+        saved = OC.machineKey(localSeed, &cand.function, opt.inlineDecisions.asSlice()[ci].postDigest,
+          fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes());
+        if let .Some(id) = saved {
+          if let .Some(code) = persist.optimizedBody(id) {
+            for (j: usize = 0; j < objs.len; j++) { _ := try localSymbols.add(a, objs[j].data.symbol.asBytes()); }
+            if (isAarch64) { try appendA64Fragment(a, a64Frag, try decodeA64(a, code), localSymbols, true); }
+            else { try appendX86Fragment(a, x86Frag, try decodeX86(a, code), localSymbols, true); }
+            bodyCache.bodiesReplayed++;
+            ci++;
+            continue;
+          }
+        }
+      }
+    }
     if (summarize || nativeLeaf || Type.isVariant(&cached, .Miss)) {
       blockTags := Vec<u32>.new(a);
       if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, cfg.optLevel != Level.O0)) {
@@ -2877,13 +3011,14 @@ fn emitUnitWhole<'a>(
         isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
       );
       const simple := summarize && try recordScalarLeaf(a, iface, &cand.function);
-      if (nativeLeaf && !simple && eligibleInlineBody(iface, &cand.function)) {
+      if (nativeLeaf && !simple && (mixedLeaf || eligibleInlineBody(iface, &cand.function))) {
         // Dead temporaries still occupy SSA numbers. Reclaim them before
         // deciding whether the byte-sized value namespace is sufficient.
         if (pair && cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
           _ := try cand.function.pack();
         }
-        _ := try WI.record(a, &mut iface.inlineBodies, &cand.function);
+        if (cInput) { _ := try WI.record(a, &mut opt.cLeaves, &cand.function); }
+        else { _ := try WI.record(a, &mut iface.inlineBodies, &cand.function); }
       }
     }
     match cached {
@@ -2929,6 +3064,10 @@ fn emitUnitWhole<'a>(
             errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice());
         }
         if (!failed && bodyCache.discardTemplates) {
+          if let .Some(id) = saved {
+            code := isAarch64 ? try singleA64.encode() : try singleX86.encode();
+            _ := try persist.storeOptimizedBody(id, code.asBytes());
+          }
           bodyCache.bodiesRun += 1;
           bodyCache.fragmentsEmitted += 1;
           if (isAarch64) { try appendA64Fragment(a, a64Frag, singleA64, localSymbols, true); }
@@ -3012,7 +3151,7 @@ fn emitUnitWhole<'a>(
   // 5. fragment_icf (§6.2 item 11): content-name the unit's internal functions, mark the ones whose
   // address is taken as address-significant, and fold identical address-insignificant ones.
   if (cfg.icf && !stageSsa && !emitFailed) {
-    unitFile := defaultUnitFile(unit);
+    prefix := contentSymbolPrefix(defaultUnitFile(unit));
     from := Vec<ByteBuf>.new(a);
     to := Vec<ByteBuf>.new(a);
     addrSig := AddressSignificance.none(a);
@@ -3020,7 +3159,7 @@ fn emitUnitWhole<'a>(
     while (si < fnSpecs.len) {
       fs := &fnSpecs[si];
       if (fnNeeded[si] && (fs.binding == SymbolBinding.Local || fnAsLocal[si])) {
-        content := try contentSymbolFor(a, unitFile, fs.linkSymbol.asBytes());
+        content := try contentSymbolFromPrefix(a, prefix, fs.linkSymbol.asBytes());
         if (containsU32(addrTakenIds.asSlice(), fs.name)) {
           _ := try addrSig.add(content.asBytes());
           try opt.addressSignificant.push(try ByteBuf.fromSlice(a, idents.spelling(fs.name)));
@@ -3033,9 +3172,10 @@ fn emitUnitWhole<'a>(
     fromS := from.asSlice();
     toS := to.asSlice();
     locals := localSymbols.forRename();
+    localIndex := try renameIndex(a, fromS);
     li: usize = 0;
     while (li < locals.len) {
-      k := renameLookup(locals[li].asBytes(), fromS);
+      k := renameLookup(locals[li].asBytes(), fromS, localIndex.asSlice());
       if (k != USIZE_MAX) {
         locals[li] = try ByteBuf.fromSlice(a, toS[k].asBytes());
       }
@@ -4206,6 +4346,8 @@ fn compileParsedUnit<'a>(
       mode,
       target,
       declSess,
+      persist,
+      modeHash,
       bodyCache,
       embedPool,
       idents,

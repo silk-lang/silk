@@ -33,3 +33,29 @@ bash examples/bench/x86/check.sh -march=x86-64-v3
 ```
 
 The C reference checks 46 Vel functions on multiple input patterns, starting offsets and lengths. It compares strided writes against a reference buffer. For reductions it uses read-only buffers and inaccessible pages to catch writes and reads past the end. This check needs GCC.
+
+## Mixed Vel and C calls
+
+Vel calls a C helper 20 million times, then C calls a Vel export 20 million
+times. By default, each call consumes the previous result. Pass `sum` to
+apply the same helpers to independent inputs and accumulate their results.
+Each run checks both directions against the same reference checksum and
+exits with status zero on success.
+
+```bash
+src=examples/bench/x86/interop
+mkdir -p "$OUT"
+"$VEL" --backend=direct -O3 --root "$src" --stdlib stdlib --no-cache \
+  "$src/main.vel" "$src/api.c" -o "$OUT/interop"
+time "$OUT/interop"
+time "$OUT/interop" sum
+objdump -d --disassemble=v_loop "$OUT/interop"
+objdump -d --disassemble=c_loop "$OUT/interop"
+objdump -d --disassemble=v_sum "$OUT/interop"
+objdump -d --disassemble=c_sum "$OUT/interop"
+```
+
+Look for arithmetic inside all four loops. The calls to `c_leaf` and `hook`
+should disappear, while the exported definitions remain available to other
+callers. When comparing revisions, time the executables separately from
+compilation and check the exit status on every run.

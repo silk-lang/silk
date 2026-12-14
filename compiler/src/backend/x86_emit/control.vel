@@ -1745,6 +1745,49 @@ fn emitSwitchJmpReg(em: &mut xst.Emitter, reg: u8, blockIdx: usize) -> Result<bo
   return .Ok(true);
 }
 
+// A sparse switch with one shared destination is a set membership test.
+// Keep a single high outlier as a compare. The unsigned guard is essential
+// because x86 BT wraps its register index modulo 64.
+fn emitSwitchMask(
+  em: &mut xst.Emitter, reg: u8, bits: usize, cases: &[u64], edges: &[Edge], nextBlk: usize,
+) -> Result<bool, AllocError> {
+  if (cases.len < 5 || cases.len > 65 || edges[0].arguments.len() != 0
+    || bits > 64 || reg == enc.r10()) { return .Ok(false); }
+  const hit := edges[1].block;
+  const miss := edges[0].block;
+  mask: u64 = 0;
+  high: u64 = 0;
+  for (i: usize = 0; i < cases.len; i++) {
+    if (edges[i + 1].block != hit || edges[i + 1].arguments.len() != 0) { return .Ok(false); }
+    const value := xst.maskBits(cases[i], bits);
+    if (value >= 64) {
+      if (high != 0 || value > 2147483647 || cases.len < 6) { return .Ok(false); }
+      high = value;
+    } else { mask |= 1ULL << value; }
+  }
+  // Reject indices above the highest set bit before materializing the mask.
+  // At most one case is a high outlier, so at least one low bit is set.
+  const limit := 64 - (i32)__builtin_clzll(mask);
+  if (high != 0) {
+    em.lastCmpStartOff = em.code.len();
+    if (bits <= 32) { try enc.aluRi32(&mut em.code, Alu.Cmp, reg, (i32)high); }
+    else { try enc.aluRi64(&mut em.code, Alu.Cmp, reg, (i32)high); }
+    em.lastCmpEndOff = em.code.len();
+    try xst.emitJccBlock(em, enc.ccE(), hit);
+  }
+  em.lastCmpStartOff = em.code.len();
+  if (bits <= 32) { try enc.aluRi32(&mut em.code, Alu.Cmp, reg, limit); }
+  else { try enc.aluRi64(&mut em.code, Alu.Cmp, reg, limit); }
+  em.lastCmpEndOff = em.code.len();
+  try xst.emitJccBlock(em, enc.ccAe(), miss);
+  try enc.movImm64(&mut em.code, enc.r10(), mask);
+  try enc.btRr64(&mut em.code, enc.r10(), reg);
+  if (hit == nextBlk) { return xst.emitJccBlock(em, enc.ccAe(), miss); }
+  try xst.emitJccBlock(em, enc.ccB(), hit);
+  if (miss != nextBlk) { try xst.emitJmpBlock(em, miss); }
+  return .Ok(true);
+}
+
 fn emitSwitchTable(
   em: &mut xst.Emitter,
   function: &SsaFunction,
@@ -2741,6 +2784,27 @@ fn emitBranchLatchAdd(em: &mut xst.Emitter, latchAdd: xst.LatchInPlace, side: u8
   return .Ok(true);
 }
 
+// A countdown often tests old != step before passing old - step back
+// to the loop header. Subtracting sets ZF for exactly this test. Require
+// the same operands and a backedge with no remaining copies to emit.
+fn countdownBackedge(em: &xst.Emitter, function: &SsaFunction, fusedCmp: usize, latch: xst.LatchInPlace, edge: &Edge) -> bool {
+  if (fusedCmp == ~(usize)0 || latch.selfLoopPreInc || latch.aluOp != Alu.Sub || latch.imm == -2147483648) { return false; }
+  const ops := function.operandsOf(latch.instIdx);
+  const cmp := function.operandsOf(fusedCmp);
+  if let Operation.Compare { predicate } = function.instructionRef(fusedCmp).operation {
+    if (predicate != (latch.branchSide == 0 ? Predicate.Ne : Predicate.Eq)) { return false; }
+    if (!((cmp[0] == ops[0] && cmp[1] == ops[1]) || (cmp[1] == ops[0] && cmp[0] == ops[1]))) { return false; }
+  } else { return false; }
+  const args := edge.arguments.asSlice();
+  const params := function.block(edge.block).parameters.asSlice();
+  for (i: usize = 0; i < args.len; i++) {
+    if (args[i] == latch.resVal) {
+      return params[i] == ops[0] && !xval.hasEffectiveEdgeCopies(em, function, edge);
+    }
+  }
+  return false;
+}
+
 // Emits `blockIdx`'s terminator, returning `true` iff every emitted path ends in an unconditional
 // terminator (`jmp`/`ret`/`ud2`/`jmp *reg`) and CANNOT fall through into `nextBlk`.
 pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, nextBlk: usize, naked: bool, fusedCmp: usize, retInRax: bool, latchAdd: xst.LatchInPlace) -> Result<bool, AllocError> {
@@ -3074,6 +3138,9 @@ pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, n
           hoistedPreCmp = true;
         }
       }
+      const countdown := latchAdd.instIdx != ~(usize)0 && latchAdd.branchSide < 2
+        && edges[1 - (usize)latchAdd.branchSide].block == nextBlk
+        && countdownBackedge(em, function, fusedCmp, latchAdd, &edges[(usize)latchAdd.branchSide]);
       trueCc := enc.ccNe();
       if (fusedCmp != ~(usize)0) {
         const cmpInst := function.instructionRef(fusedCmp);
@@ -3083,7 +3150,15 @@ pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, n
         const cmpOps := function.operandsOf(fusedCmp);
         match cmpInst.operation {
           Operation.Compare { predicate } => {
-            if (function.value(cmpOps[0]).kind.isFloat()) {
+            if (countdown) {
+              em.lastCmpStartOff = em.code.len();
+              try emitBranchLatchAdd(em, latchAdd, latchAdd.branchSide);
+              em.lastCmpEndOff = em.code.len();
+              trueCc = latchAdd.branchSide == 0 ? enc.ccNe() : enc.ccE();
+              em.flagsVal = none();
+              em.cmpFlagsVal = none();
+              em.cmpOpsLhs = none();
+            } else if (function.value(cmpOps[0]).kind.isFloat()) {
               em.lastCmpStartOff = ~(usize)0;
               em.lastCmpEndOff = ~(usize)0;
               trueCc = try xarith.emitScalarFloatCmpFlags(em, function, predicate, cmpOps[0], cmpOps[1]);
@@ -3143,12 +3218,14 @@ pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, n
       em.lastSpillGpVal = none();
       em.lastSpillUnsaved = false;
       const falseCc := enc.invertCc(trueCc);
-      if (latchAdd.instIdx != ~(usize)0 && latchAdd.selfLoopPreInc) {
+      // Both paths update the counter before branching. Undo the update
+      // on exit so downstream uses and edge copies still see the old value.
+      if (countdown || (latchAdd.instIdx != ~(usize)0 && latchAdd.selfLoopPreInc)) {
         const backSide := latchAdd.branchSide;
         const exitSide: usize = ((backSide == 0) ? ((usize)1) : ((usize)0));
         const backCc := ((backSide == 0) ? (trueCc) : (falseCc));
         const invAlu := ((latchAdd.aluOp == Alu.Add) ? (Alu.Sub) : (Alu.Add));
-        try xst.emitJccBlock(em, backCc, blockIdx);
+        try xst.emitJccBlock(em, backCc, edges[backSide].block);
         if (latchAdd.is64) {
           try enc.aluRi64(&mut em.code, invAlu, latchAdd.dstReg, latchAdd.imm);
         } else {
@@ -3225,6 +3302,9 @@ pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, n
       const cases := blk.cases.asSlice();
       if (try emitSwitchTable(em, function, blockIdx, swReg, blk.value, valKind.bits, cases, edges)) {
         return .Ok(true);
+      }
+      if (em.frame.level.isOptimized() && try emitSwitchMask(em, swReg, valKind.bits, cases, edges, nextBlk)) {
+        return .Ok(edges[0].block != nextBlk && edges[1].block != nextBlk);
       }
       // Emit case comparisons (preserving `swReg` across comparisons). Cases with no edge copies
       // jump straight to their target block without emitting a trampoline stub.

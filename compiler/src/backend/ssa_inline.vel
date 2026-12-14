@@ -43,6 +43,9 @@ import backend.ssa_function {
   none,
 }
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering
+import backend.ssa_control_flow
+import backend.ssa_dead_code
 import backend.ssa_verification as ssa_verification
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
@@ -2577,6 +2580,7 @@ fn evaluateModuleCallSite(
   calleeHint: InlineHint,
   addedStackBytes: u64,
   budget: &InlineBudget,
+  specializeNative: bool,
   specializeWrapper: bool,
   specializeState: bool,
 ) -> ModuleCallEval {
@@ -2629,6 +2633,15 @@ fn evaluateModuleCallSite(
     }
     if (callBlk < loopBlocks.len && loopBlocks[callBlk]) {
       thresh = thresh + budget.loopBonus;
+      // Keep native loop specialization within the caller growth limit,
+      // and only duplicate small, non-escaping local helpers. Single-use
+      // helpers already received their own bonus above.
+      if (specializeNative && !sameScc && candidates[calleeIdx].internal
+        && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] >= 2 && callSiteCounts[calleeIdx] <= 8
+        && calleeHeld <= budget.smallCalleeInstructions
+        && callerHeld + calleeHeld <= budget.maxCallerInstructions) {
+        thresh += 140;
+      }
     }
     if (calleeRef.blockCount() == 1) {
       thresh = thresh + budget.singleBlockBonus;
@@ -2637,12 +2650,36 @@ fn evaluateModuleCallSite(
       thresh = thresh + 40;
     }
     const ops := callerRef.operandsOf(instId);
-    oi: usize = 0;
-    while (oi < ops.len) {
-      if (callerRef.isConstant(ops[oi])) {
-        thresh = thresh + budget.constantArgBonus;
+    constants: usize = 0;
+    for (oi: usize = 0; oi < ops.len; oi++) {
+      if (callerRef.isConstant(ops[oi])) { constants++; }
+    }
+    thresh += (i64)constants * budget.constantArgBonus;
+    // A tiny wrapper that fixes several arguments can eliminate branches
+    // and capture constant addresses in a pointer-returning implementation.
+    if (specializeNative && constants >= 2 && callerHeld <= 4 && !sameScc
+      && candidates[calleeIdx].internal && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] <= 2
+      && calleeRef.result.isAddress() && calleeHeld <= 160 && cost <= 800
+      && callerHeld + calleeHeld <= budget.maxCallerInstructions && cost > thresh) {
+      thresh = cost;
+    }
+    // Direct native speed builds have no second inliner. Expose bounded
+    // pointer-returning leaves at both -O2 and -O3 for load forwarding.
+    if (budget.smallCalleeInstructions > 0 && callerRef.addressBits == 64
+      && cost > thresh && !sameScc && candidates[calleeIdx].internal
+      && !addrTaken[calleeIdx] && calleeHeld <= budget.smallCalleeInstructions
+      && callerHeld + calleeHeld <= budget.maxCallerInstructions) {
+      // Bound duplication of frequently used accessors across the unit.
+      if (calleeRef.result.isAddress() && cost <= thresh + 256 && callSiteCounts[calleeIdx] <= 64
+        && calleeIsLeaf(calleeRef)) {
+        thresh = cost;
       }
-      oi = oi + 1;
+      // A tiny loop helper often forwards fixed indices to several calls.
+      // Propagating them removes the argument moves on every iteration.
+      if (specializeNative && constants >= 2 && calleeHeld <= 32
+        && callBlk < loopBlocks.len && loopBlocks[callBlk]) {
+        thresh += 40;
+      }
     }
   }
   // Small native wrappers often return selected fields in registers. The
@@ -2716,6 +2753,64 @@ fn evaluateModuleCallSite(
     }
   }
   return (ModuleCallEval){ .reason = DeclineReason.Inlined, .slotBytes = slotBytes };
+}
+
+// A forced-inline dispatcher can look enormous until the caller fixes its
+// modes. Only retry size decisions for small wrappers on the native speed
+// path. The original safety checks and the stack budget still apply.
+fn callsLargeDispatcher(caller: &SsaFunction, index: &[usize], candidates: &[InlineCandidate]) -> bool {
+  for (i: usize = 0; i < caller.instructionCount(); i++) {
+    const inst := caller.instructionRef(i);
+    if (inst.removed) { continue; }
+    if let Operation.Call { symbol, .. } = inst.operation {
+      const idx := findCandidateBySymbol(index, candidates, caller.symbolName(symbol));
+      if (idx != NO_INDEX && candidates[idx].hint == InlineHint.Always && candidates[idx].internal
+        && candidates[idx].function.heldCount() > 256) { return true; }
+    }
+  }
+  return false;
+}
+
+fn modeArgument(caller: &SsaFunction, value: u64) -> bool {
+  const k := caller.kindOf(value);
+  return k.isInteger() && evalConstArgBits(caller, value, 4).ok;
+}
+
+fn canSpecializeModes(caller: &SsaFunction, instId: usize, callee: &SsaFunction, budget: &InlineBudget, size: usize) -> bool {
+  // Reserve half the caller budget for the specialized body. Retrying
+  // near the hard cap pays for cloning and folding only to reject the splice.
+  if (caller.heldCount() > budget.maxCallerInstructions / 2 || callee.heldCount() > budget.maxCallerInstructions
+    || callee.blockCount() < 4) { return false; }
+  const ops := caller.operandsOf(instId);
+  count: usize = 0;
+  for (i: usize = 0; i < ops.len; i++) {
+    if (modeArgument(caller, ops[i])) { count++; }
+  }
+  // Charge each known mode for at most a quarter of the caller budget.
+  // Large dispatchers need more constants to justify the extra work.
+  return count >= (size <= 8 ? 2 : 4) && callee.heldCount() <= count * (budget.maxCallerInstructions / 4);
+}
+
+// Substitute only on a private clone. Other call sites may use different
+// constants or dynamic arguments. Never renumber a body with trap origins.
+fn specializeModes(a: AllocRef, caller: &SsaFunction, instId: usize, f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const ops := caller.operandsOf(instId);
+  sub := try fillVec<u64>(a, f.valueCount(), none());
+  for (i: usize = 0; i < ops.len; i++) {
+    if (!modeArgument(caller, ops[i])) { continue; }
+    const arg := f.arguments.asSlice()[i];
+    const c := evalConstArgBits(caller, ops[i], 4);
+    const kind := f.kindOf(arg);
+    const v := try f.exactConstant(kind, c.low, c.high);
+    sub.asMutSlice()[(usize)arg] = v;
+  }
+  f.substitute(&mut sub);
+  graph := try SsaGraph.of(a, f);
+  _ := try ssa_value_numbering.number(f, &graph);
+  _ := try ssa_control_flow.simplify(f);
+  graph = try SsaGraph.of(a, f);
+  _ := try ssa_dead_code.eliminate(f, &graph);
+  return f.pack();
 }
 
 fn cloneModuleCallee(
@@ -2918,6 +3013,10 @@ pub fn inlineModuleWithWrappers(
       addedStackBytes: u64 = 0;
       const wrapper := specialize && !isCyclic && candidates.asSlice()[callerIdx].function.heldCount() <= 8;
       const localState := specialize && !isCyclic && hasLocalStateChain(&candidates.asSlice()[callerIdx].function);
+      const initialSize := candidates.asSlice()[callerIdx].function.heldCount();
+      const nativeSpeed := specialize && budget.smallCalleeInstructions > 0 && candidates.asSlice()[callerIdx].function.addressBits == 64;
+      const dispatch := nativeSpeed && !isCyclic && initialSize <= budget.smallCalleeInstructions * 2;
+      modeTrials: usize = 0;
       inlinedHere: usize = 0;
       depth: usize = 0;
 
@@ -2927,6 +3026,17 @@ pub fn inlineModuleWithWrappers(
       loopBlocks := Vec<bool>.new(a);
       needGraph := true;
       while (depth < budget.maxDepth) {
+        // A newly inlined wrapper can leave constant modes behind a
+        // select or a branch. Expose them before charging the next call.
+        if (dispatch && depth == 1 && candidates.asSlice()[callerIdx].trapOrigins.entries.len() == 0
+          && candidates.asSlice()[callerIdx].function.heldCount() <= budget.smallCalleeInstructions * 2
+          && callsLargeDispatcher(&candidates.asSlice()[callerIdx].function, index, candidates.asSlice())) {
+          caller := &mut candidates.asMutSlice()[callerIdx].function;
+          graph := try SsaGraph.of(a, caller);
+          _ := try ssa_value_numbering.number(caller, &graph);
+          _ := try ssa_control_flow.simplify(caller);
+          needGraph = true;
+        }
         // Collect all non-removed direct call instructions in current caller.
         callInsts := Vec<usize>.new(a);
         {
@@ -3024,10 +3134,17 @@ pub fn inlineModuleWithWrappers(
             calleeHint,
             addedStackBytes,
             &budget,
+            nativeSpeed,
             wrapper && !calleeInCycle && depth < 2 && inlinedHere < 2,
             localState && !calleeInCycle && depth < 2 && inlinedHere < 6
           );
-          if (evalRes.reason != DeclineReason.Inlined) {
+          const retry := (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+            && dispatch && calleeHint == InlineHint.Always && !calleeInCycle && depth < 2 && modeTrials < 4
+            && candidates.asSlice()[calleeIdx].internal
+            && candidates.asSlice()[calleeIdx].trapOrigins.entries.len() == 0
+            && canSpecializeModes(&candidates.asSlice()[callerIdx].function, instId,
+              &candidates.asSlice()[calleeIdx].function, &budget, initialSize);
+          if (!retry && evalRes.reason != DeclineReason.Inlined) {
             decSlice := decisions.asMutSlice();
             _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc);
             ci = ci + 1;
@@ -3036,6 +3153,25 @@ pub fn inlineModuleWithWrappers(
 
           // Clone callee (needed to avoid aliasing `candidates[callerIdx]` and `candidates[calleeIdx]`).
           calleeCopy := try cloneModuleCallee(a, candidates.asSlice(), sccSnapshots.asSlice(), sameScc, snapPos, calleeIdx);
+          slotBytes := evalRes.slotBytes;
+          if (retry) {
+            modeTrials++;
+            const caller := &candidates.asSlice()[callerIdx].function;
+            const before := calleeCopy.heldCount();
+            _ := try specializeModes(a, caller, instId, &mut calleeCopy);
+            const after := calleeCopy.heldCount();
+            slotBytes = calleeStackBytes(&calleeCopy);
+            // Require a substantial reduction and charge the surviving
+            // instructions against the ordinary caller and stack limits.
+            if (after * 4 > before * 3 || after + caller.heldCount() > budget.maxCallerInstructions
+              || estimateCalleeCost(&calleeCopy) > budget.alwaysThreshold * 3
+              || addedStackBytes + slotBytes > budget.maxStackGrowthBytes) {
+              decSlice := decisions.asMutSlice();
+              _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc);
+              ci++;
+              continue;
+            }
+          }
           calleeTrapsCopy := try cloneModuleCalleeTraps(a, candidates.asSlice(), sccTrapSnapshots.asSlice(), sameScc, snapPos, calleeIdx);
 
           spliced := false;
@@ -3052,7 +3188,7 @@ pub fn inlineModuleWithWrappers(
             );
           }
           if (spliced) {
-            addedStackBytes = addedStackBytes + evalRes.slotBytes;
+            addedStackBytes = addedStackBytes + slotBytes;
             inlinedHere = inlinedHere + 1;
             totalInlined = totalInlined + 1;
             splicedInRound = true;

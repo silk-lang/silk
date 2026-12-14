@@ -92,3 +92,21 @@ produce the expected exit code. Compare two compilers with the same generator
 and host. On Linux and macOS, add `--resources` to report peak resident
 memory and CPU time separately for each compiler invocation. The peak includes
 process startup, which can dominate very small incremental builds.
+
+## Optimizing mixed Vel and C executables
+
+Pass both source files in the same `vel --backend=direct -O3` link to let
+Vel inline small, self-contained functions across the language boundary
+on x86-64 Linux and arm64 macOS. A Vel caller needs a matching imported
+C declaration. A C caller can use a `pub export fn` from Vel. The compiler
+checks the calling convention, types and target features before inlining.
+Edits to an imported C body invalidate cached Vel code even if the header
+stays unchanged.
+
+This optimization covers bounded leaf bodies. The reverse direction currently
+handles small external C callers with one unresolved callee and no local data.
+Prebuilt objects, debug builds and instrumented tests use ordinary calls.
+When `--emit-header` generates the header needed to compile C, only C callers
+can use cross-language inlining because Vel modules are compiled first.
+See the [mixed benchmark](../examples/bench/x86/README.md#mixed-vel-and-c-calls)
+for a runnable example.

@@ -50,7 +50,7 @@ import c.options {
 }
 import c.parser as Parser
 import c.parser { DeclSession, ParseUnitResult, ParserDiag }
-import c.persist_cache { CachedUnitFragment, PersistCache, makeNoOpBuildKey }
+import c.persist_cache { CachedUnitFragment, PersistCache, UnitInputStats, makeNoOpBuildKey }
 import c.predefs as Predefs
 import c.predefs { FeatureOverrideTable, PpFeatureFlags, PpMode }
 import c.preprocessor as PP
@@ -83,7 +83,11 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.fs as fs
 import std.io as io
-import std.mem.allocator { AllocRef }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.collections.slice as slice
+import std.sync.arc { Arc }
+import std.sync.atomic { AtomicUsize, Ordering }
+import std.mem.ops { Ordering as SortOrder }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.os.fs { FsError }
@@ -2818,22 +2822,8 @@ fn runLlvmBackend<'a>(
   return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
 }
 
-fn appendUniquePath(a: AllocRef, out: &mut Vec<ByteBuf>, raw: &[u8]) -> Result<bool, AllocError> {
-  if (raw.len == 0) {
-    return .Ok(true);
-  }
-  cur := out.asSlice();
-  i: usize = 0;
-  while (i < cur.len) {
-    if (sameBytes(cur[i].asBytes(), raw)) {
-      return .Ok(true);
-    }
-    i = i + 1;
-  }
-  try out.push(try ByteBuf.fromSlice(a, raw));
-  return .Ok(true);
-}
-
+// The local-name index already provides ordered, collision-checked
+// insertion and excludes empty strings. Watch paths need the same rules.
 fn collectUnitWatchedPaths(
   a: AllocRef,
   inputPath: &[u8],
@@ -2841,30 +2831,30 @@ fn collectUnitWatchedPaths(
   forcedSlice: &[ByteBuf],
   searchDirs: &[ByteBuf],
 ) -> Result<Vec<ByteBuf>, AllocError> {
-  out := Vec<ByteBuf>.new(a);
-  _ := try appendUniquePath(a, &mut out, inputPath);
+  out := CU.LocalNames.new(a);
+  _ := try out.add(a, inputPath);
   inDir := dirName(inputPath);
   dot: &[u8] = ".";
   if (inDir.len > 0 && !sameBytes(inDir, dot)) {
-    _ := try appendUniquePath(a, &mut out, inDir);
+    _ := try out.add(a, inDir);
   }
   deps := unit.dependencies.asSlice();
   i: usize = 0;
   while (i < deps.len) {
-    _ := try appendUniquePath(a, &mut out, deps[i].path.asBytes());
+    _ := try out.add(a, deps[i].path.asBytes());
     i = i + 1;
   }
   i = 0;
   while (i < forcedSlice.len) {
-    _ := try appendUniquePath(a, &mut out, forcedSlice[i].asBytes());
+    _ := try out.add(a, forcedSlice[i].asBytes());
     i = i + 1;
   }
   i = 0;
   while (i < searchDirs.len) {
-    _ := try appendUniquePath(a, &mut out, searchDirs[i].asBytes());
+    _ := try out.add(a, searchDirs[i].asBytes());
     i = i + 1;
   }
-  return .Ok(out);
+  return .Ok(out.take(a));
 }
 
 fn isX8664Target(tid: TargetId) -> bool {
@@ -2914,7 +2904,7 @@ fn computeUnitFlagsHash(
   x86Features: u64,
 ) -> ContentHash {
   stream := ContentHash.stream();
-  tag: &[u8] = "cc-unit-flags-v1";
+  tag: &[u8] = "cc-unit-flags-v3";
   stream.append(tag);
   stream.appendWord(paths.digest.high, 8);
   stream.appendWord(paths.digest.low, 8);
@@ -2980,11 +2970,31 @@ fn openPersistForDriver(
   return PersistCache.openDefaultWithExe(a, exePath);
 }
 
-/// Transferable shard of independent C translation units compiled on one worker thread.
+owned struct CWorkerTask {
+  index: usize,
+  path: ByteBuf,
+  size: u64,
+};
+
+fn compareWorkerTasks(left: &CWorkerTask, right: &CWorkerTask) -> SortOrder {
+  if (left.size > right.size) { return .Less; }
+  if (left.size < right.size) { return .Greater; }
+  if (left.index < right.index) { return .Less; }
+  if (left.index > right.index) { return .Greater; }
+  return .Equal;
+}
+
+// Published before spawn. The cursor is the only mutable field and the
+// parent consumes results by original input index after joining all workers.
+owned struct CWorkerQueue {
+  tasks: Vec<CWorkerTask>,
+  next: AtomicUsize,
+};
+
 owned struct CWorkerBatchSpec {
   alloc: AllocRef,
-  unitIndices: Vec<usize>,
-  inputPaths: Vec<ByteBuf>,
+  queue: Arc<CWorkerQueue>,
+  first: usize,
   targetId: TargetId,
   mode: LanguageMode,
   hosted: bool,
@@ -3028,7 +3038,7 @@ unsafe impl Send for CWorkerUnitResult {}
 
 owned struct CWorkerResultBatch {
   items: Vec<CWorkerUnitResult>,
-  stagedCaches: Vec<StagedDiskRecords>,
+  staged: StagedDiskRecords,
   oom: bool,
 };
 
@@ -3081,15 +3091,17 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
   declSession.features = spec.features;
   bodyCache := try BodyCacheStore.make(wa, false);
 
-  idxs := spec.unitIndices.asSlice();
-  ins := spec.inputPaths.asSlice();
+  bodyCache.discardTemplates = !session.sources.persist.isEnabled() || unitCfg.enableInline;
+  queue := spec.queue.get();
+  tasks := queue.tasks.asSlice();
   forcedSlice := spec.forcedIncludes.asSlice();
   predefsSlice := spec.predefs.asBytes();
-  out := try Vec<CWorkerUnitResult>.withCapacity(wa, idxs.len);
-  i: usize = 0;
-  while (i < idxs.len) {
-    uIdx := idxs[i];
-    inputPath := ins[i].asBytes();
+  out := Vec<CWorkerUnitResult>.new(wa);
+  while (true) {
+    ti := out.len() == 0 ? spec.first : queue.next.fetchAdd(1, Ordering.Relaxed);
+    if (ti >= tasks.len) { break; }
+    uIdx := tasks[ti].index;
+    inputPath := tasks[ti].path.asBytes();
     unitErr := ByteBuf.new(wa);
     unitHasErrors := false;
 
@@ -3248,16 +3260,10 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
         .errOut = unitErr,
       });
     }
-    i = i + 1;
-  }
-  staged := Vec<StagedDiskRecords>.new(wa);
-  taken := session.sources.persist.takeStaged();
-  if (taken.keys.len() > 0) {
-    try staged.push(taken);
   }
   return .Ok((CWorkerResultBatch){
     .items = out,
-    .stagedCaches = staged,
+    .staged = session.sources.persist.takeStaged(),
     .oom = false,
   });
 }
@@ -3268,7 +3274,7 @@ fn runCWorkerBatch(spec: CWorkerBatchSpec) -> CWorkerResultBatch {
     .Ok(rb) => rb,
     .Err(_) => (CWorkerResultBatch){
       .items = Vec<CWorkerUnitResult>.new(wa),
-      .stagedCaches = Vec<StagedDiskRecords>.new(wa),
+      .staged = StagedDiskRecords.empty(wa),
       .oom = true,
     },
   };
@@ -3365,7 +3371,7 @@ fn hydrateCachedUnitHit(
   hit: &CachedUnitFragment,
   useLlvm: bool,
   errOut: &mut ByteBuf,
-  allUnitWatched: &mut Vec<ByteBuf>,
+  allUnitWatched: &mut CU.LocalNames,
   compiledUnits: &mut Vec<CompiledUnit>,
   unitBitcodes: &mut Vec<ByteBuf>,
 ) -> Result<bool, AllocError> {
@@ -3375,7 +3381,7 @@ fn hydrateCachedUnitHit(
   hw := hit.watchedPaths.asSlice();
   hwi: usize = 0;
   while (hwi < hw.len) {
-    _ := try appendUniquePath(a, allUnitWatched, hw[hwi].asBytes());
+    _ := try allUnitWatched.add(a, hw[hwi].asBytes());
     hwi = hwi + 1;
   }
   cu := try CU.compiledUnitFromEncoded(
@@ -3401,7 +3407,7 @@ fn hydrateCachedUnitHit(
 }
 
 fn buildCWorkerBatches(
-  wa: AllocRef,
+  syncRef: SyncAllocRef,
   effective: usize,
   opts: &CcOptions,
   resolvedTarget: &CTarget,
@@ -3418,6 +3424,24 @@ fn buildCWorkerBatches(
   inputsSlice: &[ByteBuf],
   missSlice: &[usize],
 ) -> Result<Vec<CWorkerBatchSpec>, AllocError> {
+  wa := syncRef.asAllocRef();
+  tasks := try Vec<CWorkerTask>.withCapacity(wa, missSlice.len);
+  for (mi: usize = 0; mi < missSlice.len; mi++) {
+    index := missSlice[mi];
+    const path := &inputsSlice[index];
+    // File size is only a scheduling hint. Preprocessing owns diagnostics.
+    bytes: u64 = 0;
+    if (missSlice.len > effective) {
+      if let .Ok(meta) = fs.stat(wa, path.asStr()) { bytes = meta.size; }
+    }
+    try tasks.push((CWorkerTask){ .index = index, .size = bytes, .path = try ByteBuf.fromSlice(wa, path.asBytes()) });
+  }
+  if (missSlice.len > effective) {
+    slice.sortBy<CWorkerTask>(tasks.asMutSlice(), compareWorkerTasks);
+  }
+  queue := try Arc<CWorkerQueue>.new(syncRef, (CWorkerQueue){
+    .tasks = tasks, .next = AtomicUsize.new(effective),
+  });
   batches := try Vec<CWorkerBatchSpec>.withCapacity(wa, effective);
   bi: usize = 0;
   while (bi < effective) {
@@ -3450,8 +3474,8 @@ fn buildCWorkerBatches(
     }
     spec: CWorkerBatchSpec = {
       .alloc = wa,
-      .unitIndices = Vec<usize>.new(wa),
-      .inputPaths = Vec<ByteBuf>.new(wa),
+      .queue = queue.clone(),
+      .first = bi,
       .targetId = resolvedTarget.id(),
       .mode = opts.mode,
       .hosted = hosted,
@@ -3475,15 +3499,6 @@ fn buildCWorkerBatches(
     };
     try batches.push(spec);
     bi = bi + 1;
-  }
-  mi2: usize = 0;
-  while (mi2 < missSlice.len) {
-    uIdx := missSlice[mi2];
-    shard := mi2 % effective;
-    bMut := batches.asMutSlice();
-    try bMut[shard].unitIndices.push(uIdx);
-    try bMut[shard].inputPaths.push(try ByteBuf.fromSlice(wa, inputsSlice[uIdx].asBytes()));
-    mi2 = mi2 + 1;
   }
   return .Ok(batches);
 }
@@ -3513,7 +3528,7 @@ fn compileUnitsParallelInto(
   persist: &mut PersistCache,
   compiledUnits: &mut Vec<CompiledUnit>,
   unitBitcodes: &mut Vec<ByteBuf>,
-  allUnitWatched: &mut Vec<ByteBuf>,
+  allUnitWatched: &mut CU.LocalNames,
   errOut: &mut ByteBuf,
   hasErrors: &mut bool,
   anyTimeDependent: &mut bool,
@@ -3527,7 +3542,7 @@ fn compileUnitsParallelInto(
   // Inner scope ensures all `wa`-allocated batches and worker results drop before `syncAlloc` drops.
   {
     batches := match buildCWorkerBatches(
-      wa,
+      syncRef,
       effective,
       opts,
       resolvedTarget,
@@ -3566,7 +3581,7 @@ fn compileUnitsParallelInto(
         },
       };
       if (!parOom) {
-        // Spawn all `effective` worker shards on OS threads (8 MiB pthread stacks).
+        // Start each worker with one reserved input, then share the remaining tasks.
         while (true) {
           match batches.pop() {
             .Some(wb) => {
@@ -3591,26 +3606,36 @@ fn compileUnitsParallelInto(
           };
         }
         if (joinOk && allBatches.len() == effective) {
+          if (usePersist) {
+            runs := try Vec<StagedDiskRecords>.withCapacity(wa, effective);
+            for (j: usize = 0; j < allBatches.len(); j++) {
+              batch := &mut allBatches.asMutSlice()[j];
+              if (batch.oom) { parOom = true; break; }
+              try runs.push(replace<StagedDiskRecords>(&mut batch.staged, StagedDiskRecords.empty(wa)));
+            }
+            if (!parOom) {
+              if let .Err(_) = persist.mergeWorkers(runs.asSlice()) { parOom = true; }
+            }
+          }
           rbSlice := allBatches.asSlice();
+          // Avoid searching every worker batch once per translation unit.
+          owners := try Vec<usize>.withCapacity(a, inputsSlice.len);
+          offsets := try Vec<usize>.withCapacity(a, inputsSlice.len);
+          for (slot: usize = 0; slot < inputsSlice.len; slot++) {
+            try owners.push(USIZE_MAX);
+            try offsets.push(0);
+          }
           rbi: usize = 0;
           while (rbi < rbSlice.len) {
             if (rbSlice[rbi].oom) {
               parOom = true;
               break;
             }
-            scSlice := rbSlice[rbi].stagedCaches.asSlice();
-            sci: usize = 0;
-            while (sci < scSlice.len) {
-              match persist.mergeStaged(&scSlice[sci]) {
-                .Ok(_) => {},
-                .Err(_) => {
-                  parOom = true;
-                  break;
-                },
-              };
-              sci = sci + 1;
+            items := rbSlice[rbi].items.asSlice();
+            for (slot: usize = 0; slot < items.len; slot++) {
+              owners.asMutSlice()[items[slot].index] = rbi;
+              offsets.asMutSlice()[items[slot].index] = slot;
             }
-            if (parOom) { break; }
             rbi = rbi + 1;
           }
           if (!parOom) {
@@ -3633,22 +3658,8 @@ fn compileUnitsParallelInto(
                   },
                 };
               } else {
-                foundB := USIZE_MAX;
-                foundI := USIZE_MAX;
-                bi2: usize = 0;
-                while (bi2 < rbSlice.len && foundB == USIZE_MAX) {
-                  its := rbSlice[bi2].items.asSlice();
-                  ii3: usize = 0;
-                  while (ii3 < its.len) {
-                    if (its[ii3].index == uIdx) {
-                      foundB = bi2;
-                      foundI = ii3;
-                      break;
-                    }
-                    ii3 = ii3 + 1;
-                  }
-                  bi2 = bi2 + 1;
-                }
+                foundB := owners.asSlice()[uIdx];
+                foundI := offsets.asSlice()[uIdx];
                 if (foundB == USIZE_MAX) {
                   *hasErrors = true;
                 } else {
@@ -3691,7 +3702,7 @@ fn compileUnitsParallelInto(
                     ww := wr.watchedPaths.asSlice();
                     wwi: usize = 0;
                     while (wwi < ww.len) {
-                      match appendUniquePath(a, allUnitWatched, ww[wwi].asBytes()) {
+                      match allUnitWatched.add(a, ww[wwi].asBytes()) {
                         .Ok(_) => {},
                         .Err(_) => {
                           parOom = true;
@@ -3781,7 +3792,7 @@ fn compileUnitsSerialInto(
   bodyCache: &mut BodyCacheStore,
   compiledUnits: &mut Vec<CompiledUnit>,
   unitBitcodes: &mut Vec<ByteBuf>,
-  allUnitWatched: &mut Vec<ByteBuf>,
+  allUnitWatched: &mut CU.LocalNames,
   errOut: &mut ByteBuf,
   hasErrors: &mut bool,
   anyTimeDependent: &mut bool,
@@ -3913,7 +3924,7 @@ fn compileUnitsSerialInto(
             uw := unitWatched.asSlice();
             uwi: usize = 0;
             while (uwi < uw.len) {
-              _ := try appendUniquePath(a, allUnitWatched, uw[uwi].asBytes());
+              _ := try allUnitWatched.add(a, uw[uwi].asBytes());
               uwi = uwi + 1;
             }
           }
@@ -3945,7 +3956,7 @@ fn compileUnitsSerialInto(
           uw := unitWatched.asSlice();
           uwi: usize = 0;
           while (uwi < uw.len) {
-            _ := try appendUniquePath(a, allUnitWatched, uw[uwi].asBytes());
+            _ := try allUnitWatched.add(a, uw[uwi].asBytes());
             uwi = uwi + 1;
           }
         }
@@ -4469,7 +4480,9 @@ fn runCompileCommand(
     }
   }
   persist := try openPersistForDriver(a, usePersist, cacheDirBytes.asBytes(), absExeBytes.asBytes());
-  if (usePersist && persist.isEnabled() && plannedOutputs.len() > 0) {
+  // Only object builds can restore missing artifacts. The published-index
+  // probe already checked the complete watch list for ordinary links.
+  if (usePersist && persist.isEnabled() && plannedOutputs.len() > 0 && opts.action == CcAction.CompileObject) {
     match try persist.tryNoOpHit(noOpKey) {
       .Some(cachedErr) => {
         return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = cachedErr });
@@ -4482,6 +4495,7 @@ fn runCompileCommand(
   declSession := try DeclSession.make(a, false);
   declSession.features = featuresFromOptions(opts);
   bodyCache := try BodyCacheStore.make(a, false);
+  bodyCache.discardTemplates = !persist.isEnabled() || unitCfg.enableInline;
   _ := replace<PersistCache>(&mut session.sources.persist, persist);
 
   llvmFullLtoDebug := useLlvm && opts.lto == CcLto.Full && opts.debugLevel > 0;
@@ -4494,11 +4508,10 @@ fn runCompileCommand(
   missedIndices := Vec<usize>.new(a);
   noOuts: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
 
+  inputStats := UnitInputStats.new(a, inputsSlice.len > 1);
   pIdx: usize = 0;
   while (pIdx < inputsSlice.len) {
     if (canUseUnitCache) {
-      oneIn := Vec<ByteBuf>.new(a);
-      try oneIn.push(try ByteBuf.fromSlice(a, inputsSlice[pIdx].asBytes()));
       fk := try makeNoOpBuildKey(
         a,
         3U,
@@ -4508,11 +4521,11 @@ fn runCompileCommand(
         modeHash,
         predefsHash,
         unitFlagsHash,
-        oneIn.asSlice(),
+        inputsSlice[pIdx..pIdx + 1],
         noOuts
       );
       try unitFragKeys.push(fk);
-      match try session.sources.persist.tryLoadUnitFragment(fk) {
+      match try session.sources.persist.tryLoadUnitFragmentInBatch(fk, &mut inputStats) {
         .Some(cached) => {
           hIdx := cachedHits.len();
           try cachedHits.push(cached);
@@ -4539,7 +4552,7 @@ fn runCompileCommand(
 
   compiledUnits := try Vec<CompiledUnit>.withCapacity(a, inputsSlice.len);
   unitBitcodes := try Vec<ByteBuf>.withCapacity(a, inputsSlice.len);
-  allUnitWatched := Vec<ByteBuf>.new(a);
+  allUnitWatched := CU.LocalNames.new(a);
   errOut := ByteBuf.new(a);
   hasErrors := false;
   anyTimeDependent := false;
@@ -4669,25 +4682,26 @@ fn runCompileCommand(
         fsLoaded := session.sources.files.asSlice();
         wi: usize = 0;
         while (wi < fsLoaded.len) {
-          _ := try appendUniquePath(a, &mut watched, fsLoaded[wi].path.asBytes());
+          _ := try watched.add(a, fsLoaded[wi].path.asBytes());
           wi = wi + 1;
         }
         dsLoaded := paths.dirs.asSlice();
         wi = 0;
         while (wi < dsLoaded.len) {
-          _ := try appendUniquePath(a, &mut watched, dsLoaded[wi].asBytes());
+          _ := try watched.add(a, dsLoaded[wi].asBytes());
           wi = wi + 1;
         }
         natLoaded := nativeObjInputs.asSlice();
         wi = 0;
         while (wi < natLoaded.len) {
-          _ := try appendUniquePath(a, &mut watched, natLoaded[wi].asBytes());
+          _ := try watched.add(a, natLoaded[wi].asBytes());
           wi = wi + 1;
         }
+        watchPaths := watched.take(a);
         _ := try session.sources.persist.recordNoOpBuild(
           noOpKey,
           anyTimeDependent,
-          watched.asSlice(),
+          watchPaths.asSlice(),
           plannedOutputs.asSlice(),
           noOuts,
           llvmOutcome.errors.asBytes()
@@ -4735,25 +4749,26 @@ fn runCompileCommand(
       fsLoaded := session.sources.files.asSlice();
       wi: usize = 0;
       while (wi < fsLoaded.len) {
-        _ := try appendUniquePath(a, &mut watched, fsLoaded[wi].path.asBytes());
+        _ := try watched.add(a, fsLoaded[wi].path.asBytes());
         wi = wi + 1;
       }
       dsLoaded := paths.dirs.asSlice();
       wi = 0;
       while (wi < dsLoaded.len) {
-        _ := try appendUniquePath(a, &mut watched, dsLoaded[wi].asBytes());
+        _ := try watched.add(a, dsLoaded[wi].asBytes());
         wi = wi + 1;
       }
       natLoaded := nativeObjInputs.asSlice();
       wi = 0;
       while (wi < natLoaded.len) {
-        _ := try appendUniquePath(a, &mut watched, natLoaded[wi].asBytes());
+        _ := try watched.add(a, natLoaded[wi].asBytes());
         wi = wi + 1;
       }
+      watchPaths := watched.take(a);
       _ := try session.sources.persist.recordNoOpBuild(
         noOpKey,
         anyTimeDependent,
-        watched.asSlice(),
+        watchPaths.asSlice(),
         plannedOutputs.asSlice(),
         recordedObjArts.asSlice(),
         errOut.asBytes()
@@ -5043,5 +5058,25 @@ test "c.driver end-to-end multi-TU direct -O0, LLVM -O2, -c object, warm no-op c
     cmd2 := Command.new(a, binLlvm.asStr());
     st2 := expectOk(cmd2.status());
     expectEqual(match st2.code() { .Some(c) => c, .None => -1 }, 42);
+  }
+}
+
+test "c.driver direct x86 countdown branches preserve the exit value and early exits" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc();
+    td := expectOk(tempDir());
+    // Separate translation units keep the count and early-exit sentinel dynamic.
+    loops := expectOk(path_mod.join(a, td.path(), "loops.c"));
+    _ := expectOk(fs.writeFile(a, loops.asStr(), "unsigned count(unsigned x, unsigned n, unsigned stop) {\n  do { x = ((x << 3) | (x >> 29)) + 1; if (x == stop) break; } while (--n);\n  return x;\n}\nunsigned step(unsigned x, unsigned long n, unsigned stop) {\n  do { x = ((x << 3) | (x >> 29)) + 1; if (x == stop) break; } while (n -= 3);\n  return x;\n}\nunsigned live(unsigned x, unsigned n) {\n  for (;;) { x += 2; if (x == 99) return x; if (n == 3) return x + n; n -= 3; }\n}\n"));
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"));
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "unsigned count(unsigned, unsigned, unsigned);\nunsigned step(unsigned, unsigned long, unsigned);\nunsigned live(unsigned, unsigned);\nint main(void) {\n  if (count(1, 1, 0) != 9 || count(1, 3, 0) != 585) return 1;\n  if (count(1, 3, 73) != 73 || step(1, 9, 73) != 73) return 2;\n  if (step(1, 9, 0) != 585 || live(0, 9) != 9) return 3;\n  return 0;\n}\n"));
+    flags: [7]str = { "--backend=direct", "-O3", "--no-cache", "loops.c", "main.c", "-o", "countdown" };
+    args := makeArgVec(a, flags[0..7]);
+    result := expectOk(runArgs(a, args.asSlice(), SemTarget.forId(TargetId.X8664UnknownLinuxGnu), td.path()));
+    expectEqual(result.status, 0);
+    bin := expectOk(path_mod.join(a, td.path(), "countdown"));
+    cmd := Command.new(a, bin.asStr());
+    status := expectOk(cmd.status());
+    expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0);
   }
 }

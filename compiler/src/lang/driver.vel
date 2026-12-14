@@ -2,6 +2,7 @@
 import backend.bitcode as bitcode_mod
 import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
+import backend.wasm_inline as WI
 import backend.x86_frame as x86_frame
 import c.disk_cache { Key128, RetentionPolicy, StagedDiskRecords }
 import c.driver as CDriver
@@ -1508,7 +1509,7 @@ fn computeUnitFlagsHash(
   x86Features: u64,
 ) -> ContentHash {
   stream := ContentHash.stream();
-  tag: &[u8] = "cc-unit-flags-v1";
+  tag: &[u8] = "cc-unit-flags-v2";
   stream.append(tag);
   stream.appendWord(paths.digest.high, 8);
   stream.appendWord(paths.digest.low, 8);
@@ -2316,6 +2317,7 @@ fn synthesizeHeaders(
 
 fn compileCInputs(
   b: BuildCtx,
+  persist: &mut PersistCache,
   predefs: &[u8],
   sources: &[ByteBuf],
   runtime: bool,
@@ -2340,9 +2342,14 @@ fn compileCInputs(
     decl := try DeclSession.make(a, b.fresh);
     decl.features = features;
     body := try BodyCacheStore.make(a, b.fresh);
+    // A standalone C input can reuse post-inline native fragments. The
+    // transient store still has no consumer for pre-inline templates.
+    body.discardTemplates = !b.cfg.emitSeenTable;
     parserDiags := Vec<ResolvedDiagnostic>.new(a);
-    cu := try CU.compileUnitWith(a, &unit, b.mode, b.target, b.hosted, b.cfg, b.modeHash,
-      &mut decl, &mut body, &pp.chunkPool, &pp.embedPool, &mut pp.idents, b.policy, &mut parserDiags);
+    cfg := *b.cfg;
+    if (runtime) { cfg.mixedLink = false; }
+    cu := try CU.compileUnitWithPersist(a, &unit, b.mode, b.target, b.hosted, &cfg, b.modeHash,
+      &mut decl, &mut body, persist, &pp.chunkPool, &pp.embedPool, &mut pp.idents, b.policy, &mut parserDiags);
     if (try formatResolvedDiagnostics(a, errors, cu.diagnostics.asSlice()) || cu.hasErrors) {
       try errors.pushBytes(cu.errorDetail.asBytes());
       return .Ok(false);
@@ -2825,6 +2832,7 @@ owned struct VelWorkerBatchSpec {
   encodePerMod: bool,
   emitDebug: bool,
   emitSeenTable: bool,
+  mixedLink: bool,
   optLevel: CcOptLevel,
   debugLevel: u8,
   strictUnsafe: bool,
@@ -3016,8 +3024,9 @@ fn runVelWorkerBatchWithLocalAlloc(
   cfg.wasmSimd = spec.wasmSimd;
   cfg.emitDebug = spec.emitDebug;
   cfg.emitSeenTable = spec.emitSeenTable;
+  cfg.mixedLink = spec.mixedLink;
   cfg.x86Features = spec.x86Features;
-  body.discardTemplates = !spec.usePersist;
+  body.discardTemplates = !spec.usePersist || (cfg.enableInline && !cfg.emitSeenTable);
   body.diskOnly = workerPersist.isEnabled() && !cfg.enableInline && !cfg.stagesSsa();
 
   queue := spec.queue.get();
@@ -3260,7 +3269,7 @@ fn compileModuleSerial(
   }
   pp := &mut Type.payload(ppOpt, .Some);
   body := &mut Type.payload(bodyOpt, .Some);
-  body.discardTemplates = !persist.isEnabled();
+  body.discardTemplates = !persist.isEnabled() || (b.cfg.enableInline && !b.cfg.emitSeenTable);
   body.diskOnly = !b.fresh && persist.isEnabled() && !b.cfg.enableInline && !b.cfg.stagesSsa();
   body.resetStepCounters();
 
@@ -3444,6 +3453,7 @@ fn compileLevelParallel(
         .wasmSimd = b.cfg.wasmSimd,
         .emitDebug = b.cfg.emitDebug,
         .emitSeenTable = b.cfg.emitSeenTable,
+        .mixedLink = b.cfg.mixedLink,
         .x86Features = b.cfg.x86Features,
         .llvmPrefixed = opts.lto != CcLto.Thin,
         .encodePerMod = encodePerMod,
@@ -3737,7 +3747,7 @@ fn buildModules(
         _ := try appendImportHashesLazy(a, &mut hashes, &edges[ei], mods, persist);
         // Codegen summaries are not part of the public interface. Depend
         // separately on the actual operations imported by this backend.
-        if (CU.importScalarOps(b.cfg, b.target) && !edges[ei].isCImport) {
+        if (CU.importScalarOps(b.cfg, b.target) && (!edges[ei].isCImport || b.cfg.mixedLink)) {
           const dep := (usize)edges[ei].targetModuleId;
           if (try ensureInterfaceLoaded(a, mods, persist, dep)) {
             const iface := &mods.ifaces.asSlice()[dep];
@@ -3871,7 +3881,8 @@ fn addDirectRuntime(b: BuildCtx, predefs: &[u8], units: &mut Vec<CompiledUnit>, 
       if let .Some(path) = source {
         paths := Vec<ByteBuf>.new(a);
         try paths.push(path);
-        if (!(try compileCInputs(b, predefs, paths.asSlice(), true, units, errors))) { return .Ok(false); }
+        disabled := PersistCache.disabled(b.alloc);
+        if (!(try compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, units, errors))) { return .Ok(false); }
       }
     }
     i = i + 1;
@@ -3940,7 +3951,8 @@ fn addDirectRuntimeRaw(
         paths := Vec<ByteBuf>.new(a);
         try paths.push(path);
         before := rtUnits.len();
-        if (!(try compileCInputs(b, predefs, paths.asSlice(), true, &mut rtUnits, errors))) { return .Ok(false); }
+        disabled := PersistCache.disabled(b.alloc);
+        if (!(try compileCInputs(b, &mut disabled, predefs, paths.asSlice(), true, &mut rtUnits, errors))) { return .Ok(false); }
         while (before < rtUnits.len()) {
           cu := &mut rtUnits.asMutSlice()[before];
           try CU.qualifyA64LocalSymbols(a, &mut cu.a64Fragment, cu.localSymbols.asSlice(), nextIdx);
@@ -4468,16 +4480,58 @@ fn buildGraphUnits(
     return .Ok(false);
   }
   cUnits := Vec<CompiledUnit>.new(a);
-  compileEarly := opts.isTestBuild && Type.isVariant(&opts.emitHeader, .None);
-  if (compileEarly && !(try compileCInputs(b, predefs, sources, false, &mut cUnits, errors))) {
+  compileEarly := (opts.isTestBuild || b.cfg.mixedLink) && Type.isVariant(&opts.emitHeader, .None);
+  if (compileEarly && !(try compileCInputs(b, persist, predefs, sources, false, &mut cUnits, errors))) {
     return .Ok(false);
   }
-  syms := try RT.collectDefinedFnSymsFromUnits(a, cUnits.asSlice());
+  // Bind leaf bodies to the actual imported headers, never to an arbitrary
+  // same-named external declaration. Their digests participate in both the
+  // module fragment key and the function body key.
+  if (b.cfg.mixedLink && compileEarly) {
+    const units := cUnits.asSlice();
+    headers := mods.ifaces.asMutSlice();
+    for (hi: usize = mods.velModCount; hi < headers.len; hi++) {
+      const exports := headers[hi].exports.asSlice();
+      for (ui: usize = 0; ui < units.len; ui++) {
+        const records := units[ui].opt.cLeaves.asBytes();
+        if (records.len == 0) { continue; }
+        for (ei: usize = 0; ei < exports.len; ei++) {
+          if (exports[ei].kind == MI.ExportKind.Function) {
+            _ := try WI.appendNamed(&mut headers[hi].inlineBodies, records, exports[ei].canonicalLinkSymbol.asBytes());
+          }
+        }
+      }
+    }
+  }
+  syms := opts.isTestBuild ? try RT.collectDefinedFnSymsFromUnits(a, cUnits.asSlice()) : Vec<ByteBuf>.new(a);
   if (!(try buildModules(b, &discovery.result.graph, syms.asSlice(), mods, persist, errors))) {
     return .Ok(false);
   }
-  if (!compileEarly && !(try compileCInputs(b, predefs, sources, false, &mut cUnits, errors))) {
+  if (!compileEarly && !(try compileCInputs(b, persist, predefs, sources, false, &mut cUnits, errors))) {
     return .Ok(false);
+  }
+  if (b.cfg.mixedLink) {
+    needExports := false;
+    for (i: usize = 0; i < cUnits.len(); i++) {
+      if (cUnits.asSlice()[i].opt.pendingC.len() != 0) { needExports = true; break; }
+    }
+    if (needExports) {
+      records := ByteBuf.new(a);
+      for (i: usize = 0; i < mods.velModCount; i++) {
+        if (!(try ensureInterfaceLoaded(a, mods, persist, i))) { continue; }
+        const iface := &mods.ifaces.asSlice()[i];
+        if (iface.inlineBodies.len() == 0) { continue; }
+        const exports := iface.exports.asSlice();
+        for (ei: usize = 0; ei < exports.len; ei++) {
+          if (exports[ei].kind == MI.ExportKind.Function && exports[ei].isExportC && !exports[ei].isEffectFn) {
+            _ := try WI.appendNamed(&mut records, iface.inlineBodies.asBytes(), exports[ei].canonicalLinkSymbol.asBytes());
+          }
+        }
+      }
+      for (i: usize = 0; i < cUnits.len(); i++) {
+        if (!(try CU.finishMixedCallers(a, &mut cUnits.asMutSlice()[i], records.asBytes(), b.target, errors))) { return .Ok(false); }
+      }
+    }
   }
   if (opts.action == CcAction.Link) {
     i: usize = 0;
@@ -4734,7 +4788,9 @@ fn runVelCompileCommand(
   if let .Some(d) = &opts.cacheDir { cacheDir = try resolveAgainst(a, workingDir, d.asBytes()); }
   persist := PersistCache.disabled(a);
   paths := try setupCompilePaths(a, opts, target, workingDir, exeDir, tools, hosted);
+  cfg.mixedLink = sources.len() != 0 && opts.action == CcAction.Link && !wasm && CU.importScalarOps(&cfg, target);
   semanticFlags := ContentHash.stream();
+  if (cfg.mixedLink) { semanticFlags.appendStr("native-mixed-leaves-v1"); }
   const flags := computeUnitFlagsHash(&paths, opts.forcedIncludes.asSlice(), opts, cfg.x86Features);
   semanticFlags.appendWord(flags.high, 8);
   semanticFlags.appendWord(flags.low, 8);
@@ -4751,7 +4807,7 @@ fn runVelCompileCommand(
   }
   targetObj := target.target();
   // Older cached native units may contain body fragments with stale slice strides.
-  if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-slice-layout-v2"); }
+  if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-slice-layout-v3"); }
   if (CU.importScalarOps(&cfg, target)) {
     semanticFlags.appendStr(wasm ? "scalar-leaves-v1"
       : target.id() == TargetId.Aarch64AppleDarwin ? "neon-inline-bodies-v1" : "x86-inline-bodies-v3");

@@ -61,6 +61,21 @@ pub owned struct StagedDiskRecords {
 };
 
 impl StagedDiskRecords {
+  // Worker records address a single contiguous payload, relative to the
+  // segment header. Other callers may supply sparse or incomplete batches.
+  fn isPacked(self: &Self) -> bool {
+    n := self.keys.len();
+    if (self.offsets.len() != n || self.lengths.len() != n) { return false; }
+    offsets := self.offsets.asSlice();
+    lengths := self.lengths.asSlice();
+    pos := SEGMENT_HEADER_BYTES;
+    for (j: usize = 0; j < n; j++) {
+      if ((usize)offsets[j] != pos) { return false; }
+      pos += (usize)lengths[j];
+    }
+    return pos == SEGMENT_HEADER_BYTES + self.payload.len();
+  }
+
   pub fn empty(a: AllocRef) -> StagedDiskRecords {
     return (StagedDiskRecords){
       .keys = Vec<Key128>.new(a),
@@ -81,18 +96,22 @@ fn mix64(xIn: u64) -> u64 {
   return x ^ (x >> 31);
 }
 
+// A cache record may start at an unaligned file offset. Limit each
+// view to the validated word and let memcpy lower to an unaligned load.
 fn readU32Le(bytes: &[u8], at: usize) -> u32 {
-  const b0 := (u32)bytes[at];
-  const b1 := ((u32)bytes[at + 1]) << 8;
-  const b2 := ((u32)bytes[at + 2]) << 16;
-  const b3 := ((u32)bytes[at + 3]) << 24;
-  return b0 | b1 | b2 | b3;
+  const part := bytes[at..at + 4];
+  value: u32 = 0;
+  unsafe { _ := __builtin_memcpy((*void)&mut value, (*const void)part.ptr, 4); }
+  static if (!Target.isLittleEndian) { return __builtin_bswap32(value); }
+  return value;
 }
 
 fn readU64Le(bytes: &[u8], at: usize) -> u64 {
-  const lo := (u64)readU32Le(bytes, at);
-  const hi := (u64)readU32Le(bytes, at + 4);
-  return lo | (hi << 32);
+  const part := bytes[at..at + 8];
+  value: u64 = 0;
+  unsafe { _ := __builtin_memcpy((*void)&mut value, (*const void)part.ptr, 8); }
+  static if (!Target.isLittleEndian) { return __builtin_bswap64(value); }
+  return value;
 }
 
 impl Key128 {
@@ -232,7 +251,6 @@ owned struct SegmentRecord {
 /// Persistent content-addressed segment store backed by read-only `mmap` and atomic rename publish.
 pub owned struct DiskCache {
   _alloc: AllocRef,
-  root: ByteBuf,
   segmentsDir: ByteBuf,
   indexPath: ByteBuf,
   policy: RetentionPolicy,
@@ -284,7 +302,8 @@ fn appendHexU64(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
 }
 
 fn segmentFileName(a: AllocRef, segmentId: u32, contentHash: u64) -> Result<ByteBuf, AllocError> {
-  name := try ByteBuf.fromStr(a, "seg_");
+  name := try ByteBuf.withCapacity(a, 33);
+  try name.pushStr("seg_");
   _ := try appendHexU32(&mut name, segmentId);
   _ := try name.push('_');
   _ := try appendHexU64(&mut name, contentHash);
@@ -587,11 +606,12 @@ fn encodeIndex(
   _ := try appendU32Le(&mut out, 1); // format version
   _ := try appendU32Le(&mut out, nextSegmentId);
   _ := try appendU64Le(&mut out, nextGeneration);
-  _ := try out.pushRepeated(0, recordBytes);
+  // The record loop initializes every byte of this tail.
+  unsafe { try out.extendUninitialized(recordBytes); }
   raw := out.asMutBytes();
   i: usize = 0;
   while (i < entries.len) {
-    const e := entries[i];
+    const e := &entries[i];
     // Encode each packed 44-byte wire record directly, independent of host padding.
     const start := INDEX_HEADER_BYTES + i * INDEX_RECORD_BYTES;
     bytes := raw[start..start + INDEX_RECORD_BYTES];
@@ -763,7 +783,7 @@ impl DiskCache {
               .Ok(_) => {},
               .Err(e) => { return .Err(.Alloc(e)); },
             };
-            const initCap := nextPow2(approxCount * 2 + 1);
+            const initCap := nextPow2(approxCount * 2);
             filled := match fillSlots(a, initCap) {
               .Ok(t) => t,
               .Err(e) => { return .Err(.Alloc(e)); },
@@ -841,14 +861,8 @@ impl DiskCache {
       },
     };
 
-    rootCopy := match ByteBuf.fromStr(a, root) {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Alloc(e)); },
-    };
-
     return .Ok((DiskCache){
       ._alloc = a,
-      .root = rootCopy,
       .segmentsDir = segmentsDir,
       .indexPath = indexPath,
       .policy = policy,
@@ -903,6 +917,18 @@ impl DiskCache {
     };
   }
 
+  /// Caching a derived artifact is optional. Propagate allocation
+  /// failures but allow compilation to continue on a cache error.
+  pub fn putOptional(self: &mut Self, key: Key128, code: &[u8]) -> Result<bool, AllocError> {
+    return match self.put(key, code) {
+      .Ok(ok) => .Ok(ok),
+      .Err(err) => match err {
+        DiskCacheFailure.Cache(_) => .Ok(false),
+        DiskCacheFailure.Alloc(oom) => .Err(oom),
+      },
+    };
+  }
+
   /// Drains all uncommitted in-memory staged writes from this handle without touching disk (used
   /// by worker threads to hand staged L1–L4 records back to the parent thread for atomic publish).
   pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
@@ -922,12 +948,125 @@ impl DiskCache {
     };
   }
 
+  // takeStaged produces a packed run. Copy its payload and parallel arrays
+  // once, rebasing offsets by the previous payload length. Preserve insertion
+  // order for duplicates, including when a table resize rebuilds the index.
+  fn mergePacked(self: &mut Self, incoming: &StagedDiskRecords) -> Result<bool, AllocError> {
+    const n := incoming.keys.len();
+    const base := self.stagedPayload.len();
+    const first := self.stagedKeys.len();
+    try self.stagedPayload.pushBytes(incoming.payload.asBytes());
+    try self.stagedKeys.pushSlice(incoming.keys.asSlice());
+    try self.stagedLengths.pushSlice(incoming.lengths.asSlice());
+    try self.stagedOffsets.pushSlice(incoming.offsets.asSlice());
+    if (base != 0) {
+      offsets := self.stagedOffsets.asMutSlice();
+      for (i: usize = first; i < first + n; i++) { offsets[i] += (u32)base; }
+    }
+    if (first == 0 && self.stagedHashSlots.len() < 2 * n) {
+      self.stagedHashSlots = try fillSlots(self._alloc, nextPow2(2 * n));
+    }
+    const keys := self.stagedKeys.asSlice();
+    for (i: usize = first; i < first + n; i++) {
+      try upsertStagedIndex(self._alloc, &mut self.stagedHashSlots, &mut self.stagedUniqueCount, keys[0..i+1], i);
+    }
+    return .Ok(true);
+  }
+
+  /// Merge worker output in join order. Index the keys before allocating the
+  /// parent payload so shared headers are copied only from the last writer.
+  /// Keep an empty span for every overwritten record to preserve generations.
+  pub fn mergeWorkers(self: &mut Self, runs: &[StagedDiskRecords]) -> Result<bool, DiskCacheFailure> {
+    n: usize = 0;
+    bytes: usize = 0;
+    packed := self.stagedKeys.len() == 0;
+    for (r: usize = 0; r < runs.len; r++) {
+      run := &runs[r];
+      if (!run.isPacked()) { packed = false; break; }
+      n += run.keys.len();
+      bytes += run.payload.len();
+    }
+    if (!packed || runs.len < 2 || n < 8 || bytes > 0x7FFFFFFF - SEGMENT_HEADER_BYTES || n > 0x7FFFFFFF) {
+      for (r: usize = 0; r < runs.len; r++) { _ := try self.mergeStaged(&runs[r]); }
+      return .Ok(true);
+    }
+    return match self.mergePackedWorkers(runs, n) {
+      .Ok(ok) => .Ok(ok),
+      .Err(e) => .Err(.Alloc(e)),
+    };
+  }
+
+  fn mergePackedWorkers(self: &mut Self, runs: &[StagedDiskRecords], n: usize) -> Result<bool, AllocError> {
+    a := self._alloc;
+    keys := try Vec<Key128>.withCapacity(a, n);
+    lengths := try Vec<u32>.withCapacity(a, n);
+    offsets := try Vec<u32>.withCapacity(a, n);
+    slots := try fillSlots(a, nextPow2(2 * n));
+    for (r: usize = 0; r < runs.len; r++) {
+      try keys.pushSlice(runs[r].keys.asSlice());
+      try lengths.pushSlice(runs[r].lengths.asSlice());
+    }
+    unique: usize = 0;
+    {
+      ks := keys.asSlice();
+      for (i: usize = 0; i < n; i++) {
+        _ := try upsertStagedIndex(a, &mut slots, &mut unique, ks[0..i+1], i);
+      }
+    }
+    size: usize = 0;
+    {
+      ks := keys.asSlice();
+      lens := lengths.asMutSlice();
+      for (i: usize = 0; i < n; i++) {
+        if (unique != n) {
+          if let .Some(last) = lookupStagedIndex(slots.asSlice(), ks, ks[i]) {
+            if (last != i) { lens[i] = 0; }
+          }
+        }
+        try offsets.push((u32)(SEGMENT_HEADER_BYTES + size));
+        size += (usize)lens[i];
+      }
+    }
+    payload := try ByteBuf.withCapacity(a, size);
+    idx: usize = 0;
+    for (r: usize = 0; r < runs.len; r++) {
+      // Coalesce adjacent live spans into one copy.
+      raw := runs[r].payload.asBytes();
+      srcLens := runs[r].lengths.asSlice();
+      start: usize = 0;
+      pos: usize = 0;
+      for (j: usize = 0; j < srcLens.len; j++) {
+        if (lengths.asSlice()[idx] != srcLens[j]) {
+          if (start < pos) { try payload.pushBytes(raw[start..pos]); }
+          start = pos + (usize)srcLens[j];
+        }
+        pos += (usize)srcLens[j];
+        idx++;
+      }
+      if (start < pos) { try payload.pushBytes(raw[start..pos]); }
+    }
+    self.stagedKeys = keys;
+    self.stagedLengths = lengths;
+    self.stagedOffsets = offsets;
+    self.stagedPayload = payload;
+    self.stagedHashSlots = slots;
+    self.stagedUniqueCount = unique;
+    return .Ok(true);
+  }
+
   /// Appends every `(key, payload)` record from `incoming` into this handle's staged buffer.
   pub fn mergeStaged(self: &mut Self, incoming: &StagedDiskRecords) -> Result<bool, DiskCacheFailure> {
     const ks := incoming.keys.asSlice();
     const offs := incoming.offsets.asSlice();
     const lens := incoming.lengths.asSlice();
     const raw := incoming.payload.asBytes();
+    if (ks.len >= 8 && SEGMENT_HEADER_BYTES + self.stagedPayload.len() + raw.len <= 0x7FFFFFFF
+      && incoming.isPacked()) {
+      return match self.mergePacked(incoming) {
+        .Ok(ok) => .Ok(ok),
+        .Err(e) => .Err(.Alloc(e)),
+      };
+    }
     i: usize = 0;
     while (i < ks.len && i < offs.len && i < lens.len) {
       const off := (usize)offs[i];
@@ -1025,12 +1164,42 @@ impl DiskCache {
     };
   }
 
+  // Parallel workers often lex the same headers. Keep the final payload
+  // for each key, without changing insertion order or generation numbers.
+  // Shadowed records occupy zero bytes and are replaced during publication.
+  // All ranges come from put and worker merges and are ordered and disjoint.
+  fn discardShadowedPayloads(self: &mut Self) {
+    const keys := self.stagedKeys.asSlice();
+    if (keys.len == self.stagedUniqueCount) { return; }
+    const slots := self.stagedHashSlots.asSlice();
+    offsets := self.stagedOffsets.asMutSlice();
+    lengths := self.stagedLengths.asMutSlice();
+    kept: usize = 0;
+    {
+      payload := self.stagedPayload.asMutBytes();
+      for (i: usize = 0; i < keys.len; i++) {
+        const start := (usize)offsets[i] - SEGMENT_HEADER_BYTES;
+        if let .Some(last) = lookupStagedIndex(slots, keys, keys[i]) {
+          if (last != i) { lengths[i] = 0; }
+        }
+        const n := (usize)lengths[i];
+        if (n != 0 && start != kept) {
+          unsafe { _ := __builtin_memmove((*void)(payload.ptr + kept), (*const void)(payload.ptr + start), n); }
+        }
+        offsets[i] = (u32)(SEGMENT_HEADER_BYTES + kept);
+        kept += n;
+      }
+    }
+    self.stagedPayload.truncate(kept);
+  }
+
   /// Publishes all staged writes into a new immutable segment file, atomically updates `index.bin`,
   /// and automatically compacts if the cache exceeds [`RetentionPolicy`].
   pub fn flush(self: &mut Self) -> Result<bool, DiskCacheFailure> {
     a := self._alloc;
     const stagedCount := self.stagedKeys.len();
     if (stagedCount > 0) {
+      self.discardShadowedPayloads();
       const segId := self.nextSegmentId;
       self.nextSegmentId = segId + 1;
       header := match encodeSegmentHeader(a, segId) {
@@ -1058,8 +1227,8 @@ impl DiskCache {
       };
 
       const totalAfter := self.entries.len() + self.stagedUniqueCount;
-      if (totalAfter * 2 + 1 > self.entryHashSlots.len()) {
-        match rebuildEntryIndex(a, &mut self.entryHashSlots, self.entries.asSlice(), totalAfter * 2 + 1) {
+      if (totalAfter * 2 > self.entryHashSlots.len()) {
+        match rebuildEntryIndex(a, &mut self.entryHashSlots, self.entries.asSlice(), totalAfter * 2) {
           .Ok(_) => {},
           .Err(e) => { return .Err(.Alloc(e)); },
         };
@@ -1337,13 +1506,33 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
 
     // Simulate worker thread staging via takeStaged + mergeStaged
     worker := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol));
+    // A packed worker batch must rebase offsets past the parent's
+    // pending data and keep the last instance of a duplicate key.
+    for (i: usize = 0; i < 7; i++) {
+      _ := expectOk<bool, DiskCacheFailure>(worker.put(k3, "older"));
+    }
     _ := expectOk<bool, DiskCacheFailure>(worker.put(k3, "payload-three"));
     staged := worker.takeStaged();
     _ := expectOk<bool, DiskCacheFailure>(cache.mergeStaged(&staged));
 
+    // A later worker may replace an entire earlier run. Check the packed
+    // spans before flush, which would otherwise mask extra copies.
+    runs := Vec<StagedDiskRecords>.new(a);
+    _ := expectOk(runs.push(staged));
+    _ := expectOk<bool, DiskCacheFailure>(worker.put(k2, "left"));
+    _ := expectOk<bool, DiskCacheFailure>(worker.put(k3, "new"));
+    _ := expectOk<bool, DiskCacheFailure>(worker.put(k2, "right"));
+    _ := expectOk(runs.push(worker.takeStaged()));
+    _ := expectOk<bool, DiskCacheFailure>(worker.mergeWorkers(runs.asSlice()));
+    packed := worker.takeStaged();
+    expectTrue(packed.isPacked());
+    expectEqual<usize>(packed.keys.len(), 11);
+    expectStrEqual(packed.payload.asStr(), "newright");
+
     _ := expectOk<bool, DiskCacheFailure>(cache.flush());
     st := cache.stats();
     expectEqual<usize>(st.entryCount, 3);
+    expectEqual<u64>(st.totalSegmentBytes, (u64)SEGMENT_HEADER_BYTES + 11 + 11 + 13);
     expectEqual<usize>(st.segmentCount, 1);
     expectEqual<usize>(st.mappedSegmentCount, 1);
   }
