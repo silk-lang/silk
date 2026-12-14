@@ -5741,6 +5741,326 @@ fn emitFloatMapExpr(
   return .Ok(res);
 }
 
+// Match a complete block, so a skipped store, call or trapping operation
+// cannot disappear when the vector loop bypasses the scalar blocks.
+fn columnInstructions(f: &SsaFunction, b: usize, out: &mut [usize]) -> usize {
+  const ids := f.block(b).instructions.asSlice();
+  n := (usize)0;
+  for (i: usize = 0; i < ids.len; i++) {
+    if (f.instructionRef(ids[i]).removed) { continue; }
+    if (n == out.len) { return ~(usize)0; }
+    out[n] = ids[i];
+    n++;
+  }
+  return n;
+}
+
+fn columnStep(f: &SsaFunction, id: usize, op: Binary, iv: u64, amount: u64) -> bool {
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const args := f.operandsOf(id);
+    return operation == op && args[0] == iv && isConstant(f, args[1], amount);
+  }
+  return false;
+}
+
+fn columnLimit(f: &SsaFunction, id: usize, condition: u64, iv: u64) -> u64 {
+  if (f.instructionRef(id).result != condition) { return none(); }
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    const args := f.operandsOf(id);
+    if (predicate == Predicate.Slt && args[0] == iv) { return args[1]; }
+    if (predicate == Predicate.Sgt && args[1] == iv) { return args[0]; }
+  }
+  return none();
+}
+
+fn columnBase(f: &SsaFunction, id: usize, index: u64) -> u64 {
+  match f.instructionRef(id).operation {
+    Operation.Index => {
+      const args := f.operandsOf(id);
+      if (args[1] == index) { return args[0]; }
+    },
+    _ => {},
+  }
+  return none();
+}
+
+fn columnLoad(f: &SsaFunction, id: usize, ptr: u64) -> bool {
+  if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(id).operation {
+    return offset == 0 && !isVolatile && f.operandsOf(id)[0] == ptr && f.instructionRef(id).kind.equals(Kind.floating(64));
+  }
+  return false;
+}
+
+fn columnStore(f: &SsaFunction, id: usize, ptr: u64, value: u64) -> bool {
+  if let Operation.Store { offset, isVolatile, .. } = f.instructionRef(id).operation {
+    const args := f.operandsOf(id);
+    return offset == 0 && !isVolatile && args[1] == ptr && args[0] == value;
+  }
+  return false;
+}
+
+fn columnCompare(f: &mut SsaFunction, b: usize, pred: Predicate, x: u64, y: u64, place: u64) -> Result<u64, AllocError> {
+  const pos := f.block(b).instructions.len();
+  return insertInst2(f, b, pos, Operation.Compare { .predicate = pred }, Kind.flag(), x, y, place);
+}
+
+fn separateColumns(f: &mut SsaFunction, b: usize, dst: u64, width: u64, src: u64, span: u64, place: u64) -> Result<u64, AllocError> {
+  const at := f.block(b).instructions.len();
+  const base := try insertInst1(f, b, at, Operation.Cast { .operation = Cast.PtrToInt }, Kind.integer(64), src, place);
+  const forward := try appendBinary(f, b, Binary.Sub, base, dst, place);
+  const reverse := try appendBinary(f, b, Binary.Sub, dst, base, place);
+  const after := try columnCompare(f, b, Predicate.Uge, forward, width, place);
+  const before := try columnCompare(f, b, Predicate.Uge, reverse, span, place);
+  return appendBinary(f, b, Binary.And, after, before, place);
+}
+
+struct ColumnDots {
+  dst: u64,
+  x: u64,
+  matrix: u64,
+  cols: u64,
+  rows: u64,
+  stride: u64,
+  scale: u64,
+  beta: u64,
+}
+
+fn emitColumnDots(f: &mut SsaFunction, h: usize, entry: usize, m: ColumnDots) -> Result<bool, AllocError> {
+  const place := f.block(h).place;
+  const edge := f.block(entry).edgeTo(h);
+  const guard := try f.addJumpBlock(h, emptyU64(), place);
+  const setup := try f.addJumpBlock(h, emptyU64(), place);
+  const body := try f.addJumpBlock(h, emptyU64(), place);
+  const save := try f.addJumpBlock(h, emptyU64(), place);
+  try f.setEdge(entry, edge, guard, emptyU64());
+  const word := Kind.integer(64);
+  const ptr := f.addressKind();
+  const elem := Kind.floating(64);
+  const wide := Kind.vector(elem, 4);
+  const zero := try f.integer(64, 0);
+  const one := try f.integer(64, 1);
+  const three := try f.integer(64, 3);
+  const eight := try f.integer(64, 8);
+  // Four YMM accumulators share a single broadcast per reduction step.
+  const groups := (usize)4;
+  const tile := try f.integer(64, (u64)groups * 4);
+
+  // Restrict both dimensions and the positive byte stride to 31 bits
+  // so the guard's span arithmetic cannot wrap on the fast path.
+  const maxRows := try f.integer(64, 2147483646);
+  const maxCols := try f.integer(64, 2147483647 - (u64)groups * 4);
+  const stride := try f.integer(64, m.stride);
+  const dst := try insertInst1(f, guard, 0, Operation.Cast { .operation = Cast.PtrToInt }, word, m.dst, place);
+  const lastRow := try appendBinary(f, guard, Binary.Sub, m.rows, one, place);
+  const last := try appendBinary(f, guard, Binary.Sub, m.cols, tile, place);
+  const lastStart := try appendBinary(f, guard, Binary.Sub, last, one, place);
+  const rowsOk := try columnCompare(f, guard, Predicate.Ule, lastRow, maxRows, place);
+  const colsOk := try columnCompare(f, guard, Predicate.Ult, lastStart, maxCols, place);
+  const sizes := try appendBinary(f, guard, Binary.And, rowsOk, colsOk, place);
+  const width := try appendBinary(f, guard, Binary.Shl, m.cols, three, place);
+  const length := try appendBinary(f, guard, Binary.Shl, m.rows, three, place);
+  const offset := try appendBinary(f, guard, Binary.Mul, lastRow, stride, place);
+  const span := try appendBinary(f, guard, Binary.Add, offset, width, place);
+  const xSafe := try separateColumns(f, guard, dst, width, m.x, length, place);
+  const matrixSafe := try separateColumns(f, guard, dst, width, m.matrix, span, place);
+  const safe := try appendBinary(f, guard, Binary.And, xSafe, matrixSafe, place);
+  const ok := try appendBinary(f, guard, Binary.And, sizes, safe, place);
+  const col := try f.addParameter(setup, word);
+  start: [1]u64 = { zero };
+  const initial: &[u64] = start[..];
+  try f.setBranch(guard, ok, setup, initial, h, initial);
+
+  const byteCol := try appendBinary(f, setup, Binary.Shl, col, three, place);
+  const result := try insertInst2(f, setup, 1, Operation.Index, ptr, m.dst, byteCol, place);
+  const base := try insertInst2(f, setup, 2, Operation.Index, ptr, m.matrix, byteCol, place);
+  const k := try f.addParameter(body, word);
+  const row := try f.addParameter(body, ptr);
+  seed: [6]u64 = { zero, base };
+  next: [6]u64 = {};
+  const init := try f.constant(wide, 0);
+  factor := none();
+  if (m.beta != none()) {
+    const at := f.block(guard).instructions.len();
+    factor = try insertInst1(f, guard, at, Operation.Splat { .count = 4 }, wide, m.beta, place);
+  }
+  const xp := try insertInst2(f, body, 0, Operation.Index, ptr, m.x, k, place);
+  x := try insertInst1(f, body, 1, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, elem, xp, place);
+  if (m.scale != none()) { x = try appendBinary(f, body, Binary.Mul, m.scale, x, place); }
+  const pos := f.block(body).instructions.len();
+  const broadcast := try insertInst1(f, body, pos, Operation.Splat { .count = 4 }, wide, x, place);
+  for (i: usize = 0; i < groups; i++) {
+    seed[2 + i] = init;
+    const acc := try f.addParameter(body, wide);
+    const at := f.block(body).instructions.len();
+    const off := (u64)i * 32;
+    if (factor != none()) {
+      const loadPos := f.block(setup).instructions.len();
+      const old := try insertInst1(f, setup, loadPos, Operation.Load { .offset = off, .alignment = 1, .isVolatile = false }, wide, result, place);
+      seed[2 + i] = try appendBinary(f, setup, Binary.Mul, old, factor, place);
+    }
+    const values := try insertInst1(f, body, at, Operation.Load { .offset = off, .alignment = 1, .isVolatile = false }, wide, row, place);
+    next[2 + i] = try insertInst3(f, body, at + 1, Operation.FusedMultiplyAdd, wide, broadcast, values, acc, place);
+    _ := try insertInst2(f, save, i, Operation.Store { .offset = off, .alignment = 1, .isVolatile = false }, Kind.unit(), next[2 + i], result, place);
+  }
+  try f.setJump(setup, body, seed[..]);
+  next[0] = try appendBinary(f, body, Binary.Add, k, eight, place);
+  const end := f.block(body).instructions.len();
+  next[1] = try insertInst1(f, body, end, Operation.Offset { .offset = m.stride }, ptr, row, place);
+  const more := try columnCompare(f, body, Predicate.Ult, next[0], length, place);
+  try f.setBranch(body, more, body, next[..], save, emptyU64());
+
+  // Leave at least one scalar column to produce all original live-outs.
+  const advance := try appendBinary(f, save, Binary.Add, col, tile, place);
+  if (m.beta == none()) {
+    // The zero seed makes recomputing the overlap safe. Slide the final
+    // tile up to the last scalar column to bound the cleanup to one dot.
+    const full := try columnCompare(f, save, Predicate.Ult, advance, lastStart, place);
+    const at := f.block(save).instructions.len();
+    const nextStart := try insertInst3(f, save, at, Operation.Select, word, full, advance, lastStart, place);
+    const repeat := try columnCompare(f, save, Predicate.Ult, col, lastStart, place);
+    loopArgs: [1]u64 = { nextStart };
+    exitArgs: [1]u64 = { advance };
+    try f.setBranch(save, repeat, setup, loopArgs[..], h, exitArgs[..]);
+    return .Ok(true);
+  }
+  const again := try columnCompare(f, save, Predicate.Ult, advance, last, place);
+  tail: [1]u64 = { advance };
+  const remaining: &[u64] = tail[..];
+  try f.setBranch(save, again, setup, remaining, h, remaining);
+  return .Ok(true);
+}
+
+/// Compute independent f64 dot products across adjacent
+/// columns. Each lane keeps the scalar order of fused operations.
+pub fn vectorizeColumnDots(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.isStrictFloat() || !hasTargetFeature(f, "avx2") || !hasTargetFeature(f, "fma")
+    || !hasSelfLoopCandidate(f, 2, 2) || f.hasIndirectBranch()) { return .Ok(false); }
+  const word := Kind.integer(64);
+  for (h: usize = 1; h < f.blockCount(); h++) {
+    const head := f.block(h);
+    if (head.parameters.len() != 1 || (head.exit != BlockExit.Jump && head.exit != BlockExit.Branch)
+      || !graph.reaches(h) || graph.predecessorsOf(h).len != 2) { continue; }
+    const j := head.parameters.asSlice()[0];
+    if (!f.kindOf(j).equals(word)) { continue; }
+    const entry := runEntry(graph, h);
+    if (entry == ~(usize)0 || idiomCountEdgesTo(f, entry, h) != 1) { continue; }
+    const edge := f.block(entry).edgeTo(h);
+    if (!isConstant(f, f.block(entry).edges.asSlice()[edge].arguments.asSlice()[0], 0)) { continue; }
+
+    a: [6]usize = {};
+    const count := columnInstructions(f, h, a[..]);
+    if ((count != 4 && count != 6) || !columnStep(f, a[0], Binary.Shl, j, 3)) { continue; }
+    const shift := f.instructionRef(a[0]).result;
+    const dst := columnBase(f, a[1], shift);
+    if (dst == none() || !idiomBeforeHeader(f, graph, dst, h)) { continue; }
+    const result := f.instructionRef(a[1]).result;
+    beta := none();
+    if (count == 4) {
+      if (f.operandsOf(a[2]).len != 2) { continue; }
+      const zero := f.operandsOf(a[2])[0];
+      if (!columnStore(f, a[2], result, zero) || !f.kindOf(zero).equals(Kind.floating(64))
+        || !f.isBits(zero) || f.constantOf(zero).low != 0) { continue; }
+    } else {
+      if (!columnLoad(f, a[2], result)) { continue; }
+      match f.instructionRef(a[3]).operation {
+        Operation.Binary { operation } => { if (operation != Binary.Mul) { continue; } },
+        _ => { continue; },
+      }
+      beta = f.operandsOf(a[3])[1];
+      if (f.operandsOf(a[3])[0] != f.instructionRef(a[2]).result || !idiomBeforeHeader(f, graph, beta, h)
+        || !columnStore(f, a[4], result, f.instructionRef(a[3]).result)) { continue; }
+    }
+
+    // Dynamic reductions may have a separate positive-trip guard.
+    const split := head.exit == BlockExit.Branch;
+    const pre := split ? head.edges.asSlice()[0].block : h;
+    baseId := a[count - 1];
+    if (split) {
+      tmp: [1]usize = {};
+      if (graph.predecessorsOf(pre).len != 1 || f.block(pre).parameters.len() != 0
+        || f.block(pre).exit != BlockExit.Jump || columnInstructions(f, pre, tmp[..]) != 1) { continue; }
+      baseId = tmp[0];
+    }
+    const matrix := columnBase(f, baseId, shift);
+    if (matrix == none() || !idiomBeforeHeader(f, graph, matrix, h)) { continue; }
+    const first := &f.block(pre).edges.asSlice()[0];
+    const b := first.block;
+    const body := f.block(b);
+    if (body.exit != BlockExit.Branch || body.parameters.len() != 2 || graph.predecessorsOf(b).len != 2
+      || body.edges.asSlice()[0].block != b || !graph.dominates(h, b)) { continue; }
+    const initial := first.arguments.asSlice();
+    if (!isConstant(f, initial[0], 0) || initial[1] != f.instructionRef(baseId).result) { continue; }
+    const k := body.parameters.asSlice()[0];
+    const row := body.parameters.asSlice()[1];
+    if (!f.kindOf(k).equals(word) || !f.kindOf(row).equals(f.addressKind())) { continue; }
+    const latch := body.edges.asSlice()[1].block;
+    const end := f.block(latch);
+    if (end.exit != BlockExit.Branch || end.parameters.len() != 0 || end.edges.asSlice()[0].block != h
+      || end.edges.asSlice()[1].block == h || !graph.dominates(h, latch)
+      || graph.predecessorsOf(latch).len != (split ? 2 : 1) || (split && head.edges.asSlice()[1].block != latch)) { continue; }
+    l: [2]usize = {};
+    if (columnInstructions(f, latch, l[..]) != 2 || !columnStep(f, l[0], Binary.Add, j, 1)) { continue; }
+    const advance := f.instructionRef(l[0]).result;
+    if (end.edges.asSlice()[0].arguments.asSlice()[0] != advance) { continue; }
+    const cols := columnLimit(f, l[1], end.value, advance);
+    if (cols == none() || !idiomBeforeHeader(f, graph, cols, h)) { continue; }
+
+    ids: [11]usize = {};
+    const n := columnInstructions(f, b, ids[..]);
+    if (n < 9 || n > 11) { continue; }
+    const shifted := columnStep(f, ids[0], Binary.Shl, k, 3);
+    const p := shifted ? (usize)1 : (usize)0;
+    if (n != p + 9 && n != p + 10) { continue; }
+    const index := shifted ? f.instructionRef(ids[0]).result : k;
+    const x := columnBase(f, ids[p], index);
+    if (x == none() || !idiomBeforeHeader(f, graph, x, h)
+      || !columnLoad(f, ids[p + 1], f.instructionRef(ids[p]).result)) { continue; }
+    scale := none();
+    if (n == p + 10) {
+      const mul := ids[p + 2];
+      match f.instructionRef(mul).operation {
+        Operation.Binary { operation } => { if (operation != Binary.Mul) { continue; } },
+        _ => { continue; },
+      }
+      scale = f.operandsOf(mul)[0];
+      if (f.operandsOf(mul)[1] != f.instructionRef(ids[p + 1]).result || !idiomBeforeHeader(f, graph, scale, h)) { continue; }
+    }
+    // The fixed suffix is two loads, FMA, store, counter update,
+    // bound comparison and a positive matrix-row pointer increment.
+    if (!columnLoad(f, ids[n - 7], row) || !columnLoad(f, ids[n - 6], result)) { continue; }
+    const mac := ids[n - 5];
+    match f.instructionRef(mac).operation {
+      Operation.FusedMultiplyAdd => {},
+      _ => { continue; },
+    }
+    const args := f.operandsOf(mac);
+    if (args[0] != f.instructionRef(ids[n - 8]).result || args[1] != f.instructionRef(ids[n - 7]).result
+      || args[2] != f.instructionRef(ids[n - 6]).result || !columnStore(f, ids[n - 4], result, f.instructionRef(mac).result)) { continue; }
+    const back := body.edges.asSlice()[0].arguments.asSlice();
+    const stride := match f.instructionRef(ids[n - 1]).operation {
+      Operation.Offset { offset } => offset,
+      _ => { continue; },
+    };
+    if (stride == 0 || stride > 2147483647 || f.operandsOf(ids[n - 1])[0] != row
+      || back[1] != f.instructionRef(ids[n - 1]).result || back[0] != f.instructionRef(ids[n - 3]).result
+      || !columnStep(f, ids[n - 3], Binary.Add, k, shifted ? 1 : 8)) { continue; }
+    const limit := columnLimit(f, ids[n - 2], body.value, back[0]);
+    if (limit == none() || !idiomBeforeHeader(f, graph, limit, h)) { continue; }
+    if (split && columnLimit(f, a[count - 1], head.value, initial[0]) != limit) { continue; }
+    rows := limit;
+    // Strength reduction can turn the element counter into a byte offset.
+    if (!shifted) {
+      if (!f.isBits(limit) || (f.constantOf(limit).low & 7) != 0) { continue; }
+      const depth := f.constantOf(limit).low >> 3;
+      rows = try f.integer(64, depth);
+    }
+    const plan: ColumnDots = { .dst = dst, .x = x, .matrix = matrix, .cols = cols,
+      .rows = rows, .stride = stride, .scale = scale, .beta = beta };
+    return emitColumnDots(f, h, entry, plan);
+  }
+  return .Ok(false);
+}
+
 /// Vectorize contiguous f32/f64 maps with up to seven loads, including
 /// one coefficient read through a loop-invariant pointer. Check the trip
 /// count and aliasing before using SIMD. Keep the original operations
