@@ -2,12 +2,12 @@ import c.embed { EmbedPool }
 import c.ident as Ident { IdentTable }
 import c.int128 { I128, U128 }
 import c.loc as Loc { LineCol }
-import c.macro_table { ChunkPool }
+import c.macro_table as MT { ChunkPool }
 import c.standard { CStandard }
 import c.token as Tok
 import lang.closures as Closures
 import lang.config as Config
-import lang.const_eval as CE
+import lang.const_eval as CE { ConstEvalOutcome }
 import lang.const_val { ConstVal }
 import lang.decl_cache {
   CachedBodyRange,
@@ -23,6 +23,11 @@ import lang.layout as Layout
 import lang.literal as Lit { FloatSuffix, IntLiteralType, Keyword }
 import lang.parser.core as C
 import lang.parser.types {
+  MIG_BUILTIN,
+  MIG_COMPILE_ERROR,
+  MIG_DROP_IN_PLACE,
+  MIG_LITERAL_SUFFIX,
+  MIG_OCTAL,
   NO_DIAG_DETAIL,
   ParserDiag,
   DeclSession,
@@ -61,7 +66,7 @@ import lang.scope as Scope {
 }
 import lang.slices as Slices
 import lang.static_eval as SE { ConstFnBody, EvalCacheEntry, EvalContext, EvalOutcome }
-import lang.token_stream { CToken, CTokenKind, makeBaseToken, StreamPosition, TokenStream }
+import lang.token_stream as TS { CToken, CTokenKind, makeBaseToken, StreamPosition, TokenStream }
 import lang.type as Ty {
   ArrayKind,
   FieldSpec,
@@ -71,12 +76,14 @@ import lang.type as Ty {
   ScalarKind,
   TagId,
   TagKind as TypeTagKind,
+  TypeArena,
   TypeId,
   TypeKind,
   VariantPayloadKind,
 }
 import lang.typed_tree as TT {
   BinaryOpKind,
+  BuiltinKind,
   ClosurePackData,
   ComptimeOpData,
   ComptimeOpKind,
@@ -91,6 +98,7 @@ import lang.typed_tree as TT {
   NO_DECL,
   NO_EXPR,
   NO_INIT,
+  SC_NONE,
   Span,
   StmtExprNode,
   StmtExprNodeKind,
@@ -312,6 +320,70 @@ pub fn parseStaticVecNewExpr(
   idents: &IdentTable,
 ) -> Result<u32, AllocError>;
 
+fn canStartVelTypedCompoundLit(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false;
+  }
+  const u := types.unqualified(types.desugarTypedef(types.unwrapLifetimeApp(types.unbrandValue(ty))));
+  if (!u.isValid()) {
+    return false;
+  }
+  const n := types.node(u);
+  match n.kind {
+    TypeKind.Scalar => {
+      return n.scalar != ScalarKind.Void;
+    },
+    TypeKind.BitInt | TypeKind.Pointer | TypeKind.Array => {
+      return true;
+    },
+    TypeKind.Tag => {
+      const rec := types.tagRecord(n.tag);
+      return !rec.isTaggedEnum
+        && !rec.isSliceFatPtr
+        && !rec.isDynFatPtr
+        && !rec.isClosureFatPtr
+        && !rec.isEffectVal
+        && !rec.isStaticVec
+        && !rec.isStaticStr
+        && !rec.isFieldOfEnum
+        && !rec.isTagOfEnum;
+    },
+    _ => {
+      return false;
+    },
+  };
+}
+
+fn tryApplyVelExprLifetimeArgs(
+  p: &mut Parser,
+  ty: TypeId,
+  sp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<TypeId, AllocError> {
+  if (!p.velEnabled || !C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LT)) {
+    return .Ok(ty);
+  }
+  ltArgs := Vec<u16>.new(p.alloc);
+  if (!(try C.parseVelLifetimeArgList(p, &mut ltArgs, chunkPool, embedPool, idents))) {
+    return .Ok(ty);
+  }
+  const uqBase := session.types.unqualified(session.types.unbrandValue(session.types.desugarTypedef(ty)));
+  expectedLt: usize = (usize)0;
+  if (Slices.isSliceFatPtrType(&session.types, uqBase)) {
+    expectedLt = (usize)1;
+  } else if (uqBase.isValid() && session.types.node(uqBase).kind == TypeKind.Tag) {
+    expectedLt = (usize)session.types.tagRecord(session.types.node(uqBase).tag).lifetimeParamCount;
+  }
+  if (ltArgs.len() != expectedLt) {
+    _ := try C.emitDiag(p, DiagCode.UnknownLifetime, sp);
+    return .Ok(ty);
+  }
+  return session.types.lifetimeAppOf(ty, ltArgs);
+}
+
 /// Handles `idTok` resolving to a `GenericType`: parses `<Args>.Variant(...)` (`S6`).
 pub fn finishGenericTypeExpr(
   p: &mut Parser,
@@ -336,16 +408,33 @@ pub fn finishGenericTypeExpr(
     try C.emitDiag(p, DiagCode.GenericArityMismatch, baseSpan);
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan)));
   }
-  const argsOpt := try Parser.parseGenericTypeArgList(p, session, chunkPool, embedPool, idents);
+  gLts := Vec<u16>.new(p.alloc);
+  const argsOpt := try Parser.parseGenericArgListWithLifetimes(p, &mut gLts, session, chunkPool, embedPool, idents);
   const args := match argsOpt {
     .Some(value) => value,
     .None => {
       return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan)));
     },
   };
-  const instTy := try Parser.instantiateGenericType(p, templateIdx, args, baseSpan, session, chunkPool, embedPool, idents);
+  instTy := try Parser.instantiateGenericType(p, templateIdx, args, baseSpan, session, chunkPool, embedPool, idents);
+  if (gLts.len() > (usize)0) {
+    expLtLen: usize = (usize)0;
+    if ((usize)templateIdx < session.generics.templates.len()) {
+      expLtLen = session.generics.templates.asSlice()[(usize)templateIdx].lifetimeParams.len();
+    }
+    if (gLts.len() != expLtLen) {
+      _ := try C.emitDiag(p, DiagCode.UnknownLifetime, baseSpan);
+    } else {
+      instTy = try session.types.lifetimeAppOf(instTy, gLts);
+    }
+  }
   if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_DOT)) {
     return .Ok(try Parser.parseEnumVariantConstruct(p, instTy, baseSpan, session, chunkPool, embedPool, idents));
+  }
+  if (p.velEnabled && !p.noStructLit
+    && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)
+    && canStartVelTypedCompoundLit(&session.types, instTy)) {
+    return Parser.finishCompoundLitExpr(p, baseSpan, SC_NONE, instTy, session, chunkPool, embedPool, idents);
   }
   try C.emitDiag(p, DiagCode.TypeUsedAsValue, baseSpan);
   return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan)));
@@ -389,7 +478,9 @@ fn makeConstFnSubScope(p: &Parser) -> Result<ScopeTable, AllocError> {
 
 fn makeConstFnSubStream(p: &Parser) -> Result<TokenStream, AllocError> {
   emptyChunks := Vec<u32>.new(p.alloc);
-  return TokenStream.make(p.alloc, emptyChunks.asSlice(), p.mode);
+  s := try TokenStream.make(p.alloc, emptyChunks.asSlice(), p.mode);
+  s.velEnabled = p.velEnabled;
+  return .Ok(s);
 }
 
 fn buildConstFnSubParser(
@@ -488,6 +579,11 @@ fn buildConstFnSubParser(
     .activeOriginModuleId = LOCAL_MODULE,
     .seenTestNames = Vec<ByteBuf>.new(p.alloc),
     .nextTestIdx = 0,
+    .trackLegacy = false,
+    .warnLegacy = false,
+    .denyLegacy = false,
+    .recordMigrate = false,
+    .inUnaryMinus = false,
   };
   return .Ok(sub);
 }
@@ -1283,12 +1379,18 @@ fn finishModuleAliasResolved(
     return .Ok(try Parser.finishQualifiedInterfaceCall(p, res.declId, fullQualSpan, session, chunkPool, embedPool, idents));
   }
   if (res.kind == NamespaceMemberKind.TypeDecl) {
+    const resTy := try tryApplyVelExprLifetimeArgs(p, (TypeId){ .index = res.typeId }, fullQualSpan, session, chunkPool, embedPool, idents);
     if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_DOT)
-      && Effects.isBrandedServiceType(&session.types, (TypeId){ .index = res.typeId })) {
-      return .Ok(try Parser.finishBrandedServiceCall(p, (TypeId){ .index = res.typeId }, fullQualSpan, session, chunkPool, embedPool, idents));
+      && Effects.isBrandedServiceType(&session.types, resTy)) {
+      return .Ok(try Parser.finishBrandedServiceCall(p, resTy, fullQualSpan, session, chunkPool, embedPool, idents));
     }
     if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_DOT)) {
-      return .Ok(try Parser.parseEnumVariantConstruct(p, (TypeId){ .index = res.typeId }, fullQualSpan, session, chunkPool, embedPool, idents));
+      return .Ok(try Parser.parseEnumVariantConstruct(p, resTy, fullQualSpan, session, chunkPool, embedPool, idents));
+    }
+    if (p.velEnabled && !p.noStructLit
+      && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)
+      && canStartVelTypedCompoundLit(&session.types, resTy)) {
+      return Parser.finishCompoundLitExpr(p, fullQualSpan, SC_NONE, resTy, session, chunkPool, embedPool, idents);
     }
     try C.emitDiag(p, DiagCode.TypeUsedAsValue, fullQualSpan);
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan)));
@@ -2243,14 +2345,20 @@ fn parsePrimaryIdentTemplateEnv(
       return .Ok(try finishGenericFnExpr(p, bDeclId, idIdent, sp, session, chunkPool, embedPool, idents));
     },
     TemplateEnvKind.TypeDecl => {
+      const exprTy := try tryApplyVelExprLifetimeArgs(p, bTy, sp, session, chunkPool, embedPool, idents);
       if (C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_DOT)) {
-        if (Slices.isStaticVecType(&session.types, bTy) || Slices.isStaticStrType(&session.types, bTy)) {
-          return .Ok(try finishComptimeBuilderNew(p, bTy, sp, session, chunkPool, embedPool, idents));
+        if (Slices.isStaticVecType(&session.types, exprTy) || Slices.isStaticStrType(&session.types, exprTy)) {
+          return .Ok(try finishComptimeBuilderNew(p, exprTy, sp, session, chunkPool, embedPool, idents));
         }
-        if (Effects.isBrandedServiceType(&session.types, bTy)) {
-          return .Ok(try Parser.finishBrandedServiceCall(p, bTy, sp, session, chunkPool, embedPool, idents));
+        if (Effects.isBrandedServiceType(&session.types, exprTy)) {
+          return .Ok(try Parser.finishBrandedServiceCall(p, exprTy, sp, session, chunkPool, embedPool, idents));
         }
-        return .Ok(try Parser.parseEnumVariantConstruct(p, bTy, sp, session, chunkPool, embedPool, idents));
+        return .Ok(try Parser.parseEnumVariantConstruct(p, exprTy, sp, session, chunkPool, embedPool, idents));
+      }
+      if (p.velEnabled && !p.noStructLit
+        && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)
+        && canStartVelTypedCompoundLit(&session.types, exprTy)) {
+        return Parser.finishCompoundLitExpr(p, sp, SC_NONE, exprTy, session, chunkPool, embedPool, idents);
       }
       try C.emitDiag(p, DiagCode.TypeUsedAsValue, sp);
       return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)));
@@ -2315,8 +2423,8 @@ fn parsePrimaryIdentScopeRec(
     return .Ok(try Parser.finishQualifiedInterfaceCall(p, rec.declId, sp, session, chunkPool, embedPool, idents));
   }
   if (rec.kind == DeclKind.Typedef) {
+    const recTy0 := try tryApplyVelExprLifetimeArgs(p, (TypeId){ .index = rec.typeId }, sp, session, chunkPool, embedPool, idents);
     if (p.velEnabled && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_DOT)) {
-      const recTy0 := (TypeId){ .index = rec.typeId };
       if (Slices.isStaticVecType(&session.types, recTy0) || Slices.isStaticStrType(&session.types, recTy0)) {
         return .Ok(try finishComptimeBuilderNew(p, recTy0, sp, session, chunkPool, embedPool, idents));
       }
@@ -2324,6 +2432,11 @@ fn parsePrimaryIdentScopeRec(
         return .Ok(try Parser.finishBrandedServiceCall(p, recTy0, sp, session, chunkPool, embedPool, idents));
       }
       return .Ok(try Parser.parseEnumVariantConstruct(p, recTy0, sp, session, chunkPool, embedPool, idents));
+    }
+    if (p.velEnabled && !p.noStructLit
+      && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)
+      && canStartVelTypedCompoundLit(&session.types, recTy0)) {
+      return Parser.finishCompoundLitExpr(p, sp, SC_NONE, recTy0, session, chunkPool, embedPool, idents);
     }
     const tdErrCode := (p.velEnabled) ? (DiagCode.TypeUsedAsValue) : (DiagCode.UnexpectedToken);
     try C.emitDiag(p, tdErrCode, sp);
@@ -2414,6 +2527,11 @@ fn resolvePrimaryIdent(
           return .Ok(try Parser.finishBrandedServiceCall(p, tpTy, sp, session, chunkPool, embedPool, idents));
         }
         return .Ok(try Parser.parseEnumVariantConstruct(p, tpTy, sp, session, chunkPool, embedPool, idents));
+      }
+      if (!p.noStructLit
+        && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)
+        && canStartVelTypedCompoundLit(&session.types, tpTy)) {
+        return Parser.finishCompoundLitExpr(p, sp, SC_NONE, tpTy, session, chunkPool, embedPool, idents);
       }
       try C.emitDiag(p, DiagCode.TypeUsedAsValue, sp);
       return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)));
@@ -2721,6 +2839,9 @@ fn parseTypeQueryField(
   const rawTgtDec := try session.types.decay(tgtEx.ty);
   const rawDecU := session.types.unqualified(session.types.unbrandValue(rawTgtDec));
   const isRawPtr := rawDecU.isValid() && session.types.node(rawDecU).kind == TypeKind.Pointer;
+  if (isRawPtr && p.strictUnsafe && p.unsafeDepth == 0) {
+    try C.emitDiag(p, DiagCode.UnsafeOperationRequired, endSp);
+  }
   const isRefBase := rawDecU.isValid() && session.types.node(rawDecU).kind == TypeKind.Ref;
   const isArrow := isRawPtr || isRefBase;
   const baseRecRaw := (isArrow) ? (session.types.node(rawDecU).inner) : (tgtEx.ty);
@@ -3710,6 +3831,76 @@ fn evalTypeQuerySingleArg(
   return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.boolType(), endSp)));
 }
 
+fn parseTypeQuerySizeOfVal(
+  p: &mut Parser,
+  baseSpan: Span,
+  fullSp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  const sizeTy := session.types.sizeType(&p.target);
+  if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
+    try C.emitDiag(p, DiagCode.InvalidCompileQuery, fullSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, sizeTy, fullSp)));
+  }
+  _ := try C.skip(p, chunkPool, embedPool, idents);
+  const savedExp := C.swapExpectedExprTy(p, TypeId.invalid());
+  const savedHasSig := p.hasExpectedClosureSig;
+  const savedNoStruct := p.noStructLit;
+  p.hasExpectedClosureSig = false;
+  p.noStructLit = false;
+  p.unevaluatedDepth = p.unevaluatedDepth + 1;
+  const subId := try Parser.parseExpr(p, session, chunkPool, embedPool, idents);
+  p.unevaluatedDepth = p.unevaluatedDepth - 1;
+  p.expectedExprTy = savedExp;
+  p.hasExpectedClosureSig = savedHasSig;
+  p.noStructLit = savedNoStruct;
+  const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+  const endSp := Span.merge(baseSpan, Span.fromToken(rp));
+  const sub := p.typed.getExpr(subId);
+  if (sub.kind == ExprKind.Error) {
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, sizeTy, endSp)));
+  }
+  if (sub.isBitField) {
+    try C.emitDiag(p, DiagCode.BitFieldSizeofOrAlignof, endSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, sizeTy, endSp)));
+  }
+  if (!sub.ty.isValid() || session.types.isFunction(sub.ty) || !session.types.isComplete(sub.ty)) {
+    try C.emitDiag(p, DiagCode.SizeofOrAlignofInvalidOperand, endSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, sizeTy, endSp)));
+  }
+  try p.typed.extraTypeReads.push(sub.ty);
+  const unqTarget := session.types.unqualified(sub.ty);
+  if (unqTarget.isValid() && session.types.node(unqTarget).kind == TypeKind.Tag) {
+    const tagNameBytes := session.types.tagRecord(session.types.node(unqTarget).tag).identity.tagName.asBytes();
+    if (tagNameBytes.len > (usize)0) {
+      ti := (usize)0;
+      const stLen := p.scope.tags.len();
+      while (ti < stLen) {
+        const sr := p.scope.tags.asSlice()[ti];
+        if (sr.scopeDepth == 0 && sr.name != Ident.NONE && sameBytes(IdentTable.spelling(idents, sr.name), tagNameBytes)) {
+          _ := try ScopeTable.lookupTag(&mut p.scope, sr.name);
+          break;
+        }
+        ti = ti + (usize)1;
+      }
+    }
+  }
+  if (session.types.isVariablyModified(sub.ty)) {
+    ex := TT.makeExpr(ExprKind.SizeofExpr, sizeTy, endSp);
+    ex.lhs = subId;
+    ex.extra = sub.ty.index;
+    return .Ok(try p.typed.addExpr(ex));
+  }
+  const sz: u64 = match try Layout.typeLayout(p.alloc, &session.types, sub.ty, &p.target) {
+    .Some(tl) => tl.size,
+    .None => 0,
+  };
+  return .Ok(try C.makeVelConstUIntExpr(p, sz, sizeTy, ExprKind.IntLit, endSp, session));
+}
+
 pub fn parseVelTypeQuery(
   p: &mut Parser,
   baseSpan: Span,
@@ -3737,6 +3928,9 @@ pub fn parseVelTypeQuery(
   }
   if (sameBytes(pred, "tagOf")) {
     return parseTypeQueryTagOf(p, baseSpan, fullSp, session, chunkPool, embedPool, idents);
+  }
+  if (sameBytes(pred, "sizeOfVal")) {
+    return parseTypeQuerySizeOfVal(p, baseSpan, fullSp, session, chunkPool, embedPool, idents);
   }
 
   if (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_LT)) {
@@ -3785,14 +3979,21 @@ pub fn parseVelTypeQuery(
   return evalTypeQuerySingleArg(p, pred, args.asSlice()[(usize)0], endSp, session);
 }
 
-pub fn parseVelCompileErrorArgs(
+fn parseVelCompileErrorArgsImpl(
   p: &mut Parser,
   startSpan: Span,
+  isAtIntrinsic: bool,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
+  if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
+    _ := try C.emitLegacyDiag(p, startSpan, "bare 'compileError(...)' is deprecated; use '@compileError(...)'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      _ := try session.addMigrateEditSpan(startSpan, "@compileError", MIG_COMPILE_ERROR);
+    }
+  }
   _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
   const u8Ty := session.types.scalar(ScalarKind.UnsignedChar);
   const strTy := try Slices.materializeSliceType(u8Ty, true, &mut session.types, &p.target);
@@ -3851,6 +4052,17 @@ pub fn parseVelCompileErrorArgs(
   }
   try C.emitDiagWithDetail(p, DiagCode.CompileError, errSp, msgBytes.asBytes(), session);
   return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), errSp)));
+}
+
+pub fn parseVelCompileErrorArgs(
+  p: &mut Parser,
+  startSpan: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  return parseVelCompileErrorArgsImpl(p, startSpan, false, session, chunkPool, embedPool, idents);
 }
 
 pub fn parseVelCompileErrorStmt(
@@ -4224,17 +4436,22 @@ fn parsePrimaryParen(
 ) -> Result<u32, AllocError> {
   _ := try C.skip(p, chunkPool, embedPool, idents);
   p.runDirectPending = false;
+  const savedNeg := p.inUnaryMinus;
+  p.inUnaryMinus = false;
   if (C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)) {
     lpTok := makeBaseToken(CTokenKind.Punct, lpSpan.toLoc(), (LineCol){ .line = lpSpan.line, .col = lpSpan.col });
     lpTok.punct = Tok.TK_LPAREN;
     lpTok.endLine = lpSpan.endLine;
     lpTok.endCol = lpSpan.endCol;
-    return .Ok(try Parser.parseStmtExpr(p, lpTok, session, chunkPool, embedPool, idents));
+    const seId := try Parser.parseStmtExpr(p, lpTok, session, chunkPool, embedPool, idents);
+    p.inUnaryMinus = savedNeg;
+    return .Ok(seId);
   }
   const savedNoStruct := p.noStructLit;
   p.noStructLit = false;
   const innerId := try Parser.parseExpr(p, session, chunkPool, embedPool, idents);
   p.noStructLit = savedNoStruct;
+  p.inUnaryMinus = savedNeg;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   ex := p.typed.getExpr(innerId);
   ex.span = Span.merge(lpSpan, Span.fromToken(rp));
@@ -4269,10 +4486,44 @@ fn parsePrimaryNullptrLit(
   return .Ok(try p.typed.addExpr(ex));
 }
 
+fn getIntLitRawBytes<'a>(
+  p: &'a Parser,
+  sp: Span,
+  dStart: u32,
+  dLen: u32,
+  session: &'a DeclSession,
+  chunkPool: &'a ChunkPool,
+  idents: &'a IdentTable,
+) -> &'a [u8] {
+  if (dLen > 0) {
+    return TokenStream.tokenDataRange(&p.stream, dStart, dLen);
+  }
+  if (!TokenStream.inSyntheticFrame(&p.stream) && sp.chunkInstance != Loc.NO_INSTANCE) {
+    const cids := p.stream.chunkIds.asSlice();
+    if ((usize)sp.chunkInstance < cids.len) {
+      const cid := (usize)cids[(usize)sp.chunkInstance];
+      const chunks := chunkPool.chunks.asSlice();
+      if (cid < chunks.len) {
+        const chunk := &chunks[cid];
+        const toks := chunk.tokens.asSlice();
+        if ((usize)sp.tokenIndex < toks.len) {
+          const rawTok := toks[(usize)sp.tokenIndex];
+          if (rawTok.kind == Tok.TK_PP_NUMBER) {
+            return MT.ppTokenBytes(rawTok, chunk.text.asBytes(), idents);
+          }
+        }
+      }
+    }
+  }
+  return session.sliceSpanBytes(sp);
+}
+
 // Literal parsers consume the lookahead already classified by parsePrimaryExpr.
 fn parsePrimaryIntLit(
   p: &mut Parser,
   session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  idents: &IdentTable,
   sp: Span,
 ) -> Result<u32, AllocError> {
   const tok := &p.stream.peekTok;
@@ -4280,25 +4531,83 @@ fn parsePrimaryIntLit(
   const dStart := tok.dataStart;
   const dLen := tok.dataLen;
   p.stream.hasPeek = false;
+  const wasInUnaryMinus := p.inUnaryMinus;
+  p.inUnaryMinus = false;
+  if (p.trackLegacy) {
+    isLegOct := false;
+    isLegSuf := false;
+    replOpt: Option<ByteBuf> = .None;
+    {
+      const rawBytes := getIntLitRawBytes(p, sp, dStart, dLen, session, chunkPool, idents);
+      isLegOct = rawBytes.len > (usize)1 && Lit.isLegacyOctalLiteral(rawBytes);
+      isLegSuf = rawBytes.len > (usize)1 && Lit.isLegacyCIntSuffix(rawBytes);
+      if ((isLegOct || isLegSuf) && p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+        replOpt = try Lit.legacyIntSuffixReplacement(p.alloc, rawBytes, &p.target, p.mode);
+      }
+    }
+    if (isLegOct || isLegSuf) {
+      msg: &[u8] = isLegOct
+        ? (isLegSuf
+        ? "legacy C octal literal and integer suffix are deprecated; use '0o...' and Vel suffixes (e.g. u32, u64, usize)"
+        : "legacy C leading-zero octal literal is deprecated; use '0o...'")
+        : "legacy C integer suffix is deprecated; use Vel suffixes (e.g. u32, i64, u64, usize)";
+      _ := try C.emitLegacyDiag(p, sp, msg, session);
+      if let .Some(repl) = &replOpt {
+        const mk := isLegSuf ? MIG_LITERAL_SUFFIX : MIG_OCTAL;
+        _ := try session.addMigrateEditSpan(sp, repl.asBytes(), mk);
+      }
+    }
+  }
+  isWideCap := false;
   match iv.ty {
     IntLiteralType.BitInt(bi) => {
-      if (bi.width == 0 && dLen > 0) {
-        const spBytes := TokenStream.tokenDataRange(&p.stream, dStart, dLen);
-        if let .Some(wl) = Lit.parseWideBitIntLiteral(spBytes, p.mode, Ty.BITINT_MAXWIDTH) {
-          const ty := try session.types.bitInt(wl.width, wl.isSigned);
-          const isZeroVal := wl.value.isZero();
-          ex := TT.makeExpr(ExprKind.IntLit, ty, sp);
-          ex.isConstExpr = true;
-          ex.isIntConstExpr = true;
-          ex.isNullPtrConst = isZeroVal;
-          ex.constValIdx = try session.addConstVal(ConstVal.fromWideInt(wl.value, wl.isSigned, ty));
-          return .Ok(try p.typed.addExpr(ex));
-        }
-      }
+      isWideCap = bi.width == 0 && dLen > 0;
+    },
+    IntLiteralType.VelInt128(_) => {
+      isWideCap = dLen > 0;
     },
     _ => {},
   };
-  const ty := try intLiteralTypeToTypeId(&mut session.types, iv.ty);
+  if (isWideCap) {
+    const spBytes := TokenStream.tokenDataRange(&p.stream, dStart, dLen);
+    const wideOpt := p.velEnabled
+      ? Lit.parseWideVelIntLiteral(spBytes, p.mode, Ty.BITINT_MAXWIDTH)
+      : Lit.parseWideBitIntLiteral(spBytes, p.mode, Ty.BITINT_MAXWIDTH);
+    if let .Some(wl) = wideOpt {
+      const ty := (wl.isVelInt128)
+      ? (try intLiteralTypeToTypeId(&mut session.types, IntLiteralType.VelInt128(wl.isSigned), &p.target))
+      : (try session.types.bitInt(wl.width, wl.isSigned));
+      if (!wasInUnaryMinus && wl.velMinNegCandidate) {
+        try C.emitDiag(p, DiagCode.InvalidIntegerLiteral, sp);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, ty, sp)));
+      }
+      if (wl.isVelInt128 || (p.velEnabled && wl.width <= 128U)) {
+        const lo := wl.value.limb(0);
+        const hi := wl.value.limb(1);
+        const cv := (wl.isSigned)
+        ? (ConstVal.fromSigned(I128.fromParts(hi, lo), ty))
+        : (ConstVal.fromUnsigned(U128.fromParts(hi, lo), ty));
+        ex := TT.makeExpr(ExprKind.IntLit, ty, sp);
+        ex.isConstExpr = true;
+        ex.isIntConstExpr = true;
+        ex.isNullPtrConst = lo == 0ULL && hi == 0ULL;
+        ex.constValIdx = try session.addConstVal(cv);
+        return .Ok(try p.typed.addExpr(ex));
+      }
+      const isZeroVal := wl.value.isZero();
+      ex := TT.makeExpr(ExprKind.IntLit, ty, sp);
+      ex.isConstExpr = true;
+      ex.isIntConstExpr = true;
+      ex.isNullPtrConst = isZeroVal;
+      ex.constValIdx = try session.addConstVal(ConstVal.fromWideInt(wl.value, wl.isSigned, ty));
+      return .Ok(try p.typed.addExpr(ex));
+    }
+  }
+  const ty := try intLiteralTypeToTypeId(&mut session.types, iv.ty, &p.target);
+  if (!wasInUnaryMinus && iv.velMinNegCandidate) {
+    try C.emitDiag(p, DiagCode.InvalidIntegerLiteral, sp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, ty, sp)));
+  }
   ex := TT.makeExpr(ExprKind.IntLit, ty, sp);
   ex.isConstExpr = true;
   ex.isIntConstExpr = true;
@@ -4446,22 +4755,44 @@ fn makePrimaryFuncNameExpr(
 fn parsePrimaryVaStart(
   p: &mut Parser,
   sp: Span,
+  isAtIntrinsic: bool,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
+  if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
+    _ := try C.emitLegacyDiag(p, sp, "legacy 'va_start'/'__builtin_va_start' is deprecated; use '@vaStart'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      _ := try session.addMigrateEditSpan(sp, "@vaStart", MIG_BUILTIN);
+    }
+  }
   _ := try C.next(p, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const apId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
   lastId := NO_EXPR;
   if (optIsSome(try C.eatPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
     lastId = try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
   }
+  p.noStructLit = savedNoStruct;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   ex := TT.makeExpr(ExprKind.VaStart, session.types.voidType(), Span.merge(sp, Span.fromToken(rp)));
   ex.lhs = apId;
   ex.rhs = lastId;
   return .Ok(try p.typed.addExpr(ex));
+}
+
+fn trimAsciiSpace(raw: &[u8]) -> &[u8] {
+  s := (usize)0;
+  e := raw.len;
+  while (s < e && (raw[s] == 32 || raw[s] == 9 || raw[s] == 10 || raw[s] == 13)) {
+    s = s + (usize)1;
+  }
+  while (e > s && (raw[e - (usize)1] == 32 || raw[e - (usize)1] == 9 || raw[e - (usize)1] == 10 || raw[e - (usize)1] == 13)) {
+    e = e - (usize)1;
+  }
+  return raw[s..e];
 }
 
 fn parsePrimaryVaArg(
@@ -4473,11 +4804,47 @@ fn parsePrimaryVaArg(
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
   _ := try C.next(p, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const apId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
-  _ := try C.expectPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents);
+  p.noStructLit = savedNoStruct;
+  const commaTok := try C.expectPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents);
   const argTy := try Parser.parseTypeName(p, session, chunkPool, embedPool, idents);
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
-  ex := TT.makeExpr(ExprKind.VaArg, argTy, Span.merge(sp, Span.fromToken(rp)));
+  const fullSp := Span.merge(sp, Span.fromToken(rp));
+  if (p.velEnabled && p.trackLegacy) {
+    _ := try C.emitLegacyDiag(p, fullSp, "legacy 'va_arg'/'__builtin_va_arg' is deprecated; use '@vaArg<T>(ap)'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      const spR := session.spanToByteRange(sp);
+      const apR := session.spanToByteRange(p.typed.getExpr(apId).span);
+      const commaR := session.spanToByteRange(Span.fromToken(commaTok));
+      const rpR := session.spanToByteRange(Span.fromToken(rp));
+      if (spR.valid && apR.valid && commaR.valid && rpR.valid
+        && spR.start <= apR.start && commaR.end <= rpR.start && rpR.end >= spR.start) {
+        const src := session.migrateSrc.asBytes();
+        const apTxt := src[(usize)apR.start..(usize)apR.end];
+        const tyTxt := trimAsciiSpace(src[(usize)commaR.end..(usize)rpR.start]);
+        if (tyTxt.len > (usize)0) {
+          repl := ByteBuf.new(p.alloc);
+          try repl.pushStr("@vaArg<");
+          try repl.pushBytes(tyTxt);
+          try repl.pushStr(">(");
+          try repl.pushBytes(apTxt);
+          try repl.pushStr(")");
+          while (session.migrateEdits.len() > (usize)0) {
+            const tail := &session.migrateEdits.asSlice()[session.migrateEdits.len() - (usize)1];
+            if (tail.startByte >= spR.start && tail.endByte <= rpR.end) {
+              _ := session.migrateEdits.pop();
+            } else {
+              break;
+            }
+          }
+          _ := try session.addMigrateEditBytes(spR.start, rpR.end, repl.asBytes(), MIG_BUILTIN);
+        }
+      }
+    }
+  }
+  ex := TT.makeExpr(ExprKind.VaArg, argTy, fullSp);
   ex.lhs = apId;
   ex.extra = argTy.index;
   return .Ok(try p.typed.addExpr(ex));
@@ -4486,15 +4853,25 @@ fn parsePrimaryVaArg(
 fn parsePrimaryVaCopy(
   p: &mut Parser,
   sp: Span,
+  isAtIntrinsic: bool,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
+  if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
+    _ := try C.emitLegacyDiag(p, sp, "legacy 'va_copy'/'__builtin_va_copy' is deprecated; use '@vaCopy'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      _ := try session.addMigrateEditSpan(sp, "@vaCopy", MIG_BUILTIN);
+    }
+  }
   _ := try C.next(p, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const dstId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
   _ := try C.expectPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents);
   const srcId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  p.noStructLit = savedNoStruct;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   ex := TT.makeExpr(ExprKind.VaCopy, session.types.voidType(), Span.merge(sp, Span.fromToken(rp)));
   ex.lhs = dstId;
@@ -4505,13 +4882,23 @@ fn parsePrimaryVaCopy(
 fn parsePrimaryVaEnd(
   p: &mut Parser,
   sp: Span,
+  isAtIntrinsic: bool,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
+  if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
+    _ := try C.emitLegacyDiag(p, sp, "legacy 'va_end'/'__builtin_va_end' is deprecated; use '@vaEnd'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      _ := try session.addMigrateEditSpan(sp, "@vaEnd", MIG_BUILTIN);
+    }
+  }
   _ := try C.next(p, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const apId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  p.noStructLit = savedNoStruct;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   ex := TT.makeExpr(ExprKind.VaEnd, session.types.voidType(), Span.merge(sp, Span.fromToken(rp)));
   ex.lhs = apId;
@@ -4561,7 +4948,7 @@ fn tryParsePrimaryCBuiltinIdent(
   }
   if ((sameBytes(idBytes, "__builtin_va_start") || sameBytes(idBytes, "__builtin_c23_va_start") || sameBytes(idBytes, "va_start"))
     && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
-    return .Ok(.Some(try parsePrimaryVaStart(p, sp, session, chunkPool, embedPool, idents)));
+    return .Ok(.Some(try parsePrimaryVaStart(p, sp, false, session, chunkPool, embedPool, idents)));
   }
   if ((sameBytes(idBytes, "__builtin_va_arg") || sameBytes(idBytes, "va_arg"))
     && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
@@ -4569,11 +4956,11 @@ fn tryParsePrimaryCBuiltinIdent(
   }
   if ((sameBytes(idBytes, "__builtin_va_copy") || sameBytes(idBytes, "va_copy"))
     && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
-    return .Ok(.Some(try parsePrimaryVaCopy(p, sp, session, chunkPool, embedPool, idents)));
+    return .Ok(.Some(try parsePrimaryVaCopy(p, sp, false, session, chunkPool, embedPool, idents)));
   }
   if ((sameBytes(idBytes, "__builtin_va_end") || sameBytes(idBytes, "va_end"))
     && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
-    return .Ok(.Some(try parsePrimaryVaEnd(p, sp, session, chunkPool, embedPool, idents)));
+    return .Ok(.Some(try parsePrimaryVaEnd(p, sp, false, session, chunkPool, embedPool, idents)));
   }
   return .Ok(.None);
 }
@@ -4620,9 +5007,12 @@ fn parsePrimaryClosureAlloc(
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, Span.fromToken(mTok)))));
   }
   _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const allocId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
   _ := try C.expectPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents);
   const closId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  p.noStructLit = savedNoStruct;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   const fullSp := Span.merge(sp, Span.fromToken(rp));
   const closEx := p.typed.getExpr(closId);
@@ -4663,33 +5053,30 @@ fn parsePrimaryClosureAlloc(
   return .Ok(try p.typed.addExpr(ex));
 }
 
-fn parsePrimaryMemDropInPlace(
+fn finishVelDropInPlace(
   p: &mut Parser,
   sp: Span,
+  diagSp: Span,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
-  p.runDirectPending = false;
-  _ := try C.next(p, chunkPool, embedPool, idents); // `.`
-  const mTok := try C.next(p, chunkPool, embedPool, idents);
-  if (mTok.kind != CTokenKind.Ident || !sameBytes(IdentTable.spelling(idents, mTok.ident), "dropInPlace")) {
-    try C.emitDiag(p, DiagCode.UndeclaredIdentifier, Span.fromToken(mTok));
-    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.voidType(), Span.merge(sp, Span.fromToken(mTok)))));
-  }
   explicitDropTy := TypeId.invalid();
   if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_LT)) {
     if let .Some(dArgs) = try Parser.parseGenericTypeArgList(p, session, chunkPool, embedPool, idents) {
       if (dArgs.len() == (usize)1) {
         explicitDropTy = dArgs.asSlice()[(usize)0];
       } else {
-        try C.emitDiag(p, DiagCode.GenericArityMismatch, Span.fromToken(mTok));
+        try C.emitDiag(p, DiagCode.GenericArityMismatch, diagSp);
       }
     }
   }
   _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+  const savedNoStruct := p.noStructLit;
+  p.noStructLit = false;
   const ptrId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  p.noStructLit = savedNoStruct;
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   const fullSp := Span.merge(sp, Span.fromToken(rp));
   if (p.strictUnsafe && p.unsafeDepth == 0) {
@@ -4711,6 +5098,340 @@ fn parsePrimaryMemDropInPlace(
   dpEx.lhs = ptrId;
   dpEx.extra = targetTy.index;
   return .Ok(try p.typed.addExpr(dpEx));
+}
+
+fn parsePrimaryMemDropInPlace(
+  p: &mut Parser,
+  sp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  p.runDirectPending = false;
+  _ := try C.next(p, chunkPool, embedPool, idents); // `.`
+  const mTok := try C.next(p, chunkPool, embedPool, idents);
+  const mSpan := Span.fromToken(mTok);
+  if (mTok.kind != CTokenKind.Ident || !sameBytes(IdentTable.spelling(idents, mTok.ident), "dropInPlace")) {
+    try C.emitDiag(p, DiagCode.UndeclaredIdentifier, mSpan);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.voidType(), Span.merge(sp, mSpan))));
+  }
+  if (p.velEnabled && p.trackLegacy) {
+    const legacySp := Span.merge(sp, mSpan);
+    _ := try C.emitLegacyDiag(p, legacySp, "legacy 'Mem.dropInPlace' is deprecated; use '@dropInPlace'", session);
+    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      _ := try session.addMigrateEditSpan(legacySp, "@dropInPlace", MIG_DROP_IN_PLACE);
+    }
+  }
+  return finishVelDropInPlace(p, sp, mSpan, session, chunkPool, embedPool, idents);
+}
+
+fn skipOptParenTail(
+  p: &mut Parser,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  if (C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
+    _ := try C.skip(p, chunkPool, embedPool, idents);
+    _ := try C.skipBalanced(p, Tok.TK_LPAREN, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+  }
+  return .Ok(true);
+}
+
+fn parseVelAtCastOrBitcast(
+  p: &mut Parser,
+  atSp: Span,
+  headSp: Span,
+  isBitcast: bool,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LT)) {
+    try C.emitDiag(p, DiagCode.GenericArityMismatch, headSp);
+    _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+  }
+  const argsOpt := try Parser.parseGenericTypeArgList(p, session, chunkPool, embedPool, idents);
+  targetTy := TypeId.invalid();
+  match argsOpt {
+    .Some(tArgs) => {
+      if (tArgs.len() != (usize)1) {
+        try C.emitDiag(p, DiagCode.GenericArityMismatch, headSp);
+        _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+      }
+      targetTy = tArgs.asSlice()[(usize)0];
+    },
+    .None => {
+      _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+    },
+  };
+  _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+  const savedExp := C.swapExpectedExprTy(p, isBitcast ? TypeId.invalid() : targetTy);
+  const savedHasSig := p.hasExpectedClosureSig;
+  const savedNoStruct := p.noStructLit;
+  p.hasExpectedClosureSig = false;
+  p.noStructLit = false;
+  const operandId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  p.expectedExprTy = savedExp;
+  p.hasExpectedClosureSig = savedHasSig;
+  p.noStructLit = savedNoStruct;
+  const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+  const rpSp := Span.fromToken(rp);
+  if (!isBitcast) {
+    return Parser.checkAndBuildCastExpr(p, atSp, rpSp, targetTy, operandId, session);
+  }
+  const fullSp := Span.merge(atSp, rpSp);
+  const operand := p.typed.getExpr(operandId);
+  const dstUnq := session.types.unqualified(targetTy);
+  if (operand.kind == ExprKind.Error || !targetTy.isValid()) {
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnq.isValid() ? dstUnq : session.types.intType(), fullSp)));
+  }
+  const srcTy := operand.ty;
+  if (!session.types.isBitcastAllowedType(srcTy) || !session.types.isBitcastAllowedType(dstUnq)) {
+    try C.emitDiag(p, DiagCode.InvalidBitcast, fullSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnq, fullSp)));
+  }
+  const srcLayOpt := try Layout.typeLayout(p.alloc, &session.types, srcTy, &p.target);
+  const dstLayOpt := try Layout.typeLayout(p.alloc, &session.types, dstUnq, &p.target);
+  srcSz: u64 = 0ULL;
+  dstSz: u64 = 0ULL;
+  layOk := false;
+  if let .Some(sl) = srcLayOpt {
+    if let .Some(dl) = dstLayOpt {
+      srcSz = sl.size;
+      dstSz = dl.size;
+      layOk = true;
+    }
+  }
+  if (!layOk || srcSz != dstSz) {
+    try C.emitDiag(p, DiagCode.InvalidBitcast, fullSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnq, fullSp)));
+  }
+  if (p.strictUnsafe && p.unsafeDepth == 0
+    && (session.types.containsRawPointer(srcTy) || session.types.containsRawPointer(dstUnq))) {
+    try C.emitDiag(p, DiagCode.UnsafeOperationRequired, fullSp);
+  }
+  const argsStart := (u32)(p.typed.callArgs.len());
+  try p.typed.callArgs.push(operandId);
+  ex := TT.makeExpr(ExprKind.BuiltinCall, dstUnq, fullSp);
+  ex.builtinKind = BuiltinKind.Bitcast;
+  ex.rhs = argsStart;
+  ex.extra = 1;
+  if (operand.isConstExpr && operand.constValIdx != NO_CONST) {
+    const cv := try CE.cloneConstVal(p.alloc, session.getConstVal(operand.constValIdx));
+    match try CE.evalBitcastConst(p.alloc, &cv, srcTy, dstUnq, &session.types, &p.target) {
+      ConstEvalOutcome.Value(val) => {
+        ex.isConstExpr = true;
+        ex.isIntConstExpr = session.types.isInteger(dstUnq);
+        ex.isNullPtrConst = val.isNullPointerConstant(&session.types);
+        ex.constValIdx = try session.addConstVal(val);
+      },
+      ConstEvalOutcome.Error(code) => {
+        if (p.unevaluatedDepth == 0) {
+          try C.emitDiag(p, code, fullSp);
+          ex.kind = ExprKind.Error;
+        }
+      },
+      ConstEvalOutcome.NotConstant => {},
+    };
+  }
+  return .Ok(try p.typed.addExpr(ex));
+}
+
+fn parseVelAtVaArg(
+  p: &mut Parser,
+  atSp: Span,
+  headSp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LT)) {
+    try C.emitDiag(p, DiagCode.GenericArityMismatch, headSp);
+    _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+  }
+  const argsOpt := try Parser.parseGenericTypeArgList(p, session, chunkPool, embedPool, idents);
+  argTy := TypeId.invalid();
+  match argsOpt {
+    .Some(tArgs) => {
+      if (tArgs.len() != (usize)1) {
+        try C.emitDiag(p, DiagCode.GenericArityMismatch, headSp);
+        _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+      }
+      argTy = tArgs.asSlice()[(usize)0];
+    },
+    .None => {
+      _ := try skipOptParenTail(p, chunkPool, embedPool, idents);
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+    },
+  };
+  _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+  const apId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
+  ex := TT.makeExpr(ExprKind.VaArg, argTy, Span.merge(atSp, Span.fromToken(rp)));
+  ex.lhs = apId;
+  ex.extra = argTy.index;
+  return .Ok(try p.typed.addExpr(ex));
+}
+
+fn parseVelAtIntrinsic(
+  p: &mut Parser,
+  atSp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  _ := try C.skip(p, chunkPool, embedPool, idents); // `@`
+  p.runDirectPending = false;
+  const nameTok := try C.peek(p, chunkPool, embedPool, idents);
+  const nameSp := Span.fromToken(nameTok);
+  const headSp := Span.merge(atSp, nameSp);
+  if (nameTok.kind != CTokenKind.Ident) {
+    try C.emitDiag(p, DiagCode.UnknownIntrinsic, headSp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+  }
+  _ := try C.skip(p, chunkPool, embedPool, idents);
+  const idBytes := IdentTable.spelling(idents, nameTok.ident);
+  const nLen := idBytes.len;
+  const b0: u8 = (nLen > (usize)0) ? idBytes[(usize)0] : (u8)0;
+  isAtBuiltin := false;
+  if (nLen == (usize)3) {
+    if ((b0 == 'f' && sameBytes(idBytes, "fma"))
+      || (b0 == 'a' && sameBytes(idBytes, "abs"))
+      || (b0 == 'c' && (sameBytes(idBytes, "clz") || sameBytes(idBytes, "ctz")))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)4) {
+    if (b0 == 'c' && sameBytes(idBytes, "cast")) {
+      return parseVelAtCastOrBitcast(p, atSp, headSp, false, session, chunkPool, embedPool, idents);
+    }
+    if ((b0 == 'c' && sameBytes(idBytes, "ceil"))
+      || (b0 == 'f' && sameBytes(idBytes, "fabs"))
+      || (b0 == 't' && sameBytes(idBytes, "trap"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)5) {
+    if (b0 == 'v' && sameBytes(idBytes, "vaArg")) {
+      return parseVelAtVaArg(p, atSp, headSp, session, chunkPool, embedPool, idents);
+    }
+    if (b0 == 'v' && sameBytes(idBytes, "vaEnd")) {
+      if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
+        _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.voidType(), headSp)));
+      }
+      return parsePrimaryVaEnd(p, atSp, true, session, chunkPool, embedPool, idents);
+    }
+    if ((b0 == 'b' && sameBytes(idBytes, "bswap"))
+      || (b0 == 'f' && sameBytes(idBytes, "floor"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)6) {
+    if (b0 == 'v' && sameBytes(idBytes, "vaCopy")) {
+      if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
+        _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.voidType(), headSp)));
+      }
+      return parsePrimaryVaCopy(p, atSp, true, session, chunkPool, embedPool, idents);
+    }
+    if ((b0 == 'm' && (sameBytes(idBytes, "memcpy") || sameBytes(idBytes, "memset") || sameBytes(idBytes, "memcmp")))
+      || (b0 == 'e' && sameBytes(idBytes, "expect"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)7) {
+    if (b0 == 'b' && sameBytes(idBytes, "bitcast")) {
+      return parseVelAtCastOrBitcast(p, atSp, headSp, true, session, chunkPool, embedPool, idents);
+    }
+    if (b0 == 'v' && sameBytes(idBytes, "vaStart")) {
+      if (!C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LPAREN)) {
+        _ := try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents);
+        return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.voidType(), headSp)));
+      }
+      return parsePrimaryVaStart(p, atSp, true, session, chunkPool, embedPool, idents);
+    }
+    if (b0 == 'm' && sameBytes(idBytes, "memmove")) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)8) {
+    if ((b0 == 'c' && sameBytes(idBytes, "copysign"))
+      || (b0 == 'p' && sameBytes(idBytes, "popcount"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)10) {
+    if (b0 == 'a' && sameBytes(idBytes, "atomicLoad")) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)11) {
+    if (b0 == 'd' && sameBytes(idBytes, "dropInPlace")) {
+      return finishVelDropInPlace(p, atSp, headSp, session, chunkPool, embedPool, idents);
+    }
+    if ((b0 == 'u' && sameBytes(idBytes, "unreachable"))
+      || (b0 == 'a' && (sameBytes(idBytes, "addOverflow") || sameBytes(idBytes, "atomicStore")))
+      || (b0 == 's' && sameBytes(idBytes, "subOverflow"))
+      || (b0 == 'm' && sameBytes(idBytes, "mulOverflow"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)12) {
+    if (b0 == 'c' && sameBytes(idBytes, "compileError")) {
+      return parseVelCompileErrorArgsImpl(p, atSp, true, session, chunkPool, embedPool, idents);
+    }
+  } else if (nLen == (usize)13) {
+    if (b0 == 'a' && sameBytes(idBytes, "atomicFetchOr")) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)14) {
+    if (b0 == 'a' && (sameBytes(idBytes, "atomicExchange")
+      || sameBytes(idBytes, "atomicFetchAdd")
+      || sameBytes(idBytes, "atomicFetchSub")
+      || sameBytes(idBytes, "atomicFetchAnd")
+      || sameBytes(idBytes, "atomicFetchXor"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)17) {
+    if (b0 == 'a' && (sameBytes(idBytes, "atomicThreadFence") || sameBytes(idBytes, "atomicSignalFence"))) {
+      isAtBuiltin = true;
+    }
+  } else if (nLen == (usize)21) {
+    if (b0 == 'a' && sameBytes(idBytes, "atomicCompareExchange")) {
+      isAtBuiltin = true;
+    }
+  }
+  if (isAtBuiltin) {
+    return Parser.parseVelAtBuiltinCall(p, atSp, idBytes, session, chunkPool, embedPool, idents);
+  }
+  try C.emitDiag(p, DiagCode.UnknownIntrinsic, headSp);
+  return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), headSp)));
+}
+
+fn parsePrimaryVelArrayLiteral(
+  p: &mut Parser,
+  sp: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  const arrTy := try Parser.parseVelTypeExpr(p, session, chunkPool, embedPool, idents);
+  const unqArr := session.types.unbrandValue(session.types.unqualified(arrTy));
+  const isArr := unqArr.isValid() && session.types.node(unqArr).kind == TypeKind.Array;
+  const hasLBrace := C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE);
+  if (isArr && hasLBrace) {
+    return Parser.finishCompoundLitExpr(p, sp, SC_NONE, arrTy, session, chunkPool, embedPool, idents);
+  }
+  try C.emitDiag(p, DiagCode.TypeUsedAsValue, sp);
+  if (hasLBrace) {
+    _ := try C.skip(p, chunkPool, embedPool, idents);
+    _ := try C.skipBalanced(p, Tok.TK_LBRACE, Tok.TK_RBRACE, chunkPool, embedPool, idents);
+  }
+  return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)));
 }
 
 fn parsePrimaryMetaEnumConstruct(
@@ -4901,7 +5622,21 @@ fn parsePrimaryIdentDispatch(
     || sameBytes(idBytes, "dyn")
     || sameBytes(idBytes, "unsafe")
     || sameBytes(idBytes, "mut")
-    || sameBytes(idBytes, "owned");
+    || sameBytes(idBytes, "owned")
+    || sameBytes(idBytes, "type");
+    if (!isKeywordTok && !p.noStructLit
+      && C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)) {
+      const scParsed := Ty.parseVelScalarTypeName(idBytes);
+      match scParsed {
+        Ty.VelScalarParse.USize | Ty.VelScalarParse.ISize
+          | Ty.VelScalarParse.F32 | Ty.VelScalarParse.F64
+          | Ty.VelScalarParse.Int { .. } => {
+          const scTy := try session.types.resolveVelScalarType(scParsed, &p.target);
+          return Parser.finishCompoundLitExpr(p, sp, SC_NONE, scTy, session, chunkPool, embedPool, idents);
+        },
+        _ => {},
+      };
+    }
     const diagCode := (isKeywordTok) ? DiagCode.UnexpectedToken : DiagCode.TypeUsedAsValue;
     try C.emitDiag(p, diagCode, sp);
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)));
@@ -4944,8 +5679,15 @@ pub fn parsePrimaryExpr(
   }
 
   // `vel` closure literal `|...| ...`, `|| ...`, `move |...| ...`, `move || ...` (`S9`),
-  // plus `.Variant` shorthand, `{ ... }` untyped struct/array literals, and `static { ... }` (`S12a`).
+  // normalized `@<name>` intrinsics, `.Variant` shorthand, `[N]T`/`[_]T { ... }`, `{ ... }` literals,
+  // and `static { ... }` (`S12a`).
   if (p.velEnabled) {
+    if (tk == CTokenKind.Punct && tpu == TS.TK_VEL_AT) {
+      return parseVelAtIntrinsic(p, sp, session, chunkPool, embedPool, idents);
+    }
+    if (!p.noStructLit && tk == CTokenKind.Punct && tpu == Tok.TK_LBRACKET) {
+      return parsePrimaryVelArrayLiteral(p, sp, session, chunkPool, embedPool, idents);
+    }
     if (tk == CTokenKind.Punct && (tpu == Tok.TK_PIPE || tpu == Tok.TK_PIPE_PIPE)) {
       return .Ok(try parseLambdaExpr(p, false, sp, session, chunkPool, embedPool, idents));
     }
@@ -4985,7 +5727,7 @@ pub fn parsePrimaryExpr(
   }
   // Integer constant (`LEX-5`, `CE-1`, wide `_BitInt` `TY-4`).
   if (tk == CTokenKind.IntConst) {
-    return parsePrimaryIntLit(p, session, sp);
+    return parsePrimaryIntLit(p, session, chunkPool, idents, sp);
   }
   // Floating constant (`LEX-6`, `CE-2`, `TY-7` decimal, `TY-9` imaginary, `TY-10` Annex H).
   if (tk == CTokenKind.FloatConst) {

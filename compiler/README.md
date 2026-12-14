@@ -29,7 +29,7 @@ LLD 18 (`clang-18` and `lld-18` on Ubuntu), then run:
 ```sh
 mkdir -p build/release
 VEL_NO_LLVM_DAEMON=1 "$stage0" --stdlib stdlib --root compiler/src --no-cache \
-  --backend=llvm -O2 -flto=thin --clang=clang-18 \
+  --backend=llvm -O2 -flto=thin --clang="$(command -v clang-18)" \
   -Wl,--thinlto-jobs=4 -Wl,--threads=4 \
   -o build/release/vel compiler/src/main.vel
 ```
