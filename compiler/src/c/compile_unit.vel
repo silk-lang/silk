@@ -32,6 +32,8 @@ import backend.ssa_data as ssa_data
 import backend.ssa_data { DataObject, DataPointer, LoweredFunction }
 import backend.ssa_function {
   AbiExtension,
+  ConstantForm,
+  Operation,
   Binary,
   CallingConvention,
   Kind,
@@ -2100,6 +2102,63 @@ fn collectLocalRoObjects(a: AllocRef, objs: &[CDataObject]) -> Result<Vec<DataOb
   return .Ok(out);
 }
 
+// Cross-unit splices cannot carry private object addresses or a call that
+// changes its binding when the consumer's local names are qualified.
+fn selfContained(f: &SsaFunction, locals: &LocalNames) -> bool {
+  if (f.variadic || f.hasReturnsTwice() || f.hasIndirectBranch() || f.strictFloat
+    || f.heldCount() > 280 || f.blockCount() > 90 || f.arguments.len() == 0) { return false; }
+  const constants := f.constantsSlice();
+  for (j: usize = 0; j < constants.len; j++) {
+    if (constants[j].form != ConstantForm.Bits) { return false; }
+  }
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i);
+    if (inst.removed) { continue; }
+    match inst.operation {
+      Operation.Call { symbol, .. } => {
+        const name := f.symbolName(symbol);
+        if (sameBytes(name, f.name()) || renameLookup(name, locals.names.asSlice(), locals.slots.asSlice()) != USIZE_MAX) {
+          return false;
+        }
+      },
+      Operation.InlineAsm { .. } => { return false; },
+      _ => {},
+    }
+  }
+  return true;
+}
+
+// Only consider original calls. Imported calls are deliberately left alone
+// so mutually recursive or forwarding APIs never cause recursive expansion.
+fn inlineImports(
+  a: AllocRef,
+  cand: &mut InlineCandidate,
+  imports: &[InlineCandidate],
+  names: &[ByteBuf],
+  slots: &[usize],
+  remaining: &mut usize,
+) -> Result<usize, AllocError> {
+  f := &mut cand.function;
+  if (f.heldCount() > 1200 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(0); }
+  const end := f.instructionCount();
+  count: usize = 0;
+  for (i: usize = 0; i < end && *remaining > 0; i++) {
+    if (f.instructionRef(i).removed) { continue; }
+    if let Operation.Call { symbol, .. } = f.instructionRef(i).operation {
+      const idx := renameLookup(f.symbolName(symbol), names, slots);
+      if (idx == USIZE_MAX) { continue; }
+      const other := &imports[idx];
+      const cost := other.function.heldCount() + 1;
+      if (cost > *remaining || f.heldCount() + cost > 6000) { continue; }
+      if (try ssa_inline.inlineSingleCall(a, f, &mut cand.trapOrigins, i, &other.function, &other.trapOrigins, false)) {
+        *remaining = *remaining - cost;
+        count++;
+      }
+    }
+  }
+  return .Ok(count);
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -2107,6 +2166,8 @@ fn collectLocalRoObjects(a: AllocRef, objs: &[CDataObject]) -> Result<Vec<DataOb
 /// the inlined SSA in `opt.llvmFunctions` instead. Returns `true` when emission failed.
 fn emitUnitWhole(
   a: AllocRef,
+  harvest: bool,
+  pool: &mut Vec<InlineCandidate>,
   cfg: &UnitCodegenConfig,
   unit: &PreprocessedUnit,
   parsed: &ParseUnitResult,
@@ -2353,6 +2414,48 @@ fn emitUnitWhole(
     }
   }
 
+  if (harvest) {
+    // Capture after local inlining, before machine-code emission. The
+    // original standalone unit and all of its definitions stay in the link.
+    while (cands.len() > 0) {
+      const info := &infos.asSlice()[cands.len() - 1];
+      const spec := &fnSpecs[info.specIndex];
+      if let .Some(cand) = cands.pop() {
+        if (spec.binding == SymbolBinding.External && !cand.internal && cand.hint != InlineHint.Never
+          && sameBytes(spec.linkSymbol.asBytes(), cand.function.name()) && info.localObjects.len() == 0
+          && selfContained(&cand.function, localSymbols)) {
+          try pool.push(cand);
+        }
+      }
+    }
+    return .Ok(false);
+  }
+
+  if (pool.len() != 0) {
+    // Reject collisions with private names on the receiving side, including
+    // the nested calls in each imported body.
+    names := Vec<ByteBuf>.new(a);
+    for (i: usize = 0; i < pool.len(); i++) {
+      const body := &pool.asSlice()[i].function;
+      if (renameLookup(body.name(), localSymbols.names.asSlice(), localSymbols.slots.asSlice()) == USIZE_MAX
+        && selfContained(body, localSymbols)) {
+        try names.push(try ByteBuf.fromSlice(a, body.name()));
+      } else {
+        try names.push(ByteBuf.new(a));
+      }
+    }
+    slots := try renameIndex(a, names.asSlice());
+    remaining: usize = 16384;
+    for (i: usize = 0; i < cands.len() && remaining != 0; i++) {
+      const changes := try inlineImports(a, &mut cands.asMutSlice()[i], pool.asSlice(), names.asSlice(), slots.asSlice(), &mut remaining);
+      if (changes != 0) {
+        opt.inlinedCalls += (u64)changes;
+        // The persistent native cache keys each body by its post-inline SSA.
+        opt.inlineDecisions.asMutSlice()[i].postDigest = ssa_inline.computeSsaDigest(&cands.asSlice()[i].function);
+      }
+    }
+  }
+
   // Inlining can move a reference to a function-local constant into another
   // function. Retain the immutable, relocation-free tables the SSA optimizer
   // can use even after their defining candidate is popped.
@@ -2548,7 +2651,8 @@ fn emitUnitWhole(
         while (inherited.len() > 0) {
           if let .Some(table) = inherited.pop() { try localRo.push(table); }
         }
-        _ := try ssa_pipeline.prepareWithData(
+        tables := Vec<DataObject>.new(a);
+        _ := try ssa_pipeline.prepareWithTables(
           &mut cand.function,
           cfg.optLevel,
           &skipped,
@@ -2556,8 +2660,16 @@ fn emitUnitWhole(
           false,
           fileRoObjects,
           localRo.asSlice(),
-          isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
+          isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables)
         );
+        while (tables.len() != 0) {
+          if let .Some(data) = tables.pop() {
+            const size := (u64)data.image.len();
+            try info.localObjects.push((CDataObject){
+              .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true,
+            });
+          }
+        }
         localDataTemplates := Vec<LocalDataTemplate>.new(a);
         singleA64 := A64Fragment.new(a);
         singleX86 := X86Fragment.new(a);
@@ -3553,8 +3665,9 @@ fn computeHeaderInlineDemand(
   return .Ok(true);
 }
 
-/// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
-pub fn compileUnitWithPersist(
+/// Compile with optional cross-unit inlining. A producer fills the pool
+/// without emitting code. A consumer reads it after ordinary local inlining.
+pub fn compileLinkedUnit(
   a: AllocRef,
   unit: &PreprocessedUnit,
   mode: LanguageMode,
@@ -3570,6 +3683,8 @@ pub fn compileUnitWithPersist(
   idents: &IdentTable,
   policy: &WarningPolicy,
   parserDiagsOut: &mut Vec<ResolvedDiagnostic>,
+  harvest: bool,
+  pool: &mut Vec<InlineCandidate>,
 ) -> Result<CompiledUnit, AllocError> {
   _ := parserDiagsOut;
   optLevel := cfg.optLevel;
@@ -3719,6 +3834,8 @@ pub fn compileUnitWithPersist(
   if (wholeUnit) {
     emitFailed = try emitUnitWhole(
       a,
+      harvest,
+      pool,
       cfg,
       unit,
       &parsed,
@@ -3822,6 +3939,29 @@ pub fn compileUnitWithPersist(
     .dwarfUnit = dwarfUnit,
   };
   return .Ok(cuOut);
+}
+
+/// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
+pub fn compileUnitWithPersist(
+  a: AllocRef,
+  unit: &PreprocessedUnit,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  persist: &mut PersistCache,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  parserDiagsOut: &mut Vec<ResolvedDiagnostic>,
+) -> Result<CompiledUnit, AllocError> {
+  pool := Vec<InlineCandidate>.new(a);
+  return compileLinkedUnit(a, unit, mode, target, hosted, cfg, modeHash, declSess, bodyCache, persist,
+    chunkPool, embedPool, idents, policy, parserDiagsOut, false, &mut pool);
 }
 
 /// Compiles one preprocessed translation unit with an explicit [`UnitCodegenConfig`].

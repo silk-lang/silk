@@ -10,6 +10,8 @@ import backend.bitcode { RuntimeDemand }
 import backend.dwarf_debug { DwarfUnit }
 import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
+import backend.ssa_inline { InlineCandidate }
+import backend.x86_object { RelocationKind as XReloc }
 import backend.x86_frame as x86_frame
 import c.body_cache { BodyCacheStore }
 import c.compile_unit as CU
@@ -4193,6 +4195,147 @@ fn emitDirectCompileOutputs(
   return .Ok(true);
 }
 
+// For a dense cross-file call cluster, replay at most one producer and one
+// consumer. Inspecting the same relocations for cached units and fresh units
+// keeps the decision independent of parallel scheduling and cache state.
+fn specializeLinks(
+  a: AllocRef,
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  hosted: bool,
+  unitCfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  paths: &SearchPaths,
+  predefs: &[u8],
+  forcedSlice: &[ByteBuf],
+  policy: &WarningPolicy,
+  inputsSlice: &[ByteBuf],
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  compiledUnits: &mut Vec<CompiledUnit>,
+  keys: &[Key128],
+) -> Result<bool, AllocError> {
+  const n := inputsSlice.len;
+  if (unitCfg.optLevel != Level.O3 || !unitCfg.enableInline || unitCfg.emitDebug
+    || resolvedTarget.id() != TargetId.X8664UnknownLinuxGnu || opts.action != CcAction.Link
+    || opts.linkerArgs.len() != 0 || n < 2 || compiledUnits.len() != n || n > 256) { return .Ok(false); }
+  names := Vec<ByteBuf>.new(a);
+  owners := Vec<usize>.new(a);
+  counts := Vec<usize>.new(a);
+  for (i: usize = 0; i < n; i++) {
+    try counts.push(0);
+    const cu := &compiledUnits.asSlice()[i];
+    if (cu.x86Fragment.weakFunctions.len() != 0 || cu.x86Fragment.weakObjects.len() != 0) { return .Ok(false); }
+    localIdx := try CU.renameIndex(a, cu.localSymbols.asSlice());
+    const defs := cu.x86Fragment.functions.asSlice();
+    for (k: usize = 0; k < defs.len; k++) {
+      const name := defs[k].symbol.asBytes();
+      if (!sameBytes(name, defs[k].exported.asBytes()) || CU.renameLookup(name, cu.localSymbols.asSlice(), localIdx.asSlice()) != USIZE_MAX) { continue; }
+      try names.push(try ByteBuf.fromSlice(a, name));
+      try owners.push(i);
+    }
+  }
+  slots := try CU.renameIndex(a, names.asSlice());
+  for (i: usize = 0; i < names.len(); i++) {
+    if (CU.renameLookup(names.asSlice()[i].asBytes(), names.asSlice(), slots.asSlice()) != i) { return .Ok(false); }
+  }
+  best: usize = 0;
+  consumer: usize = USIZE_MAX;
+  producer: usize = USIZE_MAX;
+  for (i: usize = 0; i < n; i++) {
+    const defs := compiledUnits.asSlice()[i].x86Fragment.functions.asSlice();
+    for (k: usize = 0; k < defs.len; k++) {
+      const rel := defs[k].relocations.asSlice();
+      const syms := defs[k].symbols.asSlice();
+      if (rel.len < 16) { continue; }
+      for (j: usize = 0; j < rel.len; j++) {
+        if (rel[j].kind != XReloc.Plt32 && rel[j].kind != XReloc.Pc32) { continue; }
+        if (rel[j].target >= syms.len) { continue; }
+        const idx := CU.renameLookup(syms[rel[j].target].asBytes(), names.asSlice(), slots.asSlice());
+        if (idx == USIZE_MAX) { continue; }
+        const source := owners.asSlice()[idx];
+        if (source != i) { counts.asMutSlice()[source]++; }
+      }
+      for (j: usize = 0; j < n; j++) {
+        const hits := counts.asSlice()[j];
+        counts.asMutSlice()[j] = 0;
+        // Prefer repeated calls to one interface over a mixed dispatcher.
+        if (hits < 16 || hits * 2 < rel.len) { continue; }
+        const score := hits * hits / rel.len;
+        if (score > best) { producer = j; consumer = i; best = score; }
+      }
+    }
+  }
+  if (producer == USIZE_MAX) { return .Ok(false); }
+  // Bound the extra work even when a large amalgamation calls a small API.
+  for (k: usize = 0; k < 2; k++) {
+    const defs := compiledUnits.asSlice()[k == 0 ? producer : consumer].x86Fragment.functions.asSlice();
+    if (defs.len > 512) { return .Ok(false); }
+    size: usize = 0;
+    for (j: usize = 0; j < defs.len; j++) {
+      size += defs[j].code.len();
+      if (size > 131072) { return .Ok(false); }
+    }
+  }
+
+  // Keep a separate cache entry for this ordered pair. Its dependencies
+  // are the union of both units, including headers and include directories.
+  const cache := keys.len == n && session.sources.persist.isEnabled();
+  pair := (Key128){ .high = 0, .low = 0 };
+  if (cache) {
+    h := ContentHash.stream();
+    h.append("cc-inline-pair-v1");
+    h.appendWord(keys[producer].high, 8);
+    h.appendWord(keys[producer].low, 8);
+    h.appendWord(keys[consumer].high, 8);
+    h.appendWord(keys[consumer].low, 8);
+    const digest := h.finish();
+    pair = (Key128){ .high = digest.high, .low = digest.low };
+    if let .Some(hit) = try session.sources.persist.tryLoadUnitFragment(pair) {
+      restored := try CU.compiledUnitFromEncoded(a, hit.encodedA64.asBytes(),
+        hit.encodedX86.asBytes(), hit.encodedDwarf.asBytes(), hit.localSymbols.asSlice());
+      _ := replace<CompiledUnit>(&mut compiledUnits.asMutSlice()[consumer], restored);
+      return .Ok(true);
+    }
+  }
+  watched := CU.LocalNames.new(a);
+  pool := Vec<InlineCandidate>.new(a);
+  for (stage: usize = 0; stage < 2; stage++) {
+    const uIdx := stage == 0 ? producer : consumer;
+    unit := try PP.preprocessUnitWithIncludes(session, paths, predefs, forcedSlice, inputsSlice[uIdx].asBytes());
+    if (unit.isTimeDependent) { return .Ok(false); }
+    if (cache) {
+      pathsHere := try collectUnitWatchedPaths(a, inputsSlice[uIdx].asBytes(), &unit, forcedSlice, paths.dirs.asSlice());
+      for (i: usize = 0; i < pathsHere.len(); i++) {
+        _ := try watched.add(a, pathsHere.asSlice()[i].asBytes());
+      }
+    }
+    dummy := Vec<ResolvedDiagnostic>.new(a);
+    compiled := try CU.compileLinkedUnit(a, &unit, opts.mode, resolvedTarget, hosted, unitCfg, modeHash,
+      declSession, bodyCache, &mut session.sources.persist, &session.chunkPool, &session.embedPool,
+      &session.idents, policy, &mut dummy, stage == 0, &mut pool);
+    if (compiled.hasErrors) { return .Ok(false); }
+    if (stage == 0) {
+      // Only the exported bodies outlive this pass. Release the temporary
+      // producer here, just as the consumer is moved into the link below.
+      _ := compiled;
+      if (pool.len() == 0) { return .Ok(false); }
+    } else {
+      if (cache) {
+        encoded := try compiled.x86Fragment.encode();
+        deps := watched.take(a);
+        empty: &[u8] = "";
+        none: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+        _ := try session.sources.persist.storeUnitFragment(pair, false, deps.asSlice(), empty, encoded.asBytes(),
+          empty, empty, none, compiled.localSymbols.asSlice(), empty);
+      }
+      _ := replace<CompiledUnit>(&mut compiledUnits.asMutSlice()[uIdx], compiled);
+    }
+  }
+  return .Ok(true);
+}
+
 fn checkDirectDifferential(
   a: AllocRef,
   opts: &CcOptions,
@@ -4215,6 +4358,7 @@ fn checkDirectDifferential(
   freshDecl.features = featuresFromOptions(opts);
   freshBody := try BodyCacheStore.make(a, true);
   freshUnits := Vec<CompiledUnit>.new(a);
+  unstable := false;
   fuIdx: usize = 0;
   while (fuIdx < inputsSlice.len) {
     inputPath := inputsSlice[fuIdx].asBytes();
@@ -4242,8 +4386,14 @@ fn checkDirectDifferential(
       policy,
       &mut dummyP
     );
+    if (freshUnit.isTimeDependent) { unstable = true; }
     try freshUnits.push(fc);
     fuIdx = fuIdx + 1;
+  }
+  if (!unstable && nativeLinkInputs.len == 0) {
+    noKeys: &[Key128] = { .ptr = nullptr, .len = 0 };
+    _ := try specializeLinks(a, opts, resolvedTarget, hosted, unitCfg, modeHash, paths, predefs,
+      forcedSlice, policy, inputsSlice, &mut freshSession, &mut freshDecl, &mut freshBody, &mut freshUnits, noKeys);
   }
   freshAllBytes := ByteBuf.new(a);
   fMut := freshUnits.asMutSlice();
@@ -4629,6 +4779,12 @@ fn runCompileCommand(
 
   if (hasErrors) {
     return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+  }
+
+  if (!useLlvm && nativeObjInputs.len() == 0 && !anyTimeDependent) {
+    _ := try specializeLinks(a, opts, resolvedTarget, hosted, &unitCfg, modeHash, &paths,
+      predefs.asBytes(), forcedSlice, &policy, inputsSlice, &mut session, &mut declSession,
+      &mut bodyCache, &mut compiledUnits, unitFragKeys.asSlice());
   }
 
   isDarwin := resolvedTarget.id() == TargetId.Aarch64AppleDarwin || resolvedTarget.id() == TargetId.X8664AppleDarwin;
@@ -5078,5 +5234,44 @@ test "c.driver direct x86 countdown branches preserve the exit value and early e
     cmd := Command.new(a, bin.asStr());
     status := expectOk(cmd.status());
     expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0);
+  }
+}
+
+test "c.driver direct O3 cross-unit inlining tracks both sides of a cached link" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc();
+    td := expectOk(tempDir());
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu);
+    producer := expectOk(path_mod.join(a, td.path(), "step.c"));
+    consumer := expectOk(path_mod.join(a, td.path(), "start.c"));
+    header := expectOk(path_mod.join(a, td.path(), "step.h"));
+    cache := expectOk(path_mod.join(a, td.path(), "cache"));
+    _ := expectOk(fs.writeFile(a, producer.asStr(), "#include \"step.h\"\nint step(int x) { return x + INC; }\n"));
+    outputDir := expectOk(path_mod.join(a, td.path(), "bin"));
+    _ := expectOk(fs.mkdirAll(a, outputDir.asStr()));
+    _ := expectOk(fs.mkdirAll(a, cache.asStr()));
+    // Force a dense call cluster without relying on loop unrolling.
+    body := expectOk(ByteBuf.fromStr(a, "int step(int); int main(void) { int x = 1;\n"));
+    for (i: usize = 0; i < 20; i++) { _ := expectOk(body.pushStr("x = step(x);\n")); }
+    _ := expectOk(body.pushStr("return x; }\n"));
+    _ := expectOk(fs.writeFile(a, consumer.asStr(), body.asStr()));
+    for (i: usize = 0; i < 3; i++) {
+      if (i != 1) {
+        _ := expectOk(fs.writeFile(a, header.asStr(), i == 0 ? "#define INC 1\n" : "#define INC (2)\n"));
+      }
+      // New destinations bypass the whole-output shortcut on the second
+      // and third links. Only the producer header changes for the third.
+      const out: str = i == 0 ? "bin/cold" : i == 1 ? "bin/warm" : "bin/updated";
+      flags: [9]str = {
+        "--backend=direct", "-O3", "-j2", "--cache-dir", cache.asStr(), "step.c", "start.c", "-o", out
+      };
+      args := makeArgVec(a, flags[..]);
+      result := expectOk(runArgs(a, args.asSlice(), target, td.path()));
+      expectEqual(result.status, 0);
+      bin := expectOk(path_mod.join(a, td.path(), out));
+      cmd := Command.new(a, bin.asStr());
+      status := expectOk(cmd.status());
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, i == 2 ? 41 : 21);
+    }
   }
 }

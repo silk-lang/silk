@@ -2124,6 +2124,99 @@ fn computeCallGraphSccs(a: AllocRef, index: &[usize], candidates: &[InlineCandid
 // ============================================================================
 // Decision Tracking & Module-Level Bottom-Up SCC Inliner
 // ============================================================================
+// A helper borrowing a local pointer may read it and update it in place,
+// but may not expose the address or use a different memory representation.
+// Exclude alternate slot addresses and implicit frame inspection as well.
+fn directPointerAccesses(f: &SsaFunction, address: u64, slot: usize, call: usize, arg: usize) -> bool {
+  reads: usize = 0;
+  writes: usize = 0;
+  for (b: usize = 0; b < f.blockCount(); b++) {
+    const block := f.block(b);
+    if (block.value == address || block.secondValue == address
+      || block.thirdValue == address || block.fourthValue == address) { return false; }
+    const edges := block.edges.asSlice();
+    for (i: usize = 0; i < edges.len; i++) {
+      const args := edges[i].arguments.asSlice();
+      for (j: usize = 0; j < args.len; j++) { if (args[j] == address) { return false; } }
+    }
+    const ids := block.instructions.asSlice();
+    for (i: usize = 0; i < ids.len; i++) {
+      const id := ids[i];
+      const inst := f.instructionRef(id);
+      match inst.operation {
+        Operation.FrameAddress => { return false; },
+        Operation.InlineAsm { .. } => { return false; },
+        Operation.SlotAddress { slot: other } => { if (other == slot && inst.result != address) { return false; } },
+        Operation.SlotStart { slot: other } => { if (other == slot) { return false; } },
+        Operation.SlotEnd { slot: other } => { if (other == slot) { return false; } },
+        _ => {},
+      };
+      const ops := f.operandsOf(id);
+      for (j: usize = 0; j < ops.len; j++) {
+        if (ops[j] != address || (id == call && j == arg)) { continue; }
+        match inst.operation {
+          Operation.Load { offset, isVolatile, .. } => {
+            if (isVolatile || offset != 0 || !inst.kind.equals(f.addressKind())) { return false; }
+            reads++;
+          },
+          Operation.Store { offset, isVolatile, .. } => {
+            if (isVolatile || offset != 0 || j != 1 || !f.kindOf(ops[0]).equals(f.addressKind())) { return false; }
+            writes++;
+          },
+          _ => { return false; },
+        };
+      }
+    }
+  }
+  return reads != 0 && writes != 0;
+}
+
+fn borrowedPointer(caller: &SsaFunction, callee: &SsaFunction, call: usize) -> usize {
+  const ops := caller.operandsOf(call);
+  if (caller.hasReturnsTwice() || callee.hasReturnsTwice() || ops.len != callee.arguments.len()
+    || !callee.addressKind().equals(caller.addressKind())) { return NO_INDEX; }
+  for (i: usize = 0; i < ops.len; i++) {
+    const producer := caller.producerOf(ops[i]);
+    if (producer == NO_INDEX) { continue; }
+    if let Operation.SlotAddress { slot } = caller.instructionRef(producer).operation {
+      const info := caller.slot(slot);
+      if (info.size != 8 || info.alignment != 8 || info.variable) { continue; }
+      const formal := callee.arguments.asSlice()[i];
+      if (callee.argumentAbi(i).byvalSize != 0 || !callee.kindOf(formal).equals(callee.addressKind()) || callee.isReturnAddress(formal)) { continue; }
+      if (directPointerAccesses(callee, formal, NO_INDEX, NO_INDEX, NO_INDEX)
+        && directPointerAccesses(caller, ops[i], slot, call, i)) { return i; }
+    }
+  }
+  return NO_INDEX;
+}
+
+// Keep the caller's slot promotable. Only materialize its address at
+// the call that needs it, synchronizing on both sides of that call.
+fn splitPointer(f: &mut SsaFunction, call: usize, arg: usize) -> Result<bool, AllocError> {
+  const address := f.operandsOf(call)[arg];
+  const b := f.instructionRef(call).block;
+  const place := f.instructionRef(call).place;
+  const ids := f.block(b).instructions.asSlice();
+  pos: usize = 0;
+  while (pos < ids.len && ids[pos] != call) { pos++; }
+  if (pos == ids.len) { return .Ok(false); }
+  const pointer := f.addressKind();
+  const slot := try f.declareSlot(8, 8);
+  const local := try f.insertInstruction(b, pos, Operation.SlotAddress { .slot = slot }, pointer, emptyU64(), place);
+  const load := Operation.Load { .offset = 0, .alignment = 8, .isVolatile = false };
+  const store := Operation.Store { .offset = 0, .alignment = 8, .isVolatile = false };
+  src: [1]u64 = { address };
+  const before := try f.insertInstruction(b, pos + 1, load, pointer, src[..], place);
+  save: [2]u64 = { before, local };
+  _ := try f.insertInstruction(b, pos + 2, store, Kind.unit(), save[..], place);
+  f.setOperand(call, arg, local);
+  src[0] = local;
+  const after := try f.insertInstruction(b, pos + 4, load, pointer, src[..], place);
+  restore: [2]u64 = { after, address };
+  _ := try f.insertInstruction(b, pos + 5, store, Kind.unit(), restore[..], place);
+  return .Ok(true);
+}
+
 fn hasSlotAddressOperand(caller: &SsaFunction, callInst: usize) -> bool {
   const ops := caller.operandsOf(callInst);
   i: usize = 0;
@@ -2739,6 +2832,13 @@ fn evaluateModuleCallSite(
       }
     }
   }
+  // At a small number of local call sites, honor explicit inline hints
+  // through the direct backend's existing small-callee size limit.
+  if (specializeNative && calleeHint == InlineHint.Hint && !sameScc
+    && candidates[calleeIdx].internal && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] <= 3
+    && calleeHeld <= budget.smallCalleeInstructions && cost > thresh && cost <= 384) {
+    thresh = cost;
+  }
   if (cost > thresh) {
     // At a single-use leaf in a hot loop, a wide argument list and a local
     // stack address signal two opportunities. Eliminate argument shuffling
@@ -3016,6 +3116,7 @@ pub fn inlineModuleWithWrappers(
       const initialSize := candidates.asSlice()[callerIdx].function.heldCount();
       const nativeSpeed := specialize && budget.smallCalleeInstructions > 0 && candidates.asSlice()[callerIdx].function.addressBits == 64;
       const dispatch := nativeSpeed && !isCyclic && initialSize <= budget.smallCalleeInstructions * 2;
+      pointerSplit := false;
       modeTrials: usize = 0;
       inlinedHere: usize = 0;
       depth: usize = 0;
@@ -3145,6 +3246,17 @@ pub fn inlineModuleWithWrappers(
             && canSpecializeModes(&candidates.asSlice()[callerIdx].function, instId,
               &candidates.asSlice()[calleeIdx].function, &budget, initialSize);
           if (!retry && evalRes.reason != DeclineReason.Inlined) {
+            if (nativeSpeed && depth == 0 && !pointerSplit && !sameScc && !calleeInCycle
+              && evalRes.reason == DeclineReason.CostExceeded && candidates.asSlice()[calleeIdx].internal
+              && !addrTaken.asSlice()[calleeIdx] && callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
+              && addedStackBytes + 8 <= budget.maxStackGrowthBytes && initialSize <= budget.maxCallerInstructions
+              && hasSlotAddressOperand(&candidates.asSlice()[callerIdx].function, instId)) {
+              const arg := borrowedPointer(&candidates.asSlice()[callerIdx].function, &candidates.asSlice()[calleeIdx].function, instId);
+              if (arg != NO_INDEX) {
+                pointerSplit = try splitPointer(&mut candidates.asMutSlice()[callerIdx].function, instId, arg);
+                if (pointerSplit) { addedStackBytes += 8; }
+              }
+            }
             decSlice := decisions.asMutSlice();
             _ := try recordDecision(a, &mut decSlice[callerIdx].reads, calleeName.asBytes(), true, false, evalRes.reason, calleeDigest, sameScc);
             ci = ci + 1;
@@ -3206,7 +3318,7 @@ pub fn inlineModuleWithWrappers(
         depth = depth + 1;
       }
 
-      const postD := inlinedHere == 0 ? preDigests.asSlice()[callerIdx]
+      const postD := inlinedHere == 0 && !pointerSplit ? preDigests.asSlice()[callerIdx]
       : computeSsaDigest(&candidates.asSlice()[callerIdx].function);
       postDigests.asMutSlice()[callerIdx] = postD;
       {

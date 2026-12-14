@@ -110,3 +110,29 @@ When `--emit-header` generates the header needed to compile C, only C callers
 can use cross-language inlining because Vel modules are compiled first.
 See the [mixed benchmark](../examples/bench/x86/README.md#mixed-vel-and-c-calls)
 for a runnable example.
+
+## Optimizing a multi-file C link
+
+On x86-64 Linux, pass the C sources together to let the Direct backend
+inline across translation units at `-O3`.
+
+```sh
+vel cc --backend=direct -O3 -j4 api.c client.c main.c -o app
+```
+
+Vel looks for a function with at least 16 references to one other source
+file and at least half its relocations going to that file. It selects at
+most one pair per link, then checks the bodies and call signatures in SSA.
+The original definitions stay available to other callers. Debug builds,
+object-only builds, and links containing prebuilt objects skip this step.
+
+The specialized fragment has its own cache entry. Both files and their
+included headers contribute dependencies. An edit to either side can cost
+more than a single-file rebuild. Passing `--no-cache` runs the same
+optimizations without reading or writing the disk cache.
+
+The ordinary SSA and x86-64 passes also run on Vel and mixed programs.
+These include packing two loop-carried bytes for comparison and converting
+eligible byte switches to lookup tables. On x86-64 the byte comparison
+keeps the original short-circuit path at a page boundary or when the
+signed index would wrap. Volatile loads always stay separate.
