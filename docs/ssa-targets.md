@@ -52,3 +52,16 @@ src=examples/bench/x86/guard
   --backend=direct -O3 --no-cache -c "$src/probe.vel" -o /tmp/vel-probe.o
 llvm-objdump -d --disassemble-symbols=_dotSigned /tmp/vel-probe.o
 ```
+
+## Freestanding Wasm imports
+
+Direct Wasm builds reject unresolved calls by default. Pass
+`--cfg wasmHostImports` when the embedding host supplies external
+functions. The linker imports reachable unresolved calls from `env`,
+using the lowered Wasm signature at each call site. Conflicting
+signatures for the same name fail at link time. Hosts must implement
+all imports reported by `WebAssembly.Module.imports`.
+
+For formatting into memory without file descriptors, use `std.io.sink`
+for `Writer`, `ByteBufWriter` and `IoError`. Hosted I/O modules re-export
+these types. A freestanding panic traps.
