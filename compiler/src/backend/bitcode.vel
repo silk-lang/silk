@@ -1235,6 +1235,13 @@ pub fn nameSecond(name: u64) -> u64 {
   return (name >> 38);
 }
 
+// The type table stores both type ids and literals (array lengths, bit widths).
+fn typeOperand(code: u64, item: usize) -> bool {
+  return code == typeStruct() || code == typePackedStruct() || code == typeFunction()
+  || code == typeVariadicFunction()
+  || ((code == typeArray() || code == typeVector()) && item == 1);
+}
+
 // Global flags.
 /// Bit flag marking a global entry as a function.
 pub fn flagFunction() -> u64 {
@@ -3891,9 +3898,7 @@ impl Module {
       while (item < items) {
         const value := typeData[start + 2 + item];
         remapped := value;
-        if (code == typeStruct() || code == typePackedStruct() || code == typeFunction()
-          || code == typeVariadicFunction()
-          || ((code == typeArray() || code == typeVector()) && item == 1usize)) {
+        if (typeOperand(code, item)) {
           remapped = typeMap.asSlice()[@cast<usize>(value)];
         }
         try words.push(remapped);
@@ -5582,6 +5587,105 @@ impl DebugInfo {
   }
 }
 
+// Copy just a lowered signature. Importing the defining module's whole type
+// table would invalidate unrelated callers when an implementation changes.
+fn importType(dst: &mut Module, src: &Module, ty: u64) -> Result<u64, AllocError> {
+  const code := src.typeCode(ty);
+  const items := src.typeItems(ty);
+  words := try Vec<u64>.withCapacity(dst._alloc, items + 2);
+  try words.push(code);
+  try words.push(@cast<u64>(items));
+  for (i: usize = 0; i < items; i++) {
+    value := src.typeItem(ty, i);
+    if (typeOperand(code, i)) { value = try importType(dst, src, value); }
+    try words.push(value);
+  }
+  return dst.intern(words.asSlice());
+}
+
+struct AddressUse { unit: usize, slot: usize }
+struct AddressDefinition { slot: usize, ty: u64, convention: u64 }
+
+/// A symbolic address starts as an opaque object reference. Wasm requires
+/// a function symbol and its exact signature for a table relocation even
+/// when this unit never calls it. Resolve only placeholders, using exported
+/// definitions in the same build. Scan the global tables without decoding
+/// function bodies. The added declarations participate in the object key.
+pub fn resolveWasmFunctionAddresses(a: AllocRef, units: &mut [ByteBuf]) -> Result<bool, AllocError> {
+  if (units.len < 2) { return .Ok(false); }
+  catalog := Module.new(a);
+  uses := Vec<AddressUse>.new(a);
+  matches := Vec<AddressDefinition>.new(a);
+  for (pass: usize = 0; pass < 2; pass++) {
+    if (pass == 1 && uses.isEmpty()) { return .Ok(false); }
+    for (unit: usize = 0; unit < units.len; unit++) {
+      const bytes := units[unit].asBytes();
+      for (at: usize = 0; at < bytes.len; at = fragmentEnd(bytes, at)) {
+        if (isAliasFragment(bytes, at)) { continue; }
+        cursor := at + 8;
+        const count := @cast<usize>(take(bytes, &mut cursor));
+        matches.clear();
+        for (i: usize = 0; i < count; i++) {
+          const length := @cast<usize>(take(bytes, &mut cursor));
+          const name := sliceU8(bytes, cursor, length);
+          cursor += length;
+          const flags := take(bytes, &mut cursor);
+          const tail := cursor;
+          cursor = skipGlobalTail(bytes, cursor);
+          if (pass == 0) {
+            if (has(flags, flagPlaceholder()) && !has(flags, flagFunction())) {
+              const slot := try catalog.unify(name, blank(flagPlaceholder(), 0, linkExternal()));
+              try uses.push(AddressUse { unit, slot });
+            }
+          } else if (has(flags, flagFunction()) && has(flags, flagDefined())) {
+            const slot := catalog.find(name);
+            if (slot == NO_ENTRY || catalog.isFunction(slot)) { continue; }
+            field := tail;
+            const ty := take(bytes, &mut field);
+            if (take(bytes, &mut field) != linkExternal()) { continue; }
+            // Skip attributes, alignment, section, unnamed and initializer.
+            for (j: usize = 0; j < 5; j++) { _ := take(bytes, &mut field); }
+            try matches.push(AddressDefinition { slot, ty, take(bytes, &mut field) });
+          }
+        }
+        if (!matches.isEmpty()) {
+          src := Module.new(a);
+          try takeTable(bytes, &mut cursor, &mut src.types, &mut src.typeData, 1);
+          for (j: usize = 0; j < matches.len(); j++) {
+            const hit := matches.asSlice()[j];
+            const ty := try importType(&mut catalog, &src, hit.ty);
+            entry := &mut catalog.globals.asMutSlice()[hit.slot];
+            entry.flags = flagFunction();
+            entry.valueType = ty;
+            entry.callingConvention = hit.convention;
+          }
+        }
+      }
+    }
+  }
+
+  changed := false;
+  index: usize = 0;
+  while (index < uses.len()) {
+    const unit := uses.asSlice()[index].unit;
+    decls := Module.new(a);
+    while (index < uses.len() && uses.asSlice()[index].unit == unit) {
+      const slot := uses.asSlice()[index].slot;
+      index++;
+      if (!catalog.isFunction(slot)) { continue; }
+      const ty := try importType(&mut decls, &catalog, catalog.globalType(slot));
+      const ref := try decls.declareFunction(catalog.globalName(slot), ty, 0);
+      decls.setCallingConvention(ref, catalog.globalConvention(slot));
+    }
+    if (decls.globalCount() != 0) {
+      extra := try decls.serialize();
+      try units[unit].pushBytes(extra.asBytes());
+      changed = true;
+    }
+  }
+  return .Ok(changed);
+}
+
 /// A global a fragment names: whether it is a function, whether the fragment defines it, and
 /// whether it is only a use.
 pub owned struct Named {
@@ -6357,6 +6461,32 @@ test "backend.bitcode module emission, SLKF/SLKA merge, and DebugInfo bitcode ro
   expectStrEqual(namedGlobals.asSlice()[0].name.asStr(), "add_branch");
   expectTrue(namedGlobals.asSlice()[0].function);
   expectTrue(namedGlobals.asSlice()[0].defined);
+
+  // Address-only imports cross Wasm object boundaries. An i8 object
+  // placeholder must become the definition's exact function declaration,
+  // while a data reference stays data. Give the caller a different type order.
+  caller := Module.new(a);
+  const bytesTy := expectOk(caller.integer(8));
+  _ := expectOk(caller.objectRef("add_branch", bytesTy));
+  _ := expectOk(caller.objectRef("data", bytesTy));
+  parts := Vec<ByteBuf>.new(a);
+  _ := expectOk(parts.push(expectOk(caller.serialize())));
+  _ := expectOk(parts.push(expectOk(ByteBuf.fromSlice(a, fbytes))));
+  expectTrue(expectOk(resolveWasmFunctionAddresses(a, parts.asMutSlice())));
+  resolved := Module.new(a);
+  _ := expectOk(resolved.mergeAll(parts.asSlice()[0].asBytes()));
+  const slotId := resolved.find("add_branch");
+  expectTrue(resolved.isFunction(slotId));
+  expectFalse(resolved.isDefined(slotId));
+  expectFalse(resolved.isFunction(resolved.find("data")));
+  const importedTy := resolved.globalType(slotId);
+  expectEqual(resolved.typeCode(importedTy), typeFunction());
+  expectEqual(resolved.typeItems(importedTy), 3usize);
+  for (j: usize = 0; j < 3; j++) {
+    const member := resolved.typeItem(importedTy, j);
+    expectEqual(resolved.typeCode(member), typeInteger());
+    expectEqual(resolved.typeItem(member, 0), 32u64);
+  }
 
   // Test SLKA aliasFragment + compile
   fromArr := Vec<ByteBuf>.new(a);
