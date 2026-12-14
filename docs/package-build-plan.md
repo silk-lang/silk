@@ -134,10 +134,14 @@ Pass flags with `--cfg` or the target's `cfgs` list. A disabled block contribute
 import edges, exported names or package dependencies to a plan. The manifest
 alias remains reserved. The scan cache includes the selected flags.
 
-The header scanner recognizes `Build.cfg("name")` and its negation. Use distinct
-blocks for complementary choices. Nested guards, `else` and general expressions
-belong in declarations after the import header. A guarded import group contains
-only newline-separated imports, including public, test and C imports.
+The header scanner recognizes `Build.cfg("name")` and its negation. Use a braced
+`else` to select a fallback import. Both arms can bind the same alias. Each group
+contains only newline-separated imports, including public, test and C imports.
+Nested guards and general expressions belong in declarations after the import header.
+
+In a project configuration callback, `project.hasCfg("name")` queries the
+command-line flags. Use it to choose matching host libraries. Flags supplied
+by an individual target apply only when compiling that target.
 
 ## From task to compiler
 
