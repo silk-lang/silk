@@ -146,8 +146,7 @@ Run the examples with `vel` from the repository root (`stdlib/` auto-discovered)
 
 1. **Out-of-scope explicit service method syntax (`Iface.m()`):** Currently reports `V0034` (`InvalidInterfaceReceiver`) instead of `V0056` (`ServiceNotInScope`); `Service.get<Iface>()` reports `V0056`.
 2. **Implicit integer narrowing on `fail`:** `fail (i32)3` inside `! u8` narrows silently like C `return`.
-3. **Block-scope string literal `:=` inference:** While file-scope `const S = "lit"` and `static {}` infer `str`, unannotated block-scope `s := "lit"` still infers C array/pointer decay unless annotated (`s: str = "lit"`).
-4. **Single-active-slice safe `ArenaAllocator.allocSlice`:** `allocSlice` ties the returned slice lifetime `'b` to `&'b mut ArenaAllocator<'a>`, preventing concurrent safe `allocSlice` calls without interior mutability (`UnsafeCell`); callers can split slices or use `allocArray` inside `unsafe`.
+3. **Single-active-slice safe `ArenaAllocator.allocSlice`:** `allocSlice` ties the returned slice lifetime `'b` to `&'b mut ArenaAllocator<'a>`, preventing concurrent safe `allocSlice` calls without interior mutability (`UnsafeCell`); callers can split slices or use `allocArray` inside `unsafe`.
 
 *(Previously Known Limitation #1 — multi-word `Effect`/closure stack-env escape — is now statically enforced via `L_env` (`V0077`) and solved with `Closure.alloc` / `Effect.alloc` / `Effect.allocIn`.)*
 
