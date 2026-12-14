@@ -5741,13 +5741,10 @@ fn emitFloatMapExpr(
   return .Ok(res);
 }
 
-/// Vectorizes tight rotated single-block contiguous `f32`/`f64` elementwise array-map / SAXPY /
-/// DAXPY loops (`for (i = init; i < limit; i++) dst[i] = expr(src_k[i], dst[i])`) into native
-/// 128-bit `v4f32` (4× unrolled = 16 floats/iter as two 2-lane `ldp q`/`stp q` pairs) or
-/// `v2f64` (2×; unrolled = 4 doubles/iter as one 2-lane pair) SIMD loops guarded by wrap-safe
-/// trip and runtime pointer non-overlap alias checks, preserving exact IEEE-754 evaluation order
-/// (separate `Mul` + `Add`, no FMA contraction) and keeping the scalar loop for aliased fallback
-/// and tail epilogue.
+/// Vectorize contiguous f32/f64 maps with up to seven loads, including
+/// one coefficient read through a loop-invariant pointer. Check the trip
+/// count and aliasing before using SIMD. Keep the original operations
+/// (including explicit FMA) and the scalar loop for overlaps and tails.
 pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError> {
   const a := function.allocator();
   if (!hasSelfLoopCandidate(function, (usize)1, (usize)1)) { return .Ok(false); }
@@ -5920,6 +5917,10 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
       if (!dstAddr.ok) { continue; }
       anyNarrowNoWrap := dstAddr.needsNarrowNoWrap;
       anyZExtOnSigned := dstAddr.usedZExtOnSigned;
+      // A scalar coefficient read through an invariant pointer may
+      // still alias an output element. Keep it separate from streams
+      // that advance with the counter and check it on the vector path.
+      uniform := ~(usize)0;
       loads := Vec<FloatMapLoad>.new(a);
       okLoads := true;
       bi = (usize)0;
@@ -5929,11 +5930,20 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
         const inst := function.instruction(id);
         if (inst.removed) { continue; }
         if let Operation.Load { offset, .. } = inst.operation {
-          if (!inst.kind.equals(elemKind) || loads.len() >= 4) {
+          if (!inst.kind.equals(elemKind) || loads.len() >= 7) {
             okLoads = false;
             break;
           }
-          const matched := matchAffineFloatAddr(function, &graph, header, counterVal, isSigned, alreadyByteScaled, elemBytes, elemShift, function.operandsOf(id)[(usize)0], offset);
+          const addr := function.operandsOf(id)[0];
+          if (uniform == ~(usize)0 && idiomBeforeHeader(function, &graph, addr, header)) {
+            uniform = loads.len();
+            try loads.push((FloatMapLoad){
+              .instId = id, .resultVal = inst.result, .base = addr,
+              .offset = (i64)offset, .groupIdx = ~(usize)0, .relOff = 0,
+            });
+            continue;
+          }
+          const matched := matchAffineFloatAddr(function, &graph, header, counterVal, isSigned, alreadyByteScaled, elemBytes, elemShift, addr, offset);
           if (!matched.ok) {
             okLoads = false;
             break;
@@ -5987,6 +5997,7 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
       groups := Vec<FloatMapGroup>.new(a);
       li := (usize)0;
       while (li < loadCount) {
+        if (li == uniform) { li++; continue; }
         const ld := loads.asSlice()[li];
         foundG := ~(usize)0;
         const gCount := groups.len();
@@ -6022,6 +6033,7 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
       offOk := true;
       li = (usize)0;
       while (li < loadCount) {
+        if (li == uniform) { li++; continue; }
         ld := loads.asSlice()[li];
         const grp := groups.asSlice()[ld.groupIdx];
         const rel := ld.offset - grp.minOff;
@@ -6042,7 +6054,8 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
       const vecBytes: u64 = (hasAvx2) ? (32) : (16);
       const lanesPerVec: usize = (elemKind.bits == 32) ? ((hasAvx2) ? (8) : (4)) : ((hasAvx2) ? (4) : (2));
       const vecKind := Kind.vector(elemKind, lanesPerVec);
-      const unrollPairs: usize = (hasAvx2 || elemKind.bits == 32 || (loadCount <= 3 && nodeCount <= 8)) ? (2) : ((usize)1);
+      // Large stencils consume most vector registers even at two vectors per step.
+      const unrollPairs: usize = loadCount <= 4 && (hasAvx2 || elemKind.bits == 32 || (loadCount <= 3 && nodeCount <= 8)) ? 2 : 1;
       const vecElems: u64 = (u64)unrollPairs * 2 * (u64)lanesPerVec;
       const vecByteStep: u64 = vecElems * elemBytes;
       const vecCounterStep: u64 = (alreadyByteScaled) ? (vecByteStep) : (vecElems);
@@ -6236,6 +6249,33 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
         groups.asMutSlice()[gi] = grp;
         gi = gi + (usize)1;
       }
+      if (uniform != ~(usize)0) {
+        // Both unsigned distances must clear the opposite range, even
+        // for a coefficient partially overlapping an unaligned store.
+        const ld := loads.asSlice()[uniform];
+        if (dstStart == none()) {
+          const at := function.block(curBlk).instructions.len();
+          dstStart = try insertInst1(function, curBlk, at, Operation.Cast { .operation = Cast.PtrToInt }, wordKind, dstBaseAtInit, place);
+        }
+        src := ld.base;
+        if (ld.offset != 0) {
+          const at := function.block(curBlk).instructions.len();
+          src = try insertInst1(function, curBlk, at, Operation.Offset { .offset = (u64)ld.offset }, addrKind, src, place);
+        }
+        const at := function.block(curBlk).instructions.len();
+        const addr := try insertInst1(function, curBlk, at, Operation.Cast { .operation = Cast.PtrToInt }, wordKind, src, place);
+        const forward := try appendBinary(function, curBlk, Binary.Sub, addr, dstStart, place);
+        const backward := try appendBinary(function, curBlk, Binary.Sub, dstStart, addr, place);
+        const width := try function.constant(wordKind, elemBytes);
+        const ge := Operation.Compare { .predicate = Predicate.Uge };
+        const after := try insertInst2(function, curBlk, at + 3, ge, Kind.flag(), forward, remBytes, place);
+        const beforeDst := try insertInst2(function, curBlk, at + 4, ge, Kind.flag(), backward, width, place);
+        const safe := try appendBinary(function, curBlk, Binary.And, after, beforeDst, place);
+        const nextBlk := try function.addJumpBlock(header, emptyU64(), place);
+        initial: [1]u64 = { initVal };
+        try function.setBranch(curBlk, safe, nextBlk, emptyU64(), header, initial[..]);
+        curBlk = nextBlk;
+      }
       const cByteStep := try function.constant(wordKind, vecByteStep);
       const pVe := function.block(curBlk).instructions.len();
       const vecEndBytes := try insertInst2(function, curBlk, pVe, Operation.Binary { .operation = Binary.Sub }, wordKind, remBytes, cByteStep, place);
@@ -6256,6 +6296,14 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
         gi = gi + (usize)1;
       }
       splats := Vec<StencilSplat>.new(a);
+      broadcast := none();
+      if (uniform != ~(usize)0) {
+        const ld := loads.asSlice()[uniform];
+        const op := function.instruction(ld.instId).operation;
+        const at := function.block(curBlk).instructions.len();
+        const scalar := try insertInst1(function, curBlk, at, op, elemKind, ld.base, place);
+        broadcast = try emitFloatSplat(function, curBlk, vecKind, &mut splats, scalar, place);
+      }
       const elemAlign: usize = (elemKind.bits == 32) ? (4) : (8);
       const numLanes := unrollPairs * 2;
       if (isFill) {
@@ -6299,7 +6347,10 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
             while (okI < opCount) {
               const ov := opArr[okI];
               const ldIdx := findFloatMapLoad(loads.asSlice(), ov);
-              if (ldIdx != ~(usize)0) {
+              if (broadcast != none() && ldIdx == uniform) {
+                opKind[okI] = 3;
+                opRef[okI] = broadcast;
+              } else if (ldIdx != ~(usize)0) {
                 if (!loadEmitted.asSlice()[ldIdx]) {
                   const ld := loads.asSlice()[ldIdx];
                   const grpAddr := groups.asSlice()[ld.groupIdx].loopAddr;
@@ -6386,6 +6437,12 @@ pub fn vectorizeFloatMaps(function: &mut SsaFunction) -> Result<bool, AllocError
             laneHiVecs := try Vec<u64>.withCapacity(a, loadCount);
             li = (usize)0;
             while (li < loadCount) {
+              if (li == uniform) {
+                try laneLoVecs.push(broadcast);
+                try laneHiVecs.push(broadcast);
+                li++;
+                continue;
+              }
               const ld := loads.asSlice()[li];
               const grpAddr := groups.asSlice()[ld.groupIdx].loopAddr;
               const pLd := function.block(vecLoop).instructions.len();
