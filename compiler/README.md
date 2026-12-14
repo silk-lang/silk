@@ -21,6 +21,22 @@ For offline builds, pass a compatible executable to `tools/bootstrap-vel.sh`
 or `tools/build-vel.sh`. To reconstruct the last Silk-based bootstrap, see
 the compiler guide at Git tag `bootstrap-314876d`.
 
+Linux x86-64 release builds use ThinLTO to optimize calls across compiler
+modules. This takes longer to build the compiler but can improve its subsequent
+compile times. To reproduce the release configuration, install Clang 18 and
+LLD 18 (`clang-18` and `lld-18` on Ubuntu), then run:
+
+```sh
+mkdir -p build/release
+VEL_NO_LLVM_DAEMON=1 "$stage0" --stdlib stdlib --root compiler/src --no-cache \
+  --backend=llvm -O2 -flto=thin --clang=clang-18 \
+  -Wl,--thinlto-jobs=4 -Wl,--threads=4 \
+  -o build/release/vel compiler/src/main.vel
+```
+
+The linker is limited to four workers to bound release-build resource use.
+macOS release builds continue to use ordinary LLVM O2.
+
 To advance the seed, verify both native builds of a published release,
 then update the ID and both SHA-256 values together from
 [the manifest](https://releases.silklang.org/releases.json). The installer's
