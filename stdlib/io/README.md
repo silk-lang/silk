@@ -30,4 +30,4 @@ fn exchange(stream: &mut TcpStream, result: &mut [u8]) -> Result<bool, IoError> 
 
 ## Single-byte reads
 
-On optimized direct builds for Linux x86-64, [a compiler issue](../../tools/stdlib/README.md) makes `BufferedReader.readByte()` unreliable at EOF. Import `Reader` from `std.io.reader` and call `reader.readBytes(buf[..])` with a one-byte array. A successful count of zero means EOF. Read `buf[0]` only when the count is one.
+[`BufferedReader.readByte()`](reader.vel) returns `.Ok(.Some(byte))` for a byte and `.Ok(.None)` at EOF. Handle `.Err` separately from EOF.
