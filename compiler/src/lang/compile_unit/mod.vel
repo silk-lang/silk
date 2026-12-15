@@ -1236,15 +1236,16 @@ pub struct UnitCodegenConfig {
   pub emitSeenTable: bool,
   /// Native executable with C sources in the same link.
   pub mixedLink: bool,
-  functionJobs: usize,
+  spareJobs: *const AtomicUsize,
 };
 
 impl UnitCodegenConfig {
   /// Only for a module worker whose entire unit (including SSA storage)
   /// is allocated with the same thread-safe allocator. The worker must
-  /// own the unit until all optimizations finish.
-  pub unsafe fn setFunctionJobs(self: &mut Self, jobs: usize) {
-    self.functionJobs = jobs;
+  /// own the unit until all optimizations finish. The budget belongs to
+  /// the enclosing module queue, which must outlive every copy of this config.
+  pub unsafe fn setFunctionJobs(self: &mut Self, jobs: &AtomicUsize) {
+    self.spareJobs = @cast<*const AtomicUsize>(jobs);
   }
 
   /// LLVM and direct Wasm both collect SSA before encoding a whole unit.
@@ -1271,7 +1272,7 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
-      .functionJobs = 1,
+      .spareJobs = nullptr,
     };
     return cfg;
   }
@@ -1291,7 +1292,7 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
-      .functionJobs = 1,
+      .spareJobs = nullptr,
     };
     return cfg;
   }
@@ -1961,8 +1962,15 @@ struct PreparedBody {
   saved: Option<Key128>,
 };
 
+owned struct NativeOutput {
+  a64: A64Fragment,
+  x86: X86Fragment,
+  errors: ByteBuf,
+};
+
 /// One function lowered for the whole-unit path.
 owned struct WholeUnitFn {
+  code: Option<NativeOutput>,
   prepared: Option<PreparedBody>,
   specIndex: usize,
   localObjects: Vec<CDataObject>,
@@ -2130,10 +2138,17 @@ fn emitDirectFunction(
   localData: &mut Vec<LocalDataTemplate>,
   localSymbols: &mut LocalNames,
   errorDetail: &mut ByteBuf,
-  singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, emitSeen: bool, cov: &Coverage, base: ContentHash,
+  singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, emitSeen: bool, cov: &Coverage, base: ContentHash, ready: Option<NativeOutput>,
 ) -> Result<bool, AllocError> {
   seen := emitSeen ? try Seen.makeSeenSymName(a, linkSymbol) : ByteBuf.new(a);
-  if (try emitNativeCode(a, function, linkSymbol, exportedSymbol, isAarch64, isX86Linux, optLevel,
+  if let .Some(code) = ready {
+    if (code.errors.len() != 0) {
+      try errorDetail.pushBytes(code.errors.asBytes());
+      return .Ok(true);
+    }
+    *singleA64 = replace(&mut code.a64, A64Fragment.new(a));
+    *singleX86 = replace(&mut code.x86, X86Fragment.new(a));
+  } else if (try emitNativeCode(a, function, linkSymbol, exportedSymbol, isAarch64, isX86Linux, optLevel,
     errorDetail, singleA64, singleX86, seen.asBytes())) { return .Ok(true); }
   if (emitSeen) {
     obj := try LD.makeSeenObject(a, seen.asBytes(), trackedDigest(cov, function, base));
@@ -2224,7 +2239,7 @@ fn emitSynthetics(
       try opt.llvmFunctions.push(LoweredFunction { .function = out, .exported = ByteBuf.new(a) });
     } else {
       if (try emitDirectFunction(a, f, name, "", objs, isA64, isX86, cfg.optLevel, localData, localSymbols, errorDetail,
-        singleA64, singleX86, cfg.emitSeenTable, cov, base)) { return .Ok(true); }
+        singleA64, singleX86, cfg.emitSeenTable, cov, base, .None)) { return .Ok(true); }
     }
     i = i + 1;
   }
@@ -2534,6 +2549,8 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
 }
 
 struct PrepareJob {
+  spec: *const EmitFunctionSpec,
+  emit: bool,
   cand: *InlineCandidate,
   info: *WholeUnitFn,
 };
@@ -2550,19 +2567,42 @@ owned struct PrepareQueue {
   tableCount: usize,
 };
 
-struct PrepareWorker {
-  queue: *const PrepareQueue,
+// Reserve spare jobs only during a parallel phase. A module returning
+// its worker to the budget can help a sibling that is still compiling.
+owned struct FunctionBudget {
+  spare: *const AtomicUsize,
+  extra: usize,
+};
+
+impl Drop for FunctionBudget {
+  fn drop(self: &mut Self) {
+    if (self.extra != 0) {
+      unsafe { _ := (*self.spare).fetchAdd(self.extra, Ordering.Relaxed); }
+    }
+  }
+}
+
+fn reserveJobs(cfg: &UnitCodegenConfig, enabled: bool) -> FunctionBudget {
+  extra := 0usize;
+  if (enabled && cfg.spareJobs != nullptr) {
+    unsafe { extra = (*cfg.spareJobs).swap(0, Ordering.Relaxed); }
+  }
+  return FunctionBudget { .spare = cfg.spareJobs, .extra = extra };
+}
+
+struct FunctionWorker {
+  context: *const void,
 };
 
 // Every job points to a different candidate and private object list. Neither
 // backing vector moves until join. Shared tables and job descriptors are
 // read-only, and the cursor claims each job exactly once. The driver opts in
 // only with a thread-safe allocator. No worker accesses the cache or interface.
-unsafe impl Send for PrepareWorker {}
+unsafe impl Send for FunctionWorker {}
 
-fn runPrepare(worker: PrepareWorker) -> bool {
+fn runPrepare(worker: FunctionWorker) -> bool {
   unsafe {
-    q := &*worker.queue;
+    q := &*@cast<*const PrepareQueue>(worker.context);
     objects: &[DataObject] = { .ptr = q.objects, .len = q.objectCount };
     tables: &[DataObject] = { .ptr = q.tables, .len = q.tableCount };
     skipped := Skipped.none(q.alloc);
@@ -2574,26 +2614,38 @@ fn runPrepare(worker: PrepareWorker) -> bool {
       if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, tables, q.target) {
         return false;
       }
+      if (job.emit) {
+        fs := &*job.spec;
+        code := NativeOutput {
+          .a64 = A64Fragment.new(q.alloc), .x86 = X86Fragment.new(q.alloc), .errors = ByteBuf.new(q.alloc)
+        };
+        if let .Err(_) = emitNativeCode(q.alloc, &(*job.cand).function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
+          q.target == SsaTarget.Neon, q.target == SsaTarget.X86, q.level, &mut code.errors, &mut code.a64, &mut code.x86, "") {
+          return false;
+        }
+        (*job.info).code = .Some(code);
+      }
     }
   }
   return true;
 }
 
-fn runPreparations(queue: &PrepareQueue, limit: usize) -> Result<bool, AllocError> {
-  const workers := limit < queue.jobs.len() ? limit : queue.jobs.len();
+// The caller must guarantee that the context lives until join and that each
+// claimed item is private to the worker. Only thread-safe allocators may be used.
+unsafe fn runFunctionJobs(a: AllocRef, worker: FunctionWorker, run: *fn(FunctionWorker) -> bool, count: usize, limit: usize) -> Result<bool, AllocError> {
+  const workers := limit < count ? limit : count;
   if (workers == 0) { return .Ok(true); }
   sys := SystemAllocator.new();
-  handles := try Vec<JoinHandle<bool>>.withCapacity(queue.alloc, workers - 1);
-  worker: PrepareWorker = { .queue = unsafe { @cast<*const PrepareQueue>(queue) } };
+  handles := try Vec<JoinHandle<bool>>.withCapacity(a, workers - 1);
   for (i: usize = 1; i < workers; i++) {
-    match spawnWithStack<PrepareWorker, bool>(sys.syncAllocRef(), worker, &runPrepare, PARSER_STACK_BYTES) {
+    match spawnWithStack<FunctionWorker, bool>(sys.syncAllocRef(), worker, run, PARSER_STACK_BYTES) {
       .Ok(h) => { _ := handles.push(h); },
       .Err(_) => { break; },
     }
   }
   // If a thread could not start the caller drains the remaining jobs.
   // Never leave this scope while a worker can still access our storage.
-  ok := runPrepare(worker);
+  ok := run (worker);
   while (handles.len() > 0) {
     if let .Some(h) = handles.pop() {
       match h.join() {
@@ -2604,6 +2656,196 @@ fn runPreparations(queue: &PrepareQueue, limit: usize) -> Result<bool, AllocErro
   }
   if (!ok) { return .Err(AllocError.OutOfMemory); }
   return .Ok(true);
+}
+
+struct LowerInputs<'a> {
+  alloc: AllocRef,
+  whole: bool,
+  lines: bool,
+  cfg: &'a UnitCodegenConfig,
+  parsed: &'a ParseUnitResult,
+  bodies: &'a [TypedBody],
+  specs: &'a [EmitFunctionSpec],
+  mode: LanguageMode,
+  target: &'a CTarget,
+  declSess: &'a DeclSession,
+  embedPool: &'a EmbedPool,
+  idents: &'a IdentTable,
+  features: &'a [u8],
+  hasFma: bool,
+  isAarch64: bool,
+  isX86Linux: bool,
+  objects: &'a [DataObject],
+};
+
+fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Vec<LS.LinkFact>, lowered: &mut LS.LoweredBodySsa,
+  dumpSsa: bool, dump: &mut ByteBuf, skipped: &Skipped) -> Result<bool, AllocError> {
+  const a := ctx.alloc;
+  body := &ctx.bodies[fs.bodyIndex];
+  parsed := ctx.parsed;
+  decls := parsed.typed.decls.asSlice();
+  cfg := ctx.cfg;
+  isX86Linux := ctx.isX86Linux;
+  isAarch64 := ctx.isAarch64;
+  optLevel := cfg.optLevel;
+  cLowerStage: &[u8] = "c-lower";
+  try LS.lowerFunctionBodyInto(
+    lowered,
+    a,
+    fs.linkSymbol.asBytes(),
+    body,
+    decls,
+    ctx.mode,
+    ctx.target,
+    ctx.declSess,
+    ctx.embedPool,
+    ctx.idents,
+    ctx.lines,
+    !ctx.whole && cfg.emitDebug && optLevel == Level.O0,
+    ctx.hasFma,
+    bodyEffectWireTy(&parsed.typed, body.declId),
+    unitFacts,
+    !ctx.whole && cfg.emitDebug && isX86Linux
+  );
+  if (ctx.features.len > 0) {
+    _ := try lowered.function.setFeatures(ctx.features);
+  }
+  _ := try ssa_verification.verify(a, &lowered.function, cLowerStage);
+  if (dumpSsa) { try appendDump(dump, &lowered.function); }
+  if (!ctx.whole) {
+    blockTags := Vec<u32>.new(a);
+    if (try ssa_data.desugarIndirectBranch(&mut lowered.function, &mut blockTags, optLevel != Level.O0)) {
+      locMut := lowered.localObjects.asMutSlice();
+      ldi: usize = 0;
+      while (ldi < locMut.len) {
+        if (ssa_data.desugarDataObjectBlockPointers(&mut locMut[ldi].data, blockTags.asSlice())) {
+          _ := try ssa_data.switchOnTableIndex(&mut lowered.function, &locMut[ldi].data);
+        }
+        ldi = ldi + 1;
+      }
+    }
+  }
+  legOpts: LegalizeOptions = {
+    .widenNarrowWide = true,
+    .lowerWideDivRem = false,
+    .lowerWideFloatCasts = false,
+  };
+  _ := try ssa_legalize.legalize(&mut lowered.function, legOpts);
+  if (ctx.whole) {
+    // A computed-goto function keeps its one shared dispatch block until
+    // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
+    if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
+      _ := try ssa_pipeline.preInlineClean(&mut lowered.function, cfg.optLevel, skipped);
+    } else {
+      _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, skipped, false, false);
+    }
+  } else {
+    localRo := (optLevel != Level.O0)
+    ? try collectLocalRoObjects(a, lowered.localObjects.asSlice())
+    : Vec<DataObject>.new(a);
+    _ := try ssa_pipeline.prepareWithData(
+      &mut lowered.function,
+      optLevel,
+      skipped,
+      isAarch64,
+      false,
+      ctx.objects,
+      localRo.asSlice(),
+      isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
+    );
+  }
+  return .Ok(true);
+}
+
+owned struct LowerJob {
+  spec: usize,
+  body: Option<LS.LoweredBodySsa>,
+  x86: Option<Result<X86Function, X86ObjectError>>,
+  offsets: Vec<i32>,
+};
+
+struct LowerQueue<'a> {
+  ctx: &'a LowerInputs<'a>,
+  next: AtomicUsize,
+  jobs: *LowerJob,
+  count: usize,
+};
+
+// Lowering borrows immutable declarations, types and source bodies. Each
+// worker owns its lowering scratch and its claimed result slots. There are
+// no cache, diagnostic or symbol-table mutations until all workers join.
+fn runLower(worker: FunctionWorker) -> bool {
+  unsafe {
+    q := &*@cast<*const LowerQueue<'static>>(worker.context);
+    ctx := q.ctx;
+    a := ctx.alloc;
+    skipped := Skipped.none(a);
+    dump := ByteBuf.new(a);
+    facts := match LS.linkFactsOf(a, ctx.parsed.typed.decls.asSlice()) {
+      .Ok(v) => v, .Err(_) => { return false; },
+    };
+    while (true) {
+      i := q.next.fetchAdd(1, Ordering.Relaxed);
+      if (i >= q.count) { break; }
+      job := &mut *(q.jobs + (q.count - 1 - i));
+      fs := &ctx.specs[job.spec];
+      lowered := match LS.emptyBody(a, ctx.target) {
+        .Ok(v) => v, .Err(_) => { return false; },
+      };
+      if let .Err(_) = lowerOne(ctx, fs, &mut facts, &mut lowered, false, &mut dump, &skipped) { return false; }
+      if (!ctx.whole && ctx.isX86Linux) {
+        job.x86 = .Some(x86_emit.emitWithSlots(a, &lowered.function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
+          "", ctx.cfg.optLevel, ctx.cfg.emitDebug, &mut job.offsets));
+        // Debug emission still needs the slots and local objects, but
+        // retaining instruction arrays for the entire module bloats memory.
+        lowered.function = match SsaFunction.new(a, "", 64) {
+          .Ok(f) => f, .Err(_) => { return false; },
+        };
+      }
+      job.body = .Some(lowered);
+    }
+  }
+  return true;
+}
+
+// All misses are consumed in source order. The whole-unit path supplies
+// the reachability mask. The per-body path supplies local inline demand
+// and cache hits, and must leave replayed bodies untouched.
+fn needsLowering<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], i: usize) -> bool {
+  if (ctx.whole) { return flags[i]; }
+  fs := &ctx.specs[i];
+  return (fs.binding != SymbolBinding.InlineOnly || flags[i]) && hits[fs.bodyIndex] == U32_MAX;
+}
+
+fn lowerBatch<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], dump: bool) -> Result<Vec<LowerJob>, AllocError> {
+  a := ctx.alloc;
+  jobs := Vec<LowerJob>.new(a);
+  if (ctx.cfg.spareJobs == nullptr || ctx.specs.len < 16 || ctx.cfg.emitSeenTable || ctx.cfg.mixedLink ||
+    ctx.cfg.stagesSsa() || dump) { return .Ok(jobs); }
+  count := 0usize;
+  for (i: usize = 0; i < ctx.specs.len; i++) {
+    if (needsLowering(ctx, flags, hits, i)) {
+      count++;
+    }
+  }
+  budget := reserveJobs(ctx.cfg, count >= 12);
+  if (budget.extra == 0) { return .Ok(jobs); }
+  jobs = try Vec<LowerJob>.withCapacity(a, count);
+  for (remaining := ctx.specs.len; remaining > 0; remaining--) {
+    const i := remaining - 1;
+    if (needsLowering(ctx, flags, hits, i)) {
+      try jobs.push(LowerJob {
+        .spec = i, .body = Option<LS.LoweredBodySsa>.None, .x86 = Option<Result<X86Function, X86ObjectError>>.None, .offsets = Vec<i32>.new(a)
+      });
+    }
+  }
+  unsafe {
+    queue: LowerQueue = {
+      .ctx = ctx, .next = AtomicUsize.new(0), .jobs = jobs.asMutSlice().ptr, .count = count
+    };
+    try runFunctionJobs(a, { .context = @cast<*const void>(&queue) }, &runLower, count, 1 + budget.extra);
+  }
+  return .Ok(jobs);
 }
 
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
@@ -2700,8 +2942,15 @@ fn emitUnitWhole<'a>(
   infos := try Vec<WholeUnitFn>.withCapacity(a, needed);
   candSyms := try Vec<ByteBuf>.withCapacity(a, cfg.enableInline ? needed : 0);
   candNames := Vec<u32>.new(a);
-  cLowerStage: &[u8] = "c-lower";
   unitFacts := try LS.linkFactsOf(a, decls);
+  inputs: LowerInputs = {
+    .alloc = a, .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
+    .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
+    .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
+    .objects = fileRoObjects,
+  };
+  noHits := Vec<u32>.new(a);
+  batch := try lowerBatch(&inputs, fnNeeded, noHits.asSlice(), dumpSsa);
   lowered := try LS.emptyBody(a, target);
   fi: usize = 0;
   while (fi < fnSpecs.len) {
@@ -2711,41 +2960,10 @@ fn emitUnitWhole<'a>(
       if (fs.binding == SymbolBinding.Local || asLocalInline) {
         _ := try localSymbols.add(a, fs.linkSymbol.asBytes());
       }
-      try LS.lowerFunctionBodyInto(
-        &mut lowered,
-        a,
-        fs.linkSymbol.asBytes(),
-        &bodies[fs.bodyIndex],
-        decls,
-        mode,
-        target,
-        declSess,
-        embedPool,
-        idents,
-        lines,
-        false,
-        hasX86Fma,
-        bodyEffectWireTy(&parsed.typed, bodies[fs.bodyIndex].declId),
-        &mut unitFacts,
-        false
-      );
-      if (x86FeatSlice.len > 0) {
-        _ := try lowered.function.setFeatures(x86FeatSlice);
-      }
-      _ := try ssa_verification.verify(a, &lowered.function, cLowerStage);
-      if (dumpSsa) { try appendDump(dump, &lowered.function); }
-      legOpts: LegalizeOptions = {
-        .widenNarrowWide = true,
-        .lowerWideDivRem = false,
-        .lowerWideFloatCasts = false,
-      };
-      _ := try ssa_legalize.legalize(&mut lowered.function, legOpts);
-      // A computed-goto function keeps its one shared dispatch block until
-      // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
-      if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
-        _ := try ssa_pipeline.preInlineClean(&mut lowered.function, cfg.optLevel, &skipped);
+      if let .Some(job) = batch.pop() {
+        if let .Some(v) = replace(&mut job.body, Option<LS.LoweredBodySsa>.None) { lowered = v; }
       } else {
-        _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, &skipped, false, false);
+        try lowerOne(&inputs, fs, &mut unitFacts, &mut lowered, dumpSsa, dump, &skipped);
       }
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps); }
       if (nativeImports.len() != 0) {
@@ -2782,7 +3000,7 @@ fn emitUnitWhole<'a>(
       };
       try cands.push(candItem);
       infoItem: WholeUnitFn = {
-        .prepared = Option<PreparedBody>.None,
+        .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None,
         .specIndex = fi,
         .localObjects = locMoved,
       };
@@ -2992,37 +3210,45 @@ fn emitUnitWhole<'a>(
     for (i: usize = 0; i < tables.len; i++) { OC.object(&mut seed, &tables[i]); }
   }
   // Narrow module levels leave idle cores. Once inlining is complete,
-  // independent functions can use them without changing emission order.
+  // independent functions can use them without changing publication order.
   // Keep the ordinary serial path for small modules and per-body replay.
   directTarget := isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic;
-  if (!stageSsa && !cfg.mixedLink && cfg.enableInline && cfg.functionJobs > 1 && n >= 16 && bodyCache.discardTemplates) {
-    queue: PrepareQueue = {
-      .jobs = try Vec<PrepareJob>.withCapacity(a, n),
-      .next = AtomicUsize.new(0),
-      .alloc = a, .level = cfg.optLevel, .target = directTarget,
-      .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
-      .tables = sharedTables.asSlice().ptr, .tableCount = sharedTables.len(),
-    };
-    cs := cands.asMutSlice();
-    ins := infos.asMutSlice();
-    for (i: usize = 0; i < n; i++) {
-      cand := &mut cs[i];
-      info := &mut ins[i];
-      fs := &fnSpecs[info.specIndex];
-      const summarize := canSummarize(cand, scalarOps);
-      const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC);
-      // Candidate vectors were reversed for pop, decisions remain in source order.
-      const saved := machineKey(reuse && !summarize && !leaf, seed, cand, info, fs, &bodies[fs.bodyIndex], opt, n - 1 - i);
-      if let .Some(id) = saved {
-        if let .Some(_) = persist.optimizedBody(id) { continue; }
+  {
+    budget := reserveJobs(cfg, !stageSsa && !cfg.mixedLink && cfg.enableInline && n >= 16 && bodyCache.discardTemplates);
+    if (budget.extra != 0) {
+      queue: PrepareQueue = {
+        .jobs = try Vec<PrepareJob>.withCapacity(a, n),
+        .next = AtomicUsize.new(0),
+        .alloc = a, .level = cfg.optLevel, .target = directTarget,
+        .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
+        .tables = sharedTables.asSlice().ptr, .tableCount = sharedTables.len(),
+      };
+      cs := cands.asMutSlice();
+      ins := infos.asMutSlice();
+      for (i: usize = 0; i < n; i++) {
+        cand := &mut cs[i];
+        info := &mut ins[i];
+        fs := &fnSpecs[info.specIndex];
+        const summarize := canSummarize(cand, scalarOps);
+        const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC);
+        // Candidate vectors were reversed for pop, decisions remain in source order.
+        const saved := machineKey(reuse && !summarize && !leaf, seed, cand, info, fs, &bodies[fs.bodyIndex], opt, n - 1 - i);
+        if let .Some(id) = saved {
+          if let .Some(_) = persist.optimizedBody(id) { continue; }
+        }
+        info.prepared = .Some(PreparedBody { .summarize = summarize, .nativeLeaf = leaf, .saved = saved });
+        try queue.jobs.push(PrepareJob {
+          .spec = unsafe { @cast<*const EmitFunctionSpec>(fs) },
+          // Recording two-register leaves can still repack SSA values.
+          .emit = !cfg.emitSeenTable && (!leaf || cand.function.secondResultKind.isUnit()),
+          .cand = unsafe { @cast<*InlineCandidate>(cand) },
+          .info = unsafe { @cast<*WholeUnitFn>(info) },
+        });
       }
-      info.prepared = .Some(PreparedBody { .summarize = summarize, .nativeLeaf = leaf, .saved = saved });
-      try queue.jobs.push(PrepareJob {
-        .cand = unsafe { @cast<*InlineCandidate>(cand) },
-        .info = unsafe { @cast<*WholeUnitFn>(info) },
-      });
+      unsafe {
+        try runFunctionJobs(a, { .context = @cast<*const void>(&queue) }, &runPrepare, queue.jobs.len(), 1 + budget.extra);
+      }
     }
-    try runPreparations(&queue, cfg.functionJobs);
   }
   emitFailed := false;
   llvmThunks := Vec<ByteBuf>.new(a);
@@ -3222,7 +3448,7 @@ fn emitUnitWhole<'a>(
           cfg.optLevel,
           &mut localDataTemplates,
           localSymbols,
-          errorDetail, &mut singleA64, &mut singleX86, cfg.emitSeenTable, cov, rawBase
+          errorDetail, &mut singleA64, &mut singleX86, cfg.emitSeenTable, cov, rawBase, replace(&mut info.code, Option<NativeOutput>.None)
         );
         if (!failed) {
           thunks := Vec<ByteBuf>.new(a);
@@ -3781,13 +4007,14 @@ fn lowerUnitFileObjects(
   return .Ok(true);
 }
 
-fn emitSingleDirectBodyMiss(
+fn emitSingleDirectBodyMiss<'a>(
+  inputs: &LowerInputs<'a>,
+  batch: &mut Vec<LowerJob>,
   cov: &Coverage,
   dumpSsa: bool,
   dump: &mut ByteBuf,
   chunks: &ChunkPool,
   unit: &PreprocessedUnit,
-  a: AllocRef,
   fs: &EmitFunctionSpec,
   bIdx: usize,
   bodyRec: &FunctionBodyRecord,
@@ -3795,90 +4022,43 @@ fn emitSingleDirectBodyMiss(
   keys: &[BodyCacheKey],
   baseInstance: u32,
   baseLine: u32,
-  parsed: &ParseUnitResult,
-  mode: LanguageMode,
-  target: &CTarget,
-  cfg: &UnitCodegenConfig,
-  isAarch64: bool,
-  isX86Linux: bool,
   persistTargetTag: u32,
   persistOptTag: u32,
-  x86FeatSlice: &[u8],
-  hasX86Fma: bool,
-  declSess: &DeclSession,
   unitFacts: &mut Vec<LS.LinkFact>,
   lowered: &mut LS.LoweredBodySsa,
   bodyCache: &mut BodyCacheStore,
   persist: &mut PersistCache,
-  embedPool: &EmbedPool,
-  idents: &IdentTable,
   skipped: &Skipped,
-  fileRoObjects: &[DataObject],
   a64Frag: &mut A64Fragment,
   x86Frag: &mut X86Fragment,
   localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
+  a := inputs.alloc;
+  parsed := inputs.parsed;
+  mode := inputs.mode;
+  target := inputs.target;
+  cfg := inputs.cfg;
+  isAarch64 := inputs.isAarch64;
+  isX86Linux := inputs.isX86Linux;
+  x86FeatSlice := inputs.features;
+  declSess := inputs.declSess;
+  embedPool := inputs.embedPool;
+  idents := inputs.idents;
   decls := parsed.typed.decls.asSlice();
   optLevel := cfg.optLevel;
-  cLowerStage: &[u8] = "c-lower";
   emitFailed := false;
 
-  try LS.lowerFunctionBodyInto(
-    lowered,
-    a,
-    fs.linkSymbol.asBytes(),
-    body,
-    decls,
-    mode,
-    target,
-    declSess,
-    embedPool,
-    idents,
-    cfg.emitDebug,
-    cfg.emitDebug && optLevel == Level.O0,
-    hasX86Fma,
-    bodyEffectWireTy(&parsed.typed, body.declId),
-    unitFacts,
-    cfg.emitDebug && isX86Linux
-  );
-  if (x86FeatSlice.len > 0) {
-    _ := try lowered.function.setFeatures(x86FeatSlice);
+  native := Option<Result<X86Function, X86ObjectError>>.None;
+  slotOffsets := Vec<i32>.new(a);
+  if let .Some(job) = batch.pop() {
+    if let .Some(v) = replace(&mut job.body, Option<LS.LoweredBodySsa>.None) { *lowered = v; }
+    native = replace(&mut job.x86, Option<Result<X86Function, X86ObjectError>>.None);
+    slotOffsets = replace(&mut job.offsets, Vec<i32>.new(a));
+  } else {
+    try lowerOne(inputs, fs, unitFacts, lowered, dumpSsa, dump, skipped);
   }
-  _ := try ssa_verification.verify(a, &lowered.function, cLowerStage);
-  if (dumpSsa) { try appendDump(dump, &lowered.function); }
-  blockTags := Vec<u32>.new(a);
-  if (try ssa_data.desugarIndirectBranch(&mut lowered.function, &mut blockTags, optLevel != Level.O0)) {
-    locMut := lowered.localObjects.asMutSlice();
-    ldi: usize = 0;
-    while (ldi < locMut.len) {
-      if (ssa_data.desugarDataObjectBlockPointers(&mut locMut[ldi].data, blockTags.asSlice())) {
-        _ := try ssa_data.switchOnTableIndex(&mut lowered.function, &locMut[ldi].data);
-      }
-      ldi = ldi + 1;
-    }
-  }
-  legOpts: LegalizeOptions = {
-    .widenNarrowWide = true,
-    .lowerWideDivRem = false,
-    .lowerWideFloatCasts = false,
-  };
-  _ := try ssa_legalize.legalize(&mut lowered.function, legOpts);
-  localRo := (optLevel != Level.O0)
-  ? try collectLocalRoObjects(a, lowered.localObjects.asSlice())
-  : Vec<DataObject>.new(a);
-  _ := try ssa_pipeline.prepareWithData(
-    &mut lowered.function,
-    optLevel,
-    skipped,
-    isAarch64,
-    false,
-    fileRoObjects,
-    localRo.asSlice(),
-    isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
-  );
-
   singleA64 := A64Fragment.new(a);
   singleX86 := X86Fragment.new(a);
   localDataTemplates := Vec<LocalDataTemplate>.new(a);
@@ -3910,18 +4090,19 @@ fn emitSingleDirectBodyMiss(
       },
     };
   } else if (isX86Linux) {
-    slotOffsets := Vec<i32>.new(a);
-
-    emitRes := x86_emit.emitWithSlots(
-      a,
-      &lowered.function,
-      fs.linkSymbol.asBytes(),
-      fs.exportedSymbol.asBytes(),
-      seen.asBytes(),
-      optLevel,
-      cfg.emitDebug,
-      &mut slotOffsets
-    );
+    emitRes := match native {
+      .Some(v) => v,
+      .None => x86_emit.emitWithSlots(
+        a,
+        &lowered.function,
+        fs.linkSymbol.asBytes(),
+        fs.exportedSymbol.asBytes(),
+        seen.asBytes(),
+        optLevel,
+        cfg.emitDebug,
+        &mut slotOffsets
+      ),
+    };
     if (cfg.emitDebug) {
       slots := lowered.localSlots.asSlice();
       offsets := slotOffsets.asSlice();
@@ -4080,6 +4261,13 @@ fn emitUnitDirectBodies(
   emitFailed := false;
 
   unitFacts := Vec<LS.LinkFact>.new(a);
+  inputs: LowerInputs = {
+    .alloc = a, .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
+    .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
+    .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
+    .objects = fileRoObjects,
+  };
+  batch := try lowerBatch(&inputs, fnEmitAsLocal, hitSlice, dumpSsa);
   lowered := try LS.emptyBody(a, target);
   fi: usize = 0;
   while (fi < fnSpecs.len) {
@@ -4127,8 +4315,8 @@ fn emitUnitDirectBodies(
           unitFacts = try LS.linkFactsOf(a, parsed.typed.decls.asSlice());
         }
         bodyFailed := try emitSingleDirectBodyMiss(
+          &inputs, &mut batch,
           cov, dumpSsa, dump, chunkPool, unit,
-          a,
           fs,
           bIdx,
           &bodyRecs[bIdx],
@@ -4136,25 +4324,13 @@ fn emitUnitDirectBodies(
           keySlice,
           baseInstance,
           baseLine,
-          parsed,
-          mode,
-          target,
-          cfg,
-          isAarch64,
-          isX86Linux,
           persistTargetTag,
           persistOptTag,
-          x86FeatSlice,
-          hasX86Fma,
-          declSess,
           &mut unitFacts,
           &mut lowered,
           bodyCache,
           persist,
-          embedPool,
-          idents,
           &skipped,
-          fileRoObjects,
           a64Frag,
           x86Frag,
           localSymbols,
