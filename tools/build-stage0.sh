@@ -2,10 +2,10 @@
 # Fetch a specific published Vel, independent of the moving installer channels.
 set -eu
 cd "$(dirname "$0")/.."
-release=377-3df74c5dc70f
+release=381-96ec75f2fd40
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) sha=f567fe4c27922b3c137ee74ea5cffd2e10be0c06ead7684634504346b82a7b84 ;;
-  Darwin-arm64) sha=3847189a91e345953c8585b099e2d9fb6f763a2d70cfeedc0d1cef5477784ba2 ;;
+  Linux-x86_64) sha=9b60e8ef220f4dd67d6ff2e85e5663d7e0b8c3d7719a636a3aea9ebd9ef8902f ;;
+  Darwin-arm64) sha=eb9e28133635974e0b728894b1f58e5af32da215bf22ec3d04b0cd4012984b4a ;;
   *) echo "Use tools/build-vel.sh /path/to/vel on this host." >&2; exit 1 ;;
 esac
 export VEL_HOME="$PWD/build/stage0"
