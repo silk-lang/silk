@@ -182,6 +182,10 @@ import std.collections.vec { Vec }
 import std.collections.slice { reverse }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.thread { JoinHandle, spawnWithStack }
+import std.sync.atomic { AtomicUsize, Ordering }
+import driver.worker_stack { PARSER_STACK_BYTES }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.proc { Command }
@@ -1232,9 +1236,17 @@ pub struct UnitCodegenConfig {
   pub emitSeenTable: bool,
   /// Native executable with C sources in the same link.
   pub mixedLink: bool,
+  functionJobs: usize,
 };
 
 impl UnitCodegenConfig {
+  /// Only for a module worker whose entire unit (including SSA storage)
+  /// is allocated with the same thread-safe allocator. The worker must
+  /// own the unit until all optimizations finish.
+  pub unsafe fn setFunctionJobs(self: &mut Self, jobs: usize) {
+    self.functionJobs = jobs;
+  }
+
   /// LLVM and direct Wasm both collect SSA before encoding a whole unit.
   pub fn stagesSsa(self: &Self) -> bool { return self.backend != UnitBackend.Direct; }
 
@@ -1259,6 +1271,7 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
+      .functionJobs = 1,
     };
     return cfg;
   }
@@ -1278,6 +1291,7 @@ impl UnitCodegenConfig {
       .wasmSimd = false,
       .emitSeenTable = false,
       .mixedLink = false,
+      .functionJobs = 1,
     };
     return cfg;
   }
@@ -1940,8 +1954,16 @@ fn calleeReadName(symbol: &[u8], candSyms: &[ByteBuf], slots: &[usize], candName
   return symbolHashId(symbol);
 }
 
+// Eligibility and cache keys describe the function *before* optimization.
+struct PreparedBody {
+  summarize: bool,
+  nativeLeaf: bool,
+  saved: Option<Key128>,
+};
+
 /// One function lowered for the whole-unit path.
 owned struct WholeUnitFn {
+  prepared: Option<PreparedBody>,
   specIndex: usize,
   localObjects: Vec<CDataObject>,
 };
@@ -2438,6 +2460,152 @@ fn addSharedTables(a: AllocRef, f: &SsaFunction, localRo: &mut Vec<DataObject>, 
   return .Ok(true);
 }
 
+fn canSummarize(cand: &InlineCandidate, scalarOps: bool) -> bool {
+  return scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
+    cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
+    && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
+    && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
+}
+
+fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool) -> bool {
+  return nativeOps && !cand.internal && cand.hint != InlineHint.Never && eligible
+    && cand.function.heldCount() <= (cand.function.secondResultKind.isUnit() ? 128 : 320)
+    && !cand.function.hasIndirectBranch();
+}
+
+fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &WholeUnitFn,
+  fs: &EmitFunctionSpec, body: &TypedBody, opt: &OptOutputs, ci: usize) -> Option<Key128> {
+  if (!reuse || ci >= opt.inlineDecisions.len() || !OC.eligible(&cand.function) || hasSyntheticFunctions(body)) {
+    return .None;
+  }
+  const digest := opt.inlineDecisions.asSlice()[ci].postDigest;
+  localSeed := seed;
+  const objs := info.localObjects.asSlice();
+  localSeed.appendWord(@cast<u64>(objs.len), 8);
+  for (j: usize = 0; j < objs.len; j++) {
+    OC.object(&mut localSeed, &objs[j].data);
+    localSeed.appendWord(objs[j].size, 8);
+    localSeed.appendByte(objs[j].isZeroFill ? 1 : 0);
+    localSeed.appendByte(objs[j].isInternalLinkage ? 1 : 0);
+    localSeed.appendByte(objs[j].seen ? 1 : 0);
+    localSeed.appendByte(objs[j].immutableRelocations ? 1 : 0);
+  }
+  return OC.machineKey(localSeed, &cand.function, digest,
+    fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes());
+}
+
+fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, level: Level,
+  skipped: &Skipped, fileRoObjects: &[DataObject], sharedTables: &[DataObject], target: SsaTarget) -> Result<bool, AllocError> {
+  blockTags := Vec<u32>.new(a);
+  if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, level != Level.O0)) {
+    locMut := info.localObjects.asMutSlice();
+    ldi: usize = 0;
+    while (ldi < locMut.len) {
+      if (ssa_data.desugarDataObjectBlockPointers(&mut locMut[ldi].data, blockTags.asSlice())) {
+        _ := try ssa_data.switchOnTableIndex(&mut cand.function, &locMut[ldi].data);
+      }
+      ldi = ldi + 1;
+    }
+  }
+  localRo := (level != Level.O0)
+  ? try collectLocalRoObjects(a, info.localObjects.asSlice())
+  : Vec<DataObject>.new(a);
+  try addSharedTables(a, &cand.function, &mut localRo, sharedTables);
+  tables := Vec<DataObject>.new(a);
+  _ := try ssa_pipeline.prepareWithTables(
+    &mut cand.function,
+    level,
+    skipped,
+    false,
+    false,
+    fileRoObjects,
+    localRo.asSlice(),
+    target, .Some(&mut tables)
+  );
+  while (tables.len() != 0) {
+    if let .Some(data) = tables.pop() {
+      const size := @cast<u64>(data.image.len());
+      try info.localObjects.push(CDataObject {
+        .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
+      });
+    }
+  }
+  return .Ok(true);
+}
+
+struct PrepareJob {
+  cand: *InlineCandidate,
+  info: *WholeUnitFn,
+};
+
+owned struct PrepareQueue {
+  jobs: Vec<PrepareJob>,
+  next: AtomicUsize,
+  alloc: AllocRef,
+  level: Level,
+  target: SsaTarget,
+  objects: *const DataObject,
+  objectCount: usize,
+  tables: *const DataObject,
+  tableCount: usize,
+};
+
+struct PrepareWorker {
+  queue: *const PrepareQueue,
+};
+
+// Every job points to a different candidate and private object list. Neither
+// backing vector moves until join. Shared tables and job descriptors are
+// read-only, and the cursor claims each job exactly once. The driver opts in
+// only with a thread-safe allocator. No worker accesses the cache or interface.
+unsafe impl Send for PrepareWorker {}
+
+fn runPrepare(worker: PrepareWorker) -> bool {
+  unsafe {
+    q := &*worker.queue;
+    objects: &[DataObject] = { .ptr = q.objects, .len = q.objectCount };
+    tables: &[DataObject] = { .ptr = q.tables, .len = q.tableCount };
+    skipped := Skipped.none(q.alloc);
+    const jobs := q.jobs.asSlice();
+    while (true) {
+      i := q.next.fetchAdd(1, Ordering.Relaxed);
+      if (i >= jobs.len) { break; }
+      const job := jobs[i];
+      if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, tables, q.target) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+fn runPreparations(queue: &PrepareQueue, limit: usize) -> Result<bool, AllocError> {
+  const workers := limit < queue.jobs.len() ? limit : queue.jobs.len();
+  if (workers == 0) { return .Ok(true); }
+  sys := SystemAllocator.new();
+  handles := try Vec<JoinHandle<bool>>.withCapacity(queue.alloc, workers - 1);
+  worker: PrepareWorker = { .queue = unsafe { @cast<*const PrepareQueue>(queue) } };
+  for (i: usize = 1; i < workers; i++) {
+    match spawnWithStack<PrepareWorker, bool>(sys.syncAllocRef(), worker, &runPrepare, PARSER_STACK_BYTES) {
+      .Ok(h) => { _ := handles.push(h); },
+      .Err(_) => { break; },
+    }
+  }
+  // If a thread could not start the caller drains the remaining jobs.
+  // Never leave this scope while a worker can still access our storage.
+  ok := runPrepare(worker);
+  while (handles.len() > 0) {
+    if let .Some(h) = handles.pop() {
+      match h.join() {
+        .Ok(good) => { ok = ok && good; },
+        .Err(_) => { ok = false; },
+      }
+    }
+  }
+  if (!ok) { return .Err(AllocError.OutOfMemory); }
+  return .Ok(true);
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -2614,6 +2782,7 @@ fn emitUnitWhole<'a>(
       };
       try cands.push(candItem);
       infoItem: WholeUnitFn = {
+        .prepared = Option<PreparedBody>.None,
         .specIndex = fi,
         .localObjects = locMoved,
       };
@@ -2822,6 +2991,39 @@ fn emitUnitWhole<'a>(
     seed.appendWord(@cast<u64>(tables.len), 8);
     for (i: usize = 0; i < tables.len; i++) { OC.object(&mut seed, &tables[i]); }
   }
+  // Narrow module levels leave idle cores. Once inlining is complete,
+  // independent functions can use them without changing emission order.
+  // Keep the ordinary serial path for small modules and per-body replay.
+  directTarget := isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic;
+  if (!stageSsa && !cfg.mixedLink && cfg.enableInline && cfg.functionJobs > 1 && n >= 16 && bodyCache.discardTemplates) {
+    queue: PrepareQueue = {
+      .jobs = try Vec<PrepareJob>.withCapacity(a, n),
+      .next = AtomicUsize.new(0),
+      .alloc = a, .level = cfg.optLevel, .target = directTarget,
+      .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
+      .tables = sharedTables.asSlice().ptr, .tableCount = sharedTables.len(),
+    };
+    cs := cands.asMutSlice();
+    ins := infos.asMutSlice();
+    for (i: usize = 0; i < n; i++) {
+      cand := &mut cs[i];
+      info := &mut ins[i];
+      fs := &fnSpecs[info.specIndex];
+      const summarize := canSummarize(cand, scalarOps);
+      const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC);
+      // Candidate vectors were reversed for pop, decisions remain in source order.
+      const saved := machineKey(reuse && !summarize && !leaf, seed, cand, info, fs, &bodies[fs.bodyIndex], opt, n - 1 - i);
+      if let .Some(id) = saved {
+        if let .Some(_) = persist.optimizedBody(id) { continue; }
+      }
+      info.prepared = .Some(PreparedBody { .summarize = summarize, .nativeLeaf = leaf, .saved = saved });
+      try queue.jobs.push(PrepareJob {
+        .cand = unsafe { @cast<*InlineCandidate>(cand) },
+        .info = unsafe { @cast<*WholeUnitFn>(info) },
+      });
+    }
+    try runPreparations(&queue, cfg.functionJobs);
+  }
   emitFailed := false;
   llvmThunks := Vec<ByteBuf>.new(a);
   ci: usize = 0;
@@ -2845,10 +3047,10 @@ fn emitUnitWhole<'a>(
       ci++;
       continue;
     }
-    const summarize := scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
-      cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
-      && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
-      && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
+    const summarize := match &info.prepared {
+      .Some(plan) => plan.summarize,
+      .None => canSummarize(&cand, scalarOps),
+    };
     if (stageSsa) {
       if (cfg.backend == UnitBackend.Wasm) {
         localRo := try collectLocalRoObjects(a, info.localObjects.asSlice());
@@ -2952,72 +3154,28 @@ fn emitUnitWhole<'a>(
     // producer. Run promotion before applying the compact-record budget.
     const pair := !cand.function.secondResultKind.isUnit();
     const mixedLeaf := cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC);
-    const nativeLeaf := nativeOps && !cand.internal && cand.hint != InlineHint.Never &&
-      (mixedLeaf || !decls[fs.declId].isExportC) && cand.function.heldCount() <= (pair ? 320 : 128) && !cand.function.hasIndirectBranch();
-    // A fragment cannot replace a public summary or reproduce synthetic
-    // functions owned by the source body but absent from its SSA digest.
-    saved := Option<Key128>.None;
-    if (reuse && !summarize && !nativeLeaf && ci < opt.inlineDecisions.len() && OC.eligible(&cand.function)) {
-      if (!hasSyntheticFunctions(&bodies[bIdx])) {
-        localSeed := seed;
+    const nativeLeaf := match &info.prepared {
+      .Some(plan) => plan.nativeLeaf,
+      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC),
+    };
+    saved := match &info.prepared {
+      .Some(plan) => plan.saved,
+      .None => machineKey(reuse && !summarize && !nativeLeaf, seed, &cand, &info, fs, &bodies[bIdx], opt, ci),
+    };
+    if let .Some(id) = saved {
+      if let .Some(code) = persist.optimizedBody(id) {
         const objs := info.localObjects.asSlice();
-        localSeed.appendWord(@cast<u64>(objs.len), 8);
-        for (j: usize = 0; j < objs.len; j++) {
-          OC.object(&mut localSeed, &objs[j].data);
-          localSeed.appendWord(objs[j].size, 8);
-          localSeed.appendByte(objs[j].isZeroFill ? 1 : 0);
-          localSeed.appendByte(objs[j].isInternalLinkage ? 1 : 0);
-          localSeed.appendByte(objs[j].seen ? 1 : 0);
-          localSeed.appendByte(objs[j].immutableRelocations ? 1 : 0);
-        }
-        saved = OC.machineKey(localSeed, &cand.function, opt.inlineDecisions.asSlice()[ci].postDigest,
-          fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes());
-        if let .Some(id) = saved {
-          if let .Some(code) = persist.optimizedBody(id) {
-            for (j: usize = 0; j < objs.len; j++) { _ := try localSymbols.add(a, objs[j].data.symbol.asBytes()); }
-            if (isAarch64) { try appendA64Fragment(a, a64Frag, try decodeA64(a, code), localSymbols, true); }
-            else { try appendX86Fragment(a, x86Frag, try decodeX86(a, code), localSymbols, true); }
-            bodyCache.bodiesReplayed++;
-            ci++;
-            continue;
-          }
-        }
+        for (j: usize = 0; j < objs.len; j++) { _ := try localSymbols.add(a, objs[j].data.symbol.asBytes()); }
+        if (isAarch64) { try appendA64Fragment(a, a64Frag, try decodeA64(a, code), localSymbols, true); }
+        else { try appendX86Fragment(a, x86Frag, try decodeX86(a, code), localSymbols, true); }
+        bodyCache.bodiesReplayed++;
+        ci++;
+        continue;
       }
     }
     if (summarize || nativeLeaf || Type.isVariant(&cached, .Miss)) {
-      blockTags := Vec<u32>.new(a);
-      if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, cfg.optLevel != Level.O0)) {
-        locMut := info.localObjects.asMutSlice();
-        ldi: usize = 0;
-        while (ldi < locMut.len) {
-          if (ssa_data.desugarDataObjectBlockPointers(&mut locMut[ldi].data, blockTags.asSlice())) {
-            _ := try ssa_data.switchOnTableIndex(&mut cand.function, &locMut[ldi].data);
-          }
-          ldi = ldi + 1;
-        }
-      }
-      localRo := (cfg.optLevel != Level.O0)
-      ? try collectLocalRoObjects(a, info.localObjects.asSlice())
-      : Vec<DataObject>.new(a);
-      try addSharedTables(a, &cand.function, &mut localRo, sharedTables.asSlice());
-      tables := Vec<DataObject>.new(a);
-      _ := try ssa_pipeline.prepareWithTables(
-        &mut cand.function,
-        cfg.optLevel,
-        &skipped,
-        false,
-        false,
-        fileRoObjects,
-        localRo.asSlice(),
-        isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables)
-      );
-      while (tables.len() != 0) {
-        if let .Some(data) = tables.pop() {
-          const size := @cast<u64>(data.image.len());
-          try info.localObjects.push(CDataObject {
-            .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
-          });
-        }
+      if (Type.isVariant(&info.prepared, .None)) {
+        try prepareBody(a, &mut cand, &mut info, cfg.optLevel, &skipped, fileRoObjects, sharedTables.asSlice(), directTarget);
       }
       const simple := summarize && try recordScalarLeaf(a, iface, &cand.function);
       if (nativeLeaf && !simple && (mixedLeaf || eligibleInlineBody(iface, &cand.function))) {
