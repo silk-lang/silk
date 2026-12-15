@@ -72,6 +72,18 @@ test suites and benchmark commands.
 ./build/release/vel --backend=llvm -O2 -o /tmp/app main.vel
 ```
 
+On Linux and macOS, the LLVM backend can reuse a local code generation
+daemon for up to 60 seconds of idle time. Vel separates daemons by user,
+protocol version, compiler executable and explicit `VEL_LIBLLVM` selection.
+These settings apply to both `vel` and `vel cc`.
+
+- Set `VEL_NO_LLVM_DAEMON=1` to keep LLVM work in the build process when
+  measuring CPU time or comparing cold builds.
+- Set `VEL_LIBLLVM` to the path of a specific shared library to try before
+  the system defaults.
+- Set `VEL_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
+  and use external Clang for code generation.
+
 ### Preprocessor-free C interop (`import c`, mixed `.vel` + `.c`, `export fn`)
 
 `.vel` source files have no C preprocessor (`#include`, `#define`, etc. are rejected with `V0088`). Instead, import C headers directly with cached interface synthesis, link `.c` sources in the same invocation, expose Vel functions to C with `export fn` / `pub export fn`, and emit a C header with `--emit-header` (see [examples/c_interop/](examples/c_interop/main.vel)):

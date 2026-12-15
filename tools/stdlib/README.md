@@ -3,17 +3,14 @@
 Run [nested_result.vel](nested_result.vel) from the repository root on Linux x86-64. It checks two standard library operations that return `Result<Option<u8>, E>`. The program expects an empty input stream.
 
 ```sh
-vel --stdlib "$PWD/stdlib" --root tools/stdlib --backend=direct -O3 \
-  -o /tmp/vel-nested-result tools/stdlib/nested_result.vel
-/tmp/vel-nested-result </dev/null
-echo "$?"
+for opt in 0 1 2 3; do
+  vel --stdlib "$PWD/stdlib" --root tools/stdlib --backend=direct "-O$opt" \
+    -o /tmp/vel-nested-result tools/stdlib/nested_result.vel || exit 1
+  /tmp/vel-nested-result </dev/null
+  echo "-O$opt exit $?"
+done
 ```
 
-A correct build exits 0. Bit 1 means the first insertion into an empty map failed to return `Ok(None)`. Bit 2 means reading at EOF failed to return `Ok(None)`. On both pinned Vel `72-275ca8f85268` and the compiler built from `77b8c5d` the two operations succeeded but the inner options were incorrectly read as `Some`.
+A successful run exits 0. Exit code 1 means the first insertion into an empty map failed to return `Ok(None)`. Code 2 means reading at EOF failed to return `Ok(None)`. Code 3 means both checks failed.
 
-| Backend | -O0 | -O1 | -O2 | -O3 |
-| --- | ---: | ---: | ---: | ---: |
-| direct | 0 | 3 | 3 | 3 |
-| LLVM | 0 | 0 | 0 | 0 |
-
-The probe is separate from the regular suite so it can be run with the affected compiler. Until the backend handles this return layout reliably, use LLVM or direct `-O0` for these calls. When optimized direct builds are required, use [a map lookup before insertion](../../stdlib/collections/) or [a one-byte buffer](../../stdlib/io/). Both workarounds passed checks with all 256 byte values.
+On Linux x86-64, Vel `383-280c6d91fe3f` passed at every optimization level. Earlier builds `72-275ca8f85268` and `77b8c5d` returned 3 at `-O1` through `-O3` because both inner options were read as `Some`. Keep stdin empty when comparing builds so the EOF check is reproducible.

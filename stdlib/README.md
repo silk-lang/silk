@@ -58,6 +58,8 @@ vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --ba
 
 Use `--backend=llvm` to change backends and `-O3` for optimized checks. Add new tests to a reachable module under [the core root](tests.vel) or the applicable optional root. Each suite also runs tests in its dependencies. The [Unicode guide](text/) describes the larger conformance runs.
 
+The [standalone regression probe](../tools/stdlib/README.md) checks nested results from map insertion and reading at EOF on Linux x86-64.
+
 ## Scope and compatibility
 
 These modules adapt parts of [Silk's library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk) to Vel. See [the Silk license](LICENSE-silk) and the data licenses inside individual modules.
@@ -66,4 +68,3 @@ These modules adapt parts of [Silk's library](https://github.com/silk-lang/silk/
 - The format guides document supported subsets, including JSON Schema keywords, YAML syntax, XML constructs, Markdown and archive encoders. Set output limits before decompressing untrusted data.
 - Git support includes worktree and bare reference snapshots, loose and packed objects, index validation and generation, HTTP reference discovery and protocol v2 fetch. npm reads configuration. Package resolution, workspaces and publication remain separate work.
 - Portable vectors use Vel operations. CPU feature queries and packed byte operations are available. Native vectorization depends on the compiler and target. Host-specific APIs focus on Linux and macOS.
-- On Linux x86-64, the optimized direct backend can misread `Result<Option<u8>, E>`. This affects [map insertions](collections/) and [single-byte reads](io/). Use LLVM or direct `-O0` when inspecting these results. See the [standalone compiler probe](../tools/stdlib/README.md) for affected versions and workarounds.
