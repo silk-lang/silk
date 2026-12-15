@@ -48,7 +48,7 @@ import lang.generics { TemplateEnvKind }
 import lang.llvm_codegen as LLVM
 import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
 import lang.module_graph as MG { ImportItem, ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
-import lang.module_interface as MI { DependencyView, ModuleInterface }
+import lang.module_interface as MI { DependencyView, DependencyRef, ModuleInterface }
 import lang.options {
   CcAction,
   CcBackend,
@@ -87,7 +87,7 @@ import std.mem.ops { Ordering as SortOrder, replace, swap }
 import std.mem.system { SystemAllocator }
 import std.os.fs { FsError }
 import std.path as path_mod
-import std.sync { SyncAllocator }
+import std.sync { SyncAllocator, Mutex, Condvar }
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.thread as thread
@@ -2818,7 +2818,7 @@ fn wasmFragmentSize(bytes: &[u8]) -> usize {
 }
 
 fn wasmRecords<'a>(mods: &'a Modules, dep: usize) -> &'a [u8] {
-  if (mods.cachedHit.asSlice()[dep]) { return mods.rawFrags.asSlice()[dep].asBytes(); }
+  if (mods.cachedHit.asSlice()[dep] || mods.rawFrags.asSlice()[dep].len() != 0) { return mods.rawFrags.asSlice()[dep].asBytes(); }
   const bytes := mods.velUnits.asSlice()[dep].opt.cachedBitcode.asBytes();
   return bytes[wasmFragmentSize(bytes)..];
 }
@@ -2835,9 +2835,8 @@ fn wasmImports(a: AllocRef, cfg: &UnitCodegenConfig, mods: &Modules, edges: &[Mo
   return .Ok(out);
 }
 
-// ---- Transferable level-parallel worker structures ----
+// ---- Module workers ----
 owned struct VelWorkerModuleTask {
-  missIdx: usize,
   modId: u32,
   isEntry: bool,
   canonicalPath: ByteBuf,
@@ -2845,25 +2844,48 @@ owned struct VelWorkerModuleTask {
   blankedSource: ByteBuf,
   imports: Vec<ModuleImportEdge>,
   depModuleIds: Vec<u32>,
+  dependencies: Vec<*const ModuleInterface>,
   wasmImports: ByteBuf,
 };
 
 unsafe impl Send for VelWorkerModuleTask {}
 
-// Tasks are immutable after publication. Each worker starts with one of
-// the largest modules, then claims more work as it finishes.
-owned struct VelWorkerQueue {
-  tasks: Vec<VelWorkerModuleTask>,
-  spareJobs: AtomicUsize,
-  next: AtomicUsize,
+owned struct VelWorkerUnitResult {
+  staged: Option<StagedDiskRecords>,
+  modId: u32,
+  ok: bool,
+  hasWarnings: bool,
+  errors: ByteBuf,
+  ifaceHash: ContentHash,
+  iface: Option<ModuleInterface>,
+  encodedIface: ByteBuf,
+  encodedA64: ByteBuf,
+  encodedX86: ByteBuf,
+  encodedLlvm: ByteBuf,
+  encodedDwarf: ByteBuf,
+  localSymbols: Vec<ByteBuf>,
+  testDecls: Vec<CachedTestDecl>,
+  elapsedMs: u64,
+  bodiesHit: u64,
+  bodiesBuilt: u64,
 };
 
-owned struct VelWorkerBatchSpec {
+unsafe impl Send for VelWorkerUnitResult {}
+
+type ModuleHandle = JoinHandle<Option<VelWorkerUnitResult>>;
+
+// Only completions cross the mutex. The coordinator owns the ready set,
+// cache and interface table. It joins each producer before using its output.
+owned struct VelWorkerQueue {
+  finished: Mutex<Vec<u32>>,
+  completed: Condvar,
+  spareJobs: AtomicUsize,
+};
+
+owned struct ModuleWorkerSpec {
+  task: VelWorkerModuleTask,
   alloc: AllocRef,
   queue: Arc<VelWorkerQueue>,
-  first: usize,
-  expected: usize,
-  interfaces: Arc<Vec<ModuleInterface>>,
   cSymbols: Vec<ByteBuf>,
   target: CTarget,
   mode: LanguageMode,
@@ -2893,46 +2915,9 @@ owned struct VelWorkerBatchSpec {
   exePath: ByteBuf,
 };
 
-// The parent retains both Arcs until all handles join. Workers only read
-// the immutable tasks and interfaces. Only the atomic cursor is shared for writes.
-unsafe impl Send for VelWorkerBatchSpec {}
-
-owned struct VelWorkerUnitResult {
-  staged: Option<StagedDiskRecords>,
-  missIdx: usize,
-  modId: u32,
-  ok: bool,
-  hasWarnings: bool,
-  errors: ByteBuf,
-  ifaceHash: ContentHash,
-  iface: Option<ModuleInterface>,
-  encodedIface: ByteBuf,
-  encodedA64: ByteBuf,
-  encodedX86: ByteBuf,
-  encodedLlvm: ByteBuf,
-  encodedDwarf: ByteBuf,
-  localSymbols: Vec<ByteBuf>,
-  testDecls: Vec<CachedTestDecl>,
-  elapsedMs: u64,
-  bodiesHit: u64,
-  bodiesBuilt: u64,
-};
-
-unsafe impl Send for VelWorkerUnitResult {}
-
-owned struct VelWorkerResultBatch {
-  results: Vec<VelWorkerUnitResult>,
-  oom: bool,
-};
-
-unsafe impl Send for VelWorkerResultBatch {}
-
-fn emptyWorkerResultBatch(a: AllocRef, oom: bool) -> VelWorkerResultBatch {
-  return VelWorkerResultBatch {
-    .results = Vec<VelWorkerUnitResult>.new(a),
-    .oom = oom,
-  };
-}
+// The task owns its inputs except for immutable dependencies. The coordinator
+// joins every worker before it can drop the backing interface table.
+unsafe impl Send for ModuleWorkerSpec {}
 
 fn cloneImportEdges(a: AllocRef, edges: &[ModuleImportEdge]) -> Result<Vec<ModuleImportEdge>, AllocError> {
   out := try Vec<ModuleImportEdge>.withCapacity(a, edges.len);
@@ -3014,7 +2999,7 @@ fn cloneStagedRecords(a: AllocRef, src: &StagedDiskRecords) -> Result<StagedDisk
 }
 
 // Only allocChecks uses a separate, thread-local allocator. In ordinary
-// builds runVelWorkerBatchCore supplies the shared allocator for both roles,
+// builds runModuleWorkerCore supplies the shared allocator for both roles,
 // so the parent can take ownership of encoded results without a deep copy.
 fn publishWorkerBytes(wa: AllocRef, bytes: ByteBuf) -> Result<ByteBuf, AllocError> {
   static if (Build.cfg("allocChecks")) {
@@ -3036,12 +3021,11 @@ fn takeWorkerRecords(wa: AllocRef, persist: &mut PersistCache) -> Result<Option<
   }
 }
 
-fn runVelWorkerBatchWithLocalAlloc(
+fn compileWorkerModule(
   wa: AllocRef,
   la: AllocRef,
-  spec: &VelWorkerBatchSpec,
-  results: &mut Vec<VelWorkerUnitResult>,
-) -> Result<bool, AllocError> {
+  spec: &ModuleWorkerSpec,
+) -> Result<VelWorkerUnitResult, AllocError> {
   targetRef := spec.target;
   ppMode := PpMode.fromTargetWithFeatures(spec.mode, &targetRef, spec.hosted, spec.features);
   pp := try PpSession.makeWithMode(la, ppMode, false);
@@ -3063,7 +3047,7 @@ fn runVelWorkerBatchWithLocalAlloc(
   cfg := spec.backend == CU.UnitBackend.Llvm ? UnitCodegenConfig.llvm(level) : UnitCodegenConfig.forLevel(level);
   cfg.backend = spec.backend;
   static if (!Build.cfg("allocChecks")) {
-    // runVelWorkerBatchCore uses the shared system allocator in this build.
+    // runModuleWorkerCore uses the shared system allocator in this build.
     unsafe { cfg.setFunctionJobs(&spec.queue.get().spareJobs); }
   }
   cfg.wasmSimd = spec.wasmSimd;
@@ -3074,214 +3058,197 @@ fn runVelWorkerBatchWithLocalAlloc(
   body.discardTemplates = !spec.usePersist || (cfg.enableInline && !cfg.emitSeenTable);
   body.diskOnly = workerPersist.isEnabled() && !cfg.enableInline && !cfg.stagesSsa();
 
-  queue := spec.queue.get();
-  tasks := queue.tasks.asSlice();
-  while (true) {
-    // Spawn publishes the entire queue. Relaxed ordering suffices to
-    // assign a unique index and join synchronizes the result handoff.
-    ti := results.len() == 0 ? spec.first : queue.next.fetchAdd(1, Ordering.Relaxed);
-    if (ti >= tasks.len) { break; }
-    t := &tasks[ti];
-    const start := Instant.now();
-    body.resetStepCounters();
-    // Keep interned names across the batch. Token storage belongs to this unit only.
-    unitChunks := ChunkPool.new(la);
-    unit := try TS.lexVelUnitForBuild(la, t.filePath.asBytes(), t.blankedSource.asBytes(), &mut unitChunks, &mut pp.idents);
-    taskErrs := ByteBuf.new(la);
-    lexDiags := try replayUnitDiagnostics(la, &unit, &policy);
-    if (try formatResolvedDiagnostics(la, &mut taskErrs, lexDiags.asSlice())) {
-      try results.push(VelWorkerUnitResult {
-        .staged = try takeWorkerRecords(wa, &mut workerPersist),
-        .missIdx = t.missIdx,
-        .modId = t.modId,
-        .ok = false,
-        .hasWarnings = true,
-        .errors = try publishWorkerBytes(wa, taskErrs),
-        .ifaceHash = ContentHash { .high = 0, .low = 0 },
-        .iface = Option<ModuleInterface>.None,
-        .encodedIface = ByteBuf.new(wa),
-        .encodedA64 = ByteBuf.new(wa),
-        .encodedX86 = ByteBuf.new(wa),
-        .encodedLlvm = ByteBuf.new(wa),
-        .encodedDwarf = ByteBuf.new(wa),
-        .localSymbols = Vec<ByteBuf>.new(wa),
-        .testDecls = Vec<CachedTestDecl>.new(wa),
-        .elapsedMs = start.elapsed().asMs(),
-        .bodiesHit = 0,
-        .bodiesBuilt = 0,
-      });
-      continue;
-    }
-
-    velCfg := VelParseConfig {
-      .enabled = true,
-      .strictUnsafe = spec.strictUnsafe,
-      .modulePath = try ByteBuf.fromSlice(la, t.canonicalPath.asBytes()),
-      .moduleId = t.modId,
-      .isEntry = t.isEntry,
-      .velOptLevel = velOptLevel(spec.optLevel),
-      .velDebugInfo = spec.debugLevel > 0,
-      .velIsTestBuild = spec.isTestBuild,
-      .velCfgFlags = try cloneFlags(la, spec.cfgFlags.asSlice()),
-    };
-    decl := try DeclSession.make(la, false);
-    decl.features = spec.features;
-
-    deps: DependencyView = {
-      .items = spec.interfaces.get().asSlice(),
-      .ids = t.depModuleIds.asSlice(),
-      .indexed = true,
-    };
-    compiled := try CU.compileVelUnitWithView(t.wasmImports.asBytes(), la, &unit, &velCfg, t.imports.asSlice(), &deps,
-      spec.mode, &targetRef, spec.hosted, &cfg, spec.modeHash, &mut decl, &mut body, &mut workerPersist,
-      &unitChunks, &pp.embedPool, &mut pp.idents, &policy, false, spec.traceBorrow, spec.cSymbols.asSlice());
-    if (try formatResolvedDiagnostics(la, &mut taskErrs, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
-      try taskErrs.pushBytes(compiled.unit.errorDetail.asBytes());
-      try results.push(VelWorkerUnitResult {
-        .staged = try takeWorkerRecords(wa, &mut workerPersist),
-        .missIdx = t.missIdx,
-        .modId = t.modId,
-        .ok = false,
-        .hasWarnings = true,
-        .errors = try publishWorkerBytes(wa, taskErrs),
-        .ifaceHash = ContentHash { .high = 0, .low = 0 },
-        .iface = Option<ModuleInterface>.None,
-        .encodedIface = ByteBuf.new(wa),
-        .encodedA64 = ByteBuf.new(wa),
-        .encodedX86 = ByteBuf.new(wa),
-        .encodedLlvm = ByteBuf.new(wa),
-        .encodedDwarf = ByteBuf.new(wa),
-        .localSymbols = Vec<ByteBuf>.new(wa),
-        .testDecls = Vec<CachedTestDecl>.new(wa),
-        .elapsedMs = start.elapsed().asMs(),
-        .bodiesHit = body.bodiesReplayed,
-        .bodiesBuilt = body.bodiesRun,
-      });
-      continue;
-    }
-
-    hasWarnings := taskErrs.len() > 0;
-    a64Bytes := ByteBuf.new(la);
-    x86Bytes := ByteBuf.new(la);
-    dwarfBytes := ByteBuf.new(la);
-    llvmBytes := ByteBuf.new(la);
-
-    if (cfg.stagesSsa()) {
-      if (spec.encodePerMod) {
-        if (!(try encodeStagedUnit(&cfg, t.isEntry, la, &mut compiled.unit,
-          cfg.backend == CU.UnitBackend.Wasm ? t.canonicalPath.asBytes() : t.filePath.asBytes(), &targetRef, spec.llvmPrefixed, &mut taskErrs))) {
-          try results.push(VelWorkerUnitResult {
-            .staged = try takeWorkerRecords(wa, &mut workerPersist),
-            .missIdx = t.missIdx,
-            .modId = t.modId,
-            .ok = false,
-            .hasWarnings = true,
-            .errors = try publishWorkerBytes(wa, taskErrs),
-            .ifaceHash = ContentHash { .high = 0, .low = 0 },
-            .iface = Option<ModuleInterface>.None,
-            .encodedIface = ByteBuf.new(wa),
-            .encodedA64 = ByteBuf.new(wa),
-            .encodedX86 = ByteBuf.new(wa),
-            .encodedLlvm = ByteBuf.new(wa),
-            .encodedDwarf = ByteBuf.new(wa),
-            .localSymbols = Vec<ByteBuf>.new(wa),
-            .testDecls = Vec<CachedTestDecl>.new(wa),
-            .elapsedMs = start.elapsed().asMs(),
-            .bodiesHit = body.bodiesReplayed,
-            .bodiesBuilt = body.bodiesRun,
-          });
-          continue;
-        }
-        llvmBytes = replace(&mut compiled.unit.opt.cachedBitcode, ByteBuf.new(la));
-      }
-    } else {
-      if (!cfg.emitDebug) {
-        if (targetRef.id() == TargetId.Aarch64AppleDarwin) {
-          try CU.qualifyA64LocalSymbolsByModule(la, &mut compiled.unit.a64Fragment, &mut compiled.unit.localSymbols, t.canonicalPath.asBytes());
-        } else {
-          try CU.qualifyX86LocalSymbolsByModule(la, &mut compiled.unit.x86Fragment, &mut compiled.unit.localSymbols, t.canonicalPath.asBytes());
-        }
-      }
-      if (targetRef.id() == TargetId.Aarch64AppleDarwin) {
-        a64Bytes = try compiled.unit.a64Fragment.encode();
-      } else {
-        x86Bytes = try compiled.unit.x86Fragment.encode();
-      }
-      if let .Some(du) = &compiled.unit.dwarfUnit {
-        dwarfBytes = try du.serialize();
-      }
-    }
-
-    const ifaceHash := compiled.iface.interfaceHash;
-    iface: Option<ModuleInterface> = .None;
-    encIface := ByteBuf.new(la);
-    waLocals := Vec<ByteBuf>.new(wa);
-    waTests := Vec<CachedTestDecl>.new(wa);
-    static if (Build.cfg("allocChecks")) {
-      encIface = try MI.serializeInterface(la, &compiled.iface);
-      waLocals = try cloneFlags(wa, compiled.unit.localSymbols.asSlice());
-      waTests = try toCachedTestDeclsFromRecords(wa, compiled.unit.testDecls.asSlice());
-    } else {
-      if (spec.cacheInterface && !hasWarnings) {
-        encIface = try MI.serializeInterface(la, &compiled.iface);
-      }
-      iface = .Some(replace(&mut compiled.iface, try ModuleInterface.empty(la, "")));
-      waLocals = replace(&mut compiled.unit.localSymbols, Vec<ByteBuf>.new(la));
-      waTests = try moveCompiledTestsToCached(wa, &mut compiled.unit.testDecls);
-    }
-
-    try results.push(VelWorkerUnitResult {
+  t := &spec.task;
+  const start := Instant.now();
+  unitChunks := ChunkPool.new(la);
+  unit := try TS.lexVelUnitForBuild(la, t.filePath.asBytes(), t.blankedSource.asBytes(), &mut unitChunks, &mut pp.idents);
+  taskErrs := ByteBuf.new(la);
+  lexDiags := try replayUnitDiagnostics(la, &unit, &policy);
+  if (try formatResolvedDiagnostics(la, &mut taskErrs, lexDiags.asSlice())) {
+    return .Ok(VelWorkerUnitResult {
       .staged = try takeWorkerRecords(wa, &mut workerPersist),
-      .missIdx = t.missIdx,
       .modId = t.modId,
-      .ok = true,
-      .hasWarnings = hasWarnings,
+      .ok = false,
+      .hasWarnings = true,
       .errors = try publishWorkerBytes(wa, taskErrs),
-      .ifaceHash = ifaceHash,
-      .iface = iface,
-      .encodedIface = try publishWorkerBytes(wa, encIface),
-      .encodedA64 = try publishWorkerBytes(wa, a64Bytes),
-      .encodedX86 = try publishWorkerBytes(wa, x86Bytes),
-      .encodedLlvm = try publishWorkerBytes(wa, llvmBytes),
-      .encodedDwarf = try publishWorkerBytes(wa, dwarfBytes),
-      .localSymbols = waLocals,
-      .testDecls = waTests,
+      .ifaceHash = ContentHash { .high = 0, .low = 0 },
+      .iface = Option<ModuleInterface>.None,
+      .encodedIface = ByteBuf.new(wa),
+      .encodedA64 = ByteBuf.new(wa),
+      .encodedX86 = ByteBuf.new(wa),
+      .encodedLlvm = ByteBuf.new(wa),
+      .encodedDwarf = ByteBuf.new(wa),
+      .localSymbols = Vec<ByteBuf>.new(wa),
+      .testDecls = Vec<CachedTestDecl>.new(wa),
+      .elapsedMs = start.elapsed().asMs(),
+      .bodiesHit = 0,
+      .bodiesBuilt = 0,
+    });
+  }
+
+  velCfg := VelParseConfig {
+    .enabled = true,
+    .strictUnsafe = spec.strictUnsafe,
+    .modulePath = try ByteBuf.fromSlice(la, t.canonicalPath.asBytes()),
+    .moduleId = t.modId,
+    .isEntry = t.isEntry,
+    .velOptLevel = velOptLevel(spec.optLevel),
+    .velDebugInfo = spec.debugLevel > 0,
+    .velIsTestBuild = spec.isTestBuild,
+    .velCfgFlags = try cloneFlags(la, spec.cfgFlags.asSlice()),
+  };
+  decl := try DeclSession.make(la, false);
+  decl.features = spec.features;
+
+  // Only selected slots are referenced. The coordinator has finished
+  // publishing each slot before submitting this task and never replaces
+  // one afterwards. The task cannot outlive this worker's join.
+  refs := try Vec<DependencyRef>.withCapacity(la, t.dependencies.len());
+  for (di: usize = 0; di < t.dependencies.len(); di++) {
+    try refs.push(DependencyRef { .iface = unsafe { &*t.dependencies.asSlice()[di] } });
+  }
+  empty := Vec<ModuleInterface>.new(la);
+  deps: DependencyView = {
+    .items = empty.asSlice(), .ids = t.depModuleIds.asSlice(), .indexed = false,
+    .projection = refs.asSlice(),
+  };
+  compiled := try CU.compileVelUnitWithView(t.wasmImports.asBytes(), la, &unit, &velCfg, t.imports.asSlice(), &deps,
+    spec.mode, &targetRef, spec.hosted, &cfg, spec.modeHash, &mut decl, &mut body, &mut workerPersist,
+    &unitChunks, &pp.embedPool, &mut pp.idents, &policy, false, spec.traceBorrow, spec.cSymbols.asSlice());
+  if (try formatResolvedDiagnostics(la, &mut taskErrs, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
+    try taskErrs.pushBytes(compiled.unit.errorDetail.asBytes());
+    return .Ok(VelWorkerUnitResult {
+      .staged = try takeWorkerRecords(wa, &mut workerPersist),
+      .modId = t.modId,
+      .ok = false,
+      .hasWarnings = true,
+      .errors = try publishWorkerBytes(wa, taskErrs),
+      .ifaceHash = ContentHash { .high = 0, .low = 0 },
+      .iface = Option<ModuleInterface>.None,
+      .encodedIface = ByteBuf.new(wa),
+      .encodedA64 = ByteBuf.new(wa),
+      .encodedX86 = ByteBuf.new(wa),
+      .encodedLlvm = ByteBuf.new(wa),
+      .encodedDwarf = ByteBuf.new(wa),
+      .localSymbols = Vec<ByteBuf>.new(wa),
+      .testDecls = Vec<CachedTestDecl>.new(wa),
       .elapsedMs = start.elapsed().asMs(),
       .bodiesHit = body.bodiesReplayed,
       .bodiesBuilt = body.bodiesRun,
     });
   }
 
-  // No more work for this module worker. Return its job to the same
-  // level's function workers until the level finishes.
-  _ := queue.spareJobs.fetchAdd(1, Ordering.Relaxed);
-  return .Ok(true);
-}
+  hasWarnings := taskErrs.len() > 0;
+  a64Bytes := ByteBuf.new(la);
+  x86Bytes := ByteBuf.new(la);
+  dwarfBytes := ByteBuf.new(la);
+  llvmBytes := ByteBuf.new(la);
 
-fn runVelWorkerBatchCore(
-  wa: AllocRef,
-  spec: &VelWorkerBatchSpec,
-) -> Result<VelWorkerResultBatch, AllocError> {
-  results := try Vec<VelWorkerUnitResult>.withCapacity(wa, spec.expected);
-  static if (Build.cfg("allocChecks")) {
-    localGpa := makeGeneralAllocator();
-    {
-      la := AllocRef.from(&mut localGpa);
-      _ := try runVelWorkerBatchWithLocalAlloc(wa, la, spec, &mut results);
+  if (cfg.stagesSsa()) {
+    if (spec.encodePerMod) {
+      if (!(try encodeStagedUnit(&cfg, t.isEntry, la, &mut compiled.unit,
+        cfg.backend == CU.UnitBackend.Wasm ? t.canonicalPath.asBytes() : t.filePath.asBytes(), &targetRef, spec.llvmPrefixed, &mut taskErrs))) {
+        return .Ok(VelWorkerUnitResult {
+          .staged = try takeWorkerRecords(wa, &mut workerPersist),
+          .modId = t.modId,
+          .ok = false,
+          .hasWarnings = true,
+          .errors = try publishWorkerBytes(wa, taskErrs),
+          .ifaceHash = ContentHash { .high = 0, .low = 0 },
+          .iface = Option<ModuleInterface>.None,
+          .encodedIface = ByteBuf.new(wa),
+          .encodedA64 = ByteBuf.new(wa),
+          .encodedX86 = ByteBuf.new(wa),
+          .encodedLlvm = ByteBuf.new(wa),
+          .encodedDwarf = ByteBuf.new(wa),
+          .localSymbols = Vec<ByteBuf>.new(wa),
+          .testDecls = Vec<CachedTestDecl>.new(wa),
+          .elapsedMs = start.elapsed().asMs(),
+          .bodiesHit = body.bodiesReplayed,
+          .bodiesBuilt = body.bodiesRun,
+        });
+      }
+      llvmBytes = replace(&mut compiled.unit.opt.cachedBitcode, ByteBuf.new(la));
     }
   } else {
-    _ := try runVelWorkerBatchWithLocalAlloc(wa, wa, spec, &mut results);
+    if (!cfg.emitDebug) {
+      if (targetRef.id() == TargetId.Aarch64AppleDarwin) {
+        try CU.qualifyA64LocalSymbolsByModule(la, &mut compiled.unit.a64Fragment, &mut compiled.unit.localSymbols, t.canonicalPath.asBytes());
+      } else {
+        try CU.qualifyX86LocalSymbolsByModule(la, &mut compiled.unit.x86Fragment, &mut compiled.unit.localSymbols, t.canonicalPath.asBytes());
+      }
+    }
+    if (targetRef.id() == TargetId.Aarch64AppleDarwin) {
+      a64Bytes = try compiled.unit.a64Fragment.encode();
+    } else {
+      x86Bytes = try compiled.unit.x86Fragment.encode();
+    }
+    if let .Some(du) = &compiled.unit.dwarfUnit {
+      dwarfBytes = try du.serialize();
+    }
   }
-  return .Ok(VelWorkerResultBatch {
-    .results = results,
-    .oom = false,
+
+  const ifaceHash := compiled.iface.interfaceHash;
+  iface: Option<ModuleInterface> = .None;
+  encIface := ByteBuf.new(la);
+  waLocals := Vec<ByteBuf>.new(wa);
+  waTests := Vec<CachedTestDecl>.new(wa);
+  static if (Build.cfg("allocChecks")) {
+    encIface = try MI.serializeInterface(la, &compiled.iface);
+    waLocals = try cloneFlags(wa, compiled.unit.localSymbols.asSlice());
+    waTests = try toCachedTestDeclsFromRecords(wa, compiled.unit.testDecls.asSlice());
+  } else {
+    if (spec.cacheInterface && !hasWarnings) {
+      encIface = try MI.serializeInterface(la, &compiled.iface);
+    }
+    iface = .Some(replace(&mut compiled.iface, try ModuleInterface.empty(la, "")));
+    waLocals = replace(&mut compiled.unit.localSymbols, Vec<ByteBuf>.new(la));
+    waTests = try moveCompiledTestsToCached(wa, &mut compiled.unit.testDecls);
+  }
+
+  return .Ok(VelWorkerUnitResult {
+    .staged = try takeWorkerRecords(wa, &mut workerPersist),
+    .modId = t.modId,
+    .ok = true,
+    .hasWarnings = hasWarnings,
+    .errors = try publishWorkerBytes(wa, taskErrs),
+    .ifaceHash = ifaceHash,
+    .iface = iface,
+    .encodedIface = try publishWorkerBytes(wa, encIface),
+    .encodedA64 = try publishWorkerBytes(wa, a64Bytes),
+    .encodedX86 = try publishWorkerBytes(wa, x86Bytes),
+    .encodedLlvm = try publishWorkerBytes(wa, llvmBytes),
+    .encodedDwarf = try publishWorkerBytes(wa, dwarfBytes),
+    .localSymbols = waLocals,
+    .testDecls = waTests,
+    .elapsedMs = start.elapsed().asMs(),
+    .bodiesHit = body.bodiesReplayed,
+    .bodiesBuilt = body.bodiesRun,
   });
 }
 
-fn runVelWorkerBatch(spec: VelWorkerBatchSpec) -> VelWorkerResultBatch {
-  return match runVelWorkerBatchCore(spec.alloc, &spec) {
-    .Ok(b) => b,
-    .Err(_) => emptyWorkerResultBatch(spec.alloc, true),
+fn runModuleWorkerCore(wa: AllocRef, spec: &ModuleWorkerSpec) -> Result<VelWorkerUnitResult, AllocError> {
+  static if (Build.cfg("allocChecks")) {
+    localGpa := makeGeneralAllocator();
+    return compileWorkerModule(wa, AllocRef.from(&mut localGpa), spec);
+  } else {
+    return compileWorkerModule(wa, wa, spec);
+  }
+}
+
+fn runModuleWorker(spec: ModuleWorkerSpec) -> Option<VelWorkerUnitResult> {
+  result := runModuleWorkerCore(spec.alloc, &spec);
+  queue := spec.queue.get();
+  {
+    guard := queue.finished.lock();
+    // At most one completion per reserved module slot. The vector is
+    // preallocated so publishing an allocation failure cannot itself fail.
+    _ := guard.getMut().push(spec.task.modId);
+    queue.completed.notifyOne();
+  }
+  return match result {
+    .Ok(r) => .Some(r),
+    .Err(_) => .None,
   };
 }
 
@@ -3350,7 +3317,9 @@ fn compileModuleSerial(
   decl := try DeclSession.make(a, b.fresh);
   decl.features = featuresFromOptions(opts);
   depIds := try collectNeededDepIds(a, node.imports.asSlice(), mods, persist);
-  deps: DependencyView = { .items = mods.ifaces.asSlice(), .ids = depIds.asSlice(), .indexed = true };
+  deps: DependencyView = {
+    .items = mods.ifaces.asSlice(), .ids = depIds.asSlice(), .indexed = true, .projection = { .ptr = nullptr, .len = 0 }
+  };
   records := try wasmImports(a, b.cfg, mods, node.imports.asSlice());
   compiled := try CU.compileVelUnitWithView(records.asBytes(), a, &unit, &velCfg, node.imports.asSlice(), &deps,
     b.mode, b.target, b.hosted, b.cfg, b.modeHash, &mut decl, body, persist, &unitChunks, &pp.embedPool,
@@ -3414,246 +3383,300 @@ fn compileModuleSerial(
   return .Ok(true);
 }
 
+fn probeModule(b: BuildCtx, node: &ModuleNode, cacheable: bool, mods: &mut Modules, persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const modId := node.id;
+  const a := b.alloc;
+  const opts := b.opts;
+  const target := b.target.target();
+  const triple := target.name();
+  mIdx := @cast<usize>(modId);
+  path := node.canonicalPath.asBytes();
+  file := node.filePath.asBytes();
+  edges := node.imports.asSlice();
+  hashes := try Vec<ContentHash>.withCapacity(a, edges.len + 1);
+  ei: usize = 0;
+  while (ei < edges.len) {
+    _ := try appendImportHashesLazy(a, &mut hashes, &edges[ei], mods, persist);
+    // Codegen summaries are not part of the public interface. Depend
+    // separately on the actual operations imported by this backend.
+    if (CU.importScalarOps(b.cfg, b.target) && (!edges[ei].isCImport || b.cfg.mixedLink)) {
+      const dep := @cast<usize>(edges[ei].targetModuleId);
+      if (try ensureInterfaceLoaded(a, mods, persist, dep)) {
+        const iface := &mods.ifaces.asSlice()[dep];
+        if (iface.scalarLeaves.len() != 0 || iface.inlineBodies.len() != 0) { try hashes.push(iface.scalarDigest()); }
+        if (b.cfg.backend == CU.UnitBackend.Wasm) {
+          try hashes.push(ContentHash.of(wasmRecords(mods, dep)));
+        }
+      }
+    }
+    ei = ei + 1;
+  }
+  ik := makeVelIfaceKey(path, triple, node.isEntry, b.modeHash, node.tokensHash, hashes.asSlice());
+  // Debug fragments and test discovery records embed the source path.
+  if (b.cfg.emitDebug || opts.isTestBuild) {
+    try hashes.push(ContentHash.of(file));
+  }
+  fk := makeVelFragKey(path, triple, node.isEntry, @cast<u32>(opts.optLevel), b.cfg.cacheTag(),
+    @cast<u32>(opts.debugLevel), opts.isTestBuild, b.fragModeHash, node.tokensHash, hashes.asSlice());
+  mods.ifaceKeys.asMutSlice()[mIdx] = ik;
+  mods.fragmentKeys.asMutSlice()[mIdx] = fk;
+
+  hit := false;
+  if (cacheable) {
+    if let .Some(ifaceHash) = persist.tryPeekVelInterfaceHash(ik) {
+      {
+        if let .Some(view) = try persist.tryLoadVelArtifactView(a, fk) {
+          mods.ifaceHashes.asMutSlice()[mIdx] = ifaceHash;
+          if (b.cfg.backend == CU.UnitBackend.Wasm && b.cfg.optLevel == Level.O3) {
+            const end := wasmFragmentSize(view.encodedLlvm);
+            _ := replace(&mut mods.rawFrags.asMutSlice()[mIdx], try ByteBuf.fromSlice(a, view.encodedLlvm[end..]));
+          }
+          mods.cachedHit.asMutSlice()[mIdx] = true;
+          mods.dirty.asMutSlice()[mIdx] = false;
+          if (b.canStreamDirect && b.target.id() == TargetId.Aarch64AppleDarwin) {
+            length := view.encodedA64.len;
+            if (length > USIZE_MAX - mods.cachedA64Bytes) { return .Err(AllocError.Overflow); }
+            mods.cachedA64Bytes += length;
+          }
+          if (view.stderrBytes.len > 0) {
+            mods.hasWarnings = true;
+            try errors.pushBytes(view.stderrBytes);
+          }
+          if (opts.isTestBuild && view.testDecls.len() > 0) {
+            tList := try cloneTestDeclViews(a, view.testDecls.asSlice());
+            _ := replace(&mut mods.testsByMod.asMutSlice()[mIdx], tList);
+          }
+          if (opts.trace || opts.dumpCache) {
+            try appendTrace(errors, opts, path, ifaceHash, true, 0, 0, 0, false);
+          }
+          hit = true;
+        }
+      }
+    }
+  }
+  return .Ok(hit);
+}
+
+fn moduleWorkerSpec(b: BuildCtx, queue: &Arc<VelWorkerQueue>, encodePerMod: bool, cacheable: bool, cSymbols: &[ByteBuf],
+  usePersist: bool, task: VelWorkerModuleTask) -> Result<ModuleWorkerSpec, AllocError> {
+  wa := b.workerAlloc.asAllocRef();
+  opts := b.opts;
+  features := featuresFromOptions(opts);
+  spec: ModuleWorkerSpec = {
+    .task = task,
+    .alloc = wa,
+    .queue = queue.clone(),
+    .cSymbols = try cloneFlags(wa, cSymbols),
+    .target = *b.target,
+    .mode = b.mode,
+    .hosted = b.hosted,
+    .backend = b.cfg.backend,
+    .wasmSimd = b.cfg.wasmSimd,
+    .emitDebug = b.cfg.emitDebug,
+    .emitSeenTable = b.cfg.emitSeenTable,
+    .mixedLink = b.cfg.mixedLink,
+    .x86Features = b.cfg.x86Features,
+    .llvmPrefixed = opts.lto != CcLto.Thin,
+    .encodePerMod = encodePerMod,
+    .optLevel = opts.optLevel,
+    .debugLevel = opts.debugLevel,
+    .strictUnsafe = opts.strictUnsafe,
+    .isTestBuild = opts.isTestBuild,
+    .cfgFlags = try cloneFlags(wa, opts.cfgFlags.asSlice()),
+    .features = features,
+    .modeHash = b.modeHash,
+    .policyWarningFlags = try cloneFlags(wa, opts.warningFlags.asSlice()),
+    .suppressWarnings = opts.suppressWarnings,
+    .warningsAsErrors = opts.warningsAsErrors,
+    .traceBorrow = opts.trace,
+    .usePersist = usePersist,
+    .cacheInterface = cacheable,
+    .cacheDir = try ByteBuf.fromSlice(wa, b.cacheDir),
+    .exePath = try ByteBuf.fromSlice(wa, b.exePath),
+  };
+
+  return .Ok(spec);
+}
+
+owned struct ModuleSchedule {
+  nextLevel: usize,
+  nextIndex: usize,
+  remaining: Vec<usize>,
+  users: Vec<Vec<u32>>,
+  ready: Vec<u32>,
+  logs: Vec<ByteBuf>,
+  results: Vec<Option<VelWorkerUnitResult>>,
+};
+
+fn newSchedule(a: AllocRef, graph: &ModuleGraph) -> Result<ModuleSchedule, AllocError> {
+  nodes := graph.modules.asSlice();
+  n := nodes.len;
+  plan := ModuleSchedule {
+    .nextLevel = 0, .nextIndex = 0,
+    .remaining = try Vec<usize>.zeroed(a, n),
+    .users = try Vec<Vec<u32>>.withCapacity(a, n),
+    .ready = try Vec<u32>.withCapacity(a, n),
+    .logs = try Vec<ByteBuf>.withCapacity(a, n),
+    .results = try Vec<Option<VelWorkerUnitResult>>.withCapacity(a, n),
+  };
+  for (i: usize = 0; i < n; i++) {
+    try plan.users.push(Vec<u32>.new(a));
+    try plan.logs.push(ByteBuf.new(a));
+    try plan.results.push(Option<VelWorkerUnitResult>.None);
+  }
+  // The graph is already cycle-checked. C headers were synthesized
+  // before scheduling and are not part of the Vel dependency count.
+  for (i: usize = 0; i < n; i++) {
+    edges := nodes[i].imports.asSlice();
+    for (j: usize = 0; j < edges.len; j++) {
+      if (edges[j].isCImport) { continue; }
+      try plan.users.asMutSlice()[edges[j].targetModuleId].push(nodes[i].id);
+      plan.remaining.asMutSlice()[i]++;
+    }
+    if (plan.remaining.asSlice()[i] == 0) { try plan.ready.push(nodes[i].id); }
+  }
+  return .Ok(plan);
+}
+
+fn releaseUsers(plan: &mut ModuleSchedule, id: u32) -> Result<bool, AllocError> {
+  users := plan.users.asSlice()[id].asSlice();
+  for (i: usize = 0; i < users.len; i++) {
+    plan.remaining.asMutSlice()[users[i]]--;
+    if (plan.remaining.asSlice()[users[i]] == 0) { try plan.ready.push(users[i]); }
+  }
+  return .Ok(true);
+}
+
 fn compareWorkerTasks(left: &VelWorkerModuleTask, right: &VelWorkerModuleTask) -> SortOrder {
-  if (left.blankedSource.len() > right.blankedSource.len()) { return .Less; }
-  if (left.blankedSource.len() < right.blankedSource.len()) { return .Greater; }
-  if (left.missIdx < right.missIdx) { return .Less; }
-  if (left.missIdx > right.missIdx) { return .Greater; }
+  // Pop large jobs first within a newly ready group.
+  if (left.blankedSource.len() < right.blankedSource.len()) { return .Less; }
+  if (left.blankedSource.len() > right.blankedSource.len()) { return .Greater; }
+  if (left.modId > right.modId) { return .Less; }
+  if (left.modId < right.modId) { return .Greater; }
   return .Equal;
 }
 
-fn compileLevelParallel(
-  b: BuildCtx,
-  graph: &ModuleGraph,
-  misses: &[u32],
-  workers: usize,
-  encodePerMod: bool,
-  cSymbols: &[ByteBuf],
-  mods: &mut Modules,
-  persist: &mut PersistCache,
-  errors: &mut ByteBuf,
-) -> Result<bool, AllocError> {
+fn queueModule(b: BuildCtx, node: &ModuleNode, tasks: &mut Vec<VelWorkerModuleTask>,
+  mods: &mut Modules, persist: &PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  wa := b.workerAlloc.asAllocRef();
+  blanked := match try MG.ensureBlankedSource(wa, node) {
+    .Some(src) => src,
+    .None => {
+      try errors.pushStr("vel: cannot read module ");
+      try errors.pushBytes(node.filePath.asBytes());
+      try errors.push('\n');
+      return .Ok(false);
+    },
+  };
+  ids := try collectNeededDepIds(wa, node.imports.asSlice(), mods, persist);
+  deps := try Vec<*const ModuleInterface>.withCapacity(wa, ids.len());
+  // initModulesForGraph and synthesizeHeaders have allocated every slot.
+  // Read only completed imports (including transitive owners), never
+  // lend the whole, still growing set of interfaces to a worker.
+  for (j: usize = 0; j < ids.len(); j++) {
+    id := ids.asSlice()[j];
+    if (!mods.ifaceLoaded.asSlice()[id]) {
+      try errors.pushStr("vel: missing dependency interface\n");
+      return .Ok(false);
+    }
+    try deps.push(unsafe { @cast<*const ModuleInterface>(&mods.ifaces.asSlice()[id]) });
+  }
+  try tasks.push(VelWorkerModuleTask {
+    .modId = node.id, .isEntry = node.isEntry,
+    .canonicalPath = try ByteBuf.fromSlice(wa, node.canonicalPath.asBytes()),
+    .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
+    .blankedSource = blanked,
+    .imports = try cloneImportEdges(wa, node.imports.asSlice()),
+    .depModuleIds = ids,
+    .dependencies = deps,
+    .wasmImports = try wasmImports(wa, b.cfg, mods, node.imports.asSlice()),
+  });
+  return .Ok(true);
+}
+
+// Workers and nested function passes share one budget. A module keeps
+// its slot until the coordinator receives the result. A sleeping worker
+// has no claim on a slot.
+fn reserveModule(queue: &VelWorkerQueue) -> bool {
+  n := queue.spareJobs.load(Ordering.Relaxed);
+  while (n > 0) {
+    match queue.spareJobs.compareExchange(n, n - 1, Ordering.Relaxed, Ordering.Relaxed) {
+      .Ok(_) => { return true; },
+      .Err(actual) => { n = actual; },
+    }
+  }
+  return false;
+}
+
+fn receiveModule(queue: &VelWorkerQueue) -> u32 {
+  guard := queue.finished.lock();
+  while (true) {
+    if let .Some(id) = guard.getMut().pop() { return id; }
+    queue.completed.wait(&mut guard);
+  }
+  return ~0u32;
+}
+
+// A result becomes visible to its importers immediately. Keep the
+// encoded artifacts until all earlier levels can commit in order.
+fn publishInterface(b: BuildCtx, mods: &mut Modules, r: &mut VelWorkerUnitResult, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const a := b.alloc;
+  modId := @cast<usize>(r.modId);
+  mods.ifaceHashes.asMutSlice()[modId] = r.ifaceHash;
+  // Checked builds use a thread-local allocator, so only the encoded
+  // bytes cross that boundary. In ordinary builds the worker's owned
+  // interface already lives on the shared allocator.
+  static if (Build.cfg("allocChecks")) {
+    r.iface = try MI.deserializeInterface(a, r.encodedIface.asBytes());
+  }
+  if let .Some(iface) = replace(&mut r.iface, Option<ModuleInterface>.None) {
+    _ := replace(&mut mods.ifaces.asMutSlice()[modId], iface);
+    mods.ifaceLoaded.asMutSlice()[modId] = true;
+  } else {
+    try errors.pushStr("vel: missing parallel worker interface\n");
+    return .Ok(false);
+  }
+  mods.cachedHit.asMutSlice()[modId] = false;
+  mods.dirty.asMutSlice()[modId] = true;
+
+  if (b.cfg.backend == CU.UnitBackend.Wasm && b.cfg.optLevel == Level.O3) {
+    const bytes := r.encodedLlvm.asBytes();
+    mods.rawFrags.asMutSlice()[modId] = try ByteBuf.fromSlice(a, bytes[wasmFragmentSize(bytes)..]);
+  }
+  return .Ok(true);
+}
+
+fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, cacheable: bool, mods: &mut Modules,
+  persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
   const a := b.alloc;
   const opts := b.opts;
-  const nodes := graph.modules.asSlice();
-  const missCount := misses.len;
-  cacheable := persist.isEnabled() && !opts.dumpSsa && !opts.dumpLlvm && cSymbols.len == 0
-    && (!b.cfg.stagesSsa() || encodePerMod);
-
-  const actualWorkers := (workers < missCount) ? workers : missCount;
-  syncRef := b.workerAlloc;
-  wa := syncRef.asAllocRef();
-
-  {
-    // Resolve every transitive owner before freezing the table. The order of
-    // each projection is the same as for a serial compile. An Arc keeps the
-    // backing storage live across all spawn and join paths.
-    tasks := try Vec<VelWorkerModuleTask>.withCapacity(wa, missCount);
-    mIdx: usize = 0;
-    while (mIdx < missCount) {
-      node := &nodes[@cast<usize>(misses[mIdx])];
-      blanked := match try MG.ensureBlankedSource(wa, node) {
-        .Some(src) => src,
-        .None => {
-          try errors.pushStr("vel: cannot read module ");
-          try errors.pushBytes(node.filePath.asBytes());
-          try errors.push('\n');
-          return .Ok(false);
-        },
-      };
-      ids := try collectNeededDepIds(wa, node.imports.asSlice(), mods, persist);
-      try tasks.push(VelWorkerModuleTask {
-        .missIdx = mIdx,
-        .modId = node.id,
-        .isEntry = node.isEntry,
-        .canonicalPath = try ByteBuf.fromSlice(wa, node.canonicalPath.asBytes()),
-        .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
-        .blankedSource = blanked,
-        .imports = try cloneImportEdges(wa, node.imports.asSlice()),
-        .depModuleIds = ids,
-        .wasmImports = try wasmImports(wa, b.cfg, mods, node.imports.asSlice()),
-      });
-      mIdx += 1;
-    }
-    // Largest first, with discovery order breaking ties. Unlike insertion
-    // sorting the indices, this stays O(n log n) for wide dependency levels.
-    slice.sortBy<VelWorkerModuleTask>(tasks.asMutSlice(), compareWorkerTasks);
-    queue := try Arc<VelWorkerQueue>.new(syncRef, VelWorkerQueue {
-      .tasks = tasks,
-      .next = AtomicUsize.new(actualWorkers),
-      .spareJobs = AtomicUsize.new(workers - actualWorkers),
-    });
-    frozen := try Arc<Vec<ModuleInterface>>.new(syncRef, replace(&mut mods.ifaces, Vec<ModuleInterface>.new(a)));
-    specs := try Vec<VelWorkerBatchSpec>.withCapacity(a, actualWorkers);
-    features := featuresFromOptions(opts);
-    wi: usize = 0;
-    while (wi < actualWorkers) {
-      spec: VelWorkerBatchSpec = {
-        .alloc = wa,
-        .queue = queue.clone(),
-        .first = wi,
-        .expected = 1 + (missCount - 1) / actualWorkers,
-        .interfaces = frozen.clone(),
-        .cSymbols = try cloneFlags(wa, cSymbols),
-        .target = *b.target,
-        .mode = b.mode,
-        .hosted = b.hosted,
-        .backend = b.cfg.backend,
-        .wasmSimd = b.cfg.wasmSimd,
-        .emitDebug = b.cfg.emitDebug,
-        .emitSeenTable = b.cfg.emitSeenTable,
-        .mixedLink = b.cfg.mixedLink,
-        .x86Features = b.cfg.x86Features,
-        .llvmPrefixed = opts.lto != CcLto.Thin,
-        .encodePerMod = encodePerMod,
-        .optLevel = opts.optLevel,
-        .debugLevel = opts.debugLevel,
-        .strictUnsafe = opts.strictUnsafe,
-        .isTestBuild = opts.isTestBuild,
-        .cfgFlags = try cloneFlags(wa, opts.cfgFlags.asSlice()),
-        .features = features,
-        .modeHash = b.modeHash,
-        .policyWarningFlags = try cloneFlags(wa, opts.warningFlags.asSlice()),
-        .suppressWarnings = opts.suppressWarnings,
-        .warningsAsErrors = opts.warningsAsErrors,
-        .traceBorrow = opts.trace,
-        .usePersist = persist.isEnabled(),
-        .cacheInterface = cacheable,
-        .cacheDir = try ByteBuf.fromSlice(wa, b.cacheDir),
-        .exePath = try ByteBuf.fromSlice(wa, b.exePath),
-      };
-
-      try specs.push(spec);
-      wi = wi + 1;
-    }
-
-    resultsByBatch := try Vec<Option<VelWorkerResultBatch>>.withCapacity(a, actualWorkers);
-    wi = 0;
-    while (wi < actualWorkers) {
-      try resultsByBatch.push(Option<VelWorkerResultBatch>.None);
-      wi = wi + 1;
-    }
-
-    handles := try Vec<JoinHandle<VelWorkerResultBatch>>.withCapacity(a, actualWorkers);
-    handleBatchIds := try Vec<usize>.withCapacity(a, actualWorkers);
-
-    // Pop specs from tail (actualWorkers - 1 down to 1) so batch 0 runs inline on parent.
-    while (specs.len() > 1) {
-      batchIdx := specs.len() - 1;
-      if let .Some(specW) = specs.pop() {
-        match spawnWithStack<VelWorkerBatchSpec, VelWorkerResultBatch>(syncRef, specW, &runVelWorkerBatch, PARSER_STACK_BYTES) {
-          .Ok(h) => {
-            try handles.push(h);
-            try handleBatchIds.push(batchIdx);
-          },
-          .Err(_) => {
-            // Re-run batchIdx cannot happen because specW was dropped by spawnWith on error.
-            // Break out, join spawned handles, and signal spawn error safely.
-            break;
-          },
-        };
+  wa := b.workerAlloc.asAllocRef();
+  nodes := graph.modules.asSlice();
+  levels := graph.levels.asSlice();
+  // Preserve the established order of cache-hit output, followed by
+  // misses in module ID order. Failure blocks its dependents only, so
+  // every earlier diagnostic is available regardless of completion order.
+  while (plan.nextLevel < levels.len) {
+    ids := levels[plan.nextLevel].asSlice();
+    while (plan.nextIndex < ids.len) {
+      id := ids[plan.nextIndex];
+      if (!mods.cachedHit.asSlice()[id] && Type.isVariant(&plan.results.asSlice()[id], .None)) {
+        return .Ok(true);
       }
+      plan.nextIndex++;
     }
-
-    spawnAllOk := handles.len() == actualWorkers - 1;
-    if (specs.len() == 1) {
-      if let .Some(spec0) = specs.pop() {
-        inlineBatch := match runVelWorkerBatchCore(wa, &spec0) {
-          .Ok(batch) => batch,
-          .Err(_) => emptyWorkerResultBatch(wa, true),
-        };
-        _ := replace(&mut resultsByBatch.asMutSlice()[0], Option<VelWorkerResultBatch>.Some(inlineBatch));
-      }
+    for (i: usize = 0; i < ids.len; i++) {
+      log := plan.logs.asSlice()[ids[i]].asBytes();
+      if (log.len > 0) { try errors.pushBytes(log); }
     }
-
-    // Always join every spawned thread before releasing SyncAllocator or returning.
-    joinOk := true;
-    while (handles.len() > 0) {
-      bIdxOpt := handleBatchIds.pop();
-      hOpt := handles.pop();
-      match hOpt {
-        .Some(h) => {
-          match h.join() {
-            .Ok(batch) => {
-              if let .Some(bIdx) = bIdxOpt {
-                _ := replace(&mut resultsByBatch.asMutSlice()[bIdx], Option<VelWorkerResultBatch>.Some(batch));
-              }
-            },
-            .Err(_) => {
-              joinOk = false;
-            },
-          };
-        },
-        .None => {},
-      };
-    }
-
-    if (!spawnAllOk || !joinOk) {
-      try errors.pushStr("vel: worker thread compilation failed\n");
-      return .Ok(false);
-    }
-
-    anyOom := false;
-    wi = 0;
-    while (wi < actualWorkers) {
-      match &resultsByBatch.asSlice()[wi] {
-        .Some(rb) => {
-          if (rb.oom) { anyOom = true; }
-        },
-        .None => { anyOom = true; },
-      };
-      wi = wi + 1;
-    }
-    if (anyOom) {
-      return .Err(AllocError.OutOfMemory);
-    }
-
-    // After the final worker releases its reference the table is exclusively
-    // owned again. Restore it before publishing this level's results.
-    if let .Some(table) = frozen.getMut() {
-      swap(&mut mods.ifaces, table);
-    } else {
-      try errors.pushStr("vel: worker still holds module interfaces after join\n");
-      return .Ok(false);
-    }
-
-    // Map missIdx -> (batchIdx, resultIdx) so diagnostics and module commits stay in deterministic order.
-    resBatchIdx := try Vec<usize>.withCapacity(a, missCount);
-    resItemIdx := try Vec<usize>.withCapacity(a, missCount);
-    mi: usize = 0;
-    try resBatchIdx.pushRepeated(USIZE_MAX, missCount);
-    try resItemIdx.pushRepeated(USIZE_MAX, missCount);
-    wi = 0;
-    while (wi < actualWorkers) {
-      if let .Some(rb) = &resultsByBatch.asSlice()[wi] {
-        rSlice := rb.results.asSlice();
-        ri: usize = 0;
-        while (ri < rSlice.len) {
-          mIdx := rSlice[ri].missIdx;
-          if (mIdx < missCount) {
-            resBatchIdx.asMutSlice()[mIdx] = wi;
-            resItemIdx.asMutSlice()[mIdx] = ri;
-          }
-          ri = ri + 1;
-        }
-      }
-      wi = wi + 1;
-    }
-
-    mi = 0;
-    while (mi < missCount) {
-      bIdx := resBatchIdx.asSlice()[mi];
-      rIdx := resItemIdx.asSlice()[mi];
-      if (bIdx == USIZE_MAX || rIdx == USIZE_MAX) {
-        try errors.pushStr("vel: missing parallel worker result\n");
-        return .Ok(false);
-      }
-      if let .Some(rb) = &mut resultsByBatch.asMutSlice()[bIdx] {
-        r := &mut rb.results.asMutSlice()[rIdx];
+    for (i: usize = 0; i < ids.len; i++) {
+      modId := @cast<usize>(ids[i]);
+      if (mods.cachedHit.asSlice()[modId]) { continue; }
+      if let .Some(r) = replace(&mut plan.results.asMutSlice()[modId], Option<VelWorkerUnitResult>.None) {
         if let .Some(records) = &r.staged {
           _ := try persist.mergeStaged(records);
         }
-        modId := @cast<usize>(r.modId);
+
         node := &nodes[modId];
         if (r.errors.len() > 0) {
           try errors.pushBytes(r.errors.asBytes());
@@ -3678,23 +3701,6 @@ fn compileLevelParallel(
 
         tests := try moveCachedTestsToRecords(a, &mut r.testDecls);
         _ := replace(&mut mods.testsByMod.asMutSlice()[modId], tests);
-        mods.ifaceHashes.asMutSlice()[modId] = r.ifaceHash;
-        // Checked builds use a thread-local allocator, so only the encoded
-        // bytes cross that boundary. In ordinary builds the worker's owned
-        // interface already lives on the shared allocator.
-        static if (Build.cfg("allocChecks")) {
-          r.iface = try MI.deserializeInterface(a, r.encodedIface.asBytes());
-        }
-        if let .Some(iface) = replace(&mut r.iface, Option<ModuleInterface>.None) {
-          _ := replace(&mut mods.ifaces.asMutSlice()[modId], iface);
-          mods.ifaceLoaded.asMutSlice()[modId] = true;
-        } else {
-          try errors.pushStr("vel: missing parallel worker interface\n");
-          return .Ok(false);
-        }
-        mods.cachedHit.asMutSlice()[modId] = false;
-        mods.dirty.asMutSlice()[modId] = true;
-
         if (b.canStreamDirect) {
           raw := b.target.id() == TargetId.Aarch64AppleDarwin
             ? replace(&mut r.encodedA64, ByteBuf.new(wa))
@@ -3715,8 +3721,127 @@ fn compileLevelParallel(
           _ := replace(&mut mods.velUnits.asMutSlice()[modId], cu);
         }
       }
-      mi = mi + 1;
     }
+    plan.nextLevel++;
+    plan.nextIndex = 0;
+  }
+  return .Ok(true);
+}
+
+fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
+  queue: &Arc<VelWorkerQueue>, handles: &mut Vec<Option<ModuleHandle>>, encodePerMod: bool,
+  cacheable: bool, cSymbols: &[ByteBuf], mods: &mut Modules, persist: &mut PersistCache,
+  errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  nodes := graph.modules.asSlice();
+  tasks := Vec<VelWorkerModuleTask>.new(b.alloc);
+  active := 0usize;
+  q := queue.get();
+  while (true) {
+    start := tasks.len();
+    while (!plan.ready.isEmpty()) {
+      if let .Some(id) = plan.ready.pop() {
+        node := &nodes[id];
+        if (try probeModule(b, node, cacheable, mods, persist, &mut plan.logs.asMutSlice()[id])) {
+          try releaseUsers(plan, id);
+        } else if (!(try queueModule(b, node, &mut tasks, mods, persist, errors))) {
+          return .Ok(false);
+        }
+      }
+    }
+    if (tasks.len() > start + 1) {
+      slice.sortBy<VelWorkerModuleTask>(tasks.asMutSlice()[start..], compareWorkerTasks);
+    }
+    // When only a single branch remains, the coordinator can compile it
+    // directly. Its function passes can still use every other job slot.
+    completed := Option<VelWorkerUnitResult>.None;
+    while (!tasks.isEmpty() && reserveModule(q)) {
+      if let .Some(task) = tasks.pop() {
+        const id := task.modId;
+        spec := try moduleWorkerSpec(b, queue, encodePerMod, cacheable, cSymbols, persist.isEnabled(), task);
+        if (active == 0 && tasks.isEmpty()) {
+          completed = .Some(try runModuleWorkerCore(spec.alloc, &spec));
+          break;
+        }
+        match spawnWithStack<ModuleWorkerSpec, Option<VelWorkerUnitResult>>(b.workerAlloc, spec, &runModuleWorker, PARSER_STACK_BYTES) {
+          .Ok(h) => { handles.asMutSlice()[id] = .Some(h); },
+          .Err(_) => {
+            try errors.pushStr("vel: worker thread compilation failed\n");
+            return .Ok(false);
+          },
+        }
+        active++;
+      }
+    }
+    // Finish the ordered prefix while other branches are running. No
+    // worker borrows from the coordinator's staged cache payload.
+    if (!(try commitAvailable(b, graph, plan, cacheable, mods, persist, errors))) { return .Ok(false); }
+    if (active == 0 && Type.isVariant(&completed, .None)) { break; }
+    if (active > 0) {
+      active--;
+      const id := receiveModule(q);
+      handle := replace(&mut handles.asMutSlice()[id], Option<ModuleHandle>.None);
+      h := match handle {
+        .Some(v) => v,
+        .None => {
+          try errors.pushStr("vel: missing module worker handle\n");
+          return .Ok(false);
+        },
+      };
+      completed = match h.join() {
+        .Ok(v) => v,
+        .Err(_) => {
+          try errors.pushStr("vel: worker thread compilation failed\n");
+          return .Ok(false);
+        },
+      };
+    }
+    r := match completed {
+      .Some(v) => v,
+      .None => { return .Err(AllocError.OutOfMemory); },
+    };
+    const id := r.modId;
+    _ := q.spareJobs.fetchAdd(1, Ordering.Relaxed);
+    if (r.ok) {
+      if (!(try publishInterface(b, mods, &mut r, errors))) { return .Ok(false); }
+      try releaseUsers(plan, id);
+    }
+    plan.results.asMutSlice()[id] = .Some(r);
+  }
+  return .Ok(true);
+}
+
+fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodePerMod: bool, cacheable: bool,
+  cSymbols: &[ByteBuf], mods: &mut Modules, persist: &mut PersistCache, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  n := graph.modules.len();
+  limit := workers < n ? workers : n;
+  wa := b.workerAlloc.asAllocRef();
+  queue := try Arc<VelWorkerQueue>.new(b.workerAlloc, VelWorkerQueue {
+    .finished = Mutex<Vec<u32>>.new(try Vec<u32>.withCapacity(wa, limit)),
+    .completed = Condvar.new(),
+    .spareJobs = AtomicUsize.new(workers),
+  });
+  plan := try newSchedule(b.alloc, graph);
+  handles := try Vec<Option<ModuleHandle>>.withCapacity(b.alloc, n);
+  for (i: usize = 0; i < n; i++) { try handles.push(Option<ModuleHandle>.None); }
+  // Always join outstanding jobs, including on early returns. Tasks
+  // can still hold pointers to published slots on any error path.
+  outcome := scheduleModules(b, graph, &mut plan, &queue, &mut handles, encodePerMod, cacheable, cSymbols, mods, persist, errors);
+  joined := true;
+  while (!handles.isEmpty()) {
+    if let .Some(handle) = handles.pop() {
+      if let .Some(h) = handle {
+        if let .Err(_) = h.join() { joined = false; }
+      }
+    }
+  }
+  if (!(try outcome)) { return .Ok(false); }
+  if (!joined) {
+    try errors.pushStr("vel: worker thread compilation failed\n");
+    return .Ok(false);
+  }
+  if (plan.nextLevel != graph.levels.len()) {
+    try errors.pushStr("vel: incomplete parallel module graph\n");
+    return .Ok(false);
   }
   return .Ok(true);
 }
@@ -3761,8 +3886,6 @@ fn buildModules(
 ) -> Result<bool, AllocError> {
   const a := b.alloc;
   const opts := b.opts;
-  const target := b.target.target();
-  const triple := target.name();
   nodes := graph.modules.asSlice();
   order := graph.topoOrder.asSlice();
   levels := graph.levels.asSlice();
@@ -3773,114 +3896,36 @@ fn buildModules(
   cacheable := persist.isEnabled() && !opts.dumpSsa && !opts.dumpLlvm && cSymbols.len == 0
     && (!b.cfg.stagesSsa() || encodePerMod);
 
-  ppOpt: Option<PpSession> = .None;
-  bodyOpt: Option<BodyCacheStore> = .None;
+  if (canParallel) {
+    if (!(try compileReadyModules(b, graph, workers, encodePerMod, cacheable, cSymbols, mods, persist, errors))) { return .Ok(false); }
+  } else {
+    ppOpt: Option<PpSession> = .None;
+    bodyOpt: Option<BodyCacheStore> = .None;
 
-  li: usize = 0;
-  while (li < levels.len) {
-    lvl := levels[li].asSlice();
-    misses := Vec<u32>.new(a);
+    li: usize = 0;
+    while (li < levels.len) {
+      lvl := levels[li].asSlice();
+      misses := Vec<u32>.new(a);
 
-    // Step 2a: compute keys and check persistent caches without decoding clean payloads.
-    mi: usize = 0;
-    while (mi < lvl.len) {
-      modId := lvl[mi];
-      mIdx := @cast<usize>(modId);
-      node := &nodes[mIdx];
-      path := node.canonicalPath.asBytes();
-      file := node.filePath.asBytes();
-      edges := node.imports.asSlice();
-      hashes := try Vec<ContentHash>.withCapacity(a, edges.len + 1);
-      ei: usize = 0;
-      while (ei < edges.len) {
-        _ := try appendImportHashesLazy(a, &mut hashes, &edges[ei], mods, persist);
-        // Codegen summaries are not part of the public interface. Depend
-        // separately on the actual operations imported by this backend.
-        if (CU.importScalarOps(b.cfg, b.target) && (!edges[ei].isCImport || b.cfg.mixedLink)) {
-          const dep := @cast<usize>(edges[ei].targetModuleId);
-          if (try ensureInterfaceLoaded(a, mods, persist, dep)) {
-            const iface := &mods.ifaces.asSlice()[dep];
-            if (iface.scalarLeaves.len() != 0 || iface.inlineBodies.len() != 0) { try hashes.push(iface.scalarDigest()); }
-            if (b.cfg.backend == CU.UnitBackend.Wasm) {
-              try hashes.push(ContentHash.of(wasmRecords(mods, dep)));
-            }
-          }
+      // Serial builds retain a single session in the original level order.
+      mi: usize = 0;
+      while (mi < lvl.len) {
+        modId := lvl[mi];
+        hit := try probeModule(b, &nodes[modId], cacheable, mods, persist, errors);
+        if (!hit) {
+          try misses.push(modId);
         }
-        ei = ei + 1;
+        mi = mi + 1;
       }
-      ik := makeVelIfaceKey(path, triple, node.isEntry, b.modeHash, node.tokensHash, hashes.asSlice());
-      // Debug fragments and test discovery records embed the source path.
-      if (b.cfg.emitDebug || opts.isTestBuild) {
-        try hashes.push(ContentHash.of(file));
-      }
-      fk := makeVelFragKey(path, triple, node.isEntry, @cast<u32>(opts.optLevel), b.cfg.cacheTag(),
-        @cast<u32>(opts.debugLevel), opts.isTestBuild, b.fragModeHash, node.tokensHash, hashes.asSlice());
-      mods.ifaceKeys.asMutSlice()[mIdx] = ik;
-      mods.fragmentKeys.asMutSlice()[mIdx] = fk;
 
-      hit := false;
-      if (cacheable) {
-        if let .Some(ifaceHash) = persist.tryPeekVelInterfaceHash(ik) {
-          {
-            if let .Some(view) = try persist.tryLoadVelArtifactView(a, fk) {
-              mods.ifaceHashes.asMutSlice()[mIdx] = ifaceHash;
-              if (b.cfg.backend == CU.UnitBackend.Wasm && b.cfg.optLevel == Level.O3) {
-                const end := wasmFragmentSize(view.encodedLlvm);
-                _ := replace(&mut mods.rawFrags.asMutSlice()[mIdx], try ByteBuf.fromSlice(a, view.encodedLlvm[end..]));
-              }
-              mods.cachedHit.asMutSlice()[mIdx] = true;
-              mods.dirty.asMutSlice()[mIdx] = false;
-              if (b.canStreamDirect && b.target.id() == TargetId.Aarch64AppleDarwin) {
-                length := view.encodedA64.len;
-                if (length > USIZE_MAX - mods.cachedA64Bytes) { return .Err(AllocError.Overflow); }
-                mods.cachedA64Bytes += length;
-              }
-              if (view.stderrBytes.len > 0) {
-                mods.hasWarnings = true;
-                try errors.pushBytes(view.stderrBytes);
-              }
-              if (opts.isTestBuild && view.testDecls.len() > 0) {
-                tList := try cloneTestDeclViews(a, view.testDecls.asSlice());
-                _ := replace(&mut mods.testsByMod.asMutSlice()[mIdx], tList);
-              }
-              if (opts.trace || opts.dumpCache) {
-                try appendTrace(errors, opts, path, ifaceHash, true, 0, 0, 0, false);
-              }
-              hit = true;
-            }
-          }
-        }
-      }
-      if (!hit) {
-        try misses.push(modId);
-      }
-      mi = mi + 1;
-    }
-
-    // Step 2b: compile all cache misses in this level in parallel (or serially with session reuse).
-    if (misses.len() > 0) {
-      parallelBodies := false;
-      static if (!Build.cfg("allocChecks")) {
-        parallelBodies = !b.cfg.stagesSsa() && !b.cfg.emitSeenTable && !b.cfg.mixedLink;
-      }
-      if (canParallel && (misses.len() > 1 || parallelBodies)) {
-        if (!(try compileLevelParallel(b, graph, misses.asSlice(), workers, encodePerMod, cSymbols, mods, persist, errors))) {
+      for (si: usize = 0; si < misses.len(); si++) {
+        node := &nodes[misses.asSlice()[si]];
+        if (!(try compileModuleSerial(b, node, mods, persist, &mut ppOpt, &mut bodyOpt, encodePerMod, cSymbols, errors))) {
           return .Ok(false);
         }
-      } else {
-        mSlice := misses.asSlice();
-        si: usize = 0;
-        while (si < mSlice.len) {
-          node := &nodes[@cast<usize>(mSlice[si])];
-          if (!(try compileModuleSerial(b, node, mods, persist, &mut ppOpt, &mut bodyOpt, encodePerMod, cSymbols, errors))) {
-            return .Ok(false);
-          }
-          si = si + 1;
-        }
       }
+      li++;
     }
-
-    li = li + 1;
   }
 
   if (opts.dumpInterface) {
