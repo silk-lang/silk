@@ -5,7 +5,7 @@ for the LLVM backend, C interop and runtime tests.
 
 ## Bootstrap
 
-The bootstrap compiler is Vel release `377-3df74c5dc70f`. The ID and
+The bootstrap compiler is Vel release `381-96ec75f2fd40`. The ID and
 Linux x86-64 and macOS arm64 archive digests are recorded in
 [`tools/build-stage0.sh`](../tools/build-stage0.sh). The installer checks
 the digest before extraction. It uses `build/stage0` inside the checkout
