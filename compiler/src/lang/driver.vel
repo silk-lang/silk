@@ -89,7 +89,7 @@ import std.mem.ops { Ordering as SortOrder, replace, swap }
 import std.mem.system { SystemAllocator }
 import std.os.fs { FsError }
 import std.path as path_mod
-import std.sync { SyncAllocator }
+import std.sync { Condvar, Mutex, SyncAllocator }
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicUsize, Ordering }
 import std.thread as thread
@@ -2878,7 +2878,7 @@ owned struct VelWorkerUnitResult {
 
 unsafe impl Send for VelWorkerUnitResult {}
 
-type ModuleHandle = JoinHandle<Option<VelWorkerUnitResult>>;
+type ModuleHandle = JoinHandle<bool>;
 
 // Workers send owned interfaces and completion events. Only the coordinator
 // mutates the ready set, cache and interface table.
@@ -3257,13 +3257,70 @@ fn runModuleWorkerCore(wa: AllocRef, spec: &ModuleWorkerSpec) -> Result<VelWorke
   }
 }
 
-fn runModuleWorker(spec: ModuleWorkerSpec) -> Option<VelWorkerUnitResult> {
-  result := runModuleWorkerCore(spec.alloc, &spec);
-  spec.queue.get().events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None });
-  return match result {
-    .Ok(r) => .Some(r),
-    .Err(_) => .None,
-  };
+// Reuse module threads for the lifetime of one build. Keep this pool
+// separate from VelWorkerQueue, since every pending spec owns a queue
+// reference. Only the coordinator submits work and consumes results.
+owned struct PendingModules {
+  work: Vec<ModuleWorkerSpec>,
+  closed: bool,
+};
+
+owned struct ModulePool {
+  pending: Mutex<PendingModules>,
+  available: Condvar,
+  finished: Mutex<Vec<VelWorkerUnitResult>>,
+};
+
+impl ModulePool {
+  fn submit(self: &Self, spec: ModuleWorkerSpec) {
+    guard := self.pending.lock();
+    _ := guard.getMut().work.push(spec);
+    self.available.notifyOne();
+  }
+
+  fn receive(self: &Self) -> Option<ModuleWorkerSpec> {
+    guard := self.pending.lock();
+    while (!guard.get().closed) {
+      if let .Some(spec) = guard.getMut().work.remove(0) { return .Some(spec); }
+      self.available.wait(&mut guard);
+    }
+    return .None;
+  }
+
+  fn close(self: &Self) {
+    guard := self.pending.lock();
+    guard.getMut().closed = true;
+    self.available.notifyAll();
+  }
+
+  fn finish(self: &Self, result: VelWorkerUnitResult) {
+    guard := self.finished.lock();
+    _ := guard.getMut().push(result);
+  }
+
+  // Workers publish the result before sending their completion event.
+  // A missing result after that event means the worker ran out of memory.
+  fn take(self: &Self, id: u32) -> Option<VelWorkerUnitResult> {
+    guard := self.finished.lock();
+    for (i := 0usize; i < guard.get().len(); i++) {
+      if (guard.get().at(i).modId == id) {
+        return guard.getMut().swapRemove(i);
+      }
+    }
+    return .None;
+  }
+}
+
+fn runModuleWorker(pool: Arc<ModulePool>) -> bool {
+  while (true) {
+    if let .Some(spec) = pool.get().receive() {
+      if let .Ok(r) = runModuleWorkerCore(spec.alloc, &spec) {
+        pool.get().finish(r);
+      }
+      spec.queue.get().events.send(ModuleEvent { .id = spec.task.modId, .iface = Option<ModuleInterface>.None });
+    } else { break; }
+  }
+  return true;
 }
 
 fn compileModuleSerial(
@@ -3740,7 +3797,7 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
 }
 
 fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
-  queue: &Arc<VelWorkerQueue>, handles: &mut Vec<Option<ModuleHandle>>, encodePerMod: bool,
+  queue: &Arc<VelWorkerQueue>, pool: &Arc<ModulePool>, handles: &mut Vec<ModuleHandle>, encodePerMod: bool,
   cacheable: bool, mods: &mut Modules, persist: &mut PersistCache,
   errors: &mut ByteBuf) -> Result<bool, AllocError> {
   nodes := graph.modules.asSlice();
@@ -3779,13 +3836,18 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
           completed = .Some(try runModuleWorkerCore(spec.alloc, &spec));
           break;
         }
-        match spawnWithStack<ModuleWorkerSpec, Option<VelWorkerUnitResult>>(b.workerAlloc, spec, &runModuleWorker, PARSER_STACK_BYTES) {
-          .Ok(h) => { handles.asMutSlice()[id] = .Some(h); },
-          .Err(_) => {
-            try errors.pushStr("vel: worker thread compilation failed\n");
-            return .Ok(false);
-          },
+        // Only grow the pool if every existing thread has an assigned
+        // job. Idle threads leave the shared budget to function passes.
+        if (handles.len() == active) {
+          match spawnWithStack<Arc<ModulePool>, bool>(b.workerAlloc, pool.clone(), &runModuleWorker, PARSER_STACK_BYTES) {
+            .Ok(h) => { try handles.push(h); },
+            .Err(_) => {
+              try errors.pushStr("vel: worker thread compilation failed\n");
+              return .Ok(false);
+            },
+          }
         }
+        pool.get().submit(spec);
         active++;
       }
     }
@@ -3804,21 +3866,7 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
         continue;
       }
       active--;
-      handle := replace(&mut handles.asMutSlice()[id], Option<ModuleHandle>.None);
-      h := match handle {
-        .Some(v) => v,
-        .None => {
-          try errors.pushStr("vel: missing module worker handle\n");
-          return .Ok(false);
-        },
-      };
-      completed = match h.join() {
-        .Ok(v) => v,
-        .Err(_) => {
-          try errors.pushStr("vel: worker thread compilation failed\n");
-          return .Ok(false);
-        },
-      };
+      completed = pool.get().take(id);
     }
     r := match completed {
       .Some(v) => v,
@@ -3854,17 +3902,26 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .maxJobs = workers,
   });
   plan := try newSchedule(b.alloc, graph);
-  handles := try Vec<Option<ModuleHandle>>.withCapacity(b.alloc, n);
-  for (i: usize = 0; i < n; i++) { try handles.push(Option<ModuleHandle>.None); }
+  // At most limit outstanding modules, including queued and completed
+  // jobs. Reserve both queues before launching any workers so a failed
+  // allocation in a worker can always report completion.
+  pool := try Arc<ModulePool>.new(b.workerAlloc, ModulePool {
+    .pending = Mutex<PendingModules>.new(PendingModules {
+      .work = try Vec<ModuleWorkerSpec>.withCapacity(wa, limit), .closed = false,
+    }),
+    .available = Condvar.new(),
+    .finished = Mutex<Vec<VelWorkerUnitResult>>.new(try Vec<VelWorkerUnitResult>.withCapacity(wa, limit)),
+  });
+  handles := try Vec<ModuleHandle>.withCapacity(b.alloc, limit);
   // Always join outstanding jobs, including on early returns. Tasks
   // can still hold pointers to published slots on any error path.
-  outcome := scheduleModules(b, graph, &mut plan, &queue, &mut handles, encodePerMod, cacheable, mods, persist, errors);
+  outcome := scheduleModules(b, graph, &mut plan, &queue, &pool, &mut handles, encodePerMod, cacheable, mods, persist, errors);
+  // On early exit discard queued work and wait for in-flight jobs.
+  pool.get().close();
   joined := true;
   while (!handles.isEmpty()) {
-    if let .Some(handle) = handles.pop() {
-      if let .Some(h) = handle {
-        if let .Err(_) = h.join() { joined = false; }
-      }
+    if let .Some(h) = handles.pop() {
+      if let .Err(_) = h.join() { joined = false; }
     }
   }
   if (!(try outcome)) { return .Ok(false); }
