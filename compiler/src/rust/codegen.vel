@@ -1149,6 +1149,115 @@ fn a64FragNeedsInt128(frag: &A64Fragment) -> bool {
   return false;
 }
 
+// Direct-backend functions are prepared and emitted independently, so workers take them from a
+// shared counter. Each worker copies its function into its own allocator and writes only the
+// slots it claimed; the fragment is assembled in function order, the same for any thread count.
+owned struct DirectEmitSlot {
+  x86: x86_obj.Function,
+  a64: a64_obj.Function,
+  /// The emitter's detail when it rejected the function.
+  unsupported: Option<ByteBuf>,
+  oom: bool,
+};
+
+unsafe impl Send for DirectEmitSlot {}
+
+struct DirectEmitQueue {
+  fns: *const LoweredFunction,
+  slots: *DirectEmitSlot,
+  count: usize,
+  next: AtomicUsize,
+  cguIdx: usize,
+  targetId: TargetId,
+  optLevel: OptLevel,
+  qualifyLocals: bool,
+};
+
+fn emitDirectFunction(sysA: AllocRef, q: &DirectEmitQueue, lf: &LoweredFunction, slot: &mut DirectEmitSlot) -> Result<bool, AllocError> {
+  f := try lf.function.clone(sysA);
+  _ := try prepareFunctionForBackend(sysA, &mut f, q.targetId, BackendKind.Direct, q.optLevel);
+  const expSym := lf.exported.asBytes();
+  linkSym := (q.qualifyLocals && expSym.len == 0usize)
+  ? try qualifyInternalName(sysA, q.cguIdx, f.name())
+  : try ByteBuf.fromSlice(sysA, f.name());
+  if (q.targetId == TargetId.X8664UnknownLinuxGnu) {
+    match x86_emit.emit(sysA, &f, linkSym.asBytes(), expSym, toSsaOptLevel(q.optLevel)) {
+      .Ok(v) => { slot.x86 = v; },
+      .Err(err) => {
+        match err {
+          X86ObjectError.Unsupported(u) => { slot.unsupported = .Some(try ByteBuf.fromSlice(sysA, u.detail.asBytes())); },
+          X86ObjectError.Alloc(e) => { return .Err(e); },
+        };
+      },
+    };
+  } else {
+    match aarch64_emit.emit(sysA, &f, linkSym.asBytes(), expSym) {
+      .Ok(v) => { slot.a64 = v; },
+      .Err(err) => {
+        match err {
+          A64ObjectError.Unsupported(u) => { slot.unsupported = .Some(try ByteBuf.fromSlice(sysA, u.detail.asBytes())); },
+          A64ObjectError.Alloc(e) => { return .Err(e); },
+        };
+      },
+    };
+  }
+  return .Ok(true);
+}
+
+fn runDirectEmitQueue(worker: WorkerContext) -> bool {
+  sysA := workerAllocRef();
+  unsafe {
+    q := &*@cast<*const DirectEmitQueue>(worker.context);
+    while (true) {
+      i := q.next.fetchAdd(1, Ordering.Relaxed);
+      if (i >= q.count) { break; }
+      slot := &mut *(q.slots + i);
+      if let .Err(_) = emitDirectFunction(sysA, q, &*(q.fns + i), slot) {
+        slot.oom = true;
+      }
+    }
+  }
+  return true;
+}
+
+/// Prepares and emits every function of `fns` for the x86_64 or AArch64 direct backend.
+fn emitDirectFunctions(
+  a: AllocRef,
+  cguIdx: usize,
+  fns: &[LoweredFunction],
+  targetId: TargetId,
+  optLevel: OptLevel,
+  qualifyLocals: bool,
+) -> Result<Vec<DirectEmitSlot>, CodegenError> {
+  sysA := workerAllocRef();
+  slots := match Vec<DirectEmitSlot>.withCapacity(sysA, fns.len) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)); },
+  };
+  for (i: usize = 0; i < fns.len; i++) {
+    try mapBool(slots.push(DirectEmitSlot {
+      .x86 = emptyX86Fn(sysA), .a64 = emptyA64Fn(sysA), .unsupported = Option<ByteBuf>.None, .oom = false
+    }));
+  }
+  unsafe {
+    queue: DirectEmitQueue = {
+      .fns = fns.ptr,
+      .slots = slots.asMutSlice().ptr,
+      .count = fns.len,
+      .next = AtomicUsize.new(0),
+      .cguIdx = cguIdx,
+      .targetId = targetId,
+      .optLevel = optLevel,
+      .qualifyLocals = qualifyLocals,
+    };
+    match runWorkers(a, { .context = @cast<*const void>(&queue) }, &runDirectEmitQueue, fns.len, thread.availableParallelism()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+  return .Ok(slots);
+}
+
 fn emitCguDirectFragment(
   a: AllocRef,
   cguIdx: usize,
@@ -1185,31 +1294,18 @@ fn emitCguDirectFragment(
     }
   }
 
-  for (fi: usize = 0; fi < fnMut.len; fi++) {
-    _ := try mapBool(prepareFunctionForBackend(a, &mut fnMut[fi].function, targetId, BackendKind.Direct, optLevel));
-  }
-
   const internals := internalSyms.asSlice();
 
   if (targetId == TargetId.X8664UnknownLinuxGnu) {
     frag := X86Fragment.new(a);
-    const ssaLvl := toSsaOptLevel(optLevel);
-    for (fi: usize = 0; fi < fnMut.len; fi++) {
-      const lf := &fnMut[fi];
-      const origSym := lf.function.name();
-      const expSym := lf.exported.asBytes();
-      linkSym := (qualifyLocals && expSym.len == 0usize)
-      ? try mapBuf(qualifyInternalName(a, cguIdx, origSym))
-      : try mapBuf(ByteBuf.fromSlice(a, origSym));
-      emitted := match x86_emit.emit(a, &lf.function, linkSym.asBytes(), expSym, ssaLvl) {
-        .Ok(v) => v,
-        .Err(err) => {
-          return match err {
-            X86ObjectError.Unsupported(u) => .Err(cgErr2(a, "x86 direct emit unsupported: ", u.detail.asBytes())),
-            X86ObjectError.Alloc(e) => .Err(.Alloc(e)),
-          };
-        },
-      };
+    slots := try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals);
+    sMut := slots.asMutSlice();
+    for (fi: usize = 0; fi < sMut.len; fi++) {
+      if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)); }
+      if let .Some(detail) = &sMut[fi].unsupported {
+        return .Err(cgErr2(a, "x86 direct emit unsupported: ", detail.asBytes()));
+      }
+      emitted := replace(&mut sMut[fi].x86, emptyX86Fn(a));
       if (qualifyLocals) {
         syMut := emitted.symbols.asMutSlice();
         for (si: usize = 0; si < syMut.len; si++) {
@@ -1243,22 +1339,14 @@ fn emitCguDirectFragment(
 
   if (targetId == TargetId.Aarch64AppleDarwin) {
     frag := A64Fragment.new(a);
-    for (fi: usize = 0; fi < fnMut.len; fi++) {
-      const lf := &fnMut[fi];
-      const origSym := lf.function.name();
-      const expSym := lf.exported.asBytes();
-      linkSym := (qualifyLocals && expSym.len == 0usize)
-      ? try mapBuf(qualifyInternalName(a, cguIdx, origSym))
-      : try mapBuf(ByteBuf.fromSlice(a, origSym));
-      emitted := match aarch64_emit.emit(a, &lf.function, linkSym.asBytes(), expSym) {
-        .Ok(v) => v,
-        .Err(err) => {
-          return match err {
-            A64ObjectError.Unsupported(u) => .Err(cgErr2(a, "aarch64 direct emit unsupported: ", u.detail.asBytes())),
-            A64ObjectError.Alloc(e) => .Err(.Alloc(e)),
-          };
-        },
-      };
+    slots := try emitDirectFunctions(a, cguIdx, fnMut, targetId, optLevel, qualifyLocals);
+    sMut := slots.asMutSlice();
+    for (fi: usize = 0; fi < sMut.len; fi++) {
+      if (sMut[fi].oom) { return .Err(.Alloc(.OutOfMemory)); }
+      if let .Some(detail) = &sMut[fi].unsupported {
+        return .Err(cgErr2(a, "aarch64 direct emit unsupported: ", detail.asBytes()));
+      }
+      emitted := replace(&mut sMut[fi].a64, emptyA64Fn(a));
       if (qualifyLocals) {
         syMut := emitted.symbols.asMutSlice();
         for (si: usize = 0; si < syMut.len; si++) {
@@ -1291,6 +1379,9 @@ fn emitCguDirectFragment(
   }
 
   if (rust_rt.isWasmTarget(targetId)) {
+    for (fi: usize = 0; fi < fnMut.len; fi++) {
+      _ := try mapBool(prepareFunctionForBackend(a, &mut fnMut[fi].function, targetId, BackendKind.Direct, optLevel));
+    }
     frag := WasmFragment.new(a);
     for (fi: usize = 0; fi < fnMut.len; fi++) {
       const lf := &fnMut[fi];
