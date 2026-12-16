@@ -4,10 +4,12 @@ import driver.host_rename as host_rename
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { sortBy }
 import std.collections.vec { Vec }
 import std.fs as fs
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.mem.ops { Ordering, replace }
 import std.os.fs { FsError, realtimeNowNs }
 import std.path as path_mod
 test import std.testing {
@@ -107,33 +109,91 @@ pub fn wholeObject(
   return .Ok(object);
 }
 
+pub struct MissJob {
+  pub index: usize,
+  pub shard: usize,
+  bytes: usize,
+};
+
+fn largestFirst(left: &MissJob, right: &MissJob) -> Ordering {
+  if (left.bytes > right.bytes) { return .Less; }
+  if (left.bytes < right.bytes) { return .Greater; }
+  if (left.index < right.index) { return .Less; }
+  if (left.index > right.index) { return .Greater; }
+  return .Equal;
+}
+
 /// Unique object cache misses in original job order, indexed by object path.
 pub owned struct MissQueue {
-  indices: Vec<usize>,
+  jobs: Vec<MissJob>,
   lookup: InternIndex,
 };
 
 impl MissQueue {
   pub fn new(a: AllocRef) -> MissQueue {
-    return MissQueue { .indices = Vec<usize>.new(a), .lookup = InternIndex.new(a) };
+    return MissQueue { .jobs = Vec<MissJob>.new(a), .lookup = InternIndex.new(a) };
   }
 
-  pub fn asSlice(self: &Self) -> &[usize] {
-    return self.indices.asSlice();
+  pub fn len(self: &Self) -> usize {
+    return self.jobs.len();
+  }
+
+  /// Assign the largest remaining module to the least loaded worker. Fragment
+  /// and debug bytes estimate cost without encoding bitcode during cache lookup.
+  /// A prepared daemon request always belongs to the first job on shard 0.
+  pub fn schedule(
+    self: Self,
+    a: AllocRef,
+    workers: usize,
+    prepared: bool,
+  ) -> Result<Vec<MissJob>, AllocError> {
+    jobs := replace(&mut self.jobs, Vec<MissJob>.new(a));
+    if (workers <= 1) { return .Ok(jobs); }
+    items := jobs.asMutSlice();
+    if (workers >= items.len) {
+      i: usize = 0;
+      while (i < items.len) {
+        items[i].shard = i;
+        i++;
+      }
+      return .Ok(jobs);
+    }
+    start: usize = prepared ? 1 : 0;
+    sortBy<MissJob>(items[start..], largestFirst);
+    loads := try Vec<usize>.withCapacity(a, workers);
+    i: usize = 0;
+    while (i < workers) {
+      items[i].shard = i;
+      try loads.push(items[i].bytes);
+      i++;
+    }
+    weights := loads.asMutSlice();
+    while (i < items.len) {
+      shard: usize = 0;
+      k: usize = 1;
+      while (k < workers) {
+        if (weights[k] < weights[shard]) { shard = k; }
+        k++;
+      }
+      items[i].shard = shard;
+      weights[shard] += items[i].bytes;
+      i++;
+    }
+    return .Ok(jobs);
   }
 
   // Verify full paths on hash collisions. The index's ordinals correspond to misses,
-  // while each entry in indices names the first job that will produce that object.
-  fn enqueue(self: &mut Self, paths: &[ByteBuf], object: &ByteBuf) -> Result<bool, AllocError> {
+  // while each entry in jobs names the first job that will produce that object.
+  fn enqueue(self: &mut Self, paths: &[ByteBuf], object: &ByteBuf, bytes: usize) -> Result<bool, AllocError> {
     const hash := InternIndex.hashBytes(0, object.asBytes());
     pos := self.lookup.first(hash);
     while (pos != NO_ENTRY) {
-      if (paths[self.indices.asSlice()[pos]].eqStr(object.asStr())) {
+      if (paths[self.jobs.asSlice()[pos].index].eqStr(object.asStr())) {
         return .Ok(false);
       }
       pos = self.lookup.after(pos);
     }
-    try self.indices.push(paths.len);
+    try self.jobs.push(MissJob { .index = paths.len, .shard = 0, .bytes = bytes });
     try self.lookup.record(hash);
     return .Ok(true);
   }
@@ -147,6 +207,7 @@ impl MissQueue {
     identity: &[u8],
     module: ContentHash,
     paths: &mut Vec<ByteBuf>,
+    bytes: usize,
   ) -> Result<bool, FsError> {
     if (paths.len() == 0) {
       _ := try fs.mkdirAll(a, directory);
@@ -154,7 +215,7 @@ impl MissQueue {
     object := try objectPath(a, directory, identity, module, false);
     scheduled := false;
     if (!probeObject(a, object.asStr())) {
-      scheduled = match self.enqueue(paths.asSlice(), &object) {
+      scheduled = match self.enqueue(paths.asSlice(), &object, bytes) {
         .Ok(v) => v,
         .Err(_) => { return .Err(.AllocFailed); },
       };
@@ -188,6 +249,22 @@ pub fn publish(a: AllocRef, object: str, tag: &[u8], shared: bool) -> Result<boo
     return host_rename.publishIfAbsent(a, compiled.asStr(), object);
   }
   return host_rename.replaceFile(a, compiled.asStr(), object);
+}
+
+test "driver.codegen_cache keeps a prepared LLVM miss first on the parent worker" {
+  a := testAlloc();
+  misses := MissQueue.new(a);
+  _ := expectOk(misses.jobs.push(MissJob { .index = 2, .bytes = 1, .shard = 0 }));
+  _ := expectOk(misses.jobs.push(MissJob { .index = 4, .bytes = 4, .shard = 0 }));
+  _ := expectOk(misses.jobs.push(MissJob { .index = 5, .bytes = 10, .shard = 0 }));
+  _ := expectOk(misses.jobs.push(MissJob { .index = 9, .bytes = 5, .shard = 0 }));
+  schedule := expectOk(misses.schedule(a, 2, true));
+  jobs := schedule.asSlice();
+  expectTrue(jobs.len == 4);
+  expectTrue(jobs[0].index == 2 && jobs[0].shard == 0);
+  expectTrue(jobs[1].index == 5 && jobs[1].shard == 1);
+  expectTrue(jobs[2].index == 9 && jobs[2].shard == 0);
+  expectTrue(jobs[3].index == 4 && jobs[3].shard == 0);
 }
 
 test "driver.codegen_cache key determinism, sharding, pending, and atomic publish" {
