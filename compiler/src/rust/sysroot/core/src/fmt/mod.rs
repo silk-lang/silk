@@ -430,6 +430,15 @@ impl Debug for Arguments<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FormatOptions {
+    flags: u32,
+    fill: char,
+    align: Option<Alignment>,
+    width: Option<usize>,
+    precision: Option<usize>,
+}
+
 /// Configuration and output handle for formatting.
 pub struct Formatter<'a> {
     flags: u32,
@@ -451,6 +460,28 @@ impl<'a> Formatter<'a> {
             precision: None,
             buf,
         }
+    }
+
+    /// The formatting options that a wrapping formatter (the indenting adapter used by
+    /// `{:#?}`) must hand on to the values it formats.
+    #[inline]
+    fn options(&self) -> FormatOptions {
+        FormatOptions {
+            flags: self.flags,
+            fill: self.fill,
+            align: self.align,
+            width: self.width,
+            precision: self.precision,
+        }
+    }
+
+    #[inline]
+    fn set_options(&mut self, options: FormatOptions) {
+        self.flags = options.flags;
+        self.fill = options.fill;
+        self.align = options.align;
+        self.width = options.width;
+        self.precision = options.precision;
     }
 
     #[inline]
@@ -831,25 +862,29 @@ impl<'a, 'b> DebugInner<'a, 'b> {
             return;
         }
         let is_pretty = self.fmt.alternate();
-        if self.has_fields {
-            let sep = if is_pretty { ",\n" } else { ", " };
-            self.result = self.fmt.write_str(sep);
-        } else if is_pretty {
-            self.result = self.fmt.write_str("\n");
+        if is_pretty {
+            if !self.has_fields {
+                self.result = self.fmt.write_str("\n");
+            }
+        } else if self.has_fields {
+            self.result = self.fmt.write_str(", ");
         }
         if self.result.is_err() {
             return;
         }
         self.has_fields = true;
         if is_pretty {
-            let flags = self.fmt.flags;
+            let options = self.fmt.options();
             let mut writer = PadAdapter {
                 buf: self.fmt,
                 on_newline: true,
             };
             let mut inner = Formatter::from_write(&mut writer);
-            inner.flags = flags;
+            inner.set_options(options);
             self.result = entry.fmt(&mut inner);
+            if self.result.is_ok() {
+                self.result = inner.write_str(",\n");
+            }
         } else {
             self.result = entry.fmt(self.fmt);
         }
@@ -878,10 +913,10 @@ impl<'a, 'b> DebugStruct<'a, 'b> {
             return self;
         }
         let is_pretty = self.fmt.alternate();
-        let prefix = if self.has_fields {
-            if is_pretty { ",\n" } else { ", " }
-        } else if is_pretty {
-            " {\n"
+        let prefix = if is_pretty {
+            if self.has_fields { "" } else { " {\n" }
+        } else if self.has_fields {
+            ", "
         } else {
             " { "
         };
@@ -891,13 +926,13 @@ impl<'a, 'b> DebugStruct<'a, 'b> {
             return self;
         }
         if is_pretty {
-            let flags = self.fmt.flags;
+            let options = self.fmt.options();
             let mut writer = PadAdapter {
                 buf: self.fmt,
                 on_newline: true,
             };
             let mut inner = Formatter::from_write(&mut writer);
-            inner.flags = flags;
+            inner.set_options(options);
             if let Err(e) = inner.write_str(name) {
                 self.result = Err(e);
                 return self;
@@ -907,6 +942,9 @@ impl<'a, 'b> DebugStruct<'a, 'b> {
                 return self;
             }
             self.result = value.fmt(&mut inner);
+            if self.result.is_ok() {
+                self.result = inner.write_str(",\n");
+            }
         } else {
             if let Err(e) = self.fmt.write_str(name) {
                 self.result = Err(e);
@@ -923,7 +961,7 @@ impl<'a, 'b> DebugStruct<'a, 'b> {
 
     pub fn finish(&mut self) -> Result {
         if self.has_fields && self.result.is_ok() {
-            let suffix = if self.fmt.alternate() { "\n}" } else { " }" };
+            let suffix = if self.fmt.alternate() { "}" } else { " }" };
             self.result = self.fmt.write_str(suffix);
         }
         self.result
@@ -934,7 +972,7 @@ impl<'a, 'b> DebugStruct<'a, 'b> {
             if self.has_fields {
                 let is_pretty = self.fmt.alternate();
                 let s = if is_pretty {
-                    ",\n    ..\n}"
+                    "    ..\n}"
                 } else {
                     ", .. }"
                 };
@@ -971,10 +1009,10 @@ impl<'a, 'b> DebugTuple<'a, 'b> {
             return self;
         }
         let is_pretty = self.fmt.alternate();
-        let prefix = if self.fields > 0 {
-            if is_pretty { ",\n" } else { ", " }
-        } else if is_pretty {
-            "(\n"
+        let prefix = if is_pretty {
+            if self.fields > 0 { "" } else { "(\n" }
+        } else if self.fields > 0 {
+            ", "
         } else {
             "("
         };
@@ -984,14 +1022,17 @@ impl<'a, 'b> DebugTuple<'a, 'b> {
             return self;
         }
         if is_pretty {
-            let flags = self.fmt.flags;
+            let options = self.fmt.options();
             let mut writer = PadAdapter {
                 buf: self.fmt,
                 on_newline: true,
             };
             let mut inner = Formatter::from_write(&mut writer);
-            inner.flags = flags;
+            inner.set_options(options);
             self.result = value.fmt(&mut inner);
+            if self.result.is_ok() {
+                self.result = inner.write_str(",\n");
+            }
         } else {
             self.result = value.fmt(self.fmt);
         }
@@ -1001,7 +1042,7 @@ impl<'a, 'b> DebugTuple<'a, 'b> {
     pub fn finish(&mut self) -> Result {
         if self.fields > 0 && self.result.is_ok() {
             let suffix = if self.fmt.alternate() {
-                "\n)"
+                ")"
             } else if self.fields == 1 && self.empty_name {
                 ",)"
             } else {
@@ -1048,12 +1089,7 @@ impl<'a, 'b> DebugList<'a, 'b> {
 
     pub fn finish(&mut self) -> Result {
         if self.inner.result.is_ok() {
-            let suffix = if self.inner.has_fields && self.inner.fmt.alternate() {
-                "\n]"
-            } else {
-                "]"
-            };
-            self.inner.result = self.inner.fmt.write_str(suffix);
+            self.inner.result = self.inner.fmt.write_str("]");
         }
         self.inner.result
     }
@@ -1094,12 +1130,7 @@ impl<'a, 'b> DebugSet<'a, 'b> {
 
     pub fn finish(&mut self) -> Result {
         if self.inner.result.is_ok() {
-            let suffix = if self.inner.has_fields && self.inner.fmt.alternate() {
-                "\n}"
-            } else {
-                "}"
-            };
-            self.inner.result = self.inner.fmt.write_str(suffix);
+            self.inner.result = self.inner.fmt.write_str("}");
         }
         self.inner.result
     }
@@ -1129,11 +1160,12 @@ impl<'a, 'b> DebugMap<'a, 'b> {
             return self;
         }
         let is_pretty = self.fmt.alternate();
-        if self.has_fields {
-            let sep = if is_pretty { ",\n" } else { ", " };
-            self.result = self.fmt.write_str(sep);
-        } else if is_pretty {
-            self.result = self.fmt.write_str("\n");
+        if is_pretty {
+            if !self.has_fields {
+                self.result = self.fmt.write_str("\n");
+            }
+        } else if self.has_fields {
+            self.result = self.fmt.write_str(", ");
         }
         if self.result.is_err() {
             return self;
@@ -1141,13 +1173,13 @@ impl<'a, 'b> DebugMap<'a, 'b> {
         self.has_fields = true;
         self.has_key = true;
         if is_pretty {
-            let flags = self.fmt.flags;
+            let options = self.fmt.options();
             let mut writer = PadAdapter {
                 buf: self.fmt,
                 on_newline: true,
             };
             let mut inner = Formatter::from_write(&mut writer);
-            inner.flags = flags;
+            inner.set_options(options);
             self.result = key.fmt(&mut inner);
         } else {
             self.result = key.fmt(self.fmt);
@@ -1162,18 +1194,21 @@ impl<'a, 'b> DebugMap<'a, 'b> {
         self.has_key = false;
         let is_pretty = self.fmt.alternate();
         if is_pretty {
-            let flags = self.fmt.flags;
+            let options = self.fmt.options();
             let mut writer = PadAdapter {
                 buf: self.fmt,
                 on_newline: false,
             };
             let mut inner = Formatter::from_write(&mut writer);
-            inner.flags = flags;
+            inner.set_options(options);
             if let Err(e) = inner.write_str(": ") {
                 self.result = Err(e);
                 return self;
             }
             self.result = value.fmt(&mut inner);
+            if self.result.is_ok() {
+                self.result = inner.write_str(",\n");
+            }
         } else {
             if let Err(e) = self.fmt.write_str(": ") {
                 self.result = Err(e);
@@ -1201,12 +1236,7 @@ impl<'a, 'b> DebugMap<'a, 'b> {
 
     pub fn finish(&mut self) -> Result {
         if self.result.is_ok() {
-            let suffix = if self.has_fields && self.fmt.alternate() {
-                "\n}"
-            } else {
-                "}"
-            };
-            self.result = self.fmt.write_str(suffix);
+            self.result = self.fmt.write_str("}");
         }
         self.result
     }
