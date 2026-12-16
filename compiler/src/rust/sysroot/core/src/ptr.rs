@@ -111,7 +111,7 @@ pub const unsafe fn read_unaligned<T>(src: *const T) -> T {
 pub const unsafe fn write<T>(dst: *mut T, src: T) {
     #[cfg(vel_rustc)]
     {
-        *dst = src;
+        intrinsics::write_via_move(dst, src);
     }
     #[cfg(not(vel_rustc))]
     {
