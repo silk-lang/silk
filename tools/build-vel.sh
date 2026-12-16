@@ -10,8 +10,10 @@ case $# in
      cd "$(dirname "$0")/.." ;;
   *) echo "usage: $0 [path-to-vel]" >&2; exit 2 ;;
 esac
-mkdir -p build/release
-"$vel" --no-cache --stdlib stdlib --root compiler/src --backend=llvm -O2 \
+mkdir -p build/stage1 build/release
+export VEL_NO_LLVM_DAEMON=1
+tools/build-stage1.sh "$vel" build/stage1/vel
+build/stage1/vel --no-cache --stdlib stdlib --root compiler/src --backend=llvm -O2 \
   -o build/release/vel compiler/src/main.vel
 build/release/vel --no-cache --stdlib stdlib --root lsp --backend=llvm -O2 \
   -o build/release/vel-lsp lsp/main.vel

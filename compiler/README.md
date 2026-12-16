@@ -21,20 +21,26 @@ For offline builds, pass a compatible executable to `tools/bootstrap-vel.sh`
 or `tools/build-vel.sh`. To reconstruct the last Silk-based bootstrap, see
 the compiler guide at Git tag `bootstrap-314876d`.
 
+The pinned compiler can miscompile the packed expression operator tags when
+it emits LLVM. Both release and local builds first use Direct at `-O0` to
+build the current compiler. That compiler then emits the LLVM release build.
+
 Linux x86-64 release builds use ThinLTO to optimize calls across compiler
 modules. This takes longer to build the compiler but can improve its subsequent
 compile times. To reproduce the release configuration, install Clang 18 and
 LLD 18 (`clang-18` and `lld-18` on Ubuntu), then run:
 
 ```sh
-mkdir -p build/release
-VEL_NO_LLVM_DAEMON=1 "$stage0" --stdlib stdlib --root compiler/src --no-cache \
+mkdir -p build/stage1 build/release
+tools/build-stage1.sh "$stage0" build/stage1/vel
+VEL_NO_LLVM_DAEMON=1 build/stage1/vel --stdlib stdlib --root compiler/src --no-cache \
   --backend=llvm -O2 -flto=thin --clang="$(command -v clang-18)" \
   -Wl,--thinlto-jobs=4 -Wl,--threads=4 \
   -o build/release/vel compiler/src/main.vel
 ```
 
-The linker is limited to four workers to bound release-build resource use.
+The recipe requests four linker workers. The ThinLTO driver currently forwards
+only library paths and libraries, so LLD can use more workers.
 macOS release builds continue to use ordinary LLVM O2.
 
 To advance the seed, verify both native builds of a published release,
@@ -43,10 +49,11 @@ then update the ID and both SHA-256 values together from
 default channel is controlled separately by the **Pin release** workflow.
 
 Select `direct` or `llvm` to exercise one backend. The script creates a new directory under `build/bootstrap/`
-for every run. It compiles the same source tree with each successive compiler,
-using Direct at `-O0` and LLVM at `-O2`. Leave the sources unchanged until the
-script exits. Module caching and the resident LLVM daemon are disabled. The
-script prints both SHA-256 digests and fails if `vel2` and `vel3` differ.
+for every run. It builds one Direct `vel1`, then builds `vel2` and `vel3` for
+each selected backend using Direct at `-O0` or LLVM at `-O2`.
+Leave the sources unchanged until the script exits. Module caching and the
+resident LLVM daemon are disabled. The script prints both SHA-256 digests
+and fails if `vel2` and `vel3` differ.
 
 For a shorter development cycle, build just the CLI with allocation checks.
 

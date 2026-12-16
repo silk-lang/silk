@@ -25,12 +25,14 @@ if command -v sha256sum >/dev/null; then
 else
   digest() { shasum -a 256 "$@"; }
 fi
+echo "Building direct vel1 with $stage0"
+tools/build-stage1.sh "$stage0" "$out/vel1"
 for backend in $backends; do
   case "$backend" in direct) opt=-O0 ;; llvm) opt=-O2 ;; esac
   dir=$out/$backend
   mkdir "$dir"
-  previous=$stage0
-  for stage in 1 2 3; do
+  previous=$out/vel1
+  for stage in 2 3; do
     echo "Building $backend vel$stage with $previous"
     "$previous" --stdlib "$PWD/stdlib" --root "$src" --no-cache \
       --backend="$backend" "$opt" -o "$dir/vel$stage" "$src/main.vel"
