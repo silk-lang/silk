@@ -140,6 +140,29 @@ Use `--limit PERCENT` to change the threshold. A large but inconsistent
 slowdown prints `review`. Repeat it on an idle host. The paired change can
 differ from the ratio of the two independently reported medians.
 
+## Linking Vel objects externally
+
+Use `-c --out-dir` to emit the entry object and its imported Vel modules.
+For `main.vel` the entry is `main.o` and dependencies are numbered
+`main.unit-0.o`, `main.unit-1.o` and so on in dependency order. This keeps
+modules with the same basename distinct. Use a fresh directory per build
+because the compiler leaves unrelated files and old objects in place.
+Plain `-c` and `-c -o file.o` still emit only the entry object.
+
+On Linux x86-64, a program using libc can be linked as a static PIE with
+GCC and the host's static libc development files. From the project root,
+set `vel` to the compiler path and adjust the source paths as needed.
+
+```sh
+objects=$(mktemp -d)
+"$vel" --backend=direct -O2 --root src -c --out-dir "$objects" src/main.vel
+gcc -static-pie "$objects"/*.o -lm -o app
+```
+
+The same command works with `--backend=llvm`. Supply any extra runtime
+objects, C sources and libraries the program requires at link time.
+Static linking can reduce launch time at the cost of a larger executable.
+
 ## Optimizing mixed Vel and C executables
 
 Pass both source files in the same `vel --backend=direct -O3` link to let
