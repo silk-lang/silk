@@ -522,7 +522,7 @@ impl<T> Drop for Packet<T> {
         let unhandled_panic = matches!(slot, Some(Err(_)));
         // Drop the result before the scope is told the thread is done, since
         // dropping it may still use what it borrowed from the scope.
-        if crate::panic::catch_unwind(AssertUnwindSafe(|| drop(slot.take()))).is_err() {
+        if crate::panic::catch_unwind(AssertUnwindSafe(|| *slot = None)).is_err() {
             crate::process::abort();
         }
         if let Some(scope) = &self.scope {
