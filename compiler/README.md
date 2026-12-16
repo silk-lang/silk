@@ -116,6 +116,30 @@ and host. On Linux and macOS, add `--resources` to report peak resident
 memory and CPU time separately for each compiler invocation. The peak includes
 process startup, which can dominate very small incremental builds.
 
+### SQLbench regression check
+
+Before accepting a performance change, compare two release builds with
+matching standard libraries, headers and C runtimes on the same idle host.
+Use Python 3, a host C compiler, Ninja and a trusted SQLbench M4 checkout.
+The script imports its runner and uses a temporary build directory.
+
+```sh
+python3 tools/check-sqlbench.py ../sqlbench /path/to/reference/bin/vel \
+  /path/to/candidate/bin/vel --jsonl direct.jsonl
+```
+
+The default checks Direct. Add `--backend llvm` to check LLVM separately.
+For both Vel and C in debug and release, the runner resets project caches,
+disables the LLVM daemon and times through linking. Each executable must
+reproduce the golden database outside the timed interval. Sample zero warms
+the OS cache. The next 11 pairs alternate which compiler goes first.
+
+The check fails on an incorrect database, a failed build or a median paired
+slowdown over 10% with the candidate slower in at least 10 of 11 pairs.
+Use `--limit PERCENT` to change the threshold. A large but inconsistent
+slowdown prints `review`. Repeat it on an idle host. The paired change can
+differ from the ratio of the two independently reported medians.
+
 ## Optimizing mixed Vel and C executables
 
 Pass both source files in the same `vel --backend=direct -O3` link to let
