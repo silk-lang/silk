@@ -131,6 +131,7 @@ import rust.types {
   REGION_ERASED,
   TyId,
   TyKind,
+  TyNode,
   TypeArena,
   UintTy,
 }
@@ -565,6 +566,10 @@ owned struct FnLowerCtx {
   cRetCls: Classification,
   cArgClasses: Vec<Classification>,
   paramSsaArgs: Vec<u64>,
+  constTempReady: bool,
+  constTempState: Vec<u8>,
+  constTempBb: Vec<u32>,
+  constTempSi: Vec<u32>,
 };
 
 struct LowerCtxEnv<'a> {
@@ -1545,6 +1550,51 @@ fn resolveFnRelocDataPointers(env: &LowerCtxEnv, obj: &mut DataObject) {
   }
 }
 
+fn mirConstIsEmbeddedBytes(mc: &MirConst, tn: &TyNode) -> bool {
+  return mc.bytesLen > 0u32
+    || ((tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr) && mc.val.kind == ConstValKind.Error && !mc.defId.isValid());
+}
+
+/// Interns the `MirCrate.constData` bytes named by `mc` as a read-only object and returns its
+/// symbol. `elemCountOut` receives the slice length for a fat `&[T]` / `&str` constant.
+fn internMirConstBytesObject(
+  env: &mut LowerCtxEnv,
+  mc: &MirConst,
+  tn: &TyNode,
+  externCrateIdx: u32,
+  elemCountOut: &mut u64,
+) -> Result<ByteBuf, AllocError> {
+  const start := @cast<usize>(mc.bytesStart);
+  const len := @cast<usize>(mc.bytesLen);
+  cd := env.mir.constData.asBytes();
+  if (externCrateIdx > 0u32) {
+    const ec := @cast<usize>(externCrateIdx - 1u32);
+    if (ec < env.externMir.len) {
+      cd = env.externMir[ec].constData.asBytes();
+    }
+  }
+  slice: &[u8] = (len > 0usize && start + len <= cd.len)
+  ? cd[start..(start + len)]
+  : emptyU8();
+  sliceAlign := 1u64;
+  sliceElemCount := @cast<u64>(len);
+  if ((tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr) && tn.inner != NO_TY) {
+    const innerN := *env.types.node(tn.inner);
+    if (innerN.kind == TyKind.Slice && innerN.inner != NO_TY) {
+      const elemRepr := try computeTypeReprEnv(env, innerN.inner);
+      sliceAlign = maxU64(1u64, elemRepr.align);
+      if (elemRepr.size > 0u64) {
+        sliceElemCount = @cast<u64>(len) / elemRepr.size;
+      }
+    } else {
+      const ptRepr := try computeTypeReprEnv(env, tn.inner);
+      sliceAlign = maxU64(1u64, ptRepr.align);
+    }
+  }
+  *elemCountOut = sliceElemCount;
+  return addRodataBytes(env.a, env.roObjects, "_vr_ro_", slice, sliceAlign);
+}
+
 fn evalMirConstPair(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
@@ -1572,35 +1622,9 @@ fn evalMirConstPair(
 
   // 2. Embedded constant bytes in owning `MirCrate.constData` (`&str`, `&[T]`, `&[T; N]`)
   const tn := *env.types.node(ty);
-  if (mc.bytesLen > 0u32 || ((tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr) && mc.val.kind == ConstValKind.Error && !mc.defId.isValid())) {
-    const start := @cast<usize>(mc.bytesStart);
-    const len := @cast<usize>(mc.bytesLen);
-    cd := env.mir.constData.asBytes();
-    if (externCrateIdx > 0u32) {
-      const ec := @cast<usize>(externCrateIdx - 1u32);
-      if (ec < env.externMir.len) {
-        cd = env.externMir[ec].constData.asBytes();
-      }
-    }
-    slice: &[u8] = (len > 0usize && start + len <= cd.len)
-    ? cd[start..(start + len)]
-    : emptyU8();
-    sliceAlign := 1u64;
-    sliceElemCount := @cast<u64>(len);
-    if ((tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr) && tn.inner != NO_TY) {
-      const innerN := *env.types.node(tn.inner);
-      if (innerN.kind == TyKind.Slice && innerN.inner != NO_TY) {
-        const elemRepr := try computeTypeReprEnv(env, innerN.inner);
-        sliceAlign = maxU64(1u64, elemRepr.align);
-        if (elemRepr.size > 0u64) {
-          sliceElemCount = @cast<u64>(len) / elemRepr.size;
-        }
-      } else {
-        const ptRepr := try computeTypeReprEnv(env, tn.inner);
-        sliceAlign = maxU64(1u64, ptRepr.align);
-      }
-    }
-    const roSym := try addRodataBytes(env.a, env.roObjects, "_vr_ro_", slice, sliceAlign);
+  if (mirConstIsEmbeddedBytes(mc, &tn)) {
+    sliceElemCount := 0u64;
+    const roSym := try internMirConstBytesObject(env, mc, &tn, externCrateIdx, &mut sliceElemCount);
     const ptrVal := try f.symbolAddress(roSym.asBytes(), 0u64, false);
     if (repr.cls == ReprClass.ScalarPair) {
       return .Ok(PairVals { .v0 = ptrVal, .v1 = try f.word(sliceElemCount) });
@@ -3180,6 +3204,443 @@ fn tryLowerFnItemCastAddr(
   return .Ok(false);
 }
 
+// -------------------------------------------------------------------------------------------------
+// Constant Temporaries (rvalue static promotion)
+// -------------------------------------------------------------------------------------------------
+const CONST_TEMP_NONE: u8 = 0u8;
+const CONST_TEMP_ONE: u8 = 1u8;
+const CONST_TEMP_DISQUALIFIED: u8 = 2u8;
+
+fn disqualifyConstTemp(ctx: &mut FnLowerCtx, local: LocalId) {
+  if (@cast<usize>(local) < ctx.constTempState.len()) {
+    ctx.constTempState.asMutSlice()[@cast<usize>(local)] = CONST_TEMP_DISQUALIFIED;
+  }
+}
+
+/// Records, for every local, whether the body writes it through exactly one whole-local
+/// assignment and never exposes it to mutation (mutable or raw borrow, call destination).
+fn ensureConstTempIndex(ctx: &mut FnLowerCtx, body: &MirBody) -> Result<bool, AllocError> {
+  if (ctx.constTempReady) {
+    return .Ok(true);
+  }
+  ctx.constTempReady = true;
+  const nLocals := body.locals.len();
+  ctx.constTempState = try Vec<u8>.zeroed(ctx._alloc, nLocals);
+  ctx.constTempBb = try Vec<u32>.zeroed(ctx._alloc, nLocals);
+  ctx.constTempSi = try Vec<u32>.zeroed(ctx._alloc, nLocals);
+  for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
+    const bb := &body.basicBlocks.asSlice()[bi];
+    const stmts := bb.statements.asSlice();
+    for (si: usize = 0; si < stmts.len; si++) {
+      match stmts[si].kind {
+        StatementKind.Assign { place, rvalue } => {
+          const lid := @cast<usize>(place.local);
+          if (lid < nLocals) {
+            if (place.projLen > 0u32 || ctx.constTempState.asSlice()[lid] != CONST_TEMP_NONE) {
+              ctx.constTempState.asMutSlice()[lid] = CONST_TEMP_DISQUALIFIED;
+            } else {
+              ctx.constTempState.asMutSlice()[lid] = CONST_TEMP_ONE;
+              ctx.constTempBb.asMutSlice()[lid] = @cast<u32>(bi);
+              ctx.constTempSi.asMutSlice()[lid] = @cast<u32>(si);
+            }
+          }
+          match rvalue {
+            Rvalue.Ref { kind, place: srcPl, .. } => {
+              if (kind != BorrowKind.Shared && kind != BorrowKind.Fake) {
+                disqualifyConstTemp(ctx, srcPl.local);
+              }
+            },
+            Rvalue.RawPtr { place: srcPl, .. } => {
+              disqualifyConstTemp(ctx, srcPl.local);
+            },
+            _ => {},
+          };
+        },
+        StatementKind.SetDiscriminant { place, .. } => { disqualifyConstTemp(ctx, place.local); },
+        StatementKind.Deinit(place) => { disqualifyConstTemp(ctx, place.local); },
+        StatementKind.Retag { place, .. } => { disqualifyConstTemp(ctx, place.local); },
+        _ => {},
+      };
+    }
+    if let TerminatorKind.Call { destination, .. } = &bb.terminator.kind {
+      disqualifyConstTemp(ctx, destination.local);
+    }
+  }
+  return .Ok(true);
+}
+
+fn tyHasDirectUnsafeCell(
+  env: &LowerCtxEnv,
+  ty: TyId,
+  depth: u32,
+) -> bool;
+
+fn isFreezeTyLower(env: &mut LowerCtxEnv, ty: TyId) -> Result<bool, AllocError> {
+  if (env.traitEnv.wellKnown.traitFreeze.isValid()) {
+    infer := InferTable.new(env.a);
+    const fSol := try env.solver.solveTrait(
+      env.traitEnv, env.types, &mut infer, 0u32, env.traitEnv.wellKnown.traitFreeze, ty, GenericArgs.empty()
+    );
+    return .Ok(fSol.isProven());
+  }
+  return .Ok(!tyHasDirectUnsafeCell(env, ty, 0u32));
+}
+
+fn writeLeBytes(out: &mut [u8], off: usize, size: usize, lo: u64, hi: u64) -> bool {
+  if (size > 16usize || off + size > out.len) {
+    return false;
+  }
+  for (i: usize = 0; i < size; i++) {
+    const word := (i < 8usize) ? lo : hi;
+    const shift := @cast<u64>(i % 8usize) * 8u64;
+    out[off + i] = @cast<u8>((word >> shift)&0xFFu64);
+  }
+  return true;
+}
+
+fn internConstTempObject(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  local: LocalId,
+  depth: u32,
+) -> Result<Option<ByteBuf>, AllocError>;
+
+/// Writes the compile-time image of constant `mc` at `out[baseOff..]`. Returns false for
+/// constant forms this evaluator does not model, which leaves the temporary unpromoted.
+fn writeMirConstImage(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  mc: &MirConst,
+  out: &mut [u8],
+  baseOff: usize,
+  ptrs: &mut Vec<DataPointer>,
+) -> Result<bool, AllocError> {
+  const ty := try instantiateErasedTy(
+    env.a, env.types, env.traitEnv, env.solver, mc.ty, ctx.callerSelfTy, ctx.callerArgs
+  );
+  const repr := try computeTypeReprEnv(env, ty);
+  if (repr.cls == ReprClass.Zst) {
+    return .Ok(true);
+  }
+  const pb := @cast<usize>(env.ptrBytes);
+  if (baseOff + @cast<usize>(repr.size) > out.len) {
+    return .Ok(false);
+  }
+  if (mc.defId.isValid()) {
+    if let .Some(stIdx) = env.mono.lookupStatic(mc.defId) {
+      const st := env.mono.staticAt(stIdx);
+      if (st.isThreadLocal || repr.cls != ReprClass.Scalar || !repr.isPtr) {
+        return .Ok(false);
+      }
+      try ptrs.push(try DataPointer.make(env.a, baseOff, st.symbol.asBytes(), 0u64, pb, 0u32));
+      return .Ok(true);
+    }
+  }
+  const tn := *env.types.node(ty);
+  if (mirConstIsEmbeddedBytes(mc, &tn)) {
+    const isPair := repr.cls == ReprClass.ScalarPair;
+    if (!isPair && !(repr.cls == ReprClass.Scalar && repr.isPtr)) {
+      return .Ok(false);
+    }
+    elemCount := 0u64;
+    const roSym := try internMirConstBytesObject(env, mc, &tn, ctx.externCrateIdx, &mut elemCount);
+    try ptrs.push(try DataPointer.make(env.a, baseOff, roSym.asBytes(), 0u64, pb, 0u32));
+    if (isPair) {
+      return .Ok(writeLeBytes(out, baseOff + pb, pb, elemCount, 0u64));
+    }
+    return .Ok(true);
+  }
+  if (repr.cls != ReprClass.Scalar) {
+    return .Ok(false);
+  }
+  effVal := mc.val;
+  if (effVal.kind == ConstValKind.Param) {
+    const pIdx := @cast<usize>(effVal.lo);
+    const cArgs := env.types.genericArgsSlice(ctx.callerArgs);
+    if (pIdx < cArgs.len && cArgs[pIdx].kind == GenericArgKind.ConstArg) {
+      effVal = cArgs[pIdx].constVal;
+    }
+  }
+  const sz := @cast<usize>(repr.size);
+  match effVal.kind {
+    ConstValKind.Bool => {
+      return .Ok(writeLeBytes(out, baseOff, sz, (effVal.lo != 0u64) ? 1u64 : 0u64, 0u64));
+    },
+    ConstValKind.Char => {
+      return .Ok(writeLeBytes(out, baseOff, sz, effVal.lo, 0u64));
+    },
+    ConstValKind.Int | ConstValKind.Uint => {
+      return .Ok(writeLeBytes(out, baseOff, sz, effVal.lo, effVal.hi));
+    },
+    ConstValKind.FloatBits => {
+      if (!repr.isFloat) { return .Ok(false); }
+      return .Ok(writeLeBytes(out, baseOff, sz, effVal.lo, 0u64));
+    },
+    _ => { return .Ok(false); },
+  };
+}
+
+fn writeConstTempImage(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  local: LocalId,
+  out: &mut [u8],
+  baseOff: usize,
+  ptrs: &mut Vec<DataPointer>,
+  depth: u32,
+) -> Result<bool, AllocError>;
+
+fn writeConstOperandImage(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  op: &Operand,
+  out: &mut [u8],
+  baseOff: usize,
+  ptrs: &mut Vec<DataPointer>,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  match *op {
+    Operand.Constant(mc) => {
+      return writeMirConstImage(env, ctx, &mc, out, baseOff, ptrs);
+    },
+    Operand.Copy(pl) => {
+      if (pl.projLen != 0u32) { return .Ok(false); }
+      return writeConstTempImage(env, ctx, body, pl.local, out, baseOff, ptrs, depth + 1u32);
+    },
+    Operand.Move(pl) => {
+      if (pl.projLen != 0u32) { return .Ok(false); }
+      return writeConstTempImage(env, ctx, body, pl.local, out, baseOff, ptrs, depth + 1u32);
+    },
+  };
+}
+
+fn constOperandTy(
+  env: &mut LowerCtxEnv,
+  ctx: &FnLowerCtx,
+  op: &Operand,
+) -> Result<TyId, AllocError> {
+  match *op {
+    Operand.Constant(mc) => {
+      return instantiateErasedTy(
+        env.a, env.types, env.traitEnv, env.solver, mc.ty, ctx.callerSelfTy, ctx.callerArgs
+      );
+    },
+    Operand.Copy(pl) => {
+      if (pl.projLen != 0u32 || @cast<usize>(pl.local) >= ctx.locals.len()) { return .Ok(NO_TY); }
+      return .Ok(ctx.locals.asSlice()[@cast<usize>(pl.local)].ty);
+    },
+    Operand.Move(pl) => {
+      if (pl.projLen != 0u32 || @cast<usize>(pl.local) >= ctx.locals.len()) { return .Ok(NO_TY); }
+      return .Ok(ctx.locals.asSlice()[@cast<usize>(pl.local)].ty);
+    },
+  };
+}
+
+/// Writes the constant tag bytes that select `variantIdx`, mirroring `emitSetDiscriminant`.
+fn writeConstDiscriminant(
+  env: &mut LowerCtxEnv,
+  enumTy: TyId,
+  variantIdx: u32,
+  out: &mut [u8],
+  baseOff: usize,
+) -> bool {
+  const lid := match ensureLayoutEnvDepth(env, enumTy, 0u32) {
+    .Ok(l) => l,
+    .Err(_) => { return false; },
+  };
+  const l := env.layouts.get(lid);
+  match &l.variants {
+    .Multiple { tagEncoding, tagOffset, tagSize, untaggedVariant, variants, .. } => {
+      const vs := variants.asSlice();
+      for (vi: usize = 0; vi < vs.len; vi++) {
+        if (vs[vi].variantIdx == variantIdx) {
+          if (*tagSize == 0u8) { return true; }
+          if (*tagEncoding == TagEncodingKind.Niche && variantIdx == *untaggedVariant) {
+            return true;
+          }
+          return writeLeBytes(
+            out, baseOff + @cast<usize>(*tagOffset), @cast<usize>(*tagSize), vs[vi].physTagLo, vs[vi].physTagHi
+          );
+        }
+      }
+      return true;
+    },
+    _ => { return true; },
+  };
+}
+
+/// Writes the value a constant temporary always holds: its single assignment must be built
+/// only from constants, other constant temporaries, and shared borrows of them.
+fn writeConstTempImage(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  local: LocalId,
+  out: &mut [u8],
+  baseOff: usize,
+  ptrs: &mut Vec<DataPointer>,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  const li := @cast<usize>(local);
+  if (depth > 16u32 || li >= body.locals.len() || li >= ctx.locals.len() || li >= ctx.constTempState.len()) {
+    return .Ok(false);
+  }
+  const ml := body.locals.asSlice()[li];
+  if (!ml.isTemp || ml.isArg || ctx.constTempState.asSlice()[li] != CONST_TEMP_ONE) {
+    return .Ok(false);
+  }
+  const dstTy := ctx.locals.asSlice()[li].ty;
+  const dstRepr := ctx.locals.asSlice()[li].repr;
+  if (dstRepr.cls == ReprClass.Zst) {
+    return .Ok(true);
+  }
+  if (baseOff + @cast<usize>(dstRepr.size) > out.len) {
+    return .Ok(false);
+  }
+  const bi := @cast<usize>(ctx.constTempBb.asSlice()[li]);
+  const si := @cast<usize>(ctx.constTempSi.asSlice()[li]);
+  const st := &body.basicBlocks.asSlice()[bi].statements.asSlice()[si];
+  if let StatementKind.Assign { rvalue, .. } = st.kind {
+    match rvalue {
+      Rvalue.Use(op) => {
+        const opTy := try constOperandTy(env, ctx, &op);
+        if (opTy != dstTy) { return .Ok(false); }
+        return writeConstOperandImage(env, ctx, body, &op, out, baseOff, ptrs, depth);
+      },
+      Rvalue.Ref { kind, place: srcPl, .. } => {
+        if (kind != BorrowKind.Shared || srcPl.projLen != 0u32) { return .Ok(false); }
+        if (dstRepr.cls != ReprClass.Scalar || !dstRepr.isPtr) { return .Ok(false); }
+        if let .Some(sym) = try internConstTempObject(env, ctx, body, srcPl.local, depth + 1u32) {
+          const pb := @cast<usize>(env.ptrBytes);
+          try ptrs.push(try DataPointer.make(env.a, baseOff, sym.asBytes(), 0u64, pb, 0u32));
+          return .Ok(true);
+        }
+        return .Ok(false);
+      },
+      Rvalue.Aggregate { kind, opsStart, opsLen } => {
+        const ops := try Vec<Operand>.fromSlice(env.a, body.rvalueOperands(opsStart, opsLen));
+        match kind {
+          AggregateKind.Array(rawElemTy) => {
+            const elemTy := try instantiateErasedTy(
+              env.a, env.types, env.traitEnv, env.solver, rawElemTy, ctx.callerSelfTy, ctx.callerArgs
+            );
+            const elemRepr := try computeTypeReprEnv(env, elemTy);
+            const stride := @cast<usize>(alignUpU64(elemRepr.size, elemRepr.align));
+            for (i: usize = 0; i < ops.len(); i++) {
+              if ((try constOperandTy(env, ctx, &ops.asSlice()[i])) != elemTy) { return .Ok(false); }
+              if (!(try writeConstOperandImage(env, ctx, body, &ops.asSlice()[i], out, baseOff + i * stride, ptrs, depth))) {
+                return .Ok(false);
+              }
+            }
+            return .Ok(true);
+          },
+          AggregateKind.Adt { variantIdx, .. } => {
+            isEnumAdt := false;
+            if (env.types.node(dstTy).kind != TyKind.Adt) { return .Ok(false); }
+            if let .Some(adt) = env.adts.get(env.types.node(dstTy).defId) {
+              if (adt.kind == AdtKind.Union) { return .Ok(false); }
+              isEnumAdt = adt.kind == AdtKind.Enum;
+            } else {
+              return .Ok(false);
+            }
+            for (i: usize = 0; i < ops.len(); i++) {
+              const fli := getStructOrTupleFieldLayout(env, dstTy, variantIdx, @cast<u32>(i));
+              if (fli.ty == NO_TY || (try constOperandTy(env, ctx, &ops.asSlice()[i])) != fli.ty) { return .Ok(false); }
+              if (!(try writeConstOperandImage(env, ctx, body, &ops.asSlice()[i], out, baseOff + @cast<usize>(fli.offset), ptrs, depth))) {
+                return .Ok(false);
+              }
+            }
+            if (isEnumAdt) {
+              return .Ok(writeConstDiscriminant(env, dstTy, variantIdx, out, baseOff));
+            }
+            return .Ok(true);
+          },
+          AggregateKind.Tuple => {
+            for (i: usize = 0; i < ops.len(); i++) {
+              const fli := getStructOrTupleFieldLayout(env, dstTy, 0u32, @cast<u32>(i));
+              if (fli.ty == NO_TY || (try constOperandTy(env, ctx, &ops.asSlice()[i])) != fli.ty) { return .Ok(false); }
+              if (!(try writeConstOperandImage(env, ctx, body, &ops.asSlice()[i], out, baseOff + @cast<usize>(fli.offset), ptrs, depth))) {
+                return .Ok(false);
+              }
+            }
+            return .Ok(true);
+          },
+          _ => { return .Ok(false); },
+        };
+      },
+      _ => { return .Ok(false); },
+    };
+  }
+  return .Ok(false);
+}
+
+/// Gives a constant temporary static storage: when `local` always holds the same compile-time
+/// value, is never mutated, has no interior mutability and no destructor, a shared borrow of
+/// it may point at one immutable data object instead of the stack slot. This is what makes
+/// `&CONSTANT_EXPRESSION` live for `'static` (rvalue static promotion).
+fn internConstTempObject(
+  env: &mut LowerCtxEnv,
+  ctx: &mut FnLowerCtx,
+  body: &MirBody,
+  local: LocalId,
+  depth: u32,
+) -> Result<Option<ByteBuf>, AllocError> {
+  const li := @cast<usize>(local);
+  if (depth > 16u32 || li >= body.locals.len() || li >= ctx.locals.len()) {
+    return .Ok(.None);
+  }
+  const ml := body.locals.asSlice()[li];
+  if (!ml.isTemp || ml.isArg) {
+    return .Ok(.None);
+  }
+  _ := try ensureConstTempIndex(ctx, body);
+  if (ctx.constTempState.asSlice()[li] != CONST_TEMP_ONE) {
+    return .Ok(.None);
+  }
+  const ty := ctx.locals.asSlice()[li].ty;
+  const repr := ctx.locals.asSlice()[li].repr;
+  if (repr.cls == ReprClass.Zst || repr.size == 0u64 || repr.size > 65536u64) {
+    return .Ok(.None);
+  }
+  image := try Vec<u8>.zeroed(env.a, @cast<usize>(repr.size));
+  ptrs := Vec<DataPointer>.new(env.a);
+  if (!(try writeConstTempImage(env, ctx, body, local, image.asMutSlice(), 0usize, &mut ptrs, depth))) {
+    return .Ok(.None);
+  }
+  if (!(try isFreezeTyLower(env, ty)) || (try env.traitEnv.needsDrop(env.types, ty))) {
+    return .Ok(.None);
+  }
+  hashBuf := try ByteBuf.fromSlice(env.a, image.asSlice());
+  try hashBuf.pushU64(repr.align);
+  for (pi: usize = 0; pi < ptrs.len(); pi++) {
+    const dp := &ptrs.asSlice()[pi];
+    try hashBuf.pushU64(@cast<u64>(dp.offset));
+    try hashBuf.pushU64(dp.addend);
+    try hashBuf.pushBytes(dp.symbol.asBytes());
+  }
+  const sym := try contentName(env.a, "_vr_promo_", hashBuf.asBytes());
+  for (ri: usize = 0; ri < env.roObjects.len(); ri++) {
+    if (text.eq(env.roObjects.asSlice()[ri].symbol.asBytes(), sym.asBytes())) {
+      return .Ok(.Some(sym));
+    }
+  }
+  const isRo := ptrs.isEmpty();
+  try env.roObjects.push(DataObject {
+    .symbol = try sym.clone(env.a),
+    .alignment = maxU64(1u64, repr.align),
+    .image = try ByteBuf.fromSlice(env.a, image.asSlice()),
+    .pointers = ptrs,
+    .framed = false,
+    .local = false,
+    .readonly = isRo,
+    .exported = false,
+  });
+  return .Ok(.Some(sym));
+}
+
 fn lowerAssignRvalue(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -3246,6 +3707,12 @@ fn lowerAssignRvalue(
     },
     Rvalue.Ref { kind, place: srcPlace, .. } => {
       if (kind == BorrowKind.Fake) { return .Ok(true); }
+      if (kind == BorrowKind.Shared && srcPlace.projLen == 0u32 && dstRepr.cls == ReprClass.Scalar) {
+        if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
+          const promoAddr := try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false);
+          return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = promoAddr, .v1 = none() });
+        }
+      }
       return emitAddrOfPlace(env, ctx, body, destPlace, &dstRepr, srcPlace);
     },
     Rvalue.RawPtr { place: srcPlace, .. } => {
@@ -7135,6 +7602,9 @@ fn clearFnLowerCtxScratch(ctx: &mut FnLowerCtx, a: AllocRef) {
   ctx.cRetCls = Classification.ignored(a);
   ctx.cArgClasses = Vec<Classification>.new(a);
   ctx.paramSsaArgs = Vec<u64>.new(a);
+  ctx.constTempState = Vec<u8>.new(a);
+  ctx.constTempBb = Vec<u32>.new(a);
+  ctx.constTempSi = Vec<u32>.new(a);
 }
 
 fn lowerMonoFnInstance(
@@ -7176,6 +7646,10 @@ fn lowerMonoFnInstance(
     .cRetCls = Classification.ignored(env.a),
     .cArgClasses = Vec<Classification>.new(env.a),
     .paramSsaArgs = Vec<u64>.new(env.a),
+    .constTempReady = false,
+    .constTempState = Vec<u8>.new(env.a),
+    .constTempBb = Vec<u32>.new(env.a),
+    .constTempSi = Vec<u32>.new(env.a),
   };
 
   ctx.hasCleanup = try scanBodyReachabilityAndNeedsSlot(
@@ -7241,6 +7715,10 @@ fn lowerMonoFnInstance(
       .cRetCls = Classification.ignored(env.a),
       .cArgClasses = Vec<Classification>.new(env.a),
       .paramSsaArgs = Vec<u64>.new(env.a),
+      .constTempReady = false,
+      .constTempState = Vec<u8>.new(env.a),
+      .constTempBb = Vec<u32>.new(env.a),
+      .constTempSi = Vec<u32>.new(env.a),
     };
     ctx.locals = Vec<LocalStorage>.new(env.a);
     ctx.cleanupBlocks = Vec<CleanupBlockMapping>.new(env.a);
@@ -7277,6 +7755,9 @@ fn lowerMonoFnInstance(
     ctx.cRetCls = Classification.ignored(env.a);
     ctx.cArgClasses = Vec<Classification>.new(env.a);
     ctx.paramSsaArgs = Vec<u64>.new(env.a);
+    ctx.constTempState = Vec<u8>.new(env.a);
+    ctx.constTempBb = Vec<u32>.new(env.a);
+    ctx.constTempSi = Vec<u32>.new(env.a);
     const shouldExport := inst.exported || inst.id == env.mono.entryMonoId || inst.id == env.mono.langStartMonoId || env.mono.cgus.len() > 1usize;
     exp := shouldExport ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
     return .Ok(LoweredFunction { .function = ctx.f, .exported = exp });
