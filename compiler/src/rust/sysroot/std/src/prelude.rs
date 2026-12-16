@@ -5,7 +5,9 @@ pub mod v1 {
     pub use crate::cmp::{Eq, Ord, PartialEq, PartialOrd};
     pub use crate::convert::{AsMut, AsRef, From, Into};
     pub use crate::default::Default;
-    pub use crate::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, IntoIterator, Iterator};
+    pub use crate::iter::{
+        DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator,
+    };
     pub use crate::marker::{Copy, Send, Sized, Sync, Unpin};
     pub use crate::mem::drop;
     pub use crate::ops::{Drop, Fn, FnMut, FnOnce};
@@ -35,7 +37,6 @@ pub mod rust_2018 {
 pub mod rust_2021 {
     pub use super::v1::*;
     pub use crate::convert::{TryFrom, TryInto};
-    pub use crate::iter::FromIterator;
 }
 
 pub mod rust_2024 {

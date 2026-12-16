@@ -1396,6 +1396,7 @@ impl SliceIndex<str> for Range<usize> {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index(self, slice: &str) -> &str {
         match self.get(slice) {
             Some(s) => s,
@@ -1404,11 +1405,211 @@ impl SliceIndex<str> for Range<usize> {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut str) -> &mut str {
         match self.get_mut(slice) {
             Some(s) => s,
             None => crate::panicking::panic("byte index out of bounds or not a char boundary"),
         }
+    }
+}
+
+#[cfg(vel_rustc)]
+impl SliceIndex<str> for RangeTo<usize> {
+    type Output = str;
+
+    #[inline]
+    fn get(self, slice: &str) -> Option<&str> {
+        (0..self.end).get(slice)
+    }
+
+    #[inline]
+    fn get_mut(self, slice: &mut str) -> Option<&mut str> {
+        (0..self.end).get_mut(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const str) -> *const str {
+        (0..self.end).get_unchecked(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut str) -> *mut str {
+        (0..self.end).get_unchecked_mut(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index(self, slice: &str) -> &str {
+        (0..self.end).index(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index_mut(self, slice: &mut str) -> &mut str {
+        (0..self.end).index_mut(slice)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl SliceIndex<str> for RangeFrom<usize> {
+    type Output = str;
+
+    #[inline]
+    fn get(self, slice: &str) -> Option<&str> {
+        (self.start..slice.len()).get(slice)
+    }
+
+    #[inline]
+    fn get_mut(self, slice: &mut str) -> Option<&mut str> {
+        let len = slice.len();
+        (self.start..len).get_mut(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const str) -> *const str {
+        let len = (&*slice).len();
+        (self.start..len).get_unchecked(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut str) -> *mut str {
+        let len = (&*slice).len();
+        (self.start..len).get_unchecked_mut(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index(self, slice: &str) -> &str {
+        (self.start..slice.len()).index(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index_mut(self, slice: &mut str) -> &mut str {
+        let len = slice.len();
+        (self.start..len).index_mut(slice)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl SliceIndex<str> for RangeFull {
+    type Output = str;
+
+    #[inline]
+    fn get(self, slice: &str) -> Option<&str> {
+        Some(slice)
+    }
+
+    #[inline]
+    fn get_mut(self, slice: &mut str) -> Option<&mut str> {
+        Some(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const str) -> *const str {
+        slice
+    }
+
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut str) -> *mut str {
+        slice
+    }
+
+    #[inline]
+    fn index(self, slice: &str) -> &str {
+        slice
+    }
+
+    #[inline]
+    fn index_mut(self, slice: &mut str) -> &mut str {
+        slice
+    }
+}
+
+#[cfg(vel_rustc)]
+impl SliceIndex<str> for RangeInclusive<usize> {
+    type Output = str;
+
+    #[inline]
+    fn get(self, slice: &str) -> Option<&str> {
+        if *self.end() == usize::MAX {
+            return None;
+        }
+        (*self.start()..(*self.end() + 1)).get(slice)
+    }
+
+    #[inline]
+    fn get_mut(self, slice: &mut str) -> Option<&mut str> {
+        if *self.end() == usize::MAX {
+            return None;
+        }
+        (*self.start()..(*self.end() + 1)).get_mut(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const str) -> *const str {
+        (*self.start()..(*self.end() + 1)).get_unchecked(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut str) -> *mut str {
+        (*self.start()..(*self.end() + 1)).get_unchecked_mut(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index(self, slice: &str) -> &str {
+        if *self.end() == usize::MAX {
+            crate::panicking::panic("byte index out of bounds or not a char boundary");
+        }
+        (*self.start()..(*self.end() + 1)).index(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index_mut(self, slice: &mut str) -> &mut str {
+        if *self.end() == usize::MAX {
+            crate::panicking::panic("byte index out of bounds or not a char boundary");
+        }
+        (*self.start()..(*self.end() + 1)).index_mut(slice)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl SliceIndex<str> for RangeToInclusive<usize> {
+    type Output = str;
+
+    #[inline]
+    fn get(self, slice: &str) -> Option<&str> {
+        (0..=self.end).get(slice)
+    }
+
+    #[inline]
+    fn get_mut(self, slice: &mut str) -> Option<&mut str> {
+        (0..=self.end).get_mut(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const str) -> *const str {
+        (0..=self.end).get_unchecked(slice)
+    }
+
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut str) -> *mut str {
+        (0..=self.end).get_unchecked_mut(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index(self, slice: &str) -> &str {
+        (0..=self.end).index(slice)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index_mut(self, slice: &mut str) -> &mut str {
+        (0..=self.end).index_mut(slice)
     }
 }
 

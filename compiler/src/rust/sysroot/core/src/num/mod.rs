@@ -691,7 +691,7 @@ macro_rules! impl_try_from_int_to_uint {
 impl_try_from_uint_to_int!(
     (u8, i8),
     (u16, u8), (u16, i8), (u16, i16),
-    (u32, u8), (u32, u16), (u32, i8), (u32, i16), (u32, i32),
+    (u32, u8), (u32, u16), (u32, usize), (u32, i8), (u32, i16), (u32, i32), (u32, isize),
     (u64, u8), (u64, u16), (u64, u32), (u64, usize), (u64, i8), (u64, i16), (u64, i32), (u64, i64), (u64, isize),
     (usize, u8), (usize, u16), (usize, u32), (usize, u64), (usize, i8), (usize, i16), (usize, i32), (usize, i64), (usize, isize),
     (u128, u8), (u128, u16), (u128, u32), (u128, u64), (u128, usize), (u128, i8), (u128, i16), (u128, i32), (u128, i64), (u128, isize), (u128, i128),
@@ -712,4 +712,58 @@ impl_try_from_int_range!(
     (i64, i8), (i64, i16), (i64, i32), (i64, isize),
     (isize, i8), (isize, i16), (isize, i32), (isize, i64),
     (i128, i8), (i128, i16), (i128, i32), (i128, i64), (i128, isize),
+);
+
+macro_rules! impl_from_prim_cast {
+    ($(($src:ty, $dst:ty)),* $(,)?) => {
+        $(
+            impl crate::convert::From<$src> for $dst {
+                #[inline]
+                fn from(value: $src) -> Self {
+                    value as $dst
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_from_prim_via {
+    ($(($src:ty, $via:ty, $dst:ty)),* $(,)?) => {
+        $(
+            impl crate::convert::From<$src> for $dst {
+                #[inline]
+                fn from(value: $src) -> Self {
+                    (value as $via) as $dst
+                }
+            }
+        )*
+    };
+}
+
+impl_from_prim_cast!(
+    (u8, u16), (u8, u32), (u8, u64), (u8, u128), (u8, usize),
+    (u8, i16), (u8, i32), (u8, i64), (u8, i128), (u8, isize),
+    (u8, f32), (u8, f64), (u8, char),
+    (u16, u32), (u16, u64), (u16, u128), (u16, usize),
+    (u16, i32), (u16, i64), (u16, i128),
+    (u16, f32), (u16, f64),
+    (u32, u64), (u32, u128), (u32, i64), (u32, i128), (u32, f64),
+    (u64, u128), (u64, i128),
+    (i8, i16), (i8, i32), (i8, i64), (i8, i128), (i8, isize),
+    (i8, f32), (i8, f64),
+    (i16, i32), (i16, i64), (i16, i128), (i16, isize),
+    (i16, f32), (i16, f64),
+    (i32, i64), (i32, i128), (i32, f64),
+    (i64, i128),
+    (f32, f64),
+    (bool, u8), (bool, u16), (bool, u32), (bool, u64), (bool, u128), (bool, usize),
+    (bool, i8), (bool, i16), (bool, i32), (bool, i64), (bool, i128), (bool, isize),
+    (char, u32),
+);
+
+impl_from_prim_via!(
+    (bool, u8, f32),
+    (bool, u8, f64),
+    (char, u32, u64),
+    (char, u32, u128),
 );

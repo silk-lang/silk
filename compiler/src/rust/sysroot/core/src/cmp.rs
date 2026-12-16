@@ -312,6 +312,68 @@ mod imp {
             Ordering::Equal
         }
     }
+
+    macro_rules! impl_tuple_cmp {
+        ($(($($name:ident : $lhs:ident : $rhs:ident),+)),+ $(,)?) => {
+            $(
+                impl<$($name: PartialEq),+> PartialEq for ($($name,)+) {
+                    #[inline]
+                    fn eq(&self, other: &Self) -> bool {
+                        let ($($lhs,)+) = self;
+                        let ($($rhs,)+) = other;
+                        $($lhs == $rhs)&&+
+                    }
+                }
+
+                impl<$($name: Eq),+> Eq for ($($name,)+) {}
+
+                impl<$($name: PartialOrd),+> PartialOrd for ($($name,)+) {
+                    #[inline]
+                    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                        let ($($lhs,)+) = self;
+                        let ($($rhs,)+) = other;
+                        $(
+                            match $lhs.partial_cmp($rhs) {
+                                Some(Ordering::Equal) => {}
+                                non_eq => return non_eq,
+                            }
+                        )+
+                        Some(Ordering::Equal)
+                    }
+                }
+
+                impl<$($name: Ord),+> Ord for ($($name,)+) {
+                    #[inline]
+                    fn cmp(&self, other: &Self) -> Ordering {
+                        let ($($lhs,)+) = self;
+                        let ($($rhs,)+) = other;
+                        $(
+                            match $lhs.cmp($rhs) {
+                                Ordering::Equal => {}
+                                non_eq => return non_eq,
+                            }
+                        )+
+                        Ordering::Equal
+                    }
+                }
+            )+
+        };
+    }
+
+    impl_tuple_cmp!(
+        (T0: l0: r0),
+        (T0: l0: r0, T1: l1: r1),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6, T7: l7: r7),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6, T7: l7: r7, T8: l8: r8),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6, T7: l7: r7, T8: l8: r8, T9: l9: r9),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6, T7: l7: r7, T8: l8: r8, T9: l9: r9, T10: l10: r10),
+        (T0: l0: r0, T1: l1: r1, T2: l2: r2, T3: l3: r3, T4: l4: r4, T5: l5: r5, T6: l6: r6, T7: l7: r7, T8: l8: r8, T9: l9: r9, T10: l10: r10, T11: l11: r11),
+    );
 }
 
 #[cfg(vel_rustc)]

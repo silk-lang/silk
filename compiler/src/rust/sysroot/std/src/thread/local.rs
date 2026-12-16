@@ -15,7 +15,7 @@ impl fmt::Display for AccessError {
 
 impl core::error::Error for AccessError {}
 
-#[cfg(vel_rustc)]
+#[cfg(all(vel_rustc, not(vel_rustc)))]
 mod imp {
     use super::*;
     use crate::ffi::c_void;
@@ -134,7 +134,6 @@ mod imp {
     }
 }
 
-#[cfg(not(vel_rustc))]
 mod imp {
     use super::*;
     use crate::ffi::c_void;

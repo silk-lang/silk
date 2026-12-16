@@ -59,7 +59,6 @@ pub enum Alignment {
     Left,
     Right,
     Center,
-    Unknown,
 }
 
 impl Clone for Alignment {
@@ -83,7 +82,6 @@ impl Debug for Alignment {
             Alignment::Left => f.write_str("Left"),
             Alignment::Right => f.write_str("Right"),
             Alignment::Center => f.write_str("Center"),
-            Alignment::Unknown => f.write_str("Unknown"),
         }
     }
 }
@@ -436,7 +434,7 @@ impl Debug for Arguments<'_> {
 pub struct Formatter<'a> {
     flags: u32,
     fill: char,
-    align: Alignment,
+    align: Option<Alignment>,
     width: Option<usize>,
     precision: Option<usize>,
     buf: &'a mut (dyn Write + 'a),
@@ -448,7 +446,7 @@ impl<'a> Formatter<'a> {
         Formatter {
             flags: 0,
             fill: ' ',
-            align: Alignment::Unknown,
+            align: None,
             width: None,
             precision: None,
             buf,
@@ -462,10 +460,7 @@ impl<'a> Formatter<'a> {
 
     #[inline]
     pub fn align(&self) -> Option<Alignment> {
-        match self.align {
-            Alignment::Unknown => None,
-            a => Some(a),
-        }
+        self.align
     }
 
     #[inline]
@@ -581,15 +576,15 @@ impl<'a> Formatter<'a> {
         let padding = min_width - char_len;
         let fill = self.fill;
         match self.align {
-            Alignment::Left | Alignment::Unknown => {
+            Some(Alignment::Left) | None => {
                 try_res!(self.buf.write_str(truncated));
                 self.write_padding(padding, fill)
             }
-            Alignment::Right => {
+            Some(Alignment::Right) => {
                 try_res!(self.write_padding(padding, fill));
                 self.buf.write_str(truncated)
             }
-            Alignment::Center => {
+            Some(Alignment::Center) => {
                 let left = padding / 2;
                 let right = padding - left;
                 try_res!(self.write_padding(left, fill));
@@ -659,15 +654,15 @@ impl<'a> Formatter<'a> {
 
         let fill = self.fill;
         match self.align {
-            Alignment::Left => {
+            Some(Alignment::Left) => {
                 try_res!(write_num(self.buf));
                 self.write_padding(padding, fill)
             }
-            Alignment::Right | Alignment::Unknown => {
+            Some(Alignment::Right) | None => {
                 try_res!(self.write_padding(padding, fill));
                 write_num(self.buf)
             }
-            Alignment::Center => {
+            Some(Alignment::Center) => {
                 let left = padding / 2;
                 let right = padding - left;
                 try_res!(self.write_padding(left, fill));
@@ -762,10 +757,10 @@ pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
                 formatter.flags = spec.format.flags;
                 formatter.fill = spec.format.fill;
                 formatter.align = match spec.format.align {
-                    rt::v1::Alignment::Left => Alignment::Left,
-                    rt::v1::Alignment::Right => Alignment::Right,
-                    rt::v1::Alignment::Center => Alignment::Center,
-                    rt::v1::Alignment::Unknown => Alignment::Unknown,
+                    rt::v1::Alignment::Left => Some(Alignment::Left),
+                    rt::v1::Alignment::Right => Some(Alignment::Right),
+                    rt::v1::Alignment::Center => Some(Alignment::Center),
+                    rt::v1::Alignment::Unknown => None,
                 };
                 formatter.width = resolve_count(spec.format.width, args.args);
                 formatter.precision = resolve_count(spec.format.precision, args.args);
@@ -1395,6 +1390,13 @@ macro_rules! fwd_fmt_ref {
 }
 
 fwd_fmt_ref!(Octal, Binary, LowerHex, UpperHex, LowerExp, UpperExp);
+
+#[cfg(vel_rustc)]
+impl Debug for ! {
+    fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
+        match *self {}
+    }
+}
 
 impl Debug for () {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {

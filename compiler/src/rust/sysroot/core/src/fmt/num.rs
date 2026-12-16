@@ -42,10 +42,7 @@ pub(crate) fn fmt_ptr_addr(addr: usize, f: &mut Formatter<'_>) -> Result {
     let mut old_f = Formatter {
         flags: f.flags() | super::flags::ALTERNATE,
         fill: f.fill(),
-        align: match f.align() {
-            crate::option::Option::Some(a) => a,
-            crate::option::Option::None => super::Alignment::Unknown,
-        },
+        align: f.align(),
         width: f.width(),
         precision: f.precision(),
         buf: f,

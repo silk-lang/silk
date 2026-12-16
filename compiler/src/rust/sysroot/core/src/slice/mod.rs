@@ -1749,9 +1749,12 @@ impl<T> [T] {
 }
 
 #[cfg(vel_rustc)]
-impl<T: PartialEq> PartialEq for [T] {
+impl<T, U> PartialEq<[U]> for [T]
+where
+    T: PartialEq<U>,
+{
     #[inline]
-    fn eq(&self, other: &[T]) -> bool {
+    fn eq(&self, other: &[U]) -> bool {
         if self.len() != other.len() {
             return false;
         }

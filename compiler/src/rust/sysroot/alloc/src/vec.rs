@@ -31,12 +31,7 @@ macro_rules! vec {
         $crate::vec::from_elem($elem, $n)
     };
     ($($x:expr),+ $(,)?) => {
-        {
-            const N: usize = <[()]>::len(&[$({ let _ = stringify!($x); () }),+]);
-            let mut v = $crate::vec::Vec::with_capacity(N);
-            $(v.push($x);)+
-            v
-        }
+        $crate::slice::into_vec($crate::boxed::Box::new([$($x),+]))
     };
 }
 

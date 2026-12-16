@@ -303,3 +303,201 @@ impl<T: Clone, const N: usize> Clone for [T; N] {
 
 #[cfg(vel_rustc)]
 impl<T: Copy, const N: usize> Copy for [T; N] {}
+
+#[cfg(vel_rustc)]
+impl<T, I, const N: usize> Index<I> for [T; N]
+where
+    [T]: Index<I>,
+{
+    type Output = <[T] as Index<I>>::Output;
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index(&self, index: I) -> &Self::Output {
+        let slice: &[T] = self;
+        Index::index(slice, index)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, I, const N: usize> IndexMut<I> for [T; N]
+where
+    [T]: IndexMut<I>,
+{
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        let slice: &mut [T] = self;
+        IndexMut::index_mut(slice, index)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, const N: usize> [T; N] {
+    #[inline]
+    pub fn map<F, U>(self, mut f: F) -> [U; N]
+    where
+        F: FnMut(T) -> U,
+    {
+        struct MapGuard<'a, T, U, const N: usize> {
+            src: &'a mut [MaybeUninit<T>; N],
+            dst: &'a mut [MaybeUninit<U>; N],
+            src_consumed: usize,
+            dst_initialized: usize,
+        }
+        impl<'a, T, U, const N: usize> crate::ops::Drop for MapGuard<'a, T, U, N> {
+            fn drop(&mut self) {
+                let mut i = 0usize;
+                while i < self.dst_initialized {
+                    unsafe {
+                        self.dst[i].assume_init_drop();
+                    }
+                    i += 1;
+                }
+                let mut j = self.src_consumed;
+                while j < N {
+                    unsafe {
+                        self.src[j].assume_init_drop();
+                    }
+                    j += 1;
+                }
+            }
+        }
+        let mut src_raw: [MaybeUninit<T>; N] = unsafe {
+            let p = (&self as *const [T; N]) as *const [MaybeUninit<T>; N];
+            let v = ptr::read(p);
+            mem::forget(self);
+            v
+        };
+        let mut dst = MaybeUninit::<U>::uninit_array::<N>();
+        let mut guard = MapGuard {
+            src: &mut src_raw,
+            dst: &mut dst,
+            src_consumed: 0,
+            dst_initialized: 0,
+        };
+        let mut i = 0usize;
+        while i < N {
+            let elem = unsafe { guard.src[i].assume_init_read() };
+            guard.src_consumed = i + 1;
+            let mapped = f(elem);
+            guard.dst[i].write(mapped);
+            guard.dst_initialized = i + 1;
+            i += 1;
+        }
+        mem::forget(guard);
+        unsafe { MaybeUninit::array_assume_init(dst) }
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<[U; N]> for [T; N]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &[U; N]) -> bool {
+        let a: &[T] = self;
+        let b: &[U] = other;
+        <[T] as PartialEq<[U]>>::eq(a, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<[U]> for [T; N]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &[U]) -> bool {
+        let a: &[T] = self;
+        <[T] as PartialEq<[U]>>::eq(a, other)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<[U; N]> for [T]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &[U; N]) -> bool {
+        let b: &[U] = other;
+        <[T] as PartialEq<[U]>>::eq(self, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<[U; N]> for &[T]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &[U; N]) -> bool {
+        let a: &[T] = *self;
+        let b: &[U] = other;
+        <[T] as PartialEq<[U]>>::eq(a, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<[U; N]> for &mut [T]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &[U; N]) -> bool {
+        let a: &[T] = *self;
+        let b: &[U] = other;
+        <[T] as PartialEq<[U]>>::eq(a, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<&[U]> for [T; N]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &&[U]) -> bool {
+        let a: &[T] = self;
+        let b: &[U] = *other;
+        <[T] as PartialEq<[U]>>::eq(a, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T, U, const N: usize> PartialEq<&mut [U]> for [T; N]
+where
+    T: PartialEq<U>,
+{
+    #[inline]
+    fn eq(&self, other: &&mut [U]) -> bool {
+        let a: &[T] = self;
+        let b: &[U] = *other;
+        <[T] as PartialEq<[U]>>::eq(a, b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T: Eq, const N: usize> Eq for [T; N] {}
+
+#[cfg(vel_rustc)]
+impl<T: crate::cmp::PartialOrd, const N: usize> crate::cmp::PartialOrd for [T; N] {
+    #[inline]
+    fn partial_cmp(&self, other: &[T; N]) -> Option<crate::cmp::Ordering> {
+        let a: &[T] = self;
+        let b: &[T] = other;
+        a.partial_cmp(b)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<T: crate::cmp::Ord, const N: usize> crate::cmp::Ord for [T; N] {
+    #[inline]
+    fn cmp(&self, other: &[T; N]) -> crate::cmp::Ordering {
+        let a: &[T] = self;
+        let b: &[T] = other;
+        a.cmp(b)
+    }
+}

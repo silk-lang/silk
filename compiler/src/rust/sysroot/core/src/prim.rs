@@ -921,6 +921,21 @@ mod vel_prim_impls {
             (c >= b'a' as u32 && c <= b'z' as u32) || (c >= b'A' as u32 && c <= b'Z' as u32)
         }
         #[inline]
+        pub const fn is_ascii_lowercase(&self) -> bool {
+            let c = *self as u32;
+            c >= b'a' as u32 && c <= b'z' as u32
+        }
+        #[inline]
+        pub const fn is_ascii_uppercase(&self) -> bool {
+            let c = *self as u32;
+            c >= b'A' as u32 && c <= b'Z' as u32
+        }
+        #[inline]
+        pub const fn is_ascii_control(&self) -> bool {
+            let c = *self as u32;
+            c < 0x20 || c == 0x7f
+        }
+        #[inline]
         pub const fn is_ascii_digit(&self) -> bool {
             let c = *self as u32;
             c >= b'0' as u32 && c <= b'9' as u32
@@ -1056,14 +1071,14 @@ mod vel_prim_impls {
                 #[inline] pub const fn trailing_zeros(self) -> u32 { intrinsics::cttz(self) as u32 }
                 #[inline] pub const fn leading_ones(self) -> u32 { (!self).leading_zeros() }
                 #[inline] pub const fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
-                #[inline] pub const fn rotate_left(self, n: u32) -> Self { intrinsics::rotate_left(self, (n % Self::BITS) as Self) }
-                #[inline] pub const fn rotate_right(self, n: u32) -> Self { intrinsics::rotate_right(self, (n % Self::BITS) as Self) }
+                #[inline] pub const fn rotate_left(self, n: u32) -> Self { intrinsics::rotate_left(self, (n % ($bits as u32)) as Self) }
+                #[inline] pub const fn rotate_right(self, n: u32) -> Self { intrinsics::rotate_right(self, (n % ($bits as u32)) as Self) }
                 #[inline] pub const fn swap_bytes(self) -> Self { intrinsics::bswap(self) }
                 #[inline] pub const fn reverse_bits(self) -> Self { intrinsics::bitreverse(self) }
                 #[inline] pub const fn is_power_of_two(self) -> bool { self.count_ones() == 1 }
                 #[inline] pub const fn next_power_of_two(self) -> Self {
                     if self <= 1 { return 1; }
-                    let s = Self::BITS - (self - 1).leading_zeros();
+                    let s = ($bits as u32) - (self - 1).leading_zeros();
                     1 << s
                 }
                 #[inline] pub const fn checked_next_power_of_two(self) -> Option<Self> {
@@ -1072,18 +1087,19 @@ mod vel_prim_impls {
                     if lz == 0 { None } else { Some((1 as Self) << (($bits as u32) - lz)) }
                 }
                 #[inline] pub const fn wrapping_add(self, rhs: Self) -> Self { intrinsics::wrapping_add(self, rhs) }
+                #[inline] pub const fn wrapping_add_signed(self, rhs: $signed) -> Self { self.wrapping_add(rhs as Self) }
                 #[inline] pub const fn wrapping_sub(self, rhs: Self) -> Self { intrinsics::wrapping_sub(self, rhs) }
                 #[inline] pub const fn wrapping_mul(self, rhs: Self) -> Self { intrinsics::wrapping_mul(self, rhs) }
                 #[inline] pub const fn wrapping_div(self, rhs: Self) -> Self { self / rhs }
                 #[inline] pub const fn wrapping_rem(self, rhs: Self) -> Self { self % rhs }
                 #[inline] pub const fn wrapping_neg(self) -> Self { (0 as Self).wrapping_sub(self) }
-                #[inline] pub const fn wrapping_shl(self, rhs: u32) -> Self { self << (rhs & (Self::BITS - 1)) }
-                #[inline] pub const fn wrapping_shr(self, rhs: u32) -> Self { self >> (rhs & (Self::BITS - 1)) }
+                #[inline] pub const fn wrapping_shl(self, rhs: u32) -> Self { self << (rhs & (($bits as u32) - 1)) }
+                #[inline] pub const fn wrapping_shr(self, rhs: u32) -> Self { self >> (rhs & (($bits as u32) - 1)) }
                 #[inline] pub const fn overflowing_add(self, rhs: Self) -> (Self, bool) { intrinsics::add_with_overflow(self, rhs) }
                 #[inline] pub const fn overflowing_sub(self, rhs: Self) -> (Self, bool) { intrinsics::sub_with_overflow(self, rhs) }
                 #[inline] pub const fn overflowing_mul(self, rhs: Self) -> (Self, bool) { intrinsics::mul_with_overflow(self, rhs) }
-                #[inline] pub const fn overflowing_shl(self, rhs: u32) -> (Self, bool) { (self.wrapping_shl(rhs), rhs >= Self::BITS) }
-                #[inline] pub const fn overflowing_shr(self, rhs: u32) -> (Self, bool) { (self.wrapping_shr(rhs), rhs >= Self::BITS) }
+                #[inline] pub const fn overflowing_shl(self, rhs: u32) -> (Self, bool) { (self.wrapping_shl(rhs), rhs >= ($bits as u32)) }
+                #[inline] pub const fn overflowing_shr(self, rhs: u32) -> (Self, bool) { (self.wrapping_shr(rhs), rhs >= ($bits as u32)) }
                 #[inline] pub const fn checked_add(self, rhs: Self) -> Option<Self> {
                     let (v, ov) = self.overflowing_add(rhs);
                     if ov { None } else { Some(v) }
@@ -1110,10 +1126,57 @@ mod vel_prim_impls {
                     if rhs == 0 { None } else { Some(self % rhs) }
                 }
                 #[inline] pub const fn checked_shl(self, rhs: u32) -> Option<Self> {
-                    if rhs >= Self::BITS { None } else { Some(self << rhs) }
+                    if rhs >= ($bits as u32) { None } else { Some(self << rhs) }
                 }
                 #[inline] pub const fn checked_shr(self, rhs: u32) -> Option<Self> {
-                    if rhs >= Self::BITS { None } else { Some(self >> rhs) }
+                    if rhs >= ($bits as u32) { None } else { Some(self >> rhs) }
+                }
+                #[inline] pub const fn checked_ilog2(self) -> Option<u32> {
+                    if self == 0 { None } else { Some(($bits as u32) - 1 - self.leading_zeros()) }
+                }
+                #[inline] pub const fn checked_ilog10(self) -> Option<u32> {
+                    if self == 0 { return None; }
+                    let mut n = self;
+                    let mut count = 0u32;
+                    while n >= 10 {
+                        n /= 10;
+                        count += 1;
+                    }
+                    Some(count)
+                }
+                #[inline] pub const fn checked_ilog(self, base: Self) -> Option<u32> {
+                    if self == 0 || base < 2 { return None; }
+                    let mut n = self;
+                    let mut count = 0u32;
+                    while n >= base {
+                        n /= base;
+                        count += 1;
+                    }
+                    Some(count)
+                }
+                #[inline] pub const fn ilog2(self) -> u32 {
+                    match self.checked_ilog2() {
+                        Some(v) => v,
+                        None => crate::panicking::panic("argument of integer logarithm must be positive"),
+                    }
+                }
+                #[inline] pub const fn ilog10(self) -> u32 {
+                    match self.checked_ilog10() {
+                        Some(v) => v,
+                        None => crate::panicking::panic("argument of integer logarithm must be positive"),
+                    }
+                }
+                #[inline] pub const fn ilog(self, base: Self) -> u32 {
+                    if self == 0 {
+                        crate::panicking::panic("argument of integer logarithm must be positive");
+                    }
+                    if base < 2 {
+                        crate::panicking::panic("base of integer logarithm must be at least 2");
+                    }
+                    match self.checked_ilog(base) {
+                        Some(v) => v,
+                        None => 0,
+                    }
                 }
                 #[inline] pub const fn saturating_add(self, rhs: Self) -> Self { intrinsics::saturating_add(self, rhs) }
                 #[inline] pub const fn saturating_sub(self, rhs: Self) -> Self { intrinsics::saturating_sub(self, rhs) }
@@ -1164,7 +1227,7 @@ mod vel_prim_impls {
         ($t:ty, $u:ty, $bits:expr, $bytes:expr) => {
             impl $t {
                 pub const MIN: $t = ((1 as $u) << ($bits - 1)) as $t;
-                pub const MAX: $t = !Self::MIN;
+                pub const MAX: $t = !(((1 as $u) << ($bits - 1)) as $t);
                 pub const BITS: u32 = $bits;
 
                 #[inline]
@@ -1193,17 +1256,21 @@ mod vel_prim_impls {
                 #[inline] pub const fn is_positive(self) -> bool { self > 0 }
                 #[inline] pub const fn is_negative(self) -> bool { self < 0 }
                 #[inline] pub const fn wrapping_add(self, rhs: Self) -> Self { intrinsics::wrapping_add(self, rhs) }
+                #[inline] pub const fn wrapping_add_unsigned(self, rhs: $u) -> Self { (self as $u).wrapping_add(rhs) as Self }
                 #[inline] pub const fn wrapping_sub(self, rhs: Self) -> Self { intrinsics::wrapping_sub(self, rhs) }
+                #[inline] pub const fn wrapping_sub_unsigned(self, rhs: $u) -> Self { (self as $u).wrapping_sub(rhs) as Self }
                 #[inline] pub const fn wrapping_mul(self, rhs: Self) -> Self { intrinsics::wrapping_mul(self, rhs) }
                 #[inline] pub const fn wrapping_div(self, rhs: Self) -> Self { self.overflowing_div(rhs).0 }
                 #[inline] pub const fn wrapping_rem(self, rhs: Self) -> Self { self.overflowing_rem(rhs).0 }
                 #[inline] pub const fn wrapping_neg(self) -> Self { (0 as Self).wrapping_sub(self) }
                 #[inline] pub const fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_neg() } else { self } }
-                #[inline] pub const fn wrapping_shl(self, rhs: u32) -> Self { self << (rhs & (Self::BITS - 1)) }
-                #[inline] pub const fn wrapping_shr(self, rhs: u32) -> Self { self >> (rhs & (Self::BITS - 1)) }
+                #[inline] pub const fn wrapping_shl(self, rhs: u32) -> Self { self << (rhs & (($bits as u32) - 1)) }
+                #[inline] pub const fn wrapping_shr(self, rhs: u32) -> Self { self >> (rhs & (($bits as u32) - 1)) }
                 #[inline] pub const fn overflowing_add(self, rhs: Self) -> (Self, bool) { intrinsics::add_with_overflow(self, rhs) }
                 #[inline] pub const fn overflowing_sub(self, rhs: Self) -> (Self, bool) { intrinsics::sub_with_overflow(self, rhs) }
                 #[inline] pub const fn overflowing_mul(self, rhs: Self) -> (Self, bool) { intrinsics::mul_with_overflow(self, rhs) }
+                #[inline] pub const fn overflowing_shl(self, rhs: u32) -> (Self, bool) { (self.wrapping_shl(rhs), rhs >= ($bits as u32)) }
+                #[inline] pub const fn overflowing_shr(self, rhs: u32) -> (Self, bool) { (self.wrapping_shr(rhs), rhs >= ($bits as u32)) }
                 #[inline] pub const fn overflowing_div(self, rhs: Self) -> (Self, bool) {
                     if self == Self::MIN && rhs == -1 { (Self::MIN, true) } else { (self / rhs, false) }
                 }
@@ -1225,6 +1292,12 @@ mod vel_prim_impls {
                     let (v, ov) = self.overflowing_mul(rhs);
                     if ov { None } else { Some(v) }
                 }
+                #[inline] pub const fn checked_shl(self, rhs: u32) -> Option<Self> {
+                    if rhs >= ($bits as u32) { None } else { Some(self << rhs) }
+                }
+                #[inline] pub const fn checked_shr(self, rhs: u32) -> Option<Self> {
+                    if rhs >= ($bits as u32) { None } else { Some(self >> rhs) }
+                }
                 #[inline] pub const fn checked_div(self, rhs: Self) -> Option<Self> {
                     if rhs == 0 || (self == Self::MIN && rhs == -1) { None } else { Some(self / rhs) }
                 }
@@ -1236,6 +1309,39 @@ mod vel_prim_impls {
                 }
                 #[inline] pub const fn checked_abs(self) -> Option<Self> {
                     if self == Self::MIN { None } else { Some(self.abs()) }
+                }
+                #[inline] pub const fn checked_ilog2(self) -> Option<u32> {
+                    if self <= 0 { None } else { (self as $u).checked_ilog2() }
+                }
+                #[inline] pub const fn checked_ilog10(self) -> Option<u32> {
+                    if self <= 0 { None } else { (self as $u).checked_ilog10() }
+                }
+                #[inline] pub const fn checked_ilog(self, base: Self) -> Option<u32> {
+                    if self <= 0 || base < 2 { None } else { (self as $u).checked_ilog(base as $u) }
+                }
+                #[inline] pub const fn ilog2(self) -> u32 {
+                    match self.checked_ilog2() {
+                        Some(v) => v,
+                        None => crate::panicking::panic("argument of integer logarithm must be positive"),
+                    }
+                }
+                #[inline] pub const fn ilog10(self) -> u32 {
+                    match self.checked_ilog10() {
+                        Some(v) => v,
+                        None => crate::panicking::panic("argument of integer logarithm must be positive"),
+                    }
+                }
+                #[inline] pub const fn ilog(self, base: Self) -> u32 {
+                    if self <= 0 {
+                        crate::panicking::panic("argument of integer logarithm must be positive");
+                    }
+                    if base < 2 {
+                        crate::panicking::panic("base of integer logarithm must be at least 2");
+                    }
+                    match self.checked_ilog(base) {
+                        Some(v) => v,
+                        None => 0,
+                    }
                 }
                 #[inline] pub const fn saturating_add(self, rhs: Self) -> Self { intrinsics::saturating_add(self, rhs) }
                 #[inline] pub const fn saturating_sub(self, rhs: Self) -> Self { intrinsics::saturating_sub(self, rhs) }
@@ -1344,6 +1450,8 @@ mod vel_prim_impls {
         #[inline] pub const fn is_ascii_alphabetic(&self) -> bool {
             (*self >= b'a' && *self <= b'z') || (*self >= b'A' && *self <= b'Z')
         }
+        #[inline] pub const fn is_ascii_lowercase(&self) -> bool { *self >= b'a' && *self <= b'z' }
+        #[inline] pub const fn is_ascii_uppercase(&self) -> bool { *self >= b'A' && *self <= b'Z' }
         #[inline] pub const fn is_ascii_digit(&self) -> bool { *self >= b'0' && *self <= b'9' }
         #[inline] pub const fn is_ascii_alphanumeric(&self) -> bool {
             self.is_ascii_alphabetic() || self.is_ascii_digit()

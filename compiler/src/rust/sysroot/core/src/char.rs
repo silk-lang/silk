@@ -93,6 +93,61 @@ impl TryFrom<u32> for char {
     }
 }
 
+/// Error returned when converting a `char` to an integer fails.
+pub struct TryFromCharError(pub(crate) ());
+
+impl Clone for TryFromCharError {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl Copy for TryFromCharError {}
+impl PartialEq for TryFromCharError {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TryFromCharError {}
+impl fmt::Debug for TryFromCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TryFromCharError").finish()
+    }
+}
+impl fmt::Display for TryFromCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("converted character out of range for target type")
+    }
+}
+impl crate::error::Error for TryFromCharError {}
+
+impl TryFrom<char> for u8 {
+    type Error = TryFromCharError;
+    #[inline]
+    fn try_from(c: char) -> Result<u8, TryFromCharError> {
+        let code = c as u32;
+        if code <= 0xFF {
+            Ok(code as u8)
+        } else {
+            Err(TryFromCharError(()))
+        }
+    }
+}
+
+impl TryFrom<char> for u16 {
+    type Error = TryFromCharError;
+    #[inline]
+    fn try_from(c: char) -> Result<u16, TryFromCharError> {
+        let code = c as u32;
+        if code <= 0xFFFF {
+            Ok(code as u16)
+        } else {
+            Err(TryFromCharError(()))
+        }
+    }
+}
+
 /// An error which can be returned when parsing a char.
 pub struct ParseCharError {
     kind: CharErrorKind,
