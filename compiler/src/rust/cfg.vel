@@ -1,0 +1,781 @@
+//! Conditional compilation environment and `#[cfg(...)]` / `#[cfg_attr(...)]` evaluator (`rust.cfg`).
+import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
+import rust.options { CrateType, OptLevel, PanicStrategy, RustOptions }
+import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.token { DelimKind, Token, TokenArena, TokenKind, TokenStream, TtId, TtKind }
+import semantic.target { Id as TargetId, Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+
+/// One active `cfg` predicate entry (`key` or `key = "value"`).
+pub owned struct CfgEntry {
+  pub key: ByteBuf,
+  pub value: Option<ByteBuf>,
+};
+
+/// Active conditional compilation environment for a crate compilation.
+pub owned struct CfgEnv {
+  _alloc: AllocRef,
+  pub entries: Vec<CfgEntry>,
+};
+
+/// Result of evaluating `#[cfg_attr(pred, attr1, attr2, ...)]`.
+pub owned struct CfgAttrOutcome {
+  pub matched: bool,
+  pub attrs: Vec<TokenStream>,
+};
+
+/// Arena-allocated structured `cfg` predicate AST.
+pub type CfgNodeId = u32;
+pub const NO_CFG_NODE: CfgNodeId = ~0u32;
+
+pub enum CfgNodeKind : u8 {
+  Flag,
+  KeyValue,
+  BoolLit,
+  All,
+  Any,
+  Not,
+};
+
+pub struct CfgNode {
+  pub kind: CfgNodeKind,
+  pub key: SymbolId,
+  pub valueStart: u32,
+  pub valueLen: u32,
+  pub boolVal: bool,
+  pub childStart: u32,
+  pub childLen: u32,
+  pub span: Span,
+};
+
+pub owned struct CfgArena {
+  _alloc: AllocRef,
+  pub nodes: Vec<CfgNode>,
+  pub children: Vec<CfgNodeId>,
+  pub strings: ByteBuf,
+};
+
+impl CfgArena {
+  pub fn new(a: AllocRef) -> CfgArena {
+    return CfgArena {
+      ._alloc = a,
+      .nodes = Vec<CfgNode>.new(a),
+      .children = Vec<CfgNodeId>.new(a),
+      .strings = ByteBuf.new(a),
+    };
+  }
+
+  pub fn addFlag(self: &mut Self, key: SymbolId, span: Span) -> Result<CfgNodeId, AllocError> {
+    const id := @cast<CfgNodeId>(self.nodes.len());
+    try self.nodes.push(CfgNode {
+      .kind = CfgNodeKind.Flag,
+      .key = key,
+      .valueStart = 0,
+      .valueLen = 0,
+      .boolVal = false,
+      .childStart = 0,
+      .childLen = 0,
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  pub fn addKeyValue(
+    self: &mut Self,
+    key: SymbolId,
+    val: &[u8],
+    span: Span,
+  ) -> Result<CfgNodeId, AllocError> {
+    const start := @cast<u32>(self.strings.len());
+    try self.strings.pushBytes(val);
+    const id := @cast<CfgNodeId>(self.nodes.len());
+    try self.nodes.push(CfgNode {
+      .kind = CfgNodeKind.KeyValue,
+      .key = key,
+      .valueStart = start,
+      .valueLen = @cast<u32>(val.len),
+      .boolVal = false,
+      .childStart = 0,
+      .childLen = 0,
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  pub fn addBool(self: &mut Self, value: bool, span: Span) -> Result<CfgNodeId, AllocError> {
+    const id := @cast<CfgNodeId>(self.nodes.len());
+    try self.nodes.push(CfgNode {
+      .kind = CfgNodeKind.BoolLit,
+      .key = NO_SYMBOL,
+      .valueStart = 0,
+      .valueLen = 0,
+      .boolVal = value,
+      .childStart = 0,
+      .childLen = 0,
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  pub fn addList(
+    self: &mut Self,
+    kind: CfgNodeKind,
+    elems: &[CfgNodeId],
+    span: Span,
+  ) -> Result<CfgNodeId, AllocError> {
+    const start := @cast<u32>(self.children.len());
+    try self.children.pushSlice(elems);
+    const id := @cast<CfgNodeId>(self.nodes.len());
+    try self.nodes.push(CfgNode {
+      .kind = kind,
+      .key = NO_SYMBOL,
+      .valueStart = 0,
+      .valueLen = 0,
+      .boolVal = false,
+      .childStart = start,
+      .childLen = @cast<u32>(elems.len),
+      .span = span,
+    });
+    return .Ok(id);
+  }
+
+  pub fn addNot(self: &mut Self, inner: CfgNodeId, span: Span) -> Result<CfgNodeId, AllocError> {
+    arr: [1]CfgNodeId = { inner };
+    return self.addList(CfgNodeKind.Not, arr[0..1], span);
+  }
+
+  pub fn evalNode(self: &Self, env: &CfgEnv, interner: &IdentInterner, id: CfgNodeId) -> bool {
+    if (id == NO_CFG_NODE) {
+      return false;
+    }
+    const n := self.nodes.asSlice()[@cast<usize>(id)];
+    return match n.kind {
+      CfgNodeKind.BoolLit => n.boolVal,
+      CfgNodeKind.Flag => env.hasFlag(interner.resolve(n.key)),
+      CfgNodeKind.KeyValue => {
+        const lo := @cast<usize>(n.valueStart);
+        const hi := lo + @cast<usize>(n.valueLen);
+        const val := self.strings.asBytes()[lo..hi];
+        env.hasKeyValue(interner.resolve(n.key), val)
+      },
+      CfgNodeKind.Not => {
+        const child := self.children.asSlice()[@cast<usize>(n.childStart)];
+        !self.evalNode(env, interner, child)
+      },
+      CfgNodeKind.All => {
+        const allKids := self.children.asSlice();
+        ok := true;
+        for (i: u32 = 0; i < n.childLen; i++) {
+          if (!self.evalNode(env, interner, allKids[@cast<usize>(n.childStart + i)])) {
+            ok = false;
+            break;
+          }
+        }
+        ok
+      },
+      CfgNodeKind.Any => {
+        const allKids := self.children.asSlice();
+        ok := false;
+        for (i: u32 = 0; i < n.childLen; i++) {
+          if (self.evalNode(env, interner, allKids[@cast<usize>(n.childStart + i)])) {
+            ok = true;
+            break;
+          }
+        }
+        ok
+      },
+    };
+  }
+}
+
+fn rustOsName(target: &SemTarget) -> str<'static> {
+  return match target.id() {
+    TargetId.Aarch64AppleDarwin => "macos",
+    TargetId.X8664AppleDarwin => "macos",
+    TargetId.Aarch64UnknownLinuxGnu => "linux",
+    TargetId.X8664UnknownLinuxGnu => "linux",
+    TargetId.X8664PcWindowsMsvc => "windows",
+    TargetId.Wasm32Wasip1 => "wasi",
+    TargetId.Wasm32Wasip2 => "wasi",
+    TargetId.Wasm32UnknownUnknown => "none",
+    TargetId.Wasm64UnknownUnknown => "none",
+  };
+}
+
+fn rustEnvName(target: &SemTarget, tripleOverride: &[u8]) -> str<'static> {
+  if (tripleOverride.len > 0) {
+    if (text.endsWith(tripleOverride, "-musl")) {
+      return "musl";
+    }
+    if (text.endsWith(tripleOverride, "-gnu")) {
+      return "gnu";
+    }
+    if (text.endsWith(tripleOverride, "-msvc")) {
+      return "msvc";
+    }
+  }
+  return match target.id() {
+    TargetId.Aarch64UnknownLinuxGnu => "gnu",
+    TargetId.X8664UnknownLinuxGnu => "gnu",
+    TargetId.X8664PcWindowsMsvc => "msvc",
+    _ => "",
+  };
+}
+
+fn rustVendorName(target: &SemTarget) -> str<'static> {
+  return match target.id() {
+    TargetId.Aarch64AppleDarwin => "apple",
+    TargetId.X8664AppleDarwin => "apple",
+    TargetId.X8664PcWindowsMsvc => "pc",
+    _ => "unknown",
+  };
+}
+
+impl CfgEnv {
+  /// Creates an empty [`CfgEnv`].
+  pub fn new(a: AllocRef) -> CfgEnv {
+    return CfgEnv {
+      ._alloc = a,
+      .entries = Vec<CfgEntry>.new(a),
+    };
+  }
+
+  /// Adds a bare configuration flag (e.g. `unix`, `test`, `debug_assertions`).
+  pub fn addFlag(self: &mut Self, key: &[u8]) -> Result<bool, AllocError> {
+    if (self.hasFlag(key)) {
+      return .Ok(true);
+    }
+    kBuf := try ByteBuf.fromSlice(self._alloc, key);
+    entry := CfgEntry { .key = kBuf, .value = Option<ByteBuf>.None };
+    try self.entries.push(entry);
+    return .Ok(true);
+  }
+
+  /// Adds a `key = "value"` configuration predicate (allows multiple values per key).
+  pub fn addKeyValue(self: &mut Self, key: &[u8], value: &[u8]) -> Result<bool, AllocError> {
+    if (self.hasKeyValue(key, value)) {
+      return .Ok(true);
+    }
+    kBuf := try ByteBuf.fromSlice(self._alloc, key);
+    vBuf := try ByteBuf.fromSlice(self._alloc, value);
+    entry := CfgEntry { .key = kBuf, .value = Option<ByteBuf>.Some(vBuf) };
+    try self.entries.push(entry);
+    return .Ok(true);
+  }
+
+  /// Removes a bare flag `key` if present.
+  pub fn removeFlag(self: &mut Self, key: &[u8]) {
+    i: usize = 0;
+    while (i < self.entries.len()) {
+      const e := &self.entries.asSlice()[i];
+      isBare := match &e.value {
+        .None => true,
+        .Some(_) => false,
+      };
+      if (isBare && text.eq(e.key.asBytes(), key)) {
+        _ := self.entries.swapRemove(i);
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  /// Removes a `(key, value)` entry if present.
+  pub fn removeKeyValue(self: &mut Self, key: &[u8], value: &[u8]) {
+    i: usize = 0;
+    while (i < self.entries.len()) {
+      const e := &self.entries.asSlice()[i];
+      matched := false;
+      if (text.eq(e.key.asBytes(), key)) {
+        match &e.value {
+          .Some(v) => {
+            if (text.eq(v.asBytes(), value)) {
+              matched = true;
+            }
+          },
+          .None => {},
+        };
+      }
+      if (matched) {
+        _ := self.entries.swapRemove(i);
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  /// Checks whether a bare flag `#[cfg(key)]` is set.
+  pub fn hasFlag(self: &Self, key: &[u8]) -> bool {
+    const sl := self.entries.asSlice();
+    for (i: usize = 0; i < sl.len; i++) {
+      const isBare := match &sl[i].value {
+        .None => true,
+        .Some(_) => false,
+      };
+      if (isBare && text.eq(sl[i].key.asBytes(), key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Checks whether `#[cfg(key = "value")]` is set.
+  pub fn hasKeyValue(self: &Self, key: &[u8], value: &[u8]) -> bool {
+    const sl := self.entries.asSlice();
+    for (i: usize = 0; i < sl.len; i++) {
+      if (text.eq(sl[i].key.asBytes(), key)) {
+        match &sl[i].value {
+          .Some(v) => {
+            if (text.eq(v.asBytes(), value)) {
+              return true;
+            }
+          },
+          .None => {},
+        };
+      }
+    }
+    return false;
+  }
+
+  /// Builds a complete [`CfgEnv`] from [`RustOptions`] and a target description.
+  pub fn fromOptions(
+    a: AllocRef,
+    opts: &RustOptions,
+    defaultTarget: &SemTarget,
+  ) -> Result<CfgEnv, AllocError> {
+    env := CfgEnv.new(a);
+    resolvedTarget := *defaultTarget;
+    tripleBytes: &[u8] = "";
+    match &opts.targetTriple {
+      .Some(tName) => {
+        tripleBytes = tName.asBytes();
+        match SemTarget.resolve(tName.asStr()) {
+          .Some(found) => { resolvedTarget = found; },
+          .None => {
+            if (text.eq(tripleBytes, "x86_64-unknown-linux-musl")) {
+              resolvedTarget = SemTarget.forId(TargetId.X8664UnknownLinuxGnu);
+            } else if (text.eq(tripleBytes, "aarch64-unknown-linux-musl")) {
+              resolvedTarget = SemTarget.forId(TargetId.Aarch64UnknownLinuxGnu);
+            } else if (text.eq(tripleBytes, "x86_64-pc-windows-gnu")) {
+              resolvedTarget = SemTarget.forId(TargetId.X8664PcWindowsMsvc);
+            }
+          },
+        };
+      },
+      .None => {},
+    };
+
+    const arch := resolvedTarget.architecture();
+    const os := rustOsName(&resolvedTarget);
+    const tenv := rustEnvName(&resolvedTarget, tripleBytes);
+    const vendor := rustVendorName(&resolvedTarget);
+    const ptrWidth: str = (resolvedTarget.pointerBits() == 32u32) ? "32" : "64";
+
+    _ := try env.addKeyValue("target_arch", arch);
+    _ := try env.addKeyValue("target_os", os);
+    _ := try env.addKeyValue("target_env", tenv);
+    _ := try env.addKeyValue("target_abi", "");
+    _ := try env.addKeyValue("target_vendor", vendor);
+    _ := try env.addKeyValue("target_endian", "little");
+    _ := try env.addKeyValue("target_pointer_width", ptrWidth);
+
+    if (text.eq(os, "linux") || text.eq(os, "macos")) {
+      _ := try env.addKeyValue("target_family", "unix");
+      _ := try env.addFlag("unix");
+    } else if (text.eq(os, "windows")) {
+      _ := try env.addKeyValue("target_family", "windows");
+      _ := try env.addFlag("windows");
+    } else if (text.eq(arch, "wasm32") || text.eq(arch, "wasm64")) {
+      _ := try env.addKeyValue("target_family", "wasm");
+    }
+
+    _ := try env.addKeyValue("target_has_atomic", "8");
+    _ := try env.addKeyValue("target_has_atomic", "16");
+    _ := try env.addKeyValue("target_has_atomic", "32");
+    if (resolvedTarget.pointerBits() == 64u32) {
+      _ := try env.addKeyValue("target_has_atomic", "64");
+    }
+    _ := try env.addKeyValue("target_has_atomic", "ptr");
+
+    // Baseline target features
+    if (text.eq(arch, "x86_64")) {
+      _ := try env.addKeyValue("target_feature", "fxsr");
+      _ := try env.addKeyValue("target_feature", "sse");
+      _ := try env.addKeyValue("target_feature", "sse2");
+    } else if (text.eq(arch, "aarch64")) {
+      _ := try env.addKeyValue("target_feature", "neon");
+    }
+
+    // Apply -C target-feature=+foo,-bar overrides
+    const feats := opts.targetFeatures.asSlice();
+    for (i: usize = 0; i < feats.len; i++) {
+      const f := feats[i].asBytes();
+      if (f.len >= 2 && f[0] == '+') {
+        _ := try env.addKeyValue("target_feature", f[1..f.len]);
+      } else if (f.len >= 2 && f[0] == '-') {
+        env.removeKeyValue("target_feature", f[1..f.len]);
+      } else if (f.len > 0) {
+        _ := try env.addKeyValue("target_feature", f);
+      }
+    }
+
+    if (opts.hasDebugAssertions()) {
+      _ := try env.addFlag("debug_assertions");
+    }
+    if (opts.isTest) {
+      _ := try env.addFlag("test");
+    }
+    if (opts.hasCrateType(CrateType.ProcMacro)) {
+      _ := try env.addFlag("proc_macro");
+    }
+    panicVal: str = "unwind";
+    match opts.panicStrategy {
+      .Some(p) => {
+        if (p == PanicStrategy.Abort) {
+          panicVal = "abort";
+        }
+      },
+      .None => {},
+    };
+    _ := try env.addKeyValue("panic", panicVal);
+
+    // User `--cfg` flags (including `--cfg feature="foo"`)
+    const userCfgs := opts.cfgFlags.asSlice();
+    for (i: usize = 0; i < userCfgs.len; i++) {
+      const cf := &userCfgs[i];
+      match &cf.value {
+        .Some(v) => {
+          _ := try env.addKeyValue(cf.key.asBytes(), v.asBytes());
+        },
+        .None => {
+          _ := try env.addFlag(cf.key.asBytes());
+        },
+      };
+    }
+
+    return .Ok(env);
+  }
+}
+
+fn emitCfgError(diags: &mut DiagBag, a: AllocRef, span: Span, msg: &[u8]) -> Result<bool, AllocError> {
+  d := try Diag.create(a, DiagLevel.Error, DiagCode.CfgInvalidPredicate, span, msg);
+  return diags.emit(d);
+}
+
+fn extractLitString(
+  a: AllocRef,
+  tokens: &TokenArena,
+  tok: Token,
+  smOpt: Option<&SourceMap>,
+) -> Result<Option<ByteBuf>, AllocError> {
+  if (tok.kind != TokenKind.StrLit && tok.kind != TokenKind.RawStrLit) {
+    return .Ok(.None);
+  }
+  if (tok.kind == TokenKind.StrLit && tok.dataLen > 0) {
+    const decoded := tokens.dataSlice(tok.dataStart, tok.dataLen);
+    if (decoded.len == @cast<usize>(tok.dataLen)) {
+      return .Ok(.Some(try ByteBuf.fromSlice(a, decoded)));
+    }
+  }
+  const raw := match smOpt {
+    .Some(sm) => sm.spanText(tok.span),
+    .None => {
+      if (tok.dataLen > 0) {
+        return .Ok(.Some(try ByteBuf.fromSlice(a, tokens.dataSlice(tok.dataStart, tok.dataLen))));
+      }
+      return .Ok(.Some(ByteBuf.new(a)));
+    },
+  };
+  if (tok.kind == TokenKind.RawStrLit) {
+    // Strip leading r#* " and trailing " #*
+    i: usize = 0;
+    if (i < raw.len && raw[i] == 'r') {
+      i += 1;
+    }
+    hashes: usize = 0;
+    while (i < raw.len && raw[i] == '#') {
+      hashes += 1;
+      i += 1;
+    }
+    if (i < raw.len && raw[i] == '"' && raw.len >= i + 1 + 1 + hashes) {
+      const start := i + 1;
+      const end := raw.len - 1 - hashes;
+      if (end >= start) {
+        return .Ok(.Some(try ByteBuf.fromSlice(a, raw[start..end])));
+      }
+    }
+    return .Ok(.None);
+  }
+  // Regular string literal `"..."`
+  if (raw.len >= 2 && raw[0] == '"' && raw[raw.len - 1] == '"') {
+    const inner := raw[1..(raw.len - 1)];
+    out := try ByteBuf.withCapacity(a, inner.len);
+    idx: usize = 0;
+    while (idx < inner.len) {
+      if (inner[idx] == '\\' && idx + 1 < inner.len) {
+        idx += 1;
+        const esc := inner[idx];
+        if (esc == 'n') { try out.push('\n'); }
+        else if (esc == 'r') { try out.push('\r'); }
+        else if (esc == 't') { try out.push('\t'); }
+        else if (esc == '0') { try out.push(0); }
+        else { try out.push(esc); }
+      } else {
+        try out.push(inner[idx]);
+      }
+      idx += 1;
+    }
+    return .Ok(.Some(out));
+  }
+  return .Ok(.None);
+}
+
+fn evalMetaItem(
+  a: AllocRef,
+  env: &CfgEnv,
+  interner: &IdentInterner,
+  tokens: &TokenArena,
+  nodes: &[TtId],
+  cursor: &mut usize,
+  diags: &mut DiagBag,
+  smOpt: Option<&SourceMap>,
+  attrSpan: Span,
+) -> Result<Option<bool>, AllocError> {
+  if (*cursor >= nodes.len) {
+    _ := try emitCfgError(diags, a, attrSpan, "expected configuration predicate");
+    return .Ok(.None);
+  }
+  const headId := nodes[*cursor];
+  const headNode := tokens.nodes.asSlice()[@cast<usize>(headId)];
+  if (headNode.kind != TtKind.Leaf || headNode.tokenIndex == ~0u32) {
+    _ := try emitCfgError(diags, a, headNode.span, "expected identifier in configuration predicate");
+    return .Ok(.None);
+  }
+  const headTok := tokens.tokens.asSlice()[@cast<usize>(headNode.tokenIndex)];
+  *cursor += 1;
+
+  if (headTok.kind == TokenKind.KwTrue) {
+    return .Ok(.Some(true));
+  }
+  if (headTok.kind == TokenKind.KwFalse) {
+    return .Ok(.Some(false));
+  }
+  if (!headTok.isIdent()) {
+    _ := try emitCfgError(diags, a, headTok.span, "expected identifier in configuration predicate");
+    return .Ok(.None);
+  }
+
+  const keySym := headTok.sym;
+  const wk := &interner.wk;
+  const keyName := interner.resolve(keySym);
+
+  // Look ahead for `(...)` or `= "..."`
+  if (*cursor < nodes.len) {
+    const nextId := nodes[*cursor];
+    const nextNode := tokens.nodes.asSlice()[@cast<usize>(nextId)];
+    if (nextNode.kind == TtKind.Delimited && nextNode.delim == DelimKind.Paren) {
+      *cursor += 1;
+      const innerNodes := tokens.groupChildren(nextId);
+      if (keySym == wk.cfgNot) {
+        if (innerNodes.len == 0) {
+          _ := try emitCfgError(diags, a, nextNode.span, "`not(...)` predicate requires 1 argument");
+          return .Ok(.None);
+        }
+        innerCur: usize = 0;
+        const valOpt := try evalMetaItem(a, env, interner, tokens, innerNodes, &mut innerCur, diags, smOpt, nextNode.span);
+        const val := match valOpt {
+          .Some(v) => v,
+          .None => { return .Ok(.None); },
+        };
+        // Optional trailing comma inside `not(pred,)`
+        if (innerCur < innerNodes.len) {
+          const tNode := tokens.nodes.asSlice()[@cast<usize>(innerNodes[innerCur])];
+          if (tNode.kind == TtKind.Leaf && tNode.tokenIndex != ~0u32) {
+            const tTok := tokens.tokens.asSlice()[@cast<usize>(tNode.tokenIndex)];
+            if (tTok.kind == TokenKind.Comma && innerCur + 1 == innerNodes.len) {
+              return .Ok(.Some(!val));
+            }
+          }
+          _ := try emitCfgError(diags, a, nextNode.span, "`not(...)` takes exactly 1 configuration predicate");
+          return .Ok(.None);
+        }
+        return .Ok(.Some(!val));
+      }
+
+      if (keySym == wk.cfgAll || keySym == wk.cfgAny) {
+        const isAll := keySym == wk.cfgAll;
+        result := isAll;
+        innerCur: usize = 0;
+        while (innerCur < innerNodes.len) {
+          const itemOpt := try evalMetaItem(a, env, interner, tokens, innerNodes, &mut innerCur, diags, smOpt, nextNode.span);
+          const itemVal := match itemOpt {
+            .Some(v) => v,
+            .None => { return .Ok(.None); },
+          };
+          if (isAll) {
+            result = result && itemVal;
+          } else {
+            result = result || itemVal;
+          }
+          if (innerCur < innerNodes.len) {
+            const sepNode := tokens.nodes.asSlice()[@cast<usize>(innerNodes[innerCur])];
+            if (sepNode.kind != TtKind.Leaf || sepNode.tokenIndex == ~0u32) {
+              _ := try emitCfgError(diags, a, sepNode.span, "expected `,` between cfg predicates");
+              return .Ok(.None);
+            }
+            const sepTok := tokens.tokens.asSlice()[@cast<usize>(sepNode.tokenIndex)];
+            if (sepTok.kind != TokenKind.Comma) {
+              _ := try emitCfgError(diags, a, sepTok.span, "expected `,` between cfg predicates");
+              return .Ok(.None);
+            }
+            innerCur += 1;
+          }
+        }
+        return .Ok(.Some(result));
+      }
+
+      _ := try emitCfgError(diags, a, headTok.span, "unknown cfg predicate combinator");
+      return .Ok(.None);
+    }
+
+    if (nextNode.kind == TtKind.Leaf && nextNode.tokenIndex != ~0u32) {
+      const nextTok := tokens.tokens.asSlice()[@cast<usize>(nextNode.tokenIndex)];
+      if (nextTok.kind == TokenKind.Eq) {
+        *cursor += 1;
+        if (*cursor >= nodes.len) {
+          _ := try emitCfgError(diags, a, nextTok.span, "expected string literal after `=` in cfg predicate");
+          return .Ok(.None);
+        }
+        const rhsId := nodes[*cursor];
+        const rhsNode := tokens.nodes.asSlice()[@cast<usize>(rhsId)];
+        if (rhsNode.kind != TtKind.Leaf || rhsNode.tokenIndex == ~0u32) {
+          _ := try emitCfgError(diags, a, rhsNode.span, "expected string literal in cfg predicate");
+          return .Ok(.None);
+        }
+        const rhsTok := tokens.tokens.asSlice()[@cast<usize>(rhsNode.tokenIndex)];
+        *cursor += 1;
+        const valOpt := try extractLitString(a, tokens, rhsTok, smOpt);
+        const valBuf := match valOpt {
+          .Some(b) => b,
+          .None => {
+            _ := try emitCfgError(diags, a, rhsTok.span, "cfg key-value requires a string literal");
+            return .Ok(.None);
+          },
+        };
+        return .Ok(.Some(env.hasKeyValue(keyName, valBuf.asBytes())));
+      }
+    }
+  }
+
+  return .Ok(.Some(env.hasFlag(keyName)));
+}
+
+/// Evaluates the token stream inside `#[cfg(<stream>)]` using `env`.
+pub fn evalCfg(
+  a: AllocRef,
+  env: &CfgEnv,
+  interner: &IdentInterner,
+  tokens: &TokenArena,
+  stream: TokenStream,
+  diags: &mut DiagBag,
+  smOpt: Option<&SourceMap>,
+  attrSpan: Span,
+) -> Result<bool, AllocError> {
+  const nodes := tokens.streamNodes(stream);
+  if (nodes.len == 0) {
+    _ := try emitCfgError(diags, a, attrSpan, "empty `#[cfg(...)]` predicate");
+    return .Ok(false);
+  }
+  cursor: usize = 0;
+  const resOpt := try evalMetaItem(a, env, interner, tokens, nodes, &mut cursor, diags, smOpt, attrSpan);
+  const res := match resOpt {
+    .Some(v) => v,
+    .None => { return .Ok(false); },
+  };
+  if (cursor < nodes.len) {
+    const trailing := tokens.nodes.asSlice()[@cast<usize>(nodes[cursor])];
+    if (trailing.kind == TtKind.Leaf && trailing.tokenIndex != ~0u32) {
+      const tt := tokens.tokens.asSlice()[@cast<usize>(trailing.tokenIndex)];
+      if (tt.kind == TokenKind.Comma && cursor + 1 == nodes.len) {
+        return .Ok(res);
+      }
+    }
+    _ := try emitCfgError(diags, a, trailing.span, "unexpected trailing tokens in `#[cfg(...)]`");
+    return .Ok(false);
+  }
+  return .Ok(res);
+}
+
+/// Evaluates `#[cfg_attr(<stream>)]` and splits emitted attributes when the predicate matches.
+pub fn evalCfgAttr(
+  a: AllocRef,
+  env: &CfgEnv,
+  interner: &IdentInterner,
+  tokens: &mut TokenArena,
+  stream: TokenStream,
+  diags: &mut DiagBag,
+  smOpt: Option<&SourceMap>,
+  attrSpan: Span,
+) -> Result<CfgAttrOutcome, AllocError> {
+  attrs := Vec<TokenStream>.new(a);
+  nodesCopy := Vec<TtId>.new(a);
+  try nodesCopy.pushSlice(tokens.streamNodes(stream));
+  const nodes := nodesCopy.asSlice();
+  if (nodes.len == 0) {
+    _ := try emitCfgError(diags, a, attrSpan, "empty `#[cfg_attr(...)]`");
+    return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs });
+  }
+  cursor: usize = 0;
+  const predOpt := try evalMetaItem(a, env, interner, tokens, nodes, &mut cursor, diags, smOpt, attrSpan);
+  const pred := match predOpt {
+    .Some(v) => v,
+    .None => { return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs }); },
+  };
+  if (cursor >= nodes.len) {
+    _ := try emitCfgError(diags, a, attrSpan, "expected `,` after predicate in `#[cfg_attr(...)]`");
+    return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs });
+  }
+  const sepNode := tokens.nodes.asSlice()[@cast<usize>(nodes[cursor])];
+  if (sepNode.kind != TtKind.Leaf || sepNode.tokenIndex == ~0u32) {
+    _ := try emitCfgError(diags, a, sepNode.span, "expected `,` after predicate in `#[cfg_attr(...)]`");
+    return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs });
+  }
+  const sepTok := tokens.tokens.asSlice()[@cast<usize>(sepNode.tokenIndex)];
+  if (sepTok.kind != TokenKind.Comma) {
+    _ := try emitCfgError(diags, a, sepTok.span, "expected `,` after predicate in `#[cfg_attr(...)]`");
+    return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs });
+  }
+  cursor += 1;
+  if (!pred) {
+    return .Ok(CfgAttrOutcome { .matched = false, .attrs = attrs });
+  }
+
+  // Split remaining top-level comma-separated attribute token streams.
+  segStart := cursor;
+  while (cursor <= nodes.len) {
+    isComma := false;
+    if (cursor < nodes.len) {
+      const curNode := tokens.nodes.asSlice()[@cast<usize>(nodes[cursor])];
+      if (curNode.kind == TtKind.Leaf && curNode.tokenIndex != ~0u32) {
+        const curTok := tokens.tokens.asSlice()[@cast<usize>(curNode.tokenIndex)];
+        if (curTok.kind == TokenKind.Comma) {
+          isComma = true;
+        }
+      }
+    }
+    if (cursor == nodes.len || isComma) {
+      if (cursor > segStart) {
+        const subStream := try tokens.makeStream(nodes[segStart..cursor]);
+        try attrs.push(subStream);
+      }
+      segStart = cursor + 1;
+    }
+    cursor += 1;
+  }
+
+  return .Ok(CfgAttrOutcome { .matched = true, .attrs = attrs });
+}

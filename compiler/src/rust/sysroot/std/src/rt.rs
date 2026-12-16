@@ -1,0 +1,14 @@
+use crate::process::Termination;
+
+#[cfg_attr(vel_rustc, lang = "start")]
+pub fn lang_start<T: Termination + 'static>(
+    main: fn() -> T,
+    argc: isize,
+    argv: *const *const u8,
+) -> isize {
+    let _ = (argc, argv);
+    match crate::panic::catch_unwind(main) {
+        Ok(res) => res.report().to_i32() as isize,
+        Err(_) => 101,
+    }
+}
