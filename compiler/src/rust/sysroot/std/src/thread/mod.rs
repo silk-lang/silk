@@ -382,11 +382,14 @@ impl Builder {
         }
         let my_thread = Thread::new(alloc_thread_id(), name.clone());
         let packet = Arc::new(Packet {
+            scope: scope_data,
             result: Mutex::new(None),
             finished: AtomicBool::new(false),
         });
 
-        if let Some(ref sd) = scope_data {
+        // Balanced by `Packet::drop`, which runs once both the thread and its
+        // join handle have released the packet (also when spawning fails).
+        if let Some(ref sd) = packet.scope {
             sd.increment_num_running_threads(false);
         }
 
@@ -394,17 +397,11 @@ impl Builder {
             f: F,
             packet: Arc<Packet<T>>,
             thread: Thread,
-            scope_data: Option<Arc<scoped::ScopeData>>,
         }
 
         extern "C" fn thread_start<F: FnOnce() -> T, T>(arg: *mut c_void) -> *mut c_void {
             let boxed = unsafe { Box::from_raw(arg as *mut StartArg<F, T>) };
-            let StartArg {
-                f,
-                packet,
-                thread,
-                scope_data,
-            } = Box::into_inner(boxed);
+            let StartArg { f, packet, thread } = Box::into_inner(boxed);
 
             #[cfg(target_os = "linux")]
             if let Some(name) = thread.name() {
@@ -430,13 +427,12 @@ impl Builder {
             set_current_thread(thread);
 
             let res = crate::panic::catch_unwind(AssertUnwindSafe(f));
-            let panicked = res.is_err();
             *packet.result.lock().unwrap() = Some(res);
             packet.finished.store(true, Ordering::Release);
-
-            if let Some(sd) = scope_data {
-                sd.decrement_num_running_threads(panicked);
-            }
+            // Release this thread's reference. If the join handle is already
+            // gone this runs `Packet::drop`, which tells the scope (if any)
+            // that the thread is done and whether its panic went unobserved.
+            drop(packet);
             ptr::null_mut()
         }
 
@@ -444,7 +440,6 @@ impl Builder {
             f,
             packet: Arc::clone(&packet),
             thread: my_thread.clone(),
-            scope_data: scope_data.clone(),
         });
         let raw_arg = Box::into_raw(start_arg);
 
@@ -455,9 +450,6 @@ impl Builder {
                 let irc = unix::pthread_attr_init(&mut attr);
                 if irc != 0 {
                     drop(Box::from_raw(raw_arg));
-                    if let Some(ref sd) = scope_data {
-                        sd.decrement_num_running_threads(false);
-                    }
                     return Err(Error::from_raw_os_error(irc));
                 }
                 let src = unix::pthread_attr_setstacksize(&mut attr, sz.max(16 * 1024));
@@ -481,9 +473,6 @@ impl Builder {
         if rc != 0 {
             unsafe {
                 drop(Box::from_raw(raw_arg));
-            }
-            if let Some(ref sd) = scope_data {
-                sd.decrement_num_running_threads(false);
             }
             return Err(Error::from_raw_os_error(rc));
         }
@@ -517,8 +506,29 @@ impl fmt::Debug for Builder {
 }
 
 struct Packet<T> {
+    scope: Option<Arc<scoped::ScopeData>>,
     result: Mutex<Option<Result<T>>>,
     finished: AtomicBool,
+}
+
+impl<T> Drop for Packet<T> {
+    fn drop(&mut self) {
+        let slot = match self.result.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // A panic payload that is still here was never taken by `join`: for a
+        // scoped thread that makes the scope itself panic.
+        let unhandled_panic = matches!(slot, Some(Err(_)));
+        // Drop the result before the scope is told the thread is done, since
+        // dropping it may still use what it borrowed from the scope.
+        if crate::panic::catch_unwind(AssertUnwindSafe(|| drop(slot.take()))).is_err() {
+            crate::process::abort();
+        }
+        if let Some(scope) = &self.scope {
+            scope.decrement_num_running_threads(unhandled_panic);
+        }
+    }
 }
 
 pub(crate) struct JoinInner<'scope, T> {
