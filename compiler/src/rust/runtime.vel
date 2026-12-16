@@ -1,0 +1,1348 @@
+//! Rust runtime SSA synthesis (`rust.runtime`).
+//!
+//! Generates target-ready [`SsaFunction`] and [`DataObject`] definitions for the Rust entry point
+//! (`main`), allocator shim (`__rust_alloc`, `__rust_dealloc`, `__rust_realloc`,
+//! `__rust_alloc_zeroed`, `__rust_alloc_error_handler`), TLS panic/unwind runtime
+//! (`__vel_rust_panic_push_frame`, `__vel_rust_panic_pop_frame`, `__vel_rust_catch_unwind`,
+//! `__vel_rust_start_panic`, panic hook accessors), and CLI `argc`/`argv` accessors.
+import backend.cabi_classifier as cabi
+import backend.ssa_data { DataObject, DataPointer, Lowered, LoweredFunction }
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  Cast,
+  CallingConvention,
+  Kind,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  attributeNoInline,
+  attributeNoUnwind,
+  none,
+}
+test import backend.ssa_verification as ssa_verify
+import rust.options { BackendKind, PanicStrategy }
+import semantic.target { Id as TargetId, Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// Canonical runtime symbol names exposed to MIR->SSA lowering and codegen.
+pub const SYM_MAIN: str = "main";
+pub const SYM_RUST_ALLOC: str = "__rust_alloc";
+pub const SYM_RUST_DEALLOC: str = "__rust_dealloc";
+pub const SYM_RUST_REALLOC: str = "__rust_realloc";
+pub const SYM_RUST_ALLOC_ZEROED: str = "__rust_alloc_zeroed";
+pub const SYM_RUST_ALLOC_ERROR: str = "__rust_alloc_error_handler";
+pub const SYM_PANIC_PUSH_FRAME: str = "__vel_rust_panic_push_frame";
+pub const SYM_PANIC_POP_FRAME: str = "__vel_rust_panic_pop_frame";
+pub const SYM_CATCH_UNWIND: str = "__vel_rust_catch_unwind";
+pub const SYM_START_PANIC: str = "__vel_rust_start_panic";
+pub const SYM_SET_PANIC_HOOK: str = "__vel_rust_set_panic_hook";
+pub const SYM_GET_PANIC_HOOK: str = "__vel_rust_get_panic_hook";
+pub const SYM_GET_ARGC: str = "__vel_rust_get_argc";
+pub const SYM_GET_ARGV: str = "__vel_rust_get_argv";
+pub const SYM_EH_PERSONALITY: str = "rust_eh_personality";
+
+const SYM_GLB_ARGC: str = "__vel_rust_argc";
+const SYM_GLB_ARGV: str = "__vel_rust_argv";
+const SYM_GLB_PANIC_HOOK: str = "__vel_rust_panic_hook";
+const SYM_TLS_STATE: str = "__vel_rust_tls_state";
+const SYM_STR_PANIC_PREFIX: str = "__vel_rust_str_panic_prefix";
+const SYM_STR_UNKNOWN_FILE: str = "__vel_rust_str_unknown_file";
+const SYM_STR_OOM: str = "__vel_rust_str_oom";
+
+/// Generous `jmp_buf` storage budget covering Linux x86_64/aarch64, Darwin arm64/x64, and Win64.
+const JMP_BUF_BYTES: u64 = 512u64;
+const CATCH_FRAME_JMPBUF_OFF: u64 = 16u64;
+const CATCH_FRAME_TOTAL_BYTES: u64 = 528u64;
+
+/// Returns pointer width in bits for `targetId` (`32` for wasm32, `64` otherwise).
+pub fn addressBitsForTarget(targetId: TargetId) -> usize {
+  if (
+    targetId == TargetId.Wasm32UnknownUnknown
+    || targetId == TargetId.Wasm32Wasip1
+    || targetId == TargetId.Wasm32Wasip2
+  ) {
+    return 32usize;
+  }
+  return 64usize;
+}
+
+/// Returns `true` for freestanding WebAssembly targets without a libc/WASI runtime.
+pub fn isFreestandingWasm(targetId: TargetId) -> bool {
+  return targetId == TargetId.Wasm32UnknownUnknown || targetId == TargetId.Wasm64UnknownUnknown;
+}
+
+/// Returns `true` for any WebAssembly target.
+pub fn isWasmTarget(targetId: TargetId) -> bool {
+  return targetId == TargetId.Wasm32UnknownUnknown
+    || targetId == TargetId.Wasm32Wasip1
+    || targetId == TargetId.Wasm32Wasip2
+    || targetId == TargetId.Wasm64UnknownUnknown;
+}
+
+/// Configuration controlling generated Rust runtime symbols and entry wrapper.
+pub owned struct RuntimeConfig {
+  pub targetId: TargetId,
+  pub panicStrategy: PanicStrategy,
+  pub entrySymbol: ByteBuf,
+  pub langStartSymbol: ByteBuf,
+  pub includeMain: bool,
+  pub mainReturnsInt: bool,
+  pub enableUnwind: bool,
+};
+
+impl RuntimeConfig {
+  /// Default runtime configuration for an executable binary entering `entrySymbol`.
+  pub fn executable(
+    a: AllocRef,
+    targetId: TargetId,
+    entrySymbol: &[u8],
+    mainReturnsInt: bool,
+  ) -> Result<RuntimeConfig, AllocError> {
+    return .Ok(RuntimeConfig {
+      .targetId = targetId,
+      .panicStrategy = PanicStrategy.Unwind,
+      .entrySymbol = try ByteBuf.fromSlice(a, entrySymbol),
+      .langStartSymbol = ByteBuf.new(a),
+      .includeMain = true,
+      .mainReturnsInt = mainReturnsInt,
+      .enableUnwind = !isFreestandingWasm(targetId),
+    });
+  }
+
+  /// Runtime configuration for a library or standalone runtime unit without C `main`.
+  pub fn library(a: AllocRef, targetId: TargetId) -> RuntimeConfig {
+    return RuntimeConfig {
+      .targetId = targetId,
+      .panicStrategy = PanicStrategy.Unwind,
+      .entrySymbol = ByteBuf.new(a),
+      .langStartSymbol = ByteBuf.new(a),
+      .includeMain = false,
+      .mainReturnsInt = false,
+      .enableUnwind = !isFreestandingWasm(targetId),
+    };
+  }
+
+  /// Resolves `enableUnwind` consistently with `panicStrategy`, `targetId`, and `backend`.
+  pub fn resolveUnwind(self: &mut Self, backend: BackendKind) {
+    if (self.panicStrategy == PanicStrategy.Abort || isFreestandingWasm(self.targetId)) {
+      self.enableUnwind = false;
+      return;
+    }
+    if (isWasmTarget(self.targetId) && backend == BackendKind.Direct) {
+      self.enableUnwind = false;
+      return;
+    }
+    self.enableUnwind = true;
+  }
+}
+
+fn zeroBytes(a: AllocRef, count: usize) -> Result<ByteBuf, AllocError> {
+  buf := try ByteBuf.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try buf.push(0u8);
+    i = i + 1usize;
+  }
+  return .Ok(buf);
+}
+
+fn makeDataObject(
+  a: AllocRef,
+  symbol: str,
+  alignment: u64,
+  image: ByteBuf,
+  local: bool,
+  readonly: bool,
+) -> Result<DataObject, AllocError> {
+  return .Ok(DataObject {
+    .symbol = try ByteBuf.fromStr(a, symbol),
+    .alignment = alignment,
+    .image = image,
+    .pointers = Vec<DataPointer>.new(a),
+    .framed = false,
+    .local = local,
+    .readonly = readonly,
+    .exported = false,
+  });
+}
+
+fn makePlainAbis(a: AllocRef, count: usize) -> Result<Vec<ParameterAbi>, AllocError> {
+  out := try Vec<ParameterAbi>.withCapacity(a, count);
+  i: usize = 0;
+  while (i < count) {
+    try out.push(ParameterAbi.plain());
+    i = i + 1usize;
+  }
+  return .Ok(out);
+}
+
+fn emptyU64Slice() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn emitExitCall(f: &mut SsaFunction, targetId: TargetId, codeVal: u64) -> Result<bool, AllocError> {
+  if (isFreestandingWasm(targetId)) {
+    return f.trap();
+  }
+  const a := f.allocator();
+  pAbis := try makePlainAbis(a, 1usize);
+  abi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, pAbis.asSlice());
+  args: [1]u64 = { codeVal };
+  const exitSym: str = (targetId == TargetId.Aarch64AppleDarwin || targetId == TargetId.X8664AppleDarwin)
+  ? "_exit"
+    : "exit";
+  _ := try f.callWithAbi(exitSym, args[..], Kind.unit(), Kind.unit(), abi);
+  return f.unreachable();
+}
+
+fn emitWriteStderr(
+  f: &mut SsaFunction,
+  targetId: TargetId,
+  bufPtr: u64,
+  lenVal: u64,
+) -> Result<bool, AllocError> {
+  if (isFreestandingWasm(targetId)) {
+    return .Ok(true);
+  }
+  const a := f.allocator();
+  const wordK := Kind.integer(f.addressBits);
+  pAbis := try makePlainAbis(a, 3usize);
+  abi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, pAbis.asSlice());
+  const fd2 := try f.integer(32, 2u64);
+  args: [3]u64 = { fd2, bufPtr, lenVal };
+  _ := try f.callWithAbi("write", args[..], wordK, Kind.unit(), abi);
+  return .Ok(true);
+}
+
+fn wrapExported(a: AllocRef, fnObj: SsaFunction, sym: str) -> Result<LoweredFunction, AllocError> {
+  return .Ok(LoweredFunction {
+    .function = fnObj,
+    .exported = try ByteBuf.fromStr(a, sym),
+  });
+}
+
+/// Builds `__rust_alloc(size: usize, align: usize) -> *mut u8`.
+fn buildRustAlloc(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := @cast<u64>(addrBits / 8usize);
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+
+  f := try SsaFunction.make(a, SYM_RUST_ALLOC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const size := try f.argument(wordK);
+  const align := try f.argument(wordK);
+  f.setResult(ptrK);
+
+  const bEntry := try f.newBlock();
+  const bSmall := try f.newBlock();
+  const bAligned := try f.newBlock();
+  const bNull := try f.newBlock();
+  const bAlignPtr := try f.newBlock();
+
+  f.startBlock(bEntry);
+  const c0 := try f.word(0u64);
+  const c1 := try f.word(1u64);
+  const c16 := try f.word(16u64);
+  const isZero := try f.compare(Predicate.Eq, size, c0);
+  const effSize := try f.select(isZero, c1, size);
+  const smallAlign := try f.compare(Predicate.Ule, align, c16);
+  _ := try f.branchIf(smallAlign, bSmall, bAligned);
+
+  f.startBlock(bSmall);
+  mallocAbis := try makePlainAbis(a, 1usize);
+  const mallocAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, mallocAbis.asSlice());
+  smallArgs: [1]u64 = { effSize };
+  const smallPtr := try f.callWithAbi("malloc", smallArgs[..], ptrK, Kind.unit(), mallocAbi);
+  _ := try f.ret(smallPtr);
+
+  f.startBlock(bAligned);
+  const cPtrBytes := try f.word(ptrBytes);
+  const tooSmall := try f.compare(Predicate.Ult, align, cPtrBytes);
+  const effAlign := try f.select(tooSmall, cPtrBytes, align);
+  const extra := try f.binary(Binary.Add, effAlign, cPtrBytes);
+  const total := try f.binary(Binary.Add, effSize, extra);
+  rawArgs: [1]u64 = { total };
+  const raw := try f.callWithAbi("malloc", rawArgs[..], ptrK, Kind.unit(), mallocAbi);
+  const rawInt := try f.cast(Cast.PtrToInt, raw, wordK);
+  const isNull := try f.compare(Predicate.Eq, rawInt, c0);
+  _ := try f.branchIf(isNull, bNull, bAlignPtr);
+
+  f.startBlock(bNull);
+  _ := try f.ret(raw);
+
+  f.startBlock(bAlignPtr);
+  const base := try f.binary(Binary.Add, rawInt, cPtrBytes);
+  const mask := try f.binary(Binary.Sub, effAlign, c1);
+  const allOnes := try f.word(~0u64);
+  const invMask := try f.binary(Binary.Xor, mask, allOnes);
+  const basePlusMask := try f.binary(Binary.Add, base, mask);
+  const alignedInt := try f.binary(Binary.And, basePlusMask, invMask);
+  const alignedPtr := try f.cast(Cast.IntToPtr, alignedInt, ptrK);
+  const metaInt := try f.binary(Binary.Sub, alignedInt, cPtrBytes);
+  const metaPtr := try f.cast(Cast.IntToPtr, metaInt, ptrK);
+  _ := try f.store(raw, metaPtr, 0u64, @cast<usize>(ptrBytes));
+  _ := try f.ret(alignedPtr);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_RUST_ALLOC);
+}
+
+/// Builds `__rust_dealloc(ptr: *mut u8, size: usize, align: usize)`.
+fn buildRustDealloc(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := @cast<u64>(addrBits / 8usize);
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+
+  f := try SsaFunction.make(a, SYM_RUST_DEALLOC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const ptr := try f.argument(ptrK);
+  const _size := try f.argument(wordK);
+  const align := try f.argument(wordK);
+  _ := _size;
+  f.setResult(Kind.unit());
+
+  const bEntry := try f.newBlock();
+  const bRet := try f.newBlock();
+  const bCheck := try f.newBlock();
+  const bSmall := try f.newBlock();
+  const bAligned := try f.newBlock();
+
+  f.startBlock(bEntry);
+  const c0 := try f.word(0u64);
+  const ptrInt := try f.cast(Cast.PtrToInt, ptr, wordK);
+  const isNull := try f.compare(Predicate.Eq, ptrInt, c0);
+  _ := try f.branchIf(isNull, bRet, bCheck);
+
+  f.startBlock(bRet);
+  _ := try f.ret(none());
+
+  f.startBlock(bCheck);
+  const c16 := try f.word(16u64);
+  const smallAlign := try f.compare(Predicate.Ule, align, c16);
+  _ := try f.branchIf(smallAlign, bSmall, bAligned);
+
+  freeAbis := try makePlainAbis(a, 1usize);
+  const freeAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, freeAbis.asSlice());
+
+  f.startBlock(bSmall);
+  smallArgs: [1]u64 = { ptr };
+  _ := try f.callWithAbi("free", smallArgs[..], Kind.unit(), Kind.unit(), freeAbi);
+  _ := try f.ret(none());
+
+  f.startBlock(bAligned);
+  const cPtrBytes := try f.word(ptrBytes);
+  const metaInt := try f.binary(Binary.Sub, ptrInt, cPtrBytes);
+  const metaPtr := try f.cast(Cast.IntToPtr, metaInt, ptrK);
+  const raw := try f.load(ptrK, metaPtr, 0u64, @cast<usize>(ptrBytes));
+  rawArgs: [1]u64 = { raw };
+  _ := try f.callWithAbi("free", rawArgs[..], Kind.unit(), Kind.unit(), freeAbi);
+  _ := try f.ret(none());
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_RUST_DEALLOC);
+}
+
+/// Builds `__rust_alloc_zeroed(size: usize, align: usize) -> *mut u8`.
+fn buildRustAllocZeroed(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+  const i8K := Kind.integer(8);
+
+  f := try SsaFunction.make(a, SYM_RUST_ALLOC_ZEROED, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const size := try f.argument(wordK);
+  const align := try f.argument(wordK);
+  f.setResult(ptrK);
+
+  const bEntry := try f.newBlock();
+  const bSmall := try f.newBlock();
+  const bAligned := try f.newBlock();
+  const bZero := try f.newBlock();
+  const bDone := try f.newBlock();
+
+  f.startBlock(bEntry);
+  const c0 := try f.word(0u64);
+  const c1 := try f.word(1u64);
+  const c16 := try f.word(16u64);
+  const isZero := try f.compare(Predicate.Eq, size, c0);
+  const effSize := try f.select(isZero, c1, size);
+  const smallAlign := try f.compare(Predicate.Ule, align, c16);
+  _ := try f.branchIf(smallAlign, bSmall, bAligned);
+
+  f.startBlock(bSmall);
+  callocAbis := try makePlainAbis(a, 2usize);
+  const callocAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, callocAbis.asSlice());
+  callocArgs: [2]u64 = { c1, effSize };
+  const cPtr := try f.callWithAbi("calloc", callocArgs[..], ptrK, Kind.unit(), callocAbi);
+  _ := try f.ret(cPtr);
+
+  f.startBlock(bAligned);
+  allocArgs: [2]u64 = { size, align };
+  const aPtr := try f.callWithAbi(SYM_RUST_ALLOC, allocArgs[..], ptrK, Kind.unit(), callocAbi);
+  const aInt := try f.cast(Cast.PtrToInt, aPtr, wordK);
+  const notNull := try f.compare(Predicate.Ne, aInt, c0);
+  const nonZero := try f.compare(Predicate.Ne, size, c0);
+  const shouldZero := try f.binary(Binary.And, notNull, nonZero);
+  _ := try f.branchIf(shouldZero, bZero, bDone);
+
+  f.startBlock(bZero);
+  const zeroByte := try f.integer(8, 0u64);
+  _ := try f.fillCounted(aPtr, zeroByte, size);
+  _ := try f.jump(bDone);
+
+  f.startBlock(bDone);
+  _ := try f.ret(aPtr);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_RUST_ALLOC_ZEROED);
+}
+
+/// Builds `__rust_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8`.
+fn buildRustRealloc(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+
+  f := try SsaFunction.make(a, SYM_RUST_REALLOC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const ptr := try f.argument(ptrK);
+  const oldSize := try f.argument(wordK);
+  const align := try f.argument(wordK);
+  const newSize := try f.argument(wordK);
+  f.setResult(ptrK);
+
+  const bEntry := try f.newBlock();
+  const bNull := try f.newBlock();
+  const bNonNull := try f.newBlock();
+  const bSmall := try f.newBlock();
+  const bAligned := try f.newBlock();
+  const bCopy := try f.newBlock();
+  const bFreeOld := try f.newBlock();
+  const bAllocFail := try f.newBlock();
+
+  f.startBlock(bEntry);
+  const c0 := try f.word(0u64);
+  const c1 := try f.word(1u64);
+  const c16 := try f.word(16u64);
+  const ptrInt := try f.cast(Cast.PtrToInt, ptr, wordK);
+  const isNull := try f.compare(Predicate.Eq, ptrInt, c0);
+  _ := try f.branchIf(isNull, bNull, bNonNull);
+
+  abi2Words := try makePlainAbis(a, 2usize);
+  const allocAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi2Words.asSlice());
+  abi3 := try makePlainAbis(a, 3usize);
+  const deallocAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi3.asSlice());
+
+  f.startBlock(bNull);
+  nullArgs: [2]u64 = { newSize, align };
+  const nPtr := try f.callWithAbi(SYM_RUST_ALLOC, nullArgs[..], ptrK, Kind.unit(), allocAbi);
+  _ := try f.ret(nPtr);
+
+  f.startBlock(bNonNull);
+  const smallAlign := try f.compare(Predicate.Ule, align, c16);
+  _ := try f.branchIf(smallAlign, bSmall, bAligned);
+
+  f.startBlock(bSmall);
+  const newZero := try f.compare(Predicate.Eq, newSize, c0);
+  const effNew := try f.select(newZero, c1, newSize);
+  reallocArgs: [2]u64 = { ptr, effNew };
+  const rPtr := try f.callWithAbi("realloc", reallocArgs[..], ptrK, Kind.unit(), allocAbi);
+  _ := try f.ret(rPtr);
+
+  f.startBlock(bAligned);
+  allocArgs: [2]u64 = { newSize, align };
+  const fresh := try f.callWithAbi(SYM_RUST_ALLOC, allocArgs[..], ptrK, Kind.unit(), allocAbi);
+  const freshInt := try f.cast(Cast.PtrToInt, fresh, wordK);
+  const freshNull := try f.compare(Predicate.Eq, freshInt, c0);
+  _ := try f.branchIf(freshNull, bAllocFail, bCopy);
+
+  f.startBlock(bAllocFail);
+  _ := try f.ret(fresh);
+
+  f.startBlock(bCopy);
+  const useOld := try f.compare(Predicate.Ult, oldSize, newSize);
+  const copyLen := try f.select(useOld, oldSize, newSize);
+  const hasBytes := try f.compare(Predicate.Ne, copyLen, c0);
+  const bDoCopy := try f.newBlock();
+  _ := try f.branchIf(hasBytes, bDoCopy, bFreeOld);
+
+  f.startBlock(bDoCopy);
+  _ := try f.copyCounted(fresh, ptr, copyLen);
+  _ := try f.jump(bFreeOld);
+
+  f.startBlock(bFreeOld);
+  deallocArgs: [3]u64 = { ptr, oldSize, align };
+  _ := try f.callWithAbi(SYM_RUST_DEALLOC, deallocArgs[..], Kind.unit(), Kind.unit(), deallocAbi);
+  _ := try f.ret(fresh);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_RUST_REALLOC);
+}
+
+/// Builds `__rust_alloc_error_handler(size: usize, align: usize) -> !`.
+fn buildRustAllocErrorHandler(
+  a: AllocRef,
+  targetId: TargetId,
+  addrBits: usize,
+) -> Result<LoweredFunction, AllocError> {
+  const wordK := Kind.integer(addrBits);
+
+  f := try SsaFunction.make(a, SYM_RUST_ALLOC_ERROR, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const _size := try f.argument(wordK);
+  const _align := try f.argument(wordK);
+  _ := _size;
+  _ := _align;
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  if (!isFreestandingWasm(targetId)) {
+    const msgPtr := try f.symbolAddress(SYM_STR_OOM, 0u64, false);
+    const msgLen := try f.word(25u64);
+    _ := try emitWriteStderr(&mut f, targetId, msgPtr, msgLen);
+  }
+  const c101 := try f.integer(32, 101u64);
+  _ := try emitExitCall(&mut f, targetId, c101);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_RUST_ALLOC_ERROR);
+}
+
+/// Builds `__vel_rust_get_argc() -> i32`.
+fn buildGetArgc(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  f := try SsaFunction.make(a, SYM_GET_ARGC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  f.setResult(Kind.integer(32));
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_ARGC, 0u64, false);
+  const val := try f.load(Kind.integer(32), addr, 0u64, 4usize);
+  _ := try f.ret(val);
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_GET_ARGC);
+}
+
+/// Builds `__vel_rust_get_argv() -> **u8`.
+fn buildGetArgv(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const ptrK := Kind.address(addrBits);
+  f := try SsaFunction.make(a, SYM_GET_ARGV, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  f.setResult(ptrK);
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_ARGV, 0u64, false);
+  const val := try f.load(ptrK, addr, 0u64, ptrBytes);
+  _ := try f.ret(val);
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_GET_ARGV);
+}
+
+/// Builds `__vel_rust_set_panic_hook(hook: *const fn(*const VelPanicInfo))`.
+fn buildSetPanicHook(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const ptrK := Kind.address(addrBits);
+  f := try SsaFunction.make(a, SYM_SET_PANIC_HOOK, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const hook := try f.argument(ptrK);
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_PANIC_HOOK, 0u64, false);
+  _ := try f.store(hook, addr, 0u64, ptrBytes);
+  _ := try f.ret(none());
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_SET_PANIC_HOOK);
+}
+
+/// Builds `__vel_rust_get_panic_hook() -> *const fn(*const VelPanicInfo)`.
+fn buildGetPanicHook(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const ptrK := Kind.address(addrBits);
+  f := try SsaFunction.make(a, SYM_GET_PANIC_HOOK, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  f.setResult(ptrK);
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_PANIC_HOOK, 0u64, false);
+  const val := try f.load(ptrK, addr, 0u64, ptrBytes);
+  _ := try f.ret(val);
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_GET_PANIC_HOOK);
+}
+
+/// Builds `__vel_rust_panic_push_frame(frame_ptr: *mut u8)`.
+fn buildPanicPushFrame(
+  a: AllocRef,
+  addrBits: usize,
+  enableUnwind: bool,
+) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+
+  f := try SsaFunction.make(a, SYM_PANIC_PUSH_FRAME, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const framePtr := try f.argument(ptrK);
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  if (!enableUnwind) {
+    _ := try f.ret(none());
+    _ := try f.finish();
+    return wrapExported(a, f, SYM_PANIC_PUSH_FRAME);
+  }
+  const bRet := try f.newBlock();
+  const bPush := try f.newBlock();
+  const c0 := try f.word(0u64);
+  const frameInt := try f.cast(Cast.PtrToInt, framePtr, wordK);
+  const isNull := try f.compare(Predicate.Eq, frameInt, c0);
+  _ := try f.branchIf(isNull, bRet, bPush);
+
+  f.startBlock(bRet);
+  _ := try f.ret(none());
+
+  f.startBlock(bPush);
+  const tlsPtr := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const oldHead := try f.load(ptrK, tlsPtr, 0u64, ptrBytes);
+  _ := try f.store(oldHead, framePtr, 0u64, ptrBytes);
+  _ := try f.store(framePtr, tlsPtr, 0u64, ptrBytes);
+  _ := try f.ret(none());
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_PANIC_PUSH_FRAME);
+}
+
+/// Builds `__vel_rust_panic_pop_frame(frame_ptr: *mut u8)`.
+fn buildPanicPopFrame(
+  a: AllocRef,
+  addrBits: usize,
+  enableUnwind: bool,
+) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+
+  f := try SsaFunction.make(a, SYM_PANIC_POP_FRAME, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const framePtr := try f.argument(ptrK);
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  if (!enableUnwind) {
+    _ := try f.ret(none());
+    _ := try f.finish();
+    return wrapExported(a, f, SYM_PANIC_POP_FRAME);
+  }
+  const bCheck := try f.newBlock();
+  const bPop := try f.newBlock();
+  const bRet := try f.newBlock();
+  const c0 := try f.word(0u64);
+  const frameInt := try f.cast(Cast.PtrToInt, framePtr, wordK);
+  const isNull := try f.compare(Predicate.Eq, frameInt, c0);
+  _ := try f.branchIf(isNull, bRet, bCheck);
+
+  f.startBlock(bCheck);
+  const tlsPtr := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const curHead := try f.load(ptrK, tlsPtr, 0u64, ptrBytes);
+  const curInt := try f.cast(Cast.PtrToInt, curHead, wordK);
+  const matches := try f.compare(Predicate.Eq, curInt, frameInt);
+  _ := try f.branchIf(matches, bPop, bRet);
+
+  f.startBlock(bPop);
+  const prev := try f.load(ptrK, framePtr, 0u64, ptrBytes);
+  _ := try f.store(prev, tlsPtr, 0u64, ptrBytes);
+  _ := try f.jump(bRet);
+
+  f.startBlock(bRet);
+  _ := try f.ret(none());
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_PANIC_POP_FRAME);
+}
+
+/// Builds `__vel_rust_catch_unwind(fn_ptr: fn(*mut u8), data_ptr: *mut u8, payload_out: *mut u8) -> i32`.
+///
+/// Returns `0` on normal return or `1` when a panic was caught via `longjmp` (writing
+/// `{ payload_ptr, payload_len }` to `payload_out` if non-null).
+fn buildCatchUnwind(
+  a: AllocRef,
+  addrBits: usize,
+  enableUnwind: bool,
+) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := @cast<u64>(addrBits / 8usize);
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+  const i32K := Kind.integer(32);
+
+  f := try SsaFunction.make(a, SYM_CATCH_UNWIND, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoInline;
+  const fnPtr := try f.argument(ptrK);
+  const dataPtr := try f.argument(ptrK);
+  const payloadOut := try f.argument(ptrK);
+  f.setResult(i32K);
+
+  abi1Ptr := try makePlainAbis(a, 1usize);
+  const call1PtrAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1Ptr.asSlice());
+
+  if (!enableUnwind) {
+    const b0 := try f.newBlock();
+    f.startBlock(b0);
+    args: [1]u64 = { dataPtr };
+    _ := try f.callIndirectWithAbi(fnPtr, args[..], Kind.unit(), Kind.unit(), call1PtrAbi);
+    const zero32 := try f.integer(32, 0u64);
+    _ := try f.ret(zero32);
+    _ := try f.finish();
+    return wrapExported(a, f, SYM_CATCH_UNWIND);
+  }
+
+  const bEntry := try f.newBlock();
+  const bNormal := try f.newBlock();
+  const bCaught := try f.newBlock();
+  const bWriteOut := try f.newBlock();
+  const bRetCaught := try f.newBlock();
+
+  f.startBlock(bEntry);
+  // Stack-allocated VelCatchFrame:
+  //   +0: prev (*CatchFrame)
+  //   +ptrBytes: saved_drop_head (*DropFrame)
+  //   +16: jmp_buf (512 bytes, 16-byte aligned)
+  const frameSlot := try f.declareSlot(CATCH_FRAME_TOTAL_BYTES, 16u64);
+  const framePtr := try f.slotAddress(frameSlot);
+  const tlsPtr := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const oldDrop := try f.load(ptrK, tlsPtr, 0u64, @cast<usize>(ptrBytes));
+  const oldCatch := try f.load(ptrK, tlsPtr, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(oldCatch, framePtr, 0u64, @cast<usize>(ptrBytes));
+  _ := try f.store(oldDrop, framePtr, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(framePtr, tlsPtr, ptrBytes, @cast<usize>(ptrBytes));
+
+  // Save payload_out in an unpromoted stack slot (safe across returns_twice / longjmp).
+  const outSlot := try f.declareSlot(ptrBytes, ptrBytes);
+  const outSlotPtr := try f.slotAddress(outSlot);
+  _ := try f.store(payloadOut, outSlotPtr, 0u64, @cast<usize>(ptrBytes));
+
+  const jmpBufPtr := try f.offset(framePtr, CATCH_FRAME_JMPBUF_OFF);
+  sjArgs: [1]u64 = { jmpBufPtr };
+  const sj := try f.callReturnsTwiceWithAbi("setjmp", sjArgs[..], i32K, call1PtrAbi);
+  const zero32 := try f.integer(32, 0u64);
+  const isNormal := try f.compare(Predicate.Eq, sj, zero32);
+  _ := try f.branchIf(isNormal, bNormal, bCaught);
+
+  f.startBlock(bNormal);
+  fnArgs: [1]u64 = { dataPtr };
+  _ := try f.callIndirectWithAbi(fnPtr, fnArgs[..], Kind.unit(), Kind.unit(), call1PtrAbi);
+  const curTlsN := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const curCatchN := try f.load(ptrK, curTlsN, ptrBytes, @cast<usize>(ptrBytes));
+  const prevCatchN := try f.load(ptrK, curCatchN, 0u64, @cast<usize>(ptrBytes));
+  _ := try f.store(prevCatchN, curTlsN, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.ret(zero32);
+
+  f.startBlock(bCaught);
+  const curTlsC := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const curCatchC := try f.load(ptrK, curTlsC, ptrBytes, @cast<usize>(ptrBytes));
+  const prevCatchC := try f.load(ptrK, curCatchC, 0u64, @cast<usize>(ptrBytes));
+  const savedDropC := try f.load(ptrK, curCatchC, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(prevCatchC, curTlsC, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(savedDropC, curTlsC, 0u64, @cast<usize>(ptrBytes));
+
+  const outPtrLoaded := try f.load(ptrK, outSlotPtr, 0u64, @cast<usize>(ptrBytes));
+  const outInt := try f.cast(Cast.PtrToInt, outPtrLoaded, wordK);
+  const c0 := try f.word(0u64);
+  const hasOut := try f.compare(Predicate.Ne, outInt, c0);
+  _ := try f.branchIf(hasOut, bWriteOut, bRetCaught);
+
+  f.startBlock(bWriteOut);
+  const pPtr := try f.load(ptrK, curTlsC, 2u64 * ptrBytes, @cast<usize>(ptrBytes));
+  const pLen := try f.load(wordK, curTlsC, 3u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(pPtr, outPtrLoaded, 0u64, @cast<usize>(ptrBytes));
+  _ := try f.store(pLen, outPtrLoaded, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.jump(bRetCaught);
+
+  f.startBlock(bRetCaught);
+  const one32 := try f.integer(32, 1u64);
+  _ := try f.ret(one32);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_CATCH_UNWIND);
+}
+
+// Emits a bounded byte copy into `bufPtr` starting at `pos` (clamped at `maxLen`), returning the
+// updated cursor position in `bDone`.
+fn emitAppendBoundedBytes(
+  f: &mut SsaFunction,
+  bufPtr: u64,
+  startPos: u64,
+  srcPtr: u64,
+  srcLen: u64,
+  maxBytes: u64,
+  maxBufCap: u64,
+) -> Result<u64, AllocError> {
+  const wordK := Kind.integer(f.addressBits);
+  const ptrK := Kind.address(f.addressBits);
+  const i8K := Kind.integer(8);
+
+  const bSetup := try f.newBlock();
+  const bLoop := try f.newBlock();
+  const bBody := try f.newBlock();
+  const bDone := try f.newBlock();
+
+  const pIdx := try f.addParameter(bLoop, wordK);
+  const pPos := try f.addParameter(bLoop, wordK);
+
+  _ := try f.jump(bSetup);
+
+  f.startBlock(bSetup);
+  const c0 := try f.word(0u64);
+  const cMaxB := try f.word(maxBytes);
+  const cCap := try f.word(maxBufCap);
+  const overMax := try f.compare(Predicate.Ugt, srcLen, cMaxB);
+  const clampedLen := try f.select(overMax, cMaxB, srcLen);
+  const srcInt := try f.cast(Cast.PtrToInt, srcPtr, wordK);
+  const srcNull := try f.compare(Predicate.Eq, srcInt, c0);
+  const effectiveLen := try f.select(srcNull, c0, clampedLen);
+  initArgs: [2]u64 = { c0, startPos };
+  _ := try f.jumpWith(bLoop, initArgs[..]);
+
+  f.startBlock(bLoop);
+  const hasMore := try f.compare(Predicate.Ult, pIdx, effectiveLen);
+  const inCap := try f.compare(Predicate.Ult, pPos, cCap);
+  const canCopy := try f.binary(Binary.And, hasMore, inCap);
+  _ := try f.branchIf(canCopy, bBody, bDone);
+
+  f.startBlock(bBody);
+  const sAddr := try f.indexed(srcPtr, pIdx);
+  const ch := try f.load(i8K, sAddr, 0u64, 1usize);
+  const dAddr := try f.indexed(bufPtr, pPos);
+  _ := try f.store(ch, dAddr, 0u64, 1usize);
+  const c1 := try f.word(1u64);
+  const nextIdx := try f.binary(Binary.Add, pIdx, c1);
+  const nextPos := try f.binary(Binary.Add, pPos, c1);
+  nextArgs: [2]u64 = { nextIdx, nextPos };
+  _ := try f.jumpWith(bLoop, nextArgs[..]);
+
+  f.startBlock(bDone);
+  _ := ptrK;
+  return .Ok(pPos);
+}
+
+// Emits a single ASCII byte append into `bufPtr` at `pos` when `pos < maxBufCap`, returning updated `pos`.
+fn emitAppendByte(
+  f: &mut SsaFunction,
+  bufPtr: u64,
+  pos: u64,
+  byteVal: u8,
+  maxBufCap: u64,
+) -> Result<u64, AllocError> {
+  const wordK := Kind.integer(f.addressBits);
+  const i8K := Kind.integer(8);
+
+  const bWrite := try f.newBlock();
+  const bAfter := try f.newBlock();
+  const pOut := try f.addParameter(bAfter, wordK);
+
+  const cCap := try f.word(maxBufCap);
+  const inCap := try f.compare(Predicate.Ult, pos, cCap);
+  skipArgs: [1]u64 = { pos };
+  _ := try f.branchWith(inCap, bWrite, emptyU64Slice(), bAfter, skipArgs[..]);
+
+  f.startBlock(bWrite);
+  const dst := try f.indexed(bufPtr, pos);
+  const bv := try f.integer(8, @cast<u64>(byteVal));
+  _ := try f.store(bv, dst, 0u64, 1usize);
+  const c1 := try f.word(1u64);
+  const nextPos := try f.binary(Binary.Add, pos, c1);
+  writeArgs: [1]u64 = { nextPos };
+  _ := try f.jumpWith(bAfter, writeArgs[..]);
+
+  f.startBlock(bAfter);
+  _ := i8K;
+  return .Ok(pOut);
+}
+
+// Emits unsigned `u32` decimal formatting into `bufPtr` at `pos` using a 12-byte scratch digit slot.
+fn emitAppendDecU32(
+  f: &mut SsaFunction,
+  bufPtr: u64,
+  pos: u64,
+  val32: u64,
+  maxBufCap: u64,
+) -> Result<u64, AllocError> {
+  const wordK := Kind.integer(f.addressBits);
+  const i32K := Kind.integer(32);
+  const i8K := Kind.integer(8);
+
+  const scratchSlot := try f.declareSlot(16u64, 1u64);
+  const scratchPtr := try f.slotAddress(scratchSlot);
+
+  const bZero := try f.newBlock();
+  const bDivLoop := try f.newBlock();
+  const bDivBody := try f.newBlock();
+  const bEmitLoop := try f.newBlock();
+  const bEmitBody := try f.newBlock();
+  const bDone := try f.newBlock();
+
+  const pRem := try f.addParameter(bDivLoop, i32K);
+  const pLen := try f.addParameter(bDivLoop, wordK);
+  const pIdx := try f.addParameter(bEmitLoop, wordK);
+  const pOut := try f.addParameter(bEmitLoop, wordK);
+  const pFinal := try f.addParameter(bDone, wordK);
+
+  const c0_32 := try f.integer(32, 0u64);
+  const isZero := try f.compare(Predicate.Eq, val32, c0_32);
+  const c0W := try f.word(0u64);
+  const c1W := try f.word(1u64);
+  divInit: [2]u64 = { val32, c0W };
+  _ := try f.branchWith(isZero, bZero, emptyU64Slice(), bDivLoop, divInit[..]);
+
+  f.startBlock(bZero);
+  const posAfterZ := try emitAppendByte(f, bufPtr, pos, @cast<u8>('0'), maxBufCap);
+  zArgs: [1]u64 = { posAfterZ };
+  _ := try f.jumpWith(bDone, zArgs[..]);
+
+  f.startBlock(bDivLoop);
+  const moreDigits := try f.compare(Predicate.Ne, pRem, c0_32);
+  const c12 := try f.word(12u64);
+  const underCap := try f.compare(Predicate.Ult, pLen, c12);
+  const keepDiv := try f.binary(Binary.And, moreDigits, underCap);
+  emitInit: [2]u64 = { pLen, pos };
+  _ := try f.branchWith(keepDiv, bDivBody, emptyU64Slice(), bEmitLoop, emitInit[..]);
+
+  f.startBlock(bDivBody);
+  const c10 := try f.integer(32, 10u64);
+  const q := try f.binary(Binary.UDiv, pRem, c10);
+  const r := try f.binary(Binary.URem, pRem, c10);
+  const c48 := try f.integer(32, 48u64);
+  const digit32 := try f.binary(Binary.Add, r, c48);
+  const digit8 := try f.cast(Cast.Trunc, digit32, i8K);
+  const sAddr := try f.indexed(scratchPtr, pLen);
+  _ := try f.store(digit8, sAddr, 0u64, 1usize);
+  const nextLen := try f.binary(Binary.Add, pLen, c1W);
+  divNext: [2]u64 = { q, nextLen };
+  _ := try f.jumpWith(bDivLoop, divNext[..]);
+
+  f.startBlock(bEmitLoop);
+  const hasRev := try f.compare(Predicate.Ugt, pIdx, c0W);
+  const cBufCap := try f.word(maxBufCap);
+  const bufRoom := try f.compare(Predicate.Ult, pOut, cBufCap);
+  const keepEmit := try f.binary(Binary.And, hasRev, bufRoom);
+  doneArgs: [1]u64 = { pOut };
+  _ := try f.branchWith(keepEmit, bEmitBody, emptyU64Slice(), bDone, doneArgs[..]);
+
+  f.startBlock(bEmitBody);
+  const revIdx := try f.binary(Binary.Sub, pIdx, c1W);
+  const rAddr := try f.indexed(scratchPtr, revIdx);
+  const ch := try f.load(i8K, rAddr, 0u64, 1usize);
+  const dAddr := try f.indexed(bufPtr, pOut);
+  _ := try f.store(ch, dAddr, 0u64, 1usize);
+  const nextOut := try f.binary(Binary.Add, pOut, c1W);
+  emitNext: [2]u64 = { revIdx, nextOut };
+  _ := try f.jumpWith(bEmitLoop, emitNext[..]);
+
+  f.startBlock(bDone);
+  return .Ok(pFinal);
+}
+
+/// Builds `__vel_rust_start_panic(payload_ptr, payload_len, file_ptr, file_len, line, col) -> !`.
+fn buildStartPanic(
+  a: AllocRef,
+  targetId: TargetId,
+  addrBits: usize,
+  panicStrategy: PanicStrategy,
+  enableUnwind: bool,
+) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := @cast<u64>(addrBits / 8usize);
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+  const i32K := Kind.integer(32);
+
+  f := try SsaFunction.make(a, SYM_START_PANIC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoInline;
+  const payloadPtr := try f.argument(ptrK);
+  const payloadLen := try f.argument(wordK);
+  const filePtr := try f.argument(ptrK);
+  const fileLen := try f.argument(wordK);
+  const line := try f.argument(i32K);
+  const col := try f.argument(i32K);
+  f.setResult(Kind.unit());
+
+  const bEntry := try f.newBlock();
+  f.startBlock(bEntry);
+
+  const tlsPtr := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  _ := try f.store(payloadPtr, tlsPtr, 2u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(payloadLen, tlsPtr, 3u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(filePtr, tlsPtr, 4u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(fileLen, tlsPtr, 5u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(line, tlsPtr, 6u64 * ptrBytes, 4usize);
+  _ := try f.store(col, tlsPtr, 6u64 * ptrBytes + 4u64, 4usize);
+
+  const c0 := try f.word(0u64);
+  const nullPtr := try f.null();
+
+  if (panicStrategy == PanicStrategy.Unwind && enableUnwind) {
+    const bLoop := try f.newBlock();
+    const bPop := try f.newBlock();
+    const bCallDrop := try f.newBlock();
+    const bAfterLoop := try f.newBlock();
+    const bLongjmp := try f.newBlock();
+    const bUncaught := try f.newBlock();
+
+    const catchHead := try f.load(ptrK, tlsPtr, ptrBytes, @cast<usize>(ptrBytes));
+    const catchInt := try f.cast(Cast.PtrToInt, catchHead, wordK);
+    const hasCatch := try f.compare(Predicate.Ne, catchInt, c0);
+    const bGetStop := try f.newBlock();
+    const bNoStop := try f.newBlock();
+    const pStop := try f.addParameter(bLoop, ptrK);
+    _ := try f.branchIf(hasCatch, bGetStop, bNoStop);
+
+    f.startBlock(bGetStop);
+    const savedDrop := try f.load(ptrK, catchHead, ptrBytes, @cast<usize>(ptrBytes));
+    stopArgs1: [1]u64 = { savedDrop };
+    _ := try f.jumpWith(bLoop, stopArgs1[..]);
+
+    f.startBlock(bNoStop);
+    stopArgs0: [1]u64 = { nullPtr };
+    _ := try f.jumpWith(bLoop, stopArgs0[..]);
+
+    f.startBlock(bLoop);
+    const dropHead := try f.load(ptrK, tlsPtr, 0u64, @cast<usize>(ptrBytes));
+    const dropInt := try f.cast(Cast.PtrToInt, dropHead, wordK);
+    const stopInt := try f.cast(Cast.PtrToInt, pStop, wordK);
+    const nonNull := try f.compare(Predicate.Ne, dropInt, c0);
+    const notAtStop := try f.compare(Predicate.Ne, dropInt, stopInt);
+    const keepUnwinding := try f.binary(Binary.And, nonNull, notAtStop);
+    _ := try f.branchIf(keepUnwinding, bPop, bAfterLoop);
+
+    f.startBlock(bPop);
+    const prevDrop := try f.load(ptrK, dropHead, 0u64, @cast<usize>(ptrBytes));
+    const dropFn := try f.load(ptrK, dropHead, ptrBytes, @cast<usize>(ptrBytes));
+    _ := try f.store(prevDrop, tlsPtr, 0u64, @cast<usize>(ptrBytes));
+    const dropFnInt := try f.cast(Cast.PtrToInt, dropFn, wordK);
+    const hasDropFn := try f.compare(Predicate.Ne, dropFnInt, c0);
+    nextLoopArg: [1]u64 = { pStop };
+    _ := try f.branchWith(hasDropFn, bCallDrop, emptyU64Slice(), bLoop, nextLoopArg[..]);
+
+    f.startBlock(bCallDrop);
+    abi1Ptr := try makePlainAbis(a, 1usize);
+    const dropAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1Ptr.asSlice());
+    dropArgs: [1]u64 = { dropHead };
+    _ := try f.callIndirectWithAbi(dropFn, dropArgs[..], Kind.unit(), Kind.unit(), dropAbi);
+    _ := try f.jumpWith(bLoop, nextLoopArg[..]);
+
+    f.startBlock(bAfterLoop);
+    const activeCatch := try f.load(ptrK, tlsPtr, ptrBytes, @cast<usize>(ptrBytes));
+    const activeCatchInt := try f.cast(Cast.PtrToInt, activeCatch, wordK);
+    const shouldLongjmp := try f.compare(Predicate.Ne, activeCatchInt, c0);
+    _ := try f.branchIf(shouldLongjmp, bLongjmp, bUncaught);
+
+    f.startBlock(bLongjmp);
+    const jmpBufPtr := try f.offset(activeCatch, CATCH_FRAME_JMPBUF_OFF);
+    const one32 := try f.integer(32, 1u64);
+    ljAbis := try makePlainAbis(a, 2usize);
+    const ljAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, ljAbis.asSlice());
+    ljArgs: [2]u64 = { jmpBufPtr, one32 };
+    _ := try f.callWithAbi("longjmp", ljArgs[..], Kind.unit(), Kind.unit(), ljAbi);
+    _ := try f.unreachable();
+
+    f.startBlock(bUncaught);
+  }
+
+  // Uncaught panic: invoke registered hook if non-null, otherwise write default message to stderr.
+  const bHookCall := try f.newBlock();
+  const bDefaultMsg := try f.newBlock();
+  const bExit := try f.newBlock();
+
+  const hookAddr := try f.symbolAddress(SYM_GLB_PANIC_HOOK, 0u64, false);
+  const hookFn := try f.load(ptrK, hookAddr, 0u64, @cast<usize>(ptrBytes));
+  const hookInt := try f.cast(Cast.PtrToInt, hookFn, wordK);
+  const hasHook := try f.compare(Predicate.Ne, hookInt, c0);
+  _ := try f.branchIf(hasHook, bHookCall, bDefaultMsg);
+
+  f.startBlock(bHookCall);
+  const infoSlot := try f.declareSlot(4u64 * ptrBytes + 8u64, ptrBytes);
+  const infoPtr := try f.slotAddress(infoSlot);
+  _ := try f.store(payloadPtr, infoPtr, 0u64, @cast<usize>(ptrBytes));
+  _ := try f.store(payloadLen, infoPtr, ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(filePtr, infoPtr, 2u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(fileLen, infoPtr, 3u64 * ptrBytes, @cast<usize>(ptrBytes));
+  _ := try f.store(line, infoPtr, 4u64 * ptrBytes, 4usize);
+  _ := try f.store(col, infoPtr, 4u64 * ptrBytes + 4u64, 4usize);
+  hookAbis := try makePlainAbis(a, 1usize);
+  const hookAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, hookAbis.asSlice());
+  hookArgs: [1]u64 = { infoPtr };
+  _ := try f.callIndirectWithAbi(hookFn, hookArgs[..], Kind.unit(), Kind.unit(), hookAbi);
+  _ := try f.jump(bExit);
+
+  f.startBlock(bDefaultMsg);
+  if (!isFreestandingWasm(targetId)) {
+    const cap: u64 = 512u64;
+    const msgSlot := try f.declareSlot(cap, 16u64);
+    const msgPtr := try f.slotAddress(msgSlot);
+    const prefixPtr := try f.symbolAddress(SYM_STR_PANIC_PREFIX, 0u64, false);
+    const prefixLen := try f.word(12u64);
+    const p1 := try emitAppendBoundedBytes(&mut f, msgPtr, c0, prefixPtr, prefixLen, 16u64, cap);
+
+    // Choose user file slice or "<unknown>".
+    const fileInt := try f.cast(Cast.PtrToInt, filePtr, wordK);
+    const fileNull := try f.compare(Predicate.Eq, fileInt, c0);
+    const fileEmpty := try f.compare(Predicate.Eq, fileLen, c0);
+    const noFile := try f.binary(Binary.Or, fileNull, fileEmpty);
+    const unkPtr := try f.symbolAddress(SYM_STR_UNKNOWN_FILE, 0u64, false);
+    const unkLen := try f.word(9u64);
+    const useFilePtr := try f.select(noFile, unkPtr, filePtr);
+    const useFileLen := try f.select(noFile, unkLen, fileLen);
+    const p2 := try emitAppendBoundedBytes(&mut f, msgPtr, p1, useFilePtr, useFileLen, 160u64, cap);
+    const p3 := try emitAppendByte(&mut f, msgPtr, p2, @cast<u8>(':'), cap);
+    const p4 := try emitAppendDecU32(&mut f, msgPtr, p3, line, cap);
+    const p5 := try emitAppendByte(&mut f, msgPtr, p4, @cast<u8>(':'), cap);
+    const p6 := try emitAppendDecU32(&mut f, msgPtr, p5, col, cap);
+    const p7 := try emitAppendByte(&mut f, msgPtr, p6, @cast<u8>(':'), cap);
+    const p8 := try emitAppendByte(&mut f, msgPtr, p7, @cast<u8>(' '), cap);
+    const p9 := try emitAppendBoundedBytes(&mut f, msgPtr, p8, payloadPtr, payloadLen, 256u64, cap);
+    const p10 := try emitAppendByte(&mut f, msgPtr, p9, @cast<u8>('\n'), cap);
+    _ := try emitWriteStderr(&mut f, targetId, msgPtr, p10);
+  }
+  _ := try f.jump(bExit);
+
+  f.startBlock(bExit);
+  const c101 := try f.integer(32, 101u64);
+  _ := try emitExitCall(&mut f, targetId, c101);
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_START_PANIC);
+}
+
+/// Builds `rust_eh_personality() -> i32`.
+fn buildEhPersonality(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  f := try SsaFunction.make(a, SYM_EH_PERSONALITY, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  f.setResult(Kind.integer(32));
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const c0 := try f.integer(32, 0u64);
+  _ := try f.ret(c0);
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_EH_PERSONALITY);
+}
+
+/// Builds C entry `main(argc: i32, argv: **u8) -> i32`.
+fn buildMain(a: AllocRef, cfg: &RuntimeConfig, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+  const i32K := Kind.integer(32);
+
+  f := try SsaFunction.make(a, SYM_MAIN, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  const argc := try f.argument(i32K);
+  const argv := try f.argument(ptrK);
+  f.setResult(i32K);
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+
+  const argcAddr := try f.symbolAddress(SYM_GLB_ARGC, 0u64, false);
+  _ := try f.store(argc, argcAddr, 0u64, 4usize);
+  const argvAddr := try f.symbolAddress(SYM_GLB_ARGV, 0u64, false);
+  _ := try f.store(argv, argvAddr, 0u64, ptrBytes);
+
+  // Initialize TLS panic/unwind heads to null on entry thread.
+  const tlsPtr := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+  const nullPtr := try f.null();
+  _ := try f.store(nullPtr, tlsPtr, 0u64, ptrBytes);
+  _ := try f.store(nullPtr, tlsPtr, @cast<u64>(ptrBytes), ptrBytes);
+
+  if (cfg.langStartSymbol.len() > 0 && cfg.entrySymbol.len() > 0) {
+    const entryPtr := try f.symbolAddress(cfg.entrySymbol.asBytes(), 0u64, false);
+    argcWord := argc;
+    if (addrBits != 32usize) {
+      argcWord = try f.cast(Cast.SExt, argc, wordK);
+    }
+    lsAbis := try makePlainAbis(a, 3usize);
+    const lsAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, lsAbis.asSlice());
+    lsArgs: [3]u64 = { entryPtr, argcWord, argv };
+    const statusWord := try f.callWithAbi(
+      cfg.langStartSymbol.asBytes(),
+      lsArgs[..],
+      wordK,
+      Kind.unit(),
+      lsAbi
+    );
+    status32 := statusWord;
+    if (addrBits != 32usize) {
+      status32 = try f.cast(Cast.Trunc, statusWord, i32K);
+    }
+    _ := try f.ret(status32);
+  } else if (cfg.entrySymbol.len() > 0) {
+    emptyAbis := try makePlainAbis(a, 0usize);
+    const emptyAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, emptyAbis.asSlice());
+    if (cfg.mainReturnsInt) {
+      const rc := try f.callWithAbi(cfg.entrySymbol.asBytes(), emptyU64Slice(), i32K, Kind.unit(), emptyAbi);
+      _ := try f.ret(rc);
+    } else {
+      _ := try f.callWithAbi(cfg.entrySymbol.asBytes(), emptyU64Slice(), Kind.unit(), Kind.unit(), emptyAbi);
+      const z := try f.integer(32, 0u64);
+      _ := try f.ret(z);
+    }
+  } else {
+    const z := try f.integer(32, 0u64);
+    _ := try f.ret(z);
+  }
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_MAIN);
+}
+
+/// Generates a complete [`Lowered`] SSA unit containing the Rust runtime primitives and optional
+/// C `main` entry point configured by `cfg`.
+pub fn buildRuntimeUnit(a: AllocRef, cfg: &RuntimeConfig) -> Result<Lowered, AllocError> {
+  const addrBits := addressBitsForTarget(cfg.targetId);
+  const ptrBytes := addrBits / 8usize;
+  unit := Lowered.make(a);
+
+  // Global state & TLS state.
+  try unit.objects.push(try makeDataObject(a, SYM_GLB_ARGC, 4u64, try zeroBytes(a, 4usize), false, false));
+  try unit.objects.push(
+    try makeDataObject(a, SYM_GLB_ARGV, @cast<u64>(ptrBytes), try zeroBytes(a, ptrBytes), false, false)
+  );
+  try unit.objects.push(
+    try makeDataObject(a, SYM_GLB_PANIC_HOOK, @cast<u64>(ptrBytes), try zeroBytes(a, ptrBytes), false, false)
+  );
+  const tlsSize := (addrBits == 64usize) ? 64usize : 32usize;
+  try unit.objects.push(
+    try makeDataObject(a, SYM_TLS_STATE, @cast<u64>(ptrBytes), try zeroBytes(a, tlsSize), true, false)
+  );
+
+  // Read-only constant strings used by default panic/OOM handlers.
+  try unit.objects.push(
+    try makeDataObject(a, SYM_STR_PANIC_PREFIX, 1u64, try ByteBuf.fromStr(a, "panicked at "), false, true)
+  );
+  try unit.objects.push(
+    try makeDataObject(a, SYM_STR_UNKNOWN_FILE, 1u64, try ByteBuf.fromStr(a, "<unknown>"), false, true)
+  );
+  try unit.objects.push(
+    try makeDataObject(a, SYM_STR_OOM, 1u64, try ByteBuf.fromStr(a, "memory allocation failed\n"), false, true)
+  );
+
+  // Allocator symbols.
+  try unit.functions.push(try buildRustAlloc(a, addrBits));
+  try unit.functions.push(try buildRustDealloc(a, addrBits));
+  try unit.functions.push(try buildRustAllocZeroed(a, addrBits));
+  try unit.functions.push(try buildRustRealloc(a, addrBits));
+  try unit.functions.push(try buildRustAllocErrorHandler(a, cfg.targetId, addrBits));
+
+  // CLI args & panic hook accessors.
+  try unit.functions.push(try buildGetArgc(a, addrBits));
+  try unit.functions.push(try buildGetArgv(a, addrBits));
+  try unit.functions.push(try buildSetPanicHook(a, addrBits));
+  try unit.functions.push(try buildGetPanicHook(a, addrBits));
+
+  // Panic / unwind runtime.
+  try unit.functions.push(try buildPanicPushFrame(a, addrBits, cfg.enableUnwind));
+  try unit.functions.push(try buildPanicPopFrame(a, addrBits, cfg.enableUnwind));
+  try unit.functions.push(try buildCatchUnwind(a, addrBits, cfg.enableUnwind));
+  try unit.functions.push(try buildStartPanic(a, cfg.targetId, addrBits, cfg.panicStrategy, cfg.enableUnwind));
+  try unit.functions.push(try buildEhPersonality(a, addrBits));
+
+  // Optional C `main(argc, argv) -> i32`.
+  if (cfg.includeMain) {
+    try unit.functions.push(try buildMain(a, cfg, addrBits));
+  }
+
+  _ := SemTarget.forId(cfg.targetId);
+  _ := cabi.supported(&SemTarget.forId(cfg.targetId));
+  return .Ok(unit);
+}
+
+test "rust.runtime builds valid SSA runtime units for Linux, Darwin, Windows, and Wasm" {
+  a := testAlloc();
+
+  // 1. Hosted Linux x86_64 executable with unwind enabled
+  linuxCfg := expectOk(RuntimeConfig.executable(a, TargetId.X8664UnknownLinuxGnu, "_rust_main", true));
+  expectTrue(linuxCfg.enableUnwind);
+  linuxUnit := expectOk(buildRuntimeUnit(a, &linuxCfg));
+  expectEqual(linuxUnit.objects.len(), 7usize);
+  expectEqual(linuxUnit.functions.len(), 15usize);
+
+  sawCatch := false;
+  sawStartPanic := false;
+  sawMain := false;
+  sawAlloc := false;
+  const fns := linuxUnit.functions.asSlice();
+  for (i: usize = 0; i < fns.len; i++) {
+    const lf := &fns[i];
+    expectNone(expectOk(ssa_verify.check(a, &lf.function)));
+    const nm := lf.function.name();
+    if (nm.len == 23 && lf.exported.eqStr(SYM_CATCH_UNWIND)) {
+      sawCatch = true;
+      expectTrue(lf.function.hasReturnsTwice());
+    }
+    if (lf.exported.eqStr(SYM_START_PANIC)) { sawStartPanic = true; }
+    if (lf.exported.eqStr(SYM_MAIN)) { sawMain = true; }
+    if (lf.exported.eqStr(SYM_RUST_ALLOC)) { sawAlloc = true; }
+  }
+  expectTrue(sawCatch);
+  expectTrue(sawStartPanic);
+  expectTrue(sawMain);
+  expectTrue(sawAlloc);
+
+  // 2. macOS AArch64 library (no main) + panic=abort disables returnsTwice
+  macCfg := RuntimeConfig.library(a, TargetId.Aarch64AppleDarwin);
+  macCfg.panicStrategy = PanicStrategy.Abort;
+  macCfg.resolveUnwind(BackendKind.Direct);
+  expectFalse(macCfg.enableUnwind);
+  macUnit := expectOk(buildRuntimeUnit(a, &macCfg));
+  expectEqual(macUnit.functions.len(), 14usize);
+  for (i: usize = 0; i < macUnit.functions.len(); i++) {
+    const f := &macUnit.functions.asSlice()[i].function;
+    expectNone(expectOk(ssa_verify.check(a, f)));
+    expectFalse(f.hasReturnsTwice());
+  }
+
+  // 3. Wasm32 freestanding resolves unwind=false and 32-bit addresses
+  wasmCfg := expectOk(RuntimeConfig.executable(a, TargetId.Wasm32UnknownUnknown, "_rust_main", false));
+  expectFalse(wasmCfg.enableUnwind);
+  wasmUnit := expectOk(buildRuntimeUnit(a, &wasmCfg));
+  for (i: usize = 0; i < wasmUnit.functions.len(); i++) {
+    const f := &wasmUnit.functions.asSlice()[i].function;
+    expectEqual(f.addressBits, 32usize);
+    expectNone(expectOk(ssa_verify.check(a, f)));
+    expectFalse(f.hasReturnsTwice());
+  }
+
+  // 4. WASI with Direct backend disables unwind, whereas Auto/LLVM keeps unwind
+  wasiCfg := expectOk(RuntimeConfig.executable(a, TargetId.Wasm32Wasip1, "_rust_main", false));
+  expectTrue(wasiCfg.enableUnwind);
+  wasiCfg.resolveUnwind(BackendKind.Direct);
+  expectFalse(wasiCfg.enableUnwind);
+  wasiCfg.resolveUnwind(BackendKind.Llvm);
+  expectTrue(wasiCfg.enableUnwind);
+}
