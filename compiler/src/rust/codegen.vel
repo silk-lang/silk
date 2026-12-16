@@ -68,17 +68,19 @@ import driver.elf_link { LinkOptions as ElfLinkOptions }
 import driver.host_rename as host_rename
 import driver.native_toolchain as native_toolchain
 import driver.wasm_names { FunctionNames }
+import driver.worker_group { WorkerContext, runWorkers }
 import rust.options { BackendKind, CrateType, EmitKind, EmitSpec, LtoKind, OptLevel, RustOptions }
 import rust.runtime as rust_rt
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
+import semantic.intern_index { combineHash, InternIndex, NO_ENTRY }
 import semantic.target { Id as TargetId, Target as SemTarget }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian { appendU32Be, readU16Le, readU32Be, readU32Le, readU64Le }
 import std.env as env
 import std.fs as fs
-import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.mem.system { SystemAllocator }
@@ -87,9 +89,9 @@ import std.os.fs { FsError }
 import std.os.toolchain as os_toolchain
 import std.path as path_mod
 import std.proc { Command, ProcError, Stdio }
+import std.sync.atomic { AtomicUsize, Ordering }
 import std.text as text
 import std.thread as thread
-import std.thread { JoinHandle }
 test import backend.ssa_function {
   AbiExtension,
   AtomicOrdering,
@@ -124,13 +126,6 @@ fn workerAllocRef() -> AllocRef {
   return unsafe {
     raw := @cast<*SystemAllocator>(&_workerSysAlloc);
     AllocRef.from(&mut *raw)
-  };
-}
-
-fn workerSyncAlloc() -> SyncAllocRef {
-  return unsafe {
-    raw := @cast<*SystemAllocator>(&_workerSysAlloc);
-    SyncAllocRef.from(&mut *raw)
   };
 }
 
@@ -282,6 +277,20 @@ fn mapBool(r: Result<bool, AllocError>) -> Result<bool, CodegenError> {
 }
 
 fn mapOptBuf(r: Result<Option<ByteBuf>, AllocError>) -> Result<Option<ByteBuf>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn mapAllocVecU32(r: Result<Vec<u32>, AllocError>) -> Result<Vec<u32>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
+
+fn mapAllocVecUsize(r: Result<Vec<usize>, AllocError>) -> Result<Vec<usize>, CodegenError> {
   return match r {
     .Ok(v) => .Ok(v),
     .Err(e) => .Err(.Alloc(e)),
@@ -1429,15 +1438,14 @@ owned struct WorkerJob {
   workDir: ByteBuf,
   clangPath: ByteBuf,
   useCachePublish: bool,
+  /// An LLVM job whose `SLKF` payload the worker prepares and emits from `unit`, the part of
+  /// codegen unit `cguIdx` it holds.
+  emitUnit: bool,
+  unit: Lowered,
+  cguIdx: usize,
 };
 
 unsafe impl Send for WorkerJob {}
-
-owned struct WorkerBatch {
-  tasks: Vec<WorkerJob>,
-};
-
-unsafe impl Send for WorkerBatch {}
 
 owned struct WorkerItemResult {
   jobIndex: usize,
@@ -1448,14 +1456,14 @@ owned struct WorkerItemResult {
 
 unsafe impl Send for WorkerItemResult {}
 
-owned struct WorkerResultBatch {
-  items: Vec<WorkerItemResult>,
-  oom: bool,
-};
+fn mapAllocVecResult(r: Result<Vec<WorkerItemResult>, AllocError>) -> Result<Vec<WorkerItemResult>, CodegenError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  };
+}
 
-unsafe impl Send for WorkerResultBatch {}
-
-fn compileOneWorkerJob(sysA: AllocRef, job: &WorkerJob) -> WorkerItemResult {
+fn compileOneWorkerJob(sysA: AllocRef, job: &mut WorkerJob) -> WorkerItemResult {
   tag := match ByteBuf.fromStr(sysA, "r") {
     .Ok(t) => t,
     .Err(_) => {
@@ -1544,7 +1552,28 @@ fn compileOneWorkerJob(sysA: AllocRef, job: &WorkerJob) -> WorkerItemResult {
     }
   } else {
     // LLVM SLKF fragment -> LLVM bitcode -> llvm_native (or clang fallback).
-    bcBytes := match bitcode_mod.compile(sysA, job.payload.asBytes()) {
+    emitted := ByteBuf.new(sysA);
+    if (job.emitUnit) {
+      emitted = match emitCguLlvmFragment(sysA, job.cguIdx, &mut job.unit, job.targetId, job.optLevel, "") {
+        .Ok(b) => b,
+        .Err(ce) => {
+          if (ce.isAlloc()) {
+            return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) };
+          }
+          return WorkerItemResult {
+            .jobIndex = job.jobIndex,
+            .ok = false,
+            .oom = false,
+            .error = match ByteBuf.fromSlice(sysA, ce.asBytes()) {
+              .Ok(b) => b,
+              .Err(_) => ByteBuf.new(sysA),
+            },
+          };
+        },
+      };
+    }
+    const fragment := job.emitUnit ? emitted.asBytes() : job.payload.asBytes();
+    bcBytes := match bitcode_mod.compile(sysA, fragment) {
       .Ok(b) => b,
       .Err(_) => {
         return WorkerItemResult { .jobIndex = job.jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA) };
@@ -1674,25 +1703,387 @@ fn compileOneWorkerJob(sysA: AllocRef, job: &WorkerJob) -> WorkerItemResult {
   };
 }
 
-fn runWorkerBatch(batch: WorkerBatch) -> WorkerResultBatch {
-  sysA := workerAllocRef();
-  const tasks := batch.tasks.asSlice();
-  items := match Vec<WorkerItemResult>.withCapacity(sysA, tasks.len) {
-    .Ok(v) => v,
-    .Err(_) => {
-      return WorkerResultBatch { .items = Vec<WorkerItemResult>.new(sysA), .oom = true };
-    },
-  };
-  for (i: usize = 0; i < tasks.len; i++) {
-    res := compileOneWorkerJob(sysA, &tasks[i]);
-    match items.push(res) {
-      .Ok(_) => {},
-      .Err(_) => {
-        return WorkerResultBatch { .items = items, .oom = true };
-      },
-    };
+// =================================================================================================
+// LLVM Module Partitioning (Parallel LLVM Codegen of One Large Unit)
+// =================================================================================================
+// Without `-C codegen-units` a crate lowers to one codegen unit, and LLVM takes most of an LLVM
+// build. A large unit is split here into modules that compile in parallel. The split depends only
+// on the unit's contents, never on the thread count, so the objects are the same on every host.
+/// SSA instructions per LLVM module when a unit is split. A unit below twice this stays whole.
+const PART_COST: usize = 6000;
+/// Most modules one unit is split into.
+const PART_MAX: usize = 16;
+/// Optimized builds copy internal functions with at most this many SSA instructions into every
+/// module that refers to them, as `rustc` does for inline functions, so LLVM can still inline
+/// them and drop the copies it inlined everywhere.
+const PART_COPY_COST: usize = 40;
+const NO_ITEM: usize = ~0usize;
+const NO_PART: u32 = ~0u32;
+
+/// How one unit's functions (items `0..F`) and data objects (items `F..F+O`) map to modules.
+owned struct LlvmPartPlan {
+  count: usize,
+  /// The module that defines each item, or `NO_PART` for a copied function.
+  home: Vec<u32>,
+  copied: Vec<bool>,
+  /// Internal items referred to from another module, renamed to a unit-unique global name.
+  promoted: Vec<bool>,
+  /// The items each item refers to: `refItems[refStart[i]..refStart[i + 1]]`.
+  refStart: Vec<usize>,
+  refItems: Vec<usize>,
+  names: InternIndex,
+};
+
+fn bytesEqual(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false; }
+  for (i: usize = 0; i < left.len; i++) {
+    if (left[i] != right[i]) { return false; }
   }
-  return WorkerResultBatch { .items = items, .oom = false };
+  return true;
+}
+
+fn partNameHash(name: &[u8]) -> u64 {
+  return InternIndex.hashBytes(combineHash(0u64, 0u64), name);
+}
+
+fn partItemName(unit: &Lowered, item: usize) -> &[u8] {
+  const fnCount := unit.functions.len();
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].function.name();
+  }
+  return unit.objects.asSlice()[item - fnCount].symbol.asBytes();
+}
+
+fn partItemExported(unit: &Lowered, item: usize) -> bool {
+  const fnCount := unit.functions.len();
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].exported.len() > 0usize;
+  }
+  return unit.objects.asSlice()[item - fnCount].exported;
+}
+
+fn partItemCost(unit: &Lowered, item: usize) -> usize {
+  const fnCount := unit.functions.len();
+  if (item < fnCount) {
+    return unit.functions.asSlice()[item].function.instructionCount() + 1usize;
+  }
+  return 1usize;
+}
+
+fn partFindItem(names: &InternIndex, unit: &Lowered, name: &[u8]) -> usize {
+  cur := names.first(partNameHash(name));
+  while (cur != NO_ENTRY) {
+    if (bytesEqual(partItemName(unit, cur), name)) { return cur; }
+    cur = names.after(cur);
+  }
+  return NO_ITEM;
+}
+
+/// Marks in `member` (`member[i] == part`) the items module `part` holds: those it defines and,
+/// transitively, the copied functions they refer to.
+fn markPartMembers(plan: &LlvmPartPlan, part: u32, member: &mut Vec<u32>, work: &mut Vec<usize>) -> Result<bool, AllocError> {
+  const home := plan.home.asSlice();
+  const copied := plan.copied.asSlice();
+  const starts := plan.refStart.asSlice();
+  const refs := plan.refItems.asSlice();
+  mem := member.asMutSlice();
+  work.clear();
+  for (i: usize = 0; i < home.len; i++) {
+    if (home[i] == part) {
+      mem[i] = part;
+      try work.push(i);
+    }
+  }
+  while (!work.isEmpty()) {
+    if let .Some(x) = work.pop() {
+      for (r: usize = starts[x]; r < starts[x + 1usize]; r++) {
+        const y := refs[r];
+        if (copied[y] && mem[y] != part) {
+          mem[y] = part;
+          try work.push(y);
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+/// Splits `unit` into modules of about `PART_COST` SSA instructions, or returns `.None` when it
+/// stays one module. Each module defines the items reached first from its share of the unit's
+/// roots (exported or unreferenced items, in unit order), so callees stay with their callers.
+fn planLlvmPartitions(a: AllocRef, unit: &Lowered, copySmall: bool) -> Result<Option<LlvmPartPlan>, AllocError> {
+  const fns := unit.functions.asSlice();
+  const objs := unit.objects.asSlice();
+  const n := fns.len + objs.len;
+  total: usize = 0;
+  for (i: usize = 0; i < n; i++) {
+    total += partItemCost(unit, i);
+  }
+  maxCount := total / PART_COST;
+  if (maxCount > PART_MAX) { maxCount = PART_MAX; }
+  if (maxCount < 2usize) { return .Ok(.None); }
+  // A `blockaddress` constant must stay in its function's module.
+  for (oi: usize = 0; oi < objs.len; oi++) {
+    const ptrs := objs[oi].pointers.asSlice();
+    for (pi: usize = 0; pi < ptrs.len; pi++) {
+      if (ptrs[pi].blockTag != 0u32) { return .Ok(.None); }
+    }
+  }
+
+  names := try InternIndex.withCapacity(a, n);
+  for (i: usize = 0; i < n; i++) {
+    _ := try names.record(partNameHash(partItemName(unit, i)));
+  }
+  refStart := try Vec<usize>.withCapacity(a, n + 1usize);
+  refItems := Vec<usize>.new(a);
+  referenced := try Vec<bool>.withCapacity(a, n);
+  for (i: usize = 0; i < n; i++) {
+    try referenced.push(false);
+  }
+  for (i: usize = 0; i < n; i++) {
+    try refStart.push(refItems.len());
+    if (i < fns.len) {
+      const f := &fns[i].function;
+      for (s: usize = 0; s < f.symbolCount(); s++) {
+        const y := partFindItem(&names, unit, f.symbolName(s));
+        if (y != NO_ITEM && y != i) {
+          try refItems.push(y);
+          referenced.asMutSlice()[y] = true;
+        }
+      }
+    } else {
+      const ptrs := objs[i - fns.len].pointers.asSlice();
+      for (pi: usize = 0; pi < ptrs.len; pi++) {
+        const y := partFindItem(&names, unit, ptrs[pi].symbol.asBytes());
+        if (y != NO_ITEM && y != i) {
+          try refItems.push(y);
+          referenced.asMutSlice()[y] = true;
+        }
+      }
+    }
+  }
+  try refStart.push(refItems.len());
+
+  home := try Vec<u32>.withCapacity(a, n);
+  copied := try Vec<bool>.withCapacity(a, n);
+  placed: usize = 0;
+  for (i: usize = 0; i < n; i++) {
+    try home.push(NO_PART);
+    const copy := copySmall && i < fns.len && !partItemExported(unit, i) && referenced.asSlice()[i]
+    && partItemCost(unit, i) <= PART_COPY_COST;
+    try copied.push(copy);
+    if (!copy) { placed += partItemCost(unit, i); }
+  }
+
+  // Order the placed items depth first from each root in unit order (then from any item left),
+  // so callees follow their callers, and cut that order into modules of equal cost.
+  seen := try Vec<bool>.withCapacity(a, n);
+  for (i: usize = 0; i < n; i++) {
+    try seen.push(false);
+  }
+  order := try Vec<usize>.withCapacity(a, n);
+  stack := Vec<usize>.new(a);
+  const starts := refStart.asSlice();
+  const refs := refItems.asSlice();
+  for (pass: usize = 0; pass < 2usize; pass++) {
+    for (r: usize = 0; r < n; r++) {
+      if (copied.asSlice()[r] || seen.asSlice()[r]) { continue; }
+      if (pass == 0usize && referenced.asSlice()[r] && !partItemExported(unit, r)) { continue; }
+      seen.asMutSlice()[r] = true;
+      try stack.push(r);
+      while (!stack.isEmpty()) {
+        if let .Some(x) = stack.pop() {
+          // Copies are not placed, but what they refer to is.
+          if (!copied.asSlice()[x]) { try order.push(x); }
+          k := starts[x + 1usize];
+          while (k > starts[x]) {
+            k -= 1usize;
+            const y := refs[k];
+            if (!seen.asSlice()[y]) {
+              seen.asMutSlice()[y] = true;
+              try stack.push(y);
+            }
+          }
+        }
+      }
+    }
+  }
+  // A large item can span a module's share; number only the modules that receive items.
+  acc: usize = 0;
+  count: usize = 0;
+  last: usize = NO_ITEM;
+  const ord := order.asSlice();
+  for (k: usize = 0; k < ord.len; k++) {
+    const share := acc * maxCount / placed;
+    if (share != last) {
+      last = share;
+      count += 1usize;
+    }
+    home.asMutSlice()[ord[k]] = @cast<u32>(count - 1usize);
+    acc += partItemCost(unit, ord[k]);
+  }
+  if (count < 2usize) { return .Ok(.None); }
+
+  plan := LlvmPartPlan {
+    .count = count,
+    .home = home,
+    .copied = copied,
+    .promoted = Vec<bool>.new(a),
+    .refStart = refStart,
+    .refItems = refItems,
+    .names = names,
+  };
+  for (i: usize = 0; i < n; i++) {
+    try plan.promoted.push(false);
+  }
+  member := try Vec<u32>.withCapacity(a, n);
+  for (i: usize = 0; i < n; i++) {
+    try member.push(NO_PART);
+  }
+  work := Vec<usize>.new(a);
+  for (p: usize = 0; p < count; p++) {
+    const pid := @cast<u32>(p);
+    _ := try markPartMembers(&plan, pid, &mut member, &mut work);
+    const mem := member.asSlice();
+    for (x: usize = 0; x < n; x++) {
+      if (mem[x] != pid) { continue; }
+      for (k: usize = plan.refStart.asSlice()[x]; k < plan.refStart.asSlice()[x + 1usize]; k++) {
+        const y := plan.refItems.asSlice()[k];
+        if (mem[y] != pid && !partItemExported(unit, y)) {
+          plan.promoted.asMutSlice()[y] = true;
+        }
+      }
+    }
+  }
+  return .Ok(.Some(plan));
+}
+
+/// The name a reference from module `part` uses for `name`, when it differs from `name`.
+fn partRefName(
+  a: AllocRef,
+  unit: &Lowered,
+  plan: &LlvmPartPlan,
+  member: &[u32],
+  part: u32,
+  promoPrefix: &[u8],
+  name: &[u8],
+) -> Result<Option<ByteBuf>, AllocError> {
+  const y := partFindItem(&plan.names, unit, name);
+  if (y == NO_ITEM) { return .Ok(.None); }
+  if (plan.promoted.asSlice()[y]) {
+    out := try ByteBuf.fromSlice(a, promoPrefix);
+    try out.pushBytes(name);
+    return .Ok(.Some(out));
+  }
+  const fnCount := unit.functions.len();
+  if (member[y] != part && y < fnCount) {
+    // Another module defines it under its exported name.
+    const exp := unit.functions.asSlice()[y].exported.asBytes();
+    if (exp.len > 0usize && !bytesEqual(exp, name)) {
+      return .Ok(.Some(try ByteBuf.fromSlice(a, exp)));
+    }
+  }
+  return .Ok(.None);
+}
+
+/// Copies module `part` of `unit` into a new unit allocated from `a`, renaming promoted items
+/// and references to items another module exports.
+fn buildLlvmPartition(
+  a: AllocRef,
+  unit: &Lowered,
+  plan: &LlvmPartPlan,
+  member: &[u32],
+  part: u32,
+  promoPrefix: &[u8],
+) -> Result<Lowered, AllocError> {
+  out := Lowered.make(a);
+  const fns := unit.functions.asSlice();
+  for (i: usize = 0; i < fns.len; i++) {
+    if (member[i] != part) { continue; }
+    f := try fns[i].function.clone(a);
+    for (s: usize = 0; s < f.symbolCount(); s++) {
+      if let .Some(renamed) = try partRefName(a, unit, plan, member, part, promoPrefix, f.symbolName(s)) {
+        _ := try f.renameSymbol(s, renamed.asBytes());
+      }
+    }
+    exp := try fns[i].exported.clone(a);
+    if (plan.promoted.asSlice()[i]) {
+      exp = try ByteBuf.fromSlice(a, promoPrefix);
+      try exp.pushBytes(fns[i].function.name());
+      f.symbol = try exp.clone(a);
+    }
+    try out.functions.push(LoweredFunction { .function = f, .exported = exp });
+  }
+  const objs := unit.objects.asSlice();
+  for (oi: usize = 0; oi < objs.len; oi++) {
+    const item := fns.len + oi;
+    if (member[item] != part) { continue; }
+    obj := try objs[oi].clone(a);
+    ptrs := obj.pointers.asMutSlice();
+    for (pi: usize = 0; pi < ptrs.len; pi++) {
+      if let .Some(renamed) = try partRefName(a, unit, plan, member, part, promoPrefix, ptrs[pi].symbol.asBytes()) {
+        ptrs[pi].symbol = renamed;
+      }
+    }
+    if (plan.promoted.asSlice()[item]) {
+      renamed := try ByteBuf.fromSlice(a, promoPrefix);
+      try renamed.pushBytes(objs[oi].symbol.asBytes());
+      obj.symbol = renamed;
+      obj.exported = true;
+    }
+    try out.objects.push(obj);
+  }
+  const weaks := unit.weakObjects.asSlice();
+  for (wi: usize = 0; wi < weaks.len; wi++) {
+    try out.weakObjects.push(try weaks[wi].clone(a));
+  }
+  return .Ok(out);
+}
+
+/// The prefix of promoted names in a unit with content `hash`: unique to the unit, so promoted
+/// names of different crates never collide in one link.
+fn partPromoPrefix(a: AllocRef, hash: ContentHash) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, "__vrp_");
+  const digs := ContentHash.digits(hash);
+  try out.pushBytes(digs.asStr());
+  try out.push('_');
+  return .Ok(out);
+}
+
+/// The cache key of module `part` of `count` split from a unit with content `hash`.
+fn partHash(hash: ContentHash, count: usize, part: usize) -> ContentHash {
+  s := ContentHash.stream();
+  s.append("vel-rust-llvm-part-v1");
+  s.appendWord(hash.high, 8);
+  s.appendWord(hash.low, 8);
+  s.appendWord(@cast<u64>(count), 8);
+  s.appendWord(@cast<u64>(part), 8);
+  return s.finish();
+}
+
+// Worker jobs are claimed from a shared counter, largest first, so uneven jobs still balance.
+// Each worker writes only the result slots of the jobs it claimed.
+struct WorkerQueue {
+  jobs: *WorkerJob,
+  order: *const usize,
+  results: *WorkerItemResult,
+  count: usize,
+  next: AtomicUsize,
+};
+
+fn runWorkerQueue(worker: WorkerContext) -> bool {
+  sysA := workerAllocRef();
+  unsafe {
+    q := &*@cast<*const WorkerQueue>(worker.context);
+    while (true) {
+      i := q.next.fetchAdd(1, Ordering.Relaxed);
+      if (i >= q.count) { break; }
+      const idx := *(q.order + i);
+      res := compileOneWorkerJob(sysA, &mut *(q.jobs + idx));
+      _ := replace(&mut *(q.results + idx), res);
+    }
+  }
+  return true;
 }
 
 // =================================================================================================
@@ -2194,6 +2585,7 @@ pub fn compileUnits(
   // Phase 1: check cache and prepare worker jobs on cache misses.
   sysA := workerAllocRef();
   missJobs := Vec<WorkerJob>.new(sysA);
+  missCosts := Vec<usize>.new(a);
 
   if (isFullLto) {
     mergedSlkf := ByteBuf.new(a);
@@ -2212,6 +2604,7 @@ pub fn compileUnits(
     objFile := try mapBuf(path_mod.join(a, objDest.asStr(), "lto_full.o"));
     try mapBool(objectPaths.push(try mapBuf(objFile.clone(a))));
     cacheMisses = 1usize;
+    try mapBool(missCosts.push(mergedSlkf.len()));
     try mapBool(missJobs.push(WorkerJob {
       .jobIndex = 0usize,
       .isDirect = false,
@@ -2223,9 +2616,87 @@ pub fn compileUnits(
       .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
       .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
       .useCachePublish = false,
+      .emitUnit = false,
+      .unit = Lowered.make(sysA),
+      .cguIdx = 0usize,
     }));
   } else {
+    // Split large LLVM units into modules compiled in parallel, unless `-C codegen-units`
+    // already chose the units or one object is wanted.
+    const splitLlvm := backend == BackendKind.Llvm && !wantObjOnly && Type.isVariant(&opts.codegenUnits, .None);
     for (i: usize = 0; i < unitCount; i++) {
+      if (splitLlvm) {
+        planOpt := match planLlvmPartitions(a, &units[i].unit, opts.optLevel != OptLevel.O0) {
+          .Ok(v) => v,
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
+        if let .Some(plan) = planOpt {
+          const promo := try mapBuf(partPromoPrefix(a, units[i].hash));
+          const itemCount := units[i].unit.functions.len() + units[i].unit.objects.len();
+          member := try mapAllocVecU32(Vec<u32>.withCapacity(a, itemCount));
+          for (k: usize = 0; k < itemCount; k++) {
+            try mapBool(member.push(NO_PART));
+          }
+          work := Vec<usize>.new(a);
+          for (p: usize = 0; p < plan.count; p++) {
+            objDest := ByteBuf.new(a);
+            if (useCache) {
+              objDest = match codegen_cache.wholeObject(a, cacheDir.asStr(), cacheId.asBytes(), partHash(unitCacheKey(units[i].hash, i, false), plan.count, p), false) {
+                .Ok(path) => path,
+                .Err(_) => { return .Err(cgErrStr(a, "failed to access object cache directory")); },
+              };
+            } else {
+              match fs.mkdirAll(a, cacheDir.asStr()) {
+                .Ok(_) => {},
+                .Err(_) => { return .Err(cgErrStr(a, "failed to create object work directory")); },
+              };
+              nameBuf := try mapBuf(ByteBuf.fromStr(a, "cgu_"));
+              try mapBool(nameBuf.pushU64(@cast<u64>(i)));
+              try mapBool(nameBuf.push('_'));
+              try mapBool(nameBuf.pushU64(@cast<u64>(p)));
+              try mapBool(nameBuf.pushStr(".o"));
+              objDest = try mapBuf(path_mod.join(a, cacheDir.asStr(), nameBuf.asStr()));
+            }
+            try mapBool(objectPaths.push(try mapBuf(objDest.clone(a))));
+            if (useCache && fs.exists(a, objDest.asStr())) {
+              cacheHits = cacheHits + 1usize;
+              continue;
+            }
+            cacheMisses = cacheMisses + 1usize;
+            const pid := @cast<u32>(p);
+            match markPartMembers(&plan, pid, &mut member, &mut work) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)); },
+            };
+            partUnit := match buildLlvmPartition(sysA, &units[i].unit, &plan, member.asSlice(), pid, promo.asBytes()) {
+              .Ok(u) => u,
+              .Err(e) => { return .Err(.Alloc(e)); },
+            };
+            cost: usize = 0;
+            const pfns := partUnit.functions.asSlice();
+            for (k: usize = 0; k < pfns.len; k++) {
+              cost += pfns[k].function.instructionCount();
+            }
+            try mapBool(missCosts.push(cost));
+            try mapBool(missJobs.push(WorkerJob {
+              .jobIndex = objectPaths.len() - 1usize,
+              .isDirect = false,
+              .targetId = targetId,
+              .optLevel = opts.optLevel,
+              .payload = ByteBuf.new(sysA),
+              .localSyms = Vec<ByteBuf>.new(sysA),
+              .outPath = try mapBuf(ByteBuf.fromSlice(sysA, objDest.asBytes())),
+              .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
+              .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
+              .useCachePublish = useCache,
+              .emitUnit = true,
+              .unit = partUnit,
+              .cguIdx = i,
+            }));
+          }
+          continue;
+        }
+      }
       objDest := ByteBuf.new(a);
       if (wantObjOnly && unitCount == 1usize) {
         match &objOv {
@@ -2274,8 +2745,9 @@ pub fn compileUnits(
         for (li: usize = 0; li < lsSlice.len; li++) {
           try mapBool(sysLocals.push(try mapBuf(ByteBuf.fromSlice(sysA, lsSlice[li].asBytes()))));
         }
+        try mapBool(missCosts.push(fragBytes.len()));
         try mapBool(missJobs.push(WorkerJob {
-          .jobIndex = i,
+          .jobIndex = objectPaths.len() - 1usize,
           .isDirect = true,
           .targetId = targetId,
           .optLevel = opts.optLevel,
@@ -2285,12 +2757,16 @@ pub fn compileUnits(
           .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
           .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
           .useCachePublish = useCache,
+          .emitUnit = false,
+          .unit = Lowered.make(sysA),
+          .cguIdx = i,
         }));
       } else {
         emptyPrefix: &[u8] = "";
         slkf := try emitCguLlvmFragment(a, i, &mut units[i].unit, targetId, opts.optLevel, emptyPrefix);
+        try mapBool(missCosts.push(slkf.len()));
         try mapBool(missJobs.push(WorkerJob {
-          .jobIndex = i,
+          .jobIndex = objectPaths.len() - 1usize,
           .isDirect = false,
           .targetId = targetId,
           .optLevel = opts.optLevel,
@@ -2300,12 +2776,17 @@ pub fn compileUnits(
           .workDir = try mapBuf(ByteBuf.fromSlice(sysA, cacheDir.asBytes())),
           .clangPath = try mapBuf(ByteBuf.fromSlice(sysA, clangBytes)),
           .useCachePublish = useCache,
+          .emitUnit = false,
+          .unit = Lowered.make(sysA),
+          .cguIdx = i,
         }));
       }
     }
   }
 
-  // Phase 2: compile cache misses (inline when <= 1 miss or 1 worker, parallel via std.thread otherwise).
+  // Phase 2: compile cache misses (inline when <= 1 miss or 1 worker, otherwise on worker threads
+  // that claim jobs largest first). Results are checked in job order, so the reported error does
+  // not depend on scheduling.
   const missCount := missJobs.len();
   if (missCount > 0usize) {
     match fs.mkdirAll(a, cacheDir.asStr()) {
@@ -2314,85 +2795,65 @@ pub fn compileUnits(
     };
     const reqWorkers := match opts.codegenUnits {
       .Some(n) => @cast<usize>(n),
-      .None => 4usize,
+      .None => thread.availableParallelism(),
     };
     effWorkers := (reqWorkers == 0usize) ? 1usize : reqWorkers;
     if (effWorkers > missCount) {
       effWorkers = missCount;
     }
 
+    results := try mapAllocVecResult(Vec<WorkerItemResult>.withCapacity(sysA, missCount));
     if (missCount == 1usize || effWorkers <= 1usize) {
-      const mSlice := missJobs.asSlice();
+      mSlice := missJobs.asMutSlice();
       for (mi: usize = 0; mi < mSlice.len; mi++) {
-        res := compileOneWorkerJob(sysA, &mSlice[mi]);
-        if (!res.ok) {
-          if (res.oom) {
-            return .Err(.Alloc(.OutOfMemory));
-          }
-          return .Err(cgErrStr(a, res.error.asBytes()));
-        }
+        try mapBool(results.push(compileOneWorkerJob(sysA, &mut mSlice[mi])));
+        if (!results.asSlice()[mi].ok) { break; }
       }
     } else {
-      batches := match Vec<WorkerBatch>.withCapacity(sysA, effWorkers) {
-        .Ok(v) => v,
-        .Err(e) => { return .Err(.Alloc(e)); },
-      };
-      for (wi: usize = 0; wi < effWorkers; wi++) {
-        try mapBool(batches.push(WorkerBatch { .tasks = Vec<WorkerJob>.new(sysA) }));
+      // Largest first, ties in job order.
+      order := try mapAllocVecUsize(Vec<usize>.withCapacity(a, missCount));
+      for (mi: usize = 0; mi < missCount; mi++) {
+        try mapBool(order.push(mi));
+        try mapBool(results.push(WorkerItemResult {
+          .jobIndex = missJobs.asSlice()[mi].jobIndex, .ok = false, .oom = true, .error = ByteBuf.new(sysA)
+        }));
       }
-      // Shard jobs round-robin across worker batches.
-      shardIdx: usize = 0usize;
-      while (missJobs.len() > 0usize) {
-        if let .Some(job) = missJobs.pop() {
-          try mapBool(batches.asMutSlice()[shardIdx].tasks.push(job));
-          shardIdx = (shardIdx + 1usize) % effWorkers;
+      const costs := missCosts.asSlice();
+      ord := order.asMutSlice();
+      for (x: usize = 1; x < ord.len; x++) {
+        const v := ord[x];
+        y := x;
+        while (y > 0usize && costs[ord[y - 1usize]] < costs[v]) {
+          ord[y] = ord[y - 1usize];
+          y -= 1usize;
         }
+        ord[y] = v;
       }
-      handles := match Vec<JoinHandle<WorkerResultBatch>>.withCapacity(a, effWorkers) {
-        .Ok(v) => v,
-        .Err(e) => { return .Err(.Alloc(e)); },
-      };
-      syncA := workerSyncAlloc();
-      while (batches.len() > 1usize) {
-        if let .Some(wb) = batches.pop() {
-          match thread.spawnWith<WorkerBatch, WorkerResultBatch>(syncA, wb, runWorkerBatch) {
-            .Ok(h) => { try mapBool(handles.push(h)); },
-            .Err(_) => {
-              while (handles.len() > 0usize) {
-                if let .Some(jh) = handles.pop() {
-                  _ := jh.join();
-                }
-              }
-              return .Err(cgErrStr(a, "failed to spawn codegen worker thread"));
-            },
-          };
+      if (backend == BackendKind.Llvm) {
+        bytes: usize = 0;
+        for (mi: usize = 0; mi < missCount; mi++) {
+          bytes += missJobs.asSlice()[mi].payload.len();
         }
+        llvm_native.prepareParallel(a, effWorkers, bytes);
       }
-      if let .Some(localBatch) = batches.pop() {
-        localRes := runWorkerBatch(localBatch);
-        if (localRes.oom) { return .Err(.Alloc(.OutOfMemory)); }
-        const lItems := localRes.items.asSlice();
-        for (ri: usize = 0; ri < lItems.len; ri++) {
-          if (!lItems[ri].ok) {
-            return .Err(lItems[ri].oom ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, lItems[ri].error.asBytes()));
-          }
-        }
+      unsafe {
+        queue: WorkerQueue = {
+          .jobs = missJobs.asMutSlice().ptr,
+          .order = order.asSlice().ptr,
+          .results = results.asMutSlice().ptr,
+          .count = missCount,
+          .next = AtomicUsize.new(0),
+        };
+        match runWorkers(a, { .context = @cast<*const void>(&queue) }, &runWorkerQueue, missCount, effWorkers) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)); },
+        };
       }
-      while (handles.len() > 0usize) {
-        if let .Some(h) = handles.pop() {
-          match h.join() {
-            .Ok(rb) => {
-              if (rb.oom) { return .Err(.Alloc(.OutOfMemory)); }
-              const rItems := rb.items.asSlice();
-              for (ri: usize = 0; ri < rItems.len; ri++) {
-                if (!rItems[ri].ok) {
-                  return .Err(rItems[ri].oom ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, rItems[ri].error.asBytes()));
-                }
-              }
-            },
-            .Err(_) => { return .Err(cgErrStr(a, "worker thread panicked during codegen")); },
-          };
-        }
+    }
+    const rItems := results.asSlice();
+    for (ri: usize = 0; ri < rItems.len; ri++) {
+      if (!rItems[ri].ok) {
+        return .Err(rItems[ri].oom ? CodegenError.Alloc(.OutOfMemory) : cgErrStr(a, rItems[ri].error.asBytes()));
       }
     }
   }
