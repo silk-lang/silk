@@ -41,6 +41,7 @@ import backend.ssa_function {
   SsaFunction,
   attributeAlwaysInline,
   attributeNoInline,
+  none as ssaNone,
 }
 import backend.ssa_inline as ssa_inline
 import backend.ssa_inline {
@@ -1208,6 +1209,23 @@ pub fn buildComplexDivHelperSsa(
   re2 := try f.binary(Binary.SDiv, numRe2, den2);
   im2 := try f.binary(Binary.SDiv, numIm2, den2);
   _ := try f.retPair(re2, im2);
+  return .Ok(f);
+}
+
+/// Builds `void sym(void) { atexit(*slot); }`, which runs at startup for a function with
+/// `__attribute__((destructor))`; `slot` is a data object that holds the function's address.
+/// `atexit` calls back in the reverse order of registration and after the handlers that `main`
+/// registers, which is when destructors run.
+pub fn buildDestructorThunkSsa(a: AllocRef, sym: &[u8], slot: &[u8]) -> Result<SsaFunction, AllocError> {
+  f := try SsaFunction.new(a, sym, 64);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  entryBlk := try f.newBlock();
+  f.startBlock(entryBlk);
+  slotAddress := try f.symbolAddress(slot, 0, false);
+  destructor := try f.load(f.addressKind(), slotAddress, 0, 8);
+  args: [1]u64 = { destructor };
+  _ := try f.call("atexit", args[..], Kind.integer(32));
+  _ := try f.ret(ssaNone());
   return .Ok(f);
 }
 
@@ -3935,30 +3953,95 @@ pub fn compileLinkedUnit(
   _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, &mut fnNeeded, &mut fnEmitAsLocal);
 
   localPlaces := Vec<Vec<i32>>.new(a);
-  // `__attribute__((constructor))`: one startup-table entry for each such function emitted. The
-  // entries join the unit's objects before any body is emitted, so inlining and identical-code
-  // folding see the reference to the function.
+  // `__attribute__((constructor))`: one startup-table entry for each such function emitted, in
+  // order of priority and then of definition. `__attribute__((destructor))`: an entry for a
+  // small function that hands the destructor to `atexit`, so destructors run at exit in the
+  // reverse of that order. The entries join the unit's objects before any body is emitted, so
+  // inlining and identical-code folding see the references to the functions.
   constructorUnsupported := false;
   const fnNeededSlice := fnNeeded.asSlice();
+  initOrder := Vec<usize>.new(a);
   for (ci: usize = 0; ci < fnSpecs.len; ci++) {
-    if (fnSpecs[ci].isConstructor && fnNeededSlice[ci]) {
-      if (isLlvm || isX86Linux) {
-        entry := try LD.makeInitializerObject(a, fnSpecs[ci].linkSymbol.asBytes(), target);
-        _ := try localSymbols.add(a, entry.data.symbol.asBytes());
-        if (isLlvm) {
-          try opt.llvmObjects.push(try copyDataObject(a, &entry.data));
-        } else {
-          try x86Frag.objects.push(try LD.toX86Object(a, &entry));
-        }
-      } else {
-        constructorUnsupported = true;
+    if (fnNeededSlice[ci]) {
+      // Two slots for each function: its constructor entry, then its destructor entry.
+      if (fnSpecs[ci].constructor != 0) { try initOrder.push(ci * 2); }
+      if (fnSpecs[ci].destructor != 0) { try initOrder.push(ci * 2 + 1); }
+    }
+  }
+  for (oi: usize = 0; oi < initOrder.len(); oi++) {
+    best := oi;
+    bestPriority: u32 = 0;
+    for (oj: usize = oi; oj < initOrder.len(); oj++) {
+      const slot := initOrder.asSlice()[oj];
+      const spec := &fnSpecs[slot / 2];
+      const priority := (slot % 2 == 0) ? spec.constructor : spec.destructor;
+      if (oj == oi || priority < bestPriority) {
+        best = oj;
+        bestPriority = priority;
       }
+    }
+    // Move the chosen slot to `oi` and keep the order of the ones it passes.
+    const chosen := initOrder.asSlice()[best];
+    for (ok: usize = best; ok > oi; ok--) {
+      const moved := initOrder.asSlice()[ok - 1];
+      initOrder.asMutSlice()[ok] = moved;
+    }
+    initOrder.asMutSlice()[oi] = chosen;
+    const ci := chosen / 2;
+    const fnSymbol := fnSpecs[ci].linkSymbol.asBytes();
+    if (!(isLlvm || isX86Linux)) {
+      constructorUnsupported = true;
+      continue;
+    }
+    entrySymbol := try ByteBuf.fromSlice(a, fnSymbol);
+    if (chosen % 2 == 1) {
+      // A Darwin `__asm` label starts with byte 1, which only has meaning at the start of a symbol.
+      const bare := (fnSymbol.len > 0 && fnSymbol[0] == 1) ? fnSymbol[1..fnSymbol.len] : fnSymbol;
+      entrySymbol = try ByteBuf.fromStr(a, "__silk_fini.");
+      try entrySymbol.pushBytes(bare);
+      // The thunk reads the destructor's address from a data object. A pointer in an object is
+      // how the rest of the unit learns that a function's address is taken.
+      slotSymbol := try ByteBuf.fromStr(a, "__silk_fini_slot.");
+      try slotSymbol.pushBytes(bare);
+      thunk := try buildDestructorThunkSsa(a, entrySymbol.asBytes(), slotSymbol.asBytes());
+      slotObject := try LD.makeFunctionPointerObject(a, slotSymbol, fnSymbol, target);
+      _ := try localSymbols.add(a, slotObject.data.symbol.asBytes());
+      if (isLlvm) {
+        try opt.llvmObjects.push(try copyDataObject(a, &slotObject.data));
+      } else {
+        try x86Frag.objects.push(try LD.toX86Object(a, &slotObject));
+      }
+      _ := try localSymbols.add(a, entrySymbol.asBytes());
+      if (isLlvm) {
+        try opt.llvmFunctions.push(LoweredFunction { .function = thunk, .exported = ByteBuf.new(a) });
+      } else {
+        skipped := Skipped.none(a);
+        _ := try ssa_pipeline.prepare(&mut thunk, Level.O0, &skipped, true, false);
+        emptyExp: &[u8] = "";
+        match x86_emit.emit(a, &thunk, entrySymbol.asBytes(), emptyExp, Level.O0) {
+          .Ok(emitted) => { try x86Frag.functions.push(emitted); },
+          .Err(err) => {
+            match err {
+              X86ObjectError.Unsupported(_) => { constructorUnsupported = true; },
+              X86ObjectError.Alloc(oom) => { return .Err(oom); },
+            };
+            continue;
+          },
+        };
+      }
+    }
+    entry := try LD.makeInitializerObject(a, entrySymbol.asBytes(), bestPriority - 1, target);
+    _ := try localSymbols.add(a, entry.data.symbol.asBytes());
+    if (isLlvm) {
+      try opt.llvmObjects.push(try copyDataObject(a, &entry.data));
+    } else {
+      try x86Frag.objects.push(try LD.toX86Object(a, &entry));
     }
   }
 
   emitFailed := false;
   if (constructorUnsupported) {
-    try errorDetail.pushStr("vel cc: __attribute__((constructor)) is not supported by the direct backend for this target; use --backend=llvm\n");
+    try errorDetail.pushStr("vel cc: __attribute__((constructor)) and __attribute__((destructor)) are not supported by the direct backend for this target; use --backend=llvm\n");
     emitFailed = true;
   } else if (wholeUnit) {
     emitFailed = try emitUnitWhole(

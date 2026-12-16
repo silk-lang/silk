@@ -762,6 +762,30 @@ fn markFunctionAttributes(f: &mut SsaFunction, _returnsTwice: bool, strictFloat:
   return;
 }
 
+/// A label or a pending `goto` in a function that has `__attribute__((cleanup))` objects: the
+/// compound statements open there and the cleanups in scope.
+owned struct CleanupPoint {
+  labelId: u32,
+  /// Block that a pending `goto` jumped to; it runs the cleanups and continues to the label.
+  block: usize,
+  scopeIds: Vec<u32>,
+  scopeMarks: Vec<usize>,
+  cleanups: Vec<u32>,
+};
+
+/// First cleanup of a `goto` at `from` that jumping to a label at `to` leaves behind: the
+/// cleanups of the scopes that do not enclose the label. A backward jump inside a shared scope
+/// also leaves the objects declared after the label.
+fn gotoCleanupBase(from: &CleanupPoint, to: &CleanupPoint, backward: bool) -> usize {
+  const a := from.scopeIds.asSlice();
+  const b := to.scopeIds.asSlice();
+  shared: usize = 0;
+  while (shared < a.len && shared < b.len && a[shared] == b[shared]) { shared = shared + 1usize; }
+  base := (shared < a.len) ? from.scopeMarks.asSlice()[shared] : from.cleanups.len();
+  if (backward && shared == b.len && to.cleanups.len() < base) { base = to.cleanups.len(); }
+  return base;
+}
+
 // ---------------------------------------------------------------------------
 // Lowering state for one function body
 // ---------------------------------------------------------------------------
@@ -777,6 +801,19 @@ owned struct SsaLowerer {
   breakTargets: Vec<usize>,
   /// Continue target stack (for loops only).
   continueTargets: Vec<usize>,
+  /// `__attribute__((cleanup))` calls of the objects in scope, innermost last.
+  cleanupStack: Vec<u32>,
+  /// One entry for each open compound statement: its statement id, the length of
+  /// `cleanupStack` when it opened, and the lengths of `breakTargets` and `continueTargets`.
+  scopeIds: Vec<u32>,
+  scopeMarks: Vec<usize>,
+  scopeBreaks: Vec<usize>,
+  scopeContinues: Vec<usize>,
+  /// For each label lowered so far while cleanups exist: the open scopes and the length of
+  /// `cleanupStack` at the label.
+  labelSeen: Vec<CleanupPoint>,
+  /// `goto`s to labels not lowered yet that leave objects with cleanups behind.
+  pendingGotos: Vec<CleanupPoint>,
   /// Return ABI classification & hidden `sret` pointer value (`none()` if direct/coerced/void).
   retClass: Classification,
   sretPtr: u64,
@@ -4579,8 +4616,12 @@ impl SsaLowerer {
         return .Ok(true);
       },
       InitKind.Aggregate => {
-        const sz := (try self.layoutOf(&session.types, uq)).size;
-        try self.f.zeroAggregate(dstAddr, sz);
+        if (init.baseInit != NO_INIT) {
+          _ := try self.emitRuntimeInit(dstAddr, ty, init.baseInit, body, unitDecls, session, embedPool, idents);
+        } else {
+          const sz := (try self.layoutOf(&session.types, uq)).size;
+          try self.f.zeroAggregate(dstAddr, sz);
+        }
         const node := session.types.node(uq);
         const items := body.typed.initItems.asSlice();
         const start := @cast<usize>(init.itemsStart);
@@ -6075,6 +6116,28 @@ impl SsaLowerer {
         }
         return .Ok(try self.f.integer(32, 0));
       },
+      BuiltinKind.Ffs | BuiltinKind.Parity => {
+        if (vSlice.len >= 1) {
+          const isFfs := ex.builtinKind == BuiltinKind.Ffs;
+          raw := try self.f.countBits(isFfs ? Count.TrailingZeros : Count.Ones, vSlice[0]);
+          const rk := self.f.kindOf(raw);
+          if (rk.bits > 32) { raw = try self.f.cast(Cast.Trunc, raw, Kind.integer(32)); }
+          if (rk.bits < 32) { raw = try self.f.cast(Cast.ZExt, raw, Kind.integer(32)); }
+          const one := try self.f.integer(32, 1);
+          if (!isFfs) {
+            return .Ok(try self.f.binary(Binary.And, raw, one));
+          }
+          const zeroIn := try self.f.constant(self.f.kindOf(vSlice[0]), 0);
+          const isZero := try self.f.compare(Predicate.Eq, vSlice[0], zeroIn);
+          const zero := try self.f.integer(32, 0);
+          const index := try self.f.binary(Binary.Add, raw, one);
+          return .Ok(try self.f.select(isZero, zero, index));
+        }
+        return .Ok(try self.f.integer(32, 0));
+      },
+      BuiltinKind.Prefetch => {
+        return .Ok(none());
+      },
       BuiltinKind.Bswap16 => {
         if (vSlice.len >= 1) {
           const x := try self.convertValue(vSlice[0], tSlice[0], session.types.scalar(ScalarKind.UnsignedShort), &session.types);
@@ -6771,6 +6834,9 @@ impl SsaLowerer {
         const slot := try self.f.slotOf(lay.size, lay.align);
         try self.stmtExprLocalIds.push(nd.localDeclId);
         try self.stmtExprLocalAddrs.push(slot);
+        if (nd.exprId != NO_EXPR && self.scopeIds.len() > 0usize) {
+          try self.cleanupStack.push(nd.exprId);
+        }
         if (self.f.isOpen() && nd.localInitId != NO_INIT) {
           try self.emitRuntimeInit(slot, nd.localTy, nd.localInitId, body, unitDecls, session, embedPool, idents);
         }
@@ -6781,6 +6847,13 @@ impl SsaLowerer {
         const st := @cast<usize>(nd.childrenStart);
         const len := @cast<usize>(nd.childrenLen);
         lastVal := none();
+        // Statement-expression blocks share the scope lists with compound statements; the high
+        // bit keeps their ids apart.
+        const cleanupMark := self.cleanupStack.len();
+        try self.scopeIds.push(0x80000000 | nodeId);
+        try self.scopeMarks.push(cleanupMark);
+        try self.scopeBreaks.push(self.breakTargets.len());
+        try self.scopeContinues.push(self.continueTargets.len());
         i := 0usize;
         while (i < len && st + i < children.len) {
           const isLast := yieldResult && (i + 1usize == len);
@@ -6788,6 +6861,12 @@ impl SsaLowerer {
           if (isLast) { lastVal = r; }
           i = i + 1usize;
         }
+        try self.emitCleanupsFrom(cleanupMark, body, unitDecls, session, embedPool, idents);
+        self.cleanupStack.truncate(cleanupMark);
+        _ := self.scopeIds.pop();
+        _ := self.scopeMarks.pop();
+        _ := self.scopeBreaks.pop();
+        _ := self.scopeContinues.pop();
         return .Ok(lastVal);
       },
       StmtExprNodeKind.If => {
@@ -6885,15 +6964,23 @@ impl SsaLowerer {
       StmtExprNodeKind.Break => {
         if (self.f.isOpen() && self.breakTargets.len() > 0usize) {
           const dst := self.breakTargets.asSlice()[self.breakTargets.len() - 1usize];
-          try self.f.jump(dst);
+          const cleanupBase := self.jumpCleanupBase(true);
+          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents);
+          if (self.f.isOpen()) { try self.f.jump(dst); }
         }
         return .Ok(none());
       },
       StmtExprNodeKind.Continue => {
         if (self.f.isOpen() && self.continueTargets.len() > 0usize) {
           const dst := self.continueTargets.asSlice()[self.continueTargets.len() - 1usize];
-          try self.f.jump(dst);
+          const cleanupBase := self.jumpCleanupBase(false);
+          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents);
+          if (self.f.isOpen()) { try self.f.jump(dst); }
         }
+        return .Ok(none());
+      },
+      StmtExprNodeKind.Return => {
+        _ := try self.lowerReturn(nd.exprId, body, unitDecls, session, embedPool, idents);
         return .Ok(none());
       },
     };
@@ -6910,6 +6997,116 @@ impl SsaLowerer {
     idents: &IdentTable,
   ) -> Result<u64, AllocError> {
     return .Ok(try self.lowerStmtExprNode(ex.lhs, !session.types.isVoid(ex.ty), body, unitDecls, session, embedPool, idents));
+  }
+
+  /// Runs the cleanups in `cleanups[from..]`, innermost first, and leaves the list as it is.
+  fn emitCleanupCalls(
+    self: &mut Self,
+    cleanups: &[u32],
+    from: usize,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    at := cleanups.len;
+    while (at > from && self.f.isOpen()) {
+      at = at - 1usize;
+      _ := try self.lowerExpr(cleanups[at], body, unitDecls, session, embedPool, idents);
+    }
+    return .Ok(true);
+  }
+
+  /// Runs the cleanups in scope from index `from` up, as leaving their scopes does.
+  fn emitCleanupsFrom(
+    self: &mut Self,
+    from: usize,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (self.cleanupStack.len() <= from) { return .Ok(true); }
+    pending := Vec<u32>.new(self._alloc);
+    for (i: usize = 0; i < self.cleanupStack.len(); i++) {
+      try pending.push(self.cleanupStack.asSlice()[i]);
+    }
+    return self.emitCleanupCalls(pending.asSlice(), from, body, unitDecls, session, embedPool, idents);
+  }
+
+  /// First cleanup that a `break` (`forBreak`) or `continue` leaves behind: the mark of the
+  /// outermost scope opened inside the statement that the jump leaves.
+  fn jumpCleanupBase(self: &Self, forBreak: bool) -> usize {
+    base := self.cleanupStack.len();
+    const targets := forBreak ? self.breakTargets.len() : self.continueTargets.len();
+    at := self.scopeIds.len();
+    while (at > 0) {
+      at = at - 1usize;
+      const opened := forBreak ? self.scopeBreaks.asSlice()[at] : self.scopeContinues.asSlice()[at];
+      if (opened < targets) { break; }
+      base = self.scopeMarks.asSlice()[at];
+    }
+    return base;
+  }
+
+  /// The open scopes and the cleanups in scope, for a label or a pending `goto`.
+  fn cleanupPoint(self: &Self, labelId: u32, block: usize) -> Result<CleanupPoint, AllocError> {
+    ids := Vec<u32>.new(self._alloc);
+    marks := Vec<usize>.new(self._alloc);
+    cleanups := Vec<u32>.new(self._alloc);
+    for (i: usize = 0; i < self.scopeIds.len(); i++) {
+      try ids.push(self.scopeIds.asSlice()[i]);
+      try marks.push(self.scopeMarks.asSlice()[i]);
+    }
+    for (i: usize = 0; i < self.cleanupStack.len(); i++) {
+      try cleanups.push(self.cleanupStack.asSlice()[i]);
+    }
+    return .Ok(CleanupPoint {
+      .labelId = labelId, .block = block, .scopeIds = ids, .scopeMarks = marks, .cleanups = cleanups
+    });
+  }
+
+  /// Lowers `return expr;` (`exprId` is `NO_EXPR` for a plain `return;`): the result is
+  /// computed, the cleanups of every object in scope run, and the function returns.
+  fn lowerReturn(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    if (!self.f.isOpen()) { return .Ok(true); }
+    if (exprId != NO_EXPR) {
+      const rEx := body.typed.exprRef(exprId);
+      // An exact aggregate result can use the caller's hidden return buffer.
+      rv := none();
+      if (self.sretPtr != none() && rEx.kind == ExprKind.Call && !rEx.isLvalue
+        && rEx.ty.equals(self.returnTy) && isAggregateType(&session.types, rEx.ty)) {
+        const dst := self.sretPtr;
+        rv = try self.lowerCall(dst, rEx, body, unitDecls, session, embedPool, idents);
+        if (rv == dst) {
+          try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents);
+          if (self.f.isOpen()) {
+            try self.f.ret(none());
+          }
+          return .Ok(true);
+        }
+      } else {
+        rv = try self.lowerExpr(exprId, body, unitDecls, session, embedPool, idents);
+      }
+      // The result is computed before the cleanups of the objects in scope run.
+      try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents);
+      if (self.f.isOpen()) { try self.emitReturn(rv, rEx.ty, &session.types); }
+    } else {
+      try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents);
+      const retTy := self.returnTy;
+      if (self.f.isOpen()) { try self.emitReturn(none(), retTy, &session.types); }
+    }
+    return .Ok(true);
   }
 
   /// Lowers one `TypedStmt` into SSA blocks/instructions.
@@ -6944,6 +7141,9 @@ impl SsaLowerer {
         const ld := body.localDecls.asSlice()[lid];
         if (ld.isStaticLocal || ld.isExtern) {
           return .Ok(true);
+        }
+        if (ld.cleanupExprId != NO_EXPR && self.scopeIds.len() > 0usize) {
+          try self.cleanupStack.push(ld.cleanupExprId);
         }
         if (ld.isVla) {
           // Compute runtime VLA total byte size (`CON-4`, `TY-17`) and allocate via `dynamicSlot`!
@@ -7002,11 +7202,22 @@ impl SsaLowerer {
         const children := body.stmtChildren.asSlice();
         const start := @cast<usize>(st.childrenStart);
         const len := @cast<usize>(st.childrenLen);
+        const cleanupMark := self.cleanupStack.len();
+        try self.scopeIds.push(stmtId);
+        try self.scopeMarks.push(cleanupMark);
+        try self.scopeBreaks.push(self.breakTargets.len());
+        try self.scopeContinues.push(self.continueTargets.len());
         i := 0usize;
         while (i < len && start + i < children.len) {
           try self.lowerStmt(children[start + i], body, unitDecls, session, embedPool, idents);
           i = i + 1usize;
         }
+        try self.emitCleanupsFrom(cleanupMark, body, unitDecls, session, embedPool, idents);
+        self.cleanupStack.truncate(cleanupMark);
+        _ := self.scopeIds.pop();
+        _ := self.scopeMarks.pop();
+        _ := self.scopeBreaks.pop();
+        _ := self.scopeContinues.pop();
         if (st.hasVla && self.f.isOpen() && savedSp != none()) {
           try emitStackRestore(&mut self.f, savedSp);
         }
@@ -7018,6 +7229,26 @@ impl SsaLowerer {
           if (self.f.isOpen()) {
             try self.f.jump(targetBlk);
           }
+          if (st.kind == StmtKind.Label && (self.pendingGotos.len() > 0usize || self.cleanupStack.len() > 0usize)) {
+            here := try self.cleanupPoint(st.labelId, targetBlk);
+            pi := 0usize;
+            while (pi < self.pendingGotos.len()) {
+              if (self.pendingGotos.asSlice()[pi].labelId != st.labelId) {
+                pi = pi + 1usize;
+                continue;
+              }
+              match self.pendingGotos.swapRemove(pi) {
+                .Some(waiting) => {
+                  self.f.startBlock(waiting.block);
+                  const base := gotoCleanupBase(&waiting, &here, false);
+                  try self.emitCleanupCalls(waiting.cleanups.asSlice(), base, body, unitDecls, session, embedPool, idents);
+                  if (self.f.isOpen()) { try self.f.jump(targetBlk); }
+                },
+                .None => {},
+              };
+            }
+            try self.labelSeen.push(here);
+          }
           self.f.startBlock(targetBlk);
         }
         try self.lowerStmt(st.bodyStmt, body, unitDecls, session, embedPool, idents);
@@ -7026,6 +7257,24 @@ impl SsaLowerer {
       StmtKind.Goto => {
         if (self.f.isOpen() && st.labelId != NO_LABEL) {
           const targetBlk := self.labelBlocks.asSlice()[@cast<usize>(st.labelId)];
+          if (self.cleanupStack.len() > 0usize) {
+            // Leaving the scope of an object with a cleanup runs the cleanup first.
+            from := try self.cleanupPoint(st.labelId, 0usize);
+            seen := ~0usize;
+            for (li: usize = 0; li < self.labelSeen.len(); li++) {
+              if (self.labelSeen.asSlice()[li].labelId == st.labelId) { seen = li; }
+            }
+            if (seen != ~0usize) {
+              const base := gotoCleanupBase(&from, &self.labelSeen.asSlice()[seen], true);
+              try self.emitCleanupCalls(from.cleanups.asSlice(), base, body, unitDecls, session, embedPool, idents);
+              if (self.f.isOpen()) { try self.f.jump(targetBlk); }
+            } else {
+              from.block = try self.f.newBlock();
+              try self.f.jump(from.block);
+              try self.pendingGotos.push(from);
+            }
+            return .Ok(true);
+          }
           try self.f.jump(targetBlk);
         }
         return .Ok(true);
@@ -7099,42 +7348,23 @@ impl SsaLowerer {
       StmtKind.Break => {
         if (self.f.isOpen() && self.breakTargets.len() > 0usize) {
           const dst := self.breakTargets.asSlice()[self.breakTargets.len() - 1usize];
-          try self.f.jump(dst);
+          const cleanupBase := self.jumpCleanupBase(true);
+          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents);
+          if (self.f.isOpen()) { try self.f.jump(dst); }
         }
         return .Ok(true);
       },
       StmtKind.Continue => {
         if (self.f.isOpen() && self.continueTargets.len() > 0usize) {
           const dst := self.continueTargets.asSlice()[self.continueTargets.len() - 1usize];
-          try self.f.jump(dst);
+          const cleanupBase := self.jumpCleanupBase(false);
+          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents);
+          if (self.f.isOpen()) { try self.f.jump(dst); }
         }
         return .Ok(true);
       },
       StmtKind.Return => {
-        if (!self.f.isOpen()) { return .Ok(true); }
-        if (st.exprId != NO_EXPR) {
-          const rEx := body.typed.exprRef(st.exprId);
-          // An exact aggregate result can use the caller's hidden return buffer.
-          rv := none();
-          if (self.sretPtr != none() && rEx.kind == ExprKind.Call && !rEx.isLvalue
-            && rEx.ty.equals(self.returnTy) && isAggregateType(&session.types, rEx.ty)) {
-            const dst := self.sretPtr;
-            rv = try self.lowerCall(dst, rEx, body, unitDecls, session, embedPool, idents);
-            if (rv == dst) {
-              if (self.f.isOpen()) {
-                try self.f.ret(none());
-              }
-              return .Ok(true);
-            }
-          } else {
-            rv = try self.lowerExpr(st.exprId, body, unitDecls, session, embedPool, idents);
-          }
-          try self.emitReturn(rv, rEx.ty, &session.types);
-        } else {
-          const retTy := self.returnTy;
-          try self.emitReturn(none(), retTy, &session.types);
-        }
-        return .Ok(true);
+        return self.lowerReturn(st.exprId, body, unitDecls, session, embedPool, idents);
       },
       StmtKind.If => {
         if (!self.f.isOpen()) {
@@ -7281,6 +7511,12 @@ impl SsaLowerer {
         return .Ok(true);
       },
       StmtKind.For => {
+        // The loop is the scope of what its first clause declares.
+        const cleanupMark := self.cleanupStack.len();
+        try self.scopeIds.push(stmtId);
+        try self.scopeMarks.push(cleanupMark);
+        try self.scopeBreaks.push(self.breakTargets.len());
+        try self.scopeContinues.push(self.continueTargets.len());
         if (st.auxStmt != NO_STMT) {
           try self.lowerStmt(st.auxStmt, body, unitDecls, session, embedPool, idents);
         } else if (st.expr2Id != NO_EXPR && self.f.isOpen()) {
@@ -7315,6 +7551,12 @@ impl SsaLowerer {
         try self.f.jump(condBlk);
 
         self.f.startBlock(afterBlk);
+        try self.emitCleanupsFrom(cleanupMark, body, unitDecls, session, embedPool, idents);
+        self.cleanupStack.truncate(cleanupMark);
+        _ := self.scopeIds.pop();
+        _ := self.scopeMarks.pop();
+        _ := self.scopeBreaks.pop();
+        _ := self.scopeContinues.pop();
         return .Ok(true);
       },
     };
@@ -7720,6 +7962,13 @@ pub fn lowerFunctionBodyInto(
     .labelBlocks = labelBlocks,
     .breakTargets = Vec<usize>.new(a),
     .continueTargets = Vec<usize>.new(a),
+    .cleanupStack = Vec<u32>.new(a),
+    .scopeIds = Vec<u32>.new(a),
+    .scopeMarks = Vec<usize>.new(a),
+    .scopeBreaks = Vec<usize>.new(a),
+    .scopeContinues = Vec<usize>.new(a),
+    .labelSeen = Vec<CleanupPoint>.new(a),
+    .pendingGotos = Vec<CleanupPoint>.new(a),
     .retClass = retCls,
     .sretPtr = sretPtr,
     .localObjects = localObjects,
