@@ -11,13 +11,13 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - If `build-vel.sh` fails with "failed to write executable", a resident `vel --llvm-daemon` started from `build/release/vel` holds the file open; stop that process.
 - Crate checkouts: `python3 tools/rust-crates-bench.py --mode=rustc-baseline --tier=all --clone --crates-dir <dir>` clones the 18 pinned crates and validates them under rustc.
 
-## State (verified at `2791ea5` on a clean `-O2` `build/release/vel`)
+## State (verified at `e57dec0`, which includes `main` at `61f1b07`, on a clean `-O2` `build/release/vel`)
 - Unit suite `compiler/src/rust/mod.vel -- --filter=rust.` (`--cfg allocChecks --no-cache`): **114/114**, 0 leaks.
 - Conformance + differential module `compiler/src/rust/tests/mod.vel`: **178/178** (114 unit, 18 `rust.tests`, 46 `rust.diff` across Direct and LLVM at `-O0`/`-O2` vs rustc).
 - Upstream crates (`tools/rust-crates-bench.py --mode=parity --tier=all`): **18/18 PASS 100%**, negative compile-fail **12/12**.
 - Drop-order comparison programs (20 programs x 4 configs, kept outside the repository): **80/80** identical to rustc.
 - Borrow checker and diagnostics comparison set (about 250 small programs, kept outside the repository): 228 match rustc's acceptance and primary error code, 22 do not (listed below).
-- Layer suites (last run at `e81147a`; nothing outside `compiler/src/rust/` changed since): semantic 10, backend 190, driver 149, c 290, lang 424, all passing. `git diff origin/main -- compiler/src/c` is empty.
+- Layer suites: semantic 10, backend 191, driver 149, c 292, lang 428, all passing. `git diff origin/main -- compiler/src/c` is empty.
 - `vel fmt --check`: `compiler/src/rust/` and every touched shared file pass. `backend/x86_emit/mod.vel`, `backend/x86_frame/regalloc.vel` and `backend/x86_frame/liveness.vel` fail on `main` itself and are untouched here.
 
 ## Known divergences from rustc (not fixed yet)
@@ -34,7 +34,7 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 ## Performance
 Merged so far: lazy per-body extern MIR decode, mmapped sysroot metadata, lazily decoded metadata sections and exported-body ASTs, packed-word hash keys in the trait environment, exact-size imports, skipping teardown at process exit, type summary flags and indexes in typeck/traits/mono/lower_ssa, parallel LLVM module splitting, parallel Direct emission, indexed symbol lookups in the shared object writers, and a complete codegen unit cache key (the old key missed instruction operands, so edits could reuse stale objects).
 
-Bench at `2791ea5` (`--mode=bench --runs=3`, min of 3, rlib, warm sysroot, `--no-cache`, rustc 1.100.0 measured in the same run; the machine was loaded, so read the ratios, not the absolute times):
+Bench at `2791ea5` (before the merge with `main` at `61f1b07`; not re-measured since) (`--mode=bench --runs=3`, min of 3, rlib, warm sysroot, `--no-cache`, rustc 1.100.0 measured in the same run; the machine was loaded, so read the ratios, not the absolute times):
 
 | crate | rustc -O2 | vel Direct -O2 | vel LLVM -O2 | D2/R2 | L2/R2 |
 |---|---|---|---|---|---|
