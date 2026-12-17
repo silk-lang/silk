@@ -1535,6 +1535,11 @@ fn successTryCall(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, session: &D
 /// then already holds exactly that value.
 fn returnsLocalInPlace(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, session: &DeclSession) -> bool {
   if (ctx.sretLocal == ~0u32) { return false; }
+  // `return x` of the named return value.
+  if (ex.kind == ExprKind.DeclRef && ex.declScopeDepth != 0 && ex.declId == ctx.sretLocal
+    && ex.ty.equals(ctx.returnTy) && body.localDecls.asSlice()[@cast<usize>(ctx.sretLocal)].ty.equals(ctx.returnTy)) {
+    return true;
+  }
   tag: u64 = 0;
   const payloadId := returnVariantPayload(ctx, ex, body, session, &mut tag);
   if (payloadId == NO_EXPR) { return false; }
@@ -1660,10 +1665,69 @@ pub fn emitLiteralInit(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<bool, AllocError> {
+  const fresh := ctx.freshInit;
+  ctx.freshInit = false;
   if (try emitVariantPayload(ctx, dstAddr, ty, initId, body, unitDecls, session, embedPool, idents)) {
     return .Ok(true);
   }
+  ctx.freshInit = fresh;
   return emitRuntimeInit(ctx, dstAddr, ty, initId, body, unitDecls, session, embedPool, idents);
+}
+
+// Whether a member initialized by `kind` writes every byte of a `ty`
+// member, so a fresh destination need not zero those bytes first.
+fn initWritesAllBytes(types: &TypeArena, ty: TypeId, kind: InitKind) -> bool {
+  if (kind != InitKind.Expr && kind != InitKind.Aggregate && kind != InitKind.Zero) { return false; }
+  const node := types.node(types.unbrandValue(ty));
+  return match node.kind {
+    TypeKind.Pointer | TypeKind.Tag | TypeKind.Array => true,
+    TypeKind.Scalar => node.scalar != ScalarKind.LongDouble && node.scalar != ScalarKind.ComplexLongDouble
+      && node.scalar != ScalarKind.ImaginaryLongDouble && node.scalar != ScalarKind.Void,
+    _ => false,
+  };
+}
+
+// Zeroes the bytes of a fresh struct that no initializer item writes:
+// the gaps between written members and the tail. Returns false (and
+// emits nothing) when the record needs the whole object zeroed instead.
+fn zeroUnwrittenBytes(
+  ctx: &mut SsaLowerer,
+  dstAddr: u64,
+  size: u64,
+  fields: &[FieldSpec],
+  flays: &[FieldLayout],
+  items: &[InitItem],
+  body: &TypedBody,
+  types: &TypeArena,
+) -> Result<bool, AllocError> {
+  prevOff: u64 = 0;
+  for (fi := 0usize; fi < flays.len; fi++) {
+    if (flays[fi].isBitField || flays[fi].byteOffset < prevOff) { return .Ok(false); }
+    prevOff = flays[fi].byteOffset;
+  }
+  cursor: u64 = 0;
+  for (fi := 0usize; fi < flays.len && fi < fields.len; fi++) {
+    written := false;
+    for (k := 0usize; k < items.len; k++) {
+      if (@cast<usize>(items[k].index) == fi
+        && initWritesAllBytes(types, fields[fi].ty, body.typed.getInit(items[k].initId).kind)) {
+        written = true;
+      }
+    }
+    if (!written) { continue; }
+    const off := flays[fi].byteOffset;
+    const end := off + (try ctx.layoutOf(types, fields[fi].ty)).size;
+    if (off > cursor) {
+      const at := (cursor == 0) ? dstAddr : try ctx.f.offset(dstAddr, cursor);
+      try ctx.f.zeroAggregate(at, off - cursor);
+    }
+    if (end > cursor) { cursor = end; }
+  }
+  if (size > cursor) {
+    const at := (cursor == 0) ? dstAddr : try ctx.f.offset(dstAddr, cursor);
+    try ctx.f.zeroAggregate(at, size - cursor);
+  }
+  return .Ok(true);
 }
 
 // Only initialized members participate in unwinding. The enclosing
@@ -1706,6 +1770,9 @@ pub fn emitRuntimeInit(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<bool, AllocError> {
+  // A fresh destination can't be read or aliased by the initializer.
+  const fresh := ctx.freshInit;
+  ctx.freshInit = false;
   if (initId == NO_INIT) {
     return .Ok(true);
   }
@@ -1743,18 +1810,47 @@ pub fn emitRuntimeInit(
       return .Ok(true);
     },
     InitKind.Expr => {
-      const v := try ctx.callLowerExpr(init.exprId, body, unitDecls, session, embedPool, idents);
       const ex := body.typed.exprRef(init.exprId);
+      if (fresh && session.types.unbrandValue(ex.ty).equals(uq) && isAggregateType(&session.types, uq)
+        && (!ctx.hasTempDrops || !isPlannedTempDropExpr(body, init.exprId))) {
+        if (ex.kind == ExprKind.Call && !ex.isLvalue) {
+          // The call writes its result straight into the destination.
+          const res := try lowerCall(ctx, dstAddr, *ex, body, unitDecls, session, embedPool, idents);
+          if (res != dstAddr && ctx.f.isOpen()) {
+            _ := try storeLValue(ctx, plainLValue(dstAddr, uq, false), res, ex.ty, &session.types);
+          }
+          return .Ok(true);
+        }
+        if (ex.kind == ExprKind.CompoundLit && ex.lhs != NO_INIT) {
+          // Build the literal in place instead of in a temporary.
+          if (body.typed.getInit(ex.lhs).kind != InitKind.Aggregate) {
+            try ctx.f.zeroAggregate(dstAddr, (try ctx.layoutOf(&session.types, uq)).size);
+          }
+          ctx.freshInit = true;
+          return emitLiteralInit(ctx, dstAddr, uq, ex.lhs, body, unitDecls, session, embedPool, idents);
+        }
+      }
+      const v := try ctx.callLowerExpr(init.exprId, body, unitDecls, session, embedPool, idents);
       _ := try storeLValue(ctx, plainLValue(dstAddr, uq, false), v, ex.ty, &session.types);
       return .Ok(true);
     },
     InitKind.Aggregate => {
       const sz := (try ctx.layoutOf(&session.types, uq)).size;
-      try ctx.f.zeroAggregate(dstAddr, sz);
       const node := session.types.node(uq);
       const items := body.typed.initItems.asSlice();
       const start := @cast<usize>(init.itemsStart);
       const len := @cast<usize>(init.itemsLen);
+      zeroed := false;
+      if (fresh && node.kind == TypeKind.Tag && !session.types.hasDrop(uq) && start + len <= items.len) {
+        match try Layout.layoutRecord(ctx._alloc, &session.types, node.tag, &ctx.target) {
+          .Some(rlay) => {
+            zeroed = try zeroUnwrittenBytes(ctx, dstAddr, sz, session.types.tagRecord(node.tag).fields.asSlice(),
+              rlay.fields.asSlice(), items[start..start + len], body, &session.types);
+          },
+          .None => {},
+        };
+      }
+      if (!zeroed) { try ctx.f.zeroAggregate(dstAddr, sz); }
       const before := ctx.dropEntries.len();
       const guard := ctx.hasActiveDrops && !body.typed.tryExprs.isEmpty() && len > 1 && session.types.hasDrop(uq);
 
@@ -1768,6 +1864,7 @@ pub fn emitRuntimeInit(
           if (off != 0) {
             elemAddr = try ctx.f.offset(dstAddr, off);
           }
+          ctx.freshInit = fresh;
           try emitRuntimeInit(ctx, elemAddr, node.inner, it.initId, body, unitDecls, session, embedPool, idents);
           if (guard && i + 1 < len) try guardInitMember(ctx, elemAddr, node.inner);
           i = i + 1usize;
@@ -1816,6 +1913,7 @@ pub fn emitRuntimeInit(
                   if (fl.byteOffset != 0) {
                     fAddr = try ctx.f.offset(dstAddr, fl.byteOffset);
                   }
+                  ctx.freshInit = fresh;
                   try emitRuntimeInit(ctx, fAddr, fields[fi].ty, it.initId, body, unitDecls, session, embedPool, idents);
                   if (guard && i + 1 < len && session.types.hasDrop(fields[fi].ty))
                     try guardInitMember(ctx, fAddr, fields[fi].ty);
@@ -2138,6 +2236,7 @@ pub fn emitReturnWithDrops(
       && (!ctx.hasTempDrops || !isPlannedTempDropExpr(body, exprId))) {
       if (ctx.sretPtr != none()) {
         const dst := ctx.sretPtr;
+        ctx.freshInit = true;
         try emitLiteralInit(ctx, dst, rTy, ex.lhs, body, unitDecls, session, embedPool, idents);
         if (ctx.f.isOpen()) {
           if (ctx.hasActiveDrops) {
