@@ -1152,22 +1152,12 @@ fn typeCanHoldLoanDepth(
           return .Ok(true);
         }
       }
+      // Like rustc, an ADT holds every region of its generic arguments, whatever its fields are
+      // (`Box<&T>` and `Vec<&T>` reach `T` only through raw pointers).
       if let .Some(adt) = typeck.traitEnv.getAdt(n.defId) {
-        const subArgs := n.args;
-        for (fi: usize = 0; fi < adt.fields.len(); fi++) {
-          if (try typeCanHoldLoanDepth(typeck, adt.fields.asSlice()[fi].ty, subArgs, visited, depth + 1u32)) {
-            return .Ok(true);
-          }
+        if (adt.generics.lifetimeCount > 0u32) {
+          return .Ok(true);
         }
-        for (vi: usize = 0; vi < adt.variants.len(); vi++) {
-          const v := &adt.variants.asSlice()[vi];
-          for (fi: usize = 0; fi < v.fields.len(); fi++) {
-            if (try typeCanHoldLoanDepth(typeck, v.fields.asSlice()[fi].ty, subArgs, visited, depth + 1u32)) {
-              return .Ok(true);
-            }
-          }
-        }
-        return .Ok(false);
       }
       for (i: usize = 0; i < ga.len; i++) {
         if (ga[i].kind == GenericArgKind.TypeArg) {
@@ -1187,6 +1177,278 @@ fn typeCanHoldLoanDepth(
 fn typeCanHoldLoan(a: AllocRef, typeck: &CrateTypeckResult, ty: TyId) -> Result<bool, AllocError> {
   visited := Vec<TyId>.new(a);
   return typeCanHoldLoanDepth(typeck, ty, GenericArgs.empty(), &mut visited, 0u32);
+}
+
+/// A type being checked by `dropckNeedsLiveFramed`, with the arguments of the frame it is read in.
+struct BckDropckKey {
+  ty: TyId,
+  args: GenericArgs,
+};
+
+/// Whether `tyRaw` (read in `frameIn`) can contain a region that is not `'static`.
+fn holdsRegionFramed(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  tyRaw: TyId,
+  frames: &mut Vec<BckEnvFrame>,
+  frameIn: u32,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  if (tyRaw == NO_TY || @cast<usize>(tyRaw) >= typeck.types.len() || depth > 32u32) {
+    return .Ok(false);
+  }
+  emptyS: [0]BckParamBinding = {};
+  const r := resolveBckTyInFrames(&typeck.types, tyRaw, frames.asSlice(), frameIn, emptyS[0..0], GenericArgs.empty());
+  if (r.foreignParam) {
+    return .Ok(true);
+  }
+  if (r.frame == NO_ENV_FRAME) {
+    return typeCanHoldLoan(a, typeck, r.ty);
+  }
+  const n := typeck.types.node(r.ty);
+  match n.kind {
+    TyKind.Ref | TyKind.Dynamic | TyKind.Opaque | TyKind.Coroutine | TyKind.Closure | TyKind.Projection => {
+      return .Ok(true);
+    },
+    TyKind.Slice | TyKind.Array => {
+      return holdsRegionFramed(a, typeck, n.inner, frames, r.frame, depth + 1u32);
+    },
+    TyKind.Tuple => {
+      const elems := typeck.types.tyListSlice(n.tyList);
+      for (i: usize = 0; i < elems.len; i++) {
+        if (try holdsRegionFramed(a, typeck, elems[i], frames, r.frame, depth + 1u32)) {
+          return .Ok(true);
+        }
+      }
+      return .Ok(false);
+    },
+    TyKind.Adt => {
+      if let .Some(adt) = typeck.traitEnv.getAdt(n.defId) {
+        if (adt.generics.lifetimeCount > 0u32) {
+          return .Ok(true);
+        }
+      }
+      const ga := typeck.types.genericArgsSlice(n.args);
+      for (i: usize = 0; i < ga.len; i++) {
+        if (ga[i].kind == GenericArgKind.RegionArg && ga[i].region != REGION_STATIC) {
+          return .Ok(true);
+        }
+        if (ga[i].kind == GenericArgKind.TypeArg && (try holdsRegionFramed(a, typeck, ga[i].ty, frames, r.frame, depth + 1u32))) {
+          return .Ok(true);
+        }
+      }
+      return .Ok(false);
+    },
+    _ => {
+      return .Ok(false);
+    },
+  };
+}
+
+/// The `Drop` impl that applies to the ADT type `ty`, if any.
+fn findAdtDropImpl(a: AllocRef, typeck: &CrateTypeckResult, ty: TyId) -> Result<u32, AllocError> {
+  const dropDef := typeck.traitEnv.wellKnown.traitDrop;
+  if (!dropDef.isValid()) {
+    return .Ok(~0u32);
+  }
+  cands := Vec<u32>.new(a);
+  _ := try typeck.traitEnv.implIndex.collectTraitCandidates(&typeck.types, dropDef, ty, &mut cands);
+  const cs := cands.asSlice();
+  emptyS: [0]BckParamBinding = {};
+  paramMap := Vec<BckParamBinding>.new(a);
+  constMap := Vec<ConstVal>.new(a);
+  for (i: usize = 0; i < cs.len; i++) {
+    if let .Some(imp) = typeck.traitEnv.getImpl(cs[i]) {
+      if (imp.isNegative) { continue; }
+      paramMap.clear();
+      constMap.clear();
+      if (try matchBckImplSelfTy(&typeck.types, imp.selfTy, ty, emptyS[0..0], GenericArgs.empty(), &mut paramMap, &mut constMap, 0u32)) {
+        return .Ok(cs[i]);
+      }
+    }
+  }
+  return .Ok(~0u32);
+}
+
+/// Whether dropping a value of type `tyRaw` (read in `frameIn`) needs a region in it to be live,
+/// like a non-empty rustc `dropck_outlives`: a `Drop` impl needs the regions of its type's
+/// arguments except those of `#[may_dangle]` parameters (which only contribute what dropping
+/// them needs), and every type needs what dropping its fields needs. Cycles count as satisfied.
+fn dropckNeedsLiveFramed(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  tyRaw: TyId,
+  frames: &mut Vec<BckEnvFrame>,
+  frameIn: u32,
+  stack: &mut Vec<BckDropckKey>,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  if (tyRaw == NO_TY || @cast<usize>(tyRaw) >= typeck.types.len() || depth > 32u32) {
+    return .Ok(false);
+  }
+  emptyS: [0]BckParamBinding = {};
+  const r := resolveBckTyInFrames(&typeck.types, tyRaw, frames.asSlice(), frameIn, emptyS[0..0], GenericArgs.empty());
+  if (r.foreignParam) {
+    return .Ok(true);
+  }
+  const ty := r.ty;
+  const frame := r.frame;
+  if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len()) {
+    return .Ok(false);
+  }
+  const n := typeck.types.node(ty);
+  match n.kind {
+    TyKind.Bool | TyKind.Char | TyKind.Int | TyKind.Uint | TyKind.Float | TyKind.Str
+      | TyKind.Never | TyKind.Ref | TyKind.RawPtr | TyKind.FnDef | TyKind.FnPtr | TyKind.Foreign | TyKind.Error => {
+      return .Ok(false);
+    },
+    TyKind.Dynamic => {
+      return .Ok(n.region != REGION_STATIC);
+    },
+    TyKind.Opaque | TyKind.Coroutine | TyKind.Param => {
+      return .Ok(true);
+    },
+    TyKind.Projection => {
+      const projEq := (frame == NO_ENV_FRAME) ? resolveBckParamEnvProjectionTy(typeck, paramEnvId, ty) : NO_TY;
+      if (projEq != NO_TY) {
+        return dropckNeedsLiveFramed(a, typeck, paramEnvId, projEq, frames, frame, stack, depth + 1u32);
+      }
+      return .Ok(true);
+    },
+    TyKind.Slice | TyKind.Array => {
+      if (n.kind == TyKind.Array && n.constVal.kind == ConstValKind.Uint && n.constVal.lo == 0u64) {
+        return .Ok(false);
+      }
+      return dropckNeedsLiveFramed(a, typeck, paramEnvId, n.inner, frames, frame, stack, depth + 1u32);
+    },
+    TyKind.Tuple => {
+      const elems := typeck.types.tyListSlice(n.tyList);
+      for (i: usize = 0; i < elems.len; i++) {
+        if (try dropckNeedsLiveFramed(a, typeck, paramEnvId, elems[i], frames, frame, stack, depth + 1u32)) {
+          return .Ok(true);
+        }
+      }
+      return .Ok(false);
+    },
+    TyKind.Closure => {
+      const ga := typeck.types.genericArgsSlice(n.args);
+      for (i: usize = 2usize; i < ga.len; i++) {
+        if (ga[i].kind == GenericArgKind.TypeArg) {
+          if (try dropckNeedsLiveFramed(a, typeck, paramEnvId, ga[i].ty, frames, frame, stack, depth + 1u32)) {
+            return .Ok(true);
+          }
+        }
+      }
+      return .Ok(false);
+    },
+    TyKind.Adt => {
+      const wk := &typeck.traitEnv.wellKnown;
+      if (n.defId.equals(wk.tyManuallyDrop) || n.defId.equals(wk.tyMaybeUninit)) {
+        return .Ok(false);
+      }
+      const ga := typeck.types.genericArgsSlice(n.args);
+      if (n.defId.equals(wk.tyPhantomData)) {
+        // `PhantomData<T>` owns a `T` for dropck.
+        if (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg) {
+          return dropckNeedsLiveFramed(a, typeck, paramEnvId, ga[0].ty, frames, frame, stack, depth + 1u32);
+        }
+        return .Ok(false);
+      }
+      const sSl := stack.asSlice();
+      const curArgs := (frame == NO_ENV_FRAME) ? GenericArgs.empty() : frames.asSlice()[@cast<usize>(frame)].args;
+      for (si: usize = 0; si < sSl.len; si++) {
+        if (sSl[si].ty == ty && sSl[si].args.equals(curArgs)) {
+          return .Ok(false);
+        }
+      }
+      if let .Some(adt) = typeck.traitEnv.getAdt(n.defId) {
+        if (adt.adtKind == AdtKind.Union) {
+          return .Ok(false);
+        }
+        const implId := try findAdtDropImpl(a, typeck, ty);
+        if (implId != ~0u32) {
+          if let .Some(imp) = typeck.traitEnv.getImpl(implId) {
+            const ips := imp.generics.params.asSlice();
+            if (adt.generics.lifetimeCount > 0u32) {
+              // The lifetimes of the type are needed unless the impl declares them all `#[may_dangle]`
+              // (an elided `'_` is not declared).
+              danglingLts: u32 = 0u32;
+              for (pi: usize = 0; pi < ips.len; pi++) {
+                if (ips[pi].isLifetime) {
+                  if (!ips[pi].mayDangle) {
+                    return .Ok(true);
+                  }
+                  danglingLts += 1u32;
+                }
+              }
+              if (danglingLts < adt.generics.lifetimeCount) {
+                return .Ok(true);
+              }
+            }
+            const selfArgs := typeck.types.genericArgsSlice(typeck.types.node(imp.selfTy).args);
+            for (i: usize = 0; i < ga.len; i++) {
+              if (ga[i].kind == GenericArgKind.RegionArg) {
+                if (ga[i].region != REGION_STATIC) {
+                  return .Ok(true);
+                }
+                continue;
+              }
+              if (ga[i].kind != GenericArgKind.TypeArg) {
+                continue;
+              }
+              dangles := false;
+              if (i < selfArgs.len && selfArgs[i].kind == GenericArgKind.TypeArg) {
+                const sn := typeck.types.node(selfArgs[i].ty);
+                if (sn.kind == TyKind.Param) {
+                  for (pi: usize = 0; pi < ips.len; pi++) {
+                    if (ips[pi].isType && ips[pi].index == sn.paramIndex) {
+                      dangles = ips[pi].mayDangle;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (dangles) {
+                if (try dropckNeedsLiveFramed(a, typeck, paramEnvId, ga[i].ty, frames, frame, stack, depth + 1u32)) {
+                  return .Ok(true);
+                }
+              } else if (try holdsRegionFramed(a, typeck, ga[i].ty, frames, frame, depth + 1u32)) {
+                return .Ok(true);
+              }
+            }
+          }
+        }
+        try stack.push(BckDropckKey { .ty = ty, .args = curArgs });
+        const fieldFrame := @cast<u32>(frames.len());
+        try frames.push(BckEnvFrame { .args = n.args, .parent = frame });
+        found := false;
+        for (fi: usize = 0; fi < adt.fields.len() && !found; fi++) {
+          found = try dropckNeedsLiveFramed(a, typeck, paramEnvId, adt.fields.asSlice()[fi].ty, frames, fieldFrame, stack, depth + 1u32);
+        }
+        for (vi: usize = 0; vi < adt.variants.len() && !found; vi++) {
+          const v := &adt.variants.asSlice()[vi];
+          for (fi: usize = 0; fi < v.fields.len() && !found; fi++) {
+            found = try dropckNeedsLiveFramed(a, typeck, paramEnvId, v.fields.asSlice()[fi].ty, frames, fieldFrame, stack, depth + 1u32);
+          }
+        }
+        frames.truncate(@cast<usize>(fieldFrame));
+        _ := stack.pop();
+        return .Ok(found);
+      }
+      return .Ok(true);
+    },
+    _ => {
+      return .Ok(false);
+    },
+  };
+}
+
+/// Whether dropping a value of type `ty` needs a region in it to be live (see `dropckNeedsLiveFramed`).
+fn dropckNeedsLive(a: AllocRef, typeck: &CrateTypeckResult, paramEnvId: u32, ty: TyId) -> Result<bool, AllocError> {
+  frames := Vec<BckEnvFrame>.new(a);
+  stack := Vec<BckDropckKey>.new(a);
+  return dropckNeedsLiveFramed(a, typeck, paramEnvId, ty, &mut frames, NO_ENV_FRAME, &mut stack, 0u32);
 }
 
 fn firstRefRegionInTy(types: &TypeArena, ty: TyId) -> RegionId {
@@ -4046,6 +4308,10 @@ fn collectFullSlotLoans(
   return .Ok(true);
 }
 
+fn placeDropNeedsLive(dropNeedsLive: &[bool], pid: PlaceId) -> bool {
+  return @cast<usize>(pid) >= dropNeedsLive.len || dropNeedsLive[@cast<usize>(pid)];
+}
+
 fn markPlaceSlotsLive(
   tree: &PlaceTree,
   placeId: PlaceId,
@@ -4729,6 +4995,8 @@ fn computeSlotAndActLiveness(
   nLoans: usize,
   stmtLoanMap: &HashMap<u64, LoanId>,
   bbDropAction: &[u8],
+  dropNeedsLive: &[bool],
+  owDropLive: &HashMap<u64, bool>,
   liveSlotOut: &mut BitMatrix,
   actIn: &mut BitMatrix,
   reachIn: &mut BitMatrix,
@@ -4805,7 +5073,7 @@ fn computeSlotAndActLiveness(
         .Drop { place, .. } => {
           if (dropLive) {
             const pid := try tree.internMirPlace(typeck, paramEnvId, body, *place);
-            if (pid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(pid)].needsDrop) {
+            if (pid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(pid)].needsDrop && placeDropNeedsLive(dropNeedsLive, pid)) {
               _ := try markPlaceSlotsLive(tree, pid, curLiveSlots.asMutSlice(), &mut subScratch);
             }
           }
@@ -4822,6 +5090,9 @@ fn computeSlotAndActLiveness(
           const dPid := try tree.internMirPlace(typeck, paramEnvId, body, *destination);
           if (dPid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(dPid)].originSlot != NO_SLOT) {
             bitVecClearBit(curLiveSlots.asMutSlice(), @cast<usize>(tree.nodes.asSlice()[@cast<usize>(dPid)].originSlot));
+          }
+          if (owDropLive.contains(&stmtLoanKey(@cast<BasicBlockId>(bi), ~0u32))) {
+            _ := try markPlaceSlotsLive(tree, dPid, curLiveSlots.asMutSlice(), &mut subScratch);
           }
           const fPid := try tree.internOperand(typeck, paramEnvId, body, func);
           _ := try markPlaceSlotsLive(tree, fPid, curLiveSlots.asMutSlice(), &mut subScratch);
@@ -4872,6 +5143,10 @@ fn computeSlotAndActLiveness(
               for (ki: usize = 0; ki < subScratch.len(); ki++) {
                 const sl := tree.nodes.asSlice()[@cast<usize>(subScratch.asSlice()[ki])].originSlot;
                 if (sl != NO_SLOT) { bitVecClearBit(curLiveSlots.asMutSlice(), @cast<usize>(sl)); }
+              }
+              // Dropping the old value first uses it, as far as its drop needs its regions.
+              if (owDropLive.contains(&stmtLoanKey(@cast<BasicBlockId>(bi), @cast<u32>(si)))) {
+                _ := try markPlaceSlotsLive(tree, dPid, curLiveSlots.asMutSlice(), &mut subScratch);
               }
             } else if (dPid != NO_PLACE) {
               _ := try markPlaceSlotsLive(tree, dPid, curLiveSlots.asMutSlice(), &mut subScratch);
@@ -5110,6 +5385,8 @@ fn computeBlockStmtLiveness(
   tree: &mut PlaceTree,
   bi: usize,
   bbDropAction: &[u8],
+  dropNeedsLive: &[bool],
+  owDropLive: &HashMap<u64, bool>,
   liveSlotOut: &BitMatrix,
   curLiveSlots: &mut [u64],
   seenStamp: &mut [u32],
@@ -5133,7 +5410,7 @@ fn computeBlockStmtLiveness(
     .Drop { place, .. } => {
       if (dropLive) {
         const pid := try tree.internMirPlace(typeck, paramEnvId, body, *place);
-        if (pid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(pid)].needsDrop) {
+        if (pid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(pid)].needsDrop && placeDropNeedsLive(dropNeedsLive, pid)) {
           _ := try markPlaceSlotsLive(tree, pid, curLiveSlots, subScratch);
         }
       }
@@ -5150,6 +5427,9 @@ fn computeBlockStmtLiveness(
       const dPid := try tree.internMirPlace(typeck, paramEnvId, body, *destination);
       if (dPid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(dPid)].originSlot != NO_SLOT) {
         bitVecClearBit(curLiveSlots, @cast<usize>(tree.nodes.asSlice()[@cast<usize>(dPid)].originSlot));
+      }
+      if (owDropLive.contains(&stmtLoanKey(@cast<BasicBlockId>(bi), ~0u32))) {
+        _ := try markPlaceSlotsLive(tree, dPid, curLiveSlots, subScratch);
       }
       const fPid := try tree.internOperand(typeck, paramEnvId, body, func);
       _ := try markPlaceSlotsLive(tree, fPid, curLiveSlots, subScratch);
@@ -5205,6 +5485,9 @@ fn computeBlockStmtLiveness(
         const dPid := try tree.internMirPlace(typeck, paramEnvId, body, *place);
         if (dPid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(dPid)].derefCount == 0u32) {
           _ := try clearPlaceSubtreeSlotsLogged(tree, dPid, curLiveSlots, subScratch, seenStamp, stamp, touchedSlots, touchedOldBits);
+          if (owDropLive.contains(&stmtLoanKey(@cast<BasicBlockId>(bi), @cast<u32>(bIdx)))) {
+            _ := try markPlaceSlotsLiveLogged(tree, dPid, curLiveSlots, subScratch, seenStamp, stamp, touchedSlots, touchedOldBits);
+          }
         } else if (dPid != NO_PLACE) {
           _ := try markPlaceSlotsLiveLogged(tree, dPid, curLiveSlots, subScratch, seenStamp, stamp, touchedSlots, touchedOldBits);
         }
@@ -5629,11 +5912,30 @@ fn scanBlockConflictsAndEscapes(
       if (dropLive && nLoans > 0usize) {
         const pid := try tree.internMirPlace(typeck, paramEnvId, body, *place);
         if (pid != NO_PLACE && tree.nodes.asSlice()[@cast<usize>(pid)].needsDrop) {
-          bitVecClear(tmpLoans);
-          _ := try checkLoanConflictsOnPlace(
-            typeck, tree, loans, pid, true, false, true, false,
-            tmpLoans, curLiveLoans, curAct, curReach, laterUseSpans, bb.terminator.span, sink, diags
-          );
+          // Dropping a borrowed place is a `StorageDeadOrDrop` access: the borrow outlives the value.
+          for (w: usize = 0; w < curLiveLoans.len; w++) {
+            word := curLiveLoans[w] & curReach[w];
+            while (word != 0u64) {
+              const bit := @cast<usize>(ctz64(word));
+              word &= (word - 1u64);
+              const li := w * 64usize + bit;
+              if (li >= nLoans) { break; }
+              const ln := loans[li];
+              if (ln.kind == LoanKind.Fake || ln.placeId == NO_PLACE || !tree.placesOverlap(ln.placeId, pid)) {
+                continue;
+              }
+              _ := try sink.emit(
+                diags,
+                DiagCode.DoesNotLiveLongEnough,
+                bb.terminator.span,
+                "borrowed value does not live long enough",
+                ln.borrowSpan,
+                "borrowed value must be valid when it is dropped",
+                laterUseSpans[li],
+                "borrow later used here"
+              );
+            }
+          }
         }
       }
     },
@@ -5724,6 +6026,23 @@ fn checkBodyNllBorrows(
     a, typeck, paramEnvId, body, tree, cfg, loans.asSlice(), &stmtLoanMap
   );
 
+  // Drop liveness: a drop uses only the regions its type's drop needs (rustc's dropck).
+  dropNeedsLive := try Vec<bool>.zeroed(a, tree.placeCount());
+  for (pi: usize = 0; pi < tree.placeCount(); pi++) {
+    const pn := tree.nodes.asSlice()[pi];
+    if (pn.needsDrop && pn.originSlot != NO_SLOT) {
+      dropNeedsLive.asMutSlice()[pi] = try dropckNeedsLive(a, typeck, paramEnvId, pn.ty);
+    }
+  }
+  owDropLive := HashMap<u64, bool>.new(a);
+  const owSites := pass1.overwriteDrops.asSlice();
+  for (oi: usize = 0; oi < owSites.len; oi++) {
+    const ow := owSites[oi];
+    if (ow.action != 0u8 && ow.placeId != NO_PLACE && placeDropNeedsLive(dropNeedsLive.asSlice(), ow.placeId)) {
+      _ := try owDropLive.insert(stmtLoanKey(ow.bb, ow.isCallTerm ? ~0u32 : ow.stmtIdx), true);
+    }
+  }
+
   liveSlotOut := try BitMatrix.create(a, nBlocks, nSlots);
   actIn := try BitMatrix.create(a, nBlocks, nLoans);
   reachIn := try BitMatrix.create(a, nBlocks, nLoans);
@@ -5734,7 +6053,7 @@ fn checkBodyNllBorrows(
 
   _ := try computeSlotAndActLiveness(
     a, typeck, paramEnvId, body, tree, cfg, &slotOrigins, nLoans, &stmtLoanMap,
-    bbDropAction.asSlice(), &mut liveSlotOut, &mut actIn, &mut reachIn, &mut laterUseSpans
+    bbDropAction.asSlice(), dropNeedsLive.asSlice(), &owDropLive, &mut liveSlotOut, &mut actIn, &mut reachIn, &mut laterUseSpans
   );
 
   slotHasOrigin := try Vec<bool>.zeroed(a, nSlots);
@@ -5774,7 +6093,7 @@ fn checkBodyNllBorrows(
   for (ri: usize = 0; ri < cfg.rpo.len(); ri++) {
     const bi := @cast<usize>(cfg.rpo.asSlice()[ri]);
     _ := try computeBlockStmtLiveness(
-      typeck, paramEnvId, body, tree, bi, bbDropAction.asSlice(), &liveSlotOut,
+      typeck, paramEnvId, body, tree, bi, bbDropAction.asSlice(), dropNeedsLive.asSlice(), &owDropLive, &liveSlotOut,
       curLiveSlots.asMutSlice(), seenStamp.asMutSlice(), &mut stampCounter,
       &mut touchedSlots, &mut touchedOldBits,
       &mut stmtDeltaStart, &mut stmtDeltaLen, &mut deltaSlot, &mut deltaNextBit,
