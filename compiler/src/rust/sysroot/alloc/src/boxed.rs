@@ -452,17 +452,72 @@ impl<E: core::error::Error + Send + Sync + 'static> From<E>
     }
 }
 
-impl From<crate::string::String> for Box<dyn core::error::Error + Send + Sync> {
-    fn from(err: crate::string::String) -> Box<dyn core::error::Error + Send + Sync> {
-        #[derive(Debug)]
-        struct StringError(crate::string::String);
-        impl fmt::Display for StringError {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.0, f)
-            }
-        }
-        impl core::error::Error for StringError {}
-        Box::from(StringError(err))
+/// The error a `String`, `&str` or `Cow<str>` converts into, shown as the message itself.
+struct StringError(crate::string::String);
+
+impl fmt::Debug for StringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for StringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl core::error::Error for StringError {}
+
+impl<'a> From<crate::string::String> for Box<dyn core::error::Error + Send + Sync + 'a> {
+    #[inline]
+    fn from(err: crate::string::String) -> Box<dyn core::error::Error + Send + Sync + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(err)));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + Send + Sync + 'a)) }
+    }
+}
+
+impl<'a> From<crate::string::String> for Box<dyn core::error::Error + 'a> {
+    #[inline]
+    fn from(err: crate::string::String) -> Box<dyn core::error::Error + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(err)));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + 'a)) }
+    }
+}
+
+// `std` keeps these apart from `From<E: Error>` with core's unstable `impl !Error for &str`.
+#[cfg(vel_rustc)]
+impl<'a> From<&str> for Box<dyn core::error::Error + Send + Sync + 'a> {
+    #[inline]
+    fn from(err: &str) -> Box<dyn core::error::Error + Send + Sync + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(crate::string::String::from(err))));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + Send + Sync + 'a)) }
+    }
+}
+
+// `std` keeps these apart from `From<E: Error>` with core's unstable `impl !Error for &str`.
+#[cfg(vel_rustc)]
+impl<'a> From<&str> for Box<dyn core::error::Error + 'a> {
+    #[inline]
+    fn from(err: &str) -> Box<dyn core::error::Error + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(crate::string::String::from(err))));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + 'a)) }
+    }
+}
+
+impl<'a, 'b> From<crate::borrow::Cow<'b, str>> for Box<dyn core::error::Error + Send + Sync + 'a> {
+    #[inline]
+    fn from(err: crate::borrow::Cow<'b, str>) -> Box<dyn core::error::Error + Send + Sync + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(crate::string::String::from(err))));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + Send + Sync + 'a)) }
+    }
+}
+
+impl<'a, 'b> From<crate::borrow::Cow<'b, str>> for Box<dyn core::error::Error + 'a> {
+    #[inline]
+    fn from(err: crate::borrow::Cow<'b, str>) -> Box<dyn core::error::Error + 'a> {
+        let raw = Box::into_raw(Box::new(StringError(crate::string::String::from(err))));
+        unsafe { Box::from_raw(raw as *mut (dyn core::error::Error + 'a)) }
     }
 }
 
