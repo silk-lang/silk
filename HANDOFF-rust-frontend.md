@@ -21,14 +21,14 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - `vel fmt --check`: `compiler/src/rust/` and every touched shared file pass. `backend/x86_emit/mod.vel`, `backend/x86_frame/regalloc.vel` and `backend/x86_frame/liveness.vel` fail on `main` itself and are untouched here.
 
 ## Known divergences from rustc (not fixed yet)
-Two comparison sets are kept outside the repository: the borrowck/diagnostics set (245 of 250 match) and a 219-program corpus of runtime and compile-fail programs (161 match). The open items, most severe first:
+Two comparison sets are kept outside the repository: the borrowck/diagnostics set (245 of 250 match) and a 219-program corpus of runtime and compile-fail programs (168 match). The open items, most severe first:
 - Miscompiles: `Some(Vec::<i32>::new()).is_some()` is false and a related program dies with SIGILL (the generic `RawVec<T>::NEW` constant is evaluated wrongly); trait default consts that depend on `Self` (`size_of::<Self>()`, `Self::A * 2`) read 0.
 - Accepts invalid programs: impl method signature mismatch (E0053), E0195, missing lifetime specifier (E0106), unannotated `Vec::new()` (E0282), `&mut v` pushed in a loop (E0499), E0521, the `overflowing_literals` deny lint, a destructor in a const (E0493, vel gives E0080).
-- Rejects valid programs: destructuring assignment (`(a, b) = pair()`, `P { x, y } = ...`); a number of std/core methods and impls are missing from the sysroot (some integer, str, iterator and collection methods, `LinkedList`, `Debug` for fn pointers); a few type checking gaps (E0038, E0308, E0369 false positives); generic impl `const fn` called from a const.
-- Compiler crash: `async fn` returning a type that needs drop.
+- Rejects valid programs: a number of std/core methods and impls are missing from the sysroot (some str, iterator and collection methods, `LinkedList`, `VecDeque::range`, indexing by a `(Bound, Bound)` tuple, `Debug` for fn pointers); a few type checking gaps (E0038, E0308, E0369 false positives, an array length computed by a method call); generic impl `const fn` called from a const.
+- `async` is not implemented (no coroutine lowering): `async fn`, async blocks and async closures report an error.
 - Wrong primary error code in about 25 compile-fail programs; vel stops after E0554 where rustc keeps going.
 - Warnings vel never emits: dead_code "field is never read", unused_assignments, unused_must_use.
-- Panic output: no backtrace for `RUST_BACKTRACE=1`/`full` or for a panic during a panic; locations inside rustc's own library print `<unknown>` or a sysroot path; some library panic messages are worded differently (slice and str range errors, `swap`, `rotate`, `step_by`, `from_digit`, VecDeque); compiler diagnostics print absolute paths.
+- Panic output: no backtrace for `RUST_BACKTRACE=1`/`full` or for a panic during a panic; locations inside rustc's own library print `<unknown>` or a sysroot path; `clone_from_slice` on a `Copy` type uses its own length message where rustc's specialization reports `copy_from_slice`'s; compiler diagnostics print absolute paths.
 - Darwin object paths in `codegen.vel`/`driver.vel` (`packWithLocals`, `packFragment`) are type-checked only.
 
 ## Performance
