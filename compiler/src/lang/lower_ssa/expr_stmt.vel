@@ -3120,6 +3120,23 @@ fn lowerStmtExprItem(
   return .Ok(true);
 }
 
+/// Whether a block-scoped local of type `ty` gets lifetime markers: only
+/// structured bodies (no labels, so nothing jumps past a declaration),
+/// without line info, inside a compound statement, and with no drop glue.
+fn scopesLocal(ctx: &SsaLowerer, body: &TypedBody, ty: TypeId, session: &DeclSession) -> bool {
+  return !ctx.lines && body.labels.isEmpty() && !ctx.scopeSlotStarts.isEmpty() && !ctx.inClosureScope()
+    && !session.types.hasDrop(ty) && isAggregateType(&session.types, ty);
+}
+
+/// Starts a fresh slot for a scoped local or its storage and records it for
+/// the `SlotEnd` at the end of the enclosing block. Returns its address.
+fn startScopedSlot(ctx: &mut SsaLowerer, size: u64, align: u64) -> Result<u64, AllocError> {
+  const index := try ctx.f.declareSlot(size, align);
+  try ctx.f.slotStart(index);
+  try ctx.scopeSlots.push(index);
+  return ctx.f.slotAddress(index);
+}
+
 /// Whether `x := try f(..)` may keep `x` in the hidden return buffer: `f`
 /// returns exactly this function's Result/Option, no cleanup runs at a
 /// return, and no other local already lives there.
@@ -3183,8 +3200,10 @@ fn lowerStmtDecl(
     }
     return .Ok(true);
   }
-  const slotAddr := ctx.localAddrs.asSlice()[lid];
+  slotAddr := ctx.localAddrs.asSlice()[lid];
   const tempStart := ctx.tempDrops.len();
+  // A scoped local gets its own slot, live from here to the end of its block.
+  const scoped := slotAddr != none() && ld.alignasBytes == 0 && scopesLocal(ctx, body, ld.ty, session);
   if (ld.initId != NO_INIT) {
     initialized := false;
     if (ld.inferred && body.labels.isEmpty() && isAggregateType(&session.types, ld.ty)) {
@@ -3193,6 +3212,11 @@ fn lowerStmtDecl(
         const ex := body.typed.exprRef(init.exprId);
         if (ex.kind == ExprKind.Call && !ex.isLvalue && ex.ty.equals(ld.ty)
           && (!ctx.hasTempDrops || !isPlannedTempDropExpr(body, init.exprId))) {
+          if (scoped) {
+            const lay := try ctx.layoutOf(&session.types, ld.ty);
+            slotAddr = try startScopedSlot(ctx, lay.size, lay.align);
+            ctx.localAddrs.asMutSlice()[lid] = slotAddr;
+          }
           const val := try Calls.lowerCall(ctx, slotAddr, ex, body, unitDecls, session, embedPool, idents);
           if (val != slotAddr && ctx.f.isOpen()) {
             _ := try Num.storeLValue(ctx, plainLValue(slotAddr, ld.ty, false), val, ex.ty, &session.types);
@@ -3224,7 +3248,23 @@ fn lowerStmtDecl(
           // `x := try f(..)` yields the success payload in storage of its
           // own (the call's result or a fresh copy) that nothing else
           // writes. The local adopts it instead of copying it again.
-          const val := try lowerExpr(ctx, init.exprId, body, unitDecls, session, embedPool, idents);
+          const td := body.typed.getTryExpr(ex.lhs);
+          const opEx := body.typed.exprRef(td.operandId);
+          preAddr := none();
+          if (scoped && opEx.kind == ExprKind.Call && !opEx.isLvalue && isAggregateType(&session.types, opEx.ty)
+            && (!ctx.hasTempDrops || !isPlannedTempDropExpr(body, td.operandId))) {
+            // The call's result storage is this local's slot, scoped like it.
+            const lay := try ctx.layoutOf(&session.types, opEx.ty);
+            const dst := try startScopedSlot(ctx, lay.size, lay.align);
+            preAddr = try Calls.lowerCall(ctx, dst, *opEx, body, unitDecls, session, embedPool, idents);
+            if (ctx.f.isOpen() && preAddr != dst) {
+              if (lay.size > 0) { try ctx.f.copyBytes(dst, preAddr, lay.size); }
+              preAddr = dst;
+            }
+          }
+          const val := (preAddr != none() && ctx.f.isOpen())
+            ? try lowerTryAt(ctx, *ex, preAddr, body, unitDecls, session, embedPool, idents)
+            : try lowerExpr(ctx, init.exprId, body, unitDecls, session, embedPool, idents);
           if (ctx.f.isOpen() && val != none() && !ctx.f.isConstant(val) && ctx.f.kindOf(val).isAddress()) {
             ctx.localAddrs.asMutSlice()[lid] = val;
           } else if (val != none() && ctx.f.isOpen()) {
@@ -3235,8 +3275,18 @@ fn lowerStmtDecl(
       }
     }
     if (!initialized) {
+      if (scoped) {
+        const lay := try ctx.layoutOf(&session.types, ld.ty);
+        slotAddr = try startScopedSlot(ctx, lay.size, lay.align);
+        ctx.localAddrs.asMutSlice()[lid] = slotAddr;
+      }
       try Calls.emitRuntimeInit(ctx, slotAddr, ld.ty, ld.initId, body, unitDecls, session, embedPool, idents);
     }
+  } else if (scoped) {
+    // An uninitialized local still needs storage that is live in its block.
+    const lay := try ctx.layoutOf(&session.types, ld.ty);
+    slotAddr = try startScopedSlot(ctx, lay.size, lay.align);
+    ctx.localAddrs.asMutSlice()[lid] = slotAddr;
   }
   if (ctx.hasActiveDrops) {
     if (ctx.f.isOpen()) {
@@ -3282,6 +3332,7 @@ fn lowerStmtCompound(
   if (ctx.hasActiveDrops) {
     try ctx.pushDropScope();
   }
+  try ctx.scopeSlotStarts.push(ctx.scopeSlots.len());
   const children := body.stmtChildren.asSlice();
   const start := @cast<usize>(st.childrenStart);
   const len := @cast<usize>(st.childrenLen);
@@ -3293,6 +3344,17 @@ fn lowerStmtCompound(
   if (ctx.hasActiveDrops) {
     try ctx.popDropScope(&session.types);
   }
+  // The block's locals are dead past its end. Exits by break, continue or
+  // return skip this, which only keeps their slots live for longer.
+  const scopeStart := match ctx.scopeSlotStarts.pop() { .Some(at) => at, .None => ctx.scopeSlots.len(), };
+  if (ctx.f.isOpen()) {
+    k := ctx.scopeSlots.len();
+    while (k > scopeStart) {
+      k = k - 1;
+      try ctx.f.slotEnd(ctx.scopeSlots.asSlice()[k]);
+    }
+  }
+  ctx.scopeSlots.truncate(scopeStart);
   if (st.hasVla && ctx.f.isOpen() && savedSp != none()) {
     try emitStackRestore(&mut ctx.f, savedSp);
   }
