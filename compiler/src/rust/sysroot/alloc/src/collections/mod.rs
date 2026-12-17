@@ -1,9 +1,11 @@
 pub mod binary_heap;
 pub mod btree;
+pub mod linked_list;
 pub mod vec_deque;
 
 pub use binary_heap::BinaryHeap;
 pub use btree::{map as btree_map, set as btree_set, BTreeMap, BTreeSet};
+pub use linked_list::LinkedList;
 pub use vec_deque::VecDeque;
 
 use core::fmt;

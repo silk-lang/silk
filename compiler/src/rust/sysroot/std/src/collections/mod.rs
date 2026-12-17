@@ -1,6 +1,6 @@
 pub use alloc_crate::collections::{
-    binary_heap, btree_map, btree_set, vec_deque, BTreeMap, BTreeSet, BinaryHeap, TryReserveError,
-    VecDeque,
+    binary_heap, btree_map, btree_set, linked_list, vec_deque, BTreeMap, BTreeSet, BinaryHeap,
+    LinkedList, TryReserveError, VecDeque,
 };
 
 pub mod hash_map;
