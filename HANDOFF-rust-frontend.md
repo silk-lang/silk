@@ -16,22 +16,19 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - Conformance + differential module `compiler/src/rust/tests/mod.vel`: **178/178** (114 unit, 18 `rust.tests`, 46 `rust.diff` across Direct and LLVM at `-O0`/`-O2` vs rustc).
 - Upstream crates (`tools/rust-crates-bench.py --mode=parity --tier=all`): **18/18 PASS 100%**, negative compile-fail **12/12**.
 - Drop-order comparison programs (20 programs x 4 configs, kept outside the repository): **80/80** identical to rustc.
-- Borrow checker and diagnostics comparison set (about 250 small programs, kept outside the repository): 229 match rustc's acceptance and primary error code, 21 do not (listed below).
+- Borrow checker and diagnostics comparison set (about 250 small programs, kept outside the repository): 245 match rustc's acceptance and primary error code, 5 do not.
 - Layer suites: semantic 10, backend 191, driver 149, c 292, lang 428, all passing. `git diff origin/main -- compiler/src/c` is empty.
 - `vel fmt --check`: `compiler/src/rust/` and every touched shared file pass. `backend/x86_emit/mod.vel`, `backend/x86_frame/regalloc.vel` and `backend/x86_frame/liveness.vel` fail on `main` itself and are untouched here.
 
 ## Known divergences from rustc (not fixed yet)
-- Miscompile: an associated const read through a generic impl can evaluate to 0.
-- Soundness (vel accepts what rustc rejects): an assignment while the place is borrowed through a `&mut` call argument (E0506); `T: 'static` bounds are not enforced.
-- Moves out of a `Box`: after a partial move the remaining fields are not dropped and the box is not freed.
-- Panic output: the default hook and `#[track_caller]` locations match rustc, but there is no backtrace for `RUST_BACKTRACE=1`/`full` or for a panic during a panic; locations inside rustc's own library print `<unknown>` or a sysroot path; some sysroot panic messages are worded differently (slice and str range errors, `swap`, `rotate`, `step_by`, `from_digit`, VecDeque); compiler diagnostics print absolute paths.
-- Destructuring assignment: `(a, b) = pair()` gives a false E0382, `P { x, y } = ...` a false E0381, `(.., y) = ...` a false E0308.
-- `async fn` returning a type that needs drop crashes the compiler in layout (`computeTypeReprEnv`).
-- Library gaps: `rchunks`, `isqrt`, `u32::div_euclid`, `pow` on some inferred integer types, `Box<i32>` to `Box<dyn Any + Send>` coercion.
-- False positives: `&'static` promotion through some casts (E0515); a non-exhaustive match report (E0004) in one const pattern case.
-- Wrong primary code in a handful of borrowck cases (q11, q15, m12, m15, e7 in the comparison set).
-- Library gaps: `From<E> for Box<dyn Error>`, `char` Debug escaping; `#![feature]` on stable is not rejected with E0554.
-- Const eval: several `const fn` bodies using raw pointer writes or `MaybeUninit` still give E0080 "unsupported".
+Two comparison sets are kept outside the repository: the borrowck/diagnostics set (245 of 250 match) and a 219-program corpus of runtime and compile-fail programs (161 match). The open items, most severe first:
+- Miscompiles: `Some(Vec::<i32>::new()).is_some()` is false and a related program dies with SIGILL (the generic `RawVec<T>::NEW` constant is evaluated wrongly); trait default consts that depend on `Self` (`size_of::<Self>()`, `Self::A * 2`) read 0.
+- Accepts invalid programs: impl method signature mismatch (E0053), E0195, missing lifetime specifier (E0106), unannotated `Vec::new()` (E0282), `&mut v` pushed in a loop (E0499), E0521, the `overflowing_literals` deny lint, a destructor in a const (E0493, vel gives E0080).
+- Rejects valid programs: destructuring assignment (`(a, b) = pair()`, `P { x, y } = ...`); a number of std/core methods and impls are missing from the sysroot (some integer, str, iterator and collection methods, `LinkedList`, `Debug` for fn pointers); a few type checking gaps (E0038, E0308, E0369 false positives); generic impl `const fn` called from a const.
+- Compiler crash: `async fn` returning a type that needs drop.
+- Wrong primary error code in about 25 compile-fail programs; vel stops after E0554 where rustc keeps going.
+- Warnings vel never emits: dead_code "field is never read", unused_assignments, unused_must_use.
+- Panic output: no backtrace for `RUST_BACKTRACE=1`/`full` or for a panic during a panic; locations inside rustc's own library print `<unknown>` or a sysroot path; some library panic messages are worded differently (slice and str range errors, `swap`, `rotate`, `step_by`, `from_digit`, VecDeque); compiler diagnostics print absolute paths.
 - Darwin object paths in `codegen.vel`/`driver.vel` (`packWithLocals`, `packFragment`) are type-checked only.
 
 ## Performance
