@@ -10379,3 +10379,452 @@ pub fn combineBigEndianPairs(function: &mut SsaFunction) -> Result<bool, AllocEr
   if (changed) { function.sweep(); }
   return .Ok(changed);
 }
+
+// ---- Four-lane 32-bit SLP (X86 speed) ----
+// Four stores of i32 or f32 to `p + o`, `p + o + 4`, `p + o + 8` and `p + o + 12` in one
+// block whose values are isomorphic trees become one 128-bit tree and one store.
+
+struct WordLaneNode {
+  lanes: [4]u64,
+  vec: u64,
+  // 0 splat, 1 load, 2 absolute value, 3 operation, 4 gather.
+  form: u8,
+  kid0: usize,
+  kid1: usize,
+  // Lane 0's instruction for an operation or load.
+  inst: usize,
+}
+
+struct WordLanePlan {
+  block: usize,
+  // Position in the block of each instruction id, or ~0.
+  pos: Vec<usize>,
+  last: usize,
+  nodes: Vec<WordLaneNode>,
+  // Scalar instructions the vector tree replaces.
+  tree: Vec<usize>,
+  loads: Vec<usize>,
+  gathers: usize,
+  ops: usize,
+}
+
+fn wordLaneAddr(f: &SsaFunction, addr: u64, off: u64, root: &mut u64) -> u64 {
+  cur := addr;
+  total := off;
+  for (hops: usize = 0; hops < 8; hops++) {
+    const prod := f.producerOf(cur);
+    if (prod == ~0usize) { break; }
+    const inst := f.instructionRef(prod);
+    if (inst.removed) { break; }
+    if let Operation.Offset { offset } = inst.operation {
+      total = total + offset;
+      cur = f.operandsOf(prod)[0];
+      continue;
+    }
+    break;
+  }
+  *root = cur;
+  return total;
+}
+
+fn wordLaneScalar(k: Kind) -> bool {
+  return !k.isVector() && k.bits == 32 && (k.isFloat() || k.isInteger());
+}
+
+// A key for the operations the tree vectorizes, or 0.
+fn wordLaneKey(f: &SsaFunction, inst: usize) -> u32 {
+  const i := f.instructionRef(inst);
+  if (i.removed || f.isStrictFloatOp(inst)) { return 0; }
+  const isF := i.kind.isFloat();
+  return match i.operation {
+    Operation.Binary { operation } => match operation {
+      Binary.Add => 1, Binary.Sub => 2, Binary.Mul => 3,
+      Binary.And => isF ? 0u32 : 4u32, Binary.Or => isF ? 0u32 : 5u32, Binary.Xor => isF ? 0u32 : 6u32,
+      Binary.Shl => isF ? 0u32 : 7u32, Binary.LShr => isF ? 0u32 : 8u32, Binary.AShr => isF ? 0u32 : 9u32,
+      _ => 0,
+    },
+    Operation.Negate => isF ? 10u32 : 0u32,
+    Operation.Cast { operation } => match operation { Cast.FPToSI => 11, Cast.SIToFP => 12, _ => 0, },
+    Operation.Select => 13,
+    _ => 0,
+  };
+}
+
+fn wordLaneCommutes(key: u32) -> bool { return key == 1 || key == 3 || key == 4 || key == 5 || key == 6; }
+
+fn wordLaneAvailable(plan: &WordLanePlan, f: &SsaFunction, v: u64) -> bool {
+  const prod := f.producerOf(v);
+  if (prod == ~0usize) { return true; }
+  const p := plan.pos.asSlice()[prod];
+  return p == ~0usize || p < plan.last;
+}
+
+fn wordLaneFind(plan: &WordLanePlan, lanes: &[u64]) -> usize {
+  const nodes := plan.nodes.asSlice();
+  for (i: usize = 0; i < nodes.len; i++) {
+    if (nodes[i].lanes[0] == lanes[0] && nodes[i].lanes[1] == lanes[1] && nodes[i].lanes[2] == lanes[2] && nodes[i].lanes[3] == lanes[3]) {
+      return i;
+    }
+  }
+  return ~0usize;
+}
+
+fn wordLaneTreeAdd(plan: &mut WordLanePlan, insts: &[usize]) -> Result<bool, AllocError> {
+  for (i: usize = 0; i < insts.len; i++) {
+    seen := false;
+    const t := plan.tree.asSlice();
+    for (j: usize = 0; j < t.len; j++) { if (t[j] == insts[i]) { seen = true; break; } }
+    if (!seen) { try plan.tree.push(insts[i]); }
+  }
+  return .Ok(true);
+}
+
+// Whether lane values `x` are `select(compare.olt(v, 0.0), negate v, v)` of f32 `v`.
+fn wordLaneAbs(f: &SsaFunction, plan: &WordLanePlan, x: u64, v: &mut u64, cmp: &mut usize, neg: &mut usize) -> bool {
+  const sel := f.producerOf(x);
+  if (sel == ~0usize || plan.pos.asSlice()[sel] == ~0usize) { return false; }
+  if let Operation.Select = f.instructionRef(sel).operation {} else { return false; }
+  const ops := f.operandsOf(sel);
+  const c := f.producerOf(ops[0]);
+  const n := f.producerOf(ops[1]);
+  if (c == ~0usize || n == ~0usize || f.instructionRef(c).removed || f.instructionRef(n).removed) { return false; }
+  if let Operation.Compare { predicate } = f.instructionRef(c).operation {
+    if (predicate != Predicate.Olt) { return false; }
+  } else { return false; }
+  if let Operation.Negate = f.instructionRef(n).operation {} else { return false; }
+  const cOps := f.operandsOf(c);
+  const nOps := f.operandsOf(n);
+  if (cOps[0] != ops[2] || nOps[0] != ops[2] || !f.isBits(cOps[1]) || (f.constantOf(cOps[1]).low & 0xFFFFFFFF) != 0) { return false; }
+  if (!f.kindOf(ops[2]).equals(Kind.floating(32))) { return false; }
+  *v = ops[2];
+  *cmp = c;
+  *neg = n;
+  return true;
+}
+
+fn wordLanePlanNode(f: &SsaFunction, plan: &mut WordLanePlan, given: &[u64], depth: usize) -> Result<usize, AllocError> {
+  lanes: [4]u64 = { given[0], given[1], given[2], given[3] };
+  const found := wordLaneFind(plan, lanes[..]);
+  if (found != ~0usize) { return .Ok(found); }
+  if (depth == 0 || plan.nodes.len() >= 96) { return .Ok(~0usize); }
+  const kind := f.kindOf(lanes[0]);
+  if (!wordLaneScalar(kind)) { return .Ok(~0usize); }
+  for (j: usize = 1; j < 4; j++) { if (!f.kindOf(lanes[j]).equals(kind)) { return .Ok(~0usize); } }
+  node: WordLaneNode = { lanes, none(), 0, ~0usize, ~0usize, ~0usize };
+  // One value in every lane: a splat.
+  if (lanes[0] == lanes[1] && lanes[0] == lanes[2] && lanes[0] == lanes[3]) {
+    if (!wordLaneAvailable(plan, f, lanes[0])) { return .Ok(~0usize); }
+    try plan.nodes.push(node);
+    return .Ok(plan.nodes.len() - 1);
+  }
+  prods: [4]usize = {};
+  inBlock := true;
+  for (j: usize = 0; j < 4; j++) {
+    prods[j] = f.producerOf(lanes[j]);
+    if (prods[j] == ~0usize || plan.pos.asSlice()[prods[j]] == ~0usize || f.instructionRef(prods[j]).removed) { inBlock = false; }
+  }
+  if (inBlock) {
+    // Adjacent loads.
+    if let Operation.Load { offset: off0, isVolatile, .. } = f.instructionRef(prods[0]).operation {
+      root0 := none();
+      const a0 := wordLaneAddr(f, f.operandsOf(prods[0])[0], off0, &mut root0);
+      ok := !isVolatile;
+      for (j: usize = 1; j < 4 && ok; j++) {
+        ok = false;
+        if let Operation.Load { offset, isVolatile: vol, .. } = f.instructionRef(prods[j]).operation {
+          root := none();
+          const aj := wordLaneAddr(f, f.operandsOf(prods[j])[0], offset, &mut root);
+          ok = !vol && root == root0 && aj == a0 + 4 * @cast<u64>(j);
+        }
+      }
+      if (!ok || !wordLaneAvailable(plan, f, root0)) { return .Ok(~0usize); }
+      for (j: usize = 0; j < 4; j++) { try plan.loads.push(prods[j]); }
+      node.form = 1;
+      node.inst = prods[0];
+      try plan.nodes.push(node);
+      return .Ok(plan.nodes.len() - 1);
+    }
+    // The absolute-value select on f32 lanes.
+    av: [4]u64 = {};
+    cmps: [4]usize = {};
+    negs: [4]usize = {};
+    abs := true;
+    for (j: usize = 0; j < 4 && abs; j++) { abs = wordLaneAbs(f, plan, lanes[j], &mut av[j], &mut cmps[j], &mut negs[j]); }
+    if (abs) {
+      const child := try wordLanePlanNode(f, plan, av[..], depth - 1);
+      if (child == ~0usize) { return .Ok(~0usize); }
+      try wordLaneTreeAdd(plan, prods[..]);
+      try wordLaneTreeAdd(plan, cmps[..]);
+      try wordLaneTreeAdd(plan, negs[..]);
+      plan.ops = plan.ops + 3;
+      node.form = 2;
+      node.kid0 = child;
+      try plan.nodes.push(node);
+      return .Ok(plan.nodes.len() - 1);
+    }
+    const key := wordLaneKey(f, prods[0]);
+    same := key != 0 && key != 13;
+    // A serial chain (a lane's operand is another lane, as in a prefix sum) stays scalar.
+    for (j: usize = 0; j < 4 && same; j++) {
+      const o := f.operandsOf(prods[j]);
+      for (k: usize = 0; k < o.len; k++) {
+        if (o[k] == lanes[0] || o[k] == lanes[1] || o[k] == lanes[2] || o[k] == lanes[3]) { same = false; }
+      }
+    }
+    for (j: usize = 1; j < 4 && same; j++) { same = wordLaneKey(f, prods[j]) == key && f.instructionRef(prods[j]).kind.equals(kind); }
+    if (same) {
+      const ops0 := f.operandsOf(prods[0]);
+      if (ops0.len == 1) {
+        child: [4]u64 = {};
+        for (j: usize = 0; j < 4; j++) { child[j] = f.operandsOf(prods[j])[0]; }
+        if (key == 11 && !f.kindOf(child[0]).equals(Kind.floating(32))) { return .Ok(~0usize); }
+        if (key == 12 && !f.kindOf(child[0]).equals(Kind.integer(32))) { return .Ok(~0usize); }
+        node.kid0 = try wordLanePlanNode(f, plan, child[..], depth - 1);
+        if (node.kid0 == ~0usize) { return .Ok(~0usize); }
+      } else if (ops0.len == 2) {
+        left: [4]u64 = {};
+        right: [4]u64 = {};
+        for (j: usize = 0; j < 4; j++) {
+          const o := f.operandsOf(prods[j]);
+          left[j] = o[0];
+          right[j] = o[1];
+          if (j > 0 && wordLaneCommutes(key) && left[j] != left[0] && right[j] != right[0]
+            && (left[j] == right[0] || right[j] == left[0]
+              || (f.producerOf(right[j]) != ~0usize && f.producerOf(left[0]) != ~0usize
+                && f.producerOf(left[j]) != ~0usize && f.producerOf(right[0]) != ~0usize
+                && wordLaneKey(f, f.producerOf(right[j])) == wordLaneKey(f, f.producerOf(left[0]))
+                && wordLaneKey(f, f.producerOf(left[j])) != wordLaneKey(f, f.producerOf(left[0]))))) {
+            left[j] = o[1];
+            right[j] = o[0];
+          }
+        }
+        // Vector shifts take one amount for every lane.
+        if (key >= 7 && key <= 9 && !(right[0] == right[1] && right[0] == right[2] && right[0] == right[3] && f.isBits(right[0]))) {
+          return .Ok(~0usize);
+        }
+        node.kid0 = try wordLanePlanNode(f, plan, left[..], depth - 1);
+        if (node.kid0 == ~0usize) { return .Ok(~0usize); }
+        node.kid1 = try wordLanePlanNode(f, plan, right[..], depth - 1);
+        if (node.kid1 == ~0usize) { return .Ok(~0usize); }
+      } else { return .Ok(~0usize); }
+      try wordLaneTreeAdd(plan, prods[..]);
+      plan.ops = plan.ops + 1;
+      node.form = 3;
+      node.inst = prods[0];
+      try plan.nodes.push(node);
+      return .Ok(plan.nodes.len() - 1);
+    }
+  }
+  // Four different scalars computed before the stores: build the vector lane by lane.
+  if (plan.gathers >= 1) { return .Ok(~0usize); }
+  for (j: usize = 0; j < 4; j++) { if (!wordLaneAvailable(plan, f, lanes[j])) { return .Ok(~0usize); } }
+  plan.gathers = plan.gathers + 1;
+  node.form = 4;
+  try plan.nodes.push(node);
+  return .Ok(plan.nodes.len() - 1);
+}
+
+fn wordLaneSplat(f: &mut SsaFunction, block: usize, at: &mut usize, vk: Kind, v: u64, place: u64) -> Result<u64, AllocError> {
+  if (f.isBits(v) && f.constantOf(v).low == 0) { return f.constant(vk, 0); }
+  const r := try insertInst1(f, block, *at, Operation.Splat { .count = 4 }, vk, v, place);
+  *at = *at + 1;
+  return .Ok(r);
+}
+
+fn wordLaneEmit(f: &mut SsaFunction, plan: &mut WordLanePlan, idx: usize, at: &mut usize, place: u64) -> Result<u64, AllocError> {
+  const node := plan.nodes.asSlice()[idx];
+  if (node.vec != none()) { return .Ok(node.vec); }
+  const block := plan.block;
+  const kind := f.kindOf(node.lanes[0]);
+  const vk := Kind.vector(kind, 4);
+  res := none();
+  if (node.form == 0) {
+    res = try wordLaneSplat(f, block, at, vk, node.lanes[0], place);
+  } else if (node.form == 1) {
+    const off0 := match f.instructionRef(node.inst).operation { Operation.Load { offset, .. } => offset, _ => 0, };
+    root := none();
+    const a0 := wordLaneAddr(f, f.operandsOf(node.inst)[0], off0, &mut root);
+    res = try insertInst1(f, block, *at, Operation.Load { .offset = a0, .alignment = 4, .isVolatile = false }, vk, root, place);
+    *at = *at + 1;
+  } else if (node.form == 2) {
+    // `x < 0 ? -x : x` clears the sign exactly when the bits b, as i32, satisfy
+    // b - 1 <= -2^23 - 1: negative, not -0 (b - 1 wraps), not NaN (b at most -inf).
+    // Then (b - 1) >> 23 is at most -2, so ((b - 1) >> 23) + 1 is negative, and its
+    // sign bit is the one to clear.
+    const x := try wordLaneEmit(f, plan, node.kid0, at, place);
+    const ik := Kind.vector(Kind.integer(32), 4);
+    const bits := try insertInst1(f, block, *at, Operation.Cast { .operation = Cast.Bitcast }, ik, x, place);
+    *at = *at + 1;
+    const oneBits := try f.integer(32, 1);
+    const one := try wordLaneSplat(f, block, at, ik, oneBits, place);
+    const dec := try insertInst2(f, block, *at, Operation.Binary { .operation = Binary.Sub }, ik, bits, one, place);
+    *at = *at + 1;
+    const shiftBits := try f.integer(32, 23);
+    const shift := try wordLaneSplat(f, block, at, ik, shiftBits, place);
+    const high := try insertInst2(f, block, *at, Operation.Binary { .operation = Binary.AShr }, ik, dec, shift, place);
+    *at = *at + 1;
+    const flag := try insertInst2(f, block, *at, Operation.Binary { .operation = Binary.Add }, ik, high, one, place);
+    *at = *at + 1;
+    const signBits := try f.integer(32, 0x80000000);
+    const sign := try wordLaneSplat(f, block, at, ik, signBits, place);
+    const clear := try insertInst2(f, block, *at, Operation.Binary { .operation = Binary.And }, ik, flag, sign, place);
+    *at = *at + 1;
+    const picked := try insertInst2(f, block, *at, Operation.Binary { .operation = Binary.Xor }, ik, bits, clear, place);
+    *at = *at + 1;
+    res = try insertInst1(f, block, *at, Operation.Cast { .operation = Cast.Bitcast }, vk, picked, place);
+    *at = *at + 1;
+  } else if (node.form == 3) {
+    const op := f.instructionRef(node.inst).operation;
+    if (node.kid1 == ~0usize) {
+      const cv := try wordLaneEmit(f, plan, node.kid0, at, place);
+      res = try insertInst1(f, block, *at, op, vk, cv, place);
+    } else {
+      const lv := try wordLaneEmit(f, plan, node.kid0, at, place);
+      const rv := try wordLaneEmit(f, plan, node.kid1, at, place);
+      res = try insertInst2(f, block, *at, op, vk, lv, rv, place);
+    }
+    *at = *at + 1;
+  } else {
+    g := try f.constant(vk, 0);
+    for (j: usize = 0; j < 4; j++) {
+      const lane := try f.integer(32, @cast<u64>(j));
+      g = try insertInst3(f, block, *at, Operation.Insert, vk, g, node.lanes[j], lane, place);
+      *at = *at + 1;
+    }
+    res = g;
+  }
+  plan.nodes.asMutSlice()[idx].vec = res;
+  return .Ok(res);
+}
+
+fn wordLaneMemoryOp(op: Operation) -> u8 {
+  // 0 pure, 1 load, 2 store, 3 barrier.
+  return match op {
+    Operation.Load { .. } => 1,
+    Operation.Store { .. } => 2,
+    Operation.Call { .. } => 3, Operation.CallIndirect { .. } => 3, Operation.CopyBytes { .. } => 3,
+    Operation.Fill { .. } => 3, Operation.CopyCounted => 3, Operation.FillCounted => 3,
+    Operation.AtomicLoad => 3, Operation.AtomicStore => 3, Operation.AtomicModify { .. } => 3,
+    Operation.CompareExchange => 3, Operation.Fence => 3, Operation.InlineAsm { .. } => 3,
+    Operation.WasmGlobalSet { .. } => 3, Operation.DynamicSlot { .. } => 3, Operation.StackSave => 3,
+    Operation.VaStart => 3, Operation.VaEnd => 3, Operation.StackRestore => 3, Operation.ArchIntrinsic { .. } => 3,
+    Operation.Binary { operation } => (operation == Binary.UDiv || operation == Binary.SDiv
+      || operation == Binary.URem || operation == Binary.SRem) ? 3u8 : 0u8,
+    _ => 0,
+  };
+}
+
+fn wordLaneTry(f: &mut SsaFunction, block: usize, given: &[usize], root: u64, base: u64) -> Result<bool, AllocError> {
+  stores: [4]usize = { given[0], given[1], given[2], given[3] };
+  const a := f.allocator();
+  plan: WordLanePlan = {
+    block, Vec<usize>.new(a), 0, Vec<WordLaneNode>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), 0, 0
+  };
+  _ := try plan.pos.pushRepeated(~0usize, f.instructionCount());
+  const ids := f.block(block).instructions.asSlice();
+  for (i: usize = 0; i < ids.len; i++) { plan.pos.asMutSlice()[ids[i]] = i; }
+  lo := ~0usize;
+  for (j: usize = 0; j < 4; j++) {
+    const p := plan.pos.asSlice()[stores[j]];
+    if (p > plan.last) { plan.last = p; }
+    if (p < lo) { lo = p; }
+  }
+  lanes: [4]u64 = {};
+  for (j: usize = 0; j < 4; j++) { lanes[j] = f.operandsOf(stores[j])[0]; }
+  const top := try wordLanePlanNode(f, &mut plan, lanes[..], 24);
+  if (top == ~0usize || plan.ops < 6) { return .Ok(false); }
+  // Scalar tree values still used elsewhere stay alive beside the vector tree.
+  const tree := plan.tree.asSlice();
+  _ := tree;
+  // Loads move to the last store and the stores merge there: nothing between may write
+  // memory, and a load after a merged store must read elsewhere.
+  const loads := plan.loads.asSlice();
+  for (k: usize = 0; k < loads.len; k++) {
+    const p := plan.pos.asSlice()[loads[k]];
+    if (p < lo) { lo = p; }
+  }
+  for (i: usize = lo; i <= plan.last; i++) {
+    const id := ids[i];
+    const inst := f.instructionRef(id);
+    if (inst.removed) { continue; }
+    const mem := wordLaneMemoryOp(inst.operation);
+    if (mem == 3) { return .Ok(false); }
+    if (mem == 2) {
+      if (id != stores[0] && id != stores[1] && id != stores[2] && id != stores[3]) { return .Ok(false); }
+      continue;
+    }
+    if (mem == 1) {
+      const off := match inst.operation { Operation.Load { offset, .. } => offset, _ => 0, };
+      lroot := none();
+      const la := wordLaneAddr(f, f.operandsOf(id)[0], off, &mut lroot);
+      const size := @cast<u64>(inst.kind.storeSize());
+      for (j: usize = 0; j < 4; j++) {
+        if (plan.pos.asSlice()[stores[j]] >= i) { continue; }
+        const sa := base + 4 * @cast<u64>(j);
+        if (lroot != root || !(la + size <= sa || sa + 4 <= la)) { return .Ok(false); }
+      }
+    }
+  }
+  const place := f.instructionRef(stores[0]).place;
+  at := plan.last;
+  const vec := try wordLaneEmit(f, &mut plan, top, &mut at, place);
+  _ := try insertInst2(f, block, at, Operation.Store { .offset = base, .alignment = 4, .isVolatile = false }, Kind.unit(), vec, root, place);
+  for (j: usize = 0; j < 4; j++) { f.remove(stores[j]); }
+  // The vector load reads the same bytes, so unused lane loads may go.
+  const laneLoads := plan.loads.asSlice();
+  for (k: usize = 0; k < laneLoads.len; k++) { f.markNonTrappingLoad(laneLoads[k]); }
+  f.sweep();
+  return .Ok(true);
+}
+
+/// Vectorizes four adjacent i32 or f32 stores in one block whose values are isomorphic
+/// trees into one 128-bit tree, load and store (X86 speed).
+pub fn vectorizeWordLanes(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (function.addressBits != 64) { return .Ok(false); }
+  changed := false;
+  for (b: usize = 0; b < function.blockCount(); b++) {
+    again := true;
+    rounds := 0usize;
+    while (again && rounds < 8) {
+      again = false;
+      rounds = rounds + 1;
+      const ids := function.block(b).instructions.asSlice();
+      const n := ids.len;
+      // (instruction, root, offset) of each 32-bit scalar store.
+      cand := Vec<u64>.new(function.allocator());
+      for (i: usize = 0; i < n; i++) {
+        const id := function.block(b).instructions.asSlice()[i];
+        const inst := function.instructionRef(id);
+        if (inst.removed) { continue; }
+        if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+          const ops := function.operandsOf(id);
+          if (isVolatile || !wordLaneScalar(function.kindOf(ops[0]))) { continue; }
+          root := none();
+          const addr := wordLaneAddr(function, ops[1], offset, &mut root);
+          try cand.push(@cast<u64>(id));
+          try cand.push(root);
+          try cand.push(addr);
+        }
+      }
+      const c := cand.asSlice();
+      for (s: usize = 0; s + 2 < c.len && !again; s += 3) {
+        group: [4]usize = { @cast<usize>(c[s]), ~0usize, ~0usize, ~0usize };
+        const kind := function.kindOf(function.operandsOf(group[0])[0]);
+        for (j: usize = 1; j < 4; j++) {
+          for (t: usize = 0; t + 2 < c.len; t += 3) {
+            if (c[t + 1] == c[s + 1] && c[t + 2] == c[s + 2] + 4 * @cast<u64>(j)
+              && function.kindOf(function.operandsOf(@cast<usize>(c[t]))[0]).equals(kind)) {
+              group[j] = @cast<usize>(c[t]);
+            }
+          }
+        }
+        if (group[1] == ~0usize || group[2] == ~0usize || group[3] == ~0usize) { continue; }
+        if (try wordLaneTry(function, b, group[..], c[s + 1], c[s + 2])) {
+          changed = true;
+          again = true;
+        }
+      }
+    }
+  }
+  return .Ok(changed);
+}
