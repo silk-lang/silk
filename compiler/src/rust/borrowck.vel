@@ -4834,6 +4834,208 @@ fn unsubstValArgCanFlowIntoRet(a: AllocRef, typeck: &CrateTypeckResult, paramTy:
   return .Ok(false);
 }
 
+fn operandPlace(op: &Operand) -> Option<Place> {
+  return match op {
+    .Copy(p) => .Some(*p),
+    .Move(p) => .Some(*p),
+    .Constant(_) => .None,
+  };
+}
+
+fn vecContainsLocal(sl: &[LocalId], l: LocalId) -> bool {
+  for (i: usize = 0; i < sl.len; i++) {
+    if (sl[i] == l) { return true; }
+  }
+  return false;
+}
+
+/// How the loans a value of `ty` can hold are bounded: 0 when it holds none, 1 when each must live
+/// for `'static` (`&'static T`, `Box<dyn Trait>` in a signature), 2 when some may be shorter.
+fn tyLoanBound(typeck: &CrateTypeckResult, ty: TyId, depth: u32) -> u8 {
+  if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len() || depth > 16u32) {
+    return 2u8;
+  }
+  const n := typeck.types.node(ty);
+  match n.kind {
+    TyKind.Bool | TyKind.Char | TyKind.Int | TyKind.Uint | TyKind.Float | TyKind.Str
+      | TyKind.Never | TyKind.RawPtr | TyKind.FnDef | TyKind.FnPtr | TyKind.Foreign => {
+      return 0u8;
+    },
+    TyKind.Ref => {
+      if (n.region != REGION_STATIC) { return 2u8; }
+      const inner := tyLoanBound(typeck, n.inner, depth + 1u32);
+      return (inner > 1u8) ? inner : 1u8;
+    },
+    TyKind.Dynamic => {
+      if (n.region != REGION_STATIC) { return 2u8; }
+      const preds := typeck.types.predListSlice(n.preds);
+      for (pi: usize = 0; pi < preds.len; pi++) {
+        const pga := typeck.types.genericArgsSlice(preds[pi].args);
+        for (i: usize = 0; i < pga.len; i++) {
+          if (pga[i].kind == GenericArgKind.RegionArg && pga[i].region != REGION_STATIC) { return 2u8; }
+          if (pga[i].kind == GenericArgKind.TypeArg && tyLoanBound(typeck, pga[i].ty, depth + 1u32) > 1u8) { return 2u8; }
+        }
+        if (preds[pi].ty != NO_TY && tyLoanBound(typeck, preds[pi].ty, depth + 1u32) > 1u8) { return 2u8; }
+      }
+      return 1u8;
+    },
+    TyKind.Slice | TyKind.Array => {
+      return tyLoanBound(typeck, n.inner, depth + 1u32);
+    },
+    TyKind.Tuple => {
+      res: u8 = 0u8;
+      const elems := typeck.types.tyListSlice(n.tyList);
+      for (i: usize = 0; i < elems.len; i++) {
+        const b := tyLoanBound(typeck, elems[i], depth + 1u32);
+        if (b > res) { res = b; }
+      }
+      return res;
+    },
+    TyKind.Adt => {
+      res: u8 = 0u8;
+      nRegions: u32 = 0u32;
+      const ga := typeck.types.genericArgsSlice(n.args);
+      for (i: usize = 0; i < ga.len; i++) {
+        if (ga[i].kind == GenericArgKind.RegionArg) {
+          if (ga[i].region != REGION_STATIC) { return 2u8; }
+          nRegions += 1u32;
+          res = 1u8;
+        } else if (ga[i].kind == GenericArgKind.TypeArg) {
+          const b := tyLoanBound(typeck, ga[i].ty, depth + 1u32);
+          if (b > res) { res = b; }
+        }
+      }
+      // An elided lifetime argument (`Foo` for `Foo<'a>`) is not lowered at all.
+      if let .Some(adt) = typeck.traitEnv.getAdt(n.defId) {
+        if (adt.generics.lifetimeCount > nRegions) { return 2u8; }
+      } else {
+        return 2u8;
+      }
+      return res;
+    },
+    _ => {
+      return 2u8;
+    },
+  };
+}
+
+fn tyHasDynamic(typeck: &CrateTypeckResult, ty: TyId, depth: u32) -> bool {
+  if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len() || depth > 16u32) {
+    return false;
+  }
+  const n := typeck.types.node(ty);
+  match n.kind {
+    TyKind.Dynamic => { return true; },
+    TyKind.Ref | TyKind.Slice | TyKind.Array => { return tyHasDynamic(typeck, n.inner, depth + 1u32); },
+    TyKind.Adt => {
+      const ga := typeck.types.genericArgsSlice(n.args);
+      for (i: usize = 0; i < ga.len; i++) {
+        if (ga[i].kind == GenericArgKind.TypeArg && tyHasDynamic(typeck, ga[i].ty, depth + 1u32)) { return true; }
+      }
+      return false;
+    },
+    _ => { return false; },
+  };
+}
+
+/// Adds the loans `op` carries to `out`, with those of the values its local was assigned from:
+/// a value whose type holds no loan of its own (`Box<dyn Trait>` built by an unsizing cast) still
+/// carries the loans of the values it was made from.
+fn collectOperandSourceLoans(
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  slotOrigins: &BitMatrix,
+  op: &Operand,
+  work: &mut Vec<LocalId>,
+  subScratch: &mut Vec<PlaceId>,
+  out: &mut [u64],
+) -> Result<bool, AllocError> {
+  const opPid := try tree.internOperand(typeck, paramEnvId, body, op);
+  if (opPid != NO_PLACE) {
+    _ := try collectFullSlotLoans(tree, opPid, slotOrigins, out, subScratch);
+  }
+  work.clear();
+  if let .Some(ap) = operandPlace(op) {
+    if (ap.projLen == 0u32) { try work.push(ap.local); }
+  }
+  const bbs := body.basicBlocks.asSlice();
+  wi: usize = 0usize;
+  while (wi < work.len() && wi < 8usize) {
+    const wl := work.asSlice()[wi];
+    wi += 1usize;
+    for (bj: usize = 0; bj < bbs.len; bj++) {
+      const sts := bbs[bj].statements.asSlice();
+      for (sj: usize = 0; sj < sts.len; sj++) {
+        if let .Assign { place, rvalue } = &sts[sj].kind {
+          if (place.local != wl || place.projLen != 0u32) { continue; }
+          if let .Some(sop) = rvalueSingleOp(rvalue) {
+            const sPid := try tree.internOperand(typeck, paramEnvId, body, sop);
+            if (sPid != NO_PLACE) {
+              _ := try collectFullSlotLoans(tree, sPid, slotOrigins, out, subScratch);
+            }
+            if let .Some(sp) = operandPlace(sop) {
+              if (sp.projLen == 0u32 && !vecContainsLocal(work.asSlice(), sp.local)) { try work.push(sp.local); }
+            }
+          }
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
+/// Loans that must live for `'static` (rustc's `'static` outlives requirements): those an argument
+/// carries into a callee parameter whose declared type bounds every loan by `'static`, and those an
+/// unsizing cast puts into a `dyn Trait + 'static`.
+fn collectStaticLoans(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  slotOrigins: &BitMatrix,
+  out: &mut [u64],
+) -> Result<bool, AllocError> {
+  subScratch := Vec<PlaceId>.new(a);
+  work := Vec<LocalId>.new(a);
+  const anns := body.annotatedLocals.asSlice();
+  for (ni: usize = 0; ni < anns.len; ni++) {
+    if (tyLoanBound(typeck, anns[ni].ty, 0u32) == 1u8) {
+      const annOp := Operand.Copy(Place.fromLocal(anns[ni].local));
+      _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &annOp, &mut work, &mut subScratch, out);
+    }
+  }
+  const bbs := body.basicBlocks.asSlice();
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      if let .Assign { rvalue, .. } = &sts[si].kind {
+        if let .Cast { kind, operand, ty } = rvalue {
+          if (*kind == CastKind.Unsize && tyHasDynamic(typeck, *ty, 0u32) && tyLoanBound(typeck, *ty, 0u32) == 1u8) {
+            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, operand, &mut work, &mut subScratch, out);
+          }
+        }
+      }
+    }
+    if let .Call { func, args, .. } = &bbs[bi].terminator.kind {
+      if let .Constant(mc) = func {
+        if (!mc.defId.isValid()) { continue; }
+        if let .Some(fsig) = typeck.traitEnv.getFn(mc.defId) {
+          const pTys := fsig.paramTys.asSlice();
+          const argSl := args.asSlice();
+          for (ai: usize = 0; ai < argSl.len && ai < pTys.len; ai++) {
+            if (tyLoanBound(typeck, pTys[ai], 0u32) != 1u8) { continue; }
+            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &argSl[ai], &mut work, &mut subScratch, out);
+          }
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
 fn propagateOrigins(
   a: AllocRef,
   typeck: &CrateTypeckResult,
@@ -5835,6 +6037,7 @@ fn scanBlockConflictsAndEscapes(
   reachIn: &BitMatrix,
   laterUseSpans: &[Span],
   returnLoans: &[u64],
+  staticLoans: &[u64],
   bi: usize,
   isStaticOrConstItem: bool,
   kills: &OverwriteKills,
@@ -5866,6 +6069,8 @@ fn scanBlockConflictsAndEscapes(
   bitVecCopy(nextLiveSlots, curLiveSlots);
   if (nLoans > 0usize) {
     recomputeLiveLoansSparse(curLiveSlots, slotOrigins, nonEmptyOriginSlots, curLiveLoans);
+    // A loan that must live for `'static` is live wherever it reaches.
+    _ := bitVecUnion(curLiveLoans, staticLoans);
   } else {
     bitVecClear(curLiveLoans);
     bitVecClear(nextLiveLoans);
@@ -5895,6 +6100,7 @@ fn scanBlockConflictsAndEscapes(
     }
     if (nLoans > 0usize && recomputeNextLoans) {
       recomputeLiveLoansSparse(nextLiveSlots, slotOrigins, nonEmptyOriginSlots, nextLiveLoans);
+      _ := bitVecUnion(nextLiveLoans, staticLoans);
     }
 
     match &st.kind {
@@ -6371,6 +6577,10 @@ fn checkBodyNllBorrows(
   deltaNextBit := Vec<u8>.new(a);
   returnLoans := try Vec<u64>.zeroed(a, loanStride);
   _ := try collectFullSlotLoans(tree, RETURN_PLACE, &slotOrigins, returnLoans.asMutSlice(), &mut subScratch);
+  staticLoans := try Vec<u64>.zeroed(a, loanStride);
+  if (nLoans > 0usize) {
+    _ := try collectStaticLoans(a, typeck, paramEnvId, body, tree, &slotOrigins, staticLoans.asMutSlice());
+  }
 
   for (ri: usize = 0; ri < cfg.rpo.len(); ri++) {
     const bi := @cast<usize>(cfg.rpo.asSlice()[ri]);
@@ -6384,7 +6594,7 @@ fn checkBodyNllBorrows(
     _ := try scanBlockConflictsAndEscapes(
       typeck, paramEnvId, body, tree, loans.asSlice(), &stmtLoanMap,
       bbDropAction.asSlice(), &slotOrigins, slotHasOrigin.asSlice(), nonEmptyOriginSlots.asSlice(),
-      &actIn, &reachIn, laterUseSpans.asSlice(), returnLoans.asSlice(), bi, isStaticOrConstItem, &overwriteKills,
+      &actIn, &reachIn, laterUseSpans.asSlice(), returnLoans.asSlice(), staticLoans.asSlice(), bi, isStaticOrConstItem, &overwriteKills,
       stmtDeltaStart.asSlice(), stmtDeltaLen.asSlice(), deltaSlot.asSlice(), deltaNextBit.asSlice(),
       curAct.asMutSlice(), curReach.asMutSlice(), curLiveSlots.asMutSlice(), curLiveLoans.asMutSlice(),
       nextLiveSlots.asMutSlice(), nextLiveLoans.asMutSlice(), tmpLoans.asMutSlice(), tmpLoans2.asMutSlice(),
