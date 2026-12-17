@@ -2884,6 +2884,15 @@ struct ConstParamSlot {
   ty: TyId,
 };
 
+/// A by-value binding of a guarded arm, bound once the guard succeeds.
+struct GuardBind {
+  crateLocal: u32,
+  local: LocalId,
+  place: Place,
+  ty: TyId,
+  span: Span,
+};
+
 owned struct MirBodyBuilder {
   _alloc: AllocRef,
   body: MirBody,
@@ -2901,6 +2910,11 @@ owned struct MirBodyBuilder {
   closureEnvKind: ClosureKind,
   captures: Vec<CaptureEntry>,
   isConstFn: bool,
+  // While lowering a guarded arm's pattern, by-value bindings that move are deferred: the guard
+  // sees each through a shared reference (`guardRefs`), and the move happens once it succeeds.
+  guardDefer: bool,
+  guardRefs: HashMap<u32, LocalId>,
+  guardBinds: Vec<GuardBind>,
 };
 
 fn buildClosureMirBody(
@@ -3080,6 +3094,9 @@ impl MirBodyBuilder {
       .closureEnvKind = ClosureKind.FnOnce,
       .captures = Vec<CaptureEntry>.new(a),
       .isConstFn = false,
+      .guardDefer = false,
+      .guardRefs = HashMap<u32, LocalId>.new(a),
+      .guardBinds = Vec<GuardBind>.new(a),
     });
   }
 
@@ -3237,6 +3254,28 @@ impl MirBodyBuilder {
     if (try self.beginUserLocalStorage(crateLocalId, mirLocal, span)) {
       return self.pushUserLocalActive(typeck, mirLocal);
     }
+    return .Ok(true);
+  }
+
+  /// The place a guard reads binding `crateLocalId` through while its move is deferred.
+  fn guardRefPlace(self: &mut Self, crateLocalId: u32) -> Result<Option<Place>, AllocError> {
+    if let .Some(r) = self.guardRefs.get(&crateLocalId) {
+      const rl := *r;
+      return .Ok(.Some(try self.appendProjection(Place.fromLocal(rl), Projection.Deref)));
+    }
+    return .Ok(.None);
+  }
+
+  /// Binds by value the bindings deferred from `start` on, once their arm's guard has succeeded.
+  fn bindDeferredGuardBindings(self: &mut Self, typeck: &CrateTypeckResult, start: usize) -> Result<bool, AllocError> {
+    for (i: usize = start; i < self.guardBinds.len(); i++) {
+      const gb := self.guardBinds.asSlice()[i];
+      _ := self.guardRefs.remove(&gb.crateLocal);
+      _ := try self.activateUserLocal(typeck, gb.crateLocal, gb.local, gb.span);
+      const op := try self.operandForPlace(typeck, gb.place, gb.ty);
+      _ := try self.emitAssign(Place.fromLocal(gb.local), Rvalue.Use(op), gb.span);
+    }
+    self.guardBinds.truncate(start);
     return .Ok(true);
   }
 
@@ -3778,6 +3817,9 @@ impl MirBodyBuilder {
           const ml := try self.getOrAllocUserLocal(crateRes, typeck, fnRes, lid);
           const mlTy := self.body.locals.asSlice()[@cast<usize>(ml)].ty;
           const resTy := (ty != typeck.types.tyUnit) ? ty : mlTy;
+          if let .Some(gp) = try self.guardRefPlace(lid) {
+            return .Ok(PlaceAndTy { .place = gp, .ty = resTy, .isValid = true });
+          }
           return .Ok(PlaceAndTy { .place = Place.fromLocal(ml), .ty = resTy, .isValid = true });
         }
         if let .Def { kind, defId } = r {
@@ -4631,7 +4673,10 @@ impl MirBodyBuilder {
     match r {
       .Local(lid) => {
         const ml := try self.getOrAllocUserLocal(crateRes, typeck, fnRes, lid);
-        const lp := Place.fromLocal(ml);
+        lp := Place.fromLocal(ml);
+        if let .Some(gp) = try self.guardRefPlace(lid) {
+          lp = gp;
+        }
         if (expectedTargetTy != NO_TY && typeck.types.node(ty).kind == TyKind.Ref
           && typeck.types.node(ty).mutability == Mutability.Mut
           && typeck.types.node(expectedTargetTy).kind == TyKind.Ref) {
@@ -6882,7 +6927,10 @@ impl MirBodyBuilder {
             const lb := crateRes.locals.asSlice()[li];
             if (lb.name == fe.ident && self.localMap.contains(&@cast<u32>(li))) {
               if let .Some(mlPtr) = self.localMap.get(&@cast<u32>(li)) {
-                const lp := Place.fromLocal(*mlPtr);
+                lp := Place.fromLocal(*mlPtr);
+                if let .Some(gp) = try self.guardRefPlace(@cast<u32>(li)) {
+                  lp = gp;
+                }
                 op = try self.operandForPlace(typeck, lp, safeTy(&typeck.types, fr.localTy(@cast<u32>(li))));
                 foundSh = true;
                 break;
@@ -7612,7 +7660,6 @@ impl MirBodyBuilder {
         const lid := crateRes.getPatLocal(patId);
         if (lid != res.NO_LOCAL_ID) {
           const ml := try self.getOrAllocUserLocal(crateRes, typeck, fnRes, lid);
-          _ := try self.activateUserLocal(typeck, lid, ml, pn.span);
           const lTy := self.body.locals.asSlice()[@cast<usize>(ml)].ty;
           const pTy := match fnRes {
             .Some(fr) => (fr.patTy(patId) != NO_TY) ? fr.patTy(patId) : scrutTyIn,
@@ -7620,18 +7667,41 @@ impl MirBodyBuilder {
           };
           const needBorrow := (typeck.types.node(lTy).kind == TyKind.Ref)
           && ((lTy != pTy) || (scrutTyIn != NO_TY && typeck.types.node(scrutTyIn).kind != TyKind.Ref));
-          if (needBorrow) {
-            const isMut := typeck.types.node(lTy).mutability == Mutability.Mut;
-            _ := try self.emitAssign(
-              Place.fromLocal(ml),
-              Rvalue.Ref {
-              .regionIdx = 0u32, .kind = isMut ? BorrowKind.Mut : BorrowKind.Shared, .place = scrutPlaceIn
-            },
-              pn.span
-            );
-          } else {
-            const op := try self.operandForPlace(typeck, scrutPlaceIn, scrutTyIn);
-            _ := try self.emitAssign(Place.fromLocal(ml), Rvalue.Use(op), pn.span);
+          // As rustc does, a guard sees a moving binding by reference; it is moved after the guard.
+          deferred := false;
+          if (self.guardDefer && !needBorrow) {
+            const rTy := cs.tyIndex.findRefExact(lTy, false, NO_TY);
+            const op0 := try self.operandForPlace(typeck, scrutPlaceIn, scrutTyIn);
+            if (rTy != NO_TY && Type.isVariant(&op0, .Move)) {
+              const rTmp := try self.freshTemp(typeck, rTy, Mutability.Not, pn.span);
+              _ := try self.emitAssign(
+                Place.fromLocal(rTmp),
+                Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Shared, .place = scrutPlaceIn },
+                pn.span
+              );
+              oldG := try self.guardRefs.insert(lid, rTmp);
+              _ := &oldG;
+              try self.guardBinds.push(GuardBind {
+                .crateLocal = lid, .local = ml, .place = scrutPlaceIn, .ty = scrutTyIn, .span = pn.span
+              });
+              deferred = true;
+            }
+          }
+          if (!deferred) {
+            _ := try self.activateUserLocal(typeck, lid, ml, pn.span);
+            if (needBorrow) {
+              const isMut := typeck.types.node(lTy).mutability == Mutability.Mut;
+              _ := try self.emitAssign(
+                Place.fromLocal(ml),
+                Rvalue.Ref {
+                .regionIdx = 0u32, .kind = isMut ? BorrowKind.Mut : BorrowKind.Shared, .place = scrutPlaceIn
+              },
+                pn.span
+              );
+            } else {
+              const op := try self.operandForPlace(typeck, scrutPlaceIn, scrutTyIn);
+              _ := try self.emitAssign(Place.fromLocal(ml), Rvalue.Use(op), pn.span);
+            }
           }
         }
         self.terminateGoto(okBb, span);
@@ -7719,6 +7789,9 @@ impl MirBodyBuilder {
           const ml := try self.getOrAllocUserLocal(crateRes, typeck, fnRes, clid);
           _ := try self.activateUserLocal(typeck, clid, ml, span);
         }
+        // Alternatives bind into the canonical locals directly, so their moves are not deferred.
+        const savedGuardDefer := self.guardDefer;
+        self.guardDefer = false;
         for (i: usize = 0; i < ps.len; i++) {
           const altOkBb := try self.newBlock(curScope, span);
           const altFailBb := (i + 1usize < ps.len) ? try self.newBlock(curScope, span) : failBb;
@@ -7750,6 +7823,7 @@ impl MirBodyBuilder {
             self.switchTo(altFailBb, curScope);
           }
         }
+        self.guardDefer = savedGuardDefer;
         return .Ok(true);
       },
       .Tuple { elems } => {
@@ -8419,7 +8493,11 @@ impl MirBodyBuilder {
 
       const patMatchBb := (arm.guard != ast.NO_ID) ? try self.newBlock(armScope, arm.span) : bodyStartBb;
       const patFailBb := try self.newBlock(armScope, arm.span);
+      const guardBindStart := self.guardBinds.len();
+      const savedGuardDefer := self.guardDefer;
+      self.guardDefer = arm.guard != ast.NO_ID;
       _ := try self.lowerPatternTestAndBind(cs, astArena, crateRes, typeck, fnRes, tokens, interner, arm.pat, scrutPlace, scrutTy, patMatchBb, patFailBb, arm.span);
+      self.guardDefer = savedGuardDefer;
 
       if (arm.guard != ast.NO_ID) {
         self.switchTo(patMatchBb, armScope);
@@ -8434,6 +8512,7 @@ impl MirBodyBuilder {
       if (fakeRefTmp != NO_LOCAL) {
         _ := try self.emitStmt(StatementKind.PlaceMention(Place.fromLocal(fakeRefTmp)), arm.span);
       }
+      _ := try self.bindDeferredGuardBindings(typeck, guardBindStart);
       _ := try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, arm.body, dest, ty);
       _ := try self.exitScope(armScope, arm.span);
       _ := try self.emitDropAndDeadAlongScopeRange(outerScope, false, arm.span);
@@ -9077,6 +9156,9 @@ impl MirBodyBuilder {
     for (i: usize = 0; i < capsCopy.len(); i++) {
       const cap := capsCopy.asSlice()[i];
       capPlace := Place.fromLocal(try self.getOrAllocUserLocal(crateRes, typeck, fnRes, cap.localId));
+      if let .Some(gp) = try self.guardRefPlace(cap.localId) {
+        capPlace = gp;
+      }
       curTy := safeTy(&typeck.types, cap.rootLocalTy);
       didExactOuterCap := false;
       if (self.inClosure) {
