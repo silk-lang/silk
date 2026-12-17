@@ -1044,6 +1044,69 @@ mod vel_prim_impls {
 
     impl_common_int_traits!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
+    // `&T op T`, `T op &T`, `&T op &T` and `T op= &T`, as rustc's `forward_ref_binop!` and
+    // `forward_ref_op_assign!` provide them.
+    macro_rules! forward_ref_binop {
+        ($imp:ident, $method:ident, $op:tt; $($t:ty),*) => {
+            $(
+                impl<'a> $imp<$t> for &'a $t {
+                    type Output = $t;
+                    #[inline]
+                    fn $method(self, rhs: $t) -> $t { *self $op rhs }
+                }
+                impl<'a> $imp<&'a $t> for $t {
+                    type Output = $t;
+                    #[inline]
+                    fn $method(self, rhs: &'a $t) -> $t { self $op *rhs }
+                }
+                impl<'a, 'b> $imp<&'a $t> for &'b $t {
+                    type Output = $t;
+                    #[inline]
+                    fn $method(self, rhs: &'a $t) -> $t { *self $op *rhs }
+                }
+            )*
+        };
+    }
+    macro_rules! forward_ref_op_assign {
+        ($imp:ident, $method:ident, $op:tt; $($t:ty),*) => {
+            $(
+                impl<'a> $imp<&'a $t> for $t {
+                    #[inline]
+                    fn $method(&mut self, rhs: &'a $t) { *self $op *rhs; }
+                }
+            )*
+        };
+    }
+    macro_rules! forward_ref_unop {
+        ($imp:ident, $method:ident, $op:tt; $($t:ty),*) => {
+            $(
+                impl<'a> $imp for &'a $t {
+                    type Output = $t;
+                    #[inline]
+                    fn $method(self) -> $t { $op *self }
+                }
+            )*
+        };
+    }
+    forward_ref_binop!(Add, add, +; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_binop!(Sub, sub, -; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_binop!(Mul, mul, *; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_binop!(Div, div, /; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_binop!(Rem, rem, %; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_binop!(BitAnd, bitand, &; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_binop!(BitOr, bitor, |; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_binop!(BitXor, bitxor, ^; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_op_assign!(AddAssign, add_assign, +=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_op_assign!(SubAssign, sub_assign, -=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_op_assign!(MulAssign, mul_assign, *=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_op_assign!(DivAssign, div_assign, /=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_op_assign!(RemAssign, rem_assign, %=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_op_assign!(BitAndAssign, bitand_assign, &=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_op_assign!(BitOrAssign, bitor_assign, |=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_op_assign!(BitXorAssign, bitxor_assign, ^=; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+    forward_ref_unop!(Neg, neg, -; i8, i16, i32, i64, i128, isize, f32, f64);
+    forward_ref_unop!(Not, not, !; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
     macro_rules! impl_signed_neg {
         ($($t:ty),*) => {
             $(
