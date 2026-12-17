@@ -2886,6 +2886,7 @@ owned struct BorrowDiagSink {
   _alloc: AllocRef,
   seenCodes: Vec<u16>,
   seenStarts: Vec<u32>,
+  seenNoteStarts: Vec<u32>,
   /// Borrow spans already reported as `E0597`: rustc reports each borrow once.
   seenDeadBorrows: Vec<u32>,
   errorCount: u32,
@@ -2897,6 +2898,7 @@ impl BorrowDiagSink {
       ._alloc = a,
       .seenCodes = Vec<u16>.new(a),
       .seenStarts = Vec<u32>.new(a),
+      .seenNoteStarts = Vec<u32>.new(a),
       .seenDeadBorrows = Vec<u32>.new(a),
       .errorCount = 0u32,
     };
@@ -2926,13 +2928,18 @@ impl BorrowDiagSink {
       try self.seenDeadBorrows.push(note1Span.start);
     }
     const cRaw := code.raw();
+    // rustc reports a non-const destructor once per drop, and several drops of one local
+    // share its declaration's span.
+    const noteKey := (code == DiagCode.ConstDestructor && !note1Span.isDummy()) ? note1Span.start : ~0u32;
     for (i: usize = 0; i < self.seenCodes.len(); i++) {
-      if (self.seenCodes.asSlice()[i] == cRaw && self.seenStarts.asSlice()[i] == span.start) {
+      if (self.seenCodes.asSlice()[i] == cRaw && self.seenStarts.asSlice()[i] == span.start
+        && self.seenNoteStarts.asSlice()[i] == noteKey) {
         return .Ok(false);
       }
     }
     try self.seenCodes.push(cRaw);
     try self.seenStarts.push(span.start);
+    try self.seenNoteStarts.push(noteKey);
 
     d := try Diag.create(self._alloc, DiagLevel.Error, code, span, msg);
     if (!note1Span.isDummy() && note1Msg.len > 0) {
@@ -8639,13 +8646,78 @@ fn elaborateDrops(
 // =================================================================================================
 /// Runs NLL borrow checking, move/init validation, drop elaboration, and fast MIR cleanup on `body`.
 /// Returns `.Ok(true)` when zero borrowck errors are emitted, `.Ok(false)` on borrowck errors.
-fn isBareParamTy(typeck: &CrateTypeckResult, ty: TyId) -> bool {
-  return ty != NO_TY && @cast<usize>(ty) < typeck.types.len() && typeck.types.node(ty).kind == TyKind.Param;
+/// Whether operand `op` may hold a value with a non-const destructor, given `qual` per local.
+fn operandNeedsNonConstDrop(op: &Operand, qual: &[bool]) -> bool {
+  if let .Some(p) = operandPlace(op) {
+    return @cast<usize>(p.local) < qual.len && qual[@cast<usize>(p.local)];
+  }
+  return false;
 }
 
-/// Reports drops a `const fn` body executes of values of a bare type parameter (rustc's `E0493`).
-/// Any value of an unbounded `T` needs a non-const drop, so this is a subset of rustc's const check.
+/// rustc's `NeedsNonConstDrop` qualif per local: whether the local may hold a value whose drop
+/// runs a destructor that is not `const`. Arguments and call results hold any value of their type;
+/// an aggregate holds such a value when it has a `Drop` impl or an operand holds one, so
+/// `let x: Option<String> = None;` does not.
+fn computeNonConstDropLocals(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+) -> Result<Vec<bool>, AllocError> {
+  const locs := body.locals.asSlice();
+  qual := Vec<bool>.new(a);
+  needs := Vec<bool>.new(a);
+  for (li: usize = 0; li < locs.len; li++) {
+    const nd := try typeNeedsDrop(a, typeck, paramEnvId, locs[li].ty);
+    try needs.push(nd);
+    try qual.push(nd && li >= 1usize && li <= @cast<usize>(body.argCount));
+  }
+  const bbs := body.basicBlocks.asSlice();
+  changed := true;
+  while (changed) {
+    changed = false;
+    for (bi: usize = 0; bi < bbs.len; bi++) {
+      const sts := bbs[bi].statements.asSlice();
+      for (si: usize = 0; si < sts.len; si++) {
+        if let .Assign { place, rvalue } = &sts[si].kind {
+          const dl := @cast<usize>(place.local);
+          if (dl >= qual.len() || qual.asSlice()[dl] || !needs.asSlice()[dl]) { continue; }
+          q := false;
+          if let .Some(op) = rvalueSingleOp(rvalue) {
+            q = operandNeedsNonConstDrop(op, qual.asSlice());
+          } else if let .Aggregate { kind, opsStart, opsLen } = rvalue {
+            if let .Adt { defId, .. } = *kind {
+              if (place.projLen == 0u32) {
+                q = try adtHasDropImpl(a, typeck, locs[dl].ty, defId);
+              }
+            }
+            const ops := body.rvalueOperands(*opsStart, *opsLen);
+            for (oi: usize = 0; oi < ops.len && !q; oi++) {
+              q = operandNeedsNonConstDrop(&ops[oi], qual.asSlice());
+            }
+          }
+          if (q) {
+            qual.asMutSlice()[dl] = true;
+            changed = true;
+          }
+        }
+      }
+      if let .Call { destination, .. } = &bbs[bi].terminator.kind {
+        const dl := @cast<usize>(destination.local);
+        if (dl < qual.len() && !qual.asSlice()[dl] && needs.asSlice()[dl]) {
+          qual.asMutSlice()[dl] = true;
+          changed = true;
+        }
+      }
+    }
+  }
+  return .Ok(qual);
+}
+
+/// Reports drops a `const fn` body executes of values with a non-const destructor (rustc's
+/// `E0493`), with rustc's value-based `NeedsNonConstDrop` qualif.
 fn checkConstFnParamDrops(
+  a: AllocRef,
   crateRes: &res.ResMap,
   typeck: &CrateTypeckResult,
   body: &MirBody,
@@ -8669,18 +8741,28 @@ fn checkConstFnParamDrops(
     },
     .None => { return .Ok(true); },
   };
+  const paramEnvId := typeck.traitEnv.paramEnvIdForDef(body.defId);
+  const qual := try computeNonConstDropLocals(a, typeck, paramEnvId, body);
+  const qs := qual.asSlice();
   const nodes := tree.nodes.asSlice();
   const blocks := body.basicBlocks.asSlice();
   const tds := pass1.termDrops.asSlice();
+  // rustc's drop tree shares the scope-end drop of a local between the paths that leave its
+  // scope, so each local's scope-end drop is reported once.
+  termReported := Vec<LocalId>.new(a);
   for (i: usize = 0; i < tds.len; i++) {
     const td := tds[i];
     if (td.action == 0u8 || td.placeId == NO_PLACE || blocks[@cast<usize>(td.bb)].isCleanup) {
       continue;
     }
     const pn := nodes[@cast<usize>(td.placeId)];
-    if (!pn.needsDrop || !isBareParamTy(typeck, pn.ty)) {
+    if (!pn.needsDrop || (pn.kind == PlaceProjKind.Root && !qs[@cast<usize>(pn.rootLocal)])) {
       continue;
     }
+    if (vecContainsLocal(termReported.asSlice(), pn.rootLocal)) {
+      continue;
+    }
+    try termReported.push(pn.rootLocal);
     const declSpan := body.locals.asSlice()[@cast<usize>(pn.rootLocal)].span;
     const dropSpan := blocks[@cast<usize>(td.bb)].terminator.span;
     _ := try sink.emit(
@@ -8695,7 +8777,8 @@ fn checkConstFnParamDrops(
       continue;
     }
     const pn := nodes[@cast<usize>(ow.placeId)];
-    if (!pn.needsDrop || !isBareParamTy(typeck, pn.ty)) {
+    // As in rustc, a dropped local is checked by its value and any other place by its type.
+    if (!pn.needsDrop || (pn.kind == PlaceProjKind.Root && !qs[@cast<usize>(pn.rootLocal)])) {
       continue;
     }
     // Like rustc, a whole local's drop points at its declaration.
@@ -8738,7 +8821,7 @@ pub fn checkBodyBorrow(
   sink := BorrowDiagSink.new(a);
 
   const pass1 := try runPass1InitAndMoves(a, typeck, paramEnvId, body, &mut tree, &cfg, &mut sink, diags);
-  _ := try checkConstFnParamDrops(crateRes, typeck, body, &tree, &pass1, &mut sink, diags);
+  _ := try checkConstFnParamDrops(a, crateRes, typeck, body, &tree, &pass1, &mut sink, diags);
   _ := try checkBodyNllBorrows(a, typeck, paramEnvId, body, &mut tree, &cfg, &pass1, isStaticOrConstItem, &mut sink, diags);
 
   if (sink.errorCount == 0u32) {
