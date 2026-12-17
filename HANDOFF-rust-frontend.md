@@ -11,6 +11,10 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - If `build-vel.sh` fails with "failed to write executable", a resident `vel --llvm-daemon` started from `build/release/vel` holds the file open; stop that process.
 - Crate checkouts: `python3 tools/rust-crates-bench.py --mode=rustc-baseline --tier=all --clone --crates-dir <dir>` clones the 18 pinned crates and validates them under rustc.
 
+## Related branches
+- `julia/jolly-volta-kz07zt-corpora`: the comparison programs and runner scripts referred to below (borrowck set, drop-order programs, the 219-program corpus, neighbor programs for individual fixes). Not part of the repository's tests.
+- `julia/jolly-volta-kz07zt-wip-<name>` and `...-wip-<name>-uncommitted`: unreviewed work in progress from parallel agents, pushed periodically so it survives a lost session. Nothing there has been through the full verification; take commits from them only after running it.
+
 ## State (verified at the commit that last updated this file, which includes `main` at `61f1b07`, on a clean `-O2` `build/release/vel`)
 - Unit suite `compiler/src/rust/mod.vel -- --filter=rust.` (`--cfg allocChecks --no-cache`): **114/114**, 0 leaks.
 - Conformance + differential module `compiler/src/rust/tests/mod.vel`: **178/178** (114 unit, 18 `rust.tests`, 46 `rust.diff` across Direct and LLVM at `-O0`/`-O2` vs rustc).
