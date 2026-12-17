@@ -1948,6 +1948,23 @@ impl str {
 }
 
 #[cfg(vel_rustc)]
+impl crate::default::Default for &str {
+    #[inline]
+    fn default() -> Self {
+        ""
+    }
+}
+
+#[cfg(vel_rustc)]
+impl crate::default::Default for &mut str {
+    #[inline]
+    fn default() -> Self {
+        // SAFETY: an empty byte slice is valid UTF-8.
+        unsafe { from_utf8_unchecked_mut(&mut []) }
+    }
+}
+
+#[cfg(vel_rustc)]
 impl PartialEq for str {
     #[inline]
     fn eq(&self, other: &str) -> bool {
