@@ -107,11 +107,13 @@ mod imp {
 
     unsafe impl<T: ?Sized> Send for PhantomData<T> where T: Send {}
     unsafe impl<T: ?Sized> Sync for PhantomData<T> where T: Sync {}
-    impl<T: ?Sized> Unpin for PhantomData<T> {}
+    impl<T: ?Sized> Unpin for PhantomData<T> where T: Unpin {}
     unsafe impl<T: ?Sized> Freeze for PhantomData<T> {}
 
     /// A marker type which does not implement `Unpin`.
     pub struct PhantomPinned;
+
+    impl !Unpin for PhantomPinned {}
 
     impl Clone for PhantomPinned {
         #[inline]
