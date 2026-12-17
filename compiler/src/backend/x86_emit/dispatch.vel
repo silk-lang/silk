@@ -1186,6 +1186,151 @@ fn scanBlockMemTests(
   return .Ok(hasSkip);
 }
 
+// Whether `val`, an integer value of this block, is free for `findBitTest` to leave unwritten:
+// used once and claimed by no other fusion.
+fn bitTestFree(em: &xst.Emitter, val: u64) -> bool {
+  const uses := em.frame.valueUses.asSlice();
+  const idx := @cast<usize>(val);
+  return idx < uses.len && uses[idx] == 1usize && xst.foldedAddrKind(em, val) == 0 && xst.foldedLeaScale(em, val) == 0
+    && !xst.isFoldedRmwBin(em, val) && !xst.isFoldedRmwInner(em, val) && !xst.isFusedBit7Mask(em, val)
+    && xst.fusedCarryRole(em, val) == 0 && xst.mulPairRole(em, val) == 0 && !xst.isFusedIntoConsumer(em, val)
+    && !xst.isFoldedMemLoad(em, val) && xst.findMemTestIdx(em, val) == ~0usize;
+}
+
+// The value a non-constant integer `val` holds in a register for the whole block, or none.
+fn bitTestReg(em: &xst.Emitter, function: &SsaFunction, val: u64) -> u8 {
+  if (val == none() || function.isConstant(val)) { return xf.regNone(); }
+  if (xst.isFoldedMemLoad(em, val) || xst.isFusedIntoConsumer(em, val) || xst.foldedAddrKind(em, val) != 0
+    || xst.foldedLeaScale(em, val) != 0 || xst.isFoldedRmwInner(em, val) || xst.isFusedBit7Mask(em, val)
+    || xst.fusedCarryRole(em, val) != 0 || xst.mulPairRole(em, val) != 0) { return xf.regNone(); }
+  const kind := function.value(val).kind;
+  if (kind.isVector() || kind.isFloat()) { return xf.regNone(); }
+  return xst.valReg(em, val);
+}
+
+// Finds a block that ends `v = lshr base, index; t = and v, 1; c = compare.ne/eq t, 0; branch c`
+// (optionally `index = and x, 63` right before the shift) and records it so the shift emits
+// `bt base, index` and the branch tests CF: x86 masks a register bit index like the shift count.
+fn findBitTest(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, latchAdd: xst.LatchInPlace,
+  hasSkip: bool, skipSlice: &[u8]) {
+  em.btShiftInst = ~0usize;
+  em.btSkipAnd = ~0usize;
+  em.btSkipMask = ~0usize;
+  em.btCondVal = none();
+  if (!em.frame.level.isOptimized() || fusedCmp == ~0usize || latchAdd.instIdx != ~0usize) { return; }
+  const blk := function.block(blockIdx);
+  if (blk.exit != BlockExit.Branch || blk.value == none() || xst.fusedBranchCondKind(em, blk.value) > 1) { return; }
+  const insts := blk.instructions.asSlice();
+  // The last four real instructions, newest last, and their positions.
+  last: [4]usize = { ~0usize, ~0usize, ~0usize, ~0usize };
+  lastPos: [4]usize = { ~0usize, ~0usize, ~0usize, ~0usize };
+  found := 0usize;
+  k := insts.len;
+  while (k > 0usize && found < 4) {
+    k = k - 1usize;
+    const inst := function.instructionRef(insts[k]);
+    if (inst.removed) { continue; }
+    const isMark := match inst.operation {
+      Operation.SlotStart { .. } => true,
+      Operation.SlotEnd { .. } => true,
+      _ => false,
+    };
+    if (isMark) { return; }
+    if (hasSkip && skipSlice[k] != 0) { return; }
+    last[3 - found] = insts[k];
+    lastPos[3 - found] = k;
+    found = found + 1usize;
+  }
+  if (found < 3 || last[3] != fusedCmp) { return; }
+  const cmp := function.instructionRef(fusedCmp);
+  if (cmp.result != blk.value) { return; }
+  pred := Predicate.Eq;
+  match cmp.operation {
+    Operation.Compare { predicate } => { pred = predicate; },
+    _ => { return; },
+  };
+  if (pred != Predicate.Eq && pred != Predicate.Ne) { return; }
+  const cOps := function.operandsOf(fusedCmp);
+  if (cOps.len != 2usize || !function.isBits(cOps[1]) || function.constantOf(cOps[1]).low != 0) { return; }
+  // `t = and v, 1`
+  const andInst := function.instructionRef(last[2]);
+  if (andInst.result != cOps[0] || !bitTestFree(em, andInst.result)) { return; }
+  isAnd := false;
+  if let Operation.Binary { operation } = andInst.operation { isAnd = operation == Binary.And; }
+  if (!isAnd) { return; }
+  const aOps := function.operandsOf(last[2]);
+  if (aOps.len != 2usize || !function.isBits(aOps[1]) || function.constantOf(aOps[1]).low != 1) { return; }
+  // `v = lshr base, index`
+  const shInst := function.instructionRef(last[1]);
+  if (shInst.result != aOps[0] || !bitTestFree(em, shInst.result)) { return; }
+  isShr := false;
+  if let Operation.Binary { operation } = shInst.operation { isShr = operation == Binary.LShr; }
+  if (!isShr) { return; }
+  const bits := shInst.kind.bits;
+  if (shInst.kind.isVector() || (bits != 32 && bits != 64)) { return; }
+  const sOps := function.operandsOf(last[1]);
+  if (sOps.len != 2usize) { return; }
+  const baseReg := bitTestReg(em, function, sOps[0]);
+  if (baseReg == xf.regNone()) { return; }
+  index := sOps[1];
+  imm: u8 = 255;
+  skipMask := ~0usize;
+  if (function.isBits(index)) {
+    const amount := function.constantOf(index).low;
+    if (amount >= @cast<u64>(bits)) { return; }
+    imm = @cast<u8>(amount);
+  } else {
+    // `index = and x, bits - 1` right before the shift: bt masks the same way.
+    const uses := em.frame.valueUses.asSlice();
+    if (found == 4 && @cast<usize>(index) < uses.len && uses[@cast<usize>(index)] == 1usize) {
+      const mInst := function.instructionRef(last[0]);
+      const mOps := function.operandsOf(last[0]);
+      isMask := false;
+      if let Operation.Binary { operation } = mInst.operation { isMask = operation == Binary.And; }
+      if (isMask && mInst.result == index && mInst.kind.bits == bits && mOps.len == 2usize
+        && function.isBits(mOps[1]) && function.constantOf(mOps[1]).low == @cast<u64>(bits - 1usize)
+        && bitTestReg(em, function, mOps[0]) != xf.regNone()) {
+        skipMask = last[0];
+        index = mOps[0];
+      }
+    }
+    if (bitTestReg(em, function, index) == xf.regNone()) { return; }
+  }
+  em.btShiftInst = last[1];
+  em.btSkipAnd = last[2];
+  em.btSkipMask = skipMask;
+  em.btCondVal = cmp.result;
+  em.btTrueCc = pred == Predicate.Ne ? enc.ccB() : enc.ccAe();
+  em.btBase = sOps[0];
+  em.btIndex = index;
+  em.btImm = imm;
+  em.btIs64 = bits == 64;
+}
+
+fn emitBitTest(em: &mut xst.Emitter) -> Result<bool, AllocError> {
+  const base := xst.valReg(em, em.btBase);
+  if (em.btImm != 255) {
+    if (em.btIs64) { try enc.btImm64(&mut em.code, base, em.btImm); }
+    else { try enc.btImm32(&mut em.code, base, em.btImm); }
+  } else {
+    const index := xst.valReg(em, em.btIndex);
+    if (em.btIs64) { try enc.btRr64(&mut em.code, base, index); }
+    else { try enc.btRr32(&mut em.code, base, index); }
+  }
+  em.flagsVal = none();
+  em.flagsBits = 0usize;
+  em.flagsFromAnd = false;
+  em.flagsKnownMask = 0;
+  em.cmpFlagsVal = none();
+  em.cmpOpsLhs = none();
+  em.preZeroCmpVal = none();
+  em.preZeroCmpReg = xf.regNone();
+  em.lastIntCmpVal = none();
+  em.lastCmpStartOff = ~0usize;
+  em.lastCmpEndOff = ~0usize;
+  return .Ok(true);
+}
+
 pub fn emitBlockInstructions(
   em: &mut xst.Emitter,
   function: &SsaFunction,
@@ -1337,6 +1482,8 @@ pub fn emitBlockInstructions(
   const hasSkip := try scanBlockMemTests(em, function, blockIdx, fusedCmp, latchAdd, hasBswap, &mut skipList, bswapSlice);
   const skipSlice := skipList.asSlice();
   const sinkFlagInst := findSinkFlagInst(em, function, blockIdx, fusedCmp, latchAdd, hasBswap, skipSlice, bswapSlice);
+  findBitTest(em, function, blockIdx, fusedCmp, latchAdd, hasSkip, skipSlice);
+  if (sinkFlagInst != ~0usize && em.btCondVal != none()) { em.btCondVal = none(); em.btShiftInst = ~0usize; em.btSkipAnd = ~0usize; em.btSkipMask = ~0usize; }
 
   const hasVecStores := em.frame.vec8StorePairKind.len() != 0;
   const hasMulPairs := em.frame.mulPairRole.len() != 0;
@@ -1352,6 +1499,14 @@ pub fn emitBlockInstructions(
     }
     const instIdx := insts[i];
     const inst := &instructions[instIdx];
+    if (em.btCondVal != none() && (instIdx == em.btSkipAnd || instIdx == em.btSkipMask || instIdx == em.btShiftInst)) {
+      if (instIdx == em.btShiftInst) {
+        if (inst.place != 0) { try xst.recordLocation(em, inst.place); }
+        _ := try emitBitTest(em);
+      }
+      i = i + 1usize;
+      continue;
+    }
     if (!inst.removed && instIdx != fusedCmp && instIdx != sinkFlagInst) {
       const branchKind := inst.result == noValue ? 0u8 : xst.fusedBranchCondKind(em, inst.result);
       if (branchKind == 6 || (optimized && inst.result != none() && xst.isFusedIntoConsumer(em, inst.result))) {
