@@ -15,6 +15,30 @@ mod imp {
         #[inline]
         fn default() {}
     }
+
+    macro_rules! tuple_default {
+        ($($T:ident)+) => {
+            impl<$($T: Default),+> Default for ($($T,)+) {
+                #[inline]
+                fn default() -> ($($T,)+) {
+                    ($($T::default(),)+)
+                }
+            }
+        };
+    }
+
+    tuple_default!(A);
+    tuple_default!(A B);
+    tuple_default!(A B C);
+    tuple_default!(A B C D);
+    tuple_default!(A B C D E);
+    tuple_default!(A B C D E F);
+    tuple_default!(A B C D E F G);
+    tuple_default!(A B C D E F G H);
+    tuple_default!(A B C D E F G H I);
+    tuple_default!(A B C D E F G H I J);
+    tuple_default!(A B C D E F G H I J K);
+    tuple_default!(A B C D E F G H I J K L);
 }
 
 #[cfg(vel_rustc)]
