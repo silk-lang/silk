@@ -1213,6 +1213,10 @@ impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
 
 #[cfg(vel_rustc)]
 impl<A: Step> FusedIterator for RangeInclusive<A> {}
+impl ExactSizeIterator for RangeInclusive<u8> {}
+impl ExactSizeIterator for RangeInclusive<u16> {}
+impl ExactSizeIterator for RangeInclusive<i8> {}
+impl ExactSizeIterator for RangeInclusive<i16> {}
 
 #[cfg(not(vel_rustc))]
 impl<A: Step> Iterator for RangeInclusive<A> {
