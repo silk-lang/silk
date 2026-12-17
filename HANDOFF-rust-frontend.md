@@ -24,8 +24,10 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - Miscompile: an associated const read through a generic impl can evaluate to 0.
 - Soundness (vel accepts what rustc rejects): an assignment while the place is borrowed through a `&mut` call argument (E0506); `T: 'static` bounds are not enforced.
 - Moves out of a `Box`: after a partial move the remaining fields are not dropped and the box is not freed.
-- Panic output: the default panic hook prints `panicked at /abs/path.rs:L:C:` where rustc prints a blank line, `thread 'main' (<tid>) panicked at <path as given>:L:C:` and the `RUST_BACKTRACE` note; `Location::caller()` is not `#[track_caller]`-aware, so `panic!` reports a location inside core.
-- Overwrite drops: when a call result is assigned straight into a place that needs drop, the old value is dropped before the call (rustc drops it after) and that drop unwinds with Continue.
+- Panic output: the default hook and `#[track_caller]` locations match rustc, but there is no backtrace for `RUST_BACKTRACE=1`/`full` or for a panic during a panic; locations inside rustc's own library print `<unknown>` or a sysroot path; some sysroot panic messages are worded differently (slice and str range errors, `swap`, `rotate`, `step_by`, `from_digit`, VecDeque); compiler diagnostics print absolute paths.
+- Destructuring assignment: `(a, b) = pair()` gives a false E0382, `P { x, y } = ...` a false E0381, `(.., y) = ...` a false E0308.
+- `async fn` returning a type that needs drop crashes the compiler in layout (`computeTypeReprEnv`).
+- Library gaps: `rchunks`, `isqrt`, `u32::div_euclid`, `pow` on some inferred integer types, `Box<i32>` to `Box<dyn Any + Send>` coercion.
 - False positives: `&'static` promotion through some casts (E0515); a non-exhaustive match report (E0004) in one const pattern case.
 - Wrong primary code in a handful of borrowck cases (q11, q15, m12, m15, e7 in the comparison set).
 - Library gaps: `From<E> for Box<dyn Error>`, `char` Debug escaping; `#![feature]` on stable is not rejected with E0554.
