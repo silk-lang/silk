@@ -980,6 +980,17 @@ mod vel_prim_impls {
         }
     }
 
+    macro_rules! impl_shift_rhs {
+        ($t:ty; $($f:ty),*) => {
+            $(
+                impl Shl<$f> for $t { type Output = $t; #[inline] fn shl(self, rhs: $f) -> $t { self << rhs } }
+                impl Shr<$f> for $t { type Output = $t; #[inline] fn shr(self, rhs: $f) -> $t { self >> rhs } }
+                impl ShlAssign<$f> for $t { #[inline] fn shl_assign(&mut self, rhs: $f) { *self <<= rhs; } }
+                impl ShrAssign<$f> for $t { #[inline] fn shr_assign(&mut self, rhs: $f) { *self >>= rhs; } }
+            )*
+        };
+    }
+
     macro_rules! impl_common_int_traits {
         ($($t:ty),*) => {
             $(
@@ -1018,10 +1029,7 @@ mod vel_prim_impls {
                 impl BitAnd for $t { type Output = $t; #[inline] fn bitand(self, rhs: $t) -> $t { self & rhs } }
                 impl BitOr for $t { type Output = $t; #[inline] fn bitor(self, rhs: $t) -> $t { self | rhs } }
                 impl BitXor for $t { type Output = $t; #[inline] fn bitxor(self, rhs: $t) -> $t { self ^ rhs } }
-                impl Shl<u32> for $t { type Output = $t; #[inline] fn shl(self, rhs: u32) -> $t { self << rhs } }
-                impl Shr<u32> for $t { type Output = $t; #[inline] fn shr(self, rhs: u32) -> $t { self >> rhs } }
-                impl Shl<usize> for $t { type Output = $t; #[inline] fn shl(self, rhs: usize) -> $t { self << rhs } }
-                impl Shr<usize> for $t { type Output = $t; #[inline] fn shr(self, rhs: usize) -> $t { self >> rhs } }
+                impl_shift_rhs!($t; u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
                 impl AddAssign for $t { #[inline] fn add_assign(&mut self, rhs: $t) { *self += rhs; } }
                 impl SubAssign for $t { #[inline] fn sub_assign(&mut self, rhs: $t) { *self -= rhs; } }
                 impl MulAssign for $t { #[inline] fn mul_assign(&mut self, rhs: $t) { *self *= rhs; } }
@@ -1030,8 +1038,6 @@ mod vel_prim_impls {
                 impl BitAndAssign for $t { #[inline] fn bitand_assign(&mut self, rhs: $t) { *self &= rhs; } }
                 impl BitOrAssign for $t { #[inline] fn bitor_assign(&mut self, rhs: $t) { *self |= rhs; } }
                 impl BitXorAssign for $t { #[inline] fn bitxor_assign(&mut self, rhs: $t) { *self ^= rhs; } }
-                impl ShlAssign<u32> for $t { #[inline] fn shl_assign(&mut self, rhs: u32) { *self <<= rhs; } }
-                impl ShrAssign<u32> for $t { #[inline] fn shr_assign(&mut self, rhs: u32) { *self >>= rhs; } }
             )*
         };
     }
