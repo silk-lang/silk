@@ -12,8 +12,8 @@
 //! every state), then one field per local of the source body that is live across a suspension
 //! point (storage live there, and either used later or borrowed). The state is `0` before the
 //! first resume, `1` after completion, `2` after a panic unwound out of a resume, and `3 + k`
-//! while suspended at the `k`-th `Yield`. Unlike rustc, the saved locals of different suspension
-//! points do not overlap.
+//! while suspended at the `k`-th `Yield`. As in rustc, a saved local held at a single suspension
+//! point may share its bytes with those of other suspension points ([`savedLocalPlacement`]).
 import rust.layout { AdtFieldDef, ReprSpec }
 import std.collections.hashmap { HashMap }
 import rust.mir_build { optimizeMirBody }
@@ -64,6 +64,10 @@ const STATE_UNRESUMED: u64 = 0u64;
 const STATE_RETURNED: u64 = 1u64;
 const STATE_POISONED: u64 = 2u64;
 const STATE_FIRST_SUSPEND: u64 = 3u64;
+
+/// Placement of a saved local not yet seen at a suspension point, and of one in the prefix.
+const SAVED_UNASSIGNED: u32 = ~0u32;
+const SAVED_INELIGIBLE: u32 = ~1u32;
 
 /// What a transformed body is built for.
 enum Mode : u8 {
@@ -293,11 +297,18 @@ fn storageStatement(body: &MirBody, st: &Statement, storage: &mut [bool], borrow
 
 /// Which locals of coroutine body `src` must live in the coroutine: those whose storage is live
 /// at a suspension point and that are used afterwards or may be borrowed there (rustc's
-/// `locals_live_across_suspend_points`). `_1` and `_2` never are.
-fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody) -> Result<Vec<bool>, AllocError> {
+/// `locals_live_across_suspend_points`). `_1` and `_2` never are. `atSuspend` receives the
+/// locals saved at each suspension point, `n` entries per point in block order.
+fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody, atSuspend: &mut Vec<bool>) -> Result<Vec<bool>, AllocError> {
   const n := src.locals.len();
   const nb := src.basicBlocks.len();
   saved := try Vec<bool>.zeroed(a, n);
+  atSuspend.clear();
+  for (bi: usize = 0; bi < nb; bi++) {
+    if let TerminatorKind.Yield { .. } = &src.basicBlocks.asSlice()[bi].terminator.kind {
+      for (l: usize = 0; l < n; l++) { try atSuspend.push(false); }
+    }
+  }
   // Locals without storage statements (arguments, the return place, drop flags) are always live.
   tracked := try Vec<bool>.zeroed(a, n);
   for (bi: usize = 0; bi < nb; bi++) {
@@ -354,6 +365,7 @@ fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody) -> Result<Vec<bool>, Allo
   changed = true;
   while (changed) {
     changed = false;
+    suspendIdx: usize = 0;
     for (bi: usize = 0; bi < nb; bi++) {
       const bb := &src.basicBlocks.asSlice()[bi];
       for (l: usize = 0; l < n; l++) {
@@ -368,13 +380,18 @@ fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody) -> Result<Vec<bool>, Allo
         for (l: usize = 3usize; l < n; l++) {
           const stLive := !tracked.asSlice()[l] || stCur.asSlice()[l];
           const used := liveIn.asSlice()[@cast<usize>(*resume) * n + l] || liveIn.asSlice()[@cast<usize>(*drop) * n + l];
-          if (stLive && (used || brCur.asSlice()[l])) {
+          const isSaved := stLive && (used || brCur.asSlice()[l]);
+          if (isSaved) {
             saved.asMutSlice()[l] = true;
           }
+          atSuspend.asMutSlice()[suspendIdx * n + l] = isSaved;
         }
-        if (liveIn.asSlice()[@cast<usize>(*resume) * n] || liveIn.asSlice()[@cast<usize>(*drop) * n]) {
+        const retUsed := liveIn.asSlice()[@cast<usize>(*resume) * n] || liveIn.asSlice()[@cast<usize>(*drop) * n];
+        if (retUsed) {
           saved.asMutSlice()[0] = true;
         }
+        atSuspend.asMutSlice()[suspendIdx * n] = retUsed;
+        suspendIdx++;
       }
       _ := try successors(&bb.terminator.kind, &mut succ);
       for (si: usize = 0; si < succ.len(); si++) {
@@ -393,6 +410,301 @@ fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody) -> Result<Vec<bool>, Allo
     }
   }
   return .Ok(saved);
+}
+
+/// Kills `op`'s local when it moves a whole local that is not borrowed.
+fn killMovedLocal(op: Operand, rs: &mut [bool], br: &[bool]) {
+  if let Operand.Move(p) = op {
+    if (p.projLen == 0u32 && !br[@cast<usize>(p.local)]) {
+      rs[@cast<usize>(p.local)] = false;
+    }
+  }
+}
+
+fn killMovesInRvalue(body: &MirBody, rv: Rvalue, rs: &mut [bool], br: &[bool]) {
+  match rv {
+    Rvalue.Use(op) => { killMovedLocal(op, rs, br); },
+    Rvalue.Repeat { operand, .. } => { killMovedLocal(operand, rs, br); },
+    Rvalue.Cast { operand, .. } => { killMovedLocal(operand, rs, br); },
+    Rvalue.BinaryOp { lhs, rhs, .. } => {
+      killMovedLocal(lhs, rs, br);
+      killMovedLocal(rhs, rs, br);
+    },
+    Rvalue.UnaryOp { operand, .. } => { killMovedLocal(operand, rs, br); },
+    Rvalue.Aggregate { opsStart, opsLen, .. } => {
+      const ops := body.rvalueOperands(opsStart, opsLen);
+      for (oi: usize = 0; oi < ops.len; oi++) {
+        killMovedLocal(ops[oi], rs, br);
+      }
+    },
+    Rvalue.ShallowInitBox { operand, .. } => { killMovedLocal(operand, rs, br); },
+    _ => {},
+  };
+}
+
+/// The local of the place `rv` borrows directly, if any.
+fn borrowedLocal(body: &MirBody, rv: Rvalue) -> Option<LocalId> {
+  match rv {
+    Rvalue.Ref { place, .. } => {
+      if (!placeIsIndirect(body, place)) { return .Some(place.local); }
+    },
+    Rvalue.RawPtr { place, .. } => {
+      if (!placeIsIndirect(body, place)) { return .Some(place.local); }
+    },
+    _ => {},
+  };
+  return .None;
+}
+
+/// Marks every pair of saved locals in `rs` as conflicting.
+fn recordStorageConflicts(rs: &[bool], savedIdx: &[u32], ns: usize, conflicts: &mut [bool]) {
+  for (l: usize = 0; l < rs.len; l++) {
+    if (!rs[l] || savedIdx[l] == ~0u32) { continue; }
+    const i := @cast<usize>(savedIdx[l]);
+    for (m: usize = 0; m < rs.len; m++) {
+      if (rs[m] && savedIdx[m] != ~0u32) {
+        conflicts[i * ns + @cast<usize>(savedIdx[m])] = true;
+      }
+    }
+  }
+}
+
+/// Runs block `bi` forward on the locals that require storage (`rs`, rustc's
+/// `MaybeRequiresStorage`) and the maybe-borrowed locals (`br`), recording the storage conflicts
+/// of saved locals when `conflicts` is not empty.
+fn requiresStorageBlock(
+  body: &MirBody,
+  bi: usize,
+  rs: &mut [bool],
+  br: &mut [bool],
+  savedIdx: &[u32],
+  ns: usize,
+  conflicts: &mut [bool],
+) {
+  const record := conflicts.len > 0usize;
+  const bb := &body.basicBlocks.asSlice()[bi];
+  const sts := bb.statements.asSlice();
+  for (si: usize = 0; si < sts.len; si++) {
+    match sts[si].kind {
+      StatementKind.Assign { place, rvalue } => {
+        if let .Some(l) = borrowedLocal(body, rvalue) { rs[@cast<usize>(l)] = true; }
+        rs[@cast<usize>(place.local)] = true;
+      },
+      StatementKind.SetDiscriminant { place, .. } => { rs[@cast<usize>(place.local)] = true; },
+      StatementKind.Deinit(p) => { rs[@cast<usize>(p.local)] = true; },
+      StatementKind.StorageDead(l) => { rs[@cast<usize>(l)] = false; },
+      _ => {},
+    };
+    if (record) {
+      recordStorageConflicts(rs, savedIdx, ns, conflicts);
+    }
+    match sts[si].kind {
+      StatementKind.Assign { rvalue, .. } => {
+        killMovesInRvalue(body, rvalue, rs, br);
+        if let .Some(l) = borrowedLocal(body, rvalue) { br[@cast<usize>(l)] = true; }
+      },
+      StatementKind.StorageDead(l) => { br[@cast<usize>(l)] = false; },
+      _ => {},
+    };
+  }
+  match &bb.terminator.kind {
+    TerminatorKind.Drop { place, .. } => {
+      if (!placeIsIndirect(body, *place)) { rs[@cast<usize>(place.local)] = true; }
+    },
+    TerminatorKind.Call { destination, .. } => { rs[@cast<usize>(destination.local)] = true; },
+    _ => {},
+  };
+  if (record) {
+    recordStorageConflicts(rs, savedIdx, ns, conflicts);
+  }
+  match &bb.terminator.kind {
+    TerminatorKind.Call { func, args, destination, .. } => {
+      rs[@cast<usize>(destination.local)] = false;
+      killMovedLocal(*func, rs, br);
+      const asl := args.asSlice();
+      for (ai: usize = 0; ai < asl.len; ai++) {
+        killMovedLocal(asl[ai], rs, br);
+      }
+    },
+    TerminatorKind.SwitchInt { discr, .. } => { killMovedLocal(*discr, rs, br); },
+    TerminatorKind.Assert { cond, .. } => { killMovedLocal(*cond, rs, br); },
+    TerminatorKind.Drop { place, .. } => {
+      if (!placeIsIndirect(body, *place)) { br[@cast<usize>(place.local)] = true; }
+    },
+    _ => {},
+  };
+}
+
+/// Where each saved local of `src` goes in the coroutine, as rustc's coroutine layout places it:
+/// `0` for the prefix shared by all states, `k + 1` for the fields of the `k`-th suspension point,
+/// which overlap those of the other suspension points. A local saved at one suspension point only
+/// goes there unless its storage is needed at the same time as that of a local of another
+/// suspension point; then one of the two, the one with more such conflicts, goes to the prefix.
+fn savedLocalPlacement(a: AllocRef, src: &MirBody, saved: &[bool], atSuspend: &[bool]) -> Result<Vec<u32>, AllocError> {
+  const n := src.locals.len();
+  const nb := src.basicBlocks.len();
+  placement := try Vec<u32>.zeroed(a, n);
+  const nSusp := (n > 0usize) ? atSuspend.len / n : 0usize;
+  if (nSusp < 2usize) {
+    return .Ok(placement);
+  }
+  savedIdx := Vec<u32>.new(a);
+  savedLocals := Vec<usize>.new(a);
+  for (l: usize = 0; l < n; l++) {
+    if (saved[l]) {
+      try savedIdx.push(@cast<u32>(savedLocals.len()));
+      try savedLocals.push(l);
+    } else {
+      try savedIdx.push(~0u32);
+    }
+  }
+  const ns := savedLocals.len();
+  tracked := try Vec<bool>.zeroed(a, n);
+  for (bi: usize = 0; bi < nb; bi++) {
+    const sts := src.basicBlocks.asSlice()[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      match sts[si].kind {
+        StatementKind.StorageLive(l) => { tracked.asMutSlice()[@cast<usize>(l)] = true; },
+        StatementKind.StorageDead(l) => { tracked.asMutSlice()[@cast<usize>(l)] = true; },
+        _ => {},
+      };
+    }
+  }
+  // Saved locals without storage statements conflict with every saved local.
+  conflicts := try Vec<bool>.zeroed(a, ns * ns);
+  for (j: usize = 0; j < ns; j++) {
+    if (!tracked.asSlice()[savedLocals.asSlice()[j]]) {
+      for (i: usize = 0; i < ns; i++) { conflicts.asMutSlice()[i * ns + j] = true; }
+    }
+  }
+
+  succ := Vec<BasicBlockId>.new(a);
+  reachable := try Vec<bool>.zeroed(a, nb);
+  work := Vec<BasicBlockId>.new(a);
+  if (nb > 0usize) {
+    reachable.asMutSlice()[0] = true;
+    try work.push(0u32);
+  }
+  while (work.len() > 0usize) {
+    const b := @cast<usize>(work.asSlice()[work.len() - 1usize]);
+    _ := work.pop();
+    _ := try successors(&src.basicBlocks.asSlice()[b].terminator.kind, &mut succ);
+    for (si: usize = 0; si < succ.len(); si++) {
+      const sb := @cast<usize>(succ.asSlice()[si]);
+      if (!reachable.asSlice()[sb]) {
+        reachable.asMutSlice()[sb] = true;
+        try work.push(succ.asSlice()[si]);
+      }
+    }
+  }
+
+  // Forward requires-storage and maybe-borrowed to a fixpoint; the resume argument needs storage
+  // on entry.
+  rsIn := try Vec<bool>.zeroed(a, n * nb);
+  brIn := try Vec<bool>.zeroed(a, n * nb);
+  rsCur := try Vec<bool>.zeroed(a, n);
+  brCur := try Vec<bool>.zeroed(a, n);
+  for (l: usize = 2usize; l < n; l++) {
+    if (src.locals.asSlice()[l].isArg) { rsIn.asMutSlice()[l] = true; }
+  }
+  noConflicts := Vec<bool>.new(a);
+  changed := true;
+  while (changed) {
+    changed = false;
+    for (bi: usize = 0; bi < nb; bi++) {
+      if (!reachable.asSlice()[bi]) { continue; }
+      for (l: usize = 0; l < n; l++) {
+        rsCur.asMutSlice()[l] = rsIn.asSlice()[bi * n + l];
+        brCur.asMutSlice()[l] = brIn.asSlice()[bi * n + l];
+      }
+      requiresStorageBlock(src, bi, rsCur.asMutSlice(), brCur.asMutSlice(), savedIdx.asSlice(), ns, noConflicts.asMutSlice());
+      const term := &src.basicBlocks.asSlice()[bi].terminator.kind;
+      _ := try successors(term, &mut succ);
+      for (si: usize = 0; si < succ.len(); si++) {
+        const sb := @cast<usize>(succ.asSlice()[si]);
+        // A call's destination needs storage once it returns, not on unwinding.
+        retLocal: usize = ~0usize;
+        if let TerminatorKind.Call { destination, target, .. } = term {
+          if (@cast<usize>(*target) == sb) { retLocal = @cast<usize>(destination.local); }
+        }
+        for (l: usize = 0; l < n; l++) {
+          if ((rsCur.asSlice()[l] || l == retLocal) && !rsIn.asSlice()[sb * n + l]) {
+            rsIn.asMutSlice()[sb * n + l] = true;
+            changed = true;
+          }
+          if (brCur.asSlice()[l] && !brIn.asSlice()[sb * n + l]) {
+            brIn.asMutSlice()[sb * n + l] = true;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  for (bi: usize = 0; bi < nb; bi++) {
+    if (!reachable.asSlice()[bi]) { continue; }
+    for (l: usize = 0; l < n; l++) {
+      rsCur.asMutSlice()[l] = rsIn.asSlice()[bi * n + l];
+      brCur.asMutSlice()[l] = brIn.asSlice()[bi * n + l];
+    }
+    requiresStorageBlock(src, bi, rsCur.asMutSlice(), brCur.asMutSlice(), savedIdx.asSlice(), ns, conflicts.asMutSlice());
+  }
+
+  // rustc's `coroutine_saved_local_eligibility`.
+  assign := Vec<u32>.new(a);
+  for (i: usize = 0; i < ns; i++) { try assign.push(SAVED_UNASSIGNED); }
+  for (k: usize = 0; k < nSusp; k++) {
+    for (i: usize = 0; i < ns; i++) {
+      if (!atSuspend[k * n + savedLocals.asSlice()[i]]) { continue; }
+      if (assign.asSlice()[i] == SAVED_UNASSIGNED) {
+        assign.asMutSlice()[i] = @cast<u32>(k);
+      } else {
+        assign.asMutSlice()[i] = SAVED_INELIGIBLE;
+      }
+    }
+  }
+  for (i: usize = 0; i < ns; i++) {
+    if (assign.asSlice()[i] == SAVED_UNASSIGNED) { assign.asMutSlice()[i] = SAVED_INELIGIBLE; }
+  }
+  counts := Vec<usize>.new(a);
+  for (i: usize = 0; i < ns; i++) {
+    c: usize = 0;
+    for (j: usize = 0; j < ns; j++) {
+      if (conflicts.asSlice()[i * ns + j]) { c++; }
+    }
+    try counts.push(c);
+  }
+  for (i: usize = 0; i < ns; i++) {
+    if (assign.asSlice()[i] == SAVED_INELIGIBLE) { continue; }
+    for (j: usize = 0; j < ns; j++) {
+      if (!conflicts.asSlice()[i * ns + j]) { continue; }
+      if (assign.asSlice()[j] == SAVED_INELIGIBLE || assign.asSlice()[i] == assign.asSlice()[j]) { continue; }
+      if (counts.asSlice()[i] > counts.asSlice()[j]) {
+        assign.asMutSlice()[i] = SAVED_INELIGIBLE;
+      } else {
+        assign.asMutSlice()[j] = SAVED_INELIGIBLE;
+      }
+    }
+  }
+  // With fewer than two suspension points holding locals, nothing can overlap.
+  used := try Vec<bool>.zeroed(a, nSusp);
+  nUsed: usize = 0;
+  for (i: usize = 0; i < ns; i++) {
+    const v := assign.asSlice()[i];
+    if (v != SAVED_INELIGIBLE && !used.asSlice()[@cast<usize>(v)]) {
+      used.asMutSlice()[@cast<usize>(v)] = true;
+      nUsed++;
+    }
+  }
+  if (nUsed < 2usize) {
+    return .Ok(placement);
+  }
+  for (i: usize = 0; i < ns; i++) {
+    const v := assign.asSlice()[i];
+    if (v != SAVED_INELIGIBLE) {
+      placement.asMutSlice()[savedLocals.asSlice()[i]] = v + 1u32;
+    }
+  }
+  return .Ok(placement);
 }
 
 fn computeShape(
@@ -440,7 +752,11 @@ fn computeShape(
   }
   const stateField := @cast<u32>(fields.len());
   try fields.push(AdtFieldDef { .name = NO_SYMBOL, .ty = stateTy });
-  const live := try localsLiveAcrossSuspend(a, src);
+  atSuspend := Vec<bool>.new(a);
+  const live := try localsLiveAcrossSuspend(a, src, &mut atSuspend);
+  const placement := try savedLocalPlacement(a, src, live.asSlice(), atSuspend.asSlice());
+  fieldGroups := try Vec<u32>.zeroed(a, fields.len());
+  anyOverlap := false;
   savedField := Vec<u32>.new(a);
   witness := Vec<TyId>.new(a);
   for (li: usize = 0; li < src.locals.len(); li++) {
@@ -450,6 +766,8 @@ fn computeShape(
     }
     try savedField.push(@cast<u32>(fields.len()));
     try fields.push(AdtFieldDef { .name = NO_SYMBOL, .ty = src.locals.asSlice()[li].ty });
+    try fieldGroups.push(placement.asSlice()[li]);
+    if (placement.asSlice()[li] != 0u32) { anyOverlap = true; }
     try witness.push(src.locals.asSlice()[li].ty);
   }
   oldW := try typeck.traitSolver.coroutineWitnesses.insert(coN.defId, witness);
@@ -459,6 +777,9 @@ fn computeShape(
   repr := ReprSpec.rustDefault();
   repr.noNiches = true;
   _ := typeck.adts.registerStruct(coN.defId, NO_SYMBOL, repr, fields.asSlice());
+  if (anyOverlap) {
+    _ := typeck.adts.setFieldGroups(coN.defId, fieldGroups.asSlice());
+  }
 
   return .Ok(.Some(CoroutineShape {
     .coTy = coTy,
