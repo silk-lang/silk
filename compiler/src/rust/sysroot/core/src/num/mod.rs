@@ -76,7 +76,7 @@ impl fmt::Debug for FpCategory {
 }
 
 /// The error type returned when a checked integral type conversion fails.
-pub struct TryFromIntError(pub(crate) ());
+pub struct TryFromIntError(pub(crate) IntErrorKind);
 
 impl Clone for TryFromIntError {
     #[inline]
@@ -87,19 +87,25 @@ impl Clone for TryFromIntError {
 impl Copy for TryFromIntError {}
 impl PartialEq for TryFromIntError {
     #[inline]
-    fn eq(&self, _other: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
 }
 impl Eq for TryFromIntError {}
 impl fmt::Debug for TryFromIntError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("TryFromIntError").field(&()).finish()
+        f.debug_tuple("TryFromIntError").field(&self.0).finish()
     }
 }
 impl fmt::Display for TryFromIntError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("out of range integral type conversion attempted")
+        f.write_str(match self.0 {
+            IntErrorKind::Empty => "cannot parse integer from empty string",
+            IntErrorKind::InvalidDigit => "invalid digit found in string",
+            IntErrorKind::PosOverflow => "number too large to fit in target type",
+            IntErrorKind::NegOverflow => "number too small to fit in target type",
+            IntErrorKind::Zero => "number would be zero for non-zero type",
+        })
     }
 }
 impl crate::error::Error for TryFromIntError {}
@@ -193,7 +199,7 @@ macro_rules! nonzero_int {
             fn try_from(value: $int) -> Result<Self, TryFromIntError> {
                 match Self::new(value) {
                     Some(v) => Ok(v),
-                    None => Err(TryFromIntError(())),
+                    None => Err(TryFromIntError(IntErrorKind::Zero)),
                 }
             }
         }
@@ -640,10 +646,12 @@ macro_rules! impl_try_from_int_range {
                     let min_v = <$dst>::MIN as i128;
                     let max_v = <$dst>::MAX as i128;
                     let v = value as i128;
-                    if v >= min_v && v <= max_v {
-                        Ok(value as $dst)
+                    if v < min_v {
+                        Err(TryFromIntError(IntErrorKind::NegOverflow))
+                    } else if v > max_v {
+                        Err(TryFromIntError(IntErrorKind::PosOverflow))
                     } else {
-                        Err(TryFromIntError(()))
+                        Ok(value as $dst)
                     }
                 }
             }
@@ -662,7 +670,7 @@ macro_rules! impl_try_from_uint_to_int {
                     if (value as u128) <= max_v {
                         Ok(value as $dst)
                     } else {
-                        Err(TryFromIntError(()))
+                        Err(TryFromIntError(IntErrorKind::PosOverflow))
                     }
                 }
             }
@@ -677,10 +685,12 @@ macro_rules! impl_try_from_int_to_uint {
                 type Error = TryFromIntError;
                 #[inline]
                 fn try_from(value: $src) -> Result<Self, TryFromIntError> {
-                    if value >= 0 && (value as u128) <= (<$dst>::MAX as u128) {
+                    if value < 0 {
+                        Err(TryFromIntError(IntErrorKind::NegOverflow))
+                    } else if (value as u128) <= (<$dst>::MAX as u128) {
                         Ok(value as $dst)
                     } else {
-                        Err(TryFromIntError(()))
+                        Err(TryFromIntError(IntErrorKind::PosOverflow))
                     }
                 }
             }
