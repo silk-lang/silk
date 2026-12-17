@@ -8,6 +8,8 @@ extern "rust-intrinsic" {
     pub fn likely(b: bool) -> bool;
     pub fn unlikely(b: bool) -> bool;
     pub fn black_box<T>(dummy: T) -> T;
+    /// Whether the crate that instantiates the caller checks arithmetic overflow.
+    pub fn overflow_checks() -> bool;
     pub fn spin_loop_hint();
     pub fn caller_location() -> &'static crate::panic::Location<'static>;
 
@@ -240,6 +242,11 @@ mod shims {
     }
 
     #[inline(always)]
+    pub const fn overflow_checks() -> bool {
+        cfg!(debug_assertions)
+    }
+
+    #[inline(always)]
     pub const fn size_of<T>() -> usize {
         ::core::mem::size_of::<T>()
     }
@@ -348,7 +355,7 @@ mod shims {
 #[cfg(not(vel_rustc))]
 pub use shims::{
     arith_offset, assume, black_box, copy, copy_nonoverlapping, drop_in_place, forget, likely,
-    min_align_of, min_align_of_val, needs_drop, ptr_offset_from, ptr_offset_from_unsigned, raw_eq,
+    min_align_of, min_align_of_val, needs_drop, overflow_checks, ptr_offset_from, ptr_offset_from_unsigned, raw_eq,
     size_of, size_of_val, transmute, transmute_unchecked, type_name, unlikely, unreachable,
     volatile_load, volatile_store, write_bytes,
 };

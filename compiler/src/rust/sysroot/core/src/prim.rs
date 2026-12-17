@@ -1203,6 +1203,77 @@ mod vel_prim_impls {
                     let r = self % rhs;
                     if r == 0 { self } else { self + (rhs - r) }
                 }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn div_euclid(self, rhs: Self) -> Self { self / rhs }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn rem_euclid(self, rhs: Self) -> Self { self % rhs }
+                #[inline] pub const fn checked_div_euclid(self, rhs: Self) -> Option<Self> {
+                    if rhs == 0 { None } else { Some(self / rhs) }
+                }
+                #[inline] pub const fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
+                    if rhs == 0 { None } else { Some(self % rhs) }
+                }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn wrapping_div_euclid(self, rhs: Self) -> Self { self / rhs }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn wrapping_rem_euclid(self, rhs: Self) -> Self { self % rhs }
+                #[inline] pub const fn checked_pow(self, mut exp: u32) -> Option<Self> {
+                    if exp == 0 { return Some(1); }
+                    let mut base = self;
+                    let mut acc: Self = 1;
+                    loop {
+                        if (exp & 1) == 1 {
+                            acc = match acc.checked_mul(base) { Some(v) => v, None => return None };
+                            if exp == 1 { return Some(acc); }
+                        }
+                        exp /= 2;
+                        base = match base.checked_mul(base) { Some(v) => v, None => return None };
+                    }
+                }
+                #[inline] pub const fn overflowing_pow(self, mut exp: u32) -> (Self, bool) {
+                    if exp == 0 { return (1, false); }
+                    let mut base = self;
+                    let mut acc: Self = 1;
+                    let mut overflown = false;
+                    loop {
+                        if (exp & 1) == 1 {
+                            let r = acc.overflowing_mul(base);
+                            acc = r.0;
+                            overflown |= r.1;
+                            if exp == 1 { return (acc, overflown); }
+                        }
+                        exp /= 2;
+                        let r = base.overflowing_mul(base);
+                        base = r.0;
+                        overflown |= r.1;
+                    }
+                }
+                #[inline] pub const fn wrapping_pow(self, exp: u32) -> Self { self.overflowing_pow(exp).0 }
+                #[inline] pub const fn saturating_pow(self, exp: u32) -> Self {
+                    match self.checked_pow(exp) { Some(v) => v, None => Self::MAX }
+                }
+                #[inline] pub const fn pow(self, exp: u32) -> Self {
+                    if intrinsics::overflow_checks() {
+                        match self.checked_pow(exp) {
+                            Some(v) => v,
+                            None => crate::panicking::panic("attempt to exponentiate with overflow"),
+                        }
+                    } else {
+                        self.wrapping_pow(exp)
+                    }
+                }
+                #[inline] pub const fn isqrt(self) -> Self {
+                    if self < 2 { return self; }
+                    let mut op = self;
+                    let mut res: Self = 0;
+                    let mut one: Self = 1 << ((($bits as u32) - 1 - self.leading_zeros()) & !1);
+                    while one != 0 {
+                        if op >= res + one {
+                            op -= res + one;
+                            res = (res >> 1) + one;
+                        } else {
+                            res >>= 1;
+                        }
+                        one >>= 2;
+                    }
+                    res
+                }
                 #[inline] pub const fn to_le(self) -> Self {
                     #[cfg(target_endian = "little")] { self }
                     #[cfg(target_endian = "big")] { self.swap_bytes() }
@@ -1387,6 +1458,75 @@ mod vel_prim_impls {
                     if r < 0 {
                         if rhs < 0 { r - rhs } else { r + rhs }
                     } else { r }
+                }
+                #[inline] pub const fn checked_div_euclid(self, rhs: Self) -> Option<Self> {
+                    if rhs == 0 || (self == Self::MIN && rhs == -1) { None } else { Some(self.div_euclid(rhs)) }
+                }
+                #[inline] pub const fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
+                    if rhs == 0 || (self == Self::MIN && rhs == -1) { None } else { Some(self.rem_euclid(rhs)) }
+                }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn wrapping_div_euclid(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { Self::MIN } else { self.div_euclid(rhs) }
+                }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn wrapping_rem_euclid(self, rhs: Self) -> Self {
+                    if self == Self::MIN && rhs == -1 { 0 } else { self.rem_euclid(rhs) }
+                }
+                #[inline] pub const fn checked_pow(self, mut exp: u32) -> Option<Self> {
+                    if exp == 0 { return Some(1); }
+                    let mut base = self;
+                    let mut acc: Self = 1;
+                    loop {
+                        if (exp & 1) == 1 {
+                            acc = match acc.checked_mul(base) { Some(v) => v, None => return None };
+                            if exp == 1 { return Some(acc); }
+                        }
+                        exp /= 2;
+                        base = match base.checked_mul(base) { Some(v) => v, None => return None };
+                    }
+                }
+                #[inline] pub const fn overflowing_pow(self, mut exp: u32) -> (Self, bool) {
+                    if exp == 0 { return (1, false); }
+                    let mut base = self;
+                    let mut acc: Self = 1;
+                    let mut overflown = false;
+                    loop {
+                        if (exp & 1) == 1 {
+                            let r = acc.overflowing_mul(base);
+                            acc = r.0;
+                            overflown |= r.1;
+                            if exp == 1 { return (acc, overflown); }
+                        }
+                        exp /= 2;
+                        let r = base.overflowing_mul(base);
+                        base = r.0;
+                        overflown |= r.1;
+                    }
+                }
+                #[inline] pub const fn wrapping_pow(self, exp: u32) -> Self { self.overflowing_pow(exp).0 }
+                #[inline] pub const fn saturating_pow(self, exp: u32) -> Self {
+                    match self.checked_pow(exp) {
+                        Some(v) => v,
+                        None => if self < 0 && exp % 2 == 1 { Self::MIN } else { Self::MAX },
+                    }
+                }
+                #[inline] pub const fn pow(self, exp: u32) -> Self {
+                    if intrinsics::overflow_checks() {
+                        match self.checked_pow(exp) {
+                            Some(v) => v,
+                            None => crate::panicking::panic("attempt to exponentiate with overflow"),
+                        }
+                    } else {
+                        self.wrapping_pow(exp)
+                    }
+                }
+                #[inline] pub const fn checked_isqrt(self) -> Option<Self> {
+                    if self < 0 { None } else { Some((self as $u).isqrt() as Self) }
+                }
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn isqrt(self) -> Self {
+                    match self.checked_isqrt() {
+                        Some(v) => v,
+                        None => crate::panicking::panic("argument of integer square root cannot be negative"),
+                    }
                 }
             }
         };
