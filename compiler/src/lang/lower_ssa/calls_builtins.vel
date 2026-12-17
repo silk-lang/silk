@@ -1475,6 +1475,83 @@ fn lowerCallCore(
 // A freshly constructed tagged enum cannot be observed by its own
 // initializer. Skip clearing the active member when an exact
 // assignment will overwrite it. Preserve padding and unused union bytes.
+/// When `ex` is a variant literal of this function's own return type with a
+/// single expression payload, returns that payload's expression id and the
+/// literal's constant tag (`u64.MAX` if not constant), else `NO_EXPR`.
+fn returnVariantPayload(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, session: &DeclSession, tagOut: &mut u64) -> u32 {
+  *tagOut = ~0u64;
+  if (ex.kind != ExprKind.CompoundLit || ex.lhs == NO_INIT || !ex.ty.equals(ctx.returnTy)) {
+    return NO_EXPR;
+  }
+  const inits := body.typed.inits.asSlice();
+  const init := &inits[ex.lhs];
+  if (init.kind != InitKind.Aggregate || init.itemsLen != 2) { return NO_EXPR; }
+  const types := &session.types;
+  const node := types.node(types.unbrandValue(ex.ty));
+  if (node.kind != TypeKind.Tag) { return NO_EXPR; }
+  const rec := types.tagRecord(node.tag);
+  if (!rec.isTaggedEnum || rec.fields.len() != 2) { return NO_EXPR; }
+  const items := body.typed.initItems.asSlice();
+  const tag := items[init.itemsStart];
+  const data := items[init.itemsStart + 1];
+  if (tag.index != 0 || data.index != 1 || data.initId == NO_INIT || tag.initId == NO_INIT) { return NO_EXPR; }
+  const unionInit := &inits[data.initId];
+  if (unionInit.kind != InitKind.Aggregate || unionInit.itemsLen != 1) { return NO_EXPR; }
+  const member := items[unionInit.itemsStart];
+  if (member.initId == NO_INIT) { return NO_EXPR; }
+  const payload := &inits[member.initId];
+  if (payload.kind != InitKind.Expr || payload.exprId == NO_EXPR) { return NO_EXPR; }
+  const tagInit := &inits[tag.initId];
+  if (tagInit.kind == InitKind.Expr && tagInit.exprId != NO_EXPR) {
+    if let .Some(bits) = constSmallSizeArg(*body.typed.exprRef(tagInit.exprId), session, 0xffffffff) {
+      *tagOut = bits;
+    }
+  }
+  return payload.exprId;
+}
+
+/// For `return .Ok(try f(..))` (or `.Some`) where `f(..)` returns exactly the
+/// enclosing function's Result/Option, the statement means `return f(..)`:
+/// the success payload goes back in the same variant, and `try` would
+/// rebuild the same error. Returns the call's expression id, or `NO_EXPR`.
+fn successTryCall(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, session: &DeclSession) -> u32 {
+  if (ctx.isTestFallible) { return NO_EXPR; }
+  tag: u64 = 0;
+  const payloadId := returnVariantPayload(ctx, ex, body, session, &mut tag);
+  if (payloadId == NO_EXPR) { return NO_EXPR; }
+  const payloadEx := body.typed.exprRef(payloadId);
+  if (payloadEx.kind != ExprKind.Try) { return NO_EXPR; }
+  const td := body.typed.getTryExpr(payloadEx.lhs);
+  const opEx := body.typed.exprRef(td.operandId);
+  if (opEx.kind != ExprKind.Call || opEx.isLvalue || !opEx.ty.equals(ctx.returnTy) || !td.retTy.equals(ctx.returnTy)
+    || !td.operandTy.equals(ctx.returnTy) || !payloadEx.ty.equals(td.okTy) || td.okTagValue < 0) {
+    return NO_EXPR;
+  }
+  return tag == @cast<u64>(td.okTagValue) ? td.operandId : NO_EXPR;
+}
+
+/// Whether `ex` is `.Ok(x)` (or `.Some(x)`) for the local `x` that already
+/// lives in the hidden return buffer (`SsaLowerer.sretLocal`): the buffer
+/// then already holds exactly that value.
+fn returnsLocalInPlace(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, session: &DeclSession) -> bool {
+  if (ctx.sretLocal == ~0u32) { return false; }
+  tag: u64 = 0;
+  const payloadId := returnVariantPayload(ctx, ex, body, session, &mut tag);
+  if (payloadId == NO_EXPR) { return false; }
+  const payloadEx := body.typed.exprRef(payloadId);
+  if (payloadEx.kind != ExprKind.DeclRef || payloadEx.declScopeDepth == 0 || payloadEx.declId != ctx.sretLocal) {
+    return false;
+  }
+  const ld := body.localDecls.asSlice()[@cast<usize>(ctx.sretLocal)];
+  if (ld.initId == NO_INIT || !payloadEx.ty.equals(ld.ty)) { return false; }
+  const init := body.typed.getInit(ld.initId);
+  if (init.kind != InitKind.Expr || init.exprId == NO_EXPR) { return false; }
+  const initEx := body.typed.exprRef(init.exprId);
+  if (initEx.kind != ExprKind.Try) { return false; }
+  const td := body.typed.getTryExpr(initEx.lhs);
+  return td.okTagValue >= 0 && tag == @cast<u64>(td.okTagValue);
+}
+
 fn emitVariantPayload(
   ctx: &mut SsaLowerer,
   dstAddr: u64,
@@ -2022,12 +2099,29 @@ pub fn emitReturnWithDrops(
   if (exprId != NO_EXPR) {
     const ex := body.typed.exprRef(exprId);
     rTy = ex.ty;
+    if (ctx.sretLocal != ~0u32) {
+      // A local lives in the hidden return buffer. `.Ok(x)` of it is
+      // already there; anything else is built in fresh storage first,
+      // since it may still read that local.
+      if (!ctx.hasActiveDrops && returnsLocalInPlace(ctx, ex, body, session)) {
+        try ctx.f.ret(none());
+        return .Ok(true);
+      }
+      rv = try ctx.callLowerExpr(exprId, body, unitDecls, session, embedPool, idents);
+      if (!ctx.f.isOpen()) {
+        return .Ok(true);
+      }
+      return emitEffectReturn(ctx, rv, rTy, &session.types);
+    }
     // Forward the hidden return buffer only when no cleanup can observe the result.
-    if (ctx.sretPtr != none() && ex.kind == ExprKind.Call && !ex.isLvalue
+    // `return .Ok(try f(..))` of the same Result type forwards like `return f(..)`.
+    const tryCall := ctx.sretPtr != none() ? successTryCall(ctx, ex, body, session) : NO_EXPR;
+    if (ctx.sretPtr != none() && ((ex.kind == ExprKind.Call && !ex.isLvalue) || tryCall != NO_EXPR)
       && !ctx.hasActiveDrops && !ctx.hasTempDrops && !ctx.effectWireTy.isValid()
       && rTy.equals(ctx.returnTy) && isAggregateType(&session.types, rTy)) {
       const dst := ctx.sretPtr;
-      rv = try lowerCall(ctx, dst, ex, body, unitDecls, session, embedPool, idents);
+      const callEx := tryCall != NO_EXPR ? *body.typed.exprRef(tryCall) : ex;
+      rv = try lowerCall(ctx, dst, callEx, body, unitDecls, session, embedPool, idents);
       if (!ctx.f.isOpen()) {
         return .Ok(true);
       }
