@@ -1107,6 +1107,104 @@ macro_rules! impl_sum_product_float {
 impl_sum_product_int!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 impl_sum_product_float!(f32, f64);
 
+/// Yields the values of an iterator of `Result`s or `Option`s until the first `Err` or `None`, which
+/// it keeps in `residual` (rustc's `GenericShunt`).
+struct Shunt<'a, I, R> {
+    iter: I,
+    residual: &'a mut Option<R>,
+}
+
+impl<'a, I: Iterator<Item = Result<T, E>>, T, E> Iterator for Shunt<'a, I, E> {
+    type Item = T;
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.residual.is_some() {
+            return None;
+        }
+        match self.iter.next() {
+            Some(Ok(x)) => Some(x),
+            Some(Err(e)) => {
+                *self.residual = Some(e);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+struct OptionShunt<'a, I> {
+    iter: I,
+    found_none: &'a mut bool,
+}
+
+impl<'a, I: Iterator<Item = Option<T>>, T> Iterator for OptionShunt<'a, I> {
+    type Item = T;
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if *self.found_none {
+            return None;
+        }
+        match self.iter.next() {
+            Some(Some(x)) => Some(x),
+            Some(None) => {
+                *self.found_none = true;
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+impl<T, U, E> Sum<Result<U, E>> for Result<T, E>
+where
+    T: Sum<U>,
+{
+    fn sum<I: Iterator<Item = Result<U, E>>>(iter: I) -> Result<T, E> {
+        let mut residual = None;
+        let v = T::sum(Shunt { iter, residual: &mut residual });
+        match residual {
+            Some(e) => Err(e),
+            None => Ok(v),
+        }
+    }
+}
+
+impl<T, U, E> Product<Result<U, E>> for Result<T, E>
+where
+    T: Product<U>,
+{
+    fn product<I: Iterator<Item = Result<U, E>>>(iter: I) -> Result<T, E> {
+        let mut residual = None;
+        let v = T::product(Shunt { iter, residual: &mut residual });
+        match residual {
+            Some(e) => Err(e),
+            None => Ok(v),
+        }
+    }
+}
+
+impl<T, U> Sum<Option<U>> for Option<T>
+where
+    T: Sum<U>,
+{
+    fn sum<I: Iterator<Item = Option<U>>>(iter: I) -> Option<T> {
+        let mut found_none = false;
+        let v = T::sum(OptionShunt { iter, found_none: &mut found_none });
+        if found_none { None } else { Some(v) }
+    }
+}
+
+impl<T, U> Product<Option<U>> for Option<T>
+where
+    T: Product<U>,
+{
+    fn product<I: Iterator<Item = Option<U>>>(iter: I) -> Option<T> {
+        let mut found_none = false;
+        let v = T::product(OptionShunt { iter, found_none: &mut found_none });
+        if found_none { None } else { Some(v) }
+    }
+}
+
 // --- Range Iterators ---
 
 impl<A: Step> Iterator for Range<A> {
