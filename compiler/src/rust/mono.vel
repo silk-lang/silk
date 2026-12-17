@@ -179,6 +179,18 @@ pub owned struct MonoInstance {
   pub cguIdx: u32,
   pub contentHash: ContentHash,
   pub calleeDeps: Vec<u32>,
+  /// The body can start an unwind by itself: a failing check, a call whose target is not one
+  /// instance (through a pointer or a vtable), a call to code without a body here, or a
+  /// destructor reached through a vtable. Set by expansion; conservatively true until then.
+  pub unwindSource: bool,
+  /// A terminator with a cleanup edge can unwind by itself (see `unwindSource`).
+  pub frameSource: bool,
+  /// The instances called by terminators with cleanup edges.
+  pub frameCallees: Vec<u32>,
+  /// Calling this instance can unwind: `unwindSource` here or in a transitive `calleeDeps`.
+  pub mayUnwind: bool,
+  /// Some cleanup edge of the body can be taken, so lowering keeps its unwind cleanup frame.
+  pub needsUnwindFrame: bool,
 };
 
 /// One concrete `(ConcreteTy, Trait)` vtable instance matching `VtableLayout` slot order.
@@ -2648,6 +2660,281 @@ pub fn resolveCallableReceiverTarget(
   return .Ok(.None);
 }
 
+// -------------------------------------------------------------------------------------------------
+// Unwind Facts
+// -------------------------------------------------------------------------------------------------
+// Lowering gives a body an unwind cleanup frame (a pushed `VelDropFrame` and a separate
+// `<sym>__unwind_cleanup` function) when it has cleanup edges. A cleanup edge is only taken when
+// the operation on it unwinds, so a body none of whose cleanup-edge operations can unwind needs
+// no frame. `computeUnwindFacts` finds those bodies from what expansion records per instance.
+/// What expansion knows about one `Call` terminator's ability to unwind.
+enum CallUnwind : u8 {
+  /// The call runs one of the instances expansion enqueued for its callee operand.
+  Targets,
+  /// An intrinsic: lowering expands it in place with the cleanup state cleared.
+  Intrinsic,
+  /// The target is not known here (a pointer, a vtable slot, or nothing resolved).
+  Opaque,
+};
+
+fn initialUnwindSource(types: &TypeArena, kind: MonoItemKind, selfTy: TyId, isIntrinsic: bool) -> bool {
+  if (kind == MonoItemKind.DropGlue) {
+    // Lowering never calls the glue of a `dyn` value; it drops it through the vtable.
+    return selfTy == NO_TY || types.node(selfTy).kind == TyKind.Dynamic;
+  }
+  if (kind == MonoItemKind.ClosureFnPtrShim) {
+    return false;
+  }
+  // Intrinsics expand in place; `drop_in_place` adds its glue as a callee. Other functions are
+  // sources until expansion has scanned a body for them.
+  return !isIntrinsic;
+}
+
+fn markNormalSucc(reach: &mut Vec<bool>, stack: &mut Vec<u32>, t: u32) -> Result<bool, AllocError> {
+  if (t != NO_BB && @cast<usize>(t) < reach.len() && !reach.asSlice()[@cast<usize>(t)]) {
+    reach.asMutSlice()[@cast<usize>(t)] = true;
+    try stack.push(t);
+  }
+  return .Ok(true);
+}
+
+/// Marks the blocks reachable from the entry without taking a cleanup edge.
+fn normalReachableBlocks(a: AllocRef, body: &MirBody) -> Result<Vec<bool>, AllocError> {
+  const bbs := body.basicBlocks.asSlice();
+  reach := Vec<bool>.new(a);
+  try reach.reserve(bbs.len);
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    try reach.push(false);
+  }
+  stack := Vec<u32>.new(a);
+  _ := try markNormalSucc(&mut reach, &mut stack, 0u32);
+  while (stack.len() > 0usize) {
+    const bi := match stack.pop() {
+      .Some(v) => @cast<usize>(v),
+      .None => { break; },
+    };
+    match &bbs[bi].terminator.kind {
+      TerminatorKind.Goto { target } => { _ := try markNormalSucc(&mut reach, &mut stack, *target); },
+      TerminatorKind.SwitchInt { targets, .. } => {
+        const ts := targets.targets.asSlice();
+        for (ti: usize = 0; ti < ts.len; ti++) {
+          _ := try markNormalSucc(&mut reach, &mut stack, ts[ti]);
+        }
+        _ := try markNormalSucc(&mut reach, &mut stack, targets.otherwise);
+      },
+      TerminatorKind.Drop { target, .. } => { _ := try markNormalSucc(&mut reach, &mut stack, *target); },
+      TerminatorKind.Call { target, .. } => { _ := try markNormalSucc(&mut reach, &mut stack, *target); },
+      TerminatorKind.Assert { target, .. } => { _ := try markNormalSucc(&mut reach, &mut stack, *target); },
+      _ => {},
+    };
+  }
+  return .Ok(reach);
+}
+
+fn isOverflowCheckedBinOp(op: BinOp) -> bool {
+  return op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Shl || op == BinOp.Shr;
+}
+
+/// Whether lowering checks this statement's arithmetic for overflow (when checks are on).
+fn rvalueHasOverflowCheck(kind: &StatementKind) -> bool {
+  if let StatementKind.Assign { rvalue, .. } = *kind {
+    return match rvalue {
+      Rvalue.BinaryOp { op, .. } => isOverflowCheckedBinOp(op),
+      Rvalue.UnaryOp { op, .. } => op == UnOp.Neg,
+      _ => false,
+    };
+  }
+  return false;
+}
+
+fn tyListMentionsDynamic(types: &TypeArena, tys: &[TyId], depth: u32) -> bool;
+fn argsMentionDynamic(types: &TypeArena, args: GenericArgs, depth: u32) -> bool;
+
+/// Whether a `dyn` type is reachable from `ty`; unknown shapes count as reachable.
+fn tyMentionsDynamic(types: &TypeArena, ty: TyId, depth: u32) -> bool {
+  if (ty == NO_TY) { return false; }
+  if (depth > 24u32) { return true; }
+  const n := types.node(ty);
+  return match n.kind {
+    TyKind.Dynamic | TyKind.Param | TyKind.Projection | TyKind.Opaque | TyKind.Infer | TyKind.Error => true,
+    TyKind.Ref | TyKind.RawPtr | TyKind.Slice | TyKind.Array => tyMentionsDynamic(types, n.inner, depth + 1u32),
+    TyKind.Tuple => tyListMentionsDynamic(types, types.tyListSlice(n.tyList), depth),
+    TyKind.Adt => argsMentionDynamic(types, n.args, depth),
+    _ => false,
+  };
+}
+
+fn tyListMentionsDynamic(types: &TypeArena, tys: &[TyId], depth: u32) -> bool {
+  for (i: usize = 0; i < tys.len; i++) {
+    if (tyMentionsDynamic(types, tys[i], depth + 1u32)) { return true; }
+  }
+  return false;
+}
+
+fn argsMentionDynamic(types: &TypeArena, args: GenericArgs, depth: u32) -> bool {
+  const ga := types.genericArgsSlice(args);
+  for (i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg && tyMentionsDynamic(types, ga[i].ty, depth + 1u32)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Classifies one `Call` terminator; `hasTargets` tells whether expansion enqueued an instance
+/// for its callee operand.
+fn classifyCallUnwind(
+  a: AllocRef,
+  func: &Operand,
+  arg0Ty: TyId,
+  fOpTy: TyId,
+  hasTargets: bool,
+  callerArgs: GenericArgs,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+) -> Result<CallUnwind, AllocError> {
+  match *func {
+    Operand.Constant(mc) => {
+      if (mc.defId.isValid()) {
+        if let .Some(fsig) = traitEnv.getFn(mc.defId) {
+          if (fsig.abi == Abi.RustIntrinsic) {
+            if (fsig.name != NO_SYMBOL && text.eq(interner.resolve(fsig.name), "drop_in_place")) {
+              const cTy := try instantiateErasedTy(a, types, traitEnv, traitSolver, mc.ty, NO_TY, callerArgs);
+              const cArgs := try instantiateErasedArgs(a, types, traitEnv, traitSolver, mc.genericArgs, callerArgs);
+              const tn := *types.node(cTy);
+              const effArgs := (cArgs.isEmpty() && tn.kind == TyKind.FnDef) ? tn.args : cArgs;
+              const ga := types.genericArgsSlice(effArgs);
+              if (ga.len == 0usize || ga[0].kind != GenericArgKind.TypeArg || tyMentionsDynamic(types, ga[0].ty, 0u32)) {
+                return .Ok(CallUnwind.Opaque);
+              }
+            }
+            return .Ok(CallUnwind.Intrinsic);
+          }
+        }
+        if let .Some(_) = traitEnv.findTraitFnDecl(mc.defId) {
+          // Lowering dispatches a trait method through the vtable when the receiver points to `dyn`.
+          if (arg0Ty == NO_TY || tyMentionsDynamic(types, arg0Ty, 0u32)) {
+            return .Ok(CallUnwind.Opaque);
+          }
+          const pt := try unwrapSmartPointeeTy(a, types, traitEnv, arg0Ty);
+          if (pt != NO_TY && tyMentionsDynamic(types, pt, 0u32)) {
+            return .Ok(CallUnwind.Opaque);
+          }
+        }
+      }
+      return .Ok(hasTargets ? CallUnwind.Targets : CallUnwind.Opaque);
+    },
+    _ => {
+      // A callee read from a local names its target only as a closure or a fn item.
+      if (fOpTy == NO_TY || !hasTargets) {
+        return .Ok(CallUnwind.Opaque);
+      }
+      const fk := types.node(fOpTy).kind;
+      if (fk == TyKind.Closure || fk == TyKind.FnDef) {
+        return .Ok(CallUnwind.Targets);
+      }
+      if (fk == TyKind.Ref) {
+        const inner := types.node(fOpTy).inner;
+        if (inner != NO_TY && types.node(inner).kind == TyKind.Closure) {
+          return .Ok(CallUnwind.Targets);
+        }
+      }
+      return .Ok(CallUnwind.Opaque);
+    },
+  };
+}
+
+/// Propagates `unwindSource` backwards over `calleeDeps` (a superset of the calls) to get
+/// `mayUnwind`, then sets `needsUnwindFrame` from each body's cleanup-edge operations.
+fn computeUnwindFacts(a: AllocRef, mono: &mut MonoCrate) -> Result<bool, AllocError> {
+  const n := mono.instances.len();
+  predStart := Vec<u32>.new(a);
+  try predStart.reserve(n + 1usize);
+  for (i: usize = 0; i <= n; i++) {
+    try predStart.push(0u32);
+  }
+  {
+    const insts := mono.instances.asSlice();
+    for (i: usize = 0; i < n; i++) {
+      const deps := insts[i].calleeDeps.asSlice();
+      for (di: usize = 0; di < deps.len; di++) {
+        if (@cast<usize>(deps[di]) < n) {
+          predStart.asMutSlice()[@cast<usize>(deps[di]) + 1usize] += 1u32;
+        }
+      }
+    }
+  }
+  for (i: usize = 0; i < n; i++) {
+    const prev := predStart.asSlice()[i];
+    predStart.asMutSlice()[i + 1usize] += prev;
+  }
+  fill := try Vec<u32>.fromSlice(a, predStart.asSlice());
+  preds := Vec<u32>.new(a);
+  const edgeCount := @cast<usize>(predStart.asSlice()[n]);
+  try preds.reserve(edgeCount);
+  for (e: usize = 0; e < edgeCount; e++) {
+    try preds.push(0u32);
+  }
+  {
+    const insts := mono.instances.asSlice();
+    for (i: usize = 0; i < n; i++) {
+      const deps := insts[i].calleeDeps.asSlice();
+      for (di: usize = 0; di < deps.len; di++) {
+        const d := @cast<usize>(deps[di]);
+        if (d < n) {
+          const slot := fill.asSlice()[d];
+          preds.asMutSlice()[@cast<usize>(slot)] = @cast<u32>(i);
+          fill.asMutSlice()[d] = slot + 1u32;
+        }
+      }
+    }
+  }
+
+  may := Vec<bool>.new(a);
+  try may.reserve(n);
+  stack := Vec<u32>.new(a);
+  {
+    const insts := mono.instances.asSlice();
+    for (i: usize = 0; i < n; i++) {
+      try may.push(insts[i].unwindSource);
+      if (insts[i].unwindSource) {
+        try stack.push(@cast<u32>(i));
+      }
+    }
+  }
+  while (stack.len() > 0usize) {
+    const cur := match stack.pop() {
+      .Some(v) => @cast<usize>(v),
+      .None => { break; },
+    };
+    const p0 := @cast<usize>(predStart.asSlice()[cur]);
+    const p1 := @cast<usize>(predStart.asSlice()[cur + 1usize]);
+    for (pi: usize = p0; pi < p1; pi++) {
+      const p := @cast<usize>(preds.asSlice()[pi]);
+      if (!may.asSlice()[p]) {
+        may.asMutSlice()[p] = true;
+        try stack.push(@cast<u32>(p));
+      }
+    }
+  }
+
+  insts := mono.instances.asMutSlice();
+  for (i: usize = 0; i < n; i++) {
+    insts[i].mayUnwind = may.asSlice()[i];
+    needs := insts[i].frameSource;
+    const fc := insts[i].frameCallees.asSlice();
+    for (ci: usize = 0; ci < fc.len && !needs; ci++) {
+      if (@cast<usize>(fc[ci]) >= n || may.asSlice()[@cast<usize>(fc[ci])]) {
+        needs = true;
+      }
+    }
+    insts[i].needsUnwindFrame = needs;
+  }
+  return .Ok(true);
+}
+
 fn enqueueInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
@@ -2806,6 +3093,11 @@ fn enqueueInstance(
     .cguIdx = 0u32,
     .contentHash = s.finish(),
     .calleeDeps = Vec<u32>.new(a),
+    .unwindSource = initialUnwindSource(types, kind, selfTy, isIntrinsic),
+    .frameSource = true,
+    .frameCallees = Vec<u32>.new(a),
+    .mayUnwind = true,
+    .needsUnwindFrame = true,
   });
   return .Ok(id);
 }
@@ -3816,12 +4108,27 @@ fn expandFnInstance(
     .None => { return .Ok(true); },
   };
 
+  // Unwind facts of this body (see `MonoInstance.unwindSource`), over the blocks reachable
+  // without taking a cleanup edge: cleanup blocks run only while this body already unwinds.
+  const reach := try normalReachableBlocks(a, body);
+  const ovfChecks := match options.overflowChecks {
+    .Some(v) => v,
+    .None => options.hasDebugAssertions(),
+  };
+  unwSrc := false;
+  frmSrc := false;
+  frmCallees := Vec<u32>.new(a);
+
   const bbs := body.basicBlocks.asSlice();
   for (bi: usize = 0; bi < bbs.len; bi++) {
     const bb := &bbs[bi];
+    const isLive := reach.asSlice()[bi];
     const stmts := bb.statements.asSlice();
     for (si: usize = 0; si < stmts.len; si++) {
       const st := &stmts[si];
+      if (isLive && ovfChecks && rvalueHasOverflowCheck(&st.kind)) {
+        unwSrc = true;
+      }
       match st.kind {
         StatementKind.Assign { place, rvalue } => {
           match rvalue {
@@ -3938,10 +4245,21 @@ fn expandFnInstance(
       TerminatorKind.SwitchInt { discr, .. } => {
         _ := try processOperand(a, mono, instId, callerArgs, discr, types, traitEnv, traitSolver, interner, options);
       },
-      TerminatorKind.Assert { cond, .. } => {
+      TerminatorKind.Assert { cond, unwind, .. } => {
         _ := try processOperand(a, mono, instId, callerArgs, cond, types, traitEnv, traitSolver, interner, options);
+        if (isLive) {
+          unwSrc = true;
+          if (*unwind == UnwindAction.Cleanup) { frmSrc = true; }
+        }
       },
-      TerminatorKind.Call { func, args, .. } => {
+      TerminatorKind.UnwindTerminate => {
+        if (isLive) {
+          unwSrc = true;
+          frmSrc = true;
+        }
+      },
+      TerminatorKind.Call { func, args, unwind, .. } => {
+        const depsBefore := mono.instances.asSlice()[@cast<usize>(instId)].calleeDeps.len();
         const argSl := args.asSlice();
         arg0Ty := NO_TY;
         if (argSl.len >= 1usize) {
@@ -3985,16 +4303,50 @@ fn expandFnInstance(
             }
           }
         }
+        if (isLive) {
+          const depsAfter := mono.instances.asSlice()[@cast<usize>(instId)].calleeDeps.len();
+          const cls := try classifyCallUnwind(
+            a, func, arg0Ty, fOpTy, depsAfter > depsBefore, callerArgs, types, traitEnv, traitSolver, interner
+          );
+          if (cls == CallUnwind.Opaque) {
+            unwSrc = true;
+          }
+          if (*unwind == UnwindAction.Cleanup) {
+            if (cls == CallUnwind.Opaque) {
+              frmSrc = true;
+            } else if (cls == CallUnwind.Targets) {
+              const deps := mono.instances.asSlice()[@cast<usize>(instId)].calleeDeps.asSlice();
+              for (di: usize = depsBefore; di < depsAfter; di++) {
+                try frmCallees.push(deps[di]);
+              }
+            }
+          }
+        }
         for (ai: usize = 0; ai < argSl.len; ai++) {
           _ := try processOperand(a, mono, instId, callerArgs, &argSl[ai], types, traitEnv, traitSolver, interner, options);
         }
       },
-      TerminatorKind.Drop { place, .. } => {
+      TerminatorKind.Drop { place, unwind, .. } => {
         const subTy := try placeErasedTy(a, body, *place, callerArgs, types, traitEnv, traitSolver);
+        dgId := NO_MONO_ID;
         if (subTy != NO_TY) {
-          const dgId := try enqueueDropGlue(a, mono, subTy, types, traitEnv, interner, options);
+          dgId = try enqueueDropGlue(a, mono, subTy, types, traitEnv, interner, options);
           if (dgId != NO_MONO_ID) {
             try mono.instances.asMutSlice()[@cast<usize>(instId)].calleeDeps.push(dgId);
+          }
+        }
+        if (isLive) {
+          // Lowering drops a `dyn` place through its vtable.
+          const opaque := subTy == NO_TY || types.node(subTy).kind == TyKind.Dynamic;
+          if (opaque) {
+            unwSrc = true;
+          }
+          if (*unwind == UnwindAction.Cleanup) {
+            if (opaque) {
+              frmSrc = true;
+            } else if (dgId != NO_MONO_ID) {
+              try frmCallees.push(dgId);
+            }
           }
         }
       },
@@ -4004,6 +4356,10 @@ fn expandFnInstance(
   _ := try enqueueConstRelocsInBody(
     a, mono, body, constInterp, constValues, types, traitEnv, interner, options
   );
+  instMut := &mut mono.instances.asMutSlice()[@cast<usize>(instId)];
+  instMut.unwindSource = unwSrc;
+  instMut.frameSource = frmSrc;
+  instMut.frameCallees = frmCallees;
   return .Ok(true);
 }
 
@@ -4527,6 +4883,8 @@ pub fn collectMonoCrateWithLazy(
     }
     workIdx += 1usize;
   }
+
+  _ := try computeUnwindFacts(a, &mut mono);
 
   // 6. Partition into Codegen Units (`-C codegen-units=N`)
   const reqCgus := match options.codegenUnits {
