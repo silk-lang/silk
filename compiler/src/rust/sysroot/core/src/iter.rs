@@ -452,6 +452,23 @@ pub trait Iterator {
     }
 
     #[inline]
+    fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+    where
+        FromA: Default + Extend<A>,
+        FromB: Default + Extend<B>,
+        Self: Sized + Iterator<Item = (A, B)>,
+    {
+        let mut iter = self;
+        let mut a = FromA::default();
+        let mut b = FromB::default();
+        while let Some((x, y)) = iter.next() {
+            a.extend(once(x));
+            b.extend(once(y));
+        }
+        (a, b)
+    }
+
+    #[inline]
     fn try_fold<B, F, R>(&mut self, mut accum: B, mut f: F) -> R
     where
         Self: Sized,
