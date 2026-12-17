@@ -1132,26 +1132,9 @@ fn typeCanHoldLoanDepth(
       return .Ok(true);
     },
     TyKind.Dynamic => {
-      // `dyn Trait + 'static` holds a loan only through the arguments of its predicates.
-      if (n.region != REGION_STATIC) {
-        return .Ok(true);
-      }
-      const preds := typeck.types.predListSlice(n.preds);
-      for (pi: usize = 0; pi < preds.len; pi++) {
-        const pga := typeck.types.genericArgsSlice(preds[pi].args);
-        for (i: usize = 0; i < pga.len; i++) {
-          if (pga[i].kind == GenericArgKind.RegionArg && pga[i].region != REGION_STATIC) {
-            return .Ok(true);
-          }
-          if (pga[i].kind == GenericArgKind.TypeArg && (try typeCanHoldLoanDepth(typeck, pga[i].ty, effArgs, visited, depth + 1u32))) {
-            return .Ok(true);
-          }
-        }
-        if (preds[pi].ty != NO_TY && (try typeCanHoldLoanDepth(typeck, preds[pi].ty, effArgs, visited, depth + 1u32))) {
-          return .Ok(true);
-        }
-      }
-      return .Ok(false);
+      // Like a reference, a trait object holds the loans of the value it was made from. Its
+      // lifetime bound, even `'static`, constrains only where the object leaves the function.
+      return .Ok(true);
     },
     TyKind.Slice | TyKind.Array => {
       return typeCanHoldLoanDepth(typeck, n.inner, effArgs, visited, depth + 1u32);
@@ -2903,6 +2886,8 @@ owned struct BorrowDiagSink {
   _alloc: AllocRef,
   seenCodes: Vec<u16>,
   seenStarts: Vec<u32>,
+  /// Borrow spans already reported as `E0597`: rustc reports each borrow once.
+  seenDeadBorrows: Vec<u32>,
   errorCount: u32,
 };
 
@@ -2912,6 +2897,7 @@ impl BorrowDiagSink {
       ._alloc = a,
       .seenCodes = Vec<u16>.new(a),
       .seenStarts = Vec<u32>.new(a),
+      .seenDeadBorrows = Vec<u32>.new(a),
       .errorCount = 0u32,
     };
   }
@@ -2930,6 +2916,14 @@ impl BorrowDiagSink {
     // Typeck reports some mutability errors; borrowck does not report the same place again.
     if (isMutabilityCode(code) && diags.hasMutabilityErrorAt(span)) {
       return .Ok(false);
+    }
+    if (code == DiagCode.DoesNotLiveLongEnough && !note1Span.isDummy()) {
+      for (i: usize = 0; i < self.seenDeadBorrows.len(); i++) {
+        if (self.seenDeadBorrows.asSlice()[i] == note1Span.start) {
+          return .Ok(false);
+        }
+      }
+      try self.seenDeadBorrows.push(note1Span.start);
     }
     const cRaw := code.raw();
     for (i: usize = 0; i < self.seenCodes.len(); i++) {
@@ -5268,6 +5262,49 @@ fn tyHasDynamic(typeck: &CrateTypeckResult, ty: TyId, depth: u32) -> bool {
   };
 }
 
+fn collectOperandSourceLoans(
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  slotOrigins: &BitMatrix,
+  op: &Operand,
+  work: &mut Vec<LocalId>,
+  subScratch: &mut Vec<PlaceId>,
+  out: &mut [u64],
+) -> Result<bool, AllocError>;
+
+/// Adds to `out` the loans the operands of `rv` carry (see [`collectOperandSourceLoans`]).
+fn collectRvalueSourceLoans(
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  slotOrigins: &BitMatrix,
+  rv: &Rvalue,
+  work: &mut Vec<LocalId>,
+  subScratch: &mut Vec<PlaceId>,
+  out: &mut [u64],
+) -> Result<bool, AllocError> {
+  if let .Some(op) = rvalueSingleOp(rv) {
+    return collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, op, work, subScratch, out);
+  }
+  if let .Aggregate { opsStart, opsLen, .. } = rv {
+    const ops := body.rvalueOperands(*opsStart, *opsLen);
+    for (oi: usize = 0; oi < ops.len; oi++) {
+      _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &ops[oi], work, subScratch, out);
+    }
+  }
+  // A reborrow through a reference carries the loans of that reference.
+  if let .Ref { place, .. } = rv {
+    if (place.projLen > 0u32) {
+      const baseOp := Operand.Copy(Place.fromLocal(place.local));
+      return collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &baseOp, work, subScratch, out);
+    }
+  }
+  return .Ok(true);
+}
+
 /// Adds the loans `op` carries to `out`, with those of the values its local was assigned from:
 /// a value whose type holds no loan of its own (`Box<dyn Trait>` built by an unsizing cast) still
 /// carries the loans of the values it was made from.
@@ -5375,6 +5412,36 @@ fn isStaticBoundParamTy(typeck: &CrateTypeckResult, ty: TyId, staticPs: &[u32]) 
   return false;
 }
 
+/// Whether loan `ln` is a by-reference capture: a temporary borrow made for a closure.
+fn isClosureCaptureLoan(body: &MirBody, ln: LoanInfo) -> bool {
+  if (ln.borrowBb == NO_BB) { return false; }
+  const lst := body.basicBlocks.asSlice()[@cast<usize>(ln.borrowBb)].statements.asSlice();
+  if (@cast<usize>(ln.borrowStmt) >= lst.len) { return false; }
+  capLocal := NO_LOCAL;
+  if let .Assign { place: lp, .. } = &lst[@cast<usize>(ln.borrowStmt)].kind {
+    if (lp.projLen == 0u32 && body.locals.asSlice()[@cast<usize>(lp.local)].isTemp) { capLocal = lp.local; }
+  }
+  if (capLocal == NO_LOCAL) { return false; }
+  const bbs := body.basicBlocks.asSlice();
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      if let .Assign { rvalue, .. } = &sts[si].kind {
+        if let .Aggregate { kind, opsStart, opsLen } = rvalue {
+          if (!Type.isVariant(kind, .Closure)) { continue; }
+          const ops := body.rvalueOperands(*opsStart, *opsLen);
+          for (oi: usize = 0; oi < ops.len; oi++) {
+            if let .Some(cp) = operandPlace(&ops[oi]) {
+              if (cp.local == capLocal && cp.projLen == 0u32) { return true; }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /// Marks in `out` the loans of `site` that a closure passed as `op` holds as by-reference captures:
 /// a call requiring such a closure to be `'static` reports them as `E0373`.
 fn markClosureCaptureLoans(body: &MirBody, loans: &[LoanInfo], op: &Operand, site: &[u64], out: &mut [u64]) -> Result<bool, AllocError> {
@@ -5431,6 +5498,8 @@ fn collectStaticLoans(
   work := Vec<LocalId>.new(a);
   site := try Vec<u64>.zeroed(a, out.len);
   reportedRegs := Vec<RegionId>.new(a);
+  const retTy := body.locals.asSlice()[@cast<usize>(RETURN_PLACE)].ty;
+  const retStatic := body.argCount > 0u32 && tyLoanBound(typeck, retTy, 0u32) == 1u8;
   const anns := body.annotatedLocals.asSlice();
   for (ni: usize = 0; ni < anns.len; ni++) {
     if (tyLoanBound(typeck, anns[ni].ty, 0u32) == 1u8) {
@@ -5442,15 +5511,41 @@ fn collectStaticLoans(
   for (bi: usize = 0; bi < bbs.len; bi++) {
     const sts := bbs[bi].statements.asSlice();
     for (si: usize = 0; si < sts.len; si++) {
+      // A field whose declared type is `'static`-bound (`struct W { b: Box<dyn Fn()> }`) needs
+      // `'static` loans, whatever the type of the local the value ends up in.
       if let .Assign { rvalue, .. } = &sts[si].kind {
-        if let .Cast { kind, operand, ty } = rvalue {
-          if (*kind == CastKind.Unsize && tyHasDynamic(typeck, *ty, 0u32) && tyLoanBound(typeck, *ty, 0u32) == 1u8) {
+        if let .Aggregate { kind: aggKind, opsStart, opsLen } = rvalue {
+          if let .Adt { defId: aDef, variantIdx, activeField, .. } = *aggKind {
+            if let .Some(adt) = typeck.traitEnv.getAdt(aDef) {
+              const isEnum := adt.adtKind == AdtKind.Enum;
+              if (!isEnum || @cast<usize>(variantIdx) < adt.variants.len()) {
+                const fields := isEnum ? adt.variants.asSlice()[@cast<usize>(variantIdx)].fields.asSlice() : adt.fields.asSlice();
+                const ops := body.rvalueOperands(*opsStart, *opsLen);
+                for (oi: usize = 0; oi < ops.len; oi++) {
+                  const fi := (adt.adtKind == AdtKind.Union) ? @cast<usize>(activeField) : oi;
+                  if (fi >= fields.len || tyLoanBound(typeck, fields[fi].ty, 0u32) != 1u8) { continue; }
+                  bitVecClear(site.asMutSlice());
+                  _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &ops[oi], &mut work, &mut subScratch, site.asMutSlice());
+                  _ := try reportParamLoansNeedingStatic(
+                    typeck, loans, site.asSlice(), sts[si].span, false, &mut reportedRegs, sink, diags
+                  );
+                  _ := bitVecUnion(out, site.asSlice());
+                }
+              }
+            }
+          }
+        }
+      }
+      // A value stored in the return place leaves the function: a `'static` return type
+      // requires its parameter loans to be `'static`.
+      if (retStatic) {
+        if let .Assign { place, rvalue } = &sts[si].kind {
+          if (place.local == RETURN_PLACE) {
             bitVecClear(site.asMutSlice());
-            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, operand, &mut work, &mut subScratch, site.asMutSlice());
+            _ := try collectRvalueSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, rvalue, &mut work, &mut subScratch, site.asMutSlice());
             _ := try reportParamLoansNeedingStatic(
               typeck, loans, site.asSlice(), sts[si].span, false, &mut reportedRegs, sink, diags
             );
-            _ := bitVecUnion(out, site.asSlice());
           }
         }
       }
@@ -6844,6 +6939,28 @@ fn recomputeLiveLoansSparse(
 
 /// A call that stores loans behind a `&mut` argument reached through a parameter: storing a borrow of a
 /// local there outlives the function (`E0597`), as for an assignment through that pointer.
+/// The span of the unsizing cast to a trait object that defines the local `op` moves, if any.
+fn unsizeCastSpanOf(typeck: &CrateTypeckResult, body: &MirBody, op: &Operand) -> Span {
+  const p := match operandPlace(op) {
+    .Some(pl) => pl,
+    .None => { return Span.empty(); },
+  };
+  if (p.projLen != 0u32) { return Span.empty(); }
+  const bbs := body.basicBlocks.asSlice();
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      if let .Assign { place, rvalue } = &sts[si].kind {
+        if (place.local != p.local || place.projLen != 0u32) { continue; }
+        if let .Cast { kind, ty, .. } = rvalue {
+          if (*kind == CastKind.Unsize && tyHasDynamic(typeck, *ty, 0u32)) { return sts[si].span; }
+        }
+      }
+    }
+  }
+  return Span.empty();
+}
+
 fn checkCallStoreEscapes(
   a: AllocRef,
   typeck: &CrateTypeckResult,
@@ -6863,6 +6980,7 @@ fn checkCallStoreEscapes(
   diags: &mut DiagBag,
 ) -> Result<bool, AllocError> {
   const nLoans := loans.len;
+  reportedRegs := Vec<RegionId>.new(a);
   for (ai: usize = 0; ai < args.len; ai++) {
     bitVecClear(tmp);
     if (!(try collectCallStoreLoans(a, typeck, paramEnvId, body, tree, refs, paramTys, args, ai, slotOrigins, tmp, subScratch))) {
@@ -6888,6 +7006,19 @@ fn checkCallStoreEscapes(
       }
     }
     if (!hasExtParam) { continue; }
+    // Storing behind a parameter into a `'static`-bound pointee needs `'static` loans.
+    const ptrTy := tree.nodes.asSlice()[@cast<usize>(tPid)].ty;
+    if (ptrTy != NO_TY && typeck.types.node(ptrTy).kind == TyKind.Ref
+      && tyLoanBound(typeck, typeck.types.node(ptrTy).inner, 0u32) == 1u8) {
+      // Like rustc, a value made a trait object for the call is blamed at that cast.
+      castSpan := Span.empty();
+      for (oi: usize = 0; oi < args.len && castSpan.isDummy(); oi++) {
+        if (oi != ai) { castSpan = unsizeCastSpanOf(typeck, body, &args[oi]); }
+      }
+      _ := try reportParamLoansNeedingStatic(
+        typeck, loans, tmp, castSpan.isDummy() ? span : castSpan, castSpan.isDummy(), &mut reportedRegs, sink, diags
+      );
+    }
     for (w: usize = 0; w < tmp.len; w++) {
       word := tmp[w] & curReach[w];
       while (word != 0u64) {
@@ -7179,6 +7310,15 @@ fn scanBlockConflictsAndEscapes(
                 if (hasExtParam) { break; }
               }
             }
+            // A `'static`-bound place behind a parameter needs `'static` parameter loans.
+            if (hasExtParam && nLoans > 0usize && tyLoanBound(typeck, dstNode.ty, 0u32) == 1u8) {
+              site := try Vec<u64>.zeroed(a, slotOrigins.stride);
+              work := Vec<LocalId>.new(a);
+              srcScratch := Vec<PlaceId>.new(a);
+              _ := try collectRvalueSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, rvalue, &mut work, &mut srcScratch, site.asMutSlice());
+              reportedRegs := Vec<RegionId>.new(a);
+              _ := try reportParamLoansNeedingStatic(typeck, loans, site.asSlice(), st.span, false, &mut reportedRegs, sink, diags);
+            }
             if (hasExtParam && dstNode.originSlot != NO_SLOT && nLoans > 0usize) {
               const dBase := @cast<usize>(dstNode.originSlot) * slotOrigins.stride;
               const soSl := slotOrigins.data.asSlice();
@@ -7361,7 +7501,14 @@ fn scanBlockConflictsAndEscapes(
             if (li >= nLoans) { break; }
             const ln := loans[li];
             if (ln.isLocal && !bitVecTest(curReach, li)) { continue; }
-            if (!isStaticOrConstItem && ln.isLocal && ln.kind != LoanKind.Fake) {
+            if (!isStaticOrConstItem && ln.isLocal && ln.kind != LoanKind.Fake && isClosureCaptureLoan(body, ln)) {
+              // A returned closure that borrows a local is `E0373`, as in rustc.
+              _ := try sink.emit(
+                diags, DiagCode.ClosureMayOutliveFunction, ln.borrowSpan,
+                "closure may outlive the current function, but it borrows a value owned by the current function",
+                ln.borrowSpan, "value is borrowed here", Span.empty(), ""
+              );
+            } else if (!isStaticOrConstItem && ln.isLocal && ln.kind != LoanKind.Fake) {
               _ := try sink.emit(
                 diags,
                 DiagCode.ReturnLocalRef,
