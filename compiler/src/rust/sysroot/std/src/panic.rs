@@ -5,7 +5,7 @@ use alloc_crate::boxed::Box;
 use alloc_crate::string::String;
 use core::fmt;
 use core::mem::{ManuallyDrop, MaybeUninit};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::ffi::{c_int, c_void};
 use crate::sync::RwLock;
@@ -200,8 +200,46 @@ type HookFn = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
 static HOOK: RwLock<Option<HookFn>> = RwLock::new(None);
 
+/// Prints a panic the way rustc's default hook does when backtraces are off: a blank line,
+/// `thread '<name>' (<os tid>) panicked at <file>:<line>:<col>:`, the message, and on the first
+/// panic of the process a note about `RUST_BACKTRACE`. Backtraces themselves are not captured.
 fn default_panic_hook(info: &PanicHookInfo<'_>) {
-    crate::eprintln!("{}", info);
+    static FIRST_PANIC: AtomicBool = AtomicBool::new(true);
+    let msg = info.payload_as_str().unwrap_or("Box<dyn Any>");
+    let tid = crate::thread::current_os_id();
+    let mut out = crate::thread::with_current_name(|name| {
+        let name = name.unwrap_or("<unnamed>");
+        match info.location {
+            Some(loc) => alloc_crate::fmt::format(format_args!(
+                "\nthread '{}' ({}) panicked at {}:\n{}\n",
+                name, tid, loc, msg
+            )),
+            None => alloc_crate::fmt::format(format_args!(
+                "\nthread '{}' ({}) panicked:\n{}\n",
+                name, tid, msg
+            )),
+        }
+    });
+    if backtrace_off() && FIRST_PANIC.swap(false, Ordering::Relaxed) {
+        out.push_str(
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        );
+    }
+    let _ = crate::io::Write::write_all(&mut crate::io::stderr(), out.as_bytes());
+}
+
+/// Whether `RUST_BACKTRACE` asks for no backtrace (unset or `0`), read once like rustc does.
+fn backtrace_off() -> bool {
+    static STYLE: AtomicU32 = AtomicU32::new(0); // 0 = unread, 1 = off, 2 = on
+    let mut style = STYLE.load(Ordering::Relaxed);
+    if style == 0 {
+        style = match crate::env::var_os("RUST_BACKTRACE") {
+            Some(v) if v.as_encoded_bytes() != b"0" => 2,
+            _ => 1,
+        };
+        STYLE.store(style, Ordering::Relaxed);
+    }
+    style == 1
 }
 
 extern "C" fn silent_runtime_hook(_info: *const VelPanicInfo) {}

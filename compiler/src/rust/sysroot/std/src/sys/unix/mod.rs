@@ -169,6 +169,10 @@ pub use errno_consts::*;
 pub const SYS_FUTEX: c_long = 202;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const SYS_FUTEX: c_long = 98;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const SYS_GETTID: c_long = 186;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const SYS_GETTID: c_long = 178;
 pub const FUTEX_WAIT_PRIVATE: usize = 128;
 pub const FUTEX_WAKE_PRIVATE: usize = 129;
 
@@ -414,6 +418,8 @@ extern "C" {
 
     #[cfg(target_os = "linux")]
     pub fn syscall(num: c_long, ...) -> c_long;
+    #[cfg(target_os = "macos")]
+    pub fn pthread_threadid_np(thread: pthread_t, thread_id: *mut u64) -> c_int;
 }
 
 #[inline]

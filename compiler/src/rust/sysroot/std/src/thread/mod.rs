@@ -156,7 +156,7 @@ pub fn current() -> Thread {
     if !ptr.is_null() {
         return unsafe { (*ptr).clone() };
     }
-    let name = if NEXT_THREAD_ID.load(Ordering::Relaxed) == 1 {
+    let name = if is_main_thread() {
         Some(String::from("main"))
     } else {
         None
@@ -164,6 +164,61 @@ pub fn current() -> Thread {
     let t = Thread::new(alloc_thread_id(), name);
     set_current_thread(t.clone());
     t
+}
+
+/// The `pthread_t` of the thread that ran `main`, recorded by `lang_start` (0 before that).
+static MAIN_THREAD: AtomicU64 = AtomicU64::new(0);
+static MAIN_THREAD_SET: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_main_thread() {
+    MAIN_THREAD.store(unsafe { unix::pthread_self() } as u64, Ordering::Relaxed);
+    MAIN_THREAD_SET.store(true, Ordering::Release);
+}
+
+fn is_main_thread() -> bool {
+    if MAIN_THREAD_SET.load(Ordering::Acquire) {
+        MAIN_THREAD.load(Ordering::Relaxed) == unsafe { unix::pthread_self() } as u64
+    } else {
+        NEXT_THREAD_ID.load(Ordering::Relaxed) == 1
+    }
+}
+
+/// Calls `f` with the current thread's name (`main` for the main thread) without allocating.
+pub(crate) fn with_current_name<R>(f: impl FnOnce(Option<&str>) -> R) -> R {
+    if CURRENT_THREAD_KEY_STATE.load(Ordering::Acquire) == 2 {
+        let ptr = unsafe { unix::pthread_getspecific(CURRENT_THREAD_KEY) } as *const Thread;
+        if !ptr.is_null() {
+            return f(unsafe { (*ptr).name() });
+        }
+    }
+    if is_main_thread() {
+        f(Some("main"))
+    } else {
+        f(None)
+    }
+}
+
+/// The OS identifier of the current thread, as the default panic hook prints it.
+pub(crate) fn current_os_id() -> u64 {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        unsafe { unix::syscall(unix::SYS_GETTID) as u64 }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut tid: u64 = 0;
+        unsafe {
+            let _ = unix::pthread_threadid_np(0, &mut tid);
+        }
+        tid
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        target_os = "macos"
+    )))]
+    {
+        0
+    }
 }
 
 pub fn park() {
