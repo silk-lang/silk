@@ -11,12 +11,12 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - If `build-vel.sh` fails with "failed to write executable", a resident `vel --llvm-daemon` started from `build/release/vel` holds the file open; stop that process.
 - Crate checkouts: `python3 tools/rust-crates-bench.py --mode=rustc-baseline --tier=all --clone --crates-dir <dir>` clones the 18 pinned crates and validates them under rustc.
 
-## State (verified at `e57dec0`, which includes `main` at `61f1b07`, on a clean `-O2` `build/release/vel`)
+## State (verified at the commit that last updated this file, which includes `main` at `61f1b07`, on a clean `-O2` `build/release/vel`)
 - Unit suite `compiler/src/rust/mod.vel -- --filter=rust.` (`--cfg allocChecks --no-cache`): **114/114**, 0 leaks.
 - Conformance + differential module `compiler/src/rust/tests/mod.vel`: **178/178** (114 unit, 18 `rust.tests`, 46 `rust.diff` across Direct and LLVM at `-O0`/`-O2` vs rustc).
 - Upstream crates (`tools/rust-crates-bench.py --mode=parity --tier=all`): **18/18 PASS 100%**, negative compile-fail **12/12**.
 - Drop-order comparison programs (20 programs x 4 configs, kept outside the repository): **80/80** identical to rustc.
-- Borrow checker and diagnostics comparison set (about 250 small programs, kept outside the repository): 228 match rustc's acceptance and primary error code, 22 do not (listed below).
+- Borrow checker and diagnostics comparison set (about 250 small programs, kept outside the repository): 229 match rustc's acceptance and primary error code, 21 do not (listed below).
 - Layer suites: semantic 10, backend 191, driver 149, c 292, lang 428, all passing. `git diff origin/main -- compiler/src/c` is empty.
 - `vel fmt --check`: `compiler/src/rust/` and every touched shared file pass. `backend/x86_emit/mod.vel`, `backend/x86_frame/regalloc.vel` and `backend/x86_frame/liveness.vel` fail on `main` itself and are untouched here.
 
@@ -24,8 +24,9 @@ Complete Rust frontend reusing Vel's SSA IR/optimizer, Direct backends (x86_64/A
 - Miscompile: an associated const read through a generic impl can evaluate to 0.
 - Soundness (vel accepts what rustc rejects): an assignment while the place is borrowed through a `&mut` call argument (E0506); `T: 'static` bounds are not enforced.
 - Moves out of a `Box`: after a partial move the remaining fields are not dropped and the box is not freed.
-- Unwinding: a destructor that panics during an overwrite drop, overflow-check panics and panics inside `drop_in_place` skip the caller's cleanup; MIR `Terminate` is lowered as `Continue`.
-- False positives: `&'static` promotion through casts (E0515); a non-exhaustive match report (E0004) in one const pattern case.
+- Panic output: the default panic hook prints `panicked at /abs/path.rs:L:C:` where rustc prints a blank line, `thread 'main' (<tid>) panicked at <path as given>:L:C:` and the `RUST_BACKTRACE` note; `Location::caller()` is not `#[track_caller]`-aware, so `panic!` reports a location inside core.
+- Overwrite drops: when a call result is assigned straight into a place that needs drop, the old value is dropped before the call (rustc drops it after) and that drop unwinds with Continue.
+- False positives: `&'static` promotion through some casts (E0515); a non-exhaustive match report (E0004) in one const pattern case.
 - Wrong primary code in a handful of borrowck cases (q11, q15, m12, m15, e7 in the comparison set).
 - Library gaps: `From<E> for Box<dyn Error>`, `char` Debug escaping; `#![feature]` on stable is not rejected with E0554.
 - Const eval: several `const fn` bodies using raw pointer writes or `MaybeUninit` still give E0080 "unsupported".
