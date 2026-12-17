@@ -33,14 +33,19 @@ impl PartialEq for ParseFloatError {
 }
 impl Eq for ParseFloatError {}
 
-impl fmt::Debug for ParseFloatError {
+impl fmt::Debug for FloatErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self.kind {
+        f.write_str(match self {
             FloatErrorKind::Empty => "Empty",
             FloatErrorKind::Invalid => "Invalid",
-        };
+        })
+    }
+}
+
+impl fmt::Debug for ParseFloatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParseFloatError")
-            .field("kind", &name)
+            .field("kind", &self.kind)
             .finish()
     }
 }

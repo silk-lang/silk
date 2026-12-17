@@ -173,14 +173,18 @@ impl PartialEq for ParseCharError {
     }
 }
 impl Eq for ParseCharError {}
-impl fmt::Debug for ParseCharError {
+impl fmt::Debug for CharErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self.kind {
+        f.write_str(match self {
             CharErrorKind::EmptyString => "EmptyString",
             CharErrorKind::TooManyChars => "TooManyChars",
-        };
+        })
+    }
+}
+impl fmt::Debug for ParseCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParseCharError")
-            .field("kind", &name)
+            .field("kind", &self.kind)
             .finish()
     }
 }
