@@ -4,7 +4,8 @@
 //! (`main`), allocator shim (`__rust_alloc`, `__rust_dealloc`, `__rust_realloc`,
 //! `__rust_alloc_zeroed`, `__rust_alloc_error_handler`), TLS panic/unwind runtime
 //! (`__vel_rust_panic_push_frame`, `__vel_rust_panic_pop_frame`, `__vel_rust_catch_unwind`,
-//! `__vel_rust_start_panic`, panic hook accessors), and CLI `argc`/`argv` accessors.
+//! `__vel_rust_start_panic`, `__vel_rust_check_panic`, panic hook accessors), and CLI `argc`/`argv`
+//! accessors.
 import backend.cabi_classifier as cabi
 import backend.ssa_data { DataObject, DataPointer, Lowered, LoweredFunction }
 import backend.ssa_function {
@@ -41,24 +42,40 @@ pub const SYM_PANIC_PUSH_FRAME: str = "__vel_rust_panic_push_frame";
 pub const SYM_PANIC_POP_FRAME: str = "__vel_rust_panic_pop_frame";
 pub const SYM_CATCH_UNWIND: str = "__vel_rust_catch_unwind";
 pub const SYM_START_PANIC: str = "__vel_rust_start_panic";
+pub const SYM_CHECK_PANIC: str = "__vel_rust_check_panic";
+pub const SYM_SET_CHECK_HOOK: str = "__vel_rust_set_check_hook";
 pub const SYM_SET_PANIC_HOOK: str = "__vel_rust_set_panic_hook";
 pub const SYM_GET_PANIC_HOOK: str = "__vel_rust_get_panic_hook";
 pub const SYM_GET_ARGC: str = "__vel_rust_get_argc";
 pub const SYM_GET_ARGV: str = "__vel_rust_get_argv";
 pub const SYM_EH_PERSONALITY: str = "rust_eh_personality";
 
+/// `__vel_rust_check_panic` kinds (see `std::panic::check_panic_entry`).
+pub const CHECK_PANIC_MESSAGE: u64 = 0u64;
+pub const CHECK_PANIC_BOUNDS: u64 = 1u64;
+pub const CHECK_PANIC_NOUNWIND: u64 = 2u64;
+
 const SYM_GLB_ARGC: str = "__vel_rust_argc";
 const SYM_GLB_ARGV: str = "__vel_rust_argv";
 const SYM_GLB_PANIC_HOOK: str = "__vel_rust_panic_hook";
+const SYM_GLB_CHECK_HOOK: str = "__vel_rust_check_hook";
 const SYM_TLS_STATE: str = "__vel_rust_tls_state";
 const SYM_STR_PANIC_PREFIX: str = "__vel_rust_str_panic_prefix";
 const SYM_STR_UNKNOWN_FILE: str = "__vel_rust_str_unknown_file";
 const SYM_STR_OOM: str = "__vel_rust_str_oom";
+const SYM_STR_PANIC_IN_CLEANUP: str = "__vel_rust_str_panic_in_cleanup";
+const MSG_PANIC_IN_CLEANUP: str = "panic in a destructor during cleanup";
 
 /// Generous `jmp_buf` storage budget covering Linux x86_64/aarch64, Darwin arm64/x64, and Win64.
 const JMP_BUF_BYTES: u64 = 512u64;
 const CATCH_FRAME_JMPBUF_OFF: u64 = 16u64;
 const CATCH_FRAME_TOTAL_BYTES: u64 = 528u64;
+
+/// TLS word holding `catch_head | 1` while `__vel_rust_start_panic` runs a frame's cleanup, else 0:
+/// a panic raised there with no newer `catch_unwind` panics in a destructor during cleanup.
+fn cleanupMarkOffset(ptrBytes: u64) -> u64 {
+  return 6u64 * ptrBytes + 8u64;
+}
 
 /// Returns pointer width in bits for `targetId` (`32` for wasm32, `64` otherwise).
 pub fn addressBitsForTarget(targetId: TargetId) -> usize {
@@ -199,6 +216,34 @@ fn emitExitCall(f: &mut SsaFunction, targetId: TargetId, codeVal: u64) -> Result
   ? "_exit"
     : "exit";
   _ := try f.callWithAbi(exitSym, args[..], Kind.unit(), Kind.unit(), abi);
+  return f.unreachable();
+}
+
+fn emitAbortCall(f: &mut SsaFunction, targetId: TargetId) -> Result<bool, AllocError> {
+  if (isFreestandingWasm(targetId)) {
+    return f.trap();
+  }
+  const a := f.allocator();
+  pAbis := try makePlainAbis(a, 0usize);
+  abi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, pAbis.asSlice());
+  _ := try f.callWithAbi("abort", emptyU64Slice(), Kind.unit(), Kind.unit(), abi);
+  return f.unreachable();
+}
+
+/// Calls `__vel_rust_check_panic(CHECK_PANIC_NOUNWIND, msg)`, which does not return.
+fn emitNounwindPanic(f: &mut SsaFunction, msgSym: str, msgLen: u64) -> Result<bool, AllocError> {
+  const a := f.allocator();
+  const kindV := try f.integer(32, CHECK_PANIC_NOUNWIND);
+  const msgP := try f.symbolAddress(msgSym, 0u64, false);
+  const msgL := try f.word(msgLen);
+  const fileP := try f.symbolAddress(SYM_STR_UNKNOWN_FILE, 0u64, false);
+  const fileL := try f.word(9u64);
+  const z32 := try f.integer(32, 0u64);
+  const zW := try f.word(0u64);
+  pAbis := try makePlainAbis(a, 9usize);
+  abi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, pAbis.asSlice());
+  args: [9]u64 = { kindV, msgP, msgL, fileP, fileL, z32, z32, zW, zW };
+  _ := try f.callWithAbi(SYM_CHECK_PANIC, args[..], Kind.unit(), Kind.unit(), abi);
   return f.unreachable();
 }
 
@@ -589,6 +634,87 @@ fn buildGetPanicHook(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, Al
   _ := try f.ret(val);
   _ := try f.finish();
   return wrapExported(a, f, SYM_GET_PANIC_HOOK);
+}
+
+/// Builds `__vel_rust_set_check_hook(hook)`, which std calls at startup to receive check panics.
+fn buildSetCheckHook(a: AllocRef, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const ptrK := Kind.address(addrBits);
+  f := try SsaFunction.make(a, SYM_SET_CHECK_HOOK, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoUnwind;
+  const hook := try f.argument(ptrK);
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_CHECK_HOOK, 0u64, false);
+  _ := try f.store(hook, addr, 0u64, ptrBytes);
+  _ := try f.ret(none());
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_SET_CHECK_HOOK);
+}
+
+/// Builds `__vel_rust_check_panic(kind, msg_ptr, msg_len, file_ptr, file_len, line, col, index, len) -> !`,
+/// the panic of a compiler-inserted check. It runs the hook std registers (panic hook, payload,
+/// unwinding) and, without one, panics through `__vel_rust_start_panic` with the message.
+fn buildCheckPanic(a: AllocRef, targetId: TargetId, addrBits: usize) -> Result<LoweredFunction, AllocError> {
+  const ptrBytes := addrBits / 8usize;
+  const wordK := Kind.integer(addrBits);
+  const ptrK := Kind.address(addrBits);
+  const i32K := Kind.integer(32);
+
+  f := try SsaFunction.make(a, SYM_CHECK_PANIC, addrBits);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  f.cAttributes = attributeNoInline;
+  const kind := try f.argument(i32K);
+  const msgPtr := try f.argument(ptrK);
+  const msgLen := try f.argument(wordK);
+  const filePtr := try f.argument(ptrK);
+  const fileLen := try f.argument(wordK);
+  const line := try f.argument(i32K);
+  const col := try f.argument(i32K);
+  const index := try f.argument(wordK);
+  const len := try f.argument(wordK);
+  f.setResult(Kind.unit());
+
+  const b0 := try f.newBlock();
+  const bHook := try f.newBlock();
+  const bNoHook := try f.newBlock();
+  f.startBlock(b0);
+  const addr := try f.symbolAddress(SYM_GLB_CHECK_HOOK, 0u64, false);
+  const hook := try f.load(ptrK, addr, 0u64, ptrBytes);
+  const hookInt := try f.cast(Cast.PtrToInt, hook, wordK);
+  const c0 := try f.word(0u64);
+  const hasHook := try f.compare(Predicate.Ne, hookInt, c0);
+  _ := try f.branchIf(hasHook, bHook, bNoHook);
+
+  f.startBlock(bHook);
+  hookAbis := try makePlainAbis(a, 9usize);
+  const hookAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, hookAbis.asSlice());
+  hookArgs: [9]u64 = { kind, msgPtr, msgLen, filePtr, fileLen, line, col, index, len };
+  _ := try f.callIndirectWithAbi(hook, hookArgs[..], Kind.unit(), Kind.unit(), hookAbi);
+  _ := try f.unreachable();
+
+  f.startBlock(bNoHook);
+  const bAbort := try f.newBlock();
+  const bStart := try f.newBlock();
+  const cNounwind := try f.integer(32, CHECK_PANIC_NOUNWIND);
+  const isNounwind := try f.compare(Predicate.Eq, kind, cNounwind);
+  _ := try f.branchIf(isNounwind, bAbort, bStart);
+
+  f.startBlock(bAbort);
+  _ := try emitAbortCall(&mut f, targetId);
+
+  f.startBlock(bStart);
+  spAbis := try makePlainAbis(a, 6usize);
+  const spAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, spAbis.asSlice());
+  spArgs: [6]u64 = { msgPtr, msgLen, filePtr, fileLen, line, col };
+  _ := try f.callWithAbi(SYM_START_PANIC, spArgs[..], Kind.unit(), Kind.unit(), spAbi);
+  _ := try f.unreachable();
+
+  _ := try f.finish();
+  return wrapExported(a, f, SYM_CHECK_PANIC);
 }
 
 /// Builds `__vel_rust_panic_push_frame(frame_ptr: *mut u8)`.
@@ -1012,9 +1138,23 @@ fn buildStartPanic(
     const bAfterLoop := try f.newBlock();
     const bLongjmp := try f.newBlock();
     const bUncaught := try f.newBlock();
+    const bInCleanup := try f.newBlock();
+    const bUnwind := try f.newBlock();
 
     const catchHead := try f.load(ptrK, tlsPtr, ptrBytes, @cast<usize>(ptrBytes));
     const catchInt := try f.cast(Cast.PtrToInt, catchHead, wordK);
+    // A panic while a frame's cleanup runs, with no `catch_unwind` entered since, cannot unwind.
+    const c1 := try f.word(1u64);
+    const curMark := try f.binary(Binary.Or, catchInt, c1);
+    const markOff := cleanupMarkOffset(ptrBytes);
+    const oldMark := try f.load(wordK, tlsPtr, markOff, @cast<usize>(ptrBytes));
+    const inCleanup := try f.compare(Predicate.Eq, oldMark, curMark);
+    _ := try f.branchIf(inCleanup, bInCleanup, bUnwind);
+
+    f.startBlock(bInCleanup);
+    _ := try emitNounwindPanic(&mut f, SYM_STR_PANIC_IN_CLEANUP, @cast<u64>(MSG_PANIC_IN_CLEANUP.len));
+
+    f.startBlock(bUnwind);
     const hasCatch := try f.compare(Predicate.Ne, catchInt, c0);
     const bGetStop := try f.newBlock();
     const bNoStop := try f.newBlock();
@@ -1052,7 +1192,14 @@ fn buildStartPanic(
     abi1Ptr := try makePlainAbis(a, 1usize);
     const dropAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1Ptr.asSlice());
     dropArgs: [1]u64 = { dropHead };
+    const tlsPtrD := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+    const savedMark := try f.load(wordK, tlsPtrD, markOff, @cast<usize>(ptrBytes));
+    const catchNow := try f.load(wordK, tlsPtrD, ptrBytes, @cast<usize>(ptrBytes));
+    const markNow := try f.binary(Binary.Or, catchNow, c1);
+    _ := try f.store(markNow, tlsPtrD, markOff, @cast<usize>(ptrBytes));
     _ := try f.callIndirectWithAbi(dropFn, dropArgs[..], Kind.unit(), Kind.unit(), dropAbi);
+    const tlsPtrR := try f.symbolAddress(SYM_TLS_STATE, 0u64, true);
+    _ := try f.store(savedMark, tlsPtrR, markOff, @cast<usize>(ptrBytes));
     _ := try f.jumpWith(bLoop, nextLoopArg[..]);
 
     f.startBlock(bAfterLoop);
@@ -1236,7 +1383,10 @@ pub fn buildRuntimeUnit(a: AllocRef, cfg: &RuntimeConfig) -> Result<Lowered, All
   try unit.objects.push(
     try makeDataObject(a, SYM_GLB_PANIC_HOOK, @cast<u64>(ptrBytes), try zeroBytes(a, ptrBytes), false, false)
   );
-  const tlsSize := (addrBits == 64usize) ? 64usize : 32usize;
+  try unit.objects.push(
+    try makeDataObject(a, SYM_GLB_CHECK_HOOK, @cast<u64>(ptrBytes), try zeroBytes(a, ptrBytes), false, false)
+  );
+  const tlsSize := (addrBits == 64usize) ? 64usize : 40usize;
   try unit.objects.push(
     try makeDataObject(a, SYM_TLS_STATE, @cast<u64>(ptrBytes), try zeroBytes(a, tlsSize), true, false)
   );
@@ -1250,6 +1400,9 @@ pub fn buildRuntimeUnit(a: AllocRef, cfg: &RuntimeConfig) -> Result<Lowered, All
   );
   try unit.objects.push(
     try makeDataObject(a, SYM_STR_OOM, 1u64, try ByteBuf.fromStr(a, "memory allocation failed\n"), false, true)
+  );
+  try unit.objects.push(
+    try makeDataObject(a, SYM_STR_PANIC_IN_CLEANUP, 1u64, try ByteBuf.fromStr(a, MSG_PANIC_IN_CLEANUP), false, true)
   );
 
   // Allocator symbols.
@@ -1270,6 +1423,8 @@ pub fn buildRuntimeUnit(a: AllocRef, cfg: &RuntimeConfig) -> Result<Lowered, All
   try unit.functions.push(try buildPanicPopFrame(a, addrBits, cfg.enableUnwind));
   try unit.functions.push(try buildCatchUnwind(a, addrBits, cfg.enableUnwind));
   try unit.functions.push(try buildStartPanic(a, cfg.targetId, addrBits, cfg.panicStrategy, cfg.enableUnwind));
+  try unit.functions.push(try buildSetCheckHook(a, addrBits));
+  try unit.functions.push(try buildCheckPanic(a, cfg.targetId, addrBits));
   try unit.functions.push(try buildEhPersonality(a, addrBits));
 
   // Optional C `main(argc, argv) -> i32`.
@@ -1289,8 +1444,8 @@ test "rust.runtime builds valid SSA runtime units for Linux, Darwin, Windows, an
   linuxCfg := expectOk(RuntimeConfig.executable(a, TargetId.X8664UnknownLinuxGnu, "_rust_main", true));
   expectTrue(linuxCfg.enableUnwind);
   linuxUnit := expectOk(buildRuntimeUnit(a, &linuxCfg));
-  expectEqual(linuxUnit.objects.len(), 7usize);
-  expectEqual(linuxUnit.functions.len(), 15usize);
+  expectEqual(linuxUnit.objects.len(), 9usize);
+  expectEqual(linuxUnit.functions.len(), 17usize);
 
   sawCatch := false;
   sawStartPanic := false;
@@ -1320,7 +1475,7 @@ test "rust.runtime builds valid SSA runtime units for Linux, Darwin, Windows, an
   macCfg.resolveUnwind(BackendKind.Direct);
   expectFalse(macCfg.enableUnwind);
   macUnit := expectOk(buildRuntimeUnit(a, &macCfg));
-  expectEqual(macUnit.functions.len(), 14usize);
+  expectEqual(macUnit.functions.len(), 16usize);
   for (i: usize = 0; i < macUnit.functions.len(); i++) {
     const f := &macUnit.functions.asSlice()[i].function;
     expectNone(expectOk(ssa_verify.check(a, f)));

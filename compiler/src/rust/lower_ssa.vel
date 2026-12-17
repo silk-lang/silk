@@ -83,6 +83,7 @@ import rust.mono {
   TestEntry,
   VtableInstance,
   computeTypeIdHash,
+  isNounwindBody,
   ensureTraitCallSelfArg,
   eraseRegionsInArgs,
   eraseRegionsInTy,
@@ -100,7 +101,7 @@ import rust.runtime {
   SYM_GET_ARGV,
   SYM_PANIC_POP_FRAME,
   SYM_PANIC_PUSH_FRAME,
-  SYM_START_PANIC,
+  SYM_CHECK_PANIC,
   buildRuntimeUnit,
 }
 import rust.span { IdentInterner, NO_FILE_ID, NO_SYMBOL, SourceMap, Span, SymbolId }
@@ -586,6 +587,9 @@ owned struct FnLowerCtx {
   constTempState: Vec<u8>,
   constTempBb: Vec<u32>,
   constTempSi: Vec<u32>,
+  /// The cleanup a failing arithmetic check of the statement being lowered unwinds through (from
+  /// the block's `UnwindEdge`), or `NO_BB`.
+  checkCleanupBb: BasicBlockId,
 };
 
 struct LowerCtxEnv<'a> {
@@ -615,6 +619,15 @@ struct LowerCtxEnv<'a> {
 };
 
 fn ensureLayoutEnvDepth(env: &mut LowerCtxEnv, ty: TyId, depth: u32) -> Result<LayoutId, LayoutError>;
+
+fn emitSliceElemDrops(
+  env: &mut LowerCtxEnv,
+  f: &mut SsaFunction,
+  glueId: u32,
+  base: u64,
+  len: u64,
+  stride: u64,
+) -> Result<bool, AllocError>;
 
 fn closureMetaIndex(env: &mut LowerCtxEnv, defId: DefId) -> Result<usize, AllocError>;
 
@@ -1178,11 +1191,17 @@ fn emitBitReverse(f: &mut SsaFunction, val: u64) -> Result<u64, AllocError> {
   return f.binary(Binary.Or, shLo, rHiExt);
 }
 
-fn emitPanicCall(
+/// Emits the panic of a compiler-inserted check: `__vel_rust_check_panic(kind, msg, location,
+/// index, len)`, followed by `unreachable`. `index`/`len` are word values for a bounds check, or
+/// `none()`.
+fn emitCheckPanicCall(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
+  kind: u64,
   msgBytes: &[u8],
   span: Span,
+  index: u64,
+  len: u64,
 ) -> Result<bool, AllocError> {
   const msgSym := try addPanicStrObject(env, msgBytes);
   const msgPtr := try f.symbolAddress(msgSym.asBytes(), 0u64, false);
@@ -1207,12 +1226,24 @@ fn emitPanicCall(
   const lineV := try f.integer(32usize, @cast<u64>(lineNo));
   const colV := try f.integer(32usize, @cast<u64>(colNo));
 
-  abis := try makePlainAbiList(env.a, 6usize);
-  const spAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis.asSlice());
-  spArgs: [6]u64 = { msgPtr, msgLen, filePtr, fileLen, lineV, colV };
-  _ := try f.callWithAbi(SYM_START_PANIC, spArgs[..], Kind.unit(), Kind.unit(), spAbi);
+  const kindV := try f.integer(32usize, kind);
+  const indexV := (index != none()) ? index : try f.word(0u64);
+  const lenV := (len != none()) ? len : try f.word(0u64);
+  abis := try makePlainAbiList(env.a, 9usize);
+  const cpAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis.asSlice());
+  cpArgs: [9]u64 = { kindV, msgPtr, msgLen, filePtr, fileLen, lineV, colV, indexV, lenV };
+  _ := try f.callWithAbi(SYM_CHECK_PANIC, cpArgs[..], Kind.unit(), Kind.unit(), cpAbi);
   _ := try f.unreachable();
   return .Ok(true);
+}
+
+fn emitPanicCall(
+  env: &mut LowerCtxEnv,
+  f: &mut SsaFunction,
+  msgBytes: &[u8],
+  span: Span,
+) -> Result<bool, AllocError> {
+  return emitCheckPanicCall(env, f, rust_rt.CHECK_PANIC_MESSAGE, msgBytes, span, none(), none());
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2351,6 +2382,22 @@ fn storePairToPlace(
 // -------------------------------------------------------------------------------------------------
 // Rvalue Lowering
 // -------------------------------------------------------------------------------------------------
+fn findCleanupStateId(ctx: &FnLowerCtx, mirBb: BasicBlockId) -> u64;
+fn setCleanupStateIfNeeded(ctx: &mut FnLowerCtx, unwind: UnwindAction, cleanupBb: BasicBlockId) -> Result<bool, AllocError>;
+
+/// The cleanup state a failing check of the statement being lowered stores, or `U64_MAX` if none.
+fn checkCleanupState(ctx: &FnLowerCtx) -> u64 {
+  if (!ctx.hasCleanup || ctx.checkCleanupBb == NO_BB) { return U64_MAX; }
+  return findCleanupStateId(ctx, ctx.checkCleanupBb);
+}
+
+/// Stores `state` (from [`checkCleanupState`]) into the unwind frame before a check panics.
+fn storeCheckCleanupState(f: &mut SsaFunction, framePtr: u64, ptrBytes: u64, state: u64) -> Result<bool, AllocError> {
+  if (state == U64_MAX) { return .Ok(true); }
+  const sv := try f.word(state);
+  return f.store(sv, framePtr, 2u64 * ptrBytes, @cast<usize>(ptrBytes));
+}
+
 fn emitCheckedBinOp(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -2362,6 +2409,9 @@ fn emitCheckedBinOp(
   span: Span,
 ) -> Result<u64, AllocError> {
   const k := ctx.f.kindOf(lhs);
+  const chkState := checkCleanupState(ctx);
+  const framePtr := ctx.dropFramePtr;
+  const ptrBytes := ctx.ptrBytes;
   const f := &mut ctx.f;
 
   // Pointer offset (`ptr.offset(isize)`)
@@ -2421,6 +2471,7 @@ fn emitCheckedBinOp(
       const msg: &[u8] = (op == BinOp.Add)
       ? "attempt to add with overflow"
         : ((op == BinOp.Sub) ? "attempt to subtract with overflow" : "attempt to multiply with overflow");
+      _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
       _ := try emitPanicCall(env, f, msg, span);
       f.startBlock(okBlk);
       return .Ok(chk.value);
@@ -2439,6 +2490,7 @@ fn emitCheckedBinOp(
       const msg: &[u8] = (op == BinOp.Shl)
       ? "attempt to shift left with overflow"
         : "attempt to shift right with overflow";
+      _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
       _ := try emitPanicCall(env, f, msg, span);
       f.startBlock(okBlk);
     }
@@ -2448,6 +2500,27 @@ fn emitCheckedBinOp(
     ? Binary.Shl
       : (isSigned ? Binary.AShr : Binary.LShr);
     return f.binary(sOp, lhs, maskedAmt);
+  }
+
+  // `MIN / -1` and `MIN % -1` overflow: rustc checks them whatever the overflow-check setting.
+  if (isSigned && (op == BinOp.Div || op == BinOp.Rem)) {
+    const minusOne := try f.exactConstant(k, U64_MAX, U64_MAX);
+    const minVal := (k.bits > 64usize)
+    ? try f.exactConstant(k, 0u64, 1u64 << 63u64)
+    : try f.exactConstant(k, 1u64 << @cast<u64>(k.bits - 1usize), 0u64);
+    const isMinusOne := try f.compare(Predicate.Eq, rhs, minusOne);
+    const isMin := try f.compare(Predicate.Eq, lhs, minVal);
+    const ovf := try f.binary(Binary.And, isMinusOne, isMin);
+    const okBlk := try f.newBlock();
+    const panicBlk := try f.newBlock();
+    _ := try f.branchExpecting(ovf, panicBlk, okBlk, ssaExpectFalse);
+    f.startBlock(panicBlk);
+    const msg: &[u8] = (op == BinOp.Div)
+    ? "attempt to divide with overflow"
+      : "attempt to calculate the remainder with overflow";
+    _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
+    _ := try emitPanicCall(env, f, msg, span);
+    f.startBlock(okBlk);
   }
 
   const binOp := match op {
@@ -3936,6 +4009,7 @@ fn lowerAssignRvalue(
         const panicBlk := try ctx.f.newBlock();
         _ := try ctx.f.branchExpecting(chk.overflow, panicBlk, okBlk, ssaExpectFalse);
         ctx.f.startBlock(panicBlk);
+        _ := try storeCheckCleanupState(&mut ctx.f, ctx.dropFramePtr, ctx.ptrBytes, checkCleanupState(ctx));
         _ := try emitPanicCall(env, &mut ctx.f, "attempt to negate with overflow", span);
         ctx.f.startBlock(okBlk);
         return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = chk.value, .v1 = none() });
@@ -4338,6 +4412,8 @@ fn lowerIntrinsicCall(
   callArgs: &[Operand],
   destPlace: Place,
   targetBb: BasicBlockId,
+  unwind: UnwindAction,
+  cleanupBb: BasicBlockId,
   span: Span,
 ) -> Result<bool, AllocError> {
   const fsig := match env.traitEnv.getFn(calleeDefId) {
@@ -4783,6 +4859,11 @@ fn lowerIntrinsicCall(
       const qTy := (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) ? ga[0].ty : env.types.tyUnit;
       const ptrOv := try lowerOperandPair(env, ctx, body, &callArgs[0]);
       const qn := *env.types.node(qTy);
+      // A destructor that panics unwinds through the call's cleanup.
+      const usesState := ctx.hasCleanup && unwind == UnwindAction.Cleanup && cleanupBb != NO_BB;
+      if (usesState) {
+        _ := try setCleanupStateIfNeeded(ctx, unwind, cleanupBb);
+      }
       if (qn.kind == TyKind.Dynamic && ptrOv.repr.cls == ReprClass.ScalarPair) {
         const dropFn := try ctx.f.load(ctx.ptrKind, ptrOv.pv.v1, 0u64, @cast<usize>(env.ptrBytes));
         const nullFn := try ctx.f.null();
@@ -4800,30 +4881,7 @@ fn lowerIntrinsicCall(
         if let .Some(dgId) = env.mono.lookupDropGlue(erasedInner) {
           const elemRepr := try computeTypeReprEnv(env, qn.inner);
           const stride := alignUpU64(elemRepr.size, elemRepr.align);
-          const bLoop := try ctx.f.newBlock();
-          const bBody := try ctx.f.newBlock();
-          const bDone := try ctx.f.newBlock();
-          const pIdx := try ctx.f.addParameter(bLoop, ctx.wordKind);
-          const c0 := try ctx.f.word(0u64);
-          const c1 := try ctx.f.word(1u64);
-          const cStride := try ctx.f.word(stride);
-          initA: [1]u64 = { c0 };
-          _ := try ctx.f.jumpWith(bLoop, initA[..]);
-
-          ctx.f.startBlock(bLoop);
-          const more := try ctx.f.compare(Predicate.Ult, pIdx, ptrOv.pv.v1);
-          _ := try ctx.f.branchIf(more, bBody, bDone);
-
-          ctx.f.startBlock(bBody);
-          const byteOff := try ctx.f.binary(Binary.Mul, pIdx, cStride);
-          const elemPtr := try ctx.f.indexed(ptrOv.pv.v0, byteOff);
-          dArgs: [1]u64 = { elemPtr };
-          _ := try ctx.f.call(env.mono.instance(dgId).symbol.asBytes(), dArgs[..], Kind.unit());
-          const nextIdx := try ctx.f.binary(Binary.Add, pIdx, c1);
-          nextA: [1]u64 = { nextIdx };
-          _ := try ctx.f.jumpWith(bLoop, nextA[..]);
-
-          ctx.f.startBlock(bDone);
+          _ := try emitSliceElemDrops(env, &mut ctx.f, dgId, ptrOv.pv.v0, ptrOv.pv.v1, stride);
         }
       } else {
         const erasedQ := try eraseRegionsInTy(env.a, env.types, qTy);
@@ -4831,6 +4889,9 @@ fn lowerIntrinsicCall(
           dArgs: [1]u64 = { ptrOv.pv.v0 };
           _ := try ctx.f.call(env.mono.instance(dgId).symbol.asBytes(), dArgs[..], Kind.unit());
         }
+      }
+      if (usesState) {
+        _ := try setCleanupStateIfNeeded(ctx, UnwindAction.Continue, NO_BB);
       }
     }
     _ := try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)]);
@@ -5536,7 +5597,9 @@ fn emitEntryPrologue(ctx: &mut FnLowerCtx, body: &MirBody) -> Result<bool, Alloc
     const frameBytes := (3u64 + @cast<u64>(cleanupLocalCount)) * ctx.ptrBytes;
     ctx.dropFrameSlot = try ctx.f.declareSlot(frameBytes, ctx.ptrBytes);
     ctx.dropFramePtr = try ctx.f.slotAddress(ctx.dropFrameSlot);
-    const clFnPtr := try ctx.f.symbolAddress(ctx.cleanupSym.asBytes(), 0u64, false);
+    const clFnPtr := (ctx.cleanupSym.len() > 0usize)
+    ? try ctx.f.symbolAddress(ctx.cleanupSym.asBytes(), 0u64, false)
+    : try ctx.f.word(0u64);
     _ := try ctx.f.store(clFnPtr, ctx.dropFramePtr, ctx.ptrBytes, @cast<usize>(ctx.ptrBytes));
     const zState := try ctx.f.word(0u64);
     _ := try ctx.f.store(zState, ctx.dropFramePtr, 2u64 * ctx.ptrBytes, @cast<usize>(ctx.ptrBytes));
@@ -5631,6 +5694,36 @@ fn setCleanupStateIfNeeded(ctx: &mut FnLowerCtx, unwind: UnwindAction, cleanupBb
   return ctx.f.store(sv, ctx.dropFramePtr, 2u64 * ctx.ptrBytes, @cast<usize>(ctx.ptrBytes));
 }
 
+struct BoundsCheckOperands {
+  lhs: Operand,
+  rhs: Operand,
+};
+
+/// The `Lt(index, len)` operands of the last assignment to the local `condOp` reads in `stmts`.
+fn findBoundsCheckOperands(condOp: &Operand, stmts: &[Statement]) -> Option<BoundsCheckOperands> {
+  const condPl := match *condOp {
+    Operand.Copy(pl) => pl,
+    Operand.Move(pl) => pl,
+    Operand.Constant(_) => { return .None; },
+  };
+  if (condPl.projLen != 0u32) { return .None; }
+  si := stmts.len;
+  while (si > 0usize) {
+    si -= 1usize;
+    if let StatementKind.Assign { place, rvalue } = stmts[si].kind {
+      if (place.projLen == 0u32 && place.local == condPl.local) {
+        if let Rvalue.BinaryOp { op, lhs, rhs } = rvalue {
+          if (op == BinOp.Lt) {
+            return .Some(BoundsCheckOperands { .lhs = lhs, .rhs = rhs });
+          }
+        }
+        return .None;
+      }
+    }
+  }
+  return .None;
+}
+
 fn emitAssertTerminator(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -5642,6 +5735,7 @@ fn emitAssertTerminator(
   unwind: UnwindAction,
   cleanupBb: BasicBlockId,
   span: Span,
+  stmts: &[Statement],
 ) -> Result<bool, AllocError> {
   const condOv := try lowerOperandPair(env, ctx, body, condOp);
   const bPass := ctx.bbMap.asSlice()[@cast<usize>(targetBb)];
@@ -5663,7 +5757,18 @@ fn emitAssertTerminator(
     AssertKind.RemByZero => "attempt to calculate the remainder with a divisor of zero",
     AssertKind.ShiftOverflow => "attempt to shift with overflow",
     AssertKind.MisalignedPtr => "misaligned pointer dereference",
+    AssertKind.UnwindEdge => "",
   };
+  if (msgKind == AssertKind.BoundsCheck) {
+    // `mir_build` computes the condition as `Lt(index, len)` in this block.
+    if let .Some(idxLen) = findBoundsCheckOperands(condOp, stmts) {
+      const iov := try lowerOperandPair(env, ctx, body, &idxLen.lhs);
+      const lov := try lowerOperandPair(env, ctx, body, &idxLen.rhs);
+      if (ctx.f.kindOf(iov.pv.v0).bits == env.addrBits && ctx.f.kindOf(lov.pv.v0).bits == env.addrBits) {
+        return emitCheckPanicCall(env, &mut ctx.f, rust_rt.CHECK_PANIC_BOUNDS, msg, span, iov.pv.v0, lov.pv.v0);
+      }
+    }
+  }
   return emitPanicCall(env, &mut ctx.f, msg, span);
 }
 
@@ -6466,7 +6571,9 @@ fn emitCallTerminator(
       if (mc.defId.isValid()) {
         if let .Some(fsig) = env.traitEnv.getFn(mc.defId) {
           if (fsig.abi == Abi.RustIntrinsic) {
-            return lowerIntrinsicCall(env, ctx, body, mc.defId, rawEffArgs, rawArgs, destPlace, targetBb, span);
+            return lowerIntrinsicCall(
+              env, ctx, body, mc.defId, rawEffArgs, rawArgs, destPlace, targetBb, unwind, cleanupBb, span
+            );
           }
           if (fsig.isVariadic) {
             isVariadic = true;
@@ -7257,6 +7364,23 @@ fn markOpSlot(
   };
 }
 
+/// Gives the index locals of `place`'s projections a cleanup frame slot (a cleanup block reads them).
+fn markCleanIndexLocals(body: &MirBody, localsOut: &mut Vec<LocalStorage>, place: Place, nextCleanupIdx: &mut usize) {
+  const nLocals := localsOut.len();
+  const projs := body.placeProjections(place);
+  for (pi: usize = 0; pi < projs.len; pi++) {
+    if let Projection.Index(il) = projs[pi] {
+      if (@cast<usize>(il) < nLocals) {
+        localsOut.asMutSlice()[@cast<usize>(il)].needsSlot = true;
+        if (localsOut.asSlice()[@cast<usize>(il)].cleanupIdx == USIZE_MAX) {
+          localsOut.asMutSlice()[@cast<usize>(il)].cleanupIdx = *nextCleanupIdx;
+          *nextCleanupIdx += 1usize;
+        }
+      }
+    }
+  }
+}
+
 fn markNormTarget(
   target: BasicBlockId,
   nBbs: usize,
@@ -7302,6 +7426,23 @@ fn markCleanTarget(
     try cleanupOut.push(CleanupBlockMapping { .mirBb = target, .ssaBb = USIZE_MAX });
   }
   return .Ok(true);
+}
+
+/// Whether the check an `UnwindEdge` block covers is emitted (see `MonoInstance.unwindSource`).
+fn unwindEdgeCanUnwind(env: &LowerCtxEnv, bb: &BasicBlock) -> bool {
+  const ci := match bb.unwindEdgeCheckedStmt() {
+    .Some(v) => v,
+    .None => { return false; },
+  };
+  if let StatementKind.Assign { rvalue, .. } = bb.statements.asSlice()[ci].kind {
+    if let Rvalue.BinaryOp { op, .. } = rvalue {
+      if (op == BinOp.Div || op == BinOp.Rem) { return true; }
+    }
+  }
+  return match env.options.overflowChecks {
+    .Some(v) => v,
+    .None => env.options.hasDebugAssertions(),
+  };
 }
 
 fn scanBodyReachabilityAndNeedsSlot(
@@ -7518,9 +7659,11 @@ fn scanBodyReachabilityAndNeedsSlot(
         _ := try markNormTarget(*target, nBbs, reachableOut, &mut q);
         _ := try addCleanupRoot(*unwind, *cleanupBlock, nBbs, &mut cleanupRoots);
       },
-      TerminatorKind.Assert { target, unwind, cleanupBlock, .. } => {
+      TerminatorKind.Assert { target, msg, unwind, cleanupBlock, .. } => {
         _ := try markNormTarget(*target, nBbs, reachableOut, &mut q);
-        _ := try addCleanupRoot(*unwind, *cleanupBlock, nBbs, &mut cleanupRoots);
+        if (*msg != AssertKind.UnwindEdge || unwindEdgeCanUnwind(env, bb)) {
+          _ := try addCleanupRoot(*unwind, *cleanupBlock, nBbs, &mut cleanupRoots);
+        }
       },
       _ => {},
     };
@@ -7579,6 +7722,9 @@ fn scanBodyReachabilityAndNeedsSlot(
               localsOut.asMutSlice()[@cast<usize>(place.local)].cleanupIdx = nextCleanupIdx;
               nextCleanupIdx += 1usize;
             }
+          }
+          if (inClean && place.projLen > 0u32) {
+            markCleanIndexLocals(body, localsOut, place, &mut nextCleanupIdx);
           }
           match rvalue {
             Rvalue.Ref { kind, place: sp, .. } => {
@@ -7717,11 +7863,23 @@ fn lowerBodyBlocks(
 
     const bb := &bbs[bi];
     const stmts := bb.statements.asSlice();
+    edgeStmt := USIZE_MAX;
+    edgeCleanup := NO_BB;
+    if let TerminatorKind.Assert { unwind, cleanupBlock, .. } = &bb.terminator.kind {
+      if let .Some(ci) = bb.unwindEdgeCheckedStmt() {
+        if (*unwind == UnwindAction.Cleanup) {
+          edgeStmt = ci;
+          edgeCleanup = *cleanupBlock;
+        }
+      }
+    }
     for (si: usize = 0; si < stmts.len; si++) {
       const st := &stmts[si];
       match st.kind {
         StatementKind.Assign { place, rvalue } => {
+          ctx.checkCleanupBb = (si == edgeStmt && !isCleanupPass) ? edgeCleanup : NO_BB;
           _ := try lowerAssignRvalue(env, ctx, body, place, &rvalue, st.span);
+          ctx.checkCleanupBb = NO_BB;
         },
         StatementKind.SetDiscriminant { place, variantIdx } => {
           const res := try resolvePlace(env, ctx, body, place);
@@ -7766,12 +7924,27 @@ fn lowerBodyBlocks(
         _ := try ctx.f.ret(none());
       },
       TerminatorKind.UnwindTerminate => {
-        _ := try emitPanicCall(env, &mut ctx.f, "panic in a destructor during cleanup", term.span);
+        _ := try emitCheckPanicCall(
+          env, &mut ctx.f, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a destructor during cleanup", term.span, none(), none()
+        );
       },
       TerminatorKind.Assert { cond, expected, msg, target, unwind, cleanupBlock } => {
-        _ := try emitAssertTerminator(
-          env, ctx, body, cond, *expected, *msg, *target, *unwind, *cleanupBlock, term.span
-        );
+        if (*msg == AssertKind.UnwindEdge) {
+          if (isCleanupPass) {
+            const tSsa := findCleanupSsaBb(ctx, *target);
+            if (tSsa != USIZE_MAX) {
+              _ := try ctx.f.jump(tSsa);
+            } else {
+              _ := try ctx.f.ret(none());
+            }
+          } else {
+            _ := try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(*target)]);
+          }
+        } else {
+          _ := try emitAssertTerminator(
+            env, ctx, body, cond, *expected, *msg, *target, *unwind, *cleanupBlock, term.span, stmts
+          );
+        }
       },
       TerminatorKind.Drop { place, target, unwind, cleanupBlock } => {
         if (isCleanupPass) {
@@ -7865,6 +8038,7 @@ fn lowerMonoFnInstance(
     .constTempState = Vec<u8>.new(env.a),
     .constTempBb = Vec<u32>.new(env.a),
     .constTempSi = Vec<u32>.new(env.a),
+    .checkCleanupBb = NO_BB,
   };
 
   ctx.hasCleanup = try scanBodyReachabilityAndNeedsSlot(
@@ -7874,10 +8048,16 @@ fn lowerMonoFnInstance(
     .Some(ps) => ps == PanicStrategy.Abort,
     .None => false,
   };
+  // A function that cannot unwind keeps a frame whose cleanup aborts after running its cleanup.
+  nounwindFrame := isNounwindBody(inst) && inst.needsUnwindFrame;
+  if (nounwindFrame) {
+    ctx.hasCleanup = true;
+  }
   if (isAbortStrategy || isWasmTarget(env.target.id()) || !inst.needsUnwindFrame) {
     ctx.hasCleanup = false;
+    nounwindFrame = false;
   }
-  if (ctx.hasCleanup && ctx.cleanupBlocks.len() > 0usize) {
+  if (ctx.hasCleanup && (ctx.cleanupBlocks.len() > 0usize || nounwindFrame)) {
     ctx.cleanupSym = try ByteBuf.fromSlice(env.a, sym);
     try ctx.cleanupSym.pushStr("__unwind_cleanup");
   }
@@ -7895,6 +8075,30 @@ fn lowerMonoFnInstance(
 
   _ := try lowerBodyBlocks(env, &mut ctx, body, false);
   _ := try ctx.f.finish();
+
+  // `<sym>__unwind_cleanup` of a function that cannot unwind: its cleanup blocks
+  // (`<sym>__unwind_cleanup_body`), then "panic in a function that cannot unwind".
+  if (nounwindFrame) {
+    const hasBody := ctx.cleanupBlocks.len() > 0usize;
+    wf := try SsaFunction.make(env.a, ctx.cleanupSym.asBytes(), env.addrBits);
+    wf.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+    const wFrame := try wf.argument(Kind.address(env.addrBits));
+    wf.setResult(Kind.unit());
+    const wb0 := try wf.newBlock();
+    wf.startBlock(wb0);
+    try ctx.cleanupSym.pushStr("_body");
+    if (hasBody) {
+      abi1 := try makePlainAbiList(env.a, 1usize);
+      const bodyAbi := try wf.addCallAbi(CallingConvention.C, AbiExtension.None, abi1.asSlice());
+      wArgs: [1]u64 = { wFrame };
+      _ := try wf.callWithAbi(ctx.cleanupSym.asBytes(), wArgs[..], Kind.unit(), Kind.unit(), bodyAbi);
+    }
+    _ := try emitCheckPanicCall(
+      env, &mut wf, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a function that cannot unwind", Span.empty(), none(), none()
+    );
+    _ := try wf.finish();
+    try env.auxFunctions.push(LoweredFunction { .function = wf, .exported = ByteBuf.new(env.a) });
+  }
 
   // If this function has cleanup edges, also synthesize `<sym>__unwind_cleanup(frame: *mut u8)`!
   if (ctx.hasCleanup && ctx.cleanupBlocks.len() > 0usize) {
@@ -7934,6 +8138,7 @@ fn lowerMonoFnInstance(
       .constTempState = Vec<u8>.new(env.a),
       .constTempBb = Vec<u32>.new(env.a),
       .constTempSi = Vec<u32>.new(env.a),
+      .checkCleanupBb = NO_BB,
     };
     ctx.locals = Vec<LocalStorage>.new(env.a);
     ctx.cleanupBlocks = Vec<CleanupBlockMapping>.new(env.a);
@@ -7984,20 +8189,200 @@ fn lowerMonoFnInstance(
   return .Ok(LoweredFunction { .function = ctx.f, .exported = exp });
 }
 
-fn emitDropFieldHelper(
+/// One field drop of a drop glue: the glue instance `glueId` at byte offset `off`.
+struct GlueStep {
+  off: u64,
+  glueId: u32,
+};
+
+/// Whether drop glue keeps an unwind frame to finish dropping after a destructor panics.
+fn glueFramesEnabled(env: &LowerCtxEnv) -> bool {
+  const isAbort := match env.options.panicStrategy {
+    .Some(ps) => ps == PanicStrategy.Abort,
+    .None => false,
+  };
+  return !isAbort && !isWasmTarget(env.target.id());
+}
+
+/// Pushes a `VelDropFrame` `{prev, cleanupFn, state = 0, base, extra...}` for a drop glue loop
+/// or field sequence and returns its address.
+fn emitGlueFramePush(
+  env: &LowerCtxEnv,
+  f: &mut SsaFunction,
+  cleanupSym: &[u8],
+  base: u64,
+  extra: u64,
+) -> Result<u64, AllocError> {
+  const pb := env.ptrBytes;
+  const words := (extra != none()) ? 5u64 : 4u64;
+  const slot := try f.declareSlot(words * pb, pb);
+  const frame := try f.slotAddress(slot);
+  const clFn := try f.symbolAddress(cleanupSym, 0u64, false);
+  _ := try f.store(clFn, frame, pb, @cast<usize>(pb));
+  const z := try f.word(0u64);
+  _ := try f.store(z, frame, 2u64 * pb, @cast<usize>(pb));
+  _ := try f.store(base, frame, 3u64 * pb, @cast<usize>(pb));
+  if (extra != none()) {
+    _ := try f.store(extra, frame, 4u64 * pb, @cast<usize>(pb));
+  }
+  abi1 := try makePlainAbiList(env.a, 1usize);
+  const pushAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1.asSlice());
+  args: [1]u64 = { frame };
+  _ := try f.callWithAbi(SYM_PANIC_PUSH_FRAME, args[..], Kind.unit(), Kind.unit(), pushAbi);
+  return .Ok(frame);
+}
+
+fn emitGlueFramePop(env: &LowerCtxEnv, f: &mut SsaFunction, frame: u64) -> Result<bool, AllocError> {
+  abi1 := try makePlainAbiList(env.a, 1usize);
+  const popAbi := try f.addCallAbi(CallingConvention.C, AbiExtension.None, abi1.asSlice());
+  args: [1]u64 = { frame };
+  _ := try f.callWithAbi(SYM_PANIC_POP_FRAME, args[..], Kind.unit(), Kind.unit(), popAbi);
+  return .Ok(true);
+}
+
+fn emitGlueFrameState(env: &LowerCtxEnv, f: &mut SsaFunction, frame: u64, state: u64) -> Result<bool, AllocError> {
+  if (frame == none()) { return .Ok(true); }
+  const sv := try f.word(state);
+  return f.store(sv, frame, 2u64 * env.ptrBytes, @cast<usize>(env.ptrBytes));
+}
+
+/// Drops elements `start..count` of `stride` bytes at `base` with glue `glueSym`. With a frame,
+/// stores state `2 + i` before element `i`: its cleanup drops the elements after `i`.
+fn emitElemDropLoop(
+  env: &LowerCtxEnv,
+  f: &mut SsaFunction,
+  glueSym: &[u8],
+  base: u64,
+  start: u64,
+  count: u64,
+  stride: u64,
+  frame: u64,
+) -> Result<bool, AllocError> {
+  const wordK := Kind.integer(env.addrBits);
+  const bLoop := try f.newBlock();
+  const bBody := try f.newBlock();
+  const bDone := try f.newBlock();
+  const pIdx := try f.addParameter(bLoop, wordK);
+  const c1 := try f.word(1u64);
+  const cStride := try f.word(stride);
+  initA: [1]u64 = { start };
+  _ := try f.jumpWith(bLoop, initA[..]);
+
+  f.startBlock(bLoop);
+  const more := try f.compare(Predicate.Ult, pIdx, count);
+  _ := try f.branchIf(more, bBody, bDone);
+
+  f.startBlock(bBody);
+  if (frame != none()) {
+    const c2 := try f.word(2u64);
+    const st := try f.binary(Binary.Add, pIdx, c2);
+    _ := try f.store(st, frame, 2u64 * env.ptrBytes, @cast<usize>(env.ptrBytes));
+  }
+  const byteOff := try f.binary(Binary.Mul, pIdx, cStride);
+  const elemPtr := try f.indexed(base, byteOff);
+  dArgs: [1]u64 = { elemPtr };
+  _ := try f.call(glueSym, dArgs[..], Kind.unit());
+  const nextIdx := try f.binary(Binary.Add, pIdx, c1);
+  nextA: [1]u64 = { nextIdx };
+  _ := try f.jumpWith(bLoop, nextA[..]);
+
+  f.startBlock(bDone);
+  return .Ok(true);
+}
+
+/// Builds `sym(frame)`, the cleanup of an element loop frame: drops the elements after the one
+/// whose destructor panicked (state `2 + i`), or all of them (state 1). The count is
+/// `staticCount`, or the frame's fifth word when `staticCount` is `U64_MAX`.
+fn emitElemLoopCleanupFn(
+  env: &mut LowerCtxEnv,
+  sym: &[u8],
+  glueSym: &[u8],
+  stride: u64,
+  staticCount: u64,
+) -> Result<bool, AllocError> {
+  cf := try SsaFunction.make(env.a, sym, env.addrBits);
+  cf.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  const frameArg := try cf.argument(Kind.address(env.addrBits));
+  cf.setResult(Kind.unit());
+  const b0 := try cf.newBlock();
+  cf.startBlock(b0);
+  const wordK := Kind.integer(env.addrBits);
+  const pb := env.ptrBytes;
+  const state := try cf.load(wordK, frameArg, 2u64 * pb, @cast<usize>(pb));
+  const base := try cf.load(Kind.address(env.addrBits), frameArg, 3u64 * pb, @cast<usize>(pb));
+  const count := (staticCount == U64_MAX)
+  ? try cf.load(wordK, frameArg, 4u64 * pb, @cast<usize>(pb))
+  : try cf.word(staticCount);
+  const c1 := try cf.word(1u64);
+  const startIdx := try cf.binary(Binary.Sub, state, c1);
+  _ := try emitElemDropLoop(env, &mut cf, glueSym, base, startIdx, count, stride, none());
+  _ := try cf.ret(none());
+  _ := try cf.finish();
+  try env.auxFunctions.push(LoweredFunction { .function = cf, .exported = ByteBuf.new(env.a) });
+  return .Ok(true);
+}
+
+/// Drops the `len` elements of a slice at `base` with glue `glueId`. A destructor that can panic
+/// runs in a helper with an unwind frame, so the elements after it are still dropped.
+fn emitSliceElemDrops(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
-  fieldTy: TyId,
-  fieldPtr: u64,
+  glueId: u32,
+  base: u64,
+  len: u64,
+  stride: u64,
 ) -> Result<bool, AllocError> {
-  const erasedFieldTy := try eraseRegionsInTy(env.a, env.types, fieldTy);
-  if let .Some(dgId) = env.mono.lookupDropGlue(erasedFieldTy) {
-    args: [1]u64 = { fieldPtr };
-    _ := try f.call(env.mono.instance(dgId).symbol.asBytes(), args[..], Kind.unit());
+  const glueSym := try ByteBuf.fromSlice(env.a, env.mono.instance(glueId).symbol.asBytes());
+  if (!env.mono.instance(glueId).mayUnwind || !glueFramesEnabled(env)) {
+    const c0 := try f.word(0u64);
+    return emitElemDropLoop(env, f, glueSym.asBytes(), base, c0, len, stride, none());
+  }
+  helperSym := try ByteBuf.fromSlice(env.a, f.name());
+  try helperSym.pushStr("__drop_slice");
+  try helperSym.pushU64(@cast<u64>(env.auxFunctions.len()));
+  cleanupSym := try ByteBuf.fromSlice(env.a, helperSym.asBytes());
+  try cleanupSym.pushStr("__unwind_cleanup");
+
+  hf := try SsaFunction.make(env.a, helperSym.asBytes(), env.addrBits);
+  hf.setCallingConvention(CallingConvention.Silk, false, AbiExtension.None);
+  const hBase := try hf.argument(Kind.address(env.addrBits));
+  const hLen := try hf.argument(Kind.integer(env.addrBits));
+  hf.setResult(Kind.unit());
+  const hb0 := try hf.newBlock();
+  hf.startBlock(hb0);
+  const frame := try emitGlueFramePush(env, &mut hf, cleanupSym.asBytes(), hBase, hLen);
+  const c0 := try hf.word(0u64);
+  _ := try emitElemDropLoop(env, &mut hf, glueSym.asBytes(), hBase, c0, hLen, stride, frame);
+  _ := try emitGlueFramePop(env, &mut hf, frame);
+  _ := try hf.ret(none());
+  _ := try hf.finish();
+  try env.auxFunctions.push(LoweredFunction { .function = hf, .exported = ByteBuf.new(env.a) });
+  _ := try emitElemLoopCleanupFn(env, cleanupSym.asBytes(), glueSym.asBytes(), stride, U64_MAX);
+
+  args: [2]u64 = { base, len };
+  _ := try f.call(helperSym.asBytes(), args[..], Kind.unit());
+  return .Ok(true);
+}
+
+fn pushGlueStep(env: &mut LowerCtxEnv, steps: &mut Vec<GlueStep>, fieldTy: TyId, off: u64) -> Result<bool, AllocError> {
+  const erased := try eraseRegionsInTy(env.a, env.types, fieldTy);
+  if let .Some(dgId) = env.mono.lookupDropGlue(erased) {
+    try steps.push(GlueStep { .off = off, .glueId = dgId });
   }
   return .Ok(true);
 }
 
+fn emitGlueStepCall(env: &LowerCtxEnv, f: &mut SsaFunction, base: u64, step: GlueStep) -> Result<bool, AllocError> {
+  const fp := (step.off > 0u64) ? try f.offset(base, step.off) : base;
+  args: [1]u64 = { fp };
+  _ := try f.call(env.mono.instance(step.glueId).symbol.asBytes(), args[..], Kind.unit());
+  return .Ok(true);
+}
+
+/// Drop glue: the `Drop` impl, then each field (or element) in order. When a destructor that can
+/// panic has more drops after it, the glue keeps an unwind frame whose cleanup finishes them
+/// (rustc's drop elaboration does the same); a panic there aborts as a panic during cleanup.
+/// Frame states: 1 = in the `Drop` impl, `2 + k` = in step `k` (or element `k`).
 fn emitDropGlueFunction(
   env: &mut LowerCtxEnv,
   inst: &MonoInstance,
@@ -8011,7 +8396,8 @@ fn emitDropGlueFunction(
   const b0 := try f.newBlock();
   f.startBlock(b0);
 
-  // 1. Call `impl Drop for T` if present
+  // 1. `impl Drop for T`, if present
+  dropImplId := NO_MONO_ID;
   if (env.traitEnv.wellKnown.traitDrop.isValid()) {
     dropMethodDef := DefId.invalid();
     if let .Some(tr) = env.traitEnv.getTrait(env.traitEnv.wellKnown.traitDrop) {
@@ -8035,46 +8421,30 @@ fn emitDropGlueFunction(
       );
       if (res.defId.isValid() && !res.defId.equals(dropMethodDef)) {
         if let .Some(mId) = env.mono.lookupInstance(res.kind, res.defId, res.args, res.selfTy) {
-          dArgs: [1]u64 = { ptrArg };
-          _ := try f.call(env.mono.instance(mId).symbol.asBytes(), dArgs[..], Kind.unit());
+          dropImplId = mId;
         }
       }
     }
   }
 
-  // 2. Drop inner fields / elements
+  // 2. The fields / elements: a sequence of steps, one sequence per enum variant, or an array.
+  steps := Vec<GlueStep>.new(env.a);
+  isEnum := false;
+  varStart := Vec<usize>.new(env.a);
+  varDiscr := Vec<u64>.new(env.a);
+  arrCount := 0u64;
+  arrStride := 0u64;
+  arrGlue := NO_MONO_ID;
   const tn := *env.types.node(ty);
   match tn.kind {
     TyKind.Array => {
       const si := arrayOrSliceInfo(env, ty);
       if (si.staticCount > 0u64) {
         const erasedElemTy := try eraseRegionsInTy(env.a, env.types, si.elemTy);
-        if let .Some(_) = env.mono.lookupDropGlue(erasedElemTy) {
-          const bLoop := try f.newBlock();
-          const bBody := try f.newBlock();
-          const bDone := try f.newBlock();
-          const wordK := Kind.integer(env.addrBits);
-          const pIdx := try f.addParameter(bLoop, wordK);
-          const c0 := try f.word(0u64);
-          const cCnt := try f.word(si.staticCount);
-          const c1 := try f.word(1u64);
-          const cStride := try f.word(si.stride);
-          initA: [1]u64 = { c0 };
-          _ := try f.jumpWith(bLoop, initA[..]);
-
-          f.startBlock(bLoop);
-          const more := try f.compare(Predicate.Ult, pIdx, cCnt);
-          _ := try f.branchIf(more, bBody, bDone);
-
-          f.startBlock(bBody);
-          const byteOff := try f.binary(Binary.Mul, pIdx, cStride);
-          const elemPtr := try f.indexed(ptrArg, byteOff);
-          _ := try emitDropFieldHelper(env, &mut f, si.elemTy, elemPtr);
-          const nextIdx := try f.binary(Binary.Add, pIdx, c1);
-          nextA: [1]u64 = { nextIdx };
-          _ := try f.jumpWith(bLoop, nextA[..]);
-
-          f.startBlock(bDone);
+        if let .Some(dgId) = env.mono.lookupDropGlue(erasedElemTy) {
+          arrGlue = dgId;
+          arrCount = si.staticCount;
+          arrStride = si.stride;
         }
       }
     },
@@ -8082,21 +8452,14 @@ fn emitDropGlueFunction(
       const elems := try Vec<TyId>.fromSlice(env.a, env.types.tyListSlice(tn.tyList));
       for (i: usize = 0; i < elems.len(); i++) {
         const fli := getStructOrTupleFieldLayout(env, ty, 0u32, @cast<u32>(i));
-        const fp := (fli.offset > 0u64) ? try f.offset(ptrArg, fli.offset) : ptrArg;
-        _ := try emitDropFieldHelper(env, &mut f, elems.asSlice()[i], fp);
+        _ := try pushGlueStep(env, &mut steps, elems.asSlice()[i], fli.offset);
       }
     },
     TyKind.Adt => {
-      if (tn.defId.equals(env.traitEnv.wellKnown.tyPhantomData)
-        || tn.defId.equals(env.traitEnv.wellKnown.tyManuallyDrop)
-        || tn.defId.equals(env.traitEnv.wellKnown.tyMaybeUninit)) {
-        _ := try f.ret(none());
-        _ := try f.finish();
-        expZero := (env.mono.cgus.len() > 1usize) ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
-        return .Ok(LoweredFunction { .function = f, .exported = expZero });
-      }
+      const skipFields := tn.defId.equals(env.traitEnv.wellKnown.tyPhantomData)
+      || tn.defId.equals(env.traitEnv.wellKnown.tyManuallyDrop)
+      || tn.defId.equals(env.traitEnv.wellKnown.tyMaybeUninit);
       isStruct := false;
-      isEnum := false;
       varCount := 0usize;
       structFieldCount := 0usize;
       if let .Some(adt) = env.adts.get(tn.defId) {
@@ -8108,6 +8471,10 @@ fn emitDropGlueFunction(
           varCount = adt.variants.len();
         }
       }
+      if (skipFields) {
+        isStruct = false;
+        isEnum = false;
+      }
       if (isStruct) {
         for (fi: usize = 0; fi < structFieldCount; fi++) {
           const fli := getStructOrTupleFieldLayout(env, ty, 0u32, @cast<u32>(fi));
@@ -8116,33 +8483,20 @@ fn emitDropGlueFunction(
             rawFTy = adt.variants.asSlice()[0].fields.asSlice()[fi].ty;
           }
           const fTy := (fli.ty != NO_TY) ? fli.ty : try substTy(env.a, env.types, rawFTy, tn.args);
-          const fp := (fli.offset > 0u64) ? try f.offset(ptrArg, fli.offset) : ptrArg;
-          _ := try emitDropFieldHelper(env, &mut f, fTy, fp);
+          _ := try pushGlueStep(env, &mut steps, fTy, fli.offset);
         }
-      } else if (isEnum && varCount > 0usize) {
-        const discr := try emitReadDiscriminant(env, &mut f, ty, ptrArg, Kind.integer(64));
-        const bDone := try f.newBlock();
-        swCases := Vec<u64>.new(env.a);
-        varBlks := Vec<usize>.new(env.a);
+      } else if (isEnum) {
         for (vi: usize = 0; vi < varCount; vi++) {
-          const vb := try f.newBlock();
-          try varBlks.push(vb);
+          try varStart.push(steps.len());
           discrVal := @cast<u64>(vi);
+          vfCount := 0usize;
           if let .Some(adt) = env.adts.get(tn.defId) {
             if (adt.variants.asSlice()[vi].hasExplicitDiscr) {
               discrVal = adt.variants.asSlice()[vi].discrLo;
             }
-          }
-          try swCases.push(discrVal);
-          try swCases.push(@cast<u64>(vb));
-        }
-        _ := try f.switchOn(discr, swCases.asSlice(), bDone);
-        for (vi: usize = 0; vi < varCount; vi++) {
-          f.startBlock(varBlks.asSlice()[vi]);
-          vfCount := 0usize;
-          if let .Some(adt) = env.adts.get(tn.defId) {
             vfCount = adt.variants.asSlice()[vi].fields.len();
           }
+          try varDiscr.push(discrVal);
           for (fi: usize = 0; fi < vfCount; fi++) {
             const fli := getStructOrTupleFieldLayout(env, ty, @cast<u32>(vi), @cast<u32>(fi));
             rawFTy := NO_TY;
@@ -8150,12 +8504,11 @@ fn emitDropGlueFunction(
               rawFTy = adt.variants.asSlice()[vi].fields.asSlice()[fi].ty;
             }
             const fTy := (fli.ty != NO_TY) ? fli.ty : try substTy(env.a, env.types, rawFTy, tn.args);
-            const fp := (fli.offset > 0u64) ? try f.offset(ptrArg, fli.offset) : ptrArg;
-            _ := try emitDropFieldHelper(env, &mut f, fTy, fp);
+            _ := try pushGlueStep(env, &mut steps, fTy, fli.offset);
           }
-          _ := try f.jump(bDone);
         }
-        f.startBlock(bDone);
+        try varStart.push(steps.len());
+        isEnum = varCount > 0usize;
       }
     },
     TyKind.Closure => {
@@ -8171,8 +8524,7 @@ fn emitDropGlueFunction(
         if (!isByRef) {
           const fli := getStructOrTupleFieldLayout(env, ty, 0u32, @cast<u32>(fi));
           if (fli.ty != NO_TY) {
-            const fp := (fli.offset > 0u64) ? try f.offset(ptrArg, fli.offset) : ptrArg;
-            _ := try emitDropFieldHelper(env, &mut f, fli.ty, fp);
+            _ := try pushGlueStep(env, &mut steps, fli.ty, fli.offset);
           }
         }
       }
@@ -8180,8 +8532,141 @@ fn emitDropGlueFunction(
     _ => {},
   };
 
+  // 3. Keep a frame if a drop that can panic has more drops after it.
+  const st := steps.asSlice();
+  const hasFieldDrops := st.len > 0usize || arrGlue != NO_MONO_ID;
+  needsFrame := dropImplId != NO_MONO_ID && env.mono.instance(dropImplId).mayUnwind && hasFieldDrops;
+  if (arrGlue != NO_MONO_ID && arrCount > 1u64 && env.mono.instance(arrGlue).mayUnwind) {
+    needsFrame = true;
+  }
+  for (k: usize = 0; k < st.len && !needsFrame; k++) {
+    lastInSeq := k + 1usize == st.len;
+    if (isEnum) {
+      for (vi: usize = 0; vi + 1usize < varStart.len(); vi++) {
+        if (varStart.asSlice()[vi + 1usize] == k + 1usize) { lastInSeq = true; }
+      }
+    }
+    if (!lastInSeq && env.mono.instance(st[k].glueId).mayUnwind) {
+      needsFrame = true;
+    }
+  }
+  if (!glueFramesEnabled(env)) {
+    needsFrame = false;
+  }
+  cleanupSym := ByteBuf.new(env.a);
+  frame := none();
+  if (needsFrame) {
+    cleanupSym = try ByteBuf.fromSlice(env.a, inst.symbol.asBytes());
+    try cleanupSym.pushStr("__unwind_cleanup");
+    frame = try emitGlueFramePush(env, &mut f, cleanupSym.asBytes(), ptrArg, none());
+  }
+
+  if (dropImplId != NO_MONO_ID) {
+    _ := try emitGlueFrameState(env, &mut f, frame, 1u64);
+    dArgs: [1]u64 = { ptrArg };
+    _ := try f.call(env.mono.instance(dropImplId).symbol.asBytes(), dArgs[..], Kind.unit());
+  }
+  if (arrGlue != NO_MONO_ID) {
+    const c0 := try f.word(0u64);
+    const cCnt := try f.word(arrCount);
+    _ := try emitElemDropLoop(env, &mut f, env.mono.instance(arrGlue).symbol.asBytes(), ptrArg, c0, cCnt, arrStride, frame);
+  } else if (isEnum) {
+    const discr := try emitReadDiscriminant(env, &mut f, ty, ptrArg, Kind.integer(64));
+    const bDone := try f.newBlock();
+    swCases := Vec<u64>.new(env.a);
+    varBlks := Vec<usize>.new(env.a);
+    const nVar := varDiscr.len();
+    for (vi: usize = 0; vi < nVar; vi++) {
+      const vb := try f.newBlock();
+      try varBlks.push(vb);
+      try swCases.push(varDiscr.asSlice()[vi]);
+      try swCases.push(@cast<u64>(vb));
+    }
+    _ := try f.switchOn(discr, swCases.asSlice(), bDone);
+    for (vi: usize = 0; vi < nVar; vi++) {
+      f.startBlock(varBlks.asSlice()[vi]);
+      for (k: usize = varStart.asSlice()[vi]; k < varStart.asSlice()[vi + 1usize]; k++) {
+        _ := try emitGlueFrameState(env, &mut f, frame, 2u64 + @cast<u64>(k));
+        _ := try emitGlueStepCall(env, &mut f, ptrArg, st[k]);
+      }
+      _ := try f.jump(bDone);
+    }
+    f.startBlock(bDone);
+  } else {
+    for (k: usize = 0; k < st.len; k++) {
+      _ := try emitGlueFrameState(env, &mut f, frame, 2u64 + @cast<u64>(k));
+      _ := try emitGlueStepCall(env, &mut f, ptrArg, st[k]);
+    }
+  }
+  if (needsFrame) {
+    _ := try emitGlueFramePop(env, &mut f, frame);
+  }
   _ := try f.ret(none());
   _ := try f.finish();
+
+  // 4. The frame's cleanup: the drops after the one that panicked.
+  if (needsFrame) {
+    if (arrGlue != NO_MONO_ID) {
+      _ := try emitElemLoopCleanupFn(env, cleanupSym.asBytes(), env.mono.instance(arrGlue).symbol.asBytes(), arrStride, arrCount);
+    } else {
+      cf := try SsaFunction.make(env.a, cleanupSym.asBytes(), env.addrBits);
+      cf.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+      const frameArg := try cf.argument(Kind.address(env.addrBits));
+      cf.setResult(Kind.unit());
+      const cb0 := try cf.newBlock();
+      const bRet := try cf.newBlock();
+      stepBlks := Vec<usize>.new(env.a);
+      for (k: usize = 0; k < st.len; k++) {
+        try stepBlks.push(try cf.newBlock());
+      }
+      const bAll := isEnum ? try cf.newBlock() : ((st.len > 0usize) ? stepBlks.asSlice()[0] : bRet);
+      cf.startBlock(cb0);
+      const pb := env.ptrBytes;
+      const state := try cf.load(Kind.integer(env.addrBits), frameArg, 2u64 * pb, @cast<usize>(pb));
+      const base := try cf.load(Kind.address(env.addrBits), frameArg, 3u64 * pb, @cast<usize>(pb));
+      cases := Vec<u64>.new(env.a);
+      try cases.push(1u64);
+      try cases.push(@cast<u64>(bAll));
+      for (k: usize = 0; k < st.len; k++) {
+        nextBlk := (k + 1usize < st.len) ? stepBlks.asSlice()[k + 1usize] : bRet;
+        if (isEnum) {
+          for (vi: usize = 0; vi + 1usize < varStart.len(); vi++) {
+            if (varStart.asSlice()[vi + 1usize] == k + 1usize) { nextBlk = bRet; }
+          }
+        }
+        try cases.push(2u64 + @cast<u64>(k));
+        try cases.push(@cast<u64>(nextBlk));
+      }
+      _ := try cf.switchOn(state, cases.asSlice(), bRet);
+      if (isEnum) {
+        cf.startBlock(bAll);
+        const discr := try emitReadDiscriminant(env, &mut cf, ty, base, Kind.integer(64));
+        vCases := Vec<u64>.new(env.a);
+        for (vi: usize = 0; vi < varDiscr.len(); vi++) {
+          const vs := varStart.asSlice()[vi];
+          const firstBlk := (vs < varStart.asSlice()[vi + 1usize]) ? stepBlks.asSlice()[vs] : bRet;
+          try vCases.push(varDiscr.asSlice()[vi]);
+          try vCases.push(@cast<u64>(firstBlk));
+        }
+        _ := try cf.switchOn(discr, vCases.asSlice(), bRet);
+      }
+      for (k: usize = 0; k < st.len; k++) {
+        cf.startBlock(stepBlks.asSlice()[k]);
+        _ := try emitGlueStepCall(env, &mut cf, base, st[k]);
+        nextBlk := (k + 1usize < st.len) ? stepBlks.asSlice()[k + 1usize] : bRet;
+        if (isEnum) {
+          for (vi: usize = 0; vi + 1usize < varStart.len(); vi++) {
+            if (varStart.asSlice()[vi + 1usize] == k + 1usize) { nextBlk = bRet; }
+          }
+        }
+        _ := try cf.jump(nextBlk);
+      }
+      cf.startBlock(bRet);
+      _ := try cf.ret(none());
+      _ := try cf.finish();
+      try env.auxFunctions.push(LoweredFunction { .function = cf, .exported = ByteBuf.new(env.a) });
+    }
+  }
   expDg := (env.mono.cgus.len() > 1usize) ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
   return .Ok(LoweredFunction { .function = f, .exported = expDg });
 }
@@ -10024,7 +10509,7 @@ test "rust.lower_ssa compiles & executes Drop cleanup across unwind + intrinsics
   "struct Guard { tag: i32 }\n"
   "impl Drop for Guard { fn drop(&mut self) {} }\n"
   "extern \"C\" {\n"
-  "  fn __vel_rust_catch_unwind(fn_ptr: extern \"C\" fn(*mut u8), data: *mut u8, out: *mut u8) -> i32;\n"
+  "  fn __vel_rust_catch_unwind(fn_ptr: extern \"C-unwind\" fn(*mut u8), data: *mut u8, out: *mut u8) -> i32;\n"
   "  fn __vel_rust_start_panic(p: *const u8, pl: usize, f: *const u8, fl: usize, l: u32, c: u32) -> !;\n"
   "}\n"
   "extern \"rust-intrinsic\" {\n"
@@ -10032,7 +10517,7 @@ test "rust.lower_ssa compiles & executes Drop cleanup across unwind + intrinsics
   "  fn bswap<T>(x: T) -> T;\n"
   "  fn size_of<T>() -> usize;\n"
   "}\n"
-  "extern \"C\" fn panicking_fn(_d: *mut u8) {}\n"
+  "extern \"C-unwind\" fn panicking_fn(_d: *mut u8) {}\n"
   "#[test] fn test_pass() {}\n"
   "#[test] #[should_panic(expected = \"out of bounds\")] fn test_fail_expected() {}\n"
   "fn main() -> i32 { 0 }\n";
@@ -10610,9 +11095,9 @@ test "rust.lower_ssa end-to-end mir_build+borrowck pipeline executes closures, t
   "struct Guard { tag: i32 }\n"
   "impl Drop for Guard { fn drop(&mut self) { unsafe { LOG = LOG * 10 + self.tag; } } }\n"
   "extern \"C\" {\n"
-  "  fn __vel_rust_catch_unwind(fn_ptr: extern \"C\" fn(*mut u8), data: *mut u8, out: *mut u8) -> i32;\n"
+  "  fn __vel_rust_catch_unwind(fn_ptr: extern \"C-unwind\" fn(*mut u8), data: *mut u8, out: *mut u8) -> i32;\n"
   "}\n"
-  "extern \"C\" fn cond_unwind(_d: *mut u8) {\n"
+  "extern \"C-unwind\" fn cond_unwind(_d: *mut u8) {\n"
   "  let g1 = Guard { tag: 1 };\n"
   "  let g2 = Guard { tag: 2 };\n"
   "  if true {\n"

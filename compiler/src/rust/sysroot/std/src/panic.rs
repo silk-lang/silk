@@ -31,12 +31,23 @@ extern "C" {
         col: u32,
     ) -> !;
     fn __vel_rust_catch_unwind(
-        fn_ptr: extern "C" fn(*mut u8),
+        fn_ptr: extern "C-unwind" fn(*mut u8),
         data_ptr: *mut u8,
         payload_out: *mut u8,
     ) -> c_int;
     fn __vel_rust_set_panic_hook(hook: Option<extern "C" fn(*const VelPanicInfo)>);
+    fn __vel_rust_set_check_hook(hook: Option<CheckPanicFn>);
 }
+
+/// Receives the panics of compiler-inserted checks from the runtime's `__vel_rust_check_panic`:
+/// `(kind, msg_ptr, msg_len, file_ptr, file_len, line, col, index, len)`.
+type CheckPanicFn =
+    extern "C-unwind" fn(u32, *const u8, usize, *const u8, usize, u32, u32, usize, usize) -> !;
+
+/// `__vel_rust_check_panic` kinds besides a message panic (0): a bounds check (`index`, `len`),
+/// and a panic that must not unwind (escaping a function that cannot unwind, or a cleanup).
+const CHECK_PANIC_BOUNDS: u32 = 1;
+const CHECK_PANIC_NOUNWIND: u32 = 2;
 
 struct TlsPanicState {
     depth: usize,
@@ -336,6 +347,73 @@ fn begin_unwind_boxed(
     }
 }
 
+#[cold]
+#[inline(never)]
+extern "C-unwind" fn check_panic_entry(
+    kind: u32,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+    index: usize,
+    len: usize,
+) -> ! {
+    let (msg, file): (&'static str, &'static str) = unsafe {
+        (
+            core::str::from_utf8_unchecked(core::slice::from_raw_parts(msg_ptr, msg_len)),
+            core::str::from_utf8_unchecked(core::slice::from_raw_parts(file_ptr, file_len)),
+        )
+    };
+    let loc = check_location(file, line, col);
+    let boxed: Box<dyn Any + Send> = if kind == CHECK_PANIC_BOUNDS {
+        box_any_send(alloc_crate::format!(
+            "index out of bounds: the len is {} but the index is {}",
+            len, index
+        ))
+    } else {
+        box_any_send(msg)
+    };
+    let can_unwind = kind != CHECK_PANIC_NOUNWIND;
+    let hook_invoked = invoke_custom_hook(&*boxed, Some(&loc), can_unwind);
+    if !hook_invoked {
+        let hook_info = PanicHookInfo {
+            payload: &*boxed,
+            location: Some(&loc),
+            can_unwind,
+        };
+        default_panic_hook(&hook_info);
+    }
+    if !can_unwind {
+        abort_non_unwinding();
+    }
+    begin_unwind_boxed(boxed, file, line, col)
+}
+
+#[cfg(vel_rustc)]
+fn check_location(file: &'static str, line: u32, col: u32) -> Location<'static> {
+    Location::internal_constructor(file, line, col)
+}
+
+#[cfg(not(vel_rustc))]
+fn check_location(_file: &'static str, _line: u32, _col: u32) -> Location<'static> {
+    *Location::caller()
+}
+
+fn abort_non_unwinding() -> ! {
+    crate::eprint!("thread caused non-unwinding panic. aborting.\n");
+    crate::process::abort()
+}
+
+/// Routes the panics of compiler-inserted checks through the panic hook and payload machinery.
+#[doc(hidden)]
+pub fn __vel_install_check_hook() {
+    unsafe {
+        __vel_rust_set_check_hook(Some(check_panic_entry));
+    }
+}
+
 #[doc(hidden)]
 #[inline(never)]
 pub fn __vel_take_caught_panic_payload(ptr: *const u8, len: usize) -> Box<dyn Any + Send> {
@@ -360,7 +438,7 @@ pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> crate::thread::Re
         res: MaybeUninit<R>,
     }
 
-    extern "C" fn trampoline<F: FnOnce() -> R, R>(data_ptr: *mut u8) {
+    extern "C-unwind" fn trampoline<F: FnOnce() -> R, R>(data_ptr: *mut u8) {
         unsafe {
             let data = &mut *(data_ptr as *mut CatchData<F, R>);
             let f = ManuallyDrop::take(&mut data.f);
@@ -416,7 +494,7 @@ pub extern "Rust" fn rust_begin_unwind(info: &core::panic::PanicInfo<'_>) -> ! {
         default_panic_hook(&hook_info);
     }
     if !can_unwind {
-        crate::process::abort();
+        abort_non_unwinding();
     }
     begin_unwind_boxed(boxed, file, line, col)
 }
