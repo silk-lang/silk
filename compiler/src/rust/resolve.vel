@@ -318,6 +318,8 @@ pub owned struct LexicalRib {
   pub kind: RibKind,
   pub modIdx: u32,
   pub entries: Vec<RibEntry>,
+  /// Traits a block imports as `use Trait as _`.
+  pub underscoreTraits: Vec<DefId>,
 };
 
 /// Resolution output map consumed by HIR lowering, type checking, CTFE, and MIR lowering.
@@ -338,9 +340,17 @@ pub owned struct ResMap {
   pub locals: Vec<LocalBinding>,
   pub labels: Vec<LabelBinding>,
   pub defs: Vec<LocalDefInfo>,
+  /// For each method call, field and path expression, the index of the set of traits in scope there
+  /// (rustc's `trait_map`), or `NO_TRAIT_SCOPE`.
+  pub exprTraitScope: Vec<u32>,
+  pub traitScopePool: Vec<DefId>,
+  pub traitScopeStarts: Vec<u32>,
   pub noStd: bool,
   pub noCore: bool,
 };
+
+/// No trait scope was recorded for an expression; every trait counts as in scope.
+pub const NO_TRAIT_SCOPE: u32 = 0xFFFFFFFFu32;
 
 fn fillDefIds(v: &mut Vec<DefId>, count: usize) -> Result<bool, AllocError> {
   try v.reserve(count);
@@ -385,6 +395,9 @@ impl ResMap {
       .locals = Vec<LocalBinding>.new(a),
       .labels = Vec<LabelBinding>.new(a),
       .defs = Vec<LocalDefInfo>.new(a),
+      .exprTraitScope = Vec<u32>.new(a),
+      .traitScopePool = Vec<DefId>.new(a),
+      .traitScopeStarts = Vec<u32>.new(a),
       .noStd = false,
       .noCore = false,
     };
@@ -400,6 +413,8 @@ impl ResMap {
     _ := try fillResErr(&mut out.pathRes, arena.paths.len());
     _ := try fillResErr(&mut out.macroCallRes, arena.macroCalls.len());
     _ := try fillU32Sentinels(&mut out.patLocalIds, arena.pats.len(), NO_LOCAL_ID);
+    _ := try fillU32Sentinels(&mut out.exprTraitScope, arena.exprs.len(), NO_TRAIT_SCOPE);
+    try out.traitScopeStarts.push(0u32);
     return .Ok(out);
   }
 
@@ -464,6 +479,51 @@ impl ResMap {
     if (idx < self.pathRes.len()) {
       self.pathRes.asMutSlice()[idx] = res;
     }
+  }
+
+  /// The traits in scope at expression `eId`, if resolution recorded them.
+  pub fn traitScopeOf(self: &Self, eId: ast.ExprId) -> Option<&[DefId]> {
+    const idx := @cast<usize>(eId);
+    if (idx >= self.exprTraitScope.len()) {
+      return .None;
+    }
+    const sIdx := @cast<usize>(self.exprTraitScope.asSlice()[idx]);
+    if (sIdx + 1usize >= self.traitScopeStarts.len()) {
+      return .None;
+    }
+    const lo := @cast<usize>(self.traitScopeStarts.asSlice()[sIdx]);
+    const hi := @cast<usize>(self.traitScopeStarts.asSlice()[sIdx + 1usize]);
+    return .Some(self.traitScopePool.asSlice()[lo..hi]);
+  }
+
+  /// Records `traits` as the set in scope at `eId`, reusing the last set when it is the same.
+  fn recordTraitScope(self: &mut Self, eId: ast.ExprId, traits: &[DefId]) -> Result<bool, AllocError> {
+    const idx := @cast<usize>(eId);
+    if (idx >= self.exprTraitScope.len()) {
+      return .Ok(false);
+    }
+    const nSets := self.traitScopeStarts.len() - 1usize;
+    if (nSets > 0usize) {
+      const lo := @cast<usize>(self.traitScopeStarts.asSlice()[nSets - 1usize]);
+      const hi := @cast<usize>(self.traitScopeStarts.asSlice()[nSets]);
+      if (hi - lo == traits.len) {
+        same := true;
+        for (i: usize = 0; i < traits.len; i++) {
+          if (!self.traitScopePool.asSlice()[lo + i].equals(traits[i])) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          self.exprTraitScope.asMutSlice()[idx] = @cast<u32>(nSets - 1usize);
+          return .Ok(true);
+        }
+      }
+    }
+    try self.traitScopePool.pushSlice(traits);
+    try self.traitScopeStarts.push(@cast<u32>(self.traitScopePool.len()));
+    self.exprTraitScope.asMutSlice()[idx] = @cast<u32>(nSets);
+    return .Ok(true);
   }
 
   fn setExprRes(self: &mut Self, eId: ast.ExprId, res: Res) {
@@ -601,6 +661,14 @@ pub owned struct Resolver {
   pub ribs: Vec<LexicalRib>,
   pub currentSelfDef: DefId,
   pub currentSelfIsImpl: bool,
+  /// The trait of the impl whose items are being resolved; it is in scope there.
+  pub currentImplTrait: DefId,
+  /// Traits imported as `use Trait as _`, by module: in scope there but bound to no name.
+  underscoreTraitMods: Vec<u32>,
+  underscoreTraitDefs: Vec<DefId>,
+  /// The traits of the prelude, once computed.
+  preludeTraits: Vec<DefId>,
+  preludeTraitsDone: bool,
   /// What the next resolved path names, for its missing-name error: `PATH_KIND_TRAIT` or `PATH_KIND_STRUCT`.
   pub pathKind: u8,
   /// `ribs.len()` when each enclosing closure body began: labels outside it are unreachable (E0767).
@@ -771,6 +839,11 @@ impl Resolver {
       .ribs = Vec<LexicalRib>.new(a),
       .currentSelfDef = DefId.invalid(),
       .currentSelfIsImpl = false,
+      .currentImplTrait = DefId.invalid(),
+      .underscoreTraitMods = Vec<u32>.new(a),
+      .underscoreTraitDefs = Vec<DefId>.new(a),
+      .preludeTraits = Vec<DefId>.new(a),
+      .preludeTraitsDone = false,
       .pathKind = PATH_KIND_PLAIN,
       .closureRibStarts = Vec<usize>.new(a),
       .barrierIsConstItem = Vec<bool>.new(a),
@@ -971,6 +1044,18 @@ impl Resolver {
     interner: &IdentInterner,
     b: ModBinding,
   ) -> Result<bool, AllocError> {
+    if (b.name == interner.wk.kwUnderscore && b.ns == Namespace.TypeNS
+      && (b.kind == DefKind.Trait || b.kind == DefKind.TraitAlias)) {
+      const um := self.underscoreTraitMods.asSlice();
+      for (i: usize = 0; i < um.len; i++) {
+        if (um[i] == b.modIdx && self.underscoreTraitDefs.asSlice()[i].equals(b.defId)) {
+          return .Ok(false);
+        }
+      }
+      try self.underscoreTraitMods.push(b.modIdx);
+      try self.underscoreTraitDefs.push(b.defId);
+      return .Ok(true);
+    }
     if (b.name == NO_SYMBOL || b.name == interner.wk.kwUnderscore) {
       return .Ok(false);
     }
@@ -1035,6 +1120,7 @@ impl Resolver {
       .kind = kind,
       .modIdx = modIdx,
       .entries = Vec<RibEntry>.new(self._alloc),
+      .underscoreTraits = Vec<DefId>.new(self._alloc),
     });
     return .Ok(true);
   }
@@ -1923,6 +2009,30 @@ fn declareFieldDefs(
   return .Ok(true);
 }
 
+/// Visibility of a tuple struct's constructor: like rustc, the narrowest of the struct's and its
+/// fields' visibilities (`pub struct S(i32)` has a constructor private to its module).
+fn ctorVisFromFields(r: &Resolver, resMap: &ResMap, vis: ResolvedVis, structDefIdx: u32) -> ResolvedVis {
+  cur := vis;
+  const ds := resMap.defs.asSlice();
+  for (i: usize = @cast<usize>(structDefIdx) + 1usize; i < ds.len; i++) {
+    if (ds[i].kind != DefKind.Field || ds[i].parentDefIdx != structDefIdx) {
+      continue;
+    }
+    const fv := ds[i].vis;
+    if (fv.kind == ResolvedVisKind.VisPublic) {
+      continue;
+    }
+    if (cur.kind == ResolvedVisKind.VisPublic || cur.kind == ResolvedVisKind.VisCrate) {
+      if (fv.kind != ResolvedVisKind.VisCrate) { cur = fv; }
+      continue;
+    }
+    if (fv.kind != ResolvedVisKind.VisCrate && r.isModDescendantOrSelf(fv.scopeModIdx, cur.scopeModIdx)) {
+      cur = fv;
+    }
+  }
+  return cur;
+}
+
 fn declareItemAssocItems(
   r: &mut Resolver,
   arena: &ast.AstArena,
@@ -2384,12 +2494,13 @@ fn resolveItemDecl(
       });
       _ := try declareFieldDefs(r, arena, tokens, interner, cfgEnv, diags, resMap, modIdx, dIdx, fields);
       if (kind == ast.VariantDataKind.Unit || kind == ast.VariantDataKind.Tuple) {
+        const ctorVis := ctorVisFromFields(r, resMap, vis, dIdx);
         const cIdx := try resMap.allocDef(LocalDefInfo {
           .defIdx = 0,
           .parentDefIdx = dIdx,
           .modIdx = modIdx,
           .kind = DefKind.Ctor,
-          .vis = vis,
+          .vis = ctorVis,
           .name = name,
           .itemId = itemId,
           .assocItemId = ast.NO_ID,
@@ -2404,7 +2515,7 @@ fn resolveItemDecl(
           .name = name,
           .kind = DefKind.Ctor,
           .defId = DefId.local(cIdx),
-          .vis = vis,
+          .vis = ctorVis,
           .isGlob = false,
           .isImport = false,
           .isAmbiguous = false,
@@ -4923,6 +5034,99 @@ fn resolveExprListRange(
   return .Ok(true);
 }
 
+fn pushTraitOnce(v: &mut Vec<DefId>, d: DefId) -> Result<bool, AllocError> {
+  const sl := v.asSlice();
+  for (i: usize = 0; i < sl.len; i++) {
+    if (sl[i].equals(d)) {
+      return .Ok(false);
+    }
+  }
+  try v.push(d);
+  return .Ok(true);
+}
+
+/// The traits of the prelude (the crate's own `#[prelude_import]` module and the extern prelude).
+fn ensurePreludeTraits(r: &mut Resolver) -> Result<bool, AllocError> {
+  if (r.preludeTraitsDone) {
+    return .Ok(true);
+  }
+  r.preludeTraitsDone = true;
+  ts := Vec<DefId>.new(r._alloc);
+  if (r.localPreludeModIdx != NO_MOD_IDX && @cast<usize>(r.localPreludeModIdx) < r.mods.len()) {
+    const bIdxs := r.mods.asSlice()[@cast<usize>(r.localPreludeModIdx)].bindings.asSlice();
+    for (bi: usize = 0; bi < bIdxs.len; bi++) {
+      const b := r.bindings.asSlice()[@cast<usize>(bIdxs[bi])];
+      if (b.ns == Namespace.TypeNS && (b.kind == DefKind.Trait || b.kind == DefKind.TraitAlias)) {
+        _ := try pushTraitOnce(&mut ts, b.defId);
+      }
+    }
+  }
+  if (!r.noCore && r.externPreludeCrate != NO_CRATE && r.externPreludeModIdx != NO_META_IDX) {
+    if let .Some(ec) = r.getExternCrate(r.externPreludeCrate) {
+      const expIdxs := ec.meta.modExports(r.externPreludeModIdx);
+      const dirsSl := ec.meta.dirEntries.asSlice();
+      for (ei: usize = 0; ei < expIdxs.len; ei++) {
+        const d := dirsSl[@cast<usize>(expIdxs[ei])];
+        if (d.ns == Namespace.TypeNS && d.vis.isPublic() && (d.kind == DefKind.Trait || d.kind == DefKind.TraitAlias)) {
+          _ := try pushTraitOnce(&mut ts, remapExternDefId(r.externPreludeCrate, d.targetDef));
+        }
+      }
+    }
+  }
+  r.preludeTraits = ts;
+  return .Ok(true);
+}
+
+/// Records the traits in scope at `exprId` (rustc's `traits_in_scope`): those of the enclosing
+/// blocks and module (named, glob or `_` imports and definitions), the trait of the enclosing
+/// impl, and the prelude's.
+fn recordTraitsInScope(r: &mut Resolver, resMap: &mut ResMap, fromModIdx: u32, exprId: ast.ExprId) -> Result<bool, AllocError> {
+  _ := try ensurePreludeTraits(r);
+  ts := Vec<DefId>.new(r._alloc);
+  const nRibs := r.ribs.len();
+  for (k: usize = 0; k < nRibs; k++) {
+    const rib := &r.ribs.asSlice()[nRibs - 1usize - k];
+    if (rib.kind != RibKind.RibBlockItems) { continue; }
+    const ents := rib.entries.asSlice();
+    for (ei: usize = 0; ei < ents.len; ei++) {
+      const e := ents[ei];
+      if (e.isLifetime || e.isLabel || e.ns != Namespace.TypeNS) { continue; }
+      if let .Def { kind, defId } = e.res {
+        if (kind == DefKind.Trait || kind == DefKind.TraitAlias) {
+          _ := try pushTraitOnce(&mut ts, defId);
+        }
+      }
+    }
+    const us := rib.underscoreTraits.asSlice();
+    for (ui: usize = 0; ui < us.len; ui++) {
+      _ := try pushTraitOnce(&mut ts, us[ui]);
+    }
+  }
+  if (@cast<usize>(fromModIdx) < r.mods.len()) {
+    const bIdxs := r.mods.asSlice()[@cast<usize>(fromModIdx)].bindings.asSlice();
+    for (bi: usize = 0; bi < bIdxs.len; bi++) {
+      const b := r.bindings.asSlice()[@cast<usize>(bIdxs[bi])];
+      if (b.ns == Namespace.TypeNS && (b.kind == DefKind.Trait || b.kind == DefKind.TraitAlias)) {
+        _ := try pushTraitOnce(&mut ts, b.defId);
+      }
+    }
+  }
+  const um := r.underscoreTraitMods.asSlice();
+  for (i: usize = 0; i < um.len; i++) {
+    if (um[i] == fromModIdx) {
+      _ := try pushTraitOnce(&mut ts, r.underscoreTraitDefs.asSlice()[i]);
+    }
+  }
+  if (r.currentImplTrait.isValid()) {
+    _ := try pushTraitOnce(&mut ts, r.currentImplTrait);
+  }
+  const pts := r.preludeTraits.asSlice();
+  for (i: usize = 0; i < pts.len; i++) {
+    _ := try pushTraitOnce(&mut ts, pts[i]);
+  }
+  return resMap.recordTraitScope(exprId, ts.asSlice());
+}
+
 fn resolveExpr(
   r: &mut Resolver,
   arena: &ast.AstArena,
@@ -4943,6 +5147,12 @@ fn resolveExpr(
     .Path(pId) => {
       const res := try resolvePathNode(r, arena, tokens, interner, diags, resMap, fromModIdx, pId, Namespace.ValueNS, true, true);
       resMap.setExprRes(exprId, res);
+      if (pId != ast.NO_ID) {
+        const pth := arena.paths.asSlice()[@cast<usize>(pId)];
+        if (arena.pathSegList(pth.segs).len > 1usize || pth.qself != ast.NO_ID) {
+          _ := try recordTraitsInScope(r, resMap, fromModIdx, exprId);
+        }
+      }
     },
     .Array { elems } => {
       _ := try resolveExprListRange(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, elems);
@@ -5005,6 +5215,7 @@ fn resolveExpr(
       _ := try resolveExprListRange(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, args);
     },
     .MethodCall { receiver, turbofish, args, .. } => {
+      _ := try recordTraitsInScope(r, resMap, fromModIdx, exprId);
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, receiver);
       const tfs := arena.genericArgList(turbofish);
       for (ti: usize = 0; ti < tfs.len; ti++) {
@@ -5018,6 +5229,7 @@ fn resolveExpr(
       _ := try resolveExprListRange(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, args);
     },
     .Field { base, .. } => {
+      _ := try recordTraitsInScope(r, resMap, fromModIdx, exprId);
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, base);
     },
     .Index { base, index } => {
@@ -5141,7 +5353,10 @@ fn resolveExpr(
       }
     },
     .ConstBlock { body } => {
+      // Like an array length, an inline `const { .. }` cannot read the enclosing fn's locals.
+      try r.constCtxRibStarts.push(r.ribs.len());
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, body);
+      _ := r.constCtxRibStarts.pop();
     },
     .AsyncBlock { body, .. } => {
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, body);
@@ -5297,6 +5512,14 @@ fn addBlockRibBinding(
   res: Res,
   span: Span,
 ) -> Result<bool, AllocError> {
+  if (name == interner.wk.kwUnderscore && ns == Namespace.TypeNS && r.ribs.len() > 0) {
+    if let .Def { kind, defId } = res {
+      if (kind == DefKind.Trait || kind == DefKind.TraitAlias) {
+        try r.ribs.asMutSlice()[r.ribs.len() - 1].underscoreTraits.push(defId);
+        return .Ok(true);
+      }
+    }
+  }
   if (name == NO_SYMBOL || name == interner.wk.kwUnderscore || r.ribs.len() == 0) {
     return .Ok(false);
   }
@@ -6348,9 +6571,16 @@ fn resolveItemBody(
       r.currentSelfDef = itDefId;
       r.currentSelfIsImpl = true;
       _ := try pushGenericParamsRib(r, arena, tokens, interner, diags, resMap, modIdx, itDefIdx, generics);
+      const oldImplTrait := r.currentImplTrait;
+      r.currentImplTrait = DefId.invalid();
       if (ofTrait != ast.NO_ID) {
         r.pathKind = PATH_KIND_TRAIT;
-        _ := try resolvePathNode(r, arena, tokens, interner, diags, resMap, modIdx, ofTrait, Namespace.TypeNS, true, true);
+        const trRes := try resolvePathNode(r, arena, tokens, interner, diags, resMap, modIdx, ofTrait, Namespace.TypeNS, true, true);
+        if let .Def { kind, defId } = trRes {
+          if (kind == DefKind.Trait) {
+            r.currentImplTrait = defId;
+          }
+        }
       }
       _ := try resolveTyAst(r, arena, tokens, interner, diags, resMap, modIdx, selfTy);
       const ais := arena.assocItemList(items);
@@ -6389,6 +6619,7 @@ fn resolveItemBody(
       r.popRib();
       r.currentSelfDef = oldSelf;
       r.currentSelfIsImpl = oldImpl;
+      r.currentImplTrait = oldImplTrait;
     },
     .MacroCall(mcId) => {
       if (mcId != ast.NO_ID) {

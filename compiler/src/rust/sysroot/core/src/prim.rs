@@ -987,6 +987,15 @@ mod vel_prim_impls {
                 impl Shr<$f> for $t { type Output = $t; #[inline] fn shr(self, rhs: $f) -> $t { self >> rhs } }
                 impl ShlAssign<$f> for $t { #[inline] fn shl_assign(&mut self, rhs: $f) { *self <<= rhs; } }
                 impl ShrAssign<$f> for $t { #[inline] fn shr_assign(&mut self, rhs: $f) { *self >>= rhs; } }
+                // rustc's `forward_ref_binop!` and `forward_ref_op_assign!` for shifts.
+                impl<'a> Shl<$f> for &'a $t { type Output = $t; #[inline] fn shl(self, rhs: $f) -> $t { *self << rhs } }
+                impl<'a> Shl<&'a $f> for $t { type Output = $t; #[inline] fn shl(self, rhs: &'a $f) -> $t { self << *rhs } }
+                impl<'a, 'b> Shl<&'a $f> for &'b $t { type Output = $t; #[inline] fn shl(self, rhs: &'a $f) -> $t { *self << *rhs } }
+                impl<'a> Shr<$f> for &'a $t { type Output = $t; #[inline] fn shr(self, rhs: $f) -> $t { *self >> rhs } }
+                impl<'a> Shr<&'a $f> for $t { type Output = $t; #[inline] fn shr(self, rhs: &'a $f) -> $t { self >> *rhs } }
+                impl<'a, 'b> Shr<&'a $f> for &'b $t { type Output = $t; #[inline] fn shr(self, rhs: &'a $f) -> $t { *self >> *rhs } }
+                impl<'a> ShlAssign<&'a $f> for $t { #[inline] fn shl_assign(&mut self, rhs: &'a $f) { *self <<= *rhs; } }
+                impl<'a> ShrAssign<&'a $f> for $t { #[inline] fn shr_assign(&mut self, rhs: &'a $f) { *self >>= *rhs; } }
             )*
         };
     }

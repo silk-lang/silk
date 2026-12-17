@@ -1366,6 +1366,20 @@ impl<T: ?Sized> Pointer for *const T {
     }
 }
 
+#[cfg(vel_rustc)]
+impl<F: crate::marker::FnPtr> Pointer for F {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Pointer::fmt(&self.addr(), f)
+    }
+}
+
+#[cfg(vel_rustc)]
+impl<F: crate::marker::FnPtr> Debug for F {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Pointer::fmt(&self.addr(), f)
+    }
+}
+
 impl<T: ?Sized> Pointer for *mut T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Pointer::fmt(&(*self as *const T), f)

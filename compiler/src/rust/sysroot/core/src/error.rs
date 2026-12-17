@@ -4,6 +4,11 @@ use crate::any::TypeId;
 use crate::fmt::{Debug, Display};
 use crate::option::Option::{self, None};
 
+// Negative impls are kept out of what rustc parses: it gates their syntax even when cfg'd out.
+#[cfg(vel_rustc)]
+#[path = "error_neg_vel.rs"]
+mod neg_imp;
+
 /// `Error` is a trait representing the basic expectations for error values.
 pub trait Error: Debug + Display {
     /// The lower-level source of this error, if any.

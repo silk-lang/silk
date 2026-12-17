@@ -1221,6 +1221,48 @@ impl<'a, T, P: FnMut(&T) -> bool> Iterator for SplitN<'a, T, P> {
     }
 }
 
+pub struct RSplit<'a, T: 'a, P> {
+    inner: Split<'a, T, P>,
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplit<'a, T, P> {
+    type Item = &'a [T];
+    #[inline]
+    fn next(&mut self) -> Option<&'a [T]> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for RSplit<'a, T, P> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        self.inner.next()
+    }
+}
+impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for RSplit<'a, T, P> {}
+
+pub struct RSplitN<'a, T: 'a, P> {
+    inner: Split<'a, T, P>,
+    count: usize,
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplitN<'a, T, P> {
+    type Item = &'a [T];
+    #[inline]
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.count == 0 || self.inner.finished {
+            return None;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            self.inner.finished = true;
+            Some(self.inner.v)
+        } else {
+            self.inner.next_back()
+        }
+    }
+}
+
 // --- Portable Slice Algorithm Functions (delegated to by `[T]` inherent methods under `vel_rustc` and tested directly under `rustc`) ---
 
 #[inline]
@@ -1437,6 +1479,34 @@ pub fn slice_split<T, P: FnMut(&T) -> bool>(s: &[T], pred: P) -> Split<'_, T, P>
         v: s,
         pred,
         finished: false,
+    }
+}
+
+#[inline]
+pub fn slice_rsplit<T, P: FnMut(&T) -> bool>(s: &[T], pred: P) -> RSplit<'_, T, P> {
+    RSplit {
+        inner: slice_split(s, pred),
+    }
+}
+
+#[inline]
+pub fn slice_rsplitn<T, P: FnMut(&T) -> bool>(s: &[T], n: usize, pred: P) -> RSplitN<'_, T, P> {
+    RSplitN {
+        inner: slice_split(s, pred),
+        count: n,
+    }
+}
+
+#[inline]
+#[cfg_attr(vel_rustc, track_caller)]
+pub fn slice_swap_with_slice<T>(s: &mut [T], other: &mut [T]) {
+    if s.len() != other.len() {
+        panic!("destination and source slices have different lengths");
+    }
+    let mut i = 0;
+    while i < s.len() {
+        mem::swap(&mut s[i], &mut other[i]);
+        i += 1;
     }
 }
 
@@ -1955,6 +2025,16 @@ impl<T> [T] {
     }
 
     #[inline]
+    pub fn rsplit<P: FnMut(&T) -> bool>(&self, pred: P) -> RSplit<'_, T, P> {
+        slice_rsplit(self, pred)
+    }
+
+    #[inline]
+    pub fn rsplitn<P: FnMut(&T) -> bool>(&self, n: usize, pred: P) -> RSplitN<'_, T, P> {
+        slice_rsplitn(self, n, pred)
+    }
+
+    #[inline]
     pub fn iter(&self) -> Iter<'_, T> {
         slice_iter(self)
     }
@@ -2086,6 +2166,12 @@ impl<T> [T] {
     #[cfg_attr(vel_rustc, track_caller)]
     pub fn swap(&mut self, a: usize, b: usize) {
         slice_swap(self, a, b)
+    }
+
+    #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
+    pub fn swap_with_slice(&mut self, other: &mut [T]) {
+        slice_swap_with_slice(self, other)
     }
 
     #[inline]

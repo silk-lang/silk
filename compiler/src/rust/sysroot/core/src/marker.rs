@@ -48,6 +48,15 @@ mod imp {
         type Metadata: Copy + Send + Sync + Ord + PartialOrd + Eq + PartialEq + Hash;
     }
 
+    /// Implemented by the compiler for every function pointer type.
+    #[lang = "fn_ptr_trait"]
+    pub trait FnPtr: Copy + Clone {
+        /// Returns the address of the function pointer.
+        fn addr(self) -> *const () {
+            unsafe { *(&self as *const Self as *const *const ()) }
+        }
+    }
+
     /// Marker trait indicating structural equality for pattern matching.
     pub trait StructuralPartialEq {}
 
@@ -208,7 +217,7 @@ mod neg_imp;
 
 #[cfg(vel_rustc)]
 pub use imp::{
-    Copy, DiscriminantKind, Freeze, PhantomData, PhantomPinned, Pointee, Send, Sized,
+    Copy, DiscriminantKind, Freeze, FnPtr, PhantomData, PhantomPinned, Pointee, Send, Sized,
     StructuralPartialEq, Sync, Unpin, Unsize,
 };
 

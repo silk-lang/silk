@@ -1340,6 +1340,27 @@ impl<'a> Iterator for SplitWhitespace<'a> {
     }
 }
 
+impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.s = str_trim_end(self.s);
+        if self.s.is_empty() {
+            return None;
+        }
+        let mut ci = Chars::new(self.s);
+        let mut pos = 0usize;
+        let mut start = 0usize;
+        while let Some(c) = ci.next() {
+            pos += crate::char::len_utf8(c);
+            if crate::char::is_whitespace(c) {
+                start = pos;
+            }
+        }
+        let (rest, tok) = str_split_at(self.s, start);
+        self.s = rest;
+        Some(tok)
+    }
+}
+
 pub struct SplitAsciiWhitespace<'a> {
     s: &'a str,
 }

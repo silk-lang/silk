@@ -107,8 +107,8 @@ pub const NO_MONO_ID: u32 = ~0u32;
 pub const VRMIR_MAGIC: u32 = 0x314D5256u32 ^ 0x10101010u32; // "FRV1" -> 0x215D4246
 /// Format version of `.vrmir` blobs; part of the sysroot cache key, so it also changes when the
 /// code of cached libraries changes ABI or meaning (3: `#[track_caller]` bodies take a `Location`;
-/// 4 and up: fixes to how patterns and `let` lower).
-pub const VRMIR_VERSION: u32 = 7u32;
+/// 4-7: fixes to how patterns and `let` lower, 8: Rust field order and aggregate clone shims).
+pub const VRMIR_VERSION: u32 = 8u32;
 
 /// Classification of one monomorphized codegen item.
 pub enum MonoItemKind : u8 {
@@ -118,6 +118,7 @@ pub enum MonoItemKind : u8 {
   /// `FnOnce::call_once` of a closure called through a vtable, which passes the closure's
   /// address: calls the body and drops a closure it only borrowed, as rustc's `call_once` shim does.
   ClosureOnceShim = 3,
+  CloneShim = 4,
 };
 
 /// Canonical, region-erased lookup key for a monomorphized function, drop glue, or shim.
@@ -308,6 +309,7 @@ pub owned struct MonoCrate {
   pub dropGlueByTy: HashMap<TyId, u32>,
   pub staticByDef: HashMap<DefId, u32>,
   pub bodyByDef: HashMap<DefId, BodyLoc>,
+  cloneBodies: Vec<MirBody>,
   /// The resume and drop bodies of the local coroutines, which use the generics of the item they
   /// are defined in: the coroutine's arguments after its output and upvar tuple.
   pub coroutineBodyDefs: HashMap<DefId, bool>,
@@ -1800,6 +1802,7 @@ pub fn mangleSymbol(
     MonoItemKind.DropGlue => { try out.pushStr("_VR_drop_"); },
     MonoItemKind.ClosureFnPtrShim => { try out.pushStr("_VR_cshim_"); },
     MonoItemKind.ClosureOnceShim => { try out.pushStr("_VR_oshim_"); },
+    MonoItemKind.CloneShim => { try out.pushStr("_VR_clone_"); },
   };
   try pushSanitizedIdent(&mut out, crateName);
   try out.push('_');
@@ -2261,7 +2264,7 @@ impl MonoCrate {
   }
 
   pub fn bodyAt<'a>(
-    self: &Self,
+    self: &'a Self,
     localMir: &'a MirCrate,
     externMir: &'a [&'a MirCrate],
     inst: &MonoInstance,
@@ -2269,6 +2272,17 @@ impl MonoCrate {
     if (inst.bodyId == NO_BODY) {
       return .None;
     }
+    if (inst.kind == MonoItemKind.CloneShim) {
+      return .Some(&self.cloneBodies.asSlice()[@cast<usize>(inst.bodyId)]);
+    }
+    return Self.sourceBody(localMir, externMir, inst);
+  }
+
+  fn sourceBody<'a>(
+    localMir: &'a MirCrate,
+    externMir: &'a [&'a MirCrate],
+    inst: &MonoInstance,
+  ) -> Option<&'a MirBody> {
     if (inst.externCrateIdx == 0u32) {
       if (@cast<usize>(inst.bodyId) < localMir.bodies.len()) {
         return .Some(&localMir.bodies.asSlice()[@cast<usize>(inst.bodyId)]);
@@ -2880,6 +2894,18 @@ pub fn resolveConcreteCall(
               .kind = MonoItemKind.Fn,
               .defId = calleeDefId,
               .args = erasedArgs,
+              .selfTy = selfTy,
+            });
+          }
+        } else if (tmd.traitDefId.equals(traitEnv.wellKnown.traitClone)) {
+          // A closure implements Clone independently of the Fn traits. Only the latter
+          // dispatch to its call body. Leave clone_from to the trait default below.
+          const k := types.node(selfTy).kind;
+          if ((k == TyKind.Closure || k == TyKind.Tuple) && text.eq(interner.resolve(tmd.methodName), "clone")) {
+            return .Ok(ResolvedCallTarget {
+              .kind = MonoItemKind.CloneShim,
+              .defId = calleeDefId,
+              .args = GenericArgs.empty(),
               .selfTy = selfTy,
             });
           }
@@ -4650,10 +4676,81 @@ fn enqueueConstRelocsInBody(
   return .Ok(true);
 }
 
+/// Build the field-wise implementation of Clone::clone for a closure or tuple. Use normal MIR
+/// calls so each field selects its own impl, including nested closures and non-Copy captures.
+/// Only the initialized prefix of the return place needs cleanup if a call unwinds.
+fn buildCloneShim(a: AllocRef, types: &mut TypeArena, method: DefId, selfTy: TyId) -> Result<MirBody, AllocError> {
+  const n := *types.node(selfTy);
+  fields := Vec<TyId>.new(a);
+  if (n.kind == TyKind.Closure) {
+    const ga := types.genericArgsSlice(n.args);
+    const end := closureCapturesEnd(ga);
+    for (i: usize = 2usize; i < end; i++) {
+      if (ga[i].kind == GenericArgKind.TypeArg && ga[i].ty != NO_TY) { try fields.push(ga[i].ty); }
+    }
+  } else {
+    try fields.pushSlice(types.tyListSlice(n.tyList));
+  }
+
+  const span := Span.empty();
+  body := try MirBody.new(a, method, NO_SYMBOL, 1u32, false, span);
+  _ := try body.addLocal(selfTy, Mutability.Mut, NO_SYMBOL, false, false, span);
+  const refTy := try types.mkRef(REGION_ERASED, selfTy, Mutability.Not);
+  _ := try body.addLocal(refTy, Mutability.Not, NO_SYMBOL, true, false, span);
+  const len := @cast<u32>(fields.len());
+  // Blocks 0..len clone in capture order, block len returns. Cleanup blocks follow them.
+  for (i: u32 = 0u32; i < len; i++) {
+    const ty := fields.asSlice()[@cast<usize>(i)];
+    const field := Projection.Field { .fieldIdx = i, .ty = ty };
+    const src := try body.makeProjectedPlace(1u32, [2]Projection { Projection.Deref, field }[0..2]);
+    const dst := try body.makeProjectedPlace(0u32, [1]Projection { field }[0..1]);
+    const argTy := try types.mkRef(REGION_ERASED, ty, Mutability.Not);
+    const tmp := Place.fromLocal(try body.addLocal(argTy, Mutability.Not, NO_SYMBOL, false, true, span));
+    const ga := try types.internGenericArgs([1]GenericArg { GenericArg.ofType(ty) }[0..1]);
+    const fnTy := try types.mkFnDef(method, ga);
+    args := Vec<Operand>.new(a);
+    try args.push(Operand.Move(tmp));
+    const call := TerminatorKind.Call {
+      .func = Operand.Constant(MirConst.fnItem(fnTy, method, ga)),
+      .args = args,
+      .destination = dst,
+      .target = i + 1u32,
+      .unwind = i == 0u32 ? UnwindAction.Continue : UnwindAction.Cleanup,
+      .cleanupBlock = i == 0u32 ? NO_BB : len + 1u32 + i,
+    };
+    _ := try body.addBlock(BasicBlock.new(a, Terminator { .kind = call, .scope = ROOT_SCOPE, .span = span }, false));
+    _ := try body.pushStmt(i, Statement {
+      .kind = StatementKind.Assign {
+        .place = tmp,
+        .rvalue = Rvalue.Ref { .regionIdx = REGION_ERASED, .kind = BorrowKind.Shared, .place = src },
+      },
+      .scope = ROOT_SCOPE,
+      .span = span,
+    });
+  }
+  _ := try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.Return, .scope = ROOT_SCOPE, .span = span }, false));
+  if (len > 1u32) {
+    _ := try body.addBlock(BasicBlock.new(a, Terminator { .kind = TerminatorKind.UnwindResume, .scope = ROOT_SCOPE, .span = span }, true));
+    for (i: u32 = 0u32; i + 1u32 < len; i++) {
+      const field := Projection.Field { .fieldIdx = i, .ty = fields.asSlice()[@cast<usize>(i)] };
+      const place := try body.makeProjectedPlace(0u32, [1]Projection { field }[0..1]);
+      const dropTerm := TerminatorKind.Drop {
+        .place = place,
+        .target = len + 1u32 + i,
+        .unwind = UnwindAction.Terminate,
+        .cleanupBlock = NO_BB,
+      };
+      _ := try body.addBlock(BasicBlock.new(a, Terminator { .kind = dropTerm, .scope = ROOT_SCOPE, .span = span }, true));
+    }
+  }
+  return .Ok(body);
+}
+
 fn expandFnInstance(
   a: AllocRef,
   mono: &mut MonoCrate,
   instId: u32,
+  shim: &Option<MirBody>,
   mir: &MirCrate,
   externMir: &[&MirCrate],
   lazyExts: &[LazyExternalMir],
@@ -4671,13 +4768,15 @@ fn expandFnInstance(
   const callerArgs := inst.substArgs;
   const lazyBase := @cast<u32>(externMir.len);
   bodyOpt := Option<&MirBody>.None;
-  if (inst.externCrateIdx > lazyBase && inst.bodyId != NO_BODY) {
+  if let .Some(b) = shim {
+    bodyOpt = .Some(b);
+  } else if (inst.externCrateIdx > lazyBase && inst.bodyId != NO_BODY) {
     const li := @cast<usize>(inst.externCrateIdx - lazyBase - 1u32);
     if (li < lazyExts.len && @cast<usize>(inst.bodyId) < lazyExts[li].decodedMir.bodies.len()) {
       bodyOpt = .Some(&lazyExts[li].decodedMir.bodies.asSlice()[@cast<usize>(inst.bodyId)]);
     }
   } else {
-    bodyOpt = mono.bodyAt(mir, externMir, inst);
+    bodyOpt = MonoCrate.sourceBody(mir, externMir, inst);
   }
   const body := match bodyOpt {
     .Some(b) => b,
@@ -5090,6 +5189,7 @@ pub fn collectMonoCrateWithLazy(
     .dropGlueByTy = HashMap<TyId, u32>.new(a),
     .staticByDef = HashMap<DefId, u32>.new(a),
     .bodyByDef = HashMap<DefId, BodyLoc>.new(a),
+    .cloneBodies = Vec<MirBody>.new(a),
     .coroutineBodyDefs = HashMap<DefId, bool>.new(a),
     .attrList = Vec<ItemAttrMeta>.new(a),
     .attrByDef = HashMap<DefId, u32>.new(a),
@@ -5436,7 +5536,12 @@ pub fn collectMonoCrateWithLazy(
       const curId := @cast<u32>(workIdx);
       const kind := mono.instances.asSlice()[workIdx].kind;
       const selfTy := mono.instances.asSlice()[workIdx].selfTy;
-      if (kind == MonoItemKind.Fn) {
+      if (kind == MonoItemKind.Fn || kind == MonoItemKind.CloneShim) {
+        shim := Option<MirBody>.None;
+        if (kind == MonoItemKind.CloneShim) {
+          const method := mono.instances.asSlice()[workIdx].defId;
+          shim = .Some(try buildCloneShim(a, &mut typeck.types, method, selfTy));
+        }
         const curExt := mono.instances.asSlice()[workIdx].externCrateIdx;
         const curBodyId := mono.instances.asSlice()[workIdx].bodyId;
         if (curExt > lazyBase && curBodyId != NO_BODY) {
@@ -5450,6 +5555,7 @@ pub fn collectMonoCrateWithLazy(
           a,
           &mut mono,
           curId,
+          &shim,
           mir,
           externMir,
           lazyExts,
@@ -5463,6 +5569,10 @@ pub fn collectMonoCrateWithLazy(
           interner,
           options
         );
+        if let .Some(b) = shim {
+          mono.instances.asMutSlice()[workIdx].bodyId = @cast<u32>(mono.cloneBodies.len());
+          try mono.cloneBodies.push(b);
+        }
       } else if (kind == MonoItemKind.DropGlue) {
         _ := try expandDropGlue(
           a,
