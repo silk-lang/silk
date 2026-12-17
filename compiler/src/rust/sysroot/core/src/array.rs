@@ -304,6 +304,18 @@ impl<T: Clone, const N: usize> Clone for [T; N] {
 #[cfg(vel_rustc)]
 impl<T: Copy, const N: usize> Copy for [T; N] {}
 
+impl<T, const N: usize> crate::borrow::Borrow<[T]> for [T; N] {
+    fn borrow(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T, const N: usize> crate::borrow::BorrowMut<[T]> for [T; N] {
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self
+    }
+}
+
 #[cfg(vel_rustc)]
 impl<T, I, const N: usize> Index<I> for [T; N]
 where
