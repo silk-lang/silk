@@ -5084,6 +5084,299 @@ fn collectStaticLoans(
   return .Ok(true);
 }
 
+/// The places each local of reference type may point to: `L = &P` / `L = &mut P`, and copies or
+/// casts of such locals, as per-local linked lists.
+owned struct RefReferents {
+  head: Vec<u32>,
+  next: Vec<u32>,
+  pids: Vec<PlaceId>,
+  muts: Vec<bool>,
+};
+
+impl RefReferents {
+  fn create(a: AllocRef, nLocals: usize) -> Result<RefReferents, AllocError> {
+    head := Vec<u32>.new(a);
+    for (i: usize = 0; i < nLocals; i++) {
+      try head.push(~0u32);
+    }
+    return .Ok(RefReferents {
+      .head = head,
+      .next = Vec<u32>.new(a),
+      .pids = Vec<PlaceId>.new(a),
+      .muts = Vec<bool>.new(a),
+    });
+  }
+
+  fn add(self: &mut Self, l: LocalId, pid: PlaceId, isMut: bool) -> Result<bool, AllocError> {
+    const li := @cast<usize>(l);
+    if (li >= self.head.len()) { return .Ok(false); }
+    e := self.head.asSlice()[li];
+    while (e != ~0u32) {
+      const ei := @cast<usize>(e);
+      if (self.pids.asSlice()[ei] == pid && self.muts.asSlice()[ei] == isMut) { return .Ok(false); }
+      e = self.next.asSlice()[ei];
+    }
+    try self.next.push(self.head.asSlice()[li]);
+    try self.pids.push(pid);
+    try self.muts.push(isMut);
+    self.head.asMutSlice()[li] = @cast<u32>(self.pids.len() - 1usize);
+    return .Ok(true);
+  }
+
+  fn first(self: &Self, l: LocalId) -> u32 {
+    const li := @cast<usize>(l);
+    return (li < self.head.len()) ? self.head.asSlice()[li] : ~0u32;
+  }
+}
+
+fn buildRefReferents(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+) -> Result<RefReferents, AllocError> {
+  refs := try RefReferents.create(a, body.locals.len());
+  changed := true;
+  iter: u32 = 0u32;
+  while (changed && iter < 8u32) {
+    changed = false;
+    iter += 1u32;
+    for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
+      const stmts := body.basicBlocks.asSlice()[bi].statements.asSlice();
+      for (si: usize = 0; si < stmts.len; si++) {
+        if let .Assign { place, rvalue } = &stmts[si].kind {
+          if (place.projLen != 0u32) { continue; }
+          if let .Ref { kind, place: rp, .. } = rvalue {
+            if (*kind == BorrowKind.Fake) { continue; }
+            const pid := try tree.internMirPlace(typeck, paramEnvId, body, *rp);
+            if (pid != NO_PLACE) {
+              const isMut := *kind == BorrowKind.Mut || *kind == BorrowKind.TwoPhaseMut;
+              if (try refs.add(place.local, pid, isMut)) { changed = true; }
+            }
+          } else if let .Some(op) = rvalueSingleOp(rvalue) {
+            if let .Some(sp) = operandPlace(op) {
+              if (sp.projLen == 0u32 && sp.local != place.local) {
+                e := refs.first(sp.local);
+                while (e != ~0u32) {
+                  const ei := @cast<usize>(e);
+                  const pid := refs.pids.asSlice()[ei];
+                  const isMut := refs.muts.asSlice()[ei];
+                  e = refs.next.asSlice()[ei];
+                  if (try refs.add(place.local, pid, isMut)) { changed = true; }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // A `&mut` argument with no known referent (a parameter, a call result) gets its pointee place,
+  // so that `flowCallArgsIntoMutRefs` can store into it.
+  for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
+    if let .Call { func, args, .. } = &body.basicBlocks.asSlice()[bi].terminator.kind {
+      if let .Constant(mc) = func {
+        if (!mc.defId.isValid()) { continue; }
+        if let .Some(fsig) = typeck.traitEnv.getFn(mc.defId) {
+          const pTys := fsig.paramTys.asSlice();
+          const argSl := args.asSlice();
+          for (ai: usize = 0; ai < argSl.len && ai < pTys.len; ai++) {
+            if (pTys[ai] == NO_TY || @cast<usize>(pTys[ai]) >= typeck.types.len()) { continue; }
+            const pn := typeck.types.node(pTys[ai]);
+            if (pn.kind != TyKind.Ref || pn.mutability != Mutability.Mut) { continue; }
+            if let .Some(ap) = operandPlace(&argSl[ai]) {
+              if (ap.projLen != 0u32 || refs.first(ap.local) != ~0u32) { continue; }
+              const lPid := try tree.internMirPlace(typeck, paramEnvId, body, ap);
+              if (lPid == NO_PLACE) { continue; }
+              const ln := tree.nodes.asSlice()[@cast<usize>(lPid)];
+              if (ln.ty == NO_TY || @cast<usize>(ln.ty) >= typeck.types.len()) { continue; }
+              const lt := typeck.types.node(ln.ty);
+              if (lt.kind != TyKind.Ref) { continue; }
+              _ := try tree.findOrPushChild(
+                typeck, paramEnvId, lPid, PlaceProjKind.Deref, 0u32, false, lt.inner, ln.derefCount + 1u32, lPid
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+  return .Ok(refs);
+}
+
+/// Unions into `out` the loans held behind the reference at `pid`: those of its `Deref` children and,
+/// when it is a plain local, of the places it was seen to point to.
+fn collectPointeeLoans(
+  tree: &PlaceTree,
+  refs: &RefReferents,
+  pid: PlaceId,
+  slotOrigins: &BitMatrix,
+  out: &mut [u64],
+  subScratch: &mut Vec<PlaceId>,
+) -> Result<bool, AllocError> {
+  const n := tree.nodes.asSlice()[@cast<usize>(pid)];
+  const lo := @cast<usize>(n.childStart);
+  const hi := lo + @cast<usize>(n.childLen);
+  for (ci: usize = lo; ci < hi; ci++) {
+    const ch := tree.childPool.asSlice()[ci];
+    if (tree.nodes.asSlice()[@cast<usize>(ch)].kind == PlaceProjKind.Deref) {
+      _ := try collectFullSlotLoans(tree, ch, slotOrigins, out, subScratch);
+    }
+  }
+  if (n.kind == PlaceProjKind.Root) {
+    e := refs.first(n.rootLocal);
+    while (e != ~0u32) {
+      const ei := @cast<usize>(e);
+      _ := try collectFullSlotLoans(tree, refs.pids.asSlice()[ei], slotOrigins, out, subScratch);
+      e = refs.next.asSlice()[ei];
+    }
+  }
+  return .Ok(true);
+}
+
+/// Adds `loans` to what the mutable reference at `pid` points to: its `Deref` children and, when it is
+/// a plain local, the places it was mutably borrowed from.
+fn storeThroughMutRef(
+  tree: &PlaceTree,
+  refs: &RefReferents,
+  pid: PlaceId,
+  slotOrigins: &mut BitMatrix,
+  loans: &[u64],
+) -> bool {
+  changed := false;
+  const n := tree.nodes.asSlice()[@cast<usize>(pid)];
+  const lo := @cast<usize>(n.childStart);
+  const hi := lo + @cast<usize>(n.childLen);
+  for (ci: usize = lo; ci < hi; ci++) {
+    const ch := tree.nodes.asSlice()[@cast<usize>(tree.childPool.asSlice()[ci])];
+    if (ch.kind == PlaceProjKind.Deref && ch.originSlot != NO_SLOT) {
+      if (bitVecUnionIntoMatrix(slotOrigins, @cast<usize>(ch.originSlot), loans)) { changed = true; }
+    }
+  }
+  if (n.kind == PlaceProjKind.Root) {
+    e := refs.first(n.rootLocal);
+    while (e != ~0u32) {
+      const ei := @cast<usize>(e);
+      if (refs.muts.asSlice()[ei]) {
+        const rSlot := tree.nodes.asSlice()[@cast<usize>(refs.pids.asSlice()[ei])].originSlot;
+        if (rSlot != NO_SLOT && bitVecUnionIntoMatrix(slotOrigins, @cast<usize>(rSlot), loans)) { changed = true; }
+      }
+      e = refs.next.asSlice()[ei];
+    }
+  }
+  return changed;
+}
+
+fn regionListHas(regs: &[RegionId], r: RegionId) -> bool {
+  if (r == NO_REGION || r == REGION_ERASED || r == REGION_STATIC) { return false; }
+  for (i: usize = 0; i < regs.len; i++) {
+    if (regs[i] == r) { return true; }
+  }
+  return false;
+}
+
+/// Whether a value of `ty` can be stored into a place whose type has the parameters `xParams` and
+/// regions `xRegs` (it names one of them).
+fn tyCanFlowIntoParamsRegs(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  ty: TyId,
+  stopParamsAtRef: bool,
+  xParams: &[u32],
+  xRegs: &[RegionId],
+) -> Result<bool, AllocError> {
+  ps := Vec<u32>.new(a);
+  rs := Vec<RegionId>.new(a);
+  op := false;
+  _ := try collectTyParamsAndRegs(typeck, ty, &mut ps, &mut rs, &mut op, stopParamsAtRef, 0u32);
+  for (i: usize = 0; i < ps.len(); i++) {
+    for (j: usize = 0; j < xParams.len; j++) {
+      if (ps.asSlice()[i] == xParams[j]) { return .Ok(true); }
+    }
+  }
+  for (i: usize = 0; i < rs.len(); i++) {
+    if (regionListHas(xRegs, rs.asSlice()[i])) { return .Ok(true); }
+  }
+  return .Ok(false);
+}
+
+/// Unions into `out` the loans a call can store behind its `&mut X` argument `i`: those of each other
+/// argument whose parameter type names a parameter or region of `X` (rustc relates them through the
+/// signature). Returns whether argument `i` is such a `&mut` argument.
+fn collectCallStoreLoans(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  refs: &RefReferents,
+  paramTys: &[TyId],
+  args: &[Operand],
+  i: usize,
+  slotOrigins: &BitMatrix,
+  out: &mut [u64],
+  subScratch: &mut Vec<PlaceId>,
+) -> Result<bool, AllocError> {
+  const n := (args.len < paramTys.len) ? args.len : paramTys.len;
+  if (i >= n) { return .Ok(false); }
+  const pTy := paramTys[i];
+  if (pTy == NO_TY || @cast<usize>(pTy) >= typeck.types.len()) { return .Ok(false); }
+  const pn := typeck.types.node(pTy);
+  if (pn.kind != TyKind.Ref || pn.mutability != Mutability.Mut) { return .Ok(false); }
+  xParams := Vec<u32>.new(a);
+  xRegs := Vec<RegionId>.new(a);
+  xOp := false;
+  _ := try collectTyParamsAndRegs(typeck, pn.inner, &mut xParams, &mut xRegs, &mut xOp, false, 0u32);
+  if (xParams.isEmpty() && xRegs.isEmpty()) { return .Ok(false); }
+  for (j: usize = 0; j < n; j++) {
+    if (j == i) { continue; }
+    const qTy := paramTys[j];
+    if (qTy == NO_TY || @cast<usize>(qTy) >= typeck.types.len()) { continue; }
+    const aPid := try tree.internOperand(typeck, paramEnvId, body, &args[j]);
+    if (aPid == NO_PLACE) { continue; }
+    const qn := typeck.types.node(qTy);
+    if (qn.kind == TyKind.Ref) {
+      if (regionListHas(xRegs.asSlice(), qn.region)) {
+        _ := try collectFullSlotLoans(tree, aPid, slotOrigins, out, subScratch);
+      }
+      if (try tyCanFlowIntoParamsRegs(a, typeck, qn.inner, false, xParams.asSlice(), xRegs.asSlice())) {
+        _ := try collectPointeeLoans(tree, refs, aPid, slotOrigins, out, subScratch);
+      }
+    } else if (try tyCanFlowIntoParamsRegs(a, typeck, qTy, true, xParams.asSlice(), xRegs.asSlice())) {
+      _ := try collectFullSlotLoans(tree, aPid, slotOrigins, out, subScratch);
+    }
+  }
+  return .Ok(true);
+}
+
+/// Stores into what each `&mut` argument of a call points to the loans `collectCallStoreLoans` finds.
+fn flowCallArgsIntoMutRefs(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  refs: &RefReferents,
+  paramTys: &[TyId],
+  args: &[Operand],
+  slotOrigins: &mut BitMatrix,
+  tmp: &mut [u64],
+  subScratch: &mut Vec<PlaceId>,
+) -> Result<bool, AllocError> {
+  changed := false;
+  for (i: usize = 0; i < args.len; i++) {
+    bitVecClear(tmp);
+    if (!(try collectCallStoreLoans(a, typeck, paramEnvId, body, tree, refs, paramTys, args, i, slotOrigins, tmp, subScratch))) {
+      continue;
+    }
+    const tPid := try tree.internOperand(typeck, paramEnvId, body, &args[i]);
+    if (tPid == NO_PLACE) { continue; }
+    if (storeThroughMutRef(tree, refs, tPid, slotOrigins, tmp)) { changed = true; }
+  }
+  return .Ok(changed);
+}
+
 fn propagateOrigins(
   a: AllocRef,
   typeck: &CrateTypeckResult,
@@ -5093,6 +5386,7 @@ fn propagateOrigins(
   cfg: &CfgInfo,
   loans: &[LoanInfo],
   stmtLoanMap: &HashMap<u64, LoanId>,
+  refs: &RefReferents,
 ) -> Result<BitMatrix, AllocError> {
   const nSlots := tree.slotCount();
   const nLoans := loans.len;
@@ -5212,6 +5506,19 @@ fn propagateOrigins(
           }
         }
       }
+      if let .Call { func, args, .. } = &bb.terminator.kind {
+        if let .Constant(mc) = func {
+          if (mc.defId.isValid()) {
+            if let .Some(fsig) = typeck.traitEnv.getFn(mc.defId) {
+              if (try flowCallArgsIntoMutRefs(
+                a, typeck, paramEnvId, body, tree, refs, fsig.paramTys.asSlice(), args.asSlice(), &mut slotOrigins, tmpLoans.asMutSlice(), &mut subScratch
+                )) {
+                oChanged = true;
+              }
+            }
+          }
+        }
+      }
       if let .Call { func, args, destination, .. } = &bb.terminator.kind {
         const dstPid := try tree.internMirPlace(typeck, paramEnvId, body, *destination);
         if (dstPid != NO_PLACE) {
@@ -5304,6 +5611,32 @@ fn propagateOrigins(
             }
           }
         }
+      }
+    }
+    // What is stored through a mutable reference reaches the place it was borrowed from.
+    for (li: usize = 0; li < body.locals.len(); li++) {
+      e := refs.first(@cast<LocalId>(li));
+      hasMut := false;
+      while (e != ~0u32) {
+        if (refs.muts.asSlice()[@cast<usize>(e)]) {
+          hasMut = true;
+          break;
+        }
+        e = refs.next.asSlice()[@cast<usize>(e)];
+      }
+      if (!hasMut) { continue; }
+      bitVecClear(tmpLoans.asMutSlice());
+      const ln := tree.nodes.asSlice()[li];
+      const lo := @cast<usize>(ln.childStart);
+      const hi := lo + @cast<usize>(ln.childLen);
+      for (ci: usize = lo; ci < hi; ci++) {
+        const ch := tree.childPool.asSlice()[ci];
+        if (tree.nodes.asSlice()[@cast<usize>(ch)].kind == PlaceProjKind.Deref) {
+          _ := try collectFullSlotLoans(tree, ch, &slotOrigins, tmpLoans.asMutSlice(), &mut subScratch);
+        }
+      }
+      if (storeThroughMutRef(tree, refs, @cast<PlaceId>(li), &mut slotOrigins, tmpLoans.asSlice())) {
+        oChanged = true;
       }
     }
   }
@@ -5456,6 +5789,42 @@ fn recordOverwriteKills(
       _ := try kills.index.insert(key, @cast<u32>(kills.starts.len()));
       try kills.starts.push(start);
       try kills.lens.push(n);
+    }
+  }
+  return .Ok(true);
+}
+
+/// `StorageDead(x)` ends the borrows of `x` (rustc kills every borrow of a local whose storage dies):
+/// recorded as kills of that statement. Borrows that reach the return place stay, for `E0515`.
+fn recordStorageDeadKills(
+  a: AllocRef,
+  body: &MirBody,
+  tree: &PlaceTree,
+  slotOrigins: &BitMatrix,
+  loans: &[LoanInfo],
+  kills: &mut OverwriteKills,
+) -> Result<bool, AllocError> {
+  retLoans := try Vec<u64>.zeroed(a, slotOrigins.stride);
+  subScratch := Vec<PlaceId>.new(a);
+  _ := try collectFullSlotLoans(tree, RETURN_PLACE, slotOrigins, retLoans.asMutSlice(), &mut subScratch);
+  for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
+    const stmts := body.basicBlocks.asSlice()[bi].statements.asSlice();
+    for (si: usize = 0; si < stmts.len; si++) {
+      if let .StorageDead(lid) = &stmts[si].kind {
+        start := @cast<u32>(kills.loans.len());
+        for (li: usize = 0; li < loans.len; li++) {
+          const ln := loans[li];
+          if (ln.rootLocal == *lid && ln.placeId != NO_PLACE && ln.borrowBb != NO_BB && !bitVecTest(retLoans.asSlice(), li)) {
+            try kills.loans.push(@cast<u32>(li));
+          }
+        }
+        const n := @cast<u32>(kills.loans.len()) - start;
+        if (n > 0u32) {
+          _ := try kills.index.insert(stmtLoanKey(@cast<BasicBlockId>(bi), @cast<u32>(si)), @cast<u32>(kills.starts.len()));
+          try kills.starts.push(start);
+          try kills.lens.push(n);
+        }
+      }
     }
   }
   return .Ok(true);
@@ -6070,7 +6439,74 @@ fn recomputeLiveLoansSparse(
   }
 }
 
+/// A call that stores loans behind a `&mut` argument reached through a parameter: storing a borrow of a
+/// local there outlives the function (`E0597`), as for an assignment through that pointer.
+fn checkCallStoreEscapes(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  paramEnvId: u32,
+  body: &MirBody,
+  tree: &mut PlaceTree,
+  loans: &[LoanInfo],
+  refs: &RefReferents,
+  paramTys: &[TyId],
+  args: &[Operand],
+  slotOrigins: &BitMatrix,
+  curReach: &[u64],
+  tmp: &mut [u64],
+  subScratch: &mut Vec<PlaceId>,
+  span: Span,
+  sink: &mut BorrowDiagSink,
+  diags: &mut DiagBag,
+) -> Result<bool, AllocError> {
+  const nLoans := loans.len;
+  for (ai: usize = 0; ai < args.len; ai++) {
+    bitVecClear(tmp);
+    if (!(try collectCallStoreLoans(a, typeck, paramEnvId, body, tree, refs, paramTys, args, ai, slotOrigins, tmp, subScratch))) {
+      continue;
+    }
+    const tPid := try tree.internOperand(typeck, paramEnvId, body, &args[ai]);
+    if (tPid == NO_PLACE) { continue; }
+    const ptrSlot := tree.nodes.asSlice()[@cast<usize>(tPid)].originSlot;
+    if (ptrSlot == NO_SLOT) { continue; }
+    hasExtParam := false;
+    const pBase := @cast<usize>(ptrSlot) * slotOrigins.stride;
+    const soSl := slotOrigins.data.asSlice();
+    for (w: usize = 0; w < slotOrigins.stride && !hasExtParam; w++) {
+      word := soSl[pBase + w];
+      while (word != 0u64) {
+        const bit := @cast<usize>(ctz64(word));
+        word &= (word - 1u64);
+        const li := w * 64usize + bit;
+        if (li < nLoans && loans[li].paramIdx != ~0u32) {
+          hasExtParam = true;
+          break;
+        }
+      }
+    }
+    if (!hasExtParam) { continue; }
+    for (w: usize = 0; w < tmp.len; w++) {
+      word := tmp[w] & curReach[w];
+      while (word != 0u64) {
+        const bit := @cast<usize>(ctz64(word));
+        word &= (word - 1u64);
+        const li := w * 64usize + bit;
+        if (li >= nLoans) { break; }
+        const ln := loans[li];
+        if (ln.isLocal && ln.kind != LoanKind.Fake) {
+          _ := try sink.emit(
+            diags, DiagCode.DoesNotLiveLongEnough, span,
+            "borrowed value does not live long enough", ln.borrowSpan, "borrow occurs here", Span.empty(), ""
+          );
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
 fn scanBlockConflictsAndEscapes(
+  a: AllocRef,
   typeck: &CrateTypeckResult,
   paramEnvId: u32,
   body: &MirBody,
@@ -6089,6 +6525,7 @@ fn scanBlockConflictsAndEscapes(
   bi: usize,
   isStaticOrConstItem: bool,
   kills: &OverwriteKills,
+  refs: &RefReferents,
   stmtDeltaStart: &[u32],
   stmtDeltaLen: &[u32],
   deltaSlot: &[u32],
@@ -6385,8 +6822,20 @@ fn scanBlockConflictsAndEscapes(
   }
 
   match &bb.terminator.kind {
-    .Call { args, .. } => {
+    .Call { func, args, .. } => {
       const argSl := args.asSlice();
+      if (nLoans > 0usize) {
+        if let .Constant(mc) = func {
+          if (mc.defId.isValid()) {
+            if let .Some(fsig) = typeck.traitEnv.getFn(mc.defId) {
+              _ := try checkCallStoreEscapes(
+                a, typeck, paramEnvId, body, tree, loans, refs, fsig.paramTys.asSlice(), argSl, slotOrigins, curReach,
+                tmpLoans2, subScratch, bb.terminator.span, sink, diags
+              );
+            }
+          }
+        }
+      }
       for (ai: usize = 0; ai < argSl.len; ai++) {
         const aPid := try tree.internOperand(typeck, paramEnvId, body, &argSl[ai]);
         if (aPid == NO_PLACE) { continue; }
@@ -6535,13 +6984,13 @@ fn checkBodyNllBorrows(
   stmtLoanMap := HashMap<u64, LoanId>.new(a);
   const loans := try collectLoansForBody(a, typeck, paramEnvId, body, tree, &mut stmtLoanMap);
 
+  if (tree.slotCount() == 0usize && loans.len() == 0usize) {
+    return .Ok(true);
+  }
+  const refs := try buildRefReferents(a, typeck, paramEnvId, body, tree);
   const nSlots := tree.slotCount();
   const nLoans := loans.len();
   const nBlocks := body.basicBlocks.len();
-
-  if (nSlots == 0usize && nLoans == 0usize) {
-    return .Ok(true);
-  }
 
   bbDropAction := Vec<u8>.new(a);
   try bbDropAction.reserve(nBlocks);
@@ -6557,7 +7006,7 @@ fn checkBodyNllBorrows(
   }
 
   const slotOrigins := try propagateOrigins(
-    a, typeck, paramEnvId, body, tree, cfg, loans.asSlice(), &stmtLoanMap
+    a, typeck, paramEnvId, body, tree, cfg, loans.asSlice(), &stmtLoanMap, &refs
   );
 
   // Drop liveness: a drop uses only the regions its type's drop needs (rustc's dropck).
@@ -6579,6 +7028,7 @@ fn checkBodyNllBorrows(
 
   liveSlotOut := try BitMatrix.create(a, nBlocks, nSlots);
   overwriteKills := OverwriteKills.new(a);
+  _ := try recordStorageDeadKills(a, body, tree, &slotOrigins, loans.asSlice(), &mut overwriteKills);
   actIn := try BitMatrix.create(a, nBlocks, nLoans);
   reachIn := try BitMatrix.create(a, nBlocks, nLoans);
   laterUseSpans := Vec<Span>.new(a);
@@ -6640,9 +7090,10 @@ fn checkBodyNllBorrows(
       &mut subScratch
     );
     _ := try scanBlockConflictsAndEscapes(
-      typeck, paramEnvId, body, tree, loans.asSlice(), &stmtLoanMap,
+      a, typeck, paramEnvId, body, tree, loans.asSlice(), &stmtLoanMap,
       bbDropAction.asSlice(), &slotOrigins, slotHasOrigin.asSlice(), nonEmptyOriginSlots.asSlice(),
       &actIn, &reachIn, laterUseSpans.asSlice(), returnLoans.asSlice(), staticLoans.asSlice(), bi, isStaticOrConstItem, &overwriteKills,
+      &refs,
       stmtDeltaStart.asSlice(), stmtDeltaLen.asSlice(), deltaSlot.asSlice(), deltaNextBit.asSlice(),
       curAct.asMutSlice(), curReach.asMutSlice(), curLiveSlots.asMutSlice(), curLiveLoans.asMutSlice(),
       nextLiveSlots.asMutSlice(), nextLiveLoans.asMutSlice(), tmpLoans.asMutSlice(), tmpLoans2.asMutSlice(),
