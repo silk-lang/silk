@@ -13,7 +13,8 @@ mod imp {
     #[lang = "pin"]
     #[repr(transparent)]
     pub struct Pin<Ptr> {
-        pointer: Ptr,
+        #[doc(hidden)]
+        pub __pointer: Ptr,
     }
 
     impl<Ptr: Deref> Pin<Ptr>
@@ -27,19 +28,19 @@ mod imp {
 
         #[inline(always)]
         pub fn into_inner(pin: Pin<Ptr>) -> Ptr {
-            pin.pointer
+            pin.__pointer
         }
     }
 
     impl<Ptr> Pin<Ptr> {
         #[inline(always)]
         pub const unsafe fn new_unchecked(pointer: Ptr) -> Pin<Ptr> {
-            Pin { pointer }
+            Pin { __pointer: pointer }
         }
 
         #[inline(always)]
         pub const unsafe fn into_inner_unchecked(pin: Pin<Ptr>) -> Ptr {
-            let p = crate::ptr::read(&pin.pointer);
+            let p = crate::ptr::read(&pin.__pointer);
             crate::mem::forget(pin);
             p
         }
@@ -48,14 +49,14 @@ mod imp {
     impl<Ptr: Deref> Pin<Ptr> {
         #[inline(always)]
         pub fn as_ref(&self) -> Pin<&Ptr::Target> {
-            unsafe { Pin::new_unchecked(&*self.pointer) }
+            unsafe { Pin::new_unchecked(&*self.__pointer) }
         }
     }
 
     impl<Ptr: DerefMut> Pin<Ptr> {
         #[inline(always)]
         pub fn as_mut(&mut self) -> Pin<&mut Ptr::Target> {
-            unsafe { Pin::new_unchecked(&mut *self.pointer) }
+            unsafe { Pin::new_unchecked(&mut *self.__pointer) }
         }
 
         #[inline(always)]
@@ -70,13 +71,13 @@ mod imp {
     impl<'a, T: ?Sized> Pin<&'a T> {
         #[inline(always)]
         pub unsafe fn map_unchecked<U: ?Sized, F: FnOnce(&T) -> &U>(self, func: F) -> Pin<&'a U> {
-            let pointer = func(self.pointer);
+            let pointer = func(self.__pointer);
             Pin::new_unchecked(pointer)
         }
 
         #[inline(always)]
         pub const fn get_ref(self) -> &'a T {
-            self.pointer
+            self.__pointer
         }
 
         #[inline(always)]
@@ -89,7 +90,7 @@ mod imp {
         #[inline(always)]
         pub const fn into_ref(self) -> Pin<&'a T> {
             Pin {
-                pointer: self.pointer,
+                __pointer: self.__pointer,
             }
         }
 
@@ -98,17 +99,17 @@ mod imp {
         where
             T: Unpin,
         {
-            self.pointer
+            self.__pointer
         }
 
         #[inline(always)]
         pub const unsafe fn get_unchecked_mut(self) -> &'a mut T {
-            self.pointer
+            self.__pointer
         }
 
         #[inline(always)]
         fn get_unchecked_mut_internal(self) -> &'a mut T {
-            self.pointer
+            self.__pointer
         }
 
         #[inline(always)]
@@ -116,7 +117,7 @@ mod imp {
             self,
             func: F,
         ) -> Pin<&'a mut U> {
-            let pointer = func(self.pointer);
+            let pointer = func(self.__pointer);
             Pin::new_unchecked(pointer)
         }
 
@@ -149,7 +150,7 @@ mod imp {
         #[inline]
         fn clone(&self) -> Self {
             Pin {
-                pointer: self.pointer.clone(),
+                __pointer: self.__pointer.clone(),
             }
         }
     }
@@ -159,7 +160,7 @@ mod imp {
     impl<Ptr: PartialEq<OPtr>, OPtr> PartialEq<Pin<OPtr>> for Pin<Ptr> {
         #[inline]
         fn eq(&self, other: &Pin<OPtr>) -> bool {
-            self.pointer == other.pointer
+            self.__pointer == other.__pointer
         }
     }
 
@@ -168,39 +169,39 @@ mod imp {
     impl<Ptr: PartialOrd<OPtr>, OPtr> PartialOrd<Pin<OPtr>> for Pin<Ptr> {
         #[inline]
         fn partial_cmp(&self, other: &Pin<OPtr>) -> CmpOption<Ordering> {
-            self.pointer.partial_cmp(&other.pointer)
+            self.__pointer.partial_cmp(&other.__pointer)
         }
     }
 
     impl<Ptr: Ord> Ord for Pin<Ptr> {
         #[inline]
         fn cmp(&self, other: &Self) -> Ordering {
-            self.pointer.cmp(&other.pointer)
+            self.__pointer.cmp(&other.__pointer)
         }
     }
 
     impl<Ptr: Hash> Hash for Pin<Ptr> {
         #[inline]
         fn hash<H: Hasher>(&self, state: &mut H) {
-            self.pointer.hash(state);
+            self.__pointer.hash(state);
         }
     }
 
     impl<Ptr: fmt::Debug> fmt::Debug for Pin<Ptr> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Debug::fmt(&self.pointer, f)
+            fmt::Debug::fmt(&self.__pointer, f)
         }
     }
 
     impl<Ptr: fmt::Display> fmt::Display for Pin<Ptr> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&self.pointer, f)
+            fmt::Display::fmt(&self.__pointer, f)
         }
     }
 
     impl<Ptr: fmt::Pointer> fmt::Pointer for Pin<Ptr> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Pointer::fmt(&self.pointer, f)
+            fmt::Pointer::fmt(&self.__pointer, f)
         }
     }
 
@@ -210,6 +211,15 @@ mod imp {
 
 #[cfg(vel_rustc)]
 pub use imp::Pin;
+
+/// Pins a value on the stack: `pin!(value)` is a `Pin<&mut T>` to a temporary holding `value`.
+#[cfg(vel_rustc)]
+#[macro_export]
+macro_rules! pin {
+    ($value:expr $(,)?) => {
+        $crate::pin::Pin { __pointer: &mut { $value } }
+    };
+}
 
 #[cfg(not(vel_rustc))]
 pub use ::core::pin::Pin;
