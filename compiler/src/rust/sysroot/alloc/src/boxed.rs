@@ -200,6 +200,21 @@ impl Box<dyn Any + Send + Sync> {
     }
 }
 
+/// Frees the allocation of `b` without dropping its contents. Drop elaboration calls this for a
+/// box whose contents were moved out, after dropping the parts that are still initialized.
+#[cfg_attr(vel_rustc, lang = "box_free")]
+#[doc(hidden)]
+pub fn box_free<T: ?Sized>(b: Box<T>) {
+    let ptr = Box::into_raw(b);
+    unsafe {
+        let size = mem::size_of_val(&*ptr);
+        let align = mem::align_of_val(&*ptr);
+        if size != 0 {
+            dealloc(ptr as *mut u8, Layout::from_size_align_unchecked(size, align));
+        }
+    }
+}
+
 impl<#[cfg_attr(vel_rustc, may_dangle)] T: ?Sized> Drop for Box<T> {
     #[inline]
     fn drop(&mut self) {
