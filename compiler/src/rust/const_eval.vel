@@ -94,6 +94,7 @@ import rust.types {
   Mutability,
   NO_TY,
   Safety as TySafety,
+  TY_FLAG_PARAM,
   TyId,
   TyKind,
   TypeArena,
@@ -156,6 +157,11 @@ pub enum ConstEvalErrKind : u8 {
   Panic,
   Unsupported,
   AllocFailed,
+  /// The value depends on generic parameters that are not substituted here.
+  TooGeneric,
+  /// The value needs the generic associated constant `ConstInterp.neededDef` evaluated for
+  /// `ConstInterp.neededArgs` first, which takes impl selection (see `evalConstInstance`).
+  NeedsInstance,
 };
 
 /// Structured CTFE failure payload with source span and human-readable diagnostic message.
@@ -391,6 +397,8 @@ pub enum ResolvedPathKind : u8 {
   Fn = 2,
   /// A generic parameter, whose type is only known from the values it is used with.
   GenericParam = 3,
+  /// A const generic parameter, whose value is only known from the arguments it is used with.
+  ConstParam = 4,
 };
 
 struct ResolvedPath {
@@ -408,6 +416,41 @@ struct AstAssocConstHit {
   tyAst: TyAstId,
   init: ExprId,
   span: Span,
+};
+
+/// A path expression typeck resolved to a generic item, with the generic arguments it names
+/// over the generics of the body that contains it.
+pub struct ExprGenericRef {
+  pub defId: DefId,
+  pub args: GenericArgs,
+  pub isFn: bool,
+  /// The item is a trait's associated constant: its value comes from the selected impl.
+  pub viaTrait: bool,
+  /// Name of the item, and of its trait when `viaTrait`.
+  pub name: SymbolId,
+  pub traitName: SymbolId,
+};
+
+/// Associated constant evaluated per instance: of a generic impl, a trait's default, or one whose
+/// evaluation failed when typechecked (evaluated again where it is used, to report the error).
+pub struct GenericAssocConst {
+  pub init: ExprId,
+  /// Declared type over the generics of the owner.
+  pub ty: TyId,
+  /// `Self` of the owner over its generics.
+  pub selfTy: TyId,
+};
+
+struct ParamSlot {
+  slot: u32,
+  constTy: TyId,
+};
+
+owned struct InstConstEntry {
+  defId: DefId,
+  args: GenericArgs,
+  isEvaluating: bool,
+  val: Option<ConstVal>,
 };
 
 owned struct AssocConstCacheEntry {
@@ -440,6 +483,18 @@ pub owned struct ConstInterp {
   closureDefs: HashMap<ExprId, DefId>,
   internedStrAllocs: HashMap<u64, AllocId>,
   assocConstCache: Vec<AssocConstCacheEntry>,
+  /// Slot of each generic parameter in the generics of the item declaring it.
+  paramSlots: HashMap<u64, ParamSlot>,
+  exprGenericRefs: HashMap<ExprId, ExprGenericRef>,
+  genericAssocConsts: HashMap<u64, GenericAssocConst>,
+  instConsts: Vec<InstConstEntry>,
+  /// Generic arguments of the body being evaluated (empty outside generic instances).
+  curArgs: GenericArgs,
+  /// Generic arguments of the `const fn` the next `invokeConstFnIndex` enters.
+  pendingCallArgs: GenericArgs,
+  /// Instance a [`ConstEvalErrKind.NeedsInstance`] failure asks for.
+  pub neededDef: DefId,
+  pub neededArgs: GenericArgs,
   currentSelfSym: SymbolId,
   currentSelfTy: TyId,
   currentRetTy: TyId,
@@ -1141,6 +1196,34 @@ impl ConstVal {
     };
   }
 
+  /// Scalar CTFE value of the type-level constant `cv` of type `ty` (`cv.ty` when `NO_TY`).
+  pub fn fromTyConstVal(types: &TypeArena, layoutEng: &LayoutEngine, cv: TyConstVal) -> Option<ConstVal> {
+    return ConstVal.fromTyConstValAs(types, layoutEng, cv, NO_TY);
+  }
+
+  fn fromTyConstValAs(types: &TypeArena, layoutEng: &LayoutEngine, cv: TyConstVal, tyHint: TyId) -> Option<ConstVal> {
+    const ty := (tyHint != NO_TY) ? tyHint : cv.ty;
+    if (ty == NO_TY) { return .None; }
+    if (cv.kind == TyConstValKind.Bool) {
+      return .Some(ConstVal.Bool { .ty = ty, .val = cv.lo != 0u64 });
+    }
+    if (cv.kind == TyConstValKind.Char) {
+      return .Some(ConstVal.Char { .ty = ty, .code = @cast<u32>(cv.lo) });
+    }
+    if (cv.kind == TyConstValKind.Int || cv.kind == TyConstValKind.Uint) {
+      if let .Some(sp) = intSpecForTy(types, layoutEng, ty) {
+        return .Some(ConstVal.Int { .ty = ty, .lo = cv.lo, .hi = cv.hi, .isSigned = sp.isSigned, .bits = sp.bits });
+      }
+    }
+    if (cv.kind == TyConstValKind.FloatBits) {
+      const n := types.node(ty);
+      if (n.kind == TyKind.Float) {
+        return .Some(ConstVal.Float { .ty = ty, .bits = cv.lo, .isF32 = ty == types.tyF32 });
+      }
+    }
+    return .None;
+  }
+
   pub fn toTyConstVal(self: &Self) -> TyConstVal {
     match self {
       .Bool { ty, val } => { return TyConstVal.fromBool(*ty, *val); },
@@ -1390,6 +1473,14 @@ impl ConstInterp {
       .closureDefs = HashMap<ExprId, DefId>.new(a),
       .internedStrAllocs = HashMap<u64, AllocId>.new(a),
       .assocConstCache = Vec<AssocConstCacheEntry>.new(a),
+      .paramSlots = HashMap<u64, ParamSlot>.new(a),
+      .exprGenericRefs = HashMap<ExprId, ExprGenericRef>.new(a),
+      .genericAssocConsts = HashMap<u64, GenericAssocConst>.new(a),
+      .instConsts = Vec<InstConstEntry>.new(a),
+      .curArgs = GenericArgs.empty(),
+      .pendingCallArgs = GenericArgs.empty(),
+      .neededDef = DefId.invalid(),
+      .neededArgs = GenericArgs.empty(),
       .currentSelfSym = NO_SYMBOL,
       .currentSelfTy = NO_TY,
       .currentRetTy = NO_TY,
@@ -1445,6 +1536,234 @@ impl ConstInterp {
     old := try self.resolvedPaths.insert(pathId, ResolvedPath { .kind = kind, .defId = defId });
     _ := &old;
     return .Ok(true);
+  }
+
+  /// Records that generic parameter `paramDef` takes slot `slot` in the generics of its item;
+  /// `constTy` is the type of a const parameter.
+  pub fn registerParamSlot(self: &mut Self, paramDef: DefId, slot: u32, constTy: TyId) -> Result<bool, AllocError> {
+    old := try self.paramSlots.insert(defKey(paramDef), ParamSlot { .slot = slot, .constTy = constTy });
+    _ := &old;
+    return .Ok(true);
+  }
+
+  /// Records the generic item typeck resolved path expression `exprId` to.
+  pub fn registerExprGenericRef(self: &mut Self, exprId: ExprId, r: ExprGenericRef) -> Result<bool, AllocError> {
+    old := try self.exprGenericRefs.insert(exprId, r);
+    _ := &old;
+    return .Ok(true);
+  }
+
+  /// Registers associated constant `defId` of a generic impl, or a trait's default, for
+  /// evaluation per instance.
+  pub fn registerGenericAssocConst(self: &mut Self, defId: DefId, c: GenericAssocConst) -> Result<bool, AllocError> {
+    old := try self.genericAssocConsts.insert(defKey(defId), c);
+    _ := &old;
+    return .Ok(true);
+  }
+
+  pub fn isGenericAssocConst(self: &Self, defId: DefId) -> bool {
+    return self.genericAssocConsts.contains(&defKey(defId));
+  }
+
+  fn instConstIdx(self: &Self, defId: DefId, args: GenericArgs) -> Option<usize> {
+    const es := self.instConsts.asSlice();
+    for (i: usize = 0; i < es.len; i++) {
+      if (es[i].defId.equals(defId) && es[i].args.equals(args)) {
+        return .Some(i);
+      }
+    }
+    return .None;
+  }
+
+  /// Value of `defId` instantiated with `args`, once evaluated (or recorded).
+  pub fn lookupInstConst(self: &Self, defId: DefId, args: GenericArgs) -> Option<&ConstVal> {
+    if let .Some(i) = self.instConstIdx(defId, args) {
+      if let .Some(v) = &self.instConsts.asSlice()[i].val {
+        return .Some(v);
+      }
+    }
+    return .None;
+  }
+
+  /// Records `val` as the value of `defId` for `args`, such as the value of the impl's constant
+  /// selected for a trait's associated constant.
+  pub fn recordInstConst(self: &mut Self, defId: DefId, args: GenericArgs, val: ConstVal) -> Result<bool, AllocError> {
+    if let .Some(i) = self.instConstIdx(defId, args) {
+      self.instConsts.asMutSlice()[i].val = .Some(val);
+      return .Ok(true);
+    }
+    try self.instConsts.push(InstConstEntry {
+      .defId = defId, .args = args, .isEvaluating = false, .val = Option<ConstVal>.Some(val)
+    });
+    return .Ok(true);
+  }
+
+  /// `args` with the generic arguments of the body being evaluated substituted in.
+  fn substCurArgs(self: &Self, types: &mut TypeArena, args: GenericArgs, span: Span) -> Result<GenericArgs, ConstEvalError> {
+    if (self.curArgs.isEmpty() || args.isEmpty()) {
+      return .Ok(args);
+    }
+    const src := try mapAllocErr(self._alloc, span, Vec<GenericArg>.fromSlice(self._alloc, types.genericArgsSlice(args)));
+    out := Vec<GenericArg>.new(self._alloc);
+    for (i: usize = 0; i < src.len(); i++) {
+      const g := src.asSlice()[i];
+      if (g.kind == GenericArgKind.TypeArg) {
+        const t := match substituteTy(self._alloc, types, g.ty, self.curArgs) {
+          .Ok(v) => v,
+          .Err(_) => {
+            return .Err(makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "cannot substitute generic arguments"));
+          },
+        };
+        _ := try mapAllocErr(self._alloc, span, out.push(GenericArg.ofType(t)));
+      } else if (g.kind == GenericArgKind.ConstArg && g.constVal.kind == TyConstValKind.Param) {
+        const pIdx := @cast<usize>(g.constVal.lo);
+        const cur := types.genericArgsSlice(self.curArgs);
+        if (pIdx < cur.len && cur[pIdx].kind == GenericArgKind.ConstArg) {
+          _ := try mapAllocErr(self._alloc, span, out.push(cur[pIdx]));
+        } else {
+          _ := try mapAllocErr(self._alloc, span, out.push(g));
+        }
+      } else {
+        _ := try mapAllocErr(self._alloc, span, out.push(g));
+      }
+    }
+    return mapAllocErr(self._alloc, span, types.internGenericArgs(out.asSlice()));
+  }
+
+  /// Evaluates the associated constant `defId` registered with [`registerGenericAssocConst`]
+  /// for the generic arguments `args` of its impl (or, for a trait's default, `Self` followed
+  /// by the trait's arguments). Fails with [`ConstEvalErrKind.NeedsInstance`] when the value
+  /// needs another trait's constant selected first.
+  pub fn evalConstInstance(
+    self: &mut Self,
+    ast: &AstArena,
+    defId: DefId,
+    args: GenericArgs,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<ConstVal, ConstEvalError> {
+    entryIdx := self.instConstIdx(defId, args);
+    if let .Some(i) = entryIdx {
+      if let .Some(v) = &self.instConsts.asSlice()[i].val {
+        return v.clone(self._alloc, span);
+      }
+      if (self.instConsts.asSlice()[i].isEvaluating) {
+        return .Err(recordDiag(
+          diags,
+          self._alloc,
+          makeErr(self._alloc, ConstEvalErrKind.CycleDetected, span, "cycle detected evaluating associated constant")
+          ));
+      }
+    }
+    const gc := match self.genericAssocConsts.get(&defKey(defId)) {
+      .Some(g) => *g,
+      .None => {
+        return .Err(makeErr(self._alloc, ConstEvalErrKind.UnknownIdent, span, "unknown associated constant"));
+      },
+    };
+    if ((types.argsFlags(args) & TY_FLAG_PARAM) != 0u8) {
+      return .Err(makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "constant depends on generic parameters"));
+    }
+    const selfTy := match substituteTy(self._alloc, types, gc.selfTy, args) {
+      .Ok(t) => t,
+      .Err(_) => {
+        return .Err(makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "cannot substitute generic arguments"));
+      },
+    };
+    const expTy := match substituteTy(self._alloc, types, gc.ty, args) {
+      .Ok(t) => t,
+      .Err(_) => {
+        return .Err(makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "cannot substitute generic arguments"));
+      },
+    };
+    idx := 0usize;
+    if let .Some(i) = entryIdx {
+      idx = i;
+    } else {
+      idx = self.instConsts.len();
+      _ := try mapAllocErr(self._alloc, span, self.instConsts.push(InstConstEntry {
+        .defId = defId, .args = args, .isEvaluating = false, .val = Option<ConstVal>.None,
+      }));
+    }
+    self.instConsts.asMutSlice()[idx].isEvaluating = true;
+    const oldArgs := self.curArgs;
+    const oldSelfTy := self.currentSelfTy;
+    const oldSelfSym := self.currentSelfSym;
+    const oldRetTy := self.currentRetTy;
+    self.curArgs = args;
+    self.currentSelfTy = selfTy;
+    self.currentSelfSym = NO_SYMBOL;
+    self.currentRetTy = NO_TY;
+    const res := self.evalExprWithTy(ast, gc.init, expTy, tokens, sourceMap, interner, types, adts, layoutEng, diags);
+    self.curArgs = oldArgs;
+    self.currentSelfTy = oldSelfTy;
+    self.currentSelfSym = oldSelfSym;
+    self.currentRetTy = oldRetTy;
+    self.instConsts.asMutSlice()[idx].isEvaluating = false;
+    if let .Ok(v) = &res {
+      self.instConsts.asMutSlice()[idx].val = .Some(try v.clone(self._alloc, span));
+    }
+    return res;
+  }
+
+  /// Value of the path expression `exprId` that typeck resolved to the generic item `r`, or
+  /// `.None` when the path is left to name-based evaluation.
+  fn evalGenericRefExpr(
+    self: &mut Self,
+    ast: &AstArena,
+    r: ExprGenericRef,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<Option<ConstVal>, ConstEvalError> {
+    const ownGeneric := (types.argsFlags(r.args) & TY_FLAG_PARAM) != 0u8;
+    const cArgs := try self.substCurArgs(types, r.args, span);
+    if ((types.argsFlags(cArgs) & TY_FLAG_PARAM) != 0u8) {
+      return .Err(recordDiag(
+        diags,
+        self._alloc,
+        makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "constant depends on generic parameters")
+        ));
+    }
+    if let .Some(v) = self.lookupInstConst(r.defId, cArgs) {
+      return .Ok(.Some(try v.clone(self._alloc, span)));
+    }
+    if (!r.viaTrait && self.isGenericAssocConst(r.defId)) {
+      return .Ok(.Some(try self.evalConstInstance(
+        ast, r.defId, cArgs, tokens, sourceMap, interner, types, adts, layoutEng, diags, span
+        )));
+    }
+    if (r.viaTrait && ownGeneric) {
+      // A non-generic impl's constant is found by name; others take impl selection.
+      const ga := types.genericArgsSlice(cArgs);
+      if (ga.len > 0usize && ga[0].kind == GenericArgKind.TypeArg) {
+        const selfTy := ga[0].ty;
+        if let .Some(av) = try self.evalAstImplAssocConst(
+          ast, selfTy, r.traitName, NO_SYMBOL, r.name, tokens, sourceMap, interner, types, adts, layoutEng, diags, span
+        ) {
+          return .Ok(.Some(av));
+        }
+      }
+      self.neededDef = r.defId;
+      self.neededArgs = cArgs;
+      return .Err(recordDiag(
+        diags,
+        self._alloc,
+        makeErr(self._alloc, ConstEvalErrKind.NeedsInstance, span, "constant needs impl selection")
+        ));
+    }
+    return .Ok(.None);
   }
 
   /// Definition the resolver bound `pathId` to when the binding is of `kind`, else an invalid id.
@@ -2182,8 +2501,16 @@ impl ConstInterp {
         if (text.eq(nm, "f64")) { return .Ok(types.tyF64); }
         if (text.eq(nm, "f128")) { return .Ok(types.tyF128); }
 
-        // A generic parameter's type is not known here, whatever else shares its name.
-        if (self.resolvedPathDef(pathId, ResolvedPathKind.GenericParam).isValid()) {
+        // A generic parameter's type is only known from the arguments of the body evaluated.
+        const gpDef := self.resolvedPathDef(pathId, ResolvedPathKind.GenericParam);
+        if (gpDef.isValid()) {
+          if let .Some(ps) = self.paramSlots.get(&defKey(gpDef)) {
+            const slot := @cast<usize>(ps.slot);
+            const cur := types.genericArgsSlice(self.curArgs);
+            if (segIds.len == 1usize && slot < cur.len && cur[slot].kind == GenericArgKind.TypeArg) {
+              return .Ok(cur[slot].ty);
+            }
+          }
           return .Ok(NO_TY);
         }
         // Check registered generic or non-generic ADT
@@ -4894,6 +5221,32 @@ impl ConstInterp {
     diags: &mut DiagBag,
     span: Span,
   ) -> Result<ConstVal, ConstEvalError> {
+    const calleeArgs := self.pendingCallArgs;
+    self.pendingCallArgs = GenericArgs.empty();
+    const oldArgs := self.curArgs;
+    self.curArgs = calleeArgs;
+    const res := self.invokeAstConstFnInner(sig, bodyExpr, selfSym, selfTyIn, args, ast, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
+    self.curArgs = oldArgs;
+    return res;
+  }
+
+  fn invokeAstConstFnInner(
+    self: &mut Self,
+    sig: &FnSig,
+    bodyExpr: ExprId,
+    selfSym: SymbolId,
+    selfTyIn: TyId,
+    args: &[ConstVal],
+    ast: &AstArena,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<ConstVal, ConstEvalError> {
     if (self.depth >= self.maxDepth) {
       return .Err(recordDiag(
         diags,
@@ -5090,6 +5443,29 @@ impl ConstInterp {
   }
 
   fn invokeConstFnIndex(
+    self: &mut Self,
+    fnIdx: usize,
+    args: &[ConstVal],
+    ast: &AstArena,
+    tokens: Option<&TokenArena>,
+    sourceMap: Option<&SourceMap>,
+    interner: &IdentInterner,
+    types: &mut TypeArena,
+    adts: &mut AdtRegistry,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<ConstVal, ConstEvalError> {
+    const calleeArgs := self.pendingCallArgs;
+    self.pendingCallArgs = GenericArgs.empty();
+    const oldArgs := self.curArgs;
+    self.curArgs = calleeArgs;
+    const res := self.invokeConstFnIndexInner(fnIdx, args, ast, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
+    self.curArgs = oldArgs;
+    return res;
+  }
+
+  fn invokeConstFnIndexInner(
     self: &mut Self,
     fnIdx: usize,
     args: &[ConstVal],
@@ -5360,6 +5736,14 @@ impl ConstInterp {
         return self.evalBlock(ast, label, stmts, tail, expTy, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags);
       },
       ExprKind.Path(pathId) => {
+        if let .Some(grPtr) = self.exprGenericRefs.get(&exprId) {
+          const gr := *grPtr;
+          if (!gr.isFn) {
+            if let .Some(v) = try self.evalGenericRefExpr(ast, gr, tokens, sourceMap, interner, types, adts, layoutEng, diags, en.span) {
+              return .Ok(v);
+            }
+          }
+        }
         return self.evalPathExpr(ast, pathId, expTy, frame, tokens, sourceMap, interner, types, adts, layoutEng, diags, en.span);
       },
       ExprKind.Unary { op, expr } => {
@@ -6003,6 +6387,32 @@ impl ConstInterp {
     return .Ok(res);
   }
 
+  /// Value of const generic parameter `paramDef` in the body being evaluated.
+  fn evalConstParam(
+    self: &mut Self,
+    paramDef: DefId,
+    types: &mut TypeArena,
+    layoutEng: &mut LayoutEngine,
+    diags: &mut DiagBag,
+    span: Span,
+  ) -> Result<ConstVal, ConstEvalError> {
+    if let .Some(ps) = self.paramSlots.get(&defKey(paramDef)) {
+      const slot := @cast<usize>(ps.slot);
+      const cTy := ps.constTy;
+      const cur := types.genericArgsSlice(self.curArgs);
+      if (slot < cur.len && cur[slot].kind == GenericArgKind.ConstArg) {
+        if let .Some(v) = ConstVal.fromTyConstValAs(types, layoutEng, cur[slot].constVal, cTy) {
+          return .Ok(v);
+        }
+      }
+    }
+    return .Err(recordDiag(
+      diags,
+      self._alloc,
+      makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "constant depends on generic parameters")
+      ));
+  }
+
   fn evalPathExpr(
     self: &mut Self,
     ast: &AstArena,
@@ -6028,6 +6438,10 @@ impl ConstInterp {
         ));
     }
 
+    const constParamDef := self.resolvedPathDef(pathId, ResolvedPathKind.ConstParam);
+    if (constParamDef.isValid()) {
+      return self.evalConstParam(constParamDef, types, layoutEng, diags, span);
+    }
     // Items the name resolver bound this path to, whatever else shares their name.
     if let .Some(constIdx) = self.resolvedConstIdx(pathId) {
       return self.evalConstByIdx(ast, constIdx, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
@@ -9044,6 +9458,20 @@ impl ConstInterp {
 
     match calleeNode.kind {
       ExprKind.Path(pathId) => {
+        calleeArgs := GenericArgs.empty();
+        if let .Some(grPtr) = self.exprGenericRefs.get(&calleeExpr) {
+          const gr := *grPtr;
+          if (gr.isFn) {
+            calleeArgs = try self.substCurArgs(types, gr.args, span);
+            if ((types.argsFlags(calleeArgs) & TY_FLAG_PARAM) != 0u8) {
+              return .Err(recordDiag(
+                diags,
+                self._alloc,
+                makeErr(self._alloc, ConstEvalErrKind.TooGeneric, span, "call depends on generic parameters")
+                ));
+            }
+          }
+        }
         if let .Some(cTyPtr) = self.exprTypes.get(&calleeExpr) {
           const cTy := *cTyPtr;
           if (cTy != NO_TY && types.node(cTy).kind == TyKind.FnDef) {
@@ -9051,7 +9479,7 @@ impl ConstInterp {
             if (cDefId.isValid()) {
               for (fi: usize = 0; fi < self.constFns.len(); fi++) {
                 if (self.constFns.asSlice()[fi].defId.equals(cDefId)) {
-                  return self.evalCallFnIndex(fi, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
+                  return self.evalCallFnIndex(fi, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span, calleeArgs);
                 }
               }
             }
@@ -9097,7 +9525,8 @@ impl ConstInterp {
               return .Ok(ConstVal.Ptr { .ty = rawTy, .ptr = *ptr });
             }
           }
-          if (text.eq(fnName, "panic") || text.eq(fnName, "panic_const") || text.eq(fnName, "unreachable")) {
+          if (text.eq(fnName, "panic") || text.eq(fnName, "panic_const") || text.eq(fnName, "unreachable")
+            || text.eq(fnName, "panic_fmt")) {
             return .Err(recordDiag(
               diags,
               self._alloc,
@@ -9130,6 +9559,7 @@ impl ConstInterp {
                       if (flow.kind != FlowKind.Normal) { return .Ok(ConstVal.Unit { .ty = types.tyUnit }); }
                       _ := try mapAllocErr(self._alloc, span, evalArgs.push(av));
                     }
+                    self.pendingCallArgs = calleeArgs;
                     return self.invokeAstConstFn(
                       &hit.sig,
                       hit.bodyExpr,
@@ -9287,6 +9717,7 @@ impl ConstInterp {
                   }
                 }
               }
+              self.pendingCallArgs = calleeArgs;
               return self.invokeAstConstFn(
                 &hit.sig,
                 hit.bodyExpr,
@@ -9316,7 +9747,7 @@ impl ConstInterp {
             };
           }
           if (targetFnIdx != ~0usize) {
-            return self.evalCallFnIndex(targetFnIdx, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
+            return self.evalCallFnIndex(targetFnIdx, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span, calleeArgs);
           }
 
           if (text.eq(fnName, "Some") && argIds.len == 1usize) {
@@ -9606,6 +10037,7 @@ impl ConstInterp {
     layoutEng: &mut LayoutEngine,
     diags: &mut DiagBag,
     span: Span,
+    calleeArgs: GenericArgs,
   ) -> Result<ConstVal, ConstEvalError> {
     const pCount := self.constFns.asSlice()[fnIdx].params.len();
     evalArgs := Vec<ConstVal>.new(self._alloc);
@@ -9615,6 +10047,7 @@ impl ConstInterp {
       if (flow.kind != FlowKind.Normal) { return .Ok(ConstVal.Unit { .ty = types.tyUnit }); }
       _ := try mapAllocErr(self._alloc, span, evalArgs.push(av));
     }
+    self.pendingCallArgs = calleeArgs;
     return self.invokeConstFnIndex(fnIdx, evalArgs.asSlice(), ast, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
   }
 
@@ -10081,7 +10514,7 @@ impl ConstInterp {
       _ => {},
     };
     if (targetFnIdx != ~0usize) {
-      return self.evalCallFnIndex(targetFnIdx, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span);
+      return self.evalCallFnIndex(targetFnIdx, ast, argIds, frame, flow, tokens, sourceMap, interner, types, adts, layoutEng, diags, span, GenericArgs.empty());
     }
 
     return .Err(recordDiag(
