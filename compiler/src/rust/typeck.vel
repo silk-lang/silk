@@ -273,8 +273,26 @@ pub owned struct FnTypeckResult {
   pub constEvalResults: HashMap<ast.ExprId, ce.ConstVal>,
   pub arrayLengths: HashMap<ast.ExprId, u64>,
   pub callableKinds: HashMap<ast.ExprId, u8>,
+  /// The future each `.await` polls (`<T as IntoFuture>::IntoFuture` of its operand).
+  pub awaitFutTys: HashMap<ast.ExprId, TyId>,
+  /// For an `async fn`: the coroutine its body is, and the coroutine type it returns.
+  pub asyncCoroutineDef: DefId,
+  pub asyncCoroutineTy: TyId,
   pub hasErrors: bool,
 };
+
+/// The `DefId` of `Future::poll`, the only method of `Future`.
+pub fn futurePollDefId(env: &TraitEnv) -> DefId {
+  if let .Some(tr) = env.getTrait(env.wellKnown.traitFuture) {
+    const ais := tr.assocItems.asSlice();
+    for (i: usize = 0; i < ais.len; i++) {
+      if (ais[i].kind == meta.AssocItemKind.AssocFn) {
+        return ais[i].defId;
+      }
+    }
+  }
+  return DefId.invalid();
+}
 
 impl FnTypeckResult {
   pub fn new(a: AllocRef, defId: DefId, bodyExpr: ast.ExprId) -> FnTypeckResult {
@@ -302,6 +320,9 @@ impl FnTypeckResult {
       .constEvalResults = HashMap<ast.ExprId, ce.ConstVal>.new(a),
       .arrayLengths = HashMap<ast.ExprId, u64>.new(a),
       .callableKinds = HashMap<ast.ExprId, u8>.new(a),
+      .awaitFutTys = HashMap<ast.ExprId, TyId>.new(a),
+      .asyncCoroutineDef = DefId.invalid(),
+      .asyncCoroutineTy = NO_TY,
       .hasErrors = false,
     };
   }
@@ -360,6 +381,15 @@ impl FnTypeckResult {
 }
 
 /// Complete typed crate bundle produced by [`typeckCrate`].
+/// An auto-trait obligation on a type containing a coroutine or `impl Trait`, proven before the
+/// coroutines' witnesses were known; checked again once they are.
+pub struct DeferredAutoCheck {
+  pub ty: TyId,
+  pub traitDefId: DefId,
+  pub paramEnvId: u32,
+  pub span: Span,
+};
+
 pub owned struct CrateTypeckResult {
   _alloc: AllocRef,
   pub types: TypeArena,
@@ -379,11 +409,56 @@ pub owned struct CrateTypeckResult {
   /// Whether typechecking skipped registering the external crates' const items with the
   /// evaluator (see `typeckCrate`); `populatePendingExternCtfe` registers them.
   pub externCtfePending: bool,
+  pub deferredAutoChecks: Vec<DeferredAutoCheck>,
 };
+
+/// Whether `ty` mentions a coroutine or an `impl Trait` type.
+fn tyMentionsCoroutine(types: &TypeArena, ty: TyId, depth: u32) -> bool {
+  if (ty == NO_TY || depth > 64u32) { return false; }
+  const n := types.node(ty);
+  if (n.kind == TyKind.Coroutine || n.kind == TyKind.Opaque) { return true; }
+  if (n.inner != NO_TY && tyMentionsCoroutine(types, n.inner, depth + 1u32)) { return true; }
+  const tl := types.tyListSlice(n.tyList);
+  for (i: usize = 0; i < tl.len; i++) {
+    if (tyMentionsCoroutine(types, tl[i], depth + 1u32)) { return true; }
+  }
+  const ga := types.genericArgsSlice(n.args);
+  for (i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg && tyMentionsCoroutine(types, ga[i].ty, depth + 1u32)) { return true; }
+  }
+  return false;
+}
 
 impl CrateTypeckResult {
   pub fn fnResult(self: &Self, defIdx: u32) -> Option<&FnTypeckResult> {
     return self.fnResults.get(&defIdx);
+  }
+
+  /// Checks the deferred auto-trait obligations again, now that the coroutine transform has
+  /// recorded what each coroutine holds across its suspension points (rustc's coroutine witness).
+  pub fn recheckDeferredAutoTraits(self: &mut Self, diags: &mut DiagBag) -> Result<bool, AllocError> {
+    if (self.deferredAutoChecks.isEmpty()) {
+      return .Ok(true);
+    }
+    self.traitSolver.clearCache();
+    const checks := try Vec<DeferredAutoCheck>.fromSlice(self._alloc, self.deferredAutoChecks.asSlice());
+    allOk := true;
+    for (i: usize = 0; i < checks.len(); i++) {
+      const c := checks.asSlice()[i];
+      infer := InferTable.new(self._alloc);
+      const sol := try self.traitSolver.solveTrait(
+        &self.traitEnv, &mut self.types, &mut infer, c.paramEnvId, c.traitDefId, c.ty, GenericArgs.empty()
+      );
+      if (sol.isProven()) { continue; }
+      allOk = false;
+      const kind := self.traitEnv.wellKnown.classify(c.traitDefId);
+      const msg: &[u8] = (kind == BuiltinTraitKind.Sync)
+      ? "future cannot be shared between threads safely"
+        : "future cannot be sent between threads safely";
+      _ := try diags.emitError(DiagCode.None, c.span, msg);
+      self.hasErrors = true;
+    }
+    return .Ok(allOk);
   }
 }
 
@@ -3766,6 +3841,7 @@ impl TypeckEngine {
       .ctfeAst = Option<ast.AstArena>.None,
       .ctfeTokens = Option<token.TokenArena>.None,
       .externCtfePending = false,
+      .deferredAutoChecks = Vec<DeferredAutoCheck>.new(self._alloc),
     };
 
     out.traitEnv.setStaticLtSyms(interner);
@@ -4526,7 +4602,6 @@ impl TypeckEngine {
     }
     if (isAsyncFn) {
       ctx.asyncDepth = 1u32;
-      _ := try ctx.emitErr(&mut fnRes, diags, DiagCode.AsyncUnsupported, sig.span, "`async` is not supported by vel yet: it has no coroutine lowering");
     }
     ctx.inConstCtx = isConstFn;
 
@@ -4565,6 +4640,28 @@ impl TypeckEngine {
     _ := try self.coerceOrUnify(bodyExpr, gotBodyTy, ctx.retTy, bodySpan, diags, out, &mut ctx, &mut fnRes);
 
     _ := try self.finalizeFnCtx(astArena, &mut ctx, &mut fnRes, diags, out);
+
+    // An `async fn` returns the coroutine of its body, which captures the parameters by value:
+    // `fn f(a: A) -> impl Future { async move { let a = a; body } }`.
+    if (isAsyncFn && opaqueDef.isValid()) {
+      const coDef := self.allocClosureDefId();
+      _ := try out.traitEnv.registerParamEnvForDef(coDef, envId);
+      const outTy := try self.finishTy(&mut ctx, out, effectiveBodyRetTy);
+      const upvarTuple := try out.types.mkTuple(paramTysCopy.asSlice());
+      coArgs := Vec<GenericArg>.new(self._alloc);
+      try coArgs.push(GenericArg.ofType(outTy));
+      try coArgs.push(GenericArg.ofType(upvarTuple));
+      const opArgsCopy := try Vec<GenericArg>.fromSlice(self._alloc, out.types.genericArgsSlice(out.types.node(retTy).args));
+      try coArgs.pushSlice(opArgsCopy.asSlice());
+      const coArgsI := try out.types.internGenericArgs(coArgs.asSlice());
+      const coTy := try out.types.mkCoroutine(coDef, coArgsI, false);
+      _ := try self.internCoroutineBodyTys(out, coTy, outTy);
+      if let .Some(opInfo) = out.traitEnv.getOpaqueMut(opaqueDef) {
+        opInfo.hiddenTy = coTy;
+      }
+      fnRes.asyncCoroutineDef = coDef;
+      fnRes.asyncCoroutineTy = coTy;
+    }
 
     // Record hidden concrete type(s) for RPIT (`impl Trait` or nested `Result<impl Trait, E>`)!
     if (!isAsyncFn && !rpitEntries.isEmpty()) {
@@ -5184,6 +5281,35 @@ impl TypeckEngine {
       }
     }
 
+    awKeys := Vec<ast.ExprId>.new(self._alloc);
+    for (ai: usize = 0; ai < fnRes.awaitFutTys.slotCount(); ai++) {
+      if (fnRes.awaitFutTys.slotOccupied(ai)) {
+        try awKeys.push(*fnRes.awaitFutTys.slotKey(ai));
+      }
+    }
+    for (i: usize = 0; i < awKeys.len(); i++) {
+      const k := awKeys.asSlice()[i];
+      if let .Some(tPtr) = fnRes.awaitFutTys.get(&k) {
+        const t := try self.finishTy(ctx, out, *tPtr);
+        // The types the lowering of `.await` uses: `&mut F`, `Pin<&mut F>` and `Poll<F::Output>`.
+        const refT := try out.types.mkRef(REGION_ERASED, t, Mutability.Mut);
+        if (out.traitEnv.wellKnown.tyPin.isValid()) {
+          pinArgs: [1]GenericArg = { GenericArg.ofType(refT) };
+          const pinGa := try out.types.internGenericArgs(pinArgs[0..1]);
+          _ := try out.types.mkAdt(out.traitEnv.wellKnown.tyPin, pinGa);
+        }
+        const awOut := fnRes.exprTy(k);
+        if (awOut != NO_TY && out.traitEnv.wellKnown.tyPoll.isValid()) {
+          const outT := try self.finishTy(ctx, out, awOut);
+          pollArgs: [1]GenericArg = { GenericArg.ofType(outT) };
+          const pollGa := try out.types.internGenericArgs(pollArgs[0..1]);
+          _ := try out.types.mkAdt(out.traitEnv.wellKnown.tyPoll, pollGa);
+        }
+        old := try fnRes.awaitFutTys.insert(k, t);
+        _ := &old;
+      }
+    }
+
     ciKeys := Vec<ast.ExprId>.new(self._alloc);
     for (ci: usize = 0; ci < fnRes.closureInfos.slotCount(); ci++) {
       if (fnRes.closureInfos.slotOccupied(ci)) {
@@ -5501,6 +5627,11 @@ impl TypeckEngine {
           &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, ob.traitDefId, sTy, tArgs
         );
         if (res.isProven()) {
+          if (out.traitEnv.wellKnown.classify(ob.traitDefId).isAutoTrait() && tyMentionsCoroutine(&out.types, sTy, 0u32)) {
+            try out.deferredAutoChecks.push(DeferredAutoCheck {
+              .ty = sTy, .traitDefId = ob.traitDefId, .paramEnvId = ctx.paramEnvId, .span = ob.span,
+            });
+          }
           if (ob.assocOutputTy != NO_TY) {
             if (res.normalizedTy != NO_TY) {
               _ := try ctx.infer.unify(&out.types, ob.assocOutputTy, res.normalizedTy);
@@ -13934,7 +14065,6 @@ impl TypeckEngine {
   ) -> Result<TyId, AllocError> {
     _ := expectedTy;
     const isMove := capture == ast.CaptureBy.Value;
-    _ := try ctx.emitErr(fnRes, diags, DiagCode.AsyncUnsupported, astArena.exprs.asSlice()[@cast<usize>(exprId)].span, "`async` is not supported by vel yet: it has no coroutine lowering");
     const savedRet := ctx.retTy;
     const outTy := try ctx.infer.freshTyVar(&mut out.types);
     ctx.retTy = outTy;
@@ -13990,6 +14120,7 @@ impl TypeckEngine {
       }
     }
     const cDefId := self.allocClosureDefId();
+    const coTy := try self.mkCoroutineTy(out, ctx, cDefId, outTy, finalCaps.asSlice(), interner.wk.kwSelfUpper);
     oldCaps := try fnRes.closureCaptures.insert(exprId, finalCaps);
     _ := &oldCaps;
     oldMode := try fnRes.upvarModes.insert(exprId, ClosureKind.FnOnce);
@@ -14001,9 +14132,87 @@ impl TypeckEngine {
     });
     _ := &oldInfo;
 
-    outArr: [1]GenericArg = { GenericArg.ofType(outTy) };
-    const coGa := try out.types.internGenericArgs(outArr[0..1]);
-    return out.types.mkCoroutine(cDefId, coGa, false);
+    _ := try out.traitEnv.registerParamEnvForDef(cDefId, ctx.paramEnvId);
+    return .Ok(coTy);
+  }
+
+  /// Interns the types a coroutine body uses besides its own: its resume argument
+  /// `*mut Context<'_>` (from `Future::poll`'s signature), `Pin<&mut C>` and `Poll<output>`.
+  fn internCoroutineBodyTys(self: &Self, out: &mut CrateTypeckResult, coTy: TyId, outTy: TyId) -> Result<bool, AllocError> {
+    const pollDef := futurePollDefId(&out.traitEnv);
+    if let .Some(fsig) = out.traitEnv.getFn(pollDef) {
+      if (fsig.paramTys.len() >= 2usize) {
+        const cxRef := fsig.paramTys.asSlice()[1];
+        const cxN := *out.types.node(cxRef);
+        if (cxN.kind == TyKind.Ref) {
+          _ := try out.types.mkRawPtr(cxN.inner, Mutability.Mut);
+        }
+      }
+    }
+    const refCo := try out.types.mkRef(REGION_ERASED, coTy, Mutability.Mut);
+    if (out.traitEnv.wellKnown.tyPin.isValid()) {
+      pinArgs: [1]GenericArg = { GenericArg.ofType(refCo) };
+      const pinGa := try out.types.internGenericArgs(pinArgs[0..1]);
+      _ := try out.types.mkAdt(out.traitEnv.wellKnown.tyPin, pinGa);
+    }
+    if (out.traitEnv.wellKnown.tyPoll.isValid()) {
+      pollArgs: [1]GenericArg = { GenericArg.ofType(outTy) };
+      const pollGa := try out.types.internGenericArgs(pollArgs[0..1]);
+      _ := try out.types.mkAdt(out.traitEnv.wellKnown.tyPoll, pollGa);
+    }
+    return .Ok(true);
+  }
+
+  /// The type of coroutine `defId`: `[output, (upvar types..), enclosing item's generics..]`.
+  fn mkCoroutineTy(
+    self: &Self,
+    out: &mut CrateTypeckResult,
+    ctx: &FnCheckCtx,
+    defId: DefId,
+    outTy: TyId,
+    caps: &[ClosureCapture],
+    selfSym: SymbolId,
+  ) -> Result<TyId, AllocError> {
+    upvarTys := Vec<TyId>.new(self._alloc);
+    for (ci: usize = 0; ci < caps.len; ci++) {
+      const cap := caps[ci];
+      capFieldTy := cap.capturedTy;
+      if (!cap.reborrowDeref && (cap.mode == CaptureKind.ByRef || cap.mode == CaptureKind.ByRefMut)) {
+        capFieldTy = try out.types.mkRef(
+          REGION_ERASED,
+          cap.capturedTy,
+          (cap.mode == CaptureKind.ByRefMut) ? Mutability.Mut : Mutability.Not
+        );
+      }
+      try upvarTys.push(capFieldTy);
+    }
+    coArgs := Vec<GenericArg>.new(self._alloc);
+    try coArgs.push(GenericArg.ofType(outTy));
+    try coArgs.push(GenericArg.ofType(try out.types.mkTuple(upvarTys.asSlice())));
+    // The enclosing fn's generic parameters with those of its impl or trait (`Self` first), so
+    // that each instantiation is its own coroutine.
+    params := Vec<GenericParamInfo>.new(self._alloc);
+    if let .Some(loc) = out.traitEnv.findTraitFnDecl(ctx.defId) {
+      try coArgs.push(GenericArg.ofType(try out.types.mkParam(0u32, selfSym)));
+      try params.pushSlice(out.traitEnv.traits.asSlice()[@cast<usize>(loc.ownerIdx)].generics.params.asSlice());
+    } else if let .Some(ii) = out.traitEnv.firstImplWithFn(ctx.defId) {
+      try params.pushSlice(out.traitEnv.impls.asSlice()[@cast<usize>(ii)].generics.params.asSlice());
+    }
+    if let .Some(fsig) = out.traitEnv.getFn(ctx.defId) {
+      try params.pushSlice(fsig.generics.params.asSlice());
+    }
+    const ps := params.asSlice();
+    for (pi: usize = 0; pi < ps.len; pi++) {
+      if (ps[pi].isType) {
+        try coArgs.push(GenericArg.ofType(try out.types.mkParam(ps[pi].index, ps[pi].name)));
+      } else if (ps[pi].isConst) {
+        try coArgs.push(GenericArg.ofConst(ConstVal.fromParam(ps[pi].constTy, ps[pi].index)));
+      }
+    }
+    const coArgsI := try out.types.internGenericArgs(coArgs.asSlice());
+    const coTy := try out.types.mkCoroutine(defId, coArgsI, false);
+    _ := try self.internCoroutineBodyTys(out, coTy, outTy);
+    return .Ok(coTy);
   }
 
   fn checkAwaitExpr(
@@ -14021,9 +14230,13 @@ impl TypeckEngine {
     ctx: &mut FnCheckCtx,
     fnRes: &mut FnTypeckResult,
   ) -> Result<TyId, AllocError> {
-    _ := exprId;
-    if (ctx.asyncDepth == 0u32) {
-      _ := try ctx.emitErr(fnRes, diags, DiagCode.MismatchedTypes, span, "`.await` is only allowed inside `async` functions and blocks");
+    // `.await` belongs to the innermost body: a plain closure inside an `async` block is not async.
+    inAsyncBody := ctx.asyncDepth > 0u32;
+    if (!ctx.closureStack.isEmpty() && !ctx.closureStack.asSlice()[ctx.closureStack.len() - 1usize].isAsync) {
+      inAsyncBody = false;
+    }
+    if (!inAsyncBody) {
+      _ := try ctx.emitErr(fnRes, diags, DiagCode.AwaitOutsideAsync, span, "`await` is only allowed inside `async` functions and blocks");
     }
     const futTy := try self.checkExprWithExpected(
       astArena, inner, NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
@@ -14034,32 +14247,29 @@ impl TypeckEngine {
     if (fnN.kind == TyKind.Coroutine) {
       const ga := out.types.genericArgsSlice(fnN.args);
       if (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) {
-        return .Ok(ga[0].ty);
+        const outTy := ga[0].ty;
+        oldA := try fnRes.awaitFutTys.insert(exprId, fr);
+        _ := &oldA;
+        return .Ok(outTy);
       }
     }
-    if (out.traitEnv.wellKnown.traitFuture.isValid()) {
-      const fDef := out.traitEnv.wellKnown.traitFuture;
-      const sol := try out.traitSolver.solveTrait(
-        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, fDef, fr, GenericArgs.empty()
-      );
-      if (sol.isProven()) {
-        if (sol.normalizedTy != NO_TY) { return .Ok(sol.normalizedTy); }
-        if let .Some(symOut) = interner.lookup("Output") {
-          const po := try out.traitSolver.projectAssocType(
-            &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, fDef,
-            fr, GenericArgs.empty(), symOut, GenericArgs.empty(), 0u32
-          );
-          if (po.isProven() && po.normalizedTy != NO_TY) { return .Ok(po.normalizedTy); }
-        }
-        return ctx.infer.freshTyVar(&mut out.types);
-      }
-    }
+    // `match IntoFuture::into_future(e) { mut pinned => loop { .. Future::poll(pinned) .. } }`
     if (out.traitEnv.wellKnown.traitIntoFuture.isValid()) {
       const ifDef := out.traitEnv.wellKnown.traitIntoFuture;
       const sol := try out.traitSolver.solveTrait(
         &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, ifDef, fr, GenericArgs.empty()
       );
       if (sol.isProven()) {
+        pinnedTy := fr;
+        if let .Some(symIf) = interner.lookup("IntoFuture") {
+          const pf := try out.traitSolver.projectAssocType(
+            &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, ifDef,
+            fr, GenericArgs.empty(), symIf, GenericArgs.empty(), 0u32
+          );
+          if (pf.isProven() && pf.normalizedTy != NO_TY) { pinnedTy = pf.normalizedTy; }
+        }
+        oldA := try fnRes.awaitFutTys.insert(exprId, pinnedTy);
+        _ := &oldA;
         if let .Some(symOut) = interner.lookup("Output") {
           const po := try out.traitSolver.projectAssocType(
             &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, ifDef,
@@ -14070,7 +14280,7 @@ impl TypeckEngine {
         return ctx.infer.freshTyVar(&mut out.types);
       }
     }
-    _ := try ctx.emitErr(fnRes, diags, DiagCode.TraitNotImplemented, span, "expression does not implement `Future` or `IntoFuture`");
+    _ := try ctx.emitErr(fnRes, diags, DiagCode.TraitNotImplemented, span, "expression is not a future");
     return .Ok(out.types.tyError);
   }
 }

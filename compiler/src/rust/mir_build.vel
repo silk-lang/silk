@@ -21,6 +21,7 @@ import rust.mir {
   BodyId,
   BorrowKind,
   CastKind,
+  CoroutineBodyKind,
   LocalId,
   MirBody,
   MirConst,
@@ -63,6 +64,7 @@ import rust.typeck {
   CrateTypeckResult,
   FnTypeckResult,
   ForDesugarInfo,
+  futurePollDefId,
   MethodResolution,
   NodeResolution,
   NodeResolutionKind,
@@ -2858,6 +2860,20 @@ owned struct MirCrateState {
   kwSelfLower: SymbolId,
 };
 
+/// The resume argument type of coroutine bodies: `*mut Context<'_>`, from `Future::poll`.
+fn coroutineResumeTy(cs: &MirCrateState, typeck: &CrateTypeckResult) -> TyId {
+  if let .Some(fsig) = typeck.traitEnv.getFn(futurePollDefId(&typeck.traitEnv)) {
+    if (fsig.paramTys.len() >= 2usize) {
+      const cxRef := fsig.paramTys.asSlice()[1];
+      if (typeck.types.node(cxRef).kind == TyKind.Ref) {
+        const inner := typeck.types.node(cxRef).inner;
+        return cs.tyIndex.findRawPtr(inner, true, typeck.types.tyUnit);
+      }
+    }
+  }
+  return typeck.types.tyUnit;
+}
+
 struct ConstParamSlot {
   slot: u32,
   ty: TyId,
@@ -5373,6 +5389,12 @@ impl MirBodyBuilder {
     return .Ok(true);
   }
 
+  /// Lowers `e.await` inside a coroutine body (rustc's desugaring):
+  /// `match IntoFuture::into_future(e) { mut pinned => loop {
+  ///   match Future::poll(Pin::new_unchecked(&mut pinned), &mut *cx) { Ready(x) => break x, Pending => {} }
+  ///   yield; } }`
+  /// where `cx` is the resume argument `_2`. A coroutine dropped at the `yield` drops what is in
+  /// scope there, as `return` would, and then ends (`CoroutineDrop`).
   fn lowerAwaitExpr(
     self: &mut Self,
     cs: &mut MirCrateState,
@@ -5382,33 +5404,140 @@ impl MirBodyBuilder {
     fnRes: Option<&FnTypeckResult>,
     tokens: Option<&token.TokenArena>,
     interner: Option<&IdentInterner>,
+    exprId: ast.ExprId,
     inner: ast.ExprId,
     dest: Place,
     span: Span,
   ) -> Result<bool, AllocError> {
+    const innerTy := safeTy(&typeck.types, self.exprTy(typeck, fnRes, inner));
+    futTy := innerTy;
+    if let .Some(fr) = fnRes {
+      if let .Some(t) = fr.awaitFutTys.get(&exprId) {
+        futTy = safeTy(&typeck.types, *t);
+      }
+    }
+    const outTy := safeTy(&typeck.types, self.exprTy(typeck, fnRes, exprId));
+    const wk := &typeck.traitEnv.wellKnown;
+    const pollDef := futurePollDefId(&typeck.traitEnv);
+    const futRefTy := cs.tyIndex.findRef(futTy, true, NO_TY);
+    pinArgs: [1]GenericArg = { GenericArg.ofType(futRefTy) };
+    const pinTy := cs.tyIndex.findApp(&typeck.types, TyKind.Adt, wk.tyPin, pinArgs[0..1], NO_TY);
+    pollArgs: [1]GenericArg = { GenericArg.ofType(outTy) };
+    const pollTy := cs.tyIndex.findApp(&typeck.types, TyKind.Adt, wk.tyPoll, pollArgs[0..1], NO_TY);
+    cxRefTy := NO_TY;
+    if let .Some(fsig) = typeck.traitEnv.getFn(pollDef) {
+      if (fsig.paramTys.len() >= 2usize) { cxRefTy = fsig.paramTys.asSlice()[1]; }
+    }
+    if (self.body.coroutine != CoroutineBodyKind.Source || !pollDef.isValid() || futRefTy == NO_TY
+      || pinTy == NO_TY || pollTy == NO_TY || cxRefTy == NO_TY) {
+      // Not in a coroutine body (typeck reported it) or no `core::future`: evaluate and stop.
+      _ := try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, NO_TY);
+      self.setCurTerm(TerminatorKind.Unreachable, span);
+      return .Ok(true);
+    }
+
+    const parentScope := self.curScope;
+    const awaitScope := try self.enterScope(span);
     const futOp := try self.lowerExprToOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, NO_TY);
-    const pollDef := findTraitMethodDefId(typeck, typeck.traitEnv.wellKnown.traitFuture, "poll", interner);
-    if (pollDef.isValid()) {
-      const nextBb := try self.newCurBlock(span);
+    if (self.terminated) {
+      _ := try self.exitScope(awaitScope, span);
+      return .Ok(true);
+    }
+    const pinned := try self.freshUninitTemp(typeck, futTy, Mutability.Mut, span);
+    const intoDef := findTraitMethodDefId(typeck, wk.traitIntoFuture, "into_future", interner);
+    if (futTy != innerTy && intoDef.isValid()) {
+      const afterBb := try self.newCurBlock(span);
       const cleanupBb := try self.buildCurCleanup(span);
-      argsVec := Vec<Operand>.new(self._alloc);
-      try argsVec.push(futOp);
+      ifArgs := Vec<Operand>.new(self._alloc);
+      try ifArgs.push(futOp);
       self.setCurTerm(
         TerminatorKind.Call {
-        .func = Operand.Constant(MirConst.fnItem(typeck.types.tyUnit, pollDef, GenericArgs.empty())),
-        .args = argsVec,
-        .destination = dest,
-        .target = nextBb,
+        .func = Operand.Constant(MirConst.fnItem(typeck.types.tyUnit, intoDef, GenericArgs.empty())),
+        .args = ifArgs,
+        .destination = Place.fromLocal(pinned),
+        .target = afterBb,
         .unwind = (cleanupBb != NO_BB) ? UnwindAction.Cleanup : UnwindAction.Continue,
         .cleanupBlock = cleanupBb,
       },
         span
       );
-      sc := self.curScope;
-      self.switchTo(nextBb, sc);
+      self.switchTo(afterBb, awaitScope);
     } else {
-      _ := try self.emitAssign(dest, Rvalue.Use(futOp), span);
+      _ := try self.emitAssign(Place.fromLocal(pinned), Rvalue.Use(futOp), span);
     }
+    _ := try self.activateTemp(typeck, pinned);
+
+    const loopBb := try self.newCurBlock(span);
+    self.terminateGoto(loopBb, span);
+    self.switchTo(loopBb, awaitScope);
+    const refTmp := try self.freshRefTemp(typeck, futRefTy, Mutability.Not, span);
+    _ := try self.emitAssign(
+      Place.fromLocal(refTmp),
+      Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Mut, .place = Place.fromLocal(pinned) },
+      span
+    );
+    const pinTmp := try self.freshRefTemp(typeck, pinTy, Mutability.Not, span);
+    pinOps: [1]Operand = { Operand.Move(Place.fromLocal(refTmp)) };
+    const pinRv := try self.body.makeAggregateRvalue(
+      AggregateKind.Adt {
+      .defId = wk.tyPin, .variantIdx = 0u32, .args = typeck.types.node(pinTy).args, .activeField = ~0u32,
+    },
+      pinOps[0..1]
+    );
+    _ := try self.emitAssign(Place.fromLocal(pinTmp), pinRv, span);
+    const cxTmp := try self.freshRefTemp(typeck, cxRefTy, Mutability.Not, span);
+    const cxPlace := try self.appendProjection(Place.fromLocal(2u32), Projection.Deref);
+    _ := try self.emitAssign(
+      Place.fromLocal(cxTmp),
+      Rvalue.Ref { .regionIdx = 0u32, .kind = BorrowKind.Mut, .place = cxPlace },
+      span
+    );
+    const pollRes := try self.freshUninitTemp(typeck, pollTy, Mutability.Mut, span);
+    const polledBb := try self.newCurBlock(span);
+    const cleanupBb2 := try self.buildCurCleanup(span);
+    pArgs := Vec<Operand>.new(self._alloc);
+    try pArgs.push(Operand.Move(Place.fromLocal(pinTmp)));
+    try pArgs.push(Operand.Move(Place.fromLocal(cxTmp)));
+    self.setCurTerm(
+      TerminatorKind.Call {
+      .func = Operand.Constant(MirConst.fnItem(typeck.types.tyUnit, pollDef, GenericArgs.empty())),
+      .args = pArgs,
+      .destination = Place.fromLocal(pollRes),
+      .target = polledBb,
+      .unwind = (cleanupBb2 != NO_BB) ? UnwindAction.Cleanup : UnwindAction.Continue,
+      .cleanupBlock = cleanupBb2,
+    },
+      span
+    );
+
+    self.switchTo(polledBb, awaitScope);
+    const readyIdx := findVariantIdxByName(typeck, wk.tyPoll, "Ready", interner, 0u32);
+    const discrTmp := try self.freshTemp(typeck, typeck.types.tyIsize, Mutability.Not, span);
+    _ := try self.emitAssign(Place.fromLocal(discrTmp), Rvalue.Discriminant(Place.fromLocal(pollRes)), span);
+    const readyBb := try self.newCurBlock(span);
+    const pendingBb := try self.newCurBlock(span);
+    sw := SwitchTargets.new(self._alloc, pendingBb);
+    try sw.addCase(@cast<u64>(readyIdx), readyBb);
+    self.setCurTerm(TerminatorKind.SwitchInt { .discr = Operand.Copy(Place.fromLocal(discrTmp)), .targets = sw }, span);
+
+    // Pending: suspend. Resuming polls again; dropping the coroutine here drops every live local.
+    self.switchTo(pendingBb, awaitScope);
+    const dropBb := try self.newCurBlock(span);
+    self.setCurTerm(TerminatorKind.Yield { .resume = loopBb, .drop = dropBb }, span);
+    self.switchTo(dropBb, awaitScope);
+    _ := try self.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span);
+    if (!self.terminated) {
+      const dbb := self.curBb;
+      self.setTerm(dbb, TerminatorKind.CoroutineDrop, ROOT_SCOPE, span);
+      self.terminated = true;
+    }
+
+    self.switchTo(readyBb, awaitScope);
+    const dcPlace := try self.appendProjection(Place.fromLocal(pollRes), Projection.Downcast(readyIdx));
+    const valPlace := try self.appendProjection(dcPlace, Projection.Field { .fieldIdx = 0u32, .ty = outTy });
+    _ := try self.emitAssign(dest, Rvalue.Use(Operand.Move(valPlace)), span);
+    _ := try self.exitScope(awaitScope, span);
+    self.curScope = parentScope;
     return .Ok(true);
   }
 
@@ -5576,7 +5705,7 @@ impl MirBodyBuilder {
         return self.lowerTryExpr(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, inner, ty, dest, span);
       },
       .Await { expr: inner } => {
-        return self.lowerAwaitExpr(cs, astArena, crateRes, typeck, fnRes, tokens, interner, inner, dest, span);
+        return self.lowerAwaitExpr(cs, astArena, crateRes, typeck, fnRes, tokens, interner, exprId, inner, dest, span);
       },
       .Yield { val } => {
         if (val != ast.NO_ID) {
@@ -9003,7 +9132,9 @@ fn buildClosureMirBody(
     .Closure { params, .. } => astArena.paramList(params),
     _ => astArena.paramList(ast.IdRange.empty()),
   };
-  const argCount: u32 = 1u32 + @cast<u32>(paramIds.len);
+  // An `async` block is a coroutine: `_1` owns the upvars and `_2` is the resume argument.
+  const isCoroutine := typeck.types.node(safeTy(&typeck.types, closureTy)).kind == TyKind.Coroutine;
+  const argCount: u32 = isCoroutine ? 2u32 : 1u32 + @cast<u32>(paramIds.len);
   const retTy := safeTy(&typeck.types, ci.retTy);
 
   sub := try MirBodyBuilder.create(a, ci.defId, NO_SYMBOL, argCount, false, paramEnvId, retTy, span);
@@ -9015,6 +9146,10 @@ fn buildClosureMirBody(
     envTy = cs.tyIndex.findRef(envTy, true, envTy);
   }
   const envLocal := try sub.body.addLocal(envTy, Mutability.Mut, NO_SYMBOL, true, false, span);
+  if (isCoroutine) {
+    _ := try sub.body.addLocal(coroutineResumeTy(cs, typeck), Mutability.Not, NO_SYMBOL, true, false, span);
+    sub.body.coroutine = CoroutineBodyKind.Source;
+  }
   const fnBodyScope := try sub.body.addScope(ROOT_SCOPE, span);
   sub.curScope = fnBodyScope;
   sub.body.basicBlocks.asMutSlice()[0].terminator.scope = fnBodyScope;
@@ -9134,6 +9269,161 @@ fn buildClosureMirBody(
   return cs.mirCrate.addBody(finalSub);
 }
 
+/// Lowers `async fn f(a: A, ..) -> T { body }` as rustc does: `f` moves its arguments into the
+/// coroutine of its body and returns it, and the coroutine body starts with `let a = a; ..`, so
+/// argument patterns bind inside the coroutine and the arguments drop after the body's locals.
+fn lowerAsyncFnDefBody(
+  a: AllocRef,
+  cs: &mut MirCrateState,
+  astArena: &ast.AstArena,
+  crateRes: &res.ResMap,
+  typeck: &CrateTypeckResult,
+  tokens: Option<&token.TokenArena>,
+  interner: Option<&IdentInterner>,
+  defId: DefId,
+  name: SymbolId,
+  sigOpt: Option<&ast.FnSig>,
+  bodyExpr: ast.ExprId,
+  fnR: &FnTypeckResult,
+  span: Span,
+) -> Result<BodyId, AllocError> {
+  const fnResOpt := Option<&FnTypeckResult>.Some(fnR);
+  const paramEnvId := typeck.traitEnv.paramEnvIdForDef(defId);
+  const coDef := fnR.asyncCoroutineDef;
+  const coTy := safeTy(&typeck.types, fnR.asyncCoroutineTy);
+  const coArgs := typeck.types.node(coTy).args;
+  outTy := typeck.types.tyUnit;
+  {
+    const ga := typeck.types.genericArgsSlice(coArgs);
+    if (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) { outTy = safeTy(&typeck.types, ga[0].ty); }
+  }
+
+  pIds := astArena.paramList(ast.IdRange.empty());
+  if let .Some(sig) = sigOpt {
+    pIds = astArena.paramList(sig.params);
+  }
+  sigParamTys := Vec<TyId>.new(a);
+  if let .Some(fsig) = typeck.traitEnv.getFn(defId) {
+    try sigParamTys.pushSlice(fsig.paramTys.asSlice());
+  }
+  paramTys := Vec<TyId>.new(a);
+  for (pi: usize = 0; pi < pIds.len; pi++) {
+    const prm := astArena.params.asSlice()[@cast<usize>(pIds[pi])];
+    pTy := (pi < sigParamTys.len()) ? sigParamTys.asSlice()[pi] : NO_TY;
+    if (pTy == NO_TY && prm.pat != ast.NO_ID) {
+      pTy = fnR.patTy(prm.pat);
+    }
+    const lid := (pi < fnR.paramLocals.len()) ? fnR.paramLocals.asSlice()[pi] : res.NO_LOCAL_ID;
+    if (pTy == NO_TY && lid != res.NO_LOCAL_ID) {
+      pTy = fnR.localTy(lid);
+    }
+    try paramTys.push(safeTy(&typeck.types, pTy));
+  }
+
+  // 1. `f` itself: `_0 = {coroutine}(move _1, .., move _n)`.
+  outer := try MirBodyBuilder.create(a, defId, name, @cast<u32>(pIds.len), false, paramEnvId, coTy, span);
+  capOps := Vec<Operand>.new(a);
+  for (pi: usize = 0; pi < pIds.len; pi++) {
+    const prm := astArena.params.asSlice()[@cast<usize>(pIds[pi])];
+    const argMir := try outer.body.addLocal(paramTys.asSlice()[pi], Mutability.Not, NO_SYMBOL, true, false, prm.span);
+    try capOps.push(Operand.Move(Place.fromLocal(argMir)));
+  }
+  const coRv := try outer.body.makeAggregateRvalue(AggregateKind.Coroutine { .defId = coDef, .args = coArgs }, capOps.asSlice());
+  _ := try outer.emitAssign(Place.returnPlace(), coRv, span);
+  {
+    const cur := outer.curBb;
+    outer.setTerm(cur, TerminatorKind.Return, ROOT_SCOPE, span);
+    outer.terminated = true;
+  }
+  dummyOuter := try MirBody.new(a, DefId.invalid(), NO_SYMBOL, 0u32, false, span);
+  finalOuter := replace(&mut outer.body, dummyOuter);
+  const outerId := try cs.mirCrate.addBody(finalOuter);
+
+  // 2. The coroutine body.
+  const coEnvId := typeck.traitEnv.paramEnvIdForDef(coDef);
+  const bodySpan := astArena.exprs.asSlice()[@cast<usize>(bodyExpr)].span;
+  bb := try MirBodyBuilder.create(a, coDef, NO_SYMBOL, 2u32, false, coEnvId, outTy, bodySpan);
+  const envLocal := try bb.body.addLocal(coTy, Mutability.Mut, NO_SYMBOL, true, false, span);
+  _ := try bb.body.addLocal(coroutineResumeTy(cs, typeck), Mutability.Not, NO_SYMBOL, true, false, span);
+  bb.body.coroutine = CoroutineBodyKind.Source;
+  const fnBodyScope := try bb.body.addScope(ROOT_SCOPE, span);
+  bb.curScope = fnBodyScope;
+  bb.body.basicBlocks.asMutSlice()[0].terminator.scope = fnBodyScope;
+  const envNd := try typeMayNeedDrop(a, typeck, coEnvId, coTy);
+  try bb.activeLocals.push(ActiveLocal { .local = envLocal, .scope = fnBodyScope, .needsDrop = envNd });
+
+  paramPats := Vec<ast.PatId>.new(a);
+  paramMirLocals := Vec<LocalId>.new(a);
+  for (pi: usize = 0; pi < pIds.len; pi++) {
+    const prm := astArena.params.asSlice()[@cast<usize>(pIds[pi])];
+    const pTy := paramTys.asSlice()[pi];
+    const lid := (pi < fnR.paramLocals.len()) ? fnR.paramLocals.asSlice()[pi] : res.NO_LOCAL_ID;
+    mutab := Mutability.Not;
+    nm := prm.isSelf ? cs.kwSelfLower : NO_SYMBOL;
+    if (lid != res.NO_LOCAL_ID && @cast<usize>(lid) < crateRes.locals.len()) {
+      const lb := crateRes.locals.asSlice()[@cast<usize>(lid)];
+      mutab = (lb.mutability == ast.Mutability.Mut) ? Mutability.Mut : Mutability.Not;
+      nm = lb.name;
+    }
+    const argMir := try bb.body.addLocal(pTy, mutab, nm, false, false, prm.span);
+    try bb.emitStmt(StatementKind.StorageLive(argMir), prm.span);
+    const upvar := try bb.appendProjection(Place.fromLocal(envLocal), Projection.Field { .fieldIdx = @cast<u32>(pi), .ty = pTy });
+    _ := try bb.emitAssign(Place.fromLocal(argMir), Rvalue.Use(Operand.Move(upvar)), prm.span);
+    pushedPat := prm.pat;
+    if (lid != res.NO_LOCAL_ID && (prm.isSelf || bb.isSimpleIdentPat(astArena, crateRes, fnResOpt, prm.pat))) {
+      const lTy := safeTy(&typeck.types, fnR.localTy(lid));
+      if (lTy == pTy || prm.isSelf) {
+        oldM := try bb.localMap.insert(lid, argMir);
+        _ := &oldM;
+        oldI := try bb.localInited.insert(lid, true);
+        _ := &oldI;
+        pushedPat = ast.NO_ID;
+      }
+    }
+    try paramPats.push(pushedPat);
+    try paramMirLocals.push(argMir);
+  }
+  for (ci: usize = 0; ci < paramPats.len(); ci++) {
+    const nd := try typeMayNeedDrop(a, typeck, coEnvId, paramTys.asSlice()[ci]);
+    try bb.activeLocals.push(ActiveLocal { .local = paramMirLocals.asSlice()[ci], .scope = fnBodyScope, .needsDrop = nd });
+    if (paramPats.asSlice()[ci] == ast.NO_ID) {
+      continue;
+    }
+    const okBb := try bb.newBlock(fnBodyScope, span);
+    const failBb := try bb.newBlock(fnBodyScope, span);
+    _ := try bb.lowerPatternTestAndBind(
+      cs,
+      astArena,
+      crateRes,
+      typeck,
+      fnResOpt,
+      tokens,
+      interner,
+      paramPats.asSlice()[ci],
+      Place.fromLocal(paramMirLocals.asSlice()[ci]),
+      paramTys.asSlice()[ci],
+      okBb,
+      failBb,
+      span
+    );
+    bb.switchTo(failBb, fnBodyScope);
+    bb.setCurTerm(TerminatorKind.Unreachable, span);
+    bb.switchTo(okBb, fnBodyScope);
+  }
+
+  _ := try bb.lowerExprInto(cs, astArena, crateRes, typeck, fnResOpt, tokens, interner, bodyExpr, Place.returnPlace(), outTy);
+  _ := try bb.emitDropAndDeadAlongScopeRange(ROOT_SCOPE, false, span);
+  if (!bb.terminated) {
+    const cur := bb.curBb;
+    bb.setTerm(cur, TerminatorKind.Return, ROOT_SCOPE, span);
+    bb.terminated = true;
+  }
+  dummyCo := try MirBody.new(a, DefId.invalid(), NO_SYMBOL, 0u32, false, span);
+  finalCo := replace(&mut bb.body, dummyCo);
+  _ := try cs.mirCrate.addBody(finalCo);
+  return .Ok(outerId);
+}
+
 fn lowerFnDefBody(
   a: AllocRef,
   cs: &mut MirCrateState,
@@ -9153,6 +9443,9 @@ fn lowerFnDefBody(
     .Some(fr) => fr,
     .None => { return .Ok(NO_BODY); },
   };
+  if (fnR.asyncCoroutineDef.isValid()) {
+    return lowerAsyncFnDefBody(a, cs, astArena, crateRes, typeck, tokens, interner, defId, name, sigOpt, bodyExpr, fnR, span);
+  }
   const fnResOpt := Option<&FnTypeckResult>.Some(fnR);
   const paramEnvId := typeck.traitEnv.paramEnvIdForDef(defId);
   const retTy := safeTy(&typeck.types, fnR.retTy);
@@ -10088,6 +10381,16 @@ pub fn optimizeMirBody(a: AllocRef, body: &mut MirBody) -> Result<bool, AllocErr
           changed = true;
         }
       },
+      .Yield { resume, drop } => {
+        if (@cast<usize>(*resume) < nBlocks && ftSl[@cast<usize>(*resume)] != *resume) {
+          *resume = ftSl[@cast<usize>(*resume)];
+          changed = true;
+        }
+        if (@cast<usize>(*drop) < nBlocks && ftSl[@cast<usize>(*drop)] != *drop) {
+          *drop = ftSl[@cast<usize>(*drop)];
+          changed = true;
+        }
+      },
       _ => {},
     };
   }
@@ -10154,6 +10457,16 @@ pub fn optimizeMirBody(a: AllocRef, body: &mut MirBody) -> Result<bool, AllocErr
           try work.push(*cleanupBlock);
         }
       },
+      .Yield { resume, drop } => {
+        if (@cast<usize>(*resume) < nBlocks && !reachable.asSlice()[@cast<usize>(*resume)]) {
+          reachable.asMutSlice()[@cast<usize>(*resume)] = true;
+          try work.push(*resume);
+        }
+        if (@cast<usize>(*drop) < nBlocks && !reachable.asSlice()[@cast<usize>(*drop)]) {
+          reachable.asMutSlice()[@cast<usize>(*drop)] = true;
+          try work.push(*drop);
+        }
+      },
       _ => {},
     };
   }
@@ -10207,6 +10520,10 @@ pub fn optimizeMirBody(a: AllocRef, body: &mut MirBody) -> Result<bool, AllocErr
           if (*cleanupBlock != NO_BB && @cast<usize>(*cleanupBlock) < nBlocks) {
             *cleanupBlock = rmSl[@cast<usize>(*cleanupBlock)];
           }
+        },
+        .Yield { resume, drop } => {
+          if (@cast<usize>(*resume) < nBlocks) { *resume = rmSl[@cast<usize>(*resume)]; }
+          if (@cast<usize>(*drop) < nBlocks) { *drop = rmSl[@cast<usize>(*drop)]; }
         },
         _ => {},
       };

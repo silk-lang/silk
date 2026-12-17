@@ -1,0 +1,966 @@
+//! Coroutine state-machine transform (rustc's `StateTransform`).
+//!
+//! A coroutine body (an `async` block or `async fn` body, [`CoroutineBodyKind.Source`]) takes the
+//! coroutine by value in `_1` and its resume argument in `_2`, and suspends at `Yield`
+//! terminators. After borrow checking and drop elaboration it becomes two bodies:
+//!
+//! - its `Future::poll` ([`CoroutineBodyKind.Resume`], the same `DefId`), taking
+//!   `Pin<&mut C>` and the resume argument and returning `Poll<output>`;
+//! - its drop glue ([`CoroutineBodyKind.Drop`], [`coroutineDropDefId`]), taking `&mut C`.
+//!
+//! The coroutine's fields are its upvars, then the state (the smallest unsigned integer holding
+//! every state), then one field per local of the source body that is live across a suspension
+//! point (storage live there, and either used later or borrowed). The state is `0` before the
+//! first resume, `1` after completion, `2` after a panic unwound out of a resume, and `3 + k`
+//! while suspended at the `k`-th `Yield`. Unlike rustc, the saved locals of different suspension
+//! points do not overlap.
+import rust.layout { AdtFieldDef, ReprSpec }
+import std.collections.hashmap { HashMap }
+import rust.mir_build { optimizeMirBody }
+import rust.mir {
+  AggregateKind,
+  AssertKind,
+  BasicBlock,
+  BasicBlockId,
+  CoroutineBodyKind,
+  LocalId,
+  MirBody,
+  MirConst,
+  MirCrate,
+  MirLocal,
+  NO_BB,
+  Operand,
+  Place,
+  Projection,
+  ROOT_SCOPE,
+  Rvalue,
+  Statement,
+  StatementKind,
+  SwitchTargets,
+  Terminator,
+  TerminatorKind,
+  UnwindAction,
+  coroutineDropDefId,
+}
+import rust.span { NO_SYMBOL, Span }
+import rust.typeck { CrateTypeckResult }
+import rust.types {
+  DefId,
+  GenericArg,
+  GenericArgKind,
+  GenericArgs,
+  Mutability,
+  NO_TY,
+  REGION_ERASED,
+  TyId,
+  TyKind,
+}
+import std.collections.vec { Vec }
+import std.mem.ops { replace }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+const STATE_UNRESUMED: u64 = 0u64;
+const STATE_RETURNED: u64 = 1u64;
+const STATE_POISONED: u64 = 2u64;
+const STATE_FIRST_SUSPEND: u64 = 3u64;
+
+/// What a transformed body is built for.
+enum Mode : u8 {
+  Resume,
+  Drop,
+};
+
+/// Shape of one coroutine shared by its two bodies.
+owned struct CoroutineShape {
+  coTy: TyId,
+  outTy: TyId,
+  upvarTys: Vec<TyId>,
+  /// Field of each source local (`~0` for `_1` and `_2`, which are not saved).
+  savedField: Vec<u32>,
+  stateField: u32,
+  /// The state's type: the smallest unsigned integer holding every state, as rustc's
+  /// discriminant.
+  stateTy: TyId,
+  pollTy: TyId,
+  readyIdx: u32,
+  pendingIdx: u32,
+};
+
+/// Builder of one transformed body from its source.
+owned struct BodyCopier {
+  _alloc: AllocRef,
+  dst: MirBody,
+  /// `&mut C` local through which the coroutine is reached.
+  base: LocalId,
+  /// The source's return place when it is not saved (`_0` is the `Poll` or `()` returned).
+  retLocal: LocalId,
+  tyState: TyId,
+  tyBool: TyId,
+};
+
+/// Appends the initial state `0` to each coroutine aggregate of `body`, the operand of the state
+/// field that follows the upvars. Returns whether `body` builds a coroutine or is one.
+fn addInitialStates(
+  a: AllocRef,
+  typeck: &CrateTypeckResult,
+  stateTys: &HashMap<DefId, TyId>,
+  body: &mut MirBody,
+) -> Result<bool, AllocError> {
+  found := body.coroutine != CoroutineBodyKind.None;
+  for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
+    for (si: usize = 0; si < body.basicBlocks.asSlice()[bi].statements.len(); si++) {
+      const st := body.basicBlocks.asSlice()[bi].statements.asSlice()[si];
+      if let StatementKind.Assign { place, rvalue } = st.kind {
+        if let Rvalue.Aggregate { kind, opsStart, opsLen } = rvalue {
+          if let AggregateKind.Coroutine { defId, .. } = kind {
+            stateTy := typeck.types.tyU32;
+            if let .Some(t) = stateTys.get(&defId) {
+              stateTy = *t;
+            }
+            ops := try Vec<Operand>.fromSlice(a, body.rvalueOperands(opsStart, opsLen));
+            try ops.push(Operand.Constant(MirConst.fromUint(stateTy, STATE_UNRESUMED)));
+            const rv := try body.makeAggregateRvalue(kind, ops.asSlice());
+            body.basicBlocks.asMutSlice()[bi].statements.asMutSlice()[si].kind = StatementKind.Assign {
+              .place = place, .rvalue = rv,
+            };
+            found = true;
+          }
+        }
+      }
+    }
+  }
+  return .Ok(found);
+}
+
+/// Marks the locals `place` reads: its base and its index locals.
+fn markPlaceUses(body: &MirBody, place: Place, set: &mut [bool]) {
+  set[@cast<usize>(place.local)] = true;
+  const projs := body.placeProjections(place);
+  for (pi: usize = 0; pi < projs.len; pi++) {
+    if let Projection.Index(l) = projs[pi] {
+      set[@cast<usize>(l)] = true;
+    }
+  }
+}
+
+fn markOperandUses(body: &MirBody, op: Operand, set: &mut [bool]) {
+  match op {
+    Operand.Copy(p) => { markPlaceUses(body, p, set); },
+    Operand.Move(p) => { markPlaceUses(body, p, set); },
+    Operand.Constant(_) => {},
+  };
+}
+
+fn markRvalueUses(body: &MirBody, rv: Rvalue, set: &mut [bool]) {
+  match rv {
+    Rvalue.Use(op) => { markOperandUses(body, op, set); },
+    Rvalue.Repeat { operand, .. } => { markOperandUses(body, operand, set); },
+    Rvalue.Ref { place, .. } => { markPlaceUses(body, place, set); },
+    Rvalue.RawPtr { place, .. } => { markPlaceUses(body, place, set); },
+    Rvalue.Len(p) => { markPlaceUses(body, p, set); },
+    Rvalue.Cast { operand, .. } => { markOperandUses(body, operand, set); },
+    Rvalue.BinaryOp { lhs, rhs, .. } => {
+      markOperandUses(body, lhs, set);
+      markOperandUses(body, rhs, set);
+    },
+    Rvalue.UnaryOp { operand, .. } => { markOperandUses(body, operand, set); },
+    Rvalue.NullaryOp { .. } => {},
+    Rvalue.Discriminant(p) => { markPlaceUses(body, p, set); },
+    Rvalue.Aggregate { opsStart, opsLen, .. } => {
+      const ops := body.rvalueOperands(opsStart, opsLen);
+      for (oi: usize = 0; oi < ops.len; oi++) {
+        markOperandUses(body, ops[oi], set);
+      }
+    },
+    Rvalue.ShallowInitBox { operand, .. } => { markOperandUses(body, operand, set); },
+    Rvalue.CopyForDeref(p) => { markPlaceUses(body, p, set); },
+  };
+}
+
+/// Liveness transfer of statement `st`, backwards.
+fn livenessStatement(body: &MirBody, st: &Statement, live: &mut [bool]) {
+  match st.kind {
+    StatementKind.Assign { place, rvalue } => {
+      if (place.projLen == 0u32) {
+        live[@cast<usize>(place.local)] = false;
+      } else {
+        markPlaceUses(body, place, live);
+      }
+      markRvalueUses(body, rvalue, live);
+    },
+    StatementKind.SetDiscriminant { place, .. } => { markPlaceUses(body, place, live); },
+    StatementKind.Deinit(p) => { markPlaceUses(body, p, live); },
+    StatementKind.Retag { place, .. } => { markPlaceUses(body, place, live); },
+    StatementKind.PlaceMention(p) => { markPlaceUses(body, p, live); },
+    _ => {},
+  };
+}
+
+/// Liveness transfer of terminator `kind`, backwards.
+fn livenessTerminator(body: &MirBody, kind: &TerminatorKind, live: &mut [bool]) {
+  match kind {
+    TerminatorKind.SwitchInt { discr, .. } => { markOperandUses(body, *discr, live); },
+    TerminatorKind.Return => { live[0] = true; },
+    TerminatorKind.Drop { place, .. } => { markPlaceUses(body, *place, live); },
+    TerminatorKind.Call { func, args, destination, .. } => {
+      if (destination.projLen == 0u32) {
+        live[@cast<usize>(destination.local)] = false;
+      } else {
+        markPlaceUses(body, *destination, live);
+      }
+      markOperandUses(body, *func, live);
+      const asl := args.asSlice();
+      for (ai: usize = 0; ai < asl.len; ai++) {
+        markOperandUses(body, asl[ai], live);
+      }
+    },
+    TerminatorKind.Assert { cond, .. } => { markOperandUses(body, *cond, live); },
+    _ => {},
+  };
+}
+
+fn pushSucc(out: &mut Vec<BasicBlockId>, bb: BasicBlockId) -> Result<bool, AllocError> {
+  if (bb != NO_BB) {
+    try out.push(bb);
+  }
+  return .Ok(true);
+}
+
+/// The successors of terminator `kind`, the unwind edges included.
+fn successors(kind: &TerminatorKind, out: &mut Vec<BasicBlockId>) -> Result<bool, AllocError> {
+  out.clear();
+  match kind {
+    TerminatorKind.Goto { target } => { _ := try pushSucc(out, *target); },
+    TerminatorKind.SwitchInt { targets, .. } => {
+      const ts := targets.targets.asSlice();
+      for (ti: usize = 0; ti < ts.len; ti++) {
+        _ := try pushSucc(out, ts[ti]);
+      }
+      _ := try pushSucc(out, targets.otherwise);
+    },
+    TerminatorKind.Drop { target, cleanupBlock, .. } => {
+      _ := try pushSucc(out, *target);
+      _ := try pushSucc(out, *cleanupBlock);
+    },
+    TerminatorKind.Call { target, cleanupBlock, .. } => {
+      _ := try pushSucc(out, *target);
+      _ := try pushSucc(out, *cleanupBlock);
+    },
+    TerminatorKind.Assert { target, cleanupBlock, .. } => {
+      _ := try pushSucc(out, *target);
+      _ := try pushSucc(out, *cleanupBlock);
+    },
+    TerminatorKind.Yield { resume, drop } => {
+      _ := try pushSucc(out, *resume);
+      _ := try pushSucc(out, *drop);
+    },
+    _ => {},
+  };
+  return .Ok(true);
+}
+
+fn placeIsIndirect(body: &MirBody, place: Place) -> bool {
+  const projs := body.placeProjections(place);
+  for (pi: usize = 0; pi < projs.len; pi++) {
+    if (Type.isVariant(&projs[pi], .Deref)) { return true; }
+  }
+  return false;
+}
+
+/// Forward transfer of statement `st` on the storage-live and maybe-borrowed sets.
+fn storageStatement(body: &MirBody, st: &Statement, storage: &mut [bool], borrowed: &mut [bool]) {
+  match st.kind {
+    StatementKind.StorageLive(l) => { storage[@cast<usize>(l)] = true; },
+    StatementKind.StorageDead(l) => {
+      storage[@cast<usize>(l)] = false;
+      borrowed[@cast<usize>(l)] = false;
+    },
+    StatementKind.Assign { rvalue, .. } => {
+      match rvalue {
+        Rvalue.Ref { place, .. } => {
+          if (!placeIsIndirect(body, place)) { borrowed[@cast<usize>(place.local)] = true; }
+        },
+        Rvalue.RawPtr { place, .. } => {
+          if (!placeIsIndirect(body, place)) { borrowed[@cast<usize>(place.local)] = true; }
+        },
+        _ => {},
+      };
+    },
+    _ => {},
+  };
+}
+
+/// Which locals of coroutine body `src` must live in the coroutine: those whose storage is live
+/// at a suspension point and that are used afterwards or may be borrowed there (rustc's
+/// `locals_live_across_suspend_points`). `_1` and `_2` never are.
+fn localsLiveAcrossSuspend(a: AllocRef, src: &MirBody) -> Result<Vec<bool>, AllocError> {
+  const n := src.locals.len();
+  const nb := src.basicBlocks.len();
+  saved := try Vec<bool>.zeroed(a, n);
+  // Locals without storage statements (arguments, the return place, drop flags) are always live.
+  tracked := try Vec<bool>.zeroed(a, n);
+  for (bi: usize = 0; bi < nb; bi++) {
+    const sts := src.basicBlocks.asSlice()[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      match sts[si].kind {
+        StatementKind.StorageLive(l) => { tracked.asMutSlice()[@cast<usize>(l)] = true; },
+        StatementKind.StorageDead(l) => { tracked.asMutSlice()[@cast<usize>(l)] = true; },
+        _ => {},
+      };
+    }
+  }
+  succ := Vec<BasicBlockId>.new(a);
+
+  // Backward liveness to a fixpoint.
+  liveIn := try Vec<bool>.zeroed(a, n * nb);
+  cur := try Vec<bool>.zeroed(a, n);
+  changed := true;
+  while (changed) {
+    changed = false;
+    bi := nb;
+    while (bi > 0usize) {
+      bi -= 1usize;
+      const bb := &src.basicBlocks.asSlice()[bi];
+      for (l: usize = 0; l < n; l++) { cur.asMutSlice()[l] = false; }
+      _ := try successors(&bb.terminator.kind, &mut succ);
+      for (si: usize = 0; si < succ.len(); si++) {
+        const sb := @cast<usize>(succ.asSlice()[si]);
+        for (l: usize = 0; l < n; l++) {
+          if (liveIn.asSlice()[sb * n + l]) { cur.asMutSlice()[l] = true; }
+        }
+      }
+      livenessTerminator(src, &bb.terminator.kind, cur.asMutSlice());
+      const sts := bb.statements.asSlice();
+      si := sts.len;
+      while (si > 0usize) {
+        si -= 1usize;
+        livenessStatement(src, &sts[si], cur.asMutSlice());
+      }
+      for (l: usize = 0; l < n; l++) {
+        if (cur.asSlice()[l] != liveIn.asSlice()[bi * n + l]) {
+          liveIn.asMutSlice()[bi * n + l] = cur.asSlice()[l];
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // Forward maybe-storage-live and maybe-borrowed to a fixpoint.
+  stIn := try Vec<bool>.zeroed(a, n * nb);
+  brIn := try Vec<bool>.zeroed(a, n * nb);
+  stCur := try Vec<bool>.zeroed(a, n);
+  brCur := try Vec<bool>.zeroed(a, n);
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (bi: usize = 0; bi < nb; bi++) {
+      const bb := &src.basicBlocks.asSlice()[bi];
+      for (l: usize = 0; l < n; l++) {
+        stCur.asMutSlice()[l] = stIn.asSlice()[bi * n + l];
+        brCur.asMutSlice()[l] = brIn.asSlice()[bi * n + l];
+      }
+      const sts := bb.statements.asSlice();
+      for (si: usize = 0; si < sts.len; si++) {
+        storageStatement(src, &sts[si], stCur.asMutSlice(), brCur.asMutSlice());
+      }
+      if let TerminatorKind.Yield { resume, drop } = &bb.terminator.kind {
+        for (l: usize = 3usize; l < n; l++) {
+          const stLive := !tracked.asSlice()[l] || stCur.asSlice()[l];
+          const used := liveIn.asSlice()[@cast<usize>(*resume) * n + l] || liveIn.asSlice()[@cast<usize>(*drop) * n + l];
+          if (stLive && (used || brCur.asSlice()[l])) {
+            saved.asMutSlice()[l] = true;
+          }
+        }
+        if (liveIn.asSlice()[@cast<usize>(*resume) * n] || liveIn.asSlice()[@cast<usize>(*drop) * n]) {
+          saved.asMutSlice()[0] = true;
+        }
+      }
+      _ := try successors(&bb.terminator.kind, &mut succ);
+      for (si: usize = 0; si < succ.len(); si++) {
+        const sb := @cast<usize>(succ.asSlice()[si]);
+        for (l: usize = 0; l < n; l++) {
+          if (stCur.asSlice()[l] && !stIn.asSlice()[sb * n + l]) {
+            stIn.asMutSlice()[sb * n + l] = true;
+            changed = true;
+          }
+          if (brCur.asSlice()[l] && !brIn.asSlice()[sb * n + l]) {
+            brIn.asMutSlice()[sb * n + l] = true;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return .Ok(saved);
+}
+
+fn computeShape(
+  a: AllocRef,
+  typeck: &mut CrateTypeckResult,
+  src: &MirBody,
+  stateTy: TyId,
+) -> Result<Option<CoroutineShape>, AllocError> {
+  if (src.locals.len() < 3usize) {
+    return .Ok(.None);
+  }
+  const coTy := src.locals.asSlice()[1].ty;
+  const coN := *typeck.types.node(coTy);
+  if (coN.kind != TyKind.Coroutine) {
+    return .Ok(.None);
+  }
+  const ga := try Vec<GenericArg>.fromSlice(a, typeck.types.genericArgsSlice(coN.args));
+  if (ga.len() < 2usize || ga.asSlice()[1].kind != GenericArgKind.TypeArg) {
+    return .Ok(.None);
+  }
+  const outTy := src.locals.asSlice()[0].ty;
+  upvarTys := try Vec<TyId>.fromSlice(a, typeck.types.tyListSlice(typeck.types.node(ga.asSlice()[1].ty).tyList));
+
+  const pollDef := typeck.traitEnv.wellKnown.tyPoll;
+  readyIdx: u32 = 0u32;
+  pendingIdx: u32 = 1u32;
+  if let .Some(adt) = typeck.traitEnv.getAdt(pollDef) {
+    const vs := adt.variants.asSlice();
+    for (vi: usize = 0; vi < vs.len; vi++) {
+      if (vs[vi].fields.isEmpty()) {
+        pendingIdx = @cast<u32>(vi);
+      } else {
+        readyIdx = @cast<u32>(vi);
+      }
+    }
+  }
+  pollArgs: [1]GenericArg = { GenericArg.ofType(outTy) };
+  const pollGa := try typeck.types.internGenericArgs(pollArgs[0..1]);
+  const pollTy := try typeck.types.mkAdt(pollDef, pollGa);
+
+  // Fields: upvars, state, saved locals.
+  fields := Vec<AdtFieldDef>.new(a);
+  for (i: usize = 0; i < upvarTys.len(); i++) {
+    try fields.push(AdtFieldDef { .name = NO_SYMBOL, .ty = upvarTys.asSlice()[i] });
+  }
+  const stateField := @cast<u32>(fields.len());
+  try fields.push(AdtFieldDef { .name = NO_SYMBOL, .ty = stateTy });
+  const live := try localsLiveAcrossSuspend(a, src);
+  savedField := Vec<u32>.new(a);
+  witness := Vec<TyId>.new(a);
+  for (li: usize = 0; li < src.locals.len(); li++) {
+    if (!live.asSlice()[li]) {
+      try savedField.push(~0u32);
+      continue;
+    }
+    try savedField.push(@cast<u32>(fields.len()));
+    try fields.push(AdtFieldDef { .name = NO_SYMBOL, .ty = src.locals.asSlice()[li].ty });
+    try witness.push(src.locals.asSlice()[li].ty);
+  }
+  oldW := try typeck.traitSolver.coroutineWitnesses.insert(coN.defId, witness);
+  _ := &oldW;
+  // Saved locals are uninitialized outside their live ranges, so their invalid values are no
+  // niches of the coroutine.
+  repr := ReprSpec.rustDefault();
+  repr.noNiches = true;
+  _ := typeck.adts.registerStruct(coN.defId, NO_SYMBOL, repr, fields.asSlice());
+
+  return .Ok(.Some(CoroutineShape {
+    .coTy = coTy,
+    .outTy = outTy,
+    .upvarTys = upvarTys,
+    .savedField = savedField,
+    .stateField = stateField,
+    .stateTy = stateTy,
+    .pollTy = pollTy,
+    .readyIdx = readyIdx,
+    .pendingIdx = pendingIdx,
+  }));
+}
+
+impl BodyCopier {
+  fn isSaved(shape: &CoroutineShape, local: LocalId) -> bool {
+    const li := @cast<usize>(local);
+    return li < shape.savedField.len() && shape.savedField.asSlice()[li] != ~0u32;
+  }
+
+  fn statePlace(self: &mut Self, shape: &CoroutineShape) -> Result<Place, AllocError> {
+    projs: [2]Projection = {
+      Projection.Deref,
+      Projection.Field { .fieldIdx = shape.stateField, .ty = self.tyState },
+    };
+    return self.dst.makeProjectedPlace(self.base, projs[0..2]);
+  }
+
+  fn setStateStmt(self: &mut Self, shape: &CoroutineShape, state: u64) -> Result<Statement, AllocError> {
+    const sp := try self.statePlace(shape);
+    return .Ok(Statement {
+      .kind = StatementKind.Assign {
+        .place = sp,
+        .rvalue = Rvalue.Use(Operand.Constant(MirConst.fromUint(self.tyState, state))),
+      },
+      .scope = ROOT_SCOPE,
+      .span = Span.empty(),
+    });
+  }
+
+  /// `place` of the source body in the transformed body. An index local that is saved is first
+  /// loaded into a fresh local by a statement pushed to `pre`.
+  fn mapPlace(
+    self: &mut Self,
+    src: &MirBody,
+    shape: &CoroutineShape,
+    place: Place,
+    pre: &mut Vec<Statement>,
+  ) -> Result<Place, AllocError> {
+    projs := Vec<Projection>.new(self._alloc);
+    local := place.local;
+    if (place.local == 1u32) {
+      local = self.base;
+      try projs.push(Projection.Deref);
+    } else if (BodyCopier.isSaved(shape, place.local)) {
+      local = self.base;
+      try projs.push(Projection.Deref);
+      try projs.push(Projection.Field {
+        .fieldIdx = shape.savedField.asSlice()[@cast<usize>(place.local)],
+        .ty = src.locals.asSlice()[@cast<usize>(place.local)].ty,
+      });
+    } else if (place.local == 0u32) {
+      local = self.retLocal;
+    }
+    const sp := src.placeProjections(place);
+    for (pi: usize = 0; pi < sp.len; pi++) {
+      if let Projection.Index(idxLocal) = sp[pi] {
+        if (BodyCopier.isSaved(shape, idxLocal)) {
+          const idxTy := src.locals.asSlice()[@cast<usize>(idxLocal)].ty;
+          const tmp := try self.dst.addLocal(idxTy, Mutability.Not, NO_SYMBOL, false, true, Span.empty());
+          const from := try self.mapPlace(src, shape, Place.fromLocal(idxLocal), pre);
+          try pre.push(Statement {
+            .kind = StatementKind.Assign { .place = Place.fromLocal(tmp), .rvalue = Rvalue.Use(Operand.Copy(from)) },
+            .scope = ROOT_SCOPE,
+            .span = Span.empty(),
+          });
+          try projs.push(Projection.Index(tmp));
+          continue;
+        }
+      }
+      try projs.push(sp[pi]);
+    }
+    return self.dst.makeProjectedPlace(local, projs.asSlice());
+  }
+
+  fn mapOperand(
+    self: &mut Self,
+    src: &MirBody,
+    shape: &CoroutineShape,
+    op: Operand,
+    pre: &mut Vec<Statement>,
+  ) -> Result<Operand, AllocError> {
+    return match op {
+      Operand.Copy(p) => .Ok(Operand.Copy(try self.mapPlace(src, shape, p, pre))),
+      Operand.Move(p) => .Ok(Operand.Move(try self.mapPlace(src, shape, p, pre))),
+      Operand.Constant(c) => .Ok(Operand.Constant(c)),
+    };
+  }
+
+  fn mapRvalue(
+    self: &mut Self,
+    src: &MirBody,
+    shape: &CoroutineShape,
+    rv: Rvalue,
+    pre: &mut Vec<Statement>,
+  ) -> Result<Rvalue, AllocError> {
+    return match rv {
+      Rvalue.Use(op) => .Ok(Rvalue.Use(try self.mapOperand(src, shape, op, pre))),
+      Rvalue.Repeat { operand, count } => .Ok(Rvalue.Repeat {
+        .operand = try self.mapOperand(src, shape, operand, pre), .count = count,
+      }),
+      Rvalue.Ref { regionIdx, kind, place } => .Ok(Rvalue.Ref {
+        .regionIdx = regionIdx, .kind = kind, .place = try self.mapPlace(src, shape, place, pre),
+      }),
+      Rvalue.RawPtr { mutability, place } => .Ok(Rvalue.RawPtr {
+        .mutability = mutability, .place = try self.mapPlace(src, shape, place, pre),
+      }),
+      Rvalue.Len(p) => .Ok(Rvalue.Len(try self.mapPlace(src, shape, p, pre))),
+      Rvalue.Cast { kind, operand, ty } => .Ok(Rvalue.Cast {
+        .kind = kind, .operand = try self.mapOperand(src, shape, operand, pre), .ty = ty,
+      }),
+      Rvalue.BinaryOp { op, lhs, rhs } => .Ok(Rvalue.BinaryOp {
+        .op = op, .lhs = try self.mapOperand(src, shape, lhs, pre), .rhs = try self.mapOperand(src, shape, rhs, pre),
+      }),
+      Rvalue.UnaryOp { op, operand } => .Ok(Rvalue.UnaryOp {
+        .op = op, .operand = try self.mapOperand(src, shape, operand, pre),
+      }),
+      Rvalue.NullaryOp { op, ty } => .Ok(Rvalue.NullaryOp { .op = op, .ty = ty }),
+      Rvalue.Discriminant(p) => .Ok(Rvalue.Discriminant(try self.mapPlace(src, shape, p, pre))),
+      Rvalue.Aggregate { kind, opsStart, opsLen } => {
+        const srcOps := src.rvalueOperands(opsStart, opsLen);
+        ops := Vec<Operand>.new(self._alloc);
+        for (oi: usize = 0; oi < srcOps.len; oi++) {
+          try ops.push(try self.mapOperand(src, shape, srcOps[oi], pre));
+        }
+        return self.dst.makeAggregateRvalue(kind, ops.asSlice());
+      },
+      Rvalue.ShallowInitBox { operand, ty } => .Ok(Rvalue.ShallowInitBox {
+        .operand = try self.mapOperand(src, shape, operand, pre), .ty = ty,
+      }),
+      Rvalue.CopyForDeref(p) => .Ok(Rvalue.CopyForDeref(try self.mapPlace(src, shape, p, pre))),
+    };
+  }
+
+  /// Copies statement `st`, preceded by the loads its places need, into `out`.
+  fn copyStatement(
+    self: &mut Self,
+    src: &MirBody,
+    shape: &CoroutineShape,
+    st: Statement,
+    out: &mut Vec<Statement>,
+  ) -> Result<bool, AllocError> {
+    pre := Vec<Statement>.new(self._alloc);
+    kind := StatementKind.Nop;
+    match st.kind {
+      StatementKind.Assign { place, rvalue } => {
+        const rv := try self.mapRvalue(src, shape, rvalue, &mut pre);
+        kind = StatementKind.Assign { .place = try self.mapPlace(src, shape, place, &mut pre), .rvalue = rv };
+      },
+      StatementKind.SetDiscriminant { place, variantIdx } => {
+        kind = StatementKind.SetDiscriminant { .place = try self.mapPlace(src, shape, place, &mut pre), .variantIdx = variantIdx };
+      },
+      StatementKind.Deinit(p) => {
+        kind = StatementKind.Deinit(try self.mapPlace(src, shape, p, &mut pre));
+      },
+      StatementKind.StorageLive(l) => {
+        if (l != 1u32 && !BodyCopier.isSaved(shape, l)) { kind = StatementKind.StorageLive(l); }
+      },
+      StatementKind.StorageDead(l) => {
+        if (l != 1u32 && !BodyCopier.isSaved(shape, l)) { kind = StatementKind.StorageDead(l); }
+      },
+      StatementKind.Retag { kind: rk, place } => {
+        kind = StatementKind.Retag { .kind = rk, .place = try self.mapPlace(src, shape, place, &mut pre) };
+      },
+      StatementKind.PlaceMention(p) => {
+        kind = StatementKind.PlaceMention(try self.mapPlace(src, shape, p, &mut pre));
+      },
+      StatementKind.Nop => {},
+    };
+    try out.pushSlice(pre.asSlice());
+    try out.push(Statement { .kind = kind, .scope = st.scope, .span = st.span });
+    return .Ok(true);
+  }
+
+  /// A new block holding `stmts` and `term`.
+  fn addBlock(self: &mut Self, stmts: Vec<Statement>, term: TerminatorKind, isCleanup: bool) -> Result<BasicBlockId, AllocError> {
+    const sp := self.dst.span;
+    bb := BasicBlock.new(self._alloc, Terminator { .kind = term, .scope = ROOT_SCOPE, .span = sp }, isCleanup);
+    bb.statements = stmts;
+    return self.dst.addBlock(bb);
+  }
+
+  /// Drops the upvars `(*base).0 ..` in order, then continues at `target`. Returns the first block.
+  fn upvarDropChain(
+    self: &mut Self,
+    shape: &CoroutineShape,
+    target: BasicBlockId,
+    unwind: UnwindAction,
+    cleanupBlock: BasicBlockId,
+    isCleanup: bool,
+  ) -> Result<BasicBlockId, AllocError> {
+    next := target;
+    ui := shape.upvarTys.len();
+    while (ui > 0usize) {
+      ui -= 1usize;
+      projs: [2]Projection = {
+        Projection.Deref,
+        Projection.Field { .fieldIdx = @cast<u32>(ui), .ty = shape.upvarTys.asSlice()[ui] },
+      };
+      const fp := try self.dst.makeProjectedPlace(self.base, projs[0..2]);
+      const noStmts := Vec<Statement>.new(self._alloc);
+      const prevNext := next;
+      next = try self.addBlock(
+        noStmts,
+        TerminatorKind.Drop { .place = fp, .target = prevNext, .unwind = unwind, .cleanupBlock = cleanupBlock },
+        isCleanup
+      );
+    }
+    return .Ok(next);
+  }
+}
+
+fn mapBb(bb: BasicBlockId) -> BasicBlockId {
+  return (bb == NO_BB) ? NO_BB : bb + 1u32;
+}
+
+/// Builds the resume or drop body of coroutine body `src`.
+fn buildBody(a: AllocRef, typeck: &mut CrateTypeckResult, src: &MirBody, shape: &CoroutineShape, mode: Mode) -> Result<MirBody, AllocError> {
+  const isResume := mode == Mode.Resume;
+  const refCo := try typeck.types.mkRef(REGION_ERASED, shape.coTy, Mutability.Mut);
+  defId := src.defId;
+  argCount: u32 = 1u32;
+  arg1Ty := refCo;
+  retTy := typeck.types.tyUnit;
+  if (isResume) {
+    pinArgs: [1]GenericArg = { GenericArg.ofType(refCo) };
+    const pinGa := try typeck.types.internGenericArgs(pinArgs[0..1]);
+    const pinDef := typeck.traitEnv.wellKnown.tyPin;
+    arg1Ty = try typeck.types.mkAdt(pinDef, pinGa);
+    retTy = shape.pollTy;
+    argCount = 2u32;
+  } else {
+    defId = coroutineDropDefId(src.defId);
+  }
+  dst := try MirBody.new(a, defId, src.name, argCount, false, src.span);
+  dst.coroutine = isResume ? CoroutineBodyKind.Resume : CoroutineBodyKind.Drop;
+  dst.scopes.clear();
+  try dst.scopes.pushSlice(src.scopes.asSlice());
+  // Same local numbering; the saved locals stay declared but are unused.
+  for (li: usize = 0; li < src.locals.len(); li++) {
+    loc := src.locals.asSlice()[li];
+    if (li == 0usize) {
+      loc.ty = retTy;
+      loc.isArg = false;
+    } else if (li == 1usize) {
+      loc.ty = arg1Ty;
+      loc.isArg = true;
+    } else if (li == 2usize) {
+      loc.isArg = isResume;
+    }
+    try dst.locals.push(loc);
+  }
+  base: LocalId = 1u32;
+  if (isResume) {
+    base = try dst.addLocal(refCo, Mutability.Not, NO_SYMBOL, false, true, src.span);
+  }
+  const retLocal := try dst.addLocal(shape.outTy, Mutability.Mut, NO_SYMBOL, false, true, src.span);
+  c := BodyCopier {
+    ._alloc = a, .dst = dst, .base = base, .retLocal = retLocal, .tyState = shape.stateTy, .tyBool = typeck.types.tyBool,
+  };
+
+  // bb0 is the dispatch on the state; source block `i` becomes block `i + 1`.
+  _ := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Unreachable, false);
+  const nSrc := src.basicBlocks.len();
+  for (bi: usize = 0; bi < nSrc; bi++) {
+    _ := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Unreachable, src.basicBlocks.asSlice()[bi].isCleanup);
+  }
+  const unreachableBb := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Unreachable, false);
+
+  suspendTargets := Vec<BasicBlockId>.new(a);
+  for (bi: usize = 0; bi < nSrc; bi++) {
+    const sb := &src.basicBlocks.asSlice()[bi];
+    stmts := Vec<Statement>.new(a);
+    const isUnwindResume := Type.isVariant(&sb.terminator.kind, .UnwindResume);
+    if (isUnwindResume && isResume) {
+      // A panic unwinding out of `poll` poisons the coroutine.
+      try stmts.push(try c.setStateStmt(shape, STATE_POISONED));
+    }
+    const sst := sb.statements.asSlice();
+    for (si: usize = 0; si < sst.len; si++) {
+      _ := try c.copyStatement(src, shape, sst[si], &mut stmts);
+    }
+    pre := Vec<Statement>.new(a);
+    term := TerminatorKind.Unreachable;
+    match &sb.terminator.kind {
+      TerminatorKind.Goto { target } => { term = TerminatorKind.Goto { .target = mapBb(*target) }; },
+      TerminatorKind.SwitchInt { discr, targets } => {
+        sw := SwitchTargets.new(a, mapBb(targets.otherwise));
+        for (ti: usize = 0; ti < targets.values.len(); ti++) {
+          try sw.addCase(targets.values.asSlice()[ti], mapBb(targets.targets.asSlice()[ti]));
+        }
+        term = TerminatorKind.SwitchInt { .discr = try c.mapOperand(src, shape, *discr, &mut pre), .targets = sw };
+      },
+      TerminatorKind.UnwindResume => { term = TerminatorKind.UnwindResume; },
+      TerminatorKind.UnwindTerminate => { term = TerminatorKind.UnwindTerminate; },
+      TerminatorKind.Unreachable => {},
+      TerminatorKind.Return => {
+        if (isResume) {
+          // `_0 = Poll::Ready(move <saved _0>)`, then the coroutine is complete.
+          const retSaved := try c.mapPlace(src, shape, Place.fromLocal(0u32), &mut pre);
+          readyOps: [1]Operand = { Operand.Move(retSaved) };
+          const pollArgs := typeck.types.node(shape.pollTy).args;
+          const readyRv := try c.dst.makeAggregateRvalue(
+            AggregateKind.Adt {
+            .defId = typeck.traitEnv.wellKnown.tyPoll, .variantIdx = shape.readyIdx, .args = pollArgs, .activeField = ~0u32,
+          },
+            readyOps[0..1]
+          );
+          try pre.push(Statement {
+            .kind = StatementKind.Assign { .place = Place.fromLocal(0u32), .rvalue = readyRv },
+            .scope = ROOT_SCOPE, .span = sb.terminator.span,
+          });
+          try pre.push(try c.setStateStmt(shape, STATE_RETURNED));
+          term = TerminatorKind.Return;
+        }
+      },
+      TerminatorKind.Drop { place, target, unwind, cleanupBlock } => {
+        if (place.local == 1u32 && place.projLen == 0u32) {
+          // Dropping the coroutine's own upvars, not the coroutine.
+          const first := try c.upvarDropChain(shape, mapBb(*target), *unwind, mapBb(*cleanupBlock), sb.isCleanup);
+          term = TerminatorKind.Goto { .target = first };
+        } else {
+          term = TerminatorKind.Drop {
+            .place = try c.mapPlace(src, shape, *place, &mut pre),
+            .target = mapBb(*target),
+            .unwind = *unwind,
+            .cleanupBlock = mapBb(*cleanupBlock),
+          };
+        }
+      },
+      TerminatorKind.Call { func, args, destination, target, unwind, cleanupBlock } => {
+        const f := try c.mapOperand(src, shape, *func, &mut pre);
+        newArgs := Vec<Operand>.new(a);
+        const asl := args.asSlice();
+        for (ai: usize = 0; ai < asl.len; ai++) {
+          try newArgs.push(try c.mapOperand(src, shape, asl[ai], &mut pre));
+        }
+        term = TerminatorKind.Call {
+          .func = f,
+          .args = newArgs,
+          .destination = try c.mapPlace(src, shape, *destination, &mut pre),
+          .target = mapBb(*target),
+          .unwind = *unwind,
+          .cleanupBlock = mapBb(*cleanupBlock),
+        };
+      },
+      TerminatorKind.Assert { cond, expected, msg, target, unwind, cleanupBlock } => {
+        term = TerminatorKind.Assert {
+          .cond = try c.mapOperand(src, shape, *cond, &mut pre),
+          .expected = *expected,
+          .msg = *msg,
+          .target = mapBb(*target),
+          .unwind = *unwind,
+          .cleanupBlock = mapBb(*cleanupBlock),
+        };
+      },
+      TerminatorKind.Yield { resume, drop } => {
+        const k := @cast<u64>(suspendTargets.len());
+        try suspendTargets.push(isResume ? mapBb(*resume) : mapBb(*drop));
+        if (isResume) {
+          try pre.push(try c.setStateStmt(shape, STATE_FIRST_SUSPEND + k));
+          const pollArgs := typeck.types.node(shape.pollTy).args;
+          const noOps := Vec<Operand>.new(a);
+          const pendingRv := try c.dst.makeAggregateRvalue(
+            AggregateKind.Adt {
+            .defId = typeck.traitEnv.wellKnown.tyPoll, .variantIdx = shape.pendingIdx, .args = pollArgs, .activeField = ~0u32,
+          },
+            noOps.asSlice()
+          );
+          try pre.push(Statement {
+            .kind = StatementKind.Assign { .place = Place.fromLocal(0u32), .rvalue = pendingRv },
+            .scope = ROOT_SCOPE, .span = sb.terminator.span,
+          });
+          term = TerminatorKind.Return;
+        }
+      },
+      TerminatorKind.CoroutineDrop => {
+        if (!isResume) { term = TerminatorKind.Return; }
+      },
+    };
+    try stmts.pushSlice(pre.asSlice());
+    const di := @cast<usize>(mapBb(@cast<BasicBlockId>(bi)));
+    c.dst.basicBlocks.asMutSlice()[di].statements = stmts;
+    c.dst.basicBlocks.asMutSlice()[di].terminator = Terminator { .kind = term, .scope = sb.terminator.scope, .span = sb.terminator.span };
+  }
+
+  // The dispatch on the state.
+  entry := Vec<Statement>.new(a);
+  if (isResume) {
+    // `base = copy (_1.0)`: the `&mut C` inside the `Pin`.
+    pinProj: [1]Projection = { Projection.Field { .fieldIdx = 0u32, .ty = refCo } };
+    const pinPtr := try c.dst.makeProjectedPlace(1u32, pinProj[0..1]);
+    try entry.push(Statement {
+      .kind = StatementKind.Assign { .place = Place.fromLocal(c.base), .rvalue = Rvalue.Use(Operand.Copy(pinPtr)) },
+      .scope = ROOT_SCOPE, .span = src.span,
+    });
+  }
+  const stateLocal := try c.dst.addLocal(c.tyState, Mutability.Not, NO_SYMBOL, false, true, src.span);
+  const sp := try c.statePlace(shape);
+  try entry.push(Statement {
+    .kind = StatementKind.Assign { .place = Place.fromLocal(stateLocal), .rvalue = Rvalue.Use(Operand.Copy(sp)) },
+    .scope = ROOT_SCOPE, .span = src.span,
+  });
+  sw := SwitchTargets.new(a, unreachableBb);
+  if (isResume) {
+    try sw.addCase(STATE_UNRESUMED, 1u32);
+    const falseC := Operand.Constant(MirConst.fromBool(c.tyBool, false));
+    const afterReturn := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Assert {
+      .cond = falseC, .expected = true, .msg = AssertKind.ResumedAfterReturn,
+      .target = unreachableBb, .unwind = UnwindAction.Continue, .cleanupBlock = NO_BB,
+    }, false);
+    const afterPanic := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Assert {
+      .cond = falseC, .expected = true, .msg = AssertKind.ResumedAfterPanic,
+      .target = unreachableBb, .unwind = UnwindAction.Continue, .cleanupBlock = NO_BB,
+    }, false);
+    try sw.addCase(STATE_RETURNED, afterReturn);
+    try sw.addCase(STATE_POISONED, afterPanic);
+  } else {
+    const retBb := try c.addBlock(Vec<Statement>.new(a), TerminatorKind.Return, false);
+    const unresumed := try c.upvarDropChain(shape, retBb, UnwindAction.Continue, NO_BB, false);
+    try sw.addCase(STATE_UNRESUMED, unresumed);
+    try sw.addCase(STATE_RETURNED, retBb);
+    try sw.addCase(STATE_POISONED, retBb);
+  }
+  for (k: usize = 0; k < suspendTargets.len(); k++) {
+    try sw.addCase(STATE_FIRST_SUSPEND + @cast<u64>(k), suspendTargets.asSlice()[k]);
+  }
+  c.dst.basicBlocks.asMutSlice()[0].statements = entry;
+  c.dst.basicBlocks.asMutSlice()[0].terminator = Terminator {
+    .kind = TerminatorKind.SwitchInt { .discr = Operand.Copy(Place.fromLocal(stateLocal)), .targets = sw },
+    .scope = ROOT_SCOPE,
+    .span = src.span,
+  };
+  dummy := try MirBody.new(a, DefId.invalid(), NO_SYMBOL, 0u32, false, src.span);
+  out := replace(&mut c.dst, dummy);
+  // Drops the paths the other body takes (the drop paths of a resume body, the rest of a drop body).
+  _ := try optimizeMirBody(a, &mut out);
+  return .Ok(out);
+}
+
+/// Lowers every coroutine body of `mir` into its resume and drop bodies, and registers each
+/// coroutine's layout. Also gives every coroutine construction its initial state.
+pub fn transformCrate(a: AllocRef, typeck: &mut CrateTypeckResult, mir: &mut MirCrate) -> Result<bool, AllocError> {
+  // A coroutine has its three fixed states and one per suspension point.
+  stateTys := HashMap<DefId, TyId>.new(a);
+  for (bi: usize = 0; bi < mir.bodies.len(); bi++) {
+    const body := &mir.bodies.asSlice()[bi];
+    if (body.coroutine != CoroutineBodyKind.Source) {
+      continue;
+    }
+    states: u64 = STATE_FIRST_SUSPEND;
+    for (bb: usize = 0; bb < body.basicBlocks.len(); bb++) {
+      if let TerminatorKind.Yield { .. } = &body.basicBlocks.asSlice()[bb].terminator.kind {
+        states++;
+      }
+    }
+    stateTy := typeck.types.tyU32;
+    if (states <= 256u64) {
+      stateTy = typeck.types.tyU8;
+    } else if (states <= 65536u64) {
+      stateTy = typeck.types.tyU16;
+    }
+    old := try stateTys.insert(body.defId, stateTy);
+    _ := &old;
+  }
+  any := false;
+  for (bi: usize = 0; bi < mir.bodies.len(); bi++) {
+    if (try addInitialStates(a, typeck, &stateTys, &mut mir.bodies.asMutSlice()[bi])) {
+      any = true;
+    }
+  }
+  if (!any) {
+    return .Ok(false);
+  }
+  const nBodies := mir.bodies.len();
+  for (bi: usize = 0; bi < nBodies; bi++) {
+    if (mir.bodies.asSlice()[bi].coroutine != CoroutineBodyKind.Source) {
+      continue;
+    }
+    stateTy := typeck.types.tyU32;
+    if let .Some(t) = stateTys.get(&mir.bodies.asSlice()[bi].defId) {
+      stateTy = *t;
+    }
+    const shape := match try computeShape(a, typeck, &mir.bodies.asSlice()[bi], stateTy) {
+      .Some(sh) => sh,
+      .None => { continue; },
+    };
+    const dropBody := try buildBody(a, typeck, &mir.bodies.asSlice()[bi], &shape, Mode.Drop);
+    const resumeBody := try buildBody(a, typeck, &mir.bodies.asSlice()[bi], &shape, Mode.Resume);
+    old := replace(&mut mir.bodies.asMutSlice()[bi], resumeBody);
+    _ := &old;
+    _ := try mir.addBody(dropBody);
+  }
+  return .Ok(true);
+}
