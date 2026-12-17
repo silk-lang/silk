@@ -41,6 +41,7 @@ import backend.ssa_function {
   SsaFunction,
   attributeAlwaysInline,
   attributeNoInline,
+  none as ssaNone,
 }
 import backend.ssa_inline as ssa_inline
 import backend.ssa_inline {
@@ -64,6 +65,8 @@ import backend.x86_object {
   Fragment as X86Fragment,
   ObjectError as X86ObjectError,
   Pointer as X86Pointer,
+  absorb as absorbX86,
+  jumpThunk as x86JumpThunk,
   decode as decodeX86,
 }
 import c.optimized_cache as OC
@@ -1211,6 +1214,23 @@ pub fn buildComplexDivHelperSsa(
   return .Ok(f);
 }
 
+/// Builds `void sym(void) { atexit(*slot); }`, which runs at startup for a function with
+/// `__attribute__((destructor))`; `slot` is a data object that holds the function's address.
+/// `atexit` calls back in the reverse order of registration and after the handlers that `main`
+/// registers, which is when destructors run.
+pub fn buildDestructorThunkSsa(a: AllocRef, sym: &[u8], slot: &[u8]) -> Result<SsaFunction, AllocError> {
+  f := try SsaFunction.new(a, sym, 64);
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+  entryBlk := try f.newBlock();
+  f.startBlock(entryBlk);
+  slotAddress := try f.symbolAddress(slot, 0, false);
+  destructor := try f.load(f.addressKind(), slotAddress, 0, 8);
+  args: [1]u64 = { destructor };
+  _ := try f.call("atexit", args[..], Kind.integer(32));
+  _ := try f.ret(ssaNone());
+  return .Ok(f);
+}
+
 fn emitA64ComplexDivHelper(
   a: AllocRef,
   sym: &[u8],
@@ -1344,6 +1364,12 @@ pub owned struct OptOutputs {
   pub llvmFunctions: Vec<LoweredFunction>,
   /// Static data objects for `c.llvm_codegen` (`UnitBackend.Llvm` only).
   pub llvmObjects: Vec<DataObject>,
+  /// Symbols the unit declares or defines with `__attribute__((weak))` (`UnitBackend.Llvm` only).
+  pub weakSymbols: Vec<ByteBuf>,
+  /// `__attribute__((alias))` (`UnitBackend.Llvm` only): `aliasNames[i]` is a second symbol for
+  /// what the unit defines as `aliasTargets[i]`.
+  pub aliasNames: Vec<ByteBuf>,
+  pub aliasTargets: Vec<ByteBuf>,
   /// The source files `llvmFunctions`' places name (`-g`, `UnitBackend.Llvm` only): file `i`
   /// of a place is `llvmFiles[i - 1]`.
   pub llvmFiles: Vec<ByteBuf>,
@@ -1362,6 +1388,9 @@ impl OptOutputs {
     out: OptOutputs = {
       .llvmFunctions = Vec<LoweredFunction>.new(a),
       .llvmObjects = Vec<DataObject>.new(a),
+      .weakSymbols = Vec<ByteBuf>.new(a),
+      .aliasNames = Vec<ByteBuf>.new(a),
+      .aliasTargets = Vec<ByteBuf>.new(a),
       .llvmFiles = Vec<ByteBuf>.new(a),
       .inlineDecisions = Vec<InlinerDecisions>.new(a),
       .inlinedCalls = 0,
@@ -2297,6 +2326,9 @@ fn emitUnitWhole(
   hasX86Fma := (cfg.x86Features & x86_frame.featFma()) != 0;
   addrTakenIds := cfg.enableInline || (cfg.icf && !isLlvm)
   ? try collectAddressTakenFunctions(a, bodies, &parsed.typed) : Vec<u32>.new(a);
+  for (i: usize = 0; i < fnSpecs.len; i++) {
+    if (fnSpecs[i].isAliasTarget) { try addrTakenIds.push(fnSpecs[i].name); }
+  }
   // InlineCandidate owns a full SSA function. Count live definitions so
   // vector growth never copies those records or reserves for unused headers.
   needed: usize = 0;
@@ -3907,6 +3939,31 @@ pub fn compileLinkedUnit(
 
   isLlvm := cfg.backend == UnitBackend.Llvm;
   opt := OptOutputs.empty(a);
+  // `__attribute__((weak))`: the symbols go to the backend, which binds their definitions weakly
+  // and lets their undefined references resolve to null.
+  {
+    const weakFns := plan.weakFunctions.asSlice();
+    const weakObjs := plan.weakObjects.asSlice();
+    wi: usize = 0;
+    while (wi < weakFns.len + weakObjs.len) {
+      const isFn := wi < weakFns.len;
+      const sym := isFn ? weakFns[wi].asBytes() : weakObjs[wi - weakFns.len].asBytes();
+      if (isLlvm) {
+        try opt.weakSymbols.push(try ByteBuf.fromSlice(a, sym));
+      } else if (isAarch64) {
+        if (isFn) {
+          try a64Frag.weakFunctions.push(try ByteBuf.fromSlice(a, sym));
+        } else {
+          try a64Frag.weakObjects.push(try ByteBuf.fromSlice(a, sym));
+        }
+      } else if (isFn) {
+        try x86Frag.weakFunctions.push(try ByteBuf.fromSlice(a, sym));
+      } else {
+        try x86Frag.weakObjects.push(try ByteBuf.fromSlice(a, sym));
+      }
+      wi = wi + 1;
+    }
+  }
   auxObjects := Vec<CDataObject>.new(a);
   fileRoObjects := Vec<DataObject>.new(a);
   _ := try lowerUnitFileObjects(
@@ -3934,9 +3991,145 @@ pub fn compileLinkedUnit(
   fnEmitAsLocal := Vec<bool>.new(a);
   _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, &mut fnNeeded, &mut fnEmitAsLocal);
 
+  // `__attribute__((alias("target")))` with external linkage: a second symbol for the unit's
+  // definition of `target`. LLVM emits a true alias. The direct backend emits a function that
+  // jumps to the target, so it has none for an object. A `static` alias needs no symbol: its
+  // uses name the target (`lower_ssa.linkFactsOf`).
+  aliasError := ByteBuf.new(a);
+  {
+    const aliasSpecs := plan.aliases.asSlice();
+    for (ai: usize = 0; ai < aliasSpecs.len && aliasError.len() == 0; ai++) {
+      const spec := &aliasSpecs[ai];
+      defined := false;
+      if (spec.isFunction) {
+        for (k: usize = 0; k < plan.functions.len() && !defined; k++) {
+          defined = sameBytes(plan.functions.asSlice()[k].linkSymbol.asBytes(), spec.target.asBytes());
+        }
+      } else {
+        for (k: usize = 0; k < plan.objects.len() && !defined; k++) {
+          defined = sameBytes(plan.objects.asSlice()[k].linkSymbol.asBytes(), spec.target.asBytes());
+        }
+      }
+      if (!defined) {
+        try aliasError.pushStr("vel cc: alias '");
+        try aliasError.pushBytes(spec.symbol.asBytes());
+        try aliasError.pushStr("' names '");
+        try aliasError.pushBytes(spec.target.asBytes());
+        try aliasError.pushStr(spec.isFunction
+          ? "', which is not a function this translation unit defines\n"
+          : "', which is not a variable this translation unit defines\n");
+      } else if (spec.isInternal) {
+        continue;
+      } else if (isLlvm) {
+        try opt.aliasNames.push(try ByteBuf.fromSlice(a, spec.symbol.asBytes()));
+        try opt.aliasTargets.push(try ByteBuf.fromSlice(a, spec.target.asBytes()));
+      } else if (isX86Linux && spec.isFunction) {
+        try x86Frag.functions.push(try x86JumpThunk(a, spec.symbol.asBytes(), spec.target.asBytes()));
+      } else {
+        try aliasError.pushStr("vel cc: __attribute__((alias)) on '");
+        try aliasError.pushBytes(spec.symbol.asBytes());
+        try aliasError.pushStr(spec.isFunction
+          ? "' is not supported by the direct backend for this target; use --backend=llvm\n"
+          : "' is not supported by the direct backend for a variable with external linkage; use --backend=llvm\n");
+      }
+    }
+  }
+
   localPlaces := Vec<Vec<i32>>.new(a);
+  // `__attribute__((constructor))`: one startup-table entry for each such function emitted, in
+  // order of priority and then of definition. `__attribute__((destructor))`: an entry for a
+  // small function that hands the destructor to `atexit`, so destructors run at exit in the
+  // reverse of that order. The entries join the unit's objects before any body is emitted, so
+  // inlining and identical-code folding see the references to the functions.
+  constructorUnsupported := false;
+  const fnNeededSlice := fnNeeded.asSlice();
+  initOrder := Vec<usize>.new(a);
+  for (ci: usize = 0; ci < fnSpecs.len; ci++) {
+    if (fnNeededSlice[ci]) {
+      // Two slots for each function: its constructor entry, then its destructor entry.
+      if (fnSpecs[ci].constructor != 0) { try initOrder.push(ci * 2); }
+      if (fnSpecs[ci].destructor != 0) { try initOrder.push(ci * 2 + 1); }
+    }
+  }
+  for (oi: usize = 0; oi < initOrder.len(); oi++) {
+    best := oi;
+    bestPriority: u32 = 0;
+    for (oj: usize = oi; oj < initOrder.len(); oj++) {
+      const slot := initOrder.asSlice()[oj];
+      const spec := &fnSpecs[slot / 2];
+      const priority := (slot % 2 == 0) ? spec.constructor : spec.destructor;
+      if (oj == oi || priority < bestPriority) {
+        best = oj;
+        bestPriority = priority;
+      }
+    }
+    // Move the chosen slot to `oi` and keep the order of the ones it passes.
+    const chosen := initOrder.asSlice()[best];
+    for (ok: usize = best; ok > oi; ok--) {
+      const moved := initOrder.asSlice()[ok - 1];
+      initOrder.asMutSlice()[ok] = moved;
+    }
+    initOrder.asMutSlice()[oi] = chosen;
+    const ci := chosen / 2;
+    const fnSymbol := fnSpecs[ci].linkSymbol.asBytes();
+    if (!(isLlvm || isX86Linux)) {
+      constructorUnsupported = true;
+      continue;
+    }
+    entrySymbol := try ByteBuf.fromSlice(a, fnSymbol);
+    if (chosen % 2 == 1) {
+      // A Darwin `__asm` label starts with byte 1, which only has meaning at the start of a symbol.
+      const bare := (fnSymbol.len > 0 && fnSymbol[0] == 1) ? fnSymbol[1..fnSymbol.len] : fnSymbol;
+      entrySymbol = try ByteBuf.fromStr(a, "__silk_fini.");
+      try entrySymbol.pushBytes(bare);
+      // The thunk reads the destructor's address from a data object. A pointer in an object is
+      // how the rest of the unit learns that a function's address is taken.
+      slotSymbol := try ByteBuf.fromStr(a, "__silk_fini_slot.");
+      try slotSymbol.pushBytes(bare);
+      thunk := try buildDestructorThunkSsa(a, entrySymbol.asBytes(), slotSymbol.asBytes());
+      slotObject := try LD.makeFunctionPointerObject(a, slotSymbol, fnSymbol, target);
+      _ := try localSymbols.add(a, slotObject.data.symbol.asBytes());
+      if (isLlvm) {
+        try opt.llvmObjects.push(try copyDataObject(a, &slotObject.data));
+      } else {
+        try x86Frag.objects.push(try LD.toX86Object(a, &slotObject));
+      }
+      _ := try localSymbols.add(a, entrySymbol.asBytes());
+      if (isLlvm) {
+        try opt.llvmFunctions.push(LoweredFunction { .function = thunk, .exported = ByteBuf.new(a) });
+      } else {
+        skipped := Skipped.none(a);
+        _ := try ssa_pipeline.prepare(&mut thunk, Level.O0, &skipped, true, false);
+        emptyExp: &[u8] = "";
+        match x86_emit.emit(a, &thunk, entrySymbol.asBytes(), emptyExp, Level.O0) {
+          .Ok(emitted) => { try x86Frag.functions.push(emitted); },
+          .Err(err) => {
+            match err {
+              X86ObjectError.Unsupported(_) => { constructorUnsupported = true; },
+              X86ObjectError.Alloc(oom) => { return .Err(oom); },
+            };
+            continue;
+          },
+        };
+      }
+    }
+    entry := try LD.makeInitializerObject(a, entrySymbol.asBytes(), bestPriority - 1, target);
+    _ := try localSymbols.add(a, entry.data.symbol.asBytes());
+    if (isLlvm) {
+      try opt.llvmObjects.push(try copyDataObject(a, &entry.data));
+    } else {
+      try x86Frag.objects.push(try LD.toX86Object(a, &entry));
+    }
+  }
+
   emitFailed := false;
-  if (wholeUnit) {
+  if (aliasError.len() != 0) {
+    try errorDetail.pushBytes(aliasError.asBytes());
+    emitFailed = true;
+  } else if (constructorUnsupported) {
+    try errorDetail.pushStr("vel cc: __attribute__((constructor)) and __attribute__((destructor)) are not supported by the direct backend for this target; use --backend=llvm\n");
+    emitFailed = true;
+  } else if (wholeUnit) {
     emitFailed = try emitUnitWhole(
       a,
       harvest,
@@ -4518,7 +4711,8 @@ pub fn linkX86ElfExecutable(
         qualifyX86LocalSymbols(a, &mut fragment, units[i].localSymbols.asSlice(), i)
       );
     }
-    _ := try cuMapAllocBool(appendX86Fragment(&mut merged, fragment));
+    // One unit's weak definition gives way to another unit's definition.
+    _ := try cuMapAllocBool(absorbX86(&mut merged, &mut fragment));
     i = i + 1;
   }
   if (x86FragNeedsInt128Helpers(&merged)) {
