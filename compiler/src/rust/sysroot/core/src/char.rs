@@ -778,14 +778,23 @@ pub struct EscapeDebug {
     len: u8,
 }
 
+/// Whether `{:?}` writes the non-ASCII character `c` as `\u{..}`.
+#[inline]
+pub(crate) fn debug_escapes_nonascii(c: char) -> bool {
+    range_table_contains(tbl::DEBUG_ESCAPE_NONASCII, c as u32)
+}
+
 #[inline]
 pub fn escape_debug(c: char) -> EscapeDebug {
     let cp = c as u32;
-    if cp >= 0x80 && !is_control(c) {
+    if cp >= 0x80 && !debug_escapes_nonascii(c) {
         let mut buf = [0u8; 10];
         let s = encode_utf8_raw(c, &mut buf);
         let len = s.len() as u8;
         return EscapeDebug { buf, pos: 0, len };
+    }
+    if cp == 0 {
+        return EscapeDebug { buf: *b"\\0\0\0\0\0\0\0\0\0", pos: 0, len: 2 };
     }
     let ed = escape_default(c);
     EscapeDebug {

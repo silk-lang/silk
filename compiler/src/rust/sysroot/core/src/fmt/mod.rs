@@ -1276,7 +1276,29 @@ impl Debug for str {
                 b'\n' => Some("\\n"),
                 b'\\' => Some("\\\\"),
                 b'"' => Some("\\\""),
-                0x00..=0x1f | 0x7f => None,
+                0x00 => Some("\\0"),
+                0x01..=0x1f | 0x7f => None,
+                0x80..=0xff => {
+                    // A non-ASCII character: `\u{..}` if it is not printable or a grapheme extender.
+                    let w = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 };
+                    let c = crate::str::Chars::new(unsafe { crate::str::from_utf8_unchecked(&bytes[i..i + w]) })
+                        .next()
+                        .unwrap_or('\0');
+                    if !crate::char::debug_escapes_nonascii(c) {
+                        i += w;
+                        continue;
+                    }
+                    if from < i {
+                        let seg = unsafe { crate::str::from_utf8_unchecked(&bytes[from..i]) };
+                        try_res!(f.write_str(seg));
+                    }
+                    try_res!(f.write_str("\\u{"));
+                    try_res!(num::write_u32_hex(c as u32, false, f));
+                    try_res!(f.write_str("}"));
+                    i += w;
+                    from = i;
+                    continue;
+                }
                 _ => {
                     i += 1;
                     continue;
@@ -1289,17 +1311,9 @@ impl Debug for str {
             match esc {
                 Some(s) => try_res!(f.write_str(s)),
                 None => {
-                    let hex = b"0123456789abcdef";
-                    let out = [
-                        b'\\',
-                        b'u',
-                        b'{',
-                        hex[((b >> 4) & 0xf) as usize],
-                        hex[(b & 0xf) as usize],
-                        b'}',
-                    ];
-                    let s = unsafe { crate::str::from_utf8_unchecked(&out) };
-                    try_res!(f.write_str(s));
+                    try_res!(f.write_str("\\u{"));
+                    try_res!(num::write_u32_hex(b as u32, false, f));
+                    try_res!(f.write_str("}"));
                 }
             }
             i += 1;
@@ -1330,7 +1344,8 @@ impl Debug for char {
             '\n' => try_res!(f.write_str("\\n")),
             '\\' => try_res!(f.write_str("\\\\")),
             '\'' => try_res!(f.write_str("\\'")),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            '\0' => try_res!(f.write_str("\\0")),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f || ((c as u32) >= 0x80 && crate::char::debug_escapes_nonascii(c)) => {
                 try_res!(f.write_str("\\u{"));
                 try_res!(num::write_u32_hex(c as u32, false, f));
                 try_res!(f.write_str("}"));
