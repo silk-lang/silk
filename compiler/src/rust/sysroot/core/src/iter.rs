@@ -196,7 +196,7 @@ pub trait Iterator {
         Self: Sized,
     {
         if step == 0 {
-            crate::panicking::panic("step_by called with step 0");
+            crate::panicking::panic("assertion failed: step != 0");
         }
         StepBy {
             iter: self,

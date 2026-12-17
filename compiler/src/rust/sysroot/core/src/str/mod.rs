@@ -1063,10 +1063,85 @@ pub const fn str_is_char_boundary(s: &str, index: usize) -> bool {
     (bytes[index] as i8) >= -0x40
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+fn str_index_oob_fail(which: &'static str, index: usize, len: usize) -> ! {
+    let args = [
+        crate::fmt::ArgumentV1::new(&which, crate::fmt::Display::fmt),
+        crate::fmt::ArgumentV1::new(&index, crate::fmt::Display::fmt),
+        crate::fmt::ArgumentV1::new(&len, crate::fmt::Display::fmt),
+    ];
+    let pieces = ["", " byte index ", " is out of bounds for string of length ", ""];
+    crate::panicking::panic_fmt(crate::fmt::Arguments::new_v1(&pieces, &args))
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+fn str_index_boundary_fail(s: &str, which: &'static str, index: usize) -> ! {
+    let mut floor = index;
+    while !str_is_char_boundary(s, floor) {
+        floor -= 1;
+    }
+    let ch = unsafe { from_utf8_unchecked(&s.as_bytes()[floor..]) }
+        .chars()
+        .next()
+        .unwrap_or('\0');
+    let ch_end = floor + ch.len_utf8();
+    let args = [
+        crate::fmt::ArgumentV1::new(&which, crate::fmt::Display::fmt),
+        crate::fmt::ArgumentV1::new(&index, crate::fmt::Display::fmt),
+        crate::fmt::ArgumentV1::new(&ch, crate::fmt::Debug::fmt),
+        crate::fmt::ArgumentV1::new(&floor, crate::fmt::Display::fmt),
+        crate::fmt::ArgumentV1::new(&ch_end, crate::fmt::Display::fmt),
+    ];
+    let pieces = [
+        "",
+        " byte index ",
+        " is not a char boundary; it is inside ",
+        " (bytes ",
+        "..",
+        " of string)",
+    ];
+    crate::panicking::panic_fmt(crate::fmt::Arguments::new_v1(&pieces, &args))
+}
+
+/// Panics for a failed `str` slice of `begin..end`, with rustc's library text.
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+pub(crate) fn str_slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
+    let len = s.len();
+    if begin > len {
+        str_index_oob_fail("start", begin, len)
+    }
+    if end > len {
+        str_index_oob_fail("end", end, len)
+    }
+    if begin > end {
+        let args = [
+            crate::fmt::ArgumentV1::new(&begin, crate::fmt::Display::fmt),
+            crate::fmt::ArgumentV1::new(&end, crate::fmt::Display::fmt),
+        ];
+        let pieces = ["byte range starts at ", " but ends at ", ""];
+        crate::panicking::panic_fmt(crate::fmt::Arguments::new_v1(&pieces, &args))
+    }
+    if !str_is_char_boundary(s, begin) {
+        str_index_boundary_fail(s, "start", begin)
+    }
+    if !str_is_char_boundary(s, end) {
+        str_index_boundary_fail(s, "end", end)
+    }
+    // Only an inclusive range whose end equals `len` gets here.
+    str_index_oob_fail("end", end, len)
+}
+
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
     if !str_is_char_boundary(s, mid) {
-        crate::panicking::panic("byte index is not a char boundary");
+        str_slice_error_fail(s, 0, mid)
     }
     let bytes = s.as_bytes();
     unsafe {
@@ -1078,9 +1153,10 @@ pub fn str_split_at(s: &str, mid: usize) -> (&str, &str) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn str_split_at_mut(s: &mut str, mid: usize) -> (&mut str, &mut str) {
     if !str_is_char_boundary(s, mid) {
-        crate::panicking::panic("byte index is not a char boundary");
+        str_slice_error_fail(s, 0, mid)
     }
     let bytes = unsafe { s.as_bytes_mut() };
     let (a, b) = bytes.split_at_mut(mid);
@@ -1400,17 +1476,20 @@ impl SliceIndex<str> for Range<usize> {
     fn index(self, slice: &str) -> &str {
         match self.get(slice) {
             Some(s) => s,
-            None => crate::panicking::panic("byte index out of bounds or not a char boundary"),
+            None => str_slice_error_fail(slice, self.start, self.end),
         }
     }
 
     #[inline]
     #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut str) -> &mut str {
-        match self.get_mut(slice) {
-            Some(s) => s,
-            None => crate::panicking::panic("byte index out of bounds or not a char boundary"),
+        if self.start <= self.end
+            && str_is_char_boundary(slice, self.start)
+            && str_is_char_boundary(slice, self.end)
+        {
+            return unsafe { &mut *self.get_unchecked_mut(slice) };
         }
+        str_slice_error_fail(slice, self.start, self.end)
     }
 }
 
@@ -1560,19 +1639,25 @@ impl SliceIndex<str> for RangeInclusive<usize> {
     #[inline]
     #[cfg_attr(vel_rustc, track_caller)]
     fn index(self, slice: &str) -> &str {
-        if *self.end() == usize::MAX {
-            crate::panicking::panic("byte index out of bounds or not a char boundary");
+        let (start, end) = (*self.start(), *self.end());
+        if end >= slice.len() {
+            str_slice_error_fail(slice, start, end)
         }
-        (*self.start()..(*self.end() + 1)).index(slice)
+        // An exhausted range is empty at `end + 1`.
+        let start = if start <= end && self.is_empty() { end + 1 } else { start };
+        (start..end + 1).index(slice)
     }
 
     #[inline]
     #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut str) -> &mut str {
-        if *self.end() == usize::MAX {
-            crate::panicking::panic("byte index out of bounds or not a char boundary");
+        let (start, end) = (*self.start(), *self.end());
+        if end >= slice.len() {
+            str_slice_error_fail(slice, start, end)
         }
-        (*self.start()..(*self.end() + 1)).index_mut(slice)
+        // An exhausted range is empty at `end + 1`.
+        let start = if start <= end && self.is_empty() { end + 1 } else { start };
+        (start..end + 1).index_mut(slice)
     }
 }
 

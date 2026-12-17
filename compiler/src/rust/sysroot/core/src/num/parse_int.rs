@@ -108,13 +108,22 @@ fn char_to_digit(b: u8, radix: u32) -> crate::option::Option<u32> {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+fn radix_fail(radix: u32) -> ! {
+    let args = [fmt::ArgumentV1::new(&radix, fmt::Display::fmt)];
+    let pieces = ["from_ascii_bytes_radix: radix must lie in the range `[2, 36]` - found ", ""];
+    crate::panicking::panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
+}
+
 pub(crate) fn parse_unsigned_u128(
     src: &str,
     radix: u32,
     max_val: u128,
 ) -> Result<u128, ParseIntError> {
     if !(2..=36).contains(&radix) {
-        crate::panicking::panic("from_str_radix: radix must be in 2..=36");
+        radix_fail(radix)
     }
     let bytes = src.as_bytes();
     if bytes.is_empty() {
@@ -171,7 +180,7 @@ pub(crate) fn parse_signed_i128(
     max_val: u128,
 ) -> Result<i128, ParseIntError> {
     if !(2..=36).contains(&radix) {
-        crate::panicking::panic("from_str_radix: radix must be in 2..=36");
+        radix_fail(radix)
     }
     let bytes = src.as_bytes();
     if bytes.is_empty() {

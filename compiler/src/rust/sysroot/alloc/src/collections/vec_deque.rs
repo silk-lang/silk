@@ -300,7 +300,8 @@ impl<T> VecDeque<T> {
 
     #[inline]
     pub fn swap(&mut self, i: usize, j: usize) {
-        assert!(i < self.len && j < self.len);
+        assert!(i < self.len());
+        assert!(j < self.len());
         if i == j {
             return;
         }
@@ -496,9 +497,9 @@ impl<T> VecDeque<T> {
         self.head = 0;
     }
 
-    pub fn rotate_left(&mut self, mid: usize) {
-        assert!(mid <= self.len);
-        let k = mid;
+    pub fn rotate_left(&mut self, n: usize) {
+        assert!(n <= self.len());
+        let k = n;
         let len = self.len;
         if k == 0 || k == len {
             return;
@@ -522,9 +523,9 @@ impl<T> VecDeque<T> {
         }
     }
 
-    pub fn rotate_right(&mut self, k: usize) {
-        assert!(k <= self.len);
-        self.rotate_left(self.len - k);
+    pub fn rotate_right(&mut self, n: usize) {
+        assert!(n <= self.len());
+        self.rotate_left(self.len - n);
     }
 
     pub fn retain<F>(&mut self, mut f: F)
@@ -595,7 +596,7 @@ impl<T> VecDeque<T> {
     }
 
     pub fn split_off(&mut self, at: usize) -> Self {
-        assert!(at <= self.len);
+        assert!(at <= self.len, "`at` out of bounds");
         let other_len = self.len - at;
         let mut other = Self::with_capacity(other_len);
         while self.len > at {
@@ -682,15 +683,17 @@ impl<T> Index<usize> for VecDeque<T> {
     type Output = T;
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index(&self, index: usize) -> &T {
-        self.get(index).expect("Out of bounds access")
+        self.get(index).expect("out of bounds access")
     }
 }
 
 impl<T> IndexMut<usize> for VecDeque<T> {
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(&mut self, index: usize) -> &mut T {
-        self.get_mut(index).expect("Out of bounds access")
+        self.get_mut(index).expect("out of bounds access")
     }
 }
 

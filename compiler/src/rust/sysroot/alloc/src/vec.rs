@@ -527,23 +527,47 @@ impl<T> Vec<T> {
 
 #[cfg_attr(vel_rustc, track_caller)]
 pub(crate) fn resolve_range<R: RangeBounds<usize>>(range: &R, len: usize) -> (usize, usize) {
-    let start = match range.start_bound() {
-        Bound::Included(&s) => s,
-        Bound::Excluded(&s) => s.checked_add(1).expect("range start overflow"),
-        Bound::Unbounded => 0,
-    };
+    // rustc's `core::slice::range`.
     let end = match range.end_bound() {
-        Bound::Included(&e) => e.checked_add(1).expect("range end overflow"),
+        Bound::Included(&e) => {
+            if e >= len {
+                slice_index_fail(0, e, len)
+            }
+            e + 1
+        }
         Bound::Excluded(&e) => e,
         Bound::Unbounded => len,
     };
-    if start > end {
-        panic!("slice index starts at {start} but ends at {end}");
-    }
-    if end > len {
-        panic!("range end index {end} out of range for slice of length {len}");
+    let start = match range.start_bound() {
+        Bound::Included(&s) => s,
+        Bound::Excluded(&s) => {
+            if s >= end {
+                slice_index_fail(s, end, len)
+            }
+            s + 1
+        }
+        Bound::Unbounded => 0,
+    };
+    if start > end || end > len {
+        slice_index_fail(start, end, len)
     }
     (start, end)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic!("range start index {start} out of range for slice of length {len}")
+    }
+    if end > len {
+        panic!("range end index {end} out of range for slice of length {len}")
+    }
+    if start > end {
+        panic!("slice index starts at {start} but ends at {end}")
+    }
+    panic!("range end index {end} out of range for slice of length {len}")
 }
 
 impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for Vec<T> {

@@ -289,6 +289,7 @@ impl String {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.len() {
             assert!(self.is_char_boundary(new_len));
@@ -389,8 +390,8 @@ impl String {
         R: RangeBounds<usize>,
     {
         let (start, end) = resolve_range(&range, self.len());
-        assert!(self.is_char_boundary(start));
-        assert!(self.is_char_boundary(end));
+        assert!(self.is_char_boundary(start), "start of range should be a character boundary");
+        assert!(self.is_char_boundary(end), "end of range should be a character boundary");
         let _: crate::vec::Splice<'_, _> = self.vec.splice(start..end, replace_with.bytes());
     }
 

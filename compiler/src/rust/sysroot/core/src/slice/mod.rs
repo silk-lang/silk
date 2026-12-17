@@ -29,6 +29,66 @@ pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T]
     &mut *ptr::slice_from_raw_parts_mut(data, len)
 }
 
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+fn panic_two(a: &'static str, x: usize, b: &'static str, y: usize, c: &'static str) -> ! {
+    let args = [
+        fmt::ArgumentV1::new(&x, fmt::Display::fmt),
+        fmt::ArgumentV1::new(&y, fmt::Display::fmt),
+    ];
+    let pieces = [a, b, c];
+    crate::panicking::panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
+}
+
+/// Panics for a slice range that does not fit `len`, with rustc's library text.
+#[cold]
+#[inline(never)]
+#[cfg_attr(vel_rustc, track_caller)]
+pub(crate) fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic_two("range start index ", start, " out of range for slice of length ", len, "")
+    }
+    if end > len {
+        panic_two("range end index ", end, " out of range for slice of length ", len, "")
+    }
+    if start > end {
+        panic_two("slice index starts at ", start, " but ends at ", end, "")
+    }
+    // Only an inclusive range whose end equals `len` gets here.
+    panic_two("range end index ", end, " out of range for slice of length ", len, "")
+}
+
+/// Converts `range` to a `Range` within `..bounds.end`, panicking like rustc's `slice::range`.
+#[cfg_attr(vel_rustc, track_caller)]
+pub(crate) fn slice_range<R: RangeBounds<usize>>(range: R, bounds: RangeTo<usize>) -> Range<usize> {
+    let len = bounds.end;
+    let end = match range.end_bound() {
+        Bound::Included(&e) => {
+            if e >= len {
+                slice_index_fail(0, e, len)
+            }
+            e + 1
+        }
+        Bound::Excluded(&e) => e,
+        Bound::Unbounded => len,
+    };
+    let start = match range.start_bound() {
+        Bound::Included(&s) => s,
+        Bound::Excluded(&s) => {
+            if s >= end {
+                slice_index_fail(s, end, len)
+            }
+            s + 1
+        }
+        Bound::Unbounded => 0,
+    };
+    if start > end || end > len {
+        slice_index_fail(start, end, len)
+    }
+    start..end
+}
+
 /// Converts a reference to `T` into a slice of length 1 (without copying).
 #[inline(always)]
 pub const fn from_ref<T>(s: &T) -> &[T] {
@@ -177,7 +237,7 @@ impl<T> SliceIndex<[T]> for Range<usize> {
     #[cfg_attr(vel_rustc, track_caller)]
     fn index(self, slice: &[T]) -> &[T] {
         if self.start > self.end || self.end > slice.len() {
-            crate::panicking::panic("slice index starts out of bounds or ends out of bounds");
+            slice_index_fail(self.start, self.end, slice.len())
         }
         unsafe { &*self.get_unchecked(slice) }
     }
@@ -186,7 +246,7 @@ impl<T> SliceIndex<[T]> for Range<usize> {
     #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
         if self.start > self.end || self.end > slice.len() {
-            crate::panicking::panic("slice index starts out of bounds or ends out of bounds");
+            slice_index_fail(self.start, self.end, slice.len())
         }
         unsafe { &mut *self.get_unchecked_mut(slice) }
     }
@@ -321,18 +381,24 @@ impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
     #[inline]
     #[cfg_attr(vel_rustc, track_caller)]
     fn index(self, slice: &[T]) -> &[T] {
-        match self.get(slice) {
-            Some(s) => s,
-            None => crate::panicking::panic("range start/end out of bounds"),
+        let (start, end, len) = (*self.start(), *self.end(), slice.len());
+        if end >= len {
+            slice_index_fail(start, end, len)
         }
+        // An exhausted range is empty at `end + 1`.
+        let start = if start <= end && self.is_empty() { end + 1 } else { start };
+        (start..end + 1).index(slice)
     }
     #[inline]
     #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
-        match self.get_mut(slice) {
-            Some(s) => s,
-            None => crate::panicking::panic("range start/end out of bounds"),
+        let (start, end, len) = (*self.start(), *self.end(), slice.len());
+        if end >= len {
+            slice_index_fail(start, end, len)
         }
+        // An exhausted range is empty at `end + 1`.
+        let start = if start <= end && self.is_empty() { end + 1 } else { start };
+        (start..end + 1).index_mut(slice)
     }
 }
 
@@ -1530,8 +1596,11 @@ pub fn slice_reverse<T>(s: &mut [T]) {
 #[inline]
 #[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
-    if a >= s.len() || b >= s.len() {
-        crate::panicking::panic("swap index out of bounds");
+    if a >= s.len() {
+        crate::panicking::panic_bounds_check(a, s.len());
+    }
+    if b >= s.len() {
+        crate::panicking::panic_bounds_check(b, s.len());
     }
     if a == b {
         return;
@@ -1546,7 +1615,13 @@ pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
 #[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
-        crate::panicking::panic("copy_from_slice: source and destination lengths differ");
+        panic_two(
+            "copy_from_slice: source slice length (",
+            src.len(),
+            ") does not match destination slice length (",
+            dst.len(),
+            ")",
+        )
     }
     unsafe {
         ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len());
@@ -1557,7 +1632,7 @@ pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
 #[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_clone_from_slice<T: Clone>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
-        crate::panicking::panic("clone_from_slice: source and destination lengths differ");
+        crate::panicking::panic("destination and source slices have different lengths");
     }
     let mut i = 0;
     while i < dst.len() {
@@ -1567,24 +1642,13 @@ pub fn slice_clone_from_slice<T: Clone>(dst: &mut [T], src: &[T]) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_copy_within<T: Copy, R: RangeBounds<usize>>(s: &mut [T], src: R, dest: usize) {
     let len = s.len();
-    let start = match src.start_bound() {
-        Bound::Included(&n) => n,
-        Bound::Excluded(&n) => n + 1,
-        Bound::Unbounded => 0,
-    };
-    let end = match src.end_bound() {
-        Bound::Included(&n) => n + 1,
-        Bound::Excluded(&n) => n,
-        Bound::Unbounded => len,
-    };
-    if start > end || end > len {
-        crate::panicking::panic("copy_within: source range out of bounds");
-    }
+    let Range { start, end } = slice_range(src, ..len);
     let count = end - start;
     if dest > len - count {
-        crate::panicking::panic("copy_within: dest out of bounds");
+        crate::panicking::panic("dest is out of bounds");
     }
     unsafe {
         ptr::copy(s.as_ptr().add(start), s.as_mut_ptr().add(dest), count);
@@ -1618,7 +1682,7 @@ pub fn slice_fill_with<T, F: FnMut() -> T>(s: &mut [T], mut f: F) {
 pub fn slice_rotate_left<T>(s: &mut [T], mid: usize) {
     let len = s.len();
     if mid > len {
-        crate::panicking::panic("rotate_left: index out of bounds");
+        crate::panicking::panic("assertion failed: mid <= self.len()");
     }
     if mid == 0 || mid == len {
         return;
@@ -1632,7 +1696,7 @@ pub fn slice_rotate_left<T>(s: &mut [T], mid: usize) {
 pub fn slice_rotate_right<T>(s: &mut [T], k: usize) {
     let len = s.len();
     if k > len {
-        crate::panicking::panic("rotate_right: index out of bounds");
+        crate::panicking::panic("assertion failed: k <= self.len()");
     }
     slice_rotate_left(s, len - k);
 }
@@ -2006,6 +2070,7 @@ impl<T> [T] {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn copy_within<R: RangeBounds<usize>>(&mut self, src: R, dest: usize)
     where
         T: Copy,

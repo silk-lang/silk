@@ -38,8 +38,8 @@ pub const unsafe fn from_u32_unchecked(i: u32) -> char {
 /// Converts a digit in the given radix to a `char`.
 #[inline]
 pub const fn from_digit(num: u32, radix: u32) -> Option<char> {
-    if radix < 2 || radix > 36 {
-        crate::panicking::panic("from_digit: radix is too high or low");
+    if radix > 36 {
+        crate::panicking::panic("from_digit: radix is too high (maximum 36)");
     }
     if num < radix {
         let c = if num < 10 {
@@ -290,7 +290,7 @@ pub fn encode_utf16_raw(c: char, dst: &mut [u16]) -> &mut [u16] {
 #[inline]
 pub const fn to_digit(c: char, radix: u32) -> Option<u32> {
     if radix < 2 || radix > 36 {
-        crate::panicking::panic("to_digit: radix is too high or low");
+        crate::panicking::panic("to_digit: invalid radix -- radix must be in the range 2 to 36 inclusive");
     }
     let val = if c >= '0' && c <= '9' {
         (c as u32) - ('0' as u32)

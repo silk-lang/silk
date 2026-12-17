@@ -49,19 +49,29 @@ impl PartialEq for TryFromFloatSecsError {
     }
 }
 impl Eq for TryFromFloatSecsError {}
+impl fmt::Debug for FloatSecsErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FloatSecsErrorKind::Negative => "Negative",
+            FloatSecsErrorKind::OverflowOrNan => "OverflowOrNan",
+        })
+    }
+}
 impl fmt::Debug for TryFromFloatSecsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TryFromFloatSecsError").finish()
+        f.debug_struct("TryFromFloatSecsError")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 impl fmt::Display for TryFromFloatSecsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             FloatSecsErrorKind::Negative => {
-                f.write_str("can not convert float seconds to Duration: value is negative")
+                f.write_str("cannot convert float seconds to Duration: value is negative")
             }
             FloatSecsErrorKind::OverflowOrNan => f.write_str(
-                "can not convert float seconds to Duration: value is either too big or NaN",
+                "cannot convert float seconds to Duration: value is either too big or NaN",
             ),
         }
     }
@@ -312,7 +322,7 @@ impl Duration {
     pub fn from_secs_f64(secs: f64) -> Duration {
         match Self::try_from_secs_f64(secs) {
             Ok(d) => d,
-            Err(_) => crate::panicking::panic("invalid f64 seconds in Duration::from_secs_f64"),
+            Err(e) => crate::panicking::panic_display(&e),
         }
     }
 
