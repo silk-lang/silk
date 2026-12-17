@@ -52,7 +52,7 @@ pub fn drop<T>(_x: T) {}
 
 /// Moves `src` into the referenced `dest`, returning the previous `dest` value.
 #[inline]
-pub fn replace<T>(dest: &mut T, src: T) -> T {
+pub const fn replace<T>(dest: &mut T, src: T) -> T {
     unsafe {
         let result = ptr::read(dest);
         ptr::write(dest, src);
@@ -340,7 +340,7 @@ impl<T> MaybeUninit<T> {
 
     /// Sets the value of the `MaybeUninit<T>` and returns a mutable reference to it.
     #[inline(always)]
-    pub fn write(&mut self, val: T) -> &mut T {
+    pub const fn write(&mut self, val: T) -> &mut T {
         *self = MaybeUninit::new(val);
         unsafe { self.assume_init_mut() }
     }
@@ -383,7 +383,7 @@ impl<T> MaybeUninit<T> {
 
     /// Gets a mutable reference to the contained value.
     #[inline(always)]
-    pub unsafe fn assume_init_mut(&mut self) -> &mut T {
+    pub const unsafe fn assume_init_mut(&mut self) -> &mut T {
         &mut *self.as_mut_ptr()
     }
 

@@ -87,9 +87,16 @@ pub const unsafe fn write_bytes<T>(dst: *mut T, val: u8, count: usize) {
 /// Reads the value from `src` without moving it.
 #[inline(always)]
 pub const unsafe fn read<T>(src: *const T) -> T {
-    let mut tmp = MaybeUninit::<T>::uninit();
-    copy_nonoverlapping(src, tmp.as_mut_ptr(), 1);
-    tmp.assume_init()
+    #[cfg(vel_rustc)]
+    {
+        intrinsics::read_via_copy(src)
+    }
+    #[cfg(not(vel_rustc))]
+    {
+        let mut tmp = MaybeUninit::<T>::uninit();
+        copy_nonoverlapping(src, tmp.as_mut_ptr(), 1);
+        tmp.assume_init()
+    }
 }
 
 /// Reads the value from `src` without moving it, using a volatile load.

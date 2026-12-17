@@ -29,6 +29,7 @@ extern "rust-intrinsic" {
 
     pub fn volatile_load<T>(src: *const T) -> T;
     pub fn volatile_store<T>(dst: *mut T, val: T);
+    pub fn read_via_copy<T>(ptr: *const T) -> T;
     pub fn write_via_move<T>(ptr: *mut T, value: T);
     pub fn unaligned_volatile_load<T>(src: *const T) -> T;
     pub fn unaligned_volatile_store<T>(dst: *mut T, val: T);
