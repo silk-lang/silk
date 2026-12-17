@@ -1,5 +1,4 @@
 use core::borrow::{Borrow, BorrowMut};
-use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::iter::FromIterator;
@@ -594,13 +593,6 @@ impl PartialEq<String> for Cow<'_, str> {
     #[inline]
     fn eq(&self, other: &String) -> bool {
         &**self == &**other
-    }
-}
-
-impl PartialOrd<str> for String {
-    #[inline]
-    fn partial_cmp(&self, other: &str) -> Option<Ordering> {
-        PartialOrd::partial_cmp(&**self, other)
     }
 }
 
