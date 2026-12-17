@@ -417,6 +417,46 @@ pub owned struct CrateTypeckResult {
 };
 
 /// Whether `ty` mentions a coroutine or an `impl Trait` type.
+// Whether `inner` is written inside `outer`; a macro-expanded argument is not.
+fn spanWithin(inner: Span, outer: Span) -> bool {
+  return inner.fileId == outer.fileId && inner.start >= outer.start && inner.end <= outer.end;
+}
+
+fn tyMentionsTy(types: &TypeArena, ty: TyId, target: TyId, depth: u32) -> bool {
+  if (ty == target) { return true; }
+  if (ty == NO_TY || depth > 64u32) { return false; }
+  const n := types.node(ty);
+  if (n.inner != NO_TY && tyMentionsTy(types, n.inner, target, depth + 1u32)) { return true; }
+  const tl := types.tyListSlice(n.tyList);
+  for (i: usize = 0; i < tl.len; i++) {
+    if (tyMentionsTy(types, tl[i], target, depth + 1u32)) { return true; }
+  }
+  const ga := types.genericArgsSlice(n.args);
+  for (i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg && tyMentionsTy(types, ga[i].ty, target, depth + 1u32)) { return true; }
+  }
+  return false;
+}
+
+// A coroutine type not behind an opaque type, as the current body's own async blocks are: rustc
+// checks auto traits on those only after typeck, once their saved locals are known.
+fn tyMentionsBareCoroutine(types: &TypeArena, ty: TyId, depth: u32) -> bool {
+  if (ty == NO_TY || depth > 64u32) { return false; }
+  const n := types.node(ty);
+  if (n.kind == TyKind.Coroutine) { return true; }
+  if (n.kind == TyKind.Opaque) { return false; }
+  if (n.inner != NO_TY && tyMentionsBareCoroutine(types, n.inner, depth + 1u32)) { return true; }
+  const tl := types.tyListSlice(n.tyList);
+  for (i: usize = 0; i < tl.len; i++) {
+    if (tyMentionsBareCoroutine(types, tl[i], depth + 1u32)) { return true; }
+  }
+  const ga := types.genericArgsSlice(n.args);
+  for (i: usize = 0; i < ga.len; i++) {
+    if (ga[i].kind == GenericArgKind.TypeArg && tyMentionsBareCoroutine(types, ga[i].ty, depth + 1u32)) { return true; }
+  }
+  return false;
+}
+
 fn tyMentionsCoroutine(types: &TypeArena, ty: TyId, depth: u32) -> bool {
   if (ty == NO_TY || depth > 64u32) { return false; }
   const n := types.node(ty);
@@ -1972,6 +2012,9 @@ struct PendingObligation {
   traitArgs: GenericArgs,
   assocOutputTy: TyId,
   span: Span,
+  // The span kept when the bound waits on a coroutine's saved locals: rustc reports those at
+  // the callee, not at the argument `span` may have been moved to.
+  stallSpan: Span,
   isUnsize: bool,
   unsizeDstTy: TyId,
   /// An operator's output stays unknown while its left operand is an integer or float variable, as the
@@ -2200,6 +2243,7 @@ impl FnCheckCtx {
       .traitArgs = traitArgs,
       .assocOutputTy = assocOutputTy,
       .span = span,
+      .stallSpan = span,
       .isUnsize = false,
       .unsizeDstTy = NO_TY,
       .numericSelfWaits = false,
@@ -5270,7 +5314,11 @@ impl TypeckEngine {
           }
           continue;
         }
-        _ := try ctx.emitErr(fnRes, diags, DiagCode.TraitNotImplemented, ob.span, "the trait bound is not satisfied");
+        const stalled := out.traitEnv.wellKnown.classify(ob.traitDefId).isAutoTrait()
+        && tyMentionsBareCoroutine(&out.types, selfResolved, 0u32);
+        _ := try ctx.emitErr(
+          fnRes, diags, DiagCode.TraitNotImplemented, stalled ? ob.stallSpan : ob.span, "the trait bound is not satisfied"
+        );
       }
     }
     // rustc reports the first ambiguity in registration order. A variable that an earlier expression
@@ -6046,8 +6094,9 @@ impl TypeckEngine {
         );
         if (res.isProven()) {
           if (out.traitEnv.wellKnown.classify(ob.traitDefId).isAutoTrait() && tyMentionsCoroutine(&out.types, sTy, 0u32)) {
+            const stalled := tyMentionsBareCoroutine(&out.types, sTy, 0u32);
             try out.deferredAutoChecks.push(DeferredAutoCheck {
-              .ty = sTy, .traitDefId = ob.traitDefId, .paramEnvId = ctx.paramEnvId, .span = ob.span,
+              .ty = sTy, .traitDefId = ob.traitDefId, .paramEnvId = ctx.paramEnvId, .span = stalled ? ob.stallSpan : ob.span,
             });
           }
           if (ob.assocOutputTy != NO_TY) {
@@ -12453,6 +12502,32 @@ impl TypeckEngine {
             }
           }
         }
+        // As rustc does, a bound on a generic parameter that only one argument's type mentions is
+        // reported at that argument rather than at the callee. The parameter is still a fresh
+        // inference variable here, so it is found by identity.
+        const calleeSpan := astArena.exprs.asSlice()[@cast<usize>(callee)].span;
+        for (oi: usize = 0; oi < ctx.pendingObligations.len(); oi++) {
+          const ob := ctx.pendingObligations.asSlice()[oi];
+          if (ob.span.start != calleeSpan.start || ob.span.end != calleeSpan.end || ob.span.fileId != calleeSpan.fileId) {
+            continue;
+          }
+          const obSelf := ctx.infer.shallowResolve(&out.types, ob.selfTy);
+          const obNode := out.types.node(obSelf);
+          if (obNode.kind != TyKind.Infer || obNode.inferKind != InferTyKind.TyVar) { continue; }
+          // The matching argument, or `argIds.len` for none and `~0` for several.
+          argAt: usize = argIds.len;
+          for (pi: usize = 0; pi < pCopy.len() && pi < argIds.len; pi++) {
+            const formal := try traits.substTy(self._alloc, &mut out.types, pCopy.asSlice()[pi], cn.args);
+            const formalR := try ctx.infer.resolveTy(self._alloc, &mut out.types, formal, false);
+            if (tyMentionsTy(&out.types, formalR, obSelf, 0u32)) {
+              argAt = (argAt == argIds.len) ? pi : ~0usize;
+            }
+          }
+          if (argAt < argIds.len) {
+            const aSpan := astArena.exprs.asSlice()[@cast<usize>(argIds[argAt])].span;
+            if (spanWithin(aSpan, span)) { ctx.pendingObligations.asMutSlice()[oi].span = aSpan; }
+          }
+        }
         for (i: usize = 0; i < argIds.len; i++) {
           expP := NO_TY;
           if (i < pCopy.len()) {
@@ -13036,7 +13111,31 @@ impl TypeckEngine {
         const wSelf := try self.deferInferProjections(out, ctx, wSl[wi].boundedTy, span, 0u32);
         const wArgs := try self.deferInferProjectionsInArgs(out, ctx, wSl[wi].traitArgs, span, 0u32);
         const wOut := try self.deferInferProjections(out, ctx, wOutRaw, span, 0u32);
+        const obCount := ctx.pendingObligations.len();
         _ := try ctx.pushObligationWithOutput(wSl[wi].traitDefId, wSelf, wArgs, wOut, span);
+        if (ctx.pendingObligations.len() == obCount) { continue; }
+        // As for a path call, a bound on a parameter only one argument mentions is reported there.
+        const wSelfR := ctx.infer.shallowResolve(&out.types, wSelf);
+        const wNode := out.types.node(wSelfR);
+        if (wNode.kind == TyKind.Infer && wNode.inferKind == InferTyKind.TyVar) {
+          // The matching position (0 is the receiver): none, one, or several (`~0`).
+          argAt: usize = argIds.len + 1usize;
+          const cpt := cand.paramTys.asSlice();
+          for (pi: usize = 0; pi < cpt.len && pi <= argIds.len; pi++) {
+            const formalR := try ctx.infer.resolveTy(self._alloc, &mut out.types, cpt[pi], false);
+            if (tyMentionsTy(&out.types, formalR, wSelfR, 0u32)) {
+              argAt = (argAt == argIds.len + 1usize) ? pi : ~0usize;
+            }
+          }
+          // rustc does not point at the receiver: such a bound stays at the method name.
+          if (argAt != 0usize && argAt <= argIds.len) {
+            const aSpan := astArena.exprs.asSlice()[@cast<usize>(argIds[argAt - 1usize])].span;
+            if (spanWithin(aSpan, span)) {
+              const obs := ctx.pendingObligations.asMutSlice();
+              obs[obs.len - 1usize].span = aSpan;
+            }
+          }
+        }
       }
 
       // Check arguments (skipping `self` param at index 0)
