@@ -18,6 +18,7 @@ import rust.metadata { AdtKind, AssocItemKind, DefKind }
 import rust.mir {
   AssertKind,
   BasicBlock,
+  BinOp,
   BasicBlockId,
   BorrowKind,
   CastKind,
@@ -73,7 +74,9 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
-import std.num { ctz64 }
+import std.num {
+  checkedAddI64, checkedAddU64, checkedMulI64, checkedMulU64, checkedSubI64, checkedSubU64, ctz64
+}
 test import rust.options { Edition, RustOptions }
 test import rust.parser { parseSourceString }
 test import rust.mir_build { buildCrateMirWithCtx }
@@ -8797,6 +8800,401 @@ fn checkConstFnParamDrops(
   return .Ok(true);
 }
 
+/// A scalar value known at compile time: its bits, truncated to the width of its type.
+struct KnownVal {
+  known: bool,
+  bits: u64,
+};
+
+/// Width and signedness of a scalar type of at most 64 bits (`bool` is 1 bit); width 0 otherwise.
+struct ScalarInfo {
+  width: u32,
+  isSignedTy: bool,
+};
+
+fn scalarInfo(typeck: &CrateTypeckResult, ty: TyId) -> ScalarInfo {
+  if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len()) { return ScalarInfo { .width = 0u32, .isSignedTy = false }; }
+  const n := typeck.types.node(ty);
+  const ptrBits := typeck.layoutEng.target.pointerBits();
+  w: u32 = 0u32;
+  sg := false;
+  if (n.kind == TyKind.Int) {
+    w = n.intTy.bitWidth(ptrBits);
+    sg = true;
+  } else if (n.kind == TyKind.Uint) {
+    w = n.uintTy.bitWidth(ptrBits);
+  } else if (n.kind == TyKind.Bool) {
+    w = 1u32;
+  }
+  if (w > 64u32) { w = 0u32; }
+  return ScalarInfo { .width = w, .isSignedTy = sg };
+}
+
+fn truncBits(v: u64, width: u32) -> u64 {
+  return (width >= 64u32) ? v : (v & ((1u64 << @cast<u64>(width)) - 1u64));
+}
+
+/// `bits` of a `width`-bit signed value, sign-extended to 64 bits.
+fn signExtend(bits: u64, width: u32) -> i64 {
+  if (width >= 64u32) { return @cast<i64>(bits); }
+  const sh := @cast<u64>(64u32 - width);
+  return @cast<i64>(bits << sh) >> sh;
+}
+
+/// Whether `v` fits a `width`-bit integer of the given signedness.
+fn fitsSigned(v: i64, width: u32) -> bool {
+  if (width >= 64u32) { return true; }
+  const lim := @cast<i64>(1u64 << @cast<u64>(width - 1u32));
+  return v >= -lim && v < lim;
+}
+
+fn fitsUnsigned(v: u64, width: u32) -> bool {
+  return width >= 64u32 || (v >> @cast<u64>(width)) == 0u64;
+}
+
+/// The type of `place` in `body`, or `NO_TY` when a projection's type is not known here.
+fn knownPlaceTy(typeck: &CrateTypeckResult, body: &MirBody, place: Place) -> TyId {
+  ty := body.locals.asSlice()[@cast<usize>(place.local)].ty;
+  const projs := body.placeProjections(place);
+  for (i: usize = 0; i < projs.len; i++) {
+    if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len()) { return NO_TY; }
+    const n := typeck.types.node(ty);
+    match projs[i] {
+      .Deref => {
+        if (n.kind != TyKind.Ref && n.kind != TyKind.RawPtr) { return NO_TY; }
+        ty = n.inner;
+      },
+      .Field { ty: fty, .. } => { ty = fty; },
+      .Index(_) | .ConstantIndex { .. } => {
+        if (n.kind != TyKind.Array && n.kind != TyKind.Slice) { return NO_TY; }
+        ty = n.inner;
+      },
+      .Downcast(_) => {},
+      .OpaqueCast(oty) => { ty = oty; },
+      _ => { return NO_TY; },
+    };
+  }
+  return ty;
+}
+
+fn operandTy(typeck: &CrateTypeckResult, body: &MirBody, op: &Operand) -> TyId {
+  return match op {
+    .Copy(p) => knownPlaceTy(typeck, body, *p),
+    .Move(p) => knownPlaceTy(typeck, body, *p),
+    .Constant(mc) => mc.ty,
+  };
+}
+
+fn knownOperand(typeck: &CrateTypeckResult, body: &MirBody, op: &Operand, vals: &[KnownVal]) -> KnownVal {
+  const unknown := KnownVal { .known = false, .bits = 0u64 };
+  match op {
+    .Constant(mc) => {
+      const k := mc.val.kind;
+      if (k != ConstValKind.Int && k != ConstValKind.Uint && k != ConstValKind.Bool) { return unknown; }
+      const si := scalarInfo(typeck, mc.ty);
+      if (si.width == 0u32) { return unknown; }
+      return KnownVal { .known = true, .bits = truncBits(mc.val.lo, si.width) };
+    },
+    .Copy(p) => {
+      if (p.projLen != 0u32) { return unknown; }
+      return vals[@cast<usize>(p.local)];
+    },
+    .Move(p) => {
+      if (p.projLen != 0u32) { return unknown; }
+      return vals[@cast<usize>(p.local)];
+    },
+  };
+}
+
+/// The result of an integer operation on known operands, and whether it overflows (`ovf`, for
+/// `arithmetic_overflow`) or panics (`panics`, for `unconditional_panic`).
+struct KnownBinResult {
+  val: KnownVal,
+  ovf: bool,
+  panics: bool,
+};
+
+fn evalKnownBinOp(op: BinOp, l: u64, r: u64, si: ScalarInfo, rsi: ScalarInfo) -> KnownBinResult {
+  const w := si.width;
+  res := KnownBinResult { .val = KnownVal { .known = false, .bits = 0u64 }, .ovf = false, .panics = false };
+  const ls := signExtend(l, w);
+  const rs := signExtend(r, rsi.width);
+  v: u64 = 0u64;
+  ok := true;
+  match op {
+    BinOp.Add | BinOp.Sub | BinOp.Mul => {
+      if (si.isSignedTy) {
+        sum := Option<i64>.None;
+        if (op == BinOp.Add) { sum = checkedAddI64(ls, rs); }
+        if (op == BinOp.Sub) { sum = checkedSubI64(ls, rs); }
+        if (op == BinOp.Mul) { sum = checkedMulI64(ls, rs); }
+        if let .Some(x) = sum {
+          if (fitsSigned(x, w)) { v = truncBits(@cast<u64>(x), w); } else { ok = false; }
+        } else {
+          ok = false;
+        }
+      } else {
+        sum := Option<u64>.None;
+        if (op == BinOp.Add) { sum = checkedAddU64(l, r); }
+        if (op == BinOp.Sub) { sum = checkedSubU64(l, r); }
+        if (op == BinOp.Mul) { sum = checkedMulU64(l, r); }
+        if let .Some(x) = sum {
+          if (fitsUnsigned(x, w)) { v = x; } else { ok = false; }
+        } else {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        res.ovf = true;
+        return res;
+      }
+    },
+    BinOp.Div | BinOp.Rem => {
+      if (r == 0u64) { return res; }
+      if (si.isSignedTy) {
+        const minV := (w >= 64u32) ? @cast<i64>(1u64 << 63u64) : -@cast<i64>(1u64 << @cast<u64>(w - 1u32));
+        if (ls == minV && rs == -1i64) {
+          res.panics = true;
+          return res;
+        }
+        v = truncBits(@cast<u64>((op == BinOp.Div) ? ls / rs : ls % rs), w);
+      } else {
+        v = (op == BinOp.Div) ? l / r : l % r;
+      }
+    },
+    BinOp.Shl | BinOp.Shr => {
+      // The shift amount must be below the width, whatever the sign of the right operand.
+      if ((rsi.isSignedTy && rs < 0i64) || r >= @cast<u64>(w)) {
+        res.ovf = true;
+        return res;
+      }
+      if (op == BinOp.Shl) {
+        v = truncBits(l << r, w);
+      } else if (si.isSignedTy) {
+        v = truncBits(@cast<u64>(ls >> r), w);
+      } else {
+        v = l >> r;
+      }
+    },
+    BinOp.BitAnd => { v = l & r; },
+    BinOp.BitOr => { v = l | r; },
+    BinOp.BitXor => { v = l ^ r; },
+    BinOp.Eq => { v = (l == r) ? 1u64 : 0u64; },
+    BinOp.Ne => { v = (l != r) ? 1u64 : 0u64; },
+    BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge => {
+      lt := si.isSignedTy ? ls < rs : l < r;
+      eq := l == r;
+      b := false;
+      if (op == BinOp.Lt) { b = lt; }
+      if (op == BinOp.Le) { b = lt || eq; }
+      if (op == BinOp.Gt) { b = !lt && !eq; }
+      if (op == BinOp.Ge) { b = !lt; }
+      v = b ? 1u64 : 0u64;
+    },
+    _ => { return res; },
+  };
+  res.val = KnownVal { .known = true, .bits = v };
+  return res;
+}
+
+/// Marks block `bb` reachable; returns whether it was not before.
+fn markReach(reach: &mut [bool], bb: BasicBlockId) -> bool {
+  if (bb == NO_BB || @cast<usize>(bb) >= reach.len || reach[@cast<usize>(bb)]) { return false; }
+  reach[@cast<usize>(bb)] = true;
+  return true;
+}
+
+/// The value `rv` computes from known values, for a destination of scalar type `dsi`.
+fn evalKnownRvalue(typeck: &CrateTypeckResult, body: &MirBody, rv: &Rvalue, dsi: ScalarInfo, vals: &[KnownVal]) -> KnownVal {
+  kv := KnownVal { .known = false, .bits = 0u64 };
+  match rv {
+    .Use(op) => { kv = knownOperand(typeck, body, op, vals); },
+    .Cast { operand, .. } => {
+      const ssi := scalarInfo(typeck, operandTy(typeck, body, operand));
+      const ov := knownOperand(typeck, body, operand, vals);
+      if (ov.known && ssi.width != 0u32 && dsi.width > 1u32) {
+        const ext := ssi.isSignedTy ? @cast<u64>(signExtend(ov.bits, ssi.width)) : ov.bits;
+        kv = KnownVal { .known = true, .bits = truncBits(ext, dsi.width) };
+      }
+    },
+    .BinaryOp { op, lhs, rhs } => {
+      const lsi := scalarInfo(typeck, operandTy(typeck, body, lhs));
+      const rsi := scalarInfo(typeck, operandTy(typeck, body, rhs));
+      const lv := knownOperand(typeck, body, lhs, vals);
+      const rv := knownOperand(typeck, body, rhs, vals);
+      if (lv.known && rv.known && lsi.width != 0u32 && rsi.width != 0u32) {
+        kv = evalKnownBinOp(*op, lv.bits, rv.bits, lsi, rsi).val;
+      }
+    },
+    .UnaryOp { op, operand } => {
+      const ov := knownOperand(typeck, body, operand, vals);
+      if (ov.known) {
+        if (*op == UnOp.Not) {
+          kv = KnownVal { .known = true, .bits = truncBits(~ov.bits, dsi.width) };
+        } else if (dsi.isSignedTy) {
+          const x := signExtend(ov.bits, dsi.width);
+          if (fitsSigned(-x, dsi.width) && (dsi.width < 64u32 || x != @cast<i64>(1u64 << 63u64))) {
+            kv = KnownVal { .known = true, .bits = truncBits(@cast<u64>(-x), dsi.width) };
+          }
+        }
+      }
+    },
+    .Len(lp) => {
+      const lty := knownPlaceTy(typeck, body, *lp);
+      if (lty != NO_TY && typeck.types.node(lty).kind == TyKind.Array) {
+        const cv := typeck.types.node(lty).constVal;
+        if (cv.kind == ConstValKind.Uint || cv.kind == ConstValKind.Int) {
+          kv = KnownVal { .known = true, .bits = truncBits(cv.lo, dsi.width) };
+        }
+      }
+    },
+    _ => {},
+  };
+  return kv;
+}
+
+/// rustc's `unconditional_panic` and `arithmetic_overflow` lints (its `KnownPanicsLint` pass): an
+/// index, division or remainder check, or an integer operation, that fails for the values a body
+/// computes from constants. A local assigned once and never borrowed or written through a
+/// projection keeps its value in the whole body, one assigned more often only in its block, and a
+/// switch on a known value follows only the branch taken.
+fn lintKnownPanics(a: AllocRef, typeck: &CrateTypeckResult, body: &MirBody, diags: &mut DiagBag) -> Result<bool, AllocError> {
+  const nLocals := body.locals.len();
+  const bbs := body.basicBlocks.asSlice();
+  // Per local: the number of plain assignments, and whether it has another write or a borrow.
+  assigns := try Vec<u32>.zeroed(a, nLocals);
+  noProp := try Vec<bool>.zeroed(a, nLocals);
+  for (li: usize = 0; li <= @cast<usize>(body.argCount) && li < nLocals; li++) {
+    noProp.asMutSlice()[li] = true;
+  }
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      match &sts[si].kind {
+        .Assign { place, rvalue } => {
+          const pl := @cast<usize>(place.local);
+          const prevAssigns := assigns.asSlice()[pl];
+          assigns.asMutSlice()[pl] = prevAssigns + 1u32;
+          if (place.projLen != 0u32) { noProp.asMutSlice()[pl] = true; }
+          match rvalue {
+            .Ref { place: rp, .. } => { noProp.asMutSlice()[@cast<usize>(rp.local)] = true; },
+            .RawPtr { place: rp, .. } => { noProp.asMutSlice()[@cast<usize>(rp.local)] = true; },
+            _ => {},
+          };
+        },
+        .SetDiscriminant { place, .. } => { noProp.asMutSlice()[@cast<usize>(place.local)] = true; },
+        .Deinit(place) => { noProp.asMutSlice()[@cast<usize>(place.local)] = true; },
+        _ => {},
+      };
+    }
+    if let .Call { destination, .. } = &bbs[bi].terminator.kind {
+      noProp.asMutSlice()[@cast<usize>(destination.local)] = true;
+    }
+  }
+  vals := Vec<KnownVal>.new(a);
+  for (li: usize = 0; li < nLocals; li++) {
+    try vals.push(KnownVal { .known = false, .bits = 0u64 });
+  }
+  reach := try Vec<bool>.zeroed(a, bbs.len);
+  if (bbs.len == 0usize) { return .Ok(true); }
+  reach.asMutSlice()[0] = true;
+  changed := true;
+  while (changed) {
+    changed = false;
+    for (bi: usize = 0; bi < bbs.len; bi++) {
+      if (!reach.asSlice()[bi] || bbs[bi].isCleanup) { continue; }
+      const sts := bbs[bi].statements.asSlice();
+      for (si: usize = 0; si < sts.len; si++) {
+        if let .Assign { place, rvalue } = &sts[si].kind {
+          const pl := @cast<usize>(place.local);
+          if (place.projLen != 0u32 || assigns.asSlice()[pl] != 1u32 || noProp.asSlice()[pl] || vals.asSlice()[pl].known) { continue; }
+          const dsi := scalarInfo(typeck, body.locals.asSlice()[pl].ty);
+          if (dsi.width == 0u32) { continue; }
+          const kv := evalKnownRvalue(typeck, body, rvalue, dsi, vals.asSlice());
+          if (kv.known) {
+            vals.asMutSlice()[pl] = kv;
+            changed = true;
+          }
+        }
+      }
+      // Successors; a switch on a known value takes only its branch.
+      match &bbs[bi].terminator.kind {
+        .Goto { target } => { changed = markReach(reach.asMutSlice(), *target) || changed; },
+        .SwitchInt { discr, targets } => {
+          const dv := knownOperand(typeck, body, discr, vals.asSlice());
+          const tv := targets.values.asSlice();
+          const tt := targets.targets.asSlice();
+          if (dv.known) {
+            taken := targets.otherwise;
+            for (ti: usize = 0; ti < tv.len && ti < tt.len; ti++) {
+              if (tv[ti] == dv.bits) { taken = tt[ti]; }
+            }
+            changed = markReach(reach.asMutSlice(), taken) || changed;
+          } else {
+            for (ti: usize = 0; ti < tt.len; ti++) { changed = markReach(reach.asMutSlice(), tt[ti]) || changed; }
+            changed = markReach(reach.asMutSlice(), targets.otherwise) || changed;
+          }
+        },
+        .Drop { target, .. } => { changed = markReach(reach.asMutSlice(), *target) || changed; },
+        .Call { target, .. } => { changed = markReach(reach.asMutSlice(), *target) || changed; },
+        .Assert { target, .. } => { changed = markReach(reach.asMutSlice(), *target) || changed; },
+        _ => {},
+      };
+    }
+  }
+  blockVals := Vec<KnownVal>.new(a);
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    if (!reach.asSlice()[bi] || bbs[bi].isCleanup) { continue; }
+    blockVals.clear();
+    try blockVals.pushSlice(vals.asSlice());
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      if let .Assign { place, rvalue } = &sts[si].kind {
+        // A local assigned more than once is known from its assignment to the end of the block,
+        // as are values computed from it.
+        const pl := @cast<usize>(place.local);
+        if (place.projLen == 0u32 && !noProp.asSlice()[pl] && (assigns.asSlice()[pl] > 1u32 || !vals.asSlice()[pl].known)) {
+          const dsi := scalarInfo(typeck, body.locals.asSlice()[pl].ty);
+          const kv := (dsi.width == 0u32) ? KnownVal { .known = false, .bits = 0u64 } : evalKnownRvalue(typeck, body, rvalue, dsi, blockVals.asSlice());
+          blockVals.asMutSlice()[pl] = kv;
+        }
+        if let .BinaryOp { op, lhs, rhs } = rvalue {
+          const o := *op;
+          if (o != BinOp.Add && o != BinOp.Sub && o != BinOp.Mul && o != BinOp.Shl && o != BinOp.Shr
+            && o != BinOp.Div && o != BinOp.Rem) {
+            continue;
+          }
+          const lsi := scalarInfo(typeck, operandTy(typeck, body, lhs));
+          const rsi := scalarInfo(typeck, operandTy(typeck, body, rhs));
+          const lv := knownOperand(typeck, body, lhs, blockVals.asSlice());
+          const rv := knownOperand(typeck, body, rhs, blockVals.asSlice());
+          if (!lv.known || !rv.known || lsi.width <= 1u32 || rsi.width <= 1u32 || sts[si].span.isDummy()) { continue; }
+          const r := evalKnownBinOp(o, lv.bits, rv.bits, lsi, rsi);
+          if (r.ovf) {
+            _ := try diags.emitSimple(
+              DiagLevel.Error, DiagCode.LintArithmeticOverflow, sts[si].span, "this arithmetic operation will overflow"
+            );
+          } else if (r.panics) {
+            _ := try diags.emitSimple(
+              DiagLevel.Error, DiagCode.LintUnconditionalPanic, sts[si].span, "this operation will panic at runtime"
+            );
+          }
+        }
+      }
+    }
+    if let .Assert { cond, expected, msg, .. } = &bbs[bi].terminator.kind {
+      if (*msg != AssertKind.BoundsCheck && *msg != AssertKind.DivByZero && *msg != AssertKind.RemByZero) { continue; }
+      const cv := knownOperand(typeck, body, cond, blockVals.asSlice());
+      if (cv.known && (cv.bits != 0u64) != *expected && !bbs[bi].terminator.span.isDummy()) {
+        _ := try diags.emitSimple(
+          DiagLevel.Error, DiagCode.LintUnconditionalPanic, bbs[bi].terminator.span, "this operation will panic at runtime"
+        );
+      }
+    }
+  }
+  return .Ok(true);
+}
+
 pub fn checkBodyBorrow(
   a: AllocRef,
   crateRes: &res.ResMap,
@@ -8811,7 +9209,13 @@ pub fn checkBodyBorrow(
   }
   const paramEnvId := body.defId.isValid() ? typeck.traitEnv.paramEnvIdForDef(body.defId) : 0u32;
 
+  // rustc runs its known-panics lint on fn-like bodies only; constant items report failing
+  // operations as evaluation errors.
+  const lintPanics := !isStaticOrConstItem && body.coroutine == CoroutineBodyKind.None;
   if (try isTrivialBodyFast(a, typeck, paramEnvId, body)) {
+    if (lintPanics) {
+      _ := try lintKnownPanics(a, typeck, body, diags);
+    }
     _ := try optimizeMirBody(a, body);
     return .Ok(true);
   }
@@ -8825,6 +9229,9 @@ pub fn checkBodyBorrow(
   _ := try checkBodyNllBorrows(a, typeck, paramEnvId, body, &mut tree, &cfg, &pass1, isStaticOrConstItem, &mut sink, diags);
 
   if (sink.errorCount == 0u32) {
+    if (lintPanics) {
+      _ := try lintKnownPanics(a, typeck, body, diags);
+    }
     _ := try elaborateDrops(a, typeck, body, &tree, &pass1);
     _ := try optimizeMirBody(a, body);
     return .Ok(true);
