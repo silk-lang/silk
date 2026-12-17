@@ -9092,6 +9092,142 @@ fn emitClosureFnPtrShim(
   return .Ok(LoweredFunction { .function = f, .exported = expSh });
 }
 
+/// `FnOnce::call_once` of a closure through a vtable, which passes the closure's address: calls
+/// the body with the closure as it takes it (by reference, or by value read from the address) and
+/// then drops a closure the body only borrowed, as rustc's `call_once` shim does.
+fn emitClosureOnceShim(
+  env: &mut LowerCtxEnv,
+  inst: &MonoInstance,
+) -> Result<LoweredFunction, AllocError> {
+  f := try SsaFunction.make(env.a, inst.symbol.asBytes(), env.addrBits);
+  f.setCallingConvention(CallingConvention.Silk, false, AbiExtension.None);
+  targetInstId := NO_MONO_ID;
+  if let .Some(id) = env.mono.lookupInstance(MonoItemKind.Fn, inst.defId, inst.genericArgs, NO_TY) {
+    targetInstId = id;
+  }
+  bodyOpt := Option<&MirBody>.None;
+  if (targetInstId != NO_MONO_ID) {
+    bodyOpt = env.mono.bodyAt(env.mir, env.externMir, env.mono.instance(targetInstId));
+  }
+  const body := match bodyOpt {
+    .Some(b) => b,
+    .None => {
+      f.setResult(Kind.unit());
+      const b0 := try f.newBlock();
+      f.startBlock(b0);
+      _ := try f.ret(none());
+      _ := try f.finish();
+      return .Ok(LoweredFunction { .function = f, .exported = ByteBuf.new(env.a) });
+    },
+  };
+  const targetInst := env.mono.instance(targetInstId);
+  const retTy := try instantiateErasedTy(
+    env.a, env.types, env.traitEnv, env.solver, body.locals.asSlice()[0].ty, NO_TY, targetInst.substArgs
+  );
+  const retRepr := try computeTypeReprEnv(env, retTy);
+  fwdArgs := Vec<u64>.new(env.a);
+  if (retRepr.cls == ReprClass.Zst) { f.setResult(Kind.unit()); }
+  else if (retRepr.cls == ReprClass.Scalar) { f.setResult(retRepr.kindA); }
+  else if (retRepr.cls == ReprClass.ScalarPair) { f.setResults(retRepr.kindA, retRepr.kindB); }
+  else {
+    f.setResult(Kind.unit());
+    try fwdArgs.push(try f.argument(Kind.address(env.addrBits)));
+  }
+  const selfAddr := try f.argument(Kind.address(env.addrBits));
+  const envTy := try effectiveClosureEnvParamTy(env, body, NO_TY, targetInst.substArgs);
+  const envByRef := envTy != NO_TY && env.types.node(envTy).kind == TyKind.Ref;
+  const envRepr := try computeTypeReprEnv(env, envTy);
+  // The by-value environment is read from the address once the arguments are all declared.
+  const envArgIdx := fwdArgs.len();
+  if (envByRef || envRepr.cls == ReprClass.Aggregate) {
+    try fwdArgs.push(selfAddr);
+  }
+  for (ai: usize = 2usize; ai <= @cast<usize>(body.argCount) && ai < body.locals.len(); ai++) {
+    const pTy := try instantiateErasedTy(
+      env.a, env.types, env.traitEnv, env.solver, body.locals.asSlice()[ai].ty, NO_TY, targetInst.substArgs
+    );
+    const pr := try computeTypeReprEnv(env, pTy);
+    if (pr.cls == ReprClass.Zst) { continue; }
+    if (pr.cls == ReprClass.Scalar) {
+      const a0 := try f.argument(pr.kindA);
+      try fwdArgs.push(a0);
+    } else if (pr.cls == ReprClass.ScalarPair) {
+      const a0 := try f.argument(pr.kindA);
+      const a1 := try f.argument(pr.kindB);
+      try fwdArgs.push(a0);
+      try fwdArgs.push(a1);
+    } else {
+      try fwdArgs.push(try f.argument(Kind.address(env.addrBits)));
+    }
+  }
+
+  const b0 := try f.newBlock();
+  f.startBlock(b0);
+  if (!envByRef && (envRepr.cls == ReprClass.Scalar || envRepr.cls == ReprClass.ScalarPair)) {
+    const ev := try loadPairFromAddr(&mut f, &envRepr, selfAddr, false);
+    _ := try fwdArgs.insert(envArgIdx, ev.v0);
+    if (envRepr.cls == ReprClass.ScalarPair) { _ := try fwdArgs.insert(envArgIdx + 1usize, ev.v1); }
+  }
+  // The glue of a closure the body only borrows; a frame drops it if the body unwinds.
+  glueSym := ByteBuf.new(env.a);
+  if (envByRef) {
+    const clInner := env.types.node(envTy).inner;
+    const clN := *env.types.node(clInner);
+    const ga := env.types.genericArgsSlice(clN.args);
+    if (clN.kind == TyKind.Closure && ga.len >= 2usize && ga[1].kind == GenericArgKind.ConstArg && ga[1].constVal.lo < 2u64) {
+      const clTy := try eraseRegionsInTy(env.a, env.types, clInner);
+      if let .Some(dgId) = env.mono.lookupDropGlue(clTy) {
+        glueSym = try ByteBuf.fromSlice(env.a, env.mono.instance(dgId).symbol.asBytes());
+      }
+    }
+  }
+  frame := none();
+  if (!glueSym.isEmpty() && targetInst.mayUnwind && glueFramesEnabled(env)) {
+    cleanupSym := try ByteBuf.fromSlice(env.a, inst.symbol.asBytes());
+    try cleanupSym.pushStr("__unwind_cleanup");
+    frame = try emitGlueFramePush(env, &mut f, cleanupSym.asBytes(), selfAddr, none());
+    _ := try emitGlueFrameState(env, &mut f, frame, 1u64);
+    cf := try SsaFunction.make(env.a, cleanupSym.asBytes(), env.addrBits);
+    cf.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+    const frameArg := try cf.argument(Kind.address(env.addrBits));
+    cf.setResult(Kind.unit());
+    const cb0 := try cf.newBlock();
+    cf.startBlock(cb0);
+    const pb := env.ptrBytes;
+    const base := try cf.load(Kind.address(env.addrBits), frameArg, 3u64 * pb, @cast<usize>(pb));
+    cArgs: [1]u64 = { base };
+    _ := try cf.call(glueSym.asBytes(), cArgs[..], Kind.unit());
+    _ := try cf.ret(none());
+    _ := try cf.finish();
+    try env.auxFunctions.push(LoweredFunction { .function = cf, .exported = ByteBuf.new(env.a) });
+  }
+  r0 := none();
+  if (retRepr.cls == ReprClass.ScalarPair) {
+    r0 = try f.callWithAbi(targetInst.symbol.asBytes(), fwdArgs.asSlice(), retRepr.kindA, retRepr.kindB, USIZE_MAX);
+  } else if (retRepr.cls == ReprClass.Scalar) {
+    r0 = try f.call(targetInst.symbol.asBytes(), fwdArgs.asSlice(), retRepr.kindA);
+  } else {
+    _ := try f.call(targetInst.symbol.asBytes(), fwdArgs.asSlice(), Kind.unit());
+  }
+  if (frame != none()) {
+    _ := try emitGlueFramePop(env, &mut f, frame);
+  }
+  if (!glueSym.isEmpty()) {
+    dArgs: [1]u64 = { selfAddr };
+    _ := try f.call(glueSym.asBytes(), dArgs[..], Kind.unit());
+  }
+  if (retRepr.cls == ReprClass.ScalarPair) {
+    _ := try f.retPair(r0, r0 + 1u64);
+  } else if (retRepr.cls == ReprClass.Scalar) {
+    _ := try f.ret(r0);
+  } else {
+    _ := try f.ret(none());
+  }
+  _ := try f.finish();
+  expSh := (env.mono.cgus.len() > 1usize) ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
+  return .Ok(LoweredFunction { .function = f, .exported = expSh });
+}
+
 /// Whether slot `mi` of `vt` is a method its trait declares `#[track_caller]`.
 fn vtableSlotDeclaredTrackCaller(env: &LowerCtxEnv, vt: &VtableInstance, mi: usize) -> bool {
   const vts := env.traitEnv.vtables.asSlice();
@@ -9864,6 +10000,10 @@ pub fn lowerMonoCrateToCodegenUnits(
         },
         MonoItemKind.ClosureFnPtrShim => {
           const lf := try emitClosureFnPtrShim(&mut env, inst);
+          try unit.functions.push(lf);
+        },
+        MonoItemKind.ClosureOnceShim => {
+          const lf := try emitClosureOnceShim(&mut env, inst);
           try unit.functions.push(lf);
         },
       };
