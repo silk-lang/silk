@@ -2821,10 +2821,14 @@ fn buildClosureMirBody(
   span: Span,
 ) -> Result<BodyId, AllocError>;
 
+fn patListHasByRefBinding(astArena: &ast.AstArena, pats: ast.IdRange, depth: u32) -> bool;
+
 fn patHasByRefBinding(astArena: &ast.AstArena, patId: ast.PatId, depth: u32) -> bool {
   if (patId == ast.NO_ID || @cast<usize>(patId) >= astArena.pats.len() || depth > 16u32) {
     return false;
   }
+  // rustc's `is_binding_pat`: a `ref` binding, possibly inside tuple, struct, slice, or-patterns
+  // and boxes, extends the initializer's temporaries to the enclosing block.
   const pn := astArena.pats.asSlice()[@cast<usize>(patId)];
   return match pn.kind {
     .Ident { mode, subPat, .. } => (mode == ast.BindingMode.ByRef || mode == ast.BindingMode.ByRefMut)
@@ -2832,8 +2836,31 @@ fn patHasByRefBinding(astArena: &ast.AstArena, patId: ast.PatId, depth: u32) -> 
     .Paren { inner } => patHasByRefBinding(astArena, inner, depth + 1u32),
     .Box { inner } => patHasByRefBinding(astArena, inner, depth + 1u32),
     .Ref { inner, .. } => patHasByRefBinding(astArena, inner, depth + 1u32),
+    .Tuple { elems } => patListHasByRefBinding(astArena, elems, depth),
+    .TupleStruct { elems, .. } => patListHasByRefBinding(astArena, elems, depth),
+    .Slice { elems } => patListHasByRefBinding(astArena, elems, depth),
+    .Or { pats } => patListHasByRefBinding(astArena, pats, depth),
+    .Struct { fields, .. } => {
+      const fs := astArena.fieldPatList(fields);
+      for (i: usize = 0; i < fs.len; i++) {
+        if (patHasByRefBinding(astArena, astArena.fieldPats.asSlice()[@cast<usize>(fs[i])].pat, depth + 1u32)) {
+          return true;
+        }
+      }
+      return false;
+    },
     _ => false,
   };
+}
+
+fn patListHasByRefBinding(astArena: &ast.AstArena, pats: ast.IdRange, depth: u32) -> bool {
+  const ps := astArena.patList(pats);
+  for (i: usize = 0; i < ps.len; i++) {
+    if (patHasByRefBinding(astArena, ps[i], depth + 1u32)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 fn exprIsLifetimeExtended(
@@ -2970,6 +2997,45 @@ impl MirBodyBuilder {
     const id := try self.body.addLocal(safe, mutab, NO_SYMBOL, false, true, span);
     try self.emitStmt(StatementKind.StorageLive(id), span);
     return .Ok(id);
+  }
+
+  /// Drops active local `id` here and retires it, leaving the other active locals in place.
+  fn dropActiveLocalNow(self: &mut Self, id: LocalId, span: Span) -> Result<bool, AllocError> {
+    if (self.terminated) {
+      return .Ok(false);
+    }
+    found := false;
+    al := ActiveLocal { .local = id, .scope = self.curScope, .needsDrop = false };
+    for (i: usize = 0; i < self.activeLocals.len(); i++) {
+      if (self.activeLocals.asSlice()[i].local == id) {
+        al = self.activeLocals.asSlice()[i];
+        _ := self.activeLocals.remove(i);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return .Ok(false);
+    }
+    if (al.needsDrop && !self.body.isConst) {
+      const sc := self.curScope;
+      const nextBb := try self.newBlock(sc, span);
+      const nActive := self.activeLocals.len();
+      const cleanupBb := try self.buildUnwindCleanupUpTo(nActive, ROOT_SCOPE, span);
+      const cur := self.curBb;
+      const uw := (cleanupBb != NO_BB) ? UnwindAction.Cleanup : UnwindAction.Continue;
+      self.setTerm(
+        cur,
+        TerminatorKind.Drop {
+        .place = Place.fromLocal(id), .target = nextBb, .unwind = uw, .cleanupBlock = cleanupBb
+      },
+        sc,
+        span
+      );
+      self.curBb = nextBb;
+    }
+    try self.emitStmt(StatementKind.StorageDead(id), span);
+    return .Ok(true);
   }
 
   fn activateTemp(self: &mut Self, typeck: &CrateTypeckResult, id: LocalId) -> Result<bool, AllocError> {
@@ -6795,6 +6861,15 @@ impl MirBodyBuilder {
           },
           .None => false,
         };
+        // As rustc, temporaries of the initializer (and the parts of its value the pattern does not
+        // move out) drop at the end of the `let`, unless the pattern or initializer extends them.
+        const outerScope := self.curScope;
+        const patExtends := patHasByRefBinding(astArena, pat, 0u32);
+        initScope := NO_SCOPE;
+        if (!patExtends && !exprIsLifetimeExtended(astArena, crateRes, init, 0u32)) {
+          initScope = try self.enterScope(st.span);
+        }
+        scrutTmpLocal := NO_LOCAL;
         scrutPlace := Place.returnPlace();
         if (!hasCoercions && self.isExprPlace(astArena, crateRes, init)) {
           const allowMut := self.patNeedsMutPlace(astArena, crateRes, fnRes, pat);
@@ -6807,20 +6882,60 @@ impl MirBodyBuilder {
             _ := try self.activateTemp(typeck, scrutTmp);
           }
           scrutPlace = Place.fromLocal(scrutTmp);
+          scrutTmpLocal = scrutTmp;
         }
         const okBb := try self.newCurBlock(st.span);
         const failBb := try self.newCurBlock(st.span);
         sc := self.curScope;
+        const bindMark := self.activeLocals.len();
         _ := try self.lowerPatternTestAndBind(cs, astArena, crateRes, typeck, fnRes, tokens, interner, pat, scrutPlace, initTy, okBb, failBb, st.span);
         self.switchTo(failBb, sc);
         if (elseBlock != ast.NO_ID) {
+          // rustc drops the initializer's temporaries before running the `else` block.
+          savedActive := Vec<ActiveLocal>.new(self._alloc);
+          if (initScope != NO_SCOPE) {
+            try savedActive.pushSlice(self.activeLocals.asSlice());
+            _ := try self.exitScope(initScope, st.span);
+          }
           const dummy := try self.freshUninitTemp(typeck, typeck.types.tyNever, Mutability.Mut, st.span);
           _ := try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBlock, Place.fromLocal(dummy), typeck.types.tyNever);
+          if (initScope != NO_SCOPE) {
+            if (!self.terminated) {
+              self.setCurTerm(TerminatorKind.Unreachable, st.span);
+            }
+            self.activeLocals.clear();
+            try self.activeLocals.pushSlice(savedActive.asSlice());
+          }
         }
         if (!self.terminated) {
           self.setCurTerm(TerminatorKind.Unreachable, st.span);
         }
         self.switchTo(okBb, sc);
+        if (initScope != NO_SCOPE) {
+          // The bindings outlive the statement: set them aside, end the init scope, then
+          // re-activate them in the enclosing scope in the same order.
+          bindings := Vec<ActiveLocal>.new(self._alloc);
+          kept := Vec<ActiveLocal>.new(self._alloc);
+          const alSl := self.activeLocals.asSlice();
+          for (ai: usize = bindMark; ai < alSl.len; ai++) {
+            if (alSl[ai].scope == initScope && !self.body.locals.asSlice()[@cast<usize>(alSl[ai].local)].isTemp) {
+              try bindings.push(alSl[ai]);
+            } else {
+              try kept.push(alSl[ai]);
+            }
+          }
+          self.activeLocals.truncate(bindMark);
+          try self.activeLocals.pushSlice(kept.asSlice());
+          _ := try self.exitScope(initScope, st.span);
+          for (bi: usize = 0; bi < bindings.len(); bi++) {
+            al := bindings.asSlice()[bi];
+            al.scope = outerScope;
+            try self.activeLocals.push(al);
+          }
+        } else if (!patExtends && scrutTmpLocal != NO_LOCAL) {
+          // `&` operands of the initializer live on, but the matched value itself does not.
+          _ := try self.dropActiveLocalNow(scrutTmpLocal, st.span);
+        }
       },
     };
     return .Ok(true);
