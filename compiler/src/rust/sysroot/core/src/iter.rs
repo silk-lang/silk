@@ -1062,13 +1062,13 @@ macro_rules! impl_sum_product_float {
             impl Sum for $t {
                 #[inline]
                 fn sum<I: Iterator<Item = $t>>(iter: I) -> Self {
-                    iter.fold(0.0, |a, b| a + b)
+                    iter.fold(-0.0, |a, b| a + b)
                 }
             }
             impl<'a> Sum<&'a $t> for $t {
                 #[inline]
                 fn sum<I: Iterator<Item = &'a $t>>(iter: I) -> Self {
-                    iter.fold(0.0, |a, &b| a + b)
+                    iter.fold(-0.0, |a, &b| a + b)
                 }
             }
             impl Product for $t {
