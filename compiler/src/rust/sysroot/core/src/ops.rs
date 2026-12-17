@@ -94,12 +94,14 @@ mod lang_ops {
     #[lang = "index"]
     pub trait Index<Idx: ?Sized> {
         type Output: ?Sized;
+        #[cfg_attr(vel_rustc, track_caller)]
         fn index(&self, index: Idx) -> &Self::Output;
     }
 
     /// Used for mutable indexing operations (`container[index] = value`).
     #[lang = "index_mut"]
     pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
+        #[cfg_attr(vel_rustc, track_caller)]
         fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
     }
 

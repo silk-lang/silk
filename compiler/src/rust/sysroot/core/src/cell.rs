@@ -285,7 +285,7 @@ impl fmt::Debug for BorrowError {
 }
 impl fmt::Display for BorrowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("already mutably borrowed")
+        f.write_str("RefCell already mutably borrowed")
     }
 }
 impl crate::error::Error for BorrowError {}
@@ -308,7 +308,7 @@ impl fmt::Debug for BorrowMutError {
 }
 impl fmt::Display for BorrowMutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("already borrowed")
+        f.write_str("RefCell already borrowed")
     }
 }
 impl crate::error::Error for BorrowMutError {}
@@ -416,12 +416,14 @@ impl<T> RefCell<T> {
 
     /// Replaces the wrapped value with a new one, returning the old value, without deinitializing either one.
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn replace(&self, t: T) -> T {
         mem::replace(&mut *self.borrow_mut(), t)
     }
 
     /// Replaces the wrapped value with a new one computed from `f`, returning the old value.
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn replace_with<F: FnOnce(&mut T) -> T>(&self, f: F) -> T {
         let mut_borrow = &mut *self.borrow_mut();
         let replacement = f(mut_borrow);
@@ -451,7 +453,7 @@ impl<T: ?Sized> RefCell<T> {
     pub fn borrow(&self) -> Ref<'_, T> {
         match self.try_borrow() {
             Ok(r) => r,
-            Err(_) => crate::panicking::panic("already mutably borrowed"),
+            Err(_) => crate::panicking::panic("RefCell already mutably borrowed"),
         }
     }
 
@@ -473,7 +475,7 @@ impl<T: ?Sized> RefCell<T> {
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
         match self.try_borrow_mut() {
             Ok(r) => r,
-            Err(_) => crate::panicking::panic("already borrowed"),
+            Err(_) => crate::panicking::panic("RefCell already borrowed"),
         }
     }
 

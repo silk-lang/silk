@@ -86,7 +86,9 @@ pub trait SliceIndex<T: ?Sized> {
     fn get_mut(self, slice: &mut T) -> Option<&mut Self::Output>;
     unsafe fn get_unchecked(self, slice: *const T) -> *const Self::Output;
     unsafe fn get_unchecked_mut(self, slice: *mut T) -> *mut Self::Output;
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index(self, slice: &T) -> &Self::Output;
+    #[cfg_attr(vel_rustc, track_caller)]
     fn index_mut(self, slice: &mut T) -> &mut Self::Output;
 }
 
@@ -1020,6 +1022,7 @@ pub fn slice_split_last_mut<T>(s: &mut [T]) -> Option<(&mut T, &mut [T])> {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_split_at<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
     if mid > s.len() {
         crate::panicking::panic("mid > len");
@@ -1033,6 +1036,7 @@ pub fn slice_split_at<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_split_at_mut<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {
     if mid > s.len() {
         crate::panicking::panic("mid > len");
@@ -1058,6 +1062,7 @@ pub fn slice_get_mut<T, I: SliceIndex<[T]>>(s: &mut [T], idx: I) -> Option<&mut 
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_chunks<T>(s: &[T], chunk_size: usize) -> Chunks<'_, T> {
     if chunk_size == 0 {
         crate::panicking::panic("chunk size must be non-zero");
@@ -1066,6 +1071,7 @@ pub fn slice_chunks<T>(s: &[T], chunk_size: usize) -> Chunks<'_, T> {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_chunks_mut<T>(s: &mut [T], chunk_size: usize) -> ChunksMut<'_, T> {
     if chunk_size == 0 {
         crate::panicking::panic("chunk size must be non-zero");
@@ -1074,6 +1080,7 @@ pub fn slice_chunks_mut<T>(s: &mut [T], chunk_size: usize) -> ChunksMut<'_, T> {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_chunks_exact<T>(s: &[T], chunk_size: usize) -> ChunksExact<'_, T> {
     if chunk_size == 0 {
         crate::panicking::panic("chunk size must be non-zero");
@@ -1085,6 +1092,7 @@ pub fn slice_chunks_exact<T>(s: &[T], chunk_size: usize) -> ChunksExact<'_, T> {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_chunks_exact_mut<T>(s: &mut [T], chunk_size: usize) -> ChunksExactMut<'_, T> {
     if chunk_size == 0 {
         crate::panicking::panic("chunk size must be non-zero");
@@ -1096,6 +1104,7 @@ pub fn slice_chunks_exact_mut<T>(s: &mut [T], chunk_size: usize) -> ChunksExactM
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_windows<T>(s: &[T], size: usize) -> Windows<'_, T> {
     if size == 0 {
         crate::panicking::panic("window size must be non-zero");
@@ -1266,6 +1275,7 @@ pub fn slice_reverse<T>(s: &mut [T]) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
     if a >= s.len() || b >= s.len() {
         crate::panicking::panic("swap index out of bounds");
@@ -1280,6 +1290,7 @@ pub fn slice_swap<T>(s: &mut [T], a: usize, b: usize) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
         crate::panicking::panic("copy_from_slice: source and destination lengths differ");
@@ -1290,6 +1301,7 @@ pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
 }
 
 #[inline]
+#[cfg_attr(vel_rustc, track_caller)]
 pub fn slice_clone_from_slice<T: Clone>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
         crate::panicking::panic("clone_from_slice: source and destination lengths differ");
@@ -1533,36 +1545,43 @@ impl<T> [T] {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn split_at(&self, mid: usize) -> (&[T], &[T]) {
         slice_split_at(self, mid)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
         slice_split_at_mut(self, mid)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn chunks(&self, chunk_size: usize) -> Chunks<'_, T> {
         slice_chunks(self, chunk_size)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn chunks_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T> {
         slice_chunks_mut(self, chunk_size)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn chunks_exact(&self, chunk_size: usize) -> ChunksExact<'_, T> {
         slice_chunks_exact(self, chunk_size)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn chunks_exact_mut(&mut self, chunk_size: usize) -> ChunksExactMut<'_, T> {
         slice_chunks_exact_mut(self, chunk_size)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn windows(&self, size: usize) -> Windows<'_, T> {
         slice_windows(self, size)
     }
@@ -1686,11 +1705,13 @@ impl<T> [T] {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn swap(&mut self, a: usize, b: usize) {
         slice_swap(self, a, b)
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn copy_from_slice(&mut self, src: &[T])
     where
         T: Copy,
@@ -1699,6 +1720,7 @@ impl<T> [T] {
     }
 
     #[inline]
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn clone_from_slice(&mut self, src: &[T])
     where
         T: Clone,

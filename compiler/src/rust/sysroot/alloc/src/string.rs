@@ -296,6 +296,7 @@ impl String {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn insert(&mut self, idx: usize, ch: char) {
         assert!(self.is_char_boundary(idx));
         let mut bits = [0u8; 4];
@@ -303,6 +304,7 @@ impl String {
         self.insert_str(idx, s);
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn insert_str(&mut self, idx: usize, string: &str) {
         assert!(self.is_char_boundary(idx));
         let len = self.len();
@@ -316,6 +318,7 @@ impl String {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn remove(&mut self, idx: usize) -> char {
         let ch = match self[idx..].chars().next() {
             Some(ch) => ch,
@@ -359,12 +362,14 @@ impl String {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn split_off(&mut self, at: usize) -> String {
         assert!(self.is_char_boundary(at));
         let other = self.vec.split_off(at);
         unsafe { String::from_utf8_unchecked(other) }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn drain<R>(&mut self, range: R) -> StringDrain<'_>
     where
         R: RangeBounds<usize>,
@@ -378,6 +383,7 @@ impl String {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn replace_range<R>(&mut self, range: R, replace_with: &str)
     where
         R: RangeBounds<usize>,

@@ -210,6 +210,7 @@ impl<T> Vec<T> {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn insert(&mut self, index: usize, element: T) {
         let len = self.len;
         if index > len {
@@ -228,6 +229,7 @@ impl<T> Vec<T> {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn remove(&mut self, index: usize) -> T {
         let len = self.len;
         if index >= len {
@@ -288,6 +290,7 @@ impl<T> Vec<T> {
         }
     }
 
+    #[cfg_attr(vel_rustc, track_caller)]
     pub fn split_off(&mut self, at: usize) -> Self {
         let len = self.len;
         if at > len {
@@ -522,6 +525,7 @@ impl<T> Vec<T> {
     }
 }
 
+#[cfg_attr(vel_rustc, track_caller)]
 pub(crate) fn resolve_range<R: RangeBounds<usize>>(range: &R, len: usize) -> (usize, usize) {
     let start = match range.start_bound() {
         Bound::Included(&s) => s,

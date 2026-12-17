@@ -590,6 +590,9 @@ owned struct FnLowerCtx {
   /// The cleanup a failing arithmetic check of the statement being lowered unwinds through (from
   /// the block's `UnwindEdge`), or `NO_BB`.
   checkCleanupBb: BasicBlockId,
+  /// In the body of a `#[track_caller]` function, its trailing `&'static Location` argument: the
+  /// location that `Location::caller()`, its checks and its `#[track_caller]` callees report.
+  callerLoc: u64,
 };
 
 struct LowerCtxEnv<'a> {
@@ -1191,6 +1194,90 @@ fn emitBitReverse(f: &mut SsaFunction, val: u64) -> Result<u64, AllocError> {
   return f.binary(Binary.Or, shLo, rHiExt);
 }
 
+/// Where a panic of compiler-inserted code reports itself: the source span, or in a
+/// `#[track_caller]` body its caller's `&Location` argument (`callerLoc`).
+struct PanicSite {
+  span: Span,
+  callerLoc: u64,
+  /// The span belongs to a body of another crate, whose file table is not loaded here.
+  foreign: bool,
+};
+
+fn panicSite(ctx: &FnLowerCtx, span: Span) -> PanicSite {
+  return PanicSite { .span = span, .callerLoc = ctx.callerLoc, .foreign = ctx.externCrateIdx != 0u32 };
+}
+
+fn spanSite(span: Span) -> PanicSite {
+  return PanicSite { .span = span, .callerLoc = none(), .foreign = false };
+}
+
+/// The file (as named on the command line), line and column of `span`'s start, or `<unknown>`
+/// 1:1 when it has no file here.
+struct SpanLineCol<'a> {
+  file: &'a [u8],
+  line: u32,
+  col: u32,
+};
+
+fn spanLineCol<'a>(sourceMapOpt: Option<&'a SourceMap>, span: Span, foreign: bool) -> SpanLineCol<'a> {
+  if let .Some(sm) = sourceMapOpt {
+    if (span.fileId != NO_FILE_ID && !foreign) {
+      if let .Some(sf) = sm.file(span.fileId) {
+        const lc := sf.lookupLineCol(span.start);
+        return SpanLineCol { .file = sm.displayName(span.fileId), .line = lc.line, .col = lc.col };
+      }
+    }
+  }
+  return SpanLineCol { .file = "<unknown>", .line = 1u32, .col = 1u32 };
+}
+
+/// Byte offsets of `core::panic::Location { file: &str, line: u32, col: u32 }`: repr(Rust) keeps
+/// this order on every target (the fields are sorted by alignment, stably).
+fn locationFileOffset() -> u64 { return 0u64; }
+fn locationLineOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes; }
+fn locationColOffset(ptrBytes: u64) -> u64 { return 2u64 * ptrBytes + 4u64; }
+
+/// Emits the address of a static `Location` for `site`'s span (deduplicated by content).
+fn emitStaticLocation(env: &mut LowerCtxEnv, f: &mut SsaFunction, span: Span, foreign: bool) -> Result<u64, AllocError> {
+  const lc := spanLineCol(env.sourceMapOpt, span, foreign);
+  const fSym := try addRodataBytes(env.a, env.roObjects, "_vr_locf_", lc.file, 1u64);
+  const pb := @cast<usize>(env.ptrBytes);
+  const offFile := @cast<usize>(locationFileOffset());
+  const offLine := @cast<usize>(locationLineOffset(env.ptrBytes));
+  const offCol := @cast<usize>(locationColOffset(env.ptrBytes));
+  const locSz := 2usize * pb + 8usize;
+  img := try ByteBuf.withCapacity(env.a, locSz);
+  for (i: usize = 0; i < locSz; i++) { try img.push(0u8); }
+  writeWord(&mut img, offFile + pb, pb, @cast<u64>(lc.file.len));
+  writeWord(&mut img, offLine, 4usize, @cast<u64>(lc.line));
+  writeWord(&mut img, offCol, 4usize, @cast<u64>(lc.col));
+  ptrs := Vec<DataPointer>.new(env.a);
+  try ptrs.push(try DataPointer.make(env.a, offFile, fSym.asBytes(), 0u64, pb, 0u32));
+  hashIn := try ByteBuf.fromSlice(env.a, img.asBytes());
+  try hashIn.pushBytes(fSym.asBytes());
+  const locSym := try contentName(env.a, "_vr_loc_", hashIn.asBytes());
+  seen := false;
+  for (ri: usize = 0; ri < env.roObjects.len(); ri++) {
+    if (text.eq(env.roObjects.asSlice()[ri].symbol.asBytes(), locSym.asBytes())) {
+      seen = true;
+      break;
+    }
+  }
+  if (!seen) {
+    try env.roObjects.push(DataObject {
+      .symbol = try locSym.clone(env.a),
+      .alignment = env.ptrBytes,
+      .image = img,
+      .pointers = ptrs,
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .exported = false,
+    });
+  }
+  return f.symbolAddress(locSym.asBytes(), 0u64, false);
+}
+
 /// Emits the panic of a compiler-inserted check: `__vel_rust_check_panic(kind, msg, location,
 /// index, len)`, followed by `unreachable`. `index`/`len` are word values for a bounds check, or
 /// `none()`.
@@ -1199,7 +1286,7 @@ fn emitCheckPanicCall(
   f: &mut SsaFunction,
   kind: u64,
   msgBytes: &[u8],
-  span: Span,
+  site: PanicSite,
   index: u64,
   len: u64,
 ) -> Result<bool, AllocError> {
@@ -1207,24 +1294,24 @@ fn emitCheckPanicCall(
   const msgPtr := try f.symbolAddress(msgSym.asBytes(), 0u64, false);
   const msgLen := try f.word(@cast<u64>(msgBytes.len));
 
-  fileBytes: &[u8] = "<unknown>";
-  lineNo := 1u32;
-  colNo := 1u32;
-  if let .Some(sm) = env.sourceMapOpt {
-    if (span.fileId != NO_FILE_ID) {
-      if let .Some(sf) = sm.file(span.fileId) {
-        fileBytes = sf.name.asBytes();
-        const lc := sf.lookupLineCol(span.start);
-        lineNo = lc.line;
-        colNo = lc.col;
-      }
-    }
+  filePtr := none();
+  fileLen := none();
+  lineV := none();
+  colV := none();
+  if (site.callerLoc != none()) {
+    const pb := env.ptrBytes;
+    filePtr = try f.load(Kind.address(env.addrBits), site.callerLoc, locationFileOffset(), @cast<usize>(pb));
+    fileLen = try f.load(Kind.integer(env.addrBits), site.callerLoc, locationFileOffset() + pb, @cast<usize>(pb));
+    lineV = try f.load(Kind.integer(32usize), site.callerLoc, locationLineOffset(pb), 4usize);
+    colV = try f.load(Kind.integer(32usize), site.callerLoc, locationColOffset(pb), 4usize);
+  } else {
+    const lc := spanLineCol(env.sourceMapOpt, site.span, site.foreign);
+    const fileSym := try addPanicStrObject(env, lc.file);
+    filePtr = try f.symbolAddress(fileSym.asBytes(), 0u64, false);
+    fileLen = try f.word(@cast<u64>(lc.file.len));
+    lineV = try f.integer(32usize, @cast<u64>(lc.line));
+    colV = try f.integer(32usize, @cast<u64>(lc.col));
   }
-  const fileSym := try addPanicStrObject(env, fileBytes);
-  const filePtr := try f.symbolAddress(fileSym.asBytes(), 0u64, false);
-  const fileLen := try f.word(@cast<u64>(fileBytes.len));
-  const lineV := try f.integer(32usize, @cast<u64>(lineNo));
-  const colV := try f.integer(32usize, @cast<u64>(colNo));
 
   const kindV := try f.integer(32usize, kind);
   const indexV := (index != none()) ? index : try f.word(0u64);
@@ -1241,9 +1328,9 @@ fn emitPanicCall(
   env: &mut LowerCtxEnv,
   f: &mut SsaFunction,
   msgBytes: &[u8],
-  span: Span,
+  site: PanicSite,
 ) -> Result<bool, AllocError> {
-  return emitCheckPanicCall(env, f, rust_rt.CHECK_PANIC_MESSAGE, msgBytes, span, none(), none());
+  return emitCheckPanicCall(env, f, rust_rt.CHECK_PANIC_MESSAGE, msgBytes, site, none(), none());
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2412,6 +2499,7 @@ fn emitCheckedBinOp(
   const chkState := checkCleanupState(ctx);
   const framePtr := ctx.dropFramePtr;
   const ptrBytes := ctx.ptrBytes;
+  const site := panicSite(ctx, span);
   const f := &mut ctx.f;
 
   // Pointer offset (`ptr.offset(isize)`)
@@ -2472,7 +2560,7 @@ fn emitCheckedBinOp(
       ? "attempt to add with overflow"
         : ((op == BinOp.Sub) ? "attempt to subtract with overflow" : "attempt to multiply with overflow");
       _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
-      _ := try emitPanicCall(env, f, msg, span);
+      _ := try emitPanicCall(env, f, msg, site);
       f.startBlock(okBlk);
       return .Ok(chk.value);
     }
@@ -2491,7 +2579,7 @@ fn emitCheckedBinOp(
       ? "attempt to shift left with overflow"
         : "attempt to shift right with overflow";
       _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
-      _ := try emitPanicCall(env, f, msg, span);
+      _ := try emitPanicCall(env, f, msg, site);
       f.startBlock(okBlk);
     }
     const maskC := try f.constant(k, @cast<u64>(k.bits - 1usize));
@@ -2519,7 +2607,7 @@ fn emitCheckedBinOp(
     ? "attempt to divide with overflow"
       : "attempt to calculate the remainder with overflow";
     _ := try storeCheckCleanupState(f, framePtr, ptrBytes, chkState);
-    _ := try emitPanicCall(env, f, msg, span);
+    _ := try emitPanicCall(env, f, msg, site);
     f.startBlock(okBlk);
   }
 
@@ -4010,7 +4098,8 @@ fn lowerAssignRvalue(
         _ := try ctx.f.branchExpecting(chk.overflow, panicBlk, okBlk, ssaExpectFalse);
         ctx.f.startBlock(panicBlk);
         _ := try storeCheckCleanupState(&mut ctx.f, ctx.dropFramePtr, ctx.ptrBytes, checkCleanupState(ctx));
-        _ := try emitPanicCall(env, &mut ctx.f, "attempt to negate with overflow", span);
+        const site := panicSite(ctx, span);
+        _ := try emitPanicCall(env, &mut ctx.f, "attempt to negate with overflow", site);
         ctx.f.startBlock(okBlk);
         return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = chk.value, .v1 = none() });
       }
@@ -4620,74 +4709,10 @@ fn lowerIntrinsicCall(
   }
 
   if (text.eq(name, "caller_location")) {
-    fileBytes: &[u8] = "<unknown>";
-    lineNo := 1u32;
-    colNo := 1u32;
-    if let .Some(sm) = env.sourceMapOpt {
-      if (span.fileId != NO_FILE_ID) {
-        if let .Some(sf) = sm.file(span.fileId) {
-          fileBytes = sf.name.asBytes();
-          const lc := sf.lookupLineCol(span.start);
-          lineNo = lc.line;
-          colNo = lc.col;
-        }
-      }
-    }
-    const fSym := try addRodataBytes(env.a, env.roObjects, "_vr_locf_", fileBytes, 1u64);
-    const pb := @cast<usize>(env.ptrBytes);
-    locPtTy := NO_TY;
-    if (destRes.ty != NO_TY && (env.types.node(destRes.ty).kind == TyKind.Ref || env.types.node(destRes.ty).kind == TyKind.RawPtr)) {
-      locPtTy = env.types.node(destRes.ty).inner;
-    }
-    offFile := 0usize;
-    offLine := 2usize * pb;
-    offCol := 2usize * pb + 4usize;
-    locSz := 2usize * pb + 8usize;
-    locAl := env.ptrBytes;
-    if (locPtTy != NO_TY) {
-      const lr := try computeTypeReprEnv(env, locPtTy);
-      if (lr.size > 0u64) {
-        locSz = @cast<usize>(lr.size);
-        locAl = maxU64(1u64, lr.align);
-        const f0 := getStructOrTupleFieldLayout(env, locPtTy, 0u32, 0u32);
-        const f1 := getStructOrTupleFieldLayout(env, locPtTy, 0u32, 1u32);
-        const f2 := getStructOrTupleFieldLayout(env, locPtTy, 0u32, 2u32);
-        if (f0.ty != NO_TY) { offFile = @cast<usize>(f0.offset); }
-        if (f1.ty != NO_TY) { offLine = @cast<usize>(f1.offset); }
-        if (f2.ty != NO_TY) { offCol = @cast<usize>(f2.offset); }
-      }
-    }
-    img := try ByteBuf.withCapacity(env.a, locSz);
-    for (i: usize = 0; i < locSz; i++) { try img.push(0u8); }
-    writeWord(&mut img, offFile + pb, pb, @cast<u64>(fileBytes.len));
-    writeWord(&mut img, offLine, 4usize, @cast<u64>(lineNo));
-    writeWord(&mut img, offCol, 4usize, @cast<u64>(colNo));
-    ptrs := Vec<DataPointer>.new(env.a);
-    try ptrs.push(try DataPointer.make(env.a, offFile, fSym.asBytes(), 0u64, pb, 0u32));
-    hashIn := try ByteBuf.fromSlice(env.a, img.asBytes());
-    try hashIn.pushBytes(fSym.asBytes());
-    const locSym := try contentName(env.a, "_vr_loc_", hashIn.asBytes());
-    seen := false;
-    for (ri: usize = 0; ri < env.roObjects.len(); ri++) {
-      if (text.eq(env.roObjects.asSlice()[ri].symbol.asBytes(), locSym.asBytes())) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) {
-      const isRoLoc := ptrs.isEmpty();
-      try env.roObjects.push(DataObject {
-        .symbol = try locSym.clone(env.a),
-        .alignment = locAl,
-        .image = img,
-        .pointers = ptrs,
-        .framed = false,
-        .local = false,
-        .readonly = isRoLoc,
-        .exported = false,
-      });
-    }
-    const locAddr := try ctx.f.symbolAddress(locSym.asBytes(), 0u64, false);
+    // In a `#[track_caller]` body this is the caller's location; elsewhere, this call's own.
+    const locAddr := (ctx.callerLoc != none())
+    ? ctx.callerLoc
+      : try emitStaticLocation(env, &mut ctx.f, span, ctx.externCrateIdx != 0u32);
     _ := try storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = locAddr, .v1 = none() });
     _ := try ctx.f.jump(ctx.bbMap.asSlice()[@cast<usize>(targetBb)]);
     return .Ok(true);
@@ -5765,11 +5790,13 @@ fn emitAssertTerminator(
       const iov := try lowerOperandPair(env, ctx, body, &idxLen.lhs);
       const lov := try lowerOperandPair(env, ctx, body, &idxLen.rhs);
       if (ctx.f.kindOf(iov.pv.v0).bits == env.addrBits && ctx.f.kindOf(lov.pv.v0).bits == env.addrBits) {
-        return emitCheckPanicCall(env, &mut ctx.f, rust_rt.CHECK_PANIC_BOUNDS, msg, span, iov.pv.v0, lov.pv.v0);
+        const site := panicSite(ctx, span);
+        return emitCheckPanicCall(env, &mut ctx.f, rust_rt.CHECK_PANIC_BOUNDS, msg, site, iov.pv.v0, lov.pv.v0);
       }
     }
   }
-  return emitPanicCall(env, &mut ctx.f, msg, span);
+  const site := panicSite(ctx, span);
+  return emitPanicCall(env, &mut ctx.f, msg, site);
 }
 
 fn findCleanupSsaBb(ctx: &FnLowerCtx, mirBb: BasicBlockId) -> usize {
@@ -6521,6 +6548,33 @@ fn emitCtorCall(
   return ctx.f.unreachable();
 }
 
+/// The symbol suffix of a `#[track_caller]` function's body, which takes its caller's
+/// `&'static Location` as a trailing argument. The unsuffixed symbol is a shim that passes the
+/// function's own definition site, for calls that cannot pass one (function pointers, vtables of
+/// traits that do not declare the method `#[track_caller]`), as rustc's reify shims do.
+const CALLER_LOC_SUFFIX: str = "__tc";
+
+/// Whether direct calls to `inst` pass the caller's location (to `<symbol>__tc`).
+fn takesCallerLocation(inst: &MonoInstance) -> bool {
+  return inst.isTrackCaller && inst.kind == MonoItemKind.Fn && !inst.isIntrinsic && inst.abi == Abi.Rust;
+}
+
+/// Whether the trait method `declDefId` is declared `#[track_caller]`, so calls through a vtable
+/// pass the caller's location and its vtable slots hold the `__tc` bodies.
+fn declaredTrackCaller(mono: &MonoCrate, declDefId: DefId) -> bool {
+  return match mono.lookupAttr(declDefId) {
+    .Some(am) => am.isTrackCaller,
+    .None => false,
+  };
+}
+
+/// The `&Location` a call passes to a `#[track_caller]` callee: the caller's own when it is
+/// `#[track_caller]` too, else a static one for `span`.
+fn emitCallerLocationArg(env: &mut LowerCtxEnv, ctx: &mut FnLowerCtx, span: Span) -> Result<u64, AllocError> {
+  if (ctx.callerLoc != none()) { return .Ok(ctx.callerLoc); }
+  return emitStaticLocation(env, &mut ctx.f, span, ctx.externCrateIdx != 0u32);
+}
+
 fn emitCallTerminator(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -6556,6 +6610,8 @@ fn emitCallTerminator(
   fixedArgCount := USIZE_MAX;
   packAsFnTuple := false;
   callableTupTy := NO_TY;
+  // The callee takes a trailing `&Location` of its caller (see `takesCallerLocation`).
+  passCallerLoc := false;
 
   match *funcOp {
     Operand.Constant(mc) => {
@@ -6604,6 +6660,7 @@ fn emitCallTerminator(
                 if let .Some(slotI) = findVtableSlotIndex(env, preds[pi].defId, preds[pi].args, mc.defId) {
                   isVtableDispatch = true;
                   vtableSlotIdx = slotI;
+                  passCallerLoc = !wasFnTraitCall && declaredTrackCaller(env.mono, mc.defId);
                   break;
                 }
               }
@@ -6635,6 +6692,7 @@ fn emitCallTerminator(
           }
           isDirect = true;
           try directSym.pushBytes(inst.symbol.asBytes());
+          passCallerLoc = !wasFnTraitCall && takesCallerLocation(inst);
           calleeNoUnwind = !inst.mayUnwind;
           calleeAbi = inst.abi;
           if let .Some(fsig2) = env.traitEnv.getFn(resolved.defId) {
@@ -6755,6 +6813,7 @@ fn emitCallTerminator(
             const inst := env.mono.instance(mId);
             isDirect = true;
             try directSym.pushBytes(inst.symbol.asBytes());
+            passCallerLoc = takesCallerLocation(inst);
             calleeNoUnwind = !inst.mayUnwind;
             calleeAbi = inst.abi;
           }
@@ -7059,6 +7118,9 @@ fn emitCallTerminator(
         try ssaArgs.push(copyS);
       }
     }
+    if (passCallerLoc) {
+      try ssaArgs.push(try emitCallerLocationArg(env, ctx, span));
+    }
     if (destRepr.cls == ReprClass.Aggregate) {
       sretAddr := destRes.addr;
       if (destRes.isVar) { sretAddr = try ctx.f.slotOf(destRepr.size, destRepr.align); }
@@ -7119,6 +7181,10 @@ fn emitCallTerminator(
         _ := try ctx.f.copyBytes(copyS, ap.v0, ar.size);
         try ssaArgs.push(copyS);
       }
+    }
+    if (passCallerLoc && isDirect) {
+      try ssaArgs.push(try emitCallerLocationArg(env, ctx, span));
+      try directSym.pushStr(CALLER_LOC_SUFFIX);
     }
     rk0 := Kind.unit();
     rk1 := Kind.unit();
@@ -7924,8 +7990,9 @@ fn lowerBodyBlocks(
         _ := try ctx.f.ret(none());
       },
       TerminatorKind.UnwindTerminate => {
+        const site := panicSite(ctx, term.span);
         _ := try emitCheckPanicCall(
-          env, &mut ctx.f, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a destructor during cleanup", term.span, none(), none()
+          env, &mut ctx.f, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a destructor during cleanup", site, none(), none()
         );
       },
       TerminatorKind.Assert { cond, expected, msg, target, unwind, cleanupBlock } => {
@@ -7995,12 +8062,48 @@ fn clearFnLowerCtxScratch(ctx: &mut FnLowerCtx, a: AllocRef) {
   ctx.constTempSi = Vec<u32>.new(a);
 }
 
+/// Emits `inst`'s unsuffixed symbol as a shim over its `__tc` body `bodyF` (whose arguments are
+/// set up, the caller location last), passing the location of the function's definition.
+fn emitCallerLocShim(env: &mut LowerCtxEnv, inst: &MonoInstance, bodyF: &SsaFunction) -> Result<bool, AllocError> {
+  sf := try SsaFunction.make(env.a, inst.symbol.asBytes(), env.addrBits);
+  sf.setCallingConvention(CallingConvention.Silk, false, AbiExtension.None);
+  sf.setResults(bodyF.result, bodyF.secondResultKind);
+  const argCount := bodyF.arguments.len() - 1usize;
+  fwd := Vec<u64>.new(env.a);
+  for (ai: usize = 0; ai < argCount; ai++) {
+    const av := try sf.argument(bodyF.kindOf(bodyF.arguments.asSlice()[ai]));
+    sf.copyArgumentInfo(bodyF, ai);
+    try fwd.push(av);
+  }
+  const b0 := try sf.newBlock();
+  sf.startBlock(b0);
+  defSpan := Span.empty();
+  if let .Some(am) = env.mono.lookupAttr(inst.defId) {
+    defSpan = am.span;
+  }
+  try fwd.push(try emitStaticLocation(env, &mut sf, defSpan, inst.defId.krate != 0u32 || inst.externCrateIdx != 0u32));
+  const r0 := try sf.callWithAbi(bodyF.symbol.asBytes(), fwd.asSlice(), bodyF.result, bodyF.secondResultKind, USIZE_MAX);
+  if (!bodyF.secondResultKind.isUnit()) {
+    _ := try sf.retPair(r0, r0 + 1u64);
+  } else {
+    _ := try sf.ret(bodyF.result.isUnit() ? none() : r0);
+  }
+  _ := try sf.finish();
+  const shouldExport := inst.exported || env.mono.cgus.len() > 1usize;
+  exp := shouldExport ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
+  try env.auxFunctions.push(LoweredFunction { .function = sf, .exported = exp });
+  return .Ok(true);
+}
+
 fn lowerMonoFnInstance(
   env: &mut LowerCtxEnv,
   inst: &MonoInstance,
   body: &MirBody,
 ) -> Result<LoweredFunction, AllocError> {
-  const sym := inst.symbol.asBytes();
+  const withCallerLoc := takesCallerLocation(inst);
+  bodySym := try ByteBuf.fromSlice(env.a, inst.symbol.asBytes());
+  if (withCallerLoc) { try bodySym.pushStr(CALLER_LOC_SUFFIX); }
+  const sym := bodySym.asBytes();
   f := try SsaFunction.make(env.a, sym, env.addrBits);
   const ovfChecks := match env.options.overflowChecks {
     .Some(v) => v,
@@ -8039,6 +8142,7 @@ fn lowerMonoFnInstance(
     .constTempBb = Vec<u32>.new(env.a),
     .constTempSi = Vec<u32>.new(env.a),
     .checkCleanupBb = NO_BB,
+    .callerLoc = none(),
   };
 
   ctx.hasCleanup = try scanBodyReachabilityAndNeedsSlot(
@@ -8063,6 +8167,10 @@ fn lowerMonoFnInstance(
   }
 
   _ := try setupFunctionSignature(env, &mut ctx, body, inst.abi);
+  if (withCallerLoc) {
+    ctx.callerLoc = try ctx.f.argument(ctx.ptrKind);
+    try emitCallerLocShim(env, inst, &ctx.f);
+  }
 
   for (bi: usize = 0; bi < body.basicBlocks.len(); bi++) {
     if (ctx.reachable.asSlice()[bi]) {
@@ -8094,7 +8202,8 @@ fn lowerMonoFnInstance(
       _ := try wf.callWithAbi(ctx.cleanupSym.asBytes(), wArgs[..], Kind.unit(), Kind.unit(), bodyAbi);
     }
     _ := try emitCheckPanicCall(
-      env, &mut wf, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a function that cannot unwind", Span.empty(), none(), none()
+      env, &mut wf, rust_rt.CHECK_PANIC_NOUNWIND, "panic in a function that cannot unwind", spanSite(Span.empty()), none(),
+      none()
     );
     _ := try wf.finish();
     try env.auxFunctions.push(LoweredFunction { .function = wf, .exported = ByteBuf.new(env.a) });
@@ -8139,6 +8248,7 @@ fn lowerMonoFnInstance(
       .constTempBb = Vec<u32>.new(env.a),
       .constTempSi = Vec<u32>.new(env.a),
       .checkCleanupBb = NO_BB,
+      .callerLoc = none(),
     };
     ctx.locals = Vec<LocalStorage>.new(env.a);
     ctx.cleanupBlocks = Vec<CleanupBlockMapping>.new(env.a);
@@ -8179,13 +8289,13 @@ fn lowerMonoFnInstance(
     ctx.constTempBb = Vec<u32>.new(env.a);
     ctx.constTempSi = Vec<u32>.new(env.a);
     const shouldExport := inst.exported || inst.id == env.mono.entryMonoId || inst.id == env.mono.langStartMonoId || env.mono.cgus.len() > 1usize;
-    exp := shouldExport ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
+    exp := shouldExport ? try bodySym.clone(env.a) : ByteBuf.new(env.a);
     return .Ok(LoweredFunction { .function = ctx.f, .exported = exp });
   }
 
   clearFnLowerCtxScratch(&mut ctx, env.a);
   const shouldExport := inst.exported || inst.id == env.mono.entryMonoId || inst.id == env.mono.langStartMonoId || env.mono.cgus.len() > 1usize;
-  exp := shouldExport ? try inst.symbol.clone(env.a) : ByteBuf.new(env.a);
+  exp := shouldExport ? try bodySym.clone(env.a) : ByteBuf.new(env.a);
   return .Ok(LoweredFunction { .function = ctx.f, .exported = exp });
 }
 
@@ -8764,6 +8874,15 @@ fn emitClosureFnPtrShim(
   return .Ok(LoweredFunction { .function = f, .exported = expSh });
 }
 
+/// Whether slot `mi` of `vt` is a method its trait declares `#[track_caller]`.
+fn vtableSlotDeclaredTrackCaller(env: &LowerCtxEnv, vt: &VtableInstance, mi: usize) -> bool {
+  const vts := env.traitEnv.vtables.asSlice();
+  if (@cast<usize>(vt.vtableId) >= vts.len) { return false; }
+  const slots := vts[@cast<usize>(vt.vtableId)].methodSlots.asSlice();
+  if (mi >= slots.len) { return false; }
+  return declaredTrackCaller(env.mono, slots[mi].methodDefId);
+}
+
 fn emitVtableDataObject(
   env: &mut LowerCtxEnv,
   vt: &VtableInstance,
@@ -8784,8 +8903,12 @@ fn emitVtableDataObject(
   const mIds := vt.methodMonoIds.asSlice();
   for (mi: usize = 0; mi < mIds.len; mi++) {
     if (mIds[mi] != NO_MONO_ID) {
-      const mSym := env.mono.instance(mIds[mi]).symbol.asBytes();
-      try ptrs.push(try DataPointer.make(env.a, (3usize + mi) * pb, mSym, 0u64, pb, 0u32));
+      const mInst := env.mono.instance(mIds[mi]);
+      mSym := try ByteBuf.fromSlice(env.a, mInst.symbol.asBytes());
+      if (takesCallerLocation(mInst) && vtableSlotDeclaredTrackCaller(env, vt, mi)) {
+        try mSym.pushStr(CALLER_LOC_SUFFIX);
+      }
+      try ptrs.push(try DataPointer.make(env.a, (3usize + mi) * pb, mSym.asBytes(), 0u64, pb, 0u32));
     }
   }
   const isRoVt := ptrs.isEmpty();

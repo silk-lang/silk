@@ -1154,19 +1154,19 @@ mod vel_prim_impls {
                     }
                     Some(count)
                 }
-                #[inline] pub const fn ilog2(self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog2(self) -> u32 {
                     match self.checked_ilog2() {
                         Some(v) => v,
                         None => crate::panicking::panic("argument of integer logarithm must be positive"),
                     }
                 }
-                #[inline] pub const fn ilog10(self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog10(self) -> u32 {
                     match self.checked_ilog10() {
                         Some(v) => v,
                         None => crate::panicking::panic("argument of integer logarithm must be positive"),
                     }
                 }
-                #[inline] pub const fn ilog(self, base: Self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog(self, base: Self) -> u32 {
                     if self == 0 {
                         crate::panicking::panic("argument of integer logarithm must be positive");
                     }
@@ -1194,7 +1194,7 @@ mod vel_prim_impls {
                     if min > max { crate::panicking::panic("min > max"); }
                     if self < min { min } else if self > max { max } else { self }
                 }
-                #[inline] pub const fn div_ceil(self, rhs: Self) -> Self {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn div_ceil(self, rhs: Self) -> Self {
                     let d = self / rhs;
                     let r = self % rhs;
                     if r > 0 { d + 1 } else { d }
@@ -1319,19 +1319,19 @@ mod vel_prim_impls {
                 #[inline] pub const fn checked_ilog(self, base: Self) -> Option<u32> {
                     if self <= 0 || base < 2 { None } else { (self as $u).checked_ilog(base as $u) }
                 }
-                #[inline] pub const fn ilog2(self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog2(self) -> u32 {
                     match self.checked_ilog2() {
                         Some(v) => v,
                         None => crate::panicking::panic("argument of integer logarithm must be positive"),
                     }
                 }
-                #[inline] pub const fn ilog10(self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog10(self) -> u32 {
                     match self.checked_ilog10() {
                         Some(v) => v,
                         None => crate::panicking::panic("argument of integer logarithm must be positive"),
                     }
                 }
-                #[inline] pub const fn ilog(self, base: Self) -> u32 {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn ilog(self, base: Self) -> u32 {
                     if self <= 0 {
                         crate::panicking::panic("argument of integer logarithm must be positive");
                     }
@@ -1376,13 +1376,13 @@ mod vel_prim_impls {
                 #[inline] pub const fn from_le_bytes(bytes: [u8; $bytes]) -> Self { <$u>::from_le_bytes(bytes) as Self }
                 #[inline] pub const fn from_be_bytes(bytes: [u8; $bytes]) -> Self { <$u>::from_be_bytes(bytes) as Self }
                 #[inline] pub const fn from_ne_bytes(bytes: [u8; $bytes]) -> Self { <$u>::from_ne_bytes(bytes) as Self }
-                #[inline] pub const fn div_euclid(self, rhs: Self) -> Self {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn div_euclid(self, rhs: Self) -> Self {
                     let q = self / rhs;
                     if self % rhs < 0 {
                         if rhs > 0 { q - 1 } else { q + 1 }
                     } else { q }
                 }
-                #[inline] pub const fn rem_euclid(self, rhs: Self) -> Self {
+                #[cfg_attr(vel_rustc, track_caller)] #[inline] pub const fn rem_euclid(self, rhs: Self) -> Self {
                     let r = self % rhs;
                     if r < 0 {
                         if rhs < 0 { r - rhs } else { r + rhs }
