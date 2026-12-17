@@ -58,6 +58,7 @@
 import backend.ssa_dead_code as ssa_dead_code
 import backend.ssa_function {
   Binary,
+  Form,
   BlockExit,
   Cast,
   ConstantForm,
@@ -966,8 +967,11 @@ fn tile(_alloc: AllocRef, fields: &[Piece], start: u64, size: u64, maxWidth: u64
       if (field.offset > start + cursor && field.offset < start + cursor + room) { room = field.offset - start - cursor; }
       at = at + 1usize;
     }
+    // Gap pieces stay naturally aligned within the slot (a byte at 1, a pair at 2, a word at 4),
+    // the way fields lie: an unaligned piece such as 4 bytes at 1 would cut a field that a later
+    // access of the slot puts at 4, and promotion would then build that field from byte pieces.
     width := maxWidth;
-    while (width > room) { width = width / 2; }
+    while (width > room || ((start + cursor) & (width - 1)) != 0) { width = width / 2; }
     try pieces.push(Piece { .offset = cursor, .kind = Kind.integer(@cast<usize>(width * 8)) });
     cursor = cursor + width;
   }
@@ -7081,4 +7085,551 @@ test "discard a record-array fill only when reads are guarded by the initialized
   f.setOperand(f.producerOf(index), 0, previous);
   expectTrue(expectOk(removeOverwrittenFills(&mut f, &g)));
   _ := expectOk(verify.verify(a, &f, "record fill"));
+}
+
+// Vector and lane accesses of one stack slot.
+
+fn sameScalar(x: Kind, y: Kind) -> bool { return x.form == y.form && x.bits == y.bits; }
+
+// A slot an inlined call's struct argument or result passes through is often written as two
+// `<2 x f32>` words, the way the C ABI moves it, and read field by field, or the reverse.
+// Promotion needs one kind per field, so such a slot stayed in memory. Rewrites every vector
+// access of a slot that also has accesses of its lanes as one access per lane: a store stores each
+// extracted lane, and a load loads each lane and puts the vector together from them. Then the
+// slot promotes like any struct of scalars. Answers whether it rewrote any slot.
+pub fn splitVectorSlots(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  const slots := function.slotCount();
+  if (slots == 0) { return .Ok(false); }
+  bad := try Vec<bool>.withCapacity(a, slots);
+  vec := try Vec<bool>.withCapacity(a, slots);
+  lane := try Vec<bool>.withCapacity(a, slots);
+  elem := try Vec<Kind>.withCapacity(a, slots);
+  wide := try Vec<bool>.withCapacity(a, slots);
+  for (i: usize = 0; i < slots; i++) {
+    try bad.push(false); try vec.push(false); try lane.push(false); try elem.push(Kind.unit()); try wide.push(false);
+  }
+  const blocks := function.blockCount();
+  for (b: usize = 0; b < blocks; b++) {
+    const listed := function.block(b).instructions.asSlice();
+    for (at: usize = 0; at < listed.len; at++) {
+      const id := listed[at];
+      const inst := function.instructionRef(id);
+      if (inst.removed) { continue; }
+      const ops := function.operandsOf(id);
+      addrAt: usize = ~0usize;
+      accessKind := Kind.unit();
+      off: u64 = 0;
+      isVol := false;
+      skipAll := false;
+      match inst.operation {
+        Operation.Load { offset, isVolatile, .. } => { addrAt = 0; accessKind = inst.kind; off = offset; isVol = isVolatile; },
+        Operation.Store { offset, isVolatile, .. } => { addrAt = 1; accessKind = function.kindOf(ops[0]); off = offset; isVol = isVolatile; },
+        Operation.Offset { .. } => { skipAll = true; },
+        Operation.Index => { skipAll = true; },
+        _ => {},
+      };
+      if (skipAll) { continue; }
+      for (k: usize = 0; k < ops.len; k++) {
+        const o := ops[k];
+        if (o == none() || function.kindOf(o).form != Form.Address) { continue; }
+        const pl := placeOf(function, o, k == addrAt ? off : 0);
+        if (pl.form != BaseForm.Slot) { continue; }
+        const slot := @cast<usize>(pl.base);
+        if (slot >= slots) { continue; }
+        if (k != addrAt || isVol || !pl.known) { bad.asMutSlice()[slot] = true; continue; }
+        // A 64-bit integer access, such as a copy's, of two 32-bit lanes.
+        if (!accessKind.isVector() && accessKind.form == Form.Integer && accessKind.bits == 64
+          && (elem.asSlice()[slot].form == Form.Unit || elem.asSlice()[slot].bits == 32)) {
+          if (pl.offset % 4 != 0) { bad.asMutSlice()[slot] = true; }
+          wide.asMutSlice()[slot] = true;
+          continue;
+        }
+        const e := accessKind.element();
+        const eb := @cast<u64>(e.storeSize());
+        if ((e.form != Form.Float && e.form != Form.Integer) || eb < 4 || e.bits != @cast<u16>(eb * 8) || pl.offset % eb != 0) {
+          bad.asMutSlice()[slot] = true; continue;
+        }
+        if (elem.asSlice()[slot].form == Form.Unit) { elem.asMutSlice()[slot] = e; }
+        else if (!sameScalar(elem.asSlice()[slot], e)) { bad.asMutSlice()[slot] = true; continue; }
+        if (accessKind.isVector()) { vec.asMutSlice()[slot] = true; } else { lane.asMutSlice()[slot] = true; }
+      }
+    }
+  }
+  any := false;
+  for (i: usize = 0; i < slots; i++) {
+    if (wide.asSlice()[i] && elem.asSlice()[i].bits != 32) { bad.asMutSlice()[i] = true; }
+    if (!bad.asSlice()[i] && vec.asSlice()[i] && (lane.asSlice()[i] || wide.asSlice()[i])) { any = true; }
+  }
+  if (!any) { return .Ok(false); }
+  for (b: usize = 0; b < blocks; b++) {
+    pos: usize = 0;
+    while (pos < function.block(b).instructions.len()) {
+      const id := function.block(b).instructions.asSlice()[pos];
+      const inst := function.instructionRef(id);
+      pos += 1;
+      if (inst.removed) { continue; }
+      isLoad := false;
+      off: u64 = 0;
+      match inst.operation {
+        Operation.Load { offset, .. } => { isLoad = true; off = offset; },
+        Operation.Store { offset, .. } => { off = offset; },
+        _ => { continue; },
+      };
+      const place := inst.place;
+      const result := inst.result;
+      const kind := isLoad ? inst.kind : function.kindOf(function.operandsOf(id)[0]);
+      if (!kind.isVector() && !(kind.form == Form.Integer && kind.bits == 64)) { continue; }
+      const addr := function.operandsOf(id)[isLoad ? 0 : 1];
+      const pl := placeOf(function, addr, off);
+      if (pl.form != BaseForm.Slot) { continue; }
+      const slot := @cast<usize>(pl.base);
+      if (slot >= slots || bad.asSlice()[slot] || !vec.asSlice()[slot] || !(lane.asSlice()[slot] || wide.asSlice()[slot])) { continue; }
+      const wideAccess := !kind.isVector();
+      const e := wideAccess ? elem.asSlice()[slot] : kind.element();
+      const eb := @cast<u64>(e.storeSize());
+      const n: usize = wideAccess ? 2 : @cast<usize>(kind.elements);
+      const i32k := Kind.integer(32);
+      const i64k := Kind.integer(64);
+      // New instructions go before this one, at `pos - 1`, in lane order.
+      at := pos - 1;
+      if (isLoad) {
+        built: u64 = none();
+        for (k: usize = 0; k < n; k++) {
+          lops: [1]u64 = { addr };
+          const l := try function.insertInstruction(b, at, Operation.Load { .offset = off + @cast<u64>(k) * eb, .alignment = 1, .isVolatile = false }, e, lops[..], place);
+          at += 1;
+          if (wideAccess) {
+            bits := l;
+            if (e.form == Form.Float) {
+              bops: [1]u64 = { l };
+              bits = try function.insertInstruction(b, at, Operation.Cast { .operation = Cast.Bitcast }, i32k, bops[..], place);
+              at += 1;
+            }
+            zops: [1]u64 = { bits };
+            z := try function.insertInstruction(b, at, Operation.Cast { .operation = Cast.ZExt }, i64k, zops[..], place);
+            at += 1;
+            if (k == 0) { built = z; continue; }
+            const thirtyTwo := try function.integer(64, 32);
+            shops: [2]u64 = { z, thirtyTwo };
+            const hi := try function.insertInstruction(b, at, Operation.Binary { .operation = Binary.Shl }, i64k, shops[..], place);
+            at += 1;
+            oops: [2]u64 = { built, hi };
+            built = try function.insertInstruction(b, at, Operation.Binary { .operation = Binary.Or }, i64k, oops[..], place);
+            at += 1;
+            continue;
+          }
+          if (k == 0) {
+            sops: [1]u64 = { l };
+            built = try function.insertInstruction(b, at, Operation.Splat { .count = n }, kind, sops[..], place);
+          } else {
+            const index := try function.integer(32, @cast<u64>(k));
+            iops: [3]u64 = { built, l, index };
+            built = try function.insertInstruction(b, at, Operation.Insert, kind, iops[..], place);
+          }
+          at += 1;
+        }
+        _ := try function.replaceAllUses(result, built);
+      } else {
+        const value := function.operandsOf(id)[0];
+        for (k: usize = 0; k < n; k++) {
+          x: u64 = none();
+          if (wideAccess) {
+            part := value;
+            if (k != 0) {
+              const thirtyTwo := try function.integer(64, 32);
+              hops: [2]u64 = { value, thirtyTwo };
+              part = try function.insertInstruction(b, at, Operation.Binary { .operation = Binary.LShr }, i64k, hops[..], place);
+              at += 1;
+            }
+            tops: [1]u64 = { part };
+            x = try function.insertInstruction(b, at, Operation.Cast { .operation = Cast.Trunc }, i32k, tops[..], place);
+            at += 1;
+            if (e.form == Form.Float) {
+              fops: [1]u64 = { x };
+              x = try function.insertInstruction(b, at, Operation.Cast { .operation = Cast.Bitcast }, e, fops[..], place);
+              at += 1;
+            }
+          } else {
+            const index := try function.integer(32, @cast<u64>(k));
+            eops: [2]u64 = { value, index };
+            x = try function.insertInstruction(b, at, Operation.Extract, e, eops[..], place);
+            at += 1;
+          }
+          sops: [2]u64 = { x, addr };
+          _ := try function.insertInstruction(b, at, Operation.Store { .offset = off + @cast<u64>(k) * eb, .alignment = 1, .isVolatile = false }, Kind.unit(), sops[..], place);
+          at += 1;
+        }
+      }
+      function.remove(id);
+      pos = at + 1;
+    }
+  }
+  function.sweep();
+  return .Ok(true);
+}
+
+// The value lane `k` of `vector` holds, when inserts and a splat say so; `none()` otherwise.
+fn laneValue(function: &SsaFunction, vector: u64, k: u64) -> u64 {
+  at := vector;
+  steps := 0usize;
+  while (steps < 32) {
+    const p := function.producerOf(at);
+    if (p == ~0usize) { return none(); }
+    const inst := function.instructionRef(p);
+    const ops := function.operandsOf(p);
+    match inst.operation {
+      Operation.Splat { .. } => { return ops[0]; },
+      Operation.Insert => {
+        if (!function.isBits(ops[2])) { return none(); }
+        if (function.constantOf(ops[2]).low == k) { return ops[1]; }
+        at = ops[0];
+      },
+      _ => { return none(); },
+    };
+    steps += 1;
+  }
+  return none();
+}
+
+// Loads of a vector whose every use takes out one lane by a constant index become loads of those
+// lanes, and stores of a vector put together lane by lane store the lanes. Answers whether it
+// changed any.
+pub fn scalarizeLaneAccesses(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  usesV := try function.useCounts();
+  // How many uses of each value are an `Extract` by a constant in range.
+  extracts := try Vec<usize>.withCapacity(a, usesV.len());
+  for (i: usize = 0; i < usesV.len(); i++) { try extracts.push(0); }
+  const blocks := function.blockCount();
+  for (b: usize = 0; b < blocks; b++) {
+    const listed := function.block(b).instructions.asSlice();
+    for (at: usize = 0; at < listed.len; at++) {
+      const inst := function.instructionRef(listed[at]);
+      if (inst.removed) { continue; }
+      if let Operation.Extract = inst.operation {
+        const ops := function.operandsOf(listed[at]);
+        const v := ops[0];
+        if (v != none() && @cast<usize>(v) < extracts.len() && function.isBits(ops[1])
+          && function.constantOf(ops[1]).low < @cast<u64>(function.kindOf(v).elements)) {
+          extracts.asMutSlice()[@cast<usize>(v)] += 1;
+        }
+      }
+    }
+  }
+  changed := false;
+  for (b: usize = 0; b < blocks; b++) {
+    pos: usize = 0;
+    while (pos < function.block(b).instructions.len()) {
+      const id := function.block(b).instructions.asSlice()[pos];
+      const inst := function.instructionRef(id);
+      pos += 1;
+      if (inst.removed) { continue; }
+      if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+        const r := @cast<usize>(inst.result);
+        if (isVolatile || !inst.kind.isVector() || r >= extracts.len() || extracts.asSlice()[r] == 0
+          || extracts.asSlice()[r] != usesV.asSlice()[r]) { continue; }
+        const e := inst.kind.element();
+        const eb := @cast<u64>(e.storeSize());
+        const n := @cast<usize>(inst.kind.elements);
+        const addr := function.operandsOf(id)[0];
+        const place := inst.place;
+        const result := inst.result;
+        at := pos;
+        lanes := try Vec<u64>.withCapacity(a, n);
+        for (k: usize = 0; k < n; k++) {
+          lops: [1]u64 = { addr };
+          try lanes.push(try function.insertInstruction(b, at, Operation.Load { .offset = offset + @cast<u64>(k) * eb, .alignment = 1, .isVolatile = false }, e, lops[..], place));
+          at += 1;
+        }
+        // Each extract of the vector now names its lane's load.
+        found := Vec<usize>.new(a);
+        for (bb: usize = 0; bb < blocks; bb++) {
+          const ls := function.block(bb).instructions.asSlice();
+          for (j: usize = 0; j < ls.len; j++) {
+            const xi := function.instructionRef(ls[j]);
+            if (xi.removed) { continue; }
+            if let Operation.Extract = xi.operation {
+              if (function.operandsOf(ls[j])[0] == result) { try found.push(ls[j]); }
+            }
+          }
+        }
+        for (j: usize = 0; j < found.len(); j++) {
+          const xid := found.asSlice()[j];
+          const xres := function.instructionRef(xid).result;
+          const which := @cast<usize>(function.constantOf(function.operandsOf(xid)[1]).low);
+          _ := try function.replaceAllUses(xres, lanes.asSlice()[which]);
+          function.remove(xid);
+        }
+        function.remove(id);
+        pos = at;
+        changed = true;
+        continue;
+      }
+      if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+        const ops := function.operandsOf(id);
+        const value := ops[0];
+        const kind := function.kindOf(value);
+        if (isVolatile || !kind.isVector()) { continue; }
+        const n := @cast<usize>(kind.elements);
+        lanes := try Vec<u64>.withCapacity(a, n);
+        ok := true;
+        for (k: usize = 0; k < n && ok; k++) {
+          const x := laneValue(function, value, @cast<u64>(k));
+          if (x == none()) { ok = false; } else { try lanes.push(x); }
+        }
+        if (!ok) { continue; }
+        const addr := ops[1];
+        const place := inst.place;
+        const eb := @cast<u64>(kind.element().storeSize());
+        at := pos - 1;
+        for (k: usize = 0; k < n; k++) {
+          sops: [2]u64 = { lanes.asSlice()[k], addr };
+          _ := try function.insertInstruction(b, at, Operation.Store { .offset = offset + @cast<u64>(k) * eb, .alignment = 1, .isVolatile = false }, Kind.unit(), sops[..], place);
+          at += 1;
+        }
+        function.remove(id);
+        pos = at + 1;
+        changed = true;
+      }
+    }
+  }
+  if (changed) { function.sweep(); }
+  return .Ok(changed);
+}
+
+// Whether instruction `id` is a `Cast` `which` to `bits` wide.
+fn isCastTo(function: &SsaFunction, id: usize, which: Cast, form: Form, bits: u16) -> bool {
+  const inst := function.instructionRef(id);
+  if (inst.removed || inst.kind.isVector() || inst.kind.form != form || inst.kind.bits != bits) { return false; }
+  if let Operation.Cast { operation } = inst.operation { return operation == which; }
+  return false;
+}
+
+// A 64-bit load whose every use takes one 32-bit half, by a truncation or a shift right by 32
+// and a truncation, is two 32-bit loads (x86 is little-endian). A half used only as a float
+// bit pattern is loaded as that float. Copies of structs move 8 bytes at a time, so a field read
+// out of such a copy otherwise costs a shift and a move between register files. Answers whether
+// it changed any.
+pub fn narrowSplitLoads(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := function.allocator();
+  usesV := try function.useCounts();
+  const uses := usesV.asSlice();
+  const values := uses.len;
+  users := try Vec<Vec<usize>>.withCapacity(a, values);
+  for (i: usize = 0; i < values; i++) { try users.push(Vec<usize>.new(a)); }
+  any := false;
+  const blocks := function.blockCount();
+  for (b: usize = 0; b < blocks; b++) {
+    const listed := function.block(b).instructions.asSlice();
+    for (at: usize = 0; at < listed.len; at++) {
+      const inst := function.instructionRef(listed[at]);
+      if (inst.removed) { continue; }
+      keep := false;
+      match inst.operation {
+        Operation.Cast { operation } => { keep = operation == Cast.Trunc || operation == Cast.Bitcast; },
+        Operation.Binary { operation } => { keep = operation == Binary.LShr; },
+        Operation.Load { isVolatile, .. } => { any = any || (!isVolatile && !inst.kind.isVector() && inst.kind.form == Form.Integer && inst.kind.bits == 64); },
+        _ => {},
+      };
+      if (!keep) { continue; }
+      const x := function.operandsOf(listed[at])[0];
+      if (x != none() && @cast<usize>(x) < values) { try users.asMutSlice()[@cast<usize>(x)].push(listed[at]); }
+    }
+  }
+  if (!any) { return .Ok(false); }
+  changed := false;
+  halves := Vec<usize>.new(a);
+  which := Vec<u64>.new(a);
+  dead := Vec<usize>.new(a);
+  for (b: usize = 0; b < blocks; b++) {
+    pos: usize = 0;
+    while (pos < function.block(b).instructions.len()) {
+      const id := function.block(b).instructions.asSlice()[pos];
+      pos += 1;
+      const inst := function.instructionRef(id);
+      if (inst.removed || inst.kind.isVector() || inst.kind.form != Form.Integer || inst.kind.bits != 64) { continue; }
+      off: u64 = 0;
+      if let Operation.Load { offset, isVolatile, .. } = inst.operation {
+        if (isVolatile) { continue; }
+        off = offset;
+      } else {
+        continue;
+      }
+      const r := @cast<usize>(inst.result);
+      if (r >= values || uses[r] == 0 || users.asSlice()[r].len() != uses[r]) { continue; }
+      halves.clear(); which.clear(); dead.clear();
+      ok := true;
+      const direct := users.asSlice()[r].asSlice();
+      for (k: usize = 0; k < direct.len && ok; k++) {
+        const u := direct[k];
+        if (isCastTo(function, u, Cast.Trunc, Form.Integer, 32)) { try halves.push(u); try which.push(0); continue; }
+        const ui := function.instructionRef(u);
+        shift32 := false;
+        if let Operation.Binary { operation } = ui.operation {
+          const sops := function.operandsOf(u);
+          shift32 = operation == Binary.LShr && sops[0] == inst.result && function.isBits(sops[1]) && function.constantOf(sops[1]).low == 32;
+        }
+        if (!shift32) { ok = false; break; }
+        const s := @cast<usize>(ui.result);
+        if (s >= values || users.asSlice()[s].len() != uses[s]) { ok = false; break; }
+        const second := users.asSlice()[s].asSlice();
+        for (j: usize = 0; j < second.len; j++) {
+          if (!isCastTo(function, second[j], Cast.Trunc, Form.Integer, 32)) { ok = false; break; }
+          try halves.push(second[j]); try which.push(1);
+        }
+        try dead.push(u);
+      }
+      if (!ok || halves.len() == 0) { continue; }
+      const addr := function.operandsOf(id)[0];
+      const place := inst.place;
+      at := pos;
+      for (k: usize = 0; k < halves.len(); k++) {
+        const t := halves.asSlice()[k];
+        const tr := @cast<usize>(function.instructionRef(t).result);
+        lops: [1]u64 = { addr };
+        const lo := off + which.asSlice()[k] * 4;
+        // A half whose only use reads it as an f32 loads the float itself.
+        asFloat := tr < values && uses[tr] == 1 && users.asSlice()[tr].len() == 1
+          && isCastTo(function, users.asSlice()[tr].asSlice()[0], Cast.Bitcast, Form.Float, 32);
+        if (asFloat) {
+          const bc := users.asSlice()[tr].asSlice()[0];
+          const l := try function.insertInstruction(b, at, Operation.Load { .offset = lo, .alignment = 1, .isVolatile = false }, Kind.floating(32), lops[..], place);
+          const bcr := function.instructionRef(bc).result;
+          _ := try function.replaceAllUses(bcr, l);
+          function.remove(bc);
+        } else {
+          const l := try function.insertInstruction(b, at, Operation.Load { .offset = lo, .alignment = 1, .isVolatile = false }, Kind.integer(32), lops[..], place);
+          const trv := function.instructionRef(t).result;
+          _ := try function.replaceAllUses(trv, l);
+        }
+        at += 1;
+        function.remove(t);
+      }
+      for (k: usize = 0; k < dead.len(); k++) { function.remove(dead.asSlice()[k]); }
+      function.remove(id);
+      pos = at;
+      changed = true;
+    }
+  }
+  if (changed) { function.sweep(); }
+  return .Ok(changed);
+}
+
+// The value bits [p, p + w) of the or-tree `x` hold, when one term of the tree is exactly a value
+// of `w` bits zero-extended and shifted to `p` and no other term has a bit there; `none()`
+// otherwise. Terms are zero extensions, left shifts of them by constants, and constants.
+fn pieceAt(function: &SsaFunction, x: u64, p: u64, w: u64) -> u64 {
+  stack: [16]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+  depth: usize = 1;
+  stack[0] = x;
+  found: u64 = none();
+  seen: usize = 0;
+  while (depth > 0) {
+    depth -= 1;
+    const v := stack[depth];
+    seen += 1;
+    if (seen > 16) { return none(); }
+    if (function.isBits(v)) {
+      const c := function.constantOf(v).low;
+      if (w >= 64 || p >= 64) { if (c != 0) { return none(); } continue; }
+      if (((c >> p) & ((1u64 << w) - 1)) != 0) { return none(); }
+      continue;
+    }
+    const at := function.producerOf(v);
+    if (at == ~0usize) { return none(); }
+    const inst := function.instructionRef(at);
+    const ops := function.operandsOf(at);
+    term: u64 = none();
+    pos: u64 = 0;
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation == Binary.Or) {
+          if (depth + 2 > 16) { return none(); }
+          stack[depth] = ops[0]; stack[depth + 1] = ops[1]; depth += 2;
+          continue;
+        }
+        if (operation != Binary.Shl || !function.isBits(ops[1])) { return none(); }
+        pos = function.constantOf(ops[1]).low;
+        const z := function.producerOf(ops[0]);
+        if (z == ~0usize) { return none(); }
+        if let Operation.Cast { operation } = function.instructionRef(z).operation {
+          if (operation != Cast.ZExt) { return none(); }
+          term = function.operandsOf(z)[0];
+        } else {
+          return none();
+        }
+      },
+      Operation.Cast { operation } => {
+        if (operation != Cast.ZExt) { return none(); }
+        term = ops[0];
+      },
+      _ => { return none(); },
+    };
+    const tk := function.kindOf(term);
+    if (tk.isVector() || tk.form != Form.Integer) { return none(); }
+    const width := @cast<u64>(tk.bits);
+    if (pos == p && width == w) {
+      if (found != none()) { return none(); }
+      found = term;
+    } else if (pos < p + w && p < pos + width) {
+      return none();
+    }
+  }
+  return found;
+}
+
+// Folds a truncation of an or-tree, or of such a tree shifted right by a constant, to the term
+// that fills those bits, and a bitcast of a bitcast back to the original value. Values packed
+// into one integer, as an Option's payload or a struct copy is, then read out piece by piece,
+// keep their pieces in registers. Answers whether it changed any.
+pub fn foldPackedPieces(function: &mut SsaFunction) -> Result<bool, AllocError> {
+  changed := false;
+  const blocks := function.blockCount();
+  for (b: usize = 0; b < blocks; b++) {
+    const count := function.block(b).instructions.len();
+    for (at: usize = 0; at < count; at++) {
+      const id := function.block(b).instructions.asSlice()[at];
+      const inst := function.instructionRef(id);
+      if (inst.removed || inst.kind.isVector()) { continue; }
+      const result := inst.result;
+      const kind := inst.kind;
+      replacement: u64 = none();
+      if let Operation.Cast { operation } = inst.operation {
+        const x := function.operandsOf(id)[0];
+        if (operation == Cast.Bitcast) {
+          const pb := function.producerOf(x);
+          if (pb != ~0usize) {
+            if let Operation.Cast { operation } = function.instructionRef(pb).operation {
+              const y := function.operandsOf(pb)[0];
+              const yk := function.kindOf(y);
+              if (operation == Cast.Bitcast && yk.form == kind.form && yk.bits == kind.bits && yk.elements == kind.elements) { replacement = y; }
+            }
+          }
+        } else if (operation == Cast.Trunc && kind.form == Form.Integer && function.kindOf(x).bits <= 64) {
+          const w := @cast<u64>(kind.bits);
+          replacement = pieceAt(function, x, 0, w);
+          if (replacement == none()) {
+            const ps := function.producerOf(x);
+            if (ps != ~0usize) {
+              if let Operation.Binary { operation } = function.instructionRef(ps).operation {
+                const sops := function.operandsOf(ps);
+                if (operation == Binary.LShr && function.isBits(sops[1])) {
+                  replacement = pieceAt(function, sops[0], function.constantOf(sops[1]).low, w);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (replacement != none()) {
+        const rk := function.kindOf(replacement);
+        if (rk.form == kind.form && rk.bits == kind.bits && rk.elements == kind.elements) {
+          _ := try function.replaceAllUses(result, replacement);
+          changed = true;
+        }
+      }
+    }
+  }
+  return .Ok(changed);
 }
