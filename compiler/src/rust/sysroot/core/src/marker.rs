@@ -113,8 +113,6 @@ mod imp {
     /// A marker type which does not implement `Unpin`.
     pub struct PhantomPinned;
 
-    impl !Unpin for PhantomPinned {}
-
     impl Clone for PhantomPinned {
         #[inline]
         fn clone(&self) -> Self {
@@ -202,6 +200,11 @@ mod imp {
     impl<T: ?Sized> Unpin for *const T {}
     impl<T: ?Sized> Unpin for *mut T {}
 }
+
+// Negative impls are kept out of what rustc parses: it gates their syntax even when cfg'd out.
+#[cfg(vel_rustc)]
+#[path = "marker_neg_vel.rs"]
+mod neg_imp;
 
 #[cfg(vel_rustc)]
 pub use imp::{
