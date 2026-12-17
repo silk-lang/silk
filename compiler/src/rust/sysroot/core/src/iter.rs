@@ -625,9 +625,10 @@ pub trait Iterator {
         Self: Sized,
         F: FnMut(&Self::Item, &Self::Item) -> Ordering,
     {
+        // Like rustc, the last of several equally maximum elements is returned.
         self.reduce(|acc, item| match compare(&acc, &item) {
-            Ordering::Less => item,
-            Ordering::Equal | Ordering::Greater => acc,
+            Ordering::Less | Ordering::Equal => item,
+            Ordering::Greater => acc,
         })
     }
 
