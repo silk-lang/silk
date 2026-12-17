@@ -860,6 +860,16 @@ pub trait Iterator {
         }
         true
     }
+
+    #[inline]
+    fn is_sorted_by_key<F, K>(self, f: F) -> bool
+    where
+        Self: Sized,
+        F: FnMut(Self::Item) -> K,
+        K: PartialOrd,
+    {
+        self.map(f).is_sorted()
+    }
 }
 
 impl<I: Iterator + ?Sized> Iterator for &mut I {

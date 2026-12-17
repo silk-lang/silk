@@ -1480,6 +1480,18 @@ pub fn slice_contains<T: PartialEq>(s: &[T], x: &T) -> bool {
 }
 
 #[inline]
+pub fn slice_is_sorted_by<'a, T, F: FnMut(&'a T, &'a T) -> bool>(s: &'a [T], mut compare: F) -> bool {
+    let mut i = 1;
+    while i < s.len() {
+        if !compare(&s[i - 1], &s[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
 pub fn slice_starts_with<T: PartialEq>(s: &[T], needle: &[T]) -> bool {
     let n = needle.len();
     if s.len() < n {
@@ -1974,6 +1986,31 @@ impl<T> [T] {
         T: PartialEq,
     {
         slice_ends_with(self, needle)
+    }
+
+    #[inline]
+    pub fn is_sorted(&self) -> bool
+    where
+        T: PartialOrd,
+    {
+        slice_is_sorted_by(self, |a, b| a <= b)
+    }
+
+    #[inline]
+    pub fn is_sorted_by<'a, F>(&'a self, compare: F) -> bool
+    where
+        F: FnMut(&'a T, &'a T) -> bool,
+    {
+        slice_is_sorted_by(self, compare)
+    }
+
+    #[inline]
+    pub fn is_sorted_by_key<'a, F, K>(&'a self, f: F) -> bool
+    where
+        F: FnMut(&'a T) -> K,
+        K: PartialOrd,
+    {
+        self.iter().is_sorted_by_key(f)
     }
 
     #[inline]
