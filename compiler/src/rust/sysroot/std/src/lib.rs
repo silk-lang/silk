@@ -37,6 +37,7 @@ pub mod ffi;
 pub mod fmt {
     pub use alloc_crate::fmt::*;
 }
+mod float_math;
 pub mod fs;
 pub mod io;
 pub mod os;
