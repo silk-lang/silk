@@ -10,7 +10,7 @@ extern crate alloc as alloc_crate;
 pub use core::{
     any, arch, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future, hash,
     hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, pin, ptr, result,
-    task, u128, u16, u32, u64, u8, usize,
+    u128, u16, u32, u64, u8, usize,
 };
 
 #[cfg(vel_rustc)]
@@ -45,6 +45,10 @@ pub mod str {
 }
 pub mod sync;
 pub mod sys;
+pub mod task {
+    pub use alloc_crate::task::*;
+    pub use core::task::*;
+}
 pub mod test;
 pub mod thread;
 pub mod time;

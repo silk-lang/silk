@@ -18,6 +18,7 @@ use crate::vec::Vec;
 pub struct Box<T: ?Sized>(NonNull<T>);
 
 unsafe impl<T: Send + ?Sized> Send for Box<T> {}
+impl<T: ?Sized> core::marker::Unpin for Box<T> {}
 unsafe impl<T: Sync + ?Sized> Sync for Box<T> {}
 
 #[cfg(vel_rustc)]
@@ -581,5 +582,13 @@ impl fmt::Write for Box<dyn fmt::Write + '_> {
     #[inline]
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
         (**self).write_fmt(args)
+    }
+}
+
+impl<F: ?Sized + core::future::Future + core::marker::Unpin> core::future::Future for Box<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<Self::Output> {
+        F::poll(Pin::new(&mut *self), cx)
     }
 }

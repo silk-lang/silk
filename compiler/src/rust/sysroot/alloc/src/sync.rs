@@ -34,6 +34,7 @@ pub struct Arc<T: ?Sized> {
 
 unsafe impl<T: ?Sized + Sync + Send> Send for Arc<T> {}
 unsafe impl<T: ?Sized + Sync + Send> Sync for Arc<T> {}
+impl<T: ?Sized> core::marker::Unpin for Arc<T> {}
 
 pub struct Weak<T: ?Sized> {
     ptr: NonNull<ArcInner<T>>,

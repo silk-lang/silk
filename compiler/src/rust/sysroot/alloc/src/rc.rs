@@ -272,6 +272,8 @@ unsafe fn set_data_ptr<T: ?Sized, U>(mut ptr: *mut T, data: *mut U) -> *mut T {
     ptr
 }
 
+impl<T: ?Sized> core::marker::Unpin for Rc<T> {}
+
 impl<#[cfg_attr(vel_rustc, may_dangle)] T: ?Sized> Drop for Rc<T> {
     fn drop(&mut self) {
         unsafe {
