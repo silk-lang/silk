@@ -962,6 +962,326 @@ impl<'a, P: Pattern<'a>> Iterator for SplitN<'a, P> {
     }
 }
 
+impl<'a, P: Pattern<'a>> Split<'a, P> {
+    #[inline]
+    fn get_end(&mut self) -> Option<&'a str> {
+        if !self.finished {
+            self.finished = true;
+            if self.allow_trailing_empty || self.start < self.end {
+                return Some(unsafe {
+                    from_utf8_unchecked(&self.matcher.haystack().as_bytes()[self.start..self.end])
+                });
+            }
+        }
+        None
+    }
+}
+
+pub struct SplitTerminator<'a, P: Pattern<'a>> {
+    inner: Split<'a, P>,
+}
+
+impl<'a, P: Pattern<'a>> Iterator for SplitTerminator<'a, P> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        self.inner.next()
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitTerminator<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.inner.next_back()
+    }
+}
+impl<'a, P: Pattern<'a>> FusedIterator for SplitTerminator<'a, P> {}
+
+pub struct RSplitN<'a, P: Pattern<'a>> {
+    inner: Split<'a, P>,
+    count: usize,
+}
+
+impl<'a, P: Pattern<'a>> Iterator for RSplitN<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        match self.count {
+            0 => None,
+            1 => {
+                self.count = 0;
+                self.inner.get_end()
+            }
+            _ => {
+                self.count -= 1;
+                self.inner.next_back()
+            }
+        }
+    }
+}
+impl<'a, P: Pattern<'a>> FusedIterator for RSplitN<'a, P> where P::Searcher: ReverseSearcher<'a> {}
+
+pub struct SplitInclusive<'a, P: Pattern<'a>> {
+    inner: Split<'a, P>,
+}
+
+impl<'a, P: Pattern<'a>> Iterator for SplitInclusive<'a, P> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        if self.inner.finished {
+            return None;
+        }
+        let haystack = self.inner.matcher.haystack();
+        match self.inner.matcher.next_match() {
+            Some((_, b)) => {
+                let elt = unsafe { from_utf8_unchecked(&haystack.as_bytes()[self.inner.start..b]) };
+                self.inner.start = b;
+                Some(elt)
+            }
+            None => self.inner.get_end(),
+        }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitInclusive<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        if self.inner.finished {
+            return None;
+        }
+        if !self.inner.allow_trailing_empty {
+            self.inner.allow_trailing_empty = true;
+            match self.next_back() {
+                Some(elt) if !elt.is_empty() => return Some(elt),
+                _ => {
+                    if self.inner.finished {
+                        return None;
+                    }
+                }
+            }
+        }
+        let haystack = self.inner.matcher.haystack();
+        match self.inner.matcher.next_match_back() {
+            Some((_, b)) => {
+                let elt = unsafe { from_utf8_unchecked(&haystack.as_bytes()[b..self.inner.end]) };
+                self.inner.end = b;
+                Some(elt)
+            }
+            None => {
+                self.inner.finished = true;
+                Some(unsafe {
+                    from_utf8_unchecked(&haystack.as_bytes()[self.inner.start..self.inner.end])
+                })
+            }
+        }
+    }
+}
+impl<'a, P: Pattern<'a>> FusedIterator for SplitInclusive<'a, P> {}
+
+pub struct Matches<'a, P: Pattern<'a>> {
+    matcher: P::Searcher,
+}
+
+impl<'a, P: Pattern<'a>> Iterator for Matches<'a, P> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let haystack = self.matcher.haystack();
+        match self.matcher.next_match() {
+            Some((a, b)) => Some(unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) }),
+            None => None,
+        }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for Matches<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        let haystack = self.matcher.haystack();
+        match self.matcher.next_match_back() {
+            Some((a, b)) => Some(unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) }),
+            None => None,
+        }
+    }
+}
+impl<'a, P: Pattern<'a>> FusedIterator for Matches<'a, P> {}
+
+pub struct MatchIndices<'a, P: Pattern<'a>> {
+    matcher: P::Searcher,
+}
+
+impl<'a, P: Pattern<'a>> Iterator for MatchIndices<'a, P> {
+    type Item = (usize, &'a str);
+    #[inline]
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let haystack = self.matcher.haystack();
+        match self.matcher.next_match() {
+            Some((a, b)) => Some((a, unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) })),
+            None => None,
+        }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for MatchIndices<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        let haystack = self.matcher.haystack();
+        match self.matcher.next_match_back() {
+            Some((a, b)) => Some((a, unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) })),
+            None => None,
+        }
+    }
+}
+impl<'a, P: Pattern<'a>> FusedIterator for MatchIndices<'a, P> {}
+
+#[derive(Clone)]
+pub struct EscapeDebug<'a> {
+    chars: Chars<'a>,
+    cur: Option<crate::char::EscapeDebug>,
+}
+
+impl<'a> Iterator for EscapeDebug<'a> {
+    type Item = char;
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(cur) = &mut self.cur {
+                if let Some(c) = cur.next() {
+                    return Some(c);
+                }
+            }
+            match self.chars.next() {
+                Some(c) => self.cur = Some(crate::char::escape_debug(c)),
+                None => return None,
+            }
+        }
+    }
+}
+impl<'a> FusedIterator for EscapeDebug<'a> {}
+
+impl<'a> fmt::Display for EscapeDebug<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(cur) = &self.cur {
+            try_res!(fmt::Display::fmt(cur, f));
+        }
+        let mut chars = self.chars.clone();
+        while let Some(c) = chars.next() {
+            try_res!(fmt::Display::fmt(&crate::char::escape_debug(c), f));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> fmt::Debug for EscapeDebug<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapeDebug").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    chars: Chars<'a>,
+    cur: Option<crate::char::EscapeDefault>,
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(cur) = &mut self.cur {
+                if let Some(c) = cur.next() {
+                    return Some(c);
+                }
+            }
+            match self.chars.next() {
+                Some(c) => self.cur = Some(crate::char::escape_default(c)),
+                None => return None,
+            }
+        }
+    }
+}
+impl<'a> FusedIterator for EscapeDefault<'a> {}
+
+impl<'a> fmt::Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(cur) = &self.cur {
+            try_res!(fmt::Display::fmt(cur, f));
+        }
+        let mut chars = self.chars.clone();
+        while let Some(c) = chars.next() {
+            try_res!(fmt::Display::fmt(&crate::char::escape_default(c), f));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> fmt::Debug for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapeDefault").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct EscapeUnicode<'a> {
+    chars: Chars<'a>,
+    cur: Option<crate::char::EscapeUnicode>,
+}
+
+impl<'a> Iterator for EscapeUnicode<'a> {
+    type Item = char;
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(cur) = &mut self.cur {
+                if let Some(c) = cur.next() {
+                    return Some(c);
+                }
+            }
+            match self.chars.next() {
+                Some(c) => self.cur = Some(crate::char::escape_unicode(c)),
+                None => return None,
+            }
+        }
+    }
+}
+impl<'a> FusedIterator for EscapeUnicode<'a> {}
+
+impl<'a> fmt::Display for EscapeUnicode<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(cur) = &self.cur {
+            try_res!(fmt::Display::fmt(cur, f));
+        }
+        let mut chars = self.chars.clone();
+        while let Some(c) = chars.next() {
+            try_res!(fmt::Display::fmt(&crate::char::escape_unicode(c), f));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> fmt::Debug for EscapeUnicode<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapeUnicode").finish_non_exhaustive()
+    }
+}
+
 pub struct Lines<'a> {
     bytes: &'a [u8],
 }
@@ -1209,6 +1529,69 @@ pub fn str_splitn<'a, P: Pattern<'a>>(s: &'a str, n: usize, pat: P) -> SplitN<'a
     SplitN {
         inner: str_split(s, pat),
         count: n,
+    }
+}
+
+#[inline]
+pub fn str_split_terminator<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> SplitTerminator<'a, P> {
+    let mut inner = str_split(s, pat);
+    inner.allow_trailing_empty = false;
+    SplitTerminator { inner }
+}
+
+#[inline]
+pub fn str_rsplitn<'a, P: Pattern<'a>>(s: &'a str, n: usize, pat: P) -> RSplitN<'a, P>
+where
+    P::Searcher: ReverseSearcher<'a>,
+{
+    RSplitN {
+        inner: str_split(s, pat),
+        count: n,
+    }
+}
+
+#[inline]
+pub fn str_split_inclusive<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> SplitInclusive<'a, P> {
+    let mut inner = str_split(s, pat);
+    inner.allow_trailing_empty = false;
+    SplitInclusive { inner }
+}
+
+#[inline]
+pub fn str_matches<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> Matches<'a, P> {
+    Matches {
+        matcher: pat.into_searcher(s),
+    }
+}
+
+#[inline]
+pub fn str_match_indices<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> MatchIndices<'a, P> {
+    MatchIndices {
+        matcher: pat.into_searcher(s),
+    }
+}
+
+#[inline]
+pub fn str_escape_debug(s: &str) -> EscapeDebug<'_> {
+    EscapeDebug {
+        chars: str_chars(s),
+        cur: None,
+    }
+}
+
+#[inline]
+pub fn str_escape_default(s: &str) -> EscapeDefault<'_> {
+    EscapeDefault {
+        chars: str_chars(s),
+        cur: None,
+    }
+}
+
+#[inline]
+pub fn str_escape_unicode(s: &str) -> EscapeUnicode<'_> {
+    EscapeUnicode {
+        chars: str_chars(s),
+        cur: None,
     }
 }
 
@@ -1813,6 +2196,49 @@ impl str {
     #[inline]
     pub fn splitn<'a, P: Pattern<'a>>(&'a self, n: usize, pat: P) -> SplitN<'a, P> {
         str_splitn(self, n, pat)
+    }
+
+    #[inline]
+    pub fn split_terminator<'a, P: Pattern<'a>>(&'a self, pat: P) -> SplitTerminator<'a, P> {
+        str_split_terminator(self, pat)
+    }
+
+    #[inline]
+    pub fn rsplitn<'a, P: Pattern<'a>>(&'a self, n: usize, pat: P) -> RSplitN<'a, P>
+    where
+        P::Searcher: ReverseSearcher<'a>,
+    {
+        str_rsplitn(self, n, pat)
+    }
+
+    #[inline]
+    pub fn split_inclusive<'a, P: Pattern<'a>>(&'a self, pat: P) -> SplitInclusive<'a, P> {
+        str_split_inclusive(self, pat)
+    }
+
+    #[inline]
+    pub fn matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> Matches<'a, P> {
+        str_matches(self, pat)
+    }
+
+    #[inline]
+    pub fn match_indices<'a, P: Pattern<'a>>(&'a self, pat: P) -> MatchIndices<'a, P> {
+        str_match_indices(self, pat)
+    }
+
+    #[inline]
+    pub fn escape_debug(&self) -> EscapeDebug<'_> {
+        str_escape_debug(self)
+    }
+
+    #[inline]
+    pub fn escape_default(&self) -> EscapeDefault<'_> {
+        str_escape_default(self)
+    }
+
+    #[inline]
+    pub fn escape_unicode(&self) -> EscapeUnicode<'_> {
+        str_escape_unicode(self)
     }
 
     #[inline]
