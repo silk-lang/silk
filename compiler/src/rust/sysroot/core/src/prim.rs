@@ -1694,6 +1694,7 @@ mod vel_prim_impls {
         #[inline] pub const fn total_cmp(&self, other: &f32) -> Ordering { f32_total_cmp(*self, *other) }
         #[inline] pub const fn to_radians(self) -> f32 { self * (super::f32::consts::PI / 180.0) }
         #[inline] pub const fn to_degrees(self) -> f32 { self * (180.0 / super::f32::consts::PI) }
+        #[inline] pub const fn recip(self) -> f32 { 1.0 / self }
     }
 
     impl Copy for f64 {}
@@ -1771,6 +1772,7 @@ mod vel_prim_impls {
         #[inline] pub const fn total_cmp(&self, other: &f64) -> Ordering { f64_total_cmp(*self, *other) }
         #[inline] pub const fn to_radians(self) -> f64 { self * (super::f64::consts::PI / 180.0) }
         #[inline] pub const fn to_degrees(self) -> f64 { self * (180.0 / super::f64::consts::PI) }
+        #[inline] pub const fn recip(self) -> f64 { 1.0 / self }
     }
 
     // Raw pointer inherent methods
