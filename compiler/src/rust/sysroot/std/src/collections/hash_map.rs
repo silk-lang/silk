@@ -778,7 +778,7 @@ where
     }
 }
 
-impl<K, V, S> Drop for HashMap<K, V, S> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] K, #[cfg_attr(vel_rustc, may_dangle)] V, #[cfg_attr(vel_rustc, may_dangle)] S> Drop for HashMap<K, V, S> {
     fn drop(&mut self) {
         self.clear();
         if self.cap > 0 {
@@ -1247,7 +1247,7 @@ impl<K, V> ExactSizeIterator for IntoIter<K, V> {
 
 impl<K, V> FusedIterator for IntoIter<K, V> {}
 
-impl<K, V> Drop for IntoIter<K, V> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] K, #[cfg_attr(vel_rustc, may_dangle)] V> Drop for IntoIter<K, V> {
     fn drop(&mut self) {
         if self.rem > 0 && self.cap > 0 {
             unsafe {

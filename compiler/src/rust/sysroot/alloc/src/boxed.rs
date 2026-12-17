@@ -200,7 +200,7 @@ impl Box<dyn Any + Send + Sync> {
     }
 }
 
-impl<T: ?Sized> Drop for Box<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T: ?Sized> Drop for Box<T> {
     #[inline]
     fn drop(&mut self) {
         unsafe {

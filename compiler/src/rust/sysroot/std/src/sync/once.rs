@@ -309,7 +309,7 @@ impl<T> OnceLock<T> {
     }
 }
 
-impl<T> Drop for OnceLock<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for OnceLock<T> {
     fn drop(&mut self) {
         if self.is_initialized() {
             unsafe {

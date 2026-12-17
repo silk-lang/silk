@@ -1138,7 +1138,7 @@ unsafe fn drop_subtree<K, V>(node: NonNull<LeafNode<K, V>>) {
     }
 }
 
-impl<K, V> Drop for BTreeMap<K, V> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] K, #[cfg_attr(vel_rustc, may_dangle)] V> Drop for BTreeMap<K, V> {
     fn drop(&mut self) {
         self.clear();
     }

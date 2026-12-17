@@ -653,7 +653,7 @@ impl<T> VecDeque<T> {
     }
 }
 
-impl<T> Drop for VecDeque<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for VecDeque<T> {
     fn drop(&mut self) {
         struct DeallocDefer;
         let _d = DeallocDefer;

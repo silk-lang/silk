@@ -542,7 +542,7 @@ pub(crate) fn resolve_range<R: RangeBounds<usize>>(range: &R, len: usize) -> (us
     (start, end)
 }
 
-impl<T> Drop for Vec<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for Vec<T> {
     fn drop(&mut self) {
         if self.len != 0 {
             unsafe {
@@ -903,7 +903,7 @@ impl<T> ExactSizeIterator for IntoIter<T> {
 
 impl<T> FusedIterator for IntoIter<T> {}
 
-impl<T> Drop for IntoIter<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for IntoIter<T> {
     fn drop(&mut self) {
         struct DropDealloc<T> {
             buf: NonNull<u8>,

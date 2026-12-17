@@ -290,7 +290,7 @@ impl<T> RawVec<T> {
     }
 }
 
-impl<T> Drop for RawVec<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T> Drop for RawVec<T> {
     #[inline]
     fn drop(&mut self) {
         raw_dealloc_buf(self.ptr, self.cap, mem::size_of::<T>(), mem::align_of::<T>());

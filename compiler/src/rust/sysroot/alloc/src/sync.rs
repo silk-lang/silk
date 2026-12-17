@@ -309,7 +309,7 @@ unsafe fn set_data_ptr<T: ?Sized, U>(mut ptr: *mut T, data: *mut U) -> *mut T {
     ptr
 }
 
-impl<T: ?Sized> Drop for Arc<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T: ?Sized> Drop for Arc<T> {
     fn drop(&mut self) {
         if self.inner().strong.fetch_sub(1, AtomicOrdering::Release) != 1 {
             return;
@@ -613,7 +613,7 @@ impl<T> Default for Weak<T> {
     }
 }
 
-impl<T: ?Sized> Drop for Weak<T> {
+impl<#[cfg_attr(vel_rustc, may_dangle)] T: ?Sized> Drop for Weak<T> {
     fn drop(&mut self) {
         let inner = self.ptr.as_ptr();
         if is_dangling(inner) {
