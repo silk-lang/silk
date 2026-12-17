@@ -10,7 +10,7 @@
 //! - Pass 3 (Forward Conflict & Escape Scan): double `&mut` (`E0499`), `&` + `&mut` / read-while-mut
 //!   (`E0502`), move-while-borrowed (`E0505`), assign-while-borrowed (`E0506`), immutable borrow
 //!   as mutable (`E0596`), dangling local return (`E0515`), `StorageDead` / out-param escape
-//!   (`E0597`), and lifetime parameter mismatches (`E0623`), with multi-span diagnostic notes.
+//!   (`E0597`), and lifetime parameter mismatches ("lifetime may not live long enough"), with multi-span diagnostic notes.
 //! - Drop Elaboration + [`rust.mir_build.optimizeMirBody`] cleanup.
 import rust.ast as ast
 import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
@@ -51,6 +51,7 @@ import rust.types {
   ConstVal,
   ConstValKind,
   DefId,
+  ExistentialPredKind,
   GenericArg,
   GenericArgKind,
   GenericArgs,
@@ -4915,8 +4916,16 @@ fn tyLoanBound(typeck: &CrateTypeckResult, ty: TyId, depth: u32) -> u8 {
       return (inner > 1u8) ? inner : 1u8;
     },
     TyKind.Dynamic => {
-      if (n.region != REGION_STATIC) { return 2u8; }
       const preds := typeck.types.predListSlice(n.preds);
+      if (n.region != REGION_STATIC) {
+        staticTrait := false;
+        for (pi: usize = 0; pi < preds.len; pi++) {
+          if (preds[pi].kind == ExistentialPredKind.Trait && typeck.traitEnv.traitHasStaticBound(preds[pi].defId)) {
+            staticTrait = true;
+          }
+        }
+        if (!staticTrait) { return 2u8; }
+      }
       for (pi: usize = 0; pi < preds.len; pi++) {
         const pga := typeck.types.genericArgsSlice(preds[pi].args);
         for (i: usize = 0; i < pga.len; i++) {
@@ -5037,6 +5046,86 @@ fn collectOperandSourceLoans(
 /// Loans that must live for `'static` (rustc's `'static` outlives requirements): those an argument
 /// carries into a callee parameter whose declared type bounds every loan by `'static`, and those an
 /// unsizing cast puts into a `dyn Trait + 'static`.
+/// A value holding a borrow from a parameter with a non-`'static` lifetime must be `'static` here.
+fn reportParamLoansNeedingStatic(
+  typeck: &CrateTypeckResult,
+  loans: &[LoanInfo],
+  site: &[u64],
+  span: Span,
+  sink: &mut BorrowDiagSink,
+  diags: &mut DiagBag,
+) -> Result<bool, AllocError> {
+  for (w: usize = 0; w < site.len; w++) {
+    word := site[w];
+    while (word != 0u64) {
+      const bit := @cast<usize>(ctz64(word));
+      word &= (word - 1u64);
+      const li := w * 64usize + bit;
+      if (li >= loans.len) { break; }
+      const ln := loans[li];
+      if (ln.paramIdx == ~0u32 || ln.region == NO_REGION || ln.region == REGION_STATIC || ln.region == REGION_ERASED) { continue; }
+      const rk := typeck.types.region(ln.region).kind;
+      if (rk != RegionKind.EarlyParam && rk != RegionKind.LateBound) { continue; }
+      _ := try sink.emit(
+        diags, DiagCode.LifetimeMismatch, span, "lifetime may not live long enough", ln.borrowSpan,
+        "this usage requires that the parameter's lifetime outlives `'static`", Span.empty(), ""
+      );
+      return .Ok(true);
+    }
+  }
+  return .Ok(false);
+}
+
+/// Whether `ty` is a type parameter bounded by `'static` in the callee (`staticPs`).
+fn isStaticBoundParamTy(typeck: &CrateTypeckResult, ty: TyId, staticPs: &[u32]) -> bool {
+  if (ty == NO_TY || @cast<usize>(ty) >= typeck.types.len()) { return false; }
+  const n := typeck.types.node(ty);
+  if (n.kind != TyKind.Param) { return false; }
+  for (i: usize = 0; i < staticPs.len; i++) {
+    if (staticPs[i] == n.paramIndex) { return true; }
+  }
+  return false;
+}
+
+/// Marks in `out` the loans of `site` that a closure passed as `op` holds as by-reference captures:
+/// a call requiring such a closure to be `'static` reports them as `E0373`.
+fn markClosureCaptureLoans(body: &MirBody, loans: &[LoanInfo], op: &Operand, site: &[u64], out: &mut [u64]) -> Result<bool, AllocError> {
+  const ap := match operandPlace(op) {
+    .Some(p) => p,
+    .None => { return .Ok(false); },
+  };
+  if (ap.projLen != 0u32) { return .Ok(false); }
+  const bbs := body.basicBlocks.asSlice();
+  for (bi: usize = 0; bi < bbs.len; bi++) {
+    const sts := bbs[bi].statements.asSlice();
+    for (si: usize = 0; si < sts.len; si++) {
+      if let .Assign { place, rvalue } = &sts[si].kind {
+        if (place.local != ap.local || place.projLen != 0u32) { continue; }
+        if let .Aggregate { kind, opsStart, opsLen } = rvalue {
+          if (!Type.isVariant(kind, .Closure)) { continue; }
+          const ops := body.rvalueOperands(*opsStart, *opsLen);
+          for (oi: usize = 0; oi < ops.len; oi++) {
+            if let .Some(cp) = operandPlace(&ops[oi]) {
+              // A by-reference capture is a temporary borrow made for the closure.
+              if (cp.projLen != 0u32 || !body.locals.asSlice()[@cast<usize>(cp.local)].isTemp) { continue; }
+              for (li: usize = 0; li < loans.len; li++) {
+                const ln := loans[li];
+                if (!bitVecTest(site, li) || ln.borrowBb == NO_BB) { continue; }
+                const lst := body.basicBlocks.asSlice()[@cast<usize>(ln.borrowBb)].statements.asSlice();
+                if (@cast<usize>(ln.borrowStmt) >= lst.len) { continue; }
+                if let .Assign { place: lp, .. } = &lst[@cast<usize>(ln.borrowStmt)].kind {
+                  if (lp.local == cp.local && lp.projLen == 0u32) { bitVecSet(out, li); }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return .Ok(true);
+}
+
 fn collectStaticLoans(
   a: AllocRef,
   typeck: &CrateTypeckResult,
@@ -5044,10 +5133,15 @@ fn collectStaticLoans(
   body: &MirBody,
   tree: &mut PlaceTree,
   slotOrigins: &BitMatrix,
+  loans: &[LoanInfo],
   out: &mut [u64],
+  captureEscapes: &mut [u64],
+  sink: &mut BorrowDiagSink,
+  diags: &mut DiagBag,
 ) -> Result<bool, AllocError> {
   subScratch := Vec<PlaceId>.new(a);
   work := Vec<LocalId>.new(a);
+  site := try Vec<u64>.zeroed(a, out.len);
   const anns := body.annotatedLocals.asSlice();
   for (ni: usize = 0; ni < anns.len; ni++) {
     if (tyLoanBound(typeck, anns[ni].ty, 0u32) == 1u8) {
@@ -5062,7 +5156,10 @@ fn collectStaticLoans(
       if let .Assign { rvalue, .. } = &sts[si].kind {
         if let .Cast { kind, operand, ty } = rvalue {
           if (*kind == CastKind.Unsize && tyHasDynamic(typeck, *ty, 0u32) && tyLoanBound(typeck, *ty, 0u32) == 1u8) {
-            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, operand, &mut work, &mut subScratch, out);
+            bitVecClear(site.asMutSlice());
+            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, operand, &mut work, &mut subScratch, site.asMutSlice());
+            _ := try reportParamLoansNeedingStatic(typeck, loans, site.asSlice(), sts[si].span, sink, diags);
+            _ := bitVecUnion(out, site.asSlice());
           }
         }
       }
@@ -5073,9 +5170,14 @@ fn collectStaticLoans(
         if let .Some(fsig) = typeck.traitEnv.getFn(mc.defId) {
           const pTys := fsig.paramTys.asSlice();
           const argSl := args.asSlice();
+          const staticPs := fsig.generics.staticParams.asSlice();
           for (ai: usize = 0; ai < argSl.len && ai < pTys.len; ai++) {
-            if (tyLoanBound(typeck, pTys[ai], 0u32) != 1u8) { continue; }
-            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &argSl[ai], &mut work, &mut subScratch, out);
+            if (tyLoanBound(typeck, pTys[ai], 0u32) != 1u8 && !isStaticBoundParamTy(typeck, pTys[ai], staticPs)) { continue; }
+            bitVecClear(site.asMutSlice());
+            _ := try collectOperandSourceLoans(typeck, paramEnvId, body, tree, slotOrigins, &argSl[ai], &mut work, &mut subScratch, site.asMutSlice());
+            _ := try reportParamLoansNeedingStatic(typeck, loans, site.asSlice(), bbs[bi].terminator.span, sink, diags);
+            _ := bitVecUnion(out, site.asSlice());
+            _ := try markClosureCaptureLoans(body, loans, &argSl[ai], site.asSlice(), captureEscapes);
           }
         }
       }
@@ -6522,6 +6624,7 @@ fn scanBlockConflictsAndEscapes(
   laterUseSpans: &[Span],
   returnLoans: &[u64],
   staticLoans: &[u64],
+  captureEscapes: &[u64],
   bi: usize,
   isStaticOrConstItem: bool,
   kills: &OverwriteKills,
@@ -6602,6 +6705,14 @@ fn scanBlockConflictsAndEscapes(
               const ln := loans[li];
               if (ln.isLocal && ln.rootLocal == *lid && ln.kind != LoanKind.Fake) {
                 const isTemp := body.locals.asSlice()[@cast<usize>(*lid)].isTemp;
+                if (bitVecTest(captureEscapes, li)) {
+                  _ := try sink.emit(
+                    diags, DiagCode.ClosureMayOutliveFunction, ln.borrowSpan,
+                    "closure may outlive the current function, but it borrows a value owned by the current function",
+                    ln.borrowSpan, "value is borrowed here", Span.empty(), ""
+                  );
+                  continue;
+                }
                 _ := try sink.emit(
                   diags,
                   isTemp ? DiagCode.TemporaryDroppedWhileBorrowed : DiagCode.DoesNotLiveLongEnough,
@@ -6907,6 +7018,14 @@ fn scanBlockConflictsAndEscapes(
                 continue;
               }
               const isTemp := ln.rootLocal != NO_LOCAL && body.locals.asSlice()[@cast<usize>(ln.rootLocal)].isTemp;
+              if (bitVecTest(captureEscapes, li)) {
+                _ := try sink.emit(
+                  diags, DiagCode.ClosureMayOutliveFunction, ln.borrowSpan,
+                  "closure may outlive the current function, but it borrows a value owned by the current function",
+                  ln.borrowSpan, "value is borrowed here", Span.empty(), ""
+                );
+                continue;
+              }
               _ := try sink.emit(
                 diags,
                 isTemp ? DiagCode.TemporaryDroppedWhileBorrowed : DiagCode.DoesNotLiveLongEnough,
@@ -7076,8 +7195,11 @@ fn checkBodyNllBorrows(
   returnLoans := try Vec<u64>.zeroed(a, loanStride);
   _ := try collectFullSlotLoans(tree, RETURN_PLACE, &slotOrigins, returnLoans.asMutSlice(), &mut subScratch);
   staticLoans := try Vec<u64>.zeroed(a, loanStride);
+  captureEscapes := try Vec<u64>.zeroed(a, loanStride);
   if (nLoans > 0usize) {
-    _ := try collectStaticLoans(a, typeck, paramEnvId, body, tree, &slotOrigins, staticLoans.asMutSlice());
+    _ := try collectStaticLoans(
+      a, typeck, paramEnvId, body, tree, &slotOrigins, loans.asSlice(), staticLoans.asMutSlice(), captureEscapes.asMutSlice(), sink, diags
+    );
   }
 
   for (ri: usize = 0; ri < cfg.rpo.len(); ri++) {
@@ -7092,7 +7214,8 @@ fn checkBodyNllBorrows(
     _ := try scanBlockConflictsAndEscapes(
       a, typeck, paramEnvId, body, tree, loans.asSlice(), &stmtLoanMap,
       bbDropAction.asSlice(), &slotOrigins, slotHasOrigin.asSlice(), nonEmptyOriginSlots.asSlice(),
-      &actIn, &reachIn, laterUseSpans.asSlice(), returnLoans.asSlice(), staticLoans.asSlice(), bi, isStaticOrConstItem, &overwriteKills,
+      &actIn, &reachIn, laterUseSpans.asSlice(), returnLoans.asSlice(), staticLoans.asSlice(), captureEscapes.asSlice(), bi,
+      isStaticOrConstItem, &overwriteKills,
       &refs,
       stmtDeltaStart.asSlice(), stmtDeltaLen.asSlice(), deltaSlot.asSlice(), deltaNextBit.asSlice(),
       curAct.asMutSlice(), curReach.asMutSlice(), curLiveSlots.asMutSlice(), curLiveLoans.asMutSlice(),
