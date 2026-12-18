@@ -57,6 +57,28 @@ test suites and benchmark commands.
 
 ## Using `vel`
 
+### Start a project
+
+`vel init [directory]` creates a runnable `src/main.vel` and ignores `/.vel-cache/` in a new `.gitignore`. It works offline and defaults to the current directory. Existing ignore rules are left alone. Initialization refuses to overwrite an entry or initialize over `vel.toml` or `tasks.vel`.
+
+```sh
+vel init hello
+cd hello
+vel run  # Hello, Vel!
+```
+
+### Program entry
+
+In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. You can also write a fallible `effect fn main`. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
+
+```vel
+fn main() -> Result<i32, u8> {
+  return .Ok(0);
+}
+```
+
+The runtime executes a returned effect once. An integer success value becomes the exit status. Other successes, including void, exit with 0. An `.Err` or `fail` exits with 1.
+
 ### Compile a `.vel` program directly
 
 ```sh
