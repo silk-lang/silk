@@ -1,0 +1,149 @@
+# Workspaces, progress and watch mode
+
+A workspace lets you run several projects from one directory. A **member** is a
+project with its own working directory, targets, tasks and cache. A **module**
+is a source file reached through an import. Adding a member does not make its
+modules importable or run its tasks when a package imports it.
+
+## Try it in Vel
+
+From the repository root, using a [workspace-aware compiler](../README.md#building-vel):
+
+```sh
+vel build --backend=direct                 # compiler/.vel-cache/out/vel
+vel build --all -j 8                       # Compiler and LSP, sharing eight slots
+vel build -m lsp                           # lsp/.vel-cache/out/vel-lsp
+vel test -m compiler --target lang_tests   # One named suite
+vel run -m compiler -- --help              # Pass --help to the new executable
+vel task --list                            # Root tasks: publish and pin
+vel graph test --json                      # Inspect the five configured test jobs
+vel build --all --watch                    # Rebuild affected members on changes
+```
+
+Both ordinary builds use the invoking compiler. The LSP does not need to wait
+for a new compiler. The [release and bootstrap checks](../compiler/README.md)
+deliberately use different compilers at successive stages and remain separate.
+
+## Define a workspace
+
+Create `vel.work.toml` at the root. This example assumes four existing projects,
+a `generate` task in `schema/tasks.vel` and a `pack` task in `bundle/tasks.vel`.
+Member paths are relative to the workspace file. Use unique directories inside
+the workspace, without symlink aliases or crossing into another workspace.
+
+```toml
+version = 1
+
+[members]
+schema = "schema"
+api = "services/api"
+web = "web"
+bundle = "bundle"
+
+[defaults]
+build = ["api:build", "web:build"]
+test = ["api:test:unit", "web:test"]
+
+[needs]
+"api:build" = ["schema:task:generate"]
+"web:build" = ["schema:task:generate"]
+"bundle:task:pack" = ["api:build", "web:build"]
+```
+
+```sh
+vel graph task -m bundle pack              # Show prerequisites; execute nothing
+vel task -m bundle pack --name preview     # Only pack receives --name preview
+vel task -m schema --list                  # Inspect a member's custom tasks
+vel build -m api -m web --concurrency 2    # Repeat -m to select a subset
+```
+
+`pack` first runs `generate` once. The API and web builds can then overlap.
+Packaging waits for both. Selecting just `api` does not start `web` or `pack`.
+Declare actual prerequisites: a workspace job describes work that must finish,
+not the source import graph. Keep [package dependencies](package-build-plan.md)
+in `vel.toml` and target details in the member's `tasks.vel`.
+
+### Selection and ordering
+
+- Bare `build` and `test` use the matching `[defaults]` list at the workspace
+  root. Without a default, Vel falls back to a local project. In a member, bare
+  commands stay local. `-m` / `--member` and `--all` search upward for the nearest
+  workspace. There is no recursive search for projects.
+- `build --all` selects one default build per member. For tests, explicitly list
+  the desired suites in `[defaults].test`; there is no `test --all`. Use one
+  member for `--target`, `run` and `plan`. A `--cache-dir` override cannot span
+  multiple members.
+- `vel task` stays local unless you name members. Use `vel task -m api -m web lint`
+  if both define `lint`. Put runner options **before** the task name. Arguments
+  after it belong to the selected task, never to prerequisites.
+- Job IDs are `member:build[:target]`, `member:test[:target]` or `member:task:name`.
+  In `[needs]` a general build rule applies to every target, and named rules add
+  prerequisites. `run` uses build prerequisites. `plan`, help and listing skip
+  prerequisites. The graph command reads declarations without evaluating project
+  code. A target marked unverified may not exist until the member is evaluated.
+- `vel plan -m api` produces a normal member build request for `vel compile`, not
+  a workspace graph. Build generated inputs first. Replaying a request never
+  discovers a workspace or executes tasks.
+
+Identical invocations share a job. Cycles report the dependency chain. By default
+Vel runs at most two jobs at once, sharing up to eight available CPU slots. Set
+`--concurrency N` to cap active jobs and `-j N` / `--jobs N` to set the total
+compiler budget. `-j 1` is serial. External tools can use their own threads.
+Jobs in one member run serially; `run` and tasks without declared outputs run
+exclusively within the scheduler. A failure blocks dependents but lets independent
+work finish. `--fail-fast` stops launching new jobs after a failure.
+
+## Generated files and task caching
+
+Builds and tests reuse their existing compiler, step and test caches. To skip a
+deterministic custom task, add metadata to `vel.work.toml`. Paths here are relative
+to the **member**, not the workspace. An input directory includes its contents.
+
+```toml
+[jobs."schema:task:generate"]
+inputs = ["schema.json", "templates/"]
+outputs = ["generated/api.vel", "generated/web.vel"]
+env = ["SCHEMA_MODE"]
+cache = true
+watch = true
+```
+
+Declare every input, environment key and output file. Give shared outputs one
+producer and connect consumers directly to it with `[needs]`. Vel checks declared
+paths for conflicts; it cannot predict arbitrary writes inside callbacks.
+
+`cache = true` permits a skip, not a guarantee. A hit requires matching arguments,
+compiler and task code, observed imports, declared inputs, environment, upstream
+outputs and existing output contents. Missing or changed outputs require a rerun;
+the cache does not restore files. A task that submits a target, leaves observation
+incomplete or performs undeclared observed writes is not eligible. Don't opt in
+tasks with side effects or untracked external state. `publish` and `pin` are
+never eligible for task caching or automatic repetition.
+
+## Progress and watch
+
+Progress goes to stderr. `--progress=auto` uses a live display on supported
+terminals and plain summaries in logs. Use `--progress=plain` to avoid redraws,
+`--progress=off` to suppress progress but keep diagnostics, or `--trace` for
+compiler details. Program and task stdout remain on stdout. JSON or TAP test
+output requires a single job.
+
+`vel build --watch` and `vel test --watch` run immediately, then wait for edits.
+The supervisor keeps paths, file metadata and job ownership, not a resident
+compiler, source buffers or compiler IR. Workers exit between builds. Directory
+notifications on macOS and Linux wake the watcher; periodic checks of the recorded
+paths catch missed events. The watcher doesn't crawl the repository.
+
+Watch covers active imports, reached package manifests, task helpers, observed
+configuration and step inputs, and observed native dependencies. The default test
+runner reports observed file and directory reads, including cached tests. File
+reads inside arbitrary subprocesses, custom runners or foreign code are not
+automatically visible. Declare extra inputs under `[jobs."member:build"]` or
+`[jobs."member:test"]` for the exact selected job. Restart to pick up environment
+changes. A custom task in the prerequisite chain requires `watch = true` and
+declared inputs; there is no standalone `task --watch` or `run --watch`.
+
+Edits are grouped into a rebuild. A shared input wakes its owners and affected
+consumers. Creating a missing import or a competing `foo.vel` / `foo/mod.vel`
+also counts. After an error, fix the file without restarting the watcher. Edits
+to `vel.work.toml` replan the workspace. Press Ctrl-C to stop.
