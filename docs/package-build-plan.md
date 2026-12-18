@@ -3,7 +3,8 @@
 **The manifest says where code lives. A task says what to build. Imports decide what is reached.**
 
 This document covers local path dependencies, `std.build` targets and replayable build requests.
-It does not cover fetching packages, Git pins, registries, workspaces or version solving.
+For scheduling jobs across projects without changing package resolution, see [Workspaces](workspaces.md).
+Fetching packages, Git pins, registries and version solving are outside this guide.
 For a runnable project, see [the package example](../examples/packages/app/tasks.vel) and
 [its commands](../README.md#local-packages).
 

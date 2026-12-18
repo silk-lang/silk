@@ -40,6 +40,19 @@ The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/releas
 
 ## Building `vel`
 
+For a development build, run `vel build --backend=direct` from the repository
+root. The compiler lands at `compiler/.vel-cache/out/vel`. Add `--all` to build
+`lsp/.vel-cache/out/vel-lsp` too. If your installed compiler predates workspaces,
+build the new CLI once from the root without relying on workspace support:
+
+```sh
+mkdir -p build
+tools/build-stage1.sh vel build/vel
+./build/vel build --all --backend=direct --stdlib stdlib
+```
+
+### Release build
+
 Vel builds itself. On Linux x86-64 or Apple Silicon macOS, install Clang
 and LLVM, then run these commands from the repository root.
 
@@ -132,6 +145,24 @@ vel task <name>   # Run a named task (pass task args directly)
 ```
 
 For LLVM link-time optimization, use `vel build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `vel compile` can replay them.
+
+### Workspaces
+
+A [workspace](docs/workspaces.md) names projects in `vel.work.toml`. Each member
+keeps its own `tasks.vel`, working directory, outputs and cache. From this repo:
+
+```sh
+vel graph build --all                       # Inspect jobs without running tasks
+vel build --all -j 8                        # Share eight workers across builds
+vel test -m compiler --target lang_tests    # Run one suite
+vel task -m compiler --list                 # List the member's custom tasks
+vel run -m compiler -- --help               # Run the newly built compiler
+vel build --all --watch                     # Rebuild on input changes
+```
+
+Use `vel task -m <member> <name> [args...]` to run a member task. Without `-m`,
+`vel task` stays local. Progress goes to stderr; use `--progress=plain` for logs
+or `--progress=off` to suppress it without hiding diagnostics.
 
 ### Local packages
 

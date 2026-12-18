@@ -1,0 +1,288 @@
+import lang.build_events as Events
+import lang.workspace_types { Job, Plan }
+import std.cli.progress { Display, Style }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs
+import std.io
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as os
+import std.path
+import std.text { eq, findByte, parseU64 }
+
+fn field<'a>(line: str<'a>, pos: &mut usize) -> str<'a> {
+  start := *pos;
+  if let .Some(end) = findByte(line, '\t', start) {
+    *pos = end + 1;
+    return line[start..end];
+  }
+  *pos = line.len;
+  return line[start..];
+}
+
+fn count(out: &mut ByteBuf, amount: usize, suffix: str) -> Result<bool, AllocError> {
+  try out.pushU64(@cast<u64>(amount));
+  return out.pushStr(suffix);
+}
+
+owned struct Details {
+  phase: ByteBuf,
+  artifact: ByteBuf,
+  checked: bool,
+  hit: bool,
+}
+
+impl Details {
+  fn accept(self: &mut Self, line: str) -> Result<bool, AllocError> {
+    pos: usize = 0;
+    if let .None = parseU64(field(line, &mut pos)) { return .Ok(false); }
+    kind := field(line, &mut pos);
+    value := field(line, &mut pos);
+    if (eq(kind, "artifact")) {
+      self.artifact.clear();
+      pathText := field(line, &mut pos);
+      self.checked = pathText.len == 0;
+      return Events.label(&mut self.artifact, pathText);
+    }
+    if (eq(kind, "modules")) {
+      done := match parseU64(value) { .Some(num) => num, .None => { return .Ok(false); } };
+      total := match parseU64(field(line, &mut pos)) { .Some(num) => num, .None => { return .Ok(false); } };
+      reused := match parseU64(field(line, &mut pos)) { .Some(num) => num, .None => { return .Ok(false); } };
+      self.phase.clear();
+      return Events.moduleLabel(&mut self.phase, done, total, reused);
+    }
+    if (eq(kind, "cached")) self.hit = true;
+    else if (eq(kind, "complete")) {
+      self.phase.clear();
+      return self.phase.pushStr("finishing");
+    }
+    else if (!eq(kind, "phase")) return .Ok(false);
+    else if (eq(value, "target")) self.hit = false;
+    self.phase.clear();
+    return Events.label(&mut self.phase, value);
+  }
+}
+
+owned struct Row {
+  id: ByteBuf,
+  file: ByteBuf,
+  pending: ByteBuf,
+  details: Details,
+  declared: ByteBuf,
+  start: u64,
+  fd: i32,
+  running: bool,
+  build: bool,
+}
+
+impl Row {
+  fn new(alloc: AllocRef, job: &Job) -> Result<Self, AllocError> {
+    id := ByteBuf.new(alloc);
+    try Events.label(&mut id, job.id.asStr());
+    declared := ByteBuf.new(alloc);
+    if (job.verb.eqStr("task") && job.outputs.len() > 0) {
+      declared = try path.join(alloc, job.cwd.asStr(), job.outputs.asSlice()[0].asStr());
+    }
+    return .Ok(Row {
+      .id = id, .file = ByteBuf.new(alloc), .pending = ByteBuf.new(alloc), .declared = declared,
+      .details = Details { .phase = ByteBuf.new(alloc), .artifact = ByteBuf.new(alloc) },
+      .fd = -1, .build = job.verb.eqStr("build"),
+    });
+  }
+
+  fn close(self: &mut Self) {
+    if (self.fd >= 0) {
+      _ := unsafe { os.close(self.fd) };
+      self.fd = -1;
+    }
+  }
+
+  fn read(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.file.isEmpty()) return .Ok(false);
+    if (self.fd < 0) {
+      file := try self.file.asCStr();
+      self.fd = unsafe { os.open(file, os.O_RDONLY | os.O_CLOEXEC, 0) };
+      if (self.fd < 0) return .Ok(false);
+    }
+    chunk: [4096]u8 = {};
+    while (true) {
+      amount := unsafe { os.read(self.fd, @cast<*void>(&mut chunk[0]), 4096) };
+      if (amount <= 0) break;
+      bytes := chunk[..@cast<usize>(amount)];
+      pos: usize = 0;
+      while (pos < bytes.len) {
+        end := match findByte(bytes, '\n', pos) { .Some(idx) => idx, .None => bytes.len };
+        if (self.pending.len() < 8192) try self.pending.pushBytes(bytes[pos..end]);
+        if (end < bytes.len) {
+          record := self.pending.asStr();
+          if (record.len < 8192) try self.details.accept(record);
+          self.pending.clear();
+        }
+        pos = end + 1;
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn report(self: &Self, alloc: AllocRef, status: i32, cached: bool) -> Result<bool, AllocError> {
+    line := ByteBuf.new(alloc);
+    if (status != 0) try line.pushStr("Failed ");
+    else if (self.details.checked) try line.pushStr("Checked ");
+    else try line.pushStr(cached ? "Cached " : "Built ");
+    try line.pushStr(self.id.asStr());
+    if (status != 0) {
+      try line.pushStr(" (exit ");
+      try line.pushI64(@cast<i64>(status));
+      try line.push(')');
+    } else if (!self.details.artifact.isEmpty()) {
+      try line.pushStr(" → ");
+      try line.pushStr(self.details.artifact.asStr());
+    } else if (!self.declared.isEmpty() && fs.exists(alloc, self.declared.asStr())) {
+      try line.pushStr(" → ");
+      try Events.label(&mut line, self.declared.asStr());
+    }
+    try Events.elapsed(&mut line, self.start, os.monotonicNowNs());
+    io.eprintln(line.asStr());
+    return .Ok(true);
+  }
+}
+
+pub owned struct BuildDisplay {
+  alloc: AllocRef,
+  style: Style,
+  rows: Vec<Row>,
+  line: ByteBuf,
+  startNs: u64,
+  lastNs: u64,
+  total: usize,
+  running: usize,
+  built: usize,
+  cached: usize,
+  failed: usize,
+  skipped: usize,
+  drawn: usize,
+}
+
+impl Drop for BuildDisplay {
+  fn drop(self: &mut Self) {
+    self.clear();
+    for (index: usize = 0; index < self.rows.len(); index++) {
+      self.rows.asMutSlice()[index].close();
+    }
+  }
+}
+
+impl BuildDisplay {
+  pub fn new(alloc: AllocRef, mode: str, plan: &Plan, dirty: &[bool]) -> Result<Self, AllocError> {
+    rows := Vec<Row>.new(alloc);
+    total: usize = 0;
+    for (index: usize = 0; index < plan.jobs.len(); index++) {
+      try rows.push(try Row.new(alloc, &plan.jobs.asSlice()[index]));
+      if (dirty.len == 0 || dirty[index]) total++;
+    }
+    return .Ok(BuildDisplay {
+      .alloc = alloc, .style = Events.style(alloc, mode), .rows = rows,
+      .line = ByteBuf.new(alloc), .startNs = os.monotonicNowNs(), .total = total,
+    });
+  }
+
+  pub fn start(self: &mut Self, index: usize, eventPath: str) {
+    row := &mut self.rows.asMutSlice()[index];
+    row.start = os.monotonicNowNs();
+    row.running = true;
+    self.running++;
+    if (self.style.display != Display.Off) { _ := row.file.pushStr(eventPath); }
+  }
+
+  pub fn clear(self: &mut Self) {
+    while (self.drawn > 0) {
+      io.eprint("\r\x1b[2K");
+      self.drawn--;
+      if (self.drawn > 0) io.eprint("\x1b[A");
+    }
+  }
+
+  fn render(self: &mut Self, now: u64) -> Result<bool, AllocError> {
+    size := Events.terminalSize();
+    done := self.built + self.cached + self.failed + self.skipped;
+    self.line.clear();
+    try self.line.pushStr("Building ");
+    try count(&mut self.line, done, "/");
+    try count(&mut self.line, self.total, " done");
+    if (size.cols >= 60) {
+      try self.line.pushStr(" · ");
+      try count(&mut self.line, self.running, " running · ");
+      try count(&mut self.line, self.total - done - self.running, " waiting");
+    }
+    try Events.elapsed(&mut self.line, self.startNs, now);
+    self.clear();
+    Events.draw(self.line.asStr(), size.cols, self.style.color);
+    self.drawn = 1;
+    if (size.cols < 60) return .Ok(true);
+    for (index: usize = 0; index < self.rows.len(); index++) {
+      if (self.drawn >= size.rows || self.drawn >= 5) break;
+      row := &mut self.rows.asMutSlice()[index];
+      if (!row.running) continue;
+      try row.read();
+      self.line.clear();
+      try self.line.pushStr("  ");
+      try self.line.pushStr(row.id.asStr());
+      try self.line.pushStr("  ");
+      try self.line.pushStr(row.details.phase.isEmpty() ? "starting" : row.details.phase.asStr());
+      io.eprint("\n");
+      Events.draw(self.line.asStr(), size.cols, false);
+      self.drawn++;
+    }
+    return .Ok(true);
+  }
+
+  pub fn tick(self: &mut Self) {
+    if (self.style.display != Display.Live || self.running == 0) return;
+    now := os.monotonicNowNs();
+    if (self.lastNs != 0 && now - self.lastNs < self.style.intervalNs) return;
+    self.lastNs = now;
+    _ := self.render(now);
+  }
+
+  pub fn finish(self: &mut Self, index: usize, status: i32, cached: bool) {
+    self.clear();
+    row := &mut self.rows.asMutSlice()[index];
+    _ := row.read();
+    row.close();
+    row.running = false;
+    self.running--;
+    hit := cached || (row.build && row.details.hit && !row.details.artifact.isEmpty());
+    if (status != 0) self.failed++;
+    else if (hit) self.cached++;
+    else self.built++;
+    if (status != 0 || self.style.display != Display.Off) { _ := row.report(self.alloc, status, hit); }
+  }
+
+  pub fn blocked(self: &mut Self, index: usize) {
+    self.clear();
+    self.skipped++;
+    io.eprint("Blocked ");
+    io.eprintln(self.rows.asSlice()[index].id.asStr());
+  }
+
+  fn totals(self: &mut Self) -> Result<bool, AllocError> {
+    self.line.clear();
+    try self.line.pushStr("Built ");
+    try count(&mut self.line, self.built, " · Cached ");
+    try count(&mut self.line, self.cached, " · Failed ");
+    try count(&mut self.line, self.failed, "");
+    if (self.skipped != 0) {
+      try self.line.pushStr(" · Blocked ");
+      try count(&mut self.line, self.skipped, "");
+    }
+    try Events.elapsed(&mut self.line, self.startNs, os.monotonicNowNs());
+    io.eprintln(self.line.asStr());
+    return .Ok(true);
+  }
+
+  pub fn summary(self: &mut Self) {
+    self.clear();
+    if (self.total > 1 && self.style.display != Display.Off) { _ := self.totals(); }
+  }
+}
