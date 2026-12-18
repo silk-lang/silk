@@ -122,8 +122,14 @@ never eligible for task caching or automatic repetition.
 
 ## Progress and watch
 
-Progress goes to stderr. `--progress=auto` uses a live display on supported
-terminals and plain summaries in logs. Use `--progress=plain` to avoid redraws,
+Progress goes to stderr. `--progress=auto` shows active jobs, queued work and
+elapsed time on supported terminals. Each progress bar measures modules processed
+for that job, not total build time. Linking can still take time after 100%.
+Reused modules came from the incremental cache; a fully cached build reports how
+many modules Vel verified without compiling. Artifact paths under the current
+directory are relative in the terminal and absolute in plain logs.
+
+Use `--progress=plain` to avoid redraws (automatic when redirecting stderr),
 `--progress=off` to suppress progress but keep diagnostics, or `--trace` for
 compiler details. Program and task stdout remain on stdout. JSON or TAP test
 output requires a single job.
