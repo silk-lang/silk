@@ -43,6 +43,45 @@ Semantic passed 10/10 and driver passed 149/149. Backend (190/191), C (291/292) 
 
 Use the corpus branch `julia/jolly-volta-kz07zt-corpora` at `cf6ab9a`. Its scripts assume `/tmp/claude-0/s/420029379242/scratchpad`. Create the output directories first, with enough space for linked binaries. Use one corpus run per output directory. Discard cached `v-<hash>*` results after any environmental failure. The runtime corpus compares output and exit status. The negative programs compare acceptance and error codes, so matching these sets does not establish exact diagnostic or language parity.
 
+## Continuation: generic static opaque returns
+
+`codex/rust-static-opaque-bounds` continues from `fa46c31`. The `unw/r3/lt5.rs`
+case now reports E0310 during type checking, including when the function is never
+instantiated. Hidden type parameters must satisfy the opaque return's static
+bound. Generic environments retain inherited static and named outlives bounds;
+transitive lifetime proofs terminate on cycles. Input reference and ADT
+well-formedness, compound where bounds and static supertraits supply implied
+proofs. Closure signatures are kept separate from their captured fields.
+
+One allocation-checked typechecker regression shares parsing and resolution
+across negative cases and valid explicit, inherited and implied bounds. Local
+comparisons against rustc 1.100.0 matched acceptance and error-code lists for 27
+focused programs. These checks do not establish complete lifetime parity.
+
+Validation on the continuation branch: strict Direct and LLVM O2 compiler builds,
+Rust units 115/115 with allocation checks and no cache, and the complete Rust
+conformance/differential module 179/179. The differential programs run Direct and
+LLVM at O0/O2. Formatting and `git diff --check` passed; `compiler/src/c/` is
+unchanged. This host initially lacked Clang, causing driver fail-step 106 (missing
+assembly output). With Clang/LLD 19 on PATH, that test passed without changes.
+The pinned-crate benchmarks and the larger external corpora were not rerun for
+this lifetime-only change.
+
+The associated-constant issue remains reproducible with:
+
+```rust
+trait C { const A: usize; const B: usize = Self::A + 1; }
+impl<T> C for Vec<T> { const A: usize = 7; }
+const N: usize = <Vec<u8> as C>::B;
+fn main() { let a = [0u8; N]; println!("{}", a.len()); }
+```
+
+Vel emits E0080 (`constant needs impl selection`); rustc accepts it. The
+`NeedsInstance` retry is in `mono.ensureInstConst`, while free-constant evaluation
+in typeck reports the error immediately and array lengths can be evaluated during
+item lowering. Fix the phase boundary before changing the AST evaluator's impl
+matching; a name-based fallback would bypass generic impl selection.
+
 ## Remaining work
 
 - The reference toolchain here is rustc 1.100.0. Vel's own version banner still reports `1.85.0 (vel-rust)`, as asserted by its driver tests.
@@ -50,7 +89,7 @@ Use the corpus branch `julia/jolly-volta-kz07zt-corpora` at `cf6ab9a`. Its scrip
 - Check switch-edge initialization effects for partially moved `Option<String>` in `unw/co/sz2.rs`. The `f12` future is 88 bytes under Vel and 64 under rustc. The other sizes in that program matched. Review the saved locals and no-op drops before changing layout.
 - Investigate trait default constants reading overridden associated constants in generic impls. Using the default `const B: usize = Self::A + 1` from an impl for `Vec<T>` in a free constant still produces E0080 at type checking. Check both free constants and array lengths.
 - Verify nested guarded or-patterns, closure capture precision, inferred borrowing `Vec<Box<dyn Fn()>>`, two-phase borrows with captures, and closure kinds constrained by the expected bound.
-- Reject `fn f<T>(v: T) -> impl Sized + 'static { v }` with E0310 as in `unw/r3/lt5.rs` and check Send diagnostics when there are other type errors. Complete async closures with lending calls, AsyncFnMut mutation and AsyncFnOnce by-move bodies.
+- Check Send diagnostics when there are other type errors. Complete async closures with lending calls, AsyncFnMut mutation and AsyncFnOnce by-move bodies.
 - Compare remaining const destructor and panic diagnostics, follow-on diagnostics after E0554, dead fields, unused assignments and unused must-use values.
 - Panic backtraces, standard library panic locations, specialized slice panic text and diagnostic paths still differ. The Darwin object paths have only been type-checked.
 
