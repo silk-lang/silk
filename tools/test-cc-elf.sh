@@ -62,7 +62,8 @@ for be in direct llvm; do
   cc -std=gnu99 -O0 -fsigned-char -funsigned-char main.c empty.o -o probe 2>log
   test ! -s log || { cat log; exit 1; }
   ./probe
-  test -p fifo && test -p fifo2
+  test -p fifo
+  test -p fifo2
   unlink fifo
   unlink fifo2
   cc -std=gnu99 -O0 -funsigned-char -fsigned-char main.c empty.o -o probe
@@ -73,7 +74,8 @@ for be in direct llvm; do
   unlink fifo2
   cc entry.o library.a -Wl,--gc-sections,--no-gc-sections -o all
   nm all | grep -q ' T unused$'
-  cc entry.o library.a dead.o -Wl,--gc-sections -o live
+  cc entry.o library.a dead.o -Wl,--gc-sections -o live 2>log
+  test ! -s log || { cat log; exit 1; }
   ./live
   nm live > symbols
   grep -q ' T retained$' symbols
