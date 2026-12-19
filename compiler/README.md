@@ -95,6 +95,22 @@ VEL_EXE="$vel" "$vel" test --stdlib stdlib --root compiler/src \
 "$vel" --stdlib stdlib --root lsp -o "$(dirname "$vel")/vel-lsp" lsp/main.vel
 ```
 
+### C and ELF integration
+
+On Linux x86-64, run `tools/test-cc-elf.sh "$vel"` with Clang, LLD,
+LLVM tools (including `llvm-dwarfdump`) and binutils on PATH. The check
+uses both C backends, creates two FIFOs in a temporary directory, and
+checks section collection, archive inputs, debug address lookup and
+diagnostics from an unsuccessful link.
+
+Plain C `char` follows the target unless overridden by `-fsigned-char`
+or `-funsigned-char`. The last override wins. For ELF executables,
+`-Wl,--gc-sections` traces input sections from the entry point, startup
+and shutdown arrays and retained sections. Collection works at input
+section granularity. Functions sharing a single text section stay
+together. `-Wl,--no-gc-sections` disables collection. Uncompressed
+DWARF sections in linked objects are kept without repeating `-g`.
+
 ## Benchmarks
 
 BenchVel runs 30 incremental build scenarios. Its executable contains the driver

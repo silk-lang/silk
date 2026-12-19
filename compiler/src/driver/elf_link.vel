@@ -6,7 +6,6 @@
 //! built-in glibc 2.28 / `libgcc_s.so.1` virtual DSOs into a directly runnable Linux x86-64 PIE
 //! executable (`ET_DYN` with `PT_INTERP`) or shared library (`ET_DYN`) — with zero `clang` or
 //! `ld.lld` invocation for pure Vel builds.
-import backend.dwarf_link as dwarf_link
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_encode as enc
 import backend.x86_object as x86_object
@@ -18,7 +17,6 @@ pub import driver.elf_input { ElfLinkError, LinkError }
 import driver.elf_input {
   ArchiveIndex,
   ArchiveMember,
-  DebugReloc,
   DebugSection,
   DynamicExport,
   InputReloc,
@@ -67,6 +65,7 @@ pub owned struct LinkOptions {
   /// Enable incremental-ready PIE layout (fixed-slot call thunks + 2x segment headroom +
   /// emitted [`IncrementalState`] for in-place `pwrite` patching on subsequent dev builds).
   pub incremental: bool,
+  pub gcSections: bool,
   /// Precompiled `.o` object file paths.
   pub objects: Vec<ByteBuf>,
   /// Static archive (`.a`) file paths.
@@ -88,6 +87,7 @@ impl LinkOptions {
       .shared = false,
       .includeStart = true,
       .incremental = false,
+      .gcSections = false,
       .objects = Vec<ByteBuf>.new(a),
       .archives = Vec<ByteBuf>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
@@ -313,6 +313,7 @@ pub owned struct LinkOutput {
 
 // ---- Internal Linker Data Structures ----
 enum SymState : u8 {
+  Discarded,
   Undefined,
   Defined,
   Common,
@@ -977,7 +978,7 @@ fn loadSharedOrArchivePath(
   };
   const data := raw.asBytes();
   // Check archive magic `!<arch>\n` or `!<thin>\n`.
-  if (data.len >= 8 && data[0] == 33 && data[1] == 60) {
+  if (elf_input.hasArchiveMagic(data)) {
     arch := try elf_input.parseArchive(a, data, pathBytes, dirnameOf(pathBytes));
     return match archives.push(arch) {
       .Ok(_) => .Ok(true),
@@ -1189,6 +1190,118 @@ fn registerPendingUnits(
     try registerUnitSymbols(symtab, *nextUnit, u, kept.asSlice());
     try unitSecKept.push(kept);
     *nextUnit = *nextUnit + 1;
+  }
+  return .Ok(true);
+}
+
+struct GcSection {
+  unit: usize,
+  section: usize,
+  base: usize,
+  live: bool,
+};
+
+fn enqueueSection(nodes: &mut [GcSection], pending: &mut Vec<usize>, index: usize) -> Result<bool, AllocError> {
+  if (nodes[index].base != USIZE_MAX && !nodes[index].live) {
+    nodes[index].live = true;
+    try pending.push(index);
+  }
+  return .Ok(true);
+}
+
+/// Trace the winning definitions after COMDAT selection and archive extraction.
+/// Relocations have already been interned, so retain the original symbol IDs
+/// and compact only the section-to-relocation index consumed by layout.
+fn collectSections(
+  a: AllocRef,
+  units: &[InputUnit],
+  kept: &mut [Vec<bool>],
+  tab: &mut SymTab,
+  shared: bool,
+) -> Result<bool, AllocError> {
+  nodes := Vec<GcSection>.new(a);
+  starts := Vec<usize>.new(a);
+  pending := Vec<usize>.new(a);
+  bases := tab.sectionBases.asSlice();
+  cursor: usize = 0;
+  for (ui: usize = 0; ui < units.len; ui++) {
+    try starts.push(nodes.len());
+    const secs := units[ui].sections.asSlice();
+    for (si: usize = 0; si < secs.len; si++) {
+      const valid := kept[ui].asSlice()[si];
+      const sec := &secs[si];
+      const kind := sec.kind;
+      const root := sec.retain || kind == SectionKind.InitArray || kind == SectionKind.FiniArray
+        || kind == SectionKind.SilkFrames || kind == SectionKind.SilkSeen || kind == SectionKind.EhFrame;
+      if (valid && root) { try pending.push(nodes.len()); }
+      try nodes.push(GcSection {
+        .unit = ui, .section = si, .base = valid ? bases[cursor] : USIZE_MAX, .live = valid && root,
+      });
+      if (valid) { cursor++; }
+    }
+  }
+
+  entry := symLookup(tab, "_start");
+  if (entry == NO_ENTRY || tab.entries.asSlice()[entry].state != SymState.Defined) {
+    entry = symLookup(tab, "main");
+  }
+  used := Vec<bool>.new(a);
+  const first := starts.asSlice();
+  const syms := tab.entries.asSlice();
+  for (i: usize = 0; i < syms.len; i++) {
+    const sym := &syms[i];
+    const root := i == entry || (shared && !sym.hidden && sym.state == SymState.Defined);
+    try used.push(root);
+    if (root && sym.state == SymState.Defined) {
+      try enqueueSection(nodes.asMutSlice(), &mut pending, first[sym.unitIdx] + sym.secIdx);
+    }
+  }
+  const ids := tab.relocSymbols.asSlice();
+  while let .Some(index) = pending.pop() {
+    const node := nodes.asSlice()[index];
+    const secs := units[node.unit].sections.asSlice();
+    const sec := &secs[node.section];
+    const group := sec.comdatGroup.asBytes();
+    if (group.len > 0) {
+      for (j: usize = 0; j < secs.len; j++) {
+        if (sameBytes(group, secs[j].comdatGroup.asBytes())) {
+          try enqueueSection(nodes.asMutSlice(), &mut pending, first[node.unit] + j);
+        }
+      }
+    }
+    const relocs := sec.relocs.asSlice();
+    for (ri: usize = 0; ri < relocs.len; ri++) {
+      const r := &relocs[ri];
+      if (r.targetLocal) {
+        // An FDE describes code. It must not by itself make that code live.
+        if (sec.kind == SectionKind.EhFrame && secs[r.localSection].kind == SectionKind.Text) { continue; }
+        try enqueueSection(nodes.asMutSlice(), &mut pending, first[node.unit] + r.localSection);
+      } else if (ids[node.base + ri] != NO_SYM_U32) {
+        const id := @cast<usize>(ids[node.base + ri]);
+        const sym := &syms[id];
+        if (sec.kind == SectionKind.EhFrame && sym.isFunc && sym.state == SymState.Defined) { continue; }
+        used.asMutSlice()[id] = true;
+        if (sym.state == SymState.Defined) {
+          try enqueueSection(nodes.asMutSlice(), &mut pending, first[sym.unitIdx] + sym.secIdx);
+        }
+      }
+    }
+  }
+
+  tab.sectionBases.clear();
+  for (i: usize = 0; i < nodes.len(); i++) {
+    const n := nodes.asSlice()[i];
+    kept[n.unit].asMutSlice()[n.section] = n.live;
+    if (n.live) { try tab.sectionBases.push(n.base); }
+  }
+  entries := tab.entries.asMutSlice();
+  for (i: usize = 0; i < entries.len; i++) {
+    sym := &mut entries[i];
+    if (sym.state == SymState.Defined) {
+      if (!kept[sym.unitIdx].asSlice()[sym.secIdx]) { sym.state = SymState.Discarded; }
+    } else if (!used.asSlice()[i] && (sym.state == SymState.Undefined || sym.state == SymState.Common)) {
+      sym.state = SymState.Discarded;
+    }
   }
   return .Ok(true);
 }
@@ -1502,6 +1615,60 @@ fn buildIncDataRelas(
   return .Ok(incDataRelas);
 }
 
+struct DebugPlacement {
+  index: usize,
+  base: usize,
+};
+
+/// Concatenate each table independently, then rebase its relocations. Debug
+/// references never keep program sections alive. Discarded code maps to zero.
+fn mergeDebug(
+  a: AllocRef,
+  units: &[InputUnit],
+  places: &[Vec<SecPlacement>],
+  lines: ByteBuf,
+) -> Result<Vec<DebugSection>, AllocError> {
+  merged := Vec<DebugSection>.new(a);
+  if (!lines.isEmpty()) {
+    try merged.push(DebugSection { .name = try ByteBuf.fromStr(a, ".debug_line"), .data = lines });
+  }
+  for (ui: usize = 0; ui < units.len; ui++) {
+    const d := &units[ui].debug;
+    if (d.sections.len() == 0) { continue; }
+    offsets := try Vec<DebugPlacement>.withCapacity(a, d.sections.len());
+    for (i: usize = 0; i < d.sections.len(); i++) {
+      const part := &d.sections.asSlice()[i];
+      const name := part.name.asBytes();
+      j: usize = 0;
+      while (j < merged.len() && !sameBytes(merged.asSlice()[j].name.asBytes(), name)) { j++; }
+      if (j == merged.len()) {
+        try merged.push(DebugSection { .name = try ByteBuf.fromSlice(a, name), .data = ByteBuf.new(a) });
+      }
+      dst := &mut merged.asMutSlice()[j].data;
+      try offsets.push(DebugPlacement { .index = j, .base = dst.len() });
+      try dst.pushBytes(part.data.asBytes());
+    }
+    const map := offsets.asSlice();
+    const secs := places[ui].asSlice();
+    for (ri: usize = 0; ri < d.relocs.len(); ri++) {
+      const r := &d.relocs.asSlice()[ri];
+      const dst := map[r.within];
+      const size := d.sections.asSlice()[r.within].data.len();
+      const off := @cast<usize>(r.offset);
+      if (off > size || r.width > size - off) { continue; }
+      value := r.value;
+      if (r.inUnitSection) {
+        const sec := secs[r.unitSection];
+        value = sec.kept ? value + sec.vaddr : 0;
+      } else {
+        value += @cast<u64>(map[r.debugSection].base);
+      }
+      putDebugValue(&mut merged.asMutSlice()[dst.index].data, dst.base + off, r.width, value);
+    }
+  }
+  return .Ok(merged);
+}
+
 fn emitLinkedImage(
   a: AllocRef,
   units: &mut [InputUnit],
@@ -1719,6 +1886,8 @@ fn emitLinkedImage(
           SectionKind.EhFrame => {
             off = @cast<u64>(ehMerged.len());
             const rawEh := secs[sc].data.asBytes();
+            const ehRelocs := secs[sc].relocs.asSlice();
+            er: usize = 0;
             pos: usize = 0;
             while (pos + 4 <= rawEh.len) {
               const recLen := @cast<usize>(readU32Le(rawEh, pos));
@@ -1730,6 +1899,14 @@ fn emitLinkedImage(
                 break;
               }
               const cieId := readU32Le(rawEh, pos + 4);
+              // Discard the unwind record as well as its dead function.
+              const loc := @cast<u64>(pos + 8);
+              while (er < ehRelocs.len && ehRelocs[er].offset < loc) { er++; }
+              if (cieId != 0 && er < ehRelocs.len && ehRelocs[er].offset == loc
+                && ehRelocs[er].targetLocal && !kSlice[ehRelocs[er].localSection]) {
+                pos += 4 + recLen;
+                continue;
+              }
               const outPos := @cast<u64>(ehMerged.len());
               try ehMerged.pushBytes(subslice(rawEh, pos, 4 + recLen));
               if (cieId == 0u64) {
@@ -2321,7 +2498,7 @@ fn emitLinkedImage(
       SymState.Dynamic => {
         entriesMut[si].vaddr = entriesMut[si].hasCopy ? (bssVaddr + entriesMut[si].copyBssOff) : 0u64;
       },
-      SymState.Undefined => {
+      SymState.Undefined | SymState.Discarded => {
         entriesMut[si].vaddr = 0u64;
       },
     };
@@ -3055,7 +3232,6 @@ fn emitLinkedImage(
     }
     debugLineBytes = try elf_debug.encodeDebugLine(a, debugLines.filePaths(), spans.asSlice());
   }
-  const hasDebugLine := debugLineBytes.len() > 0;
 
   // ---- Assemble Complete ELF64 Binary Image ----
   const estOutSize := @cast<usize>(seg4Off + seg4FileSz) + symtabBytes.len() + strtab.len() + debugLineBytes.len() + 2048;
@@ -3165,19 +3341,19 @@ fn emitLinkedImage(
   const nSymtab := try appendCstr(&mut shstrtab, ".symtab");
   const nStrtab := try appendCstr(&mut shstrtab, ".strtab");
   const nShstrtab := try appendCstr(&mut shstrtab, ".shstrtab");
-  nDebugLine: u64 = 0u64;
-  if (hasDebugLine) {
-    nDebugLine = try appendCstr(&mut shstrtab, ".debug_line");
-  }
-
   const symtabFileOff := alignUp(@cast<u64>(out.len()), 8u64);
   try padToOffset(&mut out, @cast<usize>(symtabFileOff), 0);
   try out.pushBytes(symtabBytes.asBytes());
   const strtabFileOff := @cast<u64>(out.len());
   try out.pushBytes(strtab.asBytes());
-  const debugLineFileOff := @cast<u64>(out.len());
-  if (hasDebugLine) {
-    try out.pushBytes(debugLineBytes.asBytes());
+  debug := try mergeDebug(a, units, placeMut, debugLineBytes);
+  debugHeaders := ByteBuf.new(a);
+  for (di: usize = 0; di < debug.len(); di++) {
+    const part := &debug.asSlice()[di];
+    const name := try appendCstr(&mut shstrtab, part.name.asBytes());
+    try appendShdr(&mut debugHeaders, name, 1, 0, 0, @cast<u64>(out.len()),
+      @cast<u64>(part.data.len()), 0, 0, 1, 0);
+    try out.pushBytes(part.data.asBytes());
   }
   const shstrtabFileOff := @cast<u64>(out.len());
   try out.pushBytes(shstrtab.asBytes());
@@ -3185,7 +3361,7 @@ fn emitLinkedImage(
   const shoff := alignUp(@cast<u64>(out.len()), 8u64);
   try padToOffset(&mut out, @cast<usize>(shoff), 0);
 
-  // 23 (or 24 with `.debug_line`) Section Headers (indices 0..22, optional 23):
+  // Fixed section headers (indices 0..22), followed by DWARF.
   try appendShdr(&mut out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64); // 0: NULL
   const interpLen: u64 = shared ? 0u64 : @cast<u64>(interpBytes.len);
   try appendShdr(&mut out, nInterp, 1u64, 0x2u64, interpOff, interpOff, interpLen, 0u64, 0u64, 1u64, 0u64); // 1: .interp
@@ -3210,12 +3386,10 @@ fn emitLinkedImage(
   try appendShdr(&mut out, nSymtab, 2u64, 0u64, 0u64, symtabFileOff, staticSymCount * 24u64, 21u64, 1u64, 8u64, 24u64); // 20: .symtab
   try appendShdr(&mut out, nStrtab, 3u64, 0u64, 0u64, strtabFileOff, @cast<u64>(strtab.len()), 0u64, 0u64, 1u64, 0u64); // 21: .strtab
   try appendShdr(&mut out, nShstrtab, 3u64, 0u64, 0u64, shstrtabFileOff, @cast<u64>(shstrtab.len()), 0u64, 0u64, 1u64, 0u64); // 22: .shstrtab
-  if (hasDebugLine) {
-    try appendShdr(&mut out, nDebugLine, 1u64, 0u64, 0u64, debugLineFileOff, @cast<u64>(debugLineBytes.len()), 0u64, 0u64, 1u64, 0u64); // 23: .debug_line
-  }
+  try out.pushBytes(debugHeaders.asBytes());
 
-  // 8. Patch the 64-byte Elf64_Ehdr (`ET_DYN = 3`, `EM_X86_64 = 62`).
-  const shnum: u64 = hasDebugLine ? 24u64 : 23u64;
+  // 8. Patch the 64-byte Elf64_Ehdr.
+  const shnum := 23u64 + @cast<u64>(debug.len());
   buf := out.asMutBytes();
   buf[0] = 0x7F;
   buf[1] = 0x45;
@@ -3360,65 +3534,6 @@ fn emitLinkedImage(
     incState = .Some(stVal);
   }
 
-  // 10. Input objects' DWARF sections (non-incremental, no Silk `.debug_line`).
-  if (!useThunks && !hasDebugLine) {
-    dInfo := ByteBuf.new(a);
-    dAbbrev := ByteBuf.new(a);
-    dStrings := ByteBuf.new(a);
-    dLine := ByteBuf.new(a);
-    du: usize = 0;
-    while (du < units.len && du < placeMut.len) {
-      const d := &units[du].debug;
-      if (d.info.len() != 0) {
-        const infoBase := dInfo.len();
-        const abbrevBase := dAbbrev.len();
-        const stringsBase := dStrings.len();
-        const lineBase := dLine.len();
-        try dInfo.pushBytes(d.info.asBytes());
-        try dAbbrev.pushBytes(d.abbrev.asBytes());
-        try dStrings.pushBytes(d.strings.asBytes());
-        try dLine.pushBytes(d.line.asBytes());
-        const secP := placeMut[du].asSlice();
-        const dRelocs := d.relocs.asSlice();
-        dr: usize = 0;
-        while (dr < dRelocs.len) {
-          const rel := &dRelocs[dr];
-          dr = dr + 1;
-          value: u64 = 0u64;
-          if (rel.inUnitSection) {
-            if (rel.unitSection < secP.len && secP[rel.unitSection].kept) {
-              value = secP[rel.unitSection].vaddr + rel.value;
-            }
-          } else {
-            const baseOff: usize = match rel.debugSection {
-              DebugSection.Info => infoBase,
-              DebugSection.Abbrev => abbrevBase,
-              DebugSection.Strings => stringsBase,
-              DebugSection.Line => lineBase,
-            };
-            value = rel.value + @cast<u64>(baseOff);
-          }
-          const at := @cast<usize>(rel.offset);
-          match rel.within {
-            DebugSection.Line => { putDebugValue(&mut dLine, lineBase + at, rel.width, value); },
-            _ => { putDebugValue(&mut dInfo, infoBase + at, rel.width, value); },
-          };
-        }
-      }
-      du = du + 1;
-    }
-    if (dInfo.len() != 0) {
-      out = try dwarf_link.withDebugSections(
-        a,
-        out.asBytes(),
-        dInfo.asBytes(),
-        dAbbrev.asBytes(),
-        dStrings.asBytes(),
-        dLine.asBytes()
-      );
-    }
-  }
-
   res: LinkOutput = {
     .binary = out,
     .state = incState,
@@ -3476,6 +3591,7 @@ pub fn linkUnitsWithOptions(
   sharedLibsIn: Vec<SharedLib>,
   shared: bool,
   incremental: bool,
+  gcSections: bool,
   rpaths: &[ByteBuf],
   soname: &[u8],
   functionNames: &FunctionNames,
@@ -3577,6 +3693,13 @@ pub fn linkUnitsWithOptions(
     resolveLoop = pulledAny;
   }
 
+  if (gcSections) {
+    match collectSections(a, units.asSlice(), unitSecKept.asMutSlice(), &mut symtab, shared) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)); },
+    };
+  }
+
   // Resolve remaining Undefined symbols against shared libraries (in order, respecting `--as-needed`).
   libUsed := match resolveSharedImports(a, sharedLibs.asSlice(), &mut symtab, shared) {
     .Ok(u) => u,
@@ -3646,6 +3769,7 @@ pub fn linkUnits(
     sharedLibsIn,
     shared,
     false,
+    false,
     rpaths,
     soname,
     functionNames,
@@ -3690,6 +3814,17 @@ fn linkCompilerInput(
       .Ok(b) => b,
       .Err(e) => { return .Err(.Fs(e)); },
     };
+    // Build systems can use an archive as a partial link output (.o).
+    if (elf_input.hasArchiveMagic(raw.asBytes())) {
+      const file := objs[i].asBytes();
+      arch := try elf_input.parseArchive(a, raw.asBytes(), file, dirnameOf(file));
+      match archives.push(arch) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)); },
+      };
+      i++;
+      continue;
+    }
     u := try elf_input.parseRelocatable(a, raw.asBytes(), objs[i].asBytes());
     match units.push(u) {
       .Ok(_) => {},
@@ -3773,6 +3908,7 @@ fn linkCompilerInput(
     sharedLibs,
     options.shared,
     options.incremental,
+    options.gcSections,
     options.rpaths.asSlice(),
     options.soname.asBytes(),
     functionNames,
