@@ -11,9 +11,9 @@ import std.mem.allocator { AllocRef }
 
 fn port(a: AllocRef, source: str) -> Option<u64> {
   doc := match yaml.parse(a, source) {
-    .Ok(v) => v, .Err(_) => { return .None; },
-  };
-  return doc.getU64(doc.root(), "port");
+    .Ok(v) => v, .Err(_) => { return .None },
+  }
+  return doc.getU64(doc.root(), "port")
 }
 ```
 
@@ -46,11 +46,11 @@ import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }
 
 fn expand(a: AllocRef, out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
-  source: str = "base: &config {port: 443}\nproduction: *config";
-  limits := yaml.Limits.defaults();
-  limits.maxAliasBytes = 4096;
-  doc := try yaml.parseWithLimits(a, source, limits);
-  return yaml.stringifyBlock(&doc, out);
+  source: str = "base: &config {port: 443}\nproduction: *config"
+  limits := yaml.Limits.defaults()
+  limits.maxAliasBytes = 4096
+  doc := try yaml.parseWithLimits(a, source, limits)
+  return yaml.stringifyBlock(&doc, out)
 }
 ```
 
@@ -70,15 +70,15 @@ import std.yaml
 import std.collections.bytes { ByteBuf }
 
 fn config(out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
-  writer := yaml.Emitter.new(out);
-  try writer.beginMapping();
-  try writer.key("ports");
-  try writer.beginSequence();
-  try writer.u64Val(80);
-  try writer.u64Val(443);
-  try writer.endSequence();
-  try writer.endMapping();
-  return writer.finish();
+  writer := yaml.Emitter.new(out)
+  try writer.beginMapping()
+  try writer.key("ports")
+  try writer.beginSequence()
+  try writer.u64Val(80)
+  try writer.u64Val(443)
+  try writer.endSequence()
+  try writer.endMapping()
+  return writer.finish()
 }
 ```
 
@@ -119,17 +119,17 @@ import std.mem.allocator { AllocRef }
 
 struct Service { pub name: str, pub port: u16 }
 const SERVICE: Schema<Service> = build<Service>(field<Service>(builder<Service>(), .port,
-  { .alias = "listen", .hasMinInt = true, .minInt = 1 }));
+  { .alias = "listen", .hasMinInt = true, .minInt = 1 }))
 
 fn port(a: AllocRef) -> Option<u16> {
   doc := match yaml.parse(a, "name: api\nlisten: 443") {
-    .Ok(v) => v, .Err(_) => { return .None; },
-  };
-  service: Service = {};
+    .Ok(v) => v, .Err(_) => { return .None },
+  }
+  service: Service = {}
   match yaml.decodeWithSchema(SERVICE, &doc, &mut service) {
-    .Ok(_) => { return .Some(service.port); },
-    .Err(_) => { return .None; },
-  };
+    .Ok(_) => { return .Some(service.port) },
+    .Err(_) => { return .None },
+  }
 }
 ```
 

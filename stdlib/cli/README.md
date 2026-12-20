@@ -17,17 +17,17 @@ const SPEC = static {
   |> cli.opt(.file, { .longName = "file", .shortChar = 'f', .valueName = "NAME" })
   |> cli.opt(.quiet, { .longName = "quiet", .shortChar = 'q' })
   |> cli.build()
-};
+}
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  a := sys.syncAllocRef().asAllocRef();
-  commands: [2]cli.CommandEntry = { { "push", "" }, { "pull", "" } };
+  sys := SystemAllocator.new()
+  a := sys.syncAllocRef().asAllocRef()
+  commands: [2]cli.CommandEntry = { { "push", "" }, { "pull", "" } }
   script := match completion.script<Args>(a, SPEC, commands[..], completion.Shell.Bash) {
-    .Ok(buf) => buf, .Err(_) => { return 1; },
-  };
-  io.print(script.asStr());
-  return 0;
+    .Ok(buf) => buf, .Err(_) => { return 1 },
+  }
+  io.print(script.asStr())
+  return 0
 }
 ```
 

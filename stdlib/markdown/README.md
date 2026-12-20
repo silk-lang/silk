@@ -9,14 +9,14 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  a := AllocRef.from(&mut sys);
+  sys := SystemAllocator.new()
+  a := AllocRef.from(&mut sys)
   page := match markdown.renderOwnedWithHeadingIds(a, "# Hello\n\nSee [the guide](/guide).") {
     .Ok(buf) => buf,
-    .Err(_) => { return 1; },
-  };
-  io.println(page.asStr());
-  return 0;
+    .Err(_) => { return 1 },
+  }
+  io.println(page.asStr())
+  return 0
 }
 ```
 

@@ -11,34 +11,34 @@ import std.mem.system { makeSystemAllocator }
 import std.io
 
 fn measure(rec: &mut Recorder) -> Result<bool, TraceError> {
-  start := Instant.now();
-  ctx := try SpanContext.root(true);
+  start := Instant.now()
+  ctx := try SpanContext.root(true)
   fields: [2]Attribute = {
     Attribute.ofStr("source", "main.vel"),
     Attribute.ofUint("lines", 240),
-  };
-  event := Event.new(EventKind.Instant, "compiler", "loaded");
-  event.context = .Some(ctx);
-  try rec.record(&event, fields[..]);
-  try rec.counter("compiler", "lines remaining", 240);
-  return rec.complete("compiler", "load", start, fields[..]);
+  }
+  event := Event.new(EventKind.Instant, "compiler", "loaded")
+  event.context = .Some(ctx)
+  try rec.record(&event, fields[..])
+  try rec.counter("compiler", "lines remaining", 240)
+  return rec.complete("compiler", "load", start, fields[..])
 }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator();
-  a := AllocRef.from(&mut sys);
-  rec := Recorder.new(a);
+  sys := makeSystemAllocator()
+  a := AllocRef.from(&mut sys)
+  rec := Recorder.new(a)
   match measure(&mut rec) {
-    .Err(_) => { return 1; },
+    .Err(_) => { return 1 },
     .Ok(_) => {},
-  };
-  out := ByteBuf.new(a);
+  }
+  out := ByteBuf.new(a)
   match rec.appendJson(&mut out) {
-    .Err(_) => { return 2; },
+    .Err(_) => { return 2 },
     .Ok(_) => {},
-  };
-  io.print(out.asStr());
-  return 0;
+  }
+  io.print(out.asStr())
+  return 0
 }
 ```
 

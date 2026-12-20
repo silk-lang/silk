@@ -6,8 +6,8 @@
 import std.semver { Version, VersionRange, SemverError }
 
 fn select(versions: &[Version]) -> Result<Option<usize>, SemverError> {
-  range := try VersionRange.parseNpm("^1.3.0 || 2.0 - 2.4");
-  return .Ok(range.bestMatch(versions));
+  range := try VersionRange.parseNpm("^1.3.0 || 2.0 - 2.4")
+  return .Ok(range.bestMatch(versions))
 }
 ```
 

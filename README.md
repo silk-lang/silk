@@ -42,12 +42,12 @@ The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/releas
 
 For a development build, run `vel build --backend=direct` from the repository
 root. The compiler lands at `compiler/.vel-cache/out/vel`. Add `--all` to build
-`lsp/.vel-cache/out/vel-lsp` too. If your installed compiler predates workspaces,
-build the new CLI once from the root without relying on workspace support:
+`lsp/.vel-cache/out/vel-lsp` too. If your installed compiler still requires statement
+semicolons, build the new CLI from the repository root first.
 
 ```sh
-mkdir -p build
-tools/build-stage1.sh vel build/vel
+tools/build-stage0.sh
+tools/build-stage1.sh build/stage0/bin/vel build/vel
 ./build/vel build --all --backend=direct --stdlib stdlib
 ```
 
@@ -80,13 +80,35 @@ cd hello
 vel run  # Hello, Vel!
 ```
 
+### Statement boundaries
+
+End a simple statement or declaration with a line break, a closing brace or
+the end of the file. Vel rejects trailing semicolons. Keep both separators
+in a `for` header, including `for (;;)`. Use `{}` for an empty loop body.
+
+```vel
+fn sum(n: i32) -> i32 {
+  total := 0
+  for (i := 0; i < n; i++) {
+    total += i
+  }
+  return total
+}
+```
+
+Start a return value on the same line as `return`. An incomplete expression
+can continue on the next line, as can a chain starting with `.` or `|>`.
+Keep the opening `(` of a call or `[` of an index on the receiver's line.
+Put a multiplication sign at the end of the preceding line because a
+leading `*` starts a dereference.
+
 ### Program entry
 
 In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. You can also write a fallible `effect fn main`. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
 
 ```vel
 fn main() -> Result<i32, u8> {
-  return .Ok(0);
+  return .Ok(0)
 }
 ```
 
@@ -197,18 +219,18 @@ Write co-located top-level `test "name" [! Err] { ... }` blocks directly inside 
 
 ```vel
 test "loadConfig parses mock IO" ! ConfigError {
-  a := testAlloc();
-  mock := MockIo.new(a);
-  _ := expectOk(mock.seedFd(10, "remote:8443\n"));
-  logs := MemoryLogger.new(a, LogLevel.Info);
+  a := testAlloc()
+  mock := MockIo.new(a)
+  _ := expectOk(mock.seedFd(10, "remote:8443\n"))
+  logs := MemoryLogger.new(a, LogLevel.Info)
 
   cfg := run effect {
     run loadConfig(10, a)
   }
   |> Effect.provide(&mut mock)
-  |> Effect.provide(&mut logs);
+  |> Effect.provide(&mut logs)
 
-  expectDeepEq(&cfg, &expected);
+  expectDeepEq(&cfg, &expected)
 }
 ```
 

@@ -126,7 +126,7 @@ Format `vel` and `C` files via `vel fmt` (`vel format`):
 ```sh
 ./build/<target>/release/vel fmt --check path/to/src
 ./build/<target>/release/vel fmt path/to/src
-printf 'fn add(a:i32,b:i32)->i32{return a+b;}\n' | ./build/<target>/release/vel fmt --stdin --lang=vel
+printf 'fn add(a:i32,b:i32)->i32{return a+b}\n' | ./build/<target>/release/vel fmt --stdin --lang=vel
 printf 'int add(int*a,int b){return *a+b;}\n' | ./build/<target>/release/vel fmt --stdin --lang=c
 ```
 

@@ -6,13 +6,13 @@ Bounded complete-buffer compression and archive codecs in Vel. Adapted from [Sil
 import std.compress
 
 fn main() -> i32 {
-  raw: [7]u8 = { 1, 2, 0, 253, 255, 104, 105 };
-  out: [2]u8 = {};
+  raw: [7]u8 = { 1, 2, 0, 253, 255, 104, 105 }
+  out: [2]u8 = {}
   n := match compress.inflateRaw(raw[..], out[..]) {
     .Some(count) => count,
-    .None => { return 1; },
-  };
-  return n == 2 && out[0] == 'h' && out[1] == 'i' ? 0 : 2;
+    .None => { return 1 },
+  }
+  return n == 2 && out[0] == 'h' && out[1] == 'i' ? 0 : 2
 }
 ```
 
@@ -45,8 +45,8 @@ import std.compress.zip
 import std.compress.archive { File, ArchiveError }
 
 fn package(output: &mut [u8]) -> Result<usize, ArchiveError> {
-  files: [1]File = { { "README.txt", "hello", false, false } };
-  return zip.write(files[..], output);
+  files: [1]File = { { "README.txt", "hello", false, false } }
+  return zip.write(files[..], output)
 }
 ```
 

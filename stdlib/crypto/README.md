@@ -14,17 +14,17 @@ import std.encoding.hex
 import std.io
 
 fn main() -> i32 {
-  state := Hasher.new(.Sha256);
-  state.update("a");
-  state.update("bc");
-  digest := state.finish();
-  text: [128]u8 = {};
+  state := Hasher.new(.Sha256)
+  state.update("a")
+  state.update("bc")
+  digest := state.finish()
+  text: [128]u8 = {}
   n := match hex.encode(digest.asBytes(), text[..]) {
     .Ok(written) => written,
-    .Err(_) => { return 1; },
-  };
-  io.println(text[..n]);
-  return 0;
+    .Err(_) => { return 1 },
+  }
+  io.println(text[..n])
+  return 0
 }
 ```
 

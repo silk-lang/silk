@@ -11,3 +11,20 @@ esac
 export VEL_HOME="$PWD/build/stage0"
 export VEL_EXPECTED_SHA256="$sha"
 sh install.sh --release "$release"
+
+# The binary seed requires terminators. Build the last dual-syntax revision
+# from its own sources before compiling the current tree. A shallow checkout
+# (including the release workflow) may need the pinned commit from origin.
+bridge=2d7eea657364a644f95453eb3546b0e4b3a9e340
+if ! git cat-file -e "$bridge^{commit}" 2>/dev/null; then
+  git fetch --no-tags --depth=1 origin "$bridge"
+fi
+src="$PWD/build/bridge-$bridge"
+mkdir -p "$src"
+git archive "$bridge" compiler/src stdlib | tar -xf - -C "$src"
+(
+  cd "$src"
+  "$VEL_HOME/versions/$release/bin/vel" --stdlib stdlib --root compiler/src \
+    --no-cache --backend=direct -O0 -o "$VEL_HOME/bin/bridge" compiler/src/main.vel
+)
+mv -f "$VEL_HOME/bin/bridge" "$VEL_HOME/bin/vel"

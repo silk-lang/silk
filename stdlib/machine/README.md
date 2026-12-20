@@ -22,26 +22,26 @@ const WALK = static {
   |> machine.on(.Sending, .Ack, .Waiting)
   |> machine.terminal(.Closed)
   |> explore.walk()
-};
+}
 
 fn main() -> i32 {
-  system := SystemAllocator.new();
-  a := AllocRef.from(&mut system);
+  system := SystemAllocator.new()
+  a := AllocRef.from(&mut system)
   conn := match Actor<State, Event>.withCapacity(a, WALK.chart, 4) {
     .Ok(value) => value,
-    .Err(_) => { return 1; },
-  };
+    .Err(_) => { return 1 },
+  }
   match conn.send(.Send(7)) {
     .Ok(_) => {},
-    .Err(_) => { return 2; },
-  };
+    .Err(_) => { return 2 },
+  }
   match conn.dispatch() {
-    .Some(step) => { if (!step.handled) return 3; },
-    .None => { return 4; },
-  };
-  if (!conn.isIn(.Sending) || !conn.isIn(.Online)) return 5;
-  if (WALK.handlerCount(.Close) != 2) return 6;
-  return 0;
+    .Some(step) => { if (!step.handled) return 3 },
+    .None => { return 4 },
+  }
+  if (!conn.isIn(.Sending) || !conn.isIn(.Online)) return 5
+  if (WALK.handlerCount(.Close) != 2) return 6
+  return 0
 }
 ```
 

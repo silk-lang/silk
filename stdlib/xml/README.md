@@ -11,14 +11,14 @@ import std.text
 
 fn hasLink(a: AllocRef, source: str) -> bool {
   doc := match XmlDoc.parse(a, source) {
-    .Ok(v) => v, .Err(_) => { return false; },
-  };
+    .Ok(v) => v, .Err(_) => { return false },
+  }
   id := match doc.firstChild(doc.root()) {
-    .Some(v) => v, .None => { return false; },
-  };
+    .Some(v) => v, .None => { return false },
+  }
   return match doc.attributeNs(id, "http://www.w3.org/1999/xlink", "href") {
     .Some(v) => text.startsWith(v, "#"), .None => false,
-  };
+  }
 }
 ```
 
@@ -74,13 +74,13 @@ import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }
 
 fn title(a: AllocRef, label: str, out: &mut ByteBuf) -> Result<bool, XmlError> {
-  fields: [1]Attribute = { { "xmlns", "http://www.w3.org/2000/svg" } };
-  doc := try XmlDoc.create(a, "svg", fields[..]);
-  root := doc.root();
-  child := try doc.appendElement(root, "title", fields[..0]);
-  try doc.appendText(child, label);
-  try doc.setAttribute(root, "xml:lang", "en");
-  return xml.stringify(&doc, out);
+  fields: [1]Attribute = { { "xmlns", "http://www.w3.org/2000/svg" } }
+  doc := try XmlDoc.create(a, "svg", fields[..])
+  root := doc.root()
+  child := try doc.appendElement(root, "title", fields[..0])
+  try doc.appendText(child, label)
+  try doc.setAttribute(root, "xml:lang", "en")
+  return xml.stringify(&doc, out)
 }
 ```
 

@@ -11,9 +11,9 @@ import std.http as http { HttpError }
 import std.mem.allocator { AllocRef }
 
 fn checkStatus(a: AllocRef, address: str) -> Result<u16, HttpError> {
-  response := try http.get(a, address);
-  info := try response.head();
-  return .Ok(info.status);
+  response := try http.get(a, address)
+  info := try response.head()
+  return .Ok(info.status)
 }
 ```
 
@@ -33,14 +33,14 @@ import std.http.content
 import std.mem.allocator { AllocRef }
 
 fn compressed(a: AllocRef, address: str) -> Result<Message, HttpError> {
-  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults());
-  fields: [1]Header = { { "Accept-Encoding", content.ACCEPT_ENCODING } };
-  return client.request("GET", address, fields[..], "");
+  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
+  fields: [1]Header = { { "Accept-Encoding", content.ACCEPT_ENCODING } }
+  return client.request("GET", address, fields[..], "")
 }
 
 fn unpack(a: AllocRef, msg: &Message, output: &mut [u8], scratch: &mut [u8])
     -> Result<usize, content.ContentError> {
-  return content.decodeMessage(a, msg, false, output, scratch);
+  return content.decodeMessage(a, msg, false, output, scratch)
 }
 ```
 
@@ -58,8 +58,8 @@ import std.http.pool
 import std.mem.allocator { AllocRef }
 
 fn fetch(a: AllocRef, address: str) -> Result<http.Message, http.HttpError> {
-  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults());
-  return client.getFollowing(address, 3);
+  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
+  return client.getFollowing(address, 3)
 }
 ```
 
@@ -78,11 +78,11 @@ import std.mem.allocator { AllocRef }
 import std.text
 
 fn reply(a: AllocRef, stream: &mut TcpStream) -> Result<bool, HttpError> {
-  stream.setReadTimeoutMs(5000);
-  stream.setWriteTimeoutMs(5000);
-  request := try http.readRequest(a, stream, 4096);
-  info := try request.head();
-  return http.writeResponse(stream, 200, "OK", "text/plain", "Hello", text.eq(info.method, "HEAD"));
+  stream.setReadTimeoutMs(5000)
+  stream.setWriteTimeoutMs(5000)
+  request := try http.readRequest(a, stream, 4096)
+  info := try request.head()
+  return http.writeResponse(stream, 200, "OK", "text/plain", "Hello", text.eq(info.method, "HEAD"))
 }
 ```
 
@@ -104,20 +104,20 @@ import std.net { TcpStream }
 import std.mem.allocator { AllocRef }
 
 fn serve(a: AllocRef, stream: &mut TcpStream) -> Result<usize, HttpError> {
-  connection := Connection.new(Limits.defaults());
-  headers: [1]Header = { { "Content-Type", "text/plain" } };
+  connection := Connection.new(Limits.defaults())
+  headers: [1]Header = { { "Content-Type", "text/plain" } }
   while (true) {
     request := match try connection.next(a, stream) {
       .Some(req) => req,
-      .None => { break; },
-    };
+      .None => { break },
+    }
     if (request.body().len > 0) {
-      try connection.reply(stream, 200, "OK", headers[..], request.body(), false);
+      try connection.reply(stream, 200, "OK", headers[..], request.body(), false)
     } else {
-      try connection.reply(stream, 200, "OK", headers[..], "hello", false);
+      try connection.reply(stream, 200, "OK", headers[..], "hello", false)
     }
   }
-  return .Ok(connection.requests());
+  return .Ok(connection.requests())
 }
 ```
 
@@ -138,26 +138,26 @@ import std.http.websocket_client as ws { Buffers, Opcode }
 import std.mem.allocator { AllocRef }
 
 fn chat(a: AllocRef) -> bool {
-  input: [4096]u8 = {};
-  output: [4096]u8 = {};
-  message: [65536]u8 = {};
-  buffers: Buffers = { input[..], output[..], message[..] };
-  protocols: [1]str = { "chat" };
+  input: [4096]u8 = {}
+  output: [4096]u8 = {}
+  message: [65536]u8 = {}
+  buffers: Buffers = { input[..], output[..], message[..] }
+  protocols: [1]str = { "chat" }
   client := match ws.connect(a, "ws://127.0.0.1:8080/chat", 5000, protocols[..], buffers) {
     .Ok(session) => session,
-    .Err(_) => { return false; },
-  };
-  match client.selected() { .Some(_) => {}, .None => { return false; }, };
+    .Err(_) => { return false },
+  }
+  match client.selected() { .Some(_) => {}, .None => { return false }, }
   match client.send(Opcode.Text, "hello", 4096) {
     .Ok(_) => {},
-    .Err(_) => { return false; },
-  };
+    .Err(_) => { return false },
+  }
   while (true) {
-    event := match client.next() { .Ok(f) => f, .Err(_) => { return false; }, };
-    if (event.opcode == Opcode.Close) return true;
+    event := match client.next() { .Ok(f) => f, .Err(_) => { return false }, }
+    if (event.opcode == Opcode.Close) return true
     // Consume client.payload() here before calling next() again.
   }
-  return false;
+  return false
 }
 ```
 

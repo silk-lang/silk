@@ -10,22 +10,22 @@ import std.random
 import std.text
 
 fn main() -> i32 {
-  key: [32]u8 = {};
+  key: [32]u8 = {}
   match random.fillBytes(key[..]) {
     .Ok(_) => {},
-    .Err(_) => { return 1; },
-  };
-  packet: [64]u8 = {};
+    .Err(_) => { return 1 },
+  }
+  packet: [64]u8 = {}
   n := match openssl.seal(.Aes256Gcm, key[..], "example.v1", "hello", packet[..]) {
     .Ok(size) => size,
-    .Err(_) => { return 2; },
-  };
-  plain: [32]u8 = {};
+    .Err(_) => { return 2 },
+  }
+  plain: [32]u8 = {}
   m := match openssl.open(.Aes256Gcm, key[..], "example.v1", packet[..n], plain[..]) {
     .Ok(size) => size,
-    .Err(_) => { return 3; },
-  };
-  return text.eq(plain[..m], "hello") ? 0 : 4;
+    .Err(_) => { return 3 },
+  }
+  return text.eq(plain[..m], "hello") ? 0 : 4
 }
 ```
 

@@ -19,15 +19,15 @@ def generate(root):
         for i in range(100):
             arg = "x" if i == 0 else f"step{i - 1}(x)"
             public = "pub " if i == 99 else ""
-            lines += [f"{public}fn step{i}(x: i32) -> i32 {{", f"  v := {arg};"]
-            lines += ["  v += 1;"] * 16
-            lines += ["  return v;", "}"]
+            lines += [f"{public}fn step{i}(x: i32) -> i32 {{", f"  v := {arg}"]
+            lines += ["  v += 1"] * 16
+            lines += ["  return v", "}"]
         (root / f"{module}.vel").write_text("\n".join(lines) + "\n")
 
     lines = [f"import {module}" for module in modules]
-    lines += ["fn main() -> i32 {", "  sum: i32 = 0;"]
-    lines += [f"  sum += {module}.step99(0);" for module in modules]
-    lines += ["  return sum - 320000;", "}"]
+    lines += ["fn main() -> i32 {", "  sum: i32 = 0"]
+    lines += [f"  sum += {module}.step99(0)" for module in modules]
+    lines += ["  return sum - 320000", "}"]
     (root / "main.vel").write_text("\n".join(lines) + "\n")
 
 
@@ -56,7 +56,7 @@ def measure(compiler, backend, root, resources=False):
     ]
     for phase in ("cold", "unchanged", "leaf edit"):
         if phase == "leaf edit":
-            source.write_text(source.read_text().replace("v += 1;", "v += 2;", 1))
+            source.write_text(source.read_text().replace("v += 1", "v += 2", 1))
         start = time.perf_counter()
         stats = run_compiler(command, root, resources)
         elapsed = time.perf_counter() - start

@@ -21,16 +21,16 @@ import std.mem.layout { AllocError }
 pub struct Point {
   pub x: f32,
   pub y: f32,
-};
+}
 
 fn shifted(a: AllocRef, p: Point) -> Result<ColumnList<Point>, AllocError> {
-  points := ColumnList<Point>.new(a);
-  try points.push(p);
+  points := ColumnList<Point>.new(a)
+  try points.push(p)
   match points.columnMut<f32>(.x) {
-    .Some(xs) => { xs[0] += 1.0; },
+    .Some(xs) => { xs[0] += 1.0 },
     .None => {},
-  };
-  return .Ok(points);
+  }
+  return .Ok(points)
 }
 ```
 

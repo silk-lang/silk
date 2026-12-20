@@ -13,27 +13,27 @@ descriptors and checks invalid or absent registrations.
 
 ```vel
 import std.os.signal_watch { SignalWatch, SignalError, SIGUSR1 }
-extern fn raise(number: i32) -> i32;
+extern fn raise(number: i32) -> i32
 
 fn check() -> Result<i32, SignalError> {
-  w := try SignalWatch.open();
-  _ := try w.add(SIGUSR1);
-  if (unsafe { raise(SIGUSR1) } != 0) return .Ok(1);
-  events: [4]i32 = {};
-  count := try w.read(events[..]);
-  if (count != 1 || events[0] != SIGUSR1) return .Ok(2);
-  remaining := try w.read(events[..]);
-  if (remaining != 0) return .Ok(3);
-  _ := try w.remove(SIGUSR1);
-  _ := try w.close();
-  return .Ok(0);
+  w := try SignalWatch.open()
+  _ := try w.add(SIGUSR1)
+  if (unsafe { raise(SIGUSR1) } != 0) return .Ok(1)
+  events: [4]i32 = {}
+  count := try w.read(events[..])
+  if (count != 1 || events[0] != SIGUSR1) return .Ok(2)
+  remaining := try w.read(events[..])
+  if (remaining != 0) return .Ok(3)
+  _ := try w.remove(SIGUSR1)
+  _ := try w.close()
+  return .Ok(0)
 }
 
 fn main() -> i32 {
   return match check() {
     .Ok(value) => value,
     .Err(err) => err.code,
-  };
+  }
 }
 ```
 

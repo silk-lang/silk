@@ -13,23 +13,23 @@ import std.mem.system { SystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  a := AllocRef.from(&mut sys);
+  sys := SystemAllocator.new()
+  a := AllocRef.from(&mut sys)
   repo := match Repository.open(a, ".") {
-    .Ok(r) => r, .Err(_) => { return 1; },
-  };
+    .Ok(r) => r, .Err(_) => { return 1 },
+  }
   refs := match repo.readRefs() {
-    .Ok(snapshot) => snapshot, .Err(_) => { return 1; },
-  };
+    .Ok(snapshot) => snapshot, .Err(_) => { return 1 },
+  }
   id := match refs.head().object {
-    .Some(id) => id, .None => { return 2; },
-  };
-  hex: [64]u8 = {};
+    .Some(id) => id, .None => { return 2 },
+  }
+  hex: [64]u8 = {}
   n := match id.formatInto(hex[..]) {
-    .Ok(n) => n, .Err(_) => { return 1; },
-  };
-  io.println(hex[..n]);
-  return 0;
+    .Ok(n) => n, .Err(_) => { return 1 },
+  }
+  io.println(hex[..n])
+  return 0
 }
 ```
 
@@ -61,7 +61,7 @@ import std.mem.allocator { AllocRef }
 
 fn lookup<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, output: &'a mut [u8],
               temp: &mut [u8], delta: &mut [u8]) -> Result<Object<'a>, PackError> {
-  return pack.read(a, repo, id, Limits.defaults(), output, temp, delta);
+  return pack.read(a, repo, id, Limits.defaults(), output, temp, delta)
 }
 ```
 
@@ -103,39 +103,39 @@ import std.mem.allocator { AllocRef }
 import std.io
 
 fn printHead(a: AllocRef, address: str, output: &mut [u8], temp: &mut [u8], delta: &mut [u8]) -> i32 {
-  client := https.pool(a, http.Options.defaults(), pool.Limits.defaults());
-  service := match Service.new(a, address) { .Ok(s) => s, .Err(_) => { return 1; }, };
-  caps := match service.discover(&mut client) { .Ok(c) => c, .Err(_) => { return 2; }, };
-  prefixes: [1]str = { "HEAD" };
+  client := https.pool(a, http.Options.defaults(), pool.Limits.defaults())
+  service := match Service.new(a, address) { .Ok(s) => s, .Err(_) => { return 1 }, }
+  caps := match service.discover(&mut client) { .Ok(c) => c, .Err(_) => { return 2 }, }
+  prefixes: [1]str = { "HEAD" }
   listing := match service.lsRefs(&mut client, caps, prefixes[..]) {
-    .Ok(m) => m, .Err(_) => { return 3; },
-  };
-  offset: usize = 0;
-  head: Option<ObjectId> = .None;
+    .Ok(m) => m, .Err(_) => { return 3 },
+  }
+  offset: usize = 0
+  head: Option<ObjectId> = .None
   while (true) {
     row := match remote.nextRef(listing.body(), caps, &mut offset) {
-      .Ok(r) => r, .Err(_) => { return 4; },
-    };
+      .Ok(r) => r, .Err(_) => { return 4 },
+    }
     match row {
-      .None => { break; },
-      .Some(r) => { if (text.eq(r.name, "HEAD")) head = r.object; },
-    };
+      .None => { break },
+      .Some(r) => { if (text.eq(r.name, "HEAD")) head = r.object },
+    }
   }
-  wanted := match head { .Some(id) => id, .None => { return 5; }, };
-  wants: [1]ObjectId = { wanted };
-  haves: [1]ObjectId = {};
+  wanted := match head { .Some(id) => id, .None => { return 5 }, }
+  wants: [1]ObjectId = { wanted }
+  haves: [1]ObjectId = {}
   response := match service.fetchPack(&mut client, caps, wants[..], haves[..0], 1, 16777216) {
-    .Ok(r) => r, .Err(_) => { return 6; },
-  };
+    .Ok(r) => r, .Err(_) => { return 6 },
+  }
   pack := match response.open(a, Limits.defaults(), output, temp, delta) {
-    .Ok(p) => p, .Err(_) => { return 7; },
-  };
+    .Ok(p) => p, .Err(_) => { return 7 },
+  }
   obj := match pack.read(&wanted, output, temp, delta) {
-    .Ok(o) => o, .Err(_) => { return 8; },
-  };
-  commit := match objects.commit(obj) { .Ok(c) => c, .Err(_) => { return 9; }, };
-  io.println(commit.message);
-  return 0;
+    .Ok(o) => o, .Err(_) => { return 8 },
+  }
+  commit := match objects.commit(obj) { .Ok(c) => c, .Err(_) => { return 9 }, }
+  io.println(commit.message)
+  return 0
 }
 ```
 
