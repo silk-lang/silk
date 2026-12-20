@@ -5,18 +5,11 @@ for the LLVM backend, C interop and runtime tests.
 
 ## Bootstrap
 
-The binary seed is Vel release `381-96ec75f2fd40`. The ID and
+The binary seed is Vel release `746-17da0d324bc9`. The ID and
 Linux x86-64 and macOS arm64 archive digests are recorded in
 [`tools/build-stage0.sh`](../tools/build-stage0.sh). The installer checks
 the digest before extraction. It uses `build/stage0` inside the checkout
 and leaves the user's installed Vel alone.
-
-The binary seed requires statement terminators. The script uses it to compile
-the transitional compiler from Git revision `2d7eea6` and its matching stdlib.
-This produces a stage 0 that can read the current tree. Shallow checkouts need
-access to that revision on the remote. Once both native archives of a
-semicolon-free compiler have been verified, pin them and remove this extra
-build step.
 
 ```sh
 tools/build-stage0.sh
@@ -28,9 +21,8 @@ For offline builds, pass a compatible executable to `tools/bootstrap-vel.sh`
 or `tools/build-vel.sh`. To reconstruct the last Silk-based bootstrap, see
 the compiler guide at Git tag `bootstrap-314876d`.
 
-The pinned compiler can miscompile the packed expression operator tags when
-it emits LLVM. Both release and local builds first use Direct at `-O0` to
-build the current compiler. That compiler then emits the LLVM release build.
+Release and local builds first use Direct at `-O0` to build the current
+compiler. That compiler then emits the LLVM release build.
 
 Linux x86-64 release builds use ThinLTO to optimize calls across compiler
 modules. This takes longer to build the compiler but can improve its subsequent
