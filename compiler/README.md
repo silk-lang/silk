@@ -5,11 +5,18 @@ for the LLVM backend, C interop and runtime tests.
 
 ## Bootstrap
 
-The bootstrap compiler is Vel release `381-96ec75f2fd40`. The ID and
+The binary seed is Vel release `381-96ec75f2fd40`. The ID and
 Linux x86-64 and macOS arm64 archive digests are recorded in
 [`tools/build-stage0.sh`](../tools/build-stage0.sh). The installer checks
 the digest before extraction. It uses `build/stage0` inside the checkout
 and leaves the user's installed Vel alone.
+
+The binary seed requires statement terminators. The script uses it to compile
+the transitional compiler from Git revision `2d7eea6` and its matching stdlib.
+This produces a stage 0 that can read the current tree. Shallow checkouts need
+access to that revision on the remote. Once both native archives of a
+semicolon-free compiler have been verified, pin them and remove this extra
+build step.
 
 ```sh
 tools/build-stage0.sh

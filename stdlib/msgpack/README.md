@@ -34,12 +34,12 @@ import std.mem.allocator { AllocRef }
 struct Point { pub x: i32, pub y: i32 }
 
 fn roundTrip(a: AllocRef) -> Result<bool, codec.CodecError> {
-  buf := ByteBuf.new(a);
-  p: Point = { -9, 8 };
-  try codec.encodeToBuf(&p, &mut buf);
-  q: Point = {};
-  try codec.decode(buf.asStr(), &mut q);
-  return .Ok(q.x == p.x && q.y == p.y);
+  buf := ByteBuf.new(a)
+  p: Point = { -9, 8 }
+  try codec.encodeToBuf(&p, &mut buf)
+  q: Point = {}
+  try codec.decode(buf.asStr(), &mut q)
+  return .Ok(q.x == p.x && q.y == p.y)
 }
 ```
 

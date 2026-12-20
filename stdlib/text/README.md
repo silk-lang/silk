@@ -20,11 +20,11 @@ All positions in the string APIs below are UTF-8 byte offsets, and ranges exclud
 import std.text.segmentation { GraphemeCursor }
 
 fn main() -> i32 {
-  text: str = "e\xcc\x81🇧🇷";
-  cursor := GraphemeCursor.new();
-  if (cursor.next(text) != 3) return 1;
-  if (cursor.next(text) != text.len) return 1;
-  return 0;
+  text: str = "e\xcc\x81🇧🇷"
+  cursor := GraphemeCursor.new()
+  if (cursor.next(text) != 3) return 1
+  if (cursor.next(text) != text.len) return 1
+  return 0
 }
 ```
 

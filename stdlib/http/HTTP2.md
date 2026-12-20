@@ -14,17 +14,17 @@ import std.tls { Client }
 
 fn fetch(a: AllocRef) -> Result<http2.Response, http2.Http2Error> {
   socket := match http.dial("example.org", 443, 5000) {
-    .Ok(s) => s, .Err(_) => { return .Err(.IoFailed); },
-  };
-  socket.setReadTimeoutMs(5000);
-  socket.setWriteTimeoutMs(5000);
-  protocols: [1]str = { "h2" };
+    .Ok(s) => s, .Err(_) => { return .Err(.IoFailed) },
+  }
+  socket.setReadTimeoutMs(5000)
+  socket.setWriteTimeoutMs(5000)
+  protocols: [1]str = { "h2" }
   stream := match Client.connectWithAlpn(socket, "example.org", protocols[..]) {
-    .Ok(s) => s, .Err(_) => { return .Err(.IoFailed); },
-  };
-  result := http2.get<Client>(a, &mut stream, "https", "example.org", "/", 1048576);
-  _ := stream.shutdown();
-  return result;
+    .Ok(s) => s, .Err(_) => { return .Err(.IoFailed) },
+  }
+  result := http2.get<Client>(a, &mut stream, "https", "example.org", "/", 1048576)
+  _ := stream.shutdown()
+  return result
 }
 ```
 
@@ -45,32 +45,32 @@ import std.tls { Client }
 import std.text
 
 fn upload(a: AllocRef, tls: &mut Client, authority: str, body: &[u8]) -> Result<u16, Http2Error> {
-  client := try Connection.new(a, Role.Client, Limits.defaults());
-  try client.start(tls);
-  while (!client.peerSettings()) { _ := try h2.receive<Client>(&mut client, tls); }
+  client := try Connection.new(a, Role.Client, Limits.defaults())
+  try client.start(tls)
+  while (!client.peerSettings()) { _ := try h2.receive<Client>(&mut client, tls) }
   fields: [4]Field = {
     { ":method", "POST", false }, { ":scheme", "https", false },
     { ":authority", authority, false }, { ":path", "/upload", false },
-  };
-  id := try client.open(tls, fields[..], body.len == 0);
-  pos: usize = 0;
-  status: u16 = 0;
+  }
+  id := try client.open(tls, fields[..], body.len == 0)
+  pos: usize = 0
+  status: u16 = 0
   while (true) {
     if (pos < body.len && client.writable(id) != 0) {
-      pos += try client.sendData(tls, id, body[pos..], true);
-      continue;
+      pos += try client.sendData(tls, id, body[pos..], true)
+      continue
     }
-    event := try h2.receive<Client>(&mut client, tls);
-    if (event.kind == Kind.GoAway && event.stream < id) return .Err(.GoAway);
-    if (event.stream != id) continue;
-    if (event.kind == Kind.Reset || event.kind == Kind.StreamError) return .Err(.Reset);
+    event := try h2.receive<Client>(&mut client, tls)
+    if (event.kind == Kind.GoAway && event.stream < id) return .Err(.GoAway)
+    if (event.stream != id) continue
+    if (event.kind == Kind.Reset || event.kind == Kind.StreamError) return .Err(.Reset)
     if (event.kind == Kind.Headers) {
-      field := match event.fields.get(0) { .Some(f) => f, .None => { return .Err(.InvalidHeader); }, };
-      status = match text.parseU64(field.value) { .Some(n) => (u16)n, .None => { return .Err(.InvalidHeader); }, };
+      field := match event.fields.get(0) { .Some(f) => f, .None => { return .Err(.InvalidHeader) }, }
+      status = match text.parseU64(field.value) { .Some(n) => (u16)n, .None => { return .Err(.InvalidHeader) }, }
     }
-    if (event.endStream) return .Ok(status);
+    if (event.endStream) return .Ok(status)
   }
-  return .Err(.Protocol);
+  return .Err(.Protocol)
 }
 ```
 
@@ -84,15 +84,15 @@ import std.mem.allocator { AllocRef }
 import std.tls { Stream }
 
 fn serve(a: AllocRef, tls: &mut Stream) -> Result<bool, Http2Error> {
-  server := try Connection.new(a, Role.Server, Limits.defaults());
-  try server.start(tls);
-  fields: [1]Field = { { ":status", "204", false } };
+  server := try Connection.new(a, Role.Server, Limits.defaults())
+  try server.start(tls)
+  fields: [1]Field = { { ":status", "204", false } }
   while (true) {
-    event := try h2.receive<Stream>(&mut server, tls);
-    if (event.endStream) try server.sendHeaders(tls, event.stream, fields[..], true);
-    if (server.draining() && server.active() == 0) return server.shutdown(tls, 0);
+    event := try h2.receive<Stream>(&mut server, tls)
+    if (event.endStream) try server.sendHeaders(tls, event.stream, fields[..], true)
+    if (server.draining() && server.active() == 0) return server.shutdown(tls, 0)
   }
-  return .Ok(true);
+  return .Ok(true)
 }
 ```
 

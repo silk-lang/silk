@@ -14,9 +14,9 @@ import std.http { HttpError }
 import std.mem.allocator { AllocRef }
 
 fn status(a: AllocRef, address: str) -> Result<u16, HttpError> {
-  response := try https.get(a, address);
-  head := try response.head();
-  return .Ok(head.status);
+  response := try https.get(a, address)
+  head := try response.head()
+  return .Ok(head.status)
 }
 ```
 
@@ -35,24 +35,24 @@ import std.io.writer
 
 fn main() -> i32 {
   server := match Server.fromPemFiles("cert.pem", "key.pem") {
-    .Ok(s) => s, .Err(_) => { return 1; },
-  };
+    .Ok(s) => s, .Err(_) => { return 1 },
+  }
   listener := match TcpListener.bind(Endpoint.loopback(8443), 8) {
-    .Ok(l) => l, .Err(_) => { return 2; },
-  };
+    .Ok(l) => l, .Err(_) => { return 2 },
+  }
   socket := match listener.accept() {
-    .Ok(t) => t, .Err(_) => { return 3; },
-  };
-  socket.setReadTimeoutMs(5000);
-  socket.setWriteTimeoutMs(5000);
-  protocols: [1]str = { "greeting/1" };
+    .Ok(t) => t, .Err(_) => { return 3 },
+  }
+  socket.setReadTimeoutMs(5000)
+  socket.setWriteTimeoutMs(5000)
+  protocols: [1]str = { "greeting/1" }
   stream := match server.acceptWithAlpn(socket, protocols[..]) {
-    .Ok(s) => s, .Err(_) => { return 4; },
-  };
+    .Ok(s) => s, .Err(_) => { return 4 },
+  }
   match writer.writeAll(&mut stream, "hello\n") {
-    .Ok(_) => {}, .Err(_) => { return 5; },
-  };
-  return match stream.shutdown() { .Ok(_) => 0, .Err(_) => 6, };
+    .Ok(_) => {}, .Err(_) => { return 5 },
+  }
+  return match stream.shutdown() { .Ok(_) => 0, .Err(_) => 6, }
 }
 ```
 
@@ -77,12 +77,12 @@ import std.net { TcpStream }
 import std.tls { Client, ClientOptions, PemFiles, Stream, TlsError }
 
 fn connect(socket: TcpStream, host: str) -> Result<Stream, TlsError> {
-  identity: PemFiles = { "client-chain.pem", "client-key.pem" };
-  options := ClientOptions.defaults();
-  options.identity = .Some(identity);
-  options.caFile = .Some("server-ca.pem");
-  protocols: [1]str = { "greeting/1" };
-  return Client.connectWithOptions(socket, host, protocols[..], &options);
+  identity: PemFiles = { "client-chain.pem", "client-key.pem" }
+  options := ClientOptions.defaults()
+  options.identity = .Some(identity)
+  options.caFile = .Some("server-ca.pem")
+  protocols: [1]str = { "greeting/1" }
+  return Client.connectWithOptions(socket, host, protocols[..], &options)
 }
 ```
 

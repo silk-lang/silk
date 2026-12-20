@@ -22,9 +22,9 @@ import std.json { Number }
 import std.mem.allocator { AllocRef }
 
 fn exactCents(a: AllocRef, input: str) -> bool {
-  amount := match Number.parse(input) { .Ok(n) => n, .Err(_) => { return false; }, };
-  cent := match Number.parse("0.01") { .Ok(n) => n, .Err(_) => { return false; }, };
-  return match amount.multipleOf(a, &cent) { .Ok(v) => v, .Err(_) => false, };
+  amount := match Number.parse(input) { .Ok(n) => n, .Err(_) => { return false }, }
+  cent := match Number.parse("0.01") { .Ok(n) => n, .Err(_) => { return false }, }
+  return match amount.multipleOf(a, &cent) { .Ok(v) => v, .Err(_) => false, }
 }
 ```
 
@@ -62,9 +62,9 @@ import std.mem.allocator { AllocRef }
 
 fn check(a: AllocRef, value: &JsonDoc) -> bool {
   rule := match Schema.parse(a, "{\"type\":\"integer\",\"minimum\":1}") {
-    .Ok(v) => v, .Err(_) => { return false; },
-  };
-  return match rule.validate(a, value) { .Ok(v) => v, .Err(_) => false };
+    .Ok(v) => v, .Err(_) => { return false },
+  }
+  return match rule.validate(a, value) { .Ok(v) => v, .Err(_) => false }
 }
 ```
 
@@ -116,11 +116,11 @@ import std.mem.allocator { AllocRef }
 fn load(a: AllocRef) -> bool {
   docs: [1]Resource = {
     { "https://example.org/id", "{\"type\":\"integer\"}" },
-  };
-  source := "{\"$id\":\"https://example.org/root\",\"$ref\":\"id\"}";
+  }
+  source := "{\"$id\":\"https://example.org/root\",\"$ref\":\"id\"}"
   return match Schema.parseWithResources(a, source, docs[..]) {
     .Ok(_) => true, .Err(_) => false,
-  };
+  }
 }
 ```
 
@@ -175,9 +175,9 @@ import std.json.schema_metas
 import std.mem.allocator { AllocRef }
 
 fn meta(a: AllocRef) -> Result<Schema, SchemaError> {
-  docs := schema_metas.documents();
-  ref := "{\"$ref\":\"https://json-schema.org/draft/2020-12/schema\"}";
-  return Schema.parseWithResources(a, ref, docs.resources[..]);
+  docs := schema_metas.documents()
+  ref := "{\"$ref\":\"https://json-schema.org/draft/2020-12/schema\"}"
+  return Schema.parseWithResources(a, ref, docs.resources[..])
 }
 ```
 
@@ -203,8 +203,8 @@ import std.json.schema { Schema, SchemaError, ValidationOptions }
 import std.mem.allocator { AllocRef }
 
 fn checkFormats(a: AllocRef, schema: &Schema, doc: &JsonDoc) -> Result<bool, SchemaError> {
-  options: ValidationOptions = { .assertFormats = true };
-  return schema.validateWithOptions(a, doc, options);
+  options: ValidationOptions = { .assertFormats = true }
+  return schema.validateWithOptions(a, doc, options)
 }
 ```
 

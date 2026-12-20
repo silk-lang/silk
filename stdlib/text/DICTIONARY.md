@@ -11,20 +11,20 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator();
-  a := AllocRef.from(&mut sys);
-  tables: Dictionaries = {};
-  tables.thai = thai.dictionary();
-  offsets := Vec<usize>.new(a);
-  lines := Vec<BreakOpportunity>.new(a);
-  s: str = "ภาษาไทย";
+  sys := makeSystemAllocator()
+  a := AllocRef.from(&mut sys)
+  tables: Dictionaries = {}
+  tables.thai = thai.dictionary()
+  offsets := Vec<usize>.new(a)
+  lines := Vec<BreakOpportunity>.new(a)
+  s: str = "ภาษาไทย"
   match dictionary.words(s, &tables, &mut offsets) {
-    .Ok(_) => {}, .Err(_) => { return 1; },
-  };
+    .Ok(_) => {}, .Err(_) => { return 1 },
+  }
   match line_break.breaksWithDictionary(s, LineOptions.new(), offsets.asSlice(), &mut lines) {
-    .Ok(_) => {}, .Err(_) => { return 2; },
-  };
-  return lines.len() == 2 && lines.asSlice()[0].offset == 12 ? 0 : 3;
+    .Ok(_) => {}, .Err(_) => { return 2 },
+  }
+  return lines.len() == 2 && lines.asSlice()[0].offset == 12 ? 0 : 3
 }
 ```
 

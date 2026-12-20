@@ -42,9 +42,9 @@ import std.wasm.bridge { WireError }
 struct Packet { pub sequence: u32, pub payload: str }
 
 fn roundTrip(input: &[u8], output: &mut [u8]) -> Result<usize, WireError> {
-  packet: Packet = {};
-  try codec.decode(input, &mut packet);
-  return codec.encodeInto(&packet, output);
+  packet: Packet = {}
+  try codec.decode(input, &mut packet)
+  return codec.encodeInto(&packet, output)
 }
 ```
 

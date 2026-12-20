@@ -86,7 +86,7 @@ In addition to a plain integer exit status, `main` can return a `Result` or a la
 
 ```vel
 fn main() -> Result<i32, u8> {
-  return .Ok(0);
+  return .Ok(0)
 }
 ```
 
@@ -197,18 +197,18 @@ Write co-located top-level `test "name" [! Err] { ... }` blocks directly inside 
 
 ```vel
 test "loadConfig parses mock IO" ! ConfigError {
-  a := testAlloc();
-  mock := MockIo.new(a);
-  _ := expectOk(mock.seedFd(10, "remote:8443\n"));
-  logs := MemoryLogger.new(a, LogLevel.Info);
+  a := testAlloc()
+  mock := MockIo.new(a)
+  _ := expectOk(mock.seedFd(10, "remote:8443\n"))
+  logs := MemoryLogger.new(a, LogLevel.Info)
 
   cfg := run effect {
     run loadConfig(10, a)
   }
   |> Effect.provide(&mut mock)
-  |> Effect.provide(&mut logs);
+  |> Effect.provide(&mut logs)
 
-  expectDeepEq(&cfg, &expected);
+  expectDeepEq(&cfg, &expected)
 }
 ```
 
