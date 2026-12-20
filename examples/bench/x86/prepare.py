@@ -25,7 +25,7 @@ fn main() -> i32 {
   seed: u32 = 634721
   for (i: usize = 0; i < 131072; i++) {
     seed = seed * 1664525 + 1013904223
-    x := (u8)(seed >> 24)
+    x := @cast<u8>(seed >> 24)
     bytes[i] = x
     digits[i] = x < 48 ? 10 : 48 + x % 10
   }
@@ -37,7 +37,7 @@ fn main() -> i32 {
       start := now()
       result := run({i}, &{array}[0], {n}, {reps})
       elapsed := now() - start
-      _ := printf("%u %u %llu\\n", (u32){i}, result, elapsed)
+      _ := printf("%u %u %llu\\n", @cast<u32>({i}), result, elapsed)
     }}
 '''
     (root/'main.vel').write_text(code+'  }\n  return 0\n}\n')
