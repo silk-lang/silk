@@ -168,10 +168,31 @@ vel task <name>   # Run a named task (pass task args directly)
 
 For LLVM link-time optimization, use `vel build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `vel compile` can replay them.
 
+### Build cache
+
+Project commands and direct compilation share compiler artifacts under
+`$VEL_HOME/cache/v1` (default `~/.vel/cache/v1`). The compiler keeps separate
+stores for Vel and `vel cc` and scopes each store to the compiler executable.
+Compatible builds reuse module interfaces, compiled fragments, function bodies
+and LLVM objects across projects and worktrees. Outputs, test records, step
+stamps and the editor's last successful request stay in the project's `.vel-cache/`
+by default.
+
+Try switching configurations with `vel build --trace`, `vel build --cfg fast --trace`,
+then `vel build --trace` again. Vel can reuse the first configuration's fragments
+on the third build. It still checks the current output before skipping the link.
+Set distinct `out` paths on named targets to keep both executables.
+
+Use `vel build --cache-dir ./scratch` to put project state and compiler caches
+under a directory of your choice. For direct compilation, `vel --cache-dir DIR main.vel`
+sets the compiler cache itself. [Cache details](docs/workspaces.md#cache-locations)
+cover configuration keys and concurrent builds.
+
 ### Workspaces
 
 A [workspace](docs/workspaces.md) names projects in `vel.work.toml`. Each member
-keeps its own `tasks.vel`, working directory, outputs and cache. From this repo:
+keeps its own `tasks.vel`, working directory, outputs and test records. Members
+share compiler artifacts by default. From this repo:
 
 ```sh
 vel graph build --all                       # Inspect jobs without running tasks
@@ -199,6 +220,17 @@ greeting = { path = "../salutations" }
 ```
 
 In [the example app](examples/packages/app/src/main.vel), `import greeting { message }` gets `message` from [the dependency's `src/lib.vel`](examples/packages/salutations/src/lib.vel). That file re-exports `message` from `english.vel`. Consumers cannot import `greeting.english` directly.
+
+To use the same library from Git, replace the `greeting` dependency with a full
+commit pin. The optional `path` selects a package inside the repository.
+
+```toml
+[dependencies]
+greeting = { git = "https://github.com/silk-lang/vel.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
+```
+
+Vel fetches a [pinned dependency](docs/package-build-plan.md#git-dependencies)
+on first import and reuses the checkout offline.
 
 Try the two targets in [tasks.vel](examples/packages/app/tasks.vel) with `vel` on `PATH`:
 
