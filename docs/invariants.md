@@ -19,7 +19,7 @@
 
 ## Discovery, Identity & Resolution (`M1`–`M6`)
 
-- **`M1` — Reachability-only discovery.** The compiler discovers source files strictly by following active `import` statements starting from the entry module (and in non-test builds, skipping `test import ...` directives and demand-pruning unreferenced non-entry `pub import` re-exports whose targets/bindings are never used locally or requested downstream). Unreachable files are never `stat`'d, read, parsed, cached, or watched; directory globbing is forbidden. Creating, editing, or deleting an unreachable file has zero observable effect on build output, diagnostics, or cache keys.
+- **`M1` — Reachability-only discovery.** The compiler discovers source files strictly by following active `import` statements starting from the entry module. Non-test builds skip `test import ...` directives and prune non-entry `pub import` re-exports that are neither used locally nor requested downstream. Test builds follow all re-exports in the package under test, unpackaged projects and the standard library, but apply the same demand pruning to dependency packages. Unreachable files are never `stat`'d, read, parsed, cached, or watched; directory globbing is forbidden. Creating, editing, or deleting an unreachable file has zero observable effect on build output, diagnostics, or cache keys.
 - **`M2` — Canonical module identity.** A module in a package build is identified by its defining package and its local dotted path `a.b.c`, not by the alias used to reach it. One package name must resolve to one source root per target. Multiple aliases for that package share one module, type, and symbol identity; the same local path in different packages denotes different modules. Direct-file and manifest-free compilation retain one root (`--root`, defaulting to the entry file's directory). Import path segments must be identifiers; relative imports (`.` / `..`) and path traversal are forbidden.
 - **`M3` — Unambiguous file mapping.** A local module path `a.b` maps to either `<root>/a/b.vel` or `<root>/a/b/mod.vel` in the importing package's source root:
   - If both exist → hard compile error.
@@ -48,12 +48,12 @@
 - **`I4` — Non-transitive imports & explicit re-exports (`pub import`).**
   - Regular `import` bindings are file-local and non-transitive (importers of `M` do not see `M`'s private imports).
   - `pub import a.b { Foo, Bar as Baz }` and `pub import a.b [as B] [{ ... }]` (never wildcards) explicitly re-export named `pub` members or namespaces into the current module's public export table.
-  - In non-test builds, a `pub import` in a non-entry module is only resolved/activated when its binding is referenced in that module's non-test body or demanded by a downstream importer via selective imports or `B.member` / whole-namespace uses.
+  - Where demand pruning applies (see `M1`), a `pub import` is resolved only when its binding is referenced in the module's active code or demanded by a downstream importer via selective imports or `B.member` / whole-namespace uses.
   - Re-exports preserve the defining module's canonical symbol and type identity (no duplicate types and no duplicate codegen).
   - Only the specifically re-exported items participate in the re-exporting module's `interface_hash` — never unrelated `pub` or private items of `a.b`.
 - **`I5` — Duplicate module imports merge; local collisions fail.** Multiple `import` statements targeting the same module in one file merge cleanly (e.g. `import a.b { x }` + `import a.b { y }`). Any local name collision — across imports, aliases, top-level declarations, or duplicate binding of the same member name — is a hard compile error (resolved explicitly via `as`).
 - **`I6` — Closed namespace lookup.** Qualified lookup `B.x` inspects strictly `B`'s public export table, with no fallback to enclosing scopes or non-re-exported transitive imports.
-- **`I7` — Unused imports are non-semantic.** Target module existence and validity are verified for active imports (unreferenced non-entry `pub import`s are pruned on demand in non-test builds), and unused imports never affect codegen, linking, or downstream `interface_hash` values.
+- **`I7` — Unused imports are non-semantic.** Target module existence and validity are verified for active imports (see `M1` for re-export pruning), and unused imports never affect codegen, linking, or downstream `interface_hash` values.
 
 ---
 
