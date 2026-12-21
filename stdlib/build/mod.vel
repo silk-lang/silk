@@ -1,4 +1,5 @@
 // Immediate-mode build & task runner with two-tier step caching and BuildRequest JSON emission (`std.build`).
+import std.build.shared_step as SharedStep
 import std.collections.slice
 import std.mem.layout { AllocError }
 import std.mem.allocator { AllocRef }
@@ -82,6 +83,9 @@ pub struct StepSpec {
   pub outputs: []const str,
   pub deps: []const str,
   pub salt: str,
+  /// Share deterministic, non-executable output files across checkouts.
+  /// Supply a versioned salt covering all generator inputs outside the file list.
+  pub shared: bool,
 }
 
 pub struct StepReport {
@@ -517,7 +521,7 @@ fn statPaths(a: AllocRef, paths: &Vec<ByteBuf>) -> Result<Vec<FileStatMeta>, All
   return .Ok(out)
 }
 
-fn hashFileListContents(a: AllocRef, paths: &Vec<ByteBuf>, seed: Hash128) -> Hash128 {
+fn hashFileListContents(a: AllocRef, root: str, paths: &Vec<ByteBuf>, seed: Hash128) -> Hash128 {
   h := Hasher128.new()
   h.writeU64(seed.lo)
   h.writeU64(seed.hi)
@@ -526,7 +530,7 @@ fn hashFileListContents(a: AllocRef, paths: &Vec<ByteBuf>, seed: Hash128) -> Has
   i: usize = 0
   while (i < sl.len) {
     p := sl[i].asStr()
-    h.writeLenPrefixed(p)
+    h.writeLenPrefixed(SharedStep.logical(root, p))
     match fs.readFile(a, p) {
       .Ok(buf) => {
         h.writeByte(1)
@@ -693,15 +697,8 @@ impl StoredTarget {
         .Err(_) => { return .Err(.OutOfMemory) },
       }
     }
-    tCacheBuf := ByteBuf.new(a)
-    if (spec.cacheDir.len > 0) {
-      tCacheBuf = try ByteBuf.fromStr(a, spec.cacheDir)
-    } else {
-      tCacheBuf = match fs.joinPath(a, cacheDir, "compiler") {
-        .Ok(b) => b,
-        .Err(_) => { return .Err(.OutOfMemory) },
-      }
-    }
+    // Empty selects the compiler's shared store, independent of the output directory.
+    tCacheBuf := try ByteBuf.fromStr(a, spec.cacheDir)
     tripleBuf := try ByteBuf.fromStr(a, spec.targetTriple)
     cfgsBuf := try cloneStrList(a, spec.cfgs)
     extraBuf := try cloneStrList(a, spec.extraArgs)
@@ -925,6 +922,10 @@ impl Build {
 
     // Expand input files (directories expand recursively and sorted).
     inPaths := Vec<ByteBuf>.new(a)
+    portable := spec.shared && spec.salt.len > 0 && spec.outputs.len > 0
+    if (portable) {
+      try inPaths.push(try resolveProjectPath(a, self._projectRoot.asStr(), "tasks.vel"))
+    }
     ii: usize = 0
     while (ii < spec.inputs.len) {
       rp := try resolveProjectPath(a, self._projectRoot.asStr(), spec.inputs[ii])
@@ -970,6 +971,9 @@ impl Build {
 
     // Compute argsHash = hash(name, salt, deps.outDigest, input paths, output paths).
     ah := Hasher128.new()
+    base := portable ? (try self._projectRoot.clone(a)) : ByteBuf.new(a)
+    prefix := base.asStr()
+    if (portable) { ah.writeLenPrefixed("vel-shared-step-v1") }
     ah.writeLenPrefixed(spec.name)
     ah.writeLenPrefixed(spec.salt)
     ah.writeU64(@cast<u64>(spec.deps.len))
@@ -992,14 +996,14 @@ impl Build {
     inSl := inPaths.asSlice()
     pi: usize = 0
     while (pi < inSl.len) {
-      ah.writeLenPrefixed(inSl[pi].asStr())
+      ah.writeLenPrefixed(SharedStep.logical(prefix, inSl[pi].asStr()))
       pi = pi + 1
     }
     ah.writeU64(@cast<u64>(outPaths.len()))
     outSl := outPaths.asSlice()
     po: usize = 0
     while (po < outSl.len) {
-      ah.writeLenPrefixed(outSl[po].asStr())
+      ah.writeLenPrefixed(SharedStep.logical(prefix, outSl[po].asStr()))
       po = po + 1
     }
     argsHash := ah.finish()
@@ -1189,7 +1193,7 @@ impl Build {
     }
 
     // Tier 2: content hash early cutoff.
-    stepKey := hashFileListContents(a, &inPaths, argsHash)
+    stepKey := hashFileListContents(a, prefix, &inPaths, argsHash)
     keyHex := try hashToHexBuf(a, stepKey)
 
     if (stampValid && allInsExist && allOutsExist && buildStrEq(stampKeyHex, keyHex.asStr())) {
@@ -1204,7 +1208,7 @@ impl Build {
         oi2 = oi2 + 1
       }
       if (outsPathMatch) {
-        curOutDigest := hashFileListContents(a, &outPaths, stepKey)
+        curOutDigest := hashFileListContents(a, prefix, &outPaths, stepKey)
         curOutHex := try hashToHexBuf(a, curOutDigest)
         if (buildStrEq(stampOutHex, curOutHex.asStr())) {
           _ := writeStampFile(
@@ -1223,6 +1227,21 @@ impl Build {
           }
           return self.recordStep(spec, stepKey, curOutDigest, 2, false)
         }
+      }
+    }
+
+    // After both local fast paths miss, portable steps may restore their files.
+    shared := ByteBuf.new(a)
+    if (portable && allInsExist) {
+      shared = try SharedStep.location(a, keyHex.asStr())
+      if (!shared.isEmpty() && SharedStep.restore(a, shared.asStr(), outSl)) {
+        metas := try statPaths(a, &outPaths)
+        digest := hashFileListContents(a, prefix, &outPaths, stepKey)
+        hex := try hashToHexBuf(a, digest)
+        _ := writeStampFile(a, stampPath.asStr(), argsHex.asStr(), keyHex.asStr(), hex.asStr(),
+          &inPaths, &inMetas, &outPaths, &metas)
+        if (self._trace) { emitStepTrace(spec.name, "hit (shared)") }
+        return self.recordStep(spec, stepKey, digest, 3, false)
       }
     }
 
@@ -1248,8 +1267,11 @@ impl Build {
     }
 
     // Re-stat outputs and hash generated outputs.
+    if (!shared.isEmpty() && hashFileListContents(a, prefix, &inPaths, argsHash).eq(stepKey)) {
+      _ := try SharedStep.save(a, shared.asStr(), outSl)
+    }
     postOutMetas := try statPaths(a, &outPaths)
-    outDigest := hashFileListContents(a, &outPaths, stepKey)
+    outDigest := hashFileListContents(a, prefix, &outPaths, stepKey)
     outHex := try hashToHexBuf(a, outDigest)
     _ := writeStampFile(
       a,

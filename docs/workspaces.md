@@ -1,9 +1,43 @@
 # Workspaces, progress and watch mode
 
 A workspace lets you run several projects from one directory. A **member** is a
-project with its own working directory, targets, tasks and cache. A **module**
+project with its own working directory, targets, tasks and local state. A **module**
 is a source file reached through an import. Adding a member does not make its
 modules importable or run its tasks when a package imports it.
+
+## Cache locations
+
+The shared root is `$VEL_HOME/cache/v1`, falling back to `$HOME/.vel/cache/v1`.
+Vel uses absolute home paths. With neither available the default persistent
+compiler store is disabled. Local projects and worktrees can use the same store.
+
+| Location | Contents |
+| --- | --- |
+| `vel/<compiler>/` | Vel module and function records, file scans and whole-build checks |
+| `vel-pp/<compiler>/` | Vel preprocessor records |
+| `cc/<compiler>/` | C compiler records |
+| `llvm-obj/` under each compiler store | LLVM objects keyed by target, code generation settings and fragment/debug contents |
+| `steps/` | [Opt-in generator outputs](package-build-plan.md#sharing-generated-files) |
+| Project `.vel-cache/` | Outputs, task executable, build requests, locks, step stamps and test results |
+
+Compiler identity uses the executable size and timestamps. Within a compiler store,
+a module key includes its canonical identity, tokens, target, compilation settings
+and imported interfaces. Backend, optimization and debug settings distinguish
+generated fragments. Debug and test fragments also key on source paths. An
+unchanged build checks the entry, root, output path and watched file stamps.
+Moving a project can therefore require a fresh scan while reusing compiled code.
+
+Each immutable segment has a mapped lookup table. A short lock protects
+publication of the segment list and compaction. Concurrent compilers can read
+the previous snapshot and merge independent results. The segment store compacts
+when it exceeds 64 segments, 524,288 entries or 1 GiB per compiler namespace.
+These limits exclude separate LLVM objects, Git checkouts and generated files.
+
+An explicit `--cache-dir DIR` on a project puts compiler records in `DIR/compiler`
+and task compiler records in `DIR/tasks-cache`. A target's explicit
+`TargetSpec.cacheDir` takes precedence for that target. The workspace runner
+rejects a project directory override spanning several members because their
+mutable outputs and locks would collide.
 
 ## Try it in Vel
 

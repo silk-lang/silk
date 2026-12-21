@@ -2,9 +2,9 @@
 
 **The manifest says where code lives. A task says what to build. Imports decide what is reached.**
 
-This document covers local path dependencies, `std.build` targets and replayable build requests.
+This document covers local and commit-pinned dependencies, `std.build` targets and replayable build requests.
 For scheduling jobs across projects without changing package resolution, see [Workspaces](workspaces.md).
-Fetching packages, Git pins, registries and version solving are outside this guide.
+Vel does not resolve registry packages or version ranges.
 For a runnable project, see [the package example](../examples/packages/app/tasks.vel) and
 [its commands](../README.md#local-packages).
 
@@ -73,6 +73,33 @@ Neither opens `../fixtures` unless an import actually reaches it.
   default target with `.opt = .O2`. An ordinary task that returns an exit code without submitting
   does not trigger a build, even if a previous invocation submitted one.
 
+### Git dependencies
+
+A dependency with `git` requires `rev`, the full 40- or 64-digit hexadecimal commit
+ID. Branch names, tags and abbreviated IDs are rejected. The optional relative
+`path` selects a package directory within the checkout and defaults to its root.
+
+```toml
+[dependencies]
+greeting = { git = "https://github.com/silk-lang/vel.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
+```
+
+The first active import during a build, run, test or plan uses `git` on `PATH`
+to fetch the exact commit. The server must allow fetching that commit by ID.
+Vel checks the resolved commit, removes Git metadata and atomically publishes
+the source tree at `$VEL_HOME/git/<rev>` (default `~/.vel/git/<rev>`). Concurrent
+builds coordinate per commit. Later builds can run offline. Treat the shared
+tree as read-only. To fetch it again, remove the commit directory while no
+build is using it.
+
+Use HTTPS URLs. Local projects can also use an absolute repository path or
+`file:///` URL. Within a Git checkout, source directories and local path
+dependencies must remain in that checkout. Further Git dependencies must use
+HTTPS and full pins. Git symlinks are materialized as text and submodules are
+not initialized. Imported packages expose the same `lib.vel` interface as
+local dependencies. A frozen request records absolute source directories,
+so replay requires those checkouts to remain available.
+
 ### Generated files in named tasks
 
 `b.step(spec, generate)` checks the step cache and runs the generator on a miss during `vel build`,
@@ -84,6 +111,21 @@ call `b.runStep(spec, generate)` on the `build.Build` before submitting.
 it to `release`, use the selected branch of `b.beginTask("release", ...)`, run the step there,
 then get `b.taskContext()` to submit the target and pass the result to `b.finishTask(...)`.
 Neither `step` nor `runStep` runs the generator during `vel plan`.
+
+### Sharing generated files
+
+Steps normally use local stamps. For a deterministic step whose only effects
+are writing regular, non-executable files, set `.shared = true` and give it a
+nonempty versioned `.salt`. See [the greeting generator](../examples/tasks_app/tasks.vel).
+Include every input in the file list and encode any other influences, such as
+tool versions and configuration, in the salt. Keep steps that observe the
+clock, absolute checkout location or undeclared state local.
+
+After a local miss, Vel looks in `$VEL_HOME/cache/v1/steps` using the step name,
+salt, dependency output hashes, declared paths, input contents and `tasks.vel`.
+Project-relative paths allow reuse across checkouts. A shared hit restores the
+declared outputs, updates the local stamp and reports `hit (shared)` with
+`--trace`. An explicit project `--cache-dir` disables shared step storage.
 
 ## Package boundaries
 
