@@ -95,13 +95,15 @@ const MAGIC_L4: u32 = 0x364C4343 // "CCL6" (includes BodyIfaceRead + seenDigest)
 const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
 const MAGIC_FRAG: u32 = 0x47524643 // "CFRG"
 const MAGIC_MOD_FRAG: u32 = 0x35464D56 // "VMF5" (Phase 3 strict modern Vel syntax)
-const MAGIC_VEL_NOOP: u32 = 0x504E4D56 // "VMNP"
-const MAGIC_VEL_SCAN: u32 = 0x37534D56 // "VMS7" (Phase 3 strict modern Vel syntax)
+const MAGIC_VEL_NOOP: u32 = 0x514E4D56 // "VMNQ" (adds content hashes)
+const MAGIC_VEL_SCAN: u32 = 0x38534D56 // "VMS8" (adds the content hash)
 /// Verified whole-build batch-`stat` no-op hit for `vel` (`M1`, `M3`, `P3`, `D1`).
 pub owned struct VelNoOpHit {
   pub packageTable: ByteBuf,
   pub moduleCount: u32,
   pub stderrBytes: ByteBuf,
+  /// The record with current stamps, when a file was only touched or copied. Empty otherwise.
+  pub restamped: ByteBuf,
 }
 
 /// One cached named import member stored in a `VMS5` discovery record.
@@ -131,6 +133,7 @@ pub owned struct CachedScanImport {
 pub owned struct CachedVelScan {
   pub headerEndOffset: usize,
   pub tokensHash: ContentHash,
+  pub contentHash: ContentHash,
   pub imports: Vec<CachedScanImport>,
 }
 
@@ -1172,9 +1175,9 @@ fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
     && @cast<u32>(a.ctimeNsec) == @cast<u32>(b.ctimeNsec)
 }
 
-fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocError> {
-  record: [34]u8 = {}
-  bytes := record[0..34]
+const STAT_ENTRY_BYTES: usize = 34
+
+fn writeStatEntry(bytes: &mut [u8], st: StatBatchEntry) -> void {
   bytes[0] = st.exists ? 1u8 : 0u8
   bytes[1] = st.isDir ? 1u8 : 0u8
   _ := writeU64Le(bytes, 2, st.size)
@@ -1182,7 +1185,56 @@ fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocErr
   _ := writeU32Le(bytes, 18, @cast<u32>(st.mtimeNsec))
   _ := writeU64Le(bytes, 22, @cast<u64>(st.ctimeSec))
   _ := writeU32Le(bytes, 30, @cast<u32>(st.ctimeNsec))
-  return out.pushBytes(bytes)
+}
+
+fn pushStatEntry(out: &mut ByteBuf, st: StatBatchEntry) -> Result<bool, AllocError> {
+  record: [34]u8 = {}
+  writeStatEntry(record[0..34], st)
+  return out.pushBytes(record[0..34])
+}
+
+/// A checkout, a restored cache or `cp -a` gives a file new stamps but the same bytes. `live` must
+/// be observed before the read, so that a later write cannot hide behind it. A zero hash is unknown.
+fn sameContent(a: AllocRef, path: &[u8], live: StatBatchEntry, recorded: StatBatchEntry, hash: ContentHash) -> Result<bool, AllocError> {
+  static if (Target.os == TargetOs.Darwin) {
+    // A rename that only changes case also changes the stamps, and discovery must see it.
+    return .Ok(false)
+  }
+  if (!live.exists || live.isDir || recorded.isDir || live.size != recorded.size || (hash.high | hash.low) == 0) {
+    return .Ok(false)
+  }
+  match fs.readFile(a, path) {
+    .Ok(bytes) => { return .Ok(ContentHash.equals(ContentHash.of(bytes.asBytes()), hash)) },
+    .Err(err) => {
+      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(false)
+    },
+  }
+}
+
+fn fileMode(a: AllocRef, path: &[u8]) -> Result<u32, AllocError> {
+  match fs.stat(a, path) {
+    .Ok(meta) => { return .Ok(meta.mode) },
+    .Err(err) => {
+      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(0)
+    },
+  }
+}
+
+/// Hashing a larger output would show in the time of every edited build.
+const MAX_HASHED_OUTPUT: u64 = 4194304
+
+fn sameOutput(a: AllocRef, path: &[u8], live: StatBatchEntry, recorded: StatBatchEntry, hash: ContentHash, mode: u32) -> Result<bool, AllocError> {
+  if (!(try sameContent(a, path, live, recorded, hash))) { return .Ok(false) }
+  return .Ok((try fileMode(a, path)) == mode)
+}
+
+/// Replaces the stamp at `pos` in a copy of `src`, which is made on first use.
+fn restamp(copy: &mut ByteBuf, src: &[u8], pos: usize, live: StatBatchEntry) -> Result<bool, AllocError> {
+  if (copy.len() == 0) { try copy.pushBytes(src) }
+  writeStatEntry(copy.asMutBytes()[pos..pos + STAT_ENTRY_BYTES], live)
+  return .Ok(true)
 }
 
 fn readStatEntry(src: &[u8], r: &mut Reader) -> StatBatchEntry {
@@ -2107,12 +2159,14 @@ impl PersistCache {
   pub fn tryLoadVelScanWithStat(
     self: &mut Self,
     key: Key128,
+    path: &[u8],
     liveStat: StatBatchEntry,
   ) -> Result<Option<CachedVelScan>, AllocError> {
     if (!liveStat.exists || liveStat.isDir) {
       return .Ok(.None)
     }
     a := self._alloc
+    updated := ByteBuf.new(a)
     result := match &self.disk {
       .None => Option<CachedVelScan>.None,
       .Some(disk) => {
@@ -2122,8 +2176,15 @@ impl PersistCache {
           .Some(src) => {
             r: Reader = { .pos = 0, .ok = true }
             if (readU32(src, &mut r) == MAGIC_VEL_SCAN && r.ok) {
+              const statPos := r.pos
               const recordedStat := readStatEntry(src, &mut r)
-              if (r.ok && sameStatEntry(liveStat, recordedStat)) {
+              const contentHash := readHash(src, &mut r)
+              same := r.ok && sameStatEntry(liveStat, recordedStat)
+              if (r.ok && !same && (try sameContent(a, path, liveStat, recordedStat, contentHash))) {
+                try restamp(&mut updated, src, statPos, liveStat)
+                same = true
+              }
+              if (same) {
                 const headerEndOffset := @cast<usize>(readU32(src, &mut r))
                 const tokensHash := readHash(src, &mut r)
                 const impCount := @cast<usize>(readU32(src, &mut r))
@@ -2195,6 +2256,7 @@ impl PersistCache {
                     scanOpt = .Some(CachedVelScan {
                       .headerEndOffset = headerEndOffset,
                       .tokensHash = tokensHash,
+                      .contentHash = contentHash,
                       .imports = imports,
                     })
                   }
@@ -2213,6 +2275,7 @@ impl PersistCache {
     }
     if (hit) {
       self.counters.scansHit = self.counters.scansHit + 1
+      if (updated.len() != 0) { try self.putRecord(key, updated.asBytes()) }
     }
     return .Ok(result)
   }
@@ -2226,6 +2289,7 @@ impl PersistCache {
     fileStat: StatBatchEntry,
     headerEndOffset: usize,
     tokensHash: ContentHash,
+    contentHash: ContentHash,
     imports: &[CachedScanImport],
   ) -> Result<bool, AllocError> {
     self.counters.scansBuilt = self.counters.scansBuilt + 1
@@ -2236,6 +2300,7 @@ impl PersistCache {
     enc := ByteBuf.new(a)
     _ := try pushU32(&mut enc, MAGIC_VEL_SCAN)
     _ := try pushStatEntry(&mut enc, fileStat)
+    _ := try pushHash(&mut enc, contentHash)
     _ := try pushU32(&mut enc, @cast<u32>(headerEndOffset))
     _ := try pushHash(&mut enc, tokensHash)
     _ := try pushU32(&mut enc, @cast<u32>(imports.len))
@@ -2544,30 +2609,44 @@ impl PersistCache {
     const moduleCount := readU32(src, &mut r)
     _ := readHash(src, &mut r) // linkDigest (checked in `tryVelLinkUnchanged`)
     const output := readBytesView(src, &mut r)
+    const outStatPos := r.pos
     const outStat := readStatEntry(src, &mut r)
+    const outHash := readHash(src, &mut r)
+    const outMode := readU32(src, &mut r)
     const presentCount := @cast<usize>(readU32(src, &mut r))
-    if (!r.ok || output.len == 0 || !outStat.exists || presentCount > (src.len - r.pos) / 38) {
+    if (!r.ok || output.len == 0 || !outStat.exists || presentCount > (src.len - r.pos) / 54) {
       return .Ok(.None)
     }
 
     // Borrow paths directly from the record. An edit invalidates this snapshot as soon
-    // as one stamp differs, so there is no need to stat the rest on that path.
+    // as one file differs, so there is no need to stat the rest on that path.
     batch := StatBatch.new(a)
-    if (!sameStatEntry(try batch.stat(output), outStat)) {
-      return .Ok(.None)
+    updated := ByteBuf.new(a)
+    const liveOut := try batch.stat(output)
+    if (!sameStatEntry(liveOut, outStat)) {
+      if (!(try sameOutput(a, output, liveOut, outStat, outHash, outMode))) {
+        return .Ok(.None)
+      }
+      try restamp(&mut updated, src, outStatPos, liveOut)
     }
     observations := Inputs.Batch.new(a)
     i: usize = 0
     while (i < presentCount) {
       const path := readBytesView(src, &mut r)
+      const statPos := r.pos
       const expected := readStatEntry(src, &mut r)
+      const hash := readHash(src, &mut r)
       if (!r.ok || path.len == 0 || !expected.exists) {
         return .Ok(.None)
       }
-      if (!sameStatEntry(try batch.stat(path), expected)) {
-        return .Ok(.None)
+      const live := try batch.stat(path)
+      if (!sameStatEntry(live, expected)) {
+        if (!(try sameContent(a, path, live, expected, hash))) {
+          return .Ok(.None)
+        }
+        try restamp(&mut updated, src, statPos, live)
       }
-      if (observations.active) { try observations.add(path, expected, false) }
+      if (observations.active) { try observations.add(path, live, false) }
       i = i + 1
     }
 
@@ -2595,14 +2674,29 @@ impl PersistCache {
       return .Ok(.None)
     }
     if (observations.active) {
-      try observations.add(output, outStat, true)
+      try observations.add(output, liveOut, true)
       observations.publish()
     }
     return .Ok(.Some(VelNoOpHit {
+      .restamped = updated,
       .moduleCount = moduleCount,
       .packageTable = try ByteBuf.fromSlice(a, packageTable),
       .stderrBytes = try ByteBuf.fromSlice(a, stderrBytes),
     }))
+  }
+
+  /// Stores a record that a hit returned with current stamps, so the next build only has to stat.
+  pub fn restampNoOp(self: &mut Self, key: Key128, record: &[u8]) -> Result<bool, AllocError> {
+    return self.putRecord(key, record)
+  }
+
+  fn putRecord(self: &mut Self, key: Key128, record: &[u8]) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      if let .Err(err) = disk.put(key, record) {
+        if let DiskCacheFailure.Alloc(oom) = err { return .Err(oom) }
+      }
+    }
+    return .Ok(true)
   }
 
   /// Check the published no-op record before loading the full index. The same
@@ -2675,6 +2769,8 @@ impl PersistCache {
     const storedLinkDigest := readHash(src, &mut r)
     const storedOutPath := readBytesView(src, &mut r)
     const storedOutStat := readStatEntry(src, &mut r)
+    const storedOutHash := readHash(src, &mut r)
+    const storedOutMode := readU32(src, &mut r)
     if (!r.ok
       || !ContentHash.equals(storedLinkDigest, expectedLinkDigest)
       || !sameBytes(storedOutPath, outputPath)) {
@@ -2695,7 +2791,9 @@ impl PersistCache {
     if (liveSlice.len != 1) {
       return .Ok(false)
     }
-    return .Ok(liveSlice[0].exists && !liveSlice[0].isDir && sameStatEntry(liveSlice[0], storedOutStat))
+    if (liveSlice[0].isDir) { return .Ok(false) }
+    if (sameStatEntry(liveSlice[0], storedOutStat)) { return .Ok(liveSlice[0].exists) }
+    return sameOutput(self._alloc, outputPath, liveSlice[0], storedOutStat, storedOutHash, storedOutMode)
   }
 
   /// Records a clean `vel` build's exact reachable input/output stat stamps, `linkDigest`, and
@@ -2709,11 +2807,12 @@ impl PersistCache {
     outputPath: &[u8],
     presentPaths: &[ByteBuf],
     inputStats: &[StatBatchEntry],
+    inputHashes: &[ContentHash],
     absentPaths: &[ByteBuf],
     stderrBytes: &[u8],
     packageTable: &[u8],
   ) -> Result<bool, AllocError> {
-    if (!self.isEnabled() || outputPath.len == 0 || inputStats.len != presentPaths.len) {
+    if (!self.isEnabled() || outputPath.len == 0 || inputStats.len != presentPaths.len || inputHashes.len != presentPaths.len) {
       return .Ok(true)
     }
     a := self._alloc
@@ -2733,6 +2832,12 @@ impl PersistCache {
     _ := try pushHash(&mut enc, linkDigest)
     _ := try pushBytes(&mut enc, outputPath)
     _ := try pushStatEntry(&mut enc, outputStat)
+    outputHash := ContentHash { .high = 0, .low = 0 }
+    if (outputStat.size <= MAX_HASHED_OUTPUT) {
+      if let .Ok(bytes) = fs.readFile(a, outputPath) { outputHash = ContentHash.of(bytes.asBytes()) }
+    }
+    _ := try pushHash(&mut enc, outputHash)
+    _ := try pushU32(&mut enc, try fileMode(a, outputPath))
     _ := try pushU32(&mut enc, nonEmptyCount(presentPaths))
     i: usize = 0
     while (i < presentPaths.len) {
@@ -2746,6 +2851,7 @@ impl PersistCache {
         }
         _ := try pushBytes(&mut enc, path)
         _ := try pushStatEntry(&mut enc, inputStat)
+        _ := try pushHash(&mut enc, inputHashes[i])
       }
       i = i + 1
     }
@@ -3024,6 +3130,8 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
   const srcStats := expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice))
   const srcStat := srcStats.asSlice()[0]
   expectTrue(srcStat.exists && !srcStat.isDir)
+  const srcHash := ContentHash.of("import math.vec\npub fn main() -> i32 { return 0 }\n")
+  srcHashes: [1]ContentHash = { srcHash }
 
   // Phase 1: store VMF3 (with testDecls), VMS4 scan, and VMNP no-op; flush.
   {
@@ -3077,7 +3185,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       .line = 1,
       .col = 1,
     }))
-    _ := expectOk(pc.storeVelScan(scanKey, srcStat, 16, tokHash, scanImps.asSlice()))
+    _ := expectOk(pc.storeVelScan(scanKey, srcStat, 16, tokHash, srcHash, scanImps.asSlice()))
     expectEqual<u64>(pc.counters.scansBuilt, 1)
 
     // VMNP no-op
@@ -3092,6 +3200,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       outFile.asBytes(),
       presentPaths.asSlice(),
       srcStats.asSlice(),
+      srcHashes[0..1],
       absentPaths.asSlice(),
       "noop-warn\n", ""
       ))
@@ -3152,7 +3261,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
     expectEqual<u64>(pc2.counters.fragsHit, 1)
 
     // VMS5 scan hit on matching stat
-    scanHit := expectSome<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, srcStat)))
+    scanHit := expectSome<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, srcFile.asBytes(), srcStat)))
     expectEqual<usize>(scanHit.headerEndOffset, 16)
     expectTrue(ContentHash.equals(scanHit.tokensHash, tokHash))
     expectEqual<usize>(scanHit.imports.len(), 1)
@@ -3179,10 +3288,39 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
     _ := expectOk<bool, FsError>(fs.removeFile(a, absentFile.asStr()))
     expectTrue(match expectOk(pc2.tryVelNoOpHit(noopKey)) { .Some(_) => true, .None => false })
 
+    static if (Target.os == TargetOs.Linux) {
+      // New stamps on the same bytes still hit, and the returned record then needs no reads.
+      _ := expectOk<bool, FsError>(fs.writeFile(a, srcFile.asStr(), "import math.vec\npub fn main() -> i32 { return 0 }\n"))
+      _ := expectOk<bool, FsError>(fs.writeFile(a, outFile.asStr(), "ELF_BIN_V1"))
+      const copied := expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice))
+      expectSome<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, srcFile.asBytes(), copied.asSlice()[0])))
+      expectTrue(expectOk(pc2.tryVelLinkUnchanged(noopKey, linkDigest, outFile.asBytes())))
+      touched := expectSome<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
+      expectTrue(touched.restamped.len() != 0)
+      _ := expectOk(pc2.restampNoOp(noopKey, touched.restamped.asBytes()))
+      settled := expectSome<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
+      expectEqual<usize>(settled.restamped.len(), 0)
+
+      // Neither an output of the same length nor one that lost its permissions is the recorded one.
+      _ := expectOk<bool, FsError>(fs.writeFile(a, outFile.asStr(), "ELF_BIN_V2"))
+      expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
+      expectFalse(expectOk(pc2.tryVelLinkUnchanged(noopKey, linkDigest, outFile.asBytes())))
+      _ := expectOk<bool, FsError>(fs.writeFile(a, outFile.asStr(), "ELF_BIN_V1"))
+      _ := expectOk<bool, FsError>(fs.chmod(a, outFile.asStr(), 0o600))
+      expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
+      _ := expectOk<bool, FsError>(fs.chmod(a, outFile.asStr(), 0o644))
+
+      // An edit that keeps the length is still an edit.
+      _ := expectOk<bool, FsError>(fs.writeFile(a, srcFile.asStr(), "import math.vec\npub fn main() -> i32 { return 1 }\n"))
+      const edited := expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice))
+      expectNone<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, srcFile.asBytes(), edited.asSlice()[0])))
+      expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
+    }
+
     // Mutating source file invalidates both VMS4 scan and VMNP no-op!
     _ := expectOk<bool, FsError>(fs.writeFile(a, srcFile.asStr(), "pub fn main() -> i32 { return 7 }\n"))
     const mutatedStats := expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice))
-    expectNone<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, mutatedStats.asSlice()[0])))
+    expectNone<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, srcFile.asBytes(), mutatedStats.asSlice()[0])))
     expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)))
 
     // A build that began before the edit can finish linking afterwards.
@@ -3192,7 +3330,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
     _ := expectOk(files.push(expectOk(srcFile.clone(a))))
     none := Vec<ByteBuf>.new(a)
     _ := expectOk(pc2.recordVelNoOp(
-      lateKey, 1, linkDigest, outFile.asBytes(), files.asSlice(), srcStats.asSlice(), none.asSlice(), "", ""
+      lateKey, 1, linkDigest, outFile.asBytes(), files.asSlice(), srcStats.asSlice(), srcHashes[0..1], none.asSlice(), "", ""
       ))
     _ := expectOk(pc2.flush())
     expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(lateKey)))
