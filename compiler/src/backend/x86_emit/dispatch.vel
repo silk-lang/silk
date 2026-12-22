@@ -48,6 +48,20 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
+// Whether no instruction of `insts` after position `at` emits code.
+fn endsBlock(function: &SsaFunction, insts: &[usize], at: usize) -> bool {
+  for (i: usize = at + 1; i < insts.len; i++) {
+    const inst := function.instructionRef(insts[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.SlotStart { .. } => {},
+      Operation.SlotEnd { .. } => {},
+      _ => { return false },
+    }
+  }
+  return true
+}
+
 // Forward declarations
 fn findSinkFlagInst(em: &xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, latchAdd: xst.LatchInPlace, hasBswap: bool, skipSlice: &[u8], bswapSlice: &[u64]) -> usize
 fn matchShiftConst(function: &SsaFunction, val: u64, wantOp: Binary, wantAmt: u64) -> u64
@@ -1208,6 +1222,45 @@ fn bitTestReg(em: &xst.Emitter, function: &SsaFunction, val: u64) -> u8 {
   return xst.valReg(em, val)
 }
 
+// The mask of a block that ends `t = and x, y; c = compare.ne/eq t, 0; branch c`, or none. `test`
+// sets the flags the branch reads and leaves both operands alone.
+fn findMaskTest(em: &xst.Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize, skipSlice: &[u8]) -> u64 {
+  if (!em.frame.level.isOptimized() || fusedCmp == ~0usize) { return none() }
+  const blk := function.block(blockIdx)
+  const cmp := function.instructionRef(fusedCmp)
+  if (blk.exit != BlockExit.Branch || blk.value == none() || cmp.result != blk.value || xst.fusedBranchCondKind(em, blk.value) > 1) { return none() }
+  if let Operation.Compare { predicate } = cmp.operation {
+    if (predicate != Predicate.Eq && predicate != Predicate.Ne) { return none() }
+  } else {
+    return none()
+  }
+  const ops := function.operandsOfInst(cmp)
+  if (!function.isBits(ops[1]) || function.constantOf(ops[1]).low != 0) { return none() }
+  const insts := blk.instructions.asSlice()
+  passed := false
+  for (k := insts.len; k > 0; k--) {
+    if (k <= skipSlice.len && skipSlice[k - 1] != 0) { return none() }
+    const inst := function.instructionRef(insts[k - 1])
+    if (inst.removed) { continue }
+    if (!passed) {
+      if (insts[k - 1] != fusedCmp) { return none() }
+      passed = true
+      continue
+    }
+    if let Operation.Binary { operation } = inst.operation {
+      if (operation != Binary.And || inst.result != ops[0] || inst.kind.isVector()
+        || (inst.kind.bits != 8 && inst.kind.bits != 16 && inst.kind.bits != 32 && inst.kind.bits != 64)
+        || inst.result == em.retTargetVal || !bitTestFree(em, inst.result)) { return none() }
+      const sides := function.operandsOfInst(inst)
+      const mask := function.isBits(sides[1])
+      if (mask && function.constantOf(sides[1]).low > 0xFFFFFFFF) { return none() }
+      if (bitTestReg(em, function, sides[0]) != xf.regNone() && (mask || bitTestReg(em, function, sides[1]) != xf.regNone())) { return inst.result }
+    }
+    return none()
+  }
+  return none()
+}
+
 // Finds a block that ends `v = lshr base, index; t = and v, 1; c = compare.ne/eq t, 0; branch c`
 // (optionally `index = and x, 63` right before the shift) and records it so the shift emits
 // `bt base, index` and the branch tests CF: x86 masks a register bit index like the shift count.
@@ -1483,6 +1536,9 @@ pub fn emitBlockInstructions(
   const skipSlice := skipList.asSlice()
   const sinkFlagInst := findSinkFlagInst(em, function, blockIdx, fusedCmp, latchAdd, hasBswap, skipSlice, bswapSlice)
   findBitTest(em, function, blockIdx, fusedCmp, latchAdd, hasSkip, skipSlice)
+  em.testOnlyVal = (em.btCondVal == none() && sinkFlagInst == ~0usize && latchAdd.instIdx == ~0usize)
+  ? findMaskTest(em, function, blockIdx, fusedCmp, skipSlice)
+  : none()
   if (sinkFlagInst != ~0usize && em.btCondVal != none()) {
     em.btCondVal = none()
     em.btShiftInst = ~0usize
@@ -1498,6 +1554,7 @@ pub fn emitBlockInstructions(
   activeSelCc: u8 = 0
   i := 0usize
   while (i < insts.len) {
+    if (em.tenthUsed) { try xst.noteTenth(em, function, blockIdx, i == 0 ? 0 : i - 1) }
     if (hasSkip && skipSlice[i] != 0) {
       i = i + 1usize
       continue
@@ -1911,7 +1968,7 @@ pub fn emitBlockInstructions(
             keepXmm1Zero := false
             match inst.operation {
               Operation.VaEnd | Operation.SlotAddress { .. } | Operation.FrameAddress
-                | Operation.StackSave | Operation.Offset { .. } | Operation.Index => {
+                | Operation.StackSave | Operation.Offset { .. } | Operation.Index { .. } => {
                 keepR11 = true
                 keepRcx = true
               },
@@ -1927,8 +1984,22 @@ pub fn emitBlockInstructions(
                   keepRcx = keepR11
                 }
               },
+              // Packed doubles move only through SSE registers; a memory operand keeps `r11` itself.
+              Operation.Splat { .. } => {
+                keepR11 = inst.kind.isFloat() && inst.kind.storeSize() == 16
+                keepRcx = keepR11
+              },
+              Operation.ArchIntrinsic { operation, .. } => {
+                keepR11 = operation == ArchOperation.X86JoinPD || operation == ArchOperation.X86LanePD
+                  || operation == ArchOperation.X86MinPD || operation == ArchOperation.X86MaxPD
+                  || operation == ArchOperation.X86NotLessPD || operation == ArchOperation.X86AndPD
+                  || operation == ArchOperation.X86AndNotPD || operation == ArchOperation.X86OrPD
+                keepRcx = keepR11
+              },
               Operation.Binary { operation } => {
-                keepR11 = !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64 && (
+                keepR11 = (inst.kind.isVector() && inst.kind.isFloat() && inst.kind.storeSize() == 16
+                  && (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul))
+                  || !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64 && (
                   operation == Binary.Add || operation == Binary.Sub || operation == Binary.And
                   || operation == Binary.Or || operation == Binary.Xor
                   || ((operation == Binary.Mul || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)
@@ -2035,7 +2106,8 @@ pub fn emitBlockInstructions(
                                     const zi := xst.constBitsImm32(function, nOps[0], inst.kind.bits)
                                     if (zi.ok && zi.value == 0) { zeroMatch = true }
                                   }
-                                  if (zeroMatch) {
+                                  // The branch only finds these flags when nothing runs after the comparison.
+                                  if (zeroMatch && endsBlock(function, insts, ni)) {
                                     em.skipFlagSpillVal = inst.result
                                   }
                                 }
@@ -2230,6 +2302,7 @@ pub fn emitBlockInstructions(
     em.flagsFromAnd = false
     em.flagsKnownMask = ((latchAdd.is64) ? (~0u64) : (0xFFFFFFFF))
   }
+  if (em.tenthUsed) { try xst.noteTenth(em, function, blockIdx, insts.len == 0 ? 0 : insts.len - 1) }
   em.curInstPos = ~0usize
   em.curFusedCmp = ~0usize
   em.preZeroCmpVal = noValue
@@ -2376,7 +2449,7 @@ fn emitInstruction(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize,
       try enc.aluRr64(&mut em.code, Alu.Add, enc.rax(), enc.r11())
       return xval.storeGp(em, inst.result, enc.rax())
     },
-    Operation.Index => {
+    Operation.Index { .. } => {
       if (xst.valSlotBase(em, inst.result) != 0 || xst.foldedAddrKind(em, inst.result) != 0) { return .Ok(true) }
       const idxBits := function.value(ops[1]).kind.bits
       const idxIsZext32 := idxBits == 32 && xst.isZeroExtendedInt(function, ops[1], 32)

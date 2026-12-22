@@ -163,15 +163,93 @@ pub fn guardedTail(em: &mut xst.Emitter, f: &SsaFunction) -> Result<bool, AllocE
   return forwardPath(em, f, 0, none(), 0)
 }
 
+// What a copied prefix holds: the function's arguments, a value ID plus one for each register it
+// uses, and loads that need no register because an earlier one read the same.
+struct Prefix { args: [2]u64, values: [7]u64, again: [24]u64, firsts: [24]u64, copies: usize }
+
+fn prefixScratch(i: usize) -> u8 {
+  const regs: [7]u8 = { enc.rax(), enc.rcx(), enc.rdx(), enc.r8(), enc.r9(), enc.r10(), enc.r11() }
+  return regs[i]
+}
+
 // The first two integer arguments occupy rdi and rsi. Only caller-saved
 // registers outside that pair may hold temporary values before the prologue.
 // A value whose register has been recycled makes selection fail.
-fn prefixRegister(args: &[u64], regs: &[u8], values: &[u64], value: u64) -> u8 {
+fn prefixRegister(now: &Prefix, value: u64) -> u8 {
   if (value == none()) { return regNone() }
-  for (i := 0usize; i < values.len; i++) {
-    if (values[i] == value + 1) { return regs[i] }
+  first := value
+  for (i := 0usize; i < now.copies; i++) {
+    if (now.again[i] == value) { first = now.firsts[i] }
   }
-  return argumentRegister(args, value)
+  for (i := 0usize; i < 7; i++) {
+    if (now.values[i] == first + 1) { return prefixScratch(i) }
+  }
+  return argumentRegister(now.args[..], first)
+}
+
+// Whether the entry block or the `leaf` it returns through needs `value` in a register, rather than
+// only as the address of a load or store.
+fn neededWhole(f: &SsaFunction, leaf: usize, value: u64) -> bool {
+  for (part := 0usize; part < 2; part++) {
+    const ids := f.block(part == 0 ? 0usize : leaf).instructions.asSlice()
+    for (i := 0usize; i < ids.len; i++) {
+      const inst := f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const ops := f.operandsOfInst(inst)
+      const at := match inst.operation {
+        Operation.Load { .. } => 0usize,
+        Operation.Store { .. } => 1usize,
+        _ => ~0usize,
+      }
+      for (o := 0usize; o < ops.len; o++) {
+        if (ops[o] == value && o != at) { return true }
+      }
+    }
+  }
+  return false
+}
+
+// The memory `offset` bytes past `address`, straight from what an offset or index was made of when
+// that got no register of its own. A base without a register makes selection fail.
+fn prefixMemory(f: &SsaFunction, now: &Prefix, address: u64, offset: u64) -> Option<X86Mem> {
+  const whole := prefixRegister(now, address)
+  if (offset > 2147483647) { return .None }
+  if (whole != regNone()) { return .Some(X86Mem.baseDisp(whole, @cast<i32>(offset))) }
+  const id := f.producerOf(address)
+  if (id == ~0usize) { return .None }
+  const ops := f.operandsOf(id)
+  const base := prefixRegister(now, ops[0])
+  if (base == regNone()) { return .None }
+  match f.instructionRef(id).operation {
+    Operation.Offset { offset: more } => {
+      if (more > 2147483647 || more + offset > 2147483647) { return .None }
+      return .Some(X86Mem.baseDisp(base, @cast<i32>(more + offset)))
+    },
+    Operation.Index { .. } => {
+      const index := prefixRegister(now, ops[1])
+      if (index == regNone()) { return .None }
+      return .Some(X86Mem.baseIndex(base, index, 1, @cast<i32>(offset)))
+    },
+    _ => { return .None },
+  }
+}
+
+// Whether the loads `a` and `b` read the same word when nothing is stored between them.
+fn readsSame(f: &SsaFunction, a: usize, b: usize) -> bool {
+  roots: [2]u64 = {}
+  offsets: [2]u64 = {}
+  for (i := 0usize; i < 2; i++) {
+    const id := i == 0 ? a : b
+    if let Operation.Load { offset, .. } = f.instructionRef(id).operation { offsets[i] = offset }
+    roots[i] = f.operandsOf(id)[0]
+    const from := f.producerOf(roots[i])
+    if (from == ~0usize) { continue }
+    if let Operation.Offset { offset } = f.instructionRef(from).operation {
+      roots[i] = f.operandsOf(from)[0]
+      offsets[i] = offsets[i] + offset
+    }
+  }
+  return roots[0] == roots[1] && offsets[0] == offsets[1]
 }
 
 // Match a comparison of an argument field with zero. Reject every other
@@ -343,12 +421,11 @@ pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocEr
   if (f.result.isUnit()) {
     if (leaf.value != none()) { return .Ok(false) }
   } else if (leaf.value == none() || !f.isBits(leaf.value)) { return .Ok(false) }
-  regs: [7]u8 = {
-    enc.rax(), enc.rcx(), enc.rdx(), enc.r8(), enc.r9(), enc.r10(), enc.r11()
-  }
-  // Store value IDs plus one so that zero marks an unassigned register.
-  values: [7]u64 = {}
+  now: Prefix = { .args = { args[0], args.len > 1 ? args[1] : none() }, .values = {}, .again = {}, .firsts = {}, .copies = 0 }
   next := 0usize
+  // What the last loads read, until a store may have changed it.
+  read: [4]usize = {}
+  reads := 0usize
   jump := ~0usize
   cc := enc.ccE()
   loaded := false
@@ -360,16 +437,33 @@ pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocEr
       if (part == 0 && jump != ~0usize) { return .Ok(false) }
       const ops := f.operandsOfInst(inst)
       if (ops.len == 0 || ops.len > 2 || inst.kind.isVector() || inst.kind.isFloat()) { return .Ok(false) }
-      const left := prefixRegister(args, regs[..], values[..], ops[0])
-      const right := ops.len == 2 ? prefixRegister(args, regs[..], values[..], ops[1]) : regNone()
-      const dst := regs[next]
+      const left := prefixRegister(&now, ops[0])
+      const right := ops.len == 2 ? prefixRegister(&now, ops[1]) : regNone()
+      const dst := prefixScratch(next)
       match inst.operation {
         Operation.Load { offset, isVolatile, .. } => {
-          if (left == regNone() || isVolatile || offset > 2147483647 || inst.kind.bits != 64) { return .Ok(false) }
+          if (isVolatile || inst.kind.bits != 64) { return .Ok(false) }
           loaded = true
-          _ := try enc.movRm64(out, dst, X86Mem.baseDisp(left, @cast<i32>(offset)))
+          first := none()
+          for (n := 0usize; n < reads && first == none(); n++) {
+            if (readsSame(f, read[n], ids[i])) { first = f.instructionRef(read[n]).result }
+          }
+          if (first != none()) {
+            now.again[now.copies] = inst.result
+            now.firsts[now.copies] = first
+            now.copies++
+            continue
+          }
+          if let .Some(from) = prefixMemory(f, &now, ops[0], offset) {
+            _ := try enc.movRm64(out, dst, from)
+          } else { return .Ok(false) }
+          if (reads < 4) {
+            read[reads] = ids[i]
+            reads++
+          }
         },
         Operation.Offset { offset } => {
+          if (!neededWhole(f, edges[side].block, inst.result)) { continue }
           if (left == regNone() || offset > 2147483647) { return .Ok(false) }
           _ := try enc.lea64(out, dst, X86Mem.baseDisp(left, @cast<i32>(offset)))
         },
@@ -379,8 +473,10 @@ pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocEr
           if (!imm.ok) { return .Ok(false) }
           _ := try enc.lea64(out, dst, X86Mem.baseDisp(left, imm.value))
         },
-        Operation.Index => {
-          if (left == regNone() || right == regNone() || f.kindOf(ops[1]).bits != 64) { return .Ok(false) }
+        Operation.Index { .. } => {
+          if (f.kindOf(ops[1]).bits != 64) { return .Ok(false) }
+          if (!neededWhole(f, edges[side].block, inst.result)) { continue }
+          if (left == regNone() || right == regNone()) { return .Ok(false) }
           _ := try enc.lea64(out, dst, X86Mem.baseIndex(left, right, 1, 0))
         },
         Operation.Compare { predicate } => {
@@ -399,8 +495,10 @@ pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocEr
           continue
         },
         Operation.Store { offset, isVolatile, .. } => {
-          if (part == 0 || isVolatile || offset > 2147483647 || right == regNone()) { return .Ok(false) }
-          const address := X86Mem.baseDisp(right, @cast<i32>(offset))
+          if (part == 0 || isVolatile) { return .Ok(false) }
+          reads = 0
+          address := X86Mem.baseDisp(enc.rax(), 0)
+          if let .Some(to) = prefixMemory(f, &now, ops[1], offset) { address = to } else { return .Ok(false) }
           const k := f.kindOf(ops[0])
           if (k.isVector() || k.isFloat()) { return .Ok(false) }
           if (k.bits == 8 && f.isBits(ops[0])) {
@@ -413,7 +511,7 @@ pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocEr
         },
         _ => { return .Ok(false) },
       }
-      values[next] = inst.result + 1
+      now.values[next] = inst.result + 1
       next = (next + 1) % 7
     }
   }
@@ -545,7 +643,7 @@ pub fn select(a: AllocRef, f: &SsaFunction, symbol: &[u8], exported: &[u8]) -> R
     .exported = try ByteBuf.fromSlice(a, exported),
     .code = code, .relocations = relocs, .symbols = symbols,
     .rodata = ByteBuf.new(a), .rodataJumps = Vec<RodataJumpEntry>.new(a),
-    .unwind = UnwindInfo.frameOnly(), .locations = locations, .align32 = false,
+    .unwind = UnwindInfo.frameOnly(), .locations = locations, .align64 = false,
   }))
 }
 
