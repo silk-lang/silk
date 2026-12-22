@@ -5,7 +5,7 @@
 import backend.ssa_function {
   AbiExtension, AbiValueClass, CallingConvention, Binary, BlockExit, Cast, Count, Edge, Extreme, Kind, Operation, ParameterAbi, Predicate, SsaFunction, none
 }
-import backend.ssa_inline { TrapOriginTable, inlineSingleCall, computeLoopBlocks }
+import backend.ssa_inline { TrapOriginTable, copyExitTests, inlineSingleCall, computeLoopBlocks }
 import backend.ssa_verification
 import backend.ssa_graph { SsaGraph }
 import std.collections.bytes { ByteBuf }
@@ -23,6 +23,16 @@ const INLINE_BUDGET: usize = 320
 // in the high bit so a large caller can skip other records before decoding.
 const REQUESTED: u16 = 0x8000
 const STACK_BUDGET: u64 = 4096
+// Native callers without a loop import nothing that costs more.
+const IMPORT_COST: usize = 72
+// The most the step of a loop may cost: a body that hands the object it
+// is given on and returns a number, for a Direct caller.
+const STEP_COST: usize = 48
+
+fn importCost(f: &SsaFunction) -> usize { return f.heldCount() + 2 * f.blockCount() }
+
+/// Whether `f` costs too much for a native caller without a loop to import in full.
+pub fn exceedsImport(f: &SsaFunction) -> bool { return importCost(f) > IMPORT_COST }
 
 fn kindTag(k: Kind) -> u8 {
   if (k.isVector()) { return 255 }
@@ -401,15 +411,33 @@ fn prefixValue(src: &SsaFunction, dst: &mut SsaFunction, values: &[u64], v: u64)
 // direct edge from the dominating predecessor. Any deviation calls the
 // original function, so the path must be safe to repeat. In particular,
 // never duplicate a store, an atomic/volatile read, a trap or a call.
+fn recordPrefixTo(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, graph: &SsaGraph, last: usize) -> Result<bool, AllocError>
+fn sealPrefix(a: AllocRef, records: &mut ByteBuf, f: &mut SsaFunction) -> Result<bool, AllocError>
+
 pub fn recordPrefix(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
   if (!canGuard(f) || records.len() >= 65536) { return .Ok(false) }
+  tests := try SsaFunction.make(a, f.name(), 64)
+  if (try copyExitTests(a, &mut tests, f)) { return sealPrefix(a, records, &mut tests) }
   const graph := try SsaGraph.withoutChildren(a, f)
+  // Several returns can have only repeatable reads ahead of them. Keep
+  // the shortest path.
+  best := ByteBuf.new(a)
+  tries := 0usize
+  for (b := f.blockCount(); b != 0 && tries < 8; b--) {
+    if (!graph.reaches(b - 1) || f.block(b - 1).exit != BlockExit.Return) { continue }
+    tries++
+    found := ByteBuf.new(a)
+    if ((try recordPrefixTo(a, &mut found, f, &graph, b - 1)) && (best.isEmpty() || found.len() < best.len())) { best = found }
+  }
+  if (best.isEmpty()) { return .Ok(false) }
+  return records.pushBytes(best.asBytes())
+}
+
+fn recordPrefixTo(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, graph: &SsaGraph, last: usize) -> Result<bool, AllocError> {
   path: [22]usize = {}
   n := 0usize
-  for (b := f.blockCount(); b != 0; b--) {
-    if (!graph.reaches(b - 1) || f.block(b - 1).exit != BlockExit.Return) { continue }
-    current := b - 1
-    n = 0
+  {
+    current := last
     while (current != 0 && n < 21) {
       // Walk strictly up the dominator tree. No loop edge or repeated
       // block can feed the substitutions below.
@@ -419,10 +447,8 @@ pub fn recordPrefix(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Resu
       path[n++] = current
       current = prev
     }
-    if (current == 0 && n > 0) { break }
-    n = 0
+    if (current != 0 || n == 0) { return .Ok(false) }
   }
-  if (n == 0) { return .Ok(false) }
   path[n] = 0
   // A selected block sees only one incoming edge. Substitute those
   // arguments directly and retain the original branch order. Store value
@@ -482,13 +508,18 @@ pub fn recordPrefix(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Resu
       _ := try dst.branchIf(flag, index == 0 ? i + 1 : n + 1, index == 0 ? n + 1 : i + 1)
     } else { _ := try dst.jump(i + 1) }
   }
-  // The temporary function is only serialized. Its last block is a
-  // placeholder for a call to the original public symbol (exit tag 5).
   dst.startBlock(n + 1)
-  _ := try dst.unreachable()
-  _ := try dst.finish()
+  return sealPrefix(a, records, &mut dst)
+}
+
+// The temporary function `f` is only serialized. Its last block, still
+// open, is a placeholder for a call to the original public symbol (exit
+// tag 5).
+fn sealPrefix(a: AllocRef, records: &mut ByteBuf, f: &mut SsaFunction) -> Result<bool, AllocError> {
+  _ := try f.unreachable()
+  _ := try f.finish()
   none: [1]bool = { false }
-  return encodeLeaf(a, records, &dst, none[..], false, true)
+  return encodeLeaf(a, records, f, none[..], false, true)
 }
 
 pub fn recordWithHint(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, requested: bool) -> Result<bool, AllocError> {
@@ -849,8 +880,9 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], selective
       if (data.len == 0 || sameBytes(caller.name(), name)) { continue }
       callee := try SsaFunction.make(a, name, caller.addressBits)
       if (!(try decode(a, &mut callee, data))) { continue }
-      const cost := callee.heldCount() + 2 * callee.blockCount()
-      if (accessor && direct && (cost > 6 || callee.symbolCount() != 0)) { continue }
+      const cost := importCost(&callee)
+      const step := accessor && direct && (cost > 6 || callee.symbolCount() != 0)
+      if (step && (cost > STEP_COST || callee.symbolCount() > 1 || !callee.secondResultKind.isUnit())) { continue }
       // A body about as small as the call it replaces costs nothing from the budget.
       const tiny := cost <= 16
       if ((!tiny && cost > budget) || (tinyOnly && !tiny)) { continue }
@@ -867,10 +899,10 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], selective
       }
       const wrapper := selective && callee.symbolCount() >= 2
       if (wrapper && (direct || cost > 48 || !inst.kind.isInteger())) { continue }
-      if (!wrapper && !guard && large && selective && !inst.kind.isFloat() && (cost > 24 || callee.blockCount() != 1)) { continue }
+      if (!wrapper && !guard && !step && large && selective && !inst.kind.isFloat() && (cost > 24 || callee.blockCount() != 1)) { continue }
       const numeric := direct && inst.kind.isFloat()
       if (numeric && (callee.symbolCount() != 0 || !callee.secondResultKind.isUnit())) { continue }
-      if (!wrapper && (accessor || (direct && !numeric && !guard)) && (cost > 12 || callee.blockCount() != 1)) { continue }
+      if (!wrapper && !step && (accessor || (direct && !numeric && !guard)) && (cost > 12 || callee.blockCount() != 1)) { continue }
       // A large imported body can push a small wrapper over the local
       // inliner budget. Reserve that expansion for callers with loops.
       fallback := wrapper
@@ -885,8 +917,8 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], selective
           }
         }
       }
-      if (fallback || numeric) {
-        // Amortize numeric imports and fallback wrappers. Require the site
+      if (fallback || numeric || step) {
+        // Amortize numeric imports, fallback wrappers and steps. Require the site
         // itself to be in a loop. Remember instruction IDs because later
         // splices can move the same calls to new continuation blocks.
         if (loopCalls.isEmpty()) {
@@ -901,7 +933,7 @@ fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], selective
           }
         }
         if (!loopCalls.asSlice()[i]) { continue }
-      } else if (caller.addressBits == 64 && cost > 72) {
+      } else if (caller.addressBits == 64 && cost > IMPORT_COST) {
         if (!checkedLoops) {
           const graph := try SsaGraph.of(a, caller)
           hasLoops = graph.hasBackEdge()

@@ -136,6 +136,8 @@ pub struct InlineBudget {
   /// `maxCallerInstructions` (whole-unit inlining only): they replace a call with about as much
   /// code as the call itself, and a large interpreter loop is where they run most.
   pub smallCalleeInstructions: usize,
+  /// Copy tests that let a function too large to inline return at once to its calls.
+  pub exitTests: bool,
   /// Hard ceiling on total stack-slot bytes added to a caller by inlined callee slots.
   pub maxStackGrowthBytes: u64,
   /// Maximum inlining expansion depth per caller (prevents unbounded recursive unrolling).
@@ -165,6 +167,7 @@ impl InlineBudget {
       .alwaysThreshold = 1200,
       .maxCallerInstructions = 2048,
       .smallCalleeInstructions = 0,
+      .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 6,
       .skipColdBlocks = true,
@@ -177,6 +180,7 @@ impl InlineBudget {
   pub fn directSpeed() -> InlineBudget {
     budget := InlineBudget.speed()
     budget.smallCalleeInstructions = 96
+    budget.exitTests = true
     budget.privateBonus = 320
     budget.privateSites = 8
     budget.threshold = 200
@@ -200,6 +204,7 @@ impl InlineBudget {
       .alwaysThreshold = 400,
       .maxCallerInstructions = 1024,
       .smallCalleeInstructions = 0,
+      .exitTests = false,
       .maxStackGrowthBytes = 1024,
       .maxDepth = 3,
       .skipColdBlocks = true,
@@ -223,6 +228,7 @@ impl InlineBudget {
       .alwaysThreshold = 1200,
       .maxCallerInstructions = 2048,
       .smallCalleeInstructions = 0,
+      .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 4,
       .skipColdBlocks = false,
@@ -247,6 +253,7 @@ impl InlineBudget {
       .alwaysThreshold = 16000,
       .maxCallerInstructions = 6000,
       .smallCalleeInstructions = 0,
+      .exitTests = false,
       .maxStackGrowthBytes = 16384,
       .maxDepth = 8,
       .skipColdBlocks = true,
@@ -271,6 +278,7 @@ impl InlineBudget {
       .alwaysThreshold = 4000,
       .maxCallerInstructions = 3200,
       .smallCalleeInstructions = 0,
+      .exitTests = false,
       .maxStackGrowthBytes = 4096,
       .maxDepth = 6,
       .skipColdBlocks = true,
@@ -2671,6 +2679,7 @@ struct ModuleCallEval {
 }
 
 fn calleeIsLeaf(callee: &SsaFunction) -> bool
+fn indexIn(items: &[usize], item: usize) -> usize
 fn callsAtMost(callee: &SsaFunction, limit: usize) -> bool
 
 // A numeric helper can pass one scalar on to another function while
@@ -2974,6 +2983,201 @@ fn inlineFieldGuard(
   return inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins, instId, &dst, &traps, record)
 }
 
+// What one copied exit test may cost: the blocks with a test or a return
+// and the instructions in them.
+const EXIT_BLOCKS: usize = 5
+const EXIT_INSTRUCTIONS: usize = 10
+
+fn plainParameter(abi: ParameterAbi, class: AbiValueClass) -> bool {
+  return class == AbiValueClass.Default && abi.byvalSize == 0 && abi.byvalAlignment == 0 && !abi.sret
+    && abi.groupRemaining == 0 && abi.stackAlignment == 0
+}
+
+fn plainScalar(kind: Kind) -> bool {
+  return !kind.isVector() && (kind.isAddress() || (kind.isInteger() && kind.bits <= 64))
+}
+
+// Whether every call may run the instructions of `b` a second time: they
+// only read fields and compare.
+fn repeatable(f: &SsaFunction, b: usize) -> bool {
+  const blk := f.block(b)
+  if (!blk.parameters.isEmpty()) { return false }
+  if (blk.exit == BlockExit.Return) {
+    if (blk.value != none() && !f.isBits(blk.value)) { return false }
+  } else if (blk.exit != BlockExit.Branch && blk.exit != BlockExit.Jump) { return false }
+  const ids := blk.instructions.asSlice()
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if (!plainScalar(inst.kind)) { return false }
+    match inst.operation {
+      Operation.Offset { .. } | Operation.Compare { .. } => {},
+      Operation.Load { isVolatile, .. } => { if (isVolatile) { return false } },
+      Operation.Cast { operation } => {
+        if (operation != Cast.ZExt && operation != Cast.SExt && operation != Cast.Trunc) { return false }
+      },
+      Operation.Binary { operation } => {
+        if (operation != Binary.And && operation != Binary.Or && operation != Binary.Xor) { return false }
+      },
+      _ => { return false },
+    }
+    const ops := f.operandsOfInst(inst)
+    for (j: usize = 0; j < ops.len; j++) {
+      const definition := f.valueRef(ops[j]).definition
+      if (!plainScalar(f.kindOf(ops[j])) || (definition == Definition.Const && !f.isBits(ops[j]))) { return false }
+    }
+  }
+  return true
+}
+
+/// Copies to the empty function `dst` the tests at the start of `f` that can return at once. The
+/// last block of `dst` is where they do not: it is current and still open, for the caller to
+/// end with a call of `f` on the arguments of `dst`. False if `f` has no such tests.
+pub fn copyExitTests(a: AllocRef, dst: &mut SsaFunction, f: &SsaFunction) -> Result<bool, AllocError> {
+  const args := f.arguments.asSlice()
+  if (f.addressBits != 64 || f.callingConvention != CallingConvention.C || f.strictFloat
+    || f.resultClass != AbiValueClass.Default
+    || (!f.result.isUnit() && !plainScalar(f.result)) || !f.secondResultKind.isUnit()
+    || f.blockCount() < 3 || f.block(0).exit == BlockExit.Return) { return .Ok(false) }
+  for (i: usize = 0; i < args.len; i++) {
+    if (!plainScalar(f.kindOf(args[i])) || !plainParameter(f.argumentAbi(i), f.argumentValueClass(i))) { return .Ok(false) }
+  }
+  // The blocks to copy, in the order the tests reach them.
+  blocks: [EXIT_BLOCKS]usize = { 0, 0, 0, 0, 0 }
+  exits: [EXIT_BLOCKS]bool = { false, false, false, false, false }
+  if (!repeatable(f, 0)) { return .Ok(false) }
+  count: usize = 1
+  work := f.block(0).instructions.len()
+  for (i: usize = 0; i < count; i++) {
+    const edges := f.block(blocks[i]).edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const to := edges[e].block
+      if (count == EXIT_BLOCKS || indexIn(blocks[..count], to) != count || !repeatable(f, to)
+        || work + f.block(to).instructions.len() > EXIT_INSTRUCTIONS) { continue }
+      work += f.block(to).instructions.len()
+      blocks[count] = to
+      count++
+    }
+  }
+  if (work > EXIT_INSTRUCTIONS) { return .Ok(false) }
+  // Keep only the tests with a return ahead.
+  for (round: usize = 0; round < count; round++) {
+    for (i: usize = 0; i < count; i++) {
+      const blk := f.block(blocks[i])
+      if (blk.exit == BlockExit.Return) { exits[i] = true }
+      const edges := blk.edges.asSlice()
+      for (e: usize = 0; e < edges.len; e++) {
+        const at := indexIn(blocks[..count], edges[e].block)
+        if (at < count && exits[at]) { exits[i] = true }
+      }
+    }
+  }
+  if (!exits[0]) { return .Ok(false) }
+  _ := try dst.setFeatures(f.targetFeatures())
+  dst.setCallingConvention(CallingConvention.C, false, f.resultExtension)
+  if (!f.result.isUnit()) { dst.setResult(f.result) }
+  map := try Vec<u64>.withCapacity(a, f.valueSlice().len)
+  for (i: usize = 0; i < f.valueSlice().len; i++) { try map.push(none()) }
+  for (i: usize = 0; i < args.len; i++) {
+    const made := try dst.argument(f.kindOf(args[i]))
+    dst.setArgumentAbi(made, f.argumentAbi(i))
+    map.asMutSlice()[@cast<usize>(args[i])] = made
+  }
+  first := NO_INDEX
+  for (i: usize = 0; i < count; i++) {
+    const made := try dst.newBlock()
+    if (i == 0) { first = made }
+  }
+  const slow := try dst.newBlock()
+  for (i: usize = 0; i < count; i++) {
+    if (!exits[i]) {
+      // Nothing reaches a test that was left out.
+      dst.startBlock(first + i)
+      _ := try dst.jump(slow)
+      continue
+    }
+    const blk := f.block(blocks[i])
+    dst.startBlock(first + i)
+    const ids := blk.instructions.asSlice()
+    for (j: usize = 0; j < ids.len; j++) {
+      const inst := f.instructionRef(ids[j])
+      if (inst.removed) { continue }
+      const ops := f.operandsOfInst(inst)
+      x: [2]u64 = { none(), none() }
+      for (k: usize = 0; k < ops.len; k++) {
+        x[k] = f.isBits(ops[k]) ? try cloneConstant(dst, f, ops[k]) : map.asSlice()[@cast<usize>(ops[k])]
+      }
+      map.asMutSlice()[@cast<usize>(inst.result)] = match inst.operation {
+        Operation.Offset { offset } => try dst.offset(x[0], offset),
+        Operation.Load { offset, alignment, .. } => try dst.load(inst.kind, x[0], offset, alignment),
+        Operation.Cast { operation } => try dst.cast(operation, x[0], inst.kind),
+        Operation.Binary { operation } => try dst.binary(operation, x[0], x[1]),
+        Operation.Compare { predicate } => try dst.compare(predicate, x[0], x[1]),
+        _ => none(),
+      }
+    }
+    if (blk.exit == BlockExit.Return) {
+      const value := blk.value == none() ? none() : try cloneConstant(dst, f, blk.value)
+      _ := try dst.ret(value)
+      continue
+    }
+    to: [2]usize = { slow, slow }
+    const edges := blk.edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const at := indexIn(blocks[..count], edges[e].block)
+      if (at < count && exits[at]) { to[e] = first + at }
+    }
+    if (blk.exit == BlockExit.Jump) {
+      _ := try dst.jump(to[0])
+    } else {
+      const test := f.isBits(blk.value) ? try cloneConstant(dst, f, blk.value) : map.asSlice()[@cast<usize>(blk.value)]
+      _ := try dst.branchIf(test, to[0], to[1])
+    }
+  }
+  dst.startBlock(slow)
+  return .Ok(true)
+}
+
+fn indexIn(items: &[usize], item: usize) -> usize {
+  for (i: usize = 0; i < items.len; i++) {
+    if (items[i] == item) { return i }
+  }
+  return items.len
+}
+
+// Tests at the call site whether a function too large to copy would return
+// at once, and calls it only if not.
+fn inlineExitTests(
+  a: AllocRef, items: &mut [InlineCandidate], callerIdx: usize, calleeIdx: usize,
+  instId: usize, symbol: &[u8], record: bool,
+) -> Result<bool, AllocError> {
+  const caller := &items[callerIdx].function
+  callAbi := NO_INDEX
+  if let Operation.Call { abi, .. } = caller.instructionRef(instId).operation { callAbi = abi }
+  if (callAbi >= caller.callAbiCount()) { return .Ok(false) }
+  const spec := caller.callAbi(callAbi)
+  if (spec.callingConvention != CallingConvention.C || spec.resultClass != AbiValueClass.Default
+    || spec.parameterCount != caller.operandsOf(instId).len) { return .Ok(false) }
+  const callee := &items[calleeIdx].function
+  if (callee.resultExtension != spec.resultExtension || callee.arguments.len() != spec.parameterCount) { return .Ok(false) }
+  for (i: usize = 0; i < spec.parameterCount; i++) {
+    const abi := caller.callParameterAbisOf(callAbi)[i]
+    if (callee.argumentAbi(i).extension != abi.extension
+      || !plainParameter(abi, caller.callParameterValueClass(callAbi, i))) { return .Ok(false) }
+  }
+  dst := try SsaFunction.make(a, symbol, 64)
+  if (!try copyExitTests(a, &mut dst, callee)) { return .Ok(false) }
+  params := Vec<u64>.new(a)
+  for (i: usize = 0; i < dst.arguments.len(); i++) { try params.push(dst.arguments.asSlice()[i]) }
+  const fallback := try copyCallAbi(a, &mut dst, caller, callAbi)
+  const result := try dst.callWithAbi(symbol, params.asSlice(), callee.result, Kind.unit(), fallback)
+  _ := try dst.ret(callee.result.isUnit() ? none() : result)
+  _ := try dst.finish()
+  const traps := TrapOriginTable.empty(a)
+  dest := &mut items[callerIdx]
+  return inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins, instId, &dst, &traps, record)
+}
+
 // A small loop writing successive bytes of a word expands once for each
 // caller after unrolling. Keep the complete writer available to the
 // widening pass. Do not override an explicit inlining preference.
@@ -3050,7 +3254,7 @@ fn evaluateModuleCallSite(
   // Caller growth & stack growth hard caps.
   const callerHeld := callerRef.heldCount()
   const calleeHeld := calleeRef.heldCount()
-  if (calleeHeld > budget.smallCalleeInstructions && callerHeld + calleeHeld > budget.maxCallerInstructions) {
+  if (calleeHeld > budget.smallCalleeInstructions && callerHeld + calleeHeld > (candidates[calleeIdx].internal && callSiteCounts[calleeIdx] == 1 ? 4 : 1) * budget.maxCallerInstructions) {
     return ModuleCallEval { .reason = DeclineReason.CallerSizeCap, .slotBytes = 0 }
   }
   // A small callee's slots hold its parameters and locals, which promotion removes; still
@@ -3268,11 +3472,7 @@ fn evaluateModuleCallSite(
   // at its only call removes its call boundary without copying the body.
   if (budget.smallCalleeInstructions > 0 && callerRef.addressBits == 64 && !sameScc
     && candidates[calleeIdx].internal && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] == 1
-    && cost > thresh && cost <= budget.alwaysThreshold && calleeHeld <= 2 * budget.smallCalleeInstructions
-    && calleeRef.result.isUnit() && calleeRef.arguments.len() == 2
-    && calleeRef.kindOf(calleeRef.arguments.asSlice()[1]).isInteger()
-    && calleeRef.blockCount() >= 4 && callerHeld + calleeHeld <= budget.maxCallerInstructions
-    && calleeRef.kindOf(calleeRef.arguments.asSlice()[0]).isAddress()
+    && cost > thresh && cost <= budget.alwaysThreshold * 2 && callerHeld + calleeHeld <= budget.maxCallerInstructions * 4
     && !calleeUsesDynamicSlot(calleeRef)
     && calleeStackBytes(calleeRef) + addedStackBytes <= budget.maxStackGrowthBytes) {
     thresh = cost
@@ -3585,6 +3785,7 @@ pub fn inlineForBuild(
       pointerSplit := false
       modeTrials: usize = 0
       stateSpliced := false
+      exitTestSites: usize = 0
       inlinedHere: usize = 0
       depth: usize = 0
 
@@ -3782,7 +3983,14 @@ pub fn inlineForBuild(
             && candidates.asSlice()[callerIdx].function.heldCount() + 8 <= budget.maxCallerInstructions) {
             guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, name, budget.recordTrapOrigins)
           }
-          if (!retry && !guard && evalRes.reason != DeclineReason.Inlined) {
+          exitTests := false
+          if (!retry && !guard && budget.exitTests && depth == 0 && exitTestSites < 8
+            && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+            && candidates.asSlice()[callerIdx].function.heldCount() + EXIT_INSTRUCTIONS + 4 <= budget.maxCallerInstructions) {
+            exitTests = try inlineExitTests(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, name, budget.recordTrapOrigins)
+            if (exitTests) { exitTestSites++ }
+          }
+          if (!retry && !guard && !exitTests && evalRes.reason != DeclineReason.Inlined) {
             if (nativeSpeed && depth == 0 && !pointerSplit && !sameScc && !calleeInCycle
               && evalRes.reason == DeclineReason.CostExceeded && candidates.asSlice()[calleeIdx].internal
               && !addrTaken.asSlice()[calleeIdx] && callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
@@ -3804,7 +4012,10 @@ pub fn inlineForBuild(
 
           slotBytes := evalRes.slotBytes
           spliced := false
-          if (guard) {
+          if (exitTests) {
+            slotBytes = 0
+            spliced = true
+          } else if (guard) {
             slotBytes = 0
             spliced = true
             stateSpliced = true
