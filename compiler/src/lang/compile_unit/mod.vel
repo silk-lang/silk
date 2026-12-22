@@ -59,6 +59,7 @@ import backend.ssa_inline {
 }
 import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
+import backend.ssa_always as ssa_always
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_unroll as ssa_unroll
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
@@ -205,7 +206,7 @@ import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
 import lang.compile_unit.mono { drainMonoRefsInUnit, monoBodyCacheHitMissingDecl }
 import lang.borrow_check as BC { BorrowStats }
-import lang.module_graph { ModuleImportEdge }
+import lang.module_graph { ModuleImportEdge, isStdModulePath }
 import lang.module_interface as MI {
   DependencyView, dependencyAt, dependencyCount, ModuleInterface, ScalarLeaf, ImportEdgeSpec, ImportItemSpec, ExportKind
 }
@@ -2792,6 +2793,13 @@ fn suppliesDebugBytes(unit: &TypedUnit, types: &TypeArena, target: &CTarget) -> 
   return false
 }
 
+// Whether calls of functions marked `always_inline` are replaced although nothing is optimized.
+// Instrumented builds count what each function does.
+fn inlinesAlways(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
+  return cfg.optLevel == Level.O0 && cfg.backend != UnitBackend.Wasm && !cfg.emitSeenTable && !cfg.mixedLink
+    && target.id() == Id.X8664UnknownLinuxGnu
+}
+
 fn debugWriters(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
   return cfg.optLevel == Level.O0 && (cfg.backend == UnitBackend.Llvm
     || (cfg.backend == UnitBackend.Direct && cfg.emitDebug && !cfg.mixedLink))
@@ -2979,6 +2987,19 @@ fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &Whol
     fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes())
 }
 
+// Moves the data passes made for a function to the end of its own.
+fn addTables(objects: &mut Vec<CDataObject>, tables: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  while (tables.len() != 0) {
+    if let .Some(data) = tables.pop() {
+      const size := @cast<u64>(data.image.len())
+      try objects.push(CDataObject {
+        .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
+      })
+    }
+  }
+  return .Ok(true)
+}
+
 fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, level: Level,
   skipped: &Skipped, fileRoObjects: &[DataObject], sharedTables: &SharedTables, target: SsaTarget) -> Result<bool, AllocError> {
   blockTags := Vec<u32>.new(a)
@@ -3011,14 +3032,7 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
     _ := try ssa_unroll.widenByteAppends(&mut cand.function)
   }
   if (target == SsaTarget.X86 && level == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function) }
-  while (tables.len() != 0) {
-    if let .Some(data) = tables.pop() {
-      const size := @cast<u64>(data.image.len())
-      try info.localObjects.push(CDataObject {
-        .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
-      })
-    }
-  }
+  try addTables(&mut info.localObjects, &mut tables)
   return .Ok(true)
 }
 
@@ -3135,6 +3149,8 @@ fn runPrepare(worker: WorkerContext) -> bool {
 }
 
 struct LowerInputs<'a> {
+  // Bodies that take the place of calls in an unoptimized build.
+  always: &'a [SsaFunction],
   debugImports: &'a [u8],
   alloc: AllocRef,
   whole: bool,
@@ -3217,6 +3233,10 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     .lowerWideFloatCasts = false,
   }
   _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
+  const spliced := try ssa_always.inlineInto(&mut lowered.function, ctx.always)
+  if (spliced) {
+    _ := try ssa_verification.verify(a, &lowered.function, "always inlined calls")
+  }
   // Coverage counts the loop body, so an instrumented build keeps it.
   if (isX86Linux && cfg.backend != UnitBackend.Wasm && !cfg.emitSeenTable) {
     _ := try ssa_pipeline.hashBytesInBulk(&mut lowered.function, optLevel, skipped)
@@ -3229,6 +3249,7 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     } else {
       _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, skipped, false, false)
     }
+    if (spliced) { _ := try ssa_always.tidy(&mut lowered.function) }
     if (cfg.backend == UnitBackend.Llvm && isX86Linux && cfg.optLevel == Level.O0) {
       _ := try ssa_pipeline.simplifyLlvmDebug(&mut lowered.function)
       _ := try ssa_pipeline.lowerSmallZeroFills(&mut lowered.function)
@@ -3248,6 +3269,7 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
       localRo.asSlice(),
       isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
     )
+    if (spliced) { _ := try ssa_always.tidy(&mut lowered.function) }
     if (ctx.debugImports.len != 0) {
       const f := &lowered.function
       const args := f.arguments.asSlice()
@@ -3267,6 +3289,45 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     }
   }
   return .Ok(true)
+}
+
+// Whether template `index` is one of the standard library.
+fn fromLibrary(sess: &DeclSession, index: u32) -> bool {
+  if (index == NO_MONO_TEMPLATE) { return false }
+  const templates := sess.generics.templates.asSlice()
+  const at := @cast<usize>(index)
+  if (at >= templates.len) { return false }
+  return isStdModulePath(templates[at].definingModule.asBytes())
+}
+
+// The functions marked `always_inline` whose calls an unoptimized build replaces, prepared. With
+// debug information those are only the library's: a program's own can be stepped into.
+fn alwaysBodies<'a>(ctx: &LowerInputs<'a>, unitFacts: &mut Vec<LS.LinkFact>, skipped: &Skipped) -> Result<Vec<SsaFunction>, AllocError> {
+  const a := ctx.alloc
+  bodies := Vec<SsaFunction>.new(a)
+  if (!inlinesAlways(ctx.cfg, ctx.target)) { return .Ok(bodies) }
+  const decls := ctx.parsed.typed.decls.asSlice()
+  // The copies belong to the line of their call and keep nothing for the debugger.
+  plain := *ctx.cfg
+  plain.emitDebug = false
+  copy := *ctx
+  copy.cfg = &plain
+  copy.whole = true
+  copy.lines = false
+  dump := ByteBuf.new(a)
+  for (i := 0usize; i < ctx.specs.len; i++) {
+    const fs := &ctx.specs[i]
+    const decl := &decls[@cast<usize>(ctx.bodies[fs.bodyIndex].declId)]
+    if (!decl.isAlwaysInline || decl.isNoInline || ctx.bodies[fs.bodyIndex].errorCount != 0) { continue }
+    if (ctx.cfg.emitDebug && !fromLibrary(ctx.declSess, ctx.parsed.typed.bodies.at(fs.bodyIndex).monoTemplateIdx)) { continue }
+    body := try LS.emptyBody(a, ctx.target)
+    _ := try lowerOne(&copy, fs, unitFacts, &mut body, false, &mut dump, skipped)
+    // Data of its own stays with the function itself.
+    if (body.localObjects.len() != 0) { continue }
+    try bodies.push(replace(&mut body.function, try SsaFunction.new(a, "", 64)))
+  }
+  _ := try ssa_always.finish(&mut bodies, skipped)
+  return .Ok(bodies)
 }
 
 owned struct LowerJob {
@@ -3461,12 +3522,15 @@ fn emitUnitWhole<'a>(
   candSyms := try Vec<ByteBuf>.withCapacity(a, cfg.enableInline ? needed : 0)
   candNames := Vec<u32>.new(a)
   unitFacts := try LS.linkFactsOf(a, decls)
+  const noAlways: &[SsaFunction] = { .ptr = nullptr, .len = 0 }
   inputs: LowerInputs = {
-    .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
+    .always = noAlways, .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
   }
+  const always := try alwaysBodies(&inputs, &mut unitFacts, &skipped)
+  inputs.always = always.asSlice()
   noHits := Vec<u32>.new(a)
   batch := try lowerBatch(&inputs, fnNeeded, noHits.asSlice(), dumpSsa)
   lowered := try LS.emptyBody(a, target)
@@ -3938,6 +4002,11 @@ fn emitUnitWhole<'a>(
         }
         if (target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable && !cfg.emitDebug
           && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          byteTables := Vec<DataObject>.new(a)
+          if (cfg.optLevel.isSpeed()) {
+            _ := try ssa_pipeline.improveByteLoops(&mut cand.function, &skipped, &mut byteTables)
+          }
+          try addTables(&mut info.localObjects, &mut byteTables)
           _ := try ssa_equal_bytes.expandVariable(&mut cand.function)
           _ := try ssa_word_copies.expand(&mut cand.function, true)
           ssa_word_copies.keepShort(&mut cand.function)
@@ -4457,6 +4526,26 @@ fn parseBodiesWithCache<'a>(
     fStream.appendWord(modeHash.low, 8)
     fStream.appendWord(cfg.x86Features, 8)
     fStream.appendByte(cfg.emitSeenTable ? 1 : 0)
+    // A body holds copies of those it calls, and does not know which before it is parsed.
+    if (inlinesAlways(cfg, target)) {
+      const templates := declSess.generics.templates.asSlice()
+      for (i := 0usize; i < templates.len; i++) {
+        if (!templates[i].hints.alwaysInline) { continue }
+        fStream.append(templates[i].name.asBytes())
+        fStream.append(templates[i].methodName.asBytes())
+        fStream.appendWord(templates[i].tokensHash.high, 8)
+        fStream.appendWord(templates[i].tokensHash.low, 8)
+      }
+      for (i := 0usize; i < parsed.typed.bodies.len(); i++) {
+        const rec := parsed.typed.bodies.at(i)
+        const decl := parsed.typed.decls.at(@cast<usize>(rec.declId))
+        if (!decl.isAlwaysInline || rec.monoTemplateIdx != NO_MONO_TEMPLATE) { continue }
+        const tokens := computeBodyTokensDigest(unit.chunks.asSlice(), rec, declSess, chunkPool, embedPool, idents, false)
+        fStream.append(idents.spelling(decl.name))
+        fStream.appendWord(tokens.high, 8)
+        fStream.appendWord(tokens.low, 8)
+      }
+    }
     if (cfg.emitSeenTable && extraDefinedSyms.len > 0) {
       fStream.appendWord(@cast<u64>(extraDefinedSyms.len), 4)
       i: usize = 0
@@ -4959,12 +5048,16 @@ fn emitUnitDirectBodies<'a>(
       try imports.pushBytes(dependencyAt(deps, j).inlineBodies.asBytes())
     }
   }
+  const noAlways: &[SsaFunction] = { .ptr = nullptr, .len = 0 }
   inputs: LowerInputs = {
-    .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
+    .always = noAlways, .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
   }
+  if (unitFacts.len() == 0 && inlinesAlways(cfg, target)) { unitFacts = try LS.linkFactsOf(a, parsed.typed.decls.asSlice()) }
+  const always := try alwaysBodies(&inputs, &mut unitFacts, &skipped)
+  inputs.always = always.asSlice()
   // Direct body hits contain only machine code. Recreate small inline
   // method summaries even on hits, from the typed bodies retained for
   // debug information. Publish before parallel lowering starts.
