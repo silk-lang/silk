@@ -23,11 +23,15 @@ import backend.ssa_function {
   Value,
   none,
 }
+import backend.x86_frame.live_ranges { clobbered, computeExactRanges }
 import backend.x86_frame.types {
+  ExactRanges,
+  CallSite,
   FramePlan,
   Interval,
   PlanState,
   Range,
+  U64_MAX,
   USIZE_MAX,
   fillMaxUsize,
   fillRegNoneU8,
@@ -48,6 +52,7 @@ import std.collections.vec { Vec }
 import std.collections.slice as slice
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
 
 fn sliceU64(pool: &[u64], start: usize, count: usize) -> &[u64] {
   if (count == 0usize) {
@@ -645,6 +650,65 @@ fn tryAssignReg(ranges: &mut Vec<Range>, start: usize, end: usize) -> Result<boo
   return tryAssignRegTouch(ranges, start, end, false)
 }
 
+// Reserve every live range of a value, or none of them.
+fn placeRanges(held: &mut Vec<Range>, live: &[Range], allowTouch: bool) -> Result<bool, AllocError> {
+  if (live.len == 1) { return tryAssignRegTouch(held, live[0].start, live[0].end, allowTouch) }
+  for (i: usize = 0; i < live.len; i++) {
+    if (!rangesFree(held, live[i].start, live[i].end)) { return .Ok(false) }
+  }
+  for (i: usize = 0; i < live.len; i++) {
+    _ := try tryAssignReg(held, live[i].start, live[i].end)
+  }
+  return .Ok(true)
+}
+
+// The cost of preserving a caller-saved register around every call that `live` crosses, or
+// U64_MAX if one of them cannot. Values read by a call but dead after it do not cross it.
+fn saveCost(calls: &[CallSite], live: &[Range]) -> u64 {
+  lo := 0usize
+  hi := calls.len
+  while (lo < hi) {
+    const mid := lo + (hi - lo) / 2
+    if (calls[mid].pt < live[0].start) { lo = mid + 1 } else { hi = mid }
+  }
+  cost: u64 = 0
+  for (r: usize = 0; r < live.len; r++) {
+    while (lo < calls.len && calls[lo].pt <= live[r].start) { lo++ }
+    while (lo < calls.len && calls[lo].pt < live[r].end) {
+      if (calls[lo].weight == U64_MAX) { return U64_MAX }
+      cost += calls[lo].weight * 2
+      lo++
+    }
+    // Only a safe call leaves its last operands intact until they are read.
+    if (lo < calls.len && calls[lo].pt == live[r].end && calls[lo].weight == U64_MAX) { return U64_MAX }
+  }
+  return cost
+}
+
+// The live ranges of a value, or its interval when they are not known.
+fn pieceCount(exact: &ExactRanges, v: usize) -> usize {
+  const n := exact.of(v).len
+  return n == 0 ? 1usize : n
+}
+
+fn piece(exact: &ExactRanges, ivs: &[Interval], v: usize, k: usize) -> Interval {
+  const live := exact.of(v)
+  if (live.len == 0) { return ivs[v] }
+  return Interval { .start = live[k].start, .end = live[k].end }
+}
+
+fn livesMeet(exact: &ExactRanges, ivs: &[Interval], x: usize, y: usize) -> bool {
+  if (ivs[x].start > ivs[y].end || ivs[y].start > ivs[x].end) { return false }
+  i := 0usize
+  j := 0usize
+  while (i < pieceCount(exact, x) && j < pieceCount(exact, y)) {
+    const p := piece(exact, ivs, x, i)
+    const q := piece(exact, ivs, y, j)
+    if (p.end < q.start) { i++ } else if (q.end < p.start) { j++ } else { return true }
+  }
+  return false
+}
+
 fn webRoot(parents: &mut [usize], value: usize) -> usize {
   root := value
   while (parents[root] != root) { root = parents[root] }
@@ -717,9 +781,11 @@ fn rangesClear(held: &[Range], iv: Interval) -> bool {
   return lo == held.len || held[lo].start > iv.end
 }
 
-fn groupFits(held: &Vec<Range>, members: &[usize], ivs: &[Interval]) -> bool {
+fn groupFits(held: &Vec<Range>, members: &[usize], ivs: &[Interval], exact: &ExactRanges) -> bool {
   for (m: usize = 0; m < members.len; m++) {
-    if (!rangesClear(held.asSlice(), ivs[members[m]])) { return false }
+    for (k: usize = 0; k < pieceCount(exact, members[m]); k++) {
+      if (!rangesClear(held.asSlice(), piece(exact, ivs, members[m], k))) { return false }
+    }
   }
   return true
 }
@@ -752,6 +818,15 @@ fn removeRange(ranges: &mut Vec<Range>, iv: Interval) {
   }
 }
 
+fn holdLive(ranges: &mut Vec<Range>, exact: &ExactRanges, ivs: &[Interval], v: usize) -> Result<bool, AllocError> {
+  for (k: usize = 0; k < pieceCount(exact, v); k++) { _ := try insertRange(ranges, piece(exact, ivs, v, k)) }
+  return .Ok(true)
+}
+
+fn dropLive(ranges: &mut Vec<Range>, exact: &ExactRanges, ivs: &[Interval], v: usize) {
+  for (k: usize = 0; k < pieceCount(exact, v); k++) { removeRange(ranges, piece(exact, ivs, v, k)) }
+}
+
 // `r8` and `r9` are the first choice, as nothing else asks for them, but every instruction that
 // names one is a byte longer. Move their values to `rsi`, `rdi` or `rdx` where those are free.
 // Values joined by a copy or a two-operand instruction move together, so no copy appears.
@@ -766,6 +841,7 @@ fn shortenRegisterNames(
   heldSi: &mut Vec<Range>,
   heldDi: &mut Vec<Range>,
   heldDx: &mut Vec<Range>,
+  exact: &ExactRanges,
 ) -> Result<bool, AllocError> {
   const ivs := st.valIv.asSlice()
   const weights := st.valWeights.asSlice()
@@ -829,10 +905,10 @@ fn shortenRegisterNames(
     const members := group.asSlice()
     // Prefer the argument register the group wants.
     reg: u8 = 255
-    if (want == 7 && groupFits(heldDi, members, ivs)) { reg = 7 }
-    else if (groupFits(heldSi, members, ivs)) { reg = 6 }
-    else if (groupFits(heldDi, members, ivs)) { reg = 7 }
-    else if (groupFits(heldDx, members, ivs)) {
+    if (want == 7 && groupFits(heldDi, members, ivs, exact)) { reg = 7 }
+    else if (groupFits(heldSi, members, ivs, exact)) { reg = 6 }
+    else if (groupFits(heldDi, members, ivs, exact)) { reg = 7 }
+    else if (groupFits(heldDx, members, ivs, exact)) {
       reg = 2
       for (m: usize = 0; m < members.len; m++) {
         if (hasPointInRange(clobRdx, ivs[members[m]].start, ivs[members[m]].end)) { reg = 255 }
@@ -840,11 +916,10 @@ fn shortenRegisterNames(
     }
     if (reg == 255) { continue }
     for (m: usize = 0; m < members.len; m++) {
-      const iv := ivs[members[m]]
-      if (from == 8) { removeRange(held8, iv) } else { removeRange(held9, iv) }
-      if (reg == 6) { _ := try insertRange(heldSi, iv) }
-      else if (reg == 7) { _ := try insertRange(heldDi, iv) }
-      else { _ := try insertRange(heldDx, iv) }
+      if (from == 8) { dropLive(held8, exact, ivs, members[m]) } else { dropLive(held9, exact, ivs, members[m]) }
+      if (reg == 6) { _ := try holdLive(heldSi, exact, ivs, members[m]) }
+      else if (reg == 7) { _ := try holdLive(heldDi, exact, ivs, members[m]) }
+      else { _ := try holdLive(heldDx, exact, ivs, members[m]) }
       regs[members[m]] = reg
     }
     moved = true
@@ -869,6 +944,7 @@ fn favorHeavier(
   held14: &mut Vec<Range>,
   held15: &mut Vec<Range>,
   held5: &mut Vec<Range>,
+  exact: &ExactRanges,
 ) -> Result<bool, AllocError> {
   const LEAST: u64 = 48
   const TRIES: usize = 24
@@ -894,12 +970,10 @@ fn favorHeavier(
         if (reg < 16 && (mask & (1u64 << @cast<u64>(reg))) != 0) { try homes.push(cands[i]) }
       }
     }
-    const iv := ivs[best]
     costs: [16]u64 = {}
     const held := homes.asSlice()
     for (i: usize = 0; i < held.len; i++) {
-      const other := ivs[held[i]]
-      if (regs[held[i]] < 16 && other.start <= iv.end && iv.start <= other.end) { costs[regs[held[i]]] += weights[held[i]] }
+      if (regs[held[i]] < 16 && livesMeet(exact, ivs, held[i], best)) { costs[regs[held[i]]] += weights[held[i]] }
     }
     to: u8 = 255
     for (k: usize = 0; k < 6; k++) {
@@ -909,18 +983,17 @@ fn favorHeavier(
     if (to == 255 || costs[to] * 2 >= weights[best] || (function.value(@cast<u64>(best)).definition == Definition.InstResult
       && hasTwoAddrProdConflict(function, best, to, regs, false, hasAvx))) { continue }
     for (i: usize = 0; i < held.len; i++) {
-      const other := ivs[held[i]]
-      if (regs[held[i]] != to || other.start > iv.end || iv.start > other.end) { continue }
+      if (regs[held[i]] != to || !livesMeet(exact, ivs, held[i], best)) { continue }
       regs[held[i]] = 255
-      if (to == 3) { removeRange(held3, other) } else if (to == 12) { removeRange(held12, other) }
-      else if (to == 13) { removeRange(held13, other) } else if (to == 14) { removeRange(held14, other) }
-      else if (to == 15) { removeRange(held15, other) } else { removeRange(held5, other) }
+      if (to == 3) { dropLive(held3, exact, ivs, held[i]) } else if (to == 12) { dropLive(held12, exact, ivs, held[i]) }
+      else if (to == 13) { dropLive(held13, exact, ivs, held[i]) } else if (to == 14) { dropLive(held14, exact, ivs, held[i]) }
+      else if (to == 15) { dropLive(held15, exact, ivs, held[i]) } else { dropLive(held5, exact, ivs, held[i]) }
     }
     regs[best] = to
     try homes.push(best)
-    if (to == 3) { _ := try insertRange(held3, iv) } else if (to == 12) { _ := try insertRange(held12, iv) }
-    else if (to == 13) { _ := try insertRange(held13, iv) } else if (to == 14) { _ := try insertRange(held14, iv) }
-    else if (to == 15) { _ := try insertRange(held15, iv) } else { _ := try insertRange(held5, iv) }
+    if (to == 3) { _ := try holdLive(held3, exact, ivs, best) } else if (to == 12) { _ := try holdLive(held12, exact, ivs, best) }
+    else if (to == 13) { _ := try holdLive(held13, exact, ivs, best) } else if (to == 14) { _ := try holdLive(held14, exact, ivs, best) }
+    else if (to == 15) { _ := try holdLive(held15, exact, ivs, best) } else { _ := try holdLive(held5, exact, ivs, best) }
   }
   return .Ok(true)
 }
@@ -937,6 +1010,7 @@ fn favorMany(
   reg: u8,
   held: &mut Vec<Range>,
   hasAvx: bool,
+  exact: &ExactRanges,
 ) -> Result<bool, AllocError> {
   const WORK: usize = 200000
   const ivs := st.valIv.asSlice()
@@ -959,7 +1033,7 @@ fn favorMany(
     trial.truncate(0)
     taken.truncate(0)
     try trial.pushSlice(held.asSlice())
-    removeRange(&mut trial, iv)
+    dropLive(&mut trial, exact, ivs, holder)
     total: u64 = 0
     const list := spilled.asSlice()
     for (i: usize = 0; i < list.len; i++) {
@@ -967,7 +1041,9 @@ fn favorMany(
       const own := ivs[v]
       if (regs[v] != 255 || own.start > iv.end || iv.start > own.end) { continue }
       if (function.value(@cast<u64>(v)).definition == Definition.InstResult && hasTwoAddrProdConflict(function, v, reg, regs, false, hasAvx)) { continue }
-      if (try tryAssignReg(&mut trial, own.start, own.end)) {
+      const whole: [1]Range = { Range { .start = own.start, .end = own.end } }
+      const parts := exact.of(v)
+      if (try placeRanges(&mut trial, (parts.len != 0) ? parts : whole[..], false)) {
         try taken.push(v)
         total += weights[v]
       }
@@ -3015,6 +3091,8 @@ pub fn allocateRegs(
   slotWeights: [6]u64 = { 0, 0, 0, 0, 0, 0 }
   slotMaxWeight: [6]u64 = { 0, 0, 0, 0, 0, 0 }
   slotCountAssigned: [6]usize = { 0, 0, 0, 0, 0, 0 }
+  exactLive := ExactRanges.new(a)
+  if (level.isOptimized()) { exactLive = try computeExactRanges(a, function, plan, st, candMut) }
   const valRegsMut := plan.valueRegs.asMutSlice()
 
   passesTo := Vec<usize>.new(a)
@@ -3335,10 +3413,16 @@ pub fn allocateRegs(
       &mut slotWeights, &mut slotMaxWeight, &mut slotCountAssigned, varShiftOpsSlice, varShiftResSlice
     )
   }
+  const gpCallSlice := st.gpCalls.asSlice()
+  const saveCalls := level.isSpeed() && gpCallSlice.len != 0 && !hasReturnsTwice && !hasInlineAsm && !hasVaStart && !hasDynamicSlot
+  savesAroundCalls := false
   cIdx := simple ? candMut.len : 0usize
   while (cIdx < candMut.len) {
     const idx := candMut[cIdx]
     const iv := valIvSlice[idx]
+    const exact := exactLive.of(idx)
+    const whole: [1]Range = { Range { .start = iv.start, .end = iv.end } }
+    const live := (exact.len != 0) ? exact : whole[..]
     assigned := false
     const checkLo := iv.start
     const endsAtSafeCallGp := iv.end > 0usize && hasPointInRange(safeCallEndSlice, iv.end, iv.end)
@@ -3346,6 +3430,7 @@ pub fn allocateRegs(
     const checkHi := (endsAtSafeCallGp) ? (iv.end - 1usize) : (iv.end)
     const rcxCheckHi := (endsAtSafeCallGp || endsAtSafeRcx) ? (iv.end - 1usize) : (iv.end)
     canCallerFree := !hasPointInRange(clobGpSlice, checkLo, checkHi)
+      || (exact.len > 1 && !clobbered(clobGpSlice, exact, safeCallEndSlice))
     if (!canCallerFree && hasCfgClob && cfgHeads[idx] != USIZE_MAX) {
       dBlk := USIZE_MAX
       dPt := 0usize
@@ -3385,6 +3470,7 @@ pub fn allocateRegs(
     const effClobRdx := (canCallerFree && level.isOptimized()) ? (nonCallClobRdxSlice) : (clobRdxSlice)
     ciR := firstAtOrAfter(effClobRdx, checkLo)
     canRdxFree := ciR == effClobRdx.len || effClobRdx[ciR] > checkHi
+      || (exact.len > 1 && canCallerFree && !clobbered(clobRdxSlice, exact, safeCallEndSlice))
     if (!canRdxFree && hasBmi2 && bmi2MulxPtsSlice.len > 0usize && canCallerFree
       && (!hasMemLoadR || fMemRdxSlice[idx] == 0) && (!hasSlots || slotIdxSlice[idx] == USIZE_MAX)) {
       allMulxSelf := true
@@ -3408,6 +3494,7 @@ pub fn allocateRegs(
     const effClobRcx := (canCallerFree && level.isOptimized()) ? (nonCallClobRcxSlice) : (clobRcxSlice)
     ciC := firstAtOrAfter(effClobRcx, checkLo)
     canRcxFree := ciC == effClobRcx.len || effClobRcx[ciC] > rcxCheckHi
+      || (exact.len > 1 && canCallerFree && !clobbered(clobRcxSlice, exact, safeCallEndSlice))
     isSelfShiftRcx := false
     if (!canRcxFree && varShiftPtsSlice.len > 0usize && canCallerFree
       && (!hasMemLoadR || fMemRdxSlice[idx] == 0) && (!hasSlots || slotIdxSlice[idx] == USIZE_MAX)) {
@@ -3545,56 +3632,56 @@ pub fn allocateRegs(
         const tryAff := (affTry == 0usize) ? (affReg) : (affReg2)
         const tryTouch := (affTry == 0usize) ? (affTouch) : (affTouch2)
         if (tryAff != 255 && (leafArgMask & (1u64 << @cast<u64>(tryAff))) == 0) {
-          if (tryAff == 8 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges0, iv.start, iv.end, tryTouch)) {
+          if (tryAff == 8 && (canCallerFree || canCallerCold) && try placeRanges(&mut callerRanges0, live, tryTouch)) {
             valRegsMut[idx] = 8
             assigned = true
-          } else if (tryAff == 9 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges1, iv.start, iv.end, tryTouch)) {
+          } else if (tryAff == 9 && (canCallerFree || canCallerCold) && try placeRanges(&mut callerRanges1, live, tryTouch)) {
             valRegsMut[idx] = 9
             assigned = true
-          } else if (tryAff == 6 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges2, iv.start, iv.end, tryTouch)) {
+          } else if (tryAff == 6 && (canCallerFree || canCallerCold) && try placeRanges(&mut callerRanges2, live, tryTouch)) {
             valRegsMut[idx] = 6
             assigned = true
-          } else if (tryAff == 7 && (canCallerFree || canCallerCold) && try tryAssignRegTouch(&mut callerRanges3, iv.start, iv.end, tryTouch)) {
+          } else if (tryAff == 7 && (canCallerFree || canCallerCold) && try placeRanges(&mut callerRanges3, live, tryTouch)) {
             valRegsMut[idx] = 7
             assigned = true
-          } else if (tryAff == 2 && (canRdxFree || canRdxCold) && try tryAssignRegTouch(&mut callerRanges4, iv.start, iv.end, tryTouch)) {
+          } else if (tryAff == 2 && (canRdxFree || canRdxCold) && try placeRanges(&mut callerRanges4, live, tryTouch)) {
             valRegsMut[idx] = 2
             assigned = true
-          } else if (tryAff == 1 && (canRcxFree || canRcxCold) && try tryAssignRegTouch(&mut callerRanges5, iv.start, iv.end, tryTouch)) {
+          } else if (tryAff == 1 && (canRcxFree || canRcxCold) && try placeRanges(&mut callerRanges5, live, tryTouch)) {
             valRegsMut[idx] = 1
             assigned = true
           } else if (!isLeafVal && valWeightSlice[idx] >= 1) {
-            if (tryAff == 3 && (reservedCalleeMask & (1u64 << 3)) == 0 && try tryAssignRegTouch(&mut ranges0, iv.start, iv.end, tryTouch)) {
+            if (tryAff == 3 && (reservedCalleeMask & (1u64 << 3)) == 0 && try placeRanges(&mut ranges0, live, tryTouch)) {
               valRegsMut[idx] = 3
               slotWeights[0] = slotWeights[0] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[0]) { slotMaxWeight[0] = valWeightSlice[idx] }
               slotCountAssigned[0] = slotCountAssigned[0] + 1usize
               assigned = true
-            } else if (tryAff == 12 && (reservedCalleeMask & (1u64 << 12)) == 0 && try tryAssignRegTouch(&mut ranges1, iv.start, iv.end, tryTouch)) {
+            } else if (tryAff == 12 && (reservedCalleeMask & (1u64 << 12)) == 0 && try placeRanges(&mut ranges1, live, tryTouch)) {
               valRegsMut[idx] = 12
               slotWeights[1] = slotWeights[1] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[1]) { slotMaxWeight[1] = valWeightSlice[idx] }
               slotCountAssigned[1] = slotCountAssigned[1] + 1usize
               assigned = true
-            } else if (tryAff == 13 && (reservedCalleeMask & (1u64 << 13)) == 0 && try tryAssignRegTouch(&mut ranges2, iv.start, iv.end, tryTouch)) {
+            } else if (tryAff == 13 && (reservedCalleeMask & (1u64 << 13)) == 0 && try placeRanges(&mut ranges2, live, tryTouch)) {
               valRegsMut[idx] = 13
               slotWeights[2] = slotWeights[2] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[2]) { slotMaxWeight[2] = valWeightSlice[idx] }
               slotCountAssigned[2] = slotCountAssigned[2] + 1usize
               assigned = true
-            } else if (tryAff == 14 && (reservedCalleeMask & (1u64 << 14)) == 0 && try tryAssignRegTouch(&mut ranges3, iv.start, iv.end, tryTouch)) {
+            } else if (tryAff == 14 && (reservedCalleeMask & (1u64 << 14)) == 0 && try placeRanges(&mut ranges3, live, tryTouch)) {
               valRegsMut[idx] = 14
               slotWeights[3] = slotWeights[3] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[3]) { slotMaxWeight[3] = valWeightSlice[idx] }
               slotCountAssigned[3] = slotCountAssigned[3] + 1usize
               assigned = true
-            } else if (tryAff == 15 && (reservedCalleeMask & (1u64 << 15)) == 0 && try tryAssignRegTouch(&mut ranges4, iv.start, iv.end, tryTouch)) {
+            } else if (tryAff == 15 && (reservedCalleeMask & (1u64 << 15)) == 0 && try placeRanges(&mut ranges4, live, tryTouch)) {
               valRegsMut[idx] = 15
               slotWeights[4] = slotWeights[4] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[4]) { slotMaxWeight[4] = valWeightSlice[idx] }
               slotCountAssigned[4] = slotCountAssigned[4] + 1usize
               assigned = true
-            } else if (tryAff == 5 && canOmitFp && (reservedCalleeMask & (1u64 << 5)) == 0 && try tryAssignRegTouch(&mut ranges5, iv.start, iv.end, tryTouch)) {
+            } else if (tryAff == 5 && canOmitFp && (reservedCalleeMask & (1u64 << 5)) == 0 && try placeRanges(&mut ranges5, live, tryTouch)) {
               valRegsMut[idx] = 5
               slotWeights[5] = slotWeights[5] + valWeightSlice[idx]
               if (valWeightSlice[idx] > slotMaxWeight[5]) { slotMaxWeight[5] = valWeightSlice[idx] }
@@ -3613,28 +3700,28 @@ pub fn allocateRegs(
     if (!assigned) {
       const pref := (isSelfShiftRcx) ? (1) : (prefCallerSlice[idx])
       if (canCallerFree) {
-        if (pref == 8 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+        if (pref == 8 && try placeRanges(&mut callerRanges0, live, false)) {
           valRegsMut[idx] = 8
           assigned = true
         }
-        else if (pref == 9 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+        else if (pref == 9 && try placeRanges(&mut callerRanges1, live, false)) {
           valRegsMut[idx] = 9
           assigned = true
         }
-        else if (pref == 6 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+        else if (pref == 6 && try placeRanges(&mut callerRanges2, live, false)) {
           valRegsMut[idx] = 6
           assigned = true
         }
-        else if (pref == 7 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+        else if (pref == 7 && try placeRanges(&mut callerRanges3, live, false)) {
           valRegsMut[idx] = 7
           assigned = true
         }
       }
-      if (!assigned && pref == 2 && canRdxFree && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+      if (!assigned && pref == 2 && canRdxFree && try placeRanges(&mut callerRanges4, live, false)) {
         valRegsMut[idx] = 2
         assigned = true
       }
-      if (!assigned && pref == 1 && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+      if (!assigned && pref == 1 && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try placeRanges(&mut callerRanges5, live, false)) {
         valRegsMut[idx] = 1
         assigned = true
       }
@@ -3643,55 +3730,55 @@ pub fn allocateRegs(
       if (!assigned && avoidMaskA != 0) {
         const banA := leafArgMask | avoidMaskA
         if (canCallerFree) {
-          if (!assigned && (banA & (1u64 << 8)) == 0 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+          if (!assigned && (banA & (1u64 << 8)) == 0 && try placeRanges(&mut callerRanges0, live, false)) {
             valRegsMut[idx] = 8
             assigned = true
           }
-          if (!assigned && (banA & (1u64 << 9)) == 0 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+          if (!assigned && (banA & (1u64 << 9)) == 0 && try placeRanges(&mut callerRanges1, live, false)) {
             valRegsMut[idx] = 9
             assigned = true
           }
-          if (!assigned && (banA & (1u64 << 6)) == 0 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+          if (!assigned && (banA & (1u64 << 6)) == 0 && try placeRanges(&mut callerRanges2, live, false)) {
             valRegsMut[idx] = 6
             assigned = true
           }
-          if (!assigned && (banA & (1u64 << 7)) == 0 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+          if (!assigned && (banA & (1u64 << 7)) == 0 && try placeRanges(&mut callerRanges3, live, false)) {
             valRegsMut[idx] = 7
             assigned = true
           }
         }
-        if (!assigned && canRdxFree && (banA & (1u64 << 2)) == 0 && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+        if (!assigned && canRdxFree && (banA & (1u64 << 2)) == 0 && try placeRanges(&mut callerRanges4, live, false)) {
           valRegsMut[idx] = 2
           assigned = true
         }
-        if (!assigned && !deferRcx && canRcxFree && (banA & (1u64 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+        if (!assigned && !deferRcx && canRcxFree && (banA & (1u64 << 1)) == 0 && try placeRanges(&mut callerRanges5, live, false)) {
           valRegsMut[idx] = 1
           assigned = true
         }
       }
       if (!assigned && canCallerFree) {
-        if (!assigned && (leafArgMask & (1u64 << 8)) == 0 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+        if (!assigned && (leafArgMask & (1u64 << 8)) == 0 && try placeRanges(&mut callerRanges0, live, false)) {
           valRegsMut[idx] = 8
           assigned = true
         }
-        if (!assigned && (leafArgMask & (1u64 << 9)) == 0 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+        if (!assigned && (leafArgMask & (1u64 << 9)) == 0 && try placeRanges(&mut callerRanges1, live, false)) {
           valRegsMut[idx] = 9
           assigned = true
         }
-        if (!assigned && (leafArgMask & (1u64 << 6)) == 0 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+        if (!assigned && (leafArgMask & (1u64 << 6)) == 0 && try placeRanges(&mut callerRanges2, live, false)) {
           valRegsMut[idx] = 6
           assigned = true
         }
-        if (!assigned && (leafArgMask & (1u64 << 7)) == 0 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+        if (!assigned && (leafArgMask & (1u64 << 7)) == 0 && try placeRanges(&mut callerRanges3, live, false)) {
           valRegsMut[idx] = 7
           assigned = true
         }
       }
-      if (!assigned && canRdxFree && (leafArgMask & (1u64 << 2)) == 0 && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+      if (!assigned && canRdxFree && (leafArgMask & (1u64 << 2)) == 0 && try placeRanges(&mut callerRanges4, live, false)) {
         valRegsMut[idx] = 2
         assigned = true
       }
-      if (!assigned && !deferRcx && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+      if (!assigned && !deferRcx && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try placeRanges(&mut callerRanges5, live, false)) {
         valRegsMut[idx] = 1
         assigned = true
       }
@@ -3699,7 +3786,7 @@ pub fn allocateRegs(
     const minCalleeWeight: u64 = (level.isOptimized()) ? (1) : (2)
     if (!assigned && !isLeafVal && valWeightSlice[idx] >= minCalleeWeight) {
       if (!assigned && (reservedCalleeMask & (1u64 << 3)) == 0) {
-        if (try tryAssignReg(&mut ranges0, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges0, live, false)) {
           valRegsMut[idx] = poolRegs[0]
           slotWeights[0] = slotWeights[0] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[0]) { slotMaxWeight[0] = valWeightSlice[idx] }
@@ -3708,7 +3795,7 @@ pub fn allocateRegs(
         }
       }
       if (!assigned && (reservedCalleeMask & (1u64 << 12)) == 0) {
-        if (try tryAssignReg(&mut ranges1, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges1, live, false)) {
           valRegsMut[idx] = poolRegs[1]
           slotWeights[1] = slotWeights[1] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[1]) { slotMaxWeight[1] = valWeightSlice[idx] }
@@ -3717,7 +3804,7 @@ pub fn allocateRegs(
         }
       }
       if (!assigned && (reservedCalleeMask & (1u64 << 13)) == 0) {
-        if (try tryAssignReg(&mut ranges2, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges2, live, false)) {
           valRegsMut[idx] = poolRegs[2]
           slotWeights[2] = slotWeights[2] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[2]) { slotMaxWeight[2] = valWeightSlice[idx] }
@@ -3726,7 +3813,7 @@ pub fn allocateRegs(
         }
       }
       if (!assigned && (reservedCalleeMask & (1u64 << 14)) == 0) {
-        if (try tryAssignReg(&mut ranges3, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges3, live, false)) {
           valRegsMut[idx] = poolRegs[3]
           slotWeights[3] = slotWeights[3] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[3]) { slotMaxWeight[3] = valWeightSlice[idx] }
@@ -3735,7 +3822,7 @@ pub fn allocateRegs(
         }
       }
       if (!assigned && (reservedCalleeMask & (1u64 << 15)) == 0) {
-        if (try tryAssignReg(&mut ranges4, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges4, live, false)) {
           valRegsMut[idx] = poolRegs[4]
           slotWeights[4] = slotWeights[4] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[4]) { slotMaxWeight[4] = valWeightSlice[idx] }
@@ -3744,7 +3831,7 @@ pub fn allocateRegs(
         }
       }
       if (!assigned && canOmitFp && (reservedCalleeMask & (1u64 << 5)) == 0) {
-        if (try tryAssignReg(&mut ranges5, iv.start, iv.end)) {
+        if (try placeRanges(&mut ranges5, live, false)) {
           valRegsMut[idx] = poolRegs[5]
           slotWeights[5] = slotWeights[5] + valWeightSlice[idx]
           if (valWeightSlice[idx] > slotMaxWeight[5]) { slotMaxWeight[5] = valWeightSlice[idx] }
@@ -3753,63 +3840,89 @@ pub fn allocateRegs(
         }
       }
     }
-    if (!assigned && deferRcx && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+    if (!assigned && deferRcx && canRcxFree && (leafArgMask & (1u64 << 1)) == 0 && try placeRanges(&mut callerRanges5, live, false)) {
       valRegsMut[idx] = 1
       assigned = true
     }
     if (!assigned && (canCallerCold || canRdxCold || canRcxCold)) {
       const pref := prefCallerSlice[idx]
       if (canCallerCold) {
-        if (pref == 8 && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+        if (pref == 8 && try placeRanges(&mut callerRanges0, live, false)) {
           valRegsMut[idx] = 8
           assigned = true
         }
-        else if (pref == 9 && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+        else if (pref == 9 && try placeRanges(&mut callerRanges1, live, false)) {
           valRegsMut[idx] = 9
           assigned = true
         }
-        else if (pref == 6 && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+        else if (pref == 6 && try placeRanges(&mut callerRanges2, live, false)) {
           valRegsMut[idx] = 6
           assigned = true
         }
-        else if (pref == 7 && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+        else if (pref == 7 && try placeRanges(&mut callerRanges3, live, false)) {
           valRegsMut[idx] = 7
           assigned = true
         }
       }
-      if (!assigned && pref == 2 && canRdxCold && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+      if (!assigned && pref == 2 && canRdxCold && try placeRanges(&mut callerRanges4, live, false)) {
         valRegsMut[idx] = 2
         assigned = true
       }
-      if (!assigned && pref == 1 && canRcxCold && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+      if (!assigned && pref == 1 && canRcxCold && try placeRanges(&mut callerRanges5, live, false)) {
         valRegsMut[idx] = 1
         assigned = true
       }
       if (!assigned && canCallerCold) {
-        if (!assigned && try tryAssignReg(&mut callerRanges0, iv.start, iv.end)) {
+        if (!assigned && try placeRanges(&mut callerRanges0, live, false)) {
           valRegsMut[idx] = 8
           assigned = true
         }
-        if (!assigned && try tryAssignReg(&mut callerRanges1, iv.start, iv.end)) {
+        if (!assigned && try placeRanges(&mut callerRanges1, live, false)) {
           valRegsMut[idx] = 9
           assigned = true
         }
-        if (!assigned && try tryAssignReg(&mut callerRanges2, iv.start, iv.end)) {
+        if (!assigned && try placeRanges(&mut callerRanges2, live, false)) {
           valRegsMut[idx] = 6
           assigned = true
         }
-        if (!assigned && try tryAssignReg(&mut callerRanges3, iv.start, iv.end)) {
+        if (!assigned && try placeRanges(&mut callerRanges3, live, false)) {
           valRegsMut[idx] = 7
           assigned = true
         }
       }
-      if (!assigned && canRdxCold && try tryAssignReg(&mut callerRanges4, iv.start, iv.end)) {
+      if (!assigned && canRdxCold && try placeRanges(&mut callerRanges4, live, false)) {
         valRegsMut[idx] = 2
         assigned = true
       }
-      if (!assigned && canRcxCold && try tryAssignReg(&mut callerRanges5, iv.start, iv.end)) {
+      if (!assigned && canRcxCold && try placeRanges(&mut callerRanges5, live, false)) {
         valRegsMut[idx] = 1
         assigned = true
+      }
+    }
+    // A value in memory pays for each use. If its uses outweigh the calls it crosses, keep it in
+    // a caller-saved register and preserve that around those calls.
+    if (!assigned && saveCalls && !isLeafVal && valWeightSlice[idx] >= 4) {
+      const cost := saveCost(gpCallSlice, live)
+      if (cost < valWeightSlice[idx]) {
+        const rdxOk := !clobbered(nonCallClobRdxSlice, live, safeCallEndSlice)
+        const rcxOk := !clobbered(nonCallClobRcxSlice, live, safeCallEndSlice)
+        const pref := prefCallerSlice[idx]
+        for (attempt: usize = 0; attempt < 2 && !assigned; attempt++) {
+          const any := attempt == 1
+          if ((any || pref == 8) && try placeRanges(&mut callerRanges0, live, false)) { valRegsMut[idx] = 8
+          assigned = true }
+          else if ((any || pref == 9) && try placeRanges(&mut callerRanges1, live, false)) { valRegsMut[idx] = 9
+          assigned = true }
+          else if ((any || pref == 6) && try placeRanges(&mut callerRanges2, live, false)) { valRegsMut[idx] = 6
+          assigned = true }
+          else if ((any || pref == 7) && try placeRanges(&mut callerRanges3, live, false)) { valRegsMut[idx] = 7
+          assigned = true }
+          else if ((any || pref == 2) && rdxOk && try placeRanges(&mut callerRanges4, live, false)) { valRegsMut[idx] = 2
+          assigned = true }
+          else if ((any || pref == 1) && rcxOk && try placeRanges(&mut callerRanges5, live, false)) { valRegsMut[idx] = 1
+          assigned = true }
+        }
+        if (assigned) { savesAroundCalls = true }
       }
     }
     if (assigned && idx < peerHeadSlice.len && valRegsMut[idx] < 16) {
@@ -3856,14 +3969,14 @@ pub fn allocateRegs(
   // Inline assembly and the shrink-wrapped leaf name registers of their own.
   if (level.isSpeed() && !hasInlineAsm && !hasReturnsTwice && shrinkLeafCand == USIZE_MAX) {
     _ := try favorHeavier(a, function, st, candMut, valRegsMut, calleeMask & ~reservedCalleeMask, hasAvx,
-      &mut ranges0, &mut ranges1, &mut ranges2, &mut ranges3, &mut ranges4, &mut ranges5)
+      &mut ranges0, &mut ranges1, &mut ranges2, &mut ranges3, &mut ranges4, &mut ranges5, &exactLive)
     const open := calleeMask & ~reservedCalleeMask
-    if ((open & (1u64 << 3)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 3, &mut ranges0, hasAvx) }
-    if ((open & (1u64 << 12)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 12, &mut ranges1, hasAvx) }
-    if ((open & (1u64 << 13)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 13, &mut ranges2, hasAvx) }
-    if ((open & (1u64 << 14)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 14, &mut ranges3, hasAvx) }
-    if ((open & (1u64 << 15)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 15, &mut ranges4, hasAvx) }
-    if ((open & (1u64 << 5)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 5, &mut ranges5, hasAvx) }
+    if ((open & (1u64 << 3)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 3, &mut ranges0, hasAvx, &exactLive) }
+    if ((open & (1u64 << 12)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 12, &mut ranges1, hasAvx, &exactLive) }
+    if ((open & (1u64 << 13)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 13, &mut ranges2, hasAvx, &exactLive) }
+    if ((open & (1u64 << 14)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 14, &mut ranges3, hasAvx, &exactLive) }
+    if ((open & (1u64 << 15)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 15, &mut ranges4, hasAvx, &exactLive) }
+    if ((open & (1u64 << 5)) != 0) { _ := try favorMany(a, function, st, candMut, valRegsMut, 5, &mut ranges5, hasAvx, &exactLive) }
   }
 
   if (level.isOptimized() && hasPhiPeer) {
@@ -3960,7 +4073,7 @@ pub fn allocateRegs(
   // Inline assembly and the shrink-wrapped leaf name registers of their own.
   if (level.isSpeed() && !hasInlineAsm && !hasReturnsTwice && shrinkLeafCand == USIZE_MAX) {
     _ := try shortenRegisterNames(a, function, st, candMut, valRegsMut, &mut callerRanges0, &mut callerRanges1,
-      &mut callerRanges2, &mut callerRanges3, &mut callerRanges4)
+      &mut callerRanges2, &mut callerRanges3, &mut callerRanges4, &exactLive)
   }
 
   if (anyZextAlias) {
@@ -3973,6 +4086,8 @@ pub fn allocateRegs(
   }
 
   plan.valueXmms = valueXmms
+  st.exact = exactLive
+  st.savesAroundCalls = savesAroundCalls
   st.xmmCands = xmmCands
   st.hasSpilledXmm = hasSpilledXmm
   st.regCands = regCands
@@ -4003,4 +4118,31 @@ pub fn allocateRegs(
   st.ranges5 = ranges5
   st.calleeMask = calleeMask
   return .Ok(true)
+}
+
+test "x86_frame a value moved to another register leaves its gaps free and nothing else" {
+  const a := testAlloc()
+  // Value 0 is live at 13..34 and 45..52. Value 1 fills part of the gap.
+  const ivs: [4]Interval = {
+    Interval { .start = 13, .end = 52 }, Interval { .start = 37, .end = 40 },
+    Interval { .start = 47, .end = 52 }, Interval { .start = 41, .end = 44 },
+  }
+  exact := ExactRanges.new(a)
+  _ := expectOk(fillZeroUsize(&mut exact.start, 4))
+  _ := expectOk(fillZeroUsize(&mut exact.count, 4))
+  expectOk(exact.pool.push(Range { .start = 13, .end = 34 }))
+  expectOk(exact.pool.push(Range { .start = 45, .end = 52 }))
+  exact.count.asMutSlice()[0] = 2
+  held := Vec<Range>.new(a)
+  _ := expectOk(holdLive(&mut held, &exact, ivs[..], 0))
+  _ := expectOk(holdLive(&mut held, &exact, ivs[..], 1))
+  const late: [1]usize = { 2 }
+  const between: [1]usize = { 3 }
+  expectTrue(!groupFits(&held, late[..], ivs[..], &exact))
+  expectTrue(groupFits(&held, between[..], ivs[..], &exact))
+  expectTrue(livesMeet(&exact, ivs[..], 0, 2))
+  expectTrue(!livesMeet(&exact, ivs[..], 0, 1))
+  dropLive(&mut held, &exact, ivs[..], 0)
+  expectEqual(held.len(), 1usize)
+  expectTrue(groupFits(&held, late[..], ivs[..], &exact))
 }
