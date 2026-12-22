@@ -1,0 +1,373 @@
+//! Splits a stack slot after an array it holds, so the fields that follow can become values.
+//!
+//! # When to use
+//! Run [`splitAfterArrays`] before `ssa_promotion.promote`, once inlining has put the address of a
+//! local struct at the accesses of its fields.
+//!
+//! # Details
+//! A variable index into a slot could reach any byte of it, which keeps the whole slot in memory: a
+//! buffer and its length, or a table and the state of a loop over it. An index made for an element
+//! of an array says how long the array is (`Operation.Index`), and what is accessed through it lies
+//! in the array. When every use of a slot's address is an access, and none reaches across the end
+//! of such an array, the rest of the slot moves to one of its own. Fills and copies that do reach
+//! across are split. `promote` already separates the fields before an array.
+import backend.ssa_function {
+  Kind,
+  Operation,
+  SsaFunction,
+  noValue,
+}
+import backend.ssa_graph { SsaGraph }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { none }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+const NO_SLOT: usize = ~0usize
+
+// A range of bytes of a slot that has to stay in one piece.
+struct Range {
+  start: u64,
+  end: u64,
+  array: bool,
+}
+
+// Where a value points: `offset` bytes into `slot`, or somewhere in the `extent` bytes there when
+// `extent` is not zero.
+struct Target {
+  slot: usize,
+  offset: u64,
+  extent: u64,
+}
+
+fn noOperands() -> &'static [u64] {
+  empty: &'static [u64] = { .ptr = nullptr, .len = 0 }
+  return empty
+}
+
+fn nowhere() -> Target {
+  return Target { .slot = NO_SLOT, .offset = 0, .extent = 0 }
+}
+
+// The constant number of bytes `value` moves an address by, if it is one and not negative.
+fn constantStep(f: &SsaFunction, value: u64) -> Option<u64> {
+  if (!f.isBits(value) || f.kindOf(value).bits > 64) { return .None }
+  const low := f.constantOf(value).low
+  return (low >> @cast<u32>(f.kindOf(value).bits - 1)) != 0 ? .None : .Some(low)
+}
+
+owned struct Uses {
+  targets: Vec<Target>,
+  ranges: Vec<Vec<Range>>,
+  // Slots whose address does more than reach a known part of them.
+  opaque: Vec<bool>,
+  arrays: bool,
+}
+
+impl Uses {
+  fn note(self: &mut Self, f: &SsaFunction, at: Target, offset: u64, size: u64) -> Result<bool, AllocError> {
+    if (at.extent != 0) { return .Ok(true) }
+    const start := at.offset + offset
+    if (start < at.offset || start + size < start || start + size > f.slot(at.slot).size) {
+      self.opaque.asMutSlice()[at.slot] = true
+      return .Ok(true)
+    }
+    return self.ranges.asMutSlice()[at.slot].push(Range { .start = start, .end = start + size, .array = false })
+  }
+
+  // Where moving `from` by `step` bytes, to an element of an array of `extent` bytes there if that is
+  // not zero, points.
+  fn moved(self: &mut Self, f: &SsaFunction, from: Target, step: Option<u64>, extent: u64) -> Result<Target, AllocError> {
+    if (from.slot == NO_SLOT) { return .Ok(from) }
+    if (from.extent != 0) {
+      // Further into an element.
+      const inside := match step { .Some(by) => by <= from.extent, .None => extent != 0 && extent <= from.extent }
+      if (!inside) { self.opaque.asMutSlice()[from.slot] = true }
+      return .Ok(from)
+    }
+    const size := f.slot(from.slot).size
+    if let .Some(by) = step {
+      const offset := from.offset + by
+      if (offset < from.offset || offset > size) { self.opaque.asMutSlice()[from.slot] = true }
+      return .Ok(Target { .slot = from.slot, .offset = offset, .extent = 0 })
+    }
+    if (extent == 0 || extent > size || from.offset > size - extent) {
+      self.opaque.asMutSlice()[from.slot] = true
+      return .Ok(from)
+    }
+    self.arrays = true
+    try self.ranges.asMutSlice()[from.slot].push(Range { .start = from.offset, .end = from.offset + extent, .array = true })
+    return .Ok(Target { .slot = from.slot, .offset = from.offset, .extent = extent })
+  }
+
+  fn escape(self: &mut Self, value: u64) {
+    if (value == noValue) { return }
+    const slot := self.targets.asSlice()[@cast<usize>(value)].slot
+    if (slot != NO_SLOT) { self.opaque.asMutSlice()[slot] = true }
+  }
+
+  fn at(self: &Self, value: u64) -> Target {
+    return self.targets.asSlice()[@cast<usize>(value)]
+  }
+}
+
+fn collect(f: &SsaFunction, order: &[usize]) -> Result<Uses, AllocError> {
+  const a := f.allocator()
+  uses: Uses = {
+    .targets = try Vec<Target>.withCapacity(a, f.valueCount()),
+    .ranges = try Vec<Vec<Range>>.withCapacity(a, f.slotCount()),
+    .opaque = try Vec<bool>.withCapacity(a, f.slotCount()),
+    .arrays = false,
+  }
+  for (i: usize = 0; i < f.valueCount(); i++) { try uses.targets.push(nowhere()) }
+  for (i: usize = 0; i < f.slotCount(); i++) {
+    try uses.ranges.push(Vec<Range>.new(a))
+    try uses.opaque.push(f.slot(i).variable)
+  }
+  for (o: usize = 0; o < order.len; o++) {
+    const block := f.block(order[o])
+    const listed := block.instructions.asSlice()
+    for (i: usize = 0; i < listed.len; i++) {
+      const inst := f.instructionRef(listed[i])
+      if (inst.removed) { continue }
+      const ops := f.operandsOf(listed[i])
+      match inst.operation {
+        Operation.SlotAddress { slot } => {
+          uses.targets.asMutSlice()[@cast<usize>(inst.result)] = Target { .slot = slot, .offset = 0, .extent = 0 }
+        },
+        Operation.Offset { offset } => {
+          const from := uses.at(ops[0])
+          const to := try uses.moved(f, from, .Some(offset), 0)
+          uses.targets.asMutSlice()[@cast<usize>(inst.result)] = to
+        },
+        Operation.Index { extent } => {
+          uses.escape(ops[1])
+          const from := uses.at(ops[0])
+          const to := try uses.moved(f, from, constantStep(f, ops[1]), extent)
+          uses.targets.asMutSlice()[@cast<usize>(inst.result)] = to
+        },
+        Operation.Load { offset, .. } => {
+          const from := uses.at(ops[0])
+          if (from.slot != NO_SLOT) { try uses.note(f, from, offset, inst.kind.storeSize()) }
+        },
+        Operation.Store { offset, .. } => {
+          uses.escape(ops[0])
+          const to := uses.at(ops[1])
+          if (to.slot != NO_SLOT) { try uses.note(f, to, offset, f.kindOf(ops[0]).storeSize()) }
+        },
+        // These can be split, but only if every byte they reach is in the slot.
+        Operation.Fill { size, isVolatile, .. } => {
+          const to := uses.at(ops[0])
+          if (to.slot != NO_SLOT && (isVolatile || (to.extent == 0 && (to.offset > f.slot(to.slot).size || size > f.slot(to.slot).size - to.offset)))) {
+            uses.escape(ops[0])
+          }
+        },
+        Operation.CopyBytes { size, isVolatile } => {
+          // The ranges may overlap, so such a copy stays whole.
+          if (uses.at(ops[0]).slot == uses.at(ops[1]).slot) { uses.escape(ops[0]) }
+          for (side: usize = 0; side < 2; side++) {
+            const at := uses.at(ops[side])
+            if (at.slot != NO_SLOT && (isVolatile || (at.extent == 0 && (at.offset > f.slot(at.slot).size || size > f.slot(at.slot).size - at.offset)))) {
+              uses.escape(ops[side])
+            }
+          }
+        },
+        _ => { for (p: usize = 0; p < ops.len; p++) { uses.escape(ops[p]) } },
+      }
+    }
+    uses.escape(block.value)
+    uses.escape(block.secondValue)
+    uses.escape(block.thirdValue)
+    uses.escape(block.fourthValue)
+    const edges := block.edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const passed := edges[e].arguments.asSlice()
+      for (p: usize = 0; p < passed.len; p++) { uses.escape(passed[p]) }
+    }
+  }
+  return .Ok(uses)
+}
+
+// The end of the first array in `ranges` that no range crosses and that something follows, or zero.
+fn cutOf(ranges: &[Range], size: u64) -> u64 {
+  best: u64 = 0
+  for (i: usize = 0; i < ranges.len; i++) {
+    const cut := ranges[i].end
+    if (!ranges[i].array || cut == size || (best != 0 && cut >= best)) { continue }
+    whole := true
+    after := false
+    for (j: usize = 0; j < ranges.len && whole; j++) {
+      if (ranges[j].start < cut && cut < ranges[j].end) { whole = false }
+      if (ranges[j].start >= cut) { after = true }
+    }
+    if (whole && after) { best = cut }
+  }
+  return best
+}
+
+// Splits the first fill or copy that reaches across one of `cuts` in two; answers whether there was
+// one.
+fn splitBulk(f: &mut SsaFunction, uses: &Uses, cuts: &[u64], order: &[usize]) -> Result<bool, AllocError> {
+  const pointer := f.addressKind()
+  for (o: usize = 0; o < order.len; o++) {
+    const b := order[o]
+    for (i: usize = 0; i < f.block(b).instructions.len(); i++) {
+      const id := f.block(b).instructions.asSlice()[i]
+      const inst := f.instruction(id)
+      if (inst.removed) { continue }
+      size: u64 = 0
+      sides: usize = 0
+      match inst.operation {
+        Operation.Fill { size: bytes, .. } => {
+          size = bytes
+          sides = 1
+        },
+        Operation.CopyBytes { size: bytes, .. } => {
+          size = bytes
+          sides = 2
+        },
+        _ => { continue },
+      }
+      for (p: usize = 0; p < sides; p++) {
+        const at := uses.at(f.operandsOf(id)[p])
+        if (at.slot == NO_SLOT || at.extent != 0 || at.offset >= cuts[at.slot] || size <= cuts[at.slot] - at.offset) { continue }
+        const head := cuts[at.slot] - at.offset
+        rest: [2]u64 = { 0, 0 }
+        for (q: usize = 0; q < sides; q++) {
+          const base: [1]u64 = { f.operandsOf(id)[q] }
+          rest[q] = try f.insertInstruction(b, i + q, Operation.Offset { .offset = head }, pointer, base[..], inst.place)
+        }
+        const after := i + sides + 1
+        if let Operation.Fill { byte, .. } = inst.operation {
+          f.setOperation(id, Operation.Fill { .byte = byte, .size = head, .isVolatile = false })
+          _ := try f.insertInstruction(b, after, Operation.Fill { .byte = byte, .size = size - head, .isVolatile = false }, Kind.unit(), rest[..1], inst.place)
+        } else {
+          f.setOperation(id, Operation.CopyBytes { .size = head, .isVolatile = false })
+          _ := try f.insertInstruction(b, after, Operation.CopyBytes { .size = size - head, .isVolatile = false }, Kind.unit(), rest[..], inst.place)
+        }
+        return .Ok(true)
+      }
+    }
+  }
+  return .Ok(false)
+}
+
+// Moves every access of `f` past the `cuts` of its slots to slots of their own.
+fn separate(f: &mut SsaFunction, uses: &Uses, cuts: &[u64], order: &[usize]) -> Result<bool, AllocError> {
+  const a := f.allocator()
+  const pointer := f.addressKind()
+  // The slot of what follows each cut, and how far into the old slot it starts, which keeps the
+  // alignment of every access.
+  tails := try Vec<usize>.withCapacity(a, cuts.len)
+  starts := try Vec<u64>.withCapacity(a, cuts.len)
+  for (s: usize = 0; s < cuts.len; s++) {
+    const old := f.slot(s)
+    const start := cuts[s] / old.alignment * old.alignment
+    tail := NO_SLOT
+    if (cuts[s] != 0) { tail = try f.declareSlot(old.size - start, old.alignment) }
+    try starts.push(start)
+    try tails.push(tail)
+  }
+  for (o: usize = 0; o < order.len; o++) {
+    const b := order[o]
+    for (i: usize = 0; i < f.block(b).instructions.len(); i++) {
+      const id := f.block(b).instructions.asSlice()[i]
+      const inst := f.instruction(id)
+      if (inst.removed) { continue }
+      into: u64 = 0
+      first: usize = 0
+      last: usize = 1
+      match inst.operation {
+        Operation.SlotStart { slot } => {
+          if (slot < cuts.len && cuts[slot] != 0) {
+            i++
+            _ := try f.insertInstruction(b, i, Operation.SlotStart { .slot = tails.asSlice()[slot] }, Kind.unit(), noOperands(), inst.place)
+          }
+          continue
+        },
+        Operation.SlotEnd { slot } => {
+          if (slot < cuts.len && cuts[slot] != 0) {
+            i++
+            _ := try f.insertInstruction(b, i, Operation.SlotEnd { .slot = tails.asSlice()[slot] }, Kind.unit(), noOperands(), inst.place)
+          }
+          continue
+        },
+        Operation.Load { offset, .. } => { into = offset },
+        Operation.Store { offset, .. } => {
+          into = offset
+          first = 1
+          last = 2
+        },
+        Operation.CopyBytes { .. } => { last = 2 },
+        Operation.Index { .. } | Operation.Fill { .. } => {},
+        _ => { continue },
+      }
+      for (p := first; p < last; p++) {
+        const at := uses.at(f.operandsOf(id)[p])
+        if (at.slot == NO_SLOT || at.extent != 0 || cuts[at.slot] == 0 || at.offset + into < cuts[at.slot]) { continue }
+        // The base may lie before the cut and the offset of the access lead past it.
+        const start := starts.asSlice()[at.slot]
+        const target := try f.insertInstruction(b, i, Operation.SlotAddress { .slot = tails.asSlice()[at.slot] }, pointer, noOperands(), inst.place)
+        i++
+        const base: [1]u64 = { target }
+        const moved := try f.insertInstruction(b, i, Operation.Offset { .offset = at.offset + into - start }, pointer, base[..], inst.place)
+        i++
+        f.setOperand(id, p, moved)
+        if let Operation.Load { alignment, isVolatile, .. } = inst.operation {
+          f.setOperation(id, Operation.Load { .offset = 0, .alignment = alignment, .isVolatile = isVolatile })
+        }
+        if let Operation.Store { alignment, isVolatile, .. } = inst.operation {
+          f.setOperation(id, Operation.Store { .offset = 0, .alignment = alignment, .isVolatile = isVolatile })
+        }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Moves the fields that follow an indexed array in a slot of `f` to a slot of their own, wherever
+/// the uses of the slot allow it; answers whether it moved any. The control flow stays as it was.
+pub fn splitAfterArrays(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.slotCount() == 0 || f.hasReturnsTwice()) { return .Ok(false) }
+  indexed := false
+  const insts := f.instructionSlice()
+  for (i: usize = 0; i < insts.len; i++) {
+    if (insts[i].removed) { continue }
+    match insts[i].operation {
+      Operation.Index { extent } => { if (extent != 0) { indexed = true } },
+      // Either can reach every slot.
+      Operation.FrameAddress => { return .Ok(false) },
+      Operation.WasmGlobalGet { .. } => { return .Ok(false) },
+      _ => {},
+    }
+  }
+  if (!indexed) { return .Ok(false) }
+  const order := graph.reversePostorder()
+  changed := false
+  for (round: usize = 0; round < 16; round++) {
+    const uses := try collect(f, order)
+    if (!uses.arrays) { break }
+    any := false
+    cuts := try Vec<u64>.withCapacity(f.allocator(), f.slotCount())
+    for (s: usize = 0; s < f.slotCount(); s++) {
+      const cut := uses.opaque.asSlice()[s] ? 0u64 : cutOf(uses.ranges.asSlice()[s].asSlice(), f.slot(s).size)
+      if (cut != 0) { any = true }
+      try cuts.push(cut)
+    }
+    if (!any) { break }
+    changed = true
+    if (try splitBulk(f, &uses, cuts.asSlice(), order)) { continue }
+    _ := try separate(f, &uses, cuts.asSlice(), order)
+  }
+  return .Ok(changed)
+}
+
+/// Drops the extents of `f`'s indexes, so that equal addresses compare equal, once no pass is left
+/// that asks for them.
+pub fn forgetExtents(f: &mut SsaFunction) {
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    if let Operation.Index { extent } = f.instructionRef(i).operation {
+      if (extent != 0) { f.setOperation(i, Operation.Index { .extent = 0 }) }
+    }
+  }
+}
