@@ -849,6 +849,7 @@ owned struct SsaLowerer {
   /// Whether statements and calls set source places (`lowerFunctionBodyWith`), as
   /// `(chunkInstance + 1) << 48 | line << 24 | column`.
   lines: bool,
+  memberExtents: bool,
   /// True when x86-64 `+fma` hardware FMA3 contraction is enabled for this unit.
   hasX86Fma: bool,
   /// The unit's declarations that give a name an asm label or `returns_twice` (`linkFactsOf`).
@@ -1041,6 +1042,15 @@ fn memberBytesEq(a: &[u8], b: &[u8]) -> bool {
     i = i + 1usize
   }
   return true
+}
+
+// Whether `fields` itself has `name` with another field after it. Programs allocate more or fewer
+// elements than declared only for an array at the end of a record.
+fn precedesField(fields: &[FieldSpec], name: &[u8]) -> bool {
+  for (i := 0usize; i + 1 < fields.len; i++) {
+    if (memberBytesEq(fields[i].name.asBytes(), name)) { return true }
+  }
+  return false
 }
 
 /// Recursively resolves a member (including inside nested anonymous `struct`/`union`s) to its
@@ -2006,6 +2016,59 @@ impl SsaLowerer {
     }
   }
 
+  /// In a statement condition the next block already exists for each
+  /// boolean value. Short-circuit directly to it, avoiding a merge with
+  /// a flag parameter followed by a second branch.
+  fn lowerBranch(
+    self: &mut Self,
+    exprId: u32,
+    thenBlk: usize,
+    elseBlk: usize,
+    expected: u8,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const ex := body.typed.exprRef(exprId)
+    // A cast to _Bool and logical negation use the same zero test as
+    // lowerCondition, including the imaginary component of a complex value.
+    // Other casts can change that test, for example by truncating a constant.
+    if (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.LogNot) {
+      const flipped := expected == expectNone ? expectNone : (expected == expectFalse ? expectTrue : expectFalse)
+      return self.lowerBranch(ex.lhs, elseBlk, thenBlk, flipped, body, unitDecls, session, embedPool, idents)
+    }
+    if (ex.kind == ExprKind.Cast && isBoolCType(&session.types, ex.ty)) {
+      return self.lowerBranch(ex.lhs, thenBlk, elseBlk, expected, body, unitDecls, session, embedPool, idents)
+    }
+    // Bypass only a literal hint on a boolean argument. Converting that
+    // argument to long preserves truth. Evaluate nonliteral hints normally
+    // since they may carry side effects.
+    if (ex.kind == ExprKind.BuiltinCall && ex.builtinKind == BuiltinKind.Expect && ex.extra == 2
+      && session.types.isInteger(ex.ty)) {
+      const start := @cast<usize>(ex.rhs)
+      const args := body.typed.callArgs.asSlice()
+      if (start + 1 < args.len && body.typed.exprRef(args[start + 1usize]).kind == ExprKind.IntLit
+        && isBoolCType(&session.types, body.typed.exprRef(args[start]).ty)) {
+        return self.lowerBranch(args[start], thenBlk, elseBlk, conditionExpectation(exprId, body, session), body, unitDecls, session, embedPool, idents)
+      }
+    }
+    if (ex.kind == ExprKind.BinaryOp && (ex.binaryOp == BinaryOpKind.LogAnd || ex.binaryOp == BinaryOpKind.LogOr)) {
+      const isAnd := ex.binaryOp == BinaryOpKind.LogAnd
+      const rhsBlk := try self.f.newBlock()
+      // A likely conjunction needs both operands true, and an unlikely
+      // disjunction needs both false. Otherwise the left edge is unknown.
+      const left := (isAnd && expected == expectTrue) || (!isAnd && expected == expectFalse) ? expected : expectNone
+      _ := try self.lowerBranch(ex.lhs, isAnd ? rhsBlk : thenBlk, isAnd ? elseBlk : rhsBlk, left, body, unitDecls, session, embedPool, idents)
+      self.f.startBlock(rhsBlk)
+      return self.lowerBranch(ex.rhs, thenBlk, elseBlk, expected, body, unitDecls, session, embedPool, idents)
+    }
+    const flag := try self.lowerCondition(exprId, body, unitDecls, session, embedPool, idents)
+    try self.f.branchExpecting(flag, thenBlk, elseBlk, expected != expectNone ? expected : conditionExpectation(exprId, body, session))
+    return .Ok(true)
+  }
+
   /// A comparison consumed immediately as a condition can keep its flag.
   /// All value contexts still receive the ordinary widened integer.
   fn lowerCondition(
@@ -2245,7 +2308,40 @@ impl SsaLowerer {
         if (session.types.node(uqTy).kind == TypeKind.Array) {
           return .Ok(lv.addr)
         }
-        return .Ok(try self.loadLValue(lv, &session.types))
+        const value := try self.loadLValue(lv, &session.types)
+        if (self.memberExtents) {
+          // A read of a fixed array member requires the array to exist.
+          // Keep the original SSA base so no expression is evaluated twice.
+          if (ex.kind == ExprKind.Subscript && !lv.isVolatile
+            && !lv.isBitField && !session.types.isAtomic(ex.ty)) {
+            const member := body.typed.exprRef(ex.lhs)
+            if (member.kind == ExprKind.MemberAccess && member.isArrow) {
+              const types := &session.types
+              const array := types.node(types.unqualified(member.ty))
+              const element := types.node(uqTy)
+              const from := body.typed.exprRef(member.lhs)
+              const ptrNode := types.node(types.unqualified(from.ty))
+              if (array.kind == TypeKind.Array && array.arrayKind == ArrayKind.Constant
+                && array.arrayLen >= 3 && array.arrayLen <= 512
+                && element.kind == TypeKind.Scalar && element.scalar == ScalarKind.Double
+                && ptrNode.kind == TypeKind.Pointer && !isVolatileType(types, ptrNode.inner)
+                && !isVolatileType(types, array.inner) && !types.isAtomic(array.inner)) {
+                const rec := types.node(types.unqualified(ptrNode.inner))
+                if (rec.kind == TypeKind.Tag && types.tagRecord(rec.tag).kind == TagKind.Struct
+                  && precedesField(types.tagRecord(rec.tag).fields.asSlice(), idents.spelling(member.symIdent))) {
+                  const producer := self.f.producerOf(lv.addr)
+                  if let Operation.Index = self.f.instructionRef(producer).operation {
+                    const base := self.f.operandsOf(producer)[0]
+                    const size := try self.f.word(array.arrayLen * 8)
+                    args: [2]u64 = { base, size }
+                    _ := try self.f.call("\0vel.member.extent", args[..], Kind.unit())
+                  }
+                }
+              }
+            }
+          }
+        }
+        return .Ok(value)
       },
       ExprKind.CompoundLit => {
         const lv := try self.lowerLValue(exprId, body, unitDecls, session, embedPool, idents)
@@ -4263,6 +4359,7 @@ impl SsaLowerer {
     CAbi.assignArguments(&mut argClasses, &retCls, &tObj)
 
     // Marshal SSA call arguments & ParameterAbi descriptors!
+    hasByval := false
     fixedSsaArgs := Vec<u64>.new(self._alloc)
     tailSsaArgs := Vec<u64>.new(self._alloc)
     paramAbis := Vec<ParameterAbi>.new(self._alloc)
@@ -4409,6 +4506,7 @@ impl SsaLowerer {
           const aLay := try self.layoutOf(&session.types, dstTy)
           const aSz := aLay.size
           const aAl := aLay.align
+          if (cls.byval) { hasByval = true }
           const copySlot := try self.f.slotOf(aSz, aAl)
           if (self.f.kindOf(srcAddr).isAddress()) {
             try self.f.copyBytes(copySlot, srcAddr, aSz)
@@ -4463,6 +4561,7 @@ impl SsaLowerer {
       Passing.Indirect | Passing.Ignore => {},
     }
 
+    if (hasByval && !isVariadic) { self.f.forwardByval(fixedSsaArgs.asMutSlice(), paramAbis.asSlice()) }
     const abiIdx := try self.f.addCallAbiWithClasses(
       CallingConvention.C,
       toAbiExtension(retCls.extension),
@@ -6874,7 +6973,6 @@ impl SsaLowerer {
       },
       StmtExprNodeKind.If => {
         if (!self.f.isOpen()) { return .Ok(none()) }
-        const condF := try self.lowerCondition(nd.exprId, body, unitDecls, session, embedPool, idents)
         const thenBlk := try self.f.newBlock()
         const mergeBlk := try self.f.newBlock()
         elseBlk: usize = 0usize
@@ -6883,7 +6981,7 @@ impl SsaLowerer {
         } else {
           elseBlk = mergeBlk
         }
-        try self.f.branchExpecting(condF, thenBlk, elseBlk, conditionExpectation(nd.exprId, body, session))
+        _ := try self.lowerBranch(nd.exprId, thenBlk, elseBlk, expectNone, body, unitDecls, session, embedPool, idents)
         self.f.startBlock(thenBlk)
         _ := try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
         if (self.f.isOpen()) { try self.f.jump(mergeBlk) }
@@ -6901,8 +6999,7 @@ impl SsaLowerer {
         const afterBlk := try self.f.newBlock()
         if (self.f.isOpen()) { try self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
-        const condF := try self.lowerCondition(nd.exprId, body, unitDecls, session, embedPool, idents)
-        try self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+        _ := try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
         self.f.startBlock(bodyBlk)
         try self.breakTargets.push(afterBlk)
         try self.continueTargets.push(condBlk)
@@ -6926,8 +7023,7 @@ impl SsaLowerer {
         _ := self.breakTargets.pop()
         if (self.f.isOpen()) { try self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
-        const condF := try self.lowerCondition(nd.exprId, body, unitDecls, session, embedPool, idents)
-        try self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+        _ := try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
         self.f.startBlock(afterBlk)
         return .Ok(none())
       },
@@ -6944,8 +7040,7 @@ impl SsaLowerer {
         if (self.f.isOpen()) { try self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
         if (nd.exprId != NO_EXPR) {
-          const condF := try self.lowerCondition(nd.exprId, body, unitDecls, session, embedPool, idents)
-          try self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+          _ := try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
         } else {
           try self.f.jump(bodyBlk)
         }
@@ -7177,6 +7272,20 @@ impl SsaLowerer {
           return .Ok(true)
         }
         const slotAddr := self.localAddrs.asSlice()[lid]
+        // An uninitialized automatic enters a fresh lifetime each time
+        // through a loop. A backward goto could reach its declaration
+        // again without leaving its block, so exclude labeled functions.
+        if (!self.lines && ld.initId == NO_INIT && ld.cleanupExprId == NO_EXPR
+          && !self.continueTargets.isEmpty() && body.labels.isEmpty()
+          && session.types.isBinaryRealFloating(ld.ty) && !isVolatileType(&session.types, ld.ty)
+          && !session.types.isAtomic(ld.ty)) {
+          const value := self.f.producerOf(slotAddr)
+          if (value != ~0usize) {
+            if let Operation.SlotAddress { slot } = self.f.instructionRef(value).operation {
+              try self.f.slotStart(slot)
+            }
+          }
+        }
         if (ld.initId != NO_INIT) {
           if (ld.inferred && body.labels.isEmpty() && isAggregateType(&session.types, ld.ty)) {
             const init := body.typed.getInit(ld.initId)
@@ -7382,7 +7491,6 @@ impl SsaLowerer {
           }
           return .Ok(true)
         }
-        const condFlag := try self.lowerCondition(st.exprId, body, unitDecls, session, embedPool, idents)
         const thenBlk := try self.f.newBlock()
         const mergeBlk := try self.f.newBlock()
         elseBlk: usize = 0usize
@@ -7391,7 +7499,7 @@ impl SsaLowerer {
         } else {
           elseBlk = mergeBlk
         }
-        try self.f.branchExpecting(condFlag, thenBlk, elseBlk, conditionExpectation(st.exprId, body, session))
+        _ := try self.lowerBranch(st.exprId, thenBlk, elseBlk, expectNone, body, unitDecls, session, embedPool, idents)
 
         self.f.startBlock(thenBlk)
         try self.lowerStmt(st.bodyStmt, body, unitDecls, session, embedPool, idents)
@@ -7479,8 +7587,7 @@ impl SsaLowerer {
         const afterBlk := try self.f.newBlock()
         if (self.f.isOpen()) { try self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
-        const condFlag := try self.lowerCondition(st.exprId, body, unitDecls, session, embedPool, idents)
-        try self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+        _ := try self.lowerBranch(st.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
 
         self.f.startBlock(bodyBlk)
         try self.breakTargets.push(afterBlk)
@@ -7507,8 +7614,7 @@ impl SsaLowerer {
         if (self.f.isOpen()) { try self.f.jump(condBlk) }
 
         self.f.startBlock(condBlk)
-        const condFlag := try self.lowerCondition(st.exprId, body, unitDecls, session, embedPool, idents)
-        try self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+        _ := try self.lowerBranch(st.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
 
         self.f.startBlock(afterBlk)
         return .Ok(true)
@@ -7533,8 +7639,7 @@ impl SsaLowerer {
 
         self.f.startBlock(condBlk)
         if (st.exprId != NO_EXPR) {
-          const condFlag := try self.lowerCondition(st.exprId, body, unitDecls, session, embedPool, idents)
-          try self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+          _ := try self.lowerBranch(st.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
         } else {
           try self.f.jump(bodyBlk)
         }
@@ -7602,6 +7707,8 @@ pub fn lowerFunctionBodyInto(
   hasX86Fma: bool,
   unitFacts: &mut Vec<LinkFact>,
   collectLocalSlots: bool,
+  useByvalStorage: bool,
+  memberExtents: bool,
 ) -> Result<bool, AllocError> {
   const ptrBytes := @cast<u64>(target.pointerLayout().size)
   const ptrBits := @cast<usize>(target.pointerLayout().size) * 8
@@ -7946,7 +8053,11 @@ pub fn lowerFunctionBodyInto(
             }
           },
           Passing.Indirect => {
-            if (count >= 1) {
+            // SysV byval arguments are already private stack copies.
+            if (useByvalStorage && cls.byval && count == 1 && cls.size > 0 && ldSlice[localIdx].alignasBytes == 0) {
+              if (collectLocalSlots) { f.bindByvalDebugSlot(allSsa[start], slot) }
+              localAddrs.asMutSlice()[localIdx] = allSsa[start]
+            } else if (count >= 1) {
               const sz := (try targetSizeAlign(a, &session.types, pTy, target)).size
               try f.copyBytes(slot, allSsa[start], sz)
             }
@@ -7992,6 +8103,7 @@ pub fn lowerFunctionBodyInto(
     .dispatchBlock = ~0usize,
     .lines = lines,
     .hasX86Fma = hasX86Fma,
+    .memberExtents = memberExtents,
     .linkFacts = replace<Vec<LinkFact>>(unitFacts, Vec<LinkFact>.new(a)),
   }
   if (strictFloat) { lowerer.f.setStrictFloat(true) }
@@ -8030,17 +8142,7 @@ pub fn lowerFunctionBodyInto(
     const addresses := lowerer.localAddrs.asSlice()
     ai := 0usize
     while (ai < addresses.len) {
-      slot := ~0usize
-      if (addresses[ai] != none() && !lowerer.f.isConstant(addresses[ai])) {
-        const made := lowerer.f.producerOf(addresses[ai])
-        if (made != ~0usize) {
-          match lowerer.f.instructionRef(made).operation {
-            Operation.SlotAddress { slot: index } => { slot = index },
-            _ => {},
-          }
-        }
-      }
-      try out.localSlots.push(slot)
+      try out.localSlots.push(lowerer.f.localDebugSlot(addresses[ai]))
       ai = ai + 1usize
     }
   }
@@ -8070,7 +8172,7 @@ pub fn lowerFunctionBodyInUnit(
 ) -> Result<LoweredBodySsa, AllocError> {
   out := try emptyBody(a, target)
   try lowerFunctionBodyInto(&mut out, a, linkSymbol, body, unitDecls, mode, target, session,
-    embedPool, idents, lines, keepLocals, hasX86Fma, unitFacts, collectLocalSlots)
+    embedPool, idents, lines, keepLocals, hasX86Fma, unitFacts, collectLocalSlots, false, false)
   return .Ok(out)
 }
 

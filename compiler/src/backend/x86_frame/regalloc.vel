@@ -6,6 +6,7 @@
 //! clobber proving (`isCfgClobberFreeGp`), callee-saved profitability gating, Track 2C-1
 //! post-regalloc `phiPeer` re-homing, and `zextAlias` register propagation.
 import backend.ssa_function {
+  ArchOperation,
   Binary,
   Block,
   BlockExit,
@@ -1453,6 +1454,29 @@ fn coalesceLatchSwaps(values: &[Value], blocks: &[Block], order: &[usize], st: &
   }
 }
 
+// A folded guard reads the incoming pointer register before the prologue.
+// Only its load and an optional folded displacement may precede the compare.
+// The displacement may have multiple users, as each rematerializes it from
+// the argument. Nothing emitted after the prologue relies on the loaded value.
+fn foldedEntryGuard(function: &SsaFunction, plan: &FramePlan, input: u64, live: usize) -> bool {
+  const idx := @cast<usize>(input)
+  const tags := plan.foldedMemLoad.asSlice()
+  if (idx >= tags.len || tags[idx] != 1 || plan.valueUses.asSlice()[idx] != 1) { return false }
+  const ld := function.producerOf(input)
+  if (ld == USIZE_MAX || function.instructionRef(ld).block != 0) { return false }
+  base := function.operandsOf(ld)[0]
+  const bi := @cast<usize>(base)
+  const kinds := plan.foldedAddrKind.asSlice()
+  if (bi >= kinds.len) { return false }
+  if (kinds[bi] == 1) {
+    const offset := function.producerOf(base)
+    if (live != 3 || offset == USIZE_MAX || function.instructionRef(offset).block != 0) { return false }
+    base = plan.foldedAddrBase.asSlice()[bi]
+  } else if (live != 2) { return false }
+  return function.value(base).definition == Definition.Argument && function.value(base).kind.bits == 64
+    && plan.incomingGp(base) < 16
+}
+
 /// Allocates XMM/YMM and GPR registers for all eligible SSA values in `function`, populating
 /// `plan.valueXmms`, `plan.valueRegs`, `plan.xmmMask16`, and register-allocation outputs on `st`.
 pub fn allocateRegs(
@@ -1515,6 +1539,15 @@ pub fn allocateRegs(
   const bStart := st.blockStart.asSlice()
   const bExit := st.blockExit.asSlice()
   const valIvSlice := st.valIv.asSlice()
+  // Reloading the same floating-point operand several times can
+  // cost more than keeping it live across conditional expressions.
+  // Counter the density penalty only on larger control-flow graphs.
+  if (useDensity && hasFloatOrVec && blockCount >= 32) {
+    weights := st.valWeights.asMutSlice()
+    for (i: usize = 0; i < valueCount; i++) {
+      if (valUsesSlice[i] >= 3 && weights[i] < 250000000 && valsPool[i].kind.isFloat()) { weights[i] *= 4 }
+    }
+  }
   // Span-based sorting can undervalue a frequently used dispatcher value
   // whose live interval covers mutually exclusive switch arms. Restrict
   // the extra weight to large graphs, where the span penalty is greatest.
@@ -1769,6 +1802,11 @@ pub fn allocateRegs(
             const pInst := &instsPool[prod]
             const pOps := sliceU64(opPool, pInst.operandStart, pInst.operandCount)
             const safeTouchX := match pInst.operation {
+              Operation.ArchIntrinsic { operation, .. } => operation == ArchOperation.X86JoinPD
+                || operation == ArchOperation.X86LanePD || operation == ArchOperation.X86MinPD
+                || operation == ArchOperation.X86MaxPD || operation == ArchOperation.X86NotLessPD
+                || operation == ArchOperation.X86AndPD
+                || operation == ArchOperation.X86AndNotPD || operation == ArchOperation.X86OrPD,
               Operation.Binary { operation } => operation != Binary.URem && operation != Binary.SRem,
               Operation.Negate => true,
               Operation.SquareRoot => true,
@@ -2111,7 +2149,7 @@ pub fn allocateRegs(
   if (useDensity || !try countSortCandidates(a, regCands.asMutSlice(), valWeightSlice, valIvSlice, nativeInSlice)) {
     heapSortCandidates(&mut regCands, valWeightSlice, valIvSlice, nativeInSlice, useDensity)
   }
-  const canOmitFp := level.isOptimized() && (!hasCall || level == OptLevel.O3)
+  const canOmitFp := level.isOptimized() && (!hasCall || level == OptLevel.O3 || localSaves)
   && !hasDynamicSlot && !hasMidBodyRspAdjust && !hasVaStart && !hasInlineAsm
     && !hasReturnsTwice && !usesFrameAddress
   const hardReservedCalleeMask: u64 = reservedCalleeMask
@@ -2383,7 +2421,7 @@ pub fn allocateRegs(
           }
           ii0 = ii0 + 1usize
         }
-        if (live0 == 1usize && onlyCmp != USIZE_MAX) {
+        if (live0 >= 1 && live0 <= 3 && onlyCmp != USIZE_MAX) {
           const cmpInst := &instsPool[onlyCmp]
           const isCmp0 := match cmpInst.operation { Operation.Compare { .. } => true, _ => false }
           if (isCmp0 && cmpInst.operandCount >= 2) {
@@ -2394,7 +2432,10 @@ pub fn allocateRegs(
             const op1IsBits := cmpOp1 != noVal && valsPool[@cast<usize>(cmpOp1)].definition == Definition.Const && constsPool[valsPool[@cast<usize>(cmpOp1)].owner].form == ConstantForm.Bits
             const op0Ok := op0IsBits || (hasNativeIn && @cast<usize>(cmpOp0) < valueCount && nativeInSlice[@cast<usize>(cmpOp0)] != 0)
             const op1Ok := op1IsBits || (hasNativeIn && @cast<usize>(cmpOp1) < valueCount && nativeInSlice[@cast<usize>(cmpOp1)] != 0)
-            if (!ck.isVector() && !ck.isFloat() && ck.bits <= 64 && op0Ok && op1Ok) {
+            const simpleGuard := live0 == 1 && op0Ok && op1Ok
+            const memGuard := live0 > 1 && op1IsBits && (ck.bits == 8 || ck.bits == 32)
+            && cmpInst.result == blk0.value && foldedEntryGuard(function, plan, cmpOp0, live0)
+            if (!ck.isVector() && !ck.isFloat() && ck.bits <= 64 && (simpleGuard || memGuard)) {
               trySide: usize = 0usize
               while (trySide < 2 && shrinkLeafCand == USIZE_MAX) {
                 const candBlk := edges0[trySide].block
@@ -2553,7 +2594,7 @@ pub fn allocateRegs(
   // paths and small O2 wrappers with one call. At most six GP arguments
   // have native hints. Ordinary interference checks still apply.
   const preferNative := hasNativeIn && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len == 0
-    && ((level == OptLevel.O3 && blockCount >= 4 && blockCount <= 64)
+    && (((level == OptLevel.O3 || localSaves) && blockCount >= 4 && blockCount <= 64)
     || (level == OptLevel.O2 && plan.soleCall != USIZE_MAX && blockCount <= 6))
   if (preferNative) {
     const ordered := regCands.asMutSlice()

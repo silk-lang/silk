@@ -34,7 +34,8 @@ import backend.ssa_function { Binary, Kind, SsaFunction, none as ssaNone }
 import backend.ssa_llvm as ssa_llvm
 import backend.ssa_llvm { EmitError, EmitOptions, SeenRecord }
 import driver.codegen_cache as codegen_cache
-import driver.codegen_cache { MissQueue }
+import driver.codegen_cache { MissCursor, MissQueue }
+test import driver.elf_input { parseRelocatable }
 import lang.options { CcLto, CcOptLevel }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
@@ -49,6 +50,7 @@ import std.mem.system { SystemAllocator }
 import std.os.fs as os_fs
 import std.os.fs { FsError }
 import std.proc { Command, ProcError, Stdio }
+import std.sync.arc { Arc }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -309,10 +311,12 @@ pub fn emitUnitFragmentWithSeen(
   target: &CTarget,
   unitPrefix: &[u8],
   sourceName: &[u8],
+  scaledIndices: bool,
   lines: Option<u64>,
 ) -> Result<ByteBuf, LlvmCodegenError> {
   unit := Lowered.fromParts(a, functions, objects, Vec<ByteBuf>.new(a))
   options := EmitOptions.plain(a)
+  options.scaledIndices = scaledIndices && target.id() == Id.X8664UnknownLinuxGnu
   options.unitPrefix = try mapAllocBuf(ByteBuf.fromSlice(a, unitPrefix))
   options.sourceFilename = try mapAllocBuf(ByteBuf.fromSlice(a, sourceName))
   match lines {
@@ -367,6 +371,7 @@ pub fn emitUnitFragment(
     target,
     unitPrefix,
     sourceName,
+    false,
     lines
   )
 }
@@ -576,7 +581,11 @@ fn buildModuleIdentity(
   triple := clangTriple(target)
   identity := ByteBuf.new(a)
   if (useNative) {
-    try identity.pushStr("libllvm-v1")
+    static if (Build.cfg("boundedTail18")) {
+      try identity.pushStr("libllvm-v1-tail-20951be7a302affde14cb36847aa3612ffcd859d1746716cb9f82b526774ab50")
+    } else {
+      try identity.pushStr("libllvm-v1")
+    }
   } else {
     try identity.pushBytes(tools.clang.asBytes())
   }
@@ -853,14 +862,13 @@ fn compileMissedModule(
 /// position, into `files`. Empty when no function has a marker.
 pub fn debugInfo(
   a: AllocRef,
+  target: &CTarget,
   fragments: &[u8],
   files: &[ByteBuf],
   directory: &[u8],
   optimized: bool,
 ) -> Result<ByteBuf, AllocError> {
-  module := BitcodeModule.make(a)
-  try module.mergeAll(fragments)
-  marked := try module.markedFunctions()
+  marked := try BitcodeModule.fragmentMarkers(a, fragments)
   listed := marked.asSlice()
   if (listed.len == 0) {
     return .Ok(ByteBuf.new(a))
@@ -890,6 +898,7 @@ pub fn debugInfo(
     .producer = try ByteBuf.fromStr(a, "vel"),
     .directory = try ByteBuf.fromSlice(a, directory),
     .optimized = optimized,
+    .dwarf4 = target.id() == Id.X8664UnknownLinuxGnu,
     .files = paths,
     .functions = functions,
     .sites = Vec<SiteOrigin>.new(a),
@@ -976,13 +985,17 @@ owned struct LlvmWorkerTask {
 unsafe impl Send for LlvmWorkerTask {}
 
 owned struct LlvmWorkerBatch {
+  cursor: MissCursor,
   clang: ByteBuf,
   pathEnv: ByteBuf,
   targetId: Id,
   tasks: Vec<LlvmWorkerTask>,
 }
 
+// Inputs are immutable after publication, all buffers use the thread-safe
+// worker allocator, and the cursor is atomic.
 unsafe impl Send for LlvmWorkerBatch {}
+unsafe impl Sync for LlvmWorkerBatch {}
 
 owned struct LlvmWorkerResult {
   jobIndex: usize,
@@ -1000,7 +1013,8 @@ owned struct LlvmResultBatch {
 
 unsafe impl Send for LlvmResultBatch {}
 
-fn runPreparedBatch(batch: LlvmWorkerBatch, prepared: Option<PreparedModule>) -> LlvmResultBatch {
+fn runPreparedBatch(shared: Arc<LlvmWorkerBatch>, prepared: Option<PreparedModule>) -> LlvmResultBatch {
+  const batch := shared.get()
   sysA := workerAllocRef()
   tools := match CcTools.make(sysA, batch.clang.asBytes(), batch.pathEnv.asBytes()) {
     .Ok(t) => t,
@@ -1014,17 +1028,8 @@ fn runPreparedBatch(batch: LlvmWorkerBatch, prepared: Option<PreparedModule>) ->
   }
   target := CTarget.forTarget(Target.forId(batch.targetId))
   tasks := batch.tasks.asSlice()
-  items := match Vec<LlvmWorkerResult>.withCapacity(sysA, tasks.len) {
-    .Ok(v) => v,
-    .Err(_) => {
-      rb: LlvmResultBatch = {
-        .items = Vec<LlvmWorkerResult>.new(sysA),
-        .oom = true,
-      }
-      return rb
-    },
-  }
-  ti: usize = 0
+  items := Vec<LlvmWorkerResult>.new(sysA)
+  ti: usize = Type.isVariant(&prepared, .Some) ? 0usize : batch.cursor.claim()
   while (ti < tasks.len) {
     task := &tasks[ti]
     tag := match makeJobTag(sysA, task.jobIndex) {
@@ -1080,7 +1085,7 @@ fn runPreparedBatch(batch: LlvmWorkerBatch, prepared: Option<PreparedModule>) ->
         return rb
       },
     }
-    ti = ti + 1
+    ti = batch.cursor.claim()
   }
   rb: LlvmResultBatch = {
     .items = items,
@@ -1089,7 +1094,7 @@ fn runPreparedBatch(batch: LlvmWorkerBatch, prepared: Option<PreparedModule>) ->
   return rb
 }
 
-fn runLlvmWorkerBatch(batch: LlvmWorkerBatch) -> LlvmResultBatch {
+fn runLlvmWorkerBatch(batch: Arc<LlvmWorkerBatch>) -> LlvmResultBatch {
   return runPreparedBatch(batch, .None)
 }
 
@@ -1168,7 +1173,7 @@ pub fn compileModulesWithNative(
     }
     if (scheduled && jobUseNative) {
       nativeBytes += bytes
-      // The parent thread handles the first miss, including in the sharded
+      // The parent thread handles the first miss, including in the parallel
       // path. Its daemon request can run during the remaining cache probes.
       if (workerCount > 1 && misses.len() == 1 && ji + 1 < jobs.len) {
         first = match PreparedModule.start(
@@ -1190,10 +1195,8 @@ pub fn compileModulesWithNative(
     return .Ok(objects)
   }
 
-  schedule := match misses.schedule(a, workerCount, Type.isVariant(&first, .Some)) {
-    .Ok(v) => v,
-    .Err(e) => { return .Err(.Alloc(e)) },
-  }
+  prepared := Type.isVariant(&first, .Some)
+  schedule := misses.schedule(a, workerCount, prepared)
   missSlice := schedule.asSlice()
   effWorkers: usize = workerCount
   if (workerCount == 0) {
@@ -1208,29 +1211,14 @@ pub fn compileModulesWithNative(
       llvm_native.prepareParallel(a, effWorkers, nativeBytes)
     }
     sysA := workerAllocRef()
-    batches := match Vec<LlvmWorkerBatch>.withCapacity(sysA, effWorkers) {
+    tasks := match Vec<LlvmWorkerTask>.withCapacity(sysA, missCount) {
       .Ok(v) => v,
       .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    bi: usize = 0
-    while (bi < effWorkers) {
-      bClang := try mapAllocBuf(ByteBuf.fromSlice(sysA, tools.clang.asBytes()))
-      bPath := try mapAllocBuf(ByteBuf.fromSlice(sysA, tools.pathEnv.asBytes()))
-      wb: LlvmWorkerBatch = {
-        .clang = bClang,
-        .pathEnv = bPath,
-        .targetId = target.id(),
-        .tasks = Vec<LlvmWorkerTask>.new(sysA),
-      }
-      _ := try mapAllocBool(batches.push(wb))
-      bi = bi + 1
     }
     objSlice := objects.asSlice()
     mi: usize = 0
     while (mi < missCount) {
       idx := missSlice[mi].index
-      shard := missSlice[mi].shard
-      bMut := batches.asMutSlice()
       wt: LlvmWorkerTask = {
         .jobIndex = idx,
         .fragments = try mapAllocBuf(ByteBuf.fromSlice(sysA, jobs[idx].fragments.asBytes())),
@@ -1238,7 +1226,7 @@ pub fn compileModulesWithNative(
         .options = jobs[idx].options,
         .objectPath = try mapAllocBuf(ByteBuf.fromSlice(sysA, objSlice[idx].asBytes())),
       }
-      _ := try mapAllocBool(bMut[shard].tasks.push(wt))
+      _ := try mapAllocBool(tasks.push(wt))
       mi = mi + 1
     }
 
@@ -1247,42 +1235,31 @@ pub fn compileModulesWithNative(
       .Ok(v) => v,
       .Err(e) => { return .Err(.Alloc(e)) },
     }
-    failedShards := match Vec<usize>.withCapacity(a, effWorkers) {
-      .Ok(v) => v,
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
     allResults := match Vec<LlvmResultBatch>.withCapacity(sysA, effWorkers) {
       .Ok(v) => v,
       .Err(e) => { return .Err(.Alloc(e)) },
     }
 
-    // Spawn worker threads for shards `1..effWorkers-1` and execute shard `0` concurrently
-    // on the parent thread. Any shard that fails to spawn is recorded and compiled inline.
     syncA := workerSyncAlloc()
-    while (batches.len() > 1) {
-      shardIdx := batches.len() - 1
-      match batches.pop() {
-        .Some(wb) => {
-          match thread.spawnWith<LlvmWorkerBatch, LlvmResultBatch>(syncA, wb, runLlvmWorkerBatch) {
-            .Ok(h) => {
-              _ := handles.push(h)
-            },
-            .Err(_) => {
-              _ := failedShards.push(shardIdx)
-            },
-          }
-        },
-        .None => { break },
+    batch := match Arc<LlvmWorkerBatch>.new(syncA, LlvmWorkerBatch {
+      .cursor = MissCursor.new(prepared),
+      .clang = try mapAllocBuf(ByteBuf.fromSlice(sysA, tools.clang.asBytes())),
+      .pathEnv = try mapAllocBuf(ByteBuf.fromSlice(sysA, tools.pathEnv.asBytes())),
+      .targetId = target.id(),
+      .tasks = tasks,
+    }) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    // If spawning fails the parent and any started workers drain the queue.
+    for (wi: usize = 1; wi < effWorkers; wi++) {
+      match thread.spawnWith<Arc<LlvmWorkerBatch>, LlvmResultBatch>(syncA, batch.clone(), runLlvmWorkerBatch) {
+        .Ok(h) => { _ := handles.push(h) },
+        .Err(_) => { break },
       }
     }
-
-    match batches.pop() {
-      .Some(localBatch) => {
-        localRes := runPreparedBatch(localBatch, replace(&mut first, .None))
-        _ := allResults.push(localRes)
-      },
-      .None => {},
-    }
+    localRes := runPreparedBatch(batch, replace(&mut first, .None))
+    _ := allResults.push(localRes)
 
     joinFailed := false
     while (true) {
@@ -1299,76 +1276,6 @@ pub fn compileModulesWithNative(
         },
         .None => { break },
       }
-    }
-
-    // Compile any shard whose OS thread could not be spawned inline on the parent thread,
-    // recording results into `allResults` so error ordering stays deterministic by `jobIndex`.
-    failedShardSl := failedShards.asSlice()
-    fsi: usize = 0
-    while (fsi < failedShardSl.len) {
-      shard := failedShardSl[fsi]
-      inlineItems := Vec<LlvmWorkerResult>.new(sysA)
-      inlineOom := false
-      mi2: usize = 0
-      while (mi2 < missCount) {
-        if (missSlice[mi2].shard == shard) {
-          idx := missSlice[mi2].index
-          tag := match makeJobTag(sysA, idx) {
-            .Ok(t) => t,
-            .Err(_) => {
-              inlineOom = true
-              break
-            },
-          }
-          res := compileMissedModule(
-            sysA,
-            tools,
-            jobs[idx].fragments.asBytes(),
-            jobs[idx].debug.asBytes(),
-            target,
-            jobs[idx].options,
-            objSlice[idx].asStr(),
-            tag.asBytes(),
-            .None
-          )
-          item: LlvmWorkerResult = match res {
-            .Ok(_) => LlvmWorkerResult {
-              .jobIndex = idx,
-              .ok = true,
-              .oom = false,
-              .error = ByteBuf.new(sysA),
-            },
-            .Err(err) => match err {
-              LlvmCodegenError.Message(msg) => LlvmWorkerResult {
-                .jobIndex = idx,
-                .ok = false,
-                .oom = false,
-                .error = msg,
-              },
-              LlvmCodegenError.Alloc(_) => LlvmWorkerResult {
-                .jobIndex = idx,
-                .ok = false,
-                .oom = true,
-                .error = ByteBuf.new(sysA),
-              },
-            },
-          }
-          match inlineItems.push(item) {
-            .Ok(_) => {},
-            .Err(_) => {
-              inlineOom = true
-              break
-            },
-          }
-        }
-        mi2 = mi2 + 1
-      }
-      fb: LlvmResultBatch = {
-        .items = inlineItems,
-        .oom = inlineOom,
-      }
-      _ := allResults.push(fb)
-      fsi = fsi + 1
     }
 
     firstFailIdx := ~0usize
@@ -1679,7 +1586,7 @@ static if (Build.isTest) {
     files := Vec<ByteBuf>.new(a)
     _ := expectOk(files.push(expectOk(ByteBuf.fromStr(a, "sample.vel"))))
     dir: &[u8] = "/workspace"
-    dbg := expectOk(debugInfo(a, frag.asBytes(), files.asSlice(), dir, false))
+    dbg := expectOk(debugInfo(a, &target, frag.asBytes(), files.asSlice(), dir, false))
     expectTrue(dbg.len() > 0)
   }
 
@@ -1798,7 +1705,7 @@ static if (Build.isTest) {
     dbgFiles := Vec<ByteBuf>.new(a)
     _ := expectOk(dbgFiles.push(expectOk(ByteBuf.fromStr(a, "u_dbg.vel"))))
     dbgDir: &[u8] = "/workspace"
-    dbgBytes := expectOk(debugInfo(a, fragDbg.asBytes(), dbgFiles.asSlice(), dbgDir, true))
+    dbgBytes := expectOk(debugInfo(a, &target, fragDbg.asBytes(), dbgFiles.asSlice(), dbgDir, true))
     expectTrue(dbgBytes.len() > 0)
     objPathNoDbg := expectOk(compileModule(
       a,
@@ -1825,6 +1732,9 @@ static if (Build.isTest) {
     expectEqual(elfDbg.asBytes()[1], @cast<u8>('E'))
     expectEqual(elfDbg.asBytes()[2], @cast<u8>('L'))
     expectEqual(elfDbg.asBytes()[3], @cast<u8>('F'))
+    // The native Linux linker must be able to carry these tables into the executable.
+    parsed := expectOk(parseRelocatable(a, elfDbg.asBytes(), srcDbg))
+    expectTrue(parsed.debug.sections.len() >= 2 && parsed.debug.relocs.len() > 0)
 
     // compileModules compiles frag2 + frag3 in parallel (and deduplicates duplicate frag2).
     jobs := Vec<ModuleCompileJob>.new(a)

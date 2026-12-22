@@ -24,6 +24,7 @@ import lang.lower_ssa.state {
   DropEntry,
   LValue,
   SsaLowerer,
+  sameBytesSsa,
   cTypeToSsaKind,
   conditionExpectation,
   emitStackRestore,
@@ -77,7 +78,7 @@ import lang.stmt {
   TypedBody,
   TypedStmt,
 }
-import lang.type { TypeArena, TypeId, TypeKind, VariantPayloadKind }
+import lang.type { TagKind, ScalarKind, TypeArena, TypeId, TypeKind, VariantPayloadKind }
 import lang.typed_tree {
   BinaryOpKind,
   ExprKind,
@@ -97,6 +98,7 @@ import lang.typed_tree {
   TypedExpr,
   UnaryOpKind,
 }
+import semantic.target { Id }
 import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
@@ -495,6 +497,55 @@ fn lowerLValueSubscript(
   }
   const addr := try ctx.f.indexed(ptrVal, byteOff)
   return .Ok(plainLValue(addr, ex.ty, isVol))
+}
+
+// A checked reference to a struct guarantees the storage for a nested
+// three-double member. Raw pointers and anonymous field lookups are excluded.
+fn tripleStart(ctx: &SsaLowerer, ex: TypedExpr, body: &TypedBody, types: &TypeArena, idents: &IdentTable) -> bool {
+  if (ex.isArrow || ex.lhs == NO_EXPR || ex.symIdent == Ident.NONE || ctx.target.id() != Id.X8664UnknownLinuxGnu) { return false }
+  const member := body.typed.exprRef(ex.lhs)
+  if (member.kind != ExprKind.MemberAccess || !member.isArrow || member.lhs == NO_EXPR
+    || member.symIdent == Ident.NONE || isVolatileType(types, member.ty)) { return false }
+  const base := body.typed.exprRef(member.lhs)
+  if (!types.isRef(base.ty)) { return false }
+  const pointee := types.node(types.unbrandValue(base.ty)).inner
+  if (isVolatileType(types, pointee)) { return false }
+  const outer := types.node(types.unbrandValue(pointee))
+  const inner := types.node(types.unbrandValue(member.ty))
+  if (outer.kind != TypeKind.Tag || inner.kind != TypeKind.Tag) { return false }
+  const parent := types.tagRecord(outer.tag)
+  const rec := types.tagRecord(inner.tag)
+  if (parent.kind != TagKind.Struct || rec.kind != TagKind.Struct || rec.fields.len() != 3
+    || parent.isTaggedEnum || rec.isTaggedEnum || parent.packAlign != 0 || rec.packAlign != 0) { return false }
+  found := false
+  const fields := parent.fields.asSlice()
+  for (i := 0usize; i < fields.len; i++) {
+    if (fields[i].isAnonymousRecord) { return false }
+    if (sameBytesSsa(fields[i].name.asBytes(), idents.spelling(member.symIdent))) {
+      const declared := types.valueNode(fields[i].ty)
+      if (declared.kind != TypeKind.Tag || !declared.tag.equals(inner.tag)
+        || isVolatileType(types, fields[i].ty) || types.isAtomic(fields[i].ty)) { return false }
+      if let .Some(enclosing) = types.cachedLayout(outer.tag, &ctx.target) {
+        if (enclosing.alignment < 8 || i >= enclosing.fields.len()) { return false }
+        const field := enclosing.fields.asSlice()[i]
+        found = !field.isBitField && field.byteOffset % 8 == 0 && field.byteOffset <= enclosing.size
+          && enclosing.size - field.byteOffset >= 24
+      }
+    }
+  }
+  const fs := rec.fields.asSlice()
+  if (!found || !sameBytesSsa(fs[0].name.asBytes(), idents.spelling(ex.symIdent))) { return false }
+  if let .Some(layout) = types.cachedLayout(inner.tag, &ctx.target) {
+    const fl := layout.fields.asSlice()
+    if (fl.len != 3 || layout.size != 24 || layout.alignment != 8) { return false }
+    for (i := 0usize; i < 3; i++) {
+      const t := types.node(fs[i].ty)
+      if (fl[i].isBitField || fl[i].byteOffset != @cast<u64>(i) * 8 || t.kind != TypeKind.Scalar
+        || t.scalar != ScalarKind.Double || isVolatileType(types, fs[i].ty)) { return false }
+    }
+    return true
+  }
+  return false
 }
 
 fn lowerLValueMemberAccess(
@@ -998,6 +1049,10 @@ fn lowerExprCore(
         return .Ok(lv.addr)
       }
       const loaded := try Num.loadLValue(ctx, lv, &session.types)
+      if (ex.kind == ExprKind.MemberAccess && !lv.isVolatile && !lv.isBitField && loaded != none()
+        && ctx.f.kindOf(loaded).equals(Kind.floating(64)) && tripleStart(ctx, ex, body, &session.types, idents)) {
+        ctx.f.markTriple(ctx.f.producerOf(loaded))
+      }
       if (ctx.hasActiveDrops && ex.kind == ExprKind.MemberAccess && !ex.isArrow && !session.types.isCopy(ex.ty)) {
         try ctx.clearDropFlagOnMoveExpr(exprId, body, &session.types, idents)
       }
@@ -2352,6 +2407,60 @@ fn lowerStmtExprBlockNode(
   return .Ok(lastVal)
 }
 
+/// Retain the original flag and block creation order for optimized code
+/// and expressions with temporary cleanup. Otherwise defer evaluation
+/// until the statement's true and false target blocks are known.
+fn prepareStatementCondition(
+  ctx: &mut SsaLowerer,
+  exprId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  if (ctx.branchConditions && !ctx.hasTempDrops) return .Ok(none())
+    const tempStart := ctx.tempDrops.len()
+  const flag := try lowerCondition(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  if (ctx.hasActiveDrops) {
+    try ctx.emitTempDropsSince(tempStart, &session.types)
+  }
+  return .Ok(flag)
+}
+
+/// Branch directly on a statement condition. Only split logical operators
+/// when no temporary needs a common cleanup point for the expression.
+fn lowerStatementBranch(
+  ctx: &mut SsaLowerer,
+  exprId: u32,
+  prepared: u64,
+  thenBlk: usize,
+  elseBlk: usize,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  if (prepared == none()) {
+    const ex := body.typed.exprRef(exprId)
+    if (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.LogNot) {
+      return lowerStatementBranch(ctx, ex.lhs, none(), elseBlk, thenBlk, body, unitDecls, session, embedPool, idents)
+    }
+    if (ex.kind == ExprKind.BinaryOp && (ex.binaryOp == BinaryOpKind.LogAnd || ex.binaryOp == BinaryOpKind.LogOr)) {
+      const isAnd := ex.binaryOp == BinaryOpKind.LogAnd
+      const rhsBlk := try ctx.f.newBlock()
+      _ := try lowerStatementBranch(ctx, ex.lhs, none(), isAnd ? rhsBlk : thenBlk, isAnd ? elseBlk : rhsBlk,
+        body, unitDecls, session, embedPool, idents)
+      ctx.f.startBlock(rhsBlk)
+      return lowerStatementBranch(ctx, ex.rhs, none(), thenBlk, elseBlk, body, unitDecls, session, embedPool, idents)
+    }
+  }
+  const flag := prepared != none() ? prepared : try lowerCondition(ctx, exprId, body, unitDecls, session, embedPool, idents)
+  try ctx.f.branchExpecting(flag, thenBlk, elseBlk, conditionExpectation(exprId, body, session))
+  return .Ok(true)
+}
+
 fn lowerStmtExprIfNode(
   ctx: &mut SsaLowerer,
   nd: StmtExprNode,
@@ -2364,15 +2473,11 @@ fn lowerStmtExprIfNode(
   if (!ctx.f.isOpen()) {
     return .Ok(none())
   }
-  const tempStart := ctx.tempDrops.len()
-  const condF := try lowerCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
+  const prepared := try prepareStatementCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
   const thenBlk := try ctx.f.newBlock()
   const mergeBlk := try ctx.f.newBlock()
   const elseBlk := (nd.auxNode != ~0u32) ? try ctx.f.newBlock() : mergeBlk
-  try ctx.f.branchExpecting(condF, thenBlk, elseBlk, conditionExpectation(nd.exprId, body, session))
+  try lowerStatementBranch(ctx, nd.exprId, prepared, thenBlk, elseBlk, body, unitDecls, session, embedPool, idents)
   ctx.f.startBlock(thenBlk)
   _ := try lowerStmtExprNode(ctx, nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
   if (ctx.f.isOpen()) {
@@ -2405,12 +2510,8 @@ fn lowerStmtExprWhileNode(
     try ctx.f.jump(condBlk)
   }
   ctx.f.startBlock(condBlk)
-  const tempStart := ctx.tempDrops.len()
-  const condF := try lowerCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
-  try ctx.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+  const prepared := try prepareStatementCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
+  try lowerStatementBranch(ctx, nd.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
   ctx.f.startBlock(bodyBlk)
   const loopDepth := ctx.dropScopeStarts.len()
   try ctx.breakTargets.push(afterBlk)
@@ -2459,12 +2560,8 @@ fn lowerStmtExprDoWhileNode(
     try ctx.f.jump(condBlk)
   }
   ctx.f.startBlock(condBlk)
-  const tempStart := ctx.tempDrops.len()
-  const condF := try lowerCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
-  try ctx.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+  const prepared := try prepareStatementCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
+  try lowerStatementBranch(ctx, nd.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
   ctx.f.startBlock(afterBlk)
   return .Ok(none())
 }
@@ -2499,12 +2596,8 @@ fn lowerStmtExprForNode(
   }
   ctx.f.startBlock(condBlk)
   if (nd.exprId != NO_EXPR) {
-    const tempStart := ctx.tempDrops.len()
-    const condF := try lowerCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
-    if (ctx.hasActiveDrops) {
-      try ctx.emitTempDropsSince(tempStart, &session.types)
-    }
-    try ctx.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
+    const prepared := try prepareStatementCondition(ctx, nd.exprId, body, unitDecls, session, embedPool, idents)
+    try lowerStatementBranch(ctx, nd.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
   } else {
     try ctx.f.jump(bodyBlk)
   }
@@ -3488,15 +3581,11 @@ fn lowerStmtIf(
     }
     return .Ok(true)
   }
-  const tempStart := ctx.tempDrops.len()
-  const condFlag := try lowerCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
+  const prepared := try prepareStatementCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
   const thenBlk := try ctx.f.newBlock()
   const mergeBlk := try ctx.f.newBlock()
   const elseBlk := (st.auxStmt != NO_STMT) ? try ctx.f.newBlock() : mergeBlk
-  try ctx.f.branchExpecting(condFlag, thenBlk, elseBlk, conditionExpectation(st.exprId, body, session))
+  try lowerStatementBranch(ctx, st.exprId, prepared, thenBlk, elseBlk, body, unitDecls, session, embedPool, idents)
 
   ctx.f.startBlock(thenBlk)
   try lowerStmt(ctx, st.bodyStmt, body, unitDecls, session, embedPool, idents)
@@ -3608,12 +3697,8 @@ fn lowerStmtWhile(
     try ctx.f.jump(condBlk)
   }
   ctx.f.startBlock(condBlk)
-  const tempStart := ctx.tempDrops.len()
-  const condFlag := try lowerCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
-  try ctx.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+  const prepared := try prepareStatementCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
+  try lowerStatementBranch(ctx, st.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
 
   ctx.f.startBlock(bodyBlk)
   const loopDepth := ctx.dropScopeStarts.len()
@@ -3665,12 +3750,8 @@ fn lowerStmtDoWhile(
   }
 
   ctx.f.startBlock(condBlk)
-  const tempStart := ctx.tempDrops.len()
-  const condFlag := try lowerCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
-  if (ctx.hasActiveDrops) {
-    try ctx.emitTempDropsSince(tempStart, &session.types)
-  }
-  try ctx.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+  const prepared := try prepareStatementCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
+  try lowerStatementBranch(ctx, st.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
 
   ctx.f.startBlock(afterBlk)
   return .Ok(true)
@@ -3707,12 +3788,8 @@ fn lowerStmtFor(
 
   ctx.f.startBlock(condBlk)
   if (st.exprId != NO_EXPR) {
-    const tempStart := ctx.tempDrops.len()
-    const condFlag := try lowerCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
-    if (ctx.hasActiveDrops) {
-      try ctx.emitTempDropsSince(tempStart, &session.types)
-    }
-    try ctx.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
+    const prepared := try prepareStatementCondition(ctx, st.exprId, body, unitDecls, session, embedPool, idents)
+    try lowerStatementBranch(ctx, st.exprId, prepared, bodyBlk, afterBlk, body, unitDecls, session, embedPool, idents)
   } else {
     try ctx.f.jump(bodyBlk)
   }

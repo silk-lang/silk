@@ -15,6 +15,7 @@ import backend.ssa_function {
   Definition,
   Edge,
   Instruction,
+  Kind,
   Operation,
   SsaFunction,
   Value,
@@ -33,6 +34,7 @@ import backend.x86_frame.types {
   regNone,
 }
 import std.collections.vec { Vec }
+test import std.testing as testing
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
@@ -1928,6 +1930,165 @@ fn coalesceSwitchLocalEdges(
   return .Ok(anyChanged)
 }
 
+// The loop parameter and its increment overlap in layout order when
+// some paths keep the old count. Follow the updated paths back to the
+// header. Never overwrite the counter twice or reach an exit with the
+// increment in place of the old value.
+fn counterPaths(f: &SsaFunction, header: usize, add: usize, old: u64, next: u64, uses: usize) -> bool {
+  const start := f.instructionRef(add).block
+  if (start == header || f.blockCount() > 256) { return false }
+  pending: [256]usize = {}
+  seen: [256]bool = {}
+  seen[start] = true
+  pending[0] = start
+  count := 1usize
+  while (count != 0) {
+    count--
+    const b := pending[count]
+    const block := f.block(b)
+    if (block.exit != BlockExit.Jump && block.exit != BlockExit.Branch) { return false }
+    const edges := block.edges.asSlice()
+    for (e := 0usize; e < edges.len; e++) {
+      const dst := edges[e].block
+      if (dst == start) { return false }
+      if (dst != header && !seen[dst]) {
+        seen[dst] = true
+        pending[count] = dst
+        count++
+      }
+    }
+  }
+
+  // Reject other uses of the old count even before the add. An address
+  // calculation could be folded into a later load on an updated path.
+  sent := 0usize
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const block := f.block(b)
+    if (block.value == next || block.secondValue == next || block.thirdValue == next
+      || block.fourthValue == next || (block.exit != BlockExit.Return && block.value == old)) { return false }
+    const ids := block.instructions.asSlice()
+    for (i := 0usize; i < ids.len; i++) {
+      if (ids[i] == add) { continue }
+      const inst := f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      const ops := f.operandsOfInst(inst)
+      for (k := 0usize; k < ops.len; k++) {
+        if (ops[k] == next || (ops[k] == old && block.exit != BlockExit.Return)) { return false }
+      }
+    }
+    const edges := block.edges.asSlice()
+    for (e := 0usize; e < edges.len; e++) {
+      const args := edges[e].arguments.asSlice()
+      for (k := 0usize; k < args.len; k++) {
+        if (args[k] != old && args[k] != next) { continue }
+        if (edges[e].block != header || f.block(header).parameters.asSlice()[k] != old
+          || seen[b] != (args[k] == next)) { return false }
+        if (args[k] == next) { sent++ }
+      }
+    }
+  }
+  return sent == uses
+}
+
+fn coalesceCounters(f: &SsaFunction, plan: &mut FramePlan, st: &PlanState) {
+  const peer := st.phiPeer.asSlice()
+  if (peer.len == 0 || f.blockCount() > 256 || f.instructionCount() > 4096
+    || plan.hasInlineAsm || st.hasReturnsTwice || st.shrinkLeafCand != USIZE_MAX) { return }
+  const uses := plan.valueUses.asSlice()
+  const headers := plan.isTrueLoopHeader.asSlice()
+  const regs := plan.valueRegs.asMutSlice()
+  const ivs := st.valIv.asSlice()
+  const values := f.valueSlice()
+  tries := 0usize
+  const cands := st.regCands.asSlice()
+  for (i := 0usize; i < cands.len; i++) {
+    const x := cands[i]
+    if (regs[x] != regNone() || peer[x] >= regs.len || uses[x] < 2
+      || values[x].definition != Definition.InstResult || st.valNoReg.asSlice()[x] != 0) { continue }
+    const p := peer[x]
+    const r := regs[p]
+    if (r != 3 && (r < 12 || r > 15)) { continue }
+    if (values[p].definition != Definition.Parameter || !values[p].kind.isInteger()
+      || values[p].kind.isVector() || values[p].kind.bits != 64) { continue }
+    const header := values[p].owner
+    if (headers[header] == 0 || ivs[x].start <= ivs[p].start
+      || ivs[x].end >= ivs[p].end) { continue }
+    const id := values[x].owner
+    const inst := f.instructionRef(id)
+    if (inst.removed || inst.result != @cast<u64>(x)) { continue }
+    if let Operation.Binary { operation } = inst.operation {
+      if (operation != Binary.Add) { continue }
+    } else { continue }
+    const args := f.operandsOfInst(inst)
+    if (args[0] != @cast<u64>(p) || !f.isBits(args[1])) { continue }
+    if (tries == 4) { return }
+    tries++
+    // Use only a dedicated callee-saved register.
+    shared := false
+    for (j := 0usize; j < regs.len; j++) {
+      if (j != p && regs[j] == r) {
+        shared = true
+        break
+      }
+    }
+    if (!shared && counterPaths(f, header, id, args[0], inst.result, uses[x])) {
+      regs[x] = r
+    }
+  }
+}
+
+test "x86_frame shares a loop counter only on paths that replace its header parameter" {
+  const a := testing.testAlloc()
+  const i64k := Kind.integer(64)
+  for (variant := 0usize; variant < 10; variant++) {
+    f := testing.expectOk(SsaFunction.make(a, "counter", 64))
+    const flag := testing.expectOk(f.argument(Kind.integer(1)))
+    const zero := testing.expectOk(f.constant(i64k, 0))
+    const one := testing.expectOk(f.constant(i64k, 1))
+    const entry := testing.expectOk(f.newBlock())
+    const header := testing.expectOk(f.newBlock())
+    const skip := testing.expectOk(f.newBlock())
+    const update := testing.expectOk(f.newBlock())
+    const latch := testing.expectOk(f.newBlock())
+    const done := testing.expectOk(f.newBlock())
+    const old := testing.expectOk(f.addParameter(header, i64k))
+    const other := testing.expectOk(f.addParameter(header, i64k))
+    empty: &[u64] = { .ptr = nullptr, .len = 0 }
+    f.startBlock(entry)
+    init: [2]u64 = { zero, zero }
+    _ := testing.expectOk(f.jumpWith(header, init[..]))
+    f.startBlock(header)
+    _ := testing.expectOk(f.branchIf(flag, skip, done))
+    f.startBlock(skip)
+    keep: [2]u64 = { old, other }
+    if (variant == 7) { _ := testing.expectOk(f.binary(Binary.Add, old, other)) }
+    _ := testing.expectOk(f.branchWith(flag, update, empty, header, keep[..]))
+    f.startBlock(update)
+    const next := testing.expectOk(f.binary(Binary.Add, old, one))
+    back: [2]u64 = { next, other }
+    _ := testing.expectOk(f.branchWith(flag, latch, empty, header, back[..]))
+    f.startBlock(latch)
+    if (variant == 1) { _ := testing.expectOk(f.binary(Binary.Add, old, other)) }
+    if (variant == 2) { _ := testing.expectOk(f.binary(Binary.Add, next, other)) }
+    if (variant == 3) { back[0] = old }
+    if (variant == 4) {
+      back[0] = other
+      back[1] = next
+    }
+    if (variant == 5 || variant == 6 || variant == 8) {
+      const dst := variant == 5 ? done : (variant == 6 ? update : latch)
+      _ := testing.expectOk(f.branchWith(flag, dst, empty, header, back[..]))
+    } else {
+      _ := testing.expectOk(f.jumpWith(header, back[..]))
+    }
+    f.startBlock(done)
+    _ := testing.expectOk(f.ret(old))
+    _ := testing.expectOk(f.finish())
+    const ok := counterPaths(&f, header, f.producerOf(next), old, next, variant == 9 ? 3usize : 2usize)
+    testing.expectTrue(ok == (variant == 0 || variant == 8))
+  }
+}
+
 /// Runs post-regalloc block-local edge coalescing, 2-address coalescing & spill promotion,
 /// spilled-offset rematerialization, and switch-edge coalescing on `plan` and `st`.
 pub fn coalesceAndRemat(
@@ -2882,6 +3043,7 @@ pub fn coalesceAndRemat(
     }
   }
 
+  coalesceCounters(function, plan, st)
   st.calleeMask = calleeMask
   return .Ok(true)
 }
