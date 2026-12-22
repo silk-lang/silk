@@ -169,6 +169,14 @@ compiler details. Program and task stdout remain on stdout. JSON or TAP test
 output requires a single job.
 
 `vel build --watch` and `vel test --watch` run immediately, then wait for edits.
+Only one watcher can own a project directory at a time. A workspace watch locks
+each selected member and its prerequisites before starting any jobs. Separate
+members can be watched in parallel if their plans don't overlap. One-off builds
+and tests still work. If Vel reports an existing watcher, stop it with Ctrl-C
+in its terminal or run the displayed `kill -INT <PID>` command. The lock
+releases automatically on exit; don't delete
+`.vel-cache/watch.lock` to stop a watcher.
+
 The supervisor keeps paths, file metadata and job ownership, not a resident
 compiler, source buffers or compiler IR. Workers exit between builds. Directory
 notifications on macOS and Linux wake the watcher; periodic checks of the recorded
