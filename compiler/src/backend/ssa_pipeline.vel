@@ -53,11 +53,16 @@ import backend.ssa_function {
   Operation,
   Predicate,
   SsaFunction,
+  expectNone,
+  expectTrue as likelyTrue,
+  expectFalse as likelyFalse,
 }
 pub import backend.ssa_function { OptLevel as Level, OptLevel, SsaTarget }
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_intervals as intervals
 import backend.ssa_idioms as ssa_idioms
 import backend.ssa_induction as ssa_induction
+import backend.ssa_inline as ssa_inline
 import backend.ssa_loops as ssa_loops
 import backend.ssa_memory as ssa_memory
 import backend.ssa_packed_bytes as ssa_packed_bytes
@@ -67,6 +72,7 @@ import backend.ssa_threading as ssa_threading
 import backend.ssa_unroll as ssa_unroll
 import backend.ssa_value_numbering as ssa_value_numbering
 import backend.ssa_verification as ssa_verification
+import backend.x86_fnv1a as x86_fnv1a
 import std.collections.bytes { ByteBuf }
 import std.env as env
 import std.collections.vec { Vec }
@@ -462,12 +468,13 @@ fn emptyDataObjects() -> &'static [DataObject] {
   return empty
 }
 
-fn scalarRounds(
+fn scalarRoundsImpl(
   function: &mut SsaFunction,
   graph: &mut SsaGraph,
   mask: u32,
   verify: bool,
   limit: usize,
+  allowNarrow: bool,
 ) -> Result<bool, AllocError> {
   const a := function.allocator()
   round: usize = 0
@@ -479,7 +486,7 @@ fn scalarRounds(
     }
     changed := false
     if (runs(mask, Pass.ControlFlow)) {
-      changed = try ssa_control_flow.simplifyUpdatingGraph(function, graph)
+      changed = try ssa_control_flow.simplifyForTarget(function, graph, allowNarrow)
       if (verify) { _ := try ssa_verification.verify(a, function, "control flow simplification") }
     }
     if (runs(mask, Pass.Threading)) {
@@ -527,6 +534,16 @@ fn scalarRounds(
   return .Ok(false)
 }
 
+fn scalarRounds(
+  function: &mut SsaFunction,
+  graph: &mut SsaGraph,
+  mask: u32,
+  verify: bool,
+  limit: usize,
+) -> Result<bool, AllocError> {
+  return scalarRoundsImpl(function, graph, mask, verify, limit, false)
+}
+
 /// Expand bulk operations before promotion and return the active pass mask.
 pub fn expandInlineCopies(function: &mut SsaFunction, level: Level, skipped: &Skipped) -> Result<u32, AllocError> {
   mask := skipped.mask
@@ -538,7 +555,7 @@ pub fn expandInlineCopies(function: &mut SsaFunction, level: Level, skipped: &Sk
     copyCap = copyLimit(OptLevel.Os)
   }
   if (runs(mask, Pass.CopyExpansion)) {
-    _ := try ssa_memory.expandCopies(function, copyCap)
+    _ := try ssa_memory.expandBeforeInlining(function, copyCap)
   }
   return .Ok(mask)
 }
@@ -562,6 +579,25 @@ pub fn cleanInlineBody(function: &mut SsaFunction, mask: u32) -> Result<bool, Al
   if (runs(mask, Pass.Packing) && sparse(function)) {
     _ := try function.pack()
   }
+  return .Ok(true)
+}
+
+/// Replaces byte-at-a-time 64-bit FNV-1a loops with calls to a bulk routine
+/// (`x86_fnv1a.recognize`), before inlining copies them. Call it once on each hosted x86-64
+/// Linux function; a unit that keeps a call needs `x86_fnv1a.name` defined. Size levels keep the
+/// loop. Other functions are left exactly as they were, at every level.
+pub fn hashBytesInBulk(function: &mut SsaFunction, level: Level, skipped: &Skipped) -> Result<bool, AllocError> {
+  if (level.isSize() || skipped.skips(Pass.Idioms, function.name()) || !x86_fnv1a.candidate(function)) { return .Ok(false) }
+  // The loop is only visible once its variables are values.
+  const a := function.allocator()
+  copy := try ssa_inline.cloneSsaFunction(a, function)
+  const mask := try expandInlineCopies(&mut copy, OptLevel.O1, skipped)
+  _ := try cleanInlineBody(&mut copy, mask)
+  graph := try SsaGraph.of(a, &copy)
+  _ := try scalarRounds(&mut copy, &mut graph, mask, false, 1)
+  if (!(try x86_fnv1a.recognize(&mut copy))) { return .Ok(false) }
+  _ := try ssa_verification.verify(a, &copy, "FNV-1a recognition")
+  *function = copy
   return .Ok(true)
 }
 
@@ -620,6 +656,110 @@ pub fn preInlineCleanWithObjects<T>(
     }
   }
   return cleanInlineBody(function, mask)
+}
+
+// Follow a chain with only one incoming edge up to the test of the
+// companion parameter. Do not cross the parameter's definition.
+fn followsSuccess(f: &SsaFunction, graph: &SsaGraph, join: usize, flag: u64, useBlock: usize) -> bool {
+  b := useBlock
+  for (n := 0usize; n < 6; n++) {
+    if (b == join || b == 0 || !graph.reaches(b)) { return false }
+    const pred := graph.predecessorsOf(b)
+    if (pred.len != 1) { return false }
+    const p := pred[0]
+    const testBlock := f.block(p)
+    if (testBlock.exit == BlockExit.Branch && testBlock.edges.asSlice()[0].block == b
+      && testBlock.edges.asSlice()[1].block != b) {
+      const id := f.producerOf(testBlock.value)
+      if (id != ~0usize) {
+        if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+          const cmp := f.operandsOf(id)
+          if (predicate == Predicate.Ne && cmp[0] == flag && f.isBits(cmp[1]) && f.constantOf(cmp[1]).low == 0) {
+            return true
+          }
+        }
+      }
+    }
+    b = p
+  }
+  return false
+}
+
+fn onlyOnSuccess(f: &SsaFunction, graph: &SsaGraph, join: usize, flag: u64, value: u64, count: usize) -> bool {
+  found := 0usize
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const list := f.block(b).instructions.asSlice()
+    for (j := 0usize; j < list.len; j++) {
+      if (f.instructionRef(list[j]).removed) { continue }
+      const ops := f.operandsOf(list[j])
+      for (i := 0usize; i < ops.len; i++) {
+        if (ops[i] != value) { continue }
+        if (!followsSuccess(f, graph, join, flag, b)) { return false }
+        found++
+      }
+    }
+  }
+  // Counts also include block exits and outgoing edge arguments.
+  return found != 0 && found == count
+}
+
+// Given (zext(!failed), failed ? 0.0 : x), the second argument may
+// carry x unconditionally if its consumers all test the first one.
+fn skipFailedValue(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.hasIndirectBranch() || f.hasReturnsTwice() || f.strictFloat) { return .Ok(false) }
+  uses := Vec<usize>.new(f.allocator())
+  // Bound full use scans even in functions with many matching edges.
+  scans := 0usize
+  changed := false
+  for (b := 0usize; b < f.blockCount() && scans < 8; b++) {
+    if (f.block(b).exit != BlockExit.Jump || !graph.reaches(b)) { continue }
+    const edge := &f.block(b).edges.asSlice()[0]
+    const args := edge.arguments.asSlice()
+    if (args.len != 2 || !f.kindOf(args[1]).equals(Kind.floating(64)) || !f.kindOf(args[0]).equals(Kind.integer(32))) { continue }
+    const sel := f.producerOf(args[1])
+    const ext := f.producerOf(args[0])
+    if (sel == ~0usize || ext == ~0usize || f.instructionRef(sel).block != b) { continue }
+    if let Operation.Select = f.instructionRef(sel).operation {} else { continue }
+    if let Operation.Cast { operation } = f.instructionRef(ext).operation {
+      if (operation != Cast.ZExt) { continue }
+    } else { continue }
+    const inv := f.producerOf(f.operandsOf(ext)[0])
+    if (inv == ~0usize || !f.instructionRef(inv).kind.equals(Kind.flag())) { continue }
+    if let Operation.Binary { operation } = f.instructionRef(inv).operation {
+      if (operation != Binary.Xor) { continue }
+    } else { continue }
+    const reverse := f.operandsOf(inv)
+    const ops := f.operandsOf(sel)
+    if (reverse[0] != ops[0] || !f.isBits(reverse[1]) || f.constantOf(reverse[1]).low != 1
+      || !f.isBits(ops[1]) || f.constantOf(ops[1]).low != 0) { continue }
+    if (uses.isEmpty()) { uses = try f.liveUseCounts() }
+    if (uses.asSlice()[@cast<usize>(args[1])] != 1) { continue }
+    const join := edge.block
+    const params := f.block(join).parameters.asSlice()
+    scans++
+    if (!onlyOnSuccess(f, graph, join, params[0], params[1], uses.asSlice()[@cast<usize>(params[1])])) { continue }
+    // The use of x moves from the select to its only consumer.
+    const fail := ops[0]
+    pair: [2]u64 = { args[0], ops[2] }
+    _ := try f.setEdge(b, 0, join, &pair)
+    f.remove(sel)
+    // If the Boolean is private to this pair, compute success directly.
+    // Unordered comparisons also succeed when !(x > y).
+    const compare := f.producerOf(fail)
+    if (compare != ~0usize && uses.asSlice()[@cast<usize>(fail)] == 2
+      && uses.asSlice()[@cast<usize>(f.operandsOf(ext)[0])] == 1) {
+      if let Operation.Compare { predicate } = f.instructionRef(compare).operation {
+        if (predicate == Predicate.Ogt) {
+          f.setOperation(compare, Operation.Compare { .predicate = Predicate.Ulef })
+          f.setOperand(ext, 0, fail)
+          f.remove(inv)
+        }
+      }
+    }
+
+    changed = true
+  }
+  return .Ok(changed)
 }
 
 /// Runs the optimization pipeline, allowing direct emitters to collect
@@ -681,7 +821,10 @@ pub fn prepareWithTables(
     _ := try ssa_dead_code.eliminate(function, &graph)
   }
   // Phase 1: scalar simplification (max 2 rounds), maintaining an up-to-date `graph`.
-  settled := try scalarRounds(function, &mut graph, mask, verify, rounds())
+  // Select narrow doubles only when the emitter can use a separate
+  // destination register for the doubled input.
+  settled := try scalarRoundsImpl(function, &mut graph, mask, verify, rounds(),
+    target == SsaTarget.X86 && level.isSpeed())
   if (runs(mask, Pass.CopyExpansion) && try ssa_memory.expandCopies(function, copyCap)) {
     if (verify) { _ := try ssa_verification.verify(a, function, "second copy expansion") }
     settled = false
@@ -741,6 +884,7 @@ pub fn prepareWithTables(
     }
     dirty = true
   }
+  function.memberBases.clear()
   const isSpeed := level.isSpeed()
   if (isSpeed) {
     if (graph.hasBackEdge() && runs(mask, Pass.Unrolling)) {
@@ -773,6 +917,46 @@ pub fn prepareWithTables(
           }
         }
       }
+    }
+    // Most functions have no extent hints. Check the interned symbols
+    // before visiting instructions or sweeping the function.
+    extent := ~0usize
+    if (target == SsaTarget.X86 && level == Level.O2) {
+      for (i := 0usize; i < function.symbolCount(); i++) {
+        if (same(function.symbolName(i), "\0vel.member.extent")) {
+          extent = i
+          break
+        }
+      }
+    }
+    if (extent != ~0usize) {
+      for (b := 0usize; b < function.blockCount(); b++) {
+        const ids := function.block(b).instructions.asSlice()
+        for (i := 0usize; i < ids.len; i++) {
+          const item := function.instructionRef(ids[i])
+          if (item.removed) { continue }
+          if let Operation.Call { symbol, abi, .. } = item.operation {
+            if (abi != ~0usize || symbol != extent) { continue }
+            const args := function.operandsOf(ids[i])
+            if (i > 0 && args.len == 2 && function.isBits(args[1]) && function.constantOf(args[1]).low >= 24) {
+              const j := ids[i - 1]
+              const prev := function.instructionRef(j)
+              if let Operation.Load { offset, alignment, isVolatile } = prev.operation {
+                if (!prev.removed && !isVolatile && offset == 0 && alignment >= 8
+                  && prev.kind.equals(Kind.floating(64)) && function.operandsOf(j)[0] == args[0]) {
+                  const addr := args[0]
+                  const loaded := prev.result
+                  try function.memberBases.push(loaded)
+                  try function.memberBases.push(addr)
+                }
+              }
+            }
+            function.remove(ids[i])
+          }
+        }
+      }
+      function.sweep()
+      if (verify) { _ := try ssa_verification.verify(a, function, "member array extents") }
     }
     if (graph.hasBackEdge() && runs(mask, Pass.CounterScaling) && try ssa_induction.widenCounters(function, &graph)) {
       if (verify) { _ := try ssa_verification.verify(a, function, "counter widening") }
@@ -931,7 +1115,12 @@ pub fn prepareWithTables(
       }
       dirty = true
     }
-    if (try ssa_idioms.vectorizeFloat64Slp(function, &graph)) {
+    // A packed store to a returned aggregate can force an intermediate slot
+    // when an importing function reads individual fields. Keep these stores scalar
+    // for LLVM and native x86 callers that import the body.
+    const indirectResult := (target == SsaTarget.Generic || target == SsaTarget.X86)
+    && function.arguments.len() != 0 && function.argumentAbi(0).sret
+    if (!indirectResult && try ssa_idioms.vectorizeFloat64Slp(function, &graph)) {
       if (verify) { _ := try ssa_verification.verify(a, function, "v2f64 SLP vectorization") }
       if (runs(mask, Pass.DeadCode)) {
         _ := try ssa_dead_code.eliminate(function, &graph)
@@ -1109,6 +1298,28 @@ pub fn prepareWithTables(
   if (isSpeed && runs(mask, Pass.ControlFlow) && try ssa_control_flow.sinkOffsets(function, &graph)) {
     if (verify) { _ := try ssa_verification.verify(a, function, "offset sinking") }
   }
+  if (isSpeed && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.ControlFlow)
+    && try skipFailedValue(function, &graph)) {
+    function.sweep()
+    if (verify) { _ := try ssa_verification.verify(a, function, "guarded results") }
+  }
+  if (isSpeed && target == SsaTarget.X86 && (graph.hasBackEdge() || function.result.isFloat())
+    && runs(mask, Pass.ControlFlow) && try ssa_control_flow.splitFloatLoads(function, &graph)) {
+    if (verify) { _ := try ssa_verification.verify(a, function, "floating load splitting") }
+  }
+  if (level == Level.O2 && target == SsaTarget.X86 && runs(mask, Pass.Idioms) && try intervals.pair(function, &graph)) {
+    _ := try ssa_verification.verify(a, function, "paired intervals")
+    graph = try SsaGraph.of(a, function)
+  }
+  if (isSpeed && target == SsaTarget.X86 && runs(mask, Pass.Idioms)
+    && ssa_idioms.reuseWideExtension(function)) {
+    if (verify) { _ := try ssa_verification.verify(a, function, "local zero extensions") }
+  }
+  if (isSpeed && target == SsaTarget.X86 && graph.hasBackEdge() && runs(mask, Pass.IndexSharing)
+    && try ssa_memory.reusePriorElement(function, &graph)) {
+    _ := try ssa_dead_code.eliminate(function, &graph)
+    if (verify) { _ := try ssa_verification.verify(a, function, "prior element addresses") }
+  }
   if (isSpeed && runs(mask, Pass.ControlFlow) && try ssa_control_flow.layoutBlocks(function, &graph)) {
     if (verify) { _ := try ssa_verification.verify(a, function, "loop-aware block layout") }
   }
@@ -1139,6 +1350,462 @@ pub fn prepareWasm(
   const speed := level == Level.O3 && function.addressBits == 32
   return prepareWithData(function, level, skipped, false, !(speed && simd), globalRo, localRo,
     !speed ? SsaTarget.Generic : simd ? SsaTarget.WasmSimd : SsaTarget.WasmScalar)
+}
+
+// A second update to the same accumulator is often cheaper in a
+// register. Limit the exception to a single direct local store.
+fn singleLocalUpdate(f: &SsaFunction, ids: &[usize]) -> bool {
+  found := false
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+      if (found || isVolatile || offset != 0) { return false }
+      const addr := f.producerOf(f.operandsOfInst(inst)[1])
+      if (addr == ~0usize) { return false }
+      if let Operation.SlotAddress { .. } = f.instructionRef(addr).operation {
+        found = true
+      } else { return false }
+    }
+  }
+  return found
+}
+
+/// Remove empty jump blocks and single-predecessor jumps before LLVM O0
+/// instruction selection. No computation moves across a condition. Preserve
+/// address-taken labels and paths with nonlocal returns.
+pub fn simplifyLlvmDebug(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (f.blockCount() <= 5 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  found := false
+  for (i := 0usize; i < f.blockCount(); i++) {
+    const b := f.block(i)
+    if (b.exit == BlockExit.Jump) {
+      found = true
+      break
+    }
+  }
+  if (!found) { return .Ok(false) }
+  threaded := try ssa_control_flow.threadJumps(f)
+  merged := try ssa_control_flow.mergeBlocks(f)
+  if (threaded || merged) { _ := try f.compact() }
+  return .Ok(threaded || merged)
+}
+
+// A direct nonvolatile access to a complete local integer slot.
+fn debugIntegerHome(f: &SsaFunction, id: usize, write: bool) -> usize {
+  const inst := f.instructionRef(id)
+  if (inst.removed) { return ~0usize }
+  const ops := f.operandsOfInst(inst)
+  if (write) {
+    if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+      if (offset != 0 || isVolatile) { return ~0usize }
+    } else { return ~0usize }
+  } else {
+    if let Operation.Load { offset, isVolatile, alignment } = inst.operation {
+      if (offset != 0 || isVolatile || alignment != 4) { return ~0usize }
+    } else { return ~0usize }
+  }
+  const kind := write ? f.kindOf(ops[0]) : inst.kind
+  if (!kind.equals(Kind.integer(32)) && !(write && kind.equals(Kind.integer(64)))) { return ~0usize }
+  const p := f.producerOf(ops[write ? 1usize : 0usize])
+  if (p != ~0usize) {
+    if let Operation.SlotAddress { slot } = f.instructionRef(p).operation {
+      if (f.slot(slot).size * 8 == @cast<u64>(kind.bits)) { return slot }
+    }
+  }
+  return ~0usize
+}
+
+// Reuse a local subscript for its decrement. The body must be the
+// step's only predecessor. Only a store to a different complete local
+// may separate the two loads. Keep every store and lifetime marker.
+pub fn reuseLlvmDebugStep(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (f.blockCount() != 5 || f.addressBits != 64 || f.hasIndirectBranch()
+    || f.hasReturnsTwice() || f.strictFloat) { return .Ok(false) }
+  for (b := 1usize; b < f.blockCount(); b++) {
+    const body := f.block(b)
+    if (body.exit != BlockExit.Jump) { continue }
+    const next := body.edges.asSlice()[0].block
+    if (next == 0 || next == b || f.block(next).exit != BlockExit.Jump) { continue }
+    const step := f.block(next).instructions.asSlice()
+    if (step.len != 3) { continue }
+    const slot := debugIntegerHome(f, step[0], false)
+    if (slot == ~0usize || debugIntegerHome(f, step[2], true) != slot) { continue }
+    const dec := f.instructionRef(step[1])
+    if let Operation.Binary { operation } = dec.operation {
+      const ops := f.operandsOfInst(dec)
+      if (operation != Binary.Sub || ops[0] != f.instructionRef(step[0]).result
+        || !f.isBits(ops[1]) || f.constantOf(ops[1]).low != 1
+        || f.operandsOf(step[2])[0] != dec.result) { continue }
+    } else { continue }
+    const ids := body.instructions.asSlice()
+    if (ids.len < 4 || ids.len > 20) { continue }
+    const written := debugIntegerHome(f, ids[ids.len - 1], true)
+    if (written == ~0usize || written == slot) { continue }
+    val := ~0u64
+    for (i := 0usize; i + 1 < ids.len; i++) {
+      const inst := f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (inst.operation.hasSideEffects()) {
+        val = ~0u64
+        continue
+      }
+      if let Operation.InlineAsm { .. } = inst.operation {
+        val = ~0u64
+        continue
+      }
+      if (debugIntegerHome(f, ids[i], false) == slot) { val = inst.result }
+    }
+    if (val == ~0u64) { continue }
+    const graph := try SsaGraph.withoutChildren(f.allocator(), f)
+    if (!graph.reaches(b) || graph.predecessorsOf(next).len != 1) { continue }
+    map := Vec<u64>.new(f.allocator())
+    _ := try map.pushRepeated(~0u64, f.valueCount())
+    map.asMutSlice()[@cast<usize>(f.instructionRef(step[0]).result)] = val
+    f.remove(step[0])
+    f.substitute(&mut map)
+    f.sweep()
+    if (try ssa_control_flow.mergeBlocks(f)) { _ := try f.compact() }
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
+// Look for a local signed subscript followed by extension and scaling.
+// Keep this limited to adjacent instructions in the same basic block.
+fn localSubscript(f: &SsaFunction, ids: &[usize], i: usize) -> u64 {
+  const load := f.instructionRef(ids[i])
+  if (!load.kind.equals(Kind.integer(32)) || load.removed) { return ~0u64 }
+  if let Operation.Load { offset, alignment, isVolatile } = load.operation {
+    if (isVolatile || offset != 0 || alignment != 4) { return ~0u64 }
+  } else { return ~0u64 }
+  const home := f.operandsOf(ids[i])[0]
+  const addr := f.producerOf(home)
+  if (addr == ~0usize) { return ~0u64 }
+  if let Operation.SlotAddress { .. } = f.instructionRef(addr).operation {} else { return ~0u64 }
+  const ext := f.instructionRef(ids[i + 1])
+  const mul := f.instructionRef(ids[i + 2])
+  const ptr := f.instructionRef(ids[i + 3])
+  if (ext.removed || mul.removed || ptr.removed || !ext.kind.equals(Kind.integer(64))) { return ~0u64 }
+  if let Operation.Cast { operation } = ext.operation {
+    if (operation != Cast.SExt || f.operandsOfInst(ext)[0] != load.result) { return ~0u64 }
+  } else { return ~0u64 }
+  if let Operation.Binary { operation } = mul.operation {
+    const ops := f.operandsOfInst(mul)
+    if (operation != Binary.Mul || ops[0] != ext.result || !f.isBits(ops[1])) { return ~0u64 }
+    const scale := f.constantOf(ops[1]).low
+    if (scale != 2 && scale != 4 && scale != 8) { return ~0u64 }
+  } else { return ~0u64 }
+  if let Operation.Index = ptr.operation {
+    if (f.operandsOfInst(ptr)[1] != mul.result) { return ~0u64 }
+  } else { return ~0u64 }
+  return home
+}
+
+// Keep the debug slot and every store. Share only short runs of three
+// uses. No intervening effect may change the lifetime or the value.
+pub fn reuseLlvmDebugSubscripts(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (f.addressBits != 64 || f.hasIndirectBranch() || f.hasReturnsTwice() || f.strictFloat) { return .Ok(false) }
+  map := Vec<u64>.new(f.allocator())
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const ids := f.block(b).instructions.asSlice()
+    if (ids.len < 12) { continue }
+    first := ~0usize
+    second := ~0usize
+    for (i := 0usize; i + 3 < ids.len; i++) {
+      const inst := f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (inst.operation.hasSideEffects()) {
+        first = ~0usize
+        continue
+      }
+      if let Operation.InlineAsm { .. } = inst.operation {
+        first = ~0usize
+        continue
+      }
+      const home := localSubscript(f, ids, i)
+      if (home == ~0u64) { continue }
+      if (first == ~0usize || i - first > 16 || home != f.operandsOf(ids[first])[0]
+        || f.constantOf(f.operandsOf(ids[first + 2])[1]).low != f.constantOf(f.operandsOf(ids[i + 2])[1]).low) {
+        first = i
+        second = ~0usize
+        continue
+      }
+      if (second == ~0usize) {
+        second = i
+        continue
+      }
+      if (map.isEmpty()) { _ := try map.pushRepeated(~0u64, f.valueCount()) }
+      for (j := 0usize; j < 2; j++) {
+        const keep := f.instructionRef(ids[first + j]).result
+        map.asMutSlice()[@cast<usize>(f.instructionRef(ids[second + j]).result)] = keep
+        map.asMutSlice()[@cast<usize>(f.instructionRef(ids[i + j]).result)] = keep
+        f.remove(ids[second + j])
+        f.remove(ids[i + j])
+      }
+      first = ~0usize
+    }
+  }
+  if (map.isEmpty()) { return .Ok(false) }
+  f.substitute(&mut map)
+  f.sweep()
+  return .Ok(true)
+}
+
+/// Preserve stack homes and the original stores at -O0. A recent
+/// scalar FP store can supply an exact reload until the next effect.
+pub fn forwardLlvmDebugStores(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (f.hasReturnsTwice() || f.hasIndirectBranch() || f.strictFloat) { return .Ok(false) }
+  map := Vec<u64>.new(f.allocator())
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const ids := f.block(b).instructions.asSlice()
+    last := ~0usize
+    for (i := 0usize; i < ids.len; i++) {
+      const inst := f.instructionRef(ids[i])
+      if (inst.removed) { continue }
+      if (inst.operation.hasSideEffects()) {
+        last = ~0usize
+        if let Operation.Store { isVolatile, .. } = inst.operation {
+          if (!isVolatile) { last = i }
+        }
+        continue
+      }
+      if (last == ~0usize || i - last > 12 || !inst.kind.isFloat() || inst.kind.isVector()
+        || (inst.kind.bits != 32 && inst.kind.bits != 64)) { continue }
+      if let Operation.Load { offset, alignment, .. } = inst.operation {
+        const prev := f.instructionRef(ids[last])
+        if let Operation.Store { offset: off, alignment: align, .. } = prev.operation {
+          const args := f.operandsOfInst(prev)
+          if (off != offset || align != alignment || !f.kindOf(args[0]).equals(inst.kind)
+            || f.operandsOfInst(inst)[0] != args[1]) { continue }
+          const p := f.producerOf(args[1])
+          if (p == ~0usize) { continue }
+          if let Operation.SlotAddress { .. } = f.instructionRef(p).operation {
+            if (map.isEmpty()) { _ := try map.pushRepeated(~0u64, f.valueCount()) }
+            map.asMutSlice()[@cast<usize>(inst.result)] = args[0]
+            f.remove(ids[i])
+          }
+        }
+      }
+    }
+  }
+  if (map.isEmpty()) { return .Ok(false) }
+  f.substitute(&mut map)
+  f.sweep()
+  return .Ok(true)
+}
+
+/// LLVM O0 can lower small aggregate zero initializations to a call to
+/// memset. A one-, two- or four-byte fill needs one narrow store.
+/// Larger whole words need at most four unaligned stores. Keep every
+/// initialized byte, including padding, in the original source position.
+pub fn lowerSmallZeroFills(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  if (f.addressBits != 64) { return .Ok(false) }
+  changed := false
+  zero := ~0u64
+  for (b := 0usize; b < f.blockCount(); b++) {
+    i := f.block(b).instructions.len()
+    // Bound the cost of shifts when inserting into a long instruction list.
+    if (i > 512) { continue }
+    while (i > 0) {
+      i--
+      const id := f.block(b).instructions.asSlice()[i]
+      const inst := f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.Fill { byte, size, isVolatile } = inst.operation {
+        if (isVolatile || byte != 0 || size == 0 || size > 32) { continue }
+        if (size == 1 || size == 2 || size == 4) {
+          const bits := @cast<usize>(size * 8)
+          const dest := f.operandsOf(id)[0]
+          const place := inst.place
+          operands: [2]u64 = { try f.integer(bits, 0), dest }
+          const store := Operation.Store { .offset = 0u64, .alignment = 1usize, .isVolatile = false }
+          _ := try f.insertInstruction(b, i, store, Kind.unit(), operands[..], place)
+          f.remove(id)
+          changed = true
+          continue
+        }
+        if (size % 8 != 0) { continue }
+        const bytes := size
+        const place := inst.place
+        const dest := f.operandsOf(id)[0]
+        if (zero == ~0u64) { zero = try f.integer(64, 0) }
+        operands: [2]u64 = { zero, dest }
+        for (offset := 0u64; offset < bytes; offset += 8) {
+          const store := Operation.Store { .offset = offset, .alignment = 1usize, .isVolatile = false }
+          _ := try f.insertInstruction(b, i + @cast<usize>(offset / 8), store, Kind.unit(), operands[..], place)
+        }
+        f.remove(id)
+        changed = true
+      }
+    }
+  }
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+/// LLVM's fast register allocator spills block arguments at every edge.
+/// Keep locals on the stack on branch-heavy O0 paths and in small loops
+/// with separate body and step blocks and just one local update per body.
+/// Otherwise each iteration spills the accumulator across the step.
+pub fn promoteForLlvmDebug(f: &SsaFunction) -> bool {
+  if (f.blockCount() > 5) { return false }
+  if (f.symbolCount() != 0 || f.heldCount() > 64) { return true }
+  for (i: usize = 0; i < f.blockCount(); i++) {
+    const header := f.block(i)
+    if (header.exit != BlockExit.Branch) { continue }
+    const arms := header.edges.asSlice()
+    for (j: usize = 0; j < arms.len; j++) {
+      const body := f.block(arms[j].block)
+      if (body.exit != BlockExit.Jump) { continue }
+      const step := f.block(body.edges.asSlice()[0].block)
+      if (step.exit != BlockExit.Jump || step.edges.asSlice()[0].block != i) { continue }
+      if (singleLocalUpdate(f, body.instructions.asSlice())) { return false }
+    }
+  }
+  return true
+}
+
+// Look only through a short run of branches leading to a side call.
+// Require a path that rejoins the normal continuation after the call.
+fn guardedCall(f: &SsaFunction, b: usize, join: usize, depth: usize) -> bool {
+  if (depth == 0 || b == join || b == 0) { return false }
+  const block := f.block(b)
+  const ids := block.instructions.asSlice()
+  for (i := 0usize; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    if let Operation.Call { symbol, .. } = inst.operation {
+      if (!same(f.symbolName(symbol), f.name())) { continue }
+      at := b
+      for (k := 0usize; k < 4; k++) {
+        const tail := f.block(at)
+        if (tail.exit != BlockExit.Jump) { break }
+        at = tail.edges.asSlice()[0].block
+        if (at == join) { return true }
+      }
+    }
+  }
+  if (block.exit == BlockExit.Branch || block.exit == BlockExit.Jump) {
+    const edges := block.edges.asSlice()
+    for (i := 0usize; i < edges.len; i++) {
+      if (guardedCall(f, edges[i].block, join, depth - 1)) { return true }
+    }
+  }
+  return false
+}
+
+/// Favor the normal continuation over an optional recursive update
+/// guarded by a nonzero state field. Retain explicit branch hints.
+pub fn hintUpdateGuard(f: &mut SsaFunction) {
+  if (!f.result.isUnit() || f.blockCount() < 8) { return }
+  const entry := f.block(0)
+  if (entry.exit != BlockExit.Branch || entry.expected != expectNone) { return }
+  const id := f.producerOf(entry.value)
+  if (id == ~0usize) { return }
+  if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+    if (predicate != Predicate.Ne && predicate != Predicate.Eq) { return }
+    const ops := f.operandsOf(id)
+    if (!f.isBits(ops[1]) || f.constantOf(ops[1]).low != 0) { return }
+    const value := f.producerOf(ops[0])
+    if (value == ~0usize) { return }
+    if let Operation.Load { isVolatile, .. } = f.instructionRef(value).operation {
+      const kind := f.kindOf(ops[0])
+      if (isVolatile || kind.isVector() || !kind.isInteger() || kind.bits > 64) { return }
+      const update := predicate == Predicate.Ne ? 0usize : 1usize
+      const edges := entry.edges.asSlice()
+      if (guardedCall(f, edges[update].block, edges[1usize - update].block, 4)) {
+        f.setBranchExpectation(0, update == 0 ? likelyFalse : likelyTrue)
+      }
+    }
+  }
+}
+
+/// A shift of one by a zero-extended boolean produces 1 or 2.
+/// Avoid using a variable shift and its fixed count register on x86.
+pub fn addBooleanShift(f: &mut SsaFunction) {
+  for (i := 0usize; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i)
+    if (inst.removed || inst.kind.isVector() || !inst.kind.isInteger()
+      || (inst.kind.bits != 32 && inst.kind.bits != 64)) { continue }
+    if let Operation.Binary { operation } = inst.operation {
+      if (operation != Binary.Shl) { continue }
+      const ops := f.operandsOf(i)
+      if (!f.isBits(ops[0]) || f.constantOf(ops[0]).low != 1 || !f.kindOf(ops[1]).equals(inst.kind)) { continue }
+      const z := f.producerOf(ops[1])
+      if (z == ~0usize) { continue }
+      if let Operation.Cast { operation: ext } = f.instructionRef(z).operation {
+        const src := f.kindOf(f.operandsOf(z)[0])
+        if (ext == Cast.ZExt && src.isInteger() && !src.isVector() && src.bits == 1) {
+          f.setOperation(i, Operation.Binary { .operation = Binary.Add })
+        }
+      }
+    }
+  }
+}
+
+/// Keep the common arithmetic path together in large numeric functions.
+/// Exact zero tests often guard a degenerate input or a zero divisor.
+/// Only add layout hints, leaving the FP comparison and NaN handling intact.
+pub fn hintFloatGuards(f: &mut SsaFunction) {
+  if (f.blockCount() < 32 || f.strictFloat) { return }
+  // An isolated test can be a configuration switch. Wait for a second
+  // guard before giving either branch a default prediction.
+  first := ~0usize
+  pending := expectNone
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const block := f.block(b)
+    if (block.exit != BlockExit.Branch || block.expected != expectNone) { continue }
+    const id := f.producerOf(block.value)
+    if (id == ~0usize) { continue }
+    if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+      if (predicate != Predicate.Oeq && predicate != Predicate.Une) { continue }
+      const ops := f.operandsOf(id)
+      const kind := f.kindOf(ops[0])
+      if (kind.isVector() || !kind.isFloat() || (kind.bits != 32 && kind.bits != 64)) { continue }
+      if ((f.isBits(ops[1]) && f.constantOf(ops[1]).low == 0)
+        || (f.isBits(ops[0]) && f.constantOf(ops[0]).low == 0)) {
+        const direction := predicate == Predicate.Oeq ? likelyFalse : likelyTrue
+        if (first == ~0usize) {
+          first = b
+          pending = direction
+          continue
+        }
+        if (pending != expectNone) {
+          f.setBranchExpectation(first, pending)
+          pending = expectNone
+        }
+        f.setBranchExpectation(b, direction)
+      }
+    }
+  }
+}
+
+/// Small byte readers benefit from unrolling and load fusion before LLVM
+/// splits the shift chain. Leave general loop optimization to LLVM.
+pub fn byteReader(f: &SsaFunction) -> bool {
+  if (f.heldCount() > 64 || f.symbolCount() != 0 || !f.result.isInteger()
+    || f.result.bits < 16 || f.result.bits > 64 || f.hasIndirectBranch()) { return false }
+  byte := false
+  shift := false
+  merge := false
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i)
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation == Binary.Shl) { shift = true }
+        if (operation == Binary.Or) { merge = true }
+      },
+      Operation.Load { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        if (inst.kind.isInteger() && inst.kind.bits == 8) { byte = true }
+      },
+      Operation.Store { .. } | Operation.Call { .. } => { return false },
+      _ => {},
+    }
+  }
+  return byte && shift && merge
 }
 
 /// Runs the SSA optimization passes of `level` on `function`, which `SsaFunction.finish`
@@ -1350,5 +2017,324 @@ test "wasm32 SIMD keeps i64 division without native mulhi" {
         expectFalse(operation == Binary.UMulHi || operation == Binary.SMulHi)
       }
     }
+  }
+}
+
+test "ssa_pipeline LLVM debug simplifies jump chains and preserves branch arguments" {
+  a := testAlloc()
+  f := expectOk(SsaFunction.make(a, "debug_edges", 64))
+  f.setResult(Kind.integer(64))
+  cond := expectOk(f.argument(Kind.flag()))
+  entry := expectOk(f.newBlock())
+  first := expectOk(f.newBlock())
+  left := expectOk(f.newBlock())
+  right := expectOk(f.newBlock())
+  join := expectOk(f.newBlock())
+  last := expectOk(f.newBlock())
+  result := expectOk(f.addParameter(join, Kind.integer(64)))
+  f.startBlock(entry)
+  _ := expectOk(f.jump(first))
+  f.startBlock(first)
+  _ := expectOk(f.branchIf(cond, left, right))
+  yes: [1]u64 = { expectOk(f.integer(64, 11)) }
+  no: [1]u64 = { expectOk(f.integer(64, 12)) }
+  f.startBlock(left)
+  _ := expectOk(f.jumpWith(join, yes[..]))
+  f.startBlock(right)
+  _ := expectOk(f.jumpWith(join, no[..]))
+  f.startBlock(join)
+  _ := expectOk(f.jump(last))
+  f.startBlock(last)
+  _ := expectOk(f.ret(result))
+  _ := expectOk(f.finish())
+  f.setBlockAddressTag(left, 1)
+  expectFalse(expectOk(simplifyLlvmDebug(&mut f)))
+  expectEqual(f.blockCount(), 6usize)
+  f.setBlockAddressTag(left, 0)
+  expectTrue(expectOk(simplifyLlvmDebug(&mut f)))
+  _ := expectOk(ssa_verification.verify(a, &f, "debug jumps"))
+  expectEqual(f.blockCount(), 2usize)
+  const edges := f.block(0).edges.asSlice()
+  expectEqual(edges.len, 2usize)
+  expectEqual(edges[0].arguments.asSlice()[0], yes[0])
+  expectEqual(edges[1].arguments.asSlice()[0], no[0])
+}
+
+test "ssa_pipeline debug forwards local float reloads and keeps stores and volatile barriers" {
+  a := testAlloc()
+  f := expectOk(SsaFunction.make(a, "debug_reload", 64))
+  const kind := Kind.floating(64)
+  f.setResult(kind)
+  const x := expectOk(f.argument(kind))
+  const b := expectOk(f.newBlock())
+  f.startBlock(b)
+  const slot := expectOk(f.declareSlot(8, 8))
+  const home := expectOk(f.slotAddress(slot))
+  _ := expectOk(f.store(x, home, 0, 8))
+  const early := expectOk(f.load(kind, home, 0, 8))
+  _ := expectOk(f.store(early, home, 0, 8))
+  _ := expectOk(f.loadVolatile(kind, home, 0, 8))
+  const late := expectOk(f.load(kind, home, 0, 8))
+  _ := expectOk(f.ret(late))
+  _ := expectOk(f.finish())
+  expectTrue(expectOk(forwardLlvmDebugStores(&mut f)))
+  expectFalse(expectOk(forwardLlvmDebugStores(&mut f)))
+  _ := expectOk(ssa_verification.verify(a, &f, "debug reload"))
+  const ids := f.block(b).instructions.asSlice()
+  expectEqual(ids.len, 5usize)
+  expectEqual(f.operandsOf(ids[1])[0], f.operandsOf(ids[2])[0])
+  expectTrue(f.instructionRef(ids[3]).operation.isVolatile())
+  expectEqual(f.instructionRef(ids[4]).result, f.block(b).value)
+}
+
+test "ssa_pipeline LLVM debug emits exact unaligned words only for small ordinary zero fills" {
+  a := testAlloc()
+  f := expectOk(SsaFunction.make(a, "debug_zero", 64))
+  f.setResult(Kind.integer(64))
+  dst := expectOk(f.argument(f.addressKind()))
+  b := expectOk(f.newBlock())
+  f.startBlock(b)
+  _ := expectOk(f.fill(dst, 42, 16))
+  f.locate(123)
+  _ := expectOk(f.fill(dst, 0, 24))
+  f.locate(124)
+  _ := expectOk(f.fill(dst, 0, 8))
+  _ := expectOk(f.fillVolatile(dst, 0, 8))
+  _ := expectOk(f.fill(dst, 0, 23))
+  _ := expectOk(f.fill(dst, 0, 40))
+  _ := expectOk(f.fillVolatile(dst, 0, 2))
+  _ := expectOk(f.fill(dst, 1, 4))
+  _ := expectOk(f.fill(dst, 0, 3))
+  f.locate(125)
+  _ := expectOk(f.fill(dst, 0, 1))
+  _ := expectOk(f.fill(dst, 0, 2))
+  _ := expectOk(f.fill(dst, 0, 4))
+  zero := expectOk(f.integer(64, 0))
+  _ := expectOk(f.ret(zero))
+  _ := expectOk(f.finish())
+  expectTrue(expectOk(lowerSmallZeroFills(&mut f)))
+  expectFalse(expectOk(lowerSmallZeroFills(&mut f)))
+  _ := expectOk(ssa_verification.verify(a, &f, "debug stores"))
+  const ops := f.block(b).instructions.asSlice()
+  expectEqual(ops.len, 14usize)
+  for (i := 0usize; i < 4; i++) {
+    const id := ops[1 + i]
+    const written := f.instructionRef(id)
+    if let Operation.Store { offset, alignment, isVolatile } = written.operation {
+      expectFalse(isVolatile)
+      expectEqual(alignment, 1usize)
+      expectEqual(offset, @cast<u64>(i % 3) * 8)
+      expectEqual(written.place, i < 3 ? 123u64 : 124u64)
+      const values := f.operandsOf(id)
+      expectEqual(values[1], dst)
+      expectEqual(f.kindOf(values[0]).bits, Kind.integer(64).bits)
+      expectEqual(f.constantOf(values[0]).low, 0u64)
+    } else { expectTrue(false) }
+  }
+  for (i := 8usize; i < 11; i++) {
+    if let Operation.Fill { .. } = f.instructionRef(ops[i]).operation {} else { expectTrue(false) }
+  }
+  const widths: [3]usize = { 1, 2, 4 }
+  for (i := 0usize; i < 3; i++) {
+    const id := ops[11 + i]
+    const written := f.instructionRef(id)
+    if let Operation.Store { offset, alignment, isVolatile } = written.operation {
+      expectFalse(isVolatile)
+      expectEqual(alignment, 1usize)
+      expectEqual(offset, 0u64)
+      expectEqual(written.place, 125u64)
+      const values := f.operandsOf(id)
+      expectEqual(values[1], dst)
+      expectEqual(f.kindOf(values[0]).storeSize(), widths[i])
+      expectEqual(f.constantOf(values[0]).low, 0u64)
+    } else { expectTrue(false) }
+  }
+}
+
+/// Only prepare small guarded byte writers ahead of LLVM. The actual
+/// widening pass proves the order of writes and all conditions after
+/// unrolling. An unmatched function continues with scalar operations.
+pub fn byteWriter(f: &SsaFunction) -> bool {
+  if (!f.result.isUnit() || f.addressBits != 64 || f.blockCount() < 4 || f.heldCount() > 64
+    || f.hasIndirectBranch() || f.hasReturnsTwice()) { return false }
+  const args := f.arguments.asSlice()
+  if (args.len != 2 || !f.kindOf(args[0]).isAddress()) { return false }
+  const kind := f.kindOf(args[1])
+  if (!kind.equals(Kind.integer(64)) && !kind.equals(Kind.integer(32))) { return false }
+  shift := false
+  byte := false
+  grow := false
+  word := false
+  for (i := 0usize; i < f.instructionCount(); i++) {
+    const x := f.instructionRef(i)
+    if (x.removed) { continue }
+    match x.operation {
+      Operation.Binary { operation } => { if (operation == Binary.LShr && f.operandsOf(i)[0] == args[1]) { shift = true } },
+      Operation.Store { isVolatile, .. } => {
+        if (isVolatile) { return false }
+        const k := f.kindOf(f.operandsOf(i)[0])
+        if (k.equals(Kind.integer(8))) { byte = true }
+        if (k.equals(Kind.integer(64))) { word = true }
+      },
+      Operation.Call { .. } => { grow = true },
+      _ => {},
+    }
+  }
+  return shift && byte && word && grow
+}
+
+test "ssa_pipeline drops a failed value only for uses guarded by its success parameter" {
+  for (variant := 0usize; variant < 7; variant++) {
+    a := testAlloc()
+    f := expectOk(SsaFunction.make(a, "guarded_value", 64))
+    const fp := Kind.floating(64)
+    const word := Kind.integer(32)
+    f.setResult(fp)
+    const x := expectOk(f.argument(fp))
+    const y := expectOk(f.argument(fp))
+    const other := expectOk(f.argument(word))
+    const start := expectOk(f.newBlock())
+    const join := expectOk(f.newBlock())
+    const onTrue := expectOk(f.newBlock())
+    const onFalse := expectOk(f.newBlock())
+    const flag := expectOk(f.addParameter(join, word))
+    const payload := expectOk(f.addParameter(join, fp))
+    f.startBlock(start)
+    const zero := expectOk(f.constant(fp, 0))
+    const fail := expectOk(f.compare(Predicate.Ogt, x, y))
+    const one := expectOk(f.integer(1, 1))
+    const ok := expectOk(f.binary(Binary.Xor, fail, one))
+    const ext := expectOk(f.cast(Cast.ZExt, ok, word))
+    const selected := expectOk(f.select(fail, zero, x))
+    args: [2]u64 = { variant == 4 ? other : ext, selected }
+    _ := expectOk(f.jumpWith(join, &args))
+    f.startBlock(join)
+    const none := expectOk(f.integer(32, 0))
+    const yes := expectOk(f.compare(variant == 1 ? Predicate.Eq : Predicate.Ne, variant == 2 ? other : flag, none))
+    _ := expectOk(f.branchIf(yes, onTrue, onFalse))
+    f.startBlock(onTrue)
+    const value := expectOk(f.binary(Binary.Add, payload, y))
+    _ := expectOk(f.ret(value))
+    f.startBlock(onFalse)
+    if (variant == 3) {
+      _ := expectOk(f.jump(onTrue))
+    } else {
+      _ := expectOk(f.ret(variant == 5 ? payload : zero))
+    }
+    _ := expectOk(f.finish())
+    if (variant == 6) { f.setStrictFloat(true) }
+    const g := expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(skipFailedValue(&mut f, &g)) == (variant == 0))
+    f.sweep()
+    _ := expectOk(ssa_verification.verify(a, &f, "guarded value"))
+    const passed := f.block(start).edges.asSlice()[0].arguments.asSlice()[1]
+    expectEqual(passed, variant == 0 ? x : selected)
+    expectFalse(expectOk(skipFailedValue(&mut f, &g)))
+  }
+}
+
+test "debug subscripts share local signed extensions only between effects" {
+  const a := testAlloc()
+  for (mode := 0usize; mode < 7; mode++) {
+    f := expectOk(SsaFunction.make(a, "subscript", 64))
+    const small := Kind.integer(32)
+    const wide := Kind.integer(64)
+    f.setResult(f.addressKind())
+    const base := expectOk(f.argument(f.addressKind()))
+    const x := expectOk(f.argument(small))
+    const b := expectOk(f.newBlock())
+    f.startBlock(b)
+    const slot := expectOk(f.declareSlot(4, 4))
+    const scratch := expectOk(f.declareSlot(4, 4))
+    const home := expectOk(f.slotAddress(slot))
+    _ := expectOk(f.slotStart(slot))
+    _ := expectOk(f.store(x, home, 0, 4))
+    last := base
+    for (j := 0usize; j < 3; j++) {
+      if (j == 2) {
+        if (mode == 1) { _ := expectOk(f.store(x, home, 0, 4)) }
+        if (mode == 2) {
+          _ := expectOk(f.slotStart(scratch))
+          _ := expectOk(f.slotEnd(scratch))
+        }
+        if (mode == 3) { _ := expectOk(f.loadVolatile(small, home, 0, 4)) }
+      }
+      const sub := expectOk(f.load(small, home, 0, 4))
+      const ext := expectOk(f.cast(mode == 4 && j == 2 ? Cast.ZExt : Cast.SExt, sub, wide))
+      const scale := expectOk(f.integer(64, mode == 5 && j == 2 ? 4 : 8))
+      const offset := expectOk(f.binary(Binary.Mul, ext, scale))
+      last = expectOk(f.indexed(base, offset))
+    }
+    _ := expectOk(f.slotEnd(slot))
+    _ := expectOk(f.ret(last))
+    _ := expectOk(f.finish())
+    if (mode == 6) { f.strictFloat = true }
+    _ := expectOk(ssa_verification.verify(a, &f, "before"))
+    const before := f.block(b).instructions.len()
+    expectTrue(expectOk(reuseLlvmDebugSubscripts(&mut f)) == (mode == 0))
+    expectFalse(expectOk(reuseLlvmDebugSubscripts(&mut f)))
+    _ := expectOk(ssa_verification.verify(a, &f, "after"))
+    expectEqual(f.block(b).instructions.len(), mode == 0 ? before - 4 : before)
+  }
+}
+
+test "debug step reuses only a stable counter from its sole predecessor" {
+  const a := testAlloc()
+  for (mode := 0usize; mode < 10; mode++) {
+    f := expectOk(SsaFunction.make(a, "step", 64))
+    const k := Kind.integer(32)
+    f.setResult(k)
+    const start := expectOk(f.argument(k))
+    const entry := expectOk(f.newBlock())
+    const head := expectOk(f.newBlock())
+    const body := expectOk(f.newBlock())
+    const step := expectOk(f.newBlock())
+    const end := expectOk(f.newBlock())
+    f.startBlock(entry)
+    const index := expectOk(f.declareSlot(4, 4))
+    const sum := expectOk(f.declareSlot(4, 4))
+    const p := expectOk(f.slotAddress(index))
+    const q := expectOk(f.slotAddress(sum))
+    const one := expectOk(f.integer(32, 1))
+    _ := expectOk(f.store(start, p, 0, 4))
+    _ := expectOk(f.store(one, q, 0, 4))
+    if (mode == 9) {
+      const positive := expectOk(f.compare(Predicate.Ugt, start, one))
+      _ := expectOk(f.branchIf(positive, head, step))
+    } else { _ := expectOk(f.jump(head)) }
+    f.startBlock(head)
+    const i := expectOk(f.load(k, p, 0, 4))
+    const cond := expectOk(f.compare(Predicate.Ugt, i, one))
+    _ := expectOk(f.branchIf(cond, body, end))
+    f.startBlock(body)
+    const x := expectOk(f.load(k, q, 0, 4))
+    const y := expectOk(f.load(k, p, 0, 4))
+    const z := expectOk(f.binary(Binary.Add, x, y))
+    if (mode == 1) { _ := expectOk(f.store(one, p, 0, 4)) }
+    if (mode == 2) { _ := expectOk(f.loadVolatile(k, p, 0, 4)) }
+    if (mode == 3) {
+      const scratch := expectOk(f.declareSlot(4, 4))
+      _ := expectOk(f.slotStart(scratch))
+      _ := expectOk(f.slotEnd(scratch))
+    }
+    if (mode == 4) { _ := expectOk(f.storeVolatile(z, q, 0, 4)) }
+    else { _ := expectOk(f.store(z, mode == 5 ? p : q, 0, 4)) }
+    _ := expectOk(f.jump(step))
+    f.startBlock(step)
+    cur := 0u64
+    if (mode == 6) { cur = expectOk(f.loadVolatile(k, p, 0, 4)) }
+    else { cur = expectOk(f.load(k, p, 0, 4)) }
+    const upd := expectOk(f.binary(mode == 7 ? Binary.Add : Binary.Sub, cur, one))
+    _ := expectOk(f.store(upd, p, 0, 4))
+    _ := expectOk(f.jump(head))
+    f.startBlock(end)
+    const retVal := expectOk(f.load(k, q, 0, 4))
+    _ := expectOk(f.ret(retVal))
+    _ := expectOk(f.finish())
+    if (mode == 8) { f.strictFloat = true }
+    _ := expectOk(ssa_verification.verify(a, &f, "before"))
+    expectTrue(expectOk(reuseLlvmDebugStep(&mut f)) == (mode == 0))
+    expectFalse(expectOk(reuseLlvmDebugStep(&mut f)))
+    _ := expectOk(ssa_verification.verify(a, &f, "after"))
   }
 }

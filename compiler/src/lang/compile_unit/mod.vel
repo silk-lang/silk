@@ -57,7 +57,9 @@ import backend.ssa_inline {
 import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_pipeline as ssa_pipeline
+import backend.ssa_unroll as ssa_unroll
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
+import backend.ssa_threading
 import backend.ssa_verification as ssa_verification
 import backend.wasm_inline as WI
 import backend.wasm_emission as WE
@@ -65,6 +67,7 @@ import backend.wasm_object as WO
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_emit as x86_emit
 import backend.x86_frame as x86_frame
+import backend.x86_fnv1a as x86_fnv1a
 import backend.x86_helpers as x86_helpers
 import backend.x86_object {
   Fragment as X86Fragment,
@@ -149,7 +152,7 @@ import lang.stmt {
   TypedStmt,
 }
 import c.token as Tok
-import lang.type { TypeArena, TypeId, TypeKind, TagId }
+import lang.type { TypeArena, TypeId, TypeKind, TagId, ScalarKind }
 import lang.typed_tree {
   ExprKind,
   FunctionBodyRecord,
@@ -1163,6 +1166,7 @@ fn qualifyX86LocalSymbolsWithPrefix(
   frag: &mut X86Fragment,
   locals: &[ByteBuf],
   prefix: &[u8],
+  debug: &mut Option<DwarfUnit>,
 ) -> Result<bool, AllocError> {
   // Cached module-qualified names are never renamed. If all locals have
   // this form, neither a definition nor a relocation can need a new name.
@@ -1171,6 +1175,15 @@ fn qualifyX86LocalSymbolsWithPrefix(
   if (i == locals.len) { return .Ok(true) }
   slots := try buildLocalNameSet(a, locals)
   slotSlice := slots.asSlice()
+  // Keep the address lookup key in sync with the linked definition.
+  // Leave the source name used for DW_AT_name unchanged.
+  if (Type.isVariant(debug, .Some)) {
+    du := &mut Type.payload(debug, .Some)
+    subs := du.subprograms.asMutSlice()
+    for (si := 0usize; si < subs.len; si++) {
+      if (try qualifyNameWithPrefix(&mut subs[si].symbol, slotSlice, locals, prefix)) { subs[si].external = false }
+    }
+  }
   fns := frag.functions.asMutSlice()
   for (fi: usize = 0; fi < fns.len; fi++) {
     if (try qualifyNameWithPrefix(&mut fns[fi].symbol, slotSlice, locals, prefix)) {
@@ -1207,18 +1220,31 @@ pub fn qualifyA64LocalSymbolsByModule(a: AllocRef, frag: &mut A64Fragment, local
   return qualifyLocals(locals, prefix.asBytes())
 }
 
-pub fn qualifyX86LocalSymbols(a: AllocRef, frag: &mut X86Fragment, locals: &[ByteBuf], unitIdx: usize) -> Result<bool, AllocError> {
+fn qualifyX86WithDebug(
+  a: AllocRef,
+  frag: &mut X86Fragment,
+  locals: &[ByteBuf],
+  unitIdx: usize,
+  debug: &mut Option<DwarfUnit>,
+) -> Result<bool, AllocError> {
+  if (locals.len == 0) { return .Ok(true) }
   prefix := try ByteBuf.fromStr(a, "__c_u")
   _ := try appendDecimalUsize(&mut prefix, unitIdx)
   try prefix.push('_')
-  return qualifyX86LocalSymbolsWithPrefix(a, frag, locals, prefix.asBytes())
+  return qualifyX86LocalSymbolsWithPrefix(a, frag, locals, prefix.asBytes(), debug)
+}
+
+pub fn qualifyX86LocalSymbols(a: AllocRef, frag: &mut X86Fragment, locals: &[ByteBuf], unitIdx: usize) -> Result<bool, AllocError> {
+  debug: Option<DwarfUnit> = .None
+  return qualifyX86WithDebug(a, frag, locals, unitIdx, &mut debug)
 }
 
 /// Qualify module-local names before fragment caching, independently of module traversal order.
 pub fn qualifyX86LocalSymbolsByModule(a: AllocRef, frag: &mut X86Fragment, locals: &mut Vec<ByteBuf>, path: &[u8]) -> Result<bool, AllocError> {
   if (locals.len() == 0 || path.len == 0) { return .Ok(true) }
   prefix := try modulePrefix(a, path)
-  try qualifyX86LocalSymbolsWithPrefix(a, frag, locals.asSlice(), prefix.asBytes())
+  debug: Option<DwarfUnit> = .None
+  try qualifyX86LocalSymbolsWithPrefix(a, frag, locals.asSlice(), prefix.asBytes(), &mut debug)
   return qualifyLocals(locals, prefix.asBytes())
 }
 
@@ -1401,6 +1427,10 @@ impl UnitCodegenConfig {
   pub fn llvm(level: Level) -> UnitCodegenConfig {
     optimizing := level != Level.O0
     budget := (level.isSize()) ? InlineBudget.size() : InlineBudget.speed()
+    if (level == Level.O2 || level == Level.O3) {
+      budget.loopStateThreshold = 768
+      budget.numericThreshold = 2304
+    }
     cfg: UnitCodegenConfig = {
       .optLevel = level,
       .backend = UnitBackend.Llvm,
@@ -2044,6 +2074,8 @@ fn optBodyKey(key: BodyCacheKey, cfg: &UnitCodegenConfig, constArgHash: u64) -> 
   s.appendByte(cfg.enableInline ? 1 : 0)
   s.appendWord(@cast<u64>(cfg.inlineBudget.threshold), 8)
   s.appendWord(@cast<u64>(cfg.inlineBudget.smallCalleeInstructions), 8)
+  s.appendWord(@cast<u64>(cfg.inlineBudget.loopStateThreshold), 8)
+  s.appendWord(@cast<u64>(cfg.inlineBudget.numericThreshold), 8)
   s.appendByte(cfg.optLevel == Level.O3 ? 1 : 0)
   s.appendWord(cfg.x86Features, 8)
   s.appendWord(constArgHash, 8)
@@ -2525,6 +2557,30 @@ fn inlineSymbol(iface: &ModuleInterface, name: &[u8]) -> bool {
   return false
 }
 
+// Keep references to both helpers visible to the importing object.
+fn recordWrapper<'a>(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction, deps: &DependencyView<'a>) -> Result<bool, AllocError> {
+  if (f.symbolCount() != 2 || f.heldCount() + 2 * f.blockCount() > 48
+    || !f.result.isInteger() || !f.secondResultKind.isUnit() || f.arguments.len() != 1
+    || !f.kindOf(f.arguments.asSlice()[0]).isAddress() || f.argumentAbi(0).byvalSize != 0 || f.argumentAbi(0).sret) {
+    return .Ok(false)
+  }
+  for (i := 0usize; i < 2; i++) {
+    const name := f.symbolName(i)
+    if (sameBytes(name, f.name())) { return .Ok(false) }
+    if (inlineSymbol(iface, name)) { continue }
+    visible := false
+    for (j := 0usize; j < dependencyCount(deps); j++) {
+      if (inlineSymbol(dependencyAt(deps, j), name)) {
+        visible = true
+        break
+      }
+    }
+    if (!visible) { return .Ok(false) }
+  }
+  callable: [2]bool = { true, true }
+  return WI.recordCalls(a, &mut iface.inlineBodies, f, callable[..], false)
+}
+
 fn recordForwarder<'a>(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction, deps: &DependencyView<'a>, requested: bool) -> Result<bool, AllocError> {
   if (f.symbolCount() == 0) { return WI.recordWithHint(a, &mut iface.inlineBodies, f, requested) }
   // Calls may stay in an imported body (a wrapper over another public
@@ -2621,20 +2677,82 @@ fn inlineScalarLeaves<'a>(f: &mut SsaFunction, deps: &DependencyView<'a>) -> Res
   return .Ok(true)
 }
 
+// A public state update with a flag or count may have a cheap early
+// return that can be checked in the caller.
+fn hasModeOrCount(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) { return false }
+  const signature := types.node(types.unbrandValue(ty))
+  if (signature.kind != TypeKind.Function || !types.isVoid(signature.inner)) { return false }
+  const params := signature.params.asSlice()
+  if (params.len != 2 || !types.isPointerOrRef(params[0])) { return false }
+  const mode := types.node(types.unbrandValue(params[1]))
+  return mode.kind == TypeKind.Scalar
+    && (mode.scalar == ScalarKind.Bool || mode.scalar == ScalarKind.Int || mode.scalar == ScalarKind.UnsignedInt)
+}
+
 // Keep parallel publication for ordinary modules. Only explicit inline
-// definitions and short wrappers of imported bodies warrant a delay.
-fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView<'a>) -> bool {
+// definitions, floating-point helpers, predicates, guards and wrappers of
+// imported bodies warrant waiting for optimized SSA.
+fn suppliesWrappers(unit: &TypedUnit, types: &TypeArena) -> bool {
+  const decls := unit.decls.asSlice()
+  const bodies := unit.bodies.asSlice()
+  for (i := 0usize; i < bodies.len; i++) {
+    const b := &bodies[i]
+    if (b.declId >= decls.len || b.selfTy.isValid() || b.monoTemplateIdx != NO_MONO_TEMPLATE
+      || b.bodyRange.tokenCount > 128) { continue }
+    const d := &decls[b.declId]
+    if (!d.isPublic || d.isExportC || d.isNoInline || !d.ty.isValid()) { continue }
+    const signature := types.node(types.unbrandValue(d.ty))
+    if (signature.kind != TypeKind.Function) { continue }
+    const params := signature.params.asSlice()
+    if (params.len != 1 || !types.isPointerOrRef(params[0])) { continue }
+    const result := types.node(types.unbrandValue(signature.inner))
+    if (result.kind == TypeKind.Scalar && (result.scalar == ScalarKind.Int || result.scalar == ScalarKind.UnsignedInt)) { return true }
+  }
+  return false
+}
+
+// Publish a small const helper with an exported generic template. Keep
+// unrelated public functions on their normal LLVM preparation path.
+fn publishesWords(iface: &ModuleInterface) -> bool {
+  if (iface.genericTemplates.isEmpty()) { return false }
+  const exports := iface.exports.asSlice()
+  for (i := 0usize; i < exports.len; i++) {
+    const item := &exports[i]
+    if (item.kind == ExportKind.Function && item.isConstFn && !item.isExportC && !item.isEffectFn
+      && sameBytes(item.definingModule.asBytes(), iface.modulePath.asBytes())) { return true }
+  }
+  return false
+}
+
+fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView<'a>, direct: bool) -> bool {
   const decls := unit.decls.asSlice()
   const bodies := unit.bodies.asSlice()
   for (i: usize = 0; i < bodies.len; i++) {
     const b := &bodies[i]
     if (b.declId >= decls.len) { continue }
     const d := &decls[b.declId]
+    if (b.selfTy.isValid() && d.isInline && !d.isNoInline && b.monoTemplateIdx == NO_MONO_TEMPLATE) { return true }
     if (!d.isPublic || d.isExportC || b.selfTy.isValid() || b.monoTemplateIdx != NO_MONO_TEMPLATE) { continue }
     if (d.isAlwaysInline) { return true }
-    if (b.bodyRange.tokenCount <= 24 && d.ty.isValid() && !d.isNoInline) {
+    if (!d.isNoInline && b.bodyRange.tokenCount > 128 && hasModeOrCount(types, d.ty)) { return true }
+    if (!d.isNoInline && b.bodyRange.tokenCount <= 80 && d.ty.isValid()) {
       const signature := types.node(types.unbrandValue(d.ty))
-      if (signature.kind != TypeKind.Function || !types.isScalar(signature.inner)) { continue }
+      if (signature.kind != TypeKind.Function) { continue }
+      if (types.isBinaryRealFloating(signature.inner)) {
+        if (b.bodyRange.tokenCount <= 48) { return true }
+        // Numeric aggregate wrappers often forward two or more records.
+        // Leave modules of unrelated scalar functions on their usual path.
+        const params := signature.params.asSlice()
+        for (pi := 0usize; pi < params.len; pi++) {
+          if (types.isRecord(types.unbrandValue(params[pi]))) { return true }
+        }
+      }
+      if (b.bodyRange.tokenCount <= 24 && types.isBool(signature.inner)) {
+        const params := signature.params.asSlice()
+        if (direct || (params.len == 1 && types.isPointerOrRef(params[0]))) { return true }
+      }
+      if (b.bodyRange.tokenCount > 24 || !types.isScalar(signature.inner)) { continue }
       for (j: usize = 0; j < dependencyCount(deps); j++) {
         if (dependencyAt(deps, j).inlineBodies.len() != 0) { return true }
       }
@@ -2643,7 +2761,36 @@ fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView
   return false
 }
 
+// Limit the Direct debug publication delay and extra lowering to
+// explicitly inline, non-generic methods with a byte parameter.
+fn debugByteMethod(unit: &TypedUnit, rec: &FunctionBodyRecord, types: &TypeArena, target: &CTarget) -> bool {
+  if (!rec.selfTy.isValid() || rec.monoTemplateIdx != NO_MONO_TEMPLATE || rec.bodyRange.tokenCount > 160
+    || rec.declId >= unit.decls.len()) { return false }
+  const d := &unit.decls.asSlice()[rec.declId]
+  if (!d.isInline || d.isNoInline || d.isAlwaysInline || !d.ty.isValid()) { return false }
+  const sig := types.node(types.unbrandValue(d.ty))
+  if (sig.kind != TypeKind.Function) { return false }
+  const args := sig.params.asSlice()
+  return args.len == 2 && types.isPointerOrRef(args[0]) && types.isInteger(args[1])
+  && types.integerWidthBits(args[1], target) == 8
+}
+
+fn suppliesDebugBytes(unit: &TypedUnit, types: &TypeArena, target: &CTarget) -> bool {
+  const bodies := unit.bodies.asSlice()
+  for (i := 0usize; i < bodies.len; i++) {
+    if (debugByteMethod(unit, &bodies[i], types, target)) { return true }
+  }
+  return false
+}
+
+fn debugWriters(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
+  return cfg.optLevel == Level.O0 && (cfg.backend == UnitBackend.Llvm
+    || (cfg.backend == UnitBackend.Direct && cfg.emitDebug && !cfg.mixedLink))
+  && target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable
+}
+
 pub fn importScalarOps(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
+  if (debugWriters(cfg, target)) { return true }
   if (cfg.optLevel == Level.O2) {
     return cfg.backend != UnitBackend.Wasm && target.id() == Id.X8664UnknownLinuxGnu
       && !cfg.emitDebug && !cfg.emitSeenTable && cfg.enableInline
@@ -2711,11 +2858,21 @@ fn canSummarize(cand: &InlineCandidate, scalarOps: bool) -> bool {
   && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch()
 }
 
-fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool) -> bool {
-  return nativeOps && !cand.internal && cand.hint != InlineHint.Never && eligible
-    // Lowered bodies shrink a lot in preparation; the record format bounds the result.
-    && cand.function.heldCount() <= (cand.function.secondResultKind.isUnit() ? 256 : 320)
-  && !cand.function.hasIndirectBranch()
+fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool, guards: bool) -> bool {
+  if (!nativeOps || cand.internal || cand.hint == InlineHint.Never || !eligible
+    || cand.function.hasIndirectBranch()) { return false }
+  const f := &cand.function
+  // Lowered bodies shrink a lot in preparation; the record format bounds the result.
+  if (f.heldCount() <= (f.secondResultKind.isUnit() ? 256 : 320)) { return true }
+  if (guards && cand.hint == InlineHint.Default && WI.canGuard(f)) { return true }
+  // Aggregate wrappers can still contain the copied arguments of several
+  // inlined callees. Allow promotion to shrink them before applying the
+  // existing record limits. Do not expand the byte-sized value namespace.
+  if (!f.result.isFloat() || f.result.isVector() || !f.secondResultKind.isUnit()
+    || f.heldCount() > 512) { return false }
+  bytes := 0u64
+  for (i := 0usize; i < f.arguments.len(); i++) { bytes += f.argumentAbi(i).byvalSize }
+  return bytes >= 48
 }
 
 fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &WholeUnitFn,
@@ -2769,6 +2926,10 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
     localRo.asSlice(),
     target, .Some(&mut tables)
   )
+  if (target == SsaTarget.X86 && level.isSpeed() && !skipped.skips(ssa_pipeline.Pass.Idioms, cand.function.name())) {
+    _ := try ssa_unroll.widenByteAppends(&mut cand.function)
+  }
+  if (target == SsaTarget.X86 && level == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function) }
   while (tables.len() != 0) {
     if let .Some(data) = tables.pop() {
       const size := @cast<u64>(data.image.len())
@@ -2894,6 +3055,7 @@ fn runPrepare(worker: WorkerContext) -> bool {
 }
 
 struct LowerInputs<'a> {
+  debugImports: &'a [u8],
   alloc: AllocRef,
   whole: bool,
   lines: bool,
@@ -2940,13 +3102,22 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     ctx.hasFma,
     bodyEffectWireTy(&parsed.typed, body.declId),
     unitFacts,
-    !ctx.whole && cfg.emitDebug && isX86Linux
+    !ctx.whole && cfg.emitDebug && isX86Linux,
+    isX86Linux && ((ctx.whole && (cfg.backend == UnitBackend.Direct || optLevel == Level.O0))
+    || (cfg.backend == UnitBackend.Direct && optLevel == Level.O0)),
+    optLevel != Level.O0
   )
   if (ctx.features.len > 0) {
     _ := try lowered.function.setFeatures(ctx.features)
   }
   _ := try ssa_verification.verify(a, &lowered.function, cLowerStage)
   if (dumpSsa) { try appendDump(dump, &lowered.function) }
+  if (optLevel == Level.O0 && isX86Linux && cfg.emitDebug && !cfg.mixedLink && !cfg.emitSeenTable
+    && ctx.declSess.velEnabled && cfg.backend == UnitBackend.Llvm
+    && !skipped.skips(ssa_pipeline.Pass.Idioms, lowered.function.name())
+    && (try ssa_unroll.foldDebugByteReads(&mut lowered.function))) {
+    _ := try ssa_verification.verify(a, &lowered.function, "debug byte reader")
+  }
   if (!ctx.whole) {
     blockTags := Vec<u32>.new(a)
     if (try ssa_data.desugarIndirectBranch(&mut lowered.function, &mut blockTags, optLevel != Level.O0)) {
@@ -2966,13 +3137,23 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     .lowerWideFloatCasts = false,
   }
   _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
+  // Coverage counts the loop body, so an instrumented build keeps it.
+  if (isX86Linux && cfg.backend != UnitBackend.Wasm && !cfg.emitSeenTable) {
+    _ := try ssa_pipeline.hashBytesInBulk(&mut lowered.function, optLevel, skipped)
+  }
   if (ctx.whole) {
     // A computed-goto function keeps its one shared dispatch block until
     // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
     if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
       _ := try ssa_pipeline.preInlineCleanWithObjects<CDataObject>(&mut lowered.function, cfg.optLevel, skipped, lowered.localObjects.asSlice())
-    } else {
+    } else if (cfg.backend != UnitBackend.Llvm || !isX86Linux || cfg.optLevel != Level.O0
+      || ssa_pipeline.promoteForLlvmDebug(&lowered.function)) {
       _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, skipped, false, false)
+    }
+    if (cfg.backend == UnitBackend.Llvm && isX86Linux && cfg.optLevel == Level.O0) {
+      _ := try ssa_pipeline.simplifyLlvmDebug(&mut lowered.function)
+      _ := try ssa_pipeline.lowerSmallZeroFills(&mut lowered.function)
+      _ := try ssa_pipeline.forwardLlvmDebugStores(&mut lowered.function)
     }
   } else {
     localRo := (optLevel != Level.O0)
@@ -2988,6 +3169,23 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
       localRo.asSlice(),
       isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
     )
+    if (ctx.debugImports.len != 0) {
+      const f := &lowered.function
+      const args := f.arguments.asSlice()
+      if (args.len == 2 && f.kindOf(args[0]).isAddress() && f.kindOf(args[1]).isInteger()
+        && f.result.isUnit() && f.symbolCount() == 1 && f.blockCount() == 5 && f.heldCount() <= 48
+        && !f.hasReturnsTwice() && !f.hasIndirectBranch() && !f.strictFloat && !skipped.skips(ssa_pipeline.Pass.Idioms, f.name())) {
+        proof := try ssa_inline.cloneSsaFunction(a, f)
+        _ := try ssa_unroll.unmarkWriterCopy(&mut proof)
+        _ := try ssa_pipeline.prepare(&mut proof, Level.O0, skipped, false, false)
+        if ((try WI.inlineImports(a, &mut proof, ctx.debugImports)) && ssa_pipeline.byteWriter(&proof)) {
+          _ := try ssa_pipeline.prepare(&mut proof, Level.O2, skipped, false, false)
+          if (try ssa_unroll.guardDebugAppends(&mut lowered.function, &mut proof, true)) {
+            _ := try ssa_verification.verify(a, &lowered.function, "direct debug append")
+          }
+        }
+      }
+    }
   }
   return .Ok(true)
 }
@@ -3157,8 +3355,12 @@ fn emitUnitWhole<'a>(
   addrTakenIds := cfg.enableInline || (cfg.icf && !stageSsa)
   ? try collectAddressTakenFunctions(a, bodies, &parsed.typed) : Vec<u32>.new(a)
   const wantImports := importScalarOps(cfg, target)
+  const words := wantImports && cfg.backend == UnitBackend.Llvm && cfg.optLevel == Level.O2 && publishesWords(iface)
   const scalarOps := wantImports && cfg.optLevel == Level.O3
-  const nativeOps := wantImports && cfg.backend != UnitBackend.Wasm && (scalarOps || suppliesBodies(&parsed.typed, &declSess.types, deps))
+  const wrappers := wantImports && cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu
+    && suppliesWrappers(&parsed.typed, &declSess.types)
+  const directGuards := wantImports && cfg.backend == UnitBackend.Direct && cfg.optLevel == Level.O2
+  const nativeOps := wantImports && cfg.backend != UnitBackend.Wasm && (scalarOps || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
   hasImports := false
   nativeImports := ByteBuf.new(a)
   for (i: usize = 0; wantImports && i < dependencyCount(deps); i++) {
@@ -3180,7 +3382,7 @@ fn emitUnitWhole<'a>(
   candNames := Vec<u32>.new(a)
   unitFacts := try LS.linkFactsOf(a, decls)
   inputs: LowerInputs = {
-    .alloc = a, .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
+    .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
@@ -3202,8 +3404,27 @@ fn emitUnitWhole<'a>(
         try lowerOne(&inputs, fs, &mut unitFacts, &mut lowered, dumpSsa, dump, &skipped)
       }
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps) }
-      if (nativeImports.len() != 0 && (scalarOps || lowered.function.heldCount() <= 160)) {
+      if (debugWriters(cfg, target)) {
+        const f := &lowered.function
+        const args := f.arguments.asSlice()
+        if (nativeImports.len() != 0 && args.len == 2 && f.kindOf(args[0]).isAddress()
+          && f.kindOf(args[1]).isInteger() && f.result.isUnit() && f.symbolCount() == 1
+          && f.blockCount() == 5 && f.heldCount() <= 32 && !f.hasReturnsTwice()
+          && !f.hasIndirectBranch() && !f.strictFloat && !skipped.skips(ssa_pipeline.Pass.Idioms, f.name())) {
+          proof := try ssa_inline.cloneSsaFunction(a, f)
+          if ((try WI.inlineImports(a, &mut proof, nativeImports.asBytes())) && ssa_pipeline.byteWriter(&proof)) {
+            _ := try ssa_pipeline.prepare(&mut proof, Level.O2, &skipped, false, false)
+            if (try ssa_unroll.guardDebugAppends(&mut lowered.function, &mut proof, false)) {
+              _ := try ssa_verification.verify(a, &lowered.function, "debug append")
+            }
+          }
+        }
+      } else if (nativeImports.len() != 0 && (scalarOps || lowered.function.heldCount() <= 160)) {
         _ := try WI.inlineImports(a, &mut lowered.function, nativeImports.asBytes())
+      } else if (nativeImports.len() != 0 && cfg.backend == UnitBackend.Llvm) {
+        _ := try WI.inlineLlvmImports(a, &mut lowered.function, nativeImports.asBytes())
+      } else if (nativeImports.len() != 0 && cfg.backend == UnitBackend.Direct) {
+        _ := try WI.inlineDirectImports(a, &mut lowered.function, nativeImports.asBytes())
       }
       if (wasmImports.len != 0 && cfg.backend == UnitBackend.Wasm && scalarOps) {
         _ := try WI.inlineImports(a, &mut lowered.function, wasmImports)
@@ -3382,6 +3603,7 @@ fn emitUnitWhole<'a>(
   if (cfg.enableInline && n > 0) {
     const specialize := cfg.backend != UnitBackend.Llvm && cfg.optLevel == Level.O3
     budget := cfg.inlineBudget
+    budget.keepWriters = isX86Linux && cfg.optLevel.isSpeed() && !skipped.has(ssa_pipeline.Pass.Idioms)
     // The caller owns the aggregate return slot. Inlining a bounded leaf
     // into its small wrapper lets promotion remove the tag and payload
     // round trip before we consider sharing the wrapper with importers.
@@ -3516,7 +3738,7 @@ fn emitUnitWhole<'a>(
         info := &mut ins[i]
         fs := &fnSpecs[info.specIndex]
         const summarize := canSummarize(cand, scalarOps)
-        const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC)
+        const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards)
         try queue.jobs.push(PrepareJob {
           .summarize = summarize, .leaf = leaf,
           .cost = cand.function.instructionCount(),
@@ -3587,28 +3809,69 @@ fn emitUnitWhole<'a>(
             _ := try WI.record(a, &mut opt.wasmRecords, &cand.function)
           }
         }
+      } else if (debugWriters(cfg, target)) {
+        const f := &cand.function
+        if (nativeOps && !cand.internal && cand.hint == InlineHint.Hint && f.arguments.len() == 2
+          && f.kindOf(f.arguments.asSlice()[0]).isAddress() && f.kindOf(f.arguments.asSlice()[1]).equals(Kind.integer(8))
+          && f.symbolCount() == 1 && f.heldCount() <= 48 && !f.hasIndirectBranch() && !f.hasReturnsTwice()
+          && !f.strictFloat && inlineSymbol(iface, f.name())) {
+          body := try ssa_inline.cloneSsaFunction(a, f)
+          _ := try ssa_pipeline.prepare(&mut body, Level.O2, &skipped, false, false)
+          _ := try recordForwarder(a, iface, &body, deps, true)
+        }
       } else if (cfg.enableInline) {
         // Each LLVM unit is optimized independently. Expose explicitly
         // requested leaves and small guards to other units. Use the same
         // bounded, ABI-checked record format and dependency digest as the
         // native direct backend.
         const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always
+        const word := words && !nativeOps && !cand.internal && cand.hint != InlineHint.Never
+          && decls[fs.declId].isConstFn && cand.function.heldCount() <= 96
+          && cand.function.result.equals(Kind.integer(64)) && cand.function.arguments.len() == 1
+          && cand.function.kindOf(cand.function.arguments.asSlice()[0]).equals(Kind.integer(64))
+        && inlineSymbol(iface, cand.function.name())
         const exported := nativeOps && !cand.internal && inlineSymbol(iface, cand.function.name())
         const share := exported && requested && cand.function.heldCount() <= 320 && !cand.function.hasIndirectBranch()
         // Promote a small candidate's temporary slots before exporting
         // it. LLVM handles optimization of the other functions as usual.
-        const small := exported && !share && cand.hint != InlineHint.Never && cand.function.heldCount() <= 96
-        _ := try ssa_pipeline.prepare(&mut cand.function, share ? cfg.optLevel : small ? Level.O1 : Level.O0, &skipped, false, false)
+        const small := exported && !share && cand.hint != InlineHint.Never && cand.function.heldCount() <= (cand.function.result.isFloat() ? 512 : 96)
+        const writer := target.id() == Id.X8664UnknownLinuxGnu && cfg.optLevel.isSpeed()
+        && !skipped.skips(ssa_pipeline.Pass.Idioms, cand.function.name()) && ssa_pipeline.byteWriter(&cand.function)
+        const reader := target.id() == Id.X8664UnknownLinuxGnu && cfg.optLevel.isSpeed() && ssa_pipeline.byteReader(&cand.function)
+        // Promote the state checks to expose a pure, bounded path to an
+        // empty return. Keep other large functions on LLVM's normal path.
+        const guard := exported && !share && !small && cand.hint == InlineHint.Default
+          && cfg.optLevel.isSpeed() && WI.canGuard(&cand.function)
+        && hasModeOrCount(&declSess.types, decls[fs.declId].ty)
+        _ := try ssa_pipeline.prepare(&mut cand.function, (share || writer || reader || (small && cand.function.result.isFloat())) ? cfg.optLevel : (small || guard || word) ? Level.O1 : Level.O0, &skipped, false, false)
+        if (writer) { _ := try ssa_unroll.widenByteAppends(&mut cand.function) }
+        if (share && cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
+          _ := try cand.function.pack()
+        }
+        // Explicit inline requests may also contain a guard. Use the same
+        // checks on its public handler as for ordinary small candidates.
+        const wrapper := wrappers && !share && !cand.internal && cand.hint == InlineHint.Default
+          && cand.function.symbolCount() == 2 && inlineSymbol(iface, cand.function.name())
+        && (try recordWrapper(a, iface, &cand.function, deps))
+        if (word && WI.unaryWord(&cand.function)) {
+          _ := try WI.record(a, &mut iface.inlineBodies, &cand.function)
+        }
         // A one-instruction wrapper such as `std.math.sqrt` is cheapest as a compact leaf,
         // which importers on either backend turn back into the instruction.
         if (summarize && exported && try recordScalarLeaf(a, iface, &cand.function)) {
-        } else if (share) {
-          if (cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
-            _ := try cand.function.pack()
-          }
-          _ := try WI.recordWithHint(a, &mut iface.inlineBodies, &cand.function, true)
-        } else if (small) {
-          _ := try recordForwarder(a, iface, &cand.function, deps, false)
+        } else if ((share || small) && !wrapper) {
+          _ := try recordForwarder(a, iface, &cand.function, deps, share)
+        } else if (guard) {
+          _ := try WI.recordPrefix(a, &mut iface.inlineBodies, &cand.function)
+        }
+        if (target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable && !cfg.emitDebug
+          && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          _ := try ssa_threading.threadDispatch(&mut cand.function)
+          cand.function.clampDenseSwitch = true
+          cand.function.predictState = true
+          ssa_pipeline.hintFloatGuards(&mut cand.function)
+          ssa_pipeline.hintUpdateGuard(&mut cand.function)
+          _ := try ssa_threading.threadZeroFlag(&mut cand.function)
         }
       }
       li: usize = 0
@@ -3703,7 +3966,7 @@ fn emitUnitWhole<'a>(
     const mixedLeaf := cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC)
     const nativeLeaf := match &info.prepared {
       .Some(plan) => plan.nativeLeaf,
-      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC),
+      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC, directGuards && !mixedLeaf),
     }
     saved := match &info.prepared {
       .Some(plan) => plan.saved,
@@ -3733,8 +3996,18 @@ fn emitUnitWhole<'a>(
         }
         if (cInput) { _ := try WI.record(a, &mut opt.cLeaves, &cand.function) }
         else {
-          const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always
-          _ := try recordForwarder(a, iface, &cand.function, deps, requested)
+          // Even in a large Direct caller these tiny tests often collapse into a branch.
+          const f := &cand.function
+          const predicate := f.result.isInteger() && !f.result.isVector() && f.result.bits == 1
+            && f.blockCount() == 1 && f.heldCount() <= 6 && f.arguments.len() <= 2
+          const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always || predicate
+          if (!(try recordForwarder(a, iface, &cand.function, deps, requested))
+            && directGuards && !mixedLeaf && cand.hint == InlineHint.Default
+            && WI.canGuard(f) && hasModeOrCount(&declSess.types, decls[fs.declId].ty)) {
+            // A large update cannot be imported in full. Publish a small
+            // read-only path to its early return with a fallback to the original.
+            _ := try WI.recordPrefix(a, &mut iface.inlineBodies, f)
+          }
         }
       }
     }
@@ -4559,7 +4832,9 @@ fn emitSingleDirectBodyMiss<'a>(
   return .Ok(emitFailed)
 }
 
-fn emitUnitDirectBodies(
+fn emitUnitDirectBodies<'a>(
+  deps: &DependencyView<'a>,
+  iface: &mut ModuleInterface,
   cov: &Coverage,
   dumpSsa: bool,
   dump: &mut ByteBuf,
@@ -4601,11 +4876,43 @@ fn emitUnitDirectBodies(
   emitFailed := false
 
   unitFacts := Vec<LS.LinkFact>.new(a)
+  imports := ByteBuf.new(a)
+  const writers := declSess.velEnabled && debugWriters(cfg, target)
+  if (writers) {
+    for (j := 0usize; j < dependencyCount(deps); j++) {
+      try imports.pushBytes(dependencyAt(deps, j).inlineBodies.asBytes())
+    }
+  }
   inputs: LowerInputs = {
-    .alloc = a, .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
+    .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
+  }
+  // Direct body hits contain only machine code. Recreate small inline
+  // method summaries even on hits, from the typed bodies retained for
+  // debug information. Publish before parallel lowering starts.
+  if (writers && iface.exportedInherentMethods.len() != 0) {
+    const decls := parsed.typed.decls.asSlice()
+    for (i := 0usize; i < fnSpecs.len; i++) {
+      const fs := &fnSpecs[i]
+      const rec := &bodyRecs[fs.bodyIndex]
+      if (!debugByteMethod(&parsed.typed, rec, &declSess.types, target)
+        || !inlineSymbol(iface, fs.linkSymbol.asBytes())) { continue }
+      if (unitFacts.len() == 0) { unitFacts = try LS.linkFactsOf(a, decls) }
+      copy := inputs
+      copy.whole = true
+      copy.lines = false
+      summary := try LS.emptyBody(a, target)
+      _ := try lowerOne(&copy, fs, &mut unitFacts, &mut summary, false, dump, &skipped)
+      const f := &summary.function
+      if (f.arguments.len() == 2 && f.kindOf(f.arguments.asSlice()[0]).isAddress()
+        && f.kindOf(f.arguments.asSlice()[1]).equals(Kind.integer(8)) && f.symbolCount() == 1
+        && f.heldCount() <= 48 && !f.hasIndirectBranch() && !f.hasReturnsTwice() && !f.strictFloat) {
+        _ := try ssa_pipeline.prepare(&mut summary.function, Level.O2, &skipped, false, false)
+        _ := try recordForwarder(a, iface, &summary.function, deps, true)
+      }
+    }
   }
   batch := try lowerBatch(&inputs, fnEmitAsLocal, hitSlice, dumpSsa)
   lowered := try LS.emptyBody(a, target)
@@ -4685,6 +4992,29 @@ fn emitUnitDirectBodies(
     fi = fi + 1
   }
   return .Ok(emitFailed)
+}
+
+// Defines the bulk FNV-1a routine, private to this unit, when one of its functions calls it.
+fn addByteHash(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localSymbols: &mut LocalNames) -> Result<bool, AllocError> {
+  const staged := opt.llvmFunctions.asSlice()
+  for (i: usize = 0; i < staged.len; i++) {
+    if (!x86_fnv1a.calls(&staged[i].function)) { continue }
+    try localSymbols.add(a, x86_fnv1a.name())
+    try localSymbols.add(a, x86_fnv1a.stateName())
+    try opt.llvmFunctions.push(LoweredFunction { .function = try x86_fnv1a.definition(a), .exported = ByteBuf.new(a) })
+    try opt.llvmObjects.push(try x86_fnv1a.state(a))
+    return .Ok(true)
+  }
+  const direct := frag.functions.asSlice()
+  for (i: usize = 0; i < direct.len; i++) {
+    if (!x86_fnv1a.named(direct[i].symbols.asSlice())) { continue }
+    try localSymbols.add(a, x86_fnv1a.name())
+    try localSymbols.add(a, x86_fnv1a.stateName())
+    try frag.functions.push(try x86_fnv1a.function(a))
+    try frag.objects.push(try x86_fnv1a.stateObject(a))
+    return .Ok(true)
+  }
+  return .Ok(false)
 }
 
 fn buildUnitDwarfIfNeeded(
@@ -5047,6 +5377,7 @@ fn compileParsedUnit<'a>(
     )
   } else {
     emitFailed = try emitUnitDirectBodies(
+      deps, iface,
       &cov, dumpSsa, ssaDump,
       a,
       unit,
@@ -5082,6 +5413,7 @@ fn compileParsedUnit<'a>(
     if (isAarch64) { Seen.applyUnitDataDigestToA64Frag(&mut a64Frag, cov.dataDigest) }
     if (isX86Linux) { Seen.applyUnitDataDigestToX86Frag(&mut x86Frag, cov.dataDigest) }
   }
+  if (isX86Linux && !emitFailed) { _ := try addByteHash(a, &mut opt, &mut x86Frag, &mut localSymbols) }
   auxSlice := auxObjects.asSlice()
   ai: usize = 0
   while (ai < auxSlice.len) {
@@ -5836,6 +6168,15 @@ fn recordX86Roots(a: AllocRef, unit: &CompiledUnit, roots: &mut Vec<bool>) -> Re
   return .Ok(true)
 }
 
+/// Qualify a decoded ELF debug unit once its final position is known.
+/// The executable link will see an empty list and skip the serial pass.
+pub fn prepareDebugUnit(a: AllocRef, unit: &mut CompiledUnit, index: usize) -> Result<bool, AllocError> {
+  if (!Type.isVariant(&unit.dwarfUnit, .Some)) { return .Ok(true) }
+  try qualifyX86WithDebug(a, &mut unit.x86Fragment, unit.localSymbols.asSlice(), index, &mut unit.dwarfUnit)
+  unit.localSymbols.clear()
+  return .Ok(true)
+}
+
 /// Links compiled x86-64 Linux translation units into a hosted or freestanding ELF64 executable
 /// in memory via `driver.elf_link.linkPlain`. With `-g`, the units' debug sections follow the
 /// image (`backend.dwarf_link`).
@@ -5852,6 +6193,19 @@ pub fn linkX86ElfExecutable(
   multiTu := units.len > 1 || nativeInputs.len > 0
   prune := includeStart && nativeInputs.len == 0 && !withDebug
   roots := Vec<bool>.new(a)
+  // Avoid moving large tables of owned function bodies as the merged
+  // fragment grows. Each incoming definition is appended exactly once.
+  if (units.len > 1) {
+    functions := 0usize
+    objects := 0usize
+    for (j := 0usize; j < units.len; j++) {
+      functions += units[j].x86Fragment.functions.len()
+      objects += units[j].x86Fragment.objects.len()
+    }
+    _ := try cuMapAllocBool(merged.functions.reserve(functions))
+    _ := try cuMapAllocBool(merged.objects.reserve(objects))
+    if (prune) { _ := try cuMapAllocBool(roots.reserve(functions)) }
+  }
   i: usize = 0
   while (i < units.len) {
     if (prune) {
@@ -5860,7 +6214,7 @@ pub fn linkX86ElfExecutable(
     fragment := replace(&mut units[i].x86Fragment, X86Fragment.new(a))
     if (multiTu) {
       _ := try cuMapAllocBool(
-        qualifyX86LocalSymbols(a, &mut fragment, units[i].localSymbols.asSlice(), i)
+        qualifyX86WithDebug(a, &mut fragment, units[i].localSymbols.asSlice(), i, &mut units[i].dwarfUnit)
       )
     }
     unusedLocals := LocalNames.new(a)
@@ -6167,20 +6521,51 @@ pub fn compileVelUnitWithView<'a>(
   _ := try MI.setLocalTemplateSourcePath(&mut iface, defaultUnitFile(unit))
   // Only scalar/inline summaries can extend the interface in compileParsedUnit.
   // Transfer ownership rather than lending parser or worker state to importers.
-  if (cfg.optLevel == Level.O2 && importScalarOps(cfg, target)) {
+  if ((cfg.optLevel == Level.O2 || debugWriters(cfg, target)) && importScalarOps(cfg, target)) {
+    // Bound lookups across all dependencies, including repeated bindings.
+    // On exhaustion the template simply calls its original definition.
+    wordBudget := cfg.optLevel == Level.O2 && cfg.backend == UnitBackend.Llvm ? 1048576usize : 0usize
     const exports := iface.exports.asSlice()
     for (i: usize = 0; i < dependencyCount(deps); i++) {
       const di := dependencyAt(deps, i)
+      if (wordBudget != 0 && di.inlineBodies.len() != 0) {
+        const generics := iface.genericTemplates.asSlice()
+        for (gi := 0usize; gi < generics.len && wordBudget != 0; gi++) {
+          const vars := generics[gi].envBindings.asSlice()
+          for (k := 0usize; k < vars.len; k++) {
+            const cost := 64 + iface.inlineBodies.len() + 2 * di.inlineBodies.len()
+            if (cost > wordBudget) {
+              wordBudget = 0
+              break
+            }
+            wordBudget -= cost
+            const symbol := vars[k].canonicalLinkSymbol.asBytes()
+            if (symbol.len != 0) {
+              _ := try WI.forwardWord(a, &mut iface.inlineBodies, di.inlineBodies.asBytes(), symbol)
+            }
+          }
+        }
+      }
       if (di.inlineBodies.len() == 0) { continue }
       for (j: usize = 0; j < exports.len; j++) {
         if (exports[j].kind == ExportKind.Function && !sameBytes(exports[j].definingModule.asBytes(), path)) {
           _ := try WI.appendNamed(&mut iface.inlineBodies, di.inlineBodies.asBytes(), exports[j].canonicalLinkSymbol.asBytes())
         }
       }
+      const methods := iface.exportedInherentMethods.asSlice()
+      for (j: usize = 0; j < methods.len; j++) {
+        const m := &methods[j]
+        if (m.isInline && !m.isEffectFn && !sameBytes(m.ownerModule.asBytes(), path)) {
+          _ := try WI.appendNamed(&mut iface.inlineBodies, di.inlineBodies.asBytes(), m.linkSymbol.asBytes())
+        }
+      }
     }
   }
   const delay := parsed.errorCount == 0 && importScalarOps(cfg, target)
-  && (cfg.optLevel == Level.O3 || suppliesBodies(&parsed.typed, &declSess.types, deps))
+  && (cfg.backend == UnitBackend.Direct && cfg.optLevel == Level.O0
+    ? suppliesDebugBytes(&parsed.typed, &declSess.types, target)
+    : cfg.optLevel == Level.O3 || (cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu
+    && (suppliesWrappers(&parsed.typed, &declSess.types) || (cfg.optLevel == Level.O2 && publishesWords(&iface)))) || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct))
   if (parsed.errorCount == 0 && !delay) {
     if let .Some(queue) = events {
       ready := replace(&mut iface, try ModuleInterface.empty(a, ""))

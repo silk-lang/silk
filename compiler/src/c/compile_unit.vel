@@ -41,6 +41,7 @@ import backend.ssa_function {
   SsaFunction,
   attributeAlwaysInline,
   attributeNoInline,
+  expectNone,
   none as ssaNone,
 }
 import backend.ssa_inline as ssa_inline
@@ -56,10 +57,12 @@ import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
+import backend.ssa_threading
 import backend.ssa_verification as ssa_verification
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_emit as x86_emit
 import backend.x86_frame as x86_frame
+import backend.x86_fnv1a as x86_fnv1a
 import backend.x86_helpers as x86_helpers
 import backend.x86_object {
   Fragment as X86Fragment,
@@ -112,7 +115,7 @@ import c.macro_table { ChunkPool, PpToken, TokenChunk }
 import c.options { CcOptLevel }
 import c.parser as Parser
 import c.parser { DeclSession, ParseUnitResult, ParserDiag }
-import c.persist_cache { PersistCache }
+import c.persist_cache { LeafMode, PersistCache }
 import c.header_search { parentDir }
 pub import c.header_search {
   addBuiltinHeaderDirs,
@@ -131,7 +134,7 @@ import c.reconcile {
   ReconcileDiagKind,
   SymbolBinding,
 }
-import c.scope { BodyScope, DeclKind, ScopeTable }
+import c.scope { BodyScope, DeclKind, Linkage, ScopeTable }
 import c.standard { LanguageMode }
 import c.stmt as Stmt
 import c.stmt {
@@ -187,6 +190,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.proc { Command }
+test import backend.ssa_function { expectTrue as ssaExpectTrue, expectFalse as ssaExpectFalse }
 test import std.testing {
   expectEqual,
   expectFalse,
@@ -1064,14 +1068,12 @@ pub fn qualifyA64LocalSymbols(
   return .Ok(true)
 }
 
-/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
-/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
-/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
-pub fn qualifyX86LocalSymbols(
+fn qualifyX86WithDebug(
   a: AllocRef,
   frag: &mut X86Fragment,
   locals: &[ByteBuf],
   unitIdx: usize,
+  debug: &mut Option<DwarfUnit>,
 ) -> Result<bool, AllocError> {
   if (locals.len == 0) {
     return .Ok(true)
@@ -1082,6 +1084,21 @@ pub fn qualifyX86LocalSymbols(
   const pBytes := prefix.asBytes()
   slots := try buildLocalNameSet(a, locals)
   slotSlice := slots.asSlice()
+  // Keep the address lookup key in sync with the linked definition.
+  // Leave the source name used for DW_AT_name unchanged.
+  if (Type.isVariant(debug, .Some)) {
+    du := &mut Type.payload(debug, .Some)
+    subs := du.subprograms.asMutSlice()
+    for (si := 0usize; si < subs.len; si++) {
+      match try qualifyNameWithIndex(a, subs[si].symbol.asBytes(), slotSlice, locals, pBytes) {
+        .Some(q) => {
+          subs[si].symbol = q
+          subs[si].external = false
+        },
+        .None => {},
+      }
+    }
+  }
   fns := frag.functions.asMutSlice()
   fi: usize = 0
   while (fi < fns.len) {
@@ -1123,6 +1140,19 @@ pub fn qualifyX86LocalSymbols(
     oi = oi + 1
   }
   return .Ok(true)
+}
+
+/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
+/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
+/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
+pub fn qualifyX86LocalSymbols(
+  a: AllocRef,
+  frag: &mut X86Fragment,
+  locals: &[ByteBuf],
+  unitIdx: usize,
+) -> Result<bool, AllocError> {
+  debug: Option<DwarfUnit> = .None
+  return qualifyX86WithDebug(a, frag, locals, unitIdx, &mut debug)
 }
 
 fn a64FragNeedsSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
@@ -1321,6 +1351,8 @@ pub struct UnitCodegenConfig {
   pub emitDebug: bool,
   /// Resolved x86-64 ISA feature bitmask (`x86_frame.feat*`, `0` = strict baseline SSE2 default).
   pub x86Features: u64,
+  /// False with `-ffreestanding`, where the AVX state may not be saved across contexts.
+  pub hosted: bool,
 }
 
 impl UnitCodegenConfig {
@@ -1337,6 +1369,7 @@ impl UnitCodegenConfig {
       .icf = optimizing,
       .emitDebug = false,
       .x86Features = 0,
+      .hosted = true,
     }
     return cfg
   }
@@ -1345,6 +1378,10 @@ impl UnitCodegenConfig {
   pub fn llvm(level: Level) -> UnitCodegenConfig {
     optimizing := level != Level.O0
     budget := (level.isSize()) ? InlineBudget.size() : InlineBudget.speed()
+    if (level == Level.O2 || level == Level.O3) {
+      budget.loopStateThreshold = 768
+      budget.numericThreshold = 2304
+    }
     cfg: UnitCodegenConfig = {
       .optLevel = level,
       .backend = UnitBackend.Llvm,
@@ -1353,6 +1390,7 @@ impl UnitCodegenConfig {
       .icf = false,
       .emitDebug = false,
       .x86Features = 0,
+      .hosted = true,
     }
     return cfg
   }
@@ -1360,6 +1398,8 @@ impl UnitCodegenConfig {
 
 /// Results of the optimized (`-O1`..`-Oz`) and LLVM unit paths.
 pub owned struct OptOutputs {
+  /// Eligible for link-time load relaxation in a non-debug x86-64 C object.
+  pub leafMode: LeafMode,
   /// Inlined SSA functions for `c.llvm_codegen` (`UnitBackend.Llvm` only).
   pub llvmFunctions: Vec<LoweredFunction>,
   /// Static data objects for `c.llvm_codegen` (`UnitBackend.Llvm` only).
@@ -1386,6 +1426,7 @@ pub owned struct OptOutputs {
 impl OptOutputs {
   pub fn empty(a: AllocRef) -> OptOutputs {
     out: OptOutputs = {
+      .leafMode = LeafMode.Disabled,
       .llvmFunctions = Vec<LoweredFunction>.new(a),
       .llvmObjects = Vec<DataObject>.new(a),
       .weakSymbols = Vec<ByteBuf>.new(a),
@@ -2016,6 +2057,8 @@ fn optBodyKey(
   s.appendByte(cfg.enableInline ? 1 : 0)
   s.appendWord(@cast<u64>(cfg.inlineBudget.threshold), 8)
   s.appendWord(@cast<u64>(cfg.inlineBudget.smallCalleeInstructions), 8)
+  s.appendWord(@cast<u64>(cfg.inlineBudget.loopStateThreshold), 8)
+  s.appendWord(@cast<u64>(cfg.inlineBudget.numericThreshold), 8)
   s.appendByte(cfg.optLevel == Level.O3 ? 1 : 0)
   s.appendWord(cfg.x86Features, 8)
   s.appendWord(constArgHash, 8)
@@ -2132,7 +2175,7 @@ fn emitDirectFunction(
       },
     }
   } else if (isX86Linux) {
-    match x86_emit.emit(a, function, linkSymbol, exportedSymbol, optLevel) {
+    match x86_emit.emitC(a, function, linkSymbol, exportedSymbol, optLevel) {
       .Ok(emitted) => { _ := try singleX86.functions.push(emitted) },
       .Err(err) => {
         match err {
@@ -2258,6 +2301,62 @@ fn inlineImports(
   return .Ok(count)
 }
 
+// GNU const guarantees equal results for equal arguments. Keep the first
+// call and reuse only its address, leaving all memory operations intact.
+// Stay in one block and bound both live-range growth and whole-function rewrites.
+fn reuseConstPointers(f: &mut SsaFunction, names: &[ByteBuf]) -> Result<bool, AllocError> {
+  if (names.len == 0 || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false) }
+  count := 0usize
+  for (b := 0usize; b < f.blockCount() && count < 8; b++) {
+    saved := USIZE_MAX
+    value := 0u64
+    pos := 0usize
+    for (j := 0usize; j < f.block(b).instructions.len() && count < 8; j++) {
+      const id := f.block(b).instructions.asSlice()[j]
+      const inst := f.instructionRef(id)
+      if (inst.removed) { continue }
+      if let Operation.InlineAsm { .. } = inst.operation { saved = USIZE_MAX }
+      if let Operation.Call { symbol, fixed, abi, returnsTwice } = inst.operation {
+        if (returnsTwice || fixed != USIZE_MAX || inst.operandCount != 0 || inst.resultCount() != 1
+          || !inst.kind.isAddress() || (abi != USIZE_MAX && (f.callAbi(abi).callingConvention != CallingConvention.C
+          || f.callAbi(abi).parameterCount != 0)) || !containsBytes(names, f.symbolName(symbol))) { continue }
+        const result := inst.result
+        if (saved != USIZE_MAX && j - pos <= 16 && sameBytes(f.symbolName(saved), f.symbolName(symbol))) {
+          _ := try f.replaceAllUses(result, value)
+          f.remove(id)
+          count++
+        } else {
+          saved = symbol
+          value = result
+          pos = j
+        }
+      }
+    }
+  }
+  if (count != 0) { f.sweep() }
+  return .Ok(count != 0)
+}
+
+// The Direct backend reads the extents itself. LLVM's stock passes have no use for them.
+fn emitMemberExtents(isLlvm: bool) -> bool {
+  static if (Build.cfg("boundedTail18")) {
+    return true
+  } else {
+    return !isLlvm
+  }
+}
+
+// On x86-64 Linux at LLVM O0, passing the flag through llvm.expect
+// can force a setcc and a second test before a branch. At this point
+// the frontend has already evaluated the operands, including side effects.
+// Drop only the prediction and keep the condition and successors intact.
+fn prepareBranchHints(f: &mut SsaFunction, cfg: &UnitCodegenConfig, target: Id) {
+  if (cfg.backend != UnitBackend.Llvm || cfg.optLevel != Level.O0 || target != Id.X8664UnknownLinuxGnu) { return }
+  for (i := 0usize; i < f.blockCount(); i++) {
+    if (f.block(i).expected != expectNone) { f.setBranchExpectation(i, expectNone) }
+  }
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -2301,6 +2400,45 @@ fn emitUnitWhole(
   // With `-g`, places name a chunk instance; each instance's file is `instanceFiles` (one-based
   // into `opt.llvmFiles`).
   lines := cfg.emitDebug && isLlvm
+  opt.leafMode = isX86Linux && cfg.enableInline && !cfg.emitDebug
+    && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3) ? LeafMode.Full : LeafMode.Disabled
+  stable := Vec<ByteBuf>.new(a)
+  if (!isLlvm && isX86Linux && cfg.enableInline && bodyCache.discardTemplates && !cfg.emitDebug
+    && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+    for (i := 0usize; i < decls.len; i++) {
+      const d := &decls[i]
+      if (!d.isConstFunction || d.kind != DeclKind.Function || d.linkage != Linkage.External
+        || d.isDefined || d.isWeak || d.isReturnsTwice || d.alias != 0
+        || d.asmLabelIdx != NO_ASM_LABEL || !d.ty.isValid()) { continue }
+      const node := declSess.types.node(declSess.types.unqualified(d.ty))
+      if (node.kind != TypeKind.Function || !node.hasPrototype || node.isVariadic || node.params.len() != 0
+        || declSess.types.node(declSess.types.unqualified(node.inner)).kind != TypeKind.Pointer) { continue }
+      const name := idents.spelling(d.name)
+      unique := true
+      for (j := 0usize; j < decls.len; j++) {
+        if (j != i && (decls[j].name == d.name || (decls[j].asmLabelIdx != NO_ASM_LABEL
+          && sameBytes(declSess.getAsmLabel(decls[j].asmLabelIdx), name)))) {
+          unique = false
+          break
+        }
+      }
+      if (unique) { try stable.push(try ByteBuf.fromSlice(a, name)) }
+    }
+  }
+  // A noinline declaration can be in a different unit from the definition.
+  for (i := 0usize; opt.leafMode != LeafMode.Disabled && i < decls.len; i++) {
+    if (decls[i].isNoInline) {
+      // A strong, non-inline definition in this unit cannot resolve to
+      // another object. Exclude every definition from relaxation but
+      // still allow calls to eligible definitions in other units.
+      if (isLlvm || !decls[i].isDefined || decls[i].isWeak || decls[i].isInline
+        || decls[i].alias != 0 || decls[i].asmLabelIdx != NO_ASM_LABEL) {
+        opt.leafMode = LeafMode.Disabled
+      } else {
+        opt.leafMode = LeafMode.Caller
+      }
+    }
+  }
   instanceFiles := Vec<u64>.new(a)
   if (lines) {
     instances := unit.positionMap.instances.asSlice()
@@ -2365,7 +2503,9 @@ fn emitUnitWhole(
         false,
         hasX86Fma,
         &mut unitFacts,
-        false
+        false,
+        isX86Linux && (!isLlvm || cfg.optLevel == Level.O0),
+        emitMemberExtents(isLlvm) && isX86Linux && !cfg.emitDebug && cfg.optLevel == Level.O2
       )
       if (x86FeatSlice.len > 0) {
         _ := try lowered.function.setFeatures(x86FeatSlice)
@@ -2377,17 +2517,49 @@ fn emitUnitWhole(
         .lowerWideFloatCasts = false,
       }
       _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
+      if (isX86Linux && cfg.hosted) { _ := try ssa_pipeline.hashBytesInBulk(&mut lowered.function, cfg.optLevel, &skipped) }
       // A computed-goto function keeps its one shared dispatch block until
       // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
       if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
+        // A caller need not inherit the callee's private read-only objects.
+        // Fold constant loads while those images are available, before the
+        // inliner hashes the body or copies it into callers.
+        if (!isLlvm && cfg.enableInline && cfg.optLevel.isSpeed() && !bodies[fs.bodyIndex].staticLocals.isEmpty()) {
+          const known := try collectLocalRoObjects(a, lowered.localObjects.asSlice())
+          _ := try ssa_data.foldReadonlyLoads(&mut lowered.function, known.asSlice())
+        }
         _ := try ssa_pipeline.preInlineCleanWithObjects<CDataObject>(&mut lowered.function, cfg.optLevel, &skipped, lowered.localObjects.asSlice())
-      } else {
+      } else if (!isLlvm || !isX86Linux || cfg.optLevel != Level.O0 || ssa_pipeline.promoteForLlvmDebug(&lowered.function)) {
         _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, &skipped, false, false)
       }
+      if (isLlvm && isX86Linux && cfg.optLevel == Level.O0) {
+        _ := try ssa_pipeline.simplifyLlvmDebug(&mut lowered.function)
+        _ := try ssa_pipeline.lowerSmallZeroFills(&mut lowered.function)
+        _ := try ssa_pipeline.forwardLlvmDebugStores(&mut lowered.function)
+        if (try ssa_pipeline.reuseLlvmDebugStep(&mut lowered.function)) {
+          _ := try ssa_verification.verify(a, &lowered.function, "C debug step")
+        }
+        if (try ssa_pipeline.reuseLlvmDebugSubscripts(&mut lowered.function)) {
+          _ := try ssa_verification.verify(a, &lowered.function, "C debug subscripts")
+        }
+      }
+      // Keep user-specified instructions outside the linker contract.
+      if (opt.leafMode != LeafMode.Disabled) {
+        for (i := 0usize; i < lowered.function.instructionCount(); i++) {
+          if let Operation.InlineAsm { .. } = lowered.function.instructionRef(i).operation {
+            opt.leafMode = LeafMode.Disabled
+            break
+          }
+        }
+      }
+      prepareBranchHints(&mut lowered.function, cfg, targetId)
       attributes := lowered.function.cAttributes
       declInline := decls[@cast<usize>(bodies[fs.bodyIndex].declId)].isInline
       hint := InlineHint.Default
       if ((attributes & attributeNoInline) != 0) {
+        if (opt.leafMode != LeafMode.Caller || !decls[@cast<usize>(bodies[fs.bodyIndex].declId)].isNoInline) {
+          opt.leafMode = LeafMode.Disabled
+        }
         hint = InlineHint.Never
       } else if ((attributes & attributeAlwaysInline) != 0) {
         hint = InlineHint.Always
@@ -2613,7 +2785,16 @@ fn emitUnitWhole(
   }
   const reuse := !isLlvm && cfg.enableInline && !cfg.emitDebug && bodyCache.discardTemplates
     && !bodyCache.disableCache && persist.isEnabled() && (isAarch64 || isX86Linux)
-  const seed := reuse ? OC.prefix(modeHash, isAarch64, cfg.optLevel, cfg.x86Features, fileRoObjects) : ContentHash.stream()
+  seed := reuse ? OC.prefix(modeHash, isAarch64, cfg.optLevel, cfg.x86Features, fileRoObjects) : ContentHash.stream()
+  // The late pass depends on declaration attributes outside the body.
+  if (reuse) {
+    seed.appendWord(@cast<u64>(stable.len()), 8)
+    for (i := 0usize; i < stable.len(); i++) {
+      const name := stable.asSlice()[i].asBytes()
+      seed.appendWord(@cast<u64>(name.len), 8)
+      seed.appendStr(name)
+    }
+  }
   emitFailed := false
   ci: usize = 0
   while (ci < n) {
@@ -2639,7 +2820,18 @@ fn emitUnitWhole(
 
     if (isLlvm) {
       if (cfg.enableInline) {
-        _ := try ssa_pipeline.prepare(&mut cand.function, Level.O0, &skipped, false, false)
+        const reader := isX86Linux && cfg.optLevel.isSpeed() && ssa_pipeline.byteReader(&cand.function)
+        _ := try ssa_pipeline.prepare(&mut cand.function, reader ? cfg.optLevel : Level.O0, &skipped, false, false)
+        if (isX86Linux && !cfg.emitDebug && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          _ := try ssa_threading.threadDispatch(&mut cand.function)
+          ssa_pipeline.addBooleanShift(&mut cand.function)
+          cand.function.moderateUpdateHints = true
+          cand.function.predictState = true
+          cand.function.keepIndexedBranch = true
+          cand.function.reservePredicates = opt.leafMode != LeafMode.Disabled
+          ssa_pipeline.hintFloatGuards(&mut cand.function)
+          ssa_pipeline.hintUpdateGuard(&mut cand.function)
+        }
       }
       li: usize = 0
       lobjs := info.localObjects.asSlice()
@@ -2797,6 +2989,10 @@ fn emitUnitWhole(
           localRo.asSlice(),
           isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables)
         )
+        if (try reuseConstPointers(&mut cand.function, stable.asSlice())) {
+          _ := try ssa_verification.verify(a, &cand.function, "C const pointer reuse")
+        }
+        if (isX86Linux && !cfg.emitDebug && cfg.optLevel == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function) }
         while (tables.len() != 0) {
           if let .Some(data) = tables.pop() {
             const size := @cast<u64>(data.image.len())
@@ -3347,7 +3543,9 @@ fn emitSingleDirectBodyMiss(
     cfg.emitDebug && optLevel == Level.O0,
     hasX86Fma,
     unitFacts,
-    cfg.emitDebug && isX86Linux
+    cfg.emitDebug && isX86Linux,
+    isX86Linux && optLevel == Level.O0,
+    false
   )
   if (x86FeatSlice.len > 0) {
     _ := try lowered.function.setFeatures(x86FeatSlice)
@@ -3370,6 +3568,7 @@ fn emitSingleDirectBodyMiss(
     .lowerWideFloatCasts = false,
   }
   _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
+  if (isX86Linux && cfg.hosted) { _ := try ssa_pipeline.hashBytesInBulk(&mut lowered.function, optLevel, skipped) }
   localRo := (optLevel != Level.O0)
   ? try collectLocalRoObjects(a, lowered.localObjects.asSlice())
   : Vec<DataObject>.new(a)
@@ -3679,6 +3878,29 @@ fn emitUnitDirectBodies(
     fi = fi + 1
   }
   return .Ok(emitFailed)
+}
+
+// Defines the bulk FNV-1a routine, private to this unit, when one of its functions calls it.
+fn addByteHash(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localSymbols: &mut LocalNames) -> Result<bool, AllocError> {
+  const staged := opt.llvmFunctions.asSlice()
+  for (i: usize = 0; i < staged.len; i++) {
+    if (!x86_fnv1a.calls(&staged[i].function)) { continue }
+    try localSymbols.add(a, x86_fnv1a.name())
+    try localSymbols.add(a, x86_fnv1a.stateName())
+    try opt.llvmFunctions.push(LoweredFunction { .function = try x86_fnv1a.definition(a), .exported = ByteBuf.new(a) })
+    try opt.llvmObjects.push(try x86_fnv1a.state(a))
+    return .Ok(true)
+  }
+  const direct := frag.functions.asSlice()
+  for (i: usize = 0; i < direct.len; i++) {
+    if (!x86_fnv1a.named(direct[i].symbols.asSlice())) { continue }
+    try localSymbols.add(a, x86_fnv1a.name())
+    try localSymbols.add(a, x86_fnv1a.stateName())
+    try frag.functions.push(try x86_fnv1a.function(a))
+    try frag.objects.push(try x86_fnv1a.stateObject(a))
+    return .Ok(true)
+  }
+  return .Ok(false)
 }
 
 fn buildUnitDwarfIfNeeded(
@@ -4189,6 +4411,7 @@ pub fn compileLinkedUnit(
     )
   }
 
+  if (isX86Linux && !emitFailed) { _ := try addByteHash(a, &mut opt, &mut x86Frag, &mut localSymbols) }
   auxSlice := auxObjects.asSlice()
   ai: usize = 0
   while (ai < auxSlice.len) {
@@ -4694,22 +4917,35 @@ pub fn hasDebugUnits(units: &[CompiledUnit]) -> bool {
 /// in memory via `driver.elf_link.linkPlain`. With `-g`, the units' debug sections follow the
 /// image (`backend.dwarf_link`).
 /// Consumes each unit's x86 fragment. Debug metadata stays in the unit until the final image is linked.
-pub fn linkX86ElfExecutable(
+pub fn linkX86ElfWithLoads(
   a: AllocRef,
   units: &mut [CompiledUnit],
   nativeInputs: &[NativeLinkInput],
   includeStart: bool,
+  leafLoads: bool,
   gcSections: bool,
 ) -> Result<ByteBuf, CompileUnitError> {
   const withDebug := hasDebugUnits(units)
   merged := X86Fragment.new(a)
   multiTu := units.len > 1 || nativeInputs.len > 0
+  // Avoid moving large tables of owned function bodies as the merged
+  // fragment grows. Each incoming definition is appended exactly once.
+  if (units.len > 1) {
+    functions := 0usize
+    objects := 0usize
+    for (j := 0usize; j < units.len; j++) {
+      functions += units[j].x86Fragment.functions.len()
+      objects += units[j].x86Fragment.objects.len()
+    }
+    _ := try cuMapAllocBool(merged.functions.reserve(functions))
+    _ := try cuMapAllocBool(merged.objects.reserve(objects))
+  }
   i: usize = 0
   while (i < units.len) {
     fragment := replace(&mut units[i].x86Fragment, X86Fragment.new(a))
     if (multiTu) {
       _ := try cuMapAllocBool(
-        qualifyX86LocalSymbols(a, &mut fragment, units[i].localSymbols.asSlice(), i)
+        qualifyX86WithDebug(a, &mut fragment, units[i].localSymbols.asSlice(), i, &mut units[i].dwarfUnit)
       )
     }
     // One unit's weak definition gives way to another unit's definition.
@@ -4720,6 +4956,7 @@ pub fn linkX86ElfExecutable(
     _ := try cuMapAllocBool(x86_helpers.appendAll(a, &mut merged.functions))
   }
   options := ElfLinkOptions.executable(a)
+  options.leafLoads = leafLoads && !withDebug
   _ := try cuMapAllocBool(populateElfLinkOptions(a, &mut options, nativeInputs, includeStart))
   options.gcSections = gcSections
   return match elf_link.linkPlainFragment(a, &mut merged, &options) {
@@ -4742,6 +4979,16 @@ pub fn linkX86ElfExecutable(
     },
     .Err(err) => .Err(cuFromElfError(a, err)),
   }
+}
+
+pub fn linkX86ElfExecutable(
+  a: AllocRef,
+  units: &mut [CompiledUnit],
+  nativeInputs: &[NativeLinkInput],
+  includeStart: bool,
+  gcSections: bool,
+) -> Result<ByteBuf, CompileUnitError> {
+  return linkX86ElfWithLoads(a, units, nativeInputs, includeStart, false, gcSections)
 }
 
 /// Incrementally links or patches compiled x86-64 Linux translation units into `outPath` via
@@ -4796,6 +5043,42 @@ pub fn makeBinaryExecutable(a: AllocRef, pathBytes: &[u8]) -> Result<bool, Alloc
 // ============================================================================
 // Tests
 // ============================================================================
+test "c.compile_unit LLVM O0 drops only x86 Linux branch predictions" {
+  const a := testAlloc()
+  f := expectOk(SsaFunction.make(a, "predict", 64))
+  f.setResult(Kind.flag())
+  flag := expectOk(f.argument(Kind.flag()))
+  entry := expectOk(f.newBlock())
+  yes := expectOk(f.newBlock())
+  no := expectOk(f.newBlock())
+  f.startBlock(entry)
+  _ := expectOk(f.branchExpecting(flag, yes, no, ssaExpectTrue))
+  f.startBlock(yes)
+  one := expectOk(f.flag(true))
+  _ := expectOk(f.ret(one))
+  f.startBlock(no)
+  zero := expectOk(f.flag(false))
+  _ := expectOk(f.ret(zero))
+  _ := expectOk(f.finish())
+
+  direct := UnitCodegenConfig.forLevel(Level.O0)
+  speed := UnitCodegenConfig.llvm(Level.O2)
+  debug := UnitCodegenConfig.llvm(Level.O0)
+  prepareBranchHints(&mut f, &direct, Id.X8664UnknownLinuxGnu)
+  prepareBranchHints(&mut f, &speed, Id.X8664UnknownLinuxGnu)
+  prepareBranchHints(&mut f, &debug, Id.Aarch64AppleDarwin)
+  expectEqual(f.block(entry).expected, ssaExpectTrue)
+  prepareBranchHints(&mut f, &debug, Id.X8664UnknownLinuxGnu)
+  expectEqual(f.block(entry).expected, expectNone)
+  f.setBranchExpectation(entry, ssaExpectFalse)
+  prepareBranchHints(&mut f, &debug, Id.X8664UnknownLinuxGnu)
+  expectEqual(f.block(entry).expected, expectNone)
+  expectEqual(f.block(entry).value, flag)
+  expectEqual(f.block(entry).edges.at(0).block, yes)
+  expectEqual(f.block(entry).edges.at(1).block, no)
+  expectTrue(expectOk(ssa_verification.verify(a, &f, "branch hints")))
+}
+
 test "c.compile_unit config mapping, content symbols, and complex div helper SSA" {
   a := testAlloc()
   expectEqual(ssaOptLevel(CcOptLevel.O0), Level.O0)
@@ -4827,6 +5110,75 @@ test "c.compile_unit config mapping, content symbols, and complex div helper SSA
   expectEqual(divFn.blockCount(), 3usize)
   verStage: &[u8] = "test-complex-div"
   expectTrue(expectOk(ssa_verification.verify(a, &divFn, verStage)))
+}
+
+test "c.compile_unit reads two boxes together only when their arrays cannot be short" {
+  const a := testAlloc()
+  const target := CTarget.forId(Id.X8664UnknownLinuxGnu)
+  const mode := LanguageMode.defaultMode()
+  const paths := SearchPaths.make(a)
+  const policy := WarningPolicy.defaultPolicy(a)
+  const path: &[u8] = "/virtual/boxes.c"
+  const code: &[u8] =
+  "static int hit(const Box *b, const double *o, const double *d, const double *inv, double end, double *at) {\n"
+  "  double near = 1e-9, far = end * 1.000000001;\n"
+  "  for (int a = 0; a < 3; a++) {\n"
+  "    if (d[a] == 0.0) { if (o[a] < b->lo[a] || o[a] > b->hi[a]) return 0; continue; }\n"
+  "    double t = (b->lo[a] - o[a]) * inv[a], u = (b->hi[a] - o[a]) * inv[a];\n"
+  "    if (t > u) { double x = t; t = u; u = x; }\n"
+  "    u = u * 1.000000001;\n"
+  "    if (t > near) near = t;\n"
+  "    if (u < far) far = u;\n"
+  "    if (near > far) return 0;\n"
+  "  }\n"
+  "  *at = near;\n"
+  "  return 1;\n"
+  "}\n"
+  "int walk(const Box *boxes, unsigned *stack, const unsigned *kids, const double *o, const double *d, double end) {\n"
+  "  double inv[3], x;\n"
+  "  int count = 0; unsigned long top = 0;\n"
+  "  for (int a = 0; a < 3; a++) inv[a] = d[a] != 0.0 ? 1.0 / d[a] : 0.0;\n"
+  "  if (hit(&boxes[0], o, d, inv, end, &x)) stack[top++] = 0;\n"
+  "  while (top > 0) {\n"
+  "    unsigned i = stack[--top], l = i + 1, r = kids[i];\n"
+  "    count++;\n"
+  "    if (r == 0) continue;\n"
+  "    double m, n; int p = hit(&boxes[l], o, d, inv, end, &m), q = hit(&boxes[r], o, d, inv, end, &n);\n"
+  "    if (p && q) { stack[top] = m < n ? r : l; stack[top + 1] = m < n ? l : r; top += 2; }\n"
+  "    else if (p) stack[top++] = l;\n"
+  "    else if (q) stack[top++] = r;\n"
+  "  }\n"
+  "  return count;\n"
+  "}\n"
+  for (last := 0usize; last < 2; last++) {
+    session := expectOk(PP.PpSession.make(a, Tok.dialectFromMode(mode), true, false))
+    // The second round has no member after `hi`, which may then have fewer elements in memory.
+    text := expectOk(ByteBuf.fromStr(a, "typedef struct { double lo[3], hi[3];"))
+    _ := expectOk(text.pushStr(last == 0 ? " unsigned next; } Box;\n" : " } Box;\n"))
+    _ := expectOk(text.pushBytes(code))
+    _ := expectOk(session.sources.addVirtual(path, text.asBytes(), session.dialect, &mut session.tokenFiles, &mut session.idents))
+    const none: &[u8] = ""
+    const unit := expectOk(PP.preprocessUnit(&mut session, &paths, none, path))
+    decls := expectOk(DeclSession.make(a, false))
+    bodies := expectOk(BodyCacheStore.make(a, false))
+    diagnostics := Vec<ResolvedDiagnostic>.new(a)
+    const built := expectOk(compileUnit(
+      a, &unit, mode, &target, false, Level.O2, ContentHash.of("boxes"), &mut decls, &mut bodies,
+      &session.chunkPool, &session.embedPool, &session.idents, &policy, &mut diagnostics
+      ))
+    expectFalse(built.hasErrors)
+    // `minpd` is `66 [REX] 0F 5D`.
+    packed := false
+    for (i := 0usize; i < built.x86Fragment.functions.len(); i++) {
+      const bytes := built.x86Fragment.functions.asSlice()[i].code.asBytes()
+      for (j := 2usize; j + 1 < bytes.len; j++) {
+        if (bytes[j] == 0x0F && bytes[j + 1] == 0x5D && (bytes[j - 1] == 0x66 || (bytes[j - 2] == 0x66 && bytes[j - 1] >> 4 == 4))) {
+          packed = true
+        }
+      }
+    }
+    expectTrue(packed == (last == 0))
+  }
 }
 
 test "c.compile_unit end-to-end compile, BodyCache warm hit, object pack, and host ELF64 execution" {
