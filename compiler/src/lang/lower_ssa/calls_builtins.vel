@@ -21,6 +21,7 @@ import backend.ssa_function {
   ParameterAbi,
   Extreme,
   Predicate,
+  Reduction,
   none,
 }
 import c.embed { EmbedPool, EmbedRun }
@@ -2465,6 +2466,13 @@ fn lowerBuiltinMisc(
 /// operations read `n` lanes at `a` and at `b` and write `n` results at `dst`, all of one lane
 /// type; shift counts must be below the lane width (the caller checks). Conversions read the first
 /// `n` lanes of `a` and write `n` lanes of `dst`'s type (`b` is ignored).
+///
+/// The rest move whole vectors, of integers or floats, and also ignore `b`. `SIMD_COPY` copies the
+/// lanes of `a`, `SIMD_CAST` its bytes, `SIMD_SPLAT` the single lane at `a` to every lane of `dst`,
+/// and `SIMD_ANY` writes the bitwise or of all lanes of `a` to the single lane at `dst`.
+/// `SIMD_WIDEN_LOW` and `SIMD_WIDEN_HIGH` zero-extend one half of the lanes of `a` to twice the
+/// width, the `SIGNED` ones sign-extend it, and `SIMD_NARROW` keeps the low half of every lane of
+/// `a` and then of `b`.
 const SIMD_ADD: u64 = 0
 const SIMD_SUB: u64 = 1
 const SIMD_MUL: u64 = 2
@@ -2481,13 +2489,22 @@ const SIMD_SMAX: u64 = 12
 const SIMD_ZEXT: u64 = 16
 const SIMD_SEXT: u64 = 17
 const SIMD_TRUNC: u64 = 18
+const SIMD_COPY: u64 = 19
+const SIMD_CAST: u64 = 20
+const SIMD_SPLAT: u64 = 21
+const SIMD_ANY: u64 = 22
+const SIMD_WIDEN_LOW: u64 = 23
+const SIMD_WIDEN_HIGH: u64 = 24
+const SIMD_WIDEN_LOW_SIGNED: u64 = 25
+const SIMD_WIDEN_HIGH_SIGNED: u64 = 26
+const SIMD_NARROW: u64 = 27
 
 struct SimdOperand {
   lane: Kind,
   count: usize,
 }
 
-/// The lane kind and count of a pointer to a constant-length array of integers.
+/// The lane kind and count of a pointer to a constant-length array of integers or floats.
 fn simdOperand(ctx: &SsaLowerer, ty: TypeId, session: &DeclSession) -> SimdOperand {
   bad := SimdOperand { .lane = Kind.unit(), .count = 0usize }
   const n := session.types.node(session.types.unbrandValue(ty))
@@ -2495,8 +2512,74 @@ fn simdOperand(ctx: &SsaLowerer, ty: TypeId, session: &DeclSession) -> SimdOpera
   const arr := session.types.node(session.types.unbrandValue(session.types.unqualified(n.inner)))
   if (arr.kind != TypeKind.Array || arr.arrayKind != ArrayKind.Constant) { return bad }
   const lane := cTypeToSsaKind(&session.types, arr.inner, &ctx.target)
-  if (!lane.isInteger() || lane.isVector() || lane.bits < 8usize || lane.bits > 64usize) { return bad }
+  if (!(lane.isInteger() || lane.isFloat()) || lane.isVector() || lane.bits < 8usize || lane.bits > 64usize) { return bad }
   return SimdOperand { .lane = lane, .count = @cast<usize>(arr.arrayLen) }
+}
+
+/// Lowers `SIMD_WIDEN_LOW` to `SIMD_NARROW`, between vectors of one size whose lanes differ by a
+/// factor of two, as shuffles of whole vectors. False if the shapes do not fit.
+fn lowerSimdResize(ctx: &mut SsaLowerer, op: u64, d: SimdOperand, x: SimdOperand, y: SimdOperand, to: u64, from: u64, more: u64) -> Result<bool, AllocError> {
+  const narrow := op == SIMD_NARROW ? d : x
+  const wide := op == SIMD_NARROW ? x : d
+  const n := narrow.count
+  if (!narrow.lane.isInteger() || !wide.lane.isInteger() || n < 4usize || n > 32usize || (n & (n - 1usize)) != 0usize
+    || 2 * wide.count != n || wide.lane.bits != 2 * narrow.lane.bits || n * narrow.lane.bits > 256usize) { return .Ok(false) }
+  const thin := Kind.vector(narrow.lane, n)
+  const thick := Kind.vector(wide.lane, wide.count)
+  picks: [32]u64 = {}
+  if (op == SIMD_NARROW) {
+    if (!y.lane.equals(x.lane) || y.count != x.count) { return .Ok(false) }
+    for (i: usize = 0; i < n; i++) picks[i] = @cast<u64>(2 * i)
+    const one := try ctx.f.load(thick, from, 0, wide.lane.bits / 8usize)
+    const two := try ctx.f.load(thick, more, 0, wide.lane.bits / 8usize)
+    const low := try ctx.f.cast(Cast.Bitcast, one, thin)
+    const high := try ctx.f.cast(Cast.Bitcast, two, thin)
+    const kept := try ctx.f.shuffle(low, high, picks[0..n])
+    _ := try ctx.f.store(kept, to, 0, narrow.lane.bits / 8usize)
+    return .Ok(true)
+  }
+  const isSigned := op == SIMD_WIDEN_LOW_SIGNED || op == SIMD_WIDEN_HIGH_SIGNED
+  const first: usize = op == SIMD_WIDEN_HIGH || op == SIMD_WIDEN_HIGH_SIGNED ? n / 2 : 0
+  for (i: usize = 0; i < n; i++) picks[i] = @cast<u64>(first + i / 2 + (i % 2) * n)
+  const value := try ctx.f.load(thin, from, 0, narrow.lane.bits / 8usize)
+  zero := value
+  // The lane itself above its copy, shifted down, leaves its sign.
+  if (!isSigned) { zero = try ctx.f.constant(thin, 0) }
+  const spread := try ctx.f.shuffle(value, zero, picks[0..n])
+  result := try ctx.f.cast(Cast.Bitcast, spread, thick)
+  if (isSigned) {
+    const by := try ctx.f.constant(thick, @cast<u64>(narrow.lane.bits))
+    result = try ctx.f.binary(Binary.AShr, result, by)
+  }
+  _ := try ctx.f.store(result, to, 0, wide.lane.bits / 8usize)
+  return .Ok(true)
+}
+
+/// Lowers the operations of `@simd` that move whole vectors. False if the shapes do not fit.
+fn lowerSimdMove(ctx: &mut SsaLowerer, op: u64, d: SimdOperand, x: SimdOperand, to: u64, from: u64) -> Result<bool, AllocError> {
+  const wide := op == SIMD_ANY ? x : d
+  const lanes := wide.count
+  if (lanes < 2usize || lanes > 32usize || (lanes & (lanes - 1usize)) != 0usize || lanes * wide.lane.bits > 256usize) { return .Ok(false) }
+  const align := d.lane.bits / 8usize
+  if (op == SIMD_SPLAT) {
+    if (x.count != 1usize || !x.lane.equals(d.lane)) { return .Ok(false) }
+    const one := try ctx.f.load(x.lane, from, 0, align)
+    const every := try ctx.f.splat(one, lanes)
+    _ := try ctx.f.store(every, to, 0, align)
+    return .Ok(true)
+  }
+  if (op == SIMD_ANY) {
+    if (d.count != 1usize || !x.lane.equals(d.lane) || !d.lane.isInteger()) { return .Ok(false) }
+    const all := try ctx.f.load(Kind.vector(x.lane, lanes), from, 0, align)
+    const bits := try ctx.f.reduce(Reduction.Or, all, none())
+    _ := try ctx.f.store(bits, to, 0, align)
+    return .Ok(true)
+  }
+  if (x.lane.isUnit() || x.count * x.lane.bits != lanes * d.lane.bits || (op == SIMD_COPY && !x.lane.equals(d.lane))) { return .Ok(false) }
+  value := try ctx.f.load(Kind.vector(x.lane, x.count), from, 0, x.lane.bits / 8usize)
+  if (!x.lane.equals(d.lane)) { value = try ctx.f.cast(Cast.Bitcast, value, Kind.vector(d.lane, lanes)) }
+  _ := try ctx.f.store(value, to, 0, align)
+  return .Ok(true)
 }
 
 /// Lowers `@simd(op, dst, a, b)` to one vector load per operand, one SSA vector operation and one
@@ -2519,6 +2602,14 @@ fn lowerBuiltinSimd(
   const d := simdOperand(ctx, tSlice[1], session)
   const x := simdOperand(ctx, tSlice[2], session)
   const y := simdOperand(ctx, tSlice[3], session)
+  if (op >= SIMD_COPY && op <= SIMD_ANY) {
+    if (!(try lowerSimdMove(ctx, op, d, x, vSlice[1], vSlice[2]))) { try ctx.f.trap() }
+    return .Ok(none())
+  }
+  if (op >= SIMD_WIDEN_LOW && op <= SIMD_NARROW) {
+    if (!(try lowerSimdResize(ctx, op, d, x, y, vSlice[1], vSlice[2], vSlice[3]))) { try ctx.f.trap() }
+    return .Ok(none())
+  }
   const lanes := d.count
   const shapeOk := lanes >= 2usize && lanes <= 32usize && (lanes & (lanes - 1usize)) == 0usize
     && d.lane.isInteger() && x.lane.isInteger() && x.count >= lanes
