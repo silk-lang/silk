@@ -24,6 +24,7 @@ import backend.ssa_function {
   Value,
   none,
 }
+import backend.x86_updates { NO_CONDITION, Update, conditionOf, negated }
 import backend.x86_frame.types {
   FramePlan,
   PlanState,
@@ -1012,6 +1013,40 @@ fn foldSelectCond(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanSta
   }
 }
 
+// Has a select whose condition is the flag of the `Overflow` just before it, and used nowhere else,
+// read it from the flags the instruction leaves.
+fn foldOverflowSelect(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
+  for (b: usize = 0; b < st.blockCount; b++) {
+    const insts := function.block(b).instructions.asSlice()
+    flag := ~0u64
+    for (i: usize = 0; i < insts.len; i++) {
+      const inst := function.instructionRef(insts[i])
+      if (inst.removed) { continue }
+      match inst.operation {
+        Operation.SlotStart { .. } | Operation.SlotEnd { .. } => { continue },
+        Operation.Overflow { .. } => {
+          const bits := inst.kind.bits
+          flag = inst.result + 1
+          if (inst.kind.isVector() || (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+            || plan.valueUses.asSlice()[@cast<usize>(flag)] != 1 || at(plan.fusedBranchCond.asSlice(), @cast<usize>(flag)) != 0) { flag = ~0u64 }
+          continue
+        },
+        Operation.Select => {
+          const ops := function.operandsOf(insts[i])
+          if (flag != ~0u64 && ops[0] == flag && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+            && at(plan.fusedBranchCond.asSlice(), @cast<usize>(inst.result)) == 0
+            && canLoadGpNoFlags(function, ops[1]) && canLoadGpNoFlags(function, ops[2])) {
+            plan.fusedSelectCond.asMutSlice()[@cast<usize>(flag)] = 1
+            st.valNoReg.asMutSlice()[@cast<usize>(flag)] = 1
+          }
+        },
+        _ => {},
+      }
+      flag = ~0u64
+    }
+  }
+}
+
 /// Folds single-use same-block `t = And(x, 0x80)` feeding `Compare.{Ne,Eq}(t, 0)` -> `Select(cmp, C, 0)`
 /// (or `Select(cmp, 0, C)`) into `fusedNot[t] = 5` for 3-insn branchless `xtime`.
 fn foldXtimeSelect(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
@@ -1150,6 +1185,29 @@ fn foldXtimeSelect(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanSt
   }
 }
 
+// Whether `test` reads `value`.
+fn isOperand(function: &SsaFunction, test: usize, value: u64) -> bool {
+  const ops := function.operandsOf(test)
+  return ops[0] == value || ops[1] == value
+}
+
+// Whether nothing after `position` of `insts` makes code but the block's comparison `test`, and what
+// it alone reads.
+fn endsWith(function: &SsaFunction, uses: &[usize], insts: &[usize], position: usize, test: usize) -> bool {
+  for (i := position + 1; i < insts.len; i++) {
+    const inst := function.instructionRef(insts[i])
+    if (inst.removed || insts[i] == test) { continue }
+    match inst.operation {
+      Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {},
+      _ => {
+        if (inst.result == none() || function.operandsOf(test)[1] != inst.result || negated(function, inst.result) == none()
+          || uses[@cast<usize>(inst.result)] != 1) { return false }
+      },
+    }
+  }
+  return true
+}
+
 /// Detects same-block memory read-modify-write (`v = Load(addr); r = Binary(v, rhs); Store(r, addr)`)
 /// for non-volatile 8/16/32/64-bit `Add`/`Sub`/`And`/`Or`/`Xor` (including promoted byte and word RMW).
 fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
@@ -1183,6 +1241,12 @@ fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
     const blk := &blocksPool[b]
     const insts := blk.instructions.asSlice()
     const entryPt := bStart[b]
+    // The comparison that the block's branch makes itself.
+    test := USIZE_MAX
+    if (blk.exit == BlockExit.Branch && at(plan.fusedBranchCond.asSlice(), @cast<usize>(blk.value)) == 1 && valUsesSlice[@cast<usize>(blk.value)] == 1) {
+      test = function.producerOf(blk.value)
+      if (test != USIZE_MAX && instsPool[test].block != b) { test = USIZE_MAX }
+    }
     q: usize = 0
     while (q < insts.len) {
       const sId := insts[q]
@@ -1200,7 +1264,7 @@ fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
               && !rKind.isFloat()
               && (rKind.bits == 8 || rKind.bits == 16 || rKind.bits == 32 || rKind.bits == 64)
               && rIdx < valueCount
-              && valUsesSlice[rIdx] == 1
+              && (valUsesSlice[rIdx] == 1 || (valUsesSlice[rIdx] == 2 && test != USIZE_MAX))
               && valDefBlockSlice[rIdx] == b
               && foldedKindRmw[rIdx] == 0
               && fusedNotSlicePre[rIdx] == 0
@@ -1302,6 +1366,13 @@ fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
                           }
                           const lIdx := @cast<usize>(lv)
                           const rhsIsConst := valsPool[@cast<usize>(rhsVal)].definition == Definition.Const
+                          // The block's branch may test what the instruction in memory computes.
+                          tested := false
+                          if (test != USIZE_MAX) {
+                            const update := Update { .operation = binOp, .made = rVal, .old = isPromotedRmw ? noVal : lv, .other = rhsVal }
+                            tested = conditionOf(function, &update, test) != NO_CONDITION && endsWith(function, valUsesSlice, insts, q, test)
+                          }
+                          const ofNew := tested && isOperand(function, test, rVal)
                           const rhsOk := rhsIsConst
                             || (
                             @cast<usize>(rhsVal) < valueCount
@@ -1313,7 +1384,8 @@ fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
                             lvOk
                             && rhsOk
                             && lIdx < valueCount
-                            && valUsesSlice[lIdx] == 1
+                            && valUsesSlice[lIdx] == (tested && !ofNew ? 2usize : 1usize)
+                            && valUsesSlice[rIdx] == (ofNew ? 2usize : 1usize)
                             && valDefBlockSlice[lIdx] == b
                             && fusedNotSlicePre[lIdx] == 0
                             && foldedRmwMut[lIdx] == 0
@@ -1377,6 +1449,14 @@ fn foldRmw(function: &SsaFunction, plan: &mut FramePlan, st: &mut PlanState) {
                                           && storePt > valIvMutRmw[rhsIdx].end
                                         ) {
                                           valIvMutRmw[rhsIdx].end = storePt
+                                        }
+                                      }
+                                      if (tested) {
+                                        foldedRmwMut[@cast<usize>(blk.value)] = 5
+                                        const negative := function.operandsOf(test)[1]
+                                        if (negated(function, negative) == rhsVal && valUsesSlice[@cast<usize>(negative)] == 1) {
+                                          foldedRmwMut[@cast<usize>(negative)] = 3
+                                          noRegRmwMut[@cast<usize>(negative)] = 1
                                         }
                                       }
                                       foldedRmwMut[lIdx] = 1
@@ -4788,6 +4868,7 @@ pub fn foldPostLiveness(
   const isOpt := plan.level.isOptimized()
   if (isOpt) {
     foldSelectCond(function, plan, st)
+    foldOverflowSelect(function, plan, st)
     foldXtimeSelect(function, plan, st)
     foldRmw(function, plan, st)
     try foldMulPairs(function, plan, st)
