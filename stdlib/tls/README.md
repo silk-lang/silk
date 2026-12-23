@@ -72,6 +72,35 @@ With a local `localhost` certificate trusted by `ca.pem`, try the server from an
 openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname localhost -verify_return_error -CAfile ca.pem -alpn greeting/1 -quiet
 ```
 
+## Event loops
+
+`Client.begin(socket, host)` and `server.begin(socket)` prepare a stream without socket I/O. `Client.beginWithOptions` and `server.beginWithAlpn` take the same arguments as their blocking counterparts and apply the same checks. The TCP connection must be established. A client may read its trust files at this point.
+
+Drive the stream with `advance`, `tryRead`, `tryWrite`, `tryWriteVectored` and `tryShutdown`. They never wait, never read the clock and ignore the socket timeouts. Each reports `WantsRead` or `WantsWrite` when the loop has to wait until the descriptor `stream.socket().fd()` is ready. The loop also enforces deadlines, by dropping the stream.
+
+```vel
+import std.tls { Stream, Transfer, TlsError }
+
+// Returns what to wait for before the next call, or Closed.
+fn drain(stream: &mut Stream, take: fn(&[u8])) -> Result<Transfer, TlsError> {
+  buf: [16384]u8 = {}
+  while (true) {
+    outcome := try stream.tryRead(buf[..])
+    match outcome {
+      .Done(n) => take(buf[..n]),
+      _ => { return .Ok(outcome) },
+    }
+  }
+}
+```
+
+- `advance` returns `Done` once the handshake and all verification are complete. Until then `negotiatedProtocol` returns `None` and `peerSha256` an error. Transfers complete the handshake first, so calling `advance` is only necessary to learn the protocol before them.
+- One readiness event can deliver several records. Read until `WantsRead`. To stop earlier, check `buffered()`, which is true while input that was taken from the socket is still unread. `pending()` counts the bytes that are already decrypted.
+- `tryWrite` returns `Done(n)` for the bytes that have left the stream. The next write must continue with the bytes after them and may add more. They can come from another address, but must not change, since part of them may already be encrypted and sent. `tryShutdown` returns `Truncated` until such a write is complete.
+- `Closed` means that the peer sent close notification. The end of the TCP stream without it is the error `Truncated`. Every error is final.
+
+Blocking calls work on the same stream and wait for the socket as usual.
+
 ## Protocol negotiation
 
 `Client.connectWithAlpn(socket, host, protocols)` and `server.acceptWithAlpn(socket, protocols)` accept a slice of opaque protocol names. An empty slice disables ALPN. Each name is 1–255 bytes. The encoded list, including one length byte per name, may occupy up to 1024 bytes. Invalid local lists return `InvalidProtocol`.
@@ -104,4 +133,4 @@ Chain validation authenticates certificates. Applications still decide which ide
 
 `Stream` names the same owned stream type as `Client`. Use the standard Reader and Writer interfaces or call `read` and `write` directly. Handle short transfers. One `write` accepts at most 1 MiB and returns once all accepted bytes have been passed to the socket. Each `write` produces at least one record, so gather small pieces first. A zero-byte read for a nonempty buffer requires peer close notification. Call `shutdown` to send a close notification. Drop releases the underlying socket without blocking, even on handshake failure. Discard a failed stream, including on timeout.
 
-The synchronous binding currently has one identity per server context and no revocation checking or automatic certificate rotation. It has not undergone independent security review.
+The binding currently has one identity per server context and no revocation checking or automatic certificate rotation. It has not undergone independent security review.
