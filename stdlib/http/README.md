@@ -133,6 +133,87 @@ Call `reply` exactly once for each request. For HEAD, supply the representation 
 
 For custom admission logic, call `RequestReader.begin` and inspect `pending.head()`. Only after accepting a request with a continue expectation, call `message.writeContinue` and then `pending.finish(stream, maxBody)`. For other accepted requests call `finish` directly. Rejecting an upload without consuming it requires closing the connection.
 
+## Event-loop server
+
+Use [std.http.serve](serve.vel) to serve many connections per thread. One port accepts HTTP/1.1, WebSocket upgrades and cleartext HTTP/2 from clients that start with it.
+
+```vel
+import std.http.serve { Handler, Header, HttpError, Options, Request, Response, Server, Stop }
+import std.mem.allocator { SyncAllocRef }
+import std.net { Endpoint }
+import std.text
+
+struct Hello {}
+
+impl Handler for Hello {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    fields: [1]Header = { { "Content-Type", "text/plain" } }
+    if (text.eq(request.path(), "/echo")) {
+      return response.send(200, "OK", fields[..], request.body())
+    }
+    return response.send(200, "OK", fields[..], "hello")
+  }
+}
+
+fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
+  server := match Server.bind(a, Endpoint.loopback(8080), 1, Options.defaults()) {
+    .Ok(s) => s,
+    .Err(_) => { return false },
+  }
+  hello: Hello = {}
+  return match server.run(&mut hello, stop) { .Ok(_) => true, .Err(_) => false, }
+}
+```
+
+- `run` serves on the calling thread. For several threads, pass their number to `bind` and give `runWorkers` a slice with one handler per thread. A handler stays on its thread, so it needs no locks for what it owns. Linux spreads connections over the threads by itself. Elsewhere the threads share one listener.
+- **A handler must not block.** It holds up every other connection of its thread, so leave slow work to threads of your own service or serve it with [std.http.server](server.vel).
+- `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
+- Send exactly one reply. A handler that returns without one causes status 500 and ends the connection. The field rules of `sendResponse` apply, and HEAD works as in the HTTP/1.1 server above. The server adds Content-Length and, unless `options.date` is false or you supply one, Date.
+- `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
+- To stop, call `request()` on the `Stop` from any thread. The server closes its listeners, answers the requests that have begun, and returns within `options.stopMs`.
+
+`Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
+
+### WebSocket on the event loop
+
+Implement `SocketHandler` instead of `Handler` and call `runSockets` or `runSocketWorkers`. `handle` answers requests as before and accepts a socket with `response.upgrade(request, protocol, tag)`. Check the origin and credentials first. `opened`, `message` and `closed` then follow for that socket.
+
+```vel
+import std.http.serve { HttpError, Opcode, Request, Response, Socket, SocketHandler }
+import std.collections { Vec }
+
+struct Room {
+  members: Vec<u64>,
+}
+
+impl SocketHandler for Room {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    return response.upgrade(request, "", 0)
+  }
+  fn opened(self: &mut Self, socket: &mut Socket) { _ := self.members.push(socket.id()) }
+  fn message(self: &mut Self, socket: &mut Socket, op: Opcode, data: &[u8]) {
+    for (i: usize = 0; i < self.members.len(); i++) _ := socket.sendTo(self.members.asSlice()[i], op, data)
+  }
+  fn closed(self: &mut Self, socket: &mut Socket) {
+    for (i: usize = 0; i < self.members.len(); i++) {
+      if (self.members.asSlice()[i] == socket.id()) {
+        _ := self.members.swapRemove(i)
+        return
+      }
+    }
+  }
+}
+```
+
+- Messages arrive whole, up to `options.maxMessage`. The server answers Ping and Close, sends a Ping after `idleMs` of silence and closes a socket that does not react within `headMs`.
+- `send` queues a frame for this socket. `sendTo` reaches another socket of the same thread by its `id()`. A receiver that falls behind by more than `options.maxBacklog` is disconnected. Sockets of other threads are out of reach.
+- `socket.tag` is a number of your own that stays with the socket. `close(code, reason)` starts the closing handshake.
+- There is no compression.
+
+### HTTP/2 on the event loop
+
+The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. A body that exceeds `maxBody` resets its stream, and all unfinished bodies of a connection together may take four times `maxBody`. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+
 ## WebSocket
 
 ### Buffered client
