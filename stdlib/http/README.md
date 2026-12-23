@@ -66,11 +66,44 @@ fn fetch(a: AllocRef, address: str) -> Result<http.Message, http.HttpError> {
 Use `https.pool(a, options, limits)` for verified HTTPS. Keep the client alive across calls. Each pool uses one scheme and one trust policy. Requests are synchronous. The default limits retain up to eight idle streams for 30 seconds each, keyed by case-insensitive host name and effective port. Set either limit to zero to disable caching. Expiry runs before acquisition or on `prune()`. Call `clear()` to close idle streams immediately.
 
 - `client.get(address)` and `client.request(method, address, fields, body)` return redirects to the caller. `getFollowing(address, maxRedirects)` follows 301, 302, 303, 307 and 308 for same-origin GETs only. A change of scheme, host or effective port returns `Unsupported`. The client rejects embedded credentials, duplicate Location fields and empty Location values. A missing Location ends the chain. The limit counts redirects after the initial request.
-- The pool discards streams on failure, explicit closure, unfamiliar connection options, HTTP/1.0, EOF framing or unexpected read-ahead. If an idle peer has gone away, the call can fail. The pool never retries a transmitted request. Decide whether a retry is safe for the operation.
+- The pool discards streams on failure, explicit closure, unfamiliar connection options, HTTP/1.0, EOF framing or unexpected read-ahead. The pool never retries a transmitted request. Decide whether a retry is safe for the operation.
+- A plaintext pool checks a connection that has been idle for more than 100 microseconds before it sends anything. One that the peer closed, or on which bytes arrived without a request, is replaced by a new connection. A call can still fail if the peer closes at that very moment. For a pool with another connector, install such a check with `client.checkIdle(silent)`. HTTPS pools have none, so there an idle peer that has gone away makes the call fail.
 - `client.getInto(&mut msg, address)` and `client.requestInto(&mut msg, method, address, fields, body)` store the response in a message made with `Message.new(a)` and reuse its storage. Pass the same message to every call to avoid allocating for each response. The message keeps the capacity of the largest response it has held. After an error it is empty. Copy or `takeBody` anything you need before the next call.
 - The pool sends a request head together with a body of up to about 32 KiB in one write. A longer body takes a second write. The pool remembers the last address, so repeating one skips URL parsing.
 - `http.dialExclusive(host, port, timeoutMs)` is the connector for plaintext pools. It applies the timeout and calls [`useKernelTimeouts`](../net). Use `http.dial` for a stream whose descriptor you share with an event loop.
 - Set bounds on body sizes, network timeouts and allowed destinations before accepting external URLs. A same-origin policy alone does not make an arbitrary initial address safe.
+
+## Many requests at once
+
+[std.http.multi](multi.vel) runs many plaintext HTTP/1.1 requests from one thread over reused connections.
+
+```vel
+import std.http as http { HttpError }
+import std.http.multi { Completion, Limits, Multi }
+import std.mem.allocator { AllocRef }
+
+fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
+  client := try Multi.new(a, Limits.defaults())
+  for (i: usize = 0; i < addresses.len; i++) _ := try client.get(addresses[i], @cast<u64>(i))
+  done := Completion.new(a)
+  count: usize = 0
+  while (client.next(&mut done, -1)) {
+    match done.head() {
+      .Ok(info) => { if (info.status == 200) count++ },
+      .Err(_) => {},
+    }
+  }
+  return .Ok(count)
+}
+```
+
+- `submit(method, address, fields, body, token)` starts a request and `get(address, token)` is short for a GET. Both copy what they still need and return without waiting for the peer. An error from them means that nothing was sent. An `https` address returns `Unsupported`.
+- `next(&mut done, waitMs)` waits for the next request to complete or fail. The order is that of completion. `done.token` is the value you gave to `submit`, `done.head()` returns the error of a failed request, and `done.response` holds the whole response. Pass the same `Completion` each time to reuse its storage. `next` returns false when nothing is pending or `waitMs` has passed. You can submit further requests between calls. The network makes progress only inside `next`.
+- `submit` returns a ticket. `cancel(ticket)` gives up the request and closes its connection. It returns false if `next` has already reported the request.
+- `Limits.perHost` caps the connections to one host name and port. Further requests wait in line, without a bound, so check `pending()` before you submit more. `maxIdle` and `idleMs` control reuse. `timeoutMs` covers the time from `submit` to the complete response, including the wait in line. `connectMs` applies to each address. `maxBody` limits each decoded body.
+- Connections are reused under the rules of the pool above, including its check of idle ones. A request that fails after a part of it was sent is never sent again.
+- System DNS lookup blocks the thread. Its result serves new connections to the same host for 5 seconds.
+- A `Multi` belongs to one thread at a time. Use one for each thread to spread the load.
 
 ## Serve a connection
 

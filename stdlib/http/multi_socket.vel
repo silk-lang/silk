@@ -1,0 +1,265 @@
+// Nonblocking client sockets and their readiness, for std.http.multi. Uses
+// epoll on Linux and poll elsewhere.
+import std.net.address { Endpoint }
+import std.net.native { SockAddr, AF_INET, AF_INET6 }
+import std.net.winsock as ws
+import std.os.fs as fs
+import std.os.thread as os { PollFd, EpollEventBuf }
+import std.io { Reader, IoError }
+import std.io.error { mapErrno }
+import std.collections { Vec }
+import std.mem.allocator { AllocRef }
+import std.testing.observe as observe
+
+const STREAM: i32 = 1
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+// The configuration selects the portable loop on Linux, to try it there.
+const EPOLL: bool = Target.os == TargetOs.Linux && !Build.cfg("multiPoll")
+const BATCH: usize = 128
+
+static if (Target.os == TargetOs.Linux) {
+  const SOL_SOCKET: i32 = 1
+  const SO_ERROR: i32 = 4
+  const MSG_NOSIGNAL: i32 = 16384
+  const EINPROGRESS: i32 = 115
+  const SOCK_FLAGS: i32 = 524288 | 2048 // SOCK_CLOEXEC | SOCK_NONBLOCK
+} else static if (Target.os == TargetOs.Darwin) {
+  const SOL_SOCKET: i32 = 65535
+  const SO_ERROR: i32 = 4103
+  const SO_NOSIGPIPE: i32 = 4130
+  const MSG_NOSIGNAL: i32 = 0
+  const EINPROGRESS: i32 = 36
+  const SOCK_FLAGS: i32 = 0
+} else static if (Target.os == TargetOs.Windows) {
+  const SOL_SOCKET: i32 = 0xFFFF
+  const SO_ERROR: i32 = 0x1007
+  const MSG_NOSIGNAL: i32 = 0
+  const EINPROGRESS: i32 = 112
+  const SOCK_FLAGS: i32 = 0
+} else {
+  @compileError("std.http.multi: unsupported target OS")
+}
+
+static if (Target.os != TargetOs.Windows) {
+  extern fn socket(domain: i32, sockType: i32, protocol: i32) -> i32
+  extern fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32
+  extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32
+  extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32
+  extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64
+  extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
+} else {
+  unsafe fn socket(domain: i32, sockType: i32, protocol: i32) -> i32 { return ws.fdSocket(domain, sockType, protocol) }
+  unsafe fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32 { return ws.fdConnect(fd, addr, addrlen) }
+  unsafe fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32 { return ws.fdSetsockopt(fd, level, optname, optval, optlen) }
+  unsafe fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32 { return ws.fdGetsockopt(fd, level, optname, optval, optlen) }
+  unsafe fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64 { return ws.fdSend(fd, buf, len, flags) }
+  unsafe fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64 { return ws.fdRecv(fd, buf, len, flags) }
+}
+
+fn configure(fd: i32) -> bool {
+  one: i32 = 1
+  static if (Target.os == TargetOs.Darwin) {
+    if (unsafe { os.fcntl(fd, 2, 1) } != 0 || !unsafe { os.setNonBlocking(fd) }) return false
+      if (unsafe { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, @cast<*const void>(&one), 4) } != 0) return false
+  } else static if (Target.os == TargetOs.Windows) {
+    if (!ws.setNonBlocking(ws.sock(fd))) return false
+  }
+  // Without the latency option data still arrives correctly.
+  _ := unsafe { setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, @cast<*const void>(&one), 4) }
+  return true
+}
+
+/// A socket that never waits. WouldBlock is the usual answer.
+pub owned struct Socket {
+  _fd: i32,
+  // The last read found nothing.
+  _dry: bool,
+}
+
+impl Drop for Socket {
+  fn drop(self: &mut Self) { self.close() }
+}
+
+impl Socket {
+  pub fn none() -> Self {
+    socket: Socket = { -1, false }
+    return socket
+  }
+
+  /// Start to connect. Err means that this process has no socket to spare,
+  /// and a closed socket that the address cannot be reached.
+  pub fn start(ep: Endpoint) -> Result<Self, IoError> {
+    observe.mark(observe.TAINT_IO)
+    fd := unsafe { socket(ep.ip.v6 ? AF_INET6 : AF_INET, STREAM | SOCK_FLAGS, 0) }
+    if (fd < 0) return .Err(.SystemError)
+      self: Socket = { fd, false }
+    if (!configure(fd)) return .Err(.SystemError)
+      addr := SockAddr.from(ep)
+    if (unsafe { connect(fd, @cast<*const void>(&addr), addr.len()) } != 0) {
+      err := unsafe { fs.errno() }
+      if (err != EINPROGRESS && err != os.EINTR) self.close()
+    }
+    return .Ok(self)
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd }
+  pub fn isOpen(self: &Self) -> bool { return self._fd >= 0 }
+  pub fn dry(self: &Self) -> bool { return self._dry }
+
+  /// The outcome of a connection attempt that is no longer in progress.
+  pub fn connected(self: &Self) -> bool {
+    code: i32 = 0
+    len: u32 = 4
+    return unsafe { getsockopt(self._fd, SOL_SOCKET, SO_ERROR, @cast<*void>(&mut code), &mut len) } == 0 && code == 0
+  }
+
+  pub fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    while (true) {
+      n := unsafe { send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL) }
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        err := unsafe { fs.errno() }
+      if (err != os.EINTR) return .Err(mapErrno(err))
+    }
+  }
+
+  /// True if neither data nor EOF has arrived. Any data is lost.
+  pub fn silent(self: &mut Self) -> bool {
+    byte: [1]u8 = {}
+    return match self.readBytes(byte[..]) { .Ok(_) => false, .Err(_) => self._dry, }
+  }
+
+  pub fn close(self: &mut Self) {
+    if (self._fd < 0) return
+      static if (Target.os == TargetOs.Windows) {
+      _ := unsafe { ws.closesocket(ws.sock(self._fd)) }
+    } else {
+      _ := unsafe { fs.close(self._fd) }
+    }
+    self._fd = -1
+  }
+}
+
+impl Reader for Socket {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    while (true) {
+      n := unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, 0) }
+      self._dry = false
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        err := unsafe { fs.errno() }
+      if (err == os.EINTR) continue
+        self._dry = err == os.EAGAIN || err == os.EWOULDBLOCK
+      return .Err(mapErrno(err))
+    }
+  }
+}
+
+/// What to wait for on a socket besides failure.
+pub enum Interest { None, Read, Write, Both }
+
+// Level-triggered, so what one event leaves unread is reported again and no
+// connection can keep the others waiting.
+static if (EPOLL) {
+  pub owned struct Poller {
+    _fd: i32,
+    _events: [BATCH]EpollEventBuf,
+  }
+
+  impl Drop for Poller {
+    fn drop(self: &mut Self) {
+      if (self._fd >= 0) { _ := unsafe { fs.close(self._fd) } }
+      self._fd = -1
+    }
+  }
+
+  impl Poller {
+    pub fn new(a: AllocRef) -> Option<Self> {
+      _ := a
+      fd := unsafe { os.epoll_create1(os.EPOLL_CLOEXEC) }
+      if (fd < 0) return .None
+        poller: Poller = { fd, {} }
+      return .Some(poller)
+    }
+
+    /// Change what an open socket waits for. The key comes back with its events.
+    pub fn watch(self: &mut Self, fd: i32, key: u64, before: Interest, now: Interest) -> bool {
+      bits: u32 = 0
+      if (now == Interest.Read || now == Interest.Both) bits |= os.EPOLLIN
+        if (now == Interest.Write || now == Interest.Both) bits |= os.EPOLLOUT
+        event := os.epollEventMake(bits, key)
+      op := before == Interest.None ? os.EPOLL_CTL_ADD : os.EPOLL_CTL_MOD
+      return unsafe { os.epoll_ctl(self._fd, op, fd, &mut event) } == 0
+    }
+
+    /// Call this before closing a watched socket.
+    pub fn forget(self: &mut Self, fd: i32) {}
+
+    /// The number of keys that key returns. Zero after the timeout or a
+    /// signal. A negative timeout waits indefinitely.
+    pub fn wait(self: &mut Self, timeoutMs: i32) -> usize {
+      n := unsafe {
+        os.epoll_wait(self._fd, &mut self._events[0], @cast<i32>(BATCH), timeoutMs)
+      }
+      return n > 0 ? @cast<usize>(n) : 0
+    }
+
+    pub fn key(self: &Self, index: usize) -> u64 { return os.epollEventData(&self._events[index]) }
+  }
+} else {
+  pub owned struct Poller {
+    _fds: Vec<PollFd>,
+    _keys: Vec<u64>,
+    _ready: Vec<u64>,
+  }
+
+  impl Poller {
+    pub fn new(a: AllocRef) -> Option<Self> {
+      poller: Poller = { Vec<PollFd>.new(a), Vec<u64>.new(a), Vec<u64>.new(a) }
+      return .Some(poller)
+    }
+
+    fn find(self: &Self, fd: i32) -> usize {
+      i: usize = 0
+      while (i < self._fds.len() && self._fds.at(i).fd != fd) i++
+        return i
+    }
+
+    pub fn watch(self: &mut Self, fd: i32, key: u64, before: Interest, now: Interest) -> bool {
+      bits: i16 = 0
+      if (now == Interest.Read || now == Interest.Both) bits |= os.POLLIN
+        if (now == Interest.Write || now == Interest.Both) bits |= os.POLLOUT
+        if (before != Interest.None) {
+        self._fds.asMutSlice()[self.find(fd)].events = bits
+        return true
+      }
+      if let .Err(_) = self._keys.push(key) { return false }
+      // Room for every key at once, so waiting never allocates.
+      entry: PollFd = { fd, bits, 0 }
+      ok := match self._ready.reserve(self._keys.len()) { .Ok(_) => true, .Err(_) => false, }
+      if (ok) ok = match self._fds.push(entry) { .Ok(_) => true, .Err(_) => false, }
+      if (!ok) { _ := self._keys.pop() }
+      return ok
+    }
+
+    pub fn forget(self: &mut Self, fd: i32) {
+      at := self.find(fd)
+      if (at == self._fds.len()) return
+        _ := self._fds.swapRemove(at)
+      _ := self._keys.swapRemove(at)
+    }
+
+    pub fn wait(self: &mut Self, timeoutMs: i32) -> usize {
+      self._ready.clear()
+      fds := self._fds.asMutSlice()
+      none: *PollFd = nullptr
+      n := unsafe { os.poll(fds.len == 0 ? none : &mut fds[0], @cast<u64>(fds.len), timeoutMs) }
+      if (n <= 0) return 0
+        for (i: usize = 0; i < fds.len; i++) {
+        if (fds[i].revents != 0) { _ := self._ready.push(*self._keys.at(i)) }
+      }
+      return self._ready.len()
+    }
+
+    pub fn key(self: &Self, index: usize) -> u64 { return *self._ready.at(index) }
+  }
+}
