@@ -121,6 +121,7 @@ import c.macro_table { ChunkPool, PpToken, TokenChunk }
 import c.options { CcOptLevel }
 import c.parser as Parser
 import c.parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.link_record
 import c.persist_cache { LeafMode, PersistCache }
 import c.header_search { parentDir }
 pub import c.header_search {
@@ -1180,6 +1181,35 @@ pub fn qualifyX86LocalSymbols(
   return qualifyX86WithDebug(a, frag, locals, unitIdx, &mut debug)
 }
 
+/// The prefix one unit's private names get when units are linked together.
+pub owned struct LocalPrefix {
+  _alloc: AllocRef,
+  prefix: ByteBuf,
+  slots: Vec<usize>,
+}
+
+impl LocalPrefix {
+  pub fn of(a: AllocRef, locals: &[ByteBuf], unitIdx: usize) -> Result<LocalPrefix, AllocError> {
+    prefix := try ByteBuf.fromStr(a, "__c_u")
+    _ := try appendDecimalUsize(&mut prefix, unitIdx)
+    try prefix.push('_')
+    return .Ok(LocalPrefix { ._alloc = a, .prefix = prefix, .slots = try buildLocalNameSet(a, locals) })
+  }
+
+  /// Gives the private names in `f`, its own included, their prefix.
+  pub fn apply(self: &Self, f: &mut SsaFunction, locals: &[ByteBuf]) -> Result<bool, AllocError> {
+    if (locals.len == 0) { return .Ok(true) }
+    const a := self._alloc
+    if let .Some(own) = try qualifyNameWithIndex(a, f.name(), self.slots.asSlice(), locals, self.prefix.asBytes()) { f.symbol = own }
+    for (i: usize = 0; i < f.symbolCount(); i++) {
+      if let .Some(other) = try qualifyNameWithIndex(a, f.symbolName(i), self.slots.asSlice(), locals, self.prefix.asBytes()) {
+        f.renameSymbol(i, other)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
 fn a64FragNeedsSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
   fns := frag.functions.asSlice()
   fi: usize = 0
@@ -1432,6 +1462,8 @@ impl UnitCodegenConfig {
 pub owned struct OptOutputs {
   /// Eligible for link-time load relaxation in a non-debug x86-64 C object.
   pub leafMode: LeafMode,
+  /// What the link needs to inline calls between files (`c.link_record`); empty when it cannot.
+  pub linkRecord: ByteBuf,
   /// Inlined SSA functions for `c.llvm_codegen` (`UnitBackend.Llvm` only).
   pub llvmFunctions: Vec<LoweredFunction>,
   /// Static data objects for `c.llvm_codegen` (`UnitBackend.Llvm` only).
@@ -1463,6 +1495,7 @@ impl OptOutputs {
   pub fn empty(a: AllocRef) -> OptOutputs {
     out: OptOutputs = {
       .leafMode = LeafMode.Disabled,
+      .linkRecord = ByteBuf.new(a),
       .llvmFunctions = Vec<LoweredFunction>.new(a),
       .llvmObjects = Vec<DataObject>.new(a),
       .weakSymbols = Vec<ByteBuf>.new(a),
@@ -2408,6 +2441,98 @@ fn addTables(objects: &mut Vec<CDataObject>, tables: &mut Vec<DataObject>) -> Re
   return .Ok(true)
 }
 
+// Gives `f` and what it refers to the names in `to` in place of those in `from`.
+pub fn renameFunction(a: AllocRef, f: &mut SsaFunction, from: &[ByteBuf], to: &[ByteBuf], slots: &[usize]) -> Result<bool, AllocError> {
+  if (from.len == 0) { return .Ok(true) }
+  const own := renameLookup(f.name(), from, slots)
+  if (own != USIZE_MAX) { f.symbol = try ByteBuf.fromSlice(a, to[own].asBytes()) }
+  for (i: usize = 0; i < f.symbolCount(); i++) {
+    const at := renameLookup(f.symbolName(i), from, slots)
+    if (at != USIZE_MAX) { f.renameSymbol(i, try ByteBuf.fromSlice(a, to[at].asBytes())) }
+  }
+  return .Ok(true)
+}
+
+// Whether `f` calls something that is not in `names`.
+fn callsOutside(f: &SsaFunction, names: &[ByteBuf], slots: &[usize]) -> bool {
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i)
+    if (inst.removed) { continue }
+    if let Operation.Call { symbol, .. } = inst.operation {
+      if (renameLookup(f.symbolName(symbol), names, slots) == USIZE_MAX) { return true }
+    }
+  }
+  return false
+}
+
+/// Generates code for `f`, a function of `unit` that took in calls to other files, and puts it in
+/// the place of the code `unit` has. `readable` are the constants `f` refers to. Returns whether
+/// it did: a function the backend refuses keeps its code.
+pub fn emitAgain(
+  a: AllocRef,
+  f: &mut SsaFunction,
+  record: &link_record.UnitRecord,
+  readable: &[DataObject],
+  unit: &mut CompiledUnit,
+  persist: &mut PersistCache,
+) -> Result<bool, AllocError> {
+  frag := &mut unit.x86Fragment
+  at := USIZE_MAX
+  for (i: usize = 0; i < frag.functions.len(); i++) {
+    if (sameBytes(frag.functions.asSlice()[i].symbol.asBytes(), f.name())) {
+      at = i
+      break
+    }
+  }
+  if (at == USIZE_MAX) { return .Ok(false) }
+  name := try ByteBuf.fromSlice(a, f.name())
+  exported := try ByteBuf.fromSlice(a, frag.functions.asSlice()[at].exported.asBytes())
+
+  noLocals: &[CDataObject] = { .ptr = nullptr, .len = 0 }
+  saved := Option<Key128>.None
+  single := X86Fragment.new(a)
+  if (persist.isEnabled() && OC.eligible(f)) {
+    seed := OC.prefix(record.mode, false, record.level, record.features, readable[0..0])
+    seed.appendStr("across files")
+    for (i: usize = 0; i < record.stable.len(); i++) { seed.appendStr(record.stable.asSlice()[i].asBytes()) }
+    saved = OC.key(seed, f, ssa_inline.computeSsaDigest(f), name.asBytes(), exported.asBytes(), noLocals, readable)
+    if let .Some(id) = saved {
+      if let .Some(code) = persist.optimizedBody(id) {
+        single = try decodeX86(a, code)
+        saved = .None
+      }
+    }
+  }
+  if (single.functions.isEmpty()) {
+    skipped := Skipped.none(a)
+    tables := Vec<DataObject>.new(a)
+    noObjects: &[DataObject] = { .ptr = nullptr, .len = 0 }
+    _ := try ssa_pipeline.prepareWithTables(f, record.level, &skipped, false, false, noObjects, readable, SsaTarget.X86, .Some(&mut tables))
+    if (try reuseConstPointers(f, record.stable.asSlice())) { _ := try ssa_verification.verify(a, f, "C const pointer reuse") }
+    if (record.level == Level.O2) { _ := try ssa_threading.threadDispatch(f) }
+    objects := Vec<CDataObject>.new(a)
+    try addTables(&mut objects, &mut tables)
+    templates := Vec<LocalDataTemplate>.new(a)
+    names := LocalNames.new(a)
+    refusal := ByteBuf.new(a)
+    other := A64Fragment.new(a)
+    if (!(try emitDirectFunction(a, f, name.asBytes(), exported.asBytes(), objects.asSlice(), false, true, record.level,
+      &mut templates, &mut names, &mut refusal, &mut other, &mut single, false))) { return .Ok(false) }
+    if let .Some(id) = saved {
+      code := try single.encode()
+      _ := try persist.storeOptimizedBody(id, code.asBytes())
+    }
+  }
+  if (single.functions.len() != 1) { return .Ok(false) }
+  if let .Some(made) = single.functions.pop() {
+    // A body this short could replace calls to it, and this file asks to keep some of those.
+    if (unit.opt.leafMode == LeafMode.Caller && made.code.len() <= 21) { return .Ok(false) }
+    frag.functions.asMutSlice()[at] = made
+  }
+  _ := try frag.objects.append(&mut single.objects)
+  return .Ok(true)
+}
+
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
 /// `ssa_inline.inlineModule`, then per function either replays its optimized `BodyCache` entry
 /// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
@@ -2840,6 +2965,22 @@ fn emitUnitWhole(
       seed.appendStr(name)
     }
   }
+  const recording := !isLlvm && isX86Linux && cfg.enableInline && !cfg.emitDebug && bodyCache.discardTemplates
+    && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)
+  // The names private functions get once their code exists. A record has them from the start.
+  contentFrom := Vec<ByteBuf>.new(a)
+  contentTo := Vec<ByteBuf>.new(a)
+  if (cfg.icf && !isLlvm) {
+    prefix := contentSymbolPrefix(defaultUnitFile(unit))
+    for (i: usize = 0; i < fnSpecs.len; i++) {
+      if (!fnNeeded[i] || (fnSpecs[i].binding != SymbolBinding.Local && !fnAsLocal[i])) { continue }
+      try contentFrom.push(try ByteBuf.fromSlice(a, fnSpecs[i].linkSymbol.asBytes()))
+      try contentTo.push(try contentSymbolFromPrefix(a, prefix, fnSpecs[i].linkSymbol.asBytes()))
+    }
+  }
+  contentIndex := try renameIndex(a, contentFrom.asSlice())
+  contentBack := try renameIndex(a, contentTo.asSlice())
+  if (recording) { opt.linkRecord = try link_record.begin(a, modeHash, cfg.x86Features, cfg.optLevel, stable.asSlice()) }
   emitFailed := false
   ci: usize = 0
   while (ci < n) {
@@ -2925,6 +3066,17 @@ fn emitUnitWhole(
       try opt.llvmFunctions.push(lfOut)
       ci = ci + 1
       continue
+    }
+
+    if (recording && cand.function.canRecord()) {
+      const callable := fs.binding == SymbolBinding.External && !cand.internal && cand.hint != InlineHint.Never
+        && !cand.function.variadic && cand.function.heldCount() <= 400
+      if (callable || callsOutside(&cand.function, candSyms.asSlice(), candIndex.asSlice())) {
+        _ := try cand.function.pack()
+        _ := try renameFunction(a, &mut cand.function, contentFrom.asSlice(), contentTo.asSlice(), contentIndex.asSlice())
+        _ := try link_record.add(&mut opt.linkRecord, &cand.function, callable, cand.hint)
+        _ := try renameFunction(a, &mut cand.function, contentTo.asSlice(), contentFrom.asSlice(), contentBack.asSlice())
+      }
     }
 
     // Only inherited references affect this body. Its own constants are
@@ -3158,31 +3310,26 @@ fn emitUnitWhole(
   // 5. fragment_icf (§6.2 item 11): content-name the unit's internal functions, mark the ones whose
   // address is taken as address-significant, and fold identical address-insignificant ones.
   if (cfg.icf && !isLlvm && !emitFailed) {
-    prefix := contentSymbolPrefix(defaultUnitFile(unit))
-    from := Vec<ByteBuf>.new(a)
-    to := Vec<ByteBuf>.new(a)
     addrSig := AddressSignificance.none(a)
     si: usize = 0
+    named: usize = 0
     while (si < fnSpecs.len) {
       fs := &fnSpecs[si]
       if (fnNeeded[si] && (fs.binding == SymbolBinding.Local || fnAsLocal[si])) {
-        content := try contentSymbolFromPrefix(a, prefix, fs.linkSymbol.asBytes())
         if (containsU32(addrTakenIds.asSlice(), fs.name)) {
-          _ := try addrSig.add(content.asBytes())
+          _ := try addrSig.add(contentTo.asSlice()[named].asBytes())
           try opt.addressSignificant.push(try ByteBuf.fromSlice(a, idents.spelling(fs.name)))
         }
-        try from.push(try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()))
-        try to.push(content)
+        named++
       }
       si = si + 1
     }
-    fromS := from.asSlice()
-    toS := to.asSlice()
+    fromS := contentFrom.asSlice()
+    toS := contentTo.asSlice()
     locals := localSymbols.forRename()
-    localIndex := try renameIndex(a, fromS)
     li: usize = 0
     while (li < locals.len) {
-      k := renameLookup(locals[li].asBytes(), fromS, localIndex.asSlice())
+      k := renameLookup(locals[li].asBytes(), fromS, contentIndex.asSlice())
       if (k != USIZE_MAX) {
         locals[li] = try ByteBuf.fromSlice(a, toS[k].asBytes())
       }
@@ -3193,7 +3340,12 @@ fn emitUnitWhole(
       opt.icfFolded = @cast<u64>(try fragment_icf.foldAArch64Fragment(a, a64Frag, &addrSig))
     } else if (isX86Linux) {
       _ := try renameX86Symbols(a, x86Frag, fromS, toS)
-      opt.icfFolded = @cast<u64>(try fragment_icf.foldX86Fragment(a, x86Frag, &addrSig))
+      foldedFrom := Vec<ByteBuf>.new(a)
+      foldedTo := Vec<ByteBuf>.new(a)
+      opt.icfFolded = @cast<u64>(try fragment_icf.foldX86FragmentInto(a, x86Frag, &addrSig, &mut foldedFrom, &mut foldedTo))
+      for (i: usize = 0; recording && i < foldedFrom.len(); i++) {
+        _ := try link_record.addFolded(&mut opt.linkRecord, foldedFrom.asSlice()[i].asBytes(), foldedTo.asSlice()[i].asBytes())
+      }
     }
   }
   return .Ok(emitFailed)
@@ -3959,6 +4111,13 @@ fn addRoutines(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localS
     }
   }
   return .Ok(true)
+}
+
+/// Defines the bulk routines that `emitAgain` made functions of `unit` call.
+pub fn addNewRoutines(a: AllocRef, unit: &mut CompiledUnit) -> Result<bool, AllocError> {
+  none := OptOutputs.empty(a)
+  names := LocalNames.new(a)
+  return addRoutines(a, &mut none, &mut unit.x86Fragment, &mut names)
 }
 
 fn buildUnitDwarfIfNeeded(
