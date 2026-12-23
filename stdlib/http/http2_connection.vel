@@ -913,10 +913,10 @@ pub fn receive<T>(state: &mut Connection, stream: &mut T) -> Result<Event, Http2
 }
 
 const QUEUE_LIMIT: usize = 65536
-// Calls that send stay below about 160 KiB. The rest is replies to the peer.
+// What reading may add to a queue that the peer does not take.
 const REPLY_LIMIT: usize = 262144
-// After writeLater() there are no events while this much is queued. DATA alone
-// stays below it, so that two peers which both send large bodies go on receiving.
+// After writeLater() a server has no events while this much is queued, since
+// each can bring another response. DATA alone stays below it.
 const EVENT_LIMIT: usize = 98304
 
 fn errorCode(e: Http2Error) -> u32 {
@@ -942,6 +942,11 @@ pub owned struct BufferedConnection {
   _later: bool,
   // refuse() was called since the last Writable event for the connection.
   _blocked: bool,
+  // Bytes that received frames have added to the queue since _mark was set, and
+  // before that. The latter count until the _mark bytes queued then are written.
+  _replies: usize,
+  _earlier: usize,
+  _mark: usize,
 }
 
 impl BufferedConnection {
@@ -950,7 +955,7 @@ impl BufferedConnection {
     conn := try Connection.new(a, role, limits)
     if (limits.windowBytes > 65535) conn._credit = limits.windowBytes
       try conn.queueStart()
-    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, false }
+    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, false, 0, 0, 0 }
     return .Ok(state)
   }
 
@@ -970,6 +975,13 @@ impl BufferedConnection {
   [[gnu::noinline]]
   fn keep(self: &mut Self, count: usize, rest: usize) {
     self._sent += count
+    if (count < self._mark) {
+      self._mark -= count
+    } else {
+      self._mark = rest
+      self._earlier = self._replies
+      self._replies = 0
+    }
     if (rest > self._sent) return
       bytes := self._conn._out.asMutBytes()
     unsafe {
@@ -992,6 +1004,9 @@ impl BufferedConnection {
       return
     }
     self._sent = 0
+    self._mark = 0
+    self._earlier = 0
+    self._replies = 0
     if (self._conn._out.cap() > QUEUE_LIMIT * 4) self._conn._out = ByteBuf.new(self.allocator())
       else self._conn._out.clear()
   }
@@ -1017,11 +1032,14 @@ impl BufferedConnection {
     return self.full() && !self._later ? self.flush(w) : .Ok(true)
   }
 
-  /// Never write in the methods that send. To bound the queue, next() then
-  /// reports no events while 96 KiB or more are pending.
+  /// Never write in the methods that send. To bound the queue of a server,
+  /// next() then reports no events while 96 KiB or more are pending. A client
+  /// goes on, so that it can never wait for a server that waits for it.
   pub fn writeLater(self: &mut Self) { self._later = true }
 
-  fn held(self: &Self) -> bool { return self._later && self.pending() >= EVENT_LIMIT }
+  fn held(self: &Self) -> bool {
+    return self._later && self.pending() >= EVENT_LIMIT && self._conn._role == Role.Server
+  }
 
   /// Decline DATA because the transport is blocked. writable() is then zero
   /// until the queue is no longer full, which next() reports as a Writable
@@ -1167,9 +1185,11 @@ impl BufferedConnection {
       .Some(value) => value, .None => { return .Ok(false) },
     }
     // The peer sends work but does not read the replies (CVE-2019-9517).
-    if (self.pending() >= REPLY_LIMIT) return .Err(.Limit)
+    if (self._replies + self._earlier >= REPLY_LIMIT) return .Err(.Limit)
+      queued := self._conn._out.len()
     // The payload follows the nine bytes of the header.
-      try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
+    try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
+    self._replies += self._conn._out.len() - queued
     self._in.keep(9 + self._conn._dataStart, self._conn._dataLen)
     self._in.skip(9 + h.length)
     return .Ok(true)
@@ -1268,7 +1288,10 @@ impl<T> Session<T> {
         .Ok(value) => value, .Err(_) => { return .Err(.IoFailed) },
       }
       match sent {
-        .Done(n) => { return .Ok(n) },
+        .Done(n) => {
+          self._writeOn = os.POLLOUT
+          return .Ok(n)
+        },
         .WantsRead => { self._writeOn = os.POLLIN },
         .WantsWrite => { self._writeOn = os.POLLOUT },
         .Closed => { return .Err(.IoFailed) },
@@ -1277,8 +1300,21 @@ impl<T> Session<T> {
     }
   }
 
-  // Read once without waiting. False if nothing is new.
+  // Read once without waiting. False if nothing is new. A read that finds
+  // nothing may still have completed the handshake that the output waits for.
   fn take(self: &mut Self) -> Result<bool, Http2Error> {
+    if (try self.pull()) return .Ok(true)
+      static if (Type.canonicalName<T>() == TLS_STREAM) {
+      if (self._writeOn != os.POLLIN || self.pending() == 0) return .Ok(false)
+        n := try self.offer()
+      self._state.written(n)
+      return .Ok(self._writeOn != os.POLLIN)
+    } else {
+      return .Ok(false)
+    }
+  }
+
+  fn pull(self: &mut Self) -> Result<bool, Http2Error> {
     room := try self._state.room()
     if (self._ended || room.len == 0) return .Ok(false)
       n: usize = 0
@@ -1317,7 +1353,7 @@ impl<T> Session<T> {
   }
 
   // Runs before a call that sends. What the transport does not take now stays
-  // queued, and receive() delivers no more events until most of it has left.
+  // queued, and a server has no more events until most of it has left.
   fn relieve(self: &mut Self) -> Result<bool, Http2Error> { return self._state.full() ? self.put() : .Ok(false) }
 
   pub fn open(self: &mut Self, fields: &[Field], end: bool) -> Result<u32, Http2Error> {
@@ -1526,4 +1562,68 @@ test "HTTP/2 output for a slow reader stays bounded and in order" {
   }
   expectEqual(seen, sent)
   expectEqual(idle.len(), 0usize) // The writer was never needed.
+}
+
+static if (Build.isTest) {
+  // Far fewer bytes than the state has room for.
+  fn feed(state: &mut BufferedConnection, bytes: &[u8]) {
+    room := expectOk(state.room())
+    for (i: usize = 0; i < bytes.len; i++) room[i] = bytes[i]
+      expectOk(state.arrived(bytes.len))
+  }
+}
+
+test "HTTP/2 client events go on while its requests are queued and end when unread replies pile up" {
+  a := testAlloc()
+  client := expectOk(BufferedConnection.new(a, Role.Client, Limits.defaults()))
+  client.writeLater()
+  cookie := ByteBuf.new(a)
+  expectOk(cookie.pushRepeated('~', 4000))
+  request: [5]Field = {
+    { ":method", "GET", false }, { ":scheme", "http", false }, { ":authority", "a", false }, { ":path", "/", false },
+    { "cookie", cookie.asStr(), true },
+  }
+  idle := ByteBuf.new(a)
+  io := ByteBufWriter.new(&mut idle)
+  input := ByteBuf.new(a)
+  expectOk(appendFrame(&mut input, SETTINGS, 0, 0, ""))
+  for (id: u32 = 1; id < 200; id += 2) {
+    expectEqual(expectOk(client.open(&mut io, request[..], true)), id)
+    expectOk(appendFrame(&mut input, HEADERS, id == 1 ? 4 : 5, id, "\x88"))
+  }
+  queued := client.pending()
+  expectTrue(queued > REPLY_LIMIT)
+  event := Event.new(a)
+  // A server that waits for this client to read gets on, although it takes nothing.
+  feed(&mut client, input.asBytes())
+  while (expectOk(client.next(&mut event))) {}
+  expectEqual(client.active(), 1usize)
+
+  // One byte of a message justifies the four PING frames after it.
+  round := ByteBuf.new(a)
+  expectOk(appendFrame(&mut round, DATA, 0, 1, "x"))
+  for (i: usize = 0; i < 4; i++) expectOk(appendFrame(&mut round, PING, 0, 0, "12345678"))
+    client.written(client.pending() - 50000)
+  // Replies that the server takes in time do not count, although the queue never runs empty.
+  for (i: usize = 0; i < 6000; i++) {
+    feed(&mut client, round.asBytes())
+    while (expectOk(client.next(&mut event))) {}
+    client.written(client.pending() - 50000)
+  }
+  error := Http2Error.Timeout
+  while (error == Http2Error.Timeout) {
+    feed(&mut client, round.asBytes())
+    while (true) {
+      match client.next(&mut event) {
+        .Ok(some) => { if (!some) break },
+        .Err(e) => {
+          error = e
+          break
+        },
+      }
+    }
+    client.written(1)
+  }
+  expectEqual(error, Http2Error.Limit)
+  expectTrue(client.pending() < 50000 + REPLY_LIMIT + 100)
 }
