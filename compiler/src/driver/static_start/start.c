@@ -206,6 +206,12 @@ static void leave(Chunk *c, u64 size) {
 static void release(Chunk *c, u64 size) {
   u64 before = c->head & BEFORE;
   Chunk *after = AT(c, size);
+  if (size >= MAP_LIMIT && after != top) {
+    /* A block that grew this large where it was. Its memory goes back as that of a mapping does. */
+    const u64 from = ((u64)c + sizeof(Chunk) + PAGE - 1) & ~(PAGE - 1);
+    const u64 to = ((u64)c + size - 8) & ~(PAGE - 1);
+    __vel_rt_syscall((i64)from, (i64)(to - from), 4, 0, 0, 0, SYS_madvise);
+  }
   if (!before) {
     const u64 length = *(u64 *)((u8 *)c - 8);
     c = AT(c, -(i64)length);
@@ -398,6 +404,7 @@ static void *fromMapping(u64 size) {
   const i64 at = map(length);
   Chunk *c;
   if (at < 0 && at >= -4095) { return NULL; }
+  useHugePages((u64)at, (u64)at + length);
   c = (Chunk *)(at + 8);
   *(u64 *)at = 0;
   c->head = (length - 16) | USED | MAPPED;
@@ -603,7 +610,7 @@ void *realloc(void *data, u64 wanted) {
         split(c, have, size);
         return data;
       }
-    } else if (size < MAP_LIMIT) {
+    } else {
       after = AT(c, have);
       if (after == top) {
         if (topSize >= size - have + 2 * LEAST || (extend(size - have) && after == top)) {
