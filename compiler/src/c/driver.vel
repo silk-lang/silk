@@ -12,6 +12,7 @@ import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
 import backend.ssa_inline { InlineCandidate }
 import driver.elf_input as elf_input
+import driver.elf_link as elf_link
 import backend.x86_object { RelocationKind as XReloc }
 import backend.x86_frame as x86_frame
 import c.body_cache { BodyCacheStore }
@@ -280,6 +281,7 @@ fn featuresFromOptions(opts: &CcOptions) -> PpFeatureFlags {
     .fpContract = fpc,
     .fenvAccess = opts.fenvAccess,
     .visibility = opts.visibility,
+    .commonSymbols = opts.commonSymbols,
   }
   return flags
 }
@@ -2031,6 +2033,59 @@ fn hasLinkerArg(args: &[ByteBuf], needle: &[u8]) -> bool {
   return false
 }
 
+/// How the linker's error for a symbol with two strong definitions starts.
+fn repeatedPrefix() -> &'static [u8] { return "multiple definition of `" }
+
+fn hasPrefix(text: &[u8], prefix: &[u8]) -> bool {
+  return text.len >= prefix.len && sameBytes(text[0..prefix.len], prefix)
+}
+
+/// Appends a link error. The linker takes the compiled sources as one unit, `<silk>`: names the
+/// source that holds the symbol instead.
+fn pushLinkError(out: &mut ByteBuf, detail: &[u8], owners: &CU.DefinitionOwners, sources: &[ByteBuf]) -> Result<bool, AllocError> {
+  const prefix := repeatedPrefix()
+  const unit: &[u8] = "<silk>"
+  if (!hasPrefix(detail, prefix)) { return out.pushBytes(detail) }
+  end := prefix.len
+  while (end < detail.len && detail[end] != '`') { end++ }
+  source := unit
+  if let .Some(owner) = owners.find(detail[prefix.len..end]) {
+    if (owner < sources.len) { source = sources[owner].asBytes() }
+  }
+  try out.pushBytes(detail[0..end])
+  while (end < detail.len) {
+    if (hasPrefix(detail[end..], unit)) {
+      try out.pushBytes(source)
+      end += unit.len
+    } else {
+      try out.push(detail[end])
+      end++
+    }
+  }
+  return .Ok(true)
+}
+
+/// Appends the error for a symbol two sources define. Returns whether there is one.
+fn reportRepeated(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  repeated: &Option<CU.RepeatedDefinition>,
+  sources: &[ByteBuf],
+) -> Result<bool, AllocError> {
+  if let .Some(both) = repeated {
+    // The runtime library's sources come after the program's.
+    const runtime: &[u8] = "the runtime library"
+    const first := both.first < sources.len ? sources[both.first].asBytes() : runtime
+    const second := both.second < sources.len ? sources[both.second].asBytes() : runtime
+    const text := try elf_link.repeatedMessage(a, both.name.asBytes(), first, second)
+    try out.pushStr("velc cc: link failed: ")
+    try out.pushBytes(text.asBytes())
+    try out.push('\n')
+    return .Ok(true)
+  }
+  return .Ok(false)
+}
+
 fn defaultObjectName<'a>(inputPath: &'a [u8]) -> &'a [u8] {
   base := baseName(inputPath)
   dot := USIZE_MAX
@@ -2463,6 +2518,15 @@ fn runLlvmBackend<'a>(
     sji = sji + 1
   }
 
+  // Each unit's strong definitions, before any units become one object.
+  repeated: Option<CU.RepeatedDefinition> = .None
+  const checksNames := isLink && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && !LLVM.isWasm(target)
+  const noUnits := units.asSlice()[0..0]
+  const owners := try CU.definitionOwners(a, noUnits, fragSlice[0..(checksNames ? fragSlice.len : 0usize)], &mut repeated)
+  if (try reportRepeated(a, &mut errOut, &repeated, build.inputs)) {
+    return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
+  }
+
   // `--differential`: rebuild every source unit with caches disabled and require identical bitcode.
   if (opts.differential) {
     freshSession := try PpSession.makeWithMode(a, build.ppMode, true)
@@ -2839,7 +2903,7 @@ fn runLlvmBackend<'a>(
   if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink && !isShared) {
     linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
     noSilkUnits := Vec<CompiledUnit>.new(a)
-    match CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts)) {
+    match CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice())) {
       .Ok(exeBytes) => {
         if (!sameBytes(outPath.asBytes(), devNull)) {
           if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
@@ -2859,6 +2923,24 @@ fn runLlvmBackend<'a>(
         if (NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Static)) {
           try errOut.pushStr("velc cc: link failed: ")
           try errOut.pushBytes(err.asBytes())
+          try errOut.push('\n')
+          return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
+        }
+        const detail := err.asBytes()
+        if (hasPrefix(detail, repeatedPrefix())) {
+          // Another linker would find the same. An object made from sources has a name of its own.
+          named := ByteBuf.new(a)
+          at: usize = 0
+          while (at < detail.len) {
+            step := 0usize
+            for (oi: usize = 0; oi < objSlice.len; oi++) {
+              if (hasPrefix(detail[at..], objSlice[oi].asBytes())) { step = objSlice[oi].len() }
+            }
+            try named.pushBytes(step > 0 ? "<silk>" : detail[at..at + 1])
+            at += step > 0 ? step : 1usize
+          }
+          try errOut.pushStr("velc cc: link failed: ")
+          try pushLinkError(&mut errOut, named.asBytes(), &owners, build.inputs)
           try errOut.push('\n')
           return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
         }
@@ -3147,7 +3229,7 @@ fn computeUnitFlagsHash(
     i = i + 1
   }
   feats := featuresFromOptions(opts)
-  featBits: u8 = 0
+  featBits: u32 = 0
   if (feats.decimalFloat) { featBits = featBits | 1 }
   if (feats.analyzable) { featBits = featBits | 2 }
   if (feats.noAtomics) { featBits = featBits | 4 }
@@ -3155,7 +3237,8 @@ fn computeUnitFlagsHash(
   if (feats.noComplex) { featBits = featBits | 16 }
   if (feats.noVla) { featBits = featBits | 32 }
   if (feats.fenvAccess) { featBits = featBits | 64 }
-  stream.appendByte(featBits)
+  if (feats.commonSymbols) { featBits = featBits | 128 }
+  stream.appendWord(@cast<u64>(featBits), 4)
   stream.appendByte(visibilityTag(feats.visibility))
   stream.appendByte(feats.fpContract)
   stream.appendByte(opts.debugLevel)
@@ -4366,6 +4449,12 @@ fn emitDirectCompileOutputs(
   noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
   || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag)
 
+  repeated: Option<CU.RepeatedDefinition> = .None
+  const toElf := resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu
+  const severalFiles := toElf && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && cuMut.len + nativeLinkInputs.len > 1usize
+  const owners := try CU.definitionOwners(a, cuMut[0..(severalFiles ? cuMut.len : 0usize)], noOuts, &mut repeated)
+  if (try reportRepeated(a, errOut, &repeated, inputsSlice)) { return .Ok(false) }
+
   if (!opts.differential && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.Aarch64AppleDarwin) {
     match CU.linkA64HostedExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, sdkRootBytes) {
       .Ok(_) => {},
@@ -4377,24 +4466,24 @@ fn emitDirectCompileOutputs(
         return .Ok(false)
       },
     }
-  } else if (!opts.differential && !withDebug && !NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
+  } else if (!opts.differential && !withDebug && !NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
     match CU.linkX86ElfExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, hosted && !noStdLib) {
       .Ok(_) => {},
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
         try errOut.pushStr("velc cc: link failed: ")
-        try errOut.pushBytes(err.asBytes())
+        try pushLinkError(errOut, err.asBytes(), &owners, inputsSlice)
         try errOut.push('\n')
         return .Ok(false)
       },
     }
   } else if (resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
-    exeBytes := match CU.linkX86ElfWithLoads(a, cuMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts)) {
+    exeBytes := match CU.linkX86ElfWithLoads(a, cuMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice())) {
       .Ok(v) => v,
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
         try errOut.pushStr("velc cc: link failed: ")
-        try errOut.pushBytes(err.asBytes())
+        try pushLinkError(errOut, err.asBytes(), &owners, inputsSlice)
         try errOut.push('\n')
         return .Ok(false)
       },
@@ -4659,7 +4748,7 @@ fn checkDirectDifferential(
     nodefaultFlag: &[u8] = "-nodefaultlibs"
     noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
     || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag)
-    match CU.linkX86ElfWithLoads(a, fMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts)) {
+    match CU.linkX86ElfWithLoads(a, fMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice())) {
       .Ok(fb) => { _ := try freshAllBytes.pushBytes(fb.asBytes()) },
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }

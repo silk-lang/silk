@@ -11,7 +11,7 @@
 //! and incremental `--replay` steps without re-parsing, while mid-declaration chunks cleanly
 //! bypass caching.
 import semantic.field_index as FieldIndex
-import std.num { f64FromBits }
+import std.num { clz64, ctz64, f64FromBits, popcount64 }
 import c.attr as Attr { AttrDiag, AttrDiagKind, AttrSet }
 import c.charset { CharPrefix }
 import c.const_eval as CE { ConstEvalOutcome }
@@ -109,6 +109,7 @@ import c.typed_tree as TT {
   Span,
   StmtExprNode,
   StmtExprNodeKind,
+  TypedExpr,
   TypedDecl,
   TypedInit,
   TypedUnit,
@@ -290,25 +291,24 @@ pub owned struct DeclaratorResult {
   pub funcAttrs: FuncAttrs,
   pub attrs: AttrSet,
   pub asmLabelIdx: u32,
-  pub isNoreturn: bool,
-  pub isReturnsTwice: bool,
-  pub isGnuInline: bool,
-  pub isAlwaysInline: bool,
-  pub isNoInline: bool,
-  pub isConstFunction: bool,
-  pub isCold: bool,
-  /// `__attribute__((constructor))`: 0 when absent, else the priority plus one.
-  pub constructor: u32,
-  /// `__attribute__((destructor))`: 0 when absent, else the priority plus one.
-  pub destructor: u32,
-  /// `__attribute__((cleanup(f)))`: 0 when absent, else the identifier of `f` plus one.
-  pub cleanup: u32,
-  /// `__attribute__((weak))`.
-  pub isWeak: bool,
-  /// `__attribute__((alias("target")))`: 0 when absent, else one more than the index of the
-  /// target's name among the session's asm labels.
-  pub alias: u32,
   pub span: Span,
+}
+
+impl DeclSpecResult {
+  /// Alignment that the specifiers and the attributes of `decl` ask for, or `0`.
+  pub fn objectAlign(self: &Self, decl: &DeclaratorResult) -> u32 {
+    align := self.alignasBytes
+    if (self.attrs.explicitAlign > align) { align = self.attrs.explicitAlign }
+    if (decl.attrs.explicitAlign > align) { align = decl.attrs.explicitAlign }
+    return align
+  }
+
+  /// The type that a typedef names: `ty`, with the alignment of an `aligned` attribute.
+  pub fn typedefType(self: &Self, decl: &DeclaratorResult, ty: TypeId, types: &mut TypeArena) -> Result<TypeId, AllocError> {
+    const align := decl.attrs.hasExplicitAlign ? decl.attrs.lastAlign : self.attrs.lastAlign
+    if (align == 0) { return .Ok(ty) }
+    return types.alignedOf(ty, align)
+  }
 }
 
 struct MemberLookupResult {
@@ -342,6 +342,8 @@ pub owned struct Parser {
   unevaluatedDepth: u32,
   /// Nesting depth inside `struct`/`union` member declarations (allows GNU zero-length trailing arrays `T a[0]`).
   structMemberDepth: u32,
+  /// Greater than 0 while the initializer of a part of an object is read.
+  initDepth: u32,
   /// Index in `stream.diags` already drained into `self.diags`.
   streamDiagCursor: usize,
   /// Active chunk recording builder (when recording a miss for §4.3 `DeclCache`).
@@ -530,6 +532,9 @@ fn hashTypeInto(stream: &mut HashStream, arena: &TypeArena, ty: TypeId, depth: u
       }
     },
     TypeKind.Typedef => {
+      if (n.typedefAlign != 0) {
+        ContentHash.appendWord(&mut *stream, 10u64 | (@cast<u64>(n.typedefAlign) << 8), 5)
+      }
       hashTypeInto(&mut *stream, arena, n.inner, depth + 1)
     },
     TypeKind.Qualified => {
@@ -576,6 +581,7 @@ fn tagContentDigest(arena: &TypeArena, tagId: TagId, target: &CTarget) -> Conten
       ContentHash.appendWord(&mut stream, @cast<u64>(f.bitWidth), 4)
       ContentHash.appendWord(&mut stream, @cast<u64>(f.explicitAlign), 4)
       ContentHash.appendByte(&mut stream, ((f.isFlexibleArray) ? (1) : (0)))
+      ContentHash.appendByte(&mut stream, ((f.isPacked) ? (1) : (0)))
       hashTypeInto(&mut stream, arena, f.ty, 0)
       i = i + 1usize
     }
@@ -607,7 +613,8 @@ fn recordsMatchSameScope(
     if (!sameBytes(a.name.asBytes(), b.name.asBytes())) {
       return false
     }
-    if (a.isBitField != b.isBitField || a.bitWidth != b.bitWidth || a.explicitAlign != b.explicitAlign) {
+    if (a.isBitField != b.isBitField || a.bitWidth != b.bitWidth || a.explicitAlign != b.explicitAlign
+      || a.isPacked != b.isPacked) {
       return false
     }
     if (!arena.isCompatible(a.ty, b.ty, target, mode)) {
@@ -641,6 +648,23 @@ struct InitNode {
   span: Span,
 }
 
+/// Result of the bit-counting builtin `kind` on the low `width` bits of `value`. As in GCC, a zero
+/// has `width` leading and trailing zeros.
+fn countConstBits(kind: BuiltinKind, value: u64, width: u32) -> u32 {
+  const mask := (width < 64) ? ((1u64 << @cast<u64>(width)) - 1) : (~0u64)
+  bits := value & mask
+  if (kind == BuiltinKind.Popcount || kind == BuiltinKind.Parity) {
+    const ones := @cast<u32>(popcount64(bits))
+    return (kind == BuiltinKind.Parity) ? (ones & 1) : (ones)
+  }
+  if (kind == BuiltinKind.Ffs) { return (bits == 0) ? (0) : (@cast<u32>(ctz64(bits)) + 1) }
+  if (kind == BuiltinKind.Ctz) { return (bits == 0) ? (width) : (@cast<u32>(ctz64(bits))) }
+  const isClrsb := kind == BuiltinKind.Clrsb
+  if (isClrsb && ((bits >> @cast<u64>(width - 1)) & 1) != 0) { bits = ~bits & mask }
+  const zeros := (bits == 0) ? (width) : (@cast<u32>(clz64(bits)) - (64 - width))
+  return isClrsb ? (zeros - 1) : (zeros)
+}
+
 /// Where an enclosing initializer list continues: the next member of `node` to fill.
 struct InitFrame {
   node: u32,
@@ -659,7 +683,9 @@ fn initSubobjectCount(arena: &TypeArena, ty: TypeId) -> u64 {
   if (!uq.isValid()) { return 0 }
   const node := arena.node(uq)
   if (node.kind == TypeKind.Array) {
-    return (node.arrayKind == ArrayKind.Constant) ? (node.arrayLen) : (0)
+    if (node.arrayKind == ArrayKind.Constant) { return node.arrayLen }
+    // A flexible array member is as long as its initializer.
+    return node.arrayKind == ArrayKind.Incomplete ? ~0u64 : 0
   }
   if (node.kind == TypeKind.Tag) {
     const rec := arena.tagRecord(node.tag)
@@ -668,6 +694,13 @@ fn initSubobjectCount(arena: &TypeArena, ty: TypeId) -> u64 {
     }
   }
   return 0
+}
+
+/// Whether member `index` of `ty` is a flexible array member.
+fn isFlexibleMember(arena: &TypeArena, ty: TypeId, index: u32) -> bool {
+  if (arena.node(ty).kind != TypeKind.Tag) { return false }
+  const fields := arena.tagRecord(arena.node(ty).tag).fields.asSlice()
+  return @cast<usize>(index) < fields.len && fields[@cast<usize>(index)].isFlexibleArray
 }
 
 fn initSubobjectType(arena: &TypeArena, ty: TypeId, index: u64) -> TypeId {
@@ -1052,6 +1085,7 @@ impl Parser {
       .usedInternalSpans = Vec<Span>.new(a),
       .unevaluatedDepth = 0,
       .structMemberDepth = 0,
+      .initDepth = 0,
       .streamDiagCursor = 0usize,
       .recordingChunk = false,
       .chunkStartInstance = Loc.NO_INSTANCE,
@@ -1389,6 +1423,32 @@ impl Parser {
     return .Ok(false)
   }
 
+  /// Alignment that the declaration of the object or member `ex` gives it, or `0` when its type
+  /// decides.
+  fn declaredAlign(self: &mut Self, ex: &TypedExpr, session: &DeclSession, idents: &IdentTable) -> Result<u32, AllocError> {
+    if (ex.kind == ExprKind.DeclRef) {
+      if let .Some(rec) = try ScopeTable.lookupOrdinary(&mut self.scope, ex.symIdent) { return .Ok(rec.alignment) }
+      return .Ok(0)
+    }
+    if (ex.kind != ExprKind.MemberAccess) { return .Ok(0) }
+    const types := &session.types
+    record := types.lvalueConvert(self.typed.getExpr(ex.lhs).ty)
+    if (ex.isArrow) { record = types.lvalueConvert(types.node(record).inner) }
+    if (types.node(record).kind != TypeKind.Tag) { return .Ok(0) }
+    path := Vec<u32>.new(self.alloc)
+    _ := try findMemberPath(types, types.node(record).tag, IdentTable.spelling(idents, ex.symIdent), &mut path)
+    align := 0u32
+    for (i: usize = 0; i < path.len(); i++) {
+      const owner := types.tagRecord(types.node(record).tag)
+      const field := owner.fields.at(@cast<usize>(path.asSlice()[i]))
+      natural := 0u32
+      if let .Some(l) = try Layout.typeLayout(self.alloc, types, field.ty, &self.target) { natural = l.alignment }
+      align = Layout.memberAlign(field, natural, owner.packAlign)
+      record = types.lvalueConvert(field.ty)
+    }
+    return .Ok(align)
+  }
+
   fn getRecordedAlignas(self: &Self, name: u32) -> u32 {
     const ns := self.declAlignasNames.asSlice()
     const vs := self.declAlignasVals.asSlice()
@@ -1614,9 +1674,8 @@ impl Parser {
           if (n.hi != 0 || !isPowerOfTwoU64(n.lo) || n.lo > 0x10000000) {
             const span := self.typed.exprRef(expr).span
             try Parser.emitDiag(&mut *self, DiagCode.AlignasNotPowerOfTwo, span)
-          } else if (n.lo > @cast<u64>(attrs.explicitAlign)) {
-            attrs.explicitAlign = @cast<u32>(n.lo)
-            attrs.hasExplicitAlign = true
+          } else {
+            attrs.addAlign(@cast<u32>(n.lo), @cast<u32>(n.lo))
           }
         }
         try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
@@ -2216,6 +2275,8 @@ impl Parser {
             const compRequireConst := ScopeTable.isFileScope(&self.scope)
             || (compSc & SC_STATIC) != 0
               || compIsConstexpr
+            const outerInit := self.initDepth
+            self.initDepth = 1
             const initId := try Parser.parseInitializer(
               &mut *self,
               targetTy,
@@ -2226,6 +2287,7 @@ impl Parser {
               embedPool,
               idents
             )
+            self.initDepth = outerInit
             const init := self.typed.getInit(initId)
             ex := TT.makeExpr(ExprKind.CompoundLit, init.ty, Span.merge(Span.fromToken(lp), init.span))
             ex.lhs = initId
@@ -2458,7 +2520,7 @@ impl Parser {
       try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
       const innerTok := try Parser.peek(&mut *self, chunkPool, embedPool, idents)
       targetTy := TypeId.invalid()
-      extraAlign: u32 = 0
+      declAlign: u32 = 0
       if (try Parser.canStartTypeName(&mut *self, innerTok, idents)) {
         targetTy = try Parser.parseTypeName(&mut *self, &mut *session, chunkPool, embedPool, idents)
       } else {
@@ -2467,9 +2529,7 @@ impl Parser {
         self.unevaluatedDepth = self.unevaluatedDepth - 1
         const ex := self.typed.getExpr(eId)
         targetTy = ex.ty
-        if (ex.kind == ExprKind.DeclRef && ex.symIdent != Ident.NONE) {
-          extraAlign = Parser.getRecordedAlignas(&*self, ex.symIdent)
-        }
+        declAlign = try Parser.declaredAlign(&mut *self, &ex, &*session, idents)
       }
       const rpTok := try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
       const fullSpan := Span.merge(startSpan, Span.fromToken(rpTok))
@@ -2481,7 +2541,7 @@ impl Parser {
         .Some(tl) => tl.alignment,
         .None => 1,
       }
-      const al: u64 = @cast<u64>(((extraAlign > natAl) ? (extraAlign) : (natAl)))
+      const al: u64 = @cast<u64>(declAlign != 0 ? declAlign : natAl)
       ex := TT.makeExpr(ExprKind.AlignofType, sizeTy, fullSpan)
       ex.extra = targetTy.index
       ex.isConstExpr = true
@@ -3393,6 +3453,10 @@ impl Parser {
           finalTy = self.typed.getInit(initId).ty
         }
       }
+      const localAlign := specs.objectAlign(&decl)
+      if (isTypedef) {
+        finalTy = try specs.typedefType(&decl, finalTy, &mut session.types)
+      }
       if (decl.name != Ident.NONE) {
         const nodeIdx := @cast<u32>(self.typed.stmtExprNodes.len())
         const localTagId := (0x80000000 | nodeIdx)
@@ -3411,8 +3475,9 @@ impl Parser {
           initId != NO_INIT
         )
         if (!isTypedef) {
+          ScopeTable.setAlignment(&mut self.scope, decl.name, localAlign)
           // `exprId` holds the `__attribute__((cleanup(f)))` call, run when the block ends.
-          const cleanupAttr := (decl.cleanup != 0) ? decl.cleanup : specs.attrs.cleanup
+          const cleanupAttr := (decl.attrs.cleanup != 0) ? decl.attrs.cleanup : specs.attrs.cleanup
           cleanupCall := NO_EXPR
           if (cleanupAttr != 0) {
             cleanupCall = try Parser.makeCleanupCall(&mut *self, cleanupAttr - 1, decl.name, decl.nameSpan, &mut *session)
@@ -3428,6 +3493,7 @@ impl Parser {
             .childrenLen = 0,
             .localDeclId = localTagId,
             .localTy = finalTy,
+            .localAlign = localAlign,
             .localInitId = initId,
             .span = decl.nameSpan,
           })
@@ -4026,6 +4092,9 @@ impl Parser {
     } else if (sameBytes(idBytes, "__builtin_parity") || sameBytes(idBytes, "__builtin_parityl") || sameBytes(idBytes, "__builtin_parityll")) {
       bKind = BuiltinKind.Parity
       retTy = session.types.intType()
+    } else if (sameBytes(idBytes, "__builtin_clrsb") || sameBytes(idBytes, "__builtin_clrsbl") || sameBytes(idBytes, "__builtin_clrsbll")) {
+      bKind = BuiltinKind.Clrsb
+      retTy = session.types.intType()
     } else {
       return .Ok(.None)
     }
@@ -4037,15 +4106,38 @@ impl Parser {
 
     // These have prototypes: the bits counted are those of the parameter's type, which the name ends in.
     if ((bKind == BuiltinKind.Clz || bKind == BuiltinKind.Ctz || bKind == BuiltinKind.Popcount
-      || bKind == BuiltinKind.Ffs || bKind == BuiltinKind.Parity) && args.len() > 0usize) {
+      || bKind == BuiltinKind.Ffs || bKind == BuiltinKind.Parity || bKind == BuiltinKind.Clrsb) && args.len() > 0usize) {
       const a0Id := args.asSlice()[0usize]
-      const a0Ty := session.types.lvalueConvert(self.typed.getExpr(a0Id).ty)
+      const a0 := self.typed.getExpr(a0Id)
+      const a0Ty := session.types.lvalueConvert(a0.ty)
       if (session.types.isArithmetic(a0Ty)) {
         const suffix := idBytes.len - (idBytes[idBytes.len - 1] == 'l' ? 1usize : 0usize)
         const isLongLong := suffix < idBytes.len && idBytes[suffix - 1] == 'l'
-        const paramTy := isLongLong
-          ? session.types.scalar(ScalarKind.UnsignedLongLong)
-        : (suffix < idBytes.len ? session.types.scalar(ScalarKind.UnsignedLong) : session.types.unsignedIntType())
+        const isLong := suffix < idBytes.len
+        const isSigned := bKind == BuiltinKind.Clrsb || bKind == BuiltinKind.Ffs
+        const paramTy := session.types.scalar(isLongLong ? (isSigned ? ScalarKind.LongLong : ScalarKind.UnsignedLongLong)
+          : isLong ? (isSigned ? ScalarKind.Long : ScalarKind.UnsignedLong)
+          : (isSigned ? ScalarKind.Int : ScalarKind.UnsignedInt))
+        // Of an integer constant expression the count is one too, as in GCC and Clang.
+        if (a0.isIntConstExpr && args.len() == 1usize) {
+          match try Parser.evalIntConstExpr(&mut *self, a0Id, &*session) {
+            .Some(value) => {
+              width: u32 = 64
+              match try Layout.typeLayout(self.alloc, &session.types, paramTy, &self.target) {
+                .Some(layout) => { width = @cast<u32>(layout.size) * 8 },
+                .None => {},
+              }
+              const count := countConstBits(bKind, value.lo, width)
+              ex := TT.makeExpr(ExprKind.IntLit, retTy, fullSp)
+              ex.isConstExpr = true
+              ex.isIntConstExpr = true
+              ex.isNullPtrConst = false
+              ex.constValIdx = try session.addConstVal(ConstVal.fromUnsigned(U128.fromU64(@cast<u64>(count)), retTy))
+              return .Ok(.Some(try self.typed.addExpr(ex)))
+            },
+            .None => {},
+          }
+        }
         converted := TT.makeExpr(ExprKind.Cast, paramTy, fullSp)
         converted.lhs = a0Id
         args.asMutSlice()[0usize] = try self.typed.addExpr(converted)
@@ -4726,7 +4818,8 @@ impl Parser {
                 .ty = specs.ty,
                 .isBitField = false,
                 .bitWidth = 0,
-                .explicitAlign = specs.alignasBytes,
+                .explicitAlign = specs.alignasBytes > specs.attrs.explicitAlign ? specs.alignasBytes : specs.attrs.explicitAlign,
+                .isPacked = specs.attrs.isPacked,
                 .isAnonymousRecord = true,
                 .isFlexibleArray = false,
               })
@@ -4758,18 +4851,6 @@ impl Parser {
           .funcAttrs = FuncAttrs.none(),
           .attrs = AttrSet.make(self.alloc),
           .asmLabelIdx = NO_ASM_LABEL,
-          .isNoreturn = false,
-          .isReturnsTwice = false,
-          .isGnuInline = false,
-          .isAlwaysInline = false,
-          .isNoInline = false,
-          .isConstFunction = false,
-          .isCold = false,
-          .constructor = 0,
-          .destructor = 0,
-          .cleanup = 0,
-          .isWeak = false,
-          .alias = 0,
           .span = specs.span,
         }
 
@@ -4806,6 +4887,8 @@ impl Parser {
             },
             .None => {},
           }
+          const widthAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+          try declRes.attrs.absorb(&widthAttrs)
         }
 
         const fieldTy := declRes.ty
@@ -4884,7 +4967,8 @@ impl Parser {
           .ty = fieldTy,
           .isBitField = isBitField,
           .bitWidth = bitWidth,
-          .explicitAlign = specs.alignasBytes,
+          .explicitAlign = specs.objectAlign(&declRes),
+          .isPacked = specs.attrs.isPacked || declRes.attrs.isPacked,
           .isAnonymousRecord = false,
           .isFlexibleArray = isFam,
         })
@@ -4916,11 +5000,11 @@ impl Parser {
     }
 
     const postAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
-    const recPack := ((tagAttrs.isPacked || postAttrs.isPacked) ? (1) : (self.pragmaState.currentPack))
-    const recAlign: u32 = postAttrs.hasExplicitAlign
-      ? postAttrs.explicitAlign
-      : (tagAttrs.hasExplicitAlign ? tagAttrs.explicitAlign : 0)
-    _ := session.types.completeRecord(typeTagId, fields, recPack, recAlign)
+    if (tagAttrs.isPacked || postAttrs.isPacked) {
+      for (i: usize = 0; i < fields.len(); i++) { fields.asMutSlice()[i].isPacked = true }
+    }
+    const recAlign: u32 = postAttrs.hasExplicitAlign ? postAttrs.lastAlign : tagAttrs.lastAlign
+    _ := session.types.completeRecord(typeTagId, fields, self.pragmaState.currentPack, recAlign)
     if (tagAttrs.isTransparentUnion || postAttrs.isTransparentUnion) {
       session.types.markTransparentUnion(tagType)
     }
@@ -4950,7 +5034,7 @@ impl Parser {
     embedPool: &EmbedPool,
     idents: &IdentTable
   ) -> Result<TypeId, AllocError> {
-    _ := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    enumAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
     hasName := false
     tagIdent := Ident.NONE
     tagNameSpan := Span.fromToken(kwTok)
@@ -5192,8 +5276,13 @@ impl Parser {
     }
     try Parser.requirePunct(&mut *self, Tok.TK_RBRACE, chunkPool, embedPool, idents)
 
+    const postAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    // Of these, GCC heeds only `packed`: an `aligned` here changes nothing.
+    try enumAttrs.absorb(&postAttrs)
     underlying := fixedUnderlying
-    if (!hasFixedUnderlying) {
+    if (!hasFixedUnderlying && enumAttrs.isPacked) {
+      underlying = session.types.scalar(Ty.packedEnumUnderlying(minVal, maxVal, &self.target))
+    } else if (!hasFixedUnderlying) {
       const maxU := ((maxVal.isNegative()) ? (U128.zero()) : (maxVal.toU128Bits()))
       underlying = match Ty.selectEnumUnderlyingType(minVal, maxVal, !maxVal.isNegative(), maxU, &self.target, self.mode) {
         .Some(sk) => session.types.scalar(sk),
@@ -5268,42 +5357,7 @@ impl Parser {
       // Leading / interleaved attributes (`AT-1`).
       const stepAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
       if (stepAttrs.hasGnuExtension) { hasGnuExt = true }
-      if (stepAttrs.isNoreturn) {
-        attrs.isNoreturn = true
-        attrs.noreturnLoc = stepAttrs.noreturnLoc
-        attrs.noreturnLineCol = stepAttrs.noreturnLineCol
-        attrs.noreturnEndLine = stepAttrs.noreturnEndLine
-        attrs.noreturnEndCol = stepAttrs.noreturnEndCol
-      }
-      if (stepAttrs.isDeprecated) { attrs.isDeprecated = true }
-      if (stepAttrs.isNodiscard) { attrs.isNodiscard = true }
-      if (stepAttrs.isMaybeUnused) { attrs.isMaybeUnused = true }
-      if (stepAttrs.isPacked) { attrs.isPacked = true }
-      if (stepAttrs.isUnsequenced) { attrs.isUnsequenced = true }
-      if (stepAttrs.isReproducible) { attrs.isReproducible = true }
-      if (stepAttrs.isReturnsTwice) { attrs.isReturnsTwice = true }
-      if (stepAttrs.isGnuInline) { attrs.isGnuInline = true }
-      if (stepAttrs.isAlwaysInline) { attrs.isAlwaysInline = true }
-      if (stepAttrs.isNoInline) { attrs.isNoInline = true }
-      if (stepAttrs.isConstFunction) { attrs.isConstFunction = true }
-      if (stepAttrs.isCold) { attrs.isCold = true }
-      if (stepAttrs.constructor != 0) { attrs.constructor = stepAttrs.constructor }
-      if (stepAttrs.destructor != 0) { attrs.destructor = stepAttrs.destructor }
-      if (stepAttrs.cleanup != 0) { attrs.cleanup = stepAttrs.cleanup }
-      if (stepAttrs.isWeak) { attrs.isWeak = true }
-      if (stepAttrs.hasVisibility) {
-        attrs.hasVisibility = true
-        attrs.visibility = stepAttrs.visibility
-      }
-      if (stepAttrs.hasAlias) {
-        attrs.hasAlias = true
-        attrs.aliasTarget.clear()
-        try attrs.aliasTarget.pushBytes(stepAttrs.aliasTarget.asBytes())
-      }
-      if (stepAttrs.hasExplicitAlign) {
-        attrs.hasExplicitAlign = true
-        attrs.explicitAlign = stepAttrs.explicitAlign
-      }
+      try attrs.absorb(&stepAttrs)
 
       const tok := try Parser.peek(&mut *self, chunkPool, embedPool, idents)
       if (tok.kind == CTokenKind.Eof) {
@@ -6084,12 +6138,16 @@ impl Parser {
 
     // 1. Parse optional leading calling-convention/attribute prefixes (`__cdecl`, `__stdcall`, etc.)
     //    and leading pointer chain `* [quals] [attrs] ...`.
-    _ := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    declAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
     ptrQuals := Vec<Quals>.new(self.alloc)
     ptrRestrictSpans := Vec<Span>.new(self.alloc)
     ptrHasRestrict := Vec<bool>.new(self.alloc)
+    ptrAligns := Vec<u32>.new(self.alloc)
+    ptrAttrs := AttrSet.make(self.alloc)
     while (try Parser.consumePunct(&mut *self, Tok.TK_STAR, chunkPool, embedPool, idents)) {
-      _ := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      const starAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      try ptrAttrs.absorb(&starAttrs)
+      starAlign := starAttrs.lastAlign
       pq := Quals.none()
       rSpan := startSpan
       hasR := false
@@ -6113,7 +6171,9 @@ impl Parser {
           }
           pq = res.quals
         } else if (try Attr.startsAttrSpecifier(&mut self.stream, chunkPool, embedPool, idents, &self.target)) {
-          _ := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+          const qualAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+          try ptrAttrs.absorb(&qualAttrs)
+          if (qualAttrs.hasExplicitAlign) { starAlign = qualAttrs.lastAlign }
         } else {
           break
         }
@@ -6121,7 +6181,14 @@ impl Parser {
       try ptrQuals.push(pq)
       try ptrRestrictSpans.push(rSpan)
       try ptrHasRestrict.push(hasR)
+      try ptrAligns.push(starAlign)
     }
+
+    // After a `*` the attributes are about the declared name, but these are about the pointer type.
+    ptrAttrs.isPacked = false
+    ptrAttrs.hasVisibility = false
+    ptrAttrs.dropAlign()
+    try declAttrs.absorb(&ptrAttrs)
 
     // Wrap `baseTy` in the outer pointer chain right now.
     curTy := baseTy
@@ -6137,6 +6204,9 @@ impl Parser {
       if (!pqs[pi].isEmpty()) {
         curTy = try session.types.qualify(curTy, pqs[pi])
       }
+      if (ptrAligns.asSlice()[pi] != 0) {
+        curTy = try session.types.alignedOf(curTy, ptrAligns.asSlice()[pi])
+      }
       pi = pi + 1usize
     }
 
@@ -6146,7 +6216,6 @@ impl Parser {
     endSpan := startSpan
     hasInnerGroup := false
     innerGroupStart := TokenStream.save(&self.stream)
-    innerPlaceholder := TypeId.invalid()
     innerRes := DeclaratorResult {
       .name = Ident.NONE,
       .nameSpan = startSpan,
@@ -6162,20 +6231,8 @@ impl Parser {
       .hasFuncDecl = false,
       .isArrayIncomplete = false,
       .funcAttrs = FuncAttrs.none(),
-      .attrs = AttrSet.make(self.alloc),
+      .attrs = declAttrs,
       .asmLabelIdx = NO_ASM_LABEL,
-      .isNoreturn = false,
-      .isReturnsTwice = false,
-      .isGnuInline = false,
-      .isAlwaysInline = false,
-      .isNoInline = false,
-      .isConstFunction = false,
-      .isCold = false,
-      .constructor = 0,
-      .destructor = 0,
-      .cleanup = 0,
-      .isWeak = false,
-      .alias = 0,
       .span = startSpan,
     }
 
@@ -6221,8 +6278,7 @@ impl Parser {
       nameSpan = Span.fromToken(idTok)
       endSpan = nameSpan
       const idAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      oldIdAttrs := replace<AttrSet>(&mut innerRes.attrs, idAttrs)
-      _ := &oldIdAttrs
+      try innerRes.attrs.absorb(&idAttrs)
     }
 
     // 3. Parse postfix array `[...]` and function `(...)` suffixes (collected and applied right-to-left
@@ -6347,7 +6403,8 @@ impl Parser {
           })
         }
         endSpan = Span.fromToken(rb)
-        _ := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+        const postArrayAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+        try innerRes.attrs.absorb(&postArrayAttrs)
         try suffixKind.push(1)
         try arrKindList.push(ak)
         try arrLenList.push(aLen)
@@ -6410,6 +6467,8 @@ impl Parser {
             const rawPTy := pDecl.ty
             if (pSpecs.hasAlignas) {
               try Parser.emitDiag(&mut *self, DiagCode.AlignasInvalidPlacement, pSpecs.alignasSpan)
+            } else if (pSpecs.objectAlign(&pDecl) != 0) {
+              try Parser.emitDiag(&mut *self, DiagCode.AlignasInvalidPlacement, pDecl.nameSpan)
             }
             if (session.types.isVoid(rawPTy) && pDecl.name == Ident.NONE && pTypes.len() == 0usize
               && !(try Parser.peekPunct(&mut *self, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
@@ -6458,42 +6517,7 @@ impl Parser {
         const rp := try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
         endSpan = Span.fromToken(rp)
         const postFnAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
-        if (postFnAttrs.isNoreturn) { innerRes.isNoreturn = true }
-        if (postFnAttrs.isReturnsTwice) {
-          innerRes.isReturnsTwice = true
-        }
-        if (postFnAttrs.isGnuInline) {
-          innerRes.isGnuInline = true
-        }
-        if (postFnAttrs.isAlwaysInline) {
-          innerRes.isAlwaysInline = true
-        }
-        if (postFnAttrs.isConstFunction) { innerRes.isConstFunction = true }
-        if (postFnAttrs.isNoInline) {
-          innerRes.isNoInline = true
-        }
-        if (postFnAttrs.isCold) {
-          innerRes.isCold = true
-        }
-        if (postFnAttrs.constructor != 0) {
-          innerRes.constructor = postFnAttrs.constructor
-        }
-        if (postFnAttrs.destructor != 0) {
-          innerRes.destructor = postFnAttrs.destructor
-        }
-        if (postFnAttrs.hasVisibility) {
-          innerRes.attrs.hasVisibility = true
-          innerRes.attrs.visibility = postFnAttrs.visibility
-        }
-        if (postFnAttrs.isWeak) {
-          innerRes.isWeak = true
-        }
-        if (postFnAttrs.hasAlias) {
-          innerRes.alias = (try session.addAsmLabel(postFnAttrs.aliasTarget.asBytes())) + 1
-        }
-        if (postFnAttrs.cleanup != 0) {
-          innerRes.cleanup = postFnAttrs.cleanup
-        }
+        try innerRes.attrs.absorb(&postFnAttrs)
         fBits: u8 = FUNC_ATTR_NONE
         if (postFnAttrs.isReproducible) { fBits = (fBits | FUNC_ATTR_REPRODUCIBLE) }
         if (postFnAttrs.isUnsequenced) { fBits = (fBits | FUNC_ATTR_UNSEQUENCED) }
@@ -6533,6 +6557,12 @@ impl Parser {
         const aSpan := arrSpanList.asSlice()[arrIdx]
         if (session.types.isFunction(curTy) || !session.types.isComplete(curTy)) {
           try Parser.emitDiag(&mut *self, DiagCode.ArrayElementInvalid, aSpan)
+        } else if (session.types.typedefAlignOf(curTy) != 0) {
+          if let .Some(elem) = try Layout.typeLayout(self.alloc, &session.types, curTy, &self.target) {
+            if (elem.size % @cast<u64>(elem.alignment) != 0) {
+              try Parser.emitDiag(&mut *self, DiagCode.ArrayElementInvalid, aSpan)
+            }
+          }
         }
         if (hasFlexibleArrayMember(&session.types, curTy)) {
           try Parser.emitDiag(&mut *self, DiagCode.FlexibleArrayInUnionOrNested, aSpan)
@@ -6587,21 +6617,6 @@ impl Parser {
 
     // 3b. Trailing `__asm("symbol")` and `__attribute__((...))` / nullability after declarator (`EXT-2`).
     asmLabelIdx := innerRes.asmLabelIdx
-    declNoreturn := innerRes.isNoreturn || innerRes.attrs.isNoreturn
-    declReturnsTwice := innerRes.isReturnsTwice || innerRes.attrs.isReturnsTwice
-    declGnuInline := innerRes.isGnuInline || innerRes.attrs.isGnuInline
-    declAlwaysInline := innerRes.isAlwaysInline || innerRes.attrs.isAlwaysInline
-    declNoInline := innerRes.isNoInline || innerRes.attrs.isNoInline
-    declConstFunction := innerRes.isConstFunction || innerRes.attrs.isConstFunction
-    declCold := innerRes.isCold || innerRes.attrs.isCold
-    declConstructor: u32 = innerRes.constructor != 0 ? innerRes.constructor : innerRes.attrs.constructor
-    declDestructor: u32 = innerRes.destructor != 0 ? innerRes.destructor : innerRes.attrs.destructor
-    declCleanup: u32 = innerRes.cleanup != 0 ? innerRes.cleanup : innerRes.attrs.cleanup
-    declWeak := innerRes.isWeak || innerRes.attrs.isWeak
-    declAlias: u32 = innerRes.alias
-    if (innerRes.attrs.hasAlias) {
-      declAlias = (try session.addAsmLabel(innerRes.attrs.aliasTarget.asBytes())) + 1
-    }
     while (true) {
       const trTok := try Parser.peek(&mut *self, chunkPool, embedPool, idents)
       if (isKw(trTok, Keyword.Asm)) {
@@ -6613,46 +6628,7 @@ impl Parser {
       }
       if (try Attr.startsAttrSpecifier(&mut self.stream, chunkPool, embedPool, idents, &self.target)) {
         const trAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
-        if (trAttrs.explicitAlign > innerRes.attrs.explicitAlign) {
-          innerRes.attrs.hasExplicitAlign = true
-          innerRes.attrs.explicitAlign = trAttrs.explicitAlign
-        }
-        if (trAttrs.isNoreturn) { declNoreturn = true }
-        if (trAttrs.isReturnsTwice) {
-          declReturnsTwice = true
-        }
-        if (trAttrs.isGnuInline) {
-          declGnuInline = true
-        }
-        if (trAttrs.isAlwaysInline) {
-          declAlwaysInline = true
-        }
-        if (trAttrs.isConstFunction) { declConstFunction = true }
-        if (trAttrs.isNoInline) {
-          declNoInline = true
-        }
-        if (trAttrs.isCold) {
-          declCold = true
-        }
-        if (trAttrs.constructor != 0) {
-          declConstructor = trAttrs.constructor
-        }
-        if (trAttrs.destructor != 0) {
-          declDestructor = trAttrs.destructor
-        }
-        if (trAttrs.cleanup != 0) {
-          declCleanup = trAttrs.cleanup
-        }
-        if (trAttrs.hasVisibility) {
-          innerRes.attrs.hasVisibility = true
-          innerRes.attrs.visibility = trAttrs.visibility
-        }
-        if (trAttrs.isWeak) {
-          declWeak = true
-        }
-        if (trAttrs.hasAlias) {
-          declAlias = (try session.addAsmLabel(trAttrs.aliasTarget.asBytes())) + 1
-        }
+        try innerRes.attrs.absorb(&trAttrs)
         continue
       }
       break
@@ -6662,16 +6638,16 @@ impl Parser {
     if (hasInnerGroup) {
       const afterOuter := TokenStream.save(&self.stream)
       TokenStream.restore(&mut self.stream, innerGroupStart)
+      groupAttrs := try Parser.parseAttrs(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      if (try Parser.peekPunct(&mut *self, Tok.TK_STAR, chunkPool, embedPool, idents)) { groupAttrs.dropAlign() }
       inner := try Parser.parseDeclarator(&mut *self, curTy, allowAbstract, &mut *session, chunkPool, embedPool, idents)
       TokenStream.restore(&mut self.stream, afterOuter)
       inParamNames := replace<Vec<u32>>(&mut inner.paramNames, Vec<u32>.new(self.alloc))
       inParamTypes := replace<Vec<TypeId>>(&mut inner.paramTypes, Vec<TypeId>.new(self.alloc))
       inParamVlaRanges := replace<Vec<BodyRange>>(&mut inner.paramVlaRanges, Vec<BodyRange>.new(self.alloc))
       inAttrs := replace<AttrSet>(&mut inner.attrs, AttrSet.make(self.alloc))
-      if (innerRes.attrs.hasVisibility) {
-        inAttrs.hasVisibility = true
-        inAttrs.visibility = innerRes.attrs.visibility
-      }
+      try inAttrs.absorb(&groupAttrs)
+      try inAttrs.absorb(&innerRes.attrs)
       return .Ok(DeclaratorResult {
         .name = inner.name,
         .nameSpan = inner.nameSpan,
@@ -6689,18 +6665,6 @@ impl Parser {
         .funcAttrs = outermostFuncAttrs,
         .attrs = inAttrs,
         .asmLabelIdx = ((asmLabelIdx != NO_ASM_LABEL) ? (asmLabelIdx) : (inner.asmLabelIdx)),
-        .isNoreturn = declNoreturn || inner.isNoreturn,
-        .isReturnsTwice = declReturnsTwice || inner.isReturnsTwice,
-        .isGnuInline = declGnuInline || inner.isGnuInline,
-        .isAlwaysInline = declAlwaysInline || inner.isAlwaysInline,
-        .isNoInline = declNoInline || inner.isNoInline,
-        .isConstFunction = declConstFunction || inner.isConstFunction,
-        .isCold = declCold || inner.isCold,
-        .constructor = declConstructor != 0 ? declConstructor : inner.constructor,
-        .destructor = declDestructor != 0 ? declDestructor : inner.destructor,
-        .cleanup = declCleanup != 0 ? declCleanup : inner.cleanup,
-        .isWeak = declWeak || inner.isWeak,
-        .alias = declAlias != 0 ? declAlias : inner.alias,
         .span = Span.merge(startSpan, endSpan),
       })
     }
@@ -6723,18 +6687,6 @@ impl Parser {
       .funcAttrs = outermostFuncAttrs,
       .attrs = outAttrs,
       .asmLabelIdx = asmLabelIdx,
-      .isNoreturn = declNoreturn,
-      .isReturnsTwice = declReturnsTwice,
-      .isGnuInline = declGnuInline,
-      .isAlwaysInline = declAlwaysInline,
-      .isNoInline = declNoInline,
-      .isConstFunction = declConstFunction,
-      .isCold = declCold,
-      .constructor = declConstructor,
-      .destructor = declDestructor,
-      .cleanup = declCleanup,
-      .isWeak = declWeak,
-      .alias = declAlias,
       .span = Span.merge(startSpan, endSpan),
     })
   }
@@ -7126,7 +7078,9 @@ impl Parser {
         takeWhole = true
       }
       if (takeWhole) {
+        self.initDepth += 1
         const id := try Parser.parseInitializer(&mut *self, ty, isConstexpr, requireConst, &mut *session, chunkPool, embedPool, idents)
+        self.initDepth -= 1
         nodes.asMutSlice()[@cast<usize>(at)].leaf = id
         return .Ok(true)
       }
@@ -7164,11 +7118,19 @@ impl Parser {
     nodes: &Vec<InitNode>,
     at: u32,
     materializeValue: bool,
+    requireConst: bool,
     session: &mut DeclSession
   ) -> Result<u32, AllocError> {
-    const n := nodes.asSlice()[@cast<usize>(at)]
+    n := nodes.asSlice()[@cast<usize>(at)]
     if (n.leaf != NO_INIT) {
       return .Ok(n.leaf)
+    }
+    if (at != 0 && n.ty.isValid()) {
+      const array := session.types.node(session.types.unqualified(n.ty))
+      if (array.kind == TypeKind.Array && array.arrayKind == ArrayKind.Incomplete) {
+        const elemTy := array.inner
+        n.ty = try session.types.arrayOf(elemTy, ArrayKind.Constant, n.childEnd)
+      }
     }
     const dst := session.types.unqualified(n.ty)
     items := Vec<InitItem>.new(self.alloc)
@@ -7179,13 +7141,19 @@ impl Parser {
     c := n.firstChild
     while (c != NO_INIT_NODE) {
       const cn := nodes.asSlice()[@cast<usize>(c)]
-      const cid := try Parser.emitInitNode(&mut *self, nodes, c, materializeValue, &mut *session)
+      const cid := try Parser.emitInitNode(&mut *self, nodes, c, materializeValue, requireConst, &mut *session)
       const ci := self.typed.getInit(cid)
       if (!ci.isConst) {
         allConstInit = false
       }
       if (!ci.isConst || ci.constValIdx == NO_CONST) {
         allConst = false
+      }
+      if (dst.isValid() && isFlexibleMember(&session.types, dst, cn.index)) {
+        const empty := ci.kind == InitKind.Zero
+        if (!requireConst || ((at != 0 || self.initDepth > 0) && !empty)) {
+          try Parser.emitDiag(&mut *self, DiagCode.FlexibleArrayInitializer, ci.span)
+        }
       }
       try items.push(InitItem { .index = cn.index, .initId = cid })
       if (at != 0) {
@@ -7449,7 +7417,7 @@ impl Parser {
             stack.truncate(rangeDepth)
             const elemTy := initSubobjectType(&session.types, nodes.asSlice()[@cast<usize>(rangeParent)].ty, rangeLo)
             const loNode := try initChildNode(&mut nodes, rangeParent, rangeLo, elemTy, false, startSpan)
-            const rid := try Parser.emitInitNode(&mut *self, &nodes, loNode, materializeValue, &mut *session)
+            const rid := try Parser.emitInitNode(&mut *self, &nodes, loNode, materializeValue, requireConst, &mut *session)
             initClearNode(&mut nodes, loNode)
             nodes.asMutSlice()[@cast<usize>(loNode)].leaf = rid
             r := rangeLo
@@ -7514,7 +7482,7 @@ impl Parser {
     }
     nodes.asMutSlice()[0usize].ty = finalTy
     nodes.asMutSlice()[0usize].span = Span.merge(startSpan, Span.fromToken(rb))
-    return .Ok(try Parser.emitInitNode(&mut *self, &nodes, root, materializeValue, &mut *session))
+    return .Ok(try Parser.emitInitNode(&mut *self, &nodes, root, materializeValue, requireConst, &mut *session))
   }
 
   fn finishStringArrayInit(
@@ -7563,6 +7531,23 @@ impl Parser {
       .constValIdx = NO_CONST,
       .span = span,
     }))
+  }
+
+  /// Whether `ty` is complete at this point of the file. A function body is parsed after the whole
+  /// file, so `TypeArena` alone also knows the tags that are completed only after the body.
+  pub fn isCompleteHere(self: &mut Self, ty: TypeId, session: &DeclSession) -> Result<bool, AllocError> {
+    if (!session.types.isComplete(ty)) { return .Ok(false) }
+    at := session.types.lvalueConvert(ty)
+    while (session.types.node(at).kind == TypeKind.Array) {
+      at = session.types.lvalueConvert(session.types.node(at).inner)
+    }
+    if (session.types.node(at).kind != TypeKind.Tag) { return .Ok(true) }
+    const tag := session.types.node(at).tag.index
+    try ScopeTable.recordIndirectTagQuery(&mut self.scope, tag)
+    return match self.scope.getTagById(tag) {
+      .Some(record) => .Ok(record.isComplete || record.scopeDepth != 0),
+      .None => .Ok(true),
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -7744,6 +7729,9 @@ impl Parser {
       }
 
       finalTy := decl.ty
+      if (isTypedef) {
+        finalTy = try specs.typedefType(&decl, finalTy, &mut session.types)
+      }
       const isFunc := session.types.isFunction(finalTy)
       // GCC `typedef union {...} T __attribute__((transparent_union));` marks the union itself.
       if (isTypedef && (decl.attrs.isTransparentUnion || specs.attrs.isTransparentUnion)) {
@@ -7891,16 +7879,16 @@ impl Parser {
       }
 
       // Check incomplete / `void` object declaration (`TY-11` C0080, `CON-6` C0076).
-      if (!isTypedef && !isFunc && !isExtern && !hasInit && !isAutoInference) {
+      if (!isTypedef && !isFunc && (hasInit || !isExtern) && !isAutoInference) {
         if (session.types.isVoid(finalTy)) {
           try Parser.emitDiag(&mut *self, DiagCode.VoidObjectNotAllowed, decl.nameSpan)
         } else if (!session.types.isComplete(finalTy)) {
-          // Note: `int a[];` at file scope is a valid tentative incomplete array (completed at end
-          // of TU as `[1]`), whereas `struct Incomplete obj;` is C0076!
-          const unq := session.types.unqualified(finalTy)
-          const isIncompleteArr := unq.isValid() && session.types.node(unq).kind == TypeKind.Array
-            && session.types.node(unq).arrayKind == ArrayKind.Incomplete
-          if (!isIncompleteArr) {
+          // The rest of the file may complete a tentative definition: `int a[];` becomes `[1]`,
+          // and `reconcile` rejects a `struct S s;` whose type is still incomplete at the end.
+          const unq := session.types.node(session.types.unqualified(finalTy))
+          const completable := unq.kind == TypeKind.Tag
+            || (unq.kind == TypeKind.Array && unq.arrayKind == ArrayKind.Incomplete)
+          if (!completable || (hasInit && unq.kind == TypeKind.Tag)) {
             try Parser.emitDiag(&mut *self, DiagCode.IncompleteTypeNotAllowed, decl.nameSpan)
           }
         }
@@ -8054,33 +8042,33 @@ impl Parser {
           try Parser.recordConstexprVal(&mut *self, decl.name, constValIdx)
         }
         const ceHash: u64 = ((isConstexpr && constValIdx != NO_CONST) ? (CE.constValDigest(session.getConstVal(constValIdx)).low) : (0))
-        const isNoreturn := isFunc && (specs.isNoreturn || specs.attrs.isNoreturn || decl.isNoreturn)
+        const isNoreturn := isFunc && (specs.isNoreturn || specs.attrs.isNoreturn || decl.attrs.isNoreturn)
         // Between a push and a pop, `#pragma GCC visibility` counts as an attribute.
         const inVisibility := self.pragmaState.visibilityStack.len() > 0
         const hasVisibility := decl.attrs.hasVisibility || specs.attrs.hasVisibility || inVisibility
         const visibility := decl.attrs.hasVisibility ? decl.attrs.visibility
           : specs.attrs.hasVisibility ? specs.attrs.visibility
           : inVisibility ? self.pragmaState.currentVisibility : session.features.visibility
-        declWeak := specs.attrs.isWeak || decl.isWeak
+        declWeak := specs.attrs.isWeak || decl.attrs.isWeak
         for (wi: usize = 0; wi < self.typed.pragmaWeak.len() && !declWeak; wi++) {
           declWeak = sameBytes(self.typed.pragmaWeak.asSlice()[wi].asBytes(), idents.spelling(decl.name))
         }
-        declAliasIdx: u32 = decl.alias
-        if (declAliasIdx == 0 && specs.attrs.hasAlias) {
+        declAliasIdx: u32 = 0
+        if (decl.attrs.hasAlias) {
+          declAliasIdx = (try session.addAsmLabel(decl.attrs.aliasTarget.asBytes())) + 1
+        } else if (specs.attrs.hasAlias) {
           declAliasIdx = (try session.addAsmLabel(specs.attrs.aliasTarget.asBytes())) + 1
         }
-        objectAlign := specs.alignasBytes
-        if (specs.attrs.explicitAlign > objectAlign) { objectAlign = specs.attrs.explicitAlign }
-        if (decl.attrs.explicitAlign > objectAlign) { objectAlign = decl.attrs.explicitAlign }
-        const returnsTwice := specs.attrs.isReturnsTwice || decl.isReturnsTwice
+        objectAlign := isTypedef ? 0u32 : specs.objectAlign(&decl)
+        const returnsTwice := specs.attrs.isReturnsTwice || decl.attrs.isReturnsTwice
         calls := 0u32
         if (isNoreturn) { calls |= 1 }
         if (returnsTwice) { calls |= 2 }
         if (declWeak) { calls |= 4 }
-        if (specs.attrs.isConstFunction || decl.isConstFunction) { calls |= 8 }
-        if (specs.attrs.isAlwaysInline || decl.isAlwaysInline) { calls |= 16 }
-        if (specs.attrs.isNoInline || decl.isNoInline) { calls |= 32 }
-        if (specs.attrs.isCold || decl.isCold) { calls |= 64 }
+        if (specs.attrs.isConstFunction || decl.attrs.isConstFunction) { calls |= 8 }
+        if (specs.attrs.isAlwaysInline || decl.attrs.isAlwaysInline) { calls |= 16 }
+        if (specs.attrs.isNoInline || decl.attrs.isNoInline) { calls |= 32 }
+        if (specs.attrs.isCold || decl.attrs.isCold) { calls |= 64 }
         // An alias of the same unit is reached through its target, as through a label.
         const labelIdx := declAliasIdx != 0 ? declAliasIdx - 1 : decl.asmLabelIdx
         const noLabel: &[u8] = ""
@@ -8090,6 +8078,7 @@ impl Parser {
             && @cast<usize>(earlier.declId) < self.typed.decls.len()) {
             const old := self.typed.decls.at(@cast<usize>(earlier.declId))
             if (old.name == decl.name) { before = old.attributeDigest }
+            if (earlier.alignment > objectAlign) { objectAlign = earlier.alignment }
           }
         }
         const attributeDigest := Scope.declAttributeDigest(
@@ -8120,17 +8109,18 @@ impl Parser {
           .isConstexpr = isConstexpr,
           .isTentative = isTentative,
           .isDefined = isDefined,
-          .isDeprecated = specs.attrs.isDeprecated,
-          .isNodiscard = specs.attrs.isNodiscard,
+          .isDeprecated = specs.attrs.isDeprecated || decl.attrs.isDeprecated,
+          .isNodiscard = specs.attrs.isNodiscard || decl.attrs.isNodiscard,
           .isReturnsTwice = returnsTwice,
-          .isGnuInline = specs.attrs.isGnuInline || decl.isGnuInline,
-          .isAlwaysInline = specs.attrs.isAlwaysInline || decl.isAlwaysInline,
-          .isNoInline = specs.attrs.isNoInline || decl.isNoInline,
-          .isConstFunction = specs.attrs.isConstFunction || decl.isConstFunction,
-          .isCold = specs.attrs.isCold || decl.isCold,
-          .constructor = specs.attrs.constructor != 0 ? specs.attrs.constructor : decl.constructor,
-          .destructor = specs.attrs.destructor != 0 ? specs.attrs.destructor : decl.destructor,
+          .isGnuInline = specs.attrs.isGnuInline || decl.attrs.isGnuInline,
+          .isAlwaysInline = specs.attrs.isAlwaysInline || decl.attrs.isAlwaysInline,
+          .isNoInline = specs.attrs.isNoInline || decl.attrs.isNoInline,
+          .isConstFunction = specs.attrs.isConstFunction || decl.attrs.isConstFunction,
+          .isCold = specs.attrs.isCold || decl.attrs.isCold,
+          .constructor = specs.attrs.constructor != 0 ? specs.attrs.constructor : decl.attrs.constructor,
+          .destructor = specs.attrs.destructor != 0 ? specs.attrs.destructor : decl.attrs.destructor,
           .isWeak = declWeak,
+          .isCommon = isTentative && session.features.commonSymbols && (specs.storageClass & SC_THREAD_LOCAL) == 0,
           .hasVisibility = hasVisibility,
           .visibility = visibility,
           .alias = declAliasIdx,
@@ -8153,6 +8143,7 @@ impl Parser {
           isTentative,
           isDefined
         )
+        ScopeTable.setAlignment(&mut self.scope, decl.name, objectAlign)
 
         if (self.recordingChunk && ScopeTable.isFileScope(&self.scope)) {
           try self.chunkDecls.push(CachedDecl {
@@ -8165,6 +8156,7 @@ impl Parser {
             .tokenIndex = decl.nameSpan.tokenIndex,
             .isTentative = isTentative,
             .isDefined = isDefined,
+            .alignment = objectAlign,
           })
           if (isTentative) {
             try self.chunkTentatives.push(CachedTentativeDef {
@@ -8297,6 +8289,7 @@ pub fn parseTranslationUnit(
     .usedInternalSpans = Vec<Span>.new(a),
     .unevaluatedDepth = 0,
     .structMemberDepth = 0,
+    .initDepth = 0,
     .streamDiagCursor = 0usize,
     .recordingChunk = false,
     .chunkStartInstance = Loc.NO_INSTANCE,
