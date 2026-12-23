@@ -73,6 +73,38 @@ Use `https.pool(a, options, limits)` for verified HTTPS. Keep the client alive a
 - `http.dialExclusive(host, port, timeoutMs)` is the connector for plaintext pools. It applies the timeout and calls [`useKernelTimeouts`](../net). Use `http.dial` for a stream whose descriptor you share with an event loop.
 - Set bounds on body sizes, network timeouts and allowed destinations before accepting external URLs. A same-origin policy alone does not make an arbitrary initial address safe.
 
+## Many requests at once
+
+[std.http.multi](multi.vel) runs many plaintext HTTP/1.1 requests from one thread over reused connections.
+
+```vel
+import std.http as http { HttpError }
+import std.http.multi { Completion, Limits, Multi }
+import std.mem.allocator { AllocRef }
+
+fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
+  client := try Multi.new(a, Limits.defaults())
+  for (i: usize = 0; i < addresses.len; i++) _ := try client.get(addresses[i], @cast<u64>(i))
+  done := Completion.new(a)
+  count: usize = 0
+  while (client.next(&mut done, -1)) {
+    match done.head() {
+      .Ok(info) => { if (info.status == 200) count++ },
+      .Err(_) => {},
+    }
+  }
+  return .Ok(count)
+}
+```
+
+- `submit(method, address, fields, body, token)` starts a request and `get(address, token)` is short for a GET. Both copy what they still need and return without waiting for the peer. An error from them means that nothing was sent. An `https` address returns `Unsupported`.
+- `next(&mut done, waitMs)` waits for the next request to complete or fail. The order is that of completion. `done.token` is the value you gave to `submit`, `done.head()` returns the error of a failed request, and `done.response` holds the whole response. Pass the same `Completion` each time to reuse its storage. `next` returns false when nothing is pending or `waitMs` has passed. You can submit further requests between calls. The network makes progress only inside `next`.
+- `submit` returns a ticket. `cancel(ticket)` gives up the request and closes its connection. It returns false if `next` has already reported the request.
+- `Limits.perHost` caps the connections to one host name and port. Further requests wait in line, without a bound, so check `pending()` before you submit more. `maxIdle` and `idleMs` control reuse. `timeoutMs` covers the time from `submit` to the complete response, including the wait in line. `connectMs` applies to each address. `maxBody` limits each decoded body.
+- Connections are reused under the rules of the pool above, including its check of idle ones. A request that fails after a part of it was sent is never sent again.
+- System DNS lookup blocks the thread. Its result serves new connections to the same host for 5 seconds.
+- A `Multi` belongs to one thread at a time. Use one for each thread to spread the load.
+
 ## Serve a connection
 
 ```vel
