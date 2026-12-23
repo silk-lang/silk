@@ -8,7 +8,7 @@ import std.http.server as server { expectsContinue, reject }
 import std.http.serve_http1 as http1 { Chunks, Reply }
 import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, Lists, Session, Standing, Wire }
-import std.http.serve_poll { Event, Poller, Stop }
+import std.http.serve_poll { BATCH, Event, Poller, Stop }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
 import std.http.websocket { Opcode, Receiver, Role, Sender, WebSocketError }
 import std.http.serve_types { Held, Options, PIECE, Request, Response, Step, Transport }
@@ -25,6 +25,10 @@ import std.time.wall
 pub const INPUT: usize = 65536
 // Replies to pipelined requests are sent once this much is waiting.
 pub const OUTPUT: usize = 65536
+// Replies to different connections are sent once this much is waiting.
+pub const STAGED: usize = 1048576
+// Further looks for events before replies are sent.
+pub const GATHER: usize = 3
 // Reads for one connection before the others have a turn.
 pub const TURNS: usize = 16
 pub const PROGRESS: usize = 16384
@@ -157,8 +161,6 @@ pub owned struct Loop<'a, T> {
   _output: ByteBuf,
   _staged: Vec<Range>,
   _scratch: ByteBuf,
-  // One WebSocket message. Empty until there is a WebSocket.
-  _message: ByteBuf,
   _lists: Lists,
   _sender: Sender,
   _posts: Posts,
@@ -246,7 +248,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       ._a = a, ._options = options, ._app = app, ._source = source, ._stop = stop, ._poller = poller,
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._free = NONE,
       ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
-      ._message = ByteBuf.new(a), ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
+      ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
       ._date = ByteBuf.new(a),
     }
     return .Some(state)
@@ -265,10 +267,12 @@ impl<'a, T: Transport> Loop<'a, T> {
         dateField(&mut self._date, wall.unixNowSecs())
         self._dateUntil = self._now + 500
       }
-      for (i: usize = 0; i < n; i++) {
-        event := self._poller.event(i)
-        if (event.token == LISTENER) self.accept(open)
-          else if (event.token != STOP) self.wake(event)
+      self.handle(n, open)
+      // Under load more requests have arrived by now. Sending small replies
+      // together wakes the peers less often.
+      for (k: usize = 0; k < GATHER && n > 1 && n < BATCH && self.light(); k++) {
+        n = self._poller.wait(0)
+        self.handle(n, open)
       }
       self.sendStaged()
       self.takeTurns()
@@ -285,6 +289,23 @@ impl<'a, T: Transport> Loop<'a, T> {
         }
       } else if (!self._listening && self._now >= self._acceptAt && self._live < self._options.maxConnections) {
         _ := self.listen()
+      }
+    }
+  }
+
+  // Whether replies wait that take less time to send than to wake a peer.
+  fn light(self: &Self) -> bool { return self._staged.len() != 0 && self._output.len() < OUTPUT }
+
+  fn handle(self: &mut Self, events: usize, open: fn(TcpStream) -> Option<T>) {
+    for (i: usize = 0; i < events; i++) {
+      event := self._poller.event(i)
+      if (event.token == LISTENER) self.accept(open)
+        else if (event.token != STOP) self.wake(event)
+      // Finished replies do not wait for slow handlers.
+        if ((i & 7) == 7 && self._staged.len() != 0) {
+        now := os.monotonicNowMs()
+        if (now != self._now) self.sendStaged()
+          self._now = now
       }
     }
   }
@@ -913,50 +934,35 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   // Like requests, for the frames of a WebSocket.
   fn frames(self: &mut Self, i: usize, data: &mut [u8], pos: usize, base: usize) -> Kept {
-    if (self._message.isEmpty()) {
-      match storage(self._a, self._options.maxMessage) {
-        .Some(b) => { self._message = b },
-        .None => {
-          lost: Kept = { 0, 0, false }
-          return lost
+    parts := ops.replace(&mut self._conns.asMutSlice()[i].parts, Vec<Assembly>.new(self._a))
+    while (true) {
+      conn := &mut self._conns.asMutSlice()[i]
+      conn.more = false
+      conn.need = 0
+      if (pos == data.len) break
+        if (conn.closing) {
+        conn.linger = true
+        pos = data.len
+        break
+      }
+      if (self._output.len() - base >= OUTPUT) {
+        conn.more = true
+        break
+      }
+      result := self.frame(i, data[pos..], &mut parts)
+      match result {
+        .Ok(size) => {
+          if (size == 0) break
+            pos += size
+        },
+        .Err(e) => {
+          after := &mut self._conns.asMutSlice()[i]
+          if (!after.parting) _ := sockets.putClose(&mut self._output, &mut self._sender, sockets.closeCode(e), "")
+            after.closing = true
+          after.linger = true
         },
       }
     }
-    // The storage leaves the loop while a message borrows from it.
-    message := ops.replace(&mut self._message, ByteBuf.new(self._a))
-    parts := ops.replace(&mut self._conns.asMutSlice()[i].parts, Vec<Assembly>.new(self._a))
-    {
-      receiver := Receiver.new(Role.Server, message.asMutBytes())
-      while (true) {
-        conn := &mut self._conns.asMutSlice()[i]
-        conn.more = false
-        conn.need = 0
-        if (pos == data.len) break
-          if (conn.closing) {
-          conn.linger = true
-          pos = data.len
-          break
-        }
-        if (self._output.len() - base >= OUTPUT) {
-          conn.more = true
-          break
-        }
-        result := self.frame(i, data[pos..], &mut receiver, &mut parts)
-        match result {
-          .Ok(size) => {
-            if (size == 0) break
-              pos += size
-          },
-          .Err(e) => {
-            after := &mut self._conns.asMutSlice()[i]
-            if (!after.parting) _ := sockets.putClose(&mut self._output, &mut self._sender, sockets.closeCode(e), "")
-              after.closing = true
-            after.linger = true
-          },
-        }
-      }
-    }
-    self._message = message
     self._conns.asMutSlice()[i].parts = parts
     kept: Kept = { pos, data.len, self.stage(i, base) || self.flush(i, base, false) }
     return kept
@@ -964,8 +970,9 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   // Handle the frame at the start of data and return its size. Zero means
   // that it is incomplete.
-  fn frame<'b>(self: &mut Self, i: usize, data: &[u8], receiver: &mut Receiver<'b>, parts: &mut Vec<Assembly>) -> Result<usize, WebSocketError> {
-    size := try sockets.frameSize(data, self._options.maxMessage)
+  fn frame(self: &mut Self, i: usize, data: &mut [u8], parts: &mut Vec<Assembly>) -> Result<usize, WebSocketError> {
+    header: usize = 0
+    size := try sockets.frameSize(data, self._options.maxMessage, &mut header)
     if (size == 0 || size > data.len) {
       self._conns.asMutSlice()[i].need = size
       return .Ok(0)
@@ -973,8 +980,13 @@ impl<'a, T: Transport> Loop<'a, T> {
     used: usize = 0
     if (parts.len() == 0) {
       if ((data[0] & 128) != 0) {
-        // A final frame leaves no state in the receiver, so that all
-        // connections can take turns with one.
+        // The whole message is here.
+        if let .Some(op) = try sockets.plain(data[..size], header) {
+          self.receiveFrame(i, op, data[header..size])
+          self._conns.asMutSlice()[i].renew = true
+          return .Ok(size)
+        }
+        receiver := sockets.inPlace(data[..size], header)
         match try receiver.push(data[..size], &mut used) {
           .Some(event) => { self.receiveFrame(i, event.opcode, receiver.payload()) },
           .None => { return .Err(.InvalidFrame) },
@@ -1086,7 +1098,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     }
     if let .Err(_) = self._staged.push(range) { return false }
     conn.staged = true
-    if (range.to >= OUTPUT) self.sendStaged()
+    if (range.to >= STAGED) self.sendStaged()
       return true
   }
 
