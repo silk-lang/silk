@@ -1,8 +1,9 @@
 /*
  * Start-up code and the part of libc that a small program needs, for x86-64 Linux.
  *
- * The linker uses this file instead of glibc for a Vel executable that asks libc for nothing beyond
- * the functions below. Such a program has no dynamic linker to run and no libc to initialize.
+ * The linker uses this file instead of glibc for an executable that asks libc for nothing beyond the
+ * functions below. For programs from `vel cc` it adds those in `clib.c`. Such a program has no
+ * dynamic linker to run and no libc to initialize.
  * A program that needs anything else, such as threads, `fork`, sockets, or a C library, links with
  * glibc as usual. That is also why nothing here takes a lock: only one thread can exist.
  *
@@ -32,13 +33,23 @@ enum {
   SYS_lseek = 8, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11, SYS_brk = 12, SYS_rt_sigaction = 13,
   SYS_rt_sigprocmask = 14, SYS_ioctl = 16, SYS_pread64 = 17, SYS_pwrite64 = 18, SYS_access = 21,
   SYS_sched_yield = 24, SYS_mremap = 25, SYS_madvise = 28, SYS_nanosleep = 35, SYS_getpid = 39,
-  SYS_fcntl = 72, SYS_flock = 73, SYS_fsync = 74, SYS_ftruncate = 77, SYS_getcwd = 79, SYS_rename = 82,
+  SYS_fcntl = 72, SYS_flock = 73, SYS_fsync = 74, SYS_truncate = 76, SYS_ftruncate = 77, SYS_getcwd = 79,
+  SYS_chdir = 80, SYS_fchdir = 81, SYS_rename = 82,
   SYS_mkdir = 83, SYS_rmdir = 84, SYS_link = 86, SYS_unlink = 87, SYS_symlink = 88, SYS_readlink = 89,
-  SYS_chmod = 90, SYS_getuid = 102, SYS_arch_prctl = 158, SYS_gettid = 186, SYS_getdents64 = 217,
-  SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_tgkill = 234, SYS_openat = 257, SYS_newfstatat = 262, SYS_getrandom = 318
+  SYS_chmod = 90, SYS_fchmod = 91, SYS_chown = 92, SYS_fchown = 93, SYS_lchown = 94, SYS_umask = 95,
+  SYS_getuid = 102, SYS_mknod = 133, SYS_arch_prctl = 158, SYS_gettid = 186, SYS_getdents64 = 217,
+  SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_tgkill = 234, SYS_openat = 257, SYS_mkdirat = 258,
+  SYS_newfstatat = 262, SYS_unlinkat = 263, SYS_renameat = 264, SYS_linkat = 265, SYS_symlinkat = 266,
+  SYS_readlinkat = 267, SYS_utimensat = 280, SYS_getrandom = 318
 };
 
-enum { ENOENT = 2, ENOMEM = 12, EEXIST = 17, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ELOOP = 40 };
+enum { ENOENT = 2, ENOMEM = 12, EACCES = 13, EEXIST = 17, ENODEV = 19, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ELOOP = 40 };
+
+/* `clib.c` replaces the first two. */
+HIDDEN extern const int __vel_rt_ordinary_pages;
+__attribute__((weak)) const int __vel_rt_ordinary_pages = 0;
+HIDDEN void __vel_rt_exit(int status);
+HIDDEN const char *__vel_rt_program = "";
 
 /* ---- Errors ---- */
 
@@ -83,6 +94,8 @@ void abort(void) {
   __vel_rt_syscall(process, thread, number, 0, 0, 0, SYS_tgkill);
   _exit(127);
 }
+
+__attribute__((weak)) void __vel_rt_exit(int status) { _exit(status); }
 
 int getpid(void) { return (int)CALL0(SYS_getpid); }
 u32 getuid(void) { return (u32)CALL0(SYS_getuid); }
@@ -233,6 +246,11 @@ static void flushSmall(void) {
   smallBytes = 0;
 }
 
+/* Ask for huge pages. They save most of the kernel's work for a page at its first touch. */
+static void useHugePages(u64 from, u64 to) {
+  if (!__vel_rt_ordinary_pages) { __vel_rt_syscall((i64)from, (i64)(to - from), 14, 0, 0, 0, SYS_madvise); }
+}
+
 static i64 map(u64 size) {
   return __vel_rt_syscall(0, (i64)size, 3, 0x22, -1, 0, SYS_mmap);
 }
@@ -253,7 +271,7 @@ static int extendBy(u64 size, u64 more) {
     at = huge - lead;
     end = (at + wanted + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
     if ((u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
-      __vel_rt_syscall((i64)huge, (i64)(end - huge), 14, 0, 0, 0, SYS_madvise);
+      useHugePages(huge, end);
       heapEnd = (u8 *)end;
       heapFresh = (u8 *)at;
       top = (Chunk *)(at + 8);
@@ -264,7 +282,7 @@ static int extendBy(u64 size, u64 more) {
   } else if ((u8 *)top + topSize + 8 == heapEnd) {
     end = ((u64)heapEnd + wanted + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
     if ((u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
-      __vel_rt_syscall((i64)heapEnd, (i64)(end - (u64)heapEnd), 14, 0, 0, 0, SYS_madvise);
+      useHugePages((u64)heapEnd, end);
       topSize += end - (u64)heapEnd;
       top->head = topSize | (top->head & BEFORE);
       heapEnd = (u8 *)end;
@@ -309,6 +327,26 @@ static Chunk *fromTop(u64 size) {
   top->head = topSize | BEFORE;
   c->head = size | USED | (c->head & BEFORE);
   if ((u8 *)top + 8 > heapFresh) { heapFresh = (u8 *)top + 8; }
+  return c;
+}
+
+/* The same for a large block. A loop that reads one array and writes another is slow when both are at
+   about the same place in their pages: the processor compares only those bits of the addresses at
+   first, and takes a load for one of the bytes just stored. So let each block start a quarter of a
+   page further into its page than the one before. */
+static Chunk *shadedFromTop(u64 size) {
+  static u64 shade;
+  u64 gap;
+  Chunk *before;
+  Chunk *c;
+  if (topSize < size + 2 * PAGE + 2 * LEAST && !extend(size + 2 * PAGE)) { return fromTop(size); }
+  gap = (shade - (u64)DATA(top)) & (PAGE - 1);
+  shade += PAGE / 4;
+  if (gap == 0) { return fromTop(size); }
+  if (gap < LEAST) { gap += PAGE; }
+  before = fromTop(gap);
+  c = fromTop(size);
+  release(before, gap);
   return c;
 }
 
@@ -374,7 +412,7 @@ static void *largeChunk(u64 size) {
     flushSmall();
     c = fromLists(size);
   }
-  if (c == NULL) { c = fromTop(size); }
+  if (c == NULL) { c = size < 32 * PAGE ? fromTop(size) : shadedFromTop(size); }
   return c != NULL ? DATA(c) : NULL;
 }
 
@@ -684,6 +722,7 @@ i64 lseek(int fd, i64 offset, int from) { return CALL3(SYS_lseek, fd, offset, fr
 int close(int fd) { return (int)CALL1(SYS_close, fd); }
 int fsync(int fd) { return (int)CALL1(SYS_fsync, fd); }
 int flock(int fd, int operation) { return (int)CALL2(SYS_flock, fd, operation); }
+int truncate(const char *path, i64 size) { return (int)CALL2(SYS_truncate, path, size); }
 int ftruncate(int fd, i64 size) { return (int)CALL2(SYS_ftruncate, fd, size); }
 int access(const char *path, int mode) { return (int)CALL2(SYS_access, path, mode); }
 int chmod(const char *path, u32 mode) { return (int)CALL2(SYS_chmod, path, mode); }
@@ -694,6 +733,42 @@ int symlink(const char *target, const char *path) { return (int)CALL2(SYS_symlin
 i64 readlink(const char *path, char *data, u64 size) { return CALL3(SYS_readlink, path, data, size); }
 int link(const char *from, const char *to) { return (int)CALL2(SYS_link, from, to); }
 int unlink(const char *path) { return (int)CALL1(SYS_unlink, path); }
+int fchmod(int fd, u32 mode) { return (int)CALL2(SYS_fchmod, fd, mode); }
+int chown(const char *path, u32 user, u32 group) { return (int)CALL3(SYS_chown, path, user, group); }
+int fchown(int fd, u32 user, u32 group) { return (int)CALL3(SYS_fchown, fd, user, group); }
+int lchown(const char *path, u32 user, u32 group) { return (int)CALL3(SYS_lchown, path, user, group); }
+u32 umask(u32 mode) { return (u32)CALL1(SYS_umask, mode); }
+int mkfifo(const char *path, u32 mode) { return (int)CALL3(SYS_mknod, path, mode | 0010000, 0); }
+int chdir(const char *path) { return (int)CALL1(SYS_chdir, path); }
+int fchdir(int fd) { return (int)CALL1(SYS_fchdir, fd); }
+int mkdirat(int dir, const char *path, u32 mode) { return (int)CALL3(SYS_mkdirat, dir, path, mode); }
+int unlinkat(int dir, const char *path, int flags) { return (int)CALL3(SYS_unlinkat, dir, path, flags); }
+
+int renameat(int fromDir, const char *from, int toDir, const char *to) {
+  return (int)CALL4(SYS_renameat, fromDir, from, toDir, to);
+}
+
+int linkat(int fromDir, const char *from, int toDir, const char *to, int flags) {
+  return (int)check(__vel_rt_syscall(fromDir, (i64)from, toDir, (i64)to, flags, 0, SYS_linkat));
+}
+
+int symlinkat(const char *target, int dir, const char *path) {
+  return (int)CALL3(SYS_symlinkat, target, dir, path);
+}
+
+i64 readlinkat(int dir, const char *path, char *data, u64 size) {
+  return CALL4(SYS_readlinkat, dir, path, data, size);
+}
+
+/* The kernel would take no path as `dir` itself, which only `futimens` offers. */
+int utimensat(int dir, const char *path, const void *times, int flags) {
+  if (path == NULL) { return (int)fail(EINVAL); }
+  return (int)CALL4(SYS_utimensat, dir, path, times, flags);
+}
+
+int futimens(int fd, const void *times) {
+  return (int)check(__vel_rt_syscall(fd, 0, (i64)times, 0, 0, 0, SYS_utimensat));
+}
 
 /* These two take their last argument in the same register as a variadic function would. */
 int open(const char *path, int flags, u32 mode) { return (int)CALL3(SYS_open, path, flags, mode); }
@@ -775,8 +850,61 @@ typedef struct Stat {
   u64 file;
   u64 links;
   u32 mode;
-  u32 rest[29];
+  u32 owners[3];
+  u64 special;
+  u32 rest[24];
 } Stat;
+
+static int isTerminalAt(const char *path, const Stat *terminal) {
+  Stat each;
+  return __vel_rt_syscall((i64)path, (i64)&each, 0, 0, 0, 0, SYS_stat) >= 0 && (each.mode & 0170000) == 0020000
+    && each.device == terminal->device && each.file == terminal->file && each.special == terminal->special;
+}
+
+/* The name of terminal `fd`, which the kernel knows. It can be a name from another mount namespace;
+   then the terminal may still be in one of the usual places. */
+char *ttyname(int fd) {
+  static char name[4096];
+  static const char *const places[] = { "/dev/pts/", "/dev/" };
+  char link[32] = "/proc/self/fd/";
+  char digits[12];
+  Stat terminal;
+  u64 at = 14;
+  u64 count = 0;
+  u64 i;
+  i64 size;
+  int number = fd;
+  if (!isatty(fd) || CALL2(SYS_fstat, fd, &terminal) < 0) { return NULL; }
+  do {
+    digits[count++] = (char)('0' + number % 10);
+    number /= 10;
+  } while (number != 0);
+  while (count != 0) { link[at++] = digits[--count]; }
+  link[at] = 0;
+  size = __vel_rt_syscall((i64)link, (i64)name, sizeof(name) - 1, 0, 0, 0, SYS_readlink);
+  if (size > 0) {
+    name[size] = 0;
+    if (name[0] == '/' && isTerminalAt(name, &terminal)) { return name; }
+  }
+  for (i = 0; i < 2; i++) {
+    const u64 start = strlen(places[i]);
+    const int error = lastError;
+    Dir *dir = opendir(places[i]);
+    u8 *entry;
+    int isFound = 0;
+    lastError = error;
+    if (dir == NULL) { continue; }
+    memcpy(name, places[i], start);
+    while (!isFound && (entry = readdir(dir)) != NULL) {
+      memcpy(name + start, entry + 19, strlen((const char *)entry + 19) + 1);
+      isFound = isTerminalAt(name, &terminal);
+    }
+    closedir(dir);
+    if (isFound) { return name; }
+  }
+  lastError = ENODEV;
+  return NULL;
+}
 
 /* The kernel cannot give a path of 4096 bytes or more. Find the name of each directory in the one
    above it, from the current directory up to the root. Returns the start of the path, which ends at
@@ -988,6 +1116,8 @@ char *realpath(const char *path, char *out) {
     }
     if (linked < 0) {
       lastError = (int)-linked;
+      /* As in glibc, the caller can see which part of the path it is. */
+      if (out != NULL && (linked == -ENOENT || linked == -EACCES) && size < 4096) { memcpy(out, done, size + 1); }
       goto end;
     }
     links++;
@@ -1250,7 +1380,8 @@ HIDDEN void __vel_rt_start(i64 *stack) {
   char **envp = argv + argc + 1;
   const u64 *extra = (const u64 *)envp;
   const Header *headers = NULL;
-  const Header *local = NULL;
+  static const Header noLocals = {.alignment = 1};
+  const Header *local = &noLocals;
   u64 count = 0;
   u64 base = 0;
   u64 random = 0;
@@ -1288,9 +1419,11 @@ HIDDEN void __vel_rt_start(i64 *stack) {
     }
   }
   environ = envp;
+  if (argc > 0) { __vel_rt_program = argv[0]; }
   kernelImage = image;
-  if (local != NULL) {
-    /* Thread-local data ends at the thread pointer, which holds its own address. */
+  {
+    /* Thread-local data ends at the thread pointer, which holds its own address. Objects from other
+     * compilers may use that without having such data. */
     static u8 space[2048] __attribute__((aligned(64)));
     const u64 alignment = local->alignment < 64 ? 64 : local->alignment;
     const u64 size = (local->memorySize + local->alignment - 1) & ~(local->alignment - 1);
@@ -1310,5 +1443,6 @@ HIDDEN void __vel_rt_start(i64 *stack) {
     __vel_rt_syscall(0x1002, (i64)self, 0, 0, 0, 0, SYS_arch_prctl);
   }
   for (each = __init_array_start; each < __init_array_end; each++) { (*each)(argc, argv, envp); }
-  _exit(main(argc, argv, envp));
+  __vel_rt_exit(main(argc, argv, envp));
+  __builtin_unreachable();
 }
