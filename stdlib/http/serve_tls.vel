@@ -1,6 +1,5 @@
 // HTTPS for std.http.serve. Link with -lssl -lcrypto.
 import std.http.serve { Handler, HttpError, Server, SocketHandler, Stop }
-import std.http.serve_poll { EPOLL }
 import std.http.serve_run { Door, Site, work, workSockets }
 import std.http.serve_types { Spoken, Step, Transport }
 import std.http.serve_ws { Http, Sockets }
@@ -13,43 +12,53 @@ import std.tls as tls
 
 static if (Target.os != TargetOs.Windows) {
   extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
+  extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32
+  const SOL_SOCKET: i32 = Target.os == TargetOs.Linux ? 1: 0xFFFF
+  const SO_RCVLOWAT: i32 = Target.os == TargetOs.Linux ? 18: 0x1004
 } else {
   unsafe fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64 { return ws.fdRecv(fd, buf, len, flags) }
 }
 
 const PEEK: i32 = 2
-const POLLRDHUP: i16 = 0x2000
 // The largest TLS record without encryption.
 const HELLO: usize = 5 + 16384
 
 fn u16At(data: &[u8], at: usize) -> usize { return (@cast<usize>(data[at]) << 8) | @cast<usize>(data[at + 1]) }
 
-/// Whether the ClientHello at the start of a connection offers protocols
-/// through ALPN. None if more of it has to arrive. True if it is malformed or
-/// not in one record: OpenSSL is the judge of that.
-pub fn offersProtocols(data: &[u8]) -> Option<bool> {
-  if (data.len == 0) return .None
-    if (data[0] != 22) return .Some(true)
-    if (data.len < 5) return .None
+/// Whether a ClientHello offers protocols through ALPN.
+pub enum Offer {
+  Yes,
+  No,
+  // Not clear before the connection has this many bytes.
+  More(usize),
+}
+
+/// Inspect the start of a connection. Yes if it is malformed or not in one
+/// record, because OpenSSL is the judge of that.
+pub fn offersProtocols(data: &[u8]) -> Offer {
+  if (data.len != 0 && data[0] != 22) return .Yes
+    if (data.len < 5) return .More(5)
     size := u16At(data, 3)
-  if (size > HELLO - 5) return .Some(true)
-    if (data.len < 5 + size) return .None
-    hello := data[5..5 + size]
+  if (size > HELLO - 5 || size < 39) return .Yes
+    whole := data.len >= 5 + size
+  missing: Offer = whole ? .Yes : .More(5 + size)
+  hello := data[5..(whole ? 5 + size : data.len)]
   // The type, the length, the version and the random bytes.
   at: usize = 38
-  if (hello.len < at + 1 || hello[0] != 1 || hello[1] != 0 || u16At(hello, 2) + 4 != hello.len) return .Some(true)
+  if (hello.len <= at) return missing
+    if (hello[0] != 1 || hello[1] != 0 || u16At(hello, 2) + 4 != size) return .Yes
     at += 1 + @cast<usize>(hello[at])
-  if (at + 2 > hello.len) return .Some(true)
+  if (at + 2 > hello.len) return missing
     at += 2 + u16At(hello, at)
-  if (at + 1 > hello.len) return .Some(true)
+  if (at + 1 > hello.len) return missing
     at += 1 + @cast<usize>(hello[at])
-  if (at == hello.len) return .Some(false)
+  if (at == size) return .No
     at += 2
   while (at + 4 <= hello.len) {
-    if (u16At(hello, at) == 16) return .Some(true)
+    if (u16At(hello, at) == 16) return .Yes
       at += 4 + u16At(hello, at + 2)
   }
-  return .Some(at != hello.len)
+  return at == size ? .No : missing
 }
 
 // Input of the socket itself. Done(0) is its end.
@@ -60,6 +69,16 @@ fn take(fd: i32, dst: &mut [u8], flags: i32) -> Step {
       err := unsafe { fs.errno() }
     if (err == os.EAGAIN || err == os.EWOULDBLOCK) return .Read
       if (err != os.EINTR) return .Closed
+  }
+}
+
+// Report the socket as readable only once it has this much, or has ended.
+fn awaitBytes(fd: i32, count: usize) -> bool {
+  static if (Target.os != TargetOs.Windows) {
+    value := @cast<i32>(count)
+    return unsafe { setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, @cast<*const void>(&value), 4) } == 0
+  } else {
+    return false
   }
 }
 
@@ -74,6 +93,8 @@ pub owned struct Tls {
   // Until the ClientHello is there. A client that sends none costs little.
   _socket: Option<TcpStream>,
   _stream: Option<tls.Stream>,
+  // How much of the ClientHello it waits for, once a part is there.
+  _awaited: usize,
   // close_notify is out. What still arrives is of no interest.
   _done: bool,
 }
@@ -90,7 +111,9 @@ impl Tls {
   // without ALPN speak HTTP/1.1, so look at the hello to tell them apart.
   fn begin(self: &mut Self) -> Step {
     offers := true
-    {
+    // The socket had all that it waited for before the last look.
+    ready := false
+    while (true) {
       data: [HELLO]u8 = {}
       n: usize = 0
       match take(self._fd, data[..], PEEK) {
@@ -100,17 +123,28 @@ impl Tls {
         .Closed => { return .Closed },
       }
       if (n == 0) return .Closed
-        match offersProtocols(data[..n]) {
-        .Some(known) => { offers = known },
-        .None => {
-          // Bytes that nobody takes would wake a plain poll again and again.
-          static if (EPOLL) {
-            entry: PollFd = { self._fd, POLLRDHUP, 0 }
-            if (unsafe { os.poll(&mut entry, 1, 0) } == 0) return .Read
-          }
+        need: usize = 0
+      match offersProtocols(data[..n]) {
+        .Yes => { break },
+        .No => {
+          offers = false
+          break
         },
+        .More(count) => { need = count },
       }
+      if ((ready && need <= self._awaited) || (need > self._awaited && !awaitBytes(self._fd, need))) {
+        // The client has stopped, or the system cannot wait for more. All
+        // clients accept a server that does not choose a protocol.
+        offers = false
+        break
+      }
+      self._awaited = need
+      // The rest may have come, or the end, before the socket knew.
+      entry: PollFd = { self._fd, os.POLLIN, 0 }
+      if (unsafe { os.poll(&mut entry, 1, 0) } == 0) return .Read
+        ready = true
     }
+    if (self._awaited != 0) { _ := awaitBytes(self._fd, 1) }
     socket := match ops.replace(&mut self._socket, .None) { .Some(s) => s, .None => { return .Closed }, }
     entrance := unsafe { &*self._entrance }
     protocols: [2]str = { "h2", "http/1.1" }
@@ -197,7 +231,7 @@ impl Transport for Tls {
 fn openTls(context: *const void, socket: TcpStream) -> Option<Tls> {
   fd := socket.fd()
   io: Tls = {
-    unsafe { @cast<*const Entrance<'static>>(context) }, fd, .Some(socket), .None, false
+    unsafe { @cast<*const Entrance<'static>>(context) }, fd, .Some(socket), .None, 0, false
   }
   return .Some(io)
 }
