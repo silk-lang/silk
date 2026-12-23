@@ -24,6 +24,7 @@ import driver.elf_input {
   InputSection,
   InputSymbol,
   InputUnit,
+  LibraryNames,
   ScriptEntry,
   SectionKind,
   SharedFile,
@@ -33,13 +34,14 @@ import driver.elf_input {
 }
 import driver.host_rename as host_rename
 import driver.linux_link as linux_link
+import driver.native_link_input { isSystemLibrary }
 import driver.wasm_names { FunctionNames }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian as endian
 import std.fs as fs
-import std.fs { FsError }
+import std.fs { FsError, MappedFile }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
@@ -56,6 +58,27 @@ test import std.testing {
 }
 
 const USIZE_MAX: usize = ~0usize
+
+/// One archive or shared library of a link.
+pub owned struct LibraryInput {
+  /// What `-l` names, or how the command line spells the file.
+  pub name: ByteBuf,
+  /// The file, or nothing for a library that `-l` names.
+  pub path: ByteBuf,
+  /// Leave a shared library out when nothing uses it.
+  pub asNeeded: bool,
+}
+
+impl LibraryInput {
+  pub fn named(a: AllocRef, name: &[u8], asNeeded: bool) -> Result<LibraryInput, AllocError> {
+    return LibraryInput.file(a, "", name, asNeeded)
+  }
+
+  pub fn file(a: AllocRef, path: &[u8], spelled: &[u8], asNeeded: bool) -> Result<LibraryInput, AllocError> {
+    lib: LibraryInput = { .name = try ByteBuf.fromSlice(a, spelled), .path = try ByteBuf.fromSlice(a, path), .asNeeded = asNeeded }
+    return .Ok(lib)
+  }
+}
 
 /// Configuration and native inputs passed to [`link`] and [`linkWithOptions`].
 pub owned struct LinkOptions {
@@ -76,14 +99,16 @@ pub owned struct LinkOptions {
   pub allowStatic: bool,
   /// With [`allowStatic`], also provide what C programs commonly need.
   pub staticC: bool,
+  /// Refuse a program that cannot do without libc.
+  pub requireStatic: bool,
+  /// Let every library that the program loads use its symbols, not only the libraries of the link.
+  pub exportDynamic: bool,
   /// Precompiled `.o` object file paths.
   pub objects: Vec<ByteBuf>,
-  /// Static archive (`.a`) file paths.
-  pub archives: Vec<ByteBuf>,
   /// Library search paths (`-L`).
   pub searchPaths: Vec<ByteBuf>,
-  /// Requested shared/static library names (`-l<name>`).
-  pub libraries: Vec<ByteBuf>,
+  /// Archives and shared libraries, in the order of the command line.
+  pub libraries: Vec<LibraryInput>,
   /// Dynamic `DT_RUNPATH` entries (`-Wl,-rpath,...`).
   pub rpaths: Vec<ByteBuf>,
   /// Optional explicit `DT_SONAME` for shared libraries.
@@ -104,10 +129,11 @@ impl LinkOptions {
       .gcSections = false,
       .allowStatic = false,
       .staticC = false,
+      .requireStatic = false,
+      .exportDynamic = false,
       .objects = Vec<ByteBuf>.new(a),
-      .archives = Vec<ByteBuf>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
-      .libraries = Vec<ByteBuf>.new(a),
+      .libraries = Vec<LibraryInput>.new(a),
       .rpaths = Vec<ByteBuf>.new(a),
       .soname = ByteBuf.new(a),
       .privateNames = Vec<ByteBuf>.new(a),
@@ -946,25 +972,25 @@ fn resolveLibraryFile(
   return .Ok(.None)
 }
 
-fn isVirtualGlibcLibrary(name: &[u8]) -> bool {
-  return sameBytes(name, "c")
-  || sameBytes(name, "m")
-  || sameBytes(name, "pthread")
-  || sameBytes(name, "dl")
-  || sameBytes(name, "rt")
-  || sameBytes(name, "gcc_s")
+// Whether a linker script names a library that every link has.
+fn isScriptSystemLibrary(entry: &[u8]) -> bool {
+  return entry.len > 2 && entry[0] == '-' && entry[1] == 'l' && isSystemLibrary(entry[2..])
 }
 
-fn onlyVirtualLibraries(names: &[ByteBuf]) -> bool {
-  for (i: usize = 0; i < names.len; i++) {
-    if (!isVirtualGlibcLibrary(names[i].asBytes())) { return false }
+fn isVirtualLibrary(lib: &LibraryInput) -> bool {
+  return lib.path.isEmpty() && isSystemLibrary(lib.name.asBytes())
+}
+
+fn onlyVirtualLibraries(libs: &[LibraryInput]) -> bool {
+  for (i: usize = 0; i < libs.len; i++) {
+    if (!isVirtualLibrary(&libs[i])) { return false }
   }
   return true
 }
 
-/// Whether the link takes files that can be, or lead to, shared libraries other than libc.
+/// Whether shared libraries other than libc can use what the program defines.
 pub fn mayUseLibraries(options: &LinkOptions) -> bool {
-  return options.objects.len() + options.archives.len() > 0 || !onlyVirtualLibraries(options.libraries.asSlice())
+  return options.exportDynamic || options.objects.len() > 0 || !onlyVirtualLibraries(options.libraries.asSlice())
 }
 
 fn basenameOf<'a>(path: &'a [u8]) -> &'a [u8] {
@@ -1001,8 +1027,8 @@ fn dirnameOf<'a>(path: &'a [u8]) -> &'a [u8] {
   return subslice(path, 0, last)
 }
 
-// The file that an entry of the linker script `script` means.
-fn scriptEntryPath(a: AllocRef, script: &[u8], entry: &[u8]) -> Result<ByteBuf, AllocError> {
+// The file of the member `entry` of the thin archive `script`.
+fn memberPath(a: AllocRef, script: &[u8], entry: &[u8]) -> Result<ByteBuf, AllocError> {
   if (entry.len > 0 && entry[0] == 47) { return ByteBuf.fromSlice(a, entry) }
   out := try ByteBuf.fromSlice(a, dirnameOf(script))
   try out.push(47)
@@ -1010,7 +1036,21 @@ fn scriptEntryPath(a: AllocRef, script: &[u8], entry: &[u8]) -> Result<ByteBuf, 
   return .Ok(out)
 }
 
-fn namedFiles(a: AllocRef, file: &[u8]) -> Result<Vec<ByteBuf>, ElfLinkError> {
+// The file that an entry of the linker script `script` means, or nothing when there is no such file.
+// A relative path is looked up like GNU ld does it, and then beside the script.
+fn scriptEntryFile(a: AllocRef, script: &[u8], entry: &[u8], searchPaths: &[ByteBuf]) -> Result<Option<ByteBuf>, AllocError> {
+  if (entry.len > 2 && entry[0] == '-' && entry[1] == 'l') { return resolveLibraryFile(a, entry[2..], searchPaths) }
+  if (fs.exists(a, entry)) { return .Ok(.Some(try ByteBuf.fromSlice(a, entry))) }
+  if (entry.len == 0 || entry[0] == '/') { return .Ok(.None) }
+  literal := try ByteBuf.fromStr(a, ":")
+  try literal.pushBytes(entry)
+  if let .Some(found) = try resolveLibraryFile(a, literal.asBytes(), searchPaths) { return .Ok(.Some(found)) }
+  beside := try memberPath(a, script, entry)
+  if (!fs.exists(a, beside.asStr())) { return .Ok(.None) }
+  return .Ok(.Some(beside))
+}
+
+fn namedFiles(a: AllocRef, file: &[u8], searchPaths: &[ByteBuf]) -> Result<Vec<ByteBuf>, ElfLinkError> {
   out := Vec<ByteBuf>.new(a)
   // Neither a script nor a thin archive is large.
   const meta := match fs.stat(a, file) { .Ok(v) => v, .Err(e) => { return .Err(.Fs(e)) } }
@@ -1022,9 +1062,10 @@ fn namedFiles(a: AllocRef, file: &[u8]) -> Result<Vec<ByteBuf>, ElfLinkError> {
   if (elf_input.hasArchiveMagic(data)) {
     archive := try elf_input.parseArchive(a, data, file, dirnameOf(file))
     if (!archive.isThin) { return .Ok(out) }
-    members := archive.members.asMutSlice()
+    const members := archive.members.asSlice()
     for (i: usize = 0; i < members.len; i++) {
-      match entries.push(replace(&mut members[i].name, ByteBuf.new(a))) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+      const member := match memberPath(a, file, members[i].name.asBytes()) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+      match out.push(member) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
     }
   } else {
     parsed := try elf_input.parseSharedObject(a, data, basenameOf(file), false)
@@ -1040,15 +1081,18 @@ fn namedFiles(a: AllocRef, file: &[u8]) -> Result<Vec<ByteBuf>, ElfLinkError> {
   }
   const names := entries.asSlice()
   for (i: usize = 0; i < names.len; i++) {
-    entry := match scriptEntryPath(a, file, names[i].asBytes()) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
-    match out.push(entry) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+    if (isScriptSystemLibrary(names[i].asBytes())) { continue }
+    const entry := match scriptEntryFile(a, file, names[i].asBytes(), searchPaths) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+    if let .Some(found) = entry {
+      match out.push(found) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+    }
   }
   return .Ok(out)
 }
 
 // Adds `file`, and the files that it names as a linker script or a thin archive, to `out`.
-fn addLibraryFiles(a: AllocRef, out: &mut Vec<ByteBuf>, file: ByteBuf, depth: usize) -> Result<bool, ElfLinkError> {
-  named := match namedFiles(a, file.asBytes()) {
+fn addLibraryFiles(a: AllocRef, out: &mut Vec<ByteBuf>, file: ByteBuf, searchPaths: &[ByteBuf], depth: usize) -> Result<bool, ElfLinkError> {
+  named := match namedFiles(a, file.asBytes(), searchPaths) {
     .Ok(v) => v,
     // The link itself reports what is wrong with it.
     .Err(e) => {
@@ -1061,29 +1105,9 @@ fn addLibraryFiles(a: AllocRef, out: &mut Vec<ByteBuf>, file: ByteBuf, depth: us
     .Err(e) => { return .Err(.Alloc(e)) },
   }
   while (depth < 8) {
-    if let .Some(next) = named.pop() { try addLibraryFiles(a, out, next, depth + 1) } else { break }
+    if let .Some(next) = named.pop() { try addLibraryFiles(a, out, next, searchPaths, depth + 1) } else { break }
   }
   return .Ok(true)
-}
-
-/// The files that the archives and `-l` options of `options` stand for.
-pub fn libraryFiles(a: AllocRef, options: &LinkOptions) -> Result<Vec<ByteBuf>, ElfLinkError> {
-  out := Vec<ByteBuf>.new(a)
-  const archives := options.archives.asSlice()
-  for (i: usize = 0; i < archives.len; i++) {
-    const file := match archives[i].clone(a) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
-    try addLibraryFiles(a, &mut out, file, 0)
-  }
-  const libs := options.libraries.asSlice()
-  for (i: usize = 0; i < libs.len; i++) {
-    if (isVirtualGlibcLibrary(libs[i].asBytes())) { continue }
-    const found := match resolveLibraryFile(a, libs[i].asBytes(), options.searchPaths.asSlice()) {
-      .Ok(v) => v,
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    if let .Some(file) = found { try addLibraryFiles(a, &mut out, file, 0) }
-  }
-  return .Ok(out)
 }
 
 // Adds the directories of the list `paths`, of a library in `origin`, to `out`.
@@ -1107,54 +1131,58 @@ fn addRunPath(a: AllocRef, paths: &[u8], origin: &[u8], out: &mut Vec<ByteBuf>) 
   return .Ok(true)
 }
 
-fn hasLibraryNamed(libs: &[SharedLib], name: &[u8]) -> bool {
-  for (i: usize = 0; i < libs.len; i++) {
-    if (libs[i].soname.eqStr(name)) { return true }
+fn hasName(names: &[ByteBuf], name: &[u8]) -> bool {
+  for (i: usize = 0; i < names.len; i++) {
+    if (names[i].eqStr(name)) { return true }
   }
   return false
 }
 
-// The libraries that `sharedLibs` need and the command line does not name. The program does not use
-// them itself, but they can use what it defines.
-fn loadDependencies(a: AllocRef, sharedLibs: &[SharedLib], rpaths: &[ByteBuf]) -> Result<Vec<SharedLib>, AllocError> {
-  out := Vec<SharedLib>.new(a)
-  const system := linux_link.libraries()
+// The names of the shared library in `file`, or nothing when there is no such library. Reads no more
+// than it needs, for the fingerprint of a link asks for this each time.
+fn fileNames(a: AllocRef, file: &[u8]) -> Result<Option<LibraryNames>, AllocError> {
+  const mapped := match MappedFile.openReadOnly(a, file) {
+    .Ok(v) => v,
+    .Err(e) => { return e == FsError.AllocFailed ? .Err(AllocError.OutOfMemory) : .Ok(.None) },
+  }
+  return elf_input.libraryNames(a, mapped.asSlice(), basenameOf(file))
+}
+
+// The files of the libraries that those in `files` need and that `files` does not have. The program
+// does not use them itself, but they can use what it defines.
+fn dependencyFiles(a: AllocRef, files: &[ByteBuf], rpaths: &[ByteBuf]) -> Result<Vec<ByteBuf>, AllocError> {
+  out := Vec<ByteBuf>.new(a)
+  known := Vec<ByteBuf>.new(a)
+  // The libraries so far, and where they are.
+  loaded := Vec<LibraryNames>.new(a)
+  loadedFiles := Vec<ByteBuf>.new(a)
+  const system := linux_link.stubLibraries(false)
+  for (i: usize = 0; i < system.len; i++) { try known.push(try ByteBuf.fromSlice(a, system[i])) }
+  for (i: usize = 0; i < files.len; i++) {
+    const names := match try fileNames(a, files[i].asBytes()) { .Some(v) => v, .None => { continue } }
+    try known.push(try names.soname.clone(a))
+    try loaded.push(names)
+    try loadedFiles.push(try files[i].clone(a))
+  }
   const defaults: [5]str = { "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64", "/usr/lib" }
-  for (l: usize = 0; l < sharedLibs.len + out.len(); l++) {
+  for (l: usize = 0; l < loaded.len(); l++) {
+    const needed := replace(&mut loaded.asMutSlice()[l].needed, Vec<ByteBuf>.new(a))
     dirs := Vec<ByteBuf>.new(a)
-    names := Vec<ByteBuf>.new(a)
-    {
-      const lib := l < sharedLibs.len ? &sharedLibs[l] : &out.asSlice()[l - sharedLibs.len]
-      const needed := lib.needed.asSlice()
-      for (i: usize = 0; i < needed.len; i++) {
-        const name := elf_input.exportText(lib, needed[i])
-        known := hasLibraryNamed(sharedLibs, name) || hasLibraryNamed(out.asSlice(), name)
-        for (s: usize = 0; s < system.len && !known; s++) { known = sameBytes(system[s], name) }
-        if (!known) { try names.push(try ByteBuf.fromSlice(a, name)) }
-      }
-      if (names.len() == 0) { continue }
-      if (lib.runPath.len > 0) {
-        try addRunPath(a, elf_input.exportText(lib, lib.runPath), lib.directory.asBytes(), &mut dirs)
-      }
-    }
+    try addRunPath(a, loaded.asSlice()[l].runPath.asBytes(), dirnameOf(loadedFiles.asSlice()[l].asBytes()), &mut dirs)
     for (i: usize = 0; i < rpaths.len; i++) { try dirs.push(try rpaths[i].clone(a)) }
     for (i: usize = 0; i < 5; i++) { try dirs.push(try ByteBuf.fromStr(a, defaults[i])) }
-    for (n: usize = 0; n < names.len(); n++) {
-      const name := names.asSlice()[n].asStr()
+    for (n: usize = 0; n < needed.len(); n++) {
+      const name := &needed.asSlice()[n]
+      if (hasName(known.asSlice(), name.asBytes())) { continue }
       for (d: usize = 0; d < dirs.len(); d++) {
-        const dir := dirs.asSlice()[d].asBytes()
-        file := try path_mod.join(a, dirs.asSlice()[d].asStr(), name)
+        const candidate := try path_mod.join(a, dirs.asSlice()[d].asStr(), name.asStr())
         // The loader reports a library that is missing or broken when the program starts.
-        raw := match fs.readFile(a, file.asStr()) { .Ok(v) => v, .Err(_) => { continue } }
-        parsed := match elf_input.parseSharedObject(a, raw.asBytes(), name, true) { .Ok(v) => v, .Err(_) => { continue } }
-        match parsed {
-          .Library(library) => {
-            lib := library
-            lib.directory = try ByteBuf.fromSlice(a, dir)
-            _ := try out.push(lib)
-          },
-          .Script(_) => {},
-        }
+        const found := match try fileNames(a, candidate.asBytes()) { .Some(v) => v, .None => { continue } }
+        try known.push(try name.clone(a))
+        try known.push(try found.soname.clone(a))
+        try loaded.push(found)
+        try loadedFiles.push(try candidate.clone(a))
+        try out.push(candidate)
         break
       }
     }
@@ -1162,10 +1190,51 @@ fn loadDependencies(a: AllocRef, sharedLibs: &[SharedLib], rpaths: &[ByteBuf]) -
   return .Ok(out)
 }
 
+fn libraryInputFile(a: AllocRef, lib: &LibraryInput, searchPaths: &[ByteBuf]) -> Result<Option<ByteBuf>, AllocError> {
+  if (lib.path.isEmpty()) { return resolveLibraryFile(a, lib.name.asBytes(), searchPaths) }
+  return .Ok(.Some(try lib.path.clone(a)))
+}
+
+/// The files that the archives and libraries of `options` stand for, and those of the libraries that
+/// these need in turn.
+pub fn libraryFiles(a: AllocRef, options: &LinkOptions) -> Result<Vec<ByteBuf>, ElfLinkError> {
+  out := Vec<ByteBuf>.new(a)
+  const libs := options.libraries.asSlice()
+  const searchPaths := options.searchPaths.asSlice()
+  for (i: usize = 0; i < libs.len; i++) {
+    if (isVirtualLibrary(&libs[i])) { continue }
+    const found := match libraryInputFile(a, &libs[i], searchPaths) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+    if let .Some(file) = found { try addLibraryFiles(a, &mut out, file, searchPaths, 0) }
+  }
+  needed := match dependencyFiles(a, out.asSlice(), options.rpaths.asSlice()) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+  return match out.append(&mut needed) { .Ok(_) => .Ok(out), .Err(e) => .Err(.Alloc(e)) }
+}
+
+fn loadDependencies(a: AllocRef, sharedLibs: &[SharedLib], rpaths: &[ByteBuf]) -> Result<Vec<SharedLib>, AllocError> {
+  files := Vec<ByteBuf>.new(a)
+  for (l: usize = 0; l < sharedLibs.len; l++) { try files.push(try sharedLibs[l].path.clone(a)) }
+  needed := try dependencyFiles(a, files.asSlice(), rpaths)
+  out := Vec<SharedLib>.new(a)
+  for (n: usize = 0; n < needed.len(); n++) {
+    const file := needed.asSlice()[n].asStr()
+    raw := match fs.readFile(a, file) { .Ok(v) => v, .Err(_) => { continue } }
+    parsed := match elf_input.parseSharedObject(a, raw.asBytes(), basenameOf(file), true) { .Ok(v) => v, .Err(_) => { continue } }
+    match parsed {
+      .Library(lib) => { _ := try out.push(lib) },
+      .Script(_) => {},
+    }
+  }
+  return .Ok(out)
+}
+
+// Loads the file `pathBytes`, which the input spells `spelled`, and the files that it names if it is
+// a linker script.
 fn loadSharedOrArchivePath(
   a: AllocRef,
   pathBytes: &[u8],
+  spelled: &[u8],
   asNeeded: bool,
+  searchPaths: &[ByteBuf],
   units: &mut Vec<InputUnit>,
   archives: &mut Vec<ArchiveIndex>,
   sharedLibs: &mut Vec<SharedLib>,
@@ -1176,12 +1245,14 @@ fn loadSharedOrArchivePath(
   }
   raw := match fs.readFile(a, pathBytes) {
     .Ok(b) => b,
-    .Err(e) => { return .Err(.Fs(e)) },
+    .Err(e) => { return .Err(elf_input.unreadable(a, pathBytes, e)) },
   }
   const data := raw.asBytes()
+  const place := archives.len() + sharedLibs.len() + 1
   // Check archive magic `!<arch>\n` or `!<thin>\n`.
   if (elf_input.hasArchiveMagic(data)) {
     arch := try elf_input.parseArchive(a, data, pathBytes, dirnameOf(pathBytes))
+    arch.place = place
     return match archives.push(arch) {
       .Ok(_) => .Ok(true),
       .Err(e) => .Err(.Alloc(e)),
@@ -1204,11 +1275,19 @@ fn loadSharedOrArchivePath(
     }
   }
   // Otherwise parse as `.so` or GNU linker script.
-  parsed := try elf_input.parseSharedObject(a, data, basenameOf(pathBytes), asNeeded)
+  parsed := try elf_input.parseSharedObject(a, data, spelled, asNeeded)
   match parsed {
     .Library(library) => {
       lib := library
-      lib.directory = match ByteBuf.fromSlice(a, dirnameOf(pathBytes)) {
+      const loaded := sharedLibs.asMutSlice()
+      for (l: usize = 0; l < loaded.len; l++) {
+        if (loaded[l].path.eqStr(pathBytes)) {
+          if (!asNeeded) { loaded[l].asNeeded = false }
+          return .Ok(true)
+        }
+      }
+      lib.place = place
+      lib.path = match ByteBuf.fromSlice(a, pathBytes) {
         .Ok(d) => d,
         .Err(e) => { return .Err(.Alloc(e)) },
       }
@@ -1221,23 +1300,33 @@ fn loadSharedOrArchivePath(
       const list := entries.asSlice()
       i: usize = 0
       while (i < list.len) {
-        const entryPath := list[i].path.asBytes()
-        resolved := match scriptEntryPath(a, pathBytes, entryPath) {
+        const entry := list[i].path.asBytes()
+        const isNeeded := !list[i].asNeeded
+        i = i + 1
+        if (isScriptSystemLibrary(entry)) { continue }
+        const resolved := match scriptEntryFile(a, pathBytes, entry, searchPaths) {
           .Ok(b) => b,
           .Err(e) => { return .Err(.Alloc(e)) },
         }
-        if (fs.exists(a, resolved.asStr())) {
-          _ := try loadSharedOrArchivePath(
-            a,
-            resolved.asBytes(),
-            list[i].asNeeded,
-            units,
-            archives,
-            sharedLibs,
-            depth + 1
-          )
+        match resolved {
+          .Some(file) => {
+            _ := try loadSharedOrArchivePath(
+              a,
+              file.asBytes(),
+              basenameOf(file.asBytes()),
+              !isNeeded,
+              searchPaths,
+              units,
+              archives,
+              sharedLibs,
+              depth + 1
+            )
+          },
+          .None => {
+            const parts: [5]str = { "cannot find `", entry, "`, which the linker script `", pathBytes, "` names" }
+            return .Err(elf_input.linkErrorParts(a, parts[..]))
+          },
         }
-        i = i + 1
       }
     },
   }
@@ -1758,18 +1847,79 @@ fn exportAlignment(exp: &DynamicExport) -> u64 {
   return align
 }
 
+// The first of the libraries that has `name`.
+fn exportedBy(libs: &[SharedLib], name: &[u8]) -> Option<usize> {
+  for (i: usize = 0; i < libs.len; i++) {
+    if let .Some(_) = elf_input.sharedLibLookup(&libs[i], name) { return .Some(i) }
+  }
+  return .None
+}
+
+fn isDefined(symtab: &SymTab, name: &[u8]) -> bool {
+  const at := symLookup(symtab, name)
+  return at != USIZE_MAX && symtab.entries.asSlice()[at].state != SymState.Undefined
+}
+
+// Which of the libraries the program needs: those that are not `asNeeded`, those that have a name which
+// the program uses and lacks, and those that a needed library uses without naming them itself. With
+// `inOrder` the last kind has to come after the library that uses it, as for GNU ld.
+fn neededLibraries(a: AllocRef, symtab: &SymTab, sharedLibs: &[SharedLib], inOrder: bool) -> Result<Vec<bool>, AllocError> {
+  out := try Vec<bool>.zeroed(a, sharedLibs.len)
+  used := out.asMutSlice()
+  optional := false
+  for (l: usize = 0; l < sharedLibs.len; l++) {
+    used[l] = !sharedLibs[l].asNeeded
+    if (sharedLibs[l].asNeeded) { optional = true }
+  }
+  if (!optional) { return .Ok(out) }
+  const entries := symtab.entries.asSlice()
+  for (i: usize = 0; i < entries.len; i++) {
+    if (entries[i].state != SymState.Undefined || entries[i].weak) { continue }
+    if let .Some(l) = exportedBy(sharedLibs, entries[i].name.asBytes()) { used[l] = true }
+  }
+  changed := true
+  while (changed) {
+    changed = false
+    for (l: usize = 0; l < sharedLibs.len; l++) {
+      const imports := sharedLibs[l].imports.asSlice()
+      for (i: usize = 0; used[l] && i < imports.len; i++) {
+        if (imports[i].isWeak) { continue }
+        const name := elf_input.exportText(&sharedLibs[l], imports[i].name)
+        const from := match exportedBy(sharedLibs, name) { .Some(v) => v, .None => { continue } }
+        // The libraries of libc name each other themselves.
+        if (sharedLibs[from].path.isEmpty()) { continue }
+        if (used[from] || (inOrder && sharedLibs[from].place < sharedLibs[l].place) || isDefined(symtab, name)) { continue }
+        named := false
+        for (k: usize = 0; k < sharedLibs.len && !named; k++) {
+          named = used[k] && hasName(sharedLibs[k].needed.asSlice(), sharedLibs[from].soname.asBytes())
+        }
+        if (named) { continue }
+        used[from] = true
+        changed = true
+      }
+    }
+  }
+  return .Ok(out)
+}
+
+// Whether a shared library before `place` that the program needs has `name`. An archive at `place`
+// does not get to define it then.
+fn sharedBefore(sharedLibs: &[SharedLib], needed: &[bool], name: &[u8], place: usize) -> bool {
+  for (l: usize = 0; l < sharedLibs.len; l++) {
+    if (sharedLibs[l].place >= place || !needed[l]) { continue }
+    if let .Some(_) = elf_input.sharedLibLookup(&sharedLibs[l], name) { return true }
+  }
+  return false
+}
+
 fn resolveSharedImports(
   a: AllocRef,
   sharedLibs: &[SharedLib],
   symtab: &mut SymTab,
   shared: bool,
 ) -> Result<Vec<bool>, AllocError> {
-  libUsed := try Vec<bool>.withCapacity(a, sharedLibs.len)
+  libUsed := try neededLibraries(a, symtab, sharedLibs, false)
   li: usize = 0
-  while (li < sharedLibs.len) {
-    try libUsed.push(!sharedLibs[li].asNeeded)
-    li = li + 1
-  }
   libUsedMut := libUsed.asMutSlice()
   entriesMut := symtab.entries.asMutSlice()
   si: usize = 0
@@ -1778,6 +1928,11 @@ fn resolveSharedImports(
       const sName := entriesMut[si].name.asBytes()
       li = 0
       while (li < sharedLibs.len) {
+        // A weak use alone does not make the program need a library.
+        if (entriesMut[si].weak && !libUsedMut[li] && sharedLibs[li].path.len() > 0) {
+          li = li + 1
+          continue
+        }
         if let .Some(expIdx) = elf_input.sharedLibLookup(&sharedLibs[li], sName) {
           const exp := &sharedLibs[li].exports.asSlice()[expIdx]
           entriesMut[si].state = SymState.Dynamic
@@ -2149,13 +2304,15 @@ fn exportedBefore(libs: &[SharedLib], name: &[u8]) -> bool {
 }
 
 // Marks what the shared libraries take from the program: the names they use without having them, and
-// those of their own that the program defines instead, such as `malloc`.
+// those of their own that the program defines instead, such as `malloc`. A library that the program
+// loads later can use any name, which is what `exportDynamic` is for.
 fn markForLibraries(
   a: AllocRef,
   symtab: &mut SymTab,
   sharedLibs: &[SharedLib],
   dependencies: &[SharedLib],
   privateNames: &[ByteBuf],
+  exportDynamic: bool,
 ) -> Result<bool, AllocError> {
   if (sharedLibs.len == 0) { return .Ok(true) }
   isPrivate := try Vec<bool>.zeroed(a, symtab.entries.len())
@@ -2178,32 +2335,85 @@ fn markForLibraries(
       entries[i].forLibrary = false
     } else if (!entries[i].forLibrary && !elf_input.isGeneratedName(entries[i].name.asBytes())) {
       const name := entries[i].name.asBytes()
-      entries[i].forLibrary = exportedBefore(sharedLibs, name) || exportedBefore(dependencies, name)
+      entries[i].forLibrary = exportDynamic || exportedBefore(sharedLibs, name) || exportedBefore(dependencies, name)
     }
   }
   return .Ok(true)
 }
 
-// Adds the names that the shared libraries need and only an archive has, so that its member is linked.
-fn wantForLibraries(a: AllocRef, symtab: &mut SymTab, sharedLibs: &[SharedLib], archives: &[ArchiveIndex]) -> Result<bool, AllocError> {
-  if (archives.len == 0) { return .Ok(true) }
-  for (l: usize = 0; l < sharedLibs.len; l++) {
-    const imports := sharedLibs[l].imports.asSlice()
-    for (i: usize = 0; i < imports.len; i++) {
-      if (imports[i].isWeak) { continue }
-      const name := elf_input.exportText(&sharedLibs[l], imports[i].name)
-      inArchive := false
-      for (k: usize = 0; k < archives.len && !inArchive; k++) {
-        if let .Some(_) = elf_input.archiveLookup(&archives[k], name) { inArchive = true }
+fn loadArchiveMember(
+  a: AllocRef,
+  arch: &ArchiveIndex,
+  mIdx: usize,
+) -> Result<InputUnit, ElfLinkError> {
+  const mem := &arch.members.asSlice()[mIdx]
+  if (mem.isThin) {
+    fullPath := ByteBuf.new(a)
+    const mName := mem.name.asBytes()
+    if (mName.len > 0 && mName[0] == 47) {
+      fullPath = match ByteBuf.fromSlice(a, mName) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
       }
-      // The libraries of the system come last.
-      user: usize = 0
-      while (user < sharedLibs.len && sharedLibs[user].directory.len() > 0) { user++ }
-      if (!inArchive || exportedBefore(sharedLibs[..user], name)) { continue }
-      _ := try symIntern(symtab, try ByteBuf.fromSlice(a, name))
+    } else {
+      fullPath = match ByteBuf.fromSlice(a, arch.dir.asBytes()) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match fullPath.push(47) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match fullPath.pushBytes(mName) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
     }
+    objBytes := match fs.readFile(a, fullPath.asStr()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(elf_input.unreadable(a, fullPath.asBytes(), e)) },
+    }
+    return elf_input.parseRelocatable(a, objBytes.asBytes(), fullPath.asBytes())
   }
-  return .Ok(true)
+  const rawAll := arch.raw.asBytes()
+  const slice := subslice(rawAll, mem.offset, mem.size)
+  return elf_input.parseRelocatable(a, slice, mem.name.asBytes())
+}
+
+// Links the members of an archive that have a name which a library before it needs and nothing before it
+// defines. Goes no further than the first archive with such members. Returns whether there is one.
+fn pullForLibraries(
+  a: AllocRef,
+  symtab: &SymTab,
+  sharedLibs: &[SharedLib],
+  archives: &[ArchiveIndex],
+  pulled: &mut [Vec<u8>],
+  units: &mut Vec<InputUnit>,
+) -> Result<bool, ElfLinkError> {
+  if (archives.len == 0) { return .Ok(false) }
+  const needed := match neededLibraries(a, symtab, sharedLibs, true) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+  const used := needed.asSlice()
+  for (k: usize = 0; k < archives.len; k++) {
+    const place := archives[k].place
+    found := false
+    for (l: usize = 0; l < sharedLibs.len; l++) {
+      if (sharedLibs[l].place >= place || !used[l]) { continue }
+      const imports := sharedLibs[l].imports.asSlice()
+      for (i: usize = 0; i < imports.len; i++) {
+        if (imports[i].isWeak) { continue }
+        const name := elf_input.exportText(&sharedLibs[l], imports[i].name)
+        const member := match elf_input.archiveLookup(&archives[k], name) { .Some(m) => m, .None => { continue } }
+        flags := pulled[k].asMutSlice()
+        if (flags[member] != 0 || isDefined(symtab, name) || sharedBefore(sharedLibs, used, name, place)) { continue }
+        flags[member] = 1
+        found = true
+        const unit := try loadArchiveMember(a, &archives[k], member)
+        match units.push(unit) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+      }
+    }
+    if (found) { return .Ok(true) }
+  }
+  return .Ok(false)
 }
 
 // A library uses its variable through any of the names it has there, so a copy in the executable
@@ -2693,19 +2903,23 @@ fn emitLinkedImage(
   const bloomSize: u64 = 1u64
   const bloomShift: u64 = 6u64
   if (exportCount > 1) {
-    expMut := dynExportSyms.asMutSlice()
-    k: usize = 1
-    while (k < expMut.len) {
-      const key := expMut[k]
-      const keyB := gnuHash(entriesMut[key].name.asBytes()) % nbuckets
-      j := k
-      while (j > 0 && (gnuHash(entriesMut[expMut[j - 1]].name.asBytes()) % nbuckets) > keyB) {
-        expMut[j] = expMut[j - 1]
-        j = j - 1
-      }
-      expMut[j] = key
-      k = k + 1
+    // Each bucket's symbols follow those of the buckets before it.
+    ends := try Vec<usize>.zeroed(a, exportCount + 1)
+    buckets := try Vec<usize>.withCapacity(a, exportCount)
+    endsMut := ends.asMutSlice()
+    for (k: usize = 0; k < exportCount; k++) {
+      const bucket := @cast<usize>(gnuHash(entriesMut[dynExportSyms.asSlice()[k]].name.asBytes()) % nbuckets)
+      try buckets.push(bucket)
+      endsMut[bucket + 1] += 1
     }
+    for (k: usize = 0; k < exportCount; k++) { endsMut[k + 1] += endsMut[k] }
+    sorted := try Vec<usize>.zeroed(a, exportCount)
+    for (k: usize = 0; k < exportCount; k++) {
+      const bucket := buckets.asSlice()[k]
+      sorted.asMutSlice()[endsMut[bucket]] = dynExportSyms.asSlice()[k]
+      endsMut[bucket] += 1
+    }
+    dynExportSyms = sorted
   }
 
   // Identify the Silk unit early so incremental mode can reserve spare `.dynsym`, `.dynstr`,
@@ -4218,45 +4432,6 @@ fn emitLinkedImage(
   return .Ok(EmitOutcome.Done(res))
 }
 
-fn loadArchiveMember(
-  a: AllocRef,
-  arch: &ArchiveIndex,
-  mIdx: usize,
-) -> Result<InputUnit, ElfLinkError> {
-  const mem := &arch.members.asSlice()[mIdx]
-  if (mem.isThin) {
-    fullPath := ByteBuf.new(a)
-    const mName := mem.name.asBytes()
-    if (mName.len > 0 && mName[0] == 47) {
-      fullPath = match ByteBuf.fromSlice(a, mName) {
-        .Ok(b) => b,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-    } else {
-      fullPath = match ByteBuf.fromSlice(a, arch.dir.asBytes()) {
-        .Ok(b) => b,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match fullPath.push(47) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match fullPath.pushBytes(mName) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-    }
-    objBytes := match fs.readFile(a, fullPath.asStr()) {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
-    }
-    return elf_input.parseRelocatable(a, objBytes.asBytes(), fullPath.asBytes())
-  }
-  const rawAll := arch.raw.asBytes()
-  const slice := subslice(rawAll, mem.offset, mem.size)
-  return elf_input.parseRelocatable(a, slice, mem.name.asBytes())
-}
-
 // ---- Core Public Entrypoints ----
 /// Links `units`, optional `archives`, and `sharedLibs` purely in memory into a complete Linux
 /// x86-64 ELF64 binary image, optionally with incremental thunk/headroom layout and DWARF
@@ -4272,6 +4447,8 @@ pub fn linkUnitsWithOptions(
   collect: bool,
   allowStatic: bool,
   staticC: bool,
+  requireStatic: bool,
+  exportDynamic: bool,
   privateNames: &[ByteBuf],
   rpaths: &[ByteBuf],
   soname: &[u8],
@@ -4314,11 +4491,10 @@ pub fn linkUnitsWithOptions(
     .Err(e) => { return .Err(.Alloc(e)) },
   }
 
-  if (!shared) {
-    match wantForLibraries(a, &mut symtab, sharedLibs.asSlice(), archives.asSlice()) {
-      .Ok(_) => {},
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
+  // Any library that has a name which the program uses is needed.
+  everyLib := Vec<bool>.new(a)
+  for (l: usize = 0; l < sharedLibs.len(); l++) {
+    match everyLib.push(true) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
   }
 
   resolveLoop := true
@@ -4363,6 +4539,8 @@ pub fn linkUnitsWithOptions(
         aIdx: usize = 0
         while (aIdx < archSlice.len) {
           if let .Some(mIdx) = elf_input.archiveLookup(&archSlice[aIdx], sName) {
+            // A shared library that comes first has the name already.
+            if (sharedBefore(sharedLibs.asSlice(), everyLib.asSlice(), sName, archSlice[aIdx].place)) { break }
             pulledMut := archPulled.asMutSlice()
             flags := pulledMut[aIdx].asMutSlice()
             if (flags[mIdx] == 0) {
@@ -4380,6 +4558,9 @@ pub fn linkUnitsWithOptions(
         }
       }
       si = si + 1
+    }
+    if (!pulledAny && !shared) {
+      pulledAny = try pullForLibraries(a, &symtab, sharedLibs.asSlice(), archives.asSlice(), archPulled.asMutSlice(), &mut units)
     }
     resolveLoop = pulledAny
     if (!pulledAny && chooseStart) {
@@ -4411,6 +4592,8 @@ pub fn linkUnitsWithOptions(
       if (isStatic) {
         gcSections = true
         sharedLibs.clear()
+      } else if (requireStatic) {
+        return .Err(elf_input.linkError(a, "-static is only supported for programs that need no more of libc than Vel has itself"))
       } else {
         start.clear()
         match elf_input.startupUnit(a, true) {
@@ -4433,7 +4616,7 @@ pub fn linkUnitsWithOptions(
   }
 
   if (!shared) {
-    match markForLibraries(a, &mut symtab, sharedLibs.asSlice(), dependencies.asSlice(), privateNames) {
+    match markForLibraries(a, &mut symtab, sharedLibs.asSlice(), dependencies.asSlice(), privateNames, exportDynamic) {
       .Ok(_) => {},
       .Err(e) => { return .Err(.Alloc(e)) },
     }
@@ -4515,6 +4698,8 @@ pub fn linkUnits(
     false,
     false,
     false,
+    false,
+    false,
     rpaths[..0],
     rpaths,
     soname,
@@ -4545,7 +4730,10 @@ fn linkCompilerInput(
   // 2. Include native x86-64 startup unit (`_start`, `silk_gnu_initialize`, `__dso_handle`), unless
   // the choice has to wait until the program's needs are known.
   const allowStatic := options.allowStatic && options.includeStart && !options.shared && !options.incremental
-  && options.archives.isEmpty() && options.rpaths.isEmpty() && onlyVirtualLibraries(options.libraries.asSlice())
+  && !options.exportDynamic && options.rpaths.isEmpty() && onlyVirtualLibraries(options.libraries.asSlice())
+  if (options.requireStatic && !allowStatic) {
+    return .Err(elf_input.linkError(a, "-static is not supported together with libraries, archives, run paths or -rdynamic"))
+  }
   if (!allowStatic) {
     start := match elf_input.startupUnit(a, !options.shared && options.includeStart) {
       .Ok(u) => u,
@@ -4563,7 +4751,7 @@ fn linkCompilerInput(
   while (i < objs.len) {
     raw := match fs.readFile(a, objs[i].asStr()) {
       .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
+      .Err(e) => { return .Err(elf_input.unreadable(a, objs[i].asBytes(), e)) },
     }
     // Build systems can use an archive as a partial link output (.o).
     if (elf_input.hasArchiveMagic(raw.asBytes())) {
@@ -4587,52 +4775,37 @@ fn linkCompilerInput(
     i = i + 1
   }
 
-  // 4. Load explicit `.a` archives.
-  const archPaths := options.archives.asSlice()
-  i = 0
-  while (i < archPaths.len) {
-    const pBytes := archPaths[i].asBytes()
-    raw := match fs.readFile(a, archPaths[i].asStr()) {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
-    }
-    arch := try elf_input.parseArchive(a, raw.asBytes(), pBytes, dirnameOf(pBytes))
-    match archives.push(arch) {
-      .Ok(_) => {},
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    i = i + 1
-  }
-
-  // 5. Load non-glibc `-l<name>` libraries via search paths.
+  // 4. Load the archives and the libraries other than glibc's.
   const libs := options.libraries.asSlice()
   const search := options.searchPaths.asSlice()
   i = 0
   while (i < libs.len) {
-    const name := libs[i].asBytes()
-    if (!isVirtualGlibcLibrary(name)) {
-      foundOpt := match resolveLibraryFile(a, name, search) {
-        .Ok(opt) => opt,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match foundOpt {
-        .Some(found) => {
-          _ := try loadSharedOrArchivePath(
-            a,
-            found.asBytes(),
-            false,
-            &mut units,
-            &mut archives,
-            &mut sharedLibs,
-            0
-          )
-        },
-        .None => {
-          return .Err(elf_input.linkError2(a, "cannot find library -l", name))
-        },
-      }
-    }
+    const lib := &libs[i]
     i = i + 1
+    if (isVirtualLibrary(lib)) { continue }
+    const found := match libraryInputFile(a, lib, search) {
+      .Ok(opt) => opt,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    match found {
+      .Some(file) => {
+        const spelled := lib.path.isEmpty() ? basenameOf(file.asBytes()) : lib.name.asBytes()
+        _ := try loadSharedOrArchivePath(
+          a,
+          file.asBytes(),
+          spelled,
+          lib.asNeeded,
+          search,
+          &mut units,
+          &mut archives,
+          &mut sharedLibs,
+          0
+        )
+      },
+      .None => {
+        return .Err(elf_input.linkError2(a, "cannot find library -l", lib.name.asBytes()))
+      },
+    }
   }
 
   dependencies := match loadDependencies(a, sharedLibs.asSlice(), options.rpaths.asSlice()) {
@@ -4640,7 +4813,7 @@ fn linkCompilerInput(
     .Err(e) => { return .Err(.Alloc(e)) },
   }
 
-  // 6. Append the 5 built-in virtual glibc 2.28 + `libgcc_s.so.1` DSOs (`--as-needed`),
+  // 5. Append the 5 built-in virtual glibc 2.28 + `libgcc_s.so.1` DSOs (`--as-needed`),
   // preserving exact order (`libc.so.6` first).
   virtualLibs := match elf_input.virtualGlibcLibraries(a) {
     .Ok(v) => v,
@@ -4671,6 +4844,8 @@ fn linkCompilerInput(
     options.gcSections,
     allowStatic,
     options.staticC,
+    options.requireStatic,
+    options.exportDynamic,
     options.privateNames.asSlice(),
     options.rpaths.asSlice(),
     options.soname.asBytes(),
