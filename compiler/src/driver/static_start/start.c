@@ -398,13 +398,14 @@ found: {
   }
 }
 
-static void *fromMapping(u64 size) {
+static void *fromMapping(u64 size, int isFull) {
   /* `size` includes the header. The data starts 16 bytes into the mapping. */
   const u64 length = (size + 8 + PAGE - 1) & ~(PAGE - 1);
   const i64 at = map(length);
   Chunk *c;
   if (at < 0 && at >= -4095) { return NULL; }
-  useHugePages((u64)at, (u64)at + length);
+  /* Not for a new block: a program may use little of one, such as of a sparse table. */
+  if (isFull) { useHugePages((u64)at, (u64)at + length); }
   c = (Chunk *)(at + 8);
   *(u64 *)at = 0;
   c->head = (length - 16) | USED | MAPPED;
@@ -413,7 +414,7 @@ static void *fromMapping(u64 size) {
 
 static void *largeChunk(u64 size) {
   Chunk *c;
-  if (size >= MAP_LIMIT) { return fromMapping(size); }
+  if (size >= MAP_LIMIT) { return fromMapping(size, 0); }
   c = fromLists(size);
   if (c == NULL && smallBytes > (1ul << 20) && topSize < size + 2 * LEAST) {
     flushSmall();
@@ -631,7 +632,12 @@ void *realloc(void *data, u64 wanted) {
       }
     }
   }
-  moved = malloc(wanted);
+  if (size >= MAP_LIMIT && have > size / 4) {
+    moved = fromMapping(size, 1);
+    if (moved == NULL) { lastError = ENOMEM; }
+  } else {
+    moved = malloc(wanted);
+  }
   if (moved == NULL) { return NULL; }
   have -= 8;
   memcpy(moved, data, have < wanted ? have : wanted);
