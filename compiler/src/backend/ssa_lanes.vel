@@ -23,6 +23,7 @@ import backend.ssa_graph { SsaGraph }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+test import backend.ssa_dead_code as dead_code
 test import backend.ssa_verification as verify
 test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
 
@@ -824,6 +825,152 @@ pub fn joinBytes(f: &mut SsaFunction, graph: &SsaGraph, tried: &mut Vec<bool>) -
   return .Ok(false)
 }
 
+// Lanes of 32 bits: `(from >> shift) & mask`.
+struct Part { from: u64, shift: u64, mask: u64 }
+
+fn everyLane(f: &SsaFunction, value: u64) -> Option<u64> {
+  if (f.isBits(value)) { return .Some(f.constantOf(value).low & 0xffffffff) }
+  return .None
+}
+
+fn partOf(f: &SsaFunction, value: u64) -> Part {
+  part: Part = { .from = value, .shift = 0, .mask = 0xffffffff }
+  for (depth := 0usize; depth < 4; depth++) {
+    const id := f.producerOf(part.from)
+    if (id == NONE) { break }
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      const ops := f.operandsOf(id)
+      const by := match everyLane(f, ops[1]) { .Some(n) => n, .None => { break } }
+      if (operation == Binary.And) { part.mask &= by >> part.shift }
+      else if (operation == Binary.LShr && by + part.shift < 32) {
+        part.shift += by
+        part.mask &= 0xffffffff >> part.shift
+      }
+      else { break }
+      part.from = ops[0]
+    } else { break }
+  }
+  return part
+}
+
+// One product within a sum: `(from >> shift & mask) * by`, `by` signed.
+struct Weighed { id: usize, part: Part, by: u64 }
+
+fn weighedOf(f: &SsaFunction, id: usize) -> Option<Weighed> {
+  if let Operation.Binary { operation } = f.instructionRef(id).operation {
+    const ops := f.operandsOf(id)
+    by := match everyLane(f, ops[1]) { .Some(n) => n, .None => { return .None } }
+    if (operation == Binary.Shl && by < 15) { by = 1u64 << by } else if (operation != Binary.Mul) { return .None }
+    if (by >= 0x8000 && by < 0xffff8000) { return .None }
+    const part := partOf(f, ops[0])
+    return part.mask <= 0x7fff ? .Some({ .id = id, .part = part, .by = by }) : .None
+  }
+  return .None
+}
+
+fn isSumOfLanes(f: &SsaFunction, id: usize) -> bool {
+  const inst := f.instructionRef(id)
+  if (inst.removed || !inst.kind.equals(whole())) { return false }
+  if let Operation.Binary { operation } = inst.operation { return operation == Binary.Add }
+  return false
+}
+
+// The products of the sum at `id`, and in `sums` the addition each is an operand of.
+fn weigh(f: &SsaFunction, uses: &Vec<usize>, id: usize, depth: usize, terms: &mut Vec<Weighed>, sums: &mut Vec<usize>) -> Result<bool, AllocError> {
+  for (i := 0usize; i < 2; i++) {
+    const value := f.operandsOf(id)[i]
+    const from := f.producerOf(value)
+    if (from == NONE || uses.asSlice()[@cast<usize>(value)] != 1) { continue }
+    if (isSumOfLanes(f, from)) {
+      if (depth > 0) { _ := try weigh(f, uses, from, depth - 1, terms, sums) }
+    } else if let .Some(term) = weighedOf(f, from) {
+      try terms.push(term)
+      try sums.push(id)
+    }
+  }
+  return .Ok(true)
+}
+
+// Joins two products of the sum `root`.
+fn joinWithin(f: &mut SsaFunction, uses: &Vec<usize>, root: usize) -> Result<bool, AllocError> {
+  terms := Vec<Weighed>.new(f.allocator())
+  sums := Vec<usize>.new(f.allocator())
+  _ := try weigh(f, uses, root, 6, &mut terms, &mut sums)
+  for (l := 0usize; l < terms.len(); l++) {
+    const low := terms.asSlice()[l]
+    for (h := 0usize; h < terms.len(); h++) {
+      const high := terms.asSlice()[h]
+      if (high.part.from != low.part.from || high.part.shift != low.part.shift + 16) { continue }
+      const inst := f.instruction(low.id)
+      at := 0usize
+      while (f.block(inst.block).instructions.asSlice()[at] != low.id) { at += 1 }
+      site := Site { .block = inst.block, .at = at, .before = NONE, .inside = Vec<bool>.new(f.allocator()), .place = inst.place }
+      from := low.part.from
+      if (low.part.shift != 0) { from = try with(f, &mut site, Binary.LShr, from, low.part.shift) }
+      const both := try with(f, &mut site, Binary.And, from, low.part.mask | high.part.mask << 16)
+      const by := try f.constant(whole(), (low.by & 0xffff) | (high.by & 0xffff) << 16)
+      pair: [2]u64 = { both, by }
+      _ := try f.replaceWith(low.id, Operation.ArchIntrinsic { .operation = ArchOperation.X86MultiplyAddWords, .immediate = 0 }, pair[..])
+      const sum := sums.asSlice()[h]
+      const isFirst := f.operandsOf(sum)[0] == f.instructionRef(high.id).result
+      const rest := f.operandsOf(sum)[isFirst ? 1usize : 0usize]
+      const result := f.instructionRef(sum).result
+      return f.replaceAllUses(result, rest)
+    }
+  }
+  return .Ok(false)
+}
+
+// Lanes `(x >> s) & m` that are all of their low 16 bits above `s` need no mask when the high half
+// counts nothing, for a shift of lanes of 16 bits leaves the same there.
+fn multiplyLowHalves(f: &mut SsaFunction, uses: &Vec<usize>, id: usize) -> Result<bool, AllocError> {
+  const inst := f.instruction(id)
+  if (inst.removed || !inst.kind.equals(whole())) { return .Ok(false) }
+  const term := match weighedOf(f, id) { .Some(value) => value, .None => { return .Ok(false) } }
+  const masked := f.producerOf(f.operandsOf(id)[0])
+  if (term.part.shift == 0 || term.part.shift > 15 || term.part.mask != 0xffff >> term.part.shift
+    || uses.asSlice()[@cast<usize>(f.operandsOf(id)[0])] != 1) { return .Ok(false) }
+  if let Operation.Binary { operation } = f.instructionRef(masked).operation { if (operation != Binary.And) { return .Ok(false) } }
+  at := 0usize
+  while (f.block(inst.block).instructions.asSlice()[at] != id) { at += 1 }
+  site := Site { .block = inst.block, .at = at, .before = NONE, .inside = Vec<bool>.new(f.allocator()), .place = inst.place }
+  const halves := try putCast(f, &mut site, Cast.Bitcast, term.part.from, words())
+  const moved := try with(f, &mut site, Binary.LShr, halves, term.part.shift)
+  pair: [2]u64 = { moved, try f.constant(whole(), term.by & 0xffff) }
+  return f.replaceWith(id, Operation.ArchIntrinsic { .operation = ArchOperation.X86MultiplyAddWords, .immediate = 0 }, pair[..])
+}
+
+/// Multiplies the two halves of lanes of 32 bits, `(x & m) * a + ((x >> 16) & n) * b`, with one
+/// `pmaddwd`, as a brightness adds the channels of a pixel. Leaves dead instructions behind when
+/// there were such.
+pub fn joinProducts(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  uses := Vec<usize>.new(f.allocator())
+  changed := false
+  for (b := 0usize; b < f.blockCount(); b++) {
+    for (i := f.block(b).instructions.len(); i > 0; i--) {
+      const root := f.block(b).instructions.asSlice()[i - 1]
+      while (isSumOfLanes(f, root)) {
+        if (uses.isEmpty()) { uses = try f.useCounts() }
+        const before := f.block(b).instructions.len()
+        if (!(try joinWithin(f, &uses, root))) { break }
+        i += f.block(b).instructions.len() - before
+        uses = try f.useCounts()
+        changed = true
+      }
+    }
+    for (i := f.block(b).instructions.len(); i > 0 && !uses.isEmpty(); i--) {
+      const before := f.block(b).instructions.len()
+      const id := f.block(b).instructions.asSlice()[i - 1]
+      if (try multiplyLowHalves(f, &uses, id)) {
+        uses = try f.useCounts()
+        i += f.block(b).instructions.len() - before
+        changed = true
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
 // A loop that stores `(from[i + c] * by + also[i + c] * (256 - by)) >> 8` to `to[i + c]`, or to
 // `from[i + c + ahead]`, for each `c` below 4.
 fn blender(a: AllocRef, isWide: bool, ahead: u64) -> Result<SsaFunction, AllocError> {
@@ -887,5 +1034,55 @@ test "backend.ssa_lanes joins the four bytes of a pixel unless one stored is loa
     expectNone(expectOk(verify.check(a, &f)))
     _ := expectOk(graph.follow(&f))
     expectFalse(expectOk(joinBytes(&mut f, &graph, &mut tried)))
+  }
+}
+
+fn by(f: &mut SsaFunction, operation: Binary, value: u64, number: u64) -> Result<u64, AllocError> {
+  const right := try f.constant(whole(), number)
+  return f.binary(operation, value, right)
+}
+
+// `(x & lowMask) * low + ((x >> shift) & 255) * 9 + 128`, lanes of 32 bits.
+fn halves(a: AllocRef, lowMask: u64, low: u64, shift: u64) -> Result<SsaFunction, AllocError> {
+  f := try SsaFunction.make(a, "halves", 64)
+  const x := try f.argument(whole())
+  f.setResult(whole())
+  const entry := try f.newBlock()
+  f.startBlock(entry)
+  const first := try by(&mut f, Binary.And, x, lowMask)
+  const above := try by(&mut f, Binary.LShr, x, shift)
+  const second := try by(&mut f, Binary.And, above, 255)
+  const one := try by(&mut f, Binary.Mul, first, low)
+  const two := try by(&mut f, Binary.Mul, second, 9)
+  const rounded := try by(&mut f, Binary.Add, one, 128)
+  const sum := try f.binary(Binary.Add, rounded, two)
+  _ := try f.ret(sum)
+  _ := try f.finish()
+  return .Ok(f)
+}
+
+test "backend.ssa_lanes multiplies both halves of lanes at once where they fit signed words" {
+  const a := testAlloc()
+  // The last column: multiplications of words afterwards, and products of 32 bits.
+  const cases: [7][5]u64 = {
+    { 255, 7, 16, 1, 0 }, { 0x7fff, 0xffff8000, 16, 1, 0 }, { 0xffff, 7, 16, 0, 2 }, { 255, 0x8000, 16, 0, 2 },
+    { 255, 7, 17, 0, 2 }, { 255, 7, 8, 1, 1 }, { 255, 0xffff7fff, 8, 1, 1 }
+  }
+  for (c := 0usize; c < 7; c++) {
+    f := expectOk(halves(a, cases[c][0], cases[c][1], cases[c][2]))
+    expectTrue(expectOk(joinProducts(&mut f)) == (cases[c][3] != 0))
+    const graph := expectOk(SsaGraph.of(a, &f))
+    _ := expectOk(dead_code.eliminate(&mut f, &graph))
+    expectNone(expectOk(verify.check(a, &f)))
+    words := 0u64
+    wide := 0u64
+    for (i := 0usize; i < f.instructionCount(); i++) {
+      const inst := f.instructionRef(i)
+      if (inst.removed) { continue }
+      if let Operation.ArchIntrinsic { .. } = inst.operation { words += 1 }
+      if let Operation.Binary { operation } = inst.operation { if (operation == Binary.Mul) { wide += 1 } }
+    }
+    expectEqual(words, cases[c][3])
+    expectEqual(wide, cases[c][4])
   }
 }
