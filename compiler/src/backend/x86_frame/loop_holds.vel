@@ -6,10 +6,13 @@
 //! each into its loop as a block parameter the loop passes on unchanged, which is a value of its
 //! own that lives no longer than the loop, and the function is planned again.
 //!
+//! A vector constant is an operand in memory, so a loop that reads one many times waits for loads.
+//! Registers that are left over in an innermost loop go to its constants, in parameters as well.
+//!
 //! What a plan leaves in memory is summed up in `Holds.cost`, so the better of both can be kept.
-import backend.ssa_function { Definition, Kind, SsaFunction, none }
+import backend.ssa_function { ArchOperation, Binary, Definition, Kind, Operation, SsaFunction, none }
 import backend.ssa_graph { SsaGraph }
-import backend.x86_frame.types { FramePlan, Held, Holds, PlanState, hasPointInRange, regNone }
+import backend.x86_frame.types { FramePlan, Held, Holds, PlanState, featAvx, hasPointInRange, laneImage, regNone }
 import std.collections.slice as slice
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -173,7 +176,7 @@ fn addGains(f: &SsaFunction, fp: &FramePlan, st: &PlanState, loops: &[Loop], at:
 fn bit(reg: u8) -> u32 { return 1u32 << @cast<u32>(reg) }
 
 fn meets(st: &PlanState, value: usize, x: &Loop) -> bool {
-  const live := st.exact.of(value)
+  const live := st.exact.of(value).len != 0 ? st.exact.of(value) : st.exactXmm.of(value)
   if (live.len == 0) {
     const all := st.valIv.asSlice()[value]
     return all.start <= x.last && all.end >= x.first && all.start <= all.end
@@ -218,38 +221,131 @@ fn priceIn(fp: &FramePlan, st: &PlanState, x: &Loop, price: &mut [u64]) {
   }
 }
 
-/// Notes in `fp.holds` what the finished plan `fp` leaves in memory and which of it loops of
-/// `f` had better have in registers.
-pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) -> Result<bool, AllocError> {
-  if (st.blockWeights.isEmpty() || f.hasReturnsTwice() || f.hasIndirectBranch() || fp.hasInlineAsm) { return .Ok(false) }
-  isUsedInLoops := false
-  const valueWeights := st.valWeights.asSlice()
-  for (v := 0usize; v < fp.valueOffsets.len(); v++) {
-    if (!isInMemory(fp, v)) { continue }
-    fp.holds.cost += valueWeights[v]
-    if (valueWeights[v] >= 16) { isUsedInLoops = true }
+struct Read {
+  image: u64,
+  value: u64,
+  saved: u64,
+}
+
+fn bySaved(a: &Read, b: &Read) -> Ordering {
+  if (a.saved != b.saved) { return a.saved > b.saved ? Ordering.Less : Ordering.Greater }
+  return a.image < b.image ? Ordering.Less : a.image > b.image ? Ordering.Greater : Ordering.Equal
+}
+
+// The constant that the code of `inst` would read from memory although a register would do, or none.
+fn constantRead(f: &SsaFunction, id: usize) -> u64 {
+  const inst := f.instructionRef(id)
+  if (inst.removed || !inst.kind.isVector() || !inst.kind.isInteger() || inst.kind.bits < 8 || inst.kind.storeSize() != 16) { return none() }
+  const operands := f.operandsOf(id)
+  if (operands.len < 2) { return none() }
+  match inst.operation {
+    Operation.Shuffle { .. } => { return f.isBits(operands[1]) ? operands[1] : none() },
+    Operation.Binary { operation } => {
+      if (operation != Binary.Add && operation != Binary.Sub && operation != Binary.And && operation != Binary.Or
+        && operation != Binary.Xor && operation != Binary.Mul) { return none() }
+      if (f.isBits(operands[1])) { return f.constantOf(operands[1]).low != 0 ? operands[1] : none() }
+      return operation != Binary.Sub && f.isBits(operands[0]) && f.constantOf(operands[0]).low != 0 ? operands[0] : none()
+    },
+    Operation.ArchIntrinsic { operation, immediate: _ } => {
+      return (operation == ArchOperation.X86MultiplyAddWords || operation == ArchOperation.DotI16Pairs)
+        && f.isBits(operands[1]) && f.constantOf(operands[1]).low != 0 ? operands[1] : none()
+    },
+    _ => { return none() },
   }
-  if (!isUsedInLoops) { return .Ok(false) }
-  const graph := try SsaGraph.withoutChildren(a, f)
-  loops := Vec<Loop>.new(a)
-  pool := Vec<usize>.new(a)
-  try findLoops(a, f, &graph, st, &mut loops, &mut pool)
-  saved := try Vec<u64>.zeroed(a, f.valueCount())
+}
+
+fn hasVectorConstants(f: &SsaFunction) -> bool {
+  for (v := 0usize; v < f.valueCount(); v++) {
+    const info := f.value(@cast<u64>(v))
+    if (info.definition == Definition.Const && info.kind.isVector() && info.kind.isInteger() && info.kind.storeSize() == 16) { return true }
+  }
+  return false
+}
+
+// How many vector registers no value has in any of `blocks`.
+fn vectorRoom(fp: &FramePlan, st: &PlanState, blocks: &[usize]) -> usize {
+  busy := 0u32
+  const starts := st.blockStart.asSlice()
+  const exits := st.blockExit.asSlice()
+  const clobbers := st.clobberXmmPoints.asSlice()
+  for (k := 0usize; k < blocks.len; k++) { if (hasPointInRange(clobbers, starts[blocks[k]], exits[blocks[k]])) { return 0 } }
+  const regs := fp.valueXmms.asSlice()
+  const ivs := st.valIv.asSlice()
+  for (v := 0usize; v < regs.len; v++) {
+    if (regs[v] >= 16) { continue }
+    const live := st.exactXmm.of(v)
+    for (k := 0usize; k < blocks.len; k++) {
+      const from := starts[blocks[k]]
+      const to := exits[blocks[k]]
+      if (live.len == 0) {
+        if (ivs[v].start <= to && ivs[v].end >= from) { busy |= bit(regs[v]) }
+        continue
+      }
+      for (i := 0usize; i < live.len; i++) { if (live[i].start <= to && live[i].end >= from) { busy |= bit(regs[v]) } }
+    }
+  }
+  room := 0usize
+  for (r := 4u8; r < 16; r++) { if ((busy & bit(r)) == 0) { room += 1 } }
+  return room
+}
+
+// Notes the constants of loop `at`, the ones read most often first, as far as registers go.
+fn addConstants(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState, loops: &[Loop], at: usize, pool: &[usize], busy: usize) -> Result<bool, AllocError> {
+  const x := &loops[at]
+  const blocks := pool[x.from..x.from + x.count]
+  // Not a loop around others: those come after it.
+  if (blocks.len > 8) { return .Ok(false) }
+  for (i := 0usize; i < loops.len; i++) {
+    if (i == at) { continue }
+    for (k := 0usize; k < blocks.len; k++) { if (blocks[k] == loops[i].header) { return .Ok(false) } }
+  }
+  reads := Vec<Read>.new(a)
+  const weights := st.blockWeights.asSlice()
+  for (i := 0usize; i < blocks.len; i++) {
+    const ids := f.block(blocks[i]).instructions.asSlice()
+    for (k := 0usize; k < ids.len; k++) {
+      const value := constantRead(f, ids[k])
+      if (value == none()) { continue }
+      const image := laneImage(f.constantOf(value).low, @cast<usize>(f.kindOf(value).bits))
+      isKnown := false
+      for (n := 0usize; n < reads.len(); n++) {
+        if (reads.asSlice()[n].image != image) { continue }
+        reads.asMutSlice()[n].saved += weights[blocks[i]]
+        isKnown = true
+      }
+      if (!isKnown) { try reads.push(Read { .image = image, .value = value, .saved = weights[blocks[i]] }) }
+    }
+  }
+  if (reads.isEmpty()) { return .Ok(false) }
+  slice.sortBy<Read>(reads.asMutSlice(), bySaved)
+  const free := vectorRoom(fp, st, blocks)
+  const room := free > busy ? free - busy : 0usize
+  from := fp.holds.blocks.len()
+  const wanted := reads.asSlice()
+  for (i := 0usize; i < wanted.len && i < room; i++) {
+    if (wanted[i].saved <= x.entry * 2) { break }
+    if (i == 0) { try fp.holds.blocks.pushSlice(blocks) }
+    try fp.holds.constants.push(Held { .header = x.header, .value = wanted[i].value, .from = from, .count = x.count })
+  }
+  return .Ok(true)
+}
+
+// Notes the values that loops had better have in registers, and in `taken` which registers.
+fn takeValues(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState, loops: &[Loop], pool: &[usize], taken: &mut Vec<Taken>) -> Result<bool, AllocError> {  saved := try Vec<u64>.zeroed(a, f.valueCount())
   touched := Vec<usize>.new(a)
   gains := Vec<Gain>.new(a)
-  for (i := 0usize; i < loops.len(); i++) {
-    _ := try addGains(f, fp, st, loops.asSlice(), i, pool.asSlice(), saved.asMutSlice(), &mut touched, &mut gains)
+  for (i := 0usize; i < loops.len; i++) {
+    _ := try addGains(f, fp, st, loops, i, pool, saved.asMutSlice(), &mut touched, &mut gains)
   }
   if (gains.isEmpty()) { return .Ok(false) }
   slice.sortBy<Gain>(gains.asMutSlice(), byGain)
   // 32 prices a loop, set once the loop is looked at.
-  prices := try Vec<u64>.zeroed(a, loops.len() * 32)
-  isPriced := try Vec<bool>.zeroed(a, loops.len())
-  taken := Vec<Taken>.new(a)
+  prices := try Vec<u64>.zeroed(a, loops.len * 32)
+  isPriced := try Vec<bool>.zeroed(a, loops.len)
   const wanted := gains.asSlice()
   for (i := 0usize; i < wanted.len && taken.len() < MOST; i++) {
     const at := wanted[i].loop
-    const x := &loops.asSlice()[at]
+    const x := &loops[at]
     if (!isPriced.asSlice()[at]) {
       isPriced.asMutSlice()[at] = true
       priceIn(fp, st, x, prices.asMutSlice()[at * 32..at * 32 + 32])
@@ -258,7 +354,7 @@ pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) ->
     isHeld := false
     for (k := 0usize; k < taken.len(); k++) {
       const t := &taken.asSlice()[k]
-      const other := &loops.asSlice()[t.loop]
+      const other := &loops[t.loop]
       if (other.first > x.last || other.last < x.first) { continue }
       busy |= 1u32 << @cast<u32>(t.reg)
       if (t.value == wanted[i].value) { isHeld = true }
@@ -273,8 +369,41 @@ pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) ->
     if (best == NOTHING) { continue }
     try taken.push(Taken { .loop = at, .value = wanted[i].value, .reg = best })
     const from := fp.holds.blocks.len()
-    try fp.holds.blocks.pushSlice(pool.asSlice()[x.from..x.from + x.count])
+    try fp.holds.blocks.pushSlice(pool[x.from..x.from + x.count])
     try fp.holds.values.push(Held { .header = x.header, .value = @cast<u64>(wanted[i].value), .from = from, .count = x.count })
+  }
+  return .Ok(true)
+}
+
+/// Notes in `fp.holds` what the finished plan `fp` leaves in memory and which of it loops of
+/// `f` had better have in registers.
+pub fn find(a: AllocRef, f: &SsaFunction, fp: &mut FramePlan, st: &PlanState) -> Result<bool, AllocError> {
+  if (st.blockWeights.isEmpty() || f.hasReturnsTwice() || f.hasIndirectBranch() || fp.hasInlineAsm) { return .Ok(false) }
+  isUsedInLoops := false
+  const valueWeights := st.valWeights.asSlice()
+  for (v := 0usize; v < fp.valueOffsets.len(); v++) {
+    if (!isInMemory(fp, v)) { continue }
+    fp.holds.cost += valueWeights[v]
+    if (valueWeights[v] >= 16) { isUsedInLoops = true }
+  }
+  const readsConstants := (fp.features & featAvx()) == 0 && hasVectorConstants(f)
+  if (!isUsedInLoops && !readsConstants) { return .Ok(false) }
+  const graph := try SsaGraph.withoutChildren(a, f)
+  loops := Vec<Loop>.new(a)
+  pool := Vec<usize>.new(a)
+  try findLoops(a, f, &graph, st, &mut loops, &mut pool)
+  taken := Vec<Taken>.new(a)
+  if (isUsedInLoops) { _ := try takeValues(a, f, fp, st, loops.asSlice(), pool.asSlice(), &mut taken) }
+  for (i := 0usize; readsConstants && i < loops.len(); i++) {
+    const x := &loops.asSlice()[i]
+    // Values taken into this loop or one around it come first.
+    busy := 0usize
+    for (k := 0usize; k < taken.len(); k++) {
+      const t := &taken.asSlice()[k]
+      const other := &loops.asSlice()[t.loop]
+      if (t.reg >= 16 && other.first <= x.last && other.last >= x.first) { busy += 1 }
+    }
+    _ := try addConstants(a, f, fp, st, loops.asSlice(), i, pool.asSlice(), busy)
   }
   return .Ok(true)
 }
