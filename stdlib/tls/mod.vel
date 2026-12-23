@@ -1,10 +1,19 @@
 // Optional OpenSSL 3 client and server transports. Link with -lssl -lcrypto.
-// A memory BIO pair keeps TCP timeouts and SIGPIPE handling in std.net.
-import std.net { TcpStream, NetError }
+// A custom BIO calls into TcpStream, so TCP timeouts and SIGPIPE handling stay in
+// std.net while OpenSSL transfers whole records between the socket and its buffers.
+import std.net { TcpStream, TcpListener, NetError }
 import std.net.address { IpAddress, validDomain }
 import std.io { Reader, Writer, IoError }
+import std.crypto.sha2 { Sha256 }
+import std.os.env as env
+import std.os.fs as fs
+import std.tls.cache as cache
 import std.testing.observe as observe
-test import std.testing { expectTrue, expectFalse, expectEqual, expectOk, expectErr }
+test import std.testing { expectTrue, expectFalse, expectEqual, expectOk, expectErr, testAlloc, tempDir }
+test import std.net { Endpoint }
+test import std.mem.system { SystemAllocator }
+test import std.fs as files
+test import std.thread as thread
 
 extern fn SSL_CTX_load_verify_file(ctx: *void, path: *const u8) -> i32
 extern fn SSL_CTX_set_num_tickets(ctx: *void, count: usize) -> i32
@@ -47,19 +56,45 @@ extern fn SSL_write(ssl: *void, src: *const void, size: i32) -> i32
 extern fn SSL_read(ssl: *void, dst: *void, size: i32) -> i32
 extern fn SSL_shutdown(ssl: *void) -> i32
 extern fn ERR_clear_error()
-extern fn BIO_s_mem() -> *void
+extern fn ERR_peek_error() -> u64
+extern fn SSL_session_reused(ssl: *const void) -> i32
 extern fn BIO_new(method: *void) -> *void
-extern fn BIO_free(bio: *void) -> i32
-extern fn BIO_ctrl_pending(bio: *void) -> usize
-extern fn BIO_read(bio: *void, dst: *void, size: i32) -> i32
-extern fn BIO_write(bio: *void, src: *const void, size: i32) -> i32
+extern fn BIO_meth_new(kind: i32, name: *const u8) -> *void
+extern fn BIO_meth_free(method: *void)
+extern fn BIO_meth_set_read(method: *void, callback: *fn(*void, *u8, i32) -> i32) -> i32
+extern fn BIO_meth_set_write(method: *void, callback: *fn(*void, *const u8, i32) -> i32) -> i32
+extern fn BIO_meth_set_ctrl(method: *void, callback: *fn(*void, i32, i64, *void) -> i64) -> i32
+extern fn BIO_get_new_index() -> i32
+extern fn BIO_set_init(bio: *void, on: i32)
+extern fn BIO_set_data(bio: *void, data: *void)
+extern fn BIO_get_data(bio: *void) -> *void
+extern fn SSL_get_rbio(ssl: *void) -> *void
+extern fn SSL_set_session(ssl: *void, session: *void) -> i32
+extern fn SSL_SESSION_free(session: *void)
+extern fn SSL_SESSION_is_resumable(session: *const void) -> i32
+extern fn SSL_SESSION_get0_peer(session: *void) -> *void
+extern fn SSL_CTX_sess_set_new_cb(ctx: *void, callback: *fn(*void, *void) -> i32)
+extern fn SSL_CTX_clear_options(ctx: *void, opts: u64) -> u64
+extern fn SSL_CTX_get_verify_mode(ctx: *const void) -> i32
+extern fn X509_get0_notAfter(x509: *const void) -> *const void
+extern fn X509_cmp_current_time(time: *const void) -> i32
+extern fn X509_check_host(x509: *void, name: *const u8, len: usize, flags: u32, peerName: **u8) -> i32
+extern fn X509_check_ip_asc(x509: *void, ip: *const u8, flags: u32) -> i32
+extern fn X509_get_default_cert_file() -> *const u8
+extern fn X509_get_default_cert_dir() -> *const u8
+extern fn X509_get_default_cert_file_env() -> *const u8
+extern fn X509_get_default_cert_dir_env() -> *const u8
+static if (Target.os == TargetOs.Linux) {
+  // OpenSSL ignores the trust variables in privileged processes the same way.
+  extern fn secure_getenv(name: *const u8) -> *const u8
+}
 
 pub enum TlsError {
   InvalidHost, Configuration, UntrustedPeer, HandshakeFailed, Timeout, IoFailed, Truncated, Closed, Protocol,
   InvalidPath, InvalidProtocol, MissingProtocol,
 }
 
-const WANT_READ: i32 = 2
+const FATAL_ERROR: i32 = 1
 const ZERO_RETURN: i32 = 6
 const SET_MIN_PROTO_VERSION: i32 = 123
 const TLS12: i64 = 0x0303
@@ -72,11 +107,18 @@ const NO_RENEGOTIATION: u64 = 0x40000000u64
 const REQUIRE_CLIENT_CERT: i32 = 2
 const NO_TICKET: u64 = 0x4000u64
 const SET_SESSION_CACHE_MODE: i32 = 44
+const SET_READ_AHEAD: i32 = 41
+// Clients report sessions to the callback only. Lookup and storage stay in std.tls.cache.
+const CLIENT_SESSIONS: i64 = 0x301
+// Data that one SSL_write call may take. Larger writes are short.
+const MAX_WRITE: usize = 1048576
 const PEM_FILE: i32 = 1
 const NEGOTIATED: i32 = 1
 const ALPN_OK: i32 = 0
 const ALPN_FATAL: i32 = 2
 const ALPN_IGNORE: i32 = 3
+const BIO_SOURCE_SINK: i32 = 0x400
+const BIO_FLUSH: i32 = 11
 
 // RFC 7301 uses nonempty opaque byte strings with a one-byte length prefix.
 // A small fixed budget bounds stack space and the size of our ClientHello.
@@ -145,11 +187,15 @@ pub struct PemFiles {
 pub struct ClientOptions {
   pub identity: Option<PemFiles>,
   pub caFile: Option<str>,
+  /// Neither resume an earlier session nor keep this one for later.
+  pub fullHandshake: bool,
 }
 
 impl ClientOptions {
   pub fn defaults() -> Self {
-    opts: ClientOptions = { .identity = Option<PemFiles>.None, .caFile = Option<str>.None }
+    opts: ClientOptions = {
+      .identity = Option<PemFiles>.None, .caFile = Option<str>.None, .fullHandshake = false
+    }
     return opts
   }
 }
@@ -189,17 +235,119 @@ fn setTrust(ctx: *void, server: bool, caFile: Option<str>) -> Result<bool, TlsEr
   return .Ok(true)
 }
 
+fn netError(e: NetError) -> TlsError {
+  return e == NetError.Timeout ? TlsError.Timeout : TlsError.IoFailed
+}
+
+// What the BIO callbacks may touch while an OpenSSL call runs.
+owned struct Link {
+  socket: TcpStream,
+  // The first socket failure of the current call.
+  fault: Option<TlsError>,
+  faultOnWrite: bool,
+  // Full records certain to follow the next one in the current write.
+  following: usize,
+  // Where std.tls.cache files new sessions. A zero context keeps none.
+  context: u64,
+  peer: [32]u8,
+}
+
+impl Link {
+  fn fail(self: &mut Self, error: TlsError, writing: bool) -> i32 {
+    match self.fault {
+      .None => {
+        self.fault = .Some(error)
+        self.faultOnWrite = writing
+      },
+      .Some(_) => {},
+    }
+    // Without a retry flag OpenSSL ends the current operation.
+    return -1
+  }
+}
+
+fn linkRead(bio: *void, dst: *u8, size: i32) -> i32 {
+  unsafe {
+    link := @cast<*Link>(BIO_get_data(bio))
+    if (link == nullptr || size <= 0) return -1
+      buf: []u8 = { .ptr = dst, .len = @cast<usize>(size) }
+    return match (*link).socket.read(buf) {
+      .Ok(n) => n == 0 ? (*link).fail(.Truncated, false) : @cast<i32>(n),
+      .Err(e) => (*link).fail(netError(e), false),
+    }
+  }
+}
+
+fn linkWrite(bio: *void, src: *const u8, size: i32) -> i32 {
+  unsafe {
+    link := @cast<*Link>(BIO_get_data(bio))
+    if (link == nullptr || size <= 0) return -1
+      data: &[u8] = { .ptr = src, .len = @cast<usize>(size) }
+    more := (*link).following > 0
+    if (more) (*link).following--
+      sent := more ? (*link).socket.writeAllMore(data) : (*link).socket.writeAll(data)
+    return match sent {
+      .Ok(_) => size,
+      .Err(e) => (*link).fail(netError(e), true),
+    }
+  }
+}
+
+fn linkControl(bio: *void, command: i32, value: i64, data: *void) -> i64 {
+  return command == BIO_FLUSH ? 1 : 0
+}
+
+static linkMethod: usize = 0
+
+// One method table serves the whole process and is never freed.
+fn method() -> *void {
+  unsafe {
+    slot := @cast<*usize>(&mut linkMethod)
+    known := @atomicLoad(slot, 2)
+    if (known != 0) return @cast<*void>(known)
+      name: str = "std.net\0"
+    made := BIO_meth_new(BIO_get_new_index() | BIO_SOURCE_SINK, name.ptr)
+    if (made == nullptr) return nullptr
+      if (BIO_meth_set_read(made, linkRead) != 1 || BIO_meth_set_write(made, linkWrite) != 1 ||
+      BIO_meth_set_ctrl(made, linkControl) != 1) {
+      BIO_meth_free(made)
+      return nullptr
+    }
+    // Threads may race to create it. The first one wins.
+    if (@atomicCompareExchange(slot, &mut known, @cast<usize>(made), false, 4, 2)) return made
+      BIO_meth_free(made)
+    return @cast<*void>(known)
+  }
+}
+
+// OpenSSL calls this once a client session can be resumed. TLS 1.3 delivers
+// sessions during later reads. Returning zero leaves ownership with OpenSSL.
+fn keepSession(ssl: *void, session: *void) -> i32 {
+  unsafe {
+    link := @cast<*Link>(BIO_get_data(SSL_get_rbio(ssl)))
+    if (link != nullptr && SSL_get_verify_result(ssl) == 0 && SSL_SESSION_is_resumable(session) == 1) {
+      cache.putSession((*link).context, &(*link).peer, session)
+    }
+  }
+  return 0
+}
+
 fn configure(ctx: *void, server: bool, identity: Option<PemFiles>, caFile: Option<str>) -> Result<bool, TlsError> {
   unsafe {
     SSL_CTX_set_default_passwd_cb(ctx, noPassword)
     _ := SSL_CTX_set_options(ctx, NO_RENEGOTIATION)
     if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1) return .Err(.Configuration)
-      if (server) {
+    // One recv fetches a whole record instead of its header and then its body.
+      _ := SSL_CTX_ctrl(ctx, SET_READ_AHEAD, 1, nullptr)
+    if (server) {
       // Perform fresh client certificate verification on every connection.
       _ := SSL_CTX_set_options(ctx, NO_TICKET)
       _ := SSL_CTX_ctrl(ctx, SET_SESSION_CACHE_MODE, 0, nullptr)
       if (SSL_CTX_set_num_tickets(ctx, 0) != 1) return .Err(.Configuration)
         SSL_CTX_set_alpn_select_cb(ctx, selectProtocol, nullptr)
+    } else {
+      _ := SSL_CTX_ctrl(ctx, SET_SESSION_CACHE_MODE, CLIENT_SESSIONS, nullptr)
+      SSL_CTX_sess_set_new_cb(ctx, keepSession)
     }
   }
   match identity {
@@ -220,9 +368,148 @@ fn newContext(server: bool, identity: Option<PemFiles>, caFile: Option<str>) -> 
   }
 }
 
-fn netError(e: NetError) -> TlsError {
-  return e == NetError.Timeout ? TlsError.Timeout : TlsError.IoFailed
+unsafe fn trustPath(variable: *const u8, fallback: *const u8) -> str<'static> {
+  value: *const u8 = nullptr
+  static if (Target.os == TargetOs.Linux) {
+    value = secure_getenv(variable)
+  } else {
+    value = env.getenv(variable)
+  }
+  if (value == nullptr) value = fallback
+    path: str<'static> = { .ptr = value, .len = value == nullptr ? 0 : env.strlen(value) }
+  return path
 }
+
+// Hashes a client configuration for std.tls.cache. Every field carries its
+// length, so distinct configurations cannot produce the same input.
+struct Fingerprint {
+  config: Sha256,
+  state: Sha256,
+  // False if a change to some file could escape its metadata.
+  settled: bool,
+  nowSec: i64,
+}
+
+fn addNumber(h: &mut Sha256, value: u64) {
+  bytes: [8]u8 = {}
+  for (i: usize = 0; i < 8; i++) bytes[i] = @cast<u8>(value >> @cast<u64>(8 * i))
+    h.update(bytes[..])
+}
+
+fn addText(h: &mut Sha256, text: &[u8]) {
+  addNumber(h, @cast<u64>(text.len))
+  h.update(text)
+}
+
+impl Fingerprint {
+  fn new() -> Self {
+    f: Fingerprint = {
+      Sha256.new(), Sha256.new(), true, @cast<i64>(fs.realtimeNowNs() / 1000000000u64)
+    }
+    return f
+  }
+
+  fn stamp(self: &mut Self, path: *const u8) {
+    st: fs.OsStat = {}
+    if (!unsafe { fs.statPath(path, &mut st) }) {
+      addNumber(&mut self.state, 0)
+      return
+    }
+    addNumber(&mut self.state, 1)
+    addNumber(&mut self.state, st.dev)
+    addNumber(&mut self.state, st.ino)
+    addNumber(&mut self.state, st.size)
+    addNumber(&mut self.state, @cast<u64>(st.mode))
+    addNumber(&mut self.state, @cast<u64>(st.mtimeSec))
+    addNumber(&mut self.state, @cast<u64>(st.mtimeNsec))
+    addNumber(&mut self.state, @cast<u64>(st.ctimeSec))
+    addNumber(&mut self.state, @cast<u64>(st.ctimeNsec))
+    // Two writes within one clock tick leave equal timestamps. Wait until
+    // the last change is old enough that another one must look different.
+    changed := st.ctimeSec > st.mtimeSec ? st.ctimeSec : st.mtimeSec
+    static if (Target.os != TargetOs.Windows) { changed = st.ctimeSec }
+    if (self.nowSec - changed < 2) self.settled = false
+  }
+
+  fn addFile(self: &mut Self, path: str) -> Result<bool, TlsError> {
+    file: [4096]u8 = {}
+    try copyPath(path, file[..])
+    addText(&mut self.config, path)
+    self.stamp(&file[0])
+    return .Ok(true)
+  }
+
+  // Mirrors the search of SSL_CTX_set_default_verify_paths.
+  fn addDefaultTrust(self: &mut Self) {
+    unsafe {
+      file := trustPath(X509_get_default_cert_file_env(), X509_get_default_cert_file())
+      addText(&mut self.config, file)
+      self.addPathIn(file)
+      dirs := trustPath(X509_get_default_cert_dir_env(), X509_get_default_cert_dir())
+      addText(&mut self.config, dirs)
+      separator: u8 = Target.os == TargetOs.Windows ? ';' : ':'
+      start: usize = 0
+      for (i: usize = 0; i <= dirs.len; i++) {
+        if (i < dirs.len && dirs[i] != separator) continue
+          self.addPathIn(dirs[start..i])
+        start = i + 1
+      }
+    }
+  }
+
+  fn addPathIn(self: &mut Self, path: str) {
+    file: [4096]u8 = {}
+    match copyPath(path, file[..]) {
+      .Ok(_) => { self.stamp(&file[0]) },
+      .Err(_) => {
+        if (path.len != 0) self.settled = false
+      },
+    }
+  }
+}
+
+// The lease is owned. A zero id means that its sessions must not be kept.
+fn clientContext(options: &ClientOptions) -> Result<cache.Lease, TlsError> {
+  observe.mark(observe.TAINT_HOST)
+  print := Fingerprint.new()
+  match options.identity {
+    .Some(files) => {
+      addNumber(&mut print.config, 1)
+      _ := try print.addFile(files.chainPath)
+      _ := try print.addFile(files.keyPath)
+    },
+    .None => { addNumber(&mut print.config, 0) },
+  }
+  match options.caFile {
+    .Some(path) => {
+      addNumber(&mut print.config, 1)
+      _ := try print.addFile(path)
+    },
+    .None => {
+      addNumber(&mut print.config, 0)
+      print.addDefaultTrust()
+    },
+  }
+  config: [32]u8 = {}
+  state: [32]u8 = {}
+  print.config.finishInto(&mut config)
+  print.state.finishInto(&mut state)
+  if (print.settled) {
+    match cache.acquire(&config, &state) {
+      .Some(lease) => { return .Ok(lease) },
+      .None => {},
+    }
+  }
+  // The files were fingerprinted before this load. A change in between makes
+  // the next lookup miss.
+  lease: cache.Lease = { try newContext(false, options.identity, options.caFile), 0 }
+  if (print.settled) lease.id = cache.publish(&config, &state, lease.native)
+    return .Ok(lease)
+}
+
+/// Release the cached client contexts, resumable sessions and private keys of
+/// this process. Open streams keep working. Later handshakes load files again.
+pub fn clearClientCache() { cache.clear() }
 
 fn streamError(e: TlsError) -> IoError {
   if (e == TlsError.Timeout) return .TimedOut
@@ -230,70 +517,83 @@ fn streamError(e: TlsError) -> IoError {
     return .SystemError
 }
 
+// Resumption skips certificate messages, so check the certificate of the
+// original handshake again for this host and for the current time.
+unsafe fn stillValid(session: *void, host: str, name: *const u8, ip: bool) -> bool {
+  cert := SSL_SESSION_get0_peer(session)
+  if (cert == nullptr || X509_cmp_current_time(X509_get0_notAfter(cert)) <= 0) return false
+    flags := NO_PARTIAL_WILDCARDS | NEVER_CHECK_SUBJECT
+  if (ip) return X509_check_ip_asc(cert, name, flags) == 1
+    return X509_check_host(cert, name, host.len, flags, nullptr) == 1
+}
+
+fn numeric(host: str) -> bool {
+  return match IpAddress.parse(host) { .Ok(_) => true, .Err(_) => false, }
+}
+
 pub owned struct Client {
-  _socket: TcpStream,
+  _link: Link,
   _ssl: *void,
-  _input: *void,
-  _output: *void,
+  _bio: *void,
   _closed: bool,
 }
+
+// OpenSSL allows any thread to use a connection, one thread at a time.
+unsafe impl Send for Client {}
 
 /// Client and server handshakes both yield the same connected stream.
 pub type Stream = Client
 
 impl Drop for Client {
   fn drop(self: &mut Self) {
-    // SSL owns both BIOs after SSL_set_bio. Drop never performs blocking I/O.
+    // SSL owns the BIO. Freeing performs no I/O and runs no BIO read or write.
     if (self._ssl != nullptr) {
       unsafe { SSL_free(self._ssl) }
       self._ssl = nullptr
     }
-    self._socket.close()
+    self._link.socket.close()
   }
 }
 
 impl Client {
-  fn drain(self: &mut Self) -> Result<bool, TlsError> {
-    buf: [4096]u8 = {}
-    while (unsafe { BIO_ctrl_pending(self._output) } > 0) {
-      n := unsafe { BIO_read(self._output, @cast<*void>(&mut buf[0]), 4096) }
-      if (n <= 0) return .Err(.Protocol)
-        match self._socket.writeAll(buf[..@cast<usize>(n)]) {
-        .Err(e) => { return .Err(netError(e)) }, .Ok(_) => {},
-      }
+  // The stream may have moved since the last call, so point the BIO at it anew.
+  fn begin(self: &mut Self) {
+    self._link.fault = .None
+    self._link.following = 0
+    unsafe {
+      BIO_set_data(self._bio, @cast<*void>(&mut self._link))
+      // SSL_get_error misreads failures left behind by unrelated calls.
+      if (ERR_peek_error() != 0) ERR_clear_error()
     }
-    return .Ok(true)
   }
 
-  fn receive(self: &mut Self) -> Result<bool, TlsError> {
-    buf: [8192]u8 = {}
-    n := match self._socket.read(buf[..]) {
-      .Err(e) => { return .Err(netError(e)) }, .Ok(size) => size,
+  // Socket failures explain an OpenSSL error better than OpenSSL can.
+  fn failure(self: &mut Self) -> TlsError {
+    match self._link.fault {
+      .Some(e) => { return e },
+      .None => {},
     }
-    if (n == 0) return .Err(.Truncated)
-      if (unsafe { BIO_write(self._input, @cast<*const void>(&buf[0]), @cast<i32>(n)) } != @cast<i32>(n)) return .Err(.Protocol)
-      return .Ok(true)
+    // A session must not be resumed after a fatal alert.
+    cache.forgetPeer(self._link.context, &self._link.peer)
+    return .Protocol
   }
 
   fn handshake(self: &mut Self, server: bool) -> Result<bool, TlsError> {
-    while (true) {
-      unsafe { ERR_clear_error() }
-      rc := unsafe { server ? SSL_accept(self._ssl) : SSL_connect(self._ssl) }
+    self.begin()
+    rc := unsafe { server ? SSL_accept(self._ssl) : SSL_connect(self._ssl) }
+    untrusted := unsafe { SSL_get_verify_result(self._ssl) } != 0
+    if (rc == 1 && !untrusted) return .Ok(true)
       code := unsafe { SSL_get_error(self._ssl, rc) }
-      if (rc != 1 && code != WANT_READ) {
-        // Deliver any fatal TLS alert before releasing the socket.
-        untrusted := unsafe { SSL_get_verify_result(self._ssl) } != 0
-        _ := self.drain()
-        if (untrusted) return .Err(.UntrustedPeer)
-          return .Err(.HandshakeFailed)
-      }
-      try self.drain()
-      if (rc == 1) {
-        if (unsafe { SSL_get_verify_result(self._ssl) } != 0) return .Err(.UntrustedPeer)
-          return .Ok(true)
-      }
-      try self.receive()
+    cache.forgetPeer(self._link.context, &self._link.peer)
+    if (untrusted) return .Err(.UntrustedPeer)
+      match self._link.fault {
+      .Some(e) => {
+        // A lost alert does not hide the protocol failure that it announced.
+        if (!self._link.faultOnWrite || code != FATAL_ERROR) return .Err(e)
+      },
+      .None => {},
     }
+    return .Err(.HandshakeFailed)
   }
 
   /// Takes ownership of a connected TCP stream. Host must be an ASCII DNS
@@ -314,11 +614,18 @@ impl Client {
   pub fn connectWithOptions(socket: TcpStream, host: str, protocols: &[str], options: &ClientOptions) -> Result<Self, TlsError> {
     list: ProtocolList = {}
     try list.set(protocols)
-    ip := match IpAddress.parse(host) { .Ok(_) => true, .Err(_) => false, }
-    if (!ip && !validDomain(host)) return .Err(.InvalidHost)
-      name: [254]u8 = {}
+    if (!numeric(host) && !validDomain(host)) return .Err(.InvalidHost)
+      lease := try clientContext(options)
+    if (options.fullHandshake) lease.id = 0
+      return Self.connectUnder(lease, socket, host, &list)
+  }
+
+  // Consumes the lease. The host is a valid domain or a numeric address.
+  fn connectUnder(lease: cache.Lease, socket: TcpStream, host: str, list: &ProtocolList) -> Result<Self, TlsError> {
+    name: [254]u8 = {}
     for (i: usize = 0; i < host.len; i++) name[i] = host[i]
-      ctx := try newContext(false, options.identity, options.caFile)
+      ip := numeric(host)
+    ctx := lease.native
     ssl: *void = nullptr
     unsafe {
       ssl = SSL_new(ctx)
@@ -341,24 +648,47 @@ impl Client {
         return .Err(.Configuration)
       }
     }
-    return Self.start(socket, ssl, false, list.len != 0)
+    link: Link = { socket, .None, false, 0, 0, {} }
+    if (lease.id != 0) {
+      // Sessions belong to one host name, port and protocol list.
+      match link.socket.peerAddress() {
+        .Ok(address) => {
+          key := Sha256.new()
+          addText(&mut key, host)
+          addNumber(&mut key, @cast<u64>(address.port))
+          addText(&mut key, list.bytes[..@cast<usize>(list.len)])
+          key.finishInto(&mut link.peer)
+          link.context = lease.id
+        },
+        .Err(_) => {},
+      }
+      unsafe {
+        session := cache.takeSession(link.context, &link.peer)
+        if (session != nullptr) {
+          // Without a usable session the handshake is simply a full one.
+          if (stillValid(session, host, &name[0], ip)) { _ := SSL_set_session(ssl, session) }
+          SSL_SESSION_free(session)
+        }
+      }
+    }
+    return Self.start(link, ssl, false, list.len != 0)
   }
 
-  fn start(socket: TcpStream, ssl: *void, server: bool, requireProtocol: bool) -> Result<Self, TlsError> {
-    input: *void = nullptr
-    output: *void = nullptr
+  // Owns the link and the SSL object from here on.
+  fn start(link: Link, ssl: *void, server: bool, requireProtocol: bool) -> Result<Self, TlsError> {
+    bio: *void = nullptr
     unsafe {
-      input = BIO_new(BIO_s_mem())
-      output = BIO_new(BIO_s_mem())
-      if (input == nullptr || output == nullptr) {
-        if (input != nullptr) { _ := BIO_free(input) }
-        if (output != nullptr) { _ := BIO_free(output) }
+      table := method()
+      if (table != nullptr) bio = BIO_new(table)
+        if (bio == nullptr) {
         SSL_free(ssl)
         return .Err(.Configuration)
       }
-      SSL_set_bio(ssl, input, output)
+      BIO_set_init(bio, 1)
+      // Using one BIO for both directions consumes a single reference.
+      SSL_set_bio(ssl, bio, bio)
     }
-    client: Client = { socket, ssl, input, output, false }
+    client: Client = { link, ssl, bio, false }
     try client.handshake(server)
     if (requireProtocol) {
       if (server && unsafe { SSL_set_ex_data(ssl, 0, nullptr) } != 1) return .Err(.Configuration)
@@ -383,6 +713,12 @@ impl Client {
     return .Some(result)
   }
 
+  /// True if this connection continues an earlier session. The peer proved
+  /// its certificate in that session's first handshake and not in this one.
+  pub fn resumed(self: &Self) -> bool {
+    return unsafe { SSL_session_reused(self._ssl) } == 1
+  }
+
   /// Hash the peer's DER-encoded leaf certificate. Ok(false) means the
   /// server did not request a client certificate. Use output only on Ok(true).
   pub fn peerSha256(self: &Self, out: &mut [32]u8) -> Result<bool, TlsError> {
@@ -395,44 +731,41 @@ impl Client {
     return .Ok(true)
   }
 
-  fn transfer(self: &mut Self, reading: bool, dst: *void, src: *const void, n: usize) -> Result<usize, TlsError> {
-    if (self._closed) return .Err(.Closed)
-      if (n == 0) return .Ok(0)
-      size := n > 16384 ? 16384 : @cast<i32>(n)
-    while (true) {
-      unsafe { ERR_clear_error() }
-      rc := unsafe { reading ? SSL_read(self._ssl, dst, size) : SSL_write(self._ssl, src, size) }
-      code := unsafe { SSL_get_error(self._ssl, rc) }
-      try self.drain()
-      if (rc > 0) return .Ok(@cast<usize>(rc))
-        if (code == ZERO_RETURN && reading) return .Ok(0)
-        if (code != WANT_READ) return .Err(.Protocol)
-        try self.receive()
-    }
-  }
-
   /// A raw TCP EOF without TLS close_notify is an error. On any failure
   /// the connection must be discarded, including after a timeout.
   pub fn read(self: &mut Self, buf: []u8) -> Result<usize, TlsError> {
-    result := self.transfer(true, unsafe { @cast<*void>(buf.ptr) }, nullptr, buf.len)
-    match result { .Err(_) => { self._closed = true }, .Ok(_) => {}, }
-    return result
+    if (self._closed) return .Err(.Closed)
+      if (buf.len == 0) return .Ok(0)
+      self.begin()
+    size := buf.len > 16384 ? 16384 : @cast<i32>(buf.len)
+    rc := unsafe { SSL_read(self._ssl, @cast<*void>(buf.ptr), size) }
+    if (rc > 0) return .Ok(@cast<usize>(rc))
+      if (unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return .Ok(0)
+      self._closed = true
+    return .Err(self.failure())
   }
 
   pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, TlsError> {
-    result := self.transfer(false, nullptr, unsafe { @cast<*const void>(data.ptr) }, data.len)
-    match result { .Err(_) => { self._closed = true }, .Ok(_) => {}, }
-    return result
+    if (self._closed) return .Err(.Closed)
+      if (data.len == 0) return .Ok(0)
+      self.begin()
+    size := data.len > MAX_WRITE ? MAX_WRITE : data.len
+    // OpenSSL writes one record per call into the BIO. It may write more of
+    // them than counted here but never fewer, so the last one is not held back.
+    self._link.following = (size - 1) / 16384
+    rc := unsafe { SSL_write(self._ssl, @cast<*const void>(data.ptr), @cast<i32>(size)) }
+    if (rc > 0) return .Ok(@cast<usize>(rc))
+      self._closed = true
+    return .Err(self.failure())
   }
 
   /// Send close_notify. Drop releases the connection without waiting for a peer reply.
   pub fn shutdown(self: &mut Self) -> Result<bool, TlsError> {
     if (self._closed) return .Err(.Closed)
       self._closed = true
-    unsafe { ERR_clear_error() }
-    rc := unsafe { SSL_shutdown(self._ssl) }
-    if (rc < 0) return .Err(.Protocol)
-      return self.drain()
+    self.begin()
+    if (unsafe { SSL_shutdown(self._ssl) } < 0) return .Err(self.failure())
+      return .Ok(true)
   }
 }
 
@@ -458,6 +791,10 @@ impl Writer for Client {
 pub owned struct Server {
   _ctx: *void,
 }
+
+// Accepting only takes references to the context, which OpenSSL counts atomically.
+unsafe impl Send for Server {}
+unsafe impl Sync for Server {}
 
 impl Drop for Server {
   fn drop(self: &mut Self) {
@@ -485,6 +822,17 @@ impl Server {
     return .Ok(server)
   }
 
+  /// Issue tickets so returning clients can skip the certificate exchange.
+  /// Call it before the first accept. A server that authenticates clients
+  /// verifies every connection afresh, so it returns false and changes nothing.
+  pub fn allowResumption(self: &mut Self) -> bool {
+    unsafe {
+      if (SSL_CTX_get_verify_mode(self._ctx) != 0) return false
+        _ := SSL_CTX_clear_options(self._ctx, NO_TICKET)
+      return SSL_CTX_set_num_tickets(self._ctx, 2) == 1
+    }
+  }
+
   pub fn accept(self: &Self, socket: TcpStream) -> Result<Stream, TlsError> {
     empty: &[str] = { .ptr = nullptr, .len = 0 }
     return self.acceptWithAlpn(socket, empty)
@@ -501,7 +849,8 @@ impl Server {
       unsafe { SSL_free(ssl) }
       return .Err(.Configuration)
     }
-    return Client.start(socket, ssl, true, list.len != 0)
+    link: Link = { socket, .None, false, 0, 0, {} }
+    return Client.start(link, ssl, true, list.len != 0)
   }
 }
 
@@ -544,4 +893,93 @@ test "std.tls rejects unrepresentable protocol lists and truncated PEM paths" {
   expectEqual(expectErr(list.set(items[..1])), TlsError.InvalidProtocol)
   expectEqual(expectErr(Server.fromPemFiles("cert.pem\0old", "key.pem")), TlsError.InvalidPath)
   expectEqual(expectErr(Server.fromPemFiles("cert.pem", "")), TlsError.InvalidPath)
+}
+
+struct Site { listener: TcpListener, server: Server }
+
+fn greetFour(site: Site) -> i32 {
+  greeted: i32 = 0
+  for (i: usize = 0; i < 4; i++) {
+    socket := match site.listener.acceptTimeoutMs(5000) {
+      .Ok(maybe) => match maybe { .Some(s) => s, .None => { return -1 }, },
+      .Err(_) => { return -2 },
+    }
+    socket.setReadTimeoutMs(5000)
+    socket.setWriteTimeoutMs(5000)
+    // A client that distrusts this server fails its handshake here.
+    stream := match site.server.accept(socket) { .Ok(s) => s, .Err(_) => { continue }, }
+    match stream.write("hi") { .Ok(_) => {}, .Err(_) => { return -3 }, }
+    rest: [1]u8 = {}
+    match stream.read(rest[..]) { .Ok(_) => { greeted++ }, .Err(_) => { return -4 }, }
+  }
+  return greeted
+}
+
+test "std.tls resumes sessions only for the same host under unchanged trust" {
+  a := testAlloc()
+  dir := expectOk(tempDir())
+  file := expectOk(dir.join("site.pem"))
+  // A self-signed throwaway identity for localhost, valid until 2120.
+  _ := expectOk(files.writeFile(a, file.asStr(),
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBYTCCAQegAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2NhbGhv\n"
+    "c3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMM\n"
+    "CWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCgx+IDYOgP1WCaq\n"
+    "G2VZ7ZMDDkLVrr01Re3eUjJmyPXQQXeVbgFFgs7ba/5Ix6cGC6Ypki3uCF+QJ3TX\n"
+    "L4EPFdujSDBGMA8GA1UdEwEB/wQFMAMBAf8wFAYDVR0RBA0wC4IJbG9jYWxob3N0\n"
+    "MB0GA1UdDgQWBBTH+gyod3AaVhGrFoUlMVCT54uwRzAKBggqhkjOPQQDAgNIADBF\n"
+    "AiAs4lGtNns2FErkDJ84py/wkZj9XUcbnEuxsAFloSqpJQIhALKBpeWKPHX7jK3F\n"
+    "I9cEua9SDebMmaFu/BqwV6kqEHtz\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIVRhhcAJcADnreGV\n"
+    "KFpXU/RnlgeDoeUVm+LCwiaSp+ehRANCAAQoMfiA2DoD9VgmqhtlWe2TAw5C1a69\n"
+    "NUXt3lIyZsj10EF3lW4BRYLO22v+SMenBgumKZIt7ghfkCd01y+BDxXb\n"
+    "-----END PRIVATE KEY-----\n"))
+  server := expectOk(Server.fromPemFiles(file.asStr(), file.asStr()))
+  expectTrue(server.allowResumption())
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 4))
+  ep := expectOk(listener.localAddress())
+  sys := SystemAllocator.new()
+  site: Site = { listener, server }
+  worker := expectOk(thread.spawnWith<Site, i32>(sys.syncAllocRef(), site, greetFour))
+
+  // The digests stand for a trust configuration and the state of its files.
+  config: [32]u8 = {}
+  states: [2][32]u8 = {}
+  states[1][0] = 1
+  hosts: [4]str = { "localhost", "localhost", "other.example", "localhost" }
+  resumed: [4]bool = { false, true, false, false }
+  prints: [4][32]u8 = {}
+  noProtocols: ProtocolList = {}
+  for (i: usize = 0; i < 4; i++) {
+    state := states[i == 3 ? 1usize : 0usize]
+    lease := match cache.acquire(&config, &state) {
+      .Some(found) => found,
+      .None => {
+        expectTrue(i == 0 || i == 3)
+        ctx := expectOk(newContext(false, .None, .Some(file.asStr())))
+        fresh: cache.Lease = { ctx, cache.publish(&config, &state, ctx) }
+        fresh
+      },
+    }
+    socket := expectOk(TcpStream.connectTimeoutMs(ep, 5000))
+    socket.setReadTimeoutMs(5000)
+    socket.setWriteTimeoutMs(5000)
+    outcome := Client.connectUnder(lease, socket, hosts[i], &noProtocols)
+    if (i == 2) {
+      expectEqual(expectErr(outcome), TlsError.UntrustedPeer)
+      continue
+    }
+    stream := expectOk(outcome)
+    expectTrue(stream.resumed() == resumed[i])
+    expectTrue(expectOk(stream.peerSha256(&mut prints[i])))
+    expectEqual(prints[i][0], prints[0][0])
+    buf: [2]u8 = {}
+    expectEqual(expectOk(stream.read(buf[..])), 2usize)
+    _ := expectOk(stream.shutdown())
+  }
+  expectEqual(expectOk(worker.join()), 3)
+  clearClientCache()
+  expectTrue(match cache.acquire(&config, &states[1]) { .Some(_) => false, .None => true, })
 }
