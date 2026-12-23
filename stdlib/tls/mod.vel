@@ -59,6 +59,7 @@ extern fn SSL_get_verify_result(ssl: *void) -> i64
 extern fn SSL_get_error(ssl: *void, rc: i32) -> i32
 extern fn SSL_write(ssl: *void, src: *const void, size: i32) -> i32
 extern fn SSL_read(ssl: *void, dst: *void, size: i32) -> i32
+extern fn SSL_peek(ssl: *void, dst: *void, size: i32) -> i32
 extern fn SSL_shutdown(ssl: *void) -> i32
 extern fn ERR_clear_error()
 extern fn ERR_peek_error() -> u64
@@ -113,6 +114,7 @@ const NO_PARTIAL_WILDCARDS: u32 = 4
 const NEVER_CHECK_SUBJECT: u32 = 32
 
 const NO_RENEGOTIATION: u64 = 0x40000000u64
+const NO_COMPRESSION: u64 = 0x20000u64
 const REQUIRE_CLIENT_CERT: i32 = 2
 const NO_TICKET: u64 = 0x4000u64
 const SET_SESSION_CACHE_MODE: i32 = 44
@@ -263,8 +265,10 @@ owned struct Link {
   // The first socket failure of the current call.
   fault: Option<TlsError>,
   faultOnWrite: bool,
-  // Full records certain to follow the next one in the current write.
-  following: usize,
+  // Plaintext that the current OpenSSL call has yet to pass to the socket.
+  left: usize,
+  // More data follows right after the current call.
+  more: bool,
   // Where std.tls.cache files new sessions. A zero context keeps none.
   context: u64,
   peer: [32]u8,
@@ -274,7 +278,7 @@ owned struct Link {
 
 impl Link {
   fn new(socket: TcpStream) -> Self {
-    link: Link = { socket, .None, false, 0, 0, {}, true }
+    link: Link = { socket, .None, false, 0, false, 0, {}, true }
     return link
   }
 
@@ -324,9 +328,12 @@ fn linkWrite(bio: *void, src: *const u8, size: i32) -> i32 {
     if (link == nullptr || size <= 0) return -1
       BIO_clear_flags(bio, BIO_WAITS)
     data: &[u8] = { .ptr = src, .len = @cast<usize>(size) }
-    more := (*link).following > 0
-    if (more) (*link).following--
-      if (!(*link).wait) {
+    // One call can carry several records, and records are never shorter than
+    // their plaintext. So nothing is left at the last call of a write, which
+    // therefore is not held back.
+    (*link).left = (*link).left > data.len ? (*link).left - data.len : 0
+    more := (*link).more || (*link).left > 0
+    if (!(*link).wait) {
       match (more ? (*link).socket.tryWriteMore(data) : (*link).socket.tryWrite(data)) {
         .Ok(sent) => {
           match sent {
@@ -391,7 +398,7 @@ fn keepSession(ssl: *void, session: *void) -> i32 {
 fn configure(ctx: *void, server: bool, identity: Option<PemFiles>, caFile: Option<str>) -> Result<bool, TlsError> {
   unsafe {
     SSL_CTX_set_default_passwd_cb(ctx, noPassword)
-    _ := SSL_CTX_set_options(ctx, NO_RENEGOTIATION)
+    _ := SSL_CTX_set_options(ctx, NO_RENEGOTIATION | NO_COMPRESSION)
     if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1) return .Err(.Configuration)
     // One recv fetches a whole record instead of its header and then its body.
       _ := SSL_CTX_ctrl(ctx, SET_READ_AHEAD, 1, nullptr)
@@ -555,6 +562,8 @@ fn clientContext(options: &ClientOptions) -> Result<cache.Lease, TlsError> {
       .Some(lease) => { return .Ok(lease) },
       .None => {},
     }
+  } else {
+    cache.sweep()
   }
   // The files were fingerprinted before this load. A change in between makes
   // the next lookup miss.
@@ -676,7 +685,8 @@ impl Client {
   // so point the BIO at it anew.
   fn enter(self: &mut Self, wait: bool) {
     self._link.fault = .None
-    self._link.following = 0
+    self._link.left = 0
+    self._link.more = false
     self._link.wait = wait
     unsafe {
       BIO_set_data(self._bio, @cast<*void>(&mut self._link))
@@ -919,9 +929,7 @@ impl Client {
     if (data.len == 0) return .Ok(0)
       self.enter(true)
     size := data.len > MAX_WRITE ? MAX_WRITE : data.len
-    // OpenSSL writes one record per call into the BIO. It may write more of
-    // them than counted here but never fewer, so the last one is not held back.
-    self._link.following = (size - 1) / RECORD
+    self._link.left = size
     rc := unsafe { SSL_write(self._ssl, @cast<*const void>(data.ptr), @cast<i32>(size)) }
     if (rc <= 0) return .Err(self.failure())
       self._owed = 0
@@ -997,7 +1005,7 @@ impl Client {
       size := left > RECORD ? RECORD : left
       if (self._owed != 0) size = self._owed
         self.enter(false)
-      self._link.following = left > size || limit < data.len || more ? 1 : 0
+      self._link.more = left > size || limit < data.len || more
       rc := unsafe {
         SSL_write(self._ssl, @cast<*const void>(data.ptr + off), @cast<i32>(size))
       }
@@ -1027,6 +1035,26 @@ impl Client {
   /// can also want more, since the last record may be incomplete.
   pub fn buffered(self: &Self) -> bool {
     return self._ready && !self._closed && unsafe { SSL_has_pending(self._ssl) } == 1
+  }
+
+  /// True if a read would have to wait: there is no data, no close_notify, no
+  /// end of the TCP stream and no failure. Never waits. Session tickets that
+  /// have arrived are stored and do not count. Data stays available to read.
+  /// False during the handshake. Suits an idle connection before it is reused.
+  pub fn silent(self: &mut Self) -> bool {
+    if (!self._ready || self._closed) return false
+      self.enter(false)
+    byte: [1]u8 = {}
+    rc := unsafe { SSL_peek(self._ssl, @cast<*void>(&mut byte[0]), 1) }
+    if (rc > 0 || unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return false
+      match self.wanted(rc) {
+      // The start of a record may be the start of data.
+      .Some(step) => { return step == Progress.WantsRead && !self.buffered() },
+      .None => {
+        _ := self.failure()
+        return false
+      },
+    }
   }
 
   fn finish(self: &mut Self, wait: bool) -> Result<Progress, TlsError> {
@@ -1450,5 +1478,58 @@ test "std.tls handshakes and transfers over fragmented delivery without waiting"
     expectEqual(expectErr(loser.advance()), TlsError.Closed)
     expectEqual(expectErr(loser.tryRead(byte[..])), TlsError.Closed)
     expectEqual(expectErr(loser.peerSha256(&mut digest)), TlsError.HandshakeFailed)
+  }
+}
+
+test "std.tls tells session tickets on an idle stream from data and from its end" {
+  a := testAlloc()
+  dir := expectOk(tempDir())
+  file := expectOk(dir.join("site.pem"))
+  _ := expectOk(files.writeFile(a, file.asStr(), FIXTURE_PEM))
+  server := expectOk(Server.fromPemFiles(file.asStr(), file.asStr()))
+  expectTrue(server.allowResumption())
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 8))
+  config: [32]u8 = {}
+  config[0] = 2
+  state: [32]u8 = {}
+  noProtocols: ProtocolList = {}
+  byte: [1]u8 = {}
+  for (i: usize = 0; i < 3; i++) {
+    lease := match cache.acquire(&config, &state) {
+      .Some(found) => found,
+      .None => {
+        expectEqual(i, 0usize)
+        ctx := expectOk(newContext(false, .None, .Some(file.asStr())))
+        fresh: cache.Lease = { ctx, cache.publish(&config, &state, ctx) }
+        fresh
+      },
+    }
+    pair := expectOk(pairOf(&listener))
+    client := expectOk(Client.beginUnder(lease, pair.near, "localhost", &noProtocols))
+    peer := expectOk(server.begin(pair.far))
+    expectFalse(client.silent())
+    done := false
+    while (!done) {
+      // The server ends its handshake by sending tickets.
+      early := expectOk(client.advance()) == Progress.Done
+      done = expectOk(peer.advance()) == Progress.Done && early
+    }
+    // Only the tickets that this call stored let the next stream resume.
+    expectTrue(client.resumed() == (i != 0))
+    expectTrue(client.silent())
+    expectTrue(client.silent())
+    if (i == 0) {
+      expectTrue(match expectOk(peer.tryWrite("x")) { .Done(n) => n == 1, _ => false, })
+      expectFalse(client.silent())
+      // The check does not consume what it found.
+      expectTrue(match expectOk(client.tryRead(byte[..])) { .Done(n) => n == 1 && byte[0] == 'x', _ => false, })
+      expectTrue(client.silent())
+    } else if (i == 1) {
+      expectTrue(expectOk(peer.tryShutdown()) == Progress.Done)
+      expectFalse(client.silent())
+    } else {
+      peer._link.socket.close()
+      expectFalse(client.silent())
+    }
   }
 }
