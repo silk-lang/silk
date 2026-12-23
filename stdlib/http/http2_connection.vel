@@ -915,11 +915,9 @@ pub fn receive<T>(state: &mut Connection, stream: &mut T) -> Result<Event, Http2
 const QUEUE_LIMIT: usize = 65536
 // Calls that send stay below about 160 KiB. The rest is replies to the peer.
 const REPLY_LIMIT: usize = 262144
-// A Session whose transport is blocked queues headers and control frames up to
-// here before it waits, but starts no DATA from QUEUE_LIMIT on.
-const WAIT_LIMIT: usize = 98304
-// How far flush() of a Session reads ahead while the transport is blocked.
-const AHEAD_LIMIT: usize = 1048576
+// After writeLater() there are no events while this much is queued. DATA alone
+// stays below it, so that two peers which both send large bodies go on receiving.
+const EVENT_LIMIT: usize = 98304
 
 fn errorCode(e: Http2Error) -> u32 {
   if (e == Http2Error.FlowControl) return 3
@@ -938,11 +936,10 @@ pub owned struct BufferedConnection {
   _in: FrameBuffer,
   // Bytes at the front of the queue that are already written.
   _sent: usize,
-  // DATA of the last event from nextView, as a range of unread input.
-  _view: usize,
-  _viewLen: usize,
-  // Queue length at which bound() writes.
-  _waitAt: usize,
+  // The writer took bytes that it was not yet told to flush.
+  _unflushed: bool,
+  // writeLater() was called.
+  _later: bool,
   // refuse() was called since the last Writable event for the connection.
   _blocked: bool,
 }
@@ -953,7 +950,7 @@ impl BufferedConnection {
     conn := try Connection.new(a, role, limits)
     if (limits.windowBytes > 65535) conn._credit = limits.windowBytes
       try conn.queueStart()
-    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, 0, 0, QUEUE_LIMIT, false }
+    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, false }
     return .Ok(state)
   }
 
@@ -999,26 +996,32 @@ impl BufferedConnection {
       else self._conn._out.clear()
   }
 
+  /// Whether flush() has anything to do.
+  pub fn unfinished(self: &Self) -> bool { return self.pending() != 0 || self._unflushed }
+
   /// Write all queued frames. After a timeout the unwritten rest stays queued.
   pub fn flush(self: &mut Self, w: &mut dyn Writer) -> Result<bool, Http2Error> {
-    if (self._conn._out.isEmpty()) return .Ok(true)
-      while (self.pending() != 0) {
+    while (self.pending() != 0) {
       n := try frame.writeSome(w, self.unsent())
       self.written(n)
+      self._unflushed = true
     }
-    return frame.finishWrite(w)
+    if (self._unflushed) try frame.finishWrite(w)
+      self._unflushed = false
+    return .Ok(true)
   }
 
-  /// Flush if the queue is full. This runs before queuing more, so an error
-  /// never leaves a call half done.
-  pub fn bound(self: &mut Self, w: &mut dyn Writer) -> Result<bool, Http2Error> {
-    if (self.pending() < self._waitAt) return .Ok(true)
-      return self.flush(w)
+  // Flush if the queue is full. This runs before queuing more, so an error
+  // never leaves a call half done.
+  fn bound(self: &mut Self, w: &mut dyn Writer) -> Result<bool, Http2Error> {
+    return self.full() && !self._later ? self.flush(w) : .Ok(true)
   }
 
-  /// Let headers and control frames exceed the queue limit by half before
-  /// their methods write. The caller writes and refuses DATA from the limit on.
-  pub fn writeLater(self: &mut Self) { self._waitAt = WAIT_LIMIT }
+  /// Never write in the methods that send. To bound the queue, next() then
+  /// reports no events while 96 KiB or more are pending.
+  pub fn writeLater(self: &mut Self) { self._later = true }
+
+  fn held(self: &Self) -> bool { return self._later && self.pending() >= EVENT_LIMIT }
 
   /// Decline DATA because the transport is blocked. writable() is then zero
   /// until the queue is no longer full, which next() reports as a Writable
@@ -1091,7 +1094,8 @@ impl BufferedConnection {
 
   /// Whether next() can make progress without another fill().
   pub fn ready(self: &Self) -> bool {
-    if (self._blocked && !self.full()) return true
+    if (self.held()) return false
+      if (self._blocked && !self.full()) return true
       skipped: usize = 0
     if (!self._conn._preface) {
       if (self._in.unread().len < 24) return false
@@ -1103,26 +1107,19 @@ impl BufferedConnection {
     }
   }
 
-  /// Perform one read. Keeps earlier input, also after a timeout.
-  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> {
-    self._viewLen = 0
-    return self._in.fill(r)
-  }
+  /// Perform one read, or none once 1 MiB is unread. Keeps earlier input,
+  /// also after a timeout.
+  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> { return self._in.fill(r) }
 
   /// Space for one read from a transport without a Reader. Report to arrived()
-  /// how much of it was used.
+  /// how much of it was used. Empty once 1 MiB is unread. payload() stays valid.
   pub fn room(self: &mut Self) -> Result<&mut [u8], Http2Error> {
-    self._viewLen = 0
     try self._in.compact()
     return .Ok(self._in.room())
   }
 
-  /// Like room, but payload() stays valid. Empty once 1 MiB is unread.
-  pub fn roomAhead(self: &mut Self) -> Result<&mut [u8], Http2Error> {
-    if (self._in.unread().len >= AHEAD_LIMIT) return .Ok(self._in.room()[..0])
-      try self._in.extend()
-    return .Ok(self._in.room())
-  }
+  /// Whether room() has space.
+  pub fn hasRoom(self: &Self) -> bool { return self._in.hasRoom() }
 
   /// Zero bytes mean the end of the input, which is an error.
   pub fn arrived(self: &mut Self, count: usize) -> Result<bool, Http2Error> { return self._in.commit(count) }
@@ -1136,13 +1133,14 @@ impl BufferedConnection {
   pub fn nextView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, true) }
 
   /// DATA without padding from the last successful nextView, otherwise empty.
-  pub fn payload(self: &Self) -> &[u8] { return self._in.stored(self._view, self._viewLen) }
+  pub fn payload(self: &Self) -> &[u8] { return self._in.kept() }
 
   fn step(self: &mut Self, event: &mut Event, borrow: bool) -> Result<bool, Http2Error> {
-    self._viewLen = 0
+    self._in.keep(0, 0)
     self._conn._borrow = borrow
     self._conn._dataLen = 0
-    if (self._blocked && !self.full()) {
+    if (self.held()) return .Ok(false)
+      if (self._blocked && !self.full()) {
       self._blocked = false
       event.become(Kind.Writable, 0)
       event.fields.clear()
@@ -1172,8 +1170,7 @@ impl BufferedConnection {
     if (self.pending() >= REPLY_LIMIT) return .Err(.Limit)
     // The payload follows the nine bytes of the header.
       try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
-    self._view = self._in.position() + 9 + self._conn._dataStart
-    self._viewLen = self._conn._dataLen
+    self._in.keep(9 + self._conn._dataStart, self._conn._dataLen)
     self._in.skip(9 + h.length)
     return .Ok(true)
   }
@@ -1182,13 +1179,14 @@ impl BufferedConnection {
 // The client and server streams of std.tls. Importing that module here would
 // make every program link OpenSSL.
 pub const TLS_STREAM: str = "std.tls.Client"
-// How long receive() waits by default while neither direction makes progress.
+// How long a session waits by default while neither direction makes progress.
 pub const STALL_MS: i32 = 30000
 
 /// A BufferedConnection together with its transport. Outgoing frames wait in
 /// the queue until flush(), until receive() has to read, or until 64 KiB are
 /// pending. One read can deliver many frames. Over TcpStream and the streams
-/// of std.tls it keeps receiving while the peer does not take the output.
+/// of std.tls, only flush(), shutdown() and receive() ever wait, and they keep
+/// reading while the peer does not take the output.
 pub owned struct Session<T> {
   _io: T,
   _state: BufferedConnection,
@@ -1196,14 +1194,16 @@ pub owned struct Session<T> {
   // What the transport last asked to wait for in each direction.
   _writeOn: i16,
   _readOn: i16,
+  // The peer has ended its output, or reading failed.
+  _ended: bool,
 }
 
 impl<T> Session<T> {
   /// Take over a fresh transport and queue the opening frames without I/O.
   pub fn new(a: AllocRef, role: Role, limits: Limits, transport: T) -> Result<Self, Http2Error> {
     state := try BufferedConnection.new(a, role, limits)
-    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) { state.writeLater() }
-    s: Session<T> = { transport, state, STALL_MS, os.POLLOUT, os.POLLIN }
+    state.writeLater()
+    s: Session<T> = { transport, state, STALL_MS, os.POLLOUT, os.POLLIN, false }
     return .Ok(s)
   }
 
@@ -1222,39 +1222,39 @@ impl<T> Session<T> {
   /// transport holds back does not count, so prefer tryReceive for waiting.
   pub fn ready(self: &Self) -> bool { return self._state.ready() }
 
-  /// Limit how long receive() waits for either direction while output is
-  /// blocked. The default is 30 seconds. A negative value removes the limit.
+  /// Limit how long flush(), shutdown() and receive() wait for either direction
+  /// while output is blocked. The default is 30 seconds. A negative value
+  /// removes the limit. Transports other than TcpStream and the streams of
+  /// std.tls use their own write timeout.
   pub fn setStallTimeoutMs(self: &mut Self, ms: i32) { self._stallMs = ms }
 
-  /// Write all queued frames. Waits up to the write timeout of the transport.
+  /// Write all queued frames. Reads ahead while the peer does not take them,
+  /// since it may itself wait until this side reads.
   pub fn flush(self: &mut Self) -> Result<bool, Http2Error> {
-    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
-      while (try self.put()) {
-        // The peer may itself wait until this side reads. A later receive
-        // reports the end of the input.
-        while (match self.take(true) { .Ok(more) => more, .Err(_) => false, }) {}
-        try self.push()
+    while (try self.put()) {
+      static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
+        if (!try self.take()) try self.await()
+      } else {
+        return .Err(.Timeout)
       }
-      return .Ok(true)
-    } else {
-      return self._state.flush(&mut self._io)
     }
-  }
-
-  fn push(self: &mut Self) -> Result<bool, Http2Error> {
-    n := try frame.writeSome(&mut self._io, self._state.unsent())
-    self._state.written(n)
     return .Ok(true)
   }
 
   // Write what the transport takes without waiting. True if some output is left.
   fn put(self: &mut Self) -> Result<bool, Http2Error> {
-    while (self.pending() != 0) {
-      n := try self.offer()
-      if (n == 0) return .Ok(true)
-        self._state.written(n)
+    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
+      while (self.pending() != 0) {
+        n := try self.offer()
+        if (n == 0) return .Ok(true)
+          self._state.written(n)
+      }
+      return .Ok(false)
+    } else {
+      return match self._state.flush(&mut self._io) {
+        .Ok(_) => .Ok(false), .Err(e) => e == Http2Error.Timeout ? .Ok(true) : .Err(e),
+      }
     }
-    return .Ok(false)
   }
 
   // Zero means that the transport is blocked.
@@ -1263,7 +1263,7 @@ impl<T> Session<T> {
       return match self._io.tryWrite(self._state.unsent()) {
         .Ok(sent) => .Ok(match sent { .Some(n) => n, .None => 0usize, }), .Err(_) => .Err(Http2Error.IoFailed),
       }
-    } else static if (Type.canonicalName<T>() == TLS_STREAM) {
+    } else {
       sent := match self._io.tryWrite(self._state.unsent()) {
         .Ok(value) => value, .Err(_) => { return .Err(.IoFailed) },
       }
@@ -1274,60 +1274,59 @@ impl<T> Session<T> {
         .Closed => { return .Err(.IoFailed) },
       }
       return .Ok(0)
-    } else {
-      return match frame.writeSome(&mut self._io, self._state.unsent()) {
-        .Ok(n) => .Ok(n), .Err(e) => e == Http2Error.Timeout ? .Ok(0) : .Err(e),
-      }
     }
   }
 
-  // Read once without waiting. False if nothing has arrived.
-  fn take(self: &mut Self, ahead: bool) -> Result<bool, Http2Error> {
-    room := try (ahead ? self._state.roomAhead() : self._state.room())
-    if (room.len == 0) return .Ok(false)
-      static if (Type.same<T, TcpStream>()) {
-      return match self._io.tryRead(room) {
-        .Ok(got) => match got { .Some(n) => self._state.arrived(n), .None => .Ok(false), },
-        .Err(_) => .Err(Http2Error.IoFailed),
+  // Read once without waiting. False if nothing is new.
+  fn take(self: &mut Self) -> Result<bool, Http2Error> {
+    room := try self._state.room()
+    if (self._ended || room.len == 0) return .Ok(false)
+      n: usize = 0
+    static if (Type.same<T, TcpStream>()) {
+      match self._io.tryRead(room) {
+        .Ok(got) => match got {
+          .Some(count) => { n = count },
+          .None => { return .Ok(false) },
+        },
+        .Err(_) => {},
       }
     } else static if (Type.canonicalName<T>() == TLS_STREAM) {
-      got := match self._io.tryRead(room) {
-        .Ok(value) => value, .Err(_) => { return .Err(.IoFailed) },
-      }
       self._readOn = os.POLLIN
-      match got {
-        .Done(n) => { return self._state.arrived(n) },
-        .WantsRead => {},
-        .WantsWrite => { self._readOn = os.POLLOUT },
-        .Closed => { return .Err(.IoFailed) },
+      match self._io.tryRead(room) {
+        .Ok(got) => match got {
+          .Done(count) => { n = count },
+          .WantsRead => { return .Ok(false) },
+          .WantsWrite => {
+            self._readOn = os.POLLOUT
+            return .Ok(false)
+          },
+          .Closed => {},
+        },
+        .Err(_) => {},
       }
-      return .Ok(false)
     } else {
-      return match self._io.readBytes(room) {
-        .Ok(n) => self._state.arrived(n),
-        .Err(e) => e == IoError.TimedOut || e == IoError.WouldBlock ? .Ok(false) : .Err(Http2Error.IoFailed),
+      match self._io.readBytes(room) {
+        .Ok(count) => { n = count },
+        .Err(e) => { if (e == IoError.TimedOut || e == IoError.WouldBlock) return .Ok(false) },
       }
     }
+    // The peer can still take the rest of the output.
+    if (n == 0) self._ended = true
+      else try self._state.arrived(n)
+      return .Ok(true)
   }
 
-  // Before queuing headers or control frames. Waits only if a blocked
-  // transport has left much more output than usual.
-  fn bound(self: &mut Self) -> Result<bool, Http2Error> {
-    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
-      if (self._state.full()) try self.put()
-        return self._state.bound(&mut self._io)
-    } else {
-      return self._state.bound(&mut self._io)
-    }
-  }
+  // Runs before a call that sends. What the transport does not take now stays
+  // queued, and receive() delivers no more events until most of it has left.
+  fn relieve(self: &mut Self) -> Result<bool, Http2Error> { return self._state.full() ? self.put() : .Ok(false) }
 
   pub fn open(self: &mut Self, fields: &[Field], end: bool) -> Result<u32, Http2Error> {
-    try self.bound()
+    _ := try self.relieve()
     return self._state.open(&mut self._io, fields, end)
   }
 
   pub fn sendHeaders(self: &mut Self, id: u32, fields: &[Field], end: bool) -> Result<bool, Http2Error> {
-    try self.bound()
+    _ := try self.relieve()
     return self._state.sendHeaders(&mut self._io, id, fields, end)
   }
 
@@ -1335,13 +1334,8 @@ impl<T> Session<T> {
   /// zero without send credit and while the transport is blocked. Call receive
   /// before trying again.
   pub fn sendData(self: &mut Self, id: u32, data: &[u8], end: bool) -> Result<usize, Http2Error> {
-    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
-      if (data.len != 0 && self._state.full()) {
-        try self.put()
-        if (self._state.full()) return self._state.refuse(id)
-      }
-    }
-    return self._state.sendData(&mut self._io, id, data, end)
+    if (try self.relieve() && data.len != 0 && self._state.full()) return self._state.refuse(id)
+      return self._state.sendData(&mut self._io, id, data, end)
   }
 
   /// Send a final response with its body, or as much of it as fits. Returns the
@@ -1349,7 +1343,7 @@ impl<T> Session<T> {
   /// Otherwise continue with sendData. A response to HEAD accepts the body
   /// without sending it. A 204, 205 or 304 cannot have one.
   pub fn respond(self: &mut Self, id: u32, fields: &[Field], body: &[u8]) -> Result<usize, Http2Error> {
-    try self.bound()
+    _ := try self.relieve()
     return self._state.respond(&mut self._io, id, fields, body)
   }
 
@@ -1357,14 +1351,17 @@ impl<T> Session<T> {
   pub fn limitResets(self: &mut Self, burst: u32, perSecond: u32) { self._state.limitResets(burst, perSecond) }
 
   pub fn ping(self: &mut Self, opaque: &[u8]) -> Result<bool, Http2Error> {
-    try self.bound()
+    _ := try self.relieve()
     return self._state.ping(&mut self._io, opaque)
   }
 
   pub fn reset(self: &mut Self, id: u32, code: u32) -> Result<bool, Http2Error> {
-    try self.bound()
+    _ := try self.relieve()
     return self._state.reset(&mut self._io, id, code)
   }
+
+  /// Queue GOAWAY without waiting, for event loops.
+  pub fn queueShutdown(self: &mut Self, code: u32) -> Result<bool, Http2Error> { return self._state.queueShutdown(code) }
 
   /// Queue GOAWAY and flush.
   pub fn shutdown(self: &mut Self, code: u32) -> Result<bool, Http2Error> {
@@ -1381,54 +1378,46 @@ impl<T> Session<T> {
   }
 
   /// Like receive, but replace an existing event and reuse its storage.
-  pub fn receiveInto(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.advance(event, false) }
+  pub fn receiveInto(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, false, true) }
 
   /// Like receiveInto, but do not copy the bytes of a Data event. payload()
   /// returns them until the next call that receives.
-  pub fn receiveView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.advance(event, true) }
+  pub fn receiveView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, true, true) }
 
   /// receiveInto for event loops. Ok(false) means that the queue has been
   /// written and the input read as far as possible without waiting. Then wait
-  /// until the socket is readable, or writable if wantsWrite() is true. A
-  /// transport other than TcpStream and the streams of std.tls must itself
-  /// return IoError.WouldBlock or TimedOut instead of waiting.
+  /// for the socket as wantsRead() and wantsWrite() say. A transport other
+  /// than TcpStream and the streams of std.tls must itself return
+  /// IoError.WouldBlock or TimedOut instead of waiting.
   pub fn tryReceive(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, false, false) }
 
   /// Like tryReceive, but leave the bytes of a Data event to payload().
   pub fn tryReceiveView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, true, false) }
 
-  /// Whether an event loop must also wait for the socket to become writable.
+  /// Whether an event loop must wait for the socket to become readable. False
+  /// after the end of the input and while the session holds the peer back.
+  pub fn wantsRead(self: &Self) -> bool {
+    return (!self._ended && self._state.hasRoom() && self._readOn == os.POLLIN) ||
+      (self._state.unfinished() && self._writeOn == os.POLLIN)
+  }
+
+  /// Whether an event loop must wait for the socket to become writable.
   pub fn wantsWrite(self: &Self) -> bool {
-    return self._readOn == os.POLLOUT || (self.pending() != 0 && self._writeOn == os.POLLOUT)
+    return (!self._ended && self._state.hasRoom() && self._readOn == os.POLLOUT) ||
+      (self._state.unfinished() && self._writeOn == os.POLLOUT)
   }
 
   /// DATA without padding from the last successful receiveView or
   /// tryReceiveView, otherwise empty.
   pub fn payload(self: &Self) -> &[u8] { return self._state.payload() }
 
-  fn advance(self: &mut Self, event: &mut Event, borrow: bool) -> Result<bool, Http2Error> {
-    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
-      return self.step(event, borrow, true)
-    } else {
-      try self._state.bound(&mut self._io)
-      while (true) {
-        match borrow ? self._state.nextView(event) : self._state.next(event) {
-          .Ok(done) => { if (done) return .Ok(true) },
-          .Err(e) => {
-            _ := self.flush()
-            return .Err(e)
-          },
-        }
-        try self.flush()
-        try self._state.fill(&mut self._io)
-      }
-    }
+  inline fn step(self: &mut Self, event: &mut Event, borrow: bool, wait: bool) -> Result<bool, Http2Error> {
+    return try self.next(event, borrow) ? .Ok(true) : self.transfer(event, borrow, wait)
   }
 
-  inline fn step(self: &mut Self, event: &mut Event, borrow: bool, wait: bool) -> Result<bool, Http2Error> {
-    match borrow ? self._state.nextView(event) : self._state.next(event) {
-      .Ok(done) => { return done ? .Ok(true) : self.transfer(event, borrow, wait) },
-      .Err(e) => { return self.fail(e) },
+  inline fn next(self: &mut Self, event: &mut Event, borrow: bool) -> Result<bool, Http2Error> {
+    return match borrow ? self._state.nextView(event) : self._state.next(event) {
+      .Ok(done) => .Ok(done), .Err(e) => self.fail(e),
     }
   }
 
@@ -1439,57 +1428,55 @@ impl<T> Session<T> {
     return .Err(e)
   }
 
-  // Buffered input holds no more events. Write and read until there is one.
+  // There is no event to deliver. Write and read until there is one.
   [[gnu::noinline]]
   fn transfer(self: &mut Self, event: &mut Event, borrow: bool, wait: bool) -> Result<bool, Http2Error> {
     while (true) {
       full := self._state.full()
-      if (self.pending() != 0) try self.put()
-      // Once the queue is no longer full, the next event may say so.
-        if (!full || self._state.full()) {
-        if (wait && self.pending() == 0) {
-          try self._state.fill(&mut self._io)
-        } else {
-          more := match self.take(false) {
-            .Ok(taken) => taken, .Err(e) => {
-              // A peer that has ended its output can still take the rest.
-              if (!wait || self.pending() == 0 || e != Http2Error.IoFailed) return .Err(e)
-                try self.push()
-              true
-            },
-          }
-          if (!more) {
-            if (!wait) return .Ok(false)
-              try self.await()
-          }
+      blocked := try self.put()
+      // Room in the queue can be an event, or release those held back.
+      if (full && try self.next(event, borrow)) return .Ok(true)
+        if (blocked) {
+        static if (!Type.same<T, TcpStream>() && Type.canonicalName<T>() != TLS_STREAM) {
+          if (wait) return .Err(.Timeout)
         }
+      } else if (self._ended) {
+        return .Err(.IoFailed)
       }
-      match borrow ? self._state.nextView(event) : self._state.next(event) {
-        .Ok(done) => { if (done) return .Ok(true) },
-        .Err(e) => { return self.fail(e) },
+      if (wait && !blocked) try self._state.fill(&mut self._io)
+        else if (!try self.take()) {
+        if (!wait) return .Ok(false)
+          try self.await()
       }
+      if (try self.next(event, borrow)) return .Ok(true)
     }
   }
 
   // Output is blocked. Go on with whichever direction is ready first.
   fn await(self: &mut Self) -> Result<bool, Http2Error> {
-    p: PollFd = { -1, self._readOn | self._writeOn, 0 }
-    static if (Type.same<T, TcpStream>()) {
-      p.fd = self._io.fd()
-    } else static if (Type.canonicalName<T>() == TLS_STREAM) {
-      p.fd = self._io.socket().fd()
-    }
-    until := os.monotonicNowMs() + (self._stallMs > 0 ? @cast<u64>(self._stallMs) : 0u64)
-    wait := self._stallMs
-    while (true) {
-      n := unsafe { os.poll(&mut p, 1, wait) }
-      if (n > 0) return .Ok(true)
-        if (n == 0) return .Err(.Timeout)
-        if (unsafe { fs.errno() } != os.EINTR) return .Err(.IoFailed)
-        if (self._stallMs > 0) {
-        now := os.monotonicNowMs()
-        wait = now < until ? @cast<i32>(until - now) : 0
+    static if (Type.same<T, TcpStream>() || Type.canonicalName<T>() == TLS_STREAM) {
+      p: PollFd = { -1, 0, 0 }
+      if (self.wantsRead()) p.events |= os.POLLIN
+        if (self.wantsWrite()) p.events |= os.POLLOUT
+        static if (Type.same<T, TcpStream>()) {
+        p.fd = self._io.fd()
+      } else {
+        p.fd = self._io.socket().fd()
       }
+      until := os.monotonicNowMs() + (self._stallMs > 0 ? @cast<u64>(self._stallMs) : 0u64)
+      wait := self._stallMs
+      while (true) {
+        n := unsafe { os.poll(&mut p, 1, wait) }
+        if (n > 0) return .Ok(true)
+          if (n == 0) return .Err(.Timeout)
+          if (unsafe { fs.errno() } != os.EINTR) return .Err(.IoFailed)
+          if (self._stallMs > 0) {
+          now := os.monotonicNowMs()
+          wait = now < until ? @cast<i32>(until - now) : 0
+        }
+      }
+    } else {
+      return .Err(.Timeout)
     }
   }
 }
