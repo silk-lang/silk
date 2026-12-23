@@ -35,10 +35,10 @@ enum {
   SYS_fcntl = 72, SYS_flock = 73, SYS_fsync = 74, SYS_ftruncate = 77, SYS_getcwd = 79, SYS_rename = 82,
   SYS_mkdir = 83, SYS_rmdir = 84, SYS_link = 86, SYS_unlink = 87, SYS_symlink = 88, SYS_readlink = 89,
   SYS_chmod = 90, SYS_getuid = 102, SYS_arch_prctl = 158, SYS_gettid = 186, SYS_getdents64 = 217,
-  SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_tgkill = 234, SYS_getrandom = 318
+  SYS_clock_gettime = 228, SYS_exit_group = 231, SYS_tgkill = 234, SYS_openat = 257, SYS_newfstatat = 262, SYS_getrandom = 318
 };
 
-enum { ENOENT = 2, ENOMEM = 12, EEXIST = 17, EINVAL = 22, ENAMETOOLONG = 36, ELOOP = 40 };
+enum { ENOENT = 2, ENOMEM = 12, EEXIST = 17, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ELOOP = 40 };
 
 /* ---- Errors ---- */
 
@@ -373,17 +373,52 @@ static void *largeChunk(u64 size) {
   return c != NULL ? DATA(c) : NULL;
 }
 
+/* The largest free chunk that has more than `size` bytes but is too small for `fromLists` to find
+   when it looks for a full cut. */
+static Chunk *fromPieces(u64 size) {
+  const u64 from = listOf(size) + 1;
+  u64 word = listOf(CUT_SIZE) >> 6;
+  u64 set = bits[word] & ((1ul << (listOf(CUT_SIZE) & 63)) - 1);
+  Chunk *c;
+  u64 index;
+  while (set == 0) {
+    if (word == 0) { return NULL; }
+    word--;
+    set = bits[word];
+  }
+  index = (word << 6) + topBit(set);
+  if (index < from) { return NULL; }
+  c = lists[index];
+  leave(c, SIZE(c));
+  c->head |= USED;
+  AT(c, SIZE(c))->head |= BEFORE;
+  return c;
+}
+
+/* A chunk to cut small chunks from. Free memory comes first, since a program can otherwise keep
+   growing while it moves from blocks of one size to another. */
+static Chunk *toCut(u64 size) {
+  Chunk *c = fromLists(CUT_SIZE);
+  if (c == NULL) { c = fromPieces(size + LEAST); }
+  if (c == NULL && smallBytes > (1ul << 20) && topSize < CUT_SIZE + 2 * LEAST) {
+    flushSmall();
+    c = fromLists(CUT_SIZE);
+    if (c == NULL) { c = fromPieces(size + LEAST); }
+  }
+  return c != NULL ? c : fromTop(CUT_SIZE);
+}
+
 static void *smallChunk(u64 size) {
   Chunk *c;
   if (cutLeft < size + LEAST) {
-    c = largeChunk(CUT_SIZE);
+    c = toCut(size);
     if (c == NULL) { return NULL; }
     if (cutLeft != 0) {
       /* The rest is always a whole chunk. */
       cut->head |= USED;
       release(cut, cutLeft);
     }
-    cut = CHUNK(c);
+    cut = c;
     cutLeft = SIZE(cut);
   }
   c = cut;
@@ -728,25 +763,115 @@ int closedir(Dir *dir) {
   return close(fd);
 }
 
+typedef struct Stat {
+  u64 device;
+  u64 file;
+  u64 links;
+  u32 mode;
+  u32 rest[29];
+} Stat;
+
+/* The kernel cannot give a path of 4096 bytes or more. Find the name of each directory in the one
+   above it, from the current directory up to the root. Returns the start of the path, which ends at
+   the end of `*block`. */
+static char *longDirectory(char **block) {
+  Stat root;
+  Stat here;
+  u64 room = 16384;
+  char *path = malloc(room);
+  u64 at = room - 1;
+  int fd = (int)check(__vel_rt_syscall((i64)".", 0200000 | 02000000, 0, 0, 0, 0, SYS_open));
+  *block = NULL;
+  if (path == NULL || fd < 0 || CALL2(SYS_stat, "/", &root) < 0 || CALL2(SYS_fstat, fd, &here) < 0) { goto bad; }
+  path[at] = 0;
+  while (here.device != root.device || here.file != root.file) {
+    Stat above;
+    Dir *dir;
+    u8 *entry;
+    u64 length = 0;
+    const int up = (int)CALL4(SYS_openat, fd, "..", 0200000 | 02000000, 0);
+    if (up < 0) { goto bad; }
+    close(fd);
+    fd = up;
+    if (CALL2(SYS_fstat, fd, &above) < 0) { goto bad; }
+    dir = malloc(sizeof(Dir));
+    if (dir == NULL) { goto bad; }
+    dir->fd = fd;
+    dir->at = 0;
+    dir->end = 0;
+    lastError = ENOENT;
+    while ((entry = readdir(dir)) != NULL) {
+      const char *name = (const char *)entry + 19;
+      Stat each;
+      if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) { continue; }
+      /* The number in an entry is that of the directory below a mount, so look at the file then. */
+      if (above.device == here.device && *(u64 *)entry != here.file) { continue; }
+      if (__vel_rt_syscall(fd, (i64)name, (i64)&each, 0x100, 0, 0, SYS_newfstatat) < 0) { continue; }
+      if (each.device != here.device || each.file != here.file) { continue; }
+      length = strlen(name);
+      if (at < length + 1) {
+        const u64 used = room - at;
+        char *larger = malloc(room * 2);
+        if (larger == NULL) { break; }
+        memcpy(larger + room * 2 - used, path + at, used);
+        free(path);
+        path = larger;
+        room *= 2;
+        at = room - used;
+      }
+      at -= length + 1;
+      path[at] = '/';
+      memcpy(path + at + 1, name, length);
+      break;
+    }
+    free(dir);
+    if (length == 0) { goto bad; }
+    here = above;
+  }
+  close(fd);
+  *block = path;
+  return path + at;
+bad: {
+    const int error = lastError;
+    if (fd >= 0) { close(fd); }
+    free(path);
+    lastError = error;
+    return NULL;
+  }
+}
+
 char *getcwd(char *out, u64 size) {
   char path[4096];
+  char *block = NULL;
+  const char *from = path;
   char *to = out;
   i64 length;
-  if (out != NULL && size == 0) { return (char *)(fail(EINVAL) + 1); }
-  length = CALL2(SYS_getcwd, out != NULL ? out : path, out != NULL ? size : sizeof(path));
-  if (length < 0) { return NULL; }
-  if ((out != NULL ? out : path)[0] != '/') {
+  if (out != NULL && size == 0) {
+    lastError = EINVAL;
+    return NULL;
+  }
+  length = __vel_rt_syscall((i64)path, sizeof(path), 0, 0, 0, 0, SYS_getcwd);
+  if (length == -ENAMETOOLONG) {
+    from = longDirectory(&block);
+    if (from == NULL) { return NULL; }
+    length = (i64)strlen(from) + 1;
+  }
+  if (length < 0) {
+    lastError = (int)-length;
+    return NULL;
+  }
+  if (from[0] != '/') { /* the directory is outside the root of this process */
     lastError = ENOENT;
     return NULL;
   }
-  if (out == NULL) {
-    if (size != 0 && size < (u64)length) {
-      lastError = 34; /* ERANGE */
-      return NULL;
-    }
-    to = malloc(size != 0 ? size : (u64)length);
-    if (to != NULL) { memcpy(to, path, (u64)length); }
+  if (size != 0 && size < (u64)length) {
+    lastError = ERANGE;
+    to = NULL;
+  } else {
+    if (to == NULL) { to = malloc(size != 0 ? size : (u64)length); }
+    if (to != NULL) { memcpy(to, from, (u64)length); }
   }
+  free(block);
   return to;
 }
 
@@ -776,11 +901,24 @@ char *mkdtemp(char *pattern) {
   return NULL;
 }
 
+/* Whether what follows a name asks for a directory: a last slash, `/.` at the end, or `/..`. */
+static int needsDirectory(const char *text) {
+  while (*text == '/') {
+    while (*text == '/') { text++; }
+    if (*text == 0) { return 1; }
+    if (*text != '.') { return 0; }
+    text++;
+    if (*text == 0 || (*text == '.' && (text[1] == 0 || text[1] == '/'))) { return 1; }
+  }
+  return 0;
+}
+
 char *realpath(const char *path, char *out) {
-  char rest[8192]; /* what is still to be resolved */
-  char done[4096];
   char target[4096];
-  u64 length;
+  char *rest = NULL; /* what is still to be resolved */
+  char *done = NULL; /* the resolved start, in a block of `room` bytes */
+  char *result = NULL;
+  u64 room = 4096;
   u64 at = 0;
   u64 size = 0;
   int links = 0;
@@ -788,73 +926,92 @@ char *realpath(const char *path, char *out) {
     lastError = path == NULL ? EINVAL : ENOENT;
     return NULL;
   }
-  length = strlen(path);
-  if (length >= 4096) { goto tooLong; }
-  memcpy(rest, path, length + 1);
+  rest = malloc(strlen(path) + 1);
+  if (rest == NULL) { return NULL; }
+  memcpy(rest, path, strlen(path) + 1);
   if (path[0] != '/') {
-    if (getcwd(done, sizeof(done)) == NULL) { return NULL; }
-    size = strlen(done);
+    char *here = getcwd(NULL, 0);
+    if (here == NULL) { goto end; }
+    size = strlen(here);
+    room += size;
+    done = malloc(room);
+    if (done != NULL) { memcpy(done, here, size); }
+    free(here);
     if (size == 1) { size = 0; }
+  } else {
+    done = malloc(room);
   }
+  if (done == NULL) { goto end; }
   while (rest[at] != 0) {
+    const u64 before = size;
     u64 start;
     u64 count;
-    u64 before = size;
     i64 linked;
     while (rest[at] == '/') { at++; }
     start = at;
     while (rest[at] != 0 && rest[at] != '/') { at++; }
     count = at - start;
-    if (count == 0 || (rest[start] == '.' && (count == 1 || (count == 2 && rest[start + 1] == '.')))) {
-      /* `file/`, `file/.` and `file/..` are errors for anything but a directory. */
-      if (size != 0) {
-        u8 found[144];
-        done[size] = 0;
-        if (CALL2(SYS_stat, done, found) < 0) { return NULL; }
-        if ((*(u32 *)(found + 24) & 0170000) != 0040000) {
-          lastError = 20; /* ENOTDIR */
-          return NULL;
-        }
-      }
-      if (count == 2) {
-        while (size != 0 && done[size - 1] != '/') { size--; }
-        if (size != 0) { size--; }
-      }
+    if (count == 0 || (count == 1 && rest[start] == '.')) { continue; }
+    if (count == 2 && rest[start] == '.' && rest[start + 1] == '.') {
+      while (size != 0 && done[size - 1] != '/') { size--; }
+      if (size != 0) { size--; }
       continue;
     }
-    if (size + 1 + count >= sizeof(done)) { goto tooLong; }
+    if (size + count + 8 > room) {
+      char *larger;
+      room = 2 * (size + count + 8);
+      larger = realloc(done, room);
+      if (larger == NULL) { goto end; }
+      done = larger;
+    }
     done[size] = '/';
     memcpy(done + size + 1, rest + start, count);
     size += 1 + count;
     done[size] = 0;
     linked = __vel_rt_syscall((i64)done, (i64)target, sizeof(target), 0, 0, 0, SYS_readlink);
-    if (linked == -EINVAL) { continue; } /* it exists, and is no link */
+    if (linked == -EINVAL) { /* it exists, and is no link */
+      if (needsDirectory(rest + at)) {
+        memcpy(done + size, "/./", 4);
+        if (CALL2(SYS_access, done, 0) < 0) { goto end; }
+      }
+      continue;
+    }
     if (linked < 0) {
       lastError = (int)-linked;
-      return NULL;
+      goto end;
     }
     links++;
     if (links > 40) {
       lastError = ELOOP;
-      return NULL;
+      goto end;
     }
-    length = strlen(rest + at);
-    if ((u64)linked + length >= 4096) { goto tooLong; }
-    memmove(rest + linked, rest + at, length + 1);
-    memcpy(rest, target, (u64)linked);
-    at = 0;
+    {
+      const u64 left = strlen(rest + at) + 1;
+      char *joined = malloc((u64)linked + left);
+      if (joined == NULL) { goto end; }
+      memcpy(joined, target, (u64)linked);
+      memcpy(joined + linked, rest + at, left);
+      free(rest);
+      rest = joined;
+      at = 0;
+    }
     size = target[0] == '/' ? 0 : before;
   }
   if (size == 0) { done[size++] = '/'; }
   done[size] = 0;
-  if (out == NULL) {
-    out = malloc(size + 1);
-    if (out == NULL) { return NULL; }
+  if (out != NULL && size >= 4096) {
+    lastError = ENAMETOOLONG;
+    goto end;
   }
-  return memcpy(out, done, size + 1);
-tooLong:
-  lastError = ENAMETOOLONG;
-  return NULL;
+  result = out != NULL ? out : malloc(size + 1);
+  if (result != NULL) { memcpy(result, done, size + 1); }
+end: {
+    const int error = lastError;
+    free(rest);
+    free(done);
+    lastError = error;
+    return result;
+  }
 }
 
 /* ---- Environment ---- */
@@ -863,7 +1020,7 @@ static char **ownEnvironment; /* the copy that `setenv` made, if any */
 
 static char **findVariable(const char *name, u64 length) {
   char **entry = environ;
-  if (entry == NULL) { return NULL; }
+  if (entry == NULL || length == 0) { return NULL; }
   for (; *entry != NULL; entry++) {
     const char *text = *entry;
     u64 i = 0;
@@ -877,6 +1034,39 @@ char *getenv(const char *name) {
   const u64 length = strlen(name);
   char **entry = findVariable(name, length);
   return entry != NULL ? *entry + length + 1 : NULL;
+}
+
+/* A string that `setenv` made. `getenv` results can stay in use, so it is never freed, but it is used
+   again when the same variable gets the same value. */
+typedef struct Text {
+  struct Text *next;
+  char text[];
+} Text;
+
+static Text *texts[64];
+
+static char *keepText(const char *name, u64 length, const char *value) {
+  const u64 size = strlen(value) + 1;
+  u32 hash = 0;
+  u64 i;
+  Text *each;
+  for (i = 0; i < length; i++) { hash = hash * 31 + (u8)name[i]; }
+  for (i = 0; i < size; i++) { hash = hash * 31 + (u8)value[i]; }
+  hash = (hash * 0x9e3779b1u) >> 26;
+  for (each = texts[hash]; each != NULL; each = each->next) {
+    if (strlen(each->text) == length + size && each->text[length] == '=' && memcmp(each->text, name, length) == 0
+        && memcmp(each->text + length + 1, value, size) == 0) {
+      return each->text;
+    }
+  }
+  each = malloc(sizeof(Text) + length + 1 + size);
+  if (each == NULL) { return NULL; }
+  memcpy(each->text, name, length);
+  each->text[length] = '=';
+  memcpy(each->text + length + 1, value, size);
+  each->next = texts[hash];
+  texts[hash] = each;
+  return each->text;
 }
 
 static int badName(const char *name) {
@@ -896,20 +1086,13 @@ int setenv(const char *name, const char *value, int replace) {
   length = strlen(name);
   entry = findVariable(name, length);
   if (entry != NULL && !replace) { return 0; }
-  /* `getenv` results can still be in use, so the old text is kept, as in glibc. */
-  text = malloc(length + strlen(value) + 2);
+  text = keepText(name, length, value);
   if (text == NULL) { return -1; }
-  memcpy(text, name, length);
-  text[length] = '=';
-  memcpy(text + length + 1, value, strlen(value) + 1);
   if (entry == NULL) {
     char **list;
     while (environ != NULL && environ[count] != NULL) { count++; }
     list = realloc(environ == ownEnvironment ? ownEnvironment : NULL, (count + 2) * sizeof(char *));
-    if (list == NULL) {
-      free(text);
-      return -1;
-    }
+    if (list == NULL) { return -1; }
     if (environ != ownEnvironment) { memcpy(list, environ, count * sizeof(char *)); }
     ownEnvironment = list;
     environ = list;
