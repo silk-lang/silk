@@ -12,6 +12,7 @@ import backend.x86_object as x86_object
 import backend.x86_unwind { UnwindInfo }
 import driver.elf_debug as elf_debug
 import driver.elf_debug { DebugLineMap, FunctionLineSpan }
+import driver.elf_static_start as elf_static_start
 import driver.elf_input as elf_input
 pub import driver.elf_input { ElfLinkError, LinkError }
 import driver.elf_input {
@@ -70,6 +71,8 @@ pub owned struct LinkOptions {
   /// emitted [`IncrementalState`] for in-place `pwrite` patching on subsequent dev builds).
   pub incremental: bool,
   pub gcSections: bool,
+  /// Leave out libc when the program only needs what [`elf_static_start`] has.
+  pub allowStatic: bool,
   /// Precompiled `.o` object file paths.
   pub objects: Vec<ByteBuf>,
   /// Static archive (`.a`) file paths.
@@ -94,6 +97,7 @@ impl LinkOptions {
       .includeStart = true,
       .incremental = false,
       .gcSections = false,
+      .allowStatic = false,
       .objects = Vec<ByteBuf>.new(a),
       .archives = Vec<ByteBuf>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
@@ -1385,16 +1389,15 @@ fn enqueueSection(nodes: &mut [GcSection], pending: &mut Vec<usize>, index: usiz
 }
 
 /// Trace the winning definitions after COMDAT selection and archive extraction.
-/// Relocations have already been interned, so retain the original symbol IDs
-/// and compact only the section-to-relocation index consumed by layout.
-fn collectSections(
+/// Fills `nodes` with every section, in order, and returns which symbols are used.
+fn markSections(
   a: AllocRef,
   units: &[InputUnit],
-  kept: &mut [Vec<bool>],
-  tab: &mut SymTab,
+  kept: &[Vec<bool>],
+  tab: &SymTab,
   shared: bool,
-) -> Result<bool, AllocError> {
-  nodes := Vec<GcSection>.new(a)
+  nodes: &mut Vec<GcSection>,
+) -> Result<Vec<bool>, AllocError> {
   starts := Vec<usize>.new(a)
   pending := Vec<usize>.new(a)
   bases := tab.sectionBases.asSlice()
@@ -1463,7 +1466,20 @@ fn collectSections(
       }
     }
   }
+  return .Ok(used)
+}
 
+/// Discard the sections that nothing uses. Relocations have already been interned, so retain the
+/// original symbol IDs and compact only the section-to-relocation index consumed by layout.
+fn collectSections(
+  a: AllocRef,
+  units: &[InputUnit],
+  kept: &mut [Vec<bool>],
+  tab: &mut SymTab,
+  shared: bool,
+) -> Result<bool, AllocError> {
+  nodes := Vec<GcSection>.new(a)
+  used := try markSections(a, units, kept, tab, shared, &mut nodes)
   tab.sectionBases.clear()
   for (i: usize = 0; i < nodes.len(); i++) {
     const n := nodes.asSlice()[i]
@@ -1480,6 +1496,46 @@ fn collectSections(
     }
   }
   return .Ok(true)
+}
+
+/// Names that an executable never reaches. Calls to `__tls_get_addr` are rewritten.
+fn mayStayUndefined(name: &[u8]) -> bool {
+  return sameBytes(name, "__gmon_start__")
+  || sameBytes(name, "_ITM_registerTMCloneTable")
+  || sameBytes(name, "_ITM_deregisterTMCloneTable")
+  || sameBytes(name, "__cxa_finalize")
+  || sameBytes(name, "__tls_get_addr")
+}
+
+/// Whether every symbol that a program needs from libc is one that `start` defines, and the program
+/// defines none of those itself.
+fn canStartStatically(
+  a: AllocRef,
+  units: &[InputUnit],
+  kept: &[Vec<bool>],
+  tab: &SymTab,
+  start: &InputUnit,
+) -> Result<bool, AllocError> {
+  const provided := start.symbols.asSlice()
+  index := try InternIndex.withCapacity(a, provided.len)
+  for (i: usize = 0; i < provided.len; i++) {
+    _ := try index.record(InternIndex.hashBytes(0u64, provided[i].name.asBytes()))
+  }
+  nodes := Vec<GcSection>.new(a)
+  used := try markSections(a, units, kept, tab, false, &mut nodes)
+  const entries := tab.entries.asSlice()
+  hasMain := false
+  for (i: usize = 0; i < entries.len; i++) {
+    const entry := &entries[i]
+    const defined := entry.state == SymState.Defined || entry.state == SymState.Common
+    if (!defined && !(entry.state == SymState.Undefined && used.asSlice()[i] && !entry.weak)) { continue }
+    const name := entry.name.asBytes()
+    if (defined && sameBytes(name, "main")) { hasMain = true }
+    at := index.first(InternIndex.hashBytes(0u64, name))
+    while (at != NO_ENTRY && !sameBytes(provided[at].name.asBytes(), name)) { at = index.after(at) }
+    if ((at != NO_ENTRY) == defined && (defined || !mayStayUndefined(name))) { return .Ok(false) }
+  }
+  return .Ok(hasMain)
 }
 
 fn resolveSharedImports(
@@ -1853,6 +1909,7 @@ fn emitLinkedImage(
   symtab: &mut SymTab,
   libUsed: &[bool],
   shared: bool,
+  isStatic: bool,
   incremental: bool,
   rpaths: &[ByteBuf],
   soname: &[u8],
@@ -2457,14 +2514,18 @@ fn emitLinkedImage(
   const tlsMemSize := tdataFullSize + tbssSize
   const tlsBlockSize := alignUp(tlsMemSize, tlsAlign)
 
-  interpBuf := try ByteBuf.fromStr(a, "/lib64/ld-linux-x86-64.so.2")
-  try interpBuf.push(0)
+  interpBuf := ByteBuf.new(a)
+  if (!isStatic) {
+    try interpBuf.pushStr("/lib64/ld-linux-x86-64.so.2")
+    try interpBuf.push(0)
+  }
   const interpBytes := interpBuf.asBytes()
 
   // Program header count:
   // Executable: PHDR, INTERP, 4x LOAD, DYNAMIC, GNU_EH_FRAME, GNU_STACK, GNU_RELRO, (+ TLS if hasTls)
   // Shared lib: 4x LOAD, DYNAMIC, GNU_EH_FRAME, GNU_STACK, GNU_RELRO, (+ TLS if hasTls)
-  const basePhnum: u64 = shared ? 8u64 : 10u64
+  // A static executable has no INTERP.
+  const basePhnum: u64 = shared ? 8u64 : (isStatic ? 9u64 : 10u64)
   const tlsPh: u64 = hasTls ? 1u64 : 0u64
   const phnum: u64 = basePhnum + tlsPh
 
@@ -3438,7 +3499,9 @@ fn emitLinkedImage(
   // 2. Write Program Headers (`Elf64_Phdr`, 56 bytes each).
   if (!shared) {
     try appendPhdr(&mut out, 6u64, 4u64, 64u64, 64u64, phnum * 56u64, phnum * 56u64, 8u64) // PT_PHDR
-    try appendPhdr(&mut out, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
+    if (!isStatic) {
+      try appendPhdr(&mut out, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
+    }
   }
   try appendPhdr(&mut out, 1u64, 4u64, 0u64, 0u64, seg1FileSz, seg1FileSz, seg1Align) // PT_LOAD 1 (R)
   try appendPhdr(&mut out, 1u64, 5u64, seg2Off, seg2Vaddr, seg2FileSz, seg2FileSz, seg2Align) // PT_LOAD 2 (R|X)
@@ -3787,7 +3850,8 @@ pub fn linkUnitsWithOptions(
   sharedLibsIn: Vec<SharedLib>,
   shared: bool,
   incremental: bool,
-  gcSections: bool,
+  collect: bool,
+  allowStatic: bool,
   rpaths: &[ByteBuf],
   soname: &[u8],
   functionNames: &FunctionNames,
@@ -3795,7 +3859,10 @@ pub fn linkUnitsWithOptions(
 ) -> Result<LinkOutput, ElfLinkError> {
   units := unitsIn
   const archives := archivesIn
-  const sharedLibs := sharedLibsIn
+  sharedLibs := sharedLibsIn
+  gcSections := collect
+  isStatic := false
+  chooseStart := allowStatic
 
   seenComdats := Vec<ByteBuf>.new(a)
   comdatIdx := InternIndex.new(a)
@@ -3887,6 +3954,32 @@ pub fn linkUnitsWithOptions(
       si = si + 1
     }
     resolveLoop = pulledAny
+    if (!pulledAny && chooseStart) {
+      chooseStart = false
+      resolveLoop = true
+      object := match elf_static_start.object(a) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      start := try elf_input.parseRelocatable(a, object.asBytes(), "<start>")
+      isStatic = match canStartStatically(a, units.asSlice(), unitSecKept.asSlice(), &symtab, &start) {
+        .Ok(yes) => yes,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      if (isStatic) {
+        gcSections = true
+        sharedLibs.clear()
+      } else {
+        start = match elf_input.startupUnit(a, true) {
+          .Ok(u) => u,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+      match units.push(start) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+    }
   }
 
   if (gcSections) {
@@ -3910,12 +4003,7 @@ pub fn linkUnitsWithOptions(
     while (si < entries.len) {
       if (entries[si].state == SymState.Undefined && !entries[si].weak) {
         const name := entries[si].name.asBytes()
-        const optional := sameBytes(name, "__gmon_start__")
-        || sameBytes(name, "_ITM_registerTMCloneTable")
-        || sameBytes(name, "_ITM_deregisterTMCloneTable")
-        || sameBytes(name, "__cxa_finalize")
-        || sameBytes(name, "__tls_get_addr")
-        if (!optional) {
+        if (!mayStayUndefined(name)) {
           return .Err(elf_input.linkError2(a, "undefined symbol: ", name))
         }
       }
@@ -3931,6 +4019,7 @@ pub fn linkUnitsWithOptions(
     &mut symtab,
     libUsed.asSlice(),
     shared,
+    isStatic,
     incremental,
     rpaths,
     soname,
@@ -3966,6 +4055,7 @@ pub fn linkUnits(
     shared,
     false,
     false,
+    false,
     rpaths,
     soname,
     functionNames,
@@ -3992,14 +4082,19 @@ fn linkCompilerInput(
     .Err(e) => { return .Err(.Alloc(e)) },
   }
 
-  // 2. Include native x86-64 startup unit (`_start`, `silk_gnu_initialize`, `__dso_handle`).
-  start := match elf_input.startupUnit(a, !options.shared && options.includeStart) {
-    .Ok(u) => u,
-    .Err(e) => { return .Err(.Alloc(e)) },
-  }
-  match units.push(start) {
-    .Ok(_) => {},
-    .Err(e) => { return .Err(.Alloc(e)) },
+  // 2. Include native x86-64 startup unit (`_start`, `silk_gnu_initialize`, `__dso_handle`), unless
+  // the choice has to wait until the program's needs are known.
+  const allowStatic := options.allowStatic && options.includeStart && !options.shared && !options.incremental
+  && options.archives.isEmpty() && options.libraries.isEmpty() && options.rpaths.isEmpty()
+  if (!allowStatic) {
+    start := match elf_input.startupUnit(a, !options.shared && options.includeStart) {
+      .Ok(u) => u,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    match units.push(start) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
   }
 
   // 3. Load explicit `.o` files.
@@ -4108,6 +4203,7 @@ fn linkCompilerInput(
     options.shared,
     options.incremental,
     options.gcSections,
+    allowStatic,
     options.rpaths.asSlice(),
     options.soname.asBytes(),
     functionNames,
