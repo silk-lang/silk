@@ -11,7 +11,7 @@ import std.http.serve_http2 { Context, Lists, Session, Standing, Wire }
 import std.http.serve_poll { BATCH, Event, Poller, Stop }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
 import std.http.websocket { Opcode, Receiver, Role, Sender, WebSocketError }
-import std.http.serve_types { Held, Options, PIECE, Request, Response, Step, Transport }
+import std.http.serve_types { Held, Options, PIECE, Request, Response, SHARE, Spoken, Step, Transport }
 import std.collections { ByteBuf, Vec }
 import std.io.writer { ByteBufWriter }
 import std.mem.allocator { AllocRef }
@@ -78,6 +78,8 @@ pub owned struct Conn<T> {
   // What the poller was last asked for.
   watchesRead: bool,
   watchesWrite: bool,
+  // Whether it was asked since the handshake.
+  settled: bool,
   // input holds requests that were not looked at yet.
   more: bool,
   // Drop the connection once all output is sent.
@@ -210,6 +212,7 @@ pub fn dateField(out: &mut ByteBuf, seconds: u64) {
 // Write the output of one connection. Done means that all of it is gone, and
 // Write that the socket is full. sent counts the bytes of out alone.
 pub fn transmit<T: Transport>(io: &mut T, out: &[u8], held: &mut Held, sent: &mut usize, moved: &mut usize) -> Step {
+  written: usize = 0
   while (true) {
     first := out.len - *sent
     total := first + held.len()
@@ -227,7 +230,8 @@ pub fn transmit<T: Transport>(io: &mut T, out: &[u8], held: &mut Held, sent: &mu
       *sent = out.len
       held.skip(n - first)
     }
-    if (n < total && n < PIECE && !io.layered()) return .Write
+    written += n
+    if (n < total && (io.layered() ? written >= SHARE : n < PIECE)) return .Write
   }
 }
 
@@ -415,6 +419,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     after := &mut self._conns.asMutSlice()[i]
     after.watchesRead = true
     after.watchesWrite = false
+    after.settled = false
     self.schedule(i)
   }
 
@@ -422,7 +427,10 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (self._conns.asSlice()[i].phase == Phase.Socket) self.farewell(i)
       token := self.token(i)
     conn := &mut self._conns.asMutSlice()[i]
-    if let .Some(io) = &conn.io { self._poller.remove(io.fd(), token, true) }
+    if let .Some(io) = &mut conn.io {
+      _ := io.finish(false)
+      self._poller.remove(io.fd(), token, true)
+    }
     a := self._a
     conn.io = .None
     conn.phase = Phase.Free
@@ -570,12 +578,16 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   fn schedule(self: &mut Self, i: usize) {
     conn := &mut self._conns.asMutSlice()[i]
-    reads := !conn.blocked || conn.turned
-    writes := conn.blocked || conn.turned
-    if (reads != conn.watchesRead || writes != conn.watchesWrite) {
+    reads := conn.blocked == conn.turned
+    settled := conn.phase != Phase.Opening
+    if (reads != conn.watchesRead || reads == conn.watchesWrite || settled != conn.settled) {
       conn.watchesRead = reads
-      conn.watchesWrite = writes
-      self._poller.want((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), reads, writes)
+      conn.watchesWrite = !reads
+      conn.settled = settled
+      if let .Some(io) = &conn.io {
+        self._poller.want(io.fd(), (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), reads, !reads,
+          settled && io.level())
+      }
     }
     wait := Wait.Linger
     ms := LINGER_MS
@@ -643,10 +655,11 @@ impl<'a, T: Transport> Loop<'a, T> {
             conn.readable = true
           },
           .Closed => { return false },
-          .Read => { return true },
+          // A stop does not wait for a handshake.
+          .Read => { return !self._draining },
           .Write => {
             conn.turned = true
-            return true
+            return !self._draining
           },
         }
         continue
@@ -709,7 +722,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       if let .Done(_) = step { return .Drop }
       return .Wait
     }
-    if (n < room && !conn.ending && !io.layered()) conn.readable = false
+    if (!conn.ending && io.drained(n, room)) conn.readable = false
       if (conn.phase != Phase.Head) conn.progress += n
       if (!fresh) return self.review(i) ? Next.Go : Next.Drop
     // The shared buffer leaves the loop while requests borrow from it.
@@ -740,17 +753,29 @@ impl<'a, T: Transport> Loop<'a, T> {
     return kept.alive
   }
 
+  // Whether the connection starts HTTP/2, and all of the preface is there.
+  fn preface(self: &Self, i: usize, data: &[u8]) -> Option<bool> {
+    spoken := match &self._conns.asSlice()[i].io { .Some(io) => io.spoken(), .None => Spoken.Http1, }
+    // The session itself judges what a client sends that has negotiated it.
+    if (spoken == Spoken.Http2) return .Some(true)
+      if (spoken == Spoken.Http1 || data[0] != 'P') return .None
+      n := data.len < PREFACE.len ? data.len : PREFACE.len
+    return text.eq(data[..n], PREFACE[..n]) ? .Some(n == PREFACE.len) : .None
+  }
+
   // Answer the requests in data in order, then send all replies together.
   fn requests(self: &mut Self, i: usize, data: &mut [u8]) -> Kept {
     pos: usize = 0
     end := data.len
     full := false
     base := self._output.len()
-    if (self._conns.asSlice()[i].requests == 0 && data[0] == 'P' && self._options.http2 && self._conns.asSlice()[i].phase == Phase.Head) {
-      n := data.len < PREFACE.len ? data.len : PREFACE.len
-      if (text.eq(data[..n], PREFACE[..n])) {
-        kept: Kept = { 0, data.len, n < PREFACE.len || self.begin(i) }
-        return kept
+    if (self._conns.asSlice()[i].requests == 0 && self._conns.asSlice()[i].phase == Phase.Head && self._options.http2) {
+      match self.preface(i, data) {
+        .None => {},
+        .Some(whole) => {
+          kept: Kept = { 0, data.len, !whole || self.begin(i) }
+          return kept
+        },
       }
     }
     if (self._conns.asSlice()[i].phase == Phase.Socket) return self.frames(i, data, 0, base)
@@ -1109,7 +1134,8 @@ impl<'a, T: Transport> Loop<'a, T> {
       range := self._staged.asSlice()[k]
       i := match self.find(range.token) { .Some(i) => i, .None => { continue }, }
       self._conns.asMutSlice()[i].staged = false
-      alive := self.transmit(i, range.from, range.to)
+      // An earlier range may have filled the socket.
+      alive := self._conns.asSlice()[i].blocked ? self._conns.asMutSlice()[i].append(self._output.asBytes()[range.from..range.to]) : self.transmit(i, range.from, range.to)
       conn := &mut self._conns.asMutSlice()[i]
       if (!alive) {
         // Its caller may still be using the connection.
@@ -1178,10 +1204,18 @@ impl<'a, T: Transport> Loop<'a, T> {
   // connection, which can destroy a reply that the peer has not read yet.
   fn finish(self: &mut Self, i: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
-    linger := conn.linger || conn.readable
-    if (linger && conn.phase == Phase.Socket) self.farewell(i)
-      if let .Some(io) = &mut conn.io { io.finish(linger) }
-    if (!linger) return false
+    {
+      io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+      conn.linger = conn.linger || conn.readable || io.unread()
+      step := io.finish(conn.linger)
+      if (!Type.isVariant(step, .Done) && !Type.isVariant(step, .Closed)) {
+        conn.blocked = true
+        conn.turned = Type.isVariant(step, .Read)
+        return true
+      }
+    }
+    if (!conn.linger) return false
+      if (conn.phase == Phase.Socket) self.farewell(i)
       conn.phase = Phase.Linger
     conn.closing = false
     conn.more = false
@@ -1200,7 +1234,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         .Done(n) => {
           conn.progress += n
           if (n == 0 || conn.progress > LINGER_BYTES) return false
-            if (n < INPUT && !conn.ending && !io.layered()) conn.readable = false
+            if (!conn.ending && io.drained(n, INPUT)) conn.readable = false
         },
         .Read => { conn.readable = false },
         .Write => {

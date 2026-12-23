@@ -186,7 +186,7 @@ For custom admission logic, call `RequestReader.begin` and inspect `pending.head
 
 ## Event-loop server
 
-Use [std.http.serve](serve.vel) to serve many connections per thread. One port accepts HTTP/1.1, WebSocket upgrades and cleartext HTTP/2 from clients that start with it.
+Use [std.http.serve](serve.vel) to serve many connections per thread. One port accepts HTTP/1.1, WebSocket upgrades and cleartext HTTP/2 from clients that start with it. For HTTPS see [TLS on the event loop](#tls-on-the-event-loop).
 
 ```vel
 import std.http.serve { Handler, Header, HttpError, Options, Request, Response, Server, Stop }
@@ -264,6 +264,32 @@ impl SocketHandler for Room {
 ### HTTP/2 on the event loop
 
 The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. A body that exceeds `maxBody` resets its stream, and all unfinished bodies of a connection together may take four times `maxBody`. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+
+### TLS on the event loop
+
+[std.http.serve_tls](serve_tls.vel) puts the same handlers behind TLS. It needs OpenSSL 3, so link with `-lssl -lcrypto`. A program that imports only `std.http.serve` does not need OpenSSL.
+
+```vel
+import std.http.serve { Handler, Server, Stop }
+import std.http.serve_tls { SecureServer }
+import std.tls as tls
+
+fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool {
+  identity := match tls.Server.fromPemFiles("chain.pem", "key.pem") {
+    .Ok(i) => i,
+    .Err(_) => { return false },
+  }
+  secure := SecureServer.new(server, identity)
+  return match secure.run(handler, stop) { .Ok(_) => true, .Err(_) => false, }
+}
+```
+
+- `run`, `runWorkers`, `runSockets` and `runSocketWorkers` work as in `Server`. All connections of the listener are TLS connections. For cleartext as well, bind a second `Server` and run it on its own thread.
+- Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets run over HTTP/1.1 (`wss://`).
+- `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection. The handler does not see it. A stop drops connections that are still in their handshake.
+- Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
+- A finished connection ends with `close_notify`.
+- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB.
 
 ## WebSocket
 
