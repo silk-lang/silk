@@ -100,9 +100,10 @@ fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
 - `submit(method, address, fields, body, token)` starts a request and `get(address, token)` is short for a GET. Both copy what they still need and return without waiting for the peer. An error from them means that nothing was sent. An address with the other scheme returns `Unsupported`.
 - `next(&mut done, waitMs)` waits for the next request to complete or fail. The order is that of completion. `done.token` is the value you gave to `submit`, `done.head()` returns the error of a failed request, and `done.response` holds the whole response. Pass the same `Completion` each time to reuse its storage. `next` returns false when nothing is pending or `waitMs` has passed. You can submit further requests between calls. The network makes progress only inside `next`.
 - `submit` returns a ticket. `cancel(ticket)` gives up the request and closes its connection. It returns false if `next` has already reported the request.
-- `Limits.perHost` caps the connections to one host name and port. Further requests wait in line, without a bound, so check `pending()` before you submit more. `maxIdle` and `idleMs` control reuse. `timeoutMs` covers the time from `submit` to the complete response, including the wait in line. `connectMs` applies to each address and includes the TLS handshake. `maxBody` limits each decoded body.
+- `Limits.perHost` caps the connections to one host name and port. Further requests wait in line, without a bound, so check `pending()` before you submit more. `maxIdle` and `idleMs` control reuse. `timeoutMs` covers the time from `submit` to the complete response, including the wait in line. `connectMs` applies to each address and includes the TLS handshake. `maxBody` limits each decoded body. A connection keeps at most 64 KiB of response storage for its next request.
 - Connections are reused under the rules of the pool above, including its check of idle ones. A request that fails after a part of it was sent is never sent again.
-- System DNS lookup blocks the thread. Its result serves new connections to the same host for 5 seconds.
+- System DNS lookup blocks the thread. That time counts towards `timeoutMs` and not towards `connectMs`. Its result serves new connections to the same host for 5 seconds. A connection attempt tries only the addresses that were known when it began.
+- A response that arrived in time is delivered even if you call `next` after its timeout. A failed connection attempt fails only a request that was submitted before the attempt began.
 - A `Multi` belongs to one thread at a time. Use one for each thread to spread the load.
 
 For HTTPS, link OpenSSL 3 with `-lssl -lcrypto` and open the client with a function. Everything else stays the same.
@@ -122,6 +123,7 @@ fn internal(a: AllocRef, caFile: str) -> Result<Multi, HttpError> {
 - `https.open(a, limits)` trusts the default CA certificates. `https.openWith` takes the [options of the TLS client](../tls), which it copies. They apply to every connection of that client, so use one client for each trust configuration. Certificates and host names are verified as in `https.get`, and sessions are resumed in the same way. A peer that fails verification completes the request with `UntrustedPeer`, and any other failed handshake with `TlsFailed`. Neither tries another address.
 - Handshakes make progress only inside `next`, like everything else, and `connectMs` keeps running while you stay away. With a negative `connectMs`, a peer that never answers the handshake holds one of the `perHost` connections indefinitely.
 - An idle connection stays usable when the peer sends session tickets or changes keys. It is closed when application data or a close notification arrives. A response without a length must end with a close notification, or the request fails.
+- The client leaves one file descriptor of the process free, because a handshake can read trust files. It checks this before it contacts a peer. If no more connections can be opened, requests wait for one to the same host to become free.
 
 ## Serve a connection
 
