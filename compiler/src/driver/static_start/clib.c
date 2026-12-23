@@ -483,31 +483,212 @@ INLINE void moveItem(u8 *to, const u8 *from, u64 width) {
   }
 }
 
-/* A merge sort, so that equal items keep their order as they do with glibc. `room` has space for
-   half of the items. */
-static void mergeSort(const Sorting *s, u8 *items, u64 count, u8 *room) {
+/* Equal items keep their order as they do with glibc, whichever way below they are sorted. */
+
+/* How many of the `count` sorted items at `from` go before `other`, with those equal to it if they
+   are the `earlier` ones. Takes few comparisons if there are few. */
+static u64 countBefore(const Sorting *s, const u8 *from, u64 count, const u8 *other, int earlier) {
+  const int most = earlier ? 0 : -1;
+  u64 low = 0;
+  u64 high;
+  u64 step = 1;
+  while (step <= count - low && s->compare(from + (low + step - 1) * s->width, other, s->with) <= most) {
+    low += step;
+    step *= 2;
+  }
+  high = step - 1 < count - low ? low + step - 1 : count;
+  while (low < high) {
+    const u64 half = low + (high - low) / 2;
+    if (s->compare(from + half * s->width, other, s->with) <= most) { low = half + 1; } else { high = half; }
+  }
+  return low;
+}
+
+/* Merges the sorted `half` items at `items` with the sorted rest. Long stretches from one side are
+   found by bisection and move at once. `room` has space for `half` items. */
+static void mergeHalves(const Sorting *s, u8 *items, u64 half, u64 count, u8 *room) {
   const u64 width = s->width;
-  const u64 half = count / 2;
   u8 *left = room;
   u8 *leftEnd = room + half * width;
   u8 *right = items + half * width;
   u8 *end = items + count * width;
   u8 *out = items;
-  if (half > 1) { mergeSort(s, items, half, room); }
-  if (count - half > 1) { mergeSort(s, right, count - half, room); }
+  u64 run = 0;
+  int wasLeft = 0;
   if (s->compare(right - width, right, s->with) <= 0) { return; }
   memcpy(room, items, half * width);
   while (left < leftEnd && right < end) {
-    if (s->compare(left, right, s->with) <= 0) {
-      moveItem(out, left, width);
-      left += width;
-    } else {
-      moveItem(out, right, width);
-      right += width;
-    }
+    const int isLeft = s->compare(left, right, s->with) <= 0;
+    moveItem(out, isLeft ? left : right, width);
+    left += isLeft ? width : 0;
+    right += isLeft ? 0 : width;
     out += width;
+    run = isLeft == wasLeft ? run + 1 : 1;
+    wasLeft = isLeft;
+    if (run == 8 && left < leftEnd && right < end) {
+      u8 *from = isLeft ? left : right;
+      const u64 rest = (u64)((isLeft ? leftEnd : end) - from) / width;
+      const u64 size = countBefore(s, from, rest, isLeft ? right : left, isLeft) * width;
+      memmove(out, from, size);
+      left += isLeft ? size : 0;
+      right += isLeft ? 0 : size;
+      out += size;
+      run = 0;
+    }
   }
   memcpy(out, left, (u64)(leftEnd - left));
+}
+
+/* `room` has space for half of the items. */
+static void mergeSort(const Sorting *s, u8 *items, u64 count, u8 *room) {
+  const u64 half = count / 2;
+  if (half > 1) { mergeSort(s, items, half, room); }
+  if (count - half > 1) { mergeSort(s, items + half * s->width, count - half, room); }
+  mergeHalves(s, items, half, count, room);
+}
+
+/* Ranges below this many items are merged. */
+#define SHORT_RANGE 24
+
+static const u8 *middle(const Sorting *s, const u8 *a, const u8 *b, const u8 *c) {
+  if (s->compare(a, b, s->with) < 0) {
+    if (s->compare(b, c, s->with) < 0) { return b; }
+    return s->compare(a, c, s->with) < 0 ? c : a;
+  }
+  if (s->compare(a, c, s->with) < 0) { return a; }
+  return s->compare(b, c, s->with) < 0 ? c : b;
+}
+
+/* An item with about half of the others below it, from ever more of them the larger `step` is, the
+   number of items from `a`, `b` and `c` each to look at. */
+static const u8 *choosePivot(const Sorting *s, const u8 *a, const u8 *b, const u8 *c, u64 step) {
+  if (step >= 8) {
+    const u64 width = s->width;
+    step /= 8;
+    a = choosePivot(s, a, a + step * 4 * width, a + step * 7 * width, step);
+    b = choosePivot(s, b, b + step * 4 * width, b + step * 7 * width, step);
+    c = choosePivot(s, c, c + step * 4 * width, c + step * 7 * width, step);
+  }
+  return middle(s, a, b, c);
+}
+
+/* Whether most neighbours are in order already, which a merge sort makes more of. */
+static int isNearlySorted(const Sorting *s, const u8 *items, u64 count) {
+  const u64 stride = count / 16;
+  u64 i;
+  u32 wrong = 0;
+  for (i = 0; i < 16; i++) {
+    const u8 *at = items + i * stride * s->width;
+    wrong += s->compare(at, at + s->width, s->with) > 0;
+  }
+  return wrong <= 1;
+}
+
+/* Whether the items are in order, for which a range in which each is above the next is reversed. */
+static int putInOrder(const Sorting *s, u8 *items, u64 count, u8 *spare) {
+  const u64 width = s->width;
+  const int falling = s->compare(items, items + width, s->with) > 0;
+  u8 *end = items + (count - 1) * width;
+  u8 *at;
+  for (at = items + width; at < end; at += width) {
+    if ((s->compare(at, at + width, s->with) > 0) != falling) { return 0; }
+  }
+  for (at = items; falling && at < end; at += width, end -= width) {
+    memcpy(spare, at, width);
+    memcpy(at, end, width);
+    memcpy(end, spare, width);
+  }
+  return 1;
+}
+
+/* Divides by a pivot until a range is in order, which takes few rounds when many items are equal
+   except for their places. `room` has space for all items, `pivot` for one. After `rounds` bad
+   pivots a merge sort does the rest. */
+INLINE void divideWide(const Sorting *s, u8 *items, u64 count, u8 *room, u8 *pivot, u32 rounds, const u64 width,
+                       void (*divide)(const Sorting *, u8 *, u64, u8 *, u8 *, u32)) {
+  while (count >= SHORT_RANGE && rounds != 0) {
+    const u64 step = count / 8;
+    u8 *end = items + count * width;
+    u8 *low = items;
+    u8 *high = room;
+    u8 *at = items + width;
+    while (at < end && s->compare(at - width, at, s->with) <= 0) { at += width; }
+    if (at == end) { return; }
+    rounds--;
+    memcpy(pivot, choosePivot(s, items, items + step * 4 * width, items + step * 7 * width, step), width);
+    if (width == 8 || width == 4) {
+      for (at = items; at < end; at += width) {
+        const int below = s->compare(at, pivot, s->with) < 0;
+        moveItem(high, at, width);
+        moveItem(low, at, width);
+        low += below ? width : 0;
+        high += below ? 0 : width;
+      }
+    } else {
+      for (at = items; at < end; at += width) {
+        if (s->compare(at, pivot, s->with) < 0) {
+          if (low != at) { memcpy(low, at, width); }
+          low += width;
+        } else {
+          memcpy(high, at, width);
+          high += width;
+        }
+      }
+    }
+    if (low == items) {
+      /* The pivot is the lowest: those equal to it are done. */
+      u8 *kept = room;
+      for (at = room; at < high; at += width) {
+        if (s->compare(at, pivot, s->with) <= 0) {
+          memcpy(low, at, width);
+          low += width;
+        } else {
+          if (kept != at) { memcpy(kept, at, width); }
+          kept += width;
+        }
+      }
+      memcpy(low, room, (u64)(kept - room));
+    } else {
+      memcpy(low, room, (u64)(high - room));
+      divide(s, items, (u64)(low - items) / width, room, pivot, rounds);
+    }
+    items = low;
+    count = (u64)(end - low) / width;
+  }
+  if (count > 1) { mergeSort(s, items, count, room); }
+}
+
+static void divide4(const Sorting *s, u8 *items, u64 count, u8 *room, u8 *pivot, u32 rounds) {
+  divideWide(s, items, count, room, pivot, rounds, 4, divide4);
+}
+
+static void divide8(const Sorting *s, u8 *items, u64 count, u8 *room, u8 *pivot, u32 rounds) {
+  divideWide(s, items, count, room, pivot, rounds, 8, divide8);
+}
+
+static void divideAny(const Sorting *s, u8 *items, u64 count, u8 *room, u8 *pivot, u32 rounds) {
+  divideWide(s, items, count, room, pivot, rounds, s->width, divideAny);
+}
+
+static void sortItems(const Sorting *s, u8 *items, u64 count, u8 *room) {
+  const u64 half = count / 2;
+  u8 *pivot = room + (count - half) * s->width;
+  u8 *right = items + half * s->width;
+  if (count < 2 * SHORT_RANGE) {
+    mergeSort(s, items, count, room);
+  } else if (putInOrder(s, items, count, pivot)) {
+    return;
+  } else if (isNearlySorted(s, items, count)) {
+    mergeSort(s, items, count, room);
+  } else {
+    /* Merging takes fewer comparisons and more moves. Large items gain only from dividing when a
+       few rounds are enough. The two halves are divided on their own, as there is room for one. */
+    const u32 rounds = s->width > 16 ? 8 : 2 * (64 - (u32)__builtin_clzl(count));
+    void (*divide)(const Sorting *, u8 *, u64, u8 *, u8 *, u32) = s->width == 8 ? divide8 : s->width == 4 ? divide4 : divideAny;
+    divide(s, items, half, room, pivot, rounds);
+    divide(s, right, count - half, room, pivot, rounds);
+    mergeHalves(s, items, half, count, room);
+  }
 }
 
 static void exchange(u8 *a, u8 *b, u64 width) {
@@ -548,7 +729,7 @@ void qsort_r(void *items, u64 count, u64 width, CompareWith *compare, void *with
   u64 size;
   u8 *room = (u8 *)space;
   if (count < 2 || width == 0) { return; }
-  size = count / 2 * width;
+  size = (count - count / 2 + 1) * width;
   if (size > sizeof(space)) {
     const int before = errno;
     room = malloc(size);
@@ -558,7 +739,7 @@ void qsort_r(void *items, u64 count, u64 width, CompareWith *compare, void *with
       return;
     }
   }
-  mergeSort(&s, items, count, room);
+  sortItems(&s, items, count, room);
   if (room != (u8 *)space) { free(room); }
 }
 
