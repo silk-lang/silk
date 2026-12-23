@@ -56,6 +56,7 @@
 //! loads come before all stores, so overlapping copies stay correct. A copy that traps on its
 //! destination may now trap after writing its first bytes, which no code of the program can see.
 import backend.ssa_dead_code as ssa_dead_code
+import backend.ssa_decided_edges
 import backend.ssa_function {
   Binary,
   Form,
@@ -74,10 +75,12 @@ import backend.ssa_function {
   none,
 }
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_prediction
 import backend.ssa_verification as verify
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+test import backend.ssa_function { expectFalse as expectNot, expectNone as expectNeither }
 test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
 
 fn emptyU64() -> &'static [u64] {
@@ -5964,6 +5967,181 @@ fn leftBy(function: &SsaFunction, block: usize, place: Place, kind: Kind, escape
   return leftNothing(false)
 }
 
+// A block that gets a parameter for what a place holds there, and what each way in passes for it.
+struct Merged {
+  block: usize,
+  parameter: u64,
+  passed: [6]u64,
+}
+
+const MOST_WAYS: usize = 6
+const MOST_MERGED: usize = 3
+// How many blocks to go up from the end of one, and how many reads and writes to pass on the way.
+const MOST_ABOVE: usize = 8
+const MOST_PASSED: usize = 24
+
+// The search for what the `kind` at `place` is, above a load of it in block `home`.
+struct Search {
+  home: usize,
+  place: Place,
+  kind: Kind,
+  merged: [3]Merged,
+  count: usize,
+  // How many blocks with several ways in the search may still go past.
+  joins: usize,
+  budget: usize,
+}
+
+// Names the parameter that block `index` of `Search.merged` gets.
+fn awaited(index: usize) -> u64 { return none() - 1 - @cast<u64>(index) }
+
+fn isAwaited(value: u64) -> bool { return value != none() && value > awaited(MOST_MERGED) }
+
+owned struct Joins {
+  escaped: Vec<bool>,
+  captured: Vec<bool>,
+  // Which values are read once, by a comparison with a constant.
+  tested: Vec<bool>,
+  // Which blocks are unlikely to run; empty if none is.
+  rare: Vec<bool>,
+  // The blocks that the graph no longer lists every way into.
+  split: Vec<usize>,
+  known: bool,
+}
+
+// Whether each value of `f` is read just once, by a comparison with a constant.
+fn testedValues(f: &SsaFunction) -> Result<Vec<bool>, AllocError> {
+  tested := try Vec<bool>.zeroed(f.allocator(), f.valueCount())
+  const uses := try f.liveUseCounts()
+  for (id: usize = 0; id < f.instructionCount(); id++) {
+    const inst := f.instructionRef(id)
+    if (inst.removed) { continue }
+    if let Operation.Compare { .. } = inst.operation {
+      const ops := f.operandsOf(id)
+      if (f.isBits(ops[1]) && !f.isBits(ops[0]) && uses.asSlice()[@cast<usize>(ops[0])] == 1) { tested.asMutSlice()[@cast<usize>(ops[0])] = true }
+    }
+  }
+  return .Ok(tested)
+}
+
+impl Joins {
+  fn learn(self: &mut Self, function: &SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+    if (self.known) { return .Ok(true) }
+    self.escaped = try escapedSlots(function, graph)
+    self.captured = try escapedExclusives(function, graph)
+    self.tested = try testedValues(function)
+    self.rare = try ssa_prediction.rareBlocks(function, graph)
+    self.known = true
+    return .Ok(true)
+  }
+
+  // Whether `value` is loaded only for a test, which needs no register for it.
+  fn onlyTested(self: &Self, function: &SsaFunction, value: u64) -> bool {
+    const id := function.producerOf(value)
+    if (id == ~0usize || @cast<usize>(value) >= self.tested.len() || !self.tested.asSlice()[@cast<usize>(value)]) { return false }
+    if let Operation.Load { .. } = function.instructionRef(id).operation { return true }
+    return false
+  }
+
+  fn isRare(self: &Self, block: usize) -> bool { return !self.rare.isEmpty() && self.rare.asSlice()[block] }
+
+  fn isSplit(self: &Self, block: usize) -> bool {
+    const all := self.split.asSlice()
+    for (i: usize = 0; i < all.len; i++) { if (all[i] == block) { return true } }
+    return false
+  }
+
+  // Whether the edges into `block` can pass one more value.
+  fn canPass(self: &Self, function: &SsaFunction, graph: &SsaGraph, block: usize) -> bool {
+    const preds := graph.predecessorsOf(block)
+    if (preds.len == 0 || preds.len > MOST_WAYS || self.isSplit(block)) { return false }
+    for (p: usize = 0; p < preds.len; p++) {
+      const exit := function.block(preds[p]).exit
+      if (!graph.reaches(preds[p]) || (exit != BlockExit.Jump && exit != BlockExit.Branch)) { return false }
+    }
+    return true
+  }
+
+  // What the searched place holds when `from` leaves for `to`: a value, a parameter that `search`
+  // then lists (`awaited`), or `none()`.
+  fn atEnd(self: &Self, function: &mut SsaFunction, graph: &SsaGraph, search: &mut Search, from: usize, to: usize) -> Result<u64, AllocError> {
+    at := from
+    into := to
+    for (step: usize = 0; step < MOST_ABOVE; step++) {
+      // Going past the load itself would carry its value around a loop.
+      if (at == search.home) { return .Ok(none()) }
+      const left := leftBy(function, at, search.place, search.kind, self.escaped.asSlice(), self.captured.asSlice(), &mut search.budget)
+      if (left.constant) { return function.exactConstant(search.kind, left.bits, 0) }
+      if (left.value != none()) {
+        const proved := ssa_decided_edges.provedOn(function, graph, from, to, left.value)
+        return .Ok(proved != none() ? proved : left.value)
+      }
+      const above := graph.predecessorsOf(at)
+      if (left.lost || above.len == 0) { return .Ok(none()) }
+      into = at
+      if (above.len > 1) { break }
+      at = above[0]
+    }
+    // `into` has several ways in, each of which has to know the value. Only what the same turn of a
+    // loop left counts, so that no loop holds one more value.
+    if (graph.predecessorsOf(into).len < 2) { return .Ok(none()) }
+    for (i: usize = 0; i < search.count; i++) { if (search.merged[i].block == into) { return .Ok(awaited(i)) } }
+    if (search.joins == 0 || !self.canPass(function, graph, into)) { return .Ok(none()) }
+    search.joins -= 1
+    const preds := graph.predecessorsOf(into)
+    here := Merged { .block = into, .parameter = none(), .passed = {} }
+    same := true
+    for (p: usize = 0; p < preds.len; p++) {
+      if (graph.orderOf(preds[p]) >= graph.orderOf(into)) { return .Ok(none()) }
+      here.passed[p] = try self.atEnd(function, graph, search, preds[p], into)
+      if (here.passed[p] == none()) { return .Ok(none()) }
+      if (here.passed[p] != here.passed[0]) { same = false }
+    }
+    if (same) { return .Ok(here.passed[0]) }
+    if (search.count == MOST_MERGED) { return .Ok(none()) }
+    search.merged[search.count] = here
+    search.count += 1
+    return .Ok(awaited(search.count - 1))
+  }
+}
+
+// Whether `block` ends with a branch on how `value` compares with a constant.
+fn endsWithTest(function: &SsaFunction, block: usize, value: u64) -> bool {
+  const test := function.block(block).exit == BlockExit.Branch ? function.producerOf(function.block(block).value) : ~0usize
+  if (test == ~0usize) { return false }
+  if let Operation.Compare { .. } = function.instructionRef(test).operation {
+    return function.operandsOf(test)[0] == value && function.isBits(function.operandsOf(test)[1])
+  }
+  return false
+}
+
+// Whether `block` changes nothing but which block comes next.
+fn onlyDecides(function: &SsaFunction, block: usize) -> bool {
+  const listed := function.block(block).instructions.asSlice()
+  for (i: usize = 0; i < listed.len; i++) {
+    const inst := function.instructionRef(listed[i])
+    if (inst.removed || inst.operation.isPure()) { continue }
+    if let Operation.Load { isVolatile, .. } = inst.operation { if (!isVolatile) { continue } }
+    return false
+  }
+  return true
+}
+
+// Has each edge from `preds` to `block` pass its value of `passed` as well, except where that is
+// `none()`, and returns the parameter that takes them.
+fn passIn(function: &mut SsaFunction, block: usize, kind: Kind, preds: &[usize], passed: &[u64]) -> Result<u64, AllocError> {
+  const parameter := try function.addParameter(block, kind)
+  for (p: usize = 0; p < preds.len; p++) {
+    // A predecessor is listed once for each of its edges here, one after another.
+    if (passed[p] == none() || (p > 0 && preds[p] == preds[p - 1])) { continue }
+    const edges := function.block(preds[p]).edges.len()
+    for (e: usize = 0; e < edges; e++) {
+      if (function.block(preds[p]).edges.asSlice()[e].block == block) { try function.appendArgument(preds[p], e, passed[p]) }
+    }
+  }
+  return .Ok(parameter)
+}
+
 /// Passes a loaded value into the block that loads it when every way into the block has just
 /// written or read the place, as after `if (c) object.x = 1`; answers whether it did so for any
 /// load.
@@ -5971,27 +6149,22 @@ fn leftBy(function: &SsaFunction, block: usize, place: Place, kind: Kind, escape
 /// # Details
 ///
 /// [`forward`] only knows what the dominators of a block leave in memory. Here a load near the top
-/// of a block with several predecessors becomes a parameter. Each predecessor's value comes from the
-/// predecessor or the few blocks that lead only to it.
+/// of a block becomes a parameter of the block, or of one before it that several ways lead to. A way
+/// where the value is not known can load it itself, at no more cost than the block had: the load was
+/// certain to run there. Outside stack slots that is worth a register only when the way is unlikely.
 pub fn forwardIntoJoins(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
   if (function.blockCount() < 3 || function.hasIndirectBranch()) { return .Ok(false) }
   const a := function.allocator()
-  escaped := Vec<bool>.new(a)
-  captured := Vec<bool>.new(a)
-  known := false
-  values := Vec<u64>.new(a)
+  joins: Joins = {
+    .escaped = Vec<bool>.new(a), .captured = Vec<bool>.new(a), .tested = Vec<bool>.new(a), .rare = Vec<bool>.new(a), .split = Vec<usize>.new(a),
+    .known = false,
+  }
   changed := false
   const order := graph.reversePostorder()
   for (o: usize = 1; o < order.len; o++) {
     const block := order[o]
+    if (!joins.canPass(function, graph, block)) { continue }
     const preds := graph.predecessorsOf(block)
-    if (preds.len < 2 || preds.len > 6) { continue }
-    simple := true
-    for (p: usize = 0; p < preds.len; p++) {
-      const exit := function.block(preds[p]).exit
-      if (!graph.reaches(preds[p]) || (exit != BlockExit.Jump && exit != BlockExit.Branch)) { simple = false }
-    }
-    if (!simple) { continue }
     written: [8]Place = {}
     widths: [8]u64 = {}
     stores: usize = 0
@@ -6021,19 +6194,14 @@ pub fn forwardIntoJoins(function: &mut SsaFunction, graph: &SsaGraph) -> Result<
         if (kind.isVector() || kind.bits > 64 || !carriesBytes(kind)) { continue }
         const place := placeOf(function, function.operandsOf(id)[0], offset)
         if (!place.known) { continue }
-        if (!known) {
-          escaped = try escapedSlots(function, graph)
-          captured = try escapedExclusives(function, graph)
-          known = true
-        }
+        _ := try joins.learn(function, graph)
         whole := true
         for (s: usize = 0; s < stores; s++) {
-          if (mayAlias(written[s], widths[s], place, kind.storeSize(), escaped.asSlice(), captured.asSlice(), function.addressBits)) {
+          if (mayAlias(written[s], widths[s], place, kind.storeSize(), joins.escaped.asSlice(), joins.captured.asSlice(), function.addressBits)) {
             whole = false
           }
         }
         if (!whole) { continue }
-        values.clear()
         // The address from a base that exists on every way in.
         address := function.operandsOf(id)[0]
         ahead := offset
@@ -6047,33 +6215,64 @@ pub fn forwardIntoJoins(function: &mut SsaFunction, graph: &SsaGraph) -> Result<
         }
         const outside := producer != ~0usize ? function.instructionRef(producer).block != block
           : function.value(address).definition != Definition.Parameter || function.value(address).owner != block
+        search: Search = { .home = block, .place = place, .kind = kind, .merged = {}, .count = 0, .joins = 4, .budget = 0 }
+        values: [6]u64 = {}
         constants: usize = 0
         unknown: usize = 0
+        same := true
         for (p: usize = 0; p < preds.len && whole; p++) {
-          from := preds[p]
-          budget: usize = 24
-          left := leftBy(function, from, place, kind, escaped.asSlice(), captured.asSlice(), &mut budget)
-          for (up: usize = 0; up < 4 && left.value == none() && !left.constant && !left.lost; up++) {
-            const above := graph.predecessorsOf(from)
-            if (above.len != 1 || above[0] == block) { break }
-            from = above[0]
-            left = leftBy(function, from, place, kind, escaped.asSlice(), captured.asSlice(), &mut budget)
-          }
-          if (left.constant) { left.value = try function.exactConstant(kind, left.bits, 0) }
-          if (left.value == none()) {
-            // This way can load the value itself, at no more cost than the block had. Outside stack
-            // slots that mostly keeps one more value in a register across a loop.
+          search.budget = MOST_PASSED
+          values[p] = try joins.atEnd(function, graph, &mut search, preds[p], block)
+          if (values[p] != values[0]) { same = false }
+          if (values[p] == none()) {
             unknown++
-            if (!outside || unknown > 2 || place.form != BaseForm.Slot) { whole = false }
-          } else if (function.isBits(left.value)) { constants++ }
-          try values.push(left.value)
+            if (!outside || unknown > 2 || preds.len < 2) { whole = false }
+            else if (place.form != BaseForm.Slot) { whole = joins.isRare(preds[p]) }
+          }
+        }
+        if (!whole || unknown == preds.len) { continue }
+        const one := same && !isAwaited(values[0])
+        // Whether some way that is not unlikely brings the value in a register.
+        held := false
+        decides := onlyDecides(function, block)
+        for (m: usize = 0; m <= search.count; m++) {
+          const ways := m == search.count ? preds : graph.predecessorsOf(search.merged[m].block)
+          if (m < search.count && !onlyDecides(function, search.merged[m].block)) { decides = false }
+          for (p: usize = 0; p < ways.len; p++) {
+            const passed := m == search.count ? values[p] : search.merged[m].passed[p]
+            if (passed == none() || isAwaited(passed)) { continue }
+            if (function.isBits(passed)) { constants++ }
+            else if (!joins.onlyTested(function, passed) && !joins.isRare(ways[p])) { held = true }
+          }
         }
         // Loads on some ways pay when another way brings a constant to test.
-        if (!whole || (unknown > 0 && constants == 0)) { continue }
+        if (unknown > 0 && constants == 0 && place.form == BaseForm.Slot) { continue }
+        // A test reads memory as cheaply as a register, and a constant to test would first need one.
+        // It pays when threading can take its way past the block.
+        if (!one && place.form != BaseForm.Slot && !(constants > 0 && decides)
+          && (joins.onlyTested(function, inst.result) || (endsWithTest(function, block, inst.result) && (constants > 0 || !held)))) { continue }
+        for (m: usize = 0; m < search.count; m++) {
+          const into := search.merged[m].block
+          const ways := graph.predecessorsOf(into)
+          for (p: usize = 0; p < ways.len; p++) {
+            const passed := search.merged[m].passed[p]
+            if (isAwaited(passed)) { search.merged[m].passed[p] = search.merged[@cast<usize>(none() - 1 - passed)].parameter }
+          }
+          search.merged[m].parameter = try passIn(function, into, kind, ways, search.merged[m].passed[..])
+        }
+        for (p: usize = 0; p < preds.len; p++) {
+          if (isAwaited(values[p])) { values[p] = search.merged[@cast<usize>(none() - 1 - values[p])].parameter }
+        }
+        if (same) {
+          _ := try function.replaceAllUses(inst.result, values[0])
+          function.remove(id)
+          changed = true
+          continue
+        }
         split := false
         const reload := Operation.Load { .offset = ahead, .alignment = alignment, .isVolatile = false }
         for (p: usize = 0; p < preds.len; p++) {
-          if (values.asSlice()[p] != none()) { continue }
+          if (values[p] != none()) { continue }
           operands: [1]u64 = { address }
           from := preds[p]
           if (function.block(from).exit != BlockExit.Jump) {
@@ -6092,24 +6291,16 @@ pub fn forwardIntoJoins(function: &mut SsaFunction, graph: &SsaGraph) -> Result<
             continue
           }
           const end := function.block(from).instructions.len()
-          values.asMutSlice()[p] = try function.insertInstruction(from, end, reload, kind, operands[..], inst.place)
+          values[p] = try function.insertInstruction(from, end, reload, kind, operands[..], inst.place)
         }
-        const passed := try function.addParameter(block, kind)
-        for (p: usize = 0; p < preds.len; p++) {
-          // A predecessor is listed once for each of its edges here, one after another.
-          if (values.asSlice()[p] == none() || (p > 0 && preds[p] == preds[p - 1])) { continue }
-          const edges := function.block(preds[p]).edges.len()
-          for (e: usize = 0; e < edges; e++) {
-            if (function.block(preds[p]).edges.asSlice()[e].block == block) {
-              try function.appendArgument(preds[p], e, values.asSlice()[p])
-            }
-          }
-        }
+        const passed := try passIn(function, block, kind, preds, values[..])
         _ := try function.replaceAllUses(inst.result, passed)
         function.remove(id)
         changed = true
-        // `preds` no longer lists every way in.
-        if (split) { break }
+        if (split) {
+          try joins.split.push(block)
+          break
+        }
         continue
       }
       break
@@ -8583,5 +8774,57 @@ test "backend.ssa_memory.forwardIntoJoins passes a tag that one way knows and re
     for (i := 0usize; i < ids.len; i++) {
       if let Operation.Load { .. } = f.instructionRef(ids[i]).operation { expectTrue(f.instructionRef(ids[i]).removed) }
     }
+  }
+}
+
+test "backend.ssa_memory.forwardIntoJoins keeps a field past a cold call and hands it to a later block" {
+  a := testAlloc()
+  // 0: only the way through an unlikely call lost the field. 1: that way is not unlikely. 2: the
+  // other way may have written the field. 3: both ways write it and a block after the join reads it.
+  for (variant: usize = 0; variant < 4; variant++) {
+    f := expectOk(SsaFunction.make(a, "keep", 64))
+    const word := Kind.integer(32)
+    f.setResult(word)
+    const object := expectOk(f.argument(Kind.address(64)))
+    const other := expectOk(f.argument(Kind.address(64)))
+    for (b: usize = 0; b < 6; b++) { _ := expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const zero := expectOk(f.integer(32, 0))
+    const field := expectOk(f.load(word, object, 8, 4))
+    const set := expectOk(f.compare(Predicate.Ne, field, zero))
+    _ := expectOk(f.branchExpecting(set, 1, 2, variant == 1 ? expectNeither : expectNot))
+    f.startBlock(1)
+    if (variant == 3) { _ := expectOk(f.store(zero, object, 8, 4)) } else {
+      passed: [1]u64 = { object }
+      _ := expectOk(f.call("cold", passed[..], Kind.unit()))
+    }
+    _ := expectOk(f.jump(3))
+    f.startBlock(2)
+    const more := expectOk(f.binary(Binary.Add, field, field))
+    if (variant == 2) { _ := expectOk(f.store(zero, other, 0, 4)) }
+    if (variant == 3) { _ := expectOk(f.store(more, object, 8, 4)) }
+    _ := expectOk(f.jump(3))
+    f.startBlock(3)
+    again := zero
+    _ := expectOk(f.store(field, object, 16, 4))
+    if (variant != 3) { again = expectOk(f.load(word, object, 8, 4)) }
+    const unset := expectOk(f.compare(Predicate.Eq, field, zero))
+    _ := expectOk(f.branchIf(unset, 4, 5))
+    f.startBlock(4)
+    if (variant == 3) { again = expectOk(f.load(word, object, 8, 4)) }
+    const sum := expectOk(f.binary(Binary.Add, again, field))
+    _ := expectOk(f.ret(sum))
+    f.startBlock(5)
+    _ := expectOk(f.ret(zero))
+    _ := expectOk(f.finish())
+    const graph := expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(forwardIntoJoins(&mut f, &graph)) == (variant == 0 || variant == 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The unlikely block loads the field after its call.
+    expectEqual(f.block(3).parameters.len(), variant == 0 || variant == 3 ? 1usize : 0usize)
+    loads: usize = 0
+    const listed := f.block(1).instructions.asSlice()
+    for (i: usize = 0; i < listed.len; i++) { if let Operation.Load { .. } = f.instructionRef(listed[i]).operation { loads++ } }
+    expectEqual(loads, variant == 0 ? 1usize : 0usize)
   }
 }
