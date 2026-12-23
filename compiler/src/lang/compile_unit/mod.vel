@@ -34,6 +34,7 @@ import backend.ssa_data { DataObject, DataPointer, LoweredFunction }
 import backend.ssa_equal_bytes as ssa_equal_bytes
 import backend.ssa_word_copies as ssa_word_copies
 import backend.ssa_function {
+  copyOfPlace,
   AbiExtension,
   Binary,
   BlockExit,
@@ -61,6 +62,7 @@ import backend.ssa_legalize as ssa_legalize
 import backend.ssa_memory { alignSlots, forgetAligned }
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_always as ssa_always
+import backend.ssa_always { CopiedCall, InlineBody }
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_unroll as ssa_unroll
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
@@ -115,6 +117,7 @@ import lang.diag {
   WarningPolicy,
 }
 import lang.dwarf_emit as DwarfEmit
+import lang.dwarf_emit { CopiedBody }
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
 import c.loc as Loc
@@ -623,42 +626,90 @@ fn bodyBaseLine(unitChunks: &[u32], bodyRec: &FunctionBodyRecord, chunkPool: &Ch
   return (first < locs.len) ? locs[first].line : 0
 }
 
+fn rebasedPlace(place: u64, baseInstance: u32, baseLine: u32, copyLines: &[u32], toRelative: bool) -> u64 {
+  if (place == 0) { return 0 }
+  const baseTag := (@cast<u64>(baseInstance) + 1u64) & 0xFFFFu64
+  tag := place >> 48
+  line := (place >> 24) & 0xFFFFFFu64
+  const copy := copyOfPlace(place)
+  moved := false
+  base := @cast<u64>(baseLine)
+  if (copy != ~0usize) {
+    moved = copy < copyLines.len
+    if (moved) { base = @cast<u64>(copyLines[copy]) }
+  } else if (toRelative) {
+    tag = (tag - baseTag) & 0xFFFFu64
+    moved = tag == 0
+  } else {
+    moved = tag == 0
+    tag = (tag + baseTag) & 0xFFFFu64
+  }
+  if (moved) { line = (toRelative ? line - base : line + base) & 0xFFFFFFu64 }
+  return (tag << 48) | (line << 24) | (place & 0xFFFFFFu64)
+}
+
+// How the cached form of a function's copies names the body that was copied.
+fn bodyNameHash(symbol: &[u8]) -> u64 { return ContentHash.of(symbol).low }
+
+// Appends what a cached body keeps about `copies`: how many numbers follow its own places, and
+// for each copy the body it is of, where the call was, and the places of its locals.
+fn storeCopies(places: &mut Vec<i32>, copies: &[CopiedBody], names: &[u64], baseInstance: u32, baseLine: u32, copyLines: &[u32]) -> Result<bool, AllocError> {
+  const before := places.len()
+  for (i := 0usize; i < copies.len; i++) {
+    const call := rebasedPlace(copies[i].call, baseInstance, baseLine, copyLines, true)
+    words: [2]u64 = { names[i], call }
+    for (w := 0usize; w < 2; w++) {
+      try places.push(@cast<i32>(@cast<u32>(words[w] & 0xFFFFFFFFu64)))
+      try places.push(@cast<i32>(@cast<u32>(words[w] >> 32)))
+    }
+    const own := copies[i].places.asSlice()
+    try places.push(@cast<i32>(own.len))
+    for (k := 0usize; k < own.len; k++) { try places.push(own[k]) }
+  }
+  try places.push(@cast<i32>(places.len() - before))
+  return .Ok(true)
+}
+
+// Reads what `storeCopies` wrote after a function's own places in `cached`. Answers how many of
+// those there are. The bodies' first lines go to `copyLines`.
+fn loadCopies(a: AllocRef, cached: &[i32], specs: &[EmitFunctionSpec], bodyRecs: &[FunctionBodyRecord], unitChunks: &[u32], chunkPool: &ChunkPool,
+  baseInstance: u32, baseLine: u32, copies: &mut Vec<CopiedBody>, copyLines: &mut Vec<u32>) -> Result<usize, AllocError> {
+  if (cached.len == 0) { return .Ok(0) }
+  const last := cached.len - 1
+  const own := last - @cast<usize>(cached[last])
+  at := own
+  while (at < last) {
+    words: [2]u64 = {}
+    for (w := 0usize; w < 2; w++) {
+      words[w] = @cast<u64>(@cast<u32>(cached[at + 2 * w])) | (@cast<u64>(@cast<u32>(cached[at + 2 * w + 1])) << 32)
+    }
+    const count := @cast<usize>(cached[at + 4])
+    at += 5
+    body := 0usize
+    for (i := 0usize; i < specs.len; i++) { if (bodyNameHash(specs[i].linkSymbol.asBytes()) == words[0]) { body = specs[i].bodyIndex } }
+    places := try Vec<i32>.withCapacity(a, count)
+    for (k := 0usize; k < count; k++) { try places.push(cached[at + k]) }
+    at += count
+    // A call is in the function itself or in a copy that comes before.
+    const call := rebasedPlace(words[1], baseInstance, baseLine, copyLines.asSlice(), false)
+    try copies.push(CopiedBody { .body = body, .call = call, .places = places })
+    try copyLines.push(bodyBaseLine(unitChunks, &bodyRecs[body], chunkPool))
+  }
+  return .Ok(own)
+}
+
 /// Moves the line table places of `frag`'s functions between their absolute form, `(chunk
 /// instance + 1) << 48 | line << 24 | column`, and the form a cached body keeps: the instance
 /// relative to the body's first chunk instance, and a line of that first instance relative to
-/// `baseLine`. A body reused where lines above it changed then still names the right lines.
-fn rebasePlaces(frag: &mut X86Fragment, baseInstance: u32, baseLine: u32, toRelative: bool) {
-  baseTag := (@cast<u64>(baseInstance) + 1u64) & 0xFFFFu64
-  base := @cast<u64>(baseLine)
+/// `baseLine`. A body reused where lines above it changed then still names the right lines. A place
+/// in a copied body has a line relative to the one in `copyLines` for the copy.
+fn rebasePlaces(frag: &mut X86Fragment, baseInstance: u32, baseLine: u32, copyLines: &[u32], toRelative: bool) {
   fns := frag.functions.asMutSlice()
-  fi: usize = 0
-  while (fi < fns.len) {
+  for (fi := 0usize; fi < fns.len; fi++) {
     pairs := fns[fi].locations.asMutSlice()
-    pi: usize = 1
-    while (pi < pairs.len) {
-      place := pairs[pi]
-      if (place != 0) {
-        tag := place >> 48
-        line := (place >> 24) & 0xFFFFFFu64
-        column := place & 0xFFFFFFu64
-        newTag := tag
-        newLine := line
-        if (toRelative) {
-          newTag = (tag - baseTag) & 0xFFFFu64
-          if (newTag == 0) {
-            newLine = (line - base) & 0xFFFFFFu64
-          }
-        } else {
-          newTag = (tag + baseTag) & 0xFFFFu64
-          if (tag == 0) {
-            newLine = (line + base) & 0xFFFFFFu64
-          }
-        }
-        pairs[pi] = (newTag << 48) | (newLine << 24) | column
-      }
-      pi = pi + 2
+    for (pi := 1usize; pi < pairs.len; pi += 2) {
+      pairs[pi] = rebasedPlace(pairs[pi], baseInstance, baseLine, copyLines, toRelative)
     }
-    fi = fi + 1
   }
 }
 
@@ -3163,7 +3214,9 @@ fn runPrepare(worker: WorkerContext) -> bool {
 
 struct LowerInputs<'a> {
   // Bodies that take the place of calls in an unoptimized build.
-  always: &'a [SsaFunction],
+  always: &'a [InlineBody],
+  // Stop before anything is copied or optimized.
+  raw: bool,
   debugImports: &'a [u8],
   alloc: AllocRef,
   whole: bool,
@@ -3249,7 +3302,9 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
   }
   _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
   lowered.copied.clear()
-  const spliced := try ssa_always.inlineInto(&mut lowered.function, ctx.always, &mut lowered.copied)
+  lowered.calls.clear()
+  if (ctx.raw) { return .Ok(true) }
+  const spliced := try ssa_always.inlineInto(&mut lowered.function, ctx.always, &mut lowered.copied, &mut lowered.calls)
   if (spliced) {
     _ := try ssa_verification.verify(a, &lowered.function, "always inlined calls")
   }
@@ -3322,13 +3377,33 @@ owned struct AlwaysOrigins {
   copied: Vec<Vec<u32>>,
 }
 
-// The functions marked `always_inline` whose calls an unoptimized build replaces, prepared. With
-// debug information those are only the library's: a program's own can be stepped into. `origins`
-// tells where they come from.
+// The largest body, in tokens, of a function whose calls an unoptimized build replaces unasked.
+const MOST_HELPER_TOKENS: u32 = 160
+
+// Whether `decl` and `rec` define a small function with vectors.
+fn isVectorHelper(target: &CTarget, sess: &DeclSession, decl: &TypedDecl, rec: &FunctionBodyRecord) -> bool {
+  return sess.velEnabled && rec.bodyRange.tokenCount <= MOST_HELPER_TOKENS && LS.hasVectorEntry(decl, &sess.types, target)
+}
+
+// Whether LLVM itself replaces the calls, which then keep the places of what is copied.
+fn leftToLlvm(cfg: &UnitCodegenConfig) -> bool { return cfg.emitDebug && cfg.backend == UnitBackend.Llvm }
+
+// Whether an unoptimized build replaces calls of the function that `decl` and `rec` define: it is
+// marked `always_inline`, or it is a small one with vectors, which a call would send through memory
+// as every vector register belongs to the callee.
+fn isCopied(cfg: &UnitCodegenConfig, target: &CTarget, sess: &DeclSession, decl: &TypedDecl, rec: &FunctionBodyRecord) -> bool {
+  if (decl.isNoInline || !inlinesAlways(cfg, target)) { return false }
+  if (decl.isAlwaysInline) { return true }
+  return !leftToLlvm(cfg) && isVectorHelper(target, sess, decl, rec)
+}
+
+// The functions whose calls an unoptimized build replaces, prepared. With debug information only
+// the library's own are optimized: a program's can be stepped into. `origins` tells where they
+// come from.
 fn alwaysBodies<'a>(ctx: &LowerInputs<'a>, unitFacts: &mut Vec<LS.LinkFact>, skipped: &Skipped,
-  origins: &mut AlwaysOrigins) -> Result<Vec<SsaFunction>, AllocError> {
+  origins: &mut AlwaysOrigins) -> Result<Vec<InlineBody>, AllocError> {
   const a := ctx.alloc
-  bodies := Vec<SsaFunction>.new(a)
+  bodies := Vec<InlineBody>.new(a)
   if (!inlinesAlways(ctx.cfg, ctx.target)) { return .Ok(bodies) }
   const decls := ctx.parsed.typed.decls.asSlice()
   // The copies belong to the line of their call and keep nothing for the debugger.
@@ -3338,17 +3413,25 @@ fn alwaysBodies<'a>(ctx: &LowerInputs<'a>, unitFacts: &mut Vec<LS.LinkFact>, ski
   copy.cfg = &plain
   copy.whole = true
   copy.lines = false
+  stepped := *ctx
+  stepped.raw = true
   dump := ByteBuf.new(a)
   for (i := 0usize; i < ctx.specs.len; i++) {
     const fs := &ctx.specs[i]
     const decl := &decls[@cast<usize>(ctx.bodies[fs.bodyIndex].declId)]
-    if (!decl.isAlwaysInline || decl.isNoInline || ctx.bodies[fs.bodyIndex].errorCount != 0) { continue }
-    if (ctx.cfg.emitDebug && !fromLibrary(ctx.declSess, ctx.parsed.typed.bodies.at(fs.bodyIndex).monoTemplateIdx)) { continue }
+    const rec := ctx.parsed.typed.bodies.at(fs.bodyIndex)
+    if (ctx.bodies[fs.bodyIndex].errorCount != 0 || !isCopied(ctx.cfg, ctx.target, ctx.declSess, decl, rec)) { continue }
+    const keeps := ctx.cfg.emitDebug && !fromLibrary(ctx.declSess, rec.monoTemplateIdx)
+    // LLVM gets no copies with places of their own.
+    if (keeps && (ctx.whole || !ctx.isX86Linux)) { continue }
     body := try LS.emptyBody(a, ctx.target)
-    _ := try lowerOne(&copy, fs, unitFacts, &mut body, false, &mut dump, skipped)
+    _ := try lowerOne(keeps ? &stepped : &copy, fs, unitFacts, &mut body, false, &mut dump, skipped)
     // Data of its own stays with the function itself.
     if (body.localObjects.len() != 0) { continue }
-    try bodies.push(replace(&mut body.function, try SsaFunction.new(a, "", 64)))
+    try bodies.push(InlineBody {
+      .function = replace(&mut body.function, try SsaFunction.new(a, "", 64)), .keeps = keeps,
+      .slots = replace(&mut body.localSlots, Vec<usize>.new(a)), .calls = Vec<CopiedCall>.new(a),
+    })
     try origins.bodyIndex.push(fs.bodyIndex)
   }
   _ := try ssa_always.finish(&mut bodies, &mut origins.copied, skipped)
@@ -3549,10 +3632,10 @@ fn emitUnitWhole<'a>(
   candSyms := try Vec<ByteBuf>.withCapacity(a, cfg.enableInline ? needed : 0)
   candNames := Vec<u32>.new(a)
   unitFacts := try LS.linkFactsOf(a, decls)
-  const noAlways: &[SsaFunction] = { .ptr = nullptr, .len = 0 }
+  const noAlways: &[InlineBody] = { .ptr = nullptr, .len = 0 }
   const noNames := LinkDigests.empty(a)
   inputs: LowerInputs = {
-    .known = &noNames, .always = noAlways, .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
+    .known = &noNames, .always = noAlways, .raw = false, .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
@@ -3611,6 +3694,13 @@ fn emitUnitWhole<'a>(
         hint = InlineHint.Always
       } else if (declInline) {
         hint = InlineHint.Hint
+      }
+      if (leftToLlvm(cfg) && inlinesAlways(cfg, target)) {
+        const body := &bodyRecs[fs.bodyIndex]
+        const decl := &decls[@cast<usize>(bodies[fs.bodyIndex].declId)]
+        if ((attributes & attributeNoInline) == 0 && !decl.isNoInline && isVectorHelper(target, declSess, decl, body)) {
+          lowered.function.cAttributes = attributes | attributeAlwaysInline
+        }
       }
       // A generic destructor may be called on every exit from many
       // functions. Keep one copy of its body when eliding the glue call.
@@ -4576,8 +4666,8 @@ fn parseBodiesWithCache<'a>(
       for (i := 0usize; i < parsed.typed.bodies.len(); i++) {
         const rec := parsed.typed.bodies.at(i)
         const decl := parsed.typed.decls.at(@cast<usize>(rec.declId))
-        if (!decl.isAlwaysInline || rec.monoTemplateIdx != NO_MONO_TEMPLATE) { continue }
-        const tokens := computeBodyTokensDigest(unit.chunks.asSlice(), rec, declSess, chunkPool, embedPool, idents, false)
+        if (rec.monoTemplateIdx != NO_MONO_TEMPLATE || !isCopied(cfg, target, declSess, decl, rec)) { continue }
+        const tokens := computeBodyTokensDigest(unit.chunks.asSlice(), rec, declSess, chunkPool, embedPool, idents, cfg.emitDebug && !wholeUnit)
         fStream.append(idents.spelling(decl.name))
         fStream.appendWord(tokens.high, 8)
         fStream.appendWord(tokens.low, 8)
@@ -4676,7 +4766,7 @@ fn parseBodiesWithCache<'a>(
     }
     parsedHit := U32_MAX
     // Code of its own can come from the cache while calls of it still need the body to copy.
-    const copied := inlinesAlways(cfg, target) && fDecl.isAlwaysInline && !fDecl.isNoInline
+    const copied := isCopied(cfg, target, declSess, &fDecl, &bodyRecs[bi])
     if (cfg.emitDebug || copied) {
       match frontLookup {
         BodyLookupResult.Hit { entryIdx } => {
@@ -4861,6 +4951,7 @@ fn emitSingleDirectBodyMiss<'a>(
   x86Frag: &mut X86Fragment,
   localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
+  copiedBodies: &mut Vec<Vec<CopiedBody>>,
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   a := inputs.alloc
@@ -4891,6 +4982,7 @@ fn emitSingleDirectBodyMiss<'a>(
   singleX86 := X86Fragment.new(a)
   localDataTemplates := Vec<LocalDataTemplate>.new(a)
   storedPlaces := Vec<i32>.new(a)
+  copyLines := Vec<u32>.new(a)
   reads := (bodyCache.discardTemplates && !cfg.emitSeenTable) ? BodyReadSet.empty(a)
   : try collectBodyReads(a, body, bodyRec, unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents, declSess, inputs.known)
   if (!bodyCache.discardTemplates) {
@@ -4964,6 +5056,28 @@ fn emitSingleDirectBodyMiss<'a>(
         try localPlaces.push(Vec<i32>.new(a))
       }
       localPlaces.asMutSlice()[bIdx] = places
+      const calls := lowered.calls.asSlice()
+      copies := try Vec<CopiedBody>.withCapacity(a, calls.len)
+      names := try Vec<u64>.withCapacity(a, calls.len)
+      for (c := 0usize; c < calls.len; c++) {
+        const from := *origins.bodyIndex.at(@cast<usize>(calls[c].body))
+        its := try Vec<i32>.withCapacity(a, calls[c].slots.len())
+        for (k := 0usize; k < calls[c].slots.len(); k++) {
+          const slot := *calls[c].slots.at(k)
+          try its.push(slot < offsets.len ? offsets[slot] : 0)
+        }
+        try copies.push(CopiedBody { .body = from, .call = calls[c].call, .places = its })
+        try copyLines.push(bodyBaseLine(unit.chunks.asSlice(), parsed.typed.bodies.at(from), chunks))
+        for (s := 0usize; s < inputs.specs.len; s++) {
+          if (inputs.specs[s].bodyIndex == from) {
+            try names.push(bodyNameHash(inputs.specs[s].linkSymbol.asBytes()))
+            break
+          }
+        }
+      }
+      _ := try storeCopies(&mut storedPlaces, copies.asSlice(), names.asSlice(), baseInstance, baseLine, copyLines.asSlice())
+      while (copiedBodies.len() <= bIdx) { try copiedBodies.push(Vec<CopiedBody>.new(a)) }
+      copiedBodies.asMutSlice()[bIdx] = copies
     }
     match emitRes {
       .Ok(emitted) => { _ := try singleX86.functions.push(emitted) },
@@ -5007,9 +5121,9 @@ fn emitSingleDirectBodyMiss<'a>(
       if (isAarch64) {
         encodedBody = try singleA64.encode()
       } else if (cfg.emitDebug) {
-        rebasePlaces(&mut singleX86, baseInstance, baseLine, true)
+        rebasePlaces(&mut singleX86, baseInstance, baseLine, copyLines.asSlice(), true)
         encodedBody = try singleX86.encode()
-        rebasePlaces(&mut singleX86, baseInstance, baseLine, false)
+        rebasePlaces(&mut singleX86, baseInstance, baseLine, copyLines.asSlice(), false)
       } else {
         encodedBody = try singleX86.encode()
       }
@@ -5097,6 +5211,7 @@ fn emitUnitDirectBodies<'a>(
   x86Frag: &mut X86Fragment,
   localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
+  copiedBodies: &mut Vec<Vec<CopiedBody>>,
   errorDetail: &mut ByteBuf,
   links: &LinkDigests,
 ) -> Result<bool, AllocError> {
@@ -5117,9 +5232,9 @@ fn emitUnitDirectBodies<'a>(
       try imports.pushBytes(dependencyAt(deps, j).inlineBodies.asBytes())
     }
   }
-  const noAlways: &[SsaFunction] = { .ptr = nullptr, .len = 0 }
+  const noAlways: &[InlineBody] = { .ptr = nullptr, .len = 0 }
   inputs: LowerInputs = {
-    .known = links, .always = noAlways, .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
+    .known = links, .always = noAlways, .raw = false, .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
@@ -5184,14 +5299,15 @@ fn emitUnitDirectBodies<'a>(
         } else if (isX86Linux) {
           cachedFrag := try decodeX86(a, tmpl.codeBytes.asBytes())
           if (cfg.emitDebug) {
-            rebasePlaces(&mut cachedFrag, baseInstance, baseLine, false)
             cached := tmpl.localPlaces.asSlice()
-            places := try Vec<i32>.withCapacity(a, cached.len)
-            pl: usize = 0
-            while (pl < cached.len) {
-              try places.push(cached[pl])
-              pl = pl + 1
-            }
+            copies := Vec<CopiedBody>.new(a)
+            copyLines := Vec<u32>.new(a)
+            const own := try loadCopies(a, cached, fnSpecs, bodyRecs, unit.chunks.asSlice(), chunkPool, baseInstance, baseLine, &mut copies, &mut copyLines)
+            rebasePlaces(&mut cachedFrag, baseInstance, baseLine, copyLines.asSlice(), false)
+            places := try Vec<i32>.withCapacity(a, own)
+            for (pl := 0usize; pl < own; pl++) { try places.push(cached[pl]) }
+            while (copiedBodies.len() <= bIdx) { try copiedBodies.push(Vec<CopiedBody>.new(a)) }
+            copiedBodies.asMutSlice()[bIdx] = copies
             while (localPlaces.len() <= bIdx) {
               try localPlaces.push(Vec<i32>.new(a))
             }
@@ -5224,6 +5340,7 @@ fn emitUnitDirectBodies<'a>(
           x86Frag,
           localSymbols,
           localPlaces,
+          copiedBodies,
           errorDetail
         )
         if (bodyFailed) {
@@ -5274,6 +5391,7 @@ fn buildUnitDwarfIfNeeded(
   x86Frag: &X86Fragment,
   target: &CTarget,
   localPlaces: &[Vec<i32>],
+  copiedBodies: &[Vec<CopiedBody>],
 ) -> Result<DwarfUnit, AllocError> {
   mainFile := fileName
   instances := unit.positionMap.instances.asSlice()
@@ -5324,7 +5442,8 @@ fn buildUnitDwarfIfNeeded(
     target,
     &unit.positionMap,
     bodySymbols.asSlice(),
-    localPlaces
+    localPlaces,
+    copiedBodies
   )
 }
 
@@ -5615,6 +5734,7 @@ fn compileParsedUnit<'a>(
   _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, bodyCache, cacheHitIdx.asSlice(), &mut fnNeeded, &mut fnEmitAsLocal)
 
   localPlaces := Vec<Vec<i32>>.new(a)
+  copiedBodies := Vec<Vec<CopiedBody>>.new(a)
   emitFailed := false
   if (wholeUnit) {
     emitFailed = try emitUnitWhole(
@@ -5674,6 +5794,7 @@ fn compileParsedUnit<'a>(
       &mut x86Frag,
       &mut localSymbols,
       &mut localPlaces,
+      &mut copiedBodies,
       &mut errorDetail,
       &links
     )
@@ -5714,7 +5835,8 @@ fn compileParsedUnit<'a>(
       &a64Frag,
       &x86Frag,
       target,
-      localPlaces.asSlice()
+      localPlaces.asSlice(),
+      copiedBodies.asSlice()
     )
     dwarfUnit = .Some(du)
   }
