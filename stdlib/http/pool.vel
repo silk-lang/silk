@@ -5,7 +5,7 @@ import std.http.redirect
 import std.http.message as message { RequestReader, Destination }
 import std.collections { Vec, ByteBuf }
 pub import std.net { TcpStream }
-import std.net { TcpListener, Endpoint }
+import std.net { TcpListener, Endpoint, NetError }
 import std.time { Instant }
 import std.io { Reader, Writer, IoError }
 import std.text
@@ -13,6 +13,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 import std.thread
+import std.sync.atomic { AtomicUsize, Ordering }
 test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectStrEqual }
 
 pub owned struct Entry<T> {
@@ -21,6 +22,10 @@ pub owned struct Entry<T> {
   since: Instant,
   pub stream: T,
 }
+
+// An idle stream that rested longer than this is checked before it carries a
+// request. Below it the check could hardly notice more than the last read did.
+pub const RESTED_NS: u64 = 100000
 
 pub struct Limits {
   pub maxIdle: usize,
@@ -73,13 +78,55 @@ impl Route {
   }
 }
 
+/// The idle streams of a pool, oldest first. An implementation detail.
+pub owned struct Idle<T> {
+  entries: Vec<Entry<T>>,
+  idleMs: u64,
+  timeoutMs: i32,
+  silent: Option<*fn(&mut T, i32) -> bool>,
+}
+
+impl<T> Idle<T> {
+  fn expire(self: &mut Self) -> Instant {
+    now := Instant.now()
+    while (self.entries.len() > 0) {
+      idle := now.since(self.entries.asSlice()[0].since)
+      if (idle.asMs() < self.idleMs) break
+        _ := self.entries.remove(0)
+    }
+    return now
+  }
+
+  fn take(self: &mut Self, host: str, port: u16) -> Option<Entry<T>> {
+    if (self.entries.isEmpty()) return .None
+      now := self.expire()
+    i: usize = 0
+    while (i < self.entries.len()) {
+      entry := &self.entries.asSlice()[i]
+      if (entry.port != port || !text.eqIgnoreAsciiCase(entry.host.asStr(), host)) {
+        i++
+        continue
+      }
+      found := match self.entries.remove(i) { .Some(e) => e, .None => { return .None }, }
+      if (now.since(found.since).asNs() < RESTED_NS || self.quiet(&mut found.stream)) {
+        return .Some(found)
+      }
+    }
+    return .None
+  }
+
+  fn quiet(self: &Self, stream: &mut T) -> bool {
+    return match self.silent { .Some(check) => check(stream, self.timeoutMs), .None => true, }
+  }
+}
+
 pub owned struct Pool<T> {
   _a: AllocRef,
   _options: Options,
   _limits: Limits,
   _secure: bool,
   _connect: *fn(str, u16, i32) -> Result<T, HttpError>,
-  _entries: Vec<Entry<T>>,
+  _idle: Idle<T>,
   _route: Route,
 }
 
@@ -87,31 +134,18 @@ impl<T> Pool<T> {
   /// A secure connector must verify the peer certificate and host name.
   pub fn new(a: AllocRef, options: Options, limits: Limits, secure: bool,
     connect: *fn(str, u16, i32) -> Result<T, HttpError>) -> Self {
-    pool: Self = { a, options, limits, secure, connect, Vec<Entry<T>>.new(a), Route.new(a) }
+    idle: Idle<T> = { Vec<Entry<T>>.new(a), limits.idleMs, options.timeoutMs, .None }
+    pool: Self = { a, options, limits, secure, connect, idle, Route.new(a) }
     return pool
   }
 
-  pub fn idleCount(self: &Self) -> usize { return self._entries.len() }
-  pub fn clear(self: &mut Self) { self._entries.clear() }
+  /// Set how to tell that nothing has arrived on an idle stream, neither data
+  /// nor EOF, without waiting. The check receives the read timeout to restore.
+  /// A stream that fails it is dropped before anything is sent on it.
+  pub fn checkIdle(self: &mut Self, silent: *fn(&mut T, i32) -> bool) { self._idle.silent = .Some(silent) }
 
-  // These work on the entries alone, so an exchange can borrow the route.
-  fn expire(entries: &mut Vec<Entry<T>>, idleMs: u64) {
-    if (entries.len() == 0) return
-      now := Instant.now()
-    while (entries.len() > 0) {
-      idle := now.since(entries.asSlice()[0].since)
-      if (idle.asMs() < idleMs) break
-        _ := entries.remove(0)
-    }
-  }
-
-  fn take(entries: &mut Vec<Entry<T>>, host: str, port: u16) -> Option<Entry<T>> {
-    for (i: usize = 0; i < entries.len(); i++) {
-      entry := &entries.asSlice()[i]
-      if (entry.port == port && text.eqIgnoreAsciiCase(entry.host.asStr(), host)) return entries.remove(i)
-    }
-    return .None
-  }
+  pub fn idleCount(self: &Self) -> usize { return self._idle.entries.len() }
+  pub fn clear(self: &mut Self) { self._idle.entries.clear() }
 
   fn open(a: AllocRef, dial: *fn(str, u16, i32) -> Result<T, HttpError>, timeoutMs: i32, host: str, port: u16) -> Result<Entry<T>, HttpError> {
     name := match ByteBuf.fromStr(a, host) {
@@ -122,12 +156,11 @@ impl<T> Pool<T> {
     return .Ok(entry)
   }
 
-  pub fn prune(self: &mut Self) { Self.expire(&mut self._entries, self._limits.idleMs) }
+  pub fn prune(self: &mut Self) { _ := self._idle.expire() }
 
   /// Remove an idle entry or dial a new one. The caller owns this entry.
   pub fn acquire(self: &mut Self, host: str, port: u16) -> Result<Entry<T>, HttpError> {
-    self.prune()
-    return match Self.take(&mut self._entries, host, port) {
+    return match self._idle.take(host, port) {
       .Some(entry) => .Ok(entry),
       .None => Self.open(self._a, self._connect, self._options.timeoutMs, host, port),
     }
@@ -149,9 +182,8 @@ impl<T> Pool<T> {
       try self._route.select(address, self._secure)
     request := try self._route._to.request(method, fields)
     cache := self._limits.maxIdle > 0 && self._limits.idleMs > 0
-    Self.expire(&mut self._entries, self._limits.idleMs)
     // Cache only a fully framed response. A failed exchange drops its stream.
-    entry := match Self.take(&mut self._entries, self._route._host.asStr(), self._route._port) {
+    entry := match self._idle.take(self._route._host.asStr(), self._route._port) {
       .Some(idle) => idle,
       .None => try Self.open(self._a, self._connect, self._options.timeoutMs, self._route._host.asStr(), self._route._port),
     }
@@ -159,10 +191,10 @@ impl<T> Pool<T> {
     try message.readResponseInto(response, self._route._buffer.asMutBytes(), &mut entry.stream, self._options.maxBody,
       text.eq(method, "HEAD"))
     if (!cache || !response.allowsReuse()) return .Ok(true)
-      if (self._entries.len() == self._limits.maxIdle) { _ := self._entries.remove(0) }
+      if (self._idle.entries.len() == self._limits.maxIdle) { _ := self._idle.entries.remove(0) }
     entry.since = Instant.now()
     // Retention is best effort. Never turn a completed exchange into a retry.
-    _ := self._entries.push(entry)
+    _ := self._idle.entries.push(entry)
     return .Ok(true)
   }
 
@@ -198,12 +230,22 @@ impl<T> Pool<T> {
   }
 }
 
+fn silent(stream: &mut TcpStream, timeoutMs: i32) -> bool {
+  byte: [1]u8 = {}
+  stream.setReadTimeoutMs(0)
+  result := stream.read(byte[..])
+  stream.setReadTimeoutMs(timeoutMs)
+  return match result { .Err(e) => e == NetError.Timeout, .Ok(_) => false, }
+}
+
 fn connect(host: str, port: u16, timeout: i32) -> Result<TcpStream, HttpError> {
   return http.dialExclusive(host, port, timeout)
 }
 
 pub fn plain(a: AllocRef, options: Options, limits: Limits) -> Pool<TcpStream> {
-  return Pool<TcpStream>.new(a, options, limits, false, connect)
+  pool := Pool<TcpStream>.new(a, options, limits, false, connect)
+  pool.checkIdle(silent)
+  return pool
 }
 
 fn twoRequests(listener: TcpListener) -> i32 {
@@ -283,4 +325,50 @@ test "std.http.pool separates ports, evicts the oldest and never replays stale r
   fields: [1]Header = {}
   expectEqual(expectErr(pool.request("POST", "http://A:80/x", fields[..0], "update")), HttpError.Incomplete)
   expectEqual(pool.idleCount(), 0usize)
+}
+
+// Answers one request on each of three connections. It leaves the first with
+// an unsolicited response and closes the second, and counts both faults.
+owned struct Fickle { listener: TcpListener, faults: *const AtomicUsize }
+unsafe impl Send for Fickle {}
+fn fickle(peer: Fickle) -> i32 {
+  sys := SystemAllocator.new()
+  first: Option<TcpStream> = .None
+  for (i: usize = 0; i < 3; i++) {
+    stream := match peer.listener.acceptTimeoutMs(5000) {
+      .Ok(maybe) => match maybe { .Some(s) => s, .None => { return 1 }, },
+      .Err(_) => { return 2 },
+    }
+    stream.setReadTimeoutMs(5000)
+    if let .Err(_) = message.readRequest(sys.syncAllocRef().asAllocRef(), &mut stream, 8) { return 3 }
+    fields: [1]Header = {}
+    if let .Err(_) = message.sendResponse(&mut stream, 200, "OK", fields[..0], "good", false, true) { return 4 }
+    if (i == 0) {
+      if let .Err(_) = stream.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil") { return 5 }
+      first = .Some(stream)
+    } else {
+      stream.close()
+    }
+    _ := unsafe { (*peer.faults).fetchAdd(1, Ordering.Release) }
+  }
+  return 0
+}
+
+test "std.http.pool sends nothing on an idle connection that received data or was closed" {
+  sys := SystemAllocator.new()
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 4))
+  address := expectOk(ByteBuf.fromStr(testAlloc(), "http://127.0.0.1:"))
+  _ := expectOk(address.pushU64(@cast<u64>(expectOk(listener.localAddress()).port)))
+  faults := AtomicUsize.new(0)
+  peer: Fickle = { listener, &faults }
+  worker := expectOk(thread.spawnWith<Fickle, i32>(sys.syncAllocRef(), peer, fickle))
+  client := plain(testAlloc(), Options.defaults(), Limits.defaults())
+  for (i: usize = 0; i < 3; i++) {
+    response := expectOk(client.get(address.asStr()))
+    expectStrEqual(response.body(), "good")
+    while (faults.load(Ordering.Acquire) == i) thread.sleepMs(1)
+    // Let the connection rest, or it would not be checked.
+      thread.sleepMs(1)
+  }
+  expectEqual(expectOk(worker.join()), 0)
 }
