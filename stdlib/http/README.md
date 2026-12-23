@@ -165,16 +165,55 @@ Pass disjoint input, output and message storage for the life of the session. The
 
 `send` splits text and binary messages according to its final argument. It sends control payloads in one frame. `next()` returns complete messages and individual controls, replying automatically to Ping and Close. To close locally, call `send(Opcode.Close, "", 125)` and keep reading until Close or an error. Drop the session on error. Dropping releases the transport without sending additional frames.
 
+`queue` frames a message like `send` but leaves it in the output buffer while it fits, so several messages share one write. `flush` sends what is queued. `next()` also sends it before it has to wait for the peer. `echo` queues the payload of the latest event without a copy in the caller. `stream()` gives access to the transport for its timeouts and address.
+
+One read can deliver many frames into the input buffer. A payload that is at least as long as the input buffer goes straight into message storage. Buffers of 4 to 16 KiB suit small messages. A larger output buffer reduces the number of writes for large client messages, which are masked in it.
+
+### Buffered server
+
+Use [std.http.websocket_server](websocket_server.vel) to run the same `Session` on an accepted stream. Keep one `Duplex` from the first byte, because the read that completes the request may already contain frames.
+
+```vel
+import std.http.websocket_server as ws { Duplex, Opcode }
+import std.net { TcpStream }
+import std.text
+
+fn serve(stream: TcpStream) -> Result<bool, ws.WebSocketError> {
+  input: [4096]u8 = {}
+  output: [4096]u8 = {}
+  message: [65536]u8 = {}
+  scratch: [8192]u8 = {}
+  io := Duplex.new(input[..], output[..])
+  {
+    request := try ws.readRequest(&mut io, &mut stream, scratch[..])
+    // Check the origin, credentials and route here.
+    if (!text.eq(request.target, "/chat")) return .Err(.InvalidHandshake)
+      try ws.accept(&mut io, &mut stream, &request, "")
+  }
+  session := ws.open(stream, io, message[..])
+  while (true) {
+    event := try session.next()
+    if (event.opcode == Opcode.Close) return .Ok(true)
+      if (event.opcode == Opcode.Text) try session.echo(Opcode.Text, 65536)
+  }
+  return .Ok(false)
+}
+```
+
+Set read and write timeouts on the stream before the first read. `accept` checks the request before it writes, so a caller can still send an HTTP error after `InvalidHandshake` or `Unsupported`. Its last argument names a selected protocol, usually the result of `selectProtocol`. Each session serves one connection and blocks its thread.
+
 ### Stream helpers
 
 Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades, single frames and fragmented messages. Name the local role in every call.
 
 1. The client calls `writeClientUpgrade`, retains the key, calls `readUpgrade` with `Role.Client` and checks `verifyServerUpgrade`.
 2. The server calls `readUpgrade` with `Role.Server`, checks origin, path and authorization, and calls `writeServerUpgrade`. The upgrade helper reads exactly the head. Prefer a buffered reader and continue reading from that same reader.
-3. `writeFrame` generates an OS-random mask for every client frame. `readFrame` writes into caller storage and returns the opcode and decoded length. Consume only that prefix. Handle ping, pong and close in application code. Close the transport after any frame error or failed upgrade.
+3. `writeFrame` generates an OS-random mask for every client frame and sends a small frame, header included, in one write. `readFrame` writes into caller storage and returns the opcode and decoded length. Consume only that prefix. Handle ping, pong and close in application code. Close the transport after any frame error or failed upgrade.
 
 For fragmented messages use `Receiver.new(role, storage)`. Each `receiver.next(reader)` returns one complete text or binary message or a control event. Read `receiver.payload()` before the next call. A ping or pong can interrupt a fragmented message and uses separate storage. The receiver checks text after reassembly so UTF-8 scalars can cross frames. Close and all errors terminate the receiver. Supply a maximum message size via the storage slice and set a deadline for the full exchange.
 
-Use `writeMessage(writer, role, opcode, data, maxPayload)` to split text or binary data into frames. Each client fragment gets a fresh mask. Use `writeFrame` for controls. Application code manages ping replies and the close handshake. No extensions are supported.
+`receiver.receive(&mut duplex, reader)` does the same through a persistent `std.io.buffered.Duplex`, which may read ahead into later frames. Without a blocking stream, pass the bytes that arrived to `receiver.push(bytes, &mut used)`. It performs no I/O and accepts input that is split anywhere. It returns an event and the count of bytes it consumed, or `None` when it needs the bytes that follow.
+
+Use `writeMessage(writer, role, opcode, data, maxPayload)` to split text or binary data into frames. Each client fragment gets a fresh mask. For repeated messages keep one `Sender.new(role)` per connection. `sender.queue(&mut duplex, writer, opcode, data, maxPayload)` appends frames to the output buffer and `sender.flush` sends them. A sender draws up to 64 masks from the OS at a time and erases each one as it is used. Never share a sender between connections or between processes after a fork. Use `writeFrame` for controls. Application code manages ping replies and the close handshake. No extensions are supported.
 
 To negotiate a subprotocol, call `writeClientUpgradeWithProtocols` and `verifyServerProtocol` with the same list. On the server, `selectProtocol(request, supported)` returns the index of the first local preference the peer offered. Pass that name to `writeServerUpgradeWithProtocol`. If the result is `None`, decline the upgrade or proceed with no selection via `writeServerUpgrade`. Protocol names are case-sensitive HTTP tokens. Offer at most 32 unique names totaling at most 4096 bytes.
