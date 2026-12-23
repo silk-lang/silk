@@ -24,11 +24,11 @@ For a byte stream, call `Client.connect(socket, host)`. The client verifies the 
 
 ### Contexts and sessions kept between connections
 
-Reading a CA bundle costs far more than a handshake, so the process keeps up to 16 client contexts. A context serves only connections with the same CA file or default trust paths, the same `SSL_CERT_FILE` and `SSL_CERT_DIR` values, and the same client identity paths. Each connection checks the device, inode, size, mode and timestamps of those files and directories before reuse. Any difference reloads everything. Files changed within the last two seconds are always read again. A context is also discarded five minutes after loading, which bounds changes that metadata does not show, such as editing a certificate in place inside a CA directory.
+Reading a CA bundle costs far more than a handshake, so the process keeps up to 16 client contexts. A context serves only connections with the same CA file or default trust paths, the same `SSL_CERT_FILE` and `SSL_CERT_DIR` values, and the same client identity paths. Each connection checks the device, inode, size, mode and timestamps of those files and directories before reuse. Any difference reloads everything. Files changed within the last two seconds are always read again. No context serves new connections for longer than five minutes after loading, which bounds changes that metadata does not show, such as editing a certificate in place inside a CA directory.
 
 Clients resume earlier sessions with servers that offer them, which skips the certificate exchange. A session is reused only under the same context, host, port and protocol list. Before reuse the client checks the certificate of the original handshake again for the host name and for expiry. A session never outlives its context, so the full chain is verified at least every five minutes for each peer. TLS 1.3 tickets are used once. `stream.resumed()` reports resumption, and `peerSha256` still returns the original certificate. Set `ClientOptions.fullHandshake` to require fresh verification and keep no session, for example to avoid linking two connections.
 
-Cached contexts hold client private keys in memory. Call `clearClientCache()` to release them and all sessions, for example before dropping privileges. Open streams keep working.
+Cached contexts hold client private keys in memory. Each new client connection, whatever its configuration, releases all contexts older than five minutes. Nothing does so in the background, so a process that opens no further TLS connections keeps its contexts and keys. Call `clearClientCache()` to release them and all sessions at once, for example after the last connection or before dropping privileges. Open streams keep working.
 
 ## Server
 
@@ -132,5 +132,7 @@ Chain validation authenticates certificates. Applications still decide which ide
 ## I/O and limits
 
 `Stream` names the same owned stream type as `Client`. Use the standard Reader and Writer interfaces or call `read` and `write` directly. Handle short transfers. One `write` accepts at most 1 MiB and returns once all accepted bytes have been passed to the socket. Each `write` produces at least one record, so gather small pieces first. A zero-byte read for a nonempty buffer requires peer close notification. Call `shutdown` to send a close notification. Drop releases the underlying socket without blocking, even on handshake failure. Discard a failed stream, including on timeout.
+
+Check a connection that has been idle with `silent()` before you send a new request on it. It never waits. It returns false if data, close notification, the end of the TCP stream or a failure has arrived. Session tickets do not count and are kept for later connections. Data that it finds can still be read.
 
 The binding currently has one identity per server context and no revocation checking or automatic certificate rotation. It has not undergone independent security review.
