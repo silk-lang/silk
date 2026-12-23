@@ -2,7 +2,7 @@
 
 Import `std.tls` or `std.http.https` and link OpenSSL 3 using `-lssl -lcrypto`. Supply a library search path if OpenSSL is outside the platform defaults. Only consumers importing these modules need those libraries. OpenSSL handles TLS. Vel handles the socket, certificate policy and client session reuse.
 
-Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. A timeout applies to an individual TCP operation. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both endpoints require TLS 1.2 or newer and disable renegotiation.
+Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. The read timeout covers one whole `read`, also while the peer sends only records without data. In a handshake it applies to each read from the socket, and once to everything after the first 128 KiB. The write timeout always applies to each write to it. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both endpoints require TLS 1.2 or newer and disable renegotiation.
 
 ## Client
 
@@ -95,8 +95,8 @@ fn drain(stream: &mut Stream, take: fn(&[u8])) -> Result<Transfer, TlsError> {
 ```
 
 - `advance` returns `Done` once the handshake and all verification are complete. Until then `negotiatedProtocol` returns `None` and `peerSha256` an error. Transfers complete the handshake first, so calling `advance` is only necessary to learn the protocol before them.
-- One readiness event can deliver several records. Read until `WantsRead`. To stop earlier, check `buffered()`, which is true while input that was taken from the socket is still unread. `pending()` counts the bytes that are already decrypted.
-- `tryWrite` returns `Done(n)` for the bytes that have left the stream. The next write must continue with the bytes after them and may add more. They can come from another address, but must not change, since part of them may already be encrypted and sent. `tryShutdown` returns `Truncated` until such a write is complete.
+- One readiness event can deliver several records. Read until `WantsRead`. One call takes little more than one record from the socket, so a flood of records without data cannot keep it busy. `WantsRead` can therefore leave input in the socket. Use level-triggered readiness, since an edge-triggered event would not come again. To stop earlier, check `buffered()`, which is true while input that was taken from the socket is still unread. `pending()` counts the bytes that are already decrypted.
+- `tryWrite` returns `Done(n)` for the bytes that have left the stream. The next write must continue with the bytes after them and may add more. They can come from another address, but must not change, since the stream may already have encrypted the next record and sent a part of it. It keeps the rest, so reading can go on while a write is blocked, also when the peer changes its keys. `tryShutdown` returns `Truncated` until such a write is complete.
 - `Closed` means that the peer sent close notification. The end of the TCP stream without it is the error `Truncated`. Every error is final.
 
 Blocking calls work on the same stream and wait for the socket as usual.
@@ -133,6 +133,6 @@ Chain validation authenticates certificates. Applications still decide which ide
 
 `Stream` names the same owned stream type as `Client`. Use the standard Reader and Writer interfaces or call `read` and `write` directly. Handle short transfers. One `write` accepts at most 1 MiB and returns once all accepted bytes have been passed to the socket. Each `write` produces at least one record, so gather small pieces first. A zero-byte read for a nonempty buffer requires peer close notification. Call `shutdown` to send a close notification. Drop releases the underlying socket without blocking, even on handshake failure. Discard a failed stream, including on timeout.
 
-Check a connection that has been idle with `silent()` before you send a new request on it. It never waits. It returns false if data, close notification, the end of the TCP stream or a failure has arrived. Session tickets do not count and are kept for later connections. Data that it finds can still be read.
+Check a connection that has been idle with `silent()` before you send a new request on it. It never waits. It returns false if data, close notification, the end of the TCP stream or a failure has arrived, or more input than one call takes from the socket. Session tickets do not count and are kept for later connections. Data that it finds can still be read.
 
 The binding currently has one identity per server context and no revocation checking or automatic certificate rotation. It has not undergone independent security review.
