@@ -270,7 +270,7 @@ The same handler answers HTTP/2 requests. `request.header("Host")` finds the aut
 - Responses that wait for the peer may hold 4 MiB of copied or owned bodies per connection, not counting the largest one. Beyond that, further requests of the connection wait. `sendStatic` and `sendShared` bodies do not count.
 - `writeMs` applies to each response that the peer pauses, and `bodyMs` to the unfinished request bodies of a connection together. Afterwards the server resets those streams with `CANCEL` and serves the others on. While other responses advance, it first sends a PING, and the paused response gets another `writeMs` from the answer on: a slow peer may still be reading what came before.
 - The server closes the connection if after such a reset the peer takes no body bytes for another `writeMs` and sends none, or if the socket itself takes nothing for `writeMs`.
-- Before the server closes a connection after `idleMs`, `maxRequests` or a stop, it asks with a PING whether the peer has read everything. It waits as long as the peer takes or reads some of it within each `writeMs`. If the answer took more than 2 seconds, `idleMs` starts again.
+- Before the server closes a connection after `idleMs`, `maxRequests` or a stop, it asks with a PING whether the peer has read everything. It waits as long as the peer takes or reads some of it within each `writeMs`. `idleMs` starts with the answer.
 - Other frames, such as PING, never extend a deadline. A few bytes of credit do not either.
 
 ### TLS on the event loop
@@ -294,7 +294,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 - `run`, `runWorkers`, `runSockets` and `runSocketWorkers` work as in `Server`. All connections of the listener are TLS connections. For cleartext as well, bind a second `Server` and run it on its own thread.
 - Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets run over HTTP/1.1 (`wss://`).
-- `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection. When many clients open connections at once, requests on established connections go first. The handler does not see it. A stop drops connections that are still in their handshake or have not begun it.
+- `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection, and the handler does not see it. When many clients open connections at once, requests on established connections go first. A stop drops connections that are still in their handshake or have not begun it.
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
 - An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. Choose `maxConnections` so that this fits into your memory.
