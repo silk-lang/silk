@@ -14,6 +14,8 @@ import std.mem.allocator { AllocRef }
 import std.mem.ops
 import std.text
 import std.time { Instant }
+test import std.net { UdpSocket }
+test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectTrue }
 
 pub const MS: u64 = 1000000
 pub const NEVER: u64 = 0xffffffffffffffff
@@ -23,6 +25,14 @@ pub const RESOLVED_NS: u64 = 5000000000
 pub const UNRESOLVED_NS: u64 = 1000000000
 // A request buffer above this size does not stay with its slot.
 pub const KEEP_WIRE: usize = 65536
+// Reads in a row from one connection while others may be ready too.
+pub const ROUNDS: usize = 8
+// For what one wait reports: how long requests that are already late may read
+// beyond that, and by how much next may exceed the time that it was given.
+pub const EXTRA_NS: u64 = 250000000
+pub const PATIENCE_NS: u64 = 10000000
+// Times that an idle connection may ask for attention.
+pub const STIRS: u32 = 16
 
 pub struct Limits {
   /// Connections to one host and port. Further requests to it wait in line.
@@ -127,6 +137,27 @@ impl Rings {
     self.insertAfter(ring, at)
   }
 
+  /// Move everything in one ring to another one, which is empty.
+  pub fn shift(self: &mut Self, ring: u32, to: u32) {
+    nodes := self._nodes.asMutSlice()
+    first := nodes[ring].next
+    if (first == ring) return
+      last := nodes[ring].prev
+    nodes[to].next = first
+    nodes[first].prev = to
+    nodes[to].prev = last
+    nodes[last].next = to
+    nodes[ring].next = ring
+    nodes[ring].prev = ring
+  }
+
+  pub fn last(self: &Self, ring: u32) -> Option<usize> {
+    nodes := self._nodes.asSlice()
+    prev := nodes[ring].prev
+    if (prev == ring) return .None
+      return .Some(@cast<usize>(nodes[prev].owner))
+  }
+
   pub fn first(self: &Self, ring: u32) -> Option<usize> {
     nodes := self._nodes.asSlice()
     next := nodes[ring].next
@@ -145,6 +176,8 @@ pub owned struct Exchange {
   host: usize,
   conn: usize,
   token: u64,
+  // Counts the requests in the order of submission.
+  serial: u64,
   deadline: u64,
   // The part of the request that was not sent at once.
   wire: ByteBuf,
@@ -164,9 +197,14 @@ pub owned struct Conn<T> {
   turn: u32,
   host: usize,
   exchange: usize,
-  // The next address to try.
+  // How many addresses there are to try, and the next one.
+  count: usize,
   address: usize,
+  // The latest request when this connection was begun.
+  serial: u64,
   sent: usize,
+  // Events since it became idle.
+  stirred: u32,
   // The end of a connection attempt, or the start of idleness.
   when: u64,
   socket: T,
@@ -177,6 +215,9 @@ pub owned struct Conn<T> {
   byAge: u32,
   // Among the idle connections of the host, latest first.
   inHost: u32,
+  // What the host had when this connection was begun. A later lookup, which may
+  // return fewer addresses, does not concern it.
+  addresses: [MAX_ADDRESSES]Endpoint,
 }
 
 pub owned struct Host {
@@ -187,7 +228,7 @@ pub owned struct Host {
   waiting: usize,
   idle: u32,
   line: u32,
-  // The time of the last lookup, and its error if there are no addresses.
+  // When the last lookup ended, and its error if there are no addresses.
   resolved: u64,
   error: HttpError,
   count: usize,
@@ -249,13 +290,24 @@ pub owned struct Engine<T> {
   _failed: u32,
   _attempts: u32,
   _rested: u32,
+  // Connections with input at hand, and those whose turn it is.
   _ahead: u32,
+  _turns: u32,
   _pending: usize,
   _idle: usize,
+  _serial: u64,
   // When the latest wait began, and how many of its events were handled.
-  _looked: u64,
+  _began: u64,
   _events: usize,
   _nextEvent: usize,
+  // Time that late requests took beyond their share since then.
+  _extra: u64,
+  // A round of waits goes on until everything that was ready when it began
+  // has been reported. When this one began, and its events up to now.
+  _round: u64,
+  _reported: usize,
+  // Whatever arrived before this time has been reported.
+  _looked: u64,
   _make: *fn() -> T,
   // Stays closed. Requests that have to wait are formatted through it.
   _closed: T,
@@ -276,13 +328,13 @@ impl<T: Transport> Engine<T> {
     buffer := ByteBuf.new(a)
     if let .Err(_) = buffer.pushRepeated(0, message.REQUEST_BUFFER) { return .Err(.OutOfMemory) }
     rings: Rings = { Vec<Node>.new(a) }
-    ends: [7]u32 = {}
-    for (i: usize = 0; i < 7; i++) ends[i] = try rings.add(0)
+    ends: [8]u32 = {}
+    for (i: usize = 0; i < 8; i++) ends[i] = try rings.add(0)
       if (limits.perHost == 0) limits.perHost = 1
       multi: Self = {
       a, limits, poller, Route.new(a), buffer, Vec<Host>.new(a), Vec<u64>.new(a), 0, Vec<Conn<T>>.new(a),
-      Vec<Exchange>.new(a), rings, ends[0], ends[1], ends[2], ends[3], ends[4], ends[5], ends[6], 0, 0, 0, 0, 0,
-      make, make(), trust
+      Vec<Exchange>.new(a), rings, ends[0], ends[1], ends[2], ends[3], ends[4], ends[5], ends[6], ends[7],
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make, make(), trust
     }
     return .Ok(multi)
   }
@@ -397,30 +449,37 @@ impl<T: Transport> Engine<T> {
         },
         .None => {},
       }
+      c: usize = 0
       if (self._nextEvent < self._events) {
         key := self._poller.key(self._nextEvent)
         self._nextEvent++
-        c := @cast<usize>(key & 0xffffffff)
-        if (self._conns.at(c).turn == @cast<u32>(key >> 32) && self.advance(c, done)) return true
-          continue
+        c = @cast<usize>(key & 0xffffffff)
+        if (self._conns.at(c).turn != @cast<u32>(key >> 32)) continue
+      } else {
+        match self._rings.first(self._turns) {
+          .Some(i) => {
+            c = i
+            self._rings.remove(self._conns.at(c).byAge)
+          },
+          .None => {
+            if (self._pending == 0) return false
+              if (self.expire()) continue
+              now := Instant.now().ns
+            if (until == 0) until = after(now, waitMs)
+              if (looked && now >= until) return false
+              self.wait(now, until)
+            looked = true
+            continue
+          },
+        }
       }
-      if (self._pending == 0) return false
-        if (self.expire()) continue
+      if (self.advance(c, done)) return true
+        if (waitMs < 0 || !self._closed.secure()) continue
+      // A hostile peer can make every step expensive. The other events stay
+      // for the next call.
         now := Instant.now().ns
       if (until == 0) until = after(now, waitMs)
-        if (looked && now >= until) return false
-        self.wait(now, until)
-      looked = true
-      if (!self._closed.secure()) continue
-      // One connection at a time, so that input at hand on some cannot keep
-      // the events of the others waiting.
-        match self._rings.first(self._ahead) {
-        .Some(c) => {
-          self._rings.remove(self._conns.at(c).byAge)
-          if (self.advance(c, done)) return true
-        },
-        .None => {},
-      }
+        if (now >= until + PATIENCE_NS) return false
     }
     return false
   }
@@ -443,23 +502,37 @@ impl<T: Transport> Engine<T> {
       left := until > now ? (until - now + MS - 1) / MS : 0
       ms = left < 0x7fffffff ? @cast<i32>(left) : 0x7fffffff
     }
-    self._looked = now
+    if (self._reported == 0) self._round = now
+      self._began = now
+    self._extra = 0
     self._events = self._poller.wait(ms)
     self._nextEvent = 0
+    // The poller takes turns, so each connection comes up in as many events as
+    // there are connections. Without that bound a steady load would put off
+    // the timeouts.
+    self._reported += self._events
+    more := self._poller.more()
+    if (!more || self._reported >= self._conns.len()) {
+      self._looked = more ? self._round : now
+      self._reported = 0
+    }
+    if (self._closed.secure()) self._rings.shift(self._ahead, self._turns)
     // An idle connection has nothing to say, apart from messages of the
-    // transport itself. Close it before a request that the caller submits
-    // between two events could go out on it.
-    for (i: usize = 0; i < self._events; i++) {
+    // transport itself. Close it, or mark it for a check, before a request
+    // that the caller submits between two events could go out on it.
+      for (i: usize = 0; i < self._events; i++) {
       key := self._poller.key(i)
       c := @cast<usize>(key & 0xffffffff)
       conn := &mut self._conns.asMutSlice()[c]
-      if (conn.phase == Phase.Idle && conn.turn == @cast<u32>(key >> 32) && !conn.socket.quiet()) self.close(c)
+      if (conn.phase != Phase.Idle || conn.turn != @cast<u32>(key >> 32)) continue
+        conn.stirred++
+      if (!conn.socket.secure()) self.close(c)
     }
   }
 
-  // Fail what was already late when the latest wait began. That wait has
-  // reported what arrived earlier, so a caller that stays away for long does
-  // not lose a response that was there in time. True if a request failed.
+  // Fail what was already late at a time whose events have all been handled. A
+  // caller that stays away for long does not lose a response that was there in
+  // time. True if a request failed.
   fn expire(self: &mut Self) -> bool {
     while (true) {
       c := match self._rings.first(self._attempts) { .Some(i) => i, .None => { break }, }
@@ -508,7 +581,10 @@ impl<T: Transport> Engine<T> {
     host := &mut self._hosts.asMutSlice()[spare]
     host.name = label
     host.port = port
+    // Nothing that belongs to the former host may remain.
     host.resolved = 0
+    host.count = 0
+    host.error = .ResolveFailed
     self._hashes.asMutSlice()[spare] = key
     self._lastHost = spare
     return .Ok(spare)
@@ -520,18 +596,29 @@ impl<T: Transport> Engine<T> {
     return host.port == port && text.eqIgnoreAsciiCase(host.name.asStr(), name)
   }
 
-  // Look the host up unless a recent answer is at hand.
-  fn resolve(self: &mut Self, h: usize, now: u64) -> Result<bool, HttpError> {
+  // Look the host up unless a recent answer is at hand. That can take long, so
+  // now is brought up to date.
+  fn resolve(self: &mut Self, h: usize, now: &mut u64) -> Result<bool, HttpError> {
     host := &mut self._hosts.asMutSlice()[h]
     lasts := host.count == 0 ? UNRESOLVED_NS : RESOLVED_NS
-    if (host.resolved == 0 || now - host.resolved > lasts) {
-      host.resolved = now
+    if (host.resolved == 0 || *now - host.resolved > lasts) {
       host.count = match net.resolve(host.name.asStr(), host.port, host.addresses[..]) {
         .Ok(n) => n,
         .Err(e) => {
           host.error = e == NetError.InvalidHost ? .InvalidHost : .ResolveFailed
           0usize
         },
+      }
+      host.resolved = Instant.now().ns
+      spent := host.resolved - *now
+      *now = host.resolved
+      // No attempt could go on meanwhile. The same delay for all of them keeps
+      // their order.
+      if (spent > MS) {
+        for (c: usize = 0; c < self._conns.len(); c++) {
+          conn := &mut self._conns.asMutSlice()[c]
+          if (conn.phase == Phase.Connecting && conn.when != NEVER) conn.when += spent
+        }
       }
     }
     if (host.count == 0) return .Err(host.error)
@@ -543,8 +630,11 @@ impl<T: Transport> Engine<T> {
     while (true) {
       host := &self._hosts.asSlice()[h]
       if (host.waiting <= host.connecting || host.open >= self._limits.perHost) return
-        if let .Err(e) = self.resolve(h, now) {
-        while (self.failFirst(h, e)) {}
+        if let .Err(e) = self.resolve(h, &mut now) {
+        // The attempts under way have their addresses already.
+        while (host.waiting > host.connecting) {
+          match self._rings.last(host.line) { .Some(x) => self.fail(x, e), .None => { return }, }
+        }
         return
       }
       c := match self.newConn(h) {
@@ -571,7 +661,7 @@ impl<T: Transport> Engine<T> {
     x := match self._rings.first(self._spareExchanges) { .Some(i) => i, .None => self._exchanges.len(), }
     if (x == self._exchanges.len()) {
       fresh: Exchange = {
-        .Spare, false, .Incomplete, 0, 0, 0, 0, 0, ByteBuf.new(self._a), try self._rings.add(x), try self._rings.add(x)
+        .Spare, false, .Incomplete, 0, 0, 0, 0, 0, 0, ByteBuf.new(self._a), try self._rings.add(x), try self._rings.add(x)
       }
       if let .Err(_) = self._exchanges.push(fresh) { return .Err(.OutOfMemory) }
     }
@@ -580,6 +670,8 @@ impl<T: Transport> Engine<T> {
     ex.headOnly = headOnly
     ex.token = token
     ex.host = h
+    self._serial++
+    ex.serial = self._serial
     // The timeout is the same for all, so this order is the order of expiry.
     ex.deadline = after(now, self._limits.timeoutMs)
     self._rings.append(self._deadlines, ex.byAge)
@@ -624,8 +716,8 @@ impl<T: Transport> Engine<T> {
     c := match self._rings.first(self._spareConns) { .Some(i) => i, .None => self._conns.len(), }
     if (c == self._conns.len()) {
       fresh: Conn<T> = {
-        .Closed, .None, false, 0, 0, 0, 0, 0, 0, self._make(), Incoming.response(0, false), Message.new(self._a),
-        try self._rings.add(c), try self._rings.add(c)
+        .Closed, .None, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, self._make(), Incoming.response(0, false), Message.new(self._a),
+        try self._rings.add(c), try self._rings.add(c), {}
       }
       if let .Err(_) = self._conns.push(fresh) { return .Err(.OutOfMemory) }
     }
@@ -633,10 +725,13 @@ impl<T: Transport> Engine<T> {
     conn.phase = .Connecting
     conn.host = h
     conn.address = 0
+    conn.serial = self._serial
     conn.timedOut = false
     self._rings.remove(conn.byAge)
     host := &mut self._hosts.asMutSlice()[h]
-    host.open++
+    conn.count = host.count
+    for (i: usize = 0; i < host.count; i++) conn.addresses[i] = host.addresses[i]
+      host.open++
     host.connecting++
     return .Ok(c)
   }
@@ -672,6 +767,18 @@ impl<T: Transport> Engine<T> {
     return true
   }
 
+  // The peer cannot be used. That says nothing about a request which came after
+  // the attempt had begun, so such a request gets one of its own from grow.
+  fn giveUp(self: &mut Self, c: usize, error: HttpError) {
+    line := self._hosts.at(self._conns.at(c).host).line
+    serial := self._conns.at(c).serial
+    self.close(c)
+    match self._rings.first(line) {
+      .Some(x) => { if (self._exchanges.at(x).serial <= serial) self.fail(x, error) },
+      .None => {},
+    }
+  }
+
   // Start connecting to the next address that accepts an attempt. The oldest
   // request in line fails after the last one. False if no further connection
   // is possible for now.
@@ -680,14 +787,13 @@ impl<T: Transport> Engine<T> {
     while (true) {
       conn := &mut self._conns.asMutSlice()[c]
       host := &mut self._hosts.asMutSlice()[h]
-      if (conn.address == host.count) {
+      if (conn.address >= conn.count) {
         error: HttpError = conn.timedOut ? .Timeout : .ConnectFailed
         if (now - host.resolved > UNRESOLVED_NS) host.resolved = 0
-          self.close(c)
-        _ := self.failFirst(h, error)
+          self.giveUp(c, error)
         return true
       }
-      match conn.socket.start(host.addresses[conn.address]) {
+      match conn.socket.start(conn.addresses[conn.address]) {
         .Ok(_) => {},
         .Err(_) => {
           // Out of descriptors. Give up an idle one, or wait for another
@@ -769,8 +875,7 @@ impl<T: Transport> Engine<T> {
           return
         }
         // The peer was reached. Another address does not make it acceptable.
-        self.close(c)
-        _ := self.failFirst(h, e)
+        self.giveUp(c, e)
         self.grow(h, Instant.now().ns)
       },
     }
@@ -834,6 +939,7 @@ impl<T: Transport> Engine<T> {
     conn := &mut self._conns.asMutSlice()[c]
     conn.phase = .Idle
     conn.when = Instant.now().ns
+    conn.stirred = 0
     self._idle++
     self._rings.append(self._rested, conn.byAge)
     self._rings.prepend(self._hosts.at(conn.host).idle, conn.inHost)
@@ -843,7 +949,7 @@ impl<T: Transport> Engine<T> {
     while (true) {
       c := match self._rings.first(self._hosts.at(h).idle) { .Some(i) => i, .None => { return .None }, }
       conn := &mut self._conns.asMutSlice()[c]
-      if ((now - conn.when < RESTED_NS && !conn.socket.buffered()) || conn.socket.silent()) {
+      if ((now - conn.when < RESTED_NS && conn.stirred == 0 && !conn.socket.buffered()) || conn.socket.silent()) {
         self._rings.remove(conn.inHost)
         self._rings.remove(conn.byAge)
         self._idle--
@@ -873,9 +979,9 @@ impl<T: Transport> Engine<T> {
     match conn.phase {
       .Closed => { return false },
       .Idle => {
-        // This event is older than the idleness. A secure transport went
-        // through all input since, and anything newer is reported again.
-        if (!conn.socket.secure()) self.close(c)
+        // Without a mark the event is older than the idleness. A secure
+        // transport went through all input since.
+        if (!conn.socket.secure() || conn.stirred > STIRS || (conn.stirred != 0 && !conn.socket.quiet())) self.close(c)
           return false
       },
       .Connecting => {
@@ -910,15 +1016,24 @@ impl<T: Transport> Engine<T> {
   fn receive(self: &mut Self, c: usize) -> Result<bool, HttpError> {
     conn := &mut self._conns.asMutSlice()[c]
     buffer := self._buffer.asMutBytes()
-    // A full read suggests more. Stop at some point for the others' sake.
-    for (round: usize = 0; round < 8; round++) {
+    late := self._exchanges.at(conn.exchange).deadline <= self._began
+    since: u64 = 0
+    // A full read suggests more. Stop at some point for the others' sake. A
+    // late request will not come up again, so it takes what is there.
+    for (round: usize = 0; round < ROUNDS || late; round++) {
+      if (round >= ROUNDS) {
+        now := Instant.now().ns
+        if (since != 0) self._extra += now - since
+          since = now
+        if (self._extra > EXTRA_NS) break
+      }
       n: usize = 0
       room := buffer[..conn.incoming.portion(&conn.response, buffer.len)]
       if (conn.incoming.direct(room.len)) {
         n = match conn.socket.receive(&mut conn.incoming, &mut conn.response) {
           .Ok(got) => got,
           .Err(e) => {
-            if (conn.socket.dry()) return .Ok(false)
+            if (e == HttpError.IoFailed && conn.socket.dry()) return .Ok(false)
               return .Err(e)
           },
         }
@@ -956,4 +1071,89 @@ impl<T: Transport> Engine<T> {
     if (reuse) self.serve(c)
       else self.close(c)
   }
+}
+
+static if (Build.isTest) {
+  // Port 1 refuses. Any other peer answers byte by byte, once ready is set. The
+  // datagram socket behind it is always writable.
+  owned struct Fake {
+    socket: Option<UdpSocket>,
+    port: u16,
+    starts: usize,
+    ready: bool,
+    at: usize,
+  }
+
+  const ANSWER: str = "HTTP/1.1 204 No Content\r\n\r\n"
+
+  impl Fake {
+    fn none() -> Self {
+      fake: Self = { .None, 0, 0, false, 0 }
+      return fake
+    }
+  }
+
+  impl Transport for Fake {
+    fn secure(self: &Self) -> bool { return true }
+    fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError> {
+      self.socket = .Some(expectOk(UdpSocket.bind(Endpoint.loopback(0))))
+      self.port = ep.port
+      self.starts++
+      return .Ok(true)
+    }
+    fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError> {
+      return self.port == 1 ? .Err(.ConnectFailed) : .Ok(.None)
+    }
+    fn fd(self: &Self) -> i32 { return match &self.socket { .Some(s) => s.fd(), .None => -1, } }
+    fn isOpen(self: &Self) -> bool { return self.fd() >= 0 }
+    fn close(self: &mut Self) { self.socket = .None }
+    fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> { return .Ok(data.len) }
+    fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+      if (!self.buffered()) return .Err(.WouldBlock)
+        buf[0] = ANSWER[self.at]
+      self.at++
+      return .Ok(1)
+    }
+    fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError> { return .Err(.IoFailed) }
+    fn dry(self: &Self) -> bool { return true }
+    fn wants(self: &Self, unsent: bool) -> Interest { return .Both }
+    fn buffered(self: &Self) -> bool { return self.ready && self.at < ANSWER.len }
+    fn quiet(self: &mut Self) -> bool { return true }
+    fn silent(self: &mut Self) -> bool { return true }
+  }
+}
+
+test "std.http.multi keeps an attempt to its own lookup and request, and late callers get every response" {
+  limits := Limits.defaults()
+  limits.perHost = 1
+  narrow := expectOk(Engine<Fake>.over(testAlloc(), limits, Fake.none, Trust.none(testAlloc())))
+  done := Completion.new(testAlloc())
+  first := expectOk(narrow.get("https://127.0.0.1:1/", 1))
+  _ := expectOk(narrow.get("https://127.0.0.1:1/", 2))
+  expectTrue(narrow.cancel(first))
+  // As if a later lookup had failed while the first attempt goes on. Request 2
+  // needs an attempt of its own, and that has no address.
+  narrow._hosts.asMutSlice()[0].count = 0
+  expectTrue(narrow.next(&mut done, -1))
+  expectEqual(done.token, 2u64)
+  expectEqual(expectErr(done.head()), HttpError.ResolveFailed)
+  expectEqual(narrow._conns.at(0).socket.starts, 1usize)
+
+  // More responses than one wait reports, each in more pieces than one turn
+  // takes, for a caller who comes back after the timeouts.
+  count: usize = 130
+  limits.perHost = count
+  wide := expectOk(Engine<Fake>.over(testAlloc(), limits, Fake.none, Trust.none(testAlloc())))
+  for (i: usize = 0; i < count; i++) _ := expectOk(wide.get("https://127.0.0.1:2/", 0))
+    while (wide._hosts.at(0).waiting != 0) expectTrue(!wide.next(&mut done, 0))
+    now := Instant.now().ns
+  for (i: usize = 0; i < count; i++) {
+    wide._conns.asMutSlice()[i].socket.ready = true
+    wide._exchanges.asMutSlice()[i].deadline = now
+  }
+  for (i: usize = 0; i < count; i++) {
+    expectTrue(wide.next(&mut done, -1))
+    expectEqual(expectOk(done.head()).status, 204u16)
+  }
+  expectEqual(wide.pending(), 0usize)
 }
