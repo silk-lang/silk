@@ -104,7 +104,7 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 
 ### Event loops
 
-`tryReceive(&mut event)` never waits. It returns true with an event, or false once it has written and read everything it can. Only then wait for the socket. It works over a `TcpStream` and over TLS streams, whose handshake can be complete or still to be done after `Client.begin` or `Server.begin`. `tryReceiveView` leaves DATA to `payload()` like `receiveView`. Wait for exactly the directions that `wantsRead()` and `wantsWrite()` name. Ask them again after every call that sends, also one made outside the loop. `wantsRead()` is false while the session holds the peer back and after the end of the input, when the socket would stay readable. The loop sets the deadlines, since no timeouts apply. Calls that send never wait here either. Use `queueShutdown(code)` instead of `shutdown`, and go on until `pending()` is zero and `wantsWrite()` is false. During a TLS handshake output can wait for the socket to become readable.
+`tryReceive(&mut event)` never waits. It returns true with an event, or false once it can do no more without waiting. Only then wait for the socket. It works over a `TcpStream` and over TLS streams, whose handshake can be complete or still to be done after `Client.begin` or `Server.begin`. `tryReceiveView` leaves DATA to `payload()` like `receiveView`. Wait for exactly the directions that `wantsRead()` and `wantsWrite()` name. Ask them again after every call that sends, also one made outside the loop. `wantsRead()` is false while the session holds the peer back and after the end of the input, when the socket would stay readable. The loop sets the deadlines, since no timeouts apply. Calls that send never wait here either. Use `queueShutdown(code)` instead of `shutdown`, and go on until `pending()` is zero and `wantsWrite()` is false. During a TLS handshake output can wait for the socket to become readable.
 
 ```vel
 import std.http.http2 { Session, Event, Http2Error }
@@ -124,7 +124,7 @@ fn drive(session: &mut Session<TcpStream>, event: &mut Event) -> Result<bool, Ht
 }
 ```
 
-Over TLS the descriptor is `session.transport().socket().fd()`. Do not wait for a socket on the strength of `ready()` alone. It covers complete frames that the session has buffered, but a TLS stream can hold further input that the socket no longer announces. A loop that polls and then calls `receive` must flush and find both `ready()` and `transport().buffered()` false first.
+Over TLS the descriptor is `session.transport().socket().fd()`. Use level-triggered readiness there. One call takes a bounded amount from the socket, so `tryReceive` can return false with input left in it, which an edge-triggered event would not announce again. Do not wait for a socket on the strength of `ready()` alone. It covers complete frames that the session has buffered, but a TLS stream can hold further input that the socket no longer announces. A loop that polls and then calls `receive` must flush and find both `ready()` and `transport().buffered()` false first.
 
 ### Other I/O arrangements
 
