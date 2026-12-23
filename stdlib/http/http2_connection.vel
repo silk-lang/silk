@@ -134,6 +134,7 @@ struct Stream {
   local: Direction,
   remote: Direction,
   head: bool,
+  start: u64, // Position of a request in the output of a BufferedConnection.
 }
 
 // Slot of a stream ID and the value in it: the position of the stream plus
@@ -918,6 +919,8 @@ const REPLY_LIMIT: usize = 262144
 // After writeLater() a server has no events while this much is queued, since
 // each can bring another response. DATA alone stays below it.
 const EVENT_LIMIT: usize = 98304
+// A TLS stream can hold one record of output, and send it, before it reports it.
+const RECORD: u64 = 16384
 
 fn errorCode(e: Http2Error) -> u32 {
   if (e == Http2Error.FlowControl) return 3
@@ -947,6 +950,9 @@ pub owned struct BufferedConnection {
   _replies: usize,
   _earlier: usize,
   _mark: usize,
+  // Output written so far, and the start of the latest request in it.
+  _written: u64,
+  _newest: u64,
 }
 
 impl BufferedConnection {
@@ -955,7 +961,7 @@ impl BufferedConnection {
     conn := try Connection.new(a, role, limits)
     if (limits.windowBytes > 65535) conn._credit = limits.windowBytes
       try conn.queueStart()
-    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, false, 0, 0, 0 }
+    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, false, false, false, 0, 0, 0, 0, 0 }
     return .Ok(state)
   }
 
@@ -992,7 +998,7 @@ impl BufferedConnection {
   }
 
   /// The queued bytes, for a transport without a Writer. Report to written()
-  /// how many of them it took.
+  /// how many of them it took before you pass on input that may answer them.
   [[gnu::always_inline]]
   pub fn unsent(self: &Self) -> &[u8] { return self._conn._out.asBytes()[self._sent..] }
 
@@ -1000,9 +1006,11 @@ impl BufferedConnection {
   pub fn written(self: &mut Self, count: usize) {
     rest := self.pending()
     if (count < rest) {
+      self._written += @cast<u64>(count)
       self.keep(count, rest - count)
       return
     }
+    self._written += @cast<u64>(rest)
     self._sent = 0
     self._mark = 0
     self._earlier = 0
@@ -1052,7 +1060,12 @@ impl BufferedConnection {
   /// Like Connection.open.
   pub fn open(self: &mut Self, w: &mut dyn Writer, fields: &[Field], end: bool) -> Result<u32, Http2Error> {
     try self.bound(w)
-    return self._conn.queueOpen(fields, end)
+    start := self._written + @cast<u64>(self.pending())
+    id := try self._conn.queueOpen(fields, end)
+    place := self._conn.find(id)
+    at(&mut self._conn._streams, place).start = start
+    self._newest = start
+    return .Ok(id)
   }
 
   /// Like Connection.sendHeaders.
@@ -1174,6 +1187,20 @@ impl BufferedConnection {
     }
   }
 
+  // A server that does not read can guess stream IDs. If it could end requests
+  // that are still queued here, each would make room for another one and the
+  // queue would grow without limit.
+  inline fn premature(self: &Self, h: FrameHeader) -> bool {
+    return self._newest > self._written + RECORD && self.unseen(h)
+  }
+
+  [[gnu::noinline]]
+  fn unseen(self: &Self, h: FrameHeader) -> bool {
+    if (h.kind != HEADERS && h.kind != DATA && h.kind != RST_STREAM && h.kind != WINDOW_UPDATE) return false
+      place := self._conn.find(h.stream)
+    return place.at != 0 && self._conn._streams.asSlice()[place.at - 1].start > self._written + RECORD
+  }
+
   fn advance(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> {
     if (!self._conn._preface) {
       if (self._in.unread().len < 24) return .Ok(false)
@@ -1186,6 +1213,7 @@ impl BufferedConnection {
     }
     // The peer sends work but does not read the replies (CVE-2019-9517).
     if (self._replies + self._earlier >= REPLY_LIMIT) return .Err(.Limit)
+      if (self.premature(h)) return .Err(.Protocol)
       queued := self._conn._out.len()
     // The payload follows the nine bytes of the header.
     try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
@@ -1575,7 +1603,9 @@ static if (Build.isTest) {
 
 test "HTTP/2 client events go on while its requests are queued and end when unread replies pile up" {
   a := testAlloc()
-  client := expectOk(BufferedConnection.new(a, Role.Client, Limits.defaults()))
+  limits := Limits.defaults()
+  limits.maxStreams = 200
+  client := expectOk(BufferedConnection.new(a, Role.Client, limits))
   client.writeLater()
   cookie := ByteBuf.new(a)
   expectOk(cookie.pushRepeated('~', 4000))
@@ -1591,13 +1621,14 @@ test "HTTP/2 client events go on while its requests are queued and end when unre
     expectEqual(expectOk(client.open(&mut io, request[..], true)), id)
     expectOk(appendFrame(&mut input, HEADERS, id == 1 ? 4 : 5, id, "\x88"))
   }
-  queued := client.pending()
-  expectTrue(queued > REPLY_LIMIT)
+  client.written(client.pending())
+  for (i: usize = 0; i < 100; i++) _ := expectOk(client.open(&mut io, request[..], true))
+    expectTrue(client.pending() > REPLY_LIMIT)
   event := Event.new(a)
-  // A server that waits for this client to read gets on, although it takes nothing.
+  // A server that waits for this client to read gets on, although it takes no more requests.
   feed(&mut client, input.asBytes())
   while (expectOk(client.next(&mut event))) {}
-  expectEqual(client.active(), 1usize)
+  expectEqual(client.active(), 101usize)
 
   // One byte of a message justifies the four PING frames after it.
   round := ByteBuf.new(a)
@@ -1626,4 +1657,36 @@ test "HTTP/2 client events go on while its requests are queued and end when unre
   }
   expectEqual(error, Http2Error.Limit)
   expectTrue(client.pending() < 50000 + REPLY_LIMIT + 100)
+}
+
+test "HTTP/2 clients end a connection that answers requests before they are sent" {
+  a := testAlloc()
+  cookie := ByteBuf.new(a)
+  expectOk(cookie.pushRepeated('~', 30000))
+  request: [5]Field = {
+    { ":method", "GET", false }, { ":scheme", "http", false }, { ":authority", "a", false }, { ":path", "/", false },
+    { "cookie", cookie.asStr(), true },
+  }
+  idle := ByteBuf.new(a)
+  io := ByteBufWriter.new(&mut idle)
+  kinds: [4]u8 = { HEADERS, DATA, RST_STREAM, WINDOW_UPDATE }
+  payloads: [4]str = { "\x88", "x", "\x00\x00\x00\x08", "\x00\x00\x00\x00" }
+  for (i: usize = 0; i < 4; i++) {
+    client := expectOk(BufferedConnection.new(a, Role.Client, Limits.defaults()))
+    _ := expectOk(client.open(&mut io, request[..], true))
+    _ := expectOk(client.open(&mut io, request[..], true))
+    input := ByteBuf.new(a)
+    expectOk(appendFrame(&mut input, SETTINGS, 0, 0, ""))
+    // An answer can come before the whole request has left.
+    expectOk(appendFrame(&mut input, HEADERS, 5, 1, "\x88"))
+    expectOk(appendFrame(&mut input, kinds[i], kinds[i] == HEADERS ? 5 : 0, 3, payloads[i]))
+    client.written(100)
+    feed(&mut client, input.asBytes())
+    event := Event.new(a)
+    expectTrue(expectOk(client.next(&mut event)) && expectOk(client.next(&mut event)) && event.endStream)
+    match client.next(&mut event) {
+      .Ok(_) => { expectTrue(false) },
+      .Err(e) => { expectEqual(e, Http2Error.Protocol) },
+    }
+  }
 }
