@@ -4,16 +4,17 @@
 // modules is an implementation detail.
 import std.http as http { Header, Head, HttpError, Message }
 import std.http.message as message { Incoming }
-import std.http.multi_socket { Socket, Transport, Trust, Poller, Interest }
+import std.http.multi_socket { Socket, Transport, Trust, Poller, Interest, hasDescriptors }
 import std.http.pool { Route, RESTED_NS }
 import std.net { Endpoint, NetError }
 import std.net as net
 import std.collections { Vec, ByteBuf }
 import std.io { Writer, IoError }
 import std.mem.allocator { AllocRef }
-import std.mem.ops
 import std.text
 import std.time { Instant }
+test import std.mem.arena as arena
+test import std.mem.system { SystemAllocator }
 test import std.net { UdpSocket }
 test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectTrue }
 
@@ -61,7 +62,7 @@ pub struct Ticket {
 }
 
 /// The outcome of one request. Pass the same value to every call of next to
-/// reuse its storage.
+/// reuse its storage. The client keeps no part of it, so either may go first.
 pub owned struct Completion {
   /// The value given to submit.
   pub token: u64,
@@ -71,6 +72,7 @@ pub owned struct Completion {
 }
 
 impl Completion {
+  /// The responses are copied unless this is the allocator of the client.
   pub fn new(a: AllocRef) -> Self {
     done: Self = { 0, .Some(HttpError.Incomplete), Message.new(a) }
     return done
@@ -602,12 +604,27 @@ impl<T: Transport> Engine<T> {
     host := &mut self._hosts.asMutSlice()[h]
     lasts := host.count == 0 ? UNRESOLVED_NS : RESOLVED_NS
     if (host.resolved == 0 || *now - host.resolved > lasts) {
-      host.count = match net.resolve(host.name.asStr(), host.port, host.addresses[..]) {
-        .Ok(n) => n,
-        .Err(e) => {
-          host.error = e == NetError.InvalidHost ? .InvalidHost : .ResolveFailed
-          0usize
-        },
+      while (true) {
+        match net.resolve(host.name.asStr(), host.port, host.addresses[..]) {
+          .Ok(n) => { host.count = n },
+          .Err(e) => {
+            // The lookup may have had no descriptor for its own files.
+            lacking := !hasDescriptors()
+            if (lacking) {
+              match self._rings.first(self._rested) {
+                .Some(oldest) => {
+                  self.close(oldest)
+                  continue
+                },
+                .None => {},
+              }
+            }
+            host.error = e == NetError.InvalidHost ? .InvalidHost : .ResolveFailed
+            // A working connection vouches for the addresses known so far.
+            if (host.open == (lacking ? 0 : host.connecting)) host.count = 0
+          },
+        }
+        break
       }
       host.resolved = Instant.now().ns
       spent := host.resolved - *now
@@ -631,8 +648,10 @@ impl<T: Transport> Engine<T> {
       host := &self._hosts.asSlice()[h]
       if (host.waiting <= host.connecting || host.open >= self._limits.perHost) return
         if let .Err(e) = self.resolve(h, &mut now) {
+        // The line moves on when a working connection becomes free.
+        if (host.open > host.connecting) return
         // The attempts under way have their addresses already.
-        while (host.waiting > host.connecting) {
+          while (host.waiting > host.connecting) {
           match self._rings.last(host.line) { .Some(x) => self.fail(x, e), .None => { return }, }
         }
         return
@@ -1070,8 +1089,7 @@ impl<T: Transport> Engine<T> {
     reuse := conn.response.allowsReuse() && conn.sent == ex.wire.len() &&
       (!conn.socket.buffered() || conn.socket.silent())
     done.token = ex.token
-    done.error = .None
-    ops.swap<Message>(&mut done.response, &mut conn.response)
+    done.error = match conn.response.moveTo(&mut done.response) { .Ok(_) => .None, .Err(e) => .Some(e), }
     self.empty(c)
     self.release(x)
     if (reuse) self.serve(c)
@@ -1162,6 +1180,60 @@ test "std.http.multi keeps an attempt to its own lookup and request, and late ca
     expectEqual(expectOk(done.head()).status, 204u16)
   }
   expectEqual(wide.pending(), 0usize)
+}
+
+test "std.http.multi keeps requests in line when a later lookup fails while a connection works" {
+  limits := Limits.defaults()
+  limits.perHost = 1
+  client := expectOk(Engine<Fake>.over(testAlloc(), limits, Fake.none, Trust.none(testAlloc())))
+  done := Completion.new(testAlloc())
+  _ := expectOk(client.get("https://127.0.0.1:2/", 0))
+  while (client._hosts.at(0).waiting != 0) expectTrue(!client.next(&mut done, 0))
+    for (i: usize = 0; i < 2; i++) _ := expectOk(client.get("https://127.0.0.1:2/", 0))
+
+  // This name has no address, and the last lookup is long ago.
+    client._hosts.asMutSlice()[0].name = expectOk(ByteBuf.fromStr(testAlloc(), "127.1"))
+  client._hosts.asMutSlice()[0].resolved = 1
+  client._limits.perHost = 2
+  client.grow(0, Instant.now().ns)
+  expectEqual(client._hosts.at(0).open, 2usize)
+  // Without any address the line waits for the working connection.
+  client._limits.perHost = 3
+  client._hosts.asMutSlice()[0].count = 0
+  client.grow(0, Instant.now().ns)
+  expectEqual(client._hosts.at(0).waiting, 2usize)
+  for (i: usize = 0; i < 3; i++) {
+    for (c: usize = 0; c < 2; c++) {
+      peer := &mut client._conns.asMutSlice()[c].socket
+      peer.ready = true
+      if (peer.at == ANSWER.len) peer.at = 0
+    }
+    expectTrue(client.next(&mut done, -1))
+    expectEqual(expectOk(done.head()).status, 204u16)
+  }
+}
+
+test "std.http.multi exchanges storage only with completions that share its allocator" {
+  a := testAlloc()
+  system := SystemAllocator.new()
+  region := arena.makeArena(&mut system)
+  limits := Limits.defaults()
+  limits.maxIdle = 0
+  client := expectOk(Engine<Fake>.over(a, limits, Fake.none, Trust.none(a)))
+  done: [3]Completion = {
+    Completion.new(AllocRef.from(&mut region)), Completion.new(a), Completion.new(a)
+  }
+  _ := done[1].response.takeBody(AllocRef.from(&mut region))
+  for (i: usize = 0; i < 3; i++) {
+    _ := expectOk(client.get("https://127.0.0.1:2/", 0))
+    while (client._hosts.at(0).waiting != 0) expectTrue(!client.next(&mut done[i], 0))
+      client._conns.asMutSlice()[0].socket.ready = true
+    client._conns.asMutSlice()[0].socket.at = 0
+    expectTrue(client.next(&mut done[i], -1))
+    expectEqual(expectOk(done[i].head()).status, 204u16)
+    // The completion had no storage to give in return.
+    expectEqual(client._conns.at(0).response.capacity() == 0, i == 2)
+  }
 }
 
 test "std.http.multi lets go of large response storage with each response and each lost connection" {
