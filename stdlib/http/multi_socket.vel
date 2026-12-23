@@ -1,120 +1,145 @@
-// Nonblocking client sockets and their readiness, for std.http.multi. Uses
-// epoll on Linux and poll elsewhere.
-import std.net.address { Endpoint }
-import std.net.native { SockAddr, AF_INET, AF_INET6 }
+// Client connections that never wait, and their readiness, for std.http.multi.
+// Uses epoll on Linux and poll elsewhere.
+import std.http { HttpError, Message }
+import std.http.message { Incoming }
+import std.net { Endpoint, NetError, TcpStream }
 import std.net.winsock as ws
 import std.os.fs as fs
 import std.os.thread as os { PollFd, EpollEventBuf }
 import std.io { Reader, IoError }
 import std.io.error { mapErrno }
-import std.collections { Vec }
+import std.collections { Vec, ByteBuf }
 import std.mem.allocator { AllocRef }
-import std.testing.observe as observe
 
-const STREAM: i32 = 1
-const IPPROTO_TCP: i32 = 6
-const TCP_NODELAY: i32 = 1
 // The configuration selects the portable loop on Linux, to try it there.
 const EPOLL: bool = Target.os == TargetOs.Linux && !Build.cfg("multiPoll")
 const BATCH: usize = 128
 
-static if (Target.os == TargetOs.Linux) {
-  const SOL_SOCKET: i32 = 1
-  const SO_ERROR: i32 = 4
-  const MSG_NOSIGNAL: i32 = 16384
-  const EINPROGRESS: i32 = 115
-  const SOCK_FLAGS: i32 = 524288 | 2048 // SOCK_CLOEXEC | SOCK_NONBLOCK
-} else static if (Target.os == TargetOs.Darwin) {
-  const SOL_SOCKET: i32 = 65535
-  const SO_ERROR: i32 = 4103
-  const SO_NOSIGPIPE: i32 = 4130
-  const MSG_NOSIGNAL: i32 = 0
-  const EINPROGRESS: i32 = 36
-  const SOCK_FLAGS: i32 = 0
-} else static if (Target.os == TargetOs.Windows) {
-  const SOL_SOCKET: i32 = 0xFFFF
-  const SO_ERROR: i32 = 0x1007
-  const MSG_NOSIGNAL: i32 = 0
-  const EINPROGRESS: i32 = 112
-  const SOCK_FLAGS: i32 = 0
-} else {
-  @compileError("std.http.multi: unsupported target OS")
-}
-
-static if (Target.os != TargetOs.Windows) {
-  extern fn socket(domain: i32, sockType: i32, protocol: i32) -> i32
-  extern fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32
-  extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32
-  extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32
-  extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64
-  extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
-} else {
-  unsafe fn socket(domain: i32, sockType: i32, protocol: i32) -> i32 { return ws.fdSocket(domain, sockType, protocol) }
-  unsafe fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32 { return ws.fdConnect(fd, addr, addrlen) }
-  unsafe fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32 { return ws.fdSetsockopt(fd, level, optname, optval, optlen) }
-  unsafe fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32 { return ws.fdGetsockopt(fd, level, optname, optval, optlen) }
+// Plaintext moves its bytes with these. The calls of TcpStream do the same but
+// add about a hundred instructions to a request.
+static if (Target.os == TargetOs.Windows) {
   unsafe fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64 { return ws.fdSend(fd, buf, len, flags) }
   unsafe fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64 { return ws.fdRecv(fd, buf, len, flags) }
+} else {
+  extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64
+  extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
+}
+// macOS has a socket option instead, which TcpStream sets.
+const MSG_NOSIGNAL: i32 = Target.os == TargetOs.Linux ? 16384: 0
+
+/// What to wait for on a socket besides failure.
+pub enum Interest { None, Read, Write, Both }
+
+/// Whom a secure transport trusts and what it presents. One client uses one
+/// configuration for all its connections.
+pub owned struct Trust {
+  pub caFile: Option<ByteBuf>,
+  pub chainPath: Option<ByteBuf>,
+  pub keyPath: ByteBuf,
+  pub fullHandshake: bool,
 }
 
-fn configure(fd: i32) -> bool {
-  one: i32 = 1
-  static if (Target.os == TargetOs.Darwin) {
-    if (unsafe { os.fcntl(fd, 2, 1) } != 0 || !unsafe { os.setNonBlocking(fd) }) return false
-      if (unsafe { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, @cast<*const void>(&one), 4) } != 0) return false
-  } else static if (Target.os == TargetOs.Windows) {
-    if (!ws.setNonBlocking(ws.sock(fd))) return false
+impl Trust {
+  pub fn none(a: AllocRef) -> Self {
+    trust: Self = { .None, .None, ByteBuf.new(a), false }
+    return trust
   }
-  // Without the latency option data still arrives correctly.
-  _ := unsafe { setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, @cast<*const void>(&one), 4) }
-  return true
 }
 
-/// A socket that never waits. WouldBlock is the usual answer.
+/// One connection of a client, which may be closed. Reads and sends report
+/// WouldBlock instead of waiting. A read also reports it through dry.
+pub interface Transport {
+  /// True for HTTPS. Such a transport takes input from its socket ahead of
+  /// the reads, so an idle socket does not mean that nothing is left to read.
+  fn secure(self: &Self) -> bool
+  /// Start to connect a closed transport. Ok(false) means that the address
+  /// cannot be reached, and Err that this process has no socket to spare.
+  fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError>
+  /// Continue after the first event. None means that requests may be sent.
+  /// ConnectFailed leaves the hope that another address works.
+  fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError>
+  fn fd(self: &Self) -> i32
+  fn isOpen(self: &Self) -> bool
+  fn close(self: &mut Self)
+  /// After less than everything was accepted, go on with the bytes that
+  /// follow. They must not have changed, but may lie elsewhere.
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError>
+  fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError>
+  /// Read straight into the body of a message with incoming.receive.
+  fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError>
+  /// The last read found nothing.
+  fn dry(self: &Self) -> bool
+  /// What a busy connection waits for, given whether data is left to send.
+  fn wants(self: &Self, unsent: bool) -> Interest
+  /// Input has left the socket and was not read.
+  fn buffered(self: &Self) -> bool
+  /// Handle the events of an idle connection. True if they concerned the
+  /// transport alone and the connection may stay.
+  fn quiet(self: &mut Self) -> bool
+  /// True if nothing that concerns HTTP has arrived. Any data is lost.
+  fn silent(self: &mut Self) -> bool
+}
+
+/// `start` for a transport over this stream.
+pub fn begin(stream: &mut Option<TcpStream>, ep: Endpoint) -> Result<bool, IoError> {
+  match TcpStream.startConnect(ep) {
+    .Ok(made) => { *stream = .Some(made) },
+    .Err(e) => {
+      *stream = .None
+      if (e == NetError.SocketFailed) return .Err(.SystemError)
+        return .Ok(false)
+    },
+  }
+  return .Ok(true)
+}
+
+/// The outcome of a connection attempt that is no longer in progress. Only a
+/// connected socket has a peer, so one system call tells.
+pub fn connected(stream: &Option<TcpStream>) -> bool {
+  return match stream {
+    .Some(s) => match s.peerAddress() { .Ok(_) => true, .Err(_) => false, },
+    .None => false,
+  }
+}
+
+/// Plaintext over TCP.
 pub owned struct Socket {
+  _stream: Option<TcpStream>,
+  // The descriptor of the stream, or negative.
   _fd: i32,
-  // The last read found nothing.
   _dry: bool,
-}
-
-impl Drop for Socket {
-  fn drop(self: &mut Self) { self.close() }
 }
 
 impl Socket {
   pub fn none() -> Self {
-    socket: Socket = { -1, false }
+    socket: Socket = { .None, -1, false }
     return socket
   }
+}
 
-  /// Start to connect. Err means that this process has no socket to spare,
-  /// and a closed socket that the address cannot be reached.
-  pub fn start(ep: Endpoint) -> Result<Self, IoError> {
-    observe.mark(observe.TAINT_IO)
-    fd := unsafe { socket(ep.ip.v6 ? AF_INET6 : AF_INET, STREAM | SOCK_FLAGS, 0) }
-    if (fd < 0) return .Err(.SystemError)
-      self: Socket = { fd, false }
-    if (!configure(fd)) return .Err(.SystemError)
-      addr := SockAddr.from(ep)
-    if (unsafe { connect(fd, @cast<*const void>(&addr), addr.len()) } != 0) {
-      err := unsafe { fs.errno() }
-      if (err != EINPROGRESS && err != os.EINTR) self.close()
-    }
-    return .Ok(self)
+impl Transport for Socket {
+  fn secure(self: &Self) -> bool { return false }
+
+  fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError> {
+    self.close()
+    open := try begin(&mut self._stream, ep)
+    if let .Some(stream) = &self._stream { self._fd = stream.fd() }
+    return .Ok(open)
   }
 
-  pub fn fd(self: &Self) -> i32 { return self._fd }
-  pub fn isOpen(self: &Self) -> bool { return self._fd >= 0 }
-  pub fn dry(self: &Self) -> bool { return self._dry }
-
-  /// The outcome of a connection attempt that is no longer in progress.
-  pub fn connected(self: &Self) -> bool {
-    code: i32 = 0
-    len: u32 = 4
-    return unsafe { getsockopt(self._fd, SOL_SOCKET, SO_ERROR, @cast<*void>(&mut code), &mut len) } == 0 && code == 0
+  fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError> {
+    return connected(&self._stream) ? .Ok(.None) : .Err(.ConnectFailed)
   }
 
-  pub fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+  fn fd(self: &Self) -> i32 { return self._fd }
+  fn isOpen(self: &Self) -> bool { return self._fd >= 0 }
+
+  fn close(self: &mut Self) {
+    self._stream = .None
+    self._fd = -1
+  }
+
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
     while (true) {
       n := unsafe { send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL) }
       if (n >= 0) return .Ok(@cast<usize>(n))
@@ -123,25 +148,7 @@ impl Socket {
     }
   }
 
-  /// True if neither data nor EOF has arrived. Any data is lost.
-  pub fn silent(self: &mut Self) -> bool {
-    byte: [1]u8 = {}
-    return match self.readBytes(byte[..]) { .Ok(_) => false, .Err(_) => self._dry, }
-  }
-
-  pub fn close(self: &mut Self) {
-    if (self._fd < 0) return
-      static if (Target.os == TargetOs.Windows) {
-      _ := unsafe { ws.closesocket(ws.sock(self._fd)) }
-    } else {
-      _ := unsafe { fs.close(self._fd) }
-    }
-    self._fd = -1
-  }
-}
-
-impl Reader for Socket {
-  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+  fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
     while (true) {
       n := unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, 0) }
       self._dry = false
@@ -152,10 +159,25 @@ impl Reader for Socket {
       return .Err(mapErrno(err))
     }
   }
+
+  fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError> {
+    return incoming.receive(msg, self)
+  }
+
+  fn dry(self: &Self) -> bool { return self._dry }
+  fn wants(self: &Self, unsent: bool) -> Interest { return unsent ? .Both : .Read }
+  fn buffered(self: &Self) -> bool { return false }
+  fn quiet(self: &mut Self) -> bool { return false }
+
+  fn silent(self: &mut Self) -> bool {
+    byte: [1]u8 = {}
+    return match self.read(byte[..]) { .Ok(_) => false, .Err(_) => self._dry, }
+  }
 }
 
-/// What to wait for on a socket besides failure.
-pub enum Interest { None, Read, Write, Both }
+impl Reader for Socket {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> { return self.read(buf) }
+}
 
 // Level-triggered, so what one event leaves unread is reported again and no
 // connection can keep the others waiting.
