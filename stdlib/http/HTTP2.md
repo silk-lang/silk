@@ -35,12 +35,14 @@ On plaintext TCP, use `http2.get<TcpStream>(a, &mut socket, "http", authority, t
 Use one `Session` per transport. Set socket timeouts and establish TLS with ALPN `h2` first, then pass the transport to `Session.new`. The session owns the transport, buffers input and output and runs both roles. It does no background I/O. Drive it in one task and retain it between messages.
 
 - Calls that send only queue frames. The queue goes out in one write when you call `flush()`, when `receive` has no complete frame left and must read, or before a call adds to a queue that has reached 64 KiB. A loop that ends in `receive` needs no explicit flush. Call `flush()` before doing anything else that takes time or waits.
-- One read can deliver many frames. Before waiting for the transport to become readable, for example with `poll`, flush and check that `ready()` is false.
+- Over `TcpStream` and the streams of `std.tls`, output that the peer does not take yet never stops a session from receiving. `sendData` then accepts nothing and `writable(id)` is zero for every stream, as without send credit. `receive` waits for whichever direction is ready first and reports `Kind.Writable` for stream 0 when `sendData` can go on. Both peers can thus send large bodies at the same time with any window. In this state the socket timeouts do not apply. `receive` returns `Http2Error.Timeout` after 30 seconds without progress, or after `setStallTimeoutMs(ms)`. The session stays usable, also over TLS.
+- `flush` waits until the peer has taken everything, up to the write timeout of the transport. While it waits, it reads ahead at most 1 MiB. In a transfer that is large in both directions, let `receive` do the writing.
+- Over other transports, reading and writing wait for each other. Keep `windowBytes` below what the transport buffers if both peers send large bodies.
 - `transport()` borrows the transport to change timeouts or shut down TLS. Do not send or receive through it.
 - `receiveInto(&mut event)` replaces the contents of one `Event.new(allocator)` and reuses its storage. `receive()` returns a new event each time.
 - `receiveView(&mut event)` does the same without copying DATA. After a `Kind.Data` event, `payload()` borrows the received bytes from the input buffer until the next call that receives, and `event.data` stays empty. Prefer it for large bodies that you write, hash or copy elsewhere anyway.
 - `respond(id, fields, body)` sends a final response and its body in one call. It returns the accepted length of the body. If that is all of it, the stream has ended on this side. Otherwise continue with `sendData`. A response to HEAD accepts the body without sending it. Statuses 204, 205 and 304 allow no body.
-- After `Http2Error.Timeout` from `receive` or `flush`, a session over `TcpStream` keeps partial input and unsent output. Call it again to continue. TLS streams cannot continue after a timeout.
+- After `Http2Error.Timeout` from `receive` or `flush`, a session over `TcpStream` keeps partial input and unsent output. Call it again to continue. A TLS stream cannot continue after its own read or write timeout.
 
 ### Upload a request
 
@@ -97,11 +99,36 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 }
 ```
 
+### Event loops
+
+`tryReceive(&mut event)` never waits. It returns true with an event, or false once it has written and read everything it can. Only then wait for the socket. It works over a `TcpStream` and over TLS streams, whose handshake can be complete or still to be done after `Client.begin` or `Server.begin`. `tryReceiveView` leaves DATA to `payload()` like `receiveView`. The loop sets the deadlines, since socket timeouts do not apply. After the peer has ended its output, `tryReceive` fails even if frames are still queued, and `flush()` can deliver those.
+
+```vel
+import std.http.http2 { Session, Event, Http2Error }
+import std.net { TcpStream }
+import std.os.thread as os { PollFd }
+
+fn drive(session: &mut Session<TcpStream>, event: &mut Event) -> Result<bool, Http2Error> {
+  while (true) {
+    while (try session.tryReceive(event)) {
+      // Handle the event and send what is ready.
+    }
+    ready: PollFd = { session.transport().fd(), os.POLLIN, 0 }
+    if (session.wantsWrite()) ready.events = os.POLLIN | os.POLLOUT
+    if (unsafe { os.poll(&mut ready, 1, 5000) } == 0) return .Err(.Timeout)
+  }
+}
+```
+
+Over TLS the descriptor is `session.transport().socket().fd()`. Do not wait for a socket on the strength of `ready()` alone. It covers complete frames that the session has buffered, but a TLS stream can hold further input that the socket no longer announces. A loop that polls and then calls `receive` must flush and find both `ready()` and `transport().buffered()` false first.
+
 ### Other I/O arrangements
 
-`Session` is a thin layer over `BufferedConnection`, which holds the same queue and read-ahead without a transport. Use it directly for event loops or transports with separate reader and writer. Stop calling `fill` while `pending()` stays high because the writer is blocked. The connection ends with `Http2Error.Limit` when unsent replies to the peer reach 256 KiB. Its sending methods take the writer first and use it only to empty a full queue. Call `next(&mut event)` or `nextView` until it returns false, then `flush(writer)` and `fill(reader)`, which performs one read. After an error from `next`, call `flush` once more to deliver GOAWAY, then close.
+`Session` is a thin layer over `BufferedConnection`, which holds the same queue and read-ahead without a transport. Use it directly for transports with separate reader and writer. Its sending methods take the writer first and use it only to empty a full queue. Call `next(&mut event)` or `nextView` until it returns false, then `flush(writer)` and `fill(reader)`, which performs one read. After an error from `next`, call `flush` once more to deliver GOAWAY, then close.
 
-`Connection` does no buffering between calls. Call `start(writer)` once in both roles. Every method writes its frames in one piece and flushes before it returns. `receive<T>(&mut conn, transport)` reads exactly one frame, so the transport stays readable while further frames are waiting. For split I/O call `conn.readPreface(reader)` once, then pass each `readFrame` result and the matching payload to `conn.consume(writer, header, payload)`. Preserve the same reader and writer for the life of the connection.
+A reader or writer that does not wait reports `IoError.WouldBlock` or `TimedOut`, which all methods return as `Http2Error.Timeout` without losing anything. Transports without these interfaces read into `room()`, report the length to `arrived(count)`, write from `unsent()` and report to `written(count)`. While the writer is blocked, keep reading but send no DATA once `full()` is true, which it is from 64 KiB on. `refuse(id)` makes `writable` return zero until `next` reports room for more. The connection ends with `Http2Error.Limit` when unsent replies to the peer reach 256 KiB.
+
+`Connection` does no buffering between calls. Call `start(writer)` once in both roles. Every method writes its frames in one piece and flushes before it returns. `receive<T>(&mut conn, transport)` reads exactly one frame, so a TCP socket stays readable while further frames are waiting. A TLS stream does not. Check its `buffered()` before waiting for the socket. For split I/O call `conn.readPreface(reader)` once, then pass each `readFrame` result and the matching payload to `conn.consume(writer, header, payload)`. Preserve the same reader and writer for the life of the connection.
 
 ### Event and lifecycle rules
 
@@ -111,8 +138,8 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 - Use `sendHeaders` for server responses or final trailers. Supply lowercase header names. The request pseudo-fields precede regular headers. Use origin-form paths, or `*` for OPTIONS. CONNECT, extended CONNECT and push are unsupported. Mark credentials and other secrets as sensitive in each `Field`.
 - `Kind.Reset` reports a peer cancellation. `Kind.StreamError` reports a rejected stream for which the library already wrote RST_STREAM. Both expose the wire error in `event.code` and leave other streams usable. Call `reset(id, code)` to cancel an active stream locally. An error returned from receive, compression or transport I/O terminates the connection, except for a timeout as described above. Close the transport in that case. A session first tries to send GOAWAY with the matching error code.
 - `Kind.Settings` and `Writable` indicate possible new send capacity. A `Writable` event for stream 0 affects the whole connection. `Kind.None` means continue reading. `ping` takes eight bytes and `Kind.Pong` returns them in `event.data`.
-- `shutdown(code)` sends GOAWAY and prevents new work. A peer's `Kind.GoAway` reports the last processed stream ID in `event.stream`, error code in `event.code`, and diagnostic bytes in `event.data`. Drop state for higher client stream IDs. Finish eligible streams and then close the transport.
-- `Limits.defaults()` allows 100 concurrent streams, 16 MiB of received body per stream and a 65,535-byte initial stream window. Supply 1–1,024 streams and 1–2,147,483,647 window bytes. The connection window equals the stream window but is never below 65,535 bytes. Raise `windowBytes` to at least the bandwidth-delay product for large transfers over distant links. Each field section accepts 128 fields, 32 KiB compressed and decoded bytes and up to 256 fragments. The encoder uses at most 4 KiB of dynamic table storage. Set an application deadline and bounds on total connection work.
+- `shutdown(code)` sends GOAWAY and prevents new work. A server ignores the streams that the client opened before it saw GOAWAY and completes the ones it had accepted. After `shutdown(0)`, a connection error still sends a second GOAWAY with its code. A peer's `Kind.GoAway` reports the last processed stream ID in `event.stream`, error code in `event.code`, and diagnostic bytes in `event.data`. Drop state for higher client stream IDs. Finish eligible streams and then close the transport.
+- `Limits.defaults()` allows 100 concurrent streams, 16 MiB of received body per stream and a 65,535-byte initial stream window. Supply 1–1,024 streams and 1–2,147,483,647 window bytes. The connection window of `Session` and `BufferedConnection` equals the stream window but is never below 65,535 bytes. For a plain `Connection` it is always 65,535 bytes, because its blocking writes could otherwise stall two peers that send large bodies to each other. Raise `windowBytes` to at least the bandwidth-delay product for large transfers over distant links. Each field section accepts 128 fields, 32 KiB compressed and decoded bytes and up to 256 fragments. The encoder uses at most 4 KiB of dynamic table storage. Set an application deadline and bounds on total connection work.
 
 ### Limits against floods
 
