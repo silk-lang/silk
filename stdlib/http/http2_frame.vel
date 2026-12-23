@@ -1,4 +1,7 @@
 // HTTP/2 frame encoding, parsing and standard payload extraction (RFC 9113).
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 import std.io.reader as reader { Reader }
 import std.io.writer as writer { Writer }
 import std.io.error { IoError }
@@ -67,14 +70,130 @@ fn read(r: &mut dyn Reader, bytes: []u8) -> Result<bool, Http2Error> {
   }
 }
 
+pub fn finishWrite(w: &mut dyn Writer) -> Result<bool, Http2Error> {
+  return match w.flush() {
+    .Ok(ok) => ok ? .Ok(true) : .Err(Http2Error.IoFailed), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+/// Write complete frames built in memory and flush the writer.
+pub fn writeFrames(w: &mut dyn Writer, bytes: &[u8]) -> Result<bool, Http2Error> {
+  try write(w, bytes)
+  return finishWrite(w)
+}
+
+/// Write some of the bytes and report how many. Used by writers that resume after a timeout.
+pub fn writeSome(w: &mut dyn Writer, bytes: &[u8]) -> Result<usize, Http2Error> {
+  return match w.writeBytes(bytes) {
+    .Ok(n) => n != 0 ? .Ok(n) : .Err(Http2Error.IoFailed), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+fn put(dst: &mut [u8], h: FrameHeader, payload: &[u8]) -> Result<bool, Http2Error> {
+  try h.write(dst)
+  if (payload.len != 0) {
+    unsafe {
+      _ := @memcpy(@cast<*void>(dst.ptr + 9), @cast<*const void>(payload.ptr), payload.len)
+    }
+  }
+  return .Ok(true)
+}
+
+// The header leaves together with the payload, or with its first 16 KiB. A
+// separate small write costs a system call and can stall behind delayed acknowledgments.
+[[gnu::noinline]]
+fn writeLarge(w: &mut dyn Writer, h: FrameHeader, payload: &[u8]) -> Result<bool, Http2Error> {
+  bytes: [16393]u8 = {}
+  n: usize = payload.len < 16384 ? payload.len : 16384usize
+  try put(bytes[..], h, payload[..n])
+  try write(w, bytes[..9 + n])
+  if (n < payload.len) try write(w, payload[n..])
+    return finishWrite(w)
+}
+
 pub fn writeFrame(w: &mut dyn Writer, kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Result<bool, Http2Error> {
+  h: FrameHeader = { payload.len, kind, flags, stream }
+  if (payload.len > 247) return writeLarge(w, h, payload)
+    bytes: [256]u8 = {}
+  try put(bytes[..], h, payload)
+  return writeFrames(w, bytes[..9 + payload.len])
+}
+
+fn stored(result: Result<bool, AllocError>) -> Result<bool, Http2Error> {
+  return match result { .Ok(_) => .Ok(true), .Err(_) => .Err(Http2Error.OutOfMemory), }
+}
+
+/// Append one frame to a buffer.
+pub fn appendFrame(out: &mut ByteBuf, kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Result<bool, Http2Error> {
   h: FrameHeader = { payload.len, kind, flags, stream }
   bytes: [9]u8 = {}
   try h.write(bytes[..])
-  try write(w, bytes[..])
-  try write(w, payload)
-  return match w.flush() {
-    .Ok(ok) => ok ? .Ok(true) : .Err(Http2Error.IoFailed), .Err(e) => .Err(ioError(e)),
+  if (payload.len + 9 > out.cap() - out.len()) try stored(out.reserve(payload.len + 9))
+    try stored(out.pushBytes(bytes[..]))
+  return stored(out.pushBytes(payload))
+}
+
+const FIRST_INPUT: usize = 4096
+const MAX_INPUT: usize = 65536
+
+/// Read-ahead for frames of at most 16 KiB, so that one read can deliver many.
+/// The storage starts small and doubles up to 64 KiB while reads fill it.
+pub owned struct FrameBuffer {
+  _bytes: ByteBuf,
+  _pos: usize,
+  _end: usize,
+}
+
+impl FrameBuffer {
+  pub fn new(a: AllocRef) -> Self {
+    b: FrameBuffer = { ByteBuf.new(a), 0, 0 }
+    return b
+  }
+
+  /// Unread bytes. Only frames that next() reports are known to be complete.
+  pub fn unread(self: &Self) -> &[u8] { return self._bytes.asBytes()[self._pos..self._end] }
+
+  /// Header of the next frame once it is buffered in full. The payload starts
+  /// nine bytes into unread(). Call skip after processing it.
+  pub fn next(self: &Self) -> Result<Option<FrameHeader>, Http2Error> {
+    n := self._end - self._pos
+    if (n < 9) return .Ok(.None)
+      bytes := self._bytes.asBytes()
+    h := try FrameHeader.parse(bytes[self._pos..self._pos + 9])
+    if (h.length > 16384) return .Err(.FrameSize)
+      if (n - 9 < h.length) return .Ok(.None)
+      return .Ok(.Some(h))
+  }
+
+  pub fn skip(self: &mut Self, count: usize) {
+    self._pos = count < self._end - self._pos ? self._pos + count : self._end
+  }
+
+  /// Perform one read. Keeps all unread bytes, also after an error.
+  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> {
+    kept := self._end - self._pos
+    if (self._pos != 0 && kept != 0) {
+      bytes := self._bytes.asMutBytes()
+      unsafe {
+        _ := @memmove(@cast<*void>(bytes.ptr), @cast<*const void>(bytes.ptr + self._pos), kept)
+      }
+    }
+    full := self._end == self._bytes.len()
+    self._pos = 0
+    self._end = kept
+    size := self._bytes.len()
+    // An incomplete frame never fills more than 16,393 bytes, so doubling keeps room for the rest.
+    if (size == kept || (full && size < MAX_INPUT)) {
+      try stored(self._bytes.reserve(size == 0 ? FIRST_INPUT : size))
+      // Only bytes up to _end, all written by the reader, are ever read.
+      unsafe { try stored(self._bytes.extendUninitialized(size == 0 ? FIRST_INPUT : size)) }
+    }
+    n := match r.readBytes(self._bytes.asMutBytes()[kept..]) {
+      .Ok(n) => n, .Err(e) => { return .Err(ioError(e)) },
+    }
+    if (n == 0) return .Err(.IoFailed)
+      self._end = kept + n
+    return .Ok(true)
   }
 }
 

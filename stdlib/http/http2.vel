@@ -1,6 +1,6 @@
 // RFC 9113. One GET on stream 1 over a fresh duplex transport.
 // Use prior knowledge on TCP or verified h2 ALPN on TLS. Close after use.
-pub import std.http.http2_connection { Role, Kind, Limits, Connection, Event, receive }
+pub import std.http.http2_connection { Role, Kind, Limits, Connection, Event, Session, BufferedConnection, receive }
 pub import std.http.hpack { Field, FieldBlock }
 import std.http.hpack { Decoder, Encoder, HpackError }
 import std.http.head as head
@@ -8,7 +8,7 @@ import std.http.http2_headers as headers { Metadata, Section }
 import std.collections { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.io.reader as reader { Reader }
-import std.io.writer as writer { Writer }
+import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
 import std.encoding.endian
 import std.text
@@ -18,7 +18,7 @@ pub import std.http.http2_frame {
   Http2Error, FrameHeader, writeFrame, readFrame, PREFACE, DATA, HEADERS, PRIORITY,
   RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION,
 }
-import std.http.http2_frame as frame
+import std.http.http2_frame as frame { FrameBuffer, appendFrame }
 
 pub owned struct Response {
   pub status: u16,
@@ -65,10 +65,15 @@ pub fn writeGet(a: AllocRef, w: &mut dyn Writer, scheme: str, authority: str, ta
   block := match enc.encode(fields[..]) {
     .Ok(b) => b, .Err(e) => { return .Err(hpackError(e)) },
   }
-  try frame.writePreface(w)
-  // Disable server push. Advertise the decoded header list limit.
-  try writeFrame(w, SETTINGS, 0, 0, "\x00\x02\x00\x00\x00\x00\x00\x06\x00\x00\x80\x00")
-  return writeFrame(w, HEADERS, 5, 1, block.asBytes())
+  out := match ByteBuf.fromStr(a, PREFACE) {
+    .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) },
+  }
+  // Disable server push. Advertise the decoded header list limit and one MiB of
+  // flow control credit, for the stream here and for the connection below.
+  try appendFrame(&mut out, SETTINGS, 0, 0, "\x00\x02\x00\x00\x00\x00\x00\x04\x00\x10\x00\x00\x00\x06\x00\x00\x80\x00")
+  try appendFrame(&mut out, WINDOW_UPDATE, 0, 0, "\x00\x0f\x00\x01")
+  try appendFrame(&mut out, HEADERS, 5, 1, block.asBytes())
+  return frame.writeFrames(w, out.asBytes())
 }
 
 // The request has no upload. Track SETTINGS and acknowledgments but never wait for send credit.
@@ -115,8 +120,12 @@ fn control(w: &mut dyn Writer, h: FrameHeader, data: &[u8], ack: &mut bool) -> R
   return .Ok(true)
 }
 
+// Receive window advertised by writeGet.
+const WINDOW: usize = 1048576
+
 /// Tracks the response to one writeGet call. The writer receives control frames.
 pub owned struct Exchange {
+  a: AllocRef,
   decoder: Decoder,
   block: ByteBuf,
   info: Metadata,
@@ -133,7 +142,7 @@ impl Exchange {
   pub fn new(a: AllocRef, maxBody: usize) -> Self {
     info: Metadata = {}
     ex: Exchange = {
-      Decoder.new(a, 4096, 128, 32768), ByteBuf.new(a), info, false, false, false,
+      a, Decoder.new(a, 4096, 128, 32768), ByteBuf.new(a), info, false, false, false,
       0, 0, 1048576, maxBody
     }
     return ex
@@ -167,11 +176,13 @@ impl Exchange {
         match response._body.pushBytes(payload) { .Err(_) => { return .Err(.OutOfMemory) }, .Ok(_) => {}, }
       if (self.info.hasLength && @cast<u64>(response._body.len()) > self.info.length) return .Err(.LengthMismatch)
         self.credit += h.length
-      if (!self.done && self.credit >= 32768) {
+      if (!self.done && self.credit >= WINDOW / 2) {
         increment: [4]u8 = {}
         endian.writeU32Be(increment[..], 0, @cast<u32>(self.credit))
-        try writeFrame(stream, WINDOW_UPDATE, 0, 0, increment[..])
-        try writeFrame(stream, WINDOW_UPDATE, 0, 1, increment[..])
+        updates := ByteBuf.new(self.a)
+        try appendFrame(&mut updates, WINDOW_UPDATE, 0, 0, increment[..])
+        try appendFrame(&mut updates, WINDOW_UPDATE, 0, 1, increment[..])
+        try frame.writeFrames(stream, updates.asBytes())
         self.credit = 0
       }
       return self.complete(response)
@@ -216,13 +227,31 @@ impl Exchange {
 /// establishes TLS nor checks ALPN. Close the stream after success or failure.
 pub fn get<T>(a: AllocRef, stream: &mut T, scheme: str, authority: str, target: str,
   maxBody: usize) -> Result<Response, Http2Error> {
-  try writeGet(a, stream, scheme, authority, target)
+  out := ByteBuf.new(a)
+  queue := ByteBufWriter.new(&mut out)
+  try writeGet(a, &mut queue, scheme, authority, target)
   state := Exchange.new(a, maxBody)
   response := Response.new(a)
-  buf: [16384]u8 = {}
+  input := FrameBuffer.new(a)
   while (true) {
-    h := try readFrame(stream, buf[..])
-    if (try state.consume(stream, h, buf[..h.length], &mut response)) return .Ok(response)
+    h := match try input.next() {
+      .Some(value) => value,
+      .None => {
+        // Every buffered frame has been handled. Send the replies before waiting.
+        if (!out.isEmpty()) try frame.writeFrames(stream, out.asBytes())
+          out.clear()
+        try input.fill(stream)
+        continue
+      },
+    }
+    replies := ByteBufWriter.new(&mut out)
+    done := try state.consume(&mut replies, h, input.unread()[9..9 + h.length], &mut response)
+    input.skip(9 + h.length)
+    if (done) {
+      // The response is complete, so it stands even if the peer has left.
+      if (!out.isEmpty()) { _ := frame.writeFrames(stream, out.asBytes()) }
+      return .Ok(response)
+    }
   }
 }
 
@@ -372,4 +401,111 @@ test "HTTP/2 stream send credit can shrink below zero and resets preserve other 
   result := expectOk(consume(&mut state, &mut wire, DATA, 1, second, "abc"))
   expectStrEqual(result.data.asStr(), "abc")
   expectEqual(state.active(), 0usize)
+}
+
+static if (Build.isTest) {
+  // Report a timeout whenever no input is left, like a socket without data.
+  owned struct Quiet {
+    input: ByteBuf,
+    pos: usize,
+    output: ByteBuf,
+    writes: usize,
+  }
+
+  impl Quiet {
+    fn new(a: AllocRef) -> Self {
+      quiet: Quiet = { ByteBuf.new(a), 0, ByteBuf.new(a), 0 }
+      return quiet
+    }
+  }
+
+  impl Reader for Quiet {
+    fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+      rest := self.input.asBytes()[self.pos..]
+      if (rest.len == 0) return .Err(.TimedOut)
+        n := rest.len < buf.len ? rest.len : buf.len
+      for (i: usize = 0; i < n; i++) buf[i] = rest[i]
+        self.pos += n
+      return .Ok(n)
+    }
+  }
+
+  impl Writer for Quiet {
+    fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+      self.writes++
+      return match self.output.pushBytes(data) { .Err(_) => .Err(IoError.AllocFailed), .Ok(_) => .Ok(data.len), }
+    }
+
+    fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+  }
+}
+
+test "HTTP/2 sessions send queued frames in one write before reading and resume after a timeout" {
+  a := testAlloc()
+  client := expectOk(Session<Quiet>.new(a, Role.Client, Limits.defaults(), Quiet.new(a)))
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  request: [4]Field = {
+    { ":method", "GET", false }, { ":scheme", "http", false }, { ":authority", "a", false }, { ":path", "/", false },
+  }
+  for (i: usize = 0; i < 3; i++) { _ := expectOk(client.open(request[..], true)) }
+  expectEqual(client.transport().writes, 0usize)
+  expectEqual(expectErr(client.receive()), Http2Error.Timeout)
+  expectEqual(client.transport().writes, 1usize)
+
+  // Withhold the last byte. The third request must survive the timeout.
+  n := client.transport().output.len()
+  expectOk(server.transport().input.pushBytes(client.transport().output.asBytes()[..n - 1]))
+  settings := expectOk(server.receive())
+  expectEqual(settings.kind, Kind.Settings)
+  reply: [1]Field = { { ":status", "200", false } }
+  event := Event.new(a)
+  for (i: usize = 0; i < 2; i++) {
+    expectOk(server.receiveInto(&mut event))
+    expectEqual(event.kind, Kind.Headers)
+    expectOk(server.sendHeaders(event.stream, reply[..], false))
+    expectEqual(expectOk(server.sendData(event.stream, "hello", true)), 5usize)
+  }
+  expectEqual(server.ready(), false)
+  expectEqual(expectErr(server.receiveInto(&mut event)), Http2Error.Timeout)
+  // The opening SETTINGS before the first read, then both responses together.
+  expectEqual(server.transport().writes, 2usize)
+  expectOk(server.transport().input.pushBytes(client.transport().output.asBytes()[n - 1..]))
+  third := expectOk(server.receive())
+  expectEqual(third.stream, 5u32)
+  expectOk(client.transport().input.pushBytes(server.transport().output.asBytes()))
+  bodies: usize = 0
+  while (client.active() != 1) {
+    expectOk(client.receiveInto(&mut event))
+    if (event.endStream) {
+      expectStrEqual(event.data.asStr(), "hello")
+      bodies++
+    }
+  }
+  expectEqual(bodies, 2usize)
+}
+
+test "HTTP/2 server sessions end a connection that keeps opening and canceling streams" {
+  a := testAlloc()
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  input := &mut server.transport().input
+  expectOk(input.pushStr(PREFACE))
+  expectOk(frame.appendFrame(input, SETTINGS, 0, 0, ""))
+  for (id: u32 = 1; id < 20000; id += 2) {
+    expectOk(frame.appendFrame(input, HEADERS, 5, id, "\x82\x84\x86\x41\x01z"))
+    expectOk(frame.appendFrame(input, RST_STREAM, 0, id, "\x00\x00\x00\x08"))
+  }
+  event := Event.new(a)
+  error := Http2Error.Timeout
+  while (error == Http2Error.Timeout) {
+    match server.receiveInto(&mut event) {
+      .Ok(_) => {},
+      .Err(e) => {
+        if (e == Http2Error.Timeout) break
+          error = e
+      },
+    }
+  }
+  expectEqual(error, Http2Error.Limit)
+  output := server.transport().output.asStr()
+  expectStrEqual(output[output.len - 4..], "\x00\x00\x00\x0b")
 }
