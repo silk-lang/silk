@@ -180,8 +180,9 @@ pub owned struct EmitOptions {
   /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
   /// `/DEFAULTLIB` directives, which these objects lack.
   pub noStringBuiltins: bool,
-  /// Allow hardware address scales when LLVM runs without optimization.
-  pub scaledIndices: bool,
+  /// LLVM selects the instructions for x86-64 one by one, without optimization. Address scales and
+  /// loads of whole registers then have to be spelled out.
+  pub fastSelection: bool,
   /// Section of the target's table of functions that run before `main` (`.init_array` on ELF),
   /// or empty when the unit has none. A data object whose symbol starts with
   /// `initializerPrefix` holds the address of one such function and goes into this section.
@@ -211,7 +212,7 @@ impl EmitOptions {
       .lines = false,
       .fileBase = 0,
       .noStringBuiltins = false,
-      .scaledIndices = false,
+      .fastSelection = false,
       .initializerSection = ByteBuf.new(a),
       .initializerPrefix = ByteBuf.new(a),
       .weakSymbols = Vec<ByteBuf>.new(a),
@@ -1422,7 +1423,7 @@ owned struct Emitter {
   located: u64,
   /// `EmitOptions.noStringBuiltins`.
   noStringBuiltins: bool,
-  scaledIndices: bool,
+  fastSelection: bool,
   /// Optional `silk_seen` global reference to mark executed (`store volatile i8 1`) at function
   /// entry (`U64_MAX` if none).
   seenGlobalRef: u64,
@@ -1444,6 +1445,27 @@ fn indexStride(f: &SsaFunction, index: u64) -> usize {
     }
   }
   return 1
+}
+
+// Whether the load of a byte or of two bytes at `at` has to fill its register itself. A plain one
+// keeps the register's upper part and so waits for whatever was in there last. The conversion that
+// follows some loads becomes one instruction with them and fills the register already.
+fn needsWholeRegister(f: &SsaFunction, insts: &[usize], at: usize) -> bool {
+  const inst := f.instructionRef(insts[at])
+  if let Operation.Load { .. } = inst.operation {
+    if (inst.kind.isVector() || !inst.kind.isInteger()) return false
+    if (inst.kind.bits != 8 && inst.kind.bits != 16) return false
+    for (i := at + 1; i < insts.len; i++) {
+      const next := f.instructionRef(insts[i])
+      if (next.removed) continue
+      if let Operation.Cast { operation } = next.operation {
+        if (operation == Cast.ZExt || operation == Cast.SExt) return f.operandsOf(insts[i])[0] != inst.result
+      }
+      return true
+    }
+    return true
+  }
+  return false
 }
 
 // Recognize a diamond returning either table[row * stride + column]
@@ -2035,7 +2057,8 @@ impl Emitter {
     instIndex: usize,
     inst: &Instruction,
     renames: &SymbolMap,
-    freezePointer: bool
+    freezePointer: bool,
+    wholeRegister: bool
   ) -> Result<bool, EmitError> {
     const a := module.alloc()
     const ops := f.operandsOf(instIndex)
@@ -2111,7 +2134,12 @@ impl Emitter {
         // Freeze one arm to prevent LLVM from sinking both pointer
         // loads through the merge. The pointer feeds a load on this
         // path, so all defined executions already require a valid value.
-        const res := freezePointer ? (try mapAllocU64(module.freeze(raw))) : raw
+        res := freezePointer ? (try mapAllocU64(module.freeze(raw))) : raw
+        if (wholeRegister) {
+          const wordTy := try mapAllocU64(module.integer(32))
+          const wide := try mapAllocU64(module.cast(Bitcode.castZExt(), raw, wordTy))
+          res = try mapAllocU64(module.cast(Bitcode.castTrunc(), wide, resTy))
+        }
         self.defineValue(module, inst.result, res)
       },
       Operation.Store { offset, alignment, isVolatile } => {
@@ -2139,7 +2167,7 @@ impl Emitter {
         const base := try self.getValue(module, f, ops[0], renames)
         // A typed GEP can select a scaled address at O0. Keep the
         // original mul available for other users of the byte count.
-        const stride := self.scaledIndices ? indexStride(f, ops[1]) : 1usize
+        const stride := self.fastSelection ? indexStride(f, ops[1]) : 1usize
         indexValue := ops[1]
         if (stride != 1) { indexValue = f.operandsOf(f.producerOf(indexValue))[0] }
         const elementBits := stride * 8
@@ -3047,7 +3075,8 @@ impl Emitter {
       const inst := &numbered[instIndex]
       if (!inst.removed) {
         _ := try mapAllocBool(self.locate(module, inst.place))
-        _ := try self.emitInstruction(module, f, instIndex, inst, renames, instIndex == freezeAt)
+        const whole := self.fastSelection && needsWholeRegister(f, insts, at)
+        _ := try self.emitInstruction(module, f, instIndex, inst, renames, instIndex == freezeAt, whole)
       }
       at = at + 1
     }
@@ -3236,7 +3265,7 @@ fn emitFunctionRecordingBlocksWithSeen(
     .fileBase = options.fileBase,
     .located = 0,
     .noStringBuiltins = options.noStringBuiltins,
-    .scaledIndices = options.scaledIndices,
+    .fastSelection = options.fastSelection,
     .seenGlobalRef = seenGlobalRef,
   }
   const fnRef := try state.emitFunction(module, function, emittedName, linkage, renames)
@@ -3840,7 +3869,7 @@ test "backend.ssa_llvm lowers control flow, phis, switches, memory, calls, data 
   opts.lines = true
   opts.fileBase = 10
   opts.noStringBuiltins = true
-  opts.scaledIndices = true
+  opts.fastSelection = true
 
   digest: [16]u8 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
   seenRecs := Vec<SeenRecord>.new(a)
@@ -4376,6 +4405,51 @@ test "backend.ssa_llvm moderates branch weights only for short updates in enable
   expectTrue(!cheapUpdate(&f, body, join))
   _ := expectOk(f.restart("reuse", 64))
   expectTrue(!f.moderateUpdateHints)
+}
+
+test "backend.ssa_llvm loads bytes into whole registers unless a conversion does so" {
+  const a := testAlloc()
+  const byte := Kind.integer(8)
+  const word := Kind.integer(32)
+  f := expectOk(SsaFunction.new(a, "bytes", 64))
+  const p := expectOk(f.argument(Kind.address(64)))
+  f.setResult(word)
+  const entry := expectOk(f.newBlock())
+  f.startBlock(entry)
+  // Stored later: nothing after the load fills the register.
+  const plain := expectOk(f.load(byte, p, 0, 1))
+  const pair := expectOk(f.load(Kind.integer(16), p, 2, 2))
+  const full := expectOk(f.load(word, p, 4, 4))
+  // LLVM makes one instruction of these two.
+  const widened := expectOk(f.load(byte, p, 8, 1))
+  const wide := expectOk(f.cast(Cast.SExt, widened, word))
+  _ := expectOk(f.store(plain, p, 16, 1))
+  _ := expectOk(f.store(pair, p, 18, 2))
+  const sum := expectOk(f.binary(Binary.Add, full, wide))
+  _ := expectOk(f.ret(sum))
+  _ := expectOk(f.finish())
+  const insts := f.block(0).instructions.asSlice()
+  loads: [4]u64 = { plain, pair, full, widened }
+  expected: [4]bool = { true, true, false, false }
+  for (i := 0usize; i < 4; i++) {
+    at := 0usize
+    while (insts[at] != f.producerOf(loads[i])) { at += 1 }
+    expectEqual(needsWholeRegister(&f, insts, at), expected[i])
+  }
+
+  unit := Lowered.make(a)
+  lowered: LoweredFunction = { .function = f, .exported = expectOk(ByteBuf.fromStr(a, "bytes")) }
+  _ := expectOk(unit.functions.push(lowered))
+  for (fast := 0usize; fast < 2; fast++) {
+    opts := EmitOptions.plain(a)
+    opts.fastSelection = fast == 1
+    mod := Module.make(a)
+    _ := expectOk(emitUnit(&mut mod, &unit, 64, &opts))
+    const ir := expectOk(BitcodeText.print(&mod))
+    expectTrue((containsBytes(ir.asBytes(), "zext i8") ? 1usize : 0usize) == fast)
+    expectTrue((containsBytes(ir.asBytes(), "zext i16") ? 1usize : 0usize) == fast)
+    expectTrue(containsBytes(ir.asBytes(), "sext i8"))
+  }
 }
 
 test "backend.ssa_llvm retains one indexed choice only for matching ordinary reads" {
