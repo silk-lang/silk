@@ -339,36 +339,43 @@ memcmp:
   sbb eax, eax
   or eax, 1
   ret
-6:
+6: # Below 8 bytes in one comparison, since where such keys differ is hard to predict.
   cmp edx, 4
   jb 7f
   mov eax, [rdi]
   mov ecx, [rsi]
-  cmp eax, ecx
-  jne 8f
-  mov eax, [rdi+rdx-4]
-  mov ecx, [rsi+rdx-4]
-  cmp eax, ecx
-  jne 8f
-  xor eax, eax
+  mov r8d, [rdi+rdx-4]
+  mov r9d, [rsi+rdx-4]
+  shl r8, 32
+  shl r9, 32
+  or rax, r8
+  or rcx, r9
+  bswap rax
+  bswap rcx
+  cmp rax, rcx
+  seta al
+  sbb al, 0
+  movsx eax, al
   ret
-8:
-  bswap eax
-  bswap ecx
-  cmp eax, ecx
-  sbb eax, eax
-  or eax, 1
-  ret
-7:
-  xor ecx, ecx
-10:
-  cmp rcx, rdx
+7: # The first, the middle and the last of up to three bytes
+  test edx, edx
   je 11f
-  movzx eax, byte ptr [rdi+rcx]
-  movzx r8d, byte ptr [rsi+rcx]
-  add rcx, 1
-  sub eax, r8d
-  je 10b
+  movzx eax, byte ptr [rdi]
+  movzx ecx, byte ptr [rsi]
+  movzx r8d, byte ptr [rdi+rdx-1]
+  movzx r9d, byte ptr [rsi+rdx-1]
+  shl eax, 16
+  shl ecx, 16
+  or eax, r8d
+  or ecx, r9d
+  shr edx, 1
+  movzx r8d, byte ptr [rdi+rdx]
+  movzx r9d, byte ptr [rsi+rdx]
+  shl r8d, 8
+  shl r9d, 8
+  or eax, r8d
+  or ecx, r9d
+  sub eax, ecx
   ret
 11:
   xor eax, eax
