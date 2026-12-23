@@ -237,9 +237,9 @@ static i64 map(u64 size) {
   return __vel_rt_syscall(0, (i64)size, 3, 0x22, -1, 0, SYS_mmap);
 }
 
-/* Make `top` larger than `size`. */
-static int extend(u64 size) {
-  const u64 wanted = (size + LEAST + GROWTH + PAGE - 1) & ~(PAGE - 1);
+/* Make `top` larger than `size`, with about `more` bytes to spare. */
+static int extendBy(u64 size, u64 more) {
+  const u64 wanted = (size + 2 * LEAST + 16 + more + PAGE - 1) & ~(PAGE - 1);
   u64 at;
   u64 end;
   if (heapEnd == NULL) {
@@ -292,6 +292,11 @@ static int extend(u64 size) {
   topSize = wanted - 16;
   top->head = topSize | BEFORE;
   return 1;
+}
+
+/* Take less when the process may not have a full step more. */
+static int extend(u64 size) {
+  return extendBy(size, GROWTH) || extendBy(size, 1ul << 20) || extendBy(size, 0);
 }
 
 /* A chunk of `size` bytes from the end of the heap. `top` always keeps room for a closing chunk. */
@@ -395,8 +400,8 @@ static Chunk *fromPieces(u64 size) {
   return c;
 }
 
-/* A chunk to cut small chunks from. Free memory comes first, since a program can otherwise keep
-   growing while it moves from blocks of one size to another. */
+/* A chunk to cut small chunks from, or one of just `size` bytes. Free memory comes first, since a
+   program can otherwise keep growing while it moves from blocks of one size to another. */
 static Chunk *toCut(u64 size) {
   Chunk *c = fromLists(CUT_SIZE);
   if (c == NULL) { c = fromPieces(size + LEAST); }
@@ -405,6 +410,7 @@ static Chunk *toCut(u64 size) {
     c = fromLists(CUT_SIZE);
     if (c == NULL) { c = fromPieces(size + LEAST); }
   }
+  if (c == NULL) { c = fromLists(size); }
   return c != NULL ? c : fromTop(CUT_SIZE);
 }
 
@@ -413,6 +419,7 @@ static void *smallChunk(u64 size) {
   if (cutLeft < size + LEAST) {
     c = toCut(size);
     if (c == NULL) { return NULL; }
+    if (SIZE(c) < size + LEAST) { return DATA(c); }
     if (cutLeft != 0) {
       /* The rest is always a whole chunk. */
       cut->head |= USED;
@@ -780,7 +787,7 @@ static char *longDirectory(char **block) {
   u64 room = 16384;
   char *path = malloc(room);
   u64 at = room - 1;
-  int fd = (int)check(__vel_rt_syscall((i64)".", 0200000 | 02000000, 0, 0, 0, 0, SYS_open));
+  int fd = (int)check(__vel_rt_syscall((i64)".", 010000000 | 0200000 | 02000000, 0, 0, 0, 0, SYS_open));
   *block = NULL;
   if (path == NULL || fd < 0 || CALL2(SYS_stat, "/", &root) < 0 || CALL2(SYS_fstat, fd, &here) < 0) { goto bad; }
   path[at] = 0;
@@ -804,15 +811,17 @@ static char *longDirectory(char **block) {
       const char *name = (const char *)entry + 19;
       Stat each;
       if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) { continue; }
-      /* The number in an entry is that of the directory below a mount, so look at the file then. */
-      if (above.device == here.device && *(u64 *)entry != here.file) { continue; }
+      /* The number in the entry can be another one, as for a directory with a mount on it. */
       if (__vel_rt_syscall(fd, (i64)name, (i64)&each, 0x100, 0, 0, SYS_newfstatat) < 0) { continue; }
       if (each.device != here.device || each.file != here.file) { continue; }
       length = strlen(name);
       if (at < length + 1) {
         const u64 used = room - at;
         char *larger = malloc(room * 2);
-        if (larger == NULL) { break; }
+        if (larger == NULL) {
+          length = 0;
+          break;
+        }
         memcpy(larger + room * 2 - used, path + at, used);
         free(path);
         path = larger;
@@ -971,8 +980,9 @@ char *realpath(const char *path, char *out) {
     linked = __vel_rt_syscall((i64)done, (i64)target, sizeof(target), 0, 0, 0, SYS_readlink);
     if (linked == -EINVAL) { /* it exists, and is no link */
       if (needsDirectory(rest + at)) {
-        memcpy(done + size, "/./", 4);
-        if (CALL2(SYS_access, done, 0) < 0) { goto end; }
+        Stat found;
+        memcpy(done + size, "/", 2);
+        if (CALL2(SYS_stat, done, &found) < 0) { goto end; }
       }
       continue;
     }
@@ -1040,32 +1050,66 @@ char *getenv(const char *name) {
    again when the same variable gets the same value. */
 typedef struct Text {
   struct Text *next;
+  u64 hash;
+  u64 size;
   char text[];
 } Text;
 
-static Text *texts[64];
+static Text *firstTexts[64];
+static Text **texts;
+static u64 textSlots; /* a power of two */
+static u64 textCount;
+
+static void growTexts(void) {
+  const u64 slots = textSlots * 4;
+  Text **larger = calloc(slots, sizeof(Text *));
+  u64 i;
+  if (larger == NULL) { return; } /* the lists only get longer */
+  for (i = 0; i < textSlots; i++) {
+    Text *each = texts[i];
+    while (each != NULL) {
+      Text *next = each->next;
+      Text **slot = &larger[each->hash & (slots - 1)];
+      each->next = *slot;
+      *slot = each;
+      each = next;
+    }
+  }
+  if (texts != firstTexts) { free(texts); }
+  texts = larger;
+  textSlots = slots;
+}
 
 static char *keepText(const char *name, u64 length, const char *value) {
-  const u64 size = strlen(value) + 1;
-  u32 hash = 0;
+  const u64 rest = strlen(value) + 1;
+  const u64 size = length + 1 + rest;
+  u64 hash = 0xcbf29ce484222325ul;
   u64 i;
   Text *each;
-  for (i = 0; i < length; i++) { hash = hash * 31 + (u8)name[i]; }
-  for (i = 0; i < size; i++) { hash = hash * 31 + (u8)value[i]; }
-  hash = (hash * 0x9e3779b1u) >> 26;
-  for (each = texts[hash]; each != NULL; each = each->next) {
-    if (strlen(each->text) == length + size && each->text[length] == '=' && memcmp(each->text, name, length) == 0
-        && memcmp(each->text + length + 1, value, size) == 0) {
+  if (textSlots == 0) {
+    texts = firstTexts;
+    textSlots = 64;
+  }
+  for (i = 0; i < length; i++) { hash = (hash ^ (u8)name[i]) * 0x100000001b3ul; }
+  for (i = 0; i < rest; i++) { hash = (hash ^ (u8)value[i]) * 0x100000001b3ul; }
+  hash ^= hash >> 32;
+  for (each = texts[hash & (textSlots - 1)]; each != NULL; each = each->next) {
+    if (each->hash == hash && each->size == size && memcmp(each->text, name, length) == 0
+        && each->text[length] == '=' && memcmp(each->text + length + 1, value, rest) == 0) {
       return each->text;
     }
   }
-  each = malloc(sizeof(Text) + length + 1 + size);
+  each = malloc(sizeof(Text) + size);
   if (each == NULL) { return NULL; }
+  if (textCount >= textSlots * 2) { growTexts(); }
+  textCount++;
   memcpy(each->text, name, length);
   each->text[length] = '=';
-  memcpy(each->text + length + 1, value, size);
-  each->next = texts[hash];
-  texts[hash] = each;
+  memcpy(each->text + length + 1, value, rest);
+  each->hash = hash;
+  each->size = size;
+  each->next = texts[hash & (textSlots - 1)];
+  texts[hash & (textSlots - 1)] = each;
   return each->text;
 }
 
@@ -1090,10 +1134,14 @@ int setenv(const char *name, const char *value, int replace) {
   if (text == NULL) { return -1; }
   if (entry == NULL) {
     char **list;
+    const int own = environ == ownEnvironment;
     while (environ != NULL && environ[count] != NULL) { count++; }
-    list = realloc(environ == ownEnvironment ? ownEnvironment : NULL, (count + 2) * sizeof(char *));
+    list = realloc(own ? ownEnvironment : NULL, (count + 2) * sizeof(char *));
     if (list == NULL) { return -1; }
-    if (environ != ownEnvironment) { memcpy(list, environ, count * sizeof(char *)); }
+    if (!own) {
+      memcpy(list, environ, count * sizeof(char *));
+      free(ownEnvironment);
+    }
     ownEnvironment = list;
     environ = list;
     entry = list + count;
@@ -1113,6 +1161,10 @@ int unsetenv(const char *name) {
 }
 
 int clearenv(void) {
+  if (environ == ownEnvironment) {
+    free(ownEnvironment);
+    ownEnvironment = NULL;
+  }
   environ = NULL;
   return 0;
 }
