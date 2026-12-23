@@ -29,6 +29,11 @@ import backend.ssa_function {
   SsaFunction,
   none,
 }
+import backend.ssa_control_flow
+import backend.ssa_dead_code
+import backend.ssa_decided_edges
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_inline { ExitLimits, copyExitTests }
 import backend.ssa_verification as verify
 import backend.x86_elf_object as elf
 import backend.x86_encode as enc
@@ -65,6 +70,7 @@ fn emitWithHolds(a: AllocRef, function: &mut SsaFunction, symbol: &[u8], exporte
 fn keepHolds(from: &xf.Holds, into: &mut xf.Holds) -> Result<bool, AllocError>
 fn takeIntoLoops(a: AllocRef, function: &mut SsaFunction, level: OptLevel, holds: &mut xf.Holds) -> Result<bool, AllocError>
 pub fn emitWithSlots(a: AllocRef, function: &mut SsaFunction, symbol: &[u8], exported: &[u8], seenSymbol: &[u8], level: OptLevel, wantSlots: bool, slotOffsets: &mut Vec<i32>) -> Result<Function, ObjectError>
+fn exitBeforeFrame(em: &mut xst.Emitter, function: &SsaFunction, level: OptLevel) -> Result<bool, ObjectError>
 fn prepareEmitter(em: &mut xst.Emitter, function: &SsaFunction, symbol: &[u8], wantSlots: bool, slotOffsets: &mut Vec<i32>) -> Result<bool, AllocError>
 fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool, debugOffsets: &mut [i32]) -> Result<bool, AllocError>
 
@@ -398,16 +404,10 @@ fn emitAttempt(
       .Err(e) => { return .Err(ObjectError.Alloc(e)) },
     }
   }
-  // No stack addresses or calls on the copied path. The original
-  // frame is still available to the rest of the function.
-  if (optimizeC && level.isSpeed() && !wantSlots && seenSymbol.len == 0 && em.code.len() == 0
+  if (level.isSpeed() && !wantSlots && seenSymbol.len == 0 && em.code.len() == 0 && tryDefer
     && deferred == ~0usize && em.frame.shrinkWrapLeafBlock == ~0usize
-    && em.frame.savedCount > 0 && !em.frame.hasDynamicSlot
-    && !em.frame.hasVaStart && !em.frame.hasInlineAsm && !xst.isNakedFunction(function)) {
-    match linear.readerGuard(&mut em.code, function) {
-      .Ok(matched) => { if (matched) { em.readerPrefix = em.code.len() } else { em.code.clear() } },
-      .Err(e) => { return .Err(ObjectError.Alloc(e)) },
-    }
+    && !em.frame.hasDynamicSlot && !em.frame.hasVaStart && !em.frame.hasInlineAsm && !xst.isNakedFunction(function)) {
+    try exitBeforeFrame(&mut em, function, level)
   }
   retry := false
   const start := wantSlots ? slotOffsets.len() - em.frame.slotOffsets.len() : slotOffsets.len()
@@ -460,6 +460,97 @@ fn emitAttempt(
     .locations = locs,
     .align64 = align64,
   })
+}
+
+// Makes `tests` the tests at the start of `function` that can return at once, and a call of it where
+// they do not. False if there are none worth the `cost` of its frame.
+fn exitTests(a: AllocRef, tests: &mut SsaFunction, function: &SsaFunction, cost: usize, lead: u64) -> Result<bool, AllocError> {
+  const limits := ExitLimits { .blocks = cost < 12 ? cost * 2 : 24, .instructions = cost < 16 ? cost * 4 : 64, .wide = true }
+  if (!try copyExitTests(a, tests, function, limits, lead)) { return .Ok(false) }
+  params := Vec<ParameterAbi>.new(a)
+  classes := Vec<AbiValueClass>.new(a)
+  for (i := 0usize; i < function.arguments.len(); i++) {
+    try params.push(function.argumentAbi(i))
+    try classes.push(function.argumentValueClass(i))
+  }
+  if (lead != none()) {
+    // Passed on, so that it is still there after the tests.
+    try params.push(ParameterAbi.plain())
+    try classes.push(AbiValueClass.Default)
+  }
+  const abi := try tests.addCallAbiWithClasses(function.callingConvention, AbiExtension.None, AbiValueClass.Default, params.asSlice(), classes.asSlice())
+  passed := Vec<u64>.new(a)
+  try passed.pushSlice(tests.arguments.asSlice())
+  const result := try tests.callWithAbi(function.name(), passed.asSlice(), function.result, Kind.unit(), abi)
+  _ := try tests.ret(function.result.isUnit() ? none() : result)
+  _ := try tests.finish()
+  // The tests alone need less than the function did.
+  _ := try ssa_control_flow.simplify(tests)
+  graph := try SsaGraph.of(a, tests)
+  _ := try ssa_decided_edges.simplify(tests, &mut graph)
+  _ := try ssa_control_flow.simplifyUpdatingGraph(tests, &mut graph)
+  _ := try ssa_dead_code.eliminate(tests, &graph)
+  if (function.heldCount() < tests.heldCount() * 2) { return .Ok(false) }
+  return .Ok(true)
+}
+
+// Starts the code of a function that has `arguments` with `tests`. With `read`, a jump goes past
+// them, which a linker that knows the first call of the function to be the load of a field replaces
+// by that load: then the tests have its result, and so does the function after them.
+fn placeTests(em: &mut xst.Emitter, tests: &[u8], arguments: usize, read: bool) -> Result<bool, AllocError> {
+  if (!read) { return em.code.pushBytes(tests) }
+  registers: [6]u8 = { enc.rdi(), enc.rsi(), enc.rdx(), enc.rcx(), enc.r8(), enc.r9() }
+  const skip := try enc.jmpRel32(&mut em.code)
+  try enc.nop(&mut em.code)
+  _ := try enc.movRr32(&mut em.code, registers[arguments], enc.rax())
+  _ := try em.code.pushBytes(tests)
+  _ := try enc.movRr32(&mut em.code, enc.rax(), registers[arguments])
+  em.readerPrefix = em.code.len()
+  enc.patchRel32(&mut em.code, skip, em.readerPrefix)
+  return .Ok(true)
+}
+
+// Puts the tests that let `function` return at once ahead of its frame, as code of their own that
+// ends by going on into the function proper, which then starts over. A function called for nothing
+// most of the time saves its registers only when it has work to do.
+fn exitBeforeFrame(em: &mut xst.Emitter, function: &SsaFunction, level: OptLevel) -> Result<bool, ObjectError> {
+  // What setting up the frame and taking it down costs, in instructions.
+  const fp := &em.frame
+  const cost := 2 * (fp.savedCount + (fp.subRspBytes != 0 ? 1usize : 0usize) + (fp.omitFramePointer ? 0usize : 1usize))
+  if (cost == 0 || function.arguments.len() > 6 || function.blockCount() < 3
+    || function.resultExtension != AbiExtension.None) { return .Ok(false) }
+  const a := em.alloc
+  tests := match SsaFunction.make(a, function.name(), 64) {
+    .Ok(empty) => empty,
+    .Err(e) => { return .Err(ObjectError.Alloc(e)) },
+  }
+  const lead := em.optimizeC ? linear.leadingRead(function) : none()
+  match exitTests(a, &mut tests, function, cost, lead) {
+    .Ok(any) => { if (!any) { return .Ok(false) } },
+    .Err(e) => { return .Err(ObjectError.Alloc(e)) },
+  }
+  slots := Vec<i32>.new(a)
+  tenth := xf.TenthUse.new(a)
+  holds := xf.Holds.new(a)
+  made := try emitAttempt(a, &tests, function.name(), "", "", level, false, &mut slots, false, false, &mut tenth, &mut holds)
+  if (made.unwind.hasFramePointer || made.unwind.savedCalleeMask != 0 || made.unwind.framelessCfaOffset != 8
+    || made.rodata.len() != 0 || made.rodataJumps.len() != 0 || made.relocations.isEmpty()) { return .Ok(false) }
+  // The tail calls of the function go to what follows. The last one is not needed for that.
+  size := made.code.len()
+  const calls := made.relocations.asSlice()
+  for (i := 0usize; i < calls.len; i++) {
+    if (calls[i].kind != RelocationKind.Plt32 || calls[i].offset == 0 || made.code.asBytes()[calls[i].offset - 1] != 0xE9) { return .Ok(false) }
+    if (calls[i].offset + 4 == made.code.len()) { size = calls[i].offset - 1 }
+  }
+  // The offsets of the frame's setup are bytes.
+  if (size + 13 + 2 * em.frame.savedCount + (lead == none() ? 0usize : 12usize) > 255) { return .Ok(false) }
+  for (i := 0usize; i < calls.len; i++) {
+    if (calls[i].offset < size) { enc.patchRel32(&mut made.code, calls[i].offset, size) }
+  }
+  match placeTests(em, made.code.asBytes()[..size], function.arguments.len(), lead != none()) {
+    .Ok(_) => { return .Ok(true) },
+    .Err(e) => { return .Err(ObjectError.Alloc(e)) },
+  }
 }
 
 fn prepareEmitter(
@@ -779,11 +870,15 @@ fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], def
     }
     if (function.literalPool.len() != 0) { try em.rodata.pushBytes(function.literalPool.asBytes()) }
     if (deferred != ~0usize) { em.frame.omitFramePointer = true }
-    // A wrapper that only tail-jumps has no call-site alignment requirement.
-    // Once the last call is confirmed as a jump, drop the empty RBP frame.
-    if (function.blockCount() == 1 && em.frame.soleCall != ~0usize && em.frame.savedCount == 0 && em.frame.subRspBytes == 0
-      && seenSymbol.len == 0 && xctl.findTailCallInst(em, function, 0, naked) == em.frame.soleCall) {
+    // A function whose only call is a jump out of it has no call-site alignment requirement.
+    // Once that is confirmed, drop the frame that is there for nothing else.
+    const sole := em.frame.soleCall
+    const padded := em.frame.omitFramePointer && em.frame.subRspBytes == 8 && em.frame.frameBaseOff == 0
+    if (sole != ~0usize && em.frame.savedCount == 0 && (em.frame.subRspBytes == 0 || padded)
+      && seenSymbol.len == 0 && (function.blockCount() == 1 || (deferred == ~0usize && function.arguments.len() <= 6))
+      && xctl.findTailCallInst(em, function, function.instructionRef(sole).block, naked) == sole) {
       em.frame.omitFramePointer = true
+      em.frame.subRspBytes = 0
     }
     em.tenthUsed = false
     try xst.emitPrologue(em, function)
@@ -1795,5 +1890,50 @@ test "x86_emit a guarded C pointer adjustment can tail-call before the frame" {
       expectEqual(emitted.code.asBytes()[at - 6], 0xE9u8)
       expectEqual(emitted.relocations.asSlice()[0].offset, at - 5)
     }
+  }
+}
+
+test "x86_emit tests that can return at once come before the frame" {
+  const a := testAlloc()
+  const word := Kind.integer(32)
+  // The second starts with a call that a linker can find to be a load.
+  for (variant := 0usize; variant < 3; variant++) {
+    f := expectOk(SsaFunction.make(a, "early", 64))
+    const p := expectOk(f.argument(Kind.address(64)))
+    const x := expectOk(f.argument(word))
+    const entry := expectOk(f.newBlock())
+    const more := expectOk(f.newBlock())
+    const work := expectOk(f.newBlock())
+    const done := expectOk(f.newBlock())
+    f.startBlock(entry)
+    one: [1]u64 = { p }
+    const limit := variant == 1 ? expectOk(f.call("limit", one[..], word)) : expectOk(f.load(word, p, 8, 4))
+    // What has an effect cannot be done a second time.
+    if (variant == 2) { _ := expectOk(f.store(x, p, 12, 4)) }
+    const small := expectOk(f.compare(Predicate.Ult, x, limit))
+    _ := expectOk(f.branchIf(small, done, more))
+    f.startBlock(more)
+    const flags := expectOk(f.load(Kind.integer(8), p, 0, 1))
+    const clear := expectOk(f.integer(8, 0))
+    const busy := expectOk(f.compare(Predicate.Ne, flags, clear))
+    _ := expectOk(f.branchIf(busy, done, work))
+    f.startBlock(work)
+    both: [3]u64 = { p, x, limit }
+    for (i := 0usize; i < 12; i++) { _ := expectOk(f.call("step", both[..], Kind.unit())) }
+    _ := expectOk(f.jump(done))
+    f.startBlock(done)
+    _ := expectOk(f.ret(none()))
+    _ := expectOk(f.finish())
+    const made := expectOk(emitC(a, &mut f, "early", "", OptLevel.O2))
+    const code := made.code.asBytes()
+    // `push rbx` starts the frame, `ret` ends the tests.
+    frame := 0usize
+    while (frame < code.len && code[frame] != 0x53) { frame++ }
+    ends := false
+    for (i := 0usize; i < frame; i++) { if (code[i] == 0xC3) { ends = true } }
+    expectTrue(ends == (variant < 2))
+    expectTrue((code[0] == 0xE9) == (variant == 1))
+    expectTrue(made.unwind.savedCalleeMask != 0)
+    expectTrue(@cast<usize>(made.unwind.savesEnd) > frame)
   }
 }
