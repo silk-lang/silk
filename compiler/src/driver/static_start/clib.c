@@ -737,16 +737,11 @@ static u64 writeAll(File *f, const u8 *data, u64 size) {
   return done;
 }
 
-/* Write what is waiting. What could not be written stays, as in glibc. */
+/* Write what is waiting. What could not be written is lost, as in glibc. */
 static int flushOut(File *f) {
   const u64 size = waiting(f);
-  if (size != 0) {
-    const u64 done = writeAll(f, f->writeBase, size);
-    memmove(f->writeBase, f->writeBase + done, size - done);
-    f->write -= done;
-    if (done < size) { return EOF; }
-  }
-  return 0;
+  f->write = f->writeBase;
+  return writeAll(f, f->writeBase, size) == size ? 0 : EOF;
 }
 
 /* Forget what was read ahead and move the file back to the place the program has reached. */
@@ -777,6 +772,10 @@ static int startWriting(File *f) {
   return 0;
 }
 
+/* What `put` returns when all bytes reached the buffer but not the file. For `fwrite` that is enough. */
+#define NOT_SENT (~0ul)
+
+/* Tell how much was written. As in glibc, that includes what filled a buffer that then got lost. */
 static u64 put(File *f, const u8 *data, u64 size) {
   u64 done = 0;
   u64 now = size;
@@ -791,9 +790,10 @@ static u64 put(File *f, const u8 *data, u64 size) {
       if (now <= (u64)(f->bufferEnd - f->write)) {
         memcpy(f->write, data, now);
         f->write += now;
-        if (flushOut(f) != 0) { return 0; }
+        if (flushOut(f) != 0) { return now == size ? NOT_SENT : now; }
       } else {
-        if (flushOut(f) != 0) { return 0; }
+        const u64 part = (u64)(f->bufferEnd - f->write);
+        if (flushOut(f) != 0) { return part; }
         done = writeAll(f, data, now);
         if (done < now) { return done; }
       }
@@ -809,7 +809,7 @@ static u64 put(File *f, const u8 *data, u64 size) {
     if (waiting(f) != 0) {
       memcpy(f->write, data, part);
       f->write += part;
-      if (flushOut(f) != 0) { return done; }
+      if (flushOut(f) != 0) { return done + part; }
       data += part;
       done += part;
       now -= part;
@@ -958,6 +958,7 @@ char *fgets(char *out, int size, File *f) {
 i64 getdelim(char **text, u64 *size, int byte, File *f) {
   u64 length = 0;
   if (text == NULL || size == NULL) {
+    f->flags |= FAILED;
     errno = EINVAL;
     return -1;
   }
@@ -965,7 +966,10 @@ i64 getdelim(char **text, u64 *size, int byte, File *f) {
   if (f->flags & FAILED) { return -1; }
   if (*text == NULL || *size == 0) {
     char *block = realloc(*text, 120);
-    if (block == NULL) { return -1; }
+    if (block == NULL) {
+      f->flags |= FAILED;
+      return -1;
+    }
     *text = block;
     *size = 120;
   }
@@ -981,7 +985,10 @@ i64 getdelim(char **text, u64 *size, int byte, File *f) {
     if (length + ready + 1 > *size) {
       const u64 more = length + ready + 1 > 2 * *size ? length + ready + 1 : 2 * *size;
       char *block = realloc(*text, more);
-      if (block == NULL) { return -1; }
+      if (block == NULL) {
+        f->flags |= FAILED;
+        return -1;
+      }
       *text = block;
       *size = more;
     }
@@ -1013,7 +1020,7 @@ u64 fwrite(const void *data, u64 width, u64 count, File *f) {
   u64 done;
   if (size == 0) { return 0; }
   done = put(f, data, size);
-  return done == size ? count : done / width;
+  return done == size || done == NOT_SENT ? count : done / width;
 }
 
 int fputs(const char *text, File *f) {
@@ -1136,20 +1143,16 @@ int fileno(File *f) {
 
 int setvbuf(File *f, char *buffer, int kind, u64 size) {
   if (kind < 0 || kind > 2) { return EOF; }
-  flushOut(f);
-  /* What was read ahead stays in the buffer that it is in. */
-  if (ahead(f) != 0) { return 0; }
   f->flags = (f->flags & ~(UNBUFFERED | LINES)) | KNOWN | (kind == 2 ? UNBUFFERED : kind == 1 ? LINES : 0);
-  if (kind == 2) {
-    useBuffer(f, NULL, 0);
-  } else if (buffer != NULL && size != 0) {
-    useBuffer(f, (u8 *)buffer, size);
-  } else if (f->buffer == NULL || f->buffer == f->small) {
-    f->buffer = NULL;
+  if (kind != 2 && buffer == NULL) {
+    /* Only the kind changes. Bytes that are in the buffer stay there. */
     settle(f);
-  } else {
     limitWrites(f);
+    return 0;
   }
+  if (flushOut(f) != 0 || dropAhead(f) != 0) { return EOF; }
+  if (size == 0) { f->flags |= UNBUFFERED; }
+  useBuffer(f, f->flags & UNBUFFERED ? NULL : (u8 *)buffer, size);
   return 0;
 }
 void setbuf(File *f, char *buffer) { setvbuf(f, buffer, buffer == NULL ? 2 : 0, 8192); }
@@ -1163,7 +1166,13 @@ i64 ftello(File *f) {
     at = lseek(f->fd, 0, 1);
   }
   if (at < 0) { return -1; }
-  return at + (i64)waiting(f) - (i64)ahead(f);
+  at += (i64)waiting(f) - (i64)ahead(f);
+  if (at < 0) {
+    /* Some devices have no position. */
+    errno = EINVAL;
+    return -1;
+  }
+  return at;
 }
 i64 ftell(File *f) { return ftello(f); }
 i64 ftello64(File *f) { return ftello(f); }
@@ -1392,7 +1401,7 @@ typedef struct {
 } Out;
 
 static void sendHeld(Out *o) {
-  if (o->waiting != 0 && put(o->file, o->hold, o->waiting) != o->waiting) { o->failed = 1; }
+  if (o->waiting != 0 && !o->failed && put(o->file, o->hold, o->waiting) != o->waiting) { o->failed = 1; }
   o->waiting = 0;
 }
 
@@ -1402,6 +1411,8 @@ static void emit(Out *o, const char *data, u64 size) {
       const u64 space = o->room - o->total;
       memcpy(o->to + o->total, data, size < space ? size : space);
     }
+  } else if (o->failed) {
+    /* Nothing follows after an error. */
   } else if (o->file->flags & UNBUFFERED) {
     if (size > sizeof(o->hold) - o->waiting) { sendHeld(o); }
     if (size > sizeof(o->hold)) {
