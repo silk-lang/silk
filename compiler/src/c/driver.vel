@@ -19,6 +19,7 @@ import c.body_cache { BodyCacheStore }
 import c.compile_unit as CU
 import c.compile_unit { CompiledUnit, UnitCodegenConfig }
 import c.cross_inline
+import c.link_record
 import c.decl_cache as DC
 import c.depfile as Depfile
 import c.depfile { DepEntry }
@@ -3065,7 +3066,7 @@ fn computeUnitFlagsHash(
   tag: &[u8] = "cc-unit-flags-v29"
   stream.append(tag)
   if (direct) { stream.appendStr(OC.nativeRevision()) }
-  if (enableLeafLoads(opts)) { stream.appendStr("c-elf-leaf-loads-v4") }
+  if (enableLeafLoads(opts)) { stream.appendStr("c-elf-leaf-loads-v5") }
   if (CU.ssaOptLevel(opts.optLevel).isSpeed()) { stream.appendStr("static-copy-expansion-v1") }
   if (!direct && opts.optLevel == CcOptLevel.O0) { stream.appendStr("llvm-fast-selection-v2") }
   if (!direct && CU.ssaOptLevel(opts.optLevel) == Level.O0) { stream.appendStr("llvm-fp-local-v1") }
@@ -4171,6 +4172,45 @@ fn watchLibraries(
   return .Ok(true)
 }
 
+fn unitFromObject(a: AllocRef, path: &[u8]) -> Result<Option<CompiledUnit>, AllocError> {
+  bytes := ByteBuf.new(a)
+  if let .Some(found) = try readFileBytes(a, path) { bytes = found }
+  if let .Some(parts) = try link_record.unpack(a, elf_input.attached(bytes.asBytes())) {
+    unit := try CU.compiledUnitFromEncoded(a, "", parts.code, "", parts.locals.asSlice())
+    unit.opt.leafMode = elf_input.permitsLeafLoads(bytes.asBytes(), false) ? LeafMode.Full
+      : (elf_input.permitsLeafLoads(bytes.asBytes(), true) ? LeafMode.Caller : LeafMode.Disabled)
+    unit.opt.linkRecord = try ByteBuf.fromSlice(a, parts.record)
+    return .Ok(.Some(unit))
+  }
+  return .Ok(.None)
+}
+
+// Appends the units that the leading objects of `inputs` were made from to `units`, and copies the
+// other inputs to `rest`. Stops at the first object without one and at the first library, so that
+// everything keeps its place in the link.
+fn unitsFromObjects(
+  a: AllocRef,
+  inputs: &[NativeLinkInput],
+  units: &mut Vec<CompiledUnit>,
+  rest: &mut Vec<NativeLinkInput>,
+) -> Result<bool, AllocError> {
+  open := true
+  for (i: usize = 0; i < inputs.len; i++) {
+    if (Type.isVariant(&inputs[i], .Object) && open) {
+      const object := &Type.payload(&inputs[i], .Object)
+      if let .Some(unit) = try unitFromObject(a, object.path.asBytes()) {
+        try units.push(unit)
+        continue
+      }
+      open = false
+    } else if (!Type.isVariant(&inputs[i], .SearchPath) && !Type.isVariant(&inputs[i], .RPath)) {
+      open = false
+    }
+    try rest.push(try NLI.copy(a, &inputs[i]))
+  }
+  return .Ok(true)
+}
+
 fn emitDirectCompileOutputs(
   a: AllocRef,
   opts: &CcOptions,
@@ -4202,6 +4242,11 @@ fn emitDirectCompileOutputs(
     cuMut := compiledUnits.asMutSlice()
     ci: usize = 0
     while (ci < cuMut.len) {
+      forLink := ByteBuf.new(a)
+      if (enableLeafLoads(opts) && !cuMut[ci].opt.linkRecord.isEmpty()) {
+        code := try cuMut[ci].x86Fragment.encode()
+        forLink = try link_record.pack(a, cuMut[ci].opt.linkRecord.asBytes(), code.asBytes(), cuMut[ci].localSymbols.asSlice())
+      }
       objBytes := match CU.packRelocatableObject(a, &mut cuMut[ci], resolvedTarget) {
         .Ok(v) => v,
         .Err(err) => {
@@ -4233,6 +4278,8 @@ fn emitDirectCompileOutputs(
         outPath = try joinPath(a, workingDir, fName.asBytes())
       }
       if (!sameBytes(outPath.asBytes(), devNull)) {
+        const known := !forLink.isEmpty() && (try elf_input.attach(a, &mut objBytes, forLink.asBytes()))
+        if (known && cuMut[ci].opt.leafMode == LeafMode.Disabled) { _ := try elf_input.markAttached(&mut objBytes) }
         if (enableLeafLoads(opts) && cuMut[ci].opt.leafMode != LeafMode.Disabled) {
           _ := try elf_input.markLeafLoads(&mut objBytes, cuMut[ci].opt.leafMode == LeafMode.Caller)
         }
@@ -4357,8 +4404,29 @@ fn emitDirectCompileOutputs(
       },
     }
   } else if (resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
-    if (enableLeafLoads(opts)) { _ := try cross_inline.inlineAcross(a, cuMut, &mut session.sources.persist) }
-    exeBytes := match CU.linkX86ElfWithLoads(a, cuMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice())) {
+    // Objects this compiler wrote become units again when that lets it inline between them.
+    const own := compiledUnits.len()
+    rest := Vec<NativeLinkInput>.new(a)
+    if (enableLeafLoads(opts) && !NLI.allowsRepeated(opts.linkerArgs.asSlice())) {
+      _ := try unitsFromObjects(a, nativeLinkInputs, compiledUnits, &mut rest)
+      syncAlloc := makeWorkerAllocator()
+      syncRef := syncAlloc.syncAllocRef()
+      const workers: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
+      const changed := try cross_inline.inlineAcross(a, syncRef.asAllocRef(), compiledUnits.asMutSlice(), &mut session.sources.persist, workers)
+      if (changed == 0) { compiledUnits.truncate(own) }
+    }
+    const libcToo := hosted && !noStdLib
+    const collect := NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())
+    const restored := compiledUnits.len() > own
+    linked := CU.linkX86ElfWithLoads(a, compiledUnits.asMutSlice(), restored ? rest.asSlice() : nativeLinkInputs,
+      libcToo, enableLeafLoads(opts), collect, mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()))
+    if (restored && Type.isVariant(&linked, .Err)) {
+      // The message should name the objects.
+      compiledUnits.truncate(own)
+      linked = CU.linkX86ElfWithLoads(a, compiledUnits.asMutSlice(), nativeLinkInputs, libcToo, enableLeafLoads(opts),
+        collect, mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()))
+    }
+    exeBytes := match linked {
       .Ok(v) => v,
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
