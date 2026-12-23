@@ -1,0 +1,179 @@
+// WebSocket messages on a server loop.
+import std.http.head { HttpError }
+import std.http.serve_types { Request, Response }
+import std.http.websocket as ws { Opcode, Receiver, Role, Sender, WebSocketError }
+import std.collections { ByteBuf, Vec }
+import std.encoding.endian
+import std.io.buffered { Duplex }
+import std.io.error { IoError }
+import std.io.writer { Writer }
+import std.mem.allocator { AllocRef }
+
+// A header with the largest length and a mask.
+const HEADER: usize = 14
+
+/// The size of the frame at the start of data, or zero if more is needed to
+/// know it. Fails if its payload is longer than max, so that no frame is
+/// collected in vain. The receiver checks everything else.
+pub fn frameSize(data: &[u8], max: usize) -> Result<usize, WebSocketError> {
+  if (data.len < 2) return .Ok(0)
+    if ((data[1] & 128) == 0) return .Err(.InvalidFrame)
+    len := @cast<u64>(data[1] & 127)
+  size: usize = 6
+  if (len == 126) {
+    if (data.len < 4) return .Ok(0)
+      len = @cast<u64>(endian.readU16Be(data, 2))
+    size = 8
+  } else if (len == 127) {
+    if (data.len < 10) return .Ok(0)
+      len = endian.readU64Be(data, 2)
+    size = 14
+  }
+  if (len > @cast<u64>(max)) return .Err(.BufferTooSmall)
+    return .Ok(size + @cast<usize>(len))
+}
+
+// Frames are built in place and never reach this.
+struct Nowhere {}
+impl Writer for Nowhere {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> { return .Err(.NotSupported) }
+  fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+}
+
+/// Append one frame. After an error out is unchanged.
+pub fn putFrame(out: &mut ByteBuf, sender: &mut Sender, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
+  start := out.len()
+  unsafe {
+    if let .Err(_) = out.extendUninitialized(data.len + HEADER) { return .Err(.IoFailed) }
+  }
+  none: [1]u8 = {}
+  used: usize = 0
+  {
+    w: Nowhere = {}
+    io := Duplex.new(none[..0], out.asMutBytes()[start..])
+    result := sender.queue(&mut io, &mut w, op, data, ~0usize)
+    if (Type.isVariant(result, .Ok)) used = io.pending()
+  }
+  out.truncate(start + used)
+  return used == 0 ? .Err(.InvalidFrame) : .Ok(true)
+}
+
+pub fn putClose(out: &mut ByteBuf, sender: &mut Sender, code: u16, reason: str) -> Result<bool, WebSocketError> {
+  body: [125]u8 = {}
+  if (reason.len > 123) return .Err(.InvalidClose)
+    endian.writeU16Be(body[..], 0, code)
+  for (i: usize = 0; i < reason.len; i++) body[2 + i] = reason[i]
+    return putFrame(out, sender, Opcode.Close, body[..2 + reason.len])
+}
+
+/// The code that tells a peer why its input was refused.
+pub fn closeCode(error: WebSocketError) -> u16 {
+  if (error == WebSocketError.InvalidText) return 1007
+    if (error == WebSocketError.BufferTooSmall) return 1009
+    return 1002
+}
+
+/// Collects a message whose fragments arrive over time. Messages of a single
+/// frame never need one.
+pub owned struct Assembly {
+  _storage: ByteBuf,
+  // Points into the storage, which does not move with this value.
+  _receiver: Receiver<'static>,
+}
+
+impl Assembly {
+  /// storage is as long as the longest message.
+  pub fn new(storage: ByteBuf) -> Self {
+    bytes := storage.asMutBytes()
+    room: &'static mut [u8] = { .ptr = bytes.ptr, .len = bytes.len }
+    assembly: Assembly = { storage, Receiver.new(Role.Server, room) }
+    return assembly
+  }
+
+  pub fn receiver(self: &mut Self) -> &mut Receiver<'static> { return &mut self._receiver }
+}
+
+/// A frame for another socket of the loop.
+pub struct Post { pub token: u64, pub from: usize, pub to: usize }
+
+pub owned struct Posts {
+  pub data: ByteBuf,
+  pub list: Vec<Post>,
+}
+
+impl Posts {
+  pub fn new(a: AllocRef) -> Self {
+    posts: Posts = { ByteBuf.new(a), Vec<Post>.new(a) }
+    return posts
+  }
+}
+
+/// One open WebSocket during a call of its handler.
+pub struct Socket<'a> {
+  _id: u64,
+  _out: &'a mut ByteBuf,
+  _sender: &'a mut Sender,
+  _posts: &'a mut Posts,
+  _live: bool,
+  /// A value for the handler to keep. It starts as given to Response.upgrade.
+  pub tag: usize,
+}
+
+impl<'a> Socket<'a> {
+  /// For the loops of this package.
+  pub fn new(id: u64, out: &'a mut ByteBuf, sender: &'a mut Sender, posts: &'a mut Posts, live: bool, tag: usize) -> Self {
+    socket: Socket<'a> = { id, out, sender, posts, live, tag }
+    return socket
+  }
+
+  /// Names this socket within its loop. Later sockets get other names.
+  pub fn id(self: &Self) -> u64 { return self._id }
+
+  /// False once this side has sent or received a Close frame.
+  pub fn live(self: &Self) -> bool { return self._live }
+
+  /// Send a Text, Binary, Ping or Pong frame. After an error nothing was sent.
+  pub fn send(self: &mut Self, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
+    if (!self._live) return .Err(.Closed)
+      if (op == Opcode.Close) return .Err(.InvalidFrame)
+      return putFrame(self._out, self._sender, op, data)
+  }
+
+  /// Send to any socket of the same loop once the handler has returned. A
+  /// name that is no longer open is ignored. A receiver that falls behind by
+  /// more than Options.maxBacklog is disconnected.
+  pub fn sendTo(self: &mut Self, id: u64, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
+    if (op == Opcode.Close) return .Err(.InvalidFrame)
+      from := self._posts.data.len()
+    try putFrame(&mut self._posts.data, self._sender, op, data)
+    post: Post = { id, from, self._posts.data.len() }
+    if let .Err(_) = self._posts.list.push(post) {
+      self._posts.data.truncate(from)
+      return .Err(.IoFailed)
+    }
+    return .Ok(true)
+  }
+
+  /// Start the closing handshake. No more messages arrive or can be sent.
+  pub fn close(self: &mut Self, code: u16, reason: str) -> Result<bool, WebSocketError> {
+    if (!self._live) return .Err(.Closed)
+      try putClose(self._out, self._sender, code, reason)
+    self._live = false
+    return .Ok(true)
+  }
+}
+
+/// Answers requests and serves WebSockets. The rules of Handler apply to every
+/// function here: they share a thread with all other connections of the loop.
+pub interface SocketHandler {
+  /// Reply like Handler.handle, or accept a socket with Response.upgrade.
+  /// Check the Origin field first if browsers with cookies may connect.
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError>
+  /// The accepted socket is open.
+  fn opened(self: &mut Self, socket: &mut Socket)
+  /// A complete text or binary message. Text is valid UTF-8. data is valid
+  /// only until this returns. The loop answers Ping and Close by itself.
+  fn message(self: &mut Self, socket: &mut Socket, op: Opcode, data: &[u8])
+  /// Called once for every opened socket, whatever ended it.
+  fn closed(self: &mut Self, socket: &mut Socket)
+}

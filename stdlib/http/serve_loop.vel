@@ -7,6 +7,8 @@ import std.http.message as message
 import std.http.server as server { expectsContinue, reject }
 import std.http.serve_http1 as http1 { Chunks, Reply }
 import std.http.serve_poll { Event, Poller, Stop }
+import std.http.serve_ws as sockets { Assembly, Post, Posts, Socket, SocketHandler }
+import std.http.websocket { Opcode, Receiver, Role, Sender, WebSocketError }
 import std.http.serve_types { Handler, Held, Options, PIECE, Request, Response, Step, Transport }
 import std.collections { ByteBuf, Vec }
 import std.io.writer { ByteBufWriter }
@@ -42,6 +44,8 @@ pub enum Phase {
   Head,
   Body,
   Chunked,
+  // Exchanges WebSocket messages for the rest of its life.
+  Socket,
   // The last reply is out. Reads until the peer has seen it.
   Linger,
 }
@@ -72,11 +76,21 @@ pub owned struct Conn<T> {
   closing: bool,
   // Input may remain that nobody will handle.
   linger: bool,
+  // Replies wait in the shared buffer for the end of the round.
+  staged: bool,
+  // A write has failed.
+  dead: bool,
   // Waits in the queue of connections that have used up their turn.
   queued: bool,
   // Set the deadline anew: a request was answered.
   renew: bool,
   requests: usize,
+  // The state of a WebSocket: a Close frame was sent, a Ping is unanswered,
+  // and a message in fragments has begun. At most one element.
+  parting: bool,
+  pinged: bool,
+  parts: Vec<Assembly>,
+  tag: usize,
   // Bytes moved since the deadline was set.
   progress: usize,
   // An unfinished message starts at input[start].
@@ -91,6 +105,33 @@ pub owned struct Conn<T> {
   held: Held,
 }
 
+// Replies of one connection in the shared output buffer.
+pub struct Range { token: u64, from: usize, to: usize }
+
+impl<T> Conn<T> {
+  // Add to output that waits for the socket.
+  fn append(self: &mut Self, data: &[u8]) -> bool {
+    if (self.sent >= PROGRESS && self.sent > self.output.len() / 2) {
+      rest := self.output.len() - self.sent
+      bytes := self.output.asMutBytes()
+      unsafe {
+        _ := @memmove(@cast<*void>(bytes.ptr), @cast<*const void>(bytes.ptr + self.sent), rest)
+      }
+      self.output.truncate(rest)
+      self.sent = 0
+    }
+    return Type.isVariant(self.output.pushBytes(data), .Ok)
+  }
+}
+
+pub struct Http<'a> { pub to: &'a mut dyn Handler }
+pub struct Sockets<'a> { pub to: &'a mut dyn SocketHandler }
+
+pub enum App<'a> {
+  Http(Http<'a>),
+  Sockets(Sockets<'a>),
+}
+
 /// The listening socket. Loops that share one never close it.
 pub enum Source<'a> {
   Own(TcpListener),
@@ -100,7 +141,7 @@ pub enum Source<'a> {
 pub owned struct Loop<'a, T> {
   _a: AllocRef,
   _options: Options,
-  _handler: &'a mut dyn Handler,
+  _app: App<'a>,
   _source: Source<'a>,
   _stop: &'a Stop,
   _poller: Poller,
@@ -113,8 +154,15 @@ pub owned struct Loop<'a, T> {
   _live: usize,
   _queue: Vec<u64>,
   _input: ByteBuf,
+  // Replies of this round, in the order in which they are sent. Sending them
+  // together after all input was read wakes the peers less often.
   _output: ByteBuf,
+  _staged: Vec<Range>,
   _scratch: ByteBuf,
+  // One WebSocket message. Empty until there is a WebSocket.
+  _message: ByteBuf,
+  _sender: Sender,
+  _posts: Posts,
   _now: u64,
   _date: ByteBuf,
   _dateUntil: u64,
@@ -189,16 +237,17 @@ pub enum Next { Go, Wait, Drop }
 pub struct Kept { from: usize, to: usize, alive: bool }
 
 impl<'a, T: Transport> Loop<'a, T> {
-  pub fn new(a: AllocRef, options: Options, handler: &'a mut dyn Handler, source: Source<'a>, stop: &'a Stop) -> Option<Self> {
+  pub fn new(a: AllocRef, options: Options, app: App<'a>, source: Source<'a>, stop: &'a Stop) -> Option<Self> {
     // Sums of a body and its framing must not wrap.
     if (options.maxBody > ~0usize >> 2) options.maxBody = ~0usize >> 2
       if (options.maxConnections >= 0xfffffff0usize) options.maxConnections = 0xfffffff0usize
       poller := match Poller.new(a) { .Some(p) => p, .None => { return .None }, }
     input := match storage(a, INPUT) { .Some(b) => b, .None => { return .None }, }
     state: Loop<'a, T> = {
-      ._a = a, ._options = options, ._handler = handler, ._source = source, ._stop = stop, ._poller = poller,
+      ._a = a, ._options = options, ._app = app, ._source = source, ._stop = stop, ._poller = poller,
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._free = NONE,
-      ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._scratch = ByteBuf.new(a),
+      ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
+      ._message = ByteBuf.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
       ._date = ByteBuf.new(a),
     }
     return .Some(state)
@@ -222,11 +271,19 @@ impl<'a, T: Transport> Loop<'a, T> {
         if (event.token == LISTENER) self.accept(open)
           else if (event.token != STOP) self.wake(event)
       }
+      self.sendStaged()
       self.takeTurns()
       if (self._now >= self._nearest) self.expire()
         if (!self._draining && self._stop.requested()) self.drain(open)
-        if (self._draining) {
-        if (self._live == 0 || self._now >= self._drainUntil) return true
+        self.deliver()
+      self.sendStaged()
+      if (self._draining) {
+        if (self._live == 0 || self._now >= self._drainUntil) {
+          for (i: usize = 0; i < self._conns.len(); i++) {
+            if (self._conns.asSlice()[i].phase != Phase.Free) self.release(i)
+          }
+          return true
+        }
       } else if (!self._listening && self._now >= self._acceptAt && self._live < self._options.maxConnections) {
         _ := self.listen()
       }
@@ -254,7 +311,7 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   // Milliseconds until something is due without an event.
   fn patience(self: &Self) -> i32 {
-    if (self._queue.len() != 0) return 0
+    if (self._queue.len() != 0 || self._posts.list.len() != 0) return 0
       until := self._nearest
     if (self._draining) {
       if (self._drainUntil < until) until = self._drainUntil
@@ -311,7 +368,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       a := self._a
       conn: Conn<T> = {
         .io = .None, .nextFree = NONE, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
-        .held = Held.none(), .chunks = Chunks.new(0),
+        .held = Held.none(), .chunks = Chunks.new(0), .parts = Vec<Assembly>.new(a),
       }
       if let .Err(_) = self._deadlines.push(NEVER) { return }
       if let .Err(_) = self._conns.push(conn) {
@@ -334,7 +391,8 @@ impl<'a, T: Transport> Loop<'a, T> {
   }
 
   fn release(self: &mut Self, i: usize) {
-    token := self.token(i)
+    if (self._conns.asSlice()[i].phase == Phase.Socket) self.farewell(i)
+      token := self.token(i)
     conn := &mut self._conns.asMutSlice()[i]
     if let .Some(io) = &conn.io { self._poller.remove(io.fd(), token, true) }
     a := self._a
@@ -352,6 +410,11 @@ impl<'a, T: Transport> Loop<'a, T> {
     conn.closing = false
     conn.linger = false
     conn.queued = false
+    conn.staged = false
+    conn.dead = false
+    conn.parting = false
+    conn.pinged = false
+    conn.parts.clear()
     conn.generation++
     conn.nextFree = self._free
     self._free = @cast<u32>(i)
@@ -412,17 +475,30 @@ impl<'a, T: Transport> Loop<'a, T> {
     nearest := NEVER
     for (i: usize = 0; i < self._deadlines.len(); i++) {
       if (self._deadlines.asSlice()[i] <= self._now) {
-        // A socket reports room only once much of its buffer is free. See
-        // whether a slow reader has taken something in the meantime.
-        alive := self._conns.asSlice()[i].wait == Wait.Write && self.advance(i)
-        conn := &self._conns.asSlice()[i]
-        if (alive && !(conn.blocked && conn.progress < PROGRESS)) self.schedule(i)
+        if (self.excused(i)) self.schedule(i)
           else self.release(i)
       }
       if (self._deadlines.asSlice()[i] < nearest) nearest = self._deadlines.asSlice()[i]
     }
     // Look at most every 50 ms, however many deadlines are close together.
     self._nearest = nearest < self._now + 50 ? self._now + 50 : nearest
+  }
+
+  // Whether a connection may live on after its deadline.
+  fn excused(self: &mut Self, i: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    if (conn.wait == Wait.Write) {
+      // A socket reports room only once much of its buffer is free. See
+      // whether a slow reader has taken something in the meantime.
+      if (!self.advance(i)) return false
+        after := &self._conns.asSlice()[i]
+      return !after.blocked || after.progress >= PROGRESS
+    }
+    if (conn.wait != Wait.Idle || conn.phase != Phase.Socket || conn.pinged) return false
+      conn.pinged = true
+    base := self._output.len()
+    if let .Err(_) = sockets.putFrame(&mut self._output, &mut self._sender, Opcode.Ping, "") { return false }
+    return self.stage(i, base)
   }
 
   fn drain(self: &mut Self, open: fn(TcpStream) -> Option<T>) {
@@ -439,7 +515,19 @@ impl<'a, T: Transport> Loop<'a, T> {
       // A request may have arrived in the meantime. If not, an idle
       // connection ends here.
         if (conn.phase == Phase.Head) conn.readable = true
-        self.drive(i)
+        if (conn.phase == Phase.Socket && !conn.parting) {
+        conn.parting = true
+        base := self._output.len()
+        _ := sockets.putClose(&mut self._output, &mut self._sender, 1001, "")
+        // After output that waits already.
+        if (conn.blocked) {
+          _ := conn.output.pushBytes(self._output.asBytes()[base..])
+          self._output.truncate(base)
+        } else {
+          _ := self.stage(i, base) || self.flush(i, base, false)
+        }
+      }
+      self.drive(i)
     }
   }
 
@@ -465,6 +553,13 @@ impl<'a, T: Transport> Loop<'a, T> {
     } else if (conn.phase == Phase.Body || conn.phase == Phase.Chunked) {
       wait = Wait.Body
       ms = @cast<u64>(self._options.bodyMs)
+    } else if (conn.phase == Phase.Socket) {
+      // Once a side is closing, the other has little time to follow.
+      if (!conn.parting) {
+        begun := !conn.input.isEmpty() || conn.parts.len() != 0
+        wait = begun ? Wait.Body : (conn.pinged ? Wait.Head : Wait.Idle)
+        ms = @cast<u64>(begun ? self._options.bodyMs : (conn.pinged ? self._options.headMs : self._options.idleMs))
+      }
     } else if (conn.phase != Phase.Linger) {
       idle := conn.requests != 0 && conn.input.isEmpty()
       wait = idle ? Wait.Idle : Wait.Head
@@ -484,8 +579,10 @@ impl<'a, T: Transport> Loop<'a, T> {
     turns := TURNS
     self._conns.asMutSlice()[i].turned = false
     while (true) {
-      conn := &mut self._conns.asMutSlice()[i]
-      if (conn.blocked) {
+      if (self._conns.asSlice()[i].staged && (self._conns.asSlice()[i].readable || self._conns.asSlice()[i].more)) self.sendStaged()
+        conn := &mut self._conns.asMutSlice()[i]
+      if (conn.dead) return false
+        if (conn.blocked) {
         if (!self.resume(i)) return false
           if (self._conns.asSlice()[i].blocked) return true
           continue
@@ -548,7 +645,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       // Grow with what has arrived and not with what was announced.
       room = have < PROGRESS ? PROGRESS : have
       if (conn.phase == Phase.Head) room = 4096
-        if (conn.phase == Phase.Body && room > conn.need - have) room = conn.need - have
+        if ((conn.phase == Phase.Body || conn.phase == Phase.Socket) && conn.need > have && room > conn.need - have) room = conn.need - have
         unsafe {
         if let .Err(_) = conn.input.extendUninitialized(room) { return .Drop }
       }
@@ -603,7 +700,9 @@ impl<'a, T: Transport> Loop<'a, T> {
     pos: usize = 0
     end := data.len
     full := false
-    while (true) {
+    base := self._output.len()
+    if (self._conns.asSlice()[i].phase == Phase.Socket) return self.frames(i, data, 0, base)
+      while (true) {
       conn := &mut self._conns.asMutSlice()[i]
       conn.more = false
       if (pos == end) break
@@ -613,7 +712,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         pos = end
         break
       }
-      if (full || conn.held.len() != 0 || self._output.len() >= OUTPUT) {
+      if (full || conn.held.len() != 0 || self._output.len() - base >= OUTPUT) {
         conn.more = true
         break
       }
@@ -688,13 +787,17 @@ impl<'a, T: Transport> Loop<'a, T> {
       conn.renew = true
       conn.requests++
       pos += used
-      if (!self.answer(i, &h, input[h.bytes..bodyEnd], &mut full)) {
-        self._output.clear()
+      if (!self.answer(i, &h, input[h.bytes..bodyEnd], base, &mut full)) {
+        self._output.truncate(base)
         lost: Kept = { 0, 0, false }
         return lost
       }
+      if (self._conns.asSlice()[i].phase == Phase.Socket) {
+        self.greet(i, base)
+        return self.frames(i, data, pos, base)
+      }
     }
-    kept: Kept = { pos, end, self.flush(i, full) }
+    kept: Kept = { pos, end, self.stage(i, base) || self.flush(i, base, full) }
     return kept
   }
 
@@ -707,18 +810,22 @@ impl<'a, T: Transport> Loop<'a, T> {
     _ := reject(&mut w, error, expectation)
   }
 
-  fn answer(self: &mut Self, i: usize, h: &Head, body: &[u8], full: &mut bool) -> bool {
+  fn answer(self: &mut Self, i: usize, h: &Head, body: &[u8], base: usize, full: &mut bool) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
     io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
     reply: Reply = {
-      .out = &mut self._output, .held = &mut conn.held, .io = io, .date = self._date.asStr(),
+      .out = &mut self._output, .base = base, .held = &mut conn.held, .io = io, .date = self._date.asStr(),
       .headOnly = text.eq(h.method, "HEAD"),
+      .sockets = Type.isVariant(self._app, .Sockets) && !self._draining,
       .keep = h.persistent && !self._draining && conn.requests < self._options.maxRequests,
     }
     request := Request.http1(h, body)
     {
       response := Response.new(&mut reply, &mut self._scratch)
-      outcome := self._handler.handle(&request, &mut response)
+      outcome := match &mut self._app {
+        .Http(app) => app.to.handle(&request, &mut response),
+        .Sockets(app) => app.to.handle(&request, &mut response),
+      }
       if (!response.sent()) {
         none: [1]Header = {}
         response.close()
@@ -727,42 +834,235 @@ impl<'a, T: Transport> Loop<'a, T> {
       _ := outcome
     }
     *full = reply.full
-    if (!reply.keep) conn.closing = true
+    if (reply.upgraded) {
+      conn.phase = Phase.Socket
+      conn.tag = reply.tag
+      conn.need = 0
+    } else if (!reply.keep) conn.closing = true
       return !reply.failed
   }
 
-  // Send the shared output buffer. What the socket does not take moves to
-  // the connection. full means that the socket is known to refuse more.
-  fn flush(self: &mut Self, i: usize, full: bool) -> bool {
+  // Run a handler function of a socket. Its output is appended to _output.
+  fn greet(self: &mut Self, i: usize, base: usize) {
+    conn := &mut self._conns.asMutSlice()[i]
+    app := match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
+    socket := Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+      &mut self._posts, true, conn.tag)
+    app.to.opened(&mut socket)
+    conn.tag = socket.tag
+    conn.parting = !socket.live()
+  }
+
+  fn farewell(self: &mut Self, i: usize) {
+    conn := &mut self._conns.asMutSlice()[i]
+    app := match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
+    socket := Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+      &mut self._posts, false, conn.tag)
+    app.to.closed(&mut socket)
+  }
+
+  // React to one frame or complete message.
+  fn receiveFrame(self: &mut Self, i: usize, op: Opcode, data: &[u8]) {
+    conn := &mut self._conns.asMutSlice()[i]
+    conn.pinged = false
+    if (op == Opcode.Pong) return
+      if (op == Opcode.Close) {
+      if (!conn.parting) _ := sockets.putFrame(&mut self._output, &mut self._sender, Opcode.Close, data)
+        conn.closing = true
+      return
+    }
+    if (conn.parting) return
+      if (op == Opcode.Ping) {
+      if let .Err(_) = sockets.putFrame(&mut self._output, &mut self._sender, Opcode.Pong, data) { conn.closing = true }
+      return
+    }
+    app := match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
+    socket := Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+      &mut self._posts, true, conn.tag)
+    app.to.message(&mut socket, op, data)
+    conn.tag = socket.tag
+    conn.parting = !socket.live()
+  }
+
+  // Like requests, for the frames of a WebSocket.
+  fn frames(self: &mut Self, i: usize, data: &mut [u8], pos: usize, base: usize) -> Kept {
+    if (self._message.isEmpty()) {
+      match storage(self._a, self._options.maxMessage) {
+        .Some(b) => { self._message = b },
+        .None => {
+          lost: Kept = { 0, 0, false }
+          return lost
+        },
+      }
+    }
+    // The storage leaves the loop while a message borrows from it.
+    message := ops.replace(&mut self._message, ByteBuf.new(self._a))
+    parts := ops.replace(&mut self._conns.asMutSlice()[i].parts, Vec<Assembly>.new(self._a))
+    {
+      receiver := Receiver.new(Role.Server, message.asMutBytes())
+      while (true) {
+        conn := &mut self._conns.asMutSlice()[i]
+        conn.more = false
+        conn.need = 0
+        if (pos == data.len) break
+          if (conn.closing) {
+          conn.linger = true
+          pos = data.len
+          break
+        }
+        if (self._output.len() - base >= OUTPUT) {
+          conn.more = true
+          break
+        }
+        result := self.frame(i, data[pos..], &mut receiver, &mut parts)
+        match result {
+          .Ok(size) => {
+            if (size == 0) break
+              pos += size
+          },
+          .Err(e) => {
+            after := &mut self._conns.asMutSlice()[i]
+            if (!after.parting) _ := sockets.putClose(&mut self._output, &mut self._sender, sockets.closeCode(e), "")
+              after.closing = true
+            after.linger = true
+          },
+        }
+      }
+    }
+    self._message = message
+    self._conns.asMutSlice()[i].parts = parts
+    kept: Kept = { pos, data.len, self.stage(i, base) || self.flush(i, base, false) }
+    return kept
+  }
+
+  // Handle the frame at the start of data and return its size. Zero means
+  // that it is incomplete.
+  fn frame<'b>(self: &mut Self, i: usize, data: &[u8], receiver: &mut Receiver<'b>, parts: &mut Vec<Assembly>) -> Result<usize, WebSocketError> {
+    size := try sockets.frameSize(data, self._options.maxMessage)
+    if (size == 0 || size > data.len) {
+      self._conns.asMutSlice()[i].need = size
+      return .Ok(0)
+    }
+    used: usize = 0
+    if (parts.len() == 0) {
+      if ((data[0] & 128) != 0) {
+        // A final frame leaves no state in the receiver, so that all
+        // connections can take turns with one.
+        match try receiver.push(data[..size], &mut used) {
+          .Some(event) => { self.receiveFrame(i, event.opcode, receiver.payload()) },
+          .None => { return .Err(.InvalidFrame) },
+        }
+        self._conns.asMutSlice()[i].renew = true
+        return .Ok(size)
+      }
+      room := match storage(self._a, self._options.maxMessage) { .Some(b) => b, .None => { return .Err(.IoFailed) }, }
+      if let .Err(_) = parts.push(Assembly.new(room)) { return .Err(.IoFailed) }
+    }
+    complete := false
+    {
+      own := parts.asMutSlice()[0].receiver()
+      match try own.push(data[..size], &mut used) {
+        .Some(event) => {
+          complete = @cast<u8>(event.opcode) < 8
+          self.receiveFrame(i, event.opcode, own.payload())
+        },
+        .None => {},
+      }
+    }
+    if (complete) {
+      parts.clear()
+      self._conns.asMutSlice()[i].renew = true
+    }
+    self._conns.asMutSlice()[i].progress += size
+    return .Ok(size)
+  }
+
+  // Pass on what handlers have sent to other sockets.
+  fn deliver(self: &mut Self) {
+    n := self._posts.list.len()
+    if (n == 0) return
+      for (k: usize = 0; k < n; k++) {
+      post := self._posts.list.asSlice()[k]
+      i := match self.find(post.token) { .Some(i) => i, .None => { continue }, }
+      conn := &mut self._conns.asMutSlice()[i]
+      if (conn.phase != Phase.Socket || conn.parting || conn.closing || conn.dead) continue
+        frame := self._posts.data.asBytes()[post.from..post.to]
+      if (conn.blocked) {
+        if (conn.output.len() - conn.sent + frame.len <= self._options.maxBacklog && conn.append(frame)) continue
+      } else {
+        base := self._output.len()
+        if (Type.isVariant(self._output.pushBytes(frame), .Ok) && (self.stage(i, base) || self.flush(i, base, false))) continue
+      }
+      self._conns.asMutSlice()[i].dead = true
+      _ := self.enqueue(i)
+    }
+    self._posts.list.clear()
+    self._posts.data.clear()
+  }
+
+  // Leave plain output to the end of the round. False if it must go now.
+  fn stage(self: &mut Self, i: usize, base: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    if (conn.more || conn.closing || conn.held.len() != 0 || self._output.len() == base) return false
+      range: Range = {
+      (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), base, self._output.len()
+    }
+    if let .Err(_) = self._staged.push(range) { return false }
+    conn.staged = true
+    if (range.to >= OUTPUT) self.sendStaged()
+      return true
+  }
+
+  fn sendStaged(self: &mut Self) {
+    n := self._staged.len()
+    if (n == 0) return
+      for (k: usize = 0; k < n; k++) {
+      range := self._staged.asSlice()[k]
+      i := match self.find(range.token) { .Some(i) => i, .None => { continue }, }
+      self._conns.asMutSlice()[i].staged = false
+      alive := self.transmit(i, range.from, range.to)
+      conn := &mut self._conns.asMutSlice()[i]
+      if (!alive) {
+        // Its caller may still be using the connection.
+        conn.dead = true
+        _ := self.enqueue(i)
+      } else if (conn.blocked) {
+        self.schedule(i)
+      }
+    }
+    self._staged.clear()
+    self._output.clear()
+  }
+
+  // Send what lies behind base in the shared buffer and remove it. full means
+  // that the socket is known to refuse more.
+  fn flush(self: &mut Self, i: usize, base: usize, full: bool) -> bool {
+    end := self._output.len()
+    alive := full ? self.keep(i, base, end) : self.transmit(i, base, end)
+    self._output.truncate(base)
+    return alive
+  }
+
+  fn transmit(self: &mut Self, i: usize, from: usize, to: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
     io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
     sent: usize = 0
-    if (!full) {
-      match transmit<T>(io, self._output.asBytes(), &mut conn.held, &mut sent, &mut conn.progress) {
-        .Done(_) => {
-          self._output.clear()
-          return true
-        },
-        .Closed => {
-          self._output.clear()
-          return false
-        },
-        .Read => { conn.turned = true },
-        .Write => {},
-      }
+    match transmit<T>(io, self._output.asBytes()[from..to], &mut conn.held, &mut sent, &mut conn.progress) {
+      .Done(_) => { return true },
+      .Closed => { return false },
+      .Read => { conn.turned = true },
+      .Write => {},
     }
+    return self.keep(i, from + sent, to)
+  }
+
+  // Move output that the socket does not take to the connection.
+  fn keep(self: &mut Self, i: usize, from: usize, to: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
     conn.blocked = true
     conn.progress = 0
-    rest := self._output.len() - sent
-    if (rest > 4096) {
-      ops.swap<ByteBuf>(&mut conn.output, &mut self._output)
-      conn.sent = sent
-    } else {
-      conn.sent = 0
-      if (rest != 0 && Type.isVariant(conn.output.pushBytes(self._output.asBytes()[sent..]), .Err)) return false
-    }
-    self._output.clear()
-    return true
+    conn.sent = 0
+    return from == to || Type.isVariant(conn.output.pushBytes(self._output.asBytes()[from..to]), .Ok)
   }
 
   // Send more of what waits for a full socket.
@@ -790,7 +1090,8 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn finish(self: &mut Self, i: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
     linger := conn.linger || conn.readable
-    if let .Some(io) = &mut conn.io { io.finish(linger) }
+    if (linger && conn.phase == Phase.Socket) self.farewell(i)
+      if let .Some(io) = &mut conn.io { io.finish(linger) }
     if (!linger) return false
       conn.phase = Phase.Linger
     conn.closing = false
