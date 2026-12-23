@@ -1,0 +1,825 @@
+// One thread that serves many connections. Every connection is a small state
+// machine in a slot. Input is parsed where the socket delivers it and output
+// is collected in a buffer that all connections share. Only a connection with
+// an unfinished message or an unread response has buffers of its own.
+import std.http.head as head { Head, Header, HttpError }
+import std.http.message as message
+import std.http.server as server { expectsContinue, reject }
+import std.http.serve_http1 as http1 { Chunks, Reply }
+import std.http.serve_poll { Event, Poller, Stop }
+import std.http.serve_types { Handler, Held, Options, PIECE, Request, Response, Step, Transport }
+import std.collections { ByteBuf, Vec }
+import std.io.writer { ByteBufWriter }
+import std.mem.allocator { AllocRef }
+import std.mem.ops as ops
+import std.net { TcpListener, TcpStream }
+import std.os.thread as os
+import std.text
+import std.time.civil { Date }
+import std.time.wall
+
+pub const INPUT: usize = 65536
+// Replies to pipelined requests are sent once this much is waiting.
+pub const OUTPUT: usize = 65536
+// Reads for one connection before the others have a turn.
+pub const TURNS: usize = 16
+pub const PROGRESS: usize = 16384
+pub const LINGER_MS: u64 = 2000
+pub const LINGER_BYTES: usize = 1048576
+// The rest after an accept failure such as running out of descriptors.
+pub const REST_MS: u64 = 100
+pub const NEVER: u64 = ~0u64
+pub const NONE: u32 = 0xffffffff
+
+// Tokens of the two sockets that are not connections. Slot n uses n + 2.
+pub const LISTENER: u64 = 0
+pub const STOP: u64 = 1
+
+pub enum Phase {
+  Free,
+  Opening,
+  // Between requests, or within a request head.
+  Head,
+  Body,
+  Chunked,
+  // The last reply is out. Reads until the peer has seen it.
+  Linger,
+}
+
+// What a connection is waiting for, which selects its deadline.
+pub enum Wait { Nothing, Head, Body, Idle, Write, Linger }
+
+pub owned struct Conn<T> {
+  io: Option<T>,
+  generation: u32,
+  nextFree: u32,
+  phase: Phase,
+  wait: Wait,
+  // The kernel may have input that was not read yet.
+  readable: bool,
+  // The peer has finished or failed, so read until that shows.
+  ending: bool,
+  // The socket is full. No input is read or handled until it drains.
+  blocked: bool,
+  // A read waits until the socket is writable, or a write until it is readable.
+  turned: bool,
+  // What the poller was last asked for.
+  watchesRead: bool,
+  watchesWrite: bool,
+  // input holds requests that were not looked at yet.
+  more: bool,
+  // Drop the connection once all output is sent.
+  closing: bool,
+  // Input may remain that nobody will handle.
+  linger: bool,
+  // Waits in the queue of connections that have used up their turn.
+  queued: bool,
+  // Set the deadline anew: a request was answered.
+  renew: bool,
+  requests: usize,
+  // Bytes moved since the deadline was set.
+  progress: usize,
+  // An unfinished message starts at input[start].
+  input: ByteBuf,
+  start: usize,
+  seen: usize,
+  need: usize,
+  chunks: Chunks,
+  // Unsent output, followed by held.
+  output: ByteBuf,
+  sent: usize,
+  held: Held,
+}
+
+/// The listening socket. Loops that share one never close it.
+pub enum Source<'a> {
+  Own(TcpListener),
+  Shared(&'a TcpListener),
+}
+
+pub owned struct Loop<'a, T> {
+  _a: AllocRef,
+  _options: Options,
+  _handler: &'a mut dyn Handler,
+  _source: Source<'a>,
+  _stop: &'a Stop,
+  _poller: Poller,
+  _conns: Vec<Conn<T>>,
+  // When each slot must have made progress.
+  _deadlines: Vec<u64>,
+  // No deadline is earlier than this.
+  _nearest: u64,
+  _free: u32,
+  _live: usize,
+  _queue: Vec<u64>,
+  _input: ByteBuf,
+  _output: ByteBuf,
+  _scratch: ByteBuf,
+  _now: u64,
+  _date: ByteBuf,
+  _dateUntil: u64,
+  _listening: bool,
+  // When to accept again after a failure.
+  _acceptAt: u64,
+  _draining: bool,
+  _drainUntil: u64,
+}
+
+pub fn storage(a: AllocRef, size: usize) -> Option<ByteBuf> {
+  buffer := ByteBuf.new(a)
+  // Only bytes that a read has written are ever looked at.
+  unsafe {
+    if let .Err(_) = buffer.extendUninitialized(size) { return .None }
+  }
+  return .Some(buffer)
+}
+
+pub fn dateField(out: &mut ByteBuf, seconds: u64) {
+  const DAYS: str = "MonTueWedThuFriSatSun"
+  const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+  out.clear()
+  day := match Date.fromEpochDay(@cast<i64>(seconds / 86400)) { .Ok(d) => d, .Err(_) => { return }, }
+  line: [37]u8 = "Date: Sun, 00 Jan 0000 00:00:00 GMT\r\n"
+  weekday := @cast<usize>(day.weekday() - 1) * 3
+  month := @cast<usize>(day.month() - 1) * 3
+  for (i: usize = 0; i < 3; i++) {
+    line[6 + i] = DAYS[weekday + i]
+    line[14 + i] = MONTHS[month + i]
+  }
+  second := @cast<i32>(seconds % 86400)
+  values: [6]i32 = {
+    day.day(), day.year() / 100, day.year() % 100, second / 3600, second / 60 % 60, second % 60
+  }
+  places: [6]usize = { 11, 18, 20, 23, 26, 29 }
+  for (i: usize = 0; i < 6; i++) {
+    line[places[i]] = @cast<u8>('0' + values[i] / 10)
+    line[places[i] + 1] = @cast<u8>('0' + values[i] % 10)
+  }
+  _ := out.pushBytes(line[..])
+}
+
+// Write the output of one connection. Done means that all of it is gone, and
+// Write that the socket is full. sent counts the bytes of out alone.
+pub fn transmit<T: Transport>(io: &mut T, out: &[u8], held: &mut Held, sent: &mut usize, moved: &mut usize) -> Step {
+  while (true) {
+    first := out.len - *sent
+    total := first + held.len()
+    if (total == 0) return .Done(0)
+      n: usize = 0
+    {
+      parts: [2]&[u8] = { out[*sent..], held.bytes() }
+      step := io.write(parts[..])
+      if let .Done(count) = step { n = count } else { return step }
+    }
+    *moved += n
+    if (n < first) {
+      *sent += n
+    } else {
+      *sent = out.len
+      held.skip(n - first)
+    }
+    if (n < total && n < PIECE && !io.layered()) return .Write
+  }
+}
+
+// What to do with a connection after a step.
+pub enum Next { Go, Wait, Drop }
+
+// The part of the input that belongs to an unfinished message.
+pub struct Kept { from: usize, to: usize, alive: bool }
+
+impl<'a, T: Transport> Loop<'a, T> {
+  pub fn new(a: AllocRef, options: Options, handler: &'a mut dyn Handler, source: Source<'a>, stop: &'a Stop) -> Option<Self> {
+    // Sums of a body and its framing must not wrap.
+    if (options.maxBody > ~0usize >> 2) options.maxBody = ~0usize >> 2
+      if (options.maxConnections >= 0xfffffff0usize) options.maxConnections = 0xfffffff0usize
+      poller := match Poller.new(a) { .Some(p) => p, .None => { return .None }, }
+    input := match storage(a, INPUT) { .Some(b) => b, .None => { return .None }, }
+    state: Loop<'a, T> = {
+      ._a = a, ._options = options, ._handler = handler, ._source = source, ._stop = stop, ._poller = poller,
+      ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._free = NONE,
+      ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._scratch = ByteBuf.new(a),
+      ._date = ByteBuf.new(a),
+    }
+    return .Some(state)
+  }
+
+  /// Serve until a stop is requested and all requests in progress are done.
+  /// open prepares the transport of a new connection. False means that the
+  /// sockets cannot be watched.
+  pub fn run(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
+    if (!self.listen()) return false
+      if (self._stop.fd() >= 0 && !self._poller.listen(self._stop.fd(), STOP)) return false
+      while (true) {
+      n := self._poller.wait(self.patience())
+      self._now = os.monotonicNowMs()
+      if (self._options.date && self._now >= self._dateUntil) {
+        dateField(&mut self._date, wall.unixNowSecs())
+        self._dateUntil = self._now + 500
+      }
+      for (i: usize = 0; i < n; i++) {
+        event := self._poller.event(i)
+        if (event.token == LISTENER) self.accept(open)
+          else if (event.token != STOP) self.wake(event)
+      }
+      self.takeTurns()
+      if (self._now >= self._nearest) self.expire()
+        if (!self._draining && self._stop.requested()) self.drain(open)
+        if (self._draining) {
+        if (self._live == 0 || self._now >= self._drainUntil) return true
+      } else if (!self._listening && self._now >= self._acceptAt && self._live < self._options.maxConnections) {
+        _ := self.listen()
+      }
+    }
+  }
+
+  fn listener(self: &Self) -> &TcpListener {
+    return match &self._source { .Own(l) => l, .Shared(l) => *l, }
+  }
+
+  fn listen(self: &mut Self) -> bool {
+    fd := self.listener().fd()
+    self._listening = self._poller.listen(fd, LISTENER)
+    if (!self._listening) self._acceptAt = self._now + REST_MS
+      return self._listening
+  }
+
+  fn pause(self: &mut Self, until: u64) {
+    self._acceptAt = until
+    if (!self._listening) return
+      fd := self.listener().fd()
+    self._poller.remove(fd, LISTENER, false)
+    self._listening = false
+  }
+
+  // Milliseconds until something is due without an event.
+  fn patience(self: &Self) -> i32 {
+    if (self._queue.len() != 0) return 0
+      until := self._nearest
+    if (self._draining) {
+      if (self._drainUntil < until) until = self._drainUntil
+    } else {
+      if (!self._listening && self._live < self._options.maxConnections && self._acceptAt < until) until = self._acceptAt
+        if (self._stop.fd() < 0 && self._now + REST_MS < until) until = self._now + REST_MS
+    }
+    if (until == NEVER) return -1
+      left := until > self._now ? until - self._now : 0
+    return left > 1000000 ? 1000000 : @cast<i32>(left)
+  }
+
+  fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) {
+    failures: usize = 0
+    for (i: usize = 0; i < 256; i++) {
+      if (self._live >= self._options.maxConnections) {
+        self.pause(NEVER)
+        return
+      }
+      match self.listener().acceptTimeoutMs(0) {
+        .Ok(socket) => {
+          match socket {
+            .Some(s) => { self.admit(s, open) },
+            .None => { return },
+          }
+        },
+        // A client that gave up is no reason to rest. Without descriptors
+        // the listener stays readable, and trying again would only spin.
+        .Err(_) => {
+          failures++
+          if (failures == 3) {
+            self.pause(self._now + REST_MS)
+            return
+          }
+        },
+      }
+    }
+  }
+
+  // Tokens carry the generation, so an event for a closed connection cannot
+  // reach the next one in its slot.
+  fn token(self: &Self, i: usize) -> u64 {
+    return (@cast<u64>(self._conns.asSlice()[i].generation) << 32) | @cast<u64>(i + 2)
+  }
+
+  fn admit(self: &mut Self, socket: TcpStream, open: fn(TcpStream) -> Option<T>) {
+    io := match open(socket) { .Some(t) => t, .None => { return }, }
+    fd := io.fd()
+    i: usize = 0
+    if (self._free != NONE) {
+      i = @cast<usize>(self._free)
+    } else {
+      i = self._conns.len()
+      a := self._a
+      conn: Conn<T> = {
+        .io = .None, .nextFree = NONE, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
+        .held = Held.none(), .chunks = Chunks.new(0),
+      }
+      if let .Err(_) = self._deadlines.push(NEVER) { return }
+      if let .Err(_) = self._conns.push(conn) {
+        self._deadlines.truncate(i)
+        return
+      }
+      self._free = @cast<u32>(i)
+    }
+    if (!self._poller.add(fd, self.token(i))) return
+      conn := &mut self._conns.asMutSlice()[i]
+    self._free = conn.nextFree
+    self._live++
+    conn.io = .Some(io)
+    conn.phase = Phase.Opening
+    conn.wait = Wait.Nothing
+    conn.watchesRead = true
+    conn.watchesWrite = false
+    conn.requests = 0
+    self.drive(i)
+  }
+
+  fn release(self: &mut Self, i: usize) {
+    token := self.token(i)
+    conn := &mut self._conns.asMutSlice()[i]
+    if let .Some(io) = &conn.io { self._poller.remove(io.fd(), token, true) }
+    a := self._a
+    conn.io = .None
+    conn.phase = Phase.Free
+    conn.input = ByteBuf.new(a)
+    conn.output = ByteBuf.new(a)
+    conn.held = Held.none()
+    conn.start = 0
+    conn.seen = 0
+    conn.readable = false
+    conn.ending = false
+    conn.blocked = false
+    conn.more = false
+    conn.closing = false
+    conn.linger = false
+    conn.queued = false
+    conn.generation++
+    conn.nextFree = self._free
+    self._free = @cast<u32>(i)
+    self._deadlines.asMutSlice()[i] = NEVER
+    self._live--
+    // A descriptor and a slot are free again.
+    if (!self._listening) self._acceptAt = self._now
+  }
+
+  fn find(self: &Self, token: u64) -> Option<usize> {
+    i := @cast<usize>(token & 0xffffffffu64) - 2
+    conns := self._conns.asSlice()
+    if (i >= conns.len || conns[i].generation != @cast<u32>(token >> 32)) return .None
+      return .Some(i)
+  }
+
+  fn wake(self: &mut Self, event: Event) {
+    i := match self.find(event.token) { .Some(i) => i, .None => { return }, }
+    conn := &mut self._conns.asMutSlice()[i]
+    if (event.read || event.end) conn.readable = true
+      if (event.end) conn.ending = true
+      if (conn.blocked && !conn.turned && !event.write && !event.end) return
+      self.drive(i)
+  }
+
+  // Continue connections that used up their turn.
+  fn takeTurns(self: &mut Self) {
+    n := self._queue.len()
+    if (n == 0) return
+      for (k: usize = 0; k < n; k++) {
+      match self.find(self._queue.asSlice()[k]) {
+        .Some(i) => {
+          self._conns.asMutSlice()[i].queued = false
+          self.drive(i)
+        },
+        .None => {},
+      }
+    }
+    left := self._queue.len() - n
+    for (k: usize = 0; k < left; k++) {
+      token := self._queue.asSlice()[n + k]
+      self._queue.asMutSlice()[k] = token
+    }
+    self._queue.truncate(left)
+  }
+
+  // False if there is no memory to remember the connection.
+  fn enqueue(self: &mut Self, i: usize) -> bool {
+    token := self.token(i)
+    conn := &mut self._conns.asMutSlice()[i]
+    if (conn.queued) return true
+      if let .Err(_) = self._queue.push(token) { return false }
+    conn.queued = true
+    return true
+  }
+
+  fn expire(self: &mut Self) {
+    nearest := NEVER
+    for (i: usize = 0; i < self._deadlines.len(); i++) {
+      if (self._deadlines.asSlice()[i] <= self._now) {
+        // A socket reports room only once much of its buffer is free. See
+        // whether a slow reader has taken something in the meantime.
+        alive := self._conns.asSlice()[i].wait == Wait.Write && self.advance(i)
+        conn := &self._conns.asSlice()[i]
+        if (alive && !(conn.blocked && conn.progress < PROGRESS)) self.schedule(i)
+          else self.release(i)
+      }
+      if (self._deadlines.asSlice()[i] < nearest) nearest = self._deadlines.asSlice()[i]
+    }
+    // Look at most every 50 ms, however many deadlines are close together.
+    self._nearest = nearest < self._now + 50 ? self._now + 50 : nearest
+  }
+
+  fn drain(self: &mut Self, open: fn(TcpStream) -> Option<T>) {
+    self._draining = true
+    self._drainUntil = self._now + @cast<u64>(self._options.stopMs)
+    if (self._stop.fd() >= 0) self._poller.remove(self._stop.fd(), STOP, false)
+    // Connections that the kernel has accepted already get their answer.
+      self.accept(open)
+    self.pause(NEVER)
+    if let .Own(listener) = &mut self._source { listener.close() }
+    for (i: usize = 0; i < self._conns.len(); i++) {
+      conn := &mut self._conns.asMutSlice()[i]
+      if (conn.phase == Phase.Free) continue
+      // A request may have arrived in the meantime. If not, an idle
+      // connection ends here.
+        if (conn.phase == Phase.Head) conn.readable = true
+        self.drive(i)
+    }
+  }
+
+  fn drive(self: &mut Self, i: usize) {
+    if (self.advance(i)) self.schedule(i)
+      else self.release(i)
+  }
+
+  fn schedule(self: &mut Self, i: usize) {
+    conn := &mut self._conns.asMutSlice()[i]
+    reads := !conn.blocked || conn.turned
+    writes := conn.blocked || conn.turned
+    if (reads != conn.watchesRead || writes != conn.watchesWrite) {
+      conn.watchesRead = reads
+      conn.watchesWrite = writes
+      self._poller.want((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), reads, writes)
+    }
+    wait := Wait.Linger
+    ms := LINGER_MS
+    if (conn.blocked) {
+      wait = Wait.Write
+      ms = @cast<u64>(self._options.writeMs)
+    } else if (conn.phase == Phase.Body || conn.phase == Phase.Chunked) {
+      wait = Wait.Body
+      ms = @cast<u64>(self._options.bodyMs)
+    } else if (conn.phase != Phase.Linger) {
+      idle := conn.requests != 0 && conn.input.isEmpty()
+      wait = idle ? Wait.Idle : Wait.Head
+      ms = @cast<u64>(idle ? self._options.idleMs : self._options.headMs)
+    }
+    if (wait == conn.wait && !conn.renew && (conn.progress < PROGRESS || (wait != Wait.Body && wait != Wait.Write))) return
+      conn.wait = wait
+    conn.renew = false
+    conn.progress = 0
+    at := self._now + ms
+    self._deadlines.asMutSlice()[i] = at
+    if (at < self._nearest) self._nearest = at
+  }
+
+  // Do everything that is possible without waiting. False to drop the connection.
+  fn advance(self: &mut Self, i: usize) -> bool {
+    turns := TURNS
+    self._conns.asMutSlice()[i].turned = false
+    while (true) {
+      conn := &mut self._conns.asMutSlice()[i]
+      if (conn.blocked) {
+        if (!self.resume(i)) return false
+          if (self._conns.asSlice()[i].blocked) return true
+          continue
+      }
+      if (conn.closing) return self.finish(i)
+        if (conn.phase == Phase.Linger) return self.discard(i)
+        if (conn.phase == Phase.Opening) {
+        step := match &mut conn.io { .Some(io) => io.advance(), .None => Step.Closed, }
+        match step {
+          .Done(_) => {
+            conn.phase = Phase.Head
+            // The handshake may have read past its end.
+            conn.readable = true
+          },
+          .Closed => { return false },
+          .Read => { return true },
+          .Write => {
+            conn.turned = true
+            return true
+          },
+        }
+        continue
+      }
+      if (!conn.more && !conn.readable) break
+        if (turns == 0) return self.enqueue(i)
+        turns--
+      if (conn.more) {
+        if (!self.review(i)) return false
+          continue
+      }
+      match self.receive(i) {
+        .Go => {},
+        // A stop may end the connection here.
+        .Wait => { break },
+        .Drop => { return false },
+      }
+    }
+    conn := &self._conns.asSlice()[i]
+    return !(self._draining && conn.phase == Phase.Head && conn.input.isEmpty())
+  }
+
+  // One read, and the requests that it completes.
+  fn receive(self: &mut Self, i: usize) -> Next {
+    conn := &mut self._conns.asMutSlice()[i]
+    io := match &mut conn.io { .Some(t) => t, .None => { return .Drop }, }
+    fresh := conn.input.isEmpty()
+    have: usize = 0
+    room := INPUT
+    if (!fresh) {
+      if (conn.start != 0) {
+        rest := conn.input.len() - conn.start
+        bytes := conn.input.asMutBytes()
+        unsafe {
+          _ := @memmove(@cast<*void>(bytes.ptr), @cast<*const void>(bytes.ptr + conn.start), rest)
+        }
+        conn.input.truncate(rest)
+        conn.start = 0
+      }
+      have = conn.input.len()
+      // Grow with what has arrived and not with what was announced.
+      room = have < PROGRESS ? PROGRESS : have
+      if (conn.phase == Phase.Head) room = 4096
+        if (conn.phase == Phase.Body && room > conn.need - have) room = conn.need - have
+        unsafe {
+        if let .Err(_) = conn.input.extendUninitialized(room) { return .Drop }
+      }
+    }
+    step := io.read(fresh ? self._input.asMutBytes() : conn.input.asMutBytes()[have..])
+    n: usize = 0
+    match step {
+      .Done(count) => { n = count },
+      .Read => { conn.readable = false },
+      .Write => { conn.turned = true },
+      .Closed => { return .Drop },
+    }
+    if (!fresh) conn.input.truncate(have + n)
+      if (n == 0) {
+      // An end within a message leaves nothing to answer.
+      if let .Done(_) = step { return .Drop }
+      return .Wait
+    }
+    if (n < room && !conn.ending && !io.layered()) conn.readable = false
+      if (conn.phase != Phase.Head) conn.progress += n
+      if (!fresh) return self.review(i) ? Next.Go : Next.Drop
+    // The shared buffer leaves the loop while requests borrow from it.
+      buffer := ops.replace(&mut self._input, ByteBuf.new(self._a))
+    kept := self.requests(i, buffer.asMutBytes()[..n])
+    alive := kept.alive
+    if (alive && kept.from != kept.to) {
+      input := &mut self._conns.asMutSlice()[i].input
+      alive = Type.isVariant(input.pushBytes(buffer.asBytes()[kept.from..kept.to]), .Ok)
+    }
+    self._input = buffer
+    return alive ? Next.Go : Next.Drop
+  }
+
+  // Handle requests in the input of the connection itself.
+  fn review(self: &mut Self, i: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    buffer := ops.replace(&mut conn.input, ByteBuf.new(self._a))
+    start := conn.start
+    conn.start = 0
+    kept := self.requests(i, buffer.asMutBytes()[start..])
+    if (kept.alive && kept.from != kept.to) {
+      buffer.truncate(start + kept.to)
+      rest := &mut self._conns.asMutSlice()[i]
+      rest.input = buffer
+      rest.start = start + kept.from
+    }
+    return kept.alive
+  }
+
+  // Answer the requests in data in order, then send all replies together.
+  fn requests(self: &mut Self, i: usize, data: &mut [u8]) -> Kept {
+    pos: usize = 0
+    end := data.len
+    full := false
+    while (true) {
+      conn := &mut self._conns.asMutSlice()[i]
+      conn.more = false
+      if (pos == end) break
+        if (conn.closing) {
+        // Nobody will answer what follows the last request.
+        conn.linger = true
+        pos = end
+        break
+      }
+      if (full || conn.held.len() != 0 || self._output.len() >= OUTPUT) {
+        conn.more = true
+        break
+      }
+      bodyEnd: usize = 0
+      used: usize = 0
+      seen: usize = 0
+      if (conn.phase == Phase.Body) {
+        if (end - pos < conn.need) break
+          used = conn.need
+        bodyEnd = used
+      } else if (conn.phase == Phase.Chunked) {
+        len: usize = 0
+        match conn.chunks.step(data[pos..end], &mut len, self._options.maxBody) {
+          .Ok(done) => {
+            if (!done) {
+              end = pos + len
+              break
+            }
+          },
+          .Err(e) => {
+            self.refuse(i, e, false)
+            continue
+          },
+        }
+        used = conn.chunks.used()
+        bodyEnd = conn.chunks.end()
+      } else {
+        seen = conn.seen
+      }
+      input := data[pos..end]
+      h := match head.resumeRequest(input, &mut seen) {
+        .Ok(value) => value,
+        .Err(e) => {
+          if (e == HttpError.Incomplete) {
+            conn.seen = seen
+            break
+          }
+          self.refuse(i, e, false)
+          continue
+        },
+      }
+      if (conn.phase == Phase.Head) {
+        length := match h.contentLength { .Some(n) => n, .None => 0usize, }
+        interim := false
+        if (h.expect || h.fieldCount > self._options.maxFields || length > self._options.maxBody) {
+          limits: server.Limits = { self._options.maxBody, self._options.maxFields, 1 }
+          match expectsContinue(&h, limits) {
+            .Ok(wanted) => { interim = wanted && input.len == h.bytes },
+            .Err(e) => {
+              self.refuse(i, e, true)
+              continue
+            },
+          }
+        }
+        if (h.chunked) {
+          conn.phase = Phase.Chunked
+          conn.chunks = Chunks.new(h.bytes)
+          conn.need = h.bytes
+        } else {
+          used = h.bytes + length
+          bodyEnd = used
+          if (input.len < used) {
+            conn.phase = Phase.Body
+            conn.need = used
+          }
+        }
+        if (interim && Type.isVariant(self._output.pushStr("HTTP/1.1 100 Continue\r\n\r\n"), .Err)) conn.closing = true
+          if (conn.phase != Phase.Head) continue
+      }
+      conn.phase = Phase.Head
+      conn.seen = 0
+      conn.renew = true
+      conn.requests++
+      pos += used
+      if (!self.answer(i, &h, input[h.bytes..bodyEnd], &mut full)) {
+        self._output.clear()
+        lost: Kept = { 0, 0, false }
+        return lost
+      }
+    }
+    kept: Kept = { pos, end, self.flush(i, full) }
+    return kept
+  }
+
+  // Reject the input. The connection ends once the peer can have read why.
+  fn refuse(self: &mut Self, i: usize, error: HttpError, expectation: bool) {
+    conn := &mut self._conns.asMutSlice()[i]
+    conn.closing = true
+    conn.linger = true
+    w := ByteBufWriter.new(&mut self._output)
+    _ := reject(&mut w, error, expectation)
+  }
+
+  fn answer(self: &mut Self, i: usize, h: &Head, body: &[u8], full: &mut bool) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+    reply: Reply = {
+      .out = &mut self._output, .held = &mut conn.held, .io = io, .date = self._date.asStr(),
+      .headOnly = text.eq(h.method, "HEAD"),
+      .keep = h.persistent && !self._draining && conn.requests < self._options.maxRequests,
+    }
+    request := Request.http1(h, body)
+    {
+      response := Response.new(&mut reply, &mut self._scratch)
+      outcome := self._handler.handle(&request, &mut response)
+      if (!response.sent()) {
+        none: [1]Header = {}
+        response.close()
+        _ := response.send(500, "Internal Server Error", none[..0], "")
+      }
+      _ := outcome
+    }
+    *full = reply.full
+    if (!reply.keep) conn.closing = true
+      return !reply.failed
+  }
+
+  // Send the shared output buffer. What the socket does not take moves to
+  // the connection. full means that the socket is known to refuse more.
+  fn flush(self: &mut Self, i: usize, full: bool) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+    sent: usize = 0
+    if (!full) {
+      match transmit<T>(io, self._output.asBytes(), &mut conn.held, &mut sent, &mut conn.progress) {
+        .Done(_) => {
+          self._output.clear()
+          return true
+        },
+        .Closed => {
+          self._output.clear()
+          return false
+        },
+        .Read => { conn.turned = true },
+        .Write => {},
+      }
+    }
+    conn.blocked = true
+    conn.progress = 0
+    rest := self._output.len() - sent
+    if (rest > 4096) {
+      ops.swap<ByteBuf>(&mut conn.output, &mut self._output)
+      conn.sent = sent
+    } else {
+      conn.sent = 0
+      if (rest != 0 && Type.isVariant(conn.output.pushBytes(self._output.asBytes()[sent..]), .Err)) return false
+    }
+    self._output.clear()
+    return true
+  }
+
+  // Send more of what waits for a full socket.
+  fn resume(self: &mut Self, i: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+    match transmit<T>(io, conn.output.asBytes(), &mut conn.held, &mut conn.sent, &mut conn.progress) {
+      .Done(_) => {
+        conn.output = ByteBuf.new(self._a)
+        conn.sent = 0
+        conn.blocked = false
+        return true
+      },
+      .Closed => { return false },
+      .Read => {
+        conn.turned = true
+        return true
+      },
+      .Write => { return true },
+    }
+  }
+
+  // All output is sent. Closing a socket with unread input resets the
+  // connection, which can destroy a reply that the peer has not read yet.
+  fn finish(self: &mut Self, i: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    linger := conn.linger || conn.readable
+    if let .Some(io) = &mut conn.io { io.finish(linger) }
+    if (!linger) return false
+      conn.phase = Phase.Linger
+    conn.closing = false
+    conn.more = false
+    conn.readable = true
+    conn.input = ByteBuf.new(self._a)
+    conn.start = 0
+    conn.progress = 0
+    return self.discard(i)
+  }
+
+  fn discard(self: &mut Self, i: usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+    while (conn.readable) {
+      match io.read(self._input.asMutBytes()) {
+        .Done(n) => {
+          conn.progress += n
+          if (n == 0 || conn.progress > LINGER_BYTES) return false
+            if (n < INPUT && !conn.ending && !io.layered()) conn.readable = false
+        },
+        .Read => { conn.readable = false },
+        .Write => {
+          conn.turned = true
+          return true
+        },
+        .Closed => { return false },
+      }
+    }
+    return true
+  }
+}
