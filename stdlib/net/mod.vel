@@ -24,6 +24,11 @@ const IPPROTO_TCP: i32 = 6
 const TCP_NODELAY: i32 = 1
 // The smallest IOV_MAX among the supported targets.
 const MAX_PARTS: usize = 1024
+// More data usually follows a read of this size within microseconds. Waiting
+// that long costs both ends less than sleeping and being woken for each piece.
+const BULK: i64 = 16384
+const BULK_TRIES: usize = 4
+const BULK_PAUSE_NS: u64 = 1000
 
 static if (Target.os == TargetOs.Linux) {
   const SOL_SOCKET: i32 = 1
@@ -35,6 +40,7 @@ static if (Target.os == TargetOs.Linux) {
   const MSG_TRUNC: i32 = 32
   const MSG_WAITALL: i32 = 256
   const MSG_DONTWAIT: i32 = 64
+  const MSG_MORE: i32 = 32768
   const EINPROGRESS: i32 = 115
   const ECONNRESET: i32 = 104
   const SOCK_FLAGS: i32 = 524288 | 2048 // SOCK_CLOEXEC | SOCK_NONBLOCK
@@ -148,8 +154,10 @@ static if (Target.os != TargetOs.Windows) {
 // Transfers never block in the kernel except in TcpStream.readBlocking.
 static if (Target.os == TargetOs.Linux) {
   const NO_WAIT: i32 = MSG_DONTWAIT
+  const HOLD: i32 = MSG_MORE
 } else {
   const NO_WAIT: i32 = 0
+  const HOLD: i32 = 0
 }
 
 fn closeFd(fd: &mut i32) {
@@ -301,6 +309,8 @@ pub owned struct TcpStream {
   // The SO_RCVTIMEO now in force, used only while _blocking is set.
   _kernelMs: i32,
   _blocking: bool,
+  // The last read returned at least BULK bytes.
+  _bulk: bool,
 }
 
 unsafe impl Send for TcpStream {}
@@ -323,7 +333,7 @@ impl TcpStream {
         return .Err(e)
       },
     }
-    stream: TcpStream = { fd, -1, -1, -1, false }
+    stream: TcpStream = { fd, -1, -1, -1, false, false }
     return .Ok(stream)
   }
 
@@ -383,11 +393,24 @@ impl TcpStream {
     }
   }
 
+  // Receive without sleeping. The result and errno are those of recv.
+  fn readNow(self: &mut Self, buf: []u8) -> i64 {
+    tries: usize = self._bulk && self._readMs != 0 ? BULK_TRIES : 0
+    while (true) {
+      n := unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, NO_WAIT) }
+      self._bulk = n >= BULK
+      if (n >= 0 || tries == 0 || unsafe { fs.errno() } != os.EAGAIN) return n
+        tries--
+      resume := fs.monotonicNowNs() + BULK_PAUSE_NS
+      while (fs.monotonicNowNs() < resume) {}
+    }
+  }
+
   fn readWithin(self: &mut Self, buf: []u8, budget: &mut Budget) -> Result<usize, NetError> {
     if (self._fd < 0) return .Err(.Closed)
       if (buf.len == 0) return .Ok(0)
       while (true) {
-      n := unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, NO_WAIT) }
+      n := self.readNow(buf)
       if (n >= 0) return .Ok(@cast<usize>(n))
         _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, budget)
     }
@@ -396,20 +419,25 @@ impl TcpStream {
   // Wait inside recv. Ok(None) means that a signal arrived first. The caller
   // starts the budget beforehand and continues with readWithin.
   fn readBlocking(self: &mut Self, buf: []u8, flags: i32) -> Result<Option<usize>, NetError> {
-    n := unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, flags) }
-    if (n >= 0) return .Ok(.Some(@cast<usize>(n)))
-      err := unsafe { fs.errno() }
-    if (err == os.EINTR) return .Ok(.None)
-      if (err == os.EAGAIN || err == os.EWOULDBLOCK) return .Err(.Timeout)
-      return .Err(failure(err))
+    asleep := !self._bulk || flags != 0
+    while (true) {
+      n := asleep ? unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, flags) } : self.readNow(buf)
+      self._bulk = n >= BULK
+      if (n >= 0) return .Ok(.Some(@cast<usize>(n)))
+        err := unsafe { fs.errno() }
+      if (err == os.EINTR) return .Ok(.None)
+        if (err != os.EAGAIN && err != os.EWOULDBLOCK) return .Err(failure(err))
+        if (asleep) return .Err(.Timeout)
+        asleep = true
+    }
   }
 
-  fn writeWithin(self: &mut Self, data: &[u8], budget: &mut Budget) -> Result<usize, NetError> {
+  fn writeWithin(self: &mut Self, data: &[u8], flags: i32, budget: &mut Budget) -> Result<usize, NetError> {
     if (self._fd < 0) return .Err(.Closed)
       if (data.len == 0) return .Ok(0)
       while (true) {
       n := unsafe {
-        send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL | NO_WAIT)
+        send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL | NO_WAIT | flags)
       }
       if (n >= 0) return .Ok(@cast<usize>(n))
         _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, budget)
@@ -421,10 +449,10 @@ impl TcpStream {
       first: usize = 0
     while (first < parts.len && parts[first].len == 0) first++
       if (first == parts.len) return .Ok(0)
-      if (first + 1 == parts.len) return self.writeWithin(parts[first], budget)
+      if (first + 1 == parts.len) return self.writeWithin(parts[first], 0, budget)
       static if (Target.os == TargetOs.Windows) {
       // Winsock takes other buffer descriptors, so join small parts instead.
-      if (parts[first].len >= JOIN_LIMIT) return self.writeWithin(parts[first], budget)
+      if (parts[first].len >= JOIN_LIMIT) return self.writeWithin(parts[first], 0, budget)
         joined: [JOIN_LIMIT]u8 = {}
       used: usize = 0
       for (i := first; i < parts.len && used < JOIN_LIMIT; i++) {
@@ -433,7 +461,7 @@ impl TcpStream {
         for (j: usize = 0; j < n; j++) joined[used + j] = part[j]
           used += n
       }
-      return self.writeWithin(joined[..used], budget)
+      return self.writeWithin(joined[..used], 0, budget)
     } else {
       count := parts.len - first
       if (count > MAX_PARTS) count = MAX_PARTS
@@ -464,7 +492,7 @@ impl TcpStream {
 
   pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, NetError> {
     budget := Budget.new(self._writeMs)
-    return self.writeWithin(data, &mut budget)
+    return self.writeWithin(data, 0, &mut budget)
   }
 
   /// Write a prefix of the concatenated parts with one system call and
@@ -497,15 +525,25 @@ impl TcpStream {
     return .Ok(true)
   }
 
-  pub fn writeAll(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+  fn writeWhole(self: &mut Self, data: &[u8], flags: i32) -> Result<bool, NetError> {
     budget := Budget.new(self._writeMs)
     off: usize = 0
     while (off < data.len) {
-      n := try self.writeWithin(data[off..], &mut budget)
+      n := try self.writeWithin(data[off..], flags, &mut budget)
       if (n == 0) return .Err(.Closed)
         off = off + n
     }
     return .Ok(true)
+  }
+
+  pub fn writeAll(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+    return self.writeWhole(data, 0)
+  }
+
+  /// writeAll for a piece that another write follows at once. Linux may hold
+  /// a partly filled packet back for the next piece, for up to 200 ms.
+  pub fn writeAllMore(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+    return self.writeWhole(data, HOLD)
   }
 
   /// Write every part in order, in one system call when the socket has room.
@@ -522,7 +560,7 @@ impl TcpStream {
       // A part that was cut short is finished alone before gathering resumes.
         n := try (off == 0
         ? self.gatherWithin(parts[index..], &mut budget)
-        : self.writeWithin(parts[index][off..], &mut budget))
+        : self.writeWithin(parts[index][off..], 0, &mut budget))
       if (n == 0) return .Err(.Closed)
         off += n
     }
@@ -621,7 +659,7 @@ impl TcpListener {
         }
         // Linux copies the option from the listening socket.
         static if (Target.os != TargetOs.Linux) { _ := setNoDelay(fd, true) }
-        stream: TcpStream = { fd, -1, -1, -1, false }
+        stream: TcpStream = { fd, -1, -1, -1, false, false }
         return .Ok(stream)
       }
       _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, &mut budget)

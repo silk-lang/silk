@@ -1,8 +1,8 @@
 # TLS streams
 
-Import `std.tls` or `std.http.https` and link OpenSSL 3 using `-lssl -lcrypto`. Supply a library search path if OpenSSL is outside the platform defaults. Only consumers importing these modules need those libraries. OpenSSL handles TLS. Vel handles the socket, memory BIOs and certificate policy.
+Import `std.tls` or `std.http.https` and link OpenSSL 3 using `-lssl -lcrypto`. Supply a library search path if OpenSSL is outside the platform defaults. Only consumers importing these modules need those libraries. OpenSSL handles TLS. Vel handles the socket, certificate policy and client session reuse.
 
-Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. A timeout applies to an individual TCP operation. Set an overall deadline separately if needed. Both endpoints require TLS 1.2 or newer and disable renegotiation.
+Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. A timeout applies to an individual TCP operation. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both endpoints require TLS 1.2 or newer and disable renegotiation.
 
 ## Client
 
@@ -22,9 +22,19 @@ fn status(a: AllocRef, address: str) -> Result<u16, HttpError> {
 
 For a byte stream, call `Client.connect(socket, host)`. The client verifies the certificate chain against the OpenSSL default trust paths, including the normal `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables. Verify the deployed trust store. ASCII DNS names use SNI and a DNS subject alternative name. Bare numeric addresses require an IP subject alternative name. The client always verifies the peer.
 
+### Contexts and sessions kept between connections
+
+Reading a CA bundle costs far more than a handshake, so the process keeps up to 16 client contexts. A context serves only connections with the same CA file or default trust paths, the same `SSL_CERT_FILE` and `SSL_CERT_DIR` values, and the same client identity paths. Each connection checks the device, inode, size, mode and timestamps of those files and directories before reuse. Any difference reloads everything. Files changed within the last two seconds are always read again. A context is also discarded five minutes after loading, which bounds changes that metadata does not show, such as editing a certificate in place inside a CA directory.
+
+Clients resume earlier sessions with servers that offer them, which skips the certificate exchange. A session is reused only under the same context, host, port and protocol list. Before reuse the client checks the certificate of the original handshake again for the host name and for expiry. A session never outlives its context, so the full chain is verified at least every five minutes for each peer. TLS 1.3 tickets are used once. `stream.resumed()` reports resumption, and `peerSha256` still returns the original certificate. Set `ClientOptions.fullHandshake` to require fresh verification and keep no session, for example to avoid linking two connections.
+
+Cached contexts hold client private keys in memory. Call `clearClientCache()` to release them and all sessions, for example before dropping privileges. Open streams keep working.
+
 ## Server
 
-Create a server once with `Server.fromPemFiles(chainPath, keyPath)`. The certificate PEM must begin with the leaf, followed by any intermediates. Supply the matching unencrypted PEM private key in a protected file. Encrypted keys fail without prompting. File paths must be 1–4095 bytes and contain no NUL bytes. Recreate the server to load rotated files. Each stream retains the native context independently.
+Create a server once with `Server.fromPemFiles(chainPath, keyPath)`. The certificate PEM must begin with the leaf, followed by any intermediates. Supply the matching unencrypted PEM private key in a protected file. Encrypted keys fail without prompting. File paths must be 1–4095 bytes and contain no NUL bytes. Recreate the server to load rotated files. Each stream retains the native context independently. Threads may share one server.
+
+A server performs a full handshake on every connection unless `server.allowResumption()` is called before the first accept. It then issues tickets to clients, encrypted with a random key that lives as long as the server value. Recreate the server regularly to replace that key, since TLS 1.2 sessions resumed with it have no forward secrecy. The method returns false for a server that authenticates clients.
 
 Call `server.accept(socket)` for an ordinary TLS handshake. To require a specific application protocol, call `acceptWithAlpn`. This example accepts one connection and sends a greeting to clients that offer the custom protocol.
 
@@ -70,7 +80,7 @@ With a nonempty list, both endpoints require a selection. The server chooses its
 
 ## Mutual authentication and dedicated trust roots
 
-`Server.withClientAuth(chainPath, keyPath, clientCaPath)` requires a valid client certificate on every connection. Use a dedicated CA bundle for allowed clients. Server sessions are never resumed. The ordinary server constructor authenticates only the server.
+`Server.withClientAuth(chainPath, keyPath, clientCaPath)` requires a valid client certificate on every connection. Use a dedicated CA bundle for allowed clients. Sessions of such a server are never resumed. The ordinary server constructor authenticates only the server.
 
 ```vel
 import std.net { TcpStream }
@@ -92,6 +102,6 @@ Chain validation authenticates certificates. Applications still decide which ide
 
 ## I/O and limits
 
-`Stream` names the same owned stream type as `Client`. Use the standard Reader and Writer interfaces or call `read` and `write` directly. Handle short transfers. A zero-byte read for a nonempty buffer requires peer close notification. Call `shutdown` to send a close notification. Drop releases the underlying socket without blocking, even on handshake failure. Discard a failed stream, including on timeout.
+`Stream` names the same owned stream type as `Client`. Use the standard Reader and Writer interfaces or call `read` and `write` directly. Handle short transfers. One `write` accepts at most 1 MiB and returns once all accepted bytes have been passed to the socket. Each `write` produces at least one record, so gather small pieces first. A zero-byte read for a nonempty buffer requires peer close notification. Call `shutdown` to send a close notification. Drop releases the underlying socket without blocking, even on handshake failure. Discard a failed stream, including on timeout.
 
 The synchronous binding currently has one identity per server context and no revocation checking or automatic certificate rotation. It has not undergone independent security review.
