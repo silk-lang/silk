@@ -5,6 +5,7 @@ import std.http.http2_frame as frame {
   RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION,
 }
 import std.http.http2_headers as headers { Metadata, Section }
+import std.http.http2_fields { ROLE, STATUS }
 import std.http.hpack { Field, FieldBlock, Decoder, Encoder, HpackError }
 import std.collections { ByteBuf, Vec }
 import std.mem.allocator { AllocRef }
@@ -50,6 +51,13 @@ impl Event {
     return event
   }
 
+  /// Status of a Headers or Informational event on a client, otherwise zero.
+  pub fn status(self: &Self) -> u16 {
+    spans := self.fields.spans()
+    if (spans.len == 0 || (spans[0].mark & ROLE) != STATUS) return 0
+      return @cast<u16>(spans[0].mark >> 16)
+  }
+
   fn become(self: &mut Self, kind: Kind, id: u32) {
     self.kind = kind
     self.stream = id
@@ -63,17 +71,18 @@ fn stored(result: Result<bool, AllocError>) -> Result<bool, Http2Error> {
 }
 
 struct Direction {
+  length: u64,
+  bytes: u64,
   headers: bool,
   noBody: bool,
   ended: bool,
   hasLength: bool,
-  length: u64,
-  bytes: u64,
   informational: u8,
 }
 
+// Both methods leave the state alone if they return an error.
 impl Direction {
-  fn section(self: &mut Self, m: Metadata, head: bool, end: bool, max: u64) -> Result<Kind, Http2Error> {
+  fn section(self: &mut Self, m: &Metadata, head: bool, end: bool, max: u64) -> Result<Kind, Http2Error> {
     if (self.ended) return .Err(.StreamClosed)
       if (self.headers) {
       if (!end) return .Err(.Protocol)
@@ -87,13 +96,16 @@ impl Direction {
         self.informational++
       return .Ok(.Informational)
     }
+    noBody := m.status == 204 || m.status == 304 || m.status == 205 || (m.status != 0 && head)
+    if (m.hasLength && !noBody) {
+      if (m.length > max) return .Err(.BodyTooLarge)
+        if (end && m.length != 0) return .Err(.LengthMismatch)
+        self.hasLength = true
+      self.length = m.length
+    }
     self.headers = true
-    self.noBody = m.status == 204 || m.status == 304 || m.status == 205 || (m.status != 0 && head)
-    self.hasLength = m.hasLength && !self.noBody
-    self.length = m.length
-    if (self.hasLength && m.length > max) return .Err(.BodyTooLarge)
-      if (end && self.hasLength && m.length != 0) return .Err(.LengthMismatch)
-      self.ended = end
+    self.noBody = noBody
+    self.ended = end
     return .Ok(.Headers)
   }
 
@@ -101,27 +113,73 @@ impl Direction {
     if (self.ended) return .Err(.StreamClosed)
       if (!self.headers || (self.noBody && count != 0)) return .Err(.Protocol)
       if (@cast<u64>(count) > max - self.bytes) return .Err(.BodyTooLarge)
-      self.bytes += @cast<u64>(count)
-    if (self.hasLength && (self.bytes > self.length || (end && self.bytes != self.length))) return .Err(.LengthMismatch)
-      self.ended = end
+      total := self.bytes + @cast<u64>(count)
+    if (self.hasLength && (total > self.length || (end && total != self.length))) return .Err(.LengthMismatch)
+      self.bytes = total
+    self.ended = end
     return .Ok(true)
   }
 }
 
 struct Stream {
-  id: u32,
-  head: bool,
+  id: u32, // Zero for a free record.
+  received: u32, // Next free record plus one if this one is free.
+  window: i64,
   local: Direction,
   remote: Direction,
-  window: i64,
-  received: u32,
+  head: bool,
 }
 
-fn stream(id: u32, window: i64) -> Stream {
-  state: Stream = {}
-  state.id = id
-  state.window = window
-  return state
+// Slot of a stream ID and the value in it: the position of the stream plus
+// one, or zero if there is no such stream.
+struct Place {
+  slot: usize,
+  at: usize,
+}
+
+inline fn at(streams: &mut Vec<Stream>, place: Place) -> &mut Stream {
+  return &mut streams.asMutSlice()[place.at - 1]
+}
+
+// A token bucket. The clock is read only when it runs empty.
+struct Allowance {
+  left: u32,
+  burst: u32,
+  perSecond: u32,
+  refilled: u64, // Milliseconds since the connection started.
+}
+
+impl Allowance {
+  fn new(burst: u32, perSecond: u32) -> Self {
+    state: Allowance = { burst, burst, perSecond, 0 }
+    return state
+  }
+
+  inline fn regain(self: &mut Self, n: u32) {
+    self.left = self.burst - self.left > n ? self.left + n : self.burst
+  }
+
+  inline fn spend(self: &mut Self, start: &Instant) -> Result<bool, Http2Error> {
+    if (self.left == 0) try self.refill(start)
+      self.left--
+    return .Ok(true)
+  }
+
+  [[gnu::noinline]]
+  fn refill(self: &mut Self, start: &Instant) -> Result<bool, Http2Error> {
+    if (self.perSecond == 0) return .Err(.Limit)
+      now := start.elapsed().asMs()
+    gained := (now - self.refilled) * @cast<u64>(self.perSecond) / 1000
+    if (gained == 0) return .Err(.Limit)
+      if (gained >= @cast<u64>(self.burst)) {
+      self.left = self.burst
+      self.refilled = now
+    } else {
+      self.left = @cast<u32>(gained)
+      self.refilled += gained * 1000 / @cast<u64>(self.perSecond)
+    }
+    return self.left != 0 ? .Ok(true) : .Err(Http2Error.Limit)
+  }
 }
 
 fn hpackError(e: HpackError) -> Http2Error {
@@ -130,15 +188,32 @@ fn hpackError(e: HpackError) -> Http2Error {
     return .Compression
 }
 
+// Frames without a message that a peer may send at once, and per second after
+// that. Each useful frame in either direction gives back USEFUL of them.
+const IDLE_BURST: u32 = 10000
+const IDLE_RATE: u32 = 1000
+const USEFUL: u32 = 4
+const ABORT_BURST: u32 = 1000
+const ABORT_RATE: u32 = 100
+
 pub owned struct Connection {
   _a: AllocRef,
   _role: Role,
   _limits: Limits,
+  // Records keep their position while a stream is live. Others form a list.
   _streams: Vec<Stream>,
+  _free: u32,
+  _active: usize,
   // Open addressing from stream ID to position in _streams plus one.
   _slots: Vec<u16>,
+  _shift: u32,
   _decoder: Decoder,
   _encoder: Encoder,
+  // Result of the last validation while the planned fields stay the same.
+  _known: bool,
+  _knownSection: Section,
+  _knownBudget: usize,
+  _knownFields: Metadata,
   _block: ByteBuf,
   _started: bool,
   _preface: bool,
@@ -160,6 +235,14 @@ pub owned struct Connection {
   _continued: u32,
   _end: bool,
   _fragments: u32,
+  // Whether to leave DATA in the frame instead of copying it into the event,
+  // and where it starts there.
+  _borrow: bool,
+  _dataStart: usize,
+  _dataLen: usize,
+  _start: Instant,
+  _idle: Allowance,
+  _aborts: Allowance,
 }
 
 impl Connection {
@@ -167,25 +250,40 @@ impl Connection {
     if (limits.maxStreams == 0 || limits.maxStreams > 1024 ||
       limits.windowBytes == 0 || limits.windowBytes > 0x7fffffffu32) return .Err(.Limit)
       size: usize = 16
-    while (size < limits.maxStreams * 2) size *= 2
-      slots := match Vec<u16>.zeroed(a, size) {
+    shift: u32 = 28
+    while (size < limits.maxStreams * 2) {
+      size *= 2
+      shift--
+    }
+    slots := match Vec<u16>.zeroed(a, size) {
       .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) },
     }
     state: Connection = {
-      ._a = a, ._role = role, ._limits = limits, ._streams = Vec<Stream>.new(a), ._slots = slots,
+      ._a = a, ._role = role, ._limits = limits, ._streams = Vec<Stream>.new(a), ._slots = slots, ._shift = shift,
       ._out = ByteBuf.new(a), ._in = ByteBuf.new(a),
       ._credit = limits.windowBytes > 65535 ? limits.windowBytes : 65535u32,
       ._decoder = Decoder.new(a, 4096, 128, 32768), ._encoder = Encoder.new(a, 4096), ._block = ByteBuf.new(a),
       ._preface = role == Role.Client, ._peerLast = 0x7fffffffu32, ._peerStreams = 0xffffffffu32,
       ._peerHeaders = 32768, ._initialWindow = 65535, ._window = 65535,
+      ._start = Instant.now(), ._idle = Allowance.new(IDLE_BURST, IDLE_RATE),
+      ._aborts = Allowance.new(ABORT_BURST, ABORT_RATE),
     }
     state._encoder.setHuffman(true)
+    state._encoder.setSelective(true)
     return .Ok(state)
   }
 
-  pub fn active(self: &Self) -> usize { return self._streams.len() }
+  pub fn active(self: &Self) -> usize { return self._active }
   pub fn draining(self: &Self) -> bool { return self._draining || self._shutdown }
   pub fn peerSettings(self: &Self) -> bool { return self._settings }
+
+  /// Replace the limit on streams that a client aborts: a burst, and a number
+  /// per second after that. Zero per second leaves only the burst, which each
+  /// completed stream restores by one.
+  pub fn limitResets(self: &mut Self, burst: u32, perSecond: u32) {
+    self._aborts = Allowance.new(burst, perSecond)
+    self._aborts.refilled = self._start.elapsed().asMs()
+  }
 
   // Hand the frames of one call to the writer in one piece.
   fn drain(self: &mut Self, w: &mut dyn Writer) -> Result<bool, Http2Error> {
@@ -235,49 +333,60 @@ impl Connection {
     return .Ok(true)
   }
 
+  // Spread consecutive IDs. A run of used slots makes remove() slow.
   inline fn home(self: &Self, id: u32) -> usize {
-    return @cast<usize>(id >> 1) & (self._slots.len() - 1)
+    return @cast<usize>(((id >> 1) * 0x9e3779b1u32) >> self._shift)
   }
 
-  // Position of a live stream, or active() if there is none. At least half
-  // of the slots are free, so every probe ends.
-  fn index(self: &Self, id: u32) -> usize {
+  // At least half of the slots are free, so every probe ends.
+  fn find(self: &Self, id: u32) -> Place {
     slots := self._slots.asSlice()
     streams := self._streams.asSlice()
-    i := self.home(id)
-    while (slots[i] != 0) {
-      position := @cast<usize>(slots[i]) - 1
-      if (streams[position].id == id) return position
-        i = (i + 1) & (slots.len - 1)
+    place: Place = { self.home(id), 0 }
+    while (true) {
+      place.at = @cast<usize>(slots[place.slot])
+      if (place.at == 0 || streams[place.at - 1].id == id) return place
+        place.slot = (place.slot + 1) & (slots.len - 1)
     }
-    return streams.len
   }
 
-  fn slotOf(self: &Self, position: usize) -> usize {
-    slots := self._slots.asSlice()
-    i := self.home(self._streams.asSlice()[position].id)
-    while (@cast<usize>(slots[i]) != position + 1) i = (i + 1) & (slots.len - 1)
-      return i
-  }
-
-  // The caller has checked maxStreams, which bounds the number of slots in use.
-  fn add(self: &mut Self, state: Stream) -> Result<bool, Http2Error> {
-    i := self.home(state.id)
-    try stored(self._streams.push(state))
-    slots := self._slots.asMutSlice()
-    while (slots[i] != 0) i = (i + 1) & (slots.len - 1)
-      slots[i] = @cast<u16>(self._streams.len())
+  // Make sure that add() has a free record. The caller has checked maxStreams,
+  // which bounds the number of slots in use.
+  fn spare(self: &mut Self) -> Result<bool, Http2Error> {
+    if (self._free != 0) return .Ok(true)
+      blank: Stream = {}
+    try stored(self._streams.push(blank))
+    self._free = @cast<u32>(self._streams.len())
     return .Ok(true)
   }
 
-  fn remove(self: &mut Self, index: usize) {
-    hole := self.slotOf(index)
-    last := self.active() - 1
-    moved := self.slotOf(last)
-    mask := self._slots.len() - 1
-    if (last != index) self._slots.asMutSlice()[moved] = @cast<u16>(index + 1)
-      self._slots.asMutSlice()[hole] = 0
-    _ := self._streams.swapRemove(index)
+  fn add(self: &mut Self, id: u32) -> Place {
+    at := @cast<usize>(self._free)
+    fresh: Stream = {}
+    fresh.id = id
+    fresh.window = self._initialWindow
+    record := &mut self._streams.asMutSlice()[at - 1]
+    self._free = record.received
+    *record = fresh
+    self._active++
+    i := self.home(id)
+    slots := self._slots.asMutSlice()
+    while (slots[i] != 0) i = (i + 1) & (slots.len - 1)
+      slots[i] = @cast<u16>(at)
+    place: Place = { i, at }
+    return place
+  }
+
+  fn remove(self: &mut Self, place: Place) {
+    record := at(&mut self._streams, place)
+    record.id = 0
+    record.received = self._free
+    self._free = @cast<u32>(place.at)
+    self._active--
+    slots := self._slots.asMutSlice()
+    mask := slots.len - 1
+    hole := place.slot
+    slots[hole] = 0
     // Close the gap so that later probes still reach displaced entries.
     i := (hole + 1) & mask
     while (true) {
@@ -285,21 +394,32 @@ impl Connection {
       if (value == 0) return
         start := self.home(self._streams.asSlice()[@cast<usize>(value) - 1].id)
       if (((i - start) & mask) >= ((i - hole) & mask)) {
-        slots := self._slots.asMutSlice()
-        slots[hole] = value
-        slots[i] = 0
+        moving := self._slots.asMutSlice()
+        moving[hole] = value
+        moving[i] = 0
         hole = i
       }
       i = (i + 1) & mask
     }
   }
 
-  fn save(self: &mut Self, index: usize, state: Stream) {
-    if (state.local.ended && state.remote.ended) {
-      self.remove(index)
-    } else {
-      self._streams.asMutSlice()[index] = state
-    }
+  // Both directions have ended.
+  fn complete(self: &mut Self, place: Place) {
+    self.remove(place)
+    self._aborts.regain(1)
+  }
+
+  // Look up the fields in the encoder first, which then knows most of them to be valid.
+  fn validate(self: &mut Self, fields: &[Field], section: Section) -> Result<Metadata, Http2Error> {
+    if (fields.len > 128) return .Err(.HeaderTooLarge)
+      unchanged := match self._encoder.plan(fields) { .Ok(same) => same, .Err(e) => { return .Err(hpackError(e)) }, }
+    if (unchanged && self._known && self._knownSection == section && self._knownBudget == self._peerHeaders) return .Ok(self._knownFields)
+      self._known = false
+    self._knownFields = try headers.validatePlanned(&self._encoder, fields, section, self._peerHeaders)
+    self._knownSection = section
+    self._knownBudget = self._peerHeaders
+    self._known = true
+    return .Ok(self._knownFields)
   }
 
   // Encode directly behind the frame header, then fill in the length. Only a
@@ -308,7 +428,7 @@ impl Connection {
     flags: u8 = end ? 1 : 0
     start := self._out.len()
     try appendFrame(&mut self._out, HEADERS, flags | 4, id, "")
-    match self._encoder.encodeInto(fields, &mut self._out) {
+    match self._encoder.emit(fields, &mut self._out) {
       .Ok(_) => {},
       .Err(e) => {
         self._out.truncate(start)
@@ -348,39 +468,72 @@ impl Connection {
       if (self.draining() || self._lastId >= 0x7fffffffu32) return .Err(.GoAway)
       if (self.active() >= self._limits.maxStreams || self.active() >= @cast<usize>(self._peerStreams)) return .Err(.Limit)
       id := self._lastId == 0 ? 1u32 : self._lastId + 2
-    m := try headers.validate(fields, Section.Request, self._peerHeaders)
-    state := stream(id, self._initialWindow)
-    state.head = m.headRequest
-    try state.local.section(m, state.head, end, ~0u64)
-    try self.add(state)
-    self._lastId = id
+    m := try self.validate(fields, Section.Request)
+    local: Direction = {}
+    try local.section(&m, m.headRequest, end, ~0u64)
+    try self.spare()
     try self.queueBlock(id, fields, end)
+    self._lastId = id
+    place := self.add(id)
+    state := at(&mut self._streams, place)
+    state.head = m.headRequest
+    state.local = local
     return .Ok(id)
   }
 
   /// Start an informational or final server response, or finish either direction with trailers.
   pub fn sendHeaders(self: &mut Self, w: &mut dyn Writer, id: u32,
     fields: &[Field], end: bool) -> Result<bool, Http2Error> {
-    try self.queueHeaders(id, fields, end)
+    try self.queueHeaders(id, fields, end, false)
     return self.drain(w)
   }
 
-  fn queueHeaders(self: &mut Self, id: u32, fields: &[Field], end: bool) -> Result<bool, Http2Error> {
-    index := self.index(id)
-    if (index == self.active()) return .Err(.StreamClosed)
-      state := self._streams.asSlice()[index]
-    section := state.local.headers ? Section.Trailers : Section.Response
-    m := try headers.validate(fields, section, self._peerHeaders)
-    try state.local.section(m, state.head, end, ~0u64)
-    try self.queueBlock(id, fields, end)
-    self.save(index, state)
+  /// Send a final response with the start of its body in one write. Returns how
+  /// much of the body was accepted, as a prefix. The stream has ended if that is
+  /// all of it. Otherwise continue with sendData. A response to HEAD accepts the
+  /// body without sending it. A 204, 205 or 304 cannot have one.
+  pub fn respond(self: &mut Self, w: &mut dyn Writer, id: u32, fields: &[Field], body: &[u8]) -> Result<usize, Http2Error> {
+    n := try self.queueResponse(id, fields, body)
+    try self.drain(w)
+    return .Ok(n)
+  }
+
+  fn queueResponse(self: &mut Self, id: u32, fields: &[Field], body: &[u8]) -> Result<usize, Http2Error> {
+    place := self.find(id)
+    if (place.at == 0) return .Err(.StreamClosed)
+      state := at(&mut self._streams, place)
+    if (state.local.headers) return .Err(.Protocol)
+      head := state.head
+    try self.queueHeaders(id, fields, body.len == 0 || head, body.len != 0 && !head)
+    if (body.len == 0 || head) return .Ok(body.len)
+      return self.queueData(id, body, true)
+  }
+
+  // With content, the section must be a final response that allows DATA to follow.
+  fn queueHeaders(self: &mut Self, id: u32, fields: &[Field], end: bool, content: bool) -> Result<bool, Http2Error> {
+    place := self.find(id)
+    if (place.at == 0) return .Err(.StreamClosed)
+      state := at(&mut self._streams, place)
+    local := state.local
+    head := state.head
+    m := try self.validate(fields, local.headers ? Section.Trailers : Section.Response)
+    try local.section(&m, head, end, ~0u64)
+    if (content && (!local.headers || local.noBody)) return .Err(.Protocol)
+      try self.queueBlock(id, fields, end)
+    self.finishLocal(place, local)
     return .Ok(true)
   }
 
+  inline fn finishLocal(self: &mut Self, place: Place, local: Direction) {
+    state := at(&mut self._streams, place)
+    state.local = local
+    if (local.ended && state.remote.ended) self.complete(place)
+  }
+
   pub fn writable(self: &Self, id: u32) -> usize {
-    index := self.index(id)
-    if (index == self.active()) return 0
-      return self.capacity(&self._streams.asSlice()[index])
+    place := self.find(id)
+    if (place.at == 0) return 0
+      return self.capacity(&self._streams.asSlice()[place.at - 1])
   }
 
   fn capacity(self: &Self, state: &Stream) -> usize {
@@ -399,20 +552,23 @@ impl Connection {
   }
 
   fn queueData(self: &mut Self, id: u32, data: &[u8], end: bool) -> Result<usize, Http2Error> {
-    index := self.index(id)
-    if (index == self.active()) return .Err(.StreamClosed)
-      state := self._streams.asSlice()[index]
-    if (state.local.ended) return .Err(.StreamClosed)
-      if (!state.local.headers || (state.local.noBody && data.len > 0)) return .Err(.Protocol)
-      capacity := self.capacity(&state)
+    place := self.find(id)
+    if (place.at == 0) return .Err(.StreamClosed)
+      state := &self._streams.asSlice()[place.at - 1]
+    local := state.local
+    if (local.ended) return .Err(.StreamClosed)
+      if (!local.headers || (local.noBody && data.len > 0)) return .Err(.Protocol)
+      capacity := self.capacity(state)
     n := data.len < capacity ? data.len : capacity
     finish := end && n == data.len
     if (n == 0 && !finish) return .Ok(0)
-      try state.local.advance(n, finish, ~0u64)
+      try local.advance(n, finish, ~0u64)
     try appendFrame(&mut self._out, DATA, finish ? 1 : 0, id, data[..n])
-    state.window -= @cast<i64>(n)
-    self._window -= @cast<i64>(n)
-    self.save(index, state)
+    // A peer that opens the window a few bytes at a time gains nothing.
+    if (n == data.len || n >= 64) self._idle.regain(USEFUL)
+      self._window -= @cast<i64>(n)
+    at(&mut self._streams, place).window -= @cast<i64>(n)
+    self.finishLocal(place, local)
     return .Ok(n)
   }
 
@@ -428,10 +584,10 @@ impl Connection {
   }
 
   fn queueReset(self: &mut Self, id: u32, code: u32) -> Result<bool, Http2Error> {
-    index := self.index(id)
-    if (index == self.active()) return .Err(.StreamClosed)
+    place := self.find(id)
+    if (place.at == 0) return .Err(.StreamClosed)
       try self.queueNumber(RST_STREAM, id, code)
-    self.remove(index)
+    self.remove(place)
     return .Ok(true)
   }
 
@@ -456,12 +612,20 @@ impl Connection {
 impl Connection {
   fn reject(self: &mut Self, id: u32, code: u32, event: &mut Event) -> Result<bool, Http2Error> {
     try self.queueNumber(RST_STREAM, id, code)
-    index := self.index(id)
-    if (index != self.active()) self.remove(index)
+    place := self.find(id)
+    if (place.at != 0) self.remove(place)
       event.become(Kind.StreamError, id)
     event.fields.clear()
     event.code = code
-    return .Ok(true)
+    return self.countAbort()
+  }
+
+  // A client can open and cancel streams faster than maxStreams would suggest
+  // (CVE-2023-44487), or provoke resets by invalid frames (CVE-2025-8671).
+  // Streams that run to completion restore the allowance.
+  fn countAbort(self: &mut Self) -> Result<bool, Http2Error> {
+    if (self._role != Role.Server) return .Ok(true)
+      return self._aborts.spend(&self._start)
   }
 
   fn applySettings(self: &mut Self, h: FrameHeader, bytes: &[u8]) -> Result<bool, Http2Error> {
@@ -501,7 +665,8 @@ impl Connection {
     if (delta != 0 || peak != 0) {
       streams := self._streams.asMutSlice()
       for (j: usize = 0; j < streams.len; j++) {
-        if (streams[j].window + peak > 2147483647) return .Err(.FlowControl)
+        if (streams[j].id == 0) continue
+          if (streams[j].window + peak > 2147483647) return .Err(.FlowControl)
           streams[j].window += delta
       }
     }
@@ -511,6 +676,9 @@ impl Connection {
 
   fn control(self: &mut Self, h: FrameHeader, bytes: &[u8], event: &mut Event) -> Result<bool, Http2Error> {
     id := h.stream
+    // None of these frames carries a message. An endless run of them costs the
+    // sender little, so it must come with useful work (CVE-2019-9512, 9513, 9515).
+    try self._idle.spend(&self._start)
     if (h.kind == SETTINGS) {
       try self.applySettings(h, bytes)
       event.become(Kind.Settings, 0)
@@ -533,22 +701,23 @@ impl Connection {
         if (self._window > 2147483647) return .Err(.FlowControl)
       } else {
         if (id > self._lastId || id % 2 == 0) return .Err(.Protocol)
-          index := self.index(id)
-        if (index == self.active()) return .Ok(true)
+          place := self.find(id)
+        if (place.at == 0) return .Ok(true)
           if (amount == 0) return self.reject(id, 1, event)
-          next := self._streams.asSlice()[index].window + amount
-        if (next > 2147483647) return self.reject(id, 3, event)
-          self._streams.asMutSlice()[index].window = next
+          state := at(&mut self._streams, place)
+        if (state.window + amount > 2147483647) return self.reject(id, 3, event)
+          state.window += amount
       }
       event.become(Kind.Writable, id)
     } else if (h.kind == RST_STREAM) {
       if (bytes.len != 4) return .Err(.FrameSize)
         if (id % 2 == 0 || id > self._lastId) return .Err(.Protocol)
-        index := self.index(id)
-      if (index != self.active()) {
-        self.remove(index)
+        place := self.find(id)
+      if (place.at != 0) {
+        self.remove(place)
         event.become(Kind.Reset, id)
         event.code = endian.readU32Be(bytes, 0)
+        return self.countAbort()
       }
     } else if (h.kind == GOAWAY) {
       if (id != 0) return .Err(.Protocol)
@@ -558,10 +727,12 @@ impl Connection {
         self._peerLast = last
       self._draining = true
       if (self._role == Role.Client) {
-        i := self.active()
-        while (i > 0) {
-          i--
-          if (self._streams.asSlice()[i].id > last) self.remove(i)
+        for (i: usize = 0; i < self._streams.len(); i++) {
+          each := self._streams.asSlice()[i].id
+          if (each > last) {
+            place := self.find(each)
+            self.remove(place)
+          }
         }
       }
       event.become(Kind.GoAway, last)
@@ -590,7 +761,8 @@ impl Connection {
       try stored(self._block.pushStr(payload))
       if (!complete) {
         self._continued = id
-        return .Ok(true)
+        if (payload.len == 0) return self._idle.spend(&self._start)
+          return .Ok(true)
       }
       block = self._block.asStr()
     }
@@ -600,31 +772,32 @@ impl Connection {
     }
     self._block.clear()
 
-    index := self.index(id)
-    if (index == self.active()) {
+    place := self.find(id)
+    if (place.at == 0) {
       if (id <= self._lastId) return self.reject(id, 5, event)
         if (self._role != Role.Server) return .Err(.Protocol)
         if (self._shutdown) {
         event.fields.clear()
-        return .Ok(true)
+        return self._idle.spend(&self._start)
       }
       self._lastId = id
-      if (index >= self._limits.maxStreams || self._draining) return self.reject(id, 7, event)
-        try self.add(stream(id, self._initialWindow))
+      if (self._active >= self._limits.maxStreams || self._draining) return self.reject(id, 7, event)
+        try self.spare()
+      place = self.add(id)
     }
-    state := self._streams.asSlice()[index]
+    state := at(&mut self._streams, place)
     if (state.remote.ended) return self.reject(id, 5, event)
-      section := self._role == Role.Client ? Section.Response : Section.Request
-    if (state.remote.headers) section = Section.Trailers
-      m := match headers.inspect(&event.fields, section) {
+      section := state.remote.headers ? Section.Trailers : (self._role == Role.Client ? Section.Response : Section.Request)
+    m := match headers.inspect(&event.fields, section) {
       .Ok(value) => value, .Err(_) => { return self.reject(id, 1, event) },
     }
     if (section == Section.Request) state.head = m.headRequest
-      kind := match state.remote.section(m, state.head, self._end, @cast<u64>(self._limits.maxBody)) {
+      kind := match state.remote.section(&m, state.head, self._end, @cast<u64>(self._limits.maxBody)) {
       .Ok(value) => value,
       .Err(e) => { return self.reject(id, e == Http2Error.BodyTooLarge ? 11 : 1, event) },
     }
-    self.save(index, state)
+    if (state.remote.ended && state.local.ended) self.complete(place)
+      self._idle.regain(USEFUL)
     event.become(kind, id)
     event.endStream = self._end
     return .Ok(true)
@@ -640,9 +813,9 @@ impl Connection {
       try self.queueNumber(WINDOW_UPDATE, 0, self._received)
       self._received = 0
     }
-    index := self.index(id)
-    if (index == self.active()) return .Ok(true)
-      state := self._streams.asSlice()[index]
+    place := self.find(id)
+    if (place.at == 0) return self._idle.spend(&self._start)
+      state := at(&mut self._streams, place)
     if (state.remote.ended) return self.reject(id, 5, event)
       state.received += @cast<u32>(h.length)
     end := (h.flags & 1) != 0
@@ -655,12 +828,19 @@ impl Connection {
       .Err(e) => { return self.reject(id, e == Http2Error.BodyTooLarge ? 11 : 1, event) },
     }
     if (!end && state.received >= (self._limits.windowBytes + 1) / 2) {
-      try self.queueNumber(WINDOW_UPDATE, id, state.received)
+      credit := state.received
       state.received = 0
+      try self.queueNumber(WINDOW_UPDATE, id, credit)
     }
-    self.save(index, state)
-    event.become(Kind.Data, id)
+    if (end && self._streams.asSlice()[place.at - 1].local.ended) self.complete(place)
+      if (payload.len != 0 || end) self._idle.regain(USEFUL)
+      else try self._idle.spend(&self._start)
+      event.become(Kind.Data, id)
     event.endStream = end
+    if (self._borrow) {
+      self._dataLen = payload.len
+      return .Ok(true)
+    }
     return stored(event.data.pushStr(payload))
   }
 
@@ -700,6 +880,8 @@ impl Connection {
       if (h.kind != HEADERS && h.kind != DATA && h.kind != CONTINUATION) return self.control(h, bytes, event)
       if (h.stream % 2 == 0) return .Err(.Protocol)
       payload := try frame.content(h, bytes)
+    // Only a pad length can come before DATA.
+    self._dataStart = (h.flags & 8) != 0 ? 1 : 0
     if (h.kind == DATA) return self.receiveData(h, payload, event)
       return self.receiveHeaders(h, payload, event)
   }
@@ -715,7 +897,8 @@ pub fn receive<T>(state: &mut Connection, stream: &mut T) -> Result<Event, Http2
 }
 
 const QUEUE_LIMIT: usize = 65536
-const RESET_BURST: u64 = 1000
+// Calls that send stay below about 160 KiB. The rest is replies to the peer.
+const REPLY_LIMIT: usize = 262144
 
 fn errorCode(e: Http2Error) -> u32 {
   if (e == Http2Error.FlowControl) return 3
@@ -734,9 +917,9 @@ pub owned struct BufferedConnection {
   _in: FrameBuffer,
   // Bytes at the front of the queue that are already written.
   _sent: usize,
-  _resets: u64,
-  _start: Instant,
-  _refilled: u64,
+  // DATA of the last event from nextView, as a range of unread input.
+  _view: usize,
+  _viewLen: usize,
 }
 
 impl BufferedConnection {
@@ -744,7 +927,7 @@ impl BufferedConnection {
   pub fn new(a: AllocRef, role: Role, limits: Limits) -> Result<Self, Http2Error> {
     conn := try Connection.new(a, role, limits)
     try conn.queueStart()
-    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, 0, Instant.now(), 0 }
+    state: BufferedConnection = { conn, FrameBuffer.new(a), 0, 0, 0 }
     return .Ok(state)
   }
 
@@ -763,9 +946,10 @@ impl BufferedConnection {
       while (self.pending() != 0) {
       self._sent += try frame.writeSome(w, self._conn._out.asBytes()[self._sent..])
     }
-    self._conn._out.clear()
     self._sent = 0
-    return frame.finishWrite(w)
+    if (self._conn._out.cap() > QUEUE_LIMIT * 4) self._conn._out = ByteBuf.new(self.allocator())
+      else self._conn._out.clear()
+      return frame.finishWrite(w)
   }
 
   /// Flush if the queue is full. This runs before queuing more, so an error
@@ -785,14 +969,19 @@ impl BufferedConnection {
   pub fn sendHeaders(self: &mut Self, w: &mut dyn Writer, id: u32,
     fields: &[Field], end: bool) -> Result<bool, Http2Error> {
     try self.bound(w)
-    return self._conn.queueHeaders(id, fields, end)
+    return self._conn.queueHeaders(id, fields, end, false)
   }
 
   /// Queue as many frames as flow control and the queue allow. Returns the
   /// number of accepted bytes. END_STREAM applies once all of them fit.
   pub fn sendData(self: &mut Self, w: &mut dyn Writer, id: u32, data: &[u8], end: bool) -> Result<usize, Http2Error> {
     try self.bound(w)
-    total := try self._conn.queueData(id, data, end)
+    sent := try self._conn.queueData(id, data, end)
+    return self.sendMore(id, data, end, sent)
+  }
+
+  fn sendMore(self: &mut Self, id: u32, data: &[u8], end: bool, sent: usize) -> Result<usize, Http2Error> {
+    total := sent
     while (total != 0 && total < data.len && self.pending() < QUEUE_LIMIT) {
       n := match self._conn.queueData(id, data[total..], end) { .Ok(n) => n, .Err(_) => 0, }
       if (n == 0) break
@@ -800,6 +989,16 @@ impl BufferedConnection {
     }
     return .Ok(total)
   }
+
+  /// Like Connection.respond, but the body can take several frames.
+  pub fn respond(self: &mut Self, w: &mut dyn Writer, id: u32, fields: &[Field], body: &[u8]) -> Result<usize, Http2Error> {
+    try self.bound(w)
+    sent := try self._conn.queueResponse(id, fields, body)
+    return self.sendMore(id, body, true, sent)
+  }
+
+  /// Like Connection.limitResets.
+  pub fn limitResets(self: &mut Self, burst: u32, perSecond: u32) { self._conn.limitResets(burst, perSecond) }
 
   pub fn ping(self: &mut Self, w: &mut dyn Writer, opaque: &[u8]) -> Result<bool, Http2Error> {
     if (opaque.len != 8) return .Err(.FrameSize)
@@ -820,18 +1019,38 @@ impl BufferedConnection {
 
   /// Whether next() can make progress without another fill().
   pub fn ready(self: &Self) -> bool {
-    if (!self._conn._preface) return self._in.unread().len >= 24
-      return match self._in.next() {
+    skipped: usize = 0
+    if (!self._conn._preface) {
+      if (self._in.unread().len < 24) return false
+        if (self._in.unread()[..24] != frame.PREFACE) return true
+        skipped = 24
+    }
+    return match self._in.after(skipped) {
       .Ok(h) => match h { .Some(_) => true, .None => false, }, .Err(_) => true,
     }
   }
 
   /// Perform one read. Keeps earlier input, also after a timeout.
-  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> { return self._in.fill(r) }
+  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> {
+    self._viewLen = 0
+    return self._in.fill(r)
+  }
 
   /// Process one frame if it is buffered in full and replace the event.
   /// After false, flush and then fill. After an error, flush to send GOAWAY.
-  pub fn next(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> {
+  pub fn next(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, false) }
+
+  /// Like next, but leave the bytes of a Data event in the input buffer.
+  /// payload() returns them until the next call that receives.
+  pub fn nextView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.step(event, true) }
+
+  /// DATA without padding from the last successful nextView, otherwise empty.
+  pub fn payload(self: &Self) -> &[u8] { return self._in.stored(self._view, self._viewLen) }
+
+  fn step(self: &mut Self, event: &mut Event, borrow: bool) -> Result<bool, Http2Error> {
+    self._viewLen = 0
+    self._conn._borrow = borrow
+    self._conn._dataLen = 0
     return match self.advance(event) {
       .Ok(done) => .Ok(done),
       .Err(e) => {
@@ -851,24 +1070,13 @@ impl BufferedConnection {
     h := match try self._in.next() {
       .Some(value) => value, .None => { return .Ok(false) },
     }
+    // The peer sends work but does not read the replies (CVE-2019-9517).
+    if (self.pending() >= REPLY_LIMIT) return .Err(.Limit)
     // The payload follows the nine bytes of the header.
-    try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
+      try self._conn.process(h, self._in.unread()[9..9 + h.length], event)
+    self._view = self._in.position() + 9 + self._conn._dataStart
+    self._viewLen = self._conn._dataLen
     self._in.skip(9 + h.length)
-    return self.limitResets(event)
-  }
-
-  // A client can open and cancel streams faster than maxStreams would suggest
-  // (CVE-2023-44487), or provoke resets by invalid frames (CVE-2025-8671).
-  // Allow a burst of 1000 aborted streams per connection and then 100 per second.
-  fn limitResets(self: &mut Self, event: &Event) -> Result<bool, Http2Error> {
-    if (self._conn._role != Role.Server || (event.kind != Kind.Reset && event.kind != Kind.StreamError)) return .Ok(true)
-      if (self._resets >= RESET_BURST) {
-      regained := (self._start.elapsed().asMs() - self._refilled) / 10
-      if (regained == 0) return .Err(.Limit)
-        self._resets -= regained < self._resets ? regained : self._resets
-      self._refilled += regained * 10
-    }
-    self._resets++
     return .Ok(true)
   }
 }
@@ -917,6 +1125,17 @@ impl<T> Session<T> {
     return self._state.sendData(&mut self._io, id, data, end)
   }
 
+  /// Send a final response with its body, or as much of it as fits. Returns the
+  /// length of the accepted prefix. The stream has ended if that is all of it.
+  /// Otherwise continue with sendData. A response to HEAD accepts the body
+  /// without sending it. A 204, 205 or 304 cannot have one.
+  pub fn respond(self: &mut Self, id: u32, fields: &[Field], body: &[u8]) -> Result<usize, Http2Error> {
+    return self._state.respond(&mut self._io, id, fields, body)
+  }
+
+  /// Like Connection.limitResets.
+  pub fn limitResets(self: &mut Self, burst: u32, perSecond: u32) { self._state.limitResets(burst, perSecond) }
+
   pub fn ping(self: &mut Self, opaque: &[u8]) -> Result<bool, Http2Error> {
     return self._state.ping(&mut self._io, opaque)
   }
@@ -939,10 +1158,19 @@ impl<T> Session<T> {
   }
 
   /// Like receive, but replace an existing event and reuse its storage.
-  pub fn receiveInto(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> {
+  pub fn receiveInto(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.advance(event, false) }
+
+  /// Like receiveInto, but do not copy the bytes of a Data event. payload()
+  /// returns them until the next call that receives.
+  pub fn receiveView(self: &mut Self, event: &mut Event) -> Result<bool, Http2Error> { return self.advance(event, true) }
+
+  /// DATA without padding from the last successful receiveView, otherwise empty.
+  pub fn payload(self: &Self) -> &[u8] { return self._state.payload() }
+
+  fn advance(self: &mut Self, event: &mut Event, borrow: bool) -> Result<bool, Http2Error> {
     try self._state.bound(&mut self._io)
     while (true) {
-      match self._state.next(event) {
+      match borrow ? self._state.nextView(event) : self._state.next(event) {
         .Ok(done) => { if (done) return .Ok(true) },
         .Err(e) => {
           _ := self.flush()

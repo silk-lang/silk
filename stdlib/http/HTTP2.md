@@ -38,6 +38,8 @@ Use one `Session` per transport. Set socket timeouts and establish TLS with ALPN
 - One read can deliver many frames. Before waiting for the transport to become readable, for example with `poll`, flush and check that `ready()` is false.
 - `transport()` borrows the transport to change timeouts or shut down TLS. Do not send or receive through it.
 - `receiveInto(&mut event)` replaces the contents of one `Event.new(allocator)` and reuses its storage. `receive()` returns a new event each time.
+- `receiveView(&mut event)` does the same without copying DATA. After a `Kind.Data` event, `payload()` borrows the received bytes from the input buffer until the next call that receives, and `event.data` stays empty. Prefer it for large bodies that you write, hash or copy elsewhere anyway.
+- `respond(id, fields, body)` sends a final response and its body in one call. It returns the accepted length of the body. If that is all of it, the stream has ended on this side. Otherwise continue with `sendData`. A response to HEAD accepts the body without sending it. Statuses 204, 205 and 304 allow no body.
 - After `Http2Error.Timeout` from `receive` or `flush`, a session over `TcpStream` keeps partial input and unsent output. Call it again to continue. TLS streams cannot continue after a timeout.
 
 ### Upload a request
@@ -48,7 +50,6 @@ This example submits a body whenever both send windows have capacity. A successf
 import std.http.http2 as h2 { Session, Event, Field, Http2Error, Kind, Role, Limits }
 import std.mem.allocator { AllocRef }
 import std.tls { Client }
-import std.text
 
 fn upload(a: AllocRef, tls: Client, authority: str, body: &[u8]) -> Result<u16, Http2Error> {
   client := try Session<Client>.new(a, Role.Client, Limits.defaults(), tls)
@@ -69,10 +70,7 @@ fn upload(a: AllocRef, tls: Client, authority: str, body: &[u8]) -> Result<u16, 
     if (event.kind == Kind.GoAway && event.stream < id) return .Err(.GoAway)
     if (event.stream != id) continue
     if (event.kind == Kind.Reset || event.kind == Kind.StreamError) return .Err(.Reset)
-    if (event.kind == Kind.Headers) {
-      field := match event.fields.get(0) { .Some(f) => f, .None => { return .Err(.InvalidHeader) }, }
-      status = match text.parseU64(field.value) { .Some(n) => @cast<u16>(n), .None => { return .Err(.InvalidHeader) }, }
-    }
+    if (event.kind == Kind.Headers) status = event.status()
     if (event.endStream) return .Ok(status)
   }
 }
@@ -101,7 +99,7 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 
 ### Other I/O arrangements
 
-`Session` is a thin layer over `BufferedConnection`, which holds the same queue and read-ahead without a transport. Use it directly for event loops or transports with separate reader and writer. Its sending methods take the writer first and use it only to empty a full queue. Call `next(&mut event)` until it returns false, then `flush(writer)` and `fill(reader)`, which performs one read. After an error from `next`, call `flush` once more to deliver GOAWAY, then close.
+`Session` is a thin layer over `BufferedConnection`, which holds the same queue and read-ahead without a transport. Use it directly for event loops or transports with separate reader and writer. Stop calling `fill` while `pending()` stays high because the writer is blocked. The connection ends with `Http2Error.Limit` when unsent replies to the peer reach 256 KiB. Its sending methods take the writer first and use it only to empty a full queue. Call `next(&mut event)` or `nextView` until it returns false, then `flush(writer)` and `fill(reader)`, which performs one read. After an error from `next`, call `flush` once more to deliver GOAWAY, then close.
 
 `Connection` does no buffering between calls. Call `start(writer)` once in both roles. Every method writes its frames in one piece and flushes before it returns. `receive<T>(&mut conn, transport)` reads exactly one frame, so the transport stays readable while further frames are waiting. For split I/O call `conn.readPreface(reader)` once, then pass each `readFrame` result and the matching payload to `conn.consume(writer, header, payload)`. Preserve the same reader and writer for the life of the connection.
 
@@ -109,12 +107,20 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 
 - A client can call `open` multiple times before reading a response. Each call returns a distinct odd stream ID. A new connection can send requests at once. Wait for `peerSettings()` first to know the peer's limits, since it may refuse streams above them. The peer can reduce send credit after a request starts. `writable(id)` reports the current per-frame byte capacity, up to 16 KiB. `Session.sendData` can accept several frames at once.
 - Each `receive` returns the event for one frame and queues or writes any required control frames.
-- `Kind.Headers`, `Informational` and `Trailers` expose an owned `event.fields` in wire order. `Kind.Data` exposes an owned `event.data` with padding removed. A true `endStream` completes the peer's direction. Either direction may finish first. Replenishment is automatic as frames are delivered, so consume data promptly and bound any application queue.
+- `Kind.Headers`, `Informational` and `Trailers` expose an owned `event.fields` in wire order. `event.fields.find(name)` borrows the first value of a lowercase name, and a client gets the status from `event.status()`. `Kind.Data` exposes an owned `event.data` with padding removed. A true `endStream` completes the peer's direction. Either direction may finish first. Replenishment is automatic as frames are delivered, so consume data promptly and bound any application queue.
 - Use `sendHeaders` for server responses or final trailers. Supply lowercase header names. The request pseudo-fields precede regular headers. Use origin-form paths, or `*` for OPTIONS. CONNECT, extended CONNECT and push are unsupported. Mark credentials and other secrets as sensitive in each `Field`.
 - `Kind.Reset` reports a peer cancellation. `Kind.StreamError` reports a rejected stream for which the library already wrote RST_STREAM. Both expose the wire error in `event.code` and leave other streams usable. Call `reset(id, code)` to cancel an active stream locally. An error returned from receive, compression or transport I/O terminates the connection, except for a timeout as described above. Close the transport in that case. A session first tries to send GOAWAY with the matching error code.
 - `Kind.Settings` and `Writable` indicate possible new send capacity. A `Writable` event for stream 0 affects the whole connection. `Kind.None` means continue reading. `ping` takes eight bytes and `Kind.Pong` returns them in `event.data`.
 - `shutdown(code)` sends GOAWAY and prevents new work. A peer's `Kind.GoAway` reports the last processed stream ID in `event.stream`, error code in `event.code`, and diagnostic bytes in `event.data`. Drop state for higher client stream IDs. Finish eligible streams and then close the transport.
-- `Limits.defaults()` allows 100 concurrent streams, 16 MiB of received body per stream and a 65,535-byte initial stream window. Supply 1–1,024 streams and 1–2,147,483,647 window bytes. The connection window equals the stream window but is never below 65,535 bytes. Raise `windowBytes` to at least the bandwidth-delay product for large transfers over distant links. Each field section accepts 128 fields, 32 KiB compressed and decoded bytes and up to 256 fragments. The encoder uses at most 4 KiB of dynamic table storage. A server session ends the connection with ENHANCE_YOUR_CALM if the peer aborts more than 1,000 streams in a burst or 100 per second after that. This counts cancellations and streams rejected for errors. `Connection` leaves that policy to the caller. Set an application deadline and bounds on total connection work.
+- `Limits.defaults()` allows 100 concurrent streams, 16 MiB of received body per stream and a 65,535-byte initial stream window. Supply 1–1,024 streams and 1–2,147,483,647 window bytes. The connection window equals the stream window but is never below 65,535 bytes. Raise `windowBytes` to at least the bandwidth-delay product for large transfers over distant links. Each field section accepts 128 fields, 32 KiB compressed and decoded bytes and up to 256 fragments. The encoder uses at most 4 KiB of dynamic table storage. Set an application deadline and bounds on total connection work.
+
+### Limits against floods
+
+Exceeding these limits returns `Http2Error.Limit`. A session then sends GOAWAY with ENHANCE_YOUR_CALM. `Connection` users should close the transport.
+
+- **Aborted streams.** A server accepts 1,000 streams that the client cancels or that are rejected for errors, then 100 more per second. Each stream that runs to completion restores one. A proxy therefore stays within the limit however busy it is, as long as it completes at least as many streams as it cancels. Call `limitResets(burst, perSecond)` to choose other values.
+- **Frames without work.** Both roles accept 10,000 frames that carry no part of a message, then 1,000 per second. This covers PING, SETTINGS, PRIORITY, WINDOW_UPDATE, unknown types, empty DATA and header fragments, and frames for closed streams. Each header section, each DATA frame with content and each sent DATA frame restores four, except sent frames that the peer's window cuts below 64 bytes.
+- **Header sections.** A section can span 256 frames within the size limits above.
 
 ## One-shot responses and limits
 
@@ -126,8 +132,8 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 
 ## HPACK
 
-[std.http.hpack](hpack.vel) implements RFC 7541 field blocks independently of network I/O. Use one `Encoder.new(a, tableBytes)` and one `Decoder.new(a, tableBytes, maxFields, maxBytes)` per connection. Initially HTTP/2 uses 4096 table bytes. Keep these contexts across blocks. `encodeInto` appends to an existing buffer and `decodeInto` reuses an existing `FieldBlock`. Apply peer table limits to the encoder with `setMaximum` and acknowledged local table limits to the decoder. Discard the context after any error.
+[std.http.hpack](hpack.vel) implements RFC 7541 field blocks independently of network I/O. Use one `Encoder.new(a, tableBytes)` and one `Decoder.new(a, tableBytes, maxFields, maxBytes)` per connection. Initially HTTP/2 uses 4096 table bytes. Keep these contexts across blocks. `encodeInto` appends to an existing buffer and `decodeInto` reuses an existing `FieldBlock`. `plan` and `emit` are the two halves of `encodeInto`. Apply peer table limits to the encoder with `setMaximum` and acknowledged local table limits to the decoder. Discard the context after any error.
 
-`encode(fields)` returns owned bytes using indexed references and literal strings. The standalone encoder uses raw strings by default. Use `setHuffman(true)` to compress literals when the encoded string is smaller. `Connection` and `writeGet` enable this automatically. Set `Field.sensitive` for secrets so the encoder always uses a never-indexed literal with raw strings. `decode(input)` accepts raw and Huffman strings and returns an owned `FieldBlock`. Borrow fields with `get(i)`. Names and values contain wire bytes. Compression alone does not enforce HTTP semantics.
+`encode(fields)` returns owned bytes using indexed references and literal strings. The standalone encoder uses raw strings by default. Use `setHuffman(true)` to compress literals when the encoded string is smaller. `Connection` and `writeGet` enable this automatically. Use `setSelective(true)` to index a new value of a name that is already in the dynamic table only once that value repeats. This keeps paths, entity tags and similar values from pushing out useful entries. `Connection` enables it. Set `Field.sensitive` for secrets so the encoder always uses a never-indexed literal with raw strings. `decode(input)` accepts raw and Huffman strings and returns an owned `FieldBlock`. Borrow fields with `get(i)`. Names and values contain wire bytes. Compression alone does not enforce HTTP semantics.
 
 The HPACK tables and algorithms are adapted from [Silk](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/http) under its [MIT license](../LICENSE-silk).
