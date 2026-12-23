@@ -7,11 +7,13 @@ import std.http.message as message
 import std.http.server as server { expectsContinue, reject }
 import std.http.serve_http1 as http1 { Chunks, Reply }
 import std.http.http2_frame { PREFACE }
-import std.http.serve_http2 { Context, Lists, Session, Standing, Wire }
+import std.http.serve_http2 { Context, LINGER_MS, Lists, Session, Standing, Wire }
 import std.http.serve_poll { BATCH, Event, Poller, Stop }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
 import std.http.websocket { Opcode, Role, Sender, WebSocketError }
-import std.http.serve_types { Held, Options, PIECE, PROGRESS, Request, Response, SHARE, Spoken, Step, Transport }
+import std.http.serve_types {
+  Held, Options, PIECE, PROGRESS, Request, Response, SHARE, Spoken, Step, TURN_MS, Transport, Turn
+}
 import std.collections { ByteBuf, Vec }
 import std.io.writer { ByteBufWriter }
 import std.mem.allocator { AllocRef }
@@ -29,15 +31,19 @@ pub const OUTPUT: usize = 65536
 pub const STAGED: usize = 1048576
 // Further looks for events before replies are sent.
 pub const GATHER: usize = 3
-// Reads for one connection before the others have a turn.
+// Reads for one connection before the others have a turn. The time for that is
+// limited as well.
 pub const TURNS: usize = 16
+// The time in each round for connections that have used up their turn. They
+// share it one after the other, however many there are.
+pub const QUEUE_MS: u64 = 16
+// After this many whole turns, the other events of a round have to queue too.
+pub const WHOLE: u32 = 4
 // Connections taken from the listener before the others have a turn. Beyond
 // the smaller number, only until some milliseconds have passed: each may bring
 // a request, or a handshake that takes long to compute.
 pub const ADMIT: usize = 256
 pub const ADMIT_SLOW: usize = 16
-pub const ADMIT_MS: u64 = 4
-pub const LINGER_MS: u64 = 2000
 pub const LINGER_BYTES: usize = 1048576
 // The rest after an accept failure such as running out of descriptors.
 pub const REST_MS: u64 = 100
@@ -96,8 +102,10 @@ pub owned struct Conn<T> {
   staged: bool,
   // A write has failed.
   dead: bool,
-  // Waits in the queue of connections that have used up their turn.
+  // Waits in one of the queues.
   queued: bool,
+  // The deadline has passed. What had arrived by then still counts.
+  late: bool,
   // Set the deadline anew: a request was answered, or all output that waited
   // was taken.
   renew: bool,
@@ -178,6 +186,10 @@ pub owned struct Loop<'a, T> {
   _free: u32,
   _live: usize,
   _queue: Vec<u64>,
+  // Connections that can go on with their handshake. A step may take long to
+  // compute, so established connections go first.
+  _openings: Vec<u64>,
+  _turn: Turn,
   _input: ByteBuf,
   // Replies of this round, in the order in which they are sent. Sending them
   // together after all input was read wakes the peers less often.
@@ -296,7 +308,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     state: Loop<'a, T> = {
       ._a = a, ._options = options, ._app = app, ._source = source, ._stop = stop, ._poller = poller,
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._free = NONE,
-      ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
+      ._queue = Vec<u64>.new(a), ._openings = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
       ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
       ._date = ByteBuf.new(a), ._receivers = Vec<Range>.new(a), ._handshakes = Vec<u64>.new(a),
     }
@@ -312,6 +324,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       while (true) {
       n := self._poller.wait(self.patience())
       self._now = os.monotonicNowMs()
+      self._turn.whole = 0
       if (self._options.date && self._now >= self._dateUntil) {
         dateField(&mut self._date, wall.unixNowSecs())
         self._dateUntil = self._now + 500
@@ -324,8 +337,10 @@ impl<'a, T: Transport> Loop<'a, T> {
         self.handle(n, open)
       }
       self.sendStaged()
-      self.takeTurns()
       if (self._now >= self._nearest) self.expire()
+      // After a full batch more events are waiting, and some take little time.
+        if (self._queue.len() != 0) self.takeTurns(false, n == BATCH ? 0 : QUEUE_MS)
+        if (self._openings.len() != 0) self.takeTurns(true, n == BATCH ? 0 : TURN_MS)
         if (!self._draining && self._stop.requested()) self.drain()
         self.deliver()
       self.sendStaged()
@@ -387,7 +402,7 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   // Milliseconds until something is due without an event.
   fn patience(self: &Self) -> i32 {
-    if (self._queue.len() != 0 || self._posts.list.len() != 0) return 0
+    if (self._queue.len() != 0 || self._openings.len() != 0 || self._posts.list.len() != 0) return 0
       until := self._nearest
     if (self._draining) {
       if (self._admitUntil != 0) return 0
@@ -405,7 +420,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     failures: usize = 0
     for (i: usize = 0; i < ADMIT; i++) {
-      if (i >= ADMIT_SLOW && os.monotonicNowMs() - self._now >= ADMIT_MS) return true
+      if (i >= ADMIT_SLOW && os.monotonicNowMs() - self._now >= TURN_MS) return true
         if (self._live >= self._options.maxConnections) {
         self.pause(NEVER)
         return false
@@ -504,6 +519,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     conn.closing = false
     conn.linger = false
     conn.queued = false
+    conn.late = false
     conn.staged = false
     conn.dead = false
     conn.renew = false
@@ -573,28 +589,35 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (event.read || event.end) conn.readable = true
       if (event.end) conn.ending = true
       if (conn.blocked && !conn.turned && !event.write && !event.end) return
+      if ((conn.queued || conn.phase == Phase.Opening || self._turn.whole >= WHOLE) && self.enqueue(i)) return
       self.drive(i)
   }
 
-  // Continue connections that used up their turn.
-  fn takeTurns(self: &mut Self) {
-    n := self._queue.len()
-    if (n == 0) return
-      for (k: usize = 0; k < n; k++) {
-      match self.find(self._queue.asSlice()[k]) {
-        .Some(i) => {
-          self._conns.asMutSlice()[i].queued = false
-          self.drive(i)
-        },
-        .None => {},
+  // Continue connections from the front of a queue until the time is over, but
+  // at least one.
+  fn takeTurns(self: &mut Self, openings: bool, ms: u64) {
+    n := openings ? self._openings.len() : self._queue.len()
+    self.catchTime()
+    started := self._now
+    done: usize = 0
+    while (done < n && (done == 0 || self._now - started < ms)) {
+      token := openings ? self._openings.asSlice()[done] : self._queue.asSlice()[done]
+      done++
+      if let .Some(i) = self.find(token) {
+        conn := &mut self._conns.asMutSlice()[i]
+        conn.queued = false
+        if (conn.late) self.judge(i)
+          else self.drive(i)
       }
+      self.catchTime()
     }
-    left := self._queue.len() - n
+    queue := openings ? &mut self._openings : &mut self._queue
+    left := queue.len() - done
     for (k: usize = 0; k < left; k++) {
-      token := self._queue.asSlice()[n + k]
-      self._queue.asMutSlice()[k] = token
+      token := queue.asSlice()[done + k]
+      queue.asMutSlice()[k] = token
     }
-    self._queue.truncate(left)
+    queue.truncate(left)
   }
 
   // False if there is no memory to remember the connection.
@@ -602,7 +625,8 @@ impl<'a, T: Transport> Loop<'a, T> {
     token := self.token(i)
     conn := &mut self._conns.asMutSlice()[i]
     if (conn.queued) return true
-      if let .Err(_) = self._queue.push(token) { return false }
+      queue := conn.phase == Phase.Opening ? &mut self._openings : &mut self._queue
+    if let .Err(_) = queue.push(token) { return false }
     conn.queued = true
     return true
   }
@@ -610,10 +634,10 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn expire(self: &mut Self) {
     nearest := NEVER
     for (i: usize = 0; i < self._deadlines.len(); i++) {
-      if (self._deadlines.asSlice()[i] <= self._now) {
-        if (self.excused(i)) self.schedule(i)
-          else self.release(i)
-          if (self._posts.full) self.deliver()
+      if (self._deadlines.asSlice()[i] <= self._now && !self._conns.asSlice()[i].late) {
+        // Many may be due at once, and some because the loop was held up.
+        self._conns.asMutSlice()[i].late = true
+        if (!self.enqueue(i)) self.judge(i)
       }
       if (self._deadlines.asSlice()[i] < nearest) nearest = self._deadlines.asSlice()[i]
     }
@@ -621,27 +645,46 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._nearest = nearest < self._now + 50 ? self._now + 50 : nearest
   }
 
+  fn judge(self: &mut Self, i: usize) {
+    self._conns.asMutSlice()[i].late = false
+    if (self.excused(i)) self.schedule(i)
+      else self.release(i)
+      if (self._posts.full) self.deliver()
+  }
+
   // Whether a connection may live on after its deadline.
   fn excused(self: &mut Self, i: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
-    if (conn.wait == Wait.Write) {
-      // A socket reports room only once much of its buffer is free. See
-      // whether a slow reader has taken something in the meantime.
-      if (!self.advance(i)) return false
-        after := &self._conns.asSlice()[i]
-      // The deadline has moved if some progress was already accounted for.
-      return !after.blocked || after.renew || after.progress >= PROGRESS || self._deadlines.asSlice()[i] > self._now
-    }
-    if (conn.wait == Wait.Streams) {
+    if (conn.wait == Wait.Linger) return false
+      if (conn.wait == Wait.Streams) {
       if let .Some(io) = &mut conn.io {
         wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
         if (!conn.session.asMutSlice()[0].expire(&mut wire, &self._options, self._now)) return false
       }
       return self.advance(i)
     }
-    if (conn.wait == Wait.Idle && conn.phase == Phase.Http2) self.leave(i)
-      if (conn.wait != Wait.Idle || conn.phase != Phase.Socket || conn.pinged) return false
-      conn.pinged = true
+    // The input that it waits for may be there. A socket reports room only once
+    // much of its buffer is free, so a slow reader may have taken something.
+    if (conn.wait != Wait.Write) conn.readable = true
+      stage := conn.phase
+    begun := conn.opening
+    if (!self.advance(i)) return false
+      after := &mut self._conns.asMutSlice()[i]
+    // The peer could not go on before this side did its part of the handshake.
+    if (stage == Phase.Opening && (after.phase != stage || after.opening != begun)) after.renew = true
+      self.schedule(i)
+    if (self._deadlines.asSlice()[i] > self._now || self._conns.asSlice()[i].wait == Wait.Streams) return true
+      after = &mut self._conns.asMutSlice()[i]
+    if (after.wait != Wait.Idle) return false
+      if (after.phase == Phase.Http2) {
+      if let .Some(io) = &mut after.io {
+        wire: Wire = { io, &mut after.input, &mut after.start, after.readable, after.ending, false, 0 }
+        if (!after.session.asMutSlice()[0].rest(&mut wire, &self._options, self._now)) return false
+      }
+      return self.advance(i)
+    }
+    if (after.phase != Phase.Socket || after.pinged) return false
+      after.pinged = true
     base := self._output.len()
     if let .Err(_) = sockets.putFrame(&mut self._output, &mut self._sender, Opcode.Ping, "") { return false }
     return self.stage(i, base)
@@ -683,7 +726,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         }
       }
       if (conn.phase == Phase.Http2) self.leave(i)
-        self.drive(i)
+        if (!self.enqueue(i)) self.drive(i)
     }
   }
 
@@ -752,6 +795,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Do everything that is possible without waiting. False to drop the connection.
   fn advance(self: &mut Self, i: usize) -> bool {
     turns := TURNS
+    self._turn.begin()
     self._conns.asMutSlice()[i].turned = false
     while (true) {
       if (self._conns.asSlice()[i].staged && (self._conns.asSlice()[i].readable || self._conns.asSlice()[i].more)) self.sendStaged()
@@ -787,7 +831,7 @@ impl<'a, T: Transport> Loop<'a, T> {
           return true
       }
       if (!conn.more && !conn.readable) break
-        if (turns == 0) return self.enqueue(i)
+        if (turns == 0 || self._turn.spent) return self.enqueue(i)
         turns--
       if (conn.more) {
         if (self._posts.full) self.deliver()
@@ -912,7 +956,8 @@ impl<'a, T: Transport> Loop<'a, T> {
         pos = end
         break
       }
-      if (full || conn.held.len() != 0 || self._output.len() - base >= OUTPUT) {
+      self._turn.step()
+      if (full || self._turn.spent || conn.held.len() != 0 || self._output.len() - base >= OUTPUT) {
         conn.more = true
         break
       }
@@ -1098,7 +1143,8 @@ impl<'a, T: Transport> Loop<'a, T> {
         pos = data.len
         break
       }
-      if (self._output.len() - base >= OUTPUT || self._posts.full) {
+      self._turn.step()
+      if (self._turn.spent || self._output.len() - base >= OUTPUT || self._posts.full) {
         conn.more = true
         break
       }
@@ -1282,7 +1328,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     date := self._date.asStr()
     context: Context = {
       self._a, &self._options, &mut self._app, &mut self._lists, &mut self._scratch,
-      date.len > 8 ? date[6..date.len - 2] : "", self._now, false,
+      date.len > 8 ? date[6..date.len - 2] : "", self._now, false, &mut self._turn,
     }
     wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
     late := conn.blocked

@@ -217,13 +217,13 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 ```
 
 - `run` serves on the calling thread. For several threads, pass their number to `bind` and give `runWorkers` a slice with one handler per thread. A handler stays on its thread, so it needs no locks for what it owns. Linux spreads connections over the threads by itself. Elsewhere the threads share one listener.
-- **A handler must not block.** It holds up every other connection of its thread, so leave slow work to threads of your own service or serve it with [std.http.server](server.vel).
+- **A handler must not block.** It holds up every other connection of its thread, so leave slow work to threads of your own service or serve it with [std.http.server](server.vel). A client that sends many requests at once gets only a few milliseconds before the other connections have their turn. A handler that has begun is never interrupted.
 - `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
 - Send exactly one reply. A handler that returns without one causes status 500 and ends the connection. The field rules of `sendResponse` apply, and HEAD works as in the HTTP/1.1 server above. The server adds Content-Length and, unless `options.date` is false or you supply one, Date.
 - `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
-- To stop, call `request()` on the `Stop` from any thread. The server takes the connections that already wait in its listeners, as far as `maxConnections` allows, and closes the listeners. If new ones keep arriving, it stops taking them after half of `options.stopMs`. It answers the requests that have begun and returns within `options.stopMs`.
+- To stop, call `request()` on the `Stop` from any thread. The server takes the connections that already wait in its listeners, as far as `maxConnections` allows, and closes the listeners. If new ones keep arriving, it stops taking them after half of `options.stopMs`. It answers the requests that have begun and returns within `options.stopMs`, plus the time that a running handler takes. What a slow client has not read by then can be lost.
 
-`Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
+`Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. Input that has arrived by its deadline counts even if the server was too busy to read it. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
 
 ### WebSocket on the event loop
 
@@ -270,7 +270,8 @@ The same handler answers HTTP/2 requests. `request.header("Host")` finds the aut
 - Responses that wait for the peer may hold 4 MiB of copied or owned bodies per connection, not counting the largest one. Beyond that, further requests of the connection wait. `sendStatic` and `sendShared` bodies do not count.
 - `writeMs` applies to each response that the peer pauses, and `bodyMs` to the unfinished request bodies of a connection together. Afterwards the server resets those streams with `CANCEL` and serves the others on. While other responses advance, it first sends a PING, and the paused response gets another `writeMs` from the answer on: a slow peer may still be reading what came before.
 - The server closes the connection if after such a reset the peer takes no body bytes for another `writeMs` and sends none, or if the socket itself takes nothing for `writeMs`.
-- Other frames, such as PING, never extend a deadline.
+- Before the server closes a connection after `idleMs`, `maxRequests` or a stop, it asks with a PING whether the peer has read everything. It waits as long as the peer takes or reads some of it within each `writeMs`. If the answer took more than 2 seconds, `idleMs` starts again.
+- Other frames, such as PING, never extend a deadline. A few bytes of credit do not either.
 
 ### TLS on the event loop
 
@@ -293,7 +294,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 - `run`, `runWorkers`, `runSockets` and `runSocketWorkers` work as in `Server`. All connections of the listener are TLS connections. For cleartext as well, bind a second `Server` and run it on its own thread.
 - Clients select HTTP/2 or HTTP/1.1 through ALPN. A client without ALPN gets HTTP/1.1, and one that offers neither protocol is rejected. WebSockets run over HTTP/1.1 (`wss://`).
-- `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection. The handler does not see it. A stop drops connections that are still in their handshake or have not begun it.
+- `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection. When many clients open connections at once, requests on established connections go first. The handler does not see it. A stop drops connections that are still in their handshake or have not begun it.
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
 - An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. Choose `maxConnections` so that this fits into your memory.
