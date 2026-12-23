@@ -10,8 +10,8 @@ import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, Lists, Session, Standing, Wire }
 import std.http.serve_poll { BATCH, Event, Poller, Stop }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
-import std.http.websocket { Opcode, Receiver, Role, Sender, WebSocketError }
-import std.http.serve_types { Held, Options, PIECE, Request, Response, SHARE, Spoken, Step, Transport }
+import std.http.websocket { Opcode, Role, Sender, WebSocketError }
+import std.http.serve_types { Held, Options, PIECE, PROGRESS, Request, Response, SHARE, Spoken, Step, Transport }
 import std.collections { ByteBuf, Vec }
 import std.io.writer { ByteBufWriter }
 import std.mem.allocator { AllocRef }
@@ -31,7 +31,6 @@ pub const STAGED: usize = 1048576
 pub const GATHER: usize = 3
 // Reads for one connection before the others have a turn.
 pub const TURNS: usize = 16
-pub const PROGRESS: usize = 16384
 pub const LINGER_MS: u64 = 2000
 pub const LINGER_BYTES: usize = 1048576
 // The rest after an accept failure such as running out of descriptors.
@@ -59,7 +58,8 @@ pub enum Phase {
 }
 
 // What a connection is waiting for, which selects its deadline.
-pub enum Wait { Nothing, Head, Body, Idle, Write, Linger }
+// The streams of an HTTP/2 connection have deadlines of their own.
+pub enum Wait { Nothing, Head, Body, Idle, Write, Linger, Streams }
 
 pub owned struct Conn<T> {
   io: Option<T>,
@@ -92,8 +92,13 @@ pub owned struct Conn<T> {
   dead: bool,
   // Waits in the queue of connections that have used up their turn.
   queued: bool,
-  // Set the deadline anew: a request was answered.
+  // Set the deadline anew: a request was answered, or all output that waited
+  // was taken.
   renew: bool,
+  // Counts as a handshake in progress.
+  opening: bool,
+  // Behind its place among the receivers of posts, or 0.
+  given: usize,
   requests: usize,
   // The state of a WebSocket: a Close frame was sent, a Ping is unanswered,
   // and a message in fragments has begun. At most one element.
@@ -103,7 +108,7 @@ pub owned struct Conn<T> {
   tag: usize,
   // At most one element.
   session: Vec<Session>,
-  // Bytes moved since the deadline was set.
+  // Bytes moved since the deadline was set. Over HTTP/2 only those written.
   progress: usize,
   // An unfinished message starts at input[start].
   input: ByteBuf,
@@ -121,6 +126,9 @@ pub owned struct Conn<T> {
 pub struct Range { token: u64, from: usize, to: usize }
 
 impl<T> Conn<T> {
+  // Bytes of output that wait.
+  fn unsent(self: &Self) -> usize { return self.output.len() - self.sent }
+
   // Add to output that waits for the socket.
   fn append(self: &mut Self, data: &[u8]) -> bool {
     if (self.sent >= PROGRESS && self.sent > self.output.len() / 2) {
@@ -133,6 +141,13 @@ impl<T> Conn<T> {
       self.sent = 0
     }
     return Type.isVariant(self.output.pushBytes(data), .Ok)
+  }
+
+  // Keep output that the socket does not take.
+  fn keep(self: &mut Self, data: &[u8]) -> bool {
+    self.blocked = true
+    self.sent = 0
+    return data.len == 0 || Type.isVariant(self.output.pushBytes(data), .Ok)
   }
 }
 
@@ -166,6 +181,12 @@ pub owned struct Loop<'a, T> {
   _lists: Lists,
   _sender: Sender,
   _posts: Posts,
+  // Sockets that posts wait for, with the frames of each if they are adjacent.
+  _receivers: Vec<Range>,
+  // Handshakes in progress, oldest first, and some that have ended.
+  _handshakes: Vec<u64>,
+  _oldest: usize,
+  _opening: usize,
   _now: u64,
   _date: ByteBuf,
   _dateUntil: u64,
@@ -235,6 +256,20 @@ pub fn transmit<T: Transport>(io: &mut T, out: &[u8], held: &mut Held, sent: &mu
   }
 }
 
+// Write data and what the connection holds behind it. It keeps the rest.
+// False if the connection is lost.
+pub fn send<T: Transport>(conn: &mut Conn<T>, data: &[u8]) -> bool {
+  io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
+  sent: usize = 0
+  match transmit<T>(io, data, &mut conn.held, &mut sent, &mut conn.progress) {
+    .Done(_) => { return true },
+    .Closed => { return false },
+    .Read => { conn.turned = true },
+    .Write => {},
+  }
+  return conn.keep(data[sent..])
+}
+
 // What to do with a connection after a step.
 pub enum Next { Go, Wait, Drop }
 
@@ -245,6 +280,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   pub fn new(a: AllocRef, options: Options, app: App<'a>, source: Source<'a>, stop: &'a Stop) -> Option<Self> {
     // Sums of a body and its framing must not wrap.
     if (options.maxBody > ~0usize >> 2) options.maxBody = ~0usize >> 2
+      if (options.maxMessage > ~0usize >> 2) options.maxMessage = ~0usize >> 2
       if (options.maxConnections >= 0xfffffff0usize) options.maxConnections = 0xfffffff0usize
       poller := match Poller.new(a) { .Some(p) => p, .None => { return .None }, }
     input := match storage(a, INPUT) { .Some(b) => b, .None => { return .None }, }
@@ -253,7 +289,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._free = NONE,
       ._queue = Vec<u64>.new(a), ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
       ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
-      ._date = ByteBuf.new(a),
+      ._date = ByteBuf.new(a), ._receivers = Vec<Range>.new(a), ._handshakes = Vec<u64>.new(a),
     }
     return .Some(state)
   }
@@ -303,7 +339,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn handle(self: &mut Self, events: usize, open: fn(TcpStream) -> Option<T>) {
     for (i: usize = 0; i < events; i++) {
       event := self._poller.event(i)
-      if (event.token == LISTENER) self.accept(open)
+      if (event.token == LISTENER) _ := self.accept(open)
         else if (event.token != STOP) self.wake(event)
       // Finished replies do not wait for slow handlers.
         if ((i & 7) == 7 && self._staged.len() != 0) {
@@ -348,18 +384,19 @@ impl<'a, T: Transport> Loop<'a, T> {
     return left > 1000000 ? 1000000 : @cast<i32>(left)
   }
 
-  fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) {
+  // True if more connections may be waiting.
+  fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     failures: usize = 0
     for (i: usize = 0; i < 256; i++) {
       if (self._live >= self._options.maxConnections) {
         self.pause(NEVER)
-        return
+        return false
       }
       match self.listener().acceptTimeoutMs(0) {
         .Ok(socket) => {
           match socket {
             .Some(s) => { self.admit(s, open) },
-            .None => { return },
+            .None => { return false },
           }
         },
         // A client that gave up is no reason to rest. Without descriptors
@@ -368,11 +405,12 @@ impl<'a, T: Transport> Loop<'a, T> {
           failures++
           if (failures == 3) {
             self.pause(self._now + REST_MS)
-            return
+            return false
           }
         },
       }
     }
+    return true
   }
 
   // Tokens carry the generation, so an event for a closed connection cannot
@@ -426,6 +464,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn release(self: &mut Self, i: usize) {
     if (self._conns.asSlice()[i].phase == Phase.Socket) self.farewell(i)
       token := self.token(i)
+    self.opened(i)
     conn := &mut self._conns.asMutSlice()[i]
     if let .Some(io) = &mut conn.io {
       _ := io.finish(false)
@@ -437,6 +476,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     conn.input = ByteBuf.new(a)
     conn.output = ByteBuf.new(a)
     conn.held = Held.none()
+    conn.sent = 0
     conn.start = 0
     conn.seen = 0
     conn.readable = false
@@ -448,6 +488,9 @@ impl<'a, T: Transport> Loop<'a, T> {
     conn.queued = false
     conn.staged = false
     conn.dead = false
+    conn.renew = false
+    conn.turned = false
+    conn.given = 0
     conn.parting = false
     conn.pinged = false
     conn.parts.clear()
@@ -459,6 +502,44 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._live--
     // A descriptor and a slot are free again.
     if (!self._listening) self._acceptAt = self._now
+  }
+
+  // The handshake has begun. It holds buffers that a client gets for a few
+  // bytes, so their number is limited. The oldest gives way.
+  fn began(self: &mut Self, i: usize) {
+    token := self.token(i)
+    self._conns.asMutSlice()[i].opening = true
+    self._opening++
+    // Without memory to remember it, headMs has to do.
+    _ := self._handshakes.push(token)
+    evict := self._options.maxHandshakes != 0 && self._opening > self._options.maxHandshakes
+    while (self._oldest < self._handshakes.len()) {
+      match self.find(self._handshakes.asSlice()[self._oldest]) {
+        .Some(k) => {
+          if (self._conns.asSlice()[k].opening) {
+            if (!evict || k == i) break
+              evict = false
+            self.release(k)
+          }
+        },
+        .None => {},
+      }
+      self._oldest++
+    }
+    if (self._oldest <= self._handshakes.len() / 2) return
+      left := self._handshakes.len() - self._oldest
+    for (k: usize = 0; k < left; k++) {
+      next := self._handshakes.asSlice()[self._oldest + k]
+      self._handshakes.asMutSlice()[k] = next
+    }
+    self._handshakes.truncate(left)
+    self._oldest = 0
+  }
+
+  fn opened(self: &mut Self, i: usize) {
+    conn := &mut self._conns.asMutSlice()[i]
+    if (conn.opening) self._opening--
+      conn.opening = false
   }
 
   fn find(self: &Self, token: u64) -> Option<usize> {
@@ -514,6 +595,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (self._deadlines.asSlice()[i] <= self._now) {
         if (self.excused(i)) self.schedule(i)
           else self.release(i)
+          if (self._posts.full) self.deliver()
       }
       if (self._deadlines.asSlice()[i] < nearest) nearest = self._deadlines.asSlice()[i]
     }
@@ -529,8 +611,15 @@ impl<'a, T: Transport> Loop<'a, T> {
       // whether a slow reader has taken something in the meantime.
       if (!self.advance(i)) return false
         after := &self._conns.asSlice()[i]
-      stuck := after.blocked || (after.phase == Phase.Http2 && after.session.asSlice()[0].sending())
-      return !stuck || after.progress >= PROGRESS
+      // The deadline has moved if some progress was already accounted for.
+      return !after.blocked || after.renew || after.progress >= PROGRESS || self._deadlines.asSlice()[i] > self._now
+    }
+    if (conn.wait == Wait.Streams) {
+      if let .Some(io) = &mut conn.io {
+        wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
+        if (!conn.session.asMutSlice()[0].expire(&mut wire, &self._options, self._now)) return false
+      }
+      return self.advance(i)
     }
     if (conn.wait == Wait.Idle && conn.phase == Phase.Http2) self.leave(i)
       if (conn.wait != Wait.Idle || conn.phase != Phase.Socket || conn.pinged) return false
@@ -545,7 +634,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._drainUntil = self._now + @cast<u64>(self._options.stopMs)
     if (self._stop.fd() >= 0) self._poller.remove(self._stop.fd(), STOP, false)
     // Connections that the kernel has accepted already get their answer.
-      self.accept(open)
+      while (self.accept(open) && os.monotonicNowMs() < self._drainUntil) {}
     self.pause(NEVER)
     if let .Own(listener) = &mut self._source { listener.close() }
     for (i: usize = 0; i < self._conns.len(); i++) {
@@ -572,8 +661,12 @@ impl<'a, T: Transport> Loop<'a, T> {
   }
 
   fn drive(self: &mut Self, i: usize) {
-    if (self.advance(i)) self.schedule(i)
-      else self.release(i)
+    if (self.advance(i)) {
+      self.schedule(i)
+      return
+    }
+    self.release(i)
+    if (self._posts.full) self.deliver()
   }
 
   fn schedule(self: &mut Self, i: usize) {
@@ -596,16 +689,15 @@ impl<'a, T: Transport> Loop<'a, T> {
       ms = @cast<u64>(self._options.writeMs)
     } else if (conn.phase == Phase.Http2) {
       session := &conn.session.asSlice()[0]
-      if (session.sending()) {
-        wait = Wait.Write
-        ms = @cast<u64>(self._options.writeMs)
-      } else if (session.receiving()) {
-        wait = Wait.Body
-        ms = @cast<u64>(self._options.bodyMs)
-      } else {
-        wait = session.requests() != 0 ? Wait.Idle : Wait.Head
-        ms = @cast<u64>(session.requests() != 0 ? self._options.idleMs : self._options.headMs)
+      if (session.busy()) {
+        due := session.due()
+        conn.wait = Wait.Streams
+        self._deadlines.asMutSlice()[i] = due
+        if (due < self._nearest) self._nearest = due
+          return
       }
+      wait = session.requests() != 0 ? Wait.Idle : Wait.Head
+      ms = @cast<u64>(session.requests() != 0 ? self._options.idleMs : self._options.headMs)
     } else if (conn.phase == Phase.Body || conn.phase == Phase.Chunked) {
       wait = Wait.Body
       ms = @cast<u64>(self._options.bodyMs)
@@ -647,28 +739,31 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (conn.closing) return self.finish(i)
         if (conn.phase == Phase.Linger) return self.discard(i)
         if (conn.phase == Phase.Opening) {
-        step := match &mut conn.io { .Some(io) => io.advance(), .None => Step.Closed, }
-        match step {
-          .Done(_) => {
-            conn.phase = Phase.Head
-            // There may be input already, also behind a handshake.
-            conn.readable = true
-          },
-          .Closed => { return false },
-          // A stop does not wait for a handshake.
-          .Read => { return !self._draining },
-          .Write => {
-            conn.turned = true
-            return !self._draining
-          },
+        begun := false
+        step := Step.Closed
+        if let .Some(io) = &mut conn.io {
+          step = io.advance()
+          begun = io.begun()
         }
-        continue
+        if (Type.isVariant(step, .Done)) {
+          conn.phase = Phase.Head
+          // There may be input already, also behind a handshake.
+          conn.readable = true
+          self.opened(i)
+          continue
+        }
+        // A stop does not wait for a handshake.
+        if (Type.isVariant(step, .Closed) || self._draining) return false
+          if (Type.isVariant(step, .Write)) conn.turned = true
+          if (begun && !conn.opening) self.began(i)
+          return true
       }
       if (!conn.more && !conn.readable) break
         if (turns == 0) return self.enqueue(i)
         turns--
       if (conn.more) {
-        if (!self.review(i)) return false
+        if (self._posts.full) self.deliver()
+          else if (!self.review(i)) return false
           continue
       }
       match self.receive(i) {
@@ -970,7 +1065,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         pos = data.len
         break
       }
-      if (self._output.len() - base >= OUTPUT) {
+      if (self._output.len() - base >= OUTPUT || self._posts.full) {
         conn.more = true
         break
       }
@@ -1004,64 +1099,125 @@ impl<'a, T: Transport> Loop<'a, T> {
     }
     used: usize = 0
     if (parts.len() == 0) {
-      if ((data[0] & 128) != 0) {
-        // The whole message is here.
-        if let .Some(op) = try sockets.plain(data[..size], header) {
-          self.receiveFrame(i, op, data[header..size])
-          self._conns.asMutSlice()[i].renew = true
-          return .Ok(size)
-        }
-        receiver := sockets.inPlace(data[..size], header)
-        match try receiver.push(data[..size], &mut used) {
-          .Some(event) => { self.receiveFrame(i, event.opcode, receiver.payload()) },
-          .None => { return .Err(.InvalidFrame) },
-        }
+      // Most often the whole message is here.
+      if let .Some(op) = try sockets.plain(data[..size], header) {
+        self.receiveFrame(i, op, data[header..size])
         self._conns.asMutSlice()[i].renew = true
         return .Ok(size)
       }
-      room := match storage(self._a, self._options.maxMessage) { .Some(b) => b, .None => { return .Err(.IoFailed) }, }
-      if let .Err(_) = parts.push(Assembly.new(room)) { return .Err(.IoFailed) }
     }
-    complete := false
-    {
-      own := parts.asMutSlice()[0].receiver()
-      match try own.push(data[..size], &mut used) {
-        .Some(event) => {
-          complete = @cast<u8>(event.opcode) < 8
-          self.receiveFrame(i, event.opcode, own.payload())
-        },
-        .None => {},
+    if ((data[0] & 8) != 0 || (parts.len() == 0 && (data[0] & 128) != 0)) {
+      receiver := sockets.inPlace(data[..size], header)
+      match try receiver.push(data[..size], &mut used) {
+        .Some(event) => { self.receiveFrame(i, event.opcode, receiver.payload()) },
+        .None => { return .Err(.InvalidFrame) },
       }
-    }
-    if (complete) {
-      parts.clear()
-      self._conns.asMutSlice()[i].renew = true
+      if (parts.len() == 0) self._conns.asMutSlice()[i].renew = true
+    } else {
+      if (parts.len() == 0) {
+        if let .Err(_) = parts.push(Assembly.new(self._a, data[0])) { return .Err(.IoFailed) }
+      }
+      message := &mut parts.asMutSlice()[0]
+      if let .Some(op) = try message.add(data[..size], header, self._options.maxMessage) {
+        self.receiveFrame(i, op, message.body())
+        parts.clear()
+        self._conns.asMutSlice()[i].renew = true
+      }
     }
     self._conns.asMutSlice()[i].progress += size
     return .Ok(size)
   }
 
-  // Pass on what handlers have sent to other sockets.
+  // Pass on what handlers have sent to other sockets, together for each socket.
   fn deliver(self: &mut Self) {
-    n := self._posts.list.len()
-    if (n == 0) return
-      for (k: usize = 0; k < n; k++) {
+    if (self._posts.list.isEmpty()) return
+    // What a receiver sends itself goes first.
+      self.sendStaged()
+    gathered: usize = 0
+    for (k: usize = 0; k < self._posts.list.len(); k++) {
       post := self._posts.list.asSlice()[k]
       i := match self.find(post.token) { .Some(i) => i, .None => { continue }, }
-      conn := &mut self._conns.asMutSlice()[i]
-      if (conn.phase != Phase.Socket || conn.parting || conn.closing || conn.dead) continue
-        frame := self._posts.data.asBytes()[post.from..post.to]
-      if (conn.blocked) {
-        if (conn.output.len() - conn.sent + frame.len <= self._options.maxBacklog && conn.append(frame)) continue
-      } else {
-        base := self._output.len()
-        if (Type.isVariant(self._output.pushBytes(frame), .Ok) && (self.stage(i, base) || self.flush(i, base, false))) continue
+      if (!self.give(i, &post, &mut gathered)) {
+        self._conns.asMutSlice()[i].dead = true
+        _ := self.enqueue(i)
       }
-      self._conns.asMutSlice()[i].dead = true
-      _ := self.enqueue(i)
+      if (gathered >= STAGED) {
+        self.sendGathered()
+        gathered = 0
+      }
     }
-    self._posts.list.clear()
-    self._posts.data.clear()
+    self.sendGathered()
+    self._posts.clear()
+  }
+
+  // Leave a post with its receiver. False to disconnect it.
+  fn give(self: &mut Self, i: usize, post: &Post, gathered: &mut usize) -> bool {
+    conn := &mut self._conns.asMutSlice()[i]
+    if (conn.phase != Phase.Socket || conn.parting || conn.closing || conn.dead) return true
+      size := post.to - post.from
+    behind := conn.unsent()
+    if (conn.given != 0) {
+      range := &self._receivers.asSlice()[conn.given - 1]
+      behind += range.to - range.from
+    }
+    if (behind != 0 && behind + size > self._options.maxBacklog) {
+      // It may take some now.
+      self.catchUp(i)
+      conn = &mut self._conns.asMutSlice()[i]
+      if (conn.dead) return true
+        if (conn.blocked && conn.unsent() + size > self._options.maxBacklog) return false
+    }
+    if (conn.given == 0) {
+      range: Range = { post.token, post.from, conn.blocked ? post.from : post.to }
+      if let .Err(_) = self._receivers.push(range) { return false }
+      conn.given = self._receivers.len()
+      if (!conn.blocked) return true
+    }
+    // Frames in several places have to be copied together.
+    range := &mut self._receivers.asMutSlice()[conn.given - 1]
+    if (range.from != range.to) {
+      if (range.to == post.from) {
+        range.to = post.to
+        return true
+      }
+      if (!conn.append(self._posts.data.asBytes()[range.from..range.to])) return false
+        *gathered += range.to - range.from
+      range.to = range.from
+      conn.blocked = true
+    }
+    *gathered += size
+    return conn.append(self._posts.data.asBytes()[post.from..post.to])
+  }
+
+  fn sendGathered(self: &mut Self) {
+    for (k: usize = 0; k < self._receivers.len(); k++) {
+      if let .Some(i) = self.find(self._receivers.asSlice()[k].token) {
+        if (self._conns.asSlice()[i].given == k + 1) self.catchUp(i)
+      }
+    }
+    self._receivers.clear()
+  }
+
+  // Send what waits for a socket outside of its own turn.
+  fn catchUp(self: &mut Self, i: usize) {
+    conn := &mut self._conns.asMutSlice()[i]
+    from: usize = 0
+    to: usize = 0
+    if (conn.given != 0) {
+      range := &self._receivers.asSlice()[conn.given - 1]
+      from = range.from
+      to = range.to
+      conn.given = 0
+    }
+    if (conn.dead || (!conn.blocked && from == to)) return
+      late := conn.blocked && conn.wait == Wait.Write
+    conn.turned = false
+    alive := conn.blocked ? self.resume(i) : send<T>(conn, self._posts.data.asBytes()[from..to])
+    conn = &mut self._conns.asMutSlice()[i]
+    if (!alive) conn.dead = true
+    // Input that has waited for the socket goes on now.
+      if (!alive || (late && !conn.blocked)) _ := self.enqueue(i)
+      else if (conn.blocked) self.schedule(i)
   }
 
   // The input so far stays with the connection, and the session reads it first.
@@ -1087,22 +1243,26 @@ impl<'a, T: Transport> Loop<'a, T> {
     date := self._date.asStr()
     context: Context = {
       self._a, &self._options, &mut self._app, &mut self._lists, &mut self._scratch,
-      date.len > 8 ? date[6..date.len - 2] : "", false,
+      date.len > 8 ? date[6..date.len - 2] : "", self._now, false,
     }
     wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
+    late := conn.blocked
+    waited := late ? conn.session.asSlice()[0].pending() : 0usize
     standing := conn.session.asMutSlice()[0].run(&mut wire, &mut context)
     conn.readable = wire.readable
     conn.turned = wire.turned
     conn.progress += wire.moved
-    if (context.answered) conn.renew = true
-      conn.blocked = false
+    conn.blocked = Type.isVariant(standing, .Full)
+    // An answer that the socket does not take shows no progress.
+    if (context.answered && !conn.blocked) conn.renew = true
+      if (late) {
+      if (wire.moved >= waited) conn.renew = true
+        if (!conn.blocked) conn.session.asMutSlice()[0].resumed(self._now)
+    }
     if (conn.input.isEmpty()) conn.input = ByteBuf.new(self._a)
       match standing {
       .Idle => { return true },
-      .Full => {
-        conn.blocked = true
-        return true
-      },
+      .Full => { return true },
       .Again => { return self.enqueue(i) },
       .Lost => { return false },
       .Done => {},
@@ -1134,9 +1294,11 @@ impl<'a, T: Transport> Loop<'a, T> {
       range := self._staged.asSlice()[k]
       i := match self.find(range.token) { .Some(i) => i, .None => { continue }, }
       self._conns.asMutSlice()[i].staged = false
+      alive := false
       // An earlier range may have filled the socket.
-      alive := self._conns.asSlice()[i].blocked ? self._conns.asMutSlice()[i].append(self._output.asBytes()[range.from..range.to]) : self.transmit(i, range.from, range.to)
-      conn := &mut self._conns.asMutSlice()[i]
+      if (self._conns.asSlice()[i].blocked) alive = self._conns.asMutSlice()[i].append(self._output.asBytes()[range.from..range.to])
+        else alive = self.transmit(i, range.from, range.to)
+        conn := &mut self._conns.asMutSlice()[i]
       if (!alive) {
         // Its caller may still be using the connection.
         conn.dead = true
@@ -1149,47 +1311,33 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._output.clear()
   }
 
+  // Send from the shared buffer.
+  fn transmit(self: &mut Self, i: usize, from: usize, to: usize) -> bool {
+    return send<T>(&mut self._conns.asMutSlice()[i], self._output.asBytes()[from..to])
+  }
+
   // Send what lies behind base in the shared buffer and remove it. full means
   // that the socket is known to refuse more.
   fn flush(self: &mut Self, i: usize, base: usize, full: bool) -> bool {
     end := self._output.len()
-    alive := full ? self.keep(i, base, end) : self.transmit(i, base, end)
+    alive := full ? self._conns.asMutSlice()[i].keep(self._output.asBytes()[base..end]) : self.transmit(i, base, end)
     self._output.truncate(base)
     return alive
-  }
-
-  fn transmit(self: &mut Self, i: usize, from: usize, to: usize) -> bool {
-    conn := &mut self._conns.asMutSlice()[i]
-    io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
-    sent: usize = 0
-    match transmit<T>(io, self._output.asBytes()[from..to], &mut conn.held, &mut sent, &mut conn.progress) {
-      .Done(_) => { return true },
-      .Closed => { return false },
-      .Read => { conn.turned = true },
-      .Write => {},
-    }
-    return self.keep(i, from + sent, to)
-  }
-
-  // Move output that the socket does not take to the connection.
-  fn keep(self: &mut Self, i: usize, from: usize, to: usize) -> bool {
-    conn := &mut self._conns.asMutSlice()[i]
-    conn.blocked = true
-    conn.progress = 0
-    conn.sent = 0
-    return from == to || Type.isVariant(conn.output.pushBytes(self._output.asBytes()[from..to]), .Ok)
   }
 
   // Send more of what waits for a full socket.
   fn resume(self: &mut Self, i: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
+    waited := conn.unsent() + conn.held.len()
     io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
     match transmit<T>(io, conn.output.asBytes(), &mut conn.held, &mut conn.sent, &mut conn.progress) {
       .Done(_) => {
         conn.output = ByteBuf.new(self._a)
         conn.sent = 0
         conn.blocked = false
-        return true
+        // The socket may fill up again before the deadline is set anew.
+        if (waited != 0 && conn.wait == Wait.Write) conn.renew = true
+          return true
       },
       .Closed => { return false },
       .Read => {

@@ -221,7 +221,7 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 - `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
 - Send exactly one reply. A handler that returns without one causes status 500 and ends the connection. The field rules of `sendResponse` apply, and HEAD works as in the HTTP/1.1 server above. The server adds Content-Length and, unless `options.date` is false or you supply one, Date.
 - `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
-- To stop, call `request()` on the `Stop` from any thread. The server closes its listeners, answers the requests that have begun, and returns within `options.stopMs`.
+- To stop, call `request()` on the `Stop` from any thread. The server takes the connections that already wait in its listeners, as far as `maxConnections` allows, and closes the listeners. It answers the requests that have begun and returns within `options.stopMs`.
 
 `Options.defaults()` allows 1 MiB per request body, 100 fields, 65,536 connections per thread and any number of requests per connection. `headMs` bounds the time for a whole request head, `idleMs` the pause between requests. `bodyMs` and `writeMs` apply to each 16 KiB, so a slow peer survives only if it makes progress. While a peer does not read its responses the server reads no more of its requests. Without a free descriptor the server pauses accepting until a connection closes or 100 ms have passed.
 
@@ -256,14 +256,19 @@ impl SocketHandler for Room {
 }
 ```
 
-- Messages arrive whole, up to `options.maxMessage`. The server answers Ping and Close, sends a Ping after `idleMs` of silence and closes a socket that does not react within `headMs`.
-- `send` queues a frame for this socket. `sendTo` reaches another socket of the same thread by its `id()`. A receiver that falls behind by more than `options.maxBacklog` is disconnected. Sockets of other threads are out of reach.
+- Messages arrive whole, up to `options.maxMessage`. Storage for a message in fragments grows with what has arrived. The server answers Ping and Close, sends a Ping after `idleMs` of silence and closes a socket that does not react within `headMs`.
+- `send` queues a frame for this socket. `sendTo` reaches another socket of the same thread by its `id()`. What it sends to one socket in quick succession goes out together. A receiver that falls behind by more than `options.maxBacklog` is disconnected. Sockets of other threads are out of reach.
 - `socket.tag` is a number of your own that stays with the socket. `close(code, reason)` starts the closing handshake.
 - There is no compression.
 
 ### HTTP/2 on the event loop
 
-The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. A body that exceeds `maxBody` resets its stream, and all unfinished bodies of a connection together may take four times `maxBody`. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
+
+- A body that exceeds `maxBody` resets its stream. All unfinished bodies of a connection together may take four times `maxBody`.
+- Responses that wait for the peer may hold 4 MiB of copied or owned bodies per connection, not counting the largest one. Beyond that, further requests of the connection wait. `sendStatic` and `sendShared` bodies do not count.
+- `writeMs` applies to each response that the peer pauses, and `bodyMs` to the unfinished request bodies of a connection together. Afterwards the server resets those streams with `CANCEL` and serves the others on. It closes the connection if the peer then takes no body bytes for another `writeMs`, or if the socket itself takes nothing for that long.
+- Other frames, such as PING, never extend a deadline.
 
 ### TLS on the event loop
 
@@ -289,7 +294,8 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 - `headMs` bounds the handshake and the first request together. A failed or slow handshake affects only its own connection. The handler does not see it. A stop drops connections that are still in their handshake.
 - Where a system cannot wait for a whole ClientHello, as on Windows, a client whose hello arrives in pieces may get HTTP/1.1.
 - A finished connection ends with `close_notify`.
-- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB.
+- An idle TLS connection holds the record buffers of OpenSSL, about 35 KiB. Choose `maxConnections` so that this fits into your memory.
+- An unfinished handshake holds about 70 KiB, which costs a client only a few hundred bytes. `options.maxHandshakes` bounds their number per thread, 2,048 by default. One more drops the connection whose handshake began first. Honest clients finish long before that unless new handshakes arrive faster than `maxHandshakes` per round trip.
 
 ## WebSocket
 
