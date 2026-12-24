@@ -10,9 +10,13 @@
 // handshake is complete. If both queues have entries, each gets half of the
 // time, and new connections that have waited longer than the others get three
 // quarters. So neither new connections nor established ones can crowd out the
-// others, whatever their number and however long their requests take. The poller
-// is asked every POLL_MS. So a wait depends on how many others are ready, and
-// not on how much they want or how often they come back.
+// others, whatever their number and however long their requests take. A long
+// turn counts only in part, so that a slow handler does not make the others in
+// its queue wait for as long again. The poller is asked every POLL_MS, or less
+// often if it has so many sockets to look at that this would take much of the
+// time. It reports a connection once, and not again before the turn of that. So
+// a wait depends on how many others are ready, and not on how much they want or
+// how often they come back.
 import std.http.head as head { Head, Header, HttpError }
 import std.http.message as message
 import std.http.server as server { expectsContinue, reject }
@@ -48,6 +52,12 @@ pub const GATHER: usize = 3
 pub const TURNS: usize = 16
 // How long the poller is not asked while connections wait for their turn.
 pub const POLL_MS: u64 = 4
+// The poller is asked only after this many times as long as it takes to answer,
+// but at least every POLL_MAX_MS.
+pub const POLL_SHARE: u64 = 8
+pub const POLL_MAX_MS: u64 = 100
+// The most that one queue can owe the other, in thirds of a millisecond.
+pub const DEBT: i64 = 150
 // Connections served between two looks at the clock, unless they take long.
 pub const STRIDE: usize = 8
 // While this many connections wait for their first turn, more stay in the
@@ -100,11 +110,6 @@ pub owned struct Conn<T> {
   blocked: bool,
   // A read waits until the socket is writable, or a write until it is readable.
   turned: bool,
-  // What the poller was last asked for.
-  watchesRead: bool,
-  watchesWrite: bool,
-  // Whether it was asked since the handshake.
-  settled: bool,
   // The poller knows the socket.
   watched: bool,
   // Had no turn yet.
@@ -133,8 +138,9 @@ pub owned struct Conn<T> {
   // Set the deadline anew: a request was answered, or all output that waited
   // was taken.
   renew: bool,
-  // Counts as a handshake in progress.
+  // Counts as a handshake in progress, and had a turn since that began.
   opening: bool,
+  tried: bool,
   // Behind its place among the receivers of posts, or 0.
   given: usize,
   requests: usize,
@@ -240,6 +246,10 @@ pub owned struct Loop<'a, T> {
   // Handshakes in progress, oldest first.
   _handshakes: Rings,
   _polledAt: u64,
+  // How long the poller took to answer last, in nanoseconds, and how many
+  // milliseconds it is left alone because of that.
+  _pollNs: u64,
+  _restMs: u64,
   // Everything that had arrived by then has been queued.
   _heard: u64,
   _date: ByteBuf,
@@ -335,6 +345,11 @@ pub fn send<T: Transport>(conn: &mut Conn<T>, data: &[u8]) -> bool {
   return conn.keep(data[sent..])
 }
 
+// Whether an HTTP/2 session has nothing more to say.
+fn ended(standing: Standing) -> bool {
+  return match standing { .Done => true, .Failed => true, .Lost => true, _ => false, }
+}
+
 // What to do with a connection after a step.
 pub enum Next { Go, Wait, Drop }
 
@@ -405,9 +420,18 @@ impl<'a, T: Transport> Loop<'a, T> {
     // Without a queue the first connections can go ahead without waiting in one,
     // as long as they are quick. A single batch will do, and its data stays in
     // the processor cache.
-    whole := self.busy() || before >= self._nearest
+    waiting := self.busy()
+    whole := waiting || before >= self._nearest
     quick := whole || self._strides[READY] != STRIDE ? 0usize : STRIDE
+    asked := waiting ? os.monotonicNowNs() : 0u64
     n := self._poller.wait(first ? self.patience() : 0)
+    if (waiting) {
+      // An answer that took long by chance does not count.
+      took := os.monotonicNowNs() - asked
+      self._restMs = POLL_SHARE * (took < self._pollNs ? took : self._pollNs) / 1000000
+      if (self._restMs > POLL_MAX_MS) self._restMs = POLL_MAX_MS
+        self._pollNs = took
+    }
     if (first) {
       self._turn.look()
       self._chargedAt = self._turn.now
@@ -433,7 +457,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         }
         self.serve(at)
         quick--
-        if (quick != 0) continue
+        if (quick != 0 && self._turn.now == self._chargedAt) continue
           self.charge(false, false)
         quick = self._strides[READY] == STRIDE ? STRIDE : 0usize
       }
@@ -447,12 +471,16 @@ impl<'a, T: Transport> Loop<'a, T> {
       total += n
     }
     self._polledAt = self._turn.now
-    if (self._again != NONE) {
-      i := self._again
-      self._again = NONE
-      self.push(i)
-    }
+    self.requeue()
     return total
+  }
+
+  // Put the connection that has used up its turn behind the others.
+  inline fn requeue(self: &mut Self) {
+    if (self._again == NONE) return
+      i := self._again
+    self._again = NONE
+    self.push(i)
   }
 
   // Serve the queues until they are empty, the poller has to be asked or a
@@ -482,7 +510,9 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (served < self._strides[opening ? OPENING : READY] && self._again == NONE && self._turn.now == self._chargedAt) continue
         served = 0
       self.charge(opening, older)
-      if (self._again != NONE || self._turn.now - self._polledAt >= POLL_MS) return
+      since := self._turn.now - self._polledAt
+      if (since >= self._restMs && (since >= POLL_MS || self._again != NONE)) return
+        self.requeue()
     }
   }
 
@@ -504,7 +534,9 @@ impl<'a, T: Transport> Loop<'a, T> {
       self._strides[opening ? OPENING : READY] = spent == 0 ? STRIDE : 1usize
     time := @cast<i64>(spent)
     self._lead += !opening ? 3 * time : older ? -time : -3 * time
-    if (self._lead > 0 && self._slots.counts[OPENING] == 0) self._lead = 0
+    if (self._lead > DEBT) self._lead = DEBT
+      if (self._lead < -DEBT) self._lead = -DEBT
+      if (self._lead > 0 && self._slots.counts[OPENING] == 0) self._lead = 0
       if (self._lead < 0 && self._slots.counts[READY] == 0 && self._again == NONE) self._lead = 0
   }
 
@@ -552,9 +584,6 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (!self._poller.add(fd, self.token(i))) return false
       conn = &mut self._conns.asMutSlice()[i]
     conn.watched = true
-    conn.watchesRead = true
-    conn.watchesWrite = false
-    conn.settled = false
     return true
   }
 
@@ -567,7 +596,9 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   fn push(self: &mut Self, i: usize) {
     conn := &self._conns.asSlice()[i]
-    ring := conn.young && (conn.phase == Phase.Opening || conn.phase == Phase.Head) ? OPENING : READY
+    // Its turn will show what else arrives until then.
+    if (!EPOLL && conn.readable) self._poller.rest(self.token(i))
+      ring := conn.young && (conn.phase == Phase.Opening || conn.phase == Phase.Head) ? OPENING : READY
     if (self._slots.has(ring, i)) return
       self._conns.asMutSlice()[i].queuedAt = self._turn.now
     self._slots.put(ring, i)
@@ -736,11 +767,21 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (self._posts.full) self.deliver()
   }
 
+  // Whether no handshake can begin before a turn of the oldest one, because its
+  // client has answered and waits for this side.
+  fn occupied(self: &Self) -> bool {
+    limit := self._options.maxHandshakes
+    if (limit == 0 || self._handshakes.counts[0] < limit) return false
+      oldest := self._handshakes.front(0)
+    return !self._conns.asSlice()[oldest].tried && self._slots.has(OPENING, oldest)
+  }
+
   // The handshake has begun. It holds buffers that a client gets for a few
   // bytes, so their number is limited. The oldest gives way.
   fn began(self: &mut Self, i: usize) {
     conn := &mut self._conns.asMutSlice()[i]
     conn.opening = true
+    conn.tried = false
     // The peer could not go on before this side did its part.
     conn.renew = conn.renew || conn.late
     self._handshakes.put(0, i)
@@ -861,24 +902,14 @@ impl<'a, T: Transport> Loop<'a, T> {
           _ := self.stage(i, base) || self.flush(i, base, false)
         }
       }
-      if (conn.phase == Phase.Http2) self.leave(i)
-        self.push(i)
+      self.push(i)
     }
   }
 
   fn schedule(self: &mut Self, i: usize) {
     conn := &mut self._conns.asMutSlice()[i]
     reads := conn.blocked == conn.turned
-    settled := conn.phase != Phase.Opening
-    if (reads != conn.watchesRead || reads == conn.watchesWrite || settled != conn.settled) {
-      conn.watchesRead = reads
-      conn.watchesWrite = !reads
-      conn.settled = settled
-      if let .Some(io) = &conn.io {
-        self._poller.want(io.fd(), (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), reads, !reads,
-          settled && io.level())
-      }
-    }
+    self._poller.want(@cast<u64>(i + 2), reads, !reads)
     wait := Wait.Linger
     ms := LINGER_MS
     if (conn.blocked) {
@@ -944,8 +975,17 @@ impl<'a, T: Transport> Loop<'a, T> {
         if let .Some(io) = &mut conn.io {
           handshake = io.handshakes()
           // A stop does not wait for a handshake.
-          if (self._draining && handshake && !io.begun()) return false
-            step = io.advance()
+          if (handshake && !io.begun()) {
+            if (self._draining) return false
+              if (self.occupied()) {
+              // Its deadline does not count while this side makes it wait.
+              conn.renew = conn.renew || conn.late
+              self.push(i)
+              return true
+            }
+          }
+          conn.tried = true
+          step = io.advance()
           begun = io.begun()
         }
         if (Type.isVariant(step, .Done)) {
@@ -983,7 +1023,9 @@ impl<'a, T: Transport> Loop<'a, T> {
           }
         },
         // A stop may end the connection here.
-        .Wait => { break },
+        .Wait => {
+          if (!self._conns.asSlice()[i].readable || self._conns.asSlice()[i].turned) break
+        },
         .Drop => { return false },
       }
     }
@@ -1021,7 +1063,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     n: usize = 0
     match step {
       .Done(count) => { n = count },
-      .Read => { conn.readable = false },
+      .Read => { conn.readable = io.partial() },
       .Write => { conn.turned = true },
       .Closed => { return .Drop },
     }
@@ -1467,14 +1509,6 @@ impl<'a, T: Transport> Loop<'a, T> {
     return Type.isVariant(conn.session.push(session), .Ok)
   }
 
-  // Tell an HTTP/2 peer that no more requests are accepted.
-  fn leave(self: &mut Self, i: usize) {
-    conn := &mut self._conns.asMutSlice()[i]
-    io := match &mut conn.io { .Some(t) => t, .None => { return }, }
-    wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
-    conn.session.asMutSlice()[0].leave(&mut wire)
-  }
-
   // Let an HTTP/2 session do all it can.
   fn converse(self: &mut Self, i: usize) -> bool {
     conn := &mut self._conns.asMutSlice()[i]
@@ -1485,11 +1519,16 @@ impl<'a, T: Transport> Loop<'a, T> {
       date.len > 8 ? date[6..date.len - 2] : "", false, &mut self._turn,
     }
     late := conn.blocked
-    // The poller did not report input in the meantime, unless it always does.
-    if (late && (!EPOLL || io.level())) conn.readable = true
+    // Without epoll the poller did not report input in the meantime.
+    if (late && !EPOLL) conn.readable = true
       wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
     waited := late ? conn.session.asSlice()[0].pending() : 0usize
     standing := conn.session.asMutSlice()[0].run(&mut wire, &mut context)
+    if (self._draining && !conn.session.asSlice()[0].leaving() && !ended(standing)) {
+      // What has arrived is accepted, and the peer learns that no more is.
+      conn.session.asMutSlice()[0].leave(&mut wire)
+      standing = conn.session.asMutSlice()[0].run(&mut wire, &mut context)
+    }
     conn.readable = wire.readable
     conn.turned = wire.turned
     conn.progress += wire.moved
@@ -1621,7 +1660,7 @@ impl<'a, T: Transport> Loop<'a, T> {
           if (n == 0 || conn.progress > LINGER_BYTES) return false
             if (!conn.ending && io.drained(n, INPUT)) conn.readable = false
         },
-        .Read => { conn.readable = false },
+        .Read => { conn.readable = io.partial() },
         .Write => {
           conn.turned = true
           return true
