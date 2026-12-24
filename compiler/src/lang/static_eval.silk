@@ -28,7 +28,7 @@ import lang.const_val { ConstVal, RoundMode }
 import lang.diag { DiagCode }
 import lang.layout as Layout
 import lang.layout { FieldLayout, RecordLayout, TypeLayout }
-import lang.scope { DeclKind }
+import lang.scope { DeclKind, Linkage }
 import lang.slices as Slices
 import lang.type {
   EnumVariantSpec,
@@ -100,6 +100,8 @@ pub owned struct ConstFnBody {
   pub retTy: TypeId,
   pub bodyTyped: TypedUnit,
   pub rootStmtId: u32,
+  /// Link symbol of a closure hoisted out of a constant; empty for a `const fn` (`S12e`).
+  pub symbol: ByteBuf,
   pub inProgress: bool,
   pub evaluatedOk: bool,
 }
@@ -199,6 +201,8 @@ owned struct EvalState {
   errCode: DiagCode,
   errDetail: ByteBuf,
   errSpan: Span,
+  /// The error came from a `compileError`, which speaks to whoever called the function.
+  thrown: bool,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -2004,6 +2008,7 @@ fn evalCallInto<'a>(
   state.depth = state.depth - 1u32
   _ = state.frames.pop()
   if (state.failed) {
+    if (state.thrown && state.depth == 0) { state.errSpan = ex.span }
     return .Ok(false)
   }
   return writeCallReturn(a, state, fnBody.retTy, savedFlow, ex.span, ctx, out)
@@ -3011,6 +3016,7 @@ fn evalCompileErrorExpr<'a>(
     .Some(value) => value,
     .None => try ByteBuf.fromSlice(a, "compileError invoked in static evaluation"),
   }
+  if (!state.failed) { state.thrown = true }
   setEvalError(state, DiagCode.StaticEvalError, msgBytes, ex.span)
   return .Ok(placeholderConstVal())
 }
@@ -3167,6 +3173,149 @@ fn evalBuiltinCallExpr<'a>(
   return .Ok(placeholderConstVal())
 }
 
+/// The enum values a function builds, found by reading its body (`S12e`).
+struct VariantScan<'a> {
+  target: TypeId,
+  seen: &'a mut [bool],
+  traced: bool,
+  depth: u32,
+}
+
+/// Does a value of type `ty` hold an `E`? Only then can an unread call hide one.
+fn carries(types: &TypeArena, ty: TypeId, target: TypeId, depth: u32) -> bool {
+  const t = types.unqualified(types.unbrandValue(ty))
+  if (!t.isValid() || depth > 4) { return false }
+  if (t.equals(target)) { return true }
+  if (types.node(t).kind != TypeKind.Tag) { return false }
+  const rec = types.tagRecord(types.node(t).tag)
+  if (rec.isTagOfEnum || rec.isFieldOfEnum) { return false }
+  const fs = rec.fields.asSlice()
+  for (var i = 0usize; i < fs.len; i++) {
+    if (carries(types, fs[i].ty, target, depth + 1)) { return true }
+  }
+  return false
+}
+
+fn markVariant<'a>(scan: &mut VariantScan<'a>, tag: &ConstVal, types: &TypeArena) {
+  const rec = types.tagRecord(types.node(scan.target).tag)
+  if let ConstVal.Int { unsignedVal, .. } = tag {
+    if (rec.isTaggedEnum) {
+      const vs = rec.variants.asSlice()
+      for (var i = 0usize; i < vs.len; i++) {
+        if (vs[i].tagValue.toU128Bits().toU64Trunc() == unsignedVal.toU64Trunc()) { scan.seen[i] = true }
+      }
+    } else {
+      const es = rec.enumerators.asSlice()
+      for (var i = 0usize; i < es.len; i++) {
+        if (es[i].value.toU128Bits().toU64Trunc() == unsignedVal.toU64Trunc()) { scan.seen[i] = true }
+      }
+    }
+  }
+}
+
+fn scanConst<'a>(scan: &mut VariantScan<'a>, value: &ConstVal, types: &TypeArena) {
+  match value {
+    ConstVal.Int { ty, .. } => {
+      if (types.unqualified(types.unbrandValue(*ty)).equals(scan.target)) { markVariant(scan, value, types) }
+    },
+    ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty } => {
+      const es = elements.asSlice()
+      if (es.len > 0 && types.unqualified(types.unbrandValue(*ty)).equals(scan.target)) { markVariant(scan, &es[0], types) }
+      for (var i = 0usize; i < es.len; i++) {
+        if (!*isUnion || *activeUnionMember == @cast<i32>(i)) { scanConst(scan, &es[i], types) }
+      }
+    },
+    _ => {},
+  }
+}
+
+fn scanBody<'a, 'b>(a: AllocRef, scan: &mut VariantScan<'a>, bodyIdx: usize, ctx: &EvalContext<'b>) -> Result<bool, AllocError> {
+  if (scan.depth > 16) { return .Ok(true) }
+  scan.depth++
+  const body = &ctx.constFnBodies[bodyIdx].bodyTyped
+  const n = body.exprs.len()
+  // A value that is only compared with is not built.
+  var compared = Vec<bool>.new(a)
+  try compared.pushRepeated(false, n)
+  for (var i = 0usize; i < n; i++) {
+    const ex = body.exprs.at(i)
+    if (ex.kind == ExprKind.BinaryOp && (ex.binaryOp == BinaryOpKind.Eq || ex.binaryOp == BinaryOpKind.Ne)) {
+      if (ex.lhs != NO_EXPR) { compared.asMutSlice()[@cast<usize>(ex.lhs)] = true }
+      if (ex.rhs != NO_EXPR) { compared.asMutSlice()[@cast<usize>(ex.rhs)] = true }
+    }
+  }
+  for (var i = 0usize; i < n; i++) {
+    if (compared.asSlice()[i]) { continue }
+    const ex = body.exprs.at(i)
+    match ex.kind {
+      ExprKind.CompoundLit => {
+        const init = body.getInit(ex.lhs)
+        if (init.itemsLen > 0 && ctx.types.unqualified(ctx.types.unbrandValue(ex.ty)).equals(scan.target)) {
+          const tagInit = body.getInit(body.initItems.at(@cast<usize>(init.itemsStart)).initId)
+          if (tagInit.constValIdx != NO_CONST) {
+            markVariant(scan, &ctx.constVals[@cast<usize>(tagInit.constValIdx)], ctx.types)
+          }
+        }
+      },
+      ExprKind.EnumConstRef | ExprKind.StaticVal | ExprKind.DeclRef => {
+        if (ex.constValIdx != NO_CONST) { scanConst(scan, &ctx.constVals[@cast<usize>(ex.constValIdx)], ctx.types) }
+        else if (ex.kind == ExprKind.DeclRef && ex.declLinkage != Linkage.None && carries(ctx.types, ex.ty, scan.target, 0)) { scan.traced = false }
+      },
+      ExprKind.Call => {
+        const callee = body.getExpr(ex.lhs)
+        var known: Option<usize> = .None
+        if (callee.kind == ExprKind.DeclRef) { known = findConstFnBodyIdx(ctx.constFnBodies, callee.declId) }
+        if let .Some(next) = known { try scanBody(a, scan, next, ctx) }
+        else if (carries(ctx.types, ex.ty, scan.target, 0)) { scan.traced = false }
+      },
+      // A call that compile-time evaluation cannot follow.
+      ExprKind.Error | ExprKind.ClosureCall | ExprKind.DynCall | ExprKind.MemberAccess | ExprKind.Subscript => {
+        if (carries(ctx.types, ex.ty, scan.target, 0)) { scan.traced = false }
+      },
+      _ => {},
+    }
+  }
+  scan.depth--
+  return .Ok(true)
+}
+
+fn evalFnVariants<'a>(
+  a: AllocRef,
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  ctx: &EvalContext<'a>,
+) -> Result<ConstVal, AllocError> {
+  const f = try evalExpr(a, state, unit, ex.lhs, ctx)
+  if (state.failed) { return .Ok(f) }
+  const target = TypeId { .index = ex.rhs }
+  const rec = ctx.types.tagRecord(ctx.types.node(target).tag)
+  const count = rec.isTaggedEnum ? rec.variants.len() : rec.enumerators.len()
+  var seen = Vec<bool>.new(a)
+  try seen.pushRepeated(false, count)
+  var scan = VariantScan { .target = target, .seen = seen.asMutSlice(), .traced = false, .depth = 0 }
+  if let ConstVal.Address { addr, .. } = &f {
+    for (var i = 0usize; i < ctx.constFnBodies.len; i++) {
+      const known = ctx.constFnBodies[i].symbol.asBytes()
+      if (known.len > 0 && sameBytes(known, addr.symbolName.asBytes())) {
+        scan.traced = true
+        try scanBody(a, &mut scan, i, ctx)
+        break
+      }
+    }
+  }
+  if (ex.extra == 1) { return .Ok(ConstVal.fromUnsigned(U128.fromU64(scan.traced ? 1 : 0), ex.ty)) }
+  const elemTy = Slices.sliceElemType(ctx.types, ex.ty)
+  const tagRec = ctx.types.tagRecord(ctx.types.node(ctx.types.unqualified(elemTy)).tag)
+  var tags = Vec<ConstVal>.new(a)
+  for (var i = 0usize; i < count; i++) {
+    if (scan.seen[i]) {
+      try tags.push(ConstVal.fromUnsigned(tagRec.enumerators.at(i).value.toU128Bits(), elemTy))
+    }
+  }
+  return .Ok(ConstVal.fromSlice(tags, elemTy, true, ex.ty))
+}
+
 [[gnu::noinline]]
 fn evalNonCallExprInto<'a>(
   a: AllocRef,
@@ -3278,6 +3427,10 @@ fn evalNonCallExprInto<'a>(
     },
     ExprKind.BuiltinCall => {
       *out = try evalBuiltinCallExpr(a, state, unit, *ex, ctx)
+      return .Ok(true)
+    },
+    ExprKind.FnVariants => {
+      *out = try evalFnVariants(a, state, unit, *ex, ctx)
       return .Ok(true)
     },
     _ => {
@@ -3683,6 +3836,7 @@ fn makeInitialState(a: AllocRef) -> EvalState {
     .errCode = DiagCode.StaticEvalError,
     .errDetail = ByteBuf.new(a),
     .errSpan = Span.empty(),
+    .thrown = false,
   }
 }
 
@@ -3719,7 +3873,7 @@ pub fn evalConstFnCall<'a>(
     return .Ok(EvalOutcome.Error {
       .code = state.errCode,
       .detail = detail,
-      .span = state.errSpan,
+      .span = state.thrown ? callSpan : state.errSpan,
     })
   }
   if (containsEscapingComptimeValue(&res, ctx.types, 0u32)) {
@@ -4058,6 +4212,7 @@ test "lang.static_eval const fn, static if, loops, pointers, recursion limit, an
     .retTy = intTy,
     .bodyTyped = fnUnit,
     .rootStmtId = sFnRootId,
+    .symbol = ByteBuf.new(a),
     .inProgress = false,
     .evaluatedOk = true,
   }))
@@ -4160,6 +4315,7 @@ test "lang.static_eval recursion depth limit" {
     .retTy = intTy,
     .bodyTyped = recUnit,
     .rootStmtId = sRecRootId,
+    .symbol = ByteBuf.new(a),
     .inProgress = false,
     .evaluatedOk = true,
   }))
