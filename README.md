@@ -25,7 +25,7 @@ curl -fsSL https://releases.silklang.org/install.sh | sh
 curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --latest
 
 # A specific ID from releases.json
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release COUNT-HASH
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 11660-211641b2ebcd
 ```
 
 Add `$HOME/.silk/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.silk/versions`, and switches the `silk` symlink. Set `SILK_HOME` to change the install directory.
@@ -36,7 +36,7 @@ Each push to `main` builds the self-hosted Silk compiler on Linux and macOS with
 
 To change the default or roll back, open **Actions → Pin release → Run workflow** on `main` and enter an ID from `releases.json`. Publishing never changes the pin.
 
-The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/release.yml) runs `silk task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses the bootstrap compiler from `tools/build-stage0.sh` to run `silk task pin` even if the current compiler fails to build.
+The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/release.yml) runs `silk task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses the checksum-pinned bootstrap compiler from `tools/build-stage0.sh` to run `silk task pin` even if the current compiler fails to build.
 
 ## Building `silk`
 
@@ -61,7 +61,7 @@ tools/build-silk.sh
 ./build/release/silk --help
 ```
 
-This builds the checksum-pinned Silk bootstrap into `build/stage0` and
+This downloads the checksum-pinned Silk bootstrap into `build/stage0` and
 builds `silk` and `silk-lsp` in `build/release`. To use an existing compatible
 compiler offline, run `tools/build-silk.sh /path/to/silk`.
 
