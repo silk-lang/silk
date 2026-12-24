@@ -220,6 +220,8 @@ pub struct PersistCounters {
 pub owned struct PersistCache {
   _alloc: AllocRef,
   disk: Option<DiskCache>,
+  // The state of source files before they were read, for the record of the whole build.
+  sources: UnitInputStats,
   pub counters: PersistCounters,
 }
 
@@ -579,16 +581,37 @@ fn hasPlace(kind: u8) -> bool {
   return kind != Tok.TK_NEWLINE && kind != Tok.TK_EOF
 }
 
-fn tokenDigest(a: AllocRef, tf: &TokenFile) -> Result<ContentHash, AllocError> {
+/// `TokenPlaces.digest` of a file.
+pub fn tokenDigest(a: AllocRef, tf: &TokenFile) -> Result<ContentHash, AllocError> {
   const toks := tf.tokens.asSlice()
-  text := try ByteBuf.withCapacity(a, toks.len * 8 + tf.bytes.len())
-  for (i: usize = 0; i < toks.len; i++) {
-    if (!hasPlace(toks[i].kind)) { continue }
-    const spelling := tf.tokenBytes(i)
-    try pushU32(&mut text, @cast<u32>(toks[i].kind) | (@cast<u32>(toks[i].flags) << 8))
-    try pushBytes(&mut text, spelling)
+  const source := tf.bytes.asBytes()
+  // Tokens do not overlap, and are copied in whole words.
+  size := toks.len * 16 + source.len
+  text := try ByteBuf.withCapacity(a, size)
+  unsafe { try text.extendUninitialized(size) }
+  at: usize = 0
+  {
+    out := text.asMutBytes()
+    for (i: usize = 0; i < toks.len; i++) {
+      const tok := toks[i]
+      if (!hasPlace(tok.kind)) { continue }
+      const spelling := tf.tokenBytes(i)
+      at = writeU32Le(out, at, @cast<u32>(tok.kind) | (@cast<u32>(tok.flags) << 8) | (@cast<u32>(tok.length) << 16))
+      // `length` is not one in this case.
+      if ((tok.flags & Tok.FLAG_LONG) != 0) { at = writeU32Le(out, at, @cast<u32>(spelling.len)) }
+      if (@cast<usize>(tok.start) + spelling.len + 8 <= source.len) {
+        unsafe {
+          for (k: usize = 0; k < spelling.len; k += 8) {
+            _ := @memcpy(@cast<*void>(out.ptr + at + k), @cast<*const void>(spelling.ptr + k), 8)
+          }
+        }
+      } else {
+        for (k: usize = 0; k < spelling.len; k++) { out[at + k] = spelling[k] }
+      }
+      at += spelling.len
+    }
   }
-  return .Ok(ContentHash.of(text.asBytes()))
+  return .Ok(ContentHash.of(text.asBytes()[0..at]))
 }
 
 /// The places of a file's tokens.
@@ -609,19 +632,21 @@ pub fn tokenPlaces(a: AllocRef, tf: &TokenFile) -> Result<TokenPlaces, AllocErro
   })
 }
 
+/// `digest` is `tokenDigest(a, tf)`.
 pub fn encodeTokenFile(
   a: AllocRef,
   tf: &TokenFile,
   rawBytes: &[u8],
   idents: &IdentTable,
+  digest: ContentHash,
 ) -> Result<ByteBuf, AllocError> {
-  out := ByteBuf.new(a)
+  out := try ByteBuf.withCapacity(a, 256 + 12 * tf.tokens.len())
   _ := try pushU32(&mut out, MAGIC_L1)
   _ := try pushU32(&mut out, tf.dialect)
   const tfBytes := tf.bytes.asBytes()
   const sameRaw := sameBytes(tfBytes, rawBytes)
   _ := try pushU8(&mut out, sameRaw ? 1u8 : 0u8)
-  try pushHash(&mut out, try tokenDigest(a, tf))
+  try pushHash(&mut out, digest)
   if (!sameRaw) {
     _ := try pushBytes(&mut out, tfBytes)
   }
@@ -1543,7 +1568,7 @@ struct PendingRestore {
   key: Key128,
 }
 
-fn pushWatchList(enc: &mut ByteBuf, batch: &mut StatBatch, paths: &[ByteBuf]) -> Result<bool, AllocError> {
+fn pushWatchList(enc: &mut ByteBuf, batch: &mut UnitInputStats, paths: &[ByteBuf]) -> Result<bool, AllocError> {
   _ := try pushU32(enc, nonEmptyCount(paths))
   i: usize = 0
   while (i < paths.len) {
@@ -1563,8 +1588,8 @@ fn hasDirPrefix(path: &[u8], dir: &[u8]) -> bool {
   return path.len > dir.len + 1 && path[dir.len] == 47 && sameBytes(path[0..dir.len], dir)
 }
 
-fn pushInputs(enc: &mut ByteBuf, a: AllocRef, inputs: &UnitInputs) -> Result<bool, AllocError> {
-  batch := StatBatch.new(a)
+// `batch` gets the state of everything but directories.
+fn pushInputs(enc: &mut ByteBuf, a: AllocRef, inputs: &UnitInputs, batch: &mut UnitInputStats) -> Result<bool, AllocError> {
   const files := inputs.files.asSlice()
   dirs := Vec<usize>.new(a)
   try pushU32(enc, @cast<u32>(files.len))
@@ -1573,8 +1598,9 @@ fn pushInputs(enc: &mut ByteBuf, a: AllocRef, inputs: &UnitInputs) -> Result<boo
     try pushBytes(enc, file.path.asBytes())
     stat := match file.stat {
       .Some(known) => known,
-      .None => try batch.stat(file.path.asStr()),
+      .None => try batch.batch.stat(file.path.asStr()),
     }
+    if (!stat.isDir) { try batch.remember(file.path.asBytes(), stat) }
     try pushStatEntry(enc, stat)
     try pushU8(enc, file.flags)
     if ((file.flags & INPUT_SOURCE) != 0) {
@@ -1766,16 +1792,29 @@ impl UnitInputStats {
       i = self.index.after(i)
     }
     value := try self.batch.stat(path)
-    if (self.index.len() < self.limit) {
-      // Reserve both vectors before publishing the ordinal in the index.
-      ownedPath := try ByteBuf.fromSlice(self.alloc, path)
-      try self.paths.reserve(1)
-      try self.entries.reserve(1)
-      _ := try self.index.record(hash)
-      try self.paths.push(ownedPath)
-      try self.entries.push(value)
-    }
+    try self.add(hash, path, value)
     return .Ok(value)
+  }
+
+  fn add(self: &mut Self, hash: u64, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
+    if (self.index.len() >= self.limit) { return .Ok(false) }
+    // Reserve both vectors before publishing the ordinal in the index.
+    ownedPath := try ByteBuf.fromSlice(self.alloc, path)
+    try self.paths.reserve(1)
+    try self.entries.reserve(1)
+    _ := try self.index.record(hash)
+    try self.paths.push(ownedPath)
+    try self.entries.push(value)
+    return .Ok(true)
+  }
+
+  // The first state that is known of a file counts.
+  fn remember(self: &mut Self, path: &[u8], value: StatBatchEntry) -> Result<bool, AllocError> {
+    hash := InternIndex.hashBytes(0, path)
+    for (i := self.index.first(hash); i != NO_ENTRY; i = self.index.after(i)) {
+      if (sameBytes(self.paths.asSlice()[i].asBytes(), path)) { return .Ok(false) }
+    }
+    return self.add(hash, path, value)
   }
 }
 
@@ -1785,6 +1824,7 @@ impl PersistCache {
     return PersistCache {
       ._alloc = a,
       .disk = Option<DiskCache>.None,
+      .sources = UnitInputStats.new(a, true),
       .counters = emptyCounters(),
     }
   }
@@ -1849,6 +1889,7 @@ impl PersistCache {
       .Ok(value) => .Ok(PersistCache {
         ._alloc = a,
         .disk = Option<DiskCache>.Some(value),
+        .sources = UnitInputStats.new(a, true),
         .counters = emptyCounters(),
       }),
       .Err(err) => match err {
@@ -1874,7 +1915,7 @@ impl PersistCache {
     }
   }
 
-  /// Atomically flushes all staged writes into an immutable segment and publishes `index.bin`
+  /// Atomically flushes all staged writes into an immutable segment and publishes it
   /// (compacting automatically if the [`RetentionPolicy`] is exceeded).
   pub fn flush(self: &mut Self) -> Result<bool, AllocError> {
     match &mut self.disk {
@@ -1892,6 +1933,19 @@ impl PersistCache {
       .None => {},
     }
     return .Ok(true)
+  }
+
+  /// Like `flush` for a cache that is not read afterwards.
+  pub fn publish(self: &mut Self) -> Result<bool, AllocError> {
+    if (!Type.isVariant(&self.disk, .Some)) { return .Ok(true) }
+    disk := &mut Type.payload(&mut self.disk, .Some)
+    return match disk.publish() {
+      .Ok(_) => .Ok(true),
+      .Err(err) => match err {
+        DiskCacheFailure.Cache(_) => .Ok(false),
+        DiskCacheFailure.Alloc(oom) => .Err(oom),
+      },
+    }
   }
 
   /// Drains uncommitted in-memory staged writes from a worker's read-only `PersistCache` handle.
@@ -1996,11 +2050,21 @@ impl PersistCache {
     rawBytes: &[u8],
     idents: &IdentTable,
   ) -> Result<bool, AllocError> {
-    if (!self.isEnabled()) {
-      return .Ok(true)
-    }
+    if (!self.isEnabled()) { return .Ok(true) }
+    return self.storeTokenFileWith(tf, rawBytes, idents, try tokenDigest(self._alloc, tf))
+  }
+
+  /// Like `storeTokenFile` with a known `tokenDigest`.
+  pub fn storeTokenFileWith(
+    self: &mut Self,
+    tf: &TokenFile,
+    rawBytes: &[u8],
+    idents: &IdentTable,
+    digest: ContentHash,
+  ) -> Result<bool, AllocError> {
+    if (!self.isEnabled()) { return .Ok(true) }
     const key := makeL1Key(tf.contentHash, tf.dialect)
-    encoded := try encodeTokenFile(self._alloc, tf, rawBytes, idents)
+    encoded := try encodeTokenFile(self._alloc, tf, rawBytes, idents, digest)
     stored := false
     match &mut self.disk {
       .Some(disk) => {
@@ -2278,37 +2342,19 @@ impl PersistCache {
     return .Ok(.Some(stderrBytes))
   }
 
-  /// Check the published no-op record before loading the full index. The same
-  /// validator handles both paths, including every watched input and output.
-  pub fn probeNoOp(a: AllocRef, cacheDir: &[u8], exePath: &[u8], key: Key128) -> Result<Option<ByteBuf>, AllocError> {
-    root := ByteBuf.new(a)
-    if (cacheDir.len > 0) {
-      root = try ByteBuf.fromSlice(a, cacheDir)
-    } else {
-      root = match try PersistCache.defaultCompilerRoot(a, exePath) {
-        .Some(dir) => dir,
-        .None => { return .Ok(.None) },
-      }
-    }
-    if let .Some(bytes) = try DiskCache.readPublished(a, root.asStr(), key) {
-      return PersistCache.validateCNoOp(a, bytes.asBytes(), .None)
-    }
-    return .Ok(.None)
-  }
-
   /// Validates a recorded build for `buildKey` using a single `std.fs.StatBatch` pass across
   /// every watched input file/directory and every declared output file.
   ///
   /// Returns `Some(cachedStderr)` on a verified no-op hit (restoring missing object artifacts from
   /// `DiskCache` when available), or `None` when any input changed or no record exists.
-  pub fn tryNoOpHit(self: &mut Self, buildKey: Key128) -> Result<Option<ByteBuf>, AllocError> {
+  pub fn tryNoOpHit(self: &mut Self, buildKey: Key128, restore: bool) -> Result<Option<ByteBuf>, AllocError> {
     a := self._alloc
     result := match &self.disk {
       .None => Option<ByteBuf>.None,
       .Some(disk) => {
         match disk.getSlice(buildKey) {
           .None => Option<ByteBuf>.None,
-          .Some(src) => try PersistCache.validateCNoOp(a, src, .Some(disk)),
+          .Some(src) => try PersistCache.validateCNoOp(a, src, restore ? .Some(disk) : .None),
         }
       },
     }
@@ -2342,7 +2388,8 @@ impl PersistCache {
     batch := StatBatch.new(a)
     enc := ByteBuf.new(a)
     _ := try pushU32(&mut enc, MAGIC_NOOP)
-    _ := try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    _ := try pushWatchList(&mut enc, &mut self.sources, watchedPaths)
+    self.sources = UnitInputStats.new(a, true)
 
     const devNull: str = "/dev/null"
     validOutIdx := try Vec<usize>.withCapacity(a, outputPaths.len)
@@ -2468,7 +2515,7 @@ impl PersistCache {
     for (j: usize = 0; j < localSymbols.len; j++) { size += 4 + localSymbols[j].len() }
     enc := try ByteBuf.withCapacity(a, size)
     _ := try pushU32(&mut enc, MAGIC_FRAG)
-    try pushInputs(&mut enc, a, inputs)
+    try pushInputs(&mut enc, a, inputs, &mut self.sources)
     _ := try pushBytes(&mut enc, encodedA64)
     _ := try pushBytes(&mut enc, encodedX86)
     _ := try pushBytes(&mut enc, encodedDwarf)
@@ -2868,8 +2915,8 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
   // Reopen: clean hit on both no-op build and unit fragment.
   {
     pc2 := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
-    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(Key128.hash("noop-time-dependent"))))
-    err1 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(Key128.hash("noop-time-dependent"), true)))
+    err1 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectStrEqual(err1.asStr(), "warning: sample\n")
 
     frag1 := expectSome<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)))
@@ -2885,14 +2932,14 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
     // Remove output file -> tryNoOpHit restores it from DiskCache!
     _ := expectOk<bool, FsError>(fs.removeFile(a, outPath.asStr()))
     expectFalse(fs.exists(a, outPath.asStr()))
-    err2 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    err2 := expectSome<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectStrEqual(err2.asStr(), "warning: sample\n")
     restored := expectOk<ByteBuf, FsError>(fs.readFile(a, outPath.asStr()))
     expectStrEqual(restored.asStr(), "OBJ_BYTES_V1")
 
     // Mutate watched input file -> both no-op and unit fragment must miss!
     _ := expectOk<bool, FsError>(fs.writeFile(a, inPath.asStr(), "int main(void) { return 42; }\n"))
-    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey)))
+    expectNone<ByteBuf>(expectOk(pc2.tryNoOpHit(buildKey, true)))
     expectNone<CachedUnitFragment>(expectOk(pc2.tryLoadUnitFragment(fragKey)))
   }
 }
