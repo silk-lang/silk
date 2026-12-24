@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a reproducible 400,000-line build and verify each generated binary."""
+"""Measure a 400,000-line build or a smaller effects fixture and verify each binary."""
 
 import argparse
 import os
@@ -29,6 +29,64 @@ def generate(root):
     lines += [f"  sum += {module}.step99(0)" for module in modules]
     lines += ["  return sum - 320000", "}"]
     (root / "main.silk").write_text("\n".join(lines) + "\n")
+
+
+def generate_effects(root, mode):
+    # The same 512 calls and two failure paths, using either a handwritten
+    # carrier (also works on the old compiler) or the equivalent error row.
+    modules, depth = 32, 16
+    rows = mode != "wrapper"
+    forward = mode in ("concrete", "generic")
+    errors = "Disk, Network" if rows else "Failure"
+    disk = "Disk.Full" if rows else "Failure.Disk(Disk.Full)"
+    network = "Network.Down" if rows else "Failure.Network(Network.Down)"
+    imports = "import domains { Disk, Network" + ("" if rows else ", Failure") + " }"
+    definitions = "pub enum Disk : u8 { Full = 3 }\npub enum Network : u8 { Down = 5 }\n"
+    if not rows:
+        definitions += "pub enum Failure { Disk(Disk), Network(Network) }\n"
+    if forward:
+        # Same imported helper and call sites. Only the signature varies.
+        imports = imports[:-2] + ", forward }"
+        signature = ("<T, !E, ?R>(task: Effect<T ! E ? R>) -> T ! E ? R"
+                     if mode == "generic" else "(task: Effect<i32 ! Disk, Network>) -> i32 ! Disk, Network")
+        definitions += f"pub effect fn forward{signature} {{ return run task }}\n"
+    (root / "domains.silk").write_text(definitions)
+    lines = [imports]
+    for leaf in range(modules):
+        lines.append(f"import leaf{leaf}")
+        steps = [imports]
+        for i in range(depth):
+            public = "pub " if i == depth - 1 else ""
+            arg = f"run step{i - 1}(x)" if i else "x"
+            if forward and i:
+                arg = f"run forward(step{i - 1}(x))"
+            steps.append(f"{public}effect fn step{i}(x: i32) -> i32 ! {errors} {{")
+            if not i:
+                steps += [f"  if (x == -1) {{ fail {disk} }}",
+                          f"  if (x == -2) {{ fail {network} }}"]
+            steps += [f"  var v = {arg}", "  v += 1", "  return v", "}"]
+        (root / f"leaf{leaf}.silk").write_text("\n".join(steps) + "\n")
+
+    lines += [f"effect fn total(x: i32) -> i32 ! {errors} {{", "  var sum: i32 = 0"]
+    lines += [f"  sum += run leaf{i}.step{depth - 1}(x)" for i in range(modules)]
+    lines += [f"  return sum - {modules * depth}", "}", """
+effect fn main() -> i32 {
+  for (var i = -2; i <= 0; i++) {
+    var r = run total(i) |> Effect.result()
+    match r {
+      .Ok(v) => { if (i != 0) { return 2 } return v },
+      .Err(e) => {
+        match e {
+          .Disk(d) => { if (i != -1 || d != Disk.Full) { return 3 } },
+          .Network(n) => { if (i != -2 || n != Network.Down) { return 4 } },
+        }
+      },
+    }
+  }
+  return 5
+}
+"""]
+    (root / "main.silk").write_text("\n".join(lines))
 
 
 def run_compiler(command, root, resources):
@@ -71,6 +129,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--backend", choices=["direct", "llvm"], default="direct")
+    parser.add_argument("--effects", choices=["wrapper", "rows", "concrete", "generic"],
+                        help="measure a separate 32-module effects workload with this error representation or forwarding helper")
     parser.add_argument("--resources", action="store_true",
                         help="report per-build peak RSS and CPU time on Linux and macOS")
     args = parser.parse_args()
@@ -78,5 +138,8 @@ if __name__ == "__main__":
         parser.error("--resources requires Linux or macOS with wait4")
     with tempfile.TemporaryDirectory(prefix="silk-400k-") as directory:
         root = Path(directory)
-        generate(root)
+        if args.effects:
+            generate_effects(root, args.effects)
+        else:
+            generate(root)
         measure(args.compiler.resolve(strict=True), args.backend, root, args.resources)
