@@ -22,11 +22,13 @@ import lang.generics as Gen { MONO_DECL_FLAG, MONO_DECL_MASK, TemplateEnvKind, T
 import lang.layout as Layout
 import lang.literal as Lit { FloatSuffix, IntLiteralType, Keyword }
 import lang.parser.core as C
+import lang.parser.hoist as Hoist
 import lang.parser.types {
   NO_DIAG_DETAIL,
   ParserDiag,
   DeclSession,
   ForwardTypeDecl,
+  KeyBinding,
   Parser,
   LambdaParseFrame,
   EffectEnvResult,
@@ -40,6 +42,7 @@ import lang.parser.types {
   isSilkReservedKeywordName,
   isDynFatPtrType,
   appendDecU32Bytes,
+  vecTruncate,
   stringLiteralElemType,
   intLiteralTypeToTypeId,
   floatSuffixToTypeId,
@@ -593,6 +596,8 @@ fn buildConstFnSubParser(
     .seenTestNames = Vec<ByteBuf>.new(p.alloc),
     .nextTestIdx = 0,
     .inUnaryMinus = false,
+    .keyBindings = Vec<KeyBinding>.new(p.alloc),
+    .paramDefaults = Vec<TypeId>.new(p.alloc),
   }
   return .Ok(sub)
 }
@@ -630,6 +635,7 @@ fn pushConstFnBodyPlaceholder(
     .retTy = retTy,
     .bodyTyped = TypedUnit.make(p.alloc),
     .rootStmtId = ~0u32,
+    .symbol = ByteBuf.new(p.alloc),
     .inProgress = true,
     .evaluatedOk = false,
   })
@@ -1219,7 +1225,15 @@ pub fn finalizeSilkCallExpr(
     callEx.extra = argCount
     return .Ok(try p.typed.addExpr(callEx))
   }
-  return evalConstFnCallWithCache(p, calleeId, ceDeclId, ceSymIdent, &info, retTy, argsStart, argCount, fullSpan, session, chunkPool, embedPool, idents)
+  const result = try evalConstFnCallWithCache(p, calleeId, ceDeclId, ceSymIdent, &info, retTy, argsStart, argCount, fullSpan, session, chunkPool, embedPool, idents)
+  if (p.typed.getExpr(result).kind == ExprKind.StaticVal && (ceDeclId & 0xC0000000) == MONO_DECL_FLAG) {
+    // Nothing calls the function at run time, so this use must not compile an instance of it.
+    // Its body may hold compile-time builders.
+    var exprs = p.typed.exprs.asMutSlice()
+    exprs[@cast<usize>(calleeId)].kind = ExprKind.NullPtrLit
+    exprs[@cast<usize>(calleeId)].declId = NO_DECL
+  }
+  return .Ok(result)
 }
 
 fn finishGenericFnCallInferred(
@@ -1336,6 +1350,27 @@ pub fn finishGenericFnExpr(
   return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan)))
 }
 
+/// The value of an imported constant that holds function addresses. The defining module may keep
+/// those functions private, so run-time code reads its object instead of a copy.
+fn importedAddressConst(p: &mut Parser, declId: u32, cvIdx: u32, ident: u32, ty: TypeId, sp: Span, session: &DeclSession) -> Result<Option<u32>, AllocError> {
+  if (p.inConstExprParse > 0 || p.inConstFnBody > 0) { return .Ok(.None) }
+  const known = session.addressConstDecls.asSlice()
+  var found = false
+  for (var i = 0usize; i < known.len; i++) {
+    if (known[i] == declId) { found = true }
+  }
+  if (!found || cvIdx == NO_CONST) { return .Ok(.None) }
+  try p.typed.addExtraIdentRead(ident)
+  var ex = TT.makeExpr(ExprKind.DeclRef, ty, sp)
+  ex.symIdent = ident
+  ex.declId = declId
+  ex.declLinkage = Linkage.External
+  ex.declKind = DeclKind.Object
+  ex.isLvalue = true
+  ex.constValIdx = cvIdx
+  return .Ok(.Some(try p.typed.addExpr(ex)))
+}
+
 fn finishModuleAliasResolved(
   p: &mut Parser,
   res: ResolvedExport,
@@ -1387,8 +1422,13 @@ fn finishModuleAliasResolved(
     ex.constValIdx = try session.addConstVal(ConstVal.fromSigned(I128.fromI64(res.constVal), qTy))
     return .Ok(try p.typed.addExpr(ex))
   }
-  if (res.kind == NamespaceMemberKind.Object && res.isConstexpr) {
+  const hasValue = session.findFileDeclConstVal(res.declId) != NO_CONST || session.types.isInteger(session.types.unbrandValue(qTy))
+  if (res.kind == NamespaceMemberKind.Object && res.isConstexpr && hasValue) {
     var cvIdx = session.findFileDeclConstVal(res.declId)
+    if let .Some(id) = try importedAddressConst(p, res.declId, cvIdx, lastMemIdent, qTy, fullQualSpan, session) {
+      try p.typed.addExtraIdentRead(startIdent)
+      return .Ok(id)
+    }
     if (cvIdx == NO_CONST) {
       const cv = (session.types.isSignedInteger(qTy, &p.target))
       ? ConstVal.fromSigned(I128.fromI64(res.constVal), qTy)
@@ -2116,6 +2156,63 @@ fn materializeLambdaEnvRecord(
   return .Ok(EffectEnvResult { .tagId = candidateTag, .ty = envTy })
 }
 
+/// The function type when the surrounding initializer expects a plain function pointer.
+fn expectedFnPointer(p: &Parser, session: &DeclSession) -> TypeId {
+  const ty = session.types.unbrandValue(p.expectedExprTy)
+  if (!ty.isValid() || session.types.node(ty).kind != TypeKind.Pointer) { return TypeId.invalid() }
+  const inner = session.types.unbrandValue(session.types.node(ty).inner)
+  return session.types.isFunction(inner) ? inner : TypeId.invalid()
+}
+
+/// A closure literal in a module constant becomes a private function; its value is the address.
+fn hoistClosure(
+  p: &mut Parser,
+  startSpan: Span,
+  fnTy: TypeId,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  p.expectedExprTy = TypeId.invalid()
+  const retTy = session.types.node(fnTy).inner
+  var args = try Vec<TypeId>.fromSlice(p.alloc, session.types.node(fnTy).params.asSlice())
+  const hoisted = match try Hoist.captureClosure(p, startSpan, args.asSlice(), retTy, session, chunkPool, embedPool, idents) {
+    .Some(h) => h,
+    .None => {
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), startSpan)))
+    },
+  }
+  if (!session.types.isVoid(session.types.unqualified(retTy))) { try args.push(retTy) }
+  const inst = try Parser.instantiateGenericFn(p, hoisted.templateIdx, args, hoisted.span, session, chunkPool, embedPool, idents)
+  const name = try ByteBuf.fromSlice(p.alloc, session.generics.monoFns.asSlice()[@cast<usize>(inst.monoIdx)].mangledName.asBytes())
+  // Compile-time queries read the body now. The function itself reports its diagnostics.
+  const declId = MONO_DECL_FLAG | inst.monoIdx
+  const mono = &session.generics.monoFns.asSlice()[@cast<usize>(inst.monoIdx)]
+  const names = try Vec<u32>.fromSlice(p.alloc, mono.paramNames.asSlice())
+  const tys = try Vec<TypeId>.fromSlice(p.alloc, mono.paramTypes.asSlice())
+  const monoArgs = try Vec<TypeId>.fromSlice(p.alloc, mono.argTypes.asSlice())
+  const diags = p.diags.len()
+  const errors = p.errorCount
+  _ = try ensureConstFnBody(p, declId, hoisted.templateIdx, monoArgs.asSlice(), names.asSlice(), tys.asSlice(), retTy, session, chunkPool, embedPool, idents)
+  vecTruncate(&mut p.diags, diags)
+  p.errorCount = errors
+  const bodies = session.constFnBodies.asMutSlice()
+  for (var i = 0usize; i < bodies.len; i++) {
+    if (bodies[i].keyDeclId == declId && bodies[i].symbol.len() == 0) { try bodies[i].symbol.pushBytes(name.asBytes()) }
+  }
+  const ptrTy = try session.types.decay(inst.funcTy)
+  var ex = TT.makeExpr(ExprKind.DeclRef, inst.funcTy, hoisted.span)
+  ex.declId = MONO_DECL_FLAG | inst.monoIdx
+  ex.declScopeDepth = 0
+  ex.declLinkage = Linkage.Internal
+  ex.declKind = DeclKind.Function
+  ex.isConstExpr = true
+  ex.isAddressConst = true
+  ex.constValIdx = try session.addConstVal(try ConstVal.address(p.alloc, Ident.NONE, name.asBytes(), 0, true, ptrTy))
+  return .Ok(try p.typed.addExpr(ex))
+}
+
 /// Parses a `silk` lambda expression `[move] |params| [-> RetTy] (expr | { block })` (`S9`).
 pub fn parseLambdaExpr(
   p: &mut Parser,
@@ -2127,6 +2224,12 @@ pub fn parseLambdaExpr(
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
   const isAtFileScope = !p.enclosingReturnTy.isValid() && p.lambdaFrames.len() == 0usize
+  if (isAtFileScope && p.inConstExprParse > 0) {
+    const fnTy = expectedFnPointer(p, session)
+    if (fnTy.isValid()) {
+      return hoistClosure(p, startSpan, fnTy, session, chunkPool, embedPool, idents)
+    }
+  }
   if (isAtFileScope) {
     try C.emitDiag(p, DiagCode.ClosureAtFileScope, startSpan)
   }
@@ -2364,6 +2467,7 @@ fn parsePrimaryIdentTemplateEnv(
     TemplateEnvKind.Function | TemplateEnvKind.Object => {
       if (bKind == TemplateEnvKind.Object && p.silkEnabled) {
         const sessCv = session.findFileDeclConstVal(bDeclId)
+        if let .Some(id) = try importedAddressConst(p, bDeclId, sessCv, idIdent, bTy, sp, session) { return .Ok(id) }
         if (sessCv != NO_CONST) {
           try p.typed.addExtraIdentRead(idIdent)
           var svEx = TT.makeExpr(ExprKind.StaticVal, bTy, sp)
@@ -2458,6 +2562,9 @@ fn parsePrimaryIdentScopeRec(
   var ceValIdx = C.getConstexprValIdx(p, session, idIdent, rec.scopeDepth == 0 ? NO_DECL : rec.declId)
   if (ceValIdx == NO_CONST && rec.scopeDepth == 0 && rec.kind == DeclKind.Object) {
     ceValIdx = session.findFileDeclConstVal(rec.declId)
+  }
+  if (rec.kind == DeclKind.Object && rec.scopeDepth == 0 && p.silkEnabled) {
+    if let .Some(id) = try importedAddressConst(p, rec.declId, ceValIdx, idIdent, recTy, sp, session) { return .Ok(id) }
   }
   if (ceValIdx != NO_CONST && rec.kind == DeclKind.Object && rec.scopeDepth == 0 && p.silkEnabled) {
     try p.typed.addExtraIdentRead(idIdent)
@@ -3810,6 +3917,10 @@ fn evalTypeQuerySingleArg(
   }
   if (sameBytes(pred, "variantCount")) {
     const szTy = session.types.sizeType(&p.target)
+    // A type parameter that call-site inference has not resolved yet stands in for any enum.
+    if (Slices.isSilkInferTVarTag(&session.types, uqb)) {
+      return .Ok(try C.makeSilkConstUIntExpr(p, 1, szTy, ExprKind.IntLit, endSp, session))
+    }
     if (uqb.isValid() && session.types.node(uqb).kind == TypeKind.Tag) {
       const rec = session.types.tagRecord(session.types.node(uqb).tag)
       if (rec.isComplete && (rec.kind == TypeTagKind.Enum || rec.isTaggedEnum)) {
@@ -3894,6 +4005,42 @@ fn parseTypeQuerySizeOfVal(
   return .Ok(try C.makeSilkConstUIntExpr(p, sz, sizeTy, ExprKind.IntLit, endSp, session))
 }
 
+/// `Type.variantsIn<E>(f)`: the variants of enum `E` that the closure behind function pointer `f`
+/// builds, in declaration order. `Type.isTraced<E>(f)`: whether that list is complete. Both read
+/// the closure's body during compile-time evaluation (`S12e`).
+fn parseTypeQueryFnVariants(
+  p: &mut Parser,
+  isTraced: bool,
+  baseSpan: Span,
+  fullSp: Span,
+  args: &[TypeId],
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  _ = try C.expectPunct(p, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+  const fId = try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents)
+  const rp = try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+  const span = Span.merge(baseSpan, Span.fromToken(rp))
+  const target = args.len == 1 ? session.types.unqualified(session.types.unbrandValue(args[0])) : TypeId.invalid()
+  const tagTy = target.isValid() ? (try Slices.materializeTagOfEnum(target, &mut session.types, &p.target)) : TypeId.invalid()
+  const fnTy = session.types.unbrandValue(p.typed.getExpr(fId).ty)
+  const isFn = fnTy.isValid() && session.types.node(fnTy).kind == TypeKind.Pointer
+    && session.types.isFunction(session.types.unbrandValue(session.types.node(fnTy).inner))
+  if (!tagTy.isValid() || !isFn) {
+    if (p.typed.getExpr(fId).kind != ExprKind.Error) { try C.emitDiag(p, DiagCode.InvalidCompileQuery, span) }
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.boolType(), span)))
+  }
+  try p.typed.extraTypeReads.push(target)
+  const ty = isTraced ? session.types.boolType() : try Slices.materializeSliceType(tagTy, true, &mut session.types, &p.target)
+  var ex = TT.makeExpr(ExprKind.FnVariants, ty, span)
+  ex.lhs = fId
+  ex.rhs = target.index
+  ex.extra = isTraced ? 1 : 0
+  return .Ok(try p.typed.addExpr(ex))
+}
+
 pub fn parseSilkTypeQuery(
   p: &mut Parser,
   baseSpan: Span,
@@ -3941,6 +4088,9 @@ pub fn parseSilkTypeQuery(
     },
   }
 
+  if (sameBytes(pred, "variantsIn") || sameBytes(pred, "isTraced")) {
+    return parseTypeQueryFnVariants(p, sameBytes(pred, "isTraced"), baseSpan, fullSp, args.asSlice(), session, chunkPool, embedPool, idents)
+  }
   if (sameBytes(pred, "fieldName") || sameBytes(pred, "variantName")) {
     return parseTypeQueryNameTable(p, sameBytes(pred, "fieldName"), baseSpan, fullSp, args.asSlice(), session, chunkPool, embedPool, idents)
   }
@@ -4404,6 +4554,13 @@ fn tryParsePrimarySilkBracedLit(
   var isBracedTarget = en.kind == TypeKind.Array
   if (en.kind == TypeKind.Tag) {
     const tr = session.types.tagRecord(en.tag)
+    // `{}` is the zero value of an enum too, its first variant.
+    if (tr.kind == TypeTagKind.Enum) {
+      const cp = TokenStream.save(&p.stream)
+      _ = try C.next(p, chunkPool, embedPool, idents)
+      isBracedTarget = isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_RBRACE)
+      TokenStream.restore(&mut p.stream, cp)
+    }
     if ((tr.kind == TypeTagKind.Struct || tr.kind == TypeTagKind.Union)
       && !tr.isTaggedEnum
       && !Slices.isSliceFatPtrType(&session.types, expUnq)
@@ -4414,7 +4571,9 @@ fn tryParsePrimarySilkBracedLit(
       isBracedTarget = true
     }
   }
-  if (!isBracedTarget) {
+  // A read-only slice of constants, whose elements live as long as the program.
+  const isSlice = Slices.isSliceFatPtrType(&session.types, expUnq) && Slices.sliceIsConst(&session.types, expUnq)
+  if (!isBracedTarget && !isSlice) {
     return .Ok(.None)
   }
   const savedExpLit = p.expectedExprTy
@@ -4422,6 +4581,9 @@ fn tryParsePrimarySilkBracedLit(
   const initId = try Parser.parseInitializer(p, expUnq, false, false, session, chunkPool, embedPool, idents)
   p.expectedExprTy = savedExpLit
   const inNode = p.typed.getInit(initId)
+  if (isSlice && inNode.exprId != NO_EXPR) {
+    return .Ok(.Some(inNode.exprId))
+  }
   var ex = TT.makeExpr(ExprKind.CompoundLit, inNode.ty, inNode.span)
   ex.lhs = initId
   ex.isLvalue = true

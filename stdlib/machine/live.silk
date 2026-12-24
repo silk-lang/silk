@@ -1,0 +1,379 @@
+// Machines on the fiber runtime (`std.machine.live`).
+//
+// The chart says which tasks to run. `play` runs them: each becomes a fiber that calls one
+// `effect fn` and sends what comes back to the machine. A task that belongs to a state is
+// interrupted when the state is left, cleanup included, before the machine goes on.
+//
+// ```silk
+// effect fn office(job: Job) -> Option<Input> ? Runtime {
+//   match job {
+//     .Charge(amount) => { return .Some(run charge(amount)) },
+//     .Notify(text) => { run notify(text) },
+//   }
+//   return .None
+// }
+//
+// const inbox = try Inbox<Input>.new(a, 64)
+// var shop = SHOP.start(a, {})
+// run live.play(&mut shop, &inbox, office)
+// ```
+//
+// Spawned actors have tasks and events of their own. `playAll` takes one worker for each kind of
+// task, and hands on what the machine emits and, when somebody inspects it, what happens:
+//
+// ```silk
+// run live.playAll(&mut shop, &inbox, {
+//   .workers = workers.asSlice(), .news = .Some(news.clone()), .seen = .None,
+// })
+// ```
+//
+// Time comes from the runtime, so tests on a `LocalScheduler` control it with `advanceMs`.
+import std.collections.vec { Vec }
+import std.machine { Actor, Ref, Seen }
+import std.machine.tree { FIRST, Tree }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { Layout, of }
+import std.runtime {
+  currentRuntimeRef, Fiber, forkLocalVoid, NoErr, Queue, Runtime, RuntimeError, RuntimeRef, Unit
+}
+
+pub enum Mail<E> {
+  Event(E),
+  /// What came of a task, or an event for a spawned actor.
+  Parcel(Parcel),
+}
+
+/// A value on the heap whose type only the receiver knows.
+pub owned struct Parcel {
+  pub alloc: AllocRef,
+  pub layout: Layout,
+  /// Null when a task ended without an event.
+  pub value: *void,
+  pub to: u64,
+  /// `Type.id` of the event.
+  pub kind: u64,
+  /// The task it answers, or 0.
+  pub id: u64,
+}
+
+impl Drop for Parcel {
+  fn drop(self: &mut Self) {
+    if (self.value == nullptr) { return }
+    unsafe { self.alloc.free(self.value, self.layout) }
+    self.value = nullptr
+  }
+}
+
+/// Events, states and tasks are Copy, so a parcel is a plain copy.
+pub fn pack<V>(a: AllocRef, value: V, to: u64, id: u64) -> Result<Parcel, RuntimeError> {
+  static if (!Type.isCopy<V>()) { @compileError("std.machine.live: events and tasks are Copy") }
+  const place = match a.alloc(of<V>()) { .Ok(p) => p, .Err(_) => { return .Err(.AllocFailed) } }
+  unsafe { *@cast<*V>(place) = value }
+  return .Ok({
+    .alloc = a, .layout = of<V>(), .value = place, .to = to, .kind = Type.id<V>(), .id = id
+  })
+}
+
+/// Does the tasks of one type.
+pub struct Worker {
+  pub tasks: u64,
+  pub layout: Layout,
+  pub work: *const void,
+  pub run: *effect fn(*const void, AllocRef, Parcel) -> Parcel ? Runtime,
+}
+
+/// The function that `work` points to is called with the task in the parcel.
+pub effect fn relay<E, T>(work: *const void, a: AllocRef, task: Parcel) -> Parcel ? Runtime {
+  const f = unsafe { @cast<*effect fn(T) -> Option<E> ? Runtime>(work) }
+  const order = unsafe { *@cast<*const T>(task.value) }
+  match run f(order) {
+    .Some(event) => {
+      match pack<E>(a, event, task.to, task.id) { .Ok(parcel) => { return parcel }, .Err(_) => {} }
+    },
+    .None => {},
+  }
+  return {
+    .alloc = a, .layout = of<E>(), .value = nullptr, .to = task.to, .kind = Type.id<E>(), .id = task.id
+  }
+}
+
+/// Makes a worker for `playAll` out of a function that does tasks of type `T`.
+pub fn worker<E, T>(work: *effect fn(T) -> Option<E> ? Runtime) -> Worker {
+  return {
+    .tasks = Type.id<T>(), .layout = of<T>(), .work = unsafe { @cast<*const void>(work) }, .run = relay<E, T>
+  }
+}
+
+/// What `playAll` needs to know. Everything but the workers is optional.
+pub owned struct Stage<'a, N> {
+  pub workers: &'a [Worker],
+  /// Receives what the machine emits. The machine waits while it is full.
+  pub news: Option<Queue<N>>,
+  /// Receives the record of an inspected machine.
+  pub seen: Option<Queue<Seen>>,
+}
+
+/// Where a machine that is being played receives its events. Clones share one queue, so any fiber
+/// can hold one.
+pub owned struct Inbox<E> {
+  pub mail: Queue<Mail<E>>,
+}
+
+impl<E> Inbox<E> {
+  pub fn new(a: AllocRef, capacity: usize) -> Result<Self, RuntimeError> {
+    return .Ok({ .mail = try Queue<Mail<E>>.new(a, capacity) })
+  }
+
+  pub fn clone(self: &Self) -> Self { return { .mail = self.mail.clone() } }
+
+  /// Waits while the inbox is full.
+  pub effect fn send(self: &Self, event: E) -> Result<bool, RuntimeError> ? Runtime {
+    return run self.mail.offer(.Event(event))
+  }
+
+  /// The same for an actor that the machine spawned.
+  pub effect fn sendTo<X>(self: &Self, to: Ref<X>, event: X) -> Result<bool, RuntimeError> ? Runtime {
+    return run self.mail.offer(.Parcel(try pack<X>(Runtime.allocator(), event, to.id, 0)))
+  }
+
+  /// No more events. `play` handles what is already there and returns.
+  pub fn close(self: &Self) { self.mail.close() }
+}
+
+pub owned struct Running {
+  pub actor: u64,
+  /// The number of a state's task, or 0.
+  pub id: u64,
+  pub fiber: Fiber<Unit, NoErr>,
+}
+
+/// The fibers of one machine. Whatever still runs when it goes away is interrupted.
+pub owned struct Crew {
+  pub runtime: RuntimeRef,
+  pub fibers: Vec<Running>,
+}
+
+impl Crew {
+  /// Takes the fiber of a state's task out.
+  pub fn remove(self: &mut Self, actor: u64, id: u64) -> Option<Running> {
+    for (var i = 0usize; i < self.fibers.len(); i++) {
+      if (self.fibers.asSlice()[i].id == id && self.fibers.asSlice()[i].actor == actor) { return self.fibers.remove(i) }
+    }
+    return .None
+  }
+
+  /// Forgets the fibers that are done.
+  pub fn sweep(self: &mut Self) {
+    for (var i = self.fibers.len(); i > 0; i--) {
+      if (self.fibers.asSlice()[i - 1].fiber.isDone()) { _ = self.fibers.remove(i - 1) }
+    }
+  }
+}
+
+impl Drop for Crew {
+  fn drop(self: &mut Self) {
+    for (var i = 0usize; i < self.fibers.len(); i++) {
+      const fiber = &self.fibers.asSlice()[i].fiber
+      if (!fiber.isDone()) { self.runtime.interruptRaw(fiber.id().id) }
+    }
+  }
+}
+
+pub effect fn perform<E>(worker: Worker, task: Parcel, inbox: Inbox<E>) ? Runtime {
+  const f = worker.run
+  const answer = run f(worker.work, Runtime.allocator(), task)
+  _ = run inbox.mail.offer(.Parcel(answer))
+}
+
+/// Hands a parcel to the actor it is for.
+pub fn deliver<S, E, C, T, N>(actor: &mut Actor<S, E, C, T, N>, parcel: &Parcel) {
+  if (parcel.value == nullptr) { return }
+  if (parcel.to == FIRST) {
+    if (parcel.kind != Type.id<E>()) { return }
+    const event = unsafe { *@cast<*const E>(parcel.value) }
+    _ = parcel.id == 0 ? actor.send(event) : actor.complete(parcel.id, event)
+    return
+  }
+  const tree = actor.tree()
+  if (tree == nullptr) { return }
+  unsafe {
+    const at = (*tree).find(parcel.to)
+    if (at < 0) { return }
+    const m = &(*tree).members.asSlice()[@cast<usize>(at)]
+    if (m.isOver || m.events != parcel.kind) { return }
+    const to = m.actor
+    const complete = m.deeds.complete
+    complete(to, parcel.id, parcel.value)
+  }
+}
+
+pub effect fn cancel(crew: &mut Crew, actor: u64, id: u64) ? Runtime {
+  match crew.remove(actor, id) { .Some(task) => { _ = run task.fiber.interrupt() }, .None => {} }
+}
+
+/// Starts the fiber for a task. False when no worker does tasks of its type.
+pub effect fn hireFor<E>(crew: &mut Crew, workers: &[Worker], task: Parcel, inbox: &Inbox<E>) -> bool ? Runtime {
+  for (var i = 0usize; i < workers.len; i++) {
+    if (workers[i].tasks != task.kind) { continue }
+    const who = task.to
+    const id = task.id
+    var a = Runtime.allocator()
+    const fiber = run forkLocalVoid(Effect.alloc(&mut a, perform<E>(workers[i], task, inbox.clone())))
+    _ = crew.fibers.push({ .actor = who, .id = id, .fiber = fiber })
+    return true
+  }
+  return false
+}
+
+pub effect fn hire<E, T>(crew: &mut Crew, workers: &[Worker], task: T, id: u64, inbox: &Inbox<E>) -> bool ? Runtime {
+  match pack<T>(Runtime.allocator(), task, FIRST, id) {
+    .Ok(parcel) => { return run hireFor<E>(crew, workers, parcel, inbox) },
+    .Err(_) => { return false },
+  }
+}
+
+/// The same for every spawned actor.
+pub effect fn hireAll<E>(crew: &mut Crew, tree: *Tree, workers: &[Worker], inbox: &Inbox<E>) ? Runtime {
+  for (var i = 1usize; i < unsafe { (*tree).members.len() }; i++) {
+    const m = unsafe { &(*tree).members.asSlice()[i] }
+    const actor = m.actor
+    const who = m.id
+    const tasks = m.tasks
+    const take = m.deeds.take
+    var layout = of<u64>()
+    var isKnown = false
+    for (var k = 0usize; k < workers.len; k++) {
+      if (workers[k].tasks == tasks) {
+        layout = workers[k].layout
+        isKnown = true
+      }
+    }
+    while (true) {
+      var parcel: Parcel = {
+        .alloc = Runtime.allocator(), .layout = layout, .value = nullptr, .to = who, .kind = tasks, .id = 0
+      }
+      if (isKnown) {
+        match parcel.alloc.alloc(layout) { .Ok(p) => { parcel.value = p }, .Err(_) => {} }
+      }
+      match take(actor, parcel.value) {
+        .Nothing => { break },
+        .Skip => { continue },
+        .Stop(id) => {
+          run cancel(crew, who, id)
+          continue
+        },
+        .Start(id) => { parcel.id = id },
+        .Perform => {},
+      }
+      const isHired = isKnown && parcel.value != nullptr ? run hireFor<E>(crew, workers, parcel, inbox) : false
+      if (!isHired) { unsafe { (*tree).fail(who, .NoWorker) } }
+    }
+  }
+}
+
+/// Runs a machine until it is done, fails or is stopped, or until its inbox is closed. The actor
+/// stays with the caller, who can read, save or play it again afterwards.
+///
+/// Tasks from `perform` always finish, also after the machine does. Tasks from `invoke` end with
+/// their state.
+///
+/// Actors it spawns run along. If they have tasks of another type, use `playAll`.
+pub effect fn play<S, E, C, T, N>(
+  actor: &mut Actor<S, E, C, T, N>,
+  inbox: &Inbox<E>,
+  work: *effect fn(T) -> Option<E> ? Runtime,
+) ? Runtime {
+  const only: [1]Worker = { worker<E, T>(work) }
+  run playAll(actor, inbox, { .workers = &only, .news = .None, .seen = .None })
+}
+
+/// Like `play`, with a worker for each type of task in the tree of actors.
+pub effect fn playAll<'a, S, E, C, T, N>(
+  actor: &mut Actor<S, E, C, T, N>,
+  inbox: &Inbox<E>,
+  stage: Stage<'a, N>,
+) ? Runtime {
+  var crew: Crew = {
+    .runtime = run currentRuntimeRef(), .fibers = Vec<Running>.new(Runtime.allocator())
+  }
+  const began = Runtime.nowMs()
+  const clock = actor.clock()
+  while (true) {
+    actor.advanceTo(clock + (Runtime.nowMs() - began) * 1000000)
+    while (true) {
+      match actor.nextAction() {
+        .Some(action) => {
+          match action {
+            .Stop(id) => { run cancel(&mut crew, FIRST, id) },
+            .Start { id, task } => {
+              const hired = run hire<E, T>(&mut crew, stage.workers, task, id, inbox)
+              if (!hired) { actor.fail(.NoWorker) }
+            },
+            .Perform(task) => {
+              const hired = run hire<E, T>(&mut crew, stage.workers, task, 0, inbox)
+              if (!hired) { actor.fail(.NoWorker) }
+            },
+            .Emit(news) => {
+              match &stage.news { .Some(queue) => { _ = run queue.offer(news) }, .None => {} }
+            },
+          }
+        },
+        .None => { break },
+      }
+    }
+    const tree = actor.tree()
+    if (tree != nullptr) { run hireAll<E>(&mut crew, tree, stage.workers, inbox) }
+    match &stage.seen {
+      .Some(queue) => { while let .Some(seen) = actor.nextSeen() { _ = run queue.offer(seen) } },
+      .None => {},
+    }
+    crew.sweep()
+    const isRunning = match actor.status() { .Running => true, _ => false }
+    if (!isRunning) { break }
+    var next: Option<Mail<E>> = .None
+    match actor.nextDeadline() {
+      .Some(at) => {
+        const due = began + (at - clock + 999999) / 1000000
+        const now = Runtime.nowMs()
+        match run inbox.mail.takeFor(due > now ? due - now : 0) {
+          .Ok(mail) => { next = mail },
+          .Err(_) => { break },
+        }
+      },
+      .None => {
+        match run inbox.mail.take() {
+          .Ok(mail) => { next = .Some(mail) },
+          .Err(_) => { break },
+        }
+      },
+    }
+    actor.advanceTo(clock + (Runtime.nowMs() - began) * 1000000)
+    match next {
+      .Some(mail) => {
+        match mail {
+          .Event(event) => { _ = actor.send(event) },
+          .Parcel(parcel) => { deliver<S, E, C, T, N>(actor, &parcel) },
+        }
+      },
+      .None => {},
+    }
+  }
+  // Results nobody waits for any more must not block the tasks that report them.
+  while (true) {
+    crew.sweep()
+    var left = 0
+    for (var i = 0usize; i < crew.fibers.len(); i++) {
+      if (crew.fibers.asSlice()[i].id == 0) { left++ }
+    }
+    if (left == 0) { break }
+    match run inbox.mail.take() { .Ok(_) => {}, .Err(_) => { break } }
+  }
+  while (true) {
+    match crew.fibers.pop() {
+      .Some(task) => {
+        if (task.id == 0) { _ = run task.fiber.await() } else { _ = run task.fiber.interrupt() }
+      },
+      .None => { break },
+    }
+  }
+}

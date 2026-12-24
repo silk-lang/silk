@@ -1,0 +1,344 @@
+// The actors that belong to one another: the first one, everything it spawned, and everything
+// those spawned.
+//
+// Each actor has its own types, so the tree knows them as pointers and a table of functions
+// (`Deeds`) made where the types were known. It delivers what they send each other, in the order it
+// was sent, and keeps the record of what happened when someone inspects them.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.machine.record { Fault, SnapshotError, Status }
+import std.hash { Hash128 }
+import std.mem.allocator { AllocRef, createInit, destroy }
+
+/// The first actor of a tree. `start` made it, and nobody spawned it.
+pub const FIRST: u64 = 0
+/// No actor has this id.
+pub const NOBODY: u64 = ~0u64
+/// No timer is set.
+pub const NEVER: u64 = ~0u64
+
+/// What `take` found to do. A task was copied to the place given, unless that is null.
+pub enum Work {
+  Nothing,
+  Perform,
+  Start(u64),
+  Stop(u64),
+  /// Something was told to nobody in particular, and dropped.
+  Skip,
+}
+
+/// What became of an event.
+pub enum Outcome {
+  Ignored,
+  Rejected(str),
+  /// Sent from inside a step. It is handled when the step is over.
+  Queued,
+  Stayed,
+  Moved,
+}
+
+/// One thing that happened in an actor.
+pub enum What {
+  /// The actor exists. The text is the id of its machine and `parent` the actor that spawned it.
+  Started { parent: u64 },
+  /// An event is about to be handled. `from` is the actor that sent it, which can be the same one,
+  /// or `NOBODY` when it came from outside.
+  Received { from: u64 },
+  /// What came of it.
+  Answered(Outcome),
+  /// A timer of a state went off. The text is the state.
+  Elapsed,
+  Left,
+  Entered,
+  /// The data of a state was replaced.
+  Updated,
+  /// An event is on its way to another actor.
+  Sent { to: u64 },
+  /// A task was handed out once, started with a state, or stopped with it.
+  Performed,
+  Invoked,
+  Cancelled,
+  Emitted,
+  Ended(Status),
+}
+
+/// An entry of the record that `inspect` turns on.
+pub owned struct Seen {
+  pub actor: u64,
+  /// The clock of the machine.
+  pub at: u64,
+  pub what: What,
+  /// The event, state, task or emitted value with its data, such as `Add(5)`.
+  pub text: ByteBuf,
+}
+
+/// What a tree can do with an actor without its types. The first argument is always the actor.
+pub struct Deeds {
+  /// The event, then the actor it is from.
+  pub mail: *fn(*void, *const void, u64) -> bool,
+  pub wake: *fn(*void, u64),
+  pub deadline: *fn(*void) -> u64,
+  pub fire: *fn(*void, u64),
+  pub status: *fn(*void) -> Status,
+  pub halt: *fn(*void),
+  pub fail: *fn(*void, Fault),
+  pub forget: *fn(*void, u64),
+  pub isIdle: *fn(*void) -> bool,
+  pub take: *fn(*void, *void) -> Work,
+  pub complete: *fn(*void, u64, *const void),
+  pub watch: *fn(*void),
+  pub save: *fn(*void, AllocRef, &mut ByteBuf) -> Result<Hash128, SnapshotError>,
+  /// Tells the parent how the actor ended. The second argument is the room, the third the id of
+  /// the parent.
+  pub close: *fn(&mut Tree, *void, u64),
+  pub free: *fn(AllocRef, *void),
+}
+
+pub owned struct Member {
+  pub id: u64,
+  pub parent: u64,
+  pub name: ByteBuf,
+  /// `Type.id` of the actor, its events and its tasks.
+  pub kind: u64,
+  pub events: u64,
+  pub tasks: u64,
+  pub actor: *void,
+  /// The allocation the actor lives in, next to what its parent wants to hear.
+  pub room: *void,
+  pub deeds: Deeds,
+  pub isOver: bool,
+}
+
+pub owned struct Tree {
+  pub alloc: AllocRef,
+  /// By id, which puts parents before the actors they spawned and the first actor first.
+  pub members: Vec<Member>,
+  /// Actors with something in their inbox, in the order it was sent.
+  pub ready: Vec<u64>,
+  pub lastId: u64,
+  pub clock: u64,
+  pub isBusy: bool,
+  pub isWatched: bool,
+  /// The record. New entries go to `seen`, `shown` holds older ones, the oldest last.
+  pub seen: Vec<Seen>,
+  pub shown: Vec<Seen>,
+  /// Actors that are over and may still have work to hand out.
+  pub over: usize,
+}
+
+impl Tree {
+  pub fn new(a: AllocRef) -> Self {
+    return {
+      .alloc = a, .members = Vec<Member>.new(a), .ready = Vec<u64>.new(a), .lastId = 0, .clock = 0,
+      .isBusy = false, .isWatched = false, .seen = Vec<Seen>.new(a), .shown = Vec<Seen>.new(a), .over = 0,
+    }
+  }
+
+  /// Where an actor is in `members`, or -1.
+  pub fn find(self: &Self, id: u64) -> i64 {
+    var low = 0usize
+    var high = self.members.len()
+    while (low < high) {
+      const mid = (low + high) / 2
+      const at = self.members.asSlice()[mid].id
+      if (at == id) { return @cast<i64>(mid) }
+      if (at < id) { low = mid + 1 } else { high = mid }
+    }
+    return -1
+  }
+
+  /// The running actor with this name.
+  pub fn named(self: &Self, name: str) -> i64 {
+    if (name.len == 0) { return -1 }
+    for (var i = 0usize; i < self.members.len(); i++) {
+      const m = &self.members.asSlice()[i]
+      if (!m.isOver && m.name.eqStr(name)) { return @cast<i64>(i) }
+    }
+    return -1
+  }
+
+  /// Puts an event into an inbox. False when the actor is gone or takes other events.
+  pub fn mail(self: &mut Self, to: u64, from: u64, events: u64, event: *const void) -> bool {
+    const at = self.find(to)
+    if (at < 0) { return false }
+    const m = &self.members.asSlice()[@cast<usize>(at)]
+    if (m.isOver || m.events != events) { return false }
+    const actor = m.actor
+    const put = m.deeds.mail
+    return put(actor, event, from)
+  }
+
+  /// Takes the oldest entry out of the record.
+  pub fn nextSeen(self: &mut Self) -> Option<Seen> {
+    if (self.shown.isEmpty()) {
+      while let .Some(seen) = self.seen.pop() {
+        match self.shown.push(seen) { .Ok(_) => {}, .Err(_) => { return .None } }
+      }
+    }
+    return self.shown.pop()
+  }
+
+  /// Lets every actor handle what it was sent, until all of them rest.
+  pub fn settle(self: &mut Self) {
+    if (self.isBusy) { return }
+    self.isBusy = true
+    while (true) {
+      match self.ready.remove(0) {
+        .Some(id) => {
+          const at = self.find(id)
+          if (at < 0) { continue }
+          const m = &self.members.asSlice()[@cast<usize>(at)]
+          if (m.isOver) { continue }
+          const actor = m.actor
+          const wake = m.deeds.wake
+          wake(actor, self.clock)
+          self.review(id)
+        },
+        .None => { break },
+      }
+    }
+    self.isBusy = false
+  }
+
+  /// Tells the parent when an actor has ended.
+  pub fn review(self: &mut Self, id: u64) {
+    const at = self.find(id)
+    if (at < 0 || id == FIRST) { return }
+    const m = &mut self.members.asMutSlice()[@cast<usize>(at)]
+    const status = m.deeds.status
+    if (m.isOver || match status(m.actor) { .Running => true, _ => false }) { return }
+    m.isOver = true
+    self.over++
+    const parent = m.parent
+    const room = m.room
+    const close = m.deeds.close
+    close(self, room, parent)
+    self.leave(parent, id)
+  }
+
+  /// Makes a spawned actor fail from outside.
+  pub fn fail(self: &mut Self, id: u64, why: Fault) {
+    const at = self.find(id)
+    if (at < 0) { return }
+    const m = &self.members.asSlice()[@cast<usize>(at)]
+    if (m.isOver) { return }
+    const actor = m.actor
+    const fail = m.deeds.fail
+    fail(actor, why)
+    self.settle()
+  }
+
+  /// Stops an actor its parent has no more use for. Its exit functions still run.
+  pub fn dismiss(self: &mut Self, id: u64) -> bool {
+    const at = self.find(id)
+    if (at < 0 || id == FIRST) { return false }
+    const m = &mut self.members.asMutSlice()[@cast<usize>(at)]
+    if (m.isOver) { return false }
+    m.isOver = true
+    self.over++
+    const parent = m.parent
+    const actor = m.actor
+    const halt = m.deeds.halt
+    halt(actor)
+    self.leave(parent, id)
+    return true
+  }
+
+  fn leave(self: &mut Self, parent: u64, id: u64) {
+    const at = self.find(parent)
+    if (at < 0) { return }
+    const m = &self.members.asSlice()[@cast<usize>(at)]
+    const actor = m.actor
+    const forget = m.deeds.forget
+    forget(actor, id)
+  }
+
+  /// Frees the actors that are over and have handed out all their work. Nothing may be running.
+  pub fn sweep(self: &mut Self) {
+    if (self.isBusy || self.over == 0) { return }
+    for (var i = self.members.len(); i > 1; i--) {
+      const m = &self.members.asSlice()[i - 1]
+      const actor = m.actor
+      const isIdle = m.deeds.isIdle
+      if (!m.isOver || !isIdle(actor)) { continue }
+      const room = m.room
+      const free = m.deeds.free
+      _ = self.members.remove(i - 1)
+      self.over--
+      free(self.alloc, room)
+    }
+  }
+
+  /// The actor whose timer is due first, as an index. The first actor is left out.
+  pub fn soonest(self: &Self) -> i64 {
+    var best = NEVER
+    var who = -1i64
+    for (var i = 1usize; i < self.members.len(); i++) {
+      const at = self.deadline(i)
+      if (at < best) {
+        best = at
+        who = @cast<i64>(i)
+      }
+    }
+    return who
+  }
+
+  pub fn deadline(self: &Self, index: usize) -> u64 {
+    const m = &self.members.asSlice()[index]
+    if (m.isOver) { return NEVER }
+    const deadline = m.deeds.deadline
+    return deadline(m.actor)
+  }
+
+  /// Throws away everything the spawned actors want done.
+  pub fn dropWork(self: &mut Self) {
+    for (var i = 1usize; i < self.members.len(); i++) {
+      const m = &self.members.asSlice()[i]
+      const actor = m.actor
+      const take = m.deeds.take
+      while (match take(actor, nullptr) { .Nothing => false, _ => true }) {}
+    }
+  }
+
+  /// Ids only grow, except when a snapshot brings them back.
+  pub fn add(self: &mut Self, member: Member) -> bool {
+    var at = self.members.len()
+    while (at > 0 && self.members.asSlice()[at - 1].id > member.id) { at-- }
+    return match self.members.insert(at, member) { .Ok(_) => true, .Err(_) => false }
+  }
+}
+
+impl Drop for Tree {
+  fn drop(self: &mut Self) {
+    // Actors spawned last go first, like their parents would have let them go.
+    for (var i = self.members.len(); i > 1; i--) {
+      const m = &self.members.asSlice()[i - 1]
+      const room = m.room
+      const free = m.deeds.free
+      free(self.alloc, room)
+    }
+  }
+}
+
+/// An actor's place in its tree. The first actor owns the tree.
+pub owned struct Home {
+  pub tree: *Tree,
+  pub id: u64,
+}
+
+impl Drop for Home {
+  fn drop(self: &mut Self) {
+    if (self.tree == nullptr || self.id != FIRST) { return }
+    unsafe {
+      var a = (*self.tree).alloc
+      destroy<Tree>(&mut a, self.tree)
+    }
+    self.tree = nullptr
+  }
+}
+
+/// A new tree, or null without memory.
+pub fn plant(a: AllocRef) -> *Tree {
+  var heap = a
+  return match createInit<Tree>(&mut heap, Tree.new(a)) { .Ok(p) => p, .Err(_) => nullptr }
+}
