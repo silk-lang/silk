@@ -87,7 +87,7 @@ For older servers choose `service.listLegacy(&mut client, protocol)` explicitly.
 
 ## Fetch a pack over HTTPS
 
-The following read-only example fetches one commit at the remote HEAD. Link OpenSSL 3 with `-lssl -lcrypto` for HTTPS. A plain HTTP pool works for local test servers.
+The following read-only example fetches one commit at the remote HEAD. Link the libcrypto of OpenSSL 3 with `-lcrypto` for HTTPS. A plain HTTP pool works for local test servers.
 
 ```vel
 import std.git.smart_http { Service }
