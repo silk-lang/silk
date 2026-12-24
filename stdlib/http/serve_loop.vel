@@ -3,20 +3,23 @@
 // is collected in a buffer that all connections share. Only a connection with
 // an unfinished message or an unread response has buffers of its own.
 //
-// A connection that has something to do waits in one of two queues: one for
-// those that are not open yet, whose handshakes are slow to compute, and one for
-// all others. It is served in the order of arrival, for TURN_MS at most, and
-// goes to the back if there is more. Once it is open, its first request joins
-// the second queue. If both have entries, each gets half of the time. The
-// poller is asked every POLL_MS. So a wait depends on how many others are ready,
-// and not on how much they want or how often they come back.
+// A connection that has something to do waits in one of two queues: one for new
+// connections, and one for all others. It is served in the order of arrival, for
+// about TURN_MS at most, and goes to the back if there is more. A connection is
+// new until the head of its first request is there, or with TLS until its
+// handshake is complete. If both queues have entries, each gets half of the
+// time, and new connections that have waited longer than the others get three
+// quarters. So neither new connections nor established ones can crowd out the
+// others, whatever their number and however long their requests take. The poller
+// is asked every POLL_MS. So a wait depends on how many others are ready, and
+// not on how much they want or how often they come back.
 import std.http.head as head { Head, Header, HttpError }
 import std.http.message as message
 import std.http.server as server { expectsContinue, reject }
 import std.http.serve_http1 as http1 { Chunks, Reply }
 import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, LINGER_MS, Lists, Session, Standing, Wire }
-import std.http.serve_poll { BATCH, Event, Poller, Stop }
+import std.http.serve_poll { BATCH, EPOLL, Event, Poller, Stop }
 import std.http.serve_rings { NONE, Rings }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
 import std.http.websocket { Opcode, Role, Sender, WebSocketError }
@@ -40,16 +43,16 @@ pub const OUTPUT: usize = 65536
 pub const STAGED: usize = 1048576
 // Further looks for events before replies are sent.
 pub const GATHER: usize = 3
-// Reads for one connection before the others have a turn. The time for that is
-// limited as well.
+// Reads for one connection before the others have a turn. A read from a TLS
+// connection gets a quarter as much. The time for that is limited as well.
 pub const TURNS: usize = 16
 // How long the poller is not asked while connections wait for their turn.
 pub const POLL_MS: u64 = 4
 // Connections served between two looks at the clock, unless they take long.
 pub const STRIDE: usize = 8
-// While this many first requests or handshakes wait for a turn, more connections
-// stay in the listener. So a flood of them delays the others by as many turns at
-// most.
+// While this many connections wait for their first turn, more stay in the
+// listener, where they cost nothing. New ones have a share of the time, so these
+// turns come soon.
 pub const ADMIT: usize = 128
 pub const LINGER_BYTES: usize = 1048576
 // The rest after an accept failure such as running out of descriptors.
@@ -104,8 +107,12 @@ pub owned struct Conn<T> {
   settled: bool,
   // The poller knows the socket.
   watched: bool,
-  // Its first request had no turn yet.
+  // Had no turn yet.
   fresh: bool,
+  // Waits among the new ones as long as it has no complete head.
+  young: bool,
+  // When it last joined a queue.
+  queuedAt: u64,
   // input holds requests that were not looked at yet.
   more: bool,
   // Drop the connection once all output is sent.
@@ -201,18 +208,21 @@ pub owned struct Loop<'a, T> {
   // No deadline is earlier than this.
   _nearest: u64,
   _live: usize,
-  // Those of them whose first request had no turn yet.
+  // Those of them that had no turn yet.
   _fresh: usize,
   _slots: Rings,
   // Has used up its turn. It goes to the back once the events that came in the
   // meantime are queued.
   _again: usize,
-  // By how much the established connections had more time than the others
-  // while both waited, in milliseconds.
+  // By how much the established connections had more than their share of the
+  // time while both waited, in thirds of a millisecond.
   _lead: i64,
   // For each queue, how many of its connections are served before the next look
   // at the clock.
   _strides: [2]usize,
+  // The end of the time that was charged to a queue.
+  _chargedAt: u64,
+  // Also has the time of the last look at the clock.
   _turn: Turn,
   // Input is kept for a later turn.
   _holding: bool,
@@ -229,7 +239,6 @@ pub owned struct Loop<'a, T> {
   _receivers: Vec<Range>,
   // Handshakes in progress, oldest first.
   _handshakes: Rings,
-  _now: u64,
   _polledAt: u64,
   // Everything that had arrived by then has been queued.
   _heard: u64,
@@ -371,13 +380,13 @@ impl<'a, T: Transport> Loop<'a, T> {
         if (self._staged.len() != 0) self.sendStaged()
         if (self._draining) {
         if (self._admitUntil != 0) self.admitRest(open)
-          if ((self._live == 0 && self._admitUntil == 0) || self._now >= self._drainUntil) {
+          if ((self._live == 0 && self._admitUntil == 0) || self._turn.now >= self._drainUntil) {
           for (i: usize = 0; i < self._conns.len(); i++) {
             if (self._conns.asSlice()[i].phase != Phase.Free) self.release(i)
           }
           return true
         }
-      } else if (!self._listening && self._now >= self._acceptAt && self._live < self._options.maxConnections) {
+      } else if (!self._listening && self._turn.now >= self._acceptAt && self._live < self._options.maxConnections) {
         _ := self.listen()
       }
     }
@@ -392,7 +401,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Queue every connection with an event. Waits for one only if nothing else
   // is to be done. Returns the number of events.
   fn collect(self: &mut Self, open: fn(TcpStream) -> Option<T>, first: bool) -> usize {
-    before := self._now
+    before := self._turn.now
     // Without a queue the first connections can go ahead without waiting in one,
     // as long as they are quick. A single batch will do, and its data stays in
     // the processor cache.
@@ -400,10 +409,11 @@ impl<'a, T: Transport> Loop<'a, T> {
     quick := whole || self._strides[READY] != STRIDE ? 0usize : STRIDE
     n := self._poller.wait(first ? self.patience() : 0)
     if (first) {
-      self._now = os.monotonicNowMs()
-      if (self._options.date && self._now >= self._dateUntil) {
+      self._turn.look()
+      self._chargedAt = self._turn.now
+      if (self._options.date && self._turn.now >= self._dateUntil) {
         dateField(&mut self._date, wall.unixNowSecs())
-        self._dateUntil = self._now + 500
+        self._dateUntil = self._turn.now + 500
       }
     }
     total := n
@@ -424,7 +434,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         self.serve(at)
         quick--
         if (quick != 0) continue
-          self.charge(false)
+          self.charge(false, false)
         quick = self._strides[READY] == STRIDE ? STRIDE : 0usize
       }
       // The poller reports a socket again only after all others.
@@ -436,7 +446,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         n = self._poller.wait(0)
       total += n
     }
-    self._polledAt = self._now
+    self._polledAt = self._turn.now
     if (self._again != NONE) {
       i := self._again
       self._again = NONE
@@ -449,17 +459,19 @@ impl<'a, T: Transport> Loop<'a, T> {
   // connection has used up its turn.
   fn work(self: &mut Self) {
     opening := false
+    older := false
     served: usize = 0
     while (true) {
       next := self._slots.counts[OPENING] != 0 && (self._slots.counts[READY] == 0 || self._lead > 0)
       if (next != opening && served != 0) {
-        self.charge(opening)
+        self.charge(opening, older)
         served = 0
       }
       opening = next
       i := self._slots.front(opening ? OPENING : READY)
       if (i == NONE) return
-        self._slots.remove(i)
+        older = opening && self.waitsLonger(i)
+      self._slots.remove(i)
       if (self._conns.asSlice()[i].greedy) {
         // Finished replies do not wait for it.
         self._conns.asMutSlice()[i].greedy = false
@@ -467,23 +479,31 @@ impl<'a, T: Transport> Loop<'a, T> {
       }
       self.serve(i)
       served++
-      if (served < self._strides[opening ? OPENING : READY] && self._again == NONE) continue
+      if (served < self._strides[opening ? OPENING : READY] && self._again == NONE && self._turn.now == self._chargedAt) continue
         served = 0
-      self.charge(opening)
-      if (self._again != NONE || self._now - self._polledAt >= POLL_MS) return
+      self.charge(opening, older)
+      if (self._again != NONE || self._turn.now - self._polledAt >= POLL_MS) return
     }
   }
 
+  // Whether a new connection came before the next established one.
+  fn waitsLonger(self: &Self, i: usize) -> bool {
+    next := self._slots.front(READY)
+    return next != NONE && self._conns.asSlice()[i].queuedAt < self._conns.asSlice()[next].queuedAt
+  }
+
   // Charge the time since the last look at the clock to one of the queues. One
-  // that is empty saves nothing for later.
-  fn charge(self: &mut Self, opening: bool) {
-    before := self._now
-    self._now = os.monotonicNowMs()
-    spent := self._now - before
+  // that is empty saves nothing for later. New connections that are older than
+  // the others pay a third.
+  fn charge(self: &mut Self, opening: bool, older: bool) {
+    self._turn.look()
+    spent := self._turn.now - self._chargedAt
+    self._chargedAt = self._turn.now
     // Finished replies do not wait for slow handlers.
     if (spent != 0) self.sendStaged()
       self._strides[opening ? OPENING : READY] = spent == 0 ? STRIDE : 1usize
-    self._lead += opening ? -@cast<i64>(spent) : @cast<i64>(spent)
+    time := @cast<i64>(spent)
+    self._lead += !opening ? 3 * time : older ? -time : -3 * time
     if (self._lead > 0 && self._slots.counts[OPENING] == 0) self._lead = 0
       if (self._lead < 0 && self._slots.counts[READY] == 0 && self._again == NONE) self._lead = 0
   }
@@ -501,9 +521,12 @@ impl<'a, T: Transport> Loop<'a, T> {
       self.end(i)
       return
     }
+    spent := self._turn.spent
+    // Deadlines begin now, and not before a handler that took long.
+    self._turn.check()
     self.schedule(i)
     conn := &mut self._conns.asMutSlice()[i]
-    again := self._turn.spent || conn.eager
+    again := spent || conn.eager
     if (conn.late) {
       conn.late = false
       if (self._deadlines.asSlice()[i] <= self._heard) {
@@ -535,7 +558,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     return true
   }
 
-  // Its first request had a turn, or has yet to arrive.
+  // It had its first turn.
   fn known(self: &mut Self, i: usize) {
     conn := &mut self._conns.asMutSlice()[i]
     if (conn.fresh) self._fresh--
@@ -543,8 +566,11 @@ impl<'a, T: Transport> Loop<'a, T> {
   }
 
   fn push(self: &mut Self, i: usize) {
-    ring := self._conns.asSlice()[i].phase == Phase.Opening ? OPENING : READY
-    if (!self._slots.has(ring, i)) self._slots.put(ring, i)
+    conn := &self._conns.asSlice()[i]
+    ring := conn.young && (conn.phase == Phase.Opening || conn.phase == Phase.Head) ? OPENING : READY
+    if (self._slots.has(ring, i)) return
+      self._conns.asMutSlice()[i].queuedAt = self._turn.now
+    self._slots.put(ring, i)
   }
 
   // Whether replies wait that take less time to send than to wake a peer.
@@ -557,7 +583,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn listen(self: &mut Self) -> bool {
     fd := self.listener().fd()
     self._listening = self._poller.listen(fd, LISTENER)
-    if (!self._listening) self._acceptAt = self._now + REST_MS
+    if (!self._listening) self._acceptAt = self._turn.now + REST_MS
       return self._listening
   }
 
@@ -578,17 +604,17 @@ impl<'a, T: Transport> Loop<'a, T> {
         if (self._drainUntil < until) until = self._drainUntil
     } else {
       if (!self._listening && self._live < self._options.maxConnections && self._acceptAt < until) until = self._acceptAt
-        if (self._stop.fd() < 0 && self._now + REST_MS < until) until = self._now + REST_MS
+        if (self._stop.fd() < 0 && self._turn.now + REST_MS < until) until = self._turn.now + REST_MS
     }
     if (until == NEVER) return -1
-      left := until > self._now ? until - self._now : 0
+      left := until > self._turn.now ? until - self._turn.now : 0
     return left > 1000000 ? 1000000 : @cast<i32>(left)
   }
 
   // True if more connections may be waiting.
   fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     failures: usize = 0
-    while (self._fresh < ADMIT && self._slots.counts[OPENING] < ADMIT) {
+    while (self._fresh < ADMIT) {
       if (self._live >= self._options.maxConnections) {
         self.pause(NEVER)
         return false
@@ -605,7 +631,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         .Err(_) => {
           failures++
           if (failures == 3) {
-            self.pause(self._now + REST_MS)
+            self.pause(self._turn.now + REST_MS)
             return false
           }
         },
@@ -628,6 +654,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._live++
     self._fresh++
     conn.fresh = true
+    conn.young = true
     conn.io = .Some(io)
     conn.phase = Phase.Opening
     conn.wait = Wait.Nothing
@@ -700,7 +727,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._deadlines.asMutSlice()[i] = NEVER
     self._live--
     // A descriptor and a slot are free again.
-    if (!self._listening) self._acceptAt = self._now
+    if (!self._listening) self._acceptAt = self._turn.now
   }
 
   // Release a connection outside of the calls that other connections make.
@@ -745,7 +772,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Judge the connections whose deadline has passed. This does not wait for
   // the queues, but has a limit of its own because many may be due at once.
   fn expire(self: &mut Self) {
-    started := self._now
+    started := self._turn.now
     nearest := NEVER
     judged: usize = 0
     for (i: usize = 0; i < self._deadlines.len(); i++) {
@@ -757,8 +784,8 @@ impl<'a, T: Transport> Loop<'a, T> {
             else self.end(i)
             judged++
           if ((judged & 7) == 0) {
-            self._now = os.monotonicNowMs()
-            if (self._now - started >= TURN_MS) {
+            self._turn.look()
+            if (self._turn.now - started >= TURN_MS) {
               // The rest is still due.
               self._nearest = started
               return
@@ -769,7 +796,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (self._deadlines.asSlice()[i] < nearest) nearest = self._deadlines.asSlice()[i]
     }
     // Look at most every 50 ms, however many deadlines are close together.
-    self._nearest = nearest < self._now + 50 ? self._now + 50 : nearest
+    self._nearest = nearest < self._turn.now + 50 ? self._turn.now + 50 : nearest
   }
 
   // Whether a connection may live on after its deadline. It has handled all
@@ -782,14 +809,15 @@ impl<'a, T: Transport> Loop<'a, T> {
       self._turn.spent = true
       if (!self.advance(i)) return false
         self.schedule(i)
-      return self._deadlines.asSlice()[i] > self._now
+      // Without output that waits, its next wait has only begun.
+      return !self._conns.asSlice()[i].blocked || self._deadlines.asSlice()[i] > self._turn.now
     }
     if (conn.wait != Wait.Streams && conn.wait != Wait.Idle) return false
       if (conn.phase == Phase.Http2) {
       io := match &mut conn.io { .Some(t) => t, .None => { return false }, }
       wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
       session := &mut conn.session.asMutSlice()[0]
-      return conn.wait == Wait.Idle ? session.rest(&mut wire, &self._options, self._now) : session.expire(&mut wire, &self._options, self._now)
+      return conn.wait == Wait.Idle ? session.rest(&mut wire, &self._options, self._turn.now) : session.expire(&mut wire, &self._options, self._turn.now)
     }
     if (conn.phase != Phase.Socket || conn.pinged) return false
       conn.pinged = true
@@ -803,16 +831,16 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn admitRest(self: &mut Self, open: fn(TcpStream) -> Option<T>) {
     more := self.accept(open)
     self.sendStaged()
-    self._now = os.monotonicNowMs()
-    if (more && self._now < self._admitUntil) return
+    self._turn.look()
+    if (more && self._turn.now < self._admitUntil) return
       self._admitUntil = 0
     if let .Own(listener) = &mut self._source { listener.close() }
   }
 
   fn drain(self: &mut Self) {
     self._draining = true
-    self._drainUntil = self._now + @cast<u64>(self._options.stopMs)
-    self._admitUntil = self._now + @cast<u64>(self._options.stopMs / 2)
+    self._drainUntil = self._turn.now + @cast<u64>(self._options.stopMs)
+    self._admitUntil = self._turn.now + @cast<u64>(self._options.stopMs / 2)
     if (self._stop.fd() >= 0) self._poller.remove(self._stop.fd(), STOP, false)
       self.pause(NEVER)
     for (i: usize = 0; i < self._conns.len(); i++) {
@@ -886,7 +914,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       conn.wait = wait
     conn.renew = false
     conn.progress = 0
-    at := self._now + ms
+    at := self._turn.now + ms
     self._deadlines.asMutSlice()[i] = at
     if (at < self._nearest) self._nearest = at
   }
@@ -894,7 +922,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Do everything that is possible without waiting, or until the turn is spent.
   // False to drop the connection.
   fn advance(self: &mut Self, i: usize) -> bool {
-    turns := TURNS
+    turns := match &self._conns.asSlice()[i].io { .Some(io) => io.layered() ? 4 * TURNS : TURNS, .None => { return false }, }
     self._conns.asMutSlice()[i].turned = false
     self._conns.asMutSlice()[i].eager = false
     while (true) {
@@ -911,10 +939,12 @@ impl<'a, T: Transport> Loop<'a, T> {
         if (conn.phase == Phase.Linger) return self.discard(i)
         if (conn.phase == Phase.Opening) {
         begun := false
+        handshake := false
         step := Step.Closed
         if let .Some(io) = &mut conn.io {
+          handshake = io.handshakes()
           // A stop does not wait for a handshake.
-          if (self._draining && io.handshakes() && !io.begun()) return false
+          if (self._draining && handshake && !io.begun()) return false
             step = io.advance()
           begun = io.begun()
         }
@@ -924,8 +954,11 @@ impl<'a, T: Transport> Loop<'a, T> {
           conn.readable = true
           conn.renew = conn.renew || conn.late
           self.opened(i)
-          // Its first request waits behind those of the others.
-          self._holding = self._slots.counts[READY] != 0
+          if (handshake) {
+            // Its first request waits behind those of the others.
+            conn.young = false
+            self._holding = self._slots.counts[READY] != 0
+          }
           continue
         }
         if (Type.isVariant(step, .Closed) || self._draining) return false
@@ -1051,6 +1084,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       match self.preface(i, data) {
         .None => {},
         .Some(whole) => {
+          self._conns.asMutSlice()[i].more = false
           kept: Kept = { 0, data.len, !whole || self.begin(i) }
           return kept
         },
@@ -1142,6 +1176,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       conn.seen = 0
       conn.renew = true
       conn.requests++
+      conn.young = false
       pos += used
       if (!self.answer(i, &h, input[h.bytes..bodyEnd], base, &mut full)) {
         self._output.truncate(base)
@@ -1447,10 +1482,12 @@ impl<'a, T: Transport> Loop<'a, T> {
     date := self._date.asStr()
     context: Context = {
       self._a, &self._options, &mut self._app, &mut self._lists, &mut self._scratch,
-      date.len > 8 ? date[6..date.len - 2] : "", self._now, false, &mut self._turn,
+      date.len > 8 ? date[6..date.len - 2] : "", false, &mut self._turn,
     }
-    wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
     late := conn.blocked
+    // The poller did not report input in the meantime, unless it always does.
+    if (late && (!EPOLL || io.level())) conn.readable = true
+      wire: Wire = { io, &mut conn.input, &mut conn.start, conn.readable, conn.ending, false, 0 }
     waited := late ? conn.session.asSlice()[0].pending() : 0usize
     standing := conn.session.asMutSlice()[0].run(&mut wire, &mut context)
     conn.readable = wire.readable
@@ -1461,7 +1498,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (context.answered && !conn.blocked) conn.renew = true
       if (late) {
       if (wire.moved >= waited) conn.renew = true
-        if (!conn.blocked) conn.session.asMutSlice()[0].resumed(self._now)
+        if (!conn.blocked) conn.session.asMutSlice()[0].resumed(self._turn.now)
     }
     if (conn.input.isEmpty()) conn.input = ByteBuf.new(self._a)
       match standing {
