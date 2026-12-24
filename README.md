@@ -88,8 +88,8 @@ in a `for` header, including `for (;;)`. Use `{}` for an empty loop body.
 
 ```vel
 fn sum(n: i32) -> i32 {
-  total := 0
-  for (i := 0; i < n; i++) {
+  var total = 0
+  for (var i = 0; i < n; i++) {
     total += i
   }
   return total
@@ -251,12 +251,12 @@ Write co-located top-level `test "name" [! Err] { ... }` blocks directly inside 
 
 ```vel
 test "loadConfig parses mock IO" ! ConfigError {
-  a := testAlloc()
-  mock := MockIo.new(a)
-  _ := expectOk(mock.seedFd(10, "remote:8443\n"))
-  logs := MemoryLogger.new(a, LogLevel.Info)
+  var a = testAlloc()
+  var mock = MockIo.new(a)
+  _ = expectOk(mock.seedFd(10, "remote:8443\n"))
+  var logs = MemoryLogger.new(a, LogLevel.Info)
 
-  cfg := run effect {
+  var cfg = run effect {
     run loadConfig(10, a)
   }
   |> Effect.provide(&mut mock)
@@ -299,6 +299,8 @@ vel fmt path/to/file.vel
 vel fmt --check path/to/dir/
 vel fmt --stdin < input.vel
 ```
+
+Vel code written with `x := value` or a bare `x: Type = value` is rewritten to `var` and `const`.
 
 ### Language Server (`vel lsp`)
 

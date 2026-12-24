@@ -13,19 +13,19 @@ import std.mem.system { SystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := AllocRef.from(&mut sys)
-  repo := match Repository.open(a, ".") {
+  var sys = SystemAllocator.new()
+  var a = AllocRef.from(&mut sys)
+  var repo = match Repository.open(a, ".") {
     .Ok(r) => r, .Err(_) => { return 1 },
   }
-  refs := match repo.readRefs() {
+  var refs = match repo.readRefs() {
     .Ok(snapshot) => snapshot, .Err(_) => { return 1 },
   }
-  id := match refs.head().object {
+  var id = match refs.head().object {
     .Some(id) => id, .None => { return 2 },
   }
-  hex: [64]u8 = {}
-  n := match id.formatInto(hex[..]) {
+  var hex: [64]u8 = {}
+  var n = match id.formatInto(hex[..]) {
     .Ok(n) => n, .Err(_) => { return 1 },
   }
   io.println(hex[..n])
@@ -68,7 +68,7 @@ fn lookup<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, output: &'a mut [u8
 - This helper tries loose objects first, then searches matching `objects/pack/pack-*.idx` files in the shared Git directory. It validates a matching index and pack before returning the object. A missing ID in the index is a lookup miss. This lookup does not audit unrelated packs or search alternate object stores.
 - For a shared clone, use `pack.readWithAlternates(a, &repo, paths, &id, limits, output, temp, delta)`. Supply a slice of trusted objects directories in search order. Only a missing object permits fallback. No paths are taken automatically from `objects/info/alternates` or the environment. Use `pack.readFrom` or `objects.readLooseFrom` with one explicit objects directory in place of a repository.
 - Use separate, nonoverlapping buffers. Size both `output` and `temp` to hold the largest reconstructed object in a chain. Leave room for the canonical header for loose objects. Size `delta` for the largest inflated delta program. Discard all three buffers on error. A returned object borrows only `output`. `Object.fromPayload(kind, data, format)` creates a view over raw object bytes. Call `obj.id()` to compute its canonical object ID.
-- For repeated reads keep `p := try Pack.open(a, packBytes, indexBytes, format, limits)` alive. The reader borrows the pack bytes and owns its lookup tables. Opening checks pack v2 or v3, index v1 or v2, checksums, fanout, sorted names, offsets and entry headers. For index v2, it checks CRCs and supports 64-bit offsets. Use `p.objectAt(i)` from zero to `p.count()` in index order. `p.offset(&id)` finds the offset. `p.read(&id, output, temp, delta)` validates zlib streams, resolves OFS_DELTA and REF_DELTA entries and checks the object ID at each step. `p.verifyAll(output, temp, delta)` checks all chains.
+- For repeated reads keep `var p = try Pack.open(a, packBytes, indexBytes, format, limits)` alive. The reader borrows the pack bytes and owns its lookup tables. Opening checks pack v2 or v3, index v1 or v2, checksums, fanout, sorted names, offsets and entry headers. For index v2, it checks CRCs and supports 64-bit offsets. Use `p.objectAt(i)` from zero to `p.count()` in index order. `p.offset(&id)` finds the offset. `p.read(&id, output, temp, delta)` validates zlib streams, resolves OFS_DELTA and REF_DELTA entries and checks the object ID at each step. `p.verifyAll(output, temp, delta)` checks all chains.
 - `p.peel(&id, output, temp, delta)` follows up to 128 annotated tags and checks the declared target types. `p.lookup(&id, "src/main.vel", output, temp, delta)` starts at a tag, commit or tree, then returns the final entry's mode and ID. It rejects empty, absolute and dot component paths. It never follows symlinks or crosses into submodules. Only intermediate objects need to be present. Read the leaf separately with `p.read(&entry.object, output, temp, delta)`.
 - For an incoming self-contained PACK, call `Pack.scan(a, packBytes, format, limits, output, temp, delta)` to construct lookup tables without a preexisting index. This also handles forward references. `p.encodeIndex(a)` returns a complete v2 index. The module never installs a pack, updates a ref or extracts a tree. Thin packs need external bases and are unsupported.
 - Select `ObjectFormat.Sha1` or `ObjectFormat.Sha256`. The default limit is 1,048,576 entries. Delta depth is capped at 128. The default 1 GiB work budget charges each inflated byte and every reconstructed delta output, including repeated work on shared bases. It applies per call to `read`, `scan`, `peel`, `lookup` or `verifyAll`. Set separate input-size limits for pack and index bytes. Hashing a supplied file reads the entire file. The tables consume memory proportional to the entry count. Trust the source of expected IDs independently of the pack checksums.
@@ -103,17 +103,17 @@ import std.mem.allocator { AllocRef }
 import std.io
 
 fn printHead(a: AllocRef, address: str, output: &mut [u8], temp: &mut [u8], delta: &mut [u8]) -> i32 {
-  client := https.pool(a, http.Options.defaults(), pool.Limits.defaults())
-  service := match Service.new(a, address) { .Ok(s) => s, .Err(_) => { return 1 }, }
-  caps := match service.discover(&mut client) { .Ok(c) => c, .Err(_) => { return 2 }, }
-  prefixes: [1]str = { "HEAD" }
-  listing := match service.lsRefs(&mut client, caps, prefixes[..]) {
+  var client = https.pool(a, http.Options.defaults(), pool.Limits.defaults())
+  var service = match Service.new(a, address) { .Ok(s) => s, .Err(_) => { return 1 }, }
+  var caps = match service.discover(&mut client) { .Ok(c) => c, .Err(_) => { return 2 }, }
+  var prefixes: [1]str = { "HEAD" }
+  var listing = match service.lsRefs(&mut client, caps, prefixes[..]) {
     .Ok(m) => m, .Err(_) => { return 3 },
   }
-  offset: usize = 0
-  head: Option<ObjectId> = .None
+  var offset: usize = 0
+  var head: Option<ObjectId> = .None
   while (true) {
-    row := match remote.nextRef(listing.body(), caps, &mut offset) {
+    var row = match remote.nextRef(listing.body(), caps, &mut offset) {
       .Ok(r) => r, .Err(_) => { return 4 },
     }
     match row {
@@ -121,19 +121,19 @@ fn printHead(a: AllocRef, address: str, output: &mut [u8], temp: &mut [u8], delt
       .Some(r) => { if (text.eq(r.name, "HEAD")) head = r.object },
     }
   }
-  wanted := match head { .Some(id) => id, .None => { return 5 }, }
-  wants: [1]ObjectId = { wanted }
-  haves: [1]ObjectId = {}
-  response := match service.fetchPack(&mut client, caps, wants[..], haves[..0], 1, 16777216) {
+  var wanted = match head { .Some(id) => id, .None => { return 5 }, }
+  var wants: [1]ObjectId = { wanted }
+  var haves: [1]ObjectId = {}
+  var response = match service.fetchPack(&mut client, caps, wants[..], haves[..0], 1, 16777216) {
     .Ok(r) => r, .Err(_) => { return 6 },
   }
-  pack := match response.open(a, Limits.defaults(), output, temp, delta) {
+  var pack = match response.open(a, Limits.defaults(), output, temp, delta) {
     .Ok(p) => p, .Err(_) => { return 7 },
   }
-  obj := match pack.read(&wanted, output, temp, delta) {
+  var obj = match pack.read(&wanted, output, temp, delta) {
     .Ok(o) => o, .Err(_) => { return 8 },
   }
-  commit := match objects.commit(obj) { .Ok(c) => c, .Err(_) => { return 9 }, }
+  var commit = match objects.commit(obj) { .Ok(c) => c, .Err(_) => { return 9 }, }
   io.println(commit.message)
   return 0
 }

@@ -11,13 +11,13 @@ import std.mem.system { makeSystemAllocator }
 import std.io
 
 fn measure(rec: &mut Recorder) -> Result<bool, TraceError> {
-  start := Instant.now()
-  ctx := try SpanContext.root(true)
-  fields: [2]Attribute = {
+  var start = Instant.now()
+  var ctx = try SpanContext.root(true)
+  var fields: [2]Attribute = {
     Attribute.ofStr("source", "main.vel"),
     Attribute.ofUint("lines", 240),
   }
-  event := Event.new(EventKind.Instant, "compiler", "loaded")
+  var event = Event.new(EventKind.Instant, "compiler", "loaded")
   event.context = .Some(ctx)
   try rec.record(&event, fields[..])
   try rec.counter("compiler", "lines remaining", 240)
@@ -25,14 +25,14 @@ fn measure(rec: &mut Recorder) -> Result<bool, TraceError> {
 }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator()
-  a := AllocRef.from(&mut sys)
-  rec := Recorder.new(a)
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  var rec = Recorder.new(a)
   match measure(&mut rec) {
     .Err(_) => { return 1 },
     .Ok(_) => {},
   }
-  out := ByteBuf.new(a)
+  var out = ByteBuf.new(a)
   match rec.appendJson(&mut out) {
     .Err(_) => { return 2 },
     .Ok(_) => {},

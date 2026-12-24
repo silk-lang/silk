@@ -11,6 +11,12 @@ Linux x86-64 and macOS arm64 archive digests are recorded in
 the digest before extraction. It uses `build/stage0` inside the checkout
 and leaves the user's installed Vel alone.
 
+The binary seed predates `var` declarations. The script uses it to compile
+the transitional compiler from Git revision `8514970` and its matching stdlib.
+This produces a stage 0 that can read the current tree. Shallow checkouts need
+access to that revision on the remote. Once both native archives of a compiler
+that reads `var` have been verified, pin them and remove this extra build step.
+
 ```sh
 tools/build-stage0.sh
 stage0=$PWD/build/stage0/bin/vel

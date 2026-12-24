@@ -11,7 +11,7 @@ root. These examples use `build/release/vel`.
 
 ### 1. [`hello/main.vel`](hello/main.vel)
 Single-file starter program:
-- `fn` declarations, `:=` type inference, `const`, modern scalars (`i32`, `i64`, `usize`)
+- `fn` declarations, `var` and `const` with type inference, modern scalars (`i32`, `i64`, `usize`)
 - `for` loops and C interop (`extern fn printf` called inside `unsafe { ... }`)
 
 ```sh

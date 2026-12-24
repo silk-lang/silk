@@ -37,12 +37,12 @@ Select dependencies on each `build.TargetSpec` in `tasks.vel`:
 import std.build
 
 fn configure(project: &mut build.Build) -> i32 {
-  runtime: [1]str = { "json" }
-  testing: [2]str = { "json", "fixtures" }
-  _ := project.addExe({
+  var runtime: [1]str = { "json" }
+  var testing: [2]str = { "json", "fixtures" }
+  _ = project.addExe({
     .name = "viewer", .entry = "src/main.vel", .dependencies = build.only(runtime),
   })
-  _ := project.addTest({
+  _ = project.addTest({
     .name = "integration", .entry = "src/integration.vel", .dependencies = build.only(testing),
   })
   return 0

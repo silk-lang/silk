@@ -9,9 +9,9 @@ import std.mem.system { makeSystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  system := makeSystemAllocator()
-  a := AllocRef.from(&mut system)
-  host := match idna.toAscii(a, "Bücher.example", idna.Options.strict()) {
+  var system = makeSystemAllocator()
+  var a = AllocRef.from(&mut system)
+  var host = match idna.toAscii(a, "Bücher.example", idna.Options.strict()) {
     .Ok(name) => name, .Err(_) => { return 1 },
   }
   io.println(host.asStr()) // xn--bcher-kva.example

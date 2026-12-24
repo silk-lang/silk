@@ -15,14 +15,14 @@ import std.simd { Vector }
 import std.simd.bytes
 
 fn main() -> i32 {
-  input: [4]i32 = { -1, 5, 13, -3 }
-  values := match Vector<i32, u128>.load(input[..], 0) {
+  var input: [4]i32 = { -1, 5, 13, -3 }
+  var values = match Vector<i32, u128>.load(input[..], 0) {
     .Some(v) => v,
     .None => { return 1 },
   }
-  zero := Vector<i32, u128>.splat(0)
-  positive := values.lanesGreater(zero)
-  kept := Vector<i32, u128>.select(positive, values, zero)
+  var zero = Vector<i32, u128>.splat(0)
+  var positive = values.lanesGreater(zero)
+  var kept = Vector<i32, u128>.select(positive, values, zero)
   if (positive.count() != 2 || kept.reduceAdd() != 18) return 2
   if (bytes.commonPrefix("lane", "lamp") != 2) return 3
   return 0

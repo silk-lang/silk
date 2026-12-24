@@ -24,7 +24,7 @@ pub struct Point {
 }
 
 fn shifted(a: AllocRef, p: Point) -> Result<ColumnList<Point>, AllocError> {
-  points := ColumnList<Point>.new(a)
+  var points = ColumnList<Point>.new(a)
   try points.push(p)
   match points.columnMut<f32>(.x) {
     .Some(xs) => { xs[0] += 1.0 },

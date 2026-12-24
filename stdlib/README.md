@@ -10,8 +10,8 @@ import std.mem.system { SystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  system := SystemAllocator.new()
-  out := ByteBuf.new(AllocRef.from(&mut system))
+  var system = SystemAllocator.new()
+  var out = ByteBuf.new(AllocRef.from(&mut system))
   match utf8.append(&mut out, 0x03BB) {
     .Ok(_) => { io.println(out.asStr()) },
     .Err(_) => { return 1 },

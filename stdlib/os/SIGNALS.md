@@ -16,16 +16,16 @@ import std.os.signal_watch { SignalWatch, SignalError, SIGUSR1 }
 extern fn raise(number: i32) -> i32
 
 fn check() -> Result<i32, SignalError> {
-  w := try SignalWatch.open()
-  _ := try w.add(SIGUSR1)
+  var w = try SignalWatch.open()
+  _ = try w.add(SIGUSR1)
   if (unsafe { raise(SIGUSR1) } != 0) return .Ok(1)
-  events: [4]i32 = {}
-  count := try w.read(events[..])
+  var events: [4]i32 = {}
+  var count = try w.read(events[..])
   if (count != 1 || events[0] != SIGUSR1) return .Ok(2)
-  remaining := try w.read(events[..])
+  var remaining = try w.read(events[..])
   if (remaining != 0) return .Ok(3)
-  _ := try w.remove(SIGUSR1)
-  _ := try w.close()
+  _ = try w.remove(SIGUSR1)
+  _ = try w.close()
   return .Ok(0)
 }
 
