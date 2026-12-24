@@ -34,6 +34,7 @@ import backend.ssa_data { DataObject, DataPointer, LoweredFunction }
 import backend.ssa_equal_bytes as ssa_equal_bytes
 import backend.ssa_word_copies as ssa_word_copies
 import backend.ssa_function {
+  copyOfPlace,
   AbiExtension,
   Binary,
   BlockExit,
@@ -58,7 +59,10 @@ import backend.ssa_inline {
   TrapOriginTable,
 }
 import backend.ssa_legalize as ssa_legalize
+import backend.ssa_memory { alignSlots, forgetAligned }
 import backend.ssa_legalize { LegalizeOptions }
+import backend.ssa_always as ssa_always
+import backend.ssa_always { CopiedCall, InlineBody }
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_unroll as ssa_unroll
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
@@ -69,8 +73,9 @@ import backend.wasm_emission as WE
 import backend.wasm_object as WO
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_emit as x86_emit
+import backend.x86_emit.vector as x86_vector
 import backend.x86_frame as x86_frame
-import backend.x86_fnv1a as x86_fnv1a
+import backend.x86_routines as x86_routines
 import backend.x86_helpers as x86_helpers
 import backend.x86_object {
   Fragment as X86Fragment,
@@ -112,6 +117,7 @@ import lang.diag {
   WarningPolicy,
 }
 import lang.dwarf_emit as DwarfEmit
+import lang.dwarf_emit { CopiedBody }
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
 import c.loc as Loc
@@ -180,7 +186,7 @@ import driver.macho_input as macho_input
 import driver.macho_link as macho_link
 import driver.macho_link { LinkOptions as MachOLinkOptions }
 import driver.macho_resolve as macho_resolve
-import driver.native_link_input { NativeLinkInput }
+import driver.native_link_input { LinkMode, NativeLinkInput }
 import semantic.content_hash { ContentHash, Stream as HashStream }
 import lang.parser.types { tagContentDigest, typeDigest }
 import semantic.ctarget { CTarget }
@@ -200,19 +206,19 @@ import std.proc { Command }
 import std.simd.bytes { findByte, findEither }
 import backend.ssa_llvm { SeenRecord }
 import backend.ssa_text as SsaText
-import lang.compile_unit.reads { collectBodyReads, buildIfaceHashBindings, bodyEffectWireTy }
+import lang.compile_unit.reads { absorbReads, addLinkDigests, addNameDigests, collectBodyReads, buildIfaceHashBindings, bodyEffectWireTy }
 import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
 import lang.compile_unit.mono { drainMonoRefsInUnit, monoBodyCacheHitMissingDecl }
 import lang.borrow_check as BC { BorrowStats }
-import lang.module_graph { ModuleImportEdge }
+import lang.module_graph { ModuleImportEdge, isStdModulePath }
 import lang.module_interface as MI {
   DependencyView, dependencyAt, dependencyCount, ModuleInterface, ScalarLeaf, ImportEdgeSpec, ImportItemSpec, ExportKind
 }
 import lang.parser { VelParseConfig }
 import lang.persist_cache { VelFragmentView }
 import lang.stmt { DropPlan }
-import lang.body_cache { IfaceHashBinding }
+import lang.body_cache { IfaceHashBinding, LinkDigests }
 pub import c.compile_unit {
   CompileUnitError,
   addBuiltinHeaderDirs,
@@ -620,42 +626,90 @@ fn bodyBaseLine(unitChunks: &[u32], bodyRec: &FunctionBodyRecord, chunkPool: &Ch
   return (first < locs.len) ? locs[first].line : 0
 }
 
+fn rebasedPlace(place: u64, baseInstance: u32, baseLine: u32, copyLines: &[u32], toRelative: bool) -> u64 {
+  if (place == 0) { return 0 }
+  const baseTag := (@cast<u64>(baseInstance) + 1u64) & 0xFFFFu64
+  tag := place >> 48
+  line := (place >> 24) & 0xFFFFFFu64
+  const copy := copyOfPlace(place)
+  moved := false
+  base := @cast<u64>(baseLine)
+  if (copy != ~0usize) {
+    moved = copy < copyLines.len
+    if (moved) { base = @cast<u64>(copyLines[copy]) }
+  } else if (toRelative) {
+    tag = (tag - baseTag) & 0xFFFFu64
+    moved = tag == 0
+  } else {
+    moved = tag == 0
+    tag = (tag + baseTag) & 0xFFFFu64
+  }
+  if (moved) { line = (toRelative ? line - base : line + base) & 0xFFFFFFu64 }
+  return (tag << 48) | (line << 24) | (place & 0xFFFFFFu64)
+}
+
+// How the cached form of a function's copies names the body that was copied.
+fn bodyNameHash(symbol: &[u8]) -> u64 { return ContentHash.of(symbol).low }
+
+// Appends what a cached body keeps about `copies`: how many numbers follow its own places, and
+// for each copy the body it is of, where the call was, and the places of its locals.
+fn storeCopies(places: &mut Vec<i32>, copies: &[CopiedBody], names: &[u64], baseInstance: u32, baseLine: u32, copyLines: &[u32]) -> Result<bool, AllocError> {
+  const before := places.len()
+  for (i := 0usize; i < copies.len; i++) {
+    const call := rebasedPlace(copies[i].call, baseInstance, baseLine, copyLines, true)
+    words: [2]u64 = { names[i], call }
+    for (w := 0usize; w < 2; w++) {
+      try places.push(@cast<i32>(@cast<u32>(words[w] & 0xFFFFFFFFu64)))
+      try places.push(@cast<i32>(@cast<u32>(words[w] >> 32)))
+    }
+    const own := copies[i].places.asSlice()
+    try places.push(@cast<i32>(own.len))
+    for (k := 0usize; k < own.len; k++) { try places.push(own[k]) }
+  }
+  try places.push(@cast<i32>(places.len() - before))
+  return .Ok(true)
+}
+
+// Reads what `storeCopies` wrote after a function's own places in `cached`. Answers how many of
+// those there are. The bodies' first lines go to `copyLines`.
+fn loadCopies(a: AllocRef, cached: &[i32], specs: &[EmitFunctionSpec], bodyRecs: &[FunctionBodyRecord], unitChunks: &[u32], chunkPool: &ChunkPool,
+  baseInstance: u32, baseLine: u32, copies: &mut Vec<CopiedBody>, copyLines: &mut Vec<u32>) -> Result<usize, AllocError> {
+  if (cached.len == 0) { return .Ok(0) }
+  const last := cached.len - 1
+  const own := last - @cast<usize>(cached[last])
+  at := own
+  while (at < last) {
+    words: [2]u64 = {}
+    for (w := 0usize; w < 2; w++) {
+      words[w] = @cast<u64>(@cast<u32>(cached[at + 2 * w])) | (@cast<u64>(@cast<u32>(cached[at + 2 * w + 1])) << 32)
+    }
+    const count := @cast<usize>(cached[at + 4])
+    at += 5
+    body := 0usize
+    for (i := 0usize; i < specs.len; i++) { if (bodyNameHash(specs[i].linkSymbol.asBytes()) == words[0]) { body = specs[i].bodyIndex } }
+    places := try Vec<i32>.withCapacity(a, count)
+    for (k := 0usize; k < count; k++) { try places.push(cached[at + k]) }
+    at += count
+    // A call is in the function itself or in a copy that comes before.
+    const call := rebasedPlace(words[1], baseInstance, baseLine, copyLines.asSlice(), false)
+    try copies.push(CopiedBody { .body = body, .call = call, .places = places })
+    try copyLines.push(bodyBaseLine(unitChunks, &bodyRecs[body], chunkPool))
+  }
+  return .Ok(own)
+}
+
 /// Moves the line table places of `frag`'s functions between their absolute form, `(chunk
 /// instance + 1) << 48 | line << 24 | column`, and the form a cached body keeps: the instance
 /// relative to the body's first chunk instance, and a line of that first instance relative to
-/// `baseLine`. A body reused where lines above it changed then still names the right lines.
-fn rebasePlaces(frag: &mut X86Fragment, baseInstance: u32, baseLine: u32, toRelative: bool) {
-  baseTag := (@cast<u64>(baseInstance) + 1u64) & 0xFFFFu64
-  base := @cast<u64>(baseLine)
+/// `baseLine`. A body reused where lines above it changed then still names the right lines. A place
+/// in a copied body has a line relative to the one in `copyLines` for the copy.
+fn rebasePlaces(frag: &mut X86Fragment, baseInstance: u32, baseLine: u32, copyLines: &[u32], toRelative: bool) {
   fns := frag.functions.asMutSlice()
-  fi: usize = 0
-  while (fi < fns.len) {
+  for (fi := 0usize; fi < fns.len; fi++) {
     pairs := fns[fi].locations.asMutSlice()
-    pi: usize = 1
-    while (pi < pairs.len) {
-      place := pairs[pi]
-      if (place != 0) {
-        tag := place >> 48
-        line := (place >> 24) & 0xFFFFFFu64
-        column := place & 0xFFFFFFu64
-        newTag := tag
-        newLine := line
-        if (toRelative) {
-          newTag = (tag - baseTag) & 0xFFFFu64
-          if (newTag == 0) {
-            newLine = (line - base) & 0xFFFFFFu64
-          }
-        } else {
-          newTag = (tag + baseTag) & 0xFFFFu64
-          if (tag == 0) {
-            newLine = (line + base) & 0xFFFFFFu64
-          }
-        }
-        pairs[pi] = (newTag << 48) | (newLine << 24) | column
-      }
-      pi = pi + 2
+    for (pi := 1usize; pi < pairs.len; pi += 2) {
+      pairs[pi] = rebasedPlace(pairs[pi], baseInstance, baseLine, copyLines, toRelative)
     }
-    fi = fi + 1
   }
 }
 
@@ -686,22 +740,7 @@ pub fn computeBodyTokensDigest(
       stream.appendWord(tmpl.tokensHash.low, 8)
       stream.appendWord(@cast<u64>(tmpl.definingModule.len()), 4)
       stream.append(tmpl.definingModule.asBytes())
-      env := tmpl.envBindings.asSlice()
-      stream.appendWord(@cast<u64>(env.len), 4)
-      ei: usize = 0
-      while (ei < env.len) {
-        stream.appendWord(env[ei].itemDigest.high, 8)
-        stream.appendWord(env[ei].itemDigest.low, 8)
-        ei = ei + 1
-      }
-      aliases := tmpl.aliasMembers.asSlice()
-      stream.appendWord(@cast<u64>(aliases.len), 4)
-      ai: usize = 0
-      while (ai < aliases.len) {
-        stream.appendWord(aliases[ai].itemDigest.high, 8)
-        stream.appendWord(aliases[ai].itemDigest.low, 8)
-        ai = ai + 1
-      }
+      tmpl.appendReads(&mut stream)
     }
     args := bodyRec.monoArgTypes.asSlice()
     stream.appendWord(@cast<u64>(args.len), 4)
@@ -1433,6 +1472,7 @@ impl UnitCodegenConfig {
     if (level == Level.O2 || level == Level.O3) {
       budget.loopStateThreshold = 768
       budget.numericThreshold = 2304
+      budget.vectorThreshold = 1200
     }
     cfg: UnitCodegenConfig = {
       .optLevel = level,
@@ -2079,6 +2119,7 @@ fn optBodyKey(key: BodyCacheKey, cfg: &UnitCodegenConfig, constArgHash: u64) -> 
   s.appendWord(@cast<u64>(cfg.inlineBudget.smallCalleeInstructions), 8)
   s.appendWord(@cast<u64>(cfg.inlineBudget.loopStateThreshold), 8)
   s.appendWord(@cast<u64>(cfg.inlineBudget.numericThreshold), 8)
+  s.appendWord(@cast<u64>(cfg.inlineBudget.vectorThreshold), 8)
   s.appendByte(cfg.optLevel == Level.O3 ? 1 : 0)
   s.appendWord(cfg.x86Features, 8)
   s.appendWord(constArgHash, 8)
@@ -2243,10 +2284,11 @@ fn appendDump(dump: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
 }
 
 fn emitNativeCode(
-  a: AllocRef, function: &SsaFunction, linkSymbol: &[u8], exportedSymbol: &[u8],
+  a: AllocRef, function: &mut SsaFunction, linkSymbol: &[u8], exportedSymbol: &[u8],
   isAarch64: bool, isX86Linux: bool, optLevel: Level, errorDetail: &mut ByteBuf,
   singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, seen: &[u8],
 ) -> Result<bool, AllocError> {
+  _ := try alignSlots(function, 16)
   if (isAarch64) {
     match aarch64_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen) {
       .Ok(emitted) => { _ := try singleA64.functions.push(emitted) },
@@ -2263,7 +2305,8 @@ fn emitNativeCode(
       },
     }
   } else if (isX86Linux) {
-    match x86_emit.emitWithSeen(a, function, linkSymbol, exportedSymbol, seen, optLevel) {
+    offsets := Vec<i32>.new(a)
+    match x86_emit.emitWithSlots(a, function, linkSymbol, exportedSymbol, seen, optLevel, false, &mut offsets) {
       .Ok(emitted) => { _ := try singleX86.functions.push(emitted) },
       .Err(err) => {
         match err {
@@ -2288,7 +2331,7 @@ fn emitNativeCode(
 
 fn emitDirectFunction(
   a: AllocRef,
-  function: &SsaFunction,
+  function: &mut SsaFunction,
   linkSymbol: &[u8],
   exportedSymbol: &[u8],
   localObjects: &[CDataObject],
@@ -2360,12 +2403,16 @@ fn emitSynthetics(
   syn := Vec<LS.LoweredBodySsa>.new(a)
   const wrap := session.velIsEntry && body.reconcileFacts.isMain
     && decls[body.declId].linkNameIdx != NO_LINK_NAME
+  const adapt := LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
   if (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body)) {
-    if (dropRoots.len == 0) { return .Ok(false) }
+    if (dropRoots.len == 0 && !adapt) { return .Ok(false) }
     syn = try LS.lowerCalledDropGlue(a, dropRoots, decls, target, session, idents, seenThunks, facts)
   } else {
     syn = try LS.lowerLambdaFunctions(a, parent, body, decls, mode, target, session, embedPool, idents, cfg.emitDebug, hasFma, seenThunks, facts)
     try LS.lowerEffectFunctions(a, parent, body, decls, mode, target, session, embedPool, idents, cfg.emitDebug, hasFma, &mut syn)
+  }
+  if (adapt) {
+    try LS.lowerVectorAdapter(a, parent, body, decls, mode, target, session, embedPool, idents, hasFma, &mut syn)
   }
   if (wrap) {
     try LS.lowerMain(a, parent, body, decls, mode, target, session, embedPool, idents,
@@ -2398,7 +2445,8 @@ fn emitSynthetics(
     }
     try ssa_legalize.legalize(f, LegalizeOptions { .widenNarrowWide = true, .lowerWideDivRem = false, .lowerWideFloatCasts = false })
     try ssa_pipeline.prepare(f, cfg.backend == UnitBackend.Llvm ? Level.O0 : cfg.optLevel, &skipped, !stageSsa && isA64, cfg.backend == UnitBackend.Wasm)
-    name := f.name()
+    ownName := try ByteBuf.fromSlice(a, f.name())
+    const name := ownName.asBytes()
     objs := item.localObjects.asSlice()
     const exported: &[u8] = wrap && sameBytes(name, "main") && cfg.backend != UnitBackend.Wasm ? name : ""
     if (exported.len == 0) { try localSymbols.add(a, name) }
@@ -2792,6 +2840,13 @@ fn suppliesDebugBytes(unit: &TypedUnit, types: &TypeArena, target: &CTarget) -> 
   return false
 }
 
+// Whether calls of functions marked `always_inline` are replaced although nothing is optimized.
+// Instrumented builds count what each function does.
+fn inlinesAlways(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
+  return cfg.optLevel == Level.O0 && cfg.backend != UnitBackend.Wasm && !cfg.emitSeenTable && !cfg.mixedLink
+    && target.id() == Id.X8664UnknownLinuxGnu
+}
+
 fn debugWriters(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
   return cfg.optLevel == Level.O0 && (cfg.backend == UnitBackend.Llvm
     || (cfg.backend == UnitBackend.Direct && cfg.emitDebug && !cfg.mixedLink))
@@ -2835,8 +2890,9 @@ pub fn finishMixedCallers(
     if (records.len != 0) { _ := try WI.inlineImports(a, &mut f, records) }
     _ := try ssa_pipeline.prepareWithData(&mut f, Level.O3, &skipped, false, false,
       empty, empty, arm ? SsaTarget.Neon : SsaTarget.X86)
-    const name := f.name()
-    if (try emitNativeCode(a, &f, name, name, arm, !arm, Level.O3, errors,
+    ownName := try ByteBuf.fromSlice(a, f.name())
+    const name := ownName.asBytes()
+    if (try emitNativeCode(a, &mut f, name, name, arm, !arm, Level.O3, errors,
       &mut unit.a64Fragment, &mut unit.x86Fragment, "")) { return .Ok(false) }
   }
   return .Ok(true)
@@ -2979,6 +3035,19 @@ fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &Whol
     fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes())
 }
 
+// Moves the data passes made for a function to the end of its own.
+fn addTables(objects: &mut Vec<CDataObject>, tables: &mut Vec<DataObject>) -> Result<bool, AllocError> {
+  while (tables.len() != 0) {
+    if let .Some(data) = tables.pop() {
+      const size := @cast<u64>(data.image.len())
+      try objects.push(CDataObject {
+        .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
+      })
+    }
+  }
+  return .Ok(true)
+}
+
 fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, level: Level,
   skipped: &Skipped, fileRoObjects: &[DataObject], sharedTables: &SharedTables, target: SsaTarget) -> Result<bool, AllocError> {
   blockTags := Vec<u32>.new(a)
@@ -3011,14 +3080,7 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
     _ := try ssa_unroll.widenByteAppends(&mut cand.function)
   }
   if (target == SsaTarget.X86 && level == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function) }
-  while (tables.len() != 0) {
-    if let .Some(data) = tables.pop() {
-      const size := @cast<u64>(data.image.len())
-      try info.localObjects.push(CDataObject {
-        .data = data, .size = size, .isZeroFill = false, .isInternalLinkage = true, .seen = false, .immutableRelocations = false,
-      })
-    }
-  }
+  try addTables(&mut info.localObjects, &mut tables)
   return .Ok(true)
 }
 
@@ -3123,7 +3185,7 @@ fn runPrepare(worker: WorkerContext) -> bool {
         code := NativeOutput {
           .a64 = A64Fragment.new(q.alloc), .x86 = X86Fragment.new(q.alloc), .errors = ByteBuf.new(q.alloc)
         }
-        if let .Err(_) = emitNativeCode(q.alloc, &(*job.cand).function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
+        if let .Err(_) = emitNativeCode(q.alloc, &mut (*job.cand).function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
           q.target == SsaTarget.Neon, q.target == SsaTarget.X86, q.level, &mut code.errors, &mut code.a64, &mut code.x86, "") {
           return false
         }
@@ -3135,6 +3197,10 @@ fn runPrepare(worker: WorkerContext) -> bool {
 }
 
 struct LowerInputs<'a> {
+  // Bodies that take the place of calls in an unoptimized build.
+  always: &'a [InlineBody],
+  // Stop before anything is copied or optimized.
+  raw: bool,
   debugImports: &'a [u8],
   alloc: AllocRef,
   whole: bool,
@@ -3153,6 +3219,7 @@ struct LowerInputs<'a> {
   isAarch64: bool,
   isX86Linux: bool,
   objects: &'a [DataObject],
+  known: &'a LinkDigests,
 }
 
 fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Vec<LS.LinkFact>, lowered: &mut LS.LoweredBodySsa,
@@ -3185,7 +3252,8 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     !ctx.whole && cfg.emitDebug && isX86Linux,
     isX86Linux && ((ctx.whole && (cfg.backend == UnitBackend.Direct || optLevel == Level.O0))
     || (cfg.backend == UnitBackend.Direct && optLevel == Level.O0)),
-    optLevel != Level.O0
+    optLevel != Level.O0,
+    inlinesAlways(cfg, ctx.target)
   )
   if (ctx.features.len > 0) {
     _ := try lowered.function.setFeatures(ctx.features)
@@ -3217,9 +3285,16 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     .lowerWideFloatCasts = false,
   }
   _ := try ssa_legalize.legalize(&mut lowered.function, legOpts)
+  lowered.copied.clear()
+  lowered.calls.clear()
+  if (ctx.raw) { return .Ok(true) }
+  const spliced := try ssa_always.inlineInto(&mut lowered.function, ctx.always, &mut lowered.copied, &mut lowered.calls)
+  if (spliced) {
+    _ := try ssa_verification.verify(a, &lowered.function, "always inlined calls")
+  }
   // Coverage counts the loop body, so an instrumented build keeps it.
   if (isX86Linux && cfg.backend != UnitBackend.Wasm && !cfg.emitSeenTable) {
-    _ := try ssa_pipeline.hashBytesInBulk(&mut lowered.function, optLevel, skipped)
+    _ := try ssa_pipeline.useRoutines(&mut lowered.function, optLevel, skipped)
   }
   if (ctx.whole) {
     // A computed-goto function keeps its one shared dispatch block until
@@ -3228,6 +3303,11 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
       _ := try ssa_pipeline.preInlineCleanWithObjects<CDataObject>(&mut lowered.function, cfg.optLevel, skipped, lowered.localObjects.asSlice())
     } else {
       _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, skipped, false, false)
+    }
+    if (spliced) { _ := try ssa_always.tidy(&mut lowered.function) }
+    if (cfg.backend == UnitBackend.Llvm && cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()
+      && try ssa_pipeline.carryLlvmVectors(&mut lowered.function)) {
+      _ := try ssa_verification.verify(a, &lowered.function, "vectors for LLVM")
     }
     if (cfg.backend == UnitBackend.Llvm && isX86Linux && cfg.optLevel == Level.O0) {
       _ := try ssa_pipeline.simplifyLlvmDebug(&mut lowered.function)
@@ -3248,6 +3328,7 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
       localRo.asSlice(),
       isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic
     )
+    if (spliced) { _ := try ssa_always.tidy(&mut lowered.function) }
     if (ctx.debugImports.len != 0) {
       const f := &lowered.function
       const args := f.arguments.asSlice()
@@ -3267,6 +3348,82 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     }
   }
   return .Ok(true)
+}
+
+// Whether template `index` is one of the standard library.
+fn fromLibrary(sess: &DeclSession, index: u32) -> bool {
+  if (index == NO_MONO_TEMPLATE) { return false }
+  const templates := sess.generics.templates.asSlice()
+  const at := @cast<usize>(index)
+  if (at >= templates.len) { return false }
+  return isStdModulePath(templates[at].definingModule.asBytes())
+}
+
+// For each of `alwaysBodies`: its number among the bodies of the unit, and those copied into it.
+owned struct AlwaysOrigins {
+  bodyIndex: Vec<usize>,
+  copied: Vec<Vec<u32>>,
+}
+
+// The largest body, in tokens, of a function whose calls an unoptimized build replaces unasked.
+const MOST_HELPER_TOKENS: u32 = 160
+
+// Whether `decl` and `rec` define a small function with vectors.
+fn isVectorHelper(target: &CTarget, sess: &DeclSession, decl: &TypedDecl, rec: &FunctionBodyRecord) -> bool {
+  return sess.velEnabled && rec.bodyRange.tokenCount <= MOST_HELPER_TOKENS && LS.hasVectorEntry(decl, &sess.types, target)
+}
+
+// Whether LLVM itself replaces the calls, which then keep the places of what is copied.
+fn leftToLlvm(cfg: &UnitCodegenConfig) -> bool { return cfg.emitDebug && cfg.backend == UnitBackend.Llvm }
+
+// Whether an unoptimized build replaces calls of the function that `decl` and `rec` define: it is
+// marked `always_inline`, or it is a small one with vectors, which a call would send through memory
+// as every vector register belongs to the callee.
+fn isCopied(cfg: &UnitCodegenConfig, target: &CTarget, sess: &DeclSession, decl: &TypedDecl, rec: &FunctionBodyRecord) -> bool {
+  if (decl.isNoInline || !inlinesAlways(cfg, target)) { return false }
+  if (decl.isAlwaysInline) { return true }
+  return !leftToLlvm(cfg) && isVectorHelper(target, sess, decl, rec)
+}
+
+// The functions whose calls an unoptimized build replaces, prepared. With debug information only
+// the library's own are optimized: a program's can be stepped into. `origins` tells where they
+// come from.
+fn alwaysBodies<'a>(ctx: &LowerInputs<'a>, unitFacts: &mut Vec<LS.LinkFact>, skipped: &Skipped,
+  origins: &mut AlwaysOrigins) -> Result<Vec<InlineBody>, AllocError> {
+  const a := ctx.alloc
+  bodies := Vec<InlineBody>.new(a)
+  if (!inlinesAlways(ctx.cfg, ctx.target)) { return .Ok(bodies) }
+  const decls := ctx.parsed.typed.decls.asSlice()
+  // The copies belong to the line of their call and keep nothing for the debugger.
+  plain := *ctx.cfg
+  plain.emitDebug = false
+  copy := *ctx
+  copy.cfg = &plain
+  copy.whole = true
+  copy.lines = false
+  stepped := *ctx
+  stepped.raw = true
+  dump := ByteBuf.new(a)
+  for (i := 0usize; i < ctx.specs.len; i++) {
+    const fs := &ctx.specs[i]
+    const decl := &decls[@cast<usize>(ctx.bodies[fs.bodyIndex].declId)]
+    const rec := ctx.parsed.typed.bodies.at(fs.bodyIndex)
+    if (ctx.bodies[fs.bodyIndex].errorCount != 0 || !isCopied(ctx.cfg, ctx.target, ctx.declSess, decl, rec)) { continue }
+    const keeps := ctx.cfg.emitDebug && !fromLibrary(ctx.declSess, rec.monoTemplateIdx)
+    // LLVM gets no copies with places of their own.
+    if (keeps && (ctx.whole || !ctx.isX86Linux)) { continue }
+    body := try LS.emptyBody(a, ctx.target)
+    _ := try lowerOne(keeps ? &stepped : &copy, fs, unitFacts, &mut body, false, &mut dump, skipped)
+    // Data of its own stays with the function itself.
+    if (body.localObjects.len() != 0) { continue }
+    try bodies.push(InlineBody {
+      .function = replace(&mut body.function, try SsaFunction.new(a, "", 64)), .keeps = keeps,
+      .slots = replace(&mut body.localSlots, Vec<usize>.new(a)), .calls = Vec<CopiedCall>.new(a),
+    })
+    try origins.bodyIndex.push(fs.bodyIndex)
+  }
+  _ := try ssa_always.finish(&mut bodies, &mut origins.copied, skipped)
+  return .Ok(bodies)
 }
 
 owned struct LowerJob {
@@ -3306,8 +3463,10 @@ fn runLower(worker: WorkerContext) -> bool {
       }
       if let .Err(_) = lowerOne(ctx, fs, &mut facts, &mut lowered, false, &mut dump, &skipped) { return false }
       if (!ctx.whole && ctx.isX86Linux) {
-        job.x86 = .Some(x86_emit.emitWithSlots(a, &lowered.function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
+        if let .Err(_) = alignSlots(&mut lowered.function, 16) { return false }
+        job.x86 = .Some(x86_emit.emitWithSlots(a, &mut lowered.function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(),
           "", ctx.cfg.optLevel, ctx.cfg.emitDebug, &mut job.offsets))
+        forgetAligned(&lowered.function, job.offsets.asMutSlice(), 16)
         // Debug emission still needs the slots and local objects, but
         // retaining instruction arrays for the entire module bloats memory.
         lowered.function = match SsaFunction.new(a, "", 64) {
@@ -3461,12 +3620,17 @@ fn emitUnitWhole<'a>(
   candSyms := try Vec<ByteBuf>.withCapacity(a, cfg.enableInline ? needed : 0)
   candNames := Vec<u32>.new(a)
   unitFacts := try LS.linkFactsOf(a, decls)
+  const noAlways: &[InlineBody] = { .ptr = nullptr, .len = 0 }
+  const noNames := LinkDigests.empty(a)
   inputs: LowerInputs = {
-    .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
+    .known = &noNames, .always = noAlways, .raw = false, .alloc = a, .debugImports = "", .whole = true, .lines = lines, .cfg = cfg, .parsed = parsed, .bodies = bodies,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
   }
+  origins: AlwaysOrigins = { .bodyIndex = Vec<usize>.new(a), .copied = Vec<Vec<u32>>.new(a) }
+  const always := try alwaysBodies(&inputs, &mut unitFacts, &skipped, &mut origins)
+  inputs.always = always.asSlice()
   noHits := Vec<u32>.new(a)
   batch := try lowerBatch(&inputs, fnNeeded, noHits.asSlice(), dumpSsa)
   lowered := try LS.emptyBody(a, target)
@@ -3518,6 +3682,13 @@ fn emitUnitWhole<'a>(
         hint = InlineHint.Always
       } else if (declInline) {
         hint = InlineHint.Hint
+      }
+      if (leftToLlvm(cfg) && inlinesAlways(cfg, target)) {
+        const body := &bodyRecs[fs.bodyIndex]
+        const decl := &decls[@cast<usize>(bodies[fs.bodyIndex].declId)]
+        if ((attributes & attributeNoInline) == 0 && !decl.isNoInline && isVectorHelper(target, declSess, decl, body)) {
+          lowered.function.cAttributes = attributes | attributeAlwaysInline
+        }
       }
       // A generic destructor may be called on every exit from many
       // functions. Keep one copy of its body when eliding the glue call.
@@ -3690,7 +3861,8 @@ fn emitUnitWhole<'a>(
     if (specialize && (cfg.backend == UnitBackend.Wasm || nativeOps)) {
       budget.localResultThreshold = nativeOps ? budget.alwaysThreshold : 640
     }
-    res := try ssa_inline.inlineForBuild(a, &mut cands, budget, specialize, !bodyCache.discardTemplates || cfg.emitSeenTable)
+    incomplete: &'static [bool] = { .ptr = nullptr, .len = 0 }
+    res := try ssa_inline.inlineForBuild(a, &mut cands, budget, specialize, !bodyCache.discardTemplates || cfg.emitSeenTable, incomplete)
     opt.inlinedCalls = @cast<u64>(res.totalInlined)
     opt.inlineDecisions = replace<Vec<InlinerDecisions>>(&mut res.decisions, Vec<InlinerDecisions>.new(a))
     ds := opt.inlineDecisions.asSlice()
@@ -3767,11 +3939,15 @@ fn emitUnitWhole<'a>(
 
   noConsts: &[ConstInitBinding] = { .ptr = nullptr, .len = 0 }
   ifaceHashes := (stageSsa || bodyCache.discardTemplates) ? Vec<IfaceHashBinding>.new(a) : try buildIfaceHashBindings(a, &declSess.interfaces)
+  links := LinkDigests.empty(a)
+  if (cfg.emitSeenTable || (!stageSsa && !bodyCache.discardTemplates)) { _ := try addNameDigests(&mut links, declSess) }
+  if (!stageSsa && !bodyCache.discardTemplates) { _ := try addLinkDigests(&mut links, decls, 0, declSess) }
   env: BodyReadEnv = {
     .scope = &parsed.scope,
     .constInits = noConsts,
     .calleeSsas = calleeBindings.asSlice(),
     .ifaceHashes = ifaceHashes.asSlice(),
+    .links = &links,
   }
   const reuse := !stageSsa && cfg.enableInline && !cfg.emitDebug && !cfg.emitSeenTable
     && bodyCache.discardTemplates && !bodyCache.disableCache && persist.isEnabled() && (isAarch64 || isX86Linux)
@@ -3938,9 +4114,15 @@ fn emitUnitWhole<'a>(
         }
         if (target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable && !cfg.emitDebug
           && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          byteTables := Vec<DataObject>.new(a)
+          if (cfg.optLevel.isSpeed()) {
+            _ := try ssa_pipeline.improveByteLoops(&mut cand.function, &skipped, &mut byteTables)
+          }
+          try addTables(&mut info.localObjects, &mut byteTables)
           _ := try ssa_equal_bytes.expandVariable(&mut cand.function)
           _ := try ssa_word_copies.expand(&mut cand.function, true)
           ssa_word_copies.keepShort(&mut cand.function)
+          _ := try x86_vector.narrowProducts(&mut cand.function)
           _ := try ssa_threading.threadDispatch(&mut cand.function)
           cand.function.clampDenseSwitch = true
           cand.function.predictState = true
@@ -3978,7 +4160,7 @@ fn emitUnitWhole<'a>(
       }
       llvmBase := ContentHash { .high = 0, .low = 0 }
       if (cfg.emitSeenTable) {
-        reads := try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents)
+        reads := try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents, declSess, &links)
         llvmBase = Seen.computeFnBaseSeenDigest(cov.unitTag.asBytes(), fs.linkSymbol.asBytes(), bodyKeys[bIdx], &reads, idents)
         try llvmSeen(a, opt, cov, &cand.function, llvmBase)
       }
@@ -4006,7 +4188,7 @@ fn emitUnitWhole<'a>(
     key: BodyCacheKey = {}
     cached := BodyLookupResult.Miss
     if (!bodyCache.discardTemplates || cfg.emitSeenTable) {
-      reads = try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents)
+      reads = try collectBodyReads(a, &bodies[bIdx], &bodyRecs[bIdx], unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents, declSess, &links)
       if (cfg.enableInline && ci < opt.inlineDecisions.len()) {
         calleeReads := opt.inlineDecisions.asSlice()[ci].reads.asSlice()
         ri: usize = 0
@@ -4031,6 +4213,7 @@ fn emitUnitWhole<'a>(
         constArgHash = opt.inlineDecisions.asSlice()[ci].constArgHash
       }
       key = optBodyKey(bodyKeys[bIdx], cfg, constArgHash)
+      env.ordinal = bodyRecs[bIdx].ordinal
       if (!bodyCache.discardTemplates) { cached = bodyCache.lookup(key, &env) }
     }
     // A cached fragment holds machine code only. Rebuild small public
@@ -4112,7 +4295,7 @@ fn emitUnitWhole<'a>(
         singleX86 := X86Fragment.new(a)
         failed := try emitDirectFunction(
           a,
-          &cand.function,
+          &mut cand.function,
           fs.linkSymbol.asBytes(),
           fs.exportedSymbol.asBytes(),
           info.localObjects.asSlice(),
@@ -4157,7 +4340,7 @@ fn emitUnitWhole<'a>(
             .funcName = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()),
             .isInline = decls[@cast<usize>(bodyRecs[bIdx].declId)].isInline,
             .hasStaticStorage = fs.binding == SymbolBinding.Local,
-            .hasExternDecl = fs.binding == SymbolBinding.External,
+            .hasBlockExterns = bodies[bIdx].blockExterns.len() != 0,
             .addressTaken = false,
             .usesModifiableStaticLocal = bodies[bIdx].reconcileFacts.definesModifiableStaticLocal,
             .usesInternalLinkageRef = irSlice.len > 0,
@@ -4434,6 +4617,7 @@ fn parseBodiesWithCache<'a>(
   bodies: &mut Vec<TypedBody>,
   cacheHitIdx: &mut Vec<u32>,
   bodyKeys: &mut Vec<BodyCacheKey>,
+  links: &mut LinkDigests,
 ) -> Result<bool, AllocError> {
   monoIds := Vec<u32>.new(a)
   monoNames := Vec<u32>.new(a)
@@ -4457,6 +4641,27 @@ fn parseBodiesWithCache<'a>(
     fStream.appendWord(modeHash.low, 8)
     fStream.appendWord(cfg.x86Features, 8)
     fStream.appendByte(cfg.emitSeenTable ? 1 : 0)
+    // A body holds copies of those it calls, and does not know which before it is parsed.
+    if (inlinesAlways(cfg, target)) {
+      const templates := declSess.generics.templates.asSlice()
+      for (i := 0usize; i < templates.len; i++) {
+        if (!templates[i].hints.alwaysInline) { continue }
+        fStream.append(templates[i].name.asBytes())
+        fStream.append(templates[i].methodName.asBytes())
+        fStream.appendWord(templates[i].tokensHash.high, 8)
+        fStream.appendWord(templates[i].tokensHash.low, 8)
+        templates[i].appendReads(&mut fStream)
+      }
+      for (i := 0usize; i < parsed.typed.bodies.len(); i++) {
+        const rec := parsed.typed.bodies.at(i)
+        const decl := parsed.typed.decls.at(@cast<usize>(rec.declId))
+        if (rec.monoTemplateIdx != NO_MONO_TEMPLATE || !isCopied(cfg, target, declSess, decl, rec)) { continue }
+        const tokens := computeBodyTokensDigest(unit.chunks.asSlice(), rec, declSess, chunkPool, embedPool, idents, cfg.emitDebug && !wholeUnit)
+        fStream.append(idents.spelling(decl.name))
+        fStream.appendWord(tokens.high, 8)
+        fStream.appendWord(tokens.low, 8)
+      }
+    }
     if (cfg.emitSeenTable && extraDefinedSyms.len > 0) {
       fStream.appendWord(@cast<u64>(extraDefinedSyms.len), 4)
       i: usize = 0
@@ -4473,9 +4678,11 @@ fn parseBodiesWithCache<'a>(
   layouts: BodyLayouts = { .tags = Vec<LayoutEntry>.new(a) }
   const monoKeys := needKeys && declSess.velEnabled
   monoFrom: usize = 0
+  linked := 0usize
   monoName := ByteBuf.new(a)
   if (monoKeys) {
     try prepareBodyTagDigests(a, idents, &mut parsed.scope, &mut layouts, &declSess.types, target)
+    _ := try addNameDigests(links, declSess)
   }
 
   bi: usize = 0
@@ -4485,11 +4692,15 @@ fn parseBodiesWithCache<'a>(
     }
     decls := parsed.typed.decls.asSlice()
     bodyRecs := parsed.typed.bodies.asSlice()
+    // Instances join the declarations as their users are read.
+    if (monoKeys && !wholeUnit) { linked = try addLinkDigests(links, decls, linked, declSess) }
     readEnv: BodyReadEnv = {
       .scope = &parsed.scope,
+      .ordinal = bodyRecs[bi].ordinal,
       .constInits = noConsts,
       .calleeSsas = noCallees,
       .ifaceHashes = hashes.asSlice(),
+      .links = links,
     }
 
     fDecl := decls[@cast<usize>(bodyRecs[bi].declId)]
@@ -4543,7 +4754,13 @@ fn parseBodiesWithCache<'a>(
       }
     }
     parsedHit := U32_MAX
-    if (cfg.emitDebug) {
+    // Code of its own can come from the cache while calls of it still need the body to copy.
+    const copied := isCopied(cfg, target, declSess, &fDecl, &bodyRecs[bi])
+    externs := false
+    if let BodyLookupResult.Hit { entryIdx } = frontLookup {
+      externs = bodyCache.templateAt(entryIdx).reconcileFacts.hasBlockExterns
+    }
+    if (cfg.emitDebug || copied || externs) {
       match frontLookup {
         BodyLookupResult.Hit { entryIdx } => {
           parsedHit = entryIdx
@@ -4580,7 +4797,8 @@ fn parseBodiesWithCache<'a>(
           embedPool,
           idents
         )
-        if (declSess.velEnabled && parsedHit == U32_MAX && tb.errorCount == 0) {
+        // The check also finds the drops of the body, which copies of it need.
+        if (declSess.velEnabled && (parsedHit == U32_MAX || copied) && tb.errorCount == 0) {
           bc := try BC.checkTypedBody(a, &tb, decls, &declSess.types, declSess.strictUnsafe, traceBorrow)
           if (traceBorrow) { try stats.recordResult(&bc) }
           findings := bc.findings.asSlice()
@@ -4606,11 +4824,14 @@ fn parseBodiesWithCache<'a>(
         // a declaration. Keep the newly checked body for reconciliation, but
         // reuse its machine code if the saved dependencies now all match.
         if (missingMono && bodies.asSlice()[bi].errorCount == 0) {
+          linked = try addLinkDigests(links, parsed.typed.decls.asSlice(), linked, declSess)
           lateEnv: BodyReadEnv = {
             .scope = &parsed.scope,
+            .ordinal = parsed.typed.bodies.at(bi).ordinal,
             .constInits = noConsts,
             .calleeSsas = noCallees,
             .ifaceHashes = hashes.asSlice(),
+            .links = links,
           }
           if let .Some(idx) = try persist.loadBodyTemplate(
             bodyKeys.asSlice()[bi], persistTargetTag, persistOptTag, &lateEnv, idents, bodyCache
@@ -4698,6 +4919,7 @@ fn lowerUnitFileObjects(
 
 fn emitSingleDirectBodyMiss<'a>(
   inputs: &LowerInputs<'a>,
+  origins: &AlwaysOrigins,
   batch: &mut Vec<LowerJob>,
   cov: &Coverage,
   dumpSsa: bool,
@@ -4722,6 +4944,7 @@ fn emitSingleDirectBodyMiss<'a>(
   x86Frag: &mut X86Fragment,
   localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
+  copiedBodies: &mut Vec<Vec<CopiedBody>>,
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   a := inputs.alloc
@@ -4752,8 +4975,25 @@ fn emitSingleDirectBodyMiss<'a>(
   singleX86 := X86Fragment.new(a)
   localDataTemplates := Vec<LocalDataTemplate>.new(a)
   storedPlaces := Vec<i32>.new(a)
+  copyLines := Vec<u32>.new(a)
   reads := (bodyCache.discardTemplates && !cfg.emitSeenTable) ? BodyReadSet.empty(a)
-  : try collectBodyReads(a, body, bodyRec, unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents)
+  : try collectBodyReads(a, body, bodyRec, unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents, declSess, inputs.known)
+  if (!bodyCache.discardTemplates) {
+    // A change of anything the copied bodies use changes this one as well.
+    all := replace(&mut lowered.copied, Vec<u32>.new(a))
+    for (i := 0usize; i < all.len(); i++) {
+      const at := @cast<usize>(*all.at(i))
+      const from := *origins.bodyIndex.at(at)
+      const more := try collectBodyReads(a, &inputs.bodies[from], parsed.typed.bodies.at(from), unit.chunks.asSlice(), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunks, idents, declSess, inputs.known)
+      _ := try absorbReads(&mut reads, &more, &parsed.scope)
+      const nested := origins.copied.at(at).asSlice()
+      for (n := 0usize; n < nested.len; n++) {
+        known := false
+        for (k := 0usize; k < all.len(); k++) { if (*all.at(k) == nested[n]) { known = true } }
+        if (!known) { try all.push(nested[n]) }
+      }
+    }
+  }
   rawBase := ContentHash { .high = 0, .low = 0 }
   seen := ByteBuf.new(a)
   if (cfg.emitSeenTable) {
@@ -4763,6 +5003,7 @@ fn emitSingleDirectBodyMiss<'a>(
     try addDirectObject(a, &obj, &mut singleA64, &mut singleX86, isAarch64, &mut localDataTemplates, localSymbols)
   }
 
+  if ((isAarch64 || isX86Linux) && Type.isVariant(&native, .None)) { _ := try alignSlots(&mut lowered.function, 16) }
   if (isAarch64) {
     match aarch64_emit.emitWithSeen(a, &lowered.function, fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes(), seen.asBytes()) {
       .Ok(emitted) => { _ := try singleA64.functions.push(emitted) },
@@ -4783,7 +5024,7 @@ fn emitSingleDirectBodyMiss<'a>(
       .Some(v) => v,
       .None => x86_emit.emitWithSlots(
         a,
-        &lowered.function,
+        &mut lowered.function,
         fs.linkSymbol.asBytes(),
         fs.exportedSymbol.asBytes(),
         seen.asBytes(),
@@ -4792,6 +5033,7 @@ fn emitSingleDirectBodyMiss<'a>(
         &mut slotOffsets
       ),
     }
+    forgetAligned(&lowered.function, slotOffsets.asMutSlice(), 16)
     if (cfg.emitDebug) {
       slots := lowered.localSlots.asSlice()
       offsets := slotOffsets.asSlice()
@@ -4807,6 +5049,28 @@ fn emitSingleDirectBodyMiss<'a>(
         try localPlaces.push(Vec<i32>.new(a))
       }
       localPlaces.asMutSlice()[bIdx] = places
+      const calls := lowered.calls.asSlice()
+      copies := try Vec<CopiedBody>.withCapacity(a, calls.len)
+      names := try Vec<u64>.withCapacity(a, calls.len)
+      for (c := 0usize; c < calls.len; c++) {
+        const from := *origins.bodyIndex.at(@cast<usize>(calls[c].body))
+        its := try Vec<i32>.withCapacity(a, calls[c].slots.len())
+        for (k := 0usize; k < calls[c].slots.len(); k++) {
+          const slot := *calls[c].slots.at(k)
+          try its.push(slot < offsets.len ? offsets[slot] : 0)
+        }
+        try copies.push(CopiedBody { .body = from, .call = calls[c].call, .places = its })
+        try copyLines.push(bodyBaseLine(unit.chunks.asSlice(), parsed.typed.bodies.at(from), chunks))
+        for (s := 0usize; s < inputs.specs.len; s++) {
+          if (inputs.specs[s].bodyIndex == from) {
+            try names.push(bodyNameHash(inputs.specs[s].linkSymbol.asBytes()))
+            break
+          }
+        }
+      }
+      _ := try storeCopies(&mut storedPlaces, copies.asSlice(), names.asSlice(), baseInstance, baseLine, copyLines.asSlice())
+      while (copiedBodies.len() <= bIdx) { try copiedBodies.push(Vec<CopiedBody>.new(a)) }
+      copiedBodies.asMutSlice()[bIdx] = copies
     }
     match emitRes {
       .Ok(emitted) => { _ := try singleX86.functions.push(emitted) },
@@ -4850,9 +5114,9 @@ fn emitSingleDirectBodyMiss<'a>(
       if (isAarch64) {
         encodedBody = try singleA64.encode()
       } else if (cfg.emitDebug) {
-        rebasePlaces(&mut singleX86, baseInstance, baseLine, true)
+        rebasePlaces(&mut singleX86, baseInstance, baseLine, copyLines.asSlice(), true)
         encodedBody = try singleX86.encode()
-        rebasePlaces(&mut singleX86, baseInstance, baseLine, false)
+        rebasePlaces(&mut singleX86, baseInstance, baseLine, copyLines.asSlice(), false)
       } else {
         encodedBody = try singleX86.encode()
       }
@@ -4868,7 +5132,7 @@ fn emitSingleDirectBodyMiss<'a>(
         .funcName = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()),
         .isInline = decls[@cast<usize>(bodyRec.declId)].isInline,
         .hasStaticStorage = fs.binding == SymbolBinding.Local,
-        .hasExternDecl = fs.binding == SymbolBinding.External,
+        .hasBlockExterns = body.blockExterns.len() != 0,
         .addressTaken = false,
         .usesModifiableStaticLocal = body.reconcileFacts.definesModifiableStaticLocal,
         .usesInternalLinkageRef = irSlice.len > 0,
@@ -4940,7 +5204,9 @@ fn emitUnitDirectBodies<'a>(
   x86Frag: &mut X86Fragment,
   localSymbols: &mut LocalNames,
   localPlaces: &mut Vec<Vec<i32>>,
+  copiedBodies: &mut Vec<Vec<CopiedBody>>,
   errorDetail: &mut ByteBuf,
+  links: &LinkDigests,
 ) -> Result<bool, AllocError> {
   bodyRecs := parsed.typed.bodies.asSlice()
   skipped := ssa_pipeline.skippedFromEnv(a)
@@ -4959,12 +5225,17 @@ fn emitUnitDirectBodies<'a>(
       try imports.pushBytes(dependencyAt(deps, j).inlineBodies.asBytes())
     }
   }
+  const noAlways: &[InlineBody] = { .ptr = nullptr, .len = 0 }
   inputs: LowerInputs = {
-    .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
+    .known = links, .always = noAlways, .raw = false, .alloc = a, .debugImports = imports.asBytes(), .whole = false, .lines = cfg.emitDebug, .cfg = cfg, .parsed = parsed, .bodies = bodySlice,
     .specs = fnSpecs, .mode = mode, .target = target, .declSess = declSess, .embedPool = embedPool,
     .idents = idents, .features = x86FeatSlice, .hasFma = hasX86Fma, .isAarch64 = isAarch64, .isX86Linux = isX86Linux,
     .objects = fileRoObjects,
   }
+  if (unitFacts.len() == 0 && inlinesAlways(cfg, target)) { unitFacts = try LS.linkFactsOf(a, parsed.typed.decls.asSlice()) }
+  origins: AlwaysOrigins = { .bodyIndex = Vec<usize>.new(a), .copied = Vec<Vec<u32>>.new(a) }
+  const always := try alwaysBodies(&inputs, &mut unitFacts, &skipped, &mut origins)
+  inputs.always = always.asSlice()
   // Direct body hits contain only machine code. Recreate small inline
   // method summaries even on hits, from the typed bodies retained for
   // debug information. Publish before parallel lowering starts.
@@ -4998,7 +5269,10 @@ fn emitUnitDirectBodies<'a>(
     bIdx := fs.bodyIndex
     asLocalInline := fnEmitAsLocal[fi]
     if (fs.binding == SymbolBinding.Local || asLocalInline) {
-      _ := try localSymbols.add(a, fs.linkSymbol.asBytes())
+      const symbol := fs.linkSymbol.asBytes()
+      _ := try localSymbols.add(a, symbol)
+      // The adapter without the suffix is part of the same fragment.
+      if (LS.isVectorEntry(symbol)) { _ := try localSymbols.add(a, symbol[0..symbol.len - LS.VECTOR_ENTRY.len]) }
     }
     if (fs.binding != SymbolBinding.InlineOnly || asLocalInline) {
       hit := hitSlice[bIdx]
@@ -5018,14 +5292,15 @@ fn emitUnitDirectBodies<'a>(
         } else if (isX86Linux) {
           cachedFrag := try decodeX86(a, tmpl.codeBytes.asBytes())
           if (cfg.emitDebug) {
-            rebasePlaces(&mut cachedFrag, baseInstance, baseLine, false)
             cached := tmpl.localPlaces.asSlice()
-            places := try Vec<i32>.withCapacity(a, cached.len)
-            pl: usize = 0
-            while (pl < cached.len) {
-              try places.push(cached[pl])
-              pl = pl + 1
-            }
+            copies := Vec<CopiedBody>.new(a)
+            copyLines := Vec<u32>.new(a)
+            const own := try loadCopies(a, cached, fnSpecs, bodyRecs, unit.chunks.asSlice(), chunkPool, baseInstance, baseLine, &mut copies, &mut copyLines)
+            rebasePlaces(&mut cachedFrag, baseInstance, baseLine, copyLines.asSlice(), false)
+            places := try Vec<i32>.withCapacity(a, own)
+            for (pl := 0usize; pl < own; pl++) { try places.push(cached[pl]) }
+            while (copiedBodies.len() <= bIdx) { try copiedBodies.push(Vec<CopiedBody>.new(a)) }
+            copiedBodies.asMutSlice()[bIdx] = copies
             while (localPlaces.len() <= bIdx) {
               try localPlaces.push(Vec<i32>.new(a))
             }
@@ -5038,7 +5313,7 @@ fn emitUnitDirectBodies<'a>(
           unitFacts = try LS.linkFactsOf(a, parsed.typed.decls.asSlice())
         }
         bodyFailed := try emitSingleDirectBodyMiss(
-          &inputs, &mut batch,
+          &inputs, &origins, &mut batch,
           cov, dumpSsa, dump, chunkPool, unit,
           fs,
           bIdx,
@@ -5058,6 +5333,7 @@ fn emitUnitDirectBodies<'a>(
           x86Frag,
           localSymbols,
           localPlaces,
+          copiedBodies,
           errorDetail
         )
         if (bodyFailed) {
@@ -5070,27 +5346,27 @@ fn emitUnitDirectBodies<'a>(
   return .Ok(emitFailed)
 }
 
-// Defines the bulk FNV-1a routine, private to this unit, when one of its functions calls it.
-fn addByteHash(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localSymbols: &mut LocalNames) -> Result<bool, AllocError> {
-  const staged := opt.llvmFunctions.asSlice()
-  for (i: usize = 0; i < staged.len; i++) {
-    if (!x86_fnv1a.calls(&staged[i].function)) { continue }
-    try localSymbols.add(a, x86_fnv1a.name())
-    try localSymbols.add(a, x86_fnv1a.stateName())
-    try opt.llvmFunctions.push(LoweredFunction { .function = try x86_fnv1a.definition(a), .exported = ByteBuf.new(a) })
-    try opt.llvmObjects.push(try x86_fnv1a.state(a))
-    return .Ok(true)
+// Defines the bulk routines this unit's functions call (`x86_routines`), private to it.
+fn addRoutines(a: AllocRef, opt: &mut OptOutputs, frag: &mut X86Fragment, localSymbols: &mut LocalNames) -> Result<bool, AllocError> {
+  for (which: usize = 0; which < x86_routines.ROUTINES; which++) {
+    const bulk := x86_routines.routine(which)
+    staged := false
+    for (i: usize = 0; i < opt.llvmFunctions.len() && !staged; i++) { staged = bulk.calledBy(&opt.llvmFunctions.asSlice()[i].function) }
+    emitted := false
+    for (i: usize = 0; i < frag.functions.len() && !staged && !emitted; i++) { emitted = bulk.named(frag.functions.asSlice()[i].symbols.asSlice()) }
+    if (staged || emitted) {
+      try localSymbols.add(a, bulk.name)
+      try localSymbols.add(a, bulk.stateName)
+    }
+    if (staged) {
+      try opt.llvmFunctions.push(LoweredFunction { .function = try bulk.definition(a), .exported = ByteBuf.new(a) })
+      try opt.llvmObjects.push(try bulk.state(a))
+    } else if (emitted) {
+      try frag.functions.push(try bulk.function(a))
+      try frag.objects.push(try bulk.stateObject(a))
+    }
   }
-  const direct := frag.functions.asSlice()
-  for (i: usize = 0; i < direct.len; i++) {
-    if (!x86_fnv1a.named(direct[i].symbols.asSlice())) { continue }
-    try localSymbols.add(a, x86_fnv1a.name())
-    try localSymbols.add(a, x86_fnv1a.stateName())
-    try frag.functions.push(try x86_fnv1a.function(a))
-    try frag.objects.push(try x86_fnv1a.stateObject(a))
-    return .Ok(true)
-  }
-  return .Ok(false)
+  return .Ok(true)
 }
 
 fn buildUnitDwarfIfNeeded(
@@ -5108,6 +5384,7 @@ fn buildUnitDwarfIfNeeded(
   x86Frag: &X86Fragment,
   target: &CTarget,
   localPlaces: &[Vec<i32>],
+  copiedBodies: &[Vec<CopiedBody>],
 ) -> Result<DwarfUnit, AllocError> {
   mainFile := fileName
   instances := unit.positionMap.instances.asSlice()
@@ -5158,7 +5435,8 @@ fn buildUnitDwarfIfNeeded(
     target,
     &unit.positionMap,
     bodySymbols.asSlice(),
-    localPlaces
+    localPlaces,
+    copiedBodies
   )
 }
 
@@ -5166,6 +5444,8 @@ fn computeHeaderInlineDemand(
   a: AllocRef,
   fnSpecs: &[EmitFunctionSpec],
   bodySlice: &[TypedBody],
+  bodyCache: &BodyCacheStore,
+  hits: &[u32],
   fnNeeded: &mut Vec<bool>,
   fnEmitAsLocal: &mut Vec<bool>,
 ) -> Result<bool, AllocError> {
@@ -5195,8 +5475,22 @@ fn computeHeaderInlineDemand(
   i = 0
   while (i < pending.len()) {
     ci := pending.asSlice()[i]
-    typed := &bodySlice[fnSpecs[ci].bodyIndex].typed
+    const bIdx := fnSpecs[ci].bodyIndex
+    typed := &bodySlice[bIdx].typed
     exprs := typed.exprs.asSlice()
+    // A body from the cache has no expressions, but its reads name what it uses.
+    if (exprs.len == 0 && bIdx < hits.len && hits[bIdx] != U32_MAX) {
+      const reads := bodyCache.readsAt(hits[bIdx]).identReads.asSlice()
+      for (r := 0usize; r < reads.len; r++) {
+        for (hi := 0usize; hi < candidates.len; hi++) {
+          const ji := candidates[hi]
+          if (needed[ji] || fnSpecs[ji].name != reads[r].name) { continue }
+          needed[ji] = true
+          asLocal[ji] = true
+          try pending.push(ji)
+        }
+      }
+    }
     ei: usize = 0
     while (ei < exprs.len) {
       ex := exprs[ei]
@@ -5298,6 +5592,7 @@ fn compileParsedUnit<'a>(
   cacheHitIdx := Vec<u32>.new(a)
   bodyKeys := Vec<BodyCacheKey>.new(a)
   borrowStats := BorrowStats.empty(a)
+  links := LinkDigests.empty(a)
   _ := try parseBodiesWithCache(
     a,
     deps,
@@ -5323,7 +5618,8 @@ fn compileParsedUnit<'a>(
     extraDefinedSyms,
     &mut bodies,
     &mut cacheHitIdx,
-    &mut bodyKeys
+    &mut bodyKeys,
+    &mut links
   )
 
   plan := try Rec.reconcileUnitWithSymbols(
@@ -5390,8 +5686,17 @@ fn compileParsedUnit<'a>(
     &mut x86Frag
   )
 
-  fnSpecs := plan.functions.asSlice()
   decls := parsed.typed.decls.asSlice()
+  // Calls that stay calls pass their vectors in vector registers.
+  if (inlinesAlways(cfg, target) && declSess.velEnabled) {
+    const specs := plan.functions.asMutSlice()
+    for (i := 0usize; i < specs.len; i++) {
+      if (specs[i].binding == SymbolBinding.Local && LS.hasVectorEntry(&decls[@cast<usize>(specs[i].declId)], &declSess.types, target)) {
+        try specs[i].linkSymbol.pushStr(LS.VECTOR_ENTRY)
+      }
+    }
+  }
+  fnSpecs := plan.functions.asSlice()
   cov := try coverageForUnit(a, cfg, modulePath, fileName, extraDefinedSyms, fnSpecs, decls, declSess, idents, hashes.asSlice(), auxObjects.asSlice())
   if (declSess.velEnabled) {
     mdi: usize = 0
@@ -5419,9 +5724,10 @@ fn compileParsedUnit<'a>(
   bodySlice := bodies.asSlice()
   fnNeeded := Vec<bool>.new(a)
   fnEmitAsLocal := Vec<bool>.new(a)
-  _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, &mut fnNeeded, &mut fnEmitAsLocal)
+  _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, bodyCache, cacheHitIdx.asSlice(), &mut fnNeeded, &mut fnEmitAsLocal)
 
   localPlaces := Vec<Vec<i32>>.new(a)
+  copiedBodies := Vec<Vec<CopiedBody>>.new(a)
   emitFailed := false
   if (wholeUnit) {
     emitFailed = try emitUnitWhole(
@@ -5481,7 +5787,9 @@ fn compileParsedUnit<'a>(
       &mut x86Frag,
       &mut localSymbols,
       &mut localPlaces,
-      &mut errorDetail
+      &mut copiedBodies,
+      &mut errorDetail,
+      &links
     )
   }
 
@@ -5489,7 +5797,7 @@ fn compileParsedUnit<'a>(
     if (isAarch64) { Seen.applyUnitDataDigestToA64Frag(&mut a64Frag, cov.dataDigest) }
     if (isX86Linux) { Seen.applyUnitDataDigestToX86Frag(&mut x86Frag, cov.dataDigest) }
   }
-  if (isX86Linux && !emitFailed) { _ := try addByteHash(a, &mut opt, &mut x86Frag, &mut localSymbols) }
+  if (isX86Linux && !emitFailed) { _ := try addRoutines(a, &mut opt, &mut x86Frag, &mut localSymbols) }
   auxSlice := auxObjects.asSlice()
   ai: usize = 0
   while (ai < auxSlice.len) {
@@ -5520,7 +5828,8 @@ fn compileParsedUnit<'a>(
       &a64Frag,
       &x86Frag,
       target,
-      localPlaces.asSlice()
+      localPlaces.asSlice(),
+      copiedBodies.asSlice()
     )
     dwarfUnit = .Some(du)
   }
@@ -6237,13 +6546,24 @@ fn populateElfLinkOptions(
       try options.objects.push(try ByteBuf.fromSlice(a, v.path.asBytes()))
     } else if (Type.isVariant(inp, .StaticArchive)) {
       v := &Type.payload(inp, .StaticArchive)
-      try options.archives.push(try ByteBuf.fromSlice(a, v.path.asBytes()))
+      try options.libraries.push(try elf_link.LibraryInput.file(a, v.path.asBytes(), v.path.asBytes(), false))
+    } else if (Type.isVariant(inp, .SharedLibrary)) {
+      v := &Type.payload(inp, .SharedLibrary)
+      try options.libraries.push(try elf_link.LibraryInput.file(a, v.path.asBytes(), v.spelled.asBytes(), v.asNeeded))
+    } else if (Type.isVariant(inp, .Mode)) {
+      v := &Type.payload(inp, .Mode)
+      if (v.mode == LinkMode.ExportDynamic) { options.exportDynamic = true }
+      if (v.mode == LinkMode.Static) {
+        options.requireStatic = true
+        options.allowStatic = true
+        options.incremental = false
+      }
     } else if (Type.isVariant(inp, .SearchPath)) {
       v := &Type.payload(inp, .SearchPath)
       try options.searchPaths.push(try ByteBuf.fromSlice(a, v.path.asBytes()))
     } else if (Type.isVariant(inp, .Library)) {
       v := &Type.payload(inp, .Library)
-      try options.libraries.push(try ByteBuf.fromSlice(a, v.name.asBytes()))
+      try options.libraries.push(try elf_link.LibraryInput.named(a, v.name.asBytes(), v.asNeeded))
     } else if (Type.isVariant(inp, .RPath)) {
       v := &Type.payload(inp, .RPath)
       try options.rpaths.push(try ByteBuf.fromSlice(a, v.value.asBytes()))
@@ -6265,20 +6585,18 @@ pub fn hasDebugUnits(units: &[CompiledUnit]) -> bool {
   return false
 }
 
-/// Record local linkage before the final merge, which preserves function order.
-/// Only Vel module-local definitions qualify. Native C bodies have no retained
-/// symbol metadata in this format and may need to survive even without callers.
-fn recordX86Roots(a: AllocRef, unit: &CompiledUnit, roots: &mut Vec<bool>) -> Result<bool, AllocError> {
+/// Record which functions must stay before the final merge, which preserves function order.
+/// An executable exports nothing, so a Vel function without callers can go, public or not. Native C
+/// bodies have no retained symbol metadata in this format and may need to survive even without callers.
+fn recordX86Roots(unit: &CompiledUnit, roots: &mut Vec<bool>) -> Result<bool, AllocError> {
   const frag := &unit.x86Fragment
   if (!frag.weakFunctions.isEmpty()) { return .Ok(false) }
-  const locals := unit.localSymbols.asSlice()
-  const names := try buildLocalNameSet(a, locals)
   const funcs := frag.functions.asSlice()
   for (i: usize = 0; i < funcs.len; i++) {
     const name := funcs[i].symbol.asBytes()
-    const local := funcs[i].exported.isEmpty() && hasVelPrefix(name, "__vel_u_")
-    && isInLocalNameSet(names.asSlice(), locals, name)
-    try roots.push(!local)
+    const exported := funcs[i].exported.asBytes()
+    const velName := hasVelPrefix(name, "vel_") || hasVelPrefix(name, "__vel_u_")
+    try roots.push(!velName || (exported.len != 0 && !hasVelPrefix(exported, "vel_")))
   }
   return .Ok(true)
 }
@@ -6302,6 +6620,7 @@ pub fn linkX86ElfExecutable(
   nativeInputs: &[NativeLinkInput],
   includeStart: bool,
   gcSections: bool,
+  allowStatic: bool,
 ) -> Result<ByteBuf, CompileUnitError> {
   const withDebug := hasDebugUnits(units)
   merged := X86Fragment.new(a)
@@ -6324,7 +6643,7 @@ pub fn linkX86ElfExecutable(
   i: usize = 0
   while (i < units.len) {
     if (prune) {
-      prune = try cuMapAllocBool(recordX86Roots(a, &units[i], &mut roots))
+      prune = try cuMapAllocBool(recordX86Roots(&units[i], &mut roots))
     }
     fragment := replace(&mut units[i].x86Fragment, X86Fragment.new(a))
     if (multiTu) {
@@ -6346,6 +6665,7 @@ pub fn linkX86ElfExecutable(
   options := ElfLinkOptions.executable(a)
   _ := try cuMapAllocBool(populateElfLinkOptions(a, &mut options, nativeInputs, includeStart))
   options.gcSections = gcSections
+  options.allowStatic = (allowStatic && !withDebug) || options.requireStatic
   return match elf_link.linkPlainFragment(a, &mut merged, &options) {
     .Ok(value) => {
       // With `-g`, the units' debug sections go after the linked image.

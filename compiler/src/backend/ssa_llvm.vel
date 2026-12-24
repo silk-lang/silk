@@ -61,8 +61,10 @@ import backend.ssa_function {
   none,
 }
 import backend.ssa_graph { SsaGraph }
+import backend.ssa_lanes { mostInPairs }
 import backend.ssa_late_choices as ssa_late_choices
 import backend.ssa_prediction as ssa_prediction
+import backend.x86_frame.types { Weave, weaveOf }
 import semantic.intern_index { InternIndex }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
@@ -70,6 +72,27 @@ import std.encoding.endian { readU16Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+// Whether a shuffle keeps the low bytes of words that `pmulhuw` made and that hold no more than a
+// byte. LLVM doesn't bound such a word and would clear its high half before packing.
+fn packsHighHalves(f: &SsaFunction, inst: &Instruction) -> bool {
+  if (!inst.kind.equals(Kind.vector(Kind.integer(8), 16))) { return false }
+  if let Operation.Shuffle { start, count } = inst.operation {
+    if (weaveOf(f.immediatesAt(start, count), count) != Weave.Even) { return false }
+  } else { return false }
+  const ops := f.operandsOfInst(inst)
+  for (i := 0usize; i < 2; i++) {
+    const cast := f.producerOf(ops[i])
+    if (cast == ~0usize || mostInPairs(f, ops[i], 8) > 0xff) { return false }
+    if let Operation.Cast { .. } = f.instructionRef(cast).operation {} else { return false }
+    const id := f.producerOf(f.operandsOf(cast)[0])
+    if (id == ~0usize) { return false }
+    if let Operation.ArchIntrinsic { operation, .. } = f.instructionRef(id).operation {
+      if (operation != ArchOperation.X86MultiplyHighWords) { return false }
+    } else { return false }
+  }
+  return true
+}
 
 // Allow if-conversion on a short integer update that rejoins the other path.
 fn cheapUpdate(f: &SsaFunction, b: usize, join: usize) -> bool {
@@ -180,8 +203,9 @@ pub owned struct EmitOptions {
   /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
   /// `/DEFAULTLIB` directives, which these objects lack.
   pub noStringBuiltins: bool,
-  /// Allow hardware address scales when LLVM runs without optimization.
-  pub scaledIndices: bool,
+  /// LLVM selects the instructions for x86-64 one by one, without optimization. Address scales and
+  /// loads of whole registers then have to be spelled out.
+  pub fastSelection: bool,
   /// Section of the target's table of functions that run before `main` (`.init_array` on ELF),
   /// or empty when the unit has none. A data object whose symbol starts with
   /// `initializerPrefix` holds the address of one such function and goes into this section.
@@ -189,6 +213,12 @@ pub owned struct EmitOptions {
   pub initializerPrefix: ByteBuf,
   /// Symbols the unit declares or defines weakly (C `__attribute__((weak))`).
   pub weakSymbols: Vec<ByteBuf>,
+  /// Symbols the unit defines with hidden visibility.
+  pub hiddenSymbols: Vec<ByteBuf>,
+  /// Symbols the unit defines with protected visibility.
+  pub protectedSymbols: Vec<ByteBuf>,
+  /// Functions of other units that this one declares `noinline`.
+  pub keptSymbols: Vec<ByteBuf>,
   /// C `__attribute__((alias))`: `aliasNames[i]` is a second symbol for what the unit defines
   /// as `aliasTargets[i]`.
   pub aliasNames: Vec<ByteBuf>,
@@ -207,10 +237,13 @@ impl EmitOptions {
       .lines = false,
       .fileBase = 0,
       .noStringBuiltins = false,
-      .scaledIndices = false,
+      .fastSelection = false,
       .initializerSection = ByteBuf.new(a),
       .initializerPrefix = ByteBuf.new(a),
       .weakSymbols = Vec<ByteBuf>.new(a),
+      .hiddenSymbols = Vec<ByteBuf>.new(a),
+      .protectedSymbols = Vec<ByteBuf>.new(a),
+      .keptSymbols = Vec<ByteBuf>.new(a),
       .aliasNames = Vec<ByteBuf>.new(a),
       .aliasTargets = Vec<ByteBuf>.new(a),
     }
@@ -1416,7 +1449,7 @@ owned struct Emitter {
   located: u64,
   /// `EmitOptions.noStringBuiltins`.
   noStringBuiltins: bool,
-  scaledIndices: bool,
+  fastSelection: bool,
   /// Optional `silk_seen` global reference to mark executed (`store volatile i8 1`) at function
   /// entry (`U64_MAX` if none).
   seenGlobalRef: u64,
@@ -1438,6 +1471,27 @@ fn indexStride(f: &SsaFunction, index: u64) -> usize {
     }
   }
   return 1
+}
+
+// Whether the load of a byte or of two bytes at `at` has to fill its register itself. A plain one
+// keeps the register's upper part and so waits for whatever was in there last. The conversion that
+// follows some loads becomes one instruction with them and fills the register already.
+fn needsWholeRegister(f: &SsaFunction, insts: &[usize], at: usize) -> bool {
+  const inst := f.instructionRef(insts[at])
+  if let Operation.Load { .. } = inst.operation {
+    if (inst.kind.isVector() || !inst.kind.isInteger()) return false
+    if (inst.kind.bits != 8 && inst.kind.bits != 16) return false
+    for (i := at + 1; i < insts.len; i++) {
+      const next := f.instructionRef(insts[i])
+      if (next.removed) continue
+      if let Operation.Cast { operation } = next.operation {
+        if (operation == Cast.ZExt || operation == Cast.SExt) return f.operandsOf(insts[i])[0] != inst.result
+      }
+      return true
+    }
+    return true
+  }
+  return false
 }
 
 // Recognize a diamond returning either table[row * stride + column]
@@ -1883,6 +1937,24 @@ impl Emitter {
     return .Ok(true)
   }
 
+  fn emitCopyLong(self: &mut Self, module: &mut Module, f: &SsaFunction, ops: &[u64], renames: &SymbolMap) -> Result<bool, EmitError> {
+    const pointer := f.addressKind()
+    const word := Kind.integer(f.addressBits)
+    kinds: [3]Kind = { pointer, pointer, word }
+    types: [3]u64 = { 0, 0, 0 }
+    args: [3]u64 = { 0, 0, 0 }
+    for (i: usize = 0; i < 3; i++) {
+      types[i] = try emitKind(module, kinds[i])
+      args[i] = try self.getValue(module, f, ops[i], renames)
+    }
+    const made := try emitResultType(module, kinds[..], 3, AbiValueClass.Default)
+    const fnType := try mapAllocU64(module.function(made, types[..], false))
+    const copy := try mapAllocU64(module.inlineAssembly(fnType, "rep movsb",
+      "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}", 1))
+    _ := try mapAllocU64(module.call(fnType, copy, args[..], 0, false))
+    return .Ok(true)
+  }
+
   fn emitCall(
     self: &mut Self,
     module: &mut Module,
@@ -2011,7 +2083,8 @@ impl Emitter {
     instIndex: usize,
     inst: &Instruction,
     renames: &SymbolMap,
-    freezePointer: bool
+    freezePointer: bool,
+    wholeRegister: bool
   ) -> Result<bool, EmitError> {
     const a := module.alloc()
     const ops := f.operandsOf(instIndex)
@@ -2087,7 +2160,12 @@ impl Emitter {
         // Freeze one arm to prevent LLVM from sinking both pointer
         // loads through the merge. The pointer feeds a load on this
         // path, so all defined executions already require a valid value.
-        const res := freezePointer ? (try mapAllocU64(module.freeze(raw))) : raw
+        res := freezePointer ? (try mapAllocU64(module.freeze(raw))) : raw
+        if (wholeRegister) {
+          const wordTy := try mapAllocU64(module.integer(32))
+          const wide := try mapAllocU64(module.cast(Bitcode.castZExt(), raw, wordTy))
+          res = try mapAllocU64(module.cast(Bitcode.castTrunc(), wide, resTy))
+        }
         self.defineValue(module, inst.result, res)
       },
       Operation.Store { offset, alignment, isVolatile } => {
@@ -2115,7 +2193,7 @@ impl Emitter {
         const base := try self.getValue(module, f, ops[0], renames)
         // A typed GEP can select a scaled address at O0. Keep the
         // original mul available for other users of the byte count.
-        const stride := self.scaledIndices ? indexStride(f, ops[1]) : 1usize
+        const stride := self.fastSelection ? indexStride(f, ops[1]) : 1usize
         indexValue := ops[1]
         if (stride != 1) { indexValue = f.operandsOf(f.producerOf(indexValue))[0] }
         const elementBits := stride * 8
@@ -2147,6 +2225,8 @@ impl Emitter {
         const lenVal := try mapAllocU64(module.intConst(wordTy, size))
         _ := try mapAllocBool(self.emitMemSet(module, f.addressBits, dst, byteVal, lenVal, isVolatile))
       },
+      // Only passes for x86-64 make this one, and a call could lead back to a `memmove` made of it.
+      Operation.CopyLong => { _ := try self.emitCopyLong(module, f, ops, renames) },
       Operation.CopyCounted => {
         const dst := try self.getValue(module, f, ops[0], renames)
         const src := try self.getValue(module, f, ops[1], renames)
@@ -2418,6 +2498,19 @@ impl Emitter {
       Operation.Shuffle { start, count } => {
         const lhs := try self.getValue(module, f, ops[0], renames)
         const rhs := try self.getValue(module, f, ops[1], renames)
+        if (packsHighHalves(f, inst)) {
+          const words := try emitKind(module, Kind.vector(Kind.integer(16), 8))
+          params: [2]u64 = { words, words }
+          const kindTy := try emitKind(module, inst.kind)
+          const fnType := try mapAllocU64(module.function(kindTy, params[..], false))
+          args: [2]u64 = {
+            try mapAllocU64(module.cast(Bitcode.castBitcast(), lhs, words)),
+            try mapAllocU64(module.cast(Bitcode.castBitcast(), rhs, words)),
+          }
+          const packed := try mapAllocU64(self.callIntrinsic(module, "llvm.x86.sse2.packuswb.128", fnType, args[..]))
+          self.defineValue(module, inst.result, packed)
+          return .Ok(true)
+        }
         const maskImms := f.immediatesAt(start, count)
         const i32Ty := try mapAllocU64(module.integer(32))
         const maskVecTy := try mapAllocU64(module.vector(count, i32Ty))
@@ -2491,8 +2584,26 @@ impl Emitter {
         const res := try mapAllocU64(module.shuffle(inserted, poisonVec, zeroMask))
         self.defineValue(module, inst.result, res)
       },
-      Operation.ArchIntrinsic { operation: _, immediate: _ } => {
-        return .Err(unsupported(UnsupportedKind.ArchIntrinsic))
+      Operation.ArchIntrinsic { operation, immediate: _ } => {
+        const isHigh := operation == ArchOperation.X86MultiplyHighWords
+        if (!isHigh && operation != ArchOperation.X86MultiplyAddWords) { return .Err(unsupported(UnsupportedKind.ArchIntrinsic)) }
+        const words := Kind.vector(Kind.integer(16), 8)
+        const wordsTy := try emitKind(module, words)
+        const madeTy := isHigh ? wordsTy : try emitKind(module, inst.kind)
+        params: [2]u64 = { wordsTy, wordsTy }
+        const fnType := try mapAllocU64(module.function(madeTy, params[..], false))
+        args: [2]u64 = {}
+        for (i := 0usize; i < 2; i++) {
+          args[i] = try self.getValue(module, f, ops[i], renames)
+          if (!f.kindOf(ops[i]).equals(words)) { args[i] = try mapAllocU64(module.cast(Bitcode.castBitcast(), args[i], wordsTy)) }
+        }
+        const name := isHigh ? "llvm.x86.sse2.pmulhu.w" : "llvm.x86.sse2.pmadd.wd"
+        res := try mapAllocU64(self.callIntrinsic(module, name, fnType, args[..]))
+        if (isHigh && !inst.kind.equals(words)) {
+          const kindTy := try emitKind(module, inst.kind)
+          res = try mapAllocU64(module.cast(Bitcode.castBitcast(), res, kindTy))
+        }
+        self.defineValue(module, inst.result, res)
       },
       Operation.InlineAsm { index, readsMemory, writesMemory, sideEffects, noReturn } => {
         _ := try self.emitInlineAsm(
@@ -2578,6 +2689,15 @@ impl Emitter {
       },
       Operation.Fence => {
         _ := try mapAllocBool(module.fence(bitcodeOrdering(inst.atomicOrdering)))
+        if (inst.atomicOrdering == AtomicOrdering.AcqRel || inst.atomicOrdering == AtomicOrdering.SeqCst) {
+          // LLVM keeps the value of a variable no other file can name across a fence, though a
+          // signal handler or a thread of this file may change it. An `asm` that clobbers memory
+          // makes it load again.
+          const nothing := try mapAllocU64(module.voidType())
+          const fnType := try mapAllocU64(module.function(nothing, emptyU64(), false))
+          const barrier := try mapAllocU64(module.inlineAssembly(fnType, "", "~{memory}", 1))
+          _ := try mapAllocU64(module.call(fnType, barrier, emptyU64(), 0, false))
+        }
       },
       Operation.WasmGlobalGet { index: _ } => {
         return .Err(unsupported(UnsupportedKind.WasmGlobalGet))
@@ -3009,7 +3129,8 @@ impl Emitter {
       const inst := &numbered[instIndex]
       if (!inst.removed) {
         _ := try mapAllocBool(self.locate(module, inst.place))
-        _ := try self.emitInstruction(module, f, instIndex, inst, renames, instIndex == freezeAt)
+        const whole := self.fastSelection && needsWholeRegister(f, insts, at)
+        _ := try self.emitInstruction(module, f, instIndex, inst, renames, instIndex == freezeAt, whole)
       }
       at = at + 1
     }
@@ -3198,7 +3319,7 @@ fn emitFunctionRecordingBlocksWithSeen(
     .fileBase = options.fileBase,
     .located = 0,
     .noStringBuiltins = options.noStringBuiltins,
-    .scaledIndices = options.scaledIndices,
+    .fastSelection = options.fastSelection,
     .seenGlobalRef = seenGlobalRef,
   }
   const fnRef := try state.emitFunction(module, function, emittedName, linkage, renames)
@@ -3473,13 +3594,16 @@ pub fn emitUnitWithSeen(
       ))
     const initPrefix := options.initializerPrefix.asBytes()
     const objName := obj.symbol.asBytes()
-    if (options.initializerSection.len() > 0 && initPrefix.len > 0 && objName.len >= initPrefix.len
-      && equalBytes(objName[0..initPrefix.len], initPrefix)) {
+    const finiPrefix: &[u8] = "__silk_fini."
+    const atExit := equalBytes(options.initializerSection.asBytes(), ".init_array")
+    && objName.len >= finiPrefix.len && equalBytes(objName[0..finiPrefix.len], finiPrefix)
+    if (atExit || (options.initializerSection.len() > 0 && initPrefix.len > 0 && objName.len >= initPrefix.len
+      && equalBytes(objName[0..initPrefix.len], initPrefix))) {
       // ELF linkers order `.init_array.NNNNN` sections by NNNNN and put plain `.init_array`
       // last. The five digits after the prefix are the priority (`x86_object.initializerPriority`).
-      sectionName := try mapAllocBuf(ByteBuf.fromSlice(a, options.initializerSection.asBytes()))
+      sectionName := try mapAllocBuf(ByteBuf.fromSlice(a, atExit ? ".fini_array" : options.initializerSection.asBytes()))
       const digits := objName[initPrefix.len..objName.len]
-      if (equalBytes(sectionName.asBytes(), ".init_array") && digits.len > 5 && !equalBytes(digits[0..5], "65535")) {
+      if (equalBytes(options.initializerSection.asBytes(), ".init_array") && digits.len > 5 && !equalBytes(digits[0..5], "65535")) {
         _ := try mapAllocBool(sectionName.push('.'))
         _ := try mapAllocBool(sectionName.pushBytes(digits[0..5]))
       }
@@ -3506,6 +3630,12 @@ pub fn emitUnitWithSeen(
     module.setWeak(weakSymbols[at].asBytes())
     at = at + 1
   }
+  const hiddenSymbols := options.hiddenSymbols.asSlice()
+  for (hi: usize = 0; hi < hiddenSymbols.len; hi++) { module.hideDefinition(hiddenSymbols[hi].asBytes()) }
+  const protectedSymbols := options.protectedSymbols.asSlice()
+  for (pi: usize = 0; pi < protectedSymbols.len; pi++) { module.protectDefinition(protectedSymbols[pi].asBytes()) }
+  const keptSymbols := options.keptSymbols.asSlice()
+  for (ki: usize = 0; ki < keptSymbols.len; ki++) { _ := try mapAllocBool(module.keepCalls(keptSymbols[ki].asBytes())) }
 
   return .Ok(true)
 }
@@ -3795,7 +3925,7 @@ test "backend.ssa_llvm lowers control flow, phis, switches, memory, calls, data 
   opts.lines = true
   opts.fileBase = 10
   opts.noStringBuiltins = true
-  opts.scaledIndices = true
+  opts.fastSelection = true
 
   digest: [16]u8 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
   seenRecs := Vec<SeenRecord>.new(a)
@@ -4331,6 +4461,51 @@ test "backend.ssa_llvm moderates branch weights only for short updates in enable
   expectTrue(!cheapUpdate(&f, body, join))
   _ := expectOk(f.restart("reuse", 64))
   expectTrue(!f.moderateUpdateHints)
+}
+
+test "backend.ssa_llvm loads bytes into whole registers unless a conversion does so" {
+  const a := testAlloc()
+  const byte := Kind.integer(8)
+  const word := Kind.integer(32)
+  f := expectOk(SsaFunction.new(a, "bytes", 64))
+  const p := expectOk(f.argument(Kind.address(64)))
+  f.setResult(word)
+  const entry := expectOk(f.newBlock())
+  f.startBlock(entry)
+  // Stored later: nothing after the load fills the register.
+  const plain := expectOk(f.load(byte, p, 0, 1))
+  const pair := expectOk(f.load(Kind.integer(16), p, 2, 2))
+  const full := expectOk(f.load(word, p, 4, 4))
+  // LLVM makes one instruction of these two.
+  const widened := expectOk(f.load(byte, p, 8, 1))
+  const wide := expectOk(f.cast(Cast.SExt, widened, word))
+  _ := expectOk(f.store(plain, p, 16, 1))
+  _ := expectOk(f.store(pair, p, 18, 2))
+  const sum := expectOk(f.binary(Binary.Add, full, wide))
+  _ := expectOk(f.ret(sum))
+  _ := expectOk(f.finish())
+  const insts := f.block(0).instructions.asSlice()
+  loads: [4]u64 = { plain, pair, full, widened }
+  expected: [4]bool = { true, true, false, false }
+  for (i := 0usize; i < 4; i++) {
+    at := 0usize
+    while (insts[at] != f.producerOf(loads[i])) { at += 1 }
+    expectEqual(needsWholeRegister(&f, insts, at), expected[i])
+  }
+
+  unit := Lowered.make(a)
+  lowered: LoweredFunction = { .function = f, .exported = expectOk(ByteBuf.fromStr(a, "bytes")) }
+  _ := expectOk(unit.functions.push(lowered))
+  for (fast := 0usize; fast < 2; fast++) {
+    opts := EmitOptions.plain(a)
+    opts.fastSelection = fast == 1
+    mod := Module.make(a)
+    _ := expectOk(emitUnit(&mut mod, &unit, 64, &opts))
+    const ir := expectOk(BitcodeText.print(&mod))
+    expectTrue((containsBytes(ir.asBytes(), "zext i8") ? 1usize : 0usize) == fast)
+    expectTrue((containsBytes(ir.asBytes(), "zext i16") ? 1usize : 0usize) == fast)
+    expectTrue(containsBytes(ir.asBytes(), "sext i8"))
+  }
 }
 
 test "backend.ssa_llvm retains one indexed choice only for matching ordinary reads" {

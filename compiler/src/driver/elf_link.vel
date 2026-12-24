@@ -12,6 +12,7 @@ import backend.x86_object as x86_object
 import backend.x86_unwind { UnwindInfo }
 import driver.elf_debug as elf_debug
 import driver.elf_debug { DebugLineMap, FunctionLineSpan }
+import driver.elf_static_start as elf_static_start
 import driver.elf_input as elf_input
 pub import driver.elf_input { ElfLinkError, LinkError }
 import driver.elf_input {
@@ -23,6 +24,7 @@ import driver.elf_input {
   InputSection,
   InputSymbol,
   InputUnit,
+  LibraryNames,
   ScriptEntry,
   SectionKind,
   SharedFile,
@@ -31,13 +33,15 @@ import driver.elf_input {
   SilkObjMeta,
 }
 import driver.host_rename as host_rename
+import driver.linux_link as linux_link
+import driver.native_link_input { isSystemLibrary }
 import driver.wasm_names { FunctionNames }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian as endian
 import std.fs as fs
-import std.fs { FsError }
+import std.fs { FsError, MappedFile }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
@@ -55,14 +59,55 @@ test import std.testing {
 
 const USIZE_MAX: usize = ~0usize
 
+/// One archive or shared library of a link.
+pub owned struct LibraryInput {
+  /// What `-l` names, or how the command line spells the file.
+  pub name: ByteBuf,
+  /// The file, or nothing for a library that `-l` names.
+  pub path: ByteBuf,
+  /// Leave a shared library out when nothing uses it.
+  pub asNeeded: bool,
+}
+
+impl LibraryInput {
+  pub fn named(a: AllocRef, name: &[u8], asNeeded: bool) -> Result<LibraryInput, AllocError> {
+    return LibraryInput.file(a, "", name, asNeeded)
+  }
+
+  pub fn file(a: AllocRef, path: &[u8], spelled: &[u8], asNeeded: bool) -> Result<LibraryInput, AllocError> {
+    lib: LibraryInput = { .name = try ByteBuf.fromSlice(a, spelled), .path = try ByteBuf.fromSlice(a, path), .asNeeded = asNeeded }
+    return .Ok(lib)
+  }
+}
+
+/// What the objects of a link referred to before calls between them were inlined. An inlined call can
+/// take the last reference with it that brings in an archive member, or that nothing defines.
+pub owned struct EarlierReferences {
+  /// Object files whose references count, though others made from them are linked.
+  pub files: Vec<ByteBuf>,
+  /// Symbols that something has to define.
+  pub needed: Vec<ByteBuf>,
+  /// Symbols to take from archives if one has them.
+  pub names: Vec<ByteBuf>,
+}
+
+impl EarlierReferences {
+  pub fn none(a: AllocRef) -> EarlierReferences {
+    refs: EarlierReferences = { .files = Vec<ByteBuf>.new(a), .needed = Vec<ByteBuf>.new(a), .names = Vec<ByteBuf>.new(a) }
+    return refs
+  }
+}
+
 /// Configuration and native inputs passed to [`link`] and [`linkWithOptions`].
 pub owned struct LinkOptions {
   /// Emit a shared library (`ET_DYN` without `PT_INTERP`) instead of a PIE executable.
   pub shared: bool,
   /// Permit verified leaf loads between explicit C object inputs.
   pub leafLoads: bool,
-  /// The fragment merges source units that all permit [`leafLoads`].
+  /// The fragment merges source units that all permit [`leafLoads`], but for `keptCalls`.
   pub mergedLeaves: bool,
+  /// The functions of a merged fragment whose calls stay calls.
+  pub keptCalls: Vec<ByteBuf>,
   /// Include the built-in glibc `_start` / `silk_gnu_initialize` startup code (true for normal
   /// executables with a runtime or exporting `main`).
   pub includeStart: bool,
@@ -70,18 +115,29 @@ pub owned struct LinkOptions {
   /// emitted [`IncrementalState`] for in-place `pwrite` patching on subsequent dev builds).
   pub incremental: bool,
   pub gcSections: bool,
+  /// Leave out libc when the program only needs what [`elf_static_start`] has.
+  pub allowStatic: bool,
+  /// With [`allowStatic`], also provide what C programs commonly need.
+  pub staticC: bool,
+  /// Refuse a program that cannot do without libc.
+  pub requireStatic: bool,
+  /// Let every library that the program loads use its symbols, not only the libraries of the link.
+  pub exportDynamic: bool,
+  /// Keep the first strong definition of a symbol instead of rejecting another.
+  pub allowRepeated: bool,
   /// Precompiled `.o` object file paths.
   pub objects: Vec<ByteBuf>,
-  /// Static archive (`.a`) file paths.
-  pub archives: Vec<ByteBuf>,
   /// Library search paths (`-L`).
   pub searchPaths: Vec<ByteBuf>,
-  /// Requested shared/static library names (`-l<name>`).
-  pub libraries: Vec<ByteBuf>,
+  /// Archives and shared libraries, in the order of the command line.
+  pub libraries: Vec<LibraryInput>,
   /// Dynamic `DT_RUNPATH` entries (`-Wl,-rpath,...`).
   pub rpaths: Vec<ByteBuf>,
   /// Optional explicit `DT_SONAME` for shared libraries.
   pub soname: ByteBuf,
+  /// Names in the fragment that are private to a source file, so that no library gets to see them.
+  pub privateNames: Vec<ByteBuf>,
+  pub earlier: EarlierReferences,
 }
 
 impl LinkOptions {
@@ -91,15 +147,22 @@ impl LinkOptions {
       .shared = false,
       .leafLoads = false,
       .mergedLeaves = false,
+      .keptCalls = Vec<ByteBuf>.new(a),
       .includeStart = true,
       .incremental = false,
       .gcSections = false,
+      .allowStatic = false,
+      .staticC = false,
+      .requireStatic = false,
+      .exportDynamic = false,
+      .allowRepeated = false,
       .objects = Vec<ByteBuf>.new(a),
-      .archives = Vec<ByteBuf>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
-      .libraries = Vec<ByteBuf>.new(a),
+      .libraries = Vec<LibraryInput>.new(a),
       .rpaths = Vec<ByteBuf>.new(a),
       .soname = ByteBuf.new(a),
+      .privateNames = Vec<ByteBuf>.new(a),
+      .earlier = EarlierReferences.none(a),
     }
     return opts
   }
@@ -305,6 +368,8 @@ pub owned struct IncrementalState {
   pub chunkHashHigh: Vec<u64>,
   /// Low 64 bits of each previously linked raw `x86_object` chunk digest.
   pub chunkHashLow: Vec<u64>,
+  /// A sum over the names that each previously linked chunk defines, to notice that one is gone.
+  pub chunkNames: Vec<u64>,
   /// Tracked `R_X86_64_RELATIVE` entries belonging to `.data` objects for in-place pointer updates.
   pub dataRelas: Vec<IncDataRela>,
 }
@@ -357,6 +422,9 @@ owned struct GlobalSym {
   isTls: bool,
   weak: bool,
   hidden: bool,
+  /// A common symbol, or a weak definition with nothing but zeros.
+  zeroed: bool,
+  forLibrary: bool, // a shared library uses the definition
   // Dynamic import metadata (when state == Dynamic)
   libIdx: usize,
   version: ByteBuf,
@@ -367,6 +435,8 @@ owned struct GlobalSym {
   pltSlot: usize,
   copyBssOff: u64,
   hasCopy: bool,
+  // The copied variable that this is another name of (USIZE_MAX = none).
+  copyAliasOf: usize,
   dynsymIdx: usize,
   // Incremental thunk slot & Silk function index (USIZE_MAX when not a Silk function)
   thunkSlot: usize,
@@ -426,6 +496,11 @@ owned struct SymTab {
   _alloc: AllocRef,
   entries: Vec<GlobalSym>,
   index: InternIndex,
+  /// For each unit, whether a second strong definition of one of its symbols is an error.
+  strict: Vec<bool>,
+  /// The first such symbol and the unit that repeats it; `USIZE_MAX` when there is none.
+  repeated: usize,
+  repeatedIn: usize,
 }
 
 enum EmitOutcome {
@@ -701,6 +776,9 @@ fn symTabNew(a: AllocRef) -> SymTab {
     ._alloc = a,
     .entries = Vec<GlobalSym>.new(a),
     .index = InternIndex.new(a),
+    .strict = Vec<bool>.new(a),
+    .repeated = USIZE_MAX,
+    .repeatedIn = USIZE_MAX,
   }
   return t
 }
@@ -747,6 +825,8 @@ fn symIntern(tab: &mut SymTab, ownedName: ByteBuf) -> Result<usize, AllocError> 
     .isTls = false,
     .weak = false,
     .hidden = false,
+    .zeroed = false,
+    .forLibrary = false,
     .libIdx = USIZE_MAX,
     .version = ByteBuf.new(tab._alloc),
     .isObject = false,
@@ -755,6 +835,7 @@ fn symIntern(tab: &mut SymTab, ownedName: ByteBuf) -> Result<usize, AllocError> 
     .pltSlot = USIZE_MAX,
     .copyBssOff = 0u64,
     .hasCopy = false,
+    .copyAliasOf = USIZE_MAX,
     .dynsymIdx = USIZE_MAX,
     .thunkSlot = USIZE_MAX,
     .silkFuncIdx = USIZE_MAX,
@@ -791,14 +872,17 @@ fn registerUnitSymbols(
       const idx := try symIntern(tab, replace(&mut s.name, ByteBuf.new(a)))
       entries := tab.entries.asMutSlice()
       const cur := entries[idx].state
-      const take := s.common
-        ? (cur == SymState.Undefined || (cur == SymState.Common && s.size > entries[idx].size))
-      : (s.weak
-        ? (cur == SymState.Undefined || cur == SymState.Common)
-        : (cur == SymState.Undefined
+      // Zeroed weak objects are what `-fcommon` makes here: of them and common symbols the largest
+      // has room for every user.
+      const zeroed := s.common || (s.weak && unit.sections.asSlice()[s.section].kind == SectionKind.Bss)
+      const grows := zeroed && s.size > entries[idx].size && entries[idx].zeroed
+        && (cur == SymState.Common || (cur == SymState.Defined && entries[idx].weak))
+      const take := s.common || s.weak
+        ? (cur == SymState.Undefined || grows)
+      : (cur == SymState.Undefined
         || cur == SymState.Common
         || cur == SymState.Synthetic
-        || entries[idx].weak))
+        || entries[idx].weak)
       if (take) {
         entries[idx].state = s.common ? SymState.Common : SymState.Defined
         entries[idx].synth = SynthKind.None
@@ -811,6 +895,13 @@ fn registerUnitSymbols(
         entries[idx].isTls = s.isTls
         entries[idx].weak = s.weak
         entries[idx].hidden = s.hidden
+        entries[idx].zeroed = zeroed
+      } else if (cur == SymState.Defined && !s.common && !s.weak && tab.repeated == USIZE_MAX) {
+        const strict := tab.strict.asSlice()
+        if (strict[unitIdx] && strict[entries[idx].unitIdx]) {
+          tab.repeated = idx
+          tab.repeatedIn = unitIdx
+        }
       }
     }
     i = i + 1
@@ -928,13 +1019,25 @@ fn resolveLibraryFile(
   return .Ok(.None)
 }
 
-fn isVirtualGlibcLibrary(name: &[u8]) -> bool {
-  return sameBytes(name, "c")
-  || sameBytes(name, "m")
-  || sameBytes(name, "pthread")
-  || sameBytes(name, "dl")
-  || sameBytes(name, "rt")
-  || sameBytes(name, "gcc_s")
+// Whether a linker script names a library that every link has.
+fn isScriptSystemLibrary(entry: &[u8]) -> bool {
+  return entry.len > 2 && entry[0] == '-' && entry[1] == 'l' && isSystemLibrary(entry[2..])
+}
+
+fn isVirtualLibrary(lib: &LibraryInput) -> bool {
+  return lib.path.isEmpty() && isSystemLibrary(lib.name.asBytes())
+}
+
+fn onlyVirtualLibraries(libs: &[LibraryInput]) -> bool {
+  for (i: usize = 0; i < libs.len; i++) {
+    if (!isVirtualLibrary(&libs[i])) { return false }
+  }
+  return true
+}
+
+/// Whether shared libraries other than libc can use what the program defines.
+pub fn mayUseLibraries(options: &LinkOptions) -> bool {
+  return options.exportDynamic || options.objects.len() > 0 || !onlyVirtualLibraries(options.libraries.asSlice())
 }
 
 fn basenameOf<'a>(path: &'a [u8]) -> &'a [u8] {
@@ -971,10 +1074,214 @@ fn dirnameOf<'a>(path: &'a [u8]) -> &'a [u8] {
   return subslice(path, 0, last)
 }
 
+// The file of the member `entry` of the thin archive `script`.
+fn memberPath(a: AllocRef, script: &[u8], entry: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (entry.len > 0 && entry[0] == 47) { return ByteBuf.fromSlice(a, entry) }
+  out := try ByteBuf.fromSlice(a, dirnameOf(script))
+  try out.push(47)
+  try out.pushBytes(entry)
+  return .Ok(out)
+}
+
+// The file that an entry of the linker script `script` means, or nothing when there is no such file.
+// A relative path is looked up like GNU ld does it, and then beside the script.
+fn scriptEntryFile(a: AllocRef, script: &[u8], entry: &[u8], searchPaths: &[ByteBuf]) -> Result<Option<ByteBuf>, AllocError> {
+  if (entry.len > 2 && entry[0] == '-' && entry[1] == 'l') { return resolveLibraryFile(a, entry[2..], searchPaths) }
+  if (fs.exists(a, entry)) { return .Ok(.Some(try ByteBuf.fromSlice(a, entry))) }
+  if (entry.len == 0 || entry[0] == '/') { return .Ok(.None) }
+  literal := try ByteBuf.fromStr(a, ":")
+  try literal.pushBytes(entry)
+  if let .Some(found) = try resolveLibraryFile(a, literal.asBytes(), searchPaths) { return .Ok(.Some(found)) }
+  beside := try memberPath(a, script, entry)
+  if (!fs.exists(a, beside.asStr())) { return .Ok(.None) }
+  return .Ok(.Some(beside))
+}
+
+fn namedFiles(a: AllocRef, file: &[u8], searchPaths: &[ByteBuf]) -> Result<Vec<ByteBuf>, ElfLinkError> {
+  out := Vec<ByteBuf>.new(a)
+  // Neither a script nor a thin archive is large.
+  const meta := match fs.stat(a, file) { .Ok(v) => v, .Err(e) => { return .Err(.Fs(e)) } }
+  if (!meta.isFile || meta.size > 1048576u64) { return .Ok(out) }
+  raw := match fs.readFile(a, file) { .Ok(v) => v, .Err(e) => { return .Err(.Fs(e)) } }
+  const data := raw.asBytes()
+  if (data.len == 0 || data[0] == 0x7F) { return .Ok(out) }
+  entries := Vec<ByteBuf>.new(a)
+  if (elf_input.hasArchiveMagic(data)) {
+    archive := try elf_input.parseArchive(a, data, file, dirnameOf(file))
+    if (!archive.isThin) { return .Ok(out) }
+    const members := archive.members.asSlice()
+    for (i: usize = 0; i < members.len; i++) {
+      const member := match memberPath(a, file, members[i].name.asBytes()) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+      match out.push(member) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+    }
+  } else {
+    parsed := try elf_input.parseSharedObject(a, data, basenameOf(file), false)
+    match parsed {
+      .Library(_) => {},
+      .Script(list) => {
+        found := list.asMutSlice()
+        for (i: usize = 0; i < found.len; i++) {
+          match entries.push(replace(&mut found[i].path, ByteBuf.new(a))) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+        }
+      },
+    }
+  }
+  const names := entries.asSlice()
+  for (i: usize = 0; i < names.len; i++) {
+    if (isScriptSystemLibrary(names[i].asBytes())) { continue }
+    const entry := match scriptEntryFile(a, file, names[i].asBytes(), searchPaths) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+    if let .Some(found) = entry {
+      match out.push(found) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+    }
+  }
+  return .Ok(out)
+}
+
+// Adds `file`, and the files that it names as a linker script or a thin archive, to `out`.
+fn addLibraryFiles(a: AllocRef, out: &mut Vec<ByteBuf>, file: ByteBuf, searchPaths: &[ByteBuf], depth: usize) -> Result<bool, ElfLinkError> {
+  named := match namedFiles(a, file.asBytes(), searchPaths) {
+    .Ok(v) => v,
+    // The link itself reports what is wrong with it.
+    .Err(e) => {
+      if let .Alloc(_) = &e { return .Err(e) }
+      Vec<ByteBuf>.new(a)
+    },
+  }
+  match out.push(file) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  while (depth < 8) {
+    if let .Some(next) = named.pop() { try addLibraryFiles(a, out, next, searchPaths, depth + 1) } else { break }
+  }
+  return .Ok(true)
+}
+
+// Adds the directories of the list `paths`, of a library in `origin`, to `out`.
+fn addRunPath(a: AllocRef, paths: &[u8], origin: &[u8], out: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  const names: [2]str = { "$ORIGIN", "${ORIGIN}" }
+  start: usize = 0
+  for (end: usize = 0; end <= paths.len; end++) {
+    if (end < paths.len && paths[end] != ':') { continue }
+    const item := paths[start..end]
+    start = end + 1
+    if (item.len == 0) { continue }
+    dir := ByteBuf.new(a)
+    skip: usize = 0
+    for (n: usize = 0; n < 2; n++) {
+      if (item.len >= names[n].len && sameBytes(item[..names[n].len], names[n])) { skip = names[n].len }
+    }
+    if (skip > 0) { try dir.pushBytes(origin) }
+    try dir.pushBytes(item[skip..])
+    try out.push(dir)
+  }
+  return .Ok(true)
+}
+
+fn hasName(names: &[ByteBuf], name: &[u8]) -> bool {
+  for (i: usize = 0; i < names.len; i++) {
+    if (names[i].eqStr(name)) { return true }
+  }
+  return false
+}
+
+// The names of the shared library in `file`, or nothing when there is no such library. Reads no more
+// than it needs, for the fingerprint of a link asks for this each time.
+fn fileNames(a: AllocRef, file: &[u8]) -> Result<Option<LibraryNames>, AllocError> {
+  const mapped := match MappedFile.openReadOnly(a, file) {
+    .Ok(v) => v,
+    .Err(e) => { return e == FsError.AllocFailed ? .Err(AllocError.OutOfMemory) : .Ok(.None) },
+  }
+  return elf_input.libraryNames(a, mapped.asSlice(), basenameOf(file))
+}
+
+// The files of the libraries that those in `files` need and that `files` does not have. The program
+// does not use them itself, but they can use what it defines.
+fn dependencyFiles(a: AllocRef, files: &[ByteBuf], rpaths: &[ByteBuf]) -> Result<Vec<ByteBuf>, AllocError> {
+  out := Vec<ByteBuf>.new(a)
+  known := Vec<ByteBuf>.new(a)
+  // The libraries so far, and where they are.
+  loaded := Vec<LibraryNames>.new(a)
+  loadedFiles := Vec<ByteBuf>.new(a)
+  const system := linux_link.stubLibraries(false)
+  for (i: usize = 0; i < system.len; i++) { try known.push(try ByteBuf.fromSlice(a, system[i])) }
+  for (i: usize = 0; i < files.len; i++) {
+    const names := match try fileNames(a, files[i].asBytes()) { .Some(v) => v, .None => { continue } }
+    try known.push(try names.soname.clone(a))
+    try loaded.push(names)
+    try loadedFiles.push(try files[i].clone(a))
+  }
+  const defaults: [5]str = { "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64", "/usr/lib" }
+  for (l: usize = 0; l < loaded.len(); l++) {
+    const needed := replace(&mut loaded.asMutSlice()[l].needed, Vec<ByteBuf>.new(a))
+    dirs := Vec<ByteBuf>.new(a)
+    try addRunPath(a, loaded.asSlice()[l].runPath.asBytes(), dirnameOf(loadedFiles.asSlice()[l].asBytes()), &mut dirs)
+    for (i: usize = 0; i < rpaths.len; i++) { try dirs.push(try rpaths[i].clone(a)) }
+    for (i: usize = 0; i < 5; i++) { try dirs.push(try ByteBuf.fromStr(a, defaults[i])) }
+    for (n: usize = 0; n < needed.len(); n++) {
+      const name := &needed.asSlice()[n]
+      if (hasName(known.asSlice(), name.asBytes())) { continue }
+      for (d: usize = 0; d < dirs.len(); d++) {
+        const candidate := try path_mod.join(a, dirs.asSlice()[d].asStr(), name.asStr())
+        // The loader reports a library that is missing or broken when the program starts.
+        const found := match try fileNames(a, candidate.asBytes()) { .Some(v) => v, .None => { continue } }
+        try known.push(try name.clone(a))
+        try known.push(try found.soname.clone(a))
+        try loaded.push(found)
+        try loadedFiles.push(try candidate.clone(a))
+        try out.push(candidate)
+        break
+      }
+    }
+  }
+  return .Ok(out)
+}
+
+fn libraryInputFile(a: AllocRef, lib: &LibraryInput, searchPaths: &[ByteBuf]) -> Result<Option<ByteBuf>, AllocError> {
+  if (lib.path.isEmpty()) { return resolveLibraryFile(a, lib.name.asBytes(), searchPaths) }
+  return .Ok(.Some(try lib.path.clone(a)))
+}
+
+/// The files that the archives and libraries of `options` stand for, and those of the libraries that
+/// these need in turn.
+pub fn libraryFiles(a: AllocRef, options: &LinkOptions) -> Result<Vec<ByteBuf>, ElfLinkError> {
+  out := Vec<ByteBuf>.new(a)
+  const libs := options.libraries.asSlice()
+  const searchPaths := options.searchPaths.asSlice()
+  for (i: usize = 0; i < libs.len; i++) {
+    if (isVirtualLibrary(&libs[i])) { continue }
+    const found := match libraryInputFile(a, &libs[i], searchPaths) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+    if let .Some(file) = found { try addLibraryFiles(a, &mut out, file, searchPaths, 0) }
+  }
+  needed := match dependencyFiles(a, out.asSlice(), options.rpaths.asSlice()) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+  return match out.append(&mut needed) { .Ok(_) => .Ok(out), .Err(e) => .Err(.Alloc(e)) }
+}
+
+fn loadDependencies(a: AllocRef, sharedLibs: &[SharedLib], rpaths: &[ByteBuf]) -> Result<Vec<SharedLib>, AllocError> {
+  files := Vec<ByteBuf>.new(a)
+  for (l: usize = 0; l < sharedLibs.len; l++) { try files.push(try sharedLibs[l].path.clone(a)) }
+  needed := try dependencyFiles(a, files.asSlice(), rpaths)
+  out := Vec<SharedLib>.new(a)
+  for (n: usize = 0; n < needed.len(); n++) {
+    const file := needed.asSlice()[n].asStr()
+    raw := match fs.readFile(a, file) { .Ok(v) => v, .Err(_) => { continue } }
+    parsed := match elf_input.parseSharedObject(a, raw.asBytes(), basenameOf(file), true) { .Ok(v) => v, .Err(_) => { continue } }
+    match parsed {
+      .Library(lib) => { _ := try out.push(lib) },
+      .Script(_) => {},
+    }
+  }
+  return .Ok(out)
+}
+
+// Loads the file `pathBytes`, which the input spells `spelled`, and the files that it names if it is
+// a linker script.
 fn loadSharedOrArchivePath(
   a: AllocRef,
   pathBytes: &[u8],
+  spelled: &[u8],
   asNeeded: bool,
+  searchPaths: &[ByteBuf],
   units: &mut Vec<InputUnit>,
   archives: &mut Vec<ArchiveIndex>,
   sharedLibs: &mut Vec<SharedLib>,
@@ -985,12 +1292,14 @@ fn loadSharedOrArchivePath(
   }
   raw := match fs.readFile(a, pathBytes) {
     .Ok(b) => b,
-    .Err(e) => { return .Err(.Fs(e)) },
+    .Err(e) => { return .Err(elf_input.unreadable(a, pathBytes, e)) },
   }
   const data := raw.asBytes()
+  const place := archives.len() + sharedLibs.len() + 1
   // Check archive magic `!<arch>\n` or `!<thin>\n`.
   if (elf_input.hasArchiveMagic(data)) {
     arch := try elf_input.parseArchive(a, data, pathBytes, dirnameOf(pathBytes))
+    arch.place = place
     return match archives.push(arch) {
       .Ok(_) => .Ok(true),
       .Err(e) => .Err(.Alloc(e)),
@@ -1013,9 +1322,22 @@ fn loadSharedOrArchivePath(
     }
   }
   // Otherwise parse as `.so` or GNU linker script.
-  parsed := try elf_input.parseSharedObject(a, data, basenameOf(pathBytes), asNeeded)
+  parsed := try elf_input.parseSharedObject(a, data, spelled, asNeeded)
   match parsed {
-    .Library(lib) => {
+    .Library(library) => {
+      lib := library
+      const loaded := sharedLibs.asMutSlice()
+      for (l: usize = 0; l < loaded.len; l++) {
+        if (loaded[l].path.eqStr(pathBytes)) {
+          if (!asNeeded) { loaded[l].asNeeded = false }
+          return .Ok(true)
+        }
+      }
+      lib.place = place
+      lib.path = match ByteBuf.fromSlice(a, pathBytes) {
+        .Ok(d) => d,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
       return match sharedLibs.push(lib) {
         .Ok(_) => .Ok(true),
         .Err(e) => .Err(.Alloc(e)),
@@ -1023,42 +1345,35 @@ fn loadSharedOrArchivePath(
     },
     .Script(entries) => {
       const list := entries.asSlice()
-      const baseDir := dirnameOf(pathBytes)
       i: usize = 0
       while (i < list.len) {
-        const entryPath := list[i].path.asBytes()
-        resolved := ByteBuf.new(a)
-        if (entryPath.len > 0 && entryPath[0] == 47) {
-          resolved = match ByteBuf.fromSlice(a, entryPath) {
-            .Ok(b) => b,
-            .Err(e) => { return .Err(.Alloc(e)) },
-          }
-        } else {
-          resolved = match ByteBuf.fromSlice(a, baseDir) {
-            .Ok(b) => b,
-            .Err(e) => { return .Err(.Alloc(e)) },
-          }
-          match resolved.push(47) {
-            .Ok(_) => {},
-            .Err(e) => { return .Err(.Alloc(e)) },
-          }
-          match resolved.pushBytes(entryPath) {
-            .Ok(_) => {},
-            .Err(e) => { return .Err(.Alloc(e)) },
-          }
-        }
-        if (fs.exists(a, resolved.asStr())) {
-          _ := try loadSharedOrArchivePath(
-            a,
-            resolved.asBytes(),
-            list[i].asNeeded,
-            units,
-            archives,
-            sharedLibs,
-            depth + 1
-          )
-        }
+        const entry := list[i].path.asBytes()
+        const isNeeded := !list[i].asNeeded
         i = i + 1
+        if (isScriptSystemLibrary(entry)) { continue }
+        const resolved := match scriptEntryFile(a, pathBytes, entry, searchPaths) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        match resolved {
+          .Some(file) => {
+            _ := try loadSharedOrArchivePath(
+              a,
+              file.asBytes(),
+              basenameOf(file.asBytes()),
+              !isNeeded,
+              searchPaths,
+              units,
+              archives,
+              sharedLibs,
+              depth + 1
+            )
+          },
+          .None => {
+            const parts: [5]str = { "cannot find `", entry, "`, which the linker script `", pathBytes, "` names" }
+            return .Err(elf_input.linkErrorParts(a, parts[..]))
+          },
+        }
       }
     },
   }
@@ -1083,22 +1398,156 @@ fn keepsReader(code: &[u8]) -> bool {
       p += code[p + 1] == 0x81 ? 7usize : 4usize
       continue
     }
-    // REX.W mov reg,reg. Exclude both reads and writes of rax.
-    if ((code[p] & 0xfa) != 0x48 || code[p + 1] != 0x89 || code[p + 2] < 0xc0
-      || ((code[p] & 1) == 0 && (code[p + 2] & 7) == 0)
-      || ((code[p] & 4) == 0 && (code[p + 2] & 56) == 0)) { return false }
-    p += 3
+    // Moves and extensions between registers, and stores to the frame.
+    const rex := (code[p] & 0xf0) == 0x40 ? code[p] : 0u8
+    if (rex != 0) { p++ }
+    const wide := code[p] == 0x0f
+    if (wide) { p++ }
+    if (code.len - p < 2) { return false }
+    const op := code[p]
+    const mod := code[p + 1]
+    if (op != 0x89 && !(!wide && op == 0x63) && !(wide && (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf))) { return false }
+    if (wide && op == 0x89) { return false }
+    // Neither side can be rax.
+    if ((rex & 4) == 0 && (mod & 56) == 0) { return false }
+    if (op == 0x89 && mod < 0xc0) {
+      const size: usize = mod < 0x40 ? 3 : (mod < 0x80 ? 4 : 7)
+      if ((mod & 7) != 4 || (rex & 3) != 0 || code.len - p < size || code[p + 2] != 0x24) { return false }
+      p += size
+      continue
+    }
+    if (mod < 0xc0 || ((rex & 1) == 0 && (mod & 7) == 0)) { return false }
+    p += 2
   }
   return p == code.len
+}
+
+// How far before the call at `off` - 1 in `site` the tests start that need its result, or 0 when
+// they cannot have it: it must get past them to the call, and only a jump past them be replaced.
+fn guardedDistance(site: &InputSection, off: usize) -> usize {
+  const code := site.data.asBytes()
+  const distance := @cast<usize>(code[off + 10]) | (@cast<usize>(code[off + 11]) << 8)
+  if (distance > off - 1 || distance < 6) { return 0 }
+  const entry := off - 1 - distance
+  const size := @cast<usize>(code[entry + 1]) + 5
+  if (code[entry] != 0xe9 || size < 9 || distance < size || !sameBytes(code[entry + 2..entry + 6], "\x00\x00\x00\x90")
+    || !keepsReader(code[entry + size..off - 1])) { return 0 }
+  const relocs := site.relocs.asSlice()
+  for (i := 0usize; i < relocs.len; i++) {
+    const pos := @cast<usize>(relocs[i].offset)
+    if (pos < off && (pos >= entry || entry - pos < 8)) { return 0 }
+  }
+  return distance
+}
+
+// The compare or test of a field of `*rdi` with an immediate that a predicate makes its result of.
+struct FieldTest {
+  // Where the instruction starts and how long it is, or 0 if there is none.
+  at: usize,
+  size: usize,
+  // The low byte of the setcc opcode.
+  condition: u8,
+}
+
+// The length of the instruction at the start of `code` if it is a compare or test of a field of
+// `*rdi` with an immediate, or 0.
+fn fieldTestSize(code: &[u8]) -> usize {
+  const op := code[0]
+  const isTest := op == 0xf6 || op == 0xf7
+  const mode := code[1] >> 6
+  if ((!isTest && op != 0x80 && op != 0x81 && op != 0x83) || mode == 3
+    || (code[1] & 63) != (isTest ? 7u8 : 63u8)) { return 0 }
+  const offset: usize = mode == 0 ? 0 : (mode == 1 ? 1 : 4)
+  return 2 + offset + (op == 0x81 || op == 0xf7 ? 4usize : 1usize)
+}
+
+// The test in `leaf`, if that is: xor r8d,r8d; the test; setcc r8b; mov rax,r8; ret. Another form
+// has movzx r8d,r8b after the setcc in place of the xor, and both also compute in rsi.
+fn predicateTest(leaf: &[u8]) -> FieldTest {
+  const absent := FieldTest { .at = 0, .size = 0, .condition = 0 }
+  if (leaf.len < 13 || leaf.len > 22) { return absent }
+  const at: usize = sameBytes(leaf[0..3], "\x45\x31\xc0") ? 3 : (sameBytes(leaf[0..2], "\x31\xf6") ? 2 : 0)
+  const size := fieldTestSize(leaf[at..])
+  if (size == 0 || leaf.len != at + size + (at == 0 ? 12usize : 8usize)) { return absent }
+  const rest := leaf[at + size..]
+  const high := rest[0] == 0x41
+  if ((!high && rest[0] != 0x40) || rest[1] != 0x0f || (rest[2] & 0xf0) != 0x90 || rest[3] != (high ? 0xc0u8 : 0xc6u8)
+    || (at != 0 && high != (at == 3)) || (at == 0 && !sameBytes(rest[4..8], high ? "\x45\x0f\xb6\xc0" : "\x40\x0f\xb6\xf6"))
+    || !sameBytes(rest[rest.len - 4..], high ? "\x4c\x89\xc0\xc3" : "\x48\x89\xf0\xc3")) { return absent }
+  return FieldTest { .at = at, .size = size, .condition = rest[2] }
+}
+
+// Fills `text` with one instruction that does nothing.
+fn padOnce(text: &mut [u8]) {
+  const forms: [10]&[u8] = {
+    "", "\x90", "\x66\x90", "\x0f\x1f\x00", "\x0f\x1f\x40\x00", "\x0f\x1f\x44\x00\x00",
+    "\x66\x0f\x1f\x44\x00\x00", "\x0f\x1f\x80\x00\x00\x00\x00", "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+  }
+  const extra := text.len > 9 ? text.len - 9 : 0usize
+  for (i := 0usize; i < extra; i++) { text[i] = 0x66 }
+  const form := forms[text.len - extra]
+  for (i := 0usize; i < form.len; i++) { text[extra + i] = form[i] }
+}
+
+// Turns the call at `off` - 1 of `code` and the branch on its result into the test `is` and a
+// branch on that, if the tag after the call says that nothing else reads the result. The
+// tag also names the register that `*rdi` was copied from right before the call.
+fn branchOnField(code: &[u8], off: usize, relocs: &[InputReloc], leaf: &[u8], is: FieldTest, text: &mut [u8], at: usize) -> bool {
+  const base := code[off + 10] & 15
+  if (code[off + 10] != 16 + base || code.len - off < 19 || !sameBytes(code[off + 11..off + 13], "\x84\xc0")) { return false }
+  const near := code[off + 13] == 0x0f
+  const jump := near ? off + 14 : off + 13
+  if ((code[jump] & 0xfe) != (near ? 0x84u8 : 0x74u8)) { return false }
+  const before: usize = base == 7 ? 0 : 3
+  if (off < before + 1 || at < before) { return false }
+  const start := off - 1 - before
+  if (before != 0 && (code[start] != (base >= 8 ? 0x4cu8 : 0x48u8) || code[start + 1] != 0x89
+    || code[start + 2] != (0xc7 | ((base & 7) << 3)))) { return false }
+  for (i := 0usize; i < relocs.len; i++) {
+    const pos := @cast<usize>(relocs[i].offset)
+    if (pos != off && pos < off + 19 && pos + 8 > start) { return false }
+  }
+  // Without an offset, rbp and r13 would mean another address, and rsp and r12 take one more byte.
+  const from := leaf[is.at..is.at + is.size]
+  const mode := from[1] & 0xc0
+  const zero := mode == 0 && (base & 7) == 5
+  const room := before + 14
+  size := (base >= 8 ? 1usize : 0usize) + is.size + ((base & 7) == 4 ? 1usize : 0usize) + (zero ? 1usize : 0usize)
+  if (size > room) { return false }
+  out := text[at - before..at - before + room]
+  size = 0
+  if (base >= 8) {
+    out[size] = 0x41
+    size++
+  }
+  out[size] = from[0]
+  out[size + 1] = (zero ? 0x40u8 : mode) | (from[1] & 56) | (base & 7)
+  size += 2
+  if ((base & 7) == 4) {
+    out[size] = 0x24
+    size++
+  }
+  if (zero) {
+    out[size] = 0
+    size++
+  }
+  for (i := 2usize; i < from.len; i++) {
+    out[size] = from[i]
+    size++
+  }
+  padOnce(out[size..])
+  text[at + (jump - (off - 1))] = (code[jump] & 0xf0) | ((is.condition ^ (code[jump] & 1) ^ 1) & 15)
+  return true
 }
 
 // A direct call can become a load or a field comparison in exactly
 // the space the caller reserved. Leave the original definition in place.
 fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
   r: &InputReloc, text: &mut [u8], dst: u64) -> bool {
-  if (t.state != SymState.Defined || t.weak || !t.isFunc || t.isTls || (t.size != 3 && t.size != 4 && t.size != 7 && t.size != 11 && t.size != 17 && t.size != 18 && t.size != 20 && t.size != 21)
+  if (t.state != SymState.Defined || t.weak || !t.isFunc || t.isTls || (t.size != 3 && t.size != 4 && t.size != 7 && t.size != 11 && (t.size < 13 || t.size > 22))
     || t.unitIdx >= units.len || r.addend != -4 || r.offset == 0) { return false }
-  if (!units[t.unitIdx].leafLoads) { return false }
+  if (!units[t.unitIdx].leafLoads || elf_input.nameSetContains(&units[t.unitIdx].keptCalls, t.name.asBytes())) { return false }
   const sections := units[t.unitIdx].sections.asSlice()
   if (t.secIdx >= sections.len) { return false }
   const body := &sections[t.secIdx]
@@ -1107,7 +1556,9 @@ fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
   const start := @cast<usize>(t.offset)
   const len := @cast<usize>(t.size)
   if (bytes[start + len - 1] != 0xc3) { return false }
-  const tests := len == 17 || len == 18 || len == 20 || len == 21
+  const field := predicateTest(bytes[start..start + len])
+  const tests := field.size != 0
+  if (len > 11 && !tests) { return false }
   if (!tests && len != 11 && len != 7 && (bytes[start + len - 2] != 0x07
     || bytes[start + len - 3] != 0x8b || (len == 4 && bytes[start] != 0x48))) { return false }
   for (i := 0usize; i < body.relocs.len(); i++) {
@@ -1122,7 +1573,7 @@ fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
   if (len == 7 || len == 11 || tests) {
     // Check an entire single-instruction NOP before consuming any
     // of its bytes. The two emitters reserve different lengths.
-    const guard := len == 7 && code.len - off >= 12 && sameBytes(code[off + 4..off + 10], "\x0f\x1f\x84\x00\x52\x47")
+    const guard := len == 7 && code.len - off >= 12 && sameBytes(code[off + 4..off + 10], "\x0f\x1f\x84\x00\x53\x47")
     const end := len == 7 ? (guard ? 12usize : 8usize) : (len == 11 ? 14usize : 11usize)
     if (code.len - off < end) { return false }
     if (len == 7) {
@@ -1130,7 +1581,7 @@ fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
         || (!guard && !sameBytes(code[off + 4..off + 8], "\x0f\x1f\x40\x75"))) { return false }
     } else if (len == 11) {
       if (!sameBytes(code[off + 4..off + 14], "\x66\x2e\x0f\x1f\x84\x00\x54\x53\x54\x02")) { return false }
-    } else if (!sameBytes(code[off + 4..off + 11], "\x0f\x1f\x80\x54\x53\x54\x01")) { return false }
+    } else if (!sameBytes(code[off + 4..off + 10], "\x0f\x1f\x80\x54\x53\x54") || (code[off + 10] != 1 && (code[off + 10] & 0xf0) != 16)) { return false }
     // Only consume an intact reservation. The caller and callee
     // must both carry the versioned note covering their contents.
     for (i := 0usize; i < site.relocs.len(); i++) {
@@ -1141,23 +1592,18 @@ fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
       if (pos > r.offset || r.offset - pos <= span) { return false }
     }
     if (guard) {
-      const distance := @cast<usize>(code[off + 10])
-      const size := @cast<usize>(code[off + 11])
-      if (distance > off - 1 || distance > at || size < 9 || size > 126 || distance <= size) { return false }
-      const entry := off - 1 - distance
-      if (code[entry] != 0xe9 || code[entry + 1] != size - 5
-        || !sameBytes(code[entry + 2..entry + 6], "\x00\x00\x00\x90")
-        || !sameBytes(code[entry + size - 3..entry + size], "\xeb\x01\xc3")
-        || !keepsReader(code[entry + size..off - 1])) { return false }
-      for (i := 0usize; i < site.relocs.len(); i++) {
-        const pos := site.relocs.asSlice()[i].offset
-        if (pos < r.offset && (pos >= entry || entry - @cast<usize>(pos) < 8)) { return false }
+      const distance := guardedDistance(site, off)
+      if (distance != 0 && distance <= at) {
+        // Move the original load before the guard. On a miss eax reaches
+        // the original result use without another read of the field.
+        for (i := 0usize; i < 6; i++) { text[at - distance + i] = bytes[start + i] }
+        const pad := "\x0f\x1f\x44\x00\x00"
+        for (i := 0usize; i < 5; i++) { text[at + i] = pad[i] }
+        return true
       }
-      // Move the original load before the guard. On a miss eax reaches
-      // the original result use without another read of the field.
-      for (i := 0usize; i < 6; i++) { text[at - distance + i] = bytes[start + i] }
-      const pad := "\x0f\x1f\x44\x00\x00"
-      for (i := 0usize; i < 5; i++) { text[at + i] = pad[i] }
+      const pad := "\x0f\x1f\x80\x00\x00\x00\x00"
+      for (i := 0usize; i < 6; i++) { text[at + i] = bytes[start + i] }
+      for (i := 0usize; i < 7; i++) { text[at + 6 + i] = pad[i] }
       return true
     }
     if (len == 7) {
@@ -1190,27 +1636,18 @@ fn relaxReader(units: &[InputUnit], t: &GlobalSym, site: &InputSection,
       for (i := 0usize; i < 7; i++) { text[at + 8 + i] = bodyCode[3 + i] }
       return true
     }
-    // xor r8d,r8d; cmp field,immediate; setcc r8b;
-    // mov rax,r8; ret. Both compares use seven bytes. The form that
-    // computes in rsi has a shorter xor, and older objects have a
-    // movzx eax,al before the ret.
-    // Copy the entire instruction so the field width, displacement
-    // and immediate stay intact. The compare defines every setcc flag.
     const leaf := bytes[start..start + len]
-    const head: usize = len == 21 || len == 18 ? 3 : 2
-    const compare := leaf[head..head + 2]
-    if (!sameBytes(compare, "\x81\x7f") && !sameBytes(compare, "\x80\xbf")) { return false }
-    const tail := leaf[head + 7..len - 1]
-    if (tail[1] != 0x0f || tail[2] < 0x90 || tail[2] > 0x9f) { return false }
-    const longer := head == 3 && sameBytes(leaf[0..3], "\x45\x31\xc0") && tail[0] == 0x41 && sameBytes(tail[3..7], "\xc0\x4c\x89\xc0")
-    const brief := head == 2 && sameBytes(leaf[0..2], "\x31\xf6") && tail[0] == 0x40 && sameBytes(tail[3..7], "\xc6\x48\x89\xf0")
-    if ((!longer && !brief) || (tail.len > 7 && !sameBytes(tail[7..10], "\x0f\xb6\xc0"))) { return false }
+    if (branchOnField(code, off, site.relocs.asSlice(), leaf, field, text, at)) { return true }
+    // Copy the entire instruction so the field width, displacement
+    // and immediate stay intact. It defines every setcc flag.
+    if (field.size > 7) { return false }
     text[at] = 0x31
     text[at + 1] = 0xc0
-    for (i := 0usize; i < 7; i++) { text[at + 2 + i] = leaf[head + i] }
-    text[at + 9] = 0x0f
-    text[at + 10] = tail[2]
-    text[at + 11] = 0xc0
+    for (i := 0usize; i < field.size; i++) { text[at + 2 + i] = leaf[field.at + i] }
+    text[at + 2 + field.size] = 0x0f
+    text[at + 3 + field.size] = field.condition
+    text[at + 4 + field.size] = 0xc0
+    padOnce(text[at + 5 + field.size..at + 12])
     return true
   }
   if (len == 4) {
@@ -1319,9 +1756,12 @@ fn registerPendingUnits(
   comdatIdx: &mut InternIndex,
   symtab: &mut SymTab,
   unitSecKept: &mut Vec<Vec<bool>>,
+  isC: bool,
 ) -> Result<bool, AllocError> {
   while (*nextUnit < units.len) {
     u := &mut units[*nextUnit]
+    // The linker's own units, `<...>`, only fill in for what the program does not define.
+    try symtab.strict.push(u.isSilk ? isC : !elf_input.startsWith(u.name.asBytes(), "<"))
     const secs := u.sections.asSlice()
     kept := try Vec<bool>.withCapacity(a, secs.len)
     // Within one unit, multiple sections can belong to the same COMDAT group; accept all of
@@ -1369,6 +1809,17 @@ fn registerPendingUnits(
   return .Ok(true)
 }
 
+/// The error for a symbol that two files define strongly.
+pub fn repeatedMessage(a: AllocRef, name: &[u8], first: &[u8], second: &[u8]) -> Result<ByteBuf, AllocError> {
+  text := try ByteBuf.fromStr(a, "multiple definition of `")
+  try text.pushBytes(name)
+  try text.pushStr("`: first defined in ")
+  try text.pushBytes(first)
+  try text.pushStr(", again in ")
+  try text.pushBytes(second)
+  return .Ok(text)
+}
+
 struct GcSection {
   unit: usize,
   section: usize,
@@ -1385,16 +1836,15 @@ fn enqueueSection(nodes: &mut [GcSection], pending: &mut Vec<usize>, index: usiz
 }
 
 /// Trace the winning definitions after COMDAT selection and archive extraction.
-/// Relocations have already been interned, so retain the original symbol IDs
-/// and compact only the section-to-relocation index consumed by layout.
-fn collectSections(
+/// Fills `nodes` with every section, in order, and returns which symbols are used.
+fn markSections(
   a: AllocRef,
   units: &[InputUnit],
-  kept: &mut [Vec<bool>],
-  tab: &mut SymTab,
+  kept: &[Vec<bool>],
+  tab: &SymTab,
   shared: bool,
-) -> Result<bool, AllocError> {
-  nodes := Vec<GcSection>.new(a)
+  nodes: &mut Vec<GcSection>,
+) -> Result<Vec<bool>, AllocError> {
   starts := Vec<usize>.new(a)
   pending := Vec<usize>.new(a)
   bases := tab.sectionBases.asSlice()
@@ -1425,7 +1875,7 @@ fn collectSections(
   const syms := tab.entries.asSlice()
   for (i: usize = 0; i < syms.len; i++) {
     const sym := &syms[i]
-    const root := i == entry || (shared && !sym.hidden
+    const root := i == entry || sym.forLibrary || (shared && !sym.hidden
       && (sym.state == SymState.Defined || sym.state == SymState.Common))
     try used.push(root)
     if (root && sym.state == SymState.Defined) {
@@ -1463,7 +1913,20 @@ fn collectSections(
       }
     }
   }
+  return .Ok(used)
+}
 
+/// Discard the sections that nothing uses. Relocations have already been interned, so retain the
+/// original symbol IDs and compact only the section-to-relocation index consumed by layout.
+fn collectSections(
+  a: AllocRef,
+  units: &[InputUnit],
+  kept: &mut [Vec<bool>],
+  tab: &mut SymTab,
+  shared: bool,
+) -> Result<bool, AllocError> {
+  nodes := Vec<GcSection>.new(a)
+  used := try markSections(a, units, kept, tab, shared, &mut nodes)
   tab.sectionBases.clear()
   for (i: usize = 0; i < nodes.len(); i++) {
     const n := nodes.asSlice()[i]
@@ -1482,18 +1945,136 @@ fn collectSections(
   return .Ok(true)
 }
 
+/// Names that an executable never reaches. Calls to `__tls_get_addr` are rewritten.
+fn mayStayUndefined(name: &[u8]) -> bool {
+  return sameBytes(name, "__gmon_start__")
+  || sameBytes(name, "_ITM_registerTMCloneTable")
+  || sameBytes(name, "_ITM_deregisterTMCloneTable")
+  || sameBytes(name, "__tls_get_addr")
+}
+
+/// Whether every symbol that a program needs from libc is one that a unit of `start` defines, and the
+/// program defines none of those itself.
+fn canStartStatically(
+  a: AllocRef,
+  units: &[InputUnit],
+  kept: &[Vec<bool>],
+  tab: &SymTab,
+  start: &[InputUnit],
+) -> Result<bool, AllocError> {
+  provided := Vec<&[u8]>.new(a)
+  for (u: usize = 0; u < start.len; u++) {
+    const symbols := start[u].symbols.asSlice()
+    for (i: usize = 0; i < symbols.len; i++) { try provided.push(symbols[i].name.asBytes()) }
+  }
+  index := try InternIndex.withCapacity(a, provided.len())
+  for (i: usize = 0; i < provided.len(); i++) {
+    _ := try index.record(InternIndex.hashBytes(0u64, provided.asSlice()[i]))
+  }
+  nodes := Vec<GcSection>.new(a)
+  used := try markSections(a, units, kept, tab, false, &mut nodes)
+  const entries := tab.entries.asSlice()
+  hasMain := false
+  for (i: usize = 0; i < entries.len; i++) {
+    const entry := &entries[i]
+    const defined := entry.state == SymState.Defined || entry.state == SymState.Common
+    if (!defined && !(entry.state == SymState.Undefined && used.asSlice()[i])) { continue }
+    const name := entry.name.asBytes()
+    if (defined && sameBytes(name, "main")) { hasMain = true }
+    // The weak copies that come with the compiler are for an older glibc. Those in `start` replace them.
+    if (defined && entry.weak && elf_input.startsWith(name, "__isoc23_")) { continue }
+    at := index.first(InternIndex.hashBytes(0u64, name))
+    while (at != NO_ENTRY && !sameBytes(provided.asSlice()[at], name)) { at = index.after(at) }
+    if ((at != NO_ENTRY) == defined && (defined || !mayStayUndefined(name))) { return .Ok(false) }
+    // These two only answer the allocator of Vel programs. A C program means the heap of glibc.
+    const tunesHeap := sameBytes(name, "sbrk") || sameBytes(name, "mallopt")
+    if (tunesHeap && start.len > 1) { return .Ok(false) }
+  }
+  return .Ok(hasMain)
+}
+
+// The alignment a copy of `exp` needs. The library's symbol table does not say it, but the variable's
+// address there has it.
+fn exportAlignment(exp: &DynamicExport) -> u64 {
+  if (exp.value == 0u64) { return 16u64 }
+  align: u64 = 1
+  while (align < 4096u64 && (exp.value & align) == 0u64) { align = align * 2 }
+  return align
+}
+
+// The first of the libraries that has `name`.
+fn exportedBy(libs: &[SharedLib], name: &[u8]) -> Option<usize> {
+  for (i: usize = 0; i < libs.len; i++) {
+    if let .Some(_) = elf_input.sharedLibLookup(&libs[i], name) { return .Some(i) }
+  }
+  return .None
+}
+
+fn isDefined(symtab: &SymTab, name: &[u8]) -> bool {
+  const at := symLookup(symtab, name)
+  return at != USIZE_MAX && symtab.entries.asSlice()[at].state != SymState.Undefined
+}
+
+// Which of the libraries the program needs: those that are not `asNeeded`, those that have a name which
+// the program uses and lacks, and those that a needed library uses without naming them itself. With
+// `inOrder` the last kind has to come after the library that uses it, as for GNU ld.
+fn neededLibraries(a: AllocRef, symtab: &SymTab, sharedLibs: &[SharedLib], inOrder: bool) -> Result<Vec<bool>, AllocError> {
+  out := try Vec<bool>.zeroed(a, sharedLibs.len)
+  used := out.asMutSlice()
+  optional := false
+  for (l: usize = 0; l < sharedLibs.len; l++) {
+    used[l] = !sharedLibs[l].asNeeded
+    if (sharedLibs[l].asNeeded) { optional = true }
+  }
+  if (!optional) { return .Ok(out) }
+  const entries := symtab.entries.asSlice()
+  for (i: usize = 0; i < entries.len; i++) {
+    if (entries[i].state != SymState.Undefined || entries[i].weak) { continue }
+    if let .Some(l) = exportedBy(sharedLibs, entries[i].name.asBytes()) { used[l] = true }
+  }
+  changed := true
+  while (changed) {
+    changed = false
+    for (l: usize = 0; l < sharedLibs.len; l++) {
+      const imports := sharedLibs[l].imports.asSlice()
+      for (i: usize = 0; used[l] && i < imports.len; i++) {
+        if (imports[i].isWeak) { continue }
+        const name := elf_input.exportText(&sharedLibs[l], imports[i].name)
+        const from := match exportedBy(sharedLibs, name) { .Some(v) => v, .None => { continue } }
+        // The libraries of libc name each other themselves.
+        if (sharedLibs[from].path.isEmpty()) { continue }
+        if (used[from] || (inOrder && sharedLibs[from].place < sharedLibs[l].place) || isDefined(symtab, name)) { continue }
+        named := false
+        for (k: usize = 0; k < sharedLibs.len && !named; k++) {
+          named = used[k] && hasName(sharedLibs[k].needed.asSlice(), sharedLibs[from].soname.asBytes())
+        }
+        if (named) { continue }
+        used[from] = true
+        changed = true
+      }
+    }
+  }
+  return .Ok(out)
+}
+
+// Whether a shared library before `place` that the program needs has `name`. An archive at `place`
+// does not get to define it then.
+fn sharedBefore(sharedLibs: &[SharedLib], needed: &[bool], name: &[u8], place: usize) -> bool {
+  for (l: usize = 0; l < sharedLibs.len; l++) {
+    if (sharedLibs[l].place >= place || !needed[l]) { continue }
+    if let .Some(_) = elf_input.sharedLibLookup(&sharedLibs[l], name) { return true }
+  }
+  return false
+}
+
 fn resolveSharedImports(
   a: AllocRef,
   sharedLibs: &[SharedLib],
   symtab: &mut SymTab,
   shared: bool,
 ) -> Result<Vec<bool>, AllocError> {
-  libUsed := try Vec<bool>.withCapacity(a, sharedLibs.len)
+  libUsed := try neededLibraries(a, symtab, sharedLibs, false)
   li: usize = 0
-  while (li < sharedLibs.len) {
-    try libUsed.push(!sharedLibs[li].asNeeded)
-    li = li + 1
-  }
   libUsedMut := libUsed.asMutSlice()
   entriesMut := symtab.entries.asMutSlice()
   si: usize = 0
@@ -1502,6 +2083,11 @@ fn resolveSharedImports(
       const sName := entriesMut[si].name.asBytes()
       li = 0
       while (li < sharedLibs.len) {
+        // A weak use alone does not make the program need a library.
+        if (entriesMut[si].weak && !libUsedMut[li] && sharedLibs[li].path.len() > 0) {
+          li = li + 1
+          continue
+        }
         if let .Some(expIdx) = elf_input.sharedLibLookup(&sharedLibs[li], sName) {
           const exp := &sharedLibs[li].exports.asSlice()[expIdx]
           entriesMut[si].state = SymState.Dynamic
@@ -1511,6 +2097,7 @@ fn resolveSharedImports(
           _ := &oldVer
           entriesMut[si].size = exp.size
           entriesMut[si].isObject = exp.isObject
+          entriesMut[si].alignment = exportAlignment(exp)
           entriesMut[si].isFunc = !exp.isObject
           libUsedMut[li] = true
           break
@@ -1845,6 +2432,225 @@ fn mergeDebug(
   return .Ok(merged)
 }
 
+// Whether `name` and `other` are names of one variable of glibc, whose table has no addresses.
+fn sameGlibcVariable(name: &[u8], other: &[u8]) -> bool {
+  const names: &[u8] = " environ __environ _environ ; timezone __timezone ; daylight __daylight ; tzname __tzname ; signgam __signgam ; program_invocation_name __progname_full ; program_invocation_short_name __progname ; sys_errlist _sys_errlist ; sys_nerr _sys_nerr ; sys_siglist _sys_siglist ; "
+  nameGroup: usize = 0
+  otherGroup: usize = 0
+  group: usize = 1
+  at: usize = 1
+  while (at < names.len) {
+    end := at
+    while (names[end] != ' ') { end++ }
+    const word := names[at..end]
+    if (sameBytes(word, name)) { nameGroup = group }
+    if (sameBytes(word, other)) { otherGroup = group }
+    if (word[0] == ';') { group++ }
+    at = end + 1
+  }
+  return nameGroup != 0 && nameGroup == otherGroup
+}
+
+fn exportedBefore(libs: &[SharedLib], name: &[u8]) -> bool {
+  for (i: usize = 0; i < libs.len; i++) {
+    if let .Some(_) = elf_input.sharedLibLookup(&libs[i], name) { return true }
+  }
+  return false
+}
+
+// Marks what the shared libraries take from the program: the names they use without having them, and
+// those of their own that the program defines instead, such as `malloc`. A library that the program
+// loads later can use any name, which is what `exportDynamic` is for.
+fn markForLibraries(
+  a: AllocRef,
+  symtab: &mut SymTab,
+  sharedLibs: &[SharedLib],
+  dependencies: &[SharedLib],
+  privateNames: &[ByteBuf],
+  exportDynamic: bool,
+) -> Result<bool, AllocError> {
+  if (sharedLibs.len == 0) { return .Ok(true) }
+  isPrivate := try Vec<bool>.zeroed(a, symtab.entries.len())
+  for (i: usize = 0; i < privateNames.len; i++) {
+    const at := symLookup(symtab, privateNames[i].asBytes())
+    if (at != NO_ENTRY) { isPrivate.asMutSlice()[at] = true }
+  }
+  for (l: usize = 0; l < sharedLibs.len + dependencies.len; l++) {
+    const lib := l < sharedLibs.len ? &sharedLibs[l] : &dependencies[l - sharedLibs.len]
+    const imports := lib.imports.asSlice()
+    for (i: usize = 0; i < imports.len; i++) {
+      const at := symLookup(symtab, elf_input.exportText(lib, imports[i].name))
+      if (at != NO_ENTRY) { symtab.entries.asMutSlice()[at].forLibrary = true }
+    }
+  }
+  entries := symtab.entries.asMutSlice()
+  for (i: usize = 0; i < entries.len; i++) {
+    const isDefined := entries[i].state == SymState.Defined || entries[i].state == SymState.Common
+    if (!isDefined || entries[i].hidden || isPrivate.asSlice()[i]) {
+      entries[i].forLibrary = false
+    } else if (!entries[i].forLibrary && !elf_input.isGeneratedName(entries[i].name.asBytes())) {
+      const name := entries[i].name.asBytes()
+      entries[i].forLibrary = exportDynamic || exportedBefore(sharedLibs, name) || exportedBefore(dependencies, name)
+    }
+  }
+  return .Ok(true)
+}
+
+fn loadArchiveMember(
+  a: AllocRef,
+  arch: &ArchiveIndex,
+  mIdx: usize,
+) -> Result<InputUnit, ElfLinkError> {
+  const mem := &arch.members.asSlice()[mIdx]
+  if (mem.isThin) {
+    fullPath := ByteBuf.new(a)
+    const mName := mem.name.asBytes()
+    if (mName.len > 0 && mName[0] == 47) {
+      fullPath = match ByteBuf.fromSlice(a, mName) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+    } else {
+      fullPath = match ByteBuf.fromSlice(a, arch.dir.asBytes()) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match fullPath.push(47) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match fullPath.pushBytes(mName) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+    }
+    objBytes := match fs.readFile(a, fullPath.asStr()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(elf_input.unreadable(a, fullPath.asBytes(), e)) },
+    }
+    return elf_input.parseRelocatable(a, objBytes.asBytes(), fullPath.asBytes())
+  }
+  const rawAll := arch.raw.asBytes()
+  const slice := subslice(rawAll, mem.offset, mem.size)
+  return elf_input.parseRelocatable(a, slice, mem.name.asBytes())
+}
+
+// Links the members of an archive that have a name which a library before it needs and nothing before it
+// defines. Goes no further than the first archive with such members. Returns whether there is one.
+fn pullForLibraries(
+  a: AllocRef,
+  symtab: &SymTab,
+  sharedLibs: &[SharedLib],
+  archives: &[ArchiveIndex],
+  pulled: &mut [Vec<u8>],
+  units: &mut Vec<InputUnit>,
+) -> Result<bool, ElfLinkError> {
+  if (archives.len == 0) { return .Ok(false) }
+  const needed := match neededLibraries(a, symtab, sharedLibs, true) { .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) } }
+  const used := needed.asSlice()
+  for (k: usize = 0; k < archives.len; k++) {
+    const place := archives[k].place
+    found := false
+    for (l: usize = 0; l < sharedLibs.len; l++) {
+      if (sharedLibs[l].place >= place || !used[l]) { continue }
+      const imports := sharedLibs[l].imports.asSlice()
+      for (i: usize = 0; i < imports.len; i++) {
+        if (imports[i].isWeak) { continue }
+        const name := elf_input.exportText(&sharedLibs[l], imports[i].name)
+        const member := match elf_input.archiveLookup(&archives[k], name) { .Some(m) => m, .None => { continue } }
+        flags := pulled[k].asMutSlice()
+        if (flags[member] != 0 || isDefined(symtab, name) || sharedBefore(sharedLibs, used, name, place)) { continue }
+        flags[member] = 1
+        found = true
+        const unit := try loadArchiveMember(a, &archives[k], member)
+        match units.push(unit) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+      }
+    }
+    if (found) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+// A library uses its variable through any of the names it has there, so a copy in the executable
+// must have all of them. Adds those to the symbols, and leaves one entry of `copySyms` for each
+// variable.
+fn addCopyAliases(a: AllocRef, symtab: &mut SymTab, sharedLibs: &[SharedLib], copySyms: &mut Vec<usize>) -> Result<bool, AllocError> {
+  if (copySyms.len() == 0) { return .Ok(true) }
+  kept := Vec<usize>.new(a)
+  // The names the program itself mentions.
+  const mentioned := symtab.entries.len()
+  for (c: usize = 0; c < copySyms.len(); c++) {
+    const primary := copySyms.asSlice()[c]
+    if (symtab.entries.asSlice()[primary].copyAliasOf != USIZE_MAX) { continue }
+    largest := primary
+    const libIdx := symtab.entries.asSlice()[primary].libIdx
+    if (libIdx >= sharedLibs.len) {
+      try kept.push(primary)
+      continue
+    }
+    const lib := &sharedLibs[libIdx]
+    name := try ByteBuf.fromSlice(a, symtab.entries.asSlice()[primary].name.asBytes())
+    const found := match elf_input.sharedLibLookup(lib, name.asBytes()) {
+      .Some(i) => i,
+      .None => {
+        try kept.push(primary)
+        continue
+      },
+    }
+    const exports := lib.exports.asSlice()
+    const value := exports[found].value
+    for (e: usize = 0; e < exports.len; e++) {
+      if (e == found || !exports[e].isObject || exports[e].value != value) { continue }
+      const other := elf_input.exportText(lib, exports[e].name)
+      if (sameBytes(other, name.asBytes()) || (value == 0u64 && !sameGlibcVariable(name.asBytes(), other))) { continue }
+      const idx := try symIntern(symtab, try ByteBuf.fromSlice(a, other))
+      if (idx >= mentioned) {
+        // Every library takes the name from the first one that has it, which can be another.
+        if (exportedBefore(sharedLibs[..libIdx], other)) { continue }
+      }
+      entry := &mut symtab.entries.asMutSlice()[idx]
+      if (entry.state == SymState.Undefined) {
+        entry.state = SymState.Dynamic
+        entry.libIdx = libIdx
+        entry.version = try ByteBuf.fromSlice(a, elf_input.exportText(lib, exports[e].version))
+        entry.size = exports[e].size
+        entry.isObject = true
+      }
+      if (entry.state != SymState.Dynamic || entry.libIdx != libIdx) { continue }
+      entry.hasCopy = true
+      entry.copyAliasOf = primary
+      // The names can have sizes of their own. The copy takes the size of its symbol.
+      if (entry.size > symtab.entries.asSlice()[largest].size) { largest = idx }
+    }
+    try kept.push(largest)
+    if (largest != primary) {
+      entries := symtab.entries.asMutSlice()
+      for (i: usize = 0; i < entries.len; i++) {
+        if (entries[i].copyAliasOf == primary) { entries[i].copyAliasOf = largest }
+      }
+      entries[primary].copyAliasOf = largest
+      entries[largest].copyAliasOf = USIZE_MAX
+      entries[largest].alignment = maxU64(entries[largest].alignment, entries[primary].alignment)
+    }
+  }
+  *copySyms = kept
+  return .Ok(true)
+}
+
+// The number that `.gnu.version` has for `version` of library `libIdx`, which it adds to
+// `verNeeds` when it is new.
+fn versionNeed(a: AllocRef, verNeeds: &mut Vec<VerNeedEntry>, next: &mut u64, libIdx: usize, version: &[u8]) -> Result<u64, AllocError> {
+  if (version.len == 0 || libIdx == USIZE_MAX) { return .Ok(1u64) }
+  const known := verNeeds.asSlice()
+  for (i: usize = 0; i < known.len; i++) {
+    if (known[i].libIdx == libIdx && known[i].version.eqStr(version)) { return .Ok(known[i].verNdx) }
+  }
+  const number := *next
+  *next = number + 1u64
+  try verNeeds.push(VerNeedEntry { .libIdx = libIdx, .version = try ByteBuf.fromSlice(a, version), .verNdx = number })
+  return .Ok(number)
+}
+
 fn emitLinkedImage(
   a: AllocRef,
   units: &mut [InputUnit],
@@ -1853,6 +2659,7 @@ fn emitLinkedImage(
   symtab: &mut SymTab,
   libUsed: &[bool],
   shared: bool,
+  isStatic: bool,
   incremental: bool,
   rpaths: &[ByteBuf],
   soname: &[u8],
@@ -1860,7 +2667,6 @@ fn emitLinkedImage(
   debugLines: &DebugLineMap,
 ) -> Result<EmitOutcome, AllocError> {
   const tlsGetAddr := symLookup(symtab, "__tls_get_addr")
-  const symCount := symtab.entries.len()
   entriesMut := symtab.entries.asMutSlice()
   const rc := loadRelocConsts()
 
@@ -1871,10 +2677,13 @@ fn emitLinkedImage(
   copySyms := Vec<usize>.new(a)
   localGotTargets := Vec<u64>.new(a)
   localGotOffs := Vec<u64>.new(a)
+  // The same for the thread-local variables that only their own object file knows.
+  localTpTargets := Vec<u64>.new(a)
+  localTpOffs := Vec<u64>.new(a)
   relaDynCount: usize = 0
 
-  const secRelocBaseSlice := symtab.sectionBases.asSlice()
-  const relocSymSlice := symtab.relocSymbols.asSlice()
+  const scannedBases := symtab.sectionBases.asSlice()
+  const scannedSymbols := symtab.relocSymbols.asSlice()
   keptSecCursor: usize = 0
   ui: usize = 0
   while (ui < units.len) {
@@ -1883,7 +2692,7 @@ fn emitLinkedImage(
     sc: usize = 0
     while (sc < secs.len) {
       if (kSlice[sc]) {
-        const rBase := secRelocBaseSlice[keptSecCursor]
+        const rBase := scannedBases[keptSecCursor]
         keptSecCursor++
         const rels := secs[sc].relocs.asSlice()
         const secKind := secs[sc].kind
@@ -1902,9 +2711,13 @@ fn emitLinkedImage(
                 try localGotOffs.push(r.localOffset)
                 relaDynCount = relaDynCount + 1
               }
+            } else if (rt == rc.rGotTpOff) {
+              try localTpTargets.push((@cast<u64>(ui) << 32) | @cast<u64>(r.localSection))
+              try localTpOffs.push(r.localOffset)
+              if (shared) { relaDynCount = relaDynCount + 1 }
             }
           } else {
-            const cachedSym := relocSymSlice[rBase + ri]
+            const cachedSym := scannedSymbols[rBase + ri]
             const sIdx := (cachedSym == NO_SYM_U32) ? NO_ENTRY : @cast<usize>(cachedSym)
             if (sIdx != NO_ENTRY) {
               const st := entriesMut[sIdx].state
@@ -1970,6 +2783,12 @@ fn emitLinkedImage(
     }
     ui = ui + 1
   }
+
+  try addCopyAliases(a, symtab, sharedLibs, &mut copySyms)
+  const symCount := symtab.entries.len()
+  entriesMut = symtab.entries.asMutSlice()
+  const secRelocBaseSlice := symtab.sectionBases.asSlice()
+  const relocSymSlice := symtab.relocSymbols.asSlice()
 
   // ---- Merge Input Sections & Count `.eh_frame` FDEs ----
   placements := try Vec<Vec<SecPlacement>>.withCapacity(a, units.len)
@@ -2163,10 +2982,16 @@ fn emitLinkedImage(
   while (ci < copySlice.len) {
     const sIdx := copySlice[ci]
     const sz := (entriesMut[sIdx].size == 0u64) ? 8u64 : entriesMut[sIdx].size
-    const off := alignUp(bssSize, 16u64)
+    const align := maxU64(16u64, entriesMut[sIdx].alignment)
+    bssAlign = maxU64(bssAlign, align)
+    const off := alignUp(bssSize, align)
     entriesMut[sIdx].copyBssOff = off
     bssSize = off + sz
     ci = ci + 1
+  }
+  for (i: usize = 0; i < symCount; i++) {
+    const of := entriesMut[i].copyAliasOf
+    if (of != USIZE_MAX) { entriesMut[i].copyBssOff = entriesMut[of].copyBssOff }
   }
   textAlign = pow2AtLeast(textAlign, 16u64)
   rodataAlign = pow2AtLeast(rodataAlign, 16u64)
@@ -2210,14 +3035,17 @@ fn emitLinkedImage(
   // Partition dynamic symbols:
   //   0: STN_UNDEF
   //   1..symoffset-1: referenced Dynamic imports (+ spare slots for incremental patching)
-  //   symoffset..: exported Defined global symbols (for shared libraries)
+  //   symoffset..: exported Defined global symbols (for shared libraries), and copied variables
   dynImportSyms := Vec<usize>.new(a)
   dynExportSyms := Vec<usize>.new(a)
   si = 0
   while (si < symCount) {
-    if (entriesMut[si].state == SymState.Dynamic) {
+    if (entriesMut[si].state == SymState.Dynamic && entriesMut[si].hasCopy) {
+      // The library has to find the copy, so it is among the symbols with a hash.
+      try dynExportSyms.push(si)
+    } else if (entriesMut[si].state == SymState.Dynamic) {
       try dynImportSyms.push(si)
-    } else if (shared && !entriesMut[si].hidden
+    } else if (entriesMut[si].forLibrary || shared && !entriesMut[si].hidden
       && (entriesMut[si].state == SymState.Defined || entriesMut[si].state == SymState.Common)) {
       try dynExportSyms.push(si)
     }
@@ -2230,19 +3058,23 @@ fn emitLinkedImage(
   const bloomSize: u64 = 1u64
   const bloomShift: u64 = 6u64
   if (exportCount > 1) {
-    expMut := dynExportSyms.asMutSlice()
-    k: usize = 1
-    while (k < expMut.len) {
-      const key := expMut[k]
-      const keyB := gnuHash(entriesMut[key].name.asBytes()) % nbuckets
-      j := k
-      while (j > 0 && (gnuHash(entriesMut[expMut[j - 1]].name.asBytes()) % nbuckets) > keyB) {
-        expMut[j] = expMut[j - 1]
-        j = j - 1
-      }
-      expMut[j] = key
-      k = k + 1
+    // Each bucket's symbols follow those of the buckets before it.
+    ends := try Vec<usize>.zeroed(a, exportCount + 1)
+    buckets := try Vec<usize>.withCapacity(a, exportCount)
+    endsMut := ends.asMutSlice()
+    for (k: usize = 0; k < exportCount; k++) {
+      const bucket := @cast<usize>(gnuHash(entriesMut[dynExportSyms.asSlice()[k]].name.asBytes()) % nbuckets)
+      try buckets.push(bucket)
+      endsMut[bucket + 1] += 1
     }
+    for (k: usize = 0; k < exportCount; k++) { endsMut[k + 1] += endsMut[k] }
+    sorted := try Vec<usize>.zeroed(a, exportCount)
+    for (k: usize = 0; k < exportCount; k++) {
+      const bucket := buckets.asSlice()[k]
+      sorted.asMutSlice()[endsMut[bucket]] = dynExportSyms.asSlice()[k]
+      endsMut[bucket] += 1
+    }
+    dynExportSyms = sorted
   }
 
   // Identify the Silk unit early so incremental mode can reserve spare `.dynsym`, `.dynstr`,
@@ -2278,31 +3110,7 @@ fn emitLinkedImage(
     entriesMut[sIdx].dynsymIdx = 1 + di
     const nameOff := try appendCstr(&mut dynstr, entriesMut[sIdx].name.asBytes())
     try dynSymNameOffs.push(nameOff)
-    const verBytes := entriesMut[sIdx].version.asBytes()
-    if (verBytes.len > 0 && entriesMut[sIdx].libIdx != USIZE_MAX) {
-      const vSlice := verNeeds.asSlice()
-      foundVer: u64 = 0u64
-      vi: usize = 0
-      while (vi < vSlice.len) {
-        if (vSlice[vi].libIdx == entriesMut[sIdx].libIdx && vSlice[vi].version.eqStr(verBytes)) {
-          foundVer = vSlice[vi].verNdx
-          break
-        }
-        vi = vi + 1
-      }
-      if (foundVer == 0u64) {
-        foundVer = nextVerNdx
-        nextVerNdx = nextVerNdx + 1u64
-        try verNeeds.push(VerNeedEntry {
-          .libIdx = entriesMut[sIdx].libIdx,
-          .version = try ByteBuf.fromSlice(a, verBytes),
-          .verNdx = foundVer,
-        })
-      }
-      try dynSymVerNdxs.push(foundVer)
-    } else {
-      try dynSymVerNdxs.push(1u64)
-    }
+    try dynSymVerNdxs.push(try versionNeed(a, &mut verNeeds, &mut nextVerNdx, entriesMut[sIdx].libIdx, entriesMut[sIdx].version.asBytes()))
     di = di + 1
   }
 
@@ -2320,7 +3128,11 @@ fn emitLinkedImage(
     entriesMut[sIdx].dynsymIdx = symoffset + di
     const nameOff := try appendCstr(&mut dynstr, entriesMut[sIdx].name.asBytes())
     try dynSymNameOffs.push(nameOff)
-    try dynSymVerNdxs.push(1u64)
+    if (entriesMut[sIdx].hasCopy) {
+      try dynSymVerNdxs.push(try versionNeed(a, &mut verNeeds, &mut nextVerNdx, entriesMut[sIdx].libIdx, entriesMut[sIdx].version.asBytes()))
+    } else {
+      try dynSymVerNdxs.push(1u64)
+    }
     di = di + 1
   }
 
@@ -2454,17 +3266,22 @@ fn emitLinkedImage(
   const tdataHeadroom: u64 = useThunks ? 4096u64 : 0u64
   const tdataFullSize := tdataSize + tdataHeadroom
   const hasTls := tdataFullSize > 0u64 || tbssSize > 0u64
-  const tlsMemSize := tdataFullSize + tbssSize
+  const tbssOffset := tbssSize > 0u64 ? alignUp(tdataFullSize, tlsAlign) : tdataFullSize
+  const tlsMemSize := tbssOffset + tbssSize
   const tlsBlockSize := alignUp(tlsMemSize, tlsAlign)
 
-  interpBuf := try ByteBuf.fromStr(a, "/lib64/ld-linux-x86-64.so.2")
-  try interpBuf.push(0)
+  interpBuf := ByteBuf.new(a)
+  if (!isStatic) {
+    try interpBuf.pushStr("/lib64/ld-linux-x86-64.so.2")
+    try interpBuf.push(0)
+  }
   const interpBytes := interpBuf.asBytes()
 
   // Program header count:
   // Executable: PHDR, INTERP, 4x LOAD, DYNAMIC, GNU_EH_FRAME, GNU_STACK, GNU_RELRO, (+ TLS if hasTls)
   // Shared lib: 4x LOAD, DYNAMIC, GNU_EH_FRAME, GNU_STACK, GNU_RELRO, (+ TLS if hasTls)
-  const basePhnum: u64 = shared ? 8u64 : 10u64
+  // A static executable has no INTERP.
+  const basePhnum: u64 = shared ? 8u64 : (isStatic ? 9u64 : 10u64)
   const tlsPh: u64 = hasTls ? 1u64 : 0u64
   const phnum: u64 = basePhnum + tlsPh
 
@@ -2485,7 +3302,7 @@ fn emitLinkedImage(
 
   const gotRegularCount := gotSyms.len()
   const gotLocalCount := localGotTargets.len()
-  const gotTpCount := gotTpOffSyms.len()
+  const gotTpCount := gotTpOffSyms.len() + localTpTargets.len()
   const gotUsedEntries := gotRegularCount + gotLocalCount + gotTpCount
   const gotSpare: usize = useThunks ? 64 : 0
   const gotTotalEntries := gotUsedEntries + gotSpare
@@ -2638,7 +3455,7 @@ fn emitLinkedImage(
           SectionKind.Data => dataVaddr,
           SectionKind.Bss => bssVaddr,
           SectionKind.Tdata => 0u64, // TLS symbols carry offset inside TLS block
-          SectionKind.Tbss => tdataFullSize,
+          SectionKind.Tbss => tbssOffset,
           SectionKind.InitArray => initArrayVaddr,
           SectionKind.FiniArray => finiArrayVaddr,
           SectionKind.SilkFrames => framesVaddr,
@@ -2831,6 +3648,22 @@ fn emitLinkedImage(
     }
     gi = gi + 1
   }
+  const localTpStart := gotTpStart + tpSymSlice.len
+  const ltKeys := localTpTargets.asSlice()
+  for (li: usize = 0; li < ltKeys.len; li++) {
+    const secP := placeMut[@cast<usize>(ltKeys[li] >> 32)].asSlice()
+    const tlsAt := secP[@cast<usize>(ltKeys[li] & 0xFFFFFFFFu64)].vaddr + localTpOffs.asSlice()[li]
+    if (shared) {
+      try dynRelas.push(DynRela {
+        .offset = gotVaddr + @cast<u64>(localTpStart + li) * 8u64,
+        .dynsym = 0,
+        .relType = rc.rTpoff64,
+        .addend = @cast<i64>(tlsAt),
+      })
+    } else {
+      putU64Le(&mut gotBuf, (localTpStart + li) * 8, tlsAt - tlsBlockSize)
+    }
+  }
 
   // COPY relocations for non-PIC external data references.
   ci = 0
@@ -2918,6 +3751,7 @@ fn emitLinkedImage(
   fdeEntries := try Vec<FdeEntry>.withCapacity(a, fdeCount)
   const ehFdeSlice := ehFdes.asSlice()
   localGotCursor: usize = 0
+  localTpCursor: usize = 0
   ehFdeCursor: usize = 0
   silkFdeCursor: usize = 0
   keptSecCursor = 0
@@ -2957,7 +3791,8 @@ fn emitLinkedImage(
             const r := &rels[ri]
             const rt := r.relType
             dstOff := secOutOff + r.offset
-            pVaddr := secVaddr + r.offset
+            // A thread-local section's address counts from the start of the block.
+            pVaddr := secVaddr + r.offset + (secKind == SectionKind.Tdata ? tdataVaddr : 0u64)
             matchedFde: usize = USIZE_MAX
 
             if (isEhFrame) {
@@ -3131,7 +3966,13 @@ fn emitLinkedImage(
               }
             } else if (rt == rc.rGotTpOff) {
               writeWidth = 4
-              const slotIdx := gotTpStart + entriesMut[sIdx].gotTpOffSlot
+              slotIdx: usize = 0
+              if (r.targetLocal) {
+                slotIdx = localTpStart + localTpCursor
+                localTpCursor++
+              } else {
+                slotIdx = gotTpStart + entriesMut[sIdx].gotTpOffSlot
+              }
               const gotAddr := gotVaddr + @cast<u64>(slotIdx) * 8u64
               const delta := @cast<i64>(gotAddr) + r.addend - @cast<i64>(pVaddr)
               writeVal = @cast<u64>(delta)
@@ -3213,6 +4054,10 @@ fn emitLinkedImage(
               const tpOff := @cast<i64>(sVaddr) - @cast<i64>(tlsBlockSize) + r.addend
               writeVal = @cast<u64>(tpOff)
             } else if (rt == rc.r32 || rt == rc.r32S) {
+              // The image can be loaded anywhere, so 32 bits cannot hold an address in it.
+              if (sVaddr != 0u64) {
+                return .Ok(EmitOutcome.LinkErr("an input object has 32-bit absolute addresses (R_X86_64_32); recompile it with -fPIE"))
+              }
               writeWidth = 4
               writeVal = @cast<u64>(@cast<i64>(sVaddr) + r.addend)
             } else if (rt == rc.rPc64) {
@@ -3299,9 +4144,7 @@ fn emitLinkedImage(
     const symType: u8 = entriesMut[sIdx].isTls ? 6 : (entriesMut[sIdx].isObject ? 1 : 2)
     const bind: u8 = entriesMut[sIdx].weak ? 2 : 1
     const info: u8 = @cast<u8>((bind << 4) | symType)
-    const val: u64 = entriesMut[sIdx].hasCopy ? entriesMut[sIdx].vaddr : 0u64
-    const shndx: u64 = entriesMut[sIdx].hasCopy ? 1u64 : 0u64
-    try appendElfSym(&mut dynsymBytes, dynNameOffs[1 + di], info, 0, shndx, val, entriesMut[sIdx].size)
+    try appendElfSym(&mut dynsymBytes, dynNameOffs[1 + di], info, 0, 0u64, 0u64, entriesMut[sIdx].size)
     di = di + 1
   }
   spareIdx = 0
@@ -3315,7 +4158,11 @@ fn emitLinkedImage(
     const symType: u8 = entriesMut[sIdx].isTls ? 6 : (entriesMut[sIdx].isFunc ? 2 : 1)
     const bind: u8 = entriesMut[sIdx].weak ? 2 : 1
     const info: u8 = @cast<u8>((bind << 4) | symType)
-    try appendElfSym(&mut dynsymBytes, dynNameOffs[symoffset + di], info, 0, 1u64, entriesMut[sIdx].vaddr, entriesMut[sIdx].size)
+    // The body of a function behind a thunk can move, and the program itself uses the thunk's address.
+    const address: u64 = (entriesMut[sIdx].thunkSlot != USIZE_MAX)
+    ? (thunksVaddr + @cast<u64>(entriesMut[sIdx].thunkSlot) * 8u64)
+    : entriesMut[sIdx].vaddr
+    try appendElfSym(&mut dynsymBytes, dynNameOffs[symoffset + di], info, 0, 1u64, address, entriesMut[sIdx].size)
     di = di + 1
   }
 
@@ -3438,7 +4285,9 @@ fn emitLinkedImage(
   // 2. Write Program Headers (`Elf64_Phdr`, 56 bytes each).
   if (!shared) {
     try appendPhdr(&mut out, 6u64, 4u64, 64u64, 64u64, phnum * 56u64, phnum * 56u64, 8u64) // PT_PHDR
-    try appendPhdr(&mut out, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
+    if (!isStatic) {
+      try appendPhdr(&mut out, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
+    }
   }
   try appendPhdr(&mut out, 1u64, 4u64, 0u64, 0u64, seg1FileSz, seg1FileSz, seg1Align) // PT_LOAD 1 (R)
   try appendPhdr(&mut out, 1u64, 5u64, seg2Off, seg2Vaddr, seg2FileSz, seg2FileSz, seg2Align) // PT_LOAD 2 (R|X)
@@ -3644,7 +4493,8 @@ fn emitLinkedImage(
     si = 0
     while (si < symCount) {
       const st := entriesMut[si].state
-      if (st != SymState.Undefined) {
+      // An undefined weak name is known, so that a later definition of it is not a new name.
+      if (st != SymState.Undefined || entriesMut[si].weak) {
         const resolvedAddr: u64 = (entriesMut[si].thunkSlot != USIZE_MAX)
         ? (thunksVaddr + @cast<u64>(entriesMut[si].thunkSlot) * 8u64)
         : entriesMut[si].vaddr
@@ -3725,6 +4575,7 @@ fn emitLinkedImage(
       .rodataFreeList = Vec<IncFreeBlock>.new(a),
       .chunkHashHigh = Vec<u64>.new(a),
       .chunkHashLow = Vec<u64>.new(a),
+      .chunkNames = Vec<u64>.new(a),
       .dataRelas = incDataRelas,
     }
     incState = .Some(stVal)
@@ -3737,45 +4588,6 @@ fn emitLinkedImage(
   return .Ok(EmitOutcome.Done(res))
 }
 
-fn loadArchiveMember(
-  a: AllocRef,
-  arch: &ArchiveIndex,
-  mIdx: usize,
-) -> Result<InputUnit, ElfLinkError> {
-  const mem := &arch.members.asSlice()[mIdx]
-  if (mem.isThin) {
-    fullPath := ByteBuf.new(a)
-    const mName := mem.name.asBytes()
-    if (mName.len > 0 && mName[0] == 47) {
-      fullPath = match ByteBuf.fromSlice(a, mName) {
-        .Ok(b) => b,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-    } else {
-      fullPath = match ByteBuf.fromSlice(a, arch.dir.asBytes()) {
-        .Ok(b) => b,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match fullPath.push(47) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match fullPath.pushBytes(mName) {
-        .Ok(_) => {},
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-    }
-    objBytes := match fs.readFile(a, fullPath.asStr()) {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
-    }
-    return elf_input.parseRelocatable(a, objBytes.asBytes(), fullPath.asBytes())
-  }
-  const rawAll := arch.raw.asBytes()
-  const slice := subslice(rawAll, mem.offset, mem.size)
-  return elf_input.parseRelocatable(a, slice, mem.name.asBytes())
-}
-
 // ---- Core Public Entrypoints ----
 /// Links `units`, optional `archives`, and `sharedLibs` purely in memory into a complete Linux
 /// x86-64 ELF64 binary image, optionally with incremental thunk/headroom layout and DWARF
@@ -3785,9 +4597,18 @@ pub fn linkUnitsWithOptions(
   unitsIn: Vec<InputUnit>,
   archivesIn: Vec<ArchiveIndex>,
   sharedLibsIn: Vec<SharedLib>,
+  dependencies: Vec<SharedLib>,
   shared: bool,
   incremental: bool,
-  gcSections: bool,
+  collect: bool,
+  allowStatic: bool,
+  staticC: bool,
+  requireStatic: bool,
+  exportDynamic: bool,
+  allowRepeated: bool,
+  privateNames: &[ByteBuf],
+  needed: &[ByteBuf],
+  fromArchives: &[ByteBuf],
   rpaths: &[ByteBuf],
   soname: &[u8],
   functionNames: &FunctionNames,
@@ -3795,7 +4616,10 @@ pub fn linkUnitsWithOptions(
 ) -> Result<LinkOutput, ElfLinkError> {
   units := unitsIn
   const archives := archivesIn
-  const sharedLibs := sharedLibsIn
+  sharedLibs := sharedLibsIn
+  gcSections := collect
+  isStatic := false
+  chooseStart := allowStatic
 
   seenComdats := Vec<ByteBuf>.new(a)
   comdatIdx := InternIndex.new(a)
@@ -3826,6 +4650,12 @@ pub fn linkUnitsWithOptions(
     .Err(e) => { return .Err(.Alloc(e)) },
   }
 
+  // Any library that has a name which the program uses is needed.
+  everyLib := Vec<bool>.new(a)
+  for (l: usize = 0; l < sharedLibs.len(); l++) {
+    match everyLib.push(true) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+  }
+
   resolveLoop := true
   while (resolveLoop) {
     match registerPendingUnits(
@@ -3835,10 +4665,19 @@ pub fn linkUnitsWithOptions(
       &mut seenComdats,
       &mut comdatIdx,
       &mut symtab,
-      &mut unitSecKept
+      &mut unitSecKept,
+      staticC
     ) {
       .Ok(_) => {},
       .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    if (symtab.repeated != USIZE_MAX && !allowRepeated) {
+      const entry := &symtab.entries.asSlice()[symtab.repeated]
+      const linked := units.asSlice()
+      return .Err(match repeatedMessage(a, entry.name.asBytes(), linked[entry.unitIdx].name.asBytes(), linked[symtab.repeatedIn].name.asBytes()) {
+        .Ok(text) => elf_input.linkError(a, text.asBytes()),
+        .Err(e) => .Alloc(e),
+      })
     }
 
     // Lazily pull matching archive members (and glibc nonshared helpers) for undefined symbols.
@@ -3868,6 +4707,8 @@ pub fn linkUnitsWithOptions(
         aIdx: usize = 0
         while (aIdx < archSlice.len) {
           if let .Some(mIdx) = elf_input.archiveLookup(&archSlice[aIdx], sName) {
+            // A shared library that comes first has the name already.
+            if (sharedBefore(sharedLibs.asSlice(), everyLib.asSlice(), sName, archSlice[aIdx].place)) { break }
             pulledMut := archPulled.asMutSlice()
             flags := pulledMut[aIdx].asMutSlice()
             if (flags[mIdx] == 0) {
@@ -3886,7 +4727,94 @@ pub fn linkUnitsWithOptions(
       }
       si = si + 1
     }
+    for (n: usize = 0; n < fromArchives.len; n++) {
+      if (isDefined(&symtab, fromArchives[n].asBytes())) { continue }
+      for (at: usize = 0; at < archives.len(); at++) {
+        const archive := &archives.asSlice()[at]
+        const member := match elf_input.archiveLookup(archive, fromArchives[n].asBytes()) { .Some(m) => m, .None => { continue } }
+        if (!sharedBefore(sharedLibs.asSlice(), everyLib.asSlice(), fromArchives[n].asBytes(), archive.place)) {
+          pulledMut := archPulled.asMutSlice()
+          flags := pulledMut[at].asMutSlice()
+          if (flags[member] == 0) {
+            flags[member] = 1
+            match units.push(try loadArchiveMember(a, archive, member)) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            pulledAny = true
+          }
+        }
+        break
+      }
+    }
+    if (!pulledAny && !shared) {
+      pulledAny = try pullForLibraries(a, &symtab, sharedLibs.asSlice(), archives.asSlice(), archPulled.asMutSlice(), &mut units)
+    }
     resolveLoop = pulledAny
+    // Later steps forget what nothing uses any more.
+    for (n: usize = 0; !pulledAny && !collect && !shared && n < needed.len; n++) {
+      const at := symLookup(&symtab, needed[n].asBytes())
+      if (at == USIZE_MAX || symtab.entries.asSlice()[at].state != SymState.Undefined || symtab.entries.asSlice()[at].weak
+        || mayStayUndefined(needed[n].asBytes()) || Type.isVariant(&exportedBy(sharedLibs.asSlice(), needed[n].asBytes()), .Some)) { continue }
+      return .Err(elf_input.linkError2(a, "undefined symbol: ", needed[n].asBytes()))
+    }
+    if (!pulledAny && chooseStart) {
+      chooseStart = false
+      resolveLoop = true
+      start := Vec<InputUnit>.new(a)
+      object := match elf_static_start.object(a) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match start.push(try elf_input.parseRelocatable(a, object.asBytes(), "<start>")) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      if (staticC) {
+        library := match elf_static_start.cLibrary(a) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        match start.push(try elf_input.parseRelocatable(a, library.asBytes(), "<start>")) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+      isStatic = match canStartStatically(a, units.asSlice(), unitSecKept.asSlice(), &symtab, start.asSlice()) {
+        .Ok(yes) => yes,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      if (isStatic) {
+        gcSections = true
+        sharedLibs.clear()
+      } else if (requireStatic) {
+        return .Err(elf_input.linkError(a, "-static is only supported for programs that need no more of libc than Vel has itself"))
+      } else {
+        start.clear()
+        match elf_input.startupUnit(a, true) {
+          .Ok(u) => {
+            match start.push(u) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+          },
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+      while let .Some(unit) = start.pop() {
+        match units.push(unit) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+    }
+  }
+
+  if (!shared) {
+    match markForLibraries(a, &mut symtab, sharedLibs.asSlice(), dependencies.asSlice(), privateNames, exportDynamic) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
   }
 
   if (gcSections) {
@@ -3910,12 +4838,7 @@ pub fn linkUnitsWithOptions(
     while (si < entries.len) {
       if (entries[si].state == SymState.Undefined && !entries[si].weak) {
         const name := entries[si].name.asBytes()
-        const optional := sameBytes(name, "__gmon_start__")
-        || sameBytes(name, "_ITM_registerTMCloneTable")
-        || sameBytes(name, "_ITM_deregisterTMCloneTable")
-        || sameBytes(name, "__cxa_finalize")
-        || sameBytes(name, "__tls_get_addr")
-        if (!optional) {
+        if (!mayStayUndefined(name)) {
           return .Err(elf_input.linkError2(a, "undefined symbol: ", name))
         }
       }
@@ -3931,6 +4854,7 @@ pub fn linkUnitsWithOptions(
     &mut symtab,
     libUsed.asSlice(),
     shared,
+    isStatic,
     incremental,
     rpaths,
     soname,
@@ -3963,9 +4887,18 @@ pub fn linkUnits(
     unitsIn,
     archivesIn,
     sharedLibsIn,
+    Vec<SharedLib>.new(a),
     shared,
     false,
     false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    rpaths[..0],
+    rpaths[..0],
+    rpaths[..0],
     rpaths,
     soname,
     functionNames,
@@ -3973,6 +4906,15 @@ pub fn linkUnits(
   )
   bin := replace<ByteBuf>(&mut res.binary, ByteBuf.new(a))
   return .Ok(bin)
+}
+
+// Adds references to `names` to the first unit and to `needed`.
+fn keepNames(a: AllocRef, units: &mut [InputUnit], names: &[ByteBuf], needed: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  for (n: usize = 0; n < names.len; n++) {
+    try units[0].undefinedSymbols.push(try ByteBuf.fromSlice(a, names[n].asBytes()))
+    try needed.push(try ByteBuf.fromSlice(a, names[n].asBytes()))
+  }
+  return .Ok(true)
 }
 
 fn linkCompilerInput(
@@ -3991,15 +4933,26 @@ fn linkCompilerInput(
     .Ok(_) => {},
     .Err(e) => { return .Err(.Alloc(e)) },
   }
+  // The symbols that something referred to and that must exist.
+  needed := Vec<ByteBuf>.new(a)
+  match keepNames(a, units.asMutSlice(), options.earlier.needed.asSlice(), &mut needed) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
 
-  // 2. Include native x86-64 startup unit (`_start`, `silk_gnu_initialize`, `__dso_handle`).
-  start := match elf_input.startupUnit(a, !options.shared && options.includeStart) {
-    .Ok(u) => u,
-    .Err(e) => { return .Err(.Alloc(e)) },
+  // 2. Include native x86-64 startup unit (`_start`, `silk_gnu_initialize`, `__dso_handle`), unless
+  // the choice has to wait until the program's needs are known.
+  const allowStatic := options.allowStatic && options.includeStart && !options.shared && !options.incremental
+  && !options.exportDynamic && options.rpaths.isEmpty() && onlyVirtualLibraries(options.libraries.asSlice())
+  if (options.requireStatic && !allowStatic) {
+    return .Err(elf_input.linkError(a, "-static is not supported together with libraries, archives, run paths or -rdynamic"))
   }
-  match units.push(start) {
-    .Ok(_) => {},
-    .Err(e) => { return .Err(.Alloc(e)) },
+  if (!allowStatic) {
+    start := match elf_input.startupUnit(a, !options.shared && options.includeStart) {
+      .Ok(u) => u,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    match units.push(start) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
   }
 
   // 3. Load explicit `.o` files.
@@ -4008,7 +4961,7 @@ fn linkCompilerInput(
   while (i < objs.len) {
     raw := match fs.readFile(a, objs[i].asStr()) {
       .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
+      .Err(e) => { return .Err(elf_input.unreadable(a, objs[i].asBytes(), e)) },
     }
     // Build systems can use an archive as a partial link output (.o).
     if (elf_input.hasArchiveMagic(raw.asBytes())) {
@@ -4032,55 +4985,57 @@ fn linkCompilerInput(
     i = i + 1
   }
 
-  // 4. Load explicit `.a` archives.
-  const archPaths := options.archives.asSlice()
-  i = 0
-  while (i < archPaths.len) {
-    const pBytes := archPaths[i].asBytes()
-    raw := match fs.readFile(a, archPaths[i].asStr()) {
+  const replaced := options.earlier.files.asSlice()
+  for (r: usize = 0; r < replaced.len; r++) {
+    raw := match fs.readFile(a, replaced[r].asStr()) {
       .Ok(b) => b,
-      .Err(e) => { return .Err(.Fs(e)) },
+      .Err(e) => { return .Err(elf_input.unreadable(a, replaced[r].asBytes(), e)) },
     }
-    arch := try elf_input.parseArchive(a, raw.asBytes(), pBytes, dirnameOf(pBytes))
-    match archives.push(arch) {
-      .Ok(_) => {},
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    i = i + 1
+    earlier := try elf_input.parseRelocatable(a, raw.asBytes(), replaced[r].asBytes())
+    match keepNames(a, units.asMutSlice(), earlier.undefinedSymbols.asSlice(), &mut needed) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
+    into := &mut units.asMutSlice()[0]
+    match into.weakUndefined.append(&mut earlier.weakUndefined) { .Ok(_) => {}, .Err(e) => { return .Err(.Alloc(e)) } }
   }
 
-  // 5. Load non-glibc `-l<name>` libraries via search paths.
+  // 4. Load the archives and the libraries other than glibc's.
   const libs := options.libraries.asSlice()
   const search := options.searchPaths.asSlice()
   i = 0
   while (i < libs.len) {
-    const name := libs[i].asBytes()
-    if (!isVirtualGlibcLibrary(name)) {
-      foundOpt := match resolveLibraryFile(a, name, search) {
-        .Ok(opt) => opt,
-        .Err(e) => { return .Err(.Alloc(e)) },
-      }
-      match foundOpt {
-        .Some(found) => {
-          _ := try loadSharedOrArchivePath(
-            a,
-            found.asBytes(),
-            false,
-            &mut units,
-            &mut archives,
-            &mut sharedLibs,
-            0
-          )
-        },
-        .None => {
-          return .Err(elf_input.linkError2(a, "cannot find library -l", name))
-        },
-      }
-    }
+    const lib := &libs[i]
     i = i + 1
+    if (isVirtualLibrary(lib)) { continue }
+    const found := match libraryInputFile(a, lib, search) {
+      .Ok(opt) => opt,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    match found {
+      .Some(file) => {
+        const spelled := lib.path.isEmpty() ? basenameOf(file.asBytes()) : lib.name.asBytes()
+        _ := try loadSharedOrArchivePath(
+          a,
+          file.asBytes(),
+          spelled,
+          lib.asNeeded,
+          search,
+          &mut units,
+          &mut archives,
+          &mut sharedLibs,
+          0
+        )
+      },
+      .None => {
+        return .Err(elf_input.linkError2(a, "cannot find library -l", lib.name.asBytes()))
+      },
+    }
   }
 
-  // 6. Append the 5 built-in virtual glibc 2.28 + `libgcc_s.so.1` DSOs (`--as-needed`),
+  dependencies := match loadDependencies(a, sharedLibs.asSlice(), options.rpaths.asSlice()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+
+  // 5. Append the 5 built-in virtual glibc 2.28 + `libgcc_s.so.1` DSOs (`--as-needed`),
   // preserving exact order (`libc.so.6` first).
   virtualLibs := match elf_input.virtualGlibcLibraries(a) {
     .Ok(v) => v,
@@ -4105,9 +5060,18 @@ fn linkCompilerInput(
     units,
     archives,
     sharedLibs,
+    dependencies,
     options.shared,
     options.incremental,
     options.gcSections,
+    allowStatic,
+    options.staticC,
+    options.requireStatic,
+    options.exportDynamic,
+    options.allowRepeated,
+    options.privateNames.asSlice(),
+    needed.asSlice(),
+    options.earlier.names.asSlice(),
     options.rpaths.asSlice(),
     options.soname.asBytes(),
     functionNames,
@@ -4130,6 +5094,10 @@ pub fn linkPlainFragment(
     unit.leafLoads = true
     unit.leafCalls = true
     unit.mergedLeaves = true
+    const kept := options.keptCalls.asSlice()
+    for (i: usize = 0; i < kept.len; i++) {
+      if let .Err(e) = elf_input.nameSetInsert(&mut unit.keptCalls, kept[i].asBytes()) { return .Err(.Alloc(e)) }
+    }
   }
   res := try linkCompilerInput(a, unit, options, &names, &lines)
   return .Ok(replace<ByteBuf>(&mut res.binary, ByteBuf.new(a)))
@@ -4295,6 +5263,62 @@ test "driver.elf_link end-to-end PIE executable link and host execution" {
   expectEqual(expectSome(st2.code()), 42)
 }
 
+// Code that is not position independent reads a variable of a library through a copy in the
+// executable, which the library must use as well.
+test "driver.elf_link a copied variable of libc is the one that libc uses" {
+  a := testAlloc()
+  // environ = NULL; return getenv("PATH") != NULL;
+  const bytes: &[u8] = "\x55\x48\xC7\x05\x00\x00\x00\x00\x00\x00\x00\x00\x48\x8D\x3D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x48\x85\xC0\x0F\x95\xC0\x0F\xB6\xC0\x5D\xC3"
+  relocations := Vec<x86_object.Relocation>.new(a)
+  _ := expectOk(relocations.push(x86_object.Relocation { .offset = 4, .kind = x86_object.RelocationKind.Pc32, .target = 0, .addend = -8 }))
+  _ := expectOk(relocations.push(x86_object.Relocation { .offset = 15, .kind = x86_object.RelocationKind.LocalRodataPc32, .target = 0, .addend = 0 }))
+  _ := expectOk(relocations.push(x86_object.Relocation { .offset = 20, .kind = x86_object.RelocationKind.Plt32, .target = 1, .addend = -4 }))
+  symbols := Vec<ByteBuf>.new(a)
+  _ := expectOk(symbols.push(expectOk(ByteBuf.fromStr(a, "environ"))))
+  _ := expectOk(symbols.push(expectOk(ByteBuf.fromStr(a, "getenv"))))
+  const text: &[u8] = "PATH\x00"
+  frag := x86_object.Fragment.new(a)
+  _ := expectOk(frag.functions.push(x86_object.Function {
+    .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+    .exported = ByteBuf.new(a),
+    .code = expectOk(ByteBuf.fromSlice(a, bytes)),
+    .relocations = relocations,
+    .symbols = symbols,
+    .rodata = expectOk(ByteBuf.fromSlice(a, text)),
+    .rodataJumps = Vec<x86_object.RodataJumpEntry>.new(a),
+    .unwind = UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align64 = false,
+  }))
+  encoded := expectOk(frag.encode())
+  opts := LinkOptions.executable(a)
+  linked := expectOk(linkPlain(a, encoded.asBytes(), &opts))
+
+  // Every name of the variable is the copy.
+  parsed := expectOk(elf_input.parseSharedObject(a, linked.asBytes(), "app", false))
+  match parsed {
+    .Library(lib) => {
+      const exports := lib.exports.asSlice()
+      const copy := exports[expectSome(elf_input.sharedLibLookup(&lib, "environ"))].value
+      expectTrue(copy != 0u64)
+      expectEqual(exports[expectSome(elf_input.sharedLibLookup(&lib, "__environ"))].value, copy)
+      expectEqual(exports[expectSome(elf_input.sharedLibLookup(&lib, "_environ"))].value, copy)
+    },
+    .Script(entries) => {
+      _ := &entries
+      expectTrue(false)
+    },
+  }
+  td := expectOk(tempDir())
+  file := expectOk(td.join("copied"))
+  _ := expectOk(fs.writeFile(a, file.asStr(), linked.asBytes()))
+  expectTrue(expectOk(host_rename.makeExecutable(a, file.asStr())))
+  cmd := Command.new(a, file.asStr())
+  _ := cmd.env("PATH", "/bin")
+  st := expectOk(cmd.status())
+  expectEqual(expectSome(st.code()), 0)
+}
+
 test "driver.elf_link shared library export and undefined symbol rejection" {
   a := testAlloc()
   frag := x86_object.Fragment.new(a)
@@ -4385,5 +5409,68 @@ test "driver.elf_link a promoted reader must keep eax intact until the original 
   expectTrue(!keepsReader("\x55\x48\x89\xe5\x48\x89\xf8"))
   expectTrue(!keepsReader("\x55\x48\x89\xe5\x48\x89\xc7"))
   expectTrue(!keepsReader("\x55\x48\x89\xe5\x48\x81\xec\x80\x00"))
+  // movsx r12,si; movzx ecx,cl; movsxd r8,r9d; mov [rsp+0x10],r15; mov [rsp],rdx
+  expectTrue(keepsReader("\x4c\x0f\xbf\xe6\x0f\xb6\xc9\x4d\x63\xc1\x4c\x89\x7c\x24\x10\x48\x89\x14\x24"))
+  // movzx eax,cl; movsxd rax,ecx; mov [rsp+0x10],rax; mov rcx,[rsi]; mov [rsi],rcx
+  expectTrue(!keepsReader("\x0f\xb6\xc1"))
+  expectTrue(!keepsReader("\x48\x63\xc1"))
+  expectTrue(!keepsReader("\x48\x89\x44\x24\x10"))
+  expectTrue(!keepsReader("\x48\x8b\x0e"))
+  expectTrue(!keepsReader("\x48\x89\x0e"))
   expectTrue(!keepsReader("\x55\x48\x89\xe5\x48\x89\x07"))
+}
+
+struct BranchCase<'a> { leaf: &'a [u8], base: u8, near: bool, made: &'a [u8], condition: u8 }
+
+test "driver.elf_link a predicate and the branch on its result become one test of the field" {
+  const cases: [5]BranchCase = {
+    // cmp dword [rbx+4],0x200; jge
+    { .leaf = "\x31\xf6\x81\x7f\x04\x00\x02\x00\x00\x40\x0f\x9d\xc6\x48\x89\xf0\xc3", .base = 3, .near = false,
+      .made = "\x81\x7b\x04\x00\x02\x00\x00", .condition = 0x7d },
+    // r12 needs a SIB byte.
+    { .leaf = "\x45\x31\xc0\x80\x7f\x08\x01\x41\x0f\x94\xc0\x4c\x89\xc0\xc3", .base = 12, .near = true,
+      .made = "\x41\x80\x7c\x24\x08\x01", .condition = 0x84 },
+    // r13 and rbp need an offset.
+    { .leaf = "\x31\xf6\x83\x3f\x07\x40\x0f\x9c\xc6\x48\x89\xf0\xc3", .base = 13, .near = false,
+      .made = "\x41\x83\x7d\x00\x07", .condition = 0x7c },
+    { .leaf = "\x31\xf6\x83\x3f\x07\x40\x0f\x9c\xc6\x48\x89\xf0\xc3", .base = 5, .near = false,
+      .made = "\x83\x7d\x00\x07", .condition = 0x7c },
+    // Nothing was copied to rdi: test byte [rdi+2],4; jne
+    { .leaf = "\xf6\x47\x02\x04\x40\x0f\x95\xc6\x40\x0f\xb6\xf6\x48\x89\xf0\xc3", .base = 7, .near = false,
+      .made = "\xf6\x47\x02\x04", .condition = 0x75 },
+  }
+  for (i := 0usize; i < 5; i++) {
+    const one := &cases[i]
+    const copied: usize = one.base == 7 ? 0 : 3
+    // The last round has a branch for a false result.
+    for (round := 0usize; round < 3; round++) {
+      code: [32]u8 = {}
+      code[1] = one.base >= 8 ? 0x4c : 0x48
+      code[2] = 0x89
+      code[3] = 0xc7 | ((one.base & 7) << 3)
+      const tail := "\xe8\x00\x00\x00\x00\x0f\x1f\x80\x54\x53\x54\x00\x84\xc0"
+      for (j := 0usize; j < tail.len; j++) { code[4 + j] = tail[j] }
+      code[15] = round == 0 ? 1 : 16 + one.base
+      const jump: usize = one.near ? 19 : 18
+      if (one.near) { code[18] = 0x0f }
+      code[jump] = (one.near ? 0x80u8 : 0x70u8) | (round == 2 ? 4u8 : 5u8)
+      text := code
+      const field := predicateTest(one.leaf)
+      const none := Vec<InputReloc>.new(testAlloc())
+      // A result that something else can read stays.
+      expectTrue(branchOnField(code[..], 5, none.asSlice(), one.leaf, field, text[..], 4) == (round != 0))
+      if (round == 0) {
+        expectTrue(sameBytes(text[..], code[..]))
+        continue
+      }
+      const start := 4 - copied
+      expectTrue(sameBytes(text[start..start + one.made.len], one.made))
+      expectTrue(text[jump] == (one.condition ^ (round == 2 ? 1u8 : 0u8)))
+      expectEqual(text[start - 1], code[start - 1])
+      // One instruction fills what is left.
+      nop := start + one.made.len
+      while (text[nop] == 0x66) { nop++ }
+      expectTrue(text[nop] == 0x0f && text[nop + 1] == 0x1f)
+    }
+  }
 }

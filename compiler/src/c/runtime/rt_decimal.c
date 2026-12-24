@@ -36,6 +36,8 @@ typedef struct {
 
 #if defined(__SIZEOF_FLOAT128__)
 __extension__ typedef __float128 silk_f128;
+#elif defined(__aarch64__)
+typedef _Float128 silk_f128;
 #elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
 typedef long double silk_f128;
 #else
