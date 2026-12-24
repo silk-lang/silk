@@ -23,7 +23,6 @@ import std.mem.ops as ops
 import std.net { Endpoint, NetError }
 import std.text
 
-const STREAMS: usize = 128
 const WINDOW: u32 = 1048576
 // What a client may send of each request body in any case. Clients can use as
 // much before they know the settings of this side.
@@ -62,6 +61,8 @@ const FREE: usize = 4
 const QUEUED: usize = 5
 // The reply was deferred.
 const AWAY: usize = 6
+// The deferred reply has come. Sending it frees memory, so it never waits.
+const READY: usize = 7
 
 /// The transport of a connection as a reader and writer. TimedOut stands for
 /// a socket that is not ready.
@@ -168,10 +169,9 @@ owned struct Stream {
   due: u64,
   // How long it may still be paused.
   left: u64,
-  // Bytes of either body that have moved since the deadline was set.
+  // Bytes of the response that have moved since the deadline was set.
   moved: usize,
-  // The PING that asks whether the peer has read all of the response so far, or
-  // has got the credit for its request body, or 0.
+  // The PING that asks whether the peer has read all of the response so far, or 0.
   probe: u64,
 }
 
@@ -193,16 +193,30 @@ pub owned struct Session {
   _event: Event,
   _streams: Vec<Stream>,
   _queues: Rings,
-  // Memory of the responses that wait, and of the largest of them.
+  // Memory of the responses that wait and of the deferred replies that have come,
+  // and of the largest of them.
   _held: usize,
   _largest: usize,
   // Streams with a large body.
   _large: usize,
+  // While others wait for their turn: what the large bodies have sent since they
+  // last came to PROGRESS, and when that was.
+  _advance: usize,
+  _advancedAt: u64,
+  // Request bodies may come to that before the large ones have to go on, or
+  // zero if those are not late.
+  _allowed: u64,
+  // The PING that asks whether the peer has got the credit for them, or zero,
+  // and when that was sent.
+  _urge: u64,
+  _urgedAt: u64,
   _requests: usize,
   // No open or paused stream has an earlier deadline.
   _due: u64,
-  // Bytes of request bodies, and when they last came to PROGRESS. Streams that
-  // share a slow connection wait for each other.
+  // Bytes of all request bodies. Of those the ones since they last came to
+  // PROGRESS, and when that was. Streams that share a slow connection wait for
+  // each other.
+  _total: u64,
   _received: usize,
   _receivedAt: u64,
   // The PING that asks whether the peer has got the credit for more of them, or
@@ -437,7 +451,7 @@ fn resume<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
 
 impl Session {
   pub fn new(a: AllocRef, options: &Options) -> Result<Self, Http2Error> {
-    var limits: Limits = { STREAMS, options.maxBody, WINDOW, START }
+    var limits: Limits = { options.maxStreams, options.maxBody, WINDOW, START }
     var conn = try BufferedConnection.new(a, Role.Server, limits)
     var session: Session = {
       ._conn = conn, ._event = Event.new(a), ._streams = Vec<Stream>.new(a), ._queues = Rings.new(a), ._due = NEVER,
@@ -469,8 +483,12 @@ impl Session {
   pub fn fulfil(self: &mut Self, answer: Answer) {
     var i = match self.find(answer.stream) { .Some(i) => i, .None => { return }, }
     if (!self._queues.has(AWAY, i)) return
-      self._streams.asMutSlice()[i].later.asMutSlice()[0].answer = .Some(answer)
-    self._queues.put(WAITING, i)
+      var stream = &mut self._streams.asMutSlice()[i]
+    stream.weight = answer.body.weight()
+    self._held += stream.weight
+    if (stream.weight > self._largest) self._largest = stream.weight
+      stream.later.asMutSlice()[0].answer = .Some(answer)
+    self._queues.put(READY, i)
   }
 
   /// When to call expire, if the session is busy.
@@ -552,9 +570,8 @@ impl Session {
       var due = NEVER
       if (self._queues.has(OPEN, i)) {
         due = self._streams.asSlice()[i].due
-        if (due <= now) {
-          due = self.blocks(i) ? self.hurry(wire, i, pings, now, @cast<u64>(options.bodyMs)) : self.wanted(wire, pings, now, @cast<u64>(options.bodyMs))
-        }
+        if (self.blocks(i)) due = self.hurry(wire, pings, now, @cast<u64>(options.bodyMs))
+          else if (due <= now) due = self.wanted(wire, pings, now, @cast<u64>(options.bodyMs))
       } else if (self._queues.has(PAUSED, i)) {
         due = self._streams.asSlice()[i].due
         if (due <= now) due = self.persist(wire, i, pings, now, @cast<u64>(options.writeMs))
@@ -612,14 +629,34 @@ impl Session {
   // Whether others wait until this stream has sent its body.
   fn blocks(self: &Self, i: usize) -> bool { return self._streams.asSlice()[i].large && self._queues.counts[QUEUED] != 0 }
 
-  // Like wanted for a body that others wait for, which has to advance itself.
-  fn hurry<'a>(self: &mut Self, wire: &mut Wire<'a>, i: usize, pings: u64, now: u64, ms: u64) -> u64 {
-    var probe = self._streams.asSlice()[i].probe
-    if (probe > self._pongs) return self.heardAt() + ms
-      if (probe != 0 || self._unread < PROGRESS) return 0
+  // Like wanted for the bodies that others wait for. One of them has to advance.
+  fn hurry<'a>(self: &mut Self, wire: &mut Wire<'a>, pings: u64, now: u64, ms: u64) -> u64 {
+    var due = self._advancedAt + ms
+    if (due > now) return due
+      due = self._receivedAt + ms
+    if (due > now) {
+      // The client may send first what it can of all others.
+      var others = self._queues.counts[OPEN] + self._queues.counts[QUEUED]
+      if (self._allowed == 0) self._allowed = self._total + @cast<u64>(START) * @cast<u64>(others)
+        if (self._total < self._allowed) return due
+    }
+    if (self._urge > self._pongs) {
+      var heard = self.heardAt()
+      return (heard > self._urgedAt ? heard : self._urgedAt) + ms
+    }
+    if (self._urge != 0 || self._unread < PROGRESS) return 0
       if (self._pings == pings) self.ping(wire)
-      self._streams.asMutSlice()[i].probe = self._pings
+      self._urge = self._pings
+    self._urgedAt = now
     return now + ms
+  }
+
+  // The bodies that others wait for have as much time again.
+  fn renew(self: &mut Self, now: u64) {
+    self._advance = 0
+    self._advancedAt = now
+    self._allowed = 0
+    self._urge = 0
   }
 
   // A response was paused for as long as it may be. Returns until when it has
@@ -692,9 +729,9 @@ impl Session {
       if (stream.probe <= self._pongs || stream.probe > number) continue
         stream.left = ms
       if (self._queues.has(PAUSED, i)) stream.due = self.watch(now + ms)
-        if (self._queues.has(OPEN, i)) stream.due = self.watch(now + @cast<u64>(context.options.bodyMs))
     }
     if (self._demand > self._pongs && self._demand <= number) self._receivedAt = now
+      if (self._urge > self._pongs && self._urge <= number) self._advancedAt = now
       self._pongs = number
     if (number == self._plea || (number == self._pings && self._covered >= PROGRESS)) {
       self._queuedAt = now
@@ -753,7 +790,7 @@ impl Session {
       // is on its way.
       var reads = self._queues.counts[SENDING] == 0 ? 0usize : layered ? RECORDS : 1usize
       while (self._conn.pending() < QUEUE && !context.turn.spent) {
-        if (self._queues.counts[WAITING] != 0 && !self.crowded()) {
+        if (self.serves()) {
           context.turn.step()
           if (context.turn.spent) break
             if let .Err(_) = self.answerNext(wire, context) { return .Lost }
@@ -786,7 +823,7 @@ impl Session {
       // must not wait behind more than this turn has written so far.
       if (wire.moved >= SHARE || context.turn.spent || (turns == 0 && self.expects(wire))) return .Again
       // The queue has room again.
-        if (self.flows() || self._conn.ready() || (self._queues.counts[WAITING] != 0 && !self.crowded())) continue
+        if (self.flows() || self._conn.ready() || self.serves()) continue
         if (self._conn.draining() && self._conn.active() == 0) {
         if (self._unread < PROGRESS) return .Done
           if (!self._asking) {
@@ -801,7 +838,7 @@ impl Session {
       if (self._ended) {
         if (self._queues.counts[AWAY] == 0) return .Lost
           self.isolate()
-        if (self._queues.counts[WAITING] == 0) return .Idle
+        if (!self.serves()) return .Idle
           continue
       }
       if (!self.expects(wire)) return .Idle
@@ -814,7 +851,7 @@ impl Session {
   fn isolate(self: &mut Self) {
     for (var i: usize = 0; i < self._streams.len(); i++) {
       if (self._queues.has(AWAY, i)) self._streams.asSlice()[i].later.asSlice()[0].abandon()
-        else if (!self._queues.has(WAITING, i) && !self._queues.has(FREE, i)) self.forget(i)
+        else if (!self._queues.has(WAITING, i) && !self._queues.has(READY, i) && !self._queues.has(FREE, i)) self.forget(i)
     }
   }
 
@@ -877,6 +914,8 @@ impl Session {
       self._streams.asMutSlice()[i].due = NEVER
     self._queues.put(QUEUED, i)
     self.grant(context)
+    // Nobody has waited for the large ones until now.
+    if (self._queues.counts[QUEUED] == 1) self.renew(context.turn.now)
   }
 
   // Give credit to the bodies that are next, which have their deadline from now on.
@@ -888,6 +927,7 @@ impl Session {
       stream.large = true
       self._large++
       _ = self._conn.admit(stream.id)
+      self.renew(context.turn.now)
       var due = self.watch(context.turn.now + @cast<u64>(context.options.bodyMs))
       self._streams.asMutSlice()[i].due = due
       self._queues.put(OPEN, i)
@@ -896,6 +936,11 @@ impl Session {
 
   // Whether requests have to wait until earlier responses are gone.
   fn crowded(self: &Self) -> bool { return self._held - self._largest >= BACKLOG }
+
+  // Whether a request can be answered.
+  fn serves(self: &Self) -> bool {
+    return self._queues.counts[READY] != 0 || (self._queues.counts[WAITING] != 0 && !self.crowded())
+  }
 
   fn watch(self: &mut Self, due: u64) -> u64 {
     if (due < self._due) self._due = due
@@ -936,6 +981,7 @@ impl Session {
         if (self._event.kind == Kind.Data) {
         var data = self._conn.payload()
         self._received += data.len
+        self._total += @cast<u64>(data.len)
         if (data.len != 0) self._lapsedAt = 0
           if (self._received >= PROGRESS) {
           self._received = 0
@@ -943,15 +989,14 @@ impl Session {
           self._receivedAt = context.turn.now
         }
         var stream = &mut self._streams.asMutSlice()[i]
-        stream.moved += data.len
-        if (stream.moved >= PROGRESS) {
-          stream.moved = 0
-          stream.probe = 0
-          stream.due = context.turn.now + @cast<u64>(context.options.bodyMs)
-        }
         if let .Err(_) = stream.body.pushBytes(data) { return .Err(.OutOfMemory) }
-        // Half of what it may send, so that the rest arrives without a pause.
-        if (!self._event.endStream && !stream.large && stream.body.len() > @cast<usize>(START / 2)) self.enlarge(i, context)
+        if (stream.large) {
+          self._advance += data.len
+          if (self._advance >= PROGRESS) self.renew(context.turn.now)
+          // Half of what it may send, so that the rest arrives without a pause.
+        } else if (!self._event.endStream && self._conn.used(id) > @cast<usize>(START / 2)) {
+          self.enlarge(i, context)
+        }
       }
       if (self._event.endStream || self._event.kind == Kind.Trailers) {
         self._queues.put(WAITING, i)
@@ -1015,10 +1060,12 @@ impl Session {
       return .Ok(true)
   }
 
-  // Answer the request that was complete first, or send its deferred reply.
+  // Send the deferred reply that came first, or answer the request that was
+  // complete first.
   fn answerNext<'a, 'b, 'c>(self: &mut Self, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>) -> Result<bool, HttpError> {
-    var i = self._queues.front(WAITING)
-    var stream = &mut self._streams.asMutSlice()[i]
+    var i = self._queues.front(READY)
+    if (i == NONE) i = self._queues.front(WAITING)
+      var stream = &mut self._streams.asMutSlice()[i]
     var id = stream.id
     var fields = ops.replace(&mut stream.fields, FieldBlock.new(context.a))
     var body = ops.replace(&mut stream.body, ByteBuf.new(context.a))
