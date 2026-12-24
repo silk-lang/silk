@@ -18,8 +18,7 @@ tools/bootstrap-vel.sh "$stage0" both
 ```
 
 For offline builds, pass a compatible executable to `tools/bootstrap-vel.sh`
-or `tools/build-vel.sh`. To reconstruct the last Silk-based bootstrap, see
-the compiler guide at Git tag `bootstrap-314876d`.
+or `tools/build-vel.sh`.
 
 Release and local builds first use Direct at `-O0` to build the current
 compiler. That compiler then emits the LLVM release build.

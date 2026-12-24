@@ -354,10 +354,10 @@ Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
 
 ## Running Benchmarks
 
-The opt-in 61-module, 30-scenario warm-edit benchmark suite (`BenchVel`) compares `vel` (`direct` and `llvm`) against `vel cc`, `clang+ninja`, `silk` (`silkc`), and `rust` (`cargo`), verifying identical runtime exit codes and strict incremental cache invariants across every scenario.
+The opt-in 61-module, 30-scenario warm-edit benchmark suite (`BenchVel`) compares `vel` (`direct` and `llvm`) against `vel cc`, `clang+ninja`, and `rust` (`cargo`), verifying identical runtime exit codes and strict incremental cache invariants across every scenario.
 
 ```sh
-# Default: runs both direct and llvm backends vs vel cc, clang+ninja, silk, and rust at -O0
+# Default: runs both direct and llvm backends vs vel cc, clang+ninja, and rust at -O0
 # and prints a unified side-by-side comparison table + summary footer
 build/release/vel --root compiler/src --stdlib stdlib --backend=llvm -O2 -o build/bench-vel compiler/src/bench_vel.vel
 build/bench-vel
@@ -366,6 +366,6 @@ build/bench-vel
 build/bench-vel --backend=direct
 build/bench-vel --backend=llvm
 
-# Optimized (-O2) run across all 5 compilers (combinable with --backend=...)
+# Optimized (-O2) run across all 4 compilers (combinable with --backend=...)
 build/bench-vel --opt=O2
 ```

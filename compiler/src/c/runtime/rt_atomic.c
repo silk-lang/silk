@@ -24,8 +24,8 @@
 #else
 #define SILK_ATOM_ASM(name) __asm__(#name)
 #endif
-#define SILK_ATOM_DECL(ret, name, params) ret __silk_rt_impl_##name params SILK_ATOM_ASM(name)
-#define SILK_ATOM_DEF(ret, name, params) ret __silk_rt_impl_##name params
+#define SILK_ATOM_DECL(ret, name, params) ret __silkrt_rt_impl_##name params SILK_ATOM_ASM(name)
+#define SILK_ATOM_DEF(ret, name, params) ret __silkrt_rt_impl_##name params
 #endif
 
 #define SILK_ATOMIC_LOCK_COUNT 64u
