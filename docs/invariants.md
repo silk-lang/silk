@@ -110,7 +110,7 @@
 - **`P6` — Baseline C benchmark gate.** `compiler/src/c/` remains untouched as the reference baseline. Every `vel` language or frontend change is benchmarked head-to-head against `vel cc` on cold build time, warm incremental rebuild time, and instruction/memory cost; any regression requires explicit justification.
 - **`P7` — Semantic & position-insensitive invalidation.**
   - Whole-module caching hashes tokens and potentially significant line breaks (`moduleTokensHash`). Horizontal spacing, comment text and extra blank lines preserve cache hits when tokenization and line boundaries stay the same. Adding or removing a line break between tokens can change the parse and invalidate cached results.
-  - Per-function caching (`BodyCache`) and DWARF debug info (`-g`) store line offsets relative to each function's `baseLine` and patch DWARF line tables on cache hit (Zig-style), so shifting a function's line position never triggers re-checking, re-lowering, or re-codegen.
+  - Per-function caching (`BodyCache`) and DWARF debug info (`-g`) store line offsets relative to each function's `baseLine` and patch DWARF line tables on cache hit (Zig-style), so shifting a function's line position never triggers re-checking, re-lowering, or re-codegen. Optimized Direct builds and LLVM builds keep each function as it is lowered, before anything is inlined, so an edit re-checks and re-lowers only the bodies whose own reads changed.
   - `ModuleInterface` (`interfaceHash` and per-item `itemHash`) contains zero source line or column numbers; shifting a `pub` declaration's position never invalidates any importer.
 
 ---
@@ -118,7 +118,7 @@
 ## Pipeline Observability (`D1`)
 
 - **`D1` — Zero-overhead-when-off tracing and stage dumps.**
-  - `--trace` emits chronological pipeline progress (`[1/discover]`, `[2/compile]`, `[3/link]`), per-phase timings, cache hits, and early-cutoff skips. When `--trace` is off, tracing performs zero allocations and zero I/O.
+  - `--trace` emits chronological pipeline progress (`[1/discover]`, `[2/compile]`, `[3/link]`), per-phase timings, cache hits, and early-cutoff skips. For each rebuilt module it names the functions compiled again with the read that changed, and the time of each part. When `--trace` is off, tracing performs zero allocations and zero I/O.
   - `--dump=<stage>` (comma-separated: `graph`, `interface`, `cache`, `ssa`, `llvm`, `all`) prints deterministic human-readable representations of the module dependency graph, exported module interfaces, cache key/hit decisions, SSA IR, or LLVM bitcode.
 
 ---
