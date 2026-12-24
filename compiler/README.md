@@ -130,6 +130,20 @@ and host. On Linux and macOS, add `--resources` to report peak resident
 memory and CPU time separately for each compiler invocation. The peak includes
 process startup, which can dominate very small incremental builds.
 
+### Error row benchmark
+
+Use the same generator and compiler settings to compare a handwritten wrapper enum with a two-domain failure row. The smaller workload checks both failure cases, a successful build, an unchanged rebuild and a private edit. Use the wrapper variant on older compilers that lack error rows.
+The concrete and generic variants add the same forwarding call between steps. Both import
+one helper from a shared module. Only its signature changes, from a fixed failure row
+to a polymorphic success type, error row and service row.
+
+```sh
+python3 tools/bench-400k.py "$silk" --effects wrapper --resources
+python3 tools/bench-400k.py "$silk" --effects rows --resources
+python3 tools/bench-400k.py "$silk" --effects concrete --resources
+python3 tools/bench-400k.py "$silk" --effects generic --resources
+```
+
 ### SQLbench regression check
 
 Before accepting a performance change, compare two release builds with
