@@ -4,7 +4,7 @@ Import `std.tls` for clients, which `std.http.https` does too, and link the libc
 
 The client speaks TLS itself. libcrypto supplies the ciphers, hashes, key exchange, signatures and the checks of certificate chains. The server leaves the protocol to libssl.
 
-Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. A timeout applies to each read from or write to the socket, so a slow transfer goes on while bytes arrive in time. Records without data cannot prolong a call without end. Once one `read` has taken as much as a whole record, a single read timeout covers the rest of the call. In a handshake that happens after 128 KiB. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both ends require TLS 1.2 or newer and refuse renegotiation.
+Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it, or later with the methods of the same names. A timeout applies to each read from or write to the socket, so a slow transfer goes on while bytes arrive in time. Records without data cannot prolong a call without end. Once one `read` has taken as much as a whole record, a single read timeout covers the rest of the call. In a handshake that happens after 128 KiB. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both ends require TLS 1.2 or newer and refuse renegotiation.
 
 ## Client
 
