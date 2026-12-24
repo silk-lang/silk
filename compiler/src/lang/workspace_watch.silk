@@ -1,0 +1,281 @@
+import lang.build_progress as Progress
+import std.cli.progress { Style }
+import lang.workspace_child { Signals, interrupted }
+import lang.workspace_notify { Notify }
+import lang.workspace_plan as Planner
+import lang.workspace_run as Runner
+import lang.workspace_snapshot { Snapshot }
+import lang.workspace_types { Options, Plan }
+import std.collections { ByteBuf, Vec }
+import std.env as env
+import std.fs as fs { StatBatch, StatBatchEntry }
+import std.io as io
+import std.io.writer { FdWriter, writeAll }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.thread { monotonicNowMs, sleepMs }
+import std.path as path
+import std.text { findByte, parseU64 }
+
+fn watchable(plan: &Plan) -> bool {
+  for (var index: usize = 0; index < plan.jobs.len(); index++) {
+    var job = &plan.jobs.asSlice()[index]
+    if (job.watch && !(job.verb.eqStr("task") && (job.target.eqStr("publish") || job.target.eqStr("pin")))) continue
+      io.eprint("silk watch: refusing to repeat non-watchable job ")
+    io.eprintln(job.id.asStr())
+    return false
+  }
+  return true
+}
+
+fn watchOwner(alloc: AllocRef, file: str) -> Option<u64> {
+  var data = match fs.readFile(alloc, file) {
+    .Ok(value) => value, .Err(_) => { return .None },
+  }
+  if let .Some(end) = findByte(data.asStr(), '\n', 0) {
+    if let .Some(pid) = parseU64(data.asStr()[..end]) {
+      if (pid > 1 && pid <= 2147483647) { return .Some(pid) }
+    }
+  }
+  return .None
+}
+
+fn watchConflict(alloc: AllocRef, cwd: str, file: str) -> Result<bool, AllocError> {
+  var message = try ByteBuf.fromStr(alloc, "silk watch: already watching ")
+  try Progress.label(&mut message, cwd)
+  var owner = watchOwner(alloc, file)
+  if let .Some(pid) = owner {
+    try message.pushStr(" (PID ")
+    try message.pushU64(pid)
+    try message.push(')')
+  }
+  try message.pushStr("\nStop the other watcher with Ctrl-C")
+  if let .Some(pid) = owner {
+    try message.pushStr(" or run: kill -INT ")
+    try message.pushU64(pid)
+  }
+  io.eprintln(message.asStr())
+  return .Ok(false)
+}
+
+fn lockMembers(alloc: AllocRef, plan: &Plan, locks: &mut Vec<fs.FileLock>) -> Result<bool, AllocError> {
+  var owner = ByteBuf.new(alloc)
+  try owner.pushI64(@cast<i64>(env.pid()))
+  try owner.push('\n')
+  var jobs = plan.jobs.asSlice()
+  for (var index = 0usize; index < jobs.len; index++) {
+    var cwd = jobs[index].cwd.asStr()
+    if (index > 0 && jobs[index - 1].cwd.eqStr(cwd)) { continue }
+    var cache = try path.join(alloc, cwd, ".silk-cache")
+    if let .Err(_) = fs.mkdirAll(alloc, cache.asStr()) {
+      io.eprint("silk watch: cannot create cache directory: ")
+      io.eprintln(cache.asStr())
+      return .Ok(false)
+    }
+    var file = try path.join(alloc, cache.asStr(), "watch.lock")
+    var acquired = match fs.FileLock.tryAcquireExclusive(alloc, file.asStr()) {
+      .Ok(value) => value,
+      .Err(_) => {
+        io.eprint("silk watch: cannot acquire session lock: ")
+        io.eprintln(file.asStr())
+        return .Ok(false)
+      },
+    }
+    if let .Some(held) = acquired {
+      var writer = FdWriter.new(held.fd())
+      _ = writeAll(&mut writer, owner.asBytes())
+      try locks.push(held)
+    } else {
+      return watchConflict(alloc, cwd, file.asStr())
+    }
+  }
+  return .Ok(true)
+}
+
+fn affected(plan: &Plan, dirty: &mut [bool], succeeded: &[bool]) {
+  var changed = true
+  while (changed) {
+    changed = false
+    for (var index: usize = 0; index < dirty.len; index++) {
+      var deps = plan.jobs.asSlice()[index].deps.asSlice()
+      for (var pos: usize = 0; pos < deps.len; pos++) {
+        var dep = deps[pos]
+        if (dirty[dep] && !dirty[index]) {
+          dirty[index] = true
+          changed = true
+        } else if (dirty[index] && !dirty[dep] && !succeeded[dep]) {
+          dirty[dep] = true
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+fn changedLine(alloc: AllocRef, style: Style, plan: &Plan, dirty: &[bool], name: str, replan: bool) -> Result<bool, AllocError> {
+  var line = ByteBuf.new(alloc)
+  try Progress.badge(&mut line, style, Progress.WARNING, "↻", "Changed")
+  try Progress.pathLabel(&mut line, alloc, name, style.display == .Live)
+  if (replan) try line.pushStr(" → replanning workspace")
+    else {
+    var first = true
+    for (var index: usize = 0; index < dirty.len; index++) {
+      if (!dirty[index]) continue
+        try line.pushStr(first ? " → " : ", ")
+      try Progress.label(&mut line, plan.jobs.asSlice()[index].id.asStr())
+      first = false
+    }
+  }
+  io.eprintln(line.asStr())
+  return .Ok(true)
+}
+
+fn waitForEdit(alloc: AllocRef, snapshot: &mut Snapshot, dirty: &mut [bool]) -> Result<usize, AllocError> {
+  var notify = Notify.new(alloc)
+  for (var index: usize = 0; index < snapshot.len(); index++) {
+    notify.add(snapshot.name(index), snapshot.isDir(index))
+  }
+  _ = notify.wait(0)
+  var first = ~0usize
+  var start = 0u64
+  var last = 0u64
+  var delay = 50i32
+  while (interrupted() == 0) {
+    var edit = try snapshot.reconcile(dirty)
+    var now = monotonicNowMs()
+    if let .Some(index) = edit {
+      if (first == ~0usize) {
+        first = index
+        start = now
+      }
+      last = now
+    }
+    if (first != ~0usize) {
+      if (now - start >= 500 || now - last >= 75) break
+        delay = @cast<i32>(75 - (now - last))
+      var remaining = @cast<i32>(500 - (now - start))
+      if (delay > remaining) delay = remaining
+    }
+    var hint = notify.wait(delay)
+    if (hint && monotonicNowMs() - now < 10) sleepMs(10)
+      if (delay < 400) delay *= 2
+  }
+  return .Ok(first)
+}
+
+fn awaitChanges(alloc: AllocRef, opts: &Options, plan: &Plan, snapshot: &mut Snapshot,
+  dirty: &mut [bool], succeeded: &[bool], duration: u64, failed: bool) -> Result<i32, AllocError> {
+  var style = Progress.style(alloc, opts.progress.asStr())
+  if (style.display != .Off) {
+    var line = ByteBuf.new(alloc)
+    try Progress.badge(&mut line, style, Progress.ACCENT, "◉", "Watching")
+    try line.pushU64(@cast<u64>(snapshot.len()))
+    try line.pushStr(snapshot.len() == 1 ? " input" : " inputs")
+    if (dirty.len > 0 && (style.display != .Live || Progress.terminalSize().cols >= 54)) {
+      try line.pushStr(" · last ")
+      try line.pushStr(opts.verb.asStr())
+      if (failed) try Progress.span(&mut line, style.color, Progress.FAILURE, " failed")
+        try line.push(' ')
+      try Progress.duration(&mut line, duration)
+    }
+    if (style.display == .Live) {
+      var cols = Progress.terminalSize().cols
+      if (cols >= Progress.width(line.asStr()) + 20) {
+        try Progress.span(&mut line, style.color, Progress.MUTED, "  ·  Ctrl+C to stop")
+      }
+      try Progress.drawLine(alloc, line.asStr(), cols, style.color)
+    }
+    else io.eprintln(line.asStr())
+  }
+  var result = waitForEdit(alloc, snapshot, dirty)
+  if (style.display == .Live) io.eprint("\r\x1b[2K")
+    var first = try result
+  if (interrupted() != 0) return .Ok(128 + interrupted())
+    if (!snapshot.replan) affected(plan, dirty, succeeded)
+    if (style.display != .Off) try changedLine(alloc, style, plan, dirty, snapshot.name(first), snapshot.replan)
+    return .Ok(0)
+}
+
+fn cycles(alloc: AllocRef, opts: &Options, plan: &Plan, manifest: str, stamp: StatBatchEntry,
+  directory: str) -> Result<i32, AllocError> {
+  var files = Vec<ByteBuf>.new(alloc)
+  var count = plan.jobs.len()
+  for (var index: usize = 0; index < count; index++) {
+    var file = try path.join(alloc, directory, "job-")
+    try file.pushU64(@cast<u64>(index))
+    try files.push(file)
+  }
+  var dirty = Vec<bool>.new(alloc)
+  try dirty.pushRepeated(true, count)
+  var succeeded = try Vec<bool>.zeroed(alloc, count)
+  var previous = Snapshot.new(alloc)
+  while (interrupted() == 0) {
+    var current = Snapshot.new(alloc)
+    try current.manifest(manifest, stamp)
+    try current.prepare(plan, dirty.asSlice(), opts.direct)
+    var results = Vec<i32>.new(alloc)
+    try results.pushRepeated(-1, count)
+    var start = monotonicNowMs()
+    if (interrupted() != 0) break
+      var code = try Runner.runObserved(alloc, opts, plan, dirty.asSlice(), files.asSlice(), results.asMutSlice())
+    if (code == 129 || code == 130 || code == 143) return .Ok(code)
+      if (interrupted() != 0) break
+      try current.finish(plan, files.asSlice(), results.asSlice(), &previous)
+    if (current.len() == 0) {
+      io.eprintln("silk watch: no observed inputs; rebuild manually")
+      return .Ok(1)
+    }
+    for (var index: usize = 0; index < count; index++) {
+      if (dirty.asSlice()[index]) succeeded.asMutSlice()[index] = results.asSlice()[index] == 0
+        dirty.asMutSlice()[index] = false
+    }
+    previous = current
+    var status = try awaitChanges(alloc, opts, plan, &mut previous, dirty.asMutSlice(), succeeded.asSlice(),
+      monotonicNowMs() - start, code != 0)
+    if (status != 0 || previous.replan) return .Ok(status)
+  }
+  return .Ok(128 + interrupted())
+}
+
+fn generations(alloc: AllocRef, opts: &Options, plan: &Plan, manifest: str, stamp: StatBatchEntry) -> Result<i32, AllocError> {
+  if (!watchable(plan)) { return .Ok(1) }
+  var locks = Vec<fs.FileLock>.new(alloc)
+  if (!(try lockMembers(alloc, plan, &mut locks))) { return .Ok(1) }
+  var directory = match fs.createTempDir(alloc, "silk-watch-") {
+    .Ok(value) => value,
+    .Err(_) => {
+      io.eprintln("silk watch: cannot create observation directory")
+      return .Ok(1)
+    },
+  }
+  var result = cycles(alloc, opts, plan, manifest, stamp, directory.asStr())
+  _ = fs.removeDirAll(alloc, directory.asStr())
+  return result
+}
+
+pub fn run(alloc: AllocRef, opts: &Options, plan: &Plan) -> Result<i32, AllocError> {
+  var signals = Signals.install()
+  var batch = StatBatch.new(alloc)
+  var manifest = ByteBuf.new(alloc)
+  if (!opts.root.isEmpty()) manifest = try path.join(alloc, opts.root.asStr(), "silk.work.toml")
+    var initial = try batch.stat(manifest.asStr())
+  var status = try generations(alloc, opts, plan, manifest.asStr(), initial)
+  while (status == 0 && !manifest.isEmpty() && interrupted() == 0) {
+    var stamp = try batch.stat(manifest.asStr())
+    var updated = Plan.new(alloc)
+    var errors = ByteBuf.new(alloc)
+    if (try Planner.plan(alloc, opts, &mut updated, &mut errors)) {
+      status = try generations(alloc, opts, &updated, manifest.asStr(), stamp)
+    } else {
+      if (errors.isEmpty()) io.eprintln("silk watch: no workspace selection; waiting for silk.work.toml")
+        else io.eprint(errors.asStr())
+        var snapshot = Snapshot.new(alloc)
+      try snapshot.manifest(manifest.asStr(), stamp)
+      var empty = Vec<bool>.new(alloc)
+      status = try awaitChanges(alloc, opts, &updated, &mut snapshot,
+        empty.asMutSlice(), Vec<bool>.new(alloc).asSlice(), 0, true)
+    }
+  }
+  _ = &signals
+  return .Ok(interrupted() == 0 ? status : 128 + interrupted())
+}

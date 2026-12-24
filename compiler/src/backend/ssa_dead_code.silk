@@ -1,0 +1,647 @@
+//! Dead code elimination for one SSA function: instructions and block parameters whose values
+//! nothing observable needs.
+//!
+//! # When to use
+//! Run [`eliminate`] in an optimized build after the passes that leave values unused, such as
+//! value numbering and load forwarding. Dead stores are `SsaMemory`'s, which knows what memory a
+//! store can reach.
+//!
+//! # Details
+//! A value is live when an exit uses it, when a live instruction uses it, or when it is the
+//! argument an edge passes to a live parameter. An instruction is kept when it is live or
+//! observable: it has side effects (`Operation.hasSideEffects`) or it can trap
+//! (`SsaFunction.mayTrap`), since a trap is observable. An unused nonvolatile
+//! load may go when its address is known to be in the frame or within the readable
+//! extent of an argument.
+//! Every other instruction and every parameter that is not live is removed.
+import backend.ssa_function {
+  Binary,
+  Cast,
+  Definition,
+  Edge,
+  Instruction,
+  Kind,
+  Operation,
+  SsaFunction,
+  Value,
+  masked,
+  noValue,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as verify
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+/// Whether `address` is a stack slot's or the frame's address, or a constant offset from one,
+/// which an access cannot find out of bounds.
+pub fn inFrame(function: &SsaFunction, address: u64) -> bool {
+  var at = address
+  var steps: usize = 0
+  while (steps < 64) {
+    const producer = function.producerOf(at)
+    if (producer == ~0usize) {
+      return false
+    }
+    match function.instructionRef(producer).operation {
+      Operation.SlotAddress { .. } => { return true },
+      Operation.FrameAddress => { return true },
+      Operation.Offset { .. } => { at = function.operandsOf(producer)[0] },
+      _ => { return false },
+    }
+    steps = steps + 1
+  }
+  return false
+}
+
+// Whether loading `size` bytes at `address + offset` lies within bytes an argument is known to
+// reach (`SsaFunction.setReadReach`), so it cannot trap.
+pub fn inArgumentReach(function: &SsaFunction, address: u64, offset: u64, size: u64) -> bool {
+  var at = address
+  var total = offset
+  var steps: usize = 0
+  while (steps < 64) {
+    const producer = function.producerOf(at)
+    if (producer == ~0usize) {
+      const reach = function.readReachOf(at)
+      return reach != 0 && total <= reach && size <= reach - total
+    }
+    match function.instructionRef(producer).operation {
+      Operation.Offset { offset: step } => {
+        if (step > ~0u64 - total) {
+          return false
+        }
+        total = total + step
+        at = function.operandsOf(producer)[0]
+      },
+      _ => { return false },
+    }
+    steps = steps + 1
+  }
+  return false
+}
+
+// Whether `instruction` must stay whether or not its results are used.
+fn observable(function: &SsaFunction, instruction: usize, found: &Instruction) -> bool {
+  if let Operation.Call { returnsTwice, .. } = found.operation {
+    if (found.pure && !returnsTwice) {
+      return false
+    }
+  }
+  if (found.operation.hasSideEffects()) {
+    return true
+  }
+  if (function.isStrictFloatOp(instruction)) {
+    return true
+  }
+  if (!function.mayTrap(instruction)) {
+    return false
+  }
+  if let Operation.Load { offset, isVolatile, .. } = found.operation {
+    if (isVolatile) {
+      return true
+    }
+    if (found.pure) {
+      return false
+    }
+    const addr = function.operandsOfInst(found)[0]
+    if (inFrame(function, addr)) {
+      return false
+    }
+    if (inArgumentReach(function, addr, offset, @cast<u64>(found.kind.storeSize()))) {
+      return false
+    }
+    return true
+  }
+  return true
+}
+
+/// Whether the unused load at `at` in `listed` reads from an address another load in the same
+/// block reads too, where that other load's result is used: the address is dereferenced there
+/// either way, so dropping this one (a field of a struct copy nobody reads) keeps the fault.
+fn siblingLoadUsed(function: &SsaFunction, uses: &[usize], listed: &[usize], at: usize, found: &Instruction) -> bool {
+  if let Operation.Load { isVolatile, .. } = found.operation {
+    if (isVolatile || found.operandCount == 0) { return false }
+  } else {
+    return false
+  }
+  const instructions = function.instructionSlice()
+  const operands = function.operandsSlice()
+  const addr = operands[found.operandStart]
+  const lo = at > 64usize ? at - 64usize : 0usize
+  const hi = at + 64usize < listed.len ? at + 64usize : listed.len
+  var i = lo
+  while (i < hi) {
+    if (i != at) {
+      const other = &instructions[listed[i]]
+      if let Operation.Load { isVolatile, .. } = other.operation {
+        if (!isVolatile && other.operandCount > 0 && operands[other.operandStart] == addr && !other.removed) {
+          if (other.result < @cast<u64>(uses.len) && uses[@cast<usize>(other.result)] > 0usize) { return true }
+        }
+      }
+    }
+    i = i + 1usize
+  }
+  return false
+}
+
+fn isUnusedLoad(found: &Instruction, uses: &[usize]) -> bool {
+  if let Operation.Load { .. } = found.operation {
+    return found.result < @cast<u64>(uses.len) && uses[@cast<usize>(found.result)] == 0usize
+  }
+  return false
+}
+
+// A backward walk usually sees uses before definitions. Mark producers
+// eagerly, queuing only parameters and instructions already passed over.
+const unseen: u8 = 0
+const skipped: u8 = 1
+const kept: u8 = 2
+
+struct Demand<'a> {
+  instructions: &'a mut [u8],
+  parameters: &'a mut [bool],
+  work: Vec<u64>,
+}
+
+fn mark<'a>(demand: &mut Demand<'a>, values: &[Value], value: u64) -> Result<bool, AllocError> {
+  const id = @cast<usize>(value)
+  if (value == noValue || id >= values.len) { return .Ok(true) }
+  const defined = &values[id]
+  if (defined.definition == Definition.InstResult) {
+    const state = demand.instructions[defined.owner]
+    if (state == kept) { return .Ok(true) }
+    demand.instructions[defined.owner] = kept
+    if (state == unseen) { return .Ok(true) }
+  } else if (defined.definition == Definition.Parameter) {
+    if (demand.parameters[id]) { return .Ok(true) }
+    demand.parameters[id] = true
+  } else {
+    return .Ok(true)
+  }
+  try demand.work.push(value)
+  return .Ok(true)
+}
+
+fn markOperands<'a>(demand: &mut Demand<'a>, values: &[Value], operands: &[u64]) -> Result<bool, AllocError> {
+  for (var at: usize = 0; at < operands.len; at++) {
+    _ = try mark(demand, values, operands[at])
+  }
+  return .Ok(true)
+}
+
+fn bumpDemanded(demanded: &mut [u8], value: u64, bits: u8) {
+  const idx = @cast<usize>(value)
+  if (value == noValue || idx >= demanded.len) {
+    return
+  }
+  const cur = demanded[idx]
+  if (bits > cur) {
+    demanded[idx] = bits
+  }
+}
+
+// Single-pass reverse-RPO demanded-low-bits cleanup: eliminates redundant `ZExt(Trunc(x -> mid))`
+// and `And(x, lowMask)` instructions whose result is only ever consumed through low-bit-preserving
+// integer ops (`Add`/`Sub`/`Mul`/`And`/`Or`/`Xor`) feeding `Cast.Trunc` (e.g. AES `xtime` bytes).
+fn simplifyDemandedLowBits(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  const values = function.valueCount()
+  var storage = try Vec<u8>.zeroed(a, values)
+  var demanded = storage.asMutSlice()
+  const full: u8 = 128
+  const rpo = graph.reversePostorder()
+  const blocks = function.blocksSlice()
+  // Every exit value and edge argument demands full width (ensuring back-edges & phis stay sound).
+  var ri: usize = 0
+  while (ri < rpo.len) {
+    const blk = &blocks[rpo[ri]]
+    bumpDemanded(demanded, blk.value, full)
+    bumpDemanded(demanded, blk.secondValue, full)
+    bumpDemanded(demanded, blk.thirdValue, full)
+    bumpDemanded(demanded, blk.fourthValue, full)
+    const edges = blk.edges.asSlice()
+    var ei: usize = 0
+    while (ei < edges.len) {
+      const args = edges[ei].arguments.asSlice()
+      var ai: usize = 0
+      while (ai < args.len) {
+        bumpDemanded(demanded, args[ai], full)
+        ai = ai + 1
+      }
+      ei = ei + 1
+    }
+    ri = ri + 1
+  }
+  // Walk blocks in reverse RPO and instructions in reverse order so every use is visited before its def.
+  var changed = false
+  ri = rpo.len
+  while (ri > 0) {
+    ri = ri - 1
+    const blkId = rpo[ri]
+    var at = function.block(blkId).instructions.len()
+    while (at > 0) {
+      at = at - 1
+      const id = function.block(blkId).instructions.asSlice()[at]
+      const inst = function.instructionRef(id)
+      if (inst.removed) {
+        continue
+      }
+      const res = inst.result
+      var dem = full
+      if (res != noValue && @cast<usize>(res) < values) {
+        dem = demanded[@cast<usize>(res)]
+      }
+      const kind = inst.kind
+      // Consume the original operands before applying a possible substitution.
+      const opSlice = function.operandsOfInst(inst)
+      var replacement = noValue
+      var handled = false
+      if (!kind.isVector() && kind.isInteger() && kind.bits <= 64 && res != noValue && inst.resultCount() == 1) {
+        const kBits = @cast<u8>(kind.bits)
+        const opCount = opSlice.len
+        var op0 = noValue
+        if (opCount >= 1) {
+          op0 = opSlice[0]
+        }
+        var op1 = noValue
+        if (opCount >= 2) {
+          op1 = opSlice[1]
+        }
+        match inst.operation {
+          Operation.Cast { operation } => {
+            if (operation == Cast.Trunc) {
+              if (opCount == 1) {
+                var need = kBits
+                if (dem > 0 && dem < kBits) {
+                  need = dem
+                }
+                bumpDemanded(demanded, op0, need)
+                handled = true
+              }
+            } else if (operation == Cast.ZExt) {
+              if (opCount == 1 && dem > 0 && dem < kBits) {
+                const sk = function.kindOf(op0)
+                if (!sk.isVector() && sk.isInteger() && sk.bits <= 64 && dem <= @cast<u8>(sk.bits)) {
+                  const sProd = function.producerOf(op0)
+                  if (sProd != ~0usize && !function.instructionRef(sProd).removed) {
+                    if let Operation.Cast { operation: srcOp } = function.instructionRef(sProd).operation {
+                      if (srcOp == Cast.Trunc) {
+                        const orig = function.operandsOf(sProd)[0]
+                        if (function.kindOf(orig).equals(kind)) {
+                          bumpDemanded(demanded, orig, dem)
+                          replacement = orig
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          Operation.Binary { operation } => {
+            if (
+              opCount == 2 && dem > 0 && dem < kBits
+              && (
+              operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul
+              || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+              )
+            ) {
+              if (operation == Binary.And) {
+                const demMask = masked(~0u64, @cast<usize>(dem))
+                var passthrough = noValue
+                if (function.isBits(op1) && (masked(function.constantOf(op1).low, kind.bits) & demMask) == demMask) {
+                  passthrough = op0
+                } else if (function.isBits(op0) && (masked(function.constantOf(op0).low, kind.bits) & demMask) == demMask) {
+                  passthrough = op1
+                }
+                if (passthrough != noValue) {
+                  bumpDemanded(demanded, passthrough, dem)
+                  replacement = passthrough
+                }
+              }
+              if (replacement == noValue) {
+                bumpDemanded(demanded, op0, dem)
+                bumpDemanded(demanded, op1, dem)
+                handled = true
+              }
+            }
+          },
+          _ => {},
+        }
+      }
+      if (replacement != noValue) {
+        _ = try function.replaceAllUses(res, replacement)
+        function.remove(id)
+        changed = true
+      } else if (!handled) {
+        for (var oi = 0usize; oi < opSlice.len; oi++) {
+          bumpDemanded(demanded, opSlice[oi], full)
+        }
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+// A nonempty low-bit demand includes bit zero. Only an AND with
+// an odd literal, or a zero extension of a truncation, can disappear.
+fn preservesLowBit(function: &SsaFunction, value: u64) -> bool {
+  return function.isBits(value) && (function.constantOf(value).low & 1) != 0
+}
+
+/// Removes the instructions and block parameters of `function` that nothing observable needs;
+/// answers whether it removed any.
+pub fn eliminate(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  const values = function.valueSlice()
+  const instructions = function.instructionSlice()
+  const operands = function.operandsSlice()
+  const byBlock = function.blocksSlice()
+  // Only the worklist grows during marking. Borrow both fixed tables once.
+  var parameters = try Vec<bool>.zeroed(a, values.len)
+  var marks = try Vec<u8>.zeroed(a, instructions.len)
+  var demand = Demand {
+    .parameters = parameters.asMutSlice(),
+    .instructions = marks.asMutSlice(),
+    .work = Vec<u64>.new(a)
+  }
+  var hasTrunc = false
+  var hasLowBitCandidate = false
+  var hasSlotMarker = false
+  var hasParameters = false
+  const uses = try function.useCounts()
+  const blocks = function.blockCount()
+  var block = blocks
+  while (block > 0) {
+    block--
+    const terminator = &byBlock[block]
+    if (!terminator.parameters.isEmpty()) { hasParameters = true }
+    if (terminator.value != noValue) { _ = try mark(&mut demand, values, terminator.value) }
+    if (terminator.secondValue != noValue) { _ = try mark(&mut demand, values, terminator.secondValue) }
+    if (terminator.thirdValue != noValue) { _ = try mark(&mut demand, values, terminator.thirdValue) }
+    if (terminator.fourthValue != noValue) { _ = try mark(&mut demand, values, terminator.fourthValue) }
+    const listed = terminator.instructions.asSlice()
+    var at = listed.len
+    while (at > 0) {
+      at--
+      const instruction = listed[at]
+      const inst = &instructions[instruction]
+      var marker = false
+      match inst.operation {
+        Operation.Cast { operation } => {
+          if (operation == Cast.Trunc) { hasTrunc = true }
+          if (!hasLowBitCandidate && operation == Cast.ZExt && inst.operandCount == 1) {
+            const id = function.producerOf(operands[inst.operandStart])
+            if (id != ~0usize) {
+              if let Operation.Cast { operation: src } = instructions[id].operation {
+                hasLowBitCandidate = src == Cast.Trunc
+              }
+            }
+          }
+        },
+        Operation.Binary { operation } => {
+          if (!hasLowBitCandidate && operation == Binary.And && inst.operandCount == 2) {
+            hasLowBitCandidate = preservesLowBit(function, operands[inst.operandStart])
+            || preservesLowBit(function, operands[inst.operandStart + 1])
+          }
+        },
+        Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {
+          hasSlotMarker = true
+          marker = true
+        },
+        _ => {},
+      }
+      if (demand.instructions[instruction] == kept || (!marker && observable(function, instruction, inst)
+        && !(isUnusedLoad(inst, uses.asSlice()) && siblingLoadUsed(function, uses.asSlice(), listed, at, inst)))) {
+        demand.instructions[instruction] = kept
+        _ = try markOperands(&mut demand, values, operands[inst.operandStart..inst.operandStart + inst.operandCount])
+      } else {
+        demand.instructions[instruction] = skipped
+      }
+    }
+  }
+  while let .Some(value) = demand.work.pop() {
+    const defined = &values[@cast<usize>(value)]
+    if (defined.definition == Definition.InstResult) {
+      const inst = &instructions[defined.owner]
+      _ = try markOperands(&mut demand, values, operands[inst.operandStart..inst.operandStart + inst.operandCount])
+    } else if (defined.definition == Definition.Parameter) {
+      const incoming = graph.predecessorsOf(defined.owner)
+      var at: usize = 0
+      while (at < incoming.len) {
+        // Each predecessor is contiguous and the inner walk already visits all its edges.
+        if (at != 0 && incoming[at] == incoming[at - 1]) {
+          at++
+          continue
+        }
+        const edges = byBlock[incoming[at]].edges.asSlice()
+        var edge: usize = 0
+        while (edge < edges.len) {
+          if (edges[edge].block == defined.owner) {
+            _ = try mark(&mut demand, values, edges[edge].arguments.asSlice()[defined.index])
+          }
+          edge = edge + 1
+        }
+        at = at + 1
+      }
+    }
+  }
+  // Only listed instructions were marked skipped. Sweep the dense demand
+  // bytes directly, leaving unseen pool entries from earlier passes alone.
+  const states = demand.instructions
+  const slots = function.slotCount()
+  var slotUsed = try Vec<bool>.zeroed(a, hasSlotMarker ? slots : 0)
+  if (!slotUsed.isEmpty()) {
+    for (var id = 0usize; id < states.len; id++) {
+      if (states[id] != kept) { continue }
+      if let Operation.SlotAddress { slot } = instructions[id].operation {
+        if (slot < slots) { slotUsed.asMutSlice()[slot] = true }
+      }
+    }
+  }
+  var changed = false
+  for (var id = 0usize; id < states.len; id++) {
+    if (states[id] != skipped) { continue }
+    if (!slotUsed.isEmpty()) {
+      const index = match function.instructionRef(id).operation {
+        Operation.SlotStart { slot } => slot,
+        Operation.SlotEnd { slot } => slot,
+        _ => ~0usize,
+      }
+      if (index < slots && slotUsed.asSlice()[index]) { continue }
+    }
+    function.remove(id)
+    changed = true
+  }
+  var dead = Vec<bool>.new(a)
+  block = 0
+  while (hasParameters && block < blocks) {
+    const count = function.block(block).parameters.len()
+    if (count > 0) {
+      // Build a removal mask only once a dead parameter is found.
+      dead.clear()
+      var position: usize = 0
+      while (position < count) {
+        const parameter = function.block(block).parameters.asSlice()[position]
+        const unused = !demand.parameters[@cast<usize>(parameter)]
+        if (unused) {
+          _ = try dead.pushRepeated(false, position - dead.len())
+          try dead.push(true)
+        }
+        position += 1
+      }
+      if (!dead.isEmpty()) {
+        _ = try dead.pushRepeated(false, count - dead.len())
+        function.dropParameters(block, dead.asSlice(), graph.predecessorsOf(block))
+        changed = true
+      }
+    }
+    block = block + 1
+  }
+  // Only a zero extension or a bitwise AND can be removed by this pass.
+  if (hasTrunc && hasLowBitCandidate && function.instructionCount() <= 4096) {
+    if (try simplifyDemandedLowBits(function, graph)) {
+      changed = true
+    }
+  }
+  if (changed) {
+    function.sweep()
+  }
+  return .Ok(changed)
+}
+
+test "ssa_dead_code removes dead arithmetic, dead params, and unused frame loads" {
+  var a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "dce_basic", 64))
+  f.setResult(Kind.integer(64))
+  var x = expectOk(f.argument(Kind.integer(64)))
+  var ref = expectOk(f.argument(Kind.address(64)))
+  f.setReadReach(ref, 16)
+  expectEqual(f.reachOf(ref), 0u64)
+  expectFalse(inArgumentReach(&f, ref, 9, 8))
+  var entry = expectOk(f.newBlock())
+  var merge = expectOk(f.newBlock())
+  var usedParam = expectOk(f.addParameter(merge, Kind.integer(64)))
+  var deadParam = expectOk(f.addParameter(merge, Kind.integer(64)))
+  _ = deadParam
+
+  f.startBlock(entry)
+  var c1 = expectOk(f.integer(64, 1))
+  var c2 = expectOk(f.integer(64, 2))
+  var liveSum = expectOk(f.binary(Binary.Add, x, c1))
+  var deadMul = expectOk(f.binary(Binary.Mul, x, c2))
+  var slot = expectOk(f.declareSlot(8, 8))
+  var slotAddr = expectOk(f.slotAddress(slot))
+  var deadLoad = expectOk(f.load(Kind.integer(64), slotAddr, 0, 8))
+  _ = deadLoad
+  // An unused load ending exactly at the readable boundary is also dead.
+  _ = expectOk(f.load(Kind.integer(64), ref, 8, 8))
+  expectTrue(inFrame(&f, slotAddr))
+  expectFalse(inFrame(&f, x))
+
+  var args: [2]u64 = { liveSum, deadMul }
+  _ = expectOk(f.jumpWith(merge, args[..]))
+
+  f.startBlock(merge)
+  _ = expectOk(f.ret(usedParam))
+  _ = expectOk(f.finish())
+
+  var graph = expectOk(SsaGraph.of(a, &f))
+  var changed = expectOk(eliminate(&mut f, &graph))
+  expectTrue(changed)
+  expectEqual(f.block(merge).parameters.len(), 1usize)
+  // Only liveSum remains in entry after both unused loads and the dead arithmetic go.
+  expectEqual(f.block(entry).instructions.len(), 1usize)
+  expectNone(expectOk(verify.check(a, &f)))
+}
+
+test "ssa_dead_code simplifies demanded low bits across ZExt(Trunc) and And mask" {
+  var a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "dce_demanded", 64))
+  f.setResult(Kind.integer(8))
+  var x = expectOk(f.argument(Kind.integer(64)))
+  var entry = expectOk(f.newBlock())
+  f.startBlock(entry)
+  // Trunc 64->8, ZExt 8->64, And 0xFF, Add 1, Trunc 64->8.
+  var t1 = expectOk(f.cast(Cast.Trunc, x, Kind.integer(8)))
+  var z1 = expectOk(f.cast(Cast.ZExt, t1, Kind.integer(64)))
+  var mask = expectOk(f.integer(64, 0xFF))
+  var maskedVal = expectOk(f.binary(Binary.And, z1, mask))
+  var one = expectOk(f.integer(64, 1))
+  var added = expectOk(f.binary(Binary.Add, maskedVal, one))
+  var out = expectOk(f.cast(Cast.Trunc, added, Kind.integer(8)))
+  _ = expectOk(f.ret(out))
+  _ = expectOk(f.finish())
+
+  var graph = expectOk(SsaGraph.of(a, &f))
+  var changed = expectOk(eliminate(&mut f, &graph))
+  expectTrue(changed)
+  expectNone(expectOk(verify.check(a, &f)))
+  // Second pass removes now-dead t1.
+  var graph2 = expectOk(SsaGraph.of(a, &f))
+  var changed2 = expectOk(eliminate(&mut f, &graph2))
+  expectTrue(changed2)
+  expectEqual(f.block(entry).instructions.len(), 2usize)
+  expectNone(expectOk(verify.check(a, &f)))
+}
+
+test "ssa_dead_code follows skipped producers when block IDs are out of order" {
+  var a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "dce_revisit", 64))
+  f.setResult(Kind.integer(64))
+  var x = expectOk(f.argument(Kind.integer(64)))
+  var entry = expectOk(f.newBlock())
+  var exit = expectOk(f.newBlock())
+  var middle = expectOk(f.newBlock())
+  f.startBlock(entry)
+  _ = expectOk(f.jump(middle))
+  f.startBlock(exit)
+  _ = expectOk(f.ret(x))
+  f.startBlock(middle)
+  var first = expectOk(f.binary(Binary.Add, x, x))
+  var second = expectOk(f.binary(Binary.Mul, first, first))
+  _ = expectOk(f.binary(Binary.Sub, second, first))
+  _ = expectOk(f.jump(exit))
+  f.setExitValue(exit, second)
+  _ = expectOk(f.finish())
+
+  var graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(eliminate(&mut f, &graph)))
+  expectEqual(f.block(middle).instructions.len(), 2usize)
+  expectNone(expectOk(verify.check(a, &f)))
+  expectFalse(expectOk(eliminate(&mut f, &graph)))
+}
+
+test "ssa_dead_code drops an unused field load beside a used load of the same address" {
+  var a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "dce_field", 64))
+  f.setResult(Kind.integer(32))
+  var p = expectOk(f.argument(Kind.address(64)))
+  var entry = expectOk(f.newBlock())
+  f.startBlock(entry)
+  var used = expectOk(f.load(Kind.integer(32), p, 16, 4))
+  var unused = expectOk(f.load(Kind.integer(32), p, 20, 4))
+  _ = unused
+  _ = expectOk(f.ret(used))
+  _ = expectOk(f.finish())
+  var graph = expectOk(SsaGraph.of(a, &f))
+  expectTrue(expectOk(eliminate(&mut f, &graph)))
+  expectEqual(f.block(entry).instructions.len(), 1usize)
+  expectNone(expectOk(verify.check(a, &f)))
+
+  // A lone unused load of an unknown address may fault, so it stays.
+  var g = expectOk(SsaFunction.make(a, "dce_lone", 64))
+  g.setResult(Kind.integer(32))
+  var q = expectOk(g.argument(Kind.address(64)))
+  var gentry = expectOk(g.newBlock())
+  g.startBlock(gentry)
+  _ = expectOk(g.load(Kind.integer(32), q, 20, 4))
+  var zero = expectOk(g.integer(32, 0))
+  _ = expectOk(g.ret(zero))
+  _ = expectOk(g.finish())
+  var ggraph = expectOk(SsaGraph.of(a, &g))
+  _ = expectOk(eliminate(&mut g, &ggraph))
+  expectEqual(g.block(gentry).instructions.len(), 1usize)
+}

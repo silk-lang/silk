@@ -1,0 +1,840 @@
+//! Core types, register constants, and scalar/vector shape queries for Darwin ARM64 frame planning.
+import backend.aarch64_encode as enc
+import backend.ssa_function {
+  AbiValueClass,
+  ArchOperation,
+  Binary,
+  BlockExit,
+  Cast,
+  ConstantForm,
+  Definition,
+  Kind,
+  Operation,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { checkedAddU64 }
+
+pub const USIZE_MAX: usize = ~0usize
+pub const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Appends `count` copies of `val` onto `out`.
+pub fn pushRepeatedUsize(out: &mut Vec<usize>, val: usize, count: usize) -> Result<bool, AllocError> {
+  try out.reserve(count)
+  var i: usize = 0
+  while (i < count) {
+    try out.push(val)
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+/// Returns the sentinel register index (`255`) that marks an SSA value without a register home.
+pub fn regNone() -> u8 { return 255 }
+
+/// Returns emitter scratch GPR `x15` for temporary operand values; never assigned as an SSA value home.
+pub fn scratchGpVal() -> u8 { return enc.x15() }
+
+/// Returns emitter scratch GPR `x16` (`ip0`) for parallel-move cycle resolution; never assigned as an SSA value home.
+pub fn scratchGpCycle() -> u8 { return enc.x16() }
+
+/// Returns emitter scratch GPR `x17` (`ip1`) for large frame-offset materialization and odd-width loads; never assigned as an SSA value home.
+pub fn scratchGpAddr() -> u8 { return enc.x17() }
+
+/// Returns the first register `v28` of the consecutive scratch NEON pair `{v28, v29}` for two-register `tbl` lookups.
+pub fn scratchVecPair0() -> u8 { return enc.v28() }
+
+/// Returns the second register `v29` of the consecutive scratch NEON pair `{v28, v29}` for two-register `tbl` lookups.
+pub fn scratchVecPair1() -> u8 { return enc.v29() }
+
+/// Returns emitter scratch NEON register `v30` for selection masks and shuffle indices; never assigned as an SSA value home.
+pub fn scratchVecMask() -> u8 { return enc.v30() }
+
+/// Returns emitter scratch NEON register `v31` for vector temporaries and reduction staging; never assigned as an SSA value home.
+pub fn scratchVecTmp() -> u8 { return enc.v31() }
+
+/// Per-instruction NEON `v8xi8`/`v8xi16` widening/MLA/rounding fusion descriptor.
+/// `kind`: `1` `uaddl.8h`, `2` `uaddw.8h`, `3` `mla.8h`, `4` `umlal.8h` (`aux` = `1 << shift`),
+/// `5` `rshrn.8b` (`aux` = `shift`), `6` `shrn.8b` (`aux` = `shift`).
+pub struct VecFuse {
+  pub kind: u8,
+  pub aux: u8,
+  pub op0: u64,
+  pub op1: u64,
+  pub op2: u64,
+}
+
+/// Paired 16-byte NEON store (`Store(v8xi8, base, off)` + `Store(v8xi8, base, off + 8)`).
+/// `kind`: `1` `rshrn2.16b`, `2` `shrn2.16b`, `3` `xtn2.16b`, `4` `ins.d vD[1], vHi[0]`.
+pub struct VecStorePair {
+  pub kind: u8,
+  pub shift: u8,
+  pub loVal: u64,
+  pub hiSrc: u64,
+  pub baseVal: u64,
+  pub offset: u64,
+}
+
+/// Def-use fused addressing mode attached to a scalar `Load` or `Store` instruction.
+pub struct MemFuse {
+  /// False for constant-offset `[base, #offset]`; true for register-offset `[base, idx, ext #scaled]`.
+  pub isRegOff: bool,
+  /// Base address SSA value.
+  pub base: u64,
+  /// Index SSA value when `isRegOff` is true, or `none()`.
+  pub idx: u64,
+  /// Total non-negative byte offset when `isRegOff` is false.
+  pub offset: u64,
+  /// Extend kind code when `isRegOff`: `0` = `Uxtx`, `1` = `Uxtw`, `2` = `Sxtw`.
+  pub ext: u8,
+  /// Whether the register offset is scaled by `log2(widthBytes)`.
+  pub scaled: bool,
+}
+
+/// One loop-invariant `ConstantForm.Symbol` address hoisted to function entry in a dedicated GPR.
+pub struct HoistedSymbol {
+  /// Constant SSA value ID whose address is materialized at function entry.
+  pub value: u64,
+  /// Dedicated GPR holding the symbol address across the function.
+  pub reg: u8,
+}
+
+/// One loop-invariant non-zero integer constant hoisted to function entry in a dedicated GPR.
+pub struct HoistedIntConst {
+  /// Constant SSA value ID whose integer value is materialized at function entry.
+  pub value: u64,
+  /// Dedicated GPR holding the constant across the function.
+  pub reg: u8,
+}
+
+/// One loop-invariant scalar FP constant (`f32`/`f64`) hoisted to function entry in a dedicated FP reg.
+pub struct HoistedFpConst {
+  /// Constant SSA value ID whose value is materialized at function entry.
+  pub value: u64,
+  /// Dedicated FP register holding the constant across the function.
+  pub reg: u8,
+}
+
+/// One loop-invariant NEON byte immediate (`movi.16b vReg, #byteVal`) hoisted to function entry.
+pub struct HoistedVecByte {
+  /// Broadcast byte value (`0..255`).
+  pub byteVal: u8,
+  /// Dedicated NEON register holding the broadcast byte across the function.
+  pub reg: u8,
+}
+
+/// One loop-used `SlotAddress` (or constant offset from one) hoisted to function entry in a GPR.
+pub struct HoistedSlotAddr {
+  /// SSA value ID of the hoisted `SlotAddress`/`Offset` value.
+  pub value: u64,
+  /// MIR stack slot index.
+  pub slot: usize,
+  /// Byte displacement from the MIR stack slot base.
+  pub disp: i64,
+  /// Final negative `fp`-relative byte offset (`slotOffsets[slot] + disp`), resolved after slot layout.
+  pub fpOffset: i64,
+  /// Dedicated GPR holding `fp + fpOffset` across the function.
+  pub reg: u8,
+}
+
+/// 2-lane `v2f64` paired `f64` AABB / dual-slab `fmul + fmin/fmax + combine` descriptor.
+///
+/// Replaces two paired `f64` loads (`[base + offA]`, `[base + offB]`), optional paired `fsub`,
+/// four `fmul`, two twin `fmin`/`fmax` pairs, and their horizontal `max(min0, min1)` /
+/// `min(max0, max1)` combines with a bit-exact IEEE-754 `ldur q + zip1.2d + fmul.2d + fcmgt.2d + bsl`
+/// NEON sequence.
+pub struct PairF64Slp {
+  pub base: u64,
+  pub offA: i64,
+  pub offB: i64,
+  pub sub0: u64,
+  pub sub1: u64,
+  pub scale0: u64,
+  pub scale1: u64,
+  pub minOut: u64,
+  pub maxOut: u64,
+  pub minCombineSwap: bool,
+  pub maxCombineSwap: bool,
+}
+
+/// Complete Darwin ARM64 stack frame layout and register assignment for one compiled function.
+///
+/// # Details
+///
+/// All `fp`-relative offsets in [`slotOffsets`], [`valueOffsets`], and [`valueSlotBase`] are
+/// negative signed 64-bit byte offsets (or `0` when absent/unallocated). If cumulative frame
+/// bytes overflow `u64` or exceed the representable 16-byte-aligned `i64` frame limit
+/// (`0x7FFFFFFFFFFFFFF0`), [`frameOverflow`] is `true` and downstream emitters must refuse the
+/// function rather than emitting wrapped offsets.
+pub owned struct FramePlan {
+  /// Negative `fp`-relative byte offset of each MIR stack slot `0 .. slotCount - 1`, or `0` if
+  /// unreferenced or unallocated after `frameOverflow`.
+  pub slotOffsets: Vec<i64>,
+  /// Negative `fp`-relative byte offset of each SSA value `0 .. valueCount - 1` (`0` for constants,
+  /// unit values, folded slot bases, dead values, register-homed values, and values unallocated
+  /// after `frameOverflow`).
+  pub valueOffsets: Vec<i64>,
+  /// Home-slot byte size of each SSA value (`0`, `8`, `16`, or 16-byte-aligned wide vector size).
+  pub valueSizes: Vec<usize>,
+  /// Assigned GPR (`0..14` caller-saved or `19..28` callee-saved) for each SSA value `0 .. valueCount - 1`,
+  /// or `255` (`regNone()`) when not homed in a GPR; never `x15..x18`, `x29`, `x30`, or `31`.
+  pub valueRegs: Vec<u8>,
+  /// Assigned NEON/FP register (`0..7` or `16..27` caller-saved, `8..15` callee-saved `d8..d15`
+  /// for scalar `f32`/`f64` only) for each SSA value, or `255` (`regNone()`) when not homed in FP/NEON.
+  pub valueVecs: Vec<u8>,
+  /// Non-zero (`1`) for each `mask<2|4|8|16>` SSA value kept as a native 128-bit all-0s/all-1s
+  /// per-lane NEON mask in `v0..v7`/`v16..v27` (or a 16-byte spill slot) instead of bit-packed.
+  pub valueNeonMask: Vec<u8>,
+  /// Basic-block emission order: reachable non-trap blocks in RPO, then cold `BlockExit.Trap` blocks,
+  /// then unreachable blocks.
+  pub blockOrder: Vec<usize>,
+  /// Folded negative `fp`-relative byte offset for SSA values equal to `fp + disp` from
+  /// `SlotAddress` and constant `Offset`/`Index` chains, or `0` otherwise.
+  pub valueSlotBase: Vec<i64>,
+  /// Total non-removed use count of each SSA value `0 .. valueCount - 1`.
+  pub valueUses: Vec<usize>,
+  /// True when the function has a non-removed `Operation.VaStart` (Darwin uses stack-passed variadics
+  /// with no register-save area).
+  pub hasVaStart: bool,
+  /// Bitmask of callee-saved GPRs (`x19..x28`, bits `19..28`) that prologue must save and epilogue
+  /// must restore.
+  pub savedCalleeMask: u64,
+  /// Bitmask of callee-saved 64-bit scalar FP registers (`d8..d15`, bits `8..15`) that prologue
+  /// must save and epilogue must restore.
+  pub savedFpMask: u64,
+  /// Count of callee-saved GPRs in `savedCalleeMask`.
+  pub savedCount: usize,
+  /// Count of callee-saved 64-bit scalar FP registers in `savedFpMask`.
+  pub savedFpCount: usize,
+  /// 16-byte-aligned local frame byte count allocated below the paired `x19..x28` and `d8..d15`
+  /// save slots (`subSpBytes % 16 == 0`).
+  pub subSpBytes: u64,
+  /// True when the function has a non-removed `Operation.DynamicSlot`.
+  pub hasDynamicSlot: bool,
+  /// True when the function has a non-removed `Operation.InlineAsm`.
+  pub hasInlineAsm: bool,
+  /// True when cumulative stack frame allocation overflows `u64` or exceeds the representable
+  /// 16-byte-aligned signed 64-bit frame limit (`0x7FFFFFFFFFFFFFF0`); emitters must refuse the
+  /// function rather than wrapping offsets.
+  pub frameOverflow: bool,
+  /// True when the function is a pure frameless leaf (zero calls/helpers, zero callee-saves,
+  /// zero stack slots/spills, zero incoming stack args, no dynamic stack/va_start/inline asm).
+  pub isFramelessLeaf: bool,
+  /// True when at least one MIR stack slot is referenced (`Operation.SlotAddress`).
+  pub hasUsedSlot: bool,
+  /// Per-block sunk `Xor(cmp, 1)` instruction index for `BlockExit.Branch`, or `USIZE_MAX`.
+  pub blockFusedNot: Vec<usize>,
+  /// Per-block sunk `Compare` instruction index for `BlockExit.Branch`, or `USIZE_MAX`.
+  pub blockFusedCmp: Vec<usize>,
+  /// Per-block sunk `And` bit-test instruction index for `BlockExit.Branch`, or `USIZE_MAX`.
+  pub blockFusedBitTest: Vec<usize>,
+  /// Per-block second float `Compare` index for `fccmp` on `BlockExit.Branch`, or `USIZE_MAX`.
+  pub blockFusedCmp2: Vec<usize>,
+  /// Per-block `fccmp` mode on `BlockExit.Branch`: `0` none, `1` AND (`c1 && c2`), `2` OR (`c1 || c2`).
+  pub blockFusedFccmpMode: Vec<u8>,
+  /// Non-zero (`1`) for instructions skipped at their original site because they are folded/sunk.
+  pub instFusedSkip: Vec<u8>,
+  /// Per-instruction `Compare` index fused into a `Select` (`USIZE_MAX` when unfused).
+  pub selFusedCmp: Vec<usize>,
+  /// Non-zero (`1`) on the first `Select` of a fused `Compare -> Select` group (emits `cmp`/`fcmp`).
+  pub selEmitCmp: Vec<u8>,
+  /// Optional `csinc`/`csneg`/`csinv` modifier on a `Select` (`0` none, `1`/`2` csinc yes/no, `3`/`4` csneg yes/no, `5`/`6` csinv yes/no).
+  pub selModKind: Vec<u8>,
+  /// Unwrapped operand `x` for `selModKind != 0`, or `none()`.
+  pub selModSrc: Vec<u64>,
+  /// Per-instruction index into `memFuses`, or `USIZE_MAX` when not def-use address-fused.
+  pub instMemFuse: Vec<usize>,
+  /// Def-use fused addressing modes referenced by `instMemFuse`.
+  pub memFuses: Vec<MemFuse>,
+  /// Loop-invariant `ConstantForm.Symbol` constants materialized once at function entry.
+  pub hoistedSymbols: Vec<HoistedSymbol>,
+  /// Loop-invariant non-zero integer constants (for `Store`/`Mul`/`Div`) materialized at entry.
+  pub hoistedIntConsts: Vec<HoistedIntConst>,
+  /// Loop-invariant scalar FP constants materialized once at function entry.
+  pub hoistedFpConsts: Vec<HoistedFpConst>,
+  /// Loop-invariant NEON byte immediates (`umlal.8h` multipliers) materialized once at function entry.
+  pub hoistedVecBytes: Vec<HoistedVecByte>,
+  /// Loop-used `SlotAddress` bases materialized once at function entry in dedicated GPRs.
+  pub hoistedSlotAddrs: Vec<HoistedSlotAddr>,
+  /// Per-block hoisted GPR holding a dense loop `BlockExit.Switch` jump-table base, or `regNone()`.
+  pub switchTableReg: Vec<u8>,
+  /// Per-instruction partner `Load` index for non-adjacent `ldp` pairing (`USIZE_MAX` if none).
+  pub instPairLoadPartner: Vec<usize>,
+  /// Per-instruction `Compare` index fused into `Add(acc, (zext)cmp)` -> `cmp; cinc` (`USIZE_MAX` if none).
+  pub addFusedCmp: Vec<usize>,
+  /// Per-instruction accumulator SSA value for `addFusedCmp != USIZE_MAX` (`none()` otherwise).
+  pub addFusedAcc: Vec<u64>,
+  /// Per-instruction `FMul` index def-use fused into `FAdd`/`FSub` (`USIZE_MAX` if none).
+  pub instFmaMul: Vec<usize>,
+  /// Per-instruction `Operation.FusedMultiplyAdd` fused-`Negate` mode: `0` none (`fmadd`),
+  /// `1` neg-acc (`fnmsub`), `2` neg-lhs (`fmsub`), `3` neg-rhs (`fmsub`).
+  pub instFmaNegMode: Vec<u8>,
+  /// Per-instruction widening-multiply mode for integer `instFmaMul`: `0` normal `madd`/`msub`,
+  /// `1`/`2` `mOps[0]` skipped `SExt`/`ZExt` (`smaddl`/`umaddl`), `3`/`4` `mOps[1]` skipped `SExt`/`ZExt`.
+  pub instMulExtMode: Vec<u8>,
+  /// Per-instruction twin float `Select` index sharing the same `fcmp` NZCV flags (`USIZE_MAX` if none).
+  pub instTwinSel: Vec<usize>,
+  /// Per-instruction index into `vecFuses` (empty when function has no vectors), or `USIZE_MAX`.
+  pub instVecFuse: Vec<usize>,
+  /// NEON `v8xi8`/`v8xi16` widening/MLA/rounding fusion descriptors referenced by `instVecFuse`.
+  pub vecFuses: Vec<VecFuse>,
+  /// Per-value flag (`1`) for paired `Load(v8xi8)` upgraded to a 16-byte `ldr/ldur q` (empty if unused).
+  pub valVecLoad16: Vec<u8>,
+  /// Per-value base `v8xi8` value index whose upper 8 bytes hold a paired high-half load (`USIZE_MAX` if none).
+  pub vecHiAlias: Vec<usize>,
+  /// Per-instruction index into `vecStorePairs` for paired 16-byte `v8xi8` stores (empty if unused).
+  pub instVecStorePair: Vec<usize>,
+  /// Paired 16-byte NEON store descriptors referenced by `instVecStorePair`.
+  pub vecStorePairs: Vec<VecStorePair>,
+  /// Per-instruction post-index byte increment (`-256..255`, `0` = none) for `Load`/`Store`.
+  pub instPostIdxOff: Vec<i64>,
+  /// Per-instruction overridden shift/rotate count SSA value when a redundant `& (W - 1)` mask
+  /// was elided (ARM64 `lslv`/`lsrv`/`asrv`/`rorv` natively mask counts mod `W`), or `none()`.
+  pub instShiftAmt: Vec<u64>,
+  /// Per-instruction index into `pairF64Slps` for 2-lane `v2f64` paired AABB / min-max SLP (`USIZE_MAX` if none).
+  pub instPairF64Slp: Vec<usize>,
+  /// 2-lane `v2f64` paired `fmul + fmin/fmax + combine` descriptors referenced by `instPairF64Slp`.
+  pub pairF64Slps: Vec<PairF64Slp>,
+  /// Early-return shrink-wrapped pure leaf block (`USIZE_MAX` when disabled).
+  pub shrinkLeafBlock: usize,
+  /// Slow-path block where prologue/incoming-params/hoisted-inits execute when `shrinkLeafBlock != USIZE_MAX`.
+  pub shrinkSlowBlock: usize,
+}
+
+pub struct Interval {
+  pub start: usize,
+  pub end: usize,
+  pub hasStart: bool,
+  pub hasEnd: bool,
+  pub unmarked: bool,
+}
+
+pub struct Range {
+  pub start: usize,
+  pub end: usize,
+}
+
+pub struct BackEdge {
+  pub headerPoint: usize,
+  pub latchPoint: usize,
+}
+
+pub struct ReusableSlot {
+  pub fpOffset: i64,
+  pub size: u64,
+  pub align: u64,
+  pub freeAfter: usize,
+}
+
+/// Reports whether `kind` is one of the six native 128-bit NEON vector shapes
+/// (`v16xi8`, `v8xi16`, `v4xi32`, `v2xi64`, `v4xf32`, `v2xf64`).
+pub fn isVec128(kind: Kind) -> bool {
+  if (!kind.isVector() || kind.storeSize() != 16) { return false }
+  if (kind.isInteger()) {
+    return kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64
+  }
+  if (kind.isFloat()) {
+    return kind.bits == 32 || kind.bits == 64
+  }
+  return false
+}
+
+/// Reports whether `kind` is the native 64-bit 8×i8 NEON shape (`v8xi8`, `storeSize() == 8`).
+pub fn isVec8x8(kind: Kind) -> bool {
+  return kind.isVector() && kind.isInteger() && kind.bits == 8 && kind.elements == 8
+}
+
+pub fn isScalarI128(kind: Kind) -> bool {
+  return !kind.isVector() && kind.isInteger() && kind.bits == 128
+}
+
+/// Returns the home-slot byte size for a value of `kind` (`0` for unit, `8` for scalar values
+/// up to 64 bits, `16` for `i128` or vectors up to 16 bytes, or 16-byte-aligned `storeSize` for
+/// wider vectors).
+pub fn valueSlotBytes(kind: Kind) -> usize {
+  if (kind.isUnit()) { return 0usize }
+  if (!kind.isVector()) {
+    if (kind.bits > 64) { return 16 }
+    return 8
+  }
+  const sz = kind.storeSize()
+  if (sz <= 16) { return 16 }
+  return ((sz + 15) / 16) * 16
+}
+
+/// Returns the uniform shift or rotate lane constant (`0..63`) when `value` is a plain-bits
+/// integer constant (vector or scalar) with `high == 0` and `low < 64`, or a `Splat` of such a
+/// scalar integer constant; otherwise returns `U64_MAX`.
+pub fn uniformVecConst(function: &SsaFunction, value: u64) -> u64 {
+  if (value == none()) { return ~0u64 }
+  const info = function.value(value)
+  if (info.definition == Definition.Const) {
+    if (function.isBits(value) && info.kind.isInteger()) {
+      const c = function.constantOf(value)
+      if (c.high == 0 && c.low < 64) { return c.low }
+    }
+    return ~0u64
+  }
+  const prod = function.producerOf(value)
+  if (prod != USIZE_MAX) {
+    if let Operation.Splat { .. } = function.instruction(prod).operation {
+      const ops = function.operandsOf(prod)
+      if (ops.len >= 1usize && function.isBits(ops[0]) && function.value(ops[0]).kind.isInteger()) {
+        const c = function.constantOf(ops[0])
+        if (c.high == 0 && c.low < 64) { return c.low }
+      }
+    }
+  }
+  return ~0u64
+}
+
+/// Keep register allocation and emission in sync for vector intrinsics.
+pub fn supportsIntrinsic(operation: ArchOperation) -> bool {
+  return match operation {
+    ArchOperation.DotI16Pairs => true,
+    ArchOperation.EqualMaskI32 => true,
+    ArchOperation.GreaterMaskI32 => true,
+    ArchOperation.SwizzleBytes => true,
+    ArchOperation.Aarch64TableLookup => true,
+    ArchOperation.Aarch64UnsignedDotProduct => true,
+    ArchOperation.Aarch64SignedDotProduct => true,
+    ArchOperation.Aarch64PairwiseAdd => true,
+    ArchOperation.Aarch64AesEncrypt => true,
+    ArchOperation.Aarch64AesDecrypt => true,
+    ArchOperation.Aarch64AesMixColumns => true,
+    ArchOperation.Aarch64AesInverseMixColumns => true,
+    ArchOperation.Aarch64PolynomialMultiply => true,
+    ArchOperation.Aarch64PolynomialMultiplyHigh => true,
+    ArchOperation.Aarch64Sha256Hash => true,
+    ArchOperation.Aarch64Sha256Hash2 => true,
+    ArchOperation.Aarch64Sha256ScheduleUpdate0 => true,
+    ArchOperation.Aarch64Sha256ScheduleUpdate1 => true,
+    _ => false,
+  }
+}
+
+/// Reports whether `instId` natively lowers 128-bit NEON vector values in `v0..v7`/`v16..v27`
+/// without requiring stack frame homes.
+///
+/// # Details
+///
+/// Admits the six 128-bit NEON shapes (`v16xi8`, `v8xi16`, `v4xi32`, `v2xi64`, `v4xf32`, `v2xf64`)
+/// across `Load`, `Store`, `Splat`, `Binary` (except float `URem`/`SRem`, integer
+/// `UDiv`/`SDiv`/`URem`/`SRem`, `v2xi64` `Binary.Mul`, and non-uniform shifts), `Negate`,
+/// `SquareRoot`, `FusedMultiplyAdd`, `Saturate`, integer `Extreme` (`<= 32`-bit lanes), `Rotate`,
+/// `Compare`, `Select`, `Cast.Bitcast` (both 16B-to-16B vector bitcasts and `isVec128 <-> i128`
+/// bitcasts), 16B-to-16B `Shuffle`, `Reduce` (`<= 32`-bit integer ops and `v2xi64` `Add`), and
+/// all 14 `ArchOperation.Aarch64*` variants.
+pub fn instSupportsVec128(function: &SsaFunction, instId: usize) -> bool {
+  const inst = function.instruction(instId)
+  const ops = function.operandsOf(instId)
+  return match inst.operation {
+    Operation.Load { .. } => isVec128(inst.kind) || isVec8x8(inst.kind),
+    Operation.Store { .. } => ops.len >= 2 && (isVec128(function.value(ops[0]).kind) || isVec8x8(function.value(ops[0]).kind)),
+    Operation.Splat { .. } => isVec128(inst.kind),
+    Operation.Binary { operation } => {
+      if (!isVec128(inst.kind)) { return false }
+      if (inst.kind.isFloat()) {
+        return operation != Binary.URem && operation != Binary.SRem
+      }
+      if (operation == Binary.Add || operation == Binary.Sub || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor) {
+        return true
+      }
+      if (operation == Binary.Mul) {
+        return inst.kind.bits <= 32
+      }
+      if (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) {
+        return ops.len >= 2 && uniformVecConst(function, ops[1]) < @cast<u64>(inst.kind.bits)
+      }
+      return false
+    },
+    Operation.Negate => inst.kind.isFloat() && isVec128(inst.kind),
+    Operation.SquareRoot => inst.kind.isFloat() && isVec128(inst.kind),
+    Operation.FusedMultiplyAdd => inst.kind.isFloat() && isVec128(inst.kind),
+    Operation.Saturate { .. } => inst.kind.isInteger() && isVec128(inst.kind),
+    Operation.Extreme { .. } => inst.kind.isInteger() && isVec128(inst.kind) && inst.kind.bits <= 32,
+    Operation.Rotate { .. } => {
+      if (!inst.kind.isInteger() || !isVec128(inst.kind) || ops.len < 2) { return false }
+      return uniformVecConst(function, ops[1]) < 64
+    },
+    Operation.Compare { .. } => {
+      if (ops.len < 2) { return false }
+      return isVec128(function.value(ops[0]).kind)
+    },
+    Operation.Select => {
+      if (!isVec128(inst.kind) || ops.len < 3) { return false }
+      const ck = function.value(ops[0]).kind
+      return !ck.isVector() || (ck.bits == 1 && ck.elements == inst.kind.elements)
+    },
+    Operation.Cast { operation } => {
+      if (ops.len < 1usize) { return false }
+      const sk = function.value(ops[0]).kind
+      const dk = inst.kind
+      if (operation == Cast.Bitcast) {
+        if (isVec128(sk) && isVec128(dk)) { return true }
+        return (isVec128(sk) && isScalarI128(dk)) || (isScalarI128(sk) && isVec128(dk))
+      }
+      if ((operation == Cast.ZExt || operation == Cast.SExt)
+        && isVec8x8(sk) && isVec128(dk) && dk.isInteger() && dk.bits == 16) {
+        return true
+      }
+      if (operation == Cast.Trunc
+        && isVec128(sk) && sk.isInteger() && sk.bits == 16 && isVec8x8(dk)) {
+        return true
+      }
+      return false
+    },
+    Operation.Shuffle { .. } => {
+      if (ops.len < 2 || !isVec128(inst.kind)) { return false }
+      return inst.kind.equals(function.value(ops[0]).kind)
+    },
+    Operation.Reduce { which } => {
+      if (ops.len < 1usize) { return false }
+      const op0 = function.value(ops[0]).kind
+      if (!isVec128(op0) || !op0.isInteger()) { return false }
+      if (op0.bits <= 32) {
+        return which == Reduction.Add
+          || which == Reduction.Mul
+          || which == Reduction.And
+          || which == Reduction.Or
+          || which == Reduction.Xor
+          || which == Reduction.SignedMinimum
+          || which == Reduction.SignedMaximum
+          || which == Reduction.UnsignedMinimum
+          || which == Reduction.UnsignedMaximum
+      }
+      return op0.bits == 64 && which == Reduction.Add
+    },
+    Operation.ArchIntrinsic { operation, .. } => {
+      if (!isVec128(inst.kind)) { return false }
+      return supportsIntrinsic(operation)
+    },
+    _ => false,
+  }
+}
+
+pub fn checkedAlignUp(value: u64, align: u64) -> Option<u64> {
+  if (align <= 1) { return .Some(value) }
+  const rem = value % align
+  if (rem == 0) { return .Some(value) }
+  return checkedAddU64(value, align - rem)
+}
+
+pub fn allocFrameBytes(usedBytes: u64, size: u64, align: u64, maxBytes: u64) -> Option<u64> {
+  if let .Some(sum) = checkedAddU64(usedBytes, size) {
+    if let .Some(aligned) = checkedAlignUp(sum, align) {
+      if (aligned <= maxBytes) {
+        return .Some(aligned)
+      }
+    }
+  }
+  return .None
+}
+
+pub fn slotUseKind(operation: Operation, operand: usize) -> usize {
+  // Returns 0 for address derivation (`Offset`/`Index` base), 1 for memory/call use, 2 for escape.
+  return match operation {
+    Operation.Offset { .. } => 0usize,
+    Operation.Index { .. } => ((operand == 0usize) ? (0usize) : (2)),
+    Operation.Load { .. } => 1usize,
+    Operation.Store { .. } => ((operand == 1usize) ? (1usize) : (2)),
+    Operation.Fill { .. } => 1usize,
+    Operation.CopyBytes { .. } => 1usize,
+    Operation.CopyLong => ((operand < 2) ? (1usize) : (2)),
+    Operation.CopyCounted => ((operand < 2) ? (1usize) : (2)),
+    Operation.FillCounted => ((operand == 0usize) ? (1usize) : (2)),
+    Operation.AtomicLoad => 1usize,
+    Operation.AtomicStore => ((operand == 1usize) ? (1usize) : (2)),
+    Operation.AtomicModify { .. } => ((operand == 0usize) ? (1usize) : (2)),
+    Operation.CompareExchange => ((operand == 0usize) ? (1usize) : (2)),
+    Operation.Call { .. } => 1usize,
+    Operation.CallIndirect { .. } => ((operand != 0usize) ? (1usize) : (2)),
+    _ => 2,
+  }
+}
+
+pub fn maxU64(a: u64, b: u64) -> u64 {
+  if (a >= b) { return a }
+  return b
+}
+
+pub fn maskBitsFrame(value: u64, bits: usize) -> u64 {
+  if (bits == 0usize || bits >= 64) { return value }
+  return value & ((1u64 << @cast<u64>(bits)) - 1)
+}
+
+pub fn log2MemWidthFrame(widthBytes: usize) -> u64 {
+  if (widthBytes == 2) { return 1 }
+  if (widthBytes == 4) { return 2 }
+  if (widthBytes == 8) { return 3 }
+  return 0
+}
+
+pub fn isStdScalarWidthFrame(kind: Kind) -> bool {
+  if (kind.isVector()) { return false }
+  if (kind.isFloat()) { return kind.bits == 32 || kind.bits == 64 }
+  return kind.bits == 1 || kind.bits == 8 || kind.bits == 16 || kind.bits == 32 || kind.bits == 64
+}
+
+pub fn isThreadLocalConst(function: &SsaFunction, value: u64) -> bool {
+  if (value == none() || !function.isConstant(value)) { return false }
+  return function.constantOf(value).form == ConstantForm.ThreadLocal
+}
+
+pub fn instMayCallHelper(function: &SsaFunction, instId: usize) -> bool {
+  const inst = function.instruction(instId)
+  const ops = function.operandsOf(instId)
+  var o = 0usize
+  while (o < ops.len) {
+    if (isThreadLocalConst(function, ops[o])) { return true }
+    o = o + 1usize
+  }
+  return match inst.operation {
+    Operation.Call { .. } => true,
+    Operation.CallIndirect { .. } => true,
+    Operation.FrameAddress => true,
+    Operation.CopyCounted => true,
+    Operation.CopyLong => true,
+    Operation.FillCounted => true,
+    Operation.InlineAsm { .. } => true,
+    Operation.VaStart => true,
+    Operation.CopyBytes { size, .. } => size > 64,
+    Operation.Fill { size, .. } => size > 256,
+    Operation.Binary { operation } => inst.kind.isFloat()
+    ? (operation == Binary.SRem || operation == Binary.URem)
+    : ((!inst.kind.isVector() && inst.kind.bits > 64)
+      ? (operation == Binary.SDiv || operation == Binary.UDiv || operation == Binary.SRem || operation == Binary.URem)
+      : false),
+    _ => false,
+  }
+}
+
+pub fn hasIncomingStackArgs(function: &SsaFunction) -> bool {
+  const argCount = function.arguments.len()
+  const args = function.arguments.asSlice()
+  var gpIdx = 0usize
+  var fpIdx = 0usize
+  var a = 0usize
+  while (a < argCount) {
+    const kind = function.value(args[a]).kind
+    const abi = function.argumentAbi(a)
+    if (abi.sret) {
+      a = a + 1usize
+    } else if (abi.byvalSize > 0) {
+      return true
+    } else if (abi.groupRemaining > 0) {
+      const groupN = @cast<usize>(abi.groupRemaining)
+      const isFpBank = kind.isFloat() || kind.isVector()
+      if (isFpBank) {
+        if (fpIdx + groupN > 8) { return true }
+        fpIdx = fpIdx + groupN
+      } else {
+        if (gpIdx + groupN > 8) { return true }
+        gpIdx = gpIdx + groupN
+      }
+      a = a + groupN
+    } else if (kind.isVector()) {
+      const sz = kind.storeSize()
+      if (sz <= 16 && fpIdx < 8) {
+        fpIdx = fpIdx + 1usize
+      } else {
+        return true
+      }
+      a = a + 1usize
+    } else if (kind.isFloat()) {
+      if (fpIdx < 8) {
+        fpIdx = fpIdx + 1usize
+      } else {
+        return true
+      }
+      a = a + 1usize
+    } else if (kind.bits > 64) {
+      if (function.argumentValueClass(a) == AbiValueClass.VectorRegister) {
+        if (fpIdx < 8) {
+          fpIdx = fpIdx + 1usize
+        } else {
+          return true
+        }
+      } else if (gpIdx + 2 <= 8) {
+        gpIdx = gpIdx + 2
+      } else {
+        return true
+      }
+      a = a + 1usize
+    } else {
+      if (gpIdx < 8) {
+        gpIdx = gpIdx + 1usize
+      } else {
+        return true
+      }
+      a = a + 1usize
+    }
+  }
+  return false
+}
+
+pub fn isScalarCmpEligible(function: &SsaFunction, pred: Predicate, op0: u64) -> bool {
+  const k = function.value(op0).kind
+  if (k.isVector()) { return false }
+  if (k.isFloat()) {
+    return pred != Predicate.One && pred != Predicate.Ueq
+  }
+  return k.bits <= 64
+}
+
+pub fn instPreservesFlags(function: &SsaFunction, instId: usize) -> bool {
+  const inst = function.instruction(instId)
+  const ops = function.operandsOf(instId)
+  var o = 0usize
+  while (o < ops.len) {
+    if (isThreadLocalConst(function, ops[o])) { return false }
+    o = o + 1usize
+  }
+  const kind = inst.kind
+  return match inst.operation {
+    Operation.Binary { operation } => !kind.isVector() && !kind.isFloat() && (kind.bits == 32 || kind.bits == 64)
+    && (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul
+      || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+      || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr),
+    Operation.Offset { .. } => true,
+    Operation.Index { .. } => true,
+    Operation.Load { .. } => !kind.isVector() && (kind.isFloat() || kind.bits <= 64),
+    Operation.Store { .. } => ops.len >= 2 && !function.value(ops[0]).kind.isVector() && (function.value(ops[0]).kind.isFloat() || function.value(ops[0]).kind.bits <= 64),
+    Operation.Cast { operation } => (operation == Cast.ZExt || operation == Cast.SExt || operation == Cast.Trunc)
+    && !kind.isVector() && !kind.isFloat() && kind.bits <= 64
+      && ops.len >= 1usize && !function.value(ops[0]).kind.isVector() && !function.value(ops[0]).kind.isFloat() && function.value(ops[0]).kind.bits <= 64,
+    Operation.SlotStart { .. } => true,
+    Operation.SlotEnd { .. } => true,
+    Operation.SlotAddress { .. } => true,
+    _ => false,
+  }
+}
+
+pub fn isDenseSwitchEligible(function: &SsaFunction, blockIdx: usize) -> bool {
+  const blk = function.block(blockIdx)
+  if (blk.exit != BlockExit.Switch || blk.value == none()) { return false }
+  const valKind = function.value(blk.value).kind
+  const cases = blk.cases.asSlice()
+  if (cases.len < 4) { return false }
+  const edges = blk.edges.asSlice()
+  var c = 0usize
+  var minCase = ~0u64
+  var maxCase: u64 = 0
+  while (c < cases.len) {
+    if (edges[c + 1usize].arguments.len() > 0usize) {
+      return false
+    }
+    const cv = maskBitsFrame(cases[c], valKind.bits)
+    if (cv < minCase) { minCase = cv }
+    if (cv > maxCase) { maxCase = cv }
+    c = c + 1usize
+  }
+  if (maxCase < minCase || (maxCase - minCase) >= 256) { return false }
+  const span = maxCase - minCase + 1
+  return @cast<u64>(cases.len) * 2 >= span || (cases.len >= 8 && span <= 128 && @cast<u64>(cases.len) * 10 >= span)
+}
+
+pub fn extendValEnd(valIv: &mut Vec<Interval>, value: u64, pt: usize) {
+  if (value == none()) { return }
+  const ivs = valIv.asMutSlice()
+  const idx = @cast<usize>(value)
+  if (idx < ivs.len && pt > ivs[idx].end) {
+    ivs[idx].end = pt
+  }
+  return
+}
+
+pub fn markValFused(valNoReg: &mut Vec<u8>, valNoVec: &mut Vec<u8>, valFused: &mut Vec<u8>, value: u64) {
+  if (value == none()) { return }
+  const idx = @cast<usize>(value)
+  const nr = valNoReg.asMutSlice()
+  const nv = valNoVec.asMutSlice()
+  const vf = valFused.asMutSlice()
+  if (idx < nr.len) { nr[idx] = 1 }
+  if (idx < nv.len) { nv[idx] = 1 }
+  if (idx < vf.len) { vf[idx] = 1 }
+  return
+}
+
+pub fn intConstMatCost(val: u64) -> u64 {
+  var zeros: u64 = 0
+  var ones: u64 = 0
+  var s: u64 = 0
+  while (s < 64) {
+    const chunk = (val >> s) & 0xFFFF
+    if (chunk == 0) { zeros = zeros + 1 }
+    if (chunk == 0xFFFF) { ones = ones + 1 }
+    s = s + 16
+  }
+  const posCost = 4 - zeros
+  const negCost = 4 - ones
+  const best = ((posCost < negCost) ? (posCost) : (negCost))
+  return ((best == 0) ? (1) : (best))
+}
+
+pub fn isTightFpReductionAcc(
+  function: &SsaFunction,
+  b: usize,
+  startVal: u64,
+  instBlock: &[usize],
+  loopDepth: &[usize],
+) -> bool {
+  var cur = startVal
+  var steps = 0usize
+  while (steps < 8 && cur != none()) {
+    const info = function.value(cur)
+    if (info.definition == Definition.Parameter) {
+      return info.owner < loopDepth.len && loopDepth[info.owner] >= loopDepth[b]
+    }
+    if (info.definition != Definition.InstResult) { return false }
+    const prod = info.owner
+    if (prod >= instBlock.len || instBlock[prod] != b) { return false }
+    const pInst = function.instruction(prod)
+    if let Operation.Binary { operation: op } = pInst.operation {
+      if (op != Binary.Add && op != Binary.Sub) { return false }
+      const pOps = function.operandsOf(prod)
+      if (pOps.len < 2) { return false }
+      const o0 = pOps[0]
+      const o1 = pOps[1]
+      if (o0 != none()) {
+        const iv0 = function.value(o0)
+        if (iv0.definition == Definition.Parameter && iv0.owner < loopDepth.len && loopDepth[iv0.owner] >= loopDepth[b]) {
+          return true
+        }
+      }
+      if (o1 != none()) {
+        const iv1 = function.value(o1)
+        if (iv1.definition == Definition.Parameter && iv1.owner < loopDepth.len && loopDepth[iv1.owner] >= loopDepth[b]) {
+          return true
+        }
+      }
+      var next = none()
+      if (o0 != none() && function.value(o0).definition == Definition.InstResult) {
+        const p0 = function.value(o0).owner
+        if (p0 < instBlock.len && instBlock[p0] == b) {
+          if let Operation.Binary { operation: op0 } = function.instruction(p0).operation {
+            if (op0 == Binary.Add || op0 == Binary.Sub) { next = o0 }
+          }
+        }
+      }
+      if (next == none() && o1 != none() && function.value(o1).definition == Definition.InstResult) {
+        const p1 = function.value(o1).owner
+        if (p1 < instBlock.len && instBlock[p1] == b) {
+          if let Operation.Binary { operation: op1 } = function.instruction(p1).operation {
+            if (op1 == Binary.Add || op1 == Binary.Sub) { next = o1 }
+          }
+        }
+      }
+      if (next == none()) { return false }
+      cur = next
+    } else {
+      return false
+    }
+    steps = steps + 1usize
+  }
+  return false
+}

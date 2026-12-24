@@ -1,0 +1,444 @@
+//! C23 `#embed` lazy token run and parameter parsing (`PP-6`, `PP-4`, §4.0, §5).
+//!
+//! An `#embed` directive NEVER materializes one `PpToken` per byte of a binary resource. Instead,
+//! the preprocessed `TokenChunk` carries a single `TK_EMBED_RUN` token indexing an immutable
+//! `EmbedRun` in `EmbedPool`. The run's spelling identity (§4.0) is the digest of its resource
+//! content digest plus its parameter spellings (`limit`, `prefix`, `suffix`, `if_empty`).
+//!
+//! Anywhere a parser, macro argument, or `-E` formatter looks at a `TK_EMBED_RUN` token,
+//! `EmbedCursor` lazily yields its bytes as decimal integer constants separated by `,` tokens,
+//! so `return (#embed "p.bin");` works identically in comma expressions and array initializers.
+import c.ident { IdentTable }
+import c.macro_table { PpToken }
+import c.pp_expr as PpExpr
+import c.pp_expr { PpExprConfig }
+import c.token as Tok
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+// ISO C23 6.10.2 `__has_embed` return values (`PP-4`, `PP-17`).
+pub const STDC_EMBED_NOT_FOUND: i64 = 0
+pub const STDC_EMBED_FOUND: i64 = 1
+pub const STDC_EMBED_EMPTY: i64 = 2
+
+/// One immutable lazy `#embed` byte run stored in `EmbedPool` (§5).
+pub owned struct EmbedRun {
+  pub resourceHash: ContentHash,
+  pub bytes: ByteBuf,
+  pub spellingDigest: ContentHash,
+}
+
+/// Shared append-only pool of `EmbedRun` values indexed by `u32` (`PpToken.ident` for `TK_EMBED_RUN`).
+pub owned struct EmbedPool {
+  _alloc: AllocRef,
+  pub runs: Vec<EmbedRun>,
+}
+
+/// Parsed `#embed` / `__has_embed` parameter list (`PP-6`).
+pub owned struct EmbedParams {
+  pub hasLimit: bool,
+  pub limitValue: u64,
+  pub hasPrefix: bool,
+  pub prefixTokens: Vec<PpToken>,
+  pub prefixText: ByteBuf,
+  pub hasSuffix: bool,
+  pub suffixTokens: Vec<PpToken>,
+  pub suffixText: ByteBuf,
+  pub hasIfEmpty: bool,
+  pub ifEmptyTokens: Vec<PpToken>,
+  pub ifEmptyText: ByteBuf,
+  pub hasUnknownParam: bool,
+  pub hasInvalidLimit: bool,
+  pub hasSyntaxError: bool,
+}
+
+/// Lazy cursor stepping over an `EmbedRun`'s logical comma-separated integer constant tokens (`§5`).
+/// Total logical tokens for `n > 0` bytes is `2 * n - 1`: even steps emit `bytes[step / 2]`,
+/// odd steps emit `,`.
+pub struct EmbedCursor {
+  pub byteCount: usize,
+  pub step: usize,
+}
+
+impl EmbedCursor {
+  pub fn new(byteCount: usize) -> EmbedCursor {
+    return EmbedCursor { .byteCount = byteCount, .step = 0 }
+  }
+
+  pub fn make(byteCount: usize) -> EmbedCursor {
+    return EmbedCursor.new(byteCount)
+  }
+
+  /// Total number of logical preprocessing tokens (`b0, b1, ...`) in this run.
+  pub fn totalTokens(self: &Self) -> usize {
+    if (self.byteCount == 0) {
+      return 0
+    }
+    return self.byteCount * 2 - 1
+  }
+
+  /// Returns `true` if more logical tokens remain.
+  pub fn hasNext(self: &Self) -> bool {
+    return self.step < self.totalTokens()
+  }
+
+  /// Returns `true` if the current token is a `,` separator, `false` if it is a byte integer.
+  pub fn currentIsComma(self: &Self) -> bool {
+    return (self.step & 1) == 1
+  }
+
+  /// Returns the byte index (`0 .. byteCount - 1`) for the current integer token.
+  pub fn currentByteIndex(self: &Self) -> usize {
+    return self.step / 2
+  }
+
+  pub fn advance(self: &mut Self) {
+    self.step = self.step + 1
+  }
+}
+
+/// Appends decimal ASCII representation of byte `v` (`0`..`255`) to `out`.
+pub fn appendByteDecimal(out: &mut ByteBuf, v: u8) -> Result<bool, AllocError> {
+  if (v >= 100) {
+    const d0 = v / 100
+    const rem = v - d0 * 100
+    const d1 = rem / 10
+    const d2 = rem - d1 * 10
+    try out.push(48 + d0)
+    try out.push(48 + d1)
+    try out.push(48 + d2)
+  } else if (v >= 10) {
+    const d0 = v / 10
+    const d1 = v - d0 * 10
+    try out.push(48 + d0)
+    try out.push(48 + d1)
+  } else {
+    try out.push(48 + v)
+  }
+  return .Ok(true)
+}
+
+/// Formats a lazy `EmbedRun`'s byte slice as comma-separated decimal integer constants for `-E`.
+pub fn formatEmbedBytes(data: &[u8], out: &mut ByteBuf) -> Result<bool, AllocError> {
+  var i: usize = 0
+  while (i < data.len) {
+    if (i > 0) {
+      try out.pushBytes(", ")
+    }
+    _ = try appendByteDecimal(out, data[i])
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+/// Computes the canonical §4.0 spelling digest of an `#embed` run from its resource digest and
+/// effective byte length.
+pub fn computeEmbedSpellingDigest(resourceHash: ContentHash, hasLimit: bool, limitValue: u64) -> ContentHash {
+  var stream = ContentHash.stream()
+  ContentHash.append(&mut stream, "embed-v1")
+  ContentHash.appendWord(&mut stream, resourceHash.high, 8)
+  ContentHash.appendWord(&mut stream, resourceHash.low, 8)
+  ContentHash.appendByte(&mut stream, hasLimit ? 1u8 : 0u8)
+  ContentHash.appendWord(&mut stream, limitValue, 8)
+  return ContentHash.finish(stream)
+}
+
+impl EmbedPool {
+  pub fn new(a: AllocRef) -> EmbedPool {
+    return EmbedPool {
+      ._alloc = a,
+      .runs = Vec<EmbedRun>.new(a),
+    }
+  }
+
+  pub fn make(a: AllocRef) -> EmbedPool {
+    return EmbedPool.new(a)
+  }
+
+  /// Adds an immutable `EmbedRun` sliced to `limit` (if set) and returns its `u32` ID.
+  pub fn add(
+    self: &mut Self,
+    resourceHash: ContentHash,
+    rawBytes: &[u8],
+    hasLimit: bool,
+    limitValue: u64,
+  ) -> Result<u32, AllocError> {
+    var effectiveLen = rawBytes.len
+    if (hasLimit) {
+      const limUsize = @cast<usize>(limitValue)
+      if (limUsize < rawBytes.len) {
+        effectiveLen = limUsize
+      }
+    }
+    var copied = try ByteBuf.fromSlice(self._alloc, rawBytes[0..effectiveLen])
+    const dig = computeEmbedSpellingDigest(resourceHash, hasLimit, limitValue)
+    const id = @cast<u32>(self.runs.len())
+    try self.runs.push(EmbedRun {
+      .resourceHash = resourceHash,
+      .bytes = copied,
+      .spellingDigest = dig,
+    })
+    return .Ok(id)
+  }
+}
+
+fn copyTokensTo(
+  srcToks: &[PpToken],
+  srcText: &[u8],
+  dstToks: &mut Vec<PpToken>,
+  dstText: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  var i: usize = 0
+  while (i < srcToks.len) {
+    const t = srcToks[i]
+    if (t.kind == Tok.TK_IDENT) {
+      try dstToks.push(t)
+    } else {
+      const s = @cast<usize>(t.textStart)
+      const len = @cast<usize>(t.textLen)
+      const ns = @cast<u32>(dstText.len())
+      try dstText.pushBytes(srcText[s..s + len])
+      try dstToks.push(PpToken {
+        .kind = t.kind,
+        .flags = t.flags,
+        .pad = 0,
+        .ident = t.ident,
+        .textStart = ns,
+        .textLen = t.textLen,
+      })
+    }
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+/// Parses an already macro-expanded `#embed` / `__has_embed` parameter list (`PP-6`):
+/// `limit(expr)`, `prefix(tokens)`, `suffix(tokens)`, `if_empty(tokens)` and their
+/// double-underscore spellings (`__limit__`, `__prefix__`, `__suffix__`, `__if_empty__`).
+/// Rejects any unknown parameter name or negative `limit`.
+pub fn parseEmbedParams(
+  a: AllocRef,
+  tokens: &[PpToken],
+  text: &[u8],
+  idents: &IdentTable,
+  exprCfg: PpExprConfig,
+) -> Result<EmbedParams, AllocError> {
+  var res: EmbedParams = {
+    .hasLimit = false,
+    .limitValue = 0,
+    .hasPrefix = false,
+    .prefixTokens = Vec<PpToken>.new(a),
+    .prefixText = ByteBuf.new(a),
+    .hasSuffix = false,
+    .suffixTokens = Vec<PpToken>.new(a),
+    .suffixText = ByteBuf.new(a),
+    .hasIfEmpty = false,
+    .ifEmptyTokens = Vec<PpToken>.new(a),
+    .ifEmptyText = ByteBuf.new(a),
+    .hasUnknownParam = false,
+    .hasInvalidLimit = false,
+    .hasSyntaxError = false,
+  }
+
+  const wk = &idents.wellKnown
+  var at: usize = 0
+  while (at < tokens.len) {
+    const tok = tokens[at]
+    if (tok.kind != Tok.TK_IDENT) {
+      res.hasSyntaxError = true
+      break
+    }
+    const nameId = tok.ident
+    at = at + 1
+
+    // Prefixed vendor parameter `prefix :: name` is an unknown standard parameter (`PP-6`).
+    if (at < tokens.len && tokens[at].kind == Tok.TK_COLON_COLON) {
+      res.hasUnknownParam = true
+      at = at + 1
+      if (at < tokens.len && tokens[at].kind == Tok.TK_IDENT) {
+        at = at + 1
+      }
+      if (at < tokens.len && tokens[at].kind == Tok.TK_LPAREN) {
+        var depth: usize = 1
+        at = at + 1
+        while (at < tokens.len && depth > 0) {
+          if (tokens[at].kind == Tok.TK_LPAREN) { depth = depth + 1 }
+          else if (tokens[at].kind == Tok.TK_RPAREN) { depth = depth - 1 }
+          at = at + 1
+        }
+      }
+      continue
+    }
+
+    const isLimit = nameId == wk.kwLimit || nameId == wk.kwLimitDu
+    const isPrefix = nameId == wk.kwPrefix || nameId == wk.kwPrefixDu
+    const isSuffix = nameId == wk.kwSuffix || nameId == wk.kwSuffixDu
+    const isIfEmpty = nameId == wk.kwIfEmpty || nameId == wk.kwIfEmptyDu
+
+    // Collect balanced `(...)` argument if present.
+    var hasParens = false
+    var argStart = at
+    var argEnd = at
+    if (at < tokens.len && tokens[at].kind == Tok.TK_LPAREN) {
+      hasParens = true
+      at = at + 1
+      argStart = at
+      var depth: usize = 0
+      var closed = false
+      while (at < tokens.len) {
+        if (tokens[at].kind == Tok.TK_LPAREN) {
+          depth = depth + 1
+        } else if (tokens[at].kind == Tok.TK_RPAREN) {
+          if (depth == 0) {
+            argEnd = at
+            at = at + 1
+            closed = true
+            break
+          }
+          depth = depth - 1
+        }
+        at = at + 1
+      }
+      if (!closed) {
+        res.hasSyntaxError = true
+        break
+      }
+    }
+
+    if (!isLimit && !isPrefix && !isSuffix && !isIfEmpty) {
+      res.hasUnknownParam = true
+      continue
+    }
+
+    if (!hasParens) {
+      res.hasSyntaxError = true
+      continue
+    }
+
+    const argSlice = tokens[argStart..argEnd]
+    if (isLimit) {
+      if (res.hasLimit) {
+        res.hasInvalidLimit = true
+      }
+      const ev = PpExpr.evalExpr(argSlice, text, idents, exprCfg)
+      if (ev.hasError) {
+        res.hasInvalidLimit = true
+      } else if (!ev.value.isUnsigned && ev.value.bits >= 9223372036854775808u64) {
+        // Negative `limit(...)` is a constraint violation (`PP-6`).
+        res.hasInvalidLimit = true
+      } else {
+        res.hasLimit = true
+        res.limitValue = ev.value.bits
+      }
+    } else if (isPrefix) {
+      res.hasPrefix = true
+      res.prefixTokens.clear()
+      res.prefixText.clear()
+      _ = try copyTokensTo(argSlice, text, &mut res.prefixTokens, &mut res.prefixText)
+    } else if (isSuffix) {
+      res.hasSuffix = true
+      res.suffixTokens.clear()
+      res.suffixText.clear()
+      _ = try copyTokensTo(argSlice, text, &mut res.suffixTokens, &mut res.suffixText)
+    } else if (isIfEmpty) {
+      res.hasIfEmpty = true
+      res.ifEmptyTokens.clear()
+      res.ifEmptyText.clear()
+      _ = try copyTokensTo(argSlice, text, &mut res.ifEmptyTokens, &mut res.ifEmptyText)
+    }
+  }
+
+  return .Ok(res)
+}
+
+test "c.embed EmbedPool, EmbedCursor, formatEmbedBytes, and parseEmbedParams" {
+  var a = testAlloc()
+  var idents = expectOk(IdentTable.new(a))
+  var pool = EmbedPool.new(a)
+  var raw: [4]u8 = { 0, 7, 42, 255 }
+  var rawSl: &[u8] = { .ptr = &raw[0], .len = 4 }
+  const rid = expectOk(pool.add(ContentHash.of(rawSl), rawSl, true, 3))
+  const runData = pool.runs.asSlice()[@cast<usize>(rid)].bytes.asBytes()
+  expectEqual(runData.len, 3usize)
+
+  var out = ByteBuf.new(a)
+  _ = expectOk(formatEmbedBytes(runData, &mut out))
+  expectStrEqual(out.asStr(), "0, 7, 42")
+
+  var cur = EmbedCursor.new(3)
+  expectEqual(cur.totalTokens(), 5usize)
+  expectFalse(cur.currentIsComma())
+  expectEqual(cur.currentByteIndex(), 0usize)
+  cur.advance()
+  expectTrue(cur.currentIsComma())
+  cur.advance()
+  expectEqual(cur.currentByteIndex(), 1usize)
+
+  // Parse `limit(3) prefix(99,) __suffix__(, 0) if_empty(1)`
+  var toks = Vec<PpToken>.new(a)
+  var pText = expectOk(ByteBuf.fromStr(a, "39901"))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_IDENT, .flags = 0, .pad = 0, .ident = idents.wellKnown.kwLimit, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_LPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_PP_NUMBER, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 1
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_RPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_IDENT, .flags = 0, .pad = 0, .ident = idents.wellKnown.kwPrefix, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_LPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_PP_NUMBER, .flags = 0, .pad = 0, .ident = 0, .textStart = 1, .textLen = 2
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_RPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_IDENT, .flags = 0, .pad = 0, .ident = idents.wellKnown.kwSuffixDu, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_LPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_PP_NUMBER, .flags = 0, .pad = 0, .ident = 0, .textStart = 3, .textLen = 1
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_RPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_IDENT, .flags = 0, .pad = 0, .ident = idents.wellKnown.kwIfEmpty, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_LPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_PP_NUMBER, .flags = 0, .pad = 0, .ident = 0, .textStart = 4, .textLen = 1
+  }))
+  _ = expectOk(toks.push(PpToken {
+    .kind = Tok.TK_RPAREN, .flags = 0, .pad = 0, .ident = 0, .textStart = 0, .textLen = 0
+  }))
+
+  const parsed = expectOk(parseEmbedParams(a, toks.asSlice(), pText.asBytes(), &idents, PpExprConfig.defaultC23()))
+  expectFalse(parsed.hasSyntaxError)
+  expectFalse(parsed.hasUnknownParam)
+  expectFalse(parsed.hasInvalidLimit)
+  expectTrue(parsed.hasLimit)
+  expectEqual(parsed.limitValue, 3u64)
+  expectTrue(parsed.hasPrefix)
+  expectEqual(parsed.prefixTokens.len(), 1usize)
+  expectStrEqual(parsed.prefixText.asStr(), "99")
+  expectTrue(parsed.hasSuffix)
+  expectTrue(parsed.hasIfEmpty)
+}

@@ -1,335 +1,62 @@
 #!/bin/sh
-# Installs silk, the Silk front door, with a stable or dev Silk release, or an explicitly selected
-# version.
-#
-#   curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
-#
-# Compiler releases are tagged `v<version>`, with one `silk-<version>-<target>.tar.gz` per target.
-# Auto selection prefers stable and uses dev only before a stable release exists.
-# SILK_CHANNEL=dev follows published dev snapshots; drafts and bootstrap seeds are excluded.
-# The archive's signature, the compiler's reported version and the embedded change snapshot are
-# checked before installing it as the toolchain `$SILK_HOME/toolchains/<version>` (`SILK_HOME` defaults to
-# `~/.silk`), and `settings.toml` makes it the default. The release's compiler is `bin/silkc`; its
-# `bin/silk`, the silk tool, is installed as `$SILK_HOME/bin/silk`, and runs the version a project's
-# `silk-version` pins inside it and the default outside. Other versions stay installed;
-# `silk use list` shows them. Releases from before the compiler was renamed `silkc` hold the
-# compiler as `bin/silk`, and `$SILK_HOME/bin/silk` links to it.
-# When minisign is installed, the archive's signature must verify against the release key below.
-# Downloads made by curl carry no macOS quarantine mark, so Gatekeeper lets the compiler run.
-#
-# Environment:
-#   SILK_HOME      toolchain home (default: ~/.silk)
-#   SILK_RELEASE   exact release tag, such as v0.1.0-dev.2+a1b2c3d4e5f6
-#   SILK_CHANNEL   auto (default), stable, or dev; SILK_RELEASE selects an exact version
-#   GITHUB_TOKEN   optional; raises the GitHub API rate limit
 set -eu
 
-repo=silk-lang/silk
-# The release signing key, also published as minisign.pub at the repository root.
-minisign_public_key=RWQefAo9Dbb8LrlLPaqWdRNlX5th2l7r+4WYhxRNbe5K5URDUht1XUDs
-silk_home=${SILK_HOME:-$HOME/.silk}
-release=${SILK_RELEASE:-}
-channel=${SILK_CHANNEL:-auto}
-
 fail() {
-  printf 'silk-install: %s\n' "$*" >&2
+  printf 'silk: %s\n' "$*" >&2
   exit 1
 }
 
-for tool in curl tar uname mktemp cmp ln awk; do
-  command -v "$tool" > /dev/null 2>&1 || fail "this installer needs $tool"
-done
-
-case "$channel" in
-  auto | stable | dev) ;;
-  *) fail "SILK_CHANNEL must be auto, stable, or dev" ;;
+channel=pinned
+case "$#:${1-}" in
+  0:) ;;
+  1:--latest) channel=latest ;;
+  2:--release) channel=explicit; id=$2 ;;
+  *) fail 'usage: sh install.sh [--latest | --release COUNT-HASH]' ;;
 esac
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
 
-# Progress looks like the silk tool's: a live bar on a terminal, then one row per finished step.
-# Rows use color only on a terminal, and never when NO_COLOR is set and not empty.
-live=
-if [ -t 2 ] && [ "${TERM:-}" != dumb ]; then live=1; fi
-color=
-if [ -t 1 ] && [ "${TERM:-}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then color=1; fi
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=linux-x86_64 ;;
+  Darwin-arm64) target=macos-arm64 ;;
+  *) fail 'supported platforms are Linux x86_64 and macOS arm64' ;;
+esac
 
-# row SUMMARY DETAIL writes the row of a finished step.
-row() {
-  if [ -n "$color" ]; then
-    printf '  \033[32m\342\234\223\033[0m %s\033[2m  %s\033[0m\n' "$1" "$2"
+base=${SILK_RELEASES:-https://releases.silklang.org}
+home=${SILK_HOME:-"$HOME/.silk"}
+mkdir -p "$home/bin" "$home/versions"
+tmp=$(mktemp -d "$home/.install.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+curl -fsSL "$base/releases.json" -o "$tmp/manifest"
+
+# The publisher writes each channel on its own line and compact target hashes.
+if [ "$channel" != explicit ]; then
+  id=$(sed -n "s/^  \"$channel\": \"\([^\"]*\)\",$/\1/p" "$tmp/manifest")
+  [ -n "$id" ] || fail "No $channel release yet. Try --latest or --release COUNT-HASH."
+fi
+case "$id" in
+  ''|*[!0-9a-f-]*) fail 'expected a release ID like 71-5a7d9716fc79' ;;
+esac
+hash=$(sed -n "s/.*\"$id\":{[^}]*\"$target\":\"\([0-9a-f]*\)\".*/\1/p" "$tmp/manifest")
+[ "${#hash}" = 64 ] || fail "Unknown release $id for $target"
+[ "$hash" = "${SILK_EXPECTED_SHA256:-$hash}" ] || fail "Unexpected archive hash for $id"
+
+dir="$home/versions/$id"
+if [ ! -x "$dir/bin/silk" ]; then
+  curl -fsSL "$base/$id/silk-$target.tar.gz" -o "$tmp/silk.tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp/silk.tar.gz")
   else
-    printf '  \342\234\223 %s  %s\n' "$1" "$2"
+    actual=$(shasum -a 256 "$tmp/silk.tar.gz")
   fi
-}
-
-# size BYTES writes BYTES in binary units, such as 67.6 MiB.
-size() {
-  awk -v b="$1" 'BEGIN {
-    split("B KiB MiB GiB", unit, " "); i = 1
-    while (b >= 1024 && i < 4) { b /= 1024; i++ }
-    if (i == 1) printf "%d %s", b, unit[i]; else printf "%.1f %s", b, unit[i]
-  }'
-}
-
-# seconds START writes the time since START, a `date +%s` value, such as 3s.
-seconds() {
-  printf '%ss' "$(($(date +%s) - $1))"
-}
-
-# api PATH OUTPUT writes the response body to OUTPUT. A 404 returns 4 so callers can tell a
-# missing release apart from every other failure, which must never switch channels.
-# Network and server errors are retried; a rate limit fails and says when it resets.
-api() {
-  request=1
-  while :; do
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-      status=$(curl -sS -D "$tmp/headers" -o "$2" -w '%{http_code}' \
-        -H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GITHUB_TOKEN" \
-        "https://api.github.com/repos/$repo/$1") || status=000
-    else
-      status=$(curl -sS -D "$tmp/headers" -o "$2" -w '%{http_code}' \
-        -H 'Accept: application/vnd.github+json' \
-        "https://api.github.com/repos/$repo/$1") || status=000
-    fi
-    case "$status" in
-      200) return 0 ;;
-      404) return 4 ;;
-      403 | 429)
-        rate_limited && fail_rate_limited
-        fail "GitHub release API returned HTTP $status for $1$(api_message "$2")"
-        ;;
-      000 | 5??)
-        if [ "$request" -ge 4 ]; then
-          [ "$status" != 000 ] || fail "cannot reach the GitHub release API"
-          fail "GitHub release API returned HTTP $status for $1; try again in a few minutes"
-        fi
-        sleep "$request"
-        request=$((request + 1))
-        ;;
-      *) fail "GitHub release API returned HTTP $status for $1$(api_message "$2")" ;;
-    esac
-  done
-}
-
-# GitHub reports both the primary limit (remaining 0) and secondary limits (retry-after).
-rate_limited() {
-  grep -Eiq '^x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$|^retry-after:' "$tmp/headers"
-}
-
-fail_rate_limited() {
-  reset=$(tr -d '\r' < "$tmp/headers" | sed -n 's/^[Xx]-[Rr]ate[Ll]imit-[Rr]eset:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-  retry_in=
-  if [ -n "$reset" ]; then
-    retry_in=$(( (reset - $(date +%s) + 59) / 60 ))
-    [ "$retry_in" -ge 1 ] || retry_in=1
-    retry_in=" for about $retry_in more minute$([ "$retry_in" = 1 ] || echo s)"
-  fi
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    fail "GitHub API rate limit reached for this GITHUB_TOKEN$retry_in; try again later"
-  fi
-  fail "GitHub API rate limit reached for unauthenticated requests from this network$retry_in; try again later, or set GITHUB_TOKEN to raise the limit"
-}
-
-# The "message" field of a GitHub error response, for error reports.
-api_message() {
-  message=$(tr -d '\r\n' < "$1" | sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-  [ -z "$message" ] || printf ': %s' "$message"
-}
-
-# Release listings carry every release's notes and assets, megabytes per page, so the newest dev
-# release is found from the tag names alone and only that release's metadata is fetched. A tag
-# with no published release (404) is skipped.
-select_dev() {
-  api "git/matching-refs/tags/v" "$tmp/tags.json" || fail "cannot list the release tags of $repo"
-  grep -Eo '"ref"[[:space:]]*:[[:space:]]*"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.[1-9][0-9]*\+[a-f0-9]{12}"' "$tmp/tags.json" |
-    cut -d'"' -f4 | cut -c12- > "$tmp/dev-tags" || true
-  # POSIX numeric keys order core and dev counter; no platform-specific sort -V.
-  LC_ALL=C sort -t. -k1,1nr -k2,2nr -k3,3nr -k4,4nr "$tmp/dev-tags" > "$tmp/sorted-dev-tags"
-  while IFS= read -r candidate; do
-    encoded=$(printf '%s' "$candidate" | sed 's/+/%2B/g')
-    if api "releases/tags/v$encoded" "$tmp/metadata.json"; then
-      if grep -Eq '"draft"[[:space:]]*:[[:space:]]*false' "$tmp/metadata.json" &&
-        grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*true' "$tmp/metadata.json"; then
-        release="v$candidate"
-        return 0
-      fi
-    else
-      [ "$?" = 4 ] || fail "cannot inspect dev release v$candidate"
-    fi
-  done < "$tmp/sorted-dev-tags"
-  fail "$repo has no published dev compiler release"
-}
-
-os=$(uname -s)
-arch=$(uname -m)
-case "$os" in
-  Darwin)
-    # A shell under Rosetta reports x86_64 on an Apple silicon Mac, which gets the arm64 build;
-    # only a real Intel Mac gets the Intel one.
-    if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2> /dev/null || echo 0)" = 1 ]; then
-      arch=arm64
-    fi
-    case "$arch" in
-      arm64 | aarch64) target=aarch64-apple-darwin ;;
-      x86_64) target=x86_64-apple-darwin ;;
-      *) fail "Silk has no build for macOS on $arch yet" ;;
-    esac
-    ;;
-  Linux)
-    case "$arch" in
-      x86_64 | amd64) target=x86_64-unknown-linux-gnu ;;
-      aarch64 | arm64) target=aarch64-unknown-linux-gnu ;;
-      *) fail "Silk has no build for Linux on $arch yet" ;;
-    esac
-    ;;
-  *) fail "Silk has no build for $os yet" ;;
-esac
-
-if [ -n "$release" ]; then
-  release_path=$(printf '%s' "$release" | sed 's/+/%2B/g')
-  api "releases/tags/$release_path" "$tmp/metadata.json" || fail "$repo has no release $release"
-elif [ "$channel" = dev ]; then
-  select_dev
-elif api releases/latest "$tmp/metadata.json"; then
-  release=$(grep -o '"tag_name": *"v[^"]*"' "$tmp/metadata.json" | cut -d'"' -f4) || true
-  [ -n "$release" ] || fail "the latest release is not a v<version> compiler release"
-  grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*false' "$tmp/metadata.json" ||
-    fail "the latest release is not stable"
-  core=${release%%+*}
-  case "$core" in *-*) fail "the latest release is not stable" ;; esac
-else
-  status=$?
-  [ "$status" = 4 ] && [ "$channel" = auto ] ||
-    fail "$repo has no stable compiler release yet; use SILK_CHANNEL=dev or SILK_RELEASE"
-  select_dev
+  [ "${actual%% *}" = "$hash" ] || fail 'archive checksum mismatch'
+  mkdir "$tmp/toolchain"
+  tar -xzf "$tmp/silk.tar.gz" -C "$tmp/toolchain"
+  [ -x "$tmp/toolchain/bin/silk" ] || fail 'missing compiler in archive'
+  mv "$tmp/toolchain" "$dir"
 fi
-grep -Eq '"draft"[[:space:]]*:[[:space:]]*false' "$tmp/metadata.json" ||
-  fail "draft releases cannot be installed"
-case "$release" in v[0-9]*) ;; *) fail "not a compiler release tag: $release" ;; esac
-reported_tag=$(grep -o '"tag_name": *"[^"]*"' "$tmp/metadata.json" | cut -d'"' -f4) || true
-[ "$reported_tag" = "$release" ] || fail "GitHub returned a different release tag"
-
-# The full version, including +commit metadata, names the archive and its top directory.
-release_path=$(printf '%s' "$release" | sed 's/+/%2B/g')
-version=${release#v}
-archive="silk-$version-$target.tar.gz"
-encoded_archive=$(printf '%s' "$archive" | sed 's/+/%2B/g')
-top=${archive%.tar.gz}
-url="https://github.com/$repo/releases/download/$release_path/$encoded_archive"
-
-printf 'Installing Silk %s for %s\n' "$version" "$target"
-# On a terminal curl draws its bar, which the row replaces; elsewhere only the row is written.
-if [ -n "$live" ]; then
-  downloaded=$(curl -fSL --progress-bar -w '%{size_download} %{time_total}' -o "$tmp/$archive" "$url") ||
-    fail "cannot download $url"
-  printf '\033[1A\033[2K' >&2
-else
-  downloaded=$(curl -fsSL -w '%{size_download} %{time_total}' -o "$tmp/$archive" "$url") ||
-    fail "cannot download $url"
-fi
-row "Downloaded $archive" "$(size "${downloaded%% *}")  $(awk -v t="${downloaded#* }" 'BEGIN { printf "%.1fs", t }')"
-if command -v minisign > /dev/null 2>&1; then
-  # A missing signature fails too: deleting it must not downgrade verification.
-  curl -fsSL -o "$tmp/$archive.minisig" "$url.minisig" ||
-    fail "cannot download the signature of $archive"
-  comment=$(minisign -V -P "$minisign_public_key" -m "$tmp/$archive" -x "$tmp/$archive.minisig" -Q) ||
-    fail "$archive is not signed by the Silk release key"
-  [ "$comment" = "silk $release $archive" ] ||
-    fail "the signature of $archive belongs to a different release or file: $comment"
-  row "Verified the minisign signature" ""
-else
-  printf '  minisign is not installed; skipping the signature check of %s\n' "$archive"
-fi
-mkdir "$tmp/unpacked"
-[ -z "$live" ] || printf '  Unpacking %s' "$archive" >&2
-unpacking=$(date +%s)
-tar -xzf "$tmp/$archive" -C "$tmp/unpacked" || fail "cannot unpack $archive"
-[ -z "$live" ] || printf '\r\033[2K' >&2
-row "Unpacked $archive" "$(seconds "$unpacking")"
-# The compiler is `bin/silkc`, beside the silk tool `bin/silk`; earlier releases hold only the
-# compiler, as `bin/silk`.
-compiler=bin/silkc
-[ -f "$tmp/unpacked/$top/$compiler" ] || compiler=bin/silk
-[ -f "$tmp/unpacked/$top/$compiler" ] && [ -d "$tmp/unpacked/$top/lib/silk/stdlib" ] ||
-  fail "$archive does not hold bin/silkc and lib/silk/stdlib"
-
-[ "$("$tmp/unpacked/$top/$compiler" --version)" = "silk v$version" ] ||
-  fail "the compiler does not report the requested version $version"
-[ -f "$tmp/unpacked/$top/lib/silk/changes-snapshot.toml" ] ||
-  fail "the compiler archive has no published change snapshot"
-curl -fsSL -o "$tmp/changes-snapshot.toml" \
-  "https://github.com/$repo/releases/download/$release_path/changes-snapshot.toml" ||
-  fail "cannot download the published change snapshot for $release"
-cmp -s "$tmp/changes-snapshot.toml" "$tmp/unpacked/$top/lib/silk/changes-snapshot.toml" ||
-  fail "the embedded change snapshot differs from the published release"
-
-# Stage beside the toolchains so the final rename stays on one file system. A reinstall replaces
-# the whole directory, so stale standard-library files go away.
-toolchains="$silk_home/toolchains"
-toolchain="$toolchains/$version"
-mkdir -p "$toolchains" "$silk_home/bin"
-staging="$toolchains/.install-$$"
-rm -rf "$staging"
-mv "$tmp/unpacked/$top" "$staging" || fail "cannot stage the toolchain in $toolchains"
-chmod 0755 "$staging/$compiler"
-# The toolchain keeps only the compiler; the tool moves to `$SILK_HOME/bin`.
-tool=
-if [ "$compiler" = bin/silkc ] && [ -f "$staging/bin/silk" ]; then
-  tool="$tmp/silk"
-  mv "$staging/bin/silk" "$tool" || fail "cannot stage the silk tool"
-  chmod 0755 "$tool"
-fi
-rm -rf "$toolchain"
-mv "$staging" "$toolchain" || fail "cannot move the toolchain into $toolchain"
-
-# The tool is a real file beside the store, staged and renamed into place so the name always holds
-# a whole program. Its first command runs the installed compiler, which checks that it forwards.
-# A release from before the rename has no tool; `bin/silk` links to its compiler instead. The
-# `bin/sew` an earlier release installed goes either way.
-if [ -n "$tool" ]; then
-  cp "$tool" "$silk_home/bin/.silk-$$" || fail "cannot copy silk to $silk_home/bin"
-  chmod 0755 "$silk_home/bin/.silk-$$"
-  [ "$(SILK_HOME="$silk_home" SILK_TOOLCHAIN="$version" "$silk_home/bin/.silk-$$" --version)" = "silk v$version" ] || {
-    rm -f "$silk_home/bin/.silk-$$"
-    fail "the silk tool does not run the installed compiler $version"
-  }
-  mv -f "$silk_home/bin/.silk-$$" "$silk_home/bin/silk" || fail "cannot install $silk_home/bin/silk"
-else
-  ln -sfn "$toolchain/$compiler" "$silk_home/bin/silk" || fail "cannot link $silk_home/bin/silk"
-fi
-rm -f "$silk_home/bin/sew"
-
-# Make the toolchain the default, keeping `auto-install`.
-auto_install=
-if [ -f "$silk_home/settings.toml" ] &&
-  grep -Eq '^[[:space:]]*auto-install[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$' "$silk_home/settings.toml"; then
-  auto_install='auto-install = true'
-fi
-{
-  printf '# Written by install.sh.\ndefault = "%s"\n' "$version"
-  [ -z "$auto_install" ] || printf '%s\n' "$auto_install"
-} > "$silk_home/settings.toml.$$"
-mv "$silk_home/settings.toml.$$" "$silk_home/settings.toml"
-
-printf '\nInstalled %s to %s\n' "$("$toolchain/$compiler" --version 2> /dev/null || echo silk)" "$toolchain"
-if [ -n "$tool" ]; then
-  printf 'It is the default Silk version. Installed the silk tool to %s/bin/silk.\n' "$silk_home"
-  printf 'silk runs each project with the Silk version it pins: silk build, silk test, silk run.\n'
-  printf 'Update the tool with: silk update self\n'
-else
-  printf 'It is the default toolchain; %s/bin/silk links to its compiler. This release has no silk tool.\n' "$silk_home"
-fi
-
+ln -sfn "../versions/$id/bin/silk" "$home/bin/silk"
+printf 'Installed Silk %s in %s/bin\n' "$id" "$home"
 case ":$PATH:" in
-  *":$silk_home/bin:"*) ;;
-  *)
-    case "${SHELL:-}" in
-      */zsh) rc='~/.zshrc' ;;
-      */bash) if [ "$os" = Darwin ]; then rc='~/.bash_profile'; else rc='~/.bashrc'; fi ;;
-      *) rc='your shell profile' ;;
-    esac
-    printf '\nAdd Silk to your PATH by adding this line to %s:\n\n' "$rc"
-    printf '  export PATH="%s/bin:$PATH"\n\n' "$silk_home"
-    ;;
+  *":$home/bin:"*) ;;
+  *) printf "export PATH=\"%s/bin:\$PATH\"\n" "$home" ;;
 esac

@@ -1,0 +1,4138 @@
+//! Fast Bitset NLL Borrow Checker — `TypedBody` -> `BorrowCfg` Lowering & Entrypoint
+//! (`lang.borrow_check.lower`).
+//!
+//! Lowers checked C23/Silk `TypedBody` trees directly into compact `BorrowCfg` basic blocks
+//! (zero SSA lowering) with O(1) trivial-function fast-path skipping, Phase 0 `#221`
+//! `if let`/`while let` + borrowed match scrutinees, Phase 0 `#227` `static const` local entry
+//! init & deref overwrite-drop tracking, `V0075` return-lifetime masks, `V0080` move-out-of-`Drop`,
+//! `V0081` `goto` across drop scopes, `V0082` partial-field borrow masks, `V0083` `strictUnsafe`,
+//! and `V0084` invalid ref checks.
+import lang.borrow_check.cfg {
+  BorrowCfg,
+  BorrowCheckResult,
+  BorrowFinding,
+  FieldOriginEdge,
+  LoanKind,
+  NO_BLOCK,
+  NO_FIELD,
+  REFERENT_FIELDS,
+  NO_PLACE,
+  ParamStoreEdge,
+  ProjKind,
+  bit64,
+  elapsedNs,
+}
+import lang.borrow_check.loans { solveBorrowCfgWithTiming }
+import lang.stmt {
+  DropPlan,
+  NO_LABEL,
+  NO_STMT,
+  StmtKind,
+  TypedBody,
+}
+import lang.type {
+  BorrowSigSummary as TypeBorrowSig,
+  LIFETIME_ELIDED,
+  LIFETIME_STATIC,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+  TypeNode,
+}
+import lang.typed_tree {
+  BinaryOpKind,
+  BuiltinKind,
+  EffectThunkKind,
+  ExprKind,
+  InitKind,
+  LambdaCapture,
+  LambdaRecord,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  Span,
+  StmtExprNodeKind,
+  TypedDecl,
+  UnaryOpKind,
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.num { ctz64 }
+import std.time { Instant }
+
+// =================================================================================================
+// 1. Type Classification & Trivial-Body Fast Path
+// =================================================================================================
+fn stripTypeWrappers(types: &TypeArena, ty: TypeId) -> TypeId {
+  if (!ty.isValid()) {
+    return ty
+  }
+  var cur = ty
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    var n = types.node(cur)
+    match n.kind {
+      TypeKind.Typedef
+        | TypeKind.Qualified
+        | TypeKind.Atomic
+        | TypeKind.Brand
+        | TypeKind.LifetimeApp => {
+        cur = n.inner
+      },
+      _ => {
+        break
+      },
+    }
+    steps = steps + 1
+  }
+  return cur
+}
+
+fn hasExplicitLifetimeApp(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) {
+    return false
+  }
+  var cur = ty
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    var n = types.node(cur)
+    match n.kind {
+      TypeKind.LifetimeApp => {
+        return true
+      },
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Brand => {
+        cur = n.inner
+      },
+      _ => {
+        return false
+      },
+    }
+    steps = steps + 1
+  }
+  return false
+}
+
+/// Extracts a single explicit lifetime index from a return type (`&'a T`, `&'a mut T`, `str<'a>`,
+/// `&'a [T]`), or `LIFETIME_ELIDED` if elided/static/multi-lifetime.
+fn primaryReturnLifetimeOf(types: &TypeArena, ty: TypeId) -> u16 {
+  if (!ty.isValid()) {
+    return LIFETIME_ELIDED
+  }
+  var cur = ty
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    var n = types.node(cur)
+    match n.kind {
+      TypeKind.Ref => {
+        return n.refLifetimeIdx
+      },
+      TypeKind.LifetimeApp => {
+        var lts = n.lifetimeArgs.asSlice()
+        if (lts.len == 1) {
+          return lts[0]
+        }
+        return LIFETIME_ELIDED
+      },
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Brand => {
+        cur = n.inner
+      },
+      _ => {
+        return LIFETIME_ELIDED
+      },
+    }
+    steps = steps + 1
+  }
+  return LIFETIME_ELIDED
+}
+
+/// Peels Typedef/Qualified/Atomic/Brand (stopping at Ref or LifetimeApp).
+fn unwrapToRefOrLifetimeApp(types: &TypeArena, ty: TypeId) -> TypeId {
+  var cur = ty
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    var n = types.node(cur)
+    match n.kind {
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Brand => {
+        cur = n.inner
+      },
+      _ => {
+        break
+      },
+    }
+    steps = steps + 1
+  }
+  return cur
+}
+
+fn isSliceFatPtrTypeBc(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return false
+  }
+  var n = types.node(u)
+  return n.kind == TypeKind.Tag && n.tag.isValid() && types.tagRecord(n.tag).isSliceFatPtr
+}
+
+fn refFieldMaskOf(types: &TypeArena, ty: TypeId) -> u64 {
+  var u = stripTypeWrappers(types, ty)
+  if (u.isValid() && types.node(u).kind == TypeKind.Ref) {
+    return types.node(u).refFieldMask
+  }
+  return 0
+}
+
+fn tagHasOwnDrop(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (u.isValid()) {
+    var n = types.node(u)
+    if (n.kind == TypeKind.Tag && n.tag.isValid()) {
+      return types.tagRecord(n.tag).hasOwnDropImpl
+    }
+  }
+  return false
+}
+
+// TypeArena.make reserves the first 51 IDs for builtin scalar kinds.
+const SCALAR_COUNT: u32 = 51
+
+/// During `B1`–`B4` compat mode (`strictUnsafe == false`), legacy raw-pointer/slice/effect/fn code
+/// in existing `ModuleCases`/`stdlib` (including structs like `JsonWriter { buf: []u8 }`) keeps
+/// working without false moves while checked `&mut T`, `&mut dyn`, `mut fn`, `owned`, and `hasDrop`
+/// types (and structs containing them) are ALWAYS strictly move-only!
+fn effectiveIsCopyRec(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32) -> bool {
+  if (!ty.isValid() || ty.index < SCALAR_COUNT || depth > 8) {
+    return true
+  }
+  var cur = ty
+  var hasLtApp = false
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    if (cur.index < SCALAR_COUNT) {
+      return true
+    }
+    var cn = types.node(cur)
+    match cn.kind {
+      TypeKind.Pointer | TypeKind.Function | TypeKind.BitInt | TypeKind.Scalar => { return true },
+      TypeKind.Ref => { return !cn.refIsMut },
+      TypeKind.LifetimeApp => {
+        hasLtApp = true
+        cur = cn.inner
+      },
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Brand => {
+        cur = cn.inner
+      },
+      _ => {
+        break
+      },
+    }
+    steps = steps + 1
+  }
+  if (!cur.isValid() || cur.index < SCALAR_COUNT) {
+    return true
+  }
+  if (steps == 16) {
+    if (types.isCopy(ty)) {
+      return true
+    }
+    if (strictUnsafe || types.hasDrop(ty)) {
+      return false
+    }
+  }
+  var n = types.node(cur)
+  match n.kind {
+    TypeKind.Scalar | TypeKind.BitInt | TypeKind.Pointer | TypeKind.Function => {
+      return true
+    },
+    TypeKind.Ref => {
+      return !n.refIsMut
+    },
+    TypeKind.Array => {
+      if (depth >= 8) {
+        return types.isCopy(cur) || (!strictUnsafe && !types.hasDrop(cur))
+      }
+      return effectiveIsCopyRec(types, n.inner, strictUnsafe, depth + 1)
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return true
+      }
+      var tr = types.tagRecord(n.tag)
+      if (tr.copyDropState == 2) {
+        if (tr.isCopyCached) {
+          return true
+        }
+        if (strictUnsafe || tr.hasDropCached) {
+          return false
+        }
+      }
+      if (
+        tr.isOwned
+        || tr.hasOwnDropImpl
+        || tr.isClosureMut
+        || (tr.isDynFatPtr && tr.dynIsRef && !tr.dynIsConst)
+      ) {
+        return false
+      }
+      if (tr.kind == TagKind.Enum && !tr.isTaggedEnum) {
+        return true
+      }
+      if (tr.isSliceFatPtr) {
+        return tr.sliceIsConst || (!strictUnsafe && !hasLtApp)
+      }
+      if (tr.isDynFatPtr) {
+        return tr.dynIsConst || !tr.dynIsRef
+      }
+      if (tr.isClosureFatPtr) {
+        return !tr.isClosureMut
+      }
+      if (tr.isEffectVal) {
+        return !strictUnsafe
+      }
+      if (tr.isStaticVec || tr.isStaticStr) {
+        if (strictUnsafe) {
+          return false
+        }
+      } else if (!tr.isComplete) {
+        return true
+      }
+      if (depth >= 8) {
+        return types.isCopy(cur) || (!strictUnsafe && !types.hasDrop(cur))
+      }
+      if (tr.isTaggedEnum) {
+        var vars = tr.variants.asSlice()
+        var vi: usize = 0
+        while (vi < vars.len) {
+          var v = &vars[vi]
+          if (v.payloadTy.isValid() && !effectiveIsCopyRec(types, v.payloadTy, strictUnsafe, depth + 1)) {
+            return false
+          }
+          vi = vi + 1
+        }
+        return true
+      }
+      var fields = tr.fields.asSlice()
+      var fi: usize = 0
+      while (fi < fields.len) {
+        var f = &fields[fi]
+        if (f.ty.index >= SCALAR_COUNT && f.ty.isValid() && !effectiveIsCopyRec(types, f.ty, strictUnsafe, depth + 1)) {
+          return false
+        }
+        fi = fi + 1
+      }
+      return true
+    },
+    _ => {
+      return false
+    },
+  }
+}
+
+fn effectiveIsCopy(types: &TypeArena, ty: TypeId, strictUnsafe: bool) -> bool {
+  return effectiveIsCopyRec(types, ty, strictUnsafe, 0)
+}
+
+// An owned value needs move and drop checks even when it carries no loans.
+// In origin-only mode look through ownership to the actual payload, keeping
+// the conservative answer for opaque or deeply nested types.
+fn needsTracking(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32, originOnly: bool) -> bool {
+  if (!ty.isValid() || ty.index < SCALAR_COUNT || depth > 8) {
+    return false
+  }
+  var cur = ty
+  var steps: u32 = 0
+  while (cur.isValid() && steps < 16) {
+    if (cur.index < SCALAR_COUNT) {
+      return false
+    }
+    var cn = types.node(cur)
+    match cn.kind {
+      TypeKind.Pointer | TypeKind.Function | TypeKind.BitInt | TypeKind.Scalar => { return false },
+      TypeKind.Ref => { return true },
+      TypeKind.LifetimeApp => {
+        return true
+      },
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Brand => {
+        cur = cn.inner
+      },
+      _ => {
+        break
+      },
+    }
+    steps = steps + 1
+  }
+  if (!cur.isValid() || cur.index < SCALAR_COUNT) {
+    return false
+  }
+  if (steps == 16 && (originOnly || types.hasDrop(ty) || !effectiveIsCopy(types, ty, strictUnsafe))) {
+    return true
+  }
+  var n = types.node(cur)
+  match n.kind {
+    TypeKind.Scalar | TypeKind.BitInt | TypeKind.Pointer | TypeKind.Function => {
+      return false
+    },
+    TypeKind.Ref => {
+      return true
+    },
+    TypeKind.Array => {
+      if (depth >= 8) {
+        return originOnly || types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe)
+      }
+      return needsTracking(types, n.inner, strictUnsafe, depth + 1, originOnly)
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return false
+      }
+      var tr = types.tagRecord(n.tag)
+      if (originOnly && !tr.isComplete) return true
+        if (tr.lifetimeParamCount > 0 || (!originOnly && (tr.isOwned || tr.hasOwnDropImpl))) {
+        return true
+      }
+      if (tr.isDynFatPtr) {
+        return tr.dynIsRef || strictUnsafe
+      }
+      if (tr.isClosureFatPtr) {
+        return tr.isClosureMut || strictUnsafe
+      }
+      if (tr.isEffectVal) {
+        return strictUnsafe
+      }
+      if (strictUnsafe && (tr.isStaticVec || tr.isStaticStr)) {
+        return true
+      }
+      if (tr.isSliceFatPtr) {
+        return strictUnsafe || needsTracking(types, tr.sliceElemTy, strictUnsafe, depth + 1, originOnly)
+      }
+      if (tr.kind == TagKind.Enum && !tr.isTaggedEnum) {
+        return false
+      }
+      if (!originOnly && tr.copyDropState == 2 && tr.hasDropCached) {
+        return true
+      }
+      if (depth >= 8) {
+        return originOnly || types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe)
+      }
+      if (tr.isTaggedEnum) {
+        var vars = tr.variants.asSlice()
+        var vi: usize = 0
+        while (vi < vars.len) {
+          var v = &vars[vi]
+          if (v.payloadTy.isValid() && needsTracking(types, v.payloadTy, strictUnsafe, depth + 1, originOnly)) {
+            return true
+          }
+          vi = vi + 1
+        }
+        return false
+      }
+      var fields = tr.fields.asSlice()
+      var fi: usize = 0
+      while (fi < fields.len) {
+        var f = &fields[fi]
+        if (f.ty.index >= SCALAR_COUNT && needsTracking(types, f.ty, strictUnsafe, depth + 1, originOnly)) {
+          return true
+        }
+        fi = fi + 1
+      }
+      return false
+    },
+    _ => {
+      return false
+    },
+  }
+}
+
+/// Returns `true` iff `ty` carries checked references, lifetimes, ownership/Drop semantics, or
+/// (when `strictUnsafe == true`) slices/closures/effects requiring borrow checking.
+pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32) -> bool {
+  return needsTracking(types, ty, strictUnsafe, depth, false)
+}
+
+/// Returns `true` iff `ty` is a shared checked reference (`&T`), `const` slice (`&[T]`/`[]const T`/
+/// `str`), or `&dyn` / `*const dyn` fat pointer.
+fn isSharedRefLikeType(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return false
+  }
+  var n = types.node(u)
+  match n.kind {
+    TypeKind.Ref => {
+      return !n.refIsMut
+    },
+    TypeKind.Pointer => {
+      if (!n.inner.isValid()) {
+        return false
+      }
+      return types.topQuals(n.inner).isConst()
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return false
+      }
+      var tr = types.tagRecord(n.tag)
+      if (tr.isSliceFatPtr) {
+        return tr.sliceIsConst
+      }
+      if (tr.isDynFatPtr) {
+        return tr.dynIsConst
+      }
+      return false
+    },
+    _ => {
+      return false
+    },
+  }
+}
+
+fn isCheckedMutRefLike(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return false
+  }
+  var n = types.node(u)
+  match n.kind {
+    TypeKind.Ref => {
+      return n.refIsMut
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return false
+      }
+      var tr = types.tagRecord(n.tag)
+      return (tr.isDynFatPtr && tr.dynIsRef && !tr.dynIsConst)
+      || (tr.isSliceFatPtr && !tr.sliceIsConst)
+    },
+    _ => {
+      return false
+    },
+  }
+}
+
+/// Returns `true` iff `ty` is any checked ref (`&T`/`&mut T`), checked `&dyn`/`&mut dyn`, or
+/// checked slice (`[]T`/`[]const T`/`str`) eligible for auto-reborrow.
+fn isAnyCheckedRefOrSliceOrDyn(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return false
+  }
+  var n = types.node(u)
+  match n.kind {
+    TypeKind.Ref => {
+      return true
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return false
+      }
+      var tr = types.tagRecord(n.tag)
+      return (tr.isDynFatPtr && tr.dynIsRef) || tr.isSliceFatPtr
+    },
+    _ => {
+      return false
+    },
+  }
+}
+
+/// Conservative byte-size upper bound for inline 8-byte `move` closure env detection (matching
+/// `LowerSsa.isInlineClosureEnv`: returns `<= 8` only when all fields are scalars/ptrs/refs
+/// fitting in 8 bytes).
+fn estimateInlineEnvBytes(types: &TypeArena, ty: TypeId, depth: u32) -> u64 {
+  if (!ty.isValid() || depth > 4) {
+    return 1024
+  }
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return 1024
+  }
+  var n = types.node(u)
+  match n.kind {
+    TypeKind.Pointer | TypeKind.Ref => {
+      return 8
+    },
+    TypeKind.Scalar => {
+      return 8
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return 1024
+      }
+      var tr = types.tagRecord(n.tag)
+      if (
+        tr.isDynFatPtr
+        || tr.isSliceFatPtr
+        || tr.isClosureFatPtr
+        || tr.isEffectVal
+        || tr.isTaggedEnum
+      ) {
+        return 16
+      }
+      if (tr.kind == TagKind.Enum) {
+        return 4
+      }
+      if (tr.kind == TagKind.Struct) {
+        var fields = tr.fields.asSlice()
+        if (fields.len == 0) {
+          return 0
+        }
+        if (fields.len > 1) {
+          return 16
+        }
+        return estimateInlineEnvBytes(types, fields[0].ty, depth + 1)
+      }
+      return 1024
+    },
+    _ => {
+      return 1024
+    },
+  }
+}
+
+/// Mirrors `LowerSsa.isInlineClosureEnv`: `true` iff every capture is `byValue && !isMutated`,
+/// `!types.hasDrop(lam.envTy)`, and the packed env fits inline in one 8-byte pointer word.
+fn isInlineMoveClosureEnv(lam: &LambdaRecord, types: &TypeArena) -> bool {
+  var caps = lam.captures.asSlice()
+  if (caps.len == 0 || !lam.envTy.isValid()) {
+    return false
+  }
+  var ci: usize = 0
+  while (ci < caps.len) {
+    if (!caps[ci].byValue || caps[ci].isMutated) {
+      return false
+    }
+    ci = ci + 1
+  }
+  if (types.hasDrop(lam.envTy)) {
+    return false
+  }
+  return estimateInlineEnvBytes(types, lam.envTy, 0) <= 8
+}
+
+fn isRawPointerType(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  return u.isValid() && types.node(u).kind == TypeKind.Pointer
+}
+
+fn isUnionType(types: &TypeArena, ty: TypeId) -> bool {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return false
+  }
+  var n = types.node(u)
+  if (n.kind == TypeKind.Tag && n.tag.isValid()) {
+    var tr = types.tagRecord(n.tag)
+    return tr.kind == TagKind.Union && !tr.isTaggedEnum
+  }
+  return false
+}
+
+fn structFieldCount(types: &TypeArena, ty: TypeId) -> u32 {
+  var u = stripTypeWrappers(types, ty)
+  if (!u.isValid()) {
+    return 0
+  }
+  var n = types.node(u)
+  if (n.kind == TypeKind.Tag && n.tag.isValid()) {
+    var tr = types.tagRecord(n.tag)
+    if (
+      tr.kind == TagKind.Struct
+      && !tr.isTaggedEnum
+      && !tr.isDynFatPtr
+      && !tr.isClosureFatPtr
+      && !tr.isEffectVal
+      && !tr.isSliceFatPtr
+    ) {
+      return @cast<u32>(tr.fields.len())
+    }
+  }
+  return 0
+}
+
+fn derefPointeeType(types: &TypeArena, ptrOrRefTy: TypeId) -> TypeId {
+  var u = stripTypeWrappers(types, ptrOrRefTy)
+  if (!u.isValid()) {
+    return TypeId.invalid()
+  }
+  var n = types.node(u)
+  if (n.kind == TypeKind.Ref || n.kind == TypeKind.Pointer) {
+    return n.inner
+  }
+  return TypeId.invalid()
+}
+
+// Negative results are valid only for this body scan, at depth zero with
+// a fixed arena and safety mode. Builtins bypass the cache, so zero is empty.
+fn needsCheckOnce(types: &TypeArena, ty: TypeId, strictUnsafe: bool, clear: &mut [16]u32) -> bool {
+  if (ty.index < SCALAR_COUNT) { return false }
+  const slot = @cast<usize>(ty.index & 15u32)
+  if (clear[slot] == ty.index) { return false }
+  if (typeNeedsBorrowCheck(types, ty, strictUnsafe, 0)) { return true }
+  clear[slot] = ty.index
+  return false
+}
+
+/// Trivial-function fast path: returns `true` when `body` has ZERO checked borrows/refs/
+/// move-only/Drop locals (and in `strictUnsafe` mode, zero closures/effects/slices/dyn), allowing
+/// `BorrowCfg` construction and all 3 solver passes to be skipped completely.
+pub fn isTrivialTypedBody(body: &TypedBody, types: &TypeArena, strictUnsafe: bool) -> bool {
+  if (strictUnsafe) {
+    if (
+      body.typed.lambdas.len() > 0
+      || body.typed.closurePacks.len() > 0
+      || body.typed.closureCalls.len() > 0
+      || body.typed.effectThunks.len() > 0
+      || body.typed.effectRuns.len() > 0
+      || body.typed.effectCombs.len() > 0
+      || body.typed.dynPacks.len() > 0
+      || body.typed.dynCalls.len() > 0
+      || body.typed.serviceGets.len() > 0
+    ) {
+      return false
+    }
+  }
+  var clear: [16]u32 = {}
+  if (needsCheckOnce(types, body.returnTy, strictUnsafe, &mut clear)) {
+    return false
+  }
+  var locals = body.localDecls.asSlice()
+  var li: usize = 0
+  while (li < locals.len) {
+    var ld = &locals[li]
+    if (strictUnsafe && !ld.isParam && !ld.isStaticLocal && !ld.isExtern && ld.initId == NO_INIT) {
+      return false
+    }
+    if (needsCheckOnce(types, ld.ty, strictUnsafe, &mut clear)) {
+      return false
+    }
+    li = li + 1
+  }
+  var exprs = body.typed.exprs.asSlice()
+  var ei: usize = 0
+  while (ei < exprs.len) {
+    var ex = &exprs[ei]
+    match ex.kind {
+      ExprKind.UnaryOp => {
+        if (
+          ex.unaryOp == UnaryOpKind.BorrowShared
+          || ex.unaryOp == UnaryOpKind.BorrowMut
+          || ex.unaryOp == UnaryOpKind.Move
+        ) {
+          return false
+        }
+        if (strictUnsafe && (ex.unaryOp == UnaryOpKind.AddrOf || ex.unaryOp == UnaryOpKind.Deref)) {
+          return false
+        }
+      },
+      ExprKind.ClosureAlloc
+        | ExprKind.EffectAlloc
+        | ExprKind.DropInPlace
+        | ExprKind.EffectInterrupt => {
+        return false
+      },
+      ExprKind.SlicePack | ExprKind.SliceRange => {
+        if (strictUnsafe) {
+          return false
+        }
+      },
+      _ => {},
+    }
+    if (needsCheckOnce(types, ex.ty, strictUnsafe, &mut clear)) {
+      return false
+    }
+    ei = ei + 1
+  }
+  return true
+}
+
+// =================================================================================================
+// 2. BodyCfgLowerer State & Scope / Label Helpers
+// =================================================================================================
+struct ActiveDropInfo {
+  count: u32,
+  lastPlace: u32,
+}
+
+struct LoopTarget {
+  breakBlock: u32,
+  continueBlock: u32,
+  scopeDepth: usize,
+}
+
+struct LabelTarget {
+  labelId: u32,
+  blockId: u32,
+  defined: bool,
+  dropDepth: u32,
+  lastDropPlace: u32,
+  span: Span,
+}
+
+struct GotoSite {
+  labelId: u32,
+  blockId: u32,
+  dropDepth: u32,
+  lastDropPlace: u32,
+  span: Span,
+}
+
+struct SynthLocalMap {
+  declId: u32,
+  placeId: u32,
+}
+
+owned struct BodyCfgLowerer {
+  alloc: AllocRef,
+  cfg: BorrowCfg,
+  strictUnsafe: bool,
+  curBlock: u32,
+  terminated: bool,
+  scopeLocals: Vec<u32>,
+  scopeStarts: Vec<usize>,
+  loopStack: Vec<LoopTarget>,
+  labels: Vec<LabelTarget>,
+  gotos: Vec<GotoSite>,
+  synthLocals: Vec<SynthLocalMap>,
+  pureSigIdx: u32,
+}
+
+fn collectCalleeMutMask(fnNode: &TypeNode, types: &TypeArena) -> u64 {
+  var mutMask: u64 = 0
+  var ps = fnNode.params.asSlice()
+  var pi: usize = 0
+  while (pi < ps.len && pi < 64) {
+    if (isCheckedMutRefLike(types, ps[pi])) {
+      mutMask = mutMask | bit64(@cast<u32>(pi))
+    }
+    pi = pi + 1
+  }
+  return mutMask
+}
+
+/// Returns whether `ty` names at least one lifetime and every one of them is `'static`.
+/// Such a value borrows from no parameter and from no local.
+fn typeIsStaticOnlyBorrow(types: &TypeArena, ty: TypeId) -> bool {
+  return types.lifetimeStaticness(ty) == 1
+}
+
+// A payload bound by value whose type is a plain `str` / `[]const T` (no lifetime
+// argument) is unchecked inside a tag, like a struct field of that type: reading
+// `w.v` carries no loan from `w`, so binding `.A(v)` carries none from the
+// scrutinee either. Generic instances erase lifetimes, so `Option<str<'static>>`
+// reaches a generic body as `Option<str>` and its payload looks like this too.
+fn isUncheckedPayloadSlice(types: &TypeArena, ty: TypeId) -> bool {
+  var cur = ty
+  for (var steps: u32 = 0; steps < 16 && cur.isValid() && cur.index >= SCALAR_COUNT; steps++) {
+    var n = types.node(cur)
+    match n.kind {
+      TypeKind.Typedef | TypeKind.Qualified | TypeKind.Brand => { cur = n.inner },
+      TypeKind.Tag => {
+        if (!n.tag.isValid()) return false
+          var rec = types.tagRecord(n.tag)
+        return rec.isSliceFatPtr && rec.sliceIsConst
+          && !needsTracking(types, rec.sliceElemTy, true, 1, true)
+      },
+      _ => { return false },
+    }
+  }
+  return false
+}
+
+fn typeHasLifetimes(types: &TypeArena, ty: TypeId) -> bool {
+  var lts: [16]u16 = { 0 }
+  var n: usize = 0
+  types.collectTypeLifetimes(ty, false, &mut lts, &mut n)
+  return n != 0
+}
+
+// A `'static` value can stand in for a shorter lifetime only where that
+// lifetime is covariant. A mutable location holding a borrow is invariant:
+// shortening it would let a short-lived reference be written through it.
+fn staticBorrowIsCovariant(types: &TypeArena, ty: TypeId, depth: u32) -> bool {
+  if (!ty.isValid() || ty.index < SCALAR_COUNT || depth > 8) {
+    return true
+  }
+  const n = types.node(types.lvalueConvert(ty))
+  match n.kind {
+    TypeKind.Ref => {
+      if (n.refIsMut && typeHasLifetimes(types, n.inner)) {
+        return false
+      }
+      return staticBorrowIsCovariant(types, n.inner, depth + 1)
+    },
+    TypeKind.LifetimeApp | TypeKind.Brand | TypeKind.Typedef | TypeKind.Qualified | TypeKind.Atomic | TypeKind.Array => {
+      return staticBorrowIsCovariant(types, n.inner, depth + 1)
+    },
+    TypeKind.Tag => {
+      if (!n.tag.isValid()) {
+        return true
+      }
+      const rec = types.tagRecord(n.tag)
+      if (rec.isSliceFatPtr) {
+        if (!rec.sliceIsConst && typeHasLifetimes(types, rec.sliceElemTy)) {
+          return false
+        }
+        return staticBorrowIsCovariant(types, rec.sliceElemTy, depth + 1)
+      }
+      if (rec.isTaggedEnum) {
+        const vars = rec.variants.asSlice()
+        for (var i: usize = 0; i < vars.len; i++) {
+          if (vars[i].payloadTy.isValid() && !staticBorrowIsCovariant(types, vars[i].payloadTy, depth + 1)) {
+            return false
+          }
+        }
+        return true
+      }
+      const fields = rec.fields.asSlice()
+      for (var i: usize = 0; i < fields.len; i++) {
+        if (!staticBorrowIsCovariant(types, fields[i].ty, depth + 1)) {
+          return false
+        }
+      }
+      return true
+    },
+    _ => {
+      return true
+    },
+  }
+}
+
+fn collectCalleeStaticMask(fnNode: &TypeNode, types: &TypeArena) -> u64 {
+  var mask: u64 = 0
+  var ps = fnNode.params.asSlice()
+  var pi: usize = 0
+  while (pi < ps.len && pi < 64) {
+    if (typeIsStaticOnlyBorrow(types, ps[pi])) {
+      mask = mask | bit64(@cast<u32>(pi))
+    }
+    pi = pi + 1
+  }
+  return mask
+}
+
+fn containsLifetime(lts: &[u16], lt: u16) -> bool {
+  for (var i: usize = 0; i < lts.len; i++) {
+    if (lts[i] == lt) { return true }
+  }
+  return false
+}
+
+/// Whether `lt` reaches a call result through the referent of parameter type `pTy`, not through
+/// the reference itself: `&mut Store<'a>` holds `'a` values, and its own loan is shorter.
+fn lifetimeOnlyInReferent(types: &TypeArena, pTy: TypeId, lt: u16) -> bool {
+  if (lt == LIFETIME_ELIDED || lt == LIFETIME_STATIC) { return false }
+  var pTop = unwrapToRefOrLifetimeApp(types, pTy)
+  if (!pTop.isValid() || types.node(pTop).kind != TypeKind.Ref || types.node(pTop).refLifetimeIdx == lt) {
+    return false
+  }
+  var inner = unwrapToRefOrLifetimeApp(types, types.node(pTop).inner)
+  return inner.isValid() && types.node(inner).kind == TypeKind.LifetimeApp
+    && containsLifetime(types.node(inner).lifetimeArgs.asSlice(), lt)
+}
+
+fn collectCalleeReturnFieldEdges(
+  bsig: TypeBorrowSig,
+  retTy: TypeId,
+  params: &[TypeId],
+  types: &TypeArena,
+  fEdges: &mut Vec<FieldOriginEdge>,
+) -> Result<bool, AllocError> {
+  if (bsig.retSlotCount == 0) {
+    return .Ok(false)
+  }
+  var retU = stripTypeWrappers(types, retTy)
+  if (!retU.isValid()) {
+    return .Ok(false)
+  }
+  var rNode = types.node(retU)
+  if (rNode.kind != TypeKind.Tag || !rNode.tag.isValid()) {
+    return .Ok(false)
+  }
+  var rTag = types.tagRecord(rNode.tag)
+  var flps = rTag.fieldLifetimeParams.asSlice()
+  if (rTag.lifetimeParamCount == 0 || flps.len == 0) {
+    return .Ok(false)
+  }
+  var retApp = unwrapToRefOrLifetimeApp(types, retTy)
+  var noLts: [0]u16 = {}
+  var retLts: &[u16] = noLts[..]
+  if (retApp.isValid() && types.node(retApp).kind == TypeKind.LifetimeApp) {
+    retLts = types.node(retApp).lifetimeArgs.asSlice()
+  }
+  var fi: usize = 0
+  while (fi < flps.len) {
+    var lt = flps[fi]
+    if (lt != LIFETIME_STATIC && lt != LIFETIME_ELIDED && @cast<u32>(lt) < @cast<u32>(bsig.retSlotCount)) {
+      const actualLt = (@cast<usize>(lt) < retLts.len) ? retLts[@cast<usize>(lt)] : LIFETIME_ELIDED
+      var sm = bsig.retSlotMaskAt(@cast<u8>(lt))
+      while (sm != 0) {
+        var pIdx = ctz64(sm)
+        sm = sm & (sm - 1)
+        const viaReferent = pIdx < params.len && lifetimeOnlyInReferent(types, params[pIdx], actualLt)
+        try fEdges.push(
+          FieldOriginEdge {
+          .dstFieldIdx = @cast<u32>(fi),
+          .srcParamIdx = @cast<u16>(pIdx),
+          .srcFieldIdx = viaReferent ? REFERENT_FIELDS : NO_FIELD,
+        }
+        )
+      }
+    }
+    fi = fi + 1
+  }
+  return .Ok(fEdges.len() > 0)
+}
+
+fn collectCalleeProjectedFieldEdges(
+  fnNode: &TypeNode,
+  types: &TypeArena,
+  fEdges: &mut Vec<FieldOriginEdge>,
+  retOriginMask: &mut u64,
+) -> Result<bool, AllocError> {
+  // Multi-lifetime struct projection (`#42` #3): e.g.
+  // `extractCfg<'cfg, 'req>(ctx: &RequestCtx<'cfg, 'req>) -> &'cfg i32`.
+  // When `retLt` matches a lifetime arg `k` inside param `i`'s `LifetimeApp(Tag, paramLts)` (and
+  // NOT the outer `&ctx` ref lifetime), emit `FieldOriginEdge { NO_FIELD, i, fi }` for fields
+  // bound to `k` and clear bit `i` from `retOriginMask` so `&ctx` is NOT conflated with `ctx.cfg`!
+  var retLt = primaryReturnLifetimeOf(types, fnNode.inner)
+  if (retLt == LIFETIME_ELIDED || retLt == LIFETIME_STATIC || fEdges.len() > 0) {
+    return .Ok(true)
+  }
+  var ps = fnNode.params.asSlice()
+  var pki: usize = 0
+  while (pki < ps.len && pki < 64) {
+    var pTop = unwrapToRefOrLifetimeApp(types, ps[pki])
+    if (pTop.isValid()) {
+      var outerLt: u16 = LIFETIME_ELIDED
+      var innerApp = pTop
+      var pTopNode = types.node(pTop)
+      if (pTopNode.kind == TypeKind.Ref) {
+        outerLt = pTopNode.refLifetimeIdx
+        innerApp = unwrapToRefOrLifetimeApp(types, pTopNode.inner)
+      }
+      if (outerLt != retLt && innerApp.isValid() && types.node(innerApp).kind == TypeKind.LifetimeApp) {
+        var appNode = types.node(innerApp)
+        var paramLts = appNode.lifetimeArgs.asSlice()
+        var pTagTy = stripTypeWrappers(types, appNode.inner)
+        if (paramLts.len > 0 && pTagTy.isValid()) {
+          var pTagNode = types.node(pTagTy)
+          if (pTagNode.kind == TypeKind.Tag && pTagNode.tag.isValid()) {
+            var pTag = types.tagRecord(pTagNode.tag)
+            var flps = pTag.fieldLifetimeParams.asSlice()
+            var matchedAny = false
+            var fi: usize = 0
+            while (fi < flps.len) {
+              var fLt = flps[fi]
+              if (fLt != LIFETIME_ELIDED && fLt != LIFETIME_STATIC && @cast<usize>(fLt) < paramLts.len) {
+                if (paramLts[@cast<usize>(fLt)] == retLt) {
+                  try fEdges.push(
+                    FieldOriginEdge {
+                    .dstFieldIdx = NO_FIELD,
+                    .srcParamIdx = @cast<u16>(pki),
+                    .srcFieldIdx = @cast<u32>(fi),
+                  }
+                  )
+                  matchedAny = true
+                }
+              }
+              fi = fi + 1
+            }
+            // No field records the lifetime (`items: [2]Holder<'a>`). The result still holds
+            // only what the referent holds, not the loan of `&mut self` that reaches it.
+            if (!matchedAny && pTopNode.kind == TypeKind.Ref && containsLifetime(paramLts, retLt)) {
+              try fEdges.push(
+                FieldOriginEdge {
+                .dstFieldIdx = NO_FIELD,
+                .srcParamIdx = @cast<u16>(pki),
+                .srcFieldIdx = REFERENT_FIELDS,
+              }
+              )
+              matchedAny = true
+            }
+            if (matchedAny) {
+              *retOriginMask = *retOriginMask & ~bit64(@cast<u32>(pki))
+            }
+          }
+        }
+      }
+    }
+    pki = pki + 1
+  }
+  return .Ok(true)
+}
+
+impl BodyCfgLowerer {
+  fn make(a: AllocRef, strictUnsafe: bool) -> Result<BodyCfgLowerer, AllocError> {
+    var cfg = BorrowCfg.make(a)
+    var entry = try cfg.newBlock()
+    cfg.entryBlock = entry
+    var noStore: &[ParamStoreEdge] = { .ptr = nullptr, .len = 0 }
+    var noField: &[FieldOriginEdge] = { .ptr = nullptr, .len = 0 }
+    var pureSig = try cfg.addSig(0, 0, 0, 0, noStore, noField)
+    return .Ok(
+      BodyCfgLowerer {
+      .alloc = a,
+      .cfg = cfg,
+      .strictUnsafe = strictUnsafe,
+      .curBlock = entry,
+      .terminated = false,
+      .scopeLocals = Vec<u32>.new(a),
+      .scopeStarts = Vec<usize>.new(a),
+      .loopStack = Vec<LoopTarget>.new(a),
+      .labels = Vec<LabelTarget>.new(a),
+      .gotos = Vec<GotoSite>.new(a),
+      .synthLocals = Vec<SynthLocalMap>.new(a),
+      .pureSigIdx = pureSig,
+    }
+    )
+  }
+
+  fn activeDropInfo(self: &Self) -> ActiveDropInfo {
+    var locs = self.scopeLocals.asSlice()
+    var places = self.cfg.places.asSlice()
+    var cnt: u32 = 0
+    var last: u32 = NO_PLACE
+    var i: usize = 0
+    while (i < locs.len) {
+      var pid = locs[i]
+      if (@cast<usize>(pid) < places.len && places[@cast<usize>(pid)].hasDrop) {
+        cnt = cnt + 1
+        last = pid
+      }
+      i = i + 1
+    }
+    return ActiveDropInfo { .count = cnt, .lastPlace = last }
+  }
+
+  fn pushScope(self: &mut Self) -> Result<bool, AllocError> {
+    try self.scopeStarts.push(self.scopeLocals.len())
+    return .Ok(true)
+  }
+
+  fn popScope(self: &mut Self, span: Span) -> Result<bool, AllocError> {
+    var start: usize = 0
+    if let .Some(v) = self.scopeStarts.pop() {
+      start = v
+    } else {
+      return .Ok(true)
+    }
+    while (self.scopeLocals.len() > start) {
+      if let .Some(pid) = self.scopeLocals.pop() {
+        if (!self.terminated) {
+          _ = try self.cfg.emitStorageDead(self.curBlock, pid, span)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn emitUnwindToDepth(self: &mut Self, targetDepth: usize, span: Span) -> Result<bool, AllocError> {
+    if (self.terminated) {
+      return .Ok(true)
+    }
+    var startIdx: usize = self.scopeLocals.len()
+    if (targetDepth < self.scopeStarts.len()) {
+      startIdx = self.scopeStarts.asSlice()[targetDepth]
+    }
+    var i: usize = self.scopeLocals.len()
+    while (i > startIdx) {
+      i = i - 1
+      var pid = self.scopeLocals.asSlice()[i]
+      _ = try self.cfg.emitStorageDead(self.curBlock, pid, span)
+    }
+    return .Ok(true)
+  }
+
+  fn getOrMakeLabelBlock(self: &mut Self, labelId: u32) -> Result<u32, AllocError> {
+    {
+      var ls = self.labels.asSlice()
+      var i: usize = 0
+      while (i < ls.len) {
+        if (ls[i].labelId == labelId) {
+          return .Ok(ls[i].blockId)
+        }
+        i = i + 1
+      }
+    }
+    var blk = try self.cfg.newBlock()
+    try self.labels.push(
+      LabelTarget {
+      .labelId = labelId,
+      .blockId = blk,
+      .defined = false,
+      .dropDepth = 0,
+      .lastDropPlace = NO_PLACE,
+      .span = Span.empty(),
+    }
+    )
+    return .Ok(blk)
+  }
+
+  fn recordLabelDefinition(self: &mut Self, labelId: u32, span: Span) {
+    var di = self.activeDropInfo()
+    var ls = self.labels.asMutSlice()
+    var i: usize = 0
+    while (i < ls.len) {
+      if (ls[i].labelId == labelId) {
+        ls[i].defined = true
+        ls[i].dropDepth = di.count
+        ls[i].lastDropPlace = di.lastPlace
+        ls[i].span = span
+        return
+      }
+      i = i + 1
+    }
+  }
+
+  fn verifyGotosAgainstDropScopes(self: &mut Self) -> Result<bool, AllocError> {
+    var nGotos = self.gotos.len()
+    var gi: usize = 0
+    while (gi < nGotos) {
+      var g = self.gotos.asSlice()[gi]
+      var foundMismatch = false
+      var dp: u32 = NO_PLACE
+      var lblSpan = Span.empty()
+      {
+        var ls = self.labels.asSlice()
+        var li: usize = 0
+        while (li < ls.len) {
+          if (ls[li].labelId == g.labelId && ls[li].defined) {
+            if (ls[li].dropDepth != g.dropDepth) {
+              dp = (ls[li].lastDropPlace != NO_PLACE) ? ls[li].lastDropPlace : g.lastDropPlace
+              lblSpan = ls[li].span
+              foundMismatch = true
+            }
+            break
+          }
+          li = li + 1
+        }
+      }
+      if (foundMismatch) {
+        _ = try self.cfg.recordGotoAcrossDropScope(g.blockId, dp, g.span, lblSpan)
+      }
+      gi = gi + 1
+    }
+    return .Ok(true)
+  }
+
+  fn resolveLocalPlace(
+    self: &mut Self,
+    declId: u32,
+    ty: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    if (declId == NO_DECL) {
+      return .Ok(NO_PLACE)
+    }
+    if ((declId & 0x80000000u32) == 0) {
+      if (@cast<usize>(declId) < body.localDecls.len()) {
+        return .Ok(declId)
+      }
+      return .Ok(NO_PLACE)
+    }
+    {
+      var sm = self.synthLocals.asSlice()
+      var i: usize = 0
+      while (i < sm.len) {
+        if (sm[i].declId == declId) {
+          return .Ok(sm[i].placeId)
+        }
+        i = i + 1
+      }
+    }
+    var canHold = typeNeedsBorrowCheck(types, ty, self.strictUnsafe, 0)
+    var isCpy = effectiveIsCopy(types, ty, self.strictUnsafe)
+    var hasDrp = types.hasDrop(ty)
+    var ownDrp = tagHasOwnDrop(types, ty)
+    var nf = structFieldCount(types, ty)
+    var pid = try self.cfg.addLocalEx(false, isCpy, hasDrp, ownDrp, canHold, nf)
+    self.cfg.places.asMutSlice()[@cast<usize>(pid)].stmtDeclId = declId
+    try self.synthLocals.push(SynthLocalMap { .declId = declId, .placeId = pid })
+    return .Ok(pid)
+  }
+
+  fn makeTempPlace(self: &mut Self, canHoldLoan: bool) -> Result<u32, AllocError> {
+    return self.cfg.addLocal(false, true, false, canHoldLoan, 0)
+  }
+
+  // ===============================================================================================
+  // 3. Callee Borrow Signature Summary Lowering
+  // ===============================================================================================
+  /// Translates a callee's `lang.type.BorrowSigSummary` into an interned `BorrowCfg` signature index.
+  fn lowerCalleeSig(
+    self: &mut Self,
+    calleeTy: TypeId,
+    retTy: TypeId,
+    activateArgMask: u64,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var u = stripTypeWrappers(types, calleeTy)
+    var fnTy = u
+    if (u.isValid()) {
+      var un = types.node(u)
+      if (un.kind == TypeKind.Pointer) {
+        fnTy = stripTypeWrappers(types, un.inner)
+      } else if (un.kind == TypeKind.Tag && un.tag.isValid()) {
+        var tr = types.tagRecord(un.tag)
+        if (tr.isClosureFatPtr) {
+          fnTy = stripTypeWrappers(types, tr.closureFnTy)
+        }
+      }
+    }
+    if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function) {
+      return .Ok(self.pureSigIdx)
+    }
+    var fnNode = types.node(fnTy)
+    var bsig: TypeBorrowSig = fnNode.borrowSig
+    var mutMask = collectCalleeMutMask(fnNode, types)
+    var staticMask = collectCalleeStaticMask(fnNode, types)
+
+    var sEdges = Vec<ParamStoreEdge>.new(self.alloc)
+    var si: u8 = 0
+    while (si < bsig.storeEdgeCount) {
+      try sEdges.push(
+        ParamStoreEdge {
+        .dstParamIdx = @cast<u16>(bsig.storeEdgeDstAt(si)),
+        .srcParamIdx = @cast<u16>(bsig.storeEdgeSrcAt(si)),
+      }
+      )
+      si = si + 1
+    }
+
+    var fEdges = Vec<FieldOriginEdge>.new(self.alloc)
+    var retOriginMask = bsig.returnOriginMask
+    if (try collectCalleeReturnFieldEdges(bsig, retTy, fnNode.params.asSlice(), types, &mut fEdges)) {
+      retOriginMask = 0
+    }
+    _ = try collectCalleeProjectedFieldEdges(fnNode, types, &mut fEdges, &mut retOriginMask)
+
+    if (
+      retOriginMask == 0
+      && activateArgMask == 0
+      && mutMask == 0
+      && staticMask == 0
+      && sEdges.len() == 0
+      && fEdges.len() == 0
+    ) {
+      return .Ok(self.pureSigIdx)
+    }
+    return self.cfg.addSig(
+      retOriginMask,
+      activateArgMask,
+      mutMask,
+      staticMask,
+      sEdges.asSlice(),
+      fEdges.asSlice()
+    )
+  }
+
+  // ===============================================================================================
+  // 4. Place, Reborrow & Initializer Lowering (Split for Lean `-O0` Frames)
+  // ===============================================================================================
+  /// Evaluates a pointer/reference base expression for deref/member-access WITHOUT moving a
+  /// non-`Copy` lvalue (`&mut Self`, `&mut T`, `&mut dyn`), falling back to `lowerExpr` for rvalues.
+  fn lowerPtrOrRefBaseTracked(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    evaluated: &mut bool,
+  ) -> Result<u32, AllocError> {
+    if (exprId == NO_EXPR || self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var lvalP = try self.lowerPlaceExprTracked(exprId, body, types, evaluated)
+    if (lvalP != NO_PLACE) {
+      var span = body.typed.exprs.asSlice()[@cast<usize>(exprId)].span
+      _ = try self.cfg.emitRead(self.curBlock, lvalP, span)
+      return .Ok(lvalP)
+    }
+    if (*evaluated) {
+      return .Ok(NO_PLACE)
+    }
+    *evaluated = true
+    return self.lowerExpr(exprId, body, types)
+  }
+
+  fn lowerPtrOrRefBase(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var evaluated = false
+    return self.lowerPtrOrRefBaseTracked(exprId, body, types, &mut evaluated)
+  }
+
+  /// Auto-reborrows an lvalue checked ref / `&mut dyn` / `[]T` when passed to a checked ref / dyn /
+  /// slice destination (unless explicitly wrapped in `move expr`), preventing spurious `V0070` moves!
+  fn lowerReborrowOrExpr(
+    self: &mut Self,
+    exprId: u32,
+    expectedTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    if (exprId == NO_EXPR || self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    if (expectedTy.isValid() && isAnyCheckedRefOrSliceOrDyn(types, expectedTy)) {
+      var aEx = body.typed.exprRef(exprId)
+      if (
+        isAnyCheckedRefOrSliceOrDyn(types, aEx.ty)
+        && !(aEx.kind == ExprKind.UnaryOp && aEx.unaryOp == UnaryOpKind.Move)
+      ) {
+        var lvalP = try self.lowerPlaceExpr(exprId, body, types)
+        if (lvalP != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitReborrow(
+            self.curBlock,
+            tmp,
+            lvalP,
+            isCheckedMutRefLike(types, expectedTy),
+            aEx.span
+          )
+          return .Ok(tmp)
+        }
+      }
+    }
+    return self.lowerExpr(exprId, body, types)
+  }
+
+  fn lowerPlaceMemberAccessTracked(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    evaluated: &mut bool,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var baseEx = body.typed.exprRef(ex.lhs)
+    var baseIsPtrOrRef = ex.isArrow || types.isRef(baseEx.ty) || isRawPointerType(types, baseEx.ty)
+    var baseP: u32 = NO_PLACE
+    if (baseIsPtrOrRef) {
+      var ptrP = try self.lowerPtrOrRefBaseTracked(ex.lhs, body, types, evaluated)
+      if (ptrP == NO_PLACE) {
+        return .Ok(NO_PLACE)
+      }
+      _ = try self.cfg.emitPartialFieldAccessCheck(self.curBlock, ptrP, ex.fieldIndex, ex.span)
+      var ptTy = derefPointeeType(types, baseEx.ty)
+      var d = try self.cfg.internDeref(
+        ptrP,
+        effectiveIsCopy(types, ptTy, self.strictUnsafe),
+        types.hasDrop(ptTy),
+        typeNeedsBorrowCheck(types, ptTy, self.strictUnsafe, 0),
+        structFieldCount(types, ptTy)
+      )
+      if (isRawPointerType(types, baseEx.ty)) {
+        self.cfg.setRawDeref(d, true)
+      }
+      baseP = d
+    } else {
+      baseP = try self.lowerPlaceExprTracked(ex.lhs, body, types, evaluated)
+    }
+    if (baseP == NO_PLACE) {
+      return .Ok(NO_PLACE)
+    }
+    var recTy = baseIsPtrOrRef ? derefPointeeType(types, baseEx.ty) : baseEx.ty
+    if (isSliceFatPtrTypeBc(types, recTy)) {
+      _ = try self.cfg.emitRead(self.curBlock, baseP, ex.span)
+    }
+    var fHold = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    var fCopy = effectiveIsCopy(types, ex.ty, self.strictUnsafe)
+    var fDrop = types.hasDrop(ex.ty)
+    if (isUnionType(types, recTy)) {
+      return self.cfg.internUnionField(baseP, fCopy, fDrop, fHold)
+    }
+    return self.cfg.internField(
+      baseP,
+      ex.fieldIndex,
+      fCopy,
+      fDrop,
+      fHold,
+      structFieldCount(types, ex.ty)
+    )
+  }
+
+  fn lowerPlaceDerefTracked(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    evaluated: &mut bool,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    if (ex.unaryOp != UnaryOpKind.Deref) {
+      return .Ok(NO_PLACE)
+    }
+    var baseTy = body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)].ty
+    var ptrP = try self.lowerPtrOrRefBaseTracked(ex.lhs, body, types, evaluated)
+    if (ptrP == NO_PLACE) {
+      return .Ok(NO_PLACE)
+    }
+    var d = try self.cfg.internDeref(
+      ptrP,
+      effectiveIsCopy(types, ex.ty, self.strictUnsafe),
+      types.hasDrop(ex.ty),
+      typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0),
+      structFieldCount(types, ex.ty)
+    )
+    if (isRawPointerType(types, baseTy)) {
+      self.cfg.setRawDeref(d, true)
+    }
+    return .Ok(d)
+  }
+
+  fn lowerPlaceSubscriptTracked(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    evaluated: &mut bool,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var baseTy = body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)].ty
+    var lhsEvaluated = false
+    var baseP = try self.lowerPlaceExprTracked(ex.lhs, body, types, &mut lhsEvaluated)
+    _ = try self.lowerExpr(ex.rhs, body, types)
+    var eCopy = effectiveIsCopy(types, ex.ty, self.strictUnsafe)
+    var eDrop = types.hasDrop(ex.ty)
+    var eHold = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    if (baseP != NO_PLACE) {
+      *evaluated = true
+      if (isSliceFatPtrTypeBc(types, baseTy) || isRawPointerType(types, baseTy)) {
+        _ = try self.cfg.emitRead(self.curBlock, baseP, ex.span)
+        var d = try self.cfg.internDeref(baseP, eCopy, eDrop, eHold, 0)
+        if (isRawPointerType(types, baseTy)) {
+          self.cfg.setRawDeref(d, true)
+        }
+        return self.cfg.internIndex(d, eCopy, eDrop, eHold)
+      }
+      return self.cfg.internIndex(baseP, eCopy, eDrop, eHold)
+    }
+    *evaluated = true
+    if (lhsEvaluated) {
+      return .Ok(NO_PLACE)
+    }
+    var ptrP = try self.lowerExpr(ex.lhs, body, types)
+    if (ptrP != NO_PLACE) {
+      var d = try self.cfg.internDeref(ptrP, eCopy, eDrop, eHold, 0)
+      if (isRawPointerType(types, baseTy)) {
+        self.cfg.setRawDeref(d, true)
+      }
+      return self.cfg.internIndex(d, eCopy, eDrop, eHold)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerPlaceExprTracked(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    evaluated: &mut bool,
+  ) -> Result<u32, AllocError> {
+    if (exprId == NO_EXPR) {
+      return .Ok(NO_PLACE)
+    }
+    var ex = body.typed.exprRef(exprId)
+    match ex.kind {
+      ExprKind.DeclRef => {
+        if (ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
+          return self.resolveLocalPlace(ex.declId, ex.ty, body, types)
+        }
+        return .Ok(NO_PLACE)
+      },
+      ExprKind.MemberAccess => {
+        return self.lowerPlaceMemberAccessTracked(exprId, body, types, evaluated)
+      },
+      ExprKind.UnaryOp => {
+        return self.lowerPlaceDerefTracked(exprId, body, types, evaluated)
+      },
+      ExprKind.Subscript => {
+        return self.lowerPlaceSubscriptTracked(exprId, body, types, evaluated)
+      },
+      ExprKind.Call | ExprKind.ClosureCall | ExprKind.DynCall | ExprKind.EffectRun | ExprKind.AmbientCall => {
+        // Array results have caller-owned temporary storage even when their
+        // elements carry no loans. Slicing/indexing borrows that storage.
+        const ty = stripTypeWrappers(types, ex.ty)
+        if (!ty.isValid() || types.node(ty).kind != TypeKind.Array) { return .Ok(NO_PLACE) }
+        const result = try self.lowerExpr(exprId, body, types)
+        if (result != NO_PLACE || self.terminated) { return .Ok(result) }
+        const tmp = try self.makeTempPlace(false)
+        _ = try self.cfg.emitInit(self.curBlock, tmp, ex.span)
+        return .Ok(tmp)
+      },
+      ExprKind.BrandWrap => {
+        return self.lowerPlaceExprTracked(ex.lhs, body, types, evaluated)
+      },
+      _ => {
+        return .Ok(NO_PLACE)
+      },
+    }
+  }
+
+  /// Resolves an lvalue expression to its interned `PlaceId` (or `NO_PLACE` for non-local/global).
+  fn lowerPlaceExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var evaluated = false
+    return self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated)
+  }
+
+  /// Lowers a `TypedInit` into `dstPlace`.
+  fn lowerInit(
+    self: &mut Self,
+    initId: u32,
+    dstPlace: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    if (initId == NO_INIT || self.terminated) {
+      return .Ok(true)
+    }
+    var init = body.typed.getInit(initId)
+    match init.kind {
+      InitKind.Expr => {
+        var valP = try self.lowerReborrowOrExpr(init.exprId, init.ty, body, types)
+        if (!self.terminated && dstPlace != NO_PLACE) {
+          _ = try self.cfg.emitInit(self.curBlock, dstPlace, init.span)
+          if (valP != NO_PLACE && typeNeedsBorrowCheck(types, init.ty, self.strictUnsafe, 0)) {
+            _ = try self.cfg.emitAssignOrigin(self.curBlock, dstPlace, valP, init.span)
+          }
+        }
+      },
+      InitKind.Aggregate => {
+        if (dstPlace != NO_PLACE && !self.terminated) {
+          _ = try self.cfg.emitInit(self.curBlock, dstPlace, init.span)
+        }
+        var items = body.typed.initItems.asSlice()
+        var i: u32 = 0
+        while (i < init.itemsLen) {
+          var it = items[@cast<usize>(init.itemsStart + i)]
+          var fieldDst: u32 = NO_PLACE
+          if (dstPlace != NO_PLACE) {
+            var childTy = body.typed.inits.asSlice()[@cast<usize>(it.initId)].ty
+            if (typeNeedsBorrowCheck(types, childTy, self.strictUnsafe, 0)) {
+              fieldDst = try self.cfg.internField(
+                dstPlace,
+                it.index,
+                effectiveIsCopy(types, childTy, self.strictUnsafe),
+                types.hasDrop(childTy),
+                true,
+                structFieldCount(types, childTy)
+              )
+            }
+          }
+          _ = try self.lowerInit(it.initId, fieldDst, body, types)
+          i = i + 1
+        }
+      },
+      _ => {
+        if (dstPlace != NO_PLACE && !self.terminated) {
+          _ = try self.cfg.emitInit(self.curBlock, dstPlace, init.span)
+        }
+      },
+    }
+    return .Ok(true)
+  }
+
+  /// Lowers one closure / effect-block capture list into `outPlaces`, returning `true` iff every
+  /// capture is `byValue && !isMutated` (and non-empty).
+  fn lowerCaptureList(
+    self: &mut Self,
+    caps: &[LambdaCapture],
+    emitReadOnCopy: bool,
+    span: Span,
+    body: &TypedBody,
+    types: &TypeArena,
+    outPlaces: &mut Vec<u32>,
+  ) -> Result<bool, AllocError> {
+    var allByValClean = caps.len > 0
+    var ci: usize = 0
+    while (ci < caps.len) {
+      var c = caps[ci]
+      if (!c.byValue || c.isMutated) {
+        allByValClean = false
+      }
+      if (!c.outerIsCapture) {
+        var cp = try self.resolveLocalPlace(c.outerDeclId, c.outerTy, body, types)
+        if (cp != NO_PLACE) {
+          if (c.byValue) {
+            if (!effectiveIsCopy(types, c.outerTy, self.strictUnsafe)) {
+              var holdsLoan = typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)
+              var mvTmp = try self.makeTempPlace(holdsLoan)
+              _ = try self.cfg.emitMove(self.curBlock, mvTmp, cp, span)
+              try outPlaces.push(mvTmp)
+            } else {
+              if (emitReadOnCopy) {
+                _ = try self.cfg.emitRead(self.curBlock, cp, span)
+              }
+              if (typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)) {
+                try outPlaces.push(cp)
+              }
+            }
+          } else {
+            var bTmp = try self.makeTempPlace(true)
+            var lk = c.isMutated ? LoanKind.Mut : LoanKind.Shared
+            _ = try self.cfg.emitBorrow(self.curBlock, bTmp, cp, lk, span)
+            try outPlaces.push(bTmp)
+          }
+        }
+      }
+      ci = ci + 1
+    }
+    return .Ok(allByValClean)
+  }
+
+  /// Recursively lowers an `Effect` expression tree (`EffectComb`, `EffectThunk`, nested
+  /// `ClosurePack`) inside `Effect.alloc` / `Effect.allocIn` WITHOUT attaching stack-env `L_env`
+  /// loans (while still collecting all captured/borrowed/moved operand origins so escaping
+  /// `&local` captures are caught!).
+  fn lowerHeapEffectExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    opsPlaces: &mut Vec<u32>,
+  ) -> Result<bool, AllocError> {
+    if (exprId == NO_EXPR || self.terminated) {
+      return .Ok(true)
+    }
+    var ex = body.typed.exprRef(exprId)
+    match ex.kind {
+      ExprKind.BrandWrap => {
+        return self.lowerHeapEffectExpr(ex.lhs, body, types, opsPlaces)
+      },
+      ExprKind.UnaryOp => {
+        if (ex.unaryOp == UnaryOpKind.Move) {
+          return self.lowerHeapEffectExpr(ex.lhs, body, types, opsPlaces)
+        }
+        var ap = try self.lowerReborrowOrExpr(exprId, ex.ty, body, types)
+        if (ap != NO_PLACE) {
+          try opsPlaces.push(ap)
+        }
+        return .Ok(true)
+      },
+      ExprKind.EffectComb => {
+        var cb = body.typed.getEffectComb(ex.lhs)
+        _ = try self.lowerHeapEffectExpr(cb.srcExprId, body, types, opsPlaces)
+        if (cb.argExprId != NO_EXPR) {
+          var argCur = cb.argExprId
+          var argSteps: u32 = 0
+          while (argCur != NO_EXPR && argSteps < 16) {
+            var aTmp = body.typed.exprRef(argCur)
+            if (
+              aTmp.kind == ExprKind.BrandWrap
+              || (aTmp.kind == ExprKind.UnaryOp && aTmp.unaryOp == UnaryOpKind.Move)
+            ) {
+              argCur = aTmp.lhs
+              argSteps = argSteps + 1
+            } else {
+              break
+            }
+          }
+          var argEx = body.typed.exprRef(argCur)
+          if (argEx.kind == ExprKind.EffectThunk || argEx.kind == ExprKind.EffectComb) {
+            // Nested combinator effect (e.g. `Effect.ensuring(eff, cleanupEff)`) is heap/arena-
+            // allocated alongside `eff` -> NO `L_env`!
+            _ = try self.lowerHeapEffectExpr(argCur, body, types, opsPlaces)
+          } else if (argEx.kind == ExprKind.ClosurePack) {
+            // Nested combinator closure is heap/arena-allocated alongside the effect -> NO `L_env`!
+            var dp = body.typed.getClosurePack(argEx.lhs)
+            var lam = body.typed.getLambda(dp.lambdaIdx)
+            _ = try self.lowerCaptureList(
+              lam.captures.asSlice(),
+              true,
+              argEx.span,
+              body,
+              types,
+              opsPlaces
+            )
+          } else {
+            var ap = try self.lowerReborrowOrExpr(cb.argExprId, argEx.ty, body, types)
+            if (ap != NO_PLACE) {
+              try opsPlaces.push(ap)
+            }
+          }
+        }
+        return .Ok(true)
+      },
+      ExprKind.EffectThunk => {
+        var th = body.typed.getEffectThunk(ex.lhs)
+        match th.kind {
+          EffectThunkKind.FnCall => {
+            var callArgs = body.typed.callArgs.asSlice()
+            var ai: u32 = 0
+            while (ai < th.argCount) {
+              var aId = callArgs[@cast<usize>(th.argsStart + ai)]
+              var aTy = body.typed.exprs.asSlice()[@cast<usize>(aId)].ty
+              var ap = try self.lowerReborrowOrExpr(aId, aTy, body, types)
+              if (ap != NO_PLACE) {
+                try opsPlaces.push(ap)
+              }
+              ai = ai + 1
+            }
+          },
+          EffectThunkKind.Block => {
+            _ = try self.lowerCaptureList(
+              th.captures.asSlice(),
+              true,
+              ex.span,
+              body,
+              types,
+              opsPlaces
+            )
+          },
+        }
+        return .Ok(true)
+      },
+      _ => {
+        var ep = try self.lowerExpr(exprId, body, types)
+        if (ep != NO_PLACE) {
+          try opsPlaces.push(ep)
+        }
+        return .Ok(true)
+      },
+    }
+  }
+
+  // ===============================================================================================
+  // 5. Expression Lowering (Per-Kind Helpers for Lean Direct `-O0` Stack Frames)
+  // ===============================================================================================
+  fn lowerExprDeclRef(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    if (ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
+      var p = try self.resolveLocalPlace(ex.declId, ex.ty, body, types)
+      if (p != NO_PLACE) {
+        if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
+          var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+          var tmp = try self.makeTempPlace(holdsLoan)
+          _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
+          return .Ok(tmp)
+        }
+        _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+      }
+      return .Ok(p)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprMemberAccess(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    var resIsCopy = effectiveIsCopy(types, ex.ty, self.strictUnsafe)
+    if (types.isArithmetic(ex.ty)) {
+      _ = try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types)
+    }
+    var evaluated = false
+    var p = try self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated)
+    if (p != NO_PLACE) {
+      if (!resIsCopy) {
+        var tmp = try self.makeTempPlace(resHoldsLoan)
+        _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
+        return .Ok(tmp)
+      }
+      _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+      return .Ok(p)
+    }
+    if (evaluated) {
+      return .Ok(NO_PLACE)
+    }
+    var baseRes = try self.lowerExpr(ex.lhs, body, types)
+    if (resHoldsLoan && baseRes != NO_PLACE) {
+      return self.cfg.internField(
+        baseRes,
+        ex.fieldIndex,
+        resIsCopy,
+        types.hasDrop(ex.ty),
+        true,
+        structFieldCount(types, ex.ty)
+      )
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprSubscript(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var evaluated = false
+    var p = try self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated)
+    if (p != NO_PLACE) {
+      if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
+        var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+        var tmp = try self.makeTempPlace(holdsLoan)
+        _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
+        return .Ok(tmp)
+      }
+      _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+      return .Ok(p)
+    }
+    if (!evaluated) {
+      _ = try self.lowerExpr(ex.lhs, body, types)
+      _ = try self.lowerExpr(ex.rhs, body, types)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprUnaryOp(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    match ex.unaryOp {
+      UnaryOpKind.BorrowShared | UnaryOpKind.BorrowMut => {
+        var isMut = ex.unaryOp == UnaryOpKind.BorrowMut
+        var evaluated = false
+        var targetP = try self.lowerPlaceExprTracked(ex.lhs, body, types, &mut evaluated)
+        if (targetP != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          var fMask = refFieldMaskOf(types, ex.ty)
+          if (fMask != 0) {
+            _ = try self.cfg.emitPartialBorrow(self.curBlock, tmp, targetP, fMask, isMut, ex.span)
+          } else {
+            var tNode = self.cfg.places.asSlice()[@cast<usize>(targetP)]
+            if (tNode.projKind == ProjKind.Deref && tNode.parent != NO_PLACE) {
+              _ = try self.cfg.emitReborrow(self.curBlock, tmp, tNode.parent, isMut, ex.span)
+            } else {
+              var lKind = isMut ? LoanKind.Mut : LoanKind.Shared
+              _ = try self.cfg.emitBorrow(self.curBlock, tmp, targetP, lKind, ex.span)
+            }
+          }
+          return .Ok(tmp)
+        }
+        if (!evaluated) {
+          _ = try self.lowerExpr(ex.lhs, body, types)
+        }
+        return .Ok(NO_PLACE)
+      },
+      UnaryOpKind.AddrOf => {
+        // Raw `&x` (or legacy C-mode `&x`): only track loans in strict mode or when producing a checked Ref!
+        var evaluated = false
+        if (self.strictUnsafe || types.isRef(ex.ty)) {
+          var targetP = try self.lowerPlaceExprTracked(ex.lhs, body, types, &mut evaluated)
+          if (targetP != NO_PLACE) {
+            var tmp = try self.makeTempPlace(true)
+            var lKind = isSharedRefLikeType(types, ex.ty) ? LoanKind.Shared : LoanKind.Mut
+            _ = try self.cfg.emitBorrow(self.curBlock, tmp, targetP, lKind, ex.span)
+            return .Ok(tmp)
+          }
+        }
+        if (!evaluated) {
+          _ = try self.lowerExpr(ex.lhs, body, types)
+        }
+        return .Ok(NO_PLACE)
+      },
+      UnaryOpKind.Move => {
+        var evaluated = false
+        var targetP = try self.lowerPlaceExprTracked(ex.lhs, body, types, &mut evaluated)
+        if (targetP != NO_PLACE) {
+          var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+          var tmp = try self.makeTempPlace(holdsLoan)
+          _ = try self.cfg.emitMove(self.curBlock, tmp, targetP, ex.span)
+          return .Ok(tmp)
+        }
+        if (!evaluated) {
+          return self.lowerExpr(ex.lhs, body, types)
+        }
+        return .Ok(NO_PLACE)
+      },
+      UnaryOpKind.Deref => {
+        if (types.isArithmetic(ex.ty)) {
+          _ = try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types)
+        }
+        var p = try self.lowerPlaceExpr(exprId, body, types)
+        if (p != NO_PLACE) {
+          if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
+            var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+            var tmp = try self.makeTempPlace(holdsLoan)
+            _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
+            return .Ok(tmp)
+          }
+          _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+          return .Ok(p)
+        }
+        return .Ok(NO_PLACE)
+      },
+      UnaryOpKind.PreInc
+        | UnaryOpKind.PreDec
+        | UnaryOpKind.PostInc
+        | UnaryOpKind.PostDec => {
+        var p = try self.lowerPlaceExpr(ex.lhs, body, types)
+        if (p != NO_PLACE) {
+          _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+          _ = try self.cfg.emitWrite(self.curBlock, p, ex.span)
+        }
+        return .Ok(NO_PLACE)
+      },
+      _ => {
+        _ = try self.lowerExpr(ex.lhs, body, types)
+        return .Ok(NO_PLACE)
+      },
+    }
+  }
+
+  fn lowerExprBinaryOp(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    match ex.binaryOp {
+      BinaryOpKind.Assign => {
+        var lhsP = try self.lowerPlaceExpr(ex.lhs, body, types)
+        var rhsP = try self.lowerExpr(ex.rhs, body, types)
+        if (!self.terminated && lhsP != NO_PLACE) {
+          var lhsNode = self.cfg.places.asSlice()[@cast<usize>(lhsP)]
+          if (lhsNode.derefCount > 0 && !lhsNode.isRawDeref && rhsP != NO_PLACE && resHoldsLoan) {
+            _ = try self.cfg.emitStoreDeref(self.curBlock, lhsP, rhsP, exprId, ex.span)
+          } else {
+            _ = try self.cfg.emitWriteExpr(self.curBlock, lhsP, exprId, ex.span)
+            if (rhsP != NO_PLACE && resHoldsLoan) {
+              _ = try self.cfg.emitAssignOrigin(self.curBlock, lhsP, rhsP, ex.span)
+            }
+          }
+        }
+        return .Ok(lhsP)
+      },
+      BinaryOpKind.LogAnd | BinaryOpKind.LogOr => {
+        _ = try self.lowerExpr(ex.lhs, body, types)
+        if (self.terminated) {
+          return .Ok(NO_PLACE)
+        }
+        var rhsBlk = try self.cfg.newBlock()
+        var mergeBlk = try self.cfg.newBlock()
+        _ = try self.cfg.addEdge(self.curBlock, rhsBlk)
+        _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+        self.curBlock = rhsBlk
+        self.terminated = false
+        _ = try self.lowerExpr(ex.rhs, body, types)
+        if (!self.terminated) {
+          _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+        }
+        self.curBlock = mergeBlk
+        self.terminated = false
+        return .Ok(NO_PLACE)
+      },
+      BinaryOpKind.MulAssign
+        | BinaryOpKind.DivAssign
+        | BinaryOpKind.ModAssign
+        | BinaryOpKind.AddAssign
+        | BinaryOpKind.SubAssign
+        | BinaryOpKind.ShlAssign
+        | BinaryOpKind.ShrAssign
+        | BinaryOpKind.AndAssign
+        | BinaryOpKind.XorAssign
+        | BinaryOpKind.OrAssign => {
+        var lhsP = try self.lowerPlaceExpr(ex.lhs, body, types)
+        _ = try self.lowerExpr(ex.rhs, body, types)
+        if (!self.terminated && lhsP != NO_PLACE) {
+          _ = try self.cfg.emitRead(self.curBlock, lhsP, ex.span)
+          _ = try self.cfg.emitWrite(self.curBlock, lhsP, ex.span)
+        }
+        return .Ok(lhsP)
+      },
+      BinaryOpKind.Comma => {
+        _ = try self.lowerExpr(ex.lhs, body, types)
+        return self.lowerExpr(ex.rhs, body, types)
+      },
+      _ => {
+        var lp = try self.lowerExpr(ex.lhs, body, types)
+        var rp = try self.lowerExpr(ex.rhs, body, types)
+        if (resHoldsLoan) {
+          if (lp != NO_PLACE) {
+            return .Ok(lp)
+          }
+          if (rp != NO_PLACE) {
+            return .Ok(rp)
+          }
+        }
+        return .Ok(NO_PLACE)
+      },
+    }
+  }
+
+  fn lowerExprConditional(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    _ = try self.lowerExpr(ex.lhs, body, types)
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var resTmp: u32 = NO_PLACE
+    if (resHoldsLoan) {
+      resTmp = try self.makeTempPlace(true)
+    }
+    var condBlk = self.curBlock
+    var thenBlk = try self.cfg.newBlock()
+    var elseBlk = try self.cfg.newBlock()
+    var mergeBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(condBlk, thenBlk)
+    _ = try self.cfg.addEdge(condBlk, elseBlk)
+
+    self.curBlock = thenBlk
+    self.terminated = false
+    var tRes = try self.lowerReborrowOrExpr(ex.rhs, ex.ty, body, types)
+    if (!self.terminated) {
+      if (resTmp != NO_PLACE) {
+        if (tRes != NO_PLACE) {
+          _ = try self.cfg.emitAssignOrigin(self.curBlock, resTmp, tRes, ex.span)
+        } else {
+          _ = try self.cfg.emitInit(self.curBlock, resTmp, ex.span)
+        }
+      }
+      _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+    }
+
+    self.curBlock = elseBlk
+    self.terminated = false
+    var eRes = try self.lowerReborrowOrExpr(ex.extra, ex.ty, body, types)
+    if (!self.terminated) {
+      if (resTmp != NO_PLACE) {
+        if (eRes != NO_PLACE) {
+          _ = try self.cfg.emitAssignOrigin(self.curBlock, resTmp, eRes, ex.span)
+        } else {
+          _ = try self.cfg.emitInit(self.curBlock, resTmp, ex.span)
+        }
+      }
+      _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+    }
+
+    self.curBlock = mergeBlk
+    self.terminated = false
+    return .Ok(resTmp)
+  }
+
+  fn lowerExprCastOrBrand(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    var castFieldMask = refFieldMaskOf(types, ex.ty)
+    if (castFieldMask != 0) {
+      var lhsEx = body.typed.exprRef(ex.lhs)
+      if (
+        lhsEx.kind == ExprKind.UnaryOp
+        && (
+        lhsEx.unaryOp == UnaryOpKind.BorrowMut
+        || lhsEx.unaryOp == UnaryOpKind.BorrowShared
+        || lhsEx.unaryOp == UnaryOpKind.AddrOf
+        )
+      ) {
+        var targetP = try self.lowerPlaceExpr(lhsEx.lhs, body, types)
+        if (targetP != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitPartialBorrow(
+            self.curBlock,
+            tmp,
+            targetP,
+            castFieldMask,
+            types.isMutRef(ex.ty),
+            ex.span
+          )
+          return .Ok(tmp)
+        }
+      } else if (types.isRef(lhsEx.ty)) {
+        var lvalP = try self.lowerPlaceExpr(ex.lhs, body, types)
+        if (lvalP != NO_PLACE) {
+          _ = try self.cfg.emitRead(self.curBlock, lvalP, ex.span)
+          var ptTy = derefPointeeType(types, lhsEx.ty)
+          var dP = try self.cfg.internDeref(
+            lvalP,
+            effectiveIsCopy(types, ptTy, self.strictUnsafe),
+            types.hasDrop(ptTy),
+            typeNeedsBorrowCheck(types, ptTy, self.strictUnsafe, 0),
+            structFieldCount(types, ptTy)
+          )
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitPartialBorrow(
+            self.curBlock,
+            tmp,
+            dP,
+            castFieldMask,
+            types.isMutRef(ex.ty),
+            ex.span
+          )
+          return .Ok(tmp)
+        }
+      }
+    }
+    var inner: u32 = NO_PLACE
+    if (isAnyCheckedRefOrSliceOrDyn(types, ex.ty) || isRawPointerType(types, ex.ty)) {
+      var lhsTy = body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)].ty
+      if (isAnyCheckedRefOrSliceOrDyn(types, lhsTy)) {
+        var lvalP = try self.lowerPlaceExpr(ex.lhs, body, types)
+        if (lvalP != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitReborrow(
+            self.curBlock,
+            tmp,
+            lvalP,
+            isCheckedMutRefLike(types, ex.ty),
+            ex.span
+          )
+          inner = tmp
+        } else {
+          inner = try self.lowerExpr(ex.lhs, body, types)
+        }
+      } else {
+        inner = try self.lowerExpr(ex.lhs, body, types)
+      }
+    } else {
+      inner = try self.lowerExpr(ex.lhs, body, types)
+    }
+    if (resHoldsLoan && inner != NO_PLACE) {
+      return .Ok(inner)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprSlicePack(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var ptrP = try self.lowerPtrOrRefBase(ex.lhs, body, types)
+    _ = try self.lowerExpr(ex.rhs, body, types)
+    if (ptrP != NO_PLACE && typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      var tmp = try self.makeTempPlace(true)
+      // Array-to-slice conversion is a borrow, just like array[..].
+      // AssignOrigin alone loses the local lifetime for scalar elements.
+      const base = &body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)]
+      const ty = stripTypeWrappers(types, base.ty)
+      if (ty.isValid() && types.node(ty).kind == TypeKind.Array) {
+        const kind = isCheckedMutRefLike(types, ex.ty) ? LoanKind.Mut : LoanKind.Shared
+        _ = try self.cfg.emitBorrow(self.curBlock, tmp, ptrP, kind, ex.span)
+      } else {
+        _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, ptrP, ex.span)
+      }
+      return .Ok(tmp)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprSliceRange(
+    self: &mut Self,
+    exprId: u32,
+    shared: bool,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+    const base = &body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)]
+    const baseTy = base.ty
+    const wantMut = !shared && isCheckedMutRefLike(types, ex.ty)
+    var baseLval = try self.lowerPlaceExpr(ex.lhs, body, types)
+    var baseRes: u32 = NO_PLACE
+    if (baseLval != NO_PLACE) {
+      if (resHoldsLoan) {
+        var tmp = try self.makeTempPlace(true)
+        if (isAnyCheckedRefOrSliceOrDyn(types, baseTy) || isRawPointerType(types, baseTy)) {
+          _ = try self.cfg.emitReborrow(self.curBlock, tmp, baseLval, wantMut, ex.span)
+        } else {
+          var lk = wantMut ? LoanKind.Mut : LoanKind.Shared
+          _ = try self.cfg.emitBorrow(self.curBlock, tmp, baseLval, lk, ex.span)
+        }
+        baseRes = tmp
+      } else {
+        _ = try self.cfg.emitRead(self.curBlock, baseLval, ex.span)
+      }
+    } else {
+      // Converting an array range to &[T] wraps the range in another
+      // SliceRange. Only the final view is observable. Propagate a shared
+      // borrow through fresh ranges, stopping at any independent value.
+      var p = base.kind == ExprKind.SliceRange
+        ? (try self.lowerExprSliceRange(ex.lhs, !wantMut, body, types))
+      : (try self.lowerExpr(ex.lhs, body, types))
+      if (p != NO_PLACE && resHoldsLoan) {
+        var tmp = try self.makeTempPlace(true)
+        _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, p, ex.span)
+        baseRes = tmp
+      }
+    }
+    if (ex.rhs != NO_EXPR) {
+      _ = try self.lowerExpr(ex.rhs, body, types)
+    }
+    if (ex.extra != NO_EXPR) {
+      _ = try self.lowerExpr(ex.extra, body, types)
+    }
+    return .Ok(baseRes)
+  }
+
+  fn lowerExprDynPack(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var dp = body.typed.getDynPack(ex.lhs)
+    var srcP = try self.lowerReborrowOrExpr(dp.srcExprId, dp.dstTy, body, types)
+    if (srcP != NO_PLACE && typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      var tmp = try self.makeTempPlace(true)
+      _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, srcP, ex.span)
+      return .Ok(tmp)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprDynCall(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var dc = body.typed.getDynCall(ex.lhs)
+    var argPlaces = Vec<u32>.new(self.alloc)
+    var dynEx = body.typed.exprRef(dc.dynExprId)
+    var recvLval = try self.lowerPlaceExpr(dc.dynExprId, body, types)
+    var recvP: u32 = NO_PLACE
+    if (recvLval != NO_PLACE && isAnyCheckedRefOrSliceOrDyn(types, dynEx.ty)) {
+      var tmp = try self.makeTempPlace(true)
+      _ = try self.cfg.emitReborrow(
+        self.curBlock,
+        tmp,
+        recvLval,
+        isCheckedMutRefLike(types, dynEx.ty),
+        dynEx.span
+      )
+      recvP = tmp
+    } else if (recvLval != NO_PLACE) {
+      _ = try self.cfg.emitRead(self.curBlock, recvLval, dynEx.span)
+      recvP = recvLval
+    } else {
+      recvP = try self.lowerExpr(dc.dynExprId, body, types)
+    }
+    try argPlaces.push(recvP)
+
+    var fnU = stripTypeWrappers(types, dc.fnPtrTy)
+    var dcFnTy = fnU
+    if (fnU.isValid() && types.node(fnU).kind == TypeKind.Pointer) {
+      dcFnTy = stripTypeWrappers(types, types.node(fnU).inner)
+    }
+    var hasDcParams = dcFnTy.isValid() && types.node(dcFnTy).kind == TypeKind.Function
+    var callArgs = body.typed.callArgs.asSlice()
+    var ai: u32 = 0
+    while (ai < dc.argCount) {
+      var pTy = TypeId.invalid()
+      if (hasDcParams) {
+        var ps = types.node(dcFnTy).params.asSlice()
+        if (@cast<usize>(ai) + 1 < ps.len) {
+          pTy = ps[@cast<usize>(ai) + 1]
+        }
+      }
+      var ap = try self.lowerReborrowOrExpr(callArgs[@cast<usize>(dc.argsStart + ai)], pTy, body, types)
+      try argPlaces.push(ap)
+      ai = ai + 1
+    }
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var sigIdx = try self.lowerCalleeSig(dc.fnPtrTy, ex.ty, 0, types)
+    var dstTmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      dstTmp = try self.makeTempPlace(true)
+    }
+    _ = try self.cfg.emitCall(self.curBlock, dstTmp, sigIdx, argPlaces.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn tryLowerPartialBorrowArg(
+    self: &mut Self,
+    aExprId: u32,
+    paramTy: TypeId,
+    pFieldMask: u64,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var aEx = body.typed.exprRef(aExprId)
+    if (
+      aEx.kind == ExprKind.UnaryOp
+      && (
+      aEx.unaryOp == UnaryOpKind.BorrowMut
+      || aEx.unaryOp == UnaryOpKind.BorrowShared
+      || aEx.unaryOp == UnaryOpKind.AddrOf
+      )
+    ) {
+      var targetP = try self.lowerPlaceExpr(aEx.lhs, body, types)
+      if (targetP != NO_PLACE) {
+        var tmp = try self.makeTempPlace(true)
+        _ = try self.cfg.emitPartialBorrow(
+          self.curBlock,
+          tmp,
+          targetP,
+          pFieldMask,
+          types.isMutRef(paramTy),
+          aEx.span
+        )
+        return .Ok(tmp)
+      }
+    } else if (types.isRef(aEx.ty)) {
+      var lvalP = try self.lowerPlaceExpr(aExprId, body, types)
+      if (lvalP != NO_PLACE) {
+        _ = try self.cfg.emitRead(self.curBlock, lvalP, aEx.span)
+        var ptTy = derefPointeeType(types, aEx.ty)
+        var dP = try self.cfg.internDeref(
+          lvalP,
+          effectiveIsCopy(types, ptTy, self.strictUnsafe),
+          types.hasDrop(ptTy),
+          typeNeedsBorrowCheck(types, ptTy, self.strictUnsafe, 0),
+          structFieldCount(types, ptTy)
+        )
+        var tmp = try self.makeTempPlace(true)
+        _ = try self.cfg.emitPartialBorrow(
+          self.curBlock,
+          tmp,
+          dP,
+          pFieldMask,
+          types.isMutRef(paramTy),
+          aEx.span
+        )
+        return .Ok(tmp)
+      }
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  // Method syntax borrows a receiver in argument zero. Follow reference-
+  // returning calls such as owner.clone().get().load() back to the borrowed
+  // result of clone(). A chain ending in a reference or another value that
+  // can carry loans may keep its receiver alive past the call.
+  fn planTemporaryReceiver(
+    self: &mut Self,
+    receiver: u32,
+    resultTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var exprs = body.typed.exprs.asSlice()
+    var args = body.typed.callArgs.asSlice()
+    var id = receiver
+    while (id != NO_EXPR) {
+      var ex = &exprs[@cast<usize>(id)]
+      // Auto-borrow may insert a reference qualification conversion
+      // between the temporary and the method that borrows it.
+      if (ex.kind == ExprKind.Cast && types.isRef(ex.ty) && ex.lhs != NO_EXPR && types.isRef(exprs[@cast<usize>(ex.lhs)].ty)) {
+        id = ex.lhs
+        continue
+      }
+      // A projected field may itself be the receiver of the consuming
+      // call. Follow the borrow through that projection back to its owner.
+      if (ex.kind == ExprKind.MemberAccess ||
+        (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Deref)) {
+        id = ex.lhs
+        continue
+      }
+      if (ex.kind == ExprKind.Call && ex.extra > 0 && types.isRef(ex.ty)) {
+        // An intermediate call that can store a loan outside the chain
+        // needs a longer lifetime than the final receiver use.
+        var fnTy = stripTypeWrappers(types, exprs[@cast<usize>(ex.lhs)].ty)
+        if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function
+          || types.node(fnTy).borrowSig.storeEdgeCount != 0) break
+          id = args[@cast<usize>(ex.rhs)]
+        continue
+      }
+      if (
+        ex.kind == ExprKind.UnaryOp
+        && (ex.unaryOp == UnaryOpKind.BorrowShared || ex.unaryOp == UnaryOpKind.BorrowMut)
+        && ex.lhs != NO_EXPR
+      ) {
+        var base = &exprs[@cast<usize>(ex.lhs)]
+        if (base.kind == ExprKind.MemberAccess || (base.kind == ExprKind.UnaryOp && base.unaryOp == UnaryOpKind.Deref)) {
+          id = ex.lhs
+          continue
+        }
+        if (
+          base.kind == ExprKind.Call && types.hasDrop(base.ty)
+          // An owned result such as an Arc clone can be independent.
+          // Only a result capable of carrying a loan extends the borrow.
+          && !types.isPointer(resultTy) && !needsTracking(types, resultTy, true, 0, true)
+        ) {
+          // NO_STMT denotes a temporary scoped to this call chain.
+          _ = try self.cfg.recordTempDrop(NO_STMT, ex.lhs)
+        }
+      }
+      break
+    }
+    return .Ok(true)
+  }
+
+  fn lowerExprCall(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var calleeTy = body.typed.exprs.asSlice()[@cast<usize>(ex.lhs)].ty
+    _ = try self.lowerExpr(ex.lhs, body, types)
+    var calleeFnU = stripTypeWrappers(types, calleeTy)
+    var calleeFnTy = calleeFnU
+    if (calleeFnU.isValid() && types.node(calleeFnU).kind == TypeKind.Pointer) {
+      calleeFnTy = stripTypeWrappers(types, types.node(calleeFnU).inner)
+    }
+    var hasFnParams = calleeFnTy.isValid() && types.node(calleeFnTy).kind == TypeKind.Function
+    var callArgs = body.typed.callArgs.asSlice()
+    var argPlaces = Vec<u32>.new(self.alloc)
+    var actMask: u64 = 0
+    var ai: u32 = 0
+    while (ai < ex.extra) {
+      var aExprId = callArgs[@cast<usize>(ex.rhs + ai)]
+      var aEx = body.typed.exprRef(aExprId)
+      if (
+        ai == 0 && hasFnParams && (aEx.kind == ExprKind.UnaryOp || aEx.kind == ExprKind.Call)
+        && types.isRef(aEx.ty) && types.node(calleeFnTy).borrowSig.storeEdgeCount == 0
+      ) {
+        _ = try self.planTemporaryReceiver(aExprId, ex.ty, body, types)
+      }
+      var handled = false
+      var paramTy = TypeId.invalid()
+      if (hasFnParams) {
+        var ps = types.node(calleeFnTy).params.asSlice()
+        if (@cast<usize>(ai) < ps.len) {
+          paramTy = ps[@cast<usize>(ai)]
+        }
+      }
+      // Partial-field borrow parameter (`&mut SplitBuf.{tail, sum}` / `&Self.{...}`, `#42` #2):
+      // borrow ONLY the fields in `pFieldMask` so disjoint fields (`&sb.head`) remain usable!
+      var pFieldMask = refFieldMaskOf(types, paramTy)
+      if (pFieldMask != 0) {
+        var pbTmp = try self.tryLowerPartialBorrowArg(aExprId, paramTy, pFieldMask, body, types)
+        if (pbTmp != NO_PLACE) {
+          try argPlaces.push(pbTmp)
+          handled = true
+        }
+      }
+      // Two-phase borrow for arg 0 `&mut recv` when more arguments follow (`v.push(v.len())`)!
+      if (
+        !handled
+        && ai == 0
+        && ex.extra > 1
+        && aEx.kind == ExprKind.UnaryOp
+        && aEx.unaryOp == UnaryOpKind.BorrowMut
+      ) {
+        var targetP = try self.lowerPlaceExpr(aEx.lhs, body, types)
+        if (targetP != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitBorrow(self.curBlock, tmp, targetP, LoanKind.TwoPhase, aEx.span)
+          try argPlaces.push(tmp)
+          actMask = 1
+          handled = true
+        }
+      }
+      // An existing &mut receiver also reserves its exclusive reborrow
+      // until the call. Keep its parent origin, unlike a fresh borrow.
+      if (!handled && ai == 0 && ex.extra > 1 && paramTy.isValid()
+        && types.isRef(paramTy) && isCheckedMutRefLike(types, paramTy)
+        && types.isRef(aEx.ty) && aEx.kind == ExprKind.DeclRef) {
+        var receiver = try self.lowerPlaceExpr(aExprId, body, types)
+        if (receiver != NO_PLACE) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitReborrowKind(self.curBlock, tmp, receiver, LoanKind.TwoPhase, aEx.span)
+          try argPlaces.push(tmp)
+          actMask = 1
+          handled = true
+        }
+      }
+      if (!handled) {
+        // Auto-reborrow for ALL checked refs (`&T`/`&mut T`), `&dyn`/`&mut dyn`, and `[]T`/`[]const T`!
+        var ap = try self.lowerReborrowOrExpr(aExprId, paramTy, body, types)
+        try argPlaces.push(ap)
+      }
+      ai = ai + 1
+    }
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var sigIdx = try self.lowerCalleeSig(calleeTy, ex.ty, actMask, types)
+    var dstTmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      dstTmp = try self.makeTempPlace(true)
+    }
+    _ = try self.cfg.emitCall(self.curBlock, dstTmp, sigIdx, argPlaces.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprClosurePack(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var dp = body.typed.getClosurePack(ex.lhs)
+    var lam = body.typed.getLambda(dp.lambdaIdx)
+    var caps = lam.captures.asSlice()
+    var capTemps = Vec<u32>.new(self.alloc)
+    _ = try self.lowerCaptureList(caps, true, ex.span, body, types, &mut capTemps)
+    var inlineEnv = isInlineMoveClosureEnv(lam, types)
+    var hasEnv = self.strictUnsafe && !dp.asFnPtr && caps.len > 0 && !inlineEnv
+    var dstTmp = try self.makeTempPlace(true)
+    _ = try self.cfg.emitClosurePack(self.curBlock, dstTmp, hasEnv, capTemps.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprClosureCall(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var cc = body.typed.getClosureCall(ex.lhs)
+    var clTy = body.typed.exprs.asSlice()[@cast<usize>(cc.closureExprId)].ty
+    var isMutCl = !effectiveIsCopy(types, clTy, true)
+    var argPlaces = Vec<u32>.new(self.alloc)
+    var actMask: u64 = 0
+    if (isMutCl) {
+      // `mut fn` call borrows the closure exclusively (rejecting `f(f(1))` double-call!).
+      var clLval = try self.lowerPlaceExpr(cc.closureExprId, body, types)
+      if (clLval != NO_PLACE) {
+        var tmpCl = try self.makeTempPlace(true)
+        var lk = (cc.argCount > 0) ? LoanKind.TwoPhase : LoanKind.Mut
+        _ = try self.cfg.emitBorrow(self.curBlock, tmpCl, clLval, lk, ex.span)
+        try argPlaces.push(tmpCl)
+        if (cc.argCount > 0) {
+          actMask = 1
+        }
+      } else {
+        var cPlace = try self.lowerExpr(cc.closureExprId, body, types)
+        try argPlaces.push(cPlace)
+      }
+    } else {
+      var cPlace = try self.lowerExpr(cc.closureExprId, body, types)
+      if (cPlace != NO_PLACE) {
+        try argPlaces.push(cPlace)
+      }
+    }
+    var callArgs = body.typed.callArgs.asSlice()
+    var ccFnU = stripTypeWrappers(types, cc.logicalFnTy)
+    var hasCcParams = ccFnU.isValid() && types.node(ccFnU).kind == TypeKind.Function
+    var ai: u32 = 0
+    while (ai < cc.argCount) {
+      var pTy = TypeId.invalid()
+      if (hasCcParams) {
+        var ps = types.node(ccFnU).params.asSlice()
+        if (@cast<usize>(ai) < ps.len) {
+          pTy = ps[@cast<usize>(ai)]
+        }
+      }
+      var ap = try self.lowerReborrowOrExpr(callArgs[@cast<usize>(cc.argsStart + ai)], pTy, body, types)
+      try argPlaces.push(ap)
+      ai = ai + 1
+    }
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var sigIdx = try self.lowerCalleeSig(cc.logicalFnTy, ex.ty, actMask, types)
+    var dstTmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      dstTmp = try self.makeTempPlace(true)
+    }
+    _ = try self.cfg.emitCall(self.curBlock, dstTmp, sigIdx, argPlaces.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprClosureAlloc(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    // `Closure.alloc(alloc, closure)`: heap-allocated env -> NO `L_env` stack loan!
+    var ex = body.typed.exprRef(exprId)
+    var ca = body.typed.getHeapClosureAlloc(ex.lhs)
+    var allocTy = body.typed.exprs.asSlice()[@cast<usize>(ca.allocExpr)].ty
+    _ = try self.lowerReborrowOrExpr(ca.allocExpr, allocTy, body, types)
+    var clEx = body.typed.exprRef(ca.closureExpr)
+    var capTemps = Vec<u32>.new(self.alloc)
+    if (clEx.kind == ExprKind.ClosurePack) {
+      var dp = body.typed.getClosurePack(clEx.lhs)
+      var lam = body.typed.getLambda(dp.lambdaIdx)
+      _ = try self.lowerCaptureList(
+        lam.captures.asSlice(),
+        false,
+        ex.span,
+        body,
+        types,
+        &mut capTemps
+      )
+    } else {
+      var p = try self.lowerExpr(ca.closureExpr, body, types)
+      if (p != NO_PLACE) {
+        try capTemps.push(p)
+      }
+    }
+    var dstTmp = try self.makeTempPlace(true)
+    _ = try self.cfg.emitClosurePack(self.curBlock, dstTmp, false, capTemps.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprEffectAlloc(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    // `Effect.alloc` (heap -> NO `L_env`) / `Effect.allocIn(arena, eff)` (NO `L_env`, tied to `arena`!).
+    var ex = body.typed.exprRef(exprId)
+    var ea = body.typed.getHeapEffectAlloc(ex.lhs)
+    var allocTy = body.typed.exprs.asSlice()[@cast<usize>(ea.allocExpr)].ty
+    var allocP = try self.lowerReborrowOrExpr(ea.allocExpr, allocTy, body, types)
+    var opsPlaces = Vec<u32>.new(self.alloc)
+    if (ea.isArena && allocP != NO_PLACE) {
+      try opsPlaces.push(allocP)
+    }
+    _ = try self.lowerHeapEffectExpr(ea.effectExpr, body, types, &mut opsPlaces)
+    var dstTmp = try self.makeTempPlace(true)
+    _ = try self.cfg.emitEffectPack(self.curBlock, dstTmp, false, opsPlaces.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprEffectThunk(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var th = body.typed.getEffectThunk(ex.lhs)
+    var opsPlaces = Vec<u32>.new(self.alloc)
+    var hasEnv = false
+    match th.kind {
+      EffectThunkKind.FnCall => {
+        var callArgs = body.typed.callArgs.asSlice()
+        var ai: u32 = 0
+        while (ai < th.argCount) {
+          var aId = callArgs[@cast<usize>(th.argsStart + ai)]
+          var aTy = body.typed.exprs.asSlice()[@cast<usize>(aId)].ty
+          var ap = try self.lowerReborrowOrExpr(aId, aTy, body, types)
+          if (ap != NO_PLACE) {
+            try opsPlaces.push(ap)
+          }
+          ai = ai + 1
+        }
+        var inlineEff = th.envTy.isValid()
+        && !types.hasDrop(th.envTy)
+        && estimateInlineEnvBytes(types, th.envTy, 0) <= 8
+        hasEnv = self.strictUnsafe && th.argCount > 0 && !inlineEff
+      },
+      EffectThunkKind.Block => {
+        var caps = th.captures.asSlice()
+        var allByValClean = try self.lowerCaptureList(
+          caps,
+          true,
+          ex.span,
+          body,
+          types,
+          &mut opsPlaces
+        )
+        var inlineBlk = allByValClean
+          && th.envTy.isValid()
+        && !types.hasDrop(th.envTy)
+        && estimateInlineEnvBytes(types, th.envTy, 0) <= 8
+        hasEnv = self.strictUnsafe && caps.len > 0 && !inlineBlk
+      },
+    }
+    var dstTmp = try self.makeTempPlace(true)
+    _ = try self.cfg.emitEffectPack(self.curBlock, dstTmp, hasEnv, opsPlaces.asSlice(), ex.span)
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprEffectComb(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var cb = body.typed.getEffectComb(ex.lhs)
+    var srcP = try self.lowerExpr(cb.srcExprId, body, types)
+    var argP: u32 = NO_PLACE
+    if (cb.argExprId != NO_EXPR) {
+      var argTy = body.typed.exprs.asSlice()[@cast<usize>(cb.argExprId)].ty
+      argP = try self.lowerReborrowOrExpr(cb.argExprId, argTy, body, types)
+    }
+    var opsPlaces = Vec<u32>.new(self.alloc)
+    if (srcP != NO_PLACE) {
+      try opsPlaces.push(srcP)
+    }
+    if (argP != NO_PLACE) {
+      try opsPlaces.push(argP)
+    }
+    var dstTmp = try self.makeTempPlace(true)
+    _ = try self.cfg.emitEffectPack(
+      self.curBlock,
+      dstTmp,
+      self.strictUnsafe,
+      opsPlaces.asSlice(),
+      ex.span
+    )
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprEffectRun(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var er = body.typed.getEffectRun(ex.lhs)
+    var argPlaces = Vec<u32>.new(self.alloc)
+    if (er.isDirectCall) {
+      var callArgs = body.typed.callArgs.asSlice()
+      var ai: u32 = 0
+      while (ai < er.argCount) {
+        var aId = callArgs[@cast<usize>(er.argsStart + ai)]
+        var aTy = body.typed.exprs.asSlice()[@cast<usize>(aId)].ty
+        var ap = try self.lowerReborrowOrExpr(aId, aTy, body, types)
+        try argPlaces.push(ap)
+        ai = ai + 1
+      }
+      var si: u32 = 0
+      while (si < er.svcArgCount) {
+        var sId = callArgs[@cast<usize>(er.svcArgsStart + si)]
+        var sTy = body.typed.exprs.asSlice()[@cast<usize>(sId)].ty
+        var sp = try self.lowerReborrowOrExpr(sId, sTy, body, types)
+        try argPlaces.push(sp)
+        si = si + 1
+      }
+    } else {
+      var opP = try self.lowerExpr(er.operandId, body, types)
+      if (opP != NO_PLACE) {
+        try argPlaces.push(opP)
+      }
+    }
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var dstTmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      dstTmp = try self.makeTempPlace(true)
+    }
+    _ = try self.cfg.emitCall(
+      self.curBlock,
+      dstTmp,
+      self.pureSigIdx,
+      argPlaces.asSlice(),
+      ex.span
+    )
+    if (er.propagatesErr || er.propagatesInterrupt) {
+      var errBlk = try self.cfg.newBlock()
+      var okBlk = try self.cfg.newBlock()
+      _ = try self.cfg.addEdge(self.curBlock, errBlk)
+      _ = try self.cfg.addEdge(self.curBlock, okBlk)
+      self.curBlock = errBlk
+      self.terminated = false
+      _ = try self.emitUnwindToDepth(0, ex.span)
+      _ = try self.cfg.emitReturn(self.curBlock, NO_PLACE, ex.span)
+      self.curBlock = okBlk
+      self.terminated = false
+    }
+    return .Ok(dstTmp)
+  }
+
+  fn lowerExprEffectFail(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var ef = body.typed.getEffectFail(ex.lhs)
+    _ = try self.lowerExpr(ef.errExprId, body, types)
+    if (!self.terminated) {
+      _ = try self.emitUnwindToDepth(0, ex.span)
+      _ = try self.cfg.emitReturn(self.curBlock, NO_PLACE, ex.span)
+      self.terminated = true
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprEffectInterrupt(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+  ) -> Result<u32, AllocError> {
+    var span = body.typed.exprs.asSlice()[@cast<usize>(exprId)].span
+    if (!self.terminated) {
+      _ = try self.emitUnwindToDepth(0, span)
+      _ = try self.cfg.emitReturn(self.curBlock, NO_PLACE, span)
+      self.terminated = true
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprMatch(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var md = body.typed.getMatchExpr(ex.lhs)
+    // Phase 0 `#221`: auto-reborrow borrowed match / `if let` / `while let` scrutinees!
+    var scrutP: u32 = NO_PLACE
+    if (types.isRef(md.scrutineeTy)) {
+      scrutP = try self.lowerReborrowOrExpr(md.scrutineeId, md.scrutineeTy, body, types)
+    } else {
+      scrutP = try self.lowerExpr(md.scrutineeId, body, types)
+    }
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var entryBlk = self.curBlock
+    var mergeBlk = try self.cfg.newBlock()
+    var resTmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      resTmp = try self.makeTempPlace(true)
+    }
+    var arms = body.typed.matchArms.asSlice()
+    var bindings = body.typed.matchBindings.asSlice()
+    var anyMerge = false
+    var ai: u32 = 0
+    while (ai < md.armsLen) {
+      var arm = arms[@cast<usize>(md.armsStart + ai)]
+      var armBlk = try self.cfg.newBlock()
+      _ = try self.cfg.addEdge(entryBlk, armBlk)
+      self.curBlock = armBlk
+      self.terminated = false
+      _ = try self.pushScope()
+      var bi: u32 = 0
+      while (bi < arm.bindingsLen) {
+        var bnd = bindings[@cast<usize>(arm.bindingsStart + bi)]
+        var bp = try self.resolveLocalPlace(bnd.localDeclId, bnd.ty, body, types)
+        if (bp != NO_PLACE) {
+          try self.scopeLocals.push(bp)
+          _ = try self.cfg.emitInit(self.curBlock, bp, ex.span)
+          if (scrutP != NO_PLACE && typeNeedsBorrowCheck(types, bnd.ty, self.strictUnsafe, 0)
+            && !isUncheckedPayloadSlice(types, bnd.ty)) {
+            _ = try self.cfg.emitAssignOrigin(self.curBlock, bp, scrutP, ex.span)
+          }
+        }
+        bi = bi + 1
+      }
+      var armRes: u32 = NO_PLACE
+      if (arm.hasBlockBody) {
+        armRes = try self.lowerStmtExprNode(arm.bodyId, body, types)
+      } else {
+        armRes = try self.lowerReborrowOrExpr(arm.bodyId, ex.ty, body, types)
+      }
+      if (!self.terminated) {
+        if (resTmp != NO_PLACE) {
+          if (armRes != NO_PLACE) {
+            _ = try self.cfg.emitAssignOrigin(self.curBlock, resTmp, armRes, ex.span)
+          } else {
+            _ = try self.cfg.emitInit(self.curBlock, resTmp, ex.span)
+          }
+        }
+        _ = try self.popScope(ex.span)
+        _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+        anyMerge = true
+      } else {
+        _ = try self.popScope(ex.span)
+      }
+      ai = ai + 1
+    }
+    self.curBlock = mergeBlk
+    self.terminated = !anyMerge
+    return .Ok(resTmp)
+  }
+
+  fn lowerExprTry(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var td = body.typed.getTryExpr(ex.lhs)
+    var opP = try self.lowerExpr(td.operandId, body, types)
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var errBlk = try self.cfg.newBlock()
+    var okBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(self.curBlock, errBlk)
+    _ = try self.cfg.addEdge(self.curBlock, okBlk)
+    self.curBlock = errBlk
+    self.terminated = false
+    _ = try self.emitUnwindToDepth(0, ex.span)
+    _ = try self.cfg.emitReturn(self.curBlock, NO_PLACE, ex.span)
+    self.curBlock = okBlk
+    self.terminated = false
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0) && opP != NO_PLACE) {
+      var tmp = try self.makeTempPlace(true)
+      _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, opP, ex.span)
+      return .Ok(tmp)
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprCompoundLit(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var tmp: u32 = NO_PLACE
+    if (typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+      tmp = try self.makeTempPlace(true)
+    }
+    _ = try self.lowerInit(ex.lhs, tmp, body, types)
+    return .Ok(tmp)
+  }
+
+  fn lowerExprDropInPlace(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+    _ = try self.lowerExpr(lhs, body, types)
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprServiceGet(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+    var sg = body.typed.getServiceGet(lhs)
+    var callArgs = body.typed.callArgs.asSlice()
+    var ai: u32 = 0
+    while (ai < sg.argCount) {
+      _ = try self.lowerExpr(callArgs[@cast<usize>(sg.argsStart + ai)], body, types)
+      ai = ai + 1
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprAmbientCall(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+    var ac = body.typed.getAmbientCall(lhs)
+    var callArgs = body.typed.callArgs.asSlice()
+    var ai: u32 = 0
+    while (ai < ac.argCount) {
+      _ = try self.lowerExpr(callArgs[@cast<usize>(ac.argsStart + ai)], body, types)
+      ai = ai + 1
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprInitVariant(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+    var iv = body.typed.getInitVariant(lhs)
+    var outTy = body.typed.exprs.asSlice()[@cast<usize>(iv.outPtrExprId)].ty
+    _ = try self.lowerReborrowOrExpr(iv.outPtrExprId, outTy, body, types)
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprBuiltinCall(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var ex = body.typed.exprRef(exprId)
+    var callArgs = body.typed.callArgs.asSlice()
+    if (ex.builtinKind == BuiltinKind.Bitcast && ex.extra >= 1) {
+      var argP = try self.lowerExpr(callArgs[@cast<usize>(ex.rhs)], body, types)
+      if (argP != NO_PLACE && typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
+        return .Ok(argP)
+      }
+      return .Ok(NO_PLACE)
+    }
+    var ai: u32 = 0
+    while (ai < ex.extra) {
+      _ = try self.lowerExpr(callArgs[@cast<usize>(ex.rhs + ai)], body, types)
+      ai = ai + 1
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerExprFnToClosure(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+    var fc = body.typed.getFnToClosure(lhs)
+    _ = try self.lowerExpr(fc.srcExprId, body, types)
+    return .Ok(NO_PLACE)
+  }
+
+  /// Lowers one `TypedExpr`, returning a `PlaceId` if the expression carries a loan or refers to a
+  /// local place, else `NO_PLACE`.
+  fn lowerExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    if (exprId == NO_EXPR || self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var kind = body.typed.exprs.asSlice()[@cast<usize>(exprId)].kind
+    match kind {
+      ExprKind.DeclRef => {
+        return self.lowerExprDeclRef(exprId, body, types)
+      },
+      ExprKind.MemberAccess => {
+        return self.lowerExprMemberAccess(exprId, body, types)
+      },
+      ExprKind.Subscript => {
+        return self.lowerExprSubscript(exprId, body, types)
+      },
+      ExprKind.UnaryOp => {
+        return self.lowerExprUnaryOp(exprId, body, types)
+      },
+      ExprKind.BinaryOp => {
+        return self.lowerExprBinaryOp(exprId, body, types)
+      },
+      ExprKind.Conditional => {
+        return self.lowerExprConditional(exprId, body, types)
+      },
+      ExprKind.Cast | ExprKind.BrandWrap => {
+        return self.lowerExprCastOrBrand(exprId, body, types)
+      },
+      ExprKind.SlicePack => {
+        return self.lowerExprSlicePack(exprId, body, types)
+      },
+      ExprKind.SliceRange => {
+        return self.lowerExprSliceRange(exprId, false, body, types)
+      },
+      ExprKind.DynPack => {
+        return self.lowerExprDynPack(exprId, body, types)
+      },
+      ExprKind.DynCall => {
+        return self.lowerExprDynCall(exprId, body, types)
+      },
+      ExprKind.Call => {
+        return self.lowerExprCall(exprId, body, types)
+      },
+      ExprKind.ClosurePack => {
+        return self.lowerExprClosurePack(exprId, body, types)
+      },
+      ExprKind.ClosureCall => {
+        return self.lowerExprClosureCall(exprId, body, types)
+      },
+      ExprKind.ClosureAlloc => {
+        return self.lowerExprClosureAlloc(exprId, body, types)
+      },
+      ExprKind.EffectAlloc => {
+        return self.lowerExprEffectAlloc(exprId, body, types)
+      },
+      ExprKind.EffectThunk => {
+        return self.lowerExprEffectThunk(exprId, body, types)
+      },
+      ExprKind.EffectComb => {
+        return self.lowerExprEffectComb(exprId, body, types)
+      },
+      ExprKind.EffectRun => {
+        return self.lowerExprEffectRun(exprId, body, types)
+      },
+      ExprKind.EffectFail => {
+        return self.lowerExprEffectFail(exprId, body, types)
+      },
+      ExprKind.EffectInterrupt => {
+        return self.lowerExprEffectInterrupt(exprId, body)
+      },
+      ExprKind.Match => {
+        return self.lowerExprMatch(exprId, body, types)
+      },
+      ExprKind.Try => {
+        return self.lowerExprTry(exprId, body, types)
+      },
+      ExprKind.CompoundLit => {
+        return self.lowerExprCompoundLit(exprId, body, types)
+      },
+      ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
+        var rootNode = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
+        return self.lowerStmtExprNode(rootNode, body, types)
+      },
+      ExprKind.DropInPlace => {
+        return self.lowerExprDropInPlace(exprId, body, types)
+      },
+      ExprKind.ServiceGet => {
+        return self.lowerExprServiceGet(exprId, body, types)
+      },
+      ExprKind.AmbientCall => {
+        return self.lowerExprAmbientCall(exprId, body, types)
+      },
+      ExprKind.InitVariant => {
+        return self.lowerExprInitVariant(exprId, body, types)
+      },
+      ExprKind.BuiltinCall => {
+        return self.lowerExprBuiltinCall(exprId, body, types)
+      },
+      ExprKind.FnToClosure => {
+        return self.lowerExprFnToClosure(exprId, body, types)
+      },
+      _ => {
+        return .Ok(NO_PLACE)
+      },
+    }
+  }
+
+  // ===============================================================================================
+  // 6. StmtExprNode Lowering (Per-Kind Helpers for Lean Direct `-O0` Stack Frames)
+  // ===============================================================================================
+  fn lowerStmtExprBlock(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    _ = try self.pushScope()
+    var children = body.typed.stmtExprChildren.asSlice()
+    var lastRes: u32 = NO_PLACE
+    var ci: u32 = 0
+    while (ci < nd.childrenLen) {
+      lastRes = try self.lowerStmtExprNode(
+        children[@cast<usize>(nd.childrenStart + ci)],
+        body,
+        types
+      )
+      ci = ci + 1
+    }
+    // A result that names a local of this block (`unsafe { v: &[T] = ...; v }`)
+    // dies with the block. Carry its origin in a temporary so that a later
+    // store through a reference reads a live place.
+    if (lastRes != NO_PLACE && !self.terminated) {
+      const root = self.cfg.places.asSlice()[@cast<usize>(lastRes)].rootLocal
+      const start = self.scopeStarts.len() > 0 ? self.scopeStarts.asSlice()[self.scopeStarts.len() - 1] : 0usize
+      const locals = self.scopeLocals.asSlice()
+      for (var li: usize = start; li < locals.len; li++) {
+        if (locals[li] == root) {
+          var tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, lastRes, nd.span)
+          lastRes = tmp
+          break
+        }
+      }
+    }
+    _ = try self.popScope(nd.span)
+    return .Ok(lastRes)
+  }
+
+  fn lowerStmtExprLocalDecl(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    var lp = try self.resolveLocalPlace(nd.localDeclId, nd.localTy, body, types)
+    if (lp != NO_PLACE) {
+      try self.scopeLocals.push(lp)
+      if (nd.localInitId != NO_INIT) {
+        _ = try self.lowerInit(nd.localInitId, lp, body, types)
+      }
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprIf(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    _ = try self.lowerExpr(nd.exprId, body, types)
+    if (self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var condBlk = self.curBlock
+    var thenBlk = try self.cfg.newBlock()
+    var elseBlk: u32 = NO_BLOCK
+    if (nd.auxNode != NO_EXPR) {
+      elseBlk = try self.cfg.newBlock()
+    }
+    var mergeBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(condBlk, thenBlk)
+    _ = try self.cfg.addEdge(condBlk, (elseBlk != NO_BLOCK) ? elseBlk : mergeBlk)
+    self.curBlock = thenBlk
+    self.terminated = false
+    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+    }
+    if (elseBlk != NO_BLOCK) {
+      self.curBlock = elseBlk
+      self.terminated = false
+      _ = try self.lowerStmtExprNode(nd.auxNode, body, types)
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+      }
+    }
+    self.curBlock = mergeBlk
+    self.terminated = false
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprWhile(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    var hdrBlk = try self.cfg.newBlock()
+    var bodyBlk = try self.cfg.newBlock()
+    var exitBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+    self.curBlock = hdrBlk
+    self.terminated = false
+    _ = try self.lowerExpr(nd.exprId, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+      _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+    }
+    try self.loopStack.push(
+      LoopTarget {
+      .breakBlock = exitBlk,
+      .continueBlock = hdrBlk,
+      .scopeDepth = self.scopeStarts.len(),
+    }
+    )
+    self.curBlock = bodyBlk
+    self.terminated = false
+    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+    }
+    _ = self.loopStack.pop()
+    self.curBlock = exitBlk
+    self.terminated = false
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprDoWhile(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    var bodyBlk = try self.cfg.newBlock()
+    var condBlk = try self.cfg.newBlock()
+    var exitBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+    try self.loopStack.push(
+      LoopTarget {
+      .breakBlock = exitBlk,
+      .continueBlock = condBlk,
+      .scopeDepth = self.scopeStarts.len(),
+    }
+    )
+    self.curBlock = bodyBlk
+    self.terminated = false
+    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, condBlk)
+    }
+    _ = self.loopStack.pop()
+    self.curBlock = condBlk
+    self.terminated = false
+    _ = try self.lowerExpr(nd.exprId, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+      _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+    }
+    self.curBlock = exitBlk
+    self.terminated = false
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprFor(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    _ = try self.pushScope()
+    if (nd.auxNode != NO_EXPR) {
+      _ = try self.lowerStmtExprNode(nd.auxNode, body, types)
+    } else if (nd.expr2Id != NO_EXPR) {
+      _ = try self.lowerExpr(nd.expr2Id, body, types)
+    }
+    if (!self.terminated) {
+      var hdrBlk = try self.cfg.newBlock()
+      var bodyBlk = try self.cfg.newBlock()
+      var stepBlk = try self.cfg.newBlock()
+      var exitBlk = try self.cfg.newBlock()
+      _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+      self.curBlock = hdrBlk
+      self.terminated = false
+      if (nd.exprId != NO_EXPR) {
+        _ = try self.lowerExpr(nd.exprId, body, types)
+      }
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+        _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+      }
+      try self.loopStack.push(
+        LoopTarget {
+        .breakBlock = exitBlk,
+        .continueBlock = stepBlk,
+        .scopeDepth = self.scopeStarts.len(),
+      }
+      )
+      self.curBlock = bodyBlk
+      self.terminated = false
+      _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, stepBlk)
+      }
+      _ = self.loopStack.pop()
+      self.curBlock = stepBlk
+      self.terminated = false
+      if (nd.expr3Id != NO_EXPR) {
+        _ = try self.lowerExpr(nd.expr3Id, body, types)
+      }
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+      }
+      self.curBlock = exitBlk
+      self.terminated = false
+    }
+    _ = try self.popScope(nd.span)
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprReturn(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    var rv: u32 = NO_PLACE
+    if (nd.exprId != NO_EXPR) {
+      rv = try self.lowerExpr(nd.exprId, body, types)
+    }
+    if (!self.terminated) {
+      var retSlot: u32 = NO_PLACE
+      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, body.returnTy, self.strictUnsafe, 0)) {
+        var rt = try self.makeTempPlace(true)
+        _ = try self.cfg.emitAssignOrigin(self.curBlock, rt, rv, nd.span)
+        retSlot = rt
+      }
+      _ = try self.emitUnwindToDepth(0, nd.span)
+      _ = try self.cfg.emitReturn(self.curBlock, retSlot, nd.span)
+      self.terminated = true
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprBreak(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+  ) -> Result<u32, AllocError> {
+    var span = body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)].span
+    var lsLen = self.loopStack.len()
+    if (lsLen > 0 && !self.terminated) {
+      var lt = self.loopStack.asSlice()[lsLen - 1]
+      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.cfg.addEdge(self.curBlock, lt.breakBlock)
+      self.terminated = true
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  fn lowerStmtExprContinue(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+  ) -> Result<u32, AllocError> {
+    var span = body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)].span
+    var lsLen = self.loopStack.len()
+    if (lsLen > 0 && !self.terminated) {
+      var lt = self.loopStack.asSlice()[lsLen - 1]
+      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.cfg.addEdge(self.curBlock, lt.continueBlock)
+      self.terminated = true
+    }
+    return .Ok(NO_PLACE)
+  }
+
+  /// Lowers one `StmtExprNode` inside a GNU statement expression / `unsafe { ... }` / `match` block arm.
+  fn lowerStmtExprNode(
+    self: &mut Self,
+    nodeId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    if (nodeId == NO_EXPR || self.terminated) {
+      return .Ok(NO_PLACE)
+    }
+    var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
+    match nd.kind {
+      StmtExprNodeKind.Block => {
+        return self.lowerStmtExprBlock(nodeId, body, types)
+      },
+      StmtExprNodeKind.Expr => {
+        return self.lowerExpr(nd.exprId, body, types)
+      },
+      StmtExprNodeKind.LocalDecl => {
+        return self.lowerStmtExprLocalDecl(nodeId, body, types)
+      },
+      StmtExprNodeKind.If => {
+        return self.lowerStmtExprIf(nodeId, body, types)
+      },
+      StmtExprNodeKind.While => {
+        return self.lowerStmtExprWhile(nodeId, body, types)
+      },
+      StmtExprNodeKind.DoWhile => {
+        return self.lowerStmtExprDoWhile(nodeId, body, types)
+      },
+      StmtExprNodeKind.For => {
+        return self.lowerStmtExprFor(nodeId, body, types)
+      },
+      StmtExprNodeKind.Return => {
+        return self.lowerStmtExprReturn(nodeId, body, types)
+      },
+      StmtExprNodeKind.Break => {
+        return self.lowerStmtExprBreak(nodeId, body)
+      },
+      StmtExprNodeKind.Continue => {
+        return self.lowerStmtExprContinue(nodeId, body)
+      },
+      _ => {
+        return .Ok(NO_PLACE)
+      },
+    }
+  }
+
+  // ===============================================================================================
+  // 7. Statement Lowering (Per-Kind Helpers for Lean Direct `-O0` Stack Frames)
+  // ===============================================================================================
+  fn lowerStmtCompound(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    _ = try self.pushScope()
+    var children = body.stmtChildren.asSlice()
+    var ci: u32 = 0
+    while (ci < st.childrenLen) {
+      _ = try self.lowerStmt(children[@cast<usize>(st.childrenStart + ci)], body, types)
+      ci = ci + 1
+    }
+    return self.popScope(st.span)
+  }
+
+  fn lowerStmtDecl(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    if (st.childrenLen > 0) {
+      var children = body.stmtChildren.asSlice()
+      var ci: u32 = 0
+      while (ci < st.childrenLen) {
+        _ = try self.lowerStmt(children[@cast<usize>(st.childrenStart + ci)], body, types)
+        ci = ci + 1
+      }
+      return .Ok(true)
+    }
+    if (st.localDeclIdx != NO_DECL && @cast<usize>(st.localDeclIdx) < body.localDecls.len()) {
+      var ld = body.localDecls.asSlice()[@cast<usize>(st.localDeclIdx)]
+      if (!ld.isStaticLocal && !ld.isExtern) {
+        try self.scopeLocals.push(st.localDeclIdx)
+        if (ld.initId != NO_INIT) {
+          _ = try self.lowerInit(ld.initId, st.localDeclIdx, body, types)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn lowerStmtExpr(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var exprId = body.stmts.asSlice()[@cast<usize>(stmtId)].exprId
+    if (exprId != NO_EXPR) {
+      _ = try self.lowerExpr(exprId, body, types)
+      var ex = body.typed.exprRef(exprId)
+      if (
+        types.hasDrop(ex.ty)
+        && ex.kind != ExprKind.DeclRef
+        && !(ex.kind == ExprKind.BinaryOp && ex.binaryOp == BinaryOpKind.Assign)
+      ) {
+        _ = try self.cfg.recordTempDrop(stmtId, exprId)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn lowerStmtIf(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    _ = try self.lowerExpr(st.exprId, body, types)
+    if (self.terminated) {
+      return .Ok(true)
+    }
+    var condBlk = self.curBlock
+    var thenBlk = try self.cfg.newBlock()
+    var hasElse = st.auxStmt != NO_STMT
+    var elseBlk: u32 = NO_BLOCK
+    if (hasElse) {
+      elseBlk = try self.cfg.newBlock()
+    }
+    var mergeBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(condBlk, thenBlk)
+    _ = try self.cfg.addEdge(condBlk, hasElse ? elseBlk : mergeBlk)
+
+    self.curBlock = thenBlk
+    self.terminated = false
+    _ = try self.lowerStmt(st.bodyStmt, body, types)
+    var thenFalls = !self.terminated
+    if (thenFalls) {
+      _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+    }
+
+    var elseFalls = !hasElse
+    if (hasElse) {
+      self.curBlock = elseBlk
+      self.terminated = false
+      _ = try self.lowerStmt(st.auxStmt, body, types)
+      elseFalls = !self.terminated
+      if (elseFalls) {
+        _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
+      }
+    }
+
+    self.curBlock = mergeBlk
+    self.terminated = !thenFalls && !elseFalls
+    return .Ok(true)
+  }
+
+  fn lowerStmtWhile(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    var hdrBlk = try self.cfg.newBlock()
+    var bodyBlk = try self.cfg.newBlock()
+    var exitBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+
+    self.curBlock = hdrBlk
+    self.terminated = false
+    _ = try self.lowerExpr(st.exprId, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+      _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+    }
+
+    try self.loopStack.push(
+      LoopTarget {
+      .breakBlock = exitBlk,
+      .continueBlock = hdrBlk,
+      .scopeDepth = self.scopeStarts.len(),
+    }
+    )
+    self.curBlock = bodyBlk
+    self.terminated = false
+    _ = try self.lowerStmt(st.bodyStmt, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+    }
+    _ = self.loopStack.pop()
+
+    self.curBlock = exitBlk
+    self.terminated = false
+    return .Ok(true)
+  }
+
+  fn lowerStmtDoWhile(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    var bodyBlk = try self.cfg.newBlock()
+    var condBlk = try self.cfg.newBlock()
+    var exitBlk = try self.cfg.newBlock()
+    _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+
+    try self.loopStack.push(
+      LoopTarget {
+      .breakBlock = exitBlk,
+      .continueBlock = condBlk,
+      .scopeDepth = self.scopeStarts.len(),
+    }
+    )
+    self.curBlock = bodyBlk
+    self.terminated = false
+    _ = try self.lowerStmt(st.bodyStmt, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, condBlk)
+    }
+    _ = self.loopStack.pop()
+
+    self.curBlock = condBlk
+    self.terminated = false
+    _ = try self.lowerExpr(st.exprId, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+      _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+    }
+    self.curBlock = exitBlk
+    self.terminated = false
+    return .Ok(true)
+  }
+
+  fn lowerStmtFor(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    _ = try self.pushScope()
+    if (st.auxStmt != NO_STMT) {
+      _ = try self.lowerStmt(st.auxStmt, body, types)
+    } else if (st.expr2Id != NO_EXPR) {
+      _ = try self.lowerExpr(st.expr2Id, body, types)
+    }
+    if (!self.terminated) {
+      var hdrBlk = try self.cfg.newBlock()
+      var bodyBlk = try self.cfg.newBlock()
+      var stepBlk = try self.cfg.newBlock()
+      var exitBlk = try self.cfg.newBlock()
+      _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+
+      self.curBlock = hdrBlk
+      self.terminated = false
+      if (st.exprId != NO_EXPR) {
+        _ = try self.lowerExpr(st.exprId, body, types)
+      }
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, bodyBlk)
+        _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+      }
+
+      try self.loopStack.push(
+        LoopTarget {
+        .breakBlock = exitBlk,
+        .continueBlock = stepBlk,
+        .scopeDepth = self.scopeStarts.len(),
+      }
+      )
+      self.curBlock = bodyBlk
+      self.terminated = false
+      _ = try self.lowerStmt(st.bodyStmt, body, types)
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, stepBlk)
+      }
+      _ = self.loopStack.pop()
+
+      self.curBlock = stepBlk
+      self.terminated = false
+      if (st.expr3Id != NO_EXPR) {
+        _ = try self.lowerExpr(st.expr3Id, body, types)
+      }
+      if (!self.terminated) {
+        _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
+      }
+      self.curBlock = exitBlk
+      self.terminated = false
+    }
+    return self.popScope(st.span)
+  }
+
+  fn lowerStmtSwitch(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    _ = try self.lowerExpr(st.exprId, body, types)
+    if (self.terminated) {
+      return .Ok(true)
+    }
+    var dispBlk = self.curBlock
+    var exitBlk = try self.cfg.newBlock()
+    var cases = body.switchCases.asSlice()
+    var hasDef = false
+    var ci: usize = 0
+    while (ci < cases.len) {
+      if (cases[ci].switchIdx == st.switchIdx) {
+        var cBlk = try self.getOrMakeLabelBlock(cases[ci].labelId)
+        _ = try self.cfg.addEdge(dispBlk, cBlk)
+        if (cases[ci].isDefault) {
+          hasDef = true
+        }
+      }
+      ci = ci + 1
+    }
+    if (!hasDef) {
+      _ = try self.cfg.addEdge(dispBlk, exitBlk)
+    }
+    var contTarget: u32 = exitBlk
+    if (self.loopStack.len() > 0) {
+      contTarget = self.loopStack.asSlice()[self.loopStack.len() - 1].continueBlock
+    }
+    try self.loopStack.push(
+      LoopTarget {
+      .breakBlock = exitBlk,
+      .continueBlock = contTarget,
+      .scopeDepth = self.scopeStarts.len(),
+    }
+    )
+    self.terminated = true
+    _ = try self.lowerStmt(st.bodyStmt, body, types)
+    if (!self.terminated) {
+      _ = try self.cfg.addEdge(self.curBlock, exitBlk)
+    }
+    _ = self.loopStack.pop()
+    self.curBlock = exitBlk
+    self.terminated = false
+    return .Ok(true)
+  }
+
+  fn lowerStmtBreak(self: &mut Self, stmtId: u32, body: &TypedBody) -> Result<bool, AllocError> {
+    var span = body.stmts.asSlice()[@cast<usize>(stmtId)].span
+    var lsLen = self.loopStack.len()
+    if (lsLen > 0) {
+      var lt = self.loopStack.asSlice()[lsLen - 1]
+      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.cfg.addEdge(self.curBlock, lt.breakBlock)
+      self.terminated = true
+    }
+    return .Ok(true)
+  }
+
+  fn lowerStmtContinue(self: &mut Self, stmtId: u32, body: &TypedBody) -> Result<bool, AllocError> {
+    var span = body.stmts.asSlice()[@cast<usize>(stmtId)].span
+    var lsLen = self.loopStack.len()
+    if (lsLen > 0) {
+      var lt = self.loopStack.asSlice()[lsLen - 1]
+      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.cfg.addEdge(self.curBlock, lt.continueBlock)
+      self.terminated = true
+    }
+    return .Ok(true)
+  }
+
+  fn lowerStmtGoto(self: &mut Self, stmtId: u32, body: &TypedBody) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    if (st.labelId != NO_LABEL) {
+      var tgt = try self.getOrMakeLabelBlock(st.labelId)
+      var di = self.activeDropInfo()
+      try self.gotos.push(
+        GotoSite {
+        .labelId = st.labelId,
+        .blockId = self.curBlock,
+        .dropDepth = di.count,
+        .lastDropPlace = di.lastPlace,
+        .span = st.span,
+      }
+      )
+      _ = try self.cfg.addEdge(self.curBlock, tgt)
+      self.terminated = true
+    }
+    return .Ok(true)
+  }
+
+  fn lowerStmtReturn(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+    var rv: u32 = NO_PLACE
+    if (st.exprId != NO_EXPR) {
+      rv = try self.lowerExpr(st.exprId, body, types)
+    }
+    if (!self.terminated) {
+      var retSlot: u32 = NO_PLACE
+      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, body.returnTy, self.strictUnsafe, 0)) {
+        var rt = try self.makeTempPlace(true)
+        _ = try self.cfg.emitAssignOrigin(self.curBlock, rt, rv, st.span)
+        retSlot = rt
+      }
+      _ = try self.emitUnwindToDepth(0, st.span)
+      _ = try self.cfg.emitReturn(self.curBlock, retSlot, st.span)
+      self.terminated = true
+    }
+    return .Ok(true)
+  }
+
+  /// Lowers one `TypedStmt` into `BorrowCfg` blocks and ops.
+  fn lowerStmt(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    if (stmtId == NO_STMT) {
+      return .Ok(true)
+    }
+    var st = &body.stmts.asSlice()[@cast<usize>(stmtId)]
+
+    if (st.kind == StmtKind.Label || st.kind == StmtKind.Case || st.kind == StmtKind.Default) {
+      if (st.labelId != NO_LABEL) {
+        var lblBlk = try self.getOrMakeLabelBlock(st.labelId)
+        self.recordLabelDefinition(st.labelId, st.span)
+        if (!self.terminated) {
+          _ = try self.cfg.addEdge(self.curBlock, lblBlk)
+        }
+        self.curBlock = lblBlk
+        self.terminated = false
+      }
+      return self.lowerStmt(st.bodyStmt, body, types)
+    }
+
+    if (self.terminated) {
+      return .Ok(true)
+    }
+
+    match st.kind {
+      StmtKind.Compound => {
+        return self.lowerStmtCompound(stmtId, body, types)
+      },
+      StmtKind.UnsafeBlock => {
+        return self.lowerStmt(st.bodyStmt, body, types)
+      },
+      StmtKind.Decl => {
+        return self.lowerStmtDecl(stmtId, body, types)
+      },
+      StmtKind.Expr => {
+        return self.lowerStmtExpr(stmtId, body, types)
+      },
+      StmtKind.If => {
+        return self.lowerStmtIf(stmtId, body, types)
+      },
+      StmtKind.While => {
+        return self.lowerStmtWhile(stmtId, body, types)
+      },
+      StmtKind.DoWhile => {
+        return self.lowerStmtDoWhile(stmtId, body, types)
+      },
+      StmtKind.For => {
+        return self.lowerStmtFor(stmtId, body, types)
+      },
+      StmtKind.Switch => {
+        return self.lowerStmtSwitch(stmtId, body, types)
+      },
+      StmtKind.Break => {
+        return self.lowerStmtBreak(stmtId, body)
+      },
+      StmtKind.Continue => {
+        return self.lowerStmtContinue(stmtId, body)
+      },
+      StmtKind.Goto => {
+        return self.lowerStmtGoto(stmtId, body)
+      },
+      StmtKind.Return => {
+        return self.lowerStmtReturn(stmtId, body, types)
+      },
+      _ => {
+        return .Ok(true)
+      },
+    }
+  }
+}
+
+// =================================================================================================
+// 8. Public CFG Build & Full Borrow-Check Entrypoints
+// =================================================================================================
+/// Builds a compact `BorrowCfg` directly from a checked `TypedBody` (zero SSA lowering).
+pub fn buildCfgFromTypedBody(
+  a: AllocRef,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  types: &TypeArena,
+  strictUnsafe: bool,
+) -> Result<BorrowCfg, AllocError> {
+  _ = unitDecls
+  var lowerer = try BodyCfgLowerer.make(a, strictUnsafe)
+  // Configure return-lifetime enforcement (`V0075` `LifetimeMismatch`) from function's `BorrowSigSummary`.
+  var fnU = stripTypeWrappers(types, body.funcTy)
+  if (fnU.isValid() && types.node(fnU).kind == TypeKind.Function) {
+    var fnNode = types.node(fnU)
+    var bsig: TypeBorrowSig = fnNode.borrowSig
+    if (
+      bsig.hasRefParamOrReturn
+      && (
+      bsig.retSlotCount > 0
+      || types.isRef(body.returnTy)
+      || hasExplicitLifetimeApp(types, body.returnTy)
+      || isAnyCheckedRefOrSliceOrDyn(types, body.returnTy)
+      )
+    ) {
+      lowerer.cfg.allowedReturnParamMask = bsig.returnOriginMask
+    }
+  }
+  _ = try lowerer.pushScope() // Scope depth 0 owns by-value `hasDrop` parameters!
+  var locals = body.localDecls.asSlice()
+  var li: usize = 0
+  while (li < locals.len) {
+    var ld = &locals[li]
+    var canHold = typeNeedsBorrowCheck(types, ld.ty, strictUnsafe, 0)
+    var isCpy = canHold ? effectiveIsCopy(types, ld.ty, strictUnsafe) : true
+    var hasDrp = canHold ? types.hasDrop(ld.ty) : false
+    var ownDrp = hasDrp ? tagHasOwnDrop(types, ld.ty) : false
+    var nf = (ld.ty.isValid() && ld.ty.index >= SCALAR_COUNT) ? structFieldCount(types, ld.ty) : 0
+    var pid = try lowerer.cfg.addLocalEx(ld.isParam, isCpy, hasDrp, ownDrp, canHold, nf)
+    if (canHold) {
+      var fMask = refFieldMaskOf(types, ld.ty)
+      if (fMask != 0) {
+        lowerer.cfg.setPartialFieldMask(pid, fMask)
+      }
+    }
+    if (ld.isParam) {
+      _ = try lowerer.cfg.emitInit(lowerer.curBlock, pid, ld.span)
+      // A parameter with only `'static` lifetimes borrows from no caller scope: it gets no
+      // parameter origin, so it may be returned or stored under any lifetime. Call sites
+      // enforce the bound on the argument (`staticArgMask`). An invariant position keeps
+      // its origin: a `'static` slot cannot be returned as a shorter one.
+      // Moving a by-value handle into an owned enum variant does not
+      // borrow the parameter for the lifetime of a different variant.
+      if (canHold && ld.paramIndex < 64
+        && !(typeIsStaticOnlyBorrow(types, ld.ty) && staticBorrowIsCovariant(types, ld.ty, 0))
+        && (isCpy || lowerer.cfg.allowedReturnParamMask == ~0u64 || needsTracking(types, ld.ty, true, 0, true))) {
+        _ = try lowerer.cfg.emitParamOrigin(lowerer.curBlock, pid, @cast<u16>(ld.paramIndex), ld.span)
+        if (!needsTracking(types, ld.ty, true, 0, true)) {
+          lowerer.cfg.borrowlessParamMask = lowerer.cfg.borrowlessParamMask | bit64(@cast<u32>(ld.paramIndex))
+        }
+      }
+      if (hasDrp) {
+        try lowerer.scopeLocals.push(pid)
+      }
+    } else if (ld.isStaticLocal || ld.isExtern) {
+      // Phase 0 `#227`: static/extern locals are initialized prior to body entry.
+      _ = try lowerer.cfg.emitInit(lowerer.curBlock, pid, ld.span)
+    }
+    li = li + 1
+  }
+  if (body.rootStmt != NO_STMT) {
+    _ = try lowerer.lowerStmt(body.rootStmt, body, types)
+  }
+  if (!lowerer.terminated) {
+    _ = try lowerer.popScope(Span.empty())
+    lowerer.cfg.markExit(lowerer.curBlock)
+  }
+  _ = try lowerer.verifyGotosAgainstDropScopes()
+  var outCfg = replace<BorrowCfg>(&mut lowerer.cfg, BorrowCfg.make(a))
+  return .Ok(outCfg)
+}
+
+/// Runs the full Fast Bitset NLL Borrow Checker on one `TypedBody` (with O(1) trivial-function skip
+/// and `traceEnabled`-gated nanosecond `Instant` instrumentation — zero timing syscalls when
+/// `--trace` is off!).
+pub fn checkTypedBody(
+  a: AllocRef,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  types: &TypeArena,
+  strictUnsafe: bool,
+  traceEnabled: bool,
+) -> Result<BorrowCheckResult, AllocError> {
+  var t0 = traceEnabled ? Instant.now() : Instant { .ns = 0 }
+  if (isTrivialTypedBody(body, types, strictUnsafe)) {
+    var elNs: u64 = 0
+    if (traceEnabled) {
+      var t1 = Instant.now()
+      elNs = elapsedNs(&t0, &t1)
+    }
+    return .Ok(
+      BorrowCheckResult {
+      .findings = Vec<BorrowFinding>.new(a),
+      .dropFlagPlaces = Vec<u32>.new(a),
+      .dropPlan = DropPlan.empty(a),
+      .skippedTrivial = true,
+      .usedSingleWord = true,
+      .numBlocks = 0,
+      .numOps = 0,
+      .numPlaces = 0,
+      .numLoans = 0,
+      .numOriginSlots = 0,
+      .elapsedNs = elNs,
+    }
+    )
+  }
+  var cfg = try buildCfgFromTypedBody(a, body, unitDecls, types, strictUnsafe)
+  var res = try solveBorrowCfgWithTiming(a, &mut cfg, false)
+  if (traceEnabled) {
+    var t1 = Instant.now()
+    res.elapsedNs = elapsedNs(&t0, &t1)
+  }
+  return .Ok(res)
+}

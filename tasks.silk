@@ -1,0 +1,234 @@
+// Dev release tasks run on Linux, after both native builds finish.
+import std.build
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.io
+import std.json { JsonDoc, JsonKind }
+import std.mem.allocator { AllocRef }
+import std.os.proc { _exit }
+import std.proc
+import std.text
+
+fn die(message: str) {
+  io.eprintln(message)
+  unsafe { _exit(1) }
+}
+
+fn append(out: &mut ByteBuf, s: str) {
+  match out.pushStr(s) {
+    .Ok(_) => {},
+    .Err(_) => { die("Out of memory") },
+  }
+}
+
+fn concat(a: AllocRef, first: str, second: str, third: str) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  append(&mut out, first)
+  append(&mut out, second)
+  append(&mut out, third)
+  return out
+}
+
+fn command(a: AllocRef, args: &[str]) -> ByteBuf {
+  var result = match proc.runCapture(a, args, .None) {
+    .Ok(x) => x,
+    .Err(_) => {
+      die(args[0])
+      return ByteBuf.new(a)
+    },
+  }
+  if (result.code != 0) {
+    io.eprint("Command failed: ")
+    die(args[0])
+  }
+  // ProcOutput owns stdout, so keep a copy beyond the lifetime of result.
+  var out = ByteBuf.new(a)
+  append(&mut out, result.stdout.asStr())
+  return out
+}
+
+fn write(a: AllocRef, path: str, data: str) {
+  match fs.writeFile(a, path, data) {
+    .Ok(_) => {},
+    .Err(_) => { die(path) },
+  }
+}
+
+// curl imports the token from the environment, keeping it out of argv.
+fn request(a: AllocRef, method: str, path: str, contentType: str, data: str, allowMissing: bool) -> ByteBuf {
+  var url = concat(a, "https://api.cloudflare.com/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}/r2/buckets", path, "")
+  var header = concat(a, "Content-Type: ", contentType, "")
+  var args: [18]str = {
+    "curl", "-sS", "--variable", "%CLOUDFLARE_API_TOKEN", "--variable", "%CLOUDFLARE_ACCOUNT_ID",
+    "--expand-header", "Authorization: Bearer {{CLOUDFLARE_API_TOKEN}}",
+    "--expand-url", url.asStr(), "-w", "%{http_code}", "-X", method, "-H", header.asStr(),
+    "--data-binary", data,
+  }
+  var body = command(a, args)
+  var n = body.len()
+  if (n < 3) { die("Missing HTTP status from Cloudflare") }
+  var status = body.asStr()[n - 3..n]
+  if (allowMissing && text.eq(status, "404")) {
+    return ByteBuf.new(a)
+  }
+  if (status[0] != '2') {
+    io.eprint("Cloudflare R2 returned HTTP ")
+    io.eprintln(status)
+    die(body.asStr()[0..n - 3])
+  }
+  if (n == 3 && text.eq(method, "GET")) { die("Empty response from R2") }
+  body.truncate(n - 3)
+  return body
+}
+
+const MANIFEST: str = "/vel-releases/objects/releases.json"
+
+fn releaseId(a: AllocRef) -> ByteBuf {
+  var countArgs: [4]str = { "git", "rev-list", "--count", "HEAD" }
+  var hashArgs: [3]str = { "git", "rev-parse", "HEAD" }
+  var count = command(a, countArgs)
+  var hash = command(a, hashArgs)
+  return concat(a, text.trimAscii(count.asStr()), "-", hash.asStr()[0..12])
+}
+
+fn commitCount(id: str) -> u64 {
+  if (id.len == 0) { return 0 }
+  var end = match text.findByte(id, '-', 0) {
+    .Some(i) => i,
+    .None => {
+      die("Invalid release ID")
+      return 0
+    },
+  }
+  return match text.parseU64(id[0..end]) {
+    .Some(n) => n,
+    .None => {
+      die("Invalid commit count")
+      return 0
+    },
+  }
+}
+
+// Both binaries are staged by Actions. Package the matching stdlib and C headers
+// from this checkout in the locations the compiler searches relative to bin/silk.
+fn upload(a: AllocRef, id: str, target: str) -> ByteBuf {
+  var binary = concat(a, "build/", target, "/silk")
+  var archive = concat(a, "build/silk-", target, ".tar.gz")
+  var tar: [13]str = {
+    "tar", "--use-compress-program=gzip -1", "-cf", archive.asStr(),
+    "--transform=s,^build/[^/]*/silk$,bin/silk,",
+    "--transform=s,^stdlib,lib/silk/stdlib,",
+    "--transform=s,^compiler/headers,headers,",
+    "--transform=s,^compiler/src/c/runtime,src/c/runtime,",
+    "--", binary.asStr(), "stdlib", "compiler/headers", "compiler/src/c/runtime",
+  }
+  _ = command(a, tar)
+  var sha: [2]str = { "sha256sum", archive.asStr() }
+  var digest = command(a, sha)
+  digest.truncate(64)
+  var key = concat(a, "/vel-releases/objects/", id, "/silk-")
+  append(&mut key, target)
+  append(&mut key, ".tar.gz")
+  var data = concat(a, "@", archive.asStr(), "")
+  _ = request(a, "PUT", key.asStr(), "application/gzip", data.asStr(), false)
+  return digest
+}
+
+// Only the final PUT makes a release visible. The two workflows share a
+// concurrency group, so pinning and publishing never overwrite each other.
+fn update(a: AllocRef, id: str, pinning: bool) -> i32 {
+  var raw = request(a, "GET", MANIFEST, "application/json", "", !pinning)
+  if (raw.isEmpty()) {
+    append(&mut raw, "{\"latest\":\"\",\"pinned\":\"\",\"releases\":{}}")
+  }
+  var doc = match JsonDoc.parse(a, raw.asStr()) {
+    .Ok(d) => d,
+    .Err(_) => {
+      die("Invalid releases.json")
+      return 1
+    },
+  }
+  var releases = match doc.get(doc.root(), "releases") {
+    .Some(r) => r,
+    .None => {
+      die("Missing releases")
+      return 1
+    },
+  }
+  if (doc.kind(releases) != JsonKind.Object) { die("Invalid releases") }
+  var latest = match doc.getStr(doc.root(), "latest") {
+    .Some(s) => s,
+    .None => {
+      die("Missing latest")
+      return 1
+    },
+  }
+  var pinned = match doc.getStr(doc.root(), "pinned") {
+    .Some(s) => s,
+    .None => {
+      die("Missing pinned")
+      return 1
+    },
+  }
+  var exists = match doc.get(releases, id) { .Some(_) => true, .None => false }
+  if (pinning && !exists) { die("Cannot pin an unpublished release") }
+  if (!pinning && exists) {
+    io.println("Already published")
+    return 0
+  }
+
+  // A slow build must not roll back latest. A squash merge can tie the initial branch build.
+  var newest = !pinning && commitCount(id) >= commitCount(latest)
+  var out = ByteBuf.new(a)
+  append(&mut out, "{\n  \"latest\": \"")
+  append(&mut out, newest ? id : latest)
+  append(&mut out, "\",\n  \"pinned\": \"")
+  append(&mut out, pinning ? id : pinned)
+  append(&mut out, "\",\n  \"releases\": ")
+  match doc.stringify(releases, &mut out) {
+    .Ok(_) => {},
+    .Err(_) => { die("Cannot serialize releases") },
+  }
+  if (!pinning) {
+    var linux = upload(a, id, "linux-x86_64")
+    var mac = upload(a, id, "macos-arm64")
+    if (newest) {
+      _ = request(a, "PUT", "/vel-releases/objects/install.sh", "text/plain", "@install.sh", false)
+    }
+    out.truncate(out.len() - 1)
+    if (doc.objectLen(releases) > 0) { append(&mut out, ",") }
+    append(&mut out, "\"")
+    append(&mut out, id)
+    append(&mut out, "\":{\"linux-x86_64\":\"")
+    append(&mut out, linux.asStr())
+    append(&mut out, "\",\"macos-arm64\":\"")
+    append(&mut out, mac.asStr())
+    append(&mut out, "\"}}")
+  }
+  append(&mut out, "\n}\n")
+  write(a, "build/releases.json", out.asStr())
+  _ = request(a, "PUT", MANIFEST, "application/json", "@build/releases.json", false)
+  io.print(pinning ? "Pinned " : "Published ")
+  io.println(id)
+  return 0
+}
+
+fn publish(ctx: &mut build.TaskCtx) -> i32 {
+  var id = releaseId(ctx.alloc)
+  return update(ctx.alloc, id.asStr(), false)
+}
+
+fn pin(ctx: &mut build.TaskCtx) -> i32 {
+  if (ctx.args.len != 1) { die("Usage: silk task pin COUNT-HASH") }
+  return update(ctx.alloc, ctx.args[0], true)
+}
+
+fn configure(b: &mut build.Build) -> i32 {
+  _ = b.task("publish", "Upload both compilers to R2", publish)
+  _ = b.task("pin", "Select an existing release as the default", pin)
+  return 0
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  return build.runMain(argc, argv, configure)
+}

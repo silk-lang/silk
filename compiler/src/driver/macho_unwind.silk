@@ -1,0 +1,1097 @@
+//! Checked lowering of relocated ARM64 compact-unwind records to `__TEXT,__unwind_info`
+//! (`driver.macho_unwind`).
+import backend.aarch64_encode as enc
+import driver.macho_error { LinkError, linkError, linkError2, mapAlloc }
+import driver.macho_input {
+  InputReloc,
+  InputSection,
+  InputSymbol,
+  InputUnit,
+  SectionKind,
+  SilkFuncMeta,
+  SilkObjMeta,
+  nativeOwnerChunk,
+  rAbs64,
+}
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Le, readU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// One compact-unwind record after function, personality GOT and LSDA address resolution.
+pub struct Record {
+  /// Absolute address of the function body, not an incremental call thunk.
+  pub functionVaddr: u64,
+  /// Covered machine-code byte length.
+  pub functionLength: u64,
+  /// ARM64 compact encoding; personality and LSDA flags are replaced by the builder.
+  pub encoding: u64,
+  /// Absolute address of the personality's chained-fixup GOT slot, or zero.
+  pub personalityGotVaddr: u64,
+  /// Absolute LSDA address in `__gcc_except_tab`, or zero.
+  pub lsdaVaddr: u64,
+}
+
+struct Entry {
+  offset: u64,
+  encoding: u64,
+  lsda: u64,
+}
+
+owned struct Frames {
+  offsets: Vec<u64>,
+  index: InternIndex,
+}
+
+struct Cursor {
+  at: usize,
+  end: usize,
+}
+
+/// A canonical symbol spelling and its final function-body or data address.
+pub owned struct ResolvedSymbol {
+  pub name: ByteBuf,
+  pub vaddr: u64,
+}
+
+/// A resolved personality routine and the GOT slot holding its chained rebase or bind.
+pub struct Personality {
+  pub targetVaddr: u64,
+  pub gotVaddr: u64,
+}
+
+/// An input section offset whose final address changed during function-body placement.
+pub struct LocalAddress {
+  pub section: usize,
+  pub offset: u64,
+  pub vaddr: u64,
+}
+
+fn word(bytes: &[u8], at: usize, width: usize) -> u64 {
+  var value: u64 = 0u64
+  var i: usize = 0
+  while (i < width) {
+    value = value | ((@cast<u64>(bytes[at + i])) << @cast<u32>(i * 8))
+    i = i + 1
+  }
+  return value
+}
+
+fn read(a: AllocRef, bytes: &[u8], cursor: &mut Cursor, width: usize) -> Result<u64, LinkError> {
+  if (width > cursor.end - cursor.at) {
+    return .Err(linkError(a, "truncated __eh_frame record"))
+  }
+  const value = word(bytes, cursor.at, width)
+  cursor.at = cursor.at + width
+  return .Ok(value)
+}
+
+fn leb(a: AllocRef, bytes: &[u8], cursor: &mut Cursor, isSigned: bool) -> Result<u64, LinkError> {
+  var value: u64 = 0u64
+  var shift: u32 = 0
+  while (true) {
+    const b = try read(a, bytes, cursor, 1)
+    const payload = b & 127u64
+    if (shift == 63 && ((!isSigned && payload > 1u64) || (isSigned && payload != 0u64 && payload != 127u64))) {
+      return .Err(linkError(a, "overflowing __eh_frame LEB128"))
+    }
+    value = value | (payload << shift)
+    if ((b & 128u64) == 0u64) {
+      const bits = shift + 7
+      if (isSigned && (b & 64u64) != 0u64 && bits < 64) {
+        value = value | (U64_MAX << bits)
+      }
+      return .Ok(value)
+    }
+    if (shift >= 63) {
+      return .Err(linkError(a, "overflowing __eh_frame LEB128"))
+    }
+    shift = shift + 7
+  }
+  return .Ok(value)
+}
+
+fn encoded(
+  a: AllocRef,
+  bytes: &[u8],
+  cursor: &mut Cursor,
+  encoding: u64,
+  sectionVaddr: u64,
+) -> Result<u64, LinkError> {
+  const application = encoding & 0x70u64
+  if (encoding == 0xFFu64 || (application != 0u64 && application != 0x10u64)) {
+    return .Err(linkError(a, "unsupported __eh_frame pointer encoding"))
+  }
+  const site = sectionVaddr + @cast<u64>(cursor.at)
+  const format = encoding & 15u64
+  var value: u64 = 0u64
+  if (format == 1u64 || format == 9u64) {
+    value = try leb(a, bytes, cursor, format == 9u64)
+  } else {
+    var width: usize = 0
+    if (format == 0u64 || format == 4u64 || format == 12u64) {
+      width = 8
+    } else if (format == 2u64 || format == 10u64) {
+      width = 2
+    } else if (format == 3u64 || format == 11u64) {
+      width = 4
+    } else {
+      return .Err(linkError(a, "unsupported __eh_frame pointer width"))
+    }
+    value = try read(a, bytes, cursor, width)
+    const bits = @cast<u32>(width * 8)
+    if (format >= 8u64 && bits < 64 && (value & (1u64 << (bits - 1))) != 0u64) {
+      value = value | (U64_MAX << bits)
+    }
+  }
+  if (application == 0x10u64) {
+    value = value + site
+  }
+  return .Ok(value)
+}
+
+fn cieEncoding(
+  a: AllocRef,
+  bytes: &[u8],
+  start: usize,
+  end: usize,
+  sectionVaddr: u64,
+) -> Result<u64, LinkError> {
+  var cursor: Cursor = { .at = start, .end = end }
+  const version = try read(a, bytes, &mut cursor, 1)
+  if (version != 1u64 && version != 3u64 && version != 4u64) {
+    return .Err(linkError(a, "unsupported __eh_frame CIE version"))
+  }
+  const augmentation = cursor.at
+  while ((try read(a, bytes, &mut cursor, 1)) != 0u64) {}
+  const augmentationEnd = cursor.at - 1
+  if (version == 4u64) {
+    const addressSize = try read(a, bytes, &mut cursor, 1)
+    const segmentSize = try read(a, bytes, &mut cursor, 1)
+    if (addressSize != 8u64 || segmentSize != 0u64) {
+      return .Err(linkError(a, "unsupported __eh_frame CIE address size"))
+    }
+  }
+  _ = try leb(a, bytes, &mut cursor, false)
+  _ = try leb(a, bytes, &mut cursor, true)
+  if (version == 1u64) {
+    _ = try read(a, bytes, &mut cursor, 1)
+  } else {
+    _ = try leb(a, bytes, &mut cursor, false)
+  }
+  if (augmentation == augmentationEnd) {
+    return .Ok(0u64)
+  }
+  if (bytes[augmentation] != 122) {
+    return .Err(linkError(a, "unsupported __eh_frame augmentation"))
+  }
+  const size = try leb(a, bytes, &mut cursor, false)
+  if (size > @cast<u64>(cursor.end - cursor.at)) {
+    return .Err(linkError(a, "truncated __eh_frame augmentation"))
+  }
+  cursor.end = cursor.at + @cast<usize>(size)
+  var encoding: u64 = 0u64
+  var i = augmentation + 1
+  while (i < augmentationEnd) {
+    const ch = bytes[i]
+    if (ch == 76) {
+      _ = try read(a, bytes, &mut cursor, 1)
+    } else if (ch == 80) {
+      const personalityEncoding = try read(a, bytes, &mut cursor, 1)
+      _ = try encoded(a, bytes, &mut cursor, personalityEncoding, sectionVaddr)
+    } else if (ch == 82) {
+      encoding = try read(a, bytes, &mut cursor, 1)
+    } else if (ch == 83) {
+      // Signal frame marker carries no payload.
+    } else {
+      return .Err(linkError(a, "unsupported __eh_frame augmentation"))
+    }
+    i = i + 1
+  }
+  return .Ok(encoding)
+}
+
+fn fdes(a: AllocRef, bytes: &[u8], sectionVaddr: u64) -> Result<Frames, LinkError> {
+  var out: Frames = {
+    .offsets = Vec<u64>.new(a),
+    .index = InternIndex.new(a),
+  }
+  var cieOffsets = InternIndex.new(a)
+  var cieEncodings = Vec<u64>.new(a)
+  var at: usize = 0
+  while (at < bytes.len) {
+    const start = at
+    var cursor: Cursor = { .at = at, .end = bytes.len }
+    const length = try read(a, bytes, &mut cursor, 4)
+    if (length == 0u64) {
+      while (cursor.at < bytes.len) {
+        if ((try read(a, bytes, &mut cursor, 1)) != 0u64) {
+          return .Err(linkError(a, "data after __eh_frame terminator"))
+        }
+      }
+      break
+    }
+    if (length == 0xFFFFFFFFu64) {
+      return .Err(linkError(a, "unsupported DWARF64 __eh_frame record"))
+    }
+    if (length < 4u64 || length > @cast<u64>(bytes.len - cursor.at)) {
+      return .Err(linkError(a, "invalid __eh_frame record length"))
+    }
+    cursor.end = cursor.at + @cast<usize>(length)
+    const pointerAt = cursor.at
+    const cieDelta = try read(a, bytes, &mut cursor, 4)
+    if (cieDelta == 0u64) {
+      const encoding = try cieEncoding(a, bytes, cursor.at, cursor.end, sectionVaddr)
+      _ = try mapAlloc(cieOffsets.record(@cast<u64>(start)))
+      try mapAlloc(cieEncodings.push(encoding))
+    } else {
+      if (cieDelta > @cast<u64>(pointerAt)) {
+        return .Err(linkError(a, "invalid __eh_frame CIE reference"))
+      }
+      const cieIndex = cieOffsets.first(@cast<u64>(pointerAt) - cieDelta)
+      if (cieIndex == NO_ENTRY) {
+        return .Err(linkError(a, "invalid __eh_frame CIE reference"))
+      }
+      const encoding = cieEncodings.asSlice()[cieIndex]
+      if ((encoding & 128u64) != 0u64) {
+        return .Err(linkError(a, "indirect __eh_frame function address"))
+      }
+      const pc = try encoded(a, bytes, &mut cursor, encoding, sectionVaddr)
+      _ = try encoded(a, bytes, &mut cursor, encoding & 15u64, sectionVaddr)
+      _ = try mapAlloc(out.index.record(pc))
+      try mapAlloc(out.offsets.push(@cast<u64>(start)))
+    }
+    at = cursor.end
+  }
+  return .Ok(out)
+}
+
+fn sift(records: &mut [Record], root: usize, count: usize) {
+  var at = root
+  while (at < count / 2) {
+    var child = at * 2 + 1
+    if (child + 1 < count && records[child].functionVaddr < records[child + 1].functionVaddr) {
+      child = child + 1
+    }
+    if (records[at].functionVaddr >= records[child].functionVaddr) {
+      return
+    }
+    const saved = records[at]
+    records[at] = records[child]
+    records[child] = saved
+    at = child
+  }
+}
+
+fn sort(records: &mut [Record]) {
+  var i = records.len / 2
+  while (i > 0) {
+    i = i - 1
+    const count = records.len
+    sift(records, i, count)
+  }
+  i = records.len
+  while (i > 1) {
+    i = i - 1
+    const saved = records[0]
+    records[0] = records[i]
+    records[i] = saved
+    sift(records, 0, i)
+  }
+}
+
+fn imageOffset(a: AllocRef, vaddr: u64, imageBaseVm: u64) -> Result<u64, LinkError> {
+  if (vaddr < imageBaseVm || vaddr - imageBaseVm > 0xFFFFFFFFu64) {
+    return .Err(linkError(a, "compact unwind address exceeds image-relative 32-bit range"))
+  }
+  return .Ok(vaddr - imageBaseVm)
+}
+
+fn dwarfEncoding(a: AllocRef, record: Record, frames: &Frames) -> Result<u64, LinkError> {
+  if ((record.encoding & 0x0F000000u64) != 0x03000000u64) {
+    return .Ok(record.encoding)
+  }
+  const index = frames.index.first(record.functionVaddr)
+  if (index == NO_ENTRY) {
+    return .Err(linkError(a, "compact unwind DWARF function has no matching __eh_frame FDE"))
+  }
+  const offset = frames.offsets.asSlice()[index]
+  if (offset >= 0x01000000u64) {
+    return .Err(linkError(a, "__eh_frame FDE offset exceeds compact unwind range"))
+  }
+  return .Ok((record.encoding & 0xFF000000u64) | offset)
+}
+
+fn encode(
+  a: AllocRef,
+  entries: &[Entry],
+  personalities: &[u64],
+  lastEnd: u64,
+) -> Result<ByteBuf, LinkError> {
+  const pages = (entries.len + 510) / 511
+  const personalityOffset: u64 = 28u64
+  const indexOffset = personalityOffset + @cast<u64>(personalities.len) * 4u64
+  const lsdaOffset = indexOffset + @cast<u64>(pages + 1) * 12u64
+  var lsdaCount: u64 = 0u64
+  var i: usize = 0
+  while (i < entries.len) {
+    if ((entries[i].encoding & 0x40000000u64) != 0u64) {
+      lsdaCount = lsdaCount + 1u64
+    }
+    i = i + 1
+  }
+  const pageOffset = lsdaOffset + lsdaCount * 8u64
+  const size = pageOffset + @cast<u64>(pages) * 4096u64
+  if (size > 0xFFFFFFFFu64) {
+    return .Err(linkError(a, "compact unwind section exceeds 32-bit range"))
+  }
+  var out = try mapAlloc(ByteBuf.withCapacity(a, @cast<usize>(size)))
+  try mapAlloc(enc.u32Le(&mut out, 1u64))
+  try mapAlloc(enc.u32Le(&mut out, 28u64))
+  try mapAlloc(enc.u32Le(&mut out, 0u64))
+  try mapAlloc(enc.u32Le(&mut out, personalityOffset))
+  try mapAlloc(enc.u32Le(&mut out, @cast<u64>(personalities.len)))
+  try mapAlloc(enc.u32Le(&mut out, indexOffset))
+  try mapAlloc(enc.u32Le(&mut out, @cast<u64>(pages + 1)))
+  i = 0
+  while (i < personalities.len) {
+    try mapAlloc(enc.u32Le(&mut out, personalities[i]))
+    i = i + 1
+  }
+  var page: usize = 0
+  var lsdaCursor = lsdaOffset
+  while (page < pages) {
+    const begin = page * 511
+    const end = (begin + 511 < entries.len) ? (begin + 511) : entries.len
+    try mapAlloc(enc.u32Le(&mut out, entries[begin].offset))
+    try mapAlloc(enc.u32Le(&mut out, pageOffset + @cast<u64>(page) * 4096u64))
+    try mapAlloc(enc.u32Le(&mut out, lsdaCursor))
+    i = begin
+    while (i < end) {
+      if ((entries[i].encoding & 0x40000000u64) != 0u64) {
+        lsdaCursor = lsdaCursor + 8u64
+      }
+      i = i + 1
+    }
+    page = page + 1
+  }
+  try mapAlloc(enc.u32Le(&mut out, lastEnd))
+  try mapAlloc(enc.u32Le(&mut out, 0u64))
+  try mapAlloc(enc.u32Le(&mut out, lsdaCursor))
+  i = 0
+  while (i < entries.len) {
+    if ((entries[i].encoding & 0x40000000u64) != 0u64) {
+      try mapAlloc(enc.u32Le(&mut out, entries[i].offset))
+      try mapAlloc(enc.u32Le(&mut out, entries[i].lsda))
+    }
+    i = i + 1
+  }
+  page = 0
+  while (page < pages) {
+    const begin = page * 511
+    const end = (begin + 511 < entries.len) ? (begin + 511) : entries.len
+    try mapAlloc(enc.u32Le(&mut out, 2u64))
+    try mapAlloc(enc.u16Le(&mut out, 8u64))
+    try mapAlloc(enc.u16Le(&mut out, @cast<u64>(end - begin)))
+    i = begin
+    while (i < end) {
+      try mapAlloc(enc.u32Le(&mut out, entries[i].offset))
+      try mapAlloc(enc.u32Le(&mut out, entries[i].encoding))
+      i = i + 1
+    }
+    const pageEnd = pageOffset + @cast<u64>(page + 1) * 4096u64
+    while (@cast<u64>(out.len()) < pageEnd) {
+      try mapAlloc(enc.byte(&mut out, 0))
+    }
+    page = page + 1
+  }
+  return .Ok(out)
+}
+
+/// Emits version-1 regular unwind pages, personality GOT offsets, LSDA indexes and a terminal index.
+/// `ehFrame` must contain the final relocated `__TEXT,__eh_frame` bytes at `ehFrameVaddr`.
+/// Empty input emits no section. Overlapping function ranges and more than three personalities fail.
+pub fn build(
+  a: AllocRef,
+  records: &[Record],
+  imageBaseVm: u64,
+  ehFrame: &[u8],
+  ehFrameVaddr: u64,
+) -> Result<ByteBuf, LinkError> {
+  if (records.len == 0) {
+    return .Ok(ByteBuf.new(a))
+  }
+  var ordered = Vec<Record>.new(a)
+  var i: usize = 0
+  var needsDwarf = false
+  while (i < records.len) {
+    try mapAlloc(ordered.push(records[i]))
+    needsDwarf = needsDwarf || ((records[i].encoding & 0x0F000000u64) == 0x03000000u64)
+    i = i + 1
+  }
+  sort(ordered.asMutSlice())
+  var frames: Frames = {
+    .offsets = Vec<u64>.new(a),
+    .index = InternIndex.new(a),
+  }
+  if (needsDwarf) {
+    frames = try fdes(a, ehFrame, ehFrameVaddr)
+  }
+  var personalities = Vec<u64>.new(a)
+  var entries = Vec<Entry>.new(a)
+  const sorted = ordered.asSlice()
+  var lastEnd: u64 = 0u64
+  i = 0
+  while (i < sorted.len) {
+    const record = sorted[i]
+    const offset = try imageOffset(a, record.functionVaddr, imageBaseVm)
+    if (record.functionLength == 0u64 || record.functionLength > 0xFFFFFFFFu64 - offset) {
+      return .Err(linkError(a, "invalid compact unwind function range"))
+    }
+    if (i > 0 && offset < lastEnd) {
+      return .Err(linkError(a, "overlapping compact unwind function ranges"))
+    }
+    if (i > 0 && offset > lastEnd) {
+      try mapAlloc(entries.push(Entry { .offset = lastEnd, .encoding = 0u64, .lsda = 0u64 }))
+    }
+    var encoding = (try dwarfEncoding(a, record, &frames)) & 0x8FFFFFFFu64
+    if (record.personalityGotVaddr != 0u64) {
+      const personality = try imageOffset(a, record.personalityGotVaddr, imageBaseVm)
+      var p: usize = 0
+      {
+        const slots = personalities.asSlice()
+        while (p < slots.len && slots[p] != personality) {
+          p = p + 1
+        }
+      }
+      if (p == personalities.len()) {
+        if (p == 3) {
+          return .Err(linkError(a, "compact unwind supports at most three personalities"))
+        }
+        try mapAlloc(personalities.push(personality))
+      }
+      encoding = encoding | ((@cast<u64>(p + 1)) << 28)
+    }
+    var lsda: u64 = 0u64
+    if (record.lsdaVaddr != 0u64) {
+      lsda = try imageOffset(a, record.lsdaVaddr, imageBaseVm)
+      encoding = encoding | 0x40000000u64
+    }
+    try mapAlloc(entries.push(Entry { .offset = offset, .encoding = encoding, .lsda = lsda }))
+    lastEnd = offset + record.functionLength
+    i = i + 1
+  }
+  return encode(a, entries.asSlice(), personalities.asSlice(), lastEnd)
+}
+
+/// Returns the exact section byte size before layout; only address ordering and gaps affect it.
+pub fn measure(a: AllocRef, records: &[Record]) -> Result<u64, LinkError> {
+  if (records.len == 0) {
+    return .Ok(0u64)
+  }
+  var ordered = try mapAlloc(Vec<Record>.withCapacity(a, records.len))
+  var i: usize = 0
+  while (i < records.len) {
+    try mapAlloc(ordered.push(records[i]))
+    i = i + 1
+  }
+  sort(ordered.asMutSlice())
+  const sorted = ordered.asSlice()
+  var slots: [3]u64 = { 0u64, 0u64, 0u64 }
+  var personalities: usize = 0
+  var count = @cast<u64>(records.len)
+  var lsdas: u64 = 0u64
+  var lastEnd: u64 = 0u64
+  i = 0
+  while (i < sorted.len) {
+    const r = sorted[i]
+    if (r.functionLength == 0u64 || r.functionLength > U64_MAX - r.functionVaddr) {
+      return .Err(linkError(a, "invalid compact unwind function range"))
+    }
+    if (i > 0 && r.functionVaddr < lastEnd) {
+      return .Err(linkError(a, "overlapping compact unwind function ranges"))
+    }
+    if (i > 0 && r.functionVaddr > lastEnd) {
+      count = count + 1u64
+    }
+    if (r.lsdaVaddr != 0u64) {
+      lsdas = lsdas + 1u64
+    }
+    if (r.personalityGotVaddr != 0u64) {
+      var p: usize = 0
+      while (p < personalities && slots[p] != r.personalityGotVaddr) {
+        p = p + 1
+      }
+      if (p == personalities) {
+        if (p == 3) {
+          return .Err(linkError(a, "compact unwind supports at most three personalities"))
+        }
+        slots[p] = r.personalityGotVaddr
+        personalities = personalities + 1
+      }
+    }
+    lastEnd = r.functionVaddr + r.functionLength
+    i = i + 1
+  }
+  const pages = (count + 510u64) / 511u64
+  const size = 28u64 + @cast<u64>(personalities) * 4u64 + (pages + 1u64) * 12u64 + lsdas * 8u64 + pages * 4096u64
+  if (size > 0xFFFFFFFFu64) {
+    return .Err(linkError(a, "compact unwind section exceeds 32-bit range"))
+  }
+  return .Ok(size)
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn compactReloc(
+  a: AllocRef,
+  offset: u64,
+  section: usize,
+  targetOffset: u64,
+  personality: bool,
+) -> Result<InputReloc, AllocError> {
+  var sym = ByteBuf.new(a)
+  if (personality) {
+    sym = try ByteBuf.fromStr(a, "___silk_foreign_personality")
+  }
+  var rel: InputReloc = {
+    .offset = offset,
+    .relType = rAbs64(),
+    .addend = 0,
+    .targetLocal = !personality,
+    .localSection = section,
+    .localOffset = targetOffset,
+    .symbol = sym,
+    .subtractSymbol = ByteBuf.new(a),
+    .subtractLocalSection = NO_ENTRY,
+    .subtractLocalOffset = 0u64,
+    .ownerChunk = nativeOwnerChunk(),
+  }
+  return .Ok(rel)
+}
+
+/// Whether `unit` carries non-empty `__DATA,__silk_frames` trap-backtrace metadata and therefore
+/// requires `__TEXT,__unwind_info` so Apple's `_Unwind_Backtrace` can walk Silk caller frames.
+pub fn hasSilkFrames(unit: &InputUnit) -> bool {
+  const sections = unit.sections.asSlice()
+  var i: usize = 0
+  while (i < sections.len) {
+    if (sections[i].kind == SectionKind.SilkFrames && sections[i].memSize > 0u64) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+/// Adds the FFI-006 trapping personality and frame-mode records before resolving mixed native links.
+/// Call once per Silk input unit, before global symbol resolution and GOT allocation.
+pub fn appendSilkRecords(a: AllocRef, unit: &mut InputUnit) -> Result<bool, LinkError> {
+  if (unit.silkFuncs.len() == 0) {
+    return .Ok(true)
+  }
+  var textSection: usize = 0
+  {
+    const sections = unit.sections.asSlice()
+    while (textSection < sections.len) {
+      if (same(sections[textSection].segment.asBytes(), "__TEXT") && same(sections[textSection].name.asBytes(), "__text")) {
+        break
+      }
+      textSection = textSection + 1
+    }
+    if (textSection == sections.len) {
+      return .Err(linkError(a, "Silk unwind functions have no __text section"))
+    }
+  }
+
+  var personalityOffset: u64 = 0u64
+  {
+    var text = &mut unit.sections.asMutSlice()[textSection]
+    while (text.data.len() % 4 != 0) {
+      try mapAlloc(enc.byte(&mut text.data, 0))
+    }
+    personalityOffset = @cast<u64>(text.data.len())
+    try mapAlloc(enc.brk(&mut text.data, 1u16))
+    text.memSize = @cast<u64>(text.data.len())
+  }
+
+  var sym: InputSymbol = {
+    .name = try mapAlloc(ByteBuf.fromStr(a, "___silk_foreign_personality")),
+    .section = textSection,
+    .offset = personalityOffset,
+    .size = 4u64,
+    .alignment = 4u64,
+    .isFunc = true,
+    .isTls = false,
+    .weak = true,
+    .exported = false,
+    .privateExtern = true,
+    .local = false,
+    .common = false,
+  }
+  try mapAlloc(unit.symbols.push(sym))
+
+  var compact: InputSection = {
+    .kind = SectionKind.Const,
+    .segment = try mapAlloc(ByteBuf.fromStr(a, "__LD")),
+    .name = try mapAlloc(ByteBuf.fromStr(a, "__compact_unwind")),
+    .flags = 0x02000000u64,
+    .alignment = 8u64,
+    .data = ByteBuf.new(a),
+    .memSize = 0u64,
+    .relocs = Vec<InputReloc>.new(a),
+  }
+  {
+    const functions = unit.silkFuncs.asSlice()
+    var i: usize = 0
+    while (i < functions.len) {
+      const f = &functions[i]
+      if (f.codeSize > 0u64) {
+        if (f.codeSize > 0xFFFFFFFFu64 || f.textOff > personalityOffset || f.codeSize > personalityOffset - f.textOff) {
+          return .Err(linkError(a, "invalid Silk compact unwind function range"))
+        }
+        const offset = @cast<u64>(compact.data.len())
+        try mapAlloc(enc.u64Le(&mut compact.data, 0u64))
+        try mapAlloc(enc.u32Le(&mut compact.data, f.codeSize))
+        try mapAlloc(enc.u32Le(&mut compact.data, 0x04000000u64))
+        try mapAlloc(enc.u64Le(&mut compact.data, 0u64))
+        try mapAlloc(enc.u64Le(&mut compact.data, 0u64))
+        var r0 = try mapAlloc(compactReloc(a, offset, textSection, f.textOff, false))
+        var r1 = try mapAlloc(compactReloc(a, offset + 16u64, textSection, personalityOffset, true))
+        try mapAlloc(compact.relocs.push(r0))
+        try mapAlloc(compact.relocs.push(r1))
+      }
+      i = i + 1
+    }
+  }
+  compact.memSize = @cast<u64>(compact.data.len())
+  try mapAlloc(unit.sections.push(compact))
+  return .Ok(true)
+}
+
+fn localHash(section: usize, offset: u64) -> u64 {
+  return (@cast<u64>(section)) * 0x9E3779B97F4A7C15u64 + offset
+}
+
+fn localAddress(
+  a: AllocRef,
+  section: usize,
+  offset: u64,
+  sectionVaddrs: &[u64],
+  locals: &[LocalAddress],
+  index: &InternIndex,
+) -> Result<u64, LinkError> {
+  var at = index.first(localHash(section, offset))
+  while (at != NO_ENTRY) {
+    if (locals[at].section == section && locals[at].offset == offset) {
+      return .Ok(locals[at].vaddr)
+    }
+    at = index.after(at)
+  }
+  if (section >= sectionVaddrs.len) {
+    return .Err(linkError(a, "invalid compact unwind target section"))
+  }
+  const base = sectionVaddrs[section]
+  if (offset > U64_MAX - base) {
+    return .Err(linkError(a, "compact unwind target offset overflow"))
+  }
+  return .Ok(base + offset)
+}
+
+fn addAddress(a: AllocRef, base: u64, addend: i64) -> Result<u64, LinkError> {
+  if (addend >= 0) {
+    const value = @cast<u64>(addend)
+    if (value > U64_MAX - base) {
+      return .Err(linkError(a, "compact unwind relocation address overflow"))
+    }
+    return .Ok(base + value)
+  }
+  const value = 0u64 - @cast<u64>(addend)
+  if (value > base) {
+    return .Err(linkError(a, "compact unwind relocation address underflow"))
+  }
+  return .Ok(base - value)
+}
+
+fn fieldAddress(
+  a: AllocRef,
+  section: &InputSection,
+  offset: usize,
+  sectionVaddrs: &[u64],
+  symbols: &[ResolvedSymbol],
+  symbolIndex: &InternIndex,
+  relocIndex: &InternIndex,
+  locals: &[LocalAddress],
+  localIndex: &InternIndex,
+) -> Result<u64, LinkError> {
+  const reloc = relocIndex.first(@cast<u64>(offset))
+  if (reloc == NO_ENTRY) {
+    return .Ok(word(section.data.asBytes(), offset, 8))
+  }
+  const r = &section.relocs.asSlice()[reloc]
+  if (r.relType != rAbs64()) {
+    return .Err(linkError(a, "unsupported compact unwind relocation"))
+  }
+  var target: u64 = 0u64
+  if (r.targetLocal) {
+    target = try localAddress(a, r.localSection, r.localOffset, sectionVaddrs, locals, localIndex)
+  } else {
+    const name = r.symbol.asBytes()
+    const hash = InternIndex.hashBytes(0u64, name)
+    var at = symbolIndex.first(hash)
+    while (at != NO_ENTRY) {
+      if (same(symbols[at].name.asBytes(), name)) {
+        break
+      }
+      at = symbolIndex.after(at)
+    }
+    if (at == NO_ENTRY) {
+      return .Err(linkError2(a, "unresolved compact unwind symbol: ", name))
+    }
+    target = symbols[at].vaddr
+  }
+  return addAddress(a, target, r.addend)
+}
+
+/// Resolves retained `__LD,__compact_unwind` fields without writing absolute pointers to `__TEXT`.
+/// `sectionVaddrs` follows the input section ordinals. `symbols` uses body addresses for functions.
+/// `personalities` maps each referenced routine to a caller-allocated chained-fixup GOT slot.
+/// `locals` overrides section-relative addresses for individually placed function bodies.
+pub fn relocatedRecords(
+  a: AllocRef,
+  unit: &InputUnit,
+  sectionVaddrs: &[u64],
+  symbols: &[ResolvedSymbol],
+  personalities: &[Personality],
+  locals: &[LocalAddress],
+) -> Result<Vec<Record>, LinkError> {
+  var symbolIndex = InternIndex.new(a)
+  var i: usize = 0
+  while (i < symbols.len) {
+    _ = try mapAlloc(symbolIndex.record(InternIndex.hashBytes(0u64, symbols[i].name.asBytes())))
+    i = i + 1
+  }
+  var localIndex = InternIndex.new(a)
+  i = 0
+  while (i < locals.len) {
+    _ = try mapAlloc(localIndex.record(localHash(locals[i].section, locals[i].offset)))
+    i = i + 1
+  }
+  var personalityIndex = InternIndex.new(a)
+  i = 0
+  while (i < personalities.len) {
+    _ = try mapAlloc(personalityIndex.record(personalities[i].targetVaddr))
+    i = i + 1
+  }
+
+  var records = Vec<Record>.new(a)
+  const sections = unit.sections.asSlice()
+  i = 0
+  while (i < sections.len) {
+    const section = &sections[i]
+    if (!same(section.segment.asBytes(), "__LD") || !same(section.name.asBytes(), "__compact_unwind")) {
+      i = i + 1
+      continue
+    }
+    const bytes = section.data.asBytes()
+    if (bytes.len % 32 != 0) {
+      return .Err(linkError(a, "truncated compact unwind record"))
+    }
+    var relocIndex = InternIndex.new(a)
+    const relocs = section.relocs.asSlice()
+    var r: usize = 0
+    while (r < relocs.len) {
+      const offset = relocs[r].offset
+      const field = offset % 32u64
+      if (offset > @cast<u64>(bytes.len) || @cast<u64>(bytes.len) - offset < 8u64 || (field != 0u64 && field != 16u64 && field != 24u64)) {
+        return .Err(linkError(a, "invalid compact unwind relocation field"))
+      }
+      if (relocIndex.first(offset) != NO_ENTRY) {
+        return .Err(linkError(a, "duplicate compact unwind relocation"))
+      }
+      _ = try mapAlloc(relocIndex.record(offset))
+      r = r + 1
+    }
+    var at: usize = 0
+    while (at < bytes.len) {
+      const function = try fieldAddress(a, section, at, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      const personality = try fieldAddress(a, section, at + 16, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      const lsda = try fieldAddress(a, section, at + 24, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      var got: u64 = 0u64
+      if (personality != 0u64) {
+        var p = personalityIndex.first(personality)
+        while (p != NO_ENTRY && personalities[p].targetVaddr != personality) {
+          p = personalityIndex.after(p)
+        }
+        if (p == NO_ENTRY || personalities[p].gotVaddr == 0u64) {
+          return .Err(linkError(a, "compact unwind personality has no GOT slot"))
+        }
+        got = personalities[p].gotVaddr
+      }
+      var rec: Record = {
+        .functionVaddr = function,
+        .functionLength = word(bytes, at + 8, 4),
+        .encoding = word(bytes, at + 12, 4),
+        .personalityGotVaddr = got,
+        .lsdaVaddr = lsda,
+      }
+      try mapAlloc(records.push(rec))
+      at = at + 32
+    }
+    i = i + 1
+  }
+  return .Ok(records)
+}
+
+/// Returns a conservative pre-layout capacity, including a possible gap after every input record.
+/// Capacities may be summed across units; final `build` bytes fit even when unit boundaries add gaps.
+pub fn estimate(a: AllocRef, unit: &InputUnit) -> Result<u64, LinkError> {
+  const sections = unit.sections.asSlice()
+  var count: u64 = 0u64
+  var i: usize = 0
+  while (i < sections.len) {
+    const section = &sections[i]
+    if (same(section.segment.asBytes(), "__LD") && same(section.name.asBytes(), "__compact_unwind")) {
+      const length = @cast<u64>(section.data.len())
+      if (length % 32u64 != 0u64) {
+        return .Err(linkError(a, "truncated compact unwind record"))
+      }
+      count = count + length / 32u64
+      if (count > 0xFFFFFFFFu64 / 24u64) {
+        return .Err(linkError(a, "compact unwind section exceeds 32-bit range"))
+      }
+    }
+    i = i + 1
+  }
+  if (count == 0u64) {
+    return .Ok(0u64)
+  }
+  const total = count + 1u64
+  const pages = (total * 2u64 + 510u64) / 511u64
+  const size = 40u64 + (pages + 1u64) * 12u64 + total * 8u64 + pages * 4096u64
+  if (size > 0xFFFFFFFFu64) {
+    return .Err(linkError(a, "compact unwind section exceeds 32-bit range"))
+  }
+  return .Ok(size)
+}
+
+test "driver.macho_unwind encodes compact unwind, DWARF FDEs, and Silk frame records" {
+  var a = testAlloc()
+
+  // 1. Test `hasSilkFrames`, `appendSilkRecords`, `estimate`, and `relocatedRecords`.
+  var unit: InputUnit = {
+    .sections = Vec<InputSection>.new(a),
+    .symbols = Vec<InputSymbol>.new(a),
+    .weakRefs = Vec<ByteBuf>.new(a),
+    .undefineds = Vec<ByteBuf>.new(a),
+    .linkerOptions = Vec<ByteBuf>.new(a),
+    .minos = 0u64,
+    .silkFuncs = Vec<SilkFuncMeta>.new(a),
+    .silkObjs = Vec<SilkObjMeta>.new(a),
+  }
+  var textData = ByteBuf.new(a)
+  _ = expectOk(enc.u32Le(&mut textData, 0xD65F03C0u64)) // ret (4 bytes)
+  _ = expectOk(enc.u32Le(&mut textData, 0xD65F03C0u64)) // ret (4 bytes)
+  var textSec: InputSection = {
+    .kind = SectionKind.Text,
+    .segment = expectOk(ByteBuf.fromStr(a, "__TEXT")),
+    .name = expectOk(ByteBuf.fromStr(a, "__text")),
+    .flags = 0x80000400u64,
+    .alignment = 4u64,
+    .data = textData,
+    .memSize = 8u64,
+    .relocs = Vec<InputReloc>.new(a),
+  }
+  _ = expectOk(unit.sections.push(textSec))
+  expectFalse(hasSilkFrames(&unit))
+
+  var framesSec: InputSection = {
+    .kind = SectionKind.SilkFrames,
+    .segment = expectOk(ByteBuf.fromStr(a, "__DATA")),
+    .name = expectOk(ByteBuf.fromStr(a, "__silk_frames")),
+    .flags = 0u64,
+    .alignment = 8u64,
+    .data = ByteBuf.new(a),
+    .memSize = 24u64,
+    .relocs = Vec<InputReloc>.new(a),
+  }
+  _ = expectOk(unit.sections.push(framesSec))
+  expectTrue(hasSilkFrames(&unit))
+
+  _ = expectOk(unit.silkFuncs.push(SilkFuncMeta {
+    .symbol = expectOk(ByteBuf.fromStr(a, "_f1")),
+    .exported = ByteBuf.new(a),
+    .digestHigh = 0u64,
+    .digestLow = 0u64,
+    .textOff = 0u64,
+    .codeSize = 4u64,
+    .rodataOff = 0u64,
+    .rodataSize = 0u64,
+    .locations = Vec<u64>.new(a),
+    .chunkIdx = 0,
+  }))
+  _ = expectOk(unit.silkFuncs.push(SilkFuncMeta {
+    .symbol = expectOk(ByteBuf.fromStr(a, "_f2")),
+    .exported = ByteBuf.new(a),
+    .digestHigh = 0u64,
+    .digestLow = 0u64,
+    .textOff = 4u64,
+    .codeSize = 4u64,
+    .rodataOff = 0u64,
+    .rodataSize = 0u64,
+    .locations = Vec<u64>.new(a),
+    .chunkIdx = 1,
+  }))
+
+  _ = expectOk(appendSilkRecords(a, &mut unit))
+  // Appended brk #1 personality at offset 8 in __text, weak privateExtern symbol, and 64-byte __compact_unwind.
+  expectEqual(unit.sections.len(), 3usize)
+  expectEqual(unit.sections.asSlice()[0].data.len(), 12usize)
+  expectEqual(unit.symbols.len(), 1usize)
+  expectStrEqual(unit.symbols.asSlice()[0].name.asStr(), "___silk_foreign_personality")
+  expectEqual(unit.symbols.asSlice()[0].offset, 8u64)
+  expectEqual(unit.sections.asSlice()[2].data.len(), 64usize)
+
+  const est = expectOk(estimate(a, &unit))
+  expectTrue(est >= 4096u64)
+
+  // Relocate records and build __unwind_info.
+  const imageBase: u64 = 0x100000000u64
+  const textVa: u64 = imageBase + 0x4000u64
+  const persTargetVa: u64 = textVa + 8u64
+  const persGotVa: u64 = imageBase + 0x8000u64
+  const secVaddrsArr: [3]u64 = { textVa, imageBase + 0xC000u64, 0u64 }
+  var secVaddrs: &[u64] = { .ptr = &secVaddrsArr[0], .len = 3 }
+
+  var resolvedSyms = Vec<ResolvedSymbol>.new(a)
+  _ = expectOk(resolvedSyms.push(ResolvedSymbol {
+    .name = expectOk(ByteBuf.fromStr(a, "___silk_foreign_personality")),
+    .vaddr = persTargetVa,
+  }))
+  const persArr: [1]Personality = { Personality { .targetVaddr = persTargetVa, .gotVaddr = persGotVa } }
+  var persSlice: &[Personality] = { .ptr = &persArr[0], .len = 1 }
+  var emptyLocals: &[LocalAddress] = { .ptr = nullptr, .len = 0 }
+
+  var recs = expectOk(relocatedRecords(a, &unit, secVaddrs, resolvedSyms.asSlice(), persSlice, emptyLocals))
+  expectEqual(recs.len(), 2usize)
+  expectEqual(recs.asSlice()[0].functionVaddr, textVa)
+  expectEqual(recs.asSlice()[0].functionLength, 4u64)
+  expectEqual(recs.asSlice()[0].encoding, 0x04000000u64)
+  expectEqual(recs.asSlice()[0].personalityGotVaddr, persGotVa)
+  expectEqual(recs.asSlice()[1].functionVaddr, textVa + 4u64)
+
+  const measured = expectOk(measure(a, recs.asSlice()))
+  var emptyEh: &[u8] = { .ptr = nullptr, .len = 0 }
+  var built = expectOk(build(a, recs.asSlice(), imageBase, emptyEh, 0u64))
+  expectEqual(@cast<u64>(built.len()), measured)
+  expectTrue(@cast<u64>(built.len()) <= est)
+
+  // Verify header fields: version 1, 1 personality at offset 28, 2 index entries (1 page + sentinel).
+  const raw = built.asBytes()
+  expectEqual(readU32Le(raw, 0), 1u32)
+  expectEqual(readU32Le(raw, 12), 28u32) // personalityArraySectionOffset
+  expectEqual(readU32Le(raw, 16), 1u32) // personalityArrayCount
+  expectEqual(readU32Le(raw, 20), 32u32) // indexSectionOffset
+  expectEqual(readU32Le(raw, 24), 2u32) // indexCount
+  expectEqual(readU32Le(raw, 28), 0x8000u32) // personality GOT image offset
+  // First-level index entry 0 starts at 0x4000, sentinel ends at 0x4008.
+  expectEqual(readU32Le(raw, 32), 0x4000u32)
+  expectEqual(readU32Le(raw, 44), 0x4008u32)
+  // Second-level regular page header (kind=2, entryOffset=8, count=2).
+  const pageOff = @cast<usize>(readU32Le(raw, 36))
+  expectEqual(readU32Le(raw, pageOff), 2u32)
+  expectEqual(readU16Le(raw, pageOff + 4), 8u16)
+  expectEqual(readU16Le(raw, pageOff + 6), 2u16)
+  // Entry 0 has personality index 1 in bits 28..29 (0x10000000 | 0x04000000 = 0x14000000).
+  expectEqual(readU32Le(raw, pageOff + 8), 0x4000u32)
+  expectEqual(readU32Le(raw, pageOff + 12), 0x14000000u32)
+
+  // 2. Test DWARF mode (0x03000000) resolving an FDE from `__eh_frame`, plus LSDA + gap sentinel + overlap error.
+  var eh = ByteBuf.new(a)
+  const ehVa: u64 = imageBase + 0x5000u64
+  // Minimal CIE (at offset 0): length=16, cie_id=0, ver=1, aug="zR\0", code=1, data=-4(0x7C), ra=30, aug_len=1, R=0x1B (pcrel sdata4), pad.
+  _ = expectOk(enc.u32Le(&mut eh, 16u64))
+  _ = expectOk(enc.u32Le(&mut eh, 0u64))
+  _ = expectOk(enc.byte(&mut eh, 1))
+  _ = expectOk(eh.pushStr("zR"))
+  _ = expectOk(enc.byte(&mut eh, 0))
+  _ = expectOk(enc.byte(&mut eh, 1)) // code align
+  _ = expectOk(enc.byte(&mut eh, 0x7C)) // data align -4
+  _ = expectOk(enc.byte(&mut eh, 30)) // return address reg
+  _ = expectOk(enc.byte(&mut eh, 1)) // aug len
+  _ = expectOk(enc.byte(&mut eh, 0x1B)) // FDE pointer encoding: pcrel | sdata4
+  _ = expectOk(enc.byte(&mut eh, 0)) // pad to 20 bytes total
+  _ = expectOk(enc.byte(&mut eh, 0))
+  _ = expectOk(enc.byte(&mut eh, 0))
+  expectEqual(eh.len(), 20usize)
+  // Minimal FDE (at offset 20): length=12, cie_ptr=24 (24-24=0), pc_begin=(textVa+0x100)-(ehVa+28), pc_range=16.
+  _ = expectOk(enc.u32Le(&mut eh, 12u64))
+  _ = expectOk(enc.u32Le(&mut eh, 24u64))
+  const fdePcSite = ehVa + 28u64
+  const fdeTarget = textVa + 0x100u64
+  _ = expectOk(enc.u32Le(&mut eh, @cast<u64>(fdeTarget - fdePcSite)))
+  _ = expectOk(enc.u32Le(&mut eh, 16u64))
+  _ = expectOk(enc.u32Le(&mut eh, 0u64)) // terminator
+  const dwarfRecsArr: [2]Record = {
+    Record {
+      .functionVaddr = fdeTarget,
+      .functionLength = 16u64,
+      .encoding = 0x03000000u64,
+      .personalityGotVaddr = 0u64,
+      .lsdaVaddr = imageBase + 0x6000u64,
+    },
+    Record {
+      .functionVaddr = textVa,
+      .functionLength = 8u64,
+      .encoding = 0x02000000u64,
+      .personalityGotVaddr = 0u64,
+      .lsdaVaddr = 0u64,
+    },
+  }
+  var dwarfRecs: &[Record] = { .ptr = &dwarfRecsArr[0], .len = 2 }
+  var dwarfBuilt = expectOk(build(a, dwarfRecs, imageBase, eh.asBytes(), ehVa))
+  const draw = dwarfBuilt.asBytes()
+  // 2 functions + 1 gap sentinel = 3 entries; 1 LSDA entry.
+  const dPageOff = @cast<usize>(readU32Le(draw, 28 + 4))
+  expectEqual(readU16Le(draw, dPageOff + 6), 3u16)
+  // Entry 2 (the DWARF function at 0x4100) has FDE offset 20 and HAS_LSDA (0x40000000) -> 0x43000014.
+  expectEqual(readU32Le(draw, dPageOff + 8 + 16), 0x4100u32)
+  expectEqual(readU32Le(draw, dPageOff + 8 + 20), 0x43000014u32)
+
+  // Overlapping function ranges fail cleanly.
+  const badRecsArr: [2]Record = {
+    Record {
+      .functionVaddr = textVa, .functionLength = 16u64, .encoding = 0x02000000u64, .personalityGotVaddr = 0u64, .lsdaVaddr = 0u64
+    },
+    Record {
+      .functionVaddr = textVa + 8u64, .functionLength = 8u64, .encoding = 0x02000000u64, .personalityGotVaddr = 0u64, .lsdaVaddr = 0u64
+    },
+  }
+  var badRecs: &[Record] = { .ptr = &badRecsArr[0], .len = 2 }
+  _ = expectErr(build(a, badRecs, imageBase, emptyEh, 0u64))
+}

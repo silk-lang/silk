@@ -1,0 +1,746 @@
+//! Word-at-a-time lowering of sixteen-byte (`u8x16`) vector subgraphs on targets without native
+//! 128-bit SIMD: byte loads/stores, broadcasts, bitwise operations, scalar-conditioned selects,
+//! byte-vs-byte equality, and byte-classification masks lower to pairs of `i64` words.
+import backend.ssa_function { Binary, Cast, Kind, Operation, Predicate, Reduction, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_value_numbering { swapped }
+import backend.ssa_verification
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectNone, expectOk, expectTrue, testAlloc }
+
+const NO_INDEX: usize = ~0usize
+const NO_BYTE: u64 = ~0u64
+
+struct Words {
+  low: u64,
+  high: u64,
+}
+
+struct Cursor {
+  block: usize,
+  at: usize,
+  place: u64,
+}
+
+fn fillVec<T>(a: AllocRef, count: usize, value: T) -> Result<Vec<T>, AllocError> {
+  var out = try Vec<T>.withCapacity(a, count)
+  try out.pushRepeated(value, count)
+  return .Ok(out)
+}
+
+fn highBits() -> u64 {
+  return 0x8080808080808080u64
+}
+
+fn repeatByte(value: u64) -> u64 {
+  return (value & 255u64) * 0x0101010101010101u64
+}
+
+fn isByteVector(kind: Kind) -> bool {
+  return kind.isInteger() && kind.elements == 16 && kind.bits == 8
+}
+
+fn isMaskVector(kind: Kind) -> bool {
+  return kind.isInteger() && kind.elements == 16 && kind.bits == 1usize
+}
+
+fn isZeroByteVectorConst(function: &SsaFunction, value: u64) -> bool {
+  if (!function.isBits(value) || !isByteVector(function.kindOf(value))) {
+    return false
+  }
+  const c = function.constantOf(value)
+  return c.low == 0 && c.high == 0
+}
+
+// If `value` is a constant `Splat<u8, 16>(c)`, returns `c` in `0..255`; else returns `NO_BYTE`.
+fn constSplatByte(function: &SsaFunction, value: u64) -> u64 {
+  if (!isByteVector(function.kindOf(value))) {
+    return NO_BYTE
+  }
+  if (isZeroByteVectorConst(function, value)) {
+    return 0
+  }
+  const id = function.producerOf(value)
+  if (id == NO_INDEX) {
+    return NO_BYTE
+  }
+  if let Operation.Splat { count } = function.instruction(id).operation {
+    if (count == 16) {
+      const scalar = function.operandsOf(id)[0]
+      if (function.isBits(scalar)) {
+        return function.constantOf(scalar).low & 255u64
+      }
+    }
+  }
+  return NO_BYTE
+}
+
+fn isByteValueAvailable(function: &SsaFunction, bytes: &[bool], value: u64) -> bool {
+  if (isZeroByteVectorConst(function, value)) {
+    return true
+  }
+  if (constSplatByte(function, value) != NO_BYTE) {
+    return true
+  }
+  const idx = @cast<usize>(value)
+  return idx < bytes.len && bytes[idx]
+}
+
+fn note(counts: &mut Vec<usize>, value: u64) {
+  const v = @cast<usize>(value)
+  if (v < counts.len()) {
+    const previous = counts.asSlice()[v]
+    counts.asMutSlice()[v] = previous + 1
+  }
+}
+
+fn emit(f: &mut SsaFunction, w: &mut Cursor, op: Operation, kind: Kind, args: &[u64]) -> Result<u64, AllocError> {
+  const out = try f.insertInstruction(w.block, w.at, op, kind, args, w.place)
+  w.at = w.at + 1
+  return .Ok(out)
+}
+
+fn binary(f: &mut SsaFunction, w: &mut Cursor, op: Binary, x: u64, y: u64) -> Result<u64, AllocError> {
+  var args: [2]u64 = { x, y }
+  return emit(f, w, Operation.Binary { .operation = op }, Kind.integer(64), args[..])
+}
+
+fn classifyZeroDiff(f: &mut SsaFunction, w: &mut Cursor, diff: u64, pred: Predicate) -> Result<u64, AllocError> {
+  const high = try f.integer(64, highBits())
+  const low = try f.integer(64, ~highBits())
+  const small = try binary(f, w, Binary.And, diff, low)
+  // Adding 127 to the low seven bits never carries into the neighboring byte.
+  const biased = try binary(f, w, Binary.Add, small, low)
+  var bits = try binary(f, w, Binary.Or, diff, biased)
+  bits = try binary(f, w, Binary.And, bits, high)
+  if (pred == Predicate.Eq) {
+    bits = try binary(f, w, Binary.Xor, bits, high)
+  }
+  return .Ok(bits)
+}
+
+fn classifyConst(f: &mut SsaFunction, w: &mut Cursor, word: u64, byte: u64, pred: Predicate) -> Result<u64, AllocError> {
+  if (pred == Predicate.Eq || pred == Predicate.Ne) {
+    const pattern = try f.integer(64, repeatByte(byte))
+    const diff = try binary(f, w, Binary.Xor, word, pattern)
+    return classifyZeroDiff(f, w, diff, pred)
+  }
+  const high = try f.integer(64, highBits())
+  const low = try f.integer(64, ~highBits())
+  var limit = byte
+  if (pred == Predicate.Ule || pred == Predicate.Ugt) {
+    limit = limit + 1
+  }
+  const invert = pred == Predicate.Ult || pred == Predicate.Ule
+  if (limit == 256) {
+    if (invert) {
+      return .Ok(high)
+    }
+    return f.integer(64, 0)
+  }
+  const small = try binary(f, w, Binary.And, word, low)
+  const bias = try f.integer(64, repeatByte(128u64 - (limit & 127u64)))
+  const matched = try binary(f, w, Binary.Add, small, bias)
+  var combine = Binary.Or
+  if (limit >= 128) {
+    combine = Binary.And
+  }
+  var bits = try binary(f, w, combine, word, matched)
+  bits = try binary(f, w, Binary.And, bits, high)
+  if (invert) {
+    bits = try binary(f, w, Binary.Xor, bits, high)
+  }
+  return .Ok(bits)
+}
+
+// Gather the eight high-bit flags into the low byte in memory order.
+fn gather(f: &mut SsaFunction, w: &mut Cursor, flags: u64) -> Result<u64, AllocError> {
+  const seven = try f.integer(64, 7)
+  const diagonals = try f.integer(64, 0x0102040810204080u64)
+  const shift = try f.integer(64, 56)
+  const ones = try binary(f, w, Binary.LShr, flags, seven)
+  const product = try binary(f, w, Binary.Mul, ones, diagonals)
+  return binary(f, w, Binary.LShr, product, shift)
+}
+
+fn wordsOfByteValue(f: &mut SsaFunction, words: &[Words], value: u64) -> Result<Words, AllocError> {
+  const idx = @cast<usize>(value)
+  if (idx < words.len && words[idx].low != none()) {
+    return .Ok(words[idx])
+  }
+  const c = constSplatByte(f, value)
+  if (c != NO_BYTE) {
+    const w = try f.integer(64, repeatByte(c))
+    return .Ok(Words { .low = w, .high = w })
+  }
+  const z = try f.integer(64, 0)
+  return .Ok(Words { .low = z, .high = z })
+}
+
+fn isSupportedCompare(function: &SsaFunction, bytes: &[bool], args: &[u64], predicate: Predicate) -> bool {
+  if (args.len != 2) {
+    return false
+  }
+  const a = args[0]
+  const b = args[1]
+  if (!isByteVector(function.kindOf(a)) || !isByteVector(function.kindOf(b))) {
+    return false
+  }
+  if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+    return isByteValueAvailable(function, bytes, a) && isByteValueAvailable(function, bytes, b)
+  }
+  if (predicate == Predicate.Ult || predicate == Predicate.Ule
+    || predicate == Predicate.Ugt || predicate == Predicate.Uge) {
+    return (isByteValueAvailable(function, bytes, a) && constSplatByte(function, b) != NO_BYTE)
+    || (isByteValueAvailable(function, bytes, b) && constSplatByte(function, a) != NO_BYTE)
+  }
+  return false
+}
+
+/// Replaces closed sixteen-byte (`u8x16`) vector subgraphs — loads, stores, broadcasts, bitwise
+/// ops, selects, byte-vs-byte equality, and byte-classification masks — with pairs of `i64` words.
+/// Loads and stores stay at their original positions and access the exact same sixteen bytes.
+pub fn lower(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const alloc = function.allocator()
+  const original = function.valueCount()
+  const instCount = function.instructionCount()
+  var possible = false
+  var i: usize = 0
+  while (i < instCount && !possible) {
+    const inst = function.instruction(i)
+    if (!inst.removed) {
+      if (inst.result != none() && isByteVector(inst.kind)) {
+        possible = true
+      } else if let Operation.Store { .. } = inst.operation {
+        const ops = function.operandsOf(i)
+        if (ops.len >= 2 && isByteVector(function.kindOf(ops[0]))) {
+          possible = true
+        }
+      }
+    }
+    i = i + 1
+  }
+  if (!possible) {
+    return .Ok(false)
+  }
+
+  const order = graph.reversePostorder()
+  const uses = try function.useCounts()
+  var bytes = try Vec<bool>.zeroed(alloc, original)
+  var masks = try Vec<bool>.zeroed(alloc, original)
+  var selected = try Vec<bool>.zeroed(alloc, instCount)
+
+  // Step 1: discover candidate `u8x16` data ops, `u1x16` mask ops, and scalar/memory terminals.
+  var b: usize = 0
+  while (b < order.len) {
+    const listed = function.block(order[b]).instructions.asSlice()
+    var at: usize = 0
+    while (at < listed.len) {
+      const id = listed[at]
+      at = at + 1
+      const inst = function.instruction(id)
+      if (inst.removed) {
+        continue
+      }
+      const args = function.operandsOf(id)
+      match inst.operation {
+        Operation.Load { offset, isVolatile, .. } => {
+          if (!isVolatile && inst.result != none() && isByteVector(inst.kind) && offset <= 4294967280u64) {
+            bytes.asMutSlice()[@cast<usize>(inst.result)] = true
+            selected.asMutSlice()[id] = true
+          }
+        },
+        Operation.Splat { count } => {
+          if (inst.result != none() && count == 16 && isByteVector(inst.kind) && args.len == 1) {
+            const sk = function.kindOf(args[0])
+            if (!sk.isVector() && sk.isInteger() && sk.bits == 8) {
+              bytes.asMutSlice()[@cast<usize>(inst.result)] = true
+              selected.asMutSlice()[id] = true
+            }
+          }
+        },
+        Operation.Binary { operation } => {
+          if ((operation == Binary.And || operation == Binary.Or || operation == Binary.Xor)
+            && inst.result != none() && args.len == 2) {
+            const lhs = args[0]
+            const rhs = args[1]
+            if (isByteVector(inst.kind)
+              && isByteValueAvailable(function, bytes.asSlice(), lhs)
+              && isByteValueAvailable(function, bytes.asSlice(), rhs)) {
+              bytes.asMutSlice()[@cast<usize>(inst.result)] = true
+              selected.asMutSlice()[id] = true
+            } else if (isMaskVector(inst.kind)
+              && masks.asSlice()[@cast<usize>(lhs)]
+              && masks.asSlice()[@cast<usize>(rhs)]) {
+              masks.asMutSlice()[@cast<usize>(inst.result)] = true
+              selected.asMutSlice()[id] = true
+            }
+          }
+        },
+        Operation.Select => {
+          if (inst.result != none() && isByteVector(inst.kind) && args.len == 3) {
+            const ck = function.kindOf(args[0])
+            if (!ck.isVector() && ck.isInteger() && ck.bits == 1usize
+              && isByteValueAvailable(function, bytes.asSlice(), args[1])
+              && isByteValueAvailable(function, bytes.asSlice(), args[2])) {
+              bytes.asMutSlice()[@cast<usize>(inst.result)] = true
+              selected.asMutSlice()[id] = true
+            }
+          }
+        },
+        Operation.Compare { predicate } => {
+          if (inst.result != none() && isMaskVector(inst.kind)
+            && isSupportedCompare(function, bytes.asSlice(), args, predicate)) {
+            masks.asMutSlice()[@cast<usize>(inst.result)] = true
+            selected.asMutSlice()[id] = true
+          }
+        },
+        Operation.Store { offset, isVolatile, .. } => {
+          if (!isVolatile && offset <= 4294967280u64 && args.len >= 2
+            && isByteVector(function.kindOf(args[0]))
+            && isByteValueAvailable(function, bytes.asSlice(), args[0])) {
+            selected.asMutSlice()[id] = true
+          }
+        },
+        Operation.Reduce { which } => {
+          if (args.len == 1 && (which == Reduction.Or || which == Reduction.And)
+            && masks.asSlice()[@cast<usize>(args[0])]) {
+            selected.asMutSlice()[id] = true
+          }
+        },
+        Operation.Cast { operation } => {
+          if (operation == Cast.Bitcast && inst.kind.equals(Kind.integer(16))
+            && args.len == 1 && masks.asSlice()[@cast<usize>(args[0])]) {
+            selected.asMutSlice()[id] = true
+          }
+        },
+        _ => {},
+      }
+    }
+    b = b + 1
+  }
+
+  // Step 2: per-component iterative pruning so every surviving component is 100% closed while
+  // unrelated unsupported vector expressions in the same function remain untouched.
+  var covered = try Vec<usize>.zeroed(alloc, original)
+  var pruned = true
+  while (pruned) {
+    pruned = false
+    i = 0
+    while (i < original) {
+      covered.asMutSlice()[i] = 0
+      i = i + 1
+    }
+    // Check forward operand validity and count covered uses in one reverse-postorder sweep.
+    b = 0
+    while (b < order.len) {
+      const listed = function.block(order[b]).instructions.asSlice()
+      var at: usize = 0
+      while (at < listed.len) {
+        const id = listed[at]
+        at = at + 1
+        if (!selected.asSlice()[id]) {
+          continue
+        }
+        const inst = function.instruction(id)
+        const args = function.operandsOf(id)
+        var ok = true
+        match inst.operation {
+          Operation.Binary { .. } => {
+            if (isByteVector(inst.kind)) {
+              ok = isByteValueAvailable(function, bytes.asSlice(), args[0])
+              && isByteValueAvailable(function, bytes.asSlice(), args[1])
+            } else {
+              ok = masks.asSlice()[@cast<usize>(args[0])] && masks.asSlice()[@cast<usize>(args[1])]
+            }
+          },
+          Operation.Select => {
+            ok = isByteValueAvailable(function, bytes.asSlice(), args[1])
+            && isByteValueAvailable(function, bytes.asSlice(), args[2])
+          },
+          Operation.Compare { predicate } => {
+            ok = isSupportedCompare(function, bytes.asSlice(), args, predicate)
+          },
+          Operation.Store { .. } => {
+            ok = isByteValueAvailable(function, bytes.asSlice(), args[0])
+          },
+          Operation.Reduce { .. } => {
+            ok = masks.asSlice()[@cast<usize>(args[0])]
+          },
+          Operation.Cast { .. } => {
+            ok = masks.asSlice()[@cast<usize>(args[0])]
+          },
+          _ => {},
+        }
+        if (!ok) {
+          selected.asMutSlice()[id] = false
+          if (inst.result != none()) {
+            const r = @cast<usize>(inst.result)
+            bytes.asMutSlice()[r] = false
+            masks.asMutSlice()[r] = false
+          }
+          pruned = true
+        } else {
+          var ai: usize = 0
+          while (ai < args.len) {
+            note(&mut covered, args[ai])
+            ai = ai + 1
+          }
+        }
+      }
+      b = b + 1
+    }
+    // Deselect any vector producer that has unselected uses or zero covered uses.
+    b = 0
+    while (b < order.len) {
+      const listed = function.block(order[b]).instructions.asSlice()
+      var at: usize = 0
+      while (at < listed.len) {
+        const id = listed[at]
+        at = at + 1
+        if (!selected.asSlice()[id]) {
+          continue
+        }
+        const inst = function.instruction(id)
+        if (inst.result == none()) {
+          continue
+        }
+        const r = @cast<usize>(inst.result)
+        if (bytes.asSlice()[r] || masks.asSlice()[r]) {
+          const cov = covered.asSlice()[r]
+          if (cov == 0 || cov != uses.asSlice()[r]) {
+            selected.asMutSlice()[id] = false
+            bytes.asMutSlice()[r] = false
+            masks.asMutSlice()[r] = false
+            pruned = true
+          }
+        }
+      }
+      b = b + 1
+    }
+  }
+
+  var anySelected = false
+  i = 0
+  while (i < instCount && !anySelected) {
+    if (selected.asSlice()[i]) {
+      anySelected = true
+    }
+    i = i + 1
+  }
+  if (!anySelected) {
+    return .Ok(false)
+  }
+
+  // Step 3: mark single-use `Compare.{Eq,Ne}` directly feeding `Reduce.{And,Or}` so they lower
+  // directly to `(a.low ^ b.low) | (a.high ^ b.high) == 0` / `!= 0` without SWAR byte masking.
+  var fastDiff = try Vec<bool>.zeroed(alloc, original)
+  b = 0
+  while (b < order.len) {
+    const listed = function.block(order[b]).instructions.asSlice()
+    var at: usize = 0
+    while (at < listed.len) {
+      const id = listed[at]
+      at = at + 1
+      if (!selected.asSlice()[id]) {
+        continue
+      }
+      if let Operation.Reduce { which } = function.instruction(id).operation {
+        const mVal = function.operandsOf(id)[0]
+        const mIdx = @cast<usize>(mVal)
+        if (uses.asSlice()[mIdx] == 1) {
+          const mProd = function.producerOf(mVal)
+          if (mProd != NO_INDEX && selected.asSlice()[mProd]) {
+            if let Operation.Compare { predicate } = function.instruction(mProd).operation {
+              if ((which == Reduction.And && predicate == Predicate.Eq)
+                || (which == Reduction.Or && predicate == Predicate.Ne)) {
+                fastDiff.asMutSlice()[mIdx] = true
+              }
+            }
+          }
+        }
+      }
+    }
+    b = b + 1
+  }
+
+  // Step 4: emit paired `i64` scalar SSA instructions for every selected instruction.
+  var words = try fillVec<Words>(alloc, original, Words { .low = none(), .high = none() })
+  var replacements = try fillVec<u64>(alloc, original, none())
+  b = 0
+  while (b < order.len) {
+    const block = order[b]
+    var at: usize = 0
+    while (at < function.block(block).instructions.len()) {
+      const id = function.block(block).instructions.asSlice()[at]
+      if (id >= instCount || !selected.asSlice()[id]) {
+        at = at + 1
+        continue
+      }
+      const inst = function.instruction(id)
+      var w = Cursor { .block = block, .at = at, .place = inst.place }
+      const argSlice = function.operandsOf(id)
+      const input = (argSlice.len > 0) ? argSlice[0] : none()
+      const arg1 = (argSlice.len > 1) ? argSlice[1] : none()
+      const arg2 = (argSlice.len > 2) ? argSlice[2] : none()
+      var pair = Words { .low = none(), .high = none() }
+      var value = none()
+      match inst.operation {
+        Operation.Load { offset, .. } => {
+          var loadArgs: [1]u64 = { input }
+          pair.low = try emit(function, &mut w, Operation.Load { .offset = offset, .alignment = 1usize, .isVolatile = false }, Kind.integer(64), loadArgs[..])
+          pair.high = try emit(function, &mut w, Operation.Load { .offset = offset + 8, .alignment = 1usize, .isVolatile = false }, Kind.integer(64), loadArgs[..])
+          if (inst.pure) {
+            const pLo = function.producerOf(pair.low)
+            const pHi = function.producerOf(pair.high)
+            if (pLo != NO_INDEX) {
+              function.markNonTrappingLoad(pLo)
+            }
+            if (pHi != NO_INDEX) {
+              function.markNonTrappingLoad(pHi)
+            }
+          }
+        },
+        Operation.Splat { .. } => {
+          if (function.isBits(input)) {
+            const bVal = function.constantOf(input).low
+            const rep = try function.integer(64, repeatByte(bVal))
+            pair = Words { .low = rep, .high = rep }
+          } else {
+            var extArgs: [1]u64 = { input }
+            const ext = try emit(function, &mut w, Operation.Cast { .operation = Cast.ZExt }, Kind.integer(64), extArgs[..])
+            const mulK = try function.integer(64, 0x0101010101010101u64)
+            const rep = try binary(function, &mut w, Binary.Mul, ext, mulK)
+            pair = Words { .low = rep, .high = rep }
+          }
+        },
+        Operation.Binary { operation } => {
+          if (isByteVector(inst.kind)) {
+            const first = try wordsOfByteValue(function, words.asSlice(), input)
+            const second = try wordsOfByteValue(function, words.asSlice(), arg1)
+            pair.low = try binary(function, &mut w, operation, first.low, second.low)
+            pair.high = try binary(function, &mut w, operation, first.high, second.high)
+          } else {
+            const first = words.asSlice()[@cast<usize>(input)]
+            const second = words.asSlice()[@cast<usize>(arg1)]
+            pair.low = try binary(function, &mut w, operation, first.low, second.low)
+            pair.high = try binary(function, &mut w, operation, first.high, second.high)
+          }
+        },
+        Operation.Select => {
+          const first = try wordsOfByteValue(function, words.asSlice(), arg1)
+          const second = try wordsOfByteValue(function, words.asSlice(), arg2)
+          var selLo: [3]u64 = { input, first.low, second.low }
+          var selHi: [3]u64 = { input, first.high, second.high }
+          pair.low = try emit(function, &mut w, Operation.Select, Kind.integer(64), selLo[..])
+          pair.high = try emit(function, &mut w, Operation.Select, Kind.integer(64), selHi[..])
+        },
+        Operation.Compare { predicate } => {
+          const lhs = input
+          const rhs = arg1
+          if (fastDiff.asSlice()[@cast<usize>(inst.result)]) {
+            const lw = try wordsOfByteValue(function, words.asSlice(), lhs)
+            const rw = try wordsOfByteValue(function, words.asSlice(), rhs)
+            pair.low = try binary(function, &mut w, Binary.Xor, lw.low, rw.low)
+            pair.high = try binary(function, &mut w, Binary.Xor, lw.high, rw.high)
+          } else if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+            const lw = try wordsOfByteValue(function, words.asSlice(), lhs)
+            const rw = try wordsOfByteValue(function, words.asSlice(), rhs)
+            const dLo = try binary(function, &mut w, Binary.Xor, lw.low, rw.low)
+            const dHi = try binary(function, &mut w, Binary.Xor, lw.high, rw.high)
+            pair.low = try classifyZeroDiff(function, &mut w, dLo, predicate)
+            pair.high = try classifyZeroDiff(function, &mut w, dHi, predicate)
+          } else {
+            var dataVal = lhs
+            var constB = constSplatByte(function, rhs)
+            var pred = predicate
+            if (constB == NO_BYTE) {
+              dataVal = rhs
+              constB = constSplatByte(function, lhs)
+              pred = swapped(predicate)
+            }
+            const data = try wordsOfByteValue(function, words.asSlice(), dataVal)
+            pair.low = try classifyConst(function, &mut w, data.low, constB, pred)
+            pair.high = try classifyConst(function, &mut w, data.high, constB, pred)
+          }
+        },
+        Operation.Store { offset, .. } => {
+          const src = try wordsOfByteValue(function, words.asSlice(), input)
+          const ptr = arg1
+          var stLo: [2]u64 = { src.low, ptr }
+          var stHi: [2]u64 = { src.high, ptr }
+          _ = try emit(function, &mut w, Operation.Store { .offset = offset, .alignment = 1usize, .isVolatile = false }, Kind.unit(), stLo[..])
+          _ = try emit(function, &mut w, Operation.Store { .offset = offset + 8, .alignment = 1usize, .isVolatile = false }, Kind.unit(), stHi[..])
+        },
+        Operation.Reduce { which } => {
+          const first = words.asSlice()[@cast<usize>(input)]
+          if (fastDiff.asSlice()[@cast<usize>(input)]) {
+            const combined = try binary(function, &mut w, Binary.Or, first.low, first.high)
+            const zero = try function.integer(64, 0)
+            const pred = (which == Reduction.And) ? Predicate.Eq : Predicate.Ne
+            var cmpArgs: [2]u64 = { combined, zero }
+            value = try emit(function, &mut w, Operation.Compare { .predicate = pred }, Kind.flag(), cmpArgs[..])
+          } else {
+            var reducer = Binary.Or
+            var pred = Predicate.Ne
+            var mask: u64 = 0
+            if (which == Reduction.And) {
+              reducer = Binary.And
+              pred = Predicate.Eq
+              mask = highBits()
+            }
+            const reduced = try binary(function, &mut w, reducer, first.low, first.high)
+            const expected = try function.integer(64, mask)
+            var cmpArgs: [2]u64 = { reduced, expected }
+            value = try emit(function, &mut w, Operation.Compare { .predicate = pred }, Kind.flag(), cmpArgs[..])
+          }
+        },
+        Operation.Cast { .. } => {
+          const first = words.asSlice()[@cast<usize>(input)]
+          const lo = try gather(function, &mut w, first.low)
+          const hi = try gather(function, &mut w, first.high)
+          const eight = try function.integer(64, 8)
+          const top = try binary(function, &mut w, Binary.Shl, hi, eight)
+          const packed = try binary(function, &mut w, Binary.Or, lo, top)
+          var trArgs: [1]u64 = { packed }
+          value = try emit(function, &mut w, Operation.Cast { .operation = Cast.Trunc }, Kind.integer(16), trArgs[..])
+        },
+        _ => {},
+      }
+      if (inst.result != none()) {
+        const rIdx = @cast<usize>(inst.result)
+        words.asMutSlice()[rIdx] = pair
+        replacements.asMutSlice()[rIdx] = value
+      }
+      at = w.at + 1
+    }
+    b = b + 1
+  }
+
+  function.substitute(&mut replacements)
+  i = 0
+  while (i < instCount) {
+    if (selected.asSlice()[i]) {
+      function.remove(i)
+    }
+    i = i + 1
+  }
+  function.sweep()
+  return .Ok(true)
+}
+
+test "ssa_packed_bytes lowers u8x16 eq-reduce, classify-bitcast, and store" {
+  var a = testAlloc()
+  var u8x16 = Kind.vector(Kind.integer(8), 16)
+
+  // Case 1: fastDiff path — load u8x16, compare eq with splat, reduce And -> flag.
+  {
+    var f = expectOk(SsaFunction.new(a, "packed_eq_all", 64))
+    var ptr = expectOk(f.argument(Kind.address(64)))
+    f.setResult(Kind.flag())
+    var loaded = expectOk(f.load(u8x16, ptr, 0, 1))
+    var ch = expectOk(f.integer(8, 65))
+    var needle = expectOk(f.splat(ch, 16))
+    var eq = expectOk(f.compare(Predicate.Eq, loaded, needle))
+    var allEq = expectOk(f.reduce(Reduction.And, eq, none()))
+    _ = expectOk(f.ret(allEq))
+    _ = expectOk(f.finish())
+
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(lower(&mut f, &graph)))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+
+    // No u8x16 instructions remain.
+    var i: usize = 0
+    while (i < f.instructionCount()) {
+      var inst = f.instruction(i)
+      if (!inst.removed) {
+        expectFalse(isByteVector(inst.kind))
+        expectFalse(isMaskVector(inst.kind))
+      }
+      i = i + 1
+    }
+  }
+
+  // Case 2: classifyConst + mask And + Bitcast to u16 (gather path).
+  {
+    var f = expectOk(SsaFunction.new(a, "packed_classify_mask", 64))
+    var ptr = expectOk(f.argument(Kind.address(64)))
+    f.setResult(Kind.integer(16))
+    var loaded = expectOk(f.load(u8x16, ptr, 0, 1))
+    var loByte = expectOk(f.integer(8, 48))
+    var loC = expectOk(f.splat(loByte, 16))
+    var hiByte = expectOk(f.integer(8, 57))
+    var hiC = expectOk(f.splat(hiByte, 16))
+    var geLo = expectOk(f.compare(Predicate.Uge, loaded, loC))
+    var leHi = expectOk(f.compare(Predicate.Ule, loaded, hiC))
+    var both = expectOk(f.binary(Binary.And, geLo, leHi))
+    var mask16 = expectOk(f.cast(Cast.Bitcast, both, Kind.integer(16)))
+    _ = expectOk(f.ret(mask16))
+    _ = expectOk(f.finish())
+
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(lower(&mut f, &graph)))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+
+    // Verify all instructions are now scalar (no vector results left).
+    var i: usize = 0
+    while (i < f.instructionCount()) {
+      var inst = f.instruction(i)
+      if (!inst.removed) {
+        expectFalse(inst.kind.isVector())
+      }
+      i = i + 1
+    }
+  }
+
+  // Case 3: select + xor + store lowers cleanly to paired i64 loads and stores.
+  {
+    var f = expectOk(SsaFunction.new(a, "packed_select_store", 64))
+    var src = expectOk(f.argument(Kind.address(64)))
+    var dst = expectOk(f.argument(Kind.address(64)))
+    var cond = expectOk(f.argument(Kind.flag()))
+    var v0 = expectOk(f.load(u8x16, src, 0, 1))
+    var v1 = expectOk(f.load(u8x16, src, 16, 1))
+    var chosen = expectOk(f.select(cond, v0, v1))
+    var ffByte = expectOk(f.integer(8, 0xFF))
+    var ffVec = expectOk(f.splat(ffByte, 16))
+    var flipped = expectOk(f.binary(Binary.Xor, chosen, ffVec))
+    _ = expectOk(f.store(flipped, dst, 0, 1))
+    _ = expectOk(f.ret(none()))
+    _ = expectOk(f.finish())
+
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(lower(&mut f, &graph)))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+
+    var storeCount: usize = 0
+    var i: usize = 0
+    while (i < f.instructionCount()) {
+      var inst = f.instruction(i)
+      if (!inst.removed) {
+        if let Operation.Store { .. } = inst.operation {
+          storeCount = storeCount + 1
+        }
+      }
+      i = i + 1
+    }
+    expectEqual(storeCount, 2usize)
+  }
+
+  // Case 4: unclosed u8x16 (returned directly) is pruned and left untouched.
+  {
+    var f = expectOk(SsaFunction.new(a, "packed_open_return", 64))
+    var ptr = expectOk(f.argument(Kind.address(64)))
+    f.setResult(u8x16)
+    var loaded = expectOk(f.load(u8x16, ptr, 0, 1))
+    _ = expectOk(f.ret(loaded))
+    _ = expectOk(f.finish())
+
+    var graph = expectOk(SsaGraph.of(a, &f))
+    expectFalse(expectOk(lower(&mut f, &graph)))
+    expectNone(expectOk(ssa_verification.check(a, &f)))
+  }
+}

@@ -1,0 +1,349 @@
+//! Branches where a loop chooses what to work on next by a number it computes slowly.
+//!
+//! A `select` makes everything that needs its result wait for the condition. When the condition
+//! ends a long computation and the values chosen between were ready long before it, the processor
+//! does better to guess: after a right guess the next loads start at once, and a wrong one costs
+//! what starting over costs. Walking a tree nearest child first is the usual case. Its next node
+//! depends on two distances that take many times longer to compute than the children's numbers.
+//!
+//! The estimate adds up latencies along the longest way from the loop's header. A choice becomes a
+//! branch when the condition is ready at least one misprediction after the values, where guessing
+//! does no worse even if every other guess is wrong. The condition has to compare floats, and an
+//! integer or address chosen has to lead to memory: it is stored or part of an address. Minima
+//! of loaded values, sorting steps and the like stay as they are, since their conditions are ready
+//! as early as their values.
+import backend.ssa_function { Binary, BlockExit, Kind, Operation, Predicate, SsaFunction, none }
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_verification as ssa_verification
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.testing as testing
+
+// About what a wrong guess costs, in cycles.
+const RESTART: u32 = 20
+const NOTHING: usize = ~0usize
+
+// How many cycles after its operands the result of `id` is ready.
+fn latencyOf(f: &SsaFunction, id: usize) -> u32 {
+  const kind = f.instructionRef(id).kind
+  const inFloats = kind.isFloat() || (kind.isVector() && kind.element().isFloat())
+  match f.instructionRef(id).operation {
+    Operation.Load { .. } => { return 5 },
+    Operation.SquareRoot => { return 14 },
+    Operation.Extreme { .. } => { return inFloats ? 4 : 1 },
+    Operation.FusedMultiplyAdd => { return 4 },
+    Operation.Compare { .. } => {
+      const operand = f.kindOf(f.operandsOf(id)[0])
+      return operand.isFloat() || operand.isVector() ? 4 : 1
+    },
+    Operation.Binary { operation } => {
+      match operation {
+        Binary.UDiv | Binary.SDiv | Binary.URem | Binary.SRem => { return 14 },
+        Binary.Mul => { return 3 },
+        _ => { return inFloats ? 4 : 1 },
+      }
+    },
+    _ => { return 1 },
+  }
+}
+
+// Notes when each value a loop computes is ready, for the blocks from its `header` to `last` in
+// reverse postorder. What enters the loop is ready at 0. What a loop inside it carries around counts
+// for one more turn, which is the least it can take.
+fn readyTimes(f: &SsaFunction, graph: &SsaGraph, header: usize, last: usize, ready: &mut Vec<u32>) -> Result<bool, AllocError> {
+  ready.clear()
+  _ = try ready.pushRepeated(0, f.valueCount())
+  const from = graph.orderOf(header)
+  const to = graph.orderOf(last)
+  var again = false
+  for (var turn = 0usize; turn < 2; turn++) {
+    for (var at = from; at <= to; at++) {
+      const block = graph.reversePostorder()[at]
+      if (!graph.dominates(header, block)) { continue }
+      const listed = f.block(block).instructions.asSlice()
+      for (var i = 0usize; i < listed.len; i++) {
+        const operands = f.operandsOf(listed[i])
+        var time: u32 = 0
+        for (var o = 0usize; o < operands.len; o++) {
+          const needed = ready.asSlice()[@cast<usize>(operands[o])]
+          if (needed > time) { time = needed }
+        }
+        const result = f.instructionRef(listed[i]).result
+        if (result != none()) { ready.asMutSlice()[@cast<usize>(result)] = time + latencyOf(f, listed[i]) }
+      }
+      const edges = f.block(block).edges.asSlice()
+      for (var e = 0usize; e < edges.len; e++) {
+        const next = edges[e].block
+        if (next == header) { continue }
+        if (graph.orderOf(next) <= at) { again = true }
+        const passed = edges[e].arguments.asSlice()
+        const taken = f.block(next).parameters.asSlice()
+        for (var p = 0usize; p < passed.len; p++) {
+          const time = ready.asSlice()[@cast<usize>(passed[p])]
+          if (time > ready.asSlice()[@cast<usize>(taken[p])]) { ready.asMutSlice()[@cast<usize>(taken[p])] = time }
+        }
+      }
+    }
+    if (!again) { break }
+  }
+  return .Ok(true)
+}
+
+// The header of the innermost loop around `block`, or NOTHING. A block after a loop that comes
+// before the loop's end in the order counts as inside, which only makes an estimate worse.
+fn loopAround(graph: &SsaGraph, block: usize) -> usize {
+  var at = block
+  while (true) {
+    const incoming = graph.predecessorsOf(at)
+    for (var i = 0usize; i < incoming.len; i++) {
+      // Reached again from `block` or from after it.
+      if (graph.dominates(at, incoming[i]) && graph.orderOf(incoming[i]) >= graph.orderOf(block)) { return at }
+    }
+    const above = graph.dominatorOf(at)
+    if (above == at) { return NOTHING }
+    at = above
+  }
+  return NOTHING
+}
+
+// Whether `value` is stored, or goes into an address, in `block` after position `from`.
+fn leadsToMemory(f: &SsaFunction, block: usize, from: usize, value: u64) -> bool {
+  const listed = f.block(block).instructions.asSlice()
+  for (var i = from; i < listed.len; i++) {
+    const operands = f.operandsOf(listed[i])
+    for (var o = 0usize; o < operands.len; o++) {
+      if (operands[o] != value) { continue }
+      match f.instructionRef(listed[i]).operation {
+        Operation.Store { .. } | Operation.Load { .. } | Operation.Index { .. } => { return true },
+        _ => {},
+      }
+    }
+  }
+  return false
+}
+
+// Neighbouring `select`s that share a condition: how many, and where the last one is.
+struct Choices { condition: u64, last: usize, count: usize }
+
+// The choices of `block` by the condition of the one at `first`, when nothing between them uses one.
+fn choicesFrom(f: &SsaFunction, block: usize, first: usize) -> Choices {
+  const listed = f.block(block).instructions.asSlice()
+  const condition = f.operandsOf(listed[first])[0]
+  var found: Choices = { .condition = condition, .last = first, .count = 1 }
+  for (var i = first + 1; i < listed.len; i++) {
+    if let Operation.Select = f.instructionRef(listed[i]).operation {
+      if (f.operandsOf(listed[i])[0] == condition && !f.instructionRef(listed[i]).kind.isVector()) {
+        found.last = i
+        found.count++
+        continue
+      }
+    }
+    break
+  }
+  return found
+}
+
+/// Turns the choices of `function`'s loops whose conditions are ready much later than the values
+/// chosen between into branches, and tells whether there were any.
+pub fn branch(function: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a = function.allocator()
+  const blocks = function.blockCount()
+  var ready = Vec<u32>.new(a)
+  var substitution = Vec<u64>.new(a)
+  var arguments: [2]Vec<u64> = { Vec<u64>.new(a), Vec<u64>.new(a) }
+  var chosen = Vec<usize>.new(a)
+  const values = function.valueCount()
+  for (var block = 0usize; block < blocks; block++) {
+    if (!graph.reaches(block)) { continue }
+    var at = 0usize
+    while (at < function.block(block).instructions.len()) {
+      const id = function.block(block).instructions.asSlice()[at]
+      at++
+      if let Operation.Select = function.instructionRef(id).operation {} else { continue }
+      if (function.instructionRef(id).kind.isVector()) { continue }
+      const test = function.producerOf(function.operandsOf(id)[0])
+      if (test == NOTHING) { continue }
+      if let Operation.Compare { .. } = function.instructionRef(test).operation {} else { continue }
+      if (!function.kindOf(function.operandsOf(test)[0]).isFloat()) { continue }
+      const choices = choicesFrom(function, block, at - 1)
+      const header = loopAround(graph, block)
+      if (header == NOTHING) { break }
+      _ = try readyTimes(function, graph, header, block, &mut ready)
+      // When the last integer or address chosen between is ready.
+      var settled: u32 = 0
+      var matters = false
+      for (var i = at - 1; i <= choices.last; i++) {
+        const choice = function.block(block).instructions.asSlice()[i]
+        if (function.instructionRef(choice).kind.isFloat()) { continue }
+        const operands = function.operandsOf(choice)
+        for (var o = 1usize; o < 3; o++) {
+          const time = ready.asSlice()[@cast<usize>(operands[o])]
+          if (time > settled) { settled = time }
+        }
+        if (leadsToMemory(function, block, choices.last + 1, function.instructionRef(choice).result)) { matters = true }
+      }
+      if (!matters || ready.asSlice()[@cast<usize>(choices.condition)] < settled + RESTART) {
+        at = choices.last + 1
+        continue
+      }
+      // The rest of the block goes on after both ways.
+      const place = function.instructionRef(id).place
+      const after = try function.addJumpBlock(0, arguments[0].asSlice(), place)
+      if (substitution.len() == 0) { _ = try substitution.pushRepeated(none(), values) }
+      chosen.clear()
+      for (var i = at - 1; i <= choices.last; i++) { try chosen.push(function.block(block).instructions.asSlice()[i]) }
+      for (var i = 0usize; i < chosen.len(); i++) {
+        const choice = chosen.asSlice()[i]
+        const result = function.instructionRef(choice).result
+        const first = function.operandsOf(choice)[1]
+        const second = function.operandsOf(choice)[2]
+        try arguments[0].push(first)
+        try arguments[1].push(second)
+        const kind = function.kindOf(result)
+        const joined = try function.addParameter(after, kind)
+        substitution.asMutSlice()[@cast<usize>(result)] = joined
+      }
+      _ = try function.copyExit(block, after)
+      const rest = choices.last + 1
+      while (function.block(block).instructions.len() > rest) {
+        const moved = function.block(block).instructions.asSlice()[rest]
+        const end = function.block(after).instructions.len()
+        _ = try function.moveInstruction(moved, after, end)
+      }
+      for (var i = 0usize; i < chosen.len(); i++) { function.remove(chosen.asSlice()[i]) }
+      const taken = try function.addJumpBlock(after, arguments[0].asSlice(), place)
+      const other = try function.addJumpBlock(after, arguments[1].asSlice(), place)
+      _ = try function.setBranch(block, choices.condition, taken, Vec<u64>.new(a).asSlice(), other, Vec<u64>.new(a).asSlice())
+      arguments[0].clear()
+      arguments[1].clear()
+      // `after` is new: the graph knows neither it nor what it holds, so its choices stay.
+      break
+    }
+  }
+  if (substitution.len() == 0) { return .Ok(false) }
+  function.substitute(&mut substitution)
+  function.sweep()
+  return .Ok(true)
+}
+
+// What a side of a choice stores or passes on to be stored: whether there is an integer or address
+// among it, when the last of those is ready, and whether the side does anything else that matters.
+struct Side { stores: bool, ready: u32, other: bool }
+
+fn sideOf(f: &SsaFunction, block: usize, ready: &[u32]) -> Side {
+  var side: Side = { .stores = false, .ready = 0, .other = false }
+  const listed = f.block(block).instructions.asSlice()
+  for (var i = 0usize; i < listed.len; i++) {
+    const operation = f.instructionRef(listed[i]).operation
+    if let Operation.Store { isVolatile, .. } = operation {
+      if (isVolatile) { side.other = true }
+      const value = f.operandsOf(listed[i])[0]
+      if (f.kindOf(value).isFloat() || f.kindOf(value).isVector()) { continue }
+      side.stores = true
+      if (ready[@cast<usize>(value)] > side.ready) { side.ready = ready[@cast<usize>(value)] }
+    } else if (operation.hasSideEffects()) {
+      side.other = true
+    }
+  }
+  const edge = f.block(block).edges.at(0)
+  const passed = edge.arguments.asSlice()
+  for (var i = 0usize; i < passed.len; i++) {
+    const kind = f.kindOf(passed[i])
+    if (kind.isFloat() || kind.isVector() || !leadsToMemory(f, edge.block, 0, f.block(edge.block).parameters.asSlice()[i])) { continue }
+    side.stores = true
+    if (ready[@cast<usize>(passed[i])] > side.ready) { side.ready = ready[@cast<usize>(passed[i])] }
+  }
+  return side
+}
+
+/// Finds the branches of loops that should stay branches for the same reason, for a compiler that
+/// would merge what both sides store into choices: an element per block, or none when there are no
+/// such branches.
+pub fn waits(f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<bool>, AllocError> {
+  const a = f.allocator()
+  var found = Vec<bool>.new(a)
+  if (!graph.hasBackEdge()) { return .Ok(found) }
+  var ready = Vec<u32>.new(a)
+  for (var b = 0usize; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    if (block.exit != BlockExit.Branch || !graph.reaches(b)) { continue }
+    const test = f.producerOf(block.value)
+    if (test == NOTHING) { continue }
+    if let Operation.Compare { .. } = f.instructionRef(test).operation {} else { continue }
+    if (!f.kindOf(f.operandsOf(test)[0]).isFloat()) { continue }
+    const first = block.edges.asSlice()[0].block
+    const second = block.edges.asSlice()[1].block
+    if (first == second || graph.predecessorsOf(first).len != 1 || graph.predecessorsOf(second).len != 1) { continue }
+    if (f.block(first).exit != BlockExit.Jump || f.block(second).exit != BlockExit.Jump) { continue }
+    if (f.block(first).edges.asSlice()[0].block != f.block(second).edges.asSlice()[0].block) { continue }
+    const header = loopAround(graph, b)
+    if (header == NOTHING) { continue }
+    const last = graph.orderOf(first) > graph.orderOf(second) ? first : second
+    _ = try readyTimes(f, graph, header, last, &mut ready)
+    const one = sideOf(f, first, ready.asSlice())
+    const two = sideOf(f, second, ready.asSlice())
+    if (!one.stores || !two.stores || one.other || two.other) { continue }
+    const settled = one.ready > two.ready ? one.ready : two.ready
+    if (ready.asSlice()[@cast<usize>(block.value)] < settled + RESTART) { continue }
+    if (found.isEmpty()) { _ = try found.pushRepeated(false, f.blockCount()) }
+    found.asMutSlice()[b] = true
+  }
+  return .Ok(found)
+}
+
+// A loop that takes a distance of two and what goes with it, and stores that: the nearer of two
+// children. With `isSlow` the distances take a few multiplications.
+fn nearer(a: AllocRef, isSlow: bool, isStored: bool) -> Result<SsaFunction, AllocError> {
+  var f = try SsaFunction.make(a, "nearer", 64)
+  const base = try f.argument(Kind.address(64))
+  const entry = try f.newBlock()
+  const body = try f.newBlock()
+  const done = try f.newBlock()
+  f.startBlock(entry)
+  const zero = try f.integer(64, 0)
+  var start: [1]u64 = { zero }
+  _ = try f.jumpWith(body, start[..])
+  const i = try f.addParameter(body, Kind.integer(64))
+  f.startBlock(body)
+  const dbl = Kind.floating(64)
+  const left = try f.load(Kind.integer(64), base, 0, 8)
+  const right = try f.load(Kind.integer(64), base, 8, 8)
+  var x = try f.load(dbl, base, 16, 8)
+  var y = try f.load(dbl, base, 24, 8)
+  for (var n = 0usize; isSlow && n < 8; n++) {
+    x = try f.binary(Binary.Mul, x, x)
+    y = try f.binary(Binary.Mul, y, y)
+  }
+  const test = try f.compare(Predicate.Olt, y, x)
+  const next = try f.select(test, right, left)
+  const near = try f.select(test, y, x)
+  _ = try f.store(near, base, 40, 8)
+  if (isStored) { _ = try f.store(next, base, 32, 8) }
+  const one = try f.integer(64, 1)
+  const step = try f.binary(Binary.Add, i, isStored ? one : next)
+  const limit = try f.integer(64, 100)
+  const goesOn = try f.compare(Predicate.Ult, step, limit)
+  var again: [1]u64 = { step }
+  _ = try f.branchWith(goesOn, body, again[..], done, Vec<u64>.new(a).asSlice())
+  f.startBlock(done)
+  _ = try f.ret(none())
+  return .Ok(f)
+}
+
+test "backend.ssa_late_choices branches only where memory waits for a slow comparison" {
+  const a = testing.testAlloc()
+  for (var n = 0usize; n < 4; n++) {
+    var f = testing.expectOk(nearer(a, (n & 1) != 0, (n & 2) != 0))
+    var graph = testing.expectOk(SsaGraph.of(a, &f))
+    const blocks = f.blockCount()
+    testing.expectTrue(testing.expectOk(branch(&mut f, &graph)) == (n == 3))
+    testing.expectTrue(testing.expectOk(ssa_verification.verify(a, &f, "late choices")))
+    testing.expectEqual(f.blockCount(), n == 3 ? blocks + 3 : blocks)
+    // Once it is a branch, it is one that LLVM is told to keep.
+    _ = testing.expectOk(graph.follow(&f))
+    const kept = testing.expectOk(waits(&f, &graph))
+    testing.expectTrue(kept.isEmpty() == (n != 3))
+    if (n == 3) { testing.expectTrue(kept.asSlice()[1]) }
+  }
+}

@@ -1,0 +1,1473 @@
+//! C23 lexical scopes, namespaces, ordinal snapshots, and §4.0/§4.3 file-scope read recording
+//! (`CON-1`, `CON-2`, `CON-3`, `DE-6`, §3.2, §4.0, §4.3).
+//!
+//! `ScopeTable` tracks:
+//! - Scopes: `File`, `FunctionPrototype`, and `Block` (with nesting stack).
+//! - Namespaces: Ordinary (`Typedef`, `Object`, `Function`, `EnumConst`), Tag (`Struct`, `Union`,
+//!   `Enum`), Label (function-scoped), and Member (per-tag struct/union field table).
+//! - Underspecified declarations (`auto` / `constexpr`, ISO C23 6.2.1p7): tracks pending names
+//!   whose scope begins after their initializer.
+//! - Tag shadowing (`struct T;`, `DE-6`): inner-scope forward tag declarations shadow outer tags.
+//! - Monotonic file-scope ordinals (§3.2): `lookupOrdinaryAtOrdinal` and `lookupTagAtOrdinal` let
+//!   parallel function-body tasks in M4 observe the exact file-scope declarations and tag
+//!   completeness as of the body's ordinal.
+//! - O(1) order-independent 128-bit file-scope digest (§4.0) for fast-path §4.3 `DeclCache`
+//!   validation, plus single-lookup entry-state read recording (`OrdinaryRead`, `TagRead`,
+//!   including indirect tag queries reached through a typedef/type).
+//!
+//! Type, declaration, and tag IDs are represented as opaque `u32` handles so `ScopeTable` has
+//! zero coupling to `c.type` and plugs directly into the parser and type arena.
+import c.ident as ident
+import c.loc { Loc as SourceLoc }
+import semantic.content_hash { ContentHash }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  testAlloc,
+}
+
+/// Sentinel for absent slot / no previous record / uncompleted ordinal.
+pub const NO_INDEX: u32 = ~0u32
+
+/// Lexical scope kind (`CON-1`).
+pub enum ScopeKind {
+  File,
+  FunctionPrototype,
+  Block,
+}
+
+/// Ordinary-namespace declaration kind (`CON-3`).
+pub enum DeclKind {
+  Typedef,
+  Object,
+  Function,
+  EnumConst,
+}
+
+/// C linkage classification (`CON-2`).
+pub enum Linkage {
+  None,
+  Internal,
+  External,
+}
+
+/// Tag-namespace kind (`CON-3`).
+pub enum TagKind {
+  Struct,
+  Union,
+  Enum,
+}
+
+/// One ordinary-namespace declaration record.
+pub struct DeclRecord {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub linkage: Linkage,
+  /// Opaque `TypeId` from `c.type.TypeArena`.
+  pub typeId: u32,
+  /// Opaque declaration ID (or enum-constant payload index).
+  pub declId: u32,
+  /// File-scope ordinal at which this binding became active (`0` for non-file scopes).
+  pub ordinal: u32,
+  /// Canonical 128-bit semantic digest of this declaration (type + kind + linkage + value).
+  pub declDigest: ContentHash,
+  /// Chunk-relative source location of this declaration (used for outer-decl diagnostic notes).
+  pub loc: SourceLoc,
+  /// Whether this is a tentative definition (`int x;`).
+  pub isTentative: bool,
+  /// Whether this declaration has a definition (`int x = 1;` or function body).
+  pub isDefined: bool,
+  /// Depth of the scope in which this record lives (`0` = file scope).
+  pub scopeDepth: u32,
+  /// Previous record index in `decls` for the same `name` at file scope (`NO_INDEX` if none).
+  pub prevFileDecl: u32,
+  /// Alignment that the declarations of an object ask for, or `0`.
+  pub alignment: u32,
+}
+
+/// One tag-namespace (`struct`/`union`/`enum`) record.
+pub struct TagRecord {
+  pub name: u32,
+  pub kind: TagKind,
+  /// Stable opaque tag ID assigned when first declared in its scope.
+  pub tagId: u32,
+  /// Monotonic version counter (`1` on forward declaration, incremented on completion/update).
+  pub version: u32,
+  /// Whether the tag currently has a complete definition.
+  pub isComplete: bool,
+  /// File-scope ordinal when first declared (`0` for non-file scopes).
+  pub declOrdinal: u32,
+  /// File-scope ordinal when completed (`NO_INDEX` while incomplete).
+  pub completeOrdinal: u32,
+  /// Opaque `TypeId` for this tag.
+  pub typeId: u32,
+  /// Canonical 128-bit digest of the tag's definition & layout (zero while incomplete).
+  pub contentDigest: ContentHash,
+  /// Chunk-relative location of the tag's declaration (or definition once completed).
+  pub loc: SourceLoc,
+  /// Scope depth (`0` = file scope).
+  pub scopeDepth: u32,
+}
+
+/// One member (`struct`/`union` field) record in the per-tag member namespace (`CON-3`).
+pub struct MemberRecord {
+  pub tagId: u32,
+  pub name: u32,
+  pub typeId: u32,
+  pub fieldIndex: u32,
+  pub bitOffset: u64,
+  pub bitWidth: u32,
+  pub isBitfield: bool,
+}
+
+/// One function-scoped label record (`CON-3`).
+pub struct LabelRecord {
+  pub name: u32,
+  pub loc: SourceLoc,
+  pub isDefined: bool,
+}
+
+/// Recorded outer ordinary-namespace dependency of a file-scope chunk (§4.3).
+pub struct OrdinaryRead {
+  pub name: u32,
+  pub found: bool,
+  pub isTypedef: bool,
+  pub declDigest: ContentHash,
+}
+
+/// Recorded outer tag-namespace dependency of a file-scope chunk (§4.3).
+///
+/// Captures both direct tag lookups (`struct S`) and indirect tag queries reached through a type
+/// (`typedef struct S S_t; sizeof(S_t);`).
+pub struct TagRead {
+  pub name: u32,
+  /// `true` if looked up by tag name in the tag namespace; `false` if queried indirectly via `tagId`.
+  pub byName: bool,
+  pub found: bool,
+  pub kind: TagKind,
+  pub tagId: u32,
+  pub version: u32,
+  pub isComplete: bool,
+  pub contentDigest: ContentHash,
+}
+
+/// Snapshot of recorded outer reads collected while parsing one file-scope chunk (§4.3).
+pub owned struct ChunkReadSet {
+  pub ordinaryReads: Vec<OrdinaryRead>,
+  pub tagReads: Vec<TagRead>,
+}
+
+impl ChunkReadSet {
+  pub fn new(a: AllocRef) -> ChunkReadSet {
+    var r: ChunkReadSet = {
+      .ordinaryReads = Vec<OrdinaryRead>.new(a),
+      .tagReads = Vec<TagRead>.new(a),
+    }
+    return r
+  }
+
+  /// Alias for [`ChunkReadSet.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> ChunkReadSet {
+    return ChunkReadSet.new(a)
+  }
+}
+
+/// Internal scope stack frame storing bindings to unwind on `popScope`.
+struct ScopeFrame {
+  kind: ScopeKind,
+  ordinaryStart: usize,
+  tagStart: usize,
+  underspecStart: usize,
+}
+
+/// Entry in the undo log for inner-scope ordinary/tag shadowing.
+struct ScopeBindingEntry {
+  name: u32,
+  prevIdx: u32,
+}
+
+/// Active recording frame tracking which file-scope names/tags have already had their entry-time
+/// state captured during the current chunk.
+owned struct ChunkRecording {
+  active: bool,
+  ordinaryReads: Vec<OrdinaryRead>,
+  tagReads: Vec<TagRead>,
+  seenOrdinary: Vec<u32>,
+  seenTagNames: Vec<u32>,
+  seenTagIds: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Order-independent 128-bit digest helpers (§4.0)
+// ---------------------------------------------------------------------------
+fn declKindTag(k: DeclKind) -> u8 {
+  return match k {
+    DeclKind.Typedef => 1,
+    DeclKind.Object => 2,
+    DeclKind.Function => 3,
+    DeclKind.EnumConst => 4,
+  }
+}
+
+fn linkageTag(l: Linkage) -> u8 {
+  return match l {
+    Linkage.None => 0,
+    Linkage.Internal => 1,
+    Linkage.External => 2,
+  }
+}
+
+fn tagKindTag(k: TagKind) -> u8 {
+  return match k {
+    TagKind.Struct => 1,
+    TagKind.Union => 2,
+    TagKind.Enum => 3,
+  }
+}
+
+/// Computes a canonical 128-bit declaration digest from its semantic signature.
+pub fn computeDeclDigest(
+  kind: DeclKind,
+  linkage: Linkage,
+  typeDigest: ContentHash,
+  isTentative: bool,
+  isDefined: bool,
+  constValue: u64,
+) -> ContentHash {
+  var stream = ContentHash.stream()
+  ContentHash.append(&mut stream, "c-decl-v1")
+  ContentHash.appendByte(&mut stream, declKindTag(kind))
+  ContentHash.appendByte(&mut stream, linkageTag(linkage))
+  ContentHash.appendByte(&mut stream, isTentative ? 1u8 : 0u8)
+  ContentHash.appendByte(&mut stream, isDefined ? 1u8 : 0u8)
+  ContentHash.appendWord(&mut stream, typeDigest.high, 8)
+  ContentHash.appendWord(&mut stream, typeDigest.low, 8)
+  ContentHash.appendWord(&mut stream, constValue, 8)
+  return ContentHash.finish(stream)
+}
+
+/// Digest of what the users of a declaration depend on besides its type: the name it links to,
+/// where it lives, how it is aligned and how it is called. `0` for a declaration without any of
+/// it. A later declaration adds to what the earlier ones said, so `before` is their digest.
+pub fn declAttributeDigest(isThreadLocal: bool, label: &[u8], align: u32, calls: u32, before: u64) -> u64 {
+  if (!isThreadLocal && label.len == 0 && align == 0 && calls == 0) { return before }
+  var stream = ContentHash.stream()
+  ContentHash.appendByte(&mut stream, isThreadLocal ? 1u8 : 0u8)
+  ContentHash.appendWord(&mut stream, @cast<u64>(label.len), 8)
+  ContentHash.append(&mut stream, label)
+  ContentHash.appendWord(&mut stream, @cast<u64>(align), 4)
+  ContentHash.appendWord(&mut stream, @cast<u64>(calls), 4)
+  ContentHash.appendWord(&mut stream, before, 8)
+  return ContentHash.finish(stream).low
+}
+
+/// Computes the order-independent 128-bit contribution of one file-scope ordinary binding.
+pub fn ordinaryBindingContrib(name: u32, isTypedef: bool, declDigest: ContentHash) -> ContentHash {
+  var stream = ContentHash.stream()
+  ContentHash.append(&mut stream, "c-ord-bind-v1")
+  ContentHash.appendWord(&mut stream, @cast<u64>(name), 4)
+  ContentHash.appendByte(&mut stream, isTypedef ? 1u8 : 0u8)
+  ContentHash.appendWord(&mut stream, declDigest.high, 8)
+  ContentHash.appendWord(&mut stream, declDigest.low, 8)
+  return ContentHash.finish(stream)
+}
+
+/// Computes the order-independent 128-bit contribution of one file-scope tag binding.
+/// Independent of unit-local `tagId` numbering so identical tag sets declared in different orders
+/// produce the exact same file-scope digest (§4.0, §4.3).
+pub fn tagBindingContrib(
+  name: u32,
+  kind: TagKind,
+  version: u32,
+  isComplete: bool,
+  contentDigest: ContentHash,
+) -> ContentHash {
+  var stream = ContentHash.stream()
+  ContentHash.append(&mut stream, "c-tag-bind-v1")
+  ContentHash.appendWord(&mut stream, @cast<u64>(name), 4)
+  ContentHash.appendByte(&mut stream, tagKindTag(kind))
+  ContentHash.appendWord(&mut stream, @cast<u64>(version), 4)
+  ContentHash.appendByte(&mut stream, isComplete ? 1u8 : 0u8)
+  ContentHash.appendWord(&mut stream, contentDigest.high, 8)
+  ContentHash.appendWord(&mut stream, contentDigest.low, 8)
+  return ContentHash.finish(stream)
+}
+
+fn containsU32(list: &Vec<u32>, value: u32) -> bool {
+  const s = list.asSlice()
+  var i: usize = 0
+  while (i < s.len) {
+    if (s[i] == value) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// Only the affected namespace grows. Both maps use the same identifier
+// indices, with NO_INDEX for as yet unbound names.
+fn ensureBindings(active: &mut Vec<u32>, file: &mut Vec<u32>, name: u32) -> Result<bool, AllocError> {
+  if (name == ident.NONE) { return .Ok(true) }
+  const need = @cast<usize>(name) + 1
+  const live = active.len()
+  const saved = file.len()
+  if (live < need) { try active.pushRepeated(NO_INDEX, need - live) }
+  if (saved < need) { try file.pushRepeated(NO_INDEX, need - saved) }
+  return .Ok(true)
+}
+
+// Apply shadowing in reverse declaration order, then discard the log tail.
+fn restoreBindings(active: &mut Vec<u32>, undo: &mut Vec<ScopeBindingEntry>, start: usize) {
+  if (undo.len() <= start) { return }
+  {
+    var slots = active.asMutSlice()
+    const entries = undo.asSlice()
+    var i = entries.len
+    while (i > start) {
+      i--
+      const entry = entries[i]
+      slots[@cast<usize>(entry.name)] = entry.prevIdx
+    }
+  }
+  undo.truncate(start)
+}
+
+/// Complete C23 scope & namespace table with ordinal snapshots and §4.3 read recording.
+pub owned struct ScopeTable {
+  _alloc: AllocRef,
+  /// Append-only history of all `DeclRecord`s (file-scope records are preserved for ordinal lookup).
+  pub decls: Vec<DeclRecord>,
+  /// Append-only table of all `TagRecord`s indexed by `tagId`.
+  pub tags: Vec<TagRecord>,
+  /// Per-`IdentId` active ordinary binding index into `decls` (`NO_INDEX` if unbound).
+  activeOrdinary: Vec<u32>,
+  /// Per-`IdentId` latest file-scope ordinary binding index into `decls` (`NO_INDEX` if unbound).
+  fileOrdinary: Vec<u32>,
+  /// Per-`IdentId` active tag binding (`tagId` into `tags`, or `NO_INDEX` if unbound).
+  activeTag: Vec<u32>,
+  /// Per-`IdentId` file-scope tag binding (`tagId` into `tags`, or `NO_INDEX` if unbound).
+  fileTag: Vec<u32>,
+  /// Stack of active lexical scopes (index 0 is always `ScopeKind.File`).
+  frames: Vec<ScopeFrame>,
+  /// Undo log for inner-scope ordinary bindings.
+  ordinaryUndo: Vec<ScopeBindingEntry>,
+  /// Undo log for inner-scope tag bindings.
+  tagUndo: Vec<ScopeBindingEntry>,
+  /// Pending underspecified (`auto`/`constexpr`) names hidden during their own initializers.
+  underspecNames: Vec<u32>,
+  /// Per-tag member table (`CON-3` member namespace).
+  pub members: Vec<MemberRecord>,
+  /// Current function's label table (`CON-3` label namespace).
+  pub labels: Vec<LabelRecord>,
+  /// Monotonic file-scope ordinal (§3.2).
+  pub ordinal: u32,
+  /// Order-independent 128-bit XOR digest of all active file-scope ordinary & tag bindings (§4.0).
+  pub digestHigh: u64,
+  pub digestLow: u64,
+  /// Active chunk read recorder for §4.3 `DeclCache`.
+  recording: ChunkRecording,
+}
+
+impl ScopeTable {
+  /// Creates a new `ScopeTable` initialized at file scope (`depth == 0`, `ordinal == 0`).
+  pub fn make(a: AllocRef) -> Result<ScopeTable, AllocError> {
+    var frames = Vec<ScopeFrame>.new(a)
+    try frames.push(ScopeFrame {
+      .kind = ScopeKind.File,
+      .ordinaryStart = 0,
+      .tagStart = 0,
+      .underspecStart = 0,
+    })
+    var rec: ChunkRecording = {
+      .active = false,
+      .ordinaryReads = Vec<OrdinaryRead>.new(a),
+      .tagReads = Vec<TagRead>.new(a),
+      .seenOrdinary = Vec<u32>.new(a),
+      .seenTagNames = Vec<u32>.new(a),
+      .seenTagIds = Vec<u32>.new(a),
+    }
+    var table: ScopeTable = {
+      ._alloc = a,
+      .decls = Vec<DeclRecord>.new(a),
+      .tags = Vec<TagRecord>.new(a),
+      .activeOrdinary = Vec<u32>.new(a),
+      .fileOrdinary = Vec<u32>.new(a),
+      .activeTag = Vec<u32>.new(a),
+      .fileTag = Vec<u32>.new(a),
+      .frames = frames,
+      .ordinaryUndo = Vec<ScopeBindingEntry>.new(a),
+      .tagUndo = Vec<ScopeBindingEntry>.new(a),
+      .underspecNames = Vec<u32>.new(a),
+      .members = Vec<MemberRecord>.new(a),
+      .labels = Vec<LabelRecord>.new(a),
+      .ordinal = 0,
+      .digestHigh = 0,
+      .digestLow = 0,
+      .recording = rec,
+    }
+    return .Ok(table)
+  }
+
+  /// Alias for [`ScopeTable.make`].
+  pub fn new(a: AllocRef) -> Result<ScopeTable, AllocError> {
+    return ScopeTable.make(a)
+  }
+
+  /// Current lexical scope depth (`0` = file scope).
+  pub fn depth(self: &Self) -> u32 {
+    const len = self.frames.len()
+    if (len == 0) {
+      return 0
+    }
+    return @cast<u32>(len - 1)
+  }
+
+  /// Returns `true` when currently at file scope (`depth == 0`).
+  pub fn isFileScope(self: &Self) -> bool {
+    return self.depth() == 0
+  }
+
+  /// Returns the current scope's `ScopeKind`.
+  pub fn currentScopeKind(self: &Self) -> ScopeKind {
+    const len = self.frames.len()
+    if (len == 0) {
+      return ScopeKind.File
+    }
+    return self.frames.asSlice()[len - 1].kind
+  }
+
+  /// Current file-scope ordinal (§3.2).
+  pub fn currentOrdinal(self: &Self) -> u32 {
+    return self.ordinal
+  }
+
+  /// O(1) order-independent 128-bit digest of all active file-scope ordinary and tag bindings
+  /// (§4.0, §4.3).
+  pub fn fileScopeDigest(self: &Self) -> ContentHash {
+    return ContentHash { .high = self.digestHigh, .low = self.digestLow }
+  }
+
+  fn xorDigest(self: &mut Self, contrib: ContentHash) {
+    self.digestHigh = self.digestHigh ^ contrib.high
+    self.digestLow = self.digestLow ^ contrib.low
+  }
+
+  /// Enters a new nested scope (`FunctionPrototype` or `Block`).
+  pub fn pushScope(self: &mut Self, kind: ScopeKind) -> Result<bool, AllocError> {
+    const ordStart = self.ordinaryUndo.len()
+    const tagStart = self.tagUndo.len()
+    const underStart = self.underspecNames.len()
+    try self.frames.push(ScopeFrame {
+      .kind = kind,
+      .ordinaryStart = ordStart,
+      .tagStart = tagStart,
+      .underspecStart = underStart,
+    })
+    return .Ok(true)
+  }
+
+  /// Leaves the innermost non-file scope, unwinding all ordinary, tag, and underspecified bindings
+  /// declared in that scope.
+  pub fn popScope(self: &mut Self) {
+    if (self.frames.len() <= 1) {
+      return
+    }
+    const frame = match self.frames.pop() {
+      .Some(value) => value,
+      .None => {
+        return
+      },
+    }
+    restoreBindings(&mut self.activeOrdinary, &mut self.ordinaryUndo, frame.ordinaryStart)
+    restoreBindings(&mut self.activeTag, &mut self.tagUndo, frame.tagStart)
+    self.underspecNames.truncate(frame.underspecStart)
+  }
+
+  // -------------------------------------------------------------------------
+  // Underspecified declarations (`auto` / `constexpr`, ISO C23 6.2.1p7)
+  // -------------------------------------------------------------------------
+  /// Marks `name` as currently being initialized by an underspecified declaration (`auto` or
+  /// `constexpr`) in the active scope so its scope does not start until `finishUnderspecified`.
+  pub fn beginUnderspecified(self: &mut Self, name: u32) -> Result<bool, AllocError> {
+    return self.underspecNames.push(name)
+  }
+
+  /// Clears the pending underspecified marker for `name` once its initializer completes.
+  pub fn finishUnderspecified(self: &mut Self, name: u32) {
+    const frameIdx = self.frames.len() - 1
+    const start = self.frames.asSlice()[frameIdx].underspecStart
+    const len = self.underspecNames.len()
+    if (len <= start) {
+      return
+    }
+    var i = len
+    while (i > start) {
+      i = i - 1
+      if (self.underspecNames.asSlice()[i] == name) {
+        const last = self.underspecNames.asSlice()[len - 1]
+        self.underspecNames.asMutSlice()[i] = last
+        _ = self.underspecNames.pop()
+        return
+      }
+    }
+  }
+
+  /// Returns `true` if `name` is currently initializing as an underspecified declaration in the
+  /// innermost scope (`auto x = x;` / `constexpr int x = x;`).
+  pub fn isUnderspecifiedPending(self: &Self, name: u32) -> bool {
+    const frameIdx = self.frames.len() - 1
+    const start = self.frames.asSlice()[frameIdx].underspecStart
+    const s = self.underspecNames.asSlice()
+    var i = start
+    while (i < s.len) {
+      if (s[i] == name) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  // -------------------------------------------------------------------------
+  // §4.3 Chunk read recording
+  // -------------------------------------------------------------------------
+  /// Starts recording outer ordinary and tag reads for the current file-scope chunk (§4.3).
+  pub fn beginChunkRecording(self: &mut Self) {
+    self.recording.active = true
+    self.recording.ordinaryReads.clear()
+    self.recording.tagReads.clear()
+    self.recording.seenOrdinary.clear()
+    self.recording.seenTagNames.clear()
+    self.recording.seenTagIds.clear()
+  }
+
+  /// Stops recording and returns the collected `ChunkReadSet` (O(1) move, zero copy).
+  pub fn finishChunkRecording(self: &mut Self) -> ChunkReadSet {
+    self.recording.active = false
+    var ordOut = replace<Vec<OrdinaryRead>>(
+      &mut self.recording.ordinaryReads,
+      Vec<OrdinaryRead>.new(self._alloc)
+    )
+    var tagOut = replace<Vec<TagRead>>(
+      &mut self.recording.tagReads,
+      Vec<TagRead>.new(self._alloc)
+    )
+    self.recording.seenOrdinary.clear()
+    self.recording.seenTagNames.clear()
+    self.recording.seenTagIds.clear()
+    var res: ChunkReadSet = {
+      .ordinaryReads = ordOut,
+      .tagReads = tagOut,
+    }
+    return res
+  }
+
+  /// Cancels active chunk recording (e.g., when a chunk turns out to be uncacheable).
+  pub fn cancelChunkRecording(self: &mut Self) {
+    self.recording.active = false
+    self.recording.ordinaryReads.clear()
+    self.recording.tagReads.clear()
+    self.recording.seenOrdinary.clear()
+    self.recording.seenTagNames.clear()
+    self.recording.seenTagIds.clear()
+  }
+
+  /// Records the current file-scope state of ordinary identifier `name` if not yet recorded in
+  /// this chunk (capturing its chunk-entry state!).
+  fn recordFileOrdinaryRead(self: &mut Self, name: u32) -> Result<bool, AllocError> {
+    if (!self.recording.active || name == ident.NONE) {
+      return .Ok(true)
+    }
+    if (containsU32(&self.recording.seenOrdinary, name)) {
+      return .Ok(true)
+    }
+    try self.recording.seenOrdinary.push(name)
+    const idx = @cast<usize>(name)
+    const fileIdx = (idx < self.fileOrdinary.len()) ? self.fileOrdinary.asSlice()[idx] : NO_INDEX
+    if (fileIdx == NO_INDEX) {
+      try self.recording.ordinaryReads.push(OrdinaryRead {
+        .name = name,
+        .found = false,
+        .isTypedef = false,
+        .declDigest = ContentHash { .high = 0, .low = 0 },
+      })
+    } else {
+      const rec = self.decls.asSlice()[@cast<usize>(fileIdx)]
+      try self.recording.ordinaryReads.push(OrdinaryRead {
+        .name = name,
+        .found = true,
+        .isTypedef = rec.kind == DeclKind.Typedef,
+        .declDigest = rec.declDigest,
+      })
+    }
+    return .Ok(true)
+  }
+
+  /// Records the current file-scope state of tag `name` if not yet recorded in this chunk.
+  fn recordFileTagReadByName(self: &mut Self, name: u32) -> Result<bool, AllocError> {
+    if (!self.recording.active || name == ident.NONE) {
+      return .Ok(true)
+    }
+    if (containsU32(&self.recording.seenTagNames, name)) {
+      return .Ok(true)
+    }
+    try self.recording.seenTagNames.push(name)
+    const idx = @cast<usize>(name)
+    const tagId = (idx < self.fileTag.len()) ? self.fileTag.asSlice()[idx] : NO_INDEX
+    if (tagId == NO_INDEX) {
+      try self.recording.tagReads.push(TagRead {
+        .name = name,
+        .byName = true,
+        .found = false,
+        .kind = TagKind.Struct,
+        .tagId = NO_INDEX,
+        .version = 0,
+        .isComplete = false,
+        .contentDigest = ContentHash { .high = 0, .low = 0 },
+      })
+    } else {
+      const rec = self.tags.asSlice()[@cast<usize>(tagId)]
+      try self.recording.tagReads.push(TagRead {
+        .name = name,
+        .byName = true,
+        .found = true,
+        .kind = rec.kind,
+        .tagId = rec.tagId,
+        .version = rec.version,
+        .isComplete = rec.isComplete,
+        .contentDigest = rec.contentDigest,
+      })
+    }
+    return .Ok(true)
+  }
+
+  /// Explicitly records an indirect query of a file-scope tag reached through a type (e.g.,
+  /// `typedef struct S S_t; sizeof(S_t);`), ensuring incomplete→complete tag transitions
+  /// invalidate the §4.3 `DeclCache` entry!
+  pub fn recordIndirectTagQuery(self: &mut Self, tagId: u32) -> Result<bool, AllocError> {
+    if (!self.recording.active || tagId == NO_INDEX) {
+      return .Ok(true)
+    }
+    const idx = @cast<usize>(tagId)
+    if (idx >= self.tags.len()) {
+      return .Ok(true)
+    }
+    const rec = self.tags.asSlice()[idx]
+    if (rec.scopeDepth != 0) {
+      return .Ok(true)
+    }
+    if (rec.name != ident.NONE) {
+      return self.recordFileTagReadByName(rec.name)
+    }
+    if (containsU32(&self.recording.seenTagIds, tagId)) {
+      return .Ok(true)
+    }
+    try self.recording.seenTagIds.push(tagId)
+    try self.recording.tagReads.push(TagRead {
+      .name = rec.name,
+      .byName = false,
+      .found = true,
+      .kind = rec.kind,
+      .tagId = rec.tagId,
+      .version = rec.version,
+      .isComplete = rec.isComplete,
+      .contentDigest = rec.contentDigest,
+    })
+    return .Ok(true)
+  }
+
+  // -------------------------------------------------------------------------
+  // Ordinary namespace: declare & lookup
+  // -------------------------------------------------------------------------
+  /// Inserts or updates an ordinary-namespace declaration in the current scope.
+  ///
+  /// At file scope, increments `ordinal`, records the entry-time read of `name` (if chunk
+  /// recording is active), updates the O(1) file-scope digest, and returns the new `DeclRecord`
+  /// index.
+  pub fn declareOrdinary(
+    self: &mut Self,
+    name: u32,
+    kind: DeclKind,
+    linkage: Linkage,
+    typeId: u32,
+    declId: u32,
+    declDigest: ContentHash,
+    loc: SourceLoc,
+    isTentative: bool,
+    isDefined: bool,
+  ) -> Result<u32, AllocError> {
+    try ensureBindings(&mut self.activeOrdinary, &mut self.fileOrdinary, name)
+    const curDepth = self.depth()
+    const nameIdx = @cast<usize>(name)
+    const prevActive = self.activeOrdinary.asSlice()[nameIdx]
+
+    if (curDepth == 0) {
+      // Record chunk-entry state of `name` BEFORE modifying file scope (§4.3).
+      _ = try self.recordFileOrdinaryRead(name)
+
+      const prevFile = self.fileOrdinary.asSlice()[nameIdx]
+      if (prevFile != NO_INDEX) {
+        const oldRec = self.decls.asSlice()[@cast<usize>(prevFile)]
+        self.xorDigest(ordinaryBindingContrib(name, oldRec.kind == DeclKind.Typedef, oldRec.declDigest))
+      }
+      self.ordinal = self.ordinal + 1
+      const newIdx = @cast<u32>(self.decls.len())
+      const rec = DeclRecord {
+        .name = name,
+        .kind = kind,
+        .linkage = linkage,
+        .typeId = typeId,
+        .declId = declId,
+        .ordinal = self.ordinal,
+        .declDigest = declDigest,
+        .loc = loc,
+        .isTentative = isTentative,
+        .isDefined = isDefined,
+        .scopeDepth = 0,
+        .prevFileDecl = prevFile,
+        .alignment = 0,
+      }
+      try self.decls.push(rec)
+      self.activeOrdinary.asMutSlice()[nameIdx] = newIdx
+      self.fileOrdinary.asMutSlice()[nameIdx] = newIdx
+      self.xorDigest(ordinaryBindingContrib(name, kind == DeclKind.Typedef, declDigest))
+      return .Ok(newIdx)
+    }
+
+    // Inner scope: push onto undo log so `popScope` restores `prevActive`.
+    const newIdx = @cast<u32>(self.decls.len())
+    const rec = DeclRecord {
+      .name = name,
+      .kind = kind,
+      .linkage = linkage,
+      .typeId = typeId,
+      .declId = declId,
+      .ordinal = 0,
+      .declDigest = declDigest,
+      .loc = loc,
+      .isTentative = isTentative,
+      .isDefined = isDefined,
+      .scopeDepth = curDepth,
+      .prevFileDecl = NO_INDEX,
+      .alignment = 0,
+    }
+    try self.decls.push(rec)
+    try self.ordinaryUndo.push(ScopeBindingEntry { .name = name, .prevIdx = prevActive })
+    self.activeOrdinary.asMutSlice()[nameIdx] = newIdx
+    return .Ok(newIdx)
+  }
+
+  /// Records the alignment asked for by the active declaration of `name`.
+  pub fn setAlignment(self: &mut Self, name: u32, alignment: u32) {
+    const slot = self.activeOrdinary.asSlice()[@cast<usize>(name)]
+    self.decls.asMutSlice()[@cast<usize>(slot)].alignment = alignment
+  }
+
+  /// Returns the active declaration slot or NO_INDEX. Preserve file-scope and
+  /// negative reads for chunk recording even when only the declaration kind is needed.
+  pub fn lookupOrdinarySlot(self: &mut Self, name: u32) -> Result<u32, AllocError> {
+    if (name == ident.NONE) { return .Ok(NO_INDEX) }
+    const idx = @cast<usize>(name)
+    const slot = (idx < self.activeOrdinary.len()) ? self.activeOrdinary.asSlice()[idx] : NO_INDEX
+    if (self.recording.active && (slot == NO_INDEX || self.decls.asSlice()[@cast<usize>(slot)].scopeDepth == 0)) {
+      _ = try self.recordFileOrdinaryRead(name)
+    }
+    return .Ok(slot)
+  }
+
+  /// Looks up `name` in the ordinary namespace, recording dependencies for chunk replay.
+  pub fn lookupOrdinary(self: &mut Self, name: u32) -> Result<Option<DeclRecord>, AllocError> {
+    const slot = try self.lookupOrdinarySlot(name)
+    if (slot == NO_INDEX) { return .Ok(.None) }
+    return .Ok(.Some(self.decls.asSlice()[@cast<usize>(slot)]))
+  }
+
+  /// Convenience typedef-steering query (`isTypedefName`) with the same read tracking.
+  pub fn isTypedefName(self: &mut Self, name: u32) -> Result<bool, AllocError> {
+    const slot = try self.lookupOrdinarySlot(name)
+    return .Ok(slot != NO_INDEX && self.decls.asSlice()[@cast<usize>(slot)].kind == DeclKind.Typedef)
+  }
+
+  /// Pure non-recording file-scope lookup used by `DeclCache` validation and diagnostics.
+  pub fn peekFileOrdinary(self: &Self, name: u32) -> Option<DeclRecord> {
+    if (name == ident.NONE) {
+      return .None
+    }
+    const idx = @cast<usize>(name)
+    if (idx >= self.fileOrdinary.len()) {
+      return .None
+    }
+    const slot = self.fileOrdinary.asSlice()[idx]
+    if (slot == NO_INDEX) {
+      return .None
+    }
+    return .Some(self.decls.asSlice()[@cast<usize>(slot)])
+  }
+
+  /// The digest of what the file-scope declaration `rec`, the latest of its name, is to a body at
+  /// `ordinal`. It differs if some declaration of the name follows the body.
+  pub fn digestAt(self: &Self, rec: &DeclRecord, ordinal: u32) -> ContentHash {
+    if (rec.ordinal <= ordinal) { return rec.declDigest }
+    var stream = ContentHash.stream()
+    stream.appendStr("later")
+    stream.appendWord(rec.declDigest.high, 8)
+    stream.appendWord(rec.declDigest.low, 8)
+    var cur = rec.prevFileDecl
+    while (cur != NO_INDEX) {
+      const earlier = &self.decls.asSlice()[@cast<usize>(cur)]
+      if (earlier.ordinal <= ordinal) {
+        stream.appendWord(earlier.declDigest.high, 8)
+        stream.appendWord(earlier.declDigest.low, 8)
+        break
+      }
+      cur = earlier.prevFileDecl
+    }
+    return stream.finish()
+  }
+
+  /// The digest of what the file-scope tag `rec` is to a body at `ordinal`. It differs if the
+  /// declaration or the definition follows the body.
+  pub fn tagDigestAt(self: &Self, rec: &TagRecord, ordinal: u32) -> ContentHash {
+    const unseen = rec.declOrdinal > ordinal
+    if (!unseen && (!rec.isComplete || rec.completeOrdinal <= ordinal)) { return rec.contentDigest }
+    var stream = ContentHash.stream()
+    stream.appendStr(unseen ? "unseen" : "incomplete")
+    stream.appendWord(rec.contentDigest.high, 8)
+    stream.appendWord(rec.contentDigest.low, 8)
+    return stream.finish()
+  }
+
+  /// Looks up `name` in the current innermost scope ONLY (for duplicate-declaration checks).
+  pub fn lookupOrdinaryInCurrentScope(self: &Self, name: u32) -> Option<DeclRecord> {
+    if (name == ident.NONE) {
+      return .None
+    }
+    const idx = @cast<usize>(name)
+    if (idx >= self.activeOrdinary.len()) {
+      return .None
+    }
+    const slot = self.activeOrdinary.asSlice()[idx]
+    if (slot == NO_INDEX) {
+      return .None
+    }
+    const rec = self.decls.asSlice()[@cast<usize>(slot)]
+    if (rec.scopeDepth == self.depth()) {
+      return .Some(rec)
+    }
+    return .None
+  }
+
+  /// Ordinal snapshot lookup (§3.2): returns the latest file-scope declaration of `name` visible
+  /// at `ordinal` (`rec.ordinal <= ordinal`), enabling M4 parallel function-body checking.
+  pub fn lookupOrdinaryAtOrdinal(self: &Self, name: u32, ordinal: u32) -> Option<DeclRecord> {
+    if (name == ident.NONE) {
+      return .None
+    }
+    const idx = @cast<usize>(name)
+    if (idx >= self.fileOrdinary.len()) {
+      return .None
+    }
+    var cur = self.fileOrdinary.asSlice()[idx]
+    while (cur != NO_INDEX) {
+      const rec = self.decls.asSlice()[@cast<usize>(cur)]
+      if (rec.ordinal <= ordinal) {
+        return .Some(rec)
+      }
+      cur = rec.prevFileDecl
+    }
+    return .None
+  }
+
+  // -------------------------------------------------------------------------
+  // Tag namespace: declare, shadow (`DE-6`), complete, and lookup
+  // -------------------------------------------------------------------------
+  /// Declares a tag (`struct T;`, `union U;`, `enum E;`) in the current scope (`DE-6`).
+  ///
+  /// If a tag with `name` ALREADY exists in the current scope, returns its existing `tagId`
+  /// without creating a duplicate. If `name` exists only in an outer scope, allocates a NEW tag
+  /// in the current scope (shadowing the outer tag per ISO C 6.7.2.3p5!).
+  pub fn declareTagInCurrentScope(
+    self: &mut Self,
+    name: u32,
+    kind: TagKind,
+    typeId: u32,
+    loc: SourceLoc,
+  ) -> Result<u32, AllocError> {
+    const curDepth = self.depth()
+    if (name != ident.NONE) {
+      try ensureBindings(&mut self.activeTag, &mut self.fileTag, name)
+      const nameIdx = @cast<usize>(name)
+      const curSlot = self.activeTag.asSlice()[nameIdx]
+      if (curSlot != NO_INDEX) {
+        const existing = self.tags.asSlice()[@cast<usize>(curSlot)]
+        if (existing.scopeDepth == curDepth) {
+          if (curDepth == 0) {
+            _ = try self.recordFileTagReadByName(name)
+          }
+          return .Ok(existing.tagId)
+        }
+      }
+    }
+
+    if (curDepth == 0 && name != ident.NONE) {
+      _ = try self.recordFileTagReadByName(name)
+    }
+
+    const tagId = @cast<u32>(self.tags.len())
+    var declOrd: u32 = 0
+    if (curDepth == 0) {
+      self.ordinal = self.ordinal + 1
+      declOrd = self.ordinal
+    }
+    const zeroDigest = ContentHash { .high = 0, .low = 0 }
+    const rec = TagRecord {
+      .name = name,
+      .kind = kind,
+      .tagId = tagId,
+      .version = 1,
+      .isComplete = false,
+      .declOrdinal = declOrd,
+      .completeOrdinal = NO_INDEX,
+      .typeId = typeId,
+      .contentDigest = zeroDigest,
+      .loc = loc,
+      .scopeDepth = curDepth,
+    }
+    try self.tags.push(rec)
+
+    if (name != ident.NONE) {
+      const nameIdx = @cast<usize>(name)
+      const prevActive = self.activeTag.asSlice()[nameIdx]
+      if (curDepth == 0) {
+        self.activeTag.asMutSlice()[nameIdx] = tagId
+        self.fileTag.asMutSlice()[nameIdx] = tagId
+        self.xorDigest(tagBindingContrib(name, kind, 1, false, zeroDigest))
+      } else {
+        try self.tagUndo.push(ScopeBindingEntry { .name = name, .prevIdx = prevActive })
+        self.activeTag.asMutSlice()[nameIdx] = tagId
+      }
+    }
+    return .Ok(tagId)
+  }
+
+  /// Marks tag `tagId` complete with `contentDigest` and `typeId`, incrementing its `version` and
+  /// (at file scope) updating `completeOrdinal` and the O(1) file-scope digest.
+  pub fn completeTag(
+    self: &mut Self,
+    tagId: u32,
+    typeId: u32,
+    contentDigest: ContentHash,
+    loc: SourceLoc,
+  ) -> Result<bool, AllocError> {
+    const idx = @cast<usize>(tagId)
+    if (idx >= self.tags.len()) {
+      return .Ok(false)
+    }
+    const old = self.tags.asSlice()[idx]
+    if (old.scopeDepth == 0) {
+      if (old.name != ident.NONE) {
+        _ = try self.recordFileTagReadByName(old.name)
+      } else {
+        _ = try self.recordIndirectTagQuery(tagId)
+      }
+      if (old.name != ident.NONE) {
+        self.xorDigest(tagBindingContrib(
+          old.name,
+          old.kind,
+          old.version,
+          old.isComplete,
+          old.contentDigest
+          ))
+      }
+      self.ordinal = self.ordinal + 1
+      const newVer = old.version + 1
+      const updated = TagRecord {
+        .name = old.name,
+        .kind = old.kind,
+        .tagId = old.tagId,
+        .version = newVer,
+        .isComplete = true,
+        .declOrdinal = old.declOrdinal,
+        .completeOrdinal = self.ordinal,
+        .typeId = typeId,
+        .contentDigest = contentDigest,
+        .loc = loc,
+        .scopeDepth = 0,
+      }
+      self.tags.asMutSlice()[idx] = updated
+      if (updated.name != ident.NONE) {
+        self.xorDigest(tagBindingContrib(
+          updated.name,
+          updated.kind,
+          updated.version,
+          updated.isComplete,
+          updated.contentDigest
+          ))
+      }
+      return .Ok(true)
+    }
+
+    const updated = TagRecord {
+      .name = old.name,
+      .kind = old.kind,
+      .tagId = old.tagId,
+      .version = old.version + 1,
+      .isComplete = true,
+      .declOrdinal = old.declOrdinal,
+      .completeOrdinal = NO_INDEX,
+      .typeId = typeId,
+      .contentDigest = contentDigest,
+      .loc = loc,
+      .scopeDepth = old.scopeDepth,
+    }
+    self.tags.asMutSlice()[idx] = updated
+    return .Ok(true)
+  }
+
+  /// Looks up `name` in the tag namespace (recording a file-scope read when resolving to file
+  /// scope or undeclared during chunk recording).
+  pub fn lookupTag(self: &mut Self, name: u32) -> Result<Option<TagRecord>, AllocError> {
+    if (name == ident.NONE) {
+      return .Ok(.None)
+    }
+    const idx = @cast<usize>(name)
+    const slot = (idx < self.activeTag.len()) ? self.activeTag.asSlice()[idx] : NO_INDEX
+    if (slot == NO_INDEX) {
+      _ = try self.recordFileTagReadByName(name)
+      return .Ok(.None)
+    }
+    const rec = self.tags.asSlice()[@cast<usize>(slot)]
+    if (rec.scopeDepth == 0) {
+      _ = try self.recordFileTagReadByName(name)
+    }
+    return .Ok(.Some(rec))
+  }
+
+  /// Pure non-recording file-scope tag lookup by name (used by `DeclCache` validation).
+  pub fn peekFileTag(self: &Self, name: u32) -> Option<TagRecord> {
+    if (name == ident.NONE) {
+      return .None
+    }
+    const idx = @cast<usize>(name)
+    if (idx >= self.fileTag.len()) {
+      return .None
+    }
+    const slot = self.fileTag.asSlice()[idx]
+    if (slot == NO_INDEX) {
+      return .None
+    }
+    return .Some(self.tags.asSlice()[@cast<usize>(slot)])
+  }
+
+  /// Pure non-recording tag lookup by `tagId`.
+  pub fn getTagById(self: &Self, tagId: u32) -> Option<TagRecord> {
+    const idx = @cast<usize>(tagId)
+    if (idx >= self.tags.len()) {
+      return .None
+    }
+    return .Some(self.tags.asSlice()[idx])
+  }
+
+  /// The tag whose type is `typeId`, tag number `number` of the type arena. The arena also numbers
+  /// tags of its own, such as that of `va_list`, so a tag's number here is that or a lower one.
+  pub fn tagOfType(self: &Self, typeId: u32, number: u32) -> Option<TagRecord> {
+    const tags = self.tags.asSlice()
+    var at = @cast<usize>(number) + 1
+    if (at > tags.len) { at = tags.len }
+    while (at > 0 && tags[at - 1].typeId >= typeId) {
+      if (tags[at - 1].typeId == typeId) { return .Some(tags[at - 1]) }
+      at -= 1
+    }
+    return .None
+  }
+
+  /// Ordinal snapshot lookup for file-scope tags (§3.2): returns `.None` if `name` was not yet
+  /// declared by `ordinal`, or returns the `TagRecord` with `isComplete` masked to `false` if it
+  /// was completed AFTER `ordinal`!
+  pub fn lookupTagAtOrdinal(self: &Self, name: u32, ordinal: u32) -> Option<TagRecord> {
+    const rec = match self.peekFileTag(name) {
+      .Some(value) => value,
+      .None => {
+        return .None
+      },
+    }
+    if (rec.declOrdinal > ordinal) {
+      return .None
+    }
+    const visibleComplete = rec.isComplete && rec.completeOrdinal <= ordinal
+    return .Some(TagRecord {
+      .name = rec.name,
+      .kind = rec.kind,
+      .tagId = rec.tagId,
+      .version = visibleComplete ? rec.version : 1u32,
+      .isComplete = visibleComplete,
+      .declOrdinal = rec.declOrdinal,
+      .completeOrdinal = visibleComplete ? rec.completeOrdinal : NO_INDEX,
+      .typeId = rec.typeId,
+      .contentDigest = visibleComplete ? rec.contentDigest : ContentHash { .high = 0, .low = 0 },
+      .loc = rec.loc,
+      .scopeDepth = rec.scopeDepth,
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Member namespace (`CON-3`: per-tag struct/union members)
+  // -------------------------------------------------------------------------
+  /// Adds one member to `tagId`'s member namespace.
+  pub fn addMember(
+    self: &mut Self,
+    tagId: u32,
+    name: u32,
+    typeId: u32,
+    fieldIndex: u32,
+    bitOffset: u64,
+    bitWidth: u32,
+    isBitfield: bool,
+  ) -> Result<bool, AllocError> {
+    return self.members.push(MemberRecord {
+      .tagId = tagId,
+      .name = name,
+      .typeId = typeId,
+      .fieldIndex = fieldIndex,
+      .bitOffset = bitOffset,
+      .bitWidth = bitWidth,
+      .isBitfield = isBitfield,
+    })
+  }
+
+  /// Looks up member `name` inside `tagId`'s member namespace.
+  pub fn lookupMember(self: &Self, tagId: u32, name: u32) -> Option<MemberRecord> {
+    const s = self.members.asSlice()
+    var i: usize = 0
+    while (i < s.len) {
+      const m = s[i]
+      if (m.tagId == tagId && m.name == name) {
+        return .Some(m)
+      }
+      i = i + 1
+    }
+    return .None
+  }
+
+  // -------------------------------------------------------------------------
+  // Label namespace (`CON-3`: function-scoped labels)
+  // -------------------------------------------------------------------------
+  /// Resets the function-scoped label table when entering a function body.
+  pub fn resetLabels(self: &mut Self) {
+    self.labels.clear()
+  }
+
+  /// Defines or references a label in the current function's label namespace.
+  /// Returns `.Ok(false)` if `isDef` is true and the label was already defined (duplicate label error).
+  pub fn recordLabel(
+    self: &mut Self,
+    name: u32,
+    loc: SourceLoc,
+    isDef: bool,
+  ) -> Result<bool, AllocError> {
+    const len = self.labels.len()
+    var i: usize = 0
+    while (i < len) {
+      const cur = self.labels.asSlice()[i]
+      if (cur.name == name) {
+        if (isDef) {
+          if (cur.isDefined) {
+            return .Ok(false)
+          }
+          self.labels.asMutSlice()[i] = LabelRecord {
+            .name = name,
+            .loc = loc,
+            .isDefined = true,
+          }
+        }
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+    try self.labels.push(LabelRecord {
+      .name = name,
+      .loc = loc,
+      .isDefined = isDef,
+    })
+    return .Ok(true)
+  }
+
+  /// Looks up a label in the current function's label namespace.
+  pub fn lookupLabel(self: &Self, name: u32) -> Option<LabelRecord> {
+    const s = self.labels.asSlice()
+    var i: usize = 0
+    while (i < s.len) {
+      if (s[i].name == name) {
+        return .Some(s[i])
+      }
+      i = i + 1
+    }
+    return .None
+  }
+}
+
+/// The scope function bodies are parsed in: a private copy of a translation unit's file scope as
+/// it was at a body's file-scope ordinal (§3.2), so that a body can push parameter and block
+/// scopes without changing the unit's file scope. One `BodyScope` serves a unit's bodies one after
+/// another: `take` moves the copy forward to the next body's ordinal instead of building it anew,
+/// which makes a unit's bodies cost one pass over the file scope together, not one each.
+pub owned struct BodyScope {
+  _alloc: AllocRef,
+  /// The copy, or an empty table while a parser holds it.
+  table: ScopeTable,
+  /// Whether `table` holds a copy of a file scope yet.
+  started: bool,
+  /// The file-scope ordinal `table` stands at.
+  ordinal: u32,
+  /// How far into the file scope's declaration history `table` has copied.
+  declCursor: usize,
+  /// The number of file-scope declaration records in `table`; a body's own come after them.
+  fileDecls: usize,
+  /// The number of member records of the file scope in `table`; a body's own come after them.
+  fileMembers: usize,
+}
+
+impl BodyScope {
+  /// Creates a `BodyScope` that has copied nothing yet.
+  pub fn make(a: AllocRef) -> Result<BodyScope, AllocError> {
+    var tbl = try ScopeTable.make(a)
+    var bs: BodyScope = {
+      ._alloc = a,
+      .table = tbl,
+      .started = false,
+      .ordinal = 0,
+      .declCursor = 0,
+      .fileDecls = 0,
+      .fileMembers = 0,
+    }
+    return .Ok(bs)
+  }
+
+  /// Alias for [`BodyScope.make`].
+  pub fn new(a: AllocRef) -> Result<BodyScope, AllocError> {
+    return BodyScope.make(a)
+  }
+
+  /// Returns the scope for a body at file-scope `ordinal` of `file`: every file-scope binding
+  /// visible at `ordinal`, at depth 0, with nothing of an earlier body left in it. Give the table
+  /// back with `restore` once the body is parsed. `file` must be the same, unchanged file scope
+  /// for every call on one `BodyScope`. Bodies taken in rising ordinal order share the copying;
+  /// an ordinal below the previous one starts a new copy.
+  pub fn take(self: &mut Self, file: &ScopeTable, ordinal: u32) -> Result<ScopeTable, AllocError> {
+    if (!self.started || ordinal < self.ordinal) {
+      var fresh = try ScopeTable.make(self._alloc)
+      // The copy is nearly the whole file scope: size its lists once, with room for a body's own
+      // records, not by doubling.
+      try fresh.decls.reserve(file.decls.len() + 128)
+      try fresh.tags.reserve(file.tags.len() + 16)
+      try fresh.members.reserve(file.members.len() + 64)
+      try fresh.activeOrdinary.reserve(file.activeOrdinary.len())
+      try fresh.fileOrdinary.reserve(file.fileOrdinary.len())
+      try fresh.activeTag.reserve(file.activeTag.len())
+      try fresh.fileTag.reserve(file.fileTag.len())
+      const mSlice = file.members.asSlice()
+      try fresh.members.pushSlice(mSlice)
+      var oldTable = replace<ScopeTable>(&mut self.table, fresh)
+      _ = &oldTable
+      self.started = true
+      self.declCursor = 0
+      self.fileDecls = 0
+      self.fileMembers = mSlice.len
+    }
+    self.ordinal = ordinal
+
+    // Undo what the previous body left: its open scopes and bindings, then its records.
+    while (self.table.frames.len() > 1) {
+      self.table.popScope()
+    }
+    self.table.underspecNames.clear()
+    self.table.resetLabels()
+    self.table.decls.truncate(self.fileDecls)
+    self.table.members.truncate(self.fileMembers)
+    self.table.ordinal = ordinal
+
+    // Add the file-scope ordinary bindings that became visible since the previous body. File-scope
+    // records are in ordinal order in the history.
+    const dSlice = file.decls.asSlice()
+    var i = self.declCursor
+    while (i < dSlice.len) {
+      const rec = dSlice[i]
+      if (rec.scopeDepth == 0) {
+        if (rec.ordinal > ordinal) {
+          break
+        }
+        const newIdx = @cast<u32>(self.table.decls.len())
+        var stored = rec
+        const nameIdx = @cast<usize>(rec.name)
+        try ensureBindings(&mut self.table.activeOrdinary, &mut self.table.fileOrdinary, stored.name)
+        stored.prevFileDecl = self.table.fileOrdinary.asSlice()[nameIdx]
+        try self.table.decls.push(stored)
+        self.table.activeOrdinary.asMutSlice()[nameIdx] = newIdx
+        self.table.fileOrdinary.asMutSlice()[nameIdx] = newIdx
+      }
+      i = i + 1
+    }
+    self.declCursor = i
+    self.fileDecls = self.table.decls.len()
+
+    // Tags as they stood at `ordinal`, at the file scope's indices, which are `TypeArena` tag ids.
+    self.table.tags.clear()
+    const tSlice = file.tags.asSlice()
+    try self.table.tags.pushSlice(tSlice)
+    var tags = self.table.tags.asMutSlice()
+    i = 0
+    while (i < tSlice.len) {
+      const tag = &tSlice[i]
+      const visible = tag.scopeDepth == 0 && tag.declOrdinal <= ordinal
+      if (!visible || !tag.isComplete || tag.completeOrdinal > ordinal) {
+        tags[i].isComplete = false
+        tags[i].completeOrdinal = NO_INDEX
+      }
+      if (visible && tag.name != ident.NONE) {
+        const nameIdx = @cast<usize>(tag.name)
+        try ensureBindings(&mut self.table.activeTag, &mut self.table.fileTag, tag.name)
+        self.table.activeTag.asMutSlice()[nameIdx] = @cast<u32>(i)
+        self.table.fileTag.asMutSlice()[nameIdx] = @cast<u32>(i)
+      }
+      i++
+    }
+    var emptyTable = try ScopeTable.make(self._alloc)
+    return .Ok(replace<ScopeTable>(&mut self.table, emptyTable))
+  }
+
+  /// Takes back the table `take` returned, once its body is parsed, for the next body.
+  pub fn restore(self: &mut Self, table: ScopeTable) {
+    var oldTable = replace<ScopeTable>(&mut self.table, table)
+    _ = &oldTable
+  }
+}
+
+test "c.scope nested symbol/tag lookup, typedef shadowing, underspecified, labels, and members" {
+  const a = testAlloc()
+  var st = expectOk(ScopeTable.make(a))
+  const loc0 = SourceLoc { .chunkInstance = 0, .tokenIndex = 1 }
+  const digT = computeDeclDigest(
+    DeclKind.Typedef,
+    Linkage.None,
+    ContentHash.of("int"),
+    false,
+    true,
+    0
+  )
+  const digVar = computeDeclDigest(
+    DeclKind.Object,
+    Linkage.None,
+    ContentHash.of("double"),
+    false,
+    true,
+    0
+  )
+
+  // File-scope typedef `T` (name=10) and tag `struct S` (name=20)
+  _ = expectOk(st.declareOrdinary(10, DeclKind.Typedef, Linkage.None, 7, 1, digT, loc0, false, true))
+  const outerTag = expectOk(st.declareTagInCurrentScope(20, TagKind.Struct, 100, loc0))
+  expectTrue(expectOk(st.isTypedefName(10)))
+  expectEqual(st.depth(), 0u32)
+
+  // Inner block shadows typedef `T` with local variable and shadows `struct S` with new tagId (`DE-6`)
+  _ = expectOk(st.pushScope(ScopeKind.Block))
+  expectEqual(st.depth(), 1u32)
+  expectNone(st.lookupOrdinaryInCurrentScope(10))
+  _ = expectOk(st.declareOrdinary(10, DeclKind.Object, Linkage.None, 16, 2, digVar, loc0, false, true))
+  expectFalse(expectOk(st.isTypedefName(10)))
+  expectEqual(expectSome(st.lookupOrdinaryInCurrentScope(10)).typeId, 16u32)
+
+  const innerTag = expectOk(st.declareTagInCurrentScope(20, TagKind.Struct, 200, loc0))
+  expectFalse(innerTag == outerTag)
+  expectEqual(expectSome(expectOk(st.lookupTag(20))).tagId, innerTag)
+
+  // Underspecified pending tracking in inner scope
+  _ = expectOk(st.beginUnderspecified(30))
+  expectTrue(st.isUnderspecifiedPending(30))
+  st.finishUnderspecified(30)
+  expectFalse(st.isUnderspecifiedPending(30))
+
+  // Unwind inner block -> file-scope typedef `T` and `outerTag` are restored
+  st.popScope()
+  expectEqual(st.depth(), 0u32)
+  expectTrue(expectOk(st.isTypedefName(10)))
+  expectEqual(expectSome(expectOk(st.lookupTag(20))).tagId, outerTag)
+
+  // Member and label namespaces
+  _ = expectOk(st.addMember(outerTag, 50, 7, 0, 0, 0, false))
+  expectEqual(expectSome(st.lookupMember(outerTag, 50)).typeId, 7u32)
+  expectNone(st.lookupMember(outerTag, 51))
+
+  expectTrue(expectOk(st.recordLabel(60, loc0, false)))
+  expectFalse(expectSome(st.lookupLabel(60)).isDefined)
+  expectTrue(expectOk(st.recordLabel(60, loc0, true)))
+  expectTrue(expectSome(st.lookupLabel(60)).isDefined)
+  expectFalse(expectOk(st.recordLabel(60, loc0, true)))
+  st.resetLabels()
+  expectNone(st.lookupLabel(60))
+}
+
+test "c.scope order-independent digest, chunk read recording, ordinal snapshots, and BodyScope" {
+  const a = testAlloc()
+  const loc0 = SourceLoc { .chunkInstance = 0, .tokenIndex = 1 }
+  const d1 = computeDeclDigest(DeclKind.Object, Linkage.External, ContentHash.of("t1"), false, true, 1)
+  const d2 = computeDeclDigest(DeclKind.Object, Linkage.External, ContentHash.of("t2"), false, true, 2)
+
+  // Order-independent 128-bit file-scope digest: declaring (1 then 2) == declaring (2 then 1)
+  var sA = expectOk(ScopeTable.make(a))
+  _ = expectOk(sA.declareOrdinary(1, DeclKind.Object, Linkage.External, 7, 1, d1, loc0, false, true))
+  _ = expectOk(sA.declareOrdinary(2, DeclKind.Object, Linkage.External, 8, 2, d2, loc0, false, true))
+
+  var sB = expectOk(ScopeTable.make(a))
+  _ = expectOk(sB.declareOrdinary(2, DeclKind.Object, Linkage.External, 8, 2, d2, loc0, false, true))
+  _ = expectOk(sB.declareOrdinary(1, DeclKind.Object, Linkage.External, 7, 1, d1, loc0, false, true))
+  expectEqual(sA.fileScopeDigest().high, sB.fileScopeDigest().high)
+  expectEqual(sA.fileScopeDigest().low, sB.fileScopeDigest().low)
+
+  // Chunk read recording captures entry-time state BEFORE mutation and indirect tag queries
+  const tagId = expectOk(sA.declareTagInCurrentScope(5, TagKind.Struct, 50, loc0))
+  const ordBeforeComplete = sA.currentOrdinal()
+
+  sA.beginChunkRecording()
+  _ = expectOk(sA.recordIndirectTagQuery(tagId))
+  expectTrue(expectOk(sA.completeTag(tagId, 50, ContentHash.of("struct body"), loc0)))
+  const ordAfterComplete = sA.currentOrdinal()
+  _ = expectOk(sA.declareOrdinary(1, DeclKind.Object, Linkage.External, 9, 3, d2, loc0, false, true))
+  const reads = sA.finishChunkRecording()
+  expectEqual(reads.tagReads.len(), 1usize)
+  expectFalse(reads.tagReads.asSlice()[0].isComplete)
+  expectEqual(reads.ordinaryReads.len(), 1usize)
+  expectEqual(reads.ordinaryReads.asSlice()[0].declDigest.high, d1.high)
+
+  // Ordinal snapshot masks tag completeness before `ordAfterComplete` and sees old decl at ordinal 1
+  expectEqual(expectSome(sA.lookupOrdinaryAtOrdinal(1, 1)).typeId, 7u32)
+  expectFalse(expectSome(sA.lookupTagAtOrdinal(5, ordBeforeComplete)).isComplete)
+  expectTrue(expectSome(sA.lookupTagAtOrdinal(5, ordAfterComplete)).isComplete)
+
+  // BodyScope rising ordinal take/restore and rewind ordinal
+  var bs = expectOk(BodyScope.make(a))
+  var body1 = expectOk(bs.take(&sA, ordBeforeComplete))
+  expectFalse(expectSome(expectOk(body1.lookupTag(5))).isComplete)
+  _ = expectOk(body1.pushScope(ScopeKind.Block))
+  _ = expectOk(body1.declareOrdinary(99, DeclKind.Object, Linkage.None, 7, 9, d1, loc0, false, true))
+  bs.restore(body1)
+
+  var body2 = expectOk(bs.take(&sA, ordAfterComplete))
+  expectNone(expectOk(body2.lookupOrdinary(99)))
+  expectTrue(expectSome(expectOk(body2.lookupTag(5))).isComplete)
+  bs.restore(body2)
+
+  var bodyRewind = expectOk(bs.take(&sA, 1))
+  expectEqual(expectSome(expectOk(bodyRewind.lookupOrdinary(1))).typeId, 7u32)
+  expectNone(expectOk(bodyRewind.lookupTag(5)))
+  bs.restore(bodyRewind)
+}

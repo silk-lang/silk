@@ -1,0 +1,626 @@
+//! In-process BSD archive writer and lazy archive directory reader for the arm64 linker
+//! (`driver.macho_archive`). Member payloads stay borrowed from the input archive until the
+//! resolver selects them.
+import backend.aarch64_encode as enc
+import backend.aarch64_macho_object { packFragment }
+import backend.aarch64_object { Fragment, Function, Relocation, RodataJumpEntry, UnwindInfo }
+import driver.macho_binary { Span, arm64Range, cstring, integer, same, span, view }
+import driver.macho_error { LinkError, linkError, linkErrorFromBuf, mapAlloc, mapFs }
+import driver.macho_native { archiveSymbols, parseRelocatable }
+import driver.native_link_input as inputs
+import driver.native_link_input { ArchiveMember, NativeLinkInput, NativeLinkInputError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU32Le }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace, swap }
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+pub owned struct ObjectMember {
+  pub name: ByteBuf,
+  pub data: ByteBuf,
+}
+
+pub owned struct Member {
+  pub name: ByteBuf,
+  pub offset: usize,
+  pub size: usize,
+  header: usize,
+}
+
+pub owned struct IndexEntry {
+  pub symbol: ByteBuf,
+  pub member: usize,
+}
+
+pub owned struct Archive {
+  pub members: Vec<Member>,
+  pub symbols: Vec<IndexEntry>,
+}
+
+fn indexEntryLess(a: &IndexEntry, b: &IndexEntry) -> bool {
+  var x = a.symbol.asBytes()
+  var y = b.symbol.asBytes()
+  var i: usize = 0
+  while (i < x.len && i < y.len) {
+    if (x[i] != y[i]) {
+      return x[i] < y[i]
+    }
+    i = i + 1
+  }
+  if (x.len != y.len) {
+    return x.len < y.len
+  }
+  return a.member < b.member
+}
+
+fn siftDownEntries(arr: &mut [IndexEntry], start: usize, end: usize) {
+  var root = start
+  while (true) {
+    var child = root * 2 + 1
+    if (child >= end) {
+      break
+    }
+    var swapIdx = root
+    if (indexEntryLess(&arr[swapIdx], &arr[child])) {
+      swapIdx = child
+    }
+    if (child + 1 < end && indexEntryLess(&arr[swapIdx], &arr[child + 1])) {
+      swapIdx = child + 1
+    }
+    if (swapIdx == root) {
+      break
+    }
+    unsafe {
+      var pRoot = arr.ptr + root
+      var pSwap = arr.ptr + swapIdx
+      swap<IndexEntry>(&mut *pRoot, &mut *pSwap)
+    }
+    root = swapIdx
+  }
+}
+
+fn sortEntries(arr: &mut [IndexEntry]) {
+  var n = arr.len
+  if (n <= 1) {
+    return
+  }
+  var start = n / 2
+  while (start > 0) {
+    start = start - 1
+    siftDownEntries(arr, start, n)
+  }
+  var end = n
+  while (end > 1) {
+    end = end - 1
+    unsafe {
+      var p0 = arr.ptr
+      var pEnd = arr.ptr + end
+      swap<IndexEntry>(&mut *p0, &mut *pEnd)
+    }
+    siftDownEntries(arr, 0, end)
+  }
+}
+
+fn trim<'a>(field: &'a [u8]) -> &'a [u8] {
+  var n = field.len
+  while (n > 0 && field[n - 1] == 32) {
+    n = n - 1
+  }
+  return field[0..n]
+}
+
+fn decimal(a: AllocRef, field: &[u8]) -> Result<u64, LinkError> {
+  if (field.len == 0) {
+    return .Err(linkError(a, "empty archive decimal field"))
+  }
+  var value: u64 = 0
+  var i: usize = 0
+  while (i < field.len) {
+    var byte = field[i]
+    if (byte < 48 || byte > 57) {
+      return .Err(linkError(a, "invalid archive decimal field"))
+    }
+    var digit = @cast<u64>(byte - 48)
+    if (value > (U64_MAX - digit) / 10u64) {
+      return .Err(linkError(a, "archive decimal field too large"))
+    }
+    value = value * 10u64 + digit
+    i = i + 1
+  }
+  return .Ok(value)
+}
+
+fn symdefKind(name: &[u8]) -> u64 {
+  if (same(name, "__.SYMDEF") || same(name, "__.SYMDEF SORTED")) {
+    return 1
+  }
+  if (same(name, "__.SYMDEF_64") || same(name, "__.SYMDEF_64 SORTED")) {
+    return 2
+  }
+  if (same(name, "/")) {
+    return 3
+  }
+  return 0
+}
+
+fn memberIndex(a: AllocRef, members: &[Member], header: u64) -> Result<usize, LinkError> {
+  var low: usize = 0
+  var high = members.len
+  while (low < high) {
+    var mid = low + (high - low) / 2
+    if (@cast<u64>(members[mid].header) < header) {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  if (low == members.len || @cast<u64>(members[low].header) != header) {
+    return .Err(linkError(a, "archive index refers to absent member"))
+  }
+  return .Ok(low)
+}
+
+fn readIndex(a: AllocRef, data: &[u8], kind: u64, arc: &mut Archive) -> Result<bool, LinkError> {
+  var wide = kind == 2u64
+  var width: usize = wide ? 8 : 4
+  var gnu = kind == 3u64
+  if (data.len < width) {
+    return .Err(linkError(a, "truncated archive symbol table"))
+  }
+  var n = integer(data, 0, wide, !gnu)
+  var bytes = n
+  if (gnu) {
+    bytes = n * 4u64
+  } else if ((n % (2u64 * @cast<u64>(width))) != 0u64) {
+    return .Err(linkError(a, "invalid BSD ranlib array size"))
+  }
+  var rows = try span(a, data.len, @cast<u64>(width), bytes)
+  var after = rows.offset + rows.size
+  var strings: Span = { .offset = after, .size = data.len - after }
+  if (!gnu) {
+    if (strings.size < width) {
+      return .Err(linkError(a, "truncated BSD ranlib string table"))
+    }
+    strings = try span(a, data.len, @cast<u64>(after + width), integer(data, after, wide, true))
+  }
+  var names = view(data, strings)
+  var members = arc.members.asSlice()
+  var p = rows.offset
+  var strx: usize = 0
+  while (p < after) {
+    if (!gnu) {
+      var idx = integer(data, p, wide, true)
+      if (idx >= @cast<u64>(names.len)) {
+        return .Err(linkError(a, "invalid BSD ranlib string offset"))
+      }
+      strx = @cast<usize>(idx)
+      p = p + width
+    }
+    var member = try memberIndex(a, members, integer(data, p, wide, !gnu))
+    var name = try cstring(a, names, strx)
+    if (name.len == 0) {
+      return .Err(linkError(a, "empty archive index symbol"))
+    }
+    var entry: IndexEntry = {
+      .symbol = try mapAlloc(ByteBuf.fromSlice(a, name)),
+      .member = member,
+    }
+    try mapAlloc(arc.symbols.push(entry))
+    strx = strx + name.len + 1
+    p = p + width
+  }
+  return .Ok(true)
+}
+
+fn collectSymbols(
+  a: AllocRef,
+  data: &[u8],
+  member: usize,
+  entries: &mut Vec<IndexEntry>,
+) -> Result<bool, LinkError> {
+  var names = try archiveSymbols(a, data)
+  while (names.len() > 0) {
+    match names.pop() {
+      .Some(symbol) => {
+        var entry: IndexEntry = { .symbol = symbol, .member = member }
+        _ = try mapAlloc(entries.push(entry))
+      },
+      .None => { break },
+    }
+  }
+  return .Ok(true)
+}
+
+pub fn parseArchive(a: AllocRef, input: &[u8]) -> Result<Archive, LinkError> {
+  var thin = try arm64Range(a, input)
+  var data = view(input, thin)
+  if (data.len < 8 || !same(data[0..8], "!<arch>\n")) {
+    return .Err(linkError(a, "expected BSD or GNU archive"))
+  }
+  var out: Archive = {
+    .members = Vec<Member>.new(a),
+    .symbols = Vec<IndexEntry>.new(a),
+  }
+  var indexKind: u64 = 0
+  var toc: Span = { .offset = 0, .size = 0 }
+  var longNames: Span = { .offset = 0, .size = 0 }
+  var at: usize = 8
+  while (at < data.len) {
+    var header = at
+    if (data.len - at < 60 || data[at + 58] != 96 || data[at + 59] != 10) {
+      return .Err(linkError(a, "invalid archive member header"))
+    }
+    var raw = trim(data[at..at + 16])
+    var size = try decimal(a, trim(data[at + 48..at + 58]))
+    var payload = try span(a, data.len, @cast<u64>(at + 60), size)
+    at = payload.offset + payload.size
+    if ((at % 2) != 0) {
+      if (at == data.len || data[at] != 10) {
+        return .Err(linkError(a, "missing archive member padding"))
+      }
+      at = at + 1
+    }
+    if (same(raw, "//")) {
+      longNames = payload
+      continue
+    }
+    var name = raw
+    if (raw.len >= 3 && same(raw[0..3], "#1/")) {
+      var n = try decimal(a, raw[3..raw.len])
+      if (n > @cast<u64>(payload.size)) {
+        return .Err(linkError(a, "truncated BSD archive member name"))
+      }
+      var ext = data[payload.offset..payload.offset + @cast<usize>(n)]
+      var end = ext.len
+      while (end > 0 && ext[end - 1] == 0) {
+        end = end - 1
+      }
+      name = ext[0..end]
+      payload.offset = payload.offset + ext.len
+      payload.size = payload.size - ext.len
+    } else if (raw.len > 1 && raw[0] == 47) {
+      var n = try decimal(a, raw[1..raw.len])
+      if (n >= @cast<u64>(longNames.size)) {
+        return .Err(linkError(a, "invalid GNU archive member name offset"))
+      }
+      var start = longNames.offset + @cast<usize>(n)
+      var end = start
+      while (end < longNames.offset + longNames.size && data[end] != 10 && data[end] != 0) {
+        end = end + 1
+      }
+      if (end == longNames.offset + longNames.size) {
+        return .Err(linkError(a, "unterminated GNU archive member name"))
+      }
+      if (end > start && data[end - 1] == 47) {
+        end = end - 1
+      }
+      name = data[start..end]
+    } else if (raw.len > 1 && raw[raw.len - 1] == 47) {
+      name = raw[0..raw.len - 1]
+    }
+    if (name.len == 0) {
+      return .Err(linkError(a, "empty archive member name"))
+    }
+    var kind = symdefKind(name)
+    if (kind != 0u64) {
+      if (indexKind != 0u64) {
+        return .Err(linkError(a, "duplicate archive symbol table"))
+      }
+      indexKind = kind
+      toc = payload
+    } else {
+      var m: Member = {
+        .name = try mapAlloc(ByteBuf.fromSlice(a, name)),
+        .offset = thin.offset + payload.offset,
+        .size = payload.size,
+        .header = header,
+      }
+      try mapAlloc(out.members.push(m))
+    }
+  }
+  if (indexKind != 0u64) {
+    _ = try readIndex(a, view(data, toc), indexKind, &mut out)
+  } else {
+    var members = out.members.asSlice()
+    var i: usize = 0
+    while (i < members.len) {
+      _ = try collectSymbols(a, input[members[i].offset..members[i].offset + members[i].size], i, &mut out.symbols)
+      i = i + 1
+    }
+  }
+  return .Ok(out)
+}
+
+fn copyInto(dest: &mut [u8], at: usize, src: &[u8]) {
+  var i: usize = 0
+  while (i < src.len) {
+    dest[at + i] = src[i]
+    i = i + 1
+  }
+}
+
+fn decimalInto(dest: &mut [u8], at: usize, n: usize) {
+  var end = at + 1
+  var q = n
+  while (q >= 10) {
+    q = q / 10
+    end = end + 1
+  }
+  q = n
+  while (end > at) {
+    end = end - 1
+    dest[end] = @cast<u8>(48 + (q % 10))
+    q = q / 10
+  }
+}
+
+fn align8(size: usize) -> usize {
+  return size + (8 - (size % 8)) % 8
+}
+
+// Darwin libtool aligns both member headers and object bodies. Older Apple linkers round
+// the next header to four bytes; newer ones round to two. Count padding in ar_size.
+fn nameBytes(len: usize) -> usize {
+  return align8(60 + len) - 60
+}
+
+fn writeHeader(out: &mut [u8], at: usize, name: &[u8], payload: usize) -> usize {
+  var ext = nameBytes(name.len)
+  var i = at
+  while (i < at + 58) {
+    out[i] = 32
+    i = i + 1
+  }
+  var bsdPrefix: &[u8] = "#1/"
+  copyInto(out, at, bsdPrefix)
+  decimalInto(out, at + 3, ext)
+  out[at + 16] = 48
+  out[at + 28] = 48
+  out[at + 34] = 48
+  var modeStr: &[u8] = "100644"
+  copyInto(out, at + 40, modeStr)
+  decimalInto(out, at + 48, ext + align8(payload))
+  out[at + 58] = 96
+  out[at + 59] = 10
+  copyInto(out, at + 60, name)
+  return at + 60 + ext
+}
+
+fn afterMember(header: usize, name: usize, size: usize) -> usize {
+  return header + 60 + nameBytes(name) + align8(size)
+}
+
+fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, len)
+  var i: usize = 0
+  while (i < len) {
+    try out.push(0)
+    i = i + 1
+  }
+  return .Ok(out)
+}
+
+pub fn writeArchive(a: AllocRef, objects: &[ObjectMember]) -> Result<ByteBuf, LinkError> {
+  var index = Vec<IndexEntry>.new(a)
+  var ranges = try mapAlloc(Vec<Span>.withCapacity(a, objects.len))
+  var i: usize = 0
+  while (i < objects.len) {
+    var name = objects[i].name.asBytes()
+    if (name.len == 0 || symdefKind(name) != 0u64 || same(name, "//")) {
+      return .Err(linkError(a, "invalid archive object name"))
+    }
+    var data = objects[i].data.asBytes()
+    var range = try arm64Range(a, data)
+    _ = try collectSymbols(a, view(data, range), i, &mut index)
+    try mapAlloc(ranges.push(range))
+    i = i + 1
+  }
+  sortEntries(index.asMutSlice())
+  var entries = index.asSlice()
+  var strings: usize = 0
+  i = 0
+  while (i < entries.len) {
+    strings = strings + entries[i].symbol.len() + 1
+    i = i + 1
+  }
+  var stringTableSize = align8(strings)
+  var tocSize = 8 + 8 * entries.len + stringTableSize
+  var tocName: &[u8] = "__.SYMDEF SORTED"
+  var length = afterMember(8, tocName.len, tocSize)
+  var headers = try mapAlloc(Vec<usize>.withCapacity(a, objects.len))
+  var slices = ranges.asSlice()
+  i = 0
+  while (i < objects.len) {
+    try mapAlloc(headers.push(length))
+    length = afterMember(length, objects[i].name.len(), slices[i].size)
+    i = i + 1
+  }
+  if (@cast<u64>(length) > 0xFFFFFFFFu64) {
+    return .Err(linkError(a, "BSD archive exceeds 32-bit SORTED ranlib limits"))
+  }
+  var result = try mapAlloc(zeroedBuf(a, length))
+  {
+    var out = result.asMutBytes()
+    var magic: &[u8] = "!<arch>\n"
+    copyInto(out, 0, magic)
+    var toc = writeHeader(out, 8, tocName, tocSize)
+    writeU32Le(out, toc, @cast<u32>(entries.len * 8))
+    var names = toc + 8 + entries.len * 8
+    writeU32Le(out, names - 4, @cast<u32>(stringTableSize))
+    var offsets = headers.asSlice()
+    var strx: usize = 0
+    i = 0
+    while (i < entries.len) {
+      var name = entries[i].symbol.asBytes()
+      var at = toc + 4 + i * 8
+      writeU32Le(out, at, @cast<u32>(strx))
+      writeU32Le(out, at + 4, @cast<u32>(offsets[entries[i].member]))
+      copyInto(out, names + strx, name)
+      strx = strx + name.len + 1
+      i = i + 1
+    }
+    i = 0
+    while (i < objects.len) {
+      var at = writeHeader(out, offsets[i], objects[i].name.asBytes(), slices[i].size)
+      copyInto(out, at, view(objects[i].data.asBytes(), slices[i]))
+      i = i + 1
+    }
+  }
+  return .Ok(result)
+}
+
+fn mapNativeInputError(a: AllocRef, err: NativeLinkInputError) -> LinkError {
+  return match err {
+    .Invalid(e) => {
+      var em = e
+      var detail = replace<ByteBuf>(&mut em.detail, ByteBuf.new(a))
+      linkErrorFromBuf(detail)
+    },
+    .Alloc(e) => LinkError.Alloc(e),
+  }
+}
+
+/// Archives the Silk object and prepared native inputs in declaration order under their logical names.
+pub fn writeInputs(
+  a: AllocRef,
+  silkObject: ByteBuf,
+  native: &[NativeLinkInput],
+) -> Result<ByteBuf, LinkError> {
+  var members = Vec<ObjectMember>.new(a)
+  var silkMember: ObjectMember = {
+    .name = try mapAlloc(ByteBuf.fromStr(a, "silk.o")),
+    .data = silkObject,
+  }
+  try mapAlloc(members.push(silkMember))
+  var at: usize = 0
+  while (at < native.len) {
+    var maybeMember = match inputs.archiveMember(a, &native[at]) {
+      .Ok(opt) => opt,
+      .Err(err) => { return .Err(mapNativeInputError(a, err)) },
+    }
+    match maybeMember {
+      .Some(m) => {
+        var objData = try mapFs(fs.readFile(a, m.path))
+        var om: ObjectMember = {
+          .name = try mapAlloc(ByteBuf.fromSlice(a, m.name)),
+          .data = objData,
+        }
+        _ = try mapAlloc(members.push(om))
+      },
+      .None => {},
+    }
+    at = at + 1
+  }
+  return writeArchive(a, members.asSlice())
+}
+
+static if (Build.isTest) {
+  fn makeSingleFnObject(a: AllocRef, symName: &[u8]) -> ByteBuf {
+    var frag = Fragment.new(a)
+    var code = ByteBuf.new(a)
+    _ = expectOk(enc.ret(&mut code))
+    var f: Function = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, symName)),
+      .exported = expectOk(ByteBuf.fromSlice(a, symName)),
+      .code = code,
+      .relocations = Vec<Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.naked(),
+      .locations = Vec<u64>.new(a),
+    }
+    _ = expectOk(frag.functions.push(f))
+    return expectOk(packFragment(a, &frag, @cast<u32>(12 * 65536)))
+  }
+}
+
+test "driver.macho_archive writes BSD SORTED archive, parses ranlib table, and validates writeInputs" {
+  var a = testAlloc()
+  var obj1 = makeSingleFnObject(a, "zeta_helper")
+  var obj2 = makeSingleFnObject(a, "alpha_helper")
+
+  var objs = Vec<ObjectMember>.new(a)
+  var om1: ObjectMember = { .name = expectOk(ByteBuf.fromStr(a, "very_long_member_one.o")), .data = obj1 }
+  var om2: ObjectMember = { .name = expectOk(ByteBuf.fromStr(a, "two.o")), .data = obj2 }
+  _ = expectOk(objs.push(om1))
+  _ = expectOk(objs.push(om2))
+
+  var arcBytes = expectOk(writeArchive(a, objs.asSlice()))
+  var arc = expectOk(parseArchive(a, arcBytes.asBytes()))
+
+  // Two members with long BSD #1/ names preserved and payloads parseable as ARM64 MH_OBJECT.
+  expectEqual(arc.members.len(), 2usize)
+  var ms = arc.members.asSlice()
+  expectStrEqual(ms[0].name.asStr(), "very_long_member_one.o")
+  expectStrEqual(ms[1].name.asStr(), "two.o")
+  var unit1 = expectOk(parseRelocatable(a, arcBytes.asBytes()[ms[1].offset..ms[1].offset + ms[1].size]))
+  expectTrue(unit1.sections.len() >= 1)
+
+  // __.SYMDEF SORTED index maps sorted symbols back to exact member indices.
+  var syms = arc.symbols.asSlice()
+  expectTrue(syms.len >= 2)
+  var foundAlpha = false
+  var foundZeta = false
+  var idxAlpha: usize = 0
+  var idxZeta: usize = 0
+  var i: usize = 0
+  while (i < syms.len) {
+    if (same(syms[i].symbol.asBytes(), "_alpha_helper")) {
+      foundAlpha = true
+      idxAlpha = i
+      expectEqual(syms[i].member, 1usize)
+    }
+    if (same(syms[i].symbol.asBytes(), "_zeta_helper")) {
+      foundZeta = true
+      idxZeta = i
+      expectEqual(syms[i].member, 0usize)
+    }
+    i = i + 1
+  }
+  expectTrue(foundAlpha)
+  expectTrue(foundZeta)
+  expectTrue(idxAlpha < idxZeta)
+
+  // writeInputs archives silk.o + on-disk native .o member cleanly under its logical memberName.
+  var tmpDir = expectOk(fs.createTempDir(a, "macho_archive_test_"))
+  var objPath = ByteBuf.new(a)
+  _ = expectOk(objPath.pushBytes(tmpDir.asBytes()))
+  _ = expectOk(objPath.pushStr("/disk_obj.o"))
+  var diskObj = makeSingleFnObject(a, "disk_helper")
+  _ = expectOk(fs.writeFile(a, objPath.asStr(), diskObj.asBytes()))
+
+  var okInputs = Vec<NativeLinkInput>.new(a)
+  _ = expectOk(okInputs.push(NativeLinkInput.Object {
+    .path = expectOk(objPath.clone(a)),
+    .memberName = expectOk(ByteBuf.fromStr(a, "renamed_helper.o")),
+  }))
+  var silkObjOk = makeSingleFnObject(a, "silk_main")
+  var written = expectOk(writeInputs(a, silkObjOk, okInputs.asSlice()))
+  _ = expectOk(fs.removeDirAll(a, tmpDir.asStr()))
+  var parsedWritten = expectOk(parseArchive(a, written.asBytes()))
+  expectEqual(parsedWritten.members.len(), 2usize)
+  expectStrEqual(parsedWritten.members.asSlice()[0].name.asStr(), "silk.o")
+  expectStrEqual(parsedWritten.members.asSlice()[1].name.asStr(), "renamed_helper.o")
+
+  // writeInputs rejects nested StaticArchive cleanly via LinkError.Message with 0 leaks.
+  var silkObj = makeSingleFnObject(a, "silk_entry")
+  var badInputs = Vec<NativeLinkInput>.new(a)
+  _ = expectOk(badInputs.push(NativeLinkInput.StaticArchive {
+    .path = expectOk(ByteBuf.fromStr(a, "/tmp/nested.a")),
+  }))
+  var err = expectErr(writeInputs(a, silkObj, badInputs.asSlice()))
+  expectTrue(!err.isAlloc() && !err.isFs())
+}

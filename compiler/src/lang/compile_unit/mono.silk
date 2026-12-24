@@ -1,0 +1,738 @@
+//! Resolve concrete generic function references and keep their internal linkage
+//! dependencies live through reconciliation and body-cache replay.
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { Loc, NO_INSTANCE }
+import lang.body_cache { BodyCacheStore }
+import lang.generics { FunctionHints, GenericRegistry, MONO_DECL_FLAG, MONO_DECL_MASK }
+import lang.parser { DeclSession, ParseUnitResult, sameBytes, typeDigest }
+import lang.pragma_state { StdcPragmaState, Visibility }
+import lang.scope { DeclKind, Linkage, ScopeTable }
+import lang.slices { containsComptimeOnlyType }
+import lang.stmt { InternalRefRecord, TypedBody }
+import lang.token_stream { BodyRange }
+import lang.type { TagKind, TypeArena, TypeId, TypeKind }
+import lang.typed_tree {
+  EffectFnSpec, EffectThunkKind, ExprKind, FunctionBodyRecord, InitKind, LOCAL_MODULE,
+  NO_ASM_LABEL, NO_CONST, NO_DECL, NO_EXPR, NO_INIT, SC_STATIC, Span, StmtExprNodeKind, TypedDecl,
+}
+import semantic.content_hash { ContentHash }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { startsWith }
+
+fn copyTypeIdList(a: AllocRef, src: &[TypeId]) -> Result<Vec<TypeId>, AllocError> {
+  var out = try Vec<TypeId>.withCapacity(a, src.len)
+  var i = 0usize
+  while (i < src.len) {
+    try out.push(src[i])
+    i += 1
+  }
+  return .Ok(out)
+}
+
+fn copyU32List(a: AllocRef, src: &[u32]) -> Result<Vec<u32>, AllocError> {
+  var out = try Vec<u32>.withCapacity(a, src.len)
+  var i = 0usize
+  while (i < src.len) {
+    try out.push(src[i])
+    i += 1
+  }
+  return .Ok(out)
+}
+
+fn computeMonoDeclDigest(
+  generics: &GenericRegistry,
+  types: &TypeArena,
+  templateIdx: u32,
+  argTypes: &[TypeId]) -> ContentHash {
+  var ds = ContentHash.stream()
+  ContentHash.append(&mut ds, "silk-mono-decl-v1:")
+  const tIdx = @cast<usize>(templateIdx)
+  const tmpls = generics.templates.asSlice()
+  if (tIdx < tmpls.len) {
+    const tmpl = &tmpls[tIdx]
+    ContentHash.appendWord(&mut ds, tmpl.tokensHash.high, 8)
+    ContentHash.appendWord(&mut ds, tmpl.tokensHash.low, 8)
+    if (tmpl.hints.bits() != 0) { ContentHash.appendByte(&mut ds, tmpl.hints.bits()) }
+    const dm = tmpl.definingModule.asBytes()
+    ContentHash.appendWord(&mut ds, @cast<u64>(dm.len), 4)
+    ContentHash.append(&mut ds, dm)
+    const ebs = tmpl.envBindings.asSlice()
+    ContentHash.appendWord(&mut ds, @cast<u64>(ebs.len), 4)
+    var ebi = 0usize
+    while (ebi < ebs.len) {
+      ContentHash.appendWord(&mut ds, ebs[ebi].itemDigest.high, 8)
+      ContentHash.appendWord(&mut ds, ebs[ebi].itemDigest.low, 8)
+      ebi += 1
+    }
+    const ams = tmpl.aliasMembers.asSlice()
+    ContentHash.appendWord(&mut ds, @cast<u64>(ams.len), 4)
+    var ami = 0usize
+    while (ami < ams.len) {
+      ContentHash.appendWord(&mut ds, ams[ami].itemDigest.high, 8)
+      ContentHash.appendWord(&mut ds, ams[ami].itemDigest.low, 8)
+      ami += 1
+    }
+  }
+  ContentHash.appendWord(&mut ds, @cast<u64>(argTypes.len), 4)
+  var ai = 0usize
+  while (ai < argTypes.len) {
+    const td = typeDigest(types, argTypes[ai])
+    ContentHash.appendWord(&mut ds, td.high, 8)
+    ContentHash.appendWord(&mut ds, td.low, 8)
+    ai += 1
+  }
+  return ContentHash.finish(ds)
+}
+
+fn hasInternalRefIdent(refs: &[InternalRefRecord], symIdent: u32) -> bool {
+  var i = 0usize
+  while (i < refs.len) {
+    if (refs[i].name == symIdent) { return true }
+    i += 1
+  }
+  return false
+}
+
+struct ResolvedMonoPair {
+  declId: u32,
+  mIdent: u32,
+}
+
+fn resolveUnitMonoIdx(
+  a: AllocRef,
+  monoIdx: u32,
+  parsed: &mut ParseUnitResult,
+  declSess: &DeclSession,
+  unitMonoDeclIds: &mut Vec<u32>,
+  unitMonoIdents: &mut Vec<u32>,
+  idents: &mut IdentTable) -> Result<ResolvedMonoPair, AllocError> {
+  const mu = @cast<usize>(monoIdx)
+  while (unitMonoDeclIds.len() <= mu) {
+    try unitMonoDeclIds.push(NO_DECL)
+    try unitMonoIdents.push(Ident.NONE)
+  }
+  const existingDecl = unitMonoDeclIds.asSlice()[mu]
+  if (existingDecl != NO_DECL) {
+    return .Ok(ResolvedMonoPair { .declId = existingDecl, .mIdent = unitMonoIdents.asSlice()[mu] })
+  }
+
+  const entry = &declSess.generics.monoFns.asSlice()[mu]
+  const mIdent = try idents.intern(entry.mangledName.asBytes())
+  const monoDigest = computeMonoDeclDigest(
+    &declSess.generics,
+    &declSess.types,
+    entry.templateIdx,
+    entry.argTypes.asSlice())
+  var skipMonoBody = false
+  if (entry.isConstFn) {
+    const fnUq = declSess.types.unqualified(entry.funcTy)
+    if (fnUq.isValid() && declSess.types.node(fnUq).kind == TypeKind.Function) {
+      const fnN = declSess.types.node(fnUq)
+      if (containsComptimeOnlyType(&declSess.types, fnN.inner, 0)) {
+        skipMonoBody = true
+      }
+      const fps = fnN.params.asSlice()
+      var fpi = 0usize
+      while (fpi < fps.len && !skipMonoBody) {
+        if (containsComptimeOnlyType(&declSess.types, fps[fpi], 0)) {
+          skipMonoBody = true
+        }
+        fpi += 1
+      }
+    }
+  }
+  var hints: FunctionHints = {}
+  if (@cast<usize>(entry.templateIdx) < declSess.generics.templates.len()) {
+    hints = declSess.generics.templates.asSlice()[@cast<usize>(entry.templateIdx)].hints
+  }
+  const declId = try parsed.typed.addDecl(TypedDecl {
+    .declId = NO_DECL,
+    .name = mIdent,
+    .kind = DeclKind.Function,
+    .linkage = Linkage.Internal,
+    .storageClass = SC_STATIC,
+    .ty = entry.funcTy,
+    .initId = NO_INIT,
+    .constValIdx = NO_CONST,
+    .alignasBytes = 0,
+    .isInline = false,
+    .isConstFn = entry.isConstFn,
+    .constFnTemplateIdx = entry.templateIdx,
+    .isNoreturn = false,
+    .isConstexpr = false,
+    .isTentative = false,
+    .isDefined = !skipMonoBody,
+    .isDeprecated = false,
+    .isNodiscard = false,
+    .isReturnsTwice = false,
+    .isGnuInline = false,
+    .isAlwaysInline = hints.alwaysInline,
+    .isNoInline = hints.noInline,
+    .isCold = hints.cold,
+    .asmLabelIdx = NO_ASM_LABEL,
+    .isPublic = false,
+    .isExportC = false,
+    .originModuleId = LOCAL_MODULE,
+    .isImported = false,
+    .isFromCHeader = false,
+    .linkNameIdx = entry.linkNameIdx,
+    .ordinal = 0,
+    .declDigest = monoDigest,
+    .span = entry.span,
+  })
+  _ = try parsed.scope.declareOrdinary(
+    mIdent,
+    DeclKind.Function,
+    Linkage.Internal,
+    entry.funcTy.index,
+    declId,
+    monoDigest,
+    Loc { .chunkInstance = NO_INSTANCE, .tokenIndex = 0 },
+    false,
+    !skipMonoBody)
+  if (!skipMonoBody) {
+    const paramNames = try copyU32List(a, entry.paramNames.asSlice())
+    const paramTypes = try copyTypeIdList(a, entry.paramTypes.asSlice())
+    const argTypes = try copyTypeIdList(a, entry.argTypes.asSlice())
+    try parsed.typed.addBody(FunctionBodyRecord {
+      .declId = declId,
+      .funcName = mIdent,
+      .ordinal = parsed.scope.ordinal,
+      .bodyRange = BodyRange {
+        .startChunkInstance = 0,
+        .startTokenIndex = 0,
+        .endChunkInstance = 0,
+        .endTokenIndex = 0,
+        .tokenCount = 0,
+        .isBalanced = true,
+        .outlivingPragmaCount = 0,
+      },
+      .paramNames = paramNames,
+      .paramTypes = paramTypes,
+      .paramVlaRanges = Vec<BodyRange>.new(a),
+      .isKrDef = false,
+      .pragmaDigest = ContentHash { .high = 0, .low = 0 },
+      .entryPack = 0,
+      .entryStdc = StdcPragmaState.defaultState(),
+      .entryVisibility = Visibility.Default,
+      .monoTemplateIdx = entry.templateIdx,
+      .monoArgTypes = argTypes,
+      .selfTy = entry.selfTy,
+      .effectMeta = try entry.effectMeta.clone(a),
+    })
+    if (entry.effectMeta.isEffectFn) {
+      _ = try parsed.typed.addEffectFn(EffectFnSpec { .declId = declId, .meta = try entry.effectMeta.clone(a) })
+    }
+  }
+  unitMonoDeclIds.asMutSlice()[mu] = declId
+  unitMonoIdents.asMutSlice()[mu] = mIdent
+  return .Ok(ResolvedMonoPair { .declId = declId, .mIdent = mIdent })
+}
+
+/// Notes that body `bi` references the unit-internal declaration `declId` without a `DeclRef` (effect
+/// thunks, direct `run` calls and ambient defaults name their callee only in side tables, `S10`), so
+/// reconciliation keeps that `Linkage.Internal` definition alive.
+fn noteInternalDeclRef(
+  parsed: &ParseUnitResult,
+  bodies: &mut Vec<TypedBody>,
+  bi: usize,
+  declId: u32,
+  span: Span) -> Result<bool, AllocError> {
+  const di = @cast<usize>(declId)
+  if (declId == NO_DECL || di >= parsed.typed.decls.len()) {
+    return .Ok(true)
+  }
+  const fd = parsed.typed.decls.asSlice()[di]
+  if (fd.isImported || fd.linkage != Linkage.Internal || fd.name == Ident.NONE) {
+    return .Ok(true)
+  }
+  var bMut = &mut bodies.asMutSlice()[bi]
+  if (!hasInternalRefIdent(bMut.internalRefs.asSlice(), fd.name)) {
+    try bMut.internalRefs.push(InternalRefRecord { .name = fd.name, .fileDeclId = declId, .span = span })
+    bMut.reconcileFacts.usesInternalLinkage = true
+  }
+  return .Ok(true)
+}
+
+fn noteDropMonoRefsInType(
+  a: AllocRef,
+  ty: TypeId,
+  parsed: &mut ParseUnitResult,
+  declSess: &DeclSession,
+  bodies: &mut Vec<TypedBody>,
+  bi: usize,
+  unitMonoDeclIds: &mut Vec<u32>,
+  unitMonoIdents: &mut Vec<u32>,
+  idents: &mut IdentTable,
+  seenTags: &mut Vec<u32>,
+  span: Span,
+  depth: u32) -> Result<bool, AllocError> {
+  if (depth > 32 || !ty.isValid() || !declSess.types.hasDrop(ty)) {
+    return .Ok(true)
+  }
+  const types = &declSess.types
+  const uq = types.unbrandValue(ty)
+  const n = types.node(uq)
+  if (n.kind == TypeKind.Tag) {
+    const tagIdx = n.tag.index
+    const sSlice = seenTags.asSlice()
+    var si = 0usize
+    while (si < sSlice.len) {
+      if (sSlice[si] == tagIdx) {
+        return .Ok(true)
+      }
+      si += 1
+    }
+    try seenTags.push(tagIdx)
+    const rec = types.tagRecord(n.tag)
+    if (rec.hasOwnDropImpl) {
+      if (rec.dropMethodDeclId != NO_DECL && (rec.dropMethodDeclId & 0xC0000000) == MONO_DECL_FLAG) {
+        const monoIdx = (rec.dropMethodDeclId & MONO_DECL_MASK)
+        if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+          const pair = try resolveUnitMonoIdx(a, monoIdx, parsed, declSess, unitMonoDeclIds, unitMonoIdents, idents)
+          try noteInternalDeclRef(parsed, bodies, bi, pair.declId, span)
+        }
+      } else if (rec.dropMethodDeclId != NO_DECL) {
+        try noteInternalDeclRef(parsed, bodies, bi, rec.dropMethodDeclId, span)
+      } else {
+        const dsym = rec.dropMethodLinkSymbol.asBytes()
+        if (startsWith(dsym, "silk_mono__")) {
+          const monos = declSess.generics.monoFns.asSlice()
+          var mi = 0usize
+          while (mi < monos.len) {
+            if (sameBytes(monos[mi].mangledName.asBytes(), dsym)) {
+              const pair = try resolveUnitMonoIdx(a, @cast<u32>(mi), parsed, declSess, unitMonoDeclIds, unitMonoIdents, idents)
+              try noteInternalDeclRef(parsed, bodies, bi, pair.declId, span)
+              break
+            }
+            mi += 1
+          }
+        }
+      }
+    }
+    if (rec.isTaggedEnum) {
+      var childTys = Vec<TypeId>.new(a)
+      const vs = rec.variants.asSlice()
+      var vi = 0usize
+      while (vi < vs.len) {
+        if (vs[vi].payloadTy.isValid() && types.hasDrop(vs[vi].payloadTy)) {
+          try childTys.push(vs[vi].payloadTy)
+        }
+        vi += 1
+      }
+      const cs = childTys.asSlice()
+      var ci = 0usize
+      while (ci < cs.len) {
+        try noteDropMonoRefsInType(a, cs[ci], parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, seenTags, span, depth + 1)
+        ci += 1
+      }
+    } else if (rec.kind == TagKind.Struct) {
+      var childTys = Vec<TypeId>.new(a)
+      const fs = rec.fields.asSlice()
+      var fi = 0usize
+      while (fi < fs.len) {
+        if (!fs[fi].isBitField && types.hasDrop(fs[fi].ty)) {
+          try childTys.push(fs[fi].ty)
+        }
+        fi += 1
+      }
+      const cs = childTys.asSlice()
+      var ci = 0usize
+      while (ci < cs.len) {
+        try noteDropMonoRefsInType(a, cs[ci], parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, seenTags, span, depth + 1)
+        ci += 1
+      }
+    }
+  } else if (n.kind == TypeKind.Array && types.hasDrop(n.inner)) {
+    try noteDropMonoRefsInType(a, n.inner, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, seenTags, span, depth + 1)
+  }
+  return .Ok(true)
+}
+
+/// Resolves every `MONO_DECL_FLAG | monoIdx` function reference in newly added file-scope expressions,
+/// newly parsed function bodies, and their required destructors into real per-unit `Linkage.Internal`
+/// decls and worklist bodies, advancing the cursors so prior work is never re-walked.
+pub fn drainMonoRefsInUnit(
+  a: AllocRef,
+  parsed: &mut ParseUnitResult,
+  declSess: &DeclSession,
+  bodies: &mut Vec<TypedBody>,
+  unitMonoDeclIds: &mut Vec<u32>,
+  unitMonoIdents: &mut Vec<u32>,
+  idents: &mut IdentTable,
+  drainedFileExprs: &mut usize,
+  drainedBodies: &mut usize) -> Result<bool, AllocError> {
+  const fileExCount = parsed.typed.exprs.len()
+  var ei = *drainedFileExprs
+  while (ei < fileExCount) {
+    const cur = &parsed.typed.exprs.asSlice()[ei]
+    const lhs = cur.lhs
+    if (cur.kind == ExprKind.DeclRef
+      && cur.declKind == DeclKind.Function
+      && (cur.declId & 0xC0000000) == MONO_DECL_FLAG) {
+      const monoIdx = (cur.declId & MONO_DECL_MASK)
+      if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+        const pair = try resolveUnitMonoIdx(a, monoIdx,
+          parsed,
+          declSess,
+          unitMonoDeclIds,
+          unitMonoIdents,
+          idents)
+        var exMut = parsed.typed.exprs.asMutSlice()
+        exMut[ei].declId = pair.declId
+        exMut[ei].symIdent = pair.mIdent
+        exMut[ei].declScopeDepth = 0
+        exMut[ei].declLinkage = Linkage.Internal
+        exMut[ei].declKind = DeclKind.Function
+      }
+    } else if (cur.kind == ExprKind.FnToClosure) {
+      const fc = parsed.typed.getFnToClosure(lhs)
+      if (fc.isDirectFn && fc.fnDeclId != NO_DECL && (fc.fnDeclId & 0xC0000000) == MONO_DECL_FLAG) {
+        const monoIdx = (fc.fnDeclId & MONO_DECL_MASK)
+        if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+          const pair = try resolveUnitMonoIdx(a, monoIdx,
+            parsed,
+            declSess,
+            unitMonoDeclIds,
+            unitMonoIdents,
+            idents)
+          var fcMut = parsed.typed.getMutFnToClosure(lhs)
+          fcMut.fnDeclId = pair.declId
+          fcMut.fnSymIdent = pair.mIdent
+          if (@cast<usize>(fc.thunkIdx) < parsed.typed.fnThunks.len()) {
+            var thMut = parsed.typed.fnThunks.asMutSlice()
+            thMut[@cast<usize>(fc.thunkIdx)].fnDeclId = pair.declId
+            thMut[@cast<usize>(fc.thunkIdx)].fnSymIdent = pair.mIdent
+          }
+        }
+      }
+    }
+    ei += 1
+  }
+  *drainedFileExprs = fileExCount
+
+  const startBodyIdx = *drainedBodies
+  const bodyCount = bodies.len()
+  var bi = startBodyIdx
+  while (bi < bodyCount) {
+    const bExCount = bodies.asSlice()[bi].typed.exprs.len()
+    var bei = 0usize
+    while (bei < bExCount) {
+      // Keep only the fields needed after a declaration or body mutation.
+      const cur = &bodies.asSlice()[bi].typed.exprs.asSlice()[bei]
+      const lhs = cur.lhs
+      const span = cur.span
+      if (cur.kind == ExprKind.DeclRef
+        && cur.declKind == DeclKind.Function
+        && (cur.declId & 0xC0000000) == MONO_DECL_FLAG) {
+        const monoIdx = (cur.declId & MONO_DECL_MASK)
+        if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+          const pair = try resolveUnitMonoIdx(a, monoIdx,
+            parsed,
+            declSess,
+            unitMonoDeclIds,
+            unitMonoIdents,
+            idents)
+          var bMut = &mut bodies.asMutSlice()[bi]
+          var exMut = bMut.typed.exprs.asMutSlice()
+          exMut[bei].declId = pair.declId
+          exMut[bei].symIdent = pair.mIdent
+          exMut[bei].declScopeDepth = 0
+          exMut[bei].declLinkage = Linkage.Internal
+          exMut[bei].declKind = DeclKind.Function
+          if (!hasInternalRefIdent(bMut.internalRefs.asSlice(), pair.mIdent)) {
+            try bMut.internalRefs.push(InternalRefRecord { .name = pair.mIdent, .fileDeclId = pair.declId, .span = span })
+            bMut.reconcileFacts.usesInternalLinkage = true
+          }
+        }
+      } else if (cur.kind == ExprKind.DynPack) {
+        const dp = bodies.asSlice()[bi].typed.getDynPack(lhs)
+        if (!dp.isWidenConst && dp.vtableDeclId != NO_DECL) {
+          const vdi = @cast<usize>(dp.vtableDeclId)
+          if (vdi < parsed.typed.decls.len()) {
+            const vd = parsed.typed.decls.asSlice()[vdi]
+            if (!vd.isImported && vd.linkage == Linkage.Internal && vd.name != Ident.NONE) {
+              var bMut = &mut bodies.asMutSlice()[bi]
+              if (!hasInternalRefIdent(bMut.internalRefs.asSlice(), vd.name)) {
+                try bMut.internalRefs.push(InternalRefRecord { .name = vd.name, .fileDeclId = dp.vtableDeclId, .span = span })
+                bMut.reconcileFacts.usesInternalLinkage = true
+              }
+            }
+          }
+        }
+      } else if (cur.kind == ExprKind.FnToClosure) {
+        const fc = bodies.asSlice()[bi].typed.getFnToClosure(lhs)
+        if (fc.isDirectFn && fc.fnDeclId != NO_DECL) {
+          if ((fc.fnDeclId & 0xC0000000) == MONO_DECL_FLAG) {
+            const monoIdx = (fc.fnDeclId & MONO_DECL_MASK)
+            if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+              const pair = try resolveUnitMonoIdx(a, monoIdx,
+                parsed,
+                declSess,
+                unitMonoDeclIds,
+                unitMonoIdents,
+                idents)
+              var bMut = &mut bodies.asMutSlice()[bi]
+              var fcMut = bMut.typed.getMutFnToClosure(lhs)
+              fcMut.fnDeclId = pair.declId
+              fcMut.fnSymIdent = pair.mIdent
+              if (@cast<usize>(fc.thunkIdx) < bMut.typed.fnThunks.len()) {
+                var thMut = bMut.typed.fnThunks.asMutSlice()
+                thMut[@cast<usize>(fc.thunkIdx)].fnDeclId = pair.declId
+                thMut[@cast<usize>(fc.thunkIdx)].fnSymIdent = pair.mIdent
+              }
+              if (!hasInternalRefIdent(bMut.internalRefs.asSlice(), pair.mIdent)) {
+                try bMut.internalRefs.push(InternalRefRecord { .name = pair.mIdent, .fileDeclId = pair.declId, .span = span })
+                bMut.reconcileFacts.usesInternalLinkage = true
+              }
+            }
+          } else {
+            const fdi = @cast<usize>(fc.fnDeclId)
+            if (fdi < parsed.typed.decls.len()) {
+              const fd = parsed.typed.decls.asSlice()[fdi]
+              if (!fd.isImported && fd.linkage == Linkage.Internal && fd.name != Ident.NONE) {
+                var bMut = &mut bodies.asMutSlice()[bi]
+                if (!hasInternalRefIdent(bMut.internalRefs.asSlice(), fd.name)) {
+                  try bMut.internalRefs.push(InternalRefRecord { .name = fd.name, .fileDeclId = fc.fnDeclId, .span = span })
+                  bMut.reconcileFacts.usesInternalLinkage = true
+                }
+              }
+            }
+          }
+        }
+      } else if (cur.kind == ExprKind.EffectRun) {
+        const er = bodies.asSlice()[bi].typed.getEffectRun(lhs)
+        if (er.isDirectCall) {
+          try noteInternalDeclRef(parsed, bodies, bi, er.calleeDeclId, span)
+        }
+      } else if (cur.kind == ExprKind.EffectThunk) {
+        const thIsCall = bodies.asSlice()[bi].typed.getEffectThunk(lhs).kind == EffectThunkKind.FnCall
+        var thCallee = bodies.asSlice()[bi].typed.getEffectThunk(lhs).calleeDeclId
+        if (thIsCall && thCallee != NO_DECL && (thCallee & 0xC0000000) == MONO_DECL_FLAG) {
+          const monoIdx = (thCallee & MONO_DECL_MASK)
+          if (@cast<usize>(monoIdx) < declSess.generics.monoFns.len()) {
+            const pair = try resolveUnitMonoIdx(a, monoIdx,
+              parsed,
+              declSess,
+              unitMonoDeclIds,
+              unitMonoIdents,
+              idents)
+            var bMut = &mut bodies.asMutSlice()[bi]
+            var thMut = bMut.typed.getMutEffectThunk(lhs)
+            thMut.calleeDeclId = pair.declId
+            thMut.calleeSymIdent = pair.mIdent
+            thCallee = pair.declId
+          }
+        }
+        if (thIsCall) {
+          try noteInternalDeclRef(parsed, bodies, bi, thCallee, span)
+        }
+      } else if (cur.kind == ExprKind.AmbientCall) {
+        const ac = bodies.asSlice()[bi].typed.getAmbientCall(lhs)
+        try noteInternalDeclRef(parsed, bodies, bi, ac.defaultDeclId, span)
+        try noteInternalDeclRef(parsed, bodies, bi, ac.slotDeclId, span)
+      }
+      bei += 1
+    }
+    bi += 1
+  }
+
+  // A concrete generic type may occur only behind a borrow or pointer. Materialize its
+  // destructor body only when required by the drop glue emitted for a parsed body.
+  // Keep these roots in sync with lower_ssa.synth.lowerDropGlueFunctions.
+  // Note `InternalRefRecord` edges from each newly parsed body to any `silk_mono__*__Drop__drop__*`
+  // functions reachable from its dropped values so `Reconcile` and `BodyCache` preserve internal drop fns.
+  const types = &declSess.types
+  bi = startBodyIdx
+  while (bi < bodyCount) {
+    var seenDropTags = Vec<u32>.new(a)
+    const sp0 = Span.empty()
+    const hasDrops = bodies.asSlice()[bi].dropPlan.hasAnyDrops
+    if (hasDrops) {
+      const lLen = bodies.asSlice()[bi].localDecls.len()
+      var li = 0usize
+      while (li < lLen) {
+        const lTy = bodies.asSlice()[bi].localDecls.asSlice()[li].ty
+        if (types.hasDrop(lTy)) {
+          try noteDropMonoRefsInType(a, lTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+        }
+        li += 1
+      }
+      const oLen = bodies.asSlice()[bi].dropPlan.overwriteDrops.len()
+      var oi = 0usize
+      while (oi < oLen) {
+        const owExId = bodies.asSlice()[bi].dropPlan.overwriteDrops.asSlice()[oi].exprId
+        if (owExId != NO_EXPR) {
+          const ex = bodies.asSlice()[bi].typed.getExpr(owExId)
+          if (ex.lhs != NO_EXPR) {
+            const lhsTy = bodies.asSlice()[bi].typed.getExpr(ex.lhs).ty
+            if (types.hasDrop(lhsTy)) {
+              try noteDropMonoRefsInType(a, lhsTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+            }
+          }
+        }
+        oi += 1
+      }
+      const tLen = bodies.asSlice()[bi].dropPlan.tempDropExprs.len()
+      var ti = 0usize
+      while (ti < tLen) {
+        const tdExId = bodies.asSlice()[bi].dropPlan.tempDropExprs.asSlice()[ti].exprId
+        if (tdExId != NO_EXPR) {
+          const tTy = bodies.asSlice()[bi].typed.getExpr(tdExId).ty
+          if (types.hasDrop(tTy)) {
+            try noteDropMonoRefsInType(a, tTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+          }
+        }
+        ti += 1
+      }
+    }
+    const eLen = bodies.asSlice()[bi].typed.exprs.len()
+    if (!bodies.asSlice()[bi].typed.tryExprs.isEmpty()) {
+      // A returning aggregate may unwind initialized members without a
+      // local drop plan when a subsequent field propagates an error.
+      const inits = bodies.asSlice()[bi].typed.inits.asSlice()
+      for (var j: usize = 0; j < inits.len; j++) {
+        const init = inits[j]
+        if (init.kind == InitKind.Aggregate && init.itemsLen > 1 && types.hasDrop(init.ty)) {
+          try noteDropMonoRefsInType(a, init.ty, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+        }
+      }
+    }
+    var ei2 = 0usize
+    while (ei2 < eLen) {
+      const ex = &bodies.asSlice()[bi].typed.exprs.asSlice()[ei2]
+      // A borrowed place does not need a destructor just because it appears
+      // in an expression. Locals, overwrites, planned temporaries and match
+      // scrutinees have their own roots. Keep discarded rvalues and explicit drops.
+      if (ex.kind == ExprKind.DropInPlace && ex.lhs != NO_EXPR) {
+        var targetTy = TypeId.invalid()
+        if (ex.extra != 0 && ex.extra != ~0u32) {
+          const cand = TypeId { .index = ex.extra }
+          if (cand.isValid() && types.hasDrop(cand)) {
+            targetTy = cand
+          }
+        }
+        if (!targetTy.isValid()) {
+          const ptrTy = types.unbrandValue(bodies.asSlice()[bi].typed.getExpr(ex.lhs).ty)
+          const pn = types.node(ptrTy)
+          if (pn.kind == TypeKind.Pointer || pn.kind == TypeKind.Ref) {
+            targetTy = pn.inner
+          }
+        }
+        if (targetTy.isValid() && types.hasDrop(targetTy)) {
+          try noteDropMonoRefsInType(a, targetTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, ex.span, 0)
+        }
+      } else if (hasDrops && !ex.isLvalue && types.hasDrop(ex.ty)) {
+        try noteDropMonoRefsInType(a, ex.ty, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, ex.span, 0)
+      }
+      ei2 += 1
+    }
+    const sLen = bodies.asSlice()[bi].typed.stmtExprNodes.len()
+    var si = 0usize
+    while (si < sLen) {
+      const sn = bodies.asSlice()[bi].typed.stmtExprNodes.asSlice()[si]
+      if (sn.kind == StmtExprNodeKind.LocalDecl && types.hasDrop(sn.localTy)) {
+        try noteDropMonoRefsInType(a, sn.localTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      si += 1
+    }
+    const mLen = bodies.asSlice()[bi].typed.matchBindings.len()
+    var mbi = 0usize
+    while (mbi < mLen) {
+      const mTy = bodies.asSlice()[bi].typed.matchBindings.asSlice()[mbi].ty
+      if (types.hasDrop(mTy)) {
+        try noteDropMonoRefsInType(a, mTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      mbi += 1
+    }
+    const meLen = bodies.asSlice()[bi].typed.matchExprs.len()
+    var mei = 0usize
+    while (mei < meLen) {
+      const mTy = bodies.asSlice()[bi].typed.matchExprs.asSlice()[mei].scrutineeTy
+      if (!types.isRef(mTy) && types.hasDrop(mTy)) {
+        try noteDropMonoRefsInType(a, mTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      mei += 1
+    }
+    const lamLen = bodies.asSlice()[bi].typed.lambdas.len()
+    var lmi = 0usize
+    while (lmi < lamLen) {
+      const envTy = bodies.asSlice()[bi].typed.lambdas.asSlice()[lmi].envTy
+      if (envTy.isValid() && types.hasDrop(envTy)) {
+        try noteDropMonoRefsInType(a, envTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      const pLen = bodies.asSlice()[bi].typed.lambdas.asSlice()[lmi].params.len()
+      var pi = 0usize
+      while (pi < pLen) {
+        const pTy = bodies.asSlice()[bi].typed.lambdas.asSlice()[lmi].params.asSlice()[pi].ty
+        if (types.hasDrop(pTy)) {
+          try noteDropMonoRefsInType(a, pTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+        }
+        pi += 1
+      }
+      lmi += 1
+    }
+    const thLen = bodies.asSlice()[bi].typed.effectThunks.len()
+    var thi = 0usize
+    while (thi < thLen) {
+      const envTy = bodies.asSlice()[bi].typed.effectThunks.asSlice()[thi].envTy
+      if (envTy.isValid() && types.hasDrop(envTy)) {
+        try noteDropMonoRefsInType(a, envTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      thi += 1
+    }
+    const ecLen = bodies.asSlice()[bi].typed.effectCombs.len()
+    var eci = 0usize
+    while (eci < ecLen) {
+      const envTy = bodies.asSlice()[bi].typed.effectCombs.asSlice()[eci].envTy
+      const argTy = bodies.asSlice()[bi].typed.effectCombs.asSlice()[eci].argTy
+      if (envTy.isValid() && types.hasDrop(envTy)) {
+        try noteDropMonoRefsInType(a, envTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      if (argTy.isValid() && types.hasDrop(argTy)) {
+        try noteDropMonoRefsInType(a, argTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      eci += 1
+    }
+    const hcLen = bodies.asSlice()[bi].typed.heapClosureAllocs.len()
+    var hci = 0usize
+    while (hci < hcLen) {
+      const envTy = bodies.asSlice()[bi].typed.heapClosureAllocs.asSlice()[hci].envTy
+      if (envTy.isValid() && types.hasDrop(envTy)) {
+        try noteDropMonoRefsInType(a, envTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0)
+      }
+      hci += 1
+    }
+    bi += 1
+  }
+  *drainedBodies = bodyCount
+  return .Ok(true)
+}
+
+pub fn monoBodyCacheHitMissingDecl(
+  bodyCache: &BodyCacheStore,
+  entryIdx: u32,
+  scope: &ScopeTable,
+  idents: &IdentTable) -> bool {
+  const tmpl = bodyCache.templateAt(entryIdx)
+  const irefs = tmpl.internalRefs.asSlice()
+  var i = 0usize
+  while (i < irefs.len) {
+    const refBytes = irefs[i].asBytes()
+    if (startsWith(refBytes, "silk_mono__")) {
+      match IdentTable.lookup(idents, refBytes) {
+        .None => { return true },
+        .Some(id) => {
+          if (match scope.peekFileOrdinary(id) { .None => true, .Some(_) => false }) {
+            return true
+          }
+        },
+      }
+    }
+    i += 1
+  }
+  return false
+}

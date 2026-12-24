@@ -1,0 +1,2308 @@
+//! Transitive identical code folding (ICF) with address-significance preservation (`§6.2` item 11,
+//! `§4.4`) across Silk Bitcode `SLKF` fragments, x86-64 [`X86Fragment`], AArch64
+//! [`AArch64Fragment`], and WebAssembly [`WasmFragment`] streams (`backend.fragment_icf`).
+//!
+//! # When to use
+//! - Call [`foldBitcode`] across content-named LLVM Bitcode fragments before writing a monolithic
+//!   module or assembling codegen units, then rewrite surviving fragments via
+//!   [`appendRewrittenBitcode`] or emit per-unit `SLKA` alias tables via [`unitAliasFragment`].
+//! - Call [`foldX86Fragment`], [`foldAArch64Fragment`], or [`foldWasmFragment`] on a decoded
+//!   direct-backend fragment before linking or incremental patching.
+//!
+//! # Details
+//! Every pass iterates to a fixed point (up to 8 rounds), canonicalizing self-references and
+//! cross-references through the current equivalence map so callers whose callees folded in an
+//! earlier round fold transitively in subsequent rounds.
+//!
+//! **Address-significance (`§4.4`, ISO C 6.5.10):** any symbol marked address-significant (via
+//! `FragmentRef.addressSignificant` or [`AddressSignificance`]) is excluded completely from ICF:
+//! it is never folded away and no other function is folded into it, preserving distinct function
+//! pointer addresses. Retained non-address-significant Bitcode roots are never folded away, while
+//! identical non-retained duplicates fold into them.
+import backend.aarch64_object {
+  Fragment as AArch64Fragment,
+  Function as AArch64Function,
+  Object as AArch64ObjectEntry,
+  Pointer as AArch64Pointer,
+  Relocation as AArch64Relocation,
+  RelocationKind as AArch64RelocationKind,
+  RodataJumpEntry as AArch64RodataJump,
+  UnwindInfo as AArch64UnwindInfo,
+}
+import backend.bitcode as Bitcode
+import backend.wasm_module as wasm_module
+import backend.wasm_object {
+  Fragment as WasmFragment,
+  Function as WasmFunction,
+  Object as WasmObjectEntry,
+  Pointer as WasmPointer,
+  Relocation as WasmRelocation,
+  RelocationKind as WasmRelocationKind,
+  Translated as WasmTranslated,
+  signature as wasmSignature,
+}
+import backend.x86_object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Object as X86ObjectEntry,
+  Pointer as X86Pointer,
+  Relocation as X86Relocation,
+  RelocationKind as X86RelocationKind,
+  RodataJumpEntry as X86RodataJump,
+}
+import backend.x86_unwind { UnwindInfo as X86UnwindInfo }
+import semantic.intern_index { InternIndex, NO_ENTRY, combineHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU32Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace, swap }
+test import std.testing { expectEqual, expectFalse, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+const SELF_REF_HASH_TAG: u64 = 0x5E1F5E1Fu64
+const MAX_ICF_ROUNDS: usize = 8
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false
+  }
+  var at: usize = 0
+  while (at < left.len) {
+    if (left[at] != right[at]) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+/// Indexed set of symbols whose runtime address is significant (for example C functions whose
+/// address is taken for function-pointer comparison per ISO C 6.5.10 / `§4.4`).
+///
+/// Any function named in an [`AddressSignificance`] set is excluded from ICF: it is never folded
+/// away and no other function is folded into it.
+pub owned struct AddressSignificance {
+  _alloc: AllocRef,
+  symbols: Vec<ByteBuf>,
+  lookup: InternIndex,
+}
+
+impl AddressSignificance {
+  /// An empty set: no function is marked address-significant.
+  pub fn none(a: AllocRef) -> AddressSignificance {
+    var res: AddressSignificance = {
+      ._alloc = a,
+      .symbols = Vec<ByteBuf>.new(a),
+      .lookup = InternIndex.new(a),
+    }
+    return res
+  }
+
+  /// Whether no symbols are marked address-significant.
+  pub fn isEmpty(self: &Self) -> bool {
+    return self.symbols.len() == 0
+  }
+
+  /// Marks `symbol` as address-significant.
+  pub fn add(self: &mut Self, symbol: &[u8]) -> Result<bool, AllocError> {
+    if (self.contains(symbol)) {
+      return .Ok(true)
+    }
+    const h = InternIndex.hashBytes(0u64, symbol)
+    var copied = try ByteBuf.fromSlice(self._alloc, symbol)
+    try self.symbols.reserve(1)
+    _ = try self.lookup.record(h)
+    try self.symbols.push(copied)
+    return .Ok(true)
+  }
+
+  /// Whether `symbol` is marked address-significant.
+  pub fn contains(self: &Self, symbol: &[u8]) -> bool {
+    if (self.isEmpty()) {
+      return false
+    }
+    const items = self.symbols.asSlice()
+    var probe = self.lookup.first(InternIndex.hashBytes(0u64, symbol))
+    while (probe != NO_ENTRY) {
+      if (sameBytes(items[probe].asBytes(), symbol)) {
+        return true
+      }
+      probe = self.lookup.after(probe)
+    }
+    return false
+  }
+}
+
+/// One candidate Bitcode fragment for [`foldBitcode`].
+pub struct FragmentRef<'a> {
+  /// Link symbol name of the definition represented by `bytes`.
+  pub symbol: &'a [u8],
+  /// Serialized `SLKF` fragment bytes.
+  pub bytes: &'a [u8],
+  /// When true, this fragment must be kept (it may still act as a canonical target for non-retained
+  /// duplicates unless `addressSignificant` is also true).
+  pub retained: bool,
+  /// When true, this function's address is significant (e.g. taken by a C function pointer) and
+  /// it must never be folded with any other function (ISO C 6.5.10, `§4.4`).
+  pub addressSignificant: bool,
+}
+
+/// Result of folding a list of Bitcode fragments.
+pub owned struct FoldResult {
+  /// Parallel to the input `FragmentRef` slice: true when that fragment is kept, false when folded.
+  pub kept: Vec<bool>,
+  aliasFrom: Vec<ByteBuf>,
+  aliasTo: Vec<ByteBuf>,
+  aliasLookup: InternIndex,
+  /// Number of fragments folded away.
+  pub foldedCount: usize,
+}
+
+impl FoldResult {
+  /// An empty fold result that keeps every definition unchanged.
+  pub fn empty(a: AllocRef) -> FoldResult {
+    var res: FoldResult = {
+      .kept = Vec<bool>.new(a),
+      .aliasFrom = Vec<ByteBuf>.new(a),
+      .aliasTo = Vec<ByteBuf>.new(a),
+      .aliasLookup = InternIndex.new(a),
+      .foldedCount = 0,
+    }
+    return res
+  }
+
+  /// Returns the canonical symbol name for `symbol`, or `symbol` itself when it was not folded.
+  pub fn resolve<'a>(self: &'a Self, symbol: &'a [u8]) -> &'a [u8] {
+    if (self.foldedCount == 0) {
+      return symbol
+    }
+    const froms = self.aliasFrom.asSlice()
+    const tos = self.aliasTo.asSlice()
+    var probe = self.aliasLookup.first(InternIndex.hashBytes(0u64, symbol))
+    while (probe != NO_ENTRY) {
+      if (sameBytes(froms[probe].asBytes(), symbol)) {
+        return tos[probe].asBytes()
+      }
+      probe = self.aliasLookup.after(probe)
+    }
+    return symbol
+  }
+}
+
+fn sliceU8<'a>(s: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+  if (len == 0) {
+    var empty: &'a [u8] = { .ptr = nullptr, .len = 0 }
+    return empty
+  }
+  return s[start..(start + len)]
+}
+
+// Compact in original order. Moved-out slots hold discarded functions
+// until truncate drops them, keeping ownership valid throughout.
+fn retainFunctions<T>(functions: &mut Vec<T>, keep: &[bool]) {
+  var dest: usize = 0
+  var items = functions.asMutSlice()
+  for (var i: usize = 0; i < items.len; i++) {
+    if (!keep[i]) { continue }
+    if (i != dest) {
+      // dest < i < items.len, so the two elements are disjoint.
+      unsafe { swap<T>(&mut *(items.ptr + dest), &mut *(items.ptr + i)) }
+    }
+    dest++
+  }
+  functions.truncate(dest)
+}
+
+fn isSlkf(bytes: &[u8], at: usize) -> bool {
+  return at + 8 <= bytes.len && bytes[at] == 83 && bytes[at + 1] == 76 && bytes[at + 2] == 75
+    && bytes[at + 3] == 70
+}
+
+fn takeVarint(bytes: &[u8], at: &mut usize) -> u64 {
+  var value: u64 = 0
+  var shift: u32 = 0
+  while (true) {
+    const byte = @cast<u64>(bytes[*at])
+    *at = *at + 1
+    value = value | ((byte & 127u64) << shift)
+    if (byte < 128u64) {
+      return value
+    }
+    shift = shift + 7
+  }
+  return value
+}
+
+fn putVarint(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  var rest = value
+  while (rest >= 128u64) {
+    try out.push(@cast<u8>((rest & 127u64) | 128u64))
+    rest = rest >> 7
+  }
+  return out.push(@cast<u8>(rest))
+}
+
+fn hasFlag(flags: u64, bit: u64) -> bool {
+  return (flags & bit) != 0u64
+}
+
+fn rewriteSymbolInPlace(
+  a: AllocRef,
+  slot: &mut ByteBuf,
+  fold: &FoldResult,
+) -> Result<bool, AllocError> {
+  var replacement: Option<ByteBuf> = .None
+  {
+    const raw = slot.asBytes()
+    const resolved = fold.resolve(raw)
+    if (!sameBytes(raw, resolved)) {
+      replacement = .Some(try ByteBuf.fromSlice(a, resolved))
+    }
+  }
+  if let .Some(next) = replacement {
+    var oldSym = replace<ByteBuf>(slot, next)
+    _ = &oldSym
+  }
+  return .Ok(true)
+}
+
+fn compressCanonical(canonical: &mut [usize]) {
+  var at: usize = 0
+  while (at < canonical.len) {
+    var root = canonical[at]
+    while (root != canonical[root]) {
+      root = canonical[root]
+    }
+    canonical[at] = root
+    at = at + 1
+  }
+}
+
+// ============================================================================
+// 1. LLVM Bitcode `SLKF` / `SLKA` Transitive ICF
+// ============================================================================
+struct ParsedGlobal {
+  nameStart: usize,
+  nameLen: usize,
+  metaStart: usize,
+  metaLen: usize,
+}
+
+struct ParsedFragment {
+  eligible: bool,
+  globalStart: usize,
+  globalCount: usize,
+  tailStart: usize,
+  tailHash: u64,
+}
+
+fn findBitcodeSymbol<'a>(
+  items: &[FragmentRef<'a>],
+  symLookup: &InternIndex,
+  name: &[u8],
+) -> usize {
+  var probe = symLookup.first(InternIndex.hashBytes(0u64, name))
+  while (probe != NO_ENTRY) {
+    if (sameBytes(items[probe].symbol, name)) {
+      return probe
+    }
+    probe = symLookup.after(probe)
+  }
+  return NO_ENTRY
+}
+
+fn parseBitcodeFragment<'a>(
+  item: FragmentRef<'a>,
+  globals: &mut Vec<ParsedGlobal>,
+) -> Result<ParsedFragment, AllocError> {
+  const bytes = item.bytes
+  if (item.addressSignificant
+    || !Bitcode.isContentSymbol(item.symbol)
+    || !isSlkf(bytes, 0)
+    || Bitcode.fragmentEnd(bytes, 0) != bytes.len) {
+    return .Ok(ParsedFragment {
+      .eligible = false,
+      .globalStart = 0,
+      .globalCount = 0,
+      .tailStart = 0,
+      .tailHash = 0u64,
+    })
+  }
+  var cursor: usize = 8
+  const count = @cast<usize>(takeVarint(bytes, &mut cursor))
+  const globalStart = globals.len()
+  var definedCount: usize = 0
+  var definedSelfFunc = false
+  var gi: usize = 0
+  while (gi < count) {
+    const nameLen = @cast<usize>(takeVarint(bytes, &mut cursor))
+    const nameStart = cursor
+    cursor = cursor + nameLen
+    const metaStart = cursor
+    const flags = takeVarint(bytes, &mut cursor)
+    var skip: usize = 0
+    while (skip < 9) {
+      _ = takeVarint(bytes, &mut cursor)
+      skip = skip + 1
+    }
+    const metaLen = cursor - metaStart
+    if (hasFlag(flags, Bitcode.flagDefined())) {
+      definedCount = definedCount + 1
+      if (hasFlag(flags, Bitcode.flagFunction())
+        && sameBytes(sliceU8(bytes, nameStart, nameLen), item.symbol)) {
+        definedSelfFunc = true
+      }
+    }
+    try globals.push(ParsedGlobal {
+      .nameStart = nameStart,
+      .nameLen = nameLen,
+      .metaStart = metaStart,
+      .metaLen = metaLen,
+    })
+    gi = gi + 1
+  }
+  if (definedCount != 1 || !definedSelfFunc) {
+    return .Ok(ParsedFragment {
+      .eligible = false,
+      .globalStart = globalStart,
+      .globalCount = count,
+      .tailStart = cursor,
+      .tailHash = 0u64,
+    })
+  }
+  const tailHash = InternIndex.hashBytes(1u64, sliceU8(bytes, cursor, bytes.len - cursor))
+  return .Ok(ParsedFragment {
+    .eligible = true,
+    .globalStart = globalStart,
+    .globalCount = count,
+    .tailStart = cursor,
+    .tailHash = tailHash,
+  })
+}
+
+fn bitcodeRoundHash<'a>(
+  items: &[FragmentRef<'a>],
+  parsed: &[ParsedFragment],
+  globals: &[ParsedGlobal],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  const meta = parsed[index]
+  const bytes = items[index].bytes
+  const selfSym = items[index].symbol
+  var h = combineHash(meta.tailHash, @cast<u64>(meta.globalCount))
+  var gi: usize = 0
+  while (gi < meta.globalCount) {
+    const g = globals[meta.globalStart + gi]
+    const raw = sliceU8(bytes, g.nameStart, g.nameLen)
+    h = InternIndex.hashBytes(h, sliceU8(bytes, g.metaStart, g.metaLen))
+    if (sameBytes(raw, selfSym)) {
+      h = combineHash(h, SELF_REF_HASH_TAG)
+    } else {
+      const targetIdx = findBitcodeSymbol(items, symLookup, raw)
+      const resolved = (targetIdx != NO_ENTRY) ? items[canonical[targetIdx]].symbol : raw
+      h = combineHash(h, InternIndex.hashBytes(3u64, resolved))
+    }
+    gi = gi + 1
+  }
+  return h
+}
+
+fn bitcodeExactMatch<'a>(
+  items: &[FragmentRef<'a>],
+  parsed: &[ParsedFragment],
+  globals: &[ParsedGlobal],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  const pa = parsed[left]
+  const pb = parsed[right]
+  if (pa.tailHash != pb.tailHash || pa.globalCount != pb.globalCount) {
+    return false
+  }
+  const bytesA = items[left].bytes
+  const bytesB = items[right].bytes
+  const tailA = sliceU8(bytesA, pa.tailStart, bytesA.len - pa.tailStart)
+  const tailB = sliceU8(bytesB, pb.tailStart, bytesB.len - pb.tailStart)
+  if (!sameBytes(tailA, tailB)) {
+    return false
+  }
+  const selfA = items[left].symbol
+  const selfB = items[right].symbol
+  var gi: usize = 0
+  while (gi < pa.globalCount) {
+    const ga = globals[pa.globalStart + gi]
+    const gb = globals[pb.globalStart + gi]
+    const metaA = sliceU8(bytesA, ga.metaStart, ga.metaLen)
+    const metaB = sliceU8(bytesB, gb.metaStart, gb.metaLen)
+    if (!sameBytes(metaA, metaB)) {
+      return false
+    }
+    const rawA = sliceU8(bytesA, ga.nameStart, ga.nameLen)
+    const rawB = sliceU8(bytesB, gb.nameStart, gb.nameLen)
+    const isSelfA = sameBytes(rawA, selfA)
+    const isSelfB = sameBytes(rawB, selfB)
+    if (isSelfA != isSelfB) {
+      return false
+    }
+    if (!isSelfA) {
+      const idxA = findBitcodeSymbol(items, symLookup, rawA)
+      const idxB = findBitcodeSymbol(items, symLookup, rawB)
+      const nameA = (idxA != NO_ENTRY) ? items[canonical[idxA]].symbol : rawA
+      const nameB = (idxB != NO_ENTRY) ? items[canonical[idxB]].symbol : rawB
+      if (!sameBytes(nameA, nameB)) {
+        return false
+      }
+    }
+    gi = gi + 1
+  }
+  return true
+}
+
+/// Transitively folds identical content-named `SLKF` Bitcode fragments.
+///
+/// Address-significant fragments (`FragmentRef.addressSignificant == true`) are never folded away
+/// and never receive folded duplicates. Retained non-address-significant fragments are never
+/// folded away, while identical non-retained duplicates fold into them first.
+pub fn foldBitcode<'a>(a: AllocRef, items: &[FragmentRef<'a>]) -> Result<FoldResult, AllocError> {
+  const count = items.len
+  if (count < 2) {
+    return .Ok(FoldResult.empty(a))
+  }
+  var symLookup = try InternIndex.withCapacity(a, count)
+  var canonical = try Vec<usize>.withCapacity(a, count)
+  var kept = try Vec<bool>.withCapacity(a, count)
+  var parsed = try Vec<ParsedFragment>.withCapacity(a, count)
+  var globals = Vec<ParsedGlobal>.new(a)
+  try kept.pushRepeated(true, count)
+  var at: usize = 0
+  while (at < count) {
+    _ = try symLookup.record(InternIndex.hashBytes(0u64, items[at].symbol))
+    try canonical.push(at)
+    const pf = try parseBitcodeFragment(items[at], &mut globals)
+    try parsed.push(pf)
+    at = at + 1
+  }
+  const parsedSlice = parsed.asSlice()
+  const globalsSlice = globals.asSlice()
+  var totalFolded: usize = 0
+  var round: usize = 0
+  while (round < MAX_ICF_ROUNDS) {
+    var merged: usize = 0
+    var bucket = InternIndex.new(a)
+    var bucketItems = Vec<usize>.new(a)
+    // Seed retained (non-address-significant) roots first so duplicates fold into them.
+    at = 0
+    while (at < count) {
+      if (items[at].retained && !items[at].addressSignificant && kept.asSlice()[at]
+        && parsedSlice[at].eligible) {
+        const h = bitcodeRoundHash(
+          items,
+          parsedSlice,
+          globalsSlice,
+          &symLookup,
+          canonical.asSlice(),
+          at
+        )
+        _ = try bucket.record(h)
+        try bucketItems.push(at)
+      }
+      at = at + 1
+    }
+    at = 0
+    while (at < count) {
+      if (!items[at].retained && !items[at].addressSignificant && kept.asSlice()[at]
+        && parsedSlice[at].eligible) {
+        const h = bitcodeRoundHash(
+          items,
+          parsedSlice,
+          globalsSlice,
+          &symLookup,
+          canonical.asSlice(),
+          at
+        )
+        var matched = NO_ENTRY
+        var probe = bucket.first(h)
+        {
+          const cands = bucketItems.asSlice()
+          while (probe != NO_ENTRY) {
+            const cand = cands[probe]
+            if (bitcodeExactMatch(
+              items,
+              parsedSlice,
+              globalsSlice,
+              &symLookup,
+              canonical.asSlice(),
+              cand,
+              at
+              )) {
+              matched = cand
+              break
+            }
+            probe = bucket.after(probe)
+          }
+        }
+        if (matched != NO_ENTRY) {
+          const target = canonical.asSlice()[matched]
+          canonical.asMutSlice()[at] = target
+          kept.asMutSlice()[at] = false
+          merged = merged + 1
+          totalFolded = totalFolded + 1
+        } else {
+          _ = try bucket.record(h)
+          try bucketItems.push(at)
+        }
+      }
+      at = at + 1
+    }
+    if (merged == 0) {
+      break
+    }
+    compressCanonical(canonical.asMutSlice())
+    round = round + 1
+  }
+  if (totalFolded == 0) {
+    return .Ok(FoldResult.empty(a))
+  }
+  var aliasFrom = try Vec<ByteBuf>.withCapacity(a, totalFolded)
+  var aliasTo = try Vec<ByteBuf>.withCapacity(a, totalFolded)
+  var aliasLookup = try InternIndex.withCapacity(a, totalFolded)
+  at = 0
+  while (at < count) {
+    if (!kept.asSlice()[at]) {
+      const from = items[at].symbol
+      const to = items[canonical.asSlice()[at]].symbol
+      _ = try aliasLookup.record(InternIndex.hashBytes(0u64, from))
+      try aliasFrom.push(try ByteBuf.fromSlice(a, from))
+      try aliasTo.push(try ByteBuf.fromSlice(a, to))
+    }
+    at = at + 1
+  }
+  var res: FoldResult = {
+    .kept = kept,
+    .aliasFrom = aliasFrom,
+    .aliasTo = aliasTo,
+    .aliasLookup = aliasLookup,
+    .foldedCount = totalFolded,
+  }
+  return .Ok(res)
+}
+
+/// Appends `bytes` (one or more Bitcode fragments) to `output`, rewriting any global symbol
+/// references aliased by `fold` to their canonical names.
+pub fn appendRewrittenBitcode(
+  a: AllocRef,
+  output: &mut ByteBuf,
+  bytes: &[u8],
+  fold: &FoldResult,
+) -> Result<bool, AllocError> {
+  if (fold.foldedCount == 0 || bytes.len == 0) {
+    return output.pushBytes(bytes)
+  }
+  var at: usize = 0
+  while (at < bytes.len) {
+    if (!isSlkf(bytes, at)) {
+      const end = Bitcode.isAliasFragment(bytes, at) ? Bitcode.fragmentEnd(bytes, at) : bytes.len
+      try output.pushBytes(sliceU8(bytes, at, end - at))
+      at = end
+      continue
+    }
+    const end = Bitcode.fragmentEnd(bytes, at)
+    var cursor = at + 8
+    const globals = @cast<usize>(takeVarint(bytes, &mut cursor))
+    var changed = false
+    var gi: usize = 0
+    while (gi < globals) {
+      const nameLen = @cast<usize>(takeVarint(bytes, &mut cursor))
+      const raw = sliceU8(bytes, cursor, nameLen)
+      cursor = cursor + nameLen
+      if (!sameBytes(raw, fold.resolve(raw))) {
+        changed = true
+      }
+      var skip: usize = 0
+      while (skip < 10) {
+        _ = takeVarint(bytes, &mut cursor)
+        skip = skip + 1
+      }
+      gi = gi + 1
+    }
+    if (!changed) {
+      try output.pushBytes(sliceU8(bytes, at, end - at))
+      at = end
+      continue
+    }
+    const tailStart = cursor
+    var rebuilt = try ByteBuf.withCapacity(a, end - at)
+    try rebuilt.pushStr("SLKF")
+    try rebuilt.pushRepeated(0, 4)
+    try putVarint(&mut rebuilt, @cast<u64>(globals))
+    cursor = at + 8
+    _ = takeVarint(bytes, &mut cursor)
+    gi = 0
+    while (gi < globals) {
+      const nameLen = @cast<usize>(takeVarint(bytes, &mut cursor))
+      const raw = sliceU8(bytes, cursor, nameLen)
+      cursor = cursor + nameLen
+      const resolved = fold.resolve(raw)
+      try putVarint(&mut rebuilt, @cast<u64>(resolved.len))
+      try rebuilt.pushBytes(resolved)
+      const metaStart = cursor
+      var skip: usize = 0
+      while (skip < 10) {
+        _ = takeVarint(bytes, &mut cursor)
+        skip = skip + 1
+      }
+      try rebuilt.pushBytes(sliceU8(bytes, metaStart, cursor - metaStart))
+      gi = gi + 1
+    }
+    try rebuilt.pushBytes(sliceU8(bytes, tailStart, end - tailStart))
+    const payloadLen = @cast<u32>(rebuilt.len() - 8)
+    writeU32Le(rebuilt.asMutBytes(), 4, payloadLen)
+    try output.pushBytes(rebuilt.asBytes())
+    at = end
+  }
+  return .Ok(true)
+}
+
+/// Builds a compact `SLKA` alias fragment containing only the symbol aliases from `fold`
+/// referenced by `SLKF` fragments in `unitBytes`, or an empty [`ByteBuf`] if none apply.
+pub fn unitAliasFragment(
+  a: AllocRef,
+  unitBytes: &[u8],
+  fold: &FoldResult,
+) -> Result<ByteBuf, AllocError> {
+  if (fold.foldedCount == 0 || unitBytes.len == 0) {
+    return .Ok(ByteBuf.new(a))
+  }
+  var froms = Vec<ByteBuf>.new(a)
+  var tos = Vec<ByteBuf>.new(a)
+  var seen = InternIndex.new(a)
+  var at: usize = 0
+  while (at < unitBytes.len) {
+    if (!isSlkf(unitBytes, at)) {
+      if (Bitcode.isAliasFragment(unitBytes, at)) {
+        at = Bitcode.fragmentEnd(unitBytes, at)
+        continue
+      }
+      break
+    }
+    const end = Bitcode.fragmentEnd(unitBytes, at)
+    var cursor = at + 8
+    const globals = @cast<usize>(takeVarint(unitBytes, &mut cursor))
+    var gi: usize = 0
+    while (gi < globals) {
+      const nameLen = @cast<usize>(takeVarint(unitBytes, &mut cursor))
+      const raw = sliceU8(unitBytes, cursor, nameLen)
+      cursor = cursor + nameLen
+      const resolved = fold.resolve(raw)
+      if (!sameBytes(raw, resolved)) {
+        const h = InternIndex.hashBytes(0u64, raw)
+        var found = false
+        {
+          const fromSlice = froms.asSlice()
+          var probe = seen.first(h)
+          while (probe != NO_ENTRY) {
+            if (sameBytes(fromSlice[probe].asBytes(), raw)) {
+              found = true
+              break
+            }
+            probe = seen.after(probe)
+          }
+        }
+        if (!found) {
+          _ = try seen.record(h)
+          try froms.push(try ByteBuf.fromSlice(a, raw))
+          try tos.push(try ByteBuf.fromSlice(a, resolved))
+        }
+      }
+      var skip: usize = 0
+      while (skip < 10) {
+        _ = takeVarint(unitBytes, &mut cursor)
+        skip = skip + 1
+      }
+      gi = gi + 1
+    }
+    at = end
+  }
+  if (froms.len() == 0) {
+    return .Ok(ByteBuf.new(a))
+  }
+  return Bitcode.aliasFragment(a, froms.asSlice(), tos.asSlice())
+}
+
+// ============================================================================
+// 2. x86-64 ELF Fragment Transitive ICF
+// ============================================================================
+fn relocKindTag(kind: X86RelocationKind) -> u64 {
+  return match kind {
+    X86RelocationKind.Pc32 => 0u64,
+    X86RelocationKind.Plt32 => 1u64,
+    X86RelocationKind.Abs64 => 2u64,
+    X86RelocationKind.GotPcRel => 3u64,
+    X86RelocationKind.GotTpOff => 4u64,
+    X86RelocationKind.LocalRodataPc32 => 5u64,
+  }
+}
+
+fn findX86Symbol(functions: &[X86Function], symLookup: &InternIndex, name: &[u8]) -> usize {
+  var probe = symLookup.first(InternIndex.hashBytes(0u64, name))
+  while (probe != NO_ENTRY) {
+    if (functions[probe].symbol.eqStr(name)) {
+      return probe
+    }
+    probe = symLookup.after(probe)
+  }
+  return NO_ENTRY
+}
+
+/// Discard unreachable function bodies from a closed, hosted executable before
+/// placing code, local rodata and unwind records. All data objects survive, so
+/// their pointer targets root callbacks, vtables and test-runner entries.
+/// `marked` initially roots the functions, in the merged order, that must stay without callers.
+pub fn pruneX86Executable(a: AllocRef, fragment: &mut X86Fragment, marked: &mut [bool]) -> Result<bool, AllocError> {
+  const count = fragment.functions.len()
+  if (count < 2 || marked.len != count) { return .Ok(false) }
+  var lookup = try InternIndex.withCapacity(a, count)
+  var work = try Vec<usize>.withCapacity(a, count)
+  {
+    const funcs = fragment.functions.asSlice()
+    var foundMain = false
+    for (var i: usize = 0; i < count; i++) {
+      const f = &funcs[i]
+      const name = f.symbol.asBytes()
+      // Leave ambiguous definitions to the linker.
+      const hash = InternIndex.hashBytes(0u64, name)
+      if (lookup.first(hash) != NO_ENTRY && findX86Symbol(funcs, &lookup, name) != NO_ENTRY) { return .Ok(false) }
+      _ = try lookup.record(hash)
+      const entry = sameBytes(name, "main")
+      if (entry) { foundMain = true }
+      if (entry || marked[i]) {
+        marked[i] = true
+        try work.push(i)
+      }
+    }
+    if (!foundMain) { return .Ok(false) }
+    const objs = fragment.objects.asSlice()
+    for (var i: usize = 0; i < objs.len; i++) {
+      if (objs[i].seen) { return .Ok(false) }
+      const ptrs = objs[i].pointers.asSlice()
+      for (var j: usize = 0; j < ptrs.len; j++) {
+        const pos = findX86Symbol(funcs, &lookup, ptrs[j].symbol.asBytes())
+        if (pos != NO_ENTRY && !marked[pos]) {
+          marked[pos] = true
+          try work.push(pos)
+        }
+      }
+    }
+    // A function's symbol table contains every external relocation target,
+    // including address materializations and inline assembly references.
+    for (var head: usize = 0; head < work.len(); head++) {
+      const refs = funcs[work.asSlice()[head]].symbols.asSlice()
+      for (var j: usize = 0; j < refs.len; j++) {
+        const pos = findX86Symbol(funcs, &lookup, refs[j].asBytes())
+        if (pos != NO_ENTRY && !marked[pos]) {
+          marked[pos] = true
+          try work.push(pos)
+        }
+      }
+    }
+  }
+  if (work.len() == count) { return .Ok(false) }
+  // Retain original layout order. Move whole bodies, including all relocation
+  // and jump-table metadata, without touching any intra-function offsets.
+  retainFunctions<X86Function>(&mut fragment.functions, marked)
+  return .Ok(true)
+}
+
+fn x86RoundHash(
+  functions: &[X86Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  const f = &functions[index]
+  const selfSym = f.symbol.asBytes()
+  var h = InternIndex.hashBytes(0u64, f.code.asBytes())
+  h = InternIndex.hashBytes(h, f.rodata.asBytes())
+  h = combineHash(h, f.unwind.hasFramePointer ? 1u64 : 0u64)
+  h = combineHash(h, @cast<u64>(f.unwind.pushRbpEnd))
+  h = combineHash(h, @cast<u64>(f.unwind.movRbpEnd))
+  h = combineHash(h, f.unwind.savedCalleeMask)
+  h = combineHash(h, @cast<u64>(f.unwind.savesEnd))
+  const jumps = f.rodataJumps.asSlice()
+  h = combineHash(h, @cast<u64>(jumps.len))
+  var at: usize = 0
+  while (at < jumps.len) {
+    h = combineHash(h, @cast<u64>(jumps[at].rodataOffset))
+    h = combineHash(h, @cast<u64>(jumps[at].tableOffset))
+    h = combineHash(h, @cast<u64>(jumps[at].targetCodeOffset))
+    at = at + 1
+  }
+  const relocs = f.relocations.asSlice()
+  const syms = f.symbols.asSlice()
+  h = combineHash(h, @cast<u64>(relocs.len))
+  at = 0
+  while (at < relocs.len) {
+    const r = relocs[at]
+    h = combineHash(h, @cast<u64>(r.offset))
+    h = combineHash(h, relocKindTag(r.kind))
+    h = combineHash(h, @cast<u64>(r.addend))
+    if (relocKindTag(r.kind) != 5u64 && r.target < syms.len) {
+      const raw = syms[r.target].asBytes()
+      if (sameBytes(raw, selfSym)) {
+        h = combineHash(h, SELF_REF_HASH_TAG)
+      } else {
+        const targetIdx = findX86Symbol(functions, symLookup, raw)
+        const resolved = (targetIdx != NO_ENTRY) ? functions[canonical[targetIdx]].symbol.asBytes() : raw
+        h = combineHash(h, InternIndex.hashBytes(3u64, resolved))
+      }
+    }
+    at = at + 1
+  }
+  const locs = f.locations.asSlice()
+  h = combineHash(h, @cast<u64>(locs.len))
+  at = 0
+  while (at < locs.len) {
+    h = combineHash(h, locs[at])
+    at = at + 1
+  }
+  return h
+}
+
+fn x86ExactMatch(
+  functions: &[X86Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  const a = &functions[left]
+  const b = &functions[right]
+  if (!sameBytes(a.code.asBytes(), b.code.asBytes())) {
+    return false
+  }
+  if (!sameBytes(a.rodata.asBytes(), b.rodata.asBytes())) {
+    return false
+  }
+  if (a.unwind.hasFramePointer != b.unwind.hasFramePointer
+    || a.unwind.pushRbpEnd != b.unwind.pushRbpEnd
+    || a.unwind.movRbpEnd != b.unwind.movRbpEnd
+    || a.unwind.savedCalleeMask != b.unwind.savedCalleeMask
+    || a.unwind.savesEnd != b.unwind.savesEnd) {
+    return false
+  }
+  const jumpsA = a.rodataJumps.asSlice()
+  const jumpsB = b.rodataJumps.asSlice()
+  if (jumpsA.len != jumpsB.len) {
+    return false
+  }
+  var at: usize = 0
+  while (at < jumpsA.len) {
+    if (jumpsA[at].rodataOffset != jumpsB[at].rodataOffset
+      || jumpsA[at].tableOffset != jumpsB[at].tableOffset
+      || jumpsA[at].targetCodeOffset != jumpsB[at].targetCodeOffset) {
+      return false
+    }
+    at = at + 1
+  }
+  const relsA = a.relocations.asSlice()
+  const relsB = b.relocations.asSlice()
+  if (relsA.len != relsB.len) {
+    return false
+  }
+  const symsA = a.symbols.asSlice()
+  const symsB = b.symbols.asSlice()
+  const selfA = a.symbol.asBytes()
+  const selfB = b.symbol.asBytes()
+  at = 0
+  while (at < relsA.len) {
+    const ra = relsA[at]
+    const rb = relsB[at]
+    if (ra.offset != rb.offset || relocKindTag(ra.kind) != relocKindTag(rb.kind)
+      || ra.addend != rb.addend) {
+      return false
+    }
+    if (relocKindTag(ra.kind) != 5u64) {
+      if (ra.target >= symsA.len || rb.target >= symsB.len) {
+        return false
+      }
+      const rawA = symsA[ra.target].asBytes()
+      const rawB = symsB[rb.target].asBytes()
+      const isSelfA = sameBytes(rawA, selfA)
+      const isSelfB = sameBytes(rawB, selfB)
+      if (isSelfA != isSelfB) {
+        return false
+      }
+      if (!isSelfA) {
+        const idxA = findX86Symbol(functions, symLookup, rawA)
+        const idxB = findX86Symbol(functions, symLookup, rawB)
+        const nameA = (idxA != NO_ENTRY) ? functions[canonical[idxA]].symbol.asBytes() : rawA
+        const nameB = (idxB != NO_ENTRY) ? functions[canonical[idxB]].symbol.asBytes() : rawB
+        if (!sameBytes(nameA, nameB)) {
+          return false
+        }
+      }
+    }
+    at = at + 1
+  }
+  const locsA = a.locations.asSlice()
+  const locsB = b.locations.asSlice()
+  if (locsA.len != locsB.len) {
+    return false
+  }
+  at = 0
+  while (at < locsA.len) {
+    if (locsA[at] != locsB[at]) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+/// As [`foldX86Fragment`], and leaves the name of each function it removed in `aliasFrom` and that of
+/// the one in its place in `aliasTo`. Both start empty.
+pub fn foldX86FragmentInto(
+  a: AllocRef,
+  fragment: &mut X86Fragment,
+  addressSignificant: &AddressSignificance,
+  aliasFrom: &mut Vec<ByteBuf>,
+  aliasTo: &mut Vec<ByteBuf>,
+) -> Result<usize, AllocError> {
+  const count = fragment.functions.len()
+  if (count < 2) {
+    return .Ok(0)
+  }
+  // Ordinary named functions cannot fold. Avoid building a symbol
+  // index unless at least two content-addressed functions can participate.
+  var eligible = try Vec<bool>.withCapacity(a, count)
+  var candidates: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    const f = &fragment.functions.asSlice()[i]
+    const sym = f.symbol.asBytes()
+    const ok = Bitcode.isContentSymbol(sym) && f.exported.len() == 0
+      && !addressSignificant.contains(sym)
+    try eligible.push(ok)
+    if (ok) { candidates++ }
+  }
+  if (candidates < 2) { return .Ok(0) }
+  var kept = try Vec<bool>.withCapacity(a, count)
+  try kept.pushRepeated(true, count)
+  var aliasLookup = InternIndex.new(a)
+  var totalFolded: usize = 0
+  {
+    var symLookup = try InternIndex.withCapacity(a, count)
+    var canonical = try Vec<usize>.withCapacity(a, count)
+
+    const funcs = fragment.functions.asSlice()
+    var at: usize = 0
+    while (at < count) {
+      const f = &funcs[at]
+      const sym = f.symbol.asBytes()
+      _ = try symLookup.record(InternIndex.hashBytes(0u64, sym))
+      try canonical.push(at)
+      at = at + 1
+    }
+    var round: usize = 0
+    while (round < MAX_ICF_ROUNDS) {
+      var merged: usize = 0
+      var bucket = try InternIndex.withCapacity(a, candidates - totalFolded)
+      var bucketItems = try Vec<usize>.withCapacity(a, candidates - totalFolded)
+      at = 0
+      while (at < count) {
+        if (kept.asSlice()[at] && eligible.asSlice()[at]) {
+          const h = x86RoundHash(funcs, &symLookup, canonical.asSlice(), at)
+          var matched = NO_ENTRY
+          var probe = bucket.first(h)
+          {
+            const cands = bucketItems.asSlice()
+            while (probe != NO_ENTRY) {
+              const cand = cands[probe]
+              if (x86ExactMatch(funcs, &symLookup, canonical.asSlice(), cand, at)) {
+                matched = cand
+                break
+              }
+              probe = bucket.after(probe)
+            }
+          }
+          if (matched != NO_ENTRY) {
+            const target = canonical.asSlice()[matched]
+            canonical.asMutSlice()[at] = target
+            kept.asMutSlice()[at] = false
+            merged = merged + 1
+            totalFolded = totalFolded + 1
+          } else {
+            _ = try bucket.record(h)
+            try bucketItems.push(at)
+          }
+        }
+        at = at + 1
+      }
+      if (merged == 0) {
+        break
+      }
+      compressCanonical(canonical.asMutSlice())
+      round = round + 1
+    }
+    if (totalFolded == 0) {
+      return .Ok(0)
+    }
+    at = 0
+    while (at < count) {
+      if (!kept.asSlice()[at]) {
+        const from = funcs[at].symbol.asBytes()
+        const to = funcs[canonical.asSlice()[at]].symbol.asBytes()
+        _ = try aliasLookup.record(InternIndex.hashBytes(0u64, from))
+        try aliasFrom.push(try ByteBuf.fromSlice(a, from))
+        try aliasTo.push(try ByteBuf.fromSlice(a, to))
+      }
+      at = at + 1
+    }
+  }
+  var fold: FoldResult = {
+    .kept = Vec<bool>.new(a),
+    .aliasFrom = replace(aliasFrom, Vec<ByteBuf>.new(a)),
+    .aliasTo = replace(aliasTo, Vec<ByteBuf>.new(a)),
+    .aliasLookup = aliasLookup,
+    .foldedCount = totalFolded,
+  }
+  retainFunctions<X86Function>(&mut fragment.functions, kept.asSlice())
+  var funcs = fragment.functions.asMutSlice()
+  for (var i: usize = 0; i < funcs.len; i++) {
+    var syms = funcs[i].symbols.asMutSlice()
+    for (var si: usize = 0; si < syms.len; si++) {
+      try rewriteSymbolInPlace(a, &mut syms[si], &fold)
+    }
+  }
+  var objs = fragment.objects.asMutSlice()
+  var oi: usize = 0
+  while (oi < objs.len) {
+    var ptrs = objs[oi].pointers.asMutSlice()
+    var pi: usize = 0
+    while (pi < ptrs.len) {
+      try rewriteSymbolInPlace(a, &mut ptrs[pi].symbol, &fold)
+      pi = pi + 1
+    }
+    oi = oi + 1
+  }
+  *aliasFrom = replace(&mut fold.aliasFrom, Vec<ByteBuf>.new(a))
+  *aliasTo = replace(&mut fold.aliasTo, Vec<ByteBuf>.new(a))
+  return .Ok(totalFolded)
+}
+
+/// Folds identical content-named, address-insignificant x86-64 functions in `fragment` and
+/// rewrites all symbol references in remaining functions and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub fn foldX86Fragment(
+  a: AllocRef,
+  fragment: &mut X86Fragment,
+  addressSignificant: &AddressSignificance,
+) -> Result<usize, AllocError> {
+  var from = Vec<ByteBuf>.new(a)
+  var to = Vec<ByteBuf>.new(a)
+  return foldX86FragmentInto(a, fragment, addressSignificant, &mut from, &mut to)
+}
+
+// ============================================================================
+// 3. AArch64 Mach-O Fragment Transitive ICF (§6.2 item 11)
+// ============================================================================
+fn aarch64RelocKindTag(kind: AArch64RelocationKind) -> u64 {
+  return match kind {
+    AArch64RelocationKind.Branch26 => 0u64,
+    AArch64RelocationKind.Page21 => 1u64,
+    AArch64RelocationKind.PageOff12 => 2u64,
+    AArch64RelocationKind.GotLoadPage21 => 3u64,
+    AArch64RelocationKind.GotLoadPageOff12 => 4u64,
+    AArch64RelocationKind.Abs64 => 5u64,
+    AArch64RelocationKind.LocalRodataPage21 => 6u64,
+    AArch64RelocationKind.LocalRodataPageOff12 => 7u64,
+    AArch64RelocationKind.TlvpLoadPage21 => 8u64,
+    AArch64RelocationKind.TlvpLoadPageOff12 => 9u64,
+  }
+}
+
+fn isAarch64LocalRodata(kind: AArch64RelocationKind) -> bool {
+  return match kind {
+    AArch64RelocationKind.LocalRodataPage21 => true,
+    AArch64RelocationKind.LocalRodataPageOff12 => true,
+    _ => false,
+  }
+}
+
+fn findAarch64Symbol(functions: &[AArch64Function], symLookup: &InternIndex, name: &[u8]) -> usize {
+  var probe = symLookup.first(InternIndex.hashBytes(0u64, name))
+  while (probe != NO_ENTRY) {
+    if (functions[probe].symbol.eqStr(name)) {
+      return probe
+    }
+    probe = symLookup.after(probe)
+  }
+  return NO_ENTRY
+}
+
+fn aarch64RoundHash(
+  functions: &[AArch64Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  const f = &functions[index]
+  const selfSym = f.symbol.asBytes()
+  var h = InternIndex.hashBytes(0u64, f.code.asBytes())
+  h = InternIndex.hashBytes(h, f.rodata.asBytes())
+  h = combineHash(h, f.unwind.hasFramePointer ? 1u64 : 0u64)
+  h = combineHash(h, @cast<u64>(f.unwind.prologueEnd))
+  h = combineHash(h, @cast<u64>(f.unwind.savesEnd))
+  h = combineHash(h, f.unwind.savedGpMask)
+  h = combineHash(h, f.unwind.savedFpMask)
+  h = combineHash(h, f.unwind.frameBytes)
+  const jumps = f.rodataJumps.asSlice()
+  h = combineHash(h, @cast<u64>(jumps.len))
+  var at: usize = 0
+  while (at < jumps.len) {
+    h = combineHash(h, @cast<u64>(jumps[at].rodataOffset))
+    h = combineHash(h, @cast<u64>(jumps[at].tableOffset))
+    h = combineHash(h, @cast<u64>(jumps[at].targetCodeOffset))
+    at = at + 1
+  }
+  const relocs = f.relocations.asSlice()
+  const syms = f.symbols.asSlice()
+  h = combineHash(h, @cast<u64>(relocs.len))
+  at = 0
+  while (at < relocs.len) {
+    const r = relocs[at]
+    h = combineHash(h, @cast<u64>(r.offset))
+    h = combineHash(h, aarch64RelocKindTag(r.kind))
+    h = combineHash(h, @cast<u64>(r.addend))
+    if (!isAarch64LocalRodata(r.kind) && r.target < syms.len) {
+      const raw = syms[r.target].asBytes()
+      if (sameBytes(raw, selfSym)) {
+        h = combineHash(h, SELF_REF_HASH_TAG)
+      } else {
+        const targetIdx = findAarch64Symbol(functions, symLookup, raw)
+        const resolved = (targetIdx != NO_ENTRY) ? functions[canonical[targetIdx]].symbol.asBytes() : raw
+        h = combineHash(h, InternIndex.hashBytes(3u64, resolved))
+      }
+    }
+    at = at + 1
+  }
+  const locs = f.locations.asSlice()
+  h = combineHash(h, @cast<u64>(locs.len))
+  at = 0
+  while (at < locs.len) {
+    h = combineHash(h, locs[at])
+    at = at + 1
+  }
+  return h
+}
+
+fn aarch64ExactMatch(
+  functions: &[AArch64Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  const a = &functions[left]
+  const b = &functions[right]
+  if (!sameBytes(a.code.asBytes(), b.code.asBytes())) {
+    return false
+  }
+  if (!sameBytes(a.rodata.asBytes(), b.rodata.asBytes())) {
+    return false
+  }
+  if (a.unwind.hasFramePointer != b.unwind.hasFramePointer
+    || a.unwind.prologueEnd != b.unwind.prologueEnd
+    || a.unwind.savesEnd != b.unwind.savesEnd
+    || a.unwind.savedGpMask != b.unwind.savedGpMask
+    || a.unwind.savedFpMask != b.unwind.savedFpMask
+    || a.unwind.frameBytes != b.unwind.frameBytes) {
+    return false
+  }
+  const jumpsA = a.rodataJumps.asSlice()
+  const jumpsB = b.rodataJumps.asSlice()
+  if (jumpsA.len != jumpsB.len) {
+    return false
+  }
+  var at: usize = 0
+  while (at < jumpsA.len) {
+    if (jumpsA[at].rodataOffset != jumpsB[at].rodataOffset
+      || jumpsA[at].tableOffset != jumpsB[at].tableOffset
+      || jumpsA[at].targetCodeOffset != jumpsB[at].targetCodeOffset) {
+      return false
+    }
+    at = at + 1
+  }
+  const relsA = a.relocations.asSlice()
+  const relsB = b.relocations.asSlice()
+  if (relsA.len != relsB.len) {
+    return false
+  }
+  const symsA = a.symbols.asSlice()
+  const symsB = b.symbols.asSlice()
+  const selfA = a.symbol.asBytes()
+  const selfB = b.symbol.asBytes()
+  at = 0
+  while (at < relsA.len) {
+    const ra = relsA[at]
+    const rb = relsB[at]
+    if (ra.offset != rb.offset || aarch64RelocKindTag(ra.kind) != aarch64RelocKindTag(rb.kind)
+      || ra.addend != rb.addend) {
+      return false
+    }
+    if (!isAarch64LocalRodata(ra.kind)) {
+      if (ra.target >= symsA.len || rb.target >= symsB.len) {
+        return false
+      }
+      const rawA = symsA[ra.target].asBytes()
+      const rawB = symsB[rb.target].asBytes()
+      const isSelfA = sameBytes(rawA, selfA)
+      const isSelfB = sameBytes(rawB, selfB)
+      if (isSelfA != isSelfB) {
+        return false
+      }
+      if (!isSelfA) {
+        const idxA = findAarch64Symbol(functions, symLookup, rawA)
+        const idxB = findAarch64Symbol(functions, symLookup, rawB)
+        const nameA = (idxA != NO_ENTRY) ? functions[canonical[idxA]].symbol.asBytes() : rawA
+        const nameB = (idxB != NO_ENTRY) ? functions[canonical[idxB]].symbol.asBytes() : rawB
+        if (!sameBytes(nameA, nameB)) {
+          return false
+        }
+      }
+    }
+    at = at + 1
+  }
+  const locsA = a.locations.asSlice()
+  const locsB = b.locations.asSlice()
+  if (locsA.len != locsB.len) {
+    return false
+  }
+  at = 0
+  while (at < locsA.len) {
+    if (locsA[at] != locsB[at]) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+/// Folds identical content-named, address-insignificant AArch64 Mach-O functions in `fragment`
+/// and rewrites all symbol references in surviving functions and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub fn foldAArch64Fragment(
+  a: AllocRef,
+  fragment: &mut AArch64Fragment,
+  addressSignificant: &AddressSignificance,
+) -> Result<usize, AllocError> {
+  const count = fragment.functions.len()
+  if (count < 2) {
+    return .Ok(0)
+  }
+  // Ordinary named functions cannot fold. Avoid building a symbol
+  // index unless at least two content-addressed functions can participate.
+  var eligible = try Vec<bool>.withCapacity(a, count)
+  var candidates: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    const f = &fragment.functions.asSlice()[i]
+    const sym = f.symbol.asBytes()
+    const ok = Bitcode.isContentSymbol(sym) && f.exported.len() == 0
+      && !addressSignificant.contains(sym)
+    try eligible.push(ok)
+    if (ok) { candidates++ }
+  }
+  if (candidates < 2) { return .Ok(0) }
+  var kept = try Vec<bool>.withCapacity(a, count)
+  try kept.pushRepeated(true, count)
+  var aliasFrom = Vec<ByteBuf>.new(a)
+  var aliasTo = Vec<ByteBuf>.new(a)
+  var aliasLookup = InternIndex.new(a)
+  var totalFolded: usize = 0
+  {
+    var symLookup = try InternIndex.withCapacity(a, count)
+    var canonical = try Vec<usize>.withCapacity(a, count)
+
+    const funcs = fragment.functions.asSlice()
+    var at: usize = 0
+    while (at < count) {
+      const f = &funcs[at]
+      const sym = f.symbol.asBytes()
+      _ = try symLookup.record(InternIndex.hashBytes(0u64, sym))
+      try canonical.push(at)
+      at = at + 1
+    }
+    var round: usize = 0
+    while (round < MAX_ICF_ROUNDS) {
+      var merged: usize = 0
+      var bucket = try InternIndex.withCapacity(a, candidates - totalFolded)
+      var bucketItems = try Vec<usize>.withCapacity(a, candidates - totalFolded)
+      at = 0
+      while (at < count) {
+        if (kept.asSlice()[at] && eligible.asSlice()[at]) {
+          const h = aarch64RoundHash(funcs, &symLookup, canonical.asSlice(), at)
+          var matched = NO_ENTRY
+          var probe = bucket.first(h)
+          {
+            const cands = bucketItems.asSlice()
+            while (probe != NO_ENTRY) {
+              const cand = cands[probe]
+              if (aarch64ExactMatch(funcs, &symLookup, canonical.asSlice(), cand, at)) {
+                matched = cand
+                break
+              }
+              probe = bucket.after(probe)
+            }
+          }
+          if (matched != NO_ENTRY) {
+            const target = canonical.asSlice()[matched]
+            canonical.asMutSlice()[at] = target
+            kept.asMutSlice()[at] = false
+            merged = merged + 1
+            totalFolded = totalFolded + 1
+          } else {
+            _ = try bucket.record(h)
+            try bucketItems.push(at)
+          }
+        }
+        at = at + 1
+      }
+      if (merged == 0) {
+        break
+      }
+      compressCanonical(canonical.asMutSlice())
+      round = round + 1
+    }
+    if (totalFolded == 0) {
+      return .Ok(0)
+    }
+    at = 0
+    while (at < count) {
+      if (!kept.asSlice()[at]) {
+        const from = funcs[at].symbol.asBytes()
+        const to = funcs[canonical.asSlice()[at]].symbol.asBytes()
+        _ = try aliasLookup.record(InternIndex.hashBytes(0u64, from))
+        try aliasFrom.push(try ByteBuf.fromSlice(a, from))
+        try aliasTo.push(try ByteBuf.fromSlice(a, to))
+      }
+      at = at + 1
+    }
+  }
+  var fold: FoldResult = {
+    .kept = Vec<bool>.new(a),
+    .aliasFrom = aliasFrom,
+    .aliasTo = aliasTo,
+    .aliasLookup = aliasLookup,
+    .foldedCount = totalFolded,
+  }
+  retainFunctions<AArch64Function>(&mut fragment.functions, kept.asSlice())
+  var funcs = fragment.functions.asMutSlice()
+  for (var i: usize = 0; i < funcs.len; i++) {
+    var syms = funcs[i].symbols.asMutSlice()
+    for (var si: usize = 0; si < syms.len; si++) {
+      try rewriteSymbolInPlace(a, &mut syms[si], &fold)
+    }
+  }
+  var objs = fragment.objects.asMutSlice()
+  var oi: usize = 0
+  while (oi < objs.len) {
+    var ptrs = objs[oi].pointers.asMutSlice()
+    var pi: usize = 0
+    while (pi < ptrs.len) {
+      try rewriteSymbolInPlace(a, &mut ptrs[pi].symbol, &fold)
+      pi = pi + 1
+    }
+    oi = oi + 1
+  }
+  return .Ok(totalFolded)
+}
+
+// ============================================================================
+// 4. WebAssembly Fragment Transitive ICF (§6.2 item 11)
+// ============================================================================
+fn wasmRelocKindTag(kind: WasmRelocationKind) -> u64 {
+  return match kind {
+    WasmRelocationKind.Call => 0u64,
+    WasmRelocationKind.Signature => 1u64,
+    WasmRelocationKind.Address => 2u64,
+    WasmRelocationKind.WideAddress => 3u64,
+    WasmRelocationKind.MemoryOffset => 4u64,
+  }
+}
+
+fn findWasmSymbol(functions: &[WasmFunction], symLookup: &InternIndex, name: &[u8]) -> usize {
+  var probe = symLookup.first(InternIndex.hashBytes(0u64, name))
+  while (probe != NO_ENTRY) {
+    if (sameBytes(functions[probe].body.symbol.asBytes(), name)) {
+      return probe
+    }
+    probe = symLookup.after(probe)
+  }
+  return NO_ENTRY
+}
+
+fn wasmRoundHash(
+  functions: &[WasmFunction],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  const b = &functions[index].body
+  const selfSym = b.symbol.asBytes()
+  const sigs = b.signatures.asSlice()
+  var h = InternIndex.hashBytes(0u64, b.entry.asBytes())
+  if (b.signature < sigs.len) {
+    h = InternIndex.hashBytes(h, sigs[b.signature].asBytes())
+  }
+  const relocs = b.relocations.asSlice()
+  const syms = b.symbols.asSlice()
+  h = combineHash(h, @cast<u64>(relocs.len))
+  var at: usize = 0
+  while (at < relocs.len) {
+    const r = relocs[at]
+    h = combineHash(h, @cast<u64>(r.offset))
+    h = combineHash(h, wasmRelocKindTag(r.kind))
+    h = combineHash(h, r.addend)
+    if (r.kind == WasmRelocationKind.Signature) {
+      if (r.target < sigs.len) {
+        h = InternIndex.hashBytes(h, sigs[r.target].asBytes())
+      }
+    } else if (r.target < syms.len) {
+      const raw = syms[r.target].asBytes()
+      if (sameBytes(raw, selfSym)) {
+        h = combineHash(h, SELF_REF_HASH_TAG)
+      } else {
+        const targetIdx = findWasmSymbol(functions, symLookup, raw)
+        const resolved = (targetIdx != NO_ENTRY) ? functions[canonical[targetIdx]].body.symbol.asBytes() : raw
+        h = combineHash(h, InternIndex.hashBytes(3u64, resolved))
+      }
+    }
+    at = at + 1
+  }
+  const locs = b.locations.asSlice()
+  h = combineHash(h, @cast<u64>(locs.len))
+  at = 0
+  while (at < locs.len) {
+    h = combineHash(h, locs[at])
+    at = at + 1
+  }
+  return h
+}
+
+fn wasmExactMatch(
+  functions: &[WasmFunction],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  const a = &functions[left].body
+  const b = &functions[right].body
+  if (!sameBytes(a.entry.asBytes(), b.entry.asBytes())) {
+    return false
+  }
+  const sigsA = a.signatures.asSlice()
+  const sigsB = b.signatures.asSlice()
+  if (a.signature >= sigsA.len || b.signature >= sigsB.len) {
+    return false
+  }
+  if (!sameBytes(sigsA[a.signature].asBytes(), sigsB[b.signature].asBytes())) {
+    return false
+  }
+  const relsA = a.relocations.asSlice()
+  const relsB = b.relocations.asSlice()
+  if (relsA.len != relsB.len) {
+    return false
+  }
+  const symsA = a.symbols.asSlice()
+  const symsB = b.symbols.asSlice()
+  const selfA = a.symbol.asBytes()
+  const selfB = b.symbol.asBytes()
+  var at: usize = 0
+  while (at < relsA.len) {
+    const ra = relsA[at]
+    const rb = relsB[at]
+    if (ra.offset != rb.offset || wasmRelocKindTag(ra.kind) != wasmRelocKindTag(rb.kind)
+      || ra.addend != rb.addend) {
+      return false
+    }
+    if (ra.kind == WasmRelocationKind.Signature) {
+      if (ra.target >= sigsA.len || rb.target >= sigsB.len) {
+        return false
+      }
+      if (!sameBytes(sigsA[ra.target].asBytes(), sigsB[rb.target].asBytes())) {
+        return false
+      }
+    } else {
+      if (ra.target >= symsA.len || rb.target >= symsB.len) {
+        return false
+      }
+      const rawA = symsA[ra.target].asBytes()
+      const rawB = symsB[rb.target].asBytes()
+      const isSelfA = sameBytes(rawA, selfA)
+      const isSelfB = sameBytes(rawB, selfB)
+      if (isSelfA != isSelfB) {
+        return false
+      }
+      if (!isSelfA) {
+        const idxA = findWasmSymbol(functions, symLookup, rawA)
+        const idxB = findWasmSymbol(functions, symLookup, rawB)
+        const nameA = (idxA != NO_ENTRY) ? functions[canonical[idxA]].body.symbol.asBytes() : rawA
+        const nameB = (idxB != NO_ENTRY) ? functions[canonical[idxB]].body.symbol.asBytes() : rawB
+        if (!sameBytes(nameA, nameB)) {
+          return false
+        }
+      }
+    }
+    at = at + 1
+  }
+  const locsA = a.locations.asSlice()
+  const locsB = b.locations.asSlice()
+  if (locsA.len != locsB.len) {
+    return false
+  }
+  at = 0
+  while (at < locsA.len) {
+    if (locsA[at] != locsB[at]) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+/// Folds identical content-named, address-insignificant WebAssembly functions in `fragment` and
+/// rewrites all symbol references in surviving bodies and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub fn foldWasmFragment(
+  a: AllocRef,
+  fragment: &mut WasmFragment,
+  addressSignificant: &AddressSignificance,
+) -> Result<usize, AllocError> {
+  const count = fragment.functions.len()
+  if (count < 2) {
+    return .Ok(0)
+  }
+  // Ordinary named functions cannot fold. Avoid building a symbol
+  // index unless at least two content-addressed functions can participate.
+  var eligible = try Vec<bool>.withCapacity(a, count)
+  var candidates: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    const f = &fragment.functions.asSlice()[i]
+    const sym = f.body.symbol.asBytes()
+    const ok = Bitcode.isContentSymbol(sym) && f.exported.len() == 0
+      && !addressSignificant.contains(sym)
+    try eligible.push(ok)
+    if (ok) { candidates++ }
+  }
+  if (candidates < 2) { return .Ok(0) }
+  var kept = try Vec<bool>.withCapacity(a, count)
+  try kept.pushRepeated(true, count)
+  var aliasFrom = Vec<ByteBuf>.new(a)
+  var aliasTo = Vec<ByteBuf>.new(a)
+  var aliasLookup = InternIndex.new(a)
+  var totalFolded: usize = 0
+  {
+    var symLookup = try InternIndex.withCapacity(a, count)
+    var canonical = try Vec<usize>.withCapacity(a, count)
+
+    const funcs = fragment.functions.asSlice()
+    var at: usize = 0
+    while (at < count) {
+      const f = &funcs[at]
+      const sym = f.body.symbol.asBytes()
+      _ = try symLookup.record(InternIndex.hashBytes(0u64, sym))
+      try canonical.push(at)
+      at = at + 1
+    }
+    var round: usize = 0
+    while (round < MAX_ICF_ROUNDS) {
+      var merged: usize = 0
+      var bucket = try InternIndex.withCapacity(a, candidates - totalFolded)
+      var bucketItems = try Vec<usize>.withCapacity(a, candidates - totalFolded)
+      at = 0
+      while (at < count) {
+        if (kept.asSlice()[at] && eligible.asSlice()[at]) {
+          const h = wasmRoundHash(funcs, &symLookup, canonical.asSlice(), at)
+          var matched = NO_ENTRY
+          var probe = bucket.first(h)
+          {
+            const cands = bucketItems.asSlice()
+            while (probe != NO_ENTRY) {
+              const cand = cands[probe]
+              if (wasmExactMatch(funcs, &symLookup, canonical.asSlice(), cand, at)) {
+                matched = cand
+                break
+              }
+              probe = bucket.after(probe)
+            }
+          }
+          if (matched != NO_ENTRY) {
+            const target = canonical.asSlice()[matched]
+            canonical.asMutSlice()[at] = target
+            kept.asMutSlice()[at] = false
+            merged = merged + 1
+            totalFolded = totalFolded + 1
+          } else {
+            _ = try bucket.record(h)
+            try bucketItems.push(at)
+          }
+        }
+        at = at + 1
+      }
+      if (merged == 0) {
+        break
+      }
+      compressCanonical(canonical.asMutSlice())
+      round = round + 1
+    }
+    if (totalFolded == 0) {
+      return .Ok(0)
+    }
+    at = 0
+    while (at < count) {
+      if (!kept.asSlice()[at]) {
+        const from = funcs[at].body.symbol.asBytes()
+        const to = funcs[canonical.asSlice()[at]].body.symbol.asBytes()
+        _ = try aliasLookup.record(InternIndex.hashBytes(0u64, from))
+        try aliasFrom.push(try ByteBuf.fromSlice(a, from))
+        try aliasTo.push(try ByteBuf.fromSlice(a, to))
+      }
+      at = at + 1
+    }
+  }
+  var fold: FoldResult = {
+    .kept = Vec<bool>.new(a),
+    .aliasFrom = aliasFrom,
+    .aliasTo = aliasTo,
+    .aliasLookup = aliasLookup,
+    .foldedCount = totalFolded,
+  }
+  retainFunctions<WasmFunction>(&mut fragment.functions, kept.asSlice())
+  var funcs = fragment.functions.asMutSlice()
+  for (var i: usize = 0; i < funcs.len; i++) {
+    var syms = funcs[i].body.symbols.asMutSlice()
+    for (var si: usize = 0; si < syms.len; si++) {
+      try rewriteSymbolInPlace(a, &mut syms[si], &fold)
+    }
+  }
+  var objs = fragment.objects.asMutSlice()
+  var oi: usize = 0
+  while (oi < objs.len) {
+    var ptrs = objs[oi].pointers.asMutSlice()
+    var pi: usize = 0
+    while (pi < ptrs.len) {
+      try rewriteSymbolInPlace(a, &mut ptrs[pi].symbol, &fold)
+      pi = pi + 1
+    }
+    oi = oi + 1
+  }
+  return .Ok(totalFolded)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+static if (Build.isTest) {
+  fn makeBitcodeLeaf(a: AllocRef, sym: &[u8], retVal: u64) -> ByteBuf {
+    var m = Bitcode.Module.new(a)
+    const i32Ty = expectOk(m.integer(32))
+    var empty: &[u64] = { .ptr = nullptr, .len = 0 }
+    const fnTy = expectOk(m.function(i32Ty, empty, false))
+    const f = expectOk(m.defineFunction(sym, fnTy, Bitcode.linkExternal(), 0))
+    _ = expectOk(m.beginBody(f, empty, empty))
+    const bb = expectOk(m.newBlock(Bitcode.named(Bitcode.prefixBlock, 0)))
+    m.startBlock(bb)
+    const val = expectOk(m.intConst(i32Ty, retVal))
+    _ = expectOk(m.ret(val))
+    _ = expectOk(m.endBody())
+    return expectOk(m.serialize())
+  }
+
+  fn makeBitcodeCaller(a: AllocRef, sym: &[u8], callee: &[u8], addImm: u64) -> ByteBuf {
+    var m = Bitcode.Module.new(a)
+    const i32Ty = expectOk(m.integer(32))
+    var empty: &[u64] = { .ptr = nullptr, .len = 0 }
+    const fnTy = expectOk(m.function(i32Ty, empty, false))
+    const f = expectOk(m.defineFunction(sym, fnTy, Bitcode.linkExternal(), 0))
+    const target = sameBytes(sym, callee)
+    ? f
+      : expectOk(m.declareFunction(callee, fnTy, 0))
+    _ = expectOk(m.beginBody(f, empty, empty))
+    const bb = expectOk(m.newBlock(Bitcode.named(Bitcode.prefixBlock, 0)))
+    m.startBlock(bb)
+    const callRes = expectOk(m.call(fnTy, target, empty, 0, false))
+    const imm = expectOk(m.intConst(i32Ty, addImm))
+    const sum = expectOk(m.binary(Bitcode.opAdd(), callRes, imm, 0))
+    _ = expectOk(m.ret(sum))
+    _ = expectOk(m.endBody())
+    return expectOk(m.serialize())
+  }
+
+  fn makeBitcodeTwoCall(a: AllocRef, sym: &[u8], c1: &[u8], c2: &[u8]) -> ByteBuf {
+    var m = Bitcode.Module.new(a)
+    const i32Ty = expectOk(m.integer(32))
+    var empty: &[u64] = { .ptr = nullptr, .len = 0 }
+    const fnTy = expectOk(m.function(i32Ty, empty, false))
+    const f = expectOk(m.defineFunction(sym, fnTy, Bitcode.linkExternal(), 0))
+    const t1 = expectOk(m.declareFunction(c1, fnTy, 0))
+    const t2 = expectOk(m.declareFunction(c2, fnTy, 0))
+    _ = expectOk(m.beginBody(f, empty, empty))
+    const bb = expectOk(m.newBlock(Bitcode.named(Bitcode.prefixBlock, 0)))
+    m.startBlock(bb)
+    const r1 = expectOk(m.call(fnTy, t1, empty, 0, false))
+    const r2 = expectOk(m.call(fnTy, t2, empty, 0, false))
+    const sum = expectOk(m.binary(Bitcode.opAdd(), r1, r2, 0))
+    _ = expectOk(m.ret(sum))
+    _ = expectOk(m.endBody())
+    return expectOk(m.serialize())
+  }
+
+  fn makeX86Func(
+    a: AllocRef,
+    sym: &[u8],
+    exported: &[u8],
+    code: &[u8],
+    callee: &[u8],
+    addend: i64,
+    unwind: X86UnwindInfo,
+    locLine: u64,
+  ) -> X86Function {
+    var relocs = Vec<X86Relocation>.new(a)
+    var syms = Vec<ByteBuf>.new(a)
+    if (callee.len > 0) {
+      _ = expectOk(syms.push(expectOk(ByteBuf.fromSlice(a, callee))))
+      _ = expectOk(relocs.push(X86Relocation {
+        .offset = 1,
+        .kind = X86RelocationKind.Plt32,
+        .target = 0,
+        .addend = addend,
+      }))
+    }
+    _ = expectOk(relocs.push(X86Relocation {
+      .offset = 5,
+      .kind = X86RelocationKind.LocalRodataPc32,
+      .target = 0,
+      .addend = 0,
+    }))
+    var jumps = Vec<X86RodataJump>.new(a)
+    _ = expectOk(jumps.push(X86RodataJump {
+      .rodataOffset = 0,
+      .tableOffset = 0,
+      .targetCodeOffset = 2,
+    }))
+    var locs = Vec<u64>.new(a)
+    _ = expectOk(locs.push(0))
+    _ = expectOk(locs.push(locLine))
+    var f: X86Function = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, sym)),
+      .exported = expectOk(ByteBuf.fromSlice(a, exported)),
+      .code = expectOk(ByteBuf.fromSlice(a, code)),
+      .relocations = relocs,
+      .symbols = syms,
+      .rodata = expectOk(ByteBuf.fromStr(a, "RODA")),
+      .rodataJumps = jumps,
+      .unwind = unwind,
+      .locations = locs,
+      .align64 = false,
+    }
+    return f
+  }
+
+  fn makeAArch64Func(
+    a: AllocRef,
+    sym: &[u8],
+    exported: &[u8],
+    code: &[u8],
+    callee: &[u8],
+    addend: i64,
+    unwind: AArch64UnwindInfo,
+    locLine: u64,
+  ) -> AArch64Function {
+    var relocs = Vec<AArch64Relocation>.new(a)
+    var syms = Vec<ByteBuf>.new(a)
+    if (callee.len > 0) {
+      _ = expectOk(syms.push(expectOk(ByteBuf.fromSlice(a, callee))))
+      _ = expectOk(relocs.push(AArch64Relocation {
+        .offset = 0,
+        .kind = AArch64RelocationKind.Branch26,
+        .target = 0,
+        .addend = addend,
+      }))
+    }
+    _ = expectOk(relocs.push(AArch64Relocation {
+      .offset = 4,
+      .kind = AArch64RelocationKind.LocalRodataPage21,
+      .target = 0,
+      .addend = 0,
+    }))
+    var jumps = Vec<AArch64RodataJump>.new(a)
+    _ = expectOk(jumps.push(AArch64RodataJump {
+      .rodataOffset = 0,
+      .tableOffset = 0,
+      .targetCodeOffset = 4,
+    }))
+    var locs = Vec<u64>.new(a)
+    _ = expectOk(locs.push(0))
+    _ = expectOk(locs.push(locLine))
+    var f: AArch64Function = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, sym)),
+      .exported = expectOk(ByteBuf.fromSlice(a, exported)),
+      .code = expectOk(ByteBuf.fromSlice(a, code)),
+      .relocations = relocs,
+      .symbols = syms,
+      .rodata = expectOk(ByteBuf.fromStr(a, "RO64")),
+      .rodataJumps = jumps,
+      .unwind = unwind,
+      .locations = locs,
+    }
+    return f
+  }
+
+  fn makeWasmFunc(
+    a: AllocRef,
+    sym: &[u8],
+    exported: &[u8],
+    entry: &[u8],
+    sigBytes: &[u8],
+    callee: &[u8],
+    indirectSig: &[u8],
+  ) -> WasmFunction {
+    var sigs = Vec<ByteBuf>.new(a)
+    _ = expectOk(sigs.push(expectOk(ByteBuf.fromSlice(a, sigBytes))))
+    var relocs = Vec<WasmRelocation>.new(a)
+    var syms = Vec<ByteBuf>.new(a)
+    if (callee.len > 0) {
+      _ = expectOk(syms.push(expectOk(ByteBuf.fromSlice(a, callee))))
+      _ = expectOk(relocs.push(WasmRelocation {
+        .offset = 1,
+        .kind = WasmRelocationKind.Call,
+        .target = 0,
+        .addend = 0u64,
+      }))
+    }
+    if (indirectSig.len > 0) {
+      _ = expectOk(sigs.push(expectOk(ByteBuf.fromSlice(a, indirectSig))))
+      _ = expectOk(relocs.push(WasmRelocation {
+        .offset = 3,
+        .kind = WasmRelocationKind.Signature,
+        .target = 1,
+        .addend = 0u64,
+      }))
+    }
+    var locs = Vec<u64>.new(a)
+    _ = expectOk(locs.push(0))
+    _ = expectOk(locs.push((10u64 << 24) | 1u64))
+    var body: WasmTranslated = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, sym)),
+      .signature = 0,
+      .entry = expectOk(ByteBuf.fromSlice(a, entry)),
+      .relocations = relocs,
+      .symbols = syms,
+      .signatures = sigs,
+      .locations = locs,
+    }
+    var f: WasmFunction = {
+      .body = body,
+      .exported = expectOk(ByteBuf.fromSlice(a, exported)),
+    }
+    return f
+  }
+}
+
+test "backend.fragment_icf AddressSignificance and FoldResult basics" {
+  const a = testAlloc()
+  var sig = AddressSignificance.none(a)
+  expectTrue(sig.isEmpty())
+  expectFalse(sig.contains("silkc_00000000000000000000000000000001"))
+
+  _ = expectOk(sig.add("silkc_00000000000000000000000000000001"))
+  _ = expectOk(sig.add("silkc_00000000000000000000000000000001"))
+  _ = expectOk(sig.add("silkc_00000000000000000000000000000002"))
+  expectFalse(sig.isEmpty())
+  expectTrue(sig.contains("silkc_00000000000000000000000000000001"))
+  expectTrue(sig.contains("silkc_00000000000000000000000000000002"))
+  expectFalse(sig.contains("silkc_00000000000000000000000000000003"))
+
+  var emptyFold = FoldResult.empty(a)
+  expectEqual(emptyFold.foldedCount, 0usize)
+  expectStrEqual(emptyFold.resolve("anything"), "anything")
+}
+
+test "backend.fragment_icf Bitcode SLKF transitive folding, retained roots, address-significance, and SLKA rewriting" {
+  const a = testAlloc()
+
+  const symX: &[u8] = "silkc_00000000000000000000000000000001"
+  const symY: &[u8] = "silkc_00000000000000000000000000000002"
+  const symA: &[u8] = "silkc_00000000000000000000000000000003"
+  const symB: &[u8] = "silkc_00000000000000000000000000000004"
+  const symR1: &[u8] = "silkc_00000000000000000000000000000005"
+  const symR2: &[u8] = "silkc_00000000000000000000000000000006"
+  const symSig1: &[u8] = "silkc_00000000000000000000000000000007"
+  const symSig2: &[u8] = "silkc_00000000000000000000000000000008"
+  const symDiff: &[u8] = "silkc_00000000000000000000000000000009"
+  const symMain: &[u8] = "main"
+
+  // Y appears before retained X to verify retained roots always win as canonical target.
+  var fragY = makeBitcodeLeaf(a, symY, 42)
+  var fragX = makeBitcodeLeaf(a, symX, 42)
+  // Transitive callers: A calls X, B calls Y -> B folds into A in round 2 after Y -> X in round 1.
+  var fragA = makeBitcodeCaller(a, symA, symX, 1)
+  var fragB = makeBitcodeCaller(a, symB, symY, 1)
+  // Self-recursive identical functions: R2 folds into R1.
+  var fragR1 = makeBitcodeCaller(a, symR1, symR1, 2)
+  var fragR2 = makeBitcodeCaller(a, symR2, symR2, 2)
+  // Address-significant function Sig1 with identical non-significant Sig2: neither may fold.
+  var fragSig1 = makeBitcodeLeaf(a, symSig1, 99)
+  var fragSig2 = makeBitcodeLeaf(a, symSig2, 99)
+  // Distinct body and non-content entrypoint calling B and Y.
+  var fragDiff = makeBitcodeLeaf(a, symDiff, 7)
+  var fragMain = makeBitcodeTwoCall(a, symMain, symB, symY)
+
+  var refs: [10]FragmentRef = {
+    FragmentRef {
+      .symbol = symY, .bytes = fragY.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symX, .bytes = fragX.asBytes(), .retained = true, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symA, .bytes = fragA.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symB, .bytes = fragB.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symR1, .bytes = fragR1.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symR2, .bytes = fragR2.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symSig1, .bytes = fragSig1.asBytes(), .retained = false, .addressSignificant = true
+    },
+    FragmentRef {
+      .symbol = symSig2, .bytes = fragSig2.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symDiff, .bytes = fragDiff.asBytes(), .retained = false, .addressSignificant = false
+    },
+    FragmentRef {
+      .symbol = symMain, .bytes = fragMain.asBytes(), .retained = true, .addressSignificant = false
+    },
+  }
+  const refSlice: &[FragmentRef] = { .ptr = &refs[0], .len = 10 }
+
+  var fold = expectOk(foldBitcode(a, refSlice))
+  expectEqual(fold.foldedCount, 3usize)
+  const kept = fold.kept.asSlice()
+  expectFalse(kept[0]) // Y folded into retained X
+  expectTrue(kept[1]) // retained X kept
+  expectTrue(kept[2]) // A kept
+  expectFalse(kept[3]) // B transitively folded into A
+  expectTrue(kept[4]) // R1 kept
+  expectFalse(kept[5]) // R2 folded into R1
+  expectTrue(kept[6]) // address-significant Sig1 never folded away
+  expectTrue(kept[7]) // Sig2 never folded into address-significant Sig1
+  expectTrue(kept[8]) // distinct Diff kept
+  expectTrue(kept[9]) // non-content main kept
+  expectStrEqual(fold.resolve(symY), symX)
+  expectStrEqual(fold.resolve(symB), symA)
+  expectStrEqual(fold.resolve(symR2), symR1)
+  expectStrEqual(fold.resolve(symSig1), symSig1)
+  expectStrEqual(fold.resolve(symSig2), symSig2)
+  expectStrEqual(fold.resolve(symMain), symMain)
+
+  // Verify appendRewrittenBitcode rewrites main's references from (B, Y) -> (A, X).
+  var rewritten = ByteBuf.new(a)
+  _ = expectOk(appendRewrittenBitcode(a, &mut rewritten, fragMain.asBytes(), &fold))
+  var mainGlobals = expectOk(Bitcode.globalsOf(a, rewritten.asBytes()))
+  expectEqual(mainGlobals.len(), 3usize)
+  expectStrEqual(mainGlobals.asSlice()[0].name.asStr(), symMain)
+  expectStrEqual(mainGlobals.asSlice()[1].name.asStr(), symA)
+  expectStrEqual(mainGlobals.asSlice()[2].name.asStr(), symX)
+
+  // Verify unitAliasFragment produces compact SLKA containing only aliases referenced by fragMain.
+  var aliasFrag = expectOk(unitAliasFragment(a, fragMain.asBytes(), &fold))
+  expectTrue(Bitcode.isAliasFragment(aliasFrag.asBytes(), 0))
+  expectEqual(Bitcode.fragmentEnd(aliasFrag.asBytes(), 0), aliasFrag.len())
+
+  // Fragment with no folded references produces empty alias fragment.
+  var noAlias = expectOk(unitAliasFragment(a, fragDiff.asBytes(), &fold))
+  expectEqual(noAlias.len(), 0usize)
+
+  // End-to-end compile with SLKA + kept definitions + raw main succeeds to valid LLVM bitcode.
+  var unitStream = ByteBuf.new(a)
+  _ = expectOk(unitStream.pushBytes(aliasFrag.asBytes()))
+  _ = expectOk(unitStream.pushBytes(fragX.asBytes()))
+  _ = expectOk(unitStream.pushBytes(fragA.asBytes()))
+  _ = expectOk(unitStream.pushBytes(fragMain.asBytes()))
+  var bc = expectOk(Bitcode.compile(a, unitStream.asBytes()))
+  expectTrue(bc.len() >= 32)
+  expectEqual(bc.asBytes()[0], @cast<u8>('B'))
+  expectEqual(bc.asBytes()[1], @cast<u8>('C'))
+
+  // Single-item and no-duplicate early returns.
+  const singleSlice: &[FragmentRef] = { .ptr = &refs[0], .len = 1 }
+  var singleFold = expectOk(foldBitcode(a, singleSlice))
+  expectEqual(singleFold.foldedCount, 0usize)
+  const noDupSlice: &[FragmentRef] = { .ptr = &refs[8], .len = 2 }
+  var noDupFold = expectOk(foldBitcode(a, noDupSlice))
+  expectEqual(noDupFold.foldedCount, 0usize)
+
+  // Passthrough of SLKA prefix in appendRewrittenBitcode preserves SLKA and rewrites following SLKF.
+  var mixedIn = ByteBuf.new(a)
+  _ = expectOk(mixedIn.pushBytes(aliasFrag.asBytes()))
+  _ = expectOk(mixedIn.pushBytes(fragMain.asBytes()))
+  var mixedOut = ByteBuf.new(a)
+  _ = expectOk(appendRewrittenBitcode(a, &mut mixedOut, mixedIn.asBytes(), &fold))
+  expectTrue(Bitcode.isAliasFragment(mixedOut.asBytes(), 0))
+  const afterAlias = Bitcode.fragmentEnd(mixedOut.asBytes(), 0)
+  expectTrue(isSlkf(mixedOut.asBytes(), afterAlias))
+  expectEqual(Bitcode.fragmentEnd(mixedOut.asBytes(), afterAlias), mixedOut.len())
+}
+
+test "backend.fragment_icf x86-64 transitive folding, self-recursion, address-significance, and pointer rewriting" {
+  const a = testAlloc()
+
+  const symX: &[u8] = "silkc_10000000000000000000000000000001"
+  const symY: &[u8] = "silkc_10000000000000000000000000000002"
+  const symA: &[u8] = "silkc_10000000000000000000000000000003"
+  const symB: &[u8] = "silkc_10000000000000000000000000000004"
+  const symR1: &[u8] = "silkc_10000000000000000000000000000005"
+  const symR2: &[u8] = "silkc_10000000000000000000000000000006"
+  const symSig: &[u8] = "silkc_10000000000000000000000000000007"
+  const symSigPeer: &[u8] = "silkc_10000000000000000000000000000008"
+  const symExp: &[u8] = "silkc_10000000000000000000000000000009"
+  const symDiffUnwind: &[u8] = "silkc_1000000000000000000000000000000a"
+  const symNonRec: &[u8] = "silkc_1000000000000000000000000000000b"
+  const symMain: &[u8] = "main"
+
+  const uw = X86UnwindInfo.frameOnly()
+  const uwOther = X86UnwindInfo.naked()
+
+  var frag = X86Fragment.new(a)
+  _ = expectOk(frag.functions.push(makeX86Func(a, symX, "", "LEAF_X86", "", 0, uw, 10)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symY, "", "LEAF_X86", "", 0, uw, 10)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symA, "", "CALL_X86", symX, -4, uw, 20)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symB, "", "CALL_X86", symY, -4, uw, 20)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symR1, "", "REC__X86", symR1, -4, uw, 30)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symR2, "", "REC__X86", symR2, -4, uw, 30)))
+  // Non-recursive function calling R1 with same body as R1: isSelf mismatch prevents folding.
+  _ = expectOk(frag.functions.push(makeX86Func(a, symNonRec, "", "REC__X86", symR1, -4, uw, 30)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symSig, "", "ADDR_SIG", "", 0, uw, 40)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symSigPeer, "", "ADDR_SIG", "", 0, uw, 40)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symExp, "exported_fn", "LEAF_X86", "", 0, uw, 10)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symDiffUnwind, "", "LEAF_X86", "", 0, uwOther, 10)))
+  _ = expectOk(frag.functions.push(makeX86Func(a, symMain, "", "MAIN_X86", symB, -4, uw, 50)))
+
+  var ptrs = Vec<X86Pointer>.new(a)
+  var p0: X86Pointer = {
+    .offset = 0,
+    .symbol = expectOk(ByteBuf.fromSlice(a, symY)),
+    .addend = 0u64,
+    .size = 8,
+  }
+  var p1: X86Pointer = {
+    .offset = 8,
+    .symbol = expectOk(ByteBuf.fromSlice(a, symR2)),
+    .addend = 0u64,
+    .size = 8,
+  }
+  _ = expectOk(ptrs.push(p0))
+  _ = expectOk(ptrs.push(p1))
+  var obj: X86ObjectEntry = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "vtable_x86")),
+    .alignment = 8u64,
+    .image = expectOk(ByteBuf.fromStr(a, "0123456789abcdef")),
+    .pointers = ptrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .seen = false,
+    .initializer = false,
+  }
+  _ = expectOk(frag.objects.push(obj))
+
+  var addrSig = AddressSignificance.none(a)
+  _ = expectOk(addrSig.add(symSig))
+
+  const folded = expectOk(foldX86Fragment(a, &mut frag, &addrSig))
+  expectEqual(folded, 3usize) // Y->X, B->A, R2->R1
+  expectEqual(frag.functions.len(), 9usize)
+
+  const fns = frag.functions.asSlice()
+  expectStrEqual(fns[0].symbol.asStr(), symX)
+  expectStrEqual(fns[1].symbol.asStr(), symA)
+  expectStrEqual(fns[2].symbol.asStr(), symR1)
+  expectStrEqual(fns[3].symbol.asStr(), symNonRec)
+  expectStrEqual(fns[4].symbol.asStr(), symSig)
+  expectStrEqual(fns[5].symbol.asStr(), symSigPeer)
+  expectStrEqual(fns[6].symbol.asStr(), symExp)
+  expectStrEqual(fns[7].symbol.asStr(), symDiffUnwind)
+  expectStrEqual(fns[8].symbol.asStr(), symMain)
+  // Non-content caller `main` had its reference to B rewritten to canonical A.
+  expectStrEqual(fns[8].symbols.asSlice()[0].asStr(), symA)
+
+  // Static data pointers rewritten from (Y, R2) -> (X, R1).
+  const outPtrs = frag.objects.asSlice()[0].pointers.asSlice()
+  expectStrEqual(outPtrs[0].symbol.asStr(), symX)
+  expectStrEqual(outPtrs[1].symbol.asStr(), symR1)
+}
+
+test "backend.fragment_icf AArch64 transitive folding, address-significance, and pointer rewriting" {
+  const a = testAlloc()
+
+  const symX: &[u8] = "silkc_20000000000000000000000000000001"
+  const symY: &[u8] = "silkc_20000000000000000000000000000002"
+  const symA: &[u8] = "silkc_20000000000000000000000000000003"
+  const symB: &[u8] = "silkc_20000000000000000000000000000004"
+  const symR1: &[u8] = "silkc_20000000000000000000000000000005"
+  const symR2: &[u8] = "silkc_20000000000000000000000000000006"
+  const symSig: &[u8] = "silkc_20000000000000000000000000000007"
+  const symSigPeer: &[u8] = "silkc_20000000000000000000000000000008"
+  const symDiffFrame: &[u8] = "silkc_20000000000000000000000000000009"
+  const symMain: &[u8] = "main"
+
+  const uw = AArch64UnwindInfo.frameOnly()
+  const uwBig: AArch64UnwindInfo = {
+    .hasFramePointer = true,
+    .prologueEnd = 8,
+    .savesEnd = 8,
+    .savedGpMask = (1u64 << 19),
+    .savedFpMask = 0u64,
+    .frameBytes = 32u64,
+  }
+
+  var frag = AArch64Fragment.new(a)
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symX, "", "LEAF_A64", "", 0, uw, 10)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symY, "", "LEAF_A64", "", 0, uw, 10)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symA, "", "CALL_A64", symX, -16, uw, 20)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symB, "", "CALL_A64", symY, -16, uw, 20)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symR1, "", "REC__A64", symR1, 0, uw, 30)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symR2, "", "REC__A64", symR2, 0, uw, 30)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symSig, "", "SIG__A64", "", 0, uw, 40)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symSigPeer, "", "SIG__A64", "", 0, uw, 40)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symDiffFrame, "", "LEAF_A64", "", 0, uwBig, 10)))
+  _ = expectOk(frag.functions.push(makeAArch64Func(a, symMain, "", "MAIN_A64", symB, 0, uw, 50)))
+
+  var ptrs = Vec<AArch64Pointer>.new(a)
+  var p0: AArch64Pointer = {
+    .offset = 0,
+    .symbol = expectOk(ByteBuf.fromSlice(a, symB)),
+    .addend = 0u64,
+    .size = 8,
+  }
+  _ = expectOk(ptrs.push(p0))
+  var obj: AArch64ObjectEntry = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "vtable_a64")),
+    .alignment = 8u64,
+    .image = expectOk(ByteBuf.fromStr(a, "01234567")),
+    .pointers = ptrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+    .seen = false,
+    .exported = false,
+  }
+  _ = expectOk(frag.objects.push(obj))
+
+  var addrSig = AddressSignificance.none(a)
+  _ = expectOk(addrSig.add(symSig))
+
+  const folded = expectOk(foldAArch64Fragment(a, &mut frag, &addrSig))
+  expectEqual(folded, 3usize) // Y->X, B->A, R2->R1
+  expectEqual(frag.functions.len(), 7usize)
+
+  const fns = frag.functions.asSlice()
+  expectStrEqual(fns[0].symbol.asStr(), symX)
+  expectStrEqual(fns[1].symbol.asStr(), symA)
+  expectStrEqual(fns[2].symbol.asStr(), symR1)
+  expectStrEqual(fns[3].symbol.asStr(), symSig)
+  expectStrEqual(fns[4].symbol.asStr(), symSigPeer)
+  expectStrEqual(fns[5].symbol.asStr(), symDiffFrame)
+  expectStrEqual(fns[6].symbol.asStr(), symMain)
+  expectStrEqual(fns[6].symbols.asSlice()[0].asStr(), symA)
+  expectStrEqual(frag.objects.asSlice()[0].pointers.asSlice()[0].symbol.asStr(), symA)
+}
+
+test "backend.fragment_icf WebAssembly transitive folding, signatures, address-significance, and pointer rewriting" {
+  const a = testAlloc()
+
+  const symX: &[u8] = "silkc_30000000000000000000000000000001"
+  const symY: &[u8] = "silkc_30000000000000000000000000000002"
+  const symA: &[u8] = "silkc_30000000000000000000000000000003"
+  const symB: &[u8] = "silkc_30000000000000000000000000000004"
+  const symR1: &[u8] = "silkc_30000000000000000000000000000005"
+  const symR2: &[u8] = "silkc_30000000000000000000000000000006"
+  const symSig: &[u8] = "silkc_30000000000000000000000000000007"
+  const symSigPeer: &[u8] = "silkc_30000000000000000000000000000008"
+  const symDiffSig: &[u8] = "silkc_30000000000000000000000000000009"
+  const symDiffIndirectSig: &[u8] = "silkc_3000000000000000000000000000000a"
+  const symMain: &[u8] = "main"
+
+  var p0: [1]u8 = { wasm_module.i32Type() }
+  var p1: [1]u8 = { wasm_module.i64Type() }
+  var emptyU8: &[u8] = { .ptr = nullptr, .len = 0 }
+  const sI32: &[u8] = { .ptr = &p0[0], .len = 1 }
+  const sI64: &[u8] = { .ptr = &p1[0], .len = 1 }
+  var sigI32 = expectOk(wasmSignature(a, emptyU8, sI32))
+  var sigI64 = expectOk(wasmSignature(a, emptyU8, sI64))
+
+  var frag = WasmFragment.new(a)
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symX, "", "LEAF_WASM", sigI32.asBytes(), "", "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symY, "", "LEAF_WASM", sigI32.asBytes(), "", "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symA, "", "CALL_WASM", sigI32.asBytes(), symX, sigI32.asBytes())))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symB, "", "CALL_WASM", sigI32.asBytes(), symY, sigI32.asBytes())))
+  // Same body signature and callee as A, but different Signature relocation target -> must not fold.
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symDiffIndirectSig, "", "CALL_WASM", sigI32.asBytes(), symX, sigI64.asBytes())))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symR1, "", "REC__WASM", sigI32.asBytes(), symR1, "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symR2, "", "REC__WASM", sigI32.asBytes(), symR2, "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symSig, "", "SIG__WASM", sigI32.asBytes(), "", "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symSigPeer, "", "SIG__WASM", sigI32.asBytes(), "", "")))
+  // Identical entry bytes to X, but different Wasm body signature -> must not fold.
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symDiffSig, "", "LEAF_WASM", sigI64.asBytes(), "", "")))
+  _ = expectOk(frag.functions.push(makeWasmFunc(a, symMain, "main", "MAIN_WASM", sigI32.asBytes(), symB, "")))
+
+  var ptrs = Vec<WasmPointer>.new(a)
+  var wp0: WasmPointer = {
+    .offset = 0,
+    .symbol = expectOk(ByteBuf.fromSlice(a, symY)),
+    .addend = 0u64,
+    .size = 4,
+  }
+  _ = expectOk(ptrs.push(wp0))
+  var obj: WasmObjectEntry = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "vtable_wasm")),
+    .alignment = 4u64,
+    .image = expectOk(ByteBuf.fromStr(a, "0123")),
+    .pointers = ptrs,
+    .framed = false,
+    .local = false,
+    .readonly = true,
+  }
+  _ = expectOk(frag.objects.push(obj))
+
+  var addrSig = AddressSignificance.none(a)
+  _ = expectOk(addrSig.add(symSig))
+
+  const folded = expectOk(foldWasmFragment(a, &mut frag, &addrSig))
+  expectEqual(folded, 3usize) // Y->X, B->A, R2->R1
+  expectEqual(frag.functions.len(), 8usize)
+
+  const fns = frag.functions.asSlice()
+  expectStrEqual(fns[0].body.symbol.asStr(), symX)
+  expectStrEqual(fns[1].body.symbol.asStr(), symA)
+  expectStrEqual(fns[2].body.symbol.asStr(), symDiffIndirectSig)
+  expectStrEqual(fns[3].body.symbol.asStr(), symR1)
+  expectStrEqual(fns[4].body.symbol.asStr(), symSig)
+  expectStrEqual(fns[5].body.symbol.asStr(), symSigPeer)
+  expectStrEqual(fns[6].body.symbol.asStr(), symDiffSig)
+  expectStrEqual(fns[7].body.symbol.asStr(), symMain)
+  expectStrEqual(fns[7].body.symbols.asSlice()[0].asStr(), symA)
+  expectStrEqual(frag.objects.asSlice()[0].pointers.asSlice()[0].symbol.asStr(), symX)
+}

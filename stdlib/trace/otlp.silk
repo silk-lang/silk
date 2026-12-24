@@ -1,0 +1,395 @@
+// OpenTelemetry OTLP/HTTP JSON. Times are unsigned Unix nanoseconds.
+// Borrow the input only during encoding. No global provider or background I/O.
+import std.trace as trace { Attribute, SpanContext, TraceError }
+import std.log { LogLevel }
+import std.schema.json { JsonBufWriter, JsonError, bufWriteStr }
+import std.json { writeJsonFloat, JsonDoc }
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.num { f64IsFinite }
+import std.text
+import std.text.utf8
+test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectTrue, expectStrEqual }
+
+pub struct Resource {
+  pub service: str,
+  pub version: str,
+  pub scope: str,
+}
+
+pub enum SpanKind : u8 { Internal = 1, Server = 2, Client = 3, Producer = 4, Consumer = 5 }
+
+pub struct Span {
+  pub context: SpanContext,
+  pub parentId: u64,
+  pub kind: SpanKind,
+  pub name: str,
+  pub startNs: u64,
+  pub endNs: u64,
+  pub failed: bool,
+  pub fields: []const Attribute,
+}
+
+pub struct LogRecord {
+  pub context: Option<SpanContext>,
+  pub level: LogLevel,
+  pub body: str,
+  pub timeNs: u64,
+  pub fields: []const Attribute,
+}
+
+pub struct Histogram {
+  pub sum: f64,
+  pub buckets: []const u64,
+  pub bounds: []const f64,
+}
+
+pub enum Value { Counter(u64), Gauge(f64), Distribution(Histogram) }
+
+pub struct Metric {
+  pub name: str,
+  pub unit: str,
+  pub startNs: u64,
+  pub timeNs: u64,
+  pub value: Value,
+  pub fields: []const Attribute,
+}
+
+pub enum Batch { Spans([]const Span), Logs([]const LogRecord), Metrics([]const Metric) }
+
+pub fn path(batch: &Batch) -> str<'static> {
+  match *batch {
+    .Spans(_) => { return "/v1/traces" },
+    .Logs(_) => { return "/v1/logs" },
+    .Metrics(_) => { return "/v1/metrics" },
+  }
+}
+
+fn validateMetric(m: &Metric) -> Result<bool, TraceError> {
+  if (m.name.len == 0 || !utf8.isValid(m.name) || !utf8.isValid(m.unit)) return .Err(.InvalidText)
+    if (m.startNs > m.timeNs) return .Err(.InvalidTime)
+    match m.value {
+    .Gauge(v) => { if (!f64IsFinite(v)) return .Err(.InvalidAttribute) },
+    .Counter(_) => {},
+    .Distribution(h) => {
+      if (!f64IsFinite(h.sum) || h.buckets.len == 0 || h.bounds.len != h.buckets.len - 1) return .Err(.InvalidAttribute)
+        var count: u64 = 0
+      for (var i: usize = 0; i < h.buckets.len; i++) {
+        if (h.buckets[i] > ~0u64 - count) return .Err(.InvalidAttribute)
+          count += h.buckets[i]
+        if (i >= h.bounds.len) break
+          if (!f64IsFinite(h.bounds[i]) || (i != 0 && h.bounds[i] <= h.bounds[i - 1])) return .Err(.InvalidAttribute)
+      }
+    },
+  }
+  return trace.checkAttributes(m.fields, ~0usize, false, false)
+}
+
+fn validate(r: &Resource, batch: &Batch) -> Result<bool, TraceError> {
+  if (r.service.len == 0 || r.scope.len == 0 || !utf8.isValid(r.service) ||
+    !utf8.isValid(r.scope) || !utf8.isValid(r.version)) return .Err(.InvalidText)
+    match *batch {
+    .Spans(items) => {
+      for (var i: usize = 0; i < items.len; i++) {
+        var s = &items[i]
+        if (!s.context.isValid() || s.parentId == s.context.span) return .Err(.InvalidContext)
+          if (@cast<u8>(s.kind) < 1 || @cast<u8>(s.kind) > 5) return .Err(.InvalidAttribute)
+          if (s.endNs < s.startNs) return .Err(.InvalidTime)
+          if (s.name.len == 0 || !utf8.isValid(s.name)) return .Err(.InvalidText)
+          try trace.checkAttributes(s.fields, ~0usize, false, false)
+      }
+    },
+    .Logs(items) => {
+      for (var i: usize = 0; i < items.len; i++) {
+        var l = &items[i]
+        if (l.level == LogLevel.Off) return .Err(.InvalidAttribute)
+          if (!utf8.isValid(l.body)) return .Err(.InvalidText)
+          match l.context {
+          .Some(ctx) => { if (!ctx.isValid()) return .Err(.InvalidContext) },
+          .None => {},
+        }
+        try trace.checkAttributes(l.fields, ~0usize, false, false)
+      }
+    },
+    .Metrics(items) => {
+      for (var i: usize = 0; i < items.len; i++) try validateMetric(&items[i])
+    },
+  }
+  return .Ok(true)
+}
+
+fn uint(w: &mut JsonBufWriter, n: u64) -> Result<bool, JsonError> {
+  try bufWriteStr(w, "\"")
+  try w.u64Val(n)
+  return bufWriteStr(w, "\"")
+}
+
+fn ids(w: &mut JsonBufWriter, context: &SpanContext) -> Result<bool, JsonError> {
+  var tp = match trace.traceparent(context) {
+    .Ok(value) => value, .Err(_) => { return .Err(.TypeMismatch) },
+  }
+  try bufWriteStr(w, "\"traceId\":")
+  try w.strVal(tp.asStr()[3..35])
+  try bufWriteStr(w, ",\"spanId\":")
+  try w.strVal(tp.asStr()[36..52])
+  try bufWriteStr(w, ",\"flags\":")
+  return w.u64Val(@cast<u64>(context.flags))
+}
+
+fn attr(w: &mut JsonBufWriter, item: &Attribute) -> Result<bool, JsonError> {
+  try bufWriteStr(w, "{\"key\":")
+  try w.strVal(item.key)
+  try bufWriteStr(w, ",\"value\":{")
+  match item.val {
+    .Str(s) => {
+      try w.key("stringValue")
+      _ = try w.strVal(s)
+    },
+    .Int(n) => {
+      try bufWriteStr(w, "\"intValue\":\"")
+      try w.i64Val(n)
+      _ = try bufWriteStr(w, "\"")
+    },
+    .Uint(n) => {
+      // AnyValue has only a signed integer variant. Preserve large unsigned
+      // attributes exactly as decimal strings rather than rounding to double.
+      if (n > 0x7fffffffffffffffu64) try w.key("stringValue")
+        else try w.key("intValue")
+        _ = try uint(w, n)
+    },
+    .Bool(b) => {
+      try w.key("boolValue")
+      _ = try w.boolVal(b)
+    },
+    .Float(v) => {
+      try w.key("doubleValue")
+      _ = try writeJsonFloat(w, v)
+    },
+  }
+  return bufWriteStr(w, "}}")
+}
+
+fn attrs(w: &mut JsonBufWriter, fields: &[Attribute]) -> Result<bool, JsonError> {
+  try bufWriteStr(w, "\"attributes\":[")
+  for (var i: usize = 0; i < fields.len; i++) {
+    if (i != 0) try w.comma()
+      try attr(w, &fields[i])
+  }
+  return w.endArr()
+}
+
+fn span(w: &mut JsonBufWriter, s: &Span) -> Result<bool, JsonError> {
+  try w.beginObj()
+  try ids(w, &s.context)
+  if (s.parentId != 0) {
+    var parent = s.context
+    parent.span = s.parentId
+    var tp = match trace.traceparent(&parent) {
+      .Ok(v) => v, .Err(_) => { return .Err(.TypeMismatch) },
+    }
+    try bufWriteStr(w, ",\"parentSpanId\":")
+    try w.strVal(tp.asStr()[36..52])
+  }
+  try bufWriteStr(w, ",\"name\":")
+  try w.strVal(s.name)
+  try bufWriteStr(w, ",\"kind\":")
+  try w.u64Val(@cast<u64>(s.kind))
+  try bufWriteStr(w, ",\"startTimeUnixNano\":")
+  try uint(w, s.startNs)
+  try bufWriteStr(w, ",\"endTimeUnixNano\":")
+  try uint(w, s.endNs)
+  if (s.failed) try bufWriteStr(w, ",\"status\":{\"code\":2}")
+    try w.comma()
+  try attrs(w, s.fields)
+  return w.endObj()
+}
+
+fn log(w: &mut JsonBufWriter, l: &LogRecord) -> Result<bool, JsonError> {
+  try w.beginObj()
+  match l.context {
+    .Some(ctx) => {
+      try ids(w, &ctx)
+      _ = try w.comma()
+    }, .None => {},
+  }
+  try w.key("timeUnixNano")
+  try uint(w, l.timeNs)
+  try bufWriteStr(w, ",\"severityNumber\":")
+  try w.u64Val(@cast<u64>(l.level) * 4 + 1)
+  try bufWriteStr(w, ",\"body\":{\"stringValue\":")
+  try w.strVal(l.body)
+  try bufWriteStr(w, "},")
+  try attrs(w, l.fields)
+  return w.endObj()
+}
+
+fn distribution(w: &mut JsonBufWriter, h: &Histogram) -> Result<bool, JsonError> {
+  try bufWriteStr(w, "\"bucketCounts\":[")
+  var count: u64 = 0
+  for (var i: usize = 0; i < h.buckets.len; i++) {
+    if (i != 0) try w.comma()
+      try uint(w, h.buckets[i])
+    count += h.buckets[i]
+  }
+  try bufWriteStr(w, "],\"explicitBounds\":[")
+  for (var i: usize = 0; i < h.bounds.len; i++) {
+    if (i != 0) try w.comma()
+      try writeJsonFloat(w, h.bounds[i])
+  }
+  try bufWriteStr(w, "],\"count\":")
+  try uint(w, count)
+  try bufWriteStr(w, ",\"sum\":")
+  return writeJsonFloat(w, h.sum)
+}
+
+fn metric(w: &mut JsonBufWriter, m: &Metric) -> Result<bool, JsonError> {
+  try bufWriteStr(w, "{\"name\":")
+  try w.strVal(m.name)
+  try bufWriteStr(w, ",\"unit\":")
+  try w.strVal(m.unit)
+  try w.comma()
+  match m.value {
+    .Gauge(_) => { _ = try bufWriteStr(w, "\"gauge\":{") },
+    .Counter(_) => { _ = try bufWriteStr(w, "\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,") },
+    .Distribution(_) => { _ = try bufWriteStr(w, "\"histogram\":{\"aggregationTemporality\":2,") },
+  }
+  try bufWriteStr(w, "\"dataPoints\":[{\"timeUnixNano\":")
+  try uint(w, m.timeNs)
+  if (!Type.isVariant(m.value, .Gauge)) {
+    try bufWriteStr(w, ",\"startTimeUnixNano\":")
+    try uint(w, m.startNs)
+  }
+  try w.comma()
+  try attrs(w, m.fields)
+  try w.comma()
+  match m.value {
+    .Gauge(v) => {
+      try w.key("asDouble")
+      _ = try writeJsonFloat(w, v)
+    },
+    .Counter(n) => {
+      if (n > 0x7fffffffffffffffu64) {
+        try w.key("asDouble")
+        try writeJsonFloat(w, @cast<f64>(n))
+      } else {
+        try w.key("asInt")
+        try uint(w, n)
+      }
+    },
+    .Distribution(h) => { _ = try distribution(w, &h) },
+  }
+  return bufWriteStr(w, "}]}}")
+}
+
+fn write(w: &mut JsonBufWriter, r: &Resource, batch: &Batch) -> Result<bool, JsonError> {
+  match *batch {
+    .Spans(_) => { _ = try w.key("resourceSpans") },
+    .Logs(_) => { _ = try w.key("resourceLogs") },
+    .Metrics(_) => { _ = try w.key("resourceMetrics") },
+  }
+  try bufWriteStr(w, "[{\"resource\":{\"attributes\":[")
+  var name = Attribute.ofStr("service.name", r.service)
+  try attr(w, &name)
+  if (r.version.len > 0) {
+    try w.comma()
+    var version = Attribute.ofStr("service.version", r.version)
+    try attr(w, &version)
+  }
+  try bufWriteStr(w, "]},")
+  match *batch {
+    .Spans(_) => { _ = try w.key("scopeSpans") },
+    .Logs(_) => { _ = try w.key("scopeLogs") },
+    .Metrics(_) => { _ = try w.key("scopeMetrics") },
+  }
+  try bufWriteStr(w, "[{\"scope\":{\"name\":")
+  try w.strVal(r.scope)
+  try bufWriteStr(w, "},")
+  match *batch {
+    .Spans(items) => {
+      try bufWriteStr(w, "\"spans\":[")
+      for (var i: usize = 0; i < items.len; i++) {
+        if (i != 0) try w.comma()
+          try span(w, &items[i])
+      }
+    },
+    .Logs(items) => {
+      try bufWriteStr(w, "\"logRecords\":[")
+      for (var i: usize = 0; i < items.len; i++) {
+        if (i != 0) try w.comma()
+          try log(w, &items[i])
+      }
+    },
+    .Metrics(items) => {
+      try bufWriteStr(w, "\"metrics\":[")
+      for (var i: usize = 0; i < items.len; i++) {
+        if (i != 0) try w.comma()
+          try metric(w, &items[i])
+      }
+    },
+  }
+  return bufWriteStr(w, "]}]}]}")
+}
+
+pub fn appendJson(out: &mut ByteBuf, resource: &Resource, batch: &Batch) -> Result<bool, TraceError> {
+  try validate(resource, batch)
+  var start = out.len()
+  {
+    var w = JsonBufWriter.new(out)
+    match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) }, }
+    match write(&mut w, resource, batch) {
+      .Ok(_) => { return .Ok(true) },
+      .Err(_) => {
+        out.truncate(start)
+        return .Err(.OutOfMemory)
+      },
+    }
+  }
+}
+
+pub fn encode(a: AllocRef, resource: &Resource, batch: &Batch) -> Result<ByteBuf, TraceError> {
+  var out = ByteBuf.new(a)
+  try appendJson(&mut out, resource, batch)
+  return .Ok(out)
+}
+
+test "OTLP encodes fixed-width trace IDs, decimal nanoseconds, and validates before append" {
+  var r: Resource = { "compiler", "", "silk" }
+  var ctx: SpanContext = { 1, 2, 3, 1 }
+  var fields: [1]Attribute = { Attribute.ofInt("lines", 700) }
+  var spans: [1]Span = { { ctx, 4, SpanKind.Client, "load", 1, 2, false, fields[..] } }
+  var batch = Batch.Spans(spans[..])
+  var out = expectOk(encode(testAlloc(), &r, &batch))
+  expectStrEqual(path(&batch), "/v1/traces")
+  expectTrue(Type.isVariant(text.findStr(out.asStr(), "\"traceId\":\"00000000000000010000000000000002\"", 0), .Some))
+  expectTrue(Type.isVariant(text.findStr(out.asStr(), "\"startTimeUnixNano\":\"1\"", 0), .Some))
+  var before = out.len()
+  spans[0].endNs = 0
+  var invalid = Batch.Spans(spans[..])
+  expectEqual(expectErr(appendJson(&mut out, &r, &invalid)), TraceError.InvalidTime)
+  expectEqual(out.len(), before)
+}
+
+test "OTLP logs and histograms use separate envelopes and validate bucket counts" {
+  var a = testAlloc()
+  var resource: Resource = { "compiler", "0.1", "silk" }
+  var fields: [1]Attribute = { Attribute.ofUint("id", ~0u64) }
+  var noContext: Option<SpanContext> = .None
+  var logs: [1]LogRecord = { { noContext, LogLevel.Warn, "a\nb", 10, fields[..] } }
+  var batch = Batch.Logs(logs[..])
+  var out = expectOk(encode(a, &resource, &batch))
+  var doc = expectOk(JsonDoc.parse(a, out.asStr()))
+  expectTrue(Type.isVariant(doc.get(doc.root(), "resourceLogs"), .Some))
+  expectTrue(Type.isVariant(text.findStr(out.asStr(), "\"severityNumber\":13", 0), .Some))
+  expectTrue(Type.isVariant(text.findStr(out.asStr(), "\"stringValue\":\"18446744073709551615\"", 0), .Some))
+  var buckets: [2]u64 = { 1, 2 }
+  var bounds: [1]f64 = { 0.25 }
+  var hist: Histogram = { 1.5, buckets[..], bounds[..] }
+  var metrics: [1]Metric = { { "duration", "s", 1, 11, Value.Distribution(hist), fields[..0] } }
+  var points = Batch.Metrics(metrics[..])
+  var result = expectOk(encode(a, &resource, &points))
+  var parsed = expectOk(JsonDoc.parse(a, result.asStr()))
+  expectTrue(Type.isVariant(parsed.get(parsed.root(), "resourceMetrics"), .Some))
+  expectTrue(Type.isVariant(text.findStr(result.asStr(), "\"count\":\"3\"", 0), .Some))
+  buckets[1] = ~0u64
+  expectEqual(expectErr(encode(a, &resource, &points)), TraceError.InvalidAttribute)
+}

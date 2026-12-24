@@ -1,0 +1,326 @@
+// Client connections that never wait, and their readiness, for std.http.multi.
+// Uses epoll on Linux and poll elsewhere.
+import std.http { HttpError, Message }
+import std.http.message { Incoming }
+import std.net { Endpoint, NetError, TcpStream }
+import std.net.winsock as ws
+import std.os.fs as fs
+import std.os.thread as os { PollFd, EpollEventBuf }
+import std.io { Reader, IoError }
+import std.io.error { mapErrno }
+import std.collections { Vec, ByteBuf }
+import std.mem.allocator { AllocRef }
+
+// The configuration selects the portable loop on Linux, to try it there.
+const EPOLL: bool = Target.os == TargetOs.Linux && !Build.cfg("multiPoll")
+const BATCH: usize = 128
+
+// Plaintext moves its bytes with these. The calls of TcpStream do the same but
+// add about a hundred instructions to a request.
+static if (Target.os == TargetOs.Windows) {
+  unsafe fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64 { return ws.fdSend(fd, buf, len, flags) }
+  unsafe fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64 { return ws.fdRecv(fd, buf, len, flags) }
+} else {
+  extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64
+  extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
+}
+// macOS has a socket option instead, which TcpStream sets.
+const MSG_NOSIGNAL: i32 = Target.os == TargetOs.Linux ? 16384: 0
+
+/// What to wait for on a socket besides failure.
+pub enum Interest { None, Read, Write, Both }
+
+/// Whom a secure transport trusts and what it presents. One client uses one
+/// configuration for all its connections.
+pub owned struct Trust {
+  pub caFile: Option<ByteBuf>,
+  pub chainPath: Option<ByteBuf>,
+  pub keyPath: ByteBuf,
+  pub fullHandshake: bool,
+}
+
+impl Trust {
+  pub fn none(a: AllocRef) -> Self {
+    var trust: Self = { .None, .None, ByteBuf.new(a), false }
+    return trust
+  }
+}
+
+/// One connection of a client, which may be closed. Reads and sends report
+/// WouldBlock instead of waiting. A read also reports it through dry.
+pub interface Transport {
+  /// True for HTTPS. Such a transport takes input from its socket ahead of
+  /// the reads, so an idle socket does not mean that nothing is left to read.
+  fn secure(self: &Self) -> bool
+  /// Start to connect a closed transport. Ok(false) means that the address
+  /// cannot be reached, and Err that this process has no socket to spare.
+  fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError>
+  /// Continue after the first event. None means that requests may be sent.
+  /// ConnectFailed leaves the hope that another address works.
+  fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError>
+  fn fd(self: &Self) -> i32
+  fn isOpen(self: &Self) -> bool
+  fn close(self: &mut Self)
+  /// After less than everything was accepted, go on with the bytes that
+  /// follow. They must not have changed, but may lie elsewhere.
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError>
+  fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError>
+  /// Read straight into the body of a message with incoming.receive.
+  fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError>
+  /// The last read found nothing.
+  fn dry(self: &Self) -> bool
+  /// What a busy connection waits for, given whether data is left to send.
+  fn wants(self: &Self, unsent: bool) -> Interest
+  /// Input has left the socket and was not read.
+  fn buffered(self: &Self) -> bool
+  /// Handle the events of an idle connection. True if they concerned the
+  /// transport alone and the connection may stay.
+  fn quiet(self: &mut Self) -> bool
+  /// True if nothing that concerns HTTP has arrived. Any data is lost.
+  fn silent(self: &mut Self) -> bool
+}
+
+// True if the latest failure to make a socket was a lack of descriptors or
+// memory, so closing another one may help. A system without IPv6 also refuses
+// a socket for such an address, but the next address may work.
+fn exhausted() -> bool {
+  static if (Target.os == TargetOs.Windows) {
+    // WSAEMFILE, WSAENOBUFS and WSA_NOT_ENOUGH_MEMORY
+    var err = unsafe { ws.WSAGetLastError() }
+    return err == 10024 || err == 10055 || err == 8
+  } else {
+    // EMFILE, ENFILE, ENOMEM and ENOBUFS
+    var err = unsafe { fs.errno() }
+    return err == 24 || err == 23 || err == 12 || err == (Target.os == TargetOs.Linux ? 105 : 55)
+  }
+}
+
+/// `start` for a transport over this stream.
+pub fn begin(stream: &mut Option<TcpStream>, ep: Endpoint) -> Result<bool, IoError> {
+  match TcpStream.startConnect(ep) {
+    .Ok(made) => { *stream = .Some(made) },
+    .Err(e) => {
+      var lacking = e == NetError.SocketFailed && exhausted()
+      *stream = .None
+      if (lacking) return .Err(.SystemError)
+        return .Ok(false)
+    },
+  }
+  return .Ok(true)
+}
+
+/// True if this process can open two more files.
+pub fn hasDescriptors() -> bool {
+  static if (Target.os == TargetOs.Windows) {
+    return true
+  } else {
+    var pair: [2]i32 = {}
+    if (unsafe { os.pipe2(&mut pair[0], os.O_CLOEXEC) } != 0) return false
+      unsafe {
+      _ = fs.close(pair[0])
+      _ = fs.close(pair[1])
+    }
+    return true
+  }
+}
+
+/// The outcome of a connection attempt that is no longer in progress. Only a
+/// connected socket has a peer, so one system call tells.
+pub fn connected(stream: &Option<TcpStream>) -> bool {
+  return match stream {
+    .Some(s) => match s.peerAddress() { .Ok(_) => true, .Err(_) => false, },
+    .None => false,
+  }
+}
+
+/// Plaintext over TCP.
+pub owned struct Socket {
+  _stream: Option<TcpStream>,
+  // The descriptor of the stream, or negative.
+  _fd: i32,
+  _dry: bool,
+}
+
+impl Socket {
+  pub fn none() -> Self {
+    var socket: Socket = { .None, -1, false }
+    return socket
+  }
+}
+
+impl Transport for Socket {
+  fn secure(self: &Self) -> bool { return false }
+
+  fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError> {
+    self.close()
+    var open = try begin(&mut self._stream, ep)
+    if let .Some(stream) = &self._stream { self._fd = stream.fd() }
+    return .Ok(open)
+  }
+
+  fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError> {
+    return connected(&self._stream) ? .Ok(.None) : .Err(.ConnectFailed)
+  }
+
+  fn fd(self: &Self) -> i32 { return self._fd }
+  fn isOpen(self: &Self) -> bool { return self._fd >= 0 }
+
+  fn close(self: &mut Self) {
+    self._stream = .None
+    self._fd = -1
+  }
+
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    while (true) {
+      var n = unsafe { send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL) }
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        var err = unsafe { fs.errno() }
+      if (err != os.EINTR) return .Err(mapErrno(err))
+    }
+  }
+
+  fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    while (true) {
+      var n = unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, 0) }
+      self._dry = false
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        var err = unsafe { fs.errno() }
+      if (err == os.EINTR) continue
+        self._dry = err == os.EAGAIN || err == os.EWOULDBLOCK
+      return .Err(mapErrno(err))
+    }
+  }
+
+  fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError> {
+    return incoming.receive(msg, self)
+  }
+
+  fn dry(self: &Self) -> bool { return self._dry }
+  fn wants(self: &Self, unsent: bool) -> Interest { return unsent ? .Both : .Read }
+  fn buffered(self: &Self) -> bool { return false }
+  fn quiet(self: &mut Self) -> bool { return false }
+
+  fn silent(self: &mut Self) -> bool {
+    var byte: [1]u8 = {}
+    return match self.read(byte[..]) { .Ok(_) => false, .Err(_) => self._dry, }
+  }
+}
+
+impl Reader for Socket {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> { return self.read(buf) }
+}
+
+// Level-triggered, so what one event leaves unread is reported again and no
+// connection can keep the others waiting.
+static if (EPOLL) {
+  pub owned struct Poller {
+    _fd: i32,
+    _count: usize,
+    _events: [BATCH]EpollEventBuf,
+  }
+
+  impl Drop for Poller {
+    fn drop(self: &mut Self) {
+      if (self._fd >= 0) { _ = unsafe { fs.close(self._fd) } }
+      self._fd = -1
+    }
+  }
+
+  impl Poller {
+    pub fn new(a: AllocRef) -> Option<Self> {
+      _ = a
+      var fd = unsafe { os.epoll_create1(os.EPOLL_CLOEXEC) }
+      if (fd < 0) return .None
+        var poller: Poller = { fd, 0, {} }
+      return .Some(poller)
+    }
+
+    /// Change what an open socket waits for. The key comes back with its events.
+    pub fn watch(self: &mut Self, fd: i32, key: u64, before: Interest, now: Interest) -> bool {
+      var bits: u32 = 0
+      if (now == Interest.Read || now == Interest.Both) bits |= os.EPOLLIN
+        if (now == Interest.Write || now == Interest.Both) bits |= os.EPOLLOUT
+        var event = os.epollEventMake(bits, key)
+      var op = before == Interest.None ? os.EPOLL_CTL_ADD : os.EPOLL_CTL_MOD
+      return unsafe { os.epoll_ctl(self._fd, op, fd, &mut event) } == 0
+    }
+
+    /// Call this before closing a watched socket.
+    pub fn forget(self: &mut Self, fd: i32) {}
+
+    /// The number of keys that key returns. Zero after the timeout or a
+    /// signal. A negative timeout waits indefinitely.
+    pub fn wait(self: &mut Self, timeoutMs: i32) -> usize {
+      var n = unsafe {
+        os.epoll_wait(self._fd, &mut self._events[0], @cast<i32>(BATCH), timeoutMs)
+      }
+      self._count = n > 0 ? @cast<usize>(n) : 0
+      return self._count
+    }
+
+    /// The latest wait may have left out sockets that were ready. Those come
+    /// first in the next ones.
+    pub fn more(self: &Self) -> bool { return self._count == BATCH }
+
+    pub fn key(self: &Self, index: usize) -> u64 { return os.epollEventData(&self._events[index]) }
+  }
+} else {
+  pub owned struct Poller {
+    _fds: Vec<PollFd>,
+    _keys: Vec<u64>,
+    _ready: Vec<u64>,
+  }
+
+  impl Poller {
+    pub fn new(a: AllocRef) -> Option<Self> {
+      var poller: Poller = { Vec<PollFd>.new(a), Vec<u64>.new(a), Vec<u64>.new(a) }
+      return .Some(poller)
+    }
+
+    fn find(self: &Self, fd: i32) -> usize {
+      var i: usize = 0
+      while (i < self._fds.len() && self._fds.at(i).fd != fd) i++
+        return i
+    }
+
+    pub fn watch(self: &mut Self, fd: i32, key: u64, before: Interest, now: Interest) -> bool {
+      var bits: i16 = 0
+      if (now == Interest.Read || now == Interest.Both) bits |= os.POLLIN
+        if (now == Interest.Write || now == Interest.Both) bits |= os.POLLOUT
+        if (before != Interest.None) {
+        self._fds.asMutSlice()[self.find(fd)].events = bits
+        return true
+      }
+      if let .Err(_) = self._keys.push(key) { return false }
+      // Room for every key at once, so waiting never allocates.
+      var entry: PollFd = { fd, bits, 0 }
+      var ok = match self._ready.reserve(self._keys.len()) { .Ok(_) => true, .Err(_) => false, }
+      if (ok) ok = match self._fds.push(entry) { .Ok(_) => true, .Err(_) => false, }
+      if (!ok) { _ = self._keys.pop() }
+      return ok
+    }
+
+    pub fn forget(self: &mut Self, fd: i32) {
+      var at = self.find(fd)
+      if (at == self._fds.len()) return
+        _ = self._fds.swapRemove(at)
+      _ = self._keys.swapRemove(at)
+    }
+
+    pub fn wait(self: &mut Self, timeoutMs: i32) -> usize {
+      self._ready.clear()
+      var fds = self._fds.asMutSlice()
+      var none: *PollFd = nullptr
+      var n = unsafe { os.poll(fds.len == 0 ? none : &mut fds[0], @cast<u64>(fds.len), timeoutMs) }
+      if (n <= 0) return 0
+        for (var i: usize = 0; i < fds.len; i++) {
+        if (fds[i].revents != 0) { _ = self._ready.push(*self._keys.at(i)) }
+      }
+      return self._ready.len()
+    }
+
+    pub fn more(self: &Self) -> bool { return false }
+
+    pub fn key(self: &Self, index: usize) -> u64 { return *self._ready.at(index) }
+  }
+}

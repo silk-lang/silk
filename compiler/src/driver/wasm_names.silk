@@ -1,0 +1,359 @@
+//! Rewrites function names in a linked WebAssembly module's custom `name` section
+//! (`driver.wasm_names`).
+//!
+//! # Details
+//! Symbols stay content-derived, so objects and the codegen cache do not change; only the
+//! function-names subsection (id 1) of the custom `name` section is rewritten. A `$enter` or
+//! `$step` function takes its base function's readable name with the `$...` suffix preserved,
+//! unknown names are left untouched, and every other section and subsection is copied verbatim.
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+import std.text as text
+
+/// Readable names indexed by symbol, populated with [`FunctionNames.add`].
+pub owned struct FunctionNames {
+  _alloc: AllocRef,
+  symbols: Vec<ByteBuf>,
+  names: Vec<ByteBuf>,
+  index: InternIndex,
+}
+
+impl FunctionNames {
+  /// Creates an empty table. It allocates nothing until the first [`FunctionNames.add`].
+  pub fn new(a: AllocRef) -> Self {
+    var t: FunctionNames = {
+      ._alloc = a,
+      .symbols = Vec<ByteBuf>.new(a),
+      .names = Vec<ByteBuf>.new(a),
+      .index = InternIndex.new(a),
+    }
+    return t
+  }
+
+  /// Alias for [`FunctionNames.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> Self {
+    return FunctionNames.new(a)
+  }
+
+  /// Names the function `symbol` as `name`. The first name added for a symbol wins.
+  pub fn add(self: &mut Self, symbol: &[u8], name: &[u8]) -> Result<bool, AllocError> {
+    var a = self._alloc
+    _ = try self.index.record(InternIndex.hashBytes(0, symbol))
+    try self.symbols.push(try ByteBuf.fromSlice(a, symbol))
+    try self.names.push(try ByteBuf.fromSlice(a, name))
+    return .Ok(true)
+  }
+
+  /// Returns the SipHash-1-3-128 digest of every symbol and name, in insertion order.
+  pub fn digest(self: &Self) -> ContentHash {
+    var symbols = self.symbols.asSlice()
+    var names = self.names.asSlice()
+    var stream = ContentHash.stream()
+    var at: usize = 0
+    while (at < symbols.len) {
+      stream.appendWord(@cast<u64>(symbols[at].len()), 4)
+      stream.append(symbols[at].asBytes())
+      stream.appendWord(@cast<u64>(names[at].len()), 4)
+      stream.append(names[at].asBytes())
+      at = at + 1
+    }
+    return stream.finish()
+  }
+
+  /// Returns the number of names added.
+  pub fn length(self: &Self) -> usize {
+    return self.symbols.len()
+  }
+
+  /// Alias for [`FunctionNames.length`].
+  pub fn len(self: &Self) -> usize {
+    return self.symbols.len()
+  }
+
+  /// Returns the readable name added for `symbol`, or `.None`.
+  pub fn lookup<'a>(self: &'a Self, symbol: &[u8]) -> Option<&'a [u8]> {
+    var symbols = self.symbols.asSlice()
+    var names = self.names.asSlice()
+    var at = self.index.first(InternIndex.hashBytes(0, symbol))
+    while (at != NO_ENTRY) {
+      if (text.eq(symbols[at].asBytes(), symbol)) {
+        return .Some(names[at].asBytes())
+      }
+      at = self.index.after(at)
+    }
+    return .None
+  }
+}
+
+/// A read cursor in a WebAssembly binary; `failed` is set once a read runs past `end` or a
+/// LEB128 number is malformed.
+pub struct Reader {
+  pub at: usize,
+  pub end: usize,
+  pub failed: bool,
+}
+
+/// Reads the next byte at `reader.at`, or returns `0` with `reader.failed = true` past `end`.
+pub fn readByte(bytes: &[u8], reader: &mut Reader) -> u8 {
+  if (reader.at >= reader.end) {
+    reader.failed = true
+    return 0
+  }
+  var value = bytes[reader.at]
+  reader.at = reader.at + 1
+  return value
+}
+
+/// Reads an unsigned LEB128 number of at most 32 bits.
+pub fn readNumber(bytes: &[u8], reader: &mut Reader) -> usize {
+  var value: usize = 0
+  var shift: u32 = 0
+  while (true) {
+    var b = readByte(bytes, reader)
+    if (reader.failed) {
+      return 0
+    }
+    value = value | ((@cast<usize>(b & 127)) << shift)
+    if ((b & 128) == 0) {
+      return value
+    }
+    shift = shift + 7
+    if (shift > 28) {
+      reader.failed = true
+      return 0
+    }
+  }
+  return value
+}
+
+/// Appends `value` as an unsigned LEB128 number.
+pub fn appendNumber(output: &mut ByteBuf, value: usize) -> Result<bool, AllocError> {
+  var rest = value
+  while (true) {
+    var low = @cast<u8>(rest & 127)
+    rest = rest >> 7
+    if (rest == 0) {
+      return output.push(low)
+    }
+    try output.push(low | 128)
+  }
+  return .Ok(true)
+}
+
+/// Appends a section or subsection: its `id`, its LEB128 length, and `payload`.
+pub fn appendPart(output: &mut ByteBuf, id: u8, payload: &[u8]) -> Result<bool, AllocError> {
+  try output.push(id)
+  _ = try appendNumber(output, payload.len)
+  return output.pushBytes(payload)
+}
+
+fn suffixStart(name: &[u8]) -> usize {
+  var at = name.len
+  while (at > 0) {
+    at = at - 1
+    if (name[at] == '$') {
+      return at
+    }
+  }
+  return NO_ENTRY
+}
+
+fn renamedFunctions(
+  a: AllocRef,
+  bytes: &[u8],
+  start: usize,
+  end: usize,
+  names: &FunctionNames,
+) -> Result<Option<ByteBuf>, AllocError> {
+  var reader: Reader = { .at = start, .end = end, .failed = false }
+  var count = readNumber(bytes, &mut reader)
+  var output = ByteBuf.new(a)
+  _ = try appendNumber(&mut output, count)
+  var entry: usize = 0
+  while (entry < count && !reader.failed) {
+    var funcIdx = readNumber(bytes, &mut reader)
+    var length = readNumber(bytes, &mut reader)
+    if (reader.failed || length > reader.end - reader.at) {
+      return .Ok(.None)
+    }
+    var name = bytes[reader.at..reader.at + length]
+    reader.at = reader.at + length
+    _ = try appendNumber(&mut output, funcIdx)
+    var chosen = name
+    var suffix = name[name.len..name.len]
+    match names.lookup(name) {
+      .Some(v) => { chosen = v },
+      .None => {
+        var split = suffixStart(name)
+        if (split != NO_ENTRY) {
+          match names.lookup(name[0..split]) {
+            .Some(v) => {
+              chosen = v
+              suffix = name[split..name.len]
+            },
+            .None => {},
+          }
+        }
+      },
+    }
+    _ = try appendNumber(&mut output, chosen.len + suffix.len)
+    try output.pushBytes(chosen)
+    try output.pushBytes(suffix)
+    entry = entry + 1
+  }
+  if (reader.failed || reader.at != end) {
+    return .Ok(.None)
+  }
+  return .Ok(.Some(output))
+}
+
+fn renamedNameSection(
+  a: AllocRef,
+  bytes: &[u8],
+  start: usize,
+  end: usize,
+  names: &FunctionNames,
+) -> Result<Option<ByteBuf>, AllocError> {
+  var reader: Reader = { .at = start, .end = end, .failed = false }
+  var output = ByteBuf.new(a)
+  while (reader.at < end) {
+    var id = readByte(bytes, &mut reader)
+    var length = readNumber(bytes, &mut reader)
+    if (reader.failed || length > end - reader.at) {
+      return .Ok(.None)
+    }
+    var body = reader.at
+    reader.at = reader.at + length
+    if (id == 1) {
+      var renamed = match try renamedFunctions(a, bytes, body, body + length, names) {
+        .Some(v) => v,
+        .None => { return .Ok(.None) },
+      }
+      _ = try appendPart(&mut output, id, renamed.asBytes())
+    } else {
+      _ = try appendPart(&mut output, id, bytes[body..body + length])
+    }
+  }
+  return .Ok(.Some(output))
+}
+
+/// Returns `module` with the functions listed in `names` renamed inside its custom `name`
+/// section, or `.None` when `module` is malformed or has no `name` section.
+pub fn rename(
+  a: AllocRef,
+  module: &[u8],
+  names: &FunctionNames,
+) -> Result<Option<ByteBuf>, AllocError> {
+  var hdr: [8]u8 = { 0, 0x61, 0x73, 0x6D, 1, 0, 0, 0 }
+  var header: &[u8] = { .ptr = &hdr[0], .len = 8 }
+  if (module.len < 8 || !text.eq(module[0..8], header)) {
+    return .Ok(.None)
+  }
+  var reader: Reader = { .at = 8, .end = module.len, .failed = false }
+  var output = try ByteBuf.fromSlice(a, header)
+  var didRename = false
+  while (reader.at < module.len) {
+    var start = reader.at
+    var id = readByte(module, &mut reader)
+    var length = readNumber(module, &mut reader)
+    if (reader.failed || length > module.len - reader.at) {
+      return .Ok(.None)
+    }
+    var body = reader.at
+    var end = body + length
+    reader.at = end
+    var copied = true
+    if (id == 0) {
+      var inner: Reader = { .at = body, .end = end, .failed = false }
+      var nameLength = readNumber(module, &mut inner)
+      if (inner.failed || nameLength > end - inner.at) {
+        return .Ok(.None)
+      }
+      if (text.eq(module[inner.at..inner.at + nameLength], "name")) {
+        var contents = inner.at + nameLength
+        var rewritten = match try renamedNameSection(a, module, contents, end, names) {
+          .Some(v) => v,
+          .None => { return .Ok(.None) },
+        }
+        var payload = ByteBuf.new(a)
+        _ = try appendNumber(&mut payload, nameLength)
+        try payload.pushStr("name")
+        try payload.pushBytes(rewritten.asBytes())
+        _ = try appendPart(&mut output, 0, payload.asBytes())
+        copied = false
+        didRename = true
+      }
+    }
+    if (copied) {
+      try output.pushBytes(module[start..end])
+    }
+  }
+  if (!didRename) {
+    return .Ok(.None)
+  }
+  return .Ok(.Some(output))
+}
+
+test "driver.wasm_names FunctionNames lookup, digest, and $step suffix renaming" {
+  var a = testAlloc()
+  var tbl = FunctionNames.new(a)
+  _ = expectOk(tbl.add("silk_abc", "main.pick"))
+  _ = expectOk(tbl.add("silk_abc", "ignored_second"))
+  expectEqual(tbl.length(), 2usize)
+  match tbl.lookup("silk_abc") {
+    .Some(v) => { expectStrEqual(v, "main.pick") },
+    .None => { expectTrue(false) },
+  }
+  expectNone(tbl.lookup("unknown"))
+  var d1 = tbl.digest()
+  var d2 = tbl.digest()
+  expectTrue(ContentHash.equals(d1, d2))
+
+  // Construct minimal wasm binary with custom "name" section containing silk_abc and silk_abc$step.
+  var modBuf = ByteBuf.new(a)
+  var hdr: [8]u8 = { 0, 0x61, 0x73, 0x6D, 1, 0, 0, 0 }
+  var hdrSl: &[u8] = { .ptr = &hdr[0], .len = 8 }
+  _ = expectOk(modBuf.pushBytes(hdrSl))
+
+  var funcSub = ByteBuf.new(a)
+  _ = expectOk(appendNumber(&mut funcSub, 3))
+  _ = expectOk(appendNumber(&mut funcSub, 0))
+  _ = expectOk(appendNumber(&mut funcSub, 8))
+  _ = expectOk(funcSub.pushStr("silk_abc"))
+  _ = expectOk(appendNumber(&mut funcSub, 1))
+  _ = expectOk(appendNumber(&mut funcSub, 13))
+  _ = expectOk(funcSub.pushStr("silk_abc$step"))
+  _ = expectOk(appendNumber(&mut funcSub, 2))
+  _ = expectOk(appendNumber(&mut funcSub, 4))
+  _ = expectOk(funcSub.pushStr("keep"))
+
+  var namePayload = ByteBuf.new(a)
+  _ = expectOk(appendNumber(&mut namePayload, 4))
+  _ = expectOk(namePayload.pushStr("name"))
+  _ = expectOk(appendPart(&mut namePayload, 1, funcSub.asBytes()))
+  _ = expectOk(appendPart(&mut modBuf, 0, namePayload.asBytes()))
+
+  var rewritten = expectSome(expectOk(rename(a, modBuf.asBytes(), &tbl)))
+  _ = expectSome(text.findStr(rewritten.asStr(), "main.pick", 0))
+  _ = expectSome(text.findStr(rewritten.asStr(), "main.pick$step", 0))
+  _ = expectSome(text.findStr(rewritten.asStr(), "keep", 0))
+  expectNone(text.findStr(rewritten.asStr(), "silk_abc", 0))
+
+  // Header-only module without name section returns None.
+  expectNone(expectOk(rename(a, hdrSl, &tbl)))
+  expectFalse(text.eq(modBuf.asStr(), rewritten.asStr()))
+}

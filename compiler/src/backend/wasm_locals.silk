@@ -1,0 +1,1280 @@
+//! Assigns typed wasm locals to non-overlapping lifetimes in a structured function body
+//! (`backend.wasm_locals`).
+import backend.wasm_module
+import backend.wasm_object
+import backend.wasm_object { Relocation, RelocationKind }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+test import std.testing { expectEqual, expectOk, testAlloc }
+
+const NO_INDEX: usize = ~0usize
+
+struct Block {
+  start: usize,
+  end: usize,
+  predecessor: usize,
+  definition: usize,
+  visited: usize,
+}
+
+struct Edge {
+  from: usize,
+  next: usize,
+}
+
+struct Label {
+  target: usize,
+  condition: usize,
+  isLoop: bool,
+}
+
+struct Access {
+  start: usize,
+  end: usize,
+  local: usize,
+  block: usize,
+  previous: usize,
+}
+
+struct Lifetime {
+  first: usize,
+  last: usize,
+  access: usize,
+  slot: usize,
+  readCount: usize,
+  writeCount: usize,
+  next: usize,
+}
+
+owned struct Flow {
+  blocks: Vec<Block>,
+  edges: Vec<Edge>,
+  labels: Vec<Label>,
+}
+
+struct FrameInfo {
+  isVoidBlock: bool,
+  referenced: bool,
+  remove: bool,
+}
+
+fn pushRepeated<T>(v: &mut Vec<T>, value: T, count: usize) -> Result<bool, AllocError> {
+  try v.reserve(count)
+  var i: usize = 0
+  while (i < count) {
+    try v.push(value)
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+fn newBlock(flow: &mut Flow, start: usize) -> Result<usize, AllocError> {
+  var id = flow.blocks.len()
+  var blk: Block = {
+    .start = start,
+    .end = start,
+    .predecessor = NO_INDEX,
+    .definition = NO_INDEX,
+    .visited = NO_INDEX,
+  }
+  try flow.blocks.push(blk)
+  return .Ok(id)
+}
+
+fn edge(flow: &mut Flow, from: usize, to: usize) -> Result<bool, AllocError> {
+  var next = flow.blocks.asSlice()[to].predecessor
+  flow.blocks.asMutSlice()[to].predecessor = flow.edges.len()
+  var e: Edge = { .from = from, .next = next }
+  return flow.edges.push(e)
+}
+
+fn branch(flow: &mut Flow, from: usize, depth: usize) -> Result<bool, AllocError> {
+  var labelCount = flow.labels.len()
+  // A branch to the implicit function label returns.
+  if (depth < labelCount) {
+    var target = flow.labels.asSlice()[labelCount - 1 - depth].target
+    try edge(flow, from, target)
+  }
+  return .Ok(true)
+}
+
+// Records the predecessors of each straight-line block. Forward labels have an empty join
+// block whose position becomes known at end. A loop branches back to its first instruction.
+fn control(flow: &mut Flow, code: &[u8], start: usize, end: usize, from: usize) -> Result<usize, AllocError> {
+  var op = code[start]
+  var next = try newBlock(flow, end)
+  flow.blocks.asMutSlice()[from].end = start
+  if (op >= 2 && op <= 4) {
+    try edge(flow, from, next)
+    var target = next
+    if (op != 3) {
+      target = try newBlock(flow, end)
+    }
+    var condition = NO_INDEX
+    if (op == 4) {
+      condition = from
+    }
+    var lbl: Label = {
+      .target = target,
+      .condition = condition,
+      .isLoop = op == 3,
+    }
+    try flow.labels.push(lbl)
+  } else if (op == 5 || op == 0x0B) {
+    var top = flow.labels.len() - 1
+    var label = flow.labels.asSlice()[top]
+    if (op == 5) {
+      try edge(flow, from, label.target)
+      try edge(flow, label.condition, next)
+      flow.labels.asMutSlice()[top].condition = NO_INDEX
+    } else {
+      _ = flow.labels.pop()
+      if (label.isLoop) {
+        try edge(flow, from, next)
+      } else {
+        flow.blocks.asMutSlice()[label.target].start = start
+        flow.blocks.asMutSlice()[label.target].end = start
+        try edge(flow, from, label.target)
+        if (label.condition != NO_INDEX) {
+          try edge(flow, label.condition, label.target)
+        }
+        try edge(flow, label.target, next)
+      }
+    }
+  } else if (op == 0x0C || op == 0x0D || op == 0x0E) {
+    var at = start + 1
+    var count: usize = 1
+    if (op == 0x0E) {
+      count = wasm_object.readCount(code, &mut at) + 1
+    }
+    while (count > 0) {
+      try branch(flow, from, @cast<usize>(wasm_object.readUnsigned(code, &mut at)))
+      count = count - 1
+    }
+    if (op == 0x0D) {
+      try edge(flow, from, next)
+    }
+  }
+  return .Ok(next)
+}
+
+// Returns the byte after an instruction emitted by WasmBody. An unknown encoding leaves the
+// function in its original allocation. The linker inserts relocated immediates at their recorded offsets.
+fn instructionEnd(code: &[u8], start: usize, relocated: bool) -> usize {
+  var op = code[start]
+  var at = start + 1
+  var operands: usize = 0
+  if (op <= 1 || op == 5 || op == 0x0B || op == 0x0F || op == 0x1A || op == 0x1B || (op >= 0x45 && op <= 0xC4)) {
+    return at
+  }
+  if (op == 0x43) {
+    return at + 4
+  }
+  if (op == 0x44) {
+    return at + 8
+  }
+  if (
+    (op >= 2 && op <= 4) || op == 0x0C || op == 0x0D || op == 0x10 || op == 0x12
+    || (op >= 0x20 && op <= 0x26) || (op >= 0x3F && op <= 0x42)
+  ) {
+    operands = 1
+  } else if (op == 0x11 || op == 0x13 || (op >= 0x28 && op <= 0x3E)) {
+    operands = 2
+  } else if (op == 0x0E) {
+    operands = wasm_object.readCount(code, &mut at) + 1
+  } else if (op == 0xFC) {
+    var sub = wasm_object.readUnsigned(code, &mut at)
+    if (sub == 10) {
+      operands = 2
+    } else if (sub == 11) {
+      operands = 1
+    } else if (sub > 7) {
+      return NO_INDEX
+    }
+  } else if (op == 0xFD) {
+    var sub = wasm_object.readUnsigned(code, &mut at)
+    if (sub == 12 || sub == 13) {
+      if (at + 16 > code.len) {
+        return NO_INDEX
+      }
+      return at + 16
+    }
+    if (sub >= 0x15 && sub <= 0x22) {
+      if (at + 1 > code.len) {
+        return NO_INDEX
+      }
+      return at + 1
+    }
+    if (sub <= 11 || sub == 0x5C || sub == 0x5D) {
+      operands = 2
+    } else if (sub >= 0x54 && sub <= 0x5B) {
+      _ = wasm_object.readUnsigned(code, &mut at)
+      _ = wasm_object.readUnsigned(code, &mut at)
+      if (at + 1 > code.len) {
+        return NO_INDEX
+      }
+      return at + 1
+    }
+  } else if (op == 0xFE) {
+    var sub = wasm_object.readUnsigned(code, &mut at)
+    if (sub == 3) {
+      operands = 1
+    } else if (sub <= 2 || (sub >= 0x10 && sub <= 0x4E)) {
+      operands = 2
+    } else {
+      return NO_INDEX
+    }
+  } else {
+    return NO_INDEX
+  }
+  if (relocated) {
+    if (operands == 0) {
+      return NO_INDEX
+    }
+    operands = operands - 1
+  }
+  while (operands > 0 && at < code.len) {
+    _ = wasm_object.readUnsigned(code, &mut at)
+    operands = operands - 1
+  }
+  if (operands != 0) {
+    return NO_INDEX
+  }
+  return at
+}
+
+// Walk backwards from reads before the first write in their block. A predecessor with a write
+// supplies the value; all other predecessors need it live on entry. Reaching the function
+// entry includes its initial zero. Intervals include both ends of every live back edge.
+fn allocate(
+  a: AllocRef,
+  flow: &mut Flow,
+  code: &[u8],
+  uses: &[Access],
+  lives: &mut [Lifetime],
+  types: &[u8],
+  copyHint: &[usize],
+) -> Result<Vec<u8>, AllocError> {
+  var blocks = flow.blocks.asMutSlice()
+  var edges = flow.edges.asSlice()
+  var work = Vec<usize>.new(a)
+  var starts = try Vec<usize>.withCapacity(a, code.len + 1)
+  try pushRepeated<usize>(&mut starts, NO_INDEX, code.len + 1)
+
+  var local: usize = 0
+  while (local < lives.len) {
+    var life = &mut lives[local]
+    var at = life.access
+    var current = NO_INDEX
+    var reads = false
+    // Accesses of one block are contiguous, in reverse instruction order.
+    while (at != NO_INDEX) {
+      var use = uses[at]
+      if (current != use.block) {
+        if (reads) {
+          try work.push(current)
+        }
+        current = use.block
+      }
+      reads = code[use.start] == 0x20
+      if (!reads) {
+        blocks[current].definition = local
+      }
+      at = use.previous
+    }
+    if (reads) {
+      try work.push(current)
+    }
+    while let .Some(node) = work.pop() {
+      if (blocks[node].visited != local) {
+        blocks[node].visited = local
+        if (blocks[node].start < life.first) {
+          life.first = blocks[node].start
+        }
+        var link = blocks[node].predecessor
+        while (link != NO_INDEX) {
+          var pred = edges[link].from
+          if (blocks[pred].end > life.last) {
+            life.last = blocks[pred].end
+          }
+          if (blocks[pred].definition != local && blocks[pred].visited != local) {
+            try work.push(pred)
+          }
+          link = edges[link].next
+        }
+      }
+    }
+    if (life.readCount > 0) {
+      life.next = starts.asSlice()[life.first]
+      starts.asMutSlice()[life.first] = local
+    }
+    local = local + 1
+  }
+
+  var assigned = Vec<u8>.new(a)
+  var ends = Vec<usize>.new(a)
+  var startsSlice = starts.asSlice()
+  var pos: usize = 0
+  while (pos < startsSlice.len) {
+    local = startsSlice[pos]
+    while (local != NO_INDEX) {
+      var ty = types[local]
+      var slot = NO_INDEX
+      var hint = copyHint[local]
+      if (hint != NO_INDEX) {
+        var pref = lives[hint].slot
+        if (pref != NO_INDEX && assigned.asSlice()[pref] == ty && ends.asSlice()[pref] < pos) {
+          slot = pref
+        }
+      }
+      if (slot == NO_INDEX) {
+        slot = 0
+        var assignedSlice = assigned.asSlice()
+        var endsSlice = ends.asSlice()
+        while (slot < assignedSlice.len && (endsSlice[slot] >= pos || assignedSlice[slot] != ty)) {
+          slot = slot + 1
+        }
+      }
+      if (slot == assigned.len()) {
+        try assigned.push(ty)
+        try ends.push(lives[local].last)
+      } else {
+        ends.asMutSlice()[slot] = lives[local].last
+      }
+      lives[local].slot = slot
+      local = lives[local].next
+    }
+    pos = pos + 1
+  }
+  return .Ok(assigned)
+}
+
+// Returns the swapped-operand single-byte opcode for a commutative binary op or integer comparison
+// matching `ty` (`i32` or `i64`), or `0` if `op` cannot be swapped.
+fn swappedOpForType(op: u8, ty: u8) -> u8 {
+  if (ty == wasm_module.i32Type()) {
+    return match op {
+      0x6A | 0x6C | 0x71 | 0x72 | 0x73 | 0x46 | 0x47 => op,
+      0x48 => 0x4A,
+      0x4A => 0x48,
+      0x49 => 0x4B,
+      0x4B => 0x49,
+      0x4C => 0x4E,
+      0x4E => 0x4C,
+      0x4D => 0x4F,
+      0x4F => 0x4D,
+      _ => 0,
+    }
+  }
+  if (ty == wasm_module.i64Type()) {
+    return match op {
+      0x7C | 0x7E | 0x83 | 0x84 | 0x85 | 0x51 | 0x52 => op,
+      0x53 => 0x55,
+      0x55 => 0x53,
+      0x54 => 0x56,
+      0x56 => 0x54,
+      0x57 => 0x59,
+      0x59 => 0x57,
+      0x58 => 0x5A,
+      0x5A => 0x58,
+      _ => 0,
+    }
+  }
+  return 0
+}
+
+// Whether `code[start..end]` is a single side-effect-free push (`i32.const`, `i64.const`, or
+// `local.get` of a parameter `< parameters`).
+fn isSimplePush(code: &[u8], start: usize, end: usize, parameters: usize, ty: u8) -> bool {
+  if (start >= end) {
+    return false
+  }
+  var op = code[start]
+  if ((op == 0x41 && ty == wasm_module.i32Type()) || (op == 0x42 && ty == wasm_module.i64Type())) {
+    var cursor = start + 1
+    _ = wasm_object.readUnsigned(code, &mut cursor)
+    return cursor == end
+  }
+  if (op == 0x20) {
+    var cursor = start + 1
+    var idx = @cast<usize>(wasm_object.readUnsigned(code, &mut cursor))
+    return cursor == end && idx < parameters
+  }
+  return false
+}
+
+fn countRemovedInTop(removedStack: &[bool], depth: usize) -> usize {
+  var removed: usize = 0
+  var k: usize = 0
+  while (k < depth && k < removedStack.len) {
+    if (removedStack[removedStack.len - 1 - k]) {
+      removed = removed + 1
+    }
+    k = k + 1
+  }
+  return removed
+}
+
+fn invertIntCompare(op: u8) -> u8 {
+  return match op {
+    0x46 => 0x47,
+    0x47 => 0x46,
+    0x48 => 0x4E,
+    0x4E => 0x48,
+    0x49 => 0x4F,
+    0x4F => 0x49,
+    0x4A => 0x4C,
+    0x4C => 0x4A,
+    0x4B => 0x4D,
+    0x4D => 0x4B,
+    0x51 => 0x52,
+    0x52 => 0x51,
+    0x53 => 0x59,
+    0x59 => 0x53,
+    0x54 => 0x5A,
+    0x5A => 0x54,
+    0x55 => 0x57,
+    0x57 => 0x55,
+    0x56 => 0x58,
+    0x58 => 0x56,
+    _ => 0,
+  }
+}
+
+// Single pass of bytecode structural & peephole cleanup:
+// - strips unreferenced void `block 0x40 ... end` wrappers (adjusting enclosing `br`/`br_if`/`br_table` depths)
+// - drops empty `else` (`05 0B` -> `0B`)
+// - turns `if 0x40; br D; end` -> `br_if (D - 1)` (for `D >= 1`) or `drop` (for `D == 0`)
+// - folds `<int-cmp>; i32.eqz` -> `<flipped-cmp>`
+// - fuses `i32.const 0; (i32.eq | i32.le_u)` -> `i32.eqz` and `i64.const 0; (i64.eq | i64.le_u)` -> `i64.eqz`
+// - drops redundant `i32.const 0; (i32.ne | i32.gt_u)` and `i32.eqz; i32.eqz` directly before `if`/`br_if`
+// - turns `local.tee X; drop` -> `local.set X`
+// - strips redundant bitmasks before `i32`/`i64` shifts/rotates
+fn peepholePass(
+  a: AllocRef,
+  bytes: &mut ByteBuf,
+  relocations: &mut Vec<Relocation>,
+  locations: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  var code = bytes.asBytes()
+  if (code.len == 0) {
+    return .Ok(false)
+  }
+  var originalFixups = relocations.asSlice()
+  var frames = Vec<FrameInfo>.new(a)
+  var openStack = Vec<usize>.new(a)
+  var hasWork = false
+  var relocation: usize = 0
+  var at: usize = 0
+  while (at < code.len) {
+    var op = code[at]
+    var relocated = relocation < originalFixups.len && originalFixups[relocation].offset == at + 1
+    if (
+      !relocated && op >= 0x28 && op <= 0x3E && relocation < originalFixups.len
+      && originalFixups[relocation].offset == at + 2
+    ) {
+      relocated = true
+    }
+    if (relocated) {
+      relocation = relocation + 1
+    }
+    var end = instructionEnd(code, at, relocated)
+    if (end > code.len) {
+      return .Ok(false)
+    }
+    if (op == 0x02 || op == 0x03 || op == 0x04) {
+      var fid = frames.len()
+      var voidBlk = op == 0x02 && end == at + 2 && code[at + 1] == 0x40
+      var info: FrameInfo = {
+        .isVoidBlock = voidBlk,
+        .referenced = false,
+        .remove = false,
+      }
+      try frames.push(info)
+      try openStack.push(fid)
+      if (op == 0x04 && end == at + 2 && code[at + 1] == 0x40 && end < code.len) {
+        if (code[end] == 0x05 && end + 1 < code.len && code[end + 1] == 0x0B) {
+          hasWork = true
+        } else if (code[end] == 0x0C) {
+          var brEnd = instructionEnd(code, end, false)
+          if (brEnd < code.len && code[brEnd] == 0x0B) {
+            var cur = end + 1
+            var d = @cast<usize>(wasm_object.readUnsigned(code, &mut cur))
+            if (d < openStack.len()) {
+              hasWork = true
+            }
+          }
+        }
+      }
+    } else if (op == 0x05) {
+      if (end < code.len && code[end] == 0x0B) {
+        hasWork = true
+      }
+    } else if (op == 0x0B) {
+      if let .Some(fid) = openStack.pop() {
+        var f = frames.asSlice()[fid]
+        if (f.isVoidBlock && !f.referenced) {
+          frames.asMutSlice()[fid].remove = true
+          hasWork = true
+        }
+      } else {
+        return .Ok(false)
+      }
+    } else if (op == 0x0C || op == 0x0D || op == 0x0E) {
+      var cur = at + 1
+      var count: usize = 1
+      if (op == 0x0E) {
+        count = wasm_object.readCount(code, &mut cur) + 1
+      }
+      var sLen = openStack.len()
+      var openSlice = openStack.asSlice()
+      var fMut = frames.asMutSlice()
+      while (count > 0) {
+        var d = @cast<usize>(wasm_object.readUnsigned(code, &mut cur))
+        if (d < sLen) {
+          var fid = openSlice[sLen - 1 - d]
+          fMut[fid].referenced = true
+        }
+        count = count - 1
+      }
+    } else if (!relocated && op == 0x41 && end == at + 2 && code[at + 1] == 0 && end < code.len) {
+      var nextOp = code[end]
+      if (nextOp == 0x46 || nextOp == 0x4D) {
+        hasWork = true
+      } else if (
+        (nextOp == 0x47 || nextOp == 0x4B) && end + 1 < code.len
+        && (code[end + 1] == 0x04 || code[end + 1] == 0x0D)
+      ) {
+        hasWork = true
+      }
+    } else if (!relocated && op == 0x42 && end == at + 2 && code[at + 1] == 0 && end < code.len) {
+      if (code[end] == 0x51 || code[end] == 0x58) {
+        hasWork = true
+      }
+    } else if (
+      op == 0x45 && end + 1 < code.len && code[end] == 0x45
+      && (code[end + 1] == 0x04 || code[end + 1] == 0x0D)
+    ) {
+      hasWork = true
+    } else if (invertIntCompare(op) != 0 && end < code.len && code[end] == 0x45) {
+      hasWork = true
+    } else if (op == 0x22 && end < code.len && code[end] == 0x1A) {
+      hasWork = true
+    } else if (
+      !relocated && op == 0x41 && end + 1 < code.len && (code[at + 1] & 0x1F) == 0x1F
+      && code[end] == 0x71 && code[end + 1] >= 0x74 && code[end + 1] <= 0x78
+    ) {
+      hasWork = true
+    } else if (
+      !relocated && op == 0x42 && end + 1 < code.len && (code[at + 1] & 0x3F) == 0x3F
+      && code[end] == 0x83 && code[end + 1] >= 0x86 && code[end + 1] <= 0x8A
+    ) {
+      hasWork = true
+    } else if (
+      !relocated && op == 0x41 && end + 2 < code.len && (code[at + 1] & 0x3F) == 0x3F
+      && code[end] == 0x71 && code[end + 1] == 0xAD
+      && code[end + 2] >= 0x86 && code[end + 2] <= 0x8A
+    ) {
+      hasWork = true
+    }
+    at = end
+  }
+  if (relocation != originalFixups.len || openStack.len() != 0) {
+    return .Ok(false)
+  }
+  if (!hasWork) {
+    return .Ok(false)
+  }
+
+  var frameSlice = frames.asSlice()
+  var removedStack = Vec<bool>.new(a)
+  var frameCursor: usize = 0
+  var rewritten = ByteBuf.new(a)
+  var loc: usize = 0
+  var rel: usize = 0
+  var places = locations.asMutSlice()
+  var fixups = relocations.asMutSlice()
+  at = 0
+  while (at < code.len) {
+    var op = code[at]
+    var relocated = rel < fixups.len && fixups[rel].offset == at + 1
+    if (
+      !relocated && op >= 0x28 && op <= 0x3E && rel < fixups.len
+      && fixups[rel].offset == at + 2
+    ) {
+      relocated = true
+    }
+    var end = instructionEnd(code, at, relocated)
+    var outStart = rewritten.len()
+    while (loc < places.len && places[loc] <= @cast<u64>(at)) {
+      places[loc] = @cast<u64>(outStart)
+      loc = loc + 2
+    }
+    if (
+      op == 0x04 && end == at + 2 && code[at + 1] == 0x40 && end < code.len && code[end] == 0x0C
+      && instructionEnd(code, end, false) < code.len && code[instructionEnd(code, end, false)] == 0x0B
+    ) {
+      var brEnd = instructionEnd(code, end, false)
+      var cur = end + 1
+      var d = @cast<usize>(wasm_object.readUnsigned(code, &mut cur))
+      if (d <= removedStack.len()) {
+        frameCursor = frameCursor + 1
+        var nextAt = brEnd + 1
+        while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+          places[loc] = @cast<u64>(outStart)
+          loc = loc + 2
+        }
+        if (d == 0) {
+          try wasm_module.op(&mut rewritten, 0x1A)
+        } else {
+          var targetDepth = d - 1
+          var k = countRemovedInTop(removedStack.asSlice(), targetDepth)
+          try wasm_module.opIndex(&mut rewritten, 0x0D, targetDepth - k)
+        }
+        at = nextAt
+      } else {
+        var rem = frameSlice[frameCursor].remove
+        frameCursor = frameCursor + 1
+        try removedStack.push(rem)
+        while (loc < places.len && places[loc] < @cast<u64>(end)) {
+          places[loc] = @cast<u64>(outStart + (@cast<usize>(places[loc]) - at))
+          loc = loc + 2
+        }
+        try rewritten.pushBytes(code[at..end])
+        at = end
+      }
+    } else if (
+      op == 0x04 && end == at + 2 && code[at + 1] == 0x40
+      && end + 1 < code.len && code[end] == 0x05 && code[end + 1] == 0x0B
+    ) {
+      frameCursor = frameCursor + 1
+      var nextAt = end + 2
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, 0x1A)
+      at = nextAt
+    } else if (op == 0x02 || op == 0x03 || op == 0x04) {
+      var rem = frameSlice[frameCursor].remove
+      frameCursor = frameCursor + 1
+      try removedStack.push(rem)
+      if (rem) {
+        while (loc < places.len && places[loc] < @cast<u64>(end)) {
+          places[loc] = @cast<u64>(outStart)
+          loc = loc + 2
+        }
+      } else {
+        while (loc < places.len && places[loc] < @cast<u64>(end)) {
+          places[loc] = @cast<u64>(outStart + (@cast<usize>(places[loc]) - at))
+          loc = loc + 2
+        }
+        try rewritten.pushBytes(code[at..end])
+      }
+      at = end
+    } else if (op == 0x05 && end < code.len && code[end] == 0x0B) {
+      while (loc < places.len && places[loc] < @cast<u64>(end)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = end
+    } else if (op == 0x0B) {
+      var rem = false
+      if let .Some(r) = removedStack.pop() {
+        rem = r
+      }
+      if (rem) {
+        while (loc < places.len && places[loc] < @cast<u64>(end)) {
+          places[loc] = @cast<u64>(outStart)
+          loc = loc + 2
+        }
+      } else {
+        try wasm_module.op(&mut rewritten, 0x0B)
+      }
+      at = end
+    } else if (op == 0x0C || op == 0x0D) {
+      var cur = at + 1
+      var d = @cast<usize>(wasm_object.readUnsigned(code, &mut cur))
+      var k = countRemovedInTop(removedStack.asSlice(), d)
+      while (loc < places.len && places[loc] < @cast<u64>(end)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.opIndex(&mut rewritten, op, d - k)
+      at = end
+    } else if (op == 0x0E) {
+      var cur = at + 1
+      var count = wasm_object.readCount(code, &mut cur)
+      while (loc < places.len && places[loc] < @cast<u64>(end)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, 0x0E)
+      try wasm_module.index(&mut rewritten, count)
+      var remCount = count + 1
+      var rs = removedStack.asSlice()
+      while (remCount > 0) {
+        var d = @cast<usize>(wasm_object.readUnsigned(code, &mut cur))
+        try wasm_module.index(&mut rewritten, d - countRemovedInTop(rs, d))
+        remCount = remCount - 1
+      }
+      at = end
+    } else if (
+      !relocated && op == 0x41 && end == at + 2 && code[at + 1] == 0 && end < code.len
+      && (code[end] == 0x46 || code[end] == 0x4D)
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, 0x45)
+      at = nextAt
+    } else if (
+      !relocated && op == 0x41 && end == at + 2 && code[at + 1] == 0 && end + 1 < code.len
+      && (code[end] == 0x47 || code[end] == 0x4B) && (code[end + 1] == 0x04 || code[end + 1] == 0x0D)
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = nextAt
+    } else if (
+      !relocated && op == 0x42 && end == at + 2 && code[at + 1] == 0 && end < code.len
+      && (code[end] == 0x51 || code[end] == 0x58)
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, 0x50)
+      at = nextAt
+    } else if (
+      op == 0x45 && end + 1 < code.len && code[end] == 0x45
+      && (code[end + 1] == 0x04 || code[end + 1] == 0x0D)
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = nextAt
+    } else if (invertIntCompare(op) != 0 && end < code.len && code[end] == 0x45) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, invertIntCompare(op))
+      at = nextAt
+    } else if (op == 0x22 && end < code.len && code[end] == 0x1A) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      try wasm_module.op(&mut rewritten, 0x21)
+      try rewritten.pushBytes(code[at + 1..end])
+      at = nextAt
+    } else if (
+      !relocated && op == 0x41 && end + 1 < code.len && (code[at + 1] & 0x1F) == 0x1F
+      && code[end] == 0x71 && code[end + 1] >= 0x74 && code[end + 1] <= 0x78
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = nextAt
+    } else if (
+      !relocated && op == 0x42 && end + 1 < code.len && (code[at + 1] & 0x3F) == 0x3F
+      && code[end] == 0x83 && code[end + 1] >= 0x86 && code[end + 1] <= 0x8A
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = nextAt
+    } else if (
+      !relocated && op == 0x41 && end + 2 < code.len && (code[at + 1] & 0x3F) == 0x3F
+      && code[end] == 0x71 && code[end + 1] == 0xAD
+      && code[end + 2] >= 0x86 && code[end + 2] <= 0x8A
+    ) {
+      var nextAt = end + 1
+      while (loc < places.len && places[loc] < @cast<u64>(nextAt)) {
+        places[loc] = @cast<u64>(outStart)
+        loc = loc + 2
+      }
+      at = nextAt
+    } else {
+      while (loc < places.len && places[loc] < @cast<u64>(end)) {
+        places[loc] = @cast<u64>(outStart + (@cast<usize>(places[loc]) - at))
+        loc = loc + 2
+      }
+      while (rel < fixups.len && fixups[rel].offset <= end) {
+        fixups[rel].offset = outStart + (fixups[rel].offset - at)
+        rel = rel + 1
+      }
+      try rewritten.pushBytes(code[at..end])
+      at = end
+    }
+  }
+  var finalLen = rewritten.len()
+  while (loc < places.len) {
+    places[loc] = @cast<u64>(finalLen)
+    loc = loc + 2
+  }
+  var oldBytes = replace<ByteBuf>(bytes, rewritten)
+  _ = &oldBytes
+  return .Ok(true)
+}
+
+fn runPeepholes(
+  a: AllocRef,
+  bytes: &mut ByteBuf,
+  relocations: &mut Vec<Relocation>,
+  locations: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  var round: usize = 0
+  while (round < 3) {
+    var changed = try peepholePass(a, bytes, relocations, locations)
+    if (!changed) {
+      break
+    }
+    round = round + 1
+  }
+  return .Ok(true)
+}
+
+/// Rewrites function-local indices, declarations and code offsets together. Parameters retain
+/// their indices.
+pub fn coalesce(
+  a: AllocRef,
+  bytes: &mut ByteBuf,
+  types: &mut Vec<u8>,
+  parameters: usize,
+  relocations: &mut Vec<Relocation>,
+  locations: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  try runPeepholes(a, bytes, relocations, locations)
+  var count = types.len()
+  if (count < 2) {
+    return .Ok(true)
+  }
+  var code = bytes.asBytes()
+  var flow: Flow = {
+    .blocks = Vec<Block>.new(a),
+    .edges = Vec<Edge>.new(a),
+    .labels = Vec<Label>.new(a),
+  }
+  var block = try newBlock(&mut flow, 0)
+  var accesses = Vec<Access>.new(a)
+  var lives = try Vec<Lifetime>.withCapacity(a, count)
+  var initLife: Lifetime = {
+    .first = NO_INDEX,
+    .last = 0,
+    .access = NO_INDEX,
+    .slot = NO_INDEX,
+    .readCount = 0,
+    .writeCount = 0,
+    .next = NO_INDEX,
+  }
+  try pushRepeated<Lifetime>(&mut lives, initLife, count)
+  var copyHint = try Vec<usize>.withCapacity(a, count)
+  try pushRepeated<usize>(&mut copyHint, NO_INDEX, count)
+
+  var relocation: usize = 0
+  var originalFixups = relocations.asSlice()
+  var typeSlice = types.asSlice()
+  var at: usize = 0
+  while (at < code.len) {
+    var op = code[at]
+    var end = at + 1
+    if (op >= 0x20 && op <= 0x22) {
+      var idx = @cast<usize>(wasm_object.readUnsigned(code, &mut end))
+      if (idx >= parameters) {
+        var local = idx - parameters
+        if (local >= count) {
+          return .Ok(true)
+        }
+        var useIdx = accesses.len()
+        if (op == 0x21 && useIdx > 0) {
+          var prev = accesses.asSlice()[useIdx - 1]
+          if (
+            prev.end == at && code[prev.start] == 0x20 && prev.local != local
+            && typeSlice[prev.local] == typeSlice[local]
+            && copyHint.asSlice()[local] == NO_INDEX
+          ) {
+            copyHint.asMutSlice()[local] = prev.local
+          }
+        }
+        var life = &mut lives.asMutSlice()[local]
+        if (life.first == NO_INDEX) {
+          life.first = at
+        }
+        if (op == 0x20) {
+          life.readCount = life.readCount + 1
+        } else {
+          life.writeCount = life.writeCount + 1
+        }
+        life.last = at
+        var previous = life.access
+        life.access = useIdx
+        var acc: Access = {
+          .start = at,
+          .end = end,
+          .local = local,
+          .block = block,
+          .previous = previous,
+        }
+        try accesses.push(acc)
+      }
+    } else {
+      var relocated = relocation < originalFixups.len && originalFixups[relocation].offset == end
+      if (
+        !relocated && op >= 0x28 && op <= 0x3E && relocation < originalFixups.len
+        && originalFixups[relocation].offset == end + 1
+      ) {
+        relocated = true
+      }
+      if (relocated) {
+        relocation = relocation + 1
+      }
+      end = instructionEnd(code, at, relocated)
+      if (end > code.len) {
+        return .Ok(true)
+      }
+      if (op == 0 || (op >= 2 && op <= 5) || (op >= 0x0B && op <= 0x0F) || op == 0x12 || op == 0x13) {
+        block = try control(&mut flow, code, at, end, block)
+      }
+    }
+    at = end
+  }
+  flow.blocks.asMutSlice()[block].end = code.len
+  if (relocation != originalFixups.len) {
+    return .Ok(true)
+  }
+  var uses = accesses.asSlice()
+  var assigned = try allocate(a, &mut flow, code, uses, lives.asMutSlice(), typeSlice, copyHint.asSlice())
+  var ranges = lives.asSlice()
+  var rewritten = ByteBuf.new(a)
+  var copied: usize = 0
+  var loc: usize = 0
+  var rel: usize = 0
+  var places = locations.asMutSlice()
+  var fixups = relocations.asMutSlice()
+  at = 0
+  var skipNext = false
+  while (at < uses.len) {
+    var use = uses[at]
+    var size = rewritten.len()
+    while (loc < places.len && places[loc] <= @cast<u64>(use.start)) {
+      places[loc] = @cast<u64>(size + (@cast<usize>(places[loc]) - copied))
+      loc = loc + 2
+    }
+    while (rel < fixups.len && fixups[rel].offset <= use.start) {
+      fixups[rel].offset = size + (fixups[rel].offset - copied)
+      rel = rel + 1
+    }
+    try rewritten.pushBytes(code[copied..use.start])
+    var op = code[use.start]
+    var life = ranges[use.local]
+    // An unread set drops its input and an unread tee leaves its input on the stack.
+    // A get followed by a set into the same physical slot can be removed as a pair.
+    // A set immediately followed by a get of the same physical slot becomes a tee (or vanishes
+    // when that local has only that single write and single read).
+    if (skipNext) {
+      skipNext = false
+    } else if (life.readCount == 0) {
+      if (op == 0x21) {
+        try wasm_module.op(&mut rewritten, 0x1A)
+      }
+    } else if (
+      op == 0x20 && at + 1 < uses.len && uses[at + 1].start == use.end
+      && code[use.end] == 0x21 && ranges[uses[at + 1].local].slot == life.slot
+    ) {
+      skipNext = true
+    } else if (
+      op == 0x21 && at + 3 < uses.len
+      && life.writeCount == 1 && life.readCount == 2
+      && uses[at + 1].start == use.end && uses[at + 1].local == use.local && code[uses[at + 1].start] == 0x20
+      && uses[at + 2].start == uses[at + 1].end && code[uses[at + 2].start] == 0x21
+      && uses[at + 2].local != use.local && typeSlice[uses[at + 2].local] == typeSlice[use.local]
+      && uses[at + 3].start == uses[at + 2].end && uses[at + 3].local == use.local && code[uses[at + 3].start] == 0x20
+    ) {
+      var targetLife = ranges[uses[at + 2].local]
+      if (targetLife.readCount > 0) {
+        try wasm_module.op(&mut rewritten, 0x22)
+        try wasm_module.index(&mut rewritten, parameters + targetLife.slot)
+      }
+      var end3 = uses[at + 3].end
+      var after = rewritten.len()
+      while (loc < places.len && places[loc] <= @cast<u64>(end3)) {
+        places[loc] = @cast<u64>(after)
+        loc = loc + 2
+      }
+      copied = end3
+      at = at + 4
+      continue
+    } else if (
+      op == 0x22 && at + 2 < uses.len
+      && life.writeCount == 1 && life.readCount == 1
+      && uses[at + 1].start == use.end && code[uses[at + 1].start] == 0x21
+      && uses[at + 1].local != use.local && typeSlice[uses[at + 1].local] == typeSlice[use.local]
+      && uses[at + 2].start == uses[at + 1].end && uses[at + 2].local == use.local && code[uses[at + 2].start] == 0x20
+    ) {
+      var targetLife = ranges[uses[at + 1].local]
+      if (targetLife.readCount > 0) {
+        try wasm_module.op(&mut rewritten, 0x22)
+        try wasm_module.index(&mut rewritten, parameters + targetLife.slot)
+      }
+      var end2 = uses[at + 2].end
+      var after = rewritten.len()
+      while (loc < places.len && places[loc] <= @cast<u64>(end2)) {
+        places[loc] = @cast<u64>(after)
+        loc = loc + 2
+      }
+      copied = end2
+      at = at + 3
+      continue
+    } else if (
+      op == 0x21 && at + 1 < uses.len && uses[at + 1].start == use.end
+      && code[use.end] == 0x20 && ranges[uses[at + 1].local].slot == life.slot
+    ) {
+      if (uses[at + 1].local == use.local && life.readCount == 1 && life.writeCount == 1) {
+        skipNext = true
+      } else {
+        try wasm_module.op(&mut rewritten, 0x22)
+        try wasm_module.index(&mut rewritten, parameters + life.slot)
+        skipNext = true
+      }
+    } else if (
+      op == 0x21 && at + 1 < uses.len && uses[at + 1].block == use.block
+      && code[uses[at + 1].start] == 0x20 && ranges[uses[at + 1].local].slot == life.slot
+      && uses[at + 1].end < code.len
+      && isSimplePush(code, use.end, uses[at + 1].start, parameters, typeSlice[use.local])
+      && swappedOpForType(code[uses[at + 1].end], typeSlice[use.local]) != 0
+      && (rel >= fixups.len || fixups[rel].offset > uses[at + 1].end)
+    ) {
+      var nextUse = uses[at + 1]
+      var swappedOp = swappedOpForType(code[nextUse.end], typeSlice[use.local])
+      if (!(nextUse.local == use.local && life.readCount == 1 && life.writeCount == 1)) {
+        try wasm_module.op(&mut rewritten, 0x22)
+        try wasm_module.index(&mut rewritten, parameters + life.slot)
+      }
+      try rewritten.pushBytes(code[use.end..nextUse.start])
+      try wasm_module.op(&mut rewritten, swappedOp)
+      var after = rewritten.len()
+      while (loc < places.len && places[loc] <= @cast<u64>(nextUse.end)) {
+        places[loc] = @cast<u64>(after)
+        loc = loc + 2
+      }
+      copied = nextUse.end + 1
+      at = at + 2
+      continue
+    } else if (
+      op == 0x21 && at + 2 < uses.len && uses[at + 1].start == use.end
+      && uses[at + 1].block == use.block && code[uses[at + 1].start] == 0x20
+      && ranges[uses[at + 1].local].slot != life.slot
+      && uses[at + 2].start == uses[at + 1].end && uses[at + 2].block == use.block
+      && code[uses[at + 2].start] == 0x20 && ranges[uses[at + 2].local].slot == life.slot
+      && uses[at + 2].end < code.len
+      && swappedOpForType(code[uses[at + 2].end], typeSlice[use.local]) != 0
+      && (rel >= fixups.len || fixups[rel].offset > uses[at + 2].end)
+    ) {
+      var midUse = uses[at + 1]
+      var nextUse = uses[at + 2]
+      var swappedOp = swappedOpForType(code[nextUse.end], typeSlice[use.local])
+      if (!(nextUse.local == use.local && life.readCount == 1 && life.writeCount == 1)) {
+        try wasm_module.op(&mut rewritten, 0x22)
+        try wasm_module.index(&mut rewritten, parameters + life.slot)
+      }
+      try wasm_module.op(&mut rewritten, 0x20)
+      try wasm_module.index(&mut rewritten, parameters + ranges[midUse.local].slot)
+      try wasm_module.op(&mut rewritten, swappedOp)
+      var after = rewritten.len()
+      while (loc < places.len && places[loc] <= @cast<u64>(nextUse.end)) {
+        places[loc] = @cast<u64>(after)
+        loc = loc + 2
+      }
+      copied = nextUse.end + 1
+      at = at + 3
+      continue
+    } else {
+      try wasm_module.op(&mut rewritten, op)
+      try wasm_module.index(&mut rewritten, parameters + life.slot)
+    }
+    copied = use.end
+    at = at + 1
+  }
+  var size = rewritten.len()
+  while (loc < places.len) {
+    places[loc] = @cast<u64>(size + (@cast<usize>(places[loc]) - copied))
+    loc = loc + 2
+  }
+  while (rel < fixups.len) {
+    fixups[rel].offset = size + (fixups[rel].offset - copied)
+    rel = rel + 1
+  }
+  try rewritten.pushBytes(code[copied..code.len])
+  var oldBytes = replace<ByteBuf>(bytes, rewritten)
+  _ = &oldBytes
+  var oldTypes = replace<Vec<u8>>(types, assigned)
+  _ = &oldTypes
+  return runPeepholes(a, bytes, relocations, locations)
+}
+
+test "backend.wasm_locals compacts non-overlapping locals, preserves loop liveness, and remaps relocations" {
+  var a = testAlloc()
+
+  // Case 1: 3 i32 locals with disjoint lifetimes + 1 unread local + 1 param (local 0).
+  // local 1: set 1; get 1; get 1; i32.add (needs slot 0, 2 reads -> tee 1; get 1; add)
+  // local 2: set 2 (unread -> drop)
+  // local 3: set 3; get 3; get 3; i32.mul (disjoint after local 1 -> reuses slot 0!)
+  var code = ByteBuf.new(a)
+  _ = expectOk(wasm_module.localGet(&mut code, 0))
+  _ = expectOk(wasm_module.localSet(&mut code, 1))
+  _ = expectOk(wasm_module.localGet(&mut code, 1))
+  _ = expectOk(wasm_module.localGet(&mut code, 1))
+  _ = expectOk(wasm_module.op(&mut code, 0x6A)) // i32.add
+  _ = expectOk(wasm_module.localSet(&mut code, 2)) // unread -> drop
+  _ = expectOk(wasm_module.i32Const(&mut code, 7))
+  _ = expectOk(wasm_module.localSet(&mut code, 3))
+  _ = expectOk(wasm_module.localGet(&mut code, 3))
+  _ = expectOk(wasm_module.localGet(&mut code, 3))
+  _ = expectOk(wasm_module.op(&mut code, 0x6C)) // i32.mul
+  // Relocated call at the end (no immediate written in code yet, offset = call opcode + 1)
+  var callImmOffset = code.len() + 1
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opCall()))
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opReturn()))
+
+  var types = Vec<u8>.new(a)
+  _ = expectOk(types.push(wasm_module.i32Type()))
+  _ = expectOk(types.push(wasm_module.i32Type()))
+  _ = expectOk(types.push(wasm_module.i32Type()))
+
+  var rels = Vec<Relocation>.new(a)
+  _ = expectOk(rels.push(Relocation {
+    .offset = callImmOffset,
+    .kind = RelocationKind.Call,
+    .target = 0,
+    .addend = 0,
+  }))
+  var locs = Vec<u64>.new(a)
+  _ = expectOk(locs.push(@cast<u64>(callImmOffset - 1)))
+  _ = expectOk(locs.push((10u64 << 24) | 1u64))
+
+  _ = expectOk(coalesce(a, &mut code, &mut types, 1, &mut rels, &mut locs))
+
+  // All 3 locals compact into 1 physical i32 slot (local 1)
+  expectEqual(types.len(), 1usize)
+  expectEqual(types.asSlice()[0], wasm_module.i32Type())
+
+  // Expected rewritten bytecode:
+  // local.get 0; local.tee 1; local.get 1; i32.add; drop; i32.const 7; local.tee 1; local.get 1; i32.mul; call <reloc>; return
+  var exp: [19]u8 = {
+    0x20, 0x00,
+    0x22, 0x01,
+    0x20, 0x01,
+    0x6A,
+    0x1A,
+    0x41, 0x07,
+    0x22, 0x01,
+    0x20, 0x01,
+    0x6C,
+    0x10,
+    0x0F,
+    0, 0,
+  }
+  // Actual length: 2+2+2+1+1+2+2+2+1+1+1 = 17 bytes
+  expectEqual(code.len(), 17usize)
+  var i: usize = 0
+  while (i < 17) {
+    expectEqual(code.asBytes()[i], exp[i])
+    i = i + 1
+  }
+  // Relocation offset moved cleanly to byte 16 (right after 0x10 at byte 15)
+  expectEqual(rels.asSlice()[0].offset, 16usize)
+  expectEqual(locs.asSlice()[0], 15u64)
+
+  // Case 2: Loop back-edge keeps pre-loop local 0 alive across loop body so local 1 cannot alias it
+  var loopCode = ByteBuf.new(a)
+  _ = expectOk(wasm_module.i32Const(&mut loopCode, 10))
+  _ = expectOk(wasm_module.localSet(&mut loopCode, 0))
+  _ = expectOk(wasm_module.structured(&mut loopCode, wasm_module.opLoop()))
+  _ = expectOk(wasm_module.localGet(&mut loopCode, 0))
+  _ = expectOk(wasm_module.localSet(&mut loopCode, 1))
+  _ = expectOk(wasm_module.localGet(&mut loopCode, 1))
+  _ = expectOk(wasm_module.localGet(&mut loopCode, 1))
+  _ = expectOk(wasm_module.op(&mut loopCode, 0x6A))
+  _ = expectOk(wasm_module.op(&mut loopCode, wasm_module.opDrop()))
+  _ = expectOk(wasm_module.i32Const(&mut loopCode, 1))
+  _ = expectOk(wasm_module.opIndex(&mut loopCode, wasm_module.opBrIf(), 0))
+  _ = expectOk(wasm_module.op(&mut loopCode, wasm_module.opEnd()))
+
+  var loopTypes = Vec<u8>.new(a)
+  _ = expectOk(loopTypes.push(wasm_module.i32Type()))
+  _ = expectOk(loopTypes.push(wasm_module.i32Type()))
+  var noRels = Vec<Relocation>.new(a)
+  var noLocs = Vec<u64>.new(a)
+  _ = expectOk(coalesce(a, &mut loopCode, &mut loopTypes, 0, &mut noRels, &mut noLocs))
+  // Local 0 is live across the loop back-edge while local 1 is live inside -> must keep 2 slots!
+  expectEqual(loopTypes.len(), 2usize)
+}
+
+test "backend.wasm_locals peephole passes fold branches, comparisons, void blocks, and shift masks" {
+  var a = testAlloc()
+
+  // Outer block (referenced) -> inner void block (unreferenced, stripped!) ->
+  // (i32.lt_s; i32.eqz -> i32.ge_s) -> (if 0x40; br 2; end -> br_if 0 after stripping inner block!)
+  // plus (i32.const 31; i32.and; i32.shl -> i32.shl)
+  var code = ByteBuf.new(a)
+  _ = expectOk(wasm_module.structured(&mut code, wasm_module.opBlock())) // outer (depth 1 from inside inner)
+  _ = expectOk(wasm_module.structured(&mut code, wasm_module.opBlock())) // inner unreferenced void block
+  _ = expectOk(wasm_module.localGet(&mut code, 0))
+  _ = expectOk(wasm_module.localGet(&mut code, 1))
+  _ = expectOk(wasm_module.op(&mut code, 0x48)) // i32.lt_s
+  _ = expectOk(wasm_module.op(&mut code, 0x45)) // i32.eqz -> folded into 0x4E (i32.ge_s)
+  _ = expectOk(wasm_module.structured(&mut code, wasm_module.opIf()))
+  _ = expectOk(wasm_module.opIndex(&mut code, wasm_module.opBr(), 2)) // targets outer block!
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opEnd()))
+  _ = expectOk(wasm_module.localGet(&mut code, 0))
+  _ = expectOk(wasm_module.localGet(&mut code, 1))
+  _ = expectOk(wasm_module.i32Const(&mut code, 31))
+  _ = expectOk(wasm_module.op(&mut code, 0x71)) // i32.and
+  _ = expectOk(wasm_module.op(&mut code, 0x74)) // i32.shl
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opDrop()))
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opEnd())) // end inner
+  _ = expectOk(wasm_module.op(&mut code, wasm_module.opEnd())) // end outer
+  var types = Vec<u8>.new(a)
+  var rels = Vec<Relocation>.new(a)
+  var locs = Vec<u64>.new(a)
+  _ = expectOk(coalesce(a, &mut code, &mut types, 2, &mut rels, &mut locs))
+
+  // Expected after peepholes:
+  // block 0x40; local.get 0; local.get 1; i32.ge_s; br_if 0; local.get 0; local.get 1; i32.shl; drop; end
+  var exp: [16]u8 = {
+    0x02, 0x40,
+    0x20, 0x00,
+    0x20, 0x01,
+    0x4E,
+    0x0D, 0x00,
+    0x20, 0x00,
+    0x20, 0x01,
+    0x74,
+    0x1A,
+    0x0B,
+  }
+  expectEqual(code.len(), 16usize)
+  var i: usize = 0
+  while (i < 16) {
+    expectEqual(code.asBytes()[i], exp[i])
+    i = i + 1
+  }
+}

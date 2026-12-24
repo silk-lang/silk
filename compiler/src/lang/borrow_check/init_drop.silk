@@ -1,0 +1,1839 @@
+//! Fast Bitset NLL Borrow Checker — Pass 1: Definite Init, Move/Partial-Move, Re-Init & DropPlan Elaboration
+//! (`lang.borrow_check.init_drop`).
+//!
+//! Runs forward must-init / may-init / moved-from dataflow over RPO on either the single-word `u64`
+//! fast path (`nPlaces <= 64`) or the multi-word `Vec<u64>` fallback (`nPlaces > 64`), collecting
+//! init/move findings (`UseBeforeInit`, `UseAfterMove`, `UseAfterPartialMove`, `CannotMoveOutOfRef`,
+//! `MoveOutOfDropType`) and elaborating `DropPlan` (static/flag drops, overwrite-drops including
+//! `&mut` field/deref overwrite-drops for loan-bearing `Drop` types, and partial-move field masks).
+import lang.borrow_check.cfg {
+  BorrowCfg,
+  BorrowDiagKind,
+  BorrowFinding,
+  BorrowOp,
+  BorrowOpKind,
+  NO_LOAN,
+  NO_PLACE,
+  PlaceNode,
+  ProjKind,
+  SolvedMeta,
+  allocZeroU64,
+  bit64,
+  makeFinding,
+  mwAndInto,
+  mwClear,
+  mwCopy,
+  mwEquals,
+  mwOrAssign,
+  mwSet,
+  mwTest,
+  mwZero,
+  wordsForCount,
+}
+import lang.stmt { DropProjection, DropPlan, OverwriteDropEntry, OverwriteDropKind, TempDropEntry }
+import lang.typed_tree { NO_DECL, NO_EXPR, Span }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { ctz64 }
+
+/// Output of Pass 1 consumed by Pass 2/3 (`lang.borrow_check.loans`) and `BorrowCheckResult`.
+pub owned struct Pass1Output {
+  pub dropPlan: DropPlan,
+  pub mayInitOut: Vec<u64>,
+  pub dropOpActive: Vec<bool>,
+  pub blockOpBase: Vec<usize>,
+  pub pWords: usize,
+}
+
+struct InitState64 {
+  must: u64,
+  may: u64,
+  moved: u64,
+}
+
+// =================================================================================================
+// Shared Helpers
+// =================================================================================================
+/// Walks upward from `p` past any `Deref` to find the root non-deref place whose initialization
+/// must hold before dereferencing (`p` for `*p` or `(*p).a`). Returns `p` itself if `derefCount == 0`.
+fn initCheckPlace(places: &[PlaceNode], p: u32) -> u32 {
+  if (p == NO_PLACE) {
+    return NO_PLACE
+  }
+  if (places[@cast<usize>(p)].derefCount == 0) {
+    return p
+  }
+  var cur: u32 = p
+  while (cur != NO_PLACE && places[@cast<usize>(cur)].derefCount > 0) {
+    cur = places[@cast<usize>(cur)].parent
+  }
+  return cur
+}
+
+fn addUniqueU32(list: &mut Vec<u32>, val: u32) -> Result<bool, AllocError> {
+  {
+    var s = list.asSlice()
+    var i: usize = 0
+    while (i < s.len) {
+      if (s[i] == val) {
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+  }
+  try list.push(val)
+  return .Ok(true)
+}
+
+fn hasOwnDropAncestor(places: &[PlaceNode], p: u32) -> bool {
+  if (p == NO_PLACE || places[@cast<usize>(p)].derefCount > 0) {
+    return false
+  }
+  var cur: u32 = places[@cast<usize>(p)].parent
+  while (cur != NO_PLACE) {
+    if (places[@cast<usize>(cur)].projKind == ProjKind.Deref) {
+      return false
+    }
+    if (places[@cast<usize>(cur)].hasOwnDrop) {
+      return true
+    }
+    cur = places[@cast<usize>(cur)].parent
+  }
+  return false
+}
+
+/// Returns whether the drop plan can account for a move out of `p`: a whole root, or a field
+/// reached from a root struct through fields only. Each such prefix gets its own per-field
+/// drop mask (`recordFieldMove`). Array elements and places behind a dereference have no flag
+/// of their own, so the root's drop would drop the moved value a second time.
+fn isTrackedMoveSource(places: &[PlaceNode], p: u32) -> bool {
+  var cur = p
+  var steps: u32 = 0
+  while (cur != NO_PLACE && steps < 64) {
+    var n = places[@cast<usize>(cur)]
+    if (n.projKind == ProjKind.Root) {
+      return cur == p || n.numFields > 0
+    }
+    if (n.projKind != ProjKind.Field || n.fieldIdx >= 64 || n.derefCount != 0) {
+      return false
+    }
+    cur = n.parent
+    steps = steps + 1
+  }
+  return false
+}
+
+fn initDropPlanForCfg(a: AllocRef, cfg: &BorrowCfg) -> Result<DropPlan, AllocError> {
+  var nRoots = @cast<usize>(cfg.rootLocalCount)
+  var needsDrop = try Vec<bool>.zeroed(a, nRoots)
+  var needsFlag = try Vec<bool>.zeroed(a, nRoots)
+  var partialMasks = try allocZeroU64(a, nRoots)
+  var srcTemps = cfg.tempDropExprs.asSlice()
+  var temps = try Vec<TempDropEntry>.fromSlice(a, srcTemps)
+  return .Ok(
+    DropPlan {
+    .hasAnyDrops = srcTemps.len > 0,
+    .localNeedsDrop = needsDrop,
+    .localNeedsFlag = needsFlag,
+    .overwriteDrops = Vec<OverwriteDropEntry>.new(a),
+    .partialFieldMasks = partialMasks,
+    .projections = Vec<DropProjection>.new(a),
+    .partialStmtLocals = Vec<u32>.new(a),
+    .tempDropExprs = temps,
+  }
+  )
+}
+
+fn recordOverwriteDrop(
+  dropPlan: &mut DropPlan,
+  places: &[PlaceNode],
+  op: &BorrowOp,
+  isMust: bool,
+  isMay: bool,
+) -> Result<bool, AllocError> {
+  if (op.dstPlace == NO_PLACE) {
+    return .Ok(true)
+  }
+  var pn = places[@cast<usize>(op.dstPlace)]
+  if (!pn.hasDrop || pn.isRawDeref) {
+    return .Ok(true)
+  }
+  var rootU = @cast<usize>(pn.rootLocal)
+  var localId: u32 = pn.derefCount == 0 ? pn.rootLocal : NO_DECL
+  if (pn.derefCount > 0 || isMust) {
+    dropPlan.hasAnyDrops = true
+    try dropPlan.overwriteDrops.push(
+      OverwriteDropEntry {
+      .exprId = op.sourceExprId,
+      .targetPlace = op.dstPlace,
+      .localId = localId,
+      .kind = OverwriteDropKind.StaticDrop,
+    }
+    )
+    if (pn.derefCount == 0 && rootU < dropPlan.localNeedsDrop.len()) {
+      dropPlan.localNeedsDrop.asMutSlice()[rootU] = true
+    }
+  } else if (isMay) {
+    dropPlan.hasAnyDrops = true
+    try dropPlan.overwriteDrops.push(
+      OverwriteDropEntry {
+      .exprId = op.sourceExprId,
+      .targetPlace = op.dstPlace,
+      .localId = localId,
+      .kind = OverwriteDropKind.FlagDrop,
+    }
+    )
+    if (rootU < dropPlan.localNeedsDrop.len()) {
+      dropPlan.localNeedsDrop.asMutSlice()[rootU] = true
+      dropPlan.localNeedsFlag.asMutSlice()[rootU] = true
+    }
+  }
+  return .Ok(true)
+}
+
+fn allocEmptySpans(a: AllocRef, count: usize) -> Result<Vec<Span>, AllocError> {
+  var out = Vec<Span>.new(a)
+  try out.pushRepeated(Span.empty(), count)
+  return .Ok(out)
+}
+
+fn buildBlockOpBases(a: AllocRef, cfg: &BorrowCfg) -> Result<Vec<usize>, AllocError> {
+  var blocks = cfg.blocks.asSlice()
+  var bases = try Vec<usize>.zeroed(a, blocks.len + 1)
+  var acc: usize = 0
+  var bi: usize = 0
+  while (bi < blocks.len) {
+    bases.asMutSlice()[bi] = acc
+    acc = acc + blocks[bi].ops.len()
+    bi = bi + 1
+  }
+  bases.asMutSlice()[bi] = acc
+  return .Ok(bases)
+}
+
+/// Before the first back edge target in RPO, all incoming states are final
+/// on the first visit. Record diagnostics for this prefix immediately. Later
+/// transfers run without diagnostics until convergence, then replay the suffix
+/// in the same RPO, preserving the sequence of move spans and drop decisions.
+/// The entry state is fixed even if it has incoming edges.
+fn stablePrefix(cfg: &BorrowCfg, rpo: &[u32], seen: &mut [bool]) -> usize {
+  var blocks = cfg.blocks.asSlice()
+  var ri: usize = 0
+  while (ri < rpo.len) {
+    var b = rpo[ri]
+    if (b != cfg.entryBlock) {
+      var preds = blocks[@cast<usize>(b)].preds.asSlice()
+      var pi: usize = 0
+      while (pi < preds.len) {
+        if (!seen[@cast<usize>(preds[pi])]) {
+          return ri
+        }
+        pi += 1
+      }
+    }
+    seen[@cast<usize>(b)] = true
+    ri += 1
+  }
+  return ri
+}
+
+// Only joins in the cyclic suffix need IN snapshots. A reachable
+// non-entry block with one incoming edge is discovered from that
+// predecessor in DFS, so its final OUT is the exact IN observed by
+// the block even at the iteration limit. Number joins from one so
+// zero denotes a block that can reuse its predecessor's OUT.
+fn numberJoinRows(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  rpo: &[u32],
+  prefix: usize,
+  inCount: &mut usize,
+) -> Result<Vec<usize>, AllocError> {
+  const blocks = cfg.blocks.asSlice()
+  var joinRows = try Vec<usize>.zeroed(a, rpo.len - prefix)
+  var riCount = prefix
+  while (riCount < rpo.len) {
+    if (blocks[@cast<usize>(rpo[riCount])].preds.asSlice().len != 1) {
+      *inCount += 1
+      joinRows.asMutSlice()[riCount - prefix] = *inCount
+    }
+    riCount += 1
+  }
+  return .Ok(joinRows)
+}
+
+// =================================================================================================
+// Single-Word (`nPlaces <= 64`) Pass 1 Transfer Helpers
+// =================================================================================================
+fn checkInitSingle(
+  places: &[PlaceNode],
+  place: u32,
+  st: InitState64,
+  checkPartial: bool,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  var chk = initCheckPlace(places, place)
+  if (chk == NO_PLACE || (st.must & bit64(chk)) != 0) {
+    return .Ok(true)
+  }
+  var isMv = (st.moved & bit64(chk)) != 0
+  var k = BorrowDiagKind.UseBeforeInit
+  var mvSpan = Span.empty()
+  if (isMv) {
+    if (checkPartial && (st.may & bit64(chk)) != 0) {
+      k = BorrowDiagKind.UseAfterPartialMove
+    } else {
+      k = BorrowDiagKind.UseAfterMove
+    }
+    mvSpan = lastMoveSpans.asSlice()[@cast<usize>(chk)]
+  }
+  try findings.push(makeFinding(k, chk, NO_LOAN, blockId, opIdx, span, mvSpan, Span.empty()))
+  return .Ok(true)
+}
+
+fn setSubtreeInitSingle(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  dstPlace: u32,
+) {
+  if (dstPlace != NO_PLACE && places[@cast<usize>(dstPlace)].derefCount == 0) {
+    var du = @cast<usize>(dstPlace)
+    st.must = st.must | subtreeMask[du]
+    st.may = st.may | subtreeMask[du]
+    st.moved = st.moved & ~subtreeMask[du]
+  }
+}
+
+fn propagateAncestorInitSingle(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  dstPlace: u32,
+) {
+  var anc: u32 = places[@cast<usize>(dstPlace)].parent
+  while (anc != NO_PLACE && places[@cast<usize>(anc)].derefCount == 0) {
+    var au = @cast<usize>(anc)
+    var nf = places[au].numFields
+    if (nf > 0 && dfLen[au] >= nf) {
+      var allInit: bool = true
+      var fi: u32 = 0
+      while (fi < dfLen[au]) {
+        var fp = dfPlaces[@cast<usize>(dfStart[au] + fi)]
+        if ((st.must & bit64(fp)) == 0) {
+          allInit = false
+          break
+        }
+        fi = fi + 1
+      }
+      if (allInit) {
+        st.must = st.must | bit64(anc)
+        st.may = st.may | bit64(anc)
+        st.moved = st.moved & ~bit64(anc)
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+    anc = places[au].parent
+  }
+}
+
+fn transferInitSingleInit(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+) {
+  if (op.dstPlace != NO_PLACE && places[@cast<usize>(op.dstPlace)].derefCount == 0) {
+    setSubtreeInitSingle(st, places, subtreeMask, op.dstPlace)
+    propagateAncestorInitSingle(st, places, dfStart, dfLen, dfPlaces, op.dstPlace)
+  }
+}
+
+fn transferInitSingleWrite(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.dstPlace == NO_PLACE) {
+    return .Ok(true)
+  }
+  var du = @cast<usize>(op.dstPlace)
+  if (places[du].derefCount > 0) {
+    if (recordDiags) {
+      _ = try checkInitSingle(places, op.dstPlace, *st, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+      _ = try recordOverwriteDrop(dropPlan, places, op, true, true)
+    }
+  } else {
+    if (recordDiags) {
+      var isMust = (st.must & bit64(op.dstPlace)) != 0
+      var isMay = (st.may & bit64(op.dstPlace)) != 0
+      _ = try recordOverwriteDrop(dropPlan, places, op, isMust, isMay)
+    }
+    setSubtreeInitSingle(st, places, subtreeMask, op.dstPlace)
+    propagateAncestorInitSingle(st, places, dfStart, dfLen, dfPlaces, op.dstPlace)
+  }
+  return .Ok(true)
+}
+
+// Record only the prefixes which must be dropped field by field. A sibling
+// with no partial moves still uses its existing whole-value drop glue.
+fn recordProjection(places: &[PlaceNode], place: u32, decl: u32, plan: &mut DropPlan) -> Result<u32, AllocError> {
+  const node = places[@cast<usize>(place)]
+  if (node.projKind == ProjKind.Root) return .Ok(NO_PLACE)
+    const parent = try recordProjection(places, node.parent, decl, plan)
+  for (var i: usize = 0; i < plan.projections.len(); i++) {
+    const p = plan.projections.asSlice()[i]
+    if (p.decl == decl && p.parent == parent && p.field == node.fieldIdx) return .Ok(@cast<u32>(i))
+  }
+  const idx = @cast<u32>(plan.projections.len())
+  try plan.projections.push(DropProjection { .decl = decl, .parent = parent, .field = node.fieldIdx })
+  return .Ok(idx)
+}
+
+// A zero partial mask selects whole-object destruction. Moving the only
+// projected field must still select dynamic field flags, even when there
+// are no other live projections. Fields never mentioned in the body also
+// need destruction, so let codegen filter the mask by the actual types.
+fn recordFieldMove(places: &[PlaceNode], field: PlaceNode, plan: &mut DropPlan) -> Result<bool, AllocError> {
+  if (field.projKind != ProjKind.Field || field.derefCount != 0 || !field.hasDrop) return .Ok(false)
+    var root = @cast<usize>(field.rootLocal)
+  if (places[root].hasOwnDrop) return .Ok(false)
+    if (field.depth > 1) {
+    var ancestor = field.parent
+    while (ancestor != field.rootLocal) {
+      const node = places[@cast<usize>(ancestor)]
+      if (node.projKind != ProjKind.Field || node.hasOwnDrop) return .Ok(false)
+        ancestor = node.parent
+    }
+    const id = places[root].stmtDeclId
+    _ = try recordProjection(places, field.parent, id == NO_DECL ? field.rootLocal : id, plan)
+  }
+  // Bindings are interleaved with projections. Their place ids are not
+  // indices into the declared-local drop plan used by SSA lowering.
+  if (places[root].stmtDeclId != NO_DECL) {
+    try plan.partialStmtLocals.push(places[root].stmtDeclId)
+  } else if (root < plan.partialFieldMasks.len()) {
+    plan.partialFieldMasks.asMutSlice()[root] = ~0u64
+  }
+  return .Ok(true)
+}
+
+fn transferInitSingleMove(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  ancMask: &[u64],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &mut Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace != NO_PLACE) {
+    var su = @cast<usize>(op.srcPlace)
+    if (recordDiags && !places[su].isCopy) {
+      try recordFieldMove(places, places[su], dropPlan)
+      if (places[su].derefCount > 0) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.CannotMoveOutOfRef,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      } else if (hasOwnDropAncestor(places, op.srcPlace)) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.MoveOutOfDropType,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      } else if (places[su].hasDrop && !isTrackedMoveSource(places, op.srcPlace)) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.UntrackedFieldMove,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      }
+    }
+    if (recordDiags) {
+      _ = try checkInitSingle(places, op.srcPlace, *st, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+    }
+    if (!places[su].isCopy && places[su].derefCount == 0) {
+      var affected = subtreeMask[su] | ancMask[su]
+      st.must = st.must & ~affected
+      st.may = st.may & ~subtreeMask[su]
+      st.moved = st.moved | affected
+      if (recordDiags) {
+        var am: u64 = affected
+        var lms = lastMoveSpans.asMutSlice()
+        while (am != 0) {
+          var bp = ctz64(am)
+          am = am & (am - 1)
+          lms[@cast<usize>(bp)] = op.span
+        }
+      }
+    }
+  }
+  if (op.dstPlace != NO_PLACE && places[@cast<usize>(op.dstPlace)].derefCount == 0) {
+    if (recordDiags) {
+      var isMust = (st.must & bit64(op.dstPlace)) != 0
+      var isMay = (st.may & bit64(op.dstPlace)) != 0
+      _ = try recordOverwriteDrop(dropPlan, places, op, isMust, isMay)
+    }
+    setSubtreeInitSingle(st, places, subtreeMask, op.dstPlace)
+  }
+  return .Ok(true)
+}
+
+fn transferInitSingleBorrow(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  op: &BorrowOp,
+  checkPartial: bool,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (recordDiags && op.srcPlace != NO_PLACE) {
+    _ = try checkInitSingle(places, op.srcPlace, *st, checkPartial, blockId, opIdx, op.span, lastMoveSpans, findings)
+  }
+  setSubtreeInitSingle(st, places, subtreeMask, op.dstPlace)
+  return .Ok(true)
+}
+
+fn transferInitSingleCall(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  argsAll: &[u32],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (recordDiags) {
+    var ai: u32 = 0
+    while (ai < op.argCount) {
+      var ap = argsAll[@cast<usize>(op.argsStart + ai)]
+      _ = try checkInitSingle(places, ap, *st, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+      ai = ai + 1
+    }
+  }
+  setSubtreeInitSingle(st, places, subtreeMask, op.dstPlace)
+  return .Ok(true)
+}
+
+fn transferInitSingleStorageDead(
+  st: &mut InitState64,
+  places: &[PlaceNode],
+  subtreeMask: &[u64],
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+  opFlatIdx: usize,
+  recordDiags: bool,
+  dropOpActive: &mut Vec<bool>,
+  dropPlan: &mut DropPlan,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace == NO_PLACE || places[@cast<usize>(op.srcPlace)].derefCount != 0) {
+    return .Ok(true)
+  }
+  var su = @cast<usize>(op.srcPlace)
+  if (recordDiags && places[su].hasDrop) {
+    var isMay = (st.may & bit64(op.srcPlace)) != 0
+    var isMust = (st.must & bit64(op.srcPlace)) != 0
+    dropOpActive.asMutSlice()[opFlatIdx] = isMay
+    if (isMay) {
+      dropPlan.hasAnyDrops = true
+      var rootU = @cast<usize>(places[su].rootLocal)
+      if (rootU < dropPlan.localNeedsDrop.len()) {
+        dropPlan.localNeedsDrop.asMutSlice()[rootU] = true
+      }
+      if (!isMust) {
+        _ = try addUniqueU32(dropFlagPlaces, op.srcPlace)
+        if (rootU < dropPlan.localNeedsFlag.len()) {
+          dropPlan.localNeedsFlag.asMutSlice()[rootU] = true
+        }
+        if (!places[su].hasOwnDrop && places[su].projKind == ProjKind.Root && places[su].numFields > 0) {
+          // The mask must stay non-zero even when every referenced field has been moved
+          // out: it is what selects the per-field drop flag. Start from every field and
+          // clear only the ones known to be moved out on all paths here; the flag decides
+          // the rest at run time, and fields without a destructor are skipped at the drop.
+          var pMask: u64 = ~0u64
+          var fi: u32 = 0
+          while (fi < dfLen[su]) {
+            var fp = dfPlaces[@cast<usize>(dfStart[su] + fi)]
+            var fNode = places[@cast<usize>(fp)]
+            if (fNode.projKind == ProjKind.Field && fNode.fieldIdx < 64 && !((st.may & bit64(fp)) != 0)) {
+              pMask = pMask & ~bit64(fNode.fieldIdx)
+            }
+            fi = fi + 1
+          }
+          if (pMask != 0 && rootU < dropPlan.partialFieldMasks.len()) {
+            var pm = dropPlan.partialFieldMasks.asMutSlice()
+            pm[rootU] = pm[rootU] | pMask
+          }
+        }
+      }
+    }
+  }
+  st.must = st.must & ~subtreeMask[su]
+  st.may = st.may & ~subtreeMask[su]
+  st.moved = st.moved & ~subtreeMask[su]
+  return .Ok(true)
+}
+
+fn transferInitSingleStoreOutParam(
+  places: &[PlaceNode],
+  st: InitState64,
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (!recordDiags) {
+    return .Ok(true)
+  }
+  if (op.dstPlace != NO_PLACE) {
+    _ = try checkInitSingle(places, op.dstPlace, st, false, blockId, opIdx, op.span, lastMoveSpans, findings)
+    if (op.sourceExprId != NO_EXPR) {
+      _ = try recordOverwriteDrop(dropPlan, places, op, true, true)
+    }
+  }
+  if (op.srcPlace != NO_PLACE) {
+    _ = try checkInitSingle(places, op.srcPlace, st, false, blockId, opIdx, op.span, lastMoveSpans, findings)
+  }
+  return .Ok(true)
+}
+
+/// Single-word (`nPlaces <= 64`) Pass 1 transfer function for one block.
+fn transferInitSingle(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blockId: u32,
+  blockBase: usize,
+  subtreeMask: &[u64],
+  ancMask: &[u64],
+  inState: InitState64,
+  recordDiags: bool,
+  lastMoveSpans: &mut Vec<Span>,
+  dropOpActive: &mut Vec<bool>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<InitState64, AllocError> {
+  var places = cfg.places.asSlice()
+  var ops = cfg.blocks.asSlice()[@cast<usize>(blockId)].ops.asSlice()
+  var argsAll = cfg.callArgs.asSlice()
+  var dfStart = meta.placeDirectFieldsStart.asSlice()
+  var dfLen = meta.placeDirectFieldsLen.asSlice()
+  var dfPlaces = meta.placeDirectFields.asSlice()
+
+  var st = inState
+  var oi: usize = 0
+  while (oi < ops.len) {
+    var op = &ops[oi]
+    var opIdx = @cast<u32>(oi)
+    match op.kind {
+      BorrowOpKind.Init => {
+        transferInitSingleInit(&mut st, places, subtreeMask, dfStart, dfLen, dfPlaces, op)
+      },
+      BorrowOpKind.Write => {
+        _ = try transferInitSingleWrite(
+          &mut st,
+          places,
+          subtreeMask,
+          dfStart,
+          dfLen,
+          dfPlaces,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.Move => {
+        _ = try transferInitSingleMove(
+          &mut st,
+          places,
+          subtreeMask,
+          ancMask,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.Read | BorrowOpKind.Return => {
+        if (recordDiags && op.srcPlace != NO_PLACE) {
+          _ = try checkInitSingle(places, op.srcPlace, st, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+        }
+      },
+      BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => {
+        _ = try transferInitSingleBorrow(
+          &mut st,
+          places,
+          subtreeMask,
+          op,
+          true,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+        _ = try transferInitSingleBorrow(
+          &mut st,
+          places,
+          subtreeMask,
+          op,
+          false,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+        setSubtreeInitSingle(&mut st, places, subtreeMask, op.dstPlace)
+      },
+      BorrowOpKind.Call => {
+        _ = try transferInitSingleCall(
+          &mut st,
+          places,
+          subtreeMask,
+          argsAll,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.StorageDead => {
+        _ = try transferInitSingleStorageDead(
+          &mut st,
+          places,
+          subtreeMask,
+          dfStart,
+          dfLen,
+          dfPlaces,
+          op,
+          blockBase + oi,
+          recordDiags,
+          dropOpActive,
+          dropPlan,
+          dropFlagPlaces
+        )
+      },
+      BorrowOpKind.StoreOutParam => {
+        _ = try transferInitSingleStoreOutParam(
+          places,
+          st,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.ActivateLoan => {},
+    }
+    oi = oi + 1
+  }
+  return .Ok(st)
+}
+
+/// Runs Pass 1 (Init/Move/Partial-Move/DropPlan) on the single-word `u64` fast path.
+pub fn runPass1Single(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  findings: &mut Vec<BorrowFinding>,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<Pass1Output, AllocError> {
+  var nPlaces = meta.nPlaces
+  var nBlocks = cfg.blocks.len()
+  var dropPlan = try initDropPlanForCfg(a, cfg)
+  var blockOpBase = try buildBlockOpBases(a, cfg)
+  var totalOps: usize = nBlocks > 0 ? blockOpBase.asSlice()[nBlocks] : 0
+  var dropOpActive = try Vec<bool>.zeroed(a, totalOps)
+  if (nPlaces == 0 || nBlocks == 0) {
+    return .Ok(
+      Pass1Output {
+      .dropPlan = dropPlan,
+      .mayInitOut = Vec<u64>.new(a),
+      .dropOpActive = dropOpActive,
+      .blockOpBase = blockOpBase,
+      .pWords = 1,
+    }
+    )
+  }
+  var places = cfg.places.asSlice()
+  var subtreeMask = try allocZeroU64(a, nPlaces)
+  var ancMask = try allocZeroU64(a, nPlaces)
+  {
+    var stMut = subtreeMask.asMutSlice()
+    var anMut = ancMask.asMutSlice()
+    var p: usize = 0
+    while (p < nPlaces) {
+      var pId = @cast<u32>(p)
+      // Each parent walk supplies both directions of the storage relation.
+      // Include a deref node itself when appropriate, but never cross it.
+      stMut[p] = stMut[p] | bit64(pId)
+      var anc = places[p].parent
+      while (anc != NO_PLACE && places[@cast<usize>(anc)].derefCount == places[p].derefCount) {
+        stMut[@cast<usize>(anc)] = stMut[@cast<usize>(anc)] | bit64(pId)
+        anMut[p] = anMut[p] | bit64(anc)
+        if (places[@cast<usize>(anc)].projKind == ProjKind.Deref) {
+          break
+        }
+        anc = places[@cast<usize>(anc)].parent
+      }
+      p = p + 1
+    }
+  }
+
+  var stSlice = subtreeMask.asSlice()
+  var anSlice = ancMask.asSlice()
+
+  var entryInit: u64 = 0
+  var p: usize = 0
+  while (p < nPlaces) {
+    if (places[p].isParam && places[p].projKind == ProjKind.Root) {
+      entryInit = entryInit | stSlice[p]
+    }
+    p = p + 1
+  }
+
+  var rpo = meta.rpo.asSlice()
+  var blocks = cfg.blocks.asSlice()
+  var dirty = try Vec<bool>.zeroed(a, nBlocks)
+  var prefix = stablePrefix(cfg, rpo, dirty.asMutSlice())
+  var inCount: usize = 0
+  var joinRows = try numberJoinRows(a, cfg, rpo, prefix, &mut inCount)
+  var joins = joinRows.asSlice()
+  var mustIn = try allocZeroU64(a, inCount)
+  var mustOut = try allocZeroU64(a, nBlocks)
+  var mayIn = try allocZeroU64(a, inCount)
+  var mayOut = try allocZeroU64(a, nBlocks)
+  var movedIn = try allocZeroU64(a, inCount)
+  var movedOut = try allocZeroU64(a, nBlocks)
+  var lastMoveSpans = try allocEmptySpans(a, nPlaces)
+  var visited = try Vec<bool>.zeroed(a, nBlocks)
+
+  var changed: bool = true
+  var iter: u32 = 0
+  while (changed && iter < 64) {
+    changed = false
+    iter = iter + 1
+    var ri: usize = iter == 1 ? 0 : prefix
+    while (ri < rpo.len) {
+      var b = rpo[ri]
+      var bu = @cast<usize>(b)
+      if (iter > 1 && !dirty.asSlice()[bu]) {
+        ri += 1
+        continue
+      }
+      dirty.asMutSlice()[bu] = false
+      var mIn: u64 = 0
+      var yIn: u64 = 0
+      var mvIn: u64 = 0
+      if (b == cfg.entryBlock) {
+        mIn = entryInit
+        yIn = entryInit
+        mvIn = 0
+      } else {
+        var preds = blocks[bu].preds.asSlice()
+        if (preds.len == 1) {
+          var pr = @cast<usize>(preds[0])
+          mIn = mustOut.asSlice()[pr]
+          yIn = mayOut.asSlice()[pr]
+          mvIn = movedOut.asSlice()[pr]
+        } else {
+          var first: bool = true
+          var pk: usize = 0
+          while (pk < preds.len) {
+            var pr = @cast<usize>(preds[pk])
+            if (visited.asSlice()[pr]) {
+              var pm = mustOut.asSlice()[pr]
+              var py = mayOut.asSlice()[pr]
+              var pmv = movedOut.asSlice()[pr]
+              if (first) {
+                mIn = pm
+                yIn = py
+                mvIn = pmv
+                first = false
+              } else {
+                mIn = mIn & pm
+                yIn = yIn | py
+                mvIn = mvIn | pmv
+              }
+            }
+            pk = pk + 1
+          }
+        }
+      }
+      if (ri >= prefix && joins[ri - prefix] != 0) {
+        var row = joins[ri - prefix] - 1
+        if (iter > 1 && mustIn.asSlice()[row] == mIn
+          && mayIn.asSlice()[row] == yIn && movedIn.asSlice()[row] == mvIn) {
+          ri += 1
+          continue
+        }
+        mustIn.asMutSlice()[row] = mIn
+        mayIn.asMutSlice()[row] = yIn
+        movedIn.asMutSlice()[row] = mvIn
+      }
+      var out = try transferInitSingle(
+        cfg,
+        meta,
+        b,
+        blockOpBase.asSlice()[bu],
+        stSlice,
+        anSlice,
+        InitState64 { .must = mIn, .may = yIn, .moved = mvIn },
+        ri < prefix,
+        &mut lastMoveSpans,
+        &mut dropOpActive,
+        &mut dropPlan,
+        findings,
+        dropFlagPlaces
+      )
+      var wasVisited = visited.asSlice()[bu]
+      if (
+        !wasVisited
+        || out.must != mustOut.asSlice()[bu]
+        || out.may != mayOut.asSlice()[bu]
+        || out.moved != movedOut.asSlice()[bu]
+      ) {
+        visited.asMutSlice()[bu] = true
+        mustOut.asMutSlice()[bu] = out.must
+        mayOut.asMutSlice()[bu] = out.may
+        movedOut.asMutSlice()[bu] = out.moved
+        if (ri >= prefix) {
+          // A first visit also publishes the predecessor's availability,
+          // including when its OUT row is all zeroes.
+          var succs = blocks[bu].succs.asSlice()
+          var si: usize = 0
+          while (si < succs.len) {
+            dirty.asMutSlice()[@cast<usize>(succs[si])] = true
+            si += 1
+          }
+          changed = true
+        }
+      }
+      ri = ri + 1
+    }
+  }
+
+  var ri: usize = prefix
+  while (ri < rpo.len) {
+    var b = rpo[ri]
+    var bu = @cast<usize>(b)
+    var row = joins[ri - prefix]
+    var state: InitState64 = {}
+    if (row == 0) {
+      var pred = @cast<usize>(blocks[bu].preds.asSlice()[0])
+      state.must = mustOut.asSlice()[pred]
+      state.may = mayOut.asSlice()[pred]
+      state.moved = movedOut.asSlice()[pred]
+    } else {
+      state.must = mustIn.asSlice()[row - 1]
+      state.may = mayIn.asSlice()[row - 1]
+      state.moved = movedIn.asSlice()[row - 1]
+    }
+    _ = try transferInitSingle(
+      cfg,
+      meta,
+      b,
+      blockOpBase.asSlice()[bu],
+      stSlice,
+      anSlice,
+      state,
+      true,
+      &mut lastMoveSpans,
+      &mut dropOpActive,
+      &mut dropPlan,
+      findings,
+      dropFlagPlaces
+    )
+    ri = ri + 1
+  }
+  return .Ok(
+    Pass1Output {
+    .dropPlan = dropPlan,
+    .mayInitOut = mayOut,
+    .dropOpActive = dropOpActive,
+    .blockOpBase = blockOpBase,
+    .pWords = 1,
+  }
+  )
+}
+
+// =================================================================================================
+// Multi-Word (`nPlaces > 64`) Pass 1 Transfer Helpers
+// =================================================================================================
+fn checkInitMulti(
+  places: &[PlaceNode],
+  place: u32,
+  must: &[u64],
+  may: &[u64],
+  moved: &[u64],
+  checkPartial: bool,
+  blockId: u32,
+  opIdx: u32,
+  span: Span,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  var chk = initCheckPlace(places, place)
+  if (chk == NO_PLACE || mwTest(must, 0, chk)) {
+    return .Ok(true)
+  }
+  var isMv = mwTest(moved, 0, chk)
+  var k = BorrowDiagKind.UseBeforeInit
+  var mvSpan = Span.empty()
+  if (isMv) {
+    if (checkPartial && mwTest(may, 0, chk)) {
+      k = BorrowDiagKind.UseAfterPartialMove
+    } else {
+      k = BorrowDiagKind.UseAfterMove
+    }
+    mvSpan = lastMoveSpans.asSlice()[@cast<usize>(chk)]
+  }
+  try findings.push(makeFinding(k, chk, NO_LOAN, blockId, opIdx, span, mvSpan, Span.empty()))
+  return .Ok(true)
+}
+
+/// Iterate one storage subtree in preorder via the CFG's child/sibling links.
+/// The caller starts at a place with derefCount == 0. A deref starts a different
+/// storage region, so skip that edge and its descendants. No recursion or
+/// per-place bitset rows are needed, and a leaf touches just its own bit.
+fn nextStoragePlace(cfg: &BorrowCfg, root: u32, cur: u32) -> u32 {
+  const places = cfg.places.asSlice()
+  const siblings = cfg.placeNextSibling.asSlice()
+  var child = cfg.placeFirstChild.asSlice()[@cast<usize>(cur)]
+  var node = cur
+  while (true) {
+    while (child != NO_PLACE) {
+      if (places[@cast<usize>(child)].projKind != ProjKind.Deref) {
+        return child
+      }
+      child = siblings[@cast<usize>(child)]
+    }
+    if (node == root) {
+      return NO_PLACE
+    }
+    child = siblings[@cast<usize>(node)]
+    node = places[@cast<usize>(node)].parent
+  }
+  return NO_PLACE
+}
+
+fn setSubtreeInitMulti(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  cfg: &BorrowCfg,
+  dstPlace: u32,
+) {
+  if (dstPlace != NO_PLACE && cfg.places.asSlice()[@cast<usize>(dstPlace)].derefCount == 0) {
+    var cur = dstPlace
+    while (cur != NO_PLACE) {
+      mwSet(must, 0, cur)
+      mwSet(may, 0, cur)
+      mwClear(moved, 0, cur)
+      cur = nextStoragePlace(cfg, dstPlace, cur)
+    }
+  }
+}
+
+fn propagateAncestorInitMulti(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  dstPlace: u32,
+) {
+  var anc: u32 = places[@cast<usize>(dstPlace)].parent
+  while (anc != NO_PLACE && places[@cast<usize>(anc)].derefCount == 0) {
+    var au = @cast<usize>(anc)
+    var nf = places[au].numFields
+    if (nf > 0 && dfLen[au] >= nf) {
+      var allInit: bool = true
+      var fi: u32 = 0
+      while (fi < dfLen[au]) {
+        var fp = dfPlaces[@cast<usize>(dfStart[au] + fi)]
+        if (!mwTest(must, 0, fp)) {
+          allInit = false
+          break
+        }
+        fi = fi + 1
+      }
+      if (allInit) {
+        mwSet(must, 0, anc)
+        mwSet(may, 0, anc)
+        mwClear(moved, 0, anc)
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+    anc = places[au].parent
+  }
+}
+
+fn transferInitMultiInit(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+) {
+  if (op.dstPlace != NO_PLACE && places[@cast<usize>(op.dstPlace)].derefCount == 0) {
+    setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+    propagateAncestorInitMulti(must, may, moved, places, dfStart, dfLen, dfPlaces, op.dstPlace)
+  }
+}
+
+fn transferInitMultiWrite(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.dstPlace == NO_PLACE) {
+    return .Ok(true)
+  }
+  var du = @cast<usize>(op.dstPlace)
+  if (places[du].derefCount > 0) {
+    if (recordDiags) {
+      _ = try checkInitMulti(places, op.dstPlace, must, may, moved, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+      _ = try recordOverwriteDrop(dropPlan, places, op, true, true)
+    }
+  } else {
+    if (recordDiags) {
+      var isMust = mwTest(must, 0, op.dstPlace)
+      var isMay = mwTest(may, 0, op.dstPlace)
+      _ = try recordOverwriteDrop(dropPlan, places, op, isMust, isMay)
+    }
+    setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+    propagateAncestorInitMulti(must, may, moved, places, dfStart, dfLen, dfPlaces, op.dstPlace)
+  }
+  return .Ok(true)
+}
+
+fn transferInitMultiMove(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &mut Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace != NO_PLACE) {
+    var su = @cast<usize>(op.srcPlace)
+    if (recordDiags && !places[su].isCopy) {
+      try recordFieldMove(places, places[su], dropPlan)
+      if (places[su].derefCount > 0) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.CannotMoveOutOfRef,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      } else if (hasOwnDropAncestor(places, op.srcPlace)) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.MoveOutOfDropType,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      } else if (places[su].hasDrop && !isTrackedMoveSource(places, op.srcPlace)) {
+        try findings.push(
+          makeFinding(
+          BorrowDiagKind.UntrackedFieldMove,
+          op.srcPlace,
+          NO_LOAN,
+          blockId,
+          opIdx,
+          op.span,
+          Span.empty(),
+          Span.empty()
+          )
+        )
+      }
+    }
+    if (recordDiags) {
+      _ = try checkInitMulti(places, op.srcPlace, must, may, moved, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+    }
+    if (!places[su].isCopy && places[su].derefCount == 0) {
+      // A moved subtree is wholly uninitialized. Its ancestors lose
+      // definite initialization, but keep may-init for partial moves.
+      var cur = op.srcPlace
+      while (cur != NO_PLACE) {
+        mwClear(must, 0, cur)
+        mwClear(may, 0, cur)
+        mwSet(moved, 0, cur)
+        if (recordDiags) {
+          lastMoveSpans.asMutSlice()[@cast<usize>(cur)] = op.span
+        }
+        cur = nextStoragePlace(cfg, op.srcPlace, cur)
+      }
+      var anc = places[su].parent
+      while (anc != NO_PLACE && places[@cast<usize>(anc)].derefCount == 0) {
+        mwClear(must, 0, anc)
+        mwSet(moved, 0, anc)
+        if (recordDiags) {
+          lastMoveSpans.asMutSlice()[@cast<usize>(anc)] = op.span
+        }
+        anc = places[@cast<usize>(anc)].parent
+      }
+    }
+  }
+  if (op.dstPlace != NO_PLACE && places[@cast<usize>(op.dstPlace)].derefCount == 0) {
+    if (recordDiags) {
+      var isMust = mwTest(must, 0, op.dstPlace)
+      var isMay = mwTest(may, 0, op.dstPlace)
+      _ = try recordOverwriteDrop(dropPlan, places, op, isMust, isMay)
+    }
+    setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+  }
+  return .Ok(true)
+}
+
+fn transferInitMultiBorrow(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  op: &BorrowOp,
+  checkPartial: bool,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (recordDiags && op.srcPlace != NO_PLACE) {
+    _ = try checkInitMulti(places, op.srcPlace, must, may, moved, checkPartial, blockId, opIdx, op.span, lastMoveSpans, findings)
+  }
+  setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+  return .Ok(true)
+}
+
+fn transferInitMultiCall(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  argsAll: &[u32],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (recordDiags) {
+    var ai: u32 = 0
+    while (ai < op.argCount) {
+      var ap = argsAll[@cast<usize>(op.argsStart + ai)]
+      _ = try checkInitMulti(places, ap, must, may, moved, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+      ai = ai + 1
+    }
+  }
+  setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+  return .Ok(true)
+}
+
+fn transferInitMultiStorageDead(
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  places: &[PlaceNode],
+  cfg: &BorrowCfg,
+  dfStart: &[u32],
+  dfLen: &[u32],
+  dfPlaces: &[u32],
+  op: &BorrowOp,
+  opFlatIdx: usize,
+  recordDiags: bool,
+  dropOpActive: &mut Vec<bool>,
+  dropPlan: &mut DropPlan,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<bool, AllocError> {
+  if (op.srcPlace == NO_PLACE || places[@cast<usize>(op.srcPlace)].derefCount != 0) {
+    return .Ok(true)
+  }
+  var su = @cast<usize>(op.srcPlace)
+  if (recordDiags && places[su].hasDrop) {
+    var isMay = mwTest(may, 0, op.srcPlace)
+    var isMust = mwTest(must, 0, op.srcPlace)
+    dropOpActive.asMutSlice()[opFlatIdx] = isMay
+    if (isMay) {
+      dropPlan.hasAnyDrops = true
+      var rootU = @cast<usize>(places[su].rootLocal)
+      if (rootU < dropPlan.localNeedsDrop.len()) {
+        dropPlan.localNeedsDrop.asMutSlice()[rootU] = true
+      }
+      if (!isMust) {
+        _ = try addUniqueU32(dropFlagPlaces, op.srcPlace)
+        if (rootU < dropPlan.localNeedsFlag.len()) {
+          dropPlan.localNeedsFlag.asMutSlice()[rootU] = true
+        }
+        if (!places[su].hasOwnDrop && places[su].projKind == ProjKind.Root && places[su].numFields > 0) {
+          // The mask must stay non-zero even when every referenced field has been moved
+          // out: it is what selects the per-field drop flag. Start from every field and
+          // clear only the ones known to be moved out on all paths here; the flag decides
+          // the rest at run time, and fields without a destructor are skipped at the drop.
+          var pMask: u64 = ~0u64
+          var fi: u32 = 0
+          while (fi < dfLen[su]) {
+            var fp = dfPlaces[@cast<usize>(dfStart[su] + fi)]
+            var fNode = places[@cast<usize>(fp)]
+            if (fNode.projKind == ProjKind.Field && fNode.fieldIdx < 64 && !(mwTest(may, 0, fp))) {
+              pMask = pMask & ~bit64(fNode.fieldIdx)
+            }
+            fi = fi + 1
+          }
+          if (pMask != 0 && rootU < dropPlan.partialFieldMasks.len()) {
+            var pm = dropPlan.partialFieldMasks.asMutSlice()
+            pm[rootU] = pm[rootU] | pMask
+          }
+        }
+      }
+    }
+  }
+  var cur = op.srcPlace
+  while (cur != NO_PLACE) {
+    const word = @cast<usize>(cur >> 6)
+    const keep = ~(1u64 << (cur & 63u32))
+    must[word] &= keep
+    may[word] &= keep
+    moved[word] &= keep
+    cur = nextStoragePlace(cfg, op.srcPlace, cur)
+  }
+  return .Ok(true)
+}
+
+fn transferInitMultiStoreOutParam(
+  places: &[PlaceNode],
+  must: &[u64],
+  may: &[u64],
+  moved: &[u64],
+  op: &BorrowOp,
+  blockId: u32,
+  opIdx: u32,
+  recordDiags: bool,
+  lastMoveSpans: &Vec<Span>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+) -> Result<bool, AllocError> {
+  if (!recordDiags) {
+    return .Ok(true)
+  }
+  if (op.dstPlace != NO_PLACE) {
+    _ = try checkInitMulti(places, op.dstPlace, must, may, moved, false, blockId, opIdx, op.span, lastMoveSpans, findings)
+    if (op.sourceExprId != NO_EXPR) {
+      _ = try recordOverwriteDrop(dropPlan, places, op, true, true)
+    }
+  }
+  if (op.srcPlace != NO_PLACE) {
+    _ = try checkInitMulti(places, op.srcPlace, must, may, moved, false, blockId, opIdx, op.span, lastMoveSpans, findings)
+  }
+  return .Ok(true)
+}
+
+/// Multi-word (`nPlaces > 64`) Pass 1 transfer function for one block.
+fn transferInitMulti(
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  blockId: u32,
+  blockBase: usize,
+  must: &mut [u64],
+  may: &mut [u64],
+  moved: &mut [u64],
+  recordDiags: bool,
+  lastMoveSpans: &mut Vec<Span>,
+  dropOpActive: &mut Vec<bool>,
+  dropPlan: &mut DropPlan,
+  findings: &mut Vec<BorrowFinding>,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<bool, AllocError> {
+  var places = cfg.places.asSlice()
+  var ops = cfg.blocks.asSlice()[@cast<usize>(blockId)].ops.asSlice()
+  var argsAll = cfg.callArgs.asSlice()
+  var dfStart = meta.placeDirectFieldsStart.asSlice()
+  var dfLen = meta.placeDirectFieldsLen.asSlice()
+  var dfPlaces = meta.placeDirectFields.asSlice()
+
+  var oi: usize = 0
+  while (oi < ops.len) {
+    var op = &ops[oi]
+    var opIdx = @cast<u32>(oi)
+    match op.kind {
+      BorrowOpKind.Init => {
+        transferInitMultiInit(must, may, moved, places, cfg, dfStart, dfLen, dfPlaces, op)
+      },
+      BorrowOpKind.Write => {
+        _ = try transferInitMultiWrite(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          dfStart,
+          dfLen,
+          dfPlaces,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.Move => {
+        _ = try transferInitMultiMove(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.Read | BorrowOpKind.Return => {
+        if (recordDiags && op.srcPlace != NO_PLACE) {
+          _ = try checkInitMulti(places, op.srcPlace, must, may, moved, true, blockId, opIdx, op.span, lastMoveSpans, findings)
+        }
+      },
+      BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase => {
+        _ = try transferInitMultiBorrow(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          op,
+          true,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+        _ = try transferInitMultiBorrow(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          op,
+          false,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.AssignOrigin | BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+        setSubtreeInitMulti(must, may, moved, cfg, op.dstPlace)
+      },
+      BorrowOpKind.Call => {
+        _ = try transferInitMultiCall(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          argsAll,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          findings
+        )
+      },
+      BorrowOpKind.StorageDead => {
+        _ = try transferInitMultiStorageDead(
+          must,
+          may,
+          moved,
+          places,
+          cfg,
+          dfStart,
+          dfLen,
+          dfPlaces,
+          op,
+          blockBase + oi,
+          recordDiags,
+          dropOpActive,
+          dropPlan,
+          dropFlagPlaces
+        )
+      },
+      BorrowOpKind.StoreOutParam => {
+        _ = try transferInitMultiStoreOutParam(
+          places,
+          must,
+          may,
+          moved,
+          op,
+          blockId,
+          opIdx,
+          recordDiags,
+          lastMoveSpans,
+          dropPlan,
+          findings
+        )
+      },
+      BorrowOpKind.ActivateLoan => {},
+    }
+    oi = oi + 1
+  }
+  return .Ok(true)
+}
+
+/// Runs Pass 1 (Init/Move/Partial-Move/DropPlan) on the multi-word `Vec<u64>` path (`nPlaces > 64`).
+pub fn runPass1Multi(
+  a: AllocRef,
+  cfg: &BorrowCfg,
+  meta: &SolvedMeta,
+  findings: &mut Vec<BorrowFinding>,
+  dropFlagPlaces: &mut Vec<u32>,
+) -> Result<Pass1Output, AllocError> {
+  var nPlaces = meta.nPlaces
+  var nBlocks = cfg.blocks.len()
+  var pWords = wordsForCount(nPlaces)
+  var dropPlan = try initDropPlanForCfg(a, cfg)
+  var blockOpBase = try buildBlockOpBases(a, cfg)
+  var totalOps: usize = nBlocks > 0 ? blockOpBase.asSlice()[nBlocks] : 0
+  var dropOpActive = try Vec<bool>.zeroed(a, totalOps)
+  if (nPlaces == 0 || nBlocks == 0) {
+    return .Ok(
+      Pass1Output {
+      .dropPlan = dropPlan,
+      .mayInitOut = Vec<u64>.new(a),
+      .dropOpActive = dropOpActive,
+      .blockOpBase = blockOpBase,
+      .pWords = pWords,
+    }
+    )
+  }
+  var places = cfg.places.asSlice()
+  var entryInit = try allocZeroU64(a, pWords)
+  var p: usize = 0
+  while (p < nPlaces) {
+    if (places[p].isParam && places[p].projKind == ProjKind.Root) {
+      var cur = @cast<u32>(p)
+      while (cur != NO_PLACE) {
+        mwSet(entryInit.asMutSlice(), 0, cur)
+        cur = nextStoragePlace(cfg, @cast<u32>(p), cur)
+      }
+    }
+    p = p + 1
+  }
+
+  var rpo = meta.rpo.asSlice()
+  var blocks = cfg.blocks.asSlice()
+  var dirty = try Vec<bool>.zeroed(a, nBlocks)
+  var prefix = stablePrefix(cfg, rpo, dirty.asMutSlice())
+  var inCount: usize = 0
+  var joinRows = try numberJoinRows(a, cfg, rpo, prefix, &mut inCount)
+  var joins = joinRows.asSlice()
+  var mustIn = try allocZeroU64(a, inCount * pWords)
+  var mustOut = try allocZeroU64(a, nBlocks * pWords)
+  var mayIn = try allocZeroU64(a, inCount * pWords)
+  var mayOut = try allocZeroU64(a, nBlocks * pWords)
+  var movedIn = try allocZeroU64(a, inCount * pWords)
+  var movedOut = try allocZeroU64(a, nBlocks * pWords)
+  var tmpMust = try allocZeroU64(a, pWords)
+  var tmpMay = try allocZeroU64(a, pWords)
+  var tmpMoved = try allocZeroU64(a, pWords)
+  var lastMoveSpans = try allocEmptySpans(a, nPlaces)
+  var visited = try Vec<bool>.zeroed(a, nBlocks)
+
+  var mustInSlice = mustIn.asMutSlice()
+  var mayInSlice = mayIn.asMutSlice()
+  var movedInSlice = movedIn.asMutSlice()
+  var mustOutSlice = mustOut.asMutSlice()
+  var mayOutSlice = mayOut.asMutSlice()
+  var movedOutSlice = movedOut.asMutSlice()
+  var tmpMustSlice = tmpMust.asMutSlice()
+  var tmpMaySlice = tmpMay.asMutSlice()
+  var tmpMovedSlice = tmpMoved.asMutSlice()
+  var visitedSlice = visited.asMutSlice()
+  var dirtySlice = dirty.asMutSlice()
+  var blockOpBaseSlice = blockOpBase.asSlice()
+  var entryInitSlice = entryInit.asSlice()
+
+  var changed: bool = true
+  var iter: u32 = 0
+  while (changed && iter < 64) {
+    changed = false
+    iter = iter + 1
+    var ri: usize = iter == 1 ? 0 : prefix
+    while (ri < rpo.len) {
+      var b = rpo[ri]
+      var bu = @cast<usize>(b)
+      if (iter > 1 && !dirtySlice[bu]) {
+        ri += 1
+        continue
+      }
+      dirtySlice[bu] = false
+      var bBase = bu * pWords
+      if (b == cfg.entryBlock) {
+        mwCopy(tmpMustSlice, 0, entryInitSlice, 0, pWords)
+        mwCopy(tmpMaySlice, 0, entryInitSlice, 0, pWords)
+        mwZero(tmpMovedSlice, 0, pWords)
+      } else {
+        var preds = blocks[bu].preds.asSlice()
+        if (preds.len == 1) {
+          var pBase = @cast<usize>(preds[0]) * pWords
+          mwCopy(tmpMustSlice, 0, mustOutSlice, pBase, pWords)
+          mwCopy(tmpMaySlice, 0, mayOutSlice, pBase, pWords)
+          mwCopy(tmpMovedSlice, 0, movedOutSlice, pBase, pWords)
+        } else {
+          var first: bool = true
+          var pk: usize = 0
+          while (pk < preds.len) {
+            var pr = @cast<usize>(preds[pk])
+            if (visitedSlice[pr]) {
+              var pBase = pr * pWords
+              if (first) {
+                mwCopy(tmpMustSlice, 0, mustOutSlice, pBase, pWords)
+                mwCopy(tmpMaySlice, 0, mayOutSlice, pBase, pWords)
+                mwCopy(tmpMovedSlice, 0, movedOutSlice, pBase, pWords)
+                first = false
+              } else {
+                mwAndInto(tmpMustSlice, 0, mustOutSlice, pBase, pWords)
+                mwOrAssign(tmpMaySlice, 0, mayOutSlice, pBase, pWords)
+                mwOrAssign(tmpMovedSlice, 0, movedOutSlice, pBase, pWords)
+              }
+            }
+            pk = pk + 1
+          }
+          if (first) {
+            mwZero(tmpMustSlice, 0, pWords)
+            mwZero(tmpMaySlice, 0, pWords)
+            mwZero(tmpMovedSlice, 0, pWords)
+          }
+        }
+      }
+      if (ri >= prefix && joins[ri - prefix] != 0) {
+        var inBase = (joins[ri - prefix] - 1) * pWords
+        if (iter > 1 && mwEquals(tmpMustSlice, 0, mustInSlice, inBase, pWords)
+          && mwEquals(tmpMaySlice, 0, mayInSlice, inBase, pWords)
+          && mwEquals(tmpMovedSlice, 0, movedInSlice, inBase, pWords)) {
+          ri += 1
+          continue
+        }
+        mwCopy(mustInSlice, inBase, tmpMustSlice, 0, pWords)
+        mwCopy(mayInSlice, inBase, tmpMaySlice, 0, pWords)
+        mwCopy(movedInSlice, inBase, tmpMovedSlice, 0, pWords)
+      }
+      _ = try transferInitMulti(
+        cfg,
+        meta,
+        b,
+        blockOpBaseSlice[bu],
+        tmpMustSlice,
+        tmpMaySlice,
+        tmpMovedSlice,
+        ri < prefix,
+        &mut lastMoveSpans,
+        &mut dropOpActive,
+        &mut dropPlan,
+        findings,
+        dropFlagPlaces
+      )
+
+      var wasVisited = visitedSlice[bu]
+      if (
+        !wasVisited
+        || !mwEquals(tmpMustSlice, 0, mustOutSlice, bBase, pWords)
+        || !mwEquals(tmpMaySlice, 0, mayOutSlice, bBase, pWords)
+        || !mwEquals(tmpMovedSlice, 0, movedOutSlice, bBase, pWords)
+      ) {
+        visitedSlice[bu] = true
+        mwCopy(mustOutSlice, bBase, tmpMustSlice, 0, pWords)
+        mwCopy(mayOutSlice, bBase, tmpMaySlice, 0, pWords)
+        mwCopy(movedOutSlice, bBase, tmpMovedSlice, 0, pWords)
+        if (ri >= prefix) {
+          // A first visit also publishes the predecessor's availability,
+          // including when its OUT row is all zeroes.
+          var succs = blocks[bu].succs.asSlice()
+          var si: usize = 0
+          while (si < succs.len) {
+            dirtySlice[@cast<usize>(succs[si])] = true
+            si += 1
+          }
+          changed = true
+        }
+      }
+      ri = ri + 1
+    }
+  }
+
+  var ri: usize = prefix
+  while (ri < rpo.len) {
+    var b = rpo[ri]
+    var bu = @cast<usize>(b)
+    var row = joins[ri - prefix]
+    if (row == 0) {
+      var pBase = @cast<usize>(blocks[bu].preds.asSlice()[0]) * pWords
+      mwCopy(tmpMustSlice, 0, mustOutSlice, pBase, pWords)
+      mwCopy(tmpMaySlice, 0, mayOutSlice, pBase, pWords)
+      mwCopy(tmpMovedSlice, 0, movedOutSlice, pBase, pWords)
+    } else {
+      var inBase = (row - 1) * pWords
+      mwCopy(tmpMustSlice, 0, mustInSlice, inBase, pWords)
+      mwCopy(tmpMaySlice, 0, mayInSlice, inBase, pWords)
+      mwCopy(tmpMovedSlice, 0, movedInSlice, inBase, pWords)
+    }
+    _ = try transferInitMulti(
+      cfg,
+      meta,
+      b,
+      blockOpBaseSlice[bu],
+      tmpMustSlice,
+      tmpMaySlice,
+      tmpMovedSlice,
+      true,
+      &mut lastMoveSpans,
+      &mut dropOpActive,
+      &mut dropPlan,
+      findings,
+      dropFlagPlaces
+    )
+    ri = ri + 1
+  }
+  return .Ok(
+    Pass1Output {
+    .dropPlan = dropPlan,
+    .mayInitOut = mayOut,
+    .dropOpActive = dropOpActive,
+    .blockOpBase = blockOpBase,
+    .pWords = pWords,
+  }
+  )
+}

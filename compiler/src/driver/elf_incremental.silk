@@ -1,0 +1,3601 @@
+//! Incremental in-place Linux x86-64 ELF64 linker (`driver.elf_incremental`).
+//!
+//! # When to use
+//! Call [`linkOrPatch`] (or [`linkOrPatchPlain`]) in dev builds of Linux x86-64 PIE executables
+//! (`--backend direct -O0`). On the initial build, `driver.elf_link` emits an incremental-ready
+//! ELF64 executable with fixed-slot 8-byte call thunks (`.silk.thunks`), 2x over-allocated
+//! `.text`/`.rodata` headroom, and a compact `<output>.elfstate` sidecar. On subsequent rebuilds:
+//! - If 0 chunks and 0 native inputs changed, linking is skipped in under a millisecond with zero
+//!   fragment decoding.
+//! - If only dirty per-unit framed chunks changed (modified or newly added functions, data
+//!   objects, TLS objects, or `libc.so.6` imports within headroom), only the dirty chunks are
+//!   decoded and only the changed bytes, 5-byte `jmp rel32` thunk slots, and any moved
+//!   `.eh_frame` FDE / `silk_frames` entries are patched directly in place via POSIX `pwrite`
+//!   (with an automatic `ETXTBSY`-safe atomic copy/rename fallback if the executable is running).
+//! - If native inputs, incompatible objects, or segment headroom change, [`linkOrPatch`]
+//!   transparently falls back to a clean full [`elf_link.linkWithOptions`] build with fresh 2x
+//!   headroom.
+import backend.fragment_icf as fragment_icf
+import backend.fragment_icf { AddressSignificance }
+import backend.x86_encode as enc
+import backend.x86_encode { Alu }
+import backend.x86_object as x86_object
+import backend.x86_object {
+  Definition,
+  DefinitionKind,
+  Function,
+  Object,
+  Pointer as ObjectPointer,
+  RelocationKind,
+  RodataJumpEntry,
+}
+import backend.x86_unwind { UnwindInfo }
+import driver.elf_debug { DebugLineMap }
+import driver.elf_input as elf_input
+pub import driver.elf_input { ElfLinkError, LinkError }
+import driver.elf_input { DynamicExport, SharedLib }
+import driver.elf_link as elf_link
+import driver.elf_link {
+  IncDataRela,
+  IncEhEntry,
+  IncFreeBlock,
+  IncFuncRecord,
+  IncGlobalRecord,
+  IncObjRecord,
+  IncrementalState,
+  LinkOptions,
+}
+import driver.host_rename as host_rename
+import driver.host_rename { FilePatch, FileRange, PatchOutcome }
+import driver.wasm_names { FunctionNames }
+import semantic.content_hash { ContentHash }
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian as endian
+import std.fs as fs
+import std.fs { MappedFile }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path_mod
+import std.proc { Command }
+import std.testing.observe as observe
+test import std.testing {
+  expectEqual,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+const USIZE_MAX: usize = ~0usize
+
+/// How [`linkOrPatch`] satisfied a Linux x86-64 direct link request.
+pub enum LinkMode : u8 {
+  /// Output binary and sidecar were already completely up to date (zero bytes written).
+  Skipped,
+  /// Only modified/added functions or objects were patched in place via `pwrite` (or atomic swap on `ETXTBSY`).
+  Patched,
+  /// Performed a full `elf_link` build and wrote fresh incremental layout state.
+  Full,
+}
+
+/// Summary returned by [`linkOrPatch`] and [`linkOrPatchPlain`].
+pub struct IncrementalResult {
+  /// Which link path ran (`Skipped`, `Patched`, or `Full`).
+  pub mode: LinkMode,
+  /// Number of functions patched in place (non-zero when `mode == LinkMode.Patched`).
+  pub patchedCount: usize,
+}
+
+// Internal helper for sorting `.eh_frame_hdr` entries when a function moves.
+struct HdrPair {
+  funcVaddr: u64,
+  fdeVaddr: u64,
+}
+
+// Queued newly allocated, moved, or in-place edited `.data` / pointer-bearing object awaiting pointer relocation.
+struct PendingPtrObj {
+  objInIdx: usize,
+  vaddr: u64,
+  fileOff: u64,
+  padSize: u64,
+  inPlace: bool,
+}
+
+// Outcome of pure in-memory incremental patch planning before disk I/O.
+enum PatchPlan {
+  Fallback,
+  SkippedNoWrite,
+  SkippedUpdateState(ByteBuf),
+  Apply {
+    patches: Vec<FilePatch>,
+    patchedCount: usize,
+    encodedState: ByteBuf,
+  },
+}
+
+// ---- Byte Utilities ----
+fn subslice<'a>(src: &'a [u8], start: usize, len: usize) -> &'a [u8] {
+  if (len == 0 || start >= src.len) {
+    var empty: &'a [u8] = { .ptr = nullptr, .len = 0 }
+    return empty
+  }
+  const avail = src.len - start
+  const n = (len < avail) ? len : avail
+  var sl: &'a [u8] = { .ptr = &src[start], .len = n }
+  return sl
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn startsWithBytes(haystack: &[u8], prefix: &[u8]) -> bool {
+  if (haystack.len < prefix.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < prefix.len) {
+    if (haystack[i] != prefix[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn alignUp(v: u64, align: u64) -> u64 {
+  if (align <= 1u64) {
+    return v
+  }
+  const rem = v % align
+  if (rem == 0u64) {
+    return v
+  }
+  return v + (align - rem)
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  return (a > b) ? a : b
+}
+
+fn chunkHashMix(high: u64, low: u64) -> u64 {
+  return high ^ (low << 13) ^ (low >> 7)
+}
+
+fn putU32Le(out: &mut ByteBuf, at: usize, v: u64) {
+  endian.writeU32Le(out.asMutBytes(), at, @cast<u32>(v & 0xFFFFFFFFu64))
+}
+
+fn putU64Le(out: &mut ByteBuf, at: usize, v: u64) {
+  endian.writeU64Le(out.asMutBytes(), at, v)
+}
+
+fn readU32Le(data: &[u8], at: usize) -> u64 {
+  return @cast<u64>(endian.readU32Le(data, at))
+}
+
+fn readU64Le(data: &[u8], at: usize) -> u64 {
+  return endian.readU64Le(data, at)
+}
+
+fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
+  var buf = try ByteBuf.withCapacity(a, len)
+  try buf.pushRepeated(0, len)
+  return .Ok(buf)
+}
+
+// What a name counts for in the sum over the names of a chunk.
+fn definitionDigest(chunk: &[u8], d: &Definition) -> u64 {
+  const name = chunk[d.start..d.end]
+  if (d.kind != DefinitionKind.Initializer && elf_input.isGeneratedName(name)) { return 0 }
+  const h = ContentHash.of(name)
+  return (chunkHashMix(h.high, h.low) ^ @cast<u64>(d.kind)) * 0x9E3779B97F4A7C15u64
+}
+
+// The top bit of a chunk's number of names says that the place of the chunk matters: the first of
+// several weak definitions is the one that counts, and constructors run in the order of their files.
+const ORDERED: u64 = 1u64 << 63
+
+fn namesOf(chunk: &[u8], definitions: &[Definition]) -> u64 {
+  var sum = 0u64
+  var ordered = 0u64
+  for (var i: usize = 0; i < definitions.len; i++) {
+    sum += definitionDigest(chunk, &definitions[i])
+    const kind = definitions[i].kind
+    if (kind == DefinitionKind.Weak || kind == DefinitionKind.Initializer) { ordered = ORDERED }
+  }
+  return (sum & ~ORDERED) | ordered
+}
+
+fn sumOf(words: &[u64]) -> u64 {
+  var sum = 0u64
+  for (var i: usize = 0; i < words.len; i++) { sum += words[i] }
+  return sum & ~ORDERED
+}
+
+fn anyOrdered(words: &[u64]) -> bool {
+  for (var i: usize = 0; i < words.len; i++) {
+    if ((words[i] & ORDERED) != 0) { return true }
+  }
+  return false
+}
+
+// Scans raw concatenated `x86_object` chunks (`\0x86` magic `0x36387800`) without decoding and
+// appends each chunk's 128-bit `ContentHash`. Returns `false` if framing is malformed.
+fn collectChunkHashes(
+  a: AllocRef,
+  fragments: &[u8],
+  outHigh: &mut Vec<u64>,
+  outLow: &mut Vec<u64>,
+  outNames: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  var definitions = Vec<Definition>.new(a)
+  var at: usize = 0
+  while (at + 8 <= fragments.len) {
+    if (readU32Le(fragments, at) != 0x36387800u64) {
+      return .Ok(false)
+    }
+    const length = @cast<usize>(readU32Le(fragments, at + 4))
+    if (length < 8 || at + length > fragments.len) {
+      return .Ok(false)
+    }
+    const chunk = subslice(fragments, at, length)
+    const ch = ContentHash.of(chunk)
+    try outHigh.push(ch.high)
+    try outLow.push(ch.low)
+    definitions.clear()
+    if (!(try x86_object.listDefinitions(chunk, &mut definitions))) { return .Ok(false) }
+    try outNames.push(namesOf(chunk, definitions.asSlice()))
+    at = at + length
+  }
+  return .Ok(at == fragments.len)
+}
+
+fn writeLenBytes(out: &mut ByteBuf, data: &[u8]) -> Result<bool, AllocError> {
+  try endian.appendU32Le(out, @cast<u32>(data.len))
+  return out.pushBytes(data)
+}
+
+fn readLenBytes(a: AllocRef, data: &[u8], pos: &mut usize) -> Result<Option<ByteBuf>, AllocError> {
+  if (*pos + 4 > data.len) {
+    return .Ok(.None)
+  }
+  const len = @cast<usize>(readU32Le(data, *pos))
+  *pos = *pos + 4
+  if (*pos + len > data.len) {
+    return .Ok(.None)
+  }
+  var out = try ByteBuf.fromSlice(a, subslice(data, *pos, len))
+  *pos = *pos + len
+  return .Ok(.Some(out))
+}
+
+fn readU64Field(data: &[u8], pos: &mut usize) -> Option<u64> {
+  if (*pos + 8 > data.len) {
+    return .None
+  }
+  const v = readU64Le(data, *pos)
+  *pos = *pos + 8
+  return .Some(v)
+}
+
+// ---- Sidecar `<output>.elfstate` Path & Serialization ----
+/// Returns the sidecar incremental linker state path `<output>.elfstate`.
+pub fn statePathFor(a: AllocRef, output: str) -> Result<ByteBuf, AllocError> {
+  var p = try ByteBuf.fromStr(a, output)
+  try p.pushStr(".elfstate")
+  return .Ok(p)
+}
+
+// Serialize explicitly ordered words without struct padding.
+fn appendWords(out: &mut ByteBuf, words: &[u64]) -> Result<bool, AllocError> {
+  const view: &[u8] = { .ptr = @cast<*const u8>(words.ptr), .len = words.len * Type.sizeOf<u64>() }
+  return out.pushBytes(view)
+}
+
+fn appendStateTail(out: &mut ByteBuf, st: &IncrementalState) -> Result<bool, AllocError> {
+  const tf = st.textFreeList.asSlice()
+  try endian.appendU64Le(out, @cast<u64>(tf.len))
+  var i: usize = 0
+  while (i < tf.len) {
+    const words: [3]u64 = { tf[i].vaddr, tf[i].fileOff, tf[i].cap }
+    try appendWords(out, words[..])
+    i = i + 1
+  }
+
+  const rf = st.rodataFreeList.asSlice()
+  try endian.appendU64Le(out, @cast<u64>(rf.len))
+  i = 0
+  while (i < rf.len) {
+    const words: [3]u64 = { rf[i].vaddr, rf[i].fileOff, rf[i].cap }
+    try appendWords(out, words[..])
+    i = i + 1
+  }
+
+  const chHigh = st.chunkHashHigh.asSlice()
+  const chLow = st.chunkHashLow.asSlice()
+  const chNames = st.chunkNames.asSlice()
+  const chCount = chNames.len
+  try endian.appendU64Le(out, @cast<u64>(chCount))
+  i = 0
+  while (i < chCount) {
+    const words: [3]u64 = { chHigh[i], chLow[i], chNames[i] }
+    try appendWords(out, words[..])
+    i = i + 1
+  }
+
+  const drs = st.dataRelas.asSlice()
+  try endian.appendU64Le(out, @cast<u64>(drs.len))
+  i = 0
+  while (i < drs.len) {
+    // Use the same little-endian word representation as endian.appendU64Le,
+    // grouping each record into a single append. Arrays have no padding.
+    const words: [3]u64 = {
+      drs[i].ownerObjVaddr, drs[i].slotVaddr, drs[i].relaFileOff,
+    }
+    try appendWords(out, words[..])
+    i = i + 1
+  }
+
+  return .Ok(true)
+}
+
+// A dirty chunk only needs its own records and the symbols referenced by its relocations.
+// The selected records stay in file order. Any new symbols are appended after that prefix.
+struct RecordSpan {
+  start: usize,
+  end: usize,
+}
+
+owned struct PackedTable {
+  start: usize,
+  end: usize,
+  count: usize,
+  selected: Vec<RecordSpan>,
+}
+
+fn packedTable(a: AllocRef) -> PackedTable {
+  return PackedTable { .start = 0, .end = 0, .count = 0, .selected = Vec<RecordSpan>.new(a) }
+}
+
+owned struct PackedState {
+  enabled: bool,
+  rebuild: bool,
+  symbolStart: usize,
+  chunkStart: usize,
+  funcs: PackedTable,
+  objs: PackedTable,
+  globals: PackedTable,
+  originalSize: usize,
+  compact: bool,
+  updates: Vec<FileRange>,
+}
+
+fn packedState(a: AllocRef, enabled: bool) -> PackedState {
+  return PackedState {
+    .enabled = enabled,
+    .rebuild = false,
+    .symbolStart = 0,
+    .chunkStart = 0,
+    .funcs = packedTable(a),
+    .objs = packedTable(a),
+    .globals = packedTable(a),
+    .originalSize = 0,
+    .compact = false,
+    .updates = Vec<FileRange>.new(a),
+  }
+}
+
+// Encode only selected records into a small scratch buffer. Each gap is a
+// run of unselected records to retain from the original sidecar at that point.
+struct PackedGap {
+  at: usize,
+  start: usize,
+  end: usize,
+}
+
+fn recordPackedGap(
+  gaps: &mut Vec<PackedGap>,
+  at: usize,
+  table: &PackedTable,
+  i: usize,
+) -> Result<bool, AllocError> {
+  const spans = table.selected.asSlice()
+  const start = i == 0 ? table.start : spans[i - 1].end
+  const end = i == spans.len ? table.end : spans[i].start
+  if (start < end) { try gaps.push(PackedGap { .at = at, .start = start, .end = end }) }
+  return .Ok(true)
+}
+
+// Until the first inserted record the gaps stay at exactly their original
+// offsets. Compare only the selected records between them. After insertion,
+// write the entire shifted suffix, including the free lists and hash tables.
+fn recordRebuildRanges(
+  raw: &[u8],
+  encoded: &[u8],
+  gaps: &[PackedGap],
+  total: usize,
+  updates: &mut Vec<FileRange>,
+) -> Result<bool, AllocError> {
+  if (total < raw.len || raw.len < 4 * 4096) { return .Ok(false) }
+  var pos: usize = 0
+  var src: usize = 0
+  for (var i: usize = 0; i < gaps.len; i++) {
+    const gap = gaps[i]
+    if (gap.at < src || gap.at > encoded.len || gap.start < pos || gap.start > raw.len) {
+      return .Err(AllocError.InvalidLayout)
+    }
+    const size = gap.at - src
+    if (size != gap.start - pos) { break }
+    if (size > 0 && unsafe {
+      @memcmp(@cast<*const void>(raw.ptr + pos), @cast<*const void>(encoded.ptr + src), size) != 0
+    }) {
+      try updates.push(FileRange { .start = pos, .end = gap.start })
+    }
+    pos = gap.end
+    src = gap.at
+  }
+  // Prefer one sequential write when only a short prefix could be reused
+  // or when the number of small writes approaches the number of pages.
+  if (pos < total / 2 || updates.len() + 3 >= pos / 4096) {
+    updates.clear()
+    return .Ok(false)
+  }
+  try updates.push(FileRange { .start = pos, .end = total })
+  return .Ok(true)
+}
+
+// An existing record keeps its names and fixed-width fields. New records are
+// appended to each table, so retained runs can only stay put or shift right.
+// Work backwards to keep every unread run intact, even if the tail shrinks.
+fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap], updates: &mut Vec<FileRange>) -> Result<bool, AllocError> {
+  var total = encoded.len
+  const oldLen = raw.len()
+  var i: usize = 0
+  while (i < gaps.len) {
+    const gap = gaps[i]
+    if (gap.start > gap.end || gap.end > oldLen) { return .Err(AllocError.InvalidLayout) }
+    const len = gap.end - gap.start
+    if (len > USIZE_MAX - total) { return .Err(AllocError.Overflow) }
+    total += len
+    i += 1
+  }
+  _ = try recordRebuildRanges(raw.asBytes(), encoded, gaps, total, updates)
+  if (total > oldLen) { try raw.pushRepeated(0, total - oldLen) }
+  var bytes = raw.asMutBytes()
+  var end = total
+  var srcEnd = encoded.len
+  while (i > 0) {
+    i -= 1
+    const gap = gaps[i]
+    if (gap.at > srcEnd) { return .Err(AllocError.InvalidLayout) }
+    const written = srcEnd - gap.at
+    const kept = gap.end - gap.start
+    if (written > end || gap.end > end - written) { return .Err(AllocError.InvalidLayout) }
+    end -= written
+    if (written > 0) {
+      // The scratch bytes are disjoint from the destination. Both offsets
+      // descend from the lengths of the respective buffers.
+      unsafe {
+        _ = @memcpy(@cast<*void>(bytes.ptr + end), @cast<*const void>(encoded.ptr + gap.at), written)
+      }
+    }
+    srcEnd = gap.at
+    end -= kept
+    if (end != gap.start) {
+      // The source is a validated sidecar span. Its new position may overlap it.
+      unsafe {
+        _ = @memmove(@cast<*void>(bytes.ptr + end), @cast<*const void>(bytes.ptr + gap.start), kept)
+      }
+    }
+  }
+  if (end != srcEnd) { return .Err(AllocError.InvalidLayout) }
+  if (end > 0) {
+    unsafe {
+      _ = @memcpy(@cast<*void>(bytes.ptr), @cast<*const void>(encoded.ptr), end)
+    }
+  }
+  raw.truncate(total)
+  return .Ok(true)
+}
+
+fn encodeStateImpl(
+  a: AllocRef,
+  st: &IncrementalState,
+  packed: &mut PackedState,
+  raw: &mut ByteBuf,
+) -> Result<ByteBuf, AllocError> {
+  var gaps = Vec<PackedGap>.new(a)
+  // Only materialized records go into this buffer. Unchanged packed ranges
+  // are copied from the original state when the gaps are restored.
+  const fixed = st.funcs.len() * (8 + 15 * 8) + st.objs.len() * (5 + 5 * 8) + st.globals.len() * (5 + 4 * 8)
+  var out = try ByteBuf.withCapacity(a, fixed)
+  try out.pushStr("SILKELF3")
+  try endian.appendU32Le(&mut out, 5) // format version 5 (chunks whose place matters)
+  var header: [38]u64 = {
+    st.inputsHashHigh, st.inputsHashLow, st.binarySize,
+    st.thunksVaddr, st.thunksFileOff, st.thunksCount,
+    st.thunksCap, st.textCursorVaddr, st.textCursorFileOff,
+    st.textLimitVaddr, st.rodataCursorVaddr, st.rodataCursorFileOff,
+    st.rodataLimitVaddr, st.dataCursorVaddr, st.dataCursorFileOff,
+    st.dataLimitVaddr, st.relaCursorFileOff, st.relaLimitFileOff,
+    st.ehFrameHdrVaddr, st.ehFrameHdrFileOff, st.ehFrameHdrCount,
+    st.tlsBlockSize, st.tdataCursorVaddr, st.tdataCursorFileOff,
+    st.tdataLimitVaddr, st.dynsymFileOff, st.dynsymCursorIdx,
+    st.dynsymLimitIdx, st.dynstrFileOff, st.dynstrCursorOff,
+    st.dynstrLimitOff, st.versymFileOff, st.gotCursorVaddr,
+    st.gotCursorFileOff, st.gotLimitVaddr, st.pltCursorVaddr,
+    st.pltCursorFileOff, st.pltLimitVaddr,
+  }
+  try appendWords(&mut out, header[..])
+
+  const funcs = st.funcs.asSlice()
+  const funcsSelected = packed.funcs.selected.len()
+  try endian.appendU64Le(&mut out, @cast<u64>(packed.funcs.count - funcsSelected + funcs.len))
+  var i: usize = 0
+  while (true) {
+    if (packed.enabled && i <= funcsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.funcs, i)
+    }
+    if (i == funcs.len) { break }
+    const f = &funcs[i]
+    try writeLenBytes(&mut out, f.symbol.asBytes())
+    try writeLenBytes(&mut out, f.exported.asBytes())
+    // Append the fixed fields of each symbol as one little-endian word array.
+    const words: [15]u64 = {
+      f.digestHigh, f.digestLow, f.bodyVaddr, f.bodyFileOff, f.bodySize, f.bodyCap,
+      @cast<u64>(f.thunkSlot), f.rodataVaddr, f.rodataFileOff, f.rodataSize, f.rodataCap,
+      f.fdeFileOff, f.fdeVaddr, f.silkFrameFileOff, f.silkFrameRelaAddendFileOff,
+    }
+    try appendWords(&mut out, words[..])
+    i = i + 1
+  }
+
+  const objs = st.objs.asSlice()
+  const objsSelected = packed.objs.selected.len()
+  try endian.appendU64Le(&mut out, @cast<u64>(packed.objs.count - objsSelected + objs.len))
+  i = 0
+  while (true) {
+    if (packed.enabled && i <= objsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.objs, i)
+    }
+    if (i == objs.len) { break }
+    const o = &objs[i]
+    try writeLenBytes(&mut out, o.symbol.asBytes())
+    const words: [5]u64 = {
+      o.digestHigh, o.digestLow, o.vaddr, o.fileOff, o.size,
+    }
+    try appendWords(&mut out, words[..])
+    var flags: u8 = 0
+    if (o.isTls) { flags = flags | 1 }
+    if (o.isFramed) { flags = flags | 2 }
+    if (o.isSeen) { flags = flags | 4 }
+    try out.push(flags)
+    i = i + 1
+  }
+
+  const globs = st.globals.asSlice()
+  const globsSelected = packed.globals.selected.len()
+  try endian.appendU64Le(&mut out, @cast<u64>(packed.globals.count - globsSelected + globs.len))
+  i = 0
+  while (true) {
+    if (packed.enabled && i <= globsSelected) {
+      try recordPackedGap(&mut gaps, out.len(), &packed.globals, i)
+    }
+    if (i == globs.len) { break }
+    const g = &globs[i]
+    try writeLenBytes(&mut out, g.name.asBytes())
+    const words: [4]u64 = {
+      g.vaddr, g.gotSlotVaddr, g.pltSlotVaddr, g.gotTpOffSlotVaddr,
+    }
+    try appendWords(&mut out, words[..])
+    var flags: u8 = 0
+    if (g.isDynamic) { flags = flags | 1 }
+    if (g.isTls) { flags = flags | 2 }
+    try out.push(flags)
+    i = i + 1
+  }
+
+  const eh = st.nativeEhEntries.asSlice()
+  try endian.appendU64Le(&mut out, @cast<u64>(eh.len))
+  i = 0
+  while (i < eh.len) {
+    var words: [2]u64 = {
+      eh[i].funcVaddr, eh[i].fdeVaddr,
+    }
+    try appendWords(&mut out, words[..])
+    i = i + 1
+  }
+
+  try appendStateTail(&mut out, st)
+  if (gaps.len() == 0) { return .Ok(out) }
+  try restorePackedGaps(raw, out.asBytes(), gaps.asSlice(), &mut packed.updates)
+  return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)))
+}
+
+/// Serializes an [`IncrementalState`] to its compact binary `<output>.elfstate` format.
+pub fn encodeState(a: AllocRef, st: &IncrementalState) -> Result<ByteBuf, AllocError> {
+  var packed = packedState(a, false)
+  var raw = ByteBuf.new(a)
+  return encodeStateImpl(a, st, &mut packed, &mut raw)
+}
+
+fn skipName(data: &[u8], pos: &mut usize) -> bool {
+  const offset = *pos
+  if (offset > data.len || data.len - offset < 4) { return false }
+  // The packed scan visits every symbol twice. Read its unaligned length
+  // directly after the bounds check, then validate the full name.
+  var len: u32 = 0
+  unsafe {
+    _ = @memcpy(@cast<*void>(&mut len), @cast<*const void>(data.ptr + offset), 4)
+  }
+  if (@cast<usize>(len) > data.len - offset - 4) { return false }
+  *pos = offset + 4 + @cast<usize>(len)
+  return true
+}
+
+// A compact bitset only selects records to decode. Lookups still compare complete names.
+// Sample near the beginning as well as the middle and end: many generated local symbols
+// share the entire suffix and differ only in their module qualifier.
+const NAME_FILTER_BYTES: usize = 65536
+
+fn nameBucket(name: &[u8]) -> usize {
+  const mask = @cast<u64>(NAME_FILTER_BYTES * 8 - 1)
+  if (name.len < 8) { return @cast<usize>(InternIndex.hashBytes(0u64, name) & mask) }
+  var prefix: u64 = 0u64
+  var tail: u64 = 0u64
+  var mid: u64 = 0u64
+  // All three unaligned samples lie inside the name. The middle and
+  // tail windows may overlap on short names.
+  unsafe {
+    if (name.len >= 16) {
+      _ = @memcpy(@cast<*void>(&mut prefix), @cast<*const void>(name.ptr + 8), 8)
+    }
+    _ = @memcpy(@cast<*void>(&mut tail), @cast<*const void>(name.ptr + (name.len - 8)), 8)
+    _ = @memcpy(@cast<*void>(&mut mid), @cast<*const void>(name.ptr + (name.len / 2 - 4)), 8)
+  }
+  const key = (chunkHashMix(tail, mid) ^ prefix ^ @cast<u64>(name.len)) * 0x9E3779B97F4A7C15u64
+  return @cast<usize>((key ^ (key >> 32)) & mask)
+}
+
+fn markName(filter: &mut [u8], name: &[u8]) {
+  const bit = nameBucket(name)
+  filter[bit >> 3] |= @cast<u8>(1u32 << @cast<u32>(bit & 7))
+}
+
+fn wantedName(filter: &[u8], data: &[u8], start: usize, end: usize) -> bool {
+  if (filter.len == 0) { return false }
+  const bit = nameBucket(subslice(data, start + 4, end - start - 4))
+  return (filter[bit >> 3] & @cast<u8>(1u32 << @cast<u32>(bit & 7))) != 0
+}
+
+fn readSymbols(
+  a: AllocRef,
+  data: &[u8],
+  cursor: &mut usize,
+  packed: &mut PackedState,
+  filter: &[u8],
+  funcs: &mut Vec<IncFuncRecord>,
+  objs: &mut Vec<IncObjRecord>,
+  globals: &mut Vec<IncGlobalRecord>,
+) -> Result<bool, AllocError> {
+  var pos = *cursor
+  const fnCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(false) },
+  }
+  if (fnCount > (data.len - pos) / 128) {
+    return .Ok(false)
+  }
+  if (!packed.enabled) {
+    try funcs.reserve(fnCount)
+  } else {
+    packed.funcs.start = pos
+    packed.funcs.count = fnCount
+  }
+  var i: usize = 0
+  while (i < fnCount) {
+    const start = pos
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false) }
+      if (!wantedName(filter, data, start, pos)) {
+        if (!skipName(data, &mut pos)) { return .Ok(false) }
+        if (data.len - pos < 120) { return .Ok(false) }
+        pos = pos + 120
+        i = i + 1
+        continue
+      }
+      pos = start
+    }
+    var sym = match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    var exp = match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    if (pos + 15 * 8 > data.len) {
+      return .Ok(false)
+    }
+    const dh = readU64Le(data, pos)
+    pos = pos + 8
+    const dl = readU64Le(data, pos)
+    pos = pos + 8
+    const bv = readU64Le(data, pos)
+    pos = pos + 8
+    const bf = readU64Le(data, pos)
+    pos = pos + 8
+    const bs = readU64Le(data, pos)
+    pos = pos + 8
+    const bc = readU64Le(data, pos)
+    pos = pos + 8
+    const ts = @cast<usize>(readU64Le(data, pos))
+    pos = pos + 8
+    const rv = readU64Le(data, pos)
+    pos = pos + 8
+    const rf = readU64Le(data, pos)
+    pos = pos + 8
+    const rs = readU64Le(data, pos)
+    pos = pos + 8
+    const rc = readU64Le(data, pos)
+    pos = pos + 8
+    const fdf = readU64Le(data, pos)
+    pos = pos + 8
+    const fdv = readU64Le(data, pos)
+    pos = pos + 8
+    const sff = readU64Le(data, pos)
+    pos = pos + 8
+    const sfr = readU64Le(data, pos)
+    pos = pos + 8
+    try funcs.push(IncFuncRecord {
+      .symbol = sym,
+      .exported = exp,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .bodyVaddr = bv,
+      .bodyFileOff = bf,
+      .bodySize = bs,
+      .bodyCap = bc,
+      .thunkSlot = ts,
+      .rodataVaddr = rv,
+      .rodataFileOff = rf,
+      .rodataSize = rs,
+      .rodataCap = rc,
+      .fdeFileOff = fdf,
+      .fdeVaddr = fdv,
+      .silkFrameFileOff = sff,
+      .silkFrameRelaAddendFileOff = sfr,
+    })
+    if (packed.enabled) {
+      try packed.funcs.selected.push(RecordSpan { .start = start, .end = pos })
+    }
+    i = i + 1
+  }
+  if (packed.enabled) { packed.funcs.end = pos }
+
+  const objCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(false) },
+  }
+  if (objCount > (data.len - pos) / 45) {
+    return .Ok(false)
+  }
+  if (!packed.enabled) {
+    try objs.reserve(objCount)
+  } else {
+    packed.objs.start = pos
+    packed.objs.count = objCount
+  }
+  i = 0
+  while (i < objCount) {
+    const start = pos
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false) }
+      if (!wantedName(filter, data, start, pos)) {
+        if (data.len - pos < 41) { return .Ok(false) }
+        pos = pos + 41
+        i = i + 1
+        continue
+      }
+      pos = start
+    }
+    var sym = match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    if (pos + 5 * 8 + 1 > data.len) {
+      return .Ok(false)
+    }
+    const dh = readU64Le(data, pos)
+    pos = pos + 8
+    const dl = readU64Le(data, pos)
+    pos = pos + 8
+    const v = readU64Le(data, pos)
+    pos = pos + 8
+    const fo = readU64Le(data, pos)
+    pos = pos + 8
+    const sz = readU64Le(data, pos)
+    pos = pos + 8
+    const fl = data[pos]
+    pos = pos + 1
+    try objs.push(IncObjRecord {
+      .symbol = sym,
+      .digestHigh = dh,
+      .digestLow = dl,
+      .vaddr = v,
+      .fileOff = fo,
+      .size = sz,
+      .isTls = (fl & 1) != 0,
+      .isFramed = (fl & 2) != 0,
+      .isSeen = (fl & 4) != 0,
+    })
+    if (packed.enabled) {
+      try packed.objs.selected.push(RecordSpan { .start = start, .end = pos })
+    }
+    i = i + 1
+  }
+  if (packed.enabled) { packed.objs.end = pos }
+
+  const globCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(false) },
+  }
+  if (globCount > (data.len - pos) / 37) {
+    return .Ok(false)
+  }
+  if (!packed.enabled) {
+    try globals.reserve(globCount)
+  } else {
+    packed.globals.start = pos
+    packed.globals.count = globCount
+  }
+  i = 0
+  while (i < globCount) {
+    const start = pos
+    if (packed.enabled) {
+      if (!skipName(data, &mut pos)) { return .Ok(false) }
+      if (!wantedName(filter, data, start, pos)) {
+        if (data.len - pos < 33) { return .Ok(false) }
+        pos = pos + 33
+        i = i + 1
+        continue
+      }
+      pos = start
+    }
+    var name = match try readLenBytes(a, data, &mut pos) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    if (pos + 4 * 8 + 1 > data.len) {
+      return .Ok(false)
+    }
+    const v = readU64Le(data, pos)
+    pos = pos + 8
+    const gv = readU64Le(data, pos)
+    pos = pos + 8
+    const pv = readU64Le(data, pos)
+    pos = pos + 8
+    const tv = readU64Le(data, pos)
+    pos = pos + 8
+    const fl = data[pos]
+    pos = pos + 1
+    try globals.push(IncGlobalRecord {
+      .name = name,
+      .vaddr = v,
+      .gotSlotVaddr = gv,
+      .pltSlotVaddr = pv,
+      .gotTpOffSlotVaddr = tv,
+      .isDynamic = (fl & 1) != 0,
+      .isTls = (fl & 2) != 0,
+    })
+    if (packed.enabled) {
+      try packed.globals.selected.push(RecordSpan { .start = start, .end = pos })
+    }
+    i = i + 1
+  }
+  if (packed.enabled) { packed.globals.end = pos }
+
+  *cursor = pos
+  return .Ok(true)
+}
+
+fn decodeStateImpl(a: AllocRef, data: &[u8], packed: &mut PackedState) -> Result<Option<IncrementalState>, AllocError> {
+  if (data.len < 12) {
+    return .Ok(.None)
+  }
+  if (!sameBytes(subslice(data, 0, 8), "SILKELF3")) {
+    return .Ok(.None)
+  }
+  if (readU32Le(data, 8) != 5u64) {
+    return .Ok(.None)
+  }
+  var pos: usize = 12
+
+  if (pos + 38 * 8 > data.len) {
+    return .Ok(.None)
+  }
+  const inputsHashHigh = readU64Le(data, pos)
+  pos = pos + 8
+  const inputsHashLow = readU64Le(data, pos)
+  pos = pos + 8
+  const binarySize = readU64Le(data, pos)
+  pos = pos + 8
+  const thunksVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const thunksFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const thunksCount = readU64Le(data, pos)
+  pos = pos + 8
+  const thunksCap = readU64Le(data, pos)
+  pos = pos + 8
+  const textCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const textCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const textLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const rodataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const rodataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const rodataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const dataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const dataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const dataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const relaCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const relaLimitFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const ehFrameHdrVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const ehFrameHdrFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const ehFrameHdrCount = readU64Le(data, pos)
+  pos = pos + 8
+  const tlsBlockSize = readU64Le(data, pos)
+  pos = pos + 8
+  const tdataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const tdataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const tdataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const dynsymFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const dynsymCursorIdx = readU64Le(data, pos)
+  pos = pos + 8
+  const dynsymLimitIdx = readU64Le(data, pos)
+  pos = pos + 8
+  const dynstrFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const dynstrCursorOff = readU64Le(data, pos)
+  pos = pos + 8
+  const dynstrLimitOff = readU64Le(data, pos)
+  pos = pos + 8
+  const versymFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const gotCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const gotCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const gotLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const pltCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  const pltCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  const pltLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+
+  var funcs = Vec<IncFuncRecord>.new(a)
+  var objs = Vec<IncObjRecord>.new(a)
+  var globals = Vec<IncGlobalRecord>.new(a)
+  packed.symbolStart = pos
+  const valid = try readSymbols(a, data, &mut pos, packed, "", &mut funcs, &mut objs, &mut globals)
+  if (!valid) {
+    return .Ok(.None)
+  }
+  var i: usize = 0
+  const ehCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(.None) },
+  }
+  if (ehCount > (data.len - pos) / 16) {
+    return .Ok(.None)
+  }
+  var nativeEh = try Vec<IncEhEntry>.withCapacity(a, ehCount)
+  i = 0
+  while (i < ehCount) {
+    const fv = readU64Le(data, pos)
+    pos = pos + 8
+    const ev = readU64Le(data, pos)
+    pos = pos + 8
+    try nativeEh.push(IncEhEntry { .funcVaddr = fv, .fdeVaddr = ev })
+    i = i + 1
+  }
+
+  const tfCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(.None) },
+  }
+  if (tfCount > (data.len - pos) / 24) {
+    return .Ok(.None)
+  }
+  var textFree = try Vec<IncFreeBlock>.withCapacity(a, tfCount)
+  i = 0
+  while (i < tfCount) {
+    const v = readU64Le(data, pos)
+    pos = pos + 8
+    const fo = readU64Le(data, pos)
+    pos = pos + 8
+    const cp = readU64Le(data, pos)
+    pos = pos + 8
+    try textFree.push(IncFreeBlock { .vaddr = v, .fileOff = fo, .cap = cp })
+    i = i + 1
+  }
+
+  const rfCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(.None) },
+  }
+  if (rfCount > (data.len - pos) / 24) {
+    return .Ok(.None)
+  }
+  var roFree = try Vec<IncFreeBlock>.withCapacity(a, rfCount)
+  i = 0
+  while (i < rfCount) {
+    const v = readU64Le(data, pos)
+    pos = pos + 8
+    const fo = readU64Le(data, pos)
+    pos = pos + 8
+    const cp = readU64Le(data, pos)
+    pos = pos + 8
+    try roFree.push(IncFreeBlock { .vaddr = v, .fileOff = fo, .cap = cp })
+    i = i + 1
+  }
+
+  const chCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(.None) },
+  }
+  if (chCount > (data.len - pos) / 24) {
+    return .Ok(.None)
+  }
+  packed.chunkStart = pos
+  var chNames = try Vec<u64>.withCapacity(a, chCount)
+  var chHigh = try Vec<u64>.withCapacity(a, chCount)
+  var chLow = try Vec<u64>.withCapacity(a, chCount)
+  i = 0
+  while (i < chCount) {
+    const hi = readU64Le(data, pos)
+    pos = pos + 8
+    const lo = readU64Le(data, pos)
+    pos = pos + 8
+    try chHigh.push(hi)
+    try chLow.push(lo)
+    try chNames.push(readU64Le(data, pos))
+    pos = pos + 8
+    i = i + 1
+  }
+
+  const drCount = match readU64Field(data, &mut pos) {
+    .Some(v) => @cast<usize>(v),
+    .None => { return .Ok(.None) },
+  }
+  if (drCount > (data.len - pos) / 24) {
+    return .Ok(.None)
+  }
+  var dataRelas = try Vec<IncDataRela>.withCapacity(a, drCount)
+  i = 0
+  while (i < drCount) {
+    const ov = readU64Le(data, pos)
+    pos = pos + 8
+    const sv = readU64Le(data, pos)
+    pos = pos + 8
+    const rf = readU64Le(data, pos)
+    pos = pos + 8
+    try dataRelas.push(IncDataRela { .ownerObjVaddr = ov, .slotVaddr = sv, .relaFileOff = rf })
+    i = i + 1
+  }
+
+  var st: IncrementalState = {
+    .inputsHashHigh = inputsHashHigh,
+    .inputsHashLow = inputsHashLow,
+    .binarySize = binarySize,
+    .thunksVaddr = thunksVaddr,
+    .thunksFileOff = thunksFileOff,
+    .thunksCount = thunksCount,
+    .thunksCap = thunksCap,
+    .textCursorVaddr = textCursorVaddr,
+    .textCursorFileOff = textCursorFileOff,
+    .textLimitVaddr = textLimitVaddr,
+    .rodataCursorVaddr = rodataCursorVaddr,
+    .rodataCursorFileOff = rodataCursorFileOff,
+    .rodataLimitVaddr = rodataLimitVaddr,
+    .dataCursorVaddr = dataCursorVaddr,
+    .dataCursorFileOff = dataCursorFileOff,
+    .dataLimitVaddr = dataLimitVaddr,
+    .relaCursorFileOff = relaCursorFileOff,
+    .relaLimitFileOff = relaLimitFileOff,
+    .ehFrameHdrVaddr = ehFrameHdrVaddr,
+    .ehFrameHdrFileOff = ehFrameHdrFileOff,
+    .ehFrameHdrCount = ehFrameHdrCount,
+    .tlsBlockSize = tlsBlockSize,
+    .tdataCursorVaddr = tdataCursorVaddr,
+    .tdataCursorFileOff = tdataCursorFileOff,
+    .tdataLimitVaddr = tdataLimitVaddr,
+    .dynsymFileOff = dynsymFileOff,
+    .dynsymCursorIdx = dynsymCursorIdx,
+    .dynsymLimitIdx = dynsymLimitIdx,
+    .dynstrFileOff = dynstrFileOff,
+    .dynstrCursorOff = dynstrCursorOff,
+    .dynstrLimitOff = dynstrLimitOff,
+    .versymFileOff = versymFileOff,
+    .gotCursorVaddr = gotCursorVaddr,
+    .gotCursorFileOff = gotCursorFileOff,
+    .gotLimitVaddr = gotLimitVaddr,
+    .pltCursorVaddr = pltCursorVaddr,
+    .pltCursorFileOff = pltCursorFileOff,
+    .pltLimitVaddr = pltLimitVaddr,
+    .funcs = funcs,
+    .objs = objs,
+    .globals = globals,
+    .nativeEhEntries = nativeEh,
+    .textFreeList = textFree,
+    .rodataFreeList = roFree,
+    .chunkHashHigh = chHigh,
+    .chunkHashLow = chLow,
+    .chunkNames = chNames,
+    .dataRelas = dataRelas,
+  }
+  return .Ok(.Some(st))
+}
+
+/// Deserializes an [`IncrementalState`] from `<output>.elfstate` bytes; returns `.None` on version
+/// mismatch or truncation so the caller safely falls back to a full link.
+pub fn decodeState(a: AllocRef, data: &[u8]) -> Result<Option<IncrementalState>, AllocError> {
+  var packed = packedState(a, false)
+  return decodeStateImpl(a, data, &mut packed)
+}
+
+// ---- Native Input Fingerprinting ----
+fn fingerprintInputs(
+  a: AllocRef,
+  options: &LinkOptions,
+  hasDebugLine: bool,
+) -> Result<ContentHash, ElfLinkError> {
+  var st = ContentHash.stream()
+  var flags: u64 = 0u64
+  if (options.shared) { flags = flags | 1u64 }
+  if (options.includeStart) { flags = flags | 2u64 }
+  if (options.incremental) { flags = flags | 4u64 }
+  if (hasDebugLine) { flags = flags | 8u64 }
+  if (options.exportDynamic) { flags = flags | 16u64 }
+  ContentHash.appendWord(&mut st, flags, 1)
+  ContentHash.append(&mut st, options.soname.asBytes())
+  ContentHash.appendWord(&mut st, 0u64, 1)
+
+  const rpaths = options.rpaths.asSlice()
+  ContentHash.appendWord(&mut st, @cast<u64>(rpaths.len), 8)
+  var i: usize = 0
+  while (i < rpaths.len) {
+    ContentHash.append(&mut st, rpaths[i].asBytes())
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    i = i + 1
+  }
+
+  const search = options.searchPaths.asSlice()
+  ContentHash.appendWord(&mut st, @cast<u64>(search.len), 8)
+  i = 0
+  while (i < search.len) {
+    ContentHash.append(&mut st, search[i].asBytes())
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    i = i + 1
+  }
+
+  const libs = options.libraries.asSlice()
+  ContentHash.appendWord(&mut st, @cast<u64>(libs.len), 8)
+  for (var n: usize = 0; n < libs.len; n++) {
+    ContentHash.append(&mut st, libs[n].name.asBytes())
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    ContentHash.append(&mut st, libs[n].path.asBytes())
+    ContentHash.appendWord(&mut st, libs[n].asNeeded ? 1u64 : 0u64, 1)
+  }
+
+  // Libraries can be large, so their state stands for what they contain.
+  var files = try elf_link.libraryFiles(a, options)
+  for (var n: usize = 0; n < files.len(); n++) {
+    const file = &files.asSlice()[n]
+    ContentHash.append(&mut st, file.asBytes())
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    const meta = match fs.stat(a, file.asStr()) { .Ok(v) => v, .Err(_) => { continue } }
+    const words: [6]u64 = {
+      meta.size, meta.ino, @cast<u64>(meta.mtimeSec), @cast<u64>(meta.mtimeNsec),
+      @cast<u64>(meta.ctimeSec), @cast<u64>(meta.ctimeNsec),
+    }
+    for (var w: usize = 0; w < 6; w++) { ContentHash.appendWord(&mut st, words[w], 8) }
+  }
+
+  // A library can take a name from the program once it is no longer private.
+  if (elf_link.mayUseLibraries(options)) {
+    const names = options.privateNames.asSlice()
+    for (var n: usize = 0; n < names.len; n++) {
+      if (elf_input.isGeneratedName(names[n].asBytes())) { continue }
+      ContentHash.append(&mut st, names[n].asBytes())
+      ContentHash.appendWord(&mut st, 0u64, 1)
+    }
+  }
+
+  // Hash native `.o` contents when present (0 file reads for pure-Silk projects!).
+  const objs = options.objects.asSlice()
+  ContentHash.appendWord(&mut st, @cast<u64>(objs.len), 8)
+  i = 0
+  while (i < objs.len) {
+    ContentHash.append(&mut st, objs[i].asBytes())
+    ContentHash.appendWord(&mut st, 0u64, 1)
+    var raw = match fs.readFile(a, objs[i].asStr()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(elf_input.unreadable(a, objs[i].asBytes(), e)) },
+    }
+    ContentHash.appendWord(&mut st, @cast<u64>(raw.len()), 8)
+    ContentHash.append(&mut st, raw.asBytes())
+    i = i + 1
+  }
+
+  return .Ok(ContentHash.finish(st))
+}
+
+// ---- Headroom & Free-List Allocator ----
+fn removeFreeBlockAt(freeList: &mut Vec<IncFreeBlock>, idx: usize) {
+  var sl = freeList.asMutSlice()
+  var k = idx
+  while (k + 1 < sl.len) {
+    sl[k] = sl[k + 1]
+    k = k + 1
+  }
+  _ = freeList.pop()
+}
+
+// Whether an object at `vaddr` is aligned to `alignment`. A page is the most the loader keeps for
+// ordinary memory, and 16 bytes what the thread-local block surely has.
+fn canHoldAlignment(vaddr: u64, alignment: u64, isTls: bool) -> bool {
+  const align = maxU64(1u64, alignment)
+  return align <= (isTls ? 16u64 : 4096u64) && vaddr % align == 0u64
+}
+
+fn allocFromPool(
+  freeList: &mut Vec<IncFreeBlock>,
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+) -> Option<IncFreeBlock> {
+  const aligned = alignUp((needSize == 0u64) ? 32u64 : needSize, 32u64)
+  // First-fit scan over free list.
+  const count = freeList.len()
+  var i: usize = 0
+  while (i < count) {
+    const blk = freeList.asSlice()[i]
+    if (blk.cap >= aligned && (blk.vaddr & 31u64) == 0u64) {
+      removeFreeBlockAt(freeList, i)
+      return .Some(blk)
+    }
+    i = i + 1
+  }
+  // Bump from segment headroom.
+  const startV = alignUp(*cursorVaddr, 32u64)
+  const delta = startV - *cursorVaddr
+  const startF = *cursorFileOff + delta
+  if (startV + aligned > limitVaddr) {
+    return .None
+  }
+  *cursorVaddr = startV + aligned
+  *cursorFileOff = startF + aligned
+  return .Some(IncFreeBlock { .vaddr = startV, .fileOff = startF, .cap = aligned })
+}
+
+fn allocFromDataBump(
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+  alignment: u64,
+) -> Option<IncFreeBlock> {
+  const align = maxU64(32u64, alignment)
+  const aligned = alignUp((needSize == 0u64) ? 32u64 : needSize, 32u64)
+  const startV = alignUp(*cursorVaddr, align)
+  const delta = startV - *cursorVaddr
+  const startF = *cursorFileOff + delta
+  if (startV + aligned > limitVaddr) {
+    return .None
+  }
+  *cursorVaddr = startV + aligned
+  *cursorFileOff = startF + aligned
+  return .Some(IncFreeBlock { .vaddr = startV, .fileOff = startF, .cap = aligned })
+}
+
+// ---- Core In-Place Patch Engine ----
+fn applyPatchesFallbackAtomic(
+  a: AllocRef,
+  output: str,
+  patches: &[FilePatch],
+) -> Result<bool, ElfLinkError> {
+  var img = match fs.readFile(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Fs(e)) },
+  }
+  var buf = img.asMutBytes()
+  var pi: usize = 0
+  while (pi < patches.len) {
+    const off = @cast<usize>(patches[pi].offset)
+    const src = patches[pi].bytes.asBytes()
+    var k: usize = 0
+    while (k < src.len) {
+      buf[off + k] = src[k]
+      k = k + 1
+    }
+    pi = pi + 1
+  }
+  var pendingPath = match ByteBuf.fromStr(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  match pendingPath.pushStr(".elf-partial") {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  match fs.writeFile(a, pendingPath.asStr(), img.asBytes()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Fs(e)) },
+  }
+  _ = match host_rename.makeExecutable(a, pendingPath.asStr()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  var replaced = match host_rename.replaceFile(a, pendingPath.asStr(), output) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  if (!replaced) {
+    match fs.writeFile(a, output, img.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)) },
+    }
+    _ = match host_rename.makeExecutable(a, output) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+  }
+  return .Ok(true)
+}
+
+// Checks whether `name` is exported by `libc.so.6` (which is always already in `DT_NEEDED` for
+// PIE executables) so a brand-new libc import can be patched in place into spare `.dynsym` /
+// `.dynstr` / `.got` / `.plt` / `.rela.dyn` slots without rewriting `DT_NEEDED`.
+fn lookupLibcExport(libs: &[SharedLib], name: &[u8]) -> Option<bool> {
+  var li: usize = 0
+  while (li < libs.len) {
+    if (sameBytes(libs[li].soname.asBytes(), "libc.so.6")) {
+      if let .Some(slot) = elf_input.sharedLibLookup(&libs[li], name) {
+        return .Some(libs[li].exports.asSlice()[slot].isObject)
+      }
+    }
+    li = li + 1
+  }
+  return .None
+}
+
+// Allocates an 8-byte slot in `.got` headroom, returning `(slotVaddr, slotFileOff)`.
+fn allocGotSlot(state: &mut IncrementalState) -> Option<IncFreeBlock> {
+  if (state.gotCursorVaddr + 8u64 > state.gotLimitVaddr) {
+    return .None
+  }
+  const v = state.gotCursorVaddr
+  const f = state.gotCursorFileOff
+  state.gotCursorVaddr = v + 8u64
+  state.gotCursorFileOff = f + 8u64
+  return .Some(IncFreeBlock { .vaddr = v, .fileOff = f, .cap = 8u64 })
+}
+
+// Allocates an 8-byte stub in `.plt` headroom and emits `FF 25 <rel32 to gotSlotVaddr> 66 90`.
+fn allocPltStub(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  gotSlotVaddr: u64,
+  patches: &mut Vec<FilePatch>,
+) -> Result<Option<u64>, AllocError> {
+  if (state.pltCursorVaddr + 8u64 > state.pltLimitVaddr) {
+    return .Ok(.None)
+  }
+  const stubVaddr = state.pltCursorVaddr
+  const stubFileOff = state.pltCursorFileOff
+  state.pltCursorVaddr = stubVaddr + 8u64
+  state.pltCursorFileOff = stubFileOff + 8u64
+  const rel = @cast<i64>(gotSlotVaddr) - @cast<i64>(stubVaddr + 6u64)
+  var stub = ByteBuf.new(a)
+  try stub.push(0xFF)
+  try stub.push(0x25)
+  try endian.appendU32Le(&mut stub, @cast<u32>(@cast<u64>(rel) & 0xFFFFFFFFu64))
+  try stub.push(0x66)
+  try stub.push(0x90)
+  try patches.push(FilePatch { .offset = stubFileOff, .bytes = stub })
+  return .Ok(.Some(stubVaddr))
+}
+
+// Emits a brand-new dynamic import into spare `.dynstr`, `.dynsym`, `.gnu.version`, `.got`,
+// `.rela.dyn` (`R_X86_64_GLOB_DAT`), and (for functions) `.plt` headroom in place.
+fn patchNewDynamicImport(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  globIdx: &mut InternIndex,
+  name: &[u8],
+  isObject: bool,
+  patches: &mut Vec<FilePatch>,
+) -> Result<Option<usize>, AllocError> {
+  const nameBytesNeeded = @cast<u64>(name.len) + 1u64
+  if (
+    state.dynsymCursorIdx >= state.dynsymLimitIdx
+    || state.dynstrCursorOff + nameBytesNeeded > state.dynstrLimitOff
+    || state.relaCursorFileOff + 24u64 > state.relaLimitFileOff
+  ) {
+    return .Ok(.None)
+  }
+  const gotBlk = match allocGotSlot(state) {
+    .Some(v) => v,
+    .None => { return .Ok(.None) },
+  }
+  const dynsymIdx = state.dynsymCursorIdx
+  state.dynsymCursorIdx = dynsymIdx + 1u64
+  const nameOff = state.dynstrCursorOff
+  state.dynstrCursorOff = nameOff + nameBytesNeeded
+
+  // 1. Append `name\0` into `.dynstr` headroom.
+  var strPatch = try ByteBuf.fromSlice(a, name)
+  try strPatch.push(0)
+  try patches.push(FilePatch {
+    .offset = state.dynstrFileOff + nameOff,
+    .bytes = strPatch,
+  })
+
+  // 2. Patch 24-byte `Elf64_Sym` into `.dynsym` spare slot (STB_GLOBAL = 1, STT_FUNC=2 / STT_OBJECT=1).
+  const symType: u8 = isObject ? 1 : 2
+  const stInfo: u8 = @cast<u8>((1 << 4) | symType)
+  var symPatch = ByteBuf.new(a)
+  try endian.appendU32Le(&mut symPatch, @cast<u32>(nameOff & 0xFFFFFFFFu64))
+  try symPatch.push(stInfo)
+  try symPatch.push(0)
+  try endian.appendU16Le(&mut symPatch, 0)
+  try endian.appendU64Le(&mut symPatch, 0u64)
+  try endian.appendU64Le(&mut symPatch, 0u64)
+  try patches.push(FilePatch {
+    .offset = state.dynsymFileOff + dynsymIdx * 24u64,
+    .bytes = symPatch,
+  })
+
+  // 3. Patch `.gnu.version` entry to `VER_NDX_GLOBAL` (1).
+  var verPatch = ByteBuf.new(a)
+  try endian.appendU16Le(&mut verPatch, 1)
+  try patches.push(FilePatch {
+    .offset = state.versymFileOff + dynsymIdx * 2u64,
+    .bytes = verPatch,
+  })
+
+  // 4. Patch `.rela.dyn` spare slot with `R_X86_64_GLOB_DAT` (6) targeting `gotBlk.vaddr`.
+  var relaPatch = ByteBuf.new(a)
+  try endian.appendU64Le(&mut relaPatch, gotBlk.vaddr)
+  try endian.appendU64Le(&mut relaPatch, (dynsymIdx << 32) | elf_input.rGlobDat())
+  try endian.appendU64Le(&mut relaPatch, 0u64)
+  try patches.push(FilePatch {
+    .offset = state.relaCursorFileOff,
+    .bytes = relaPatch,
+  })
+  state.relaCursorFileOff = state.relaCursorFileOff + 24u64
+
+  // 5. Allocate `.plt` stub for function imports.
+  var pltAddr: u64 = 0u64
+  if (!isObject) {
+    pltAddr = match try allocPltStub(a, state, gotBlk.vaddr, patches) {
+      .Some(v) => v,
+      .None => { return .Ok(.None) },
+    }
+  }
+
+  const newIdx = state.globals.len()
+  try state.globals.push(IncGlobalRecord {
+    .name = try ByteBuf.fromSlice(a, name),
+    .vaddr = 0u64,
+    .gotSlotVaddr = gotBlk.vaddr,
+    .pltSlotVaddr = pltAddr,
+    .gotTpOffSlotVaddr = 0u64,
+    .isDynamic = true,
+    .isTls = false,
+  })
+  _ = try globIdx.record(InternIndex.hashBytes(0u64, name))
+  return .Ok(.Some(newIdx))
+}
+
+fn encodeUpdatedState(
+  a: AllocRef,
+  state: &IncrementalState,
+  packed: &mut PackedState,
+  raw: &[u8],
+  changed: &[usize],
+) -> Result<ByteBuf, AllocError> {
+  if (!packed.enabled) { return encodeState(a, state) }
+  packed.originalSize = raw.len
+  if (packed.rebuild) {
+    var image = try ByteBuf.fromSlice(a, raw)
+    return encodeStateImpl(a, state, packed, &mut image)
+  }
+
+  // With fixed offsets we only need the changed records and chunk hashes.
+  // Never materialize the complete file for a sparse edit.
+  packed.compact = changed.len + 3 < raw.len / 4096
+  var image = ByteBuf.new(a)
+  if (packed.compact) {
+    try image.push(raw[0])
+  } else {
+    image = try ByteBuf.fromSlice(a, raw)
+  }
+  const spans = packed.funcs.selected.asSlice()
+  const funcs = state.funcs.asSlice()
+  for (var i: usize = 0; i < changed.len; i++) {
+    const off = spans[changed[i]].end - 15 * 8
+    const f = &funcs[changed[i]]
+    var dest = off
+    if (packed.compact) {
+      dest = image.len()
+      try image.pushBytes(raw[off..(off + 80)])
+      try packed.updates.push(FileRange { .start = off, .end = off + 80 })
+    }
+    putU64Le(&mut image, dest, f.digestHigh)
+    putU64Le(&mut image, dest + 8, f.digestLow)
+    putU64Le(&mut image, dest + 4 * 8, f.bodySize)
+    putU64Le(&mut image, dest + 9 * 8, f.rodataSize)
+  }
+  const high = state.chunkHashHigh.asSlice()
+  const low = state.chunkHashLow.asSlice()
+  const names = state.chunkNames.asSlice()
+  var start = packed.chunkStart
+  if (packed.compact) {
+    start = image.len()
+    try image.pushRepeated(0, high.len * 24)
+    try packed.updates.push(FileRange { .start = packed.chunkStart, .end = packed.chunkStart + high.len * 24 })
+  }
+  for (var i: usize = 0; i < high.len; i++) {
+    putU64Le(&mut image, start + 24 * i, high[i])
+    putU64Le(&mut image, start + 24 * i + 8, low[i])
+    putU64Le(&mut image, start + 24 * i + 16, names[i])
+  }
+  return .Ok(image)
+}
+
+// Pure in-memory incremental patch planner: zero-decode chunk hashing, dirty-chunk decoding,
+// headroom allocation, relocation/thunk/FDE/eh_frame_hdr patching, and updated state encoding.
+// The names that the last link knew.
+struct Known<'a> {
+  funcs: &'a [IncFuncRecord],
+  funcIdx: &'a InternIndex,
+  objs: &'a [IncObjRecord],
+  objIdx: &'a InternIndex,
+  globals: &'a [IncGlobalRecord],
+  globalIdx: &'a InternIndex,
+}
+
+impl Known {
+  fn hasFunction(self: &Self, h: u64, name: &[u8]) -> bool {
+    var at = self.funcIdx.first(h)
+    while (at != NO_ENTRY && !self.funcs[at].symbol.eqStr(name)) { at = self.funcIdx.after(at) }
+    return at != NO_ENTRY
+  }
+
+  fn hasObject(self: &Self, h: u64, name: &[u8]) -> bool {
+    var at = self.objIdx.first(h)
+    while (at != NO_ENTRY && !self.objs[at].symbol.eqStr(name)) { at = self.objIdx.after(at) }
+    return at != NO_ENTRY
+  }
+
+  fn hasGlobal(self: &Self, h: u64, name: &[u8]) -> bool {
+    var at = self.globalIdx.first(h)
+    while (at != NO_ENTRY && !self.globals[at].name.eqStr(name)) { at = self.globalIdx.after(at) }
+    return at != NO_ENTRY
+  }
+}
+
+// Whether `name` is in `weak`, so that the program can hold the definition of another unit.
+fn isOneOfMany(weak: &[ByteBuf], name: &[u8]) -> bool {
+  if (elf_input.isGeneratedName(name)) { return false }
+  for (var i: usize = 0; i < weak.len; i++) {
+    if (weak[i].eqStr(name)) { return true }
+  }
+  return false
+}
+
+// What the names that no chunk defined before count for in the sum over the names of the dirty chunks,
+// or none when one of them had another meaning, or gets two. Neither may a library take it from the
+// program, whose table of names for that has no room.
+fn addedNames(
+  a: AllocRef,
+  known: &Known,
+  chunks: []const str,
+  ends: &[usize],
+  definitions: &[Definition],
+  usesLibraries: bool,
+) -> Result<Option<u64>, AllocError> {
+  var sum = 0u64
+  var added = Vec<str>.new(a)
+  var addedIdx = InternIndex.new(a)
+  // The marks for weak, hidden and protected names come behind the definitions of their chunk.
+  for (var pass: usize = 0; pass < 2; pass++) {
+    var at: usize = 0
+    for (var c: usize = 0; c < chunks.len; c++) {
+      const chunk = chunks[c]
+      var isNewFunction = false
+      while (at < ends[c]) {
+        const d = &definitions[at]
+        at++
+        const isMark = d.kind == DefinitionKind.Weak || d.kind == DefinitionKind.Hidden
+          || d.kind == DefinitionKind.Protected
+        if (isMark != (pass == 1)) { continue }
+        const name = chunk[d.start..d.end]
+        const h = InternIndex.hashBytes(0u64, name)
+        var seen = addedIdx.first(h)
+        while (seen != NO_ENTRY && !sameBytes(added.asSlice()[seen], name)) { seen = addedIdx.after(seen) }
+        if (isMark) {
+          if (seen != NO_ENTRY) { sum += definitionDigest(chunk, d) }
+          continue
+        }
+        const isFunction = d.kind == DefinitionKind.Function
+        var isKnown = false
+        if (isFunction) {
+          isKnown = known.hasFunction(h, name)
+          isNewFunction = !isKnown
+        } else if (d.kind == DefinitionKind.Exported) {
+          isKnown = known.hasGlobal(h, name)
+          // The function has another name for the rest of the program now.
+          if (isKnown == isNewFunction) { return .Ok(.None) }
+        } else {
+          isKnown = known.hasObject(h, name)
+        }
+        if (isKnown) { continue }
+        if (seen != NO_ENTRY || known.hasGlobal(h, name)) {
+          if (seen != NO_ENTRY && elf_input.isGeneratedName(name)) { continue }
+          return .Ok(.None)
+        }
+        if (!elf_input.isGeneratedName(name) && (usesLibraries || elf_input.isGlibcName(name))) { return .Ok(.None) }
+        try added.push(name)
+        _ = try addedIdx.record(h)
+        sum += definitionDigest(chunk, d)
+      }
+    }
+  }
+  return .Ok(.Some(sum))
+}
+
+fn prepareInPlacePatches(
+  a: AllocRef,
+  state: &mut IncrementalState,
+  packed: &mut PackedState,
+  raw: &[u8],
+  parts: []const str,
+  usesLibraries: bool,
+) -> Result<PatchPlan, AllocError> {
+  // 2. O(dirty) chunk filter: scan raw `x86_object` chunk boundaries without decoding and skip
+  //    any chunk whose 128-bit `ContentHash` matches the previous link.
+  const oldChHigh = state.chunkHashHigh.asSlice()
+  const oldChLow = state.chunkHashLow.asSlice()
+  const oldChNames = state.chunkNames.asSlice()
+  const oldChLen = oldChNames.len
+  var oldChunkIdx = try InternIndex.withCapacity(a, oldChLen)
+  var ci0: usize = 0
+  while (ci0 < oldChLen) {
+    _ = try oldChunkIdx.record(chunkHashMix(oldChHigh[ci0], oldChLow[ci0]))
+    ci0 = ci0 + 1
+  }
+
+  var newChunkHigh = try Vec<u64>.withCapacity(a, oldChLen)
+  var newChunkLow = try Vec<u64>.withCapacity(a, oldChLen)
+  var newChunkNames = try Vec<u64>.withCapacity(a, oldChLen)
+  // The names of the dirty chunks. Those of the part i end at dirtyEnds[i].
+  var definitions = Vec<Definition>.new(a)
+  var dirtyEnds = Vec<usize>.new(a)
+  // Each validated chunk stays alive in parts until decoding finishes.
+  var dirtyParts = Vec<str>.new(a)
+  var isMoved = false
+  var part: usize = 0
+  while (part < parts.len) {
+    const fragments = parts[part]
+    var at: usize = 0
+    while (at + 8 <= fragments.len) {
+      if (readU32Le(fragments, at) != 0x36387800u64) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const length = @cast<usize>(readU32Le(fragments, at + 4))
+      if (length < 8 || at + length > fragments.len) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const chunk = subslice(fragments, at, length)
+      const ch = ContentHash.of(chunk)
+      try newChunkHigh.push(ch.high)
+      try newChunkLow.push(ch.low)
+      var matchedChunk = false
+      const place = newChunkLow.len() - 1
+      var cSlot = oldChunkIdx.first(chunkHashMix(ch.high, ch.low))
+      if (place < oldChLen && oldChHigh[place] == ch.high && oldChLow[place] == ch.low) { cSlot = place }
+      while (cSlot != NO_ENTRY) {
+        if (oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low) {
+          matchedChunk = true
+          if (cSlot != place) { isMoved = true }
+          try newChunkNames.push(oldChNames[cSlot])
+          break
+        }
+        cSlot = oldChunkIdx.after(cSlot)
+      }
+      if (!matchedChunk) {
+        try dirtyParts.push(chunk)
+        const first = definitions.len()
+        if (!(try x86_object.listDefinitions(chunk, &mut definitions))) { return .Ok(PatchPlan.Fallback) }
+        try dirtyEnds.push(definitions.len())
+        try newChunkNames.push(namesOf(chunk, definitions.asSlice()[first..]))
+      }
+      at = at + length
+    }
+    if (at != fragments.len) {
+      return .Ok(PatchPlan.Fallback)
+    }
+    part = part + 1
+  }
+  if (isMoved && (anyOrdered(oldChNames) || anyOrdered(newChunkNames.asSlice()))) { return .Ok(PatchPlan.Fallback) }
+  const oldNames = sumOf(oldChNames)
+  if (dirtyParts.len() == 0) {
+    return .Ok(sumOf(newChunkNames.asSlice()) == oldNames ? PatchPlan.SkippedNoWrite : PatchPlan.Fallback)
+  }
+
+  // 3. Decode ONLY the dirty `x86_object` chunks!
+  var decoded = try x86_object.decodeParts(a, dirtyParts.asSlice())
+  if (decoded.refused.len() > 0) {
+    return .Ok(PatchPlan.Fallback)
+  }
+  var noAddrSig = AddressSignificance.none(a)
+  _ = try fragment_icf.foldX86Fragment(a, &mut decoded, &noAddrSig)
+
+  if (packed.enabled) {
+    packed.rebuild = newChunkHigh.len() != oldChLen
+    var filter = try Vec<u8>.zeroed(a, NAME_FILTER_BYTES)
+    var bits = filter.asMutSlice()
+    const names = definitions.asSlice()
+    var named: usize = 0
+    for (var p: usize = 0; p < dirtyParts.len(); p++) {
+      const chunk = dirtyParts.asSlice()[p]
+      while (named < dirtyEnds.asSlice()[p]) {
+        markName(bits, chunk[names[named].start..names[named].end])
+        named++
+      }
+    }
+    const dirty = decoded.functions.asSlice()
+    var fi: usize = 0
+    while (fi < dirty.len) {
+      const refs = dirty[fi].symbols.asSlice()
+      var ri: usize = 0
+      while (ri < refs.len) {
+        markName(bits, refs[ri].asBytes())
+        ri = ri + 1
+      }
+      fi = fi + 1
+    }
+    const dirtyObjects = decoded.objects.asSlice()
+    fi = 0
+    while (fi < dirtyObjects.len) {
+      const pointers = dirtyObjects[fi].pointers.asSlice()
+      var pi: usize = 0
+      while (pi < pointers.len) {
+        markName(bits, pointers[pi].symbol.asBytes())
+        pi = pi + 1
+      }
+      fi = fi + 1
+    }
+    var pos = packed.symbolStart
+    const valid = try readSymbols(
+      a, raw, &mut pos, packed, filter.asSlice(), &mut state.funcs, &mut state.objs, &mut state.globals
+    )
+    if (!valid) {
+      return .Ok(PatchPlan.Fallback)
+    }
+  }
+
+  // 4. Build O(1) indices over `state.funcs`, `state.objs`, and `state.globals`.
+  const existingFuncLen = state.funcs.len()
+  var fnIdx = try InternIndex.withCapacity(a, existingFuncLen)
+  var i: usize = 0
+  while (i < existingFuncLen) {
+    const fSlice = state.funcs.asSlice()
+    _ = try fnIdx.record(InternIndex.hashBytes(0u64, fSlice[i].symbol.asBytes()))
+    i = i + 1
+  }
+
+  const existingObjLen = state.objs.len()
+  var objIdx = try InternIndex.withCapacity(a, existingObjLen)
+  i = 0
+  while (i < existingObjLen) {
+    const oSlice = state.objs.asSlice()
+    _ = try objIdx.record(InternIndex.hashBytes(0u64, oSlice[i].symbol.asBytes()))
+    i = i + 1
+  }
+
+  const existingGlobLen = state.globals.len()
+  var globIdx = try InternIndex.withCapacity(a, existingGlobLen)
+  i = 0
+  while (i < existingGlobLen) {
+    const gSlice = state.globals.asSlice()
+    _ = try globIdx.record(InternIndex.hashBytes(0u64, gSlice[i].name.asBytes()))
+    i = i + 1
+  }
+
+  // A patch only adds definitions and replaces them. When one is gone, or a name means something else
+  // than before, what refers to it can need another address.
+  const wasDefined = Known {
+    .funcs = state.funcs.asSlice(), .funcIdx = &fnIdx,
+    .objs = state.objs.asSlice(), .objIdx = &objIdx,
+    .globals = state.globals.asSlice(), .globalIdx = &globIdx,
+  }
+  const added = match try addedNames(a, &wasDefined, dirtyParts.asSlice(), dirtyEnds.asSlice(), definitions.asSlice(), usesLibraries) {
+    .Some(v) => v,
+    .None => { return .Ok(PatchPlan.Fallback) },
+  }
+  if (((sumOf(newChunkNames.asSlice()) - added) & ~ORDERED) != oldNames) { return .Ok(PatchPlan.Fallback) }
+
+  // 5. Diff dirty functions first and pre-assign thunk slots for any brand-new functions
+  //    so both mutually recursive new functions and newly allocated pointer-bearing objects can
+  //    resolve their thunk addresses immediately.
+  const inFuncs = decoded.functions.asSlice()
+  var seenFnInputs = try Vec<usize>.withCapacity(a, inFuncs.len)
+  var seenFnIdx = try InternIndex.withCapacity(a, inFuncs.len)
+  var changedInIdx = Vec<usize>.new(a)
+  var changedStateIdx = Vec<usize>.new(a)
+  var changedHashHigh = Vec<u64>.new(a)
+  var changedHashLow = Vec<u64>.new(a)
+
+  i = 0
+  while (i < inFuncs.len) {
+    const f = &inFuncs[i]
+    const fName = f.symbol.asBytes()
+    const h = InternIndex.hashBytes(0u64, fName)
+    var dup = false
+    var s = seenFnIdx.first(h)
+    const seenS = seenFnInputs.asSlice()
+    while (s != NO_ENTRY) {
+      if (inFuncs[seenS[s]].symbol.eqStr(fName)) {
+        dup = true
+        break
+      }
+      s = seenFnIdx.after(s)
+    }
+    if (!dup) {
+      try seenFnInputs.push(i)
+      _ = try seenFnIdx.record(h)
+      const fh = elf_input.hashFunction(f)
+      const fSlice = state.funcs.asSlice()
+      var found = fnIdx.first(h)
+      while (found != NO_ENTRY && !fSlice[found].symbol.eqStr(fName)) {
+        found = fnIdx.after(found)
+      }
+      if (found != NO_ENTRY) {
+        if (fSlice[found].digestHigh != fh.high || fSlice[found].digestLow != fh.low) {
+          if (isOneOfMany(decoded.weakFunctions.asSlice(), fName)) { return .Ok(PatchPlan.Fallback) }
+          try changedInIdx.push(i)
+          try changedStateIdx.push(found)
+          try changedHashHigh.push(fh.high)
+          try changedHashLow.push(fh.low)
+        }
+      } else {
+        // Brand-new function: pre-assign its thunk slot & register in `state.globals`.
+        packed.rebuild = true
+        if (state.thunksCount >= state.thunksCap) {
+          return .Ok(PatchPlan.Fallback)
+        }
+        const slot = @cast<usize>(state.thunksCount)
+        state.thunksCount = state.thunksCount + 1u64
+        const thunkVaddr = state.thunksVaddr + @cast<u64>(slot) * 8u64
+        const newStateIdx = state.funcs.len()
+        const expName = f.exported.asBytes()
+        var expCopy = ByteBuf.new(a)
+        if (expName.len > 0 && !sameBytes(expName, fName)) {
+          expCopy = try ByteBuf.fromSlice(a, expName)
+        }
+        try state.funcs.push(IncFuncRecord {
+          .symbol = try ByteBuf.fromSlice(a, fName),
+          .exported = expCopy,
+          .digestHigh = fh.high,
+          .digestLow = fh.low,
+          .bodyVaddr = 0u64,
+          .bodyFileOff = 0u64,
+          .bodySize = 0u64,
+          .bodyCap = 0u64,
+          .thunkSlot = slot,
+          .rodataVaddr = 0u64,
+          .rodataFileOff = 0u64,
+          .rodataSize = 0u64,
+          .rodataCap = 0u64,
+          .fdeFileOff = 0u64,
+          .fdeVaddr = 0u64,
+          .silkFrameFileOff = 0u64,
+          .silkFrameRelaAddendFileOff = 0u64,
+        })
+        _ = try fnIdx.record(h)
+        try state.globals.push(IncGlobalRecord {
+          .name = try ByteBuf.fromSlice(a, fName),
+          .vaddr = thunkVaddr,
+          .gotSlotVaddr = 0u64,
+          .pltSlotVaddr = 0u64,
+          .gotTpOffSlotVaddr = 0u64,
+          .isDynamic = false,
+          .isTls = false,
+        })
+        _ = try globIdx.record(h)
+        if (expName.len > 0 && !sameBytes(expName, fName)) {
+          try state.globals.push(IncGlobalRecord {
+            .name = try ByteBuf.fromSlice(a, expName),
+            .vaddr = thunkVaddr,
+            .gotSlotVaddr = 0u64,
+            .pltSlotVaddr = 0u64,
+            .gotTpOffSlotVaddr = 0u64,
+            .isDynamic = false,
+            .isTls = false,
+          })
+          _ = try globIdx.record(InternIndex.hashBytes(0u64, expName))
+        }
+        try changedInIdx.push(i)
+        try changedStateIdx.push(newStateIdx)
+        try changedHashHigh.push(fh.high)
+        try changedHashLow.push(fh.low)
+      }
+    }
+    i = i + 1
+  }
+
+  // 6. Diff dirty data objects:
+  //    - Pointer-free readonly `.rodata` objects use `.rodata` headroom.
+  //    - Mutable or pointer-bearing non-TLS, non-framed objects use bump-only `.data` headroom
+  //      + spare `R_X86_64_NONE` slots in `.rela.dyn` (patched to `R_X86_64_RELATIVE`).
+  //    - Existing `silk_seen` records are updated in-place.
+  var patches = Vec<FilePatch>.new(a)
+  var changedObjs: usize = 0
+  const inObjs = decoded.objects.asSlice()
+  var seenObjInputs = try Vec<usize>.withCapacity(a, inObjs.len)
+  var seenObjIdx = try InternIndex.withCapacity(a, inObjs.len)
+  var pendingPtrObjs = Vec<PendingPtrObj>.new(a)
+  var movedConstPrefixes = Vec<ByteBuf>.new(a)
+
+  i = 0
+  while (i < inObjs.len) {
+    const o = &inObjs[i]
+    // `.init_array` is laid out only by a full link.
+    if (o.initializer) {
+      return .Ok(PatchPlan.Fallback)
+    }
+    const oName = o.symbol.asBytes()
+    const h = InternIndex.hashBytes(0u64, oName)
+    var dup = false
+    var s = seenObjIdx.first(h)
+    const seenS = seenObjInputs.asSlice()
+    while (s != NO_ENTRY) {
+      if (inObjs[seenS[s]].symbol.eqStr(oName)) {
+        dup = true
+        break
+      }
+      s = seenObjIdx.after(s)
+    }
+    if (!dup) {
+      try seenObjInputs.push(i)
+      _ = try seenObjIdx.record(h)
+      const oh = elf_input.hashObject(o)
+      const ptrCount = o.pointers.len()
+      const imgSlice = o.image.asBytes()
+      const imgSz = @cast<u64>(imgSlice.len)
+      var found = objIdx.first(h)
+      while (found != NO_ENTRY) {
+        const oSlice = state.objs.asSlice()
+        if (oSlice[found].symbol.eqStr(oName)) {
+          break
+        }
+        found = objIdx.after(found)
+      }
+      if (found == NO_ENTRY) {
+        // Brand-new object.
+        packed.rebuild = true
+        if (o.framed || o.seen) {
+          return .Ok(PatchPlan.Fallback)
+        }
+        if (o.local) {
+          // Brand-new TLS object: allocate inside `.tdata` headroom + spare `GOTTPOFF` slot.
+          if (ptrCount != 0 || !canHoldAlignment(0u64, o.alignment, true)) {
+            return .Ok(PatchPlan.Fallback)
+          }
+          const blk = match allocFromDataBump(
+            &mut state.tdataCursorVaddr,
+            &mut state.tdataCursorFileOff,
+            state.tdataLimitVaddr,
+            imgSz,
+            o.alignment
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback) },
+          }
+          const tpGot = match allocGotSlot(state) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback) },
+          }
+          if (imgSlice.len > 0) {
+            try patches.push(FilePatch {
+              .offset = blk.fileOff,
+              .bytes = try ByteBuf.fromSlice(a, imgSlice),
+            })
+          }
+          const tpOff = @cast<i64>(blk.vaddr) - @cast<i64>(state.tlsBlockSize)
+          var tpPatch = ByteBuf.new(a)
+          try endian.appendU64Le(&mut tpPatch, @cast<u64>(tpOff))
+          try patches.push(FilePatch {
+            .offset = tpGot.fileOff,
+            .bytes = tpPatch,
+          })
+          try state.objs.push(IncObjRecord {
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = true,
+            .isFramed = false,
+            .isSeen = false,
+          })
+          _ = try objIdx.record(h)
+          try state.globals.push(IncGlobalRecord {
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0u64,
+            .pltSlotVaddr = 0u64,
+            .gotTpOffSlotVaddr = tpGot.vaddr,
+            .isDynamic = false,
+            .isTls = true,
+          })
+          _ = try globIdx.record(h)
+          changedObjs = changedObjs + 1
+        } else if (o.readonly && ptrCount == 0) {
+          if (o.alignment > 32u64) { return .Ok(PatchPlan.Fallback) }
+          const blk = match allocFromPool(
+            &mut state.rodataFreeList,
+            &mut state.rodataCursorVaddr,
+            &mut state.rodataCursorFileOff,
+            state.rodataLimitVaddr,
+            imgSz
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback) },
+          }
+          if (imgSlice.len > 0) {
+            try patches.push(FilePatch {
+              .offset = blk.fileOff,
+              .bytes = try ByteBuf.fromSlice(a, imgSlice),
+            })
+          }
+          try state.objs.push(IncObjRecord {
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = false,
+            .isFramed = false,
+            .isSeen = false,
+          })
+          _ = try objIdx.record(h)
+          try state.globals.push(IncGlobalRecord {
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0u64,
+            .pltSlotVaddr = 0u64,
+            .gotTpOffSlotVaddr = 0u64,
+            .isDynamic = false,
+            .isTls = false,
+          })
+          _ = try globIdx.record(h)
+          changedObjs = changedObjs + 1
+        } else {
+          // Allocate in bump-only `.data` headroom so any `R_X86_64_RELATIVE` entries stay valid.
+          const blk = match allocFromDataBump(
+            &mut state.dataCursorVaddr,
+            &mut state.dataCursorFileOff,
+            state.dataLimitVaddr,
+            imgSz,
+            o.alignment
+          ) {
+            .Some(v) => v,
+            .None => { return .Ok(PatchPlan.Fallback) },
+          }
+          try state.objs.push(IncObjRecord {
+            .symbol = try ByteBuf.fromSlice(a, oName),
+            .digestHigh = oh.high,
+            .digestLow = oh.low,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .size = blk.cap,
+            .isTls = false,
+            .isFramed = false,
+            .isSeen = false,
+          })
+          _ = try objIdx.record(h)
+          try state.globals.push(IncGlobalRecord {
+            .name = try ByteBuf.fromSlice(a, oName),
+            .vaddr = blk.vaddr,
+            .gotSlotVaddr = 0u64,
+            .pltSlotVaddr = 0u64,
+            .gotTpOffSlotVaddr = 0u64,
+            .isDynamic = false,
+            .isTls = false,
+          })
+          _ = try globIdx.record(h)
+          try pendingPtrObjs.push(PendingPtrObj {
+            .objInIdx = i,
+            .vaddr = blk.vaddr,
+            .fileOff = blk.fileOff,
+            .padSize = imgSz,
+            .inPlace = false,
+          })
+          changedObjs = changedObjs + 1
+        }
+      } else {
+        const oldIsTls = state.objs.asSlice()[found].isTls
+        const oldIsFramed = state.objs.asSlice()[found].isFramed
+        const oldIsSeen = state.objs.asSlice()[found].isSeen
+        const oldDh = state.objs.asSlice()[found].digestHigh
+        const oldDl = state.objs.asSlice()[found].digestLow
+        const oldVaddr = state.objs.asSlice()[found].vaddr
+        const oldSz = state.objs.asSlice()[found].size
+        const oldOff = state.objs.asSlice()[found].fileOff
+        if (oldDh != oh.high || oldDl != oh.low) {
+          packed.rebuild = true
+          if (isOneOfMany(decoded.weakObjects.asSlice(), oName)) { return .Ok(PatchPlan.Fallback) }
+          if (o.framed || oldIsFramed) {
+            return .Ok(PatchPlan.Fallback)
+          }
+          // The place an object has is only good for one that needs no more alignment, and one that
+          // is written to cannot stay among the constants.
+          const isConstant = o.readonly && ptrCount == 0
+          if (!canHoldAlignment(oldVaddr, o.alignment, oldIsTls)
+            || (!isConstant && !oldIsTls && !oldIsSeen && oldVaddr < state.rodataLimitVaddr)) {
+            return .Ok(PatchPlan.Fallback)
+          }
+          if (o.local || oldIsTls) {
+            // Existing TLS object edited in place (preserving TLS offset & `GOTTPOFF` slot).
+            if (!o.local || !oldIsTls || ptrCount != 0 || imgSz > oldSz || oldOff == 0u64) {
+              return .Ok(PatchPlan.Fallback)
+            }
+            var padded = try ByteBuf.fromSlice(a, imgSlice)
+            const padTarget = @cast<usize>(oldSz)
+            while (padded.len() < padTarget) {
+              try padded.push(0)
+            }
+            if (padded.len() > 0) {
+              try patches.push(FilePatch {
+                .offset = oldOff,
+                .bytes = padded,
+              })
+            }
+            var oMut = state.objs.asMutSlice()
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + 1
+          } else if (o.seen || oldIsSeen) {
+            if (!o.seen || !oldIsSeen || ptrCount != 0 || imgSz > oldSz) {
+              return .Ok(PatchPlan.Fallback)
+            }
+            if (imgSlice.len > 0) {
+              try patches.push(FilePatch {
+                .offset = oldOff,
+                .bytes = try ByteBuf.fromSlice(a, imgSlice),
+              })
+            }
+            var oMut = state.objs.asMutSlice()
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + 1
+          } else if (ptrCount == 0 && imgSz <= oldSz && oldOff != 0u64) {
+            var padded = try ByteBuf.fromSlice(a, imgSlice)
+            const padTarget = @cast<usize>(oldSz)
+            while (padded.len() < padTarget) {
+              try padded.push(0)
+            }
+            if (padded.len() > 0) {
+              try patches.push(FilePatch {
+                .offset = oldOff,
+                .bytes = padded,
+              })
+            }
+            // Clear any stale `R_X86_64_RELATIVE` entries if this object previously held pointers.
+            var drMut = state.dataRelas.asMutSlice()
+            var dri: usize = 0
+            while (dri < drMut.len) {
+              if (drMut[dri].ownerObjVaddr == oldVaddr && drMut[dri].relaFileOff != 0u64) {
+                var zeroRela = try zeroedBuf(a, 24)
+                try patches.push(FilePatch {
+                  .offset = drMut[dri].relaFileOff,
+                  .bytes = zeroRela,
+                })
+                drMut[dri].ownerObjVaddr = 0u64
+                drMut[dri].slotVaddr = 0u64
+              }
+              dri = dri + 1
+            }
+            var oMut = state.objs.asMutSlice()
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + 1
+          } else if (imgSz <= oldSz && oldOff != 0u64) {
+            // Existing pointer-bearing `.data` object edited in place.
+            try pendingPtrObjs.push(PendingPtrObj {
+              .objInIdx = i,
+              .vaddr = oldVaddr,
+              .fileOff = oldOff,
+              .padSize = oldSz,
+              .inPlace = true,
+            })
+            var oMut = state.objs.asMutSlice()
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + 1
+          } else {
+            // An existing object grew past its slot capacity. Safe to relocate iff it is a
+            // function-private constant (`<fn>.constant.<N>`) whose owner is in `inFuncs`.
+            const prefLen = match elf_input.findPrivateConstantPrefix(oName) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback) },
+            }
+            const prefix = subslice(oName, 0, prefLen)
+            var ownerPresent = false
+            var fi: usize = 0
+            while (fi < inFuncs.len) {
+              if (startsWithBytes(inFuncs[fi].symbol.asBytes(), prefix)) {
+                ownerPresent = true
+                break
+              }
+              fi = fi + 1
+            }
+            if (!ownerPresent) {
+              return .Ok(PatchPlan.Fallback)
+            }
+            var blk: IncFreeBlock = { .vaddr = 0u64, .fileOff = 0u64, .cap = 0u64 }
+            if (o.alignment > 32u64) { return .Ok(PatchPlan.Fallback) }
+            if (o.readonly && ptrCount == 0) {
+              blk = match allocFromPool(
+                &mut state.rodataFreeList,
+                &mut state.rodataCursorVaddr,
+                &mut state.rodataCursorFileOff,
+                state.rodataLimitVaddr,
+                imgSz
+              ) {
+                .Some(v) => v,
+                .None => { return .Ok(PatchPlan.Fallback) },
+              }
+              if (imgSlice.len > 0) {
+                try patches.push(FilePatch {
+                  .offset = blk.fileOff,
+                  .bytes = try ByteBuf.fromSlice(a, imgSlice),
+                })
+              }
+            } else {
+              blk = match allocFromDataBump(
+                &mut state.dataCursorVaddr,
+                &mut state.dataCursorFileOff,
+                state.dataLimitVaddr,
+                imgSz,
+                o.alignment
+              ) {
+                .Some(v) => v,
+                .None => { return .Ok(PatchPlan.Fallback) },
+              }
+              try pendingPtrObjs.push(PendingPtrObj {
+                .objInIdx = i,
+                .vaddr = blk.vaddr,
+                .fileOff = blk.fileOff,
+                .padSize = imgSz,
+                .inPlace = false,
+              })
+            }
+            var oMut = state.objs.asMutSlice()
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            oMut[found].vaddr = blk.vaddr
+            oMut[found].fileOff = blk.fileOff
+            oMut[found].size = blk.cap
+            // Update `state.globals` entry for `oName` to point to `blk.vaddr`.
+            var gMut = state.globals.asMutSlice()
+            var gi = globIdx.first(h)
+            while (gi != NO_ENTRY && !gMut[gi].name.eqStr(oName)) {
+              gi = globIdx.after(gi)
+            }
+            if (gi == NO_ENTRY) {
+              return .Ok(PatchPlan.Fallback)
+            }
+            gMut[gi].vaddr = blk.vaddr
+            try movedConstPrefixes.push(try ByteBuf.fromSlice(a, prefix))
+            changedObjs = changedObjs + 1
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  // Ensure any dirty function owning a moved `.constant.<N>` object is re-patched so its PC32
+  // relocation targets the new constant address even if its own code bytes did not change.
+  const movedPfx = movedConstPrefixes.asSlice()
+  if (movedPfx.len > 0) {
+    var fi: usize = 0
+    while (fi < inFuncs.len) {
+      const fSym = inFuncs[fi].symbol.asBytes()
+      var needsRepatch = false
+      var mi: usize = 0
+      while (mi < movedPfx.len) {
+        if (startsWithBytes(fSym, movedPfx[mi].asBytes())) {
+          needsRepatch = true
+          break
+        }
+        mi = mi + 1
+      }
+      if (needsRepatch) {
+        var already = false
+        const chExisting = changedInIdx.asSlice()
+        var ciCheck: usize = 0
+        while (ciCheck < chExisting.len) {
+          if (chExisting[ciCheck] == fi) {
+            already = true
+            break
+          }
+          ciCheck = ciCheck + 1
+        }
+        if (!already) {
+          const fh = elf_input.hashFunction(&inFuncs[fi])
+          const fSlice = state.funcs.asSlice()
+          var found = fnIdx.first(InternIndex.hashBytes(0u64, fSym))
+          while (found != NO_ENTRY && !fSlice[found].symbol.eqStr(fSym)) {
+            found = fnIdx.after(found)
+          }
+          if (found != NO_ENTRY) {
+            try changedInIdx.push(fi)
+            try changedStateIdx.push(found)
+            try changedHashHigh.push(fh.high)
+            try changedHashLow.push(fh.low)
+          }
+        }
+      }
+      fi = fi + 1
+    }
+  }
+
+  // Resolve all newly allocated, moved, or in-place edited `.data` and pointer-bearing objects
+  // against `state.globals`, reusing existing `.rela.dyn` slots when patching in place and
+  // allocating spare `R_X86_64_NONE` slots for new pointers.
+  const pendSlice = pendingPtrObjs.asSlice()
+  const globsForObjs = state.globals.asSlice()
+  var pi: usize = 0
+  while (pi < pendSlice.len) {
+    const p = pendSlice[pi]
+    const o = &inObjs[p.objInIdx]
+    var patchedImg = try ByteBuf.fromSlice(a, o.image.asBytes())
+    const padTarget = @cast<usize>(p.padSize)
+    while (patchedImg.len() < padTarget) {
+      try patchedImg.push(0)
+    }
+
+    var reusableRelaIndices = Vec<usize>.new(a)
+    if (p.inPlace) {
+      const drSlice = state.dataRelas.asSlice()
+      var dri: usize = 0
+      while (dri < drSlice.len) {
+        if (drSlice[dri].ownerObjVaddr == p.vaddr && drSlice[dri].relaFileOff != 0u64) {
+          try reusableRelaIndices.push(dri)
+        }
+        dri = dri + 1
+      }
+    }
+    const reuseSlice = reusableRelaIndices.asSlice()
+    var reusePos: usize = 0
+
+    const ptrs = o.pointers.asSlice()
+    var ri: usize = 0
+    while (ri < ptrs.len) {
+      const ptr = &ptrs[ri]
+      if (ptr.size != 8 || ptr.offset + 8 > patchedImg.len()) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const tName = ptr.symbol.asBytes()
+      const th = InternIndex.hashBytes(0u64, tName)
+      var gIdx = globIdx.first(th)
+      while (gIdx != NO_ENTRY && !globsForObjs[gIdx].name.eqStr(tName)) {
+        gIdx = globIdx.after(gIdx)
+      }
+      if (gIdx == NO_ENTRY) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const g = &globsForObjs[gIdx]
+      if (g.isDynamic || g.isTls || g.vaddr == 0u64) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const targetAddr = g.vaddr + ptr.addend
+      const slotVaddr = p.vaddr + @cast<u64>(ptr.offset)
+      putU64Le(&mut patchedImg, ptr.offset, targetAddr)
+
+      var relaOff: u64 = 0u64
+      if (reusePos < reuseSlice.len) {
+        var drMut = state.dataRelas.asMutSlice()
+        const drSlot = reuseSlice[reusePos]
+        relaOff = drMut[drSlot].relaFileOff
+        drMut[drSlot].slotVaddr = slotVaddr
+        reusePos = reusePos + 1
+      } else {
+        if (state.relaCursorFileOff + 24u64 > state.relaLimitFileOff) {
+          return .Ok(PatchPlan.Fallback)
+        }
+        relaOff = state.relaCursorFileOff
+        state.relaCursorFileOff = state.relaCursorFileOff + 24u64
+        try state.dataRelas.push(IncDataRela {
+          .ownerObjVaddr = p.vaddr,
+          .slotVaddr = slotVaddr,
+          .relaFileOff = relaOff,
+        })
+      }
+
+      var relaPatch = ByteBuf.new(a)
+      try endian.appendU64Le(&mut relaPatch, slotVaddr)
+      try endian.appendU64Le(&mut relaPatch, elf_input.rRelative()) // R_X86_64_RELATIVE = 8
+      try endian.appendU64Le(&mut relaPatch, targetAddr)
+      try patches.push(FilePatch {
+        .offset = relaOff,
+        .bytes = relaPatch,
+      })
+      ri = ri + 1
+    }
+    // Zero any surplus previously-owned `.rela.dyn` entries to `R_X86_64_NONE`.
+    while (reusePos < reuseSlice.len) {
+      var drMut = state.dataRelas.asMutSlice()
+      const drSlot = reuseSlice[reusePos]
+      var zeroRela = try zeroedBuf(a, 24)
+      try patches.push(FilePatch {
+        .offset = drMut[drSlot].relaFileOff,
+        .bytes = zeroRela,
+      })
+      drMut[drSlot].ownerObjVaddr = 0u64
+      drMut[drSlot].slotVaddr = 0u64
+      reusePos = reusePos + 1
+    }
+    if (patchedImg.len() > 0) {
+      try patches.push(FilePatch {
+        .offset = p.fileOff,
+        .bytes = patchedImg,
+      })
+    }
+    pi = pi + 1
+  }
+
+  const chCount = changedInIdx.len()
+  if (chCount == 0 && changedObjs == 0) {
+    var oldHigh = replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh)
+    var oldLow = replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow)
+    var oldNameSums = replace<Vec<u64>>(&mut state.chunkNames, newChunkNames)
+    _ = &oldNameSums
+    _ = &oldHigh
+    _ = &oldLow
+    var encodedState = try encodeUpdatedState(a, state, packed, raw, changedStateIdx.asSlice())
+    return .Ok(PatchPlan.SkippedUpdateState(encodedState))
+  }
+
+  // 7. Allocate blocks and build `FilePatch` spans for every changed/new function.
+  //    Lazily load `virtualGlibcLibraries()` only if a dirty function introduces a brand-new
+  //    external symbol so steady-state code/data/TLS patches do zero library table work.
+  var libcLibsLoaded = false
+  var libcLibs = Vec<SharedLib>.new(a)
+  const chInSlice = changedInIdx.asSlice()
+  const chStSlice = changedStateIdx.asSlice()
+  const chHighSlice = changedHashHigh.asSlice()
+  const chLowSlice = changedHashLow.asSlice()
+  var anyMoved = false
+  var ci: usize = 0
+
+  while (ci < chCount) {
+    const f = &inFuncs[chInSlice[ci]]
+    const stIdx = chStSlice[ci]
+    const fSyms = f.symbols.asSlice()
+    const rels = f.relocations.asSlice()
+
+    // Pre-check & lazily materialize any missing GOT / PLT / GOTTPOFF / `libc.so.6` dynamic import
+    // slots in place using incremental headroom.
+    var ri: usize = 0
+    while (ri < rels.len) {
+      const r = &rels[ri]
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {},
+        RelocationKind.Abs64 => {
+          return .Ok(PatchPlan.Fallback)
+        },
+        _ => {
+          if (r.target >= fSyms.len) {
+            return .Ok(PatchPlan.Fallback)
+          }
+          const tName = fSyms[r.target].asBytes()
+          const th = InternIndex.hashBytes(0u64, tName)
+          var gIdx = globIdx.first(th)
+          while (gIdx != NO_ENTRY) {
+            const gs = state.globals.asSlice()
+            if (gs[gIdx].name.eqStr(tName)) {
+              break
+            }
+            gIdx = globIdx.after(gIdx)
+          }
+          if (gIdx == NO_ENTRY) {
+            // Brand-new external symbol: check if `libc.so.6` exports it and patch in place!
+            packed.rebuild = true
+            if (!libcLibsLoaded) {
+              libcLibs = try elf_input.virtualGlibcLibraries(a)
+              libcLibsLoaded = true
+            }
+            const isObj = match lookupLibcExport(libcLibs.asSlice(), tName) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback) },
+            }
+            gIdx = match try patchNewDynamicImport(a, state, &mut globIdx, tName, isObj, &mut patches) {
+              .Some(v) => v,
+              .None => { return .Ok(PatchPlan.Fallback) },
+            }
+          }
+          const gIsDyn = state.globals.asSlice()[gIdx].isDynamic
+          const gIsTls = state.globals.asSlice()[gIdx].isTls
+          const gVaddr = state.globals.asSlice()[gIdx].vaddr
+          const gGot = state.globals.asSlice()[gIdx].gotSlotVaddr
+          const gPlt = state.globals.asSlice()[gIdx].pltSlotVaddr
+          const gTp = state.globals.asSlice()[gIdx].gotTpOffSlotVaddr
+          // An undefined weak name, which only its slot in the table of addresses stands for.
+          if (!gIsDyn && !gIsTls && gVaddr == 0u64 && (gGot == 0u64 || r.kind != RelocationKind.GotPcRel)) {
+            return .Ok(PatchPlan.Fallback)
+          }
+          match r.kind {
+            RelocationKind.GotPcRel => {
+              const canRelax = !gIsDyn && gVaddr != 0u64 && r.offset >= 2 && f.code.asBytes()[r.offset - 2] == 0x8B
+              if (gGot == 0u64 && !canRelax) {
+                packed.rebuild = true
+                if (gIsDyn || gVaddr == 0u64 || state.relaCursorFileOff + 24u64 > state.relaLimitFileOff) {
+                  return .Ok(PatchPlan.Fallback)
+                }
+                const gotBlk = match allocGotSlot(state) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback) },
+                }
+                var gotPatch = ByteBuf.new(a)
+                try endian.appendU64Le(&mut gotPatch, gVaddr)
+                try patches.push(FilePatch { .offset = gotBlk.fileOff, .bytes = gotPatch })
+                var relaPatch = ByteBuf.new(a)
+                try endian.appendU64Le(&mut relaPatch, gotBlk.vaddr)
+                try endian.appendU64Le(&mut relaPatch, elf_input.rRelative())
+                try endian.appendU64Le(&mut relaPatch, gVaddr)
+                try patches.push(FilePatch { .offset = state.relaCursorFileOff, .bytes = relaPatch })
+                state.relaCursorFileOff = state.relaCursorFileOff + 24u64
+                state.globals.asMutSlice()[gIdx].gotSlotVaddr = gotBlk.vaddr
+              }
+            },
+            RelocationKind.GotTpOff => {
+              if (gTp == 0u64) {
+                packed.rebuild = true
+                if (!gIsTls || gIsDyn) {
+                  return .Ok(PatchPlan.Fallback)
+                }
+                const gotBlk = match allocGotSlot(state) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback) },
+                }
+                const tpOff = @cast<i64>(gVaddr) - @cast<i64>(state.tlsBlockSize)
+                var tpPatch = ByteBuf.new(a)
+                try endian.appendU64Le(&mut tpPatch, @cast<u64>(tpOff))
+                try patches.push(FilePatch { .offset = gotBlk.fileOff, .bytes = tpPatch })
+                state.globals.asMutSlice()[gIdx].gotTpOffSlotVaddr = gotBlk.vaddr
+              }
+            },
+            RelocationKind.Plt32 => {
+              if (gIsDyn && gPlt == 0u64) {
+                packed.rebuild = true
+                if (gGot == 0u64) {
+                  return .Ok(PatchPlan.Fallback)
+                }
+                const pltAddr = match try allocPltStub(a, state, gGot, &mut patches) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback) },
+                }
+                state.globals.asMutSlice()[gIdx].pltSlotVaddr = pltAddr
+              }
+            },
+            RelocationKind.Pc32 => {
+              if (gIsDyn && gPlt == 0u64) {
+                packed.rebuild = true
+                if (gGot == 0u64) {
+                  return .Ok(PatchPlan.Fallback)
+                }
+                const pltAddr = match try allocPltStub(a, state, gGot, &mut patches) {
+                  .Some(v) => v,
+                  .None => { return .Ok(PatchPlan.Fallback) },
+                }
+                state.globals.asMutSlice()[gIdx].pltSlotVaddr = pltAddr
+              }
+            },
+            _ => {},
+          }
+        },
+      }
+      ri = ri + 1
+    }
+    const globsNow = state.globals.asSlice()
+
+    // Read current record fields before allocating.
+    const oldBodyVaddr = state.funcs.asSlice()[stIdx].bodyVaddr
+    const oldBodyFileOff = state.funcs.asSlice()[stIdx].bodyFileOff
+    const oldBodySize = state.funcs.asSlice()[stIdx].bodySize
+    const oldBodyCap = state.funcs.asSlice()[stIdx].bodyCap
+    const thunkSlot = state.funcs.asSlice()[stIdx].thunkSlot
+    const oldRoVaddr = state.funcs.asSlice()[stIdx].rodataVaddr
+    const oldRoFileOff = state.funcs.asSlice()[stIdx].rodataFileOff
+    const oldRoCap = state.funcs.asSlice()[stIdx].rodataCap
+    const fdeFileOff = state.funcs.asSlice()[stIdx].fdeFileOff
+    const fdeVaddr = state.funcs.asSlice()[stIdx].fdeVaddr
+    const silkFrameFileOff = state.funcs.asSlice()[stIdx].silkFrameFileOff
+    const silkFrameRelaOff = state.funcs.asSlice()[stIdx].silkFrameRelaAddendFileOff
+
+    const codeSlice = f.code.asBytes()
+    const newCodeSize = @cast<u64>(codeSlice.len)
+    var newBodyVaddr = oldBodyVaddr
+    var newBodyFileOff = oldBodyFileOff
+    var newBodyCap = oldBodyCap
+
+    if (oldBodyVaddr == 0u64 || newCodeSize > oldBodyCap) {
+      packed.rebuild = true
+      if (oldBodyVaddr != 0u64 && oldBodyCap >= 16u64) {
+        try state.textFreeList.push(IncFreeBlock {
+          .vaddr = oldBodyVaddr,
+          .fileOff = oldBodyFileOff,
+          .cap = oldBodyCap,
+        })
+      }
+      const blk = match allocFromPool(
+        &mut state.textFreeList,
+        &mut state.textCursorVaddr,
+        &mut state.textCursorFileOff,
+        state.textLimitVaddr,
+        newCodeSize
+      ) {
+        .Some(v) => v,
+        .None => { return .Ok(PatchPlan.Fallback) },
+      }
+      newBodyVaddr = blk.vaddr
+      newBodyFileOff = blk.fileOff
+      newBodyCap = blk.cap
+    }
+
+    const roSlice = f.rodata.asBytes()
+    const newRoSize = @cast<u64>(roSlice.len)
+    var newRoVaddr = oldRoVaddr
+    var newRoFileOff = oldRoFileOff
+    var newRoCap = oldRoCap
+    if (newRoSize > 0u64) {
+      if (oldRoVaddr == 0u64 || newRoSize > oldRoCap) {
+        packed.rebuild = true
+        if (oldRoVaddr != 0u64 && oldRoCap >= 16u64) {
+          try state.rodataFreeList.push(IncFreeBlock {
+            .vaddr = oldRoVaddr,
+            .fileOff = oldRoFileOff,
+            .cap = oldRoCap,
+          })
+        }
+        const blk = match allocFromPool(
+          &mut state.rodataFreeList,
+          &mut state.rodataCursorVaddr,
+          &mut state.rodataCursorFileOff,
+          state.rodataLimitVaddr,
+          newRoSize
+        ) {
+          .Some(v) => v,
+          .None => { return .Ok(PatchPlan.Fallback) },
+        }
+        newRoVaddr = blk.vaddr
+        newRoFileOff = blk.fileOff
+        newRoCap = blk.cap
+      }
+    }
+
+    // Patch machine code bytes with all outgoing relocations.
+    var patchedCode = try ByteBuf.fromSlice(a, codeSlice)
+    ri = 0
+    while (ri < rels.len) {
+      const r = &rels[ri]
+      const pVaddr = newBodyVaddr + @cast<u64>(r.offset)
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {
+          const delta = @cast<i64>(newRoVaddr) + (r.addend - 4) - @cast<i64>(pVaddr)
+          putU32Le(&mut patchedCode, r.offset, @cast<u64>(delta))
+        },
+        _ => {
+          const tName = fSyms[r.target].asBytes()
+          const th = InternIndex.hashBytes(0u64, tName)
+          var gIdx = globIdx.first(th)
+          while (gIdx != NO_ENTRY && !globsNow[gIdx].name.eqStr(tName)) {
+            gIdx = globIdx.after(gIdx)
+          }
+          const g = &globsNow[gIdx]
+          var targetAddr: u64 = g.vaddr
+          match r.kind {
+            RelocationKind.GotPcRel => {
+              if (g.gotSlotVaddr != 0u64) {
+                targetAddr = g.gotSlotVaddr
+              } else {
+                // GOTPCRELX relaxation: `mov reg, [rip+sym@GOTPCREL]` (0x8B) -> `lea reg, [rip+sym]` (0x8D).
+                patchedCode.asMutBytes()[r.offset - 2] = 0x8D
+                targetAddr = g.vaddr
+              }
+            },
+            RelocationKind.GotTpOff => { targetAddr = g.gotTpOffSlotVaddr },
+            RelocationKind.Plt32 => { targetAddr = g.isDynamic ? g.pltSlotVaddr : g.vaddr },
+            RelocationKind.Pc32 => { targetAddr = g.isDynamic ? g.pltSlotVaddr : g.vaddr },
+            _ => { targetAddr = g.vaddr },
+          }
+          const delta = @cast<i64>(targetAddr) + r.addend - @cast<i64>(pVaddr)
+          putU32Le(&mut patchedCode, r.offset, @cast<u64>(delta))
+        },
+      }
+      ri = ri + 1
+    }
+    // Overwrite stale trailing bytes with `0xCC` (`int3`) when shrinking in place.
+    if (newBodyVaddr == oldBodyVaddr && newCodeSize < oldBodySize) {
+      const padEnd = @cast<usize>((oldBodySize < newBodyCap) ? oldBodySize : newBodyCap)
+      while (patchedCode.len() < padEnd) {
+        try patchedCode.push(0xCC)
+      }
+    }
+    try patches.push(FilePatch { .offset = newBodyFileOff, .bytes = patchedCode })
+
+    // Patch local `.rodata` + PIC switch jump-table entries if present.
+    if (newRoSize > 0u64) {
+      var patchedRo = try ByteBuf.fromSlice(a, roSlice)
+      const jumps = f.rodataJumps.asSlice()
+      var ji: usize = 0
+      while (ji < jumps.len) {
+        const je = jumps[ji]
+        const pVaddr = newRoVaddr + @cast<u64>(je.rodataOffset)
+        const targetVaddr = newBodyVaddr + @cast<u64>(je.targetCodeOffset)
+        const addend = @cast<i64>(je.rodataOffset) - @cast<i64>(je.tableOffset)
+        const delta = @cast<i64>(targetVaddr) + addend - @cast<i64>(pVaddr)
+        putU32Le(&mut patchedRo, je.rodataOffset, @cast<u64>(delta))
+        ji = ji + 1
+      }
+      try patches.push(FilePatch { .offset = newRoFileOff, .bytes = patchedRo })
+    }
+
+    // Patch 8-byte fixed thunk slot (`E9 <rel32> CC CC CC`) whenever body address changed or is new.
+    const moved = newBodyVaddr != oldBodyVaddr
+    if (moved) {
+      anyMoved = true
+      const thunkVaddr = state.thunksVaddr + @cast<u64>(thunkSlot) * 8u64
+      const thunkFileOff = state.thunksFileOff + @cast<u64>(thunkSlot) * 8u64
+      const jmpRel = @cast<i64>(newBodyVaddr) - @cast<i64>(thunkVaddr + 5u64)
+      var thunkPatch = ByteBuf.new(a)
+      try thunkPatch.push(0xE9)
+      try endian.appendU32Le(&mut thunkPatch, @cast<u32>(@cast<u64>(jmpRel) & 0xFFFFFFFFu64))
+      try thunkPatch.push(0xCC)
+      try thunkPatch.push(0xCC)
+      try thunkPatch.push(0xCC)
+      try patches.push(FilePatch { .offset = thunkFileOff, .bytes = thunkPatch })
+
+      // Update `silk_frames` entry pointer + `.rela.dyn` addend when tracked.
+      if (silkFrameFileOff != 0u64) {
+        var ptrPatch = ByteBuf.new(a)
+        try endian.appendU64Le(&mut ptrPatch, newBodyVaddr)
+        try patches.push(FilePatch { .offset = silkFrameFileOff, .bytes = ptrPatch })
+      }
+      if (silkFrameRelaOff != 0u64) {
+        var relaPatch = ByteBuf.new(a)
+        try endian.appendU64Le(&mut relaPatch, newBodyVaddr)
+        try patches.push(FilePatch { .offset = silkFrameRelaOff, .bytes = relaPatch })
+      }
+    }
+
+    // Update `.eh_frame` FDE `initial_location` + `address_range` (8 bytes at `fdeFileOff + 8`).
+    if (fdeFileOff != 0u64 && (moved || newCodeSize != oldBodySize)) {
+      const pcRel = @cast<i64>(newBodyVaddr) - @cast<i64>(fdeVaddr + 8u64)
+      var fdePatch = ByteBuf.new(a)
+      try endian.appendU32Le(&mut fdePatch, @cast<u32>(@cast<u64>(pcRel) & 0xFFFFFFFFu64))
+      try endian.appendU32Le(&mut fdePatch, @cast<u32>(newCodeSize & 0xFFFFFFFFu64))
+      try patches.push(FilePatch { .offset = fdeFileOff + 8u64, .bytes = fdePatch })
+    }
+
+    // Update the in-memory `IncFuncRecord`.
+    var funcsMut = state.funcs.asMutSlice()
+    funcsMut[stIdx].digestHigh = chHighSlice[ci]
+    funcsMut[stIdx].digestLow = chLowSlice[ci]
+    funcsMut[stIdx].bodyVaddr = newBodyVaddr
+    funcsMut[stIdx].bodyFileOff = newBodyFileOff
+    funcsMut[stIdx].bodySize = newCodeSize
+    funcsMut[stIdx].bodyCap = newBodyCap
+    funcsMut[stIdx].rodataVaddr = newRoVaddr
+    funcsMut[stIdx].rodataFileOff = newRoFileOff
+    funcsMut[stIdx].rodataSize = newRoSize
+    funcsMut[stIdx].rodataCap = newRoCap
+
+    ci = ci + 1
+  }
+
+  // Assemble the updated sidecar before rebuilding unwind metadata from it.
+  var oldHigh = replace<Vec<u64>>(&mut state.chunkHashHigh, newChunkHigh)
+  var oldLow = replace<Vec<u64>>(&mut state.chunkHashLow, newChunkLow)
+  var oldNameSums = replace<Vec<u64>>(&mut state.chunkNames, newChunkNames)
+  _ = &oldNameSums
+  _ = &oldHigh
+  _ = &oldLow
+  var encodedState = try encodeUpdatedState(a, state, packed, raw, changedStateIdx.asSlice())
+
+  // 8. If any tracked function with an FDE moved, re-sort and patch `.eh_frame_hdr` search table.
+  if (anyMoved && state.ehFrameHdrCount > 0u64) {
+    var pairs = try Vec<HdrPair>.withCapacity(a, @cast<usize>(state.ehFrameHdrCount))
+    // Read only the two addresses needed for the search table. This includes functions
+    // left packed in the original sidecar and reflects all moves planned above.
+    const records = encodedState.asBytes()
+    var pos: usize = 12 + 38 * 8
+    const fnCount = @cast<usize>(readU64Le(records, pos))
+    pos = pos + 8
+    var k: usize = 0
+    while (k < fnCount) {
+      if (!skipName(records, &mut pos) || !skipName(records, &mut pos) || records.len - pos < 15 * 8) {
+        return .Ok(PatchPlan.Fallback)
+      }
+      const fde = readU64Le(records, pos + 12 * 8)
+      if (fde != 0u64) {
+        try pairs.push(HdrPair {
+          .funcVaddr = readU64Le(records, pos + 2 * 8),
+          .fdeVaddr = fde,
+        })
+      }
+      pos = pos + 15 * 8
+      k = k + 1
+    }
+    const nSlice = state.nativeEhEntries.asSlice()
+    k = 0
+    while (k < nSlice.len) {
+      try pairs.push(HdrPair {
+        .funcVaddr = nSlice[k].funcVaddr,
+        .fdeVaddr = nSlice[k].fdeVaddr,
+      })
+      k = k + 1
+    }
+    if (@cast<u64>(pairs.len()) == state.ehFrameHdrCount) {
+      var pMut = pairs.asMutSlice()
+      var ai: usize = 1
+      while (ai < pMut.len) {
+        const key = pMut[ai]
+        var bi = ai
+        while (bi > 0 && pMut[bi - 1].funcVaddr > key.funcVaddr) {
+          pMut[bi] = pMut[bi - 1]
+          bi = bi - 1
+        }
+        pMut[bi] = key
+        ai = ai + 1
+      }
+      var hdrTable = ByteBuf.new(a)
+      k = 0
+      while (k < pMut.len) {
+        const fRel = @cast<i64>(pMut[k].funcVaddr) - @cast<i64>(state.ehFrameHdrVaddr)
+        const eRel = @cast<i64>(pMut[k].fdeVaddr) - @cast<i64>(state.ehFrameHdrVaddr)
+        try endian.appendU32Le(&mut hdrTable, @cast<u32>(@cast<u64>(fRel) & 0xFFFFFFFFu64))
+        try endian.appendU32Le(&mut hdrTable, @cast<u32>(@cast<u64>(eRel) & 0xFFFFFFFFu64))
+        k = k + 1
+      }
+      try patches.push(FilePatch {
+        .offset = state.ehFrameHdrFileOff + 12u64,
+        .bytes = hdrTable,
+      })
+    }
+  }
+
+  return .Ok(PatchPlan.Apply {
+    .patches = patches,
+    .patchedCount = chCount,
+    .encodedState = encodedState,
+  })
+}
+
+fn writeUpdatedState(
+  a: AllocRef,
+  statePath: str,
+  packed: &PackedState,
+  encoded: &[u8],
+) -> Result<bool, ElfLinkError> {
+  if (packed.compact) {
+    observe.note(observe.NOTE_WRITE, statePath)
+    // A partial edit leaves invalid magic. Fall back to the full linker,
+    // which can regenerate a complete sidecar without reading this mapping.
+    return match host_rename.pwriteGuardedEdits(a, statePath, packed.originalSize, encoded, packed.updates.asSlice(), '?') {
+      .Ok(o) => .Ok(o == PatchOutcome.Applied),
+      .Err(_) => .Ok(false),
+    }
+  }
+  if (packed.updates.len() != 0) {
+    observe.note(observe.NOTE_WRITE, statePath)
+    // Keep the entire updated state for the same sequential-write fallback even on a short
+    // write or platforms without pwrite.
+    match host_rename.pwriteGuardedRanges(a, statePath, packed.originalSize, encoded, packed.updates.asSlice(), '?') {
+      .Ok(o) => {
+        if (o == PatchOutcome.Applied) {
+          return .Ok(true)
+        }
+      },
+      .Err(_) => {},
+    }
+  }
+  match fs.writeFile(a, statePath, encoded) {
+    .Ok(_) => { return .Ok(true) },
+    .Err(e) => { return .Err(.Fs(e)) },
+  }
+}
+
+fn tryPatchInPlace(
+  a: AllocRef,
+  output: str,
+  statePath: str,
+  state: &mut IncrementalState,
+  inputsHash: ContentHash,
+  packed: &mut PackedState,
+  raw: &[u8],
+  parts: []const str,
+  usesLibraries: bool,
+) -> Result<Option<IncrementalResult>, ElfLinkError> {
+  // 1. Validate fingerprint and existing output binary length.
+  if (state.inputsHashHigh != inputsHash.high || state.inputsHashLow != inputsHash.low) {
+    return .Ok(.None)
+  }
+  const fileLen: u64 = match fs.stat(a, output) {
+    .Ok(meta) => meta.isFile ? meta.size : 0u64,
+    .Err(_) => { return .Ok(.None) },
+  }
+  if (fileLen != state.binarySize) {
+    return .Ok(.None)
+  }
+
+  var plan = match prepareInPlacePatches(a, state, packed, raw, parts, usesLibraries) {
+    .Ok(p) => p,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+
+  match plan {
+    .Fallback => {
+      return .Ok(.None)
+    },
+    .SkippedNoWrite => {
+      return .Ok(.Some(IncrementalResult { .mode = LinkMode.Skipped, .patchedCount = 0 }))
+    },
+    .SkippedUpdateState(encodedState) => {
+      if (!(try writeUpdatedState(a, statePath, packed, encodedState.asBytes()))) { return .Ok(.None) }
+      return .Ok(.Some(IncrementalResult { .mode = LinkMode.Skipped, .patchedCount = 0 }))
+    },
+    .Apply { patches, patchedCount, encodedState } => {
+      // 9. Apply all patches in place via POSIX `pwrite` (atomic swap fallback on `ETXTBSY`).
+      const outcome = match host_rename.pwritePatches(a, output, patches.asSlice()) {
+        .Ok(o) => o,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match outcome {
+        PatchOutcome.Applied => {},
+        PatchOutcome.Busy => {
+          _ = try applyPatchesFallbackAtomic(a, output, patches.asSlice())
+        },
+        PatchOutcome.Unsupported => {
+          return .Ok(.None)
+        },
+      }
+      if (!(try writeUpdatedState(a, statePath, packed, encodedState.asBytes()))) { return .Ok(.None) }
+      return .Ok(.Some(IncrementalResult {
+        .mode = LinkMode.Patched,
+        .patchedCount = patchedCount,
+      }))
+    },
+  }
+  return .Ok(.None)
+}
+
+/// Assemble the contiguous input required by the full linker. Checked before allocating
+/// so a stream that exceeds the host address space reports the usual overflow error.
+pub fn joinFragmentParts(a: AllocRef, parts: []const str) -> Result<ByteBuf, AllocError> {
+  var size: usize = 0
+  var i: usize = 0
+  while (i < parts.len) {
+    if (parts[i].len > USIZE_MAX - size) { return .Err(AllocError.Overflow) }
+    size += parts[i].len
+    i += 1
+  }
+  var out = try ByteBuf.withCapacity(a, size)
+  i = 0
+  while (i < parts.len) {
+    try out.pushBytes(parts[i])
+    i += 1
+  }
+  return .Ok(out)
+}
+
+/// Link complete framed chunks borrowed from separate buffers. Buffers
+/// splitting a single frame are joined on the full-link fallback.
+fn linkOrPatchParts(
+  a: AllocRef,
+  output: str,
+  parts: []const str,
+  options: &LinkOptions,
+  functionNames: &FunctionNames,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  const useInc = options.incremental && !options.shared
+  const hasDebug = !debugLines.isEmpty()
+  var inputsHash: ContentHash = { .high = 0u64, .low = 0u64 }
+  var statePath = match statePathFor(a, output) {
+    .Ok(p) => p,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+
+  if (useInc) {
+    inputsHash = try fingerprintInputs(a, options, hasDebug)
+    var rawState: Option<MappedFile> = match MappedFile.openReadOnly(a, statePath.asStr()) {
+      .Ok(b) => .Some(b),
+      .Err(e) => {
+        if (e == fs.FsError.AllocFailed) {
+          return .Err(.Alloc(AllocError.OutOfMemory))
+        }
+        .None
+      },
+    }
+    if let .Some(stateBytes) = rawState {
+      var raw = stateBytes.asSlice()
+      var packed = packedState(a, true)
+      var decodedOpt = match decodeStateImpl(a, raw, &mut packed) {
+        .Ok(opt) => opt,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      if let .Some(decodedSt) = decodedOpt {
+        var st = decodedSt
+        var patchedOpt = try tryPatchInPlace(
+          a, output, statePath.asStr(), &mut st, inputsHash, &mut packed, raw, parts,
+          elf_link.mayUseLibraries(options)
+        )
+        if let .Some(patched) = patchedOpt {
+          return .Ok(patched)
+        }
+      }
+    }
+  }
+
+  // Full link fallback (with incremental 2x headroom + thunks when `useInc == true`).
+  // The driver normally supplies whole frames, including one trailing buffer
+  // for C units and the runtime. Only a frame crossing buffers needs a copy.
+  var joined = ByteBuf.new(a)
+  var split = false
+  if (parts.len > 1) {
+    for (var i: usize = 0; i < parts.len; i++) {
+      if (!x86_object.wholeFrames(parts[i])) {
+        split = true
+        joined = match joinFragmentParts(a, parts) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+        break
+      }
+    }
+  }
+  const one: [1]str = { joined.asStr() }
+  const contiguous: []const str = { .ptr = &one[0], .len = 1 }
+  const inputs = split ? contiguous : parts
+  var linked = try elf_link.linkPartsWithOptions(a, inputs, options, functionNames, debugLines)
+  const parent = path_mod.parent(output)
+  if (parent.len > 0) {
+    match fs.mkdirAll(a, parent) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)) },
+    }
+  }
+  var pendingPath = match ByteBuf.fromStr(a, output) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  match pendingPath.pushStr(".elf-partial") {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  match fs.writeFile(a, pendingPath.asStr(), linked.binary.asBytes()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Fs(e)) },
+  }
+  _ = match host_rename.makeExecutable(a, pendingPath.asStr()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  var replaced = match host_rename.replaceFile(a, pendingPath.asStr(), output) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  if (!replaced) {
+    match fs.writeFile(a, output, linked.binary.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Fs(e)) },
+    }
+    _ = match host_rename.makeExecutable(a, output) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+  }
+
+  match &mut linked.state {
+    .Some(st) => {
+      st.inputsHashHigh = inputsHash.high
+      st.inputsHashLow = inputsHash.low
+      for (var part: usize = 0; part < inputs.len; part++) {
+        _ = match collectChunkHashes(a, inputs[part], &mut st.chunkHashHigh, &mut st.chunkHashLow, &mut st.chunkNames) {
+          .Ok(v) => v,
+          .Err(e) => { return .Err(.Alloc(e)) },
+        }
+      }
+      var encoded = match encodeState(a, st) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Alloc(e)) },
+      }
+      match fs.writeFile(a, statePath.asStr(), encoded.asBytes()) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.Fs(e)) },
+      }
+    },
+    .None => {},
+  }
+
+  return .Ok(IncrementalResult { .mode = LinkMode.Full, .patchedCount = 0 })
+}
+
+/// Top-level incremental direct-link entry point: attempts in-place `pwrite` patching against an
+/// existing incremental-ready ELF64 binary and its `<output>.elfstate` sidecar, transparently
+/// falling back to a full [`elf_link.linkWithOptions`] build whenever needed.
+pub fn linkOrPatch(
+  a: AllocRef,
+  output: str,
+  fragments: &[u8],
+  options: &LinkOptions,
+  functionNames: &FunctionNames,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  const one: [1]str = { fragments }
+  const parts: []const str = { .ptr = &one[0], .len = 1 }
+  return linkOrPatchParts(a, output, parts, options, functionNames, debugLines)
+}
+
+/// Convenience wrapper over [`linkOrPatch`] for callers without `FunctionNames` (such as
+/// `silk cc` direct ELF64 links and project sessions).
+pub fn linkOrPatchPlain(
+  a: AllocRef,
+  output: str,
+  fragments: &[u8],
+  options: &LinkOptions,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  var names = FunctionNames.make(a)
+  return linkOrPatch(a, output, fragments, options, &names, debugLines)
+}
+
+/// Like linkOrPatchPlain, borrowing separately encoded units for the duration of the link.
+pub fn linkOrPatchPartsPlain(
+  a: AllocRef,
+  output: str,
+  parts: []const str,
+  options: &LinkOptions,
+  debugLines: &DebugLineMap,
+) -> Result<IncrementalResult, ElfLinkError> {
+  var names = FunctionNames.make(a)
+  return linkOrPatchParts(a, output, parts, options, &names, debugLines)
+}
+
+// ---- Tests ----
+static if (Build.isTest) {
+  fn buildMainChunk(a: AllocRef) -> ByteBuf {
+    var frag = x86_object.Fragment.new(a)
+    var code = ByteBuf.new(a)
+    _ = expectOk(enc.push(&mut code, enc.rbp()))
+    _ = expectOk(enc.movRr64(&mut code, enc.rbp(), enc.rsp()))
+    const callDisp = expectOk(enc.callRel32(&mut code))
+    _ = expectOk(enc.pop(&mut code, enc.rbp()))
+    _ = expectOk(enc.ret(&mut code))
+
+    var rels = Vec<x86_object.Relocation>.new(a)
+    _ = expectOk(rels.push(x86_object.Relocation {
+      .offset = callDisp,
+      .kind = RelocationKind.Plt32,
+      .target = 0,
+      .addend = -4,
+    }))
+    var syms = Vec<ByteBuf>.new(a)
+    _ = expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "get_value"))))
+    _ = expectOk(frag.functions.push(Function {
+      .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+      .exported = ByteBuf.new(a),
+      .code = code,
+      .relocations = rels,
+      .symbols = syms,
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.frameOnly(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }))
+    return expectOk(frag.encode())
+  }
+
+  fn buildSimpleValueChunk(a: AllocRef, val: i32) -> ByteBuf {
+    var frag = x86_object.Fragment.new(a)
+    var code = ByteBuf.new(a)
+    _ = expectOk(enc.movImm32(&mut code, enc.rax(), val))
+    _ = expectOk(enc.ret(&mut code))
+    _ = expectOk(frag.functions.push(Function {
+      .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+      .exported = ByteBuf.new(a),
+      .code = code,
+      .relocations = Vec<x86_object.Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.naked(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }))
+    return expectOk(frag.encode())
+  }
+
+  fn buildLargerRelocatedValueChunk(a: AllocRef, baseVal: i32, deltaVal: i32) -> ByteBuf {
+    // Emit a noticeably larger body (> 32 bytes) so `get_value` exceeds its initial slot
+    // and must relocate into `.text` headroom, rewriting its `.silk.thunks` slot and `.eh_frame_hdr`.
+    var frag = x86_object.Fragment.new(a)
+    var code = ByteBuf.new(a)
+    _ = expectOk(enc.push(&mut code, enc.rbp()))
+    _ = expectOk(enc.movRr64(&mut code, enc.rbp(), enc.rsp()))
+    _ = expectOk(enc.nopPad(&mut code, 24))
+    _ = expectOk(enc.movImm32(&mut code, enc.rax(), baseVal))
+    _ = expectOk(enc.aluRi64(&mut code, Alu.Add, enc.rax(), deltaVal))
+    _ = expectOk(enc.pop(&mut code, enc.rbp()))
+    _ = expectOk(enc.ret(&mut code))
+    _ = expectOk(frag.functions.push(Function {
+      .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+      .exported = ByteBuf.new(a),
+      .code = code,
+      .relocations = Vec<x86_object.Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .rodata = expectOk(ByteBuf.fromStr(a, "new readonly bytes")),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.frameOnly(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }))
+    return expectOk(frag.encode())
+  }
+
+  fn buildTwoFuncValueChunk(a: AllocRef, bonusVal: i32, addVal: i32) -> ByteBuf {
+    var frag = x86_object.Fragment.new(a)
+
+    var bonusCode = ByteBuf.new(a)
+    _ = expectOk(enc.movImm32(&mut bonusCode, enc.rax(), bonusVal))
+    _ = expectOk(enc.ret(&mut bonusCode))
+    _ = expectOk(frag.functions.push(Function {
+      .symbol = expectOk(ByteBuf.fromStr(a, "bonus")),
+      .exported = ByteBuf.new(a),
+      .code = bonusCode,
+      .relocations = Vec<x86_object.Relocation>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.naked(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }))
+
+    var gvCode = ByteBuf.new(a)
+    _ = expectOk(enc.push(&mut gvCode, enc.rbp()))
+    _ = expectOk(enc.movRr64(&mut gvCode, enc.rbp(), enc.rsp()))
+    const callDisp = expectOk(enc.callRel32(&mut gvCode))
+    _ = expectOk(enc.aluRi64(&mut gvCode, Alu.Add, enc.rax(), addVal))
+    _ = expectOk(enc.pop(&mut gvCode, enc.rbp()))
+    _ = expectOk(enc.ret(&mut gvCode))
+    var gvRels = Vec<x86_object.Relocation>.new(a)
+    _ = expectOk(gvRels.push(x86_object.Relocation {
+      .offset = callDisp,
+      .kind = RelocationKind.Plt32,
+      .target = 0,
+      .addend = -4,
+    }))
+    var gvSyms = Vec<ByteBuf>.new(a)
+    _ = expectOk(gvSyms.push(expectOk(ByteBuf.fromStr(a, "bonus"))))
+    _ = expectOk(frag.functions.push(Function {
+      .symbol = expectOk(ByteBuf.fromStr(a, "get_value")),
+      .exported = ByteBuf.new(a),
+      .code = gvCode,
+      .relocations = gvRels,
+      .symbols = gvSyms,
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<RodataJumpEntry>.new(a),
+      .unwind = UnwindInfo.frameOnly(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }))
+
+    // A changed string can introduce both a new constant and a descriptor that
+    // references it. A pointer to main also requires a symbol from an unchanged chunk.
+    _ = expectOk(frag.objects.push(Object {
+      .symbol = expectOk(ByteBuf.fromStr(a, "label")),
+      .alignment = 1u64,
+      .image = expectOk(ByteBuf.fromStr(a, "bonus")),
+      .pointers = Vec<ObjectPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .seen = false,
+      .initializer = false,
+    }))
+    var refs = Vec<ObjectPointer>.new(a)
+    _ = expectOk(refs.push(ObjectPointer {
+      .offset = 0, .symbol = expectOk(ByteBuf.fromStr(a, "label")), .addend = 0u64, .size = 8,
+    }))
+    _ = expectOk(refs.push(ObjectPointer {
+      .offset = 8, .symbol = expectOk(ByteBuf.fromStr(a, "main")), .addend = 0u64, .size = 8,
+    }))
+    _ = expectOk(frag.objects.push(Object {
+      .symbol = expectOk(ByteBuf.fromStr(a, "descriptor")),
+      .alignment = 8u64,
+      .image = expectOk(zeroedBuf(a, 16)),
+      .pointers = refs,
+      .framed = false,
+      .local = false,
+      .readonly = false,
+      .seen = false,
+      .initializer = false,
+    }))
+    return expectOk(frag.encode())
+  }
+
+  fn concatChunks(a: AllocRef, c1: &[u8], c2: &[u8]) -> ByteBuf {
+    var buf = expectOk(ByteBuf.fromSlice(a, c1))
+    _ = expectOk(buf.pushBytes(c2))
+    return buf
+  }
+
+  fn expectFullPlanState(a: AllocRef, before: &[u8], fragments: &[u8], actual: &[u8], count: usize) {
+    var full = expectSome(expectOk(decodeState(a, before)))
+    var raw = ByteBuf.new(a)
+    var unpacked = packedState(a, false)
+    const one: [1]str = { fragments }
+    const parts: []const str = { .ptr = &one[0], .len = 1 }
+    var plan = expectOk(prepareInPlacePatches(a, &mut full, &mut unpacked, raw.asBytes(), parts, false))
+    match plan {
+      .Apply { patches, patchedCount, encodedState } => {
+        _ = &patches
+        expectEqual(patchedCount, count)
+        expectTrue(sameBytes(actual, encodedState.asBytes()))
+      },
+      _ => { expectTrue(false) },
+    }
+  }
+
+  fn runAndExpectExitCode(a: AllocRef, binPath: str, expected: i32) {
+    var cmd = Command.new(a, binPath)
+    var st = expectOk(cmd.status())
+    expectEqual(expectSome(st.code()), expected)
+  }
+}
+
+test "driver.elf_incremental sidecar encodeState/decodeState roundtrip" {
+  var a = testAlloc()
+  var funcs = Vec<IncFuncRecord>.new(a)
+  _ = expectOk(funcs.push(IncFuncRecord {
+    .symbol = expectOk(ByteBuf.fromStr(a, "main")),
+    .exported = ByteBuf.new(a),
+    .digestHigh = 0x1122334455667788u64,
+    .digestLow = 0x99AABBCCDDEEFF00u64,
+    .bodyVaddr = 0x4000u64,
+    .bodyFileOff = 0x4000u64,
+    .bodySize = 16u64,
+    .bodyCap = 32u64,
+    .thunkSlot = 0,
+    .rodataVaddr = 0u64,
+    .rodataFileOff = 0u64,
+    .rodataSize = 0u64,
+    .rodataCap = 0u64,
+    .fdeFileOff = 0x1200u64,
+    .fdeVaddr = 0x1200u64,
+    .silkFrameFileOff = 0u64,
+    .silkFrameRelaAddendFileOff = 0u64,
+  }))
+  var st: IncrementalState = {
+    .inputsHashHigh = 0xAAAABBBBCCCCDDDDu64,
+    .inputsHashLow = 0x123456789ABCDEF0u64,
+    .binarySize = 65536u64,
+    .thunksVaddr = 0x3000u64,
+    .thunksFileOff = 0x3000u64,
+    .thunksCount = 1u64,
+    .thunksCap = 256u64,
+    .textCursorVaddr = 0x5000u64,
+    .textCursorFileOff = 0x5000u64,
+    .textLimitVaddr = 0x45000u64,
+    .rodataCursorVaddr = 0x2000u64,
+    .rodataCursorFileOff = 0x2000u64,
+    .rodataLimitVaddr = 0x12000u64,
+    .dataCursorVaddr = 0x50000u64,
+    .dataCursorFileOff = 0x48000u64,
+    .dataLimitVaddr = 0x60000u64,
+    .relaCursorFileOff = 0x800u64,
+    .relaLimitFileOff = 0x3800u64,
+    .ehFrameHdrVaddr = 0x1100u64,
+    .ehFrameHdrFileOff = 0x1100u64,
+    .ehFrameHdrCount = 1u64,
+    .tlsBlockSize = 64u64,
+    .tdataCursorVaddr = 0u64,
+    .tdataCursorFileOff = 0x47000u64,
+    .tdataLimitVaddr = 4096u64,
+    .dynsymFileOff = 0x400u64,
+    .dynsymCursorIdx = 2u64,
+    .dynsymLimitIdx = 66u64,
+    .dynstrFileOff = 0x600u64,
+    .dynstrCursorOff = 32u64,
+    .dynstrLimitOff = 2080u64,
+    .versymFileOff = 0x700u64,
+    .gotCursorVaddr = 0x46000u64,
+    .gotCursorFileOff = 0x46000u64,
+    .gotLimitVaddr = 0x46200u64,
+    .pltCursorVaddr = 0x2800u64,
+    .pltCursorFileOff = 0x2800u64,
+    .pltLimitVaddr = 0x2A00u64,
+    .funcs = funcs,
+    .objs = Vec<IncObjRecord>.new(a),
+    .globals = Vec<IncGlobalRecord>.new(a),
+    .nativeEhEntries = Vec<IncEhEntry>.new(a),
+    .textFreeList = Vec<IncFreeBlock>.new(a),
+    .rodataFreeList = Vec<IncFreeBlock>.new(a),
+    .chunkHashHigh = Vec<u64>.new(a),
+    .chunkHashLow = Vec<u64>.new(a),
+    .chunkNames = Vec<u64>.new(a),
+    .dataRelas = Vec<IncDataRela>.new(a),
+  }
+
+  var raw = expectOk(encodeState(a, &st))
+  expectTrue(sameBytes(subslice(raw.asBytes(), 0, 8), "SILKELF3"))
+  var decoded = expectSome(expectOk(decodeState(a, raw.asBytes())))
+  expectEqual(decoded.inputsHashHigh, st.inputsHashHigh)
+  expectEqual(decoded.binarySize, st.binarySize)
+  expectEqual(decoded.thunksCap, 256u64)
+  expectEqual(decoded.funcs.len(), 1usize)
+  expectEqual(decoded.funcs.asSlice()[0].bodyVaddr, 0x4000u64)
+  expectEqual(decoded.pltLimitVaddr, 0x2A00u64)
+
+  // Truncated and bad-magic state payloads safely return `.None`.
+  expectNone(expectOk(decodeState(a, "BADMAGIC")))
+  expectNone(expectOk(decodeState(a, subslice(raw.asBytes(), 0, 20))))
+}
+
+test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, relocation, and new function" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var binPath = expectOk(td.join("inc_app"))
+  var opts = LinkOptions.executable(a)
+  opts.incremental = true
+  var debugMap = DebugLineMap.make(a)
+
+  // Build 1: Cold full link with two per-unit chunks -> executes and returns 42.
+  var unitMain = buildMainChunk(a)
+  var unitVal42 = buildSimpleValueChunk(a, 42)
+  var stream1 = concatChunks(a, unitMain.asBytes(), unitVal42.asBytes())
+  const parts1: [2]str = { unitMain.asStr(), unitVal42.asStr() }
+  const same: []const str = { .ptr = &parts1[0], .len = 2 }
+  var r1 = expectOk(linkOrPatchPartsPlain(a, binPath.asStr(), same, &opts, &debugMap))
+  expectEqual(r1.mode, LinkMode.Full)
+  expectEqual(r1.patchedCount, 0usize)
+  var statePath = expectOk(statePathFor(a, binPath.asStr()))
+  expectTrue(fs.exists(a, statePath.asStr()))
+  runAndExpectExitCode(a, binPath.asStr(), 42)
+
+  // Build 2: The same chunks in one buffer produce the same hashes and skip decoding.
+  var r2 = expectOk(linkOrPatchPlain(a, binPath.asStr(), stream1.asBytes(), &opts, &debugMap))
+  expectEqual(r2.mode, LinkMode.Skipped)
+  expectEqual(r2.patchedCount, 0usize)
+  runAndExpectExitCode(a, binPath.asStr(), 42)
+
+  // Include enough unrelated symbols to exercise sparse sidecar writes. Use the complete
+  // planner as a byte-for-byte oracle for the next update, including the chunk hash table.
+  var initial = expectOk(fs.readFile(a, statePath.asStr()))
+  var full = expectSome(expectOk(decodeState(a, initial.asBytes())))
+  var i: usize = 0
+  while (i < 512) {
+    var name = expectOk(ByteBuf.fromStr(a, "unrelated_"))
+    _ = expectOk(name.pushU64(@cast<u64>(i)))
+    _ = expectOk(full.globals.push(IncGlobalRecord {
+      .name = name,
+      .vaddr = 1u64,
+      .gotSlotVaddr = 0u64,
+      .pltSlotVaddr = 0u64,
+      .gotTpOffSlotVaddr = 0u64,
+      .isDynamic = false,
+      .isTls = false,
+    }))
+    i = i + 1
+  }
+  var enlarged = expectOk(encodeState(a, &full))
+  _ = expectOk(fs.writeFile(a, statePath.asStr(), enlarged.asBytes()))
+
+  // Build 3: Warm single-unit in-place patch (`get_value` 42 -> 77), `unitMain` untouched!
+  var unitVal77 = buildSimpleValueChunk(a, 77)
+  var stream3 = concatChunks(a, unitMain.asBytes(), unitVal77.asBytes())
+  const parts3: [2]str = { unitMain.asStr(), unitVal77.asStr() }
+  const edited: []const str = { .ptr = &parts3[0], .len = 2 }
+  var r3 = expectOk(linkOrPatchPartsPlain(a, binPath.asStr(), edited, &opts, &debugMap))
+  expectEqual(r3.mode, LinkMode.Patched)
+  expectEqual(r3.patchedCount, 1usize)
+  runAndExpectExitCode(a, binPath.asStr(), 77)
+  var actual = expectOk(fs.readFile(a, statePath.asStr()))
+  expectFullPlanState(a, enlarged.asBytes(), stream3.asBytes(), actual.asBytes(), 1)
+
+  // Build 4: Warm relocating patch (`get_value` grows past initial slot -> moves to `.text`
+  // headroom, rewrites thunk jump + FDE + `.eh_frame_hdr`) -> 100 + (-11) = 89!
+  var unitVal89 = buildLargerRelocatedValueChunk(a, 100, -11)
+  var stream4 = concatChunks(a, unitMain.asBytes(), unitVal89.asBytes())
+  var r4 = expectOk(linkOrPatchPlain(a, binPath.asStr(), stream4.asBytes(), &opts, &debugMap))
+  expectEqual(r4.mode, LinkMode.Patched)
+  expectEqual(r4.patchedCount, 1usize)
+  runAndExpectExitCode(a, binPath.asStr(), 89)
+  var grown = expectOk(fs.readFile(a, statePath.asStr()))
+  expectFullPlanState(a, actual.asBytes(), stream4.asBytes(), grown.asBytes(), 1)
+
+  // Build 5: Warm patch introducing a brand-new function `bonus` called by `get_value` -> 12 + 87 = 99!
+  var unitVal99 = buildTwoFuncValueChunk(a, 12, 87)
+  var stream5 = concatChunks(a, unitMain.asBytes(), unitVal99.asBytes())
+  var r5 = expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap))
+  expectEqual(r5.mode, LinkMode.Patched)
+  expectEqual(r5.patchedCount, 2usize)
+  runAndExpectExitCode(a, binPath.asStr(), 99)
+  var inserted = expectOk(fs.readFile(a, statePath.asStr()))
+  expectFullPlanState(a, grown.asBytes(), stream5.asBytes(), inserted.asBytes(), 2)
+
+  // Simulate interruption after the header patch but before the growing
+  // suffix. A short file must retain the invalid magic and force a full link.
+  const oldSize = inserted.len()
+  _ = expectOk(inserted.push(0))
+  var prefix = Vec<FileRange>.new(a)
+  _ = expectOk(prefix.push(FileRange { .start = 0, .end = 16 }))
+  const outcome = expectOk(host_rename.pwriteGuardedRanges(
+    a, statePath.asStr(), oldSize, inserted.asBytes(), prefix.asSlice(), '?'
+    ))
+  expectEqual(outcome, PatchOutcome.Busy)
+  var interrupted = expectOk(fs.readFile(a, statePath.asStr()))
+  expectEqual(interrupted.asBytes()[0], @cast<u8>('?'))
+  expectNone(expectOk(decodeState(a, interrupted.asBytes())))
+  var recovered = expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap))
+  expectEqual(recovered.mode, LinkMode.Full)
+  runAndExpectExitCode(a, binPath.asStr(), 99)
+}

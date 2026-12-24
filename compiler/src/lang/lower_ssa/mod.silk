@@ -1,0 +1,365 @@
+//! Silk / C23 typed function body (`lang.stmt.TypedBody`) -> `backend.ssa_function.SsaFunction`
+//! lowering (`lang.lower_ssa`).
+//!
+//! Strictly acyclic 7-submodule split of Stage 0's `LowerSsa.silk`:
+//! - `state`: `LoweredBodySsa`, `SsaLowerer` + expression hooks, C/Silk type & ABI helpers, DropPlan
+//! - `numeric`: `convertValue`, `loadLValue`/`storeLValue`, WideBitInt (64-bit limbs), Decimal, f16/f128/x87, Complex
+//! - `calls_builtins`: C-ABI calls, `va_arg`, runtime initializers, `emitReturn`, Result/Exit wire builders, split `lowerBuiltinCall`
+//! - `silk_features`: `dyn` dispatch, closures, effects, ambient/service, heap alloc, slices, static vals, `Type` reflection
+//! - `expr_stmt`: `lowerLValue`, split `lowerExpr`/`lowerBinaryOp`/`lowerStmt`, `lowerMatch` (`if let`/`while let` + borrowed scrutinees)
+//! - `body`: `lowerFunctionBody`, `lowerFunctionBodyWith`, C-ABI param/ret marshalling, `lowerLambdaBody`, `lowerFnThunk`
+//! - `synth`: effect thunks, split combinator thunks, ambient frame helpers, per-type drop glue, heap drop thunks
+pub import lang.lower_ssa.body {
+  lowerFunctionBody,
+  lowerFunctionBodyWith,
+  lowerFunctionBodyInUnit,
+  lowerFunctionBodyInto,
+  emptyBody,
+}
+pub import lang.lower_ssa.state {
+  LinkFact,
+  LoweredBodySsa,
+  VECTOR_ENTRY,
+  hasVectorEntry,
+  isVectorEntry,
+  linkFactsOf,
+  mangleDropGlueSymbol,
+  mangleHeapClosureDropSymbol,
+  mangleHeapEffectDropSymbol,
+}
+pub import lang.lower_ssa.synth {
+  lowerDropGlueFunctions,
+  lowerCalledDropGlue,
+  lowerMain,
+  lowerVectorAdapter,
+  lowerEffectFunctions,
+  lowerLambdaFunctions,
+}
+
+import backend.ssa_function { OptLevel }
+import backend.ssa_pipeline as SsaPipeline
+import backend.ssa_verification as SsaVerify
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import lang.module_graph { ModuleImportEdge }
+import lang.module_interface { ModuleInterface }
+import lang.parser { DeclSession, SilkParseConfig, parseUnitWithSilk }
+import lang.scope { BodyScope }
+import lang.stmt { parseFunctionBody }
+import lang.token_stream { lexSilkUnit }
+import lang.type { TypeId }
+import lang.typed_tree { LOCAL_MODULE, NO_LINK_NAME }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing as T
+
+static if (Build.isTest) {
+  fn verifyAndOptLowered(a: AllocRef, lb: &mut LoweredBodySsa) {
+    const vPre = T.expectOk(SsaVerify.check(a, &lb.function))
+    T.expectNone(vPre)
+    T.expectTrue(lb.function.blockCount() > 0usize)
+    _ = T.expectOk(SsaPipeline.optimize(&mut lb.function, OptLevel.O2, true, false))
+    const vPost = T.expectOk(SsaVerify.check(a, &lb.function))
+    T.expectNone(vPost)
+    return
+  }
+
+  fn lowerAndVerifySilkUnit(
+    a: AllocRef,
+    modName: &[u8],
+    filePath: &[u8],
+    src: &[u8],
+    isTestBuild: bool,
+    populateDropPlan: bool,
+  ) -> Result<usize, AllocError> {
+    const mode = LanguageMode.defaultMode()
+    const target = CTarget.forId(Id.X8664UnknownLinuxGnu)
+    var idents = try IdentTable.new(a)
+    var chunkPool = ChunkPool.new(a)
+    var embedPool = EmbedPool.new(a)
+    const pp = try lexSilkUnit(a, filePath, src, &mut chunkPool, &mut idents)
+    T.expectEqual(pp.errorCount, 0u64)
+
+    var session = try DeclSession.make(a, true)
+    var modPath = try ByteBuf.fromSlice(a, modName)
+    var silkCfg = SilkParseConfig {
+      .enabled = true,
+      .strictUnsafe = false,
+      .modulePath = modPath,
+      .moduleId = LOCAL_MODULE,
+      .isEntry = true,
+      .silkOptLevel = 0,
+      .silkDebugInfo = false,
+      .silkIsTestBuild = isTestBuild,
+      .silkCfgFlags = Vec<ByteBuf>.new(a),
+    }
+    const noImports = Vec<ModuleImportEdge>.new(a)
+    const noIfaces = Vec<ModuleInterface>.new(a)
+    const noModIds = Vec<u32>.new(a)
+    const parsed = try parseUnitWithSilk(
+      a,
+      pp.chunks.asSlice(),
+      mode,
+      &target,
+      true,
+      ContentHash.of(src),
+      &mut session,
+      &chunkPool,
+      &embedPool,
+      &mut idents,
+      &silkCfg,
+      noImports.asSlice(),
+      noIfaces.asSlice(),
+      noModIds.asSlice()
+    )
+    T.expectEqual(parsed.errorCount, 0u64)
+
+    var bodyScope = try BodyScope.new(a)
+    const bRecs = parsed.typed.bodies.asSlice()
+    const decls = parsed.typed.decls.asSlice()
+    var seenSyms = Vec<ByteBuf>.new(a)
+    var totalFns: usize = 0
+
+    var bi: usize = 0
+    while (bi < bRecs.len) {
+      const fDecl = parsed.typed.getDecl(bRecs[bi].declId)
+      var tb = try parseFunctionBody(
+        a,
+        pp.chunks.asSlice(),
+        &bRecs[bi],
+        fDecl,
+        &parsed.scope,
+        &mut bodyScope,
+        mode,
+        &target,
+        true,
+        &mut session,
+        &chunkPool,
+        &embedPool,
+        &idents
+      )
+      T.expectEqual(tb.errorCount, 0u64)
+
+      if (populateDropPlan) {
+        const locals = tb.localDecls.asSlice()
+        var li: usize = 0
+        var anyDrop = false
+        while (li < locals.len) {
+          const needs = !locals[li].isExtern && !locals[li].isStaticLocal && session.types.hasDrop(locals[li].ty)
+          if (needs) {
+            anyDrop = true
+          }
+          try tb.dropPlan.localNeedsDrop.push(needs)
+          try tb.dropPlan.localNeedsFlag.push(needs)
+          try tb.dropPlan.partialFieldMasks.push(0u64)
+          li = li + 1usize
+        }
+        tb.dropPlan.hasAnyDrops = anyDrop
+      }
+
+      var sym: &[u8] = idents.spelling(tb.funcName)
+      if (fDecl.linkNameIdx != NO_LINK_NAME) {
+        const linked = session.getLinkName(fDecl.linkNameIdx)
+        if (linked.len > 0usize) {
+          sym = linked
+        }
+      }
+
+      var effWire = TypeId.invalid()
+      match parsed.typed.findEffectFn(bRecs[bi].declId) {
+        .Some(ei) => {
+          const spec = parsed.typed.getEffectFn(ei)
+          if (spec.meta.isEffectFn && (spec.meta.errTy.isValid() || spec.meta.isSuspendible)) {
+            effWire = spec.meta.wireRetTy
+          }
+        },
+        .None => {},
+      }
+
+      var lowered = try lowerFunctionBodyWith(
+        a,
+        sym,
+        &tb,
+        decls,
+        mode,
+        &target,
+        &session,
+        &embedPool,
+        &idents,
+        bi == 0usize,
+        bi == 0usize,
+        false,
+        effWire
+      )
+      verifyAndOptLowered(a, &mut lowered)
+      totalFns = totalFns + 1usize
+
+      var facts = try linkFactsOf(a, decls)
+      var synthetics = try lowerLambdaFunctions(
+        a,
+        sym,
+        &tb,
+        decls,
+        mode,
+        &target,
+        &session,
+        &embedPool,
+        &idents,
+        false,
+        false,
+        &mut seenSyms,
+        facts.asSlice()
+      )
+      try lowerEffectFunctions(
+        a,
+        sym,
+        &tb,
+        decls,
+        mode,
+        &target,
+        &session,
+        &embedPool,
+        &idents,
+        false,
+        false,
+        &mut synthetics
+      )
+      {
+        const syntheticSlice = synthetics.asMutSlice()
+        var ei: usize = 0
+        while (ei < syntheticSlice.len) {
+          verifyAndOptLowered(a, &mut syntheticSlice[ei])
+          totalFns = totalFns + 1usize
+          ei = ei + 1usize
+        }
+      }
+      bi = bi + 1usize
+    }
+    return .Ok(totalFns)
+  }
+}
+
+test "lang.lower_ssa lowers tagged enums, match/if-let/while-let, slices, generics, and test thunks with O2 verification" {
+  var a = T.testAlloc()
+  const src: &[u8] =
+  "enum Shape {\n"
+  "  Circle(i32),\n"
+  "  Rect { w: i32, h: i32 },\n"
+  "  Empty,\n"
+  "}\n"
+  "fn id<T>(x: T) -> T {\n"
+  "  return x\n"
+  "}\n"
+  "fn area(s: &Shape) -> i32 {\n"
+  "  return match s {\n"
+  "    .Circle(r) => (*r) * (*r),\n"
+  "    .Rect { w, h } => (*w) * (*h),\n"
+  "    .Empty => 0,\n"
+  "  }\n"
+  "}\n"
+  "fn sumSlice(xs: &[i32]) -> i32 {\n"
+  "  var acc: i32 = 0\n"
+  "  var i: usize = 0\n"
+  "  while (i < xs.len) {\n"
+  "    acc = acc + xs[i]\n"
+  "    i = i + 1usize\n"
+  "  }\n"
+  "  return acc\n"
+  "}\n"
+  "fn unwrapDemo(v: Option<i32>) -> i32 {\n"
+  "  var cur = v\n"
+  "  var acc: i32 = 0\n"
+  "  if let .Some(x) = cur {\n"
+  "    acc = acc + id<i32>(x)\n"
+  "  }\n"
+  "  while let .Some(y) = cur {\n"
+  "    acc = acc + y\n"
+  "    cur = .None\n"
+  "  }\n"
+  "  return acc\n"
+  "}\n"
+  "test \"silk_lower_ssa_smoke\" {\n"
+  "  var arr: [3]i32 = { 1, 2, 3 }\n"
+  "  var sh = Shape.Rect { w: 3, h: 4 }\n"
+  "  _ = area(&sh) + sumSlice(arr[0..3]) + unwrapDemo(.Some(5))\n"
+  "}\n"
+  const modName: &[u8] = "ssa_core_test"
+  const filePath: &[u8] = "ssa_core_test.silk"
+  const n = T.expectOk(lowerAndVerifySilkUnit(a, modName, filePath, src, true, false))
+  // The three functions and test lower here. compile_unit materializes id<i32> later.
+  T.expectEqual(n, 4usize)
+
+  // Verify symbol mangling helpers (0 leaks!)
+  const hcSym = T.expectOk(mangleHeapClosureDropSymbol(a, "demo_fn", 2))
+  T.expectStrEqual(hcSym.asStr(), "__silk_hclos_drop__demo_fn__2")
+  const heSym = T.expectOk(mangleHeapEffectDropSymbol(a, "demo_fn", 3))
+  T.expectStrEqual(heSym.asStr(), "__silk_heff_drop__demo_fn__3")
+}
+
+test "lang.lower_ssa lowers owned Drop elaboration, closures, ambient interfaces, and effects with O2 verification" {
+  var a = T.testAlloc()
+  const src: &[u8] =
+  "owned struct Guard {\n"
+  "  pub id: i32,\n"
+  "  pub out: *i32,\n"
+  "}\n"
+  "impl Drop for Guard {\n"
+  "  fn drop(self: &mut Self) {\n"
+  "    unsafe { *self.out = *self.out + self.id }\n"
+  "  }\n"
+  "}\n"
+  "ambient interface Logger {\n"
+  "  fn log(self: &mut Self, code: i32)\n"
+  "}\n"
+  "impl Logger {\n"
+  "  fn log(code: i32) {}\n"
+  "}\n"
+  "struct MemLog {\n"
+  "  pub hits: i32,\n"
+  "}\n"
+  "impl Logger for MemLog {\n"
+  "  fn log(self: &mut Self, code: i32) {\n"
+  "    self.hits = self.hits + code\n"
+  "  }\n"
+  "}\n"
+  "fn applyCl(f: fn(i32) -> i32, x: i32) -> i32 {\n"
+  "  return f(x)\n"
+  "}\n"
+  "fn addOne(x: i32) -> i32 {\n"
+  "  return x + 1\n"
+  "}\n"
+  "effect fn compute(x: i32) -> i32 ! u8 {\n"
+  "  Logger.log(x)\n"
+  "  if (x < 0) {\n"
+  "    fail 1u8\n"
+  "  }\n"
+  "  return x * 2\n"
+  "}\n"
+  "effect fn runAll(out: *i32) -> i32 {\n"
+  "  var g = Guard { .id = 7, .out = out }\n"
+  "  var bias: i32 = 3\n"
+  "  var c1 = applyCl(|v: i32| v + bias, 10)\n"
+  "  var c2 = applyCl(addOne, c1)\n"
+  "  var ml = MemLog { .hits = 0 }\n"
+  "  var res = run compute(c2)\n"
+  "    |> Effect.map(|v| v + 1)\n"
+  "    |> Effect.provide(&mut ml)\n"
+  "    |> Effect.result()\n"
+  "  return match res {\n"
+  "    .Ok(v) => v + ml.hits + g.id,\n"
+  "    .Err(e) => @cast<i32>(e),\n"
+  "  }\n"
+  "}\n"
+  const modName: &[u8] = "ssa_feat_test"
+  const filePath: &[u8] = "ssa_feat_test.silk"
+  const n = T.expectOk(lowerAndVerifySilkUnit(a, modName, filePath, src, false, true))
+  // Bodies + lambdas + fn thunk + drop glue + effect thunks/combinators
+  T.expectTrue(n >= 10usize)
+}

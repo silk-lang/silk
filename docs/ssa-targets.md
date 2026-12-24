@@ -1,0 +1,67 @@
+# Sharing SIMD optimizations in Silk
+
+The Silk and C direct frontends pass an explicit `SsaTarget` into
+`ssa_pipeline.prepareWithData`. The Wasm frontend selects scalar or SIMD
+mode in `prepareWasm`. The generic entry point keeps target-specific
+optimizations disabled. LLVM runs its own optimization pipeline.
+
+## Where to add a transformation
+
+1. Put the loop match and its legality checks in `compiler/src/backend/ssa_idioms.silk`.
+   For example, `streamReduction` proves bounds for every input and keeps a
+   scalar tail. Use the function's address width for arithmetic and the
+   explicit target for instruction availability.
+2. Describe the computation with ordinary SSA instructions when possible.
+   For a shared SIMD intrinsic, document the lane and overflow rules in
+   `ssa_function.silk`, check its shape in `ssa_verification.silk`, and update
+   `ssa_text.silk` and `ssa_value_numbering.silk`.
+3. Supply the instruction selection in each participating emitter. On
+   AArch64, also list supported operations in `aarch64_frame/types.silk` so
+   the allocator and emitter agree about vector registers.
+4. Gate the transformation before mutating the graph. Use a scalar fallback
+   when a target lacks a lowering. Preserve feature checks for optional
+   instructions and update fragment cache keys for changed output.
+
+## Example lowerings
+
+| SSA operation | x86-64 | AArch64 NEON | Wasm SIMD |
+|---|---|---|---|
+| `DotI16Pairs` | `PMADDWD` | `SMULL`, `SMULL2`, `ADDP` | `i32x4.dot_i16x8_s` |
+| `EqualMaskI32` and `GreaterMaskI32` | `PCMPEQD`, `PCMPGTD` | `CMEQ`, `CMGT` | Uses ordinary vector comparisons instead |
+| `SwizzleBytes` | Uses a restricted arithmetic mapping for hex | `TBL` | `i8x16.swizzle` |
+
+For the dot product, the two inputs each contain eight signed halfwords.
+Adjacent products sum modulo 2³² into four words. The pair of products
+`(-32768)² + (-32768)²` must produce `0x80000000`. The ARM emitter keeps
+both inputs intact until it has multiplied the high half, even when the
+result shares a register with an input.
+
+At `-O3` the ARM path also enables scanning, guarded sums, prefix reductions,
+memory forwarding, late stack promotion and switch threading. SSE2-specific
+strategies, including sign correction for unsigned halfword multiplication,
+remain local to x86-64.
+
+## Inspect the generated ARM code on Linux
+
+With a rebuilt compiler in `$SILK` and LLVM tools on the path, the following
+commands compile the existing native probe without a Mac SDK.
+
+```sh
+src=examples/bench/x86/guard
+"$SILK" --stdlib stdlib --root "$src" --target aarch64-apple-darwin \
+  --backend=direct -O3 --no-cache -c "$src/probe.silk" -o /tmp/silk-probe.o
+llvm-objdump -d --disassemble-symbols=_dotSigned /tmp/silk-probe.o
+```
+
+## Freestanding Wasm imports
+
+Direct Wasm builds reject unresolved calls by default. Pass
+`--cfg wasmHostImports` when the embedding host supplies external
+functions. The linker imports reachable unresolved calls from `env`,
+using the lowered Wasm signature at each call site. Conflicting
+signatures for the same name fail at link time. Hosts must implement
+all imports reported by `WebAssembly.Module.imports`.
+
+For formatting into memory without file descriptors, use `std.io.sink`
+for `Writer`, `ByteBufWriter` and `IoError`. Hosted I/O modules re-export
+these types. A freestanding panic traps.

@@ -36,6 +36,8 @@ typedef struct {
 
 #if defined(__SIZEOF_FLOAT128__)
 __extension__ typedef __float128 silk_f128;
+#elif defined(__aarch64__)
+typedef _Float128 silk_f128;
 #elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
 typedef long double silk_f128;
 #else
@@ -65,13 +67,13 @@ enum {
 
 static int silk_bid_round_mode = SILK_DEC_TONEAREST;
 
-void SILK_RT_PREFIX(__silk_bid_set_rounding)(int mode) {
+void SILK_RT_PREFIX(__silkrt_bid_set_rounding)(int mode) {
   if (mode >= SILK_DEC_TONEAREST && mode <= SILK_DEC_TONEARESTFROMZERO) {
     silk_bid_round_mode = mode;
   }
 }
 
-int SILK_RT_PREFIX(__silk_bid_get_rounding)(void) {
+int SILK_RT_PREFIX(__silkrt_bid_get_rounding)(void) {
   return silk_bid_round_mode;
 }
 

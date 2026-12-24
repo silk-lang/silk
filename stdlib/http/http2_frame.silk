@@ -1,0 +1,375 @@
+// HTTP/2 frame encoding, parsing and standard payload extraction (RFC 9113).
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.io.reader as reader { Reader }
+import std.io.writer as writer { Writer }
+import std.io.error { IoError }
+import std.encoding.endian
+import std.text
+test import std.testing { testAlloc, expectOk, expectSome, expectEqual, expectStrEqual, expectTrue }
+
+pub const PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const DATA: u8 = 0
+pub const HEADERS: u8 = 1
+pub const PRIORITY: u8 = 2
+pub const RST_STREAM: u8 = 3
+pub const SETTINGS: u8 = 4
+pub const PUSH_PROMISE: u8 = 5
+pub const PING: u8 = 6
+pub const GOAWAY: u8 = 7
+pub const WINDOW_UPDATE: u8 = 8
+pub const CONTINUATION: u8 = 9
+
+pub enum Http2Error {
+  InvalidRequest, FrameSize, Protocol, Compression, InvalidHeader, HeaderTooLarge,
+  BodyTooLarge, LengthMismatch, Limit, Reset, GoAway, IoFailed, Timeout, OutOfMemory,
+  StreamClosed, FlowControl, NotStarted,
+}
+
+pub struct FrameHeader {
+  pub length: usize,
+  pub kind: u8,
+  pub flags: u8,
+  pub stream: u32,
+}
+
+impl FrameHeader {
+  /// Parse exactly nine bytes. The caller checks negotiated limits before reading the payload.
+  pub fn parse(input: &[u8]) -> Result<Self, Http2Error> {
+    if (input.len != 9) return .Err(.FrameSize)
+      var length = @cast<usize>(endian.readU32Be(input, 0) >> 8)
+    var h: FrameHeader = { length, input[3], input[4], endian.readU32Be(input, 5) & 0x7fffffffu32 }
+    return .Ok(h)
+  }
+
+  pub fn write(self: &Self, dst: &mut [u8]) -> Result<bool, Http2Error> {
+    if (dst.len < 9 || self.length > 0xffffff) return .Err(.FrameSize)
+      if (self.stream > 0x7fffffffu32) return .Err(.Protocol)
+      endian.writeU32Be(dst, 0, @cast<u32>(self.length) << 8)
+    dst[3] = self.kind
+    dst[4] = self.flags
+    endian.writeU32Be(dst, 5, self.stream)
+    return .Ok(true)
+  }
+}
+
+fn ioError(e: IoError) -> Http2Error {
+  if (e == IoError.TimedOut || e == IoError.WouldBlock) return .Timeout
+    return .IoFailed
+}
+
+fn write(w: &mut dyn Writer, bytes: &[u8]) -> Result<bool, Http2Error> {
+  return match writer.writeAll(w, bytes) {
+    .Ok(_) => .Ok(true), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+fn read(r: &mut dyn Reader, bytes: []u8) -> Result<bool, Http2Error> {
+  return match reader.readExact(r, bytes) {
+    .Ok(_) => .Ok(true), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+pub fn finishWrite(w: &mut dyn Writer) -> Result<bool, Http2Error> {
+  return match w.flush() {
+    .Ok(ok) => ok ? .Ok(true) : .Err(Http2Error.IoFailed), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+/// Write complete frames built in memory and flush the writer.
+pub fn writeFrames(w: &mut dyn Writer, bytes: &[u8]) -> Result<bool, Http2Error> {
+  try write(w, bytes)
+  return finishWrite(w)
+}
+
+/// Write some of the bytes and report how many. Used by writers that resume after a timeout.
+pub fn writeSome(w: &mut dyn Writer, bytes: &[u8]) -> Result<usize, Http2Error> {
+  return match w.writeBytes(bytes) {
+    .Ok(n) => n != 0 ? .Ok(n) : .Err(Http2Error.IoFailed), .Err(e) => .Err(ioError(e)),
+  }
+}
+
+fn put(dst: &mut [u8], h: FrameHeader, payload: &[u8]) -> Result<bool, Http2Error> {
+  try h.write(dst)
+  if (payload.len != 0) {
+    unsafe {
+      _ = @memcpy(@cast<*void>(dst.ptr + 9), @cast<*const void>(payload.ptr), payload.len)
+    }
+  }
+  return .Ok(true)
+}
+
+// The header leaves together with the payload, or with its first 16 KiB. A
+// separate small write costs a system call and can stall behind delayed acknowledgments.
+[[gnu::noinline]]
+fn writeLarge(w: &mut dyn Writer, h: FrameHeader, payload: &[u8]) -> Result<bool, Http2Error> {
+  var bytes: [16393]u8 = {}
+  var n: usize = payload.len < 16384 ? payload.len : 16384usize
+  try put(bytes[..], h, payload[..n])
+  try write(w, bytes[..9 + n])
+  if (n < payload.len) try write(w, payload[n..])
+    return finishWrite(w)
+}
+
+pub fn writeFrame(w: &mut dyn Writer, kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Result<bool, Http2Error> {
+  var h: FrameHeader = { payload.len, kind, flags, stream }
+  if (payload.len > 247) return writeLarge(w, h, payload)
+    var bytes: [256]u8 = {}
+  try put(bytes[..], h, payload)
+  return writeFrames(w, bytes[..9 + payload.len])
+}
+
+fn stored(result: Result<bool, AllocError>) -> Result<bool, Http2Error> {
+  return match result { .Ok(_) => .Ok(true), .Err(_) => .Err(Http2Error.OutOfMemory), }
+}
+
+/// Append one frame to a buffer.
+pub fn appendFrame(out: &mut ByteBuf, kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Result<bool, Http2Error> {
+  if (payload.len > 0xffffff) return .Err(.FrameSize)
+    if (stream > 0x7fffffffu32) return .Err(.Protocol)
+    var start = out.len()
+  unsafe {
+    try stored(out.extendUninitialized(payload.len + 9))
+    var dst = out.asMutBytes()[start..]
+    endian.writeU64Be(dst, 0, (@cast<u64>(payload.len) << 40) | (@cast<u64>(kind) << 32) |
+      (@cast<u64>(flags) << 24) | @cast<u64>(stream >> 8))
+    dst[8] = @cast<u8>(stream & 255)
+    if (payload.len != 0) {
+      _ = @memcpy(@cast<*void>(dst.ptr + 9), @cast<*const void>(payload.ptr), payload.len)
+    }
+  }
+  return .Ok(true)
+}
+
+const FIRST_INPUT: usize = 4096
+const FULL_FRAME: usize = 16393
+const MAX_INPUT: usize = 4 * FULL_FRAME
+const MAX_UNREAD: usize = 1048576
+
+/// Read-ahead for frames of at most 16 KiB, so that one read can deliver many.
+/// The storage starts small and grows to four full frames while reads fill it.
+/// It grows further only while complete frames stay unread, up to 1 MiB of them.
+pub owned struct FrameBuffer {
+  _a: AllocRef,
+  _bytes: ByteBuf,
+  _pos: usize,
+  _end: usize,
+  // Consumed bytes that kept() still returns.
+  _keptAt: usize,
+  _keptLen: usize,
+}
+
+impl FrameBuffer {
+  pub fn new(a: AllocRef) -> Self {
+    var b: FrameBuffer = { a, ByteBuf.new(a), 0, 0, 0, 0 }
+    return b
+  }
+
+  /// Unread bytes. Only frames that next() reports are known to be complete.
+  [[gnu::always_inline]]
+  pub fn unread(self: &Self) -> &[u8] { return self._bytes.asBytes()[self._pos..self._end] }
+
+  /// Header of the next frame once it is buffered in full. The payload starts
+  /// nine bytes into unread(). Call skip after processing it.
+  [[gnu::always_inline]]
+  pub fn next(self: &Self) -> Result<Option<FrameHeader>, Http2Error> { return self.after(0) }
+
+  /// Like next, but ignore this many unread bytes in front.
+  [[gnu::always_inline]]
+  pub fn after(self: &Self, skipped: usize) -> Result<Option<FrameHeader>, Http2Error> {
+    var n = self._end - self._pos
+    if (n < 9 || n - 9 < skipped) return .Ok(.None)
+      n -= skipped
+    var start = self._pos + skipped
+    var bytes = self._bytes.asBytes()
+    var word = endian.readU64Be(bytes, start)
+    var h: FrameHeader = {
+      @cast<usize>(word >> 40), @cast<u8>((word >> 32) & 255), @cast<u8>((word >> 24) & 255),
+      (@cast<u32>(word & 0x7fffff) << 8) | @cast<u32>(bytes[start + 8])
+    }
+    if (h.length > 16384) return .Err(.FrameSize)
+      if (n - 9 < h.length) return .Ok(.None)
+      return .Ok(.Some(h))
+  }
+
+  /// Let kept() return this part of unread() after skip, until the next call.
+  [[gnu::always_inline]]
+  pub fn keep(self: &mut Self, start: usize, count: usize) {
+    self._keptAt = self._pos + start
+    self._keptLen = count
+  }
+
+  [[gnu::always_inline]]
+  pub fn kept(self: &Self) -> &[u8] { return self._bytes.asBytes()[self._keptAt..self._keptAt + self._keptLen] }
+
+  [[gnu::always_inline]]
+  pub fn skip(self: &mut Self, count: usize) {
+    self._pos = count < self._end - self._pos ? self._pos + count : self._end
+  }
+
+  [[gnu::always_inline]]
+  pub fn hasRoom(self: &Self) -> bool { return self._end - self._pos < MAX_UNREAD }
+
+  /// Perform one read if there is room. Keeps all unread bytes, also after an error.
+  pub fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> {
+    if (!self.hasRoom()) return .Ok(true)
+      try self.compact()
+    var n = match r.readBytes(self.room()) {
+      .Ok(n) => n, .Err(e) => { return .Err(ioError(e)) },
+    }
+    return self.commit(n)
+  }
+
+  /// Make room for one read. This may move the unread and the kept bytes.
+  [[gnu::always_inline]]
+  pub fn compact(self: &mut Self) -> Result<bool, Http2Error> {
+    var size = self._bytes.len()
+    if (self._pos == self._end && self._keptLen == 0 && self._end < size && size <= MAX_INPUT) {
+      self._pos = 0
+      self._end = 0
+      self._keptAt = 0
+      return .Ok(true)
+    }
+    return self.arrange(size)
+  }
+
+  [[gnu::noinline]]
+  fn arrange(self: &mut Self, size: usize) -> Result<bool, Http2Error> {
+    if (!self.hasRoom()) return .Ok(true)
+      var full = self._end == size
+    var first = self._keptLen != 0 ? self._keptAt : self._pos
+    var rest = self._end - first
+    if (rest == 0) {
+      self._pos = 0
+      self._end = 0
+      self._keptAt = 0
+      if (size > MAX_INPUT) {
+        self._bytes = ByteBuf.new(self._a)
+        size = 0
+      }
+    } else if (first >= rest && size - self._end < 2 * FULL_FRAME) {
+      // Moving at most as much as was consumed costs at most one move per
+      // byte and bounds the storage by a small multiple of the unread bytes.
+      var bytes = self._bytes.asMutBytes()
+      unsafe {
+        _ = @memmove(@cast<*void>(bytes.ptr), @cast<*const void>(bytes.ptr + first), rest)
+      }
+      self._pos -= first
+      self._end = rest
+      self._keptAt = 0
+    }
+    if (self._end == size || (full && size < MAX_INPUT)) return self.grow()
+      return .Ok(true)
+  }
+
+  fn grow(self: &mut Self) -> Result<bool, Http2Error> {
+    var size = self._bytes.len()
+    var more = size == 0 ? FIRST_INPUT : size
+    if (size < MAX_INPUT && size + more + FULL_FRAME > MAX_INPUT) more = MAX_INPUT - size
+      if (size >= MAX_INPUT && self._bytes.cap() > size) more = self._bytes.cap() - size
+      try stored(self._bytes.reserve(more))
+    // Only bytes up to _end, all written by the reader, are ever read.
+    unsafe { try stored(self._bytes.extendUninitialized(more)) }
+    return .Ok(true)
+  }
+
+  /// Where the next read puts its bytes. commit adds them to the unread ones.
+  /// Empty while 1 MiB is unread.
+  [[gnu::always_inline]]
+  pub fn room(self: &mut Self) -> &mut [u8] {
+    var unread = self._end - self._pos
+    var space = self._bytes.len() - self._end
+    if (space > MAX_UNREAD - unread) space = MAX_UNREAD - unread
+      if (space >= 2 * FULL_FRAME) {
+      // Large bodies come in full frames. End the read where one ends, so
+      // that no part of the next one has to be moved.
+      var whole = unread < 9 ? FULL_FRAME : 9 + @cast<usize>(endian.readU32Be(self._bytes.asBytes(), self._pos) >> 8)
+      var rest = unread != 0 ? whole - unread : 0usize
+      if (unread <= whole && rest < space) space = rest + (space - rest) / FULL_FRAME * FULL_FRAME
+    }
+    return self._bytes.asMutBytes()[self._end..self._end + space]
+  }
+
+  [[gnu::always_inline]]
+  pub fn commit(self: &mut Self, count: usize) -> Result<bool, Http2Error> {
+    if (count == 0 || count > self._bytes.len() - self._end) return .Err(.IoFailed)
+      self._end += count
+    return .Ok(true)
+  }
+}
+
+pub fn readFrame(r: &mut dyn Reader, dst: []u8) -> Result<FrameHeader, Http2Error> {
+  var bytes: [9]u8 = {}
+  try read(r, bytes[..])
+  var h = try FrameHeader.parse(bytes[..])
+  if (h.length > dst.len) return .Err(.FrameSize)
+    try read(r, dst[..h.length])
+  return .Ok(h)
+}
+
+// Account for padding in flow control, but exclude it and optional priority from the content.
+[[gnu::always_inline]]
+pub fn content(h: FrameHeader, bytes: &[u8]) -> Result<str, Http2Error> {
+  var start: usize = 0
+  var end = bytes.len
+  if (h.kind != CONTINUATION && (h.flags & 8) != 0) {
+    if (end == 0 || @cast<usize>(bytes[0]) >= end) return .Err(.Protocol)
+      start++
+    end -= @cast<usize>(bytes[0])
+  }
+  if (h.kind == HEADERS && (h.flags & 32) != 0) {
+    if (end - start < 5) return .Err(.FrameSize)
+      if ((endian.readU32Be(bytes, start) & 0x7fffffffu32) == h.stream) return .Err(.Protocol)
+      start += 5
+  }
+  return .Ok(bytes[start..end])
+}
+
+pub fn writePreface(w: &mut dyn Writer) -> Result<bool, Http2Error> {
+  return write(w, PREFACE)
+}
+
+pub fn readPreface(r: &mut dyn Reader) -> Result<bool, Http2Error> {
+  var bytes: [24]u8 = {}
+  try read(r, bytes[..])
+  if (!text.eq(bytes[..], PREFACE)) return .Err(.Protocol)
+    return .Ok(true)
+}
+
+test "HTTP/2 input read ahead stays bounded and keeps the borrowed payload" {
+  var a = testAlloc()
+  // Frames of different lengths and contents, sent over and over.
+  var frames = ByteBuf.new(a)
+  for (var n: usize = 0; n < 5; n++) {
+    var body = ByteBuf.new(a)
+    expectOk(body.pushRepeated(@cast<u8>(97 + n), 16384 - 1500 * n))
+    expectOk(appendFrame(&mut frames, DATA, 0, 1, body.asBytes()))
+  }
+  var input = FrameBuffer.new(a)
+  var fed: usize = 0
+  var pos: usize = 0
+  var storage: usize = 0
+  while (fed < 8388608) {
+    // The peer sends more than is taken, one frame at a time.
+    while (input.hasRoom()) {
+      expectOk(input.compact())
+      var room = input.room()
+      var start = fed % frames.len()
+      var count = frames.len() - start < room.len ? frames.len() - start : room.len
+      unsafe {
+        _ = @memcpy(@cast<*void>(room.ptr), @cast<*const void>(frames.asBytes().ptr + start), count)
+      }
+      expectOk(input.commit(count))
+      fed += count
+      expectStrEqual(input.kept(), frames.asStr()[pos - input.kept().len..pos])
+    }
+    expectEqual(input.unread().len, MAX_UNREAD)
+    if (input._bytes.cap() > storage) storage = input._bytes.cap()
+      var h = expectSome(expectOk(input.next()))
+    pos = pos % frames.len() + 9 + h.length
+    input.keep(9, h.length)
+    input.skip(9 + h.length)
+  }
+  expectTrue(storage <= 4 * MAX_UNREAD)
+}

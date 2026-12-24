@@ -1,0 +1,322 @@
+// Buffered WebSocket client. Keep the same read buffer across the upgrade
+// and every subsequent frame, including automatic control responses.
+import std.http as http { HttpError }
+import std.http.head as head
+import std.http.websocket as ws { Receiver, Sender, Role }
+pub import std.http.websocket { Opcode, Frame, WebSocketError }
+// Input and Output must be visible when instantiating the generic stream adapters.
+pub import std.io.buffered { Duplex, Input, Output }
+import std.mem.allocator { AllocRef }
+pub import std.net { TcpStream }
+import std.io { Reader, Writer, IoError, ByteBufWriter }
+import std.collections { ByteBuf }
+test import std.testing { testAlloc, expectEqual, expectStrEq, expectOk, expectErr }
+
+pub enum ConnectError {
+  Http(HttpError),
+  Upgrade(WebSocketError),
+}
+
+pub struct Buffers<'a> {
+  pub input: &'a mut [u8],
+  pub output: &'a mut [u8],
+  pub message: &'a mut [u8],
+}
+
+/// An open connection in either role. std.http.websocket_server accepts one.
+pub owned struct Session<'a, T> {
+  _stream: T,
+  _io: Duplex<'a>,
+  _rx: Receiver<'a>,
+  _tx: Sender,
+  _selected: Option<usize>,
+  _queued: bool,
+  _sentClose: bool,
+  _closed: bool,
+}
+
+/// Perform just the opening exchange on an existing stream. Continue reading
+/// with the same Duplex so buffered bytes of the first frame stay available.
+pub fn upgrade<'a, T>(io: &mut Duplex<'a>, stream: &mut T, host: str, target: str,
+  offered: &[str]) -> Result<Option<usize>, WebSocketError> {
+  var key: ws.ClientKey = {}
+  {
+    var w = io.writer(stream)
+    key = try ws.writeClientUpgradeWithProtocols(&mut w, host, target, offered)
+  }
+  {
+    var scratch: [32768]u8 = {}
+    var r = io.reader(stream)
+    var reply = try ws.readUpgrade(&mut r, Role.Client, scratch[..])
+    return ws.verifyServerProtocol(&reply, &key, offered)
+  }
+}
+
+impl<'a, T> Session<'a, T> {
+  /// Continue a connection after its opening exchange. Pass the Duplex that
+  /// read the upgrade, since it may already hold the first frames.
+  pub fn resume(role: Role, stream: T, io: Duplex<'a>, message: &'a mut [u8]) -> Self {
+    var session: Session<'a, T> = {
+      stream, io, Receiver.new(role, message), Sender.new(role), Option<usize>.None, false, false, false
+    }
+    return session
+  }
+
+  /// Index into the original offered list. None means no selection.
+  pub fn selected(self: &Self) -> Option<usize> { return self._selected }
+
+  pub fn payload(self: &Self) -> &[u8] { return self._rx.payload() }
+
+  /// The transport, for its timeouts and address. Reading or writing through it
+  /// breaks the framing.
+  pub fn stream(self: &mut Self) -> &mut T { return &mut self._stream }
+
+  /// Send one message, splitting text and binary data at maxPayload bytes.
+  /// For a control frame, pass its entire payload (up to 125 bytes).
+  pub fn send(self: &mut Self, op: Opcode, data: &[u8], maxPayload: usize) -> Result<bool, WebSocketError> {
+    try self.queue(op, data, maxPayload)
+    return self.flush()
+  }
+
+  /// Like send, but leave the frames in the output buffer while they fit. The
+  /// next flush, send, automatic reply or read that has to wait sends them.
+  pub fn queue(self: &mut Self, op: Opcode, data: &[u8], maxPayload: usize) -> Result<bool, WebSocketError> {
+    if (self._closed || self._sentClose) return .Err(.Closed)
+      self._closed = true
+    self._queued = true
+    try self._tx.queue(&mut self._io, &mut self._stream, op, data, maxPayload)
+    self._sentClose = op == Opcode.Close
+    self._closed = false
+    return .Ok(true)
+  }
+
+  /// Queue the payload of the latest event as a new message without copying it out.
+  pub fn echo(self: &mut Self, op: Opcode, maxPayload: usize) -> Result<bool, WebSocketError> {
+    if (self._closed || self._sentClose) return .Err(.Closed)
+      return self.reply(op, maxPayload)
+  }
+
+  // A Pong may still follow our Close.
+  fn reply(self: &mut Self, op: Opcode, maxPayload: usize) -> Result<bool, WebSocketError> {
+    self._closed = true
+    self._queued = true
+    try self._tx.queue(&mut self._io, &mut self._stream, op, self._rx.payload(), maxPayload)
+    if (op == Opcode.Close) self._sentClose = true
+      self._closed = false
+    return .Ok(true)
+  }
+
+  /// Send everything queued.
+  pub fn flush(self: &mut Self) -> Result<bool, WebSocketError> {
+    if (self._closed) return .Err(.Closed)
+      if (!self._queued) return .Ok(true)
+      self._closed = true
+    try self._tx.flush(&mut self._io, &mut self._stream)
+    self._queued = false
+    self._closed = false
+    return .Ok(true)
+  }
+
+  // Our Close and what precedes it may still be queued. The peer has closed,
+  // so it may not take them any more.
+  fn leave(self: &mut Self) -> Result<bool, WebSocketError> {
+    if (!self._sentClose) try self.reply(Opcode.Close, 125)
+      return self.flush()
+  }
+
+  /// Replies automatically to Ping and Close. Read payload() before advancing.
+  /// A Close of the peer is returned even if the reply cannot be sent.
+  pub fn next(self: &mut Self) -> Result<Frame, WebSocketError> {
+    if (self._closed) return .Err(.Closed)
+      self._closed = true
+    var ready = try self._rx.buffered(&mut self._io)
+    var event = match ready {
+      .Some(frame) => frame,
+      .None => {
+        self._closed = false
+        try self.flush()
+        self._closed = true
+        try self._rx.receive(&mut self._io, &mut self._stream)
+      },
+    }
+    var op = event.opcode
+    self._closed = false
+    if (op == Opcode.Ping) {
+      try self.reply(Opcode.Pong, 125)
+      try self.flush()
+    } else if (op == Opcode.Close) {
+      _ = self.leave()
+      self._closed = true
+    }
+    return .Ok(event)
+  }
+}
+
+/// Custom transport factory. For wss, the connector must verify the peer and host.
+pub fn connectWith<'a, T>(a: AllocRef, address: str, timeoutMs: i32, offered: &[str],
+  buffers: Buffers<'a>, secure: bool,
+  dial: *fn(str, u16, i32) -> Result<T, HttpError>) -> Result<Session<'a, T>, ConnectError> {
+  var u = match http.validateRequest("GET", address, "", secure ? "wss" : "ws") {
+    .Ok(value) => value,
+    .Err(e) => { return .Err(.Http(e)) },
+  }
+  match u.fragment {
+    .Some(_) => { return .Err(.Http(.InvalidUrl)) },
+    .None => {},
+  }
+  var port: u16 = match u.port { .Some(p) => p, .None => secure ? 443 : 80, }
+  if (port == 0) return .Err(.Http(.InvalidUrl))
+    var target = match http.originForm(a, &u) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(.Http(.OutOfMemory)) },
+  }
+  if (!head.validTarget(target.asStr()) || u.authority.len > 512 || target.asStr().len > 16384) {
+    return .Err(.Upgrade(.InvalidHandshake))
+  }
+  match ws.checkProtocols(offered) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Upgrade(e)) },
+  }
+  var stream = match dial(u.host, port, timeoutMs) {
+    .Ok(s) => s,
+    .Err(e) => { return .Err(.Http(e)) },
+  }
+  var session = Session<'a, T>.resume(Role.Client, stream, Duplex.new(buffers.input, buffers.output), buffers.message)
+  session._selected = match upgrade(&mut session._io, &mut session._stream, u.authority, target.asStr(), offered) {
+    .Ok(index) => index,
+    .Err(e) => { return .Err(.Upgrade(e)) },
+  }
+  return .Ok(session)
+}
+
+pub fn connect<'a>(a: AllocRef, address: str, timeoutMs: i32, offered: &[str],
+  buffers: Buffers<'a>) -> Result<Session<'a, TcpStream>, ConnectError> {
+  return connectWith(a, address, timeoutMs, offered, buffers, false, http.dialExclusive)
+}
+
+// A peer that delivers the 101 response and all three frames in one read.
+static if (Build.isTest) {
+  owned struct Peer { sent: ByteBuf, answered: bool, pos: usize, gone: bool }
+
+  impl Writer for Peer {
+    fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+      if (self.gone) return .Err(.BrokenPipe)
+        match self.sent.pushBytes(data) {
+        .Ok(_) => { return .Ok(data.len) },
+        .Err(_) => { return .Err(.AllocFailed) },
+      }
+    }
+    fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+  }
+
+  impl Reader for Peer {
+    fn readBytes(self: &mut Self, dst: []u8) -> Result<usize, IoError> {
+      if (self.answered) {
+        var bytes = self.sent.asStr()[self.pos..]
+        var n = bytes.len < dst.len ? bytes.len : dst.len
+        for (var i: usize = 0; i < n; i++) dst[i] = bytes[i]
+          self.pos += n
+        return .Ok(n)
+      }
+      self.answered = true
+      var wire = ByteBuf.new(testAlloc())
+      {
+        var h = expectOk(head.parseRequest(self.sent.asStr()))
+        expectStrEq(h.target, "/?v=3", "origin form")
+        var w = ByteBufWriter.new(&mut wire)
+        expectOk(ws.writeServerUpgradeWithProtocol(&mut w, &h, "chat"))
+        expectOk(ws.writeFrame(&mut w, Role.Server, Opcode.Ping, "p"))
+        expectOk(ws.writeFrame(&mut w, Role.Server, Opcode.Text, "ok"))
+        expectOk(ws.writeFrame(&mut w, Role.Server, Opcode.Close, "\x03\xe8"))
+      }
+      self.sent.clear()
+      var bytes = wire.asStr()
+      if (bytes.len > dst.len) return .Err(.SystemError)
+        for (var i: usize = 0; i < bytes.len; i++) dst[i] = bytes[i]
+        return .Ok(bytes.len)
+    }
+  }
+
+  fn peer(host: str, port: u16, timeoutMs: i32) -> Result<Peer, HttpError> {
+    var value: Peer = { ByteBuf.new(testAlloc()), false, 0, false }
+    return .Ok(value)
+  }
+}
+
+test "WebSocket client preserves upgrade read-ahead and echoes ping and close" {
+  var input: [512]u8 = {}
+  var output: [13]u8 = {}
+  var message: [2]u8 = {}
+  var protocols: [2]str = { "groups", "chat" }
+  var buffers: Buffers = { input[..], output[..], message[..] }
+  var client = expectOk(connectWith(testAlloc(), "ws://example.org?v=3", 1000, protocols[..], buffers, false, peer))
+  expectEqual(client.selected(), Option<usize>.Some(1))
+  expectEqual(expectOk(client.next()).opcode, Opcode.Ping)
+  expectEqual(expectOk(client.next()).opcode, Opcode.Text)
+  expectStrEq(client.payload(), "ok", "message")
+  expectOk(client.send(Opcode.Binary, "abc", 2))
+  expectEqual(expectOk(client.next()).opcode, Opcode.Close)
+  expectEqual(expectErr(client.send(Opcode.Text, "no", 2)), WebSocketError.Closed)
+  expectEqual(expectErr(client.next()), WebSocketError.Closed)
+  var storage: [3]u8 = {}
+  var rx = Receiver.new(Role.Server, storage[..])
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Pong)
+  expectStrEq(rx.payload(), "p", "pong")
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Binary)
+  expectStrEq(rx.payload(), "abc", "fragmented reply")
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Close)
+  expectStrEq(rx.payload(), "\x03\xe8", "close echo")
+}
+
+test "WebSocket client sends queued messages although the peer's Close is already buffered" {
+  var input: [512]u8 = {}
+  var output: [512]u8 = {}
+  var message: [2]u8 = {}
+  var protocols: [1]str = { "chat" }
+  var buffers: Buffers = { input[..], output[..], message[..] }
+  var client = expectOk(connectWith(testAlloc(), "ws://example.org?v=3", 1000, protocols[..], buffers, false, peer))
+  expectEqual(expectOk(client.next()).opcode, Opcode.Ping)
+  expectEqual(expectOk(client.next()).opcode, Opcode.Text)
+  expectOk(client.queue(Opcode.Text, "last", 125))
+  expectOk(client.queue(Opcode.Close, "\x03\xe8", 125))
+  expectEqual(expectOk(client.next()).opcode, Opcode.Close)
+  var storage: [4]u8 = {}
+  var rx = Receiver.new(Role.Server, storage[..])
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Pong)
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Text)
+  expectStrEq(rx.payload(), "last", "queued message")
+  expectEqual(expectOk(rx.next(&mut client._stream)).opcode, Opcode.Close)
+}
+
+test "WebSocket client reports the peer's Close although nothing can be sent any more" {
+  var protocols: [1]str = { "chat" }
+  // The session answers by itself, or the application has queued its own Close.
+  for (var i = 0; i < 2; i++) {
+    var input: [512]u8 = {}
+    var output: [512]u8 = {}
+    var message: [2]u8 = {}
+    var buffers: Buffers = { input[..], output[..], message[..] }
+    var client = expectOk(connectWith(testAlloc(), "ws://example.org?v=3", 1000, protocols[..], buffers, false, peer))
+    expectEqual(expectOk(client.next()).opcode, Opcode.Ping)
+    expectEqual(expectOk(client.next()).opcode, Opcode.Text)
+    client._stream.gone = true
+    if (i == 1) expectOk(client.queue(Opcode.Close, "\x03\xe9", 125))
+      expectEqual(expectOk(client.next()).opcode, Opcode.Close)
+    expectStrEq(client.payload(), "\x03\xe8", "close code")
+    expectEqual(expectErr(client.next()), WebSocketError.Closed)
+  }
+}
+
+test "WebSocket rejects fragments, credentials and secure URLs on the plaintext connector" {
+  var input: [1]u8 = {}
+  var output: [1]u8 = {}
+  var message: [1]u8 = {}
+  var names: [1]str = {}
+  var urls: [3]str = { "ws://localhost/#", "ws://u@localhost/", "wss://localhost/" }
+  for (var i: usize = 0; i < 3; i++) {
+    var buffers: Buffers = { input[..], output[..], message[..] }
+    var err = expectErr(connect(testAlloc(), urls[i], 1000, names[..0], buffers))
+    var want = i == 2 ? HttpError.Unsupported : HttpError.InvalidUrl
+    expectEqual(err, ConnectError.Http(want))
+  }
+}

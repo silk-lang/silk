@@ -1,0 +1,2538 @@
+//! Constant/symbol/switch/loop hoisting, liveness bitmasks, cold-call save masks, and F11a
+//! 7-tier hot-scalar-first x86-64 stack frame layout (`backend.x86_frame`).
+import backend.ssa_function {
+  Binary,
+  Block,
+  BlockExit,
+  Cast,
+  Constant,
+  ConstantForm,
+  Definition,
+  Edge,
+  Instruction,
+  Kind,
+  Operation,
+  OptLevel,
+  Slot,
+  SsaFunction,
+  Value,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.x86_frame.types {
+  BackEdge,
+  ColdCall,
+  FramePlan,
+  I32_MAX,
+  I32_MIN,
+  Interval,
+  PlanState,
+  Range,
+  ReusableSlot,
+  SwitchShape,
+  SwitchSigGroup,
+  U64_MAX,
+  USIZE_MAX,
+  ValSlot,
+  alignUp,
+  fillMaxUsize,
+  fillVec,
+  fillZeroU64,
+  fillZeroU8,
+  fillZeroUsize,
+  hasPointInRange,
+  heapSortByStart,
+  maxU64,
+  rangesFree,
+  regNone, sysvCallerHint,
+  switchTableShape,
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+fn sliceU64(pool: &[u64], start: usize, count: usize) -> &[u64] {
+  if (count == 0usize) {
+    var empty: &[u64] = { .ptr = nullptr, .len = 0 }
+    return empty
+  }
+  return pool[start..start + count]
+}
+
+fn valSlotLess(a: ValSlot, b: ValSlot) -> bool {
+  if (a.freeAfter != b.freeAfter) { return a.freeAfter < b.freeAfter }
+  return a.rbpOffset > b.rbpOffset
+}
+
+fn valHeapSiftDown(heap: &mut Vec<ValSlot>, rootStart: usize) {
+  const items = heap.asMutSlice()
+  const n = items.len
+  var root = rootStart
+  while (root * 2 + 1usize < n) {
+    const left = root * 2 + 1usize
+    const right = left + 1usize
+    var smallest = root
+    if (valSlotLess(items[left], items[smallest])) {
+      smallest = left
+    }
+    if (right < n && valSlotLess(items[right], items[smallest])) {
+      smallest = right
+    }
+    if (smallest == root) { return }
+    const tmp = items[root]
+    items[root] = items[smallest]
+    items[smallest] = tmp
+    root = smallest
+  }
+}
+
+fn valHeapSiftUp(heap: &mut Vec<ValSlot>, childStart: usize) {
+  const items = heap.asMutSlice()
+  var child = childStart
+  while (child > 0usize) {
+    const parent = (child - 1usize) / 2
+    if (!valSlotLess(items[child], items[parent])) { return }
+    const tmp = items[child]
+    items[child] = items[parent]
+    items[parent] = tmp
+    child = parent
+  }
+}
+
+fn allocFromValHeap(heap: &mut Vec<ValSlot>, sz: u64, align: u64, iv: Interval, usedBytes: &mut u64) -> Result<i32, AllocError> {
+  const len = heap.len()
+  if (len > 0usize) {
+    const top = heap.asMutSlice()
+    if (top[0usize].freeAfter + 1usize < iv.start) {
+      const off = top[0usize].rbpOffset
+      top[0usize].freeAfter = iv.end
+      valHeapSiftDown(heap, 0usize)
+      return .Ok(off)
+    }
+  }
+  *usedBytes = alignUp(*usedBytes + sz, align)
+  const off = 0 - @cast<i32>(*usedBytes)
+  try heap.push(ValSlot { .freeAfter = iv.end, .rbpOffset = off })
+  const last = heap.len() - 1usize
+  valHeapSiftUp(heap, last)
+  return .Ok(off)
+}
+
+fn allocMarkedSlotTier(
+  alloc: AllocRef,
+  slotsPool: &[Slot],
+  markedOrder: &mut Vec<usize>,
+  slotIvSlice: &[Interval],
+  slotOffsets: &mut Vec<i32>,
+  usedBytes: &mut u64,
+) -> Result<bool, AllocError> {
+  if (markedOrder.len() == 0usize) { return .Ok(true) }
+  heapSortByStart(markedOrder, slotIvSlice)
+  const slotOffMut = slotOffsets.asMutSlice()
+  const orderSlice = markedOrder.asSlice()
+  var slotPool = Vec<ReusableSlot>.new(alloc)
+  var k = 0usize
+  while (k < orderSlice.len) {
+    const idx = orderSlice[k]
+    const slot = &slotsPool[idx]
+    const sz = (slot.size == 0) ? (8) : (slot.size)
+    const align = maxU64(8, slot.alignment)
+    const iv = slotIvSlice[idx]
+    const pool = slotPool.asMutSlice()
+    var best = ~0usize
+    var bestSize = ~0u64
+    var pIdx = 0usize
+    while (pIdx < pool.len) {
+      if (pool[pIdx].freeAfter + 1usize < iv.start && pool[pIdx].size >= sz && pool[pIdx].align >= align && pool[pIdx].size < bestSize) {
+        best = pIdx
+        bestSize = pool[pIdx].size
+      }
+      pIdx = pIdx + 1usize
+    }
+    if (best != ~0usize) {
+      slotOffMut[idx] = pool[best].rbpOffset
+      pool[best].freeAfter = iv.end
+    } else {
+      *usedBytes = alignUp(*usedBytes + sz, align)
+      const off = 0 - @cast<i32>(*usedBytes)
+      slotOffMut[idx] = off
+      try slotPool.push(ReusableSlot { .rbpOffset = off, .size = sz, .align = align, .freeAfter = iv.end })
+    }
+    k = k + 1usize
+  }
+  return .Ok(true)
+}
+
+fn allocSpilledValTier(
+  liveVals: &mut Vec<usize>,
+  valSizeSlice: &[usize],
+  valIvSlice: &[Interval],
+  valueOffsets: &mut Vec<i32>,
+  heap8: &mut Vec<ValSlot>,
+  heap16: &mut Vec<ValSlot>,
+  widePool: &mut Vec<ReusableSlot>,
+  usedBytes: &mut u64,
+  allowReuse: bool,
+) -> Result<bool, AllocError> {
+  if (liveVals.len() == 0usize) { return .Ok(true) }
+  heapSortByStart(liveVals, valIvSlice)
+  const valOffMut = valueOffsets.asMutSlice()
+  const lvSlice = liveVals.asSlice()
+  var k = 0usize
+  while (k < lvSlice.len) {
+    const idx = lvSlice[k]
+    const sz = @cast<u64>(valSizeSlice[idx])
+    const iv = valIvSlice[idx]
+    if (!allowReuse) {
+      const align: u64 = (sz >= 16) ? (16) : (8)
+      *usedBytes = alignUp(*usedBytes + sz, align)
+      valOffMut[idx] = 0 - @cast<i32>(*usedBytes)
+    } else if (sz == 8) {
+      valOffMut[idx] = try allocFromValHeap(heap8, 8, 8, iv, usedBytes)
+    } else if (sz == 16) {
+      valOffMut[idx] = try allocFromValHeap(heap16, 16, 16, iv, usedBytes)
+    } else {
+      const align: u64 = 16
+      const pool = widePool.asMutSlice()
+      var reused = ~0usize
+      var pIdx = 0usize
+      while (pIdx < pool.len) {
+        if (pool[pIdx].freeAfter + 1usize < iv.start && pool[pIdx].size == sz && pool[pIdx].align >= align) {
+          reused = pIdx
+          break
+        }
+        pIdx = pIdx + 1usize
+      }
+      if (reused != ~0usize) {
+        valOffMut[idx] = pool[reused].rbpOffset
+        pool[reused].freeAfter = iv.end
+      } else {
+        *usedBytes = alignUp(*usedBytes + sz, align)
+        const off = 0 - @cast<i32>(*usedBytes)
+        valOffMut[idx] = off
+        try widePool.push(ReusableSlot { .rbpOffset = off, .size = sz, .align = align, .freeAfter = iv.end })
+      }
+    }
+    k = k + 1usize
+  }
+  return .Ok(true)
+}
+
+fn selectHoistedSwitchBlock(
+  alloc: AllocRef,
+  function: &SsaFunction,
+  blocksPool: &[Block],
+  instsPool: &[Instruction],
+  opPool: &[u64],
+  valsPool: &[Value],
+  order: &[usize],
+  visited: &[u8],
+  cold: &[u8],
+  inLoop: &[u8],
+  valRegs: &[u8],
+) -> Result<usize, AllocError> {
+  const noVal = ~0u64
+  var eligibleCount = 0usize
+  var rank = 0usize
+  while (rank < order.len) {
+    const b = order[rank]
+    if (visited[b] != 0 && switchTableShape(function, b).eligible) {
+      eligibleCount = eligibleCount + 1usize
+    }
+    rank = rank + 1usize
+  }
+  if (eligibleCount == 0usize) { return .Ok(~0usize) }
+  if (eligibleCount < 16) {
+    var bestBlk = ~0usize
+    var bestDepth: u8 = 0
+    var bestCases = 0usize
+    rank = 0usize
+    while (rank < order.len) {
+      const b = order[rank]
+      if (visited[b] != 0 && cold[b] == 0 && inLoop[b] > 0) {
+        const sh = switchTableShape(function, b)
+        if (sh.eligible) {
+          const better = bestBlk == ~0usize
+            || inLoop[b] > bestDepth
+            || (inLoop[b] == bestDepth && sh.caseCount > bestCases)
+          if (better) {
+            bestBlk = b
+            bestDepth = inLoop[b]
+            bestCases = sh.caseCount
+          }
+        }
+      }
+      rank = rank + 1usize
+    }
+    return .Ok(bestBlk)
+  }
+  var groups = Vec<SwitchSigGroup>.new(alloc)
+  const valueCount = valRegs.len
+  const blockCount = blocksPool.len
+  rank = 0usize
+  while (rank < order.len) {
+    const b = order[rank]
+    if (visited[b] != 0) {
+      const sh = switchTableShape(function, b)
+      if (sh.eligible) {
+        const blk = &blocksPool[b]
+        const edges = blk.edges.asSlice()
+        const swVal = blk.value
+        var constAltVal = noVal
+        var curVal = swVal
+        var curBits = valsPool[@cast<usize>(swVal)].kind.bits
+        var zHops = 0usize
+        while (zHops < 2) {
+          if (curVal == noVal || valsPool[@cast<usize>(curVal)].definition != Definition.InstResult) { break }
+          const prod = valsPool[@cast<usize>(curVal)].owner
+          const pInst = &instsPool[prod]
+          var zextOk = false
+          match pInst.operation {
+            Operation.Cast { operation } => {
+              if (operation == Cast.ZExt) {
+                zextOk = true
+              }
+            },
+            _ => {},
+          }
+          if (zextOk) {
+            if (pInst.operandCount == 0usize) { break }
+            const nVal = opPool[pInst.operandStart]
+            const nk = valsPool[@cast<usize>(nVal)].kind
+            if (nk.isVector() || nk.isFloat() || nk.bits > curBits) { break }
+            constAltVal = nVal
+            curVal = nVal
+            curBits = nk.bits
+          } else {
+            break
+          }
+          zHops = zHops + 1usize
+        }
+        var candSrc: [16]u64 = {
+          noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+          noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+        }
+        var votes: [16]usize = {
+          0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+          0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        }
+        var ei = 1usize
+        while (ei < edges.len) {
+          if (edges[ei].block < blockCount) {
+            const eArgs = edges[ei].arguments.asSlice()
+            const tParams = blocksPool[edges[ei].block].parameters.asSlice()
+            var ai = 0usize
+            while (ai < eArgs.len && ai < tParams.len) {
+              const av = eArgs[ai]
+              const pv = tParams[ai]
+              const isConstSw = av == swVal || (constAltVal != noVal && av == constAltVal)
+              if (!isConstSw && av != noVal && valsPool[@cast<usize>(av)].definition != Definition.Const && pv != noVal) {
+                const pk = valsPool[@cast<usize>(pv)].kind
+                const pIdx = @cast<usize>(pv)
+                const aIdx = @cast<usize>(av)
+                if (!pk.isVector() && !pk.isFloat() && pk.bits <= 64 && pIdx < valueCount && aIdx < valueCount) {
+                  const dr = valRegs[pIdx]
+                  const sr = valRegs[aIdx]
+                  if (dr < 16 && sr < 16 && sr != dr) {
+                    const dru = @cast<usize>(dr)
+                    if (votes[dru] == 0usize) {
+                      candSrc[dru] = av
+                      votes[dru] = 1usize
+                    } else if (candSrc[dru] == av) {
+                      votes[dru] = votes[dru] + 1usize
+                    } else {
+                      votes[dru] = votes[dru] - 1usize
+                    }
+                  }
+                }
+              }
+              ai = ai + 1usize
+            }
+          }
+          ei = ei + 1usize
+        }
+        var freq: [16]usize = {
+          0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+          0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        }
+        ei = 1usize
+        while (ei < edges.len) {
+          if (edges[ei].block < blockCount) {
+            const eArgs = edges[ei].arguments.asSlice()
+            const tParams = blocksPool[edges[ei].block].parameters.asSlice()
+            var ai = 0usize
+            while (ai < eArgs.len && ai < tParams.len) {
+              const av = eArgs[ai]
+              const pv = tParams[ai]
+              if (av != noVal && valsPool[@cast<usize>(av)].definition != Definition.Const && pv != noVal) {
+                const pIdx = @cast<usize>(pv)
+                if (pIdx < valueCount && valRegs[pIdx] < 16) {
+                  const dru = @cast<usize>(valRegs[pIdx])
+                  if (candSrc[dru] == av) {
+                    freq[dru] = freq[dru] + 1usize
+                  }
+                }
+              }
+              ai = ai + 1usize
+            }
+          }
+          ei = ei + 1usize
+        }
+        const spanU = @cast<usize>(sh.span)
+        const minFreq = ((spanU * 3) / 8 > 4) ? ((spanU * 3) / 8) : (4)
+        var hoistedDstMask: u64 = 0
+        var dr = 0usize
+        while (dr < 16) {
+          if (freq[dr] >= minFreq && candSrc[dr] != noVal) {
+            hoistedDstMask = hoistedDstMask | (1u64 << @cast<u64>(dr))
+          }
+          dr = dr + 1usize
+        }
+        var h: u64 = 14695981039346656037u64
+        h = ((h ^ sh.minCase) * 1099511628211)
+        h = ((h ^ sh.span) * 1099511628211)
+        h = ((h ^ @cast<u64>(sh.caseCount)) * 1099511628211)
+        if (edges.len > 0usize) {
+          h = ((h ^ @cast<u64>(edges[0].block)) * 1099511628211)
+        }
+        ei = 1usize
+        while (ei < edges.len) {
+          h = ((h ^ @cast<u64>(edges[ei].block)) * 1099511628211)
+          if (edges[ei].block < blockCount) {
+            const eArgs = edges[ei].arguments.asSlice()
+            const tParams = blocksPool[edges[ei].block].parameters.asSlice()
+            var ai = 0usize
+            while (ai < eArgs.len && ai < tParams.len) {
+              const av = eArgs[ai]
+              const pv = tParams[ai]
+              const isConstSw = av == swVal || (constAltVal != noVal && av == constAltVal)
+              var tag: u64 = 0
+              if (isConstSw) {
+                tag = 1
+              } else if (av == noVal || valsPool[@cast<usize>(av)].definition == Definition.Const) {
+                tag = 2
+              } else if (pv != noVal) {
+                const pIdx = @cast<usize>(pv)
+                const aIdx = @cast<usize>(av)
+                const dstR: u8 = (pIdx < valueCount) ? (valRegs[pIdx]) : (255)
+                const srcR: u8 = (aIdx < valueCount) ? (valRegs[aIdx]) : (255)
+                const isHoistedHit = dstR < 16 && (hoistedDstMask & (1u64 << @cast<u64>(dstR))) != 0 && candSrc[@cast<usize>(dstR)] == av
+                const isPreservedNoOp = dstR < 16 && srcR == dstR && (hoistedDstMask & (1u64 << @cast<u64>(dstR))) == 0
+                if (isHoistedHit || isPreservedNoOp) {
+                  tag = 3
+                } else {
+                  var effR = srcR
+                  var hd = 0usize
+                  while (hd < 16) {
+                    if ((hoistedDstMask & (1u64 << @cast<u64>(hd))) != 0 && candSrc[hd] == av) {
+                      effR = @cast<u8>(hd)
+                      break
+                    }
+                    hd = hd + 1usize
+                  }
+                  tag = 64 + @cast<u64>(effR)
+                }
+              }
+              h = ((h ^ ((@cast<u64>(ai) << 8) | tag)) * 1099511628211)
+              ai = ai + 1usize
+            }
+          }
+          ei = ei + 1usize
+        }
+        const gLen = groups.len()
+        var gHit = false
+        var gi = 0usize
+        while (gi < gLen) {
+          var g = groups.asSlice()[gi]
+          if (g.minCase == sh.minCase && g.span == sh.span && g.caseCount == sh.caseCount && g.sigHash == h) {
+            g.count = g.count + 1usize
+            if (inLoop[b] > g.maxDepth) { g.maxDepth = inLoop[b] }
+            groups.asMutSlice()[gi] = g
+            gHit = true
+            break
+          }
+          gi = gi + 1usize
+        }
+        if (!gHit) {
+          try groups.push(SwitchSigGroup {
+            .minCase = sh.minCase,
+            .span = sh.span,
+            .caseCount = sh.caseCount,
+            .sigHash = h,
+            .firstBlock = b,
+            .count = 1usize,
+            .maxDepth = inLoop[b],
+          })
+        }
+      }
+    }
+    rank = rank + 1usize
+  }
+  const gLen = groups.len()
+  var bestGi = ~0usize
+  var gi = 0usize
+  while (gi < gLen) {
+    const g = groups.asSlice()[gi]
+    var better = false
+    if (bestGi == ~0usize) {
+      better = true
+    } else {
+      const bg = groups.asSlice()[bestGi]
+      better = g.count > bg.count || (g.count == bg.count && g.maxDepth > bg.maxDepth)
+    }
+    if (better) { bestGi = gi }
+    gi = gi + 1usize
+  }
+  if (bestGi == ~0usize) { return .Ok(~0usize) }
+  return .Ok(groups.asSlice()[bestGi].firstBlock)
+}
+
+// Whether each turn of the innermost loop around `block` runs `block`.
+fn runsEveryTurn(function: &SsaFunction, st: &PlanState, order: &[usize], block: usize) -> Result<bool, AllocError> {
+  const starts = st.blockStart.asSlice()
+  const ends = st.blockExit.asSlice()
+  const loops = st.loopsByHeader.asSlice()
+  var inner = ~0usize
+  for (var i: usize = 0; i < loops.len && loops[i].headerPoint <= starts[block]; i++) {
+    if (loops[i].latchPoint >= starts[block] && (inner == ~0usize || loops[i].headerPoint != loops[inner].headerPoint)) { inner = i }
+  }
+  if (inner == ~0usize) { return .Ok(false) }
+  const graph = try SsaGraph.withoutChildren(function.allocator(), function)
+  for (var r: usize = 0; r < order.len; r++) {
+    const latch = order[r]
+    if (starts[latch] <= loops[inner].latchPoint && loops[inner].latchPoint <= ends[latch]) {
+      return .Ok(graph.reaches(latch) && graph.dominates(block, latch))
+    }
+  }
+  return .Ok(false)
+}
+
+/// Stages 6b & 7: Hoists hot loop constants/symbols/switch-tables/XMMs, builds exact
+/// self-loop dead-XMM and switch-target live-GP masks, computes cold-call save masks,
+/// lays out the F11a 7-tier x86-64 stack frame (including red-zone frameless leaf and shrink-wrap
+/// finalization), and commits all final layout fields onto `plan`.
+pub fn hoistAndLayoutFrame(
+  alloc: AllocRef,
+  function: &SsaFunction,
+  plan: &mut FramePlan,
+  st: &mut PlanState,
+) -> Result<bool, AllocError> {
+  const level = plan.level
+  const blockCount = st.blockCount
+  const slotCount = st.slotCount
+  const valueCount = st.valueCount
+  const hasFloatOrVec = st.hasFloatOrVec
+  const hasSlots = slotCount > 0usize
+  const noVal = ~0u64
+  var b: usize = 0
+  var s: usize = 0
+  var v: usize = 0
+  const hasAvx = st.hasAvx
+  const hasInlineAsm = plan.hasInlineAsm
+  const hasCall = st.hasCall
+  const hasVaStart = plan.hasVaStart
+  const hasDynamicSlot = plan.hasDynamicSlot
+  const hasReturnsTwice = st.hasReturnsTwice
+  const anyDeferred = st.anyDeferred
+  const anyZextAlias = st.anyZextAlias
+  const hasSpilledXmm = st.hasSpilledXmm
+  var canOmitFp = st.canOmitFp
+  var calleeMask = st.calleeMask
+  const hardReservedCalleeMask = st.hardReservedCalleeMask
+  const preHoistedSym = st.preHoistedSym
+  const preHoistedSymReg = st.preHoistedSymReg
+  const hasPreHoistedInt = st.hasPreHoistedInt
+  const preHoistedIntVal = st.preHoistedIntVal
+  const preHoistedIntReg = st.preHoistedIntReg
+  const preHoistedSwitchReg = st.preHoistedSwitchReg
+  const shrinkLeafCand = st.shrinkLeafCand
+  const shrinkLeafSide = st.shrinkLeafSide
+  const shrinkCmpInst = st.shrinkCmpInst
+  const shrinkLeafArgMask = st.shrinkLeafArgMask
+  const poolRegs: [6]u8 = { 3, 12, 13, 14, 15, 5 }
+
+  const blocksPool = function.blocksSlice()
+  const instsPool = function.instructionSlice()
+  const opPool = function.operandsSlice()
+  const valsPool = function.valueSlice()
+  const constsPool = function.constantsSlice()
+  const slotsPool = function.slotsSlice()
+
+  const orderSlice = plan.blockOrder.asSlice()
+  const visitedSlice = st.visited.asSlice()
+  const coldSlice = st.coldBlocks.asSlice()
+  const rankSlice = st.rpoRank.asSlice()
+  const preDeferRankSlice = st.preDeferRank.asSlice()
+  const bStart = st.blockStart.asSlice()
+  const bExit = st.blockExit.asSlice()
+  const inLoop = st.inLoopBlock.asSlice()
+  const loopsHeader = st.loopsByHeader.asSlice()
+  const valIvPost = st.valIv.asSlice()
+  const valSizeSlice = plan.valueSizes.asSlice()
+  const valUsesSlice = plan.valueUses.asSlice()
+  const valDefBlockSlice = plan.valueDefBlock.asSlice()
+  const valDefPtPre = st.valDefPt.asSlice()
+  const valNoXmmSlice = st.valNoXmm.asSlice()
+  const hasNoXmm = valNoXmmSlice.len > 0usize
+  const valNoRegSlice = st.valNoReg.asSlice()
+  const clobGpSlice = st.clobberGpPoints.asSlice()
+  const clobRdxSlice = st.clobberRdxPoints.asSlice()
+  const clobRcxSlice = st.clobberRcxPoints.asSlice()
+  const clobXmmSlice = st.clobberXmmPoints.asSlice()
+  const clobXmm23Slice = st.clobberXmm23Points.asSlice()
+  if (st.savesAroundCalls) {
+    // Any call may now need to preserve a register.
+    st.coldCalls.clear()
+    const sites = st.gpCalls.asSlice()
+    for (var i: usize = 0; i < sites.len; i++) {
+      if (sites[i].weight != U64_MAX) {
+        try st.coldCalls.push(ColdCall { .instId = sites[i].instId, .pt = sites[i].pt })
+      }
+    }
+  }
+  const coldCallSlice = st.coldCalls.asSlice()
+  const rtPtSlice = st.returnsTwicePoints.asSlice()
+  const xmmCandSlice = st.xmmCands.asSlice()
+  const candMut = st.regCands.asSlice()
+  const incomingVals = plan.incomingGpVals
+  const valRegsMut = plan.valueRegs.asMutSlice()
+  const valXmmsMut = plan.valueXmms.asMutSlice()
+  const hasXmms = valXmmsMut.len > 0usize
+  const zextAliasSlice = plan.zextAlias.asSlice()
+  const mulPairRoleSlice = plan.mulPairRole.asSlice()
+  const fusedCarryRoleSlice = plan.fusedCarryRole.asSlice()
+  const vec8PairRoleSlice = plan.vec8LoadPairRole.asSlice()
+  const slotIdxSlice = st.valSlotIdx.asSlice()
+  const slotDispSlice = st.valSlotDisp.asSlice()
+  const fusedLoadSlotMut = st.fusedLoadSlot.asSlice()
+  const fusedLoadDispMut = st.fusedLoadDisp.asSlice()
+  const fusedLoadBytesMut = plan.fusedLoadBytes.asMutSlice()
+  const hasLoadB = fusedLoadBytesMut.len > 0usize
+
+  var hoistedSym0 = ~0usize
+  var hoistedSymReg0: u8 = 255
+  var hoistedSym1 = ~0usize
+  var hoistedSymReg1: u8 = 255
+  var hoistedIntCount = 0usize
+  var hoistedIntVals: [3]u64 = { 0, 0, 0 }
+  var hoistedIntRegs: [3]u8 = { 255, 255, 255 }
+  var hoistedSwitchBlock = ~0usize
+  var hoistedSwitchReg: u8 = 255
+  if (level.isOptimized() && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len > 0usize) {
+    var usedGprMask: u64 = calleeMask
+    if (preHoistedSymReg < 16) { usedGprMask = usedGprMask | (1u64 << @cast<u64>(preHoistedSymReg)) }
+    if (preHoistedIntReg < 16) { usedGprMask = usedGprMask | (1u64 << @cast<u64>(preHoistedIntReg)) }
+    if (preHoistedSwitchReg < 16) { usedGprMask = usedGprMask | (1u64 << @cast<u64>(preHoistedSwitchReg)) }
+    v = 0usize
+    while (v < valueCount) {
+      const rg = valRegsMut[v]
+      if (rg < 16) { usedGprMask = usedGprMask | (1u64 << @cast<u64>(rg)) }
+      v = v + 1usize
+    }
+    const canFreeCaller = !hasCall && clobGpSlice.len == 0usize
+    if (preHoistedSym != ~0usize && preHoistedSymReg != 255) {
+      var pickSymR: u8 = 255
+      if (canFreeCaller) {
+        const cPool: [4]u8 = { 8, 9, 6, 7 }
+        var ci = 0usize
+        while (ci < 4) {
+          if ((usedGprMask & (1u64 << @cast<u64>(cPool[ci]))) == 0) {
+            pickSymR = cPool[ci]
+            break
+          }
+          ci = ci + 1usize
+        }
+      }
+      if (pickSymR != 255) {
+        usedGprMask = (usedGprMask & (~0u64 ^ (1u64 << @cast<u64>(preHoistedSymReg)))) | (1u64 << @cast<u64>(pickSymR))
+        hoistedSym0 = preHoistedSym
+        hoistedSymReg0 = pickSymR
+      } else {
+        calleeMask = calleeMask | (1u64 << @cast<u64>(preHoistedSymReg))
+        hoistedSym0 = preHoistedSym
+        hoistedSymReg0 = preHoistedSymReg
+      }
+    }
+    if (hasPreHoistedInt && preHoistedIntReg != 255) {
+      var pickIntR: u8 = 255
+      if (canFreeCaller) {
+        const cPool: [4]u8 = { 8, 9, 6, 7 }
+        var ci = 0usize
+        while (ci < 4) {
+          if ((usedGprMask & (1u64 << @cast<u64>(cPool[ci]))) == 0) {
+            pickIntR = cPool[ci]
+            break
+          }
+          ci = ci + 1usize
+        }
+        if (pickIntR == 255 && clobRdxSlice.len == 0usize && (usedGprMask & (1 << 2)) == 0) {
+          pickIntR = 2
+        }
+        if (pickIntR == 255 && clobRcxSlice.len == 0usize && (usedGprMask & (1 << 1)) == 0) {
+          pickIntR = 1
+        }
+      }
+      if (pickIntR != 255) {
+        usedGprMask = (usedGprMask & (~0u64 ^ (1u64 << @cast<u64>(preHoistedIntReg)))) | (1u64 << @cast<u64>(pickIntR))
+        hoistedIntVals[0] = preHoistedIntVal
+        hoistedIntRegs[0] = pickIntR
+        hoistedIntCount = 1usize
+      } else {
+        calleeMask = calleeMask | (1u64 << @cast<u64>(preHoistedIntReg))
+        hoistedIntVals[0] = preHoistedIntVal
+        hoistedIntRegs[0] = preHoistedIntReg
+        hoistedIntCount = 1usize
+      }
+    }
+    const candSwitchBlock = (st.switchCount > 0usize)
+    ? (try selectHoistedSwitchBlock(alloc, function, blocksPool, instsPool, opPool, valsPool, orderSlice, visitedSlice, coldSlice, inLoop, valRegsMut))
+    : (~0usize)
+    if (candSwitchBlock != ~0usize) {
+      var pickSw: u8 = 255
+      if (canFreeCaller) {
+        const cPool: [4]u8 = { 8, 9, 6, 7 }
+        var ci = 0usize
+        while (ci < 4) {
+          if ((usedGprMask & (1u64 << @cast<u64>(cPool[ci]))) == 0) {
+            pickSw = cPool[ci]
+            break
+          }
+          ci = ci + 1usize
+        }
+      }
+      if (pickSw != 255) {
+        if (preHoistedSwitchReg != 255) {
+          usedGprMask = usedGprMask & (~0u64 ^ (1u64 << @cast<u64>(preHoistedSwitchReg)))
+        }
+        usedGprMask = usedGprMask | (1u64 << @cast<u64>(pickSw))
+        hoistedSwitchBlock = candSwitchBlock
+        hoistedSwitchReg = pickSw
+      } else if (preHoistedSwitchReg != 255) {
+        calleeMask = calleeMask | (1u64 << @cast<u64>(preHoistedSwitchReg))
+        hoistedSwitchBlock = candSwitchBlock
+        hoistedSwitchReg = preHoistedSwitchReg
+      } else {
+        var si = 0usize
+        while (si < 6) {
+          const pr = poolRegs[si]
+          if ((pr != 5 || canOmitFp) && (usedGprMask & (1u64 << @cast<u64>(pr))) == 0) {
+            pickSw = pr
+            calleeMask = calleeMask | (1u64 << @cast<u64>(pr))
+            break
+          }
+          si = si + 1usize
+        }
+        if (pickSw != 255) {
+          usedGprMask = usedGprMask | (1u64 << @cast<u64>(pickSw))
+          hoistedSwitchBlock = candSwitchBlock
+          hoistedSwitchReg = pickSw
+        }
+      }
+    } else if (preHoistedSwitchReg != 255) {
+      usedGprMask = usedGprMask & (~0u64 ^ (1u64 << @cast<u64>(preHoistedSwitchReg)))
+    }
+    var symIds: [8]usize = {
+      ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize
+    }
+    var symScores: [8]u64 = { 0, 0, 0, 0, 0, 0, 0, 0 }
+    // The block of an address's only use in a loop, or ~0.
+    var symOnlyBlock: [8]usize = { ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize, ~0usize }
+    var symCount = 0usize
+    var intValsArr: [12]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    var intScoreArr: [12]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    var intCandCnt = 0usize
+    b = 0usize
+    while (b < blockCount) {
+      if (visitedSlice[b] != 0 && coldSlice[b] == 0 && inLoop[b] > 0) {
+        const wLoop: u64 = (1u64 << (@cast<u64>(inLoop[b]) * 4))
+        const insts = blocksPool[b].instructions.asSlice()
+        var ii = 0usize
+        while (ii < insts.len) {
+          const inst = &instsPool[insts[ii]]
+          if (!inst.removed) {
+            const isCallOp = match inst.operation {
+              Operation.Call { .. } => true,
+              Operation.CallIndirect { .. } => true,
+              _ => false,
+            }
+            if (!isCallOp) {
+              const opEnd = inst.operandStart + inst.operandCount
+              var oi = inst.operandStart
+              while (oi < opEnd) {
+                const ov = opPool[oi]
+                if (ov != noVal && valsPool[@cast<usize>(ov)].definition == Definition.Const) {
+                  const vInfo = &valsPool[@cast<usize>(ov)]
+                  const c = &constsPool[vInfo.owner]
+                  if (c.form == ConstantForm.Symbol && c.low == 0 && c.symbol != hoistedSym0) {
+                    // A register for an address that the loop rarely needs costs more than it saves.
+                    if (st.isRare(b)) {
+                      oi = oi + 1usize
+                      continue
+                    }
+                    var found = false
+                    var si = 0usize
+                    while (si < symCount) {
+                      if (symIds[si] == c.symbol) {
+                        symScores[si] = symScores[si] + wLoop
+                        symOnlyBlock[si] = ~0usize
+                        found = true
+                        break
+                      }
+                      si = si + 1usize
+                    }
+                    if (!found && symCount < 8) {
+                      symIds[symCount] = c.symbol
+                      symScores[symCount] = wLoop
+                      symOnlyBlock[symCount] = b
+                      symCount = symCount + 1usize
+                    }
+                  } else if (c.form == ConstantForm.Bits && !(hasPreHoistedInt && c.low == preHoistedIntVal)) {
+                    const ok = vInfo.kind
+                    if (!ok.isVector() && !ok.isFloat() && ok.bits == 64) {
+                      const sv = @cast<i64>(c.low)
+                      if (sv < -2147483648 || sv > 2147483647) {
+                        const relOi = oi - inst.operandStart
+                        const skipConst = match inst.operation {
+                          Operation.Binary { operation } => (relOi == 1usize && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)) || (operation == Binary.Mul && c.low > 0 && (c.low & (c.low - 1)) == 0),
+                          Operation.Rotate { .. } => relOi == 1usize,
+                          _ => false,
+                        }
+                        if (!skipConst) {
+                          const w: u64 = (c.low > 0xFFFFFFFF) ? (wLoop * 2) : (wLoop)
+                          var hit = false
+                          var hi = 0usize
+                          while (hi < intCandCnt) {
+                            if (intValsArr[hi] == c.low) {
+                              intScoreArr[hi] = intScoreArr[hi] + w
+                              hit = true
+                              break
+                            }
+                            hi = hi + 1usize
+                          }
+                          if (!hit && intCandCnt < 12) {
+                            intValsArr[intCandCnt] = c.low
+                            intScoreArr[intCandCnt] = w
+                            intCandCnt = intCandCnt + 1usize
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                oi = oi + 1usize
+              }
+            }
+          }
+          ii = ii + 1usize
+        }
+      }
+      b = b + 1usize
+    }
+    var pickRound = (hoistedSym0 != ~0usize) ? (1usize) : (0usize)
+    while (pickRound < 2 && symCount > 0usize) {
+      var bestSi = ~0usize
+      var si = 0usize
+      while (si < symCount) {
+        if (symScores[si] > 0 && (bestSi == ~0usize || symScores[si] > symScores[bestSi])) {
+          bestSi = si
+        }
+        si = si + 1usize
+      }
+      if (bestSi == ~0usize) { break }
+      symScores[bestSi] = 0
+      var pickR: u8 = 255
+      if (canFreeCaller) {
+        const cPool: [4]u8 = { 8, 9, 6, 7 }
+        var ci = 0usize
+        while (ci < 4) {
+          if ((usedGprMask & (1u64 << @cast<u64>(cPool[ci]))) == 0) {
+            pickR = cPool[ci]
+            break
+          }
+          ci = ci + 1usize
+        }
+      }
+      // The one `lea` that a turn may skip does not pay for preserving a register at every entry.
+      if (pickR == 255 && symOnlyBlock[bestSi] != ~0usize && !(try runsEveryTurn(function, st, orderSlice, symOnlyBlock[bestSi]))) { continue }
+      if (pickR == 255) {
+        var pi = 0usize
+        while (pi < 6) {
+          const pr = poolRegs[pi]
+          if ((pr != 5 || canOmitFp) && (usedGprMask & (1u64 << @cast<u64>(pr))) == 0) {
+            pickR = pr
+            calleeMask = calleeMask | (1u64 << @cast<u64>(pr))
+            break
+          }
+          pi = pi + 1usize
+        }
+      }
+      if (pickR == 255) { break }
+      usedGprMask = usedGprMask | (1u64 << @cast<u64>(pickR))
+      if (pickRound == 0usize) {
+        hoistedSym0 = symIds[bestSi]
+        hoistedSymReg0 = pickR
+      } else {
+        hoistedSym1 = symIds[bestSi]
+        hoistedSymReg1 = pickR
+      }
+      pickRound = pickRound + 1usize
+    }
+    var iRound = hoistedIntCount
+    while (iRound < 3 && intCandCnt > 0usize) {
+      var bestIi = ~0usize
+      var ii = 0usize
+      while (ii < intCandCnt) {
+        if (intScoreArr[ii] > 0 && (bestIi == ~0usize || intScoreArr[ii] > intScoreArr[bestIi])) {
+          bestIi = ii
+        }
+        ii = ii + 1usize
+      }
+      if (bestIi == ~0usize) { break }
+      intScoreArr[bestIi] = 0
+      var pickR: u8 = 255
+      if (canFreeCaller) {
+        const cPool: [4]u8 = { 8, 9, 6, 7 }
+        var ci = 0usize
+        while (ci < 4) {
+          if ((usedGprMask & (1u64 << @cast<u64>(cPool[ci]))) == 0) {
+            pickR = cPool[ci]
+            break
+          }
+          ci = ci + 1usize
+        }
+        if (pickR == 255 && clobRdxSlice.len == 0usize && (usedGprMask & (1 << 2)) == 0) {
+          pickR = 2
+        }
+        if (pickR == 255 && clobRcxSlice.len == 0usize && (usedGprMask & (1 << 1)) == 0) {
+          pickR = 1
+        }
+      }
+      if (pickR == 255) {
+        var pi = 0usize
+        while (pi < 6) {
+          const pr = poolRegs[pi]
+          if ((pr != 5 || canOmitFp) && (usedGprMask & (1u64 << @cast<u64>(pr))) == 0) {
+            pickR = pr
+            calleeMask = calleeMask | (1u64 << @cast<u64>(pr))
+            break
+          }
+          pi = pi + 1usize
+        }
+      }
+      if (pickR == 255) { break }
+      usedGprMask = usedGprMask | (1u64 << @cast<u64>(pickR))
+      hoistedIntVals[hoistedIntCount] = intValsArr[bestIi]
+      hoistedIntRegs[hoistedIntCount] = pickR
+      hoistedIntCount = hoistedIntCount + 1usize
+      iRound = iRound + 1usize
+    }
+  }
+  var hoistedLoopIntBlock = ~0usize
+  var hoistedLoopIntVal: u64 = 0
+  var hoistedLoopIntReg: u8 = 255
+  if (level.isOptimized() && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len > 0usize) {
+    var bestLoopScore: u64 = 0
+    b = 0usize
+    while (b < blockCount) {
+      if (b != 0usize && b != shrinkLeafCand && b != hoistedSwitchBlock && inLoop[b] > 0) {
+        const lb = &blocksPool[b]
+        const lbEdges = lb.edges.asSlice()
+        var isSelfLoop = false
+        if (lb.exit == BlockExit.Branch || lb.exit == BlockExit.Jump) {
+          var ei = 0usize
+          while (ei < lbEdges.len) {
+            if (lbEdges[ei].block == b) {
+              isSelfLoop = true
+              break
+            }
+            ei = ei + 1usize
+          }
+        }
+        const bLo = bStart[b]
+        const bHi = bExit[b]
+        if (isSelfLoop && bHi > bLo && !hasPointInRange(clobGpSlice, bLo, bHi)) {
+          var lVals: [4]u64 = { 0, 0, 0, 0 }
+          var lCnts: [4]usize = { 0usize, 0usize, 0usize, 0usize }
+          var lNum = 0usize
+          const insts = lb.instructions.asSlice()
+          var ii = 0usize
+          while (ii < insts.len) {
+            const inst = &instsPool[insts[ii]]
+            if (!inst.removed) {
+              const opEnd = inst.operandStart + inst.operandCount
+              var oi = inst.operandStart
+              while (oi < opEnd) {
+                const ov = opPool[oi]
+                if (ov != noVal && valsPool[@cast<usize>(ov)].definition == Definition.Const) {
+                  const vInfo = &valsPool[@cast<usize>(ov)]
+                  const ok = vInfo.kind
+                  if (!ok.isVector() && !ok.isFloat() && ok.bits == 64) {
+                    const c = &constsPool[vInfo.owner]
+                    if (c.form == ConstantForm.Bits) {
+                      const sv = @cast<i64>(c.low)
+                      if (sv < -2147483648 || sv > 2147483647) {
+                        const relOi = oi - inst.operandStart
+                        const skipConst = match inst.operation {
+                          Operation.Binary { operation } => (relOi == 1usize && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)) || (operation == Binary.Mul && c.low > 0 && (c.low & (c.low - 1)) == 0),
+                          Operation.Rotate { .. } => relOi == 1usize,
+                          _ => false,
+                        }
+                        if (!skipConst) {
+                          var alreadyHoisted = false
+                          var hi = 0usize
+                          while (hi < hoistedIntCount) {
+                            if (hoistedIntVals[hi] == c.low) {
+                              alreadyHoisted = true
+                              break
+                            }
+                            hi = hi + 1usize
+                          }
+                          if (!alreadyHoisted) {
+                            var hit = false
+                            var li = 0usize
+                            while (li < lNum) {
+                              if (lVals[li] == c.low) {
+                                lCnts[li] = lCnts[li] + 1usize
+                                hit = true
+                                break
+                              }
+                              li = li + 1usize
+                            }
+                            if (!hit && lNum < 4) {
+                              lVals[lNum] = c.low
+                              lCnts[lNum] = 1usize
+                              lNum = lNum + 1usize
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                oi = oi + 1usize
+              }
+            }
+            ii = ii + 1usize
+          }
+          var bestLi = ~0usize
+          var li = 0usize
+          while (li < lNum) {
+            if ((lCnts[li] >= 2 || inLoop[b] >= 2) && (bestLi == ~0usize || lCnts[li] > lCnts[bestLi])) {
+              bestLi = li
+            }
+            li = li + 1usize
+          }
+          if (bestLi != ~0usize) {
+            const candScore = @cast<u64>(lCnts[bestLi]) * (1u64 << (@cast<u64>(inLoop[b]) * 4))
+            if (candScore > bestLoopScore) {
+              const lPool: [6]u8 = { 2, 8, 9, 6, 7, 1 }
+              var pickR: u8 = 255
+              var pi = 0usize
+              while (pi < 6) {
+                const cr = lPool[pi]
+                var okR = cr != hoistedSymReg0 && cr != hoistedSymReg1 && cr != hoistedSwitchReg
+                var hi = 0usize
+                while (hi < hoistedIntCount && okR) {
+                  if (hoistedIntRegs[hi] == cr) { okR = false }
+                  hi = hi + 1usize
+                }
+                if (okR && cr == 2 && hasPointInRange(clobRdxSlice, bLo, bHi)) { okR = false }
+                if (okR && cr == 1 && hasPointInRange(clobRcxSlice, bLo, bHi)) { okR = false }
+                if (okR) {
+                  var vi = 0usize
+                  while (vi < valueCount) {
+                    if (valRegsMut[vi] == cr) {
+                      const viv = valIvPost[vi]
+                      if (viv.start <= viv.end && viv.start <= bHi && viv.end >= bLo) {
+                        okR = false
+                        break
+                      }
+                    }
+                    vi = vi + 1usize
+                  }
+                }
+                if (okR) {
+                  pickR = cr
+                  break
+                }
+                pi = pi + 1usize
+              }
+              if (pickR != 255) {
+                bestLoopScore = candScore
+                hoistedLoopIntBlock = b
+                hoistedLoopIntVal = lVals[bestLi]
+                hoistedLoopIntReg = pickR
+              }
+            }
+          }
+        }
+      }
+      b = b + 1usize
+    }
+  }
+
+  var hoistedLoopXmmBlock = ~0usize
+  var hoistXmmHdrPos = ~0usize
+  var hoistXmmMaxBackPos = ~0usize
+  var hoistedLoopXmmCount = 0usize
+  var hoistedLoopXmmVals: [2]u64 = { noVal, noVal }
+  var hoistedLoopXmmRegs: [2]u8 = { 255, 255 }
+  if (hasFloatOrVec && level.isOptimized() && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len > 0usize
+    && st.predStart.len() > blockCount) {
+    const fMemSlX = plan.foldedMemLoad.asSlice()
+    const fNotSlX = plan.fusedNot.asSlice()
+    const fKindSlX = plan.foldedAddrKind.asSlice()
+    const fRmwSlX = plan.foldedRmwVal.asSlice()
+    const fCallSSlX = plan.fusedCallStores.asSlice()
+    const hasCallSX = fCallSSlX.len > 0usize
+    const trueHdrSlX = plan.isTrueLoopHeader.asSlice()
+    const predStartSlX = st.predStart.asSlice()
+    const predListSlX = st.predList.asSlice()
+    const allowConstLoopXmm = hasCall || clobXmmSlice.len > 0usize
+    var unreachTgtList = Vec<u8>.new(alloc)
+    if (orderSlice.len > 0usize && visitedSlice[orderSlice[orderSlice.len - 1usize]] == 0) {
+      try fillZeroU8(&mut unreachTgtList, blockCount)
+      const urMut = unreachTgtList.asMutSlice()
+      var ui = orderSlice.len
+      while (ui > 0usize) {
+        ui = ui - 1usize
+        const ub = orderSlice[ui]
+        if (visitedSlice[ub] != 0) { break }
+        const uEdges = blocksPool[ub].edges.asSlice()
+        var uei = 0usize
+        while (uei < uEdges.len) {
+          if (uEdges[uei].block < blockCount) { urMut[uEdges[uei].block] = 1 }
+          uei = uei + 1usize
+        }
+      }
+    }
+    const unreachTgtSlX = unreachTgtList.asSlice()
+    var bestXScore: u64 = 0
+    b = 0usize
+    while (b < blockCount) {
+      if (b != 0usize && visitedSlice[b] != 0 && coldSlice[b] == 0 && trueHdrSlX[b] != 0
+        && (unreachTgtSlX.len == 0usize || unreachTgtSlX[b] == 0)
+        && b != shrinkLeafCand && b != hoistedSwitchBlock && b != hoistedLoopIntBlock && inLoop[b] > 0) {
+        const hdrPos = rankSlice[b]
+        var maxBackPos = hdrPos
+        var hasBackPred = false
+        var hasEntryPred = false
+        var loopOk = true
+        const pLoH = predStartSlX[b]
+        const pHiH = predStartSlX[b + 1usize]
+        var piH = pLoH
+        while (piH < pHiH) {
+          const pr = predListSlX[piH]
+          if (pr < blockCount && visitedSlice[pr] != 0) {
+            const prPos = rankSlice[pr]
+            if (prPos < hdrPos) {
+              hasEntryPred = true
+            } else {
+              if (anyDeferred && preDeferRankSlice[b] > preDeferRankSlice[pr]) {
+                loopOk = false
+                break
+              }
+              hasBackPred = true
+              if (prPos > maxBackPos) { maxBackPos = prPos }
+            }
+          }
+          piH = piH + 1usize
+        }
+        if (loopOk && hasBackPred && hasEntryPred && maxBackPos < orderSlice.len && maxBackPos - hdrPos < 64) {
+          var kPos = hdrPos
+          while (kPos <= maxBackPos && loopOk) {
+            const kb = orderSlice[kPos]
+            if (kb >= blockCount || visitedSlice[kb] == 0 || coldSlice[kb] != 0
+              || kb == shrinkLeafCand || kb == hoistedSwitchBlock || kb == hoistedLoopIntBlock
+              || blocksPool[kb].exit == BlockExit.IndirectBranch) {
+              loopOk = false
+              break
+            }
+            if (kPos > hdrPos) {
+              const pLoK = predStartSlX[kb]
+              const pHiK = predStartSlX[kb + 1usize]
+              var piK = pLoK
+              while (piK < pHiK) {
+                const prK = predListSlX[piK]
+                if (prK < blockCount && visitedSlice[prK] != 0) {
+                  const prKPos = rankSlice[prK]
+                  if (prKPos < hdrPos || prKPos > maxBackPos) {
+                    loopOk = false
+                    break
+                  }
+                }
+                piK = piK + 1usize
+              }
+            }
+            kPos = kPos + 1usize
+          }
+          if (loopOk) {
+            const bLo = bStart[b]
+            const bHi = bExit[orderSlice[maxBackPos]]
+            if (bHi > bLo && !hasPointInRange(clobXmmSlice, bLo, bHi) && !hasPointInRange(rtPtSlice, bLo, bHi)) {
+              var cVals: [8]u64 = { noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal }
+              var cWeights: [8]u64 = { 0, 0, 0, 0, 0, 0, 0, 0 }
+              var cIsConst: [8]u8 = { 0, 0, 0, 0, 0, 0, 0, 0 }
+              var cBits: [8]u64 = { 0, 0, 0, 0, 0, 0, 0, 0 }
+              var cWidth: [8]usize = { 0, 0, 0, 0, 0, 0, 0, 0 }
+              var cNum = 0usize
+              kPos = hdrPos
+              while (kPos <= maxBackPos) {
+                const kb = orderSlice[kPos]
+                const kBlk = &blocksPool[kb]
+                const useW: u64 = (1u64 << (@cast<u64>(inLoop[kb]) * 4))
+                const insts = kBlk.instructions.asSlice()
+                var ii = 0usize
+                while (ii < insts.len) {
+                  const inst = &instsPool[insts[ii]]
+                  if (!inst.removed) {
+                    const opEnd = inst.operandStart + inst.operandCount
+                    var oi = inst.operandStart
+                    while (oi < opEnd) {
+                      const ov = opPool[oi]
+                      if (ov != noVal) {
+                        const oInfo = &valsPool[@cast<usize>(ov)]
+                        const ok = oInfo.kind
+                        if (!ok.isVector() && ok.isFloat() && (ok.bits == 32 || ok.bits == 64)) {
+                          if (oInfo.definition == Definition.Const) {
+                            if (allowConstLoopXmm) {
+                              const cf = &constsPool[oInfo.owner]
+                              const isMulTwo = match inst.operation {
+                                Operation.Binary { operation } => operation == Binary.Mul && ((ok.bits == 64 && cf.low == 0x4000000000000000) || (ok.bits == 32 && cf.low == 0x40000000)),
+                                _ => false,
+                              }
+                              if (cf.form == ConstantForm.Bits && cf.low != 0 && !isMulTwo) {
+                                var hit = false
+                                var ci = 0usize
+                                while (ci < cNum) {
+                                  if (cIsConst[ci] != 0 && cBits[ci] == cf.low && cWidth[ci] == ok.bits) {
+                                    cWeights[ci] = cWeights[ci] + useW
+                                    hit = true
+                                    break
+                                  }
+                                  ci = ci + 1usize
+                                }
+                                if (!hit && cNum < 8) {
+                                  cVals[cNum] = ov
+                                  cWeights[cNum] = useW
+                                  cIsConst[cNum] = 1
+                                  cBits[cNum] = cf.low
+                                  cWidth[cNum] = ok.bits
+                                  cNum = cNum + 1usize
+                                }
+                              }
+                            }
+                          } else {
+                            const vi = @cast<usize>(ov)
+                            const defB = (vi < valueCount) ? (valDefBlockSlice[vi]) : (~0usize)
+                            const isInv = (defB == ~0usize && oInfo.definition == Definition.Argument)
+                            || (defB < blockCount && rankSlice[defB] < hdrPos)
+                            if (vi < valueCount && isInv
+                              && (!hasXmms || valXmmsMut[vi] == 255) && (!hasNoXmm || valNoXmmSlice[vi] == 0)
+                              && (!hasSlots || slotIdxSlice[vi] == ~0usize) && (!hasLoadB || fusedLoadBytesMut[vi] == 0) && (!hasCallSX || fCallSSlX[vi] == 0)
+                              && fKindSlX[vi] == 0 && fMemSlX[vi] == 0 && fRmwSlX[vi] == 0 && fNotSlX[vi] == 0
+                              && valIvPost[vi].start < bLo && valIvPost[vi].end >= bLo) {
+                              var hit = false
+                              var ci = 0usize
+                              while (ci < cNum) {
+                                if (cIsConst[ci] == 0 && cVals[ci] == ov) {
+                                  cWeights[ci] = cWeights[ci] + useW
+                                  hit = true
+                                  break
+                                }
+                                ci = ci + 1usize
+                              }
+                              if (!hit && cNum < 8) {
+                                cVals[cNum] = ov
+                                cWeights[cNum] = useW
+                                cIsConst[cNum] = 0
+                                cBits[cNum] = 0
+                                cWidth[cNum] = ok.bits
+                                cNum = cNum + 1usize
+                              }
+                            }
+                          }
+                        }
+                      }
+                      oi = oi + 1usize
+                    }
+                  }
+                  ii = ii + 1usize
+                }
+                const kEdges = kBlk.edges.asSlice()
+                var kei = 0usize
+                while (kei < kEdges.len) {
+                  const eArgs = kEdges[kei].arguments.asSlice()
+                  var eai = 0usize
+                  while (eai < eArgs.len) {
+                    const ov = eArgs[eai]
+                    if (ov != noVal) {
+                      const oInfo = &valsPool[@cast<usize>(ov)]
+                      const ok = oInfo.kind
+                      if (!ok.isVector() && ok.isFloat() && (ok.bits == 32 || ok.bits == 64)) {
+                        if (oInfo.definition == Definition.Const) {
+                          if (allowConstLoopXmm) {
+                            const cf = &constsPool[oInfo.owner]
+                            if (cf.form == ConstantForm.Bits && cf.low != 0) {
+                              var hit = false
+                              var ci = 0usize
+                              while (ci < cNum) {
+                                if (cIsConst[ci] != 0 && cBits[ci] == cf.low && cWidth[ci] == ok.bits) {
+                                  cWeights[ci] = cWeights[ci] + useW
+                                  hit = true
+                                  break
+                                }
+                                ci = ci + 1usize
+                              }
+                              if (!hit && cNum < 8) {
+                                cVals[cNum] = ov
+                                cWeights[cNum] = useW
+                                cIsConst[cNum] = 1
+                                cBits[cNum] = cf.low
+                                cWidth[cNum] = ok.bits
+                                cNum = cNum + 1usize
+                              }
+                            }
+                          }
+                        } else {
+                          const vi = @cast<usize>(ov)
+                          const defB = (vi < valueCount) ? (valDefBlockSlice[vi]) : (~0usize)
+                          const isInv = (defB == ~0usize && oInfo.definition == Definition.Argument)
+                          || (defB < blockCount && rankSlice[defB] < hdrPos)
+                          if (vi < valueCount && isInv
+                            && (!hasXmms || valXmmsMut[vi] == 255) && (!hasNoXmm || valNoXmmSlice[vi] == 0)
+                            && (!hasSlots || slotIdxSlice[vi] == ~0usize) && (!hasLoadB || fusedLoadBytesMut[vi] == 0) && (!hasCallSX || fCallSSlX[vi] == 0)
+                            && fKindSlX[vi] == 0 && fMemSlX[vi] == 0 && fRmwSlX[vi] == 0 && fNotSlX[vi] == 0
+                            && valIvPost[vi].start < bLo && valIvPost[vi].end >= bLo) {
+                            var hit = false
+                            var ci = 0usize
+                            while (ci < cNum) {
+                              if (cIsConst[ci] == 0 && cVals[ci] == ov) {
+                                cWeights[ci] = cWeights[ci] + useW
+                                hit = true
+                                break
+                              }
+                              ci = ci + 1usize
+                            }
+                            if (!hit && cNum < 8) {
+                              cVals[cNum] = ov
+                              cWeights[cNum] = useW
+                              cIsConst[cNum] = 0
+                              cBits[cNum] = 0
+                              cWidth[cNum] = ok.bits
+                              cNum = cNum + 1usize
+                            }
+                          }
+                        }
+                      }
+                    }
+                    eai = eai + 1usize
+                  }
+                  kei = kei + 1usize
+                }
+                kPos = kPos + 1usize
+              }
+              if (cNum > 0usize) {
+                const xPool: [14]u8 = { 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2 }
+                var freeRegs: [2]u8 = { 255, 255 }
+                var freeCount = 0usize
+                var pi = 0usize
+                while (pi < 14 && freeCount < 2) {
+                  const cx = xPool[pi]
+                  var okX = true
+                  if ((cx == 2 || cx == 3) && hasPointInRange(clobXmm23Slice, bLo, bHi)) { okX = false }
+                  if (okX && hasXmms) {
+                    var vi = 0usize
+                    while (vi < valueCount) {
+                      if (valXmmsMut[vi] == cx) {
+                        const viv = valIvPost[vi]
+                        if (viv.start <= viv.end && viv.start <= bHi && viv.end >= bLo) {
+                          okX = false
+                          break
+                        }
+                      }
+                      vi = vi + 1usize
+                    }
+                  }
+                  if (okX) {
+                    freeRegs[freeCount] = cx
+                    freeCount = freeCount + 1usize
+                  }
+                  pi = pi + 1usize
+                }
+                if (freeCount > 0usize) {
+                  const entryCost: u64 = (1u64 << (@cast<u64>(inLoop[b] - 1) * 4))
+                  var pickVals: [2]u64 = { noVal, noVal }
+                  var pickSav: [2]u64 = { 0, 0 }
+                  var pickNum = 0usize
+                  var round = 0usize
+                  while (round < freeCount) {
+                    var bestCi = ~0usize
+                    var bestSav: u64 = 0
+                    var ci = 0usize
+                    while (ci < cNum) {
+                      const already = (pickNum >= 1usize && pickVals[0] == cVals[ci])
+                      if (!already && cWeights[ci] >= 32 && cWeights[ci] > entryCost) {
+                        const sav = cWeights[ci] - entryCost
+                        if (bestCi == ~0usize || sav > bestSav) {
+                          bestCi = ci
+                          bestSav = sav
+                        }
+                      }
+                      ci = ci + 1usize
+                    }
+                    if (bestCi == ~0usize) { break }
+                    pickVals[pickNum] = cVals[bestCi]
+                    pickSav[pickNum] = bestSav
+                    pickNum = pickNum + 1usize
+                    round = round + 1usize
+                  }
+                  if (pickNum > 0usize) {
+                    const candScore = pickSav[0] + pickSav[1]
+                    if (candScore > bestXScore) {
+                      bestXScore = candScore
+                      hoistedLoopXmmBlock = b
+                      hoistXmmHdrPos = hdrPos
+                      hoistXmmMaxBackPos = maxBackPos
+                      hoistedLoopXmmCount = pickNum
+                      hoistedLoopXmmVals[0] = pickVals[0]
+                      hoistedLoopXmmRegs[0] = freeRegs[0]
+                      if (pickNum >= 2) {
+                        hoistedLoopXmmVals[1] = pickVals[1]
+                        hoistedLoopXmmRegs[1] = freeRegs[1]
+                      } else {
+                        hoistedLoopXmmVals[1] = noVal
+                        hoistedLoopXmmRegs[1] = 255
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      b = b + 1usize
+    }
+  }
+
+  var hoistedFpCount = 0usize
+  var hoistedFpBits: [6]u64 = { 0, 0, 0, 0, 0, 0 }
+  var hoistedFpDouble: [6]u8 = { 0, 0, 0, 0, 0, 0 }
+  var hoistedFpReg: [6]u8 = { 255, 255, 255, 255, 255, 255 }
+  if (hasFloatOrVec && level.isOptimized() && !hasCall && !hasInlineAsm && !hasReturnsTwice && loopsHeader.len > 0usize && clobXmmSlice.len == 0usize) {
+    var usedXmmMask: u64 = 0
+    if (hoistedLoopXmmCount >= 1usize && hoistedLoopXmmRegs[0] < 16) {
+      usedXmmMask = usedXmmMask | (1u64 << @cast<u64>(hoistedLoopXmmRegs[0]))
+    }
+    if (hoistedLoopXmmCount >= 2 && hoistedLoopXmmRegs[1] < 16) {
+      usedXmmMask = usedXmmMask | (1u64 << @cast<u64>(hoistedLoopXmmRegs[1]))
+    }
+    if (hasXmms) {
+      v = 0usize
+      while (v < valueCount) {
+        const xr = valXmmsMut[v]
+        if (xr < 16) { usedXmmMask = usedXmmMask | (1u64 << @cast<u64>(xr)) }
+        v = v + 1usize
+      }
+    }
+    var fpBitsArr: [12]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    var fpDblArr: [12]u8 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    var fpScoreArr: [12]u64 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    var fpCnt = 0usize
+    b = 0usize
+    while (b < blockCount) {
+      if (inLoop[b] > 0) {
+        const fpW: u64 = (1u64 << (@cast<u64>(inLoop[b]) * 4))
+        const insts = blocksPool[b].instructions.asSlice()
+        var ii = 0usize
+        while (ii < insts.len) {
+          const inst = &instsPool[insts[ii]]
+          if (!inst.removed) {
+            const opEnd = inst.operandStart + inst.operandCount
+            var oi = inst.operandStart
+            while (oi < opEnd) {
+              const ov = opPool[oi]
+              if (ov != noVal && valsPool[@cast<usize>(ov)].definition == Definition.Const) {
+                const vInfo = &valsPool[@cast<usize>(ov)]
+                const ok = vInfo.kind
+                if (!ok.isVector() && ok.isFloat() && (ok.bits == 32 || ok.bits == 64)) {
+                  const c = &constsPool[vInfo.owner]
+                  const isMulByTwo = match inst.operation {
+                    Operation.Binary { operation } => operation == Binary.Mul && ((ok.bits == 64 && c.low == 0x4000000000000000) || (ok.bits == 32 && c.low == 0x40000000)),
+                    _ => false,
+                  }
+                  if (c.form == ConstantForm.Bits && c.low != 0 && !isMulByTwo) {
+                    const isD: u8 = (ok.bits == 64) ? (1) : (0)
+                    var hit = false
+                    var fi = 0usize
+                    while (fi < fpCnt) {
+                      if (fpBitsArr[fi] == c.low && fpDblArr[fi] == isD) {
+                        fpScoreArr[fi] = fpScoreArr[fi] + fpW
+                        hit = true
+                        break
+                      }
+                      fi = fi + 1usize
+                    }
+                    if (!hit && fpCnt < 12) {
+                      fpBitsArr[fpCnt] = c.low
+                      fpDblArr[fpCnt] = isD
+                      fpScoreArr[fpCnt] = fpW
+                      fpCnt = fpCnt + 1usize
+                    }
+                  }
+                }
+              }
+              oi = oi + 1usize
+            }
+          }
+          ii = ii + 1usize
+        }
+      }
+      b = b + 1usize
+    }
+    var fRound = 0usize
+    while (fRound < 6 && fpCnt > 0usize) {
+      var bestFi = ~0usize
+      var fi = 0usize
+      while (fi < fpCnt) {
+        if (fpScoreArr[fi] > 0 && (bestFi == ~0usize || fpScoreArr[fi] > fpScoreArr[bestFi])) {
+          bestFi = fi
+        }
+        fi = fi + 1usize
+      }
+      if (bestFi == ~0usize) { break }
+      fpScoreArr[bestFi] = 0
+      var pickX: u8 = 255
+      var xr: u8 = 4
+      while (xr < 16) {
+        if ((usedXmmMask & (1u64 << @cast<u64>(xr))) == 0) {
+          pickX = xr
+          break
+        }
+        xr = xr + 1
+      }
+      if (pickX == 255 && clobXmm23Slice.len == 0usize) {
+        if ((usedXmmMask & (1 << 2)) == 0) { pickX = 2 }
+        else if ((usedXmmMask & (1 << 3)) == 0) { pickX = 3 }
+      }
+      if (pickX == 255) { break }
+      usedXmmMask = usedXmmMask | (1u64 << @cast<u64>(pickX))
+      hoistedFpBits[hoistedFpCount] = fpBitsArr[bestFi]
+      hoistedFpDouble[hoistedFpCount] = fpDblArr[bestFi]
+      hoistedFpReg[hoistedFpCount] = pickX
+      hoistedFpCount = hoistedFpCount + 1usize
+      fRound = fRound + 1usize
+    }
+  }
+
+  var selfLoopDeadXmmMask = Vec<u64>.new(alloc)
+  if (hasFloatOrVec && level.isOptimized() && loopsHeader.len > 0usize) {
+    try fillZeroU64(&mut selfLoopDeadXmmMask, blockCount)
+    const deadMut = selfLoopDeadXmmMask.asMutSlice()
+    var baseHoistLive: u64 = 0
+    var hfi = 0usize
+    while (hfi < hoistedFpCount) {
+      if (hoistedFpReg[hfi] < 16) {
+        baseHoistLive = baseHoistLive | (1u64 << @cast<u64>(hoistedFpReg[hfi]))
+      }
+      hfi = hfi + 1usize
+    }
+    b = 0usize
+    while (b < blockCount) {
+      const blkD = &blocksPool[b]
+      if (blkD.exit == BlockExit.Branch) {
+        const edgesD = blkD.edges.asSlice()
+        if (edgesD.len == 2 && ((edgesD[0].block == b && edgesD[1].block != b) || (edgesD[1].block == b && edgesD[0].block != b))) {
+          const exitSide = (edgesD[0].block == b) ? (1usize) : (0usize)
+          const exitBlk = edgesD[exitSide].block
+          if (exitBlk < blockCount) {
+            var liveMask: u64 = baseHoistLive
+            const exitPtD = bStart[exitBlk]
+            const exitArgs = edgesD[exitSide].arguments.asSlice()
+            var ea = 0usize
+            while (ea < exitArgs.len) {
+              const av = exitArgs[ea]
+              if (av != noVal && valsPool[@cast<usize>(av)].definition != Definition.Const) {
+                const ai = @cast<usize>(av)
+                if (ai < valueCount && hasXmms && valXmmsMut[ai] < 16) {
+                  liveMask = liveMask | (1u64 << @cast<u64>(valXmmsMut[ai]))
+                }
+              }
+              ea = ea + 1usize
+            }
+            if (hoistedLoopXmmBlock != ~0usize && rankSlice[exitBlk] >= hoistXmmHdrPos && rankSlice[exitBlk] <= hoistXmmMaxBackPos) {
+              if (hoistedLoopXmmCount >= 1usize && hoistedLoopXmmRegs[0] < 16) {
+                liveMask = liveMask | (1u64 << @cast<u64>(hoistedLoopXmmRegs[0]))
+              }
+              if (hoistedLoopXmmCount >= 2 && hoistedLoopXmmRegs[1] < 16) {
+                liveMask = liveMask | (1u64 << @cast<u64>(hoistedLoopXmmRegs[1]))
+              }
+            }
+            if (hasXmms) {
+              var vi = 0usize
+              while (vi < valueCount) {
+                const xr = valXmmsMut[vi]
+                if (xr < 16) {
+                  const viv = valIvPost[vi]
+                  if (viv.start <= viv.end && viv.start <= exitPtD && viv.end >= exitPtD) {
+                    liveMask = liveMask | (1u64 << @cast<u64>(xr))
+                  }
+                }
+                vi = vi + 1usize
+              }
+            }
+            deadMut[b] = liveMask ^ 0xFFFF
+          }
+        }
+      }
+      b = b + 1usize
+    }
+  }
+
+  var switchTargetLiveGpMask = Vec<u64>.new(alloc)
+  // The linear interval can span an entire unrelated arm of a branch.
+  // Reuse the switch-target live-in walk to rule out preservation on such
+  // arms. Never prune on incomplete CFGs or an incomplete operand walk.
+  var pruneCalls = false
+  if (coldCallSlice.len >= 4 && !hasInlineAsm && !hasReturnsTwice
+    && orderSlice.len > 0 && visitedSlice[orderSlice[orderSlice.len - 1]] != 0) {
+    // Don't build another use table if no caller register crosses a call.
+    for (var i = 0usize; i < valueCount; i++) {
+      const r = valRegsMut[i]
+      if (r != 8 && r != 9 && r != 6 && r != 7 && r != 2 && r != 1) { continue }
+      const iv = valIvPost[i]
+      if (iv.end > iv.start && hasPointInRange(clobGpSlice, iv.start + 1, iv.end - 1)) {
+        pruneCalls = true
+        break
+      }
+    }
+  }
+  // Copies for one way out of a branch can come before it when the other way does not mind.
+  var branchHoistSides = Vec<u8>.new(alloc)
+  if (level.isSpeed() && !hasInlineAsm && !hasReturnsTwice
+    && orderSlice.len > 0 && visitedSlice[orderSlice[orderSlice.len - 1]] != 0) {
+    for (var i = 0usize; i < blockCount; i++) {
+      const from = &blocksPool[i]
+      if (from.exit != BlockExit.Branch || visitedSlice[i] == 0) { continue }
+      const ways = from.edges.asSlice()
+      var sides: u8 = 0
+      for (var side = 0usize; side < 2; side++) {
+        const to = ways[side].block
+        if (ways[side].arguments.len() != 0 && coldSlice[to] == 0 && inLoop[to] >= inLoop[i]) { sides = sides | (1u8 << @cast<u32>(side)) }
+      }
+      if (sides == 0) { continue }
+      if (branchHoistSides.isEmpty()) { try fillZeroU8(&mut branchHoistSides, blockCount) }
+      branchHoistSides.asMutSlice()[i] = sides
+    }
+  }
+  var hasTableSwitch = false
+  if (level.isOptimized() && (st.switchCount > 0usize || pruneCalls || !branchHoistSides.isEmpty())) {
+    b = 0usize
+    while (st.switchCount > 0 && b < blockCount) {
+      const blkS = &blocksPool[b]
+      if (blkS.exit == BlockExit.Switch && blkS.cases.len() >= 4) {
+        hasTableSwitch = true
+        break
+      }
+      b = b + 1usize
+    }
+    if ((hasTableSwitch || pruneCalls || !branchHoistSides.isEmpty()) && blockCount > 0usize) {
+      var fixedLive: u64 = (1 << 4)
+      if (!canOmitFp) { fixedLive = fixedLive | (1 << 5) }
+      if (hoistedSymReg0 < 16) { fixedLive = fixedLive | (1u64 << @cast<u64>(hoistedSymReg0)) }
+      if (hoistedSymReg1 < 16) { fixedLive = fixedLive | (1u64 << @cast<u64>(hoistedSymReg1)) }
+      if (hoistedSwitchReg < 16) { fixedLive = fixedLive | (1u64 << @cast<u64>(hoistedSwitchReg)) }
+      var hii = 0usize
+      while (hii < hoistedIntCount) {
+        if (hoistedIntRegs[hii] < 16) { fixedLive = fixedLive | (1u64 << @cast<u64>(hoistedIntRegs[hii])) }
+        hii = hii + 1usize
+      }
+      switchTargetLiveGpMask = try Vec<u64>.withCapacity(alloc, blockCount)
+      try fillVec<u64>(&mut switchTargetLiveGpMask, fixedLive, blockCount)
+      var predOffLocal = Vec<usize>.new(alloc)
+      var predListLocal = Vec<usize>.new(alloc)
+      const reuseStPred = st.predStart.len() > blockCount
+      if (!reuseStPred) {
+        var predCnt = Vec<usize>.new(alloc)
+        try fillZeroUsize(&mut predCnt, blockCount)
+        const predCntMut = predCnt.asMutSlice()
+        var totalEdges = 0usize
+        b = 0usize
+        while (b < blockCount) {
+          const edgesP = blocksPool[b].edges.asSlice()
+          var ei = 0usize
+          while (ei < edgesP.len) {
+            const tb = edgesP[ei].block
+            if (tb < blockCount) {
+              predCntMut[tb] = predCntMut[tb] + 1usize
+              totalEdges = totalEdges + 1usize
+            }
+            ei = ei + 1usize
+          }
+          b = b + 1usize
+        }
+        predOffLocal = try Vec<usize>.withCapacity(alloc, blockCount + 1usize)
+        var curOff = 0usize
+        b = 0usize
+        while (b < blockCount) {
+          try predOffLocal.push(curOff)
+          curOff = curOff + predCntMut[b]
+          predCntMut[b] = 0usize
+          b = b + 1usize
+        }
+        try predOffLocal.push(curOff)
+        const predOffLocalSl = predOffLocal.asSlice()
+        try fillZeroUsize(&mut predListLocal, totalEdges)
+        const predListLocalMut = predListLocal.asMutSlice()
+        b = 0usize
+        while (b < blockCount) {
+          const edgesP = blocksPool[b].edges.asSlice()
+          var ei = 0usize
+          while (ei < edgesP.len) {
+            const tb = edgesP[ei].block
+            if (tb < blockCount) {
+              const pos = predOffLocalSl[tb] + predCntMut[tb]
+              predListLocalMut[pos] = b
+              predCntMut[tb] = predCntMut[tb] + 1usize
+            }
+            ei = ei + 1usize
+          }
+          b = b + 1usize
+        }
+      }
+      const predOffSl = (reuseStPred) ? (st.predStart.asSlice()) : (predOffLocal.asSlice())
+      const predListSl = (reuseStPred) ? (st.predList.asSlice()) : (predListLocal.asSlice())
+
+      const fKindLv = plan.foldedAddrKind.asSlice()
+      const fBaseLv = plan.foldedAddrBase.asSlice()
+      const fIdxLv = plan.foldedAddrIndex.asSlice()
+      const fMemLv = plan.foldedMemLoad.asSlice()
+      const fRmwLv = plan.foldedRmwVal.asSlice()
+      const fTrLv = plan.fusedTrunc.asSlice()
+      const fNotLv = plan.fusedNot.asSlice()
+      const fBrLv = plan.fusedBranchCond.asSlice()
+      const hasBrLv = fBrLv.len > 0usize
+      const fSelLv = plan.fusedSelectCond.asSlice()
+      const zAliasLv = plan.zextAlias.asSlice()
+      const zSrcLv = st.zextAliasSrc.asSlice()
+      var lastUseBlk = Vec<usize>.new(alloc)
+      try fillMaxUsize(&mut lastUseBlk, valueCount)
+      const lastUseMut = lastUseBlk.asMutSlice()
+      var useCnt = Vec<usize>.new(alloc)
+      try fillZeroUsize(&mut useCnt, valueCount)
+      const useCntMut = useCnt.asMutSlice()
+      var useVals = Vec<usize>.new(alloc)
+      var useBlks = Vec<usize>.new(alloc)
+      var valStack: [32]u64 = {
+        noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+        noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+        noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+        noVal, noVal, noVal, noVal, noVal, noVal, noVal, noVal,
+      }
+      b = 0usize
+      while (b < blockCount) {
+        const blkU = &blocksPool[b]
+        const instsU = blkU.instructions.asSlice()
+        const edgesU = blkU.edges.asSlice()
+        const exitVals: [4]u64 = { blkU.value, blkU.secondValue, blkU.thirdValue, blkU.fourthValue }
+        var phase = 0usize
+        while (phase < 3) {
+          var itemLen: usize = 0
+          if (phase == 0usize) {
+            itemLen = instsU.len
+          } else if (phase == 1usize) {
+            itemLen = 4
+          } else {
+            itemLen = edgesU.len
+          }
+          var itemIdx = 0usize
+          while (itemIdx < itemLen) {
+            var subLen = 0usize
+            var subStart = 0usize
+            if (phase == 0usize) {
+              const uInst = &instsPool[instsU[itemIdx]]
+              if (!uInst.removed) {
+                subStart = uInst.operandStart
+                subLen = uInst.operandCount
+              }
+            } else if (phase == 1usize) {
+              if (exitVals[itemIdx] != noVal) { subLen = 1usize }
+            } else {
+              subLen = edgesU[itemIdx].arguments.len()
+            }
+            var subIdx = 0usize
+            while (subIdx < subLen) {
+              var rootV: u64 = noVal
+              if (phase == 0usize) {
+                rootV = opPool[subStart + subIdx]
+              } else if (phase == 1usize) {
+                rootV = exitVals[itemIdx]
+              } else {
+                rootV = edgesU[itemIdx].arguments.asSlice()[subIdx]
+              }
+              if (rootV != noVal && valsPool[@cast<usize>(rootV)].definition != Definition.Const) {
+                valStack[0] = rootV
+                var sp = 1usize
+                while (sp > 0usize) {
+                  sp = sp - 1usize
+                  const curV = valStack[sp]
+                  if (curV == noVal || valsPool[@cast<usize>(curV)].definition == Definition.Const) { continue }
+                  const ci = @cast<usize>(curV)
+                  if (ci >= valueCount) { continue }
+                  if (valRegsMut[ci] < 16) {
+                    var db: usize = 0
+                    if (valDefBlockSlice[ci] != ~0usize) {
+                      db = valDefBlockSlice[ci]
+                    } else if (valsPool[ci].definition == Definition.Parameter) {
+                      db = valsPool[ci].owner
+                    }
+                    if (db != b && lastUseMut[ci] != b) {
+                      lastUseMut[ci] = b
+                      useCntMut[ci] = useCntMut[ci] + 1usize
+                      try useVals.push(ci)
+                      try useBlks.push(b)
+                    }
+                  }
+                  const fk = fKindLv[ci]
+                  if (fk == 1 || fk == 2 || fk == 4) {
+                    if (sp < 32) {
+                      valStack[sp] = fBaseLv[ci]
+                      sp = sp + 1usize
+                    }
+                    if (fk == 2 && sp < 32) {
+                      valStack[sp] = fIdxLv[ci]
+                      sp = sp + 1usize
+                    }
+                  } else if (fk == 3) {
+                    if (sp < 32) {
+                      valStack[sp] = fIdxLv[ci]
+                      sp = sp + 1usize
+                    }
+                  }
+                  if (fMemLv[ci] != 0 || fRmwLv[ci] != 0 || fTrLv[ci] != 0 || fNotLv[ci] != 0 || (hasBrLv && fBrLv[ci] != 0) || fSelLv[ci] != 0) {
+                    if (valsPool[ci].definition == Definition.InstResult) {
+                      const pId = valsPool[ci].owner
+                      const pInst = &instsPool[pId]
+                      const pOpEnd = pInst.operandStart + pInst.operandCount
+                      var poi = pInst.operandStart
+                      while (poi < pOpEnd && sp < 32) {
+                        const pv = opPool[poi]
+                        if (pv != curV) {
+                          valStack[sp] = pv
+                          sp = sp + 1usize
+                        }
+                        poi = poi + 1usize
+                      }
+                    }
+                  }
+                  if (anyZextAlias && zAliasLv[ci] != 0 && zSrcLv[ci] < valueCount && zSrcLv[ci] != ci && sp < 32) {
+                    valStack[sp] = @cast<u64>(zSrcLv[ci])
+                    sp = sp + 1usize
+                  }
+                  // A full work stack may have dropped a folded operand.
+                  if (sp == 32) {
+                    pruneCalls = false
+                    branchHoistSides.truncate(0)
+                  }
+                }
+              }
+              subIdx = subIdx + 1usize
+            }
+            itemIdx = itemIdx + 1usize
+          }
+          phase = phase + 1usize
+        }
+        b = b + 1usize
+      }
+      const totalUses = useVals.len()
+      var useOff = try Vec<usize>.withCapacity(alloc, valueCount + 1usize)
+      var uOffCur = 0usize
+      v = 0usize
+      while (v < valueCount) {
+        try useOff.push(uOffCur)
+        uOffCur = uOffCur + useCntMut[v]
+        useCntMut[v] = 0usize
+        v = v + 1usize
+      }
+      try useOff.push(uOffCur)
+      const useOffSl = useOff.asSlice()
+      var useBlkFlat = Vec<usize>.new(alloc)
+      try fillZeroUsize(&mut useBlkFlat, totalUses)
+      const useBlkFlatMut = useBlkFlat.asMutSlice()
+      const useValsSl = useVals.asSlice()
+      const useBlksSl = useBlks.asSlice()
+      var ui = 0usize
+      while (ui < totalUses) {
+        const vi = useValsSl[ui]
+        const pos = useOffSl[vi] + useCntMut[vi]
+        useBlkFlatMut[pos] = useBlksSl[ui]
+        useCntMut[vi] = useCntMut[vi] + 1usize
+        ui = ui + 1usize
+      }
+      const liveOutMut = switchTargetLiveGpMask.asMutSlice()
+      var visited = Vec<usize>.new(alloc)
+      try fillZeroUsize(&mut visited, blockCount)
+      const visMut = visited.asMutSlice()
+      var wl = Vec<usize>.new(alloc)
+      try fillZeroUsize(&mut wl, blockCount)
+      const wlMut = wl.asMutSlice()
+      var epoch = 0usize
+      v = 0usize
+      while (v < valueCount) {
+        const rg = valRegsMut[v]
+        const uStart = useOffSl[v]
+        const uEnd = useOffSl[v + 1usize]
+        if (rg < 16 && uStart < uEnd) {
+          const rBit = (1u64 << @cast<u64>(rg))
+          var defBlk: usize = 0
+          if (valDefBlockSlice[v] != ~0usize) {
+            defBlk = valDefBlockSlice[v]
+          } else if (valsPool[v].definition == Definition.Parameter) {
+            defBlk = valsPool[v].owner
+          }
+          epoch = epoch + 1usize
+          var wlLen = 0usize
+          var k = uStart
+          while (k < uEnd) {
+            const ub = useBlkFlatMut[k]
+            if (ub != defBlk && ub < blockCount && visMut[ub] != epoch) {
+              visMut[ub] = epoch
+              wlMut[wlLen] = ub
+              wlLen = wlLen + 1usize
+            }
+            k = k + 1usize
+          }
+          while (wlLen > 0usize) {
+            wlLen = wlLen - 1usize
+            const curB = wlMut[wlLen]
+            liveOutMut[curB] = liveOutMut[curB] | rBit
+            var pi = predOffSl[curB]
+            const pEnd = predOffSl[curB + 1usize]
+            while (pi < pEnd) {
+              const pb = predListSl[pi]
+              if (pb != defBlk && visMut[pb] != epoch) {
+                visMut[pb] = epoch
+                wlMut[wlLen] = pb
+                wlLen = wlLen + 1usize
+              }
+              pi = pi + 1usize
+            }
+          }
+        }
+        v = v + 1usize
+      }
+      if (hoistedLoopIntBlock < blockCount && hoistedLoopIntReg < 16) {
+        liveOutMut[hoistedLoopIntBlock] = liveOutMut[hoistedLoopIntBlock] | (1u64 << @cast<u64>(hoistedLoopIntReg))
+      }
+      liveOutMut[0] = 0xFFFF
+    }
+  }
+
+  var coldCallSaveMask = Vec<u8>.new(alloc)
+  var anyColdCallSave = false
+  if (coldCallSlice.len > 0usize) {
+    const instCount = function.instructionCount()
+    try fillZeroU8(&mut coldCallSaveMask, instCount)
+    const ccMaskMut = coldCallSaveMask.asMutSlice()
+    const liveIn = switchTargetLiveGpMask.asSlice()
+    // Liveness records calls in increasing program-point order. Visit only
+    // calls strictly inside each live interval instead of rescanning every
+    // value at each call. A value defined or killed at the call is not live
+    // across it, so neither endpoint belongs in the save mask.
+    const firstPt = coldCallSlice[0].pt
+    const lastPt = coldCallSlice[coldCallSlice.len - 1].pt
+    for (var vIdx: usize = 0; vIdx < valueCount; vIdx++) {
+      // A zero-extension alias shares the register of its source, whose
+      // ranges already include every use of the alias.
+      if (vIdx < zextAliasSlice.len && zextAliasSlice[vIdx] != 0) { continue }
+      const bit: u8 = match valRegsMut[vIdx] {
+        8 => 1,
+        9 => 2,
+        6 => 4,
+        7 => 8,
+        2 => 16,
+        1 => 32,
+        _ => { continue },
+      }
+      const iv = valIvPost[vIdx]
+      const exact = st.exact.of(vIdx)
+      if (iv.end <= firstPt || iv.start >= lastPt || iv.start >= iv.end) { continue }
+      var ci = 0usize
+      if (iv.start >= firstPt) {
+        var hi = coldCallSlice.len
+        while (ci < hi) {
+          const mid = ci + (hi - ci) / 2
+          if (coldCallSlice[mid].pt <= iv.start) { ci = mid + 1 }
+          else { hi = mid }
+        }
+      }
+      while (ci < coldCallSlice.len && coldCallSlice[ci].pt < iv.end) {
+        const instId = coldCallSlice[ci].instId
+        if (exact.len != 0) {
+          // Another value can own the register in a gap between live ranges.
+          // Restoring the old contents there would overwrite it.
+          const pt = coldCallSlice[ci].pt
+          for (var k: usize = 0; k < exact.len; k++) {
+            if (exact[k].start < pt && pt < exact[k].end) {
+              ccMaskMut[instId] = ccMaskMut[instId] | bit
+              anyColdCallSave = true
+            }
+          }
+        } else if (instId < ccMaskMut.len) {
+          // A value live across a call was either defined in the same
+          // block or live on entry to it. Keep the whole interval for a
+          // definition in this block (including block parameters).
+          const cb = instsPool[instId].block
+          const db = (valsPool[vIdx].definition == Definition.Parameter)
+          ? valsPool[vIdx].owner : valDefBlockSlice[vIdx]
+          if (!pruneCalls || cb >= liveIn.len || cb == db
+            || (liveIn[cb] & (1u64 << @cast<u64>(valRegsMut[vIdx]))) != 0) {
+            ccMaskMut[instId] = ccMaskMut[instId] | bit
+            anyColdCallSave = true
+          }
+        }
+        ci = ci + 1
+      }
+    }
+  }
+
+  var savedCount = 0usize
+  var r: u8 = 0
+  while (r < 16) {
+    if ((calleeMask & (1u64 << @cast<u64>(r))) != 0) {
+      savedCount = savedCount + 1usize
+    }
+    r = r + 1
+  }
+  const savedBytes = @cast<u64>(savedCount * 8)
+  var usedBytes: u64 = (canOmitFp) ? (0) : (savedBytes)
+
+  var slotOffsets = Vec<i32>.new(alloc)
+  var valueOffsets = Vec<i32>.new(alloc)
+  var valueSlotBase = Vec<i32>.new(alloc)
+  var fusedLoadOffsets = Vec<i32>.new(alloc)
+
+  const slotIvSlice = st.slotIv.asSlice()
+  const slotUsedSlice = st.slotUsed.asSlice()
+  const foldedKindSlice = plan.foldedAddrKind.asSlice()
+  const fusedCondSlice = plan.fusedBranchCond.asSlice()
+  const hasBr = fusedCondSlice.len > 0usize
+  const fusedSelCondSlice = plan.fusedSelectCond.asSlice()
+  const foldedMemSlice = plan.foldedMemLoad.asSlice()
+  const foldedRmwSlice = plan.foldedRmwVal.asSlice()
+  const fusedNotSlice = plan.fusedNot.asSlice()
+  const fusedTruncSlice = plan.fusedTrunc.asSlice()
+  const fusedCallStoresSlice = plan.fusedCallStores.asSlice()
+  const hasCallS = fusedCallStoresSlice.len > 0usize
+  var heap8 = Vec<ValSlot>.new(alloc)
+  var heap16 = Vec<ValSlot>.new(alloc)
+  var widePool = Vec<ReusableSlot>.new(alloc)
+
+  var marked8 = Vec<usize>.new(alloc)
+  var marked16 = Vec<usize>.new(alloc)
+  var markedLarge = Vec<usize>.new(alloc)
+  if (hasSlots) {
+    slotOffsets = try Vec<i32>.zeroed(alloc, slotCount)
+    const soMut = slotOffsets.asMutSlice()
+    s = 0usize
+    while (s < slotCount) {
+      if (slotUsedSlice[s] != 0) {
+        const slot = &slotsPool[s]
+        const sz = (slot.size == 0) ? (8) : (slot.size)
+        const align = maxU64(8, slot.alignment)
+        const unmarked = hasReturnsTwice || slotIvSlice[s].unmarked || !slotIvSlice[s].hasStart || !slotIvSlice[s].hasEnd || slotIvSlice[s].start > slotIvSlice[s].end
+        // A SysV byval argument can guarantee more than 16-byte
+        // alignment at rbp + 16. Preserve that guarantee in local
+        // copies too, including the named slots used by the debugger.
+        if (align > 16 && !canOmitFp) {
+          for (var j: usize = 0; j < function.arguments.len(); j++) {
+            const abi = function.argumentAbi(j)
+            if (abi.byvalSize != 0 && @cast<u64>(abi.byvalAlignment) >= align) {
+              usedBytes = alignUp(usedBytes + sz + 16, align) - 16
+              soMut[s] = 0 - @cast<i32>(usedBytes)
+              break
+            }
+          }
+          if (soMut[s] != 0) {
+            s++
+            continue
+          }
+        }
+        if (sz <= 8 && align <= 8) {
+          if (unmarked) {
+            usedBytes = alignUp(usedBytes + sz, align)
+            soMut[s] = 0 - @cast<i32>(usedBytes)
+          } else {
+            try marked8.push(s)
+          }
+        } else if (sz <= 16 && align <= 16) {
+          if (unmarked) {
+            try marked16.push(s)
+          } else {
+            try marked16.push(s)
+          }
+        } else {
+          try markedLarge.push(s)
+        }
+      }
+      s = s + 1usize
+    }
+    try allocMarkedSlotTier(alloc, slotsPool, &mut marked8, slotIvSlice, &mut slotOffsets, &mut usedBytes)
+  }
+
+  const hasSelCond = fusedSelCondSlice.len > 0usize
+  const hasMemLoad = foldedMemSlice.len > 0usize
+  const hasRmw = foldedRmwSlice.len > 0usize
+  const hasFusedNot = fusedNotSlice.len > 0usize
+  const hasFusedTrunc = fusedTruncSlice.len > 0usize
+  var liveVals8 = Vec<usize>.new(alloc)
+  var liveVals16 = Vec<usize>.new(alloc)
+  var liveValsRest = Vec<usize>.new(alloc)
+  var liveValsSlotCheck = Vec<usize>.new(alloc)
+  v = 0usize
+  while (v < valueCount) {
+    if (valRegsMut[v] == 255 && (!hasXmms || valXmmsMut[v] == 255) && valIvPost[v].start <= valIvPost[v].end) {
+      const skipUnusedArg = valsPool[v].definition == Definition.Argument && valUsesSlice[v] == 0usize
+      const skipCarry = v < fusedCarryRoleSlice.len && (fusedCarryRoleSlice[v] == 1 || fusedCarryRoleSlice[v] == 2 || fusedCarryRoleSlice[v] == 5 || fusedCarryRoleSlice[v] == 6)
+      const skipFused = (hasLoadB && fusedLoadBytesMut[v] != 0) || (hasCallS && fusedCallStoresSlice[v] != 0)
+      || foldedKindSlice[v] != 0 || (hasBr && fusedCondSlice[v] != 0 && fusedCondSlice[v] != 7)
+      || (hasSelCond && fusedSelCondSlice[v] != 0) || (hasMemLoad && foldedMemSlice[v] != 0) || (hasRmw && foldedRmwSlice[v] != 0)
+      || (hasFusedNot && fusedNotSlice[v] != 0) || (hasFusedTrunc && fusedTruncSlice[v] != 0) || (anyZextAlias && zextAliasSlice[v] != 0)
+      || (v < vec8PairRoleSlice.len && vec8PairRoleSlice[v] == 3) || skipCarry
+      if (!skipUnusedArg && !skipFused) {
+        if (!hasSlots || slotIdxSlice[v] == ~0usize) {
+          const vsz = valSizeSlice[v]
+          if (vsz == 8) {
+            try liveVals8.push(v)
+          } else if (vsz == 16) {
+            try liveVals16.push(v)
+          } else if (vsz > 0usize) {
+            try liveValsRest.push(v)
+          }
+        } else if (valSizeSlice[v] > 0usize) {
+          try liveValsSlotCheck.push(v)
+        }
+      }
+    }
+    v = v + 1usize
+  }
+
+  const firstSpill = usedBytes
+  const anySpillCand = liveVals8.len() > 0usize || liveVals16.len() > 0usize || liveValsRest.len() > 0usize || liveValsSlotCheck.len() > 0usize
+  if (anySpillCand) {
+    valueOffsets = try Vec<i32>.zeroed(alloc, valueCount)
+    try allocSpilledValTier(&mut liveVals8, valSizeSlice, valIvPost, &mut valueOffsets, &mut heap8, &mut heap16, &mut widePool, &mut usedBytes, !hasReturnsTwice)
+  }
+  const usedAfter8 = usedBytes
+
+  if (hasSlots) {
+    if (marked16.len() > 0usize) {
+      // Unmarked 16B slots must be placed sequentially before marked 16B slots (matching Tier 3).
+      const soMut = slotOffsets.asMutSlice()
+      var marked16Real = Vec<usize>.new(alloc)
+      var m16Sl = marked16.asSlice()
+      var mi = 0usize
+      while (mi < m16Sl.len) {
+        const ms = m16Sl[mi]
+        const unmarked = hasReturnsTwice || slotIvSlice[ms].unmarked || !slotIvSlice[ms].hasStart || !slotIvSlice[ms].hasEnd || slotIvSlice[ms].start > slotIvSlice[ms].end
+        if (unmarked) {
+          const slot = &slotsPool[ms]
+          const sz = (slot.size == 0) ? (8) : (slot.size)
+          const align = maxU64(8, slot.alignment)
+          usedBytes = alignUp(usedBytes + sz, align)
+          soMut[ms] = 0 - @cast<i32>(usedBytes)
+        } else {
+          try marked16Real.push(ms)
+        }
+        mi = mi + 1usize
+      }
+      try allocMarkedSlotTier(alloc, slotsPool, &mut marked16Real, slotIvSlice, &mut slotOffsets, &mut usedBytes)
+    }
+  }
+
+  if (anySpillCand) {
+    try allocSpilledValTier(&mut liveVals16, valSizeSlice, valIvPost, &mut valueOffsets, &mut heap8, &mut heap16, &mut widePool, &mut usedBytes, !hasReturnsTwice)
+  }
+
+  if (hasSlots && markedLarge.len() > 0usize) {
+    const soMut = slotOffsets.asMutSlice()
+    var markedLargeReal = Vec<usize>.new(alloc)
+    var mlSl = markedLarge.asSlice()
+    var mi = 0usize
+    while (mi < mlSl.len) {
+      const ms = mlSl[mi]
+      const unmarked = hasReturnsTwice || slotIvSlice[ms].unmarked || !slotIvSlice[ms].hasStart || !slotIvSlice[ms].hasEnd || slotIvSlice[ms].start > slotIvSlice[ms].end
+      if (unmarked) {
+        const slot = &slotsPool[ms]
+        const sz = (slot.size == 0) ? (8) : (slot.size)
+        const align = maxU64(8, slot.alignment)
+        if (sz <= 64 && align <= 16) {
+          usedBytes = alignUp(usedBytes + sz, align)
+          soMut[ms] = 0 - @cast<i32>(usedBytes)
+        }
+      } else {
+        try markedLargeReal.push(ms)
+      }
+      mi = mi + 1usize
+    }
+    mi = 0usize
+    while (mi < mlSl.len) {
+      const ms = mlSl[mi]
+      if (soMut[ms] == 0) {
+        const unmarked = hasReturnsTwice || slotIvSlice[ms].unmarked || !slotIvSlice[ms].hasStart || !slotIvSlice[ms].hasEnd || slotIvSlice[ms].start > slotIvSlice[ms].end
+        if (unmarked) {
+          const slot = &slotsPool[ms]
+          const sz = (slot.size == 0) ? (8) : (slot.size)
+          const align = maxU64(8, slot.alignment)
+          usedBytes = alignUp(usedBytes + sz, align)
+          soMut[ms] = 0 - @cast<i32>(usedBytes)
+        }
+      }
+      mi = mi + 1usize
+    }
+    try allocMarkedSlotTier(alloc, slotsPool, &mut markedLargeReal, slotIvSlice, &mut slotOffsets, &mut usedBytes)
+  }
+
+  if (hasSlots) {
+    const slotOffSlice = slotOffsets.asSlice()
+    valueSlotBase = try Vec<i32>.zeroed(alloc, valueCount)
+    const vsbMut = valueSlotBase.asMutSlice()
+    if (hasLoadB) {
+      fusedLoadOffsets = try Vec<i32>.zeroed(alloc, valueCount)
+      const floMut = fusedLoadOffsets.asMutSlice()
+      v = 0usize
+      while (v < valueCount) {
+        const si = slotIdxSlice[v]
+        if (si != ~0usize && si < slotCount && slotOffSlice[si] < 0) {
+          const total = @cast<i64>(slotOffSlice[si]) + slotDispSlice[v]
+          if (total < 0 && total >= -2147483648) {
+            vsbMut[v] = @cast<i32>(total)
+          }
+        }
+        if (fusedLoadBytesMut[v] != 0) {
+          const fsi = fusedLoadSlotMut[v]
+          if (fsi != ~0usize && fsi < slotCount && slotOffSlice[fsi] < 0) {
+            const total = @cast<i64>(slotOffSlice[fsi]) + fusedLoadDispMut[v]
+            if (total < 0 && total >= -2147483648) {
+              floMut[v] = @cast<i32>(total)
+            } else {
+              fusedLoadBytesMut[v] = 0
+            }
+          } else {
+            fusedLoadBytesMut[v] = 0
+          }
+        }
+        v = v + 1usize
+      }
+    } else {
+      v = 0usize
+      while (v < valueCount) {
+        const si = slotIdxSlice[v]
+        if (si != ~0usize && si < slotCount && slotOffSlice[si] < 0) {
+          const total = @cast<i64>(slotOffSlice[si]) + slotDispSlice[v]
+          if (total < 0 && total >= -2147483648) {
+            vsbMut[v] = @cast<i32>(total)
+          }
+        }
+        v = v + 1usize
+      }
+    }
+    const valSlotBaseSlice = valueSlotBase.asSlice()
+    const lscSl = liveValsSlotCheck.asSlice()
+    var lsci = 0usize
+    while (lsci < lscSl.len) {
+      const sv = lscSl[lsci]
+      if (valSlotBaseSlice[sv] == 0) {
+        try liveValsRest.push(sv)
+      }
+      lsci = lsci + 1usize
+    }
+  } else if (hasLoadB) {
+    v = 0usize
+    while (v < valueCount) {
+      fusedLoadBytesMut[v] = 0
+      v = v + 1usize
+    }
+  }
+
+  if (anySpillCand && liveValsRest.len() > 0usize) {
+    try allocSpilledValTier(&mut liveValsRest, valSizeSlice, valIvPost, &mut valueOffsets, &mut heap8, &mut heap16, &mut widePool, &mut usedBytes, !hasReturnsTwice)
+  }
+
+  // For frame-pointer functions the first 128 bytes use disp8. Trade the
+  // coldest short spill home for a much hotter long one after all reuse
+  // decisions, swapping every occupant together and preserving alignment.
+  if (!canOmitFp && level.isOptimized() && firstSpill < 128 && usedAfter8 > 128
+    && !hasInlineAsm && !hasReturnsTwice) {
+    var scores: [16]u64 = {}
+    const weights = st.valWeights.asSlice()
+    var offs = valueOffsets.asMutSlice()
+    var hot = 0i32
+    var hottest = 0u64
+    for (var i: usize = 0; i < offs.len; i++) {
+      const depth = @cast<u64>(0 - @cast<i64>(offs[i]))
+      if (depth <= firstSpill || depth > usedAfter8) { continue }
+      if (depth <= 128) {
+        scores[@cast<usize>(depth / 8 - 1)] += weights[i]
+      } else if (weights[i] > hottest) {
+        hottest = weights[i]
+        hot = offs[i]
+      }
+    }
+    var cold = 0i32
+    var low = hottest / 4
+    for (var i: usize = @cast<usize>(firstSpill / 8); i < 16; i++) {
+      if (scores[i] < low) {
+        low = scores[i]
+        cold = 0 - @cast<i32>((i + 1) * 8)
+      }
+    }
+    if (cold != 0) {
+      for (var i: usize = 0; i < offs.len; i++) {
+        if (offs[i] == hot) { offs[i] = cold }
+        else if (offs[i] == cold) { offs[i] = hot }
+      }
+    }
+  }
+
+  var callerSaveOffset: i32 = 0
+  if (anyColdCallSave) {
+    usedBytes = alignUp(usedBytes + 48, 8)
+    callerSaveOffset = 0 - @cast<i32>(usedBytes)
+  }
+
+  var regSaveOffset: i32 = 0
+  if (hasVaStart) {
+    usedBytes = alignUp(usedBytes + 176, 16)
+    regSaveOffset = 0 - @cast<i32>(usedBytes)
+  }
+
+  const has16BLocal = usedBytes > usedAfter8
+  var subRspBytes: u64 = 0
+  var frameBaseOff: i32 = 0
+  if (canOmitFp) {
+    // Only leaves may use the red zone. A call also requires alignment
+    // padding when the local area is empty and the save count is even.
+    if (!hasCall && (usedBytes == 0 || (usedBytes <= 128 && !has16BLocal))) {
+      subRspBytes = 0
+      frameBaseOff = 0
+    } else {
+      // Outgoing stack arguments sit below the locals.
+      const aligned = alignUp(usedBytes, 16) + plan.outgoingArea
+      frameBaseOff = @cast<i32>(aligned)
+      const pad: u64 = (savedCount % 2 == 0usize) ? (8) : (0)
+      subRspBytes = aligned + pad
+    }
+  } else {
+    plan.outgoingArea = 0
+    const totalAligned = alignUp(usedBytes, 16)
+    subRspBytes = totalAligned - savedBytes
+    // For straight-line leaves, keep RBP for debug locations and use the SysV
+    // red zone. Saved registers are already above the current RSP.
+    // Preserve the regular frame for loops and transient stack uses.
+    if (!level.isOptimized() && blockCount == 1 && subRspBytes <= 128 && !hasCall && !hasInlineAsm
+      && !hasDynamicSlot && !st.hasMidBodyRspAdjust && !st.usesFrameAddress
+      && !hasVaStart && !hasReturnsTwice) {
+      subRspBytes = 0
+    }
+  }
+
+  var shrinkWrapLeafBlock = ~0usize
+  var shrinkWrapLeafSide: u8 = 255
+  var shrinkWrapCmpInst = ~0usize
+  // The padding that aligns a call is no reason to leave early.
+  const hasFrameWork = calleeMask != 0 || (canOmitFp ? hasCall && frameBaseOff > 0 : subRspBytes > 0)
+  if (shrinkLeafCand != ~0usize && hasFrameWork && hoistedSym0 == ~0usize && hoistedIntCount == 0usize && hoistedSwitchBlock == ~0usize && hoistedFpCount == 0usize) {
+    const lInstsV = blocksPool[shrinkLeafCand].instructions.asSlice()
+    var okLeafFinal = true
+    var li = 0usize
+    while (li < lInstsV.len && okLeafFinal) {
+      const lInst = &instsPool[lInstsV[li]]
+      if (!lInst.removed && lInst.result != noVal) {
+        const rI = @cast<usize>(lInst.result)
+        const isSkippedCarry = rI < fusedCarryRoleSlice.len && (fusedCarryRoleSlice[rI] == 1 || fusedCarryRoleSlice[rI] == 2 || fusedCarryRoleSlice[rI] == 5 || fusedCarryRoleSlice[rI] == 6)
+        const isSkipped = rI < valueCount && (foldedKindSlice[rI] != 0 || fusedSelCondSlice[rI] != 0 || fusedNotSlice[rI] != 0 || (anyZextAlias && zextAliasSlice[rI] != 0) || isSkippedCarry)
+        if (!isSkipped && rI < valueCount && valUsesSlice[rI] > 0usize) {
+          const rg = valRegsMut[rI]
+          const isCallerGpr = rg == 8 || rg == 9 || rg == 6 || rg == 7 || rg == 2 || rg == 1
+          if (!isCallerGpr || (shrinkLeafArgMask & (1u64 << @cast<u64>(rg))) != 0) {
+            okLeafFinal = false
+          }
+        }
+      }
+      li = li + 1usize
+    }
+    if (okLeafFinal) {
+      shrinkWrapLeafBlock = shrinkLeafCand
+      shrinkWrapLeafSide = shrinkLeafSide
+      shrinkWrapCmpInst = shrinkCmpInst
+    }
+  }
+
+  if (anyZextAlias) {
+    const zSrcSl = st.zextAliasSrc.asSlice()
+    const valOffMutZ = valueOffsets.asMutSlice()
+    const hasValOffs = valOffMutZ.len > 0usize
+    var zv = 0usize
+    while (zv < valueCount) {
+      if (zextAliasSlice[zv] != 0) {
+        const zs = zSrcSl[zv]
+        if (zs < valueCount) {
+          valRegsMut[zv] = valRegsMut[zs]
+          if (hasValOffs) { valOffMutZ[zv] = valOffMutZ[zs] }
+          // The early return runs before the arguments move to their homes.
+          if (shrinkWrapLeafBlock != ~0usize && valsPool[zv].definition == Definition.InstResult
+            && instsPool[valsPool[zv].owner].block == shrinkWrapLeafBlock) {
+            for (var k: usize = 0; k < 6; k++) {
+              if (incomingVals[k] == @cast<u64>(zs)) { valRegsMut[zv] = sysvCallerHint(k) }
+            }
+          }
+        }
+      }
+      zv = zv + 1usize
+    }
+  }
+
+  plan.slotOffsets = slotOffsets
+  plan.valueOffsets = valueOffsets
+  plan.valueSlotBase = valueSlotBase
+  plan.regSaveOffset = regSaveOffset
+  plan.savedCalleeMask = calleeMask
+  plan.savedCount = savedCount
+  plan.subRspBytes = subRspBytes
+  plan.fusedLoadOffsets = fusedLoadOffsets
+  plan.callerSaveOffset = callerSaveOffset
+  plan.coldCallSaveMask = coldCallSaveMask
+  plan.omitFramePointer = canOmitFp
+  plan.frameBaseOff = frameBaseOff
+  plan.hoistedSym0 = hoistedSym0
+  plan.hoistedSymReg0 = hoistedSymReg0
+  plan.hoistedSym1 = hoistedSym1
+  plan.hoistedSymReg1 = hoistedSymReg1
+  plan.hoistedIntCount = hoistedIntCount
+  plan.hoistedIntVals = hoistedIntVals
+  plan.hoistedIntRegs = hoistedIntRegs
+  plan.hoistedLoopIntBlock = hoistedLoopIntBlock
+  plan.hoistedLoopIntVal = hoistedLoopIntVal
+  plan.hoistedLoopIntReg = hoistedLoopIntReg
+  plan.hoistedLoopXmmBlock = hoistedLoopXmmBlock
+  plan.hoistedLoopXmmCount = hoistedLoopXmmCount
+  plan.hoistedLoopXmmVals = hoistedLoopXmmVals
+  plan.hoistedLoopXmmRegs = hoistedLoopXmmRegs
+  plan.selfLoopDeadXmmMask = selfLoopDeadXmmMask
+  if (hasTableSwitch || !branchHoistSides.isEmpty()) { plan.switchTargetLiveGpMask = switchTargetLiveGpMask }
+  plan.branchHoistSides = branchHoistSides
+  plan.hoistedSwitchBlock = hoistedSwitchBlock
+  plan.hoistedSwitchReg = hoistedSwitchReg
+  plan.hoistedFpCount = hoistedFpCount
+  plan.hoistedFpBits = hoistedFpBits
+  plan.hoistedFpDouble = hoistedFpDouble
+  plan.hoistedFpReg = hoistedFpReg
+  plan.shrinkWrapLeafBlock = shrinkWrapLeafBlock
+  plan.shrinkWrapLeafSide = shrinkWrapLeafSide
+  plan.shrinkWrapCmpInst = shrinkWrapCmpInst
+
+  // Keep the call-free path contiguous in branchy, acyclic functions.
+  // Reorder only after interval allocation, so pressure and live ranges
+  // are independent of this choice of fallthrough.
+  if (st.allowColdCallSave && level == OptLevel.O3 && blockCount >= 4 && blockCount <= 64 && loopsHeader.len == 0
+    && !hasInlineAsm && !hasReturnsTwice && st.switchCount == 0 && shrinkWrapLeafBlock == USIZE_MAX) {
+    var priority: [64]u8 = {}
+    for (var q: usize = 0; q < blockCount; q++) {
+      if (visitedSlice[q] == 0 || coldSlice[q] != 0) {
+        priority[q] = 2
+        continue
+      }
+      const list = blocksPool[q].instructions.asSlice()
+      for (var p: usize = 0; p < list.len; p++) {
+        const op = &instsPool[list[p]]
+        if (op.removed) { continue }
+        const call = match op.operation { Operation.Call { .. } | Operation.CallIndirect { .. } => true, _ => false }
+        if (call) {
+          priority[q] = 1
+          break
+        }
+      }
+    }
+    for (var q: usize = 0; q < blockCount; q++) {
+      const path = blocksPool[q].edges.asSlice()
+      if (priority[q] == 0 && path.len == 1 && priority[path[0].block] != 0) { priority[q] = 1 }
+    }
+    // Visit each block once, restarting at the first unplaced RPO block.
+    // Prefer continuing a guard chain to entering a side block.
+    var placed: [64]usize = {}
+    var count = 0usize
+    for (var q: usize = 0; q < orderSlice.len; q++) {
+      var cur = orderSlice[q]
+      while (priority[cur] != 255) {
+        placed[count] = cur
+        count++
+        priority[cur] = 255
+        const edges = blocksPool[cur].edges.asSlice()
+        if (edges.len == 0 || edges.len > 2) { break }
+        var chosen = edges[0].block
+        if (edges.len == 2) {
+          const alt = edges[1].block
+          const continues = blocksPool[chosen].exit == BlockExit.Jump && blocksPool[alt].exit == BlockExit.Branch
+          if (priority[chosen] > priority[alt] || (priority[chosen] == priority[alt] && continues)) { chosen = alt }
+        }
+        cur = chosen
+      }
+    }
+    if (count == orderSlice.len) {
+      const dst = plan.blockOrder.asMutSlice()
+      for (var q: usize = 0; q < count; q++) { dst[q] = placed[q] }
+    }
+  }
+  // In acyclic functions with local call saves, fall through to a
+  // shared return when the other side just calls and rejoins it.
+  // Move only a return with no adjacent predecessor or successor.
+  if (st.allowColdCallSave && level == OptLevel.O2 && blockCount >= 4 && blockCount <= 64 && loopsHeader.len == 0
+    && !hasInlineAsm && !hasReturnsTwice && st.switchCount == 0 && shrinkWrapLeafBlock == USIZE_MAX) {
+    const order = plan.blockOrder.asSlice()
+    var moveFrom = ~0usize
+    var moveTo = ~0usize
+    for (var i = 0usize; i + 2 < order.len; i++) {
+      const branch = &blocksPool[order[i]]
+      if (branch.exit != BlockExit.Branch) { continue }
+      const arm = &blocksPool[order[i + 1]]
+      if (arm.exit != BlockExit.Jump) { continue }
+      const join = arm.edges.asSlice()[0].block
+      if (blocksPool[join].exit != BlockExit.Return) { continue }
+      const edges = branch.edges.asSlice()
+      if (!((edges[0].block == order[i + 1] && edges[1].block == join)
+        || (edges[1].block == order[i + 1] && edges[0].block == join))) { continue }
+      const ids = arm.instructions.asSlice()
+      var hasCall = false
+      for (var j = 0usize; j < ids.len; j++) {
+        const inst = &instsPool[ids[j]]
+        if (inst.removed) { continue }
+        if let Operation.Call { .. } = inst.operation { hasCall = true }
+      }
+      if (!hasCall) { continue }
+      var k = i + 2
+      while (k < order.len && order[k] != join) { k++ }
+      if (k >= order.len || k == i + 2) { continue }
+      const prev = blocksPool[order[k - 1]].edges.asSlice()
+      var connected = false
+      for (var e = 0usize; e < prev.len; e++) {
+        if (prev[e].block == join) { connected = true }
+      }
+      if (connected) { continue }
+      moveFrom = k
+      moveTo = i + 1
+      break
+    }
+    if (moveFrom != ~0usize) {
+      const dst = plan.blockOrder.asMutSlice()
+      const join = dst[moveFrom]
+      while (moveFrom > moveTo) {
+        dst[moveFrom] = dst[moveFrom - 1]
+        moveFrom--
+      }
+      dst[moveTo] = join
+    }
+  }
+  return .Ok(true)
+}

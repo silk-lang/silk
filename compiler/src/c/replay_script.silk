@@ -1,0 +1,1075 @@
+//! Replay script engine, differential comparison, and counter budgets for
+//! `silk cc --replay script.toml` and `--differential` (§4.6).
+//!
+//! Supports all §4.6 edit kinds (`initial`, `trivia`, `trivia-in-body`, `body`,
+//! `signature`, `struct-field`, `macro`, `add`, `delete`, `rename`, `define`,
+//! `include-order`), emits and parses the standardized counter line per step,
+//! verifies counter ceilings/floors against `compiler/fixtures/replay/budgets.toml`
+//! without any wall-clock timing assertions, and compares cached vs fresh
+//! outputs and diagnostics under `--differential`.
+import c.diag { DiagCode, ResolvedDiagnostic, Severity, WarnGroup }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace, swap, take }
+import std.schema.toml as toml
+test import std.testing {
+  expectEqual,
+  expectErr,
+  expectFalse,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+/// Error raised when parsing or applying a replay script or budget file fails.
+pub owned struct ReplayScriptError {
+  pub reason: ByteBuf,
+}
+
+/// Unified error type returned by replay script parsing and workspace edits.
+pub owned enum ReplayError {
+  Script(ReplayScriptError),
+  Alloc(AllocError),
+}
+
+/// Every edit kind tracked by `silk cc --replay` (§4.6).
+pub enum EditKind {
+  Initial,
+  Trivia,
+  TriviaInBody,
+  Body,
+  Signature,
+  StructField,
+  Macro,
+  Add,
+  Delete,
+  Rename,
+  Define,
+  IncludeOrder,
+}
+
+/// Link mode reported on a replay counter line (§4.6).
+pub enum LinkMode {
+  /// No link step (e.g., `-E`, `-fsyntax-only`, or `-c`).
+  None,
+  /// Incremental/direct link via `DirectLink` (§4.5).
+  Direct,
+  /// Full system link.
+  Full,
+  /// Fragment relink without re-emitting unchanged fragments.
+  Relink,
+}
+
+/// One step's edit instruction parsed from `[[edit]]` in a replay `script.toml`.
+pub owned struct ReplayEdit {
+  pub kind: EditKind,
+  /// Target file/module path (or `"-"` for unit-level `define` / `include-order` edits).
+  pub file: ByteBuf,
+  pub find: Option<ByteBuf>,
+  pub replace: Option<ByteBuf>,
+  pub to: Option<ByteBuf>,
+  /// `-D` definitions to add or replace (for `define` edits).
+  pub defines: Vec<ByteBuf>,
+  /// `-U` macro names to remove (for `define` edits).
+  pub undefs: Vec<ByteBuf>,
+  /// Replacement `-I` include directory search list (for `include-order` edits).
+  pub includeDirs: Vec<ByteBuf>,
+}
+
+/// Parsed replay script (`script.toml`).
+pub owned struct ReplayScript {
+  pub name: ByteBuf,
+  pub inputs: Vec<ByteBuf>,
+  pub defines: Vec<ByteBuf>,
+  pub includeDirs: Vec<ByteBuf>,
+  pub edits: Vec<ReplayEdit>,
+}
+
+/// One in-memory file inside a [`ReplayWorkspace`].
+pub owned struct ReplayFile {
+  pub path: ByteBuf,
+  pub content: ByteBuf,
+}
+
+/// Mutable workspace state evolved step-by-step by [`ReplayWorkspace.applyEdit`].
+pub owned struct ReplayWorkspace {
+  _alloc: AllocRef,
+  pub files: Vec<ReplayFile>,
+  pub defines: Vec<ByteBuf>,
+  pub includeDirs: Vec<ByteBuf>,
+}
+
+/// Standardized §4.6 per-step counters (zero wall-clock timing fields).
+pub struct StepCounters {
+  pub filesLexed: u64,
+  pub inclusionsReplayed: u64,
+  pub inclusionsRun: u64,
+  pub declChunksReplayed: u64,
+  pub declChunksRun: u64,
+  pub bodiesReplayed: u64,
+  pub bodiesRun: u64,
+  pub fragmentsEmitted: u64,
+  pub linkMode: LinkMode,
+}
+
+/// One emitted step record on the `silk-cc-replay` log stream.
+pub owned struct StepRecord {
+  pub step: u64,
+  pub kind: EditKind,
+  pub target: ByteBuf,
+  pub counters: StepCounters,
+}
+
+/// One step's counter budget in `compiler/fixtures/replay/budgets.toml` (`[[cc-workspace.steps]]`).
+///
+/// Only deterministic count ceilings/floors and `link_mode` are permitted; no timing fields.
+pub owned struct CcStepBudget {
+  pub kind: ByteBuf,
+  pub target: ByteBuf,
+  pub maxFilesLexed: Option<u64>,
+  pub minInclusionsReplayed: Option<u64>,
+  pub maxInclusionsRun: Option<u64>,
+  pub minDeclChunksReplayed: Option<u64>,
+  pub maxDeclChunksRun: Option<u64>,
+  pub minBodiesReplayed: Option<u64>,
+  pub maxBodiesRun: Option<u64>,
+  pub maxFragmentsEmitted: Option<u64>,
+  pub linkMode: Option<ByteBuf>,
+}
+
+/// One C replay workspace's budgets from `budgets.toml` (`[[cc-workspace]]`).
+pub owned struct CcWorkspaceBudget {
+  pub name: ByteBuf,
+  pub steps: Vec<CcStepBudget>,
+}
+
+/// Result of comparing cached vs fresh compilation for one `--differential` step.
+pub owned struct DifferentialReport {
+  pub step: u64,
+  pub outputMatches: bool,
+  pub diagnosticsMatch: bool,
+  pub differences: Vec<ByteBuf>,
+}
+
+// Raw TOML schema shapes for decoding `script.toml`.
+owned struct RawEdit {
+  pub kind: ByteBuf,
+  pub file: Option<ByteBuf>,
+  pub module: Option<ByteBuf>,
+  pub find: Option<ByteBuf>,
+  pub replace: Option<ByteBuf>,
+  pub to: Option<ByteBuf>,
+  pub defines: Option<Vec<ByteBuf>>,
+  pub undefs: Option<Vec<ByteBuf>>,
+  pub includeDirs: Option<Vec<ByteBuf>>,
+}
+
+owned struct RawScript {
+  pub name: Option<ByteBuf>,
+  pub inputs: Option<Vec<ByteBuf>>,
+  pub defines: Option<Vec<ByteBuf>>,
+  pub includeDirs: Option<Vec<ByteBuf>>,
+  pub edit: Option<Vec<RawEdit>>,
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < left.len) {
+    if (left[i] != right[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn startsWith(slice: &[u8], prefix: &[u8]) -> bool {
+  return slice.len >= prefix.len && sameBytes(slice[0..prefix.len], prefix)
+}
+
+fn failText(a: AllocRef, msg: &[u8]) -> ReplayError {
+  var reason = match ByteBuf.fromSlice(a, msg) {
+    .Ok(b) => b,
+    .Err(e) => { return .Alloc(e) },
+  }
+  return .Script(ReplayScriptError { .reason = reason })
+}
+
+fn parseDecimalU64(text: &[u8]) -> Option<u64> {
+  if (text.len == 0) {
+    return .None
+  }
+  var acc: u64 = 0
+  var i: usize = 0
+  while (i < text.len) {
+    const ch = text[i]
+    if (ch < 48 || ch > 57) {
+      return .None
+    }
+    acc = acc * 10 + @cast<u64>(ch - 48)
+    i = i + 1
+  }
+  return .Some(acc)
+}
+
+fn unwrapU64Or(opt: Option<u64>, fallback: u64) -> u64 {
+  return match opt {
+    .Some(v) => v,
+    .None => fallback,
+  }
+}
+
+fn findBytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+  if (needle.len == 0) {
+    return .Some(0)
+  }
+  if (haystack.len < needle.len) {
+    return .None
+  }
+  const limit = haystack.len - needle.len + 1
+  var i: usize = 0
+  while (i < limit) {
+    if (sameBytes(haystack[i..i + needle.len], needle)) {
+      return .Some(i)
+    }
+    i = i + 1
+  }
+  return .None
+}
+
+fn macroNamePart(spec: &[u8]) -> &[u8] {
+  var i: usize = 0
+  while (i < spec.len) {
+    if (spec[i] == 61) {
+      return spec[0..i]
+    }
+    i = i + 1
+  }
+  return spec
+}
+
+// Removes element at `idx` from `v`, preserving relative order of remaining elements.
+fn removeOrderedByteBuf(v: &mut Vec<ByteBuf>, idx: usize) {
+  const n = v.len()
+  if (idx >= n) {
+    return
+  }
+  {
+    var sl = v.asMutSlice()
+    var k = idx
+    while (k + 1 < n) {
+      unsafe {
+        swap<ByteBuf>(&mut *(sl.ptr + k), &mut *(sl.ptr + k + 1))
+      }
+      k = k + 1
+    }
+  }
+  _ = v.pop()
+}
+
+impl EditKind {
+  /// Canonical kebab-case name matching `script.toml` and `budgets.toml` (§4.6).
+  pub fn spelling(self: Self) -> str<'static> {
+    match self {
+      EditKind.Initial => { return "initial" },
+      EditKind.Trivia => { return "trivia" },
+      EditKind.TriviaInBody => { return "trivia-in-body" },
+      EditKind.Body => { return "body" },
+      EditKind.Signature => { return "signature" },
+      EditKind.StructField => { return "struct-field" },
+      EditKind.Macro => { return "macro" },
+      EditKind.Add => { return "add" },
+      EditKind.Delete => { return "delete" },
+      EditKind.Rename => { return "rename" },
+      EditKind.Define => { return "define" },
+      EditKind.IncludeOrder => { return "include-order" },
+    }
+  }
+
+  /// Parses an edit kind name from `script.toml` or a replay log line.
+  pub fn parse(text: &[u8]) -> Option<EditKind> {
+    if (sameBytes(text, "initial")) { return .Some(EditKind.Initial) }
+    if (sameBytes(text, "trivia")) { return .Some(EditKind.Trivia) }
+    if (sameBytes(text, "trivia-in-body")) { return .Some(EditKind.TriviaInBody) }
+    if (sameBytes(text, "body")) { return .Some(EditKind.Body) }
+    if (sameBytes(text, "signature")) { return .Some(EditKind.Signature) }
+    if (sameBytes(text, "struct-field")) { return .Some(EditKind.StructField) }
+    if (sameBytes(text, "macro")) { return .Some(EditKind.Macro) }
+    if (sameBytes(text, "add")) { return .Some(EditKind.Add) }
+    if (sameBytes(text, "delete")) { return .Some(EditKind.Delete) }
+    if (sameBytes(text, "rename")) { return .Some(EditKind.Rename) }
+    if (sameBytes(text, "define")) { return .Some(EditKind.Define) }
+    if (sameBytes(text, "include-order")) { return .Some(EditKind.IncludeOrder) }
+    return .None
+  }
+}
+
+impl LinkMode {
+  /// Canonical lowercase spelling (`none`, `direct`, `full`, `relink`).
+  pub fn spelling(self: Self) -> str<'static> {
+    match self {
+      LinkMode.None => { return "none" },
+      LinkMode.Direct => { return "direct" },
+      LinkMode.Full => { return "full" },
+      LinkMode.Relink => { return "relink" },
+    }
+  }
+
+  /// Parses a link mode label from a replay log line or budget.
+  pub fn parse(text: &[u8]) -> Option<LinkMode> {
+    if (sameBytes(text, "none")) { return .Some(LinkMode.None) }
+    if (sameBytes(text, "direct")) { return .Some(LinkMode.Direct) }
+    if (sameBytes(text, "full")) { return .Some(LinkMode.Full) }
+    if (sameBytes(text, "relink")) { return .Some(LinkMode.Relink) }
+    return .None
+  }
+}
+
+impl StepCounters {
+  /// Zeroed counter set with `LinkMode.None`.
+  pub fn zero() -> StepCounters {
+    return StepCounters {
+      .filesLexed = 0,
+      .inclusionsReplayed = 0,
+      .inclusionsRun = 0,
+      .declChunksReplayed = 0,
+      .declChunksRun = 0,
+      .bodiesReplayed = 0,
+      .bodiesRun = 0,
+      .fragmentsEmitted = 0,
+      .linkMode = LinkMode.None,
+    }
+  }
+}
+
+impl StepRecord {
+  /// Formats the standardized §4.6 counter line for this step.
+  pub fn formatLine(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    var out = ByteBuf.new(a)
+    _ = try out.pushStr("silk-cc-replay step=")
+    _ = try out.pushU64(self.step)
+    _ = try out.pushStr(" kind=")
+    _ = try out.pushStr(self.kind.spelling())
+    _ = try out.pushStr(" target=")
+    _ = try out.pushBytes(self.target.asBytes())
+    _ = try out.pushStr(" files_lexed=")
+    _ = try out.pushU64(self.counters.filesLexed)
+    _ = try out.pushStr(" inclusions_replayed=")
+    _ = try out.pushU64(self.counters.inclusionsReplayed)
+    _ = try out.pushStr(" inclusions_run=")
+    _ = try out.pushU64(self.counters.inclusionsRun)
+    _ = try out.pushStr(" decl_chunks_replayed=")
+    _ = try out.pushU64(self.counters.declChunksReplayed)
+    _ = try out.pushStr(" decl_chunks_run=")
+    _ = try out.pushU64(self.counters.declChunksRun)
+    _ = try out.pushStr(" bodies_replayed=")
+    _ = try out.pushU64(self.counters.bodiesReplayed)
+    _ = try out.pushStr(" bodies_run=")
+    _ = try out.pushU64(self.counters.bodiesRun)
+    _ = try out.pushStr(" fragments_emitted=")
+    _ = try out.pushU64(self.counters.fragmentsEmitted)
+    _ = try out.pushStr(" link_mode=")
+    _ = try out.pushStr(self.counters.linkMode.spelling())
+    return .Ok(out)
+  }
+
+  /// Parses one `silk-cc-replay step=...` log line into a [`StepRecord`].
+  pub fn parseLine(a: AllocRef, line: &[u8]) -> Result<Option<StepRecord>, AllocError> {
+    if (!startsWith(line, "silk-cc-replay ")) {
+      return .Ok(.None)
+    }
+    var hasStep = false
+    var step: u64 = 0
+    var kind: Option<EditKind> = .None
+    var target = try ByteBuf.fromStr(a, "-")
+    var counters = StepCounters.zero()
+    var i: usize = 15
+    while (i < line.len) {
+      while (i < line.len && (line[i] == 32 || line[i] == 13 || line[i] == 10)) {
+        i = i + 1
+      }
+      if (i >= line.len) {
+        break
+      }
+      const start = i
+      while (i < line.len && line[i] != 32 && line[i] != 13 && line[i] != 10) {
+        i = i + 1
+      }
+      const field = line[start..i]
+      var eq: usize = 0
+      var foundEq = false
+      while (eq < field.len) {
+        if (field[eq] == 61) {
+          foundEq = true
+          break
+        }
+        eq = eq + 1
+      }
+      if (!foundEq) {
+        continue
+      }
+      const key = field[0..eq]
+      const val = field[eq + 1..field.len]
+      if (sameBytes(key, "step")) {
+        match parseDecimalU64(val) {
+          .Some(value) => {
+            step = value
+            hasStep = true
+          },
+          .None => {},
+        }
+      } else if (sameBytes(key, "kind")) {
+        kind = EditKind.parse(val)
+      } else if (sameBytes(key, "target")) {
+        var nextTgt = try ByteBuf.fromSlice(a, val)
+        var oldTgt = replace<ByteBuf>(&mut target, nextTgt)
+        _ = &oldTgt
+      } else if (sameBytes(key, "files_lexed")) {
+        counters.filesLexed = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "inclusions_replayed")) {
+        counters.inclusionsReplayed = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "inclusions_run")) {
+        counters.inclusionsRun = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "decl_chunks_replayed")) {
+        counters.declChunksReplayed = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "decl_chunks_run")) {
+        counters.declChunksRun = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "bodies_replayed")) {
+        counters.bodiesReplayed = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "bodies_run")) {
+        counters.bodiesRun = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "fragments_emitted")) {
+        counters.fragmentsEmitted = unwrapU64Or(parseDecimalU64(val), 0)
+      } else if (sameBytes(key, "link_mode")) {
+        match LinkMode.parse(val) {
+          .Some(value) => { counters.linkMode = value },
+          .None => {},
+        }
+      }
+    }
+    if (!hasStep) {
+      return .Ok(.None)
+    }
+    match kind {
+      .Some(value) => {
+        return .Ok(.Some(StepRecord {
+          .step = step,
+          .kind = value,
+          .target = target,
+          .counters = counters,
+        }))
+      },
+      .None => { return .Ok(.None) },
+    }
+  }
+}
+
+fn cloneVecByteBuf(a: AllocRef, src: &[ByteBuf]) -> Result<Vec<ByteBuf>, ReplayError> {
+  var out = Vec<ByteBuf>.new(a)
+  var i: usize = 0
+  while (i < src.len) {
+    var copied = match ByteBuf.fromSlice(a, src[i].asBytes()) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    match out.push(copied) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(.Alloc(e)) },
+    }
+    i = i + 1
+  }
+  return .Ok(out)
+}
+
+fn tomlErrToReplay(a: AllocRef, err: toml.TomlError, fallbackMsg: &[u8]) -> ReplayError {
+  return match err {
+    toml.TomlError.OutOfMemory => .Alloc(AllocError.OutOfMemory),
+    _ => failText(a, fallbackMsg),
+  }
+}
+
+impl ReplayScript {
+  /// Parses a `script.toml` document into a validated [`ReplayScript`].
+  pub fn parse(a: AllocRef, tomlBytes: &[u8]) -> Result<ReplayScript, ReplayError> {
+    var raw = match toml.decodeWithSpec<RawScript>(a, tomlBytes, toml.strictSpec()) {
+      .Ok(value) => value,
+      .Err(err) => { return .Err(tomlErrToReplay(a, err, "invalid replay script TOML")) },
+    }
+    var name = match take<ByteBuf>(&mut raw.name) {
+      .Some(value) => value,
+      .None => ByteBuf.new(a),
+    }
+    var inputs = match take<Vec<ByteBuf>>(&mut raw.inputs) {
+      .Some(value) => value,
+      .None => Vec<ByteBuf>.new(a),
+    }
+    var defines = match take<Vec<ByteBuf>>(&mut raw.defines) {
+      .Some(value) => value,
+      .None => Vec<ByteBuf>.new(a),
+    }
+    var includeDirs = match take<Vec<ByteBuf>>(&mut raw.includeDirs) {
+      .Some(value) => value,
+      .None => Vec<ByteBuf>.new(a),
+    }
+    var edits = Vec<ReplayEdit>.new(a)
+    match take<Vec<RawEdit>>(&mut raw.edit) {
+      .Some(editList) => {
+        var rawEdits = editList
+        var slice = rawEdits.asMutSlice()
+        var idx: usize = 0
+        while (idx < slice.len) {
+          var entry = &mut slice[idx]
+          const kind = match EditKind.parse(entry.kind.asBytes()) {
+            .Some(value) => value,
+            .None => { return .Err(failText(a, "unknown replay edit kind")) },
+          }
+          if (kind == EditKind.Initial) {
+            return .Err(failText(a, "replay script must not declare an explicit 'initial' edit"))
+          }
+          var file = match take<ByteBuf>(&mut entry.file) {
+            .Some(value) => value,
+            .None => match take<ByteBuf>(&mut entry.module) {
+              .Some(value) => value,
+              .None => match ByteBuf.fromStr(a, "-") {
+                .Ok(b) => b,
+                .Err(e) => { return .Err(.Alloc(e)) },
+              },
+            },
+          }
+          var findOpt = take<ByteBuf>(&mut entry.find)
+          var replaceOpt = take<ByteBuf>(&mut entry.replace)
+          var toOpt = take<ByteBuf>(&mut entry.to)
+          var editDefines = match take<Vec<ByteBuf>>(&mut entry.defines) {
+            .Some(value) => value,
+            .None => Vec<ByteBuf>.new(a),
+          }
+          var editUndefs = match take<Vec<ByteBuf>>(&mut entry.undefs) {
+            .Some(value) => value,
+            .None => Vec<ByteBuf>.new(a),
+          }
+          var editIncludeDirs = match take<Vec<ByteBuf>>(&mut entry.includeDirs) {
+            .Some(value) => value,
+            .None => Vec<ByteBuf>.new(a),
+          }
+          // Validate per-kind required fields.
+          match kind {
+            EditKind.Rename => {
+              if (Type.isVariant(&toOpt, .None)) {
+                return .Err(failText(a, "rename edit requires 'to'"))
+              }
+            },
+            EditKind.Define => {
+              if (editDefines.len() == 0 && editUndefs.len() == 0) {
+                return .Err(failText(a, "define edit requires 'defines' or 'undefs'"))
+              }
+            },
+            EditKind.IncludeOrder => {
+              if (editIncludeDirs.len() == 0) {
+                return .Err(failText(a, "include-order edit requires 'include-dirs'"))
+              }
+            },
+            _ => {
+              if (Type.isVariant(&findOpt, .None) || Type.isVariant(&replaceOpt, .None)) {
+                return .Err(failText(a, "text edit requires both 'find' and 'replace'"))
+              }
+            },
+          }
+          match edits.push(ReplayEdit {
+            .kind = kind,
+            .file = file,
+            .find = findOpt,
+            .replace = replaceOpt,
+            .to = toOpt,
+            .defines = editDefines,
+            .undefs = editUndefs,
+            .includeDirs = editIncludeDirs,
+          }) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(.Alloc(e)) },
+          }
+          idx = idx + 1
+        }
+      },
+      .None => {},
+    }
+    return .Ok(ReplayScript {
+      .name = name,
+      .inputs = inputs,
+      .defines = defines,
+      .includeDirs = includeDirs,
+      .edits = edits,
+    })
+  }
+}
+
+impl ReplayWorkspace {
+  /// Creates an empty replay workspace.
+  pub fn new(a: AllocRef) -> ReplayWorkspace {
+    return ReplayWorkspace {
+      ._alloc = a,
+      .files = Vec<ReplayFile>.new(a),
+      .defines = Vec<ByteBuf>.new(a),
+      .includeDirs = Vec<ByteBuf>.new(a),
+    }
+  }
+
+  /// Alias for [`ReplayWorkspace.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> ReplayWorkspace {
+    return ReplayWorkspace.new(a)
+  }
+
+  /// Adds a file to the workspace.
+  pub fn addFile(self: &mut Self, path: str, content: &[u8]) -> Result<bool, AllocError> {
+    return self.files.push(ReplayFile {
+      .path = try ByteBuf.fromStr(self._alloc, path),
+      .content = try ByteBuf.fromSlice(self._alloc, content),
+    })
+  }
+
+  /// Returns the current contents of `path`, if present.
+  pub fn fileContent<'a>(self: &'a Self, path: str) -> Option<&'a [u8]> {
+    const items = self.files.asSlice()
+    var i: usize = 0
+    while (i < items.len) {
+      if (sameBytes(items[i].path.asBytes(), path)) {
+        return .Some(items[i].content.asBytes())
+      }
+      i = i + 1
+    }
+    return .None
+  }
+
+  /// Applies one [`ReplayEdit`] in-place to the workspace state.
+  pub fn applyEdit(self: &mut Self, edit: &ReplayEdit) -> Result<bool, ReplayError> {
+    var a = self._alloc
+    match edit.kind {
+      EditKind.Initial => {
+        return .Ok(true)
+      },
+      EditKind.Rename => {
+        const newPath = match &edit.to {
+          .Some(value) => value.asBytes(),
+          .None => { return .Err(failText(a, "rename edit missing 'to'")) },
+        }
+        const targetPath = edit.file.asBytes()
+        var items = self.files.asMutSlice()
+        var i: usize = 0
+        while (i < items.len) {
+          if (sameBytes(items[i].path.asBytes(), targetPath)) {
+            var nextPath = match ByteBuf.fromSlice(a, newPath) {
+              .Ok(b) => b,
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            var oldPath = replace<ByteBuf>(&mut items[i].path, nextPath)
+            _ = &oldPath
+            return .Ok(true)
+          }
+          i = i + 1
+        }
+        return .Err(failText(a, "rename edit target file not found"))
+      },
+      EditKind.Define => {
+        // Remove any explicitly undefined macros first.
+        const undefs = edit.undefs.asSlice()
+        var u: usize = 0
+        while (u < undefs.len) {
+          const targetName = undefs[u].asBytes()
+          var j: usize = 0
+          while (j < self.defines.len()) {
+            const matches = sameBytes(macroNamePart(self.defines.asSlice()[j].asBytes()), targetName)
+            if (matches) {
+              removeOrderedByteBuf(&mut self.defines, j)
+            } else {
+              j = j + 1
+            }
+          }
+          u = u + 1
+        }
+        // Apply/override each new define spec.
+        const defs = edit.defines.asSlice()
+        var d: usize = 0
+        while (d < defs.len) {
+          const newSpec = defs[d].asBytes()
+          const newName = macroNamePart(newSpec)
+          var replaced = false
+          {
+            var defsMut = self.defines.asMutSlice()
+            var j: usize = 0
+            while (j < defsMut.len) {
+              if (sameBytes(macroNamePart(defsMut[j].asBytes()), newName)) {
+                var nextSpec = match ByteBuf.fromSlice(a, newSpec) {
+                  .Ok(b) => b,
+                  .Err(e) => { return .Err(.Alloc(e)) },
+                }
+                var oldSpec = replace<ByteBuf>(&mut defsMut[j], nextSpec)
+                _ = &oldSpec
+                replaced = true
+                break
+              }
+              j = j + 1
+            }
+          }
+          if (!replaced) {
+            var specCopy = match ByteBuf.fromSlice(a, newSpec) {
+              .Ok(b) => b,
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            match self.defines.push(specCopy) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+          }
+          d = d + 1
+        }
+        return .Ok(true)
+      },
+      EditKind.IncludeOrder => {
+        var nextDirs = try cloneVecByteBuf(a, edit.includeDirs.asSlice())
+        var oldDirs = replace<Vec<ByteBuf>>(&mut self.includeDirs, nextDirs)
+        _ = &oldDirs
+        return .Ok(true)
+      },
+      _ => {
+        const needle = match &edit.find {
+          .Some(value) => value.asBytes(),
+          .None => { return .Err(failText(a, "text edit missing 'find'")) },
+        }
+        const replacement = match &edit.replace {
+          .Some(value) => value.asBytes(),
+          .None => { return .Err(failText(a, "text edit missing 'replace'")) },
+        }
+        const targetPath = edit.file.asBytes()
+        var items = self.files.asMutSlice()
+        var i: usize = 0
+        while (i < items.len) {
+          if (sameBytes(items[i].path.asBytes(), targetPath)) {
+            const cur = items[i].content.asBytes()
+            const pos = match findBytes(cur, needle) {
+              .Some(value) => value,
+              .None => { return .Err(failText(a, "edit 'find' text not found in target file")) },
+            }
+            var updated = ByteBuf.new(a)
+            match updated.pushBytes(cur[0..pos]) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            match updated.pushBytes(replacement) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            const after = pos + needle.len
+            match updated.pushBytes(cur[after..cur.len]) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(.Alloc(e)) },
+            }
+            var oldContent = replace<ByteBuf>(&mut items[i].content, updated)
+            _ = &oldContent
+            return .Ok(true)
+          }
+          i = i + 1
+        }
+        return .Err(failText(a, "edit target file not found"))
+      },
+    }
+  }
+}
+
+/// Decodes `budgets.toml` and returns the `[[cc-workspace]]` entry named `workspaceName`.
+/// Top-level unknown keys (such as Silk `[[workspace]]` tables) are ignored, while each
+/// `[[cc-workspace]]` and `[[cc-workspace.steps]]` table is strictly validated.
+pub fn parseCcBudgets(
+  a: AllocRef,
+  tomlBytes: &[u8],
+  workspaceName: str,
+) -> Result<CcWorkspaceBudget, ReplayError> {
+  var doc = match toml.parseTomlDoc(a, tomlBytes) {
+    .Ok(d) => d,
+    .Err(err) => { return .Err(tomlErrToReplay(a, err, "invalid cc-workspace budgets TOML")) },
+  }
+  var arrId = doc.findTableKey(doc.root(), "cc-workspace")
+  if (arrId == toml.TOML_NONE) {
+    return .Err(failText(a, "budgets file has no [[cc-workspace]] entries"))
+  }
+  var arrNode = doc.getNode(arrId)
+  if (arrNode.kind != toml.TomlKind.Array) {
+    return .Err(failText(a, "invalid cc-workspace budgets TOML"))
+  }
+
+  var spec = toml.strictSpec()
+  var found: Option<CcWorkspaceBudget> = .None
+  var child = arrNode.firstChild
+  while (child != toml.TOML_NONE) {
+    var ws = toml.makeDefault<CcWorkspaceBudget>(a)
+    match toml.decodeNodeInto<CcWorkspaceBudget>(a, tomlBytes, &doc, child, spec, &mut ws) {
+      .Ok(_) => {},
+      .Err(err) => { return .Err(tomlErrToReplay(a, err, "invalid cc-workspace budgets TOML")) },
+    }
+    if (sameBytes(ws.name.asBytes(), workspaceName)) {
+      if (Type.isVariant(&found, .Some)) {
+        return .Err(failText(a, "duplicate [[cc-workspace]] name in budgets file"))
+      }
+      var oldFound = replace<Option<CcWorkspaceBudget>>(&mut found, .Some(ws))
+      _ = &oldFound
+    }
+    child = doc.getNode(child).nextSibling
+  }
+
+  match take<CcWorkspaceBudget>(&mut found) {
+    .Some(value) => { return .Ok(value) },
+    .None => { return .Err(failText(a, "cc-workspace name not found in budgets file")) },
+  }
+}
+
+fn pushFailure(a: AllocRef, failures: &mut Vec<ByteBuf>, step: u64, detail: &[u8]) -> Result<bool, AllocError> {
+  var msg = ByteBuf.new(a)
+  _ = try msg.pushStr("step ")
+  _ = try msg.pushU64(step)
+  _ = try msg.pushStr(": ")
+  _ = try msg.pushBytes(detail)
+  return failures.push(msg)
+}
+
+/// Checks observed [`StepRecord`]s against `budget`, returning human-readable failure messages
+/// (empty when all ceilings, floors, kinds, targets, and link modes pass).
+pub fn checkBudgets(
+  a: AllocRef,
+  budget: &CcWorkspaceBudget,
+  steps: &[StepRecord],
+) -> Result<Vec<ByteBuf>, AllocError> {
+  var failures = Vec<ByteBuf>.new(a)
+  const expected = budget.steps.asSlice()
+  if (steps.len != expected.len) {
+    _ = try failures.push(try ByteBuf.fromStr(a, "step count does not match budget"))
+    return .Ok(failures)
+  }
+  var i: usize = 0
+  while (i < expected.len) {
+    const want = &expected[i]
+    const got = &steps[i]
+    const stepNum = got.step
+    if (!sameBytes(got.kind.spelling(), want.kind.asBytes())) {
+      _ = try pushFailure(a, &mut failures, stepNum, "edit kind does not match budget")
+    }
+    if (!sameBytes(want.target.asBytes(), got.target.asBytes())) {
+      _ = try pushFailure(a, &mut failures, stepNum, "target does not match budget")
+    }
+    match want.maxFilesLexed {
+      .Some(limit) => {
+        if (got.counters.filesLexed > limit) {
+          _ = try pushFailure(a, &mut failures, stepNum, "files_lexed exceeded budget ceiling")
+        }
+      },
+      .None => {},
+    }
+    match want.minInclusionsReplayed {
+      .Some(floor) => {
+        if (got.counters.inclusionsReplayed < floor) {
+          _ = try pushFailure(a, &mut failures, stepNum, "inclusions_replayed fell below budget floor")
+        }
+      },
+      .None => {},
+    }
+    match want.maxInclusionsRun {
+      .Some(limit) => {
+        if (got.counters.inclusionsRun > limit) {
+          _ = try pushFailure(a, &mut failures, stepNum, "inclusions_run exceeded budget ceiling")
+        }
+      },
+      .None => {},
+    }
+    match want.minDeclChunksReplayed {
+      .Some(floor) => {
+        if (got.counters.declChunksReplayed < floor) {
+          _ = try pushFailure(a, &mut failures, stepNum, "decl_chunks_replayed fell below budget floor")
+        }
+      },
+      .None => {},
+    }
+    match want.maxDeclChunksRun {
+      .Some(limit) => {
+        if (got.counters.declChunksRun > limit) {
+          _ = try pushFailure(a, &mut failures, stepNum, "decl_chunks_run exceeded budget ceiling")
+        }
+      },
+      .None => {},
+    }
+    match want.minBodiesReplayed {
+      .Some(floor) => {
+        if (got.counters.bodiesReplayed < floor) {
+          _ = try pushFailure(a, &mut failures, stepNum, "bodies_replayed fell below budget floor")
+        }
+      },
+      .None => {},
+    }
+    match want.maxBodiesRun {
+      .Some(limit) => {
+        if (got.counters.bodiesRun > limit) {
+          _ = try pushFailure(a, &mut failures, stepNum, "bodies_run exceeded budget ceiling")
+        }
+      },
+      .None => {},
+    }
+    match want.maxFragmentsEmitted {
+      .Some(limit) => {
+        if (got.counters.fragmentsEmitted > limit) {
+          _ = try pushFailure(a, &mut failures, stepNum, "fragments_emitted exceeded budget ceiling")
+        }
+      },
+      .None => {},
+    }
+    match &want.linkMode {
+      .Some(wantMode) => {
+        if (!sameBytes(got.counters.linkMode.spelling(), wantMode.asBytes())) {
+          _ = try pushFailure(a, &mut failures, stepNum, "link_mode does not match budget")
+        }
+      },
+      .None => {},
+    }
+    i = i + 1
+  }
+  return .Ok(failures)
+}
+
+impl DifferentialReport {
+  /// Returns true when cached and fresh runs produced byte-identical output and identical diagnostics.
+  pub fn isClean(self: &Self) -> bool {
+    return self.outputMatches && self.diagnosticsMatch && self.differences.len() == 0
+  }
+
+  /// Formats `silk-cc-replay-differential step=<N> differences=<K>`.
+  pub fn formatLine(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    var out = ByteBuf.new(a)
+    _ = try out.pushStr("silk-cc-replay-differential step=")
+    _ = try out.pushU64(self.step)
+    _ = try out.pushStr(" differences=")
+    _ = try out.pushU64(@cast<u64>(self.differences.len()))
+    return .Ok(out)
+  }
+}
+
+/// Compares cached vs fresh compilation outputs and resolved diagnostics (§4.6 `--differential`).
+pub fn compareDifferential(
+  a: AllocRef,
+  step: u64,
+  cachedOutput: &[u8],
+  cachedDiags: &[ResolvedDiagnostic],
+  freshOutput: &[u8],
+  freshDiags: &[ResolvedDiagnostic],
+) -> Result<DifferentialReport, AllocError> {
+  var differences = Vec<ByteBuf>.new(a)
+  var outputMatches = true
+  if (!sameBytes(cachedOutput, freshOutput)) {
+    outputMatches = false
+    var offset: usize = 0
+    const minLen = (cachedOutput.len < freshOutput.len) ? cachedOutput.len : freshOutput.len
+    while (offset < minLen && cachedOutput[offset] == freshOutput[offset]) {
+      offset = offset + 1
+    }
+    var msg = ByteBuf.new(a)
+    _ = try msg.pushStr("output bytes differ at offset ")
+    _ = try msg.pushU64(@cast<u64>(offset))
+    _ = try pushFailure(a, &mut differences, step, msg.asBytes())
+  }
+
+  var diagnosticsMatch = true
+  if (cachedDiags.len != freshDiags.len) {
+    diagnosticsMatch = false
+    _ = try pushFailure(a, &mut differences, step, "diagnostic count differs between cached and fresh runs")
+  } else {
+    var i: usize = 0
+    while (i < cachedDiags.len) {
+      const left = &cachedDiags[i]
+      const right = &freshDiags[i]
+      const sameDiag = left.code == right.code
+        && left.severity == right.severity
+        && left.line == right.line
+        && left.col == right.col
+        && left.endLine == right.endLine
+        && left.endCol == right.endCol
+        && sameBytes(left.file.asBytes(), right.file.asBytes())
+      && sameBytes(left.message.asBytes(), right.message.asBytes())
+      if (!sameDiag) {
+        diagnosticsMatch = false
+        var msg = ByteBuf.new(a)
+        _ = try msg.pushStr("diagnostic mismatch at index ")
+        _ = try msg.pushU64(@cast<u64>(i))
+        _ = try pushFailure(a, &mut differences, step, msg.asBytes())
+      }
+      i = i + 1
+    }
+  }
+
+  return .Ok(DifferentialReport {
+    .step = step,
+    .outputMatches = outputMatches,
+    .diagnosticsMatch = diagnosticsMatch,
+    .differences = differences,
+  })
+}
+
+test "ReplayScript parse, workspace edits, StepRecord round-trip, budgets, and differential" {
+  var a = testAlloc()
+  var scriptToml: str = "name = \"demo\"\ninputs = [\"main.c\"]\n\n[[edit]]\nkind = \"body\"\nfile = \"main.c\"\nfind = \"return 1;\"\nreplace = \"return 2;\"\n\n[[edit]]\nkind = \"define\"\ndefines = [\"FOO=2\"]\nundefs = [\"BAR\"]\n"
+  var script = expectOk<ReplayScript, ReplayError>(ReplayScript.parse(a, scriptToml))
+  expectStrEqual(script.name.asStr(), "demo")
+  expectEqual<usize>(script.edits.len(), 2)
+
+  var ws = ReplayWorkspace.new(a)
+  _ = expectOk<bool, AllocError>(ws.addFile("main.c", "int main(void) { return 1; }\n"))
+  _ = expectOk<bool, AllocError>(ws.defines.push(expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "BAR=1"))))
+  _ = expectOk<bool, AllocError>(ws.defines.push(expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "FOO=1"))))
+
+  _ = expectOk<bool, ReplayError>(ws.applyEdit(&script.edits.asSlice()[0]))
+  match ws.fileContent("main.c") {
+    .Some(c) => { expectStrEqual(c, "int main(void) { return 2; }\n") },
+    .None => { expectTrue(false) },
+  }
+
+  _ = expectOk<bool, ReplayError>(ws.applyEdit(&script.edits.asSlice()[1]))
+  expectEqual<usize>(ws.defines.len(), 1)
+  expectStrEqual(ws.defines.asSlice()[0].asStr(), "FOO=2")
+
+  var rec = StepRecord {
+    .step = 1,
+    .kind = EditKind.Body,
+    .target = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "main.c")),
+    .counters = StepCounters {
+      .filesLexed = 1,
+      .inclusionsReplayed = 3,
+      .inclusionsRun = 0,
+      .declChunksReplayed = 2,
+      .declChunksRun = 0,
+      .bodiesReplayed = 4,
+      .bodiesRun = 1,
+      .fragmentsEmitted = 1,
+      .linkMode = LinkMode.Relink,
+    },
+  }
+  var line = expectOk<ByteBuf, AllocError>(rec.formatLine(a))
+  var parsed = expectSome<StepRecord>(expectOk<Option<StepRecord>, AllocError>(StepRecord.parseLine(a, line.asBytes())))
+  expectEqual<u64>(parsed.step, 1)
+  expectEqual<u64>(parsed.counters.bodiesReplayed, 4)
+  expectTrue(parsed.counters.linkMode == LinkMode.Relink)
+
+  var budgetsToml: str = "[[workspace]]\nname = \"silk-only\"\n\n[[cc-workspace]]\nname = \"demo\"\n[[cc-workspace.steps]]\nkind = \"body\"\ntarget = \"main.c\"\nmax-files-lexed = 1\nmin-bodies-replayed = 4\nlink-mode = \"relink\"\n"
+  var budget = expectOk<CcWorkspaceBudget, ReplayError>(parseCcBudgets(a, budgetsToml, "demo"))
+  var steps = Vec<StepRecord>.new(a)
+  _ = expectOk<bool, AllocError>(steps.push(parsed))
+  var failures = expectOk<Vec<ByteBuf>, AllocError>(checkBudgets(a, &budget, steps.asSlice()))
+  expectEqual<usize>(failures.len(), 0)
+
+  // Differential comparison
+  var noDiags: &[ResolvedDiagnostic] = { .ptr = nullptr, .len = 0 }
+  var cleanRep = expectOk<DifferentialReport, AllocError>(compareDifferential(a, 1, "obj", noDiags, "obj", noDiags))
+  expectTrue(cleanRep.isClean())
+  var diffRep = expectOk<DifferentialReport, AllocError>(compareDifferential(a, 1, "objA", noDiags, "objB", noDiags))
+  expectFalse(diffRep.isClean())
+  expectEqual<usize>(diffRep.differences.len(), 1)
+}

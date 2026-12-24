@@ -345,7 +345,7 @@ static void silk_u_neg(uint32_t *dst, const uint32_t *src, uint32_t bits) {
   silk_mask_top(dst, bits);
 }
 
-void SILK_RT_PREFIX(__silk_bitint_mul)(
+void SILK_RT_PREFIX(__silkrt_bitint_mul)(
     uint32_t *dst, const uint32_t *a, const uint32_t *b, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   for (uint32_t i = 0; i < n; i++) dst[i] = 0u;
@@ -360,7 +360,7 @@ void SILK_RT_PREFIX(__silk_bitint_mul)(
   silk_mask_top(dst, bits);
 }
 
-void SILK_RT_PREFIX(__silk_bitint_shl)(
+void SILK_RT_PREFIX(__silkrt_bitint_shl)(
     uint32_t *dst, const uint32_t *a, uint32_t shift, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   for (uint32_t i = 0; i < n; i++) dst[i] = 0u;
@@ -380,7 +380,7 @@ void SILK_RT_PREFIX(__silk_bitint_shl)(
   silk_mask_top(dst, bits);
 }
 
-void SILK_RT_PREFIX(__silk_bitint_lshr)(
+void SILK_RT_PREFIX(__silkrt_bitint_lshr)(
     uint32_t *dst, const uint32_t *a, uint32_t shift, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   uint32_t top = silk_top_mask(bits);
@@ -402,7 +402,7 @@ void SILK_RT_PREFIX(__silk_bitint_lshr)(
   silk_mask_top(dst, bits);
 }
 
-void SILK_RT_PREFIX(__silk_bitint_ashr)(
+void SILK_RT_PREFIX(__silkrt_bitint_ashr)(
     uint32_t *dst, const uint32_t *a, uint32_t shift, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   int neg = bits > 0u && silk_bit_get(a, bits - 1u);
@@ -412,7 +412,7 @@ void SILK_RT_PREFIX(__silk_bitint_ashr)(
     silk_mask_top(dst, bits);
     return;
   }
-  SILK_RT_PREFIX(__silk_bitint_lshr)(dst, a, shift, bits);
+  SILK_RT_PREFIX(__silkrt_bitint_lshr)(dst, a, shift, bits);
   if (neg && shift > 0u) {
     for (uint32_t b = bits - shift; b < bits; b++) {
       silk_bit_set(dst, b);
@@ -421,7 +421,7 @@ void SILK_RT_PREFIX(__silk_bitint_ashr)(
   silk_mask_top(dst, bits);
 }
 
-void SILK_RT_PREFIX(__silk_bitint_udivmod)(
+void SILK_RT_PREFIX(__silkrt_bitint_udivmod)(
     uint32_t *q, uint32_t *r, const uint32_t *a, const uint32_t *b, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   uint32_t b_masked[64];
@@ -459,7 +459,7 @@ void SILK_RT_PREFIX(__silk_bitint_udivmod)(
   if (r) { for (uint32_t i = 0; i < n; i++) r[i] = rem[i]; }
 }
 
-void SILK_RT_PREFIX(__silk_bitint_sdivmod)(
+void SILK_RT_PREFIX(__silkrt_bitint_sdivmod)(
     uint32_t *q, uint32_t *r, const uint32_t *a, const uint32_t *b, uint32_t bits) {
   uint32_t n = silk_limbs(bits);
   int neg_a = bits > 0u && silk_bit_get(a, bits - 1u);
@@ -467,7 +467,7 @@ void SILK_RT_PREFIX(__silk_bitint_sdivmod)(
   uint32_t ua[64], ub[64], uq[64], ur[64];
   if (neg_a) silk_u_neg(ua, a, bits); else { for (uint32_t i = 0; i < n; i++) ua[i] = a[i]; silk_mask_top(ua, bits); }
   if (neg_b) silk_u_neg(ub, b, bits); else { for (uint32_t i = 0; i < n; i++) ub[i] = b[i]; silk_mask_top(ub, bits); }
-  SILK_RT_PREFIX(__silk_bitint_udivmod)(uq, ur, ua, ub, bits);
+  SILK_RT_PREFIX(__silkrt_bitint_udivmod)(uq, ur, ua, ub, bits);
   if (q) {
     if (neg_a ^ neg_b) silk_u_neg(q, uq, bits);
     else { for (uint32_t i = 0; i < n; i++) q[i] = uq[i]; }

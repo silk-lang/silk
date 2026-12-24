@@ -1,0 +1,1496 @@
+//! Top-level function body, C-ABI parameter/return lowering, and closure/fn-thunk body lowering
+//! (`lang.lower_ssa.body`).
+//!
+//! Level 5 of the strictly acyclic `lang.lower_ssa` DAG: lowers `TypedBody` (`lowerFunctionBody`,
+//! `lowerFunctionBodyWith`), closure bodies (`lowerLambdaBody`), and fn-to-closure trampoline
+//! thunks (`lowerFnThunk`) into finished `LoweredBodySsa` functions with full C-ABI classification
+//! and deterministic `DropPlan` elaboration.
+import backend.cabi_classifier as CAbi
+import backend.cabi_classifier { Classification, Extension, Passing, Piece, RegisterClass, Shape }
+import backend.ssa_always { CopiedCall }
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  CallingConvention,
+  Cast,
+  Kind,
+  Operation,
+  ParameterAbi,
+  SsaFunction,
+  noValue,
+}
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc as Loc
+import c.standard { LanguageMode }
+import lang.layout as Layout
+import lang.lower_data as LD
+import lang.lower_data { CDataObject }
+import lang.lower_ssa.calls_builtins as Calls
+import lang.lower_ssa.expr_stmt as ExprStmt
+import lang.lower_ssa.state {
+  isVectorEntry,
+  DropEntry,
+  ChildMask,
+  LinkFact,
+  LoweredBodySsa,
+  SsaLowerer,
+  SizeAlign,
+  allDropFieldsMask,
+  bodyHasExtraDrops,
+  bodyHasLabelDiff,
+  cFunctionAttributes,
+  cTypeToSsaKind,
+  coercedExtent,
+  directPointerClassification,
+  dummyLowerExprHook,
+  dummyLowerLValueHook,
+  emitCallIndirect,
+  ignoredClassification,
+  isAggregateType,
+  isBoolCType,
+  isInlineClosureEnv,
+  isX87LongDoubleCType,
+  linkFactsOf,
+  markFunctionAttributes,
+  maxU64,
+  pieceToSsaKind,
+  stmtExprTailType,
+  targetSizeAlign,
+  toAbiExtension,
+}
+import lang.parser as P
+import lang.parser { DeclSession, TestFallibleSpec }
+import lang.pragma_state { StdcSwitch }
+import lang.stmt {
+  BodyLabelRecord,
+  LocalDecl,
+  NO_STMT,
+  StaticLocalRecord,
+  TypedBody,
+  TypedStmt,
+}
+import lang.type { TypeArena, TypeId, TypeKind }
+import lang.typed_tree {
+  ExprKind,
+  FnThunkRecord,
+  LambdaParam,
+  LambdaRecord,
+  NO_DECL,
+  NO_EXPR,
+  Span,
+  TypedDecl,
+  TypedExpr,
+}
+import semantic.ctarget { CTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace, swap }
+
+pub fn classifyCAbiReturn(
+  a: AllocRef,
+  types: &TypeArena,
+  retTy: TypeId,
+  target: &CTarget,
+  vectors: bool,
+) -> Result<Classification, AllocError> {
+  const tObj = target.target()
+  const retShape = match vectors ? try Layout.toVectorShape(a, types, retTy, target) : try Layout.toAbiShape(a, types, retTy, target) {
+    .Some(value) => value,
+    .None => Shape.unit(a),
+  }
+  return .Ok(match try CAbi.classify(a, &retShape, &tObj, true) {
+    .Some(value) => value,
+    .None => ignoredClassification(a),
+  })
+}
+
+pub fn classifyCAbiParam(
+  a: AllocRef,
+  types: &TypeArena,
+  paramTy: TypeId,
+  ptrBytes: u64,
+  target: &CTarget,
+  vectors: bool,
+) -> Result<Classification, AllocError> {
+  const tObj = target.target()
+  const sh = match vectors ? try Layout.toVectorShape(a, types, paramTy, target) : try Layout.toAbiShape(a, types, paramTy, target) {
+    .Some(value) => value,
+    .None => Shape.pointer(a, @cast<usize>(ptrBytes)),
+  }
+  return .Ok(match try CAbi.classify(a, &sh, &tObj, false) {
+    .Some(value) => value,
+    .None => directPointerClassification(a, @cast<usize>(ptrBytes)),
+  })
+}
+
+pub fn setFunctionReturnAbi(
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  retTy: TypeId,
+  retCls: &Classification,
+  ptrBits: usize,
+  target: &CTarget,
+) {
+  match retCls.passing {
+    Passing.Ignore | Passing.Indirect => {
+      f.setResult(Kind.unit())
+    },
+    Passing.Direct => {
+      f.setResult(cTypeToSsaKind(types, retTy, target))
+      if (retCls.directClass == RegisterClass.X87) {
+        f.setResultClass(AbiValueClass.X87)
+      }
+    },
+    Passing.Coerce => {
+      const ps = retCls.pieces.asSlice()
+      const k0 = (ps.len >= 1usize) ? pieceToSsaKind(ps[0], ptrBits) : Kind.unit()
+      const k1 = (ps.len >= 2usize) ? pieceToSsaKind(ps[1], ptrBits) : Kind.unit()
+      const k2 = (ps.len >= 3usize) ? pieceToSsaKind(ps[2], ptrBits) : Kind.unit()
+      const k3 = (ps.len >= 4usize) ? pieceToSsaKind(ps[3], ptrBits) : Kind.unit()
+      f.setResults4(k0, k1, k2, k3)
+      if (ps.len >= 1usize && ps[0].class == RegisterClass.X87) {
+        f.setResultClass(AbiValueClass.X87)
+      }
+    },
+  }
+  return
+}
+
+pub fn declareAbiParam(
+  a: AllocRef,
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  pTy: TypeId,
+  cls: &Classification,
+  ptrBits: usize,
+  target: &CTarget,
+  allParamSsaVals: &mut Vec<u64>,
+) -> Result<bool, AllocError> {
+  if (isX87LongDoubleCType(types, pTy, target)) {
+    const aVal = try f.argument(Kind.integer(128))
+    f.setArgumentValueClass(aVal, AbiValueClass.X87)
+    try allParamSsaVals.push(aVal)
+    return .Ok(true)
+  }
+  match cls.passing {
+    Passing.Ignore => {},
+    Passing.Direct => {
+      const aVal = try f.argument(cTypeToSsaKind(types, pTy, target))
+      f.setArgumentAbi(
+        aVal,
+        ParameterAbi {
+        .extension = toAbiExtension(cls.extension),
+        .byvalSize = 0,
+        .byvalAlignment = 0,
+        .sret = false,
+        .groupRemaining = 0,
+        .stackAlignment = 0,
+      }
+      )
+      if (types.isPointer(pTy) && types.topQuals(pTy).isRestrict()) {
+        try f.setExclusive(aVal)
+      }
+      if (isBoolCType(types, pTy)) { f.markBoolean(aVal) }
+      // Whole checked references designate a live object. Partial borrows
+      // and raw pointers provide no such guarantee for the full layout.
+      const pNode = types.valueNode(pTy)
+      if (pNode.kind == TypeKind.Ref && pNode.refFieldMask == 0) {
+        if let .Some(layout) = try Layout.typeLayout(a, types, pNode.inner, target) {
+          f.setReadReach(aVal, layout.size)
+        }
+      }
+      _ = try allParamSsaVals.push(aVal)
+    },
+    Passing.Coerce => {
+      const ps = cls.pieces.asSlice()
+      var k: usize = 0
+      while (k < ps.len) {
+        const aVal = try f.argument(pieceToSsaKind(ps[k], ptrBits))
+        const grpRem: u8 = cls.grouped ? @cast<u8>(ps.len - k) : 0u8
+        f.setArgumentAbi(
+          aVal,
+          ParameterAbi {
+          .extension = AbiExtension.None,
+          .byvalSize = 0,
+          .byvalAlignment = 0,
+          .sret = false,
+          .groupRemaining = grpRem,
+          .stackAlignment = (cls.grouped && k == 0usize) ? cls.stackAlignment : 0usize,
+        }
+        )
+        try allParamSsaVals.push(aVal)
+        k = k + 1usize
+      }
+    },
+    Passing.Indirect => {
+      const pLay = try targetSizeAlign(a, types, pTy, target)
+      const aVal = try f.argument(Kind.address(ptrBits))
+      f.setArgumentAbi(
+        aVal,
+        ParameterAbi {
+        .extension = AbiExtension.None,
+        .byvalSize = cls.byval ? pLay.size : 0u64,
+        .byvalAlignment = cls.byval ? @cast<usize>(pLay.align) : 0usize,
+        .sret = false,
+        .groupRemaining = 0,
+        .stackAlignment = 0,
+      }
+      )
+      _ = try allParamSsaVals.push(aVal)
+    },
+  }
+  return .Ok(true)
+}
+
+pub fn copyAbiParamToSlot(
+  a: AllocRef,
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  pTy: TypeId,
+  cls: &Classification,
+  slot: u64,
+  allSsa: &[u64],
+  start: usize,
+  count: usize,
+  ptrBits: usize,
+  target: &CTarget,
+) -> Result<bool, AllocError> {
+  if (isX87LongDoubleCType(types, pTy, target)) {
+    if (count >= 1usize) {
+      try f.store(allSsa[start], slot, 0, 8)
+    }
+    return .Ok(true)
+  }
+  match cls.passing {
+    Passing.Ignore => {},
+    Passing.Direct => {
+      if (count >= 1usize) {
+        const al = (try targetSizeAlign(a, types, pTy, target)).align
+        const sAl = (al > 8) ? 8usize : @cast<usize>(al)
+        try f.store(allSsa[start], slot, 0, sAl)
+      }
+    },
+    Passing.Coerce => {
+      const sz = (try targetSizeAlign(a, types, pTy, target)).size
+      const ps = cls.pieces.asSlice()
+      const ext = coercedExtent(sz, ps, ptrBits)
+      if (ext > sz) {
+        const staging = try f.slotOf(ext, 8)
+        try f.fill(staging, 0, ext)
+        var k: usize = 0
+        while (k < count && k < ps.len) {
+          try f.store(allSsa[start + k], staging, @cast<u64>(ps[k].offset), 1)
+          k = k + 1usize
+        }
+        try f.copyBytes(slot, staging, sz)
+      } else {
+        var k: usize = 0
+        while (k < count && k < ps.len) {
+          try f.store(allSsa[start + k], slot, @cast<u64>(ps[k].offset), 1)
+          k = k + 1usize
+        }
+      }
+    },
+    Passing.Indirect => {
+      if (count >= 1usize) {
+        const sz = (try targetSizeAlign(a, types, pTy, target)).size
+        try f.copyBytes(slot, allSsa[start], sz)
+      }
+    },
+  }
+  return .Ok(true)
+}
+
+/// Empty storage for the first function in a unit.
+pub fn emptyBody(a: AllocRef, target: &CTarget) -> Result<LoweredBodySsa, AllocError> {
+  return .Ok(LoweredBodySsa {
+    .function = try SsaFunction.make(a, "", @cast<usize>(target.pointerLayout().size) * 8usize),
+    .localObjects = Vec<CDataObject>.new(a),
+    .localSlots = Vec<usize>.new(a),
+    .dropRoots = Vec<TypeId>.new(a),
+    .copied = Vec<u32>.new(a),
+    .calls = Vec<CopiedCall>.new(a),
+  })
+}
+
+/// Reuse storage after the previous function has been emitted. The output
+/// belongs to the unit and is only borrowed by the direct emitters.
+pub fn lowerFunctionBodyInto(
+  out: &mut LoweredBodySsa,
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  effectWireTy: TypeId,
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+  useByvalStorage: bool,
+  optimized: bool,
+  vectorEntries: bool,
+) -> Result<bool, AllocError> {
+  const ptrBytes = @cast<u64>(target.pointerLayout().size)
+  const ptrBits = @cast<usize>(target.pointerLayout().size) * 8usize
+  const tObj = target.target()
+
+  var f = &mut out.function
+  try f.restart(linkSymbol, ptrBits)
+  try f.reserveBody(body.typed.exprs.len())
+  f.cAttributes = cFunctionAttributes(body, unitDecls, unitFacts.asSlice())
+  f.inboundsIndex = true
+  var rootSpan = (body.rootStmt == NO_STMT)
+  ? Span.empty()
+  : body.stmts.asSlice()[@cast<usize>(body.rootStmt)].span
+  if (lines && rootSpan.line != 0 && rootSpan.chunkInstance != Loc.NO_INSTANCE) {
+    const file = (@cast<u64>(rootSpan.chunkInstance) + 1) << 48
+    f.locate(file | ((@cast<u64>(rootSpan.line) << 24) | @cast<u64>(rootSpan.col)))
+  }
+
+  // 1. Classify return type & parameters using `backend.cabi_classifier` + `lang.layout.toAbiShape`.
+  const vectors = isVectorEntry(linkSymbol)
+  var retCls = try classifyCAbiReturn(a, &session.types, body.returnTy, target, vectors)
+  f.setCallingConvention(CallingConvention.C, body.reconcileFacts.isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(f, false, false)
+  setFunctionReturnAbi(f, &session.types, body.returnTy, &retCls, ptrBits, target)
+
+  // Classify every parameter local (`ld.isParam`).
+  const ldSlice = body.localDecls.asSlice()
+  var paramClasses = Vec<Classification>.new(a)
+  var paramLocalIndices = Vec<usize>.new(a)
+  var li: usize = 0
+  while (li < ldSlice.len) {
+    if (ldSlice[li].isParam) {
+      var cls = try classifyCAbiParam(a, &session.types, ldSlice[li].ty, ptrBytes, target, vectors)
+      try paramClasses.push(cls)
+      try paramLocalIndices.push(li)
+    }
+    li = li + 1usize
+  }
+  CAbi.assignArguments(&mut paramClasses, &retCls, &tObj)
+
+  // Declare SSA function arguments: hidden `sret` first if indirect return, then each param.
+  var sretPtr = noValue
+  if (retCls.passing == Passing.Indirect) {
+    sretPtr = try f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = true,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    }
+    )
+    f.setReturnAddress(sretPtr)
+    // Callers pass a private buffer: a fresh slot, a local being declared,
+    // a fresh variant payload or their own return buffer.
+    try f.setExclusive(sretPtr)
+    if let .Some(layout) = try Layout.typeLayout(a, &session.types, body.returnTy, target) {
+      _ = try f.setReach(sretPtr, layout.size)
+    }
+  }
+
+  var paramArgEnds = try Vec<usize>.withCapacity(a, paramLocalIndices.len())
+  var allParamSsaVals = Vec<u64>.new(a)
+  {
+    const plSlice = paramLocalIndices.asSlice()
+    const pcSlice = paramClasses.asSlice()
+    var pi: usize = 0
+    while (pi < plSlice.len) {
+      const localIdx = plSlice[pi]
+      const pTy = ldSlice[localIdx].ty
+      try declareAbiParam(a, f, &session.types, pTy, &pcSlice[pi], ptrBits, target, &mut allParamSsaVals)
+      try paramArgEnds.push(allParamSsaVals.len())
+      pi = pi + 1usize
+    }
+  }
+
+  // 2. Create entry block, pre-create basic blocks for all user & switch labels, and allocate
+  //    stack slots for all non-VLA automatic locals & parameters.
+  const entryBlk = try f.newBlock()
+  const lblsSlice = body.labels.asSlice()
+  var labelBlocks = try Vec<usize>.withCapacity(a, lblsSlice.len)
+  const exprsSlice = body.typed.exprs.asSlice()
+  var takenNames = Vec<u32>.new(a)
+  var strictFloat = session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On
+  var ei: usize = 0
+  while (ei < exprsSlice.len) {
+    if (exprsSlice[ei].fenvAccess) { strictFloat = true }
+    if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
+      try takenNames.push(exprsSlice[ei].symIdent)
+    }
+    ei += 1
+  }
+  // Label subtraction requires a label address. Ordinary bodies need
+  // only the scan above, preserving first-use order for computed gotos.
+  const useRealIndirectBr = takenNames.isEmpty() || !bodyHasLabelDiff(body)
+  if (!useRealIndirectBr) { takenNames.clear() }
+  var indirectDests = Vec<usize>.new(a)
+  {
+    const takenSlice = takenNames.asSlice()
+    var lbi: usize = 0
+    while (lbi < lblsSlice.len) {
+      const lblBlk = try f.newBlock()
+      if (useRealIndirectBr && lblsSlice[lbi].isDefined && lblsSlice[lbi].name != ~0u32) {
+        var taken = false
+        var ti: usize = 0
+        while (ti < takenSlice.len) {
+          if (takenSlice[ti] == lblsSlice[lbi].name) {
+            taken = true
+            break
+          }
+          ti = ti + 1usize
+        }
+        if (taken) {
+          f.setBlockAddressTag(lblBlk, lblsSlice[lbi].name + 1)
+        }
+      }
+      try labelBlocks.push(lblBlk)
+      lbi = lbi + 1usize
+    }
+    var ti: usize = 0
+    while (ti < takenSlice.len) {
+      const taken = takenSlice[ti]
+      var seen = false
+      var pj: usize = 0
+      while (pj < ti) {
+        if (takenSlice[pj] == taken) {
+          seen = true
+          break
+        }
+        pj = pj + 1usize
+      }
+      if (!seen) {
+        var lj: usize = 0
+        while (lj < lblsSlice.len) {
+          if (lblsSlice[lj].isDefined && lblsSlice[lj].name == taken) {
+            try indirectDests.push(labelBlocks.asSlice()[lj])
+            break
+          }
+          lj = lj + 1usize
+        }
+      }
+      ti = ti + 1usize
+    }
+  }
+
+  f.startBlock(entryBlk)
+
+  // Lower static locals into `localObjects` first so their symbols are ready.
+  const emptyOwner: &[u8] = ""
+  const ownerSym: &[u8] = useRealIndirectBr ? linkSymbol : emptyOwner
+  out.localObjects.clear()
+  var localObjects = replace<Vec<CDataObject>>(&mut out.localObjects, Vec<CDataObject>.new(a))
+  const slSlice = body.staticLocals.asSlice()
+  var sli: usize = 0
+  while (sli < slSlice.len) {
+    var cObj = try LD.lowerStaticLocal(a, &slSlice[sli], &body.typed, session, embedPool, target, &mut localObjects, ownerSym)
+    try localObjects.push(cObj)
+    sli = sli + 1usize
+  }
+
+  var localAddrs = try Vec<u64>.withCapacity(a, ldSlice.len)
+  var vlaByteSizes = Vec<u64>.new(a)
+  // Slot layouts depend only on the immutable arena and this target.
+  // Keep the most recent result, applying each local's alignas separately.
+  var lastTy = TypeId.invalid()
+  var lLay: SizeAlign = {}
+  li = 0
+  while (li < ldSlice.len) {
+    const ld = &ldSlice[li]
+    if (ld.isStaticLocal && ld.staticLocalIdx != NO_DECL) {
+      const sl = &slSlice[@cast<usize>(ld.staticLocalIdx)]
+      const addr = try f.definedSymbolAddress(sl.linkSymbol.asBytes(), 0, sl.isThreadLocal)
+      try localAddrs.push(addr)
+    } else if (ld.isExtern || ld.isVla) {
+      try localAddrs.push(noValue)
+    } else {
+      if (lastTy.index != ld.ty.index || lLay.align == 0) {
+        lLay = try targetSizeAlign(a, &session.types, ld.ty, target)
+        lastTy = ld.ty
+      }
+      const align = maxU64(lLay.align, @cast<u64>(ld.alignasBytes))
+      const slot = try f.slotOf(lLay.size, align)
+      if (keepLocals && ld.name != Ident.NONE) {
+        match f.instructionRef(f.producerOf(slot)).operation {
+          Operation.SlotAddress { slot: index } => {
+            _ = try f.slotStart(index)
+          },
+          _ => {},
+        }
+      }
+      try localAddrs.push(slot)
+    }
+    li = li + 1usize
+  }
+
+  // Copy incoming ABI parameter values into their local slots.
+  {
+    const allSsa = allParamSsaVals.asSlice()
+    const plSlice = paramLocalIndices.asSlice()
+    const pcSlice = paramClasses.asSlice()
+    const psEnds = paramArgEnds.asSlice()
+    const laSlice = localAddrs.asMutSlice()
+    var pi: usize = 0
+    while (pi < plSlice.len) {
+      const localIdx = plSlice[pi]
+      const slot = laSlice[localIdx]
+      const pTy = ldSlice[localIdx].ty
+      const start = pi == 0 ? 0usize : psEnds[pi - 1]
+      // The stack argument already belongs to this invocation. Keep a
+      // separate slot for explicitly aligned parameters.
+      if (useByvalStorage && pcSlice[pi].passing == Passing.Indirect && pcSlice[pi].byval
+        && psEnds[pi] == start + 1 && pcSlice[pi].size > 0 && ldSlice[localIdx].alignasBytes == 0) {
+        if (collectLocalSlots) { f.bindByvalDebugSlot(allSsa[start], slot) }
+        laSlice[localIdx] = allSsa[start]
+      } else {
+        try copyAbiParamToSlot(a, f, &session.types, pTy, &pcSlice[pi], slot, allSsa, start, psEnds[pi] - start, ptrBits, target)
+      }
+      pi = pi + 1usize
+    }
+  }
+
+  const hasActiveDrops = body.dropPlan.hasAnyDrops || bodyHasExtraDrops(body, &session.types)
+  const hasOverwriteDrops = body.dropPlan.hasAnyDrops && body.dropPlan.overwriteDrops.len() > 0usize
+  const hasTempDrops = body.dropPlan.hasAnyDrops && body.dropPlan.tempDropExprs.len() > 0usize
+
+  var localDropFlags = Vec<u64>.new(a)
+  var localPartialMasks = Vec<u64>.new(a)
+  var dropEntries = Vec<DropEntry>.new(a)
+  var dropScopeStarts = Vec<usize>.new(a)
+  if (hasActiveDrops) {
+    try dropScopeStarts.push(0)
+    const needsDropSlice = body.dropPlan.localNeedsDrop.asSlice()
+    const needsFlagSlice = body.dropPlan.localNeedsFlag.asSlice()
+    const pMaskSlice = body.dropPlan.partialFieldMasks.asSlice()
+    const laSlice = localAddrs.asSlice()
+    var di: usize = 0
+    while (di < ldSlice.len) {
+      const ld = &ldSlice[di]
+      const needsDrop = di < needsDropSlice.len && needsDropSlice[di]
+      const needsFlag = (di < needsFlagSlice.len && needsFlagSlice[di]) || needsDrop
+      const pMask: u64 = (di < pMaskSlice.len) ? pMaskSlice[di] : 0u64
+      var flagSlot = noValue
+      if (!ld.isStaticLocal && !ld.isExtern && !ld.isVla && (needsFlag || pMask != 0)) {
+        if (pMask != 0) {
+          flagSlot = try f.slotOf(8, 8)
+          const initMask: u64 = ld.isParam ? allDropFieldsMask(&session.types, ld.ty) : 0u64
+          const initV = try f.integer(64, initMask)
+          try f.store(initV, flagSlot, 0, 8)
+        } else {
+          flagSlot = try f.slotOf(1, 1)
+          const initV = try f.integer(8, ld.isParam ? 1u64 : 0u64)
+          try f.store(initV, flagSlot, 0, 1)
+        }
+      }
+      try localDropFlags.push(flagSlot)
+      try localPartialMasks.push(pMask)
+      if (ld.isParam && needsDrop) {
+        const pAddr = laSlice[di]
+        if (pAddr != noValue) {
+          try dropEntries.push(DropEntry {
+            .addr = pAddr,
+            .ty = ld.ty,
+            .localId = @cast<u32>(di),
+            .flagAddr = flagSlot,
+            .partialMask = pMask,
+            .stmtLocalId = NO_DECL,
+          })
+        }
+      }
+      di = di + 1usize
+    }
+  }
+
+  var isTestFallible = false
+  var testErrTypeName = ByteBuf.new(a)
+  match session.findTestFallibleSpec(body.declId) {
+    .Some(tfIdx) => {
+      const tfSpec = &session.testFallibleDecls.asSlice()[tfIdx]
+      isTestFallible = true
+      testErrTypeName = try ByteBuf.fromSlice(a, tfSpec.errTypeName.asBytes())
+    },
+    .None => {},
+  }
+  const effWireFinal = isTestFallible ? TypeId.invalid() : effectWireTy
+
+  // Only nested closures and effect thunks (including their drop
+  // helpers) mangle names relative to the enclosing function.
+  var parentSymBuf = ByteBuf.new(a)
+  if (!body.typed.lambdas.isEmpty() || !body.typed.effectThunks.isEmpty()
+    || !body.typed.effectCombs.isEmpty() || !body.typed.heapClosureAllocs.isEmpty()
+    || !body.typed.heapEffectAllocs.isEmpty()) {
+    parentSymBuf = try ByteBuf.fromSlice(a, linkSymbol)
+  }
+  var lowerer = SsaLowerer {
+    ._alloc = a,
+    .f = replace<SsaFunction>(f, try SsaFunction.make(a, "", ptrBits)),
+    .localAddrs = localAddrs,
+    .dropRoots = Vec<TypeId>.new(a),
+    .vlaByteSizes = vlaByteSizes,
+    .labelBlocks = labelBlocks,
+    .breakTargets = Vec<usize>.new(a),
+    .continueTargets = Vec<usize>.new(a),
+    .retClass = retCls,
+    .sretPtr = sretPtr,
+    .sretLocal = ~0u32,
+    .freshInit = false,
+    .scopeSlots = Vec<usize>.new(a),
+    .scopeSlotStarts = Vec<usize>.new(a),
+    .localObjects = localObjects,
+    .target = *target,
+    .mode = mode,
+    .ptrBytes = ptrBytes,
+    .ptrBits = ptrBits,
+    .funcName = body.funcName,
+    .returnTy = body.returnTy,
+    .isMain = body.reconcileFacts.isMain,
+    .cxLimitedRange = body.entryStdc.cxLimitedRange == StdcSwitch.On,
+    .analyzable = session.features.analyzable,
+    .funcNameSym = ByteBuf.new(a),
+    .stmtExprLocalIds = Vec<u32>.new(a),
+    .stmtExprLocalAddrs = Vec<u64>.new(a),
+    .useRealIndirectBr = useRealIndirectBr,
+    .indirectDests = indirectDests,
+    .dispatchBlock = ~0usize,
+    .lines = lines,
+    .optimizeImports = optimized,
+    .branchConditions = !optimized,
+    .vectorEntries = vectorEntries,
+    .hasX86Fma = hasX86Fma,
+    .linkFacts = replace<Vec<LinkFact>>(unitFacts, Vec<LinkFact>.new(a)),
+    .activeLambdaIdx = ~0u32,
+    .envParamVal = noValue,
+    .parentLinkSym = parentSymBuf,
+    .activeEffectThunkIdx = ~0u32,
+    .effectWireTy = effWireFinal,
+    .isTestFallible = isTestFallible,
+    .testErrTypeName = testErrTypeName,
+    .hasActiveDrops = hasActiveDrops,
+    .hasOverwriteDrops = hasOverwriteDrops,
+    .hasTempDrops = hasTempDrops,
+    .localDropFlags = localDropFlags,
+    .childMasks = Vec<ChildMask>.new(a),
+    .localPartialMasks = localPartialMasks,
+    .returnDropCount = 0,
+    .returnDropBlock = 0,
+    .dropEntries = dropEntries,
+    .dropScopeStarts = dropScopeStarts,
+    .breakDropDepths = Vec<usize>.new(a),
+    .continueDropDepths = Vec<usize>.new(a),
+    .tempDrops = Vec<DropEntry>.new(a),
+    .lowerExprHook = dummyLowerExprHook,
+    .lowerLValueHook = dummyLowerLValueHook,
+  }
+  ExprStmt.bindExprHooks(&mut lowerer)
+
+  if (strictFloat) { lowerer.f.setStrictFloat(true) }
+
+  // 3. Evaluate variably-modified parameter size expressions in prologue (`XD-1`), then lower body.
+  const pVlaExprs = body.paramVlaExprs.asSlice()
+  var pvi: usize = 0
+  while (pvi < pVlaExprs.len) {
+    _ = try ExprStmt.lowerExpr(&mut lowerer, pVlaExprs[pvi], body, unitDecls, session, embedPool, idents)
+    pvi = pvi + 1usize
+  }
+  if (body.dropPlan.projections.len() != 0) {
+    for (var lid: usize = 0; lid < lowerer.localDropFlags.len(); lid++) {
+      const flag = lowerer.partialFlag(@cast<u32>(lid))
+      if (flag != noValue) try lowerer.registerChildMasks(@cast<u32>(lid), flag, body)
+    }
+  }
+  try ExprStmt.lowerStmt(&mut lowerer, body.rootStmt, body, unitDecls, session, embedPool, idents)
+  lowerer.locateAt(rootSpan.chunkInstance, rootSpan.endLine, rootSpan.endCol)
+
+  // 4. Close fallthrough at the end of the function body.
+  if (lowerer.f.isOpen()) {
+    if (lowerer.hasActiveDrops) {
+      try lowerer.emitUnwindDropsToDepth(0, &session.types)
+    }
+    if (lowerer.isMain && P.isAtLeastC99(mode) && session.types.isInteger(body.returnTy)) {
+      const z = try lowerer.f.constant(cTypeToSsaKind(&session.types, body.returnTy, target), 0)
+      try Calls.emitReturn(&mut lowerer, z, body.returnTy, &session.types)
+    } else if (session.types.isVoid(body.returnTy)) {
+      try lowerer.f.ret(noValue)
+    } else {
+      try Calls.emitEffectReturn(&mut lowerer, noValue, TypeId.invalid(), &session.types)
+    }
+  }
+
+  try lowerer.f.finish()
+
+  swap<Vec<LinkFact>>(unitFacts, &mut lowerer.linkFacts)
+  swap<Vec<TypeId>>(&mut out.dropRoots, &mut lowerer.dropRoots)
+  out.localSlots.clear()
+  if (collectLocalSlots) {
+    const addresses = lowerer.localAddrs.asSlice()
+    var ai: usize = 0
+    while (ai < addresses.len) {
+      try out.localSlots.push(lowerer.f.localDebugSlot(addresses[ai]))
+      ai = ai + 1usize
+    }
+  }
+
+  swap<SsaFunction>(&mut out.function, &mut lowerer.f)
+  swap<Vec<CDataObject>>(&mut out.localObjects, &mut lowerer.localObjects)
+  return .Ok(true)
+}
+
+/// Lower against the same declarations for all functions in a unit. Only the
+/// direct debug emitter consumes the mapping from locals to stack slots.
+pub fn lowerFunctionBodyInUnit(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  effectWireTy: TypeId,
+  unitFacts: &mut Vec<LinkFact>,
+  collectLocalSlots: bool,
+) -> Result<LoweredBodySsa, AllocError> {
+  var out = try emptyBody(a, target)
+  try lowerFunctionBodyInto(&mut out, a, linkSymbol, body, unitDecls, mode, target, session,
+    embedPool, idents, lines, keepLocals, hasX86Fma, effectWireTy, unitFacts, collectLocalSlots, false, false, false)
+  return .Ok(out)
+}
+
+/// `lowerFunctionBody`, giving statements and calls source places when `lines` is set:
+/// `(chunkInstance + 1) << 48 | line << 24 | column`, for debug line tables.
+/// `keepLocals` keeps named locals in their stack slots for unoptimized debugging.
+pub fn lowerFunctionBodyWith(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  keepLocals: bool,
+  hasX86Fma: bool,
+  effectWireTy: TypeId,
+) -> Result<LoweredBodySsa, AllocError> {
+  var facts = try linkFactsOf(a, unitDecls)
+  return lowerFunctionBodyInUnit(a, linkSymbol, body, unitDecls, mode, target, session, embedPool,
+    idents, lines, keepLocals, hasX86Fma, effectWireTy, &mut facts, true)
+}
+
+/// Lowers one checked [`TypedBody`] into a finished, verified `backend.SsaFunction` + any
+/// function-local static data objects (static locals, string literals, `__func__`).
+pub fn lowerFunctionBody(
+  a: AllocRef,
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<LoweredBodySsa, AllocError> {
+  return lowerFunctionBodyWith(
+    a,
+    linkSymbol,
+    body,
+    unitDecls,
+    mode,
+    target,
+    session,
+    embedPool,
+    idents,
+    false,
+    false,
+    false,
+    TypeId.invalid()
+  )
+}
+
+/// Lowers a lambda body (`isDirect == true` for non-capturing direct call, `false` for `env`-prefixed closure call).
+pub fn lowerLambdaBody(
+  a: AllocRef,
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  lam: &LambdaRecord,
+  isDirect: bool,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> Result<LoweredBodySsa, AllocError> {
+  const ptrBytes = @cast<u64>(target.pointerLayout().size)
+  const ptrBits = @cast<usize>(target.pointerLayout().size) * 8usize
+  const tObj = target.target()
+
+  var f = try SsaFunction.make(a, fnSymbol, ptrBits)
+  f.inboundsIndex = true
+  if (lines && lam.span.line != 0 && lam.span.chunkInstance != Loc.NO_INSTANCE) {
+    const file = (@cast<u64>(lam.span.chunkInstance) + 1) << 48
+    f.locate(file | ((@cast<u64>(lam.span.line) << 24) | @cast<u64>(lam.span.col)))
+  }
+
+  const fnTy = session.types.unbrandValue(isDirect ? lam.logicalFnTy : lam.callFnTy)
+  const fnNode = session.types.node(fnTy)
+  const isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+
+  var retCls = try classifyCAbiReturn(a, &session.types, lam.retTy, target, false)
+  f.setCallingConvention(CallingConvention.C, isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+  setFunctionReturnAbi(&mut f, &session.types, lam.retTy, &retCls, ptrBits, target)
+
+  const lpSlice = lam.params.asSlice()
+  var paramClasses = Vec<Classification>.new(a)
+  if (!isDirect) {
+    const envSh = Shape.pointer(a, @cast<usize>(ptrBytes))
+    var envCls = match try CAbi.classify(a, &envSh, &tObj, false) {
+      .Some(value) => value,
+      .None => directPointerClassification(a, @cast<usize>(ptrBytes)),
+    }
+    try paramClasses.push(envCls)
+  }
+  var pi: usize = 0
+  while (pi < lpSlice.len) {
+    var cls = try classifyCAbiParam(a, &session.types, lpSlice[pi].ty, ptrBytes, target, false)
+    try paramClasses.push(cls)
+    pi = pi + 1usize
+  }
+  CAbi.assignArguments(&mut paramClasses, &retCls, &tObj)
+
+  var sretPtr = noValue
+  if (retCls.passing == Passing.Indirect) {
+    sretPtr = try f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = true,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    }
+    )
+    f.setReturnAddress(sretPtr)
+    try f.setExclusive(sretPtr)
+    if let .Some(layout) = try Layout.typeLayout(a, &session.types, lam.retTy, target) {
+      _ = try f.setReach(sretPtr, layout.size)
+    }
+  }
+
+  var envParamVal = noValue
+  if (!isDirect) {
+    const envCls = &paramClasses.asSlice()[0]
+    envParamVal = try f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      envParamVal,
+      ParameterAbi {
+      .extension = toAbiExtension(envCls.extension),
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = false,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    }
+    )
+  }
+
+  var paramArgEnds = Vec<usize>.new(a)
+  var allParamSsaVals = Vec<u64>.new(a)
+  {
+    const pcSlice = paramClasses.asSlice()
+    pi = 0
+    while (pi < lpSlice.len) {
+      const clsIdx = isDirect ? pi : (pi + 1usize)
+      try declareAbiParam(a, &mut f, &session.types, lpSlice[pi].ty, &pcSlice[clsIdx], ptrBits, target, &mut allParamSsaVals)
+      try paramArgEnds.push(allParamSsaVals.len())
+      pi = pi + 1usize
+    }
+  }
+
+  const entryBlk = try f.newBlock()
+  f.startBlock(entryBlk)
+
+  // Preserve access to static locals of the enclosing top-level function if referenced.
+  const ldSlice = body.localDecls.asSlice()
+  const slSlice = body.staticLocals.asSlice()
+  var localAddrs = Vec<u64>.new(a)
+  var vlaByteSizes = Vec<u64>.new(a)
+  var li: usize = 0
+  while (li < ldSlice.len) {
+    const ld = ldSlice[li]
+    if (ld.isStaticLocal && ld.staticLocalIdx != NO_DECL) {
+      const sl = &slSlice[@cast<usize>(ld.staticLocalIdx)]
+      const addr = try f.definedSymbolAddress(sl.linkSymbol.asBytes(), 0, sl.isThreadLocal)
+      try localAddrs.push(addr)
+    } else {
+      try localAddrs.push(noValue)
+    }
+    li = li + 1usize
+  }
+
+  var stmtExprLocalIds = Vec<u32>.new(a)
+  var stmtExprLocalAddrs = Vec<u64>.new(a)
+  {
+    const allSsa = allParamSsaVals.asSlice()
+    const pcSlice = paramClasses.asSlice()
+    const psEnds = paramArgEnds.asSlice()
+    pi = 0
+    while (pi < lpSlice.len) {
+      const pTy = lpSlice[pi].ty
+      const pLay = try targetSizeAlign(a, &session.types, pTy, target)
+      const slot = try f.slotOf(pLay.size, pLay.align)
+      const clsIdx = isDirect ? pi : (pi + 1usize)
+      const start = pi == 0 ? 0usize : psEnds[pi - 1]
+      try copyAbiParamToSlot(a, &mut f, &session.types, pTy, &pcSlice[clsIdx], slot, allSsa, start, psEnds[pi] - start, ptrBits, target)
+      try stmtExprLocalIds.push(lpSlice[pi].declId)
+      try stmtExprLocalAddrs.push(slot)
+      pi = pi + 1usize
+    }
+  }
+
+  // An 8-byte inline `move` closure env arrives bit-packed in `envParamVal`: spill it so `captureVarAddr` works.
+  if (!isDirect && envParamVal != noValue && try isInlineClosureEnv(a, lam, &session.types, target, ptrBytes)) {
+    const spill = try f.slotOf(ptrBytes, ptrBytes)
+    const word = try f.cast(Cast.PtrToInt, envParamVal, Kind.integer(ptrBits))
+    try f.store(word, spill, 0, @cast<usize>(ptrBytes))
+    envParamVal = spill
+  }
+
+  var lamHasDrops = bodyHasExtraDrops(body, &session.types)
+  if (!lamHasDrops) {
+    var k: usize = 0
+    while (k < lpSlice.len) {
+      if (session.types.hasDrop(lpSlice[k].ty)) {
+        lamHasDrops = true
+        break
+      }
+      k = k + 1usize
+    }
+  }
+  var dropEntries = Vec<DropEntry>.new(a)
+  var dropScopeStarts = Vec<usize>.new(a)
+  if (lamHasDrops) {
+    try dropScopeStarts.push(0)
+    const seAddrs = stmtExprLocalAddrs.asSlice()
+    var k: usize = 0
+    while (k < lpSlice.len) {
+      if (session.types.hasDrop(lpSlice[k].ty)) {
+        const pFlag = try f.slotOf(1, 1)
+        const one8 = try f.integer(8, 1)
+        try f.store(one8, pFlag, 0, 1)
+        try dropEntries.push(DropEntry {
+          .addr = seAddrs[k],
+          .ty = lpSlice[k].ty,
+          .localId = NO_DECL,
+          .flagAddr = pFlag,
+          .partialMask = 0,
+          .stmtLocalId = lpSlice[k].declId,
+        })
+      }
+      k = k + 1usize
+    }
+  }
+
+  var linkFacts = try linkFactsOf(a, unitDecls)
+  var parentSymBuf = try ByteBuf.fromSlice(a, parentLinkSym)
+  var lowerer = SsaLowerer {
+    ._alloc = a,
+    .f = f,
+    .localAddrs = localAddrs,
+    .dropRoots = Vec<TypeId>.new(a),
+    .vlaByteSizes = vlaByteSizes,
+    .labelBlocks = Vec<usize>.new(a),
+    .breakTargets = Vec<usize>.new(a),
+    .continueTargets = Vec<usize>.new(a),
+    .retClass = retCls,
+    .sretPtr = sretPtr,
+    .sretLocal = ~0u32,
+    .freshInit = false,
+    .scopeSlots = Vec<usize>.new(a),
+    .scopeSlotStarts = Vec<usize>.new(a),
+    .localObjects = Vec<CDataObject>.new(a),
+    .target = *target,
+    .mode = mode,
+    .ptrBytes = ptrBytes,
+    .ptrBits = ptrBits,
+    .funcName = body.funcName,
+    .returnTy = lam.retTy,
+    .isMain = false,
+    .cxLimitedRange = body.entryStdc.cxLimitedRange == StdcSwitch.On,
+    .analyzable = session.features.analyzable,
+    .funcNameSym = ByteBuf.new(a),
+    .stmtExprLocalIds = stmtExprLocalIds,
+    .stmtExprLocalAddrs = stmtExprLocalAddrs,
+    .useRealIndirectBr = false,
+    .indirectDests = Vec<usize>.new(a),
+    .dispatchBlock = ~0usize,
+    .lines = lines,
+    .hasX86Fma = hasX86Fma,
+    .optimizeImports = false,
+    .linkFacts = linkFacts,
+    .activeLambdaIdx = lam.idx,
+    .envParamVal = envParamVal,
+    .parentLinkSym = parentSymBuf,
+    .activeEffectThunkIdx = ~0u32,
+    .effectWireTy = TypeId.invalid(),
+    .isTestFallible = false,
+    .testErrTypeName = ByteBuf.new(a),
+    .hasActiveDrops = lamHasDrops,
+    .hasOverwriteDrops = false,
+    .hasTempDrops = false,
+    .localDropFlags = Vec<u64>.new(a),
+    .childMasks = Vec<ChildMask>.new(a),
+    .localPartialMasks = Vec<u64>.new(a),
+    .returnDropCount = 0,
+    .returnDropBlock = 0,
+    .dropEntries = dropEntries,
+    .dropScopeStarts = dropScopeStarts,
+    .breakDropDepths = Vec<usize>.new(a),
+    .continueDropDepths = Vec<usize>.new(a),
+    .tempDrops = Vec<DropEntry>.new(a),
+    .lowerExprHook = dummyLowerExprHook,
+    .lowerLValueHook = dummyLowerLValueHook,
+  }
+  ExprStmt.bindExprHooks(&mut lowerer)
+
+  if (session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On) {
+    lowerer.f.setStrictFloat(true)
+  }
+
+  const retIsVoid = session.types.isVoid(lam.retTy)
+  if (lam.hasBlockBody) {
+    const tailVal = try ExprStmt.lowerStmtExprNode(
+      &mut lowerer,
+      lam.bodyStmtNode,
+      !retIsVoid,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents
+    )
+    if (lowerer.f.isOpen()) {
+      if (retIsVoid) {
+        if (lowerer.hasActiveDrops) {
+          try lowerer.emitUnwindDropsToDepth(0, &session.types)
+        }
+        try lowerer.f.ret(noValue)
+      } else {
+        const tailTy = stmtExprTailType(lam.bodyStmtNode, body, lam.retTy)
+        var staged = tailVal
+        if (lowerer.hasActiveDrops) {
+          if (tailVal != noValue && isAggregateType(&session.types, tailTy)) {
+            const lay = try lowerer.layoutOf(&session.types, tailTy)
+            const cp = try lowerer.f.slotOf(lay.size, lay.align)
+            if (lay.size > 0) {
+              try lowerer.f.copyBytes(cp, tailVal, lay.size)
+            }
+            staged = cp
+          }
+          try lowerer.emitUnwindDropsToDepth(0, &session.types)
+        }
+        try Calls.emitReturn(&mut lowerer, staged, tailTy, &session.types)
+      }
+    }
+  } else {
+    const exprVal = try ExprStmt.lowerExpr(&mut lowerer, lam.bodyExprId, body, unitDecls, session, embedPool, idents)
+    if (lowerer.f.isOpen()) {
+      if (retIsVoid) {
+        if (lowerer.hasActiveDrops) {
+          try lowerer.emitUnwindDropsToDepth(0, &session.types)
+        }
+        try lowerer.f.ret(noValue)
+      } else {
+        const exprTy = (lam.bodyExprId != NO_EXPR) ? body.typed.getExpr(lam.bodyExprId).ty : lam.retTy
+        var staged = exprVal
+        if (lowerer.hasActiveDrops) {
+          if (exprVal != noValue && isAggregateType(&session.types, exprTy)) {
+            const lay = try lowerer.layoutOf(&session.types, exprTy)
+            const cp = try lowerer.f.slotOf(lay.size, lay.align)
+            if (lay.size > 0) {
+              try lowerer.f.copyBytes(cp, exprVal, lay.size)
+            }
+            staged = cp
+          }
+          try lowerer.emitUnwindDropsToDepth(0, &session.types)
+        }
+        try Calls.emitReturn(&mut lowerer, staged, exprTy, &session.types)
+      }
+    }
+  }
+
+  try lowerer.f.finish()
+  const emptySym: &[u8] = ""
+  var outFn = replace<SsaFunction>(&mut lowerer.f, try SsaFunction.make(a, emptySym, ptrBits))
+  var outObjs = replace<Vec<CDataObject>>(&mut lowerer.localObjects, Vec<CDataObject>.new(a))
+  return .Ok(LoweredBodySsa {
+    .function = outFn,
+    .localObjects = outObjs,
+    .localSlots = Vec<usize>.new(a),
+    .dropRoots = Vec<TypeId>.new(a),
+    .copied = Vec<u32>.new(a),
+    .calls = Vec<CopiedCall>.new(a),
+  })
+}
+
+/// Lowers a fn-to-closure trampoline thunk that strips the leading `env: *void` argument and
+/// forwards all remaining ABI arguments directly or indirectly to the underlying function.
+pub fn lowerFnThunk(
+  a: AllocRef,
+  thunkSym: &[u8],
+  targetSym: &[u8],
+  th: FnThunkRecord,
+  target: &CTarget,
+  session: &DeclSession,
+) -> Result<LoweredBodySsa, AllocError> {
+  const ptrBytes = @cast<u64>(target.pointerLayout().size)
+  const ptrBits = @cast<usize>(target.pointerLayout().size) * 8usize
+  const tObj = target.target()
+
+  const logicalFnTy = session.types.unbrandValue(th.logicalFnTy)
+  const fnNode = session.types.node(logicalFnTy)
+  const retTy = (fnNode.kind == TypeKind.Function) ? fnNode.inner : session.types.voidType()
+  const isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+  const paramCount = (fnNode.kind == TypeKind.Function) ? fnNode.params.len() : 0usize
+
+  var f = try SsaFunction.make(a, thunkSym, ptrBits)
+  f.inboundsIndex = true
+
+  var retCls = try classifyCAbiReturn(a, &session.types, retTy, target, false)
+  f.setCallingConvention(CallingConvention.C, isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+  setFunctionReturnAbi(&mut f, &session.types, retTy, &retCls, ptrBits, target)
+
+  var inClasses = Vec<Classification>.new(a)
+  var outClasses = Vec<Classification>.new(a)
+  const envSh = Shape.pointer(a, @cast<usize>(ptrBytes))
+  var envCls = match try CAbi.classify(a, &envSh, &tObj, false) {
+    .Some(value) => value,
+    .None => directPointerClassification(a, @cast<usize>(ptrBytes)),
+  }
+  try inClasses.push(envCls)
+
+  const fnParams = fnNode.params.asSlice()
+  var pi: usize = 0
+  while (pi < paramCount) {
+    const pTy = fnParams[pi]
+    var clsIn = try classifyCAbiParam(a, &session.types, pTy, ptrBytes, target, false)
+    var clsOut = try classifyCAbiParam(a, &session.types, pTy, ptrBytes, target, false)
+    try inClasses.push(clsIn)
+    try outClasses.push(clsOut)
+    pi = pi + 1usize
+  }
+  CAbi.assignArguments(&mut inClasses, &retCls, &tObj)
+  CAbi.assignArguments(&mut outClasses, &retCls, &tObj)
+
+  var sretPtr = noValue
+  if (retCls.passing == Passing.Indirect) {
+    sretPtr = try f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = true,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    }
+    )
+    f.setReturnAddress(sretPtr)
+    try f.setExclusive(sretPtr)
+    if let .Some(layout) = try Layout.typeLayout(a, &session.types, retTy, target) {
+      _ = try f.setReach(sretPtr, layout.size)
+    }
+  }
+
+  const envArg = try f.argument(Kind.address(ptrBits))
+  {
+    const envClsRef = &inClasses.asSlice()[0]
+    f.setArgumentAbi(
+      envArg,
+      ParameterAbi {
+      .extension = toAbiExtension(envClsRef.extension),
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = false,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    }
+    )
+  }
+
+  var paramArgEnds = Vec<usize>.new(a)
+  var allParamSsaVals = Vec<u64>.new(a)
+  {
+    const inSlice = inClasses.asSlice()
+    pi = 0
+    while (pi < paramCount) {
+      const pTy = fnParams[pi]
+      try declareAbiParam(a, &mut f, &session.types, pTy, &inSlice[pi + 1usize], ptrBits, target, &mut allParamSsaVals)
+      try paramArgEnds.push(allParamSsaVals.len())
+      pi = pi + 1usize
+    }
+  }
+
+  const entryBlk = try f.newBlock()
+  f.startBlock(entryBlk)
+
+  var paramSlots = Vec<u64>.new(a)
+  {
+    const allSsa = allParamSsaVals.asSlice()
+    const inSlice = inClasses.asSlice()
+    const psEnds = paramArgEnds.asSlice()
+    pi = 0
+    while (pi < paramCount) {
+      const pTy = fnParams[pi]
+      const pLay = try targetSizeAlign(a, &session.types, pTy, target)
+      const slot = try f.slotOf(pLay.size, pLay.align)
+      const start = pi == 0 ? 0usize : psEnds[pi - 1]
+      try copyAbiParamToSlot(a, &mut f, &session.types, pTy, &inSlice[pi + 1usize], slot, allSsa, start, psEnds[pi] - start, ptrBits, target)
+      try paramSlots.push(slot)
+      pi = pi + 1usize
+    }
+  }
+
+  // Marshal outgoing target call arguments.
+  var fixedSsaArgs = Vec<u64>.new(a)
+  var paramAbis = Vec<ParameterAbi>.new(a)
+  var paramValueClasses = Vec<AbiValueClass>.new(a)
+
+  var callSretSlot = noValue
+  if (retCls.passing == Passing.Indirect) {
+    const rLay = try targetSizeAlign(a, &session.types, retTy, target)
+    callSretSlot = try f.slotOf(rLay.size, rLay.align)
+    try fixedSsaArgs.push(callSretSlot)
+    try paramAbis.push(ParameterAbi {
+      .extension = AbiExtension.None,
+      .byvalSize = 0,
+      .byvalAlignment = 0,
+      .sret = true,
+      .groupRemaining = 0,
+      .stackAlignment = 0,
+    })
+    try paramValueClasses.push(AbiValueClass.Default)
+  }
+
+  {
+    const outSlice = outClasses.asSlice()
+    const pSlotSlice = paramSlots.asSlice()
+    pi = 0
+    while (pi < paramCount) {
+      const pTy = fnParams[pi]
+      const pSlot = pSlotSlice[pi]
+      const cls = &outSlice[pi]
+      if (isX87LongDoubleCType(&session.types, pTy, target)) {
+        const xVal = try f.load(Kind.integer(128), pSlot, 0, 8)
+        try fixedSsaArgs.push(xVal)
+        try paramAbis.push(ParameterAbi {
+          .extension = AbiExtension.None,
+          .byvalSize = 0,
+          .byvalAlignment = 0,
+          .sret = false,
+          .groupRemaining = 0,
+          .stackAlignment = 0,
+        })
+        try paramValueClasses.push(AbiValueClass.X87)
+        pi = pi + 1usize
+        continue
+      }
+      match cls.passing {
+        Passing.Ignore => {},
+        Passing.Direct => {
+          const pLay = try targetSizeAlign(a, &session.types, pTy, target)
+          const sAl = (pLay.align > 8) ? 8usize : @cast<usize>(pLay.align)
+          const pKind = cTypeToSsaKind(&session.types, pTy, target)
+          const pVal = try f.load(pKind, pSlot, 0, sAl)
+          try fixedSsaArgs.push(pVal)
+          try paramAbis.push(ParameterAbi {
+            .extension = toAbiExtension(cls.extension),
+            .byvalSize = 0,
+            .byvalAlignment = 0,
+            .sret = false,
+            .groupRemaining = 0,
+            .stackAlignment = 0,
+          })
+          _ = try paramValueClasses.push(AbiValueClass.Default)
+        },
+        Passing.Coerce => {
+          const pLay = try targetSizeAlign(a, &session.types, pTy, target)
+          const pieces = cls.pieces.asSlice()
+          const ext = coercedExtent(pLay.size, pieces, ptrBits)
+          var srcAddr = pSlot
+          if (ext > pLay.size) {
+            const staging = try f.slotOf(ext, maxU64(pLay.align, 8))
+            try f.fill(staging, 0, ext)
+            try f.copyBytes(staging, pSlot, pLay.size)
+            srcAddr = staging
+          }
+          var ki: usize = 0
+          while (ki < pieces.len) {
+            const p = pieces[ki]
+            const pk = pieceToSsaKind(p, ptrBits)
+            const pVal = try f.load(pk, srcAddr, @cast<u64>(p.offset), 1)
+            try fixedSsaArgs.push(pVal)
+            const grpRem: u8 = cls.grouped ? @cast<u8>(pieces.len - ki) : 0u8
+            try paramAbis.push(ParameterAbi {
+              .extension = AbiExtension.None,
+              .byvalSize = 0,
+              .byvalAlignment = 0,
+              .sret = false,
+              .groupRemaining = grpRem,
+              .stackAlignment = (cls.grouped && ki == 0usize) ? cls.stackAlignment : 0usize,
+            })
+            try paramValueClasses.push((p.class == RegisterClass.X87) ? AbiValueClass.X87 : AbiValueClass.Default)
+            ki = ki + 1usize
+          }
+        },
+        Passing.Indirect => {
+          const pLay = try targetSizeAlign(a, &session.types, pTy, target)
+          const copySlot = try f.slotOf(pLay.size, pLay.align)
+          try f.copyBytes(copySlot, pSlot, pLay.size)
+          try fixedSsaArgs.push(copySlot)
+          try paramAbis.push(ParameterAbi {
+            .extension = AbiExtension.None,
+            .byvalSize = cls.byval ? pLay.size : 0u64,
+            .byvalAlignment = cls.byval ? @cast<usize>(pLay.align) : 0usize,
+            .sret = false,
+            .groupRemaining = 0,
+            .stackAlignment = 0,
+          })
+          _ = try paramValueClasses.push(AbiValueClass.Default)
+        },
+      }
+      pi = pi + 1usize
+    }
+  }
+
+  var r1 = Kind.unit()
+  var r2 = Kind.unit()
+  var r3 = Kind.unit()
+  var r4 = Kind.unit()
+  var retValueClass = AbiValueClass.Default
+  match retCls.passing {
+    Passing.Direct => {
+      r1 = cTypeToSsaKind(&session.types, retTy, target)
+      if (retCls.directClass == RegisterClass.X87) {
+        retValueClass = AbiValueClass.X87
+      }
+    },
+    Passing.Coerce => {
+      const ps = retCls.pieces.asSlice()
+      if (ps.len >= 1usize) {
+        r1 = pieceToSsaKind(ps[0], ptrBits)
+        if (ps[0].class == RegisterClass.X87) {
+          retValueClass = AbiValueClass.X87
+        }
+      }
+      if (ps.len >= 2usize) {
+        r2 = pieceToSsaKind(ps[1], ptrBits)
+      }
+      if (ps.len >= 3usize) {
+        r3 = pieceToSsaKind(ps[2], ptrBits)
+      }
+      if (ps.len >= 4usize) {
+        r4 = pieceToSsaKind(ps[3], ptrBits)
+      }
+    },
+    Passing.Indirect | Passing.Ignore => {},
+  }
+
+  const abiIdx = try f.addCallAbiWithClasses(
+    CallingConvention.C,
+    toAbiExtension(retCls.extension),
+    retValueClass,
+    paramAbis.asSlice(),
+    paramValueClasses.asSlice()
+  )
+
+  const noTail: [0]u64 = {}
+  var firstRes: u64 = noValue
+  if (th.isDirectFn) {
+    if (isVariadic) {
+      firstRes = try f.callVariadicWithAbi4(targetSym, fixedSsaArgs.asSlice(), noTail[..], r1, r2, r3, r4, abiIdx)
+    } else {
+      firstRes = try f.callWithAbi4(targetSym, fixedSsaArgs.asSlice(), r1, r2, r3, r4, abiIdx)
+    }
+  } else {
+    firstRes = try emitCallIndirect(
+      &mut f,
+      envArg,
+      fixedSsaArgs.asSlice(),
+      isVariadic ? fixedSsaArgs.len() : ~0usize,
+      r1,
+      r2,
+      r3,
+      r4,
+      abiIdx
+    )
+  }
+
+  match retCls.passing {
+    Passing.Ignore => {
+      _ = try f.ret(noValue)
+    },
+    Passing.Indirect => {
+      const rLay = try targetSizeAlign(a, &session.types, retTy, target)
+      if (sretPtr != noValue && callSretSlot != noValue && rLay.size > 0) {
+        try f.copyBytes(sretPtr, callSretSlot, rLay.size)
+      }
+      _ = try f.ret(noValue)
+    },
+    Passing.Direct => {
+      _ = try f.ret(firstRes)
+    },
+    Passing.Coerce => {
+      const ps = retCls.pieces.asSlice()
+      if (ps.len == 0usize) {
+        try f.ret(noValue)
+      } else if (ps.len == 1usize) {
+        try f.ret(firstRes)
+      } else if (ps.len == 2usize) {
+        try f.retPair(firstRes, firstRes + 1)
+      } else {
+        const v2 = (ps.len >= 3usize) ? (firstRes + 2) : noValue
+        const v3 = (ps.len >= 4usize) ? (firstRes + 3) : noValue
+        try f.retValues(firstRes, firstRes + 1, v2, v3)
+      }
+    },
+  }
+
+  try f.finish()
+  return .Ok(LoweredBodySsa {
+    .function = f,
+    .localObjects = Vec<CDataObject>.new(a),
+    .localSlots = Vec<usize>.new(a),
+    .dropRoots = Vec<TypeId>.new(a),
+    .copied = Vec<u32>.new(a),
+    .calls = Vec<CopiedCall>.new(a),
+  })
+}

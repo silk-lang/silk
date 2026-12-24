@@ -1,0 +1,1429 @@
+//! Compact SSA for cross-module inlining.
+//! Wasm records follow the fragment. Native records live in the private
+//! part of the interface. Native guards can name a verified public handler.
+//! Neither format carries slots, local data or source locations.
+import backend.ssa_function {
+  AbiExtension, AbiValueClass, CallingConvention, Binary, BlockExit, Cast, Count, Edge, Extreme, Kind, Operation, ParameterAbi, Predicate, SsaFunction, none,
+  expectFalse as usuallyFalse, expectNone as noHint, expectTrue as usuallyTrue
+}
+import backend.ssa_inline { ExitLimits, TrapOriginTable, copyExitTests, inlineSingleCall, computeLoopBlocks }
+import backend.ssa_verification
+import backend.ssa_graph { SsaGraph }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU16Le, appendU64Le, readU16Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { eq as sameBytes }
+test import std.testing { expectOk, expectEqual, expectFalse, expectTrue, expectNone, testAlloc }
+
+// Limit code growth across all imported calls in one caller, including
+// the temporary stack copies required by aggregate arguments.
+const INLINE_BUDGET: usize = 320
+// Native names are capped at 1024 bytes. Keep the explicit inline request
+// in the high bit so a large caller can skip other records before decoding.
+const REQUESTED: u16 = 0x8000
+const STACK_BUDGET: u64 = 4096
+// Native callers without a loop import nothing that costs more.
+const IMPORT_COST: usize = 72
+// The most the step of a loop may cost: a body that hands the object it
+// is given on and returns a number, for a Direct caller.
+const STEP_COST: usize = 48
+
+fn importCost(f: &SsaFunction) -> usize { return f.heldCount() + 2 * f.blockCount() }
+
+/// Whether `f` costs too much for a native caller without a loop to import in full.
+pub fn exceedsImport(f: &SsaFunction) -> bool { return importCost(f) > IMPORT_COST }
+
+fn kindTag(k: Kind) -> u8 {
+  if (k.isVector()) { return 255 }
+  if (k.isUnit()) { return 0 }
+  if (k.isInteger() && (k.bits == 1 || k.bits == 8 || k.bits == 16 || k.bits == 32 || k.bits == 64)) { return @cast<u8>(k.bits) }
+  if (k.isAddress() && k.bits == 32) { return 65 }
+  if (k.isAddress() && k.bits == 64) { return 68 }
+  if (k.isFloat() && (k.bits == 32 || k.bits == 64)) { return k.bits == 32 ? 66 : 67 }
+  return 255
+}
+
+fn readKind(tag: u8) -> Kind {
+  return match tag {
+    1 => Kind.flag(), 8 => Kind.integer(8), 16 => Kind.integer(16),
+    32 => Kind.integer(32), 64 => Kind.integer(64),
+    65 => Kind.address(32), 66 => Kind.floating(32), 67 => Kind.floating(64), 68 => Kind.address(64),
+    _ => Kind.unit(),
+  }
+}
+
+// Native lowering can combine adjacent double fields in one register.
+// Keep vector types out of the call ABI and the scalar constant encoding.
+fn instructionKind(k: Kind, native: bool) -> u8 {
+  if (native && k.isVector() && k.isFloat() && k.bits == 64 && k.elements == 2) { return 69 }
+  return kindTag(k)
+}
+
+fn opcode(op: Operation) -> u8 {
+  return match op {
+    Operation.Binary { operation } => match operation {
+      Binary.Add => 1,
+      Binary.Sub => 2,
+      Binary.Mul => 3,
+      Binary.Shl => 4,
+      Binary.LShr => 5,
+      Binary.AShr => 6,
+      Binary.And => 7,
+      Binary.Or => 8,
+      Binary.Xor => 9,
+      Binary.UMulHi => 66,
+      Binary.SMulHi => 67,
+      Binary.UDiv => 69,
+      Binary.SDiv => 70,
+      Binary.URem => 71,
+      Binary.SRem => 72,
+      _ => 0,
+    },
+    Operation.Rotate { left } => left ? 34 : 35,
+    Operation.Count { which } => match which { Count.Ones => 36, Count.LeadingZeros => 37, Count.TrailingZeros => 38, },
+    Operation.Extreme { which } => match which {
+      Extreme.SignedMinimum => 39, Extreme.SignedMaximum => 40, Extreme.UnsignedMinimum => 41,
+      Extreme.UnsignedMaximum => 42, Extreme.FloatMinimum => 43, Extreme.FloatMaximum => 44,
+    },
+    Operation.Negate => 45,
+    Operation.SquareRoot => 46,
+    Operation.FusedMultiplyAdd => 47,
+    Operation.Cast { operation } => match operation {
+      Cast.ZExt => 10,
+      Cast.SExt => 11,
+      Cast.Trunc => 12,
+      Cast.Bitcast => 13,
+      Cast.IntToPtr => 14,
+      Cast.PtrToInt => 15,
+      Cast.UIToFP => 16,
+      Cast.SIToFP => 17,
+      Cast.FPToSI => 62,
+      Cast.FPToUI => 63,
+      Cast.FPTrunc => 64,
+      Cast.FPExt => 65,
+      _ => 0,
+    },
+    Operation.Compare { predicate } => match predicate {
+      Predicate.Eq => 18,
+      Predicate.Ne => 19,
+      Predicate.Ult => 20,
+      Predicate.Ule => 21,
+      Predicate.Ugt => 22,
+      Predicate.Uge => 23,
+      Predicate.Slt => 24,
+      Predicate.Sle => 25,
+      Predicate.Sgt => 26,
+      Predicate.Sge => 27,
+      Predicate.Oeq => 48, Predicate.One => 49, Predicate.Ogt => 50, Predicate.Oge => 51, Predicate.Olt => 52,
+      Predicate.Ole => 53, Predicate.Ord => 54, Predicate.Ueq => 55, Predicate.Une => 56, Predicate.Ugtf => 57,
+      Predicate.Ugef => 58, Predicate.Ultf => 59, Predicate.Ulef => 60, Predicate.Uno => 61,
+    },
+    Operation.Select => 28,
+    Operation.Index { .. } => 29,
+    Operation.Load { offset, isVolatile, .. } => !isVolatile && offset <= 0xFFFFFFFF ? 30 : 0,
+    Operation.Store { offset, isVolatile, .. } => !isVolatile && offset <= 0xFFFFFFFF ? 31 : 0,
+    _ => 0,
+  }
+}
+
+fn operation(tag: u8) -> Option<Operation> {
+  return match tag {
+    69 => .Some(Operation.Binary { .operation = Binary.UDiv }),
+    70 => .Some(Operation.Binary { .operation = Binary.SDiv }),
+    71 => .Some(Operation.Binary { .operation = Binary.URem }),
+    72 => .Some(Operation.Binary { .operation = Binary.SRem }),
+    1 => .Some(Operation.Binary { .operation = Binary.Add }),
+    2 => .Some(Operation.Binary { .operation = Binary.Sub }),
+    3 => .Some(Operation.Binary { .operation = Binary.Mul }),
+    4 => .Some(Operation.Binary { .operation = Binary.Shl }),
+    5 => .Some(Operation.Binary { .operation = Binary.LShr }),
+    6 => .Some(Operation.Binary { .operation = Binary.AShr }),
+    7 => .Some(Operation.Binary { .operation = Binary.And }),
+    8 => .Some(Operation.Binary { .operation = Binary.Or }),
+    9 => .Some(Operation.Binary { .operation = Binary.Xor }),
+    10 => .Some(Operation.Cast { .operation = Cast.ZExt }),
+    11 => .Some(Operation.Cast { .operation = Cast.SExt }),
+    12 => .Some(Operation.Cast { .operation = Cast.Trunc }),
+    13 => .Some(Operation.Cast { .operation = Cast.Bitcast }),
+    14 => .Some(Operation.Cast { .operation = Cast.IntToPtr }),
+    15 => .Some(Operation.Cast { .operation = Cast.PtrToInt }),
+    16 => .Some(Operation.Cast { .operation = Cast.UIToFP }),
+    17 => .Some(Operation.Cast { .operation = Cast.SIToFP }),
+    18 => .Some(Operation.Compare { .predicate = Predicate.Eq }),
+    19 => .Some(Operation.Compare { .predicate = Predicate.Ne }),
+    20 => .Some(Operation.Compare { .predicate = Predicate.Ult }),
+    21 => .Some(Operation.Compare { .predicate = Predicate.Ule }),
+    22 => .Some(Operation.Compare { .predicate = Predicate.Ugt }),
+    23 => .Some(Operation.Compare { .predicate = Predicate.Uge }),
+    24 => .Some(Operation.Compare { .predicate = Predicate.Slt }),
+    25 => .Some(Operation.Compare { .predicate = Predicate.Sle }),
+    26 => .Some(Operation.Compare { .predicate = Predicate.Sgt }),
+    27 => .Some(Operation.Compare { .predicate = Predicate.Sge }),
+    28 => .Some(Operation.Select),
+    29 => .Some(Operation.Index { .extent = 0 }),
+    34 => .Some(Operation.Rotate { .left = true }),
+    35 => .Some(Operation.Rotate { .left = false }),
+    36 => .Some(Operation.Count { .which = Count.Ones }),
+    37 => .Some(Operation.Count { .which = Count.LeadingZeros }),
+    38 => .Some(Operation.Count { .which = Count.TrailingZeros }),
+    39 => .Some(Operation.Extreme { .which = Extreme.SignedMinimum }),
+    40 => .Some(Operation.Extreme { .which = Extreme.SignedMaximum }),
+    41 => .Some(Operation.Extreme { .which = Extreme.UnsignedMinimum }),
+    42 => .Some(Operation.Extreme { .which = Extreme.UnsignedMaximum }),
+    43 => .Some(Operation.Extreme { .which = Extreme.FloatMinimum }),
+    44 => .Some(Operation.Extreme { .which = Extreme.FloatMaximum }),
+    45 => .Some(Operation.Negate),
+    46 => .Some(Operation.SquareRoot),
+    47 => .Some(Operation.FusedMultiplyAdd),
+    48 => .Some(Operation.Compare { .predicate = Predicate.Oeq }),
+    49 => .Some(Operation.Compare { .predicate = Predicate.One }),
+    50 => .Some(Operation.Compare { .predicate = Predicate.Ogt }),
+    51 => .Some(Operation.Compare { .predicate = Predicate.Oge }),
+    52 => .Some(Operation.Compare { .predicate = Predicate.Olt }),
+    53 => .Some(Operation.Compare { .predicate = Predicate.Ole }),
+    54 => .Some(Operation.Compare { .predicate = Predicate.Ord }),
+    55 => .Some(Operation.Compare { .predicate = Predicate.Ueq }),
+    56 => .Some(Operation.Compare { .predicate = Predicate.Une }),
+    57 => .Some(Operation.Compare { .predicate = Predicate.Ugtf }),
+    58 => .Some(Operation.Compare { .predicate = Predicate.Ugef }),
+    59 => .Some(Operation.Compare { .predicate = Predicate.Ultf }),
+    60 => .Some(Operation.Compare { .predicate = Predicate.Ulef }),
+    61 => .Some(Operation.Compare { .predicate = Predicate.Uno }),
+    62 => .Some(Operation.Cast { .operation = Cast.FPToSI }),
+    63 => .Some(Operation.Cast { .operation = Cast.FPToUI }),
+    64 => .Some(Operation.Cast { .operation = Cast.FPTrunc }),
+    65 => .Some(Operation.Cast { .operation = Cast.FPExt }),
+    66 => .Some(Operation.Binary { .operation = Binary.UMulHi }),
+    67 => .Some(Operation.Binary { .operation = Binary.SMulHi }),
+    _ => .None,
+  }
+}
+
+// An offset below 255 takes one byte; a larger one, up to 32 bits, follows a 255 escape.
+fn writeOffset(out: &mut ByteBuf, offset: u64) -> Result<bool, AllocError> {
+  if (offset < 255) { return out.push(@cast<u8>(offset)) }
+  try out.push(255)
+  for (var i: u64 = 0; i < 4; i++) { try out.push(@cast<u8>((offset >> (8 * i)) & 255)) }
+  return .Ok(true)
+}
+
+// Byte-sized value numbers keep the summary bounded. Literals use 255 as
+// an escape followed by their kind and bits. No relocation can be a literal.
+fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64) -> Result<bool, AllocError> {
+  if (v == none() || instructionKind(f.kindOf(v), f.addressBits == 64) == 255) { return .Ok(false) }
+  if (!f.isConstant(v)) { return out.push(@cast<u8>(v)) }
+  if (f.kindOf(v).isVector() || !f.isBits(v)) { return .Ok(false) }
+  try out.push(255)
+  try out.push(kindTag(f.kindOf(v)))
+  return appendU64Le(out, f.constantOf(v).low)
+}
+
+fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool, prefix: bool) -> Result<bool, AllocError>
+
+pub fn recordGuard(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, handler: usize, requested: bool) -> Result<bool, AllocError> {
+  var callable = Vec<bool>.new(a)
+  if (handler != ~0usize) {
+    _ = try callable.pushRepeated(false, f.symbolCount())
+    if (handler < callable.len()) { callable.asMutSlice()[handler] = true }
+  }
+  return encodeLeaf(a, records, f, callable.asSlice(), requested, false)
+}
+
+fn callAbiTag(f: &SsaFunction, abi: usize, argc: usize) -> u8
+fn extensionTag(e: AbiExtension) -> u8
+fn extensionOf(tag: u8) -> AbiExtension
+
+/// Records `f` when every call it makes names a symbol marked in `callable`
+/// (indexed by symbol), the callee's public linkage being verified by the caller.
+pub fn recordCalls(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool) -> Result<bool, AllocError> {
+  return encodeLeaf(a, records, f, callable, requested, false)
+}
+
+// With `prefix`, the last block is a placeholder for a call to the original function.
+fn encodeLeaf(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, callable: &[bool], requested: bool, prefix: bool) -> Result<bool, AllocError> {
+  const args = f.arguments.asSlice()
+  const native = f.addressBits == 64
+  const pair = native && !f.secondResultKind.isUnit()
+  if (f.variadic || f.hasReturnsTwice() || f.hasIndirectBranch() || f.targetFeatures().len > (native ? 255 : 0)
+    || (!native && !f.secondResultKind.isUnit()) || !f.thirdResultKind.isUnit() || !f.fourthResultKind.isUnit()
+    || kindTag(f.secondResultKind) == 255 || kindTag(f.result) == 255 || args.len > 8 || (!native && f.addressBits != 32)
+    || f.valueCount() > 255 || f.blockCount() > 24 || f.heldCount() > (f.result.isFloat() && native ? 128 : (pair ? 96 : 72)) || f.name().len > 1024
+    || records.len() >= 65536) { return .Ok(false) }
+  var buf = ByteBuf.new(a)
+  if (native) {
+    try buf.push(@cast<u8>(f.targetFeatures().len))
+    try buf.pushBytes(f.targetFeatures())
+    // The System V ABI can return small aggregates in a pair of registers.
+    try buf.push(kindTag(f.secondResultKind))
+  }
+  try buf.push(kindTag(f.result))
+  try buf.push(f.strictFloat ? 1 : 0)
+  try buf.push(@cast<u8>(args.len))
+  for (var i: usize = 0; i < args.len; i++) {
+    const abi = f.argumentAbi(i)
+    const k = kindTag(f.kindOf(args[i]))
+    if (k == 255 || abi.byvalSize > 128 || abi.byvalAlignment > 16) { return .Ok(false) }
+    try buf.push(@cast<u8>(args[i]))
+    try buf.push(k)
+    try buf.push(@cast<u8>(abi.byvalSize))
+    try buf.push(@cast<u8>(abi.byvalAlignment))
+    try buf.push(abi.sret ? 1 : 0)
+  }
+  try buf.push(@cast<u8>(f.blockCount()))
+  for (var b: usize = 0; b < f.blockCount(); b++) {
+    const block = f.block(b)
+    const params = block.parameters.asSlice()
+    if (params.len > 8) { return .Ok(false) }
+    try buf.push(@cast<u8>(params.len))
+    for (var i: usize = 0; i < params.len; i++) {
+      try buf.push(@cast<u8>(params[i]))
+      const k = kindTag(f.kindOf(params[i]))
+      if (k == 255) { return .Ok(false) }
+      try buf.push(k)
+    }
+    const ids = block.instructions.asSlice()
+    try buf.push(@cast<u8>(ids.len))
+    for (var j: usize = 0; j < ids.len; j++) {
+      const inst = f.instruction(ids[j])
+      var op = opcode(inst.operation)
+      if let Operation.Call { symbol, abi, .. } = inst.operation {
+        if (symbol < callable.len && callable[symbol]) {
+          // A unit C call without arguments keeps the compact handler form.
+          op = callAbiTag(f, abi, f.operandsOf(ids[j]).len) == 0 && f.operandsOf(ids[j]).len == 0 && inst.kind.isUnit() ? 32u8 : 68u8
+        }
+      }
+      if (native) {
+        if let Operation.Offset { offset } = inst.operation {
+          if (offset <= 0xFFFFFFFF) { op = 33 }
+        }
+      }
+      // Tags from 32 on are only decoded for 64-bit native callers.
+      // Only a call may yield a register pair.
+      if (op == 0 || (op >= 32 && !native) || inst.resultCount() > (op == 68 ? 2usize : 1usize) || instructionKind(inst.kind, native) == 255
+        || kindTag(inst.secondKind) == 255) { return .Ok(false) }
+      try buf.push(op)
+      try buf.push(instructionKind(inst.kind, native))
+      if (!inst.kind.isUnit()) { try buf.push(@cast<u8>(inst.result)) }
+      match inst.operation {
+        Operation.Call { fixed, symbol, abi, returnsTwice } => {
+          const argc = f.operandsOf(ids[j]).len
+          const tag = callAbiTag(f, abi, argc)
+          if (!native || fixed != ~0usize || returnsTwice || tag == 255 || argc > 8) { return .Ok(false) }
+          const name = f.symbolName(symbol)
+          if (name.len == 0 || name.len > 255) { return .Ok(false) }
+          try buf.push(@cast<u8>(name.len))
+          try buf.pushBytes(name)
+          if (op == 68) {
+            try buf.push(tag)
+            try buf.push(@cast<u8>(argc))
+            const params = f.callParameterAbisOf(abi)
+            for (var i: usize = 0; i < argc; i++) { try buf.push(extensionTag(params[i].extension)) }
+            try buf.push(kindTag(inst.secondKind))
+            if (!inst.secondKind.isUnit()) {
+              if (inst.result + 1 >= 255) { return .Ok(false) }
+              try buf.push(@cast<u8>(inst.result + 1))
+            }
+          }
+        },
+        Operation.Offset { offset } => { _ = try writeOffset(&mut buf, offset) },
+        Operation.Load { offset, .. } => { _ = try writeOffset(&mut buf, offset) },
+        Operation.Store { offset, .. } => { _ = try writeOffset(&mut buf, offset) },
+        _ => {},
+      }
+      const ops = f.operandsOf(ids[j])
+      for (var i: usize = 0; i < ops.len; i++) {
+        if (!(try writeValue(&mut buf, f, ops[i]))) { return .Ok(false) }
+      }
+    }
+    if (prefix && b + 1 == f.blockCount() && block.exit == BlockExit.Unreachable) {
+      try buf.push(5)
+      try buf.push(extensionTag(f.argumentAbi(1).extension))
+      continue
+    }
+    const exit = match block.exit {
+      BlockExit.Return => 0, BlockExit.Jump => 1, BlockExit.Branch => 2, BlockExit.Switch => 3, _ => 4
+    }
+    // A switch is native only, with its case bits before its default and case edges.
+    if (exit == 4 || (exit == 3 && (!native || block.cases.len() > 64))) { return .Ok(false) }
+    // Tags 6 and 7 are branches that usually hold and usually do not.
+    try buf.push(@cast<u8>(exit != 2 || block.expected == noHint ? exit : block.expected == usuallyTrue ? 6 : 7))
+    if (exit == 2 || exit == 3 || (exit == 0 && !f.result.isUnit())) {
+      if (!(try writeValue(&mut buf, f, block.value))) { return .Ok(false) }
+    }
+    if (exit == 3) {
+      const cases = block.cases.asSlice()
+      if (block.edges.len() != cases.len + 1) { return .Ok(false) }
+      try buf.push(@cast<u8>(cases.len))
+      for (var i: usize = 0; i < cases.len; i++) { try appendU64Le(&mut buf, cases[i]) }
+    }
+    if (exit == 0 && !f.secondResultKind.isUnit()) {
+      if (!(try writeValue(&mut buf, f, block.secondValue))) { return .Ok(false) }
+    }
+    const edges = block.edges.asSlice()
+    for (var i: usize = 0; i < edges.len; i++) {
+      const passed = edges[i].arguments.asSlice()
+      try buf.push(@cast<u8>(edges[i].block))
+      try buf.push(@cast<u8>(passed.len))
+      for (var j: usize = 0; j < passed.len; j++) {
+        if (!(try writeValue(&mut buf, f, passed[j]))) { return .Ok(false) }
+      }
+    }
+  }
+  var tag = @cast<u16>(f.name().len)
+  if (requested && native) { tag |= REQUESTED }
+  try appendU16Le(records, tag)
+  try appendU16Le(records, @cast<u16>(buf.len()))
+  try records.pushBytes(f.name())
+  return records.pushBytes(buf.asBytes())
+}
+
+fn modeParameter(k: Kind) -> bool {
+  return k.isInteger() && !k.isVector() && (k.bits == 8 || k.bits == 32)
+}
+
+// Only consider state updates with a pointer and a scalar mode or count.
+// Only a narrow flag may carry a signed or unsigned extension.
+pub fn canGuard(f: &SsaFunction) -> bool {
+  const args = f.arguments.asSlice()
+  if (f.addressBits != 64 || f.variadic || f.strictFloat || f.callingConvention != CallingConvention.C
+    || f.hasReturnsTwice() || f.hasIndirectBranch() || f.resultExtension != AbiExtension.None || f.resultClass != AbiValueClass.Default
+    || !f.result.isUnit() || !f.secondResultKind.isUnit() || !f.thirdResultKind.isUnit() || !f.fourthResultKind.isUnit()
+    || args.len != 2 || !f.kindOf(args[0]).isAddress() || !modeParameter(f.kindOf(args[1]))
+    || f.blockCount() < 4 || f.blockCount() > 512 || f.valueCount() > 8192) { return false }
+  for (var i = 0usize; i < args.len; i++) {
+    const param = f.argumentAbi(i)
+    if (((i == 0 || f.kindOf(args[i]).bits == 32) && param.extension != AbiExtension.None) || param.byvalSize != 0 || param.byvalAlignment != 0
+      || param.sret || param.groupRemaining != 0 || param.stackAlignment != 0
+      || f.argumentValueClass(i) != AbiValueClass.Default) { return false }
+  }
+  return true
+}
+
+fn prefixValue(src: &SsaFunction, dst: &mut SsaFunction, values: &[u64], v: u64) -> Result<u64, AllocError> {
+  const k = src.kindOf(v)
+  if (k.isVector() || (!k.isInteger() && !k.isAddress()) || k.bits > 64) { return .Ok(none()) }
+  if (src.isBits(v)) { return dst.exactConstant(k, src.constantOf(v).low, 0) }
+  const id = values[@cast<usize>(v)]
+  return .Ok(id == 0 ? none() : id - 1)
+}
+
+// Follow one short path from entry to an empty return. At a join, take the
+// direct edge from the dominating predecessor. Any deviation calls the
+// original function, so the path must be safe to repeat. In particular,
+// never duplicate a store, an atomic/volatile read, a trap or a call.
+fn recordPrefixTo(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, graph: &SsaGraph, last: usize) -> Result<bool, AllocError>
+fn sealPrefix(a: AllocRef, records: &mut ByteBuf, f: &mut SsaFunction) -> Result<bool, AllocError>
+
+pub fn recordPrefix(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  if (!canGuard(f) || records.len() >= 65536) { return .Ok(false) }
+  var tests = try SsaFunction.make(a, f.name(), 64)
+  if (try copyExitTests(a, &mut tests, f, ExitLimits.site(), none())) { return sealPrefix(a, records, &mut tests) }
+  const graph = try SsaGraph.withoutChildren(a, f)
+  // Several returns can have only repeatable reads ahead of them. Keep
+  // the shortest path.
+  var best = ByteBuf.new(a)
+  var tries = 0usize
+  for (var b = f.blockCount(); b != 0 && tries < 8; b--) {
+    if (!graph.reaches(b - 1) || f.block(b - 1).exit != BlockExit.Return) { continue }
+    tries++
+    var found = ByteBuf.new(a)
+    if ((try recordPrefixTo(a, &mut found, f, &graph, b - 1)) && (best.isEmpty() || found.len() < best.len())) { best = found }
+  }
+  if (best.isEmpty()) { return .Ok(false) }
+  return records.pushBytes(best.asBytes())
+}
+
+fn recordPrefixTo(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, graph: &SsaGraph, last: usize) -> Result<bool, AllocError> {
+  var path: [22]usize = {}
+  var n = 0usize
+  {
+    var current = last
+    while (current != 0 && n < 21) {
+      // Walk strictly up the dominator tree. No loop edge or repeated
+      // block can feed the substitutions below.
+      const prev = graph.dominatorOf(current)
+      const preds = graph.predecessorsOf(current)
+      if (preds.len == 0 || preds.len > 2 || (prev != preds[0] && (preds.len != 2 || prev != preds[1]))) { break }
+      path[n++] = current
+      current = prev
+    }
+    if (current != 0 || n == 0) { return .Ok(false) }
+  }
+  path[n] = 0
+  // A selected block sees only one incoming edge. Substitute those
+  // arguments directly and retain the original branch order. Store value
+  // IDs plus one so that zero denotes an unavailable operand.
+  var values = try Vec<u64>.zeroed(a, f.valueCount())
+  var dst = try SsaFunction.make(a, f.name(), 64)
+  _ = try dst.setFeatures(f.targetFeatures())
+  const args = f.arguments.asSlice()
+  for (var i = 0usize; i < args.len; i++) {
+    const v = try dst.argument(f.kindOf(args[i]))
+    dst.copyArgumentInfo(f, i)
+    values.asMutSlice()[@cast<usize>(args[i])] = v + 1
+  }
+  for (var i = 0usize; i < n + 2; i++) { _ = try dst.newBlock() }
+  for (var i = 0usize; i <= n; i++) {
+    dst.startBlock(i)
+    const block = f.block(path[n - i])
+    const ids = block.instructions.asSlice()
+    if (ids.len + dst.heldCount() > 64) { return .Ok(false) }
+    for (var j = 0usize; j < ids.len; j++) {
+      const inst = f.instruction(ids[j])
+      if (inst.resultCount() != 1 || inst.kind.isVector() || (!inst.kind.isAddress() && !inst.kind.isInteger())) { return .Ok(false) }
+      match inst.operation {
+        Operation.Load { isVolatile, .. } => { if (isVolatile) { return .Ok(false) } },
+        Operation.Offset { .. } => {},
+        _ => { if (opcode(inst.operation) == 0) { return .Ok(false) } },
+      }
+      const ops = f.operandsOf(ids[j])
+      var mapped: [3]u64 = {}
+      if (ops.len > 3) { return .Ok(false) }
+      for (var k = 0usize; k < ops.len; k++) {
+        mapped[k] = try prefixValue(f, &mut dst, values.asSlice(), ops[k])
+        if (mapped[k] == none()) { return .Ok(false) }
+      }
+      const result = try dst.addInstruction(inst.operation, inst.kind, mapped[0..ops.len])
+      values.asMutSlice()[@cast<usize>(inst.result)] = result + 1
+    }
+    if (i == n) {
+      _ = try dst.ret(none())
+      break
+    }
+    if (block.exit != BlockExit.Branch && block.exit != BlockExit.Jump) { return .Ok(false) }
+    const edges = block.edges.asSlice()
+    const next = path[n - i - 1]
+    const index = edges[0].block == next ? 0usize : 1usize
+    if (index >= edges.len || (edges.len == 2 && edges[0].block == edges[1].block)) { return .Ok(false) }
+    const passed = edges[index].arguments.asSlice()
+    const params = f.block(next).parameters.asSlice()
+    for (var j = 0usize; j < passed.len; j++) {
+      const value = try prefixValue(f, &mut dst, values.asSlice(), passed[j])
+      if (value == none()) { return .Ok(false) }
+      values.asMutSlice()[@cast<usize>(params[j])] = value + 1
+    }
+    if (block.exit == BlockExit.Branch) {
+      const flag = try prefixValue(f, &mut dst, values.asSlice(), block.value)
+      if (flag == none()) { return .Ok(false) }
+      _ = try dst.branchIf(flag, index == 0 ? i + 1 : n + 1, index == 0 ? n + 1 : i + 1)
+    } else { _ = try dst.jump(i + 1) }
+  }
+  dst.startBlock(n + 1)
+  return sealPrefix(a, records, &mut dst)
+}
+
+// The temporary function `f` is only serialized. Its last block, still
+// open, is a placeholder for a call to the original public symbol (exit
+// tag 5).
+fn sealPrefix(a: AllocRef, records: &mut ByteBuf, f: &mut SsaFunction) -> Result<bool, AllocError> {
+  _ = try f.unreachable()
+  _ = try f.finish()
+  var none: [1]bool = { false }
+  return encodeLeaf(a, records, f, none[..], false, true)
+}
+
+pub fn recordWithHint(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, requested: bool) -> Result<bool, AllocError> {
+  return recordGuard(a, records, f, ~0usize, requested)
+}
+
+pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  return recordGuard(a, records, f, ~0usize, false)
+}
+
+fn find<'a>(records: &'a [u8], name: &[u8], onlyRequested: bool) -> &'a [u8] {
+  var pos: usize = 0
+  while (pos + 4 <= records.len) {
+    const tag = readU16Le(records, pos)
+    const n = @cast<usize>(tag & 0x7fff)
+    const size = @cast<usize>(readU16Le(records, pos + 2))
+    pos += 4
+    if (n + size > records.len - pos) { break }
+    if ((!onlyRequested || (tag & REQUESTED) != 0) && name.len == n) {
+      var i: usize = 0
+      while (i < n && records[pos + i] == name[i]) { i++ }
+      if (i == n) { return records[pos + n..pos + n + size] }
+    }
+    pos += n + size
+  }
+  return records[0..0]
+}
+
+// Copy only the definition selected by a declaration in this link. Keep
+// the same record format and bound used by record().
+pub fn appendNamed(out: &mut ByteBuf, records: &[u8], name: &[u8]) -> Result<bool, AllocError> {
+  if (out.len() >= 65536) { return .Ok(false) }
+  const data = find(records, name, false)
+  if (data.len == 0) { return .Ok(false) }
+  try appendU16Le(out, @cast<u16>(name.len))
+  try appendU16Le(out, @cast<u16>(data.len))
+  try out.pushBytes(name)
+  return out.pushBytes(data)
+}
+
+fn take(data: &[u8], pos: &mut usize) -> u8 {
+  if (*pos >= data.len) {
+    *pos = data.len + 1
+    return 255
+  }
+  const b = data[*pos]
+  *pos += 1
+  return b
+}
+
+fn readOffset(data: &[u8], pos: &mut usize) -> u64 {
+  const first = take(data, pos)
+  if (first != 255) { return @cast<u64>(first) }
+  var value: u64 = 0
+  for (var i: u64 = 0; i < 4; i++) { value |= @cast<u64>(take(data, pos)) << (8 * i) }
+  return value
+}
+
+fn readValue(data: &[u8], pos: &mut usize, f: &mut SsaFunction, values: &[u64]) -> Result<u64, AllocError> {
+  const id = take(data, pos)
+  if (id != 255) { return .Ok(values[@cast<usize>(id)]) }
+  const k = readKind(take(data, pos))
+  if (k.isUnit() || *pos + 8 > data.len) { return .Ok(none()) }
+  const bits = readU64Le(data, *pos)
+  *pos += 8
+  return f.exactConstant(k, bits, 0)
+}
+
+// Rebuild into a temporary function. If a definition is out of order or the
+// record is incomplete, leave the original call and its ABI untouched.
+fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocError> {
+  var pos: usize = 0
+  var values: [256]u64 = {}
+  for (var i: usize = 0; i < 256; i++) { values[i] = none() }
+  var extra = Kind.unit()
+  if (f.addressBits == 64) {
+    const size = @cast<usize>(take(data, &mut pos))
+    if (pos + size > data.len) { return .Ok(false) }
+    _ = try f.setFeatures(data[pos..pos + size])
+    pos += size
+    const tag = take(data, &mut pos)
+    extra = readKind(tag)
+    if (kindTag(extra) != tag) { return .Ok(false) }
+  }
+  f.setResults(readKind(take(data, &mut pos)), extra)
+  f.setStrictFloat(take(data, &mut pos) != 0)
+  const argc = @cast<usize>(take(data, &mut pos))
+  if (argc > 8) { return .Ok(false) }
+  for (var i: usize = 0; i < argc; i++) {
+    const id = @cast<usize>(take(data, &mut pos))
+    const k = readKind(take(data, &mut pos))
+    if (k.isUnit()) { return .Ok(false) }
+    var abi = ParameterAbi.plain()
+    abi.byvalSize = @cast<u64>(take(data, &mut pos))
+    abi.byvalAlignment = @cast<usize>(take(data, &mut pos))
+    abi.sret = take(data, &mut pos) != 0
+    if (abi.byvalSize > 128 || abi.byvalAlignment > 16) { return .Ok(false) }
+    if (abi.byvalAlignment != 0 && (abi.byvalAlignment & (abi.byvalAlignment - 1)) != 0) { return .Ok(false) }
+    if ((abi.byvalSize != 0 || abi.sret) && !k.isAddress()) { return .Ok(false) }
+    const arg = try f.argument(k)
+    f.setArgumentAbi(arg, abi)
+    if (abi.sret) { f.setReturnAddress(arg) }
+    values[id] = arg
+  }
+  const blocks = @cast<usize>(take(data, &mut pos))
+  const pair = f.addressBits == 64 && !extra.isUnit()
+  if (blocks == 0 || blocks > 24) { return .Ok(false) }
+  for (var i: usize = 0; i < blocks; i++) { _ = try f.newBlock() }
+  for (var b: usize = 0; b < blocks; b++) {
+    f.startBlock(b)
+    const params = @cast<usize>(take(data, &mut pos))
+    if (params > 8 || (b == 0 && params != 0)) { return .Ok(false) }
+    for (var i: usize = 0; i < params; i++) {
+      const id = @cast<usize>(take(data, &mut pos))
+      const k = readKind(take(data, &mut pos))
+      if (k.isUnit()) { return .Ok(false) }
+      values[id] = try f.addParameter(b, k)
+    }
+    const count = @cast<usize>(take(data, &mut pos))
+    if (count > (pair ? 96 : 72)) { return .Ok(false) }
+    for (var i: usize = 0; i < count; i++) {
+      const tag = take(data, &mut pos)
+      const kind = take(data, &mut pos)
+      const k = kind == 69 ? Kind.vector(Kind.floating(64), 2) : readKind(kind)
+      if (instructionKind(k, f.addressBits == 64) != kind || (tag >= 32 && f.addressBits != 64)) { return .Ok(false) }
+      if ((tag == 31 || tag == 32) != k.isUnit() && tag != 68) { return .Ok(false) }
+      const id = k.isUnit() ? 255usize : @cast<usize>(take(data, &mut pos))
+      if (tag == 32) {
+        const size = @cast<usize>(take(data, &mut pos))
+        if (size == 0 || pos + size >= data.len) { return .Ok(false) }
+        const name = data[pos..pos + size]
+        pos += size
+        var args: [1]u64 = {}
+        var params: [1]ParameterAbi = {}
+        const abi = try f.addCallAbi(CallingConvention.C, AbiExtension.None, params[0..0])
+        _ = try f.callWithAbi(name, args[0..0], Kind.unit(), Kind.unit(), abi)
+        continue
+      }
+      if (tag == 68) {
+        const size = @cast<usize>(take(data, &mut pos))
+        if (size == 0 || pos + size >= data.len) { return .Ok(false) }
+        const name = data[pos..pos + size]
+        pos += size
+        const abiTag = take(data, &mut pos)
+        const argc = @cast<usize>(take(data, &mut pos))
+        if (abiTag > 5 || argc > 8) { return .Ok(false) }
+        var params: [8]ParameterAbi = {}
+        for (var j: usize = 0; j < argc; j++) {
+          params[j] = ParameterAbi.plain()
+          params[j].extension = extensionOf(take(data, &mut pos))
+        }
+        const secondTag = take(data, &mut pos)
+        const second = readKind(secondTag)
+        if (kindTag(second) != secondTag || (!second.isUnit() && k.isUnit())) { return .Ok(false) }
+        const secondId = second.isUnit() ? 255usize : @cast<usize>(take(data, &mut pos))
+        var args: [8]u64 = {}
+        for (var j: usize = 0; j < argc; j++) {
+          args[j] = try readValue(data, &mut pos, f, values[..])
+          if (args[j] == none()) { return .Ok(false) }
+        }
+        const conv = (abiTag & 1) != 0 ? CallingConvention.Silk : CallingConvention.C
+        const abi = try f.addCallAbi(conv, extensionOf(abiTag >> 1), params[0..argc])
+        const r = try f.callWithAbi(name, args[0..argc], k, second, abi)
+        if (!k.isUnit()) { values[id] = r }
+        if (secondId != 255) { values[secondId] = r + 1 }
+        continue
+      }
+      // Conservative alignment is valid at every call site.
+      var op = match tag {
+        33 => Operation.Offset { .offset = readOffset(data, &mut pos) },
+        30 => Operation.Load { .offset = readOffset(data, &mut pos), .alignment = 1, .isVolatile = false },
+        31 => Operation.Store { .offset = readOffset(data, &mut pos), .alignment = 1, .isVolatile = false },
+        _ => match operation(tag) { .Some(v) => v, .None => { return .Ok(false) } },
+      }
+      const n: usize = tag == 28 || tag == 47 ? 3
+        : ((tag >= 10 && tag <= 17) || tag == 30 || tag == 33 || (tag >= 36 && tag <= 38) || tag == 45 || tag == 46
+        || (tag >= 62 && tag <= 65) ? 1 : 2)
+      var args: [3]u64 = {}
+      for (var j: usize = 0; j < n; j++) {
+        args[j] = try readValue(data, &mut pos, f, values[..])
+        if (args[j] == none()) { return .Ok(false) }
+      }
+      values[id] = try f.addInstruction(op, k, args[0..n])
+    }
+    var exit = @cast<usize>(take(data, &mut pos))
+    const hint = exit == 6 ? usuallyTrue : exit == 7 ? usuallyFalse : noHint
+    if (hint != noHint) { exit = 2 }
+    if (exit == 5 && f.addressBits == 64 && argc == 2 && f.result.isUnit() && extra.isUnit()) {
+      // A prefix ends with one fallback block. Reconstruct the original
+      // direct call using only its public name and unchanged arguments.
+      if (b + 1 != blocks || b == 0 || params != 0 || count != 0 || f.strictFloat || f.symbolCount() != 0
+        || !f.kindOf(f.arguments.asSlice()[0]).isAddress() || !modeParameter(f.kindOf(f.arguments.asSlice()[1]))
+        || f.argumentAbi(0).sret || f.argumentAbi(0).byvalSize != 0) { return .Ok(false) }
+      const ext = take(data, &mut pos)
+      if (ext > 2 || (ext != 0 && f.kindOf(f.arguments.asSlice()[1]).bits == 32)) { return .Ok(false) }
+      var abis: [2]ParameterAbi = {}
+      abis[0] = ParameterAbi.plain()
+      abis[1] = ParameterAbi.plain()
+      abis[1].extension = extensionOf(ext)
+      const callAbi = try f.addCallAbi(CallingConvention.C, AbiExtension.None, abis[..])
+      var orig: [2]u64 = { f.arguments.asSlice()[0], f.arguments.asSlice()[1] }
+      var name = ByteBuf.new(a)
+      try name.pushBytes(f.name())
+      _ = try f.callWithAbi(name.asBytes(), orig[..], Kind.unit(), Kind.unit(), callAbi)
+      _ = try f.ret(none())
+      continue
+    }
+    if (exit > 3 || (exit == 3 && f.addressBits != 64)) { return .Ok(false) }
+    var v = none()
+    if (exit == 2 || exit == 3 || (exit == 0 && !f.result.isUnit())) {
+      v = try readValue(data, &mut pos, f, values[..])
+      if (v == none()) { return .Ok(false) }
+    }
+    if (exit == 3) {
+      const caseCount = @cast<usize>(take(data, &mut pos))
+      if (caseCount > 64 || pos + 8 * caseCount > data.len) { return .Ok(false) }
+      var cases = Vec<u64>.new(a)
+      var pairs = Vec<u64>.new(a)
+      for (var i: usize = 0; i < caseCount; i++) {
+        const bits = readU64Le(data, pos)
+        pos += 8
+        try cases.push(bits)
+      }
+      var edges = Vec<Edge>.new(a)
+      for (var i: usize = 0; i <= caseCount; i++) {
+        const target = @cast<usize>(take(data, &mut pos))
+        const count = @cast<usize>(take(data, &mut pos))
+        if (target == 0 || target >= blocks || count > 8) { return .Ok(false) }
+        var passed = Vec<u64>.new(a)
+        for (var j: usize = 0; j < count; j++) {
+          const arg = try readValue(data, &mut pos, f, values[..])
+          if (arg == none()) { return .Ok(false) }
+          try passed.push(arg)
+        }
+        if (i > 0) {
+          try pairs.push(cases.asSlice()[i - 1])
+          try pairs.push(@cast<u64>(target))
+        }
+        try edges.push(Edge { .block = target, .arguments = passed })
+      }
+      // End the block as a switch, then give its edges their arguments.
+      _ = try f.switchOn(v, pairs.asSlice(), edges.asSlice()[0].block)
+      f.setSwitch(b, v, cases, edges)
+      continue
+    }
+    var targets: [2]usize = {}
+    var counts: [2]usize = {}
+    var first: [8]u64 = {}
+    var second: [8]u64 = {}
+    for (var i: usize = 0; i < exit; i++) {
+      targets[i] = @cast<usize>(take(data, &mut pos))
+      counts[i] = @cast<usize>(take(data, &mut pos))
+      if (targets[i] == 0 || targets[i] >= blocks || counts[i] > 8) { return .Ok(false) }
+      for (var j: usize = 0; j < counts[i]; j++) {
+        const arg = try readValue(data, &mut pos, f, values[..])
+        if (arg == none()) { return .Ok(false) }
+        if (i == 0) { first[j] = arg } else { second[j] = arg }
+      }
+    }
+    if (exit == 0 && !extra.isUnit()) {
+      const other = try readValue(data, &mut pos, f, values[..])
+      if (other == none() || v == none()) { return .Ok(false) }
+      _ = try f.retPair(v, other)
+    } else if (exit == 0) { _ = try f.ret(v) }
+    else if (exit == 1) { _ = try f.jumpWith(targets[0], first[0..counts[0]]) }
+    else {
+      _ = try f.branchWithExpecting(v, targets[0], first[0..counts[0]], targets[1], second[0..counts[1]], hint)
+    }
+  }
+  if (pos != data.len) { return .Ok(false) }
+  _ = try f.finish()
+  if let .Some(_) = try ssa_verification.check(a, f) { return .Ok(false) }
+  return .Ok(true)
+}
+
+// Only single-block arithmetic on a machine integer, with no memory
+// accesses, pointer operations, calls or additional results.
+pub fn unaryWord(f: &SsaFunction) -> bool {
+  if (f.heldCount() > 10 || f.blockCount() != 1 || f.symbolCount() != 0 || f.arguments.len() != 1
+    || !f.result.equals(Kind.integer(64)) || !f.secondResultKind.isUnit()
+    || !f.kindOf(f.arguments.asSlice()[0]).equals(f.result)
+    || f.argumentAbi(0).byvalSize != 0 || f.argumentAbi(0).sret) { return false }
+  for (var i = 0usize; i < f.instructionCount(); i++) {
+    const inst = f.instructionRef(i)
+    if (inst.removed) { continue }
+    // The compact format assigns tags 1 through 9 to integer binary operations.
+    const tag = opcode(inst.operation)
+    if (!inst.kind.equals(f.result) || tag == 0 || tag > 9) { return false }
+  }
+  return true
+}
+
+// Retain the body of an integer helper used by a generic template.
+pub fn forwardWord(a: AllocRef, out: &mut ByteBuf, records: &[u8], name: &[u8]) -> Result<bool, AllocError> {
+  if (name.len == 0 || out.len() >= 65536 || find(out.asBytes(), name, false).len != 0) { return .Ok(false) }
+  const bytes = find(records, name, false)
+  if (bytes.len == 0) { return .Ok(false) }
+  var body = try SsaFunction.make(a, name, 64)
+  if (!(try decode(a, &mut body, bytes)) || !unaryWord(&body)) { return .Ok(false) }
+  return appendNamed(out, records, name)
+}
+
+/// Where the records of a buffer start, by name, for looking up many callees in it.
+pub owned struct ImportIndex {
+  /// Open addressing over record positions, each plus one.
+  slots: Vec<usize>,
+}
+
+fn hashName(name: &[u8]) -> usize {
+  var h = 0xcbf29ce484222325u64
+  for (var i = 0usize; i < name.len; i++) { h = (h ^ @cast<u64>(name[i])) * 0x100000001b3 }
+  return @cast<usize>(h ^ (h >> 32))
+}
+
+impl ImportIndex {
+  pub fn of(a: AllocRef, records: &[u8]) -> Result<ImportIndex, AllocError> {
+    var count = 0usize
+    var room = 16usize
+    var slots = Vec<usize>.new(a)
+    // Count first, then place each record behind earlier ones of its name.
+    for (var pass = 0usize; pass < 2; pass++) {
+      var pos = 0usize
+      while (pos + 4 <= records.len) {
+        const n = @cast<usize>(readU16Le(records, pos) & 0x7fff)
+        const size = @cast<usize>(readU16Le(records, pos + 2))
+        if (n + size > records.len - pos - 4) { break }
+        if (pass == 0) {
+          count++
+        } else {
+          var at = hashName(records[pos + 4..pos + 4 + n]) & (room - 1)
+          while (slots.asSlice()[at] != 0) { at = (at + 1) & (room - 1) }
+          slots.asMutSlice()[at] = pos + 1
+        }
+        pos += 4 + n + size
+      }
+      if (pass == 0) {
+        while (room < 2 * count) { room *= 2 }
+        slots = try Vec<usize>.zeroed(a, room)
+      }
+    }
+    return .Ok(ImportIndex { .slots = slots })
+  }
+
+  // What `find` answers.
+  fn find<'a>(self: &Self, records: &'a [u8], name: &[u8], onlyRequested: bool) -> &'a [u8] {
+    const slots = self.slots.asSlice()
+    var at = hashName(name) & (slots.len - 1)
+    while (slots[at] != 0) {
+      const pos = slots[at] - 1
+      const tag = readU16Le(records, pos)
+      const n = @cast<usize>(tag & 0x7fff)
+      if ((!onlyRequested || (tag & REQUESTED) != 0) && sameBytes(records[pos + 4..pos + 4 + n], name)) {
+        return records[pos + 4 + n..pos + 4 + n + @cast<usize>(readU16Le(records, pos + 2))]
+      }
+      at = (at + 1) & (slots.len - 1)
+    }
+    return records[0..0]
+  }
+}
+
+fn importLeaves(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex, selective: bool, direct: bool) -> Result<bool, AllocError> {
+  const large = caller.heldCount() > 1024
+  if (caller.hasIndirectBranch() || caller.hasReturnsTwice() || (large && caller.addressBits != 64)) { return .Ok(false) }
+  const count = caller.instructionCount()
+  var traps = TrapOriginTable.empty(a)
+  var empty = TrapOriginTable.empty(a)
+  // Allow more explicit or tiny leaf calls in large dispatch loops.
+  // The aggregate copy budget and all ABI checks still apply.
+  const initialBudget = large ? 1024usize : INLINE_BUDGET
+  var budget = initialBudget
+  var stack = STACK_BUDGET
+  var loopCalls = Vec<bool>.new(a)
+  var checkedLoops = false
+  var hasLoops = false
+  var changed = false
+  for (var i: usize = 0; i < count; i++) {
+    const inst = caller.instruction(i)
+    if (inst.removed) { continue }
+    if let Operation.Call { symbol, abi, .. } = inst.operation {
+      // A tiny field accessor or predicate replaces a call with a load
+      // or comparison. In large Direct callers, restrict imports to these
+      // leaves and early returns that can avoid a whole call.
+      const accessor = selective && inst.kind.isInteger()
+      const guard = selective && inst.kind.isUnit() && caller.operandsOf(i).len == 2
+        && abi < caller.callAbiCount() && caller.callAbi(abi).parameterCount == 2 && !caller.callParameterAbisOf(abi)[0].sret
+      // So does arithmetic on integers: a mixing step of a hash, or a test of a few bits.
+      const small = direct && !accessor && inst.kind.isInteger() && !inst.kind.isVector()
+      if (direct && large && !accessor && !guard && !small) { continue }
+      if (guard) {
+        const ops = caller.operandsOf(i)
+        if (!caller.kindOf(ops[0]).isAddress() || !modeParameter(caller.kindOf(ops[1]))) { continue }
+      } else if (accessor) {
+        const args = caller.operandsOf(i)
+        if (args.len != 1 || !caller.kindOf(args[0]).isAddress()) { continue }
+      } else if (selective) {
+        if (abi >= caller.callAbiCount()) { continue }
+        const params = caller.callParameterAbisOf(abi)
+        if (params.len == 0) { continue }
+        if (!params[0].sret && !small) {
+          if (!inst.kind.isFloat() || inst.kind.isVector()) { continue }
+          var bytes = 0u64
+          for (var j = 0usize; j < params.len; j++) {
+            bytes += params[j].byvalSize
+          }
+          if (bytes == 0 || (direct && bytes < 48)) { continue }
+        }
+      }
+      const name = caller.symbolName(symbol)
+      // A large caller takes requested records, and also tiny leaves (a field accessor or a
+      // span shift), whose call costs about as much as their body. A selective import has
+      // its own limits below.
+      var data = index.find(records, name, large && !selective)
+      var tinyOnly = false
+      if (data.len == 0 && large && !selective) {
+        data = index.find(records, name, false)
+        tinyOnly = true
+      }
+      // Only scan the original instructions, never newly spliced fallback
+      // calls. A self-call must not import its own early return.
+      if (data.len == 0 || sameBytes(caller.name(), name)) { continue }
+      var callee = try SsaFunction.make(a, name, caller.addressBits)
+      if (!(try decode(a, &mut callee, data))) { continue }
+      const cost = importCost(&callee)
+      const step = accessor && direct && (cost > 6 || callee.symbolCount() != 0)
+      if (step && (cost > STEP_COST || callee.symbolCount() > 1 || !callee.secondResultKind.isUnit())) { continue }
+      // A body about as small as the call it replaces costs nothing from the budget.
+      const tiny = cost <= 16
+      if ((!tiny && cost > budget) || (tinyOnly && !tiny)) { continue }
+      const prefix = callee.symbolCount() == 1 && sameBytes(callee.symbolName(0), name)
+      if (guard && !prefix) { continue }
+      if (prefix) {
+        const ops = caller.operandsOf(i)
+        if (ops.len != 2 || abi >= caller.callAbiCount()
+          || callee.callAbiCount() != 1 || callee.callAbi(0).parameterCount != 2) { continue }
+        const spec = caller.callAbi(abi)
+        if (spec.callingConvention != CallingConvention.C || spec.parameterCount != 2) { continue }
+        const actual = caller.callParameterAbisOf(abi)
+        if (actual[0].sret || actual[1].extension != callee.callParameterAbisOf(0)[1].extension) { continue }
+      }
+      if (small && (!tiny || callee.symbolCount() != 0 || callee.blockCount() != 1 || !callee.secondResultKind.isUnit())) { continue }
+      const wrapper = selective && callee.symbolCount() >= 2
+      if (wrapper && (direct || cost > 48 || !inst.kind.isInteger())) { continue }
+      if (!wrapper && !guard && !step && large && selective && !inst.kind.isFloat() && (cost > 24 || callee.blockCount() != 1)) { continue }
+      const numeric = direct && inst.kind.isFloat()
+      if (numeric && (callee.symbolCount() != 0 || !callee.secondResultKind.isUnit())) { continue }
+      if (!wrapper && !step && !small && (accessor || (direct && !numeric && !guard)) && (cost > 12 || callee.blockCount() != 1)) { continue }
+      // A large imported body can push a small wrapper over the local
+      // inliner budget. Reserve that expansion for callers with loops.
+      var fallback = wrapper
+      if (selective && callee.symbolCount() != 0) {
+        for (var j = 0usize; j < callee.instructionCount(); j++) {
+          const instruction = callee.instructionRef(j)
+          if let Operation.Call { .. } = instruction.operation {
+            if (!instruction.kind.isUnit()) {
+              fallback = true
+              break
+            }
+          }
+        }
+      }
+      if (fallback || numeric || step) {
+        // Amortize numeric imports, fallback wrappers and steps. Require the site
+        // itself to be in a loop. Remember instruction IDs because later
+        // splices can move the same calls to new continuation blocks.
+        if (loopCalls.isEmpty()) {
+          const graph = try SsaGraph.withoutChildren(a, caller)
+          const loops = try computeLoopBlocks(a, caller, &graph, false)
+          loopCalls = try Vec<bool>.zeroed(a, count)
+          for (var j = i; j < count; j++) {
+            const site = caller.instructionRef(j)
+            if (!site.removed && site.block < loops.len()) {
+              loopCalls.asMutSlice()[j] = loops.asSlice()[site.block]
+            }
+          }
+        }
+        if (!loopCalls.asSlice()[i]) { continue }
+      } else if (caller.addressBits == 64 && cost > IMPORT_COST) {
+        if (!checkedLoops) {
+          const graph = try SsaGraph.of(a, caller)
+          hasLoops = graph.hasBackEdge()
+          checkedLoops = true
+        }
+        if (!hasLoops) { continue }
+      }
+      var bytes: u64 = 0
+      for (var j: usize = 0; j < callee.arguments.len(); j++) {
+        const size = callee.argumentAbi(j).byvalSize
+        if (size != 0) { bytes += (size + 15) & ~15u64 }
+      }
+      if (bytes > stack) { continue }
+      if (try inlineSingleCall(a, caller, &mut traps, i, &callee, &empty, false)) {
+        if (!tiny) { budget -= cost }
+        stack -= bytes
+        changed = true
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> Result<bool, AllocError> {
+  const index = try ImportIndex.of(a, records)
+  return importLeaves(a, caller, records, &index, false, false)
+}
+
+/// `inlineImports` with the index of `records`.
+pub fn inlineIndexed(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
+  return importLeaves(a, caller, records, index, false, false)
+}
+
+/// Import small accessors, aggregate constructors and numeric helpers
+/// with by-value inputs into larger LLVM callers.
+pub fn inlineLlvmImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
+  return importLeaves(a, caller, records, index, true, false)
+}
+
+/// Import accessors and early returns. Medium Direct callers can also
+/// import constructors and numeric leaves to avoid aggregate copies.
+pub fn inlineDirectImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8], index: &ImportIndex) -> Result<bool, AllocError> {
+  return importLeaves(a, caller, records, index, true, true)
+}
+
+test "wasm_inline round trips a branch and declines truncated or incompatible records" {
+  var a = testAlloc()
+  var leaf = expectOk(SsaFunction.make(a, "leaf", 32))
+  leaf.setResult(Kind.integer(32))
+  var x = expectOk(leaf.argument(Kind.integer(32)))
+  var entry = expectOk(leaf.newBlock())
+  var yes = expectOk(leaf.newBlock())
+  var no = expectOk(leaf.newBlock())
+  leaf.startBlock(entry)
+  var limit = expectOk(leaf.integer(32, 7))
+  var pred = expectOk(leaf.compare(Predicate.Ult, x, limit))
+  _ = expectOk(leaf.branchIf(pred, yes, no))
+  leaf.startBlock(yes)
+  _ = expectOk(leaf.ret(x))
+  leaf.startBlock(no)
+  _ = expectOk(leaf.ret(limit))
+  _ = expectOk(leaf.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(record(a, &mut buf, &leaf)))
+  var caller = expectOk(SsaFunction.make(a, "caller", 32))
+  caller.setResult(Kind.integer(32))
+  var args: [1]u64 = { expectOk(caller.argument(Kind.integer(32))) }
+  var start = expectOk(caller.newBlock())
+  caller.startBlock(start)
+  var result = expectOk(caller.call("leaf", args[..], Kind.integer(32)))
+  _ = expectOk(caller.ret(result))
+  _ = expectOk(caller.finish())
+  var n = buf.len()
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes()[0..n - 1])))
+  caller.setStrictFloat(true)
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  caller.setStrictFloat(false)
+  expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  expectNone(expectOk(ssa_verification.check(a, &caller)))
+}
+
+test "x86 inline records preserve 64-bit addresses and target feature requirements" {
+  var a = testAlloc()
+  var leaf = expectOk(SsaFunction.make(a, "read", 64))
+  leaf.setResult(Kind.integer(64))
+  _ = expectOk(leaf.setFeatures("+bmi2"))
+  var addr = expectOk(leaf.argument(Kind.address(64)))
+  var entry = expectOk(leaf.newBlock())
+  leaf.startBlock(entry)
+  // Ordinary native leaves can copy adjacent doubles through a computed
+  // address without a trap handler or vector parameters in the call ABI.
+  var src = expectOk(leaf.offset(addr, 16))
+  var pair = expectOk(leaf.load(Kind.vector(Kind.floating(64), 2), src, 0, 8))
+  _ = expectOk(leaf.store(pair, addr, 0, 8))
+  // Enough loads that the body is not a tiny leaf, which large callers take unrequested.
+  var v = expectOk(leaf.load(Kind.integer(64), addr, 8, 8))
+  for (var k: u64 = 1; k < 12; k++) {
+    var w = expectOk(leaf.load(Kind.integer(64), addr, 8 * k + 8, 8))
+    v = expectOk(leaf.binary(Binary.Add, v, w))
+  }
+  _ = expectOk(leaf.ret(v))
+  _ = expectOk(leaf.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(record(a, &mut buf, &leaf)))
+
+  // A tiny byte field accessor can also be imported into a large LLVM caller.
+  var accessor = expectOk(SsaFunction.make(a, "readByte", 64))
+  accessor.setResult(Kind.integer(8))
+  var obj = expectOk(accessor.argument(Kind.address(64)))
+  var body = expectOk(accessor.newBlock())
+  accessor.startBlock(body)
+  var field = expectOk(accessor.offset(obj, 512))
+  var value = expectOk(accessor.load(Kind.integer(8), field, 65536, 1))
+  _ = expectOk(accessor.ret(value))
+  _ = expectOk(accessor.finish())
+  expectTrue(expectOk(record(a, &mut buf, &accessor)))
+  var decoded = expectOk(SsaFunction.make(a, "readByte", 64))
+  expectTrue(expectOk(decode(a, &mut decoded, find(buf.asBytes(), "readByte", false))))
+  expectTrue(match decoded.instruction(0).operation { Operation.Offset { offset } => offset == 512, _ => false })
+  expectTrue(match decoded.instruction(1).operation { Operation.Load { offset, .. } => offset == 65536, _ => false })
+
+  var caller = expectOk(SsaFunction.make(a, "caller", 64))
+  caller.setResult(Kind.integer(64))
+  var args: [1]u64 = { expectOk(caller.argument(Kind.address(64))) }
+  var start = expectOk(caller.newBlock())
+  caller.startBlock(start)
+  // A native dispatch loop above the heuristic caller limit should only
+  // consume requested imports. The request must not override ABI checks.
+  for (var i: usize = 0; i < 1024; i++) {
+    _ = expectOk(caller.load(Kind.integer(64), args[0], 8, 8))
+  }
+  _ = expectOk(caller.call("readByte", args[..], Kind.integer(8)))
+  var result = expectOk(caller.call("read", args[..], Kind.integer(64)))
+  _ = expectOk(caller.ret(result))
+  _ = expectOk(caller.finish())
+  var index = expectOk(ImportIndex.of(a, buf.asBytes()))
+  expectTrue(expectOk(inlineLlvmImports(a, &mut caller, buf.asBytes(), &index)))
+  expectFalse(expectOk(inlineLlvmImports(a, &mut caller, buf.asBytes(), &index)))
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  var requested = ByteBuf.new(a)
+  expectTrue(expectOk(recordWithHint(a, &mut requested, &leaf, true)))
+  expectFalse(expectOk(inlineImports(a, &mut caller, requested.asBytes())))
+  _ = expectOk(caller.setFeatures("+bmi2"))
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  _ = expectOk(buf.pushBytes(requested.asBytes()))
+  expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  expectNone(expectOk(ssa_verification.check(a, &caller)))
+
+  // A wrapper can add a constant byte offset and call a vetted public handler.
+  var guarded = expectOk(SsaFunction.make(a, "guarded", 64))
+  guarded.setResult(Kind.integer(64))
+  var base = expectOk(guarded.argument(Kind.address(64)))
+  var check = expectOk(guarded.newBlock())
+  guarded.startBlock(check)
+  var ptr = expectOk(guarded.offset(base, 8))
+  var noArgs: [1]u64 = {}
+  var params: [1]ParameterAbi = {}
+  var abi = expectOk(guarded.addCallAbi(CallingConvention.C, AbiExtension.None, params[0..0]))
+  _ = expectOk(guarded.callWithAbi("handler", noArgs[0..0], Kind.unit(), Kind.unit(), abi))
+  var loaded = expectOk(guarded.load(Kind.integer(64), ptr, 0, 1))
+  _ = expectOk(guarded.ret(loaded))
+  _ = expectOk(guarded.finish())
+  buf.clear()
+  expectFalse(expectOk(record(a, &mut buf, &guarded)))
+  expectFalse(expectOk(recordGuard(a, &mut buf, &guarded, 1, false)))
+  expectTrue(expectOk(recordGuard(a, &mut buf, &guarded, 0, false)))
+  var copy = expectOk(SsaFunction.make(a, "guarded", 64))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "guarded", false))))
+  expectTrue(copy.symbolCount() == 1 && expectOk(copy.symbolIndex("handler")) == 0)
+  expectNone(expectOk(ssa_verification.check(a, &copy)))
+
+  // An explicitly requested wrapper can also forward plain arguments
+  // and use the fallback's return value.
+  var wrap = expectOk(SsaFunction.make(a, "wrap", 64))
+  wrap.setResult(Kind.integer(64))
+  var arg = expectOk(wrap.argument(Kind.address(64)))
+  var start = expectOk(wrap.newBlock())
+  wrap.startBlock(start)
+  var callArgs: [1]u64 = { arg }
+  params[0] = ParameterAbi.plain()
+  var wrapAbi = expectOk(wrap.addCallAbi(CallingConvention.C, AbiExtension.None, params[..]))
+  var got = expectOk(wrap.callWithAbi("fallback", callArgs[..], Kind.integer(64), Kind.unit(), wrapAbi))
+  _ = expectOk(wrap.ret(got))
+  _ = expectOk(wrap.finish())
+  buf.clear()
+  expectTrue(expectOk(recordGuard(a, &mut buf, &wrap, 0, true)))
+  var roundTrip = expectOk(SsaFunction.make(a, "wrap", 64))
+  expectTrue(expectOk(decode(a, &mut roundTrip, find(buf.asBytes(), "wrap", false))))
+  expectTrue(roundTrip.operandsOf(0)[0] == roundTrip.arguments.asSlice()[0])
+  expectTrue(roundTrip.block(0).value == roundTrip.instruction(0).result)
+  expectNone(expectOk(ssa_verification.check(a, &roundTrip)))
+}
+
+test "large x86 callers inline tiny unrequested leaves" {
+  var a = testAlloc()
+  var leaf = expectOk(SsaFunction.make(a, "read", 64))
+  leaf.setResult(Kind.integer(64))
+  var addr = expectOk(leaf.argument(Kind.address(64)))
+  var entry = expectOk(leaf.newBlock())
+  leaf.startBlock(entry)
+  var v = expectOk(leaf.load(Kind.integer(64), addr, 8, 8))
+  _ = expectOk(leaf.ret(v))
+  _ = expectOk(leaf.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(record(a, &mut buf, &leaf)))
+  var caller = expectOk(SsaFunction.make(a, "caller", 64))
+  caller.setResult(Kind.integer(64))
+  var args: [1]u64 = { expectOk(caller.argument(Kind.address(64))) }
+  var start = expectOk(caller.newBlock())
+  caller.startBlock(start)
+  for (var i: usize = 0; i < 1024; i++) {
+    _ = expectOk(caller.load(Kind.integer(64), args[0], 8, 8))
+  }
+  var result = expectOk(caller.call("read", args[..], Kind.integer(64)))
+  _ = expectOk(caller.ret(result))
+  _ = expectOk(caller.finish())
+  expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())))
+  expectNone(expectOk(ssa_verification.check(a, &caller)))
+}
+
+test "x86 inline body round trip preserves both register results" {
+  var a = testAlloc()
+  var leaf = expectOk(SsaFunction.make(a, "pair", 64))
+  leaf.setResults(Kind.floating(64), Kind.integer(32))
+  var x = expectOk(leaf.argument(Kind.floating(64)))
+  var y = expectOk(leaf.argument(Kind.integer(32)))
+  var entry = expectOk(leaf.newBlock())
+  leaf.startBlock(entry)
+  _ = expectOk(leaf.retPair(x, y))
+  _ = expectOk(leaf.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(record(a, &mut buf, &leaf)))
+  var data = find(buf.asBytes(), "pair", false)
+  var copy = expectOk(SsaFunction.make(a, "pair", 64))
+  expectTrue(expectOk(decode(a, &mut copy, data)))
+  expectTrue(copy.result.equals(Kind.floating(64)))
+  expectTrue(copy.secondResultKind.equals(Kind.integer(32)))
+  expectTrue(copy.block(0).secondValue == copy.arguments.asSlice()[1])
+  expectNone(expectOk(ssa_verification.check(a, &copy)))
+}
+
+fn sameName(a: &[u8], b: str) -> bool {
+  if (a.len != b.len) { return false }
+  for (var i: usize = 0; i < a.len; i++) { if (a[i] != b[i]) { return false } }
+  return true
+}
+
+test "x86 inline records round trip switches, wide offsets, rotates and public calls" {
+  var a = testAlloc()
+  var leaf = expectOk(SsaFunction.make(a, "pick", 64))
+  leaf.setResult(Kind.integer(16))
+  var p = expectOk(leaf.argument(Kind.address(64)))
+  var x = expectOk(leaf.argument(Kind.integer(64)))
+  var entry = expectOk(leaf.newBlock())
+  var read = expectOk(leaf.newBlock())
+  var other = expectOk(leaf.newBlock())
+  leaf.startBlock(entry)
+  var cases: [2]u64 = { 3, @cast<u64>(read) }
+  _ = expectOk(leaf.switchOn(x, cases[..], other))
+  leaf.startBlock(read)
+  var v = expectOk(leaf.load(Kind.integer(16), p, 4096, 2))
+  var eight = expectOk(leaf.integer(16, 8))
+  var turned = expectOk(leaf.rotate(true, v, eight))
+  _ = expectOk(leaf.ret(turned))
+  leaf.startBlock(other)
+  var zero = expectOk(leaf.integer(16, 0))
+  _ = expectOk(leaf.ret(zero))
+  _ = expectOk(leaf.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(record(a, &mut buf, &leaf)))
+  var copy = expectOk(SsaFunction.make(a, "pick", 64))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "pick", false))))
+  expectNone(expectOk(ssa_verification.check(a, &copy)))
+  expectTrue(copy.block(0).exit == BlockExit.Switch && copy.block(0).cases.len() == 1 && copy.block(0).cases.asSlice()[0] == 3)
+  var found = false
+  for (var i: usize = 0; i < copy.instructionCount(); i++) {
+    if let Operation.Load { offset, .. } = copy.instruction(i).operation { found = offset == 4096 }
+  }
+  expectTrue(found)
+  // A branch keeps what its source said about its usual way.
+  var hints: [3]u8 = { noHint, usuallyTrue, usuallyFalse }
+  for (var i: usize = 0; i < 3; i++) {
+    var f = expectOk(SsaFunction.make(a, "guard", 64))
+    f.setResult(Kind.integer(64))
+    const n = expectOk(f.argument(Kind.integer(64)))
+    for (var j: usize = 0; j < 3; j++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const limit = expectOk(f.integer(64, 9))
+    const within = expectOk(f.compare(Predicate.Ult, n, limit))
+    _ = expectOk(f.branchExpecting(within, 1, 2, hints[i]))
+    f.startBlock(1)
+    _ = expectOk(f.ret(n))
+    f.startBlock(2)
+    _ = expectOk(f.ret(limit))
+    _ = expectOk(f.finish())
+    var kept = ByteBuf.new(a)
+    expectTrue(expectOk(record(a, &mut kept, &f)))
+    var again = expectOk(SsaFunction.make(a, "guard", 64))
+    expectTrue(expectOk(decode(a, &mut again, find(kept.asBytes(), "guard", false))))
+    expectEqual(again.block(0).expected, hints[i])
+  }
+  // A wrapper over another public helper keeps its call, arguments and ABI;
+  // a call to a symbol the caller did not vouch for is never recorded.
+  var wrap = expectOk(SsaFunction.make(a, "wrap", 64))
+  wrap.setResult(Kind.integer(64))
+  var q = expectOk(wrap.argument(Kind.address(64)))
+  var n = expectOk(wrap.argument(Kind.integer(32)))
+  _ = expectOk(wrap.newBlock())
+  wrap.startBlock(0)
+  var params: [2]ParameterAbi = { ParameterAbi.plain(), ParameterAbi.plain() }
+  params[1].extension = AbiExtension.Signed
+  const abi = expectOk(wrap.addCallAbi(CallingConvention.Silk, AbiExtension.None, params[..]))
+  var args: [2]u64 = { q, n }
+  var got = expectOk(wrap.callWithAbi("word", args[..], Kind.integer(64), Kind.floating(64), abi))
+  _ = expectOk(wrap.ret(got))
+  _ = expectOk(wrap.finish())
+  var refused = ByteBuf.new(a)
+  expectFalse(expectOk(record(a, &mut refused, &wrap)))
+  var calls = ByteBuf.new(a)
+  var allowed: [1]bool = { true }
+  expectTrue(expectOk(recordCalls(a, &mut calls, &wrap, allowed[..], false)))
+  var back = expectOk(SsaFunction.make(a, "wrap", 64))
+  expectTrue(expectOk(decode(a, &mut back, find(calls.asBytes(), "wrap", false))))
+  expectNone(expectOk(ssa_verification.check(a, &back)))
+  var sawCall = false
+  for (var i: usize = 0; i < back.instructionCount(); i++) {
+    if let Operation.Call { symbol, abi: at, .. } = back.instruction(i).operation {
+      const spec = back.callAbi(at)
+      sawCall = sameName(back.symbolName(symbol), "word") && back.operandsOf(i).len == 2
+        && spec.callingConvention == CallingConvention.Silk
+        && back.callParameterAbisOf(at)[1].extension == AbiExtension.Signed
+        && back.instruction(i).secondKind.equals(Kind.floating(64))
+    }
+  }
+  expectTrue(sawCall)
+}
+
+fn extensionTag(e: AbiExtension) -> u8 {
+  return match e { AbiExtension.None => 0, AbiExtension.Signed => 1, AbiExtension.Unsigned => 2, }
+}
+
+fn extensionOf(tag: u8) -> AbiExtension {
+  return tag == 1 ? AbiExtension.Signed : tag == 2 ? AbiExtension.Unsigned : AbiExtension.None
+}
+
+// Bit 0: Silk convention; bits 1-2: result extension. 255: not recordable
+// (register-class overrides, byval, sret or grouped parameters).
+fn callAbiTag(f: &SsaFunction, abi: usize, argc: usize) -> u8 {
+  if (abi >= f.callAbiCount()) { return 255 }
+  const spec = f.callAbi(abi)
+  if (spec.resultClass != AbiValueClass.Default || spec.parameterCount != argc) { return 255 }
+  const params = f.callParameterAbisOf(abi)
+  for (var i: usize = 0; i < params.len; i++) {
+    const p = params[i]
+    if (p.byvalSize != 0 || p.byvalAlignment != 0 || p.sret || p.groupRemaining != 0 || p.stackAlignment != 0
+      || f.callParameterValueClass(abi, i) != AbiValueClass.Default) { return 255 }
+  }
+  const conv: u8 = spec.callingConvention == CallingConvention.Silk ? 1 : 0
+  return conv | (extensionTag(spec.resultExtension) << 1)
+}
+
+test "x86 inline mode guards preserve fallback ABI and decline observable prefixes" {
+  var a = testAlloc()
+  var f = expectOk(SsaFunction.make(a, "update", 64))
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  var obj = expectOk(f.argument(Kind.address(64)))
+  var flag = expectOk(f.argument(Kind.integer(8)))
+  var abi = ParameterAbi.plain()
+  abi.extension = AbiExtension.Unsigned
+  f.setArgumentAbi(flag, abi)
+  var entry = expectOk(f.newBlock())
+  var check = expectOk(f.newBlock())
+  var slow = expectOk(f.newBlock())
+  var done = expectOk(f.newBlock())
+  f.startBlock(entry)
+  var zero = expectOk(f.integer(8, 0))
+  var mode = expectOk(f.compare(Predicate.Ne, flag, zero))
+  _ = expectOk(f.branchIf(mode, slow, check))
+  f.startBlock(check)
+  var loaded = expectOk(f.load(Kind.integer(8), obj, 0, 1))
+  var pred = expectOk(f.compare(Predicate.Ne, loaded, zero))
+  _ = expectOk(f.branchIf(pred, slow, done))
+  f.startBlock(slow)
+  _ = expectOk(f.store(flag, obj, 0, 1))
+  _ = expectOk(f.ret(none()))
+  f.startBlock(done)
+  _ = expectOk(f.ret(none()))
+  _ = expectOk(f.finish())
+  var buf = ByteBuf.new(a)
+  expectTrue(expectOk(recordPrefix(a, &mut buf, &f)))
+  var copy = expectOk(SsaFunction.make(a, "update", 64))
+  expectTrue(expectOk(decode(a, &mut copy, find(buf.asBytes(), "update", false))))
+  expectTrue(copy.symbolCount() == 1 && expectOk(copy.symbolIndex("update")) == 0)
+  expectTrue(copy.callAbiCount() == 1 && copy.callParameterAbisOf(0)[1].extension == AbiExtension.Unsigned)
+  expectNone(expectOk(ssa_verification.check(a, &copy)))
+  const id = f.producerOf(loaded)
+  f.setOperation(id, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = true })
+  expectFalse(expectOk(recordPrefix(a, &mut buf, &f)))
+}
+
+test "forward only bounded word arithmetic for generic callers" {
+  var a = testAlloc()
+  for (var mode = 0usize; mode < 5; mode++) {
+    var leaf = expectOk(SsaFunction.make(a, "word", 64))
+    var bits = mode == 1 ? 32usize : 64usize
+    leaf.setResult(Kind.integer(bits))
+    var x = expectOk(leaf.argument(mode == 2 ? Kind.address(64) : Kind.integer(bits)))
+    if (mode == 3) { _ = expectOk(leaf.argument(Kind.integer(bits))) }
+    var start = expectOk(leaf.newBlock())
+    leaf.startBlock(start)
+    if (mode == 2) { x = expectOk(leaf.load(Kind.integer(bits), x, 8, 8)) }
+    var n = mode == 4 ? 11usize : 10usize
+    for (var j = 0usize; j < n; j++) {
+      var k = expectOk(leaf.integer(bits, @cast<u64>(j + 1)))
+      x = expectOk(leaf.binary(Binary.Add, x, k))
+    }
+    _ = expectOk(leaf.ret(x))
+    _ = expectOk(leaf.finish())
+    var records = ByteBuf.new(a)
+    var dest = ByteBuf.new(a)
+    expectTrue(expectOk(record(a, &mut records, &leaf)))
+    expectFalse(expectOk(forwardWord(a, &mut dest, records.asBytes(), "absent")))
+    expectFalse(expectOk(forwardWord(a, &mut dest, records.asBytes()[0..records.len() - 1], "word")))
+    expectTrue(expectOk(forwardWord(a, &mut dest, records.asBytes(), "word")) == (mode == 0))
+    expectFalse(expectOk(forwardWord(a, &mut dest, records.asBytes(), "word")))
+    expectTrue(dest.len() == (mode == 0 ? records.len() : 0usize))
+  }
+}

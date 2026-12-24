@@ -1,0 +1,492 @@
+//! Evaluate the active, byte-oriented and numeric object macros in a C import.
+import c.charset as CharSet
+import c.charset { CharPrefix, StringEncodeResult }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.int128 { I128, U128 }
+import c.macro_table as MT
+import c.macro_table { MacroDef, MacroTable, PpToken, UNDEF_ID }
+import c.pp_expr as PpExpr
+import c.pp_expr { PpExprConfig }
+import c.preprocessor { PpSession }
+import c.standard { LanguageMode }
+import c.token as Tok
+import lang.const_eval { parseFloatSpelling }
+import lang.const_val { ConstVal, RoundMode }
+import lang.literal { FloatLiteralResult, FloatSuffix, validateFloatLiteral }
+import lang.parser.types { DeclSession, sameBytes }
+import lang.scope { DeclKind, Linkage, ScopeTable }
+import lang.slices { materializeSliceType }
+import lang.type { TypeArena, parseSilkScalarTypeName }
+import lang.typed_tree {
+  LOCAL_MODULE, NO_ASM_LABEL, NO_DECL, NO_INIT, NO_LINK_NAME, SC_CONSTEXPR, Span, TypedDecl, TypedUnit,
+}
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+fn containsU32(list: &[u32], needle: u32) -> bool {
+  var i = 0usize
+  while (i < list.len) {
+    if (list[i] == needle) {
+      return true
+    }
+    i += 1
+  }
+  return false
+}
+
+fn isReservedMacroNameForExport(name: &[u8]) -> bool {
+  if (name.len == 0usize) {
+    return true
+  }
+  // Skip reserved double-underscore compiler/libc macros (`__...`).
+  if (name.len >= 2 && name[0] == 95 && name[1usize] == 95) {
+    return true
+  }
+  // Skip Silk/C keywords that C headers occasionally define as compatibility macros (`bool`, `inline`, etc.).
+  if (sameBytes(name, "true")
+    || sameBytes(name, "false")
+    || sameBytes(name, "bool")
+    || sameBytes(name, "const")
+    || sameBytes(name, "static")
+    || sameBytes(name, "extern")
+    || sameBytes(name, "inline")
+    || sameBytes(name, "struct")
+    || sameBytes(name, "union")
+    || sameBytes(name, "enum")
+    || sameBytes(name, "typedef")
+    || sameBytes(name, "void")
+    || sameBytes(name, "fn")
+    || sameBytes(name, "let")
+    || sameBytes(name, "mut")
+    || sameBytes(name, "pub")
+    || sameBytes(name, "export")
+    || sameBytes(name, "import")
+    || sameBytes(name, "match")
+    || sameBytes(name, "unsafe")
+    || sameBytes(name, "nullptr")
+    || sameBytes(name, "sizeof")
+    || sameBytes(name, "alignof")
+    || sameBytes(name, "typeof")
+    || sameBytes(name, "return")) {
+    return true
+  }
+  return false
+}
+
+fn looksLikeFloatSpelling(spelling: &[u8]) -> bool {
+  if (spelling.len == 0usize) {
+    return false
+  }
+  const isHex = spelling.len >= 2
+    && spelling[0] == 48
+    && (spelling[1usize] == 120 || spelling[1usize] == 88)
+  const isBin = spelling.len >= 2
+    && spelling[0] == 48
+    && (spelling[1usize] == 98 || spelling[1usize] == 66)
+  var i: usize = (isHex || isBin) ? 2 : 0
+  while (i < spelling.len) {
+    const b = spelling[i]
+    if (b == 46) {
+      return true
+    }
+    if (isHex) {
+      if (b == 112 || b == 80) {
+        return true
+      }
+    } else if (!isBin) {
+      if (b == 101 || b == 69) {
+        return true
+      }
+    }
+    i += 1
+  }
+  return false
+}
+
+/// Expands nested object-like macros inside a candidate `#define` body (bounded depth & token count).
+fn expandMacroBodyTokens(
+  defs: &[MacroDef],
+  lookup: &MacroTable,
+  defIdx: usize,
+  visited: &mut Vec<u32>,
+  outToks: &mut Vec<PpToken>,
+  outText: &mut ByteBuf,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  if (depth > 12 || outToks.len() > 64) {
+    return .Ok(false)
+  }
+  const def = &defs[defIdx]
+  if (def.isFunctionLike) {
+    return .Ok(false)
+  }
+  if (containsU32(visited.asSlice(), def.name)) {
+    return .Ok(false)
+  }
+  try visited.push(def.name)
+
+  const body = def.body.asSlice()
+  const bodyText = def.bodyText.asBytes()
+  var ok = true
+  var i = 0usize
+  while (i < body.len) {
+    const tok = body[i]
+    if (tok.kind == Tok.TK_PLACEMARKER || tok.kind == Tok.TK_NEWLINE) {
+      i += 1
+      continue
+    }
+    if (tok.kind == Tok.TK_IDENT && tok.ident != Ident.NONE) {
+      const nestedIdx = lookup.get(tok.ident)
+      if (nestedIdx != UNDEF_ID) {
+        if (defs[nestedIdx].isFunctionLike) {
+          ok = false
+          break
+        }
+        if (!(try expandMacroBodyTokens(defs, lookup, @cast<usize>(nestedIdx), visited, outToks, outText, depth + 1))) {
+          ok = false
+          break
+        }
+        i += 1
+        continue
+      }
+    }
+    if (outToks.len() >= 64) {
+      ok = false
+      break
+    }
+    const textStart = @cast<u32>(outText.len())
+    var textLen: u32 = 0
+    if (tok.kind != Tok.TK_IDENT && tok.kind != Tok.TK_EMBED_RUN) {
+      const s = @cast<usize>(tok.textStart)
+      const l = @cast<usize>(tok.textLen)
+      if (s + l <= bodyText.len) {
+        try outText.pushBytes(bodyText[s..s + l])
+        textLen = tok.textLen
+      }
+    }
+    try outToks.push(
+      PpToken {
+      .kind = tok.kind,
+      .flags = tok.flags,
+      .pad = 0,
+      .ident = tok.ident,
+      .textStart = textStart,
+      .textLen = textLen,
+    }
+    )
+    i += 1
+  }
+
+  _ = visited.pop()
+  return .Ok(ok)
+}
+
+struct TokenSpan {
+  lo: usize,
+  hi: usize,
+}
+
+/// Strips matched outermost `(...)` pairs around `[lo, hi)`.
+fn stripOuterParens(toks: &[PpToken], startIn: usize, endIn: usize) -> TokenSpan {
+  var lo = startIn
+  var hi = endIn
+  while (hi > lo + 1usize
+    && toks[lo].kind == Tok.TK_LPAREN
+    && toks[hi - 1usize].kind == Tok.TK_RPAREN) {
+    var depth: u32 = 0
+    var wrapsAll = true
+    var i = lo
+    while (i < hi) {
+      if (toks[i].kind == Tok.TK_LPAREN) {
+        depth = depth + 1
+      } else if (toks[i].kind == Tok.TK_RPAREN) {
+        if (depth == 0) {
+          wrapsAll = false
+          break
+        }
+        depth = depth - 1
+        if (depth == 0 && i + 1usize < hi) {
+          wrapsAll = false
+          break
+        }
+      }
+      i += 1
+    }
+    if (!wrapsAll || depth != 0) {
+      break
+    }
+    lo += 1
+    hi = hi - 1usize
+  }
+  return TokenSpan { .lo = lo, .hi = hi }
+}
+
+/// Attempts to decode a sequence of one or more adjacent string literal tokens (`"abc"` / `u8"abc"`).
+fn tryDecodeStringMacro(
+  a: AllocRef,
+  toks: &[PpToken],
+  text: &[u8],
+  target: &CTarget,
+  mode: LanguageMode,
+) -> Result<Option<ByteBuf>, AllocError> {
+  if (toks.len == 0usize) {
+    return .Ok(.None)
+  }
+  var out = ByteBuf.new(a)
+  var i = 0usize
+  while (i < toks.len) {
+    if (toks[i].kind != Tok.TK_STRING) {
+      return .Ok(.None)
+    }
+    const s = @cast<usize>(toks[i].textStart)
+    const l = @cast<usize>(toks[i].textLen)
+    if (s + l > text.len || l < 2) {
+      return .Ok(.None)
+    }
+    const raw = text[s..s + l]
+    var qIdx = 0usize
+    while (qIdx < raw.len && raw[qIdx] != 34) {
+      qIdx += 1
+    }
+    if (qIdx + 1usize >= raw.len || raw[raw.len - 1usize] != 34) {
+      return .Ok(.None)
+    }
+    const pref = match CharSet.parsePrefix(raw[0..qIdx]) {
+      .Some(value) => value,
+      .None => { return .Ok(.None) },
+    }
+    // Only export byte-oriented (`""` / `u8""`) string macros as Silk `str` constants.
+    const isByteStr = match pref {
+      CharPrefix.Plain => true,
+      CharPrefix.Utf8 => true,
+      _ => false,
+    }
+    if (!isByteStr) {
+      return .Ok(.None)
+    }
+    const inner = raw[qIdx + 1..raw.len - 1]
+    match try CharSet.encodeStringLiteral(a, pref, inner, target, mode) {
+      StringEncodeResult.Encoded { encoded } => {
+        _ = try out.pushBytes(encoded.bytes.asBytes())
+      },
+      StringEncodeResult.Error { .. } => {
+        return .Ok(.None)
+      },
+    }
+    i += 1
+  }
+  return .Ok(.Some(out))
+}
+
+/// Returns `true` when `toks` consists exclusively of valid integer constant expression tokens
+/// (no unresolved identifiers other than C23 `true`/`false`, no floats, no strings, no commas).
+fn isPureIntMacroExpr(toks: &[PpToken], text: &[u8], idents: &IdentTable) -> bool {
+  if (toks.len == 0usize) {
+    return false
+  }
+  var hasValueTok = false
+  var i = 0usize
+  while (i < toks.len) {
+    const k = toks[i].kind
+    if (k == Tok.TK_PP_NUMBER) {
+      const sp = MT.ppTokenBytes(toks[i], text, idents)
+      if (looksLikeFloatSpelling(sp)) {
+        return false
+      }
+      hasValueTok = true
+    } else if (k == Tok.TK_CHAR) {
+      hasValueTok = true
+    } else if (k == Tok.TK_IDENT) {
+      const sp = MT.ppTokenBytes(toks[i], text, idents)
+      if (sameBytes(sp, "true") || sameBytes(sp, "false")) {
+        hasValueTok = true
+      } else {
+        return false
+      }
+    } else if (k == Tok.TK_LPAREN
+      || k == Tok.TK_RPAREN
+      || k == Tok.TK_PLUS
+      || k == Tok.TK_MINUS
+      || k == Tok.TK_TILDE
+      || k == Tok.TK_BANG
+      || k == Tok.TK_STAR
+      || k == Tok.TK_SLASH
+      || k == Tok.TK_PERCENT
+      || k == Tok.TK_LSHIFT
+      || k == Tok.TK_RSHIFT
+      || k == Tok.TK_LT
+      || k == Tok.TK_GT
+      || k == Tok.TK_LE
+      || k == Tok.TK_GE
+      || k == Tok.TK_EQ_EQ
+      || k == Tok.TK_BANG_EQ
+      || k == Tok.TK_AMP
+      || k == Tok.TK_CARET
+      || k == Tok.TK_PIPE
+      || k == Tok.TK_AMP_AMP
+      || k == Tok.TK_PIPE_PIPE
+      || k == Tok.TK_QUESTION
+      || k == Tok.TK_COLON) {
+      // Valid integer constant expression operator/delimiter.
+    } else {
+      return false
+    }
+    i += 1
+  }
+  return hasValueTok
+}
+
+fn evaluateMacro(
+  a: AllocRef,
+  toks: &[PpToken],
+  text: &[u8],
+  idents: &IdentTable,
+  mode: LanguageMode,
+  target: &CTarget,
+  types: &mut TypeArena,
+) -> Result<Option<ConstVal>, AllocError> {
+  if (toks.len == 0) { return .Ok(.None) }
+  if (toks[0].kind == Tok.TK_STRING) {
+    match try tryDecodeStringMacro(a, toks, text, target, mode) {
+      .Some(bytes) => {
+        var elem = try types.resolveSilkScalarType(parseSilkScalarTypeName("u8"), target)
+        var ty = try materializeSliceType(elem, true, types, target)
+        return .Ok(.Some(ConstVal.Str { .bytes = bytes, .ty = ty }))
+      },
+      .None => { return .Ok(.None) },
+    }
+  }
+  if (isPureIntMacroExpr(toks, text, idents)) {
+    const ev = PpExpr.evalExpr(toks, text, idents, PpExprConfig.fromModeAndTarget(mode, target))
+    if (ev.hasError) { return .Ok(.None) }
+    if (ev.value.isUnsigned) {
+      var name: str = "u32"
+      if (ev.value.bits > 0xFFFFFFFFu64) { name = "u64" }
+      var ty = try types.resolveSilkScalarType(parseSilkScalarTypeName(name), target)
+      return .Ok(.Some(ConstVal.fromUnsigned(U128.fromU64(ev.value.bits), ty)))
+    }
+    const sv = @cast<i64>(ev.value.bits)
+    var name: str = "i32"
+    if (sv < -2147483648i64 || sv > 2147483647i64) { name = "i64" }
+    var ty = try types.resolveSilkScalarType(parseSilkScalarTypeName(name), target)
+    return .Ok(.Some(ConstVal.fromSigned(I128.fromI64(sv), ty)))
+  }
+  var idx = 0usize
+  if (toks.len == 2 && (toks[0].kind == Tok.TK_MINUS || toks[0].kind == Tok.TK_PLUS)) {
+    idx = 1
+  }
+  if (idx + 1 == toks.len && toks[idx].kind == Tok.TK_PP_NUMBER) {
+    const sp = MT.ppTokenBytes(toks[idx], text, idents)
+    if (looksLikeFloatSpelling(sp)) {
+      match validateFloatLiteral(sp, mode) {
+        FloatLiteralResult.Valid(info) => {
+          const isF32 = info.suffix == FloatSuffix.Float || info.suffix == FloatSuffix.Binary32
+          var val = parseFloatSpelling(sp, info, RoundMode.Tonearest)
+          if (toks[0].kind == Tok.TK_MINUS) { val = -val }
+          var name: str = "f64"
+          if (isF32) { name = "f32" }
+          var ty = try types.resolveSilkScalarType(parseSilkScalarTypeName(name), target)
+          return .Ok(.Some(ConstVal.fromFloat(val, isF32, ty)))
+        },
+        _ => {},
+      }
+    }
+  }
+  return .Ok(.None)
+}
+
+/// Append constants for definitions still active after the last include.
+/// Source declarations take priority over macros of the same name.
+pub fn extractConstMacroDecls(
+  a: AllocRef,
+  session: &PpSession,
+  bindings: &MacroTable,
+  predefDefEnd: usize,
+  mode: LanguageMode,
+  target: &CTarget,
+  typed: &mut TypedUnit,
+  scope: &ScopeTable,
+  declSession: &mut DeclSession,
+) -> Result<bool, AllocError> {
+  var defs = session.macroPool.defs.asSlice()
+  var di = predefDefEnd
+  while (di < defs.len) {
+    const idx = di
+    di += 1
+    const def = &defs[idx]
+    const mIdent = def.name
+    if (bindings.get(mIdent) != @cast<u32>(idx) || def.isFunctionLike || def.body.isEmpty()
+      || isReservedMacroNameForExport(session.idents.spelling(mIdent))) { continue }
+    var shadowed = false
+    var i = 0usize
+    while (i < typed.decls.len()) {
+      if (typed.decls.asSlice()[i].name == mIdent) {
+        shadowed = true
+        break
+      }
+      i += 1
+    }
+    i = 0
+    while (i < scope.tags.len()) {
+      var tag = &scope.tags.asSlice()[i]
+      if (tag.scopeDepth == 0 && tag.name == mIdent) {
+        shadowed = true
+        break
+      }
+      i += 1
+    }
+    if (shadowed) { continue }
+    var visited = Vec<u32>.new(a)
+    var toks = Vec<PpToken>.new(a)
+    var text = ByteBuf.new(a)
+    if (!(try expandMacroBodyTokens(defs, bindings, idx, &mut visited, &mut toks, &mut text, 0))) { continue }
+    const span = stripOuterParens(toks.asSlice(), 0, toks.len())
+    const trimmed = toks.asSlice()[span.lo..span.hi]
+    var maybe = try evaluateMacro(a, trimmed, text.asBytes(), &session.idents, mode, target, &mut declSession.types)
+    if let .Some(cv) = maybe {
+      const constTy = cv.typeId()
+      const cvIdx = try declSession.addConstVal(cv)
+      _ = try typed.addDecl(TypedDecl {
+        .declId = NO_DECL,
+        .name = mIdent,
+        .kind = DeclKind.Object,
+        .linkage = Linkage.None,
+        .storageClass = SC_CONSTEXPR,
+        .ty = constTy,
+        .initId = NO_INIT,
+        .constValIdx = cvIdx,
+        .alignasBytes = 0,
+        .isInline = false,
+        .isConstFn = false,
+        .constFnTemplateIdx = ~0u32,
+        .isNoreturn = false,
+        .isConstexpr = true,
+        .isTentative = false,
+        .isDefined = true,
+        .isDeprecated = false,
+        .isNodiscard = false,
+        .isReturnsTwice = false,
+        .isGnuInline = false,
+        .isAlwaysInline = false,
+        .isNoInline = false,
+        .isCold = false,
+        .asmLabelIdx = NO_ASM_LABEL,
+        .isPublic = true,
+        .isExportC = false,
+        .originModuleId = LOCAL_MODULE,
+        .isImported = false,
+        .isFromCHeader = false,
+        .linkNameIdx = NO_LINK_NAME,
+        .ordinal = 0,
+        .declDigest = ContentHash { .high = 0, .low = 0 },
+        .span = Span.empty(),
+      })
+    }
+  }
+  return .Ok(true)
+}

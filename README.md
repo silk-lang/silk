@@ -1,421 +1,371 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/silk-wordmark-dark.svg">
-    <img src=".github/assets/silk-wordmark-light.svg" alt="Silk" width="240">
-  </picture>
-</p>
+# silk
 
-<h3 align="center">Built for the way software is written today.</h3>
+`silk` is a systems programming language evolving from C toward modern ergonomics and safety without sacrificing compilation speed or incrementality. It pairs a preprocessor-free module system with cached direct C header imports (`import c`), zero-overhead lazy effects and services, fast NLL borrow checking, deterministic `Drop`, a pure-C baseline (`silk cc`), a dual Silk + C LSP 3.17 server (`silk lsp`), dual native backends (`direct` and `llvm`), and content-addressed incremental caching.
 
-<p align="center">
-  <a href="https://github.com/silk-lang/silk/actions/workflows/selfhost.yml"><img src="https://github.com/silk-lang/silk/actions/workflows/selfhost.yml/badge.svg?branch=main" alt="Selfhost"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-c6a678" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/status-alpha-8b5cf6" alt="Alpha">
-</p>
+## Repository Layout
 
-<p align="center">
-  <a href="https://silklang.org">Website</a> ·
-  <a href="https://silklang.org/docs/get-started/a-tour-of-silk">Tour</a> ·
-  <a href="https://silklang.org/docs">Documentation</a> ·
-  <a href="#install">Install</a> ·
-  <a href="https://silklang.org/releases">Releases</a>
-</p>
+- [`compiler/`](compiler/README.md) — self-hosted Silk compiler, bootstrap checks and benchmarks
+- `compiler/src/lang/` — `silk` language compiler, formatter (`silk fmt`), persistent analysis server (`--analyze-server`), task/build runner, and benchmark suite
+- `compiler/src/c/` — pure-C baseline compiler (`silk cc`) kept free of `silk`-specific features as an honest A/B reference
+- `compiler/src/backend/` & `compiler/src/driver/` — shared SSA IR, optimization passes, direct native backends/linkers (x86_64/ELF, AArch64/Mach-O, WebAssembly), and LLVM bitcode backend
+- `lsp/` — pure-Silk LSP 3.17 server (`silk-lsp`, launched via `silk lsp`) supporting both `.silk` and `.c`/`.h` workspaces
+- [`stdlib/`](stdlib/README.md) — standard library guide, API conventions, platform limits and test commands
+- `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.silk)) (see [examples/README.md](examples/README.md))
+- `docs/invariants.md` — normative language, visibility, and incrementality invariants
 
----
+## Install a dev build
 
-Working with agents is all about clear contracts. Silk exists to give you that. Every effect
-function states what it returns, how it can fail and what it touches, down to the allocator. Every
-value has an owner and every borrow has a lifetime, so nothing is left to luck.
-
-Silk is a systems language with no garbage collector, and its compiler is written in Silk. It
-runs on macOS, Linux and Windows, and each of them builds for all three and for WebAssembly with
-nothing extra to install.
-
-```silk
-import silk.core.effect { Effect }
-
-pub service Random {
-  effect fn next(self: &mut Self) -> u32
-}
-
-struct NoSides {}
-
-effect fn roll(sides: u32) -> u32
-  ! NoSides
-  ? &mut Random {
-  if sides == 0 {
-    fail NoSides {}
-  }
-  let face = (run Random.next()) % sides + 1
-  run Effect.log("rolled {face}\n", &.{ face })
-  return face
-}
-```
-
-The signature says that `roll` returns a `u32`, can fail with `NoSides`, and needs a `Random` source. Logging through the ambient `Logger` adds no requirement to its callers.
-
-- **`service` names a need** without saying how it is met.
-- **`!` lists the failures** and **`?` lists the needs.** Leave a need unprovided, or a failure
-  unhandled, and the program does not compile.
-- **`run` marks every effect.** An effect is a value until `run` executes it, so you can see where
-  things happen.
-
-## Why Silk
-
-Code is now written by people and agents together, and reviewed by whoever did not write it. Silk
-is designed for that loop.
-
-- **The signature is the contract.** Failures (`! E`) and requirements (`? &Service`) are part of
-  every effect function's type. Clocks, loggers, files, sockets, randomness and allocators are
-  services that code asks for, and the caller decides what it gets.
-- **Guardrails, not trust.** Values have one owner, `&` and `&mut` borrow them, and cleanup runs
-  at a point you can see in the source. You do not have to trust that the author, human or not,
-  remembered to free something or kept a reference alive.
-- **No hidden heap.** Code that allocates asks for an `Allocator`. Pass the system allocator, an
-  arena, or one that always refuses in a test. Running out of memory is a typed failure,
-  `! OutOfMemoryError`, not a crash.
-- **Few ways to write a thing.** Being explicit costs little when agents do the typing, so Silk
-  spends it on clarity. There is usually one way to express something, which makes code easy to
-  review and easy for an agent to match.
-- **A fast loop.** Compile speed is a core value. Every feature is weighed by what it costs the
-  rebuild. `silk check` reports errors without building, builds are incremental, and `silk test`
-  runs only the tests a change can affect.
-- **Library, not magic.** `Effect`, `Option`, `List`, fibers, schedulers and allocators are
-  ordinary Silk in [`stdlib/`](stdlib). You can read them like your own code.
-
-## Install
-
-macOS (Apple Silicon) and Linux (x86-64 or ARM64):
+Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://releases.silklang.org/releases.json) lists all builds and their SHA-256 checksums.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
+# Last manually pinned compiler
+curl -fsSL https://releases.silklang.org/install.sh | sh
+
+# Newest successful build
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --latest
+
+# A specific ID from releases.json
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release COUNT-HASH
 ```
 
-Windows (x86-64), in PowerShell:
+Add `$HOME/.silk/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.silk/versions`, and switches the `silk` symlink. Set `SILK_HOME` to change the install directory.
 
-```powershell
-irm https://raw.githubusercontent.com/silk-lang/silk/main/install.ps1 | iex
-```
+### Publish and pin
 
-Homebrew:
+Each push to `main` builds the self-hosted Silk compiler on Linux and macOS with LLVM at `-O2`. The release ID combines `git rev-list --count HEAD` and the first 12 characters of the commit SHA. Only after both archives upload does `releases.json` list the new ID and its checksums. The highest commit count wins `latest`, even when jobs finish out of order. A new ID with the same count wins a tie.
+
+To change the default or roll back, open **Actions → Pin release → Run workflow** on `main` and enter an ID from `releases.json`. Publishing never changes the pin.
+
+The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/release.yml) runs `silk task publish` with the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. It needs read and write access to the public `vel-releases` R2 bucket. The pin workflow uses the bootstrap compiler from `tools/build-stage0.sh` to run `silk task pin` even if the current compiler fails to build.
+
+## Building `silk`
+
+For a development build, run `silk build --backend=direct` from the repository
+root. The compiler lands at `compiler/.silk-cache/out/silk`. Add `--all` to build
+`lsp/.silk-cache/out/silk-lsp` too. If your installed compiler still requires statement
+semicolons, build the new CLI from the repository root first.
 
 ```sh
-brew install silk-lang/tap/silk
+tools/build-stage0.sh
+tools/build-stage1.sh build/stage0/bin/silk build/silk
+./build/silk build --all --backend=direct --stdlib stdlib
 ```
 
-Each release carries its own LLVM, so there is nothing else to install. The installer puts the
-`silk` command in `~/.silk/bin` and keeps every Silk version side by side in `~/.silk/toolchains`.
-A project pins its version with `silk-version` in `silk.toml`, and `silk` runs that version for
-you. The [install guide](https://silklang.org/docs/get-started/install) covers mise, Scoop,
-signature verification and choosing a version, and
-[editor setup](https://silklang.org/docs/get-started/editor-setup) covers the language server.
+### Release build
 
-## Quick start
+Silk builds itself. On Linux x86-64 or Apple Silicon macOS, install Clang
+and LLVM, then run these commands from the repository root.
+
+```sh
+tools/build-silk.sh
+./build/release/silk --help
+```
+
+This builds the checksum-pinned Silk bootstrap into `build/stage0` and
+builds `silk` and `silk-lsp` in `build/release`. To use an existing compatible
+compiler offline, run `tools/build-silk.sh /path/to/silk`.
+
+See [the compiler guide](compiler/README.md) for the three-stage bootstrap,
+test suites and benchmark commands.
+
+## Using `silk`
+
+### Start a project
+
+`silk init [directory]` creates a runnable `src/main.silk` and ignores `/.silk-cache/` in a new `.gitignore`. It works offline and defaults to the current directory. Existing ignore rules are left alone. Initialization refuses to overwrite an entry or initialize over `silk.toml` or `tasks.silk`.
 
 ```sh
 silk init hello
 cd hello
-silk run
+silk run  # Hello, Silk!
 ```
 
-```console
-Hello, world!
-```
+### Statement boundaries
 
-Even "hello world" says what it needs and how it can fail:
+End a simple statement or declaration with a line break, a closing brace or
+the end of the file. Silk rejects trailing semicolons. Keep both separators
+in a `for` header, including `for (;;)`. Use `{}` for an empty loop body.
 
 ```silk
-import silk.core.effect { Effect }
-import silk.io.writer { Writer, WriterError }
-import silk.io.writer_native { StdoutWriter }
-
-pub effect fn main() -> ()
-  ! WriterError {
-  let mut stdout = StdoutWriter.make()
-
-  run Writer.writeString("Hello, world!\n") |> Effect.provideMut<Writer>(&mut stdout)
-}
-```
-
-## A short tour
-
-### Provide at the edge
-
-`roll` above does not know which random source or logger it gets. Any value can provide a service
-through an `impl`, and `main` picks the providers:
-
-```silk
-import silk.concurrency.sync { Arc }
-import silk.io.logger { Logger }
-import silk.io.logger_native { StdoutLogger }
-import silk.mem.allocator { Allocator, OutOfMemoryError }
-
-struct Fixed {
-  value: u32,
-}
-
-impl Random for Fixed {
-  effect fn next(self: &mut Self) -> u32 {
-    return self.value
+fn sum(n: i32) -> i32 {
+  var total = 0
+  for (var i = 0; i < n; i++) {
+    total += i
   }
-}
-
-effect fn noSides(error: NoSides) -> u32 {
-  return 0
-}
-
-pub effect fn main() -> ()
-  ! OutOfMemoryError {
-  let mut allocator = Allocator.systemAllocatorProvider()
-  let mut random = Fixed { value: 41 }
-  let logger = run Arc<StdoutLogger>.make(StdoutLogger.make()) |> Effect.provideMut<Allocator>(&mut allocator)
-
-  drop run roll(6)
-    |> Effect.catch<NoSides>(noSides)
-    |> Effect.provideMut(&mut random)
-    |> Effect.provideAmbient<Logger>(&logger)
+  return total
 }
 ```
 
-```console
-rolled 6
-```
+Start a return value on the same line as `return`. An incomplete expression
+can continue on the next line, as can a chain starting with `.` or `|>`.
+Keep the opening `(` of a call or `[` of an index on the receiver's line.
+Put a multiplication sign at the end of the preceding line because a
+leading `*` starts a dereference.
 
-`Effect.catch<NoSides>` handles a roll with zero sides. Creating the shared logger can fail with `OutOfMemoryError`.
+### Program entry
 
-### Tests swap the providers
-
-The same `roll`, with a fixed source and the standard library's in-memory logger. Nothing is
-mocked and nothing global is patched. `Testing` and `AssertionError` come from
-`silk.testing.testing`:
+In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. You can also write a fallible `effect fn main`. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
 
 ```silk
-import silk.io.logger { InMemoryLogger }
-
-test effect fn rollsTheFaceTheSourceGives() -> ()
-  ! AssertionError<'static> | NoSides | OutOfMemoryError {
-  let mut allocator = Allocator.systemAllocatorProvider()
-  let mut random = Fixed { value: 41 }
-  let logger = run Arc<InMemoryLogger>.make(run Logger.inMemoryProvider() |> Effect.provideMut<Allocator>(&mut allocator))
-    |> Effect.provideMut<Allocator>(&mut allocator)
-
-  let face = run roll(6)
-    |> Effect.provideMut(&mut random)
-    |> Effect.provideAmbient<Logger>(&logger)
-
-  run Testing.expect(face == 6, "41 % 6 + 1 is 6")
-  run Testing.expect(Logger.length(logger.get()) == 1, "one line was logged")
+fn main() -> Result<i32, u8> {
+  return .Ok(0)
 }
 ```
 
-```console
-$ silk test
-  main::rollsTheFaceTheSourceGives
-    PASS  44 us
+The runtime executes a returned effect once. An integer success value becomes the exit status. Other successes, including void, exit with 0. An `.Err` or `fail` exits with 1.
 
-Tests  1 passed, 0 failed (0 cached, 1 executed, 1 selected, 1 discovered)
-```
-
-Run it again without changing anything `roll` reaches and the result comes from the cache.
-
-### The compiler says which line to move
-
-Every borrow lives until its last use. A shared read cannot start while a mutable borrow of the
-same value is still in use:
-
-```silk
-pub fn main() -> i32 {
-  let mut x = 1
-  let r = &mut x
-  let s = &x
-  r.* = 2
-  return s.*
-}
-```
-
-```console
-src/main.silk:4:11: error[OWN0010] A shared borrow of `x` conflicts with an earlier mutable borrow of it that is still in use; use that borrow for the last time before this one
-  note: src/main.silk:3:11: the earlier borrow starts here
-```
-
-Move `let s = &x` below `r.* = 2` and it compiles. Every error code is
-[documented](https://silklang.org/docs/appendix/diagnostic-codes).
-
-The [tour](https://silklang.org/docs/get-started/a-tour-of-silk) continues with fibers, retries on
-a schedule, arenas, unions and compile-time evaluation, and
-[the book](https://silklang.org/docs/book/overview) teaches the language from the start.
-
-## Builds are Silk code
-
-`silk.toml` says what a package is and what it depends on. Most packages need nothing more:
-
-| Command                     | What it does                                                    |
-| --------------------------- | --------------------------------------------------------------- |
-| `silk init`                 | Create a package or a workspace, optionally from a template     |
-| `silk build` / `silk run`   | Compile for one or more `--target`s, in dev mode or `--release` |
-| `silk dev`                  | Run the package, and run it again each time its sources change  |
-| `silk check`                | Report type, ownership and effect errors without building       |
-| `silk test`                 | Run the tests a change can affect                               |
-| `silk format`               | Format Silk and TOML, with `--check` for CI                     |
-| `silk add` / `silk fetch`   | Manage dependencies                                             |
-| `silk doc` / `silk doctest` | Extract `///` documentation and run its examples                |
-| `silk pack`                 | Check a package and write its release archives                  |
-| `silk lsp`                  | Start the language server                                       |
-
-When a build needs more than flags can say, it is described in Silk, not in configuration. A
-package's `src/tasks.silk` holds the commands of the project. Each command builds a graph of
-compilations as plain values and hands it to the compiler:
-
-```silk
-union Tasks {
-  Build { pub options: Options },
-  Small { pub options: Options },
-}
-
-impl TaskSet for Tasks {
-  effect fn perform(self: Tasks) -> ()
-    ! BuildError
-    ? &mut Allocator | &mut FileSystem | &mut HostInput {
-    match move self {
-      Tasks.Build { options } => {
-        let program = run Compilation.fromPackage(&options)
-        drop run program.build()
-      }
-      Tasks.Small { options } => {
-        let program = run Compilation.fromPackage(&options)
-        let small = run program.optimize(run Deferred<Optimize>.value(Optimize.Size))
-        drop run small.build()
-      }
-    }
-  }
-}
-```
-
-`Build` replaces what `silk build` does, and `silk task small` runs the other one. The imports and
-the command-line description are left out here. A command is typed and checked like the rest of
-your code, and a dependency's tasks never run on your machine. See
-[Projects](https://silklang.org/docs/projects/overview) for build graphs, generated code, C
-sources and packaging.
-
-## One machine builds for every target
-
-Silk runs on macOS, Linux and Windows, and each of them builds for all three and for WebAssembly.
-A Silk program needs no SDK or sysroot for the other system and nothing to configure. Name the
-targets:
+### Compile a `.silk` program directly
 
 ```sh
-silk build --release \
-  --target aarch64-apple-darwin \
-  --target x86_64-pc-windows-msvc \
-  --target aarch64-unknown-linux-gnu \
-  --target wasm32-wasip1
+# Single-file build
+./build/release/silk -O2 -o /tmp/silk-hello examples/hello/main.silk
+/tmp/silk-hello
+
+# Multi-module build with explicit root, cache dir, and cache trace
+./build/release/silk --root examples/pipeline --cache-dir /tmp/silk-cache -O2 --trace -o /tmp/silk-pipeline examples/pipeline/main.silk
+
+# Select backend explicitly (direct or llvm)
+./build/release/silk --backend=direct -O0 -o /tmp/app main.silk
+./build/release/silk --backend=llvm -O2 -o /tmp/app main.silk
 ```
 
-```console
-Finished build/aarch64-apple-darwin/release/hello in 6.95s
-Finished build/x86_64-pc-windows-msvc/release/hello.exe in 1.92s
-Finished build/aarch64-unknown-linux-gnu/release/hello in 1.42s
-Finished build/wasm32-wasip1/release/hello.wasm in 1.40s
-```
+On Linux and macOS, the LLVM backend can reuse a local code generation
+daemon for up to 60 seconds of idle time. Silk separates daemons by user,
+protocol version, compiler executable and explicit `SILK_LIBLLVM` selection.
+These settings apply to both `silk` and `silk cc`.
 
-That ran on one x86-64 Linux machine. Silk's own releases for every platform are built the same
-way.
+- Set `SILK_NO_LLVM_DAEMON=1` to keep LLVM work in the build process when
+  measuring CPU time or comparing cold builds.
+- Set `SILK_LIBLLVM` to the path of a specific shared library to try before
+  the system defaults.
+- Set `SILK_NO_LIBLLVM=1` to bypass both the daemon and in-process libLLVM
+  and use external Clang for code generation.
 
-| Target      | Triples                                                                       |
-| ----------- | ----------------------------------------------------------------------------- |
-| macOS       | `aarch64-apple-darwin`, `x86_64-apple-darwin`                                 |
-| Linux       | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, with or without libc |
-| Windows     | `x86_64-pc-windows-msvc`                                                      |
-| WebAssembly | `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`                    |
+### Preprocessor-free C interop (`import c`, mixed `.silk` + `.c`, `export fn`)
 
-Hosts are Apple Silicon macOS, x86-64 and ARM64 Linux, and x86-64 Windows, with Intel macOS as a
-tier 2 host. A package that links C sources or native libraries needs the target's SDK. See
-[platform supplies](reference/platform-supplies.md) for how cross links work, the
-[WASI guide](reference/wasi.md), and [Silk on Windows](reference/windows.md).
-
-### Two backends
-
-- **LLVM** is the default. It produces the optimized code you ship, for every target. Each release
-  bundles its own Clang and LLD, so there is no compiler to install.
-- **Direct WebAssembly** writes the module itself, with no LLVM at all:
-  `silk build --target wasm32-wasip1 --backend direct`. It translates each function once and
-  reuses it across builds, which makes it the fast edit loop for wasm, and it runs where LLVM
-  cannot, such as in a browser. The [playground](https://silklang.org/playground) is the compiler
-  running in your browser with this backend.
-
-## Batteries included
-
-The [standard library](https://silklang.org/docs/std/overview) is written in Silk, under the same
-allocator, failure and service rules as your code. An HTTPS client needs one dependency: the
-toolchain.
-
-- **Core:** `Effect`, `Option`, `Result`, `List`, `HashMap`, `Box`, `Shared`, strings, Unicode,
-  formatting, regular expressions and checked arithmetic.
-- **Concurrency:** fibers, schedulers, retries and repeats on a `Schedule`, and virtual time for
-  tests.
-- **Systems:** files, child processes, sockets, clocks, randomness, typed SIMD vectors, and Linux
-  executables that link no C library.
-- **Network:** HTTP/1.1 and HTTP/2 clients and servers, WebSocket, connection pooling, and TLS 1.3
-  with X.509 path validation.
-- **Crypto:** SHA-2, SHA-3, BLAKE2, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519 and Ed25519.
-- **Data:** JSON, TOML, YAML, schemas with derived codecs, Base64, URIs, and DEFLATE, gzip,
-  Zstandard, XZ and LZMA2 decoding in fixed memory.
-- **Programs:** typed command lines with `silk.cli`, and the build graph API behind `tasks.silk`.
-
-Files, processes, clocks, randomness and sockets are services, so every one of them has a
-stand-in for tests.
-
-## Where Silk comes from
-
-- **[Effect](https://effect.website)** showed how far typed errors, services and effects can carry
-  a codebase as it grows. Silk exists because that kind of scalability should not be limited to
-  JavaScript.
-- **[Rust](https://www.rust-lang.org)** designed the memory model today's software needs: every
-  value has an owner and every borrow has a lifetime.
-- **[Zig](https://ziglang.org)** showed the value of being explicit about system resources, and
-  that a fast, incremental compiler is essential to any loop.
-
-## Status
-
-Silk is in alpha. The compiler already builds itself, and every change has to build it twice in a
-row with identical output and pass a shared corpus of programs with exactly the expected results.
-
-The language, the standard library and the tools are moving fast, and APIs will change rapidly
-before 1.0. Every [release](https://silklang.org/releases) lists what changed and how to migrate.
-Try it, pin your toolchain, and help shape what Silk becomes.
-
-## Repository
-
-| Path                      | Contents                                                     |
-| ------------------------- | ------------------------------------------------------------ |
-| [`compiler/`](compiler)   | The compiler, written in Silk                                |
-| [`stdlib/`](stdlib)       | The standard library                                         |
-| [`tool/`](tool)           | The `silk` command: Silk versions and forwarding to `silkc`  |
-| [`changes/`](changes)     | `silk change`: release notes, versions and changelogs        |
-| [`tomledit/`](tomledit)   | Comment-preserving `silk.toml` edits                         |
-| [`reference/`](reference) | The language reference and the generated stdlib reference    |
-| [`corpus/`](corpus)       | The shared acceptance corpus                                 |
-| [`examples/`](examples)   | Larger example programs                                      |
-
-## Contributing
-
-Issues and pull requests are welcome. So are reports of gaps or errors in the documentation: if a
-page is missing, unclear or wrong, open an issue here or in
-[silk-lang/docs](https://github.com/silk-lang/docs), where the site's source lives.
-
-The compiler builds itself from the published seed pinned in
-[`compiler/native-seed.json`](compiler/native-seed.json); [`compiler/README.md`](compiler/README.md)
-describes its layout and [`.github/CI.md`](.github/CI.md) the checks a pull request runs. The root
-`silk.toml` is a workspace of `compiler`, `changes`, `tomledit`, `flows` and `tool`, so select a member from
-the root, for example `silk build --manifest-path compiler/silk.toml --stdlib stdlib`.
-
-The repository's checks are tasks and tests of the `ci` package, which the pinned seed builds and
-runs. Run its static checks before pushing:
+`.silk` source files have no C preprocessor (`#include`, `#define`, etc. are rejected with `V0088`). Instead, import C headers directly with cached interface synthesis, link `.c` sources in the same invocation, expose Silk functions to C with `export fn` / `pub export fn`, and emit a C header with `--emit-header` (see [examples/c_interop/](examples/c_interop/main.silk)):
 
 ```sh
-silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight
+# Compile mixed .silk + .c together and emit a C header for exported Silk symbols
+./build/release/silk --root examples/c_interop --emit-header /tmp/silk_exports.h -O2 -o /tmp/silk-cinterop examples/c_interop/main.silk examples/c_interop/mylib.c
+/tmp/silk-cinterop
 ```
 
-## License
+In `tasks.silk` (`std.build`), mixed projects can pass `cSources` / `includeDirs` on `TargetSpec` (or `b.addCSources` / `b.addIncludeDirs`).
 
-[MIT](LICENSE) © 2026 Julia Ortiz
+### Project commands (`silk build`, `silk run`, `silk plan`, `silk task`)
+
+Run project commands from the directory containing `silk.toml`, `tasks.silk` (see [examples/tasks_app/](examples/tasks_app/tasks.silk)), or a zero-config `src/main.silk`:
+
+```sh
+silk plan          # Print a JSON build request without running build steps
+silk build         # Build the default target (pass --trace for cache details)
+silk run           # Build and run the default executable target
+silk test          # Build and run test targets (with surgical per-test caching)
+silk task --list   # List custom tasks defined in tasks.silk
+silk task <name>   # Run a named task (pass task args directly)
+```
+
+For LLVM link-time optimization, use `silk build --backend=llvm -O3 -flto=full` or `-flto=thin`. Use `-fno-lto` to disable it. Both manifest-only projects and targets configured by `std.build` record explicit LTO flags in the build request so `silk compile` can replay them.
+
+### Build cache
+
+Project commands and direct compilation share compiler artifacts under
+`$SILK_HOME/cache/v1` (default `~/.silk/cache/v1`). The compiler keeps separate
+stores for Silk and `silk cc` and scopes each store to the compiler executable.
+Compatible builds reuse module interfaces, compiled fragments, function bodies
+and LLVM objects across projects and worktrees. Outputs, test records, step
+stamps and the editor's last successful request stay in the project's `.silk-cache/`
+by default.
+
+Try switching configurations with `silk build --trace`, `silk build --cfg fast --trace`,
+then `silk build --trace` again. Silk can reuse the first configuration's fragments
+on the third build. It still checks the current output before skipping the link.
+Set distinct `out` paths on named targets to keep both executables.
+
+Use `silk build --cache-dir ./scratch` to put project state and compiler caches
+under a directory of your choice. For direct compilation, `silk --cache-dir DIR main.silk`
+sets the compiler cache itself. [Cache details](docs/workspaces.md#cache-locations)
+cover configuration keys and concurrent builds.
+
+### Workspaces
+
+A [workspace](docs/workspaces.md) names projects in `silk.work.toml`. Each member
+keeps its own `tasks.silk`, working directory, outputs and test records. Members
+share compiler artifacts by default. From this repo:
+
+```sh
+silk graph build --all                       # Inspect jobs without running tasks
+silk build --all -j 8                        # Share eight workers across builds
+silk test -m compiler --target lang_tests    # Run one suite
+silk task -m compiler --list                 # List the member's custom tasks
+silk run -m compiler -- --help               # Run the newly built compiler
+silk build --all --watch                     # Rebuild on input changes
+```
+
+Use `silk task -m <member> <name> [args...]` to run a member task. Without `-m`,
+`silk task` stays local. Progress goes to stderr; use `--progress=plain` for logs
+or `--progress=off` to suppress it without hiding diagnostics.
+
+### Local packages
+
+Declare local dependencies in `silk.toml`. Each path points to a directory with its own `silk.toml`, relative to the declaring manifest. Without `tasks.silk`, the default entry is `<source>/main.silk`; `source` defaults to `src`.
+
+```toml
+[package]
+name = "app"
+
+[dependencies]
+greeting = { path = "../salutations" }
+```
+
+In [the example app](examples/packages/app/src/main.silk), `import greeting { message }` gets `message` from [the dependency's `src/lib.silk`](examples/packages/salutations/src/lib.silk). That file re-exports `message` from `english.silk`. Consumers cannot import `greeting.english` directly.
+
+To use the same library from Git, replace the `greeting` dependency with a full
+commit pin. The optional `path` selects a package inside the repository.
+
+```toml
+[dependencies]
+greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e1726de098bf821794565ae077ad", path = "examples/packages/salutations" }
+```
+
+Silk fetches a [pinned dependency](docs/package-build-plan.md#git-dependencies)
+on first import and reuses the checkout offline.
+
+Try the two targets in [tasks.silk](examples/packages/app/tasks.silk) with `silk` on `PATH`:
+
+```sh
+cd examples/packages/app
+silk run                         # Hello from salutations!
+silk run --target plain          # Hello from the app!
+silk task release                # Submit an optimized build of app
+silk plan --target app > request.json
+silk compile request.json        # Rebuild from source without reading manifests or running tasks
+```
+
+By default, a target can import any declared dependency. `build.only(names)` narrows that list. The `plain` target allows none, so its plan needs only the app package. See [Packages and task-owned builds](docs/package-build-plan.md) for target selection, generated files, and when to regenerate a request.
+
+### Testing (`silk test`)
+
+Write co-located top-level `test "name" [! Err] { ... }` blocks directly inside any `.silk` module — they are skipped with zero overhead in non-test builds (editing a `test` block never invalidates `silk build` caches). Inline inferred `effect { ... }` blocks (and `move effect { ... }`) infer return, error, and service requirements from their body so you can wire mocks and ambient overrides directly via `run effect { ... } |> Effect.provide(...)` with no wrapper function (see [examples/testing/](examples/testing/main.silk)):
+
+```silk
+test "loadConfig parses mock IO" ! ConfigError {
+  var a = testAlloc()
+  var mock = MockIo.new(a)
+  _ = expectOk(mock.seedFd(10, "remote:8443\n"))
+  var logs = MemoryLogger.new(a, LogLevel.Info)
+
+  var cfg = run effect {
+    run loadConfig(10, a)
+  }
+  |> Effect.provide(&mut mock)
+  |> Effect.provide(&mut logs)
+
+  expectDeepEq(&cfg, &expected)
+}
+```
+
+Assertions (`expectEq`/`expectEqual`, `expectDeepEq`, `expectStrEq`, soft `check*`, `expectPanic`, `note`, `skip`, leak-checked `testAlloc()`, and cacheable `tempDir()`) report to the ambient `std.testing.TestRunner` service with structural field-path diffs on structs, enums, slices, and strings. By default `silk test` links `std.testing.runner`, which tracks executed function digests (`silk_seen`) and host inputs (`std.testing.observe`) for surgical per-test caching and crash/timeout resume:
+
+```sh
+# Test a file (and all reachable imported modules) directly
+silk test examples/testing/main.silk -v
+
+# Run the core standard library tests. See stdlib/README.md for the optional OpenSSL suite.
+silk test --stdlib "$PWD/stdlib" --include-stdlib-tests --root "$PWD/stdlib" stdlib/tests.silk
+
+# Filtering, output formats, timeout, leak checking, and cache control
+silk test examples/testing/main.silk --filter loadConfig --format json
+silk test examples/testing/main.silk --file math.silk --format tap --timeout 30
+silk test examples/testing/main.silk --no-cache --leak-check
+silk test examples/testing/main.silk --no-leak-check
+
+# Pluggable userland test runner iterating Build.tests()
+silk test examples/testing/main.silk --test-runner examples/testing/custom_runner.silk
+
+# Or define named test targets (including custom testRunner) in tasks.silk:
+#   b.addTest({ .name = "unit", .entry = "main.silk", .root = "." })
+#   b.addTest({ .name = "custom", .entry = "main.silk", .root = ".", .testRunner = "custom_runner.silk" })
+silk test --target custom
+```
+
+### Formatting (`silk fmt`)
+
+Format `.silk` and C source files in place, or verify formatting in CI:
+
+```sh
+silk fmt path/to/file.silk
+silk fmt --check path/to/dir/
+silk fmt --stdin < input.silk
+```
+
+### Language Server (`silk lsp`)
+
+For a package project, open the directory containing `silk.toml` as the workspace and run `silk build --target <name>` there. The editor uses the last successful build's package map from `.silk-cache/requests/request.json` without running tasks. Rebuild with the default cache location to switch targets or refresh bindings.
+
+`silk-lsp` is a dual Silk (`.silk`) + C (`.c`/`.h`) LSP 3.17 server written in Silk (`lsp/`) and backed by the persistent `silk --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Silk modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
+
+```sh
+# Build both silk and silk-lsp into build/release/
+tools/build-silk.sh
+
+# Launch over stdio (invoked by your editor)
+./build/release/silk lsp
+
+# Optional CLI flags (supported by `silk lsp` and `silk-lsp` directly):
+#   --silk <path>       compiler binary path (or SILK_BIN env var)
+#   --stdlib <path>    stdlib directory path (or SILK_STDLIB env var)
+#   --log-level <lvl>  trace|debug|info|warn|error|off (default: warn)
+#   --log-file <path>  write structured NDJSON logs to file (default: stderr)
+```
+
+#### Editor Setup
+
+- **Neovim** (Lua `vim.lsp.start` / `nvim-lspconfig`):
+  ```lua
+  vim.api.nvim_create_autocmd("FileType", {
+    pattern = { "silk", "c" },
+    callback = function()
+      vim.lsp.start({
+        name = "silk-lsp",
+        cmd = { "/path/to/build/release/silk", "lsp" },
+        root_dir = vim.fs.root(0, { "silk.toml", "tasks.silk", "compile_commands.json", ".git" }),
+      })
+    end,
+  })
+  ```
+- **Helix** (`languages.toml`):
+  ```toml
+  [language-server.silk-lsp]
+  command = "/path/to/build/release/silk"
+  args = ["lsp"]
+  ```
+- **VS Code / generic LSP clients**: configure the server command as `silk` with args `["lsp"]` (or invoke `silk-lsp` directly with `--silk /path/to/silk`) for `.silk`, `.c`, and `.h` files.
+
+### Baseline C compiler (`silk cc`)
+
+Invoke the pure-C baseline compiler directly for A/B testing or C compilation:
+
+```sh
+./build/release/silk cc -O2 -o /tmp/hello hello.c
+./build/release/silk cc --backend=llvm -O2 -o /tmp/hello hello.c
+```
+
+## Running Benchmarks
+
+The opt-in 61-module, 30-scenario warm-edit benchmark suite (`BenchSilk`) compares `silk` (`direct` and `llvm`) against `silk cc`, `clang+ninja`, and `rust` (`cargo`), verifying identical runtime exit codes and strict incremental cache invariants across every scenario.
+
+```sh
+# Default: runs both direct and llvm backends vs silk cc, clang+ninja, and rust at -O0
+# and prints a unified side-by-side comparison table + summary footer
+build/release/silk --root compiler/src --stdlib stdlib --backend=llvm -O2 -o build/bench-silk compiler/src/bench_silk.silk
+build/bench-silk
+
+# Single-backend runs
+build/bench-silk --backend=direct
+build/bench-silk --backend=llvm
+
+# Optimized (-O2) run across all 4 compilers (combinable with --backend=...)
+build/bench-silk --opt=O2
+```

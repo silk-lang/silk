@@ -1,0 +1,974 @@
+// Blocking TCP and UDP atop nonblocking POSIX descriptors. A positive timeout
+// bounds the time one operation spends waiting, zero polls, and a negative
+// timeout waits indefinitely.
+pub import std.net.address { IpAddress, Endpoint, NetError }
+pub import std.net.native { resolve, resolveWithHints, ResolveHints, AddressFamily }
+import std.net.native { SockAddr, AF_INET, AF_INET6 }
+import std.io.reader { Reader }
+import std.io.writer { Writer }
+import std.io.error { IoError }
+import std.os.fs as fs
+import std.os.thread as os { PollFd }
+import std.net.winsock as ws
+import std.testing.observe as observe
+test import std.testing { expectOk, expectErr, expectTrue, expectEqual, expectStrEq, expectNone, expectSome }
+
+struct IoVec {
+  base: *void,
+  len: usize,
+}
+
+const STREAM: i32 = 1
+const DGRAM: i32 = 2
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+// The smallest IOV_MAX among the supported targets.
+const MAX_PARTS: usize = 1024
+// In a transfer between two cores of one machine the next piece often arrives
+// within microseconds, and sleeping between pieces costs both ends a wakeup
+// for each. A read that would sleep after one of this size may check again for
+// a moment, but only while that pays: see Linger.
+const BULK: i64 = 16384
+const LINGER_TRIES: usize = 4
+const LINGER_PAUSE_NS: u64 = 1000
+const LINGER_MIN: u16 = 4
+const LINGER_MAX: u16 = 256
+
+static if (Target.os == TargetOs.Linux) {
+  const SOL_SOCKET: i32 = 1
+  const SO_REUSEADDR: i32 = 2
+  const SO_ERROR: i32 = 4
+  const SO_RCVTIMEO: i32 = 20
+  const SO_REUSEPORT: i32 = 15
+  const MSG_NOSIGNAL: i32 = 16384
+  const MSG_TRUNC: i32 = 32
+  const MSG_WAITALL: i32 = 256
+  const MSG_DONTWAIT: i32 = 64
+  const MSG_MORE: i32 = 32768
+  const EINPROGRESS: i32 = 115
+  const ECONNRESET: i32 = 104
+  const SOCK_FLAGS: i32 = 524288 | 2048 // SOCK_CLOEXEC | SOCK_NONBLOCK
+  extern fn accept4(fd: i32, addr: *void, len: *u32, flags: i32) -> i32
+  struct Message {
+    name: *void,
+    nameLen: u32,
+    iov: *IoVec,
+    vecLen: usize,
+    control: *void,
+    controlLen: usize,
+    flags: i32,
+  }
+  static assert(Type.sizeOf<Message>() == 56)
+} else static if (Target.os == TargetOs.Darwin) {
+  const SOL_SOCKET: i32 = 65535
+  const SO_REUSEADDR: i32 = 4
+  const SO_ERROR: i32 = 4103
+  const SO_NOSIGPIPE: i32 = 4130
+  const SO_REUSEPORT: i32 = 512
+  const MSG_NOSIGNAL: i32 = 0
+  const MSG_TRUNC: i32 = 16
+  const EINPROGRESS: i32 = 36
+  const ECONNRESET: i32 = 54
+  const SOCK_FLAGS: i32 = 0
+  extern fn accept(fd: i32, addr: *void, len: *u32) -> i32
+  struct Message {
+    name: *void,
+    nameLen: u32,
+    iov: *IoVec,
+    vecLen: i32,
+    control: *void,
+    controlLen: u32,
+    flags: i32,
+  }
+  static assert(Type.sizeOf<Message>() == 48)
+} else static if (Target.os == TargetOs.Windows) {
+  // Winsock values; errno codes are the CRT ones `ws.syncErrno` stores.
+  const SOL_SOCKET: i32 = 0xFFFF
+  const SO_REUSEADDR: i32 = 4
+  const SO_ERROR: i32 = 0x1007
+  const JOIN_LIMIT: usize = 16384
+  const MSG_NOSIGNAL: i32 = 0
+  const MSG_TRUNC: i32 = 0x0100
+  const EINPROGRESS: i32 = 112
+  const ECONNRESET: i32 = 108
+  const SOCK_FLAGS: i32 = 0
+  struct Message {
+    name: *void,
+    nameLen: u32,
+    iov: *IoVec,
+    vecLen: usize,
+    control: *void,
+    controlLen: usize,
+    flags: i32,
+  }
+} else {
+  @compileError("std.net: unsupported target OS")
+}
+
+static if (Target.os != TargetOs.Windows) {
+  extern fn socket(domain: i32, sockType: i32, protocol: i32) -> i32
+  extern fn bind(fd: i32, addr: *const void, addrlen: u32) -> i32
+  extern fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32
+  extern fn listen(fd: i32, backlog: i32) -> i32
+  extern fn getsockname(fd: i32, addr: *void, len: *u32) -> i32
+  extern fn getpeername(fd: i32, addr: *void, len: *u32) -> i32
+  extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32
+  extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32
+  extern fn shutdown(fd: i32, how: i32) -> i32
+  extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64
+  extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64
+  extern fn sendto(fd: i32, buf: *const void, len: usize, flags: i32, addr: *const void, addrlen: u32) -> i64
+  extern fn recvmsg(fd: i32, msg: *Message, flags: i32) -> i64
+  extern fn sendmsg(fd: i32, msg: *const Message, flags: i32) -> i64
+} else {
+  unsafe fn socket(domain: i32, sockType: i32, protocol: i32) -> i32 { return ws.fdSocket(domain, sockType, protocol) }
+  unsafe fn bind(fd: i32, addr: *const void, addrlen: u32) -> i32 { return ws.fdBind(fd, addr, addrlen) }
+  unsafe fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32 { return ws.fdConnect(fd, addr, addrlen) }
+  unsafe fn listen(fd: i32, backlog: i32) -> i32 { return ws.fdListen(fd, backlog) }
+  unsafe fn accept(fd: i32, addr: *void, len: *u32) -> i32 { return ws.fdAccept(fd, addr, len) }
+  unsafe fn getsockname(fd: i32, addr: *void, len: *u32) -> i32 { return ws.fdGetsockname(fd, addr, len) }
+  unsafe fn getpeername(fd: i32, addr: *void, len: *u32) -> i32 { return ws.fdGetpeername(fd, addr, len) }
+  unsafe fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32 { return ws.fdSetsockopt(fd, level, optname, optval, optlen) }
+  unsafe fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32 { return ws.fdGetsockopt(fd, level, optname, optval, optlen) }
+  unsafe fn shutdown(fd: i32, how: i32) -> i32 { return ws.fdShutdown(fd, how) }
+  unsafe fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64 { return ws.fdSend(fd, buf, len, flags) }
+  unsafe fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64 { return ws.fdRecv(fd, buf, len, flags) }
+  unsafe fn sendto(fd: i32, buf: *const void, len: usize, flags: i32, addr: *const void, addrlen: u32) -> i64 { return ws.fdSendto(fd, buf, len, flags, addr, addrlen) }
+
+  /// One-buffer `recvmsg` over `recvfrom`; an oversized datagram sets MSG_TRUNC.
+  unsafe fn recvmsg(fd: i32, msg: *Message, flags: i32) -> i64 {
+    var iov = (*msg).iov
+    var nameLen = @cast<i32>((*msg).nameLen)
+    (*msg).flags = 0
+    var n = ws.recvfrom(ws.sock(fd), (*iov).base, ws.clampLen((*iov).len), flags, (*msg).name, &mut nameLen)
+    if (n < 0) {
+      if (ws.WSAGetLastError() == ws.WSAEMSGSIZE) {
+        (*msg).flags = MSG_TRUNC
+        (*msg).nameLen = @cast<u32>(nameLen)
+        return @cast<i64>((*iov).len)
+      }
+      _ = ws.syncErrno()
+      return -1
+    }
+    (*msg).nameLen = @cast<u32>(nameLen)
+    return @cast<i64>(n)
+  }
+}
+
+// Transfers never block in the kernel except in TcpStream.readBlocking.
+static if (Target.os == TargetOs.Linux) {
+  const NO_WAIT: i32 = MSG_DONTWAIT
+  const HOLD: i32 = MSG_MORE
+} else {
+  const NO_WAIT: i32 = 0
+  const HOLD: i32 = 0
+}
+
+fn closeFd(fd: &mut i32) {
+  if (*fd >= 0) {
+    static if (Target.os == TargetOs.Windows) {
+      _ = unsafe { ws.closesocket(@cast<u64>(@cast<u32>(*fd))) }
+    } else {
+      _ = unsafe { fs.close(*fd) }
+    }
+    *fd = -1
+  }
+}
+
+// A latency hint. A socket that refuses it still transfers data correctly.
+fn setNoDelay(fd: i32, on: bool) -> bool {
+  var value: i32 = on ? 1 : 0
+  return unsafe { setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, @cast<*const void>(&value), 4) } == 0
+}
+
+fn configure(fd: i32) -> bool {
+  static if (Target.os == TargetOs.Darwin) {
+    var one: i32 = 1
+    if (unsafe { os.fcntl(fd, 2, 1) } != 0 || !unsafe { os.setNonBlocking(fd) }) return false
+      if (unsafe { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, @cast<*const void>(&one), 4) } != 0) return false
+  } else static if (Target.os == TargetOs.Windows) {
+    if (!ws.setNonBlocking(@cast<u64>(@cast<u32>(fd)))) return false
+  }
+  return true
+}
+
+fn newSocket(ep: Endpoint, kind: i32) -> Result<i32, NetError> {
+  observe.mark(observe.TAINT_IO)
+  var fd = unsafe { socket((ep.ip.v6 ? AF_INET6 : AF_INET), kind | SOCK_FLAGS, 0) }
+  if (fd < 0) return .Err(.SocketFailed)
+    if (!configure(fd)) {
+    closeFd(&mut fd)
+    return .Err(.SocketFailed)
+  }
+  if (kind == STREAM) { _ = setNoDelay(fd, true) }
+  return .Ok(fd)
+}
+
+fn bindSocket(ep: Endpoint, kind: i32, reuse: i32) -> Result<i32, NetError> {
+  var fd = try newSocket(ep, kind)
+  if (reuse != 0) {
+    var one: i32 = 1
+    if (unsafe { setsockopt(fd, SOL_SOCKET, reuse, @cast<*const void>(&one), 4) } != 0) {
+      closeFd(&mut fd)
+      return .Err(.SocketFailed)
+    }
+  }
+  var addr = SockAddr.from(ep)
+  if (unsafe { bind(fd, @cast<*const void>(&addr), addr.len()) } != 0) {
+    closeFd(&mut fd)
+    return .Err(.BindFailed)
+  }
+  return .Ok(fd)
+}
+
+fn addressOf(fd: i32, peer: bool) -> Result<Endpoint, NetError> {
+  if (fd < 0) return .Err(.Closed)
+    var raw: SockAddr = {}
+  var len = @cast<u32>(Type.sizeOf<SockAddr>())
+  var rc = peer
+    ? unsafe { getpeername(fd, @cast<*void>(&mut raw), &mut len) }
+  : unsafe { getsockname(fd, @cast<*void>(&mut raw), &mut len) }
+  if (rc != 0) return .Err(.IoFailed)
+    return raw.endpoint(len)
+}
+
+/// The wait budget of one operation. The clock starts at the first wait, so an
+/// operation that the kernel completes at once never reads it.
+pub struct Budget {
+  ms: i32,
+  until: u64,
+}
+
+impl Budget {
+  fn new(ms: i32) -> Self {
+    var b: Budget = { ms, 0 }
+    return b
+  }
+
+  fn start(self: &mut Self) {
+    if (self.ms > 0 && self.until == 0) self.until = os.monotonicNowMs() + @cast<u64>(self.ms)
+  }
+
+  /// True without any time, when an operation only takes what is there.
+  pub fn polls(self: &Self) -> bool { return self.ms == 0 }
+
+  /// Milliseconds left as a poll timeout, or -1 without a limit.
+  pub fn remaining(self: &mut Self) -> i32 {
+    if (self.ms <= 0) return self.ms < 0 ? -1 : 0
+      if (self.until == 0) {
+      self.start()
+      return self.ms
+    }
+    var now = os.monotonicNowMs()
+    return self.until > now ? @cast<i32>(self.until - now) : 0
+  }
+}
+
+fn waitFor(fd: i32, events: i16, wait: i32, budget: &mut Budget) -> Result<bool, NetError> {
+  var pfd: PollFd = { .fd = fd, .events = events, .revents = 0 }
+  while (true) {
+    var rc = unsafe { os.poll(&mut pfd, 1, wait) }
+    if (rc == 0) return .Err(.Timeout)
+      if (rc > 0) {
+      if ((pfd.revents & os.POLLNVAL) != 0) return .Err(.Closed)
+        return .Ok(true)
+    }
+    if (unsafe { fs.errno() } != os.EINTR) return .Err(.IoFailed)
+      wait = budget.remaining()
+  }
+}
+
+fn failure(err: i32) -> NetError {
+  if (err == os.ETIMEDOUT) return .Timeout
+    if (err == ECONNRESET || err == 32) return .Closed
+    return .IoFailed
+}
+
+// True if the socket is not ready, and false if a signal interrupted the call.
+fn wouldBlock(err: i32) -> Result<bool, NetError> {
+  if (err == os.EINTR) return .Ok(false)
+    if (err == os.EAGAIN || err == os.EWOULDBLOCK) return .Ok(true)
+    return .Err(failure(err))
+}
+
+fn retry(fd: i32, err: i32, events: i16, budget: &mut Budget) -> Result<bool, NetError> {
+  if (err == os.EINTR) return .Ok(true)
+    if (err == os.EAGAIN || err == os.EWOULDBLOCK) {
+    var wait = budget.remaining()
+    if (wait == 0) return .Err(.Timeout)
+      return waitFor(fd, events, wait, budget)
+  }
+  return .Err(failure(err))
+}
+
+// Ok(false) means that the attempt goes on after this call.
+fn startConnect(fd: i32, ep: Endpoint) -> Result<bool, NetError> {
+  var addr = SockAddr.from(ep)
+  if (unsafe { connect(fd, @cast<*const void>(&addr), addr.len()) } == 0) return .Ok(true)
+    var err = unsafe { fs.errno() }
+  if (err != EINPROGRESS && err != os.EINTR) return .Err(.ConnectFailed)
+    return .Ok(false)
+}
+
+// The outcome of an attempt that is no longer in progress.
+fn connectOutcome(fd: i32) -> Result<bool, NetError> {
+  var code: i32 = 0
+  var len: u32 = 4
+  if (unsafe { getsockopt(fd, SOL_SOCKET, SO_ERROR, @cast<*void>(&mut code), &mut len) } != 0 || code != 0) {
+    return .Err(.ConnectFailed)
+  }
+  return .Ok(true)
+}
+
+fn connectSocket(fd: i32, ep: Endpoint, timeoutMs: i32) -> Result<bool, NetError> {
+  var budget = Budget.new(timeoutMs)
+  if (try startConnect(fd, ep)) return .Ok(true)
+    _ = try waitFor(fd, os.POLLOUT, budget.remaining(), &mut budget)
+  return connectOutcome(fd)
+}
+
+// Decides whether to check again before a sleep in the middle of a bulk
+// transfer. Every failure doubles the number of sleeps that pass before the
+// next attempt, so a slow peer or a busy core soon costs almost nothing.
+struct Linger {
+  // The last transfer was a read of at least BULK bytes.
+  bulk: bool,
+  // Sleeps to let pass, and how many to let pass after the next failure.
+  skip: u16,
+  backoff: u16,
+}
+
+impl Linger {
+  fn new() -> Self {
+    var l: Linger = { false, LINGER_MIN, LINGER_MIN }
+    return l
+  }
+
+  fn next(self: &mut Self) -> bool {
+    if (!self.bulk) return false
+      if (self.skip == 0) return true
+      self.skip--
+    return false
+  }
+
+  fn record(self: &mut Self, paid: bool) {
+    if (paid) {
+      if (self.backoff > LINGER_MIN) self.backoff /= 2
+        return
+    }
+    self.skip = self.backoff
+    if (self.backoff < LINGER_MAX) self.backoff *= 2
+  }
+}
+
+pub owned struct TcpStream {
+  _fd: i32,
+  _readMs: i32,
+  _writeMs: i32,
+  // The SO_RCVTIMEO now in force, used only while _blocking is set.
+  _kernelMs: i32,
+  _blocking: bool,
+  _linger: Linger,
+}
+
+unsafe impl Send for TcpStream {}
+
+impl Drop for TcpStream {
+  fn drop(self: &mut Self) { self.close() }
+}
+
+impl TcpStream {
+  pub fn connect(ep: Endpoint) -> Result<Self, NetError> {
+    return TcpStream.connectTimeoutMs(ep, -1)
+  }
+
+  pub fn connectTimeoutMs(ep: Endpoint, timeoutMs: i32) -> Result<Self, NetError> {
+    var fd = try newSocket(ep, STREAM)
+    match connectSocket(fd, ep, timeoutMs) {
+      .Ok(_) => {},
+      .Err(e) => {
+        closeFd(&mut fd)
+        return .Err(e)
+      },
+    }
+    var stream: TcpStream = { fd, -1, -1, -1, false, Linger.new() }
+    return .Ok(stream)
+  }
+
+  /// Begin to connect without waiting. Once the descriptor is writable,
+  /// finishConnect tells whether the stream can be used.
+  pub fn startConnect(ep: Endpoint) -> Result<Self, NetError> {
+    var fd = try newSocket(ep, STREAM)
+    var stream: TcpStream = { fd, -1, -1, -1, false, Linger.new() }
+    _ = try startConnect(fd, ep)
+    return .Ok(stream)
+  }
+
+  /// Ok(false) means that the attempt is still in progress. Never waits.
+  pub fn finishConnect(self: &mut Self) -> Result<bool, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      var budget = Budget.new(0)
+    match waitFor(self._fd, os.POLLOUT, 0, &mut budget) {
+      .Ok(_) => { return connectOutcome(self._fd) },
+      .Err(e) => {
+        if (e == NetError.Timeout) return .Ok(false)
+          return .Err(e)
+      },
+    }
+  }
+
+  /// Borrows the descriptor. It is nonblocking unless useKernelTimeouts returned true.
+  pub fn fd(self: &Self) -> i32 { return self._fd }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd) }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false) }
+  pub fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, true) }
+  pub fn setReadTimeoutMs(self: &mut Self, ms: i32) { self._readMs = ms }
+  pub fn setWriteTimeoutMs(self: &mut Self, ms: i32) { self._writeMs = ms }
+
+  pub fn shutdownWrite(self: &mut Self) -> Result<bool, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (unsafe { shutdown(self._fd, 1) } != 0) return .Err(.IoFailed)
+      return .Ok(true)
+  }
+
+  /// Small writes leave at once by default. Pass false to let the kernel
+  /// hold them back while earlier data is unacknowledged.
+  pub fn setNoDelay(self: &mut Self, on: bool) -> Result<bool, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (!setNoDelay(self._fd, on)) return .Err(.IoFailed)
+      return .Ok(true)
+  }
+
+  /// Let a read wait inside one recv call instead of polling the descriptor.
+  /// This makes the descriptor blocking, so it suits only a socket that no
+  /// event loop shares. Timeouts keep their meaning and may still be changed.
+  /// Returns false, changing nothing, where the target does not support it.
+  pub fn useKernelTimeouts(self: &mut Self) -> bool {
+    static if (Target.os == TargetOs.Linux) {
+      if (self._blocking) return true
+        if (self._fd < 0) return false
+        unsafe {
+        var flags = os.fcntl(self._fd, os.F_GETFL, 0)
+        if (flags < 0 || os.fcntl(self._fd, os.F_SETFL, flags & ~os.O_NONBLOCK) != 0) return false
+      }
+      self._blocking = true
+      return true
+    } else {
+      return false
+    }
+  }
+
+  // True once the kernel enforces the read timeout on a plain recv.
+  fn kernelWaits(self: &mut Self) -> bool {
+    static if (Target.os == TargetOs.Linux) {
+      if (!self._blocking || self._readMs == 0) return false
+        if (self._kernelMs == self._readMs) return true
+        var ms: i64 = self._readMs < 0 ? 0 : @cast<i64>(self._readMs)
+      var limit: [2]i64 = { ms / 1000, ms % 1000 * 1000 }
+      if (unsafe { setsockopt(self._fd, SOL_SOCKET, SO_RCVTIMEO, @cast<*const void>(&limit), 16) } != 0) return false
+        self._kernelMs = self._readMs
+      return true
+    } else {
+      return false
+    }
+  }
+
+  // Receive without sleeping. The result and errno are those of recv.
+  fn readNow(self: &mut Self, buf: []u8) -> i64 {
+    var n = unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, NO_WAIT) }
+    if (n < 0 && self._readMs != 0 && unsafe { fs.errno() } == os.EAGAIN && self._linger.next()) {
+      for (var i: usize = 0; i < LINGER_TRIES && n < 0 && unsafe { fs.errno() } == os.EAGAIN; i++) {
+        var resume = fs.monotonicNowNs() + LINGER_PAUSE_NS
+        while (fs.monotonicNowNs() < resume) {}
+        n = unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, NO_WAIT) }
+      }
+      self._linger.record(n >= 0)
+    }
+    self._linger.bulk = n >= BULK
+    return n
+  }
+
+  fn readWithin(self: &mut Self, buf: []u8, budget: &mut Budget) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (buf.len == 0) return .Ok(0)
+      while (true) {
+      var n = self.readNow(buf)
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, budget)
+    }
+  }
+
+  // Wait inside recv. Ok(None) means that a signal arrived first. The caller
+  // starts the budget beforehand and continues with readWithin.
+  fn readBlocking(self: &mut Self, buf: []u8, flags: i32) -> Result<Option<usize>, NetError> {
+    var asleep = !self._linger.bulk || flags != 0
+    while (true) {
+      var n = asleep ? unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, flags) } : self.readNow(buf)
+      if (asleep) self._linger.bulk = n >= BULK
+        if (n >= 0) return .Ok(.Some(@cast<usize>(n)))
+        var err = unsafe { fs.errno() }
+      if (err == os.EINTR) return .Ok(.None)
+        if (err != os.EAGAIN && err != os.EWOULDBLOCK) return .Err(failure(err))
+        if (asleep) return .Err(.Timeout)
+        asleep = true
+    }
+  }
+
+  fn writeWithin(self: &mut Self, data: &[u8], flags: i32, budget: &mut Budget) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (data.len == 0) return .Ok(0)
+    // The next read waits for an answer instead of more of the same data.
+      self._linger.bulk = false
+    while (true) {
+      var n = unsafe {
+        send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL | NO_WAIT | flags)
+      }
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, budget)
+    }
+  }
+
+  fn gatherWithin(self: &mut Self, parts: &[&[u8]], budget: &mut Budget) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      var first: usize = 0
+    while (first < parts.len && parts[first].len == 0) first++
+      if (first == parts.len) return .Ok(0)
+      if (first + 1 == parts.len) return self.writeWithin(parts[first], 0, budget)
+      static if (Target.os == TargetOs.Windows) {
+      // Winsock takes other buffer descriptors, so join small parts instead.
+      if (parts[first].len >= JOIN_LIMIT) return self.writeWithin(parts[first], 0, budget)
+        var joined: [JOIN_LIMIT]u8 = {}
+      var used: usize = 0
+      for (var i = first; i < parts.len && used < JOIN_LIMIT; i++) {
+        var part = parts[i]
+        var n = part.len < JOIN_LIMIT - used ? part.len : JOIN_LIMIT - used
+        for (var j: usize = 0; j < n; j++) joined[used + j] = part[j]
+          used += n
+      }
+      return self.writeWithin(joined[..used], 0, budget)
+    } else {
+      var count = parts.len - first
+      if (count > MAX_PARTS) count = MAX_PARTS
+        self._linger.bulk = false
+      var msg: Message = {}
+      // A slice has the layout of struct iovec. sendmsg only reads through it.
+      static assert(Type.sizeOf<&[u8]>() == Type.sizeOf<IoVec>())
+      msg.iov = unsafe { @cast<*IoVec>(parts.ptr) + first }
+      msg.vecLen = @cast<usize>(count)
+      while (true) {
+        var n = unsafe { sendmsg(self._fd, &msg, MSG_NOSIGNAL | NO_WAIT) }
+        if (n >= 0) return .Ok(@cast<usize>(n))
+          _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, budget)
+      }
+    }
+  }
+
+  pub fn read(self: &mut Self, buf: []u8) -> Result<usize, NetError> {
+    var budget = self.readBudget()
+    return self.readPart(buf, &mut budget)
+  }
+
+  /// The time that one read or one series of readPart calls may take.
+  pub fn readBudget(self: &Self) -> Budget { return Budget.new(self._readMs) }
+
+  /// Like read, for an operation that needs several reads. They share the
+  /// budget. Its clock may still stand if they never had to wait. Asking for
+  /// the remaining time starts it.
+  pub fn readPart(self: &mut Self, buf: []u8, budget: &mut Budget) -> Result<usize, NetError> {
+    // The kernel always waits for the full timeout, so only the first wait suits it.
+    if (budget.until == 0 && self._fd >= 0 && buf.len != 0 && self.kernelWaits()) {
+      budget.start()
+      match try self.readBlocking(buf, 0) {
+        .Some(n) => { return .Ok(n) },
+        .None => {},
+      }
+    }
+    return self.readWithin(buf, budget)
+  }
+
+  pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, NetError> {
+    var budget = Budget.new(self._writeMs)
+    return self.writeWithin(data, 0, &mut budget)
+  }
+
+  /// Read what has arrived without waiting, whatever the timeout is.
+  /// None means that the caller has to wait until the stream is readable.
+  pub fn tryRead(self: &mut Self, buf: []u8) -> Result<Option<usize>, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (buf.len == 0) return .Ok(.Some(0))
+      while (true) {
+      var n = unsafe { recv(self._fd, @cast<*void>(buf.ptr), buf.len, NO_WAIT) }
+      if (n >= 0) return .Ok(.Some(@cast<usize>(n)))
+        if (try wouldBlock(unsafe { fs.errno() })) return .Ok(.None)
+    }
+  }
+
+  fn writeNow(self: &mut Self, data: &[u8], flags: i32) -> Result<Option<usize>, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      if (data.len == 0) return .Ok(.Some(0))
+      while (true) {
+      var n = unsafe {
+        send(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL | NO_WAIT | flags)
+      }
+      if (n >= 0) return .Ok(.Some(@cast<usize>(n)))
+        if (try wouldBlock(unsafe { fs.errno() })) return .Ok(.None)
+    }
+  }
+
+  /// Write what the socket has room for without waiting, whatever the timeout
+  /// is. None means that the caller has to wait until the stream is writable.
+  pub fn tryWrite(self: &mut Self, data: &[u8]) -> Result<Option<usize>, NetError> {
+    return self.writeNow(data, 0)
+  }
+
+  /// tryWrite for a piece that another write follows at once, like writeAllMore.
+  pub fn tryWriteMore(self: &mut Self, data: &[u8]) -> Result<Option<usize>, NetError> {
+    return self.writeNow(data, HOLD)
+  }
+
+  /// Write a prefix of the concatenated parts with one system call and
+  /// return its length. Zero means that every part is empty.
+  pub fn writeVectored(self: &mut Self, parts: &[&[u8]]) -> Result<usize, NetError> {
+    var budget = Budget.new(self._writeMs)
+    return self.gatherWithin(parts, &mut budget)
+  }
+
+  pub fn readExact(self: &mut Self, buf: []u8) -> Result<bool, NetError> {
+    var budget = Budget.new(self._readMs)
+    var off: usize = 0
+    static if (Target.os == TargetOs.Linux) {
+      if (self._fd >= 0 && buf.len != 0 && self.kernelWaits()) {
+        budget.start()
+        match try self.readBlocking(buf, MSG_WAITALL) {
+          .Some(n) => {
+            if (n == 0) return .Err(.Closed)
+              off = n
+          },
+          .None => {},
+        }
+      }
+    }
+    while (off < buf.len) {
+      var n = try self.readWithin(buf[off..], &mut budget)
+      if (n == 0) return .Err(.Closed)
+        off = off + n
+    }
+    return .Ok(true)
+  }
+
+  fn writeWhole(self: &mut Self, data: &[u8], flags: i32) -> Result<bool, NetError> {
+    var budget = Budget.new(self._writeMs)
+    var off: usize = 0
+    while (off < data.len) {
+      var n = try self.writeWithin(data[off..], flags, &mut budget)
+      if (n == 0) return .Err(.Closed)
+        off = off + n
+    }
+    return .Ok(true)
+  }
+
+  pub fn writeAll(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+    return self.writeWhole(data, 0)
+  }
+
+  /// writeAll for a piece that another write follows at once. Linux may hold
+  /// a partly filled packet back for the next piece, for up to 200 ms.
+  pub fn writeAllMore(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+    return self.writeWhole(data, HOLD)
+  }
+
+  /// Write every part in order, in one system call when the socket has room.
+  pub fn writeAllVectored(self: &mut Self, parts: &[&[u8]]) -> Result<bool, NetError> {
+    var budget = Budget.new(self._writeMs)
+    var index: usize = 0
+    var off: usize = 0
+    while (true) {
+      while (index < parts.len && off >= parts[index].len) {
+        off -= parts[index].len
+        index++
+      }
+      if (index == parts.len) return .Ok(true)
+      // A part that was cut short is finished alone before gathering resumes.
+        var n = try (off == 0
+        ? self.gatherWithin(parts[index..], &mut budget)
+        : self.writeWithin(parts[index][off..], 0, &mut budget))
+      if (n == 0) return .Err(.Closed)
+        off += n
+    }
+  }
+}
+
+fn ioError(err: NetError) -> IoError {
+  if (err == NetError.Timeout) return .TimedOut
+    if (err == NetError.Closed) return .BrokenPipe
+    return .SystemError
+}
+
+impl Reader for TcpStream {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    return match self.read(buf) {
+      .Ok(n) => .Ok(n),
+      .Err(e) => .Err(ioError(e)),
+    }
+  }
+}
+
+impl Writer for TcpStream {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    return match self.write(data) {
+      .Ok(n) => .Ok(n),
+      .Err(e) => .Err(ioError(e)),
+    }
+  }
+
+  fn flush(self: &mut Self) -> Result<bool, IoError> {
+    if (self._fd < 0) return .Err(.InvalidFd)
+      return .Ok(true)
+  }
+}
+
+pub owned struct TcpListener {
+  _fd: i32,
+}
+
+unsafe impl Send for TcpListener {}
+
+impl Drop for TcpListener {
+  fn drop(self: &mut Self) { self.close() }
+}
+
+impl TcpListener {
+  pub fn bind(ep: Endpoint, backlog: i32) -> Result<Self, NetError> {
+    return Self.open(ep, backlog, 0)
+  }
+
+  // Opt in before each bind, including the first one, so a server can
+  // restart while connections from its previous run remain in TIME_WAIT.
+  pub fn bindReusable(ep: Endpoint, backlog: i32) -> Result<Self, NetError> {
+    return Self.open(ep, backlog, SO_REUSEADDR)
+  }
+
+  /// Allow several listeners of this user on one port. Linux spreads incoming
+  /// connections over them. Every listener on the port must be bound this way.
+  pub fn bindShared(ep: Endpoint, backlog: i32) -> Result<Self, NetError> {
+    static if (Target.os == TargetOs.Windows) {
+      return .Err(.BindFailed)
+    } else {
+      return Self.open(ep, backlog, SO_REUSEPORT)
+    }
+  }
+
+  fn open(ep: Endpoint, backlog: i32, reuse: i32) -> Result<Self, NetError> {
+    var fd = try bindSocket(ep, STREAM, reuse)
+    if (unsafe { listen(fd, backlog > 0 ? backlog : 128) } != 0) {
+      closeFd(&mut fd)
+      return .Err(.ListenFailed)
+    }
+    var listener: TcpListener = { fd }
+    return .Ok(listener)
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd) }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false) }
+
+  fn acceptWithin(self: &Self, timeoutMs: i32) -> Result<TcpStream, NetError> {
+    observe.mark(observe.TAINT_IO)
+    if (self._fd < 0) return .Err(.Closed)
+      var budget = Budget.new(timeoutMs)
+    while (true) {
+      var fd: i32 = -1
+      static if (Target.os == TargetOs.Linux) {
+        fd = unsafe { accept4(self._fd, nullptr, nullptr, SOCK_FLAGS) }
+      } else {
+        fd = unsafe { accept(self._fd, nullptr, nullptr) }
+      }
+      if (fd >= 0) {
+        if (!configure(fd)) {
+          closeFd(&mut fd)
+          return .Err(.AcceptFailed)
+        }
+        // Linux copies the option from the listening socket.
+        static if (Target.os != TargetOs.Linux) { _ = setNoDelay(fd, true) }
+        var stream: TcpStream = { fd, -1, -1, -1, false, Linger.new() }
+        return .Ok(stream)
+      }
+      _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, &mut budget)
+    }
+  }
+
+  pub fn accept(self: &Self) -> Result<TcpStream, NetError> {
+    return self.acceptWithin(-1)
+  }
+
+  pub fn acceptTimeoutMs(self: &Self, timeoutMs: i32) -> Result<Option<TcpStream>, NetError> {
+    return match self.acceptWithin(timeoutMs) {
+      .Ok(stream) => .Ok(.Some(stream)),
+      .Err(e) => {
+        if (e == NetError.Timeout) return .Ok(.None)
+          return .Err(e)
+      },
+    }
+  }
+}
+
+pub struct Datagram {
+  pub from: Endpoint,
+  pub len: usize,
+}
+
+pub owned struct UdpSocket {
+  _fd: i32,
+  _readMs: i32,
+  _writeMs: i32,
+}
+
+unsafe impl Send for UdpSocket {}
+
+impl Drop for UdpSocket {
+  fn drop(self: &mut Self) { self.close() }
+}
+
+impl UdpSocket {
+  pub fn bind(ep: Endpoint) -> Result<Self, NetError> {
+    var fd = try bindSocket(ep, DGRAM, 0)
+    var udp: UdpSocket = { fd, -1, -1 }
+    return .Ok(udp)
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd) }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false) }
+  pub fn setReadTimeoutMs(self: &mut Self, ms: i32) { self._readMs = ms }
+  pub fn setWriteTimeoutMs(self: &mut Self, ms: i32) { self._writeMs = ms }
+
+  pub fn sendTo(self: &mut Self, ep: Endpoint, data: &[u8]) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      var addr = SockAddr.from(ep)
+    var budget = Budget.new(self._writeMs)
+    while (true) {
+      var n = unsafe {
+        sendto(self._fd, @cast<*const void>(data.ptr), data.len, MSG_NOSIGNAL, @cast<*const void>(&addr), addr.len())
+      }
+      if (n >= 0) return .Ok(@cast<usize>(n))
+        _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, &mut budget)
+    }
+  }
+
+  pub fn receiveFrom(self: &mut Self, buf: []u8) -> Result<Datagram, NetError> {
+    if (self._fd < 0) return .Err(.Closed)
+      var addr: SockAddr = {}
+    var iov: IoVec = { @cast<*void>(buf.ptr), buf.len }
+    var budget = Budget.new(self._readMs)
+    while (true) {
+      var msg: Message = {}
+      msg.name = @cast<*void>(&mut addr)
+      msg.nameLen = @cast<u32>(Type.sizeOf<SockAddr>())
+      msg.iov = &mut iov
+      msg.vecLen = 1
+      var n = unsafe { recvmsg(self._fd, &mut msg, 0) }
+      if (n >= 0) {
+        if ((msg.flags & MSG_TRUNC) != 0) return .Err(.Truncated)
+          var ep = try addr.endpoint(msg.nameLen)
+        var packet: Datagram = { ep, @cast<usize>(n) }
+        return .Ok(packet)
+      }
+      _ = try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, &mut budget)
+    }
+  }
+}
+
+test "TCP loopback, timeout, half close and idempotent close" {
+  var listener = expectOk(TcpListener.bind(Endpoint.loopback(0), 1))
+  var ep = expectOk(listener.localAddress())
+  expectTrue(ep.port != 0)
+  expectNone(expectOk(listener.acceptTimeoutMs(0)))
+  var client = expectOk(TcpStream.connectTimeoutMs(ep, 2000))
+  var server = expectSome(expectOk(listener.acceptTimeoutMs(2000)))
+  var peer = expectOk(server.peerAddress())
+  var source = expectOk(client.localAddress())
+  expectEqual(peer.port, source.port)
+  var buf: [16]u8 = {}
+  server.setReadTimeoutMs(10)
+  expectEqual(expectErr(server.read(buf[..])), NetError.Timeout)
+  server.setReadTimeoutMs(2000)
+  client.setWriteTimeoutMs(2000)
+  _ = expectOk(client.writeAll("hello"))
+  _ = expectOk(client.shutdownWrite())
+  _ = expectOk(server.readExact(buf[..5]))
+  var s: str = { .ptr = &buf[0], .len = 5 }
+  expectStrEq(s, "hello", "TCP data")
+  expectEqual(expectOk(server.read(buf[..])), 0usize)
+  client.close()
+  client.close()
+  expectEqual(expectErr(client.read(buf[..])), NetError.Closed)
+}
+
+test "Kernel timeouts bound whole reads and gathered writes keep part order" {
+  var listener = expectOk(TcpListener.bind(Endpoint.loopback(0), 1))
+  var client = expectOk(TcpStream.connectTimeoutMs(expectOk(listener.localAddress()), 2000))
+  var server = expectSome(expectOk(listener.acceptTimeoutMs(2000)))
+  var fds: [2]i32 = { client.fd(), server.fd() }
+  for (var i: usize = 0; i < 2; i++) {
+    var on: i32 = 0
+    var len: u32 = 4
+    expectEqual(unsafe { getsockopt(fds[i], IPPROTO_TCP, TCP_NODELAY, @cast<*void>(&mut on), &mut len) }, 0)
+    expectTrue(on != 0)
+  }
+  expectTrue(server.useKernelTimeouts() == (Target.os == TargetOs.Linux))
+  var buf: [16]u8 = {}
+  server.setReadTimeoutMs(0)
+  expectEqual(expectErr(server.read(buf[..])), NetError.Timeout)
+  server.setReadTimeoutMs(10)
+  expectEqual(expectErr(server.read(buf[..])), NetError.Timeout)
+  var parts: [5]&[u8] = { "", "ab", "", "cde", "" }
+  expectEqual(expectOk(client.writeVectored(parts[..])), 5usize)
+  expectEqual(expectOk(client.writeVectored(parts[..1])), 0usize)
+  // A partial read does not renew the budget, and leaves the prefix behind.
+  var started = os.monotonicNowMs()
+  server.setReadTimeoutMs(30)
+  expectEqual(expectErr(server.readExact(buf[..6])), NetError.Timeout)
+  expectTrue(os.monotonicNowMs() - started >= 29)
+  var s: str = { .ptr = &buf[0], .len = 5 }
+  expectStrEq(s, "abcde", "gathered data")
+  _ = expectOk(client.writeAllVectored(parts[..]))
+  _ = expectOk(client.shutdownWrite())
+  server.setReadTimeoutMs(2000)
+  _ = expectOk(server.readExact(buf[..5]))
+  expectEqual(expectOk(server.read(buf[..])), 0usize)
+}
+
+test "Reusable TCP listener can restart after closing an accepted connection" {
+  var listener = expectOk(TcpListener.bindReusable(Endpoint.loopback(0), 1))
+  var ep = expectOk(listener.localAddress())
+  var client = expectOk(TcpStream.connectTimeoutMs(ep, 2000))
+  var server = expectSome(expectOk(listener.acceptTimeoutMs(2000)))
+  server.close()
+  var buf: [1]u8 = {}
+  client.setReadTimeoutMs(2000)
+  expectEqual(expectOk(client.read(buf[..])), 0usize)
+  client.close()
+  listener.close()
+  var restarted = expectOk(TcpListener.bindReusable(ep, 1))
+  expectEqual(expectOk(restarted.localAddress()).port, ep.port)
+}
+
+test "UDP preserves message boundaries, empty datagrams and source ports" {
+  var sender = expectOk(UdpSocket.bind(Endpoint.loopback(0)))
+  var receiver = expectOk(UdpSocket.bind(Endpoint.loopback(0)))
+  receiver.setReadTimeoutMs(2000)
+  var ep = expectOk(receiver.localAddress())
+  var src = expectOk(sender.localAddress())
+  var buf: [8]u8 = {}
+  _ = expectOk(sender.sendTo(ep, "too long!"))
+  _ = expectOk(sender.sendTo(ep, ""))
+  _ = expectOk(sender.sendTo(ep, "ping"))
+  expectEqual(expectErr(receiver.receiveFrom(buf[..])), NetError.Truncated)
+  var first = expectOk(receiver.receiveFrom(buf[..]))
+  expectEqual(first.len, 0usize)
+  var second = expectOk(receiver.receiveFrom(buf[..]))
+  expectEqual(second.len, 4usize)
+  expectEqual(second.from.port, src.port)
+  var s: str = { .ptr = &buf[0], .len = second.len }
+  expectStrEq(s, "ping", "UDP data")
+}

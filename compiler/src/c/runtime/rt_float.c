@@ -28,6 +28,8 @@ __extension__ typedef unsigned __int128 silk_u128;
 
 #if defined(__SIZEOF_FLOAT128__)
 __extension__ typedef __float128 silk_f128;
+#elif defined(__aarch64__)
+typedef _Float128 silk_f128;
 #elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
 typedef long double silk_f128;
 #else
@@ -234,11 +236,30 @@ static u256_p u128_mul_wide(u128_p a, u128_p b) {
   return out;
 }
 
+/* The C ABIs below pass a binary16 number in a register for floating-point numbers. */
+#if defined(__x86_64__) && !defined(_WIN32) || defined(__aarch64__)
+typedef _Float16 silk_f16;
+#else
+typedef uint16_t silk_f16;
+#endif
+
+static uint16_t f16_to_bits(silk_f16 x) {
+  union { silk_f16 f; uint16_t u; } v;
+  v.f = x;
+  return v.u;
+}
+
+static silk_f16 bits_to_f16(uint16_t u) {
+  union { uint16_t u; silk_f16 f; } v;
+  v.u = u;
+  return v.f;
+}
+
 /* ============================================================================
  * 1. IEEE-754 binary16 (half precision: 1-5-10, bias 15)
  * ============================================================================ */
 
-float SILK_RT_PREFIX(__extendhfsf2)(uint16_t a) {
+static float half_bits_to_f32(uint16_t a) {
   uint32_t sign = (uint32_t)(a >> 15) << 31;
   uint32_t exp = (uint32_t)((a >> 10) & 0x1Fu);
   uint32_t frac = (uint32_t)(a & 0x3FFu);
@@ -264,7 +285,7 @@ float SILK_RT_PREFIX(__extendhfsf2)(uint16_t a) {
   return u32_to_f32(sign | (f_exp << 23) | (frac << 13));
 }
 
-uint16_t SILK_RT_PREFIX(__truncsfhf2)(float a) {
+static uint16_t f32_to_half_bits(float a) {
   uint32_t u = f32_to_u32(a);
   uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
   uint32_t exp = (u >> 23) & 0xFFu;
@@ -314,7 +335,7 @@ uint16_t SILK_RT_PREFIX(__truncsfhf2)(float a) {
   return (uint16_t)(sign | (uint16_t)top);
 }
 
-uint16_t SILK_RT_PREFIX(__truncdfhf2)(double a) {
+static uint16_t f64_to_half_bits(double a) {
   uint64_t u = f64_to_u64(a);
   uint16_t sign = (uint16_t)((u >> 48) & 0x8000u);
   uint32_t exp = (uint32_t)((u >> 52) & 0x7FFu);
@@ -362,6 +383,18 @@ uint16_t SILK_RT_PREFIX(__truncdfhf2)(double a) {
     top++;
   }
   return (uint16_t)(sign | (uint16_t)top);
+}
+
+float SILK_RT_PREFIX(__extendhfsf2)(silk_f16 a) {
+  return half_bits_to_f32(f16_to_bits(a));
+}
+
+silk_f16 SILK_RT_PREFIX(__truncsfhf2)(float a) {
+  return bits_to_f16(f32_to_half_bits(a));
+}
+
+silk_f16 SILK_RT_PREFIX(__truncdfhf2)(double a) {
+  return bits_to_f16(f64_to_half_bits(a));
 }
 
 /* ============================================================================

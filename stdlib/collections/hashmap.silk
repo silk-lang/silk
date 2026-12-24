@@ -1,0 +1,480 @@
+// Open-addressed generic hash map backed by AllocRef with Drop cleanup (`std.collections.hashmap`).
+import std.mem.layout { AllocError, Layout }
+import std.mem.allocator { AllocRef }
+import std.hash.key { hashKey, eqKey }
+
+/// An occupied slot's state has its top bit set and holds seven bits of the hash. Those are not
+/// the bits that select the slot, so a probe rarely looks at the key of another entry.
+pub const SLOT_EMPTY: u8 = 0
+pub const SLOT_TOMBSTONE: u8 = 1
+pub const SLOT_OCCUPIED: u8 = 0x80
+
+pub inline fn occupiedState(hash: u64) -> u8 {
+  return SLOT_OCCUPIED | @cast<u8>(hash >> 57)
+}
+
+pub inline fn sameKey<K>(a: &K, b: &K) -> bool {
+  static if (Type.isInt<K>()) { return *a == *b }
+  else { return eqKey(a, b) }
+}
+
+// Keep allocation, overflow checks and partial-failure cleanup independent
+// of the concrete key and value types. Migration specializes only on column widths.
+pub struct RawTable {
+  pub states: *u8,
+  pub hashes: *u64,
+  pub keys: *void,
+  pub vals: *void,
+}
+
+// A nonempty table always has an empty slot to terminate a probe.
+// Rehash requires capacity greater than length. Insertion counts both
+// entries and tombstones before growing, and removal leaves a tombstone.
+pub struct MapStorage {
+  alloc: AllocRef,
+  table: RawTable,
+  len: usize,
+  tombstones: usize,
+  cap: usize,
+}
+
+// Only the typed map owns the columns. The shared storage helpers
+// preserve their layouts and never drop individual keys or values.
+pub owned struct HashMap<K, V> {
+  _storage: MapStorage,
+}
+
+unsafe impl<K: Send, V: Send> Send for HashMap<K, V> {}
+unsafe impl<K: Sync, V: Sync> Sync for HashMap<K, V> {}
+
+impl<K, V> Drop for HashMap<K, V> {
+  fn drop(self: &mut Self) {
+    if (self._storage.cap == 0 || self._storage.table.states == nullptr) return
+      static if (Type.hasDrop<K>() || Type.hasDrop<V>()) {
+      for (var i: usize = 0; i < self._storage.cap; i++) {
+        if (unsafe { *(self._storage.table.states + i) } >= SLOT_OCCUPIED) {
+          static if (Type.hasDrop<K>()) {
+            unsafe { @dropInPlace<K>(@cast<*K>(self._storage.table.keys) + i) }
+          }
+          static if (Type.hasDrop<V>()) {
+            unsafe { @dropInPlace<V>(@cast<*V>(self._storage.table.vals) + i) }
+          }
+        }
+      }
+    }
+    unsafe {
+      releaseStorage(&mut self._storage, { Type.sizeOf<K>(), Type.alignOf<K>() },
+        { Type.sizeOf<V>(), Type.alignOf<V>() })
+    }
+  }
+}
+
+fn allocColumn(a: AllocRef, cap: usize, element: Layout) -> Result<*void, AllocError> {
+  var align = (element.align == 0) ? 1usize : element.align
+  // Match allocRawArray's aligned sentinel for zero-sized types.
+  if (element.size == 0) return .Ok(unsafe { @cast<*void>(align) })
+  var bytes: usize = 0
+  if (@mulOverflow(cap, element.size, &mut bytes)) return .Err(.Overflow)
+    return a.alloc({ .size = bytes, .align = align })
+}
+
+unsafe fn freeColumn(a: AllocRef, ptr: *void, cap: usize, element: Layout) {
+  if (element.size == 0) return
+    var bytes: usize = 0
+  if (@mulOverflow(cap, element.size, &mut bytes)) return
+    a.free(ptr, { .size = bytes, .align = (element.align == 0) ? 1usize : element.align })
+}
+
+/// The caller must pass a nonzero capacity and the actual element layouts.
+/// On success the uninitialized key and value columns belong to the caller.
+pub unsafe fn allocateTable(a: AllocRef, cap: usize, key: Layout, val: Layout) -> Result<RawTable, AllocError> {
+  // There is exactly one byte per state. Hashes use the same checked
+  // layout arithmetic and cleanup as the key and value columns.
+  var stateLayout: Layout = { cap, Type.alignOf<u8>() }
+  var hashLayout: Layout = { Type.sizeOf<u64>(), Type.alignOf<u64>() }
+  var states = try a.allocZeroed(stateLayout)
+  var hashes = match allocColumn(a, cap, hashLayout) {
+    .Ok(p) => p,
+    .Err(e) => {
+      unsafe { a.free(states, stateLayout) }
+      return .Err(e)
+    },
+  }
+  var keys = match allocColumn(a, cap, key) {
+    .Ok(p) => p,
+    .Err(e) => {
+      unsafe {
+        a.free(states, stateLayout)
+        freeColumn(a, hashes, cap, hashLayout)
+      }
+      return .Err(e)
+    },
+  }
+  var vals = match allocColumn(a, cap, val) {
+    .Ok(p) => p,
+    .Err(e) => {
+      unsafe {
+        a.free(states, stateLayout)
+        freeColumn(a, hashes, cap, hashLayout)
+        freeColumn(a, keys, cap, key)
+      }
+      return .Err(e)
+    },
+  }
+  return .Ok(RawTable { @cast<*u8>(states), @cast<*u64>(hashes), keys, vals })
+}
+
+/// All entries must already be moved or dropped. Pass the original allocator,
+/// capacity, column pointers and element layouts from allocateTable.
+pub unsafe fn releaseTable(a: AllocRef, cap: usize, states: *u8, hashes: *u64, keys: *void, vals: *void,
+  key: Layout, val: Layout) {
+  a.free(@cast<*void>(states), { cap, Type.alignOf<u8>() })
+  freeColumn(a, @cast<*void>(hashes), cap, { Type.sizeOf<u64>(), Type.alignOf<u64>() })
+  freeColumn(a, keys, cap, key)
+  freeColumn(a, vals, cap, val)
+}
+
+/// Transfer occupied slots using byte copies at constant strides.
+/// The source must be a valid table of capacity cap, and the destination
+/// an empty table of power-of-two capacity mask + 1 with room to spare.
+/// K and V must have the byte widths of the respective columns. After
+/// transfer the old entries must not be read or dropped.
+pub unsafe fn migrateEntries<K, V>(old: RawTable, cap: usize, table: RawTable, mask: usize) {
+  for (var i: usize = 0; i < cap; i++) {
+    const state = *(old.states + i)
+    if (state < SLOT_OCCUPIED) { continue }
+    const h = *(old.hashes + i)
+    var slot = @cast<usize>(h) & mask
+    while (*(table.states + slot) != SLOT_EMPTY) {
+      slot = (slot + 1) & mask
+    }
+    *(table.states + slot) = state
+    *(table.hashes + slot) = h
+    static if (Type.sizeOf<K>() > 0) {
+      _ = @memcpy(@cast<*K>(table.keys) + slot, @cast<*K>(old.keys) + i, Type.sizeOf<K>())
+    }
+    static if (Type.sizeOf<V>() > 0) {
+      _ = @memcpy(@cast<*V>(table.vals) + slot, @cast<*V>(old.vals) + i, Type.sizeOf<V>())
+    }
+  }
+}
+
+/// The storage must hold a live allocation of the given layouts and
+/// the caller must have dropped all occupied elements.
+pub unsafe fn releaseStorage(h: &mut MapStorage, key: Layout, val: Layout) {
+  releaseTable(h.alloc, h.cap, h.table.states, h.table.hashes, h.table.keys, h.table.vals, key, val)
+  h.table = RawTable { nullptr, nullptr, nullptr, nullptr }
+  h.len = 0
+  h.tombstones = 0
+  h.cap = 0
+}
+
+/// Supply a valid table or an empty header and the original element layouts.
+/// The callback must move each occupied entry once without freeing either table.
+/// A failed resize leaves all columns and counts unchanged.
+pub unsafe fn resizeStorage(h: &mut MapStorage, newCap: usize, key: Layout, val: Layout,
+  moveEntries: *unsafe fn(RawTable, usize, RawTable, usize)) -> Result<bool, AllocError> {
+  // Linear probing uses a mask and requires at least one empty slot.
+  if (newCap <= h.len || (newCap & (newCap - 1)) != 0) {
+    return .Err(AllocError.InvalidLayout)
+  }
+  var table = try allocateTable(h.alloc, newCap, key, val)
+  if (h.cap > 0 && h.table.states != nullptr) {
+    const old = h.table
+    moveEntries(old, h.cap, table, newCap - 1)
+    releaseTable(h.alloc, h.cap, old.states, old.hashes, old.keys, old.vals, key, val)
+  }
+  h.table = table
+  h.cap = newCap
+  h.tombstones = 0
+  return .Ok(true)
+}
+
+/// Replace a table, leaving it intact on failure. Supply its allocator,
+/// capacity, live count and column layouts. The migration callback must
+/// move every occupied slot exactly once without freeing either table.
+pub unsafe fn resizeTable(a: AllocRef, old: RawTable, cap: usize, len: usize, newCap: usize,
+  key: Layout, val: Layout, moveEntries: *unsafe fn(RawTable, usize, RawTable, usize)) -> Result<RawTable, AllocError> {
+  var h = MapStorage { a, old, len, 0, cap }
+  try resizeStorage(&mut h, newCap, key, val, moveEntries)
+  return .Ok(h.table)
+}
+
+pub fn nextPow2AtLeast(n: usize) -> Option<usize> {
+  var p: usize = 16
+  while (p < n) {
+    var doubled: usize = 0
+    if (@mulOverflow(p, 2usize, &mut doubled)) {
+      return .None
+    }
+    p = doubled
+  }
+  return .Some(p)
+}
+
+/// Return zero if no rehash is needed. A request to compact tombstones
+/// reuses the current capacity. The policy is independent of K and V.
+pub fn capacityFor(cap: usize, len: usize, tombstones: usize, additional: usize) -> Result<usize, AllocError> {
+  if (additional == 0) return .Ok(0)
+    var needed: usize = 0
+  if (@addOverflow(len, additional, &mut needed)) {
+    return .Err(AllocError.Overflow)
+  }
+  // Rebuild at 70% occupancy, including tombstones. Round the threshold up.
+  var limit = (cap / 10) * 7 + ((cap % 10) * 7 + 9) / 10
+  if (needed < limit && tombstones < limit - needed) return .Ok(0)
+    if (needed < cap / 2) {
+    return .Ok(cap)
+  }
+  var doubled: usize = 0
+  if (@mulOverflow(needed, @cast<usize>(2), &mut doubled)) {
+    return .Err(AllocError.Overflow)
+  }
+  var target = match nextPow2AtLeast(doubled) {
+    .Some(c) => c,
+    .None => { return .Err(AllocError.Overflow) },
+  }
+  return .Ok(target)
+}
+
+impl<K, V> HashMap<K, V> {
+  pub fn new(a: AllocRef) -> Self {
+    return HashMap<K, V> { ._storage = { a, { nullptr, nullptr, nullptr, nullptr }, 0, 0, 0 } }
+  }
+
+  pub fn withCapacity(a: AllocRef, cap: usize) -> Result<Self, AllocError> {
+    var m = HashMap<K, V>.new(a)
+    try m.reserve(cap)
+    return .Ok(m)
+  }
+
+  pub fn len(self: &Self) -> usize {
+    return self._storage.len
+  }
+
+  pub fn cap(self: &Self) -> usize {
+    return self._storage.cap
+  }
+
+  pub fn isEmpty(self: &Self) -> bool {
+    return self._storage.len == 0
+  }
+
+  pub fn rehash(self: &mut Self, newCap: usize) -> Result<bool, AllocError> {
+    // Equal widths can share a migration loop. Only allocation and
+    // release need the actual alignments. Zero-sized columns stay untouched.
+    var moveEntries: *unsafe fn(RawTable, usize, RawTable, usize) = migrateEntries < [Type.sizeOf<K>()]u8, [Type.sizeOf<V>()]u8 >
+    return unsafe {
+      resizeStorage(&mut self._storage, newCap,
+        { Type.sizeOf<K>(), Type.alignOf<K>() }, { Type.sizeOf<V>(), Type.alignOf<V>() }, moveEntries)
+    }
+  }
+
+  /// Ensure room for additional distinct keys. Rehashing invalidates slot indices.
+  pub fn reserve(self: &mut Self, additional: usize) -> Result<bool, AllocError> {
+    var target = try capacityFor(self._storage.cap, self._storage.len, self._storage.tombstones, additional)
+    if (target == 0) return .Ok(true)
+      return self.rehash(target)
+  }
+
+  pub fn ensureSpace(self: &mut Self) -> Result<bool, AllocError> {
+    return self.reserve(1)
+  }
+
+  /// The occupied slot for a key, if present.
+  pub fn lookupSlot(self: &Self, key: &K) -> Option<usize> {
+    if (self._storage.len == 0) return .None
+      const h = hashKey(key)
+    const wanted = occupiedState(h)
+    const mask = self._storage.cap - 1
+    const states = self._storage.table.states
+    var idx = @cast<usize>(h) & mask
+    while (true) {
+      const state = unsafe { *(states + idx) }
+      if (state == wanted && sameKey(unsafe { &*(@cast<*K>(self._storage.table.keys) + idx) }, key)) return .Some(idx)
+        if (state == SLOT_EMPTY) return .None
+        idx = (idx + 1) & mask
+    }
+  }
+
+  pub fn contains(self: &Self, key: &K) -> bool {
+    return match self.lookupSlot(key) {
+      .Some(_) => true,
+      .None => false,
+    }
+  }
+
+  pub fn get(self: &Self, key: &K) -> Option<&V> {
+    // Return a borrowed value directly from the probe, avoiding a
+    // separate optional slot index and its tag on an unoptimized build.
+    if (self._storage.len == 0) return .None
+      const h = hashKey(key)
+    const wanted = occupiedState(h)
+    const mask = self._storage.cap - 1
+    const states = self._storage.table.states
+    var idx = @cast<usize>(h) & mask
+    while (true) {
+      const state = unsafe { *(states + idx) }
+      if (state == wanted && sameKey(unsafe { &*(@cast<*K>(self._storage.table.keys) + idx) }, key)) {
+        return .Some(unsafe { &*(@cast<*V>(self._storage.table.vals) + idx) })
+      }
+      if (state == SLOT_EMPTY) return .None
+        idx = (idx + 1) & mask
+    }
+  }
+
+  pub fn getMut(self: &mut Self, key: &K) -> Option<&mut V> {
+    return match self.lookupSlot(key) {
+      .Some(idx) => .Some(unsafe { &mut *(@cast<*V>(self._storage.table.vals) + idx) }),
+      .None => .None,
+    }
+  }
+
+  pub fn insert(self: &mut Self, key: K, val: V) -> Result<Option<V>, AllocError> {
+    var newCap = try capacityFor(self._storage.cap, self._storage.len, self._storage.tombstones, 1)
+    if (newCap != 0) try self.rehash(newCap)
+    // A zero-sized value with Drop moves into the occupied slot without a
+    // byte store. Clear the temporary tag so only the slot owns the drop.
+      var h = hashKey(&key)
+    const wanted = occupiedState(h)
+    var mask = self._storage.cap - 1
+    var idx = (@cast<usize>(h)) & mask
+    // Every valid index is strictly below capacity.
+    var firstTomb = self._storage.cap
+    var st = unsafe { *(self._storage.table.states + idx) }
+    while (st != SLOT_EMPTY) {
+      if (st == SLOT_TOMBSTONE) {
+        if (firstTomb == self._storage.cap) firstTomb = idx
+      } else {
+        if (st == wanted && sameKey(unsafe { &*(@cast<*K>(self._storage.table.keys) + idx) }, &key)) {
+          static if (Type.isCopy<K>() && Type.isCopy<V>() && Type.sizeOf<V>() > 0) {
+            var old = unsafe { *(@cast<*V>(self._storage.table.vals) + idx) }
+            unsafe { *(@cast<*V>(self._storage.table.vals) + idx) = val }
+            return .Ok(.Some(old))
+          } else {
+            var oldOpt: Option<V> = .None
+            unsafe {
+              Type.initVariant(&mut oldOpt, .Some)
+              static if (Type.sizeOf<V>() > 0) {
+                _ = @memcpy(
+                  @cast<*void>(&mut Type.payload(&mut oldOpt, .Some)),
+                  @cast<*const void>(@cast<*V>(self._storage.table.vals) + idx),
+                  Type.sizeOf<V>()
+                )
+                *(@cast<*V>(self._storage.table.vals) + idx) = val
+              } else static if (Type.hasDrop<V>()) {
+                var moved: Option<V> = .Some(val)
+                Type.initVariant(&mut moved, .None)
+              }
+            }
+            var dropKey = key
+            _ = &dropKey
+            return .Ok(oldOpt)
+          }
+        }
+      }
+      idx = (idx + 1) & mask
+      st = unsafe { *(self._storage.table.states + idx) }
+    }
+    var target = idx
+    if (firstTomb != self._storage.cap) {
+      self._storage.tombstones -= 1
+      target = firstTomb
+    }
+    unsafe {
+      *(self._storage.table.states + target) = wanted
+      *(self._storage.table.hashes + target) = h
+      static if (Type.sizeOf<K>() > 0) {
+        *(@cast<*K>(self._storage.table.keys) + target) = key
+      } else static if (Type.hasDrop<K>()) {
+        var moved: Option<K> = .Some(key)
+        Type.initVariant(&mut moved, .None)
+      }
+      static if (Type.sizeOf<V>() > 0) {
+        *(@cast<*V>(self._storage.table.vals) + target) = val
+      } else static if (Type.hasDrop<V>()) {
+        var moved: Option<V> = .Some(val)
+        Type.initVariant(&mut moved, .None)
+      }
+    }
+    self._storage.len = self._storage.len + 1
+    return .Ok(.None)
+  }
+
+  pub fn remove(self: &mut Self, key: &K) -> Option<V> {
+    return match self.lookupSlot(key) {
+      .None => .None,
+      .Some(idx) => {
+        var oldOpt: Option<V> = .None
+        unsafe {
+          Type.initVariant(&mut oldOpt, .Some)
+          if (Type.hasDrop<K>()) {
+            @dropInPlace<K>(@cast<*K>(self._storage.table.keys) + idx)
+          }
+          if (Type.sizeOf<V>() > 0) {
+            _ = @memcpy(
+              @cast<*void>(&mut Type.payload(&mut oldOpt, .Some)),
+              @cast<*const void>(@cast<*V>(self._storage.table.vals) + idx),
+              Type.sizeOf<V>()
+            )
+          }
+          *(self._storage.table.states + idx) = SLOT_TOMBSTONE
+        }
+        self._storage.len = self._storage.len - 1
+        self._storage.tombstones = self._storage.tombstones + 1
+        oldOpt
+      },
+    }
+  }
+
+  pub fn clear(self: &mut Self) {
+    if (self._storage.cap == 0 || self._storage.table.states == nullptr) {
+      self._storage.len = 0
+      self._storage.tombstones = 0
+      return
+    }
+    var i: usize = 0
+    while (i < self._storage.cap) {
+      var st = unsafe { *(self._storage.table.states + i) }
+      if (st >= SLOT_OCCUPIED) {
+        unsafe {
+          static if (Type.hasDrop<K>()) { @dropInPlace<K>(@cast<*K>(self._storage.table.keys) + i) }
+          static if (Type.hasDrop<V>()) { @dropInPlace<V>(@cast<*V>(self._storage.table.vals) + i) }
+        }
+      }
+      unsafe { *(self._storage.table.states + i) = SLOT_EMPTY }
+      i = i + 1
+    }
+    self._storage.len = 0
+    self._storage.tombstones = 0
+  }
+
+  pub fn slotCount(self: &Self) -> usize {
+    return self._storage.cap
+  }
+
+  pub fn slotOccupied(self: &Self, idx: usize) -> bool {
+    if (idx >= self._storage.cap || self._storage.table.states == nullptr) {
+      return false
+    }
+    return unsafe { *(self._storage.table.states + idx) } >= SLOT_OCCUPIED
+  }
+
+  pub fn slotKey(self: &Self, idx: usize) -> &K {
+    return unsafe { &*(@cast<*K>(self._storage.table.keys) + idx) }
+  }
+
+  pub fn slotVal(self: &Self, idx: usize) -> &V {
+    return unsafe { &*(@cast<*V>(self._storage.table.vals) + idx) }
+  }
+
+  pub fn slotValMut(self: &mut Self, idx: usize) -> &mut V {
+    return unsafe { &mut *(@cast<*V>(self._storage.table.vals) + idx) }
+  }
+
+  pub fn with(self: Self, key: K, val: V) -> Result<Self, AllocError> {
+    var old = try self.insert(key, val)
+    _ = &old
+    return .Ok(self)
+  }
+}

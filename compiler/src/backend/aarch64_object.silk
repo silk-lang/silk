@@ -1,0 +1,833 @@
+//! Per-instance AArch64 object fragments for the macOS ARM64 direct backend.
+//!
+//! # When to use
+//! `aarch64_lower` emits one encoded [`Fragment`] per lowered instance (and one for the
+//! program's shared runtime declarations), stored in the incremental cache alongside any other
+//! backend artifact. `aarch64_macho_object` and `macho_link` decode concatenated fragments back
+//! to back, while `macho_incremental` scans chunk headers in `O(dirty)` time without decoding
+//! unchanged chunks.
+//!
+//! # Details
+//! A fragment starts with the little-endian magic word `0x34366100` (`\0a64`), followed by its
+//! total byte length (`>= 8`) as a little-endian `u32`, then tagged entries (`Function`,
+//! `Object`, `WeakFunction`, `WeakObject`, `Refused`, `DeclaredObject`). Every cross-function
+//! reference is symbolic so each fragment depends only on its own instance.
+import backend.fragment_encoding { writeLocations }
+import backend.aarch64_encode as enc
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectStrEqual,
+  expectTrue,
+  testAlloc,
+}
+
+/// A construct the macOS ARM64 direct backend cannot emit yet.
+pub owned struct Unsupported {
+  /// Human-readable description of the unsupported construct and enclosing symbol.
+  pub detail: ByteBuf,
+}
+
+/// Error returned when lowering or refusing an AArch64 object construct.
+pub enum ObjectError {
+  /// The construct is not yet supported by the AArch64 direct backend.
+  Unsupported(Unsupported),
+  /// Memory allocation failed while constructing the object or refusal detail.
+  Alloc(AllocError),
+}
+
+/// Builds an [`Unsupported`] refusal with `"<what> in <symbol>"`.
+pub fn makeUnsupported(a: AllocRef, what: &[u8], symbol: &[u8]) -> Result<Unsupported, AllocError> {
+  var detail = try ByteBuf.fromSlice(a, what)
+  try detail.pushStr(" in ")
+  try detail.pushBytes(symbol)
+  var res: Unsupported = { .detail = detail }
+  return .Ok(res)
+}
+
+/// Builds an [`ObjectError`] representing `what` in `symbol` (falling back to `.Alloc` on OOM).
+pub fn unsupported(a: AllocRef, what: &[u8], symbol: &[u8]) -> ObjectError {
+  match makeUnsupported(a, what, symbol) {
+    .Ok(u) => { return .Unsupported(u) },
+    .Err(e) => { return .Alloc(e) },
+  }
+}
+
+/// How a Mach-O ARM64 relocation inside one function's code is resolved.
+pub enum RelocationKind {
+  /// `ARM64_RELOC_BRANCH26` 26-bit PC-relative call or branch against `target`.
+  Branch26,
+  /// `ARM64_RELOC_PAGE21` 4 KB page delta for `adrp` against `target`.
+  Page21,
+  /// `ARM64_RELOC_PAGEOFF12` 12-bit page offset for `add` or scaled `ldr`/`str` against `target`.
+  PageOff12,
+  /// `ARM64_RELOC_GOT_LOAD_PAGE21` 4 KB page delta to a GOT slot for `target`.
+  GotLoadPage21,
+  /// `ARM64_RELOC_GOT_LOAD_PAGEOFF12` 12-bit page offset to a GOT slot for `target`.
+  GotLoadPageOff12,
+  /// `ARM64_RELOC_UNSIGNED` 64-bit absolute symbol address.
+  Abs64,
+  /// `ARM64_RELOC_PAGE21` targeting this function's own `.rodata` block at `addend`.
+  LocalRodataPage21,
+  /// `ARM64_RELOC_PAGEOFF12` targeting this function's own `.rodata` block at `addend`.
+  LocalRodataPageOff12,
+  /// `ARM64_RELOC_TLVP_LOAD_PAGE21` 4 KB page delta to a thread-local variable descriptor.
+  TlvpLoadPage21,
+  /// `ARM64_RELOC_TLVP_LOAD_PAGEOFF12` 12-bit page offset to a thread-local variable descriptor.
+  TlvpLoadPageOff12,
+}
+
+/// One relocation inside a function's machine code.
+pub struct Relocation {
+  /// Byte offset of the 4-byte instruction (or 8-byte pointer) inside `Function.code`.
+  pub offset: usize,
+  /// Relocation kind.
+  pub kind: RelocationKind,
+  /// Index into `Function.symbols` (unused for `LocalRodataPage21` / `LocalRodataPageOff12`).
+  pub target: usize,
+  /// Signed byte addend (for `LocalRodata*`, the byte offset inside `Function.rodata`).
+  pub addend: i64,
+}
+
+/// One 32-bit PC-relative or table-relative jump-table entry inside `Function.rodata` targeting
+/// `targetCodeOffset` inside `Function.code`.
+pub struct RodataJumpEntry {
+  /// Byte offset of the 4-byte entry inside `Function.rodata`.
+  pub rodataOffset: usize,
+  /// Byte offset of the start of the jump table inside `Function.rodata`.
+  pub tableOffset: usize,
+  /// Target byte offset inside `Function.code`.
+  pub targetCodeOffset: usize,
+}
+
+/// Prologue and callee-saved register metadata for one compiled AArch64 function.
+pub struct UnwindInfo {
+  /// True when the function establishes an `x29` (`fp`) / `x30` (`lr`) frame chain.
+  pub hasFramePointer: bool,
+  /// Byte offset in `Function.code` where the `sp` frame setup completes.
+  pub prologueEnd: u8,
+  /// Byte offset in `Function.code` where all callee-saved register stores complete.
+  pub savesEnd: u8,
+  /// Bitmask of saved GPRs (bit `r` = `x<r>`, e.g. `x19..x28`, `x29`, `x30`).
+  pub savedGpMask: u64,
+  /// Bitmask of saved 64-bit `d8..d15` FPRs (bit `r` = `d<r>`).
+  pub savedFpMask: u64,
+  /// Total stack frame size in bytes (16-byte aligned).
+  pub frameBytes: u64,
+}
+
+impl UnwindInfo {
+  /// Metadata for a minimal frame-pointer-only leaf/helper function with a 16-byte `(fp, lr)` frame.
+  pub fn frameOnly() -> UnwindInfo {
+    return UnwindInfo {
+      .hasFramePointer = true,
+      .prologueEnd = 8,
+      .savesEnd = 8,
+      .savedGpMask = 0,
+      .savedFpMask = 0,
+      .frameBytes = 16,
+    }
+  }
+
+  /// Metadata for a frameless leaf function that makes no stack allocation or callee-save spills.
+  pub fn naked() -> UnwindInfo {
+    return UnwindInfo {
+      .hasFramePointer = false,
+      .prologueEnd = 0,
+      .savesEnd = 0,
+      .savedGpMask = 0,
+      .savedFpMask = 0,
+      .frameBytes = 0,
+    }
+  }
+}
+
+/// One compiled AArch64 function.
+pub owned struct Function {
+  /// Link symbol name (without Mach-O leading `_`).
+  pub symbol: ByteBuf,
+  /// Host C export name. Empty for a hidden function; equal to `symbol` for a public primary definition.
+  pub exported: ByteBuf,
+  /// Machine code bytes placed in `__TEXT,__text`.
+  pub code: ByteBuf,
+  /// Code relocations in offset order.
+  pub relocations: Vec<Relocation>,
+  /// Symbol names indexed by `Relocation.target`.
+  pub symbols: Vec<ByteBuf>,
+  /// Function-local read-only data (float/vector constants and jump tables), 16-byte aligned.
+  pub rodata: ByteBuf,
+  /// Jump-table entries inside `rodata` targeting code labels in this function.
+  pub rodataJumps: Vec<RodataJumpEntry>,
+  /// Prologue metadata for compact unwind / DWARF emission.
+  pub unwind: UnwindInfo,
+  /// Flat pairs `[codeOffset_0, place_0, codeOffset_1, place_1, ...]` where `place = line << 24 | column`.
+  pub locations: Vec<u64>,
+}
+
+/// One address relocation inside a static data object's image.
+pub owned struct Pointer {
+  /// Byte offset inside `Object.image`.
+  pub offset: usize,
+  /// Referenced symbol name.
+  pub symbol: ByteBuf,
+  /// Unsigned byte addend.
+  pub addend: u64,
+  /// Pointer width in bytes (`8` on AArch64).
+  pub size: usize,
+}
+
+/// One static data object emitted into Mach-O `__TEXT,__const`, `__DATA,__data`, `__DATA,__bss`,
+/// `__DATA,__thread_*`, `__DATA,__silk_frames`, or `__DATA,__silk_seen`.
+pub owned struct Object {
+  /// Link symbol name.
+  pub symbol: ByteBuf,
+  /// Minimum byte alignment (`1`, `2`, `4`, `8`, `16`, ...).
+  pub alignment: u64,
+  /// Initialized byte image (all-zero or empty when zero-initialized `.bss`).
+  pub image: ByteBuf,
+  /// Pointer relocations inside `image`.
+  pub pointers: Vec<Pointer>,
+  /// True for trap-frame metadata entries placed in `__DATA,__silk_frames` (`flags` bit 0).
+  pub framed: bool,
+  /// True for thread-local objects placed in `__DATA,__thread_*` (`flags` bit 1).
+  pub local: bool,
+  /// True for immutable objects without relocations placed in `__TEXT,__const` (`flags` bit 2).
+  pub readonly: bool,
+  /// True for test-coverage records placed in `__DATA,__silk_seen` (`flags` bit 3 = `8`).
+  pub seen: bool,
+  /// True for a public ABI definition (`flags` bit 4).
+  pub exported: bool,
+}
+
+/// One serialized unit of AArch64 object fragments.
+pub owned struct Fragment {
+  _alloc: AllocRef,
+  /// Compiled AArch64 functions in this fragment.
+  pub functions: Vec<Function>,
+  /// Static data objects in this fragment.
+  pub objects: Vec<Object>,
+  /// Weak function symbols (resolved to 0 if undefined).
+  pub weakFunctions: Vec<ByteBuf>,
+  /// Weak data symbols (resolved to 0 if undefined).
+  pub weakObjects: Vec<ByteBuf>,
+  /// Refusal messages emitted when a function could not be lowered.
+  pub refused: Vec<ByteBuf>,
+  /// Foreign C data objects declared without a definition (inspected by semantic checks).
+  pub declaredObjects: Vec<ByteBuf>,
+}
+
+/// Returns the little-endian v2 fragment header magic word `0x34366100` (`\0a64`).
+pub fn magic() -> u64 {
+  return 0x34366100u64
+}
+
+fn tagFunction() -> u8 { return 1 }
+fn tagObject() -> u8 { return 2 }
+fn tagWeakFunction() -> u8 { return 3 }
+fn tagWeakObject() -> u8 { return 4 }
+fn tagRefused() -> u8 { return 5 }
+fn tagDeclaredObject() -> u8 { return 6 }
+
+fn relocKindCode(kind: RelocationKind) -> u8 {
+  return match kind {
+    RelocationKind.Branch26 => 0,
+    RelocationKind.Page21 => 1,
+    RelocationKind.PageOff12 => 2,
+    RelocationKind.GotLoadPage21 => 3,
+    RelocationKind.GotLoadPageOff12 => 4,
+    RelocationKind.Abs64 => 5,
+    RelocationKind.LocalRodataPage21 => 6,
+    RelocationKind.LocalRodataPageOff12 => 7,
+    RelocationKind.TlvpLoadPage21 => 8,
+    RelocationKind.TlvpLoadPageOff12 => 9,
+  }
+}
+
+fn relocKindFrom(code: u8) -> RelocationKind {
+  if (code == 1) { return RelocationKind.Page21 }
+  if (code == 2) { return RelocationKind.PageOff12 }
+  if (code == 3) { return RelocationKind.GotLoadPage21 }
+  if (code == 4) { return RelocationKind.GotLoadPageOff12 }
+  if (code == 5) { return RelocationKind.Abs64 }
+  if (code == 6) { return RelocationKind.LocalRodataPage21 }
+  if (code == 7) { return RelocationKind.LocalRodataPageOff12 }
+  if (code == 8) { return RelocationKind.TlvpLoadPage21 }
+  if (code == 9) { return RelocationKind.TlvpLoadPageOff12 }
+  return RelocationKind.Branch26
+}
+
+/// Returns the visibility and placement flags in the fragment's wire format.
+pub fn objectFlags(obj: &Object) -> u8 {
+  var flags: u8 = 0
+  if (obj.framed) { flags = flags | 1 }
+  if (obj.local) { flags = flags | 2 }
+  if (obj.readonly) { flags = flags | 4 }
+  if (obj.seen) { flags = flags | 8 }
+  if (obj.exported) { flags = flags | 16 }
+  return flags
+}
+
+// Binary serialization helpers.
+fn writeVar(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  var rest = value
+  while (true) {
+    const low = @cast<u8>(rest & 127u64)
+    rest = rest >> 7
+    if (rest == 0) {
+      return enc.byte(out, low)
+    }
+    try enc.byte(out, low | 128)
+  }
+}
+
+fn readVar(bytes: &[u8], cursor: &mut usize) -> u64 {
+  var value: u64 = 0
+  var shift: u32 = 0
+  while (*cursor < bytes.len) {
+    const b = bytes[*cursor]
+    *cursor = *cursor + 1
+    value = value | (@cast<u64>(b & 127) << shift)
+    if ((b & 128) == 0) {
+      break
+    }
+    shift = shift + 7
+  }
+  return value
+}
+
+fn writeBytes(out: &mut ByteBuf, data: &[u8]) -> Result<bool, AllocError> {
+  try writeVar(out, @cast<u64>(data.len))
+  return out.pushBytes(data)
+}
+
+fn readBytes(a: AllocRef, bytes: &[u8], cursor: &mut usize) -> Result<ByteBuf, AllocError> {
+  const len = @cast<usize>(readVar(bytes, cursor))
+  const start = *cursor
+  *cursor = start + len
+  if (len == 0) {
+    return .Ok(ByteBuf.new(a))
+  }
+  return ByteBuf.fromSlice(a, bytes[start..start + len])
+}
+
+fn writeFunction(out: &mut ByteBuf, f: &Function) -> Result<bool, AllocError> {
+  try writeBytes(out, f.symbol.asBytes())
+  try writeBytes(out, f.exported.asBytes())
+  try writeBytes(out, f.code.asBytes())
+  const relocs = f.relocations.asSlice()
+  try writeVar(out, @cast<u64>(relocs.len))
+  var at: usize = 0
+  while (at < relocs.len) {
+    try writeVar(out, @cast<u64>(relocs[at].offset))
+    try enc.byte(out, relocKindCode(relocs[at].kind))
+    try writeVar(out, @cast<u64>(relocs[at].target))
+    try enc.u64Le(out, @cast<u64>(relocs[at].addend))
+    at = at + 1
+  }
+  const syms = f.symbols.asSlice()
+  try writeVar(out, @cast<u64>(syms.len))
+  at = 0
+  while (at < syms.len) {
+    try writeBytes(out, syms[at].asBytes())
+    at = at + 1
+  }
+  try writeBytes(out, f.rodata.asBytes())
+  const jumps = f.rodataJumps.asSlice()
+  try writeVar(out, @cast<u64>(jumps.len))
+  at = 0
+  while (at < jumps.len) {
+    try writeVar(out, @cast<u64>(jumps[at].rodataOffset))
+    try writeVar(out, @cast<u64>(jumps[at].tableOffset))
+    try writeVar(out, @cast<u64>(jumps[at].targetCodeOffset))
+    at = at + 1
+  }
+  const unwind: [3]u8 = {
+    f.unwind.hasFramePointer ? 1u8 : 0u8, f.unwind.prologueEnd, f.unwind.savesEnd
+  }
+  try out.pushBytes(unwind[..])
+  try writeVar(out, f.unwind.savedGpMask)
+  try writeVar(out, f.unwind.savedFpMask)
+  try writeVar(out, f.unwind.frameBytes)
+  const locs = f.locations.asSlice()
+  try writeVar(out, @cast<u64>(locs.len))
+  return writeLocations(out, locs)
+}
+
+fn readFunction(a: AllocRef, bytes: &[u8], cursor: &mut usize) -> Result<Function, AllocError> {
+  var symbol = try readBytes(a, bytes, cursor)
+  var exported = try readBytes(a, bytes, cursor)
+  var code = try readBytes(a, bytes, cursor)
+  const relocCount = @cast<usize>(readVar(bytes, cursor))
+  var relocations = try Vec<Relocation>.withCapacity(a, relocCount)
+  var at: usize = 0
+  while (at < relocCount) {
+    const offset = @cast<usize>(readVar(bytes, cursor))
+    const kind = relocKindFrom(bytes[*cursor])
+    *cursor = *cursor + 1
+    const target = @cast<usize>(readVar(bytes, cursor))
+    const addend = @cast<i64>(readU64Le(bytes, *cursor))
+    *cursor = *cursor + 8
+    try relocations.push(Relocation {
+      .offset = offset,
+      .kind = kind,
+      .target = target,
+      .addend = addend,
+    })
+    at = at + 1
+  }
+  const symCount = @cast<usize>(readVar(bytes, cursor))
+  var symbols = try Vec<ByteBuf>.withCapacity(a, symCount)
+  at = 0
+  while (at < symCount) {
+    var sym = try readBytes(a, bytes, cursor)
+    try symbols.push(sym)
+    at = at + 1
+  }
+  var rodata = try readBytes(a, bytes, cursor)
+  const jumpCount = @cast<usize>(readVar(bytes, cursor))
+  var rodataJumps = try Vec<RodataJumpEntry>.withCapacity(a, jumpCount)
+  at = 0
+  while (at < jumpCount) {
+    const rodataOffset = @cast<usize>(readVar(bytes, cursor))
+    const tableOffset = @cast<usize>(readVar(bytes, cursor))
+    const targetCodeOffset = @cast<usize>(readVar(bytes, cursor))
+    try rodataJumps.push(RodataJumpEntry {
+      .rodataOffset = rodataOffset,
+      .tableOffset = tableOffset,
+      .targetCodeOffset = targetCodeOffset,
+    })
+    at = at + 1
+  }
+  const hasFp = bytes[*cursor] != 0
+  const prologueEnd = bytes[*cursor + 1]
+  const savesEnd = bytes[*cursor + 2]
+  *cursor = *cursor + 3
+  const savedGpMask = readVar(bytes, cursor)
+  const savedFpMask = readVar(bytes, cursor)
+  const frameBytes = readVar(bytes, cursor)
+  const locCount = @cast<usize>(readVar(bytes, cursor))
+  var locations = try Vec<u64>.withCapacity(a, locCount)
+  at = 0
+  while (at < locCount) {
+    try locations.push(readVar(bytes, cursor))
+    at = at + 1
+  }
+  var f: Function = {
+    .symbol = symbol,
+    .exported = exported,
+    .code = code,
+    .relocations = relocations,
+    .symbols = symbols,
+    .rodata = rodata,
+    .rodataJumps = rodataJumps,
+    .unwind = UnwindInfo {
+      .hasFramePointer = hasFp,
+      .prologueEnd = prologueEnd,
+      .savesEnd = savesEnd,
+      .savedGpMask = savedGpMask,
+      .savedFpMask = savedFpMask,
+      .frameBytes = frameBytes,
+    },
+    .locations = locations,
+  }
+  return .Ok(f)
+}
+
+fn writeObject(out: &mut ByteBuf, obj: &Object) -> Result<bool, AllocError> {
+  try writeBytes(out, obj.symbol.asBytes())
+  try writeVar(out, obj.alignment)
+  try writeBytes(out, obj.image.asBytes())
+  try enc.byte(out, objectFlags(obj))
+  const ptrs = obj.pointers.asSlice()
+  try writeVar(out, @cast<u64>(ptrs.len))
+  var at: usize = 0
+  while (at < ptrs.len) {
+    try writeVar(out, @cast<u64>(ptrs[at].offset))
+    try writeBytes(out, ptrs[at].symbol.asBytes())
+    try writeVar(out, ptrs[at].addend)
+    try writeVar(out, @cast<u64>(ptrs[at].size))
+    at = at + 1
+  }
+  return .Ok(true)
+}
+
+fn readObject(a: AllocRef, bytes: &[u8], cursor: &mut usize) -> Result<Object, AllocError> {
+  var symbol = try readBytes(a, bytes, cursor)
+  const alignment = readVar(bytes, cursor)
+  var image = try readBytes(a, bytes, cursor)
+  const flags = bytes[*cursor]
+  *cursor = *cursor + 1
+  const ptrCount = @cast<usize>(readVar(bytes, cursor))
+  var pointers = try Vec<Pointer>.withCapacity(a, ptrCount)
+  var at: usize = 0
+  while (at < ptrCount) {
+    const offset = @cast<usize>(readVar(bytes, cursor))
+    var sym = try readBytes(a, bytes, cursor)
+    const addend = readVar(bytes, cursor)
+    const size = @cast<usize>(readVar(bytes, cursor))
+    var ptr: Pointer = {
+      .offset = offset,
+      .symbol = sym,
+      .addend = addend,
+      .size = size,
+    }
+    try pointers.push(ptr)
+    at = at + 1
+  }
+  var obj: Object = {
+    .symbol = symbol,
+    .alignment = alignment,
+    .image = image,
+    .pointers = pointers,
+    .framed = (flags & 1) != 0,
+    .local = (flags & 2) != 0,
+    .readonly = (flags & 4) != 0,
+    .seen = (flags & 8) != 0,
+    .exported = (flags & 16) != 0,
+  }
+  return .Ok(obj)
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) {
+    return false
+  }
+  var at: usize = 0
+  while (at < left.len) {
+    if (left[at] != right[at]) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+impl Fragment {
+  /// Creates an empty AArch64 object fragment backed by `a`.
+  pub fn new(a: AllocRef) -> Fragment {
+    var frag: Fragment = {
+      ._alloc = a,
+      .functions = Vec<Function>.new(a),
+      .objects = Vec<Object>.new(a),
+      .weakFunctions = Vec<ByteBuf>.new(a),
+      .weakObjects = Vec<ByteBuf>.new(a),
+      .refused = Vec<ByteBuf>.new(a),
+      .declaredObjects = Vec<ByteBuf>.new(a),
+    }
+    return frag
+  }
+
+  /// Alias for [`Fragment.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef) -> Fragment {
+    return Fragment.new(a)
+  }
+
+  /// Encodes this fragment into its v2 binary wire format using `a`, with `magic()` at `+0` and
+  /// the total byte length (`>= 8`) at `+4`.
+  pub fn encodeWith(self: &Self, a: AllocRef) -> Result<ByteBuf, AllocError> {
+    // Lower bound from the fixed fields and bulk payloads. Extra varint
+    // bytes and variable-length symbol names grow the buffer normally.
+    const functions = self.functions.asSlice()
+    const objects = self.objects.asSlice()
+    var minimum: usize = 8
+    for (var i: usize = 0; i < functions.len; i++) {
+      const f = &functions[i]
+      minimum += 15 + f.symbol.len() + f.exported.len() + f.code.len() + f.rodata.len()
+      + 11 * f.relocations.len() + f.symbols.len() + 3 * f.rodataJumps.len() + f.locations.len()
+    }
+    for (var i: usize = 0; i < objects.len; i++) {
+      minimum += 6 + objects[i].symbol.len() + objects[i].image.len()
+    }
+    var out = try ByteBuf.withCapacity(a, minimum)
+    try enc.u32Le(&mut out, magic())
+    try enc.u32Le(&mut out, 0)
+    var at: usize = 0
+    while (at < functions.len) {
+      try enc.byte(&mut out, tagFunction())
+      try writeFunction(&mut out, &functions[at])
+      at = at + 1
+    }
+    at = 0
+    while (at < objects.len) {
+      try enc.byte(&mut out, tagObject())
+      try writeObject(&mut out, &objects[at])
+      at = at + 1
+    }
+    const weakFns = self.weakFunctions.asSlice()
+    at = 0
+    while (at < weakFns.len) {
+      try enc.byte(&mut out, tagWeakFunction())
+      try writeBytes(&mut out, weakFns[at].asBytes())
+      at = at + 1
+    }
+    const weakObjs = self.weakObjects.asSlice()
+    at = 0
+    while (at < weakObjs.len) {
+      try enc.byte(&mut out, tagWeakObject())
+      try writeBytes(&mut out, weakObjs[at].asBytes())
+      at = at + 1
+    }
+    const refused = self.refused.asSlice()
+    at = 0
+    while (at < refused.len) {
+      try enc.byte(&mut out, tagRefused())
+      try writeBytes(&mut out, refused[at].asBytes())
+      at = at + 1
+    }
+    const declared = self.declaredObjects.asSlice()
+    at = 0
+    while (at < declared.len) {
+      try enc.byte(&mut out, tagDeclaredObject())
+      try writeBytes(&mut out, declared[at].asBytes())
+      at = at + 1
+    }
+    const size = out.len()
+    enc.patchU32(&mut out, 4, @cast<u64>(size))
+    return .Ok(out)
+  }
+
+  /// Encodes this fragment into its v2 binary wire format with `magic()` at `+0` and the total
+  /// byte length (`>= 8`) at `+4`.
+  pub fn encode(self: &Self) -> Result<ByteBuf, AllocError> {
+    return self.encodeWith(self._alloc)
+  }
+}
+
+/// Decodes one or more back-to-back encoded [`Fragment`]s into one combined [`Fragment`].
+pub fn decode(a: AllocRef, bytes: &[u8]) -> Result<Fragment, AllocError> {
+  var result = Fragment.new(a)
+  var at: usize = 0
+  while (at + 8 <= bytes.len) {
+    if (@cast<u64>(readU32Le(bytes, at)) != magic()) {
+      break
+    }
+    const length = @cast<usize>(readU32Le(bytes, at + 4))
+    if (length < 8 || at + length > bytes.len) {
+      break
+    }
+    const end = at + length
+    var cursor = at + 8
+    while (cursor < end) {
+      const tag = bytes[cursor]
+      cursor = cursor + 1
+      if (tag == tagFunction()) {
+        var f = try readFunction(a, bytes, &mut cursor)
+        try result.functions.push(f)
+      } else if (tag == tagObject()) {
+        var obj = try readObject(a, bytes, &mut cursor)
+        try result.objects.push(obj)
+      } else if (tag == tagWeakFunction()) {
+        var w = try readBytes(a, bytes, &mut cursor)
+        try result.weakFunctions.push(w)
+      } else if (tag == tagWeakObject()) {
+        var w = try readBytes(a, bytes, &mut cursor)
+        try result.weakObjects.push(w)
+      } else if (tag == tagRefused()) {
+        var r = try readBytes(a, bytes, &mut cursor)
+        try result.refused.push(r)
+      } else if (tag == tagDeclaredObject()) {
+        var d = try readBytes(a, bytes, &mut cursor)
+        try result.declaredObjects.push(d)
+      } else {
+        break
+      }
+    }
+    at = end
+  }
+  return .Ok(result)
+}
+
+/// Whether `bytes` (one or more concatenated AArch64 fragments) declares a C data object named
+/// `symbol`.
+pub fn declaresObject(a: AllocRef, bytes: &[u8], symbol: &[u8]) -> Result<bool, AllocError> {
+  var decoded = try decode(a, bytes)
+  const declared = decoded.declaredObjects.asSlice()
+  var at: usize = 0
+  while (at < declared.len) {
+    if (sameBytes(declared[at].asBytes(), symbol)) {
+      return .Ok(true)
+    }
+    at = at + 1
+  }
+  return .Ok(false)
+}
+
+test "aarch64_object: full fragment encode/decode wire roundtrip with functions, relocs, objects, and flags" {
+  const a = testAlloc()
+  var frag = Fragment.new(a)
+
+  // Function with code, all 10 RelocationKind variants (including negative addend), jump entries, unwind, locations.
+  var code = ByteBuf.new(a)
+  _ = expectOk(enc.nop(&mut code))
+  _ = expectOk(enc.ret(&mut code))
+  var relocs = Vec<Relocation>.new(a)
+  var kinds: [10]RelocationKind = {
+    RelocationKind.Branch26,
+    RelocationKind.Page21,
+    RelocationKind.PageOff12,
+    RelocationKind.GotLoadPage21,
+    RelocationKind.GotLoadPageOff12,
+    RelocationKind.Abs64,
+    RelocationKind.LocalRodataPage21,
+    RelocationKind.LocalRodataPageOff12,
+    RelocationKind.TlvpLoadPage21,
+    RelocationKind.TlvpLoadPageOff12,
+  }
+  var k: usize = 0
+  while (k < 10) {
+    _ = expectOk(relocs.push(Relocation {
+      .offset = k * 4,
+      .kind = kinds[k],
+      .target = (k == 6 || k == 7) ? 0 : 1,
+      .addend = (k == 5) ? -16 : @cast<i64>(k * 8),
+    }))
+    k = k + 1
+  }
+  var syms = Vec<ByteBuf>.new(a)
+  _ = expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "callee_a"))))
+  _ = expectOk(syms.push(expectOk(ByteBuf.fromStr(a, "global_b"))))
+  var jumps = Vec<RodataJumpEntry>.new(a)
+  _ = expectOk(jumps.push(RodataJumpEntry {
+    .rodataOffset = 4,
+    .tableOffset = 0,
+    .targetCodeOffset = 8,
+  }))
+  var locs = Vec<u64>.new(a)
+  _ = expectOk(locs.push(0))
+  _ = expectOk(locs.push((42u64 << 24) | 7u64))
+  var func: Function = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "demo_fn")),
+    .exported = expectOk(ByteBuf.fromStr(a, "demo_fn")),
+    .code = code,
+    .relocations = relocs,
+    .symbols = syms,
+    .rodata = expectOk(ByteBuf.fromStr(a, "rodata-16B-bytes")),
+    .rodataJumps = jumps,
+    .unwind = UnwindInfo {
+      .hasFramePointer = true,
+      .prologueEnd = 12,
+      .savesEnd = 20,
+      .savedGpMask = (1u64 << 19) | (1u64 << 20),
+      .savedFpMask = (1u64 << 8),
+      .frameBytes = 64,
+    },
+    .locations = locs,
+  }
+  _ = expectOk(frag.functions.push(func))
+
+  // Static data object with all 5 flag bits and a pointer relocation.
+  var ptrs = Vec<Pointer>.new(a)
+  var p0: Pointer = {
+    .offset = 0,
+    .symbol = expectOk(ByteBuf.fromStr(a, "demo_fn")),
+    .addend = 4,
+    .size = 8,
+  }
+  _ = expectOk(ptrs.push(p0))
+  var obj: Object = {
+    .symbol = expectOk(ByteBuf.fromStr(a, "demo_obj")),
+    .alignment = 16,
+    .image = expectOk(ByteBuf.fromStr(a, "01234567")),
+    .pointers = ptrs,
+    .framed = true,
+    .local = true,
+    .readonly = true,
+    .seen = true,
+    .exported = true,
+  }
+  expectEqual(objectFlags(&obj), 31u8)
+  _ = expectOk(frag.objects.push(obj))
+
+  _ = expectOk(frag.weakFunctions.push(expectOk(ByteBuf.fromStr(a, "weak_f"))))
+  _ = expectOk(frag.weakObjects.push(expectOk(ByteBuf.fromStr(a, "weak_o"))))
+  _ = expectOk(frag.refused.push(expectOk(ByteBuf.fromStr(a, "todo in demo_fn"))))
+  _ = expectOk(frag.declaredObjects.push(expectOk(ByteBuf.fromStr(a, "errno"))))
+
+  var wire = expectOk(frag.encode())
+  // Header magic `\0a64` (0x34366100 LE) and exact patched total byte length.
+  expectEqual(@cast<u64>(readU32Le(wire.asBytes(), 0)), magic())
+  expectEqual(@cast<usize>(readU32Le(wire.asBytes(), 4)), wire.len())
+
+  var dec = expectOk(decode(a, wire.asBytes()))
+  expectEqual(dec.functions.len(), 1usize)
+  expectEqual(dec.objects.len(), 1usize)
+  expectEqual(dec.weakFunctions.len(), 1usize)
+  expectEqual(dec.weakObjects.len(), 1usize)
+  expectEqual(dec.refused.len(), 1usize)
+  expectEqual(dec.declaredObjects.len(), 1usize)
+
+  const df = &dec.functions.asSlice()[0]
+  expectStrEqual(df.symbol.asStr(), "demo_fn")
+  expectStrEqual(df.exported.asStr(), "demo_fn")
+  expectEqual(df.code.len(), 8usize)
+  expectEqual(df.relocations.len(), 10usize)
+  expectEqual(df.relocations.asSlice()[5].kind, RelocationKind.Abs64)
+  expectEqual(df.relocations.asSlice()[5].addend, @cast<i64>(-16))
+  expectEqual(df.relocations.asSlice()[9].kind, RelocationKind.TlvpLoadPageOff12)
+  expectEqual(df.rodataJumps.len(), 1usize)
+  expectEqual(df.rodataJumps.asSlice()[0].targetCodeOffset, 8usize)
+  expectEqual(df.unwind.frameBytes, 64u64)
+  expectEqual(df.unwind.savedGpMask, (1u64 << 19) | (1u64 << 20))
+  expectEqual(df.locations.len(), 2usize)
+
+  const dobj = &dec.objects.asSlice()[0]
+  expectStrEqual(dobj.symbol.asStr(), "demo_obj")
+  expectEqual(objectFlags(dobj), 31u8)
+  expectEqual(dobj.pointers.len(), 1usize)
+  expectEqual(dobj.pointers.asSlice()[0].addend, 4u64)
+
+  // Re-encoding the decoded fragment must be byte-for-byte identical.
+  var wire2 = expectOk(dec.encode())
+  expectTrue(sameBytes(wire.asBytes(), wire2.asBytes()))
+}
+
+test "aarch64_object: concatenated multi-fragment decode, declaresObject, and truncated/bad-magic guard" {
+  const a = testAlloc()
+  var f1 = Fragment.make(a)
+  _ = expectOk(f1.declaredObjects.push(expectOk(ByteBuf.fromStr(a, "c_global_a"))))
+  var f2 = Fragment.make(a)
+  _ = expectOk(f2.declaredObjects.push(expectOk(ByteBuf.fromStr(a, "c_global_b"))))
+
+  var combined = expectOk(f1.encode())
+  var w2 = expectOk(f2.encode())
+  _ = expectOk(combined.pushBytes(w2.asBytes()))
+
+  expectTrue(expectOk(declaresObject(a, combined.asBytes(), "c_global_a")))
+  expectTrue(expectOk(declaresObject(a, combined.asBytes(), "c_global_b")))
+  expectFalse(expectOk(declaresObject(a, combined.asBytes(), "missing")))
+
+  // Append garbage trailer with bad magic; decode must stop cleanly after valid chunks.
+  _ = expectOk(combined.pushStr("BADMAGIC"))
+  var dec = expectOk(decode(a, combined.asBytes()))
+  expectEqual(dec.declaredObjects.len(), 2usize)
+
+  // Truncated buffer (< 8 bytes) returns empty fragment cleanly.
+  var trunc = expectOk(decode(a, "abc"))
+  expectEqual(trunc.functions.len(), 0usize)
+  expectEqual(trunc.objects.len(), 0usize)
+}
+
+test "aarch64_object: unsupported refusal message formatting and UnwindInfo presets" {
+  const a = testAlloc()
+  var u = expectOk(makeUnsupported(a, "varargs", "foo"))
+  expectStrEqual(u.detail.asStr(), "varargs in foo")
+
+  var err = unsupported(a, "tls", "bar")
+  match &err {
+    .Unsupported(inner) => { expectStrEqual(inner.detail.asStr(), "tls in bar") },
+    .Alloc(_) => { expectTrue(false) },
+  }
+
+  const fo = UnwindInfo.frameOnly()
+  expectTrue(fo.hasFramePointer)
+  expectEqual(fo.frameBytes, 16u64)
+  const nk = UnwindInfo.naked()
+  expectFalse(nk.hasFramePointer)
+  expectEqual(nk.frameBytes, 0u64)
+}

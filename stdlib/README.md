@@ -1,133 +1,70 @@
 # Silk standard library
 
-The files under `silk/` are the standard-library modules the native compiler loads from the
-directory it is given with `--stdlib`. An installed `silk` finds them at `lib/silk/stdlib`.
-
-Public API documentation lives in the `//!` and `///` comments of the Silk sources. See
-[DOCUMENTATION.md](./DOCUMENTATION.md) for contributor rules and the
-[language reference](../reference/index.md) for the language itself.
-
-## JSON Schema and TOML
-
-`silk.json.schema.Schema` compiles schemas for drafts 4, 6, 7, 2019-09, and 2020-12.
-It validates the existing `silk.json.value.Value` tree; there is no second JSON parser or
-schema-specific value model. Use `Json.parseExact` for JSON schemas and instances to retain
-arbitrary-precision numbers, or `SchemaValue.parseToml` for either side written in TOML.
-The ordinary `Json.parse` remains the machine-number parser.
+Import a module by its dotted path. A path such as `std.text.utf8` resolves to [text/utf8.silk](text/utf8.silk). A directory with a `mod.silk` file also has a module at the directory path. Choose specific imports when you only need one codec or protocol.
 
 ```silk
-import silk.json.schema { Schema, Draft, SchemaError }
-import silk.json.schema_resolver { SchemaResolver, SchemaRegistry, SchemaResolutionError }
-import silk.json.schema_value { SchemaValue, ValueError }
-import silk.toml.scanner { TomlError }
-import silk.text.regex { RegexError }
-import silk.core.effect { Effect }
-import silk.mem.allocator { Allocator, OutOfMemoryError }
+import std.text.utf8
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.io
 
-effect fn checkConfig(schemaToml: &[u8], configToml: &[u8]) -> bool
-  ! TomlError | ValueError | SchemaError | SchemaResolutionError | RegexError | OutOfMemoryError
-  ? &mut Allocator {
-  let schema = run SchemaValue.parseToml(schemaToml)
-  let config = run SchemaValue.parseToml(configToml)
-  let mut registry = SchemaRegistry.make()
-  let mut options = Schema.options(Draft.Draft202012)
-  options.assertFormats = true
-  let compiled = run Schema.compile(&schema, "https://example.com/config",
-    options) |> Effect.provideMut<SchemaResolver>(&mut registry)
-  let output = run Schema.validate(&compiled, &config)
-  return output.valid
+fn main() -> i32 {
+  var system = SystemAllocator.new()
+  var out = ByteBuf.new(AllocRef.from(&mut system))
+  match utf8.append(&mut out, 0x03BB) {
+    .Ok(_) => { io.println(out.asStr()) },
+    .Err(_) => { return 1 },
+  }
+  return 0
 }
 ```
 
-TOML tables and arrays of tables become JSON objects and arrays. Dates and times become
-their original text; base-prefixed integers become exact decimal numbers. NaN and infinity
-are rejected. JSON Schema's boolean schemas and `null` cannot be expressed as TOML document
-roots; use JSON or construct the shared `Value` directly when those forms are needed.
+## Find an API
 
-The compiled schema borrows its root and owns any resolved external documents. It can validate
-multiple instances after the resolver has gone out of scope. Compilation requires the replaceable
-`silk.json.schema_resolver.SchemaResolver` service; validation does not. Its `resolve` operation
-receives an absolute URI without a fragment and returns an owned optional `Value`. Missing
-resources become unresolved-reference errors; provider failures preserve `SchemaResolutionError`.
-Each retrieval URI is resolved at most once per compilation.
+| Task | Start here |
+| --- | --- |
+| Allocate, store and search | [Memory and allocators](mem/), [allocation metrics](mem/METRICS.md), [interning](mem/intern.silk), [collections and sorting](collections/), [key hashing](hash/) |
+| Calculate and transform | [Numbers](num/), [math](math/), [numeric vectors and CPU features](simd/), [affine geometry](geometry/), [colors](color/) |
+| Process text | [UTF-8, Unicode, segmentation, bidi, patterns and edit distance](text/), [IDNA](text/IDNA.md), [dictionary line breaks](text/DICTIONARY.md), [formatting](fmt/), [Markdown](markdown/) |
+| Read or write documents | [JSON and JSON Schema](json/), [TOML](toml/), [YAML](yaml/), [XML](xml/), [MessagePack](msgpack/), [typed schemas](schema/) |
+| Work with binary data | [Endian, hex, Base64, UUID, PEM and protobuf wire fields](encoding/), [compression and archives](compress/) |
+| Use randomness and cryptography | [OS entropy](random/mod.silk), [seeded generator for simulations](random/seeded.silk), [hashes, HMAC and key derivation](crypto/), [OpenSSL 3 provider](crypto/openssl/) |
+| Connect to a service | [Addresses, DNS and sockets](net/), [URI references](uri/mod.silk), [percent and form encoding](uri/percent.silk), [URLs and international hosts](url/), [HTTP/1.1 and WebSockets](http/), [HTTP/2 and HPACK](http/HTTP2.md), [TLS and HTTPS](tls/) |
+| Measure and schedule | [Clocks, civil time and time zones](time/), [benchmark sampling and statistics](bench/), [Chrome and Perfetto traces](trace/), [OTLP](trace/OTLP.md), [logs](log/) |
+| Read, write and run processes | [buffered I/O and transfers](io/), [files and glob scans](fs/), [paths](path/), [environment](env/), [processes](proc/), [signal watches](os/SIGNALS.md), [OS interfaces](os/) |
+| Call a Wasm guest | [Wire codecs, handles, streams and TypeScript](wasm/), [Node example](../examples/wasm_bridge/) |
+| Coordinate work | [Runtime](runtime/), [threads](thread/), [synchronization](sync/), [state machines](machine/) |
+| Build and test | [CLI](cli/), [build tasks](build/), [testing](testing/), [panic handling](panic/), [version ranges](semver/), [npm configuration](npm/), [Git repositories, objects and protocol v2](git/) |
 
-`SchemaRegistry.make()` creates an explicit empty in-memory provider. Add owned JSON or
-TOML-derived schemas with `SchemaRegistry.add(&mut registry, uri, move schema)`. The registry is
-reusable; `SchemaMetas.documents` supplies official metaschemas to register when explicitly
-referenced. Applications can instead implement filesystem, HTTP, embedded-resource or other
-providers and bind them with `Effect.provideMut<SchemaResolver>`. The validator has no default
-filesystem or network access and never executes schema code. `$dynamicRef`, `$recursiveRef`,
-vocabulary declarations and unevaluated-property/item annotations follow the selected dialect.
+## Conventions
 
-`format` is an annotation by default. Set `assertFormats` to check the standard formats;
-the 2020-12 format-assertion vocabulary also enables their assertions. Draft 7's optional
-`base64`/`application/json` content assertions require `assertContent = true`; newer drafts'
-content keywords remain annotations. Regex resource-limit errors are distinct from a
-non-match. Source parsing retains the existing JSON/TOML nesting limits.
+- Use snake_case for module paths, PascalCase for types and camelCase for functions and methods. Keep common types available at the parent module where practical.
+- Treat `str` and `&[u8]` as borrowed data. Keep the source alive and unchanged while using its views. String byte offsets count from zero and ranges exclude the end. Use `std.text.utf8` for scalar decoding and validation. Use grapheme boundaries for user-visible text selection.
+- Use `Option<T>` for ordinary absence and `Result<T, E>` when the caller needs a reason for failure. Iterators that can reject malformed input use `Ok(None)` for the end of input. The original inflate functions use `None` for decoding failure.
+- Owned containers take an `AllocRef` and release storage on drop. Keep the allocator alive longer than the container. Start with `new(a)` or `try withCapacity(a, count)`. In collections, `reserve(n)` budgets **additional** items. Reacquire borrowed views after growing a buffer.
+- Prefer caller-owned buffers for repeated work. For a codec returning a length, use only that prefix of the destination. An append operation adds to existing output. Check the individual codec's error contract before reusing a partially written buffer.
+- Share implementations across modules. Examples include UTF-8 decoding in editor positions and parsers, percent escaping in file URIs and URL components, and slice ordering in the filesystem and build tools.
 
-Invalid instances return `Output.valid = false` with keyword and instance JSON Pointers.
-Invalid schemas, unresolved references, and operational failures use typed errors.
-`Schema.toJson` produces the standard basic output as a `Value`, written with `Json.write`.
+## Test this checkout
 
-Run the pinned official conformance suite, including optional cases, from the repository root
-with:
+From the repository root, point both the import root and the standard library at this tree. The first command works without OpenSSL. The second requires OpenSSL 3 and includes the HTTPS, TLS, authenticated encryption, signature and key agreement tests. The third exercises the optional ICU dictionary tables.
 
 ```sh
-silk task --manifest-path ci/silk.toml --stdlib stdlib conformance json-schema --compiler /path/to/silkc --clang /path/to/clang
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/tests.silk
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 -lssl -lcrypto stdlib/openssl_tests.silk
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/text/word_dictionary_tests.silk
 ```
 
-The task downloads a checksum-pinned suite, builds the native runner with the compiler under
-test, and reports every failure without skips; `--suite DIR` uses a checkout of the suite at the
-pinned commit instead of the download. Selfhost CI runs it. IDNA data is reproducible with
-`scripts/unicode/generate-idna`. The `pattern` engine is `silk.text.regex`, Silk's
-own regular-expression engine; its Unicode tables come from SilkJS's
-`scripts/generate_unicode.py`.
+Use `--backend=llvm` to change backends and `-O3` for optimized checks. Add new tests to a reachable module under [the core root](tests.silk) or the applicable optional root. Each suite also runs tests in its dependencies. The [Unicode guide](text/) describes the larger conformance runs.
 
-## Compression
+The [standalone regression probe](../tools/stdlib/README.md) checks nested results from map insertion and reading at EOF on Linux x86-64.
 
-The compression modules cover the formats in Zig's `lib/std/compress` (reference commit
-`738d2be9d6b6ef3ff3559130c05159ef53336224`), and Brotli:
+## Scope and compatibility
 
-| Format | Encode | Decode |
-| --- | --- | --- |
-| Raw DEFLATE, zlib, gzip | `silk.compress.deflate.Encoder`, `EncodeWriter` | `silk.compress.inflate.Decoder` |
-| LZMA-alone (`.lzma`) | — | `silk.compress.lzma.Lzma.decode` |
-| Raw LZMA2 | — | `silk.compress.lzma2.Lzma2.decode` |
-| XZ (`.xz`, single LZMA2 filter per block) | — | `silk.compress.xz.Xz.decode` |
-| Zstandard | `silk.compress.zstd_encode.ZstdEncoder` | `silk.compress.zstd.Zstd` |
-| Brotli | `silk.compress.brotli_encode.BrotliEncoder` | `silk.compress.brotli.Brotli` |
-| Tar archives (ustar, GNU, pax), streamed | `silk.compress.tar.TarWriter` | `silk.compress.tar.TarReader` |
-| ZIP archives (stored or DEFLATE members, ZIP64) | — | `silk.compress.zip.ZipReader` |
+These modules adapt parts of [the original Silk library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk). See [the Silk license](LICENSE-silk) and the data licenses inside individual modules.
 
-DEFLATE encoding follows zlib: levels 0 to 9, its strategies and flush modes, preset dictionaries,
-and stored, fixed, or dynamic Huffman blocks, with raw, zlib, or deterministic gzip framing.
-LZMA, LZMA2, and XZ decode complete input buffers into caller-owned output buffers, with explicit
-`silk.compress.limits.DecodeLimits`. XZ verifies block checks, index records, and footers, and accepts concatenated streams and padding. Its supported block checks are none, CRC-32,
-CRC-64, and SHA-256. Other XZ filters are reported as unsupported, matching the reference's scope.
-The existing DEFLATE and Zstandard decoders provide incremental decoding.
-
-Zstandard encoding covers levels 1 to 22 with the reference `zstd` parameters and match strategies
-(hash tables, lazy hash chains, binary trees, and the optimal parser), in steps with flushes, an
-optional checksum, and the content size. Its frames decode with the reference `zstd` and are
-within about 1% of its size at each level, but are not the same bytes that it writes.
-
-Brotli encoding covers qualities 0 to 11: the bucket hashers and lazy matching of the reference
-`brotli` up to quality 9, and its binary tree hasher, shortest path search, static dictionary
-matches, and literal block splitting at 10 and 11, in steps with flushes. From quality 5
-literals have prefix codes for clusters of their contexts, and commands and distances are split
-into block types. Its streams decode with the reference `brotli` and are within about 1% of its
-size from quality 8, and within about 2.5% at the others.
-
-The Brotli decoder covers all of RFC 7932, including the static dictionary and its word
-transforms, and decodes incrementally into a window it allocates once. Regenerate its dictionary
-and transform tables with `scripts/brotli/generate-tables`, which fetches checksum-pinned sources
-from google/brotli.
-
-The shared native corpus includes independent liblzma fixtures and malformed-input cases.
-Regenerate them with `python compiler/fixtures/compression/generate.py` from the repository root.
-To check that `gzip`, an independent decoder, decodes Silk's raw, zlib and gzip output at every
-level, run from the repository root:
-
-```sh
-silk task --manifest-path ci/silk.toml --stdlib stdlib conformance deflate --compiler /path/to/silkc --clang /path/to/clang
-```
+- The network APIs cover blocking TCP and UDP, reusable HTTP/1.1 connections, multiplexed HTTP/2 clients and servers, content decoding, WebSocket sessions and optional OpenSSL 3 streams. The TLS client and server support ALPN and mutual authentication. Use `std.url.international.toAscii` explicitly for Unicode URLs.
+- The format guides document supported subsets, including JSON Schema keywords, YAML syntax, XML constructs, Markdown and archive encoders. Set output limits before decompressing untrusted data.
+- Git support includes worktree and bare reference snapshots, loose and packed objects, index validation and generation, HTTP reference discovery and protocol v2 fetch. npm reads configuration. Package resolution, workspaces and publication remain separate work.
+- Portable vectors use Silk operations. CPU feature queries and packed byte operations are available. Native vectorization depends on the compiler and target. Host-specific APIs focus on Linux and macOS.

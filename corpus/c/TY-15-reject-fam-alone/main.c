@@ -1,1 +1,0 @@
-struct AloneFlex { int a[]; };

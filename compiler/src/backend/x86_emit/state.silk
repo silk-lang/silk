@@ -1,0 +1,3924 @@
+//! Emitter state, symbol/rodata pools, AVX wrappers, branch relaxation, and prologue/epilogue (`backend.x86_emit.state`).
+import backend.ssa_function {
+  AbiExtension,
+  AbiValueClass,
+  ArchOperation,
+  AtomicOrdering,
+  Binary,
+  Block,
+  BlockExit,
+  CallAbi,
+  CallingConvention,
+  Cast,
+  Constant,
+  ConstantForm,
+  Count,
+  Definition,
+  Edge,
+  Extreme,
+  InlineAsm,
+  Instruction,
+  Kind,
+  Modify,
+  Operation,
+  OptLevel,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+  noValue,
+}
+import backend.x86_encode as enc
+import backend.x86_encode { Alu, Mem as X86Mem, Shift }
+import backend.x86_frame.types as xf
+import backend.x86_frame.types { FramePlan }
+import backend.x86_object as xobj
+import backend.x86_object { Function, ObjectError, Relocation, RelocationKind, RodataJumpEntry, Unsupported }
+import backend.x86_unwind { UnwindInfo }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectOk, testAlloc }
+
+pub struct LocalBranch {
+  pub opcodeAt: usize,
+  pub isJcc: bool,
+  pub cc: u8,
+  pub targetBlock: usize,
+  pub targetOffset: usize,
+  pub shortened: bool,
+  pub elided: bool,
+}
+
+// Hot branch / macro-fused compare+branch / indirect switch-jump site that `relaxBranches` prefers to
+// keep clear of 32B boundaries when it places a loop header.
+// When `branchIdx != usize.MAX`, the span dynamically tracks `em.localBranches[branchIdx].shortened`;
+// when `branchIdx == usize.MAX` (indirect `jmp *%reg`), the span is fixed `[startOff, endOff)`.
+pub struct JccSite {
+  pub startOff: usize,
+  pub endOff: usize,
+  pub branchIdx: usize,
+  pub blockId: usize,
+}
+
+pub struct Imm32 {
+  pub ok: bool,
+  pub value: i32,
+}
+
+pub struct JumpEntryRef {
+  pub rodataOffset: usize,
+  pub tableOffset: usize,
+  /// `< blockCount`: direct block target; `blockCount .. 2*blockCount-1`: pre-planned fallthrough
+  /// stub for block `targetBlock - blockCount`; `usize.MAX`: out-of-line stub at `stubOffset`.
+  pub targetBlock: usize,
+  /// An out-of-line stub's offset in `Emitter.code` (moved along by branch relaxation) when
+  /// `targetBlock` is `usize.MAX`.
+  pub stubOffset: usize,
+  /// Index into `Emitter.switchStubs` when `targetBlock == usize.MAX` and dedupable, else `usize.MAX`.
+  pub stubEntryIdx: usize,
+}
+
+pub struct LatchInPlace {
+  pub instIdx: usize,
+  pub resVal: u64,
+  pub aluOp: Alu,
+  pub dstReg: u8,
+  pub imm: i32,
+  pub is64: bool,
+  pub branchSide: u8,
+  pub selfLoopPreInc: bool,
+}
+
+// Out-of-line cold branch stub emitted after all blocks to materialize deferred multi-use
+// `Compare` sub-conditions (`fusedBranchCond == 7`) and/or edge copies off the hot path.
+// Action codes: `0` = none, `1` = store false (0), `2` = store true (1), `3` = evaluate Compare & store.
+pub struct ColdBranchStub {
+  pub patchIdx: usize,
+  pub blockIdx: usize,
+  pub edgeIdx: usize,
+  pub sub0: u64,
+  pub sub0Action: u8,
+  pub sub1: u64,
+  pub sub1Action: u8,
+}
+
+// The rest of a float-to-integer conversion for numbers out of range, placed after the function's
+// blocks. It leaves the result in `rax` and goes back to `doneAt`.
+pub struct SaturatingStub {
+  pub patchIdx: usize,
+  pub doneAt: usize,
+  pub xmm: u8,
+  pub isDouble: bool,
+  pub dstBits: usize,
+  pub isSigned: bool,
+}
+
+// Deduplicated switch edge-copy stub (`copyLen` bytes of position-independent edge copies at
+// `codeOff` followed by `jmp targetBlock`), shared across arms and across switches in a function.
+pub struct SwitchStubEntry {
+  pub hash: u64,
+  pub targetBlock: usize,
+  pub codeOff: usize,
+  pub copyLen: usize,
+  pub next: usize,
+}
+
+// Result of finalizing/reusing a switch edge-copy stub:
+// `kind == 0`: zero copies (jump straight to `targetBlock`);
+// `kind == 1`: matches `targetBlock`'s pre-planned fallthrough stub;
+// `kind == 2`: out-of-line stub at `off` (optional `em.switchStubs` index `entryIdx`).
+pub struct StubRef {
+  pub kind: u8,
+  pub off: usize,
+  pub entryIdx: usize,
+}
+
+// Deduplicated `.rodata` jump table shared by switches with identical `(span, slots[], stubs[])`.
+pub struct SwitchTableEntry {
+  pub hash: u64,
+  pub tableOff: usize,
+  pub span: usize,
+  pub jumpRefStart: usize,
+}
+
+pub struct MemTestEntry {
+  pub cmpOpVal: u64,
+  pub addrVal: u64,
+  pub loadOff: u64,
+  pub loadBits: usize,
+  pub mask: u64,
+}
+
+pub owned struct LatchSnippet {
+  pub blockId: usize,
+  pub code: ByteBuf,
+}
+
+pub struct Bswap64Match {
+  pub src: u64,
+  pub truncA: u64,
+  pub truncB: u64,
+}
+
+// ---- Block Exits & Parallel Edge Copies ----
+pub struct GpMove {
+  // 0 = physical GPR (`srcReg`), 1 = 64-bit stack slot (`[rbp + srcOff]`),
+  // 2 = SSA constant (`srcVal`), 3 = zero, 4 = slot address (`lea [rbp + srcOff]`),
+  // 5 = raw 64-bit immediate (`srcVal`), 6 = typed local-slot load (`[rbp + srcOff]`, `srcBytes`).
+  pub srcKind: u8,
+  pub srcBytes: u8,
+  pub srcVal: u64,
+  pub srcReg: u8,
+  pub srcOff: i32,
+  pub dstIsReg: bool,
+  pub dstReg: u8,
+  pub dstOff: i32,
+  pub done: bool,
+}
+
+pub struct XmmMove {
+  // 0 = physical XMM (`srcReg`), 1 = stack slot (`[rbp + srcOff]`),
+  // 2 = SSA constant/value (`srcVal`), 3 = zero, 4 = small vector (1..8B via `loadSmallVecToXmm`),
+  // 5 = general vector addr (`vectorAddr` -> `movdqu`).
+  pub srcKind: u8,
+  pub width: u8, // 4 = f32, 8 = f64, 16 = 128-bit vector
+  pub srcVal: u64,
+  pub srcReg: u8,
+  pub srcOff: i32,
+  pub dstIsReg: bool,
+  pub dstReg: u8,
+  pub dstOff: i32,
+  pub done: bool,
+}
+
+// Synthetic set of up to 4 hot acyclic pure-GPR copies hoisted after switch jump-table lookup
+// (right before `jmp *%r10`), strictly preserving `%r10` and `%r11`.
+pub struct HoistCopySet {
+  pub count: usize,
+  pub dstRegs: [4]u8,
+  pub srcVals: [4]u64,
+  pub dstMask: u64,
+}
+
+pub fn noCopies() -> HoistCopySet {
+  return HoistCopySet {
+    .count = 0usize,
+    .dstRegs = { 0, 0, 0, 0 },
+    .srcVals = { none(), none(), none(), none() },
+    .dstMask = 0,
+  }
+}
+
+pub owned struct SwitchPlan {
+  pub ok: bool,
+  pub minCase: u64,
+  pub spanU: usize,
+  pub slotEdges: Vec<usize>,
+  pub checked: bool,
+  pub constAltVal: u64,
+  pub defaultInTable: bool,
+  pub defaultReachable: bool,
+  pub hoistMode: u8,
+  pub hoistEdgeIdx: usize,
+  pub hoistSet: HoistCopySet,
+}
+
+pub owned struct Emitter {
+  pub optimizeC: bool,
+  pub readerPrefix: usize,
+  // The variable in the last memory operand of `placedMem` that is relative to rip.
+  pub placeSymbol: usize,
+  pub alloc: AllocRef,
+  pub hasUnsupported: bool,
+  pub unsupportedDetail: ByteBuf,
+  pub code: ByteBuf,
+  pub relocations: Vec<Relocation>,
+  pub symbols: Vec<ByteBuf>,
+  pub symTable: Vec<usize>,
+  pub rodata: ByteBuf,
+  pub rodataFpVals: Vec<u64>,
+  pub rodataFpOffs: Vec<usize>,
+  pub rodataF32Vals: Vec<u32>,
+  pub rodataF32Offs: Vec<usize>,
+  pub rodataJumps: Vec<RodataJumpEntry>,
+  pub hoistedSwitchDispAt: usize,
+  pub hoistedSwitchTableIdx: usize,
+  pub firstEpilogueOff: usize,
+  pub jumpRefs: Vec<JumpEntryRef>,
+  pub switchStubs: Vec<SwitchStubEntry>,
+  pub switchStubBuckets: Vec<usize>,
+  pub switchTables: Vec<SwitchTableEntry>,
+  pub ftStubPool: ByteBuf,
+  pub ftStubPoolOff: Vec<usize>,
+  pub ftStubLen: Vec<usize>,
+  pub ftStubHash: Vec<u64>,
+  pub ftStubOffsets: Vec<usize>,
+  pub ftStubPlacedBefore: Vec<u8>,
+  pub ftStubRefCount: Vec<usize>,
+  pub locations: Vec<u64>,
+  pub blockOffsets: Vec<usize>,
+  pub emittedBlk: Vec<u8>,
+  // 0 ordinary, 1 rotated loop body, 2..8 byte count of a single preplaced
+  // latch. Align these tiny loops at their latch instead of the rotated body.
+  pub tailDupHeaders: Vec<u8>,
+  pub predCounts: Vec<usize>,
+  pub localBranches: Vec<LocalBranch>,
+  pub jccSites: Vec<JccSite>,
+  pub inInnerLoop: Vec<u8>,
+  pub switchCount: usize,
+  pub lastCmpStartOff: usize,
+  pub lastCmpEndOff: usize,
+  /// Set by whatever uses R10, until `noteTenth` records where that was.
+  pub tenthUsed: bool,
+  /// The constant vector loaded last for a single use, its code and its place in the pool.
+  pub splatVal: u64,
+  pub splatStart: usize,
+  pub splatEnd: usize,
+  pub splatConst: usize,
+  /// The vector constants that loops have in registers.
+  pub kept: Vec<xf.Kept>,
+  /// The integer register repeated in every lane last for a single use, and the code that did it.
+  pub amountVal: u64,
+  pub amountStart: usize,
+  pub amountEnd: usize,
+  pub amountReg: u8,
+  pub coldBranchStubs: Vec<ColdBranchStub>,
+  pub saturatingStubs: Vec<SaturatingStub>,
+  // The copies that the only branch to block `aheadFor` made before its test for its other way out.
+  // Their registers may hold on to the values through the block.
+  pub aheadFor: usize,
+  pub ahead: HoistCopySet,
+  pub frame: FramePlan,
+  pub knownBool: Vec<u8>,
+  /// Nonzero for a byte or halfword whose register may hold anything above its own bits, since no
+  /// use reads them (`control.computeHighFree`). Empty when the function has none.
+  pub highFree: Vec<u8>,
+  pub retTargetVal: u64,
+  pub flagsVal: u64,
+  pub flagsBits: usize,
+  pub flagsFromAnd: bool,
+  pub flagsKnownMask: u64,
+  pub cmpFlagsVal: u64,
+  pub cmpFlagsCc: u8,
+  pub cmpOpsLhs: u64,
+  pub cmpOpsRhs: u64,
+  pub cmpOpsBits: usize,
+  pub preZeroCmpVal: u64,
+  pub preZeroCmpReg: u8,
+  pub curInstPos: usize,
+  pub curFusedCmp: usize,
+  pub keepCmpFlags: bool,
+  pub preservedFlags: bool,
+  // The condition an `Overflow` left in the flags for the select after it.
+  pub overflowCc: u8,
+  /// The block whose branch was emitted last with the processor's flags known to compare two values,
+  /// and those, as in `cmpOpsLhs`: they still do where only that branch leads.
+  pub exitCmpBlock: usize,
+  pub exitCmpLhs: u64,
+  pub exitCmpRhs: u64,
+  pub exitCmpBits: usize,
+  pub lastIntCmpVal: u64,
+  pub lastIntCmpReg: u8,
+  pub lastIntCmpLhs: u64,
+  pub lastIntCmpRhs: u64,
+  pub lastIntCmpPred: Predicate,
+  pub lastIntCmpBits: usize,
+  pub inPlaceLatchVal: u64,
+  pub inPlaceLatchReg: u8,
+  pub r11CacheVal: u64,
+  pub lastRcxVal: u64,
+  pub lastXmm0Val: u64,
+  pub lastXmm0Double: bool,
+  pub xmm1Zero: bool,
+  pub lastSpillGpVal: u64,
+  pub lastSpillUnsaved: bool,
+  pub skipSpillStoreVal: u64,
+  pub skipFlagSpillVal: u64,
+  pub memTests: [4]MemTestEntry,
+  pub memTestCount: usize,
+  /// A block ending in `branch ((base >> index) & 1) != 0` emits `bt base, index` at the shift
+  /// and branches on CF: the shift instruction, the skipped `and` instructions, and the branch
+  /// condition (`btCondVal`, none when no block does this now). An update in memory leaves its
+  /// condition there too.
+  pub btShiftInst: usize,
+  pub btSkipAnd: usize,
+  pub btSkipMask: usize,
+  pub btCondVal: u64,
+  /// A mask only the block's closing branch tests, so nothing reads its value.
+  pub testOnlyVal: u64,
+  /// The side of that mask which stays in memory: the extension of a byte or halfword loaded there.
+  pub testLoadVal: u64,
+  pub btTrueCc: u8,
+  pub btBase: u64,
+  pub btIndex: u64,
+  pub btImm: u8,
+  pub btIs64: bool,
+  pub curBlock: usize,
+  pub loopHoistBodyOff: usize,
+  pub loopXmmHoistBodyOff: usize,
+  pub blockOrderPos: Vec<usize>,
+  pub hoistedLoopXmmHdrPos: usize,
+  pub hoistedLoopXmmLatchPos: usize,
+  pub hoistedLoopXmmIsConst: [2]u8,
+  pub hoistedLoopXmmConstBits: [2]u64,
+  pub hoistedLoopXmmConstDouble: [2]u8,
+  pub shrinkWrapMode: bool,
+  pub didShrinkWrap: bool,
+  pub shrinkLeafBlk: usize,
+  pub fixedGpCount: usize,
+  pub fixedFpCount: usize,
+  pub fixedStackBytes: u64,
+  pub unwind: UnwindInfo,
+  pub symbol: ByteBuf,
+}
+
+pub const USIZE_MAX: usize = ~0usize
+pub const U64_MAX: u64 = ~0u64
+
+pub fn sliceView(s: &[u8], start: usize, length: usize) -> &[u8] {
+  return s[start..(start + length)]
+}
+
+pub fn pushRepeated<T>(v: &mut Vec<T>, val: T, count: usize) -> Result<bool, AllocError> {
+  return v.pushRepeated(val, count)
+}
+
+pub fn zeroedBytes(a: AllocRef, count: usize) -> Result<ByteBuf, AllocError> {
+  var buf = try ByteBuf.withCapacity(a, count)
+  try buf.pushRepeated(0, count)
+  return .Ok(buf)
+}
+
+pub fn failUnsupported(em: &mut Emitter, what: &[u8]) -> Result<bool, AllocError> {
+  em.unsupportedDetail.clear()
+  try em.unsupportedDetail.pushBytes(what)
+  try em.unsupportedDetail.pushStr(" in ")
+  try em.unsupportedDetail.pushBytes(em.symbol.asBytes())
+  em.hasUnsupported = true
+  return .Err(AllocError.OutOfMemory)
+}
+
+pub fn failUnsupportedVal(em: &mut Emitter, what: &[u8]) -> Result<bool, AllocError> {
+  return failUnsupported(em, what)
+}
+
+// Forward declarations
+pub fn isNakedFunction(function: &SsaFunction) -> bool
+pub fn recordLocation(em: &mut Emitter, place: u64) -> Result<bool, AllocError>
+fn hashSymbolName(name: &[u8]) -> u64
+fn rehashSymTable(em: &mut Emitter, newCap: usize) -> Result<bool, AllocError>
+pub fn internSymbol(em: &mut Emitter, name: &[u8]) -> Result<usize, AllocError>
+pub fn addReloc(em: &mut Emitter, offset: usize, kind: RelocationKind, name: &[u8], addend: i64) -> Result<bool, AllocError>
+pub fn addRodata16(em: &mut Emitter, bytes: &[u8]) -> Result<usize, AllocError>
+pub fn addRodata32(em: &mut Emitter, bytes: &[u8]) -> Result<usize, AllocError>
+pub fn addRodataFp64(em: &mut Emitter, bits: u64) -> Result<usize, AllocError>
+pub fn addRodataFp32(em: &mut Emitter, bits: u32) -> Result<usize, AllocError>
+pub fn isFusedSelectCond(em: &Emitter, val: u64) -> bool
+pub fn isFoldedMemLoad(em: &Emitter, val: u64) -> bool
+pub fn isFoldedByteCmpZext(em: &Emitter, val: u64) -> bool
+pub fn isFoldedByteCmpSext(function: &SsaFunction, val: u64) -> bool
+pub fn isFoldedByteAluZext(em: &Emitter, val: u64) -> bool
+pub fn vec8PairRole(em: &Emitter, val: u64) -> u8
+pub fn vec8PairPartner(em: &Emitter, val: u64) -> u64
+pub fn vec8StoreKind(em: &Emitter, instId: usize) -> u8
+pub fn vec8StoreLoInst(em: &Emitter, instId: usize) -> usize
+fn vec16ConstLane(function: &SsaFunction, val: u64) -> u64
+pub fn vec16MaxBound(function: &SsaFunction, val: u64, depth: usize) -> u64
+pub fn isFoldedRmwLoad(em: &Emitter, val: u64) -> bool
+pub fn isFoldedRmwBin(em: &Emitter, val: u64) -> bool
+pub fn isFoldedRmwInner(em: &Emitter, val: u64) -> bool
+pub fn isUpdateTest(em: &Emitter, val: u64) -> bool
+pub fn accessKeepsFlags(em: &Emitter, function: &SsaFunction, inst: &Instruction) -> bool
+pub fn isFoldedPromotedRmw(em: &Emitter, val: u64) -> bool
+pub fn foldedLoadClashesReg(em: &Emitter, function: &SsaFunction, loadVal: u64, reg: u8) -> bool
+pub fn instCouldClobberReg(inst: &Instruction, reg: u8) -> bool
+pub fn fusedCmpReadsReg(em: &Emitter, function: &SsaFunction, cmpInstId: usize, reg: u8) -> bool
+pub fn frameBaseReg(frame: &FramePlan) -> u8
+pub fn localMem(frame: &FramePlan, off: i32) -> X86Mem
+pub fn localMemIndex(frame: &FramePlan, idx: u8, scale: u8, off: i32) -> X86Mem
+pub fn hoistedSymReg(em: &Emitter, symIdx: usize) -> u8
+pub fn hoistedIntReg(em: &Emitter, bits: u64) -> u8
+pub fn mulPairRole(em: &Emitter, val: u64) -> u8
+pub fn mulPairPartner(em: &Emitter, val: u64) -> u64
+pub fn fusedCarryRole(em: &Emitter, val: u64) -> u8
+pub fn fusedCarryPartner(em: &Emitter, val: u64) -> u64
+pub fn fusedBranchCondKind(em: &Emitter, val: u64) -> u8
+pub fn isValDefinedInBlock(em: &Emitter, blockIdx: usize, val: u64) -> bool
+pub fn isFusedVecMulAcc(em: &Emitter, val: u64) -> bool
+pub fn isFusedBit7Mask(em: &Emitter, val: u64) -> bool
+pub fn addrValUsesReg(em: &Emitter, function: &SsaFunction, addrVal: u64, reg: u8) -> bool
+pub fn cmpOperandUsesReg(em: &Emitter, function: &SsaFunction, val: u64, reg: u8) -> bool
+pub fn fusedCmpReadsXmm(em: &Emitter, function: &SsaFunction, fusedCmp: usize, xmmReg: u8) -> bool
+pub fn foldedLeaScale(em: &Emitter, val: u64) -> u8
+pub fn foldedLeaBase(em: &Emitter, val: u64) -> u64
+pub fn foldedLeaIndex(em: &Emitter, val: u64) -> u64
+pub fn foldedLeaDisp(em: &Emitter, val: u64) -> i32
+pub fn unwrapShiftAmtMask(em: &Emitter, function: &SsaFunction, amt: u64) -> u64
+pub fn hasFeat(em: &Emitter, bit: u64) -> bool
+pub fn isFusedNot(em: &Emitter, val: u64) -> bool
+pub fn isFusedIntoConsumer(em: &Emitter, val: u64) -> bool
+pub fn isFusedBlsrSub(em: &Emitter, val: u64) -> bool
+pub fn isFusedFmaNeg(em: &Emitter, val: u64) -> bool
+pub fn canLoadGpNoFlagsEmit(function: &SsaFunction, val: u64) -> bool
+pub fn blockWantsLiveCmpFlags(em: &Emitter, function: &SsaFunction, blockIdx: usize, startIdx: usize, cmpVal: u64, cmpLhs: u64, cmpRhs: u64, cmpBits: usize) -> bool
+fn instReadsRegForCmpHoist(em: &Emitter, function: &SsaFunction, instIdx: usize, reg: u8) -> bool
+pub fn regOrLoadPreservesFlags(em: &Emitter, function: &SsaFunction, val: u64) -> bool
+pub fn cmpMatchesFlagsVal(em: &Emitter, function: &SsaFunction, val: u64) -> bool
+pub fn findMemTestIdx(em: &Emitter, cmpOpVal: u64) -> usize
+pub fn memTestUsesReg(em: &Emitter, function: &SsaFunction, val: u64, reg: u8) -> bool
+pub fn memTestReadsReg(em: &Emitter, function: &SsaFunction, reg: u8) -> bool
+pub fn instSafeAcrossMemTest(function: &SsaFunction, instIdx: usize, inst: &Instruction) -> bool
+pub fn canEncodeMemTest(loadBits: usize, mask: u64) -> bool
+fn collectMemTestLeafReg(em: &Emitter, function: &SsaFunction, val: u64, outReg: &mut u8) -> bool
+pub fn collectMemTestAddrRegs(em: &Emitter, function: &SsaFunction, addrVal: u64, reg0: &mut u8, reg1: &mut u8) -> bool
+fn isZeroByteFoldedInst(em: &Emitter, instIdx: usize, inst: &Instruction) -> bool
+fn canHoistPreZeroDst2(em: &Emitter, function: &SsaFunction, insts: &[usize], startPos: usize, k: usize, cmp1Dst: u8, left1: u64, right1: u64, dst2: u8) -> bool
+pub fn findFollowupReuseCmp(em: &Emitter, function: &SsaFunction, blockIdx: usize, startPos: usize, cmp1Result: u64, cmp1Dst: u8, left1: u64, right1: u64, effLeft1: u64, effRight1: u64, bits: usize) -> u64
+pub fn emitMovssRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitMovssMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError>
+pub fn emitMovsdRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitMovsdMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError>
+pub fn emitMovapsRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPxorRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitXorpsZero(em: &mut Emitter, dst: u8) -> Result<bool, AllocError>
+pub fn emitMovdquRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitMovdquMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError>
+pub fn emitMovdqaRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitMovdqaMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError>
+pub fn emitMovqRmXmm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitMovqMrXmm(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError>
+pub fn emitMovdToXmm(em: &mut Emitter, dstXmm: u8, srcGp: u8) -> Result<bool, AllocError>
+pub fn emitMovqToXmm(em: &mut Emitter, dstXmm: u8, srcGp: u8) -> Result<bool, AllocError>
+pub fn emitMovdFromXmm(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError>
+pub fn emitMovqFromXmm(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError>
+pub fn emitUcomiFloatRr(em: &mut Emitter, isDouble: bool, left: u8, right: u8) -> Result<bool, AllocError>
+pub fn emitUcomiFloatRm(em: &mut Emitter, isDouble: bool, left: u8, mem: X86Mem) -> Result<usize, AllocError>
+pub fn emitCvttFloat2Si(em: &mut Emitter, isDouble: bool, wide64: bool, gprDst: u8, xmmSrc: u8) -> Result<bool, AllocError>
+pub fn emitCvtss2sd(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitCvtsd2ss(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitCvtsi2Float(em: &mut Emitter, isDouble: bool, wide64: bool, dst: u8, srcGp: u8) -> Result<bool, AllocError>
+pub fn emitAddFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitSubFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitMulFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitDivFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitSqrtFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPorRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPandRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPandnRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPaddRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPsubRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPcmpeqRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPcmpgtRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPmovmskb(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError>
+pub fn emitPshufdRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPshuflwRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPshufhwRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPunpcklqdqRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPunpckhqdqRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPunpcklbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPunpckhbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPunpcklwdRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitShufpdRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPsllImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPsrlImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPsraImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPslldq(em: &mut Emitter, dst: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPsrldq(em: &mut Emitter, dst: u8, imm: u8) -> Result<bool, AllocError>
+pub fn emitPsllRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError>
+pub fn emitPsrlRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError>
+pub fn emitPsraRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError>
+pub fn emitPackuswbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPacksswbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPackssdwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPshufbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPsadbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError>
+pub fn emitPinsrw(em: &mut Emitter, dst: u8, srcGp: u8, imm: u8) -> Result<bool, AllocError>
+pub fn isFusedTrunc(em: &Emitter, val: u64) -> bool
+pub fn isZextAlias(em: &Emitter, val: u64) -> bool
+pub fn isXmmMask16(em: &Emitter, val: u64) -> bool
+pub fn matchesSwitchConstVal(function: &SsaFunction, srcVal: u64, constVal: u64, constAltVal: u64) -> bool
+pub fn patchLocalBranchToBlock(em: &mut Emitter, brIdx: usize, targetBlock: usize)
+pub fn addRodataReloc(em: &mut Emitter, codeOffset: usize, rodataOffset: usize) -> Result<bool, AllocError>
+pub fn emitJmp(em: &mut Emitter) -> Result<usize, AllocError>
+pub fn emitJcc(em: &mut Emitter, cc: u8) -> Result<usize, AllocError>
+pub fn recordHotBranchSite(em: &mut Emitter, brIdx: usize, opAt: usize, allowFuse: bool, force: bool) -> Result<bool, AllocError>
+pub fn emitHotJcc(em: &mut Emitter, cc: u8) -> Result<usize, AllocError>
+pub fn emitJmpBlock(em: &mut Emitter, targetBlock: usize) -> Result<bool, AllocError>
+pub fn emitJccBlock(em: &mut Emitter, cc: u8, targetBlock: usize) -> Result<bool, AllocError>
+pub fn patchHere(em: &mut Emitter, brIdx: usize)
+pub fn patchTo(em: &mut Emitter, brIdx: usize, targetOffset: usize)
+fn mapOldOffset(oldOff: usize, brs: &[LocalBranch], sb: &[usize]) -> usize
+fn mapOldOffsetWithPads(oldOff: usize, brs: &[LocalBranch], sb: &[usize], padOffs: &[usize], padPrefix: &[usize]) -> usize
+fn resolveBranchTargets(bOffs: &[usize], ftOffs: &[usize], brs: &mut [LocalBranch])
+fn computeSavedPrefix(brs: &[LocalBranch], sb: &mut [usize])
+fn markShortenedBranches(brs: &mut [LocalBranch], sb: &[usize]) -> bool
+fn appendRangeWithPads(newCode: &mut ByteBuf, oldBytes: &[u8], from: usize, to: usize, padOffs: &[usize], padLens: &[usize], padIdx: &mut usize) -> Result<bool, AllocError>
+fn buildCompactedCode(a: AllocRef, oldBytes: &[u8], brs: &[LocalBranch], sb: &[usize], padOffs: &[usize], padLens: &[usize], padPrefix: &[usize]) -> Result<ByteBuf, AllocError>
+fn jccSiteSpan(site: JccSite, brs: &[LocalBranch]) -> usize
+pub fn relaxBranches(em: &mut Emitter) -> Result<bool, AllocError>
+pub fn callExternal(em: &mut Emitter, name: &[u8]) -> Result<bool, AllocError>
+pub fn sysvGpArg(index: usize) -> u8
+pub fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> Result<bool, AllocError>
+pub fn emitEpilogueNoRet(em: &mut Emitter) -> Result<bool, AllocError>
+pub fn emitEpilogue(em: &mut Emitter) -> Result<bool, AllocError>
+pub fn copiesEpilogue(em: &Emitter) -> bool
+pub fn valOff(em: &Emitter, val: u64) -> i32
+pub fn valReg(em: &Emitter, val: u64) -> u8
+fn inHoistedXmmLoop(em: &Emitter) -> bool
+pub fn isHoistedXmmBackEdge(em: &Emitter, fromBlk: usize, targetBlock: usize) -> bool
+pub fn hoistedFpReg(em: &Emitter, bits: u64, isDouble: bool) -> u8
+pub fn valSlotBase(em: &Emitter, val: u64) -> i32
+pub fn fusedLoadBytes(em: &Emitter, val: u64) -> u8
+pub fn fusedLoadOff(em: &Emitter, val: u64) -> i32
+pub fn isFusedCallStore(em: &Emitter, val: u64) -> bool
+pub fn foldedAddrKind(em: &Emitter, val: u64) -> u8
+pub fn foldedAddrBase(em: &Emitter, val: u64) -> u64
+pub fn foldedAddrIndex(em: &Emitter, val: u64) -> u64
+pub fn foldedAddrScale(em: &Emitter, val: u64) -> u8
+pub fn foldedAddrDisp(em: &Emitter, val: u64) -> i32
+pub fn rematOffsetBaseReg(em: &Emitter, val: u64) -> u8
+pub fn isKnownBool(em: &Emitter, val: u64) -> bool
+pub fn spilledGpOff(em: &Emitter, function: &SsaFunction, value: u64) -> i32
+pub fn slotOff(em: &Emitter, slot: usize) -> i32
+pub fn dstRegOrScratch(em: &Emitter, val: u64, scratch: u8) -> u8
+pub fn constBitsImm32(function: &SsaFunction, value: u64, bits: usize) -> Imm32
+pub fn holdsFlags(em: &Emitter) -> bool
+pub fn clearRegCache(em: &mut Emitter, reg: u8)
+pub fn isCleanSpillCacheVal(function: &SsaFunction, val: u64) -> bool
+pub fn valXmm(em: &Emitter, value: u64) -> u8
+pub fn dstXmmOrScratch(em: &Emitter, result: u64, scratch: u8) -> u8
+pub fn maskBits(value: u64, bits: usize) -> u64
+pub fn isNonNegZeroExt32(function: &SsaFunction, val: u64) -> bool
+fn isZeroExtendedIntDirect(function: &SsaFunction, val: u64, bits: usize) -> bool
+fn isZeroExtendedIntDepth(function: &SsaFunction, val: u64, bits: usize, depth: usize, seen0: u64, seen1: u64, seen2: u64) -> bool
+pub fn isZeroExtendedInt(function: &SsaFunction, val: u64, bits: usize) -> bool
+fn isValueMaskedToBitsDepth(function: &SsaFunction, val: u64, maskBitsW: usize, depth: usize, seen0: u64, seen1: u64, seen2: u64) -> bool
+pub fn isValueMaskedToBits(function: &SsaFunction, val: u64, maskBitsW: usize) -> bool
+pub fn maskBitMask(elements: usize) -> u64
+pub fn bytesEndsWith(hay: &[u8], suf: &[u8]) -> bool
+pub fn bytesEqual(a: &[u8], b: &[u8]) -> bool
+pub fn alignI32(value: i32, align: i32) -> i32
+pub fn alignUpU64(value: u64, align: u64) -> u64
+
+pub fn isNakedFunction(function: &SsaFunction) -> bool {
+  if (function.arguments.len() != 0usize || function.slotCount() != 0usize || function.blockCount() != 1usize) {
+    return false
+  }
+  const blk = function.block(0usize)
+  if (blk.exit != BlockExit.Unreachable) { return false }
+  const insts = blk.instructions.asSlice()
+  var liveCount = 0usize
+  var hasNoReturnAsm = false
+  var i = 0usize
+  while (i < insts.len) {
+    const inst = function.instructionRef(insts[i])
+    if (!inst.removed) {
+      liveCount = liveCount + 1usize
+      match inst.operation {
+        Operation.InlineAsm { noReturn, .. } => {
+          if (noReturn && inst.operandCount == 0usize && inst.kind.isUnit()) {
+            hasNoReturnAsm = true
+          }
+        },
+        _ => {},
+      }
+    }
+    i = i + 1usize
+  }
+  return liveCount == 1usize && hasNoReturnAsm
+}
+
+pub fn recordLocation(em: &mut Emitter, place: u64) -> Result<bool, AllocError> {
+  const off = @cast<u64>(em.code.len())
+  try em.locations.push(off)
+  return em.locations.push(place)
+}
+
+fn hashSymbolName(name: &[u8]) -> u64 {
+  var h: u64 = 14695981039346656037u64
+  var i = 0usize
+  while (i < name.len) {
+    h = (h ^ @cast<u64>(name[i]))
+    h = (h * 1099511628211)
+    i = i + 1usize
+  }
+  return h
+}
+
+fn rehashSymTable(em: &mut Emitter, newCap: usize) -> Result<bool, AllocError> {
+  var table = try Vec<usize>.withCapacity(em.alloc, newCap)
+  try table.pushRepeated(~0usize, newCap)
+  const mask = newCap - 1usize
+  const tMut = table.asMutSlice()
+  const syms = em.symbols.asSlice()
+  var i = 0usize
+  while (i < syms.len) {
+    var slot = @cast<usize>(hashSymbolName(syms[i].asBytes())) & mask
+    while (tMut[slot] != ~0usize) {
+      slot = (slot + 1usize) & mask
+    }
+    tMut[slot] = i
+    i = i + 1usize
+  }
+  em.symTable = table
+  return .Ok(true)
+}
+
+pub fn internSymbol(em: &mut Emitter, name: &[u8]) -> Result<usize, AllocError> {
+  const symLen = em.symbols.len()
+  const cap = em.symTable.len()
+  if (cap == 0usize && symLen < 16) {
+    const syms = em.symbols.asSlice()
+    var at = 0usize
+    while (at < syms.len) {
+      if (syms[at].eqStr(name)) { return .Ok(at) }
+      at = at + 1usize
+    }
+    try em.symbols.push(try ByteBuf.fromSlice(em.alloc, name))
+    return .Ok(symLen)
+  }
+  if (cap == 0usize) {
+    try rehashSymTable(em, 64)
+  } else if ((symLen + 1usize) * 2 > cap) {
+    try rehashSymTable(em, cap * 2)
+  }
+  const curCap = em.symTable.len()
+  const mask = curCap - 1usize
+  var slot = @cast<usize>(hashSymbolName(name)) & mask
+  const syms = em.symbols.asSlice()
+  const table = em.symTable.asSlice()
+  while (table[slot] != ~0usize) {
+    const existing = table[slot]
+    if (syms[existing].eqStr(name)) { return .Ok(existing) }
+    slot = (slot + 1usize) & mask
+  }
+  const idx = symLen
+  try em.symbols.push(try ByteBuf.fromSlice(em.alloc, name))
+  const tMut = em.symTable.asMutSlice()
+  tMut[slot] = idx
+  return .Ok(idx)
+}
+
+pub fn addReloc(em: &mut Emitter, offset: usize, kind: RelocationKind, name: &[u8], addend: i64) -> Result<bool, AllocError> {
+  const target = try internSymbol(em, name)
+  return em.relocations.push(Relocation {
+    .offset = offset, .kind = kind, .target = target, .addend = addend,
+  })
+}
+
+/// Completes the instruction just emitted, whose offset field is at `at`: if `mem` is a variable of
+/// this unit (`placedMem`), the linker fills in how far away it is.
+pub fn settle(em: &mut Emitter, mem: X86Mem, at: usize) -> Result<bool, AllocError> {
+  if (!mem.rip) { return .Ok(true) }
+  return em.relocations.push(Relocation {
+    .offset = at, .kind = RelocationKind.Pc32, .target = em.placeSymbol,
+    .addend = @cast<i64>(mem.disp) - @cast<i64>(em.code.len() - at),
+  })
+}
+
+/// Address a private pool and the unit's own variables directly. Other symbols
+/// keep their GOT indirection, including external and weak definitions.
+pub fn loadSymbolBase(em: &mut Emitter, f: &SsaFunction, sym: usize, reg: u8) -> Result<bool, AllocError> {
+  if (sym == f.literalSymbol) {
+    const at = try enc.lea64(&mut em.code, reg, X86Mem.ripRel(0))
+    return addRodataReloc(em, at, 0)
+  }
+  if (f.isOwn(sym)) {
+    const at = try enc.lea64(&mut em.code, reg, X86Mem.ripRel(0))
+    return addReloc(em, at, RelocationKind.Pc32, f.symbolName(sym), -4)
+  }
+  const at = try enc.movRm64(&mut em.code, reg, X86Mem.ripRel(0))
+  return addReloc(em, at, RelocationKind.GotPcRel, f.symbolName(sym), -4)
+}
+
+pub fn addRodata16(em: &mut Emitter, bytes: &[u8]) -> Result<usize, AllocError> {
+  if (bytes.len == 16) {
+    const existing = em.rodata.asBytes()
+    var off = 0usize
+    while (off + 16 <= existing.len) {
+      var eq = true
+      var k = 0usize
+      while (k < 16) {
+        if (existing[off + k] != bytes[k]) {
+          eq = false
+          break
+        }
+        k = k + 1usize
+      }
+      if (eq) { return .Ok(off) }
+      off = off + 16
+    }
+  }
+  while (em.rodata.len() % 16 != 0usize) {
+    try enc.byte(&mut em.rodata, 0)
+  }
+  const off = em.rodata.len()
+  try em.rodata.pushBytes(bytes)
+  return .Ok(off)
+}
+
+pub fn addRodata32(em: &mut Emitter, bytes: &[u8]) -> Result<usize, AllocError> {
+  if (bytes.len == 32) {
+    const existing = em.rodata.asBytes()
+    var off = 0usize
+    while (off + 32 <= existing.len) {
+      var eq = true
+      var k = 0usize
+      while (k < 32) {
+        if (existing[off + k] != bytes[k]) {
+          eq = false
+          break
+        }
+        k = k + 1usize
+      }
+      if (eq) { return .Ok(off) }
+      off = off + 32
+    }
+  }
+  while (em.rodata.len() % 32 != 0usize) {
+    try enc.byte(&mut em.rodata, 0)
+  }
+  const off = em.rodata.len()
+  try em.rodata.pushBytes(bytes)
+  return .Ok(off)
+}
+
+pub fn addRodataFp64(em: &mut Emitter, bits: u64) -> Result<usize, AllocError> {
+  const vals = em.rodataFpVals.asSlice()
+  const offs = em.rodataFpOffs.asSlice()
+  var k = 0usize
+  while (k < vals.len) {
+    if (vals[k] == bits) { return .Ok(offs[k]) }
+    k = k + 1usize
+  }
+  while (em.rodata.len() % 8 != 0usize) {
+    try enc.byte(&mut em.rodata, 0)
+  }
+  const off = em.rodata.len()
+  try enc.u64Le(&mut em.rodata, bits)
+  try em.rodataFpVals.push(bits)
+  try em.rodataFpOffs.push(off)
+  return .Ok(off)
+}
+
+pub fn addRodataFp32(em: &mut Emitter, bits: u32) -> Result<usize, AllocError> {
+  const vals = em.rodataF32Vals.asSlice()
+  const offs = em.rodataF32Offs.asSlice()
+  var k = 0usize
+  while (k < vals.len) {
+    if (vals[k] == bits) { return .Ok(offs[k]) }
+    k = k + 1usize
+  }
+  while (em.rodata.len() % 4 != 0usize) {
+    try enc.byte(&mut em.rodata, 0)
+  }
+  const off = em.rodata.len()
+  try enc.u32Le(&mut em.rodata, @cast<u64>(bits))
+  try em.rodataF32Vals.push(bits)
+  try em.rodataF32Offs.push(off)
+  return .Ok(off)
+}
+
+pub fn isFusedSelectCond(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedSelectCond.asSlice()
+  return idx < s.len && s[idx] != 0
+}
+
+pub fn isFoldedMemLoad(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedMemLoad.asSlice()
+  return idx < s.len && s[idx] == 1
+}
+
+pub fn isFoldedByteCmpZext(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedMemLoad.asSlice()
+  return idx < s.len && s[idx] == 2
+}
+
+pub fn isFoldedByteCmpSext(function: &SsaFunction, val: u64) -> bool {
+  const prod = function.producerOf(val)
+  if (prod == ~0usize) { return false }
+  match function.instructionRef(prod).operation {
+    Operation.Cast { operation } => { return operation == Cast.SExt },
+    _ => { return false },
+  }
+}
+
+pub fn isFoldedByteAluZext(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedMemLoad.asSlice()
+  return idx < s.len && s[idx] == 3
+}
+
+pub fn vec8PairRole(em: &Emitter, val: u64) -> u8 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.vec8LoadPairRole.asSlice()
+  if (idx < s.len) { return s[idx] }
+  return 0
+}
+
+pub fn vec8PairPartner(em: &Emitter, val: u64) -> u64 {
+  if (val == none()) { return none() }
+  const idx = @cast<usize>(val)
+  const s = em.frame.vec8LoadPairPartner.asSlice()
+  if (idx < s.len && s[idx] != ~0usize) { return @cast<u64>(s[idx]) }
+  return none()
+}
+
+pub fn vec8StoreKind(em: &Emitter, instId: usize) -> u8 {
+  const s = em.frame.vec8StorePairKind.asSlice()
+  if (instId < s.len) { return s[instId] }
+  return 0
+}
+
+pub fn vec8StoreLoInst(em: &Emitter, instId: usize) -> usize {
+  const s = em.frame.vec8StorePairLoInst.asSlice()
+  if (instId < s.len) { return s[instId] }
+  return ~0usize
+}
+
+// Returns a sound upper bound (`<= 65535`, or `65536` if unknown/may-wrap) on every unsigned
+// 16-bit lane of `v8xi16` SSA value `val`. When `<= 255`, `psllw $8; psrlw $8` before `packuswb`
+// is provably redundant (`22_image_blur`).
+fn vec16ConstLane(function: &SsaFunction, val: u64) -> u64 {
+  if (val == none()) { return 65536 }
+  const info = function.value(val)
+  if (info.definition == Definition.Const) {
+    const c = function.constantOf(val)
+    if (c.form == ConstantForm.Bits) { return c.low & 0xFFFF }
+    return 65536
+  }
+  if (info.definition != Definition.InstResult) { return 65536 }
+  const prod = function.producerOf(val)
+  if (prod == ~0usize) { return 65536 }
+  const inst = function.instructionRef(prod)
+  match inst.operation {
+    Operation.Splat { .. } => {
+      const ops = function.operandsOf(prod)
+      if (ops.len >= 1usize && function.isBits(ops[0])) {
+        return function.constantOf(ops[0]).low & 0xFFFF
+      }
+    },
+    _ => {},
+  }
+  return 65536
+}
+
+pub fn vec16MaxBound(function: &SsaFunction, val: u64, depth: usize) -> u64 {
+  if (val == none() || depth > 8) { return 65536 }
+  const cLane = vec16ConstLane(function, val)
+  if (cLane <= 65535) { return cLane }
+  const info = function.value(val)
+  if (info.definition != Definition.InstResult) { return 65536 }
+  const prod = function.producerOf(val)
+  if (prod == ~0usize) { return 65536 }
+  const inst = function.instructionRef(prod)
+  if (inst.removed) { return 65536 }
+  const ops = function.operandsOf(prod)
+  match inst.operation {
+    Operation.Cast { operation } => {
+      if (operation == Cast.ZExt && ops.len >= 1usize) {
+        const sk = function.value(ops[0]).kind
+        return (sk.isVector() && sk.isInteger() && sk.bits == 8) ? 255 : 65536
+      }
+      return 65536
+    },
+    Operation.Binary { operation } => {
+      if (ops.len < 2) { return 65536 }
+      if (operation == Binary.Add) {
+        const a = vec16MaxBound(function, ops[0], depth + 1usize)
+        const b = vec16MaxBound(function, ops[1], depth + 1usize)
+        return (a <= 65535 && b <= 65535 && a + b <= 65535) ? (a + b) : 65536
+      } else if (operation == Binary.Mul) {
+        const a = vec16MaxBound(function, ops[0], depth + 1usize)
+        const b = vec16MaxBound(function, ops[1], depth + 1usize)
+        return (a <= 65535 && b <= 65535 && a * b <= 65535) ? (a * b) : 65536
+      } else if (operation == Binary.Shl) {
+        const a = vec16MaxBound(function, ops[0], depth + 1usize)
+        const sh = vec16ConstLane(function, ops[1])
+        if (a <= 65535 && sh < 16) {
+          const r = (a << sh)
+          return (r <= 65535) ? r : 65536
+        }
+        return 65536
+      } else if (operation == Binary.LShr) {
+        const a = vec16MaxBound(function, ops[0], depth + 1usize)
+        const sh = vec16ConstLane(function, ops[1])
+        return (a <= 65535 && sh < 16) ? (a >> sh) : 65536
+      } else if (operation == Binary.And) {
+        const a = vec16MaxBound(function, ops[0], depth + 1usize)
+        const b = vec16MaxBound(function, ops[1], depth + 1usize)
+        return (a < b) ? a : b
+      }
+      return 65536
+    },
+    _ => { return 65536 },
+  }
+}
+
+pub fn isFoldedRmwLoad(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedRmwVal.asSlice()
+  return idx < s.len && s[idx] == 1
+}
+
+pub fn isFoldedRmwBin(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedRmwVal.asSlice()
+  return idx < s.len && s[idx] == 2
+}
+
+/// Whether the branch reads the comparison `val` from the flags of an update in memory.
+pub fn isUpdateTest(em: &Emitter, val: u64) -> bool {
+  const s = em.frame.foldedRmwVal.asSlice()
+  return @cast<usize>(val) < s.len && s[@cast<usize>(val)] == 5
+}
+
+pub fn isFoldedRmwInner(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedRmwVal.asSlice()
+  return idx < s.len && s[idx] == 3
+}
+
+pub fn isFoldedPromotedRmw(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedRmwVal.asSlice()
+  return idx < s.len && s[idx] == 4
+}
+
+// Returns true when `loadVal`'s folded memory address reads GPR `reg` as its base or index,
+// preventing a 2-address pre-move into `reg` from clobbering the folded load's address registers.
+pub fn foldedLoadClashesReg(em: &Emitter, function: &SsaFunction, loadVal: u64, reg: u8) -> bool {
+  if (reg == xf.regNone() || loadVal == none()) { return false }
+  const prod = function.producerOf(loadVal)
+  if (prod == ~0usize) { return false }
+  const ops = function.operandsOf(prod)
+  if (ops.len < 1usize) { return false }
+  const addrVal = ops[0]
+  if (valSlotBase(em, addrVal) != 0) { return false }
+  return addrValUsesReg(em, function, addrVal, reg)
+}
+
+// Conservative check: returns true when `inst` could clobber caller-saved GPR `reg` (preventing
+// sinking an IV `Add/Sub` past a call or fixed-register `rdx`/`rcx` instruction).
+pub fn instCouldClobberReg(inst: &Instruction, reg: u8) -> bool {
+  // Any instruction may use RAX as its scratch register.
+  if (reg == 0) { return true }
+  const isCaller = reg == 8 || reg == 9 || reg == 6 || reg == 7 || reg == 2 || reg == 1
+  if (!isCaller) { return false }
+  return match inst.operation {
+    Operation.Call { .. } => true,
+    Operation.CallIndirect { .. } => true,
+    Operation.InlineAsm { .. } => true,
+    Operation.VaStart => true,
+    Operation.CopyBytes { .. } => true,
+    Operation.Fill { .. } => true,
+    Operation.CopyCounted => true,
+    Operation.CopyLong => true,
+    Operation.FillCounted => true,
+    Operation.FusedMultiplyAdd => true,
+    Operation.CompareExchange => true,
+    Operation.AtomicModify { .. } => true,
+    Operation.Saturate { .. } => true,
+    Operation.DynamicSlot { .. } => reg == 1,
+    Operation.Binary { operation } => {
+      if (inst.kind.isVector() || inst.kind.bits > 64) { return true }
+      if (inst.kind.isFloat()) { return operation == Binary.URem || operation == Binary.SRem }
+      if (reg == 2) {
+        return operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem
+          || ((operation == Binary.UMulHi || operation == Binary.SMulHi) && inst.kind.bits == 64)
+        || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr
+      }
+      if (reg == 1) {
+        return operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem
+          || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr
+          || (operation == Binary.Mul && inst.kind.bits != 32 && inst.kind.bits != 64)
+      }
+      return false
+    },
+    Operation.Rotate { .. } => reg == 1 || inst.kind.isVector() || inst.kind.bits > 64,
+    Operation.Count { which } => {
+      if (inst.kind.isVector() || inst.kind.bits > 64) { return true }
+      if ((inst.kind.bits == 32 || inst.kind.bits == 64) && (which == Count.TrailingZeros || which == Count.LeadingZeros)) {
+        return false
+      }
+      return reg == 1 || reg == 2
+    },
+    Operation.Overflow { operation, isSigned } => {
+      if (inst.kind.isVector() || inst.kind.bits > 64) { return true }
+      const pow2Bits = inst.kind.bits == 8 || inst.kind.bits == 16 || inst.kind.bits == 32 || inst.kind.bits == 64
+      if (!pow2Bits || (operation == Binary.Mul && (!isSigned || inst.kind.bits == 8))) {
+        return reg == 1 || reg == 2
+      }
+      return reg == 2
+    },
+    Operation.Cast { operation } => {
+      if (operation == Cast.Bitcast || inst.kind.isVector() || inst.kind.bits > 64) { return true }
+      if (reg == 1) {
+        return operation == Cast.FPToSI || operation == Cast.FPToUI || operation == Cast.UIToFP
+      }
+      return false
+    },
+    Operation.Compare { .. } => reg == 2,
+    _ => inst.kind.isVector() || inst.kind.bits > 64,
+  }
+}
+
+// Returns true when `cmpInstId` (a fused branch `Compare`/`Overflow`/`Reduce`) reads GPR `reg`
+// either directly or through a folded load's base/index registers.
+pub fn fusedCmpReadsReg(em: &Emitter, function: &SsaFunction, cmpInstId: usize, reg: u8) -> bool {
+  if (cmpInstId == ~0usize || reg == xf.regNone()) { return false }
+  const ops = function.operandsOf(cmpInstId)
+  var oi = 0usize
+  while (oi < ops.len) {
+    const ov = ops[oi]
+    if (ov != none() && !function.isConstant(ov)) {
+      if (addrValUsesReg(em, function, ov, reg)) { return true }
+      if (isFoldedMemLoad(em, ov) && foldedLoadClashesReg(em, function, ov, reg)) { return true }
+      if (isFoldedByteCmpZext(em, ov)) {
+        const zp = function.producerOf(ov)
+        if (zp != ~0usize) {
+          const zOps = function.operandsOf(zp)
+          if (zOps.len >= 1usize && foldedLoadClashesReg(em, function, zOps[0], reg)) { return true }
+        }
+      }
+      if (isFusedTrunc(em, ov)) {
+        const tp = function.producerOf(ov)
+        if (tp != ~0usize) {
+          const tOps = function.operandsOf(tp)
+          if (tOps.len >= 1usize && addrValUsesReg(em, function, tOps[0], reg)) { return true }
+        }
+      }
+    }
+    oi = oi + 1usize
+  }
+  return false
+}
+
+pub fn frameBaseReg(frame: &FramePlan) -> u8 {
+  return ((frame.omitFramePointer) ? (enc.rsp()) : (enc.rbp()))
+}
+
+pub fn localMem(frame: &FramePlan, off: i32) -> X86Mem {
+  return X86Mem.baseDisp(frameBaseReg(frame), frame.frameBaseOff + off)
+}
+
+pub fn localMemIndex(frame: &FramePlan, idx: u8, scale: u8, off: i32) -> X86Mem {
+  return X86Mem.baseIndex(frameBaseReg(frame), idx, scale, frame.frameBaseOff + off)
+}
+
+pub fn hoistedSymReg(em: &Emitter, symIdx: usize) -> u8 {
+  if (symIdx == em.frame.hoistedSym0) { return em.frame.hoistedSymReg0 }
+  if (symIdx == em.frame.hoistedSym1) { return em.frame.hoistedSymReg1 }
+  return xf.regNone()
+}
+
+pub fn hoistedIntReg(em: &Emitter, bits: u64) -> u8 {
+  if (em.curBlock == em.frame.hoistedLoopIntBlock && em.frame.hoistedLoopIntReg != xf.regNone() && em.frame.hoistedLoopIntVal == bits) {
+    return em.frame.hoistedLoopIntReg
+  }
+  var i = 0usize
+  while (i < em.frame.hoistedIntCount) {
+    if (em.frame.hoistedIntVals[i] == bits) {
+      return em.frame.hoistedIntRegs[i]
+    }
+    i = i + 1usize
+  }
+  return xf.regNone()
+}
+
+pub fn mulPairRole(em: &Emitter, val: u64) -> u8 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.mulPairRole.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (0))
+}
+
+pub fn mulPairPartner(em: &Emitter, val: u64) -> u64 {
+  if (val == none()) { return none() }
+  const idx = @cast<usize>(val)
+  const s = em.frame.mulPairPartner.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (none()))
+}
+
+pub fn fusedCarryRole(em: &Emitter, val: u64) -> u8 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedCarryRole.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (0))
+}
+
+pub fn fusedCarryPartner(em: &Emitter, val: u64) -> u64 {
+  if (val == none()) { return none() }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedCarryPartner.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (none()))
+}
+
+pub fn fusedBranchCondKind(em: &Emitter, val: u64) -> u8 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedBranchCond.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (0))
+}
+
+pub fn isValDefinedInBlock(em: &Emitter, blockIdx: usize, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.valueDefBlock.asSlice()
+  return idx < s.len && s[idx] == blockIdx
+}
+
+pub fn isFusedVecMulAcc(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] == 4
+}
+
+pub fn isFusedBit7Mask(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] == 5
+}
+
+pub fn addrValUsesReg(em: &Emitter, function: &SsaFunction, addrVal: u64, reg: u8) -> bool {
+  if (addrVal == none() || function.isConstant(addrVal) || valSlotBase(em, addrVal) != 0) { return false }
+  if (valReg(em, addrVal) == reg) { return true }
+  const fk = foldedAddrKind(em, addrVal)
+  if (fk == 1 || fk == 2 || fk == 4) {
+    const b = foldedAddrBase(em, addrVal)
+    if (b != none() && !function.isConstant(b) && valSlotBase(em, b) == 0) {
+      if (valReg(em, b) == reg) { return true }
+      if (foldedAddrKind(em, b) == 4 && rematOffsetBaseReg(em, b) == reg) { return true }
+    }
+    if (fk == 2) {
+      const ix = foldedAddrIndex(em, addrVal)
+      if (ix != none() && !function.isConstant(ix)) {
+        if (valReg(em, ix) == reg) { return true }
+        if (foldedAddrKind(em, ix) == 4 && rematOffsetBaseReg(em, ix) == reg) { return true }
+      }
+    }
+  } else if (fk == 3) {
+    const ix = foldedAddrIndex(em, addrVal)
+    if (ix != none() && !function.isConstant(ix)) {
+      if (valReg(em, ix) == reg) { return true }
+      if (foldedAddrKind(em, ix) == 4 && rematOffsetBaseReg(em, ix) == reg) { return true }
+    }
+  }
+  return false
+}
+
+// Returns true when emitting a compare reading `val` (including folded loads/truncs/byte-zexts)
+// may read GPR `reg`, used to guard pre-`cmp` `xorl dst32, dst32` zeroing (`P1-A`).
+pub fn cmpOperandUsesReg(em: &Emitter, function: &SsaFunction, val: u64, reg: u8) -> bool {
+  if (val == none() || function.isConstant(val)) { return false }
+  if (addrValUsesReg(em, function, val, reg)) { return true }
+  if (isFoldedMemLoad(em, val)) {
+    const prod = function.producerOf(val)
+    if (prod != ~0usize) {
+      const ops = function.operandsOf(prod)
+      if (ops.len >= 1usize && addrValUsesReg(em, function, ops[0], reg)) { return true }
+    }
+    return false
+  }
+  if (isFoldedByteCmpZext(em, val)) {
+    const zProd = function.producerOf(val)
+    if (zProd != ~0usize) {
+      const zOps = function.operandsOf(zProd)
+      if (zOps.len >= 1usize) {
+        const lProd = function.producerOf(zOps[0])
+        if (lProd != ~0usize) {
+          const lOps = function.operandsOf(lProd)
+          if (lOps.len >= 1usize && addrValUsesReg(em, function, lOps[0], reg)) { return true }
+        }
+      }
+    }
+    return false
+  }
+  if (isFusedTrunc(em, val)) {
+    const tProd = function.producerOf(val)
+    if (tProd != ~0usize) {
+      const tOps = function.operandsOf(tProd)
+      if (tOps.len >= 1usize && addrValUsesReg(em, function, tOps[0], reg)) { return true }
+    }
+    return false
+  }
+  return false
+}
+
+// Returns true when `fusedCmp` reads XMM register `xmmReg`.
+pub fn fusedCmpReadsXmm(em: &Emitter, function: &SsaFunction, fusedCmp: usize, xmmReg: u8) -> bool {
+  const cmpInst = function.instructionRef(fusedCmp)
+  const cmpOps = function.operandsOf(fusedCmp)
+  match cmpInst.operation {
+    Operation.Compare { .. } => {
+      if (cmpOps.len >= 2 && function.value(cmpOps[0]).kind.isFloat()) {
+        var oi = 0usize
+        while (oi < 2) {
+          if (!function.isConstant(cmpOps[oi]) && valXmm(em, cmpOps[oi]) == xmmReg) { return true }
+          oi = oi + 1usize
+        }
+      }
+      return false
+    },
+    Operation.Reduce { .. } => {
+      return cmpOps.len >= 1usize && valXmm(em, cmpOps[0]) == xmmReg
+    },
+    _ => { return false },
+  }
+}
+
+pub fn foldedLeaScale(em: &Emitter, val: u64) -> u8 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedLeaScale.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (0))
+}
+
+pub fn foldedLeaBase(em: &Emitter, val: u64) -> u64 {
+  if (val == none()) { return none() }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedLeaBase.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (none()))
+}
+
+pub fn foldedLeaIndex(em: &Emitter, val: u64) -> u64 {
+  if (val == none()) { return none() }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedLeaIndex.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (none()))
+}
+
+pub fn foldedLeaDisp(em: &Emitter, val: u64) -> i32 {
+  if (val == none()) { return 0 }
+  const idx = @cast<usize>(val)
+  const s = em.frame.foldedLeaDisp.asSlice()
+  return ((idx < s.len) ? (s[idx]) : (0))
+}
+
+pub fn unwrapShiftAmtMask(em: &Emitter, function: &SsaFunction, amt: u64) -> u64 {
+  if (amt == none() || function.isConstant(amt) || foldedAddrKind(em, amt) != 3) {
+    return amt
+  }
+  const prod = function.producerOf(amt)
+  if (prod == ~0usize) { return amt }
+  const inst = function.instructionRef(prod)
+  match inst.operation {
+    Operation.Binary { operation: _m_operation } => {
+      if (_m_operation == Binary.And) {
+        const ops = function.operandsOf(prod)
+        if (ops.len >= 2) {
+          if (function.isBits(ops[1])) { return ops[0] }
+          if (function.isBits(ops[0])) { return ops[1] }
+        }
+      }
+    },
+    _ => {},
+  }
+  return amt
+}
+
+pub fn hasFeat(em: &Emitter, bit: u64) -> bool {
+  return (em.frame.features & bit) != 0
+}
+
+pub fn isFusedNot(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] == 1
+}
+
+/// BLSR, FMA, vector multiply-accumulate and bit-7 masks have no standalone emission.
+pub fn isFusedIntoConsumer(em: &Emitter, val: u64) -> bool {
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] >= 2 && s[idx] <= 5
+}
+
+pub fn isFusedBlsrSub(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] == 2
+}
+
+pub fn isFusedFmaNeg(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedNot.asSlice()
+  return idx < s.len && s[idx] == 3
+}
+
+pub fn canLoadGpNoFlagsEmit(function: &SsaFunction, val: u64) -> bool {
+  if (val == none()) { return true }
+  const info = function.value(val)
+  if (info.definition != Definition.Const) { return true }
+  const c = function.constantOf(val)
+  return match c.form {
+    ConstantForm.Bits => true,
+    ConstantForm.Symbol => c.low == 0,
+    _ => false,
+  }
+}
+
+pub fn blockWantsLiveCmpFlags(
+  em: &Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  startIdx: usize,
+  cmpVal: u64,
+  cmpLhs: u64,
+  cmpRhs: u64,
+  cmpBits: usize
+) -> bool {
+  const blk = function.block(blockIdx)
+  const insts = blk.instructions.asSlice()
+  var k = startIdx
+  var seen = 0usize
+  while (k < insts.len && seen < 12) {
+    const nId = insts[k]
+    const nInst = function.instructionRef(nId)
+    if (!nInst.removed) {
+      seen = seen + 1usize
+      const nOps = function.operandsOf(nId)
+      match nInst.operation {
+        Operation.Select => {
+          if (nOps.len >= 3 && nOps[0] != none()) {
+            if (nOps[0] == cmpVal) { return true }
+            if (cmpLhs != none() && function.value(nOps[0]).definition == Definition.InstResult) {
+              const cProd = function.producerOf(nOps[0])
+              if (cProd != ~0usize) {
+                const cInst = function.instructionRef(cProd)
+                match cInst.operation {
+                  Operation.Compare { .. } => {
+                    const cOps = function.operandsOf(cProd)
+                    if (cOps.len >= 2 && function.value(cOps[0]).kind.bits == cmpBits
+                      && ((cOps[0] == cmpLhs && cOps[1] == cmpRhs) || (cOps[0] == cmpRhs && cOps[1] == cmpLhs))) {
+                      return true
+                    }
+                  },
+                  _ => {},
+                }
+              }
+            }
+          }
+        },
+        Operation.Compare { .. } => {
+          const skippedCmp = nId == em.curFusedCmp
+            || (nInst.result != none() && (isFusedSelectCond(em, nInst.result)
+            || fusedBranchCondKind(em, nInst.result) == 1
+            || fusedBranchCondKind(em, nInst.result) == 6
+            || fusedBranchCondKind(em, nInst.result) == 7))
+          if (!skippedCmp) {
+            if (cmpLhs != none() && nOps.len >= 2 && function.value(nOps[0]).kind.bits == cmpBits
+              && ((nOps[0] == cmpLhs && nOps[1] == cmpRhs) || (nOps[0] == cmpRhs && nOps[1] == cmpLhs))) {
+              return true
+            }
+            return false
+          }
+        },
+        Operation.Binary { operation: bOp } => {
+          if (bOp == Binary.Xor && nInst.kind.bits == 1usize && cmpVal != none() && nOps.len >= 2) {
+            if ((nOps[0] == cmpVal && function.isBits(nOps[1]) && (function.constantOf(nOps[1]).low & 1) == 1)
+              || (nOps[1] == cmpVal && function.isBits(nOps[0]) && (function.constantOf(nOps[0]).low & 1) == 1)) {
+              return true
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+    k = k + 1usize
+  }
+  if (blk.exit == BlockExit.Branch && blk.value != none() && blk.value == cmpVal) {
+    return true
+  }
+  // The branch at the end compares the same values once more.
+  if (k == insts.len && cmpLhs != none() && em.curFusedCmp != ~0usize) {
+    if let Operation.Compare { .. } = function.instructionRef(em.curFusedCmp).operation {
+      const cOps = function.operandsOf(em.curFusedCmp)
+      return function.value(cOps[0]).kind.bits == cmpBits
+        && ((cOps[0] == cmpLhs && cOps[1] == cmpRhs) || (cOps[0] == cmpRhs && cOps[1] == cmpLhs))
+    }
+  }
+  return false
+}
+
+// Conservatively returns true when emitting `instIdx` could read GPR `reg` (including through
+// folded loads, byte ALU/compare zexts, fused truncs, `fk == 1..4` address operands, or folded LEAs).
+fn instReadsRegForCmpHoist(em: &Emitter, function: &SsaFunction, instIdx: usize, reg: u8) -> bool {
+  const inst = function.instructionRef(instIdx)
+  if (inst.result != none() && foldedLeaScale(em, inst.result) != 0) {
+    const lb = foldedLeaBase(em, inst.result)
+    const li = foldedLeaIndex(em, inst.result)
+    if (lb != none() && addrValUsesReg(em, function, lb, reg)) { return true }
+    if (li != none() && addrValUsesReg(em, function, li, reg)) { return true }
+  }
+  const ops = function.operandsOf(instIdx)
+  var oi = 0usize
+  while (oi < ops.len) {
+    const ov = ops[oi]
+    if (ov != none() && !function.isConstant(ov)) {
+      if (cmpOperandUsesReg(em, function, ov, reg)) { return true }
+      if (isFoldedByteAluZext(em, ov)) {
+        const zProd = function.producerOf(ov)
+        if (zProd != ~0usize) {
+          const zOps = function.operandsOf(zProd)
+          if (zOps.len >= 1usize && foldedLoadClashesReg(em, function, zOps[0], reg)) {
+            return true
+          }
+        }
+      }
+      if (isFusedNot(em, ov) || isFusedBlsrSub(em, ov) || isFusedBit7Mask(em, ov)) {
+        return true
+      }
+    }
+    oi = oi + 1usize
+  }
+  return false
+}
+
+// Returns true when `loadGp`/`regOrLoad` on `val` is guaranteed to emit ONLY EFLAGS-preserving
+// instructions (0 bytes, `mov`, or `lea`) — NEVER `xorl`, `addq`, or TLS/symbol arithmetic.
+pub fn regOrLoadPreservesFlags(em: &Emitter, function: &SsaFunction, val: u64) -> bool {
+  if (val == none() || function.isConstant(val)) { return false }
+  if (valSlotBase(em, val) != 0) { return true }
+  const fk = foldedAddrKind(em, val)
+  if (fk == 4) {
+    return rematOffsetBaseReg(em, val) != xf.regNone()
+  }
+  if (fk != 0) { return false }
+  if (valReg(em, val) != xf.regNone()) { return true }
+  if (isFoldedMemLoad(em, val)) { return false }
+  return valOff(em, val) != 0
+}
+
+// Whether finding the memory at `address + offset` changes no flags.
+fn addressKeepsFlags(em: &Emitter, function: &SsaFunction, address: u64, offset: u64) -> bool {
+  const near = 1i64 << 30
+  const step = @cast<i64>(offset)
+  if (step < -near || step > near) { return false }
+  if (valSlotBase(em, address) != 0) { return true }
+  if (function.isConstant(address)) {
+    const c = function.constantOf(address)
+    return c.form == ConstantForm.Symbol && c.low <= @cast<u64>(near)
+  }
+  const fk = foldedAddrKind(em, address)
+  if (fk == 0) { return regOrLoadPreservesFlags(em, function, address) }
+  const disp = @cast<i64>(foldedAddrDisp(em, address))
+  if (fk > 4 || fk == 3 || disp < -near || disp > near) { return false }
+  if (fk == 2 && !regOrLoadPreservesFlags(em, function, foldedAddrIndex(em, address))) { return false }
+  return regOrLoadPreservesFlags(em, function, foldedAddrBase(em, address))
+}
+
+/// Whether the plain load or store `inst` is made of moves alone.
+pub fn accessKeepsFlags(em: &Emitter, function: &SsaFunction, inst: &Instruction) -> bool {
+  const ops = function.operandsOfInst(inst)
+  match inst.operation {
+    Operation.Load { offset, .. } => {
+      const bits = inst.kind.bits
+      return !inst.kind.isVector() && (bits == 8 || bits == 16 || bits == 32 || bits == 64) && addressKeepsFlags(em, function, ops[0], offset)
+    },
+    Operation.Store { offset, .. } => {
+      const kind = function.kindOf(ops[0])
+      const bits = kind.bits
+      if (kind.isVector() || isFoldedRmwBin(em, ops[0]) || isFoldedPromotedRmw(em, ops[0]) || isFusedCallStore(em, ops[0])
+        || !addressKeepsFlags(em, function, ops[1], offset)) { return false }
+      if (kind.isFloat()) { return !function.isConstant(ops[0]) && valXmm(em, ops[0]) != xf.regNone() }
+      if (bits == 1 ? !isKnownBool(em, ops[0]) : bits != 8 && bits != 16 && bits != 32 && bits != 64) { return false }
+      if (function.isBits(ops[0])) { return bits != 64 || constBitsImm32(function, ops[0], 64).ok }
+      const stored = isFusedTrunc(em, ops[0]) ? function.operandsOf(function.producerOf(ops[0]))[0] : ops[0]
+      return regOrLoadPreservesFlags(em, function, stored)
+    },
+    _ => { return false },
+  }
+}
+
+// Returns true when `val` is `em.flagsVal` or a cast (`ZExt`/`SExt`/`Trunc`/`IntToPtr`/`PtrToInt`)
+// directly wrapping `em.flagsVal`, so `emitCompare` avoids clobbering live flags with pre-`xorl`.
+pub fn cmpMatchesFlagsVal(em: &Emitter, function: &SsaFunction, val: u64) -> bool {
+  if (em.flagsVal == none() || val == none() || function.isConstant(val)) { return false }
+  if (val == em.flagsVal) { return true }
+  if (function.value(val).definition == Definition.InstResult) {
+    const prod = function.producerOf(val)
+    if (prod != ~0usize) {
+      const inst = function.instructionRef(prod)
+      match inst.operation {
+        Operation.Cast { operation } => {
+          if (operation == Cast.ZExt || operation == Cast.SExt || operation == Cast.Trunc
+            || operation == Cast.IntToPtr || operation == Cast.PtrToInt) {
+            const ops = function.operandsOf(prod)
+            if (ops.len >= 1usize && ops[0] == em.flagsVal) {
+              return true
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  return false
+}
+
+pub fn findMemTestIdx(em: &Emitter, cmpOpVal: u64) -> usize {
+  if (cmpOpVal == none() || em.memTestCount == 0usize) { return ~0usize }
+  var i = 0usize
+  while (i < em.memTestCount) {
+    if (em.memTests[i].cmpOpVal == cmpOpVal) { return i }
+    i = i + 1usize
+  }
+  return ~0usize
+}
+
+pub fn memTestUsesReg(em: &Emitter, function: &SsaFunction, val: u64, reg: u8) -> bool {
+  const idx = findMemTestIdx(em, val)
+  if (idx == ~0usize) { return false }
+  return addrValUsesReg(em, function, em.memTests[idx].addrVal, reg)
+}
+
+pub fn memTestReadsReg(em: &Emitter, function: &SsaFunction, reg: u8) -> bool {
+  var i = 0usize
+  while (i < em.memTestCount) {
+    if (addrValUsesReg(em, function, em.memTests[i].addrVal, reg)) { return true }
+    i = i + 1usize
+  }
+  return false
+}
+
+pub fn instSafeAcrossMemTest(function: &SsaFunction, instIdx: usize, inst: &Instruction) -> bool {
+  match inst.operation {
+    Operation.SlotStart { .. } => { return true },
+    Operation.SlotEnd { .. } => { return true },
+    Operation.VaEnd => { return true },
+    Operation.SlotAddress { .. } => { return true },
+    Operation.FrameAddress => { return true },
+    Operation.StackSave => { return true },
+    Operation.Offset { .. } => { return true },
+    Operation.Index { .. } => { return true },
+    Operation.Load { isVolatile, .. } => { return !isVolatile && !inst.kind.isVector() && inst.kind.bits <= 64 },
+    Operation.Binary { operation } => {
+      return !inst.kind.isVector() && inst.kind.bits <= 64
+        && operation != Binary.UDiv && operation != Binary.URem && operation != Binary.SDiv && operation != Binary.SRem
+    },
+    Operation.Negate => { return !inst.kind.isVector() && inst.kind.bits <= 64 },
+    Operation.Compare { .. } => {
+      const cOps = function.operandsOf(instIdx)
+      return cOps.len >= 2 && !function.value(cOps[0]).kind.isVector() && function.value(cOps[0]).kind.bits <= 64
+    },
+    Operation.Select => { return !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64 },
+    Operation.Cast { operation } => {
+      const kOps = function.operandsOf(instIdx)
+      return kOps.len >= 1usize
+        && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits <= 64
+        && !function.value(kOps[0]).kind.isVector() && !function.value(kOps[0]).kind.isFloat() && function.value(kOps[0]).kind.bits <= 64
+        && (operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt
+        || operation == Cast.IntToPtr || operation == Cast.PtrToInt || operation == Cast.Bitcast)
+    },
+    _ => { return false },
+  }
+}
+
+pub fn canEncodeMemTest(loadBits: usize, mask: u64) -> bool {
+  if (mask == 0) { return false }
+  if (loadBits == 8) { return mask <= 0xFF }
+  if (loadBits == 16) { return mask <= 0xFFFF }
+  if (loadBits == 32) { return mask <= 0xFFFFFFFF }
+  if (loadBits == 64) {
+    if (mask <= 0xFFFFFFFF) { return true }
+    const s64 = @cast<i64>(mask)
+    return s64 >= -2147483648 && s64 <= 2147483647
+  }
+  return false
+}
+
+fn collectMemTestLeafReg(em: &Emitter, function: &SsaFunction, val: u64, outReg: &mut u8) -> bool {
+  if (val == none()) { return false }
+  if (function.isConstant(val)) { return true }
+  if (valSlotBase(em, val) != 0) { return true }
+  const fk = foldedAddrKind(em, val)
+  if (fk == 4) {
+    const br = rematOffsetBaseReg(em, val)
+    if (br == xf.regNone()) { return false }
+    *outReg = br
+    return true
+  }
+  if (fk != 0) { return false }
+  const r = valReg(em, val)
+  if (r == xf.regNone()) { return false }
+  *outReg = r
+  return true
+}
+
+pub fn collectMemTestAddrRegs(em: &Emitter, function: &SsaFunction, addrVal: u64, reg0: &mut u8, reg1: &mut u8) -> bool {
+  *reg0 = xf.regNone()
+  *reg1 = xf.regNone()
+  if (addrVal == none()) { return false }
+  if (function.isConstant(addrVal) || valSlotBase(em, addrVal) != 0) { return true }
+  const fk = foldedAddrKind(em, addrVal)
+  if (fk == 0 || fk == 4) {
+    return collectMemTestLeafReg(em, function, addrVal, reg0)
+  }
+  if (fk == 1) {
+    return collectMemTestLeafReg(em, function, foldedAddrBase(em, addrVal), reg0)
+  }
+  if (fk == 2) {
+    return collectMemTestLeafReg(em, function, foldedAddrBase(em, addrVal), reg0)
+    && collectMemTestLeafReg(em, function, foldedAddrIndex(em, addrVal), reg1)
+  }
+  return false
+}
+
+// Returns true when `inst` emits zero machine-code bytes at its block position (folded address
+// shift/mul/offset/index/negate, folded memory load, fused/deferred compare or cast, or slot base).
+fn isZeroByteFoldedInst(em: &Emitter, instIdx: usize, inst: &Instruction) -> bool {
+  if (inst.removed) { return true }
+  if (instIdx == em.curFusedCmp) { return true }
+  const r = inst.result
+  if (r != none() && (fusedBranchCondKind(em, r) == 6 || isFusedBlsrSub(em, r)
+    || isFusedFmaNeg(em, r) || isFusedVecMulAcc(em, r) || isFusedBit7Mask(em, r))) {
+    return true
+  }
+  match inst.operation {
+    Operation.SlotStart { .. } => { return true },
+    Operation.SlotEnd { .. } => { return true },
+    Operation.VaEnd => { return true },
+    Operation.SlotAddress { .. } => { return r != none() && valSlotBase(em, r) != 0 },
+    Operation.Offset { .. } => { return r != none() && (valSlotBase(em, r) != 0 || foldedAddrKind(em, r) != 0) },
+    Operation.Index { .. } => { return r != none() && (valSlotBase(em, r) != 0 || foldedAddrKind(em, r) != 0) },
+    Operation.Load { .. } => {
+      return r != none() && (fusedLoadBytes(em, r) != 0 || isFoldedMemLoad(em, r) || isFoldedRmwLoad(em, r))
+    },
+    Operation.Binary { operation } => {
+      return r != none() && (foldedAddrKind(em, r) != 0 || isFoldedRmwBin(em, r) || isFoldedRmwInner(em, r)
+        || (operation == Binary.Xor && isFusedNot(em, r)))
+    },
+    Operation.Negate => { return r != none() && foldedAddrKind(em, r) != 0 },
+    Operation.Cast { operation } => {
+      return r != none() && (isFoldedRmwInner(em, r) || isFoldedPromotedRmw(em, r)
+        || (operation == Cast.Trunc && isFusedTrunc(em, r))
+        || isZextAlias(em, r) || isFoldedByteCmpZext(em, r) || isFoldedByteAluZext(em, r))
+    },
+    Operation.Compare { .. } => {
+      return r != none() && (isFusedSelectCond(em, r) || fusedBranchCondKind(em, r) == 1 || fusedBranchCondKind(em, r) == 7)
+    },
+    _ => { return false },
+  }
+}
+
+fn canHoistPreZeroDst2(
+  em: &Emitter,
+  function: &SsaFunction,
+  insts: &[usize],
+  startPos: usize,
+  k: usize,
+  cmp1Dst: u8,
+  left1: u64,
+  right1: u64,
+  dst2: u8
+) -> bool {
+  if (dst2 == xf.regNone() || dst2 == enc.rax() || dst2 == enc.r10()
+    || dst2 == enc.r11() || dst2 == enc.rsp() || dst2 == enc.rbp()
+    || dst2 == cmp1Dst) {
+    return false
+  }
+  if (cmpOperandUsesReg(em, function, left1, dst2) || cmpOperandUsesReg(em, function, right1, dst2)
+    || memTestUsesReg(em, function, left1, dst2) || memTestUsesReg(em, function, right1, dst2)) {
+    return false
+  }
+  var m = startPos
+  while (m < k) {
+    const mId = insts[m]
+    const mInst = function.instructionRef(mId)
+    if (!mInst.removed) {
+      const zeroByte = isZeroByteFoldedInst(em, mId, mInst)
+      if (mInst.result != none() && (
+        valReg(em, mInst.result) == dst2
+        || (mInst.resultCount() >= 2 && valReg(em, mInst.result + 1) == dst2)
+        || mulPairRole(em, mInst.result) != 0
+        )) {
+        return false
+      }
+      if ((!zeroByte && instCouldClobberReg(mInst, dst2)) || instReadsRegForCmpHoist(em, function, mId, dst2)) {
+        return false
+      }
+    }
+    m = m + 1usize
+  }
+  return true
+}
+
+// Looks ahead within `blockIdx` from `startPos` for a subsequent integer `Operation.Compare` on the
+// same operand pair `(effLeft1, effRight1)` (or `Binary.Xor(cmp1Result, 1)` boolean negation) that
+// will reuse live EFLAGS (`reuseLiveCmpFlags` / `isNegLive`). When found and its destination GPR
+// `dst2` is provably unread, unwritten, and unclobbered across `[startPos, k]` (and disjoint from
+// `cmp1Dst` and both compares' operands), returns its result SSA value so `emitCompare` can hoist
+// `xorl dst2, dst2` BEFORE `cmp` alongside the first `xorl`.
+pub fn findFollowupReuseCmp(
+  em: &Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  startPos: usize,
+  cmp1Result: u64,
+  cmp1Dst: u8,
+  left1: u64,
+  right1: u64,
+  effLeft1: u64,
+  effRight1: u64,
+  bits: usize
+) -> u64 {
+  if (blockIdx >= function.blockCount()) { return none() }
+  const blk = function.block(blockIdx)
+  const insts = blk.instructions.asSlice()
+  var k = startPos
+  var seen = 0usize
+  while (k < insts.len && seen < 12) {
+    const nId = insts[k]
+    const nInst = function.instructionRef(nId)
+    if (!nInst.removed) {
+      seen = seen + 1usize
+      const nOps = function.operandsOf(nId)
+      match nInst.operation {
+        Operation.Compare { .. } => {
+          if (isZeroByteFoldedInst(em, nId, nInst)) {
+            // Skipped/deferred compare emits zero bytes at `k` and does not disturb EFLAGS yet.
+          } else {
+            if (nInst.result == none() || nInst.result == em.retTargetVal
+              || fusedCarryRole(em, nInst.result) == 6
+              || fusedBranchCondKind(em, nInst.result) != 0) {
+              return none()
+            }
+            if (nOps.len < 2) { return none() }
+            const nk = function.value(nOps[0]).kind
+            if (nk.isVector() || nk.isFloat() || nk.bits != bits) { return none() }
+            const nEffL = ((isFusedTrunc(em, nOps[0])) ? (function.operandsOf(function.producerOf(nOps[0]))[0usize]) : (nOps[0]))
+            const nEffR = ((isFusedTrunc(em, nOps[1])) ? (function.operandsOf(function.producerOf(nOps[1]))[0usize]) : (nOps[1]))
+            const samePair = (nEffL == effLeft1 && nEffR == effRight1) || (nEffL == effRight1 && nEffR == effLeft1)
+            if (!samePair) { return none() }
+            const dst2 = valReg(em, nInst.result)
+            if (cmpOperandUsesReg(em, function, nOps[0], dst2) || cmpOperandUsesReg(em, function, nOps[1], dst2)) {
+              return none()
+            }
+            if (!canHoistPreZeroDst2(em, function, insts, startPos, k, cmp1Dst, left1, right1, dst2)) {
+              return none()
+            }
+            return nInst.result
+          }
+        },
+        Operation.SlotStart { .. } => {},
+        Operation.SlotEnd { .. } => {},
+        Operation.VaEnd => {},
+        Operation.SlotAddress { .. } => {},
+        Operation.Load { .. } => {
+          if (!isZeroByteFoldedInst(em, nId, nInst)) { return none() }
+        },
+        Operation.Negate => {
+          if (!isZeroByteFoldedInst(em, nId, nInst)) { return none() }
+        },
+        Operation.Cast { operation } => {
+          if (!isZeroByteFoldedInst(em, nId, nInst)) {
+            const okOp = operation == Cast.Trunc || operation == Cast.ZExt || operation == Cast.SExt
+              || operation == Cast.IntToPtr || operation == Cast.PtrToInt
+            if (!okOp || nInst.kind.isVector() || nInst.kind.isFloat() || nInst.kind.bits > 64 || nOps.len < 1usize) {
+              return none()
+            }
+            const sk = function.value(nOps[0]).kind
+            if (sk.isVector() || sk.isFloat() || sk.bits > 64) { return none() }
+          }
+        },
+        Operation.Binary { operation } => {
+          if (operation == Binary.Xor && !nInst.kind.isVector() && !nInst.kind.isFloat() && nInst.kind.bits == 1usize
+            && nInst.result != none() && nInst.result != em.retTargetVal
+            && fusedBranchCondKind(em, nInst.result) == 0 && !isFusedSelectCond(em, nInst.result)
+            && !isFusedNot(em, nInst.result) && !isFoldedRmwBin(em, nInst.result) && !isFoldedRmwInner(em, nInst.result)
+            && nOps.len >= 2) {
+            const isNegCmp1 = (nOps[0] == cmp1Result && function.isBits(nOps[1]) && (function.constantOf(nOps[1]).low & 1) == 1)
+            || (nOps[1] == cmp1Result && function.isBits(nOps[0]) && (function.constantOf(nOps[0]).low & 1) == 1)
+            if (isNegCmp1) {
+              const dst2 = valReg(em, nInst.result)
+              if (canHoistPreZeroDst2(em, function, insts, startPos, k, cmp1Dst, left1, right1, dst2)) {
+                return nInst.result
+              }
+              return none()
+            }
+          }
+          if (!isZeroByteFoldedInst(em, nId, nInst)) {
+            const okBin = (operation == Binary.Add && (nInst.kind.bits == 32 || nInst.kind.bits == 64))
+            || (operation == Binary.Xor && nInst.kind.bits == 1usize)
+            if (nInst.kind.isVector() || nInst.kind.isFloat() || !okBin) {
+              return none()
+            }
+          }
+        },
+        Operation.Offset { offset } => {
+          if (nInst.result != none() && valSlotBase(em, nInst.result) == 0 && foldedAddrKind(em, nInst.result) == 0) {
+            const lScale = foldedLeaScale(em, nInst.result)
+            if (lScale != 0) {
+              const bVal = foldedLeaBase(em, nInst.result)
+              const iVal = foldedLeaIndex(em, nInst.result)
+              const iBits = function.value(iVal).kind.bits
+              if ((iBits < 64 && !(iBits == 32 && isZeroExtendedInt(function, iVal, 32)))
+                || !regOrLoadPreservesFlags(em, function, bVal)
+                || !regOrLoadPreservesFlags(em, function, iVal)) {
+                return none()
+              }
+            } else {
+              const isSigned = @cast<i64>(offset)
+              if (isSigned < -2147483648 || isSigned > 2147483647 || nOps.len < 1usize
+                || !regOrLoadPreservesFlags(em, function, nOps[0])) {
+                return none()
+              }
+            }
+          }
+        },
+        Operation.Index { .. } => {
+          if (nInst.result != none() && valSlotBase(em, nInst.result) == 0 && foldedAddrKind(em, nInst.result) == 0) {
+            if (nOps.len < 2) { return none() }
+            const idxBits = function.value(nOps[1]).kind.bits
+            const idxIsZext32 = idxBits == 32 && isZeroExtendedInt(function, nOps[1], 32)
+            if (idxBits != 64 && !idxIsZext32) { return none() }
+            // Negated index (`scale == 255`) emits flag-clobbering `subq`.
+            if (idxBits == 64 && foldedAddrKind(em, nOps[1]) == 3 && foldedAddrScale(em, nOps[1]) == 255) {
+              return none()
+            }
+            if (!regOrLoadPreservesFlags(em, function, nOps[0])) { return none() }
+            if (idxBits == 64 && foldedAddrKind(em, nOps[1]) == 3 && foldedAddrIndex(em, nOps[1]) != none()) {
+              const rawIdx = foldedAddrIndex(em, nOps[1])
+              const rawBits = function.value(rawIdx).kind.bits
+              if ((rawBits < 64 && !(rawBits == 32 && isZeroExtendedInt(function, rawIdx, 32)))
+                || !regOrLoadPreservesFlags(em, function, rawIdx)) {
+                return none()
+              }
+            } else if (!function.isBits(nOps[1]) && !regOrLoadPreservesFlags(em, function, nOps[1])) {
+              return none()
+            }
+          }
+        },
+        Operation.Select => {
+          if (nInst.kind.isVector() || nInst.kind.isFloat() || nInst.kind.bits > 64
+            || nOps.len < 3 || isFusedSelectCond(em, nOps[0])) {
+            return none()
+          }
+        },
+        _ => { return none() },
+      }
+    }
+    k = k + 1usize
+  }
+  return none()
+}
+
+// ---- AVX-Aware 128-bit / Scalar XMM Dispatch Helpers (zero AVX-SSE transitions under featAvx) ----
+pub fn emitMovssRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovssRm(&mut em.code, dst, mem) }
+  return enc.movssRm(&mut em.code, dst, mem)
+}
+
+pub fn emitMovssMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovssMr(&mut em.code, mem, src) }
+  return enc.movssMr(&mut em.code, mem, src)
+}
+
+pub fn emitMovsdRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovsdRm(&mut em.code, dst, mem) }
+  return enc.movsdRm(&mut em.code, dst, mem)
+}
+
+pub fn emitMovsdMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovsdMr(&mut em.code, mem, src) }
+  return enc.movsdMr(&mut em.code, mem, src)
+}
+
+pub fn emitMovapsRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovapsXmmRr(&mut em.code, dst, src) }
+  return enc.movapsRr(&mut em.code, dst, src)
+}
+
+pub fn emitPxorRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpxorXmmRr(&mut em.code, dst, dst, src) }
+  return enc.pxor(&mut em.code, dst, src)
+}
+
+pub fn emitXorpsZero(em: &mut Emitter, dst: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vxorpsRr(&mut em.code, dst, dst, dst) }
+  return enc.pxor(&mut em.code, dst, dst)
+}
+
+pub fn emitMovdquRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdquXmmRm(&mut em.code, dst, mem) }
+  return enc.movdquRm(&mut em.code, dst, mem)
+}
+
+pub fn emitMovdquMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdquXmmMr(&mut em.code, mem, src) }
+  return enc.movdquMr(&mut em.code, mem, src)
+}
+
+pub fn emitMovdqaRm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdqaXmmRm(&mut em.code, dst, mem) }
+  return enc.movdqaRm(&mut em.code, dst, mem)
+}
+
+pub fn emitMovdqaMr(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdqaXmmMr(&mut em.code, mem, src) }
+  return enc.movdqaMr(&mut em.code, mem, src)
+}
+
+pub fn emitMovqRmXmm(em: &mut Emitter, dst: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovqRmXmm(&mut em.code, dst, mem) }
+  return enc.movqRmXmm(&mut em.code, dst, mem)
+}
+
+pub fn emitMovqMrXmm(em: &mut Emitter, mem: X86Mem, src: u8) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovqMrXmm(&mut em.code, mem, src) }
+  return enc.movqMrXmm(&mut em.code, mem, src)
+}
+
+pub fn emitMovdToXmm(em: &mut Emitter, dstXmm: u8, srcGp: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdXmmGp(&mut em.code, dstXmm, srcGp) }
+  return enc.movdToXmm(&mut em.code, dstXmm, srcGp)
+}
+
+pub fn emitMovqToXmm(em: &mut Emitter, dstXmm: u8, srcGp: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovqXmmGp(&mut em.code, dstXmm, srcGp) }
+  return enc.movqToXmm(&mut em.code, dstXmm, srcGp)
+}
+
+pub fn emitMovdFromXmm(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovdGpXmm(&mut em.code, dstGp, srcXmm) }
+  return enc.movdFromXmm(&mut em.code, dstGp, srcXmm)
+}
+
+pub fn emitMovqFromXmm(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmovqGpXmm(&mut em.code, dstGp, srcXmm) }
+  return enc.movqFromXmm(&mut em.code, dstGp, srcXmm)
+}
+
+pub fn emitUcomiFloatRr(em: &mut Emitter, isDouble: bool, left: u8, right: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vucomiFloatRr(&mut em.code, isDouble, left, right) }
+  return enc.ucomiFloat(&mut em.code, isDouble, left, right)
+}
+
+pub fn emitUcomiFloatRm(em: &mut Emitter, isDouble: bool, left: u8, mem: X86Mem) -> Result<usize, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vucomiFloatRm(&mut em.code, isDouble, left, mem) }
+  return enc.ucomiFloatRm(&mut em.code, isDouble, left, mem)
+}
+
+pub fn emitCvttFloat2Si(em: &mut Emitter, isDouble: bool, wide64: bool, gprDst: u8, xmmSrc: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vcvttFloat2Si(&mut em.code, isDouble, wide64, gprDst, xmmSrc) }
+  return enc.cvttFloat2Si(&mut em.code, isDouble, wide64, gprDst, xmmSrc)
+}
+
+pub fn emitCvtss2sd(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vcvtss2sd(&mut em.code, dst, src, src) }
+  return enc.cvtss2sd(&mut em.code, dst, src)
+}
+
+pub fn emitCvtsd2ss(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vcvtsd2ss(&mut em.code, dst, src, src) }
+  return enc.cvtsd2ss(&mut em.code, dst, src)
+}
+
+pub fn emitCvtsi2Float(em: &mut Emitter, isDouble: bool, wide64: bool, dst: u8, srcGp: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vcvtsi2Float(&mut em.code, isDouble, wide64, dst, dst, srcGp) }
+  return enc.cvtsi2Float(&mut em.code, isDouble, wide64, dst, srcGp)
+}
+
+pub fn emitAddFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vaddFloatRr(&mut em.code, isDouble, dst, dst, src) }
+  return enc.addFloat(&mut em.code, isDouble, dst, src)
+}
+
+pub fn emitSubFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vsubFloatRr(&mut em.code, isDouble, dst, dst, src) }
+  return enc.subFloat(&mut em.code, isDouble, dst, src)
+}
+
+pub fn emitMulFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vmulFloatRr(&mut em.code, isDouble, dst, dst, src) }
+  return enc.mulFloat(&mut em.code, isDouble, dst, src)
+}
+
+pub fn emitDivFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vdivFloatRr(&mut em.code, isDouble, dst, dst, src) }
+  return enc.divFloat(&mut em.code, isDouble, dst, src)
+}
+
+pub fn emitSqrtFloatRr(em: &mut Emitter, isDouble: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vsqrtFloatRr(&mut em.code, isDouble, dst, src, src) }
+  return enc.sqrtFloat(&mut em.code, isDouble, dst, src)
+}
+
+pub fn emitPorRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vporXmm(&mut em.code, dst, dst, src) }
+  return enc.por(&mut em.code, dst, src)
+}
+
+pub fn emitPandRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpandXmm(&mut em.code, dst, dst, src) }
+  return enc.pand(&mut em.code, dst, src)
+}
+
+pub fn emitPandnRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpandnXmm(&mut em.code, dst, dst, src) }
+  return enc.pandn(&mut em.code, dst, src)
+}
+
+pub fn emitPaddRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpaddXmm(&mut em.code, laneBytes, dst, dst, src) }
+  return enc.padd(&mut em.code, laneBytes, dst, src)
+}
+
+pub fn emitPsubRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsubXmm(&mut em.code, laneBytes, dst, dst, src) }
+  return enc.psub(&mut em.code, laneBytes, dst, src)
+}
+
+pub fn emitPcmpeqRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpcmpeqXmm(&mut em.code, laneBytes, dst, dst, src) }
+  return enc.pcmpeq(&mut em.code, laneBytes, dst, src)
+}
+
+pub fn emitPcmpgtRr(em: &mut Emitter, laneBytes: usize, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpcmpgtXmm(&mut em.code, laneBytes, dst, dst, src) }
+  return enc.pcmpgt(&mut em.code, laneBytes, dst, src)
+}
+
+pub fn emitPmovmskb(em: &mut Emitter, dstGp: u8, srcXmm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpmovmskbXmm(&mut em.code, dstGp, srcXmm) }
+  return enc.pmovmskb(&mut em.code, dstGp, srcXmm)
+}
+
+pub fn emitPshufdRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpshufdXmm(&mut em.code, dst, src, imm) }
+  return enc.pshufd(&mut em.code, dst, src, imm)
+}
+
+pub fn emitPshuflwRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpshuflwXmm(&mut em.code, dst, src, imm) }
+  return enc.pshuflw(&mut em.code, dst, src, imm)
+}
+
+pub fn emitPshufhwRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpshufhwXmm(&mut em.code, dst, src, imm) }
+  return enc.pshufhw(&mut em.code, dst, src, imm)
+}
+
+pub fn emitPunpcklqdqRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpcklqdqXmm(&mut em.code, dst, dst, src) }
+  return enc.punpcklqdq(&mut em.code, dst, src)
+}
+
+pub fn emitPunpckhqdqRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpckhqdqXmm(&mut em.code, dst, dst, src) }
+  return enc.punpckhqdq(&mut em.code, dst, src)
+}
+
+pub fn emitPunpcklbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpcklbwXmm(&mut em.code, dst, dst, src) }
+  return enc.punpcklbw(&mut em.code, dst, src)
+}
+
+pub fn emitPunpckhbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpckhbwXmm(&mut em.code, dst, dst, src) }
+  return enc.punpckhbw(&mut em.code, dst, src)
+}
+
+pub fn emitPunpckRr(em: &mut Emitter, laneBytes: usize, high: bool, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpckXmm(&mut em.code, laneBytes, high, dst, dst, src) }
+  return enc.punpck(&mut em.code, laneBytes, high, dst, src)
+}
+
+pub fn emitPunpcklwdRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpunpcklwdXmm(&mut em.code, dst, dst, src) }
+  return enc.punpcklwd(&mut em.code, dst, src)
+}
+
+pub fn emitShufpdRr(em: &mut Emitter, dst: u8, src: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vshufpdXmm(&mut em.code, dst, dst, src, imm) }
+  return enc.shufpd(&mut em.code, dst, src, imm)
+}
+
+pub fn emitPsllImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsllImmXmm(&mut em.code, laneBytes, dst, dst, imm) }
+  return enc.psllImm(&mut em.code, laneBytes, dst, imm)
+}
+
+pub fn emitPsrlImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsrlImmXmm(&mut em.code, laneBytes, dst, dst, imm) }
+  return enc.psrlImm(&mut em.code, laneBytes, dst, imm)
+}
+
+pub fn emitPsraImm(em: &mut Emitter, laneBytes: usize, dst: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsraImmXmm(&mut em.code, laneBytes, dst, dst, imm) }
+  return enc.psraImm(&mut em.code, laneBytes, dst, imm)
+}
+
+pub fn emitPslldq(em: &mut Emitter, dst: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpslldqXmm(&mut em.code, dst, dst, imm) }
+  return enc.pslldq(&mut em.code, dst, imm)
+}
+
+pub fn emitPsrldq(em: &mut Emitter, dst: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsrldqXmm(&mut em.code, dst, dst, imm) }
+  return enc.psrldq(&mut em.code, dst, imm)
+}
+
+pub fn emitPsllRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsllRrXmm(&mut em.code, laneBytes, dst, dst, cnt) }
+  return enc.psllRr(&mut em.code, laneBytes, dst, cnt)
+}
+
+pub fn emitPsrlRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsrlRrXmm(&mut em.code, laneBytes, dst, dst, cnt) }
+  return enc.psrlRr(&mut em.code, laneBytes, dst, cnt)
+}
+
+pub fn emitPsraRr(em: &mut Emitter, laneBytes: usize, dst: u8, cnt: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsraRrXmm(&mut em.code, laneBytes, dst, dst, cnt) }
+  return enc.psraRr(&mut em.code, laneBytes, dst, cnt)
+}
+
+pub fn emitPackuswbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpackuswbXmm(&mut em.code, dst, dst, src) }
+  return enc.packuswb(&mut em.code, dst, src)
+}
+
+pub fn emitPacksswbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpacksswbXmm(&mut em.code, dst, dst, src) }
+  return enc.packsswb(&mut em.code, dst, src)
+}
+
+pub fn emitPackssdwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpackssdwXmm(&mut em.code, dst, dst, src) }
+  return enc.packssdw(&mut em.code, dst, src)
+}
+
+pub fn emitPshufbRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpshufbXmm(&mut em.code, dst, dst, src) }
+  return enc.pshufb(&mut em.code, dst, src)
+}
+
+pub fn emitPsadbwRr(em: &mut Emitter, dst: u8, src: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpsadbwXmm(&mut em.code, dst, dst, src) }
+  return enc.psadbw(&mut em.code, dst, src)
+}
+
+pub fn emitPinsrw(em: &mut Emitter, dst: u8, srcGp: u8, imm: u8) -> Result<bool, AllocError> {
+  if (hasFeat(em, xf.featAvx())) { return enc.vpinsrwXmm(&mut em.code, dst, dst, srcGp, imm) }
+  return enc.pinsrw(&mut em.code, dst, srcGp, imm)
+}
+
+pub fn isFusedTrunc(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.fusedTrunc.asSlice()
+  return idx < s.len && s[idx] != 0
+}
+
+pub fn isZextAlias(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.zextAlias.asSlice()
+  return idx < s.len && s[idx] != 0
+}
+
+pub fn isXmmMask16(em: &Emitter, val: u64) -> bool {
+  if (val == none()) { return false }
+  const idx = @cast<usize>(val)
+  const s = em.frame.xmmMask16.asSlice()
+  return idx < s.len && s[idx] != 0
+}
+
+// Returns true when `srcVal` is provably equal to the switch scrutinee `constVal` (or any
+// `Cast.ZExt` widening of `constVal` or its `Cast.ZExt` narrow source `constAltVal`, up to 2 hops).
+// Strictly only unwraps `Cast.ZExt` (never `Cast.SExt` or `Cast.Trunc`); callers must only pass
+// non-`none()` `constVal` on non-default in-table case slots where `constVal == K = minCase + at`.
+pub fn matchesSwitchConstVal(function: &SsaFunction, srcVal: u64, constVal: u64, constAltVal: u64) -> bool {
+  if (constVal == none() || srcVal == none()) { return false }
+  if (srcVal == constVal || (constAltVal != none() && srcVal == constAltVal)) { return true }
+  var cur = srcVal
+  var hops = 0usize
+  while (hops < 2) {
+    const prod = function.producerOf(cur)
+    if (prod == ~0usize) { return false }
+    match function.instructionRef(prod).operation {
+      Operation.Cast { operation: _m_operation } => {
+        if (_m_operation == Cast.ZExt) {
+          const ops = function.operandsOf(prod)
+          if (ops.len == 0usize) { return false }
+          const next = ops[0]
+          const curKind = function.kindOf(cur)
+          const nextKind = function.kindOf(next)
+          if (curKind.isVector() || curKind.isFloat() || nextKind.isVector() || nextKind.isFloat() || nextKind.bits > curKind.bits) {
+            return false
+          }
+          if (next == constVal || (constAltVal != none() && next == constAltVal)) {
+            return true
+          }
+          cur = next
+        } else {
+          return false
+        }
+      },
+      _ => {
+        return false
+      },
+    }
+    hops = hops + 1usize
+  }
+  return false
+}
+
+pub fn patchLocalBranchToBlock(em: &mut Emitter, brIdx: usize, targetBlock: usize) {
+  const brs = em.localBranches.asMutSlice()
+  brs[brIdx].targetBlock = targetBlock
+  brs[brIdx].targetOffset = 0usize
+}
+
+/// Has to come with every use of R10 as a scratch register.
+pub fn useTenth(em: &mut Emitter) { em.tenthUsed = true }
+
+/// Records that R10 may have been used while emitting instruction `at` of `block`, or its exit if
+/// `at` is the number of instructions.
+pub fn noteTenth(em: &mut Emitter, function: &SsaFunction, block: usize, at: usize) -> Result<bool, AllocError> {
+  if (!em.tenthUsed) { return .Ok(false) }
+  em.tenthUsed = false
+  if (em.frame.blockPoints.isEmpty()) { return .Ok(false) }
+  const count = function.block(block).instructions.len()
+  const first = em.frame.blockPoints.asSlice()[block]
+  if (at >= count) {
+    try em.frame.tenth.exits.push(block)
+    try em.frame.tenth.busy.push(xf.Range { .start = first + count * 2 + 1, .end = first + count * 2 + 2 })
+    return .Ok(true)
+  }
+  // An instruction can be emitted together with some that follow it.
+  const last = at + 8 < count ? at + 8 : count
+  try em.frame.tenth.busy.push(xf.Range { .start = first + at * 2 + 1, .end = first + last * 2 + 2 })
+  return .Ok(true)
+}
+
+pub fn addRodataReloc(em: &mut Emitter, codeOffset: usize, rodataOffset: usize) -> Result<bool, AllocError> {
+  return em.relocations.push(Relocation {
+    .offset = codeOffset, .kind = RelocationKind.LocalRodataPc32, .target = 0usize, .addend = @cast<i64>(rodataOffset),
+  })
+  return .Ok(true)
+}
+
+pub fn emitJmp(em: &mut Emitter) -> Result<usize, AllocError> {
+  const opAt = em.code.len()
+  _ = try enc.jmpRel32(&mut em.code)
+  const idx = em.localBranches.len()
+  try em.localBranches.push(LocalBranch {
+    .opcodeAt = opAt, .isJcc = false, .cc = 0, .targetBlock = ~0usize, .targetOffset = 0usize, .shortened = false, .elided = false,
+  })
+  return .Ok(idx)
+}
+
+pub fn emitJcc(em: &mut Emitter, cc: u8) -> Result<usize, AllocError> {
+  const opAt = em.code.len()
+  _ = try enc.jccRel32(&mut em.code, cc)
+  const idx = em.localBranches.len()
+  try em.localBranches.push(LocalBranch {
+    .opcodeAt = opAt, .isJcc = true, .cc = cc, .targetBlock = ~0usize, .targetOffset = 0usize, .shortened = false, .elided = false,
+  })
+  return .Ok(idx)
+}
+
+pub fn recordHotBranchSite(
+  em: &mut Emitter,
+  brIdx: usize,
+  opAt: usize,
+  allowFuse: bool,
+  force: bool
+) -> Result<bool, AllocError> {
+  if (!em.frame.level.isSpeed() || em.frame.hasInlineAsm || em.shrinkWrapMode) { return .Ok(true) }
+  const blkId = em.curBlock
+  if (!force) {
+    if (blkId == ~0usize) { return .Ok(true) }
+    const inLoop = em.inInnerLoop.asSlice()
+    if (blkId >= inLoop.len || inLoop[blkId] == 0) { return .Ok(true) }
+  }
+  const startOff = ((allowFuse && em.lastCmpStartOff != ~0usize && em.lastCmpEndOff == opAt
+    && opAt > em.lastCmpStartOff && opAt - em.lastCmpStartOff <= 9) ? (em.lastCmpStartOff) : (opAt))
+  const jLen = em.jccSites.len()
+  if (jLen > 0usize) {
+    if (em.jccSites.asSlice()[jLen - 1usize].startOff >= startOff) {
+      return .Ok(true)
+    }
+  }
+  return em.jccSites.push(JccSite {
+    .startOff = startOff,
+    .endOff = opAt,
+    .branchIdx = brIdx,
+    .blockId = blkId,
+  })
+  return .Ok(true)
+}
+
+pub fn emitHotJcc(em: &mut Emitter, cc: u8) -> Result<usize, AllocError> {
+  const opAt = em.code.len()
+  const idx = try emitJcc(em, cc)
+  try recordHotBranchSite(em, idx, opAt, true, false)
+  return .Ok(idx)
+}
+
+pub fn emitJmpBlock(em: &mut Emitter, targetBlock: usize) -> Result<bool, AllocError> {
+  const opAt = em.code.len()
+  _ = try enc.jmpRel32(&mut em.code)
+  if (targetBlock == em.curBlock && targetBlock == em.frame.hoistedLoopIntBlock && em.loopHoistBodyOff != ~0usize) {
+    return em.localBranches.push(LocalBranch {
+      .opcodeAt = opAt, .isJcc = false, .cc = 0, .targetBlock = ~0usize, .targetOffset = em.loopHoistBodyOff, .shortened = false, .elided = false,
+    })
+  }
+  if (isHoistedXmmBackEdge(em, em.curBlock, targetBlock) && em.loopXmmHoistBodyOff != ~0usize) {
+    return em.localBranches.push(LocalBranch {
+      .opcodeAt = opAt, .isJcc = false, .cc = 0, .targetBlock = ~0usize, .targetOffset = em.loopXmmHoistBodyOff, .shortened = false, .elided = false,
+    })
+  }
+  return em.localBranches.push(LocalBranch {
+    .opcodeAt = opAt, .isJcc = false, .cc = 0, .targetBlock = targetBlock, .targetOffset = 0usize, .shortened = false, .elided = false,
+  })
+  return .Ok(true)
+}
+
+pub fn emitJccBlock(em: &mut Emitter, cc: u8, targetBlock: usize) -> Result<bool, AllocError> {
+  const opAt = em.code.len()
+  _ = try enc.jccRel32(&mut em.code, cc)
+  const idx = em.localBranches.len()
+  if (targetBlock == em.curBlock && targetBlock == em.frame.hoistedLoopIntBlock && em.loopHoistBodyOff != ~0usize) {
+    try em.localBranches.push(LocalBranch {
+      .opcodeAt = opAt, .isJcc = true, .cc = cc, .targetBlock = ~0usize, .targetOffset = em.loopHoistBodyOff, .shortened = false, .elided = false,
+    })
+  } else if (isHoistedXmmBackEdge(em, em.curBlock, targetBlock) && em.loopXmmHoistBodyOff != ~0usize) {
+    try em.localBranches.push(LocalBranch {
+      .opcodeAt = opAt, .isJcc = true, .cc = cc, .targetBlock = ~0usize, .targetOffset = em.loopXmmHoistBodyOff, .shortened = false, .elided = false,
+    })
+  } else {
+    try em.localBranches.push(LocalBranch {
+      .opcodeAt = opAt, .isJcc = true, .cc = cc, .targetBlock = targetBlock, .targetOffset = 0usize, .shortened = false, .elided = false,
+    })
+  }
+  return recordHotBranchSite(em, idx, opAt, true, false)
+}
+
+pub fn patchHere(em: &mut Emitter, brIdx: usize) {
+  const here = em.code.len()
+  const brs = em.localBranches.asMutSlice()
+  brs[brIdx].targetOffset = here
+}
+
+pub fn patchTo(em: &mut Emitter, brIdx: usize, targetOffset: usize) {
+  const brs = em.localBranches.asMutSlice()
+  brs[brIdx].targetOffset = targetOffset
+}
+
+fn firstBranchAtOrAfter(oldOff: usize, brs: &[LocalBranch]) -> usize {
+  var lo = 0usize
+  var hi = brs.len
+  while (lo < hi) {
+    const mid = lo + (hi - lo) / 2
+    if (brs[mid].opcodeAt < oldOff) {
+      lo = mid + 1usize
+    } else {
+      hi = mid
+    }
+  }
+  return lo
+}
+
+fn mapOldOffset(oldOff: usize, brs: &[LocalBranch], sb: &[usize]) -> usize {
+  return oldOff - sb[firstBranchAtOrAfter(oldOff, brs)]
+}
+
+fn mapOldOffsetWithPads(
+  oldOff: usize,
+  brs: &[LocalBranch],
+  sb: &[usize],
+  padOffs: &[usize],
+  padPrefix: &[usize]
+) -> usize {
+  const base = mapOldOffset(oldOff, brs, sb)
+  if (padOffs.len == 0usize) { return base }
+  var lo = 0usize
+  var hi = padOffs.len
+  while (lo < hi) {
+    const mid = lo + (hi - lo) / 2
+    if (padOffs[mid] <= oldOff) {
+      lo = mid + 1usize
+    } else {
+      hi = mid
+    }
+  }
+  return base + padPrefix[lo]
+}
+
+fn resolveBranchTargets(bOffs: &[usize], ftOffs: &[usize], brs: &mut [LocalBranch]) {
+  var i = 0usize
+  while (i < brs.len) {
+    if (brs[i].targetBlock != ~0usize) {
+      if (brs[i].targetBlock < bOffs.len) {
+        brs[i].targetOffset = bOffs[brs[i].targetBlock]
+      } else {
+        brs[i].targetOffset = ftOffs[brs[i].targetBlock - bOffs.len]
+      }
+    }
+    i = i + 1usize
+  }
+}
+
+// Before folding, redirect incoming branches through exactly one local
+// unconditional jump. Keep the jump itself for fallthrough and indirect
+// entries. Snapshot only when there is a match, so cycles and long chains
+// are independent of scan order.
+fn forwardLocalJumps(a: AllocRef, brs: &mut [LocalBranch]) -> Result<bool, AllocError> {
+  var original = Vec<LocalBranch>.new(a)
+  for (var i: usize = 0; i < brs.len; i++) {
+    const target = brs[i].targetOffset
+    const j = firstBranchAtOrAfter(target, brs)
+    if (j >= brs.len || brs[j].opcodeAt != target || brs[j].isJcc || i == j) { continue }
+    if (original.len() == 0) { original = try Vec<LocalBranch>.fromSlice(a, brs) }
+    const jump = original.asSlice()[j]
+    if (jump.targetOffset == target || jump.targetOffset == brs[i].opcodeAt) { continue }
+    brs[i].targetOffset = jump.targetOffset
+    brs[i].targetBlock = jump.targetBlock
+  }
+  return .Ok(original.len() != 0)
+}
+
+// Fold "jcc next; jmp other; next:" to "j!cc other; next:". This often
+// appears after one or more empty blocks collapse onto the next block.
+// Keep branch indices stable for the layout and JCC-alignment passes.
+fn foldFallthrough(em: &mut Emitter) -> Result<bool, AllocError> {
+  const brs = em.localBranches.asMutSlice()
+  var targets = Vec<u8>.new(em.alloc)
+  var changed = false
+  for (var i: usize = 0; i < brs.len; i++) {
+    const jmp = brs[i]
+    if (jmp.isJcc) { continue }
+    if (jmp.targetOffset == jmp.opcodeAt + 5) {
+      brs[i].elided = true
+      changed = true
+      continue
+    }
+    if (i == 0 || !brs[i - 1].isJcc || brs[i - 1].opcodeAt + 6 != jmp.opcodeAt
+      || brs[i - 1].targetOffset != jmp.opcodeAt + 5) { continue }
+    // A branch or address-taken label may enter the second jump directly.
+    // Mark all possible entry points once, only when we encounter a pair.
+    if (targets.len() == 0) {
+      try xf.fillZeroU8(&mut targets, em.code.len() + 1)
+      const marked = targets.asMutSlice()
+      for (var j: usize = 0; j < brs.len; j++) { marked[brs[j].targetOffset] = 1 }
+      const offsets = em.blockOffsets.asSlice()
+      for (var j: usize = 0; j < offsets.len; j++) { marked[offsets[j]] = 1 }
+      const stubs = em.ftStubOffsets.asSlice()
+      for (var j: usize = 0; j < stubs.len; j++) {
+        if (stubs[j] < marked.len) { marked[stubs[j]] = 1 }
+      }
+      const jumps = em.jumpRefs.asSlice()
+      for (var j: usize = 0; j < jumps.len; j++) {
+        if (jumps[j].targetBlock == ~0usize) { marked[jumps[j].stubOffset] = 1 }
+      }
+    }
+    if (targets.asSlice()[jmp.opcodeAt] != 0) { continue }
+    brs[i - 1].cc = enc.invertCc(brs[i - 1].cc)
+    brs[i - 1].targetOffset = jmp.targetOffset
+    brs[i - 1].targetBlock = jmp.targetBlock
+    brs[i].elided = true
+    changed = true
+  }
+  return .Ok(changed)
+}
+
+fn computeSavedPrefix(brs: &[LocalBranch], sb: &mut [usize]) {
+  var acc = 0usize
+  var i = 0usize
+  while (i < brs.len) {
+    sb[i] = acc
+    if (brs[i].elided) {
+      acc += 5
+    } else if (brs[i].shortened) {
+      const delta: usize = ((brs[i].isJcc) ? (4) : (3))
+      acc = acc + delta
+    }
+    i = i + 1usize
+  }
+  sb[brs.len] = acc
+}
+
+fn markShortenedBranches(brs: &mut [LocalBranch], sb: &[usize]) -> bool {
+  const n = brs.len
+  var changed = false
+  var i = 0usize
+  while (i < n) {
+    if (!brs[i].shortened && !brs[i].elided) {
+      const oldLen: usize = ((brs[i].isJcc) ? (6) : (5))
+      const mappedStart = brs[i].opcodeAt - sb[i]
+      const target = brs[i].targetOffset
+      var lo = 0usize
+      var hi = n
+      while (lo < hi) {
+        const mid = lo + (hi - lo) / 2
+        if (brs[mid].opcodeAt < target) {
+          lo = mid + 1usize
+        } else {
+          hi = mid
+        }
+      }
+      const mappedTarget = target - sb[lo]
+      const nextBase = ((target > brs[i].opcodeAt) ? (mappedStart + oldLen) : (mappedStart + 2))
+      const rel = @cast<i64>(mappedTarget) - @cast<i64>(nextBase)
+      if (rel >= -128 && rel <= 127) {
+        brs[i].shortened = true
+        changed = true
+      }
+    }
+    i = i + 1usize
+  }
+  return changed
+}
+
+fn appendRangeWithPads(
+  newCode: &mut ByteBuf,
+  oldBytes: &[u8],
+  from: usize,
+  to: usize,
+  padOffs: &[usize],
+  padLens: &[usize],
+  padIdx: &mut usize
+) -> Result<bool, AllocError> {
+  var cur = from
+  while (*padIdx < padOffs.len && padOffs[*padIdx] <= to) {
+    const pOff = padOffs[*padIdx]
+    if (pOff > cur) {
+      try newCode.pushBytes(sliceView(oldBytes, cur, pOff - cur))
+      cur = pOff
+    }
+    const pLen = padLens[*padIdx]
+    if (pLen > 0usize) {
+      try enc.nopPad(newCode, pLen)
+    }
+    *padIdx = *padIdx + 1usize
+  }
+  if (to > cur) {
+    try newCode.pushBytes(sliceView(oldBytes, cur, to - cur))
+  }
+  return .Ok(true)
+}
+
+fn buildCompactedCode(a: AllocRef,
+  oldBytes: &[u8],
+  brs: &[LocalBranch],
+  sb: &[usize],
+  padOffs: &[usize],
+  padLens: &[usize],
+  padPrefix: &[usize]
+) -> Result<ByteBuf, AllocError> {
+  const n = brs.len
+  const totalPads = ((padPrefix.len > 0usize) ? (padPrefix[padPrefix.len - 1usize]) : (0usize))
+  var newCode = try ByteBuf.withCapacity(a, oldBytes.len - sb[n] + totalPads)
+  var cursor = 0usize
+  var padIdx = 0usize
+  var i = 0usize
+  while (i < n) {
+    const br = brs[i]
+    try appendRangeWithPads(&mut newCode, oldBytes, cursor, br.opcodeAt, padOffs, padLens, &mut padIdx)
+    const oldLen: usize = ((br.isJcc) ? (6) : (5))
+    if (br.elided) {
+      cursor = br.opcodeAt + oldLen
+      i++
+      continue
+    }
+    const mappedTarget = mapOldOffsetWithPads(br.targetOffset, brs, sb, padOffs, padPrefix)
+    if (br.shortened) {
+      const nextIp = newCode.len() + 2
+      const rel = @cast<i32>(@cast<i64>(mappedTarget) - @cast<i64>(nextIp))
+      if (br.isJcc) {
+        try enc.jccRel8(&mut newCode, br.cc, rel)
+      } else {
+        try enc.jmpRel8(&mut newCode, rel)
+      }
+    } else {
+      const dispAt = ((br.isJcc) ? (try enc.jccRel32(&mut newCode, br.cc)) : (try enc.jmpRel32(&mut newCode)))
+      enc.patchRel32(&mut newCode, dispAt, mappedTarget)
+    }
+    cursor = br.opcodeAt + oldLen
+    i = i + 1usize
+  }
+  try appendRangeWithPads(&mut newCode, oldBytes, cursor, oldBytes.len, padOffs, padLens, &mut padIdx)
+  return .Ok(newCode)
+}
+
+// When no padding is added, every range moves left or stays put. The
+// original bytes are still available when each range is reached.
+fn slideCodeLeft(code: &mut ByteBuf, start: usize, end: usize, distance: usize) {
+  if (distance == 0 || start >= end) { return }
+  var bytes = code.asMutBytes()
+  var span = bytes[start - distance..end]
+  // Both ranges lie inside the checked slice. They can overlap.
+  unsafe {
+    _ = @memmove(@cast<*void>(span.ptr), @cast<*const void>(span.ptr + distance), end - start)
+  }
+}
+
+fn compactBranches(code: &mut ByteBuf, brs: &[LocalBranch], saved: &[usize]) {
+  var start: usize = 0
+  var i: usize = 0
+  while (i < brs.len) {
+    const br = &brs[i]
+    const oldEnd = br.opcodeAt + (br.isJcc ? 6usize : 5usize)
+    if (br.elided || br.shortened) {
+      // Both cases consume the original branch. A folded fallthrough
+      // contributes no instruction to the compacted stream.
+      slideCodeLeft(code, start, br.opcodeAt, saved[i])
+      if (!br.elided) {
+        const target = mapOldOffset(br.targetOffset, brs, saved)
+        enc.patchRel8(code, br.opcodeAt - saved[i], br.isJcc, br.cc, target)
+      }
+      start = oldEnd
+    } else {
+      // A folded jump pair may have inverted a condition that still needs
+      // a long displacement. Patch both fields before sliding the bytes.
+      if (br.isJcc) { code.asMutBytes()[br.opcodeAt + 1] = 0x80 + (br.cc & 15) }
+      const target = mapOldOffset(br.targetOffset, brs, saved)
+      const disp = @cast<i64>(target) - @cast<i64>(oldEnd - saved[i])
+      enc.patchU32(code, oldEnd - 4, @cast<u64>(disp))
+    }
+    i += 1
+  }
+  const oldLen = code.len()
+  const removed = saved[brs.len]
+  slideCodeLeft(code, start, oldLen, removed)
+  code.truncate(oldLen - removed)
+}
+
+fn jccSiteSpan(site: JccSite, brs: &[LocalBranch]) -> usize {
+  if (site.branchIdx == ~0usize) {
+    return site.endOff - site.startOff
+  }
+  const br = brs[site.branchIdx]
+  const brLen: usize = ((br.shortened) ? (2) : (((br.isJcc) ? (6) : (5))))
+  const prefixLen = br.opcodeAt - site.startOff
+  return prefixLen + brLen
+}
+
+pub fn relaxBranches(em: &mut Emitter) -> Result<bool, AllocError> {
+  const n = em.localBranches.len()
+  const jccCount = em.jccSites.len()
+  if (n == 0usize && jccCount == 0usize) { return .Ok(false) }
+  resolveBranchTargets(
+    em.blockOffsets.asSlice(),
+    em.ftStubOffsets.asSlice(),
+    em.localBranches.asMutSlice()
+  )
+  // Keep offsets untouched when raw inline assembly is present.
+  if (em.frame.hasInlineAsm) {
+    const brs = em.localBranches.asSlice()
+    var i = 0usize
+    while (i < n) {
+      const dispAt = brs[i].opcodeAt + (((brs[i].isJcc) ? (2) : (1usize)))
+      enc.patchRel32(&mut em.code, dispAt, brs[i].targetOffset)
+      i = i + 1usize
+    }
+    return .Ok(false)
+  }
+
+  var savedBefore = try Vec<usize>.zeroed(em.alloc, n + 1usize)
+  var i = 0usize
+  if (em.frame.level.isOptimized()) { try forwardLocalJumps(em.alloc, em.localBranches.asMutSlice()) }
+  var anyShortened = em.frame.level.isOptimized() && try foldFallthrough(em)
+  var changed = true
+  while (changed) {
+    computeSavedPrefix(em.localBranches.asSlice(), savedBefore.asMutSlice())
+    changed = markShortenedBranches(em.localBranches.asMutSlice(), savedBefore.asSlice())
+    if (changed) { anyShortened = true }
+  }
+
+  // At Level.Speed:
+  // (1) Align hot loop-header blocks to 16 bytes with canonical multi-byte NOPs (innermost loops
+  //     always; outer loops when `switchCount < 8` so 216-switch interpreters like QuickJS keep
+  //     low NOP counts while single-switch outer loops like `16_json_parse` stay 16B-aligned),
+  //     and bump compact innermost loop headers from `16 mod 32` to `32B` when fewer branches of
+  //     the loop then cross a 32B boundary.
+  // (2) `JccSite`s (indirect switch jumps, checked switches and innermost-loop branches) only inform
+  //     that choice. Padding them away from 32B boundaries avoids a slow path of older Intel
+  //     processors, but the NOPs run on every pass and cost more on those without it.
+  var padOffs = Vec<usize>.new(em.alloc)
+  var padKind = Vec<u8>.new(em.alloc)
+  var padJccIdx = Vec<usize>.new(em.alloc)
+  var padLens = Vec<usize>.new(em.alloc)
+  var padPrefix = Vec<usize>.new(em.alloc)
+  var totalPads = 0usize
+  var any32BHdr = false
+  if (em.frame.level.isSpeed()) {
+    const bOffs = em.blockOffsets.asSlice()
+    const ftPlacedSl = em.ftStubPlacedBefore.asSlice()
+    const ftOffsSl = em.ftStubOffsets.asSlice()
+    const trueHdrSl = em.frame.isTrueLoopHeader.asSlice()
+    const tailDupHdrSl = em.tailDupHeaders.asSlice()
+    const allowOuterHdr = em.switchCount < 8
+    var isHeader = try Vec<u8>.withCapacity(em.alloc, bOffs.len)
+    i = 0usize
+    while (i < bOffs.len) {
+      // With a preplaced latch the back edge targets the latch, not the header.
+      const hasLatch = i < tailDupHdrSl.len && tailDupHdrSl[i] >= 2
+      try isHeader.push(((hasLatch) ? (2) : (0)))
+      i = i + 1usize
+    }
+    const brsScan = em.localBranches.asSlice()
+    const isHdrMut = isHeader.asMutSlice()
+    i = 0usize
+    while (i < n) {
+      const tb = brsScan[i].targetBlock
+      if (tb != ~0usize && tb != 0usize && tb < bOffs.len
+        && brsScan[i].targetOffset <= brsScan[i].opcodeAt) {
+        const isInner = (tb < trueHdrSl.len && trueHdrSl[tb] == 2)
+        || (tb < tailDupHdrSl.len && tailDupHdrSl[tb] != 0)
+        if (isInner) {
+          isHdrMut[tb] = 2
+        } else if (allowOuterHdr && tb < trueHdrSl.len && trueHdrSl[tb] == 1 && isHdrMut[tb] == 0) {
+          isHdrMut[tb] = 1
+        }
+      } else if (tb == ~0usize && em.loopHoistBodyOff != ~0usize && em.frame.hoistedLoopIntBlock < bOffs.len
+        && brsScan[i].targetOffset == em.loopHoistBodyOff && brsScan[i].targetOffset <= brsScan[i].opcodeAt) {
+        const hb = em.frame.hoistedLoopIntBlock
+        const isInnerH = (hb < trueHdrSl.len && trueHdrSl[hb] == 2)
+        || (hb < tailDupHdrSl.len && tailDupHdrSl[hb] != 0)
+        if (isInnerH) {
+          isHdrMut[hb] = 2
+        } else if (isHdrMut[hb] == 0) {
+          isHdrMut[hb] = 1
+        }
+      } else if (tb == ~0usize && em.loopXmmHoistBodyOff != ~0usize && em.frame.hoistedLoopXmmBlock < bOffs.len
+        && brsScan[i].targetOffset == em.loopXmmHoistBodyOff && brsScan[i].targetOffset <= brsScan[i].opcodeAt) {
+        const hb = em.frame.hoistedLoopXmmBlock
+        const isInnerH = (hb < trueHdrSl.len && trueHdrSl[hb] == 2)
+        || (hb < tailDupHdrSl.len && tailDupHdrSl[hb] != 0)
+        if (isInnerH) {
+          isHdrMut[hb] = 2
+        } else if (isHdrMut[hb] == 0) {
+          isHdrMut[hb] = 1
+        }
+      }
+      i = i + 1usize
+    }
+    const order = em.frame.blockOrder.asSlice()
+    const hdrSlice = isHeader.asSlice()
+    const entryOff = ((bOffs.len > 0usize) ? (bOffs[0usize]) : (0usize))
+    // Never insert pads at or before prologue/unwind offsets (`u8` FDE limits).
+    var minPadOff = entryOff
+    const uv0 = @cast<usize>(em.unwind.pushRbpEnd)
+    const uv1 = @cast<usize>(em.unwind.movRbpEnd)
+    const uv2 = @cast<usize>(em.unwind.savesEnd)
+    const uv3 = @cast<usize>(em.unwind.subRspEnd)
+    if (uv0 > minPadOff) { minPadOff = uv0 }
+    if (uv1 > minPadOff) { minPadOff = uv1 }
+    if (uv2 > minPadOff) { minPadOff = uv2 }
+    if (uv3 > minPadOff) { minPadOff = uv3 }
+    var hdrOffs = Vec<usize>.new(em.alloc)
+    var hdrInner = Vec<u8>.new(em.alloc)
+    var lastOff = 0usize
+    var oi = 0usize
+    while (oi < order.len) {
+      const blk = order[oi]
+      if (blk < hdrSlice.len && hdrSlice[blk] != 0) {
+        // Align BEFORE any pre-placed fallthrough switch stub — NEVER insert NOPs between stub & `blk`.
+        var off = ((blk == em.frame.hoistedLoopIntBlock && em.loopHoistBodyOff != ~0usize) ? (em.loopHoistBodyOff) : (((blk == em.frame.hoistedLoopXmmBlock && em.loopXmmHoistBodyOff != ~0usize) ? (em.loopXmmHoistBodyOff) : (((blk < ftPlacedSl.len && ftPlacedSl[blk] != 0) ? (ftOffsSl[blk]) : (bOffs[blk]))))))
+        if (blk < tailDupHdrSl.len && tailDupHdrSl[blk] >= 2) {
+          off = bOffs[blk] - @cast<usize>(tailDupHdrSl[blk])
+        }
+        if (off > minPadOff) {
+          const hLen = hdrOffs.len()
+          if (hLen == 0usize || off > lastOff) {
+            try hdrOffs.push(off)
+            try hdrInner.push(((hdrSlice[blk] == 2) ? (1) : (0)))
+            lastOff = off
+          } else if (off == lastOff && hdrSlice[blk] == 2) {
+            const hdrInnerMut = hdrInner.asMutSlice()
+            hdrInnerMut[hLen - 1usize] = 1
+          }
+        }
+      }
+      oi = oi + 1usize
+    }
+    // Two-pointer sorted merge of `hdrOffs` (kind 0 outer, kind 2 innermost) and `em.jccSites`
+    // (kind 1) into strictly increasing `padOffs`. A loop header at the exact same offset carries
+    // `padJccIdx = ji` so `>= 16B` JCC sites at `16 mod 32` still bump to `32B`; any JCC site that
+    // would split a fallthrough switch stub or straddle a header offset is skipped.
+    const hdrOffSl = hdrOffs.asSlice()
+    const hdrInnerSl = hdrInner.asSlice()
+    const jccSl = em.jccSites.asSlice()
+    var hi = 0usize
+    var ji = 0usize
+    var lastMerged = 0usize
+    while (ji < jccSl.len) {
+      const site = jccSl[ji]
+      var siteOk = site.startOff > minPadOff
+      var siteEnd = site.endOff
+      if (siteOk) {
+        if (site.branchIdx == ~0usize) {
+          if (site.endOff <= site.startOff || site.endOff - site.startOff >= 32) {
+            siteOk = false
+          }
+        } else if (site.branchIdx >= n || brsScan[site.branchIdx].elided || site.startOff > brsScan[site.branchIdx].opcodeAt) {
+          siteOk = false
+        } else {
+          const brS = brsScan[site.branchIdx]
+          const oldLenS: usize = ((brS.isJcc) ? (6) : (5))
+          siteEnd = brS.opcodeAt + oldLenS
+        }
+      }
+      if (siteOk && site.blockId < ftPlacedSl.len && ftPlacedSl[site.blockId] != 0
+        && site.blockId < bOffs.len && site.startOff == bOffs[site.blockId]) {
+        // Never insert NOPs between a pre-placed fallthrough switch stub and its target block.
+        siteOk = false
+      }
+      if (!siteOk) {
+        ji = ji + 1usize
+        continue
+      }
+      while (hi < hdrOffSl.len && hdrOffSl[hi] < site.startOff) {
+        const hOff = hdrOffSl[hi]
+        const hKind: u8 = ((hdrInnerSl[hi] != 0) ? (2) : (0))
+        if (padOffs.len() == 0usize || hOff > lastMerged) {
+          try padOffs.push(hOff)
+          try padKind.push(hKind)
+          try padJccIdx.push(~0usize)
+          lastMerged = hOff
+        }
+        hi = hi + 1usize
+      }
+      if (hi < hdrOffSl.len && hdrOffSl[hi] == site.startOff) {
+        const hOff = hdrOffSl[hi]
+        const hKind: u8 = ((hdrInnerSl[hi] != 0) ? (2) : (0))
+        if (padOffs.len() == 0usize || hOff > lastMerged) {
+          try padOffs.push(hOff)
+          try padKind.push(hKind)
+          try padJccIdx.push(ji)
+          lastMerged = hOff
+        }
+        hi = hi + 1usize
+        ji = ji + 1usize
+      } else if (hi < hdrOffSl.len && hdrOffSl[hi] < siteEnd) {
+        ji = ji + 1usize
+      } else {
+        if (padOffs.len() == 0usize || site.startOff > lastMerged) {
+          try padOffs.push(site.startOff)
+          try padKind.push(1)
+          try padJccIdx.push(ji)
+          lastMerged = site.startOff
+        }
+        ji = ji + 1usize
+      }
+    }
+    while (hi < hdrOffSl.len) {
+      const hOff = hdrOffSl[hi]
+      const hKind: u8 = ((hdrInnerSl[hi] != 0) ? (2) : (0))
+      if (padOffs.len() == 0usize || hOff > lastMerged) {
+        try padOffs.push(hOff)
+        try padKind.push(hKind)
+        try padJccIdx.push(~0usize)
+        lastMerged = hOff
+      }
+      hi = hi + 1usize
+    }
+    const pCount = padOffs.len()
+    if (pCount > 0usize) {
+      i = 0usize
+      while (i < pCount) {
+        try padLens.push(0usize)
+        try padPrefix.push(0usize)
+        i = i + 1usize
+      }
+      try padPrefix.push(0usize)
+      var aligning = true
+      while (aligning) {
+        aligning = false
+        computeSavedPrefix(em.localBranches.asSlice(), savedBefore.asMutSlice())
+        const sbCur = savedBefore.asSlice()
+        const brsCur = em.localBranches.asSlice()
+        const jccCur = em.jccSites.asSlice()
+        const inInnerSl = em.inInnerLoop.asSlice()
+        const poCur = padOffs.asSlice()
+        const pkCur = padKind.asSlice()
+        const pjCur = padJccIdx.asSlice()
+        const plMut = padLens.asMutSlice()
+        const ppMut = padPrefix.asMutSlice()
+        var iterUsedAlign32 = false
+        var accPad = 0usize
+        var pk = 0usize
+        while (pk < pCount) {
+          ppMut[pk] = accPad
+          const raw = mapOldOffset(poCur[pk], brsCur, sbCur) + accPad
+          var pad: usize = 0
+          if (pkCur[pk] != 1) {
+            const rem16 = raw & 15
+            const pad16 = ((rem16 == 0usize) ? (0usize) : (16 - rem16))
+            const aligned16 = raw + pad16
+            const rem32 = aligned16 & 31
+            var bump32 = false
+            // If a JCC site starts at this exact header offset and 16B alignment puts it at
+            // `16 mod 32` where `rem32 + span >= 32`, bump to 32B so it cannot cross/end on 32B.
+            if (pjCur[pk] != ~0usize && rem32 > 0usize) {
+              const span = jccSiteSpan(jccCur[pjCur[pk]], brsCur)
+              if (span < 32 && rem32 + span >= 32) {
+                bump32 = true
+              }
+            }
+            // Smart 32B alignment for compact innermost loops: when 16B alignment lands at
+            // `16 mod 32`, simulate subsequent in-loop JCC sites (<= 64B from header) at
+            // `16 mod 32` vs `0 mod 32` and prefer the layout where fewer cross 32B. On ties,
+            // keep a compact loop entirely in one 32B instruction fetch window.
+            if (pkCur[pk] == 2 && !bump32 && rem32 > 0usize) {
+              const hdrIsSelfBack = pjCur[pk] != ~0usize
+                && jccCur[pjCur[pk]].branchIdx != ~0usize
+                && brsCur[jccCur[pjCur[pk]].branchIdx].targetOffset == poCur[pk]
+              if (!hdrIsSelfBack) {
+                const hBase = mapOldOffset(poCur[pk], brsCur, sbCur)
+                const shift16 = accPad + pad16
+                const shift0 = shift16 + (32 - rem32)
+                var cross16 = 0usize
+                var cross0 = 0usize
+                var oneWindow = false
+                var q = pk + 1usize
+                while (q < pCount && pkCur[q] == 1) {
+                  const qBase = mapOldOffset(poCur[q], brsCur, sbCur)
+                  if (qBase < hBase || qBase - hBase >= 64) { break }
+                  const qSite = jccCur[pjCur[q]]
+                  if (qSite.blockId >= inInnerSl.len || inInnerSl[qSite.blockId] == 0) { break }
+                  const qSpan = jccSiteSpan(qSite, brsCur)
+                  const r16 = (qBase + shift16) & 31
+                  if (r16 > 0usize && qSpan < 32 && r16 + qSpan >= 32) { cross16++ }
+                  const r0 = (qBase + shift0) & 31
+                  if (r0 > 0usize && qSpan < 32 && r0 + qSpan >= 32) { cross0++ }
+                  if (qSite.branchIdx != ~0usize && brsCur[qSite.branchIdx].targetOffset == poCur[pk]) {
+                    const size = qBase + qSpan - hBase
+                    // A compact loop with an interior conditional branch and
+                    // its backedge can fit both branches in one fetch window.
+                    // Otherwise require a jump over a short stretch of padding.
+                    if (qSite.branchIdx > 0 && size < 32) {
+                      const prev = brsCur[qSite.branchIdx - 1]
+                      oneWindow = (size >= 20 && q >= pk + 2)
+                      || (pad16 + 16 < size && !prev.isJcc && !prev.elided && prev.opcodeAt + 5 == poCur[pk])
+                    }
+                    break
+                  }
+                  q = q + 1usize
+                }
+                if (cross0 < cross16 || (cross0 == cross16 && oneWindow)) {
+                  bump32 = true
+                }
+              }
+            }
+            if (bump32) {
+              iterUsedAlign32 = true
+              pad = pad16 + (32 - rem32)
+            } else {
+              pad = pad16
+            }
+          }
+          plMut[pk] = pad
+          accPad = accPad + pad
+          pk = pk + 1usize
+        }
+        any32BHdr = iterUsedAlign32
+        ppMut[pCount] = accPad
+        totalPads = accPad
+        // Verify every shortened rel8 branch still fits in [-128, 127]; un-shorten any that grew out of range.
+        const ppCur = padPrefix.asSlice()
+        var unshorten = Vec<usize>.new(em.alloc)
+        i = 0usize
+        while (i < n) {
+          if (brsCur[i].shortened) {
+            const mStart = mapOldOffsetWithPads(brsCur[i].opcodeAt, brsCur, sbCur, poCur, ppCur)
+            const mTarget = mapOldOffsetWithPads(brsCur[i].targetOffset, brsCur, sbCur, poCur, ppCur)
+            const rel = @cast<i64>(mTarget) - @cast<i64>(mStart + 2)
+            if (rel < -128 || rel > 127) {
+              try unshorten.push(i)
+            }
+          }
+          i = i + 1usize
+        }
+        const uLen = unshorten.len()
+        if (uLen > 0usize) {
+          const brsMut = em.localBranches.asMutSlice()
+          const us = unshorten.asSlice()
+          var ui = 0usize
+          while (ui < uLen) {
+            brsMut[us[ui]].shortened = false
+            ui = ui + 1usize
+          }
+          aligning = true
+        }
+      }
+    }
+  }
+
+  const needAlign32 = jccCount > 0usize || any32BHdr
+  if (!anyShortened && totalPads == 0usize) {
+    const brs = em.localBranches.asSlice()
+    i = 0usize
+    while (i < n) {
+      const dispAt = brs[i].opcodeAt + (((brs[i].isJcc) ? (2) : (1usize)))
+      enc.patchRel32(&mut em.code, dispAt, brs[i].targetOffset)
+      i = i + 1usize
+    }
+    return .Ok(needAlign32)
+  }
+  computeSavedPrefix(em.localBranches.asSlice(), savedBefore.asMutSlice())
+  const sbSlice = savedBefore.asSlice()
+  const brs = em.localBranches.asSlice()
+  const poSlice = padOffs.asSlice()
+  const plSlice = padLens.asSlice()
+  const ppSlice = padPrefix.asSlice()
+  if (totalPads == 0) {
+    compactBranches(&mut em.code, brs, sbSlice)
+  } else {
+    em.code = try buildCompactedCode(em.alloc, em.code.asBytes(), brs, sbSlice, poSlice, plSlice, ppSlice)
+  }
+  const bOffMut = em.blockOffsets.asMutSlice()
+  i = 0usize
+  while (i < bOffMut.len) {
+    bOffMut[i] = mapOldOffsetWithPads(bOffMut[i], brs, sbSlice, poSlice, ppSlice)
+    i = i + 1usize
+  }
+  const ftOffMut = em.ftStubOffsets.asMutSlice()
+  i = 0usize
+  while (i < ftOffMut.len) {
+    if (ftOffMut[i] != ~0usize) {
+      ftOffMut[i] = mapOldOffsetWithPads(ftOffMut[i], brs, sbSlice, poSlice, ppSlice)
+    }
+    i = i + 1usize
+  }
+  const relsMut = em.relocations.asMutSlice()
+  i = 0usize
+  while (i < relsMut.len) {
+    relsMut[i].offset = mapOldOffsetWithPads(relsMut[i].offset, brs, sbSlice, poSlice, ppSlice)
+    i = i + 1usize
+  }
+  const jumpsMut = em.jumpRefs.asMutSlice()
+  i = 0usize
+  while (i < jumpsMut.len) {
+    if (jumpsMut[i].targetBlock == ~0usize) {
+      jumpsMut[i].stubOffset = mapOldOffsetWithPads(jumpsMut[i].stubOffset, brs, sbSlice, poSlice, ppSlice)
+    }
+    i = i + 1usize
+  }
+  const locsMut = em.locations.asMutSlice()
+  i = 0usize
+  while (i < locsMut.len) {
+    locsMut[i] = @cast<u64>(mapOldOffsetWithPads(@cast<usize>(locsMut[i]), brs, sbSlice, poSlice, ppSlice))
+    i = i + 2
+  }
+  if (em.unwind.pushRbpEnd > 0) {
+    em.unwind.pushRbpEnd = @cast<u8>(@cast<u64>(mapOldOffsetWithPads(@cast<usize>(em.unwind.pushRbpEnd), brs, sbSlice, poSlice, ppSlice)))
+  }
+  if (em.unwind.movRbpEnd > 0) {
+    em.unwind.movRbpEnd = @cast<u8>(@cast<u64>(mapOldOffsetWithPads(@cast<usize>(em.unwind.movRbpEnd), brs, sbSlice, poSlice, ppSlice)))
+  }
+  if (em.unwind.savesEnd > 0) {
+    em.unwind.savesEnd = @cast<u8>(@cast<u64>(mapOldOffsetWithPads(@cast<usize>(em.unwind.savesEnd), brs, sbSlice, poSlice, ppSlice)))
+  }
+  if (em.unwind.subRspEnd > 0) {
+    em.unwind.subRspEnd = @cast<u8>(@cast<u64>(mapOldOffsetWithPads(@cast<usize>(em.unwind.subRspEnd), brs, sbSlice, poSlice, ppSlice)))
+  }
+  return .Ok(needAlign32)
+}
+
+pub fn callExternal(em: &mut Emitter, name: &[u8]) -> Result<bool, AllocError> {
+  if (em.frame.usesYmm) {
+    try enc.vzeroupper(&mut em.code)
+  }
+  const callAt = try enc.callRel32(&mut em.code)
+  return addReloc(em, callAt, RelocationKind.Plt32, name, -4)
+}
+
+// SysV AMD64 GP argument registers: rdi, rsi, rdx, rcx, r8, r9.
+pub fn sysvGpArg(index: usize) -> u8 {
+  if (index == 0) { return enc.rdi() }
+  if (index == 1) { return enc.rsi() }
+  if (index == 2) { return enc.rdx() }
+  if (index == 3) { return enc.rcx() }
+  if (index == 4) { return enc.r8() }
+  return enc.r9()
+}
+
+// ---- Prologue, Incoming Parameters, Epilogue ----
+pub fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> Result<bool, AllocError> {
+  const start = em.code.len()
+  const mask = em.frame.savedCalleeMask
+  const subBytes = em.frame.subRspBytes
+  if (em.frame.omitFramePointer) {
+    var r: u8 = 0
+    while (r < 16) {
+      if ((mask & (1u64 << @cast<u64>(r))) != 0) {
+        try enc.push(&mut em.code, r)
+      }
+      r = r + 1
+    }
+    // Unwind offsets count from the start of the function. An early return may come first.
+    const savesEnd = @cast<u8>(@cast<u64>(em.code.len()))
+    if (subBytes > 0) {
+      if (subBytes <= 2147483647) {
+        try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), @cast<i32>(subBytes))
+      } else {
+        try enc.movImm64(&mut em.code, enc.r11(), subBytes)
+        try enc.aluRr64(&mut em.code, Alu.Sub, enc.rsp(), enc.r11())
+      }
+    }
+    const subEnd = @cast<u8>(@cast<u64>(em.code.len()))
+    const totalCfa = 8 + @cast<u64>(em.frame.savedCount * 8) + subBytes
+    em.unwind = UnwindInfo {
+      .hasFramePointer = false,
+      .pushRbpEnd = 0,
+      .movRbpEnd = 0,
+      .savedCalleeMask = mask,
+      .savesEnd = savesEnd,
+      .framelessCfaOffset = ((totalCfa <= 0xFFFFFFFF) ? (@cast<u32>(totalCfa)) : (0)),
+      .subRspEnd = subEnd,
+    }
+    return .Ok(true)
+  }
+  try enc.push(&mut em.code, enc.rbp())
+  const pushEnd = @cast<u8>(@cast<u64>(em.code.len()))
+  try enc.movRr64(&mut em.code, enc.rbp(), enc.rsp())
+  const movEnd = @cast<u8>(@cast<u64>(em.code.len()))
+
+  // Push any callee-saved GPRs allocated to SSA values or needed by inline asm / cmpxchg16b.
+  var r: u8 = 0
+  while (r < 16) {
+    if ((mask & (1u64 << @cast<u64>(r))) != 0) {
+      try enc.push(&mut em.code, r)
+    }
+    r = r + 1
+  }
+  const savesEnd = @cast<u8>(@cast<u64>(em.code.len()))
+  em.unwind = UnwindInfo {
+    .hasFramePointer = true,
+    .pushRbpEnd = pushEnd,
+    .movRbpEnd = movEnd,
+    .savedCalleeMask = mask,
+    .savesEnd = savesEnd,
+    .framelessCfaOffset = 0,
+    .subRspEnd = 0,
+  }
+
+  if (subBytes > 0) {
+    if (subBytes <= 2147483647) {
+      try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), @cast<i32>(subBytes))
+    } else {
+      try enc.movImm64(&mut em.code, enc.r11(), subBytes)
+      try enc.aluRr64(&mut em.code, Alu.Sub, enc.rsp(), enc.r11())
+    }
+  }
+
+  // Variadic C export prologue: save all 6 GP arg regs + 8 XMM arg regs (when AL != 0) into
+  // `[rbp + regSaveOffset]`.
+  if (em.frame.hasVaStart) {
+    const base = em.frame.regSaveOffset
+    var g = 0usize
+    while (g < 6) {
+      _ = try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), base + @cast<i32>(g * 8)), sysvGpArg(g))
+      g = g + 1usize
+    }
+    try enc.testRr8(&mut em.code, enc.rax(), enc.rax())
+    const skipFp = try emitJcc(em, enc.ccE())
+    var x: u8 = 0
+    while (x < 8) {
+      _ = try emitMovdqaMr(em, X86Mem.baseDisp(enc.rbp(), base + 48 + @cast<i32>(x) * 16), x)
+      x = x + 1
+    }
+    patchHere(em, skipFp)
+  }
+  return .Ok(true)
+}
+
+pub fn emitEpilogueNoRet(em: &mut Emitter) -> Result<bool, AllocError> {
+  if (em.frame.omitFramePointer) {
+    const subBytes = em.frame.subRspBytes
+    if (subBytes > 0) {
+      if (subBytes <= 2147483647) {
+        try enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), @cast<i32>(subBytes))
+      } else {
+        try enc.movImm64(&mut em.code, enc.r11(), subBytes)
+        try enc.aluRr64(&mut em.code, Alu.Add, enc.rsp(), enc.r11())
+      }
+    }
+    const mask = em.frame.savedCalleeMask
+    var r: usize = 16
+    while (r > 0usize) {
+      r = r - 1usize
+      if ((mask & (1u64 << @cast<u64>(r))) != 0) {
+        try enc.pop(&mut em.code, @cast<u8>(r))
+      }
+    }
+    return .Ok(true)
+  }
+  if (em.frame.savedCount == 0usize) {
+    if (em.frame.subRspBytes == 0 && !em.frame.hasDynamicSlot) {
+      return enc.pop(&mut em.code, enc.rbp())
+    }
+    return enc.leave(&mut em.code)
+  }
+  // Restore `rsp` to just below the pushed callee-saved registers, pop them in reverse order.
+  const savedBytes = @cast<i32>(em.frame.savedCount * 8)
+  _ = try enc.lea64(&mut em.code, enc.rsp(), X86Mem.baseDisp(enc.rbp(), 0 - savedBytes))
+  const mask = em.frame.savedCalleeMask
+  var r: usize = 16
+  while (r > 0usize) {
+    r = r - 1usize
+    if ((mask & (1u64 << @cast<u64>(r))) != 0) {
+      try enc.pop(&mut em.code, @cast<u8>(r))
+    }
+  }
+  return enc.pop(&mut em.code, enc.rbp())
+}
+
+/// Whether every way out of the function takes the frame down itself rather than jump to the first
+/// that does: at most 16 bytes do it.
+pub fn copiesEpilogue(em: &Emitter) -> bool {
+  if (!em.frame.level.isSpeed() || em.frame.hasInlineAsm || em.frame.usesYmm) { return false }
+  var size = 2usize
+  if (em.frame.omitFramePointer ? em.frame.subRspBytes > 0 : em.frame.savedCount > 0) {
+    const moved = em.frame.omitFramePointer ? em.frame.subRspBytes : @cast<u64>(em.frame.savedCount * 8)
+    size += moved < 128 ? 4usize : 7usize
+  }
+  for (var reg = 0usize; reg < 16; reg++) {
+    if (((em.frame.savedCalleeMask >> @cast<u64>(reg)) & 1) != 0) { size += reg < 8 ? 1usize : 2usize }
+  }
+  return size <= 16
+}
+
+pub fn emitEpilogue(em: &mut Emitter) -> Result<bool, AllocError> {
+  const shareable = em.frame.level.isOptimized() && !em.frame.hasInlineAsm && !copiesEpilogue(em)
+  && (em.frame.savedCount >= 2 || (!em.frame.omitFramePointer && em.frame.subRspBytes > 0))
+  if (shareable) {
+    if (em.firstEpilogueOff != ~0usize) {
+      const targetOff = em.firstEpilogueOff
+      const brIdx = try emitJmp(em)
+      patchTo(em, brIdx, targetOff)
+      return .Ok(true)
+    }
+    em.firstEpilogueOff = em.code.len()
+  }
+  if (em.frame.usesYmm) {
+    try enc.vzeroupper(&mut em.code)
+  }
+  try emitEpilogueNoRet(em)
+  return enc.ret(&mut em.code)
+}
+
+// ---- Value Load / Store Helpers ----
+// For tables with a bounds check the all-ones noValue index is already out of range.
+pub fn valOff(em: &Emitter, val: u64) -> i32 {
+  const idx = @cast<usize>(val)
+  const offs = em.frame.valueOffsets.asSlice()
+  if (idx >= offs.len) { return 0 }
+  return offs[idx]
+}
+
+pub fn valReg(em: &Emitter, val: u64) -> u8 {
+  if (val == noValue) { return xf.regNone() }
+  if (em.shrinkWrapMode) {
+    const argReg = em.frame.incomingGp(val)
+    if (argReg != xf.regNone()) { return argReg }
+  }
+  if (val == em.inPlaceLatchVal) { return em.inPlaceLatchReg }
+  return em.frame.valueRegs.asSlice()[@cast<usize>(val)]
+}
+
+fn inHoistedXmmLoop(em: &Emitter) -> bool {
+  if (em.frame.hoistedLoopXmmCount == 0usize || em.hoistedLoopXmmHdrPos == ~0usize) {
+    return false
+  }
+  const b = em.curBlock
+  const posSl = em.blockOrderPos.asSlice()
+  if (b >= posSl.len) { return false }
+  const p = posSl[b]
+  return p >= em.hoistedLoopXmmHdrPos && p <= em.hoistedLoopXmmLatchPos
+}
+
+pub fn isHoistedXmmBackEdge(em: &Emitter, fromBlk: usize, targetBlock: usize) -> bool {
+  if (em.frame.hoistedLoopXmmCount == 0usize || em.hoistedLoopXmmHdrPos == ~0usize) {
+    return false
+  }
+  if (targetBlock != em.frame.hoistedLoopXmmBlock) { return false }
+  const posSl = em.blockOrderPos.asSlice()
+  if (fromBlk >= posSl.len) { return false }
+  const fromPos = posSl[fromBlk]
+  return fromPos >= em.hoistedLoopXmmHdrPos && fromPos <= em.hoistedLoopXmmLatchPos
+}
+
+pub fn hoistedFpReg(em: &Emitter, bits: u64, isDouble: bool) -> u8 {
+  const isD: u8 = ((isDouble) ? (1) : (0))
+  var i = 0usize
+  while (i < em.frame.hoistedFpCount) {
+    if (em.frame.hoistedFpDouble[i] == isD && em.frame.hoistedFpBits[i] == bits) {
+      return em.frame.hoistedFpReg[i]
+    }
+    i = i + 1usize
+  }
+  if (inHoistedXmmLoop(em)) {
+    if (em.hoistedLoopXmmIsConst[0] != 0 && em.hoistedLoopXmmConstDouble[0] == isD && em.hoistedLoopXmmConstBits[0] == bits) {
+      return em.frame.hoistedLoopXmmRegs[0]
+    }
+    if (em.frame.hoistedLoopXmmCount >= 2 && em.hoistedLoopXmmIsConst[1] != 0
+      && em.hoistedLoopXmmConstDouble[1] == isD && em.hoistedLoopXmmConstBits[1] == bits) {
+      return em.frame.hoistedLoopXmmRegs[1]
+    }
+  }
+  return xf.regNone()
+}
+
+pub fn valSlotBase(em: &Emitter, val: u64) -> i32 {
+  const idx = @cast<usize>(val)
+  const sb = em.frame.valueSlotBase.asSlice()
+  if (idx >= sb.len) { return 0 }
+  return sb[idx]
+}
+
+pub fn fusedLoadBytes(em: &Emitter, val: u64) -> u8 {
+  const idx = @cast<usize>(val)
+  const bytes = em.frame.fusedLoadBytes.asSlice()
+  if (idx >= bytes.len) { return 0 }
+  return bytes[idx]
+}
+
+pub fn fusedLoadOff(em: &Emitter, val: u64) -> i32 {
+  const idx = @cast<usize>(val)
+  const offs = em.frame.fusedLoadOffsets.asSlice()
+  if (idx >= offs.len) { return 0 }
+  return offs[idx]
+}
+
+pub fn isFusedCallStore(em: &Emitter, val: u64) -> bool {
+  const idx = @cast<usize>(val)
+  const flags = em.frame.fusedCallStores.asSlice()
+  if (idx >= flags.len) { return false }
+  return flags[idx] != 0
+}
+
+pub fn foldedAddrKind(em: &Emitter, val: u64) -> u8 {
+  const idx = @cast<usize>(val)
+  const kinds = em.frame.foldedAddrKind.asSlice()
+  if (idx >= kinds.len) { return 0 }
+  return kinds[idx]
+}
+
+pub fn foldedAddrBase(em: &Emitter, val: u64) -> u64 {
+  return em.frame.foldedAddrBase.asSlice()[@cast<usize>(val)]
+}
+
+pub fn foldedAddrIndex(em: &Emitter, val: u64) -> u64 {
+  return em.frame.foldedAddrIndex.asSlice()[@cast<usize>(val)]
+}
+
+pub fn foldedAddrScale(em: &Emitter, val: u64) -> u8 {
+  return em.frame.foldedAddrScale.asSlice()[@cast<usize>(val)]
+}
+
+pub fn foldedAddrDisp(em: &Emitter, val: u64) -> i32 {
+  return em.frame.foldedAddrDisp.asSlice()[@cast<usize>(val)]
+}
+
+pub fn rematOffsetBaseReg(em: &Emitter, val: u64) -> u8 {
+  if (foldedAddrKind(em, val) != 4) { return xf.regNone() }
+  const baseVal = foldedAddrBase(em, val)
+  return valReg(em, baseVal)
+}
+
+// Whether `val` is a narrow argument that the entry code extended with zeros.
+pub fn isCleanArgument(em: &Emitter, function: &SsaFunction, val: u64) -> bool {
+  const info = function.valueRef(val)
+  return info.definition == Definition.Argument && info.owner < 6 && (em.frame.cleanEntryArgs >> @cast<u64>(info.owner) & 1) != 0
+}
+
+// Whether nothing reads the register of `val` above the value's own bits.
+pub fn isHighFree(em: &Emitter, val: u64) -> bool {
+  const free = em.highFree.asSlice()
+  return @cast<usize>(val) < free.len && free[@cast<usize>(val)] != 0
+}
+
+pub fn isKnownBool(em: &Emitter, val: u64) -> bool {
+  const idx = @cast<usize>(val)
+  const kb = em.knownBool.asSlice()
+  if (idx >= kb.len) { return false }
+  return kb[idx] != 0
+}
+
+pub fn spilledGpOff(em: &Emitter, function: &SsaFunction, value: u64) -> i32 {
+  const info = function.value(value)
+  if (info.definition == Definition.Const) { return 0 }
+  if (valSlotBase(em, value) != 0) { return 0 }
+  if (foldedAddrKind(em, value) == 4) { return 0 }
+  if (valReg(em, value) != xf.regNone()) { return 0 }
+  return valOff(em, value)
+}
+
+pub fn slotOff(em: &Emitter, slot: usize) -> i32 {
+  return em.frame.slotOffsets.asSlice()[slot]
+}
+
+pub fn dstRegOrScratch(em: &Emitter, val: u64, scratch: u8) -> u8 {
+  if (val != noValue && val == em.retTargetVal) { return enc.rax() }
+  const r = valReg(em, val)
+  if (r != xf.regNone()) { return r }
+  return scratch
+}
+
+pub fn constBitsImm32(function: &SsaFunction, value: u64, bits: usize) -> Imm32 {
+  const info = function.value(value)
+  if (info.definition != Definition.Const) { return Imm32 { .ok = false, .value = 0 } }
+  const c = function.constantOf(value)
+  if (c.form != ConstantForm.Bits) { return Imm32 { .ok = false, .value = 0 } }
+  const masked = maskBits(c.low, bits)
+  if (bits == 32) {
+    return Imm32 { .ok = true, .value = @cast<i32>(masked) }
+  }
+  const isSigned = @cast<i64>(masked)
+  if (isSigned >= -2147483648 && isSigned <= 2147483647) {
+    return Imm32 { .ok = true, .value = @cast<i32>(isSigned) }
+  }
+  return Imm32 { .ok = false, .value = 0 }
+}
+
+/// Whether the emitter counts on the processor's flags holding what an earlier instruction set.
+pub fn holdsFlags(em: &Emitter) -> bool {
+  return em.flagsVal != none() || em.cmpFlagsVal != none() || em.cmpOpsLhs != none() || em.btCondVal != none()
+}
+
+/// Whether `block` is entered only from the branch that `exitCmpBlock` ends in, with nothing in
+/// front of its code that changes the flags.
+pub fn followsComparison(em: &Emitter, function: &SsaFunction, block: usize) -> bool {
+  if (em.predCounts.isEmpty() || em.predCounts.asSlice()[block] != 1 || block == em.frame.hoistedLoopIntBlock
+    || em.didShrinkWrap) { return false }
+  const edges = function.block(em.exitCmpBlock).edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) { if (edges[e].block == block) { return true } }
+  return false
+}
+
+pub fn clearRegCache(em: &mut Emitter, reg: u8) {
+  if (reg == enc.rax()) {
+    em.lastSpillGpVal = none()
+    em.lastSpillUnsaved = false
+  } else if (reg == enc.r11()) {
+    em.r11CacheVal = none()
+  } else if (reg == enc.rcx()) {
+    em.lastRcxVal = none()
+  }
+}
+
+pub fn isCleanSpillCacheVal(function: &SsaFunction, val: u64) -> bool {
+  const k = function.value(val).kind
+  return !k.isVector() && !k.isFloat() && (k.bits == 64 || (k.bits == 32 && isZeroExtendedInt(function, val, 32)))
+}
+
+pub fn valXmm(em: &Emitter, value: u64) -> u8 {
+  if (value == noValue) { return xf.regNone() }
+  if (inHoistedXmmLoop(em)) {
+    if (em.hoistedLoopXmmIsConst[0] == 0 && value == em.frame.hoistedLoopXmmVals[0]) { return em.frame.hoistedLoopXmmRegs[0] }
+    if (em.frame.hoistedLoopXmmCount >= 2 && em.hoistedLoopXmmIsConst[1] == 0 && value == em.frame.hoistedLoopXmmVals[1]) { return em.frame.hoistedLoopXmmRegs[1] }
+  }
+  const idx = @cast<usize>(value)
+  const xmms = em.frame.valueXmms.asSlice()
+  if (idx >= xmms.len) { return xf.regNone() }
+  return xmms[idx]
+}
+
+pub fn dstXmmOrScratch(em: &Emitter, result: u64, scratch: u8) -> u8 {
+  const x = valXmm(em, result)
+  if (x != xf.regNone()) { return x }
+  return scratch
+}
+
+pub fn maskBits(value: u64, bits: usize) -> u64 {
+  if (bits == 0usize || bits >= 64) { return value }
+  return value & ((1u64 << @cast<u64>(bits)) - 1)
+}
+
+// Returns true when `val` is guaranteed to already have bits `bits..63` cleared in its x86-64
+// home register/slot (excludes incoming function arguments and calls whose upper bits may be dirty).
+// Returns true when 32-bit `val` is provably both zero-extended in its 64-bit register AND
+// non-negative (`bit 31 == 0`), so `Cast.SExt(32 -> 64)` needs no `movslq`.
+pub fn isNonNegZeroExt32(function: &SsaFunction, val: u64) -> bool {
+  if (val == none() || function.value(val).definition != Definition.InstResult) { return false }
+  const prod = function.producerOf(val)
+  if (prod == ~0usize) { return false }
+  const inst = function.instructionRef(prod)
+  const ops = function.operandsOf(prod)
+  match inst.operation {
+    Operation.Compare { .. } => { return true },
+    Operation.Count { .. } => { return true },
+    Operation.Cast { operation } => {
+      return operation == Cast.ZExt && ops.len >= 1usize && !function.value(ops[0]).kind.isVector() && function.value(ops[0]).kind.bits <= 31
+    },
+    Operation.Binary { operation } => {
+      if (operation == Binary.And && ops.len >= 2) {
+        return (function.isBits(ops[1]) && (function.constantOf(ops[1]).low & 0x80000000u64) == 0)
+        || (function.isBits(ops[0]) && (function.constantOf(ops[0]).low & 0x80000000u64) == 0)
+      } else if (operation == Binary.LShr && ops.len >= 2) {
+        return function.isBits(ops[1]) && (function.constantOf(ops[1]).low & 31) >= 1
+      } else {
+        return false
+      }
+    },
+    _ => { return false },
+  }
+}
+
+fn isZeroExtendedIntDirect(function: &SsaFunction, val: u64, bits: usize) -> bool {
+  if (val == none() || bits >= 64) { return false }
+  const info = function.value(val)
+  if (info.definition == Definition.Const) {
+    const c = function.constantOf(val)
+    return c.form == ConstantForm.Bits && c.low <= maskBits(~0u64, bits)
+  }
+  if (info.definition != Definition.InstResult) { return false }
+  const prod = function.producerOf(val)
+  if (prod == ~0usize) { return false }
+  const inst = function.instructionRef(prod)
+  match inst.operation {
+    Operation.Load { .. } => { return bits == 8 || bits == 16 || bits == 32 },
+    Operation.AtomicLoad => { return bits == 8 || bits == 16 || bits == 32 },
+    Operation.Compare { .. } => { return true },
+    Operation.Count { .. } => { return true },
+    Operation.Rotate { .. } => { return bits == 32 || bits == 16 || bits == 8 },
+    Operation.Cast { operation } => {
+      if (operation == Cast.Trunc || operation == Cast.ZExt) {
+        return true
+      }
+      if (operation == Cast.SExt && bits == 32 && inst.kind.bits == 32) {
+        const cOps = function.operandsOf(prod)
+        if (cOps.len >= 1usize) {
+          const sk = function.value(cOps[0]).kind
+          return !sk.isVector() && !sk.isFloat() && (sk.bits == 8 || sk.bits == 16)
+        }
+      }
+      return false
+    },
+    Operation.Binary { operation } => {
+      if (operation == Binary.And) {
+        const bOps = function.operandsOf(prod)
+        if (bOps.len >= 2) {
+          const lim = maskBits(~0u64, bits)
+          if ((function.isBits(bOps[1]) && function.constantOf(bOps[1]).low <= lim)
+            || (function.isBits(bOps[0]) && function.constantOf(bOps[0]).low <= lim)) {
+            return true
+          }
+        }
+      }
+      if (operation == Binary.LShr) {
+        const bOps = function.operandsOf(prod)
+        if (bOps.len >= 2 && function.isBits(bOps[1])) {
+          const srcB = inst.kind.bits
+          if (srcB <= 64) {
+            const sh = @cast<usize>(function.constantOf(bOps[1]).low & (((srcB == 64) ? (63) : (@cast<u64>(srcB - 1usize)))))
+            if (srcB >= bits && sh >= srcB - bits) { return true }
+          }
+        }
+      }
+      // The emitter clears the rest of the register after byte and halfword arithmetic, but
+      // for the results `computeHighFree` marks, which no reader asks this of.
+      if ((bits == 8 || bits == 16) && inst.kind.bits == bits) {
+        return operation == Binary.Add || operation == Binary.Sub || operation == Binary.And
+          || operation == Binary.Or || operation == Binary.Xor
+          || ((operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)
+          && function.isBits(function.operandsOf(prod)[1]))
+      }
+      if (bits == 32) {
+        return operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul
+          || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+          || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr
+      }
+      return false
+    },
+    _ => { return false },
+  }
+}
+
+fn isZeroExtendedIntDepth(function: &SsaFunction, val: u64, bits: usize, depth: usize, seen0: u64, seen1: u64, seen2: u64) -> bool {
+  if (val == none() || bits >= 64) { return false }
+  if (isZeroExtendedIntDirect(function, val, bits)) { return true }
+  const info = function.value(val)
+  if (depth > 0 && info.definition == Definition.InstResult && info.kind.bits == bits && !info.kind.isVector()) {
+    // A conditional move leaves one of its registers in the result, or clears the rest itself.
+    const id = function.producerOf(val)
+    if (id == ~0usize) { return false }
+    if let Operation.Select = function.instructionRef(id).operation {
+      const ops = function.operandsOf(id)
+      return (ops[1] == seen0 || isZeroExtendedIntDepth(function, ops[1], bits, depth - 1, seen0, seen1, seen2))
+      && (ops[2] == seen0 || isZeroExtendedIntDepth(function, ops[2], bits, depth - 1, seen0, seen1, seen2))
+    }
+  }
+  if (info.definition != Definition.Parameter) { return false }
+  if (val == seen0 || val == seen1 || val == seen2) { return true }
+  if (depth == 0usize) { return false }
+  const foundBlock = info.owner
+  const paramPos = info.index
+  const bCount = function.blockCount()
+  var checked = 0usize
+  var bi = 0usize
+  while (bi < bCount) {
+    const es = function.block(bi).edges.asSlice()
+    var ei = 0usize
+    while (ei < es.len) {
+      if (es[ei].block == foundBlock) {
+        const args = es[ei].arguments.asSlice()
+        if (paramPos >= args.len) { return false }
+        const av = args[paramPos]
+        if (av != val && av != seen0 && av != seen1 && av != seen2) {
+          if (!isZeroExtendedIntDepth(function, av, bits, depth - 1usize, val, seen0, seen1)) { return false }
+          checked = checked + 1usize
+        }
+      }
+      ei = ei + 1usize
+    }
+    bi = bi + 1usize
+  }
+  return checked > 0usize
+}
+
+pub fn isZeroExtendedInt(function: &SsaFunction, val: u64, bits: usize) -> bool {
+  return isZeroExtendedIntDepth(function, val, bits, 3, none(), none(), none())
+}
+
+// Returns true when integer SSA value `val` is provably zero-extended in its 64-bit physical
+// register with all bits `>= maskBitsW` guaranteed zero (used to elide redundant `x & 0xFF`/`0xFFFF`).
+fn isValueMaskedToBitsDepth(
+  function: &SsaFunction,
+  val: u64,
+  maskBitsW: usize,
+  depth: usize,
+  seen0: u64,
+  seen1: u64,
+  seen2: u64
+) -> bool {
+  if (val == none() || maskBitsW >= 64) { return false }
+  const info = function.value(val)
+  if (info.kind.isVector() || info.kind.isFloat() || info.kind.bits > 64) { return false }
+  const lim = maskBits(~0u64, maskBitsW)
+  if (info.definition == Definition.Const) {
+    const c = function.constantOf(val)
+    return c.form == ConstantForm.Bits && maskBits(c.low, info.kind.bits) <= lim
+  }
+  if (info.definition == Definition.InstResult) {
+    const prod = function.producerOf(val)
+    if (prod == ~0usize) { return false }
+    const inst = function.instructionRef(prod)
+    match inst.operation {
+      Operation.Load { .. } => {
+        return inst.kind.bits <= maskBitsW && (inst.kind.bits == 1usize || inst.kind.bits == 8 || inst.kind.bits == 16)
+      },
+      Operation.AtomicLoad => {
+        return inst.kind.bits <= maskBitsW && (inst.kind.bits == 1usize || inst.kind.bits == 8 || inst.kind.bits == 16)
+      },
+      Operation.Compare { .. } => { return true },
+      Operation.ArchIntrinsic { operation, .. } => { return operation == ArchOperation.X86MaskPD && maskBitsW >= 2 },
+      Operation.Count { .. } => { return maskBitsW >= 8 },
+      Operation.Cast { operation } => {
+        const cOps = function.operandsOf(prod)
+        if (operation == Cast.ZExt) {
+          if (cOps.len >= 1usize) {
+            const sk = function.value(cOps[0]).kind
+            if (!sk.isVector() && !sk.isFloat()) {
+              if (sk.bits <= maskBitsW) { return true }
+              if (depth > 0usize) {
+                return isValueMaskedToBitsDepth(function, cOps[0], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+              }
+            }
+          }
+          return false
+        }
+        if (operation == Cast.Trunc) {
+          if (inst.kind.bits <= maskBitsW) { return true }
+          if (depth > 0usize && cOps.len >= 1usize) {
+            return isValueMaskedToBitsDepth(function, cOps[0], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+          }
+          return false
+        }
+        return false
+      },
+      Operation.Binary { operation } => {
+        const bOps = function.operandsOf(prod)
+        if (operation == Binary.And && bOps.len >= 2 && (inst.kind.bits == 32 || inst.kind.bits == 64 || inst.kind.bits <= maskBitsW)) {
+          if ((function.isBits(bOps[1]) && maskBits(function.constantOf(bOps[1]).low, inst.kind.bits) <= lim)
+            || (function.isBits(bOps[0]) && maskBits(function.constantOf(bOps[0]).low, inst.kind.bits) <= lim)) {
+            return true
+          }
+          if (depth > 0usize) {
+            return isValueMaskedToBitsDepth(function, bOps[0], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+            || isValueMaskedToBitsDepth(function, bOps[1], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+          }
+        }
+        if (operation == Binary.LShr && bOps.len >= 2 && function.isBits(bOps[1])) {
+          const srcB = inst.kind.bits
+          if (srcB == 32 || srcB == 64) {
+            const shMask: u64 = ((srcB == 64) ? (63) : (31))
+            const sh = @cast<usize>(function.constantOf(bOps[1]).low & shMask)
+            if (srcB >= maskBitsW && sh >= srcB - maskBitsW) { return true }
+            if (depth > 0usize && maskBitsW + sh < 64) {
+              return isValueMaskedToBitsDepth(function, bOps[0], maskBitsW + sh, depth - 1usize, seen0, seen1, seen2)
+            }
+          }
+        }
+        if ((operation == Binary.Or || operation == Binary.Xor) && depth > 0usize && bOps.len >= 2 && (inst.kind.bits == 32 || inst.kind.bits == 64)) {
+          return isValueMaskedToBitsDepth(function, bOps[0], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+          && isValueMaskedToBitsDepth(function, bOps[1], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+        }
+        return false
+      },
+      Operation.Select => {
+        if (depth > 0usize && (inst.kind.bits == 32 || inst.kind.bits == 64)) {
+          const sOps = function.operandsOf(prod)
+          if (sOps.len >= 3) {
+            return isValueMaskedToBitsDepth(function, sOps[1], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+            && isValueMaskedToBitsDepth(function, sOps[2], maskBitsW, depth - 1usize, seen0, seen1, seen2)
+          }
+        }
+        return false
+      },
+      _ => { return false },
+    }
+  }
+  if (info.definition != Definition.Parameter) { return false }
+  if (val == seen0 || val == seen1 || val == seen2) { return true }
+  if (depth == 0usize) { return false }
+  const foundBlock = info.owner
+  const paramPos = info.index
+  const bCount = function.blockCount()
+  var checked = 0usize
+  var bi = 0usize
+  while (bi < bCount) {
+    const es = function.block(bi).edges.asSlice()
+    var ei = 0usize
+    while (ei < es.len) {
+      if (es[ei].block == foundBlock) {
+        const args = es[ei].arguments.asSlice()
+        if (paramPos >= args.len) { return false }
+        const av = args[paramPos]
+        if (av != val && av != seen0 && av != seen1 && av != seen2) {
+          if (!isValueMaskedToBitsDepth(function, av, maskBitsW, depth - 1usize, val, seen0, seen1)) { return false }
+          checked = checked + 1usize
+        }
+      }
+      ei = ei + 1usize
+    }
+    bi = bi + 1usize
+  }
+  return checked > 0usize
+}
+
+pub fn isValueMaskedToBits(function: &SsaFunction, val: u64, maskBitsW: usize) -> bool {
+  return isValueMaskedToBitsDepth(function, val, maskBitsW, 3, none(), none(), none())
+}
+
+pub fn maskBitMask(elements: usize) -> u64 {
+  if (elements >= 64) { return ~0u64 }
+  return (1u64 << @cast<u64>(elements)) - 1
+}
+
+pub fn bytesEndsWith(hay: &[u8], suf: &[u8]) -> bool {
+  if (suf.len == 0usize || suf.len > hay.len) { return false }
+  const base = hay.len - suf.len
+  var i = 0usize
+  while (i < suf.len) {
+    if (hay[base + i] != suf[i]) { return false }
+    i = i + 1usize
+  }
+  return true
+}
+
+pub fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) { return false }
+  var i = 0usize
+  while (i < a.len) {
+    if (a[i] != b[i]) { return false }
+    i = i + 1usize
+  }
+  return true
+}
+
+pub fn alignI32(value: i32, align: i32) -> i32 {
+  if (align <= 1) { return value }
+  const rem = value % align
+  if (rem == 0) { return value }
+  return value + (align - rem)
+}
+
+pub fn alignUpU64(value: u64, align: u64) -> u64 {
+  if (align <= 1) { return value }
+  const rem = value % align
+  if (rem == 0) { return value }
+  return value + (align - rem)
+}
+
+test "x86_emit: compact a folded jump pair with a long inverted condition" {
+  var code = ByteBuf.new(testAlloc())
+  _ = expectOk(enc.jccRel32(&mut code, enc.ccE()))
+  _ = expectOk(enc.jmpRel32(&mut code))
+  _ = expectOk(enc.ret(&mut code))
+  _ = expectOk(enc.nopPad(&mut code, 128))
+  _ = expectOk(enc.ret(&mut code))
+
+  // After folding JE next / JMP far, the surviving JNE must jump over
+  // the first return and the padding. Its displacement cannot fit in i8.
+  var branches: [2]LocalBranch = {}
+  branches[0].isJcc = true
+  branches[0].cc = enc.ccNe()
+  branches[0].targetOffset = code.len() - 1
+  branches[1].opcodeAt = 6
+  branches[1].elided = true
+  var saved: [3]usize = {}
+  computeSavedPrefix(branches[..], saved[..])
+  compactBranches(&mut code, branches[..], saved[..])
+  expectEqual(code.len(), 136usize)
+  const bytes = code.asBytes()
+  expectEqual(bytes[1], 0x85u8)
+  expectEqual(bytes[2], 129u8)
+  expectEqual(bytes[6], 0xc3u8)
+  expectEqual(bytes[135], 0xc3u8)
+}
+
+test "x86_emit: forward only one exact local jump and keep alternate entries" {
+  var branches: [5]LocalBranch = {}
+  // Backward chain 23 -> 18 -> 13 -> 30. The final target lies past
+  // the last branch. The first two entries target a condition and a gap.
+  branches[0].targetOffset = 5
+  branches[1].opcodeAt = 5
+  branches[1].isJcc = true
+  branches[1].targetOffset = 12
+  branches[2].opcodeAt = 13
+  branches[2].targetOffset = 30
+  branches[2].targetBlock = 7
+  branches[3].opcodeAt = 18
+  branches[3].targetOffset = 13
+  branches[3].targetBlock = 4
+  branches[4].opcodeAt = 23
+  branches[4].isJcc = true
+  branches[4].targetOffset = 18
+  _ = expectOk(forwardLocalJumps(testAlloc(), branches[..]))
+  expectEqual(branches[0].targetOffset, 5usize)
+  expectEqual(branches[1].targetOffset, 12usize)
+  expectEqual(branches[2].targetOffset, 30usize)
+  expectEqual(branches[3].targetOffset, 30usize)
+  expectEqual(branches[3].targetBlock, 7usize)
+  expectEqual(branches[3].elided, false)
+  expectEqual(branches[4].targetOffset, 13usize)
+  expectEqual(branches[4].targetBlock, 4usize)
+}
