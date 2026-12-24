@@ -28,8 +28,6 @@ import lang.stmt {
   DropPlan,
   NO_LABEL,
   NO_STMT,
-  OverwriteDropEntry,
-  OverwriteDropKind,
   StmtKind,
   TypedBody,
 }
@@ -680,19 +678,6 @@ pub fn isTrivialTypedBody(body: &TypedBody, types: &TypeArena, strictUnsafe: boo
 // =================================================================================================
 // 2. BodyCfgLowerer State & Scope / Label Helpers
 // =================================================================================================
-/// Whether the place `exprId` is a capture or a part of one.
-fn isCapturePlace(exprId: u32, body: &TypedBody) -> bool {
-  var cur = exprId
-  while (cur != NO_EXPR) {
-    const ex = body.typed.exprRef(cur)
-    if (ex.kind == ExprKind.CaptureRef) { return true }
-    if (ex.kind != ExprKind.MemberAccess && ex.kind != ExprKind.Subscript && ex.kind != ExprKind.BrandWrap
-      && (ex.kind != ExprKind.UnaryOp || ex.unaryOp != UnaryOpKind.Deref)) { return false }
-    cur = ex.lhs
-  }
-  return false
-}
-
 struct ActiveDropInfo {
   count: u32,
   lastPlace: u32,
@@ -744,10 +729,9 @@ owned struct BodyCfgLowerer {
   pureSigIdx: u32,
   /// The type that a `return` of this body gives.
   returnTy: TypeId,
-  /// The body of a closure or an effect. It reaches the locals of `body` only as captures.
-  nested: bool,
-  /// Assignments to owned captures. A capture has no place but always holds a value.
-  captureWrites: Vec<u32>,
+  /// The reference to its environment that the body of a closure or an effect gets, or
+  /// `NO_PLACE` in a function. Such a body reaches the locals of `body` only as captures.
+  envPlace: u32,
 }
 
 fn collectCalleeMutMask(fnNode: &TypeNode, types: &TypeArena) -> u64 {
@@ -1023,6 +1007,8 @@ impl BodyCfgLowerer {
     var noStore: &[ParamStoreEdge] = { .ptr = nullptr, .len = 0 }
     var noField: &[FieldOriginEdge] = { .ptr = nullptr, .len = 0 }
     var pureSig = try cfg.addSig(0, 0, 0, 0, noStore, noField)
+    const envPlace = nested ? try cfg.addLocal(false, true, false, false, 0) : NO_PLACE
+    if (nested) { _ = try cfg.emitInit(entry, envPlace, Span.empty()) }
     return .Ok(
       BodyCfgLowerer {
       .alloc = a,
@@ -1040,8 +1026,7 @@ impl BodyCfgLowerer {
       .synthLocals = Vec<SynthLocalMap>.new(a),
       .pureSigIdx = pureSig,
       .returnTy = returnTy,
-      .nested = nested,
-      .captureWrites = Vec<u32>.new(a),
+      .envPlace = envPlace,
     }
     )
   }
@@ -1194,7 +1179,7 @@ impl BodyCfgLowerer {
       return .Ok(NO_PLACE)
     }
     if ((declId & 0x80000000u32) == 0) {
-      const known = !self.nested && @cast<usize>(declId) < body.localDecls.len()
+      const known = self.envPlace == NO_PLACE && @cast<usize>(declId) < body.localDecls.len()
       return .Ok(known ? declId : NO_PLACE)
     }
     {
@@ -1216,6 +1201,21 @@ impl BodyCfgLowerer {
     self.cfg.places.asMutSlice()[@cast<usize>(pid)].stmtDeclId = declId
     try self.synthLocals.push(SynthLocalMap { .declId = declId, .placeId = pid })
     return .Ok(pid)
+  }
+
+  /// The place of a capture: a field of the environment, which the body only borrows.
+  /// So nothing can move out of it, and the next call finds it whole.
+  fn capturePlace(self: &mut Self, captureIdx: u32, ty: TypeId, types: &TypeArena) -> Result<u32, AllocError> {
+    if (self.envPlace == NO_PLACE) { return .Ok(NO_PLACE) }
+    const env = try self.cfg.internDeref(self.envPlace, false, false, true, 0)
+    return self.cfg.internField(
+      env,
+      captureIdx,
+      effectiveIsCopy(types, ty, self.strictUnsafe),
+      types.hasDrop(ty),
+      typeNeedsBorrowCheck(types, ty, self.strictUnsafe, 0),
+      structFieldCount(types, ty)
+    )
   }
 
   fn makeTempPlace(self: &mut Self, canHoldLoan: bool) -> Result<u32, AllocError> {
@@ -1492,6 +1492,24 @@ impl BodyCfgLowerer {
     return .Ok(NO_PLACE)
   }
 
+  /// Lets the checker see whether the value that `part` belongs to is there as a whole. An
+  /// owned one drops as a whole and keeps no record of the parts written before it was.
+  fn requireWhole(self: &mut Self, part: u32) -> Result<bool, AllocError> {
+    const places = self.cfg.places.asSlice()
+    var node = places[@cast<usize>(part)]
+    const parent = node.parent
+    if (node.derefCount > 0) { return .Ok(true) }
+    while (node.projKind != ProjKind.Root) {
+      const outer = places[@cast<usize>(node.parent)]
+      if (outer.hasDrop || (!outer.isCopy && node.projKind == ProjKind.Index)) {
+        _ = try self.cfg.internProj(parent, ProjKind.Whole, 0, true, false, false, 0)
+        break
+      }
+      node = outer
+    }
+    return .Ok(true)
+  }
+
   /// An owned rvalue used as a place. It lives until its full expression ends.
   fn lowerTemporary(self: &mut Self, exprId: u32, body: &TypedBody, types: &TypeArena) -> Result<u32, AllocError> {
     const value = try self.lowerExpr(exprId, body, types)
@@ -1593,6 +1611,9 @@ impl BodyCfgLowerer {
           return self.resolveLocalPlace(ex.declId, ex.ty, body, types)
         }
         return .Ok(NO_PLACE)
+      },
+      ExprKind.CaptureRef => {
+        return self.capturePlace(ex.rhs, ex.ty, types)
       },
       ExprKind.MemberAccess => {
         return self.lowerPlaceMemberAccessTracked(exprId, body, types, evaluated)
@@ -1711,30 +1732,30 @@ impl BodyCfgLowerer {
       if (!c.byValue || c.isMutated) {
         allByValClean = false
       }
-      if (!c.outerIsCapture) {
-        var cp = try self.resolveLocalPlace(c.outerDeclId, c.outerTy, body, types)
-        if (cp != NO_PLACE) {
-          if (c.byValue) {
-            if (!effectiveIsCopy(types, c.outerTy, self.strictUnsafe)) {
-              var holdsLoan = typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)
-              var mvTmp = try self.makeTempPlace(holdsLoan)
-              _ = try self.cfg.emitMove(self.curBlock, mvTmp, cp, span)
-              try outPlaces.push(mvTmp)
-              if (holdsLoan && types.hasDrop(c.outerTy)) { try heldPlaces.push(mvTmp) }
-            } else {
-              if (emitReadOnCopy) {
-                _ = try self.cfg.emitRead(self.curBlock, cp, span)
-              }
-              if (typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)) {
-                try outPlaces.push(cp)
-              }
-            }
+      const cp = c.outerIsCapture
+        ? try self.capturePlace(c.outerCaptureIdx, c.outerTy, types)
+      : try self.resolveLocalPlace(c.outerDeclId, c.outerTy, body, types)
+      if (cp != NO_PLACE) {
+        if (c.byValue) {
+          if (!effectiveIsCopy(types, c.outerTy, self.strictUnsafe)) {
+            var holdsLoan = typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)
+            var mvTmp = try self.makeTempPlace(holdsLoan)
+            _ = try self.cfg.emitMove(self.curBlock, mvTmp, cp, span)
+            try outPlaces.push(mvTmp)
+            if (holdsLoan && types.hasDrop(c.outerTy)) { try heldPlaces.push(mvTmp) }
           } else {
-            var bTmp = try self.makeTempPlace(true)
-            var lk = c.isMutated ? LoanKind.Mut : LoanKind.Shared
-            _ = try self.cfg.emitBorrow(self.curBlock, bTmp, cp, lk, span)
-            try outPlaces.push(bTmp)
+            if (emitReadOnCopy) {
+              _ = try self.cfg.emitRead(self.curBlock, cp, span)
+            }
+            if (typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)) {
+              try outPlaces.push(cp)
+            }
           }
+        } else {
+          var bTmp = try self.makeTempPlace(true)
+          var lk = c.isMutated ? LoanKind.Mut : LoanKind.Shared
+          _ = try self.cfg.emitBorrow(self.curBlock, bTmp, cp, lk, span)
+          try outPlaces.push(bTmp)
         }
       }
       ci = ci + 1
@@ -1868,20 +1889,17 @@ impl BodyCfgLowerer {
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
-    if (ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
-      var p = try self.resolveLocalPlace(ex.declId, ex.ty, body, types)
-      if (p != NO_PLACE) {
-        if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
-          var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
-          var tmp = try self.makeTempPlace(holdsLoan)
-          _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
-          return .Ok(tmp)
-        }
-        _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
+    const p = try self.lowerPlaceExpr(exprId, body, types)
+    if (p != NO_PLACE) {
+      if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
+        var holdsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
+        var tmp = try self.makeTempPlace(holdsLoan)
+        _ = try self.cfg.emitMove(self.curBlock, tmp, p, ex.span)
+        return .Ok(tmp)
       }
-      return .Ok(p)
+      _ = try self.cfg.emitRead(self.curBlock, p, ex.span)
     }
-    return .Ok(NO_PLACE)
+    return .Ok(p)
   }
 
   fn lowerExprMemberAccess(
@@ -2056,6 +2074,7 @@ impl BodyCfgLowerer {
         var lhsP = try self.lowerPlaceExpr(ex.lhs, body, types)
         var rhsP = try self.lowerExpr(ex.rhs, body, types)
         if (!self.terminated && lhsP != NO_PLACE) {
+          try self.requireWhole(lhsP)
           var lhsNode = self.cfg.places.asSlice()[@cast<usize>(lhsP)]
           if (lhsNode.derefCount > 0 && !lhsNode.isRawDeref && rhsP != NO_PLACE && resHoldsLoan) {
             _ = try self.cfg.emitStoreDeref(self.curBlock, lhsP, rhsP, exprId, ex.span)
@@ -2065,8 +2084,6 @@ impl BodyCfgLowerer {
               _ = try self.cfg.emitAssignOrigin(self.curBlock, lhsP, rhsP, ex.span)
             }
           }
-        } else if (!self.terminated && types.hasDrop(ex.ty) && isCapturePlace(ex.lhs, body)) {
-          try self.captureWrites.push(exprId)
         }
         return .Ok(lhsP)
       },
@@ -2194,6 +2211,11 @@ impl BodyCfgLowerer {
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
+    if (body.typed.castsArrayPlace(ex, types)) {
+      const array = try self.lowerPlaceExpr(ex.lhs, body, types)
+      if (array != NO_PLACE) { _ = try self.cfg.emitRead(self.curBlock, array, ex.span) }
+      return .Ok(NO_PLACE)
+    }
     var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
     var castFieldMask = refFieldMaskOf(types, ex.ty)
     if (castFieldMask != 0) {
@@ -3124,7 +3146,7 @@ impl BodyCfgLowerer {
     }
     var kind = body.typed.exprs.asSlice()[@cast<usize>(exprId)].kind
     match kind {
-      ExprKind.DeclRef => {
+      ExprKind.DeclRef | ExprKind.CaptureRef => {
         return self.lowerExprDeclRef(exprId, body, types)
       },
       ExprKind.MemberAccess => {
@@ -3258,12 +3280,13 @@ impl BodyCfgLowerer {
     var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
     var lp = try self.resolveLocalPlace(nd.localDeclId, nd.localTy, body, types)
     if (lp != NO_PLACE) {
-      try self.scopeLocals.push(lp)
       if (nd.localInitId != NO_INIT) {
         _ = try self.pushTempScope()
         _ = try self.lowerInit(nd.localInitId, lp, body, types)
         _ = try self.popScope(nd.span)
       }
+      // After its initializer, whose environments it may hold and which outlive it.
+      try self.scopeLocals.push(lp)
     }
     return .Ok(NO_PLACE)
   }
@@ -3584,12 +3607,13 @@ impl BodyCfgLowerer {
     if (st.localDeclIdx != NO_DECL && @cast<usize>(st.localDeclIdx) < body.localDecls.len()) {
       var ld = body.localDecls.asSlice()[@cast<usize>(st.localDeclIdx)]
       if (!ld.isStaticLocal && !ld.isExtern) {
-        try self.scopeLocals.push(st.localDeclIdx)
         if (ld.initId != NO_INIT) {
           _ = try self.pushTempScope()
           _ = try self.lowerInit(ld.initId, st.localDeclIdx, body, types)
           _ = try self.popScope(st.span)
         }
+        // After its initializer, whose environments it may hold and which outlive it.
+        try self.scopeLocals.push(st.localDeclIdx)
       }
     }
     return .Ok(true)
@@ -4060,13 +4084,6 @@ fn checkNested(lowerer: &mut BodyCfgLowerer, cfg: &mut BorrowCfg, res: &mut Borr
   const part = try solveBorrowCfgWithTiming(lowerer.alloc, cfg, false)
   try res.findings.pushSlice(part.findings.asSlice())
   try res.dropPlan.addNested(&part.dropPlan)
-  const writes = lowerer.captureWrites.asSlice()
-  for (var i: usize = 0; i < writes.len; i++) {
-    res.dropPlan.hasAnyDrops = true
-    try res.dropPlan.overwriteDrops.push(OverwriteDropEntry {
-      .exprId = writes[i], .targetPlace = NO_PLACE, .localId = NO_DECL, .kind = OverwriteDropKind.StaticDrop,
-    })
-  }
   return .Ok(true)
 }
 

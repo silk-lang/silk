@@ -24,18 +24,18 @@ A named function must declare every failure it can propagate. Inline `effect { .
 
 ## Write a higher-order effect
 
-The [runnable example](../examples/effect_rows/main.silk) imports the following function from [a separate module](../examples/effect_rows/api.silk). The caller chooses both computations.
+The [runnable example](../examples/effect_rows/main.silk) imports the following function from [a separate module](../examples/effect_rows/api.silk). The caller chooses both computations. An effect runs only once, and a closure cannot give a captured effect away because it may be called again. So the fallback is a factory, which the handler calls after a failure.
 
 ```silk
 pub effect fn onNetwork<T, !E, ?R, !F, ?S>(
   task: Effect<T ! NetworkError, E ? R>,
-  fallback: Effect<T ! F ? S>
+  fallback: fn() -> Effect<T ! F ? S>
 ) -> T ! E, F ? R, S {
-  return run task |> Effect.catch<NetworkError>(|err| fallback)
+  return run task |> Effect.catch<NetworkError>(|err| fallback())
 }
 ```
 
-The first input must contain `NetworkError`. The compiler binds `E` to the remaining domains and `R` to all services. It binds `F` and `S` to the fallback's rows. Each can be empty. The return type combines the leftovers with the fallback's requirements and failures. A network error from the fallback escapes directly.
+The first input must contain `NetworkError`. The compiler binds `E` to the remaining domains and `R` to all services. It binds `F` and `S` to the rows of the fallback's effect. Each can be empty. The return type combines the leftovers with the fallback's requirements and failures. A network error from the fallback escapes directly.
 
 Each input row can have at most one unknown remainder. A repeated variable must bind to the same set. Service and failure variables are distinct from ordinary type parameters. A library cannot erase an unhandled failure by omitting it from its signature.
 
@@ -45,7 +45,7 @@ Each input row can have at most one unknown remainder. A repeated variable must 
 import std.effects { with }
 
 effect fn load(client: &mut Client, store: &mut Store) -> i32 ! CacheError, DecodeError {
-  var resilient = onNetwork(fetch(), cached())
+  var resilient = onNetwork(fetch(), || cached())
   var ready = resilient |> with(client) |> with(store)
   return run ready
 }
