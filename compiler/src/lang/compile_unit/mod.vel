@@ -34,6 +34,7 @@ import backend.ssa_data { DataObject, DataPointer, LoweredFunction }
 import backend.ssa_equal_bytes as ssa_equal_bytes
 import backend.ssa_word_copies as ssa_word_copies
 import backend.ssa_function {
+  recordLayout,
   copyOfPlace,
   AbiExtension,
   Binary,
@@ -210,6 +211,7 @@ import backend.ssa_text as SsaText
 import lang.compile_unit.reads { absorbReads, addLinkDigests, addNameDigests, collectBodyReads, buildIfaceHashBindings, bodyEffectWireTy }
 import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
+import lang.compile_unit.lowered_record { putLowered, takeLowered }
 import lang.compile_unit.mono { drainMonoRefsInUnit, monoBodyCacheHitMissingDecl, resolveUnitMonoIdx }
 import lang.compile_unit.shared_record { PublicNames, SharedStart, addShared, readShared }
 import lang.compile_unit.replay { BodyBase, Replay, bodyBase, instanceOfDecls, readReplay, writeReplay }
@@ -3132,6 +3134,17 @@ impl Drop for FunctionBudget {
   }
 }
 
+// What the cache of single bodies tells targets and levels apart by.
+fn targetTagOf(target: &CTarget) -> u32 {
+  if (target.id() == Id.Aarch64AppleDarwin) { return 3 }
+  return target.id() == Id.X8664UnknownLinuxGnu ? 2 : 0
+}
+
+fn optTagOf(level: Level) -> u32 {
+  if (level == Level.O0) { return 0 }
+  return level.isSize() ? 2 : 1
+}
+
 fn reserveJobs(cfg: &UnitCodegenConfig, enabled: bool, count: usize) -> FunctionBudget {
   extra := 0usize
   if (enabled && cfg.spareJobs != nullptr) {
@@ -3499,8 +3512,8 @@ fn runLower(worker: WorkerContext) -> bool {
 // the reachability mask. The per-body path supplies local inline demand
 // and cache hits, and must leave replayed bodies untouched.
 fn needsLowering<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], i: usize) -> bool {
-  if (ctx.whole) { return flags[i] }
   fs := &ctx.specs[i]
+  if (ctx.whole) { return flags[i] && (fs.bodyIndex >= hits.len || hits[fs.bodyIndex] == U32_MAX) }
   return (fs.binding != SymbolBinding.InlineOnly || flags[i]) && hits[fs.bodyIndex] == U32_MAX
 }
 
@@ -3533,6 +3546,81 @@ fn lowerBatch<'a>(ctx: &LowerInputs<'a>, flags: &[bool], hits: &[u32], dump: boo
     try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runLower, count, 1 + budget.extra)
   }
   return .Ok(jobs)
+}
+
+owned struct KeptBody {
+  function: SsaFunction,
+  objects: Vec<CDataObject>,
+  // The types whose destructors it calls, and the functions whose address it takes.
+  drops: Vec<TypeId>,
+  taken: Vec<ByteBuf>,
+}
+
+/// What an optimized build keeps of single bodies: each as it is before anything is inlined, so that
+/// one from the cache is neither read nor lowered again.
+owned struct KeptBodies {
+  on: bool,
+  // By body: its cache entry or `U32_MAX`, and what the entry has.
+  hits: Vec<u32>,
+  bodies: Vec<Option<KeptBody>>,
+  // Which instance each declaration is.
+  instances: Vec<u32>,
+  links: LinkDigests,
+}
+
+impl KeptBodies {
+  fn of(a: AllocRef, on: bool) -> KeptBodies {
+    return KeptBodies {
+      .on = on, .hits = Vec<u32>.new(a), .bodies = Vec<Option<KeptBody>>.new(a), .instances = Vec<u32>.new(a), .links = LinkDigests.empty(a),
+    }
+  }
+}
+
+// Modules of the standard library change so rarely that writing theirs would cost more.
+fn keepsLowered(cfg: &UnitCodegenConfig, session: &DeclSession, bodyCache: &BodyCacheStore, persist: &PersistCache, module: &[u8]) -> bool {
+  return cfg.enableInline && cfg.optLevel != Level.O0 && cfg.backend == UnitBackend.Direct && !cfg.mixedLink && !cfg.emitSeenTable
+    && session.velEnabled && bodyCache.discardTemplates && !bodyCache.disableCache && persist.isEnabled() && !isStdModulePath(module)
+}
+
+// Puts `lowered`, which `fs` was lowered to, in the cache if it has all that the unit needs of the
+// body. The thunks of closures and effects are made from the body itself.
+fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &LS.LoweredBodySsa, kept: &KeptBodies, key: BodyCacheKey, cfg: &UnitCodegenConfig,
+  target: &CTarget, unit: &PreprocessedUnit, parsed: &ParseUnitResult, bodies: &[TypedBody], session: &DeclSession, persist: &mut PersistCache,
+  bodyCache: &mut BodyCacheStore, chunks: &ChunkPool, idents: &IdentTable) -> Result<bool, AllocError> {
+  const body := &bodies[fs.bodyIndex]
+  const decls := parsed.typed.decls.asSlice()
+  const rec := parsed.typed.bodies.at(fs.bodyIndex)
+  if (body.errorCount != 0 || body.diags.len() != 0 || body.reconcileFacts.isMain || body.blockExterns.len() != 0
+    || hasClosureOrEffectThunks(body) || lowered.copied.len() != 0 || !lowered.function.canRecord()) { return .Ok(false) }
+  const reads := try collectBodyReads(a, body, rec, unit.chunks.asSlice(), decls, &parsed.scope, &session.types, &session.interfaces,
+    chunks, idents, session, &kept.links)
+  replay := ByteBuf.new(a)
+  const base := bodyBase(unit.chunks.asSlice(), rec, session, chunks)
+  if (!(try writeReplay(&mut replay, body, reads.instances.asSlice(), lowered.dropRoots.asSlice(), kept.instances.asSlice(), base, cfg.emitDebug,
+    session, idents))) { return .Ok(false) }
+  direct := Vec<bool>.new(a)
+  ids := Vec<u32>.new(a)
+  _ := try collectAddressTakenIn(&mut direct, &body.typed, &mut ids)
+  taken := try Vec<ByteBuf>.withCapacity(a, ids.len())
+  for (i: usize = 0; i < ids.len(); i++) { try taken.push(try ByteBuf.fromSlice(a, idents.spelling(*ids.at(i)))) }
+  code := ByteBuf.new(a)
+  try putLowered(&mut code, &lowered.function, lowered.localObjects.asSlice(), taken.asSlice())
+  const refs := body.internalRefs.asSlice()
+  names := try Vec<ByteBuf>.withCapacity(a, refs.len)
+  for (i: usize = 0; i < refs.len; i++) { try names.push(try ByteBuf.fromSlice(a, idents.spelling(refs[i].name))) }
+  const nothing := ContentHash { .high = 0, .low = 0 }
+  const made := FragmentTemplate {
+    .codeBytes = code, .relocs = Vec<TemplateReloc>.new(a), .localData = Vec<LocalDataTemplate>.new(a), .undefinedRefs = Vec<ByteBuf>.new(a),
+    .internalRefs = names, .diagnostics = Vec<StoredDiagnostic>.new(a), .debugRows = Vec<TemplateDebugRow>.new(a),
+    .localPlaces = Vec<i32>.new(a), .replay = replay, .templateDigest = nothing,
+    .reconcileFacts = BodyReconcileFacts {
+      .funcName = try ByteBuf.fromSlice(a, fs.linkSymbol.asBytes()), .isInline = decls[@cast<usize>(rec.declId)].isInline,
+      .hasStaticStorage = fs.binding == SymbolBinding.Local, .hasBlockExterns = false, .addressTaken = false,
+      .usesModifiableStaticLocal = body.reconcileFacts.definesModifiableStaticLocal, .usesInternalLinkageRef = refs.len > 0,
+      .blockExternDecls = Vec<BlockExternFact>.new(a),
+    },
+  }
+  return persist.storeBodyTemplate(key, targetTagOf(target), optTagOf(cfg.optLevel), &reads, &made, idents)
 }
 
 /// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
@@ -3571,6 +3659,7 @@ fn emitUnitWhole<'a>(
   fileRoObjects: &[DataObject],
   opt: &mut OptOutputs,
   errorDetail: &mut ByteBuf,
+  kept: &mut KeptBodies,
 ) -> Result<bool, AllocError> {
   targetId := target.id()
   isAarch64 := targetId == Id.Aarch64AppleDarwin
@@ -3647,8 +3736,7 @@ fn emitUnitWhole<'a>(
   origins: AlwaysOrigins = { .bodyIndex = Vec<usize>.new(a), .copied = Vec<Vec<u32>>.new(a) }
   const always := try alwaysBodies(&inputs, &mut unitFacts, &skipped, &mut origins)
   inputs.always = always.asSlice()
-  noHits := Vec<u32>.new(a)
-  batch := try lowerBatch(&inputs, fnNeeded, noHits.asSlice(), dumpSsa)
+  batch := try lowerBatch(&inputs, fnNeeded, kept.hits.asSlice(), dumpSsa)
   lowered := try LS.emptyBody(a, target)
   fi: usize = 0
   while (fi < fnSpecs.len) {
@@ -3658,10 +3746,24 @@ fn emitUnitWhole<'a>(
       if (fs.binding == SymbolBinding.Local || asLocalInline) {
         _ := try localSymbols.add(a, fs.linkSymbol.asBytes())
       }
-      if let .Some(job) = batch.pop() {
-        if let .Some(v) = replace(&mut job.body, Option<LS.LoweredBodySsa>.None) { lowered = v }
+      if (!needsLowering(&inputs, fnNeeded, kept.hits.asSlice(), fi)) {
+        if let .Some(own) = replace(&mut kept.bodies.asMutSlice()[fs.bodyIndex], Option<KeptBody>.None) {
+          lowered.function = own.function
+          lowered.localObjects = own.objects
+          lowered.dropRoots = own.drops
+          for (i: usize = 0; i < own.taken.len(); i++) {
+            if let .Some(name) = idents.lookup(own.taken.at(i).asBytes()) { _ := try appendUniqueU32(&mut addrTakenIds, name) }
+          }
+        }
       } else {
-        try lowerOne(&inputs, fs, &mut unitFacts, &mut lowered, dumpSsa, dump, &skipped)
+        if let .Some(job) = batch.pop() {
+          if let .Some(v) = replace(&mut job.body, Option<LS.LoweredBodySsa>.None) { lowered = v }
+        } else {
+          try lowerOne(&inputs, fs, &mut unitFacts, &mut lowered, dumpSsa, dump, &skipped)
+        }
+        if (kept.on) {
+          try keepLowered(a, fs, &lowered, kept, bodyKeys[fs.bodyIndex], cfg, target, unit, parsed, bodies, declSess, persist, bodyCache, chunks, idents)
+        }
       }
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps) }
       if (debugWriters(cfg, target)) {
@@ -4696,6 +4798,7 @@ fn parseBodiesWithCache<'a>(
   diags: &mut Vec<ResolvedDiagnostic>,
   extraDefinedSyms: &[ByteBuf],
   bodies: &mut Vec<TypedBody>,
+  kept: &mut KeptBodies,
   cacheHitIdx: &mut Vec<u32>,
   bodyKeys: &mut Vec<BodyCacheKey>,
   links: &mut LinkDigests,
@@ -4706,11 +4809,13 @@ fn parseBodiesWithCache<'a>(
   bodyCursor: usize = 0
   try drainMonoRefsInUnit(a, parsed, declSess, bodies, monoIds, &mut monoNames, idents, &mut fileCursor, &mut bodyCursor)
   try declSess.interfaces.rebuildIndexes()
-  hashes := (wholeUnit || bodyCache.discardTemplates) ? Vec<IfaceHashBinding>.new(a) : try buildIfaceHashBindings(a, &declSess.interfaces)
+  // Whether the cache has anything of a single body: its machine code, or what it is lowered to.
+  const single := !wholeUnit || kept.on
+  hashes := (wholeUnit || bodyCache.discardTemplates) && !kept.on ? Vec<IfaceHashBinding>.new(a) : try buildIfaceHashBindings(a, &declSess.interfaces)
   noConsts: &[ConstInitBinding] = { .ptr = nullptr, .len = 0 }
   noCallees: &[CalleeSsaBinding] = { .ptr = nullptr, .len = 0 }
   // Only replay and coverage digests need per-body cache keys.
-  needKeys := cfg.emitSeenTable || (!cfg.stagesSsa() && !bodyCache.discardTemplates)
+  needKeys := kept.on || cfg.emitSeenTable || (!cfg.stagesSsa() && !bodyCache.discardTemplates)
   bodyModeHash := modeHash
   if (needKeys) {
     fStream := ContentHash.stream()
@@ -4722,6 +4827,13 @@ fn parseBodiesWithCache<'a>(
     fStream.appendWord(modeHash.low, 8)
     fStream.appendWord(cfg.x86Features, 8)
     fStream.appendByte(cfg.emitSeenTable ? 1 : 0)
+    if (kept.on) {
+      fStream.appendStr("lowered-v1")
+      const layout := try recordLayout(a)
+      fStream.append(layout.asBytes())
+      fStream.appendByte(@cast<u8>(Type.tagOf(cfg.optLevel)))
+      fStream.appendByte(@cast<u8>(Type.tagOf(cfg.backend)))
+    }
     // A body holds copies of those it calls, and does not know which before it is parsed.
     if (inlinesAlways(cfg, target)) {
       const templates := declSess.generics.templates.asSlice()
@@ -4775,7 +4887,7 @@ fn parseBodiesWithCache<'a>(
     decls := parsed.typed.decls.asSlice()
     bodyRecs := parsed.typed.bodies.asSlice()
     // Instances join the declarations as their users are read.
-    if (monoKeys && !wholeUnit) { linked = try addLinkDigests(links, decls, linked, declSess) }
+    if (monoKeys && single) { linked = try addLinkDigests(links, decls, linked, declSess) }
     readEnv: BodyReadEnv = {
       .scope = &parsed.scope,
       .ordinal = bodyRecs[bi].ordinal,
@@ -4800,7 +4912,7 @@ fn parseBodiesWithCache<'a>(
         chunkPool,
         embedPool,
         idents,
-        cfg.emitDebug && !wholeUnit
+        cfg.emitDebug && single
       )
       // Non-generic bodies also materialize by-value arguments and capture
       // embedded structs in closures. Nominal signatures survive field edits.
@@ -4809,7 +4921,7 @@ fn parseBodiesWithCache<'a>(
       if (!wholeUnit && !bodyCache.diskOnly) {
         frontLookup = bodyCache.lookup(key, &readEnv)
       }
-      if (!wholeUnit && !bodyCache.disableCache && persist.isEnabled()) {
+      if (single && !bodyCache.disableCache && persist.isEnabled()) {
         match frontLookup {
           BodyLookupResult.Miss => {
             replayed.clear()
@@ -4856,7 +4968,7 @@ fn parseBodiesWithCache<'a>(
           BodyLookupResult.Hit { .. } => {},
         }
       }
-      if (bodyCache.explain && !wholeUnit && persist.isEnabled() && Type.isVariant(&frontLookup, .Miss)) {
+      if (bodyCache.explain && single && persist.isEnabled() && Type.isVariant(&frontLookup, .Miss)) {
         _ := try persist.explainMiss(idents.spelling(fDecl.name), key, persistTargetTag, persistOptTag, &readEnv, idents, bodyCache)
       }
       if (replay.whole) {
@@ -4868,6 +4980,20 @@ fn parseBodiesWithCache<'a>(
       }
       if let BodyLookupResult.Hit { entryIdx } = frontLookup {
         if (monoBodyCacheHitMissingDecl(bodyCache, entryIdx, &parsed.scope, idents)) {
+          frontLookup = BodyLookupResult.Miss
+        }
+      }
+    }
+    own := Option<KeptBody>.None
+    if (kept.on) {
+      if let BodyLookupResult.Hit { entryIdx } = frontLookup {
+        made := KeptBody {
+          .function = try SsaFunction.new(a, "", 64), .objects = Vec<CDataObject>.new(a), .drops = replace(&mut replay.drops, Vec<TypeId>.new(a)),
+          .taken = Vec<ByteBuf>.new(a),
+        }
+        if (replay.whole && try takeLowered(a, bodyCache.templateAt(entryIdx).codeBytes.asBytes(), &mut made.function, &mut made.objects, &mut made.taken)) {
+          own = .Some(made)
+        } else {
           frontLookup = BodyLookupResult.Miss
         }
       }
@@ -4894,12 +5020,14 @@ fn parseBodiesWithCache<'a>(
     match frontLookup {
       BodyLookupResult.Hit { entryIdx } => {
         try cacheHitIdx.push(entryIdx)
+        if (kept.on) { try kept.bodies.push(replace(&mut own, Option<KeptBody>.None)) }
         tmpl := bodyCache.templateAt(entryIdx)
         stub := try makeStubTypedBody(a, parsed.typed.bodies.at(bi), &fDecl, tmpl, &replay, &declSess.types, idents)
         _ := try bodies.push(stub)
       },
       BodyLookupResult.Miss => {
-        if (!wholeUnit) { try cacheHitIdx.push(parsedHit) }
+        if (single) { try cacheHitIdx.push(parsedHit) }
+        if (kept.on) { try kept.bodies.push(replace(&mut own, Option<KeptBody>.None)) }
         if (bodyRecs[bi].monoTemplateIdx != NO_MONO_TEMPLATE) {
           slot := &mut declSess.generics.templates.asMutSlice()[@cast<usize>(bodyRecs[bi].monoTemplateIdx)]
           if (slot.sourceSlot != 0) { try MI.loadCallableBody(a, deps, slot, idents) }
@@ -4945,7 +5073,7 @@ fn parseBodiesWithCache<'a>(
         // A specialization referenced by this very body may only now have
         // a declaration. Keep the newly checked body for reconciliation, but
         // reuse its machine code if the saved dependencies now all match.
-        if (missingMono && bodies.asSlice()[bi].errorCount == 0) {
+        if (missingMono && !kept.on && bodies.asSlice()[bi].errorCount == 0) {
           linked = try addLinkDigests(links, parsed.typed.decls.asSlice(), linked, declSess)
           lateEnv: BodyReadEnv = {
             .scope = &parsed.scope,
@@ -5263,7 +5391,8 @@ fn emitSingleDirectBodyMiss<'a>(
       }
       zeroHash: ContentHash = { .high = 0, .low = 0 }
       replay := ByteBuf.new(a)
-      _ := try writeReplay(&mut replay, body, reads.instances.asSlice(), inputs.instances, BodyBase { .instance = baseInstance, .line = baseLine }, cfg.emitDebug, declSess, idents)
+      const noDrops: &[TypeId] = { .ptr = nullptr, .len = 0 }
+      _ := try writeReplay(&mut replay, body, reads.instances.asSlice(), noDrops, inputs.instances, BodyBase { .instance = baseInstance, .line = baseLine }, cfg.emitDebug, declSess, idents)
       tmpl: FragmentTemplate = {
         .codeBytes = encodedBody,
         .relocs = Vec<TemplateReloc>.new(a),
@@ -5682,15 +5811,8 @@ fn compileParsedUnit<'a>(
   targetId := target.id()
   isAarch64 := targetId == Id.Aarch64AppleDarwin
   isX86Linux := targetId == Id.X8664UnknownLinuxGnu
-  persistTargetTag: u32 = isAarch64 ? 3 : (isX86Linux ? 2 : 0)
-  persistOptTag: u32 = match optLevel {
-    Level.O0 => 0,
-    Level.O1 => 1,
-    Level.O2 => 1,
-    Level.O3 => 1,
-    Level.Os => 2,
-    Level.Oz => 2,
-  }
+  persistTargetTag: u32 = targetTagOf(target)
+  persistOptTag: u32 = optTagOf(optLevel)
 
   allDiags := Vec<ResolvedDiagnostic>.new(a)
   fileName := defaultUnitFile(unit)
@@ -5725,6 +5847,7 @@ fn compileParsedUnit<'a>(
   bodyKeys := Vec<BodyCacheKey>.new(a)
   borrowStats := BorrowStats.empty(a)
   links := LinkDigests.empty(a)
+  kept := KeptBodies.of(a, keepsLowered(cfg, declSess, bodyCache, persist, modulePath) && !dumpSsa)
   // The declaration of each instance of a generic function.
   monoIds := Vec<u32>.new(a)
   _ := try parseBodiesWithCache(
@@ -5751,6 +5874,7 @@ fn compileParsedUnit<'a>(
     &mut allDiags,
     extraDefinedSyms,
     &mut bodies,
+    &mut kept,
     &mut cacheHitIdx,
     &mut bodyKeys,
     &mut links,
@@ -5858,9 +5982,14 @@ fn compileParsedUnit<'a>(
     }
   }
   bodySlice := bodies.asSlice()
+  if (kept.on) {
+    kept.hits = replace(&mut cacheHitIdx, Vec<u32>.new(a))
+    kept.instances = try instanceOfDecls(a, decls.len, monoIds.asSlice())
+    kept.links = replace(&mut links, LinkDigests.empty(a))
+  }
   fnNeeded := Vec<bool>.new(a)
   fnEmitAsLocal := Vec<bool>.new(a)
-  _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, bodyCache, cacheHitIdx.asSlice(), &mut fnNeeded, &mut fnEmitAsLocal)
+  _ := try computeHeaderInlineDemand(a, fnSpecs, bodySlice, bodyCache, kept.on ? kept.hits.asSlice() : cacheHitIdx.asSlice(), &mut fnNeeded, &mut fnEmitAsLocal)
 
   localPlaces := Vec<Vec<i32>>.new(a)
   copiedBodies := Vec<Vec<CopiedBody>>.new(a)
@@ -5891,7 +6020,8 @@ fn compileParsedUnit<'a>(
       &mut localSymbols,
       fileRoObjects.asSlice(),
       &mut opt,
-      &mut errorDetail
+      &mut errorDetail,
+      &mut kept
     )
   } else {
     emitFailed = try emitUnitDirectBodies(
