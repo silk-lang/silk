@@ -114,6 +114,10 @@ fn main() -> Result<i32, u8> {
 
 The runtime executes a returned effect once. An integer success value becomes the exit status. Other successes, including void, exit with 0. An `.Err` or `fail` exits with 1.
 
+### Compose lazy effects
+
+Declare independent failures and required services with comma-separated rows, as in `Effect<User ! NetworkError, DecodeError ? HttpClient, Cache>`. Use `Effect.catch<NetworkError>` to recover from a whole domain and `std.effects.with` to supply a service. The [effect rows guide](docs/effect-rows.md) and [runnable example](examples/effect_rows/main.silk) show how to preserve the rest of both rows in a library function.
+
 ### Compile a `.silk` program directly
 
 ```sh

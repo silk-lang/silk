@@ -27,6 +27,7 @@ import backend.ssa_function {
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
 import lang.borrow_check.lower { mayCarryLoan }
+import lang.effects as Effects
 import lang.layout as Layout
 import lang.layout { FieldLayout, RecordLayout }
 import lang.lower_data as LD
@@ -36,6 +37,7 @@ import lang.lower_ssa.numeric {
   convertToWideBitInt,
   convertValue,
   emitConstMemIntrinsic,
+  loadLValue,
   maskBitInt,
   scalarToAtomicInt,
   storeLValue,
@@ -2124,13 +2126,103 @@ pub fn buildOkResult(
   return .Ok(slot)
 }
 
+/// Set a row's discriminator and return the storage for its active member.
+/// A singleton uses the original unwrapped error representation.
+fn errorMemberAddress(
+  ctx: &mut SsaLowerer,
+  dst: u64,
+  dstTy: TypeId,
+  index: u32,
+  types: &TypeArena,
+) -> Result<u64, AllocError> {
+  if (!Effects.isErrorRow(types, dstTy)) { return .Ok(dst) }
+  const tag = types.node(types.unbrandValue(dstTy)).tag
+  const tagTy = types.tagRecord(tag).enumUnderlying
+  const c = try ctx.f.constant(cTypeToSsaKind(types, tagTy, &ctx.target), @cast<u64>(index))
+  _ = try storeLValue(ctx, plainLValue(dst, tagTy, false), c, tagTy, types)
+  return ctx.f.offset(dst, Layout.payloadOffset(types, tag, &ctx.target))
+}
+
+/// Propagate one active domain into an already zeroed error slot. Source and
+/// destination members are in canonical order. A selective catch has already
+/// branched away from skipIndex, so this merge also handles narrowing.
+pub fn copyErrorPayload(
+  ctx: &mut SsaLowerer,
+  dst: u64,
+  dstTy: TypeId,
+  src: u64,
+  srcTy: TypeId,
+  skipIndex: u32,
+  types: &TypeArena,
+) -> Result<bool, AllocError> {
+  if (srcTy.equals(dstTy) || !Effects.isErrorRow(types, srcTy)) {
+    var addr = dst
+    if (!srcTy.equals(dstTy) && Effects.isErrorRow(types, dstTy)) {
+      addr = try errorMemberAddress(ctx, dst, dstTy, Effects.errorRowIndex(types, dstTy, srcTy), types)
+    }
+    const lay = try ctx.layoutOf(types, srcTy)
+    if (lay.size > 0) { try ctx.f.copyBytes(addr, src, lay.size) }
+    return .Ok(true)
+  }
+
+  const srcTag = types.node(types.unbrandValue(srcTy)).tag
+  const tagTy = types.tagRecord(srcTag).enumUnderlying
+  const payload = try ctx.f.offset(src, Layout.payloadOffset(types, srcTag, &ctx.target))
+  const count = Effects.errorRowLen(types, srcTy)
+  const dstCount = Effects.errorRowLen(types, dstTy)
+  // A two-member row with one member caught has no discriminator left to test.
+  const split = count > 2 || skipIndex >= count
+  const tag = split ? try loadLValue(ctx, plainLValue(src, tagTy, false), types) : none()
+  const done = split ? try ctx.f.newBlock() : 0usize
+  var j = 0u32
+  for (var i = 0u32; i < count; i++) {
+    if (i == skipIndex) { continue }
+    const member = Effects.errorRowMember(types, srcTy, i)
+    while (j < dstCount && !Effects.sameErrorDomain(types, member, Effects.errorRowMember(types, dstTy, j))) {
+      j++
+    }
+    const last = i + 1 == count || (i + 2 == count && skipIndex == i + 1)
+    var next = 0usize
+    if (!last) {
+      const c = try ctx.f.constant(ctx.f.kindOf(tag), @cast<u64>(i))
+      const selected = try ctx.f.compare(Predicate.Eq, tag, c)
+      const hit = try ctx.f.newBlock()
+      next = try ctx.f.newBlock()
+      try ctx.f.branchIf(selected, hit, next)
+      ctx.f.startBlock(hit)
+    }
+    const addr = try errorMemberAddress(ctx, dst, dstTy, j, types)
+    const lay = try ctx.layoutOf(types, member)
+    if (lay.size > 0) { try ctx.f.copyBytes(addr, payload, lay.size) }
+    if (split) { try ctx.f.jump(done) }
+    if (!last) { ctx.f.startBlock(next) }
+    j++
+  }
+  if (split) { ctx.f.startBlock(done) }
+  return .Ok(true)
+}
+
+/// Unlike propagation, the operand of fail can also be a scalar SSA value.
+pub fn storeFailure(
+  ctx: &mut SsaLowerer, dst: u64, dstTy: TypeId, val: u64, srcTy: TypeId, types: &TypeArena
+) -> Result<bool, AllocError> {
+  if (!dstTy.equals(srcTy) && Effects.isErrorRow(types, dstTy)) {
+    if (Effects.isErrorRow(types, srcTy)) {
+      return copyErrorPayload(ctx, dst, dstTy, val, srcTy, ~0u32, types)
+    }
+    const addr = try errorMemberAddress(ctx, dst, dstTy, Effects.errorRowIndex(types, dstTy, srcTy), types)
+    return storeValueAt(ctx, addr, val, srcTy, srcTy, types)
+  }
+  return storeValueAt(ctx, dst, val, srcTy, dstTy, types)
+}
+
 /// Builds `Result.Err` / `__silk_exit_wire__.Err` of wire type `wireTy` into a fresh stack slot; the
-/// error payload is `errSize` bytes copied from `errSrc` (`none()` leaves it zeroed).
+/// error payload comes from `errSrc` (`none()` leaves it zeroed).
 pub fn buildErrResultFrom(
   ctx: &mut SsaLowerer,
   wireTy: TypeId,
   errSrc: u64,
-  errSize: u64,
+  srcTy: TypeId,
   types: &TypeArena,
 ) -> Result<u64, AllocError> {
   const info = try resultWireInfo(ctx._alloc, types, wireTy, &ctx.target)
@@ -2143,12 +2235,12 @@ pub fn buildErrResultFrom(
   const tagKind = cTypeToSsaKind(types, info.tagTy, &ctx.target)
   const tagC = try ctx.f.constant(tagKind, @cast<u64>(info.errTagValue))
   _ = try storeLValue(ctx, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types)
-  if (errSrc != none() && errSize > 0) {
+  if (errSrc != none()) {
     var dst = slot
     if (info.payloadOff != 0) {
       dst = try ctx.f.offset(slot, info.payloadOff)
     }
-    try ctx.f.copyBytes(dst, errSrc, errSize)
+    try copyErrorPayload(ctx, dst, info.errTy, errSrc, srcTy, ~0u32, types)
   }
   return .Ok(slot)
 }
