@@ -37,6 +37,7 @@ import driver.host_rename as host_rename
 import driver.linux_link as linux_link
 import driver.native_link_input { isSystemLibrary }
 import driver.wasm_names { FunctionNames }
+import driver.worker_group { WorkerContext, runWorkers }
 import semantic.intern_index { InternIndex, NO_ENTRY }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
@@ -48,6 +49,7 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path_mod
 import std.proc { Command }
+import std.sync.atomic { AtomicUsize, Ordering }
 test import std.testing {
   expectEqual,
   expectErr,
@@ -126,6 +128,8 @@ pub owned struct LinkOptions {
   pub exportDynamic: bool,
   /// Keep the first strong definition of a symbol instead of rejecting another.
   pub allowRepeated: bool,
+  /// How many threads a large program can have.
+  pub threads: usize,
   /// Precompiled `.o` object file paths.
   pub objects: Vec<ByteBuf>,
   /// Library search paths (`-L`).
@@ -157,6 +161,7 @@ impl LinkOptions {
       .requireStatic = false,
       .exportDynamic = false,
       .allowRepeated = false,
+      .threads = 1,
       .objects = Vec<ByteBuf>.new(a),
       .searchPaths = Vec<ByteBuf>.new(a),
       .libraries = Vec<LibraryInput>.new(a),
@@ -1703,6 +1708,104 @@ fn canRelaxGotPcRelLocal(shared: bool, secs: &[InputSection], kept: &[bool], r: 
   return kind != SectionKind.Tdata && kind != SectionKind.Tbss
 }
 
+// ---- The Text of Vel Code ----
+// How much of it one thread takes at a time.
+const TEXT_PART: usize = 512 * 1024
+
+// Everything that places the text of the unit made of fragments, all of it final.
+struct TextWork<'a> {
+  next: AtomicUsize,
+  // Whether a relocation is left that `isPlain` says no to.
+  isRest: AtomicUsize,
+  section: *const InputSection,
+  // The first piece of each part, and the number of pieces after that of the last.
+  parts: &'a [usize],
+  image: *u8,
+  at: usize,
+  vaddr: u64,
+  symbols: &'a [GlobalSym],
+  sections: &'a [SecPlacement],
+  pltVaddr: u64,
+  gotVaddr: u64,
+  gotTpVaddr: u64,
+  shared: bool,
+}
+
+// Whether `placeText` applies the relocation.
+fn isPlain(r: &InputReloc) -> bool {
+  const rt := @cast<u64>(r.relType)
+  return rt == elf_input.rPc32() || rt == elf_input.rPlt32()
+    || (!r.targetLocal && r.target != NO_NAME && (rt == elf_input.rGotPcRel() || rt == elf_input.rGotTpOff()))
+}
+
+// Copies pieces `from .. to` into the image and applies their relocations.
+unsafe fn placeTextPart(work: &TextWork, from: usize, to: usize) {
+  const pieces := (*work.section).pieces.asSlice()
+  const relocs := (*work.section).relocs.asSlice()
+  const start := from == 0 ? 0usize : @cast<usize>(pieces[from - 1].offset) + pieces[from - 1].data.len
+  const end := @cast<usize>(pieces[to - 1].offset) + pieces[to - 1].data.len
+  text: &mut [u8] = { .ptr = work.image + work.at + start, .len = end - start }
+  filled: usize = 0
+  for (i := from; i < to; i++) {
+    const piece := @cast<usize>(pieces[i].offset) - start
+    for (k := filled; k < piece; k++) { text[k] = 0x90 }
+    copyIntoSlice(text, piece, pieces[i].data)
+    filled = piece + pieces[i].data.len
+  }
+  // Relocations are in the order of the pieces.
+  first: usize = 0
+  after := relocs.len
+  while (first < after) {
+    const middle := first + (after - first) / 2
+    if (@cast<usize>(relocs[middle].offset) < start) { first = middle + 1 } else { after = middle }
+  }
+  const symbols := work.symbols
+  for (n := first; n < relocs.len; n++) {
+    const r := &relocs[n]
+    const offset := @cast<usize>(r.offset)
+    if (offset >= end) { break }
+    if (!isPlain(r)) {
+      work.isRest.store(1, Ordering.Relaxed)
+      continue
+    }
+    const rt := @cast<u64>(r.relType)
+    target: u64 = 0
+    if (r.targetLocal) {
+      target = work.sections[r.target].vaddr + r.localOffset
+    } else if (r.target != NO_NAME) {
+      const symbol := &symbols[r.target]
+      if (rt == elf_input.rGotTpOff()) {
+        target = work.gotTpVaddr + @cast<u64>(symbol.gotTpOffSlot) * 8u64
+      } else if (rt == elf_input.rGotPcRel()) {
+        // `mov` from the GOT becomes `lea` of what the slot would hold.
+        if (r.isAddressLoad && canRelaxGotPcRelGlobal(work.shared, symbol.state, symbol.weak, symbol.isTls)) {
+          text[offset - start - 2] = 0x8D
+          target = symbol.vaddr
+        } else {
+          target = work.gotVaddr + @cast<u64>(symbol.gotSlot) * 8u64
+        }
+      } else {
+        const isThunk := symbol.state == SymState.Dynamic && symbol.pltSlot != USIZE_MAX
+        target = isThunk ? work.pltVaddr + @cast<u64>(symbol.pltSlot) * 8u64 : symbol.vaddr
+      }
+    }
+    const delta := @cast<i64>(target) + r.addend - @cast<i64>(work.vaddr + r.offset)
+    patchSlice(text, offset - start, 4, @cast<u64>(delta))
+  }
+}
+
+fn runTextParts(worker: WorkerContext) -> bool {
+  unsafe {
+    const work := &*@cast<*const TextWork>(worker.context)
+    while (true) {
+      const part := work.next.fetchAdd(1, Ordering.Relaxed)
+      if (part + 1 >= work.parts.len) { return true }
+      placeTextPart(work, work.parts[part], work.parts[part + 1])
+    }
+  }
+  return true
+}
+
 // ---- Phase 1 Helpers: Synthetic Registration & COMDAT Unit Registration ----
 fn registerAllSynthetics(symtab: &mut SymTab) -> Result<bool, AllocError> {
   try registerSynthetic(symtab, "__start_silk_frames", SynthKind.StartSilkFrames)
@@ -1946,30 +2049,40 @@ fn canStartStatically(
     const symbols := start[u].symbols.asSlice()
     for (i: usize = 0; i < symbols.len; i++) { try provided.push(symbols[i].name) }
   }
-  index := try InternIndex.withCapacity(a, provided.len())
+  const main := symLookup(tab, "main")
+  if (main == NO_ENTRY
+    || (tab.entries.asSlice()[main].state != SymState.Defined && tab.entries.asSlice()[main].state != SymState.Common)) { return .Ok(false) }
+  // These two only answer the allocator of Vel programs. A C program means the heap of glibc.
+  const heap: [2]str = { "sbrk", "mallopt" }
+  const entries := tab.entries.asSlice()
+  open := try Vec<bool>.zeroed(a, entries.len)
+  for (i: usize = 0; i < entries.len; i++) { open.asMutSlice()[i] = entries[i].state == SymState.Undefined }
   for (i: usize = 0; i < provided.len(); i++) {
-    _ := try index.record(InternIndex.hashBytes(0u64, provided.asSlice()[i]))
+    const name := provided.asSlice()[i]
+    const at := symLookup(tab, name)
+    if (at == NO_ENTRY) { continue }
+    open.asMutSlice()[at] = false
+    const defined := entries[at].state == SymState.Defined || entries[at].state == SymState.Common
+    // The weak copies that come with the compiler are for an older glibc. Those in `start` replace them.
+    if (defined && !(entries[at].weak && elf_input.startsWith(name, "__isoc23_"))) { return .Ok(false) }
   }
+  // What the program uses and neither it nor `start` has must be in libc.
+  isDoubtful := false
+  for (i: usize = 0; i < entries.len && !isDoubtful; i++) { isDoubtful = open.asSlice()[i] && !mayStayUndefined(entries[i].name) }
+  const usesHeap := start.len > 1 && (symLookup(tab, heap[0]) != NO_ENTRY || symLookup(tab, heap[1]) != NO_ENTRY)
+  if (!isDoubtful && !usesHeap) { return .Ok(true) }
   nodes := Vec<GcSection>.new(a)
   used := try markSections(a, units, kept, tab, false, &mut nodes)
-  const entries := tab.entries.asSlice()
-  hasMain := false
   for (i: usize = 0; i < entries.len; i++) {
-    const entry := &entries[i]
-    const defined := entry.state == SymState.Defined || entry.state == SymState.Common
-    if (!defined && !(entry.state == SymState.Undefined && used.asSlice()[i])) { continue }
-    const name := entry.name
-    if (defined && sameBytes(name, "main")) { hasMain = true }
-    // The weak copies that come with the compiler are for an older glibc. Those in `start` replace them.
-    if (defined && entry.weak && elf_input.startsWith(name, "__isoc23_")) { continue }
-    at := index.first(InternIndex.hashBytes(0u64, name))
-    while (at != NO_ENTRY && !sameBytes(provided.asSlice()[at], name)) { at = index.after(at) }
-    if ((at != NO_ENTRY) == defined && (defined || !mayStayUndefined(name))) { return .Ok(false) }
-    // These two only answer the allocator of Vel programs. A C program means the heap of glibc.
-    const tunesHeap := sameBytes(name, "sbrk") || sameBytes(name, "mallopt")
-    if (tunesHeap && start.len > 1) { return .Ok(false) }
+    const name := entries[i].name
+    const isCandidate := open.asSlice()[i] || (usesHeap && (sameBytes(name, heap[0]) || sameBytes(name, heap[1])))
+    if (!isCandidate) { continue }
+    const defined := entries[i].state == SymState.Defined || entries[i].state == SymState.Common
+    if (!defined && !(entries[i].state == SymState.Undefined && used.asSlice()[i])) { continue }
+    if (usesHeap && (sameBytes(name, heap[0]) || sameBytes(name, heap[1]))) { return .Ok(false) }
+    if (!defined && !mayStayUndefined(name)) { return .Ok(false) }
   }
-  return .Ok(hasMain)
+  return .Ok(true)
 }
 
 // The alignment a copy of `exp` needs. The library's symbol table does not say it, but the variable's
@@ -2783,6 +2896,7 @@ fn emitLinkedImage(
   shared: bool,
   isStatic: bool,
   incremental: bool,
+  threads: usize,
   rpaths: &[ByteBuf],
   soname: &[u8],
   functionNames: &FunctionNames,
@@ -3674,11 +3788,53 @@ fn emitLinkedImage(
   out := try newImage(a, @cast<usize>(debugFileOff) + debugSize + 512 + (24 + debug.len()) * 96)
   image := out.asMutBytes()
 
+  // Place the text made of fragments, with several threads when there is much. Text that calls go
+  // through thunks for, or whose calls can become loads, takes the long way below.
+  const quickText := silkUnitIdx != USIZE_MAX && !useThunks && !units[silkUnitIdx].leafCalls
+    && placeMut[silkUnitIdx].asSlice()[0].kept && !units[silkUnitIdx].sections.asSlice()[0].pieces.isEmpty()
+  isTextDone := false
+  if (quickText) {
+    const section := &units[silkUnitIdx].sections.asSlice()[0]
+    const pieces := section.pieces.asSlice()
+    parts := Vec<usize>.new(a)
+    try parts.push(0)
+    size: usize = 0
+    for (n: usize = 0; n < pieces.len; n++) {
+      size += pieces[n].data.len
+      if (size < TEXT_PART) { continue }
+      try parts.push(n + 1)
+      size = 0
+    }
+    if (size != 0 || parts.len() == 1) { try parts.push(pieces.len) }
+    const place := &placeMut[silkUnitIdx].asSlice()[0]
+    unsafe {
+      work: TextWork = {
+        .next = AtomicUsize.new(0),
+        .isRest = AtomicUsize.new(0),
+        .section = @cast<*const InputSection>(section),
+        .parts = parts.asSlice(),
+        .image = image.ptr,
+        .at = @cast<usize>(place.fileOff),
+        .vaddr = place.vaddr,
+        .symbols = entriesMut,
+        .sections = placeMut[silkUnitIdx].asSlice(),
+        .pltVaddr = pltVaddr,
+        .gotVaddr = gotVaddr,
+        .gotTpVaddr = gotVaddr + @cast<u64>(gotRegularCount + gotLocalCount) * 8u64,
+        .shared = shared,
+      }
+      const count := parts.len() - 1
+      try runWorkers(a, { .context = @cast<*const void>(&work) }, &runTextParts, count, count < 3 ? 1 : threads)
+      isTextDone = work.isRest.load(Ordering.Relaxed) == 0
+    }
+  }
+
   // Copy raw input section bytes.
   for (u: usize = 0; u < units.len; u++) {
     const secs := units[u].sections.asSlice()
     const secP := placeMut[u].asSlice()
     for (n: usize = 0; n < secs.len; n++) {
+      if (quickText && u == silkUnitIdx && n == 0) { continue }
       if (!secP[n].kept || !inFile(secP[n].kind) || secP[n].kind == SectionKind.EhFrame) { continue }
       copySection(image, @cast<usize>(secP[n].fileOff), &secs[n], secP[n].kind == SectionKind.Text ? 0x90 : 0)
     }
@@ -3883,7 +4039,8 @@ fn emitLinkedImage(
       const isSilkUnit := ui == silkUnitIdx
       sc: usize = 0
       while (sc < secs.len) {
-        if (secP[sc].kept) {
+        const isQuick := quickText && isSilkUnit && sc == 0
+        if (secP[sc].kept && !(isQuick && isTextDone)) {
           const rels := secs[sc].relocs.asSlice()
           const secKind := secP[sc].kind
           const secFile := secP[sc].fileOff
@@ -3895,6 +4052,10 @@ fn emitLinkedImage(
           ri: usize = 0
           while (ri < rels.len) {
             const r := &rels[ri]
+            if (isQuick && isPlain(r)) {
+              ri++
+              continue
+            }
             const rt := @cast<u64>(r.relType)
             dstOff := secFile + r.offset
             // A thread-local section's address counts from the start of the block.
@@ -4601,6 +4762,7 @@ pub fn linkUnitsWithOptions(
   requireStatic: bool,
   exportDynamic: bool,
   allowRepeated: bool,
+  threads: usize,
   privateNames: &[ByteBuf],
   needed: []const str,
   fromArchives: &[ByteBuf],
@@ -4623,7 +4785,7 @@ pub fn linkUnitsWithOptions(
   // A directly emitted unit has already discarded duplicate definitions.
   // Start with enough room for those symbols before interning relocations.
   if (units.len() != 0 && units.asSlice()[0].isSilk) {
-    const count := units.asSlice()[0].symbols.len()
+    const count := units.asSlice()[0].symbols.len() + units.asSlice()[0].undefinedSymbols.len() + units.asSlice()[0].names.len() + 64
     match symtab.entries.reserve(count) {
       .Ok(_) => {},
       .Err(e) => { return .Err(.Alloc(e)) },
@@ -4847,6 +5009,7 @@ pub fn linkUnitsWithOptions(
     shared,
     isStatic,
     incremental,
+    threads,
     rpaths,
     soname,
     functionNames,
@@ -4889,6 +5052,7 @@ pub fn linkUnits(
     false,
     false,
     false,
+    1,
     rpaths[..0],
     none[..0],
     rpaths[..0],
@@ -5061,6 +5225,7 @@ fn linkCompilerInput(
     options.requireStatic,
     options.exportDynamic,
     options.allowRepeated,
+    options.threads,
     options.privateNames.asSlice(),
     needed.asSlice(),
     options.earlier.names.asSlice(),
