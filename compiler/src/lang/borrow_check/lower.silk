@@ -23,10 +23,13 @@ import lang.borrow_check.cfg {
   elapsedNs,
 }
 import lang.borrow_check.loans { solveBorrowCfgWithTiming }
+import lang.layout { isInlineClosureEnv, isInlineEffectEnv }
 import lang.stmt {
   DropPlan,
   NO_LABEL,
   NO_STMT,
+  OverwriteDropEntry,
+  OverwriteDropKind,
   StmtKind,
   TypedBody,
 }
@@ -56,6 +59,7 @@ import lang.typed_tree {
   TypedDecl,
   UnaryOpKind,
 }
+import semantic.ctarget { CTarget }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -537,80 +541,6 @@ fn isAnyCheckedRefOrSliceOrDyn(types: &TypeArena, ty: TypeId) -> bool {
   }
 }
 
-/// Conservative byte-size upper bound for inline 8-byte `move` closure env detection (matching
-/// `LowerSsa.isInlineClosureEnv`: returns `<= 8` only when all fields are scalars/ptrs/refs
-/// fitting in 8 bytes).
-fn estimateInlineEnvBytes(types: &TypeArena, ty: TypeId, depth: u32) -> u64 {
-  if (!ty.isValid() || depth > 4) {
-    return 1024
-  }
-  var u = stripTypeWrappers(types, ty)
-  if (!u.isValid()) {
-    return 1024
-  }
-  var n = types.node(u)
-  match n.kind {
-    TypeKind.Pointer | TypeKind.Ref => {
-      return 8
-    },
-    TypeKind.Scalar => {
-      return 8
-    },
-    TypeKind.Tag => {
-      if (!n.tag.isValid()) {
-        return 1024
-      }
-      var tr = types.tagRecord(n.tag)
-      if (
-        tr.isDynFatPtr
-        || tr.isSliceFatPtr
-        || tr.isClosureFatPtr
-        || tr.isEffectVal
-        || tr.isTaggedEnum
-      ) {
-        return 16
-      }
-      if (tr.kind == TagKind.Enum) {
-        return 4
-      }
-      if (tr.kind == TagKind.Struct) {
-        var fields = tr.fields.asSlice()
-        if (fields.len == 0) {
-          return 0
-        }
-        if (fields.len > 1) {
-          return 16
-        }
-        return estimateInlineEnvBytes(types, fields[0].ty, depth + 1)
-      }
-      return 1024
-    },
-    _ => {
-      return 1024
-    },
-  }
-}
-
-/// Mirrors `LowerSsa.isInlineClosureEnv`: `true` iff every capture is `byValue && !isMutated`,
-/// `!types.hasDrop(lam.envTy)`, and the packed env fits inline in one 8-byte pointer word.
-fn isInlineMoveClosureEnv(lam: &LambdaRecord, types: &TypeArena) -> bool {
-  var caps = lam.captures.asSlice()
-  if (caps.len == 0 || !lam.envTy.isValid()) {
-    return false
-  }
-  var ci: usize = 0
-  while (ci < caps.len) {
-    if (!caps[ci].byValue || caps[ci].isMutated) {
-      return false
-    }
-    ci = ci + 1
-  }
-  if (types.hasDrop(lam.envTy)) {
-    return false
-  }
-  return estimateInlineEnvBytes(types, lam.envTy, 0) <= 8
-}
-
 fn isRawPointerType(types: &TypeArena, ty: TypeId) -> bool {
   var u = stripTypeWrappers(types, ty)
   return u.isValid() && types.node(u).kind == TypeKind.Pointer
@@ -750,6 +680,19 @@ pub fn isTrivialTypedBody(body: &TypedBody, types: &TypeArena, strictUnsafe: boo
 // =================================================================================================
 // 2. BodyCfgLowerer State & Scope / Label Helpers
 // =================================================================================================
+/// Whether the place `exprId` is a capture or a part of one.
+fn isCapturePlace(exprId: u32, body: &TypedBody) -> bool {
+  var cur = exprId
+  while (cur != NO_EXPR) {
+    const ex = body.typed.exprRef(cur)
+    if (ex.kind == ExprKind.CaptureRef) { return true }
+    if (ex.kind != ExprKind.MemberAccess && ex.kind != ExprKind.Subscript && ex.kind != ExprKind.BrandWrap
+      && (ex.kind != ExprKind.UnaryOp || ex.unaryOp != UnaryOpKind.Deref)) { return false }
+    cur = ex.lhs
+  }
+  return false
+}
+
 struct ActiveDropInfo {
   count: u32,
   lastPlace: u32,
@@ -787,6 +730,7 @@ owned struct BodyCfgLowerer {
   alloc: AllocRef,
   cfg: BorrowCfg,
   strictUnsafe: bool,
+  target: CTarget,
   curBlock: u32,
   terminated: bool,
   scopeLocals: Vec<u32>,
@@ -798,6 +742,12 @@ owned struct BodyCfgLowerer {
   gotos: Vec<GotoSite>,
   synthLocals: Vec<SynthLocalMap>,
   pureSigIdx: u32,
+  /// The type that a `return` of this body gives.
+  returnTy: TypeId,
+  /// The body of a closure or an effect. It reaches the locals of `body` only as captures.
+  nested: bool,
+  /// Assignments to owned captures. A capture has no place but always holds a value.
+  captureWrites: Vec<u32>,
 }
 
 fn collectCalleeMutMask(fnNode: &TypeNode, types: &TypeArena) -> u64 {
@@ -1066,7 +1016,7 @@ fn collectCalleeProjectedFieldEdges(
 }
 
 impl BodyCfgLowerer {
-  fn make(a: AllocRef, strictUnsafe: bool) -> Result<BodyCfgLowerer, AllocError> {
+  fn make(a: AllocRef, target: &CTarget, strictUnsafe: bool, returnTy: TypeId, nested: bool) -> Result<BodyCfgLowerer, AllocError> {
     var cfg = BorrowCfg.make(a)
     var entry = try cfg.newBlock()
     cfg.entryBlock = entry
@@ -1078,6 +1028,7 @@ impl BodyCfgLowerer {
       .alloc = a,
       .cfg = cfg,
       .strictUnsafe = strictUnsafe,
+      .target = *target,
       .curBlock = entry,
       .terminated = false,
       .scopeLocals = Vec<u32>.new(a),
@@ -1088,6 +1039,9 @@ impl BodyCfgLowerer {
       .gotos = Vec<GotoSite>.new(a),
       .synthLocals = Vec<SynthLocalMap>.new(a),
       .pureSigIdx = pureSig,
+      .returnTy = returnTy,
+      .nested = nested,
+      .captureWrites = Vec<u32>.new(a),
     }
     )
   }
@@ -1240,10 +1194,8 @@ impl BodyCfgLowerer {
       return .Ok(NO_PLACE)
     }
     if ((declId & 0x80000000u32) == 0) {
-      if (@cast<usize>(declId) < body.localDecls.len()) {
-        return .Ok(declId)
-      }
-      return .Ok(NO_PLACE)
+      const known = !self.nested && @cast<usize>(declId) < body.localDecls.len()
+      return .Ok(known ? declId : NO_PLACE)
     }
     {
       var sm = self.synthLocals.asSlice()
@@ -2113,6 +2065,8 @@ impl BodyCfgLowerer {
               _ = try self.cfg.emitAssignOrigin(self.curBlock, lhsP, rhsP, ex.span)
             }
           }
+        } else if (!self.terminated && types.hasDrop(ex.ty) && isCapturePlace(ex.lhs, body)) {
+          try self.captureWrites.push(exprId)
         }
         return .Ok(lhsP)
       },
@@ -2634,7 +2588,7 @@ impl BodyCfgLowerer {
     var capTemps = Vec<u32>.new(self.alloc)
     var held = Vec<u32>.new(self.alloc)
     _ = try self.lowerCaptureList(caps, true, ex.span, body, types, &mut capTemps, &mut held)
-    var inlineEnv = isInlineMoveClosureEnv(lam, types)
+    const inlineEnv = try isInlineClosureEnv(self.alloc, lam, types, &self.target)
     var hasEnv = self.strictUnsafe && !dp.asFnPtr && caps.len > 0 && !inlineEnv
     const env = hasEnv && types.hasDrop(lam.envTy) ? try self.addEnvironment(held.asSlice(), ex.span) : NO_PLACE
     var dstTmp = try self.makeTempPlace(true)
@@ -2786,9 +2740,7 @@ impl BodyCfgLowerer {
           }
           ai = ai + 1
         }
-        var inlineEff = th.envTy.isValid()
-        && !types.hasDrop(th.envTy)
-        && estimateInlineEnvBytes(types, th.envTy, 0) <= 8
+        const inlineEff = try isInlineEffectEnv(self.alloc, th, types, &self.target)
         hasEnv = self.strictUnsafe && th.argCount > 0 && !inlineEff
       },
       EffectThunkKind.Block => {
@@ -2802,10 +2754,7 @@ impl BodyCfgLowerer {
           &mut opsPlaces,
           &mut held
         )
-        var inlineBlk = allByValClean
-          && th.envTy.isValid()
-        && !types.hasDrop(th.envTy)
-        && estimateInlineEnvBytes(types, th.envTy, 0) <= 8
+        const inlineBlk = allByValClean && try isInlineEffectEnv(self.alloc, th, types, &self.target)
         hasEnv = self.strictUnsafe && caps.len > 0 && !inlineBlk
       },
     }
@@ -3501,7 +3450,7 @@ impl BodyCfgLowerer {
     }
     if (!self.terminated) {
       var retSlot: u32 = NO_PLACE
-      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, body.returnTy, self.strictUnsafe, 0)) {
+      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, self.returnTy, self.strictUnsafe, 0)) {
         var rt = try self.makeTempPlace(true)
         _ = try self.cfg.emitAssignOrigin(self.curBlock, rt, rv, nd.span)
         retSlot = rt
@@ -3947,7 +3896,7 @@ impl BodyCfgLowerer {
     }
     if (!self.terminated) {
       var retSlot: u32 = NO_PLACE
-      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, body.returnTy, self.strictUnsafe, 0)) {
+      if (rv != NO_PLACE && typeNeedsBorrowCheck(types, self.returnTy, self.strictUnsafe, 0)) {
         var rt = try self.makeTempPlace(true)
         _ = try self.cfg.emitAssignOrigin(self.curBlock, rt, rv, st.span)
         retSlot = rt
@@ -4036,6 +3985,123 @@ impl BodyCfgLowerer {
   }
 }
 
+impl BodyCfgLowerer {
+  /// Sets the parameters that a returned borrow may come from (`V0075` `LifetimeMismatch`).
+  fn limitReturn(self: &mut Self, fnTy: TypeId, types: &TypeArena) {
+    const fnU = stripTypeWrappers(types, fnTy)
+    if (!fnU.isValid() || types.node(fnU).kind != TypeKind.Function) { return }
+    const bsig: TypeBorrowSig = types.node(fnU).borrowSig
+    if (
+      bsig.hasRefParamOrReturn
+      && (
+      bsig.retSlotCount > 0
+      || types.isRef(self.returnTy)
+      || hasExplicitLifetimeApp(types, self.returnTy)
+      || isAnyCheckedRefOrSliceOrDyn(types, self.returnTy)
+      )
+    ) {
+      self.cfg.allowedReturnParamMask = bsig.returnOriginMask
+    }
+  }
+
+  /// Gives the parameter in `pid` its value and the loan it brings from the caller.
+  fn enterParam(self: &mut Self, pid: u32, ty: TypeId, index: u32, span: Span, types: &TypeArena) -> Result<bool, AllocError> {
+    const canHold = typeNeedsBorrowCheck(types, ty, self.strictUnsafe, 0)
+    _ = try self.cfg.emitInit(self.curBlock, pid, span)
+    // A parameter with only `'static` lifetimes borrows from no caller scope: it gets no
+    // parameter origin, so it may be returned or stored under any lifetime. Call sites
+    // enforce the bound on the argument (`staticArgMask`). An invariant position keeps
+    // its origin: a `'static` slot cannot be returned as a shorter one.
+    // Moving a by-value handle into an owned enum variant does not
+    // borrow the parameter for the lifetime of a different variant.
+    if (canHold && index < 64
+      && !(typeIsStaticOnlyBorrow(types, ty) && staticBorrowIsCovariant(types, ty, 0))
+      && (effectiveIsCopy(types, ty, self.strictUnsafe) || self.cfg.allowedReturnParamMask == ~0u64
+      || needsTracking(types, ty, true, 0, true))) {
+      _ = try self.cfg.emitParamOrigin(self.curBlock, pid, @cast<u16>(index), span)
+      if (!needsTracking(types, ty, true, 0, true)) {
+        self.cfg.borrowlessParamMask = self.cfg.borrowlessParamMask | bit64(index)
+      }
+    }
+    if (canHold && types.hasDrop(ty)) { try self.scopeLocals.push(pid) }
+    return .Ok(true)
+  }
+
+  /// Declares the parameter `declId` of a closure or an effect.
+  fn addNestedParam(self: &mut Self, declId: u32, ty: TypeId, index: u32, span: Span, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
+    const pid = try self.resolveLocalPlace(declId, ty, body, types)
+    if (pid == NO_PLACE) { return .Ok(true) }
+    const mask = refFieldMaskOf(types, ty)
+    if (mask != 0) { self.cfg.setPartialFieldMask(pid, mask) }
+    self.cfg.places.asMutSlice()[@cast<usize>(pid)].isParam = true
+    return self.enterParam(pid, ty, index, span, types)
+  }
+
+  /// Lowers the body of a closure or an effect, which returns the value of its tail.
+  fn lowerNestedBody(self: &mut Self, exprId: u32, node: u32, isBlock: bool, span: Span, body: &TypedBody, types: &TypeArena) -> Result<BorrowCfg, AllocError> {
+    const tail = isBlock ? try self.lowerStmtExprNode(node, body, types) : try self.lowerFullExpr(exprId, body, types)
+    if (!self.terminated) {
+      var slot = NO_PLACE
+      if (tail != NO_PLACE && typeNeedsBorrowCheck(types, self.returnTy, self.strictUnsafe, 0)) {
+        slot = try self.makeTempPlace(true)
+        _ = try self.cfg.emitAssignOrigin(self.curBlock, slot, tail, span)
+      }
+      _ = try self.emitUnwindToDepth(0, span)
+      _ = try self.cfg.emitReturn(self.curBlock, slot, span)
+    }
+    return .Ok(replace<BorrowCfg>(&mut self.cfg, BorrowCfg.make(self.alloc)))
+  }
+}
+
+/// Checks one closure or effect body and adds its findings and drops to `res`.
+fn checkNested(lowerer: &mut BodyCfgLowerer, cfg: &mut BorrowCfg, res: &mut BorrowCheckResult) -> Result<bool, AllocError> {
+  const part = try solveBorrowCfgWithTiming(lowerer.alloc, cfg, false)
+  try res.findings.pushSlice(part.findings.asSlice())
+  try res.dropPlan.addNested(&part.dropPlan)
+  const writes = lowerer.captureWrites.asSlice()
+  for (var i: usize = 0; i < writes.len; i++) {
+    res.dropPlan.hasAnyDrops = true
+    try res.dropPlan.overwriteDrops.push(OverwriteDropEntry {
+      .exprId = writes[i], .targetPlace = NO_PLACE, .localId = NO_DECL, .kind = OverwriteDropKind.StaticDrop,
+    })
+  }
+  return .Ok(true)
+}
+
+/// Checks the bodies of the closures and `effect` blocks of `body`, each on its own.
+fn checkNestedBodies(
+  a: AllocRef, body: &TypedBody, types: &TypeArena, target: &CTarget, strictUnsafe: bool, res: &mut BorrowCheckResult,
+) -> Result<bool, AllocError> {
+  const lambdas = body.typed.lambdas.asSlice()
+  for (var i: usize = 0; i < lambdas.len; i++) {
+    const lam = &lambdas[i]
+    var lowerer = try BodyCfgLowerer.make(a, target, strictUnsafe, lam.retTy, true)
+    lowerer.limitReturn(lam.logicalFnTy, types)
+    _ = try lowerer.pushScope()
+    const params = lam.params.asSlice()
+    for (var k: usize = 0; k < params.len; k++) {
+      try lowerer.addNestedParam(params[k].declId, params[k].ty, @cast<u32>(k), params[k].span, body, types)
+    }
+    var cfg = try lowerer.lowerNestedBody(lam.bodyExprId, lam.bodyStmtNode, lam.hasBlockBody, lam.span, body, types)
+    try checkNested(&mut lowerer, &mut cfg, res)
+  }
+  const thunks = body.typed.effectThunks.asSlice()
+  for (var i: usize = 0; i < thunks.len; i++) {
+    const th = &thunks[i]
+    if (th.kind != EffectThunkKind.Block) { continue }
+    var lowerer = try BodyCfgLowerer.make(a, target, strictUnsafe, th.resTy, true)
+    _ = try lowerer.pushScope()
+    const services = th.services.asSlice()
+    const ids = th.serviceParamDeclIds.asSlice()
+    for (var k: usize = 0; k < ids.len && k < services.len; k++) {
+      try lowerer.addNestedParam(ids[k], services[k], @cast<u32>(k), th.span, body, types)
+    }
+    var cfg = try lowerer.lowerNestedBody(th.bodyExprId, th.bodyStmtNode, th.hasBlockBody, th.span, body, types)
+    try checkNested(&mut lowerer, &mut cfg, res)
+  }
+  return .Ok(true)
+}
+
 // =================================================================================================
 // 8. Public CFG Build & Full Borrow-Check Entrypoints
 // =================================================================================================
@@ -4045,27 +4111,12 @@ pub fn buildCfgFromTypedBody(
   body: &TypedBody,
   unitDecls: &[TypedDecl],
   types: &TypeArena,
+  target: &CTarget,
   strictUnsafe: bool,
 ) -> Result<BorrowCfg, AllocError> {
   _ = unitDecls
-  var lowerer = try BodyCfgLowerer.make(a, strictUnsafe)
-  // Configure return-lifetime enforcement (`V0075` `LifetimeMismatch`) from function's `BorrowSigSummary`.
-  var fnU = stripTypeWrappers(types, body.funcTy)
-  if (fnU.isValid() && types.node(fnU).kind == TypeKind.Function) {
-    var fnNode = types.node(fnU)
-    var bsig: TypeBorrowSig = fnNode.borrowSig
-    if (
-      bsig.hasRefParamOrReturn
-      && (
-      bsig.retSlotCount > 0
-      || types.isRef(body.returnTy)
-      || hasExplicitLifetimeApp(types, body.returnTy)
-      || isAnyCheckedRefOrSliceOrDyn(types, body.returnTy)
-      )
-    ) {
-      lowerer.cfg.allowedReturnParamMask = bsig.returnOriginMask
-    }
-  }
+  var lowerer = try BodyCfgLowerer.make(a, target, strictUnsafe, body.returnTy, false)
+  lowerer.limitReturn(body.funcTy, types)
   _ = try lowerer.pushScope() // Scope depth 0 owns by-value `hasDrop` parameters!
   var locals = body.localDecls.asSlice()
   var li: usize = 0
@@ -4084,24 +4135,7 @@ pub fn buildCfgFromTypedBody(
       }
     }
     if (ld.isParam) {
-      _ = try lowerer.cfg.emitInit(lowerer.curBlock, pid, ld.span)
-      // A parameter with only `'static` lifetimes borrows from no caller scope: it gets no
-      // parameter origin, so it may be returned or stored under any lifetime. Call sites
-      // enforce the bound on the argument (`staticArgMask`). An invariant position keeps
-      // its origin: a `'static` slot cannot be returned as a shorter one.
-      // Moving a by-value handle into an owned enum variant does not
-      // borrow the parameter for the lifetime of a different variant.
-      if (canHold && ld.paramIndex < 64
-        && !(typeIsStaticOnlyBorrow(types, ld.ty) && staticBorrowIsCovariant(types, ld.ty, 0))
-        && (isCpy || lowerer.cfg.allowedReturnParamMask == ~0u64 || needsTracking(types, ld.ty, true, 0, true))) {
-        _ = try lowerer.cfg.emitParamOrigin(lowerer.curBlock, pid, @cast<u16>(ld.paramIndex), ld.span)
-        if (!needsTracking(types, ld.ty, true, 0, true)) {
-          lowerer.cfg.borrowlessParamMask = lowerer.cfg.borrowlessParamMask | bit64(@cast<u32>(ld.paramIndex))
-        }
-      }
-      if (hasDrp) {
-        try lowerer.scopeLocals.push(pid)
-      }
+      try lowerer.enterParam(pid, ld.ty, @cast<u32>(ld.paramIndex), ld.span, types)
     } else if (ld.isStaticLocal || ld.isExtern) {
       // Phase 0 `#227`: static/extern locals are initialized prior to body entry.
       _ = try lowerer.cfg.emitInit(lowerer.curBlock, pid, ld.span)
@@ -4207,6 +4241,7 @@ pub fn checkTypedBody(
   body: &TypedBody,
   unitDecls: &[TypedDecl],
   types: &TypeArena,
+  target: &CTarget,
   strictUnsafe: bool,
   traceEnabled: bool,
 ) -> Result<BorrowCheckResult, AllocError> {
@@ -4233,8 +4268,9 @@ pub fn checkTypedBody(
     }
     )
   }
-  var cfg = try buildCfgFromTypedBody(a, body, unitDecls, types, strictUnsafe)
+  var cfg = try buildCfgFromTypedBody(a, body, unitDecls, types, target, strictUnsafe)
   var res = try solveBorrowCfgWithTiming(a, &mut cfg, false)
+  _ = try checkNestedBodies(a, body, types, target, strictUnsafe, &mut res)
   if (!res.dropPlan.hasAnyDrops && ownsTemporaries(body, types)) { res.dropPlan.hasAnyDrops = true }
   if (traceEnabled) {
     var t1 = Instant.now()
