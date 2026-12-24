@@ -8,15 +8,20 @@
 import backend.bitcode as bitcode_mod
 import backend.bitcode { RuntimeDemand }
 import backend.dwarf_debug { DwarfUnit }
+import backend.llvm_native as llvm_native
 import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
 import backend.ssa_inline { InlineCandidate }
 import driver.elf_input as elf_input
+import driver.elf_link as elf_link
+import driver.elf_link { EarlierReferences }
 import backend.x86_object { RelocationKind as XReloc }
 import backend.x86_frame as x86_frame
 import c.body_cache { BodyCacheStore }
 import c.compile_unit as CU
 import c.compile_unit { CompiledUnit, UnitCodegenConfig }
+import c.cross_inline
+import c.link_record
 import c.decl_cache as DC
 import c.depfile as Depfile
 import c.depfile { DepEntry }
@@ -36,7 +41,7 @@ import c.diag {
 import c.disk_cache { CommittedIndex, Key128, RetentionPolicy, StagedDiskRecords }
 import c.include_memo as Memo
 import c.llvm_codegen as LLVM
-import c.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
+import c.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions, ModuleRole }
 import c.loc as Loc
 import c.loc { PpDiag }
 import c.optimized_cache as OC
@@ -55,6 +60,7 @@ import c.options {
 import c.parser as Parser
 import c.parser { DeclSession, ParseUnitResult, ParserDiag }
 import c.persist_cache { CachedUnitFragment, LeafMode, PersistCache, UnitInputStats, makeNoOpBuildKey }
+import c.pragma_state { visibilityTag }
 import c.predefs as Predefs
 import c.predefs { FeatureOverrideTable, PpFeatureFlags, PpMode }
 import c.preprocessor as PP
@@ -80,6 +86,7 @@ import driver.host_rename { publishExecutable }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
 import driver.native_link_input as NLI
+import driver.object_demand { neededByObjects }
 import driver.native_link_input { Linkage as NativeLinkage, NativeLinkInput }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget }
@@ -107,6 +114,7 @@ test import std.testing {
   tempDir,
   testAlloc,
 }
+test import std.text { findStr }
 import std.thread { JoinHandle, spawnWithStack }
 
 const USIZE_MAX: usize = ~0usize
@@ -278,6 +286,9 @@ fn featuresFromOptions(opts: &CcOptions) -> PpFeatureFlags {
     .noVla = opts.noVla,
     .fpContract = fpc,
     .fenvAccess = opts.fenvAccess,
+    .visibility = opts.visibility,
+    .commonSymbols = opts.commonSymbols,
+    .wrapSigned = opts.wrapSigned,
   }
   return flags
 }
@@ -1622,13 +1633,18 @@ fn isDarwinUmbrellaLib(name: &[u8]) -> bool {
   return sameBytes(name, l0) || sameBytes(name, l1) || sameBytes(name, l2) || sameBytes(name, l3) || sameBytes(name, l4) || sameBytes(name, l5)
 }
 
+fn isLinuxTarget(target: &CTarget) -> bool {
+  return target.id() == TargetId.X8664UnknownLinuxGnu || target.id() == TargetId.Aarch64UnknownLinuxGnu
+}
+
 fn buildNativeLinkInputs(
   a: AllocRef,
   opts: &CcOptions,
   nativeFiles: &[ByteBuf],
   workingDir: &[u8],
-  isDarwin: bool,
+  target: &CTarget,
 ) -> Result<Vec<NativeLinkInput>, AllocError> {
+  const isDarwin := target.id() == TargetId.Aarch64AppleDarwin || target.id() == TargetId.X8664AppleDarwin
   out := Vec<NativeLinkInput>.new(a)
   libDirs := opts.linkDirs.asSlice()
   di: usize = 0
@@ -1636,6 +1652,11 @@ fn buildNativeLinkInputs(
     absDir := try resolveAgainst(a, workingDir, libDirs[di].asBytes())
     try out.push(NativeLinkInput.SearchPath { .path = absDir })
     di = di + 1
+  }
+  if (isLinuxTarget(target)) {
+    try NLI.addWords(a, opts.linkWords.asSlice(), nativeFiles, &mut out)
+    try NLI.addRunPaths(a, opts.linkerArgs.asSlice(), &mut out)
+    return .Ok(out)
   }
   dotA: &[u8] = ".a"
   ni: usize = 0
@@ -1660,11 +1681,13 @@ fn buildNativeLinkInputs(
         .weak = false,
         .needed = false,
         .entry = try ByteBuf.fromSlice(a, ln),
+        .asNeeded = false,
       })
     }
     li = li + 1
   }
   lArgs := opts.linkerArgs.asSlice()
+  try NLI.addRunPaths(a, lArgs, &mut out)
   fwFlag: &[u8] = "-framework"
   fi: usize = 0
   while (fi + 1 < lArgs.len) {
@@ -1757,150 +1780,6 @@ fn linksObjects(inputs: &[NativeLinkInput]) -> bool {
   return false
 }
 
-// Maps pure-C runtime helper names to demand bits matching `bitcode.scanRuntimeDemand` bits 0..3:
-// bit 0 (1): rt_atomic.c, bit 1 (2): rt_decimal.c, bit 2 (4): rt_float.c, bit 3 (8): rt_int.c.
-fn cRuntimeDemandBit(name: &[u8]) -> u8 {
-  if (name.len < 4 || name[0] != '_' || name[1] != '_') {
-    return 0
-  }
-  c2 := name[2]
-  if (c2 == 'a') {
-    a0: &[u8] = "__atomic_load"
-    a1: &[u8] = "__atomic_store"
-    a2: &[u8] = "__atomic_exchange"
-    a3: &[u8] = "__atomic_compare_exchange"
-    a4: &[u8] = "__atomic_is_lock_free"
-    if (sameBytes(name, a0) || sameBytes(name, a1) || sameBytes(name, a2) || sameBytes(name, a3) || sameBytes(name, a4)) {
-      return 1
-    }
-    f0: &[u8] = "__addtf3"
-    f1: &[u8] = "__addxf3"
-    if (sameBytes(name, f0) || sameBytes(name, f1)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'b') {
-    b0: &[u8] = "__bid_addsd3"
-    b1: &[u8] = "__bid_adddd3"
-    b2: &[u8] = "__bid_addtd3"
-    b3: &[u8] = "__bid_subsd3"
-    b4: &[u8] = "__bid_subdd3"
-    b5: &[u8] = "__bid_subtd3"
-    b6: &[u8] = "__bid_mulsd3"
-    b7: &[u8] = "__bid_muldd3"
-    b8: &[u8] = "__bid_multd3"
-    b9: &[u8] = "__bid_eqdd2"
-    b10: &[u8] = "__bid_fixdddi"
-    if (
-      sameBytes(name, b0) || sameBytes(name, b1) || sameBytes(name, b2)
-      || sameBytes(name, b3) || sameBytes(name, b4) || sameBytes(name, b5)
-      || sameBytes(name, b6) || sameBytes(name, b7) || sameBytes(name, b8)
-      || sameBytes(name, b9) || sameBytes(name, b10)
-    ) {
-      return 2
-    }
-    return 0
-  }
-  if (c2 == 'd') {
-    d0: &[u8] = "__divxc3"
-    d1: &[u8] = "__divtf3"
-    d2: &[u8] = "__divxf3"
-    if (sameBytes(name, d0) || sameBytes(name, d1) || sameBytes(name, d2)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'e') {
-    e0: &[u8] = "__extendhfsf2"
-    e1: &[u8] = "__extendsftf2"
-    e2: &[u8] = "__eqxf2"
-    e3: &[u8] = "__extendsfxf2"
-    e4: &[u8] = "__extenddfxf2"
-    if (sameBytes(name, e0) || sameBytes(name, e1) || sameBytes(name, e2) || sameBytes(name, e3) || sameBytes(name, e4)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'f') {
-    f0: &[u8] = "__floatdixf"
-    f1: &[u8] = "__fixxfdi"
-    if (sameBytes(name, f0) || sameBytes(name, f1)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'g') {
-    g0: &[u8] = "__gtxf2"
-    g1: &[u8] = "__gexf2"
-    if (sameBytes(name, g0) || sameBytes(name, g1)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'l') {
-    l0: &[u8] = "__ltxf2"
-    l1: &[u8] = "__lexf2"
-    if (sameBytes(name, l0) || sameBytes(name, l1)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'm') {
-    m0: &[u8] = "__muldc3"
-    m1: &[u8] = "__mulsc3"
-    m2: &[u8] = "__multf3"
-    m3: &[u8] = "__mulxf3"
-    if (sameBytes(name, m0) || sameBytes(name, m1) || sameBytes(name, m2) || sameBytes(name, m3)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 'n') {
-    n0: &[u8] = "__nexf2"
-    if (sameBytes(name, n0)) {
-      return 4
-    }
-    return 0
-  }
-  if (c2 == 's') {
-    sd: &[u8] = "__silk_bid_set_rounding"
-    if (sameBytes(name, sd)) {
-      return 2
-    }
-    sf0: &[u8] = "__subtf3"
-    sf1: &[u8] = "__subxf3"
-    if (sameBytes(name, sf0) || sameBytes(name, sf1)) {
-      return 4
-    }
-    si0: &[u8] = "__silk_bitint_mul"
-    si1: &[u8] = "__silk_bitint_shl"
-    si2: &[u8] = "__silk_bitint_lshr"
-    si3: &[u8] = "__silk_bitint_ashr"
-    si4: &[u8] = "__silk_bitint_udivmod"
-    si5: &[u8] = "__silk_bitint_sdivmod"
-    if (
-      sameBytes(name, si0) || sameBytes(name, si1) || sameBytes(name, si2)
-      || sameBytes(name, si3) || sameBytes(name, si4) || sameBytes(name, si5)
-    ) {
-      return 8
-    }
-    return 0
-  }
-  if (c2 == 't') {
-    t0: &[u8] = "__truncsfhf2"
-    t1: &[u8] = "__truncdfhf2"
-    t2: &[u8] = "__trunctfdf2"
-    t3: &[u8] = "__truncxfsf2"
-    t4: &[u8] = "__truncxfdf2"
-    if (sameBytes(name, t0) || sameBytes(name, t1) || sameBytes(name, t2) || sameBytes(name, t3) || sameBytes(name, t4)) {
-      return 4
-    }
-    return 0
-  }
-  return 0
-}
-
 fn scanSsaUnitRuntimeDemand(fns: &[LoweredFunction]) -> RuntimeDemand {
   neededMask: u8 = 0
   definedMask: u8 = 0
@@ -1908,7 +1787,7 @@ fn scanSsaUnitRuntimeDemand(fns: &[LoweredFunction]) -> RuntimeDemand {
   while (fi < fns.len) {
     f := &fns[fi].function
     if (fns[fi].exported.len() > 0) {
-      defBit := cRuntimeDemandBit(f.name())
+      defBit := bitcode_mod.runtimeDemandBit(f.name())
       if (defBit != 0) {
         definedMask = definedMask | defBit
       }
@@ -1916,7 +1795,7 @@ fn scanSsaUnitRuntimeDemand(fns: &[LoweredFunction]) -> RuntimeDemand {
     count := f.symbolCount()
     si: usize = 0
     while (si < count) {
-      refBit := cRuntimeDemandBit(f.symbolName(si))
+      refBit := bitcode_mod.runtimeDemandBit(f.symbolName(si))
       if (refBit != 0) {
         neededMask = neededMask | refBit
       }
@@ -1951,10 +1830,15 @@ fn llvmUnitsDefineMain(units: &[CompiledUnit], cachedBitcodes: &[ByteBuf]) -> bo
   ui: usize = 0
   while (ui < units.len) {
     if (ui < cachedBitcodes.len && cachedBitcodes[ui].len() > 0) {
-      if (bitcode_mod.definesFunction(cachedBitcodes[ui].asBytes(), mainSym)) {
+      if (bitcode_mod.definesFunction(cachedBitcodes[ui].asBytes(), mainSym)
+        || bitcode_mod.definesAlias(cachedBitcodes[ui].asBytes(), mainSym)) {
         return true
       }
     } else {
+      const aliases := units[ui].opt.aliasNames.asSlice()
+      for (ai: usize = 0; ai < aliases.len; ai++) {
+        if (sameBytes(aliases[ai].asBytes(), mainSym)) { return true }
+      }
       fns := units[ui].opt.llvmFunctions.asSlice()
       fi: usize = 0
       while (fi < fns.len) {
@@ -2010,6 +1894,59 @@ fn hasLinkerArg(args: &[ByteBuf], needle: &[u8]) -> bool {
     i = i + 1
   }
   return false
+}
+
+/// How the linker's error for a symbol with two strong definitions starts.
+fn repeatedPrefix() -> &'static [u8] { return "multiple definition of `" }
+
+fn hasPrefix(text: &[u8], prefix: &[u8]) -> bool {
+  return text.len >= prefix.len && sameBytes(text[0..prefix.len], prefix)
+}
+
+/// Appends a link error. The linker takes the compiled sources as one unit, `<silk>`: names the
+/// source that holds the symbol instead.
+fn pushLinkError(out: &mut ByteBuf, detail: &[u8], owners: &CU.DefinitionOwners, sources: &[ByteBuf]) -> Result<bool, AllocError> {
+  const prefix := repeatedPrefix()
+  const unit: &[u8] = "<silk>"
+  if (!hasPrefix(detail, prefix)) { return out.pushBytes(detail) }
+  end := prefix.len
+  while (end < detail.len && detail[end] != '`') { end++ }
+  source := unit
+  if let .Some(owner) = owners.find(detail[prefix.len..end]) {
+    if (owner < sources.len) { source = sources[owner].asBytes() }
+  }
+  try out.pushBytes(detail[0..end])
+  while (end < detail.len) {
+    if (hasPrefix(detail[end..], unit)) {
+      try out.pushBytes(source)
+      end += unit.len
+    } else {
+      try out.push(detail[end])
+      end++
+    }
+  }
+  return .Ok(true)
+}
+
+/// Appends the error for a symbol two sources define. Returns whether there is one.
+fn reportRepeated(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  repeated: &Option<CU.RepeatedDefinition>,
+  sources: &[ByteBuf],
+) -> Result<bool, AllocError> {
+  if let .Some(both) = repeated {
+    // The runtime library's sources come after the program's.
+    const runtime: &[u8] = "the runtime library"
+    const first := both.first < sources.len ? sources[both.first].asBytes() : runtime
+    const second := both.second < sources.len ? sources[both.second].asBytes() : runtime
+    const text := try elf_link.repeatedMessage(a, both.name.asBytes(), first, second)
+    try out.pushStr("velc cc: link failed: ")
+    try out.pushBytes(text.asBytes())
+    try out.push('\n')
+    return .Ok(true)
+  }
+  return .Ok(false)
 }
 
 fn defaultObjectName<'a>(inputPath: &'a [u8]) -> &'a [u8] {
@@ -2096,11 +2033,11 @@ fn linkCrossTargetExecutable(
       },
     }
   } else if (tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64UnknownLinuxGnu) {
-    if (hostedLink && hasMain) {
+    if ((hostedLink && hasMain) || NLI.inputsHaveMode(userInputs, NLI.LinkMode.Shared)) {
       outcome = try TL.linkLinuxHostedExecutable(
         a,
         &tTools,
-        allSlice,
+        objSlice,
         userInputs,
         tid,
         gcSections,
@@ -2139,7 +2076,7 @@ fn emitLlvmFragments(
   prefixed: bool,
   mergeFiles: bool,
   lines: bool,
-  scaledIndices: bool,
+  fastSelection: bool,
   sjlj: &mut Vec<bool>,
 ) -> Result<Result<Vec<ByteBuf>, ByteBuf>, AllocError> {
   out := Vec<ByteBuf>.new(a)
@@ -2246,7 +2183,7 @@ fn emitLlvmFragments(
       }
       try prefix.push('_')
     }
-    match LLVM.emitUnitFragmentWithSymbols(a, fns, objs, units[ui].opt.weakSymbols.asSlice(), units[ui].opt.aliasNames.asSlice(), units[ui].opt.aliasTargets.asSlice(), target, prefix.asBytes(), name, scaledIndices, unitLines) {
+    match LLVM.emitUnitFragmentWithSymbols(a, fns, objs, units[ui].opt.weakSymbols.asSlice(), units[ui].opt.hiddenSymbols.asSlice(), units[ui].opt.protectedSymbols.asSlice(), units[ui].opt.keptSymbols.asSlice(), units[ui].opt.aliasNames.asSlice(), units[ui].opt.aliasTargets.asSlice(), target, prefix.asBytes(), name, fastSelection, unitLines) {
       .Ok(value) => { _ := try out.push(value) },
       .Err(err) => {
         if (err.isAlloc()) {
@@ -2313,6 +2250,56 @@ fn enableLeafLoads(opts: &CcOptions) -> bool {
     && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3)
 }
 
+/// Whether the linker may use its own small C library when a program needs no more than that. Debug
+/// builds keep libc, and so does a program that gives instructions to the linker.
+fn mayLeaveOutLibc(opts: &CcOptions) -> bool {
+  if (opts.debugLevel != 0 || opts.optLevel == CcOptLevel.O0 || opts.optLevel == CcOptLevel.Og) { return false }
+  const args := opts.linkerArgs.asSlice()
+  for (i: usize = 0; i < args.len; i++) {
+    const arg := args[i].asBytes()
+    if (!sameBytes(arg, "-Wl,--gc-sections") && !sameBytes(arg, "-Wl,--no-gc-sections")) { return false }
+  }
+  return true
+}
+
+// Objects at the start of a link that LLVM made here and that can be compiled again.
+owned struct LlvmObjects {
+  // Which input each one is, and the fragment it was made from.
+  inputs: Vec<usize>,
+  fragments: Vec<ByteBuf>,
+  roles: Vec<ModuleRole>,
+  level: CcOptLevel,
+}
+
+// Reads the leading objects of `inputs` for as long as their options are the same.
+fn llvmObjects(a: AllocRef, inputs: &[NativeLinkInput]) -> Result<LlvmObjects, AllocError> {
+  out: LlvmObjects = { .inputs = Vec<usize>.new(a), .fragments = Vec<ByteBuf>.new(a), .roles = Vec<ModuleRole>.new(a), .level = CcOptLevel.O2 }
+  options := ByteBuf.new(a)
+  for (i: usize = 0; i < inputs.len; i++) {
+    if (Type.isVariant(&inputs[i], .SearchPath) || Type.isVariant(&inputs[i], .RPath)) { continue }
+    if (!Type.isVariant(&inputs[i], .Object)) { break }
+    const object := &Type.payload(&inputs[i], .Object)
+    bytes := ByteBuf.new(a)
+    if let .Some(found) = try readFileBytes(a, object.path.asBytes()) { bytes = found }
+    const parts := match link_record.unpackFragment(elf_input.attached(bytes.asBytes())) {
+      .Some(v) => v,
+      .None => { continue },
+    }
+    if (options.isEmpty()) {
+      try options.pushBytes(parts.options)
+      if (parts.options[parts.options.len - 8] == 3) { out.level = CcOptLevel.O3 }
+    }
+    if (!sameBytes(options.asBytes(), parts.options)) { continue }
+    try out.inputs.push(i)
+    try out.fragments.push(try ByteBuf.fromSlice(a, parts.fragment))
+    try out.roles.push(parts.optimized.len == 0 ? ModuleRole.Whole : ModuleRole.Joined {
+      .optimized = try ByteBuf.fromSlice(a, parts.optimized), .join = ByteBuf.new(a), .part = 0,
+      .parts = llvm_native.partsFor(parts.optimized.len),
+    })
+  }
+  return .Ok(out)
+}
+
 fn runLlvmBackend<'a>(
   a: AllocRef,
   build: LlvmBuild<'a>,
@@ -2344,6 +2331,7 @@ fn runLlvmBackend<'a>(
     rtNames: [4]&[u8] = { r0, r1, r2, r3 }
     rtBits: [4]u8 = { 1, 2, 4, 8 }
     demand := scanLlvmUnitsRuntimeDemand(units.asSlice(), build.cachedBitcodes)
+    demand.neededMask |= try neededByObjects(a, build.nativeLinkInputs)
     noForced: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
     rti: usize = 0
     while (rti < 4) {
@@ -2430,6 +2418,15 @@ fn runLlvmBackend<'a>(
       anySjlj = true
     }
     sji = sji + 1
+  }
+
+  // Each unit's strong definitions, before any units become one object.
+  repeated: Option<CU.RepeatedDefinition> = .None
+  const checksNames := isLink && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && !LLVM.isWasm(target)
+  const noUnits := units.asSlice()[0..0]
+  const owners := try CU.definitionOwners(a, noUnits, fragSlice[0..(checksNames ? fragSlice.len : 0usize)], &mut repeated)
+  if (try reportRepeated(a, &mut errOut, &repeated, build.inputs)) {
+    return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
   }
 
   // `--differential`: rebuild every source unit with caches disabled and require identical bitcode.
@@ -2521,6 +2518,52 @@ fn runLlvmBackend<'a>(
     .wasmSjlj = anySjlj,
   }
   nativeActive := try LLVM.nativeBackendActive(a, target, probeOpts)
+  // Calls between files can be inlined when nothing but this link decides what the program holds.
+  const joins := isLink && target.id() == TargetId.X8664UnknownLinuxGnu && !opts.differential && enableLeafLoads(opts)
+    && !NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Shared) && !NLI.allowsRepeated(opts.linkerArgs.asSlice())
+  const importing := joins && fragSlice.len > 1
+  earlier := EarlierReferences.none(a)
+  if (importing) {
+    for (i: usize = 0; i < build.nativeLinkInputs.len; i++) {
+      if (Type.isVariant(&build.nativeLinkInputs[i], .StaticArchive) || Type.isVariant(&build.nativeLinkInputs[i], .Library)) {
+        earlier.names = try bitcode_mod.namedElsewhere(a, fragSlice)
+        break
+      }
+    }
+    _ := try bitcode_mod.importAcrossFiles(a, fragSlice, false)
+  }
+  rebuilt: LlvmObjects = { .inputs = Vec<usize>.new(a), .fragments = Vec<ByteBuf>.new(a), .roles = Vec<ModuleRole>.new(a), .level = CcOptLevel.O2 }
+  if (joins && sourceCount == 0 && nativeActive) {
+    found := try llvmObjects(a, build.nativeLinkInputs)
+    made := try bitcode_mod.importAcrossFiles(a, found.fragments.asMutSlice(), true)
+    rebuilt.level = found.level
+    for (k: usize = 0; k < made.changed.len(); k++) {
+      if (!made.changed.asSlice()[k]) { continue }
+      jobs := 1usize
+      if let .Joined { optimized: _, join, part: _, parts } = &mut found.roles.asMutSlice()[k] {
+        *join = replace(&mut made.joins.asMutSlice()[k], ByteBuf.new(a))
+        jobs = *parts
+      }
+      for (job: usize = 0; job < jobs; job++) {
+        role := try found.roles.asSlice()[k].copy(a)
+        if let .Joined { optimized: _, join: _, part, parts: _ } = &mut role { *part = job }
+        try rebuilt.roles.push(role)
+        try rebuilt.inputs.push(found.inputs.asSlice()[k])
+        try rebuilt.fragments.push(try ByteBuf.fromSlice(a, found.fragments.asSlice()[k].asBytes()))
+      }
+    }
+  }
+  // What the link needs to do the same with this object.
+  forLink := Vec<ByteBuf>.new(a)
+  for (k: usize = 0; !isLink && k < fragSlice.len; k++) {
+    kept := ByteBuf.new(a)
+    if (enableLeafLoads(opts) && target.id() == TargetId.X8664UnknownLinuxGnu) {
+      kept = try link_record.packFragment(a, build.modeHash, build.unitCfg.x86Features, CU.ssaOptLevel(opts.optLevel), fragSlice[k].asBytes())
+    }
+    try forLink.push(kept)
+  }
+  // Joining modules at the link is as good as compiling them from the start at this level only.
+  const shareable := opts.optLevel == CcOptLevel.O2
   workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
   jobs := Vec<ModuleCompileJob>.new(a)
   if (fullLto) {
@@ -2567,9 +2610,10 @@ fn runLlvmBackend<'a>(
         .fragments = merged,
         .debug = debug,
         .options = mo,
+        .role = ModuleRole.Whole,
       })
     }
-  } else if (isLink && !fullLto && !thinLto && !lines && fragSlice.len > 1 && !anySjlj && !nativeActive) {
+  } else if (!importing && isLink && !fullLto && !thinLto && !lines && fragSlice.len > 1 && !anySjlj && !nativeActive) {
     dirtyCount: usize = 0
     totalBytes: usize = 0
     k: usize = 0
@@ -2618,6 +2662,7 @@ fn runLlvmBackend<'a>(
         .fragments = dirtyMerged,
         .debug = ByteBuf.new(a),
         .options = mo,
+        .role = ModuleRole.Whole,
       })
     }
     revBuckets := Vec<ByteBuf>.new(a)
@@ -2635,6 +2680,7 @@ fn runLlvmBackend<'a>(
               .fragments = bFrag,
               .debug = ByteBuf.new(a),
               .options = mo,
+              .role = ModuleRole.Whole,
             })
           }
         },
@@ -2674,6 +2720,7 @@ fn runLlvmBackend<'a>(
         .fragments = replace(&mut fragSlice[k], ByteBuf.new(a)),
         .debug = debug,
         .options = mo,
+        .role = shareable && k < forLink.len() && !forLink.asSlice()[k].isEmpty() ? ModuleRole.Shareable : ModuleRole.Whole,
       })
       k = k + 1
     }
@@ -2687,6 +2734,7 @@ fn runLlvmBackend<'a>(
       objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
     }
   }
+  const madeDir := objectsDir.isEmpty() && sourceCount == 0 && Type.isVariant(&opts.cacheDir, .None) && !fs.exists(a, cacheDir.asStr())
   objects := match LLVM.compileModulesWithNative(
     a,
     build.tools,
@@ -2709,6 +2757,52 @@ fn runLlvmBackend<'a>(
   }
   objSlice := objects.asSlice()
   devNull: &[u8] = "/dev/null"
+
+  // The same inputs with the objects that took something in compiled again.
+  joined := Vec<NativeLinkInput>.new(a)
+  if (rebuilt.inputs.len() != 0) {
+    again := Vec<ModuleCompileJob>.new(a)
+    for (k: usize = 0; k < rebuilt.fragments.len(); k++) {
+      mo: ModuleOptions = { .optLevel = rebuilt.level, .lto = CcLto.None, .wasmSjlj = false }
+      try again.push(ModuleCompileJob {
+        .fragments = replace(&mut rebuilt.fragments.asMutSlice()[k], ByteBuf.new(a)),
+        .debug = ByteBuf.new(a),
+        .options = mo,
+        .role = replace(&mut rebuilt.roles.asMutSlice()[k], ModuleRole.Whole),
+      })
+    }
+    match LLVM.compileModulesWithNative(
+      a,
+      build.tools,
+      again.asSlice(),
+      target,
+      objectsDir.isEmpty() ? cacheDir.asStr() : objectsDir.asStr(),
+      workerCount,
+      .Some(true)
+    ) {
+      .Ok(made) => {
+        next := 0usize
+        for (i: usize = 0; i < build.nativeLinkInputs.len; i++) {
+          if (next < made.len() && rebuilt.inputs.asSlice()[next] == i) {
+            const old := &Type.payload(&build.nativeLinkInputs[i], .Object)
+            try earlier.files.push(try ByteBuf.fromSlice(a, old.path.asBytes()))
+            // A large file is in several parts.
+            while (next < made.len() && rebuilt.inputs.asSlice()[next] == i) {
+              try joined.push(NativeLinkInput.Object {
+                .path = try ByteBuf.fromSlice(a, made.asSlice()[next].asBytes()),
+                .memberName = try ByteBuf.fromSlice(a, old.memberName.asBytes()),
+              })
+              next += 1
+            }
+          } else {
+            try joined.push(try NLI.copy(a, &build.nativeLinkInputs[i]))
+          }
+        }
+      },
+      // The objects are complete without this.
+      .Err(err) => { if (err.isAlloc()) { return .Err(.OutOfMemory) } },
+    }
+  }
 
   if (!isLink) {
     // `-c`: copy each source unit's object to its output name.
@@ -2736,6 +2830,13 @@ fn runLlvmBackend<'a>(
             return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
           },
         }
+        if (ci < forLink.len() && !forLink.asSlice()[ci].isEmpty()) {
+          const optimized := try llvm_native.takeModule(a, &mut objBytes)
+          try forLink.asMutSlice()[ci].pushBytes(optimized.asBytes())
+        }
+        const known := ci < forLink.len() && !forLink.asSlice()[ci].isEmpty()
+          && (try elf_input.attach(a, &mut objBytes, forLink.asSlice()[ci].asBytes()))
+        if (known && units.asSlice()[ci].opt.leafMode == LeafMode.Disabled) { _ := try elf_input.markAttached(&mut objBytes) }
         if (enableLeafLoads(opts) && units.asSlice()[ci].opt.leafMode != LeafMode.Disabled) {
           _ := try elf_input.markLeafLoads(&mut objBytes, units.asSlice()[ci].opt.leafMode == LeafMode.Caller)
         }
@@ -2754,21 +2855,26 @@ fn runLlvmBackend<'a>(
   if (thinLto) {
     extra := Vec<ByteBuf>.new(a)
     if (NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())) { try extra.push(try ByteBuf.fromStr(a, "-Wl,--gc-sections")) }
-    dirs := opts.linkDirs.asSlice()
-    di: usize = 0
-    while (di < dirs.len) {
-      arg := try ByteBuf.fromStr(a, "-L")
-      try arg.pushBytes(dirs[di].asBytes())
-      try extra.push(arg)
-      di = di + 1
-    }
-    libs := opts.linkLibs.asSlice()
-    li: usize = 0
-    while (li < libs.len) {
-      arg := try ByteBuf.fromStr(a, "-l")
-      try arg.pushBytes(libs[li].asBytes())
-      try extra.push(arg)
-      li = li + 1
+    if (isLinuxTarget(target)) {
+      args := try NLI.commandArguments(a, build.nativeLinkInputs, false)
+      try extra.append(&mut args)
+    } else {
+      dirs := opts.linkDirs.asSlice()
+      di: usize = 0
+      while (di < dirs.len) {
+        arg := try ByteBuf.fromStr(a, "-L")
+        try arg.pushBytes(dirs[di].asBytes())
+        try extra.push(arg)
+        di = di + 1
+      }
+      libs := opts.linkLibs.asSlice()
+      li: usize = 0
+      while (li < libs.len) {
+        arg := try ByteBuf.fromStr(a, "-l")
+        try arg.pushBytes(libs[li].asBytes())
+        try extra.push(arg)
+        li = li + 1
+      }
     }
     return match LLVM.thinLink(
       a,
@@ -2799,10 +2905,19 @@ fn runLlvmBackend<'a>(
   || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag)
 
   // In-process native ELF64 link on Linux x86-64; report the original error before any retry.
-  if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink) {
-    linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+  const isShared := NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Shared)
+  if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink && !isShared) {
+    linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, joined.isEmpty() ? build.nativeLinkInputs : joined.asSlice())
     noSilkUnits := Vec<CompiledUnit>.new(a)
-    match CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())) {
+    linked := CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()), earlier)
+    if (!joined.isEmpty() && Type.isVariant(&linked, .Err)) {
+      // Link what was asked for, so that the message names the objects that were given.
+      linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+      linked = CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()), EarlierReferences.none(a))
+    }
+    // Nobody asked for the objects this link made for itself.
+    if (madeDir && rebuilt.inputs.len() != 0) { _ := fs.removeDirAll(a, cacheDir.asStr()) }
+    match linked {
       .Ok(exeBytes) => {
         if (!sameBytes(outPath.asBytes(), devNull)) {
           if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
@@ -2817,6 +2932,31 @@ fn runLlvmBackend<'a>(
       .Err(err) => {
         if (err.isAlloc()) {
           return .Err(.OutOfMemory)
+        }
+        // The other linker has no libc to put into the program.
+        if (NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Static)) {
+          try errOut.pushStr("velc cc: link failed: ")
+          try errOut.pushBytes(err.asBytes())
+          try errOut.push('\n')
+          return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
+        }
+        const detail := err.asBytes()
+        if (hasPrefix(detail, repeatedPrefix())) {
+          // Another linker would find the same. An object made from sources has a name of its own.
+          named := ByteBuf.new(a)
+          at: usize = 0
+          while (at < detail.len) {
+            step := 0usize
+            for (oi: usize = 0; oi < objSlice.len; oi++) {
+              if (hasPrefix(detail[at..], objSlice[oi].asBytes())) { step = objSlice[oi].len() }
+            }
+            try named.pushBytes(step > 0 ? "<silk>" : detail[at..at + 1])
+            at += step > 0 ? step : 1usize
+          }
+          try errOut.pushStr("velc cc: link failed: ")
+          try pushLinkError(&mut errOut, named.asBytes(), &owners, build.inputs)
+          try errOut.push('\n')
+          return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
         }
         try errOut.pushStr("vel cc: in-process ELF link failed: ")
         try errOut.pushBytes(err.asBytes())
@@ -3077,12 +3217,12 @@ fn computeUnitFlagsHash(
   direct: bool,
 ) -> ContentHash {
   stream := ContentHash.stream()
-  tag: &[u8] = "cc-unit-flags-v29"
+  tag: &[u8] = "cc-unit-flags-v33"
   stream.append(tag)
   if (direct) { stream.appendStr(OC.nativeRevision()) }
-  if (enableLeafLoads(opts)) { stream.appendStr("c-elf-leaf-loads-v3") }
+  if (enableLeafLoads(opts)) { stream.appendStr("c-elf-leaf-loads-v5") }
   if (CU.ssaOptLevel(opts.optLevel).isSpeed()) { stream.appendStr("static-copy-expansion-v1") }
-  if (!direct && opts.optLevel == CcOptLevel.O0) { stream.appendStr("llvm-scaled-index-v1") }
+  if (!direct && opts.optLevel == CcOptLevel.O0) { stream.appendStr("llvm-fast-selection-v2") }
   if (!direct && CU.ssaOptLevel(opts.optLevel) == Level.O0) { stream.appendStr("llvm-fp-local-v1") }
   if (!direct && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3)) {
     stream.appendStr("llvm-state-inline-v2")
@@ -3103,7 +3243,7 @@ fn computeUnitFlagsHash(
     i = i + 1
   }
   feats := featuresFromOptions(opts)
-  featBits: u8 = 0
+  featBits: u32 = 0
   if (feats.decimalFloat) { featBits = featBits | 1 }
   if (feats.analyzable) { featBits = featBits | 2 }
   if (feats.noAtomics) { featBits = featBits | 4 }
@@ -3111,7 +3251,10 @@ fn computeUnitFlagsHash(
   if (feats.noComplex) { featBits = featBits | 16 }
   if (feats.noVla) { featBits = featBits | 32 }
   if (feats.fenvAccess) { featBits = featBits | 64 }
-  stream.appendByte(featBits)
+  if (feats.commonSymbols) { featBits = featBits | 128 }
+  if (feats.wrapSigned) { featBits = featBits | 256 }
+  stream.appendWord(@cast<u64>(featBits), 4)
+  stream.appendByte(visibilityTag(feats.visibility))
   stream.appendByte(feats.fpContract)
   stream.appendByte(opts.debugLevel)
   if (direct && opts.debugLevel > 0) { stream.appendStr("dwarf-lines-v2") }
@@ -3207,6 +3350,7 @@ unsafe impl Send for CWorkerBatchSpec {}
 /// Transferable compilation result for one C translation unit from a worker thread.
 owned struct CWorkerUnitResult {
   leafMode: LeafMode,
+  linkRecord: ByteBuf,
   index: usize,
   ok: bool,
   isTimeDependent: bool,
@@ -3310,6 +3454,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
     if (unitHasErrors) {
       try out.push(CWorkerUnitResult {
         .leafMode = leafMode,
+        .linkRecord = ByteBuf.new(wa),
         .index = uIdx,
         .ok = false,
         .isTimeDependent = unit.isTimeDependent,
@@ -3368,6 +3513,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
       if (!emitOk) {
         try out.push(CWorkerUnitResult {
           .leafMode = leafMode,
+          .linkRecord = ByteBuf.new(wa),
           .index = uIdx,
           .ok = false,
           .isTimeDependent = unit.isTimeDependent,
@@ -3387,6 +3533,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
         : Vec<ByteBuf>.new(wa)
         try out.push(CWorkerUnitResult {
           .leafMode = leafMode,
+          .linkRecord = ByteBuf.new(wa),
           .index = uIdx,
           .ok = true,
           .isTimeDependent = unit.isTimeDependent,
@@ -3419,6 +3566,7 @@ fn runCWorkerBatchCore(wa: AllocRef, spec: &CWorkerBatchSpec) -> Result<CWorkerR
       locSymsOut := replace<Vec<ByteBuf>>(&mut compiled.localSymbols, Vec<ByteBuf>.new(wa))
       try out.push(CWorkerUnitResult {
         .leafMode = leafMode,
+        .linkRecord = replace<ByteBuf>(&mut compiled.opt.linkRecord, ByteBuf.new(wa)),
         .index = uIdx,
         .ok = true,
         .isTimeDependent = unit.isTimeDependent,
@@ -3565,6 +3713,7 @@ fn hydrateCachedUnitHit(
     hit.localSymbols.asSlice()
   )
   cu.opt.leafMode = hit.leafMode
+  cu.opt.linkRecord = try ByteBuf.fromSlice(a, hit.linkRecord.asBytes())
   if (useLlvm) {
     hlf := hit.llvmFiles.asSlice()
     lfi: usize = 0
@@ -3864,6 +4013,7 @@ fn compileUnitsParallelInto(
                         wr.encodedDwarf.asBytes(),
                         wr.encodedLlvm.asBytes(),
                         wr.leafMode,
+                        wr.linkRecord.asBytes(),
                         wr.llvmFiles.asSlice(),
                         wr.localSymbols.asSlice(),
                         wr.errOut.asBytes()
@@ -3902,6 +4052,15 @@ fn compileUnitsParallelInto(
                       },
                     }
                     cu.opt.leafMode = wr.leafMode
+                    if (!wr.linkRecord.isEmpty()) {
+                      cu.opt.linkRecord = match ByteBuf.fromSlice(a, wr.linkRecord.asBytes()) {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                          parOom = true
+                          break
+                        },
+                      }
+                    }
                     if (useLlvm) {
                       wlf := wr.llvmFiles.asSlice()
                       lfi: usize = 0
@@ -4097,6 +4256,7 @@ fn compileUnitsSerialInto(
               emptySl,
               encLlvm.asBytes(),
               compiled.opt.leafMode,
+              compiled.opt.linkRecord.asBytes(),
               compiled.opt.llvmFiles.asSlice(),
               noOuts,
               unitErr.asBytes()
@@ -4131,6 +4291,7 @@ fn compileUnitsSerialInto(
             encDwarf.asBytes(),
             emptySl,
             compiled.opt.leafMode,
+            compiled.opt.linkRecord.asBytes(),
             noOuts,
             compiled.localSymbols.asSlice(),
             unitErr.asBytes()
@@ -4149,6 +4310,130 @@ fn compileUnitsSerialInto(
     uIdx = uIdx + 1
   }
   return .Ok(true)
+}
+
+// Adds the files behind `-l` and `-L` to what a link was made from.
+fn watchLibraries(
+  a: AllocRef,
+  opts: &CcOptions,
+  target: &CTarget,
+  inputs: &[NativeLinkInput],
+  watched: &mut CU.LocalNames,
+) -> Result<bool, AllocError> {
+  if (opts.action != CcAction.Link || target.id() != TargetId.X8664UnknownLinuxGnu) { return .Ok(true) }
+  // The link has worked with them, so there is no other error.
+  files := match CU.elfLinkFiles(a, inputs) { .Ok(v) => v, .Err(_) => { return .Err(AllocError.OutOfMemory) } }
+  for (i: usize = 0; i < files.len(); i++) { try watched.add(a, files.asSlice()[i].asBytes()) }
+  return .Ok(true)
+}
+
+fn unitFromObject(a: AllocRef, path: &[u8]) -> Result<Option<CompiledUnit>, AllocError> {
+  bytes := ByteBuf.new(a)
+  if let .Some(found) = try readFileBytes(a, path) { bytes = found }
+  if let .Some(parts) = try link_record.unpack(a, elf_input.attached(bytes.asBytes())) {
+    unit := try CU.compiledUnitFromEncoded(a, "", parts.code, "", parts.locals.asSlice())
+    unit.opt.leafMode = elf_input.permitsLeafLoads(bytes.asBytes(), false) ? LeafMode.Full
+      : (elf_input.permitsLeafLoads(bytes.asBytes(), true) ? LeafMode.Caller : LeafMode.Disabled)
+    unit.opt.linkRecord = try ByteBuf.fromSlice(a, parts.record)
+    return .Ok(.Some(unit))
+  }
+  return .Ok(.None)
+}
+
+// Appends the units that the leading objects of `inputs` were made from to `units`, and copies the
+// other inputs to `rest`. Stops at the first object without one and at the first library, so that
+// everything keeps its place in the link.
+fn unitsFromObjects(
+  a: AllocRef,
+  inputs: &[NativeLinkInput],
+  units: &mut Vec<CompiledUnit>,
+  rest: &mut Vec<NativeLinkInput>,
+) -> Result<bool, AllocError> {
+  open := true
+  for (i: usize = 0; i < inputs.len; i++) {
+    if (Type.isVariant(&inputs[i], .Object) && open) {
+      const object := &Type.payload(&inputs[i], .Object)
+      if let .Some(unit) = try unitFromObject(a, object.path.asBytes()) {
+        try units.push(unit)
+        continue
+      }
+      open = false
+    } else if (!Type.isVariant(&inputs[i], .SearchPath) && !Type.isVariant(&inputs[i], .RPath)) {
+      open = false
+    }
+    try rest.push(try NLI.copy(a, &inputs[i]))
+  }
+  return .Ok(true)
+}
+
+// A unit as it was before the link took it apart.
+owned struct KeptUnit {
+  code: ByteBuf,
+  locals: Vec<ByteBuf>,
+  leafMode: LeafMode,
+}
+
+/// Links `units` and `inputs` for x86-64 Linux, inlining between files when the options allow it.
+/// Objects this compiler wrote become units again for that.
+fn linkInlined(
+  a: AllocRef,
+  opts: &CcOptions,
+  units: &mut Vec<CompiledUnit>,
+  inputs: &[NativeLinkInput],
+  includeStart: bool,
+  persist: &mut PersistCache,
+) -> Result<Result<ByteBuf, CU.CompileUnitError>, AllocError> {
+  const own := units.len()
+  const repeats := NLI.allowsRepeated(opts.linkerArgs.asSlice())
+  const collect := NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())
+  const loads := enableLeafLoads(opts)
+  rest := Vec<NativeLinkInput>.new(a)
+  kept := Vec<KeptUnit>.new(a)
+  earlier := EarlierReferences.none(a)
+  if (loads && !repeats) {
+    _ := try unitsFromObjects(a, inputs, units, &mut rest)
+    if (units.len() > own) {
+      // Only the linker reports what two objects define, and it does not look for that in units.
+      noOuts: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
+      repeated: Option<CU.RepeatedDefinition> = .None
+      _ := try CU.definitionOwners(a, units.asSlice(), noOuts, &mut repeated)
+      if (Type.isVariant(&repeated, .Some)) { units.truncate(own) }
+    }
+    for (i: usize = 0; units.len() > own && i < own; i++) {
+      const unit := &units.asSlice()[i]
+      locals := Vec<ByteBuf>.new(a)
+      for (k: usize = 0; k < unit.localSymbols.len(); k++) {
+        try locals.push(try ByteBuf.fromSlice(a, unit.localSymbols.asSlice()[k].asBytes()))
+      }
+      try kept.push(KeptUnit { .code = try unit.x86Fragment.encode(), .locals = locals, .leafMode = unit.opt.leafMode })
+    }
+    syncAlloc := makeWorkerAllocator()
+    syncRef := syncAlloc.syncAllocRef()
+    const workers: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
+    if (units.len() > 1) { earlier.needed = try CU.namedElsewhere(a, units.asSlice()) }
+    whole := true
+    others := units.len() > own ? rest.asSlice() : inputs
+    for (i: usize = 0; i < others.len; i++) { if (Type.isVariant(&others[i], .Object)) { whole = false } }
+    const changed := try cross_inline.inlineAcross(a, syncRef.asAllocRef(), units.asMutSlice(), persist, whole, workers)
+    if (changed == 0) {
+      units.truncate(own)
+      earlier.needed.clear()
+    }
+  }
+  const restored := units.len() > own
+  linked := CU.linkX86ElfWithLoads(a, units.asMutSlice(), restored ? rest.asSlice() : inputs, includeStart, loads, collect,
+    mayLeaveOutLibc(opts), repeats, earlier)
+  if (!restored || Type.isVariant(&linked, .Ok)) { return .Ok(linked) }
+  // Link what was asked for: an object may be allowed more than a unit, and the message should
+  // name the objects.
+  units.truncate(0)
+  for (i: usize = 0; i < own; i++) {
+    const before := &kept.asSlice()[i]
+    unit := try CU.compiledUnitFromEncoded(a, "", before.code.asBytes(), "", before.locals.asSlice())
+    unit.opt.leafMode = before.leafMode
+    try units.push(unit)
+  }
+  return .Ok(CU.linkX86ElfWithLoads(a, units.asMutSlice(), inputs, includeStart, loads, collect, mayLeaveOutLibc(opts), repeats, EarlierReferences.none(a)))
 }
 
 fn emitDirectCompileOutputs(
@@ -4182,6 +4467,11 @@ fn emitDirectCompileOutputs(
     cuMut := compiledUnits.asMutSlice()
     ci: usize = 0
     while (ci < cuMut.len) {
+      forLink := ByteBuf.new(a)
+      if (enableLeafLoads(opts) && !cuMut[ci].opt.linkRecord.isEmpty()) {
+        code := try cuMut[ci].x86Fragment.encode()
+        forLink = try link_record.pack(a, cuMut[ci].opt.linkRecord.asBytes(), code.asBytes(), cuMut[ci].localSymbols.asSlice())
+      }
       objBytes := match CU.packRelocatableObject(a, &mut cuMut[ci], resolvedTarget) {
         .Ok(v) => v,
         .Err(err) => {
@@ -4213,6 +4503,8 @@ fn emitDirectCompileOutputs(
         outPath = try joinPath(a, workingDir, fName.asBytes())
       }
       if (!sameBytes(outPath.asBytes(), devNull)) {
+        const known := !forLink.isEmpty() && (try elf_input.attach(a, &mut objBytes, forLink.asBytes()))
+        if (known && cuMut[ci].opt.leafMode == LeafMode.Disabled) { _ := try elf_input.markAttached(&mut objBytes) }
         if (enableLeafLoads(opts) && cuMut[ci].opt.leafMode != LeafMode.Disabled) {
           _ := try elf_input.markLeafLoads(&mut objBytes, cuMut[ci].opt.leafMode == LeafMode.Caller)
         }
@@ -4236,6 +4528,7 @@ fn emitDirectCompileOutputs(
   r2: &[u8] = "rt_float.c"
   r3: &[u8] = "rt_int.c"
   rtNames: [4]&[u8] = { r0, r1, r2, r3 }
+  const called := try neededByObjects(a, nativeLinkInputs)
   rti: usize = 0
   while (rti < 4) {
     needRt := false
@@ -4248,6 +4541,7 @@ fn emitDirectCompileOutputs(
     } else {
       needRt = CU.a64UnitsNeedIntRt(compiledUnits.asSlice())
     }
+    if ((called & (1u8 << @cast<u8>(rti))) != 0) { needRt = true }
     if (needRt) {
       optRt := try CU.findRuntimeSource(a, workingDir, rtNames[rti])
       if (Type.isVariant(&optRt, .None) && exeDir.len > 0) {
@@ -4306,6 +4600,12 @@ fn emitDirectCompileOutputs(
   noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
   || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag)
 
+  repeated: Option<CU.RepeatedDefinition> = .None
+  const toElf := resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu
+  const severalFiles := toElf && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && cuMut.len + nativeLinkInputs.len > 1usize
+  const owners := try CU.definitionOwners(a, cuMut[0..(severalFiles ? cuMut.len : 0usize)], noOuts, &mut repeated)
+  if (try reportRepeated(a, errOut, &repeated, inputsSlice)) { return .Ok(false) }
+
   if (!opts.differential && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.Aarch64AppleDarwin) {
     match CU.linkA64HostedExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, sdkRootBytes) {
       .Ok(_) => {},
@@ -4317,24 +4617,25 @@ fn emitDirectCompileOutputs(
         return .Ok(false)
       },
     }
-  } else if (!opts.differential && !withDebug && !NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
+  } else if (!opts.differential && !withDebug && !NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) && !NLI.allowsRepeated(opts.linkerArgs.asSlice()) && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
     match CU.linkX86ElfExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, hosted && !noStdLib) {
       .Ok(_) => {},
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
         try errOut.pushStr("velc cc: link failed: ")
-        try errOut.pushBytes(err.asBytes())
+        try pushLinkError(errOut, err.asBytes(), &owners, inputsSlice)
         try errOut.push('\n')
         return .Ok(false)
       },
     }
   } else if (resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
-    exeBytes := match CU.linkX86ElfWithLoads(a, cuMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())) {
+    linked := try linkInlined(a, opts, compiledUnits, nativeLinkInputs, hosted && !noStdLib, &mut session.sources.persist)
+    exeBytes := match linked {
       .Ok(v) => v,
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
         try errOut.pushStr("velc cc: link failed: ")
-        try errOut.pushBytes(err.asBytes())
+        try pushLinkError(errOut, err.asBytes(), &owners, inputsSlice)
         try errOut.push('\n')
         return .Ok(false)
       },
@@ -4407,7 +4708,8 @@ fn specializeLinks(
   for (i: usize = 0; i < n; i++) {
     try counts.push(0)
     const cu := &compiledUnits.asSlice()[i]
-    if (cu.x86Fragment.weakFunctions.len() != 0 || cu.x86Fragment.weakObjects.len() != 0) { return .Ok(false) }
+    if (cu.x86Fragment.weakFunctions.len() != 0 || cu.x86Fragment.weakObjects.len() != 0 || cu.x86Fragment.hidden.len() != 0
+      || cu.x86Fragment.protected.len() != 0) { return .Ok(false) }
     localIdx := try CU.renameIndex(a, cu.localSymbols.asSlice())
     const defs := cu.x86Fragment.functions.asSlice()
     for (k: usize = 0; k < defs.len; k++) {
@@ -4470,7 +4772,7 @@ fn specializeLinks(
   pair := Key128 { .high = 0, .low = 0 }
   if (cache) {
     h := ContentHash.stream()
-    h.append("cc-inline-pair-v1")
+    h.append("cc-inline-pair-v2")
     h.appendWord(keys[producer].high, 8)
     h.appendWord(keys[producer].low, 8)
     h.appendWord(keys[consumer].high, 8)
@@ -4480,6 +4782,8 @@ fn specializeLinks(
     if let .Some(hit) = try session.sources.persist.tryLoadUnitFragment(pair) {
       restored := try CU.compiledUnitFromEncoded(a, hit.encodedA64.asBytes(),
         hit.encodedX86.asBytes(), hit.encodedDwarf.asBytes(), hit.localSymbols.asSlice())
+      restored.opt.leafMode = hit.leafMode
+      restored.opt.linkRecord = try ByteBuf.fromSlice(a, hit.linkRecord.asBytes())
       _ := replace<CompiledUnit>(&mut compiledUnits.asMutSlice()[consumer], restored)
       return .Ok(true)
     }
@@ -4513,7 +4817,7 @@ fn specializeLinks(
         empty: &[u8] = ""
         none: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
         _ := try session.sources.persist.storeUnitFragment(pair, false, deps.asSlice(), empty, encoded.asBytes(),
-          empty, empty, false, none, compiled.localSymbols.asSlice(), empty)
+          empty, empty, compiled.opt.leafMode, compiled.opt.linkRecord.asBytes(), none, compiled.localSymbols.asSlice(), empty)
       }
       _ := replace<CompiledUnit>(&mut compiledUnits.asMutSlice()[uIdx], compiled)
     }
@@ -4542,6 +4846,7 @@ fn checkDirectDifferential(
   freshDecl := try DeclSession.make(a, true)
   freshDecl.features = featuresFromOptions(opts)
   freshBody := try BodyCacheStore.make(a, true)
+  freshBody.discardTemplates = unitCfg.enableInline
   freshUnits := Vec<CompiledUnit>.new(a)
   unstable := false
   fuIdx: usize = 0
@@ -4598,7 +4903,8 @@ fn checkDirectDifferential(
     nodefaultFlag: &[u8] = "-nodefaultlibs"
     noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
     || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag)
-    match CU.linkX86ElfWithLoads(a, fMut, nativeLinkInputs, hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice())) {
+    linked := try linkInlined(a, opts, &mut freshUnits, nativeLinkInputs, hosted && !noStdLib, &mut freshSession.sources.persist)
+    match linked {
       .Ok(fb) => { _ := try freshAllBytes.pushBytes(fb.asBytes()) },
       .Err(err) => {
         if (err.isAlloc()) { return .Err(.OutOfMemory) }
@@ -4636,7 +4942,16 @@ fn runCompileCommand(
   useLlvm := match opts.backend {
     CcBackend.Direct => false,
     CcBackend.Llvm => true,
-    CcBackend.Auto => !optLevel.isNone() || !directTarget,
+    CcBackend.Auto => !optLevel.isNone() || !directTarget || NLI.hasMode(opts.linkWords.asSlice(), NLI.LinkMode.Shared),
+  }
+  const canBeStatic := resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu && opts.lto != CcLto.Thin
+  const isLinuxLink := opts.action == CcAction.Link && isLinuxTarget(resolvedTarget)
+  const unsupported := isLinuxLink ? NLI.unsupportedMode(opts.linkWords.asSlice(), useLlvm, canBeStatic) : ""
+  if (unsupported.len > 0) {
+    err := try ByteBuf.fromStr(a, "velc cc: ")
+    try err.pushStr(unsupported)
+    try err.push('\n')
+    return .Ok(CcOutcome { .status = 2, .output = ByteBuf.new(a), .errors = err })
   }
   if (!useLlvm && !directTarget) {
     err := try ByteBuf.fromStr(
@@ -4710,7 +5025,8 @@ fn runCompileCommand(
   splitIdx: usize = 0
   while (splitIdx < rawAllInputs.len) {
     inp := rawAllInputs[splitIdx].asBytes()
-    if (opts.action == CcAction.Link && (endsWithBytes(inp, dotO) || endsWithBytes(inp, dotA))) {
+    const isLibrary := isLinuxTarget(resolvedTarget) && NLI.isSharedLibraryFile(inp)
+    if (opts.action == CcAction.Link && (endsWithBytes(inp, dotO) || endsWithBytes(inp, dotA) || isLibrary)) {
       try nativeObjInputs.push(try ByteBuf.fromSlice(a, inp))
     } else {
       try sourceInputs.push(try ByteBuf.fromSlice(a, inp))
@@ -4786,7 +5102,14 @@ fn runCompileCommand(
     flagsStream.appendStr("llvm-dwarf4")
   }
   if (opts.action == CcAction.Link) {
-    flagsStream.appendByte(NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()) ? 1 : 0)
+    lists: [3]&[ByteBuf] = { opts.linkerArgs.asSlice(), opts.linkDirs.asSlice(), opts.linkWords.asSlice() }
+    for (l: usize = 0; l < 3; l++) {
+      flagsStream.appendWord(@cast<u64>(lists[l].len), 8)
+      for (n: usize = 0; n < lists[l].len; n++) {
+        flagsStream.append(lists[l][n].asBytes())
+        flagsStream.appendByte(0)
+      }
+    }
   }
   libSliceForKey := opts.linkLibs.asSlice()
   lki: usize = 0
@@ -5043,7 +5366,7 @@ fn runCompileCommand(
       }
     }
   }
-  nativeLinkInputs := try buildNativeLinkInputs(a, opts, nativeObjInputs.asSlice(), workingDir, isDarwin)
+  nativeLinkInputs := try buildNativeLinkInputs(a, opts, nativeObjInputs.asSlice(), workingDir, resolvedTarget)
 
   if (useLlvm) {
     buildInfo: LlvmBuild = {
@@ -5096,6 +5419,7 @@ fn runCompileCommand(
           _ := try watched.add(a, natLoaded[wi].asBytes())
           wi = wi + 1
         }
+        try watchLibraries(a, opts, resolvedTarget, nativeLinkInputs.asSlice(), &mut watched)
         watchPaths := watched.take(a)
         _ := try session.sources.persist.recordNoOpBuild(
           noOpKey,
@@ -5163,6 +5487,7 @@ fn runCompileCommand(
         _ := try watched.add(a, natLoaded[wi].asBytes())
         wi = wi + 1
       }
+      try watchLibraries(a, opts, resolvedTarget, nativeLinkInputs.asSlice(), &mut watched)
       watchPaths := watched.take(a)
       _ := try session.sources.persist.recordNoOpBuild(
         noOpKey,
@@ -5651,9 +5976,10 @@ test "c.driver direct O2 a field read behind a call moves ahead of the checks it
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     a := testAlloc()
     td := expectOk(tempDir())
-    // The reader lives in the other file, so only the linker sees that it is one load.
+    // The reader lives in the other file, so only the linker sees that it is one load. A computed
+    // goto in `run` keeps it out of the inlining between files.
     runPath := expectOk(path_mod.join(a, td.path(), "run.c"))
-    _ := expectOk(fs.writeFile(a, runPath.asStr(), "typedef struct { unsigned kind; unsigned char pad[300]; unsigned short left; unsigned char hold, wait, more, slow, on; unsigned rate, taken, since, most, runs; } State;\nunsigned rate(State *);\nvoid run(State *s, _Bool force) {\n  unsigned r = rate(s);\n  _Bool forced = force;\nagain:;\n  unsigned short left = s->left;\n  if (force || left + s->since >= s->most || s->taken >= r || s->hold || s->wait || s->more\n      || (s->kind <= 5 && (s->slow || s->on))) force = 1;\n  if (!force) return;\n  while (left + s->since > s->most) {\n    if (s->since > s->most) break;\n    s->left = s->most - s->since;\n    if (s->left) {\n      left -= s->left;\n      run(s, 1);\n      if (!forced) { force = 0; s->left = left; goto again; }\n    } else s->since = 0;\n    s->left = left;\n  }\n  s->since += s->left;\n  s->taken = s->taken >= r ? s->taken - r : s->taken + 1;\n  s->left = 0;\n  s->runs++;\n}\n"))
+    _ := expectOk(fs.writeFile(a, runPath.asStr(), "typedef struct { unsigned kind; unsigned char pad[300]; unsigned short left; unsigned char hold, wait, more, slow, on; unsigned rate, taken, since, most, runs; } State;\nunsigned rate(State *);\nvoid run(State *s, _Bool force) {\n  static void *const ends[] = { &&end };\n  unsigned r = rate(s);\n  _Bool forced = force;\nagain:;\n  unsigned short left = s->left;\n  if (force || left + s->since >= s->most || s->taken >= r || s->hold || s->wait || s->more\n      || (s->kind <= 5 && (s->slow || s->on))) force = 1;\n  if (!force) return;\n  while (left + s->since > s->most) {\n    if (s->since > s->most) break;\n    s->left = s->most - s->since;\n    if (s->left) {\n      left -= s->left;\n      run(s, 1);\n      if (!forced) { force = 0; s->left = left; goto again; }\n    } else s->since = 0;\n    s->left = left;\n  }\n  s->since += s->left;\n  s->taken = s->taken >= r ? s->taken - r : s->taken + 1;\n  s->left = 0;\n  s->runs++;\n  goto *ends[0];\nend:;\n}\n"))
     mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
     _ := expectOk(fs.writeFile(a, mainPath.asStr(), "typedef struct { unsigned kind; unsigned char pad[300]; unsigned short left; unsigned char hold, wait, more, slow, on; unsigned rate, taken, since, most, runs; } State;\nvoid run(State *, _Bool);\nunsigned rate(State *s) { return s->rate; }\nint main(void) {\n  unsigned sum = 0;\n  for (unsigned i = 0; i < 1024; i++) {\n    State s = { .kind = i & 1 ? 5 : 6, .left = i / 128 * 3, .hold = i >> 1 & 1, .wait = (i & 12) == 12, .more = (i & 24) == 24, .slow = i >> 5 & 1,\n      .on = i >> 6 & 1, .rate = 4, .taken = i % 7, .since = i % 5, .most = 12 };\n    run(&s, i % 11 == 0);\n    sum = sum * 31 + s.runs * 7 + s.taken * 5 + s.since * 3 + s.left;\n  }\n  return sum != 2289265727u;\n}\n"))
     target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
@@ -5673,9 +5999,389 @@ test "c.driver direct O2 a field read behind a call moves ahead of the checks it
       image := expectOk(fs.readFile(a, bin.asStr()))
       moved := false
       for (at := 0usize; at + 11 <= image.len(); at++) {
-        if (sameBytes(image.asBytes()[at..at + 11], "\x0f\x1f\x44\x00\x00\x0f\x1f\x84\x00\x52\x47")) { moved = true }
+        if (sameBytes(image.asBytes()[at..at + 11], "\x0f\x1f\x44\x00\x00\x0f\x1f\x84\x00\x53\x47")) { moved = true }
       }
       expectTrue(moved)
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+  }
+}
+
+test "c.driver direct O2 a function marked noinline keeps its calls and leaves those of other files to the linker" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    // A computed goto keeps `main` out of the inlining between files.
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "struct s { int a, b; };\nint first(const struct s *);\nint second(const struct s *);\nint main(int count, char **names) {\n  struct s x = { count, 41 };\n  static void *const next[] = { &&skip, &&go };\n  goto *next[count == 1];\nskip: return 9;\ngo: return first(&x) + second(&x) - 41 - count;\n}\n"))
+    firstPath := expectOk(path_mod.join(a, td.path(), "first.c"))
+    _ := expectOk(fs.writeFile(a, firstPath.asStr(), "struct s { int a, b; };\nint first(const struct s *p) { return p->a; }\n"))
+    secondPath := expectOk(path_mod.join(a, td.path(), "second.c"))
+    _ := expectOk(fs.writeFile(a, secondPath.asStr(), "struct s { int b, a; };\n__attribute__((noinline)) int second(const struct s *p) { return p->a; }\n"))
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    both: [8]str = { "--backend=direct", "-O2", "--no-cache", "main.c", "first.c", "second.c", "-o", "both" }
+    args := makeArgVec(a, both[0..8])
+    expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+    bin := expectOk(path_mod.join(a, td.path(), "both"))
+    image := expectOk(fs.readFile(a, bin.asStr()))
+    const code := image.asBytes()
+    calls := 0usize
+    loads := 0usize
+    for (at := 0usize; at + 9 <= code.len; at++) {
+      if (!sameBytes(code[at + 5..at + 9], "\x0f\x1f\x40\x75")) { continue }
+      if (code[at] == 0xe8) { calls++ }
+      if (code[at] == 0x8b && code[at + 1] == 0x07) { loads++ }
+    }
+    expectEqual(calls, 1usize)
+    expectEqual(loads, 1usize)
+    cmd := Command.new(a, bin.asStr())
+    status := expectOk(cmd.status())
+    expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+  }
+}
+
+test "c.driver direct O2 inlines between files, from objects as well, and only what it may" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    // The files share names for private data and functions. One function is weak and replaced, one
+    // may not be inlined, and one is declared with another type than it has.
+    names: [3]str = { "defs.c", "strong.c", "main.c" }
+    texts: [3]str = {
+      "static int counter = 5; static const int squares[8] = {0,1,4,9,16,25,36,49}; static int twice(int x) { return x * 2 + counter; }\nint bump(int by) { counter += by; return counter; }\nint pick(int i) { return squares[i & 7]; }\nint deep(int x) { return twice(x) + twice(x + 1); }\n__attribute__((weak)) int chosen(void) { return 1; }\n__attribute__((noinline)) int kept(int x) { return x + 1; }\nconst char *label(int i) { static const char *const names[] = {\"zero\", \"one\", \"two\"}; return names[i % 3]; }\nint sort(int k) { switch (k) { case 0: return 7; case 1: return 1; case 2: return 12; case 3: return 99; case 4: return 5; case 5: return 31; default: return -1; } }\nlong narrow(long x) { return x * 3 + 0; }\nint once(void) { static int n; return ++n; }\n",
+      "int chosen(void) { return 2; }\n",
+      "static int counter = 100; static int twice(int x) { return x - counter; }\nint bump(int); int pick(int); int deep(int); int chosen(void); int kept(int); const char *label(int); int sort(int); int narrow(int); int once(void);\nint strcmp(const char *, const char *);\nint main(int count, char **names) {\n  int bad = 0; counter += count;\n  if (twice(201) != 100) bad |= 1;\n  if (bump(count) != 6 || bump(2) != 8) bad |= 2;\n  if (pick(count + 2) != 9) bad |= 4;\n  if (deep(count) != 2 * 1 + 8 + 4 + 8) bad |= 8;\n  if (chosen() != 2) bad |= 16;\n  if (kept(count) != 2) bad |= 32;\n  if (strcmp(label(count), \"one\") || strcmp(label(count + 1), \"two\")) bad |= 64;\n  int all = 0; for (int i = 0; i < 7; i++) all = all * 3 + sort(i);\n  if (all != ((((((7*3+1)*3+12)*3+99)*3+5)*3+31)*3-1)) bad |= 128;\n  if (narrow(count + 4) != 15) return 77;\n  if (once() + once() + once() != 6) return 78;\n  return bad;\n}\n",
+    }
+    for (i := 0usize; i < 3; i++) {
+      path := expectOk(path_mod.join(a, td.path(), names[i]))
+      _ := expectOk(fs.writeFile(a, path.asStr(), texts[i]))
+    }
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    apart: [6]str = { "--backend=direct", "-O2", "-c", "defs.c", "strong.c", "main.c" }
+    objects := makeArgVec(a, apart[..])
+    expectEqual(expectOk(runArgs(a, objects.asSlice(), target, td.path())).status, 0)
+    // The second time everything comes from the cache.
+    builds: [3][8]str = {
+      { "--backend=direct", "-O2", "defs.c", "strong.c", "main.c", "-o", "p0", "-w" },
+      { "--backend=direct", "-O2", "defs.o", "strong.o", "main.o", "-o", "p1", "-w" },
+      { "--backend=direct", "-O2", "defs.o", "strong.o", "main.o", "-o", "p2", "--no-cache" },
+    }
+    images := Vec<ByteBuf>.new(a)
+    for (i := 0usize; i < 4; i++) {
+      if (i == 3) {
+        // An object that something else wrote to is only linked.
+        path := expectOk(path_mod.join(a, td.path(), "defs.o"))
+        object := expectOk(fs.readFile(a, path.asStr()))
+        _ := expectOk(object.push(0))
+        _ := expectOk(fs.writeFile(a, path.asStr(), object.asStr()))
+      }
+      args := makeArgVec(a, builds[i == 3 ? 2 : i][..])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), builds[i == 3 ? 2 : i][6]))
+      _ := expectOk(images.push(expectOk(fs.readFile(a, bin.asStr()))))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+    expectTrue(sameBytes(images.asSlice()[0].asBytes(), images.asSlice()[1].asBytes()))
+    expectTrue(sameBytes(images.asSlice()[1].asBytes(), images.asSlice()[2].asBytes()))
+    expectTrue(!sameBytes(images.asSlice()[2].asBytes(), images.asSlice()[3].asBytes()))
+  }
+}
+
+test "c.driver direct O2 inlining between objects keeps what the linker checks and what it lets pass" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    names: [6]str = { "add.c", "twin.c", "strong.c", "main.c", "loose.c", "deep.c" }
+    texts: [6]str = {
+      "int add(int x) { return x + 1; }\nint twin(void) { return 1; }\nint large(int n) { volatile char p[60000]; p[n] = 1; p[0] = 3; return p[n] + p[0]; }\n",
+      "int twin(void) { return 2; }\n",
+      "int hook(void) { return 1; }\n",
+      "int add(int);\n__attribute__((weak)) int hook(void) { return 0; }\nint main(int count, char **names) { return add(count) * 10 + hook() - 21; }\n",
+      "int absent(void);\nint unused(void) { return absent(); }\n",
+      "int large(int);\nstatic int deep(int n) { if (n == 0) return large(3); return deep(n - 1) + 1; }\nint main(int count, char **names) { return deep(count * 9000) != 9004; }\n",
+    }
+    for (i := 0usize; i < 6; i++) {
+      path := expectOk(path_mod.join(a, td.path(), names[i]))
+      _ := expectOk(fs.writeFile(a, path.asStr(), texts[i]))
+    }
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    apart: [10]str = { "--backend=direct", "-O2", "--no-cache", "-c", "add.c", "twin.c", "main.c", "loose.c", "deep.c", "-w" }
+    objects := makeArgVec(a, apart[..])
+    expectEqual(expectOk(runArgs(a, objects.asSlice(), target, td.path())).status, 0)
+
+    // Two objects that define the same function.
+    both: [8]str = { "--backend=direct", "-O2", "--no-cache", "add.o", "twin.o", "main.o", "-o", "both" }
+    twice := makeArgVec(a, both[..])
+    refused := expectOk(runArgs(a, twice.asSlice(), target, td.path()))
+    expectTrue(refused.status != 0)
+    told := false
+    const message := refused.errors.asBytes()
+    const wanted: str = "multiple definition of `twin`"
+    for (at := 0usize; at + wanted.len <= message.len; at++) { told = told || sameBytes(message[at..at + wanted.len], wanted) }
+    expectTrue(told)
+
+    // An unused object may lack a definition, and then the source file still replaces the weak
+    // `hook`. A callee with a large frame stays out of a recursion.
+    builds: [2][9]str = {
+      { "--backend=direct", "-O2", "--no-cache", "strong.c", "main.o", "add.o", "loose.o", "-o", "p0" },
+      { "--backend=direct", "-O2", "--no-cache", "-w", "-w", "add.o", "deep.o", "-o", "p1" },
+    }
+    for (i := 0usize; i < 2; i++) {
+      args := makeArgVec(a, builds[i][..])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), builds[i][8]))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+
+    // The check of the cache builds the program a second time in the same way.
+    check: [8]str = { "--backend=direct", "-O2", "--differential", "strong.c", "main.c", "add.o", "-o", "p2" }
+    checked := makeArgVec(a, check[..])
+    expectEqual(expectOk(runArgs(a, checked.asSlice(), target, td.path())).status, 0)
+  }
+}
+
+test "c.driver LLVM O2 inlines between files, and every object keeps its one address" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    names: [2]str = { "lib.c", "use.c" }
+    texts: [2]str = {
+      "typedef int (*order)(const void *, const void *);\nstatic const int table[4] = { 7, 11, 13, 17 };\nstatic int hits;\nstatic int down(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }\nstatic int twice(int x) { return x * 2; }\nstatic int counted(void) { static int n; return ++n; }\nconst char *tag(void) { return \"tag\"; }\nint isTag(const char *p) { return p == tag(); }\nconst int *slot(int i) { return &table[i]; }\nint isSlot(const int *p, int i) { return p == &table[i]; }\nint look(int i) { return table[i & 3]; }\nint bump(void) { return ++hits; }\nint next(void) { return counted(); }\nint doubled(int x) { return twice(x) + 1; }\norder descending(void) { return down; }\nint isDescending(order f) { return f == down; }\nint stay(int x) { return x + 100; }\n__attribute__((weak)) int maybe(void) { return 1; }\nint callsMaybe(void) { return maybe(); }\nstatic __attribute__((noinline)) int scaled(int by, int left, int x) { return by * x; }\nint tripled(int x) { return scaled(3, x + 1, x); }\nstatic const int same[2] = { 6, 6 };\nint six(int i) { return same[i & 1]; }\nint printf(const char *, ...);\nstatic int step(int x) { return x + 1; }\nint limit(void) { return 9; }\nint busy(int *p, int n) {\n  int most = limit();\n  while (n) {\n    if (p[0] >= most) return p[1];\n    if (p[2] && n > 3) return -1;\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[1] += stay(p[0]); p[3] ^= step(n); printf(\"\"); p[4] += p[1] & p[3];\n    p[0] += 4; n--;\n  }\n  return 0;\n}\n#define MIX p[1] += p[0] ^ n; p[3] += p[1] >> 3; p[0] ^= p[3] * 5; p[1] -= p[3] & n;\nint total(int *p, int n) {\n  if (n <= 0) return 0;\n  MIX MIX MIX MIX MIX\n  p[4] = stay(n);\n  return (n & 1) + total(p, n - 1);\n}\nint other(void) __asm__(\"late.part.0\");\n__attribute__((noinline)) int other(void) { return 5; }\nint late(int *p, int n) {\n  if (n <= 0) return 0;\n  MIX MIX MIX MIX MIX\n  return stay(n) + other();\n}\n",
+      "typedef int (*order)(const void *, const void *);\nstatic const int table[4] = { 1, 2, 3, 4 };\nstatic int hits = 50;\nstatic int twice(int x) { return x * 200; }\nstatic int down(const void *a, const void *b) { return 0; }\nconst char *tag(void); int isTag(const char *); const int *slot(int); int isSlot(const int *, int); int look(int); int bump(void);\nint next(void); int doubled(int); order descending(void); int isDescending(order); __attribute__((noinline)) int stay(int); int callsMaybe(void); int busy(int *, int), total(int *, int), late(int *, int), tripled(int), six(int);\nint maybe(void) { return 2; }\nint main(void) {\n  if (!isTag(tag()) || !isSlot(slot(2), 2) || isSlot(table + 2, 2)) return 1;\n  if (!isDescending(descending()) || isDescending(down)) return 2;\n  if (look(2) != 13 || table[2] != 3 || doubled(4) != 9 || twice(4) != 800) return 3;\n  if (bump() != 1 || bump() != 2 || hits != 50 || next() != 1 || next() != 2) return 4;\n  int data[5] = { 1, 6, 0, 0, 0 };\n  if (busy(data, 0) != 0 || data[0] != 1 || busy(data, 5) != 1242 || data[0] != 9 || busy(data, 1) != 1242) return 6;\n  data[0] = data[2] = 1;\n  if (busy(data, 4) != -1 || data[0] != 1 || busy(data, 3) != 2478) return 7;\n  if (total(data, 1000000) != 500000 || late(data, 0) != 0 || late(data, 1) != 106) return 8;\n  if (tripled(5) != 15 || six(3) != 6) return 9;\n  return stay(1) != 101 || callsMaybe() != 2 ? 5 : 0;\n}\n",
+    }
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    for (i := 0usize; i < 2; i++) {
+      path := expectOk(path_mod.join(a, td.path(), names[i]))
+      _ := expectOk(fs.writeFile(a, path.asStr(), texts[i]))
+      given: [5]str = { "--backend=llvm", "-O2", "--no-cache", "-c", names[i] }
+      args := makeArgVec(a, given[0..5])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+    }
+    links: [2][2]str = { { "lib.o", "use.o" }, { "use.c", "lib.c" } }
+    for (i := 0usize; i < 2; i++) {
+      given: [7]str = { "--backend=llvm", "-O2", "--no-cache", links[i][0], links[i][1], "-o", "main" }
+      args := makeArgVec(a, given[0..7])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), "main"))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+      // `total` adds up a recursion too deep for the stack, and `late.part.0` is a function of the file.
+      // Something was inlined, or the constant would have kept its name.
+      program := ByteBuf.new(a)
+      if let .Some(found) = expectOk(readFileBytes(a, bin.asBytes())) { program = found }
+      const shared := findStr(program.asStr(), "__vel_shared_", 0)
+      expectTrue(Type.isVariant(&shared, .Some))
+      // The caller has the tests that `busy` starts with, and calls the rest where it is.
+      const rest := findStr(program.asStr(), "busy.part.0", 0)
+      expectTrue(Type.isVariant(&rest, .Some))
+    }
+  }
+}
+
+test "c.driver LLVM O2 compiles a large file in parts at the link" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    // All functions change `calls` and reach `count`. Only `last` has `own`. Nothing calls `early`, `late` and
+    // `never` once LLVM knows the length of the string, so that nobody has to define `missing`.
+    text := expectOk(ByteBuf.fromStr(a, "unsigned small(unsigned);\nunsigned long strlen(const char *);\nvoid missing(void);\nstatic __attribute__((noinline)) void early(void) { missing(); }\nstatic unsigned calls;\nstatic __attribute__((noinline)) unsigned count(unsigned x) { calls += x; return calls ^ x; }\n"))
+    table := expectOk(ByteBuf.fromStr(a, "static unsigned (*volatile all[])(unsigned *, int) = {"))
+    for (i: usize = 0; i < 160; i++) {
+      _ := expectOk(text.pushStr("static unsigned f"))
+      _ := expectOk(text.pushU64(@cast<u64>(i)))
+      _ := expectOk(text.pushStr("(unsigned *p, int n) {\n  for (int i = 0; i < n; i++) { p[i] += p[i + 1] * small(i); if (p[i] % 7 == 3) p[i + 1] ^= count(p[i] / 5); }\n  calls++;\n  return p[0] + "))
+      _ := expectOk(text.pushU64(@cast<u64>(i)))
+      _ := expectOk(text.pushStr(";\n}\n"))
+      _ := expectOk(table.push('f'))
+      _ := expectOk(table.pushU64(@cast<u64>(i)))
+      _ := expectOk(table.push(','))
+    }
+    _ := expectOk(text.pushBytes(table.asBytes()))
+    _ := expectOk(text.pushStr("};\nstatic __attribute__((noinline)) void late(int n) { missing(); if (n) early(); }\nunsigned last(void) { static unsigned own; own += 3; return own + small(own); }\nint main(void) {\n  unsigned p[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, sum = 0;\n  if (strlen(\"abc\") != 3) late(1);\n  for (int i = 0; i < 160; i++) sum = sum * 3 + all[i](p, 8);\n  return sum == 1623294584u && calls == 672562560u && last() == 10 && last() == 19 ? 0 : 1;\n}\n"))
+    names: [2]str = { "large.c", "small.c" }
+    texts: [2]str = { text.asStr(), "unsigned long strlen(const char *);\nvoid missing(void);\nunsigned small(unsigned x) { return x * 2 + 1; }\nstatic __attribute__((noinline)) void never(void) { missing(); }\nvoid other(void) { if (strlen(\"abc\") != 3) never(); }\n" }
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    for (i := 0usize; i < 2; i++) {
+      path := expectOk(path_mod.join(a, td.path(), names[i]))
+      _ := expectOk(fs.writeFile(a, path.asStr(), texts[i]))
+      given: [5]str = { "--backend=llvm", "-O2", "--no-cache", "-c", names[i] }
+      args := makeArgVec(a, given[0..5])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+    }
+    given: [7]str = { "--backend=llvm", "-O2", "--no-cache", "large.o", "small.o", "-o", "main" }
+    args := makeArgVec(a, given[0..7])
+    expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+    bin := expectOk(path_mod.join(a, td.path(), "main"))
+    cmd := Command.new(a, bin.asStr())
+    status := expectOk(cmd.status())
+    expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    program := ByteBuf.new(a)
+    if let .Some(found) = expectOk(readFileBytes(a, bin.asBytes())) { program = found }
+    const shared := findStr(program.asStr(), "__vel_part_0_", 0)
+    expectTrue(Type.isVariant(&shared, .Some))
+  }
+}
+
+test "c.driver inlining between files leaves names, archive members and missing symbols alone" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    names: [3]str = { "lib", "use", "member" }
+    texts: [3]str = {
+      "const int limit = 100;\nconst char name[] = \"lib\";\nint state;\nint member(void);\nextern int absent(void) __attribute__((weak));\nint flag(void) { return 0; }\nint fromMember(void) { return flag() ? member() : 3; }\nint isAbsent(void) { return absent == 0; }\nint read(void) { return limit; }\nconst char *text(void) { return name; }\nvoid set(int v) { state = v; }\nint step(int i) {\n  static const void *const go[] = { &&add, &&twice, &&stop };\n  int r = 1;\n  goto *go[i];\nadd: r += 5; goto *go[2];\ntwice: r *= 20;\nstop: return r;\n}\n",
+      "int read(void), isAbsent(void), step(int), flag(void), member(void);\nconst char *text(void);\nvoid set(int);\nextern int state;\nstatic const int limit[2] = { 3, 4 };\nstatic const char name[] = \"app\";\nint small(int x) { return flag() ? member() + x : 3; }\nint probe(int i) { set(42); return limit[i] + name[i]; }\nint main(void) {\n  if (probe(1) != 4 + 'p' || state != 42) return 1;\n  if (read() != 100 || text()[0] != 'l') return 2;\n  if (step(0) != 6 || step(1) != 20 || step(2) != 1) return 3;\n  return !isAbsent() || small(4) != 3 ? 4 : 0;\n}\n",
+      "int loaded = 7; int member(void) { return loaded; }\n",
+    }
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    backends: [2]str = { "--backend=llvm", "--backend=direct" }
+    for (b := 0usize; b < 2; b++) {
+      for (i := 0usize; i < 3; i++) {
+        path := expectOk(path_mod.join(a, td.path(), names[i]))
+        source := expectOk(ByteBuf.fromStr(a, path.asStr()))
+        _ := expectOk(source.pushStr(".c"))
+        _ := expectOk(fs.writeFile(a, source.asStr(), texts[i]))
+        given: [5]str = { backends[b], "-O2", "--no-cache", "-c", source.asStr() }
+        args := makeArgVec(a, given[0..5])
+        expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      }
+      // The only caller of `member` that stays is one that inlining removes.
+      objectPath := expectOk(path_mod.join(a, td.path(), "member.o"))
+      object := ByteBuf.new(a)
+      if let .Some(found) = expectOk(readFileBytes(a, objectPath.asBytes())) { object = found }
+      ar := expectOk(ByteBuf.fromStr(a, "!<arch>\n/               0           0     0     0       16        `\n"))
+      index: [8]u8 = { 0, 0, 0, 1, 0, 0, 0, 84 }
+      _ := expectOk(ar.pushBytes(index[0..8]))
+      _ := expectOk(ar.pushStr("member"))
+      _ := expectOk(ar.push(0))
+      _ := expectOk(ar.pushStr("\nmember.o/       0           0     0     644     "))
+      size := ByteBuf.new(a)
+      _ := expectOk(size.pushU64(@cast<u64>(object.len())))
+      while (size.len() < 10) { _ := expectOk(size.push(32)) }
+      _ := expectOk(ar.pushBytes(size.asBytes()))
+      _ := expectOk(ar.pushStr("`\n"))
+      _ := expectOk(ar.pushBytes(object.asBytes()))
+      archive := expectOk(path_mod.join(a, td.path(), "libmember.a"))
+      _ := expectOk(fs.writeFile(a, archive.asStr(), ar.asStr()))
+
+      forms: [2][2]str = { { "lib.o", "use.o" }, { "use.c", "lib.c" } }
+      for (i := 0usize; i < 2; i++) {
+        given: [8]str = { backends[b], "-O2", "--no-cache", forms[i][0], forms[i][1], "libmember.a", "-o", "main" }
+        args := makeArgVec(a, given[0..8])
+        expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+        bin := expectOk(path_mod.join(a, td.path(), "main"))
+        cmd := Command.new(a, bin.asStr())
+        status := expectOk(cmd.status())
+        expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+        // A link of objects leaves nothing beside the program.
+        left := expectOk(path_mod.join(a, td.path(), "main.units"))
+        expectTrue(b + i != 0 || !fs.exists(a, left.asStr()))
+      }
+      given: [7]str = { backends[b], "-O2", "--no-cache", "lib.o", "use.o", "-o", "main" }
+      args := makeArgVec(a, given[0..7])
+      refused := expectOk(runArgs(a, args.asSlice(), target, td.path()))
+      expectTrue(refused.status != 0)
+    }
+  }
+}
+
+test "c.driver identifier lists, literals outside functions, label tables and small floats" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "int len(p) char *p; { int n = 0; while (p[n]) n++; return n; }\ndouble mix(x, f, y) double x; float f; int y; { f = f * 2; return x + f + y; }\nint narrow(c, s, v) unsigned char c; short s; int v[]; { return c + s + (int)sizeof s + v[1]; }\nint swapped(b, a) int a; char b; { return b * 100 + a; }\nint call(f, x) int f(int); { return f(x); }\nint inc(int x) { return x + 1; }\nstruct named { int *a; const char *n; };\nint *list = (int[]){ 7, 8, 9 }, *mid = &(int[]){ 1, 2, 3 }[1], *next = (int[4]){ 5, 6 } + 1;\nstruct named *deep = &(struct named){ (int[]){ 10, 11 }, \"in\" };\nconst char *words[] = { (char[]){ \"ab\" }, (const char[]){ 'x', 'y', 0 } };\nint target = 9;\n_Thread_local int *local = &target;\n_Thread_local const char *tag = \"tls\";\nint jump(int i) { static long go[] = { (long)&&one, (long)&&two }; goto *(void *)go[i]; one: return 1; two: return 2; }\nstatic const float tiny = 1e-40, near = 16777217.0 + 1e-3;\nstatic const long double wide = 4.9406564584124654e-324;\nstatic const _Complex long double pair = 1.5L;\nint main(void) {\n  volatile double d = 1e-40, n = 16777217.0 + 1e-3;\n  int v[] = { 1, 2 };\n  if (len(\"hello\") != 5 || mix(1.5, 2.25f, 3) != 9 || narrow(300, -3, v) != 44 - 3 + 2 + 2) return 1;\n  if (swapped(2, 5) != 205 || call(inc, 4) != 5) return 2;\n  list[1]++;\n  if (list[1] != 9 || *mid != 2 || mid[1] != 3 || *next != 6 || next[1]) return 3;\n  if (deep->a[1] != 11 || deep->n[1] != 'n' || words[0][1] != 'b' || words[1][1] != 'y') return 4;\n  if (*local != 9 || tag[2] != 's') return 5;\n  if (jump(0) != 1 || jump(1) != 2) return 6;\n  if (tiny != (float)d || near != (float)n) return 7;\n  const unsigned short *w = (const void *)&wide, *p = (const void *)&pair;\n  return w[4] != 16383 - 1074 || w[3] != 0x8000 || p[4] != 16383 || p[3] != 0xc000 || p[11] || p[12] ? 8 : 0;\n}\n"))
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    ways: [2][2]str = { { "--backend=direct", "-O0" }, { "--backend=llvm", "-O2" } }
+    for (i := 0usize; i < 2; i++) {
+      given: [6]str = { ways[i][0], ways[i][1], "--no-cache", "main.c", "-o", "main" }
+      args := makeArgVec(a, given[0..6])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), "main"))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+    // An array inside a call has no constant address.
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "int main(void) { static int *p = (int[]){ 1, 2 }; return !p; }\n"))
+    given: [5]str = { "--no-cache", "-c", "main.c", "-o", "main.o" }
+    args := makeArgVec(a, given[0..5])
+    refused := expectOk(runArgs(a, args.asSlice(), target, td.path()))
+    expectTrue(refused.status != 0)
+  }
+}
+
+test "c.driver large constant initializers of locals become one copy" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "typedef struct { short a; unsigned b : 3; double c; const char *d; } item;\nint vary(int x) { return x * 3; }\nstatic int sum(const unsigned short *p, int n) { int s = 0; for (int i = 0; i < n; i++) s = s * 7 + p[i]; return s; }\nint again(int depth) {\n  unsigned short words[200] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 65535, [150] = 9, 8 };\n  int s = sum(words, 200);\n  for (int i = 0; i < 200; i++) words[i] = depth;\n  return depth ? s == again(depth - 1) ? s : 0 : s;\n}\nint main(void) {\n  item items[6] = { { 1, 2, 0.5, \"x\" }, { -1, 7, 1.5, 0 }, { 3, 1, 2, \"y\" }, [4] = { .c = -2.5, .b = 5 } };\n  item plain[6] = { { 1, 2, 0.5, 0 }, { -1, 7, 1.5, 0 }, { 3, 1, 2, 0 }, { 4, 4, 4, 0 }, [5] = { .c = -2.5, .b = 5 } };\n  int mixed[20] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, vary(4), 13, 14, 15, 16, 17, 18, 19 };\n  if (again(3) != again(0) || !again(1)) return 1;\n  if (items[0].d[0] != 'x' || items[1].b != 7 || items[1].d || items[2].d[0] != 'y' || items[3].a || items[4].c != -2.5 || items[4].b != 5) return 2;\n  if (plain[1].a != -1 || plain[3].c != 4 || plain[4].c || plain[5].b != 5 || plain[5].c != -2.5) return 3;\n  return mixed[11] != 12 || mixed[10] != 11 || mixed[18] != 19 || mixed[19] ? 4 : 0;\n}\n"))
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    levels: [2]str = { "-O0", "-O2" }
+    for (i := 0usize; i < 2; i++) {
+      given: [6]str = { "--backend=direct", levels[i], "--no-cache", "main.c", "-o", "main" }
+      args := makeArgVec(a, given[0..6])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), "main"))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+    // Two thousand elements stored one by one would take far more code than this.
+    table := expectOk(path_mod.join(a, td.path(), "table.c"))
+    text := expectOk(ByteBuf.fromStr(a, "void use(void *);\nvoid f(void) { unsigned char t[2000] = {"))
+    for (i := 0usize; i < 2000; i++) { _ := expectOk(text.pushStr("1,")) }
+    _ := expectOk(text.pushStr("}; use(t); }\n"))
+    _ := expectOk(fs.writeFile(a, table.asStr(), text.asStr()))
+    given: [5]str = { "--backend=direct", "-O0", "--no-cache", "-c", "table.c" }
+    args := makeArgVec(a, given[0..5])
+    expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+    objectPath := expectOk(path_mod.join(a, td.path(), "table.o"))
+    object := ByteBuf.new(a)
+    if let .Some(found) = expectOk(readFileBytes(a, objectPath.asBytes())) { object = found }
+    expectTrue(!object.isEmpty() && object.len() < 6000)
+  }
+}
+
+test "c.driver a memory clobber on asm makes a loop read memory again" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "void (*signal(int, void (*)(int)))(int); unsigned ualarm(unsigned, unsigned); void _exit(int);\nstatic int flag, again;\nstatic void on(int s) { (void)s; if (again++) _exit(1); flag++; ualarm(500000, 0); }\nstatic int fence(int *p, int *q) { *p = 1; asm volatile(\"mfence\" ::: \"memory\"); return *q; }\nint main(void) {\n  signal(14, on);\n  ualarm(2000, 0);\n  while (!flag) asm volatile(\"\" ::: \"memory\");\n  ualarm(0, 0);\n  again = 0;\n  ualarm(2000, 0);\n  while (flag < 2) __asm__ __volatile__(\"pause\" : : : \"memory\", \"cc\");\n  ualarm(0, 0);\n  int one = 0, two = 5;\n  return fence(&one, &two) != 5 || fence(&one, &one) != 1;\n}\n"))
+    backends: [2]str = { "--backend=direct", "--backend=llvm" }
+    for (i := 0usize; i < 2; i++) {
+      given: [6]str = { backends[i], "-O2", "--no-cache", "main.c", "-o", "main" }
+      args := makeArgVec(a, given[0..6])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), SemTarget.forId(TargetId.X8664UnknownLinuxGnu), td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), "main"))
+      cmd := Command.new(a, bin.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+  }
+}
+
+test "c.driver direct bit-fields count as int, _Atomic keeps the sign and overflow is judged on the exact result" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    td := expectOk(tempDir())
+    mainPath := expectOk(path_mod.join(a, td.path(), "main.c"))
+    _ := expectOk(fs.writeFile(a, mainPath.asStr(), "#define N __attribute__((noinline))\nstruct bits { unsigned b : 5; unsigned c : 31; unsigned char k : 3; };\nN int below(struct bits *s, int x) { return s->b < x; }\nN int quotient(struct bits *s, int x) { return x / s->c; }\nN int divided(struct bits *s, int x) { s->b /= x; return s->b; }\nN long chosen(struct bits *s, int x, int first) { return first ? s->b : x; }\nN int negative(_Atomic int *p) { return *p < 0; }\nN long widened(_Atomic int *p) { return *p; }\nN int difference(unsigned x, unsigned short *p) { return __builtin_sub_overflow(x, -3, p); }\nN int product(unsigned long x, long y, long *p) { return __builtin_mul_overflow(x, y, p); }\nN int typed(unsigned x, unsigned y, int *p) { return __builtin_sadd_overflow(x, y, p); }\nN int narrow(signed char x, int a, int b, signed char *p) { signed char r; int c = __builtin_mul_overflow(x, (signed char)100, &r); p[0] = r; p[1] = c; return c + a + b; }\nint main(void) {\n  struct bits s = { 21, 7, 2 };\n  _Atomic int m = -3;\n  unsigned short h;\n  long l;\n  int i;\n  signed char t[2];\n  if (below(&s, -1)) return 1;\n  if (quotient(&s, -14) != -2) return 2;\n  if (divided(&s, -7) != 29) return 3;\n  if (chosen(&s, -7, 0) != -7) return 4;\n  if (!negative(&m) || widened(&m) != -3) return 5;\n  if (difference(0, &h) || h != 3 || !difference(65533, &h)) return 6;\n  if (product(3, -5, &l) || l != -15 || !product(1ul << 63, 1, &l) || product(1ul << 63, -1, &l)) return 7;\n  if (typed(-1u, 1, &i) || i != 0) return 8;\n  if (narrow(3, 1, 2, t) != 4 || t[0] != 44 || t[1] != 1) return 9;\n  return 0;\n}\n"))
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    levels: [2]str = { "-O0", "-O2" }
+    for (i := 0usize; i < 2; i++) {
+      given: [6]str = { "--backend=direct", levels[i], "--no-cache", "main.c", "-o", "main" }
+      args := makeArgVec(a, given[0..6])
+      expectEqual(expectOk(runArgs(a, args.asSlice(), target, td.path())).status, 0)
+      bin := expectOk(path_mod.join(a, td.path(), "main"))
       cmd := Command.new(a, bin.asStr())
       status := expectOk(cmd.status())
       expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
@@ -5833,13 +6539,15 @@ test "c.driver LLVM debug finishes each statement before the next" {
     expectEqual(result.status, 0)
     object := expectOk(path_mod.join(a, td.path(), "steps.o"))
     code := expectOk(fs.readFile(a, object.asStr()))
-    // 64-bit products with a small constant, and stores next to the stack pointer after each.
+    // 64-bit products of a register or a place next to the stack pointer with a small constant, and
+    // stores next to the stack pointer after each.
     products := 0usize
     written := 0usize
     stored := true
     for (i := 0usize; i + 4 < code.len(); i++) {
       const at := code.asBytes()[i..]
-      if (at[0] != 0x48 || (at[2] & 0xc7) != 0x44 || at[3] != 0x24) { continue }
+      const onStack := (at[2] & 0xc7) == 0x44 && at[3] == 0x24
+      if (at[0] != 0x48 || (!onStack && (at[1] != 0x6b || at[2] < 0xc0))) { continue }
       if (at[1] == 0x6b) {
         expectTrue(stored)
         products++

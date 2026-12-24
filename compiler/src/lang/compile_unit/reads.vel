@@ -3,13 +3,16 @@ import c.ident as Ident
 import c.ident { IdentTable }
 import c.macro_table { ChunkPool }
 import c.token as Tok
-import lang.body_cache { BodyReadSet, IfaceHashBinding }
-import lang.interfaces { InterfaceRegistry }
+import lang.body_cache { BodyReadSet, IfaceHashBinding, LinkDigests, linkNameHash }
+import lang.generics { GenericTemplateKind }
+import lang.interfaces { InterfaceRegistry, constFnReadKey, implReadKey, methodReadKey }
+import lang.parser as Parser
+import lang.parser { DeclSession }
 import lang.scope { DeclKind, ScopeTable, TagKind }
 import lang.stmt { TypedBody }
 import lang.type { TypeArena, TypeId, TypeKind }
 import lang.typed_tree {
-  EffectThunkKind, ExprKind, FunctionBodyRecord, NO_DECL, NO_MONO_TEMPLATE, TypedDecl, TypedUnit
+  EffectThunkKind, ExprKind, FunctionBodyRecord, NO_ASM_LABEL, NO_DECL, NO_LINK_NAME, NO_MONO_TEMPLATE, TypedDecl, TypedUnit
 }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
@@ -17,6 +20,134 @@ import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+
+/// The key of declaration `d` in a [`LinkDigests`], or `0` for one without a link name of its own.
+fn linkKeyOf(d: &TypedDecl, sess: &DeclSession) -> u64 {
+  if ((d.kind != DeclKind.Function && d.kind != DeclKind.Object) || d.linkNameIdx == NO_LINK_NAME
+    || d.asmLabelIdx != NO_ASM_LABEL) { return 0 }
+  const name := sess.getLinkName(d.linkNameIdx)
+  return name.len == 0 ? 0u64 : linkNameHash(name)
+}
+
+/// Everything of declaration `d` that decides how a body calls it: its type, and through its
+/// linkage and attributes which entry the call takes and whether it returns.
+fn callerDigest(d: &TypedDecl, types: &TypeArena) -> u64 {
+  stream := ContentHash.stream()
+  const ty := Parser.typeDigest(types, d.ty)
+  stream.appendWord(ty.high, 8)
+  stream.appendWord(ty.low, 8)
+  stream.appendByte(@cast<u8>(d.linkage))
+  stream.appendWord(@cast<u64>(d.storageClass), 4)
+  flags := 0u64
+  if (d.isImported) { flags |= 1 }
+  if (d.isNoreturn) { flags |= 2 }
+  if (d.isReturnsTwice) { flags |= 4 }
+  if (d.isInline) { flags |= 8 }
+  if (d.isAlwaysInline) { flags |= 16 }
+  if (d.isNoInline) { flags |= 32 }
+  if (d.isCold) { flags |= 64 }
+  stream.appendWord(flags, 8)
+  return stream.finish().low
+}
+
+/// Adds the declarations of the unit from number `from` on. Answers how many there are.
+pub fn addLinkDigests(links: &mut LinkDigests, decls: &[TypedDecl], from: usize, sess: &DeclSession) -> Result<usize, AllocError> {
+  for (i := from; i < decls.len; i++) {
+    const key := linkKeyOf(&decls[i], sess)
+    if (key != 0) { _ := try links.add(key, callerDigest(&decls[i], &sess.types)) }
+  }
+  return .Ok(decls.len)
+}
+
+fn typeEntry(kind: &[u8], parts: &[&[u8]]) -> u64 {
+  stream := ContentHash.stream()
+  stream.append(kind)
+  for (i := 0usize; i < parts.len; i++) {
+    stream.appendWord(@cast<u64>(parts[i].len), 4)
+    stream.append(parts[i])
+  }
+  return stream.finish().low
+}
+
+/// Adds which types have a method of a name, and which interfaces they implement: a new method can
+/// take the place of the one a cached body calls. Adds what each const fn is: a body holds the
+/// result of a call.
+pub fn addNameDigests(links: &mut LinkDigests, sess: &DeclSession) -> Result<bool, AllocError> {
+  const reg := &sess.interfaces
+  const impls := reg.impls.asSlice()
+  for (i := 0usize; i < impls.len; i++) {
+    const ir := &impls[i]
+    const parts: [3]&[u8] = { ir.ifaceOwnerModule.asBytes(), ir.ifaceName.asBytes(), ir.targetMangled.asBytes() }
+    _ := try links.add(implReadKey(parts[0], parts[1], parts[2]), 1)
+    if let .Some(at) = reg.findInterfaceByCanonical(parts[0], parts[1]) {
+      const entry := typeEntry("impl", parts[..])
+      const methods := reg.interfaces.at(@cast<usize>(at)).methods.asSlice()
+      for (m := 0usize; m < methods.len; m++) { _ := try links.mix(methodReadKey(methods[m].name.asBytes()), entry) }
+    }
+  }
+  const own := reg.inherentMethods.asSlice()
+  for (i := 0usize; i < own.len; i++) {
+    const parts: [1]&[u8] = { own[i].targetMangled.asBytes() }
+    _ := try links.mix(methodReadKey(own[i].name.asBytes()), typeEntry("own", parts[..]))
+  }
+  const templates := sess.generics.templates.asSlice()
+  for (i := 0usize; i < templates.len; i++) {
+    const t := &templates[i]
+    if (t.isConstFn) {
+      stream := ContentHash.stream()
+      stream.appendWord(t.tokensHash.high, 8)
+      stream.appendWord(t.tokensHash.low, 8)
+      t.appendReads(&mut stream)
+      _ := try links.add(constFnReadKey(t.definingModule.asBytes(), t.name.asBytes()), stream.finish().low)
+    }
+    if (t.kind != GenericTemplateKind.GenericInherentMethod) { continue }
+    const parts: [2]&[u8] = { t.targetOwnerModule.asBytes(), t.targetBaseName.asBytes() }
+    _ := try links.mix(methodReadKey(t.methodName.asBytes()), typeEntry("generic", parts[..]))
+  }
+  return .Ok(true)
+}
+
+/// Records a use of `declId`, unless the name at file scope already stands for it.
+fn recordDeclUse(reads: &mut BodyReadSet, declId: u32, decls: &[TypedDecl], scope: &ScopeTable, sess: &DeclSession) -> Result<bool, AllocError> {
+  if (declId == NO_DECL || @cast<usize>(declId) >= decls.len) { return .Ok(false) }
+  const d := &decls[@cast<usize>(declId)]
+  if let .Some(named) = ScopeTable.peekFileOrdinary(scope, d.name) { if (named.declId == declId) { return .Ok(false) } }
+  const key := linkKeyOf(d, sess)
+  if (key == 0) { return .Ok(false) }
+  return reads.recordLink(key, callerDigest(d, &sess.types))
+}
+
+/// Records what `name` stands for at file scope, for the body of `reads`. An unknown name is a
+/// read too if `orMissing`: the body has to be compiled again once there is one.
+fn recordName(reads: &mut BodyReadSet, name: u32, scope: &ScopeTable, orMissing: bool) -> Result<bool, AllocError> {
+  if (name == Ident.NONE) { return .Ok(false) }
+  match ScopeTable.peekFileOrdinary(scope, name) {
+    .Some(dr) => {
+      return reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, scope.digestAt(&dr, reads.ordinal))
+    },
+    .None => {
+      if (!orMissing) { return .Ok(false) }
+      return reads.recordIdent(name, false, false, ContentHash { .high = 0, .low = 0 })
+    },
+  }
+}
+
+/// Adds what the bodies a body holds copies of read. Everything in `from` is of the same unit.
+pub fn absorbReads(into: &mut BodyReadSet, from: &BodyReadSet, scope: &ScopeTable) -> Result<bool, AllocError> {
+  for (i := 0usize; i < from.identReads.len(); i++) { _ := try recordName(into, from.identReads.at(i).name, scope, true) }
+  for (i := 0usize; i < from.tagReads.len(); i++) {
+    const t := from.tagReads.at(i)
+    _ := try into.recordTag(t.name, t.found, t.kind, t.version, t.isComplete, t.contentDigest)
+  }
+  for (i := 0usize; i < from.ifaceReads.len(); i++) {
+    const r := from.ifaceReads.at(i)
+    _ := try into.recordIface(r.ownerModule.asBytes(), r.ifaceName.asBytes(), r.found, r.ifaceHash)
+  }
+  for (i := 0usize; i < from.linkReads.len(); i++) {
+    _ := try into.recordLink(from.linkReads.at(i).symbol, from.linkReads.at(i).digest)
+  }
+  return .Ok(true)
+}
 
 fn recordInterfaceRead(
   reads: &mut BodyReadSet,
@@ -55,31 +186,6 @@ pub fn buildIfaceHashBindings(a: AllocRef, ifaces: &InterfaceRegistry) -> Result
   return .Ok(out)
 }
 
-fn recordFileIdentReadUnique(
-  reads: &mut BodyReadSet,
-  name: u32,
-  scope: &ScopeTable,
-) -> Result<bool, AllocError> {
-  if (name == Ident.NONE) {
-    return .Ok(true)
-  }
-  const existing := reads.identReads.asSlice()
-  i := 0usize
-  while (i < existing.len) {
-    if (existing[i].name == name) {
-      return .Ok(true)
-    }
-    i += 1
-  }
-  match ScopeTable.peekFileOrdinary(scope, name) {
-    .Some(dr) => {
-      _ := try reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-    },
-    .None => {},
-  }
-  return .Ok(true)
-}
-
 /// Recursively records any file-scope tag or interface read reached through `ty`.
 /// `visitedTags` deduplicates `TagId.index` across cyclic pointer structs (`O(|V|+|E|)`).
 fn recordTagReadsFromType(
@@ -103,7 +209,7 @@ fn recordTagReadsFromType(
     TypeKind.Typedef => {
       if (node.typedefName.len() > 0usize) {
         if let .Some(tdIdent) = IdentTable.lookup(idents, node.typedefName.asBytes()) {
-          try recordFileIdentReadUnique(reads, tdIdent, scope)
+          _ := try recordName(reads, tdIdent, scope, false)
         }
       }
       _ := try recordTagReadsFromType(reads, visitedTags, node.inner, types, scope, ifaces, idents, depth + 1)
@@ -205,25 +311,18 @@ fn recordEffectDeclRead(
   symIdent: u32,
   unitDecls: &[TypedDecl],
   scope: &ScopeTable,
+  sess: &DeclSession,
 ) -> Result<bool, AllocError> {
   name := symIdent
   if (declId != NO_DECL && @cast<usize>(declId) < unitDecls.len) {
     name = unitDecls[@cast<usize>(declId)].name
   }
-  if (name == Ident.NONE) {
-    return .Ok(true)
-  }
-  match ScopeTable.peekFileOrdinary(scope, name) {
-    .Some(dr) => {
-      _ := try reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-    },
-    .None => {},
-  }
-  return .Ok(true)
+  _ := try recordName(reads, name, scope, false)
+  return recordDeclUse(reads, declId, unitDecls, scope, sess)
 }
 
-/// Records every type an `S10` effect/service expression mentions as a tag read of `reads`.
-fn recordEffectTypeReads(
+/// Records every type of `tys` as a tag read of `reads`.
+fn recordTypeReads(
   reads: &mut BodyReadSet,
   visitedTags: &mut Vec<u32>,
   tys: &[TypeId],
@@ -238,6 +337,24 @@ fn recordEffectTypeReads(
     i += 1
   }
   return .Ok(true)
+}
+
+/// Records what the parser noted besides the expressions of `typed`.
+fn recordExtraReads(
+  reads: &mut BodyReadSet,
+  visitedTags: &mut Vec<u32>,
+  typed: &TypedUnit,
+  types: &TypeArena,
+  scope: &ScopeTable,
+  ifaces: &InterfaceRegistry,
+  idents: &IdentTable,
+  known: &LinkDigests,
+) -> Result<bool, AllocError> {
+  const names := typed.extraIdentReads.asSlice()
+  for (i := 0usize; i < names.len; i++) { _ := try recordName(reads, names[i], scope, false) }
+  const keys := typed.extraNameReads.asSlice()
+  for (i := 0usize; i < keys.len; i++) { _ := try reads.recordLink(keys[i], known.digestOf(keys[i])) }
+  return recordTypeReads(reads, visitedTags, typed.extraTypeReads.asSlice(), types, scope, ifaces, idents)
 }
 
 /// Slots in `collectBodyReads`'s table of expression types whose tag reads are already recorded.
@@ -255,8 +372,11 @@ pub fn collectBodyReads(
   ifaces: &InterfaceRegistry,
   chunkPool: &ChunkPool,
   idents: &IdentTable,
+  sess: &DeclSession,
+  known: &LinkDigests,
 ) -> Result<BodyReadSet, AllocError> {
   reads := BodyReadSet.empty(a)
+  reads.ordinal = bodyRec.ordinal
   // Tag IDs are dense in this immutable arena. One bit per tag preserves
   // first-visit order without a linear search for each transitive field.
   const tags := types.tagCount()
@@ -299,14 +419,7 @@ pub fn collectBodyReads(
       try recordTagReadsFromType(&mut reads, &mut visitedTags, dp.dstTy, types, scope, ifaces, idents, 0)
       if (!dp.isWidenConst && dp.vtableDeclId != NO_DECL && @cast<usize>(dp.vtableDeclId) < unitDecls.len) {
         const vd := &unitDecls[@cast<usize>(dp.vtableDeclId)]
-        if (vd.name != Ident.NONE) {
-          match ScopeTable.peekFileOrdinary(scope, vd.name) {
-            .Some(dr) => {
-              _ := try reads.recordIdent(vd.name, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-            },
-            .None => {},
-          }
-        }
+        _ := try recordName(&mut reads, vd.name, scope, false)
       }
     } else if (ex.kind == ExprKind.DynCall) {
       const dc := tb.typed.getDynCall(ex.lhs)
@@ -344,34 +457,18 @@ pub fn collectBodyReads(
       try recordTagReadsFromType(&mut reads, &mut visitedTags, fc.logicalFnTy, types, scope, ifaces, idents, 0)
       try recordTagReadsFromType(&mut reads, &mut visitedTags, fc.callFnTy, types, scope, ifaces, idents, 0)
       if (fc.isDirectFn) {
-        if (fc.fnSymIdent != Ident.NONE) {
-          match ScopeTable.peekFileOrdinary(scope, fc.fnSymIdent) {
-            .Some(dr) => {
-              _ := try reads.recordIdent(fc.fnSymIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-            },
-            .None => {
-              _ := try reads.recordIdent(fc.fnSymIdent, false, false, ContentHash { .high = 0, .low = 0 })
-            },
-          }
-        }
+        _ := try recordName(&mut reads, fc.fnSymIdent, scope, true)
         if (fc.fnDeclId != NO_DECL && @cast<usize>(fc.fnDeclId) < unitDecls.len) {
-          const fd := unitDecls[@cast<usize>(fc.fnDeclId)]
-          if (fd.name != Ident.NONE && fd.name != fc.fnSymIdent) {
-            match ScopeTable.peekFileOrdinary(scope, fd.name) {
-              .Some(dr) => {
-                _ := try reads.recordIdent(fd.name, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-              },
-              .None => {},
-            }
-          }
+          _ := try recordName(&mut reads, unitDecls[@cast<usize>(fc.fnDeclId)].name, scope, false)
+          _ := try recordDeclUse(&mut reads, fc.fnDeclId, unitDecls, scope, sess)
         }
       }
     } else if (ex.kind == ExprKind.EffectThunk) {
       const th := tb.typed.getEffectThunk(ex.lhs)
       const tys: [5]TypeId = { th.effectTy, th.resTy, th.errTy, th.wireRetTy, th.envTy }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 5 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, th.services.asSlice(), types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, th.services.asSlice(), types, scope, ifaces, idents)
       const tcs := th.captures.asSlice()
       tci := 0usize
       while (tci < tcs.len) {
@@ -379,7 +476,7 @@ pub fn collectBodyReads(
         tci += 1
       }
       if (th.kind == EffectThunkKind.FnCall) {
-        try recordEffectDeclRead(&mut reads, th.calleeDeclId, th.calleeSymIdent, unitDecls, scope)
+        try recordEffectDeclRead(&mut reads, th.calleeDeclId, th.calleeSymIdent, unitDecls, scope, sess)
       }
     } else if (ex.kind == ExprKind.EffectRun) {
       const er := tb.typed.getEffectRun(ex.lhs)
@@ -387,15 +484,15 @@ pub fn collectBodyReads(
         er.operandTy, er.resTy, er.errTy, er.wireRetTy, er.enclosingWireTy, er.srcTagTy, er.retTagTy, er.okTy
       }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 8 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
       if (er.isDirectCall) {
-        try recordEffectDeclRead(&mut reads, er.calleeDeclId, Ident.NONE, unitDecls, scope)
+        try recordEffectDeclRead(&mut reads, er.calleeDeclId, Ident.NONE, unitDecls, scope, sess)
       }
     } else if (ex.kind == ExprKind.EffectFail) {
       const fd := tb.typed.getEffectFail(ex.lhs)
       const tys: [3]TypeId = { fd.errTy, fd.wireRetTy, fd.retTagTy }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 3 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
     } else if (ex.kind == ExprKind.EffectInterrupt) {
       if (ex.extra != ~0u32) {
         const wt := TypeId { .index = ex.extra }
@@ -405,19 +502,19 @@ pub fn collectBodyReads(
       const cb := tb.typed.getEffectComb(ex.lhs)
       const tys: [6]TypeId = { cb.srcEffectTy, cb.dstEffectTy, cb.argTy, cb.svcTy, cb.envTy, cb.resultTy }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 6 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
     } else if (ex.kind == ExprKind.ServiceGet) {
       const sg := tb.typed.getServiceGet(ex.lhs)
       const tys: [3]TypeId = { sg.svcTy, sg.dynTy, sg.fnPtrTy }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 3 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
     } else if (ex.kind == ExprKind.AmbientCall) {
       const ac := tb.typed.getAmbientCall(ex.lhs)
       const tys: [2]TypeId = { ac.dynTy, ac.fnPtrTy }
       const slice: &[TypeId] = { .ptr = &tys[0], .len = 2 }
-      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
-      try recordEffectDeclRead(&mut reads, ac.slotDeclId, Ident.NONE, unitDecls, scope)
-      try recordEffectDeclRead(&mut reads, ac.defaultDeclId, Ident.NONE, unitDecls, scope)
+      try recordTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents)
+      try recordEffectDeclRead(&mut reads, ac.slotDeclId, Ident.NONE, unitDecls, scope, sess)
+      try recordEffectDeclRead(&mut reads, ac.defaultDeclId, Ident.NONE, unitDecls, scope, sess)
     } else if (ex.kind == ExprKind.TypeTableRead) {
       const ttr := tb.typed.getTypeTableRead(ex.lhs)
       try recordTagReadsFromType(&mut reads, &mut visitedTags, ttr.targetTy, types, scope, ifaces, idents, 0)
@@ -438,29 +535,25 @@ pub fn collectBodyReads(
     // the body's code, so its declaration digest (which hashes the value) must be a read (§4.4).
     const isFileRef := ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0
     const isEnumRef := ex.kind == ExprKind.EnumConstRef
-    if ((isFileRef || isEnumRef) && ex.symIdent != ~0u32) {
-      match ScopeTable.peekFileOrdinary(scope, ex.symIdent) {
-        .Some(dr) => {
-          _ := try reads.recordIdent(ex.symIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest)
-        },
-        .None => {
-          _ := try reads.recordIdent(ex.symIdent, false, false, ContentHash { .high = 0, .low = 0 })
-        },
-      }
-    }
+    if (isFileRef || isEnumRef) { _ := try recordName(&mut reads, ex.symIdent, scope, true) }
+    if (isFileRef) { _ := try recordDeclUse(&mut reads, ex.declId, unitDecls, scope, sess) }
     ei += 1
   }
-  const extraIdents := tb.typed.extraIdentReads.asSlice()
-  xri := 0usize
-  while (xri < extraIdents.len) {
-    try recordFileIdentReadUnique(&mut reads, extraIdents[xri], scope)
-    xri += 1
-  }
-  const extraTys := tb.typed.extraTypeReads.asSlice()
-  xti := 0usize
-  while (xti < extraTys.len) {
-    try recordTagReadsFromType(&mut reads, &mut visitedTags, extraTys[xti], types, scope, ifaces, idents, 0)
-    xti += 1
+  _ := try recordExtraReads(&mut reads, &mut visitedTags, &tb.typed, types, scope, ifaces, idents, known)
+  // The const fns the body has evaluated, and those that they have.
+  constFns := try Vec<u32>.fromSlice(a, tb.typed.constFnReads.asSlice())
+  for (i := 0usize; i < constFns.len(); i++) {
+    const fnBody := sess.constFnBodies.at(@cast<usize>(*constFns.at(i)))
+    const tmpl := sess.generics.templates.at(@cast<usize>(fnBody.keyTemplateIdx))
+    const key := constFnReadKey(tmpl.definingModule.asBytes(), tmpl.name.asBytes())
+    _ := try reads.recordLink(key, known.digestOf(key))
+    _ := try recordExtraReads(&mut reads, &mut visitedTags, &fnBody.bodyTyped, types, scope, ifaces, idents, known)
+    const nested := fnBody.bodyTyped.constFnReads.asSlice()
+    for (n := 0usize; n < nested.len; n++) {
+      seen := false
+      for (k := 0usize; k < constFns.len(); k++) { if (*constFns.at(k) == nested[n]) { seen = true } }
+      if (!seen) { try constFns.push(nested[n]) }
+    }
   }
   const bcrLocals := tb.localDecls.asSlice()
   bcrLdi := 0usize
@@ -468,6 +561,9 @@ pub fn collectBodyReads(
     try recordTagReadsFromType(&mut reads, &mut visitedTags, bcrLocals[bcrLdi].ty, types, scope, ifaces, idents, 0)
     bcrLdi += 1
   }
+  // A block-scope declaration has to agree with the one at file scope.
+  const externs := tb.blockExterns.asSlice()
+  for (i := 0usize; i < externs.len; i++) { _ := try recordName(&mut reads, externs[i].name, scope, true) }
   if (bodyRec.monoTemplateIdx == NO_MONO_TEMPLATE) {
     bcrRange := bodyRec.bodyRange
     // The declaration can be the only site naming a module alias or renamed type.
@@ -503,7 +599,7 @@ pub fn collectBodyReads(
                   || dr.kind == DeclKind.GenericType
                   || dr.kind == DeclKind.GenericFn
                   || dr.kind == DeclKind.Interface) {
-                  try recordFileIdentReadUnique(&mut reads, bcrTok.ident, scope)
+                  _ := try recordName(&mut reads, bcrTok.ident, scope, false)
                 }
               },
               .None => {},

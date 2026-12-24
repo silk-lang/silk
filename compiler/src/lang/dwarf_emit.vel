@@ -13,14 +13,17 @@ import backend.dwarf_debug {
   DwarfUnit,
   EnumeratorDesc,
   GlobalVarDesc,
+  InlinedDesc,
   LineRow,
   MemberDesc,
+  OriginDesc,
   SubprogramDesc,
   TextSpans,
   TypeKind as DwarfTypeKind,
   VarDesc,
   voidTypeId,
 }
+import backend.ssa_function { copyOfPlace }
 import backend.x86_object {
   Fragment as X86Fragment,
   Function as X86Function,
@@ -39,7 +42,7 @@ import lang.module_graph { ModuleImportEdge }
 import lang.module_interface { ModuleInterface }
 import lang.parser { DeclSession, VelParseConfig, parseUnitWithVel }
 import lang.scope { BodyScope, DeclKind, Linkage }
-import lang.stmt { TypedBody, parseFunctionBody }
+import lang.stmt { LocalDecl, TypedBody, parseFunctionBody }
 import lang.token_stream { lexVelUnit }
 import lang.type {
   ArrayKind,
@@ -61,6 +64,16 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 test import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// A call in a function that a copy of a body with lines and variables of its own replaced.
+pub owned struct CopiedBody {
+  /// The index of the body in the unit.
+  pub body: usize,
+  /// The place of the call, as the line table has them.
+  pub call: u64,
+  /// Where each of the body's locals is in the frame of the function, or 0.
+  pub places: Vec<i32>,
+}
 
 const CACHE_UNSEEN: usize = ~0usize - 1usize
 const CACHE_IN_PROGRESS: usize = ~0usize - 2usize
@@ -394,6 +407,72 @@ impl DwarfTypeMapper {
   }
 }
 
+// Describes those of `locals` that have a place in the frame.
+fn describeLocals(a: AllocRef, cu: &mut DwarfUnit, mapper: &mut DwarfTypeMapper, session: &DeclSession, idents: &IdentTable,
+  target: &CTarget, locals: &[LocalDecl], places: &[i32], estimate: bool) -> Result<Vec<VarDesc>, AllocError> {
+  vars := Vec<VarDesc>.new(a)
+  li: usize = 0
+  estFbOff: i64 = -8
+  while (li < locals.len) {
+    const ld := locals[li]
+    if (!ld.isExtern && !ld.isStaticLocal && ld.name != Ident.NONE && ld.ty.isValid()) {
+      const vTyId := try mapper.emitType(a, ld.ty, &session.types, target, cu, 0)
+      if (vTyId != voidTypeId()) {
+        sz: u64 = 8
+        match try Layout.typeLayout(a, &session.types, ld.ty, target) {
+          .Some(value) => {
+            sz = (value.size == 0) ? 8u64 : alignUpU64(value.size, 8)
+          },
+          .None => {},
+        }
+        estFbOff = estFbOff - @cast<i64>(sz)
+        // On x86-64 a local is described only where its stack slot is known: a wrong place
+        // shows a wrong value, which is worse than none. AArch64 keeps its estimate.
+        fbOffset := estFbOff
+        known := estimate
+        if (!estimate && li < places.len) {
+          const place := places[li]
+          if (place != 0) {
+            fbOffset = @cast<i64>(place)
+            known = true
+          }
+        }
+        if (known) {
+          vName := try ByteBuf.fromSlice(a, idents.spelling(ld.name))
+          try vars.push(VarDesc {
+            .name = vName,
+            .typeId = vTyId,
+            .declLine = @cast<u64>((ld.span.line == 0) ? 1u32 : ld.span.line),
+            .fbOffset = fbOffset,
+            .isParam = ld.isParam,
+          })
+        }
+      }
+    }
+    li = li + 1usize
+  }
+  return .Ok(vars)
+}
+
+// Ends at `offset` the stretches of code after the first `keep` open ones, and drops empty ones.
+fn closeStretches(inlined: &mut Vec<InlinedDesc>, open: &mut Vec<usize>, openCopies: &mut Vec<usize>, keep: usize, offset: u64) -> Result<bool, AllocError> {
+  while (open.len() > keep) {
+    const at := *open.at(open.len() - 1)
+    if (inlined.at(at).start == offset) { inlined.truncate(at) } else { inlined.asMutSlice()[at].end = offset }
+    const left := open.len() - 1
+    open.truncate(left)
+    openCopies.truncate(left)
+  }
+  return .Ok(true)
+}
+
+// The copies that `place` is inside of, the innermost first.
+fn copiesAround(place: u64, copies: &[CopiedBody], around: &mut Vec<usize>) -> Result<bool, AllocError> {
+  around.clear()
+  for (at := copyOfPlace(place); at < copies.len; at = copyOfPlace(copies[at].call)) { try around.push(at) }
+  return .Ok(true)
+}
+
 /// Builds a `DwarfUnit` with full Vel/C type DIEs, functions (with parameters & locals), and
 /// file-scope globals for one compiled direct-backend translation unit (`-g`).
 pub fn buildDwarfUnit(
@@ -410,6 +489,7 @@ pub fn buildDwarfUnit(
   positions: &PositionMap,
   bodySymbols: &[ByteBuf],
   localPlaces: &[Vec<i32>],
+  copiedBodies: &[Vec<CopiedBody>],
 ) -> Result<DwarfUnit, AllocError> {
   const tid := target.id()
   const isAarch64 := tid == Id.Aarch64AppleDarwin || tid == Id.Aarch64UnknownLinuxGnu
@@ -470,6 +550,7 @@ pub fn buildDwarfUnit(
   }
 
   // 3. Emit `DW_TAG_subprogram` + parameters & local variables for each defined function body.
+  originBodies := Vec<usize>.new(a)
   bi: usize = 0
   while (bi < bodies.len) {
     const b := &bodies[bi]
@@ -492,54 +573,22 @@ pub fn buildDwarfUnit(
     }
     if (codeSz > 0) {
       const retId := try mapper.emitType(a, b.returnTy, &session.types, target, &mut cu, 0)
-      vars := Vec<VarDesc>.new(a)
-      const locals := b.localDecls.asSlice()
-      li: usize = 0
-      estFbOff: i64 = -8
-      while (li < locals.len) {
-        const ld := locals[li]
-        if (!ld.isExtern && !ld.isStaticLocal && ld.name != Ident.NONE && ld.ty.isValid()) {
-          const vTyId := try mapper.emitType(a, ld.ty, &session.types, target, &mut cu, 0)
-          if (vTyId != voidTypeId()) {
-            sz: u64 = 8
-            match try Layout.typeLayout(a, &session.types, ld.ty, target) {
-              .Some(value) => {
-                sz = (value.size == 0) ? 8u64 : alignUpU64(value.size, 8)
-              },
-              .None => {},
-            }
-            estFbOff = estFbOff - @cast<i64>(sz)
-            // On x86-64 a local is described only where its stack slot is known: a wrong place
-            // shows a wrong value, which is worse than none. AArch64 keeps its estimate.
-            fbOffset := estFbOff
-            known := isAarch64
-            if (!isAarch64 && bi < localPlaces.len && li < localPlaces[bi].len()) {
-              const place := localPlaces[bi].asSlice()[li]
-              if (place != 0) {
-                fbOffset = @cast<i64>(place)
-                known = true
-              }
-            }
-            if (known) {
-              vName := try ByteBuf.fromSlice(a, idents.spelling(ld.name))
-              try vars.push(VarDesc {
-                .name = vName,
-                .typeId = vTyId,
-                .declLine = @cast<u64>((ld.span.line == 0) ? 1u32 : ld.span.line),
-                .fbOffset = fbOffset,
-                .isParam = ld.isParam,
-              })
-            }
-          }
-        }
-        li = li + 1usize
-      }
+      const noPlaces: &[i32] = { .ptr = nullptr, .len = 0 }
+      vars := try describeLocals(a, &mut cu, &mut mapper, session, idents, target, b.localDecls.asSlice(),
+        bi < localPlaces.len ? localPlaces[bi].asSlice() : noPlaces, isAarch64)
       const fnDeclIdx := @cast<usize>(b.declId)
       const rawLine: u32 = (fnDeclIdx < decls.len) ? decls[fnDeclIdx].span.line : 1u32
       const declLine := @cast<u64>((rawLine == 0) ? 1u32 : rawLine)
       // The line table: an x86-64 function's `(codeOffset, place)` pairs, where a place of Vel/C
       // lowering is `(chunkInstance + 1) << 48 | line << 24 | column` (`lowerFunctionBodyWith`).
       lines := Vec<LineRow>.new(a)
+      const noCopies: &[CopiedBody] = { .ptr = nullptr, .len = 0 }
+      const copies := bi < copiedBodies.len ? copiedBodies[bi].asSlice() : noCopies
+      inlined := Vec<InlinedDesc>.new(a)
+      // The stretches of copies that the code is in, by their index, and the copies.
+      open := Vec<usize>.new(a)
+      openCopies := Vec<usize>.new(a)
+      around := Vec<usize>.new(a)
       if (!isAarch64) {
         const fns := x86Frag.functions.asSlice()
         if (fi < fns.len) {
@@ -548,7 +597,60 @@ pub fn buildDwarfUnit(
           file: u64 = 1
           pi: usize = 0
           while (pi + 1usize < pairs.len) {
-            const place := pairs[pi + 1usize]
+            place := pairs[pi + 1usize]
+            _ := try copiesAround(place, copies, &mut around)
+            if (lines.len() == 0usize && !around.isEmpty()) {
+              // The prologue belongs to the function itself.
+              const own := copies[*around.at(around.len() - 1)].call
+              try lines.push(LineRow {
+                .codeOffset = 0,
+                .file = try cu.fileNumber(positions.instancePath(@cast<u32>((own >> 48) - 1))),
+                .line = (own >> 24) & 0xFFFFFFu64,
+                .column = own & 0xFFFFFFu64,
+              })
+            }
+            if (copies.len != 0 && place != 0) {
+              shared := 0usize
+              while (shared < open.len() && shared < around.len() && *openCopies.at(shared) == *around.at(around.len() - 1 - shared)) { shared++ }
+              _ := try closeStretches(&mut inlined, &mut open, &mut openCopies, shared, pairs[pi])
+              for (depth := shared; depth < around.len(); depth++) {
+                const at := *around.at(around.len() - 1 - depth)
+                const copy := &copies[at]
+                const from := &bodies[copy.body]
+                const caller := copyOfPlace(copy.call)
+                const callTag := caller < copies.len ? @cast<u64>(parsedUnit.bodies.at(copies[caller].body).bodyRange.startChunkInstance)
+                : (copy.call >> 48) - 1
+                origin := 0usize
+                while (origin < originBodies.len() && *originBodies.at(origin) != copy.body) { origin++ }
+                if (origin == originBodies.len()) {
+                  try originBodies.push(copy.body)
+                  const declared := @cast<usize>(from.declId)
+                  const line := declared < decls.len ? decls[declared].span.line : 1u32
+                  const returnType := try mapper.emitType(a, from.returnTy, &session.types, target, &mut cu, 0)
+                  try cu.origins.push(OriginDesc {
+                    .name = try ByteBuf.fromSlice(a, idents.spelling(from.funcName)),
+                    .returnType = returnType,
+                    .declLine = @cast<u64>(line == 0 ? 1u32 : line),
+                  })
+                }
+                try open.push(inlined.len())
+                try openCopies.push(at)
+                try inlined.push(InlinedDesc {
+                  .origin = origin,
+                  .callFile = try cu.fileNumber(positions.instancePath(@cast<u32>(callTag))),
+                  .callLine = (copy.call >> 24) & 0xFFFFFFu64,
+                  .callColumn = copy.call & 0xFFFFFFu64,
+                  .start = pairs[pi],
+                  .end = codeSz,
+                  .depth = depth,
+                  .vars = try describeLocals(a, &mut cu, &mut mapper, session, idents, target, from.localDecls.asSlice(), copy.places.asSlice(), false),
+                })
+              }
+              if (!around.isEmpty()) {
+                const from := parsedUnit.bodies.at(copies[*around.at(0)].body)
+                place = (place & 0xFFFFFFFFFFFFu64) | ((@cast<u64>(from.bodyRange.startChunkInstance) + 1) << 48)
+              }
+            }
             const tag := place >> 48
             const line := (place >> 24) & 0xFFFFFFu64
             if (tag != 0 && line != 0) {
@@ -591,6 +693,7 @@ pub fn buildDwarfUnit(
         .symbol = spSym,
         .lines = lines,
         .cachedProgram = ByteBuf.new(a),
+        .inlined = inlined,
       })
     }
     bi = bi + 1usize
@@ -716,6 +819,7 @@ test "lang.dwarf_emit builds DWARF v4 DIEs for Vel refs, structs, enums, globals
   _ := expectOk(fnPlaces.push(-24))
   _ := expectOk(localPlaces.push(fnPlaces))
 
+  const noCopies := Vec<Vec<CopiedBody>>.new(a)
   const compDir: &[u8] = "/work"
   const cu := expectOk(buildDwarfUnit(
     a,
@@ -730,7 +834,8 @@ test "lang.dwarf_emit builds DWARF v4 DIEs for Vel refs, structs, enums, globals
     &target,
     &positions,
     bodySyms.asSlice(),
-    localPlaces.asSlice()
+    localPlaces.asSlice(),
+    noCopies.asSlice()
     ))
 
   expectEqual(cu.frameReg, 6u8)

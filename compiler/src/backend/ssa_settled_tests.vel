@@ -1,0 +1,1000 @@
+//! Sends an edge past a later test that the way to it settles.
+//!
+//! # When to use
+//! Run [`thread`] in a speed build of a direct backend, once loads are forwarded, and clean up after
+//! it: `if (!p->x) p->y = 1; if (!p->x) ...` tests the field twice, as the first test has another way
+//! on and nothing makes the field a value.
+//!
+//! # Details
+//! `ssa_threading` and `ssa_decided_edges` follow constants that edges pass. Here the subject of a
+//! test is a place in memory that its block loads, or a value from before the block. For each way
+//! into the block, [`Search`] goes up to what was stored or loaded there last, and gathers what the
+//! branches since then prove about it: bits, a range, one value that it is not. Where that decides
+//! the test, the edge goes to a copy of the block without the test. All edges with the same outcome
+//! share one copy, which holds [`MOST`] instructions at most. No edge goes past the header of a loop
+//! into the loop, which would leave that with two entries.
+//!
+//! A volatile or atomic access, a call, and a write that may reach the place end the search, and a
+//! block that has any but plain reads and writes is not copied.
+import backend.ssa_folding { activeBits, isIntegerPredicate }
+import backend.ssa_function {
+  Binary,
+  BlockExit,
+  Cast,
+  Definition,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_memory { BaseForm, Place, escapedExclusives, escapedSlots, leftBefore, placeOf }
+import backend.ssa_prediction { rareBlocks }
+import backend.ssa_threading { Threaded, rebuild }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.num { clz64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
+
+const NOTHING: usize = ~0usize
+// The most instructions a copy may hold.
+const MOST: usize = 4
+// How many blocks one search enters, how many reads and writes it passes, and how many ways into a
+// block it looks at.
+const STEPS: usize = 16
+const PASSED: usize = 96
+const WAYS: usize = 8
+
+fn plain(kind: Kind) -> bool {
+  return !kind.isVector() && (kind.isInteger() || kind.isAddress()) && kind.bits >= 1 && kind.bits <= 64
+}
+
+// A test of `root`: whether `root & mask` is `low`, or whether `root` lies from `low` to `high`, both
+// with the sign bit flipped when `isSigned`. `negated` when the branch asks for the opposite.
+struct Test {
+  root: u64,
+  bits: usize,
+  equality: bool,
+  isSigned: bool,
+  mask: u64,
+  low: u64,
+  high: u64,
+  negated: bool,
+}
+
+fn noTest() -> Test {
+  return Test { .root = none(), .bits = 0, .equality = true, .isSigned = false, .mask = 0, .low = 0, .high = 0, .negated = false }
+}
+
+fn testOf(f: &SsaFunction, condition: u64) -> Test {
+  at := condition
+  negated := false
+  if (at == none() || !plain(f.kindOf(at))) { return noTest() }
+  while (true) {
+    const id := f.producerOf(at)
+    if (id == NOTHING || f.kindOf(at).bits != 1) { break }
+    if let Operation.Binary { operation } = f.instructionRef(id).operation {
+      const ops := f.operandsOf(id)
+      if (operation != Binary.Xor || !f.isBits(ops[1])) { break }
+      if ((f.constantOf(ops[1]).low & 1) != 0) { negated = !negated }
+      at = ops[0]
+      continue
+    }
+    break
+  }
+  const id := f.producerOf(at)
+  const simple := Test { .root = at, .bits = f.kindOf(at).bits, .equality = true, .isSigned = false, .mask = 1, .low = 1, .high = 1, .negated = negated }
+  if (id == NOTHING) { return simple.bits == 1 ? simple : noTest() }
+  predicate := Predicate.Eq
+  if let Operation.Compare { predicate: found } = f.instructionRef(id).operation { predicate = found } else { return simple.bits == 1 ? simple : noTest() }
+  const ops := f.operandsOf(id)
+  if (!f.isBits(ops[1]) || f.isBits(ops[0]) || !plain(f.kindOf(ops[0]))) { return noTest() }
+  const wide := f.kindOf(ops[0]).bits
+  const full := masked(~0u64, wide)
+  const limit := masked(f.constantOf(ops[1]).low, wide)
+  mask := full
+  root := ops[0]
+  for (step: usize = 0; step < 6; step++) {
+    const maker := f.producerOf(root)
+    if (maker == NOTHING) { break }
+    const from := f.operandsOf(maker)
+    next := none()
+    match f.instructionRef(maker).operation {
+      Operation.Cast { operation } => {
+        if (operation == Cast.ZExt || operation == Cast.Trunc) { next = from[0] }
+      },
+      Operation.Binary { operation } => {
+        if (operation == Binary.And && f.isBits(from[1])) {
+          mask &= f.constantOf(from[1]).low
+          next = from[0]
+        }
+      },
+      _ => {},
+    }
+    if (next == none() || !plain(f.kindOf(next))) { break }
+    root = next
+    mask = masked(mask, f.kindOf(root).bits)
+  }
+  if (f.isBits(root)) { return noTest() }
+  const bits := f.kindOf(root).bits
+  test := Test { .root = root, .bits = bits, .equality = true, .isSigned = false, .mask = mask, .low = limit, .high = limit, .negated = negated }
+  if (predicate == Predicate.Eq || predicate == Predicate.Ne) {
+    if ((limit & ~mask) != 0) { return noTest() }
+    test.negated = negated != (predicate == Predicate.Ne)
+    return test
+  }
+  const sign := 1u64 << @cast<u32>(wide - 1)
+  if (!isIntegerPredicate(predicate)) { return noTest() }
+  isSigned := predicate == Predicate.Slt || predicate == Predicate.Sle || predicate == Predicate.Sgt || predicate == Predicate.Sge
+  const below := predicate == Predicate.Ult || predicate == Predicate.Ule || predicate == Predicate.Slt || predicate == Predicate.Sle
+  // Whether the limit itself is among those that the test holds for.
+  const within := predicate == Predicate.Ule || predicate == Predicate.Uge || predicate == Predicate.Sle || predicate == Predicate.Sge
+  if (isSigned && limit == 0 && below != within) {
+    // The sign alone.
+    if ((mask & sign) == 0) { return noTest() }
+    test.mask = sign
+    test.low = 0
+    test.high = 0
+    test.negated = negated != below
+    return test
+  }
+  if (mask != masked(~0u64, bits)) { return noTest() }
+  if (isSigned && bits < wide) {
+    // Widened, so not negative.
+    if ((limit & sign) != 0) { return noTest() }
+    isSigned = false
+  }
+  const end := isSigned ? limit ^ sign : limit
+  if ((below ? end == 0 : end == full) && !within) { return noTest() }
+  test.equality = false
+  test.isSigned = isSigned
+  test.low = below ? 0u64 : (within ? end : end + 1)
+  test.high = below ? (within ? end : end - 1) : full
+  return test
+}
+
+// What is known of an integer of `bits` bits: the bits `held` of those in `mask`, that it lies from
+// `low` to `high`, and with its sign bit flipped from `lowSigned` to `highSigned`, and that its bits
+// in `away` are not `apart`, unless `away` is 0.
+struct Fact {
+  bits: usize,
+  // The value of the function that it is, or `none()`.
+  value: u64,
+  mask: u64,
+  held: u64,
+  low: u64,
+  high: u64,
+  lowSigned: u64,
+  highSigned: u64,
+  away: u64,
+  apart: u64,
+}
+
+fn anything(bits: usize) -> Fact {
+  const full := masked(~0u64, bits)
+  return Fact { .bits = bits, .value = none(), .mask = 0, .held = 0, .low = 0, .high = full, .lowSigned = 0, .highSigned = full, .away = 0, .apart = 0 }
+}
+
+fn larger(one: u64, other: u64) -> u64 { return one > other ? one : other }
+fn smaller(one: u64, other: u64) -> u64 { return one < other ? one : other }
+
+impl Fact {
+  // Has each part of the fact say what the others imply.
+  fn settle(self: &mut Self) {
+    const full := masked(~0u64, self.bits)
+    const sign := 1u64 << @cast<u32>(self.bits - 1)
+    for (round: usize = 0; round < 2; round++) {
+      if (self.away == full && self.low < self.high) {
+        if (self.apart == self.low) { self.low++ }
+        else if (self.apart == self.high) { self.high-- }
+      }
+      self.low = larger(self.low, self.held)
+      self.high = smaller(self.high, self.held | (full & ~self.mask))
+      if (((self.low ^ self.high) & sign) == 0) {
+        self.lowSigned = larger(self.lowSigned, self.low ^ sign)
+        self.highSigned = smaller(self.highSigned, self.high ^ sign)
+      }
+      if (((self.lowSigned ^ self.highSigned) & sign) == 0) {
+        self.low = larger(self.low, self.lowSigned ^ sign)
+        self.high = smaller(self.high, self.highSigned ^ sign)
+      }
+      // The bits above the first in which the two ends differ.
+      const differ := self.low ^ self.high
+      const same := full & ~(differ == 0 ? 0u64 : ~0u64 >> @cast<u32>(clz64(differ)))
+      self.held |= self.low & same & ~self.mask
+      self.mask |= same
+    }
+  }
+
+  fn exactly(bits: usize, value: u64) -> Fact {
+    fact := anything(bits)
+    fact.low = masked(value, bits)
+    fact.high = fact.low
+    fact.settle()
+    return fact
+  }
+
+  // Whether the bits in `mask` are `value`: 1 if so, 0 if not, 2 if that is not known.
+  fn equals(self: &Self, mask: u64, value: u64) -> usize {
+    if ((self.mask & mask & (self.held ^ value)) != 0) { return 0 }
+    if ((self.mask & mask) == mask) { return 1 }
+    if (self.away != 0 && self.away == mask && self.apart == value) { return 0 }
+    if (mask == masked(~0u64, self.bits)) {
+      const flipped := value ^ (1u64 << @cast<u32>(self.bits - 1))
+      if (value < self.low || value > self.high || flipped < self.lowSigned || flipped > self.highSigned) { return 0 }
+    }
+    return 2
+  }
+
+  // Whether `test`, of what the fact is about, has the branch take its first edge.
+  fn decides(self: &Self, test: &Test) -> usize {
+    result: usize = 2
+    if (test.equality) { result = self.equals(test.mask, test.low) } else {
+      const low := test.isSigned ? self.lowSigned : self.low
+      const high := test.isSigned ? self.highSigned : self.high
+      if (low >= test.low && high <= test.high) { result = 1 }
+      else if (high < test.low || low > test.high) { result = 0 }
+    }
+    return result == 2 || !test.negated ? result : 1 - result
+  }
+
+  // Adds that the branch on `test` takes edge `edge`.
+  fn learn(self: &mut Self, test: &Test, edge: usize) {
+    const holds := (edge == 0) != test.negated
+    const full := masked(~0u64, self.bits)
+    if (test.equality) {
+      if (holds) {
+        self.held = (self.held & ~test.mask) | test.low
+        self.mask |= test.mask
+      } else if ((test.mask & (test.mask - 1)) == 0) {
+        // The other value of a single bit.
+        self.held = (self.held & ~test.mask) | (test.mask ^ test.low)
+        self.mask |= test.mask
+      } else if (self.equals(test.mask, test.low) == 2 && (self.away != full || test.mask == full)) {
+        self.away = test.mask
+        self.apart = test.low
+      }
+    } else {
+      low := test.low
+      high := test.high
+      if (!holds) {
+        // One end is that of all values.
+        if (low == 0) {
+          low = high + 1
+          high = full
+        } else {
+          high = low - 1
+          low = 0
+        }
+      }
+      if (test.isSigned) {
+        self.lowSigned = larger(self.lowSigned, low)
+        self.highSigned = smaller(self.highSigned, high)
+      } else {
+        self.low = larger(self.low, low)
+        self.high = smaller(self.high, high)
+      }
+    }
+    self.settle()
+  }
+
+  // Leaves what holds of `other` too.
+  fn meet(self: &mut Self, other: &Fact) {
+    away: u64 = 0
+    apart: u64 = 0
+    if (self.away != 0 && other.equals(self.away, self.apart) == 0) {
+      away = self.away
+      apart = self.apart
+    } else if (other.away != 0 && self.equals(other.away, other.apart) == 0) {
+      away = other.away
+      apart = other.apart
+    }
+    self.away = away
+    self.apart = apart
+    if (self.value != other.value) { self.value = none() }
+    self.mask &= other.mask & ~(self.held ^ other.held)
+    self.held &= self.mask
+    self.low = smaller(self.low, other.low)
+    self.high = larger(self.high, other.high)
+    self.lowSigned = smaller(self.lowSigned, other.lowSigned)
+    self.highSigned = larger(self.highSigned, other.highSigned)
+  }
+
+  // Whether the fact says nothing.
+  fn isEmpty(self: &Self) -> bool {
+    const full := masked(~0u64, self.bits)
+    return self.value == none() && self.mask == 0 && self.away == 0 && self.low == 0 && self.high == full && self.lowSigned == 0 && self.highSigned == full
+  }
+}
+
+// What a search asks about: `value`, or the `kind` at `place` when that is `none()`.
+struct Subject {
+  value: u64,
+  place: Place,
+  kind: Kind,
+}
+
+fn valueSubject(f: &SsaFunction, value: u64) -> Subject {
+  return Subject { .value = value, .place = Place { .form = BaseForm.Absolute, .known = false, .base = 0, .offset = 0 }, .kind = f.kindOf(value) }
+}
+
+fn sameSubject(one: &Subject, other: &Subject) -> bool {
+  if (one.value != other.value || !one.kind.equals(other.kind)) { return false }
+  return one.value != none() || (one.place.form == other.place.form && one.place.base == other.place.base && one.place.offset == other.place.offset)
+}
+
+struct Found {
+  block: usize,
+  subject: Subject,
+  fact: Fact,
+}
+
+// The block that defines `value`, or `NOTHING` for an argument or a constant.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  if (value == none() || f.isConstant(value)) { return NOTHING }
+  const found := f.valueRef(value)
+  if (found.definition == Definition.Parameter) { return found.owner }
+  if (found.definition == Definition.InstResult) { return f.instructionRef(found.owner).block }
+  return NOTHING
+}
+
+fn parameterAt(f: &SsaFunction, block: usize, value: u64) -> usize {
+  const parameters := f.block(block).parameters.asSlice()
+  for (p: usize = 0; p < parameters.len; p++) { if (parameters[p] == value) { return p } }
+  return NOTHING
+}
+
+// `subject` at the start of `block`, as it was called before `edge` of `from` entered it; `value` and
+// `known` are both nothing when that has no name.
+fn carried(f: &SsaFunction, subject: &Subject, block: usize, from: usize, edge: usize) -> Option<Subject> {
+  const name := subject.value != none() ? subject.value : subject.place.base
+  if (subject.value == none() && subject.place.form != BaseForm.Value) { return .Some(*subject) }
+  if (homeOf(f, name) != block) { return .Some(*subject) }
+  const at := parameterAt(f, block, name)
+  const passed := f.block(from).edges.asSlice()[edge].arguments.asSlice()
+  if (at == NOTHING || at >= passed.len) { return .None }
+  if (subject.value != none()) { return .Some(valueSubject(f, passed[at])) }
+  moved := *subject
+  moved.place = placeOf(f, passed[at], subject.place.offset)
+  if (!moved.place.known) { return .None }
+  return .Some(moved)
+}
+
+owned struct Search {
+  escaped: Vec<bool>,
+  captured: Vec<bool>,
+  // What the present search found for the ends of blocks, and the blocks it is in.
+  found: Vec<Found>,
+  open: Vec<usize>,
+  // The blocks with a way in that the graph does not list.
+  joined: Vec<bool>,
+  steps: usize,
+  passed: usize,
+  // How many blocks may still be looked at for reads of tested values, in the whole function.
+  walks: usize,
+}
+
+impl Search {
+  // What is known of `subject` where edge `edge` of `from` enters `block`.
+  fn onEdge(self: &mut Self, f: &SsaFunction, graph: &SsaGraph, subject: &Subject, block: usize, from: usize, edge: usize) -> Result<Fact, AllocError> {
+    const nothing := anything(subject.kind.bits)
+    const exit := f.block(from).exit
+    if (exit != BlockExit.Jump && exit != BlockExit.Branch && exit != BlockExit.Switch) { return .Ok(nothing) }
+    if let .Some(before) = carried(f, subject, block, from, edge) {
+      if (before.value != none() && f.isBits(before.value)) { return .Ok(Fact.exactly(before.kind.bits, f.constantOf(before.value).low)) }
+      fact := try self.atEnd(f, graph, &before, from)
+      if (exit == BlockExit.Branch) {
+        const edges := f.block(from).edges.asSlice()
+        if (edges[1 - edge].block != block) {
+          const test := testOf(f, f.block(from).value)
+          if (test.root != none() && (test.root == before.value || test.root == fact.value)) { fact.learn(&test, edge) }
+        }
+      }
+      return .Ok(fact)
+    }
+    return .Ok(nothing)
+  }
+
+  // What is known of `subject` where `block` ends, before its branch.
+  fn atEnd(self: &mut Self, f: &SsaFunction, graph: &SsaGraph, subject: &Subject, block: usize) -> Result<Fact, AllocError> {
+    const nothing := anything(subject.kind.bits)
+    const known := self.found.asSlice()
+    for (i: usize = 0; i < known.len; i++) { if (known[i].block == block && sameSubject(&known[i].subject, subject)) { return .Ok(known[i].fact) } }
+    if (self.steps == 0) { return .Ok(nothing) }
+    self.steps--
+    const fact := try self.within(f, graph, subject, block)
+    try self.found.push(Found { .block = block, .subject = *subject, .fact = fact })
+    return .Ok(fact)
+  }
+
+  fn within(self: &mut Self, f: &SsaFunction, graph: &SsaGraph, subject: &Subject, block: usize) -> Result<Fact, AllocError> {
+    fact := anything(subject.kind.bits)
+    if (subject.value != none()) {
+      const id := f.producerOf(subject.value)
+      if (id != NOTHING && f.instructionRef(id).block == block) {
+        fact.value = subject.value
+        if (subject.kind.isInteger()) {
+          const active := f.isBoolean(subject.value) ? 1usize : activeBits(f, subject.value)
+          if (active < fact.bits) {
+            fact.high = masked(~0u64, active)
+            fact.settle()
+          }
+        }
+        return .Ok(fact)
+      }
+    } else {
+      const left := leftBefore(f, block, NOTHING, subject.place, subject.kind, self.escaped.asSlice(), self.captured.asSlice(), &mut self.passed)
+      if (left.constant) { return .Ok(Fact.exactly(fact.bits, left.bits)) }
+      if (left.value != none()) {
+        // The value was there before it was stored, and tests of it further up count as well.
+        const held := valueSubject(f, left.value)
+        if (f.isBits(left.value)) { return .Ok(Fact.exactly(fact.bits, f.constantOf(left.value).low)) }
+        if (f.isConstant(left.value)) { return .Ok(fact) }
+        fact = try self.atEnd(f, graph, &held, block)
+        fact.value = left.value
+        return .Ok(fact)
+      }
+      if (left.lost) { return .Ok(fact) }
+    }
+    const preds := graph.predecessorsOf(block)
+    if (block == 0 || preds.len == 0 || preds.len > WAYS || f.block(block).addressTag != 0 || self.joined.asSlice()[block]) { return .Ok(fact) }
+    // Around a loop: nothing is known of what the turn before leaves.
+    const entered := self.open.asSlice()
+    for (i: usize = 0; i < entered.len; i++) { if (entered[i] == block) { return .Ok(fact) } }
+    try self.open.push(block)
+    first := true
+    done := false
+    for (p: usize = 0; p < preds.len && !done; p++) {
+      // A predecessor is listed once for each of its edges here, one after another.
+      if (p > 0 && preds[p] == preds[p - 1]) { continue }
+      const edges := f.block(preds[p]).edges.len()
+      for (e: usize = 0; e < edges && !done; e++) {
+        if (f.block(preds[p]).edges.asSlice()[e].block != block) { continue }
+        const one := try self.onEdge(f, graph, subject, block, preds[p], e)
+        if (first) { fact = one } else { fact.meet(&one) }
+        first = false
+        done = fact.isEmpty()
+      }
+    }
+    _ := self.open.pop()
+    if (first) { return .Ok(anything(subject.kind.bits)) }
+    // A value that this block makes again is no longer the one it was.
+    if (fact.value != none() && homeOf(f, fact.value) == block) { fact.value = none() }
+    return .Ok(fact)
+  }
+}
+
+// What the branch of `block` tests, as it is at the start of the block, or nothing.
+fn subjectOf(search: &mut Search, f: &SsaFunction, block: usize, test: &Test) -> Option<Subject> {
+  if (test.root == none()) { return .None }
+  const id := f.producerOf(test.root)
+  if (id == NOTHING || f.instructionRef(id).block != block) { return .Some(valueSubject(f, test.root)) }
+  if let Operation.Load { offset, isVolatile, .. } = f.instructionRef(id).operation {
+    if (isVolatile) { return .None }
+    const place := placeOf(f, f.operandsOf(id)[0], offset)
+    if (!place.known) { return .None }
+    if (place.form == BaseForm.Value && homeOf(f, place.base) == block && parameterAt(f, block, place.base) == NOTHING) { return .None }
+    const listed := f.block(block).instructions.asSlice()
+    at: usize = 0
+    while (at < listed.len && listed[at] != id) { at++ }
+    search.passed = PASSED
+    const kind := f.instructionRef(id).kind
+    const left := leftBefore(f, block, at, place, kind, search.escaped.asSlice(), search.captured.asSlice(), &mut search.passed)
+    if (left.lost || left.constant || left.value != none()) { return .None }
+    return .Some(Subject { .value = none(), .place = place, .kind = kind })
+  }
+  return .None
+}
+
+// Notes in `kept` the instructions of `block` that a way on along its edge `edge` still needs, and
+// answers how many count, or more than `MOST` when the block can't be copied. `uses` counts how often
+// each value is read, and does so again afterwards. Of the loads only `settled` may go: it reads what the way in has
+// read or written, so that it can't trap.
+fn keptOn(f: &SsaFunction, block: usize, edge: usize, settled: usize, uses: &mut [usize], kept: &mut Vec<bool>) -> Result<usize, AllocError> {
+  const found := f.block(block)
+  const listed := found.instructions.asSlice()
+  kept.clear()
+  count: usize = 0
+  unread := Vec<u64>.new(f.allocator())
+  if (found.exit == BlockExit.Branch) {
+    try unread.push(found.value)
+    try unread.pushSlice(found.edges.asSlice()[1 - edge].arguments.asSlice())
+  }
+  for (u: usize = 0; u < unread.len(); u++) { uses[@cast<usize>(unread.asSlice()[u])] -= 1 }
+  for (i: usize = 0; i < listed.len; i++) { try kept.push(false) }
+  for (i := listed.len; i > 0; i--) {
+    const id := listed[i - 1]
+    const inst := f.instructionRef(id)
+    if (inst.removed) { continue }
+    needed := inst.resultCount() != 1 || uses[@cast<usize>(inst.result)] != 0
+    if (id != settled && (f.mayTrap(id) || f.isStrictFloatOp(id))) { needed = true }
+    if (needed) {
+      match inst.operation {
+        Operation.Load { isVolatile, .. } => { count += isVolatile ? MOST + 1 : 1usize },
+        Operation.Store { isVolatile, .. } => { count += isVolatile ? MOST + 1 : 1usize },
+        Operation.Offset { .. } | Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {},
+        Operation.BlockAddress { .. } => { count += MOST + 1 },
+        _ => { count += inst.operation.isPure() && inst.resultCount() == 1 && !inst.kind.isVector() ? 1usize : MOST + 1 },
+      }
+      kept.asMutSlice()[i - 1] = true
+    } else {
+      const ops := f.operandsOf(id)
+      for (o: usize = 0; o < ops.len; o++) { uses[@cast<usize>(ops[o])] -= 1 }
+      try unread.pushSlice(ops)
+    }
+  }
+  for (u: usize = 0; u < unread.len(); u++) { uses[@cast<usize>(unread.asSlice()[u])] += 1 }
+  return .Ok(count)
+}
+
+fn plainBlock(f: &SsaFunction, block: usize) -> bool {
+  const listed := f.block(block).instructions.asSlice()
+  if (listed.len > 32) { return false }
+  for (i: usize = 0; i < listed.len; i++) {
+    const inst := f.instructionRef(listed[i])
+    if (inst.removed || inst.operation.isPure()) { continue }
+    const fine := match inst.operation {
+      Operation.Load { isVolatile, .. } => !isVolatile,
+      Operation.Store { isVolatile, .. } => !isVolatile,
+      Operation.SlotStart { .. } | Operation.SlotEnd { .. } => true,
+      _ => false,
+    }
+    if (!fine) { return false }
+  }
+  return true
+}
+
+fn replacementOf(from: &[u64], to: &[u64], value: u64) -> u64 {
+  for (i: usize = 0; i < from.len; i++) { if (from[i] == value) { return to[i] } }
+  return value
+}
+
+// Adds a copy of `block` with the instructions `kept` that goes on along edge `edge`; `arrived` gets
+// the copy's parameters and `computed` what it makes for each instruction, or `none()`. The load `settled`
+// gives `constant`, unless that is `none()`.
+fn copyWithout(f: &mut SsaFunction, block: usize, edge: usize, settled: usize, constant: u64, kept: &[bool], arrived: &mut Vec<u64>, computed: &mut Vec<u64>) -> Result<usize, AllocError> {
+  const a := f.allocator()
+  const target := f.block(block).edges.asSlice()[edge].block
+  const place := f.block(block).place
+  nothing: [1]u64 = { none() }
+  const copy := try f.addJumpBlock(target, nothing[..0], place)
+  from := Vec<u64>.new(a)
+  to := Vec<u64>.new(a)
+  for (p: usize = 0; p < f.block(block).parameters.len(); p++) {
+    const parameter := f.block(block).parameters.asSlice()[p]
+    const kind := f.kindOf(parameter)
+    const own := try f.addParameter(copy, kind)
+    try from.push(parameter)
+    try to.push(own)
+    try arrived.push(own)
+  }
+  const count := f.block(block).instructions.len()
+  for (i: usize = 0; i < count; i++) {
+    const id := f.block(block).instructions.asSlice()[i]
+    if (!kept[i]) {
+      try computed.push(none())
+      continue
+    }
+    const inst := f.instruction(id)
+    if (id == settled && constant != none()) {
+      try from.push(inst.result)
+      try to.push(constant)
+      try computed.push(constant)
+      continue
+    }
+    operands := Vec<u64>.new(a)
+    for (o: usize = 0; o < f.operandsOf(id).len; o++) { try operands.push(replacementOf(from.asSlice(), to.asSlice(), f.operandsOf(id)[o])) }
+    const end := f.block(copy).instructions.len()
+    const made := try f.insertInstruction(copy, end, inst.operation, inst.kind, operands.asSlice(), inst.place)
+    if (inst.resultCount() == 1) {
+      try from.push(inst.result)
+      try to.push(made)
+      try computed.push(made)
+    } else {
+      try computed.push(none())
+    }
+  }
+  passed := Vec<u64>.new(a)
+  for (p: usize = 0; p < f.block(block).edges.asSlice()[edge].arguments.len(); p++) {
+    try passed.push(replacementOf(from.asSlice(), to.asSlice(), f.block(block).edges.asSlice()[edge].arguments.asSlice()[p]))
+  }
+  try f.setJump(copy, target, passed.asSlice())
+  return .Ok(copy)
+}
+
+// Notes in `inside` which edges of `block` stay in the loop that it is the header of. `graph` lists
+// the first `graphed` blocks.
+fn loopEdges(f: &SsaFunction, graph: &SsaGraph, graphed: usize, block: usize, inside: &mut [bool]) -> Result<bool, AllocError> {
+  const preds := graph.predecessorsOf(block)
+  seen := Vec<usize>.new(f.allocator())
+  for (p: usize = 0; p < preds.len; p++) { if (graph.orderOf(preds[p]) >= graph.orderOf(block)) { try seen.push(preds[p]) } }
+  if (seen.isEmpty()) { return .Ok(false) }
+  marks := try Vec<bool>.zeroed(f.allocator(), graph.reversePostorder().len)
+  marks.asMutSlice()[graph.orderOf(block)] = true
+  while let .Some(b) = seen.pop() {
+    const at := graph.orderOf(b)
+    if (at >= marks.len() || marks.asSlice()[at]) { continue }
+    marks.asMutSlice()[at] = true
+    const above := graph.predecessorsOf(b)
+    for (p: usize = 0; p < above.len; p++) { try seen.push(above[p]) }
+  }
+  const edges := f.block(block).edges.asSlice()
+  for (e: usize = 0; e < 2; e++) {
+    // A copy that an edge got already is not in the graph.
+    const at := edges[e].block < graphed ? graph.orderOf(edges[e].block) : NOTHING
+    inside[e] = edges[e].block >= graphed || (at < marks.len() && marks.asSlice()[at])
+  }
+  return .Ok(true)
+}
+
+// A way to a test: edge `edge` of `from`, straight into the block that tests, or into `through`, which
+// always goes on to that. The test then takes edge `outcome`.
+struct Way {
+  from: usize,
+  edge: usize,
+  through: usize,
+  outcome: usize,
+  fact: Fact,
+}
+
+owned struct Rebuilt {
+  edges: Vec<Threaded>,
+  arrived: Vec<Vec<u64>>,
+  computed: Vec<Vec<u64>>,
+  // The blocks that have a copy.
+  threaded: Vec<bool>,
+}
+
+fn passes(f: &SsaFunction, block: usize, edge: usize, value: u64) -> bool {
+  const passed := f.block(block).edges.asSlice()[edge].arguments.asSlice()
+  for (p: usize = 0; p < passed.len; p++) { if (passed[p] == value) { return true } }
+  return false
+}
+
+fn names(f: &SsaFunction, block: usize, value: u64) -> bool {
+  const found := f.block(block)
+  if (found.value == value || found.secondValue == value || found.thirdValue == value || found.fourthValue == value) { return true }
+  const listed := found.instructions.asSlice()
+  for (i: usize = 0; i < listed.len; i++) {
+    if (f.instructionRef(listed[i]).removed) { continue }
+    const ops := f.operandsOf(listed[i])
+    for (o: usize = 0; o < ops.len; o++) { if (ops[o] == value) { return true } }
+  }
+  const edges := found.edges.asSlice()
+  for (e: usize = 0; e < edges.len; e++) { if (passes(f, block, e, value)) { return true } }
+  return false
+}
+
+// Whether a block names `value` on a way from `start` that does not enter `home`; also true when `budget`
+// has too few blocks to tell.
+fn readsFrom(f: &SsaFunction, start: usize, home: usize, value: u64, budget: &mut usize) -> Result<bool, AllocError> {
+  if (start == home) { return .Ok(false) }
+  seen := try Vec<bool>.zeroed(f.allocator(), f.blockCount())
+  work := Vec<usize>.new(f.allocator())
+  seen.asMutSlice()[start] = true
+  try work.push(start)
+  while let .Some(b) = work.pop() {
+    if (*budget == 0 || names(f, b, value)) { return .Ok(true) }
+    *budget -= 1
+    const edges := f.block(b).edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const next := edges[e].block
+      if (next == home || seen.asSlice()[next]) { continue }
+      seen.asMutSlice()[next] = true
+      try work.push(next)
+    }
+  }
+  return .Ok(false)
+}
+
+// Whether anything reads `value`, made in `block`, or what `block` made of it, once edge `edge` leaves
+// or for an effect in `block`.
+fn readsOn(f: &SsaFunction, block: usize, edge: usize, value: u64, budget: &mut usize) -> Result<bool, AllocError> {
+  const listed := f.block(block).instructions.asSlice()
+  made := Vec<u64>.new(f.allocator())
+  try made.push(value)
+  for (i: usize = 0; i < listed.len; i++) {
+    const inst := f.instructionRef(listed[i])
+    if (inst.removed) { continue }
+    const ops := f.operandsOf(listed[i])
+    from := false
+    for (o: usize = 0; o < ops.len; o++) { for (m: usize = 0; m < made.len(); m++) { if (ops[o] == made.asSlice()[m]) { from = true } } }
+    if (!from) { continue }
+    if (!inst.operation.isPure() || inst.resultCount() != 1) { return .Ok(true) }
+    try made.push(inst.result)
+  }
+  for (m: usize = 0; m < made.len(); m++) {
+    const one := made.asSlice()[m]
+    if (one != none() && (passes(f, block, edge, one) || try readsFrom(f, f.block(block).edges.asSlice()[edge].block, block, one, budget))) { return .Ok(true) }
+  }
+  return .Ok(false)
+}
+
+// Removes what only the test that ended `block` read: the load `settled`, and what was made of it.
+fn dropTest(f: &mut SsaFunction, block: usize, settled: usize) -> Result<bool, AllocError> {
+  uses := try f.liveUseCounts()
+  for (i := f.block(block).instructions.len(); i > 0; i--) {
+    const id := f.block(block).instructions.asSlice()[i - 1]
+    const inst := f.instructionRef(id)
+    if (inst.removed || inst.resultCount() != 1 || uses.asSlice()[@cast<usize>(inst.result)] != 0) { continue }
+    if (id != settled && (!inst.operation.isPure() || f.mayTrap(id) || f.isStrictFloatOp(id))) { continue }
+    const ops := f.operandsOf(id)
+    for (o: usize = 0; o < ops.len; o++) { uses.asMutSlice()[@cast<usize>(ops[o])] -= 1 }
+    f.remove(id)
+  }
+  return .Ok(true)
+}
+
+// Points the edges of `ways` through `through` with the outcome `outcome` at one copy of `block` with the
+// instructions `kept`, which goes on along edge `edge`. `settled` is the tested load, if it is there.
+fn redirect(f: &mut SsaFunction, search: &mut Search, out: &mut Rebuilt, ways: &[Way], through: usize, outcome: usize, block: usize, edge: usize, settled: usize, kept: &[bool]) -> Result<bool, AllocError> {
+  const a := f.allocator()
+  constant := none()
+  if (settled != NOTHING) {
+    fact := anything(1)
+    first := true
+    for (w: usize = 0; w < ways.len; w++) {
+      if (ways[w].through != through || ways[w].outcome != outcome) { continue }
+      if (first) { fact = ways[w].fact } else { fact.meet(&ways[w].fact) }
+      first = false
+    }
+    const kind := f.instructionRef(settled).kind
+    // Any constant will do for a value that nothing reads on this way.
+    const known := fact.low == fact.high || !(try readsOn(f, block, edge, f.instructionRef(settled).result, &mut search.walks))
+    if (known) { constant = try f.constant(kind, fact.low) }
+  }
+  own := Vec<u64>.new(a)
+  made := Vec<u64>.new(a)
+  const copy := try copyWithout(f, block, edge, settled, constant, kept, &mut own, &mut made)
+  try out.edges.push(Threaded { .from = NOTHING, .edge = 0, .through = block, .taken = edge, .by = copy })
+  try out.arrived.push(own)
+  try out.computed.push(made)
+  out.threaded.asMutSlice()[block] = true
+  const onward := f.block(copy).edges.asSlice()[0].block
+  if (onward < search.joined.len()) { search.joined.asMutSlice()[onward] = true }
+  for (w: usize = 0; w < ways.len; w++) {
+    const way := ways[w]
+    if (way.through != through || way.outcome != outcome) { continue }
+    passed := Vec<u64>.new(a)
+    try passed.pushSlice(f.block(way.from).edges.asSlice()[way.edge].arguments.asSlice())
+    try f.setEdge(way.from, way.edge, copy, passed.asSlice())
+  }
+  return .Ok(true)
+}
+
+// Whether a copy of `block` for `ways` through `through` with the outcome `outcome` may hold `count`
+// instructions: none if all those ways are unlikely.
+fn worthwhile(ways: &[Way], through: usize, outcome: usize, rare: &[bool], count: usize) -> bool {
+  any := false
+  usual := false
+  for (w: usize = 0; w < ways.len; w++) {
+    if (ways[w].through != through || ways[w].outcome != outcome) { continue }
+    any = true
+    if (ways[w].from >= rare.len || !rare[ways[w].from]) { usual = true }
+  }
+  return any && count <= (usual ? MOST : 0usize)
+}
+
+// Adds to `ways` those into `from`, a small block that always goes on to `block`, that settle `test` of
+// `subject` in `block`.
+fn waysThrough(search: &mut Search, f: &SsaFunction, graph: &SsaGraph, subject: &Subject, test: &Test, block: usize, from: usize, ways: &mut Vec<Way>) -> Result<bool, AllocError> {
+  const preds := graph.predecessorsOf(from)
+  if (from == 0 || preds.len < 2 || preds.len > WAYS || f.block(from).exit != BlockExit.Jump || f.block(from).addressTag != 0
+    || search.joined.asSlice()[from] || !plainBlock(f, from)) { return .Ok(false) }
+  // Not past the header of a loop into it.
+  for (p: usize = 0; p < preds.len; p++) { if (graph.orderOf(preds[p]) >= graph.orderOf(from)) { return .Ok(false) } }
+  if let .Some(before) = carried(f, subject, block, from, 0) {
+    if (before.value != none()) {
+      const id := f.producerOf(before.value)
+      if (f.isConstant(before.value) || (id != NOTHING && f.instructionRef(id).block == from)) { return .Ok(false) }
+    } else {
+      search.passed = PASSED
+      const left := leftBefore(f, from, NOTHING, before.place, before.kind, search.escaped.asSlice(), search.captured.asSlice(), &mut search.passed)
+      if (left.lost || left.constant || left.value != none()) { return .Ok(false) }
+    }
+    for (p: usize = 0; p < preds.len; p++) {
+      const exit := f.block(preds[p]).exit
+      if ((p > 0 && preds[p] == preds[p - 1]) || (exit != BlockExit.Jump && exit != BlockExit.Branch)) { continue }
+      for (e: usize = 0; e < f.block(preds[p]).edges.len(); e++) {
+        if (f.block(preds[p]).edges.asSlice()[e].block != from) { continue }
+        const fact := try search.onEdge(f, graph, &before, from, preds[p], e)
+        const holds := fact.decides(test)
+        if (holds != 2) { try ways.push(Way { .from = preds[p], .edge = e, .through = from, .outcome = holds == 1 ? 0usize : 1usize, .fact = fact }) }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+fn meet(met: &mut [u8], offset: u64) {
+  const at := @cast<usize>(offset & 255)
+  if (met[at] < 2) { met[at]++ }
+}
+
+// Notes in `met` how many tests and stores there are of fields at each distance from what they belong to,
+// so that a field with nothing but one test is not looked for further up.
+fn countFields(f: &SsaFunction, met: &mut [u8]) {
+  for (b: usize = 0; b < f.blockCount(); b++) {
+    const listed := f.block(b).instructions.asSlice()
+    for (i: usize = 0; i < listed.len; i++) {
+      if let Operation.Store { offset, .. } = f.instructionRef(listed[i]).operation { meet(met, placeOf(f, f.operandsOf(listed[i])[1], offset).offset) }
+    }
+    if (f.block(b).exit != BlockExit.Branch) { continue }
+    const id := f.producerOf(testOf(f, f.block(b).value).root)
+    if (id == NOTHING) { continue }
+    if let Operation.Load { offset, .. } = f.instructionRef(id).operation { meet(met, placeOf(f, f.operandsOf(id)[0], offset).offset) }
+  }
+}
+
+/// Sends each edge into a block whose test it settles past the test; answers whether it moved any, in
+/// which case `graph` no longer describes `f`. Run it again then: an edge into a small block before
+/// the one that tests gets a copy of the small block first.
+pub fn thread(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.blockCount() < 3 || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false) }
+  const a := f.allocator()
+  f.sweep()
+  const blocks := f.blockCount()
+  search: Search = {
+    .escaped = try escapedSlots(f, graph), .captured = try escapedExclusives(f, graph), .found = Vec<Found>.new(a), .open = Vec<usize>.new(a),
+    .joined = try Vec<bool>.zeroed(a, blocks), .steps = 0, .passed = 0, .walks = 4096 + 32 * blocks,
+  }
+  out: Rebuilt = {
+    .edges = Vec<Threaded>.new(a), .arrived = Vec<Vec<u64>>.new(a), .computed = Vec<Vec<u64>>.new(a), .threaded = try Vec<bool>.zeroed(a, blocks),
+  }
+  rare := Vec<bool>.new(a)
+  // How often each value is read. The copies of a block read their own values, and those of the blocks
+  // before it, which the block itself still reads.
+  uses := Vec<usize>.new(a)
+  met := try Vec<u8>.zeroed(a, 256)
+  countFields(f, met.asMutSlice())
+  weighed := false
+  kept := Vec<bool>.new(a)
+  before := Vec<bool>.new(a)
+  ways := Vec<Way>.new(a)
+  changed := false
+  const order := graph.reversePostorder()
+  for (o: usize = 1; o < order.len; o++) {
+    const block := order[o]
+    const preds := graph.predecessorsOf(block)
+    if (f.block(block).exit != BlockExit.Branch || f.block(block).addressTag != 0 || preds.len > WAYS || search.joined.asSlice()[block]) { continue }
+    const next := f.block(block).edges.asSlice()
+    if (next[0].block == next[1].block || next[0].block == block || next[1].block == block) { continue }
+    const test := testOf(f, f.block(block).value)
+    if (test.root == none()) { continue }
+    // No edge may go past a loop's header into the loop.
+    inside: [2]bool = { false, false }
+    _ := try loopEdges(f, graph, blocks, block, inside[..])
+    if (inside[0] && inside[1]) { continue }
+    if let .Some(subject) = subjectOf(&mut search, f, block, &test) {
+      if (subject.value == none() && met.asSlice()[@cast<usize>(subject.place.offset & 255)] < 2) { continue }
+      const settled := subject.value == none() ? f.producerOf(test.root) : NOTHING
+      search.found.clear()
+      search.open.clear()
+      search.steps = STEPS
+      search.passed = PASSED
+      ways.clear()
+      total: usize = 0
+      outcomes: [3]usize = { 0, 0, 0 }
+      const copyable := plainBlock(f, block)
+      for (p: usize = 0; p < preds.len; p++) {
+        if (p > 0 && preds[p] == preds[p - 1]) { continue }
+        for (e: usize = 0; e < f.block(preds[p]).edges.len(); e++) {
+          if (f.block(preds[p]).edges.asSlice()[e].block != block) { continue }
+          total++
+          const exit := f.block(preds[p]).exit
+          const fact := try search.onEdge(f, graph, &subject, block, preds[p], e)
+          const holds := fact.decides(&test)
+          outcomes[holds] += 1
+          // The edges of a switch stay as they are.
+          if (exit != BlockExit.Jump && exit != BlockExit.Branch) { continue }
+          if (holds != 2) { try ways.push(Way { .from = preds[p], .edge = e, .through = block, .outcome = holds == 1 ? 0usize : 1usize, .fact = fact }) }
+          else if (copyable) { _ := try waysThrough(&mut search, f, graph, &subject, &test, block, preds[p], &mut ways) }
+        }
+      }
+      if (ways.len() == 0) { continue }
+      if (outcomes[1] == total || outcomes[0] == total) {
+        const edge: usize = outcomes[1] == total ? 0 : 1
+        const target := f.block(block).edges.asSlice()[edge].block
+        passed := Vec<u64>.new(a)
+        try passed.pushSlice(f.block(block).edges.asSlice()[edge].arguments.asSlice())
+        try f.setJump(block, target, passed.asSlice())
+        _ := try dropTest(f, block, settled)
+        changed = true
+        continue
+      }
+      if (!copyable) { continue }
+      if (!weighed) {
+        // The new blocks are not asked about, and the others keep their numbers.
+        rare = try rareBlocks(f, graph)
+        uses = try f.liveUseCounts()
+        weighed = true
+      }
+      for (edge: usize = 0; edge < 2; edge++) {
+        if (inside[edge]) { continue }
+        const count := try keptOn(f, block, edge, settled, uses.asMutSlice(), &mut kept)
+        if (worthwhile(ways.asSlice(), block, edge, rare.asSlice(), count)) {
+          _ := try redirect(f, &mut search, &mut out, ways.asSlice(), block, edge, block, edge, settled, kept.asSlice())
+          changed = true
+        }
+        for (p: usize = 0; p < preds.len; p++) {
+          const small := preds[p]
+          if (small == block || out.threaded.asSlice()[small] || !worthwhile(ways.asSlice(), small, edge, rare.asSlice(), count)) { continue }
+          const more := try keptOn(f, small, 0, NOTHING, uses.asMutSlice(), &mut before)
+          if (!worthwhile(ways.asSlice(), small, edge, rare.asSlice(), count + more)) { continue }
+          _ := try redirect(f, &mut search, &mut out, ways.asSlice(), small, edge, small, 0, NOTHING, before.asSlice())
+          changed = true
+        }
+      }
+    }
+  }
+  if (out.edges.len() != 0) {
+    _ := try rebuild(f, out.edges.asSlice(), out.arrived.asSlice(), out.computed.asSlice(), out.threaded.asSlice(), true)
+  } else if (changed) {
+    _ := try f.compact()
+  }
+  // Only now, as `computed` goes by position.
+  if (changed) { f.sweep() }
+  return .Ok(changed)
+}
+
+test "backend.ssa_settled_tests sends each way past a test of a field that it settled" {
+  const a := testAlloc()
+  const byte := Kind.integer(8)
+  // 0: nothing on the way writes the field. 1: one way writes it through another pointer. 2: one way
+  // calls a function. 3: the second read is volatile. 4: the second test heads a loop. 5: what was read is
+  // also written elsewhere, extended.
+  for (variant := 0usize; variant < 6; variant++) {
+    f := expectOk(SsaFunction.make(a, "again", 64))
+    f.setResult(byte)
+    const from := expectOk(f.argument(Kind.address(64)))
+    const beside := expectOk(f.argument(Kind.address(64)))
+    const given := expectOk(f.argument(byte))
+    for (b := 0usize; b < 6; b++) { _ := expectOk(f.newBlock()) }
+    const zero := expectOk(f.integer(8, 0))
+    const args: [1]u64 = { from }
+    f.startBlock(0)
+    const first := expectOk(f.load(byte, from, 8, 1))
+    const isSet := expectOk(f.compare(Predicate.Ne, first, zero))
+    expectTrue(expectOk(f.branchIf(isSet, 1, 2)))
+    f.startBlock(1)
+    expectTrue(expectOk(f.store(given, variant == 1 ? beside : from, 9, 1)))
+    if (variant == 2) { _ := expectOk(f.call("other", args[..], Kind.unit())) }
+    expectTrue(expectOk(f.jump(3)))
+    f.startBlock(2)
+    expectTrue(expectOk(f.store(given, from, 10, 1)))
+    expectTrue(expectOk(f.jump(3)))
+    f.startBlock(3)
+    const second := variant == 3 ? expectOk(f.loadVolatile(byte, from, 8, 1)) : expectOk(f.load(byte, from, 8, 1))
+    if (variant == 5) {
+      const wide := expectOk(f.cast(Cast.ZExt, second, Kind.integer(16)))
+      expectTrue(expectOk(f.store(wide, from, 12, 2)))
+    }
+    const again := expectOk(f.compare(Predicate.Ne, second, zero))
+    expectTrue(expectOk(f.branchIf(again, 4, 5)))
+    f.startBlock(4)
+    if (variant == 4) {
+      _ := expectOk(f.call("other", args[..], Kind.unit()))
+      expectTrue(expectOk(f.jump(3)))
+    } else {
+      expectTrue(expectOk(f.ret(given)))
+    }
+    f.startBlock(5)
+    expectTrue(expectOk(f.ret(zero)))
+    expectTrue(expectOk(f.finish()))
+    const graph := expectOk(SsaGraph.of(a, &f))
+    expectTrue(expectOk(thread(&mut f, &graph)) == (variant != 3))
+    expectNone(expectOk(verify.check(a, &f)))
+    // The way with the field set, and the one without.
+    const copy := f.block(1).edges.at(0).block
+    expectTrue((copy != 3) == (variant == 0 || variant == 5))
+    // That the field is not zero does not tell what to write.
+    if (variant == 5) {
+      const last := f.block(copy).instructions.asSlice()[f.block(copy).instructions.len() - 1]
+      expectTrue(!f.isConstant(f.operandsOf(last)[0]))
+    }
+    expectTrue((f.block(2).edges.at(0).block != 3) == (variant != 3))
+  }
+}

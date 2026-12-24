@@ -28,10 +28,11 @@ import backend.ssa_function {
   SsaFunction,
   none,
 }
+import backend.ssa_lanes { mostInLane, mostInPairs }
 import backend.x86_encode as enc
 import backend.x86_encode { Alu, Mem as X86Mem, Shift }
 import backend.x86_frame.types as xf
-import backend.x86_frame.types { FramePlan }
+import backend.x86_frame.types { FramePlan, Weave, weaveOf }
 import backend.x86_object as xobj
 import backend.x86_object { Function, ObjectError, Relocation, RelocationKind, RodataJumpEntry, Unsupported }
 import backend.x86_unwind { UnwindInfo }
@@ -43,7 +44,12 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { clz64 }
+test import backend.ssa_verification as verify
+test import std.testing { expectNone, expectOk, expectTrue, testAlloc }
 fn splatLanes32(function: &SsaFunction, v: u64) -> bool
+fn laneBits(function: &SsaFunction, value: u64) -> usize
+fn fillsLowWord(function: &SsaFunction, value: u64, by: u64) -> bool
 
 // Forward declarations
 fn loadVectorLane(em: &mut xst.Emitter, kind: Kind, baseReg: u8, idxReg: u8, dstGp: u8, dstXmm: u8) -> Result<bool, AllocError>
@@ -168,6 +174,19 @@ fn takeSplat(em: &mut xst.Emitter, value: u64) -> usize {
   _ := em.relocations.pop()
   em.splatVal = none()
   return em.splatConst
+}
+
+// Takes back the code that repeated a register in every lane of `value` when it was the last thing
+// emitted, for the shift `shift` in the same block that needs only the register. Answers the
+// register, or none.
+fn takeAmount(em: &mut xst.Emitter, function: &SsaFunction, value: u64, shift: u64) -> u8 {
+  if (value == none() || em.amountVal != value || em.amountEnd != em.code.len()) { return xf.regNone() }
+  const made := function.producerOf(value)
+  const used := function.producerOf(shift)
+  if (made == ~0usize || used == ~0usize || function.instructionRef(made).block != function.instructionRef(used).block) { return xf.regNone() }
+  em.code.truncate(em.amountStart)
+  em.amountVal = none()
+  return em.amountReg
 }
 
 fn isGuaranteedUniformVec(function: &SsaFunction, value: u64) -> bool {
@@ -397,6 +416,20 @@ fn emitVector128Shift(em: &mut xst.Emitter, function: &SsaFunction, op: Binary, 
 
   // Dynamic shift count path.
   const shiftOp := ((op == Binary.Shl) ? (Shift.Shl) : (((op == Binary.LShr) ? (Shift.Shr) : (Shift.Sar))))
+  if (kind.bits == 32 || kind.bits == 16) {
+    const amount := takeAmount(em, function, right, result)
+    if (amount != xf.regNone()) {
+      try enc.movRr32(&mut em.code, enc.rax(), amount)
+      try enc.aluRi32(&mut em.code, Alu.And, enc.rax(), @cast<i32>(kind.bits - 1usize))
+      try xst.emitMovdToXmm(em, 2, enc.rax())
+      const workDst := xst.dstXmmOrScratch(em, result, 0)
+      try xval.loadVec128(em, function, left, workDst)
+      if (op == Binary.Shl) { try xst.emitPsllRr(em, laneBytes, workDst, 2) }
+      else if (op == Binary.LShr) { try xst.emitPsrlRr(em, laneBytes, workDst, 2) }
+      else { try xst.emitPsraRr(em, laneBytes, workDst, 2) }
+      return xval.storeVec128(em, result, workDst)
+    }
+  }
   const valXmm := try xval.xmmOrLoadVec128(em, function, left, 0)
   const cntXmm := try xval.xmmOrLoadVec128(em, function, right, 1)
   const uniform := isGuaranteedUniformVec(function, right)
@@ -605,6 +638,20 @@ fn emitVector128Rotate(em: &mut xst.Emitter, function: &SsaFunction, left: bool,
 // synthesize with PXOR, and arbitrary vector loads may be unaligned.
 fn foldableVectorConstant(function: &SsaFunction, value: u64) -> bool {
   return function.value(value).definition == Definition.Const && function.constantOf(value).low != 0
+}
+
+// The register that has the constant `value` where `result` is computed, or `regNone()`.
+fn keptConstant(em: &xst.Emitter, function: &SsaFunction, value: u64, result: u64) -> u8 {
+  if (em.kept.isEmpty() || !function.isBits(value)) { return xf.regNone() }
+  const producer := function.producerOf(result)
+  if (producer == ~0usize) { return xf.regNone() }
+  const block := function.instructionRef(producer).block
+  const image := xf.laneImage(function.constantOf(value).low, @cast<usize>(function.kindOf(value).bits))
+  const kept := em.kept.asSlice()
+  for (i := 0usize; i < kept.len; i++) {
+    if (kept[i].block == block && kept[i].image == image) { return xst.valXmm(em, kept[i].own) }
+  }
+  return xf.regNone()
 }
 
 fn packedConstantOffset(em: &mut xst.Emitter, function: &SsaFunction, value: u64) -> Result<usize, AllocError> {
@@ -969,19 +1016,42 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
       }
       const foldRight := foldableVectorConstant(function, right)
       const foldLeft := op != Binary.Sub && foldableVectorConstant(function, left)
-      if ((foldRight || foldLeft) && !(op == Binary.Mul && laneBytes == 4)) {
+      // Lanes below 1 << 15 are pairs of signed words with a zero on top.
+      const narrow := op == Binary.Mul && laneBytes == 4 && laneBits(function, left) <= 15 && laneBits(function, right) <= 15
+      // A product with `k * 0x10001` that fits the low word of its lane is that word twice.
+      const twice := !narrow && op == Binary.Mul && laneBytes == 4 && (foldRight || foldLeft)
+        && fillsLowWord(function, foldRight ? left : right, function.constantOf(foldRight ? right : left).low)
+      if ((foldRight || foldLeft) && (narrow || twice || !(op == Binary.Mul && laneBytes == 4))) {
         const workDst := xst.dstXmmOrScratch(em, result, 0)
         try xval.loadVec128(em, function, foldRight ? left : right, workDst)
-        const roOff := try packedConstantOffset(em, function, foldRight ? right : left)
+        const kept := keptConstant(em, function, foldRight ? right : left, result)
         const mem := X86Mem.ripRel(0)
         dispAt := 0usize
-        if (op == Binary.Add) { dispAt = try enc.paddRm(&mut em.code, laneBytes, workDst, mem) }
+        if (kept != xf.regNone()) {
+          if (op == Binary.Add) { _ := try enc.padd(&mut em.code, laneBytes, workDst, kept) }
+          else if (op == Binary.Sub) { _ := try enc.psub(&mut em.code, laneBytes, workDst, kept) }
+          else if (narrow) { _ := try enc.pmaddwd(&mut em.code, workDst, kept) }
+          else if (op == Binary.Mul) { _ := try enc.pmullw(&mut em.code, workDst, kept) }
+          else if (op == Binary.And) { _ := try enc.pand(&mut em.code, workDst, kept) }
+          else if (op == Binary.Or) { _ := try enc.por(&mut em.code, workDst, kept) }
+          else { _ := try enc.pxor(&mut em.code, workDst, kept) }
+        }
+        else if (op == Binary.Add) { dispAt = try enc.paddRm(&mut em.code, laneBytes, workDst, mem) }
         else if (op == Binary.Sub) { dispAt = try enc.psubRm(&mut em.code, laneBytes, workDst, mem) }
+        else if (narrow) { dispAt = try enc.pmaddwdRm(&mut em.code, workDst, mem) }
         else if (op == Binary.Mul) { dispAt = try enc.pmullwRm(&mut em.code, workDst, mem) }
         else if (op == Binary.And) { dispAt = try enc.pandRm(&mut em.code, workDst, mem) }
         else if (op == Binary.Or) { dispAt = try enc.porRm(&mut em.code, workDst, mem) }
         else { dispAt = try enc.pxorRm(&mut em.code, workDst, mem) }
-        try xst.addRodataReloc(em, dispAt, roOff)
+        if (kept == xf.regNone()) {
+          const roOff := try packedConstantOffset(em, function, foldRight ? right : left)
+          try xst.addRodataReloc(em, dispAt, roOff)
+        }
+        if (twice) {
+          _ := try xst.emitMovapsRr(em, 1, workDst)
+          try xst.emitPsllImm(em, 4, 1, 16)
+          try xst.emitPorRr(em, workDst, 1)
+        }
         return xval.storeVec128(em, result, workDst)
       }
       lhs := left
@@ -1000,6 +1070,7 @@ pub fn emitVectorBinary(em: &mut xst.Emitter, function: &SsaFunction, op: Binary
       const rhsXmm := lhs == rhs ? workDst : try xval.xmmOrLoadVec128(em, function, rhs, 1)
       if (op == Binary.Add) { try enc.padd(&mut em.code, laneBytes, workDst, rhsXmm) }
       else if (op == Binary.Sub) { try enc.psub(&mut em.code, laneBytes, workDst, rhsXmm) }
+      else if (narrow) { _ := try enc.pmaddwd(&mut em.code, workDst, rhsXmm) }
       else if (op == Binary.Mul && laneBytes == 4) {
         if (xst.hasFeat(em, xf.featSse41())) {
           try enc.pmulld(&mut em.code, workDst, rhsXmm)
@@ -2455,6 +2526,7 @@ pub fn emitSplat(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, scala
       try xst.addRodataReloc(em, dispAt, roOff)
     } else {
       const srcReg := try xval.regOrLoad(em, function, scalar, enc.rax())
+      const start := em.code.len()
       if (kind.bits == 64) {
         try xst.emitMovqToXmm(em, workDst, srcReg)
         try xst.emitPunpcklqdqRr(em, workDst, workDst)
@@ -2470,6 +2542,13 @@ pub fn emitSplat(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, scala
         try xst.emitPunpcklbwRr(em, workDst, workDst)
         try xst.emitPunpcklwdRr(em, workDst, workDst)
         try xst.emitPshufdRr(em, workDst, workDst, 0)
+      }
+      if (sz == 16 && (kind.bits == 16 || kind.bits == 32) && rDst != xf.regNone() && srcReg == xst.valReg(em, scalar)
+        && em.frame.valueUses.asSlice()[@cast<usize>(result)] == 1) {
+        em.amountVal = result
+        em.amountStart = start
+        em.amountEnd = em.code.len()
+        em.amountReg = srcReg
       }
     }
     if (sz == 16) {
@@ -2538,6 +2617,26 @@ pub fn emitExtract(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, vec
       }
       return xval.storeFloat(em, result, workDst, vecKind.bits == 64)
     }
+    if (vecKind.isInteger() && vecKind.storeSize() == 16 && vecKind.bits >= 8 && idx < @cast<u64>(vecKind.elements)) {
+      if (xst.valReg(em, result) == xf.regNone() && xst.valOff(em, result) == 0 && result != em.retTargetVal) { return .Ok(true) }
+      const workDst := xst.dstRegOrScratch(em, result, enc.rax())
+      const srcXmm := try xval.xmmOrLoadVec128(em, function, vecVal, 0)
+      if (vecKind.bits <= 16) {
+        const word := vecKind.bits == 16 ? idx : idx / 2
+        try enc.pextrw(&mut em.code, workDst, srcXmm, @cast<u8>(word))
+        if (vecKind.bits == 8 && idx % 2 == 1) { try enc.shiftImm32(&mut em.code, Shift.Shr, workDst, 8) }
+        else if (vecKind.bits == 8) { try enc.movzxRr8(&mut em.code, workDst, workDst) }
+        return xval.storeGp(em, result, workDst)
+      }
+      from: u8 = srcXmm
+      if (idx != 0) {
+        try xst.emitPshufdRr(em, 0, srcXmm, vecKind.bits == 64 ? 0xEE : @cast<u8>(idx))
+        from = 0
+      }
+      if (vecKind.bits == 64) { try xst.emitMovqFromXmm(em, workDst, from) }
+      else { try xst.emitMovdFromXmm(em, workDst, from) }
+      return xval.storeGp(em, result, workDst)
+    }
     if (xst.hasFeat(em, xf.featAvx2()) && vecKind.isFloat() && vecKind.storeSize() == 32
       && ((vecKind.bits == 64 && vecKind.elements == 4 && idx < 4)
       || (vecKind.bits == 32 && vecKind.elements == 8 && idx < 8))) {
@@ -2603,6 +2702,18 @@ pub fn emitInsert(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, vecV
     && function.constantOf(idxVal).low < 4) {
     if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
     const lane := function.constantOf(idxVal).low
+    if (lane == 0 && kind.isInteger() && function.isBits(vecVal) && function.constantOf(vecVal).low == 0) {
+      // MOVSS from memory and MOVD clear the other lanes.
+      const whole := xst.dstXmmOrScratch(em, result, 0)
+      if (xst.isFoldedMemLoad(em, elemVal)) {
+        const mem := try xval.resolveFoldedLoadMem(em, function, elemVal, enc.r11())
+        _ := try xst.emitMovssRm(em, whole, mem)
+      } else {
+        const elem := try xval.regOrLoad(em, function, elemVal, enc.rax())
+        try enc.movdToXmm(&mut em.code, whole, elem)
+      }
+      return xval.storeVec128(em, result, whole)
+    }
     if (kind.isFloat()) { try xval.loadFloat(em, function, elemVal, 0, enc.rax()) }
     else {
       try xval.loadGp(em, function, elemVal, enc.rax())
@@ -2621,6 +2732,48 @@ pub fn emitInsert(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, vecV
     try enc.shufps(&mut em.code, 0, 1, lane == 2 ? 240 : 160)
     try enc.shufps(&mut em.code, 1, 0, lane == 2 ? 132 : 36)
     return xval.storeVec128(em, result, 1)
+  }
+  if (kind.isVector() && kind.storeSize() == 16 && kind.bits != 32 && kind.bits >= 8 && function.isBits(idxVal)
+    && function.constantOf(idxVal).low < @cast<u64>(kind.elements)) {
+    if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
+    const lane := function.constantOf(idxVal).low
+    if (kind.bits == 64) {
+      if (kind.isFloat()) { try xval.loadFloat(em, function, elemVal, 0, enc.rax()) }
+      else {
+        const elem := try xval.regOrLoad(em, function, elemVal, enc.rax())
+        if (lane == 0 && kind.isInteger() && function.isBits(vecVal) && function.constantOf(vecVal).low == 0) {
+          // MOVQ clears the upper half.
+          const whole := xst.dstXmmOrScratch(em, result, 0)
+          try xst.emitMovqToXmm(em, whole, elem)
+          return xval.storeVec128(em, result, whole)
+        }
+        try xst.emitMovqToXmm(em, 0, elem)
+      }
+      if (lane == 0) {
+        const rest := try xval.xmmOrLoadVec128(em, function, vecVal, 1)
+        try xst.emitShufpdRr(em, 0, rest, 2)
+        return xval.storeVec128(em, result, 0)
+      }
+      const workDst := xst.dstXmmOrScratch(em, result, 1)
+      try xval.loadVec128(em, function, vecVal, workDst)
+      try xst.emitPunpcklqdqRr(em, workDst, 0)
+      return xval.storeVec128(em, result, workDst)
+    }
+    try xval.loadVec128(em, function, vecVal, 0)
+    try xval.loadGp(em, function, elemVal, enc.rax())
+    if (kind.bits == 8) {
+      try enc.movzxRr8(&mut em.code, enc.rax(), enc.rax())
+      try enc.pextrw(&mut em.code, enc.r11(), 0, @cast<u8>(lane / 2))
+      if (lane % 2 == 1) {
+        try enc.shiftImm32(&mut em.code, Shift.Shl, enc.rax(), 8)
+        try enc.movzxRr8(&mut em.code, enc.r11(), enc.r11())
+      } else {
+        try enc.aluRi32(&mut em.code, Alu.And, enc.r11(), 0xFF00)
+      }
+      try enc.aluRr32(&mut em.code, Alu.Or, enc.rax(), enc.r11())
+    }
+    try xst.emitPinsrw(em, 0, enc.rax(), @cast<u8>(kind.bits == 8 ? lane / 2 : lane))
+    return xval.storeVec128(em, result, 0)
   }
   const dstOff := xst.valOff(em, result)
   if (dstOff == 0) { return .Ok(true) }
@@ -2662,9 +2815,134 @@ pub fn emitInsert(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, vecV
   return .Ok(true)
 }
 
+// How many of the lowest bits of a lane of the integer vector `value` can be set.
+fn laneBits(function: &SsaFunction, value: u64) -> usize { return 64 - @cast<usize>(clz64(mostInLane(function, value, 6))) }
+
+/// Multiplies lanes of 32 bits whose products fit 16 as lanes of 16. LLVM otherwise takes two such
+/// products apart and puts their lanes together to have `pmaddwd` add them. A product that repeats
+/// 16 bits takes one such multiplication as well, where LLVM makes 64-bit products of every other lane.
+pub fn narrowProducts(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const whole := Kind.vector(Kind.integer(32), 4)
+  const words := Kind.vector(Kind.integer(16), 8)
+  changed := false
+  for (b := 0usize; b < f.blockCount(); b++) {
+    for (i := 0usize; i < f.block(b).instructions.len(); i++) {
+      const id := f.block(b).instructions.asSlice()[i]
+      const inst := f.instruction(id)
+      if (inst.removed || !inst.kind.equals(whole)) { continue }
+      if let Operation.Binary { operation } = inst.operation { if (operation != Binary.Mul) { continue } } else { continue }
+      const left := f.operandsOf(id)[0]
+      const right := f.operandsOf(id)[1]
+      one: [1]u64 = { left }
+      pair: [2]u64 = {}
+      if (f.isBits(right) && f.constantOf(right).low > 0xffff && fillsLowWord(f, left, f.constantOf(right).low)) {
+        // The same product in both halves, as of a byte with 0x01010101: once, and moved up.
+        pair[0] = try f.insertInstruction(b, i, Operation.Cast { .operation = Cast.Bitcast }, words, one[..], inst.place)
+        const by := f.constantOf(right).low & 0xffff
+        pair[1] = try f.constant(words, by)
+        one[0] = try f.insertInstruction(b, i + 1, Operation.Binary { .operation = Binary.Mul }, words, pair[..], inst.place)
+        const low := try f.insertInstruction(b, i + 2, Operation.Cast { .operation = Cast.Bitcast }, whole, one[..], inst.place)
+        pair[0] = low
+        pair[1] = try f.constant(whole, 16)
+        pair[1] = try f.insertInstruction(b, i + 3, Operation.Binary { .operation = Binary.Shl }, whole, pair[..], inst.place)
+        pair[0] = low
+        _ := try f.replaceWith(id, Operation.Binary { .operation = Binary.Or }, pair[..])
+        i += 4
+        changed = true
+        continue
+      }
+      if (laneBits(f, left) + laneBits(f, right) > 16) { continue }
+      pair[0] = try f.insertInstruction(b, i, Operation.Cast { .operation = Cast.Bitcast }, words, one[..], inst.place)
+      one[0] = right
+      pair[1] = try f.insertInstruction(b, i + 1, Operation.Cast { .operation = Cast.Bitcast }, words, one[..], inst.place)
+      one[0] = try f.insertInstruction(b, i + 2, Operation.Binary { .operation = Binary.Mul }, words, pair[..], inst.place)
+      _ := try f.replaceWith(id, Operation.Cast { .operation = Cast.Bitcast }, one[..])
+      i += 3
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+fn fillsLowWord(function: &SsaFunction, value: u64, by: u64) -> bool {
+  const half := by & 0xffff
+  const most := mostInLane(function, value, 6)
+  return (by & 0xffffffff) == half * 0x10001 && most <= 0xffff && most * half <= 0xffff
+}
+
+fn emitWeave(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, weave: Weave, first: u64, second: u64, result: u64) -> Result<bool, AllocError> {
+  const home := xst.valXmm(em, result)
+  if (home == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
+  const other := function.isBits(second) ? xf.regNone() : xst.valXmm(em, second)
+  const work: u8 = home != xf.regNone() && home != other ? home : 0
+  try xval.loadVec128(em, function, first, work)
+  if (weave != Weave.Even) {
+    if (function.isBits(second)) {
+      const laneBytes := @cast<usize>(kind.bits / 8)
+      const kept := keptConstant(em, function, second, result)
+      if (kept != xf.regNone()) {
+        try xst.emitPunpckRr(em, laneBytes, weave == Weave.High, work, kept)
+        return xval.storeVec128(em, result, work)
+      }
+      const every := try packedConstantOffset(em, function, second)
+      const dispAt := xst.hasFeat(em, xf.featAvx())
+        ? try enc.vpunpckXmmRm(&mut em.code, laneBytes, weave == Weave.High, work, work, X86Mem.ripRel(0))
+        : try enc.punpckRm(&mut em.code, laneBytes, weave == Weave.High, work, X86Mem.ripRel(0))
+      try xst.addRodataReloc(em, dispAt, every)
+      return xval.storeVec128(em, result, work)
+    }
+    const from := try xval.xmmOrLoadVec128(em, function, second, 1)
+    try xst.emitPunpckRr(em, @cast<usize>(kind.bits / 8), weave == Weave.High, work, from)
+    return xval.storeVec128(em, result, work)
+  }
+  if (kind.bits == 32) {
+    const from := try xval.xmmOrLoadVec128(em, function, second, 1)
+    if (xst.hasFeat(em, xf.featAvx())) { try enc.vshufpsXmm(&mut em.code, work, work, from, 0x88) }
+    else { try enc.shufps(&mut em.code, work, from, 0x88) }
+    return xval.storeVec128(em, result, work)
+  }
+  // PACKUSWB and PACKSSDW saturate: clear or sign-fill what each pair's upper half holds first.
+  const fits: u64 = kind.bits == 8 ? 0xff : 0x7fff
+  const clearFirst := mostInPairs(function, first, 7) > fits
+  const clearSecond := mostInPairs(function, second, 7) > fits
+  from: u8 = 1
+  if (clearSecond) { try xval.loadVec128(em, function, second, 1) }
+  else { from = try xval.xmmOrLoadVec128(em, function, second, 1) }
+  if (kind.bits == 8) {
+    if (clearFirst || clearSecond) {
+      const mask := try xval.buildVectorConstantBytes(em.alloc, Kind.vector(Kind.integer(16), 8), 0xFF)
+      const low := try xst.addRodata16(em, mask.asBytes())
+      if (clearFirst) {
+        const dispAt := try enc.pandRm(&mut em.code, work, X86Mem.ripRel(0))
+        try xst.addRodataReloc(em, dispAt, low)
+      }
+      if (clearSecond) {
+        const dispAt := try enc.pandRm(&mut em.code, 1, X86Mem.ripRel(0))
+        try xst.addRodataReloc(em, dispAt, low)
+      }
+    }
+    try xst.emitPackuswbRr(em, work, from)
+  } else {
+    if (clearFirst) {
+      try xst.emitPsllImm(em, 4, work, 16)
+      try xst.emitPsraImm(em, 4, work, 16)
+    }
+    if (clearSecond) {
+      try xst.emitPsllImm(em, 4, 1, 16)
+      try xst.emitPsraImm(em, 4, 1, 16)
+    }
+    try xst.emitPackssdwRr(em, work, from)
+  }
+  return xval.storeVec128(em, result, work)
+}
+
 pub fn emitShuffle(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, first: u64, second: u64, start: usize, count: usize, result: u64) -> Result<bool, AllocError> {
   const srcKind := function.value(first).kind
   const mask := function.immediatesAt(start, count)
+  if (kind.isInteger() && kind.storeSize() == 16 && kind.equals(srcKind)) {
+    const weave := weaveOf(mask, count)
+    if (weave != Weave.Other) { return emitWeave(em, function, kind, weave, first, second, result) }
+  }
   // Widen the low four bytes or halfwords to dwords. The original
   // narrow load stays narrow, including immediately before a guard page.
   if (kind.bits == 8 && srcKind.bits == 8 && count == 16 && srcKind.elements == 16) {
@@ -2697,6 +2975,20 @@ pub fn emitShuffle(em: &mut xst.Emitter, function: &SsaFunction, kind: Kind, fir
     const srcXmm := try xval.xmmOrLoadVec128(em, function, first, 0)
     const workDst := xst.dstXmmOrScratch(em, result, 0)
     try xst.emitPshufdRr(em, workDst, srcXmm, imm)
+    return xval.storeVec128(em, result, workDst)
+  }
+  // SSE2 `pshuflw` and `pshufhw` where halfwords change places within the halves of the vector.
+  if (kind.isInteger() && kind.equals(srcKind) && kind.bits == 16 && count == 8
+    && mask[0] < 4 && mask[1] < 4 && mask[2] < 4 && mask[3] < 4
+    && mask[4] >= 4 && mask[4] < 8 && mask[5] >= 4 && mask[5] < 8
+    && mask[6] >= 4 && mask[6] < 8 && mask[7] >= 4 && mask[7] < 8) {
+    if (xst.valXmm(em, result) == xf.regNone() && xst.valOff(em, result) == 0) { return .Ok(true) }
+    const imm: u8 = @cast<u8>(mask[0] | (mask[1] << 2) | (mask[2] << 4) | (mask[3] << 6))
+    const srcXmm := try xval.xmmOrLoadVec128(em, function, first, 0)
+    const workDst := xst.dstXmmOrScratch(em, result, 0)
+    try xst.emitPshuflwRr(em, workDst, srcXmm, imm)
+    const upper: u8 = @cast<u8>((mask[4] - 4) | ((mask[5] - 4) << 2) | ((mask[6] - 4) << 4) | ((mask[7] - 4) << 6))
+    if (upper != 0xE4) { try xst.emitPshufhwRr(em, workDst, workDst, upper) }
     return xval.storeVec128(em, result, workDst)
   }
   // Native SSE2 `pshufd` / `punpcklqdq` / `punpckhqdq` / `shufpd` for 2x64-bit (`u64x2`) shuffles.
@@ -3244,20 +3536,30 @@ pub fn emitArchIntrinsic(
         },
         _ => {
           const rRhs := ((function.value(ops[1]).definition != Definition.Const) ? (xst.valXmm(em, ops[1])) : (xf.regNone()))
-          // These three operations commute. If the result reuses the
+          // These operations commute. If the result reuses the
           // right input, accumulate there instead of copying via XMM1.
-          const swap := rDst != xf.regNone() && rDst == rRhs && (op == ArchOperation.X86MultiplyAddWords
+          const swap := rDst != xf.regNone() && rDst == rRhs && (op == ArchOperation.X86MultiplyAddWords || op == ArchOperation.X86MultiplyHighWords
             || op == ArchOperation.X86SumAbsoluteDifferences || op == ArchOperation.EqualMaskI32)
           const rhs := swap ? ops[0] : ops[1]
           const workDst := (rDst != xf.regNone() && (swap || rDst != rRhs)) ? rDst : 1
           if (!swap) { try xval.loadVec128(em, function, ops[0], workDst) }
-          if ((op == ArchOperation.EqualMaskI32 || op == ArchOperation.GreaterMaskI32 || op == ArchOperation.X86MultiplyAddWords)
-            && !xst.hasFeat(em, xf.featAvx()) && foldableVectorConstant(function, rhs)) {
+          if ((op == ArchOperation.EqualMaskI32 || op == ArchOperation.GreaterMaskI32 || op == ArchOperation.X86MultiplyAddWords
+            || op == ArchOperation.X86MultiplyHighWords) && !xst.hasFeat(em, xf.featAvx()) && foldableVectorConstant(function, rhs)) {
+            const kept := keptConstant(em, function, rhs, result)
+            if (kept != xf.regNone() && op == ArchOperation.X86MultiplyAddWords) {
+              _ := try enc.pmaddwd(&mut em.code, workDst, kept)
+              return xval.storeVec128(em, result, workDst)
+            }
+            if (kept != xf.regNone() && op == ArchOperation.X86MultiplyHighWords) {
+              _ := try enc.pmulhuw(&mut em.code, workDst, kept)
+              return xval.storeVec128(em, result, workDst)
+            }
             const roOff := try packedConstantOffset(em, function, rhs)
             const mem := X86Mem.ripRel(0)
             dispAt := 0usize
             if (op == ArchOperation.EqualMaskI32) { dispAt = try enc.pcmpeqRm(&mut em.code, 4, workDst, mem) }
             else if (op == ArchOperation.GreaterMaskI32) { dispAt = try enc.pcmpgtRm(&mut em.code, 4, workDst, mem) }
+            else if (op == ArchOperation.X86MultiplyHighWords) { dispAt = try enc.pmulhuwRm(&mut em.code, workDst, mem) }
             else { dispAt = try enc.pmaddwdRm(&mut em.code, workDst, mem) }
             try xst.addRodataReloc(em, dispAt, roOff)
             return xval.storeVec128(em, result, workDst)
@@ -3267,6 +3569,7 @@ pub fn emitArchIntrinsic(
             ArchOperation.X86ShuffleBytes => { _ := try xst.emitPshufbRr(em, workDst, rhsXmm) },
             ArchOperation.X86MultiplyAddBytes => { _ := try enc.pmaddubsw(&mut em.code, workDst, rhsXmm) },
             ArchOperation.X86MultiplyAddWords => { _ := try enc.pmaddwd(&mut em.code, workDst, rhsXmm) },
+            ArchOperation.X86MultiplyHighWords => { _ := try enc.pmulhuw(&mut em.code, workDst, rhsXmm) },
             ArchOperation.EqualMaskI32 => { _ := try enc.pcmpeq(&mut em.code, 4, workDst, rhsXmm) },
             ArchOperation.GreaterMaskI32 => { _ := try xst.emitPcmpgtRr(em, 4, workDst, rhsXmm) },
             ArchOperation.X86PackUnsignedSaturate => {
@@ -3328,6 +3631,7 @@ pub fn emitArchIntrinsic(
           ArchOperation.X86ShuffleBytes => { _ := try xst.emitPshufbRr(em, 1, 2) },
           ArchOperation.X86MultiplyAddBytes => { _ := try enc.pmaddubsw(&mut em.code, 1, 2) },
           ArchOperation.X86MultiplyAddWords => { _ := try enc.pmaddwd(&mut em.code, 1, 2) },
+          ArchOperation.X86MultiplyHighWords => { _ := try enc.pmulhuw(&mut em.code, 1, 2) },
           ArchOperation.EqualMaskI32 => { _ := try enc.pcmpeq(&mut em.code, 4, 1, 2) },
           ArchOperation.GreaterMaskI32 => { _ := try xst.emitPcmpgtRr(em, 4, 1, 2) },
           ArchOperation.X86PackUnsignedSaturate => {
@@ -3376,4 +3680,27 @@ fn splatLanes32(function: &SsaFunction, v: u64) -> bool {
     return count == 4 && inst.kind.bits == 32
   }
   return false
+}
+
+test "x86_emit.vector narrows only products known to fit" {
+  a := testAlloc()
+  const whole := Kind.vector(Kind.integer(32), 4)
+  // 0 to 255 by 150 fits 16 bits, and by 0x0101 twice. By 300 and by 0x0102 it may not, and neither
+  // may an unknown number by 2.
+  const factors: [5]u64 = { 150, 0x01010101, 300, 0x01020102, 2 }
+  for (variant := 0usize; variant < 5; variant++) {
+    f := expectOk(SsaFunction.make(a, "test", 64))
+    f.setResult(whole)
+    const given := expectOk(f.argument(whole))
+    _ := expectOk(f.newBlock())
+    f.startBlock(0)
+    const mask := expectOk(f.constant(whole, 255))
+    const low := expectOk(f.binary(Binary.And, given, mask))
+    const by := expectOk(f.constant(whole, factors[variant]))
+    const product := expectOk(f.binary(Binary.Mul, variant == 4 ? given : low, by))
+    _ := expectOk(f.ret(product))
+    _ := expectOk(f.finish())
+    expectTrue(expectOk(narrowProducts(&mut f)) == (variant < 2))
+    expectNone(expectOk(verify.check(a, &f)))
+  }
 }
