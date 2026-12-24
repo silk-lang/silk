@@ -446,11 +446,17 @@ struct GlobalSym {
   vaddr: u64,
 }
 
+static if (Target.os == TargetOs.Linux) {
+  extern fn madvise(address: *void, len: usize, advice: i32) -> i32
+}
+
 struct SecPlacement {
   kept: bool,
   kind: SectionKind,
   outOffset: u64,
   vaddr: u64,
+  // Where it is in the file. Zero-initialized data is not in it.
+  fileOff: u64,
   size: u64,
 }
 
@@ -594,10 +600,24 @@ fn readU32Le(data: &[u8], at: usize) -> u64 {
   return @cast<u64>(endian.readU32Le(data, at))
 }
 
-fn zeroedBuf(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
-  buf := try ByteBuf.withCapacity(a, len)
-  try buf.pushRepeated(0, len)
-  return .Ok(buf)
+// Memory for a program of `len` bytes, all zero. Large ones use huge pages: the kernel then sets up
+// memory twice a megabyte instead of every 4 KiB.
+fn newImage(a: AllocRef, len: usize) -> Result<ByteBuf, AllocError> {
+  image := try ByteBuf.zeroed(a, len)
+  static if (Target.os == TargetOs.Linux) {
+    const page: usize = 2 * 1024 * 1024
+    if (len >= 2 * page) {
+      const start := @cast<usize>(image.asBytes().ptr)
+      const from := (start + page - 1) & ~(page - 1)
+      const advice: i32 = 14 // MADV_HUGEPAGE
+      _ := unsafe { madvise(@cast<*void>(from), ((start + len) & ~(page - 1)) - from, advice) }
+    }
+  }
+  return .Ok(image)
+}
+
+fn fillSlice(dst: &mut [u8], from: u64, to: u64, value: u8) {
+  for (i := @cast<usize>(from); i < @cast<usize>(to); i++) { dst[i] = value }
 }
 
 fn padToOffset(out: &mut ByteBuf, target: usize, fill: u8) -> Result<bool, AllocError> {
@@ -2703,6 +2723,29 @@ fn versionNeed(a: AllocRef, verNeeds: &mut Vec<VerNeedEntry>, next: &mut u64, li
   return .Ok(number)
 }
 
+// Whether the bytes of a section of `kind` are in the file.
+fn inFile(kind: SectionKind) -> bool { return kind != SectionKind.Bss && kind != SectionKind.Tbss }
+
+// DWARF v4 `.debug_line` for the functions that `lines` knows.
+fn lineTable(a: AllocRef, units: &[InputUnit], places: &[Vec<SecPlacement>], silkUnit: usize, lines: &DebugLineMap) -> Result<ByteBuf, AllocError> {
+  if (lines.isEmpty() || silkUnit == USIZE_MAX) { return .Ok(ByteBuf.new(a)) }
+  const text := places[silkUnit].asSlice()[0].vaddr
+  const functions := units[silkUnit].silkFunctions.asSlice()
+  spans := Vec<FunctionLineSpan>.new(a)
+  for (i: usize = 0; i < functions.len; i++) {
+    const src := lines.lookup(functions[i].symbol)
+    if (src.fileIndex == 0) { continue }
+    try spans.push(FunctionLineSpan {
+      .vaddr = text + functions[i].textOff,
+      .codeSize = functions[i].codeSize,
+      .fileIndex = src.fileIndex,
+      .origin = src.origin,
+      .locations = try readLocations(a, functions[i].locations),
+    })
+  }
+  return elf_debug.encodeDebugLine(a, lines.filePaths(), spans.asSlice())
+}
+
 fn emitLinkedImage(
   a: AllocRef,
   units: &mut [InputUnit],
@@ -2867,6 +2910,7 @@ fn emitLinkedImage(
           .kind = secs[sc].kind,
           .outOffset = 0u64,
           .vaddr = 0u64,
+          .fileOff = 0u64,
           .size = 0u64,
         })
       } else {
@@ -2988,6 +3032,7 @@ fn emitLinkedImage(
           .kind = secs[sc].kind,
           .outOffset = off,
           .vaddr = 0u64,
+          .fileOff = 0u64,
           .size = sz,
         })
       }
@@ -3501,6 +3546,13 @@ fn emitLinkedImage(
           SectionKind.EhFrame => ehFrameVaddr,
         }
         secP[sc].vaddr = base + secP[sc].outOffset
+        secP[sc].fileOff = secP[sc].outOffset + match secP[sc].kind {
+          SectionKind.Data => seg4Off + dataOffInSeg4,
+          SectionKind.Tdata => tdataFileOff,
+          SectionKind.SilkFrames => seg4Off + framesOffInSeg4,
+          SectionKind.SilkSeen => seg4Off + seenOffInSeg4,
+          _ => base,
+        }
       }
       sc = sc + 1
     }
@@ -3565,44 +3617,49 @@ fn emitLinkedImage(
     }
   }
 
-  // ---- Build Merged Section Buffers & Apply All Relocations ----
-  textBuf := try zeroedBuf(a, @cast<usize>(textSize))
-  rodataBuf := try zeroedBuf(a, @cast<usize>(rodataSize))
-  dataBuf := try zeroedBuf(a, @cast<usize>(dataSize))
-  tdataBuf := try zeroedBuf(a, @cast<usize>(tdataFullSize))
-  initArrBuf := try zeroedBuf(a, @cast<usize>(initArraySize))
-  finiArrBuf := try zeroedBuf(a, @cast<usize>(finiArraySize))
-  framesBuf := try zeroedBuf(a, @cast<usize>(framesSize))
-  seenBuf := try zeroedBuf(a, @cast<usize>(seenSize))
-
-  // Copy raw input section bytes into merged buffers.
-  ui = 0
-  while (ui < units.len) {
-    const secs := units[ui].sections.asSlice()
-    const secP := placeMut[ui].asSlice()
-    sc: usize = 0
-    while (sc < secs.len) {
-      if (secP[sc].kept) {
-        const at := @cast<usize>(secP[sc].outOffset)
-        match secP[sc].kind {
-          SectionKind.Text => { copySection(textBuf.asMutBytes(), at, &secs[sc], 0x90) },
-          SectionKind.Rodata => { copySection(rodataBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.Data => { copySection(dataBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.Tdata => { copySection(tdataBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.InitArray => { copySection(initArrBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.FiniArray => { copySection(finiArrBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.SilkFrames => { copySection(framesBuf.asMutBytes(), at, &secs[sc], 0) },
-          SectionKind.SilkSeen => { copySection(seenBuf.asMutBytes(), at, &secs[sc], 0) },
-          _ => {},
-        }
-      }
-      sc = sc + 1
+  // ---- Lay Out What Follows the Segments ----
+  // The names in `.symtab` are the readable ones.
+  readable := Vec<str>.new(a)
+  if (functionNames.len() != 0) {
+    try readable.reserve(symCount)
+    for (n: usize = 0; n < symCount; n++) {
+      const name := entriesMut[n].name
+      try readable.push(match functionNames.lookup(name) { .Some(v) => v, .None => name })
     }
-    ui = ui + 1
   }
+  staticSymCount: usize = 1
+  strtabSize: usize = 1
+  for (n: usize = 0; n < symCount; n++) {
+    if (entriesMut[n].state != SymState.Defined && entriesMut[n].state != SymState.Common) { continue }
+    staticSymCount++
+    strtabSize += (readable.isEmpty() ? entriesMut[n].name.len : readable.asSlice()[n].len) + 1
+  }
+  debug := try mergeDebug(a, units, placeMut, try lineTable(a, units, placeMut, silkUnitIdx, debugLines))
+  try placeUnitDebug(a, units, entriesMut, &mut debug)
+  debugSize: usize = 0
+  for (n: usize = 0; n < debug.len(); n++) { debugSize += debug.asSlice()[n].data.len() }
+  const symtabFileOff := alignUp(seg4Off + seg4FileSz, 8u64)
+  const strtabFileOff := symtabFileOff + @cast<u64>(staticSymCount) * 24u64
+  const debugFileOff := strtabFileOff + @cast<u64>(strtabSize)
+
+  // ---- Fill In the Program ----
+  // The names of the sections and their headers come last.
+  out := try newImage(a, @cast<usize>(debugFileOff) + debugSize + 512 + (24 + debug.len()) * 96)
+  image := out.asMutBytes()
+
+  // Copy raw input section bytes.
+  for (u: usize = 0; u < units.len; u++) {
+    const secs := units[u].sections.asSlice()
+    const secP := placeMut[u].asSlice()
+    for (n: usize = 0; n < secs.len; n++) {
+      if (!secP[n].kept || !inFile(secP[n].kind) || secP[n].kind == SectionKind.EhFrame) { continue }
+      copySection(image, @cast<usize>(secP[n].fileOff), &secs[n], secP[n].kind == SectionKind.Text ? 0x90 : 0)
+    }
+  }
+  copyIntoSlice(image, @cast<usize>(ehFrameVaddr), ehMerged.asBytes())
 
   // Populate `.got` and queue `.rela.dyn` entries for GOT, GOTTPOFF, and COPY relocations.
-  gotBuf := try zeroedBuf(a, @cast<usize>(gotSize))
+  gotBuf := try ByteBuf.zeroed(a, @cast<usize>(gotSize))
   dynRelas := try Vec<DynRela>.withCapacity(a, relaDynCount)
 
   const gotSymSlice := gotSyms.asSlice()
@@ -3791,16 +3848,6 @@ fn emitLinkedImage(
   silkFdeCursor: usize = 0
 
   {
-    textMut := textBuf.asMutBytes()
-    rodataMut := rodataBuf.asMutBytes()
-    dataMut := dataBuf.asMutBytes()
-    tdataMut := tdataBuf.asMutBytes()
-    initArrMut := initArrBuf.asMutBytes()
-    finiArrMut := finiArrBuf.asMutBytes()
-    framesMut := framesBuf.asMutBytes()
-    seenMut := seenBuf.asMutBytes()
-    ehMergedMut := ehMerged.asMutBytes()
-
     ui = 0
     while (ui < units.len) {
       const secs := units[ui].sections.asSlice()
@@ -3812,7 +3859,8 @@ fn emitLinkedImage(
         if (secP[sc].kept) {
           const rels := secs[sc].relocs.asSlice()
           const secKind := secP[sc].kind
-          const secOutOff := secP[sc].outOffset
+          const secFile := secP[sc].fileOff
+          const written := inFile(secKind)
           const secVaddr := secP[sc].vaddr
           const isEhFrame := secKind == SectionKind.EhFrame
           const isText := secKind == SectionKind.Text
@@ -3821,7 +3869,7 @@ fn emitLinkedImage(
           while (ri < rels.len) {
             const r := &rels[ri]
             const rt := @cast<u64>(r.relType)
-            dstOff := secOutOff + r.offset
+            dstOff := secFile + r.offset
             // A thread-local section's address counts from the start of the block.
             pVaddr := secVaddr + r.offset + (secKind == SectionKind.Tdata ? tdataVaddr : 0u64)
             matchedFde: usize = USIZE_MAX
@@ -3837,8 +3885,8 @@ fn emitLinkedImage(
                 if (sameSection && fde.inInitLocOff > r.offset) { break }
                 if (sameSection && fde.inInitLocOff == r.offset) {
                   matchedFde = fi
-                  dstOff = ehFdeSlice[fi].outInitLocOff
-                  pVaddr = ehFrameVaddr + dstOff
+                  dstOff = ehFrameVaddr + ehFdeSlice[fi].outInitLocOff
+                  pVaddr = dstOff
                   ehFdeCursor = fi + 1
                   break
                 }
@@ -3947,7 +3995,7 @@ fn emitLinkedImage(
                   const sf := entriesMut[sIdx].silkFuncIdx
                   incF := incFuncs.asMutSlice()
                   if (sf < incF.len) {
-                    incF[sf].silkFrameFileOff = (seg4Off + framesOffInSeg4) + dstOff
+                    incF[sf].silkFrameFileOff = dstOff
                     incF[sf].silkFrameRelaAddendFileOff = relaDynOff + @cast<u64>(dynRelas.len()) * 24u64 + 16u64
                   }
                 }
@@ -3962,7 +4010,7 @@ fn emitLinkedImage(
               writeWidth = 4
               if (units[ui].leafCalls && isText && rt == rc.rPlt32
                 && !r.targetLocal && sIdx != NO_ENTRY && (entriesMut[sIdx].unitIdx != ui || units[ui].mergedLeaves)
-                && relaxReader(units, &entriesMut[sIdx], &secs[sc], r, textMut, dstOff)) {
+                && relaxReader(units, &entriesMut[sIdx], &secs[sc], r, image, dstOff)) {
                 writeWidth = 0
               }
               const targetAddr: u64 = (isDynamic && sIdx != NO_ENTRY && entriesMut[sIdx].pltSlot != USIZE_MAX)
@@ -3979,7 +4027,7 @@ fn emitLinkedImage(
                 && r.isAddressLoad)
               if (relaxHere) {
                 // Relax `mov r64/r32, [rip + sym@GOTPCREL]` (0x8B) -> `lea r64/r32, [rip + sym]` (0x8D).
-                textMut[@cast<usize>(dstOff) - 2] = 0x8D
+                image[@cast<usize>(dstOff) - 2] = 0x8D
                 const delta := @cast<i64>(sVaddr) + r.addend - @cast<i64>(pVaddr)
                 writeVal = @cast<u64>(delta)
               } else {
@@ -4019,11 +4067,11 @@ fn emitLinkedImage(
               }
               const baseAt := @cast<usize>(dstOff) - 4
               validSeq := false
-              if (baseAt + 16 <= textMut.len) {
-                validSeq = textMut[baseAt] == 0x66
-                  && textMut[baseAt + 1] == 0x48
-                  && textMut[baseAt + 2] == 0x8D
-                  && textMut[baseAt + 3] == 0x3D
+              if (baseAt + 16 <= image.len) {
+                validSeq = image[baseAt] == 0x66
+                  && image[baseAt + 1] == 0x48
+                  && image[baseAt + 2] == 0x8D
+                  && image[baseAt + 3] == 0x3D
               }
               if (!validSeq) {
                 return .Ok(EmitOutcome.LinkErr("unsupported x86-64 TLSGD instruction sequence"))
@@ -4031,8 +4079,8 @@ fn emitLinkedImage(
               const tpOff := @cast<i64>(sVaddr) - @cast<i64>(tlsBlockSize)
               const relax: [12]u8 = { 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80 }
               relaxSl: &[u8] = { .ptr = &relax[0], .len = 12 }
-              copyIntoSlice(textMut, baseAt, relaxSl)
-              patchSlice(textMut, baseAt + 12, 4, @cast<u64>(tpOff))
+              copyIntoSlice(image, baseAt, relaxSl)
+              patchSlice(image, baseAt + 12, 4, @cast<u64>(tpOff))
               if (
                 ri + 1 < rels.len
                 && (rels[ri + 1].offset == r.offset + 8u64 || rels[ri + 1].offset == r.offset + 5u64)
@@ -4049,12 +4097,12 @@ fn emitLinkedImage(
                 return .Ok(EmitOutcome.LinkErr("unsupported x86-64 TLSLD relocation site"))
               }
               const baseAt := @cast<usize>(dstOff) - 3
-              const textLen := textMut.len
+              const textLen := image.len
               validPrefix := false
               if (baseAt + 3 <= textLen) {
-                validPrefix = textMut[baseAt] == 0x48
-                  && textMut[baseAt + 1] == 0x8D
-                  && textMut[baseAt + 2] == 0x3D
+                validPrefix = image[baseAt] == 0x48
+                  && image[baseAt + 1] == 0x8D
+                  && image[baseAt + 2] == 0x3D
               }
               const hasPairedGetAddr := ri + 1 < rels.len
                 && !rels[ri + 1].targetLocal
@@ -4062,19 +4110,19 @@ fn emitLinkedImage(
               if (validPrefix && hasPairedGetAddr && rels[ri + 1].offset == r.offset + 5u64 && baseAt + 12 <= textLen) {
                 const relax12: [12]u8 = { 0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00 }
                 sl12: &[u8] = { .ptr = &relax12[0], .len = 12 }
-                copyIntoSlice(textMut, baseAt, sl12)
+                copyIntoSlice(image, baseAt, sl12)
                 ri = ri + 1
               } else if (validPrefix && hasPairedGetAddr && rels[ri + 1].offset == r.offset + 6u64 && baseAt + 13 <= textLen) {
                 const relax13: [13]u8 = { 0x90, 0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00 }
                 sl13: &[u8] = { .ptr = &relax13[0], .len = 13 }
-                copyIntoSlice(textMut, baseAt, sl13)
+                copyIntoSlice(image, baseAt, sl13)
                 ri = ri + 1
               } else if (validPrefix && hasPairedGetAddr && rels[ri + 1].offset == r.offset + 8u64 && baseAt + 15 <= textLen) {
                 const relax15: [15]u8 = {
                   0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x00
                 }
                 sl15: &[u8] = { .ptr = &relax15[0], .len = 15 }
-                copyIntoSlice(textMut, baseAt, sl15)
+                copyIntoSlice(image, baseAt, sl15)
                 ri = ri + 1
               } else {
                 return .Ok(EmitOutcome.LinkErr("unsupported x86-64 TLSLD sequence"))
@@ -4112,21 +4160,7 @@ fn emitLinkedImage(
               return .Ok(EmitOutcome.LinkErr("unsupported x86-64 relocation type in input object"))
             }
 
-            if (writeWidth > 0) {
-              const at := @cast<usize>(dstOff)
-              match secKind {
-                SectionKind.Text => { patchSlice(textMut, at, writeWidth, writeVal) },
-                SectionKind.Rodata => { patchSlice(rodataMut, at, writeWidth, writeVal) },
-                SectionKind.Data => { patchSlice(dataMut, at, writeWidth, writeVal) },
-                SectionKind.Tdata => { patchSlice(tdataMut, at, writeWidth, writeVal) },
-                SectionKind.InitArray => { patchSlice(initArrMut, at, writeWidth, writeVal) },
-                SectionKind.FiniArray => { patchSlice(finiArrMut, at, writeWidth, writeVal) },
-                SectionKind.SilkFrames => { patchSlice(framesMut, at, writeWidth, writeVal) },
-                SectionKind.SilkSeen => { patchSlice(seenMut, at, writeWidth, writeVal) },
-                SectionKind.EhFrame => { patchSlice(ehMergedMut, at, writeWidth, writeVal) },
-                _ => {},
-              }
-            }
+            if (writeWidth > 0 && written) { patchSlice(image, @cast<usize>(dstOff), writeWidth, writeVal) }
             ri = ri + 1
           }
         }
@@ -4136,32 +4170,20 @@ fn emitLinkedImage(
     }
   }
 
-  // Relocations are now applied to the merged buffers. Debug inputs and
-  // incremental metadata have independent storage. Release the original
-  // sections before allocating the final binary image.
-  for (i: usize = 0; i < units.len; i++) {
-    units[i].sections.clear()
-  }
-
   // ---- Build Sorted `.eh_frame_hdr` Binary Search Table ----
   fdeMut := fdeEntries.asMutSlice()
   sortFdeEntries(fdeMut)
 
-  ehHdrBytes := try ByteBuf.withCapacity(a, @cast<usize>(ehFrameHdrSize))
-  try ehHdrBytes.push(1) // version = 1
-  try ehHdrBytes.push(0x1B) // eh_frame_ptr_enc = DW_EH_PE_pcrel | DW_EH_PE_sdata4
-  try ehHdrBytes.push(0x03) // fde_count_enc = DW_EH_PE_udata4
-  try ehHdrBytes.push(0x3B) // table_enc = DW_EH_PE_datarel | DW_EH_PE_sdata4
-  const ehPtrRel := @cast<i64>(ehFrameVaddr) - @cast<i64>(ehFrameHdrVaddr + 4u64)
-  try endian.appendU32Le(&mut ehHdrBytes, @cast<u32>(@cast<u64>(ehPtrRel) & 0xFFFFFFFFu64))
-  try endian.appendU32Le(&mut ehHdrBytes, @cast<u32>(fdeMut.len))
-  fk: usize = 0
-  while (fk < fdeMut.len) {
-    const fRel := @cast<i64>(fdeMut[fk].funcVaddr) - @cast<i64>(ehFrameHdrVaddr)
-    const eRel := @cast<i64>(fdeMut[fk].fdeVaddr) - @cast<i64>(ehFrameHdrVaddr)
-    try endian.appendU32Le(&mut ehHdrBytes, @cast<u32>(@cast<u64>(fRel) & 0xFFFFFFFFu64))
-    try endian.appendU32Le(&mut ehHdrBytes, @cast<u32>(@cast<u64>(eRel) & 0xFFFFFFFFu64))
-    fk = fk + 1
+  const hdr := @cast<usize>(ehFrameHdrVaddr)
+  image[hdr + 0] = 1 // version = 1
+  image[hdr + 1] = 0x1B // eh_frame_ptr_enc = DW_EH_PE_pcrel | DW_EH_PE_sdata4
+  image[hdr + 2] = 0x03 // fde_count_enc = DW_EH_PE_udata4
+  image[hdr + 3] = 0x3B // table_enc = DW_EH_PE_datarel | DW_EH_PE_sdata4
+  patchSlice(image, hdr + 4, 4, ehFrameVaddr - (ehFrameHdrVaddr + 4u64))
+  patchSlice(image, hdr + 8, 4, @cast<u64>(fdeMut.len))
+  for (n: usize = 0; n < fdeMut.len; n++) {
+    patchSlice(image, hdr + 12 + n * 8, 4, fdeMut[n].funcVaddr - ehFrameHdrVaddr)
+    patchSlice(image, hdr + 16 + n * 8, 4, fdeMut[n].fdeVaddr - ehFrameHdrVaddr)
   }
 
   // ---- Encode `.dynsym`, `.rela.dyn`, and `.dynamic` ----
@@ -4196,20 +4218,13 @@ fn emitLinkedImage(
     di = di + 1
   }
 
-  relaDynBytes := try ByteBuf.withCapacity(a, relaDynTotal * 24)
+  // Slots after the last are R_X86_64_NONE, for changes in place.
   const drSlice := dynRelas.asSlice()
-  dri: usize = 0
-  while (dri < drSlice.len) {
-    const dr := drSlice[dri]
-    const rInfo := (@cast<u64>(dr.dynsym) << 32) | (dr.relType & 0xFFFFFFFFu64)
-    try endian.appendU64Le(&mut relaDynBytes, dr.offset)
-    try endian.appendU64Le(&mut relaDynBytes, rInfo)
-    try endian.appendU64Le(&mut relaDynBytes, @cast<u64>(dr.addend))
-    dri = dri + 1
-  }
-  if (dri < relaDynTotal) {
-    // Spare R_X86_64_NONE (r_info = 0) slots for in-place incremental patching.
-    try relaDynBytes.pushRepeated(0, (relaDynTotal - dri) * 24)
+  const rela := @cast<usize>(relaDynOff)
+  for (n: usize = 0; n < drSlice.len; n++) {
+    patchSlice(image, rela + n * 24, 8, drSlice[n].offset)
+    patchSlice(image, rela + n * 24 + 8, 8, (@cast<u64>(drSlice[n].dynsym) << 32) | (drSlice[n].relType & 0xFFFFFFFFu64))
+    patchSlice(image, rela + n * 24 + 16, 8, @cast<u64>(drSlice[n].addend))
   }
 
   dynamicBytes := try ByteBuf.withCapacity(a, @cast<usize>(dynamicSize))
@@ -4250,141 +4265,65 @@ fn emitLinkedImage(
   try appendDyn(&mut dynamicBytes, 0x6FFFFFFBu64, flags1)
   try appendDyn(&mut dynamicBytes, 0u64, 0u64) // DT_NULL
   // ---- Build Static `.symtab` & `.strtab` (With Human-Readable Names) ----
-  strtab := try ByteBuf.withCapacity(a, symCount * 24 + 64)
-  try strtab.push(0)
-  symtabBytes := try ByteBuf.withCapacity(a, (symCount + 1) * 24)
-  try appendElfSym(&mut symtabBytes, 0u64, 0, 0, 0u64, 0u64, 0u64)
-  staticSymCount: u64 = 1u64
-  si = 0
-  while (si < symCount) {
-    if (entriesMut[si].state == SymState.Defined || entriesMut[si].state == SymState.Common) {
-      const rawName := entriesMut[si].name
-      const displayName: &[u8] = match functionNames.lookup(rawName) {
-        .Some(v) => v,
-        .None => rawName,
-      }
-      const nameOff := try appendCstr(&mut strtab, displayName)
-      const symType: u8 = entriesMut[si].isTls ? 6 : (entriesMut[si].isFunc ? 2 : 1)
-      const bind: u8 = entriesMut[si].weak ? 2 : 1
-      const info: u8 = @cast<u8>((bind << 4) | symType)
-      const shndx: u64 = entriesMut[si].isFunc ? 11u64 : 15u64 // .text (11) or .data (15)
-      try appendElfSym(&mut symtabBytes, nameOff, info, 0, shndx, entriesMut[si].vaddr, entriesMut[si].size)
-      staticSymCount = staticSymCount + 1u64
+  {
+    symAt := @cast<usize>(symtabFileOff) + 24
+    const names := @cast<usize>(strtabFileOff)
+    nameAt: usize = 1
+    for (n: usize = 0; n < symCount; n++) {
+      const entry := &entriesMut[n]
+      if (entry.state != SymState.Defined && entry.state != SymState.Common) { continue }
+      const name := readable.isEmpty() ? entry.name : readable.asSlice()[n]
+      copyIntoSlice(image, names + nameAt, name)
+      const symType: u64 = entry.isTls ? 6 : (entry.isFunc ? 2 : 1)
+      const bind: u64 = entry.weak ? 2 : 1
+      const shndx: u64 = entry.isFunc ? 11u64 : 15u64 // .text (11) or .data (15)
+      patchSlice(image, symAt, 8, @cast<u64>(nameAt) | (((bind << 4) | symType) << 32) | (shndx << 48))
+      patchSlice(image, symAt + 8, 8, entry.vaddr)
+      patchSlice(image, symAt + 16, 8, entry.size)
+      symAt += 24
+      nameAt += name.len + 1
     }
-    si = si + 1
-  }
-
-  // ---- Build DWARF v4 `.debug_line` (when requested) ----
-  debugLineBytes := ByteBuf.new(a)
-  if (!debugLines.isEmpty() && silkUnitIdx != USIZE_MAX) {
-    const silkSecP := placeMut[silkUnitIdx].asSlice()
-    const silkTextBaseVaddr := silkSecP[0].vaddr
-    const sFuncs := units[silkUnitIdx].silkFunctions.asSlice()
-    spans := Vec<FunctionLineSpan>.new(a)
-    sfi: usize = 0
-    while (sfi < sFuncs.len) {
-      const fm := &sFuncs[sfi]
-      const src := debugLines.lookup(fm.symbol)
-      if (src.fileIndex > 0) {
-        try spans.push(FunctionLineSpan {
-          .vaddr = silkTextBaseVaddr + fm.textOff,
-          .codeSize = fm.codeSize,
-          .fileIndex = src.fileIndex,
-          .origin = src.origin,
-          .locations = try readLocations(a, fm.locations),
-        })
-      }
-      sfi = sfi + 1
-    }
-    debugLineBytes = try elf_debug.encodeDebugLine(a, debugLines.filePaths(), spans.asSlice())
   }
 
   // ---- Assemble Complete ELF64 Binary Image ----
-  const estOutSize := @cast<usize>(seg4Off + seg4FileSz) + symtabBytes.len() + strtab.len() + debugLineBytes.len() + 2048
-  out := try ByteBuf.withCapacity(a, estOutSize)
-  // 1. Reserve 64-byte Elf64_Ehdr (patched once `e_shoff` is known).
-  try out.pushRepeated(0, 64)
-
-  // 2. Write Program Headers (`Elf64_Phdr`, 56 bytes each).
+  headers := try ByteBuf.withCapacity(a, @cast<usize>(phnum * 56u64))
+  // Write Program Headers (`Elf64_Phdr`, 56 bytes each).
   if (!shared) {
-    try appendPhdr(&mut out, 6u64, 4u64, 64u64, 64u64, phnum * 56u64, phnum * 56u64, 8u64) // PT_PHDR
+    try appendPhdr(&mut headers, 6u64, 4u64, 64u64, 64u64, phnum * 56u64, phnum * 56u64, 8u64) // PT_PHDR
     if (!isStatic) {
-      try appendPhdr(&mut out, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
+      try appendPhdr(&mut headers, 3u64, 4u64, interpOff, interpOff, @cast<u64>(interpBytes.len), @cast<u64>(interpBytes.len), 1u64) // PT_INTERP
     }
   }
-  try appendPhdr(&mut out, 1u64, 4u64, 0u64, 0u64, seg1FileSz, seg1FileSz, seg1Align) // PT_LOAD 1 (R)
-  try appendPhdr(&mut out, 1u64, 5u64, seg2Off, seg2Vaddr, seg2FileSz, seg2FileSz, seg2Align) // PT_LOAD 2 (R|X)
-  try appendPhdr(&mut out, 1u64, 6u64, seg3Off, seg3Vaddr, seg3FileSz, seg3RelroMemSz, 0x1000u64) // PT_LOAD 3 (RELRO)
-  try appendPhdr(&mut out, 1u64, 6u64, seg4Off, seg4Vaddr, seg4FileSz, seg4MemSz, seg4Align) // PT_LOAD 4 (RW)
-  try appendPhdr(&mut out, 2u64, 6u64, dynamicVaddr, dynamicVaddr, dynamicSize, dynamicSize, 8u64) // PT_DYNAMIC
-  try appendPhdr(&mut out, 0x6474E550u64, 4u64, ehFrameHdrVaddr, ehFrameHdrVaddr, ehFrameHdrSize, ehFrameHdrSize, 4u64) // PT_GNU_EH_FRAME
-  try appendPhdr(&mut out, 0x6474E551u64, 6u64, 0u64, 0u64, 0u64, 0u64, 16u64) // PT_GNU_STACK
-  try appendPhdr(&mut out, 0x6474E552u64, 4u64, seg3Off, seg3Vaddr, seg3FileSz, seg3RelroMemSz, 1u64) // PT_GNU_RELRO
+  try appendPhdr(&mut headers, 1u64, 4u64, 0u64, 0u64, seg1FileSz, seg1FileSz, seg1Align) // PT_LOAD 1 (R)
+  try appendPhdr(&mut headers, 1u64, 5u64, seg2Off, seg2Vaddr, seg2FileSz, seg2FileSz, seg2Align) // PT_LOAD 2 (R|X)
+  try appendPhdr(&mut headers, 1u64, 6u64, seg3Off, seg3Vaddr, seg3FileSz, seg3RelroMemSz, 0x1000u64) // PT_LOAD 3 (RELRO)
+  try appendPhdr(&mut headers, 1u64, 6u64, seg4Off, seg4Vaddr, seg4FileSz, seg4MemSz, seg4Align) // PT_LOAD 4 (RW)
+  try appendPhdr(&mut headers, 2u64, 6u64, dynamicVaddr, dynamicVaddr, dynamicSize, dynamicSize, 8u64) // PT_DYNAMIC
+  try appendPhdr(&mut headers, 0x6474E550u64, 4u64, ehFrameHdrVaddr, ehFrameHdrVaddr, ehFrameHdrSize, ehFrameHdrSize, 4u64) // PT_GNU_EH_FRAME
+  try appendPhdr(&mut headers, 0x6474E551u64, 6u64, 0u64, 0u64, 0u64, 0u64, 16u64) // PT_GNU_STACK
+  try appendPhdr(&mut headers, 0x6474E552u64, 4u64, seg3Off, seg3Vaddr, seg3FileSz, seg3RelroMemSz, 1u64) // PT_GNU_RELRO
   if (hasTls) {
-    try appendPhdr(&mut out, 7u64, 4u64, tdataFileOff, tdataVaddr, tdataFullSize, tlsMemSize, tlsAlign) // PT_TLS
+    try appendPhdr(&mut headers, 7u64, 4u64, tdataFileOff, tdataVaddr, tdataFullSize, tlsMemSize, tlsAlign) // PT_TLS
   }
 
-  // 3. Segment 1 payload (PF_R).
-  if (!shared) {
-    try padToOffset(&mut out, @cast<usize>(interpOff), 0)
-    try out.pushBytes(interpBytes)
-  }
-  try padToOffset(&mut out, @cast<usize>(gnuHashOff), 0)
-  try out.pushBytes(gnuHashBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(dynsymOff), 0)
-  try out.pushBytes(dynsymBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(dynstrOff), 0)
-  try out.pushBytes(dynstr.asBytes())
-  try padToOffset(&mut out, @cast<usize>(versymOff), 0)
-  try out.pushBytes(versymBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(verneedOff), 0)
-  try out.pushBytes(verneedBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(relaDynOff), 0)
-  try out.pushBytes(relaDynBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(ehFrameHdrVaddr), 0)
-  try out.pushBytes(ehHdrBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(ehFrameVaddr), 0)
-  try out.pushBytes(ehMerged.asBytes())
-  try padToOffset(&mut out, @cast<usize>(rodataVaddr), 0)
-  try out.pushBytes(rodataBuf.asBytes())
-  if (rodataHeadroom > 0u64) {
-    try padToOffset(&mut out, @cast<usize>(seg1FileSz), 0)
-  }
-
-  // 4. Segment 2 payload (PF_R | PF_X).
-  try padToOffset(&mut out, @cast<usize>(pltVaddr), 0)
-  try out.pushBytes(pltBuf.asBytes())
+  copyIntoSlice(image, 64, headers.asBytes())
+  if (!shared) { copyIntoSlice(image, @cast<usize>(interpOff), interpBytes) }
+  copyIntoSlice(image, @cast<usize>(gnuHashOff), gnuHashBytes.asBytes())
+  copyIntoSlice(image, @cast<usize>(dynsymOff), dynsymBytes.asBytes())
+  copyIntoSlice(image, @cast<usize>(dynstrOff), dynstr.asBytes())
+  copyIntoSlice(image, @cast<usize>(versymOff), versymBytes.asBytes())
+  copyIntoSlice(image, @cast<usize>(verneedOff), verneedBytes.asBytes())
+  copyIntoSlice(image, @cast<usize>(pltVaddr), pltBuf.asBytes())
   if (thunksSize > 0u64) {
-    try padToOffset(&mut out, @cast<usize>(thunksVaddr), 0xCC)
-    try out.pushBytes(thunksBuf.asBytes())
+    fillSlice(image, pltVaddr + pltSize, thunksVaddr, 0xCC)
+    copyIntoSlice(image, @cast<usize>(thunksVaddr), thunksBuf.asBytes())
   }
-  try padToOffset(&mut out, @cast<usize>(textVaddr), 0x90)
-  try out.pushBytes(textBuf.asBytes())
-  if (textHeadroom > 0u64) {
-    try padToOffset(&mut out, @cast<usize>(seg2Off + seg2FileSz), 0xCC)
-  }
+  fillSlice(image, thunksSize > 0u64 ? thunksVaddr + thunksSize : pltVaddr + pltSize, textVaddr, 0x90)
+  fillSlice(image, textVaddr + textSize, seg2Off + seg2FileSz, 0xCC)
+  copyIntoSlice(image, @cast<usize>(dynamicVaddr), dynamicBytes.asBytes())
+  copyIntoSlice(image, @cast<usize>(gotVaddr), gotBuf.asBytes())
 
-  // 5. Segment 3 payload (RELRO).
-  try padToOffset(&mut out, @cast<usize>(initArrayVaddr), 0)
-  try out.pushBytes(initArrBuf.asBytes())
-  try padToOffset(&mut out, @cast<usize>(finiArrayVaddr), 0)
-  try out.pushBytes(finiArrBuf.asBytes())
-  try padToOffset(&mut out, @cast<usize>(dynamicVaddr), 0)
-  try out.pushBytes(dynamicBytes.asBytes())
-  try padToOffset(&mut out, @cast<usize>(gotVaddr), 0)
-  try out.pushBytes(gotBuf.asBytes())
-
-  // 6. Segment 4 payload (RW).
-  try padToOffset(&mut out, @cast<usize>(tdataFileOff), 0)
-  try out.pushBytes(tdataBuf.asBytes())
-  try padToOffset(&mut out, @cast<usize>(seg4Off + dataOffInSeg4), 0)
-  try out.pushBytes(dataBuf.asBytes())
-  try padToOffset(&mut out, @cast<usize>(seg4Off + framesOffInSeg4), 0)
-  try out.pushBytes(framesBuf.asBytes())
-  try padToOffset(&mut out, @cast<usize>(seg4Off + seenOffInSeg4), 0)
-  try out.pushBytes(seenBuf.asBytes())
-
-  // 7. Non-loadable `.symtab`, `.strtab`, optional `.debug_line`, `.shstrtab`, and Section Headers.
+  // Non-loadable debug sections, `.shstrtab`, and Section Headers.
   shstrtab := try ByteBuf.withCapacity(a, 256)
   try shstrtab.push(0)
   const nInterp := try appendCstr(&mut shstrtab, ".interp")
@@ -4409,22 +4348,18 @@ fn emitLinkedImage(
   const nSymtab := try appendCstr(&mut shstrtab, ".symtab")
   const nStrtab := try appendCstr(&mut shstrtab, ".strtab")
   const nShstrtab := try appendCstr(&mut shstrtab, ".shstrtab")
-  const symtabFileOff := alignUp(@cast<u64>(out.len()), 8u64)
-  try padToOffset(&mut out, @cast<usize>(symtabFileOff), 0)
-  try out.pushBytes(symtabBytes.asBytes())
-  const strtabFileOff := @cast<u64>(out.len())
-  try out.pushBytes(strtab.asBytes())
-  debug := try mergeDebug(a, units, placeMut, debugLineBytes)
-  try placeUnitDebug(a, units, entriesMut, &mut debug)
   debugHeaders := ByteBuf.new(a)
-  for (di: usize = 0; di < debug.len(); di++) {
-    const part := &debug.asSlice()[di]
+  debugAt := debugFileOff
+  for (n: usize = 0; n < debug.len(); n++) {
+    const part := &debug.asSlice()[n]
     const name := try appendCstr(&mut shstrtab, part.name)
-    try appendShdr(&mut debugHeaders, name, 1, 0, 0, @cast<u64>(out.len()),
-      @cast<u64>(part.data.len()), 0, 0, 1, 0)
-    try out.pushBytes(part.data.asBytes())
+    const size := @cast<u64>(part.data.len())
+    try appendShdr(&mut debugHeaders, name, 1, 0, 0, debugAt, size, 0, 0, 1, 0)
+    copyIntoSlice(image, @cast<usize>(debugAt), part.data.asBytes())
+    debugAt += size
   }
-  const shstrtabFileOff := @cast<u64>(out.len())
+  const shstrtabFileOff := debugAt
+  out.truncate(@cast<usize>(shstrtabFileOff))
   try out.pushBytes(shstrtab.asBytes())
 
   const shoff := alignUp(@cast<u64>(out.len()), 8u64)
@@ -4439,7 +4374,7 @@ fn emitLinkedImage(
   try appendShdr(&mut out, nDynstr, 3u64, 0x2u64, dynstrOff, dynstrOff, dynstrSize, 0u64, 0u64, 1u64, 0u64) // 4: .dynstr
   try appendShdr(&mut out, nVersym, 0x6FFFFFFFu64, 0x2u64, versymOff, versymOff, versymSize, 3u64, 0u64, 2u64, 2u64) // 5: .gnu.version
   try appendShdr(&mut out, nVerneed, 0x6FFFFFFEu64, 0x2u64, verneedOff, verneedOff, verneedSize, 4u64, verneedLibCount, 8u64, 0u64) // 6: .gnu.version_r
-  try appendShdr(&mut out, nRelaDyn, 4u64, 0x2u64, relaDynOff, relaDynOff, @cast<u64>(relaDynBytes.len()), 3u64, 0u64, 8u64, 24u64) // 7: .rela.dyn
+  try appendShdr(&mut out, nRelaDyn, 4u64, 0x2u64, relaDynOff, relaDynOff, relaDynSize, 3u64, 0u64, 8u64, 24u64) // 7: .rela.dyn
   try appendShdr(&mut out, nRodata, 1u64, 0x2u64, rodataVaddr, rodataVaddr, rodataSize + rodataHeadroom, 0u64, 0u64, rodataAlign, 0u64) // 8: .rodata
   try appendShdr(&mut out, nEhHdr, 1u64, 0x2u64, ehFrameHdrVaddr, ehFrameHdrVaddr, ehFrameHdrSize, 0u64, 0u64, 4u64, 0u64) // 9: .eh_frame_hdr
   try appendShdr(&mut out, nEhFrame, 1u64, 0x2u64, ehFrameVaddr, ehFrameVaddr, ehFrameSize, 0u64, 0u64, 8u64, 0u64) // 10: .eh_frame
@@ -4452,12 +4387,12 @@ fn emitLinkedImage(
   try appendShdr(&mut out, nTdata, 1u64, 0x403u64, tdataVaddr, tdataFileOff, tdataFullSize, 0u64, 0u64, tlsAlign, 0u64) // 17: .tdata
   try appendShdr(&mut out, nFrames, 1u64, 0x3u64, framesVaddr, seg4Off + framesOffInSeg4, framesSize, 0u64, 0u64, 8u64, 0u64) // 18: silk_frames
   try appendShdr(&mut out, nBss, 8u64, 0x3u64, bssVaddr, seg4Off + seg4FileSz, bssSize, 0u64, 0u64, bssAlign, 0u64) // 19: .bss
-  try appendShdr(&mut out, nSymtab, 2u64, 0u64, 0u64, symtabFileOff, staticSymCount * 24u64, 21u64, 1u64, 8u64, 24u64) // 20: .symtab
-  try appendShdr(&mut out, nStrtab, 3u64, 0u64, 0u64, strtabFileOff, @cast<u64>(strtab.len()), 0u64, 0u64, 1u64, 0u64) // 21: .strtab
+  try appendShdr(&mut out, nSymtab, 2u64, 0u64, 0u64, symtabFileOff, @cast<u64>(staticSymCount) * 24u64, 21u64, 1u64, 8u64, 24u64) // 20: .symtab
+  try appendShdr(&mut out, nStrtab, 3u64, 0u64, 0u64, strtabFileOff, @cast<u64>(strtabSize), 0u64, 0u64, 1u64, 0u64) // 21: .strtab
   try appendShdr(&mut out, nShstrtab, 3u64, 0u64, 0u64, shstrtabFileOff, @cast<u64>(shstrtab.len()), 0u64, 0u64, 1u64, 0u64) // 22: .shstrtab
   try out.pushBytes(debugHeaders.asBytes())
 
-  // 8. Patch the 64-byte Elf64_Ehdr.
+  // Patch the 64-byte Elf64_Ehdr.
   const shnum := 23u64 + @cast<u64>(debug.len())
   buf := out.asMutBytes()
   buf[0] = 0x7F
@@ -4480,7 +4415,7 @@ fn emitLinkedImage(
   putU16Le(&mut out, 58, 64u64) // e_shentsize
   putU16Le(&mut out, 60, shnum) // e_shnum
   putU16Le(&mut out, 62, 22u64) // e_shstrndx = .shstrtab
-  // 9. Populate IncrementalState when incremental layout was requested.
+  // Populate IncrementalState when incremental layout was requested.
   incState: Option<IncrementalState> = .None
   if (useThunks) {
     const silkSecP := placeMut[silkUnitIdx].asSlice()
