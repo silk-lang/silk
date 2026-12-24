@@ -129,6 +129,11 @@ The runtime executes a returned effect once. An integer success value becomes th
 ./build/release/vel --backend=llvm -O2 -o /tmp/app main.vel
 ```
 
+At `-O0` an index or a subslice outside its array, slice or `str` stops the
+program with its place, the index and the length, and fails a test. Optimized
+builds leave the checks out. `-fbounds-checks` and `-fno-bounds-checks` choose
+either at any level. Raw pointers and C files are never checked.
+
 On Linux and macOS, the LLVM backend can reuse a local code generation
 daemon for up to 60 seconds of idle time. Vel separates daemons by user,
 protocol version, compiler executable and explicit `VEL_LIBLLVM` selection.
