@@ -10,7 +10,7 @@ import std.yaml
 import std.mem.allocator { AllocRef }
 
 fn port(a: AllocRef, source: str) -> Option<u64> {
-  doc := match yaml.parse(a, source) {
+  var doc = match yaml.parse(a, source) {
     .Ok(v) => v, .Err(_) => { return .None },
   }
   return doc.getU64(doc.root(), "port")
@@ -46,10 +46,10 @@ import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }
 
 fn expand(a: AllocRef, out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
-  source: str = "base: &config {port: 443}\nproduction: *config"
-  limits := yaml.Limits.defaults()
+  var source: str = "base: &config {port: 443}\nproduction: *config"
+  var limits = yaml.Limits.defaults()
   limits.maxAliasBytes = 4096
-  doc := try yaml.parseWithLimits(a, source, limits)
+  var doc = try yaml.parseWithLimits(a, source, limits)
   return yaml.stringifyBlock(&doc, out)
 }
 ```
@@ -70,7 +70,7 @@ import std.yaml
 import std.collections.bytes { ByteBuf }
 
 fn config(out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
-  writer := yaml.Emitter.new(out)
+  var writer = yaml.Emitter.new(out)
   try writer.beginMapping()
   try writer.key("ports")
   try writer.beginSequence()
@@ -122,10 +122,10 @@ const SERVICE: Schema<Service> = build<Service>(field<Service>(builder<Service>(
   { .alias = "listen", .hasMinInt = true, .minInt = 1 }))
 
 fn port(a: AllocRef) -> Option<u16> {
-  doc := match yaml.parse(a, "name: api\nlisten: 443") {
+  var doc = match yaml.parse(a, "name: api\nlisten: 443") {
     .Ok(v) => v, .Err(_) => { return .None },
   }
-  service: Service = {}
+  var service: Service = {}
   match yaml.decodeWithSchema(SERVICE, &doc, &mut service) {
     .Ok(_) => { return .Some(service.port) },
     .Err(_) => { return .None },

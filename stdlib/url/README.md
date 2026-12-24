@@ -10,9 +10,9 @@ import std.mem.system { SystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := sys.syncAllocRef().asAllocRef()
-  url := match international.toAscii(a, "https://bücher.example/π") {
+  var sys = SystemAllocator.new()
+  var a = sys.syncAllocRef().asAllocRef()
+  var url = match international.toAscii(a, "https://bücher.example/π") {
     .Ok(s) => s, .Err(_) => { return 1 },
   }
   io.println(url.asStr())

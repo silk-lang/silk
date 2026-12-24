@@ -25,9 +25,9 @@ const WALK = static {
 }
 
 fn main() -> i32 {
-  system := SystemAllocator.new()
-  a := AllocRef.from(&mut system)
-  conn := match Actor<State, Event>.withCapacity(a, WALK.chart, 4) {
+  var system = SystemAllocator.new()
+  var a = AllocRef.from(&mut system)
+  var conn = match Actor<State, Event>.withCapacity(a, WALK.chart, 4) {
     .Ok(value) => value,
     .Err(_) => { return 1 },
   }

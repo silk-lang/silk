@@ -6,14 +6,14 @@ Import `std.net` for `IpAddress`, `Endpoint`, `resolve`, `TcpListener`, `TcpStre
 import std.net { Endpoint, TcpListener, TcpStream, NetError }
 
 fn roundTrip() -> Result<bool, NetError> {
-  listener := try TcpListener.bind(Endpoint.loopback(0), 8)
-  endpoint := try listener.localAddress()
-  sender := try TcpStream.connectTimeoutMs(endpoint, 2000)
-  peer := try listener.accept()
+  var listener = try TcpListener.bind(Endpoint.loopback(0), 8)
+  var endpoint = try listener.localAddress()
+  var sender = try TcpStream.connectTimeoutMs(endpoint, 2000)
+  var peer = try listener.accept()
   sender.setWriteTimeoutMs(2000)
   peer.setReadTimeoutMs(2000)
   try sender.writeAll("hi")
-  buf: [2]u8 = {}
+  var buf: [2]u8 = {}
   try peer.readExact(buf[..])
   return .Ok(buf[0] == 'h' && buf[1] == 'i')
 }

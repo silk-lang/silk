@@ -10,15 +10,15 @@ import std.io.error { IoError }
 import std.net { TcpStream }
 
 fn exchange(stream: &mut TcpStream, result: &mut [u8]) -> Result<bool, IoError> {
-  input: [4096]u8 = {}
-  output: [512]u8 = {}
-  io := Duplex.new(input[..], output[..])
+  var input: [4096]u8 = {}
+  var output: [512]u8 = {}
+  var io = Duplex.new(input[..], output[..])
   {
-    w := io.writer(stream)
+    var w = io.writer(stream)
     try writer.writeAll(&mut w, "ping\n")
     try w.flush()
   }
-  r := io.reader(stream)
+  var r = io.reader(stream)
   return reader.readExact(&mut r, result)
 }
 ```

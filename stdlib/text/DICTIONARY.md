@@ -11,13 +11,13 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator()
-  a := AllocRef.from(&mut sys)
-  tables: Dictionaries = {}
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  var tables: Dictionaries = {}
   tables.thai = thai.dictionary()
-  offsets := Vec<usize>.new(a)
-  lines := Vec<BreakOpportunity>.new(a)
-  s: str = "ภาษาไทย"
+  var offsets = Vec<usize>.new(a)
+  var lines = Vec<BreakOpportunity>.new(a)
+  var s: str = "ภาษาไทย"
   match dictionary.words(s, &tables, &mut offsets) {
     .Ok(_) => {}, .Err(_) => { return 1 },
   }
@@ -28,7 +28,7 @@ fn main() -> i32 {
 }
 ```
 
-Import `std.text.word_dictionary_icu` and initialize `tables := word_dictionary_icu.all()` for all four languages. The matcher, default line breaker and regular segmentation APIs import no dictionaries. The optional packed data totals about 1.5 MB. No ICU installation is needed.
+Import `std.text.word_dictionary_icu` and initialize `var tables = word_dictionary_icu.all()` for all four languages. The matcher, default line breaker and regular segmentation APIs import no dictionaries. The optional packed data totals about 1.5 MB. No ICU installation is needed.
 
 | Field | Table module | Words |
 | --- | --- | ---: |

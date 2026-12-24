@@ -35,10 +35,10 @@ END
   cat <<'END'
 
 fn decoded(a: AllocRef, encoded: str) -> Result<ByteBuf, AllocError> {
-  size := match base64.decodedLength(encoded, .Standard) { .Ok(n) => n, .Err(_) => 0usize }
-  out := try ByteBuf.withCapacity(a, size)
+  var size = match base64.decodedLength(encoded, .Standard) { .Ok(n) => n, .Err(_) => 0usize }
+  var out = try ByteBuf.withCapacity(a, size)
   try out.pushRepeated(0, size)
-  _ := base64.decode(encoded, out.asMutBytes(), .Standard)
+  _ = base64.decode(encoded, out.asMutBytes(), .Standard)
   return .Ok(out)
 }
 

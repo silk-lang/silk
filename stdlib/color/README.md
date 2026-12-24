@@ -6,9 +6,9 @@ Use `std.color` for tagged colors, straight RGBA and linear-light compositing. T
 import std.color { Color, ColorSpace, Interpolation }
 
 fn borderPixel() -> u32 {
-  brand := Color.fromHex(0x3366cc)
-  border := brand.mix(Color.white(), 0.5, Interpolation.new(ColorSpace.Oklab))
-  visible := border.toRgba()
+  var brand = Color.fromHex(0x3366cc)
+  var border = brand.mix(Color.white(), 0.5, Interpolation.new(ColorSpace.Oklab))
+  var visible = border.toRgba()
   return visible.toU32()
 }
 ```

@@ -14,8 +14,8 @@ import std.http { HttpError }
 import std.mem.allocator { AllocRef }
 
 fn status(a: AllocRef, address: str) -> Result<u16, HttpError> {
-  response := try https.get(a, address)
-  head := try response.head()
+  var response = try https.get(a, address)
+  var head = try response.head()
   return .Ok(head.status)
 }
 ```
@@ -44,19 +44,19 @@ import std.tls { Server }
 import std.io.writer
 
 fn main() -> i32 {
-  server := match Server.fromPemFiles("cert.pem", "key.pem") {
+  var server = match Server.fromPemFiles("cert.pem", "key.pem") {
     .Ok(s) => s, .Err(_) => { return 1 },
   }
-  listener := match TcpListener.bind(Endpoint.loopback(8443), 8) {
+  var listener = match TcpListener.bind(Endpoint.loopback(8443), 8) {
     .Ok(l) => l, .Err(_) => { return 2 },
   }
-  socket := match listener.accept() {
+  var socket = match listener.accept() {
     .Ok(t) => t, .Err(_) => { return 3 },
   }
   socket.setReadTimeoutMs(5000)
   socket.setWriteTimeoutMs(5000)
-  protocols: [1]str = { "greeting/1" }
-  stream := match server.acceptWithAlpn(socket, protocols[..]) {
+  var protocols: [1]str = { "greeting/1" }
+  var stream = match server.acceptWithAlpn(socket, protocols[..]) {
     .Ok(s) => s, .Err(_) => { return 4 },
   }
   match writer.writeAll(&mut stream, "hello\n") {
@@ -83,9 +83,9 @@ import std.tls { Stream, Transfer, TlsError }
 
 // Returns what to wait for before the next call, or Closed.
 fn drain(stream: &mut Stream, take: fn(&[u8])) -> Result<Transfer, TlsError> {
-  buf: [16384]u8 = {}
+  var buf: [16384]u8 = {}
   while (true) {
-    outcome := try stream.tryRead(buf[..])
+    var outcome = try stream.tryRead(buf[..])
     match outcome {
       .Done(n) => take(buf[..n]),
       _ => { return .Ok(outcome) },
@@ -117,11 +117,11 @@ import std.net { TcpStream }
 import std.tls { Client, ClientOptions, PemFiles, Stream, TlsError }
 
 fn connect(socket: TcpStream, host: str) -> Result<Stream, TlsError> {
-  identity: PemFiles = { "client-chain.pem", "client-key.pem" }
-  options := ClientOptions.defaults()
+  var identity: PemFiles = { "client-chain.pem", "client-key.pem" }
+  var options = ClientOptions.defaults()
   options.identity = .Some(identity)
   options.caFile = .Some("server-ca.pem")
-  protocols: [1]str = { "greeting/1" }
+  var protocols: [1]str = { "greeting/1" }
   return Client.connectWithOptions(socket, host, protocols[..], &options)
 }
 ```

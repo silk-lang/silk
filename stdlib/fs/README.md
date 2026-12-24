@@ -8,14 +8,14 @@ import std.mem.system { SystemAllocator }
 import std.io
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := sys.syncAllocRef().asAllocRef()
-  files := match glob.scan(a, ".", "stdlib/**/*.{vel,md}", glob.Options.defaults()) {
+  var sys = SystemAllocator.new()
+  var a = sys.syncAllocRef().asAllocRef()
+  var files = match glob.scan(a, ".", "stdlib/**/*.{vel,md}", glob.Options.defaults()) {
     .Ok(list) => list,
     .Err(_) => { return 1 },
   }
-  paths := files.asSlice()
-  for (i: usize = 0; i < paths.len; i++) io.println(paths[i].asStr())
+  var paths = files.asSlice()
+  for (var i: usize = 0; i < paths.len; i++) io.println(paths[i].asStr())
   return 0
 }
 ```

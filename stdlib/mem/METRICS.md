@@ -10,16 +10,16 @@ import std.mem.system { SystemAllocator }
 import std.collections { ByteBuf }
 
 fn main() -> i32 {
-  backing := SystemAllocator.new()
-  measured := MeteredAllocator.new(&mut backing)
+  var backing = SystemAllocator.new()
+  var measured = MeteredAllocator.new(&mut backing)
   {
-    buf := match ByteBuf.fromStr(AllocRef.from(&mut measured), "bench") {
+    var buf = match ByteBuf.fromStr(AllocRef.from(&mut measured), "bench") {
       .Ok(value) => value,
       .Err(_) => { return 1 },
     }
     if (measured.snapshot().liveBytes != buf.cap()) return 2
   }
-  report := measured.snapshot()
+  var report = measured.snapshot()
   if (report.live != 0 || report.peakLive != 1) return 3
   return 0
 }

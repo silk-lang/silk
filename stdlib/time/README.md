@@ -17,7 +17,7 @@ import std.time.zone { Zone, ZoneError }
 import std.time.civil { Date, Timestamp }
 
 fn meeting(tzif: &[u8], day: Date) -> Result<Timestamp, ZoneError> {
-  zone := try Zone.parse(tzif)
+  var zone = try Zone.parse(tzif)
   return zone.resolve(day, 9, 30, 0, 0, .Reject)
 }
 ```

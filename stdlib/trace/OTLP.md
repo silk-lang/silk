@@ -12,17 +12,17 @@ import std.http
 import std.http.pool
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := sys.syncAllocRef().asAllocRef()
-  options := http.Options.defaults()
+  var sys = SystemAllocator.new()
+  var a = sys.syncAllocRef().asAllocRef()
+  var options = http.Options.defaults()
   options.maxBody = 8192
-  client := pool.plain(a, options, pool.Limits.defaults())
-  service: Resource = { "compiler", "v1", "vel" }
-  ctx: SpanContext = { 1, 2, 3, 1 }
-  fields: [1]Attribute = { Attribute.ofStr("source", "main.vel") }
-  spans: [1]Span = { { ctx, 0, SpanKind.Internal, "compile", 1, 2, false, fields[..] } }
-  batch := Batch.Spans(spans[..])
-  receipt := match exporter.send<TcpStream>(a, &mut client, "http://127.0.0.1:27318", &service, &batch) {
+  var client = pool.plain(a, options, pool.Limits.defaults())
+  var service: Resource = { "compiler", "v1", "vel" }
+  var ctx: SpanContext = { 1, 2, 3, 1 }
+  var fields: [1]Attribute = { Attribute.ofStr("source", "main.vel") }
+  var spans: [1]Span = { { ctx, 0, SpanKind.Internal, "compile", 1, 2, false, fields[..] } }
+  var batch = Batch.Spans(spans[..])
+  var receipt = match exporter.send<TcpStream>(a, &mut client, "http://127.0.0.1:27318", &service, &batch) {
     .Ok(r) => r, .Err(_) => { return 1 },
   }
   if (receipt.rejected != 0) return 2

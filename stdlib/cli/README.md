@@ -20,10 +20,10 @@ const SPEC = static {
 }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := sys.syncAllocRef().asAllocRef()
-  commands: [2]cli.CommandEntry = { { "push", "" }, { "pull", "" } }
-  script := match completion.script<Args>(a, SPEC, commands[..], completion.Shell.Bash) {
+  var sys = SystemAllocator.new()
+  var a = sys.syncAllocRef().asAllocRef()
+  var commands: [2]cli.CommandEntry = { { "push", "" }, { "pull", "" } }
+  var script = match completion.script<Args>(a, SPEC, commands[..], completion.Shell.Bash) {
     .Ok(buf) => buf, .Err(_) => { return 1 },
   }
   io.print(script.asStr())

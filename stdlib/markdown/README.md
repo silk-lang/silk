@@ -9,9 +9,9 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := AllocRef.from(&mut sys)
-  page := match markdown.renderOwnedWithHeadingIds(a, "# Hello\n\nSee [the guide](/guide).") {
+  var sys = SystemAllocator.new()
+  var a = AllocRef.from(&mut sys)
+  var page = match markdown.renderOwnedWithHeadingIds(a, "# Hello\n\nSee [the guide](/guide).") {
     .Ok(buf) => buf,
     .Err(_) => { return 1 },
   }

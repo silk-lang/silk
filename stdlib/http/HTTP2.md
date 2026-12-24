@@ -13,17 +13,17 @@ import std.mem.allocator { AllocRef }
 import std.tls { Client }
 
 fn fetch(a: AllocRef) -> Result<http2.Response, http2.Http2Error> {
-  socket := match http.dial("example.org", 443, 5000) {
+  var socket = match http.dial("example.org", 443, 5000) {
     .Ok(s) => s, .Err(_) => { return .Err(.IoFailed) },
   }
   socket.setReadTimeoutMs(5000)
   socket.setWriteTimeoutMs(5000)
-  protocols: [1]str = { "h2" }
-  stream := match Client.connectWithAlpn(socket, "example.org", protocols[..]) {
+  var protocols: [1]str = { "h2" }
+  var stream = match Client.connectWithAlpn(socket, "example.org", protocols[..]) {
     .Ok(s) => s, .Err(_) => { return .Err(.IoFailed) },
   }
-  result := http2.get<Client>(a, &mut stream, "https", "example.org", "/", 1048576)
-  _ := stream.shutdown()
+  var result = http2.get<Client>(a, &mut stream, "https", "example.org", "/", 1048576)
+  _ = stream.shutdown()
   return result
 }
 ```
@@ -57,15 +57,15 @@ import std.mem.allocator { AllocRef }
 import std.tls { Client }
 
 fn upload(a: AllocRef, tls: Client, authority: str, body: &[u8]) -> Result<u16, Http2Error> {
-  client := try Session<Client>.new(a, Role.Client, Limits.defaults(), tls)
-  fields: [4]Field = {
+  var client = try Session<Client>.new(a, Role.Client, Limits.defaults(), tls)
+  var fields: [4]Field = {
     { ":method", "POST", false }, { ":scheme", "https", false },
     { ":authority", authority, false }, { ":path", "/upload", false },
   }
-  id := try client.open(fields[..], body.len == 0)
-  event := Event.new(a)
-  pos: usize = 0
-  status: u16 = 0
+  var id = try client.open(fields[..], body.len == 0)
+  var event = Event.new(a)
+  var pos: usize = 0
+  var status: u16 = 0
   while (true) {
     if (pos < body.len && client.writable(id) != 0) {
       pos += try client.sendData(id, body[pos..], true)
@@ -91,9 +91,9 @@ import std.mem.allocator { AllocRef }
 import std.tls { Stream }
 
 fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
-  server := try Session<Stream>.new(a, Role.Server, Limits.defaults(), tls)
-  event := Event.new(a)
-  fields: [1]Field = { { ":status", "204", false } }
+  var server = try Session<Stream>.new(a, Role.Server, Limits.defaults(), tls)
+  var event = Event.new(a)
+  var fields: [1]Field = { { ":status", "204", false } }
   while (true) {
     try server.receiveInto(&mut event)
     if (event.endStream) try server.sendHeaders(event.stream, fields[..], true)
@@ -116,7 +116,7 @@ fn drive(session: &mut Session<TcpStream>, event: &mut Event) -> Result<bool, Ht
     while (try session.tryReceive(event)) {
       // Handle the event and send what is ready.
     }
-    ready: PollFd = { session.transport().fd(), 0, 0 }
+    var ready: PollFd = { session.transport().fd(), 0, 0 }
     if (session.wantsRead()) ready.events |= os.POLLIN
     if (session.wantsWrite()) ready.events |= os.POLLOUT
     if (unsafe { os.poll(&mut ready, 1, 5000) } == 0) return .Err(.Timeout)
