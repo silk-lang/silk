@@ -1,0 +1,510 @@
+// What a server loop passes to handlers and asks of transports.
+import std.http.head { Head, Header, Headers, HttpError }
+import std.http.hpack { FieldBlock }
+import std.collections { ByteBuf }
+import std.net { TcpStream, Endpoint, NetError }
+import std.os.thread as os
+import std.sync.arc { Arc }
+import std.text
+
+/// Limits apply to each connection unless stated otherwise. Times are in milliseconds.
+pub struct Options {
+  /// Decoded bytes of one request body.
+  pub maxBody: usize,
+  pub maxFields: usize,
+  /// Requests before the connection closes.
+  pub maxRequests: usize,
+  /// Open connections of one loop. More wait in the listener's queue.
+  pub maxConnections: usize,
+  /// TLS handshakes in progress on one loop. Each holds about 70 KiB. One more
+  /// drops the connection whose handshake began first, or waits if that one
+  /// has answered and only the server is behind. Zero means no limit.
+  pub maxHandshakes: usize,
+  /// From the first byte of a request head to its last. A new connection
+  /// must send its first head within this time.
+  pub headMs: u32,
+  /// For each 16 KiB of a request body or a WebSocket message, or its rest.
+  /// The unfinished request bodies of an HTTP/2 connection count together.
+  pub bodyMs: u32,
+  /// Between a response and the next request. A WebSocket that was silent
+  /// for this long gets a Ping, and headMs to react. An HTTP/2 peer that is
+  /// still reading is not idle.
+  pub idleMs: u32,
+  /// For each 16 KiB that a slow peer takes from its responses, or the rest.
+  /// Over HTTP/2 this also applies to each response that the peer pauses, from
+  /// when it has read what was sent before.
+  pub writeMs: u32,
+  /// For requests in progress once a stop was requested.
+  pub stopMs: u32,
+  /// Bytes of one WebSocket message.
+  pub maxMessage: usize,
+  /// Unsent bytes that other sockets may cause on one WebSocket.
+  pub maxBacklog: usize,
+  /// Accept HTTP/2 from clients that start with it. Over TLS those are the
+  /// ones that have negotiated it.
+  pub http2: bool,
+  /// Send a Date field with every response.
+  pub date: bool,
+}
+
+impl Options {
+  pub fn defaults() -> Self {
+    options: Options = {
+      .maxBody = 1048576, .maxFields = 100, .maxRequests = ~0usize, .maxConnections = 65536, .maxHandshakes = 2048,
+      .headMs = 10000, .bodyMs = 30000, .idleMs = 60000, .writeMs = 30000, .stopMs = 10000,
+      .maxMessage = 1048576, .maxBacklog = 1048576,
+      .http2 = true, .date = true,
+    }
+    return options
+  }
+}
+
+/// The result of one step on a nonblocking transport.
+pub enum Step {
+  /// Bytes moved. A read of zero bytes means that the peer is done.
+  Done(usize),
+  /// Call again once the socket is readable, or writable.
+  Read,
+  Write,
+  /// The connection failed.
+  Closed,
+}
+
+/// What the opening handshake has settled about the protocol.
+pub enum Spoken { Unknown, Http1, Http2 }
+
+/// A connection that never blocks. Each call does what it can at once.
+pub interface Transport {
+  fn fd(self: &Self) -> i32
+  fn peerAddress(self: &Self) -> Result<Endpoint, NetError>
+  /// Whether the connection starts with an opening handshake.
+  fn handshakes(self: &Self) -> bool
+  /// Continue the opening handshake. Done(0) means that it is complete.
+  fn advance(self: &mut Self) -> Step
+  /// Whether an opening handshake is in progress that holds much memory.
+  fn begun(self: &Self) -> bool
+  fn read(self: &mut Self, dst: &mut [u8]) -> Step
+  /// Write a prefix of the concatenated parts, which are not all empty. After
+  /// a short or refused write, the next one continues with the same bytes and
+  /// may add more behind them. They may have moved but not changed.
+  fn write(self: &mut Self, parts: &[&[u8]]) -> Step
+  /// A short write does not mean that the socket is full.
+  fn layered(self: &Self) -> bool
+  /// Whether to wait for the socket after a read of got bytes into room.
+  fn drained(self: &Self, got: usize, room: usize) -> bool
+  /// Whether the last read has stopped early, so that input may remain in the
+  /// socket although the read has asked to wait for more.
+  fn partial(self: &Self) -> bool
+  fn spoken(self: &Self) -> Spoken
+  /// Whether input waits in the socket itself.
+  fn unread(self: &Self) -> bool
+  /// Bytes that the peer's system has not confirmed yet, if this is known.
+  fn unconfirmed(self: &Self) -> Option<usize>
+  /// The output is complete. With half set, the loop goes on to read and drops
+  /// what it gets. Otherwise it is about to drop the transport. Call again
+  /// after Read or Write.
+  fn finish(self: &mut Self, half: bool) -> Step
+}
+
+static if (Target.os == TargetOs.Linux) {
+  extern fn ioctl(fd: i32, request: u64, value: *i32) -> i32
+  const SIOCOUTQ: u64 = 0x5411
+  extern fn clock_gettime(clock: i32, time: *void) -> i32
+  const CLOCK_MONOTONIC_COARSE: i32 = 6
+  extern fn send(fd: i32, data: *const void, len: usize, flags: i32) -> i64
+  // MSG_NOSIGNAL, MSG_DONTWAIT and MSG_MORE.
+  const HOLD: i32 = 0x4000 | 0x40 | 0x8000
+}
+
+/// What a TCP socket still has to deliver, if the system tells.
+pub fn undelivered(fd: i32) -> Option<usize> {
+  static if (Target.os == TargetOs.Linux) {
+    count: i32 = 0
+    if (unsafe { ioctl(fd, SIOCOUTQ, &mut count) } == 0 && count >= 0) return .Some(@cast<usize>(count))
+  }
+  return .None
+}
+
+// Before bodies from this size on, Linux takes the head in a call of its own.
+// It then passes the body on in larger pieces and wakes the peer less often.
+const APART: usize = 65536
+
+pub owned struct Plain {
+  _socket: TcpStream,
+}
+
+impl Plain {
+  pub fn new(socket: TcpStream) -> Self {
+    // Zero polls: the loop does all the waiting.
+    socket.setReadTimeoutMs(0)
+    socket.setWriteTimeoutMs(0)
+    plain: Plain = { socket }
+    return plain
+  }
+}
+
+impl Transport for Plain {
+  fn fd(self: &Self) -> i32 { return self._socket.fd() }
+  fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return self._socket.peerAddress() }
+  fn handshakes(self: &Self) -> bool { return false }
+  fn advance(self: &mut Self) -> Step { return .Done(0) }
+  fn begun(self: &Self) -> bool { return false }
+
+  fn read(self: &mut Self, dst: &mut [u8]) -> Step {
+    return match self._socket.read(dst) {
+      .Ok(n) => .Done(n),
+      .Err(e) => e == NetError.Timeout ? Step.Read : Step.Closed,
+    }
+  }
+
+  fn write(self: &mut Self, parts: &[&[u8]]) -> Step {
+    static if (Target.os == TargetOs.Linux) {
+      if (parts.len == 2 && parts[0].len != 0 && parts[1].len >= APART) {
+        n := unsafe {
+          send(self._socket.fd(), @cast<*const void>(parts[0].ptr), parts[0].len, HOLD)
+        }
+        // The call below reports any failure.
+        if (n > 0) {
+          if (@cast<usize>(n) < parts[0].len) return .Done(@cast<usize>(n))
+            return match self._socket.write(parts[1]) {
+            .Ok(m) => .Done(parts[0].len + m),
+            .Err(e) => e == NetError.Timeout ? Step.Done(parts[0].len) : Step.Closed,
+          }
+        }
+      }
+    }
+    // A plain write is the cheaper system call.
+    one := parts.len == 1 || (parts.len == 2 && parts[1].len == 0)
+    return match one ? self._socket.write(parts[0]) : self._socket.writeVectored(parts) {
+      .Ok(n) => .Done(n),
+      .Err(e) => e == NetError.Timeout ? Step.Write : Step.Closed,
+    }
+  }
+
+  // A gathered write on Windows covers only a small part at a time.
+  fn layered(self: &Self) -> bool { return Target.os == TargetOs.Windows }
+  fn drained(self: &Self, got: usize, room: usize) -> bool { return got < room && Target.os != TargetOs.Windows }
+  fn partial(self: &Self) -> bool { return false }
+  fn spoken(self: &Self) -> Spoken { return .Unknown }
+  // The loop knows from its last read.
+  fn unread(self: &Self) -> bool { return false }
+  fn unconfirmed(self: &Self) -> Option<usize> { return undelivered(self._socket.fd()) }
+  fn finish(self: &mut Self, half: bool) -> Step {
+    if (half) { _ := self._socket.shutdownWrite() }
+    return .Done(0)
+  }
+}
+
+/// Output of one connection before the others have a turn. A peer that reads as
+/// fast could keep its loop busy.
+pub const SHARE: usize = 4194304
+
+/// What a slow peer has to move within each deadline.
+pub const PROGRESS: usize = 16384
+
+/// The longest turn of a connection, apart from a handler that is running and
+/// from the few milliseconds between two ticks.
+pub const TURN_MS: u64 = 10
+
+// A number that changes every few milliseconds. Linux keeps one that takes a
+// fraction of the time that a look at the clock takes.
+inline fn tick() -> u64 {
+  static if (Target.os == TargetOs.Linux) {
+    time: [2]u64 = {}
+    if (unsafe { clock_gettime(CLOCK_MONOTONIC_COARSE, @cast<*void>(&mut time[0])) } == 0) return time[0] * 1000000000 + time[1]
+  }
+  return os.monotonicNowMs()
+}
+
+/// The clock of a loop, and the turn of one connection. Requests can be tiny
+/// and their handlers slow, so neither bytes nor reads bound a turn.
+pub struct Turn {
+  // The last tick that check has seen.
+  _tick: u64,
+  _from: u64,
+  _begun: bool,
+  /// Milliseconds on the clock of the deadlines at the last look.
+  pub now: u64,
+  /// The others have to be served first.
+  pub spent: bool,
+}
+
+impl Turn {
+  pub inline fn begin(self: &mut Self) {
+    self._from = self.now
+    self._begun = false
+    self.spent = false
+  }
+
+  /// Call this before each request or frame. The first one is always due.
+  pub inline fn step(self: &mut Self) {
+    if (self._begun) self.check()
+      self._begun = true
+  }
+
+  /// Note the time if some has passed, for example in a handler.
+  pub inline fn check(self: &mut Self) {
+    seen := tick()
+    if (seen == self._tick) return
+      self._tick = seen
+    self.look()
+  }
+
+  pub fn look(self: &mut Self) {
+    self.now = os.monotonicNowMs()
+    if (self.now - self._from >= TURN_MS) self.spent = true
+  }
+}
+
+enum Owner { Nobody, Buffer(ByteBuf), Shared(Arc<ByteBuf>) }
+
+/// Body bytes that stay valid without a copy until they have been sent.
+pub owned struct Held {
+  _owner: Owner,
+  // Into the storage of the owner, which does not move with it.
+  _at: *const u8,
+  _left: usize,
+}
+
+impl Held {
+  pub fn none() -> Self {
+    held: Held = { .Nobody, nullptr, 0 }
+    return held
+  }
+
+  pub fn fixed(data: &'static [u8]) -> Self {
+    held: Held = { .Nobody, data.ptr, data.len }
+    return held
+  }
+
+  pub fn buffer(data: ByteBuf) -> Self {
+    bytes := data.asBytes()
+    at := bytes.ptr
+    left := bytes.len
+    held: Held = { .Buffer(data), at, left }
+    return held
+  }
+
+  /// The range must lie within the buffer.
+  pub fn shared(data: Arc<ByteBuf>, start: usize, end: usize) -> Self {
+    bytes := data.get().asBytes()[start..end]
+    at := bytes.ptr
+    left := bytes.len
+    held: Held = { .Shared(data), at, left }
+    return held
+  }
+
+  /// What to write next: everything, or the first SHARE bytes.
+  pub fn bytes(self: &Self) -> &[u8] {
+    rest: &[u8] = { .ptr = self._at, .len = self._left < SHARE ? self._left : SHARE }
+    return rest
+  }
+
+  pub fn len(self: &Self) -> usize { return self._left }
+
+  /// The memory that is freed once all bytes are sent.
+  pub fn weight(self: &Self) -> usize {
+    return match &self._owner { .Buffer(b) => b.cap(), .Shared(_) => 0, .Nobody => 0, }
+  }
+
+  pub fn skip(self: &mut Self, count: usize) {
+    if (count >= self._left) {
+      *self = Held.none()
+      return
+    }
+    self._at = unsafe { self._at + count }
+    self._left -= count
+  }
+}
+
+/// The fields of a request in wire order.
+pub struct Fields<'a> {
+  _headers: Headers,
+  _block: Option<&'a FieldBlock>,
+  _next: usize,
+}
+
+impl<'a> Fields<'a> {
+  pub fn next(self: &mut Self) -> Option<Header> {
+    block := match self._block {
+      .None => { return self._headers.next() },
+      .Some(b) => b,
+    }
+    while (true) {
+      f := match block.get(self._next) { .Some(f) => f, .None => { return .None }, }
+      self._next++
+      if (f.name.len == 0 || f.name[0] == ':') continue
+        h: Header = { f.name, f.value }
+      return .Some(h)
+    }
+  }
+}
+
+/// A complete request. Everything it returns points into the buffers of the
+/// server and is valid only until the handler returns. Copy what must last.
+pub struct Request<'a> {
+  _method: str<'a>,
+  _target: str<'a>,
+  _authority: str<'a>,
+  _head: Option<&'a Head>,
+  _block: Option<&'a FieldBlock>,
+  _body: &'a [u8],
+}
+
+impl<'a> Request<'a> {
+  /// For the loops of this package.
+  pub fn http1(head: &'a Head, body: &'a [u8]) -> Self {
+    request: Request<'a> = { head.method, head.target, "", .Some(head), .None, body }
+    return request
+  }
+
+  pub fn http2(method: str<'a>, target: str<'a>, authority: str<'a>, block: &'a FieldBlock, body: &'a [u8]) -> Self {
+    request: Request<'a> = { method, target, authority, .None, .Some(block), body }
+    return request
+  }
+
+  pub fn method(self: &Self) -> str { return self._method }
+
+  /// The path with its query, as sent.
+  pub fn target(self: &Self) -> str { return self._target }
+
+  pub fn path(self: &Self) -> str {
+    return match text.findByte(self._target, '?', 0) {
+      .Some(at) => self._target[..at],
+      .None => self._target,
+    }
+  }
+
+  pub fn query(self: &Self) -> Option<str> {
+    return match text.findByte(self._target, '?', 0) {
+      .Some(at) => .Some(self._target[at + 1..]),
+      .None => .None,
+    }
+  }
+
+  /// The body without its transfer framing.
+  pub fn body(self: &Self) -> &[u8] { return self._body }
+
+  /// The first field with this name in any letter case. Host also finds the
+  /// authority of an HTTP/2 request.
+  pub fn header(self: &Self, name: str) -> Option<str> {
+    if let .Some(head) = self._head { return head.header(name) }
+    fields := self.headers()
+    while (true) {
+      match fields.next() {
+        .Some(h) => { if (text.eqIgnoreAsciiCase(h.name, name)) return .Some(h.value) },
+        .None => { break },
+      }
+    }
+    if (self._authority.len != 0 && text.eqIgnoreAsciiCase(name, "Host")) return .Some(self._authority)
+      return .None
+  }
+
+  pub fn headers(self: &Self) -> Fields {
+    fields: Fields = {}
+    fields._block = self._block
+    if let .Some(head) = self._head { fields._headers = head.headers() }
+    return fields
+  }
+
+  /// The parsed HTTP/1.x head, for helpers that take one. None for HTTP/2.
+  pub fn head(self: &Self) -> Option<&Head> { return self._head }
+}
+
+/// The protocol side of a response.
+pub interface Exchange {
+  /// held owns body if it is not empty. Otherwise body is borrowed for the call.
+  fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8], held: Held) -> Result<bool, HttpError>
+  fn upgrade(self: &mut Self, request: &Request, protocol: str, tag: usize) -> Result<bool, HttpError>
+  fn close(self: &mut Self)
+  fn peerAddress(self: &Self) -> Result<Endpoint, NetError>
+}
+
+/// Accepts exactly one reply. For HEAD supply the representation for GET. The
+/// server writes its length and omits the body.
+pub struct Response<'a> {
+  _to: &'a mut dyn Exchange,
+  _scratch: &'a mut ByteBuf,
+  _sent: bool,
+}
+
+impl<'a> Response<'a> {
+  /// For the loops of this package.
+  pub fn new(to: &'a mut dyn Exchange, scratch: &'a mut ByteBuf) -> Self {
+    response: Response<'a> = { to, scratch, false }
+    return response
+  }
+
+  pub fn sent(self: &Self) -> bool { return self._sent }
+
+  fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8], held: Held) -> Result<bool, HttpError> {
+    if (self._sent) return .Err(.InvalidFraming)
+      try self._to.reply(status, reason, fields, body, held)
+    self._sent = true
+    return .Ok(true)
+  }
+
+  /// Reply with a borrowed body. Bytes that the socket does not take at once
+  /// are copied. After an error nothing was sent, and another reply may follow.
+  pub fn send(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8]) -> Result<bool, HttpError> {
+    return self.reply(status, reason, fields, body, Held.none())
+  }
+
+  /// Reply with bytes that live as long as the program. They are never copied.
+  pub fn sendStatic(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &'static [u8]) -> Result<bool, HttpError> {
+    return self.reply(status, reason, fields, body, Held.fixed(body))
+  }
+
+  /// Hand over a buffer. The server frees it once it is sent.
+  pub fn sendOwned(self: &mut Self, status: u16, reason: str, fields: &[Header], body: ByteBuf) -> Result<bool, HttpError> {
+    held := Held.buffer(body)
+    // The storage does not move together with its owner.
+    bytes: &[u8] = { .ptr = held._at, .len = held._left }
+    return self.reply(status, reason, fields, bytes, held)
+  }
+
+  /// Reply with body[start..end] and keep the buffer alive until it is sent.
+  pub fn sendShared(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &Arc<ByteBuf>,
+    start: usize, end: usize) -> Result<bool, HttpError> {
+    if (start > end || end > body.get().len()) return .Err(.InvalidFraming)
+      return self.reply(status, reason, fields, body.get().asBytes()[start..end], Held.shared(body.clone(), start, end))
+  }
+
+  /// An empty buffer whose storage is reused. Write a body into it and call sendBody.
+  pub fn body(self: &mut Self) -> &mut ByteBuf {
+    self._scratch.clear()
+    return self._scratch
+  }
+
+  pub fn sendBody(self: &mut Self, status: u16, reason: str, fields: &[Header]) -> Result<bool, HttpError> {
+    if (self._sent) return .Err(.InvalidFraming)
+      try self._to.reply(status, reason, fields, self._scratch.asBytes(), Held.none())
+    self._sent = true
+    return .Ok(true)
+  }
+
+  /// End the connection after this reply. Over HTTP/2 this has no effect.
+  pub fn close(self: &mut Self) { self._to.close() }
+
+  /// Accept a WebSocket upgrade instead of replying. protocol is one of those
+  /// that the client offered, or empty. Fails without sending anything if the
+  /// request is not a valid upgrade, or if the server does not serve sockets.
+  /// tag becomes Socket.tag.
+  pub fn upgrade(self: &mut Self, request: &Request, protocol: str, tag: usize) -> Result<bool, HttpError> {
+    if (self._sent) return .Err(.InvalidFraming)
+      try self._to.upgrade(request, protocol, tag)
+    self._sent = true
+    return .Ok(true)
+  }
+
+  /// The address of the peer, or of a proxy in front of it.
+  pub fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return self._to.peerAddress() }
+}
+
+/// Answers requests. A handler runs on the thread of its loop and holds up
+/// every other connection there, so it must not block or compute for long.
+pub interface Handler {
+  /// Send one reply. If this returns without one, the client gets status 500
+  /// and the connection closes.
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError>
+}
