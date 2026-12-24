@@ -2387,7 +2387,7 @@ fn emitSynthetics(
   localSymbols: &mut LocalNames, localData: &mut Vec<LocalDataTemplate>, opt: &mut OptOutputs,
   singleA64: &mut A64Fragment, singleX86: &mut X86Fragment, errorDetail: &mut ByteBuf,
   cov: &Coverage, rawBase: ContentHash, dumpSsa: bool, dump: &mut ByteBuf, facts: &[LS.LinkFact],
-  dropRoots: &[TypeId]
+  dropRoots: &[TypeId], cached: bool
 ) -> Result<bool, AllocError> {
   hasFma := (cfg.x86Features & x86_frame.featFma()) != 0
   // Moving an owned value through a body need not drop it. Record calls
@@ -2397,7 +2397,7 @@ fn emitSynthetics(
   const wrap := session.velIsEntry && body.reconcileFacts.isMain
     && decls[body.declId].linkNameIdx != NO_LINK_NAME
   const adapt := LS.isVectorEntry(parent) && LS.hasVectorEntry(&decls[@cast<usize>(body.declId)], &session.types, target)
-  if (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body)) {
+  if (cached || (!wrap && !dumpSsa && !cfg.emitSeenTable && !cfg.stagesSsa() && !hasClosureOrEffectThunks(body))) {
     if (dropRoots.len == 0 && !adapt) { return .Ok(false) }
     syn = try LS.lowerCalledDropGlue(a, dropRoots, decls, target, session, idents, seenThunks, facts)
   } else {
@@ -3169,6 +3169,114 @@ fn reserveJobs(cfg: &UnitCodegenConfig, enabled: bool, count: usize) -> Function
   return FunctionBudget { .spare = cfg.spareJobs, .extra = extra }
 }
 
+// A function that LLVM gets once what importers may take of it is recorded.
+owned struct ImproveJob {
+  // Its index in `OptOutputs.llvmFunctions`, and the first object there that comes after it.
+  function: usize,
+  object: usize,
+  cost: usize,
+  // The tables that its new code reads.
+  tables: Vec<CDataObject>,
+}
+
+struct ImproveOrder { cost: usize, job: usize }
+
+owned struct ImproveQueue {
+  alloc: AllocRef,
+  next: AtomicUsize,
+  bodies: *LoweredFunction,
+  jobs: *ImproveJob,
+  // The jobs, largest first.
+  order: Vec<ImproveOrder>,
+  level: Level,
+}
+
+fn compareCosts(left: &ImproveOrder, right: &ImproveOrder) -> SortOrder {
+  if (left.cost == right.cost) { return .Equal }
+  return left.cost > right.cost ? SortOrder.Less : SortOrder.Greater
+}
+
+fn improveFunction(a: AllocRef, f: &mut SsaFunction, level: Level, skipped: &Skipped, tables: &mut Vec<CDataObject>) -> Result<bool, AllocError> {
+  byteTables := Vec<DataObject>.new(a)
+  if (level.isSpeed()) {
+    _ := try ssa_pipeline.improveByteLoops(f, skipped, &mut byteTables)
+  }
+  try addTables(tables, &mut byteTables)
+  _ := try ssa_equal_bytes.expandVariable(f)
+  _ := try ssa_word_copies.expand(f, true)
+  ssa_word_copies.keepShort(f)
+  _ := try x86_vector.narrowProducts(f)
+  _ := try ssa_threading.threadDispatch(f)
+  f.clampDenseSwitch = true
+  f.predictState = true
+  ssa_pipeline.hintFloatGuards(f)
+  ssa_pipeline.hintUpdateGuard(f)
+  _ := try ssa_threading.threadZeroFlag(f)
+  return .Ok(true)
+}
+
+fn runImprove(worker: WorkerContext) -> bool {
+  unsafe {
+    q := &*@cast<*const ImproveQueue>(worker.context)
+    skipped := ssa_pipeline.skippedFromEnv(q.alloc)
+    while (true) {
+      const i := q.next.fetchAdd(1, Ordering.Relaxed)
+      if (i >= q.order.len()) { break }
+      job := &mut *(q.jobs + q.order.at(i).job)
+      if let .Err(_) = improveFunction(q.alloc, &mut (*(q.bodies + job.function)).function, q.level, &skipped, &mut job.tables) { return false }
+    }
+  }
+  return true
+}
+
+// Readies the functions of `jobs` for LLVM, in threads when the unit has some to spare.
+fn improveForLlvm(a: AllocRef, cfg: &UnitCodegenConfig, opt: &mut OptOutputs, jobs: &mut Vec<ImproveJob>, localSymbols: &mut LocalNames) -> Result<bool, AllocError> {
+  const count := jobs.len()
+  order := try Vec<ImproveOrder>.withCapacity(a, count)
+  total := 0usize
+  most := 0usize
+  for (i: usize = 0; i < count; i++) {
+    const cost := jobs.at(i).cost
+    try order.push(ImproveOrder { .cost = cost, .job = i })
+    total += cost
+    if (cost > most) { most = cost }
+  }
+  budget := reserveJobs(cfg, count >= 16 || total - most >= 512, count)
+  sortBy<ImproveOrder>(order.asMutSlice(), compareCosts)
+  unsafe {
+    queue: ImproveQueue = {
+      .alloc = a, .next = AtomicUsize.new(0), .bodies = opt.llvmFunctions.asMutSlice().ptr, .jobs = jobs.asMutSlice().ptr, .order = order, .level = cfg.optLevel,
+    }
+    try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runImprove, count, 1 + budget.extra)
+  }
+  // Each function's tables follow its other objects.
+  made := 0usize
+  for (i: usize = 0; i < count; i++) { made += jobs.at(i).tables.len() }
+  if (made == 0) { return .Ok(true) }
+  const old := opt.llvmObjects.len()
+  placed := try Vec<DataObject>.withCapacity(a, old + made)
+  reverse<DataObject>(opt.llvmObjects.asMutSlice())
+  for (i: usize = 0; i < count; i++) {
+    job := &mut jobs.asMutSlice()[i]
+    while (old - opt.llvmObjects.len() < job.object) {
+      if let .Some(object) = opt.llvmObjects.pop() { try placed.push(object) }
+    }
+    for (j: usize = 0; j < job.tables.len(); j++) {
+      const object := &job.tables.at(j).data
+      _ := try localSymbols.add(a, object.symbol.asBytes())
+      try placed.push(try copyDataObject(a, object))
+    }
+  }
+  while (true) {
+    match opt.llvmObjects.pop() {
+      .Some(object) => { try placed.push(object) },
+      .None => { break },
+    }
+  }
+  opt.llvmObjects = placed
+  return .Ok(true)
+}
+
 // A few functions, of which even the smaller ones take longer than it does to start a thread.
 fn worthThreads(cands: &[InlineCandidate]) -> bool {
   total := 0usize
@@ -3574,17 +3682,21 @@ impl KeptBodies {
       .on = on, .hits = Vec<u32>.new(a), .bodies = Vec<Option<KeptBody>>.new(a), .instances = Vec<u32>.new(a), .links = LinkDigests.empty(a),
     }
   }
+
+  // Whether body `index` came from the cache.
+  fn has(self: &Self, index: usize) -> bool { return index < self.hits.len() && *self.hits.at(index) != U32_MAX }
 }
 
 // Modules of the standard library change so rarely that writing theirs would cost more.
 fn keepsLowered(cfg: &UnitCodegenConfig, session: &DeclSession, bodyCache: &BodyCacheStore, persist: &PersistCache, module: &[u8]) -> bool {
-  return cfg.enableInline && cfg.optLevel != Level.O0 && cfg.backend == UnitBackend.Direct && !cfg.mixedLink && !cfg.emitSeenTable
-    && session.velEnabled && bodyCache.discardTemplates && !bodyCache.disableCache && persist.isEnabled() && !isStdModulePath(module)
+  const whole := cfg.backend == UnitBackend.Llvm || (cfg.backend == UnitBackend.Direct && cfg.enableInline && bodyCache.discardTemplates)
+  return whole && !cfg.mixedLink && !cfg.emitSeenTable && session.velEnabled && !bodyCache.disableCache && persist.isEnabled()
+    && !isStdModulePath(module)
 }
 
 // Puts `lowered`, which `fs` was lowered to, in the cache if it has all that the unit needs of the
 // body. The thunks of closures and effects are made from the body itself.
-fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &LS.LoweredBodySsa, kept: &KeptBodies, key: BodyCacheKey, cfg: &UnitCodegenConfig,
+fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &mut LS.LoweredBodySsa, kept: &KeptBodies, key: BodyCacheKey, cfg: &UnitCodegenConfig,
   target: &CTarget, unit: &PreprocessedUnit, parsed: &ParseUnitResult, bodies: &[TypedBody], session: &DeclSession, persist: &mut PersistCache,
   bodyCache: &mut BodyCacheStore, chunks: &ChunkPool, idents: &IdentTable) -> Result<bool, AllocError> {
   const body := &bodies[fs.bodyIndex]
@@ -3596,7 +3708,9 @@ fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &LS.LoweredBodySsa, 
     chunks, idents, session, &kept.links)
   replay := ByteBuf.new(a)
   const base := bodyBase(unit.chunks.asSlice(), rec, session, chunks)
-  if (!(try writeReplay(&mut replay, body, reads.instances.asSlice(), lowered.dropRoots.asSlice(), kept.instances.asSlice(), base, cfg.emitDebug,
+  // LLVM gets the destructors of all that the body names, called or not.
+  const drops := cfg.stagesSsa() ? try LS.dropGlueRoots(a, body, &session.types) : try Vec<TypeId>.fromSlice(a, lowered.dropRoots.asSlice())
+  if (!(try writeReplay(&mut replay, body, reads.instances.asSlice(), drops.asSlice(), kept.instances.asSlice(), base, cfg.emitDebug,
     session, idents))) { return .Ok(false) }
   direct := Vec<bool>.new(a)
   ids := Vec<u32>.new(a)
@@ -3604,7 +3718,11 @@ fn keepLowered(a: AllocRef, fs: &EmitFunctionSpec, lowered: &LS.LoweredBodySsa, 
   taken := try Vec<ByteBuf>.withCapacity(a, ids.len())
   for (i: usize = 0; i < ids.len(); i++) { try taken.push(try ByteBuf.fromSlice(a, idents.spelling(*ids.at(i)))) }
   code := ByteBuf.new(a)
+  // Lines count from the body's first, so that it can move within its file.
+  const home := @cast<u64>(base.instance) + 1
+  if (!lowered.function.movePlaces(home, 1, @cast<u64>(base.line), false)) { return .Ok(false) }
   try putLowered(&mut code, &lowered.function, lowered.localObjects.asSlice(), taken.asSlice())
+  _ := lowered.function.movePlaces(1, home, @cast<u64>(base.line), true)
   const refs := body.internalRefs.asSlice()
   names := try Vec<ByteBuf>.withCapacity(a, refs.len)
   for (i: usize = 0; i < refs.len; i++) { try names.push(try ByteBuf.fromSlice(a, idents.spelling(refs[i].name))) }
@@ -3762,7 +3880,7 @@ fn emitUnitWhole<'a>(
           try lowerOne(&inputs, fs, &mut unitFacts, &mut lowered, dumpSsa, dump, &skipped)
         }
         if (kept.on) {
-          try keepLowered(a, fs, &lowered, kept, bodyKeys[fs.bodyIndex], cfg, target, unit, parsed, bodies, declSess, persist, bodyCache, chunks, idents)
+          try keepLowered(a, fs, &mut lowered, kept, bodyKeys[fs.bodyIndex], cfg, target, unit, parsed, bodies, declSess, persist, bodyCache, chunks, idents)
         }
       }
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps) }
@@ -4127,6 +4245,9 @@ fn emitUnitWhole<'a>(
     }
   }
   bodyCache.laps.lap("prepare")
+  const improves := cfg.backend == UnitBackend.Llvm && target.id() == Id.X8664UnknownLinuxGnu && !debugWriters(cfg, target)
+    && !cfg.emitSeenTable && !cfg.emitDebug && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)
+  improved := Vec<ImproveJob>.new(a)
   emitFailed := false
   sharedThunks := Vec<ByteBuf>.new(a)
   ci: usize = 0
@@ -4239,24 +4360,6 @@ fn emitUnitWhole<'a>(
         } else if (guard) {
           _ := try WI.recordPrefix(a, &mut iface.inlineBodies, &cand.function)
         }
-        if (target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable && !cfg.emitDebug
-          && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
-          byteTables := Vec<DataObject>.new(a)
-          if (cfg.optLevel.isSpeed()) {
-            _ := try ssa_pipeline.improveByteLoops(&mut cand.function, &skipped, &mut byteTables)
-          }
-          try addTables(&mut info.localObjects, &mut byteTables)
-          _ := try ssa_equal_bytes.expandVariable(&mut cand.function)
-          _ := try ssa_word_copies.expand(&mut cand.function, true)
-          ssa_word_copies.keepShort(&mut cand.function)
-          _ := try x86_vector.narrowProducts(&mut cand.function)
-          _ := try ssa_threading.threadDispatch(&mut cand.function)
-          cand.function.clampDenseSwitch = true
-          cand.function.predictState = true
-          ssa_pipeline.hintFloatGuards(&mut cand.function)
-          ssa_pipeline.hintUpdateGuard(&mut cand.function)
-          _ := try ssa_threading.threadZeroFlag(&mut cand.function)
-        }
       }
       li: usize = 0
       lobjs := info.localObjects.asSlice()
@@ -4270,6 +4373,10 @@ fn emitUnitWhole<'a>(
         // place before it.
         rootStmt := bodies[bIdx].rootStmt
         home: u64 = 0
+        if (kept.has(bIdx)) {
+          const instance := @cast<usize>(bodyBase(unit.chunks.asSlice(), &bodyRecs[bIdx], declSess, chunks).instance)
+          if (instance < instanceFiles.len()) { home = instanceFiles.asSlice()[instance] }
+        }
         if (rootStmt != Stmt.NO_STMT) {
           chunk := @cast<usize>(bodies[bIdx].stmts.asSlice()[@cast<usize>(rootStmt)].span.chunkInstance)
           if (chunk < instanceFiles.len()) {
@@ -4277,13 +4384,13 @@ fn emitUnitWhole<'a>(
           }
         }
         files := instanceFiles.asSlice()
-        kept := try Vec<u64>.withCapacity(a, files.len)
+        own := try Vec<u64>.withCapacity(a, files.len)
         fk: usize = 0
         while (fk < files.len) {
-          try kept.push((files[fk] == home) ? home : 0u64)
+          try own.push((files[fk] == home) ? home : 0u64)
           fk = fk + 1
         }
-        cand.function.renumberPlaceFiles(kept.asSlice())
+        cand.function.renumberPlaceFiles(own.asSlice())
       }
       llvmBase := ContentHash { .high = 0, .low = 0 }
       if (cfg.emitSeenTable) {
@@ -4292,6 +4399,9 @@ fn emitUnitWhole<'a>(
         try llvmSeen(a, opt, cov, &cand.function, llvmBase)
       }
       emptyName: &[u8] = ""
+      if (improves) {
+        try improved.push(ImproveJob { .function = opt.llvmFunctions.len(), .cost = cand.function.instructionCount(), .object = opt.llvmObjects.len(), .tables = Vec<CDataObject>.new(a) })
+      }
       fnOut := replace<SsaFunction>(&mut cand.function, try SsaFunction.new(a, emptyName, 64))
       lfOut: LoweredFunction = {
         .function = fnOut,
@@ -4305,7 +4415,8 @@ fn emitUnitWhole<'a>(
       tmpLocal := Vec<LocalDataTemplate>.new(a)
       _ := try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
         cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut tmpLocal, opt, &mut tmpA64, &mut tmpX86,
-        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice())
+        errorDetail, cov, llvmBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
+      if (!kept.has(bIdx)) { bodyCache.bodiesRun += 1 }
       ci = ci + 1
       continue
     }
@@ -4361,17 +4472,17 @@ fn emitUnitWhole<'a>(
     const shares := summarize || nativeLeaf
     sharedHead := Option<ByteBuf>.None
     if let .Some(id) = saved {
-      kept := persist.optimizedBody(id)
+      stored := persist.optimizedBody(id)
       if (shares) {
-        if let .Some(whole) = kept {
-          kept = .None
+        if let .Some(whole) = stored {
+          stored = .None
           if let .Some(record) = readShared(whole, &publicNames) {
             _ := try addShared(a, iface, cand.function.name(), &record)
-            kept = .Some(record.code)
+            stored = .Some(record.code)
           }
         }
       }
-      if let .Some(code) = kept {
+      if let .Some(code) = stored {
         const objs := info.localObjects.asSlice()
         for (j: usize = 0; j < objs.len; j++) { _ := try localSymbols.add(a, objs[j].data.symbol.asBytes()) }
         // The code also holds the tables that its emission made.
@@ -4388,7 +4499,7 @@ fn emitUnitWhole<'a>(
         const none := ContentHash { .high = 0, .low = 0 }
         if (try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
           cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localData, opt, &mut keptA64, &mut keptX86,
-          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice())) { emitFailed = true }
+          errorDetail, cov, none, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))) { emitFailed = true }
         if (isAarch64) { try appendA64Fragment(a, a64Frag, keptA64, localSymbols, true) }
         else { try appendX86Fragment(a, x86Frag, keptX86, localSymbols, true) }
         bodyCache.bodiesReplayed++
@@ -4479,7 +4590,7 @@ fn emitUnitWhole<'a>(
           if (!bodyCache.discardTemplates || cfg.emitSeenTable || dumpSsa) { sharedThunks.clear() }
           failed = try emitSynthetics(a, fs.linkSymbol.asBytes(), &bodies[bIdx], decls, declSess, mode, target, embedPool, idents,
             cfg, x86FeatSlice, &mut sharedThunks, localSymbols, &mut localDataTemplates, opt, &mut singleA64, &mut singleX86,
-            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice())
+            errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), info.dropRoots.asSlice(), kept.has(bIdx))
         }
         if (!failed && bodyCache.discardTemplates) {
           if let .Some(id) = saved {
@@ -4539,6 +4650,8 @@ fn emitUnitWhole<'a>(
     }
     ci = ci + 1
   }
+
+  if (!improved.isEmpty()) { try improveForLlvm(a, cfg, opt, &mut improved, localSymbols) }
 
   // 4. LLVM: define the arm64 Annex G division helpers the unit calls but nothing defines.
   if (stageSsa && isAarch64) {
@@ -4827,12 +4940,14 @@ fn parseBodiesWithCache<'a>(
     fStream.appendWord(modeHash.low, 8)
     fStream.appendWord(cfg.x86Features, 8)
     fStream.appendByte(cfg.emitSeenTable ? 1 : 0)
+    LS.appendOwnLibraryFunctions(&mut fStream, parsed.typed.decls.asSlice(), declSess, idents)
     if (kept.on) {
       fStream.appendStr("lowered-v1")
       const layout := try recordLayout(a)
       fStream.append(layout.asBytes())
       fStream.appendByte(@cast<u8>(Type.tagOf(cfg.optLevel)))
       fStream.appendByte(@cast<u8>(Type.tagOf(cfg.backend)))
+      fStream.appendByte((cfg.enableInline ? 1u8 : 0u8) | (cfg.emitDebug ? 2u8 : 0u8))
     }
     // A body holds copies of those it calls, and does not know which before it is parsed.
     if (inlinesAlways(cfg, target)) {
@@ -4991,7 +5106,9 @@ fn parseBodiesWithCache<'a>(
           .function = try SsaFunction.new(a, "", 64), .objects = Vec<CDataObject>.new(a), .drops = replace(&mut replay.drops, Vec<TypeId>.new(a)),
           .taken = Vec<ByteBuf>.new(a),
         }
-        if (replay.whole && try takeLowered(a, bodyCache.templateAt(entryIdx).codeBytes.asBytes(), &mut made.function, &mut made.objects, &mut made.taken)) {
+        const base := bodyBase(unit.chunks.asSlice(), &bodyRecs[bi], declSess, chunkPool)
+        if (replay.whole && try takeLowered(a, bodyCache.templateAt(entryIdx).codeBytes.asBytes(), &mut made.function, &mut made.objects, &mut made.taken)
+          && made.function.movePlaces(1, @cast<u64>(base.instance) + 1, @cast<u64>(base.line), true)) {
           own = .Some(made)
         } else {
           frontLookup = BodyLookupResult.Miss
@@ -5355,7 +5472,7 @@ fn emitSingleDirectBodyMiss<'a>(
     tmp := OptOutputs.empty(a)
     if (try emitSynthetics(a, fs.linkSymbol.asBytes(), body, decls, declSess, mode, target, embedPool, idents,
       cfg, x86FeatSlice, &mut thunks, localSymbols, &mut localDataTemplates, &mut tmp, &mut singleA64, &mut singleX86,
-      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice())) { return .Ok(true) }
+      errorDetail, cov, rawBase, dumpSsa, dump, unitFacts.asSlice(), lowered.dropRoots.asSlice(), false)) { return .Ok(true) }
     if (bodyCache.discardTemplates) {
       bodyCache.bodiesRun += 1
       bodyCache.fragmentsEmitted += 1
