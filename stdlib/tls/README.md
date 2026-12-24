@@ -95,7 +95,7 @@ openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname 
 
 `Client.begin(socket, host)` and `server.begin(socket)` prepare a stream without socket I/O. `Client.beginWithOptions` and `server.beginWithAlpn` take the same arguments as their blocking counterparts and apply the same checks. The TCP connection must be established. A client may read its trust files at this point.
 
-Drive the stream with `advance`, `tryRead`, `tryWrite`, `tryWriteVectored` and `tryShutdown`. They never wait, never read the clock and ignore the socket timeouts. Each reports `WantsRead` or `WantsWrite` when the loop has to wait until the descriptor `stream.socket().fd()` is ready. The loop also enforces deadlines, by dropping the stream.
+Drive the stream with `advance`, `tryRead`, `tryWrite`, `tryWriteVectored` and `tryShutdown`. They never wait and ignore the socket timeouts. Each reports `WantsRead` or `WantsWrite` when the loop has to wait until the descriptor `stream.socket().fd()` is ready. The loop also enforces deadlines, by dropping the stream.
 
 ```silk
 import std.tls { Client, Transfer, TlsError }
