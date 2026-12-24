@@ -79,10 +79,12 @@ Multi-module compile-time schema + zero-allocation reflection JSON serializer/de
 ./build/release/silk --root examples/json_schema --cache-dir /tmp/silk-json-cache -O2 -o /tmp/silk-json examples/json_schema/main.silk && /tmp/silk-json
 ```
 
-### 8. [`state_machine/`](state_machine/main.silk) (`protocol.silk`, `main.silk`) (`std.machine`)
-Multi-module compile-time validated O(1) finite state machine:
-- `machine.builder<ConnState, ConnEvent>("tcp") |> machine.initial(.Closed) |> machine.on(...) |> machine.build()` verified for duplicate transitions at compile time (`protocol.silk`)
-- Runtime `machine.step`, `machine.canStep`, `.rodata` `machine.stateName` / `machine.eventName`, and `MachineError.InvalidTransition` handling (`main.silk`)
+### 8. [`state_machine/`](state_machine/main.silk) (`protocol.silk`, `main.silk`, `checkpoint.silk`, `actors.silk`) (`std.machine`)
+A server connection as a statechart:
+- `machine.define` with nested states, state data, timers and tasks, checked at compile time (`protocol.silk`)
+- `start`, `can`, `send`, `advance` and `nextAction`, then the diagram in Mermaid (`main.silk`)
+- Saving a connection in the middle of its handshake and continuing it with `std.machine.store` (`checkpoint.silk`)
+- A machine that spawns others, hears from them and draws the run as a sequence diagram (`actors.silk`)
 
 ```sh
 ./build/release/silk --root examples/state_machine --cache-dir /tmp/silk-fsm-cache -O2 -o /tmp/silk-fsm examples/state_machine/main.silk && /tmp/silk-fsm

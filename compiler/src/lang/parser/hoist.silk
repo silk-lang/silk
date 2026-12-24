@@ -1,0 +1,325 @@
+//! Closure literals in module constants (`S12e`).
+//!
+//! A constant has no function body for a closure to live in. When the constant expects a plain
+//! function pointer, the closure becomes a private function next to it. The function is a generic
+//! template whose type parameters stand for the parameter and return types, so instantiation,
+//! caching, diagnostics and code generation are those of any other generic function.
+//!
+//! Keyed literals (`.Charged(receipt) = |m| ...`) bind the payload of their key. The closure may
+//! then leave out the trailing parameters that carry a keyed value; a `match` on that parameter
+//! brings the names of the key pattern into scope.
+import c.embed { EmbedPool }
+import c.ident as Ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.token as Tok
+import lang.diag { DiagCode }
+import lang.generics as Gen {
+  GenericParamBound, GenericTemplate, GenericTemplateKind, TemplateAliasMember, TemplateEnvBinding
+}
+import lang.literal { Keyword }
+import lang.parser.core as C
+import lang.parser.types {
+  DeclSession, KeyBinding, optIsNone, optIsSome, Parser, isPunct, sameBytes, appendDecU32Bytes
+}
+import lang.token_stream as TS { CToken, CTokenKind, TokenStream }
+import lang.type as Ty { TypeId, TypeKind }
+import lang.typed_tree { Span }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+/// Words the synthesized signature uses. Parsing takes a read-only identifier table, so the
+/// prelude interns them.
+pub const WORDS: str = "__t0 __t1 __t2 __t3 __t4 __t5 __t6 __t7 __r __p0 __p1 __p2 __p3 __p4 __p5 __p6 __p7 match unreachable _"
+const MAX_PARAMS: usize = 8
+
+pub struct HoistedClosure {
+  pub templateIdx: u32,
+  pub span: Span,
+}
+
+/// Copies glue text into the template at the position of `at`. Newlines end Silk statements, so
+/// synthesized tokens must not appear to sit on another line than the source around them.
+fn glue(p: &Parser, src: &[u8], at: CToken, atEnd: bool, out: &mut Vec<CToken>, idents: &IdentTable) -> Result<bool, AllocError> {
+  const toks = try C.tokenizePreludeSnippet(p.alloc, src, idents)
+  const ts = toks.asSlice()
+  for (var i = 0usize; i < ts.len; i++) {
+    var t = ts[i]
+    t.loc = at.loc
+    t.lineCol = at.lineCol
+    if (atEnd) {
+      t.lineCol.line = at.endLine
+      t.lineCol.col = at.endCol
+    }
+    t.endLine = t.lineCol.line
+    t.endCol = t.lineCol.col
+    try out.push(t)
+  }
+  return .Ok(true)
+}
+
+fn glueIndexed(p: &Parser, name: &[u8], index: usize, at: CToken, out: &mut Vec<CToken>, idents: &IdentTable) -> Result<bool, AllocError> {
+  var word = try ByteBuf.fromSlice(p.alloc, name)
+  try appendDecU32Bytes(p.alloc, &mut word, @cast<u32>(index))
+  return glue(p, word.asBytes(), at, false, out, idents)
+}
+
+/// Is the `<` in lookahead the start of explicit type arguments (`name<A, B>(`)? Their commas do
+/// not end the closure.
+fn typeArgsAhead(p: &mut Parser, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<bool, AllocError> {
+  const cp = TokenStream.save(&p.stream)
+  var depth = 0
+  var found = false
+  for (var steps = 0; steps < 256; steps++) {
+    const t = try C.next(p, chunkPool, embedPool, idents)
+    if (t.kind == CTokenKind.Punct) {
+      if (t.punct == Tok.TK_LT) { depth++ }
+      else if (t.punct == Tok.TK_GT) { depth-- }
+      else if (t.punct == Tok.TK_RSHIFT) { depth -= 2 }
+      else if (t.punct != Tok.TK_COMMA && t.punct != Tok.TK_DOT && t.punct != Tok.TK_STAR && t.punct != Tok.TK_AMP
+        && t.punct != Tok.TK_LBRACKET && t.punct != Tok.TK_RBRACKET) { break }
+      if (depth <= 0) {
+        const after = try C.peek(p, chunkPool, embedPool, idents)
+        found = depth == 0 && (isPunct(after, Tok.TK_LPAREN) || isPunct(after, Tok.TK_DOT))
+        break
+      }
+    } else if (t.kind == CTokenKind.Eof) {
+      break
+    }
+  }
+  TokenStream.restore(&mut p.stream, cp)
+  return .Ok(found)
+}
+
+/// Captures the expression after the closure's parameter list. It ends where the surrounding
+/// literal continues, or, for a constant that is the closure itself, at the end of the line.
+fn captureBody(p: &mut Parser, out: &mut Vec<CToken>, arena: &mut ByteBuf, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<bool, AllocError> {
+  var depth = 0
+  var angles = 0
+  const start = out.len()
+  while (true) {
+    const t = try C.peek(p, chunkPool, embedPool, idents)
+    if (t.kind == CTokenKind.Eof) { break }
+    if (t.kind == CTokenKind.Punct) {
+      const closes = t.punct == Tok.TK_RPAREN || t.punct == Tok.TK_RBRACE || t.punct == Tok.TK_RBRACKET
+      if (depth == 0 && (closes || t.punct == Tok.TK_SEMI || (angles == 0 && t.punct == Tok.TK_COMMA))) { break }
+      if (closes) { depth-- }
+      else if (t.punct == Tok.TK_LPAREN || t.punct == Tok.TK_LBRACE || t.punct == Tok.TK_LBRACKET) { depth++ }
+      else if (depth == 0 && t.punct == Tok.TK_LT && (angles > 0 || (try typeArgsAhead(p, chunkPool, embedPool, idents)))) { angles++ }
+      else if (angles > 0 && t.punct == Tok.TK_GT) { angles-- }
+      else if (angles > 0 && t.punct == Tok.TK_RSHIFT) { angles -= 2 }
+    } else if (depth == 0 && out.len() > start) {
+      // Two operands in a row on different lines: the next declaration.
+      const prev = out.asSlice()[out.len() - 1]
+      const operandBefore = prev.kind != CTokenKind.Punct || prev.punct == Tok.TK_RPAREN
+        || prev.punct == Tok.TK_RBRACE || prev.punct == Tok.TK_RBRACKET
+      if (operandBefore && t.lineCol.line > prev.endLine) { break }
+    }
+    const taken = try C.next(p, chunkPool, embedPool, idents)
+    try C.captureOneTokenInto(p, taken, out, arena)
+  }
+  return .Ok(out.len() > start)
+}
+
+/// The innermost key whose enum is the type of a left-out parameter (`&E` or `E`).
+fn bindingFor(p: &Parser, paramTy: TypeId, session: &DeclSession) -> Option<usize> {
+  var ty = session.types.unbrandValue(paramTy)
+  if (ty.isValid() && session.types.node(ty).kind == TypeKind.Ref) {
+    ty = session.types.unbrandValue(session.types.node(ty).inner)
+  }
+  var i = p.keyBindings.len()
+  while (i > 0) {
+    i--
+    if (session.types.unbrandValue(p.keyBindings.asSlice()[i].enumTy).equals(ty)) { return .Some(i) }
+  }
+  return .None
+}
+
+fn registerTemplate(
+  p: &mut Parser,
+  toks: Vec<CToken>,
+  arena: ByteBuf,
+  sigEnd: usize,
+  params: usize,
+  returns: bool,
+  span: Span,
+  session: &mut DeclSession,
+  idents: &IdentTable,
+) -> Result<u32, AllocError> {
+  var tpIdents = Vec<u32>.new(p.alloc)
+  for (var i = 0usize; i < params; i++) {
+    var word = try ByteBuf.fromSlice(p.alloc, "__t")
+    try appendDecU32Bytes(p.alloc, &mut word, @cast<u32>(i))
+    try tpIdents.push(match IdentTable.lookup(idents, word.asBytes()) { .Some(id) => id, .None => Ident.NONE })
+  }
+  if (returns) {
+    try tpIdents.push(match IdentTable.lookup(idents, "__r") { .Some(id) => id, .None => Ident.NONE })
+  }
+  const hash = Gen.computeTemplateTokensHash(GenericTemplateKind.Function, tpIdents.asSlice(), toks.asSlice(), arena.asBytes(), idents)
+  // The name follows from the tokens, so moving a closure or editing its neighbours keeps it.
+  var name = try ByteBuf.fromSlice(p.alloc, "closure_")
+  try name.pushHexU64(hash.high)
+  try name.pushHexU64(hash.low)
+  const ts = session.generics.templates.asSlice()
+  for (var i = ts.len; i > 0; i--) {
+    const t = &ts[i - 1]
+    if (!t.isImported && t.kind == GenericTemplateKind.Function && sameBytes(t.name.asBytes(), name.asBytes())
+      && sameBytes(t.definingModule.asBytes(), p.silkModulePath.asBytes())) { return .Ok(@cast<u32>(i - 1)) }
+  }
+  const index = @cast<u32>(ts.len)
+  try session.generics.templates.push(GenericTemplate {
+    .kind = GenericTemplateKind.Function,
+    .name = name,
+    .nameIdent = Ident.NONE,
+    .definingModule = try ByteBuf.fromSlice(p.alloc, p.silkModulePath.asBytes()),
+    .definingModuleId = p.silkModuleId,
+    .isPublic = false,
+    .isImported = false,
+    .isInline = false,
+    .isConstFn = false,
+    .isOwned = false,
+    .isUnsafe = false,
+    .targetOwnerModule = ByteBuf.new(p.alloc),
+    .targetBaseName = ByteBuf.new(p.alloc),
+    .methodName = ByteBuf.new(p.alloc),
+    .targetTypeParamCount = 0,
+    .targetConcreteTy = TypeId.invalid(),
+    .paramDefaults = Vec<TypeId>.new(p.alloc),
+    .receiverKind = 0,
+    .receiverFieldMask = 0,
+    .lifetimeParamIdents = Vec<u32>.new(p.alloc),
+    .typeParamIdents = tpIdents,
+    .typeParamBounds = Vec<GenericParamBound>.new(p.alloc),
+    .tokens = toks,
+    .dataArena = arena,
+    .sigEndIdx = sigEnd,
+    .tokensHash = Gen.mixGenericTemplateMetaHash(hash, false, false, "", "", "", 0, 0, 0),
+    .envBindings = Vec<TemplateEnvBinding>.new(p.alloc),
+    .aliasMembers = Vec<TemplateAliasMember>.new(p.alloc),
+    .span = span,
+  })
+  return .Ok(index)
+}
+
+/// Consumes `|params| body`, whose `|` is in lookahead, and registers it as a private template.
+pub fn captureClosure(
+  p: &mut Parser,
+  startSpan: Span,
+  paramTys: &[TypeId],
+  retTy: TypeId,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<Option<HoistedClosure>, AllocError> {
+  const pipe = try C.next(p, chunkPool, embedPool, idents)
+  var toks = Vec<CToken>.new(p.alloc)
+  var arena = ByteBuf.new(p.alloc)
+  try glue(p, "(", pipe, false, &mut toks, idents)
+  var count = 0usize
+  if (!isPunct(pipe, Tok.TK_PIPE_PIPE)) {
+    while (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_PIPE)) {
+      const name = try C.next(p, chunkPool, embedPool, idents)
+      if (name.kind != CTokenKind.Ident) {
+        try C.emitDiag(p, DiagCode.ExpectedToken, Span.fromToken(name))
+        return .Ok(.None)
+      }
+      if (count < MAX_PARAMS) {
+        if (count > 0) { try glue(p, ",", name, false, &mut toks, idents) }
+        try toks.push(name)
+        try glue(p, ":", name, true, &mut toks, idents)
+        try glueIndexed(p, "__t", count, name, &mut toks, idents)
+      }
+      count++
+      if (optIsNone(try C.eatPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) { break }
+    }
+    _ = try C.expectPunct(p, Tok.TK_PIPE, chunkPool, embedPool, idents)
+  }
+
+  // Inside a keyed entry, trailing parameters can be left out. Those that carry the value of a
+  // surrounding key give its pattern meaning, the others just go unused.
+  const NO_KEY = ~0usize
+  var keys = Vec<usize>.new(p.alloc)
+  var fits = count <= paramTys.len && paramTys.len <= MAX_PARAMS
+  for (var i = count; fits && i < paramTys.len; i++) {
+    if let .Some(k) = bindingFor(p, paramTys[i], session) { try keys.push(k) } else {
+      try keys.push(NO_KEY)
+      fits = p.keyBindings.len() > 0
+    }
+    if (i > 0) { try glue(p, ",", pipe, false, &mut toks, idents) }
+    try glueIndexed(p, "__p", i, pipe, &mut toks, idents)
+    try glue(p, ":", pipe, false, &mut toks, idents)
+    try glueIndexed(p, "__t", i, pipe, &mut toks, idents)
+  }
+  try glue(p, ")", pipe, false, &mut toks, idents)
+  const returns = !session.types.isVoid(session.types.unqualified(retTy))
+  if (returns) { try glue(p, "-> __r", pipe, false, &mut toks, idents) }
+  const sigEnd = toks.len()
+
+  const first = try C.peek(p, chunkPool, embedPool, idents)
+  const block = isPunct(first, Tok.TK_LBRACE)
+  try glue(p, returns ? "{ return" : "{", first, false, &mut toks, idents)
+  var opened = 0
+  const ks = keys.asSlice()
+  for (var i = 0usize; i < ks.len; i++) {
+    if (ks[i] == NO_KEY) { continue }
+    const kb = &p.keyBindings.asSlice()[ks[i]]
+    if (kb.pattern.len() == 0) { continue }
+    // Payloads that can be copied are bound by value, like any other closure argument.
+    const byRef = session.types.node(session.types.unbrandValue(paramTys[count + i])).kind == TypeKind.Ref
+    try glue(p, (byRef && session.types.isCopy(kb.enumTy)) ? "match *" : "match", first, false, &mut toks, idents)
+    try glueIndexed(p, "__p", count + i, first, &mut toks, idents)
+    try glue(p, "{", first, false, &mut toks, idents)
+    const ps = kb.pattern.asSlice()
+    for (var j = 0usize; j < ps.len; j++) {
+      // The key was read in this file, so its data is still in the pattern's own arena.
+      var t = ps[j]
+      if (t.dataLen > 0) {
+        const from = @cast<usize>(t.dataStart)
+        t.dataStart = @cast<u32>(arena.len())
+        try arena.pushBytes(kb.arena.asBytes()[from..from + @cast<usize>(t.dataLen)])
+      }
+      t.lineCol = first.lineCol
+      t.endLine = first.lineCol.line
+      t.endCol = first.lineCol.col
+      try toks.push(t)
+    }
+    try glue(p, "=>", first, false, &mut toks, idents)
+    opened++
+  }
+  const valueBlock = block && opened == 0 && returns
+  if (valueBlock) {
+    // A function body has no tail expression; the arm of a match does.
+    try glue(p, "match true { _ =>", first, false, &mut toks, idents)
+  }
+  // What the last expression of an arm yields is thrown away, as at the end of a function.
+  const voidArm = !returns && opened > 0
+  if (voidArm) { try glue(p, "{", first, false, &mut toks, idents) }
+  if (block) {
+    _ = try C.captureBalancedGroup(p, false, Tok.TK_LBRACE, Tok.TK_RBRACE, &mut toks, &mut arena, chunkPool, embedPool, idents)
+  } else if (!try captureBody(p, &mut toks, &mut arena, chunkPool, embedPool, idents)) {
+    try C.emitDiag(p, DiagCode.ExpectedToken, Span.fromToken(first))
+    return .Ok(.None)
+  }
+  const last = toks.asSlice()[toks.len() - 1]
+  const span = Span.merge(startSpan, Span.fromToken(last))
+  if (voidArm) {
+    // The `return` has to be a statement of its own.
+    var below = last
+    below.endLine++
+    try glue(p, "return }", below, true, &mut toks, idents)
+  }
+  if (valueBlock) { try glue(p, "}", last, true, &mut toks, idents) }
+  for (var i = 0; i < opened; i++) {
+    try glue(p, returns ? ", _ => @unreachable() }" : ", _ => {} }", last, true, &mut toks, idents)
+  }
+  try glue(p, "}", last, true, &mut toks, idents)
+  if (!fits) {
+    try C.emitDiag(p, DiagCode.ClosureArityMismatch, span)
+    return .Ok(.None)
+  }
+  return .Ok(.Some(HoistedClosure {
+    .templateIdx = try registerTemplate(p, toks, arena, sigEnd, paramTys.len, returns, span, session, idents),
+    .span = span,
+  }))
+}
