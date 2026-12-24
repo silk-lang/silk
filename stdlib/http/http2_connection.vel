@@ -196,11 +196,13 @@ fn hpackError(e: HpackError) -> Http2Error {
 }
 
 // Frames without a message that a peer may send at once, and per second after
-// that. Each useful frame in either direction gives back USEFUL of them, and a
-// sent one another for each KiB: peers may return credit in small steps.
+// that. Each useful frame in either direction gives back USEFUL of them.
 const IDLE_BURST: u32 = 10000
 const IDLE_RATE: u32 = 1000
 const USEFUL: u32 = 4
+// Credit for DATA that was sent costs nothing if it comes in steps of this size.
+// Go's net/http returns it for every 4 KiB, long after a large window was filled.
+const RETURNED: u64 = 1024
 const ABORT_BURST: u32 = 1000
 const ABORT_RATE: u32 = 100
 
@@ -260,6 +262,9 @@ pub owned struct Connection {
   _dataLen: usize,
   _start: Instant,
   _idle: Allowance,
+  // Credit that the peer may still return for the DATA it was sent, counted once
+  // for the stream and once for the connection.
+  _owed: u64,
   _aborts: Allowance,
 }
 
@@ -283,7 +288,7 @@ impl Connection {
       ._decoder = Decoder.new(a, 4096, 128, 32768), ._encoder = Encoder.new(a, 4096), ._block = ByteBuf.new(a),
       ._preface = role == Role.Client, ._peerLast = 0x7fffffffu32, ._peerStreams = 0xffffffffu32,
       ._peerHeaders = 32768, ._initialWindow = 65535, ._window = 65535,
-      ._start = Instant.now(), ._idle = Allowance.new(IDLE_BURST, IDLE_RATE),
+      ._start = Instant.now(), ._idle = Allowance.new(IDLE_BURST, IDLE_RATE), ._owed = 0,
       ._aborts = Allowance.new(ABORT_BURST, ABORT_RATE),
     }
     state._encoder.setHuffman(true)
@@ -583,8 +588,9 @@ impl Connection {
       try local.advance(n, finish, ~0u64)
     try appendFrame(&mut self._out, DATA, finish ? 1 : 0, id, data[..n])
     // A peer that opens the window a few bytes at a time gains nothing.
-    if (n == data.len || n >= 64) self._idle.regain(USEFUL + @cast<u32>(n / 1024))
-      self._window -= @cast<i64>(n)
+    if (n == data.len || n >= 64) self._idle.regain(USEFUL)
+      self._owed += 2 * @cast<u64>(n)
+    self._window -= @cast<i64>(n)
     at(&mut self._streams, place).window -= @cast<i64>(n)
     self.finishLocal(place, local)
     return .Ok(n)
@@ -716,8 +722,11 @@ impl Connection {
     id := h.stream
     // None of these frames carries a message. An endless run of them costs the
     // sender little, so it must come with useful work (CVE-2019-9512, 9513, 9515).
-    try self._idle.spend(&self._start)
-    if (h.kind == SETTINGS) {
+    returned: u64 = 0
+    if (h.kind == WINDOW_UPDATE && bytes.len == 4) returned = @cast<u64>(endian.readU32Be(bytes, 0) & 0x7fffffffu32)
+      if (returned >= RETURNED && returned <= self._owed) self._owed -= returned
+      else try self._idle.spend(&self._start)
+      if (h.kind == SETTINGS) {
       try self.applySettings(h, bytes)
       event.become(Kind.Settings, 0)
       return .Ok(true)
@@ -1629,30 +1638,50 @@ static if (Build.isTest) {
   }
 }
 
-test "HTTP/2 peers may return the credit for long bodies in small steps" {
+test "HTTP/2 peers may return the credit for long bodies in small steps, even after the last of them" {
   a := testAlloc()
-  server := expectOk(BufferedConnection.new(a, Role.Server, Limits.defaults()))
-  idle := ByteBuf.new(a)
-  io := ByteBufWriter.new(&mut idle)
-  opening := ByteBuf.new(a)
-  expectOk(opening.pushStr(frame.PREFACE))
-  expectOk(appendFrame(&mut opening, SETTINGS, 0, 0, ""))
-  expectOk(appendFrame(&mut opening, HEADERS, 5, 1, "\x82\x84\x86\x41\x01z"))
-  feed(&mut server, opening.asBytes())
-  event := Event.new(a)
-  while (expectOk(server.next(&mut event))) {}
-  fields: [1]Field = { { ":status", "200", false } }
-  expectOk(server.sendHeaders(&mut io, 1, fields[..], false))
-  // Go's net/http does this if the program reads 4 KiB at a time.
+  // Go's net/http returns credit twice for every 4 KiB that the program reads.
   credit := ByteBuf.new(a)
   for (i: usize = 0; i < 8; i++) expectOk(appendFrame(&mut credit, WINDOW_UPDATE, 0, i % 2 == 0 ? 0u32 : 1u32, "\x00\x00\x10\x00"))
     body := ByteBuf.new(a)
   expectOk(body.pushRepeated('x', 16384))
-  for (round: usize = 0; round < 3500; round++) {
-    expectEqual(expectOk(server.sendData(&mut io, 1, body.asBytes(), false)), 16384usize)
-    server.written(server.pending())
-    feed(&mut server, credit.asBytes())
+  // For each frame, for all of them at the end, and for more than was sent.
+  for (kind: usize = 0; kind < 3; kind++) {
+    server := expectOk(BufferedConnection.new(a, Role.Server, Limits.defaults()))
+    idle := ByteBuf.new(a)
+    io := ByteBufWriter.new(&mut idle)
+    opening := ByteBuf.new(a)
+    expectOk(opening.pushStr(frame.PREFACE))
+    expectOk(appendFrame(&mut opening, SETTINGS, 0, 0, "\x00\x04\x40\x00\x00\x00"))
+    expectOk(appendFrame(&mut opening, WINDOW_UPDATE, 0, 0, "\x40\x00\x00\x00"))
+    expectOk(appendFrame(&mut opening, HEADERS, 5, 1, "\x82\x84\x86\x41\x01z"))
+    feed(&mut server, opening.asBytes())
+    event := Event.new(a)
     while (expectOk(server.next(&mut event))) {}
+    fields: [1]Field = { { ":status", "200", false } }
+    expectOk(server.sendHeaders(&mut io, 1, fields[..], false))
+    rounds: usize = kind == 2 ? 500 : 3500
+    for (i: usize = 0; i < rounds; i++) {
+      expectEqual(expectOk(server.sendData(&mut io, 1, body.asBytes(), false)), 16384usize)
+      server.written(server.pending())
+      if (kind == 0) {
+        feed(&mut server, credit.asBytes())
+        while (expectOk(server.next(&mut event))) {}
+      }
+    }
+    error := Http2Error.Timeout
+    for (i: usize = 0; kind != 0 && i < 3500 && error == Http2Error.Timeout; i++) {
+      feed(&mut server, credit.asBytes())
+      while (error == Http2Error.Timeout) {
+        match server.next(&mut event) {
+          .Ok(more) => {
+            if (!more) break
+          },
+          .Err(e) => { error = e },
+        }
+      }
+    }
+    expectEqual(error, kind == 2 ? Http2Error.Limit : Http2Error.Timeout)
   }
 }
 
