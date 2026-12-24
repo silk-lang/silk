@@ -4,7 +4,7 @@ Use [std.http.http2](http2.silk) for HTTP/2 client and server streams. The conve
 
 ## TLS
 
-For HTTPS, verify the host and require ALPN `h2` before sending the connection preface. This example uses the [optional TLS provider](../tls/) and requires OpenSSL 3 with `-lssl -lcrypto`.
+For HTTPS, verify the host and require ALPN `h2` before sending the connection preface. This example uses the [optional TLS provider](../tls/) and requires the libcrypto of OpenSSL 3 with `-lcrypto`.
 
 ```silk
 import std.http
@@ -88,7 +88,7 @@ fn upload(a: AllocRef, tls: Client, authority: str, body: &[u8]) -> Result<u16, 
 ```silk
 import std.http.http2 as h2 { Session, Event, Field, Http2Error, Kind, Role, Limits }
 import std.mem.allocator { AllocRef }
-import std.tls { Stream }
+import std.tls.server { Stream }
 
 fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
   var server = try Session<Stream>.new(a, Role.Server, Limits.defaults(), tls)

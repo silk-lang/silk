@@ -1,0 +1,1051 @@
+// The TLS server, on the protocol implementation of OpenSSL 3. Link with
+// -lssl -lcrypto. A custom BIO calls into TcpStream, so TCP timeouts and
+// SIGPIPE handling stay in std.net while OpenSSL transfers whole records
+// between the socket and its buffers.
+import std.io { IoError, Reader, Writer }
+import std.net { Budget, NetError, TcpStream }
+import std.testing.observe as observe
+import std.tls.types { copyPath, netError, PemFiles, ProtocolList, streamError }
+import std.tls.types { Progress, TlsError, Transfer }
+test import std.testing { expectEqual, expectErr, expectOk }
+
+extern fn SSL_CTX_load_verify_file(ctx: *void, path: *const u8) -> i32
+extern fn SSL_CTX_set_num_tickets(ctx: *void, count: usize) -> i32
+extern fn SSL_get0_peer_certificate(ssl: *void) -> *void
+extern fn X509_digest(x509: *void, digest: *void, dst: *u8, len: *u32) -> i32
+extern fn EVP_sha256() -> *void
+extern fn TLS_server_method() -> *void
+extern fn SSL_CTX_set_options(ctx: *void, opts: u64) -> u64
+extern fn SSL_CTX_use_certificate_chain_file(ctx: *void, path: *const u8) -> i32
+extern fn SSL_CTX_use_PrivateKey_file(ctx: *void, path: *const u8, format: i32) -> i32
+extern fn SSL_CTX_check_private_key(ctx: *void) -> i32
+extern fn SSL_CTX_set_default_passwd_cb(ctx: *void, callback: *fn(*u8, i32, i32, *void) -> i32)
+extern fn SSL_CTX_set_alpn_select_cb(ctx: *void,
+  callback: *fn(*void, **const u8, *u8, *const u8, u32, *void) -> i32, arg: *void)
+extern fn SSL_set_ex_data(ssl: *void, index: i32, value: *void) -> i32
+extern fn SSL_get_ex_data(ssl: *void, index: i32) -> *void
+extern fn SSL_get0_alpn_selected(ssl: *void, data: **const u8, len: *u32)
+extern fn SSL_select_next_proto(selected: **const u8, len: *u8,
+  server: *const u8, serverLen: u32, client: *const u8, clientLen: u32) -> i32
+extern fn SSL_set_accept_state(ssl: *void)
+extern fn SSL_do_handshake(ssl: *void) -> i32
+extern fn SSL_pending(ssl: *const void) -> i32
+extern fn SSL_has_pending(ssl: *const void) -> i32
+extern fn CRYPTO_malloc(size: usize, file: *const u8, line: i32) -> *void
+extern fn CRYPTO_free(ptr: *void, file: *const u8, line: i32)
+extern fn SSL_CTX_new(method: *void) -> *void
+extern fn SSL_CTX_free(ctx: *void)
+extern fn SSL_CTX_ctrl(ctx: *void, cmd: i32, arg: i64, data: *void) -> i64
+extern fn SSL_CTX_set_verify(ctx: *void, mode: i32, callback: *void)
+extern fn SSL_new(ctx: *void) -> *void
+extern fn SSL_free(ssl: *void)
+extern fn SSL_ctrl(ssl: *void, cmd: i32, arg: i64, data: *void) -> i64
+extern fn SSL_set_bio(ssl: *void, input: *void, output: *void)
+extern fn SSL_get_verify_result(ssl: *void) -> i64
+extern fn SSL_get_error(ssl: *void, rc: i32) -> i32
+extern fn SSL_write(ssl: *void, src: *const void, size: i32) -> i32
+extern fn SSL_read(ssl: *void, dst: *void, size: i32) -> i32
+extern fn SSL_peek(ssl: *void, dst: *void, size: i32) -> i32
+extern fn SSL_shutdown(ssl: *void) -> i32
+extern fn SSL_want(ssl: *const void) -> i32
+extern fn ERR_clear_error()
+extern fn ERR_peek_error() -> u64
+extern fn BIO_new(method: *void) -> *void
+extern fn BIO_meth_new(kind: i32, name: *const u8) -> *void
+extern fn BIO_meth_free(method: *void)
+extern fn BIO_meth_set_read(method: *void, callback: *fn(*void, *u8, i32) -> i32) -> i32
+extern fn BIO_meth_set_write(method: *void, callback: *fn(*void, *const u8, i32) -> i32) -> i32
+extern fn BIO_meth_set_ctrl(method: *void, callback: *fn(*void, i32, i64, *void) -> i64) -> i32
+extern fn BIO_get_new_index() -> i32
+extern fn BIO_set_init(bio: *void, on: i32)
+extern fn BIO_set_data(bio: *void, data: *void)
+extern fn BIO_get_data(bio: *void) -> *void
+extern fn BIO_set_flags(bio: *void, flags: i32)
+extern fn BIO_clear_flags(bio: *void, flags: i32)
+extern fn SSL_get_rbio(ssl: *void) -> *void
+extern fn SSL_CTX_set_info_callback(ctx: *void, callback: *fn(*const void, i32, i32))
+extern fn SSL_CTX_clear_options(ctx: *void, opts: u64) -> u64
+extern fn SSL_CTX_get_verify_mode(ctx: *const void) -> i32
+const FATAL_ERROR: i32 = 1
+const WANT_READ: i32 = 2
+const WANT_WRITE: i32 = 3
+const ZERO_RETURN: i32 = 6
+// What SSL_want returns after a write that the BIO refused.
+const WRITING: i32 = 2
+const SET_MIN_PROTO_VERSION: i32 = 123
+const TLS12: i64 = 0x0303
+const VERIFY_PEER: i32 = 1
+
+const NO_RENEGOTIATION: u64 = 0x40000000u64
+const NO_COMPRESSION: u64 = 0x20000u64
+const REQUIRE_CLIENT_CERT: i32 = 2
+const NO_TICKET: u64 = 0x4000u64
+const SET_SESSION_CACHE_MODE: i32 = 44
+const SET_READ_AHEAD: i32 = 41
+// Clients report sessions to the callback only. Lookup and storage stay in std.tls.cache.
+// Data that one write may take. Larger writes are short.
+const MAX_WRITE: usize = 1048576
+const RECORD: usize = 16384
+// The longest encrypted record with its header. OpenSSL has a complete record
+// once it has taken this much.
+const SEALED: usize = 16645
+// More input than an honest handshake has, with the longest certificate chain
+// that OpenSSL accepts.
+const GREETING: usize = 131072
+// Room for one sealed record, also if the peer asked for fragments of 512
+// bytes, and for replies to key updates.
+const HOLD: usize = 24576
+// Key updates that one call of tryRead answers. Each answer costs a system call
+// and new keys, and a record has room for hundreds of requests.
+const ANSWERS: usize = 32
+const SET_MODE: i32 = 33
+const MOVING_BUFFER: i64 = 2
+const PEM_FILE: i32 = 1
+const NEGOTIATED: i32 = 1
+const ALPN_OK: i32 = 0
+const ALPN_FATAL: i32 = 2
+const ALPN_IGNORE: i32 = 3
+const BIO_SOURCE_SINK: i32 = 0x400
+const BIO_FLUSH: i32 = 11
+// The BIO flags that say what a would-be blocking operation waits for.
+const BIO_READ: i32 = 1
+const BIO_WRITE: i32 = 2
+const BIO_RETRY: i32 = 8
+const BIO_WAITS: i32 = 15
+
+fn choose(list: &ProtocolList, selected: **const u8, len: *u8, offered: *const u8, offeredLen: u32) -> i32 {
+  if (list.len == 0) return ALPN_IGNORE
+    if (offeredLen == 0) return ALPN_FATAL
+    var rc = unsafe {
+    SSL_select_next_proto(selected, len, &list.bytes[0], @cast<u32>(list.len), offered, offeredLen)
+  }
+  // Never accept the first client protocol returned on NO_OVERLAP.
+  return rc == NEGOTIATED ? ALPN_OK : ALPN_FATAL
+}
+
+// OpenSSL reserves SSL ex_data slot 0 for application data. A server SSL
+// borrows the encoded list, which its stream owns, only until the initial
+// handshake is complete. This never mutates the shared SSL_CTX.
+// Renegotiation is disabled.
+fn selectProtocol(ssl: *void, selected: **const u8, len: *u8, offered: *const u8,
+  offeredLen: u32, arg: *void) -> i32 {
+  unsafe {
+    var list = @cast<*ProtocolList>(SSL_get_ex_data(ssl, 0))
+    if (list == nullptr) return ALPN_IGNORE
+      return choose(&*list, selected, len, offered, offeredLen)
+  }
+}
+
+// Loading an encrypted key must fail without prompting on stdin.
+fn noPassword(buf: *u8, len: i32, writing: i32, arg: *void) -> i32 { return -1 }
+
+fn loadIdentity(ctx: *void, files: PemFiles) -> Result<bool, TlsError> {
+  var chain: [4096]u8 = {}
+  var key: [4096]u8 = {}
+  try copyPath(files.chainPath, chain[..])
+  try copyPath(files.keyPath, key[..])
+  // OpenSSL reads files directly. Avoid recording private key material or paths in test caches.
+  observe.mark(observe.TAINT_HOST)
+  unsafe {
+    if (SSL_CTX_use_certificate_chain_file(ctx, &chain[0]) != 1 ||
+      SSL_CTX_use_PrivateKey_file(ctx, &key[0], PEM_FILE) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+      return .Err(.Configuration)
+    }
+  }
+  return .Ok(true)
+}
+
+// Clients need a certificate if there is a CA file for them.
+fn setTrust(ctx: *void, clientCa: Option<str>) -> Result<bool, TlsError> {
+  var path = match clientCa { .Some(p) => p, .None => { return .Ok(true) }, }
+  var file: [4096]u8 = {}
+  try copyPath(path, file[..])
+  observe.mark(observe.TAINT_HOST)
+  if (unsafe { SSL_CTX_load_verify_file(ctx, &file[0]) } != 1) return .Err(.Configuration)
+    unsafe { SSL_CTX_set_verify(ctx, VERIFY_PEER | REQUIRE_CLIENT_CERT, nullptr) }
+  return .Ok(true)
+}
+
+// What the BIO callbacks may touch while an OpenSSL call runs.
+owned struct Link {
+  socket: TcpStream,
+  // The first socket failure of the current call.
+  fault: Option<TlsError>,
+  faultOnWrite: bool,
+  // Plaintext that the current OpenSSL call has yet to pass to the socket.
+  left: usize,
+  // More data follows right after the current call.
+  more: bool,
+  // Whether the callbacks wait for the socket or report that they would.
+  wait: bool,
+  // The handshake was complete before the current call.
+  ready: bool,
+  // Input that the current call has taken from the socket, and the time that
+  // its next read may wait for more.
+  taken: usize,
+  // The current call has not seen the end of the input in the socket: it got all
+  // that it had room for, took its share or did not look.
+  full: bool,
+  // Handshake messages since the last data, and whether there was none since.
+  // Until the next read the count includes those before that data.
+  updates: usize,
+  fruitful: bool,
+  // How many answers to key updates the current call may still send.
+  answers: usize,
+  budget: Budget,
+  // Sealed output that the socket refused, from heldFrom to heldTo. It goes
+  // first. OpenSSL cannot answer a key update while a write of its own is
+  // unfinished, so all it writes without waiting is accepted here.
+  held: *u8,
+  heldFrom: usize,
+  heldTo: usize,
+}
+
+impl Link {
+  fn new(socket: TcpStream) -> Self {
+    var budget = socket.readBudget()
+    var link: Link = {
+      socket, .None, false, 0, false, true, false, 0, false, 0, false, ~0usize, budget, nullptr, 0, 0
+    }
+    return link
+  }
+
+  inline fn failed(self: &Self) -> bool { return match self.fault { .Some(_) => true, .None => false, } }
+
+  // The input that every call may take: a whole record, or all that the peer
+  // sends in a handshake before it needs a reply. More than that is records
+  // without data, which must not keep a call busy however many arrive.
+  inline fn share(self: &Self) -> usize {
+    return self.ready && (!self.wait || !self.budget.polls()) ? SEALED : GREETING
+  }
+
+  inline fn took(self: &mut Self, n: usize) -> i32 {
+    if (n == 0) return self.fail(.Truncated, false)
+    // Each read within the share waits anew. All that follow it have one budget.
+      if (self.wait && self.taken < self.share()) self.budget = self.socket.readBudget()
+      self.taken += n
+    return @cast<i32>(n)
+  }
+
+  inline fn holds(self: &Self) -> bool { return self.heldFrom != self.heldTo }
+
+  fn release(self: &mut Self) {
+    if (self.held == nullptr) return
+      var file: str = "std.tls\0"
+    unsafe { CRYPTO_free(@cast<*void>(self.held), file.ptr, 0) }
+    self.held = nullptr
+    self.heldFrom = 0
+    self.heldTo = 0
+  }
+
+  // Send the held output. False if some is left or the socket has failed.
+  // More output follows at once if `more` is set.
+  inline fn push(self: &mut Self, more: bool) -> bool { return !self.holds() || self.pushHeld(more) }
+
+  [[gnu::noinline]]
+  fn pushHeld(self: &mut Self, more: bool) -> bool {
+    var rest: &[u8] = { .ptr = unsafe { self.held + self.heldFrom }, .len = self.heldTo - self.heldFrom }
+    if (self.wait) {
+      match (more ? self.socket.writeAllMore(rest) : self.socket.writeAll(rest)) {
+        .Ok(_) => { self.heldFrom = self.heldTo },
+        .Err(e) => { _ = self.fail(netError(e), true) },
+      }
+    } else {
+      match (more ? self.socket.tryWriteMore(rest) : self.socket.tryWrite(rest)) {
+        .Ok(sent) => {
+          match sent { .Some(n) => { self.heldFrom += n }, .None => {}, }
+        },
+        .Err(e) => { _ = self.fail(netError(e), true) },
+      }
+    }
+    if (self.holds()) return false
+      self.release()
+    return true
+  }
+
+  // Keep a prefix of the output, as much as there is room for.
+  [[gnu::noinline]]
+  fn hold(self: &mut Self, data: &[u8]) -> usize {
+    unsafe {
+      if (self.held == nullptr) {
+        var file: str = "std.tls\0"
+        self.held = @cast<*u8>(CRYPTO_malloc(HOLD, file.ptr, 0))
+        if (self.held == nullptr) {
+          _ = self.fail(.IoFailed, true)
+          return 0
+        }
+      }
+      if (self.heldFrom != 0) {
+        var kept = self.heldTo - self.heldFrom
+        for (var i: usize = 0; i < kept; i++) self.held[i] = self.held[self.heldFrom + i]
+          self.heldFrom = 0
+        self.heldTo = kept
+      }
+      var room = HOLD - self.heldTo
+      var n = data.len < room ? data.len : room
+      _ = @memcpy(@cast<*void>(self.held + self.heldTo), @cast<*const void>(data.ptr), n)
+      self.heldTo += n
+      return n
+    }
+  }
+
+  fn fail(self: &mut Self, error: TlsError, writing: bool) -> i32 {
+    match self.fault {
+      .None => {
+        self.fault = .Some(error)
+        self.faultOnWrite = writing
+      },
+      .Some(_) => {},
+    }
+    // Without a retry flag OpenSSL ends the current operation.
+    return -1
+  }
+}
+
+fn linkRead(bio: *void, dst: *u8, size: i32) -> i32 {
+  unsafe {
+    var link = @cast<*Link>(BIO_get_data(bio))
+    if (link == nullptr || size <= 0) return -1
+      BIO_clear_flags(bio, BIO_WAITS)
+    var buf: []u8 = { .ptr = dst, .len = @cast<usize>(size) }
+    if (!(*link).wait) {
+      // Leave the rest of a flood in the socket. The caller comes back for it.
+      var enough = (*link).taken >= (*link).share()
+      var got = enough ? Result<Option<usize>, NetError>.Ok(.None) : (*link).socket.tryRead(buf)
+      match got {
+        .Ok(some) => {
+          match some {
+            .Some(n) => {
+              (*link).full = n == buf.len
+              return (*link).took(n)
+            },
+            .None => {
+              (*link).full = enough
+              BIO_set_flags(bio, BIO_READ | BIO_RETRY)
+              return -1
+            },
+          }
+        },
+        .Err(e) => { return (*link).fail(netError(e), false) },
+      }
+    }
+    if ((*link).taken >= (*link).share() && (*link).budget.remaining() == 0) return (*link).fail(.Timeout, false)
+      return match (*link).socket.readPart(buf, &mut (*link).budget) {
+      .Ok(n) => (*link).took(n),
+      .Err(e) => (*link).fail(netError(e), false),
+    }
+  }
+}
+
+fn linkWrite(bio: *void, src: *const u8, size: i32) -> i32 {
+  unsafe {
+    var link = @cast<*Link>(BIO_get_data(bio))
+    if (link == nullptr || size <= 0) return -1
+      BIO_clear_flags(bio, BIO_WAITS)
+    var data: &[u8] = { .ptr = src, .len = @cast<usize>(size) }
+    // One call can carry several records, and records are never shorter than
+    // their plaintext. So nothing is left at the last call of a write, which
+    // therefore is not held back.
+    (*link).left = (*link).left > data.len ? (*link).left - data.len : 0
+    var more = (*link).more || (*link).left > 0
+    if ((*link).wait) {
+      if (!(*link).push(true)) return -1
+        var sent = more ? (*link).socket.writeAllMore(data) : (*link).socket.writeAll(data)
+      return match sent {
+        .Ok(_) => size,
+        .Err(e) => (*link).fail(netError(e), true),
+      }
+    }
+    if ((*link).answers == 0) {
+      // The caller comes back for the rest of a flood.
+      BIO_set_flags(bio, BIO_WRITE | BIO_RETRY)
+      return -1
+    }
+    (*link).answers--
+    var n: usize = 0
+    if ((*link).push(true)) {
+      match (more ? (*link).socket.tryWriteMore(data) : (*link).socket.tryWrite(data)) {
+        .Ok(sent) => {
+          match sent { .Some(count) => { n = count }, .None => {}, }
+        },
+        .Err(e) => { return (*link).fail(netError(e), true) },
+      }
+    }
+    // The handshake waits for the socket by itself.
+    if (n < data.len && (*link).ready && !(*link).failed()) n += (*link).hold(data[n..])
+      if ((*link).failed()) return -1
+      if (n != 0) return @cast<i32>(n)
+      BIO_set_flags(bio, BIO_WRITE | BIO_RETRY)
+    return -1
+  }
+}
+
+fn linkControl(bio: *void, command: i32, value: i64, data: *void) -> i64 {
+  return command == BIO_FLUSH ? 1 : 0
+}
+
+static linkMethod: usize = 0
+
+// One method table serves the whole process and is never freed.
+fn method() -> *void {
+  unsafe {
+    var slot = @cast<*usize>(&mut linkMethod)
+    var known = @atomicLoad(slot, 2)
+    if (known != 0) return @cast<*void>(known)
+      var name: str = "std.net\0"
+    var made = BIO_meth_new(BIO_get_new_index() | BIO_SOURCE_SINK, name.ptr)
+    if (made == nullptr) return nullptr
+      if (BIO_meth_set_read(made, linkRead) != 1 || BIO_meth_set_write(made, linkWrite) != 1 ||
+      BIO_meth_set_ctrl(made, linkControl) != 1) {
+      BIO_meth_free(made)
+      return nullptr
+    }
+    // Threads may race to create it. The first one wins.
+    if (@atomicCompareExchange(slot, &mut known, @cast<usize>(made), false, 4, 2)) return made
+      BIO_meth_free(made)
+    return @cast<*void>(known)
+  }
+}
+
+// OpenSSL reports several steps for each message of a handshake and for each
+// that follows it. Every message ends with one that has this bit.
+const MESSAGE_ENDS: i32 = 2
+const ALERT: i32 = 0x4000
+
+fn countMessage(ssl: *const void, event: i32, value: i32) {
+  if ((event & MESSAGE_ENDS) == 0 || (event & ALERT) != 0) return
+    unsafe {
+    var bio = SSL_get_rbio(@cast<*void>(ssl))
+    var link = bio == nullptr ? nullptr : @cast<*Link>(BIO_get_data(bio))
+    if (link == nullptr || !(*link).ready) return
+      (*link).updates = (*link).fruitful ? 1usize : (*link).updates + 1
+    (*link).fruitful = false
+  }
+}
+
+fn configure(ctx: *void, identity: PemFiles, clientCa: Option<str>) -> Result<bool, TlsError> {
+  unsafe {
+    SSL_CTX_set_default_passwd_cb(ctx, noPassword)
+    // Perform fresh client certificate verification on every connection.
+    _ = SSL_CTX_set_options(ctx, NO_RENEGOTIATION | NO_COMPRESSION | NO_TICKET)
+    SSL_CTX_set_info_callback(ctx, countMessage)
+    if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1) return .Err(.Configuration)
+    // One recv fetches a whole record instead of its header and then its body.
+      _ = SSL_CTX_ctrl(ctx, SET_READ_AHEAD, 1, nullptr)
+    _ = SSL_CTX_ctrl(ctx, SET_SESSION_CACHE_MODE, 0, nullptr)
+    if (SSL_CTX_set_num_tickets(ctx, 0) != 1) return .Err(.Configuration)
+      SSL_CTX_set_alpn_select_cb(ctx, selectProtocol, nullptr)
+  }
+  _ = try loadIdentity(ctx, identity)
+  return setTrust(ctx, clientCa)
+}
+
+fn newContext(identity: PemFiles, clientCa: Option<str>) -> Result<*void, TlsError> {
+  unsafe { ERR_clear_error() }
+  var ctx = unsafe { SSL_CTX_new(TLS_server_method()) }
+  if (ctx == nullptr) return .Err(.Configuration)
+    match configure(ctx, identity, clientCa) {
+    .Err(e) => { unsafe { SSL_CTX_free(ctx) } return .Err(e) },
+    .Ok(_) => { return .Ok(ctx) },
+  }
+}
+
+/// An accepted connection.
+pub owned struct Stream {
+  _link: Link,
+  _ssl: *void,
+  _bio: *void,
+  _closed: bool,
+  // The handshake is complete and every check has passed.
+  _ready: bool,
+  // The peer must select a protocol.
+  _strict: bool,
+  // How much of the next write is sealed already, in output that the link
+  // holds. It counts as written once nothing is held.
+  _owed: usize,
+  // close_notify is sealed.
+  _ended: bool,
+  // The protocols of a server while the handshake runs, or null.
+  _offer: *void,
+}
+
+// OpenSSL allows any thread to use a connection, one thread at a time.
+unsafe impl Send for Stream {}
+
+impl Drop for Stream {
+  fn drop(self: &mut Self) {
+    // SSL owns the BIO. Freeing performs no I/O and runs no BIO read or write.
+    if (self._ssl != nullptr) {
+      unsafe { SSL_free(self._ssl) }
+      self._ssl = nullptr
+    }
+    self.dropOffer()
+    self._link.release()
+    self._link.socket.close()
+  }
+}
+
+impl Stream {
+  // Owns the link and the SSL object from here on. Performs no I/O.
+  fn new(link: Link, ssl: *void, strict: bool) -> Result<Self, TlsError> {
+    var stream: Stream = { link, ssl, nullptr, false, false, strict, 0, false, nullptr }
+    unsafe {
+      var table = method()
+      if (table != nullptr) stream._bio = BIO_new(table)
+        if (stream._bio == nullptr) return .Err(.Configuration)
+        BIO_set_init(stream._bio, 1)
+      // Using one BIO for both directions consumes a single reference.
+      SSL_set_bio(ssl, stream._bio, stream._bio)
+      _ = SSL_ctrl(ssl, SET_MODE, MOVING_BUFFER, nullptr)
+      SSL_set_accept_state(ssl)
+    }
+    return .Ok(stream)
+  }
+
+  // The callback reads the list from the heap, where it stays when the stream moves.
+  fn setOffer(self: &mut Self, list: &ProtocolList) -> Result<bool, TlsError> {
+    unsafe {
+      var file: str = "std.tls\0"
+      self._offer = CRYPTO_malloc(Type.sizeOf<ProtocolList>(), file.ptr, 0)
+      if (self._offer == nullptr) return .Err(.Configuration)
+        *@cast<*ProtocolList>(self._offer) = *list
+      if (SSL_set_ex_data(self._ssl, 0, self._offer) != 1) return .Err(.Configuration)
+    }
+    return .Ok(true)
+  }
+
+  fn dropOffer(self: &mut Self) {
+    if (self._offer == nullptr) return
+      var file: str = "std.tls\0"
+    unsafe { CRYPTO_free(self._offer, file.ptr, 0) }
+    self._offer = nullptr
+  }
+
+  // Prepares one OpenSSL call. The stream may have moved since the last one,
+  // so point the BIO at it anew.
+  fn enter(self: &mut Self, wait: bool) {
+    self._link.fault = .None
+    self._link.left = 0
+    self._link.more = false
+    self._link.wait = wait
+    self._link.ready = self._ready
+    self._link.taken = 0
+    if (wait) self._link.budget = self._link.socket.readBudget()
+      unsafe {
+      BIO_set_data(self._bio, @cast<*void>(&mut self._link))
+      // SSL_get_error misreads failures left behind by unrelated calls.
+      if (ERR_peek_error() != 0) ERR_clear_error()
+    }
+  }
+
+  // What an unsuccessful OpenSSL call waits for. None means that it failed.
+  fn wanted(self: &Self, rc: i32) -> Option<Progress> {
+    match self._link.fault {
+      .Some(_) => { return .None },
+      .None => {},
+    }
+    var code = unsafe { SSL_get_error(self._ssl, rc) }
+    if (code == WANT_READ) return .Some(.WantsRead)
+      if (code == WANT_WRITE) return .Some(.WantsWrite)
+      return .None
+  }
+
+  // The outcome of a call that did not succeed.
+  fn stalled(self: &mut Self, rc: i32) -> Result<Progress, TlsError> {
+    return match self.wanted(rc) { .Some(step) => .Ok(step), .None => .Err(self.failure()), }
+  }
+
+  // Socket failures explain an OpenSSL error better than OpenSSL can.
+  fn failure(self: &mut Self) -> TlsError {
+    self._closed = true
+    match self._link.fault {
+      .Some(e) => { return e },
+      .None => {},
+    }
+    return .Protocol
+  }
+
+  // One step of the handshake. It is complete only once the peer has been
+  // verified and has selected a protocol if it must.
+  fn greet(self: &mut Self, wait: bool) -> Result<Progress, TlsError> {
+    self.enter(wait)
+    var rc = unsafe { SSL_do_handshake(self._ssl) }
+    var untrusted = unsafe { SSL_get_verify_result(self._ssl) } != 0
+    if (rc != 1 && !untrusted) {
+      match self.wanted(rc) {
+        .Some(step) => { return .Ok(step) },
+        .None => {},
+      }
+    }
+    if (rc != 1 || untrusted) {
+      var code = unsafe { SSL_get_error(self._ssl, rc) }
+      self._closed = true
+      if (untrusted) return .Err(.UntrustedPeer)
+        match self._link.fault {
+        .Some(e) => {
+          // A lost alert does not hide the protocol failure that it announced.
+          if (!self._link.faultOnWrite || code != FATAL_ERROR) return .Err(e)
+        },
+        .None => {},
+      }
+      return .Err(.HandshakeFailed)
+    }
+    if (self._offer != nullptr) {
+      if (unsafe { SSL_set_ex_data(self._ssl, 0, nullptr) } != 1) {
+        self._closed = true
+        return .Err(.Configuration)
+      }
+      self.dropOffer()
+    }
+    self._ready = true
+    if (self._strict && match self.negotiatedProtocol() { .Some(_) => false, .None => true, }) {
+      _ = self.finish(wait)
+      self._ready = false
+      self._closed = true
+      return .Err(.MissingProtocol)
+    }
+    return .Ok(.Done)
+  }
+
+  // Every operation completes the handshake first, so none can skip its checks.
+  fn open(self: &mut Self, wait: bool) -> Result<Progress, TlsError> {
+    if (self._closed) return .Err(.Closed)
+      if (self._ready) return .Ok(.Done)
+      return self.greet(wait)
+  }
+
+  fn openNow(self: &mut Self) -> Result<bool, TlsError> {
+    var step = try self.open(true)
+    return step == Progress.Done ? .Ok(true) : .Err(.HandshakeFailed)
+  }
+
+  /// Continue the handshake of a stream that `begin` returned as far as
+  /// possible without waiting. Done means that the peer is verified and
+  /// negotiatedProtocol is final. The other results name the readiness to
+  /// wait for before the next call. WantsRead means that the socket is empty,
+  /// unless the peer has sent more than 128 KiB at once, which no handshake
+  /// that can succeed needs. An error is final. The stream sets no deadline:
+  /// drop it when the handshake takes too long.
+  pub fn advance(self: &mut Self) -> Result<Progress, TlsError> { return self.open(false) }
+
+  /// The TCP stream underneath, for its descriptor and addresses.
+  pub fn socket(self: &Self) -> &TcpStream { return &self._link.socket }
+
+  /// The selected opaque protocol identifier borrows the connected stream.
+  /// There is none before the handshake is complete.
+  pub fn negotiatedProtocol(self: &Self) -> Option<str> {
+    if (!self._ready) return .None
+      var ptr: *const u8 = nullptr
+    var len: u32 = 0
+    unsafe { SSL_get0_alpn_selected(self._ssl, &mut ptr, &mut len) }
+    if (len == 0) return .None
+      var result: str = { .ptr = ptr, .len = @cast<usize>(len) }
+    return .Some(result)
+  }
+
+  /// Hash the peer's DER-encoded leaf certificate. Ok(false) means the
+  /// server did not request a client certificate. Use output only on Ok(true).
+  /// Before the handshake is complete the peer has no identity to report.
+  pub fn peerSha256(self: &Self, out: &mut [32]u8) -> Result<bool, TlsError> {
+    if (!self._ready) return .Err(.HandshakeFailed)
+      var len: u32 = 0
+    unsafe {
+      var cert = SSL_get0_peer_certificate(self._ssl)
+      if (cert == nullptr) return .Ok(false)
+        if (X509_digest(cert, EVP_sha256(), &mut out[0], &mut len) != 1 || len != 32) return .Err(.Configuration)
+    }
+    return .Ok(true)
+  }
+
+  /// A raw TCP EOF without TLS close_notify is an error. On any failure
+  /// the connection must be discarded, including after a timeout. The read
+  /// timeout applies to each read from the socket until the call has taken as
+  /// much as one record, and once to everything after that.
+  pub fn read(self: &mut Self, buf: []u8) -> Result<usize, TlsError> {
+    try self.openNow()
+    if (buf.len == 0) return .Ok(0)
+      self.enter(true)
+    var size = buf.len > RECORD ? RECORD : buf.len
+    var rc = unsafe { SSL_read(self._ssl, @cast<*void>(buf.ptr), @cast<i32>(size)) }
+    if (rc > 0) return .Ok(@cast<usize>(rc))
+      if (unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return .Ok(0)
+      return .Err(self.failure())
+  }
+
+  pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, TlsError> {
+    try self.openNow()
+    if (data.len == 0) return .Ok(0)
+      self.enter(true)
+    if (self._owed != 0) {
+      // Finish what tryWrite began. The caller goes on after it.
+      var owed = self._owed
+      if (data.len < owed || !self._link.push(false)) return .Err(self.failure())
+        self._owed = 0
+      return .Ok(owed)
+    }
+    var size = data.len > MAX_WRITE ? MAX_WRITE : data.len
+    self._link.left = size
+    var rc = unsafe { SSL_write(self._ssl, @cast<*const void>(data.ptr), @cast<i32>(size)) }
+    if (rc <= 0) return .Err(self.failure())
+      return .Ok(@cast<usize>(rc))
+  }
+
+  /// Read without waiting, whatever the socket timeouts are. The handshake
+  /// comes first if it is not complete. Decrypted and undecrypted data may
+  /// stay buffered here while the socket is empty, so call again until the
+  /// result is WantsRead before relying on the readiness of the socket. One
+  /// call takes a bounded amount from the socket, so WantsRead does not mean
+  /// that the socket is empty. Wait with level-triggered readiness, or only
+  /// once `flowing` is false. WantsWrite means that replies to key updates have
+  /// to leave first. Then wait for writability alone, since unread input would
+  /// end any other level-triggered wait at once.
+  pub fn tryRead(self: &mut Self, buf: []u8) -> Result<Transfer, TlsError> {
+    match try self.open(false) {
+      .Done => {},
+      .WantsRead => { return .Ok(.WantsRead) },
+      .WantsWrite => { return .Ok(.WantsWrite) },
+    }
+    if (buf.len == 0) return .Ok(.Done(0))
+      self.enter(false)
+    if (self._owed == 0 && !self._link.push(false)) {
+      // Replies to key updates can wait. If the socket is broken, there may
+      // still be something to read.
+      self._link.fault = .None
+    }
+    var size = buf.len > RECORD ? RECORD : buf.len
+    if (self._link.fruitful) self._link.updates = 0
+      self._link.answers = ANSWERS
+    // More may have come since the last look at the socket.
+    self._link.full = true
+    var rc = unsafe { SSL_read(self._ssl, @cast<*void>(buf.ptr), @cast<i32>(size)) }
+    self._link.answers = ~0usize
+    self._link.fruitful = rc > 0
+    if (rc > 0) return .Ok(.Done(@cast<usize>(rc)))
+      if (unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return .Ok(.Closed)
+      match self.wanted(rc) {
+      .Some(step) => { return .Ok(step == Progress.WantsRead ? Transfer.WantsRead : Transfer.WantsWrite) },
+      .None => { return .Err(self.failure()) },
+    }
+  }
+
+  /// How many messages without data, such as key updates and the answers to
+  /// them, came between the last two results of `tryRead` that had data, or
+  /// since the last one. Honest peers send few. Each costs the receiver more
+  /// than the sender, so a server can end the connection of one that sends many.
+  pub fn updates(self: &Self) -> usize { return self._link.updates }
+
+  /// Write without waiting, whatever the socket timeouts are. The handshake
+  /// comes first if it is not complete. Done counts the accepted prefix, which
+  /// has left this stream. The next write must continue with the bytes that
+  /// were not accepted, from any address, and may add more after them: the
+  /// start of them can be encrypted and partly sent already.
+  pub fn tryWrite(self: &mut Self, data: &[u8]) -> Result<Transfer, TlsError> {
+    return self.send(data, false)
+  }
+
+  /// `tryWrite` for a prefix of the concatenated parts. Small parts share
+  /// one record. The rule for the next write applies to the concatenation.
+  pub fn tryWriteVectored(self: &mut Self, parts: &[&[u8]]) -> Result<Transfer, TlsError> {
+    var total: usize = 0
+    for (var i: usize = 0; i < parts.len; i++) total += parts[i].len
+      var first: usize = 0
+    while (first < parts.len && parts[first].len == 0) first++
+      if (first == parts.len) return self.send("", false)
+      var lead = parts[first]
+    if (lead.len == total || lead.len >= RECORD) return self.send(lead, lead.len < total)
+      var joined: [RECORD]u8 = {}
+    var used: usize = 0
+    for (var i = first; i < parts.len && used < RECORD; i++) {
+      var part = parts[i]
+      var n = part.len < RECORD - used ? part.len : RECORD - used
+      for (var j: usize = 0; j < n; j++) joined[used + j] = part[j]
+        used += n
+    }
+    return self.send(joined[..used], used < total)
+  }
+
+  // More data than this follows at once if `more` is set.
+  fn send(self: &mut Self, data: &[u8], more: bool) -> Result<Transfer, TlsError> {
+    match try self.open(false) {
+      .Done => {},
+      .WantsRead => { return .Ok(.WantsRead) },
+      .WantsWrite => { return .Ok(.WantsWrite) },
+    }
+    if (data.len == 0) return .Ok(.Done(0))
+      var limit = data.len > MAX_WRITE ? MAX_WRITE : data.len
+    var off: usize = 0
+    // A reply to a key update may have sent what was held already.
+    if (self._owed != 0 || self._link.holds()) {
+      self.enter(false)
+      if (limit < self._owed) return .Err(self.failure())
+        if (!self._link.push(self._owed < data.len || more)) {
+        return self._link.failed() ? .Err(self.failure()) : .Ok(.WantsWrite)
+      }
+      off = self._owed
+      self._owed = 0
+    }
+    while (off < limit) {
+      var left = limit - off
+      // One record at a time, so that every accepted record can be reported.
+      var size = left > RECORD ? RECORD : left
+      self.enter(false)
+      self._link.more = left > size || limit < data.len || more
+      var rc = unsafe {
+        SSL_write(self._ssl, @cast<*const void>(data.ptr + off), @cast<i32>(size))
+      }
+      if (rc <= 0) {
+        // Only the rest of a message such as a ticket can come first. No data is sealed yet.
+        match self.wanted(rc) {
+          .Some(step) => {
+            if (off != 0) return .Ok(.Done(off))
+              return .Ok(step == Progress.WantsRead ? Transfer.WantsRead : Transfer.WantsWrite)
+          },
+          .None => { return .Err(self.failure()) },
+        }
+      }
+      if (self._link.holds()) {
+        self._owed = size
+        return .Ok(off != 0 ? Transfer.Done(off) : Transfer.WantsWrite)
+      }
+      off += size
+    }
+    return .Ok(.Done(off))
+  }
+
+  /// Bytes that the next reads return without touching the socket.
+  pub fn pending(self: &Self) -> usize {
+    return self._ready && !self._closed ? @cast<usize>(unsafe { SSL_pending(self._ssl) }) : 0
+  }
+
+  /// True if input has been taken from the socket and not read yet. A read
+  /// may then succeed although the socket never becomes readable again. It
+  /// can also want more, since the last record may be incomplete.
+  pub fn buffered(self: &Self) -> bool {
+    return self._ready && !self._closed && unsafe { SSL_has_pending(self._ssl) } == 1
+  }
+
+  /// True if the last `tryRead` may have left input in the socket, because it
+  /// got as much as it had asked for, had taken its share or found enough in
+  /// what was `buffered`. A loop can then go on without waiting for the socket,
+  /// as in the middle of an upload. False means that the socket was empty.
+  pub fn flowing(self: &Self) -> bool { return self._link.full }
+
+  /// True if a read would have to wait: there is no data, no close_notify, no
+  /// end of the TCP stream and no failure. Never waits. Session tickets that
+  /// have arrived are stored and do not count. Data stays available to read.
+  /// False during the handshake, and if more has arrived than one call takes
+  /// from the socket. Suits an idle connection before it is reused.
+  pub fn silent(self: &mut Self) -> bool {
+    if (!self._ready || self._closed) return false
+      self.enter(false)
+    var byte: [1]u8 = {}
+    var rc = unsafe { SSL_peek(self._ssl, @cast<*void>(&mut byte[0]), 1) }
+    if (rc > 0 || unsafe { SSL_get_error(self._ssl, rc) } == ZERO_RETURN) return false
+      match self.wanted(rc) {
+      // The start of a record may be the start of data, and so may what a
+      // call that has taken its share left in the socket.
+      .Some(step) => { return step == Progress.WantsRead && self._link.taken < SEALED && !self.buffered() },
+      .None => {
+        _ = self.failure()
+        return false
+      },
+    }
+  }
+
+  fn finish(self: &mut Self, wait: bool) -> Result<Progress, TlsError> {
+    if (self._closed) return .Err(.Closed)
+      if (!self._ready) {
+      self._closed = true
+      return .Ok(.Done)
+    }
+    // Nothing can follow a record that is only partly sent.
+    if (self._owed != 0) return .Err(.Truncated)
+      self.enter(wait)
+    if (!self._ended) {
+      // OpenSSL sends no alert while the reply to a key update is half
+      // written. The handshake function writes the rest of it.
+      if (unsafe { SSL_want(self._ssl) } == WRITING) {
+        var rc = unsafe { SSL_do_handshake(self._ssl) }
+        if (rc != 1) return self.stalled(rc)
+      }
+      var rc = unsafe { SSL_shutdown(self._ssl) }
+      if (rc < 0) return self.stalled(rc)
+        self._ended = true
+    }
+    if (!self._link.push(false)) return self._link.failed() ? .Err(self.failure()) : .Ok(.WantsWrite)
+      self._closed = true
+    return .Ok(.Done)
+  }
+
+  /// Send close_notify. Drop releases the connection without waiting for a peer reply.
+  pub fn shutdown(self: &mut Self) -> Result<bool, TlsError> {
+    var step = try self.finish(true)
+    self._closed = true
+    return step == Progress.Done ? .Ok(true) : .Err(.IoFailed)
+  }
+
+  /// Send close_notify without waiting. Call again when it is not Done. A
+  /// write that wants more has to be completed first. Until then the result is
+  /// Truncated and the stream stays open. During the handshake this only marks
+  /// the stream as closed.
+  pub fn tryShutdown(self: &mut Self) -> Result<Progress, TlsError> { return self.finish(false) }
+}
+
+static if (Build.isTest) {
+  extern fn SSL_key_update(ssl: *void, kind: i32) -> i32
+  extern fn SSL_CTX_set_cipher_list(ctx: *void, list: *const u8) -> i32
+  extern fn SSL_CTX_set_ciphersuites(ctx: *void, list: *const u8) -> i32
+  const SET_GROUPS_LIST: i32 = 92
+  const SET_MAX_PROTO_VERSION: i32 = 124
+
+  /// Speak only one version, with one suite and some groups. Both names end with a zero.
+  pub fn speakOnly(server: &mut Server, modern: bool, suite: str, groups: str) -> bool {
+    var most: i64 = modern ? 0x0304 : 0x0303
+    var ctx = server._ctx
+    return unsafe {
+      SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, most, nullptr) == 1 && SSL_CTX_ctrl(ctx, SET_MAX_PROTO_VERSION, most, nullptr) == 1 &&
+        (modern ? SSL_CTX_set_ciphersuites(ctx, suite.ptr) : SSL_CTX_set_cipher_list(ctx, suite.ptr)) == 1 &&
+        SSL_CTX_ctrl(ctx, SET_GROUPS_LIST, 0, @cast<*void>(@cast<*u8>(groups.ptr))) == 1
+    }
+  }
+
+  /// Send records without data, which ask for an answer if `both` is set.
+  pub fn updateKeys(stream: &mut Stream, count: usize, both: bool) {
+    stream.enter(false)
+    for (var i: usize = 0; i < count; i++) {
+      unsafe {
+        expectEqual(SSL_key_update(stream._ssl, both ? 1 : 0), 1)
+        expectEqual(SSL_do_handshake(stream._ssl), 1)
+      }
+    }
+  }
+}
+
+impl Reader for Stream {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    return match self.read(buf) { .Ok(n) => .Ok(n), .Err(e) => .Err(streamError(e)), }
+  }
+}
+
+impl Writer for Stream {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    return match self.write(data) { .Ok(n) => .Ok(n), .Err(e) => .Err(streamError(e)), }
+  }
+
+  fn flush(self: &mut Self) -> Result<bool, IoError> {
+    if (self._closed) return .Err(.BrokenPipe)
+      return .Ok(true)
+  }
+}
+
+/// A reusable OpenSSL context. Each accepted stream independently retains
+/// its native context, so the server may be dropped once no longer needed.
+pub owned struct Server {
+  _ctx: *void,
+}
+
+// Accepting only takes references to the context, which OpenSSL counts atomically.
+unsafe impl Send for Server {}
+unsafe impl Sync for Server {}
+
+impl Drop for Server {
+  fn drop(self: &mut Self) {
+    if (self._ctx != nullptr) {
+      unsafe { SSL_CTX_free(self._ctx) }
+      self._ctx = nullptr
+    }
+  }
+}
+
+impl Server {
+  /// Authenticate the server only.
+  pub fn fromPemFiles(chainPath: str, keyPath: str) -> Result<Self, TlsError> {
+    var identity: PemFiles = { chainPath, keyPath }
+    var ctx = try newContext(identity, .None)
+    var server: Server = { ctx }
+    return .Ok(server)
+  }
+
+  /// Require and verify a client certificate against this CA file only.
+  pub fn withClientAuth(chainPath: str, keyPath: str, caFile: str) -> Result<Self, TlsError> {
+    var identity: PemFiles = { chainPath, keyPath }
+    var ctx = try newContext(identity, .Some(caFile))
+    var server: Server = { ctx }
+    return .Ok(server)
+  }
+
+  /// Issue tickets so returning clients can skip the certificate exchange.
+  /// Call it before the first accept. A server that authenticates clients
+  /// verifies every connection afresh, so it returns false and changes nothing.
+  pub fn allowResumption(self: &mut Self) -> bool {
+    unsafe {
+      if (SSL_CTX_get_verify_mode(self._ctx) != 0) return false
+        _ = SSL_CTX_clear_options(self._ctx, NO_TICKET)
+      return SSL_CTX_set_num_tickets(self._ctx, 2) == 1
+    }
+  }
+
+  pub fn accept(self: &Self, socket: TcpStream) -> Result<Stream, TlsError> {
+    var empty: &[str] = { .ptr = nullptr, .len = 0 }
+    return self.acceptWithAlpn(socket, empty)
+  }
+
+  /// A nonempty list requires a negotiated protocol in server preference order.
+  pub fn acceptWithAlpn(self: &Self, socket: TcpStream, protocols: &[str]) -> Result<Stream, TlsError> {
+    var stream = try self.beginWithAlpn(socket, protocols)
+    try stream.openNow()
+    return .Ok(stream)
+  }
+
+  /// Prepare an accepted socket for an event loop without any I/O. The
+  /// handshake runs in `advance` or in the first transfer.
+  pub fn begin(self: &Self, socket: TcpStream) -> Result<Stream, TlsError> {
+    var empty: &[str] = { .ptr = nullptr, .len = 0 }
+    return self.beginWithAlpn(socket, empty)
+  }
+
+  /// `begin` with the protocol selection of acceptWithAlpn.
+  pub fn beginWithAlpn(self: &Self, socket: TcpStream, protocols: &[str]) -> Result<Stream, TlsError> {
+    var list: ProtocolList = {}
+    try list.set(protocols)
+    unsafe { ERR_clear_error() }
+    var ssl = unsafe { SSL_new(self._ctx) }
+    if (ssl == nullptr) return .Err(.Configuration)
+      var stream = try Stream.new(Link.new(socket), ssl, list.len != 0)
+    if (list.len != 0) try stream.setOffer(&list)
+      return .Ok(stream)
+  }
+}
+
+test "std.tls ALPN requires overlap and follows opaque server preference" {
+  var list: ProtocolList = {}
+  var server: [2]str = { "h2", "h\x00" }
+  var client: str = "\x02h\x00\x02h2"
+  var selected: *const u8 = nullptr
+  var n: u8 = 0
+  expectEqual(choose(&list, &mut selected, &mut n, client.ptr, 6), ALPN_IGNORE)
+  expectOk(list.set(server[..]))
+  expectEqual(choose(&list, &mut selected, &mut n, client.ptr, 6), ALPN_OK)
+  expectEqual(n, 2u8)
+  expectEqual(unsafe { selected[1] }, @cast<u8>('2'))
+  expectEqual(choose(&list, &mut selected, &mut n, client.ptr, 3), ALPN_OK)
+  expectEqual(unsafe { selected[1] }, 0u8)
+  expectOk(list.set(server[..1]))
+  expectEqual(choose(&list, &mut selected, &mut n, client.ptr, 3), ALPN_FATAL)
+}
+
+test "std.tls rejects unrepresentable protocol lists and truncated PEM paths" {
+  var list: ProtocolList = {}
+  var data: [256]u8 = {}
+  var full: str = data[..255]
+  var items: [5]str = { full, full, full, full, "x" }
+  expectOk(list.set(items[..4]))
+  expectEqual(list.len, 1024u32)
+  expectEqual(expectErr(list.set(items[..])), TlsError.InvalidProtocol)
+  items[0] = data[..]
+  expectEqual(expectErr(list.set(items[..1])), TlsError.InvalidProtocol)
+  items[0] = ""
+  expectEqual(expectErr(list.set(items[..1])), TlsError.InvalidProtocol)
+  expectEqual(expectErr(Server.fromPemFiles("cert.pem\0old", "key.pem")), TlsError.InvalidPath)
+  expectEqual(expectErr(Server.fromPemFiles("cert.pem", "")), TlsError.InvalidPath)
+}

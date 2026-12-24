@@ -1,0 +1,1396 @@
+// The client side of TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246, RFC 7627)
+// between two buffers. It performs no I/O and reads no socket: std.tls moves
+// `input` and `output` to and from one.
+//
+// Everything in `input` comes from an untrusted peer. Messages are only read
+// through Cursor, record lengths are checked before use, and secrets never
+// choose a branch or an index.
+import std.os.thread as os
+import std.tls.cache as cache { Session }
+import std.tls.exchange as exchange { Share }
+import std.tls.types {
+  Alert, BAD_RECORD_MAC, CLOSE_NOTIFY, DECODE_ERROR, DECRYPT_ERROR, HANDSHAKE_FAILURE, ILLEGAL_PARAMETER,
+  INTERNAL_ERROR, MISSING_EXTENSION, NO_RENEGOTIATION, PROTOCOL_VERSION, RECORD_OVERFLOW, REFUSED,
+  UNEXPECTED_MESSAGE, UNSUPPORTED_EXTENSION, USER_CANCELED,
+}
+import std.tls.record {
+  ALERT, CHANGE_CIPHER_SPEC, COUNT, DATA, Guard, HANDSHAKE, HEADER, RECORD, SEALED, SUITES, Suite, suiteOf,
+}
+import std.tls.secrets { advance, extract, Hash, Mac, Secret }
+import std.tls.trust as trust { Context, Peer }
+import std.tls.wire { Buffer, Cursor, Gather, discard, equalSecret, make, view, wipe }
+
+// Handshake messages.
+const HELLO_REQUEST: u8 = 0
+const CLIENT_HELLO: usize = 1
+pub const SERVER_HELLO: u8 = 2
+const NEW_TICKET: u8 = 4
+pub const ENCRYPTED_EXTENSIONS: u8 = 8
+pub const CERTIFICATE: u8 = 11
+pub const KEY_EXCHANGE: u8 = 12
+pub const CERTIFICATE_REQUEST: u8 = 13
+pub const HELLO_DONE: u8 = 14
+pub const CERTIFICATE_VERIFY: u8 = 15
+const CLIENT_KEY_EXCHANGE: usize = 16
+pub const FINISHED: u8 = 20
+const KEY_UPDATE: u8 = 24
+
+// Extensions, and their places in Found.
+const NAME: usize = 0
+const GROUPS: usize = 1
+const POINTS: usize = 2
+const SCHEMES: usize = 3
+const PROTOCOLS: usize = 4
+const MASTER: usize = 5
+const TICKET: usize = 6
+const PSK: usize = 7
+const VERSIONS: usize = 8
+const COOKIE: usize = 9
+const MODES: usize = 10
+const SHARE: usize = 11
+const RENEGOTIATION: usize = 12
+// Never offered. A ticket can have it.
+const EARLY_DATA: usize = 13
+const KINDS: usize = 14
+const IDS: [KINDS]u16 = { 0, 10, 11, 13, 16, 23, 35, 41, 43, 44, 45, 51, 0xff01, 42 }
+
+// Which of them a server may send in each of its messages.
+const IN_HELLO: u32 = (1u32 << @cast<u32>(SHARE)) | (1u32 << @cast<u32>(PSK)) | (1u32 << @cast<u32>(VERSIONS))
+const IN_RETRY: u32 = (1u32 << @cast<u32>(SHARE)) | (1u32 << @cast<u32>(COOKIE)) | (1u32 << @cast<u32>(VERSIONS))
+const IN_OLD_HELLO: u32 = (1u32 << @cast<u32>(NAME)) | (1u32 << @cast<u32>(POINTS)) | (1u32 << @cast<u32>(PROTOCOLS)) |
+  (1u32 << @cast<u32>(MASTER)) | (1u32 << @cast<u32>(TICKET)) | (1u32 << @cast<u32>(RENEGOTIATION)) |
+  // Some servers send this one although they must not.
+  (1u32 << @cast<u32>(GROUPS))
+const IN_ENCRYPTED: u32 = (1u32 << @cast<u32>(NAME)) | (1u32 << @cast<u32>(GROUPS)) | (1u32 << @cast<u32>(PROTOCOLS))
+const IN_REQUEST: u32 = 1u32 << @cast<u32>(SCHEMES)
+const IN_TICKET: u32 = 1u32 << @cast<u32>(EARLY_DATA)
+// In place of what was offered, for messages that are no answers.
+const ANY: u32 = ~0u32
+
+// The longest certificate message, and the longest other one.
+const LONG_MESSAGE: usize = 102400
+const SHORT_MESSAGE: usize = 16384
+// A longer ticket is not worth its place in memory and in each hello.
+const LONG_TICKET: usize = 8192
+// Records without data that may follow each other. Warnings count for more.
+const QUIET: isize = 40
+const WARNING: usize = 8
+// AES-GCM stays safe for 2^24.5 full records under one key.
+const REKEY: u64 = 1u64 << 24u64
+const WEEK: usize = 604800
+// Room for the first read of a connection and for short responses.
+const FIRST_READ: usize = 4096
+// Data in longer records is decrypted right into the buffer of the caller.
+const SMALL: usize = 1024
+
+// The random bytes of a ServerHello that is a HelloRetryRequest.
+const RETRY: [32]u8 = {
+  0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+  0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+// A server that knows TLS 1.3 ends its random bytes like this, with 0 or 1
+// behind it, if somebody made it choose an older version.
+const DOWNGRADE: str = "DOWNGRD"
+
+/// What the client waits for. TLS 1.2 has the stages from Chain12 to Finished12.
+enum Stage : u8 {
+  Hello, Extensions, Request, Chain, Proof, Finished,
+  Chain12, Exchange12, Request12, Done12, Ticket12, Switch12, Finished12,
+  Open, Failed,
+}
+
+/// The outcome of processing one record.
+pub enum Step {
+  /// More input is needed first.
+  Need,
+  /// Go on. There may be data in `held`.
+  Again,
+  /// This much data was written to the destination.
+  Data(usize),
+  /// The peer has sent close_notify.
+  Closed,
+}
+
+struct Piece { ptr: *const u8, len: usize }
+
+// The extensions of one message.
+struct Found {
+  mask: u32,
+  at: [KINDS]Piece,
+}
+
+impl Found {
+  // `allowed` has a bit for each extension that belongs to the message, and
+  // `offered` one for each that the hello had. A server can put extensions
+  // that this client does not know only into messages that are no answers.
+  fn read(list: Cursor, allowed: u32, offered: u32) -> Result<Self, Alert> {
+    var found: Found = {}
+    while (list.more()) {
+      var id = list.number(2)
+      var body = list.block(2)
+      var place: usize = 0
+      while (place < KINDS && @cast<usize>(IDS[place]) != id) place++
+        if (place == KINDS) {
+        if (offered == ANY) continue
+          return .Err(UNSUPPORTED_EXTENSION)
+      }
+      var bit = 1u32 << @cast<u32>(place)
+      if ((offered & bit) == 0) return .Err(UNSUPPORTED_EXTENSION)
+        if ((allowed & ~found.mask & bit) == 0) return .Err(ILLEGAL_PARAMETER)
+        found.mask |= bit
+      var piece: Piece = { body.ptr, body.len }
+      found.at[place] = piece
+    }
+    return list.ended() ? .Ok(found) : .Err(DECODE_ERROR)
+  }
+
+  fn has(self: &Self, place: usize) -> bool { return (self.mask & (1u32 << @cast<u32>(place))) != 0 }
+  fn get(self: &Self, place: usize) -> Cursor<'static> { return Cursor.over(view(self.at[place].ptr, self.at[place].len)) }
+}
+
+// What only the handshake needs.
+owned struct Greeting {
+  context: *Context,
+  // The name of the server with a zero behind it.
+  name: [256]u8,
+  nameLen: usize,
+  numeric: bool,
+  // The offer for ALPN as it is sent.
+  protocols: [1024]u8,
+  protocolsLen: usize,
+  random: [32]u8,
+  peerRandom: [32]u8,
+  // Sent for the sake of middleboxes, or to tell whether TLS 1.2 resumes.
+  id: [32]u8,
+  idLen: usize,
+  share: Share,
+  // The session that the last hello offered.
+  session: *Session,
+  // The secret of the schedule that comes next: early, handshake or master.
+  secret: Secret,
+  clientSecret: Secret,
+  serverSecret: Secret,
+  transcript: Hash,
+  // The hello, until the hash is known. With an identity in TLS 1.2 all messages.
+  log: Buffer,
+  logging: bool,
+  cookie: Buffer,
+  // The extensions of the last hello.
+  offered: u32,
+  retried: bool,
+  // A ChangeCipherSpec came before the ServerHello, as only TLS 1.3 allows.
+  switched: bool,
+  peer: *Peer,
+  // The server wants a certificate, to be proven with this scheme if any.
+  asked: bool,
+  scheme: u16,
+  // TLS 1.2: the public key of the server and the key of its direction.
+  point: [exchange.POINT]u8,
+  pointLen: usize,
+  key: [32]u8,
+  salt: [12]u8,
+  ticketComing: bool,
+  // The session that this handshake makes.
+  made: *Session,
+}
+
+unsafe fn finishGreeting(g: *Greeting) {
+  if (g == nullptr) return
+    Context.release((*g).context)
+  Session.release((*g).session)
+  Session.release((*g).made)
+  Peer.release((*g).peer)
+  (*g).share.release()
+  (*g).log.release()
+  (*g).cookie.release()
+  discard<Greeting>(g)
+}
+
+/// One client connection.
+pub owned struct Engine {
+  /// Records from the peer.
+  pub input: Buffer,
+  /// Records for the peer, which leave in this order.
+  pub output: Buffer,
+  // Data decrypted in place, inside `input`.
+  _held: *u8,
+  _heldLen: usize,
+  _reader: Guard,
+  _writer: Guard,
+  _suite: Suite,
+  _stage: Stage,
+  _greeting: *Greeting,
+  // The start of a handshake message.
+  _partial: Buffer,
+  // The traffic secrets of TLS 1.3 and the one that makes tickets usable.
+  _reading: Secret,
+  _writing: Secret,
+  _resumption: Secret,
+  // Records without data since the last one with data, by weight.
+  _quiet: isize,
+  // The peer asked for new keys, which come before the next data.
+  _rekey: bool,
+  _closed: bool,
+  /// The alert that ended the connection, or REFUSED if it was the peer's.
+  pub alert: Alert,
+  pub untrusted: bool,
+  pub resumed: bool,
+  pub protocol: [255]u8,
+  pub protocolLen: usize,
+  /// SHA-256 of the certificate of the peer, and when its chain is valid.
+  pub leaf: [32]u8,
+  _from: i64,
+  _until: i64,
+  // Where std.tls.cache keeps sessions and chains. A zero context keeps none.
+  _context: u64,
+  _host: [32]u8,
+}
+
+/// What a client asks for. Everything is copied but the context, of which the
+/// engine takes over one reference.
+pub struct Wish<'a> {
+  pub context: *Context,
+  /// Where to keep sessions and chains, or zero.
+  pub cacheId: u64,
+  pub host: [32]u8,
+  /// A valid domain name or numeric address of at most 253 bytes.
+  pub name: str<'a>,
+  pub numeric: bool,
+  /// The names for ALPN, each behind its length. At most 1024 bytes.
+  pub protocols: &'a [u8],
+}
+
+// For values that everybody on the wire can see.
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+    for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+    return true
+}
+
+// The content of a Finished message or a binder of TLS 1.3.
+fn verifyData(wide: bool, secret: &Secret, transcript: &Hash) -> Secret {
+  var size = transcript.size()
+  var key: Secret = {}
+  var mac = Mac.new()
+  mac.set(wide, secret[..size])
+  mac.expand("finished", "", key[..size])
+  mac.set(wide, key[..size])
+  wipe(key[..])
+  var hash = transcript.now()
+  var out: Secret = {}
+  mac.of(hash[..size], &mut out)
+  return out
+}
+
+// The traffic secret after a key update.
+fn nextSecret(wide: bool, secret: &mut Secret) {
+  var size: usize = wide ? 48 : 32
+  var mac = Mac.new()
+  mac.set(wide, secret[..size])
+  mac.expand("traffic upd", "", secret[..size])
+}
+
+// What a CertificateVerify of TLS 1.3 signs. Returns its length.
+fn signedText(out: &mut [146]u8, title: str, transcript: &Hash) -> usize {
+  for (var i: usize = 0; i < 64; i++) out[i] = 0x20
+    for (var i: usize = 0; i < title.len; i++) out[64 + i] = title[i]
+    var at = 64 + title.len + 1
+  var hash = transcript.now()
+  for (var i: usize = 0; i < transcript.size(); i++) out[at + i] = hash[i]
+    return at + transcript.size()
+}
+
+impl Engine {
+  /// Prepare a connection and its first message, or null without memory.
+  pub fn start(wish: &Wish) -> *Self {
+    unsafe {
+      var e = make<Self>()
+      var g = make<Greeting>()
+      if (e == nullptr || g == nullptr) {
+        Context.release(wish.context)
+        discard<Self>(e)
+        discard<Greeting>(g)
+        return nullptr
+      }
+      (*e)._writer = Guard.new(true)
+      (*e)._greeting = g
+      (*e)._context = wish.cacheId
+      (*e)._host = wish.host
+      (*g).context = wish.context
+      for (var i: usize = 0; i < wish.name.len && i < 255; i++) (*g).name[i] = wish.name[i]
+        (*g).nameLen = wish.name.len
+      (*g).numeric = wish.numeric
+      for (var i: usize = 0; i < wish.protocols.len && i < 1024; i++) (*g).protocols[i] = wish.protocols[i]
+        (*g).protocolsLen = wish.protocols.len
+      if ((*e).greet()) return e
+        Self.finish(e)
+      return nullptr
+    }
+  }
+
+  /// Wipe and release a connection.
+  pub unsafe fn finish(e: *Self) {
+    if (e == nullptr) return
+      finishGreeting((*e)._greeting)
+    (*e).input.release()
+    (*e).output.release()
+    (*e)._partial.release()
+    (*e)._reader.release()
+    (*e)._writer.release()
+    discard<Self>(e)
+  }
+
+  /// Every check has passed, and data can flow.
+  pub inline fn isOpen(self: &Self) -> bool { return self._stage == Stage.Open }
+
+  /// Data that was decrypted and not taken yet.
+  pub inline fn held(self: &Self) -> &[u8] { return view(self._held, self._heldLen) }
+
+  pub fn takeHeld(self: &mut Self, n: usize) {
+    self._held = unsafe { self._held + n }
+    self._heldLen -= n
+  }
+
+  /// Room in `input` for at least the rest of the record that has begun.
+  /// Nothing may be held. Empty without memory.
+  pub fn room(self: &mut Self, ahead: usize) -> &'static mut [u8] {
+    var have = self.input.len()
+    var need = FIRST_READ
+    if (have >= HEADER) {
+      var header = Cursor.over(self.input.bytes())
+      _ = header.number(3)
+      need = HEADER + header.number(2)
+      // Records of this size seldom come alone.
+      if (need > FIRST_READ) need = SEALED
+    }
+    if (ahead > need) need = ahead
+      var none: &'static mut [u8] = { .ptr = nullptr, .len = 0 }
+    if (need > have && !self.input.reserve(need - have)) return none
+      var free: &'static mut [u8] = {
+      .ptr = unsafe { self.input.ptr + self.input.to }, .len = self.input.cap - self.input.to
+    }
+    return free
+  }
+
+  // Greeting is there until the handshake is over.
+  inline fn g(self: &Self) -> &'static mut Greeting { return unsafe { &mut *self._greeting } }
+
+  // ClientHello.
+  fn greet(self: &mut Self) -> bool {
+    var g = self.g()
+    var seed: [64]u8 = {}
+    if (!exchange.random(seed[..]) || !g.share.renew(exchange.X25519)) return false
+      for (var i: usize = 0; i < 32; i++) {
+      g.random[i] = seed[i]
+      g.id[i] = seed[32 + i]
+    }
+    g.idLen = 32
+    if (self._context != 0) g.session = cache.takeSession(self._context, &self._host)
+      if (g.session != nullptr) unsafe {
+      var s = &*g.session
+      if (!s.modern && s.idLen != 0) {
+        g.id = s.id
+        g.idLen = s.idLen
+      }
+    }
+    if (!self.hello()) return false
+    // Some servers only take the first record with this old version.
+      unsafe { self.output.ptr[self.output.from + 2] = 1 }
+    return true
+  }
+
+  // Start an extension of the hello, whose length takes two bytes.
+  fn begin(self: &mut Self, place: usize) -> usize {
+    var g = self.g()
+    g.offered |= 1u32 << @cast<u32>(place)
+    g.log.putNumber(@cast<usize>(IDS[place]), 2)
+    return g.log.open(2)
+  }
+
+  // Build the hello in the log and send it.
+  fn hello(self: &mut Self) -> bool {
+    var g = self.g()
+    var s: *const Session = g.session
+    var modern = s != nullptr && unsafe { (*s).modern }
+    var from = g.log.len()
+    var out = &mut g.log
+    if (!out.reserve(768)) return false
+      g.offered = 0
+    out.putNumber(CLIENT_HELLO, 1)
+    var message = out.open(3)
+    out.putNumber(0x0303, 2)
+    out.put(g.random[..])
+    out.putBlock(g.id[..g.idLen], 1)
+    var mark = out.open(2)
+    for (var i: usize = 0; i < COUNT; i++) out.putNumber(@cast<usize>(SUITES[i].id), 2)
+      out.close(mark, 2)
+    // No compression.
+    out.putNumber(0x0100, 2)
+
+    var extensions = out.open(2)
+    if (!g.numeric) {
+      mark = self.begin(NAME)
+      var list = out.open(2)
+      out.putNumber(0, 1)
+      out.putBlock(g.name[..g.nameLen], 2)
+      out.close(list, 2)
+      out.close(mark, 2)
+    }
+    mark = self.begin(MASTER)
+    out.close(mark, 2)
+    mark = self.begin(RENEGOTIATION)
+    out.putNumber(0, 1)
+    out.close(mark, 2)
+    mark = self.begin(GROUPS)
+    out.putNumber(6, 2)
+    out.putNumber(@cast<usize>(exchange.X25519), 2)
+    out.putNumber(@cast<usize>(exchange.P256), 2)
+    out.putNumber(@cast<usize>(exchange.P384), 2)
+    out.close(mark, 2)
+    // Uncompressed points only.
+    mark = self.begin(POINTS)
+    out.putNumber(0x0100, 2)
+    out.close(mark, 2)
+    if (self._context != 0) {
+      mark = self.begin(TICKET)
+      if (s != nullptr && !modern) out.put(unsafe { (*s).ticket() })
+      out.close(mark, 2)
+    }
+    if (g.protocolsLen != 0) {
+      mark = self.begin(PROTOCOLS)
+      out.putBlock(g.protocols[..g.protocolsLen], 2)
+      out.close(mark, 2)
+    }
+    mark = self.begin(SCHEMES)
+    var schemes = out.open(2)
+    trust.putSchemes(out)
+    out.close(schemes, 2)
+    out.close(mark, 2)
+    mark = self.begin(SHARE)
+    var shares = out.open(2)
+    out.putNumber(@cast<usize>(g.share.group), 2)
+    out.putBlock(g.share.point(), 2)
+    out.close(shares, 2)
+    out.close(mark, 2)
+    mark = self.begin(VERSIONS)
+    out.putNumber(4, 1)
+    out.putNumber(0x0304, 2)
+    out.putNumber(0x0303, 2)
+    out.close(mark, 2)
+    if (!g.cookie.isEmpty()) {
+      mark = self.begin(COOKIE)
+      out.putBlock(g.cookie.bytes(), 2)
+      out.close(mark, 2)
+    }
+    if (self._context != 0) {
+      // Resumption always comes with a new key exchange.
+      mark = self.begin(MODES)
+      out.putNumber(0x0101, 2)
+      out.close(mark, 2)
+    }
+    if (modern) self.offer(unsafe { &*s }, from, message, extensions)
+    else {
+      out.close(extensions, 2)
+      out.close(message, 3)
+    }
+    return !out.failed && self.emit(HANDSHAKE, out.bytes()[from..])
+  }
+
+  // The pre-shared key is the last extension, because it authenticates all
+  // that precedes it. This also completes the hello.
+  fn offer(self: &mut Self, s: &Session, from: usize, message: usize, extensions: usize) {
+    var g = self.g()
+    var out = &mut g.log
+    var wide = match suiteOf(@cast<usize>(s.suite)) { .Some(suite) => suite.wide, .None => false, }
+    var size: usize = wide ? 48 : 32
+    var mark = self.begin(PSK)
+    var list = out.open(2)
+    out.putBlock(s.ticket(), 2)
+    var age = @cast<u32>(os.monotonicNowMs() - s.bornMs) + s.ageAdd
+    out.putNumber(@cast<usize>(age), 4)
+    out.close(list, 2)
+    var binders = out.open(2)
+    var nothing: Secret = {}
+    out.putBlock(nothing[..size], 1)
+    out.close(binders, 2)
+    out.close(mark, 2)
+    out.close(extensions, 2)
+    out.close(message, 3)
+    if (out.failed) return
+      extract(wide, "", s.secret[..size], &mut g.secret)
+    var early = Mac.new()
+    early.set(wide, g.secret[..size])
+    var empty = Hash.new(wide).now()
+    var key: Secret = {}
+    early.derive("res binder", &empty, &mut key)
+    var transcript = g.retried ? g.transcript : Hash.new(wide)
+    var end = out.len() - (3 + size)
+    transcript.update(out.bytes()[from..end])
+    var proof = verifyData(wide, &key, &transcript)
+    out.to -= size
+    out.put(proof[..size])
+    wipe(key[..])
+  }
+
+  // Seal a message, in several records if it is long.
+  fn emit(self: &mut Self, kind: u8, data: &[u8]) -> bool {
+    var parts: [1]&[u8] = { data }
+    var source = Gather.over(parts[..])
+    var left = data.len
+    while (left != 0) {
+      var size = left < RECORD ? left : RECORD
+      if (!self.seal(kind, &mut source, size)) return false
+        left -= size
+    }
+    return true
+  }
+
+  // Append one record with the next `size` bytes, which are there.
+  fn seal(self: &mut Self, kind: u8, source: &mut Gather, size: usize) -> bool {
+    var extra = self._writer.overhead()
+    // A first flight has room for a finished handshake and a small request.
+    if (!self.output.reserve(size + extra + (self.output.cap == 0 ? 512usize : 0usize))) return false
+      unsafe {
+      var at = self._writer.begin(self.output.ptr + self.output.to, kind, size)
+      var left = size
+      while (left != 0 && at != nullptr) {
+        var part = source.next(left)
+        if (part.len == 0) return false
+          at = self._writer.add(at, part)
+        left -= part.len
+      }
+      if (at == nullptr || self._writer.end(at, kind) == nullptr) return false
+    }
+    self.output.to += size + extra
+    return true
+  }
+
+  /// What protection adds to each record of data.
+  pub fn overhead(self: &Self) -> usize { return self._writer.overhead() }
+
+  // The client keeps up the look of TLS 1.2 for middleboxes.
+  fn switchCipher(self: &mut Self) { self.output.put("\x14\x03\x03\x00\x01\x01") }
+
+  /// Change to the next key for output, and ask the peer for the same if
+  /// `both` is set. Only for TLS 1.3.
+  pub fn updateKeys(self: &mut Self, both: bool) -> bool {
+    var update: [5]u8 = { KEY_UPDATE, 0, 0, 1, both ? 1u8 : 0u8 }
+    if (!self.emit(HANDSHAKE, update[..])) return false
+      nextSecret(self._suite.wide, &mut self._writing)
+    self._rekey = false
+    return self._writer.armWith(&self._suite, &self._writing)
+  }
+
+  /// Seal one record with the next `size` bytes of data.
+  pub fn write(self: &mut Self, data: &mut Gather, size: usize) -> bool {
+    if (self._suite.modern && (self._rekey || self._writer.count() >= REKEY) && !self.updateKeys(false)) return false
+      return self.seal(DATA, data, size)
+  }
+
+  /// Announce the end of the output.
+  pub fn close(self: &mut Self) -> bool { return self.emit(ALERT, "\x01\x00") }
+
+  /// End the connection for a reason that the peer gets to know, unless it
+  /// is the one who ended it.
+  pub fn fail(self: &mut Self, alert: Alert) {
+    self.alert = alert
+    self._stage = .Failed
+    if (alert != REFUSED) {
+      if (self._greeting != nullptr && self._suite.modern && self._writer.armed() && !self.g().retried) self.switchCipher()
+        var body: [2]u8 = { 2, alert }
+      _ = self.emit(ALERT, body[..])
+    }
+    self.settle()
+    cache.forget(self._context, &self._host)
+  }
+
+  // The handshake is over, one way or the other.
+  fn settle(self: &mut Self) {
+    unsafe { finishGreeting(self._greeting) }
+    self._greeting = nullptr
+    self._partial.release()
+  }
+
+  // Records.
+  /// Process the next record of `input`. Data goes to `dst` if there is room
+  /// for all of it, and otherwise stays in `held`. Nothing may be held before.
+  pub fn next(self: &mut Self, dst: &mut [u8]) -> Result<Step, Alert> {
+    if (self._closed) return .Ok(.Closed)
+      var have = self.input.len()
+    if (have < HEADER) return .Ok(.Need)
+      var header = Cursor.over(self.input.bytes())
+    var kind = @cast<u8>(header.number(1))
+    var major = header.number(1)
+    _ = header.number(1)
+    var size = header.number(2)
+    if (kind < CHANGE_CIPHER_SPEC || kind > DATA || major != 3) {
+      return .Err(self._stage == Stage.Hello ? PROTOCOL_VERSION : UNEXPECTED_MESSAGE)
+    }
+    if (size > (self._reader.armed() ? SEALED - HEADER : RECORD)) return .Err(RECORD_OVERFLOW)
+      if (have < HEADER + size) return .Ok(.Need)
+      var start = unsafe { self.input.ptr + self.input.from }
+    var body = unsafe { start + HEADER }
+    self.input.from += HEADER + size
+
+    if (!self._reader.armed()) return self.record(kind, body, size, false)
+      if (self._suite.modern && kind != DATA) {
+      // Only the look of a cipher change passes in the clear.
+      if (kind != CHANGE_CIPHER_SPEC || self._stage == Stage.Open) return .Err(UNEXPECTED_MESSAGE)
+        return self.record(kind, body, size, false)
+    }
+    // Small records are decrypted in place, so that messages seldom touch dst.
+    var direct = size > SMALL && dst.len + (self._suite.modern ? 17usize : 16usize) >= size
+    var target = direct ? dst.ptr : body
+    var last: u8 = 0
+    var length: usize = 0
+    unsafe {
+      match self._reader.unseal(start, size, target, &mut last) {
+        .Some(n) => { length = n },
+        .None => { return .Err(BAD_RECORD_MAC) },
+      }
+      if (length > RECORD + (self._suite.modern ? 1usize : 0usize)) return .Err(RECORD_OVERFLOW)
+        if (!self._suite.modern) {
+        if (length != 0) target[length - 1] = last
+          return self.record(kind, target, length, direct)
+      }
+      // The type is the last byte that is not zero.
+      if (length == 0) return .Err(UNEXPECTED_MESSAGE)
+        length--
+      while (last == 0 && length > 0) {
+        length--
+        last = target[length]
+      }
+    }
+    if (last < ALERT || last > DATA) return .Err(UNEXPECTED_MESSAGE)
+      return self.record(last, target, length, direct)
+  }
+
+  // Count a record that brought no data.
+  fn quiet(self: &mut Self, weight: usize) -> Result<Step, Alert> {
+    self._quiet += @cast<isize>(weight)
+    return self._quiet > QUIET ? .Err(UNEXPECTED_MESSAGE) : .Ok(.Again)
+  }
+
+  // One record in the clear.
+  fn record(self: &mut Self, kind: u8, body: *u8, size: usize, direct: bool) -> Result<Step, Alert> {
+    // Nothing may come between the parts of a handshake message.
+    if (kind != HANDSHAKE && !self._partial.isEmpty()) return .Err(UNEXPECTED_MESSAGE)
+      if (kind == DATA) {
+      if (self._stage != Stage.Open) return .Err(UNEXPECTED_MESSAGE)
+        if (size == 0) return self.quiet(1)
+        if (self._quiet > 0) self._quiet = 0
+        if (direct) return .Ok(.Data(size))
+        self._held = body
+      self._heldLen = size
+      return .Ok(.Again)
+    }
+    if (kind == HANDSHAKE) {
+      if (size == 0) return .Err(UNEXPECTED_MESSAGE)
+        _ = try self.messages(view(body, size))
+      return .Ok(.Again)
+    }
+    var fields = Cursor.over(view(body, size))
+    var first = fields.number(1)
+    if (kind == ALERT) {
+      var reason = @cast<u8>(fields.number(1))
+      if (!fields.ended()) return .Err(DECODE_ERROR)
+        if (first != 1 && first != 2) return .Err(ILLEGAL_PARAMETER)
+        if (reason == CLOSE_NOTIFY && self._stage == Stage.Open) {
+        self._closed = true
+        return .Ok(.Closed)
+      }
+      var known = self._stage != Stage.Hello
+      if (reason == USER_CANCELED || (first == 1 && reason != CLOSE_NOTIFY && !(known && self._suite.modern))) return self.quiet(WARNING)
+        return .Err(REFUSED)
+    }
+    if (first != 1 || !fields.ended()) return .Err(UNEXPECTED_MESSAGE)
+      if (self._stage == Stage.Switch12) return self.switchReader()
+      if (self._stage == Stage.Hello) self.g().switched = true
+      else if (!self._suite.modern) return .Err(UNEXPECTED_MESSAGE)
+      return self.quiet(1)
+  }
+
+  // The start of a handshake record, whose messages can be cut anywhere.
+  fn messages(self: &mut Self, data: &'static [u8]) -> Result<bool, Alert> {
+    var joined = !self._partial.isEmpty()
+    var rest = data
+    if (joined) {
+      self._partial.put(data)
+      if (self._partial.failed) return .Err(INTERNAL_ERROR)
+        rest = view(self._partial.bytes().ptr, self._partial.len())
+    }
+    while (rest.len != 0) {
+      var head = Cursor.over(rest)
+      var kind = @cast<u8>(head.number(1))
+      var size = head.number(3)
+      if (rest.len >= 4) {
+        var bulky = kind == CERTIFICATE || kind == KEY_EXCHANGE || kind == CERTIFICATE_REQUEST
+        if (size > (bulky ? LONG_MESSAGE : SHORT_MESSAGE)) return .Err(ILLEGAL_PARAMETER)
+      }
+      if (rest.len < 4 || rest.len - 4 < size) break
+        var whole = rest[..4 + size]
+      rest = rest[4 + size..]
+      _ = try self.message(kind, whole, Cursor.over(whole[4..]), rest.len == 0)
+    }
+    if (joined) self._partial.from = self._partial.to - rest.len
+      else if (rest.len != 0) self._partial.put(rest)
+      return self._partial.failed ? .Err(INTERNAL_ERROR) : .Ok(true)
+  }
+
+  // Messages. `last` says that no other message has begun, as it must be
+  // where keys change.
+  fn message(self: &mut Self, kind: u8, whole: &'static [u8], body: Cursor<'static>, last: bool) -> Result<bool, Alert> {
+    if (self._stage == Stage.Open) return self.later(kind, body, last)
+    // A server may ask for a renegotiation before it knows better.
+      if (kind == HELLO_REQUEST && whole.len == 4 && !self._suite.modern && self._stage != Stage.Hello) {
+      _ = try self.quiet(1)
+      return .Ok(true)
+    }
+    var wants = match self._stage {
+      .Hello => SERVER_HELLO,
+      .Extensions => ENCRYPTED_EXTENSIONS,
+      .Request => kind == CERTIFICATE_REQUEST ? CERTIFICATE_REQUEST : CERTIFICATE,
+      .Chain | .Chain12 => CERTIFICATE,
+      .Proof => CERTIFICATE_VERIFY,
+      .Finished | .Finished12 => FINISHED,
+      .Exchange12 => KEY_EXCHANGE,
+      .Request12 => kind == CERTIFICATE_REQUEST ? CERTIFICATE_REQUEST : HELLO_DONE,
+      .Done12 => HELLO_DONE,
+      .Ticket12 => NEW_TICKET,
+      _ => HELLO_REQUEST,
+    }
+    if (kind != wants || kind == HELLO_REQUEST) return .Err(UNEXPECTED_MESSAGE)
+      var g = self.g()
+    match self._stage {
+      .Hello => { return self.serverHello(whole, body, last) },
+      // These two are checked against the transcript before them.
+      .Proof => { return self.proof(whole, body) },
+      .Finished | .Finished12 => {
+        if (!last) return .Err(UNEXPECTED_MESSAGE)
+          var modern = self._stage == Stage.Finished
+        var expected: Secret = {}
+        if (modern) expected = verifyData(self._suite.wide, &g.serverSecret, &g.transcript)
+          else expected = self.verifyData12("server finished")
+          var size = modern ? self._suite.hashLength() : 12usize
+        if (whole.len != 4 + size) return .Err(DECODE_ERROR)
+          if (!equalSecret(whole[4..], expected[..size])) return .Err(DECRYPT_ERROR)
+          g.transcript.update(whole)
+        return modern ? self.finishModern() : self.finishOld()
+      },
+      _ => {},
+    }
+    g.transcript.update(whole)
+    if (g.logging) g.log.put(whole)
+      return match self._stage {
+      .Extensions => self.extensions(body, last),
+      .Request | .Chain | .Chain12 => kind == CERTIFICATE ? self.chain(body) : self.request(body),
+      .Exchange12 => self.exchange12(body),
+      .Request12 | .Done12 => kind == HELLO_DONE ? self.answer(body, last) : self.request(body),
+      _ => self.ticket12(body),
+    }
+  }
+
+  fn serverHello(self: &mut Self, whole: &'static [u8], body: Cursor<'static>, last: bool) -> Result<bool, Alert> {
+    var g = self.g()
+    var legacy = body.number(2)
+    var random = body.take(32)
+    var id = body.block(1)
+    var suiteId = body.number(2)
+    var compression = body.number(1)
+    var list = body.more() ? body.inner(2) : Cursor<'static>.over("")
+    if (!body.ended() || id.len > 32) return .Err(DECODE_ERROR)
+      if (legacy != 0x0303) return .Err(PROTOCOL_VERSION)
+      var retry = same(random, RETRY[..])
+
+    // The version decides which other extensions may be there.
+    var modern = retry
+    var scan = list
+    while (scan.more()) {
+      if (scan.number(2) == @cast<usize>(IDS[VERSIONS])) modern = true
+        _ = scan.block(2)
+    }
+    // A cookie is the only extension that comes unasked.
+    var offered = g.offered | (retry ? 1u32 << @cast<u32>(COOKIE) : 0u32)
+    var found = try Found.read(list, modern ? (retry ? IN_RETRY : IN_HELLO) : IN_OLD_HELLO, offered)
+    if (modern) {
+      if (!found.has(VERSIONS)) return .Err(MISSING_EXTENSION)
+        var version = found.get(VERSIONS)
+      if (version.number(2) != 0x0304 || !version.ended()) return .Err(ILLEGAL_PARAMETER)
+    } else if (g.retried || same(random[24..31], DOWNGRADE) && random[31] <= 1) return .Err(ILLEGAL_PARAMETER)
+
+      var suite = match suiteOf(suiteId) { .Some(s) => s, .None => { return .Err(ILLEGAL_PARAMETER) }, }
+    if (suite.modern != modern || compression != 0) return .Err(ILLEGAL_PARAMETER)
+      if (modern && (!same(id, g.id[..g.idLen]) || (g.retried && suite.id != self._suite.id))) return .Err(ILLEGAL_PARAMETER)
+      if (modern ? !last : g.switched) return .Err(UNEXPECTED_MESSAGE)
+      self._suite = suite
+    if (retry) return self.retry(whole, &found)
+      for (var i: usize = 0; i < 32; i++) g.peerRandom[i] = random[i]
+      if (!g.retried) {
+      g.transcript = Hash.new(suite.wide)
+      g.transcript.update(g.log.bytes())
+    }
+    g.transcript.update(whole)
+    if (modern) return self.agree(&found)
+      g.logging = unsafe { (*g.context).hasIdentity() }
+    if (g.logging) g.log.put(whole)
+      return self.hello12(id, &found)
+  }
+
+  // HelloRetryRequest: another key share, a cookie or both.
+  fn retry(self: &mut Self, whole: &[u8], found: &Found) -> Result<bool, Alert> {
+    var g = self.g()
+    if (g.retried) return .Err(UNEXPECTED_MESSAGE)
+      if (!found.has(SHARE) && !found.has(COOKIE)) return .Err(ILLEGAL_PARAMETER)
+      if (found.has(COOKIE)) {
+      var field = found.get(COOKIE)
+      var cookie = field.block(2)
+      if (!field.ended() || cookie.len == 0) return .Err(DECODE_ERROR)
+        g.cookie.put(cookie)
+    }
+    if (found.has(SHARE)) {
+      var field = found.get(SHARE)
+      var group = field.number(2)
+      if (!field.ended()) return .Err(DECODE_ERROR)
+        if (!exchange.supported(group) || group == @cast<usize>(g.share.group)) return .Err(ILLEGAL_PARAMETER)
+        if (!g.share.renew(@cast<u16>(group))) return .Err(INTERNAL_ERROR)
+    }
+    // A hash takes the place of the first hello.
+    var first = Hash.new(self._suite.wide)
+    first.update(g.log.bytes())
+    var digest = first.now()
+    var size = self._suite.hashLength()
+    var head: [4]u8 = { 254, 0, 0, @cast<u8>(size) }
+    g.transcript = Hash.new(self._suite.wide)
+    g.transcript.update(head[..])
+    g.transcript.update(digest[..size])
+    g.transcript.update(whole)
+    g.retried = true
+    // A ticket of TLS 1.2 stays, because the second hello must repeat it.
+    if (g.session != nullptr && unsafe { (*g.session).modern && self.foreign(&*g.session) }) {
+      unsafe { Session.release(g.session) }
+      g.session = nullptr
+    }
+    g.log.clear()
+    self.switchCipher()
+    if (!self.hello()) return .Err(INTERNAL_ERROR)
+      g.transcript.update(g.log.bytes())
+    return .Ok(true)
+  }
+
+  // Only a session of TLS 1.3 with the same hash fits the suite.
+  fn foreign(self: &Self, s: &Session) -> bool {
+    return !s.modern || match suiteOf(@cast<usize>(s.suite)) { .Some(old) => old.wide != self._suite.wide, .None => true, }
+  }
+
+  // The rest of the ServerHello of TLS 1.3.
+  fn agree(self: &mut Self, found: &Found) -> Result<bool, Alert> {
+    var g = self.g()
+    var wide = self._suite.wide
+    var size = self._suite.hashLength()
+    if (!found.has(SHARE)) return .Err(MISSING_EXTENSION)
+      var field = found.get(SHARE)
+    var group = field.number(2)
+    var point = field.block(2)
+    if (!field.ended()) return .Err(DECODE_ERROR)
+      if (found.has(PSK)) {
+      var choice = found.get(PSK)
+      var index = choice.number(2)
+      if (!choice.ended()) return .Err(DECODE_ERROR)
+        if (index != 0 || g.session == nullptr || unsafe { self.foreign(&*g.session) }) return .Err(ILLEGAL_PARAMETER)
+        self.resume()
+    } else {
+      var nothing: Secret = {}
+      extract(wide, "", nothing[..size], &mut g.secret)
+    }
+    var shared: Secret = {}
+    var length = group == @cast<usize>(g.share.group) ? g.share.agree(point, &mut shared) : 0usize
+    if (length == 0) return .Err(ILLEGAL_PARAMETER)
+      advance(wide, &mut g.secret, shared[..length])
+    wipe(shared[..])
+    g.share.release()
+    var schedule = Mac.new()
+    schedule.set(wide, g.secret[..size])
+    var hash = g.transcript.now()
+    schedule.derive("c hs traffic", &hash, &mut g.clientSecret)
+    schedule.derive("s hs traffic", &hash, &mut g.serverSecret)
+    if (!self._reader.armWith(&self._suite, &g.serverSecret) || !self._writer.armWith(&self._suite, &g.clientSecret)) {
+      return .Err(INTERNAL_ERROR)
+    }
+    self._stage = .Extensions
+    return .Ok(true)
+  }
+
+  // The server continues the offered session.
+  fn resume(self: &mut Self) {
+    var s = unsafe { &*self.g().session }
+    self.resumed = true
+    self.leaf = s.leaf
+    self._from = s.from
+    self._until = s.until
+  }
+
+  // The server can say that it used the name.
+  fn named(self: &Self, found: &Found) -> Result<bool, Alert> {
+    return !found.has(NAME) || found.get(NAME).ended() ? .Ok(true) : .Err(DECODE_ERROR)
+  }
+
+  // ALPN. The answer names one of the protocols that were offered.
+  fn select(self: &mut Self, found: &Found) -> Result<bool, Alert> {
+    if (!found.has(PROTOCOLS)) return .Ok(true)
+      var g = self.g()
+    var field = found.get(PROTOCOLS)
+    var list = field.inner(2)
+    var name = list.block(1)
+    if (!field.ended() || !list.ended() || name.len == 0) return .Err(DECODE_ERROR)
+      var offered = Cursor.over(view(&g.protocols[0], g.protocolsLen))
+    while (offered.more()) {
+      if (!same(offered.block(1), name)) continue
+        for (var i: usize = 0; i < name.len; i++) self.protocol[i] = name[i]
+        self.protocolLen = name.len
+      return .Ok(true)
+    }
+    return .Err(ILLEGAL_PARAMETER)
+  }
+
+  fn extensions(self: &mut Self, body: Cursor<'static>, last: bool) -> Result<bool, Alert> {
+    var list = body.inner(2)
+    if (!body.ended()) return .Err(DECODE_ERROR)
+      var found = try Found.read(list, IN_ENCRYPTED, self.g().offered)
+    _ = try self.named(&found)
+    _ = try self.select(&found)
+    self._stage = self.resumed ? .Finished : .Request
+    return .Ok(true)
+  }
+
+  // CertificateRequest of both versions.
+  fn request(self: &mut Self, body: Cursor<'static>) -> Result<bool, Alert> {
+    var g = self.g()
+    var modern = self._suite.modern
+    var schemes: Cursor<'static> = {}
+    if (modern) {
+      var context = body.block(1)
+      var list = body.inner(2)
+      if (!body.ended() || context.len != 0) return .Err(DECODE_ERROR)
+        var found = try Found.read(list, IN_REQUEST, ANY)
+      if (!found.has(SCHEMES)) return .Err(MISSING_EXTENSION)
+        schemes = found.get(SCHEMES)
+    } else {
+      if (body.block(1).len == 0) return .Err(DECODE_ERROR)
+        schemes = body
+      _ = body.block(2)
+      _ = body.block(2)
+      if (!body.ended()) return .Err(DECODE_ERROR)
+    }
+    var list = schemes.block(2)
+    if ((modern && !schemes.ended()) || list.len == 0 || list.len % 2 != 0) return .Err(DECODE_ERROR)
+      g.asked = true
+    g.scheme = unsafe { (*g.context).choose(list, modern) }
+    self._stage = modern ? .Chain : .Done12
+    return .Ok(true)
+  }
+
+  // Certificate of both versions. A chain that was verified for this host
+  // within the life of the context is not checked again.
+  fn chain(self: &mut Self, body: Cursor<'static>) -> Result<bool, Alert> {
+    var g = self.g()
+    var modern = self._suite.modern
+    if (modern && body.block(1).len != 0) return .Err(ILLEGAL_PARAMETER)
+      var certs = body.block(3)
+    if (!body.ended() || certs.len == 0) return .Err(DECODE_ERROR)
+      var list = Cursor.over(certs)
+    var print = Hash.new(false)
+    while (list.more()) {
+      var head = list
+      var der = list.block(3)
+      if (der.len == 0) return .Err(DECODE_ERROR)
+        print.update(head.take(3))
+      print.update(der)
+      // None of the extensions that belong here was offered.
+      if (modern) _ = try Found.read(list.inner(2), 0, g.offered)
+    }
+    if (!list.ended()) return .Err(DECODE_ERROR)
+      var digest = print.now()
+    var key: [32]u8 = {}
+    for (var i: usize = 0; i < 32; i++) key[i] = digest[i]
+
+      var peer = cache.findPeer(self._context, &self._host, &key)
+    if (peer != nullptr && !unsafe { (*peer).current() }) {
+      unsafe { Peer.release(peer) }
+      peer = nullptr
+    }
+    if (peer == nullptr) {
+      match trust.verify(unsafe { &*g.context }, certs, modern, &g.name[0], g.nameLen, g.numeric) {
+        .Ok(p) => { peer = p },
+        .Err(alert) => {
+          self.untrusted = true
+          return .Err(alert)
+        },
+      }
+      unsafe { (*peer).chain = key }
+      if (self._context != 0) cache.putPeer(self._context, &self._host, peer)
+    }
+    g.peer = peer
+    unsafe {
+      self.leaf = (*peer).leaf
+      self._from = (*peer).from
+      self._until = (*peer).until
+      if (!modern && !(*peer).fits(self._suite.rsa)) return .Err(ILLEGAL_PARAMETER)
+    }
+    self._stage = modern ? .Proof : .Exchange12
+    return .Ok(true)
+  }
+
+  // CertificateVerify of TLS 1.3, which proves the certificate for this handshake.
+  fn proof(self: &mut Self, whole: &[u8], body: Cursor<'static>) -> Result<bool, Alert> {
+    var g = self.g()
+    var scheme = body.number(2)
+    var signature = body.block(2)
+    if (!body.ended()) return .Err(DECODE_ERROR)
+      var text: [146]u8 = {}
+    var n = signedText(&mut text, "TLS 1.3, server CertificateVerify", &g.transcript)
+    _ = try unsafe { (*g.peer).check(scheme, true, text[..n], signature) }
+    g.transcript.update(whole)
+    self._stage = .Finished
+    return .Ok(true)
+  }
+
+  // The server is verified. Answer it and change to the keys for data.
+  fn finishModern(self: &mut Self) -> Result<bool, Alert> {
+    var g = self.g()
+    var wide = self._suite.wide
+    var size = self._suite.hashLength()
+    var nothing: Secret = {}
+    advance(wide, &mut g.secret, nothing[..size])
+    var master = Mac.new()
+    master.set(wide, g.secret[..size])
+    var hash = g.transcript.now()
+    master.derive("c ap traffic", &hash, &mut self._writing)
+    master.derive("s ap traffic", &hash, &mut self._reading)
+    if (!g.retried) self.switchCipher()
+
+      if (g.asked) {
+      g.log.clear()
+      var out = &mut g.log
+      out.putNumber(@cast<usize>(CERTIFICATE), 1)
+      var mark = out.open(3)
+      out.putNumber(0, 1)
+      var list = out.open(3)
+      if (g.scheme != 0 && !unsafe { (*g.context).putChain(out, true) }) return .Err(INTERNAL_ERROR)
+        out.close(list, 3)
+      out.close(mark, 3)
+      if (out.failed) return .Err(INTERNAL_ERROR)
+        g.transcript.update(out.bytes())
+      if (g.scheme != 0) {
+        var text: [146]u8 = {}
+        var n = signedText(&mut text, "TLS 1.3, client CertificateVerify", &g.transcript)
+        var from = out.len()
+        out.putNumber(@cast<usize>(CERTIFICATE_VERIFY), 1)
+        mark = out.open(3)
+        out.putNumber(@cast<usize>(g.scheme), 2)
+        if (!unsafe { (*g.context).sign(g.scheme, text[..n], out) }) return .Err(INTERNAL_ERROR)
+          out.close(mark, 3)
+        g.transcript.update(out.bytes()[from..])
+      }
+      if (!self.emit(HANDSHAKE, out.bytes())) return .Err(INTERNAL_ERROR)
+    }
+    var proof = verifyData(wide, &g.clientSecret, &g.transcript)
+    var message: [52]u8 = { FINISHED, 0, 0, @cast<u8>(size) }
+    for (var i: usize = 0; i < size; i++) message[4 + i] = proof[i]
+      if (!self.emit(HANDSHAKE, message[..4 + size])) return .Err(INTERNAL_ERROR)
+      if (self._context != 0) {
+      g.transcript.update(message[..4 + size])
+      hash = g.transcript.now()
+      master.derive("res master", &hash, &mut self._resumption)
+    }
+    if (!self._reader.armWith(&self._suite, &self._reading) || !self._writer.armWith(&self._suite, &self._writing)) {
+      return .Err(INTERNAL_ERROR)
+    }
+    self.open()
+    return .Ok(true)
+  }
+
+  fn open(self: &mut Self) {
+    self.settle()
+    self._stage = .Open
+    self._quiet = 0
+  }
+
+  // TLS 1.2.
+  fn hello12(self: &mut Self, id: &[u8], found: &Found) -> Result<bool, Alert> {
+    var g = self.g()
+    // Without these two an attacker could join two connections into one.
+    if (!found.has(MASTER) || !found.has(RENEGOTIATION)) return .Err(HANDSHAKE_FAILURE)
+      if (!found.get(MASTER).ended()) return .Err(DECODE_ERROR)
+      var renegotiation = found.get(RENEGOTIATION)
+    if (renegotiation.number(1) != 0 || !renegotiation.ended()) return .Err(HANDSHAKE_FAILURE)
+      if (found.has(POINTS)) {
+      var field = found.get(POINTS)
+      var formats = field.inner(1)
+      if (!field.ended()) return .Err(DECODE_ERROR)
+        var plain = false
+      while (formats.more()) if (formats.number(1) == 0) plain = true
+        if (!plain) return .Err(ILLEGAL_PARAMETER)
+    }
+    if (found.has(TICKET)) {
+      if (!found.get(TICKET).ended()) return .Err(DECODE_ERROR)
+        g.ticketComing = true
+    }
+    _ = try self.named(found)
+    _ = try self.select(found)
+    if (!same(id, g.id[..g.idLen])) {
+      if (self._context != 0 && id.len != 0) {
+        // The server may keep the session itself. A ticket takes its place.
+        g.made = Session.make("")
+        if (g.made != nullptr) unsafe {
+          for (var i: usize = 0; i < id.len; i++) (*g.made).id[i] = id[i]
+            (*g.made).idLen = id.len
+          (*g.made).lifeMs = @cast<u64>(WEEK) * 1000
+        }
+      }
+      self._stage = .Chain12
+      return .Ok(true)
+    }
+    // Only a server that knows the session can name it.
+    if (g.session == nullptr) return .Err(ILLEGAL_PARAMETER)
+      var s = unsafe { &*g.session }
+    if (s.modern || s.suite != self._suite.id) return .Err(ILLEGAL_PARAMETER)
+      self.resume()
+    g.secret = s.secret
+    if (!self.expand12()) return .Err(INTERNAL_ERROR)
+      self._stage = g.ticketComing ? .Ticket12 : .Switch12
+    return .Ok(true)
+  }
+
+  // Keep the key of the server until it changes to it, and leave that of the
+  // client in clientSecret.
+  fn expand12(self: &mut Self) -> bool {
+    var g = self.g()
+    var master = Mac.new()
+    master.set(self._suite.wide, g.secret[..48])
+    var block: [88]u8 = {}
+    var key = self._suite.keyLength()
+    var salt = self._suite.saltLength()
+    master.prf("key expansion", g.peerRandom[..], g.random[..], block[..2 * (key + salt)])
+    for (var i: usize = 0; i < key; i++) {
+      g.clientSecret[i] = block[i]
+      g.key[i] = block[key + i]
+    }
+    for (var i: usize = 0; i < salt; i++) {
+      g.clientSecret[key + i] = block[2 * key + i]
+      g.salt[i] = block[2 * key + salt + i]
+    }
+    wipe(block[..])
+    return true
+  }
+
+  fn verifyData12(self: &Self, label: str) -> Secret {
+    var g = self.g()
+    var master = Mac.new()
+    master.set(self._suite.wide, g.secret[..48])
+    var hash = g.transcript.now()
+    var out: Secret = {}
+    master.prf(label, hash[..self._suite.hashLength()], "", out[..12])
+    return out
+  }
+
+  fn exchange12(self: &mut Self, body: Cursor<'static>) -> Result<bool, Alert> {
+    var g = self.g()
+    // The random bytes of both, four of a header and the longest key.
+    var proven: [68 + exchange.POINT]u8 = {}
+    for (var i: usize = 0; i < 32; i++) {
+      proven[i] = g.random[i]
+      proven[32 + i] = g.peerRandom[i]
+    }
+    var head = body
+    var curve = body.number(1)
+    var group = body.number(2)
+    var point = body.block(1)
+    var scheme = body.number(2)
+    var signature = body.block(2)
+    if (!body.ended() || point.len == 0) return .Err(DECODE_ERROR)
+      if (curve != 3 || !exchange.supported(group) || point.len > exchange.POINT) return .Err(ILLEGAL_PARAMETER)
+      var params = head.take(4 + point.len)
+    for (var i: usize = 0; i < params.len; i++) proven[64 + i] = params[i]
+      _ = try unsafe { (*g.peer).check(scheme, false, proven[..64 + params.len], signature) }
+    for (var i: usize = 0; i < point.len; i++) g.point[i] = point[i]
+      g.pointLen = point.len
+    if (group != @cast<usize>(g.share.group) && !g.share.renew(@cast<u16>(group))) return .Err(INTERNAL_ERROR)
+      self._stage = .Request12
+    return .Ok(true)
+  }
+
+  // Append a message to the log of a TLS 1.2 handshake, hash and send it.
+  fn say(self: &mut Self, from: usize) -> bool {
+    var g = self.g()
+    if (g.log.failed) return false
+      var message = view(g.log.bytes().ptr, g.log.len())[from..]
+    g.transcript.update(message)
+    return self.emit(HANDSHAKE, message)
+  }
+
+  // ServerHelloDone. The answer goes up to the Finished message.
+  fn answer(self: &mut Self, body: Cursor<'static>, last: bool) -> Result<bool, Alert> {
+    if (!body.ended()) return .Err(DECODE_ERROR)
+      if (!last) return .Err(UNEXPECTED_MESSAGE)
+      var g = self.g()
+    var out = &mut g.log
+    if (g.asked) {
+      var from = out.len()
+      out.putNumber(@cast<usize>(CERTIFICATE), 1)
+      var mark = out.open(3)
+      var list = out.open(3)
+      if (g.scheme != 0 && !unsafe { (*g.context).putChain(out, false) }) return .Err(INTERNAL_ERROR)
+        out.close(list, 3)
+      out.close(mark, 3)
+      if (!self.say(from)) return .Err(INTERNAL_ERROR)
+    }
+    var from = out.len()
+    out.putNumber(CLIENT_KEY_EXCHANGE, 1)
+    var mark = out.open(3)
+    out.putBlock(g.share.point(), 1)
+    out.close(mark, 3)
+    if (!self.say(from)) return .Err(INTERNAL_ERROR)
+
+      var shared: Secret = {}
+    var length = g.share.agree(g.point[..g.pointLen], &mut shared)
+    if (length == 0) return .Err(ILLEGAL_PARAMETER)
+      g.share.release()
+    var hash = g.transcript.now()
+    var secret = Mac.new()
+    secret.set(self._suite.wide, shared[..length])
+    wipe(shared[..])
+    secret.prf("extended master secret", hash[..self._suite.hashLength()], "", g.secret[..])
+    if (g.scheme != 0) {
+      // This signature covers the messages themselves and not their hash.
+      from = out.len()
+      var all = Buffer.new()
+      all.put(out.bytes())
+      out.putNumber(@cast<usize>(CERTIFICATE_VERIFY), 1)
+      mark = out.open(3)
+      out.putNumber(@cast<usize>(g.scheme), 2)
+      if (all.failed || !unsafe { (*g.context).sign(g.scheme, all.bytes(), out) }) return .Err(INTERNAL_ERROR)
+        out.close(mark, 3)
+      if (!self.say(from)) return .Err(INTERNAL_ERROR)
+    }
+    if (!self.expand12() || !self.conclude12()) return .Err(INTERNAL_ERROR)
+      self._stage = g.ticketComing ? .Ticket12 : .Switch12
+    return .Ok(true)
+  }
+
+  // ChangeCipherSpec and Finished of the client.
+  fn conclude12(self: &mut Self) -> bool {
+    var g = self.g()
+    var key = self._suite.keyLength()
+    self.switchCipher()
+    if (!self._writer.arm(&self._suite, g.clientSecret[..key], g.clientSecret[key..key + self._suite.saltLength()])) return false
+      var proof = self.verifyData12("client finished")
+    var message: [16]u8 = { FINISHED, 0, 0, 12 }
+    for (var i: usize = 0; i < 12; i++) message[4 + i] = proof[i]
+      g.transcript.update(message[..])
+    return self.emit(HANDSHAKE, message[..])
+  }
+
+  fn ticket12(self: &mut Self, body: Cursor<'static>) -> Result<bool, Alert> {
+    var g = self.g()
+    var life = body.number(4)
+    var ticket = body.block(2)
+    if (!body.ended()) return .Err(DECODE_ERROR)
+      if (ticket.len != 0 && ticket.len <= LONG_TICKET) {
+      unsafe { Session.release(g.made) }
+      g.made = Session.make(ticket)
+      // Zero leaves the lifetime open.
+      if (g.made != nullptr) unsafe { (*g.made).lifeMs = @cast<u64>(life == 0 || life > WEEK ? WEEK : life) * 1000 }
+    }
+    self._stage = .Switch12
+    return .Ok(true)
+  }
+
+  fn switchReader(self: &mut Self) -> Result<Step, Alert> {
+    var g = self.g()
+    if (!self._reader.arm(&self._suite, g.key[..self._suite.keyLength()], g.salt[..self._suite.saltLength()])) return .Err(INTERNAL_ERROR)
+      self._stage = .Finished12
+    return .Ok(.Again)
+  }
+
+  fn finishOld(self: &mut Self) -> Result<bool, Alert> {
+    if (self.resumed && !self.conclude12()) return .Err(INTERNAL_ERROR)
+      var g = self.g()
+    if (self._context != 0) {
+      var s = g.made
+      g.made = nullptr
+      if (s != nullptr) self.keep(s, &g.secret)
+    }
+    self.open()
+    return .Ok(true)
+  }
+
+  // Fill in what all sessions have, and store it.
+  fn keep(self: &mut Self, s: *Session, secret: &Secret) {
+    unsafe {
+      (*s).modern = self._suite.modern
+      (*s).suite = self._suite.id
+      (*s).secret = *secret
+      (*s).bornMs = os.monotonicNowMs()
+      (*s).leaf = self.leaf
+      (*s).from = self._from
+      (*s).until = self._until
+    }
+    cache.putSession(self._context, &self._host, s)
+  }
+
+  // After the handshake.
+  fn later(self: &mut Self, kind: u8, body: Cursor<'static>, last: bool) -> Result<bool, Alert> {
+    _ = try self.quiet(1)
+    if (!self._suite.modern) {
+      if (kind != HELLO_REQUEST || !body.ended()) return .Err(UNEXPECTED_MESSAGE)
+        var refusal: [2]u8 = { 1, NO_RENEGOTIATION }
+      if (!self.emit(ALERT, refusal[..])) return .Err(INTERNAL_ERROR)
+        _ = try self.quiet(WARNING)
+      return .Ok(true)
+    }
+    if (kind == NEW_TICKET) return self.ticket(body)
+      if (kind != KEY_UPDATE) return .Err(UNEXPECTED_MESSAGE)
+      var wish = body.number(1)
+    if (!body.ended()) return .Err(DECODE_ERROR)
+      if (wish > 1) return .Err(ILLEGAL_PARAMETER)
+      if (!last) return .Err(UNEXPECTED_MESSAGE)
+      nextSecret(self._suite.wide, &mut self._reading)
+    if (!self._reader.armWith(&self._suite, &self._reading)) return .Err(INTERNAL_ERROR)
+    // One answer is enough for all requests before the next data.
+      if (wish == 1) self._rekey = true
+      return .Ok(true)
+  }
+
+  fn ticket(self: &mut Self, body: Cursor<'static>) -> Result<bool, Alert> {
+    var life = body.number(4)
+    var add = body.number(4)
+    var nonce = body.block(1)
+    var ticket = body.block(2)
+    var list = body.inner(2)
+    if (!body.ended() || ticket.len == 0) return .Err(DECODE_ERROR)
+      _ = try Found.read(list, IN_TICKET, ANY)
+    if (life == 0 || self._context == 0 || ticket.len > LONG_TICKET) return .Ok(true)
+      var s = Session.make(ticket)
+    if (s == nullptr) return .Ok(true)
+      var size = self._suite.hashLength()
+    var secret: Secret = {}
+    var master = Mac.new()
+    master.set(self._suite.wide, self._resumption[..size])
+    master.expand("resumption", nonce, secret[..size])
+    unsafe {
+      (*s).lifeMs = @cast<u64>(life > WEEK ? WEEK : life) * 1000
+      (*s).ageAdd = @cast<u32>(add)
+    }
+    self.keep(s, &secret)
+    wipe(secret[..])
+    return .Ok(true)
+  }
+}
+
+static if (Build.isTest) {
+  /// Many key updates, whose answers are not taken for a flood.
+  pub fn updateOften(e: &mut Engine, count: usize, both: bool) {
+    for (var i: usize = 0; i < count; i++) _ = e.updateKeys(both)
+      if (both) e._quiet -= @cast<isize>(count)
+  }
+}

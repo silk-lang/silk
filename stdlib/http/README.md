@@ -1,6 +1,6 @@
 # HTTP and WebSocket
 
-Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.silk) module uses the [TLS client](../tls/mod.silk) and requires OpenSSL 3 with `-lssl -lcrypto`.
+Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.silk) module uses the [TLS client](../tls/mod.silk) and requires the libcrypto of OpenSSL 3 with `-lcrypto`.
 
 To answer requests, see [Server](#server). For multiplexed streams and uploads on the client side, see [HTTP/2 and HPACK](HTTP2.md).
 
@@ -106,7 +106,7 @@ fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
 - A response that arrived in time is delivered even if you call `next` after its timeout. A failed connection attempt fails only a request that was submitted before the attempt began.
 - A `Multi` belongs to one thread at a time. Use one for each thread to spread the load.
 
-For HTTPS, link OpenSSL 3 with `-lssl -lcrypto` and open the client with a function. Everything else stays the same.
+For HTTPS, link the libcrypto of OpenSSL 3 with `-lcrypto` and open the client with a function. Everything else stays the same.
 
 ```silk
 import std.http { HttpError }
@@ -277,7 +277,7 @@ The same handler answers HTTP/2 requests. `request.header("Host")` finds the aut
 ```silk
 import std.http.serve { Handler, Server, Stop }
 import std.http.serve_tls { SecureServer }
-import std.tls as tls
+import std.tls.server as tls
 
 fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool {
   var identity = match tls.Server.fromPemFiles("chain.pem", "key.pem") {
@@ -302,7 +302,7 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 ### Buffered client
 
-Use [std.http.websocket_client](websocket_client.silk) to connect a blocking client. `connect` accepts `ws://` addresses. With OpenSSL 3 and `-lssl -lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
+Use [std.http.websocket_client](websocket_client.silk) to connect a blocking client. `connect` accepts `ws://` addresses. With the libcrypto of OpenSSL 3 and `-lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
 
 ```silk
 import std.http.websocket_client as ws { Buffers, Opcode }
