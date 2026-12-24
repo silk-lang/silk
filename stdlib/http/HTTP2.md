@@ -150,7 +150,7 @@ A reader or writer that does not wait reports `IoError.WouldBlock` or `TimedOut`
 Exceeding these limits returns `Http2Error.Limit`. A session then sends GOAWAY with ENHANCE_YOUR_CALM. `Connection` users should close the transport.
 
 - **Aborted streams.** A server accepts 1,000 streams that the client cancels or that are rejected for errors, then 100 more per second. Each stream that runs to completion restores one. A proxy therefore stays within the limit however busy it is, as long as it completes at least as many streams as it cancels. Call `limitResets(burst, perSecond)` to choose other values.
-- **Frames without work.** Both roles accept 10,000 frames that carry no part of a message, then 1,000 per second. This covers PING, SETTINGS, PRIORITY, WINDOW_UPDATE, unknown types, empty DATA and header fragments, and frames for closed streams. Each header section, each DATA frame with content and each sent DATA frame restores four, except sent frames that the peer's window cuts below 64 bytes. A sent frame also restores one for each KiB, so a peer can return credit in small steps.
+- **Frames without work.** Both roles accept 10,000 frames that carry no part of a message, then 1,000 per second. This covers PING, SETTINGS, PRIORITY, WINDOW_UPDATE, unknown types, empty DATA and header fragments, and frames for closed streams. Each header section, each DATA frame with content and each sent DATA frame restores four, except sent frames that the peer's window cuts below 64 bytes. A WINDOW_UPDATE of 1 KiB or more is free as long as the peer returns no more credit than it was sent DATA, so it can return credit in small steps and late.
 - **Header sections.** A section can span 256 frames within the size limits above.
 
 ## One-shot responses and limits
