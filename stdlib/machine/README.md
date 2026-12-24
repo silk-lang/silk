@@ -239,3 +239,9 @@ var order = CHECKOUT.startAt(a, { .total = old.context.total }, .Cart)
 ```
 
 `store.peek(bytes)` tells the machine and version without the types. `actor.snapshot(a)` and `machine.resume(a, &snapshot)` do the same without bytes.
+
+## Cost
+
+A chart is a table the compiler fills in, so nothing is built at run time. An event looks at the active states and their parents only, however many states the chart has, and allocates nothing unless a queue or the timers have to grow. A transition between two plain states next to each other takes the short way, about 20 ns.
+
+Setting and firing a timer costs more with the logarithm of how many there are. Actors at rest cost nothing: the tree knows which one has the next timer.
