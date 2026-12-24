@@ -102,6 +102,24 @@ Keep the opening `(` of a call or `[` of an index on the receiver's line.
 Put a multiplication sign at the end of the preceding line because a
 leading `*` starts a dereference.
 
+### Operators on structs
+
+A struct with an `add` method also works with `+`. The names are `add`, `sub`, `mul`, `div` and `neg`, and `scale` for a product with a number.
+
+```silk
+struct Vec2 { x: f32, y: f32 }
+impl Vec2 {
+  fn add(self: Self, b: Vec2) -> Vec2 { return { self.x + b.x, self.y + b.y } }
+  fn scale(self: Self, n: f32) -> Vec2 { return { self.x * n, self.y * n } }
+}
+
+fn moved(at: Vec2, speed: Vec2, seconds: f32) -> Vec2 {
+  return at + speed * seconds
+}
+```
+
+`at += speed * seconds` works too. The method must take `self` by value or as `&Self`.
+
 ### Program entry
 
 In addition to a plain integer exit status, `main` can return a `Result` or a lazy `Effect`. You can also write a fallible `effect fn main`. Provide all required services inside the program. The compiler rejects unresolved requirements at the entry point.
