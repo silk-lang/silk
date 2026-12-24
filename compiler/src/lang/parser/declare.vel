@@ -1,0 +1,232 @@
+//! Parses the top-level declarations of a `vel` module, each after the ones it names.
+//!
+//! `DeclOrder` knows which declarations a declaration names. Types and interfaces may refer to
+//! each other behind pointers, references and `dyn`; the name of one is then declared ahead of its
+//! definition. A type that contains one whose definition is not there yet waits for it.
+import c.embed { EmbedPool }
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import lang.decl_order { DeclClass, DeclOrder, DeclState, NO_LEVEL, PendingBounds, PendingDyn, PendingMarker }
+import lang.diag { DiagCode }
+import lang.parser.core as C
+import lang.parser.expr_primary as EP
+import lang.parser.interfaces as PIface
+import lang.parser.types { DeclSession, Parser, vecTruncate }
+import lang.parser.typespec as TSpec
+import lang.token_stream { StreamPosition }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+
+pub struct Declarer<'a> {
+  pub p: &'a mut Parser,
+  pub session: &'a mut DeclSession,
+  pub chunkPool: &'a ChunkPool,
+  pub embedPool: &'a EmbedPool,
+  pub idents: &'a IdentTable,
+}
+
+impl<'a> Declarer<'a> {
+  /// Parses every top-level declaration left in the module.
+  pub fn parseModule(self: &mut Self) -> Result<bool, AllocError> {
+    const start = match self.p.stream.nextRawPos(self.chunkPool) {
+      .Some(pos) => pos,
+      .None => { return .Ok(false) },
+    }
+    const order = try DeclOrder.build(self.p.alloc, self.p.stream.chunkIds.asSlice(), start, self.chunkPool, self.idents)
+    _ = replace(&mut self.session.declOrder, order)
+    const count = @cast<u32>(self.session.declOrder.units.len())
+    // The branches taken decide which declarations there are. They are added behind the others.
+    for (var u = 0u32; @cast<usize>(u) < self.session.declOrder.units.len(); u++) {
+      if (self.session.declOrder.unit(u).class == DeclClass.Conditional) { try self.declareUnit(u) }
+    }
+    try self.parseRange(0, count)
+    // What is left contains itself. Parse it with the error.
+    for (var u = 0u32; @cast<usize>(u) < self.session.declOrder.units.len(); u++) {
+      if (self.session.declOrder.unit(u).state != DeclState.Done) { try self.parseUnit(u) }
+    }
+
+    self.session.declOrder.isActive = false
+    try C.settleMarkers(self.session)
+    const markers = replace(&mut self.session.declOrder.pendingMarkers, Vec<PendingMarker>.new(self.p.alloc))
+    for (var i: usize = 0; i < markers.len(); i++) {
+      const m = *markers.at(i)
+      if (m.isSend && !self.session.types.isSend(m.ty)) { try C.emitDiag(self.p, DiagCode.TypeNotSend, m.span) }
+      if (!m.isSend && !self.session.types.isSync(m.ty)) { try C.emitDiag(self.p, DiagCode.TypeNotSync, m.span) }
+    }
+    const bounds = replace(&mut self.session.declOrder.pendingBounds, Vec<PendingBounds>.new(self.p.alloc))
+    for (var i: usize = 0; i < bounds.len(); i++) {
+      const b = bounds.at(i)
+      try C.checkGenericBounds(self.p, b.templateIdx, b.argTypes.asSlice(), b.span, self.session)
+    }
+    const dyns = replace(&mut self.session.declOrder.pendingDyns, Vec<PendingDyn>.new(self.p.alloc))
+    for (var i: usize = 0; i < dyns.len(); i++) {
+      const d = *dyns.at(i)
+      if (!self.session.interfaces.interfaces.at(@cast<usize>(d.ifaceIdx)).isObjectSafe) {
+        try C.emitDiag(self.p, DiagCode.InterfaceNotObjectSafe, d.span)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn parseRange(self: &mut Self, lo: u32, hi: u32) -> Result<bool, AllocError> {
+    for (var u = lo; u < hi; u++) {
+      const unit = *self.session.declOrder.unit(u)
+      if (unit.class == DeclClass.Conditional) {
+        try self.parseRange(unit.childStart, unit.childEnd)
+      } else { try self.declareUnit(u) }
+    }
+    return .Ok(true)
+  }
+
+  /// Parses `u` after the units it names. It has to wait if one of them needs a unit that is being
+  /// declared, or if it contains a type without a definition. Once nothing is being declared it can
+  /// only wait for itself.
+  fn declareUnit(self: &mut Self, u: u32) -> Result<bool, AllocError> {
+    if (!self.session.declOrder.start(u)) { return .Ok(false) }
+    const depth = self.session.declOrder.unit(u).depth
+    const class = self.session.declOrder.unit(u).class
+    const used = try self.declareNames(u, false, false)
+    const evaluates = self.session.declOrder.evaluates(u, used.asSlice())
+    var level = self.session.declOrder.blockLevel(u, used.asSlice(), evaluates)
+    const reached = try self.closeOver(u, used.asSlice(), evaluates)
+    if (reached < level) { level = reached }
+    if (level < depth) {
+      self.session.declOrder.stop(u, .Waiting, level)
+    } else if (class == DeclClass.Conditional) {
+      try self.enterConditional(u)
+      self.session.declOrder.stop(u, .Done, NO_LEVEL)
+    } else if (class == DeclClass.Record || class == DeclClass.Enum) {
+      self.session.declOrder.mayWait = true
+      const isParsed = try self.parseUnit(u)
+      self.session.declOrder.mayWait = false
+      if (isParsed) { self.session.declOrder.stop(u, .Done, NO_LEVEL) } else {
+        // It waits for one of the types among `used`, as an interface always does.
+        self.session.declOrder.stop(u, .Waiting, self.session.declOrder.typeLevel(u, used.asSlice()))
+      }
+    } else {
+      try self.parseUnit(u)
+      self.session.declOrder.stop(u, .Done, NO_LEVEL)
+    }
+    return .Ok(true)
+  }
+
+  /// Evaluates the condition of the `static if` `u` and makes the declarations of the branch taken
+  /// units of their own.
+  fn enterConditional(self: &mut Self, u: u32) -> Result<bool, AllocError> {
+    const start = self.session.declOrder.unit(u).start
+    self.p.stream.seekRaw(self.session.declOrder.posOf(start))
+    var depth = 0u32
+    try EP.enterVelStaticIfBranch(self.p, &mut depth, self.session, self.chunkPool, self.embedPool, self.idents)
+    if (depth > 0) {
+      if let .Some(body) = self.p.stream.nextRawPos(self.chunkPool) {
+        try self.session.declOrder.enterBranch(u, body)
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Declares the units that `u` names, for evaluation or instantiation with `deep`, and returns
+  /// them. A type or an interface that is not parsed after that has at least its name declared.
+  fn declareNames(self: &mut Self, u: u32, deep: bool, withImpls: bool) -> Result<Vec<u32>, AllocError> {
+    var used = Vec<u32>.new(self.p.alloc)
+    while (true) {
+      used.clear()
+      try self.session.declOrder.usedBy(u, deep, withImpls, &mut used)
+      var hasEntered = false
+      for (var i: usize = 0; i < used.len(); i++) {
+        const r = *used.at(i)
+        const unit = *self.session.declOrder.unit(r)
+        if (unit.class != DeclClass.Conditional || unit.state == DeclState.Done) { continue }
+        try self.declareUnit(r)
+        if (self.session.declOrder.unit(r).state == DeclState.Done) { hasEntered = true }
+      }
+      // The branch may declare more of the names.
+      if (!hasEntered) { break }
+    }
+    const isTemplate = !deep && self.session.declOrder.unit(u).class == DeclClass.Template
+    for (var i: usize = 0; i < used.len(); i++) {
+      const r = *used.at(i)
+      const class = self.session.declOrder.unit(r).class
+      // A bound refers to its interface by name. Resolving the interface here could lead back to
+      // the template, whose name cannot be declared ahead.
+      if (!(isTemplate && class == DeclClass.Interface)) { try self.declareUnit(r) }
+      const unit = *self.session.declOrder.unit(r)
+      if (unit.state == DeclState.Done || unit.isNamed || !unit.hasName()) { continue }
+      self.session.declOrder.unitMut(r).isNamed = true
+      if (class == DeclClass.Interface) {
+        try PIface.declareInterfaceName(self.p, r, self.session, self.chunkPool, self.embedPool, self.idents)
+      } else {
+        try TSpec.declareTypeName(self.p, r, self.session, self.chunkPool, self.embedPool, self.idents)
+      }
+    }
+    return .Ok(used)
+  }
+
+  /// Declares everything that evaluating or instantiating the units in `used` can reach.
+  /// `withImpls` includes the implementations of the types and interfaces on the way. Returns the
+  /// level the evaluation has to wait for.
+  fn closeOver(self: &mut Self, u: u32, used: &[u32], withImpls: bool) -> Result<u32, AllocError> {
+    const walk = self.session.declOrder.startWalk()
+    // `hard` holds what a `const fn` or a template names. The rest may stay undeclared.
+    var hard = Vec<u32>.new(self.p.alloc)
+    var soft = Vec<u32>.new(self.p.alloc)
+    var level = NO_LEVEL
+    var isComplete = true
+    try self.session.declOrder.visit(u, used, withImpls, walk, &mut hard, &mut soft)
+    var i = 0usize
+    var j = 0usize
+    while (i < hard.len() || j < soft.len()) {
+      const isHard = i < hard.len()
+      const x = isHard ? *hard.at(i) : *soft.at(j)
+      if (isHard) { i++ } else { j++ }
+      const names = try self.declareNames(x, true, withImpls)
+      if (isHard) {
+        const l = self.session.declOrder.blockLevel(x, names.asSlice(), true)
+        if (l < level) { level = l }
+        try self.session.declOrder.visit(x, names.asSlice(), withImpls, walk, &mut hard, &mut soft)
+      } else {
+        // Nothing below here is needed for certain.
+        var rest = Vec<u32>.new(self.p.alloc)
+        try self.session.declOrder.visit(x, names.asSlice(), withImpls, walk, &mut rest, &mut soft)
+        for (var k: usize = 0; k < rest.len(); k++) { try soft.push(*rest.at(k)) }
+      }
+      if (!self.session.declOrder.areDone(names.asSlice())) { isComplete = false }
+    }
+    if (isComplete) {
+      self.session.declOrder.close(hard.asSlice(), withImpls)
+      self.session.declOrder.close(soft.asSlice(), withImpls)
+    }
+    return .Ok(level)
+  }
+
+  /// Parses the tokens of `u`. Returns `false` if `mayWait` is set and `u` contains a type without
+  /// a definition.
+  fn parseUnit(self: &mut Self, u: u32) -> Result<bool, AllocError> {
+    const unit = *self.session.declOrder.unit(u)
+    const end = self.session.declOrder.posOf(unit.end)
+    const diags = self.p.diags.len()
+    self.p.stream.seekRaw(self.session.declOrder.posOf(unit.start))
+    while (!self.session.declOrder.mustWait) {
+      if let .Some(pos) = self.p.stream.nextRawPos(self.chunkPool) {
+        if (!pos.isBefore(end)) { break }
+      }
+      const before = self.p.stream.position()
+      try self.p.parseExternalDecl(self.session, self.chunkPool, self.embedPool, self.idents)
+      if (StreamPosition.samePosition(before, self.p.stream.position())) {
+        _ = try C.skip(self.p, self.chunkPool, self.embedPool, self.idents)
+      }
+    }
+    try C.drainStreamDiags(self.p)
+    const isParsed = !self.session.declOrder.mustWait
+    if (!isParsed) {
+      self.session.declOrder.mustWait = false
+      // Errors before the type it waits for stay. The parser skipped the rest.
+      vecTruncate(&mut self.p.diags, self.session.declOrder.waitDiags)
+      self.p.errorCount = self.session.declOrder.waitErrors
+    }
+    if (unit.wasTried) { C.dropRepeatedDiags(self.p, diags) }
+    self.session.declOrder.unitMut(u).wasTried = true
+    return .Ok(isParsed)
+  }
+}
