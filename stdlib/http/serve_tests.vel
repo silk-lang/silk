@@ -4,13 +4,17 @@ import std.http.head { HttpError }
 import std.http.http2 { Kind, Limits, Session }
 import std.http.http2 as h2
 import std.http.serve_loop { ADMIT }
+import std.http.serve_poll { EPOLL }
 import std.http.serve_rings { NONE, Rings }
-import std.http.serve { Handler, Header, Opcode, Options, Request, Response, Server, Socket, SocketHandler, Stop }
+import std.http.serve {
+  Deferred, Handler, Header, Opcode, Options, Request, Response, Server, Socket, SocketHandler, Stop
+}
 import std.http.websocket as ws { Receiver, Role }
 import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 import std.net { Endpoint, TcpStream }
-import std.testing { expectEqual, expectOk, expectStrEq, expectTrue, testAlloc }
+import std.sync.locks { Mutex }
+import std.testing { expectEqual, expectErr, expectOk, expectStrEq, expectTrue, testAlloc }
 import std.text
 import std.thread { sleepMs, spawnWith }
 
@@ -712,6 +716,162 @@ test "An HTTP/2 peer that takes nothing cannot have one response after the other
   }
   expectTrue(resets != 0 && resets < 20)
   peer.close()
+  stop.request()
+  expectTrue(expectOk(worker.join()))
+}
+
+// Leaves the reply to every request but one to whoever empties the desk.
+struct Clerk { desk: *Mutex<Vec<Deferred>> }
+
+impl Handler for Clerk {
+  fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
+    var none: [1]Header = {}
+    if (text.eq(request.target(), "/now")) return response.send(200, "OK", none[..0], "now")
+      var deferred = try response.defer()
+    var desk = unsafe { (*self.desk).lock() }
+    return match desk.getMut().push(deferred) { .Ok(_) => .Ok(true), .Err(_) => .Err(HttpError.OutOfMemory), }
+  }
+}
+
+owned struct Office { server: Server, stop: *const Stop, desk: *Mutex<Vec<Deferred>> }
+unsafe impl Send for Office {}
+
+fn serveOffice(office: Office) -> bool {
+  var clerk: Clerk = { office.desk }
+  return match office.server.run(&mut clerk, unsafe { &*office.stop }) { .Ok(_) => true, .Err(_) => false, }
+}
+
+fn nextOf(desk: &Mutex<Vec<Deferred>>) -> Deferred {
+  while (true) {
+    {
+      var list = desk.lock()
+      if let .Some(deferred) = list.getMut().pop() { return deferred }
+    }
+    sleepMs(1)
+  }
+}
+
+fn awaitGone(deferred: &Deferred) {
+  for (var i: usize = 0; i < 2000 && !deferred.gone(); i++) sleepMs(1)
+    expectTrue(deferred.gone())
+}
+
+test "A deferred reply comes in its order from another thread while others are served" {
+  var stop = Stop.new()
+  var options = Options.defaults()
+  options.date = false
+  options.idleMs = 50
+  options.stopMs = 200
+  var sys = SystemAllocator.new()
+  var desk = Mutex<Vec<Deferred>>.new(Vec<Deferred>.new(sys.syncAllocRef().asAllocRef()))
+  var server = expectOk(Server.bind(sys.syncAllocRef(), Endpoint.loopback(0), 1, options))
+  var port = expectOk(server.localAddress()).port
+  var office: Office = { server, &stop, &mut desk }
+  var worker = expectOk(spawnWith<Office, bool>(sys.syncAllocRef(), office, serveOffice))
+  var now: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnow"
+  var got: [256]u8 = {}
+
+  // The request behind it waits, and so does no other connection. The wait is
+  // longer than any deadline.
+  var peer = connect(port)
+  _ = expectOk(peer.writeAll("GET /now HTTP/1.1\r\nHost: x\r\n\r\nHEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET /now HTTP/1.1\r\nHost: x\r\n\r\n"))
+  _ = expectOk(peer.readExact(got[..now.len]))
+  var deferred = nextOf(&desk)
+  sleepMs(100)
+  var other = connect(port)
+  _ = expectOk(other.writeAll("GET /now HTTP/1.1\r\nHost: x\r\n\r\n"))
+  _ = expectOk(other.readExact(got[..now.len]))
+  var fields: [1]Header = { { "A", "b\n" } }
+  expectEqual(expectErr(deferred.send(201, "Made", fields[..], "text")), HttpError.InvalidHeader)
+  fields[0].value = "b"
+  var body = expectOk(ByteBuf.fromStr(sys.syncAllocRef().asAllocRef(), "text"))
+  _ = expectOk(deferred.sendOwned(201, "Made", fields[..], body))
+  expectEqual(expectErr(deferred.send(200, "OK", fields[..], "again")), HttpError.InvalidFraming)
+  var made: str = "HTTP/1.1 201 Made\r\nA: b\r\nContent-Length: 4\r\n\r\n"
+  _ = expectOk(peer.readExact(got[..made.len + now.len]))
+  expectStrEq(got[..made.len], made, "deferred")
+  expectStrEq(got[made.len..made.len + now.len], now, "request behind it")
+
+  // Without a reply the client learns of a failure. One that leaves is noticed.
+  _ = expectOk(peer.writeAll("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"))
+  { _ = nextOf(&desk) }
+  var failed = drainPeer(&mut peer)
+  expectStrEq(failed.asStr(), "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "dropped")
+  other = connect(port)
+  _ = expectOk(other.writeAll("GET /b HTTP/1.1\r\nHost: x\r\n\r\n"))
+  deferred = nextOf(&desk)
+  expectTrue(!deferred.gone())
+  other.close()
+  if (EPOLL) awaitGone(&deferred)
+    _ = expectOk(deferred.send(200, "OK", fields[..], "nobody"))
+
+  // A stop waits for the first reply, and not for the second one.
+  var last = connect(port)
+  _ = expectOk(last.writeAll("GET /c HTTP/1.1\r\nHost: x\r\n\r\n"))
+  deferred = nextOf(&desk)
+  var never = connect(port)
+  _ = expectOk(never.writeAll("GET /d HTTP/1.1\r\nHost: x\r\n\r\n"))
+  var late = nextOf(&desk)
+  stop.request()
+  sleepMs(20)
+  _ = expectOk(deferred.send(200, "OK", fields[..0], "c"))
+  var reply = drainPeer(&mut last)
+  expectStrEq(reply.asStr(), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nc", "last")
+  expectTrue(expectOk(worker.join()))
+  expectTrue(late.gone())
+  expectEqual(expectErr(late.send(200, "OK", fields[..0], "")), HttpError.IoFailed)
+}
+
+test "Deferred HTTP/2 replies come in any order, and a cancelled one is noticed" {
+  var stop = Stop.new()
+  var options = Options.defaults()
+  options.idleMs = 50
+  var sys = SystemAllocator.new()
+  var desk = Mutex<Vec<Deferred>>.new(Vec<Deferred>.new(sys.syncAllocRef().asAllocRef()))
+  var server = expectOk(Server.bind(sys.syncAllocRef(), Endpoint.loopback(0), 1, options))
+  var port = expectOk(server.localAddress()).port
+  var office: Office = { server, &stop, &mut desk }
+  var worker = expectOk(spawnWith<Office, bool>(sys.syncAllocRef(), office, serveOffice))
+  var peer = expectOk(Session<TcpStream>.new(testAlloc(), h2.Role.Client, Limits.defaults(), connect(port)))
+  var fields: [4]h2.Field = {
+    { ":method", "POST", false }, { ":scheme", "http", false }, { ":authority", "x", false }, { ":path", "/", false },
+  }
+  var ids: [3]u32 = {}
+  var replies = Vec<Deferred>.new(testAlloc())
+  for (var i: usize = 0; i < 3; i++) {
+    ids[i] = expectOk(peer.open(fields[..], false))
+    _ = expectOk(peer.sendData(ids[i], "body", true))
+    _ = expectOk(peer.flush())
+    _ = expectOk(replies.push(nextOf(&desk)))
+  }
+  sleepMs(100)
+  _ = expectOk(peer.reset(ids[1], 8))
+  _ = expectOk(peer.flush())
+  awaitGone(replies.at(1))
+  var none: [1]Header = {}
+  // More than the peer has credit for.
+  _ = expectOk(replies.asMutSlice()[2].sendStatic(200, "OK", none[..0], filler[..]))
+  var received: usize = 0
+  while (true) {
+    var event = expectOk(peer.receive())
+    if (event.kind != Kind.Headers && event.kind != Kind.Data) continue
+      expectEqual(event.stream, ids[2])
+    if (event.kind == Kind.Data) received += event.data.len()
+      if (event.endStream) break
+  }
+  expectEqual(received, 2000000usize)
+  // A client that has closed its side can still read.
+  _ = expectOk(peer.flush())
+  _ = peer.transport().shutdownWrite()
+  awaitGone(replies.at(0))
+  _ = expectOk(replies.asMutSlice()[0].send(200, "OK", none[..0], "first"))
+  while (true) {
+    var event = expectOk(peer.receive())
+    if (!event.endStream) continue
+      expectEqual(event.stream, ids[0])
+    expectStrEq(event.data.asStr(), "first", "body")
+    break
+  }
   stop.request()
   expectTrue(expectOk(worker.join()))
 }
