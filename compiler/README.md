@@ -5,11 +5,11 @@ for the LLVM backend, C interop and runtime tests.
 
 ## Bootstrap
 
-No published release has this repository's names yet, so the seed is built.
-[`tools/build-stage0.sh`](../tools/build-stage0.sh) downloads the last release
-made under the compiler's former name, checks its SHA-256 digest, and uses it to
-build a renamed copy of the compiler sources. Everything stays in `build/stage0`
-inside the checkout, so your installed Silk is left alone.
+The binary seed is Silk release `11660-211641b2ebcd`. The ID and
+Linux x86-64 and macOS arm64 archive digests are recorded in
+[`tools/build-stage0.sh`](../tools/build-stage0.sh). The installer checks
+the digest before extraction. It uses `build/stage0` inside the checkout
+and leaves the user's installed Silk alone.
 
 ```sh
 tools/build-stage0.sh
@@ -41,9 +41,9 @@ The recipe requests four linker workers. The ThinLTO driver currently forwards
 only library paths and libraries, so LLD can use more workers.
 macOS release builds continue to use ordinary LLVM O2.
 
-Once a Silk release is published, `tools/build-stage0.sh` can download it
-instead. Verify both native builds, then record the ID and both SHA-256 values
-from [the manifest](https://releases.silklang.org/releases.json). The installer's
+To advance the seed, verify both native builds of a published release,
+then update the ID and both SHA-256 values together from
+[the manifest](https://releases.silklang.org/releases.json). The installer's
 default channel is controlled separately by the **Pin release** workflow.
 
 Select `direct` or `llvm` to exercise one backend. The script creates a new directory under `build/bootstrap/`
