@@ -129,6 +129,11 @@ The runtime executes a returned effect once. An integer success value becomes th
 ./build/release/silk --backend=llvm -O2 -o /tmp/app main.silk
 ```
 
+Floating-point arithmetic rounds after every operation, so `a * b + c` gives
+the same result on every target. Call `std.math.fma` for a fused result, or
+pass `-ffp-contract=on` to let the compiler fuse within an expression. C code
+keeps C's default and may fuse where the target has the instruction.
+
 On Linux and macOS, the LLVM backend can reuse a local code generation
 daemon for up to 60 seconds of idle time. Silk separates daemons by user,
 protocol version, compiler executable and explicit `SILK_LIBLLVM` selection.
