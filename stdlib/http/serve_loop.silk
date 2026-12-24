@@ -18,24 +18,24 @@
 // the turn of that. So a wait depends on how many others are ready, and not on
 // how much they want or how often they come back.
 import std.http.head as head { Head, Header, HttpError }
-import std.http.message as message
-import std.http.server as server { expectsContinue, reject }
-import std.http.serve_http1 as http1 { Chunks, Reply }
+import std.http.serve_http1 { Chunks, Reply, expectsContinue, reject }
 import std.http.http2_frame { PREFACE }
 import std.http.serve_http2 { Context, LINGER_MS, Lists, Session, Standing, Wire }
-import std.http.serve_poll { BATCH, EPOLL, Event, Poller, Stop }
+import std.http.serve_later { Later, Mail }
+import std.http.serve_poll { BATCH, EPOLL, Event, Poller, Stop, arrived }
+import std.http.serve_reply { Held, SHARE }
 import std.http.serve_rings { NONE, Rings }
 import std.http.serve_ws as sockets { App, Assembly, Post, Posts, Socket }
 import std.http.websocket { Opcode, Role, Sender, WebSocketError }
 import std.http.serve_types {
-  Held, Options, PROGRESS, Request, Response, SHARE, Spoken, Step, TURN_MS, Transport, Turn
+  Options, PROGRESS, Request, Response, Spoken, Step, TURN_MS, Transport, Turn, replay
 }
 import std.collections { ByteBuf, Vec }
-import std.io.writer { ByteBufWriter }
-import std.mem.allocator { AllocRef }
+import std.mem.allocator { AllocRef, SyncAllocRef }
 import std.mem.ops as ops
 import std.net { TcpListener, TcpStream }
 import std.os.thread as os
+import std.sync.arc { Arc }
 import std.text
 import std.time.civil { Date }
 import std.time.wall
@@ -69,6 +69,8 @@ pub const FLIGHTS: u8 = 2
 pub const LINGER_BYTES: usize = 1048576
 // The rest after an accept failure such as running out of descriptors.
 pub const REST_MS: u64 = 100
+// How long to sleep while a reply is awaited that has no way to end the sleep.
+pub const DOZE_MS: u64 = 10
 pub const NEVER: u64 = ~0u64
 
 // The queues, and the slots without a connection.
@@ -76,9 +78,11 @@ pub const READY: usize = 0
 pub const OPENING: usize = 1
 pub const FREE: usize = 2
 
-// Tokens of the two sockets that are not connections. Slot n uses n + 2.
+// Tokens of what is not a connection. Slot n uses n + SLOTS.
 pub const LISTENER: u64 = 0
 pub const STOP: u64 = 1
+pub const MAIL: u64 = 2
+pub const SLOTS: usize = 3
 
 pub enum Phase {
   Free,
@@ -87,6 +91,8 @@ pub enum Phase {
   Head,
   Body,
   Chunked,
+  // Waits for a deferred reply. Nothing is read or handled until then.
+  Away,
   // Exchanges WebSocket messages for the rest of its life.
   Socket,
   // Speaks HTTP/2 for the rest of its life.
@@ -155,6 +161,8 @@ pub owned struct Conn<T> {
   tag: usize,
   // At most one element.
   session: Vec<Session>,
+  // The reply that was deferred. At most one element.
+  later: Vec<Later>,
   // Bytes moved since the deadline was set. Over HTTP/2 only those written.
   progress: usize,
   // An unfinished message starts at input[start].
@@ -198,18 +206,22 @@ impl<T> Conn<T> {
   }
 }
 
-/// The listening socket. Loops that share one never close it.
-pub enum Source<'a> {
-  Own(TcpListener),
-  Shared(&'a TcpListener),
+/// The listening socket. It closes with the last loop that accepts from it.
+pub owned struct Source {
+  pub listener: Arc<TcpListener>,
+  /// Other loops accept from it too.
+  pub shared: bool,
 }
 
 pub owned struct Loop<'a, T> {
   _a: AllocRef,
   _options: Options,
   _app: App<'a>,
-  _source: Source<'a>,
+  // None once this loop accepts no more.
+  _source: Option<Source>,
+  _shared: bool,
   _stop: &'a Stop,
+  _mail: Mail,
   _poller: Poller,
   _conns: Vec<Conn<T>>,
   // When each slot must have made progress.
@@ -265,7 +277,7 @@ pub owned struct Loop<'a, T> {
   _draining: bool,
   _drainUntil: u64,
   // While draining, until when to take connections that wait in the listener.
-  // Zero once it is closed.
+  // Zero once that is over.
   _admitUntil: u64,
   // How many may be taken from a shared listener after that.
   _extra: usize,
@@ -364,15 +376,19 @@ pub enum Next { Go, Wait, Drop }
 pub struct Kept { from: usize, to: usize, alive: bool }
 
 impl<'a, T: Transport> Loop<'a, T> {
-  pub fn new(a: AllocRef, options: Options, app: App<'a>, source: Source<'a>, stop: &'a Stop) -> Option<Self> {
+  pub fn new(shared: SyncAllocRef, options: Options, app: App<'a>, source: Source, stop: &'a Stop) -> Option<Self> {
+    var a = shared.asAllocRef()
     // Sums of a body and its framing must not wrap.
     if (options.maxBody > ~0usize >> 2) options.maxBody = ~0usize >> 2
     if (options.maxMessage > ~0usize >> 2) options.maxMessage = ~0usize >> 2
     if (options.maxConnections >= 0xfffffff0usize) options.maxConnections = 0xfffffff0usize
+    if (options.maxStreams == 0) options.maxStreams = 1
+    if (options.maxStreams > 1024) options.maxStreams = 1024
+    var mail = match Mail.new(shared) { .Some(m) => m, .None => { return .None }, }
     var poller = match Poller.new(a) { .Some(p) => p, .None => { return .None }, }
     var input = match storage(a, INPUT) { .Some(b) => b, .None => { return .None }, }
     var state: Loop<'a, T> = {
-      ._a = a, ._options = options, ._app = app, ._source = source, ._stop = stop, ._poller = poller,
+      ._a = a, ._options = options, ._app = app, ._shared = source.shared, ._source = .Some(source), ._stop = stop, ._mail = mail, ._poller = poller,
       ._conns = Vec<Conn<T>>.new(a), ._deadlines = Vec<u64>.new(a), ._nearest = NEVER, ._slots = Rings.new(a), ._again = NONE,
       ._input = input, ._output = ByteBuf.new(a), ._staged = Vec<Range>.new(a), ._scratch = ByteBuf.new(a),
       ._lists = Lists.new(a), ._sender = Sender.new(Role.Server), ._posts = Posts.new(a),
@@ -387,6 +403,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   pub fn run(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     if (!self.listen()) return false
     if (self._stop.fd() >= 0 && !self._poller.listen(self._stop.fd(), STOP)) return false
+    if (self._mail.fd() >= 0 && !self._poller.listen(self._mail.fd(), MAIL)) return false
     while (true) {
       // Under load more requests have arrived by the time that the first ones
       // are answered. Sending small replies together wakes the peers less often.
@@ -451,8 +468,9 @@ impl<'a, T: Transport> Loop<'a, T> {
     while (true) {
       for (var i: usize = 0; i < n; i++) {
         var event = self._poller.event(i)
-        if (event.token <= STOP) {
+        if (event.token < @cast<u64>(SLOTS)) {
           if (event.token == LISTENER) self._offers = self.accept(open)
+          if (event.token == MAIL) self.open()
           continue
         }
         var at = self.wake(event)
@@ -469,7 +487,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         quick = self._strides[READY] == STRIDE ? STRIDE : 0usize
       }
       // The poller reports a socket again only after all others.
-      if (n < BATCH || total > self._live + 2) {
+      if (n < BATCH || total > self._live + SLOTS) {
         self._heard = before
         break
       }
@@ -480,6 +498,23 @@ impl<'a, T: Transport> Loop<'a, T> {
     self._polledAt = self._turn.now
     self.requeue()
     return total
+  }
+
+  // Hand deferred replies to the connections that wait for them.
+  [[gnu::noinline]]
+  fn open(self: &mut Self) {
+    var n = self._mail.collect()
+    for (var k: usize = 0; k < n; k++) {
+      var answer = match self._mail.take(k) { .Some(a) => a, .None => { continue }, }
+      // The connection may be gone.
+      var i = match self.find(answer.token) { .Some(i) => i, .None => { continue }, }
+      var conn = &mut self._conns.asMutSlice()[i]
+      if (conn.phase == Phase.Http2) conn.session.asMutSlice()[0].fulfil(answer)
+      else if (conn.phase == Phase.Away) conn.later.asMutSlice()[0].answer = .Some(answer)
+      else continue
+      self.push(i)
+    }
+    self._mail.clear()
   }
 
   // Put the connection that has used up its turn behind the others.
@@ -558,7 +593,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       self._holding = false
       if (alive && (self._slots.has(READY, i) || self._slots.has(OPENING, i))) return
     }
-    if (!alive || (!self._conns.asSlice()[i].watched && !self.watch(i))) {
+    if (!alive || (!self._conns.asSlice()[i].watched && !self.deaf(i) && !self.watch(i))) {
       self.end(i)
       return
     }
@@ -581,6 +616,33 @@ impl<'a, T: Transport> Loop<'a, T> {
     if (!again) return
     self._conns.asMutSlice()[i].greedy = true
     self._again = i
+  }
+
+  // The peer sends no more, and this side has nothing to say yet. An end that
+  // was noticed would be reported again and again.
+  [[gnu::noinline]]
+  fn deaf(self: &Self, i: usize) -> bool {
+    var conn = &self._conns.asSlice()[i]
+    if (!conn.ending || conn.blocked) return false
+    return conn.phase == Phase.Away || (conn.phase == Phase.Http2 && conn.session.len() != 0 && conn.session.asSlice()[0].waits())
+  }
+
+  // Wait for a deferred reply alone, for as long as that takes.
+  [[gnu::noinline]]
+  fn suspend(self: &mut Self, i: usize) {
+    var token = self.token(i)
+    var conn = &mut self._conns.asMutSlice()[i]
+    conn.wait = Wait.Nothing
+    self._deadlines.asMutSlice()[i] = NEVER
+    if (!conn.ending) {
+      // An HTTP/2 connection goes on with its other streams.
+      self._poller.want(token, conn.phase == Phase.Http2, false)
+      return
+    }
+    if (conn.watched) {
+      if let .Some(io) = &conn.io { self._poller.remove(io.fd(), token, false) }
+    }
+    conn.watched = false
   }
 
   // The first request is often there already, and may be the only one. So the
@@ -616,12 +678,12 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Whether replies wait that take less time to send than to wake a peer.
   fn light(self: &Self) -> bool { return self._staged.len() != 0 && self._output.len() < OUTPUT }
 
-  fn listener(self: &Self) -> &TcpListener {
-    return match &self._source { .Own(l) => l, .Shared(l) => *l, }
+  fn door(self: &Self) -> i32 {
+    return match &self._source { .Some(s) => s.listener.get().fd(), .None => -1, }
   }
 
   fn listen(self: &mut Self) -> bool {
-    var fd = self.listener().fd()
+    var fd = self.door()
     self._listening = self._poller.listen(fd, LISTENER)
     if (!self._listening) self._acceptAt = self._turn.now + REST_MS
     return self._listening
@@ -630,8 +692,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn pause(self: &mut Self, until: u64) {
     self._acceptAt = until
     if (!self._listening) return
-    var fd = self.listener().fd()
-    self._poller.remove(fd, LISTENER, false)
+    self._poller.remove(self.door(), LISTENER, false)
     self._listening = false
   }
 
@@ -646,6 +707,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (!self._listening && self._live < self._options.maxConnections && self._acceptAt < until) until = self._acceptAt
       if (self._stop.fd() < 0 && self._turn.now + REST_MS < until) until = self._turn.now + REST_MS
     }
+    if (self._mail.fd() < 0 && self._mail.expects() && self._turn.now + DOZE_MS < until) until = self._turn.now + DOZE_MS
     if (until == NEVER) return -1
     var left = until > self._turn.now ? until - self._turn.now : 0
     return left > 1000000 ? 1000000 : @cast<i32>(left)
@@ -655,13 +717,16 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn accept(self: &mut Self, open: fn(TcpStream) -> Option<T>) -> bool {
     var failures: usize = 0
     // While a handler runs here, the other loops can take what is left.
-    var limit = match &self._source { .Own(_) => ADMIT, .Shared(_) => 1usize, }
+    var limit = self._shared ? 1usize : ADMIT
     while (self._fresh < limit) {
       if (self._live >= self._options.maxConnections) {
         self.pause(NEVER)
         return false
       }
-      match self.listener().acceptTimeoutMs(0) {
+      var result = match &self._source {
+        .Some(s) => s.listener.get().acceptTimeoutMs(0), .None => { return false },
+      }
+      match result {
         .Ok(socket) => {
           match socket {
             .Some(s) => { self.admit(s, open) },
@@ -685,7 +750,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   // Tokens carry the generation, so an event for a closed connection cannot
   // reach the next one in its slot.
   fn token(self: &Self, i: usize) -> u64 {
-    return (@cast<u64>(self._conns.asSlice()[i].generation) << 32) | @cast<u64>(i + 2)
+    return (@cast<u64>(self._conns.asSlice()[i].generation) << 32) | @cast<u64>(i + SLOTS)
   }
 
   fn admit(self: &mut Self, socket: TcpStream, open: fn(TcpStream) -> Option<T>) {
@@ -711,7 +776,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var conn: Conn<T> = {
       .io = .None, .phase = Phase.Free, .input = ByteBuf.new(a), .output = ByteBuf.new(a),
       .held = Held.none(), .chunks = Chunks.new(0), .parts = Vec<Assembly>.new(a),
-      .session = Vec<Session>.new(a),
+      .session = Vec<Session>.new(a), .later = Vec<Later>.new(a),
     }
     if (!Type.isVariant(self._deadlines.push(NEVER), .Ok)) return false
     if (Type.isVariant(self._conns.push(conn), .Ok)) {
@@ -764,6 +829,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     conn.pinged = false
     conn.parts.clear()
     conn.session.clear()
+    conn.later.clear()
     conn.generation++
     self._slots.put(FREE, i)
     self._deadlines.asMutSlice()[i] = NEVER
@@ -806,7 +872,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   }
 
   fn find(self: &Self, token: u64) -> Option<usize> {
-    var i = @cast<usize>(token & 0xffffffffu64) - 2
+    var i = @cast<usize>(token & 0xffffffffu64) - SLOTS
     var conns = self._conns.asSlice()
     if (i >= conns.len || conns[i].generation != @cast<u32>(token >> 32)) return .None
     return .Some(i)
@@ -892,14 +958,14 @@ impl<'a, T: Transport> Loop<'a, T> {
       }
     }
     self._admitUntil = 0
-    if let .Own(listener) = &mut self._source { listener.close() }
+    self._source = .None
   }
 
   fn drain(self: &mut Self) {
     self._draining = true
     self._drainUntil = self._turn.now + @cast<u64>(self._options.stopMs)
     self._admitUntil = self._turn.now + @cast<u64>(self._options.stopMs / 2)
-    self._extra = match &self._source { .Own(_) => 0usize, .Shared(_) => ADMIT, }
+    self._extra = self._shared ? ADMIT : 0usize
     if (self._stop.fd() >= 0) self._poller.remove(self._stop.fd(), STOP, false)
     self.pause(NEVER)
     for (var i: usize = 0; i < self._conns.len(); i++) {
@@ -926,8 +992,12 @@ impl<'a, T: Transport> Loop<'a, T> {
 
   fn schedule(self: &mut Self, i: usize) {
     var conn = &mut self._conns.asMutSlice()[i]
+    if (conn.phase == Phase.Away && !conn.blocked) {
+      self.suspend(i)
+      return
+    }
     var reads = conn.blocked == conn.turned
-    self._poller.want(@cast<u64>(i + 2), reads, !reads)
+    self._poller.want(@cast<u64>(i + SLOTS), reads, !reads)
     var wait = Wait.Linger
     var ms = LINGER_MS
     if (conn.blocked) {
@@ -935,6 +1005,10 @@ impl<'a, T: Transport> Loop<'a, T> {
       ms = @cast<u64>(self._options.writeMs)
     } else if (conn.phase == Phase.Http2) {
       var session = &conn.session.asSlice()[0]
+      if (session.waits()) {
+        self.suspend(i)
+        return
+      }
       if (session.busy()) {
         var due = session.due(&self._options)
         conn.wait = Wait.Streams
@@ -982,6 +1056,11 @@ impl<'a, T: Transport> Loop<'a, T> {
       if (conn.blocked) {
         if (!self.resume(i)) return false
         if (self._conns.asSlice()[i].blocked) return true
+        continue
+      }
+      if (conn.phase == Phase.Away) {
+        if (!self.fulfil(i)) return false
+        if (self._conns.asSlice()[i].phase == Phase.Away) return true
         continue
       }
       if (conn.closing) return self.finish(i)
@@ -1158,6 +1237,10 @@ impl<'a, T: Transport> Loop<'a, T> {
         pos = end
         break
       }
+      if (conn.phase == Phase.Away) {
+        conn.more = true
+        break
+      }
       self._turn.step()
       if (full || self._turn.spent || conn.held.len() != 0 || self._output.len() - base >= OUTPUT) {
         conn.more = true
@@ -1205,8 +1288,7 @@ impl<'a, T: Transport> Loop<'a, T> {
         var length = match h.contentLength { .Some(n) => n, .None => 0usize, }
         var interim = false
         if (h.expect || h.fieldCount > self._options.maxFields || length > self._options.maxBody) {
-          var limits: server.Limits = { self._options.maxBody, self._options.maxFields, 1 }
-          match expectsContinue(&h, limits) {
+          match expectsContinue(&h, self._options.maxBody, self._options.maxFields) {
             .Ok(wanted) => { interim = wanted && input.len == h.bytes },
             .Err(e) => {
               self.refuse(i, e, true)
@@ -1254,8 +1336,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var conn = &mut self._conns.asMutSlice()[i]
     conn.closing = true
     conn.linger = true
-    var w = ByteBufWriter.new(&mut self._output)
-    _ = reject(&mut w, error, expectation)
+    reject(&mut self._output, error, expectation)
   }
 
   fn answer(self: &mut Self, i: usize, h: &Head, body: &[u8], base: usize, full: &mut bool) -> bool {
@@ -1266,6 +1347,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       .headOnly = text.eq(h.method, "HEAD"),
       .sockets = Type.isVariant(self._app, .Sockets) && !self._draining,
       .keep = h.persistent && !self._stop.requested() && conn.requests < self._options.maxRequests,
+      .mail = &mut self._mail, .token = (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), .later = &mut conn.later,
     }
     var request = Request.http1(h, body)
     {
@@ -1282,20 +1364,67 @@ impl<'a, T: Transport> Loop<'a, T> {
       conn.phase = Phase.Socket
       conn.tag = reply.tag
       conn.need = 0
+    } else if (conn.later.len() != 0) {
+      conn.phase = Phase.Away
+      var later = &mut conn.later.asMutSlice()[0]
+      later.keep = reply.keep
+      later.persistent = h.persistent
     } else if (!reply.keep) {
-      conn.closing = true
-      // The peer may already be sending its next request. A stop does not
-      // wait for that.
-      if (h.persistent && !self._stop.requested()) conn.linger = true
+      self.last(i, h.persistent)
     }
     return !reply.failed
+  }
+
+  // The connection ends after this reply.
+  fn last(self: &mut Self, i: usize, persistent: bool) {
+    var conn = &mut self._conns.asMutSlice()[i]
+    conn.closing = true
+    // The peer may already be sending its next request. A stop does not
+    // wait for that.
+    if (persistent && !self._stop.requested()) conn.linger = true
+  }
+
+  // Send the deferred reply if it is there.
+  [[gnu::noinline]]
+  fn fulfil(self: &mut Self, i: usize) -> bool {
+    var conn = &mut self._conns.asMutSlice()[i]
+    var later = &mut conn.later.asMutSlice()[0]
+    var answer = match ops.take(&mut later.answer) {
+      .Some(a) => a,
+      .None => {
+        if (conn.ending) later.abandon()
+        return true
+      },
+    }
+    var persistent = later.persistent
+    var io = match &mut conn.io { .Some(t) => t, .None => { return false }, }
+    var base = self._output.len()
+    var none = Vec<Later>.new(self._a)
+    var reply: Reply = {
+      .out = &mut self._output, .base = base, .held = &mut conn.held, .io = io, .date = self._date.asStr(),
+      .headOnly = later.headOnly, .keep = later.keep && !self._stop.requested(),
+      .mail = &mut self._mail, .later = &mut none,
+    }
+    var alive = replay(answer, &mut reply) && !reply.failed
+    conn.phase = Phase.Head
+    conn.renew = true
+    // Without epoll the poller did not report input in the meantime.
+    if (!conn.readable && !EPOLL) conn.readable = arrived(io.fd())
+    if (!reply.keep) self.last(i, persistent)
+    var full = reply.full
+    self._conns.asMutSlice()[i].later.clear()
+    if (!alive) {
+      self._output.truncate(base)
+      return false
+    }
+    return self.stage(i, base) || self.flush(i, base, full)
   }
 
   // Run a handler function of a socket. Its output is appended to _output.
   fn greet(self: &mut Self, i: usize, base: usize) {
     var conn = &mut self._conns.asMutSlice()[i]
     var app = match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
-    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), &mut self._output, &mut self._sender,
       &mut self._posts, true, conn.tag)
     app.to.opened(&mut socket)
     conn.tag = socket.tag
@@ -1305,7 +1434,7 @@ impl<'a, T: Transport> Loop<'a, T> {
   fn farewell(self: &mut Self, i: usize) {
     var conn = &mut self._conns.asMutSlice()[i]
     var app = match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
-    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), &mut self._output, &mut self._sender,
       &mut self._posts, false, conn.tag)
     app.to.closed(&mut socket)
   }
@@ -1326,7 +1455,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       return
     }
     var app = match &mut self._app { .Sockets(app) => app, .Http(_) => { return }, }
-    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), &mut self._output, &mut self._sender,
+    var socket = Socket.new((@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), &mut self._output, &mut self._sender,
       &mut self._posts, true, conn.tag)
     app.to.message(&mut socket, op, data)
     conn.tag = socket.tag
@@ -1532,6 +1661,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var context: Context = {
       self._a, &self._options, &mut self._app, &mut self._lists, &mut self._scratch,
       date.len > 8 ? date[6..date.len - 2] : "", false, &mut self._turn,
+      &mut self._mail, (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS),
     }
     var late = conn.blocked
     // Without epoll the poller did not report input in the meantime.
@@ -1545,6 +1675,7 @@ impl<'a, T: Transport> Loop<'a, T> {
       standing = conn.session.asMutSlice()[0].run(&mut wire, &mut context)
     }
     conn.readable = wire.readable
+    if (conn.session.asSlice()[0].ended()) conn.ending = true
     conn.turned = wire.turned
     conn.progress += wire.moved
     conn.blocked = Type.isVariant(standing, .Full)
@@ -1577,7 +1708,7 @@ impl<'a, T: Transport> Loop<'a, T> {
     var conn = &mut self._conns.asMutSlice()[i]
     if (conn.more || conn.closing || conn.held.len() != 0 || self._output.len() == base) return false
     var range: Range = {
-      (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + 2), base, self._output.len()
+      (@cast<u64>(conn.generation) << 32) | @cast<u64>(i + SLOTS), base, self._output.len()
     }
     if let .Err(_) = self._staged.push(range) { return false }
     conn.staged = true
