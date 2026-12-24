@@ -2,17 +2,20 @@
 //!
 //! # Details
 //!
-//! Stores compiler artifacts as immutable segment files under `<root>/segments/` (default
+//! Stores compiler artifacts as segments of one data file under `<root>` (default
 //! `~/.vel/cache/v1/cc`, or `$VEL_HOME/cache/v1/cc` when `VEL_HOME` is set), mapped read-only
 //! via [`MappedFile`] on POSIX hosts with an automatic read-file fallback when mapping fails.
-//! Each segment carries a read-only hash table after its payload. The atomic manifest
-//! only lists segment names in publication order. Opening or updating a shared store
-//! costs O(segments), independent of how many unrelated keys have been cached.
+//! Each segment carries a read-only hash table after its payload, and is never changed. The
+//! manifest `store.bin` only lists where segments are, in publication order. Opening or updating a
+//! shared store takes the same few system calls however many segments and keys it has.
 //! Lookups prefer the newest segment. Compaction retains the newest records that fit
-//! the retention policy. Writers lock only for publication and readers keep their mappings.
+//! the retention policy, in a new data file when the old one has become too wasteful. Writers lock
+//! only for publication and readers keep their mappings. A reader may see the manifest while it is
+//! being written, so it has a checksum.
 //!
 //! Zero-copy reads are exposed via [`DiskCache.getSlice`], returning a `&[u8]` directly into
 //! the read-only `MappedFile` (or uncommitted staged buffer) without heap allocation.
+import driver.write_in_place { writeAt }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.encoding.endian { appendU32Le, appendU64Le }
@@ -33,8 +36,9 @@ test import std.testing {
 }
 
 const SEGMENT_HEADER_BYTES: usize = 16
-const INDEX_HEADER_BYTES: usize = 12
-const INDEX_RECORD_BYTES: usize = 12
+const INDEX_HEADER_BYTES: usize = 20
+const INDEX_RECORD_BYTES: usize = 16
+const INDEX_CHECK_BYTES: usize = 8
 const ENTRY_BYTES: usize = 24
 const FOOTER_BYTES: usize = 12
 const EMPTY_HASH_SLOT: u32 = ~0u32
@@ -211,9 +215,9 @@ fn segmentHash(id: u32, bytes: &[u8]) -> u64 {
 
 /// Retention bounds enforced automatically on flush.
 pub struct RetentionPolicy {
-  /// Maximum total bytes across committed segment files.
+  /// Maximum total bytes across committed segments.
   pub maxTotalBytes: u64,
-  /// Maximum number of committed segment files retained before compaction.
+  /// Maximum number of committed segments retained before compaction.
   pub maxSegments: usize,
   /// Maximum number of live index entries retained during compaction.
   pub maxEntries: usize,
@@ -235,10 +239,8 @@ impl RetentionPolicy {
 pub struct CacheStats {
   /// Number of committed keys summed across segments, including superseded versions.
   pub entryCount: usize,
-  /// Number of committed segment files currently referenced.
+  /// Number of committed segments currently referenced.
   pub segmentCount: usize,
-  /// Number of referenced segments backed by an active read-only memory mapping.
-  pub mappedSegmentCount: usize,
   /// Total byte length across referenced committed segments.
   pub totalSegmentBytes: u64,
   /// Total number of compaction passes executed by this handle.
@@ -257,7 +259,7 @@ pub owned enum DiskCacheFailure {
   Alloc(AllocError),
 }
 
-// Both segments and the atomically replaced index are immutable once published.
+// A data file, of which everything that the manifest lists is immutable.
 owned enum CacheFile {
   Mapped(MappedFile),
   Bytes(ByteBuf),
@@ -279,15 +281,26 @@ impl CacheFile {
   }
 }
 
-owned struct SegmentRecord {
-  segmentId: u32,
-  contentHash: u64,
+// One published run of records. Its bytes belong to a `CacheFile` that the handle keeps.
+struct SegmentRecord {
+  start: u64,
+  ptr: *const u8,
+  size: usize,
   records: usize,
   count: usize,
   unique: usize,
   slots: usize,
   capacity: usize,
-  file: CacheFile,
+}
+
+// What the manifest says.
+owned struct Manifest {
+  // Increases with every publication.
+  next: u32,
+  // Names the data file.
+  file: u32,
+  starts: Vec<u64>,
+  sizes: Vec<u64>,
 }
 
 /// Read-only view of the committed index and mapped segments. Workers
@@ -297,15 +310,18 @@ pub struct CommittedIndex {
   segmentCount: usize,
 }
 
-/// Persistent content-addressed segment store backed by read-only `mmap` and atomic rename publish.
+/// Persistent content-addressed segment store backed by read-only `mmap`.
 pub owned struct DiskCache {
   _alloc: AllocRef,
   borrowed: Option<CommittedIndex>,
-  segmentsDir: ByteBuf,
+  root: ByteBuf,
   indexPath: ByteBuf,
   policy: RetentionPolicy,
   nextSegmentId: u32,
+  dataFile: u32,
   compactions: u64,
+  // Everything that `segments` or a slice from this handle may be in.
+  mapped: Vec<CacheFile>,
   segments: Vec<SegmentRecord>,
   stagedKeys: Vec<Key128>,
   stagedOffsets: Vec<u32>,
@@ -325,42 +341,11 @@ fn sameBytes(a: &[u8], b: &[u8]) -> bool {
   return true
 }
 
-fn hexDigit(nibble: u8) -> u8 {
-  if (nibble < 10) {
-    return 48 + nibble
-  }
-  return 87 + nibble
-}
-
-fn appendHexU32(out: &mut ByteBuf, value: u32) -> Result<bool, AllocError> {
-  i: u32 = 0
-  while (i < 8) {
-    const shift := 28u32 - i * 4u32
-    const nib := @cast<u8>((value >> shift) & 0xF)
-    _ := try out.push(hexDigit(nib))
-    i = i + 1
-  }
-  return .Ok(true)
-}
-
-fn appendHexU64(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
-  _ := try appendHexU32(out, @cast<u32>(value >> 32))
-  return appendHexU32(out, @cast<u32>(value & 0xffffffffu64))
-}
-
-fn segmentFileName(a: AllocRef, segmentId: u32, contentHash: u64) -> Result<ByteBuf, AllocError> {
-  name := try ByteBuf.withCapacity(a, 33)
-  try name.pushStr("seg_")
-  _ := try appendHexU32(&mut name, segmentId)
-  _ := try name.push('_')
-  _ := try appendHexU64(&mut name, contentHash)
-  _ := try name.pushStr(".bin")
-  return .Ok(name)
-}
-
-fn segmentPathFor(a: AllocRef, segmentsDir: str, segmentId: u32, contentHash: u64) -> Result<ByteBuf, AllocError> {
-  name := try segmentFileName(a, segmentId, contentHash)
-  return path_mod.join(a, segmentsDir, name.asStr())
+fn dataPathFor(a: AllocRef, root: str, file: u32) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.fromStr(a, "data_")
+  try name.pushHexU64(@cast<u64>(file))
+  try name.pushStr(".bin")
+  return path_mod.join(a, root, name.asStr())
 }
 
 fn cacheError(a: AllocRef, message: &[u8]) -> DiskCacheFailure {
@@ -371,50 +356,23 @@ fn cacheError(a: AllocRef, message: &[u8]) -> DiskCacheFailure {
   return .Cache(DiskCacheError { .detail = detail })
 }
 
-fn writeAtomicOrFail(a: AllocRef, path: str, parts: []const str, context: &[u8]) -> Result<bool, DiskCacheFailure> {
-  match fs.writeFileAtomicParts(a, path, parts) {
-    .Ok(_) => { return .Ok(true) },
-    .Err(err) => {
-      match err {
-        FsError.AllocFailed => { return .Err(.Alloc(AllocError.OutOfMemory)) },
-        _ => { return .Err(cacheError(a, context)) },
-      }
-    },
-  }
-}
-
-fn loadSegmentRecord(
-  a: AllocRef,
-  segmentsDir: str,
-  segmentId: u32,
-  contentHash: u64,
-) -> Result<Option<SegmentRecord>, AllocError> {
-  segPath := try segmentPathFor(a, segmentsDir, segmentId, contentHash)
-  file := match CacheFile.open(a, segPath.asStr()) {
-    .Ok(value) => value,
-    .Err(err) => {
-      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
-      return .Ok(.None)
-    },
-  }
-  const slice := file.asBytes()
-  if (slice.len < SEGMENT_HEADER_BYTES + FOOTER_BYTES
-    || !sameBytes(slice[0..8], "VELSEG02") || readU32Le(slice, 8) != segmentId) {
-    return .Ok(.None)
-  }
+// Finds the segment of `size` bytes at `start` of a data file.
+fn loadSegmentRecord(data: &[u8], start: u64, size: u64) -> Option<SegmentRecord> {
+  if (start > @cast<u64>(data.len) || size > @cast<u64>(data.len) - start) { return .None }
+  const slice := data[@cast<usize>(start)..@cast<usize>(start + size)]
+  if (slice.len < SEGMENT_HEADER_BYTES + FOOTER_BYTES || !sameBytes(slice[0..8], "VELSEG03")) { return .None }
   footer := slice.len - FOOTER_BYTES
   count := @cast<usize>(readU32Le(slice, footer))
   unique := @cast<usize>(readU32Le(slice, footer + 4))
   capacity := @cast<usize>(readU32Le(slice, footer + 8))
-  if (unique > count || capacity == 0 || (capacity & (capacity - 1)) != 0
-    || capacity > footer / 4) return .Ok(.None)
-    slots := footer - capacity * 4
-  if (slots < SEGMENT_HEADER_BYTES || count > (slots - SEGMENT_HEADER_BYTES) / ENTRY_BYTES) return .Ok(.None)
-    return .Ok(.Some(SegmentRecord {
-    .segmentId = segmentId, .contentHash = contentHash, .file = file,
+  if (unique > count || capacity == 0 || (capacity & (capacity - 1)) != 0 || capacity > footer / 4) { return .None }
+  slots := footer - capacity * 4
+  if (slots < SEGMENT_HEADER_BYTES || count > (slots - SEGMENT_HEADER_BYTES) / ENTRY_BYTES) { return .None }
+  return .Some(SegmentRecord {
+    .start = start, .ptr = slice.ptr, .size = slice.len,
     .records = slots - count * ENTRY_BYTES, .count = count, .unique = unique,
     .slots = slots, .capacity = capacity,
-  }))
+  })
 }
 
 fn nextPow2(minCap: usize) -> usize {
@@ -520,14 +478,19 @@ fn upsertStagedIndex(
 }
 
 impl SegmentRecord {
+  fn asBytes(self: &Self) -> &[u8] {
+    view: &[u8] = { .ptr = self.ptr, .len = self.size }
+    return view
+  }
+
   fn key(self: &Self, index: usize) -> Key128 {
-    bytes := self.file.asBytes()
+    bytes := self.asBytes()
     pos := self.records + index * ENTRY_BYTES
     return { .high = readU64Le(bytes, pos), .low = readU64Le(bytes, pos + 8) }
   }
 
   fn value(self: &Self, index: usize) -> Option<&[u8]> {
-    bytes := self.file.asBytes()
+    bytes := self.asBytes()
     pos := self.records + index * ENTRY_BYTES
     start := @cast<usize>(readU32Le(bytes, pos + 16))
     len := @cast<usize>(readU32Le(bytes, pos + 20))
@@ -536,7 +499,7 @@ impl SegmentRecord {
   }
 
   fn find(self: &Self, key: Key128) -> Option<usize> {
-    bytes := self.file.asBytes()
+    bytes := self.asBytes()
     mask := self.capacity - 1
     slot := hashKey128Slot(key, mask)
     // Bound probing even if a damaged table has no empty slot.
@@ -550,51 +513,93 @@ impl SegmentRecord {
   }
 }
 
-fn encodeIndex(a: AllocRef, next: u32, segments: &[SegmentRecord]) -> Result<ByteBuf, AllocError> {
-  out := try ByteBuf.fromStr(a, "VELIDX02")
+fn encodeIndex(a: AllocRef, next: u32, file: u32, segments: &[SegmentRecord]) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.fromStr(a, "VELIDX03")
   try appendU32Le(&mut out, next)
+  try appendU32Le(&mut out, file)
+  try appendU32Le(&mut out, @cast<u32>(segments.len))
   for (i: usize = 0; i < segments.len; i++) {
-    try appendU32Le(&mut out, segments[i].segmentId)
-    try appendU64Le(&mut out, segments[i].contentHash)
+    try appendU64Le(&mut out, segments[i].start)
+    try appendU64Le(&mut out, @cast<u64>(segments[i].size))
   }
+  try appendU64Le(&mut out, segmentHash(next, out.asBytes()))
   return .Ok(out)
 }
 
-fn validIndex(raw: &[u8]) -> bool {
-  return raw.len >= INDEX_HEADER_BYTES && (raw.len - INDEX_HEADER_BYTES) % INDEX_RECORD_BYTES == 0
-    && sameBytes(raw[..8], "VELIDX02")
+fn decodeIndex(a: AllocRef, raw: &[u8]) -> Result<Option<Manifest>, AllocError> {
+  if (raw.len < INDEX_HEADER_BYTES + INDEX_CHECK_BYTES || !sameBytes(raw[..8], "VELIDX03")) { return .Ok(.None) }
+  const count := @cast<usize>(readU32Le(raw, 16))
+  if (count > (raw.len - INDEX_HEADER_BYTES - INDEX_CHECK_BYTES) / INDEX_RECORD_BYTES) { return .Ok(.None) }
+  const end := INDEX_HEADER_BYTES + count * INDEX_RECORD_BYTES
+  const next := readU32Le(raw, 8)
+  if (readU64Le(raw, end) != segmentHash(next, raw[..end])) { return .Ok(.None) }
+  out := Manifest {
+    .next = next,
+    .file = readU32Le(raw, 12),
+    .starts = try Vec<u64>.withCapacity(a, count),
+    .sizes = try Vec<u64>.withCapacity(a, count),
+  }
+  for (at := INDEX_HEADER_BYTES; at < end; at += INDEX_RECORD_BYTES) {
+    try out.starts.push(readU64Le(raw, at))
+    try out.sizes.push(readU64Le(raw, at + 8))
+  }
+  return .Ok(.Some(out))
 }
 
-fn encodeSegmentHeader(a: AllocRef, segmentId: u32) -> Result<ByteBuf, AllocError> {
-  out := try ByteBuf.withCapacity(a, SEGMENT_HEADER_BYTES)
-  _ := try out.pushStr("VELSEG02")
-  _ := try appendU32Le(&mut out, segmentId)
-  _ := try appendU32Le(&mut out, 0)
-  return .Ok(out)
-}
-
-impl DiskCache {
-  /// Probe newest first. An unchanged build normally needs only the last
-  /// segment and never constructs a full cache handle.
-  pub fn readPublished(a: AllocRef, root: str, key: Key128) -> Result<Option<ByteBuf>, AllocError> {
-    path := try path_mod.join(a, root, "index.bin")
-    file := match CacheFile.open(a, path.asStr()) {
-      .Ok(f) => f,
+// `None` without a valid manifest. A publisher may be writing it at this moment, which takes far
+// less time than the attempts here.
+fn readIndex(a: AllocRef, path: str) -> Result<Option<Manifest>, AllocError> {
+  for (attempt: usize = 0; attempt < 64; attempt++) {
+    raw := match fs.readFile(a, path) {
+      .Ok(bytes) => bytes,
       .Err(err) => {
         if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
         return .Ok(.None)
       },
     }
-    raw := file.asBytes()
-    if (!validIndex(raw)) return .Ok(.None)
-      dir := try path_mod.join(a, root, "segments")
-    pos := raw.len
-    while (pos > INDEX_HEADER_BYTES) {
-      pos -= INDEX_RECORD_BYTES
-      if let .Some(seg) = try loadSegmentRecord(a, dir.asStr(), readU32Le(raw, pos), readU64Le(raw, pos + 4)) {
-        if let .Some(i) = seg.find(key) {
-          if let .Some(bytes) = seg.value(i) { return .Ok(.Some(try ByteBuf.fromSlice(a, bytes))) }
+    if let .Some(found) = try decodeIndex(a, raw.asBytes()) { return .Ok(.Some(found)) }
+  }
+  return .Ok(.None)
+}
+
+fn encodeSegmentHeader(a: AllocRef, segmentId: u32) -> Result<ByteBuf, AllocError> {
+  out := try ByteBuf.withCapacity(a, SEGMENT_HEADER_BYTES)
+  _ := try out.pushStr("VELSEG03")
+  _ := try appendU32Le(&mut out, segmentId)
+  _ := try appendU32Le(&mut out, 0)
+  return .Ok(out)
+}
+
+// Where the next segment goes. Payloads keep their alignment in the file.
+fn endOf(segments: &[SegmentRecord]) -> u64 {
+  end: u64 = 0
+  for (i: usize = 0; i < segments.len; i++) {
+    const here := segments[i].start + @cast<u64>(segments[i].size)
+    if (here > end) { end = here }
+  }
+  return (end + 15) & ~15u64
+}
+
+impl DiskCache {
+  /// Probe newest first, without a full cache handle.
+  pub fn readPublished(a: AllocRef, root: str, key: Key128) -> Result<Option<ByteBuf>, AllocError> {
+    path := try path_mod.join(a, root, "store.bin")
+    if let .Some(manifest) = try readIndex(a, path.asStr()) {
+      dataPath := try dataPathFor(a, root, manifest.file)
+      file := match CacheFile.open(a, dataPath.asStr()) {
+        .Ok(f) => f,
+        .Err(err) => {
+          if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
           return .Ok(.None)
+        },
+      }
+      for (i := manifest.starts.len(); i > 0; i--) {
+        const start := manifest.starts.asSlice()[i - 1]
+        if let .Some(seg) = loadSegmentRecord(file.asBytes(), start, manifest.sizes.asSlice()[i - 1]) {
+          if let .Some(at) = seg.find(key) {
+            if let .Some(bytes) = seg.value(at) { return .Ok(.Some(try ByteBuf.fromSlice(a, bytes))) }
+            return .Ok(.None)
+          }
         }
       }
     }
@@ -603,60 +608,56 @@ impl DiskCache {
 
   /// Opens or initializes a persistent [`DiskCache`] at `root` with `policy`.
   pub fn open(a: AllocRef, root: str, policy: RetentionPolicy) -> Result<DiskCache, DiskCacheFailure> {
-    segmentsDir := match path_mod.join(a, root, "segments") {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Alloc(e)) },
+    return match DiskCache.openAt(a, root, policy) {
+      .Ok(cache) => .Ok(cache),
+      .Err(e) => .Err(.Alloc(e)),
     }
-    indexPath := match path_mod.join(a, root, "index.bin") {
-      .Ok(b) => b,
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    match fs.mkdirAll(a, segmentsDir.asStr()) {
-      .Ok(_) => {},
-      .Err(err) => {
-        match err {
-          FsError.AllocFailed => { return .Err(.Alloc(AllocError.OutOfMemory)) },
-          _ => { return .Err(cacheError(a, "failed to create cache segments directory")) },
-        }
-      },
-    }
+  }
 
-    nextSegmentId: u32 = 1
-    segments := Vec<SegmentRecord>.new(a)
-    if let .Ok(manifest) = CacheFile.open(a, indexPath.asStr()) {
-      raw := manifest.asBytes()
-      if (validIndex(raw)) {
-        nextSegmentId = readU32Le(raw, 8)
-        for (pos := INDEX_HEADER_BYTES; pos < raw.len; pos += INDEX_RECORD_BYTES) {
-          id := readU32Le(raw, pos)
-          hash := readU64Le(raw, pos + 4)
-          loaded := match loadSegmentRecord(a, segmentsDir.asStr(), id, hash) {
-            .Ok(value) => value,
-            .Err(e) => { return .Err(.Alloc(e)) },
-          }
-          if let .Some(seg) = loaded {
-            if let .Err(e) = segments.push(seg) { return .Err(.Alloc(e)) }
-          }
-        }
-      }
-    }
-
-    return .Ok(DiskCache {
+  fn openAt(a: AllocRef, root: str, policy: RetentionPolicy) -> Result<DiskCache, AllocError> {
+    out := DiskCache {
       ._alloc = a,
       .borrowed = Option<CommittedIndex>.None,
-      .segmentsDir = segmentsDir,
-      .indexPath = indexPath,
+      .root = try ByteBuf.fromStr(a, root),
+      .indexPath = try path_mod.join(a, root, "store.bin"),
       .policy = policy,
-      .nextSegmentId = nextSegmentId,
+      .nextSegmentId = 1,
+      .dataFile = 0,
       .compactions = 0,
-      .segments = segments,
+      .mapped = Vec<CacheFile>.new(a),
+      .segments = Vec<SegmentRecord>.new(a),
       .stagedKeys = Vec<Key128>.new(a),
       .stagedOffsets = Vec<u32>.new(a),
       .stagedLengths = Vec<u32>.new(a),
       .stagedPayload = ByteBuf.new(a),
       .stagedHashSlots = Vec<u32>.new(a),
       .stagedUniqueCount = 0,
-    })
+    }
+    if let .Some(manifest) = try readIndex(a, out.indexPath.asStr()) { try out.use(&manifest) }
+    return .Ok(out)
+  }
+
+  // Makes `manifest` what this handle reads.
+  fn use(self: &mut Self, manifest: &Manifest) -> Result<bool, AllocError> {
+    self.segments.clear()
+    self.nextSegmentId = manifest.next
+    self.dataFile = manifest.file
+    path := try dataPathFor(self._alloc, self.root.asStr(), manifest.file)
+    file := match CacheFile.open(self._alloc, path.asStr()) {
+      .Ok(opened) => opened,
+      .Err(err) => {
+        if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+        return .Ok(false)
+      },
+    }
+    for (i: usize = 0; i < manifest.starts.len(); i++) {
+      const start := manifest.starts.asSlice()[i]
+      if let .Some(segment) = loadSegmentRecord(file.asBytes(), start, manifest.sizes.asSlice()[i]) {
+        try self.segments.push(segment)
+      }
+    }
+    try self.mapped.push(file)
+    return .Ok(true)
   }
 
   /// Only committed arrays and mappings are shared. The coordinator can
@@ -673,9 +674,9 @@ impl DiskCache {
   pub unsafe fn worker(a: AllocRef, index: CommittedIndex) -> DiskCache {
     return DiskCache {
       ._alloc = a, .borrowed = Option<CommittedIndex>.Some(index),
-      .segmentsDir = ByteBuf.new(a), .indexPath = ByteBuf.new(a),
+      .root = ByteBuf.new(a), .indexPath = ByteBuf.new(a),
       .policy = RetentionPolicy.defaultPolicy(),
-      .nextSegmentId = 1, .compactions = 0,
+      .nextSegmentId = 1, .dataFile = 0, .compactions = 0, .mapped = Vec<CacheFile>.new(a),
       .segments = Vec<SegmentRecord>.new(a),
       .stagedKeys = Vec<Key128>.new(a), .stagedOffsets = Vec<u32>.new(a), .stagedLengths = Vec<u32>.new(a),
       .stagedPayload = ByteBuf.new(a), .stagedHashSlots = Vec<u32>.new(a), .stagedUniqueCount = 0,
@@ -938,25 +939,13 @@ impl DiskCache {
     const segs := self.committedSegments()
     totalBytes: u64 = 0
     entries: usize = 0
-    mappedCount: usize = 0
-    i: usize = 0
-    while (i < segs.len) {
-      totalBytes += @cast<u64>(segs[i].file.asBytes().len)
+    for (i: usize = 0; i < segs.len; i++) {
+      totalBytes += @cast<u64>(segs[i].size)
       entries += segs[i].unique
-      match &segs[i].file {
-        .Mapped(mapped) => {
-          if (mapped.isMapped()) {
-            mappedCount = mappedCount + 1
-          }
-        },
-        .Bytes(_) => {},
-      }
-      i = i + 1
     }
     return CacheStats {
       .entryCount = entries,
       .segmentCount = segs.len,
-      .mappedSegmentCount = mappedCount,
       .totalSegmentBytes = totalBytes,
       .compactions = self.compactions,
     }
@@ -991,17 +980,6 @@ impl DiskCache {
       }
     }
     self.stagedPayload.truncate(kept)
-  }
-
-  // Compilation is lock-free. A competing publisher may have replaced the
-  // index (and compacted away segments) since we opened this snapshot.
-  fn changed(self: &Self) -> bool {
-    file := match CacheFile.open(self._alloc, self.indexPath.asStr()) {
-      .Ok(value) => value,
-      .Err(_) => { return self.nextSegmentId != 1 },
-    }
-    raw := file.asBytes()
-    return !validIndex(raw) || readU32Le(raw, 8) != self.nextSegmentId
   }
 
   // Compaction stages newest first. Reverse both ordinals and slot references
@@ -1054,68 +1032,102 @@ impl DiskCache {
     return .Ok(buf)
   }
 
-  /// Publishes all staged writes into a new immutable segment file, atomically updates `index.bin`,
-  /// and automatically compacts if the cache exceeds [`RetentionPolicy`].
+  /// Publishes all staged writes as a new segment, and compacts if the cache exceeds
+  /// [`RetentionPolicy`]. The handle can then read them.
   pub fn flush(self: &mut Self) -> Result<bool, DiskCacheFailure> {
-    if let .Some(_) = self.borrowed { return .Err(cacheError(self._alloc, "worker cache cannot publish")) }
-    a := self._alloc
     if (self.stagedKeys.isEmpty()) { return .Ok(true) }
-    lockPath := match path_mod.join(a, path_mod.parent(self.indexPath.asStr()), "publish.lock") {
-      .Ok(p) => p,
-      .Err(e) => { return .Err(.Alloc(e)) },
+    try self.publish()
+    return match self.reload() {
+      .Ok(value) => .Ok(value),
+      .Err(e) => .Err(.Alloc(e)),
     }
-    lock := match fs.FileLock.acquireExclusive(a, lockPath.asStr()) {
-      .Ok(value) => value,
-      .Err(_) => { return .Err(cacheError(a, "cannot lock cache for publication")) },
+  }
+
+  fn reload(self: &mut Self) -> Result<bool, AllocError> {
+    if let .Some(manifest) = try readIndex(self._alloc, self.indexPath.asStr()) { return self.use(&manifest) }
+    return .Ok(false)
+  }
+
+  /// Like [`DiskCache.flush`] for a handle that is not read afterwards: it no longer has any
+  /// committed records.
+  pub fn publish(self: &mut Self) -> Result<bool, DiskCacheFailure> {
+    if let .Some(_) = self.borrowed { return .Err(cacheError(self._alloc, "worker cache cannot publish")) }
+    if (self.stagedKeys.isEmpty()) { return .Ok(true) }
+    return match self.publishStaged() {
+      .Ok(problem) => problem.len == 0 ? .Ok(true) : .Err(cacheError(self._alloc, problem)),
+      .Err(e) => .Err(.Alloc(e)),
     }
-    if (self.changed()) {
-      latest := try DiskCache.open(a, path_mod.parent(self.indexPath.asStr()), self.policy)
-      // Keep the staged buffers in place, even for large concurrent cold builds.
-      self.segments = latest.segments
-      self.nextSegmentId = latest.nextSegmentId
+  }
+
+  // Returns what went wrong, or nothing.
+  fn publishStaged(self: &mut Self) -> Result<str<'static>, AllocError> {
+    a := self._alloc
+    lockPath := try path_mod.join(a, self.root.asStr(), "publish.lock")
+    locked := fs.FileLock.acquireExclusive(a, lockPath.asStr())
+    if (Type.isVariant(&locked, .Err)) {
+      if let .Err(_) = fs.mkdirAll(a, self.root.asStr()) { return .Ok("cannot create cache directory") }
+      locked = fs.FileLock.acquireExclusive(a, lockPath.asStr())
+      if (Type.isVariant(&locked, .Err)) { return .Ok("cannot lock cache for publication") }
+    }
+    // Compilation is lock-free. Others may have published since this handle was opened.
+    if let .Some(latest) = try readIndex(a, self.indexPath.asStr()) {
+      if (latest.next != self.nextSegmentId || latest.file != self.dataFile) { try self.use(&latest) }
+    } else {
+      self.segments.clear()
+      self.nextSegmentId = 1
+      try self.startFile()
     }
     self.discardShadowedPayloads()
-    try self.appendSegment(false)
+    if (!(try self.appendSegment(false))) { return .Ok("failed to publish cache segment") }
     st := self.stats()
     if (st.totalSegmentBytes > self.policy.maxTotalBytes || st.segmentCount > self.policy.maxSegments
       || st.entryCount > self.policy.maxEntries) {
       return self.compact()
     }
-    return self.publishIndex()
+    return .Ok((try self.publishIndex()) ? "" : "failed to publish cache index")
   }
 
-  fn publishIndex(self: &Self) -> Result<bool, DiskCacheFailure> {
-    bytes := match encodeIndex(self._alloc, self.nextSegmentId, self.segments.asSlice()) {
-      .Ok(value) => value,
-      .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    parts: [1]str = { bytes.asBytes() }
-    return writeAtomicOrFail(self._alloc, self.indexPath.asStr(), parts, "failed to publish cache index")
-  }
-
-  fn appendSegment(self: &mut Self, reversed: bool) -> Result<bool, DiskCacheFailure> {
+  // Chooses a data file that does not exist yet, and drops what an unreadable or older store left.
+  fn startFile(self: &mut Self) -> Result<bool, AllocError> {
     a := self._alloc
-    id := self.nextSegmentId
-    header := match encodeSegmentHeader(a, id) {
-      .Ok(b) => b, .Err(e) => { return .Err(.Alloc(e)) },
+    const old := self.dataFile
+    while (true) {
+      self.dataFile++
+      path := try dataPathFor(a, self.root.asStr(), self.dataFile)
+      if (!fs.exists(a, path.asStr())) { break }
+      if (old == 0) { _ := fs.removeFile(a, path.asStr()) }
     }
-    table := match self.encodeTable(reversed) {
-      .Ok(b) => b, .Err(e) => { return .Err(.Alloc(e)) },
+    if (old == 0) {
+      names: [2]str = { "index.bin", "segments" }
+      first := try path_mod.join(a, self.root.asStr(), names[0])
+      if (fs.exists(a, first.asStr())) {
+        _ := fs.removeFile(a, first.asStr())
+        second := try path_mod.join(a, self.root.asStr(), names[1])
+        _ := fs.removeDirAll(a, second.asStr())
+      }
     }
-    hash := segmentHash(id, self.stagedPayload.asBytes()) ^ segmentHash(id, table.asBytes())
-    file := match segmentPathFor(a, self.segmentsDir.asStr(), id, hash) {
-      .Ok(p) => p, .Err(e) => { return .Err(.Alloc(e)) },
-    }
+    return .Ok(true)
+  }
+
+  fn publishIndex(self: &Self) -> Result<bool, AllocError> {
+    bytes := try encodeIndex(self._alloc, self.nextSegmentId, self.dataFile, self.segments.asSlice())
+    parts: [1]str = { bytes.asBytes() }
+    return .Ok(Type.isVariant(&writeAt(self._alloc, self.indexPath.asStr(), 0, parts[0..1], false), .Ok))
+  }
+
+  // Writes the staged records behind the others in the data file. They cannot be read yet.
+  fn appendSegment(self: &mut Self, reversed: bool) -> Result<bool, AllocError> {
+    a := self._alloc
+    header := try encodeSegmentHeader(a, self.nextSegmentId)
+    table := try self.encodeTable(reversed)
+    path := try dataPathFor(a, self.root.asStr(), self.dataFile)
     parts: [3]str = { header.asBytes(), self.stagedPayload.asBytes(), table.asBytes() }
-    try writeAtomicOrFail(a, file.asStr(), parts, "failed to publish cache segment")
-    loaded := match loadSegmentRecord(a, self.segmentsDir.asStr(), id, hash) {
-      .Ok(v) => v, .Err(e) => { return .Err(.Alloc(e)) },
-    }
-    if let .Some(segment) = loaded {
-      if let .Err(e) = self.segments.push(segment) { return .Err(.Alloc(e)) }
-    } else {
-      return .Err(cacheError(a, "failed to map published cache segment"))
-    }
+    const start := endOf(self.segments.asSlice())
+    if let .Err(_) = writeAt(a, path.asStr(), start, parts[0..3], false) { return .Ok(false) }
+    try self.segments.push(SegmentRecord {
+      .start = start, .ptr = nullptr, .size = parts[0].len + parts[1].len + parts[2].len,
+      .records = 0, .count = self.stagedKeys.len(), .unique = self.stagedUniqueCount, .slots = 0, .capacity = 0,
+    })
     self.nextSegmentId++
     _ := self.takeStaged()
     return .Ok(true)
@@ -1123,31 +1135,47 @@ impl DiskCache {
 
   // Walk newest first, keeping only the final value for each key. If only
   // the segment count overflowed, merge the small recent runs and leave
-  // large, older builds mapped. An edit shouldn't copy a whole compiler.
-  fn compact(self: &mut Self) -> Result<bool, DiskCacheFailure> {
+  // large, older builds where they are. An edit shouldn't copy a whole compiler.
+  fn compact(self: &mut Self) -> Result<str<'static>, AllocError> {
     a := self._alloc
-    st := self.stats()
+    // The segment that was just written has to be readable, too.
+    path := try dataPathFor(a, self.root.asStr(), self.dataFile)
+    whole := match CacheFile.open(a, path.asStr()) {
+      .Ok(opened) => opened,
+      .Err(_) => { return .Ok("failed to map cache") },
+    }
+    const st := self.stats()
+    segs := self.segments.asSlice()
     keep := 0usize
     if (st.totalSegmentBytes <= self.policy.maxTotalBytes && st.entryCount <= self.policy.maxEntries) {
       keep = self.policy.maxSegments / 2
     }
-    old := Vec<SegmentRecord>.new(a)
-    while (self.segments.len() > keep) {
-      if let .Some(seg) = self.segments.pop() {
-        if let .Err(e) = old.push(seg) { return .Err(.Alloc(e)) }
-      }
+    // What earlier merges left behind counts as well. Start over when it is most of the file.
+    recent: u64 = 0
+    kept: u64 = 0
+    for (i: usize = 0; i < segs.len; i++) {
+      if (i < keep) { kept += @cast<u64>(segs[i].size) } else { recent += @cast<u64>(segs[i].size) }
     }
-    segs := old.asSlice()
-    s := 0usize
+    if (keep > 0 && endOf(segs) > kept + kept / 4 + recent + 1048576) {
+      keep = 0
+      kept = 0
+    }
+    s := segs.len
     // Leave room for more edits after reaching the byte limit. In particular,
     // a full cache must not trigger a gigabyte rewrite on every invocation.
     budget := self.policy.maxTotalBytes
     if (st.totalSegmentBytes > budget) { budget -= budget / 4 }
-    if (keep > 0) { budget -= self.stats().totalSegmentBytes }
+    budget -= kept
     size := @cast<u64>(SEGMENT_HEADER_BYTES + FOOTER_BYTES)
-    while (s < segs.len && self.policy.maxSegments > 0 && self.stagedUniqueCount < self.policy.maxEntries) {
-      segment := &segs[s]
-      s++
+    records := Vec<SegmentRecord>.new(a)
+    for (i: usize = 0; i < segs.len; i++) { try records.push(segs[i]) }
+    while (s > keep && self.policy.maxSegments > 0 && self.stagedUniqueCount < self.policy.maxEntries) {
+      s--
+      const at := &records.asSlice()[s]
+      segment := match loadSegmentRecord(whole.asBytes(), at.start, @cast<u64>(at.size)) {
+        .Some(found) => found,
+        .None => { continue },
+      }
       i := segment.count
       while (i > 0 && self.stagedUniqueCount < self.policy.maxEntries) {
         i--
@@ -1159,23 +1187,39 @@ impl DiskCache {
           if (next + @cast<u64>(slots * 4) > budget || next > 0x7FFFFFFFu64) {
             // Stop at this generation. An older version of this key may
             // otherwise fit and take the place of the evicted record.
-            s = segs.len
+            s = keep
             break
           }
-          try self.put(key, value)
+          if let .Err(failed) = self.put(key, value) {
+            return match failed { .Alloc(oom) => .Err(oom), .Cache(_) => .Ok("failed to compact cache") }
+          }
           size = next
         }
       }
     }
-    if (!self.stagedKeys.isEmpty()) { try self.appendSegment(true) }
-    try self.publishIndex()
-    self.compactions++
-    for (i := 0usize; i < segs.len; i++) {
-      if let .Ok(file) = segmentPathFor(a, self.segmentsDir.asStr(), segs[i].segmentId, segs[i].contentHash) {
-        _ := fs.removeFile(a, file.asStr())
-      }
+    const old := self.dataFile
+    if (keep == 0) {
+      self.segments.clear()
+      try self.startFile()
     }
-    return .Ok(true)
+    const end := endOf(records.asSlice())
+    self.segments.truncate(keep)
+    if (!self.stagedKeys.isEmpty()) {
+      if (keep > 0) {
+        // Behind the merged segments, which others may be reading.
+        try self.segments.push(SegmentRecord {
+          .start = end, .ptr = nullptr, .size = 0, .records = 0, .count = 0, .unique = 0, .slots = 0, .capacity = 0,
+        })
+      }
+      if (!(try self.appendSegment(true))) { return .Ok("failed to publish cache segment") }
+      if (keep > 0) { _ := self.segments.remove(keep) }
+    }
+    if (!(try self.publishIndex())) { return .Ok("failed to publish cache index") }
+    self.compactions++
+    if (old != self.dataFile) {
+      if let .Ok(stale) = dataPathFor(a, self.root.asStr(), old) { _ := fs.removeFile(a, stale.asStr()) }
+    }
+    return .Ok("")
   }
 }
 
@@ -1234,14 +1278,12 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
     expectEqual<usize>(st.entryCount, 3)
     expectEqual<usize>(cache.segments.asSlice()[0].records, SEGMENT_HEADER_BYTES + 11 + 11 + 13)
     expectEqual<usize>(st.segmentCount, 1)
-    expectEqual<usize>(st.mappedSegmentCount, 1)
   }
 
   // Reopen from disk and verify zero-copy read directly from MappedFile.
   {
     reopened := expectOk<DiskCache, DiskCacheFailure>(DiskCache.open(a, td.path(), defPol))
     expectEqual<usize>(reopened.stats().entryCount, 3)
-    expectEqual<usize>(reopened.stats().mappedSegmentCount, 1)
     match reopened.getSlice(k2) {
       .Some(s) => { expectStrEqual(s, "payload-two") },
       .None => { expectTrue(false) },
@@ -1274,9 +1316,9 @@ test "DiskCache put, zero-copy getSlice, mmap flush, reopen, mergeStaged, and co
     expectFalse(compactCache.contains(k1))
     expectFalse(compactCache.contains(k2))
 
-    segDir := expectOk(td.join("segments"))
-    files := expectOk<Vec<ByteBuf>, FsError>(fs.listDir(a, segDir.asStr()))
-    expectEqual<usize>(files.len(), 1)
+    // The manifest, the lock and one data file.
+    files := expectOk<Vec<ByteBuf>, FsError>(fs.listDir(a, td.path()))
+    expectEqual<usize>(files.len(), 3)
 
     // A publisher opened before compaction must retain the other writer's
     // new key and must never resurrect the evicted keys from its old view.
