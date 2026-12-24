@@ -16,6 +16,7 @@ import c.ident { IdentTable }
 import c.int128 { I128 }
 import lang.config as Config
 import lang.generics { appendSanitized, encodeCanonicalTypeArg }
+import lang.slices { isSilkInferTVarTag }
 import lang.interfaces {
   InterfaceMethodSpec,
   InterfaceRecord,
@@ -42,7 +43,9 @@ import lang.type {
 import lang.typed_tree { Span }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
+import std.collections.slice { compareBytes, sortBy }
 import std.collections.vec { Vec }
+import std.mem.ops { Ordering }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 test import std.testing { expectEqual, expectFalse, expectOk, expectSome, expectStrEqual, expectTrue, testAlloc }
@@ -303,6 +306,10 @@ pub fn canonicalServiceKey(
   var out = ByteBuf.new(a)
   if (!isValidServiceType(svcTy, types)) {
     try out.pushBytes("invalid")
+    // Pattern variables in ?W, R must remain separate until inference binds them.
+    if (svcTy.isValid() && isSilkInferTVarTag(types, svcTy)) {
+      try out.pushBytes(types.tagRecord(types.node(types.unbrandValue(svcTy)).tag).identity.tagName.asBytes())
+    }
     return .Ok(out)
   }
   try out.pushBytes(serviceInterfaceModule(svcTy, types))
@@ -398,6 +405,303 @@ pub fn findServiceIndex(
 }
 
 // ---------------------------------------------------------------------------
+// Error rows. The empty row uses TypeId.invalid(), a singleton its payload type.
+// Larger rows are ordinary tagged enums owned by the prelude, so modules, Result,
+// Exit and typed drops all use the existing tagged-enum representation.
+// ---------------------------------------------------------------------------
+const ERROR_ROW_PREFIX: str = "__silk_errors__"
+
+fn errorDomain(types: &TypeArena, ty: TypeId) -> TypeId {
+  if (!ty.isValid()) { return ty }
+  return types.unwrapLifetimeApp(types.unqualified(ty))
+}
+
+fn errorVariants(types: &TypeArena, ty: TypeId) -> &[EnumVariantSpec] {
+  const t = errorDomain(types, ty)
+  if (t.isValid() && types.node(t).kind == TypeKind.Tag) {
+    const rec = types.tagRecord(types.node(t).tag)
+    if (rec.isTaggedEnum && sameBytes(rec.identity.ownerModule.asBytes(), Config.PRELUDE_MODULE)) {
+      const name = rec.identity.tagName.asBytes()
+      const prefix = ERROR_ROW_PREFIX[..]
+      if (name.len > prefix.len && sameBytes(name[0..prefix.len], prefix)) {
+        return rec.variants.asSlice()
+      }
+    }
+  }
+  var empty: &[EnumVariantSpec] = {}
+  return empty
+}
+
+/// True only for the synthetic carrier of a multi-domain error.
+pub fn isErrorRow(types: &TypeArena, ty: TypeId) -> bool {
+  return errorVariants(types, ty).len != 0
+}
+
+pub fn errorRowLen(types: &TypeArena, row: TypeId) -> u32 {
+  if (!row.isValid()) { return 0 }
+  const vs = errorVariants(types, row)
+  return vs.len == 0 ? 1u32 : @cast<u32>(vs.len)
+}
+
+pub fn errorRowMember(types: &TypeArena, row: TypeId, idx: u32) -> TypeId {
+  const vs = errorVariants(types, row)
+  if (@cast<usize>(idx) < vs.len) { return vs[@cast<usize>(idx)].payloadTy }
+  if (idx == 0) { return row }
+  return TypeId.invalid()
+}
+
+// One total order for both declaration sorting and merging. Names precede
+// structural types, and homonyms are adjacent even across imported modules.
+// Reconstructed structural types need not have the same arena node. Compare
+// the same shape used by encodeCanonicalTypeArg without allocating a key.
+fn compareDomain(types: &TypeArena, a: TypeId, b: TypeId) -> Ordering {
+  const left = types.unwrapLifetimeApp(types.desugarTypedef(a))
+  const right = types.unwrapLifetimeApp(types.desugarTypedef(b))
+  if (left.equals(right)) { return .Equal }
+  const x = types.node(left)
+  const y = types.node(right)
+  if (x.kind != y.kind) {
+    if (x.kind == TypeKind.Tag) { return .Less }
+    if (y.kind == TypeKind.Tag) { return .Greater }
+    return @cast<u32>(x.kind) < @cast<u32>(y.kind) ? .Less : .Greater
+  }
+  match x.kind {
+    TypeKind.Scalar => { return left.index < right.index ? .Less : .Greater },
+    TypeKind.Tag => {
+      const l = &types.tagRecord(x.tag).identity
+      const r = &types.tagRecord(y.tag).identity
+      const name = compareBytes(&l.tagName, &r.tagName)
+      if (name != .Equal) { return name }
+      return compareBytes(&l.ownerModule, &r.ownerModule)
+    },
+    TypeKind.BitInt => {
+      if (x.bitIntWidth != y.bitIntWidth) { return x.bitIntWidth < y.bitIntWidth ? .Less : .Greater }
+      if (x.bitIntSigned != y.bitIntSigned) { return x.bitIntSigned ? .Less : .Greater }
+      return .Equal
+    },
+    TypeKind.Brand => {
+      const labels = compareBytes(&x.brandLabels, &y.brandLabels)
+      if (labels != .Equal) { return labels }
+    },
+    TypeKind.Ref => {
+      if (x.refIsMut != y.refIsMut) { return x.refIsMut ? .Less : .Greater }
+      if (x.refFieldMask != y.refFieldMask) { return x.refFieldMask < y.refFieldMask ? .Less : .Greater }
+    },
+    TypeKind.Qualified => {
+      if (!x.quals.equals(y.quals)) { return x.quals.bits < y.quals.bits ? .Less : .Greater }
+    },
+    TypeKind.Array => {
+      if (x.arrayKind != y.arrayKind) { return @cast<u32>(x.arrayKind) < @cast<u32>(y.arrayKind) ? .Less : .Greater }
+      if (x.arrayLen != y.arrayLen) { return x.arrayLen < y.arrayLen ? .Less : .Greater }
+    },
+    TypeKind.Function => {
+      if (x.isVariadic != y.isVariadic) { return x.isVariadic ? .Less : .Greater }
+      if (x.params.len() != y.params.len()) { return x.params.len() < y.params.len() ? .Less : .Greater }
+      for (var i = 0usize; i < x.params.len(); i++) {
+        const order = compareDomain(types, x.params.asSlice()[i], y.params.asSlice()[i])
+        if (order != .Equal) { return order }
+      }
+    },
+    _ => {},
+  }
+  return compareDomain(types, x.inner, y.inner)
+}
+
+/// Compare nominal identities, never C assignment compatibility. In particular,
+/// two enum domains remain distinct even if both use the same underlying scalar.
+pub fn sameErrorDomain(types: &TypeArena, a: TypeId, b: TypeId) -> bool {
+  if (a.equals(b)) { return true }
+  if (!a.isValid() || !b.isValid()) { return false }
+  const left = errorDomain(types, a)
+  const right = errorDomain(types, b)
+  if (left.equals(right)) { return true }
+  // Scalar and nominal nodes are interned per arena.
+  const k = types.node(left).kind
+  if (k != types.node(right).kind || k == TypeKind.Scalar || k == TypeKind.Tag) { return false }
+  return compareDomain(types, left, right) == Ordering.Equal
+}
+
+pub fn errorRowIndex(types: &TypeArena, row: TypeId, member: TypeId) -> u32 {
+  if (!member.isValid() || !row.isValid()) { return ~0u32 }
+  const vs = errorVariants(types, row)
+  if (vs.len == 0 && sameErrorDomain(types, row, member)) { return 0 }
+  for (var i = 0usize; i < vs.len; i++) {
+    if (sameErrorDomain(types, vs[i].payloadTy, member)) { return @cast<u32>(i) }
+  }
+  return ~0u32
+}
+
+/// Both rows are in canonical order, so each destination entry is visited at most once.
+pub fn errorsSubset(types: &TypeArena, fromTy: TypeId, toTy: TypeId) -> bool {
+  if (!fromTy.isValid() || fromTy.equals(toTy)) { return true }
+  if (!toTy.isValid()) { return false }
+  const src = errorVariants(types, fromTy)
+  if (src.len == 0) { return errorRowIndex(types, toTy, fromTy) != ~0u32 }
+  const dst = errorVariants(types, toTy)
+  if (src.len > dst.len) { return false }
+  var i = 0usize
+  for (var j = 0usize; j < dst.len; j++) {
+    if (sameErrorDomain(types, src[i].payloadTy, dst[j].payloadTy)) {
+      i++
+      if (i == src.len) { return true }
+    }
+  }
+  return false
+}
+
+fn domainName(types: &TypeArena, ty: TypeId) -> &[u8] {
+  const n = types.node(ty)
+  if (n.kind == TypeKind.Tag) {
+    return types.tagRecord(n.tag).identity.tagName.asBytes()
+  }
+  var empty: &[u8] = ""
+  return empty
+}
+
+/// Build a carrier from already normalized, sorted and distinct domains.
+pub fn materializeErrors(types: &mut TypeArena, domains: &[TypeId]) -> Result<TypeId, AllocError> {
+  if (domains.len == 0) { return .Ok(TypeId.invalid()) }
+  if (domains.len == 1) { return .Ok(domains[0]) }
+  const a = types.allocator()
+  var key = ByteBuf.new(a)
+  for (var i = 0usize; i < domains.len; i++) {
+    _ = try encodeCanonicalTypeArg(&mut key, domains[i], types, 0)
+    try key.push(0)
+  }
+  const hash = ContentHash.digits(ContentHash.of(key.asBytes()))
+  var name = try ByteBuf.withCapacity(a, ERROR_ROW_PREFIX.len + 40)
+  try name.pushStr(ERROR_ROW_PREFIX)
+  try name.pushStr(hash.asStr())
+  const tag = try types.internCanonicalTag(TagKind.Struct, Config.PRELUDE_MODULE, name.asBytes(), true, Config.PRELUDE_MODULE_ID)
+  if (types.tagRecord(tag).isComplete) {
+    return types.tagType(tag)
+  }
+  try name.pushBytes("_payload")
+  const payload = try types.internCanonicalTag(TagKind.Union, Config.PRELUDE_MODULE, name.asBytes(), true, Config.PRELUDE_MODULE_ID)
+  var fields = try Vec<FieldSpec>.withCapacity(a, domains.len)
+  var variants = try Vec<EnumVariantSpec>.withCapacity(a, domains.len)
+  for (var i = 0usize; i < domains.len; i++) {
+    const label = domainName(types, domains[i])
+    var arm = ByteBuf.new(a)
+    if (label.len == 0
+      || (i > 0 && sameBytes(label, domainName(types, domains[i - 1])))
+      || (i + 1 < domains.len && sameBytes(label, domainName(types, domains[i + 1])))) {
+      try arm.pushBytes("__domain")
+      try arm.pushU64(@cast<u64>(i))
+    } else {
+      try arm.pushBytes(label)
+    }
+    try fields.push(plainField(try arm.clone(a), domains[i]))
+    try variants.push(EnumVariantSpec {
+      .name = arm,
+      .tagValue = I128.fromI64(@cast<i64>(i)),
+      .isUnsigned = true,
+      .payloadKind = VariantPayloadKind.Tuple,
+      .unionFieldIndex = @cast<u32>(i),
+      .payloadTy = domains[i],
+      .arity = 1,
+    })
+  }
+  if (!types.tagRecord(payload).isComplete) {
+    _ = types.completeRecord(payload, fields, 0, 0)
+  }
+  const discr = types.scalar(domains.len <= 256 ? ScalarKind.UnsignedChar : ScalarKind.UnsignedInt)
+  const payloadTy = try types.tagType(payload)
+  var pair = try Vec<FieldSpec>.withCapacity(a, 2)
+  try pair.push(plainField(try ByteBuf.fromSlice(a, "__tag"), discr))
+  try pair.push(plainField(try ByteBuf.fromSlice(a, "__payload"), payloadTy))
+  _ = types.completeTaggedEnum(tag, pair, variants, discr)
+  return types.tagType(tag)
+}
+
+// Parse a long annotation in one batch. Materializing each prefix would
+// register a quadratic number of fields in the type arena.
+struct ErrorSortKey<'a> {
+  ty: TypeId,
+  types: &'a TypeArena,
+}
+
+fn compareErrorKeys(left: &ErrorSortKey, right: &ErrorSortKey) -> Ordering {
+  return compareDomain(left.types, left.ty, right.ty)
+}
+
+/// Canonicalize a declaration with multiple entries, including spliced rows.
+pub fn canonicalErrors(a: AllocRef, types: &mut TypeArena, entries: &[TypeId]) -> Result<TypeId, AllocError> {
+  var keys = try Vec<ErrorSortKey>.withCapacity(a, entries.len)
+  for (var i = 0usize; i < entries.len; i++) {
+    const n = errorRowLen(types, entries[i])
+    for (var j = 0u32; j < n; j++) {
+      const ty = errorDomain(types, errorRowMember(types, entries[i], j))
+      try keys.push(ErrorSortKey { .ty = ty, .types = types })
+    }
+  }
+  sortBy<ErrorSortKey>(keys.asMutSlice(), compareErrorKeys)
+  var domains = try Vec<TypeId>.withCapacity(a, keys.len())
+  for (var i = 0usize; i < keys.len(); i++) {
+    if (i == 0 || compareErrorKeys(keys.at(i - 1), keys.at(i)) != Ordering.Equal) {
+      try domains.push(keys.at(i).ty)
+    }
+  }
+  return materializeErrors(types, domains.asSlice())
+}
+
+/// Union of two rows. Never expand a domain's own enum cases.
+pub fn mergeErrors(a: AllocRef, types: &mut TypeArena, left: TypeId, right: TypeId) -> Result<TypeId, AllocError> {
+  if (!right.isValid() || left.equals(right)) { return .Ok(left) }
+  if (!left.isValid()) { return .Ok(right) }
+  if (errorsSubset(types, right, left)) { return .Ok(left) }
+  if (errorsSubset(types, left, right)) { return .Ok(right) }
+  const n = errorRowLen(types, left)
+  const m = errorRowLen(types, right)
+  if (n == 1 && m == 1) {
+    const l = errorDomain(types, left)
+    const r = errorDomain(types, right)
+    const ordered = compareDomain(types, l, r) == Ordering.Less
+    var pair: [2]TypeId = { ordered ? l : r, ordered ? r : l }
+    return materializeErrors(types, pair[..])
+  }
+  var domains = try Vec<TypeId>.withCapacity(a, @cast<usize>(n) + @cast<usize>(m))
+  var i = 0u32
+  var j = 0u32
+  while (i < n || j < m) {
+    const l = errorDomain(types, errorRowMember(types, left, i))
+    const r = errorDomain(types, errorRowMember(types, right, j))
+    if (i == n) {
+      try domains.push(r)
+      j++
+    } else if (j == m) {
+      try domains.push(l)
+      i++
+    } else if (sameErrorDomain(types, l, r)) {
+      try domains.push(l)
+      i++
+      j++
+    } else if (compareDomain(types, l, r) == Ordering.Less) {
+      try domains.push(l)
+      i++
+    } else {
+      try domains.push(r)
+      j++
+    }
+  }
+  return materializeErrors(types, domains.asSlice())
+}
+
+/// Subtract one domain. The checker diagnoses absent domains at the catch site.
+pub fn removeError(a: AllocRef, types: &mut TypeArena, row: TypeId, member: TypeId) -> Result<TypeId, AllocError> {
+  const idx = errorRowIndex(types, row, member)
+  if (idx == ~0u32) { return .Ok(row) }
+  const n = errorRowLen(types, row)
+  if (n == 1) { return .Ok(TypeId.invalid()) }
+  if (n == 2) { return .Ok(errorRowMember(types, row, 1 - idx)) }
+  var domains = try Vec<TypeId>.withCapacity(a, @cast<usize>(n - 1))
+  for (var i = 0u32; i < n; i++) {
+    if (i != idx) { try domains.push(errorRowMember(types, row, i)) }
+  }
+  return materializeErrors(types, domains.asSlice())
+}
+
+// ---------------------------------------------------------------------------
 // 3-way suspendible exit wire type (`__silk_exit_wire__<hash16>`)
 // ---------------------------------------------------------------------------
 /// Returns the `u8` placeholder `Ok` payload type for `void` results (`Result<u8, E>`), else `resTy`.
@@ -428,7 +732,9 @@ pub fn materializeSuspendWireType(
   try enc.pushBytes("silk-exit-wire-v1:")
   if (hasErr) {
     const okPay = resultOkPayloadType(resTy, types)
-    try enc.pushBytes("F|")
+    // `void ! E` and `u8 ! E` look the same in memory. Their types differ, so that the type of an
+    // effect function pointer tells which one it returns.
+    try enc.pushBytes(resIsVoid ? "FV|" : "F|")
     _ = try encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(okPay))), types, 0)
     try enc.push(124)
     _ = try encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(errTy))), types, 0)
@@ -563,6 +869,51 @@ pub fn materializeSuspendWireType(
   }
   types.setTagExitWire(wireTagId, true)
   return types.tagType(wireTagId)
+}
+
+/// What calling a `*effect fn(...) -> T ! E ? S` takes and returns.
+pub owned struct EffectFnPtrInfo {
+  pub fnTy: TypeId,
+  pub retTy: TypeId,
+  pub errTy: TypeId,
+  pub wireTy: TypeId,
+  pub services: Vec<TypeId>,
+}
+
+/// Reads the effect signature back from the type of a pointer to a suspendible `effect fn`. The
+/// result type gives it away, and the services are the last parameters.
+pub fn effectFnPtrInfo(a: AllocRef, ptrTy: TypeId, types: &mut TypeArena) -> Result<Option<EffectFnPtrInfo>, AllocError> {
+  const uq = types.unbrandValue(ptrTy)
+  if (!uq.isValid() || types.node(uq).kind != TypeKind.Pointer) {
+    return .Ok(.None)
+  }
+  const fnTy = types.unbrandValue(types.node(uq).inner)
+  if (!types.isFunction(fnTy)) {
+    return .Ok(.None)
+  }
+  const wireTy = types.node(fnTy).inner
+  const wireTag = match tagIdOfType(types, wireTy) { .Some(t) => t, .None => { return .Ok(.None) } }
+  if (!types.tagRecord(wireTag).isExitWire) {
+    return .Ok(.None)
+  }
+  var services = Vec<TypeId>.new(a)
+  const params = types.node(fnTy).params.asSlice()
+  var first = params.len
+  while (first > 0 && isValidServiceType(params[first - 1], types)) { first = first - 1 }
+  while (first < params.len) {
+    try services.push(params[first])
+    first = first + 1
+  }
+  var retTy = types.voidType()
+  var errTy = TypeId.invalid()
+  const variants = types.tagRecord(wireTag).variants.asSlice()
+  if (variants[0].payloadTy.isValid()) { retTy = variants[0].payloadTy }
+  if (variants.len == 3) {
+    errTy = variants[1].payloadTy
+    const voidWire = try materializeSuspendWireType(types.voidType(), errTy, types)
+    if (types.unbrandValue(voidWire).equals(types.unbrandValue(wireTy))) { retTy = types.voidType() }
+  }
+  return .Ok(.Some(EffectFnPtrInfo { .fnTy = fnTy, .retTy = retTy, .errTy = errTy, .wireTy = wireTy, .services = services }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,6 +1433,29 @@ pub fn materializeErrorTraceType(types: &mut TypeArena, idents: &mut IdentTable)
     _ = types.completeRecord(traceTag, tf, 0, 0)
   }
   return types.tagType(traceTag)
+}
+
+test "lang.effects domain identity survives splicing, shadowed names, and subtraction" {
+  const a = testAlloc()
+  var types = expectOk(TypeArena.new(a))
+  const l = expectOk(types.internCanonicalTag(TagKind.Struct, "left", "Failure", true, 1))
+  const r = expectOk(types.internCanonicalTag(TagKind.Struct, "right", "Failure", true, 2))
+  const left = expectOk(types.tagType(l))
+  const right = expectOk(types.tagType(r))
+  const alias = expectOk(types.typedefOf("Alias", right))
+  const extra = types.intType()
+  const both = expectOk(mergeErrors(a, &mut types, alias, left))
+  const before = types.tagCount()
+  var entries: [4]TypeId = { extra, right, both, TypeId.invalid() }
+  const all = expectOk(canonicalErrors(a, &mut types, entries[..]))
+  expectEqual(types.tagCount(), before + 2)
+  expectEqual(errorRowLen(&types, all), 3u32)
+  expectTrue(expectOk(mergeErrors(a, &mut types, extra, both)).equals(all))
+  expectTrue(errorsSubset(&types, both, all))
+  expectFalse(errorsSubset(&types, all, both))
+  expectTrue(expectOk(removeError(a, &mut types, all, extra)).equals(both))
+  expectTrue(expectOk(removeError(a, &mut types, both, alias)).equals(left))
+  expectFalse(expectOk(removeError(a, &mut types, right, alias)).isValid())
 }
 
 test "lang.effects service sorting, suspend wire, lazy Effect/send closure, and error trace" {
