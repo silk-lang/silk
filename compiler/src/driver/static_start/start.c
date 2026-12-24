@@ -112,8 +112,9 @@ int nanosleep(const void *wanted, void *left) { return (int)CALL2(SYS_nanosleep,
  * A small chunk that is freed goes to a list for its exact size and keeps its "used" flag, so it is
  * never merged until `flushSmall`. New small chunks are cut from `cut`, one larger chunk at a time.
  * Other free chunks are merged with free neighbours and kept in lists by size. `bits` tells which
- * lists have entries. `top` is the free end of the heap. The largest requests get a mapping of
- * their own.
+ * lists have entries. `top` is the free end of the heap, and what is before it is always in use. It
+ * has no header: that would touch a page before the program does, and the kernel can map several
+ * pages at once only where none is mapped yet. The largest requests get a mapping of their own.
  */
 
 enum {
@@ -222,7 +223,7 @@ static void release(Chunk *c, u64 size) {
   if (after == top) {
     top = c;
     topSize += size;
-    c->head = topSize | before;
+    c->head = topSize | BEFORE; /* not in use, for a second `free` to notice */
     return;
   }
   if (!(after->head & USED)) {
@@ -282,7 +283,6 @@ static int extendBy(u64 size, u64 more) {
       heapFresh = (u8 *)at;
       top = (Chunk *)(at + 8);
       topSize = end - at - 16;
-      top->head = topSize | BEFORE;
       return 1;
     }
   } else if ((u8 *)top + topSize + 8 == heapEnd) {
@@ -290,7 +290,6 @@ static int extendBy(u64 size, u64 more) {
     if ((u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
       useHugePages((u64)heapEnd, end);
       topSize += end - (u64)heapEnd;
-      top->head = topSize | (top->head & BEFORE);
       heapEnd = (u8 *)end;
       return 1;
     }
@@ -306,7 +305,7 @@ static int extendBy(u64 size, u64 more) {
     top = NULL;
     fence->head = LEAST | USED | BEFORE;
     if (rest >= LEAST) {
-      old->head = rest | USED | (old->head & BEFORE);
+      old->head = rest | USED | BEFORE;
       release(old, rest);
     }
   }
@@ -314,7 +313,6 @@ static int extendBy(u64 size, u64 more) {
   heapFresh = (u8 *)at;
   top = (Chunk *)(at + 8);
   topSize = wanted - 16;
-  top->head = topSize | BEFORE;
   return 1;
 }
 
@@ -330,9 +328,8 @@ static Chunk *fromTop(u64 size) {
   c = top;
   top = AT(c, size);
   topSize -= size;
-  top->head = topSize | BEFORE;
-  c->head = size | USED | (c->head & BEFORE);
-  if ((u8 *)top + 8 > heapFresh) { heapFresh = (u8 *)top + 8; }
+  c->head = size | USED | BEFORE;
+  if ((u8 *)top > heapFresh) { heapFresh = (u8 *)top; }
   return c;
 }
 
@@ -512,7 +509,6 @@ static void trim(void) {
   if ((u8 *)top + topSize + 8 == heapEnd && end < (u64)heapEnd
       && (u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
     topSize -= (u64)heapEnd - end;
-    top->head = topSize | (top->head & BEFORE);
     heapEnd = (u8 *)end;
     if (heapFresh > heapEnd) { heapFresh = heapEnd; }
   }
@@ -617,9 +613,8 @@ void *realloc(void *data, u64 wanted) {
         if (topSize >= size - have + 2 * LEAST || (extend(size - have) && after == top)) {
           topSize -= size - have;
           top = AT(c, size);
-          top->head = topSize | BEFORE;
           c->head = size | (c->head & FLAGS);
-          if ((u8 *)top + 8 > heapFresh) { heapFresh = (u8 *)top + 8; }
+          if ((u8 *)top > heapFresh) { heapFresh = (u8 *)top; }
           return data;
         }
       } else if (!(after->head & USED) && have + SIZE(after) >= size) {

@@ -889,10 +889,14 @@ static void useBuffer(File *f, u8 *buffer, u64 size) {
   empty(f);
 }
 
-/* Choose the kind of buffering at the first use. */
+/* Whether reading a terminal has to show what a program wrote to another one first. */
+INLINE int hasPrompt(void) { return stdout != NULL && (stdout->flags & (LINES | WRITING)) == (LINES | WRITING); }
+
+/* Choose the kind of buffering at the first use. For a file that is only read, whether it is a
+   terminal can wait until it matters. */
 static void settle(File *f) {
   u8 *block = NULL;
-  if (!(f->flags & KNOWN)) {
+  if (!(f->flags & KNOWN) && (!(f->flags & NO_WRITES) || hasPrompt())) {
     const int before = errno;
     f->flags |= KNOWN;
     if (isatty(f->fd)) { f->flags |= LINES; }
@@ -1028,9 +1032,7 @@ static int startReading(File *f) {
 static i64 readSome(File *f, u8 *out, u64 size) {
   i64 count;
   /* Show a prompt before waiting for the answer. */
-  if ((f->flags & (LINES | UNBUFFERED)) && (stdout->flags & (LINES | WRITING)) == (LINES | WRITING)) {
-    flushOut(stdout);
-  }
+  if ((f->flags & (LINES | UNBUFFERED)) && hasPrompt()) { flushOut(stdout); }
   count = read(f->fd, out, size);
   if (count <= 0) { f->flags |= count == 0 ? AT_END : FAILED; }
   return count;

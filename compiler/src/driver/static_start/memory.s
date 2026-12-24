@@ -217,25 +217,29 @@ memset:
   mov [rdi+rdx-2], cx
 9:
   ret
-4:
+4: # above 32
   movups [rdi], xmm0
   movups [rdi+16], xmm0
+  cmp rdx, 64
+  ja 5f
   movups [rdi+rdx-32], xmm0
   movups [rdi+rdx-16], xmm0
-  cmp rdx, 64
-  jbe 9b
+  ret
+5: # above 64
   movups [rdi+32], xmm0
   movups [rdi+48], xmm0
+  cmp rdx, 2048
+  jae 7f
   movups [rdi+rdx-64], xmm0
   movups [rdi+rdx-48], xmm0
+  movups [rdi+rdx-32], xmm0
+  movups [rdi+rdx-16], xmm0
   cmp rdx, 128
   jbe 9b
   lea r8, [rdi+rdx-64]
   add rdi, 64
   and rdi, -64
-  cmp rdx, 2048
-  jae 6f
-5:
+6:
   cmp rdi, r8
   jae 9b
   movaps [rdi], xmm0
@@ -243,12 +247,14 @@ memset:
   movaps [rdi+32], xmm0
   movaps [rdi+48], xmm0
   add rdi, 64
-  jmp 5b
-6:
+  jmp 6b
+7: # From start to end only, as the kernel maps fresh pages faster in this order
   mov r9, rax
-  mov eax, esi
-  mov rcx, r8
+  lea rcx, [rdi+rdx]
+  add rdi, 64
+  and rdi, -64
   sub rcx, rdi
+  mov eax, esi
   rep stosb
   mov rax, r9
   ret
