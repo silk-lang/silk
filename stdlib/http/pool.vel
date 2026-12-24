@@ -2,7 +2,7 @@
 // Use a separate pool per transport and trust policy. No replay on failure.
 import std.http as http { Message, Header, HttpError, Options }
 import std.http.redirect
-import std.http.message as message { RequestReader }
+import std.http.message as message { RequestReader, RequestHead, Destination }
 import std.collections { Vec, ByteBuf }
 pub import std.net { TcpStream }
 import std.net { TcpListener, Endpoint }
@@ -10,8 +10,10 @@ import std.time { Instant }
 import std.io { Reader, Writer, IoError }
 import std.text
 import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 import std.thread
+import std.sync.atomic { AtomicUsize, Ordering }
 test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectStrEqual }
 
 pub owned struct Entry<T> {
@@ -20,6 +22,11 @@ pub owned struct Entry<T> {
   since: Instant,
   pub stream: T,
 }
+
+// The socket of an idle stream that rested longer than this is checked before
+// it carries a request. Below it the check could hardly notice more than the
+// last read did.
+pub const RESTED_NS: u64 = 100000
 
 pub struct Limits {
   pub maxIdle: usize,
@@ -33,75 +40,170 @@ impl Limits {
   }
 }
 
+/// Where the next request goes. It keeps the last address, so repeating one
+/// skips parsing and validation. An implementation detail.
+pub owned struct Route {
+  _address: ByteBuf,
+  _host: ByteBuf,
+  _port: u16,
+  _to: Destination,
+}
+
+impl Route {
+  pub fn new(a: AllocRef) -> Self {
+    route: Self = { ByteBuf.new(a), ByteBuf.new(a), 0, Destination.new(a) }
+    return route
+  }
+
+  fn store(self: &mut Self, address: str, host: str) -> Result<bool, AllocError> {
+    try self._host.pushStr(host)
+    return self._address.pushStr(address)
+  }
+
+  pub fn host(self: &Self) -> str { return self._host.asStr() }
+  pub fn port(self: &Self) -> u16 { return self._port }
+
+  pub fn request<'b>(self: &'b Self, method: str<'b>, fields: &'b [Header]) -> Result<RequestHead<'b>, HttpError> {
+    return self._to.request(method, fields)
+  }
+
+  /// Point the storage at an absolute URL with the scheme of the pool.
+  pub fn select(self: &mut Self, address: str, secure: bool) -> Result<bool, HttpError> {
+    if (!self._address.isEmpty() && self._address.eqStr(address)) return .Ok(true)
+      self._address.clear()
+    self._host.clear()
+    u := try http.parseAddress(address, secure ? "https" : "http")
+    self._port = match u.port { .Some(n) => n, .None => secure ? 443 : 80, }
+    try self._to.set(u.authority, u.path, u.query)
+    if (self._port == 0) return .Err(.InvalidUrl)
+      if let .Err(_) = self.store(address, u.host) {
+      self._address.clear()
+      return .Err(.OutOfMemory)
+    }
+    return .Ok(true)
+  }
+}
+
+/// The idle streams of a pool, oldest first. An implementation detail.
+pub owned struct Idle<T> {
+  entries: Vec<Entry<T>>,
+  idleMs: u64,
+  silent: Option<*fn(&mut T, bool) -> bool>,
+}
+
+impl<T> Idle<T> {
+  fn expire(self: &mut Self) -> Instant {
+    now := Instant.now()
+    while (self.entries.len() > 0) {
+      idle := now.since(self.entries.asSlice()[0].since)
+      if (idle.asMs() < self.idleMs) break
+        _ := self.entries.remove(0)
+    }
+    return now
+  }
+
+  fn take(self: &mut Self, host: str, port: u16) -> Option<Entry<T>> {
+    if (self.entries.isEmpty()) return .None
+      now := self.expire()
+    i: usize = 0
+    while (i < self.entries.len()) {
+      entry := &self.entries.asSlice()[i]
+      if (entry.port != port || !text.eqIgnoreAsciiCase(entry.host.asStr(), host)) {
+        i++
+        continue
+      }
+      found := match self.entries.remove(i) { .Some(e) => e, .None => { return .None }, }
+      rested := now.since(found.since).asNs() >= RESTED_NS
+      quiet := match self.silent { .Some(check) => check(&mut found.stream, rested), .None => true, }
+      if (quiet) return .Some(found)
+    }
+    return .None
+  }
+}
+
 pub owned struct Pool<T> {
   _a: AllocRef,
   _options: Options,
   _limits: Limits,
   _secure: bool,
   _connect: *fn(str, u16, i32) -> Result<T, HttpError>,
-  _entries: Vec<Entry<T>>,
+  _idle: Idle<T>,
+  _route: Route,
+  // Holds the bytes of one exchange at a time, for all streams.
+  _buffer: ByteBuf,
 }
 
 impl<T> Pool<T> {
   /// A secure connector must verify the peer certificate and host name.
   pub fn new(a: AllocRef, options: Options, limits: Limits, secure: bool,
     connect: *fn(str, u16, i32) -> Result<T, HttpError>) -> Self {
-    pool: Self = { a, options, limits, secure, connect, Vec<Entry<T>>.new(a) }
+    idle: Idle<T> = { Vec<Entry<T>>.new(a), limits.idleMs, .None }
+    pool: Self = { a, options, limits, secure, connect, idle, Route.new(a), ByteBuf.new(a) }
     return pool
   }
 
-  pub fn idleCount(self: &Self) -> usize { return self._entries.len() }
-  pub fn clear(self: &mut Self) { self._entries.clear() }
+  /// Set how to tell that nothing has arrived on an idle stream, neither data
+  /// nor EOF, without waiting. The flag is false for a stream that carried a
+  /// response within RESTED_NS. The check may then skip system calls and only
+  /// look at bytes that the stream itself holds back. A stream that fails it
+  /// is dropped before anything is sent on it.
+  pub fn checkIdle(self: &mut Self, silent: *fn(&mut T, bool) -> bool) { self._idle.silent = .Some(silent) }
 
-  pub fn prune(self: &mut Self) {
-    while (self._entries.len() > 0) {
-      idle := self._entries.asSlice()[0].since.elapsed()
-      if (idle.asMs() < self._limits.idleMs) break
-        _ := self._entries.remove(0)
-    }
-  }
+  pub fn idleCount(self: &Self) -> usize { return self._idle.entries.len() }
+  pub fn clear(self: &mut Self) { self._idle.entries.clear() }
 
-  /// Remove an idle entry or dial a new one. The caller owns this entry.
-  pub fn acquire(self: &mut Self, host: str, port: u16) -> Result<Entry<T>, HttpError> {
-    self.prune()
-    for (i: usize = 0; i < self._entries.len(); i++) {
-      if (self._entries.asSlice()[i].port == port &&
-        text.eqIgnoreAsciiCase(self._entries.asSlice()[i].host.asStr(), host)) {
-        match self._entries.remove(i) {
-          .Some(entry) => { return .Ok(entry) },
-          .None => { return .Err(.IoFailed) },
-        }
-      }
-    }
-    name := match ByteBuf.fromStr(self._a, host) {
+  fn open(a: AllocRef, dial: *fn(str, u16, i32) -> Result<T, HttpError>, timeoutMs: i32, host: str, port: u16) -> Result<Entry<T>, HttpError> {
+    name := match ByteBuf.fromStr(a, host) {
       .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory) },
     }
-    dial := self._connect
-    stream := try dial(host, port, self._options.timeoutMs)
+    stream := try dial(host, port, timeoutMs)
     entry: Entry<T> = { name, port, Instant.now(), stream }
     return .Ok(entry)
   }
 
-  /// Cache only a fully framed response. A failed exchange drops its stream.
-  pub fn request(self: &mut Self, method: str, address: str, fields: &[Header], body: &[u8]) -> Result<Message, HttpError> {
-    u := try http.validateRequest(method, address, "", self._secure ? "https" : "http")
-    port: u16 = match u.port { .Some(n) => n, .None => self._secure ? 443 : 80, }
-    if (port == 0) return .Err(.InvalidUrl)
-      try message.checkHeaders(fields)
-    target := match http.originForm(self._a, &u) {
-      .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory) },
+  pub fn prune(self: &mut Self) { _ := self._idle.expire() }
+
+  /// Remove an idle entry or dial a new one. The caller owns this entry.
+  pub fn acquire(self: &mut Self, host: str, port: u16) -> Result<Entry<T>, HttpError> {
+    return match self._idle.take(host, port) {
+      .Some(entry) => .Ok(entry),
+      .None => Self.open(self._a, self._connect, self._options.timeoutMs, host, port),
     }
-    if (target.len() > 16384 || method.len > 256 || u.authority.len > 512) return .Err(.HeadTooLarge)
-      cache := self._limits.maxIdle > 0 && self._limits.idleMs > 0
-    entry := try self.acquire(u.host, port)
-    try message.sendRequest(&mut entry.stream, method, u.authority, target.asStr(), fields, body, cache)
-    response := try http.readResponse(self._a, &mut entry.stream, self._options.maxBody, text.eq(method, "HEAD"))
-    if (!cache || !response.allowsReuse()) return .Ok(response)
-      if (self._entries.len() == self._limits.maxIdle) { _ := self._entries.remove(0) }
+  }
+
+  /// Send one request and receive its whole response.
+  pub fn request(self: &mut Self, method: str, address: str, fields: &[Header], body: &[u8]) -> Result<Message, HttpError> {
+    response := Message.new(self._a)
+    try self.requestInto(&mut response, method, address, fields, body)
+    return .Ok(response)
+  }
+
+  /// Like request, reusing the storage of a message from an earlier exchange.
+  /// The response replaces its content. After an error the message is empty.
+  pub fn requestInto(self: &mut Self, response: &mut Message, method: str, address: str,
+    fields: &[Header], body: &[u8]) -> Result<bool, HttpError> {
+    response.clear()
+    if (text.eq(method, "CONNECT")) return .Err(.Unsupported)
+      try self._route.select(address, self._secure)
+    request := try self._route.request(method, fields)
+    if (self._buffer.isEmpty()) {
+      if let .Err(_) = self._buffer.pushRepeated(0, message.REQUEST_BUFFER) { return .Err(.OutOfMemory) }
+    }
+    cache := self._limits.maxIdle > 0 && self._limits.idleMs > 0
+    // Cache only a fully framed response. A failed exchange drops its stream.
+    entry := match self._idle.take(self._route.host(), self._route.port()) {
+      .Some(idle) => idle,
+      .None => try Self.open(self._a, self._connect, self._options.timeoutMs, self._route.host(), self._route.port()),
+    }
+    try request.send(&mut entry.stream, self._buffer.asMutBytes(), body, cache)
+    try message.readResponseInto(response, self._buffer.asMutBytes(), &mut entry.stream, self._options.maxBody,
+      text.eq(method, "HEAD"))
+    if (!cache || !response.allowsReuse()) return .Ok(true)
+      if (self._idle.entries.len() == self._limits.maxIdle) { _ := self._idle.entries.remove(0) }
     entry.since = Instant.now()
     // Retention is best effort. Never turn a completed exchange into a retry.
-    _ := self._entries.push(entry)
-    return .Ok(response)
+    _ := self._idle.entries.push(entry)
+    return .Ok(true)
   }
 
   pub fn get(self: &mut Self, address: str) -> Result<Message, HttpError> {
@@ -109,22 +211,26 @@ impl<T> Pool<T> {
     return self.request("GET", address, fields[..0], "")
   }
 
+  pub fn getInto(self: &mut Self, response: &mut Message, address: str) -> Result<bool, HttpError> {
+    fields: [1]Header = {}
+    return self.requestInto(response, "GET", address, fields[..0], "")
+  }
+
   /// Follow up to maxRedirects same-origin GET redirects and leave ordinary
   /// requests, custom headers and non-GET methods under caller control.
   pub fn getFollowing(self: &mut Self, address: str, maxRedirects: usize) -> Result<Message, HttpError> {
-    current := match ByteBuf.fromStr(self._a, address) {
-      .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) },
-    }
+    location := ByteBuf.new(self._a)
     left := maxRedirects
     while (true) {
-      response := try self.get(current.asStr())
+      current := location.isEmpty() ? address : location.asStr()
+      response := try self.get(current)
       h := try response.head()
-      match try redirect.next(self._a, current.asStr(), &h) {
+      match try redirect.next(self._a, current, &h) {
         .None => { return .Ok(response) },
         .Some(destination) => {
           if (left == 0) return .Err(.TooManyRedirects)
             left--
-          current = destination
+          location = destination
         },
       }
     }
@@ -132,15 +238,23 @@ impl<T> Pool<T> {
   }
 }
 
+fn silent(stream: &mut TcpStream, rested: bool) -> bool {
+  if (!rested) return true
+    byte: [1]u8 = {}
+  return match stream.tryRead(byte[..]) {
+    .Ok(got) => match got { .None => true, .Some(_) => false, },
+    .Err(_) => false,
+  }
+}
+
 fn connect(host: str, port: u16, timeout: i32) -> Result<TcpStream, HttpError> {
-  stream := try http.dial(host, port, timeout)
-  stream.setReadTimeoutMs(timeout)
-  stream.setWriteTimeoutMs(timeout)
-  return .Ok(stream)
+  return http.dialExclusive(host, port, timeout)
 }
 
 pub fn plain(a: AllocRef, options: Options, limits: Limits) -> Pool<TcpStream> {
-  return Pool<TcpStream>.new(a, options, limits, false, connect)
+  pool := Pool<TcpStream>.new(a, options, limits, false, connect)
+  pool.checkIdle(silent)
+  return pool
 }
 
 fn twoRequests(listener: TcpListener) -> i32 {
@@ -220,4 +334,50 @@ test "std.http.pool separates ports, evicts the oldest and never replays stale r
   fields: [1]Header = {}
   expectEqual(expectErr(pool.request("POST", "http://A:80/x", fields[..0], "update")), HttpError.Incomplete)
   expectEqual(pool.idleCount(), 0usize)
+}
+
+// Answers one request on each of three connections. It leaves the first with
+// an unsolicited response and closes the second, and counts both faults.
+owned struct Fickle { listener: TcpListener, faults: *const AtomicUsize }
+unsafe impl Send for Fickle {}
+fn fickle(peer: Fickle) -> i32 {
+  sys := SystemAllocator.new()
+  first: Option<TcpStream> = .None
+  for (i: usize = 0; i < 3; i++) {
+    stream := match peer.listener.acceptTimeoutMs(5000) {
+      .Ok(maybe) => match maybe { .Some(s) => s, .None => { return 1 }, },
+      .Err(_) => { return 2 },
+    }
+    stream.setReadTimeoutMs(5000)
+    if let .Err(_) = message.readRequest(sys.syncAllocRef().asAllocRef(), &mut stream, 8) { return 3 }
+    fields: [1]Header = {}
+    if let .Err(_) = message.sendResponse(&mut stream, 200, "OK", fields[..0], "good", false, true) { return 4 }
+    if (i == 0) {
+      if let .Err(_) = stream.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil") { return 5 }
+      first = .Some(stream)
+    } else {
+      stream.close()
+    }
+    _ := unsafe { (*peer.faults).fetchAdd(1, Ordering.Release) }
+  }
+  return 0
+}
+
+test "std.http.pool sends nothing on an idle connection that received data or was closed" {
+  sys := SystemAllocator.new()
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 4))
+  address := expectOk(ByteBuf.fromStr(testAlloc(), "http://127.0.0.1:"))
+  _ := expectOk(address.pushU64(@cast<u64>(expectOk(listener.localAddress()).port)))
+  faults := AtomicUsize.new(0)
+  peer: Fickle = { listener, &faults }
+  worker := expectOk(thread.spawnWith<Fickle, i32>(sys.syncAllocRef(), peer, fickle))
+  client := plain(testAlloc(), Options.defaults(), Limits.defaults())
+  for (i: usize = 0; i < 3; i++) {
+    response := expectOk(client.get(address.asStr()))
+    expectStrEqual(response.body(), "good")
+    while (faults.load(Ordering.Acquire) == i) thread.sleepMs(1)
+    // Let the connection rest, or it would not be checked.
+      thread.sleepMs(1)
+  }
+  expectEqual(expectOk(worker.join()), 0)
 }

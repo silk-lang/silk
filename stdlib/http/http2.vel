@@ -1,6 +1,6 @@
 // RFC 9113. One GET on stream 1 over a fresh duplex transport.
 // Use prior knowledge on TCP or verified h2 ALPN on TLS. Close after use.
-pub import std.http.http2_connection { Role, Kind, Limits, Connection, Event, receive }
+pub import std.http.http2_connection { Role, Kind, Limits, Connection, Event, Session, BufferedConnection, receive }
 pub import std.http.hpack { Field, FieldBlock }
 import std.http.hpack { Decoder, Encoder, HpackError }
 import std.http.head as head
@@ -8,17 +8,18 @@ import std.http.http2_headers as headers { Metadata, Section }
 import std.collections { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.io.reader as reader { Reader }
-import std.io.writer as writer { Writer }
+import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
 import std.encoding.endian
 import std.text
-test import std.testing { testAlloc, expectOk, expectErr, expectStrEqual, expectEqual }
+test import std.net { TcpListener, TcpStream, Endpoint }
+test import std.testing { testAlloc, expectOk, expectErr, expectStrEqual, expectEqual, expectTrue }
 
 pub import std.http.http2_frame {
   Http2Error, FrameHeader, writeFrame, readFrame, PREFACE, DATA, HEADERS, PRIORITY,
   RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION,
 }
-import std.http.http2_frame as frame
+import std.http.http2_frame as frame { FrameBuffer, appendFrame }
 
 pub owned struct Response {
   pub status: u16,
@@ -65,10 +66,15 @@ pub fn writeGet(a: AllocRef, w: &mut dyn Writer, scheme: str, authority: str, ta
   block := match enc.encode(fields[..]) {
     .Ok(b) => b, .Err(e) => { return .Err(hpackError(e)) },
   }
-  try frame.writePreface(w)
-  // Disable server push. Advertise the decoded header list limit.
-  try writeFrame(w, SETTINGS, 0, 0, "\x00\x02\x00\x00\x00\x00\x00\x06\x00\x00\x80\x00")
-  return writeFrame(w, HEADERS, 5, 1, block.asBytes())
+  out := match ByteBuf.fromStr(a, PREFACE) {
+    .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) },
+  }
+  // Disable server push. Advertise the decoded header list limit and one MiB of
+  // flow control credit, for the stream here and for the connection below.
+  try appendFrame(&mut out, SETTINGS, 0, 0, "\x00\x02\x00\x00\x00\x00\x00\x04\x00\x10\x00\x00\x00\x06\x00\x00\x80\x00")
+  try appendFrame(&mut out, WINDOW_UPDATE, 0, 0, "\x00\x0f\x00\x01")
+  try appendFrame(&mut out, HEADERS, 5, 1, block.asBytes())
+  return frame.writeFrames(w, out.asBytes())
 }
 
 // The request has no upload. Track SETTINGS and acknowledgments but never wait for send credit.
@@ -115,8 +121,12 @@ fn control(w: &mut dyn Writer, h: FrameHeader, data: &[u8], ack: &mut bool) -> R
   return .Ok(true)
 }
 
+// Receive window advertised by writeGet.
+const WINDOW: usize = 1048576
+
 /// Tracks the response to one writeGet call. The writer receives control frames.
 pub owned struct Exchange {
+  a: AllocRef,
   decoder: Decoder,
   block: ByteBuf,
   info: Metadata,
@@ -133,7 +143,7 @@ impl Exchange {
   pub fn new(a: AllocRef, maxBody: usize) -> Self {
     info: Metadata = {}
     ex: Exchange = {
-      Decoder.new(a, 4096, 128, 32768), ByteBuf.new(a), info, false, false, false,
+      a, Decoder.new(a, 4096, 128, 32768), ByteBuf.new(a), info, false, false, false,
       0, 0, 1048576, maxBody
     }
     return ex
@@ -167,11 +177,13 @@ impl Exchange {
         match response._body.pushBytes(payload) { .Err(_) => { return .Err(.OutOfMemory) }, .Ok(_) => {}, }
       if (self.info.hasLength && @cast<u64>(response._body.len()) > self.info.length) return .Err(.LengthMismatch)
         self.credit += h.length
-      if (!self.done && self.credit >= 32768) {
+      if (!self.done && self.credit >= WINDOW / 2) {
         increment: [4]u8 = {}
         endian.writeU32Be(increment[..], 0, @cast<u32>(self.credit))
-        try writeFrame(stream, WINDOW_UPDATE, 0, 0, increment[..])
-        try writeFrame(stream, WINDOW_UPDATE, 0, 1, increment[..])
+        updates := ByteBuf.new(self.a)
+        try appendFrame(&mut updates, WINDOW_UPDATE, 0, 0, increment[..])
+        try appendFrame(&mut updates, WINDOW_UPDATE, 0, 1, increment[..])
+        try frame.writeFrames(stream, updates.asBytes())
         self.credit = 0
       }
       return self.complete(response)
@@ -216,13 +228,31 @@ impl Exchange {
 /// establishes TLS nor checks ALPN. Close the stream after success or failure.
 pub fn get<T>(a: AllocRef, stream: &mut T, scheme: str, authority: str, target: str,
   maxBody: usize) -> Result<Response, Http2Error> {
-  try writeGet(a, stream, scheme, authority, target)
+  out := ByteBuf.new(a)
+  queue := ByteBufWriter.new(&mut out)
+  try writeGet(a, &mut queue, scheme, authority, target)
   state := Exchange.new(a, maxBody)
   response := Response.new(a)
-  buf: [16384]u8 = {}
+  input := FrameBuffer.new(a)
   while (true) {
-    h := try readFrame(stream, buf[..])
-    if (try state.consume(stream, h, buf[..h.length], &mut response)) return .Ok(response)
+    h := match try input.next() {
+      .Some(value) => value,
+      .None => {
+        // Every buffered frame has been handled. Send the replies before waiting.
+        if (!out.isEmpty()) try frame.writeFrames(stream, out.asBytes())
+          out.clear()
+        try input.fill(stream)
+        continue
+      },
+    }
+    replies := ByteBufWriter.new(&mut out)
+    done := try state.consume(&mut replies, h, input.unread()[9..9 + h.length], &mut response)
+    input.skip(9 + h.length)
+    if (done) {
+      // The response is complete, so it stands even if the peer has left.
+      if (!out.isEmpty()) { _ := frame.writeFrames(stream, out.asBytes()) }
+      return .Ok(response)
+    }
   }
 }
 
@@ -372,4 +402,414 @@ test "HTTP/2 stream send credit can shrink below zero and resets preserve other 
   result := expectOk(consume(&mut state, &mut wire, DATA, 1, second, "abc"))
   expectStrEqual(result.data.asStr(), "abc")
   expectEqual(state.active(), 0usize)
+}
+
+static if (Build.isTest) {
+  // Report a timeout whenever no input is left, like a socket without data.
+  owned struct Quiet {
+    input: ByteBuf,
+    pos: usize,
+    output: ByteBuf,
+    writes: usize,
+  }
+
+  impl Quiet {
+    fn new(a: AllocRef) -> Self {
+      quiet: Quiet = { ByteBuf.new(a), 0, ByteBuf.new(a), 0 }
+      return quiet
+    }
+  }
+
+  impl Reader for Quiet {
+    fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+      rest := self.input.asBytes()[self.pos..]
+      if (rest.len == 0) return .Err(.TimedOut)
+        n := rest.len < buf.len ? rest.len : buf.len
+      for (i: usize = 0; i < n; i++) buf[i] = rest[i]
+        self.pos += n
+      return .Ok(n)
+    }
+  }
+
+  impl Writer for Quiet {
+    fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+      self.writes++
+      return match self.output.pushBytes(data) { .Err(_) => .Err(IoError.AllocFailed), .Ok(_) => .Ok(data.len), }
+    }
+
+    fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+  }
+}
+
+test "HTTP/2 sessions send queued frames in one write before reading and resume after a timeout" {
+  a := testAlloc()
+  client := expectOk(Session<Quiet>.new(a, Role.Client, Limits.defaults(), Quiet.new(a)))
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  request: [4]Field = {
+    { ":method", "GET", false }, { ":scheme", "http", false }, { ":authority", "a", false }, { ":path", "/", false },
+  }
+  for (i: usize = 0; i < 3; i++) { _ := expectOk(client.open(request[..], true)) }
+  expectEqual(client.transport().writes, 0usize)
+  expectEqual(expectErr(client.receive()), Http2Error.Timeout)
+  expectEqual(client.transport().writes, 1usize)
+
+  // Withhold the last byte. The third request must survive the timeout.
+  n := client.transport().output.len()
+  expectOk(server.transport().input.pushBytes(client.transport().output.asBytes()[..n - 1]))
+  settings := expectOk(server.receive())
+  expectEqual(settings.kind, Kind.Settings)
+  reply: [1]Field = { { ":status", "200", false } }
+  event := Event.new(a)
+  for (i: usize = 0; i < 2; i++) {
+    expectOk(server.receiveInto(&mut event))
+    expectEqual(event.kind, Kind.Headers)
+    expectOk(server.sendHeaders(event.stream, reply[..], false))
+    expectEqual(expectOk(server.sendData(event.stream, "hello", true)), 5usize)
+  }
+  expectEqual(server.ready(), false)
+  expectEqual(expectErr(server.receiveInto(&mut event)), Http2Error.Timeout)
+  // The opening SETTINGS before the first read, then both responses together.
+  expectEqual(server.transport().writes, 2usize)
+  expectOk(server.transport().input.pushBytes(client.transport().output.asBytes()[n - 1..]))
+  third := expectOk(server.receive())
+  expectEqual(third.stream, 5u32)
+  expectOk(client.transport().input.pushBytes(server.transport().output.asBytes()))
+  bodies: usize = 0
+  while (client.active() != 1) {
+    expectOk(client.receiveInto(&mut event))
+    if (event.endStream) {
+      expectStrEqual(event.data.asStr(), "hello")
+      bodies++
+    }
+  }
+  expectEqual(bodies, 2usize)
+}
+
+test "HTTP/2 server sessions end a connection that keeps opening and canceling streams" {
+  a := testAlloc()
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  input := &mut server.transport().input
+  expectOk(input.pushStr(PREFACE))
+  expectOk(frame.appendFrame(input, SETTINGS, 0, 0, ""))
+  for (id: u32 = 1; id < 20000; id += 2) {
+    expectOk(frame.appendFrame(input, HEADERS, 5, id, "\x82\x84\x86\x41\x01z"))
+    expectOk(frame.appendFrame(input, RST_STREAM, 0, id, "\x00\x00\x00\x08"))
+  }
+  event := Event.new(a)
+  error := Http2Error.Timeout
+  while (error == Http2Error.Timeout) {
+    match server.receiveInto(&mut event) {
+      .Ok(_) => {},
+      .Err(e) => {
+        if (e == Http2Error.Timeout) break
+          error = e
+      },
+    }
+  }
+  expectEqual(error, Http2Error.Limit)
+  output := server.transport().output.asStr()
+  expectStrEqual(output[output.len - 4..], "\x00\x00\x00\x0b")
+}
+
+test "HTTP/2 connections end floods that bring no work or whose replies pile up" {
+  a := testAlloc()
+  opening := ByteBuf.new(a)
+  expectOk(opening.pushStr(PREFACE))
+  expectOk(frame.appendFrame(&mut opening, SETTINGS, 0, 0, ""))
+  expectOk(frame.appendFrame(&mut opening, HEADERS, 4, 1, "\x83\x84\x86\x41\x01z"))
+  // One byte of a message justifies the four PING frames after it.
+  useful := ByteBuf.new(a)
+  expectOk(frame.appendFrame(&mut useful, DATA, 0, 1, "x"))
+  for (i: usize = 0; i < 4; i++) expectOk(frame.appendFrame(&mut useful, PING, 0, 0, "12345678"))
+    event := Event.new(a)
+  for (kind: usize = 0; kind < 3; kind++) {
+    server := expectOk(BufferedConnection.new(a, Role.Server, Limits.defaults()))
+    io := Quiet.new(a)
+    expectOk(io.input.pushBytes(opening.asBytes()))
+    rounds: usize = 0
+    error := Http2Error.Timeout
+    while (rounds < 5000 && error == Http2Error.Timeout) {
+      match server.next(&mut event) {
+        .Ok(done) => {
+          if (done) continue
+        },
+        .Err(e) => {
+          error = e
+          break
+        },
+      }
+      if (kind != 1) expectOk(server.flush(&mut io))
+        if (io.pos == io.input.len()) {
+        io.input.clear()
+        io.output.clear()
+        io.pos = 0
+        rounds++
+        expectOk(io.input.pushBytes(kind == 2 ? useful.asBytes()[10..] : useful.asBytes()))
+      }
+      expectOk(server.fill(&mut io))
+    }
+    // Replies are read, replies are not read, and PING alone.
+    expectEqual(error, kind == 0 ? Http2Error.Timeout : Http2Error.Limit)
+  }
+}
+
+test "HTTP/2 respond ends streams in one step and received DATA can be borrowed" {
+  a := testAlloc()
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  input := &mut server.transport().input
+  expectOk(input.pushStr(PREFACE))
+  expectOk(frame.appendFrame(input, SETTINGS, 0, 0, "\x00\x04\x00\x00\x00\x06"))
+  expectOk(frame.appendFrame(input, HEADERS, 4, 1, "\x83\x84\x86\x41\x01z")) // POST
+  expectOk(frame.appendFrame(input, DATA, 9, 1, "\x02upload\x00\x00")) // Ends with two bytes of padding.
+  expectOk(frame.appendFrame(input, HEADERS, 5, 3, "\x02\x04HEAD\x84\x86\xbe"))
+  event := Event.new(a)
+  while (!event.endStream) expectOk(server.receiveView(&mut event))
+    expectStrEqual(server.payload(), "upload")
+  expectEqual(event.data.len(), 0usize)
+  expectOk(server.receiveView(&mut event))
+  expectEqual(event.stream, 3u32)
+  expectEqual(server.payload().len, 0usize)
+
+  fields: [1]Field = { { ":status", "204", false } }
+  expectEqual(expectErr(server.respond(1, fields[..], "body")), Http2Error.Protocol)
+  fields[0].value = "200"
+  // The peer allows six bytes per stream.
+  expectEqual(expectOk(server.respond(1, fields[..], "response")), 6usize)
+  expectEqual(expectErr(server.respond(1, fields[..], "again")), Http2Error.Protocol)
+  expectEqual(expectOk(server.respond(3, fields[..], "response")), 8usize)
+  expectEqual(server.active(), 1usize)
+  expectOk(server.flush())
+  output := server.transport().output.asStr()
+  expectStrEqual(output[output.len - 35..],
+    "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88\x00\x00\x06\x00\x00\x00\x00\x00\x01respon\x00\x00\x01\x01\x05\x00\x00\x00\x03\x88")
+}
+
+test "HTTP/2 graceful shutdown ignores late streams, completes the others and still reports errors" {
+  a := testAlloc()
+  server := expectOk(Session<Quiet>.new(a, Role.Server, Limits.defaults(), Quiet.new(a)))
+  input := &mut server.transport().input
+  expectOk(input.pushStr(PREFACE))
+  expectOk(frame.appendFrame(input, SETTINGS, 0, 0, ""))
+  expectOk(frame.appendFrame(input, HEADERS, 4, 1, "\x83\x84\x86\x41\x01z"))
+  event := Event.new(a)
+  while (event.kind != Kind.Headers) expectOk(server.receiveInto(&mut event))
+    expectOk(server.shutdown(0))
+  // The client sent stream 3 before it saw GOAWAY.
+  input = &mut server.transport().input
+  expectOk(frame.appendFrame(input, HEADERS, 4, 3, "\x83\x84\x86\xbe"))
+  expectOk(frame.appendFrame(input, DATA, 0, 3, "late"))
+  expectOk(frame.appendFrame(input, WINDOW_UPDATE, 0, 3, "\x00\x00\x00\x01"))
+  expectOk(frame.appendFrame(input, RST_STREAM, 0, 3, "\x00\x00\x00\x08"))
+  expectOk(frame.appendFrame(input, DATA, 1, 1, "rest"))
+  expectOk(frame.appendFrame(input, DATA, 1, 5, "never opened"))
+  while (!event.endStream) {
+    expectOk(server.receiveInto(&mut event))
+    if (event.stream == 3) expectEqual(event.kind, Kind.None)
+  }
+  expectStrEqual(event.data.asStr(), "rest")
+  expectEqual(expectErr(server.receiveInto(&mut event)), Http2Error.Protocol)
+  output := server.transport().output.asStr()
+  expectStrEqual(output[output.len - 34..], "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01")
+}
+
+test "HTTP/2 sessions over TCP keep receiving while neither side can write" {
+  a := testAlloc()
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 1))
+  outgoing := expectOk(TcpStream.connect(expectOk(listener.localAddress())))
+  incoming := expectOk(listener.accept())
+  limits: Limits = { 1, 0x7fffffffusize, 0x7fffffffu32 }
+  client := expectOk(Session<TcpStream>.new(a, Role.Client, limits, outgoing))
+  server := expectOk(Session<TcpStream>.new(a, Role.Server, limits, incoming))
+  request: [4]Field = {
+    { ":method", "POST", false }, { ":scheme", "http", false }, { ":authority", "a", false }, { ":path", "/", false },
+  }
+  reply: [1]Field = { { ":status", "200", false } }
+  id := expectOk(client.open(request[..], false))
+  event := Event.new(a)
+  // On one thread a call that waited for the other side would never return.
+  while (server.active() == 0 || client.writable(id) < 16384 || server.writable(id) < 16384) {
+    _ := expectOk(client.tryReceive(&mut event))
+    if (expectOk(server.tryReceive(&mut event)) && event.kind == Kind.Headers) expectOk(server.sendHeaders(id, reply[..], false))
+  }
+  body := ByteBuf.new(a)
+  expectOk(body.pushRepeated('x', 65536))
+  // The server does not read. The client fills the socket and then gives up waiting.
+  client.setStallTimeoutMs(1)
+  up: usize = 0
+  while (true) {
+    while (client.writable(id) != 0) up += expectOk(client.sendData(id, body.asBytes(), false))
+      expectTrue(client.wantsWrite())
+    match client.receiveInto(&mut event) {
+      .Ok(_) => { expectEqual(event.kind, Kind.Writable) },
+      .Err(e) => {
+        expectEqual(e, Http2Error.Timeout)
+        break
+      },
+    }
+  }
+  // The server now sends more than the socket holds, although the client has
+  // not read yet. Both make progress and complete.
+  total: usize = 16777216
+  down: usize = 0
+  arrived: usize = 0
+  returned: usize = 0
+  reopened := false
+  ended := false
+  while (arrived < up || returned < total) {
+    while (down < total && server.writable(id) != 0) {
+      n := total - down < 65536 ? total - down : 65536usize
+      down += expectOk(server.sendData(id, body.asBytes()[..n], down + n == total))
+    }
+    if (expectOk(server.tryReceiveView(&mut event))) arrived += server.payload().len
+      if (expectOk(client.tryReceiveView(&mut event))) {
+      returned += client.payload().len
+      ended = ended || event.endStream
+      if (event.kind == Kind.Writable && event.stream == 0) reopened = true
+    }
+  }
+  expectTrue(reopened && ended)
+  expectEqual(expectOk(client.sendData(id, "", true)), 0usize)
+  while (server.active() != 0) {
+    _ := expectOk(client.tryReceive(&mut event))
+    _ := expectOk(server.tryReceive(&mut event))
+  }
+}
+
+static if (Build.isTest) {
+  // Holds what is written until flush, which first reports a full transport.
+  owned struct Holding {
+    held: ByteBuf,
+    wire: ByteBuf,
+    full: bool,
+  }
+
+  impl Reader for Holding {
+    fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> { return .Err(.WouldBlock) }
+  }
+
+  impl Writer for Holding {
+    fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+      return match self.held.pushBytes(data) { .Err(_) => .Err(IoError.AllocFailed), .Ok(_) => .Ok(data.len), }
+    }
+
+    fn flush(self: &mut Self) -> Result<bool, IoError> {
+      if (self.full) return .Err(.WouldBlock)
+        match self.wire.pushBytes(self.held.asBytes()) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.AllocFailed) },
+      }
+      self.held.clear()
+      return .Ok(true)
+    }
+  }
+}
+
+test "HTTP/2 tryReceive flushes a transport that buffers its output" {
+  a := testAlloc()
+  io: Holding = { ByteBuf.new(a), ByteBuf.new(a), true }
+  client := expectOk(Session<Holding>.new(a, Role.Client, Limits.defaults(), io))
+  event := Event.new(a)
+  expectEqual(expectOk(client.tryReceive(&mut event)), false)
+  expectTrue(client.wantsWrite())
+  client.transport().full = false
+  expectEqual(expectOk(client.tryReceive(&mut event)), false)
+  expectTrue(!client.wantsWrite() && client.transport().held.isEmpty())
+  expectStrEqual(client.transport().wire.asStr()[..24], PREFACE)
+}
+
+test "HTTP/2 event loops never wait for a peer that does not read and answer it after it has ended its output" {
+  a := testAlloc()
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 1))
+  peer := expectOk(TcpStream.connect(expectOk(listener.localAddress())))
+  server := expectOk(Session<TcpStream>.new(a, Role.Server, Limits.defaults(), expectOk(listener.accept())))
+  body := ByteBuf.new(a)
+  expectOk(body.pushRepeated('x', 16384))
+  opening := ByteBuf.new(a)
+  expectOk(opening.pushStr(PREFACE))
+  expectOk(frame.appendFrame(&mut opening, SETTINGS, 0, 0, "\x00\x04\x7f\xff\xff\xff"))
+  expectOk(frame.appendFrame(&mut opening, WINDOW_UPDATE, 0, 0, "\x7f\xff\x00\x00"))
+  expectOk(peer.writeAll(opening.asBytes()))
+  fields: [1]Field = { { ":status", "200", false } }
+  event := Event.new(a)
+  request := ByteBuf.new(a)
+  sent: usize = 0
+  asked: usize = 0
+  answered: usize = 0
+  most: usize = 0
+  // Send requests, each with a large frame of an unknown type, until the
+  // server holds this peer back.
+  while (server.wantsRead()) {
+    while (true) {
+      if (sent == request.len()) {
+        request.clear()
+        expectOk(frame.appendFrame(&mut request, HEADERS, 5, @cast<u32>(2 * asked + 1), "\x82\x84\x86\x01\x01z"))
+        expectOk(frame.appendFrame(&mut request, 32, 0, 0, body.asBytes()))
+        sent = 0
+        asked++
+      }
+      n := match expectOk(peer.tryWrite(request.asBytes()[sent..])) {
+        .Some(n) => n, .None => { break },
+      }
+      sent += n
+    }
+    while (expectOk(server.tryReceive(&mut event))) {
+      if (event.kind == Kind.Headers) {
+        expectEqual(expectOk(server.respond(event.stream, fields[..], body.asBytes())), body.len())
+        answered++
+        if (server.pending() > most) most = server.pending()
+      }
+    }
+  }
+  expectTrue(answered < asked && most < 131072)
+  expectTrue(server.wantsWrite())
+
+  // Complete the last request and end the output. From now on read only while
+  // the server makes no progress, so that its output is always blocked.
+  large := ByteBuf.new(a)
+  expectOk(large.pushRepeated('y', 1048576))
+  left := large.len()
+  last := @cast<u32>(2 * asked - 1)
+  input := FrameBuffer.new(a)
+  received: usize = 0
+  ended: usize = 0
+  serving := true
+  while (ended < asked) {
+    if (sent < request.len()) {
+      match expectOk(peer.tryWrite(request.asBytes()[sent..])) {
+        .Some(n) => { sent += n }, .None => {},
+      }
+      if (sent == request.len()) expectOk(peer.shutdownWrite())
+    }
+    while (serving) {
+      match server.tryReceive(&mut event) {
+        .Ok(some) => { if (!some) break },
+        .Err(e) => {
+          expectEqual(e, Http2Error.IoFailed)
+          expectTrue(left == 0 && server.pending() == 0)
+          serving = false
+        },
+      }
+      if (serving && event.kind == Kind.Headers) {
+        if (event.stream != last) _ := expectOk(server.respond(event.stream, fields[..], body.asBytes()))
+          else left -= expectOk(server.respond(last, fields[..], large.asBytes()))
+      }
+      while (serving && left < large.len() && left != 0 && server.writable(last) != 0) {
+        left -= expectOk(server.sendData(last, large.asBytes()[large.len() - left..], true))
+      }
+    }
+    expectOk(input.compact())
+    match expectOk(peer.tryRead(input.room())) {
+      .Some(n) => { _ := expectOk(input.commit(n)) }, .None => {},
+    }
+    while (true) {
+      h := match expectOk(input.next()) {
+        .Some(h) => h, .None => { break },
+      }
+      if (h.kind == DATA) {
+        received += h.length
+        ended += @cast<usize>(h.flags & 1)
+      }
+      input.skip(9 + h.length)
+    }
+  }
+  expectEqual(received, (asked - 1) * body.len() + large.len())
 }

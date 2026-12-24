@@ -1,6 +1,6 @@
 // Explicitly bounded body, head, chunk overhead and informational responses.
 // Use RequestReader to preserve read-ahead across sequential requests.
-import std.http.head as head { Head, Header, HttpError, MAX_HEAD }
+import std.http.head as head { Head, Header, HttpError, Layout, MAX_HEAD }
 import std.io.reader { Reader }
 import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
@@ -10,14 +10,38 @@ import std.collections.bytes { ByteBuf }
 import std.text
 test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectStrEq, expectTrue }
 
+// True for two handles to one allocator, which its address and its type tell.
+fn sameAllocator(a: AllocRef, b: AllocRef) -> bool {
+  static assert(Type.sizeOf<AllocRef>() == Type.sizeOf<[2]usize>())
+  x: [2]usize = unsafe { *@cast<*const [2]usize>(&a) }
+  y: [2]usize = unsafe { *@cast<*const [2]usize>(&b) }
+  return x[0] == y[0] && x[1] == y[1]
+}
+
+fn append(dst: &mut ByteBuf, data: &[u8]) -> Result<bool, HttpError> {
+  return match dst.pushBytes(data) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(HttpError.OutOfMemory),
+  }
+}
+
 pub owned struct Message {
+  _a: AllocRef,
   _head: ByteBuf,
   _body: ByteBuf,
-  _request: bool,
+  _layout: Layout,
   _persistent: bool,
+  // The body has another allocator than the rest.
+  _mixed: bool,
 }
 
 impl Message {
+  /// An empty message to pass to the functions that reuse its storage.
+  pub fn new(a: AllocRef) -> Self {
+    msg: Self = { a, ByteBuf.new(a), ByteBuf.new(a), {}, false, false }
+    return msg
+  }
+
   /// True if this message permits another exchange on a persistent connection.
   /// Both sides must opt in. Always discard the stream on any protocol error.
   pub fn allowsReuse(self: &Self) -> bool { return self._persistent }
@@ -26,9 +50,9 @@ impl Message {
     return self._head.asStr()
   }
 
+  /// The fields were validated on arrival. This only restores their view.
   pub fn head(self: &Self) -> Result<Head, HttpError> {
-    if (self._request) return head.parseRequest(self._head.asStr())
-      return head.parseResponse(self._head.asStr())
+    return self._layout.over(self._head.asStr())
   }
 
   pub fn body(self: &Self) -> &[u8] {
@@ -41,14 +65,44 @@ impl Message {
   pub fn takeBody(self: &mut Self, a: AllocRef) -> ByteBuf {
     body := ByteBuf.new(a)
     ops.swap<ByteBuf>(&mut body, &mut self._body)
+    self._mixed = !sameAllocator(a, self._a)
     return body
   }
-}
 
-struct Input {
-  buf: [4096]u8,
-  pos: usize,
-  end: usize,
+  /// Moves the content to another message and leaves this one empty. They
+  /// exchange their storage if all of it has the same allocator. Otherwise
+  /// this copies, so neither depends on how long the allocator of the other
+  /// lives. After an error `to` is empty.
+  pub fn moveTo(self: &mut Self, to: &mut Message) -> Result<bool, HttpError> {
+    to.clear()
+    if (!self._mixed && !to._mixed && sameAllocator(self._a, to._a)) {
+      ops.swap<Message>(self, to)
+      return .Ok(true)
+    }
+    result := self.copyTo(to)
+    if (!Type.isVariant(result, .Ok)) to.clear()
+      self.clear()
+    return result
+  }
+
+  fn copyTo(self: &Self, to: &mut Message) -> Result<bool, HttpError> {
+    try append(&mut to._head, self._head.asBytes())
+    try append(&mut to._body, self._body.asBytes())
+    to._layout = self._layout
+    to._persistent = self._persistent
+    return .Ok(true)
+  }
+
+  /// The bytes of storage that clear keeps.
+  pub fn capacity(self: &Self) -> usize { return self._head.cap() + self._body.cap() }
+
+  /// Forget the content and keep the storage.
+  pub fn clear(self: &mut Self) {
+    self._head.clear()
+    self._body.clear()
+    self._layout = {}
+    self._persistent = false
+  }
 }
 
 fn ioError(e: IoError) -> HttpError {
@@ -56,10 +110,10 @@ fn ioError(e: IoError) -> HttpError {
     return .IoFailed
 }
 
-fn append(dst: &mut ByteBuf, data: &[u8]) -> Result<bool, HttpError> {
-  return match dst.pushBytes(data) {
-    .Ok(_) => .Ok(true),
-    .Err(_) => .Err(HttpError.OutOfMemory),
+fn copy(dst: &mut [u8], at: usize, src: &[u8]) {
+  to := dst[at..at + src.len]
+  unsafe {
+    _ := @memcpy(@cast<*void>(to.ptr), @cast<*const void>(src.ptr), src.len)
   }
 }
 
@@ -81,190 +135,312 @@ fn chunkSize(s: str) -> Result<usize, HttpError> {
     return .Ok(n)
 }
 
-impl Input {
-  fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, HttpError> {
-    if (self.pos < self.end) return .Ok(true)
-      self.pos = 0
-    n := match r.readBytes(self.buf[..]) {
-      .Ok(m) => m,
-      .Err(e) => { return .Err(ioError(e)) },
-    }
-    if (n > 4096) return .Err(.IoFailed)
-      self.end = n
-    return .Ok(n != 0)
+fn read(r: &mut dyn Reader, dst: &mut [u8]) -> Result<usize, HttpError> {
+  n := match r.readBytes(dst) { .Ok(m) => m, .Err(e) => { return .Err(ioError(e)) }, }
+  if (n > dst.len) return .Err(.IoFailed)
+    return .Ok(n)
+}
+
+fn resume(s: str, request: bool, seen: &mut usize) -> Result<Layout, HttpError> {
+  h := request ? try head.resumeRequest(s, seen) : try head.resumeResponse(s, seen)
+  return .Ok(h.layout())
+}
+
+// Holds nearly every head.
+const LEAD: usize = 4096
+
+enum Stage { Head, Admit, Body, Size, Data, DataEnd, Trailer, Rest, Done }
+
+/// One message on its way in. The caller moves bytes and this keeps track of
+/// the framing, so blocking and event-driven transports share every rule.
+pub struct Incoming {
+  _stage: Stage,
+  _request: bool,
+  _headOnly: bool,
+  _persistent: bool,
+  _interim: u8,
+  _maxBody: usize,
+  // Bytes still expected of the body, the chunk or its CRLF.
+  _left: usize,
+  // Bytes of an unfinished head that were checked. Within a CRLF, mismatches.
+  _seen: usize,
+  // Limits the lines of a chunked body.
+  _budget: usize,
+}
+
+impl Incoming {
+  /// Set headOnly for the response to a HEAD request.
+  pub fn response(maxBody: usize, headOnly: bool) -> Self {
+    state: Self = { .Head, false, headOnly, true, 0, maxBody, 0, 0, 0 }
+    return state
   }
 
-  // Read through CRLF, including both bytes. Reject lone LF.
-  fn line(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, max: usize) -> Result<usize, HttpError> {
-    start := dst.len()
-    while (true) {
-      if (!(try self.fill(r))) return .Err(.Incomplete)
-        a := self.pos
-      while (self.pos < self.end && self.buf[self.pos] != 10) self.pos++
-        found := self.pos < self.end
-      if (found) self.pos++
-        n := self.pos - a
-      if (dst.len() > max || n > max - dst.len()) return .Err(.HeadTooLarge)
-        try append(dst, self.buf[a..self.pos])
-      if (found) {
-        size := dst.len() - start
-        if (size < 2 || dst.asBytes()[dst.len() - 2] != 13) return .Err(.InvalidFraming)
-          return .Ok(size)
+  fn request() -> Self {
+    state: Self = { .Head, true, false, true, 0, 0, 0, 0, 0 }
+    return state
+  }
+
+  pub fn done(self: &Self) -> bool { return self._stage == Stage.Done }
+
+  /// How much of `room` to use for the next read that goes through feed. If
+  /// the message has room for a larger body from earlier use, a short read
+  /// that finds the head lets most of the body arrive in its place.
+  pub fn portion(self: &Self, msg: &Message, room: usize) -> usize {
+    return self._stage == Stage.Head && msg._body.cap() > room && room > LEAD ? LEAD : room
+  }
+
+  /// True if a read of up to `room` bytes should go through receive.
+  pub fn direct(self: &Self, room: usize) -> bool {
+    return self._stage == Stage.Rest || (self._left >= room && (self._stage == Stage.Body || self._stage == Stage.Data))
+  }
+
+  /// Consume the next bytes and return their count. The rest, if any, lies
+  /// beyond this message. For a response such bytes also rule out reuse.
+  /// After an error the message is worthless.
+  pub fn feed(self: &mut Self, msg: &mut Message, data: &[u8]) -> Result<usize, HttpError> {
+    pos: usize = 0
+    while (pos < data.len) {
+      rest := data[pos..]
+      match self._stage {
+        .Head => {
+          pos += try self.head(msg, rest)
+          if (self._stage == Stage.Admit) {
+            if (self._request) return .Ok(pos)
+              try self.admit(msg, data.len - pos)
+          }
+        },
+        .Body => { pos += try self.fixed(msg, rest, .Done) },
+        .Data => { pos += try self.fixed(msg, rest, .DataEnd) },
+        .DataEnd => {
+          if (rest[0] != (self._left == 2 ? 13u8 : 10u8)) self._seen++
+            pos++
+          self._left--
+          if (self._left == 0) {
+            if (self._seen != 0) return .Err(.InvalidFraming)
+              self._stage = .Size
+          }
+        },
+        .Size => { pos += try self.line(msg, rest) },
+        .Trailer => { pos += try self.line(msg, rest) },
+        .Rest => {
+          if (rest.len > self._maxBody - msg._body.len()) return .Err(.BodyTooLarge)
+            try append(&mut msg._body, rest)
+          pos = data.len
+        },
+        .Admit => { return .Ok(pos) },
+        .Done => { break },
       }
     }
+    if (pos < data.len && !self._request) msg._persistent = false
+      return .Ok(pos)
   }
 
-  fn throughEof(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, max: usize) -> Result<bool, HttpError> {
-    while (try self.fill(r)) {
-      if (self.end - self.pos > max - dst.len()) return .Err(.BodyTooLarge)
-        try append(dst, self.buf[self.pos..self.end])
-      self.pos = self.end
+  // Take bytes of the head, through its empty line at most.
+  fn head(self: &mut Self, msg: &mut Message, data: &[u8]) -> Result<usize, HttpError> {
+    held := msg._head.len()
+    used: usize = 0
+    if (held == 0) {
+      match resume(data, self._request, &mut self._seen) {
+        .Ok(place) => {
+          used = place.bytes()
+          try append(&mut msg._head, data[..used])
+          msg._layout = place
+        },
+        .Err(e) => {
+          if (e != HttpError.Incomplete) return .Err(e)
+            try append(&mut msg._head, data)
+          return .Ok(data.len)
+        },
+      }
+    } else {
+      // Incomplete heads are shorter than MAX_HEAD.
+      room := MAX_HEAD - held
+      if (room > data.len) room = data.len
+        try append(&mut msg._head, data[..room])
+      match resume(msg._head.asStr(), self._request, &mut self._seen) {
+        .Ok(place) => {
+          used = place.bytes() - held
+          msg._head.truncate(place.bytes())
+          msg._layout = place
+        },
+        .Err(e) => {
+          if (e != HttpError.Incomplete) return .Err(e)
+            return .Ok(room)
+        },
+      }
     }
-    return .Ok(true)
-  }
-
-  fn exact(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, n: usize) -> Result<bool, HttpError> {
-    remain := n
-    while (remain > 0) {
-      if (!(try self.fill(r))) return .Err(.Incomplete)
-        available := self.end - self.pos
-      take := remain < available ? remain : available
-      try append(dst, self.buf[self.pos..self.pos + take])
-      self.pos += take
-      remain -= take
+    if (!msg._layout.persistent()) self._persistent = false
+      if (self._request || msg._layout.status() >= 200) {
+      msg._persistent = self._persistent
+      self._stage = .Admit
+      return .Ok(used)
     }
-    return .Ok(true)
-  }
-
-  fn chunks(self: &mut Self, a: AllocRef, r: &mut dyn Reader,
-    dst: &mut ByteBuf, max: usize) -> Result<bool, HttpError> {
-    scratch := ByteBuf.new(a)
-    // Bound the cumulative chunk metadata independently of the payload.
-    budget: usize = 1048576
-    while (true) {
-      scratch.clear()
-      n := try self.line(r, &mut scratch, budget < 4096 ? budget : 4096)
-      budget -= n
-      size := try chunkSize(scratch.asStr()[..n - 2])
-      if (size == 0) break
-        if (size > max - dst.len()) return .Err(.BodyTooLarge)
-        try self.exact(r, dst, size)
-      scratch.clear()
-      try self.exact(r, &mut scratch, 2)
-      if (!text.eq(scratch.asStr(), "\r\n")) return .Err(.InvalidFraming)
-    }
-    // Validate and discard trailers. Never merge them into the original fields.
-    budget = MAX_HEAD
-    while (true) {
-      scratch.clear()
-      n := try self.line(r, &mut scratch, budget)
-      if (n == 2) return .Ok(true)
-        budget -= n
-      h := try head.parseHeader(scratch.asStr()[..n - 2])
-      if (text.eqIgnoreAsciiCase(h.name, "Content-Length") ||
-        text.eqIgnoreAsciiCase(h.name, "Transfer-Encoding") ||
-        text.eqIgnoreAsciiCase(h.name, "Host")) return .Err(.InvalidFraming)
-    }
-  }
-}
-
-// Conservative policy for HTTP/1.1. Unknown connection options, upgrade,
-// explicit close and duplicate fields containing any of these veto reuse.
-fn persistent(h: &Head) -> bool {
-  if (!text.eq(h.version, "HTTP/1.1")) return false
-    fields := h.headers()
-  while (true) {
-    f := match fields.next() { .Some(value) => value, .None => { break }, }
-    if (text.eqIgnoreAsciiCase(f.name, "Upgrade")) return false
-      if (text.eqIgnoreAsciiCase(f.name, "Connection") &&
-      !text.eqIgnoreAsciiCase(f.value, "keep-alive")) return false
-  }
-  return true
-}
-
-// Retain only framing facts across the admission boundary. The owned head
-// can then move without retaining a view into itself or parsing it again.
-struct BodyPlan {
-  length: Option<usize>,
-  chunked: bool,
-  noBody: bool,
-  expect: bool,
-}
-
-fn readHead(input: &mut Input, a: AllocRef, r: &mut dyn Reader, request: bool,
-  plan: &mut BodyPlan) -> Result<Message, HttpError> {
-  msg: Message = { ByteBuf.new(a), ByteBuf.new(a), request, true }
-  interim: usize = 0
-  while (true) {
+    if (msg._layout.status() == 101 || self._interim >= 8) return .Err(.Unsupported)
+      self._interim++
+    self._seen = 0
     msg._head.clear()
-    while (true) {
-      n := try input.line(r, &mut msg._head, MAX_HEAD)
-      if (n == 2) break
-    }
-    h := try msg.head()
-    if (!persistent(&h)) msg._persistent = false
-      if (request || h.status >= 200) {
-      plan.length = h.contentLength
-      plan.chunked = h.chunked
-      plan.noBody = !request && (h.status == 204 || h.status == 304)
-      if (request) plan.expect = match h.header("Expect") { .Some(_) => true, .None => false, }
-      break
-    }
-    if (h.status == 101 || interim >= 8) return .Err(.Unsupported)
-      interim++
+    return .Ok(used)
   }
-  return .Ok(msg)
-}
 
-fn readBody(input: &mut Input, a: AllocRef, r: &mut dyn Reader, msg: &mut Message,
-  maxBody: usize, plan: BodyPlan) -> Result<bool, HttpError> {
-  if (plan.noBody) return .Ok(true)
-    if (plan.chunked) {
-    try input.chunks(a, r, &mut msg._body, maxBody)
-  } else {
-    match plan.length {
+  // Decide how the body ends once its head is known. ready counts the bytes
+  // that have already arrived after the head.
+  fn admit(self: &mut Self, msg: &mut Message, ready: usize) -> Result<bool, HttpError> {
+    status := msg._layout.status()
+    self._stage = .Done
+    if (self._headOnly || (!self._request && (status == 204 || status == 304))) return .Ok(true)
+      if (msg._layout.chunked()) {
+      // Bound the cumulative chunk metadata independently of the payload.
+      self._budget = 1048576
+      self._stage = .Size
+      return .Ok(true)
+    }
+    match msg._layout.contentLength() {
       .Some(n) => {
-        if (n > maxBody) return .Err(.BodyTooLarge)
+        if (n > self._maxBody) return .Err(.BodyTooLarge)
         // Reserve the declared length up to a bound, so a large body is not
         // grown by doubling. A peer cannot make it reserve more than 64 MiB
-        // before sending the bytes.
+        // before sending the bytes. A response has room for one stray byte.
           early: usize = n < 67108864 ? n : 67108864
-        if let .Err(_) = msg._body.reserve(early) { return .Err(.OutOfMemory) }
-        _ := try input.exact(r, &mut msg._body, n)
+        if (!self._request && n > ready) early++
+          if let .Err(_) = msg._body.reserve(early) { return .Err(.OutOfMemory) }
+        self._left = n
+        if (n != 0) self._stage = .Body
       },
       .None => {
-        if (!msg._request) {
+        if (!self._request) {
           msg._persistent = false
-          try input.throughEof(r, &mut msg._body, maxBody)
+          self._stage = .Rest
         }
       },
     }
+    return .Ok(true)
   }
-  return .Ok(true)
+
+  fn fixed(self: &mut Self, msg: &mut Message, data: &[u8], next: Stage) -> Result<usize, HttpError> {
+    n := data.len < self._left ? data.len : self._left
+    try append(&mut msg._body, data[..n])
+    self.took(n, next)
+    return .Ok(n)
+  }
+
+  fn took(self: &mut Self, n: usize, next: Stage) {
+    self._left -= n
+    if (self._left != 0) return
+      self._stage = next
+    self._seen = 0
+    if (next == Stage.DataEnd) self._left = 2
+  }
+
+  // Take bytes through CRLF. Reject lone LF. A partial line waits behind the
+  // head, which is cut back to its own length afterwards.
+  fn line(self: &mut Self, msg: &mut Message, data: &[u8]) -> Result<usize, HttpError> {
+    max: usize = self._stage == Stage.Size && self._budget > 4096 ? 4096 : self._budget
+    headBytes := msg._layout.bytes()
+    held := msg._head.len() - headBytes
+    end := match text.findByte(data, 10, 0) { .Some(i) => i + 1, .None => 0, }
+    n := end == 0 ? data.len : end
+    if (n > max - held) return .Err(.HeadTooLarge)
+      if (held != 0 || end == 0) {
+      try append(&mut msg._head, data[..n])
+      if (end == 0) return .Ok(n)
+        try self.lineEnd(msg._head.asStr()[headBytes..])
+      msg._head.truncate(headBytes)
+    } else {
+      try self.lineEnd(data[..n])
+    }
+    if (self._stage == Stage.Data && self._left > self._maxBody - msg._body.len()) return .Err(.BodyTooLarge)
+      return .Ok(n)
+  }
+
+  fn lineEnd(self: &mut Self, whole: str) -> Result<bool, HttpError> {
+    if (whole.len < 2 || whole[whole.len - 2] != 13) return .Err(.InvalidFraming)
+      self._budget -= whole.len
+    s := whole[..whole.len - 2]
+    if (self._stage == Stage.Size) {
+      self._left = try chunkSize(s)
+      self._stage = .Data
+      if (self._left == 0) {
+        self._stage = .Trailer
+        self._budget = MAX_HEAD
+      }
+      return .Ok(true)
+    }
+    if (s.len == 0) {
+      self._stage = .Done
+      return .Ok(true)
+    }
+    // Validate and discard trailers. Never merge them into the original fields.
+    h := try head.parseHeader(s)
+    if (text.eqIgnoreAsciiCase(h.name, "Content-Length") ||
+      text.eqIgnoreAsciiCase(h.name, "Transfer-Encoding") ||
+      text.eqIgnoreAsciiCase(h.name, "Host")) return .Err(.InvalidFraming)
+      return .Ok(true)
+  }
+
+  /// One read straight into the body, for when direct returns true. Returns
+  /// the number of bytes that arrived. Zero means EOF, to be passed to end.
+  pub fn receive(self: &mut Self, msg: &mut Message, r: &mut dyn Reader) -> Result<usize, HttpError> {
+    dst := &mut msg._body
+    start := dst.len()
+    rest := self._stage == Stage.Rest
+    left := rest ? self._maxBody - start : self._left
+    // Grow with the data that has arrived and not with the announced size.
+    room := dst.cap() - start
+    least: usize = rest ? 4096 : 65536
+    if (room < (rest ? 4096usize : 1usize)) room = start < least ? least : start
+    // Ask for one byte beyond the end to notice anything that follows.
+      want := self._stage == Stage.Data || self._request ? left : left + 1
+    if (room > want) room = want
+    // The reader initializes the prefix it reports. The rest is truncated
+    // before the buffer is used again, on errors as well.
+      unsafe {
+      if let .Err(_) = dst.extendUninitialized(room) { return .Err(.OutOfMemory) }
+    }
+    result := read(r, dst.asMutBytes()[start..])
+    dst.truncate(start)
+    n := try result
+    kept := n < left ? n : left
+    unsafe {
+      if let .Err(_) = dst.extendUninitialized(kept) { return .Err(.OutOfMemory) }
+    }
+    if (kept < n) {
+      if (rest) return .Err(.BodyTooLarge)
+        msg._persistent = false
+    }
+    if (!rest && n != 0) self.took(kept, self._stage == Stage.Data ? .DataEnd : .Done)
+      return .Ok(n)
+  }
+
+  /// The peer closed its side. Only a body without a length may end so.
+  pub fn end(self: &mut Self) -> Result<bool, HttpError> {
+    if (self._stage != Stage.Rest) return .Err(.Incomplete)
+      self._stage = .Done
+    return .Ok(true)
+  }
 }
 
 pub struct RequestReader {
-  _input: Input,
+  _buf: [4096]u8,
+  _pos: usize,
+  _end: usize,
   _closed: bool,
+  // A head was read and its body was not.
+  _begun: bool,
 }
 
 /// The reader stays closed until finish consumes this request's entire body.
 /// This allows a server to examine the head before a 100 Continue decision.
 pub owned struct PendingRequest<'a> {
   _reader: &'a mut RequestReader,
-  _a: AllocRef,
   _msg: Message,
-  _plan: BodyPlan,
 }
 
 impl<'a> PendingRequest<'a> {
   pub fn head(self: &Self) -> Result<Head, HttpError> { return self._msg.head() }
 
   pub fn finish(self: Self, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
-    try readBody(&mut self._reader._input, self._a, r, &mut self._msg, maxBody, self._plan)
-    self._reader._closed = !self._msg.allowsReuse()
-    empty: Message = { ByteBuf.new(self._a), ByteBuf.new(self._a), true, false }
-    msg := ops.replace(&mut self._msg, empty)
+    try self._reader.finishInto(r, &mut self._msg, maxBody)
+    msg := ops.replace(&mut self._msg, Message.new(self._msg._a))
     return .Ok(msg)
   }
 }
@@ -275,27 +451,68 @@ impl RequestReader {
     return state
   }
 
+  /// Read the next head into a message whose storage is reused. False means
+  /// clean EOF at a request boundary. The message has no body until finishInto.
+  pub fn beginInto(self: &mut Self, r: &mut dyn Reader, msg: &mut Message) -> Result<bool, HttpError> {
+    if (self._closed) return .Err(.IoFailed)
+      self._closed = true
+    msg.clear()
+    state := Incoming.request()
+    if (self._pos == self._end && !(try self.more(r))) return .Ok(false)
+      while (true) {
+      self._pos += try state.feed(msg, self._buf[self._pos..self._end])
+      if (state._stage != Stage.Head) break
+        if (!(try self.more(r))) return .Err(.Incomplete)
+    }
+    self._begun = true
+    return .Ok(true)
+  }
+
+  // Refill the buffer, whose content has been consumed. False means EOF.
+  fn more(self: &mut Self, r: &mut dyn Reader) -> Result<bool, HttpError> {
+    self._pos = 0
+    self._end = 0
+    self._end = try read(r, self._buf[..])
+    return .Ok(self._end != 0)
+  }
+
+  /// Read the body announced by the head that beginInto stored in msg. Call
+  /// it once for each head. Discard the connection after an error.
+  pub fn finishInto(self: &mut Self, r: &mut dyn Reader, msg: &mut Message, maxBody: usize) -> Result<bool, HttpError> {
+    if (!self._begun) return .Err(.IoFailed)
+      self._begun = false
+    state := Incoming.request()
+    state._maxBody = maxBody
+    try state.admit(msg, self._end - self._pos)
+    while (!state.done()) {
+      if (self._pos != self._end) {
+        self._pos += try state.feed(msg, self._buf[self._pos..self._end])
+        continue
+      }
+      arrived := state.direct(4096) ? (try state.receive(msg, r)) != 0 : try self.more(r)
+      if (!arrived) return .Err(.Incomplete)
+    }
+    self._closed = !msg.allowsReuse()
+    return .Ok(true)
+  }
+
   /// None indicates clean EOF at a request boundary. Once begun, either
   /// finish the request with the same stream or discard the connection.
   pub fn begin<'a>(self: &'a mut Self, a: AllocRef, r: &mut dyn Reader) -> Result<Option<PendingRequest<'a>>, HttpError> {
-    if (self._closed) return .Err(.IoFailed)
-      self._closed = true
-    if (!(try self._input.fill(r))) return .Ok(.None)
-      plan: BodyPlan = {}
-    msg := try readHead(&mut self._input, a, r, true, &mut plan)
-    pending: PendingRequest<'a> = { self, a, msg, plan }
+    msg := Message.new(a)
+    if (!(try self.beginInto(r, &mut msg))) return .Ok(.None)
+      pending: PendingRequest<'a> = { self, msg }
     return .Ok(.Some(pending))
   }
 
   /// Keep this reader for the lifetime of one stream. Stop after errors or
   /// a request or response that disables persistence.
   pub fn next(self: &mut Self, a: AllocRef, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
-    pending := match try self.begin(a, r) {
-      .Some(p) => p,
-      .None => { return .Err(.Incomplete) },
-    }
-    if (pending._plan.expect) return .Err(.Unsupported)
-      return pending.finish(r, maxBody)
+    msg := Message.new(a)
+    if (!(try self.beginInto(r, &mut msg))) return .Err(.Incomplete)
+      if (msg._layout.expect()) return .Err(.Unsupported)
+      try self.finishInto(r, &mut msg, maxBody)
+    return .Ok(msg)
   }
 }
 
@@ -304,15 +521,43 @@ pub fn readRequest(a: AllocRef, r: &mut dyn Reader, maxBody: usize) -> Result<Me
   return reader.next(a, r, maxBody)
 }
 
+fn exchange(state: &mut Incoming, buffer: &mut [u8], msg: &mut Message, r: &mut dyn Reader) -> Result<bool, HttpError> {
+  if (buffer.len < 16) return .Err(.HeadTooLarge)
+    while (!state.done()) {
+    n: usize = 0
+    if (state.direct(buffer.len)) {
+      n = try state.receive(msg, r)
+    } else {
+      n = try read(r, buffer[..state.portion(msg, buffer.len)])
+      _ := try state.feed(msg, buffer[..n])
+    }
+    if (n == 0) try state.end()
+  }
+  return .Ok(true)
+}
+
+/// Read a response through caller-owned storage. The buffer holds only bytes
+/// in transit, so one buffer can serve any number of streams in turn. msg
+/// keeps the capacity it has gained. After an error it is empty.
+pub fn readResponseInto(msg: &mut Message, buffer: &mut [u8], r: &mut dyn Reader, maxBody: usize,
+  headOnly: bool) -> Result<bool, HttpError> {
+  msg.clear()
+  state := Incoming.response(maxBody, headOnly)
+  return match exchange(&mut state, buffer, msg, r) {
+    .Ok(_) => .Ok(true),
+    .Err(e) => {
+      msg.clear()
+      return .Err(e)
+    },
+  }
+}
+
 // Set headOnly for responses to HEAD requests.
 pub fn readResponse(a: AllocRef, r: &mut dyn Reader, maxBody: usize, headOnly: bool) -> Result<Message, HttpError> {
-  input: Input = {}
-  plan: BodyPlan = {}
-  msg := try readHead(&mut input, a, r, false, &mut plan)
-  if (!headOnly) try readBody(&mut input, a, r, &mut msg, maxBody, plan)
-  // Unsolicited bytes must never become a response to a future request.
-    if (input.pos != input.end) msg._persistent = false
-    return .Ok(msg)
+  buffer: [4096]u8 = {}
+  msg := Message.new(a)
+  try readResponseInto(&mut msg, buffer[..], r, maxBody, headOnly)
+  return .Ok(msg)
 }
 
 fn write(w: &mut dyn Writer, data: &[u8]) -> Result<bool, HttpError> {
@@ -322,19 +567,6 @@ fn write(w: &mut dyn Writer, data: &[u8]) -> Result<bool, HttpError> {
   }
 }
 
-fn writeNumber(w: &mut dyn Writer, value: usize) -> Result<bool, HttpError> {
-  decimal: [20]u8 = {}
-  n := value
-  pos: usize = 20
-  while (true) {
-    pos--
-    decimal[pos] = '0' + @cast<u8>(n % 10)
-    n = n / 10
-    if (n == 0) break
-  }
-  return write(w, decimal[pos..])
-}
-
 fn flush(w: &mut dyn Writer) -> Result<bool, HttpError> {
   return match w.flush() {
     .Ok(ok) => ok ? .Ok(true) : .Err(HttpError.IoFailed),
@@ -342,11 +574,71 @@ fn flush(w: &mut dyn Writer) -> Result<bool, HttpError> {
   }
 }
 
-fn finish(w: &mut dyn Writer, data: &[u8], sendBody: bool, keepAlive: bool) -> Result<bool, HttpError> {
-  if (!keepAlive) try write(w, "Connection: close\r\n")
-    try write(w, "\r\n")
-  if (sendBody && data.len != 0) try write(w, data)
-    return flush(w)
+// Gathers a message so that it leaves in as few writes as possible. A body
+// that does not fit still fills the write that carries the head.
+struct Batch<'a> {
+  w: &'a mut dyn Writer,
+  buf: &'a mut [u8],
+  len: usize,
+}
+
+impl<'a> Batch<'a> {
+  inline fn put(self: &mut Self, data: &[u8]) -> Result<bool, HttpError> {
+    if (data.len > self.buf.len - self.len) return self.overflow(data)
+      copy(self.buf, self.len, data)
+    self.len += data.len
+    return .Ok(true)
+  }
+
+  [[gnu::noinline]]
+  fn overflow(self: &mut Self, data: &[u8]) -> Result<bool, HttpError> {
+    fits := self.buf.len - self.len
+    copy(self.buf, self.len, data[..fits])
+    try write(self.w, self.buf)
+    self.len = 0
+    rest := data[fits..]
+    if (rest.len >= self.buf.len) return write(self.w, rest)
+      copy(self.buf, 0, rest)
+    self.len = rest.len
+    return .Ok(true)
+  }
+
+  fn number(self: &mut Self, value: usize) -> Result<bool, HttpError> {
+    decimal: [20]u8 = {}
+    n := value
+    pos: usize = 20
+    while (true) {
+      pos--
+      decimal[pos] = '0' + @cast<u8>(n % 10)
+      n = n / 10
+      if (n == 0) break
+    }
+    return self.put(decimal[pos..])
+  }
+
+  fn fields(self: &mut Self, fields: &[Header]) -> Result<bool, HttpError> {
+    for (i: usize = 0; i < fields.len; i++) {
+      try self.put(fields[i].name)
+      try self.put(": ")
+      try self.put(fields[i].value)
+      try self.put("\r\n")
+    }
+    return .Ok(true)
+  }
+
+  fn contentLength(self: &mut Self, n: usize) -> Result<bool, HttpError> {
+    try self.put("Content-Length: ")
+    try self.number(n)
+    return self.put("\r\n")
+  }
+
+  fn finish(self: &mut Self, body: &[u8], keepAlive: bool) -> Result<bool, HttpError> {
+    if (!keepAlive) try self.put("Connection: close\r\n")
+      try self.put("\r\n")
+    try self.put(body)
+    if (self.len != 0) try write(self.w, self.buf[..self.len])
+      return flush(self.w)
+  }
 }
 
 /// Send and flush the interim response before waiting for a request body.
@@ -355,9 +647,10 @@ pub fn writeContinue(w: &mut dyn Writer) -> Result<bool, HttpError> {
   return flush(w)
 }
 
-// Validate the whole head before writing its first byte. These fields are
-// owned by the framing layer or require a protocol the caller cannot select.
-pub fn checkHeaders(fields: &[Header]) -> Result<bool, HttpError> {
+// Returns the wire size. Validate the whole head before writing its first
+// byte. The names below are owned by the framing layer or require a protocol
+// the caller cannot select.
+fn fieldBytes(fields: &[Header]) -> Result<usize, HttpError> {
   budget: usize = 12000
   for (i: usize = 0; i < fields.len; i++) {
     name := fields[i].name
@@ -367,43 +660,52 @@ pub fn checkHeaders(fields: &[Header]) -> Result<bool, HttpError> {
     }
     budget -= 4 + name.len + value.len
     if (!head.validHeaderName(name) || !head.validValue(value)) return .Err(.InvalidHeader)
+      if (!head.mayFrame(name.len)) continue
       if (text.eqIgnoreAsciiCase(name, "Connection") || text.eqIgnoreAsciiCase(name, "Host") ||
       text.eqIgnoreAsciiCase(name, "Content-Length") || text.eqIgnoreAsciiCase(name, "Transfer-Encoding") ||
       text.eqIgnoreAsciiCase(name, "Trailer") || text.eqIgnoreAsciiCase(name, "Upgrade") ||
       text.eqIgnoreAsciiCase(name, "Expect")) return .Err(.InvalidHeader)
   }
+  return .Ok(12000 - budget)
+}
+
+pub fn checkHeaders(fields: &[Header]) -> Result<bool, HttpError> {
+  _ := try fieldBytes(fields)
   return .Ok(true)
 }
 
-fn writeHeaders(w: &mut dyn Writer, fields: &[Header]) -> Result<bool, HttpError> {
-  for (i: usize = 0; i < fields.len; i++) {
-    try write(w, fields[i].name)
-    try write(w, ": ")
-    try write(w, fields[i].value)
-    try write(w, "\r\n")
-  }
-  return .Ok(true)
+fn putResponse(out: &mut Batch, status: u16, reason: str, fields: &[Header], body: &[u8],
+  headOnly: bool, keepAlive: bool) -> Result<bool, HttpError> {
+  try out.put("HTTP/1.1 ")
+  try out.number(@cast<usize>(status))
+  try out.put(" ")
+  try out.put(reason)
+  try out.put("\r\n")
+  try out.fields(fields)
+  if (status != 204 && status != 304) try out.contentLength(body.len)
+    return out.finish(headOnly ? body[..0] : body, keepAlive)
 }
 
+// Fixed text around the variable parts of a head stays well below this.
+const OVERHEAD: usize = 128
+
+/// Validates everything before the first write. The head leaves together with
+/// as much of the body as fits: a small response takes one write.
 pub fn sendResponse(w: &mut dyn Writer, status: u16, reason: str, fields: &[Header],
   body: &[u8], headOnly: bool, keepAlive: bool) -> Result<bool, HttpError> {
   if (status < 200 || status > 599 || !head.validValue(reason)) return .Err(.InvalidStartLine)
-    try checkHeaders(fields)
+    size := OVERHEAD + try fieldBytes(fields)
   if (reason.len > 4096) return .Err(.HeadTooLarge)
-    noBody := status == 204 || status == 304
-  if ((noBody || status == 205) && body.len > 0) return .Err(.InvalidFraming)
-    try write(w, "HTTP/1.1 ")
-  try writeNumber(w, @cast<usize>(status))
-  try write(w, " ")
-  try write(w, reason)
-  try write(w, "\r\n")
-  try writeHeaders(w, fields)
-  if (!noBody) {
-    try write(w, "Content-Length: ")
-    try writeNumber(w, body.len)
-    try write(w, "\r\n")
+    if ((status == 204 || status == 304 || status == 205) && body.len > 0) return .Err(.InvalidFraming)
+    size += reason.len
+  if (size <= 1024 && (headOnly || body.len <= 1024 - size)) {
+    small: [1024]u8 = {}
+    out: Batch = { w, small[..], 0 }
+    return putResponse(&mut out, status, reason, fields, body, headOnly, keepAlive)
   }
-  return finish(w, body, !headOnly, keepAlive)
+  large: [16384]u8 = {}
+  out: Batch = { w, large[..], 0 }
+  return putResponse(&mut out, status, reason, fields, body, headOnly, keepAlive)
 }
 
 pub fn writeResponseWithHeaders(w: &mut dyn Writer, status: u16, reason: str, fields: &[Header],
@@ -411,27 +713,101 @@ pub fn writeResponseWithHeaders(w: &mut dyn Writer, status: u16, reason: str, fi
   return sendResponse(w, status, reason, fields, body, headOnly, false)
 }
 
+/// Large enough to format any valid request head in one piece.
+pub const REQUEST_BUFFER: usize = 32768
+
+/// A request head that has passed validation. It borrows its parts.
+pub struct RequestHead<'a> {
+  _method: str<'a>,
+  _host: str<'a>,
+  _target: str<'a>,
+  _fields: &'a [Header],
+  _size: usize,
+}
+
+impl<'a> RequestHead<'a> {
+  pub fn check(method: str<'a>, host: str<'a>, target: str<'a>, fields: &'a [Header]) -> Result<Self, HttpError> {
+    if (!head.validHost(host)) return .Err(.InvalidHost)
+      if (!head.validTarget(target) || !head.validMethod(method)) return .Err(.InvalidStartLine)
+      size := try fieldBytes(fields)
+    if (method.len > 256 || host.len > 512 || target.len > 16384) {
+      return .Err(.HeadTooLarge)
+    }
+    size += OVERHEAD + method.len + host.len + target.len
+    checked: Self = { method, host, target, fields, size }
+    return .Ok(checked)
+  }
+
+  /// Format into the buffer and send the head and body in one write if they
+  /// fit. A buffer below REQUEST_BUFFER may take more writes.
+  pub fn send(self: &Self, w: &mut dyn Writer, buffer: &mut [u8], body: &[u8], keepAlive: bool) -> Result<bool, HttpError> {
+    out: Batch = { w, buffer, 0 }
+    method := self._method
+    try out.put(method)
+    try out.put(" ")
+    try out.put(self._target)
+    try out.put(" HTTP/1.1\r\nHost: ")
+    try out.put(self._host)
+    try out.put("\r\n")
+    try out.fields(self._fields)
+    if (body.len != 0 || text.eq(method, "POST") || text.eq(method, "PUT") || text.eq(method, "PATCH")) {
+      try out.contentLength(body.len)
+    }
+    return out.finish(body, keepAlive)
+  }
+}
+
+/// The validated Host value and request target of any number of requests.
+pub owned struct Destination {
+  _host: ByteBuf,
+  _target: ByteBuf,
+}
+
+impl Destination {
+  pub fn new(a: AllocRef) -> Self {
+    empty: Self = { ByteBuf.new(a), ByteBuf.new(a) }
+    return empty
+  }
+
+  /// Replace both parts. An empty path means the root. An error leaves a
+  /// destination that rejects every request.
+  pub fn set(self: &mut Self, host: str, path: str, query: Option<str>) -> Result<bool, HttpError> {
+    self._host.clear()
+    self._target.clear()
+    try append(&mut self._target, path.len == 0 ? "/" : path)
+    match query {
+      .Some(q) => {
+        try append(&mut self._target, "?")
+        _ := try append(&mut self._target, q)
+      },
+      .None => {},
+    }
+    if (!head.validHost(host)) return .Err(.InvalidHost)
+      if (!head.validTarget(self._target.asStr())) return .Err(.InvalidStartLine)
+      if (host.len > 512 || self._target.len() > 16384) return .Err(.HeadTooLarge)
+      return append(&mut self._host, host)
+  }
+
+  pub fn request<'b>(self: &'b Self, method: str<'b>, fields: &'b [Header]) -> Result<RequestHead<'b>, HttpError> {
+    if (self._host.isEmpty()) return .Err(.InvalidHost)
+      if (!head.validMethod(method)) return .Err(.InvalidStartLine)
+      size := try fieldBytes(fields)
+    if (method.len > 256) return .Err(.HeadTooLarge)
+      checked: RequestHead<'b> = { method, self._host.asStr(), self._target.asStr(), fields, 0 }
+    checked._size = OVERHEAD + size + method.len + checked._host.len + checked._target.len
+    return .Ok(checked)
+  }
+}
+
 pub fn sendRequest(w: &mut dyn Writer, method: str, host: str, target: str,
   fields: &[Header], body: &[u8], keepAlive: bool) -> Result<bool, HttpError> {
-  if (!head.validHost(host)) return .Err(.InvalidHost)
-    if (!head.validTarget(target) || !head.validMethod(method)) return .Err(.InvalidStartLine)
-    try checkHeaders(fields)
-  if (method.len > 256 || host.len > 512 || target.len > 16384) {
-    return .Err(.HeadTooLarge)
+  request := try RequestHead.check(method, host, target, fields)
+  if (request._size <= 1024 && body.len <= 1024 - request._size) {
+    small: [1024]u8 = {}
+    return request.send(w, small[..], body, keepAlive)
   }
-  try write(w, method)
-  try write(w, " ")
-  try write(w, target)
-  try write(w, " HTTP/1.1\r\nHost: ")
-  try write(w, host)
-  try write(w, "\r\n")
-  try writeHeaders(w, fields)
-  if (body.len != 0 || text.eq(method, "POST") || text.eq(method, "PUT") || text.eq(method, "PATCH")) {
-    try write(w, "Content-Length: ")
-    try writeNumber(w, body.len)
-    try write(w, "\r\n")
-  }
-  return finish(w, body, true, keepAlive)
+  large: [16384]u8 = {}
+  return request.send(w, large[..], body, keepAlive)
 }
 
 pub fn writeRequestWithHeaders(w: &mut dyn Writer, method: str, host: str, target: str,
@@ -453,6 +829,7 @@ pub fn writeRequest(w: &mut dyn Writer, method: str, host: str, target: str,
   n: usize = contentType.len == 0 ? 0 : 1
   return writeRequestWithHeaders(w, method, host, target, fields[..n], body)
 }
+
 struct Fragmented {
   data: str,
   step: usize,
@@ -490,6 +867,50 @@ test "HTTP bounded body decoding and premature EOF" {
   eof: Fragmented = { "HTTP/1.0 200 OK\r\n\r\nabc", 2 }
   msg := expectOk(readResponse(testAlloc(), &mut eof, 3, false))
   expectStrEq(msg.body(), "abc", "close-delimited")
+}
+
+// Counts writes, so a test sees what a socket would send as separate packets.
+struct Counter { bytes: usize, writes: usize }
+impl Writer for Counter {
+  fn writeBytes(self: &mut Self, src: &[u8]) -> Result<usize, IoError> {
+    self.writes++
+    self.bytes += src.len
+    return .Ok(src.len)
+  }
+  fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+}
+
+test "HTTP heads leave with the body in one write and never as a small write before it" {
+  body := ByteBuf.new(testAlloc())
+  expectOk(body.pushRepeated('x', 100000))
+  fields: [1]Header = { { "Content-Type", "text/plain" } }
+  small: Counter = { 0, 0 }
+  expectOk(sendRequest(&mut small, "POST", "a", "/", fields[..], body.asBytes()[..2000], true))
+  expectOk(sendResponse(&mut small, 200, "OK", fields[..], "hello", false, true))
+  expectEqual(small.writes, 2usize)
+  large: Counter = { 0, 0 }
+  expectOk(sendResponse(&mut large, 200, "OK", fields[..], body.asBytes(), false, true))
+  expectEqual(large.writes, 2usize)
+  expectEqual(large.bytes, 100069usize)
+}
+
+test "HTTP response storage is reused and a stray byte after a long body vetoes reuse" {
+  a := testAlloc()
+  wire := ByteBuf.new(a)
+  expectOk(wire.pushStr("HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\n"))
+  expectOk(wire.pushRepeated('x', 50001))
+  buffer: [256]u8 = {}
+  msg := Message.new(a)
+  for (extra: usize = 0; extra < 2; extra++) {
+    source: Fragmented = { wire.asStr()[..wire.len() - 1 + extra], 65536 }
+    expectOk(readResponseInto(&mut msg, buffer[..], &mut source, 50000, false))
+    expectEqual(msg.body().len, 50000usize)
+    expectTrue(msg.allowsReuse() == (extra == 0))
+  }
+  cut: Fragmented = { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx", 64 }
+  expectEqual(expectErr(readResponseInto(&mut msg, buffer[..], &mut cut, 5, false)), HttpError.Incomplete)
+  expectEqual(msg.body().len, 0usize)
+  expectEqual(expectErr(msg.head()), HttpError.Incomplete)
 }
 
 test "HTTP validates outbound fields before committing bytes" {
