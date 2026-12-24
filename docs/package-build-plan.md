@@ -81,7 +81,7 @@ ID. Branch names, tags and abbreviated IDs are rejected. The optional relative
 
 ```toml
 [dependencies]
-greeting = { git = "https://github.com/silk-lang/silk.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
+greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e1726de098bf821794565ae077ad", path = "examples/packages/salutations" }
 ```
 
 The first active import during a build, run, test or plan uses `git` on `PATH`

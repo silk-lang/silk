@@ -226,7 +226,7 @@ commit pin. The optional `path` selects a package inside the repository.
 
 ```toml
 [dependencies]
-greeting = { git = "https://github.com/silk-lang/silk.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
+greeting = { git = "https://github.com/silk-lang/silk.git", rev = "4a646dd22cc3e1726de098bf821794565ae077ad", path = "examples/packages/salutations" }
 ```
 
 Silk fetches a [pinned dependency](docs/package-build-plan.md#git-dependencies)
