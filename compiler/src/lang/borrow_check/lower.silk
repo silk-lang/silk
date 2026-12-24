@@ -899,6 +899,47 @@ fn staticBorrowIsCovariant(types: &TypeArena, ty: TypeId, depth: u32) -> bool {
   }
 }
 
+/// Unlike `needsTracking`, this also finds borrows behind the raw pointers of a
+/// generic container: `Vec<str>` holds what its element type holds.
+fn holdsBorrow(types: &TypeArena, ty: TypeId, depth: u32) -> bool {
+  if (depth > 8 || needsTracking(types, ty, true, 0, true)) return true
+  var plain = stripTypeWrappers(types, ty)
+  if (!plain.isValid() || types.node(plain).kind != TypeKind.Tag || !types.node(plain).tag.isValid()) return false
+  var args = types.tagRecord(types.node(plain).tag).genericArgTypes.asSlice()
+  var i: usize = 0
+  while (i < args.len) {
+    if (holdsBorrow(types, args[i], depth + 1)) return true
+    i = i + 1
+  }
+  return false
+}
+
+/// Returns `true` if a value of type `ty` can hold a borrow, so that a temporary
+/// it was made from must outlive it.
+pub fn mayCarryLoan(types: &TypeArena, ty: TypeId) -> bool {
+  return types.isPointer(ty) || holdsBorrow(types, ty, 0)
+}
+
+/// Returns `true` if a callee may hold on to argument `idx` after it returns:
+/// the parameter asks for a `'static` borrow, or another parameter refers to a
+/// place with room for a loan. Generic instances lose their lifetimes and with
+/// them their store edges, so the second case goes by the types alone.
+fn keepsArgument(types: &TypeArena, fnNode: &TypeNode, idx: u32) -> bool {
+  var ps = fnNode.params.asSlice()
+  if (@cast<usize>(idx) >= ps.len) return false
+  if (typeIsStaticOnlyBorrow(types, ps[@cast<usize>(idx)])) return true
+  // A borrowed receiver belongs to its method chain.
+  if (idx == 0 && types.isRef(ps[0])) return false
+  var i: usize = 0
+  while (i < ps.len) {
+    var p = types.node(stripTypeWrappers(types, ps[i]))
+    if (i != @cast<usize>(idx) && (p.kind == TypeKind.Ref || p.kind == TypeKind.Pointer)
+      && holdsBorrow(types, p.inner, 0)) return true
+    i = i + 1
+  }
+  return false
+}
+
 fn collectCalleeStaticMask(fnNode: &TypeNode, types: &TypeArena) -> u64 {
   var mask: u64 = 0
   var ps = fnNode.params.asSlice()
@@ -1839,7 +1880,7 @@ impl BodyCfgLowerer {
     var resHoldsLoan = typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)
     var resIsCopy = effectiveIsCopy(types, ex.ty, self.strictUnsafe)
     if (types.isArithmetic(ex.ty)) {
-      _ = try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types)
+      _ = try self.planTemporaries(ex.lhs, ex.ty, body, types)
     }
     var evaluated = false
     var p = try self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated)
@@ -1876,6 +1917,9 @@ impl BodyCfgLowerer {
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
+    if (types.isArithmetic(ex.ty)) {
+      _ = try self.planTemporaries(ex.lhs, ex.ty, body, types)
+    }
     var evaluated = false
     var p = try self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated)
     if (p != NO_PLACE) {
@@ -1961,7 +2005,7 @@ impl BodyCfgLowerer {
       },
       UnaryOpKind.Deref => {
         if (types.isArithmetic(ex.ty)) {
-          _ = try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types)
+          _ = try self.planTemporaries(ex.lhs, ex.ty, body, types)
         }
         var p = try self.lowerPlaceExpr(exprId, body, types)
         if (p != NO_PLACE) {
@@ -2061,6 +2105,10 @@ impl BodyCfgLowerer {
         return self.lowerExpr(ex.rhs, body, types)
       },
       _ => {
+        if (types.isArithmetic(ex.ty)) {
+          _ = try self.planTemporaries(ex.lhs, ex.ty, body, types)
+          _ = try self.planTemporaries(ex.rhs, ex.ty, body, types)
+        }
         var lp = try self.lowerExpr(ex.lhs, body, types)
         var rp = try self.lowerExpr(ex.rhs, body, types)
         if (resHoldsLoan) {
@@ -2430,65 +2478,114 @@ impl BodyCfgLowerer {
     return .Ok(NO_PLACE)
   }
 
-  // Method syntax borrows a receiver in argument zero. Follow reference-
-  // returning calls such as owner.clone().get().load() back to the borrowed
-  // result of clone(). A chain ending in a reference or another value that
-  // can carry loans may keep its receiver alive past the call.
-  fn planTemporaryReceiver(
+  // An owned value that is only borrowed on its way into `rootTy` dies with
+  // the expression that yields `rootTy`. Follow every loan of `id` back to such
+  // temporaries, through calls, casts, projections and views that can pass the
+  // loan on. A root that may carry a loan itself keeps its temporaries alive.
+  // Only unconditional operands are followed, so the root can drop them all.
+  fn planTemporaries(
     self: &mut Self,
-    receiver: u32,
-    resultTy: TypeId,
+    id: u32,
+    rootTy: TypeId,
     body: &TypedBody,
     types: &TypeArena,
   ) -> Result<bool, AllocError> {
     var exprs = body.typed.exprs.asSlice()
+    var cur = id
+    while (cur != NO_EXPR) {
+      var ex = &exprs[@cast<usize>(cur)]
+      // A plain number is loaded at once and ends the chain on its own.
+      if (types.isArithmetic(ex.ty)) return .Ok(true)
+      match ex.kind {
+        // A projected field may itself be the receiver of the consuming
+        // call. Follow the borrow through that projection back to its owner.
+        ExprKind.MemberAccess | ExprKind.Subscript => { cur = ex.lhs },
+        ExprKind.Cast | ExprKind.SliceRange | ExprKind.SlicePack => {
+          if (!mayCarryLoan(types, ex.ty)) return .Ok(true)
+          cur = ex.lhs
+        },
+        ExprKind.UnaryOp => {
+          if (ex.unaryOp == UnaryOpKind.Deref) {
+            cur = ex.lhs
+            continue
+          }
+          if (ex.unaryOp != UnaryOpKind.BorrowShared && ex.unaryOp != UnaryOpKind.BorrowMut) return .Ok(true)
+          if (ex.lhs == NO_EXPR) return .Ok(true)
+          var base = &exprs[@cast<usize>(ex.lhs)]
+          var makesValue = match base.kind {
+            ExprKind.Call | ExprKind.DynCall | ExprKind.ClosureCall | ExprKind.EffectRun | ExprKind.Try => true,
+            _ => false,
+          }
+          if (makesValue) {
+            // An owned result such as an Arc clone can be independent.
+            // Only a result capable of carrying a loan extends the borrow.
+            if (types.hasDrop(base.ty) && !mayCarryLoan(types, rootTy)) {
+              // NO_STMT denotes a temporary scoped to this call chain.
+              _ = try self.cfg.recordTempDrop(NO_STMT, ex.lhs)
+            }
+            return .Ok(true)
+          }
+          cur = ex.lhs
+        },
+        ExprKind.Call => {
+          if (!mayCarryLoan(types, ex.ty)) return .Ok(true)
+          return self.planCallTemporaries(cur, rootTy, body, types)
+        },
+        ExprKind.CompoundLit => { return self.planInitTemporaries(ex.lhs, rootTy, body, types) },
+        _ => { return .Ok(true) },
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn planInitTemporaries(
+    self: &mut Self,
+    initId: u32,
+    rootTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    if (initId == NO_INIT) return .Ok(true)
+    var init = body.typed.getInit(initId)
+    if (init.kind == InitKind.Expr) return self.planTemporaries(init.exprId, rootTy, body, types)
+    if (init.kind != InitKind.Aggregate) return .Ok(true)
+    var i: u32 = 0
+    while (i < init.itemsLen) {
+      var it = body.typed.initItems.asSlice()[@cast<usize>(init.itemsStart + i)]
+      _ = try self.planInitTemporaries(it.initId, rootTy, body, types)
+      i = i + 1
+    }
+    return .Ok(true)
+  }
+
+  // Plans the temporaries borrowed by the arguments of one call. An argument
+  // that the callee can store outside the chain needs a longer lifetime.
+  fn planCallTemporaries(
+    self: &mut Self,
+    callId: u32,
+    rootTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var ex = body.typed.exprRef(callId)
+    var fnTy = stripTypeWrappers(types, body.typed.exprRef(ex.lhs).ty)
+    if (fnTy.isValid() && types.node(fnTy).kind == TypeKind.Pointer) {
+      fnTy = stripTypeWrappers(types, types.node(fnTy).inner)
+    }
+    if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function) return .Ok(true)
+    var node = types.node(fnTy)
+    if (node.borrowSig.storeEdgeCount != 0) return .Ok(true)
     var args = body.typed.callArgs.asSlice()
-    var id = receiver
-    while (id != NO_EXPR) {
-      var ex = &exprs[@cast<usize>(id)]
-      // Auto-borrow may insert a reference qualification conversion
-      // between the temporary and the method that borrows it.
-      if (ex.kind == ExprKind.Cast && types.isRef(ex.ty) && ex.lhs != NO_EXPR && types.isRef(exprs[@cast<usize>(ex.lhs)].ty)) {
-        id = ex.lhs
-        continue
+    var i: u32 = 0
+    while (i < ex.extra) {
+      var argId = args[@cast<usize>(ex.rhs + i)]
+      var kind = body.typed.exprRef(argId).kind
+      if ((kind == ExprKind.UnaryOp || kind == ExprKind.Call || kind == ExprKind.Cast
+        || kind == ExprKind.MemberAccess || kind == ExprKind.Subscript || kind == ExprKind.SliceRange
+        || kind == ExprKind.SlicePack || kind == ExprKind.CompoundLit) && !keepsArgument(types, node, i)) {
+        _ = try self.planTemporaries(argId, rootTy, body, types)
       }
-      // A projected field may itself be the receiver of the consuming
-      // call. Follow the borrow through that projection back to its owner.
-      if (ex.kind == ExprKind.MemberAccess ||
-        (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Deref)) {
-        id = ex.lhs
-        continue
-      }
-      if (ex.kind == ExprKind.Call && ex.extra > 0 && types.isRef(ex.ty)) {
-        // An intermediate call that can store a loan outside the chain
-        // needs a longer lifetime than the final receiver use.
-        var fnTy = stripTypeWrappers(types, exprs[@cast<usize>(ex.lhs)].ty)
-        if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function
-          || types.node(fnTy).borrowSig.storeEdgeCount != 0) break
-        id = args[@cast<usize>(ex.rhs)]
-        continue
-      }
-      if (
-        ex.kind == ExprKind.UnaryOp
-        && (ex.unaryOp == UnaryOpKind.BorrowShared || ex.unaryOp == UnaryOpKind.BorrowMut)
-        && ex.lhs != NO_EXPR
-      ) {
-        var base = &exprs[@cast<usize>(ex.lhs)]
-        if (base.kind == ExprKind.MemberAccess || (base.kind == ExprKind.UnaryOp && base.unaryOp == UnaryOpKind.Deref)) {
-          id = ex.lhs
-          continue
-        }
-        if (
-          base.kind == ExprKind.Call && types.hasDrop(base.ty)
-          // An owned result such as an Arc clone can be independent.
-          // Only a result capable of carrying a loan extends the borrow.
-          && !types.isPointer(resultTy) && !needsTracking(types, resultTy, true, 0, true)
-        ) {
-          // NO_STMT denotes a temporary scoped to this call chain.
-          _ = try self.cfg.recordTempDrop(NO_STMT, ex.lhs)
-        }
-      }
-      break
+      i = i + 1
     }
     return .Ok(true)
   }
@@ -2508,6 +2605,9 @@ impl BodyCfgLowerer {
       calleeFnTy = stripTypeWrappers(types, types.node(calleeFnU).inner)
     }
     var hasFnParams = calleeFnTy.isValid() && types.node(calleeFnTy).kind == TypeKind.Function
+    if (hasFnParams && ex.extra > 0) {
+      _ = try self.planCallTemporaries(exprId, ex.ty, body, types)
+    }
     var callArgs = body.typed.callArgs.asSlice()
     var argPlaces = Vec<u32>.new(self.alloc)
     var actMask: u64 = 0
@@ -2515,12 +2615,6 @@ impl BodyCfgLowerer {
     while (ai < ex.extra) {
       var aExprId = callArgs[@cast<usize>(ex.rhs + ai)]
       var aEx = body.typed.exprRef(aExprId)
-      if (
-        ai == 0 && hasFnParams && (aEx.kind == ExprKind.UnaryOp || aEx.kind == ExprKind.Call)
-        && types.isRef(aEx.ty) && types.node(calleeFnTy).borrowSig.storeEdgeCount == 0
-      ) {
-        _ = try self.planTemporaryReceiver(aExprId, ex.ty, body, types)
-      }
       var handled = false
       var paramTy = TypeId.invalid()
       if (hasFnParams) {
@@ -3633,6 +3727,12 @@ impl BodyCfgLowerer {
   ) -> Result<bool, AllocError> {
     var exprId = body.stmts.asSlice()[@cast<usize>(stmtId)].exprId
     if (exprId != NO_EXPR) {
+      // The value is discarded, so a loan it carries ends with the statement.
+      var valueId = exprId
+      while (body.typed.exprRef(valueId).kind == ExprKind.Cast) valueId = body.typed.exprRef(valueId).lhs
+      if (mayCarryLoan(types, body.typed.exprRef(valueId).ty)) {
+        _ = try self.planTemporaries(valueId, types.voidType(), body, types)
+      }
       _ = try self.lowerExpr(exprId, body, types)
       var ex = body.typed.exprRef(exprId)
       if (
