@@ -44,7 +44,6 @@ import lang.slices as Slices
 import lang.stmt {
   OverwriteDropEntry,
   OverwriteDropKind,
-  TempDropEntry,
   TypedBody,
 }
 import lang.type {
@@ -188,8 +187,11 @@ pub struct DropEntry {
   pub partialMask: u64,
   /// `stmtExprLocalId` (for `StmtExprNodeKind.LocalDecl` / `MatchBinding`), or `NO_DECL`.
   pub stmtLocalId: u32,
-  /// A completed member belongs to its enclosing initializer until it commits.
-  pub initializing: bool,
+  /// Nonzero for a value on its way into an unfinished aggregate or call: the
+  /// nesting depth of that construct, which takes the value over when it completes.
+  pub pending: u32,
+  /// The expression that made this temporary, plus one, else zero.
+  pub temp: u32,
 }
 
 /// Resolved `Allocator.alloc` / `Allocator.free` dispatch metadata for `Closure.alloc` /
@@ -303,10 +305,10 @@ pub owned struct SsaLowerer {
   pub testErrTypeName: ByteBuf,
   /// O(1) fast-path guard for `DropPlan` lowering (`false` => zero drop SSA overhead).
   pub hasActiveDrops: bool,
+  /// Whether an expression may leave the function or a loop midway while it holds owned values.
+  pub hasExits: bool,
   /// `true` iff `body.dropPlan.overwriteDrops` is non-empty.
   pub hasOverwriteDrops: bool,
-  /// `true` iff `body.dropPlan.tempDropExprs` is non-empty.
-  pub hasTempDrops: bool,
   /// Dynamic drop flag slot address per `body.localDecls` index (`none()` if static or no drop).
   pub localDropFlags: Vec<u64>,
   /// Partial-field drop mask per `body.localDecls` index (`0` = whole-object drop).
@@ -318,13 +320,15 @@ pub owned struct SsaLowerer {
   /// drop stack is still present. Zero disables reuse.
   pub returnDropCount: usize,
   pub returnDropBlock: usize,
+  /// How many constructs with `pending` entries are being evaluated.
+  pub pendingDepth: u32,
   /// Start index into `dropEntries` for each nested lexical drop scope.
   pub dropScopeStarts: Vec<usize>,
   /// Saved `dropScopeStarts.len()` at each loop/switch entry (parallel to `breakTargets`/`continueTargets`).
   pub breakDropDepths: Vec<usize>,
   pub continueDropDepths: Vec<usize>,
-  /// Statement-level unconsumed `Drop` temporaries dropped LIFO at full-statement end.
-  pub tempDrops: Vec<DropEntry>,
+  /// Which of `dropScopeStarts` are the scopes of full expressions.
+  pub tempScopes: Vec<usize>,
   /// Acyclic expression-lowering dispatch hook bound by `expr_stmt.bindExprHooks`.
   pub lowerExprHook: *fn(&mut SsaLowerer, u32, &TypedBody, &[TypedDecl], &DeclSession, &EmbedPool, &IdentTable) -> Result<u64, AllocError>,
   /// Acyclic lvalue-lowering dispatch hook bound by `expr_stmt.bindExprHooks`.
@@ -1367,15 +1371,6 @@ pub fn isInlineEffectEnv(
 /// Fast O(small) check for whether `body` has any non-escaping closure/effect env or `stmtExpr`/`match`
 /// local that requires `Drop`, even if `body.dropPlan.hasAnyDrops` was `false`.
 pub fn bodyHasExtraDrops(body: &TypedBody, types: &TypeArena) -> bool {
-  // A directly returned aggregate may need cleanup despite having no
-  // local variable that owns it. A later member can propagate an error.
-  if (!body.typed.tryExprs.isEmpty()) {
-    const initializers = body.typed.inits.asSlice()
-    for (var j: usize = 0; j < initializers.len; j++) {
-      const init = initializers[j]
-      if (init.kind == InitKind.Aggregate && init.itemsLen > 1 && types.hasDrop(init.ty)) return true
-    }
-  }
   const lams = body.typed.lambdas.asSlice()
   var i: usize = 0
   while (i < lams.len) {
@@ -1504,6 +1499,23 @@ pub fn unwrapMoveAndBrandExpr(body: &TypedBody, exprId: u32) -> u32 {
   return cur
 }
 
+fn unwrapBrandExpr(body: &TypedBody, exprId: u32) -> u32 {
+  var cur = exprId
+  while (body.typed.exprRef(cur).kind == ExprKind.BrandWrap) { cur = body.typed.exprRef(cur).lhs }
+  return cur
+}
+
+/// The expression at the start of a chain of `.field` accesses.
+fn memberRoot(body: &TypedBody, exprId: u32) -> u32 {
+  var cur = exprId
+  while (true) {
+    const next = unwrapBrandExpr(body, cur)
+    const ex = body.typed.exprRef(next)
+    if (ex.kind != ExprKind.MemberAccess || ex.isArrow || ex.lhs == NO_EXPR) { return next }
+    cur = ex.lhs
+  }
+}
+
 pub fn memberBytesEq(a: &[u8], b: &[u8]) -> bool {
   return sameBytesSsa(a, b)
 }
@@ -1554,19 +1566,6 @@ pub fn findOverwriteDropEntry(body: &TypedBody, exprId: u32) -> OverwriteDropEnt
     .localId = NO_DECL,
     .kind = OverwriteDropKind.None,
   }
-}
-
-/// Returns `true` if `exprId` is registered as an unconsumed `Drop` temporary in `body.dropPlan.tempDropExprs`.
-pub fn isPlannedTempDropExpr(body: &TypedBody, exprId: u32) -> bool {
-  const temps = body.dropPlan.tempDropExprs.asSlice()
-  var i: usize = 0
-  while (i < temps.len) {
-    if (temps[i].exprId == exprId) {
-      return true
-    }
-    i = i + 1usize
-  }
-  return false
 }
 
 /// Resolves `alloc` and `free` methods (either dynamic vtable dispatch for `&mut dyn Allocator` /
@@ -2446,41 +2445,103 @@ impl SsaLowerer {
     return .Ok(true)
   }
 
-  /// Drops statement-level unconsumed `Drop` temporaries accumulated since `tempStart` (LIFO) and pops them.
-  pub fn emitTempDropsSince(self: &mut Self, tempStart: usize, types: &TypeArena) -> Result<bool, AllocError> {
-    if (!self.hasActiveDrops) {
-      return .Ok(true)
-    }
-    const curLen = self.tempDrops.len()
-    if (curLen <= tempStart) {
-      return .Ok(true)
-    }
-    if (self.f.isOpen()) {
-      var i = curLen
-      while (i > tempStart) {
-        i = i - 1usize
-        const ent = self.tempDrops.asSlice()[i]
-        try self.emitDropEntry(ent, types)
-      }
-    }
-    while (self.tempDrops.len() > tempStart) {
-      _ = self.tempDrops.pop()
+  /// Opens the scope of one full expression. The temporaries its evaluation
+  /// needs are dropped where it ends, or where control leaves it.
+  pub fn pushTempScope(self: &mut Self) -> Result<bool, AllocError> {
+    if (self.hasActiveDrops) {
+      try self.pushDropScope()
+      try self.tempScopes.push(self.dropScopeStarts.len() - 1usize)
     }
     return .Ok(true)
   }
 
-  /// Drops all currently active temporaries (LIFO) without mutating `tempDrops` (for early-exit paths).
-  pub fn emitActiveTempDropsNoPop(self: &mut Self, types: &TypeArena) -> Result<bool, AllocError> {
-    if (!self.hasActiveDrops || !self.f.isOpen()) {
-      return .Ok(true)
-    }
-    var i = self.tempDrops.len()
-    while (i > 0usize) {
-      i = i - 1usize
-      const ent = self.tempDrops.asSlice()[i]
-      try self.emitDropEntry(ent, types)
+  pub fn popTempScope(self: &mut Self, types: &TypeArena) -> Result<bool, AllocError> {
+    if (self.hasActiveDrops) {
+      _ = self.tempScopes.pop()
+      try self.popDropScope(types)
     }
     return .Ok(true)
+  }
+
+  /// Hands the owned value of `exprId` to the innermost scope.
+  pub fn addTemporary(self: &mut Self, exprId: u32, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+    var addr = value
+    if (!isAggregateType(types, ty)) {
+      const lay = try self.layoutOf(types, ty)
+      addr = try self.f.slotOf(lay.size, lay.align)
+      try self.f.store(value, addr, 0, @cast<usize>(lay.align))
+    }
+    try self.dropEntries.push(DropEntry {
+      .addr = addr, .ty = ty, .localId = NO_DECL, .flagAddr = none(),
+      .partialMask = 0, .stmtLocalId = NO_DECL, .temp = exprId + 1,
+    })
+    return .Ok(addr)
+  }
+
+  /// Registers the storage of a closure or effect environment. The value that
+  /// points to it may outlive its expression, so it dies with the enclosing block.
+  pub fn addEnvironment(self: &mut Self, entry: DropEntry) -> Result<bool, AllocError> {
+    var scope = self.dropScopeStarts.len()
+    var i = self.tempScopes.len()
+    while (i > 0usize && self.tempScopes.asSlice()[i - 1usize] + 1usize == scope) {
+      i = i - 1usize
+      scope = scope - 1usize
+    }
+    var at = self.dropEntries.len()
+    if (scope < self.dropScopeStarts.len()) { at = self.dropScopeStarts.asSlice()[scope] }
+    try self.dropEntries.push(entry)
+    const entries = self.dropEntries.asMutSlice()
+    for (var k = entries.len - 1; k > at; k--) { entries[k] = entries[k - 1] }
+    entries[at] = entry
+    const starts = self.dropScopeStarts.asMutSlice()
+    for (var k = scope; k < starts.len; k++) { starts[k] = starts[k] + 1 }
+    if (self.returnDropCount > at) { self.returnDropCount = 0 }
+    return .Ok(true)
+  }
+
+  /// The field `exprId` moves out of the temporary at its root. Leaves the
+  /// fields next to it, on every level of the path, to be dropped one by one.
+  pub fn splitTemporary(self: &mut Self, exprId: u32, body: &TypedBody, types: &TypeArena, idents: &IdentTable) -> Result<bool, AllocError> {
+    const root = memberRoot(body, exprId)
+    const last = self.dropEntries.len()
+    if (last == 0 || self.dropEntries.asSlice()[last - 1].temp != root + 1) { return .Ok(true) }
+    const addr = self.dropEntries.asSlice()[last - 1].addr
+    _ = self.dropEntries.pop()
+    if (self.returnDropCount >= last) { self.returnDropCount = 0 }
+    _ = try self.keepSiblings(exprId, root, addr, body, types, idents)
+    return .Ok(true)
+  }
+
+  fn keepSiblings(
+    self: &mut Self, exprId: u32, root: u32, rootAddr: u64, body: &TypedBody, types: &TypeArena, idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    const id = unwrapBrandExpr(body, exprId)
+    if (id == root) { return .Ok(rootAddr) }
+    const ex = body.typed.getExpr(id)
+    const base = try self.keepSiblings(ex.lhs, root, rootAddr, body, types, idents)
+    const recTy = types.unbrandValue(body.typed.exprRef(ex.lhs).ty)
+    const moved = @cast<usize>(resolveMemberFieldIndex(types, recTy, ex.symIdent, ex.fieldIndex, idents))
+    var movedAddr = base
+    const n = types.node(recTy)
+    if (n.kind != TypeKind.Tag) { return .Ok(base) }
+    if let .Some(rlay) = try Layout.layoutRecord(self._alloc, types, n.tag, &self.target) {
+      const fields = types.tagRecord(n.tag).fields.asSlice()
+      const flays = rlay.fields.asSlice()
+      for (var i: usize = 0; i < fields.len && i < flays.len; i++) {
+        const drops = i != moved && !flays[i].isBitField && types.hasDrop(fields[i].ty)
+        if (!drops && i != moved) { continue }
+        const at = flays[i].byteOffset == 0 ? base : try self.f.offset(base, flays[i].byteOffset)
+        if (i == moved) {
+          movedAddr = at
+          continue
+        }
+        try self.dropEntries.push(DropEntry {
+          .addr = at, .ty = fields[i].ty, .localId = NO_DECL, .flagAddr = none(),
+          .partialMask = 0, .stmtLocalId = NO_DECL,
+        })
+      }
+    }
+    return .Ok(movedAddr)
   }
 
   /// Marks `body.localDecls[lid]` live in its dynamic drop flag (1-byte `u8` or `u64` field mask).
@@ -2638,6 +2699,7 @@ impl SsaLowerer {
       if let .Some(bit) = self.memberBit(innerId, body, types, idents) {
         return self.updateMember(bit, false)
       }
+      if (types.hasDrop(ex.ty)) { try self.splitTemporary(innerId, body, types, idents) }
     }
     return .Ok(true)
   }
@@ -2672,42 +2734,6 @@ impl SsaLowerer {
         return self.updateMember(bit, true)
       }
     }
-    return .Ok(true)
-  }
-
-  /// Records `exprId` as a statement-level unconsumed `Drop` temporary if listed in `body.dropPlan.tempDropExprs`.
-  pub fn maybeRecordTempDrop(
-    self: &mut Self,
-    exprId: u32,
-    val: u64,
-    body: &TypedBody,
-    types: &TypeArena,
-  ) -> Result<bool, AllocError> {
-    if (!self.hasTempDrops || exprId == NO_EXPR || val == none() || !self.f.isOpen()) {
-      return .Ok(true)
-    }
-    if (!isPlannedTempDropExpr(body, exprId)) {
-      return .Ok(true)
-    }
-    const ex = body.typed.exprRef(exprId)
-    if (!types.hasDrop(ex.ty)) {
-      return .Ok(true)
-    }
-    var addr = val
-    if (!self.f.kindOf(val).isAddress()) {
-      const lay = try self.layoutOf(types, ex.ty)
-      const slot = try self.f.slotOf(lay.size, lay.align)
-      try self.f.store(val, slot, 0, @cast<usize>(lay.align))
-      addr = slot
-    }
-    try self.tempDrops.push(DropEntry {
-      .addr = addr,
-      .ty = ex.ty,
-      .localId = NO_DECL,
-      .flagAddr = none(),
-      .partialMask = 0,
-      .stmtLocalId = NO_DECL,
-    })
     return .Ok(true)
   }
 }
