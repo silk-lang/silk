@@ -268,7 +268,8 @@ impl SocketHandler for Room {
 
 The same handler answers HTTP/2 requests. `request.header("Host")` finds the authority. `response.upgrade` returns `Unsupported`. Set `options.http2` to false to refuse the protocol.
 
-- A body that exceeds `maxBody` resets its stream. All unfinished bodies of a connection together may take four times `maxBody`.
+- Clients send each cookie as a field of its own over HTTP/2, so a request with about 90 cookies exceeds the default `maxFields` and gets 431. More than 128 fields end the connection.
+- A body that exceeds `maxBody` resets its stream. All unfinished bodies of a connection together may take four times `maxBody`. An upload beyond that is reset with REFUSED_STREAM, and many clients then repeat it. Raise `maxBody` if clients send many large bodies at once.
 - Responses that wait for the peer may hold 4 MiB of copied or owned bodies per connection, not counting the largest one. Beyond that, further requests of the connection wait. `sendStatic` and `sendShared` bodies do not count.
 - Requests that share a connection also share its turn, while each direct client has one of its own. A proxy in front of a busy server should therefore spread its requests over more connections.
 - Responses share the credit of the connection in turn, a piece of 16 KiB each. A new one starts behind those that wait. A response whose own window is empty is paused and leaves the others alone. The server handles new requests, uploads and resets between the pieces. They are behind only what the socket has already taken, which can be some megabytes if the client allows large windows.
