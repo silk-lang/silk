@@ -300,6 +300,8 @@ vel fmt --check path/to/dir/
 vel fmt --stdin < input.vel
 ```
 
+Vel code written with `x := value` or a bare `x: Type = value` is rewritten to `var` and `const`.
+
 ### Language Server (`vel lsp`)
 
 For a package project, open the directory containing `vel.toml` as the workspace and run `vel build --target <name>` there. The editor uses the last successful build's package map from `.vel-cache/requests/request.json` without running tasks. Rebuild with the default cache location to switch targets or refresh bindings.
