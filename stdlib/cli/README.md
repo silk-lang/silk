@@ -2,6 +2,57 @@
 
 Build one `CliSpec<T>` at compile time and use it for parsing, help text and shell completion. See [the typed example](../../examples/cli_app/main.vel) for long options, short names, default values, positional arguments and errors.
 
+The option names are hashed and the defaults are laid out during compilation. Parsing copies the defaults and spends one lookup per option, whatever the number of options, and it does not allocate. A spec holds up to 256 options. A default that does not parse as the type of its field is a compile error.
+
+## Option tables
+
+Use `std.cli.table` when a command line does not fit a struct: options that repeat, whose order matters, that take a prefix such as `-Idir`, or that pass through to another tool. The Vel compiler reads its own arguments this way.
+
+```vel
+import std.cli.table as cli { Name, Table }
+import std.io
+
+enum Flag { Include, Output, Verbose }
+
+const NAMES: [_]Name<Flag> = {
+  { "-I", .Include, .JoinedOrNext },
+  { "-o", .Output, .Next },
+  { "--output", .Output, .Value },
+  { "--verbose", .Verbose, .Nothing },
+}
+const FLAGS: Table<Flag> = static { cli.names<Flag>(NAMES[..]) |> cli.table() }
+
+fn show(args: &[str]) -> bool {
+  var scan = FLAGS.scan<str>(args)
+  while (true) {
+    match scan.next() {
+      .Done => { return true },
+      .Option(flag) => {
+        match flag {
+          .Include | .Output => { io.println(scan.value) },
+          .Verbose => { io.println("verbose") },
+        }
+      },
+      .Word => { io.println(scan.raw) },
+      .Separator => {},
+      .Missing(_) | .Unknown => { return false },
+    }
+  }
+  return true
+}
+```
+
+| `Takes` | Accepted spellings |
+| --- | --- |
+| `Nothing` | `--trace` |
+| `Maybe` | `--color`, `--color=never` |
+| `Value` | `--root dir`, `--root=dir` |
+| `Next` | `-target triple` |
+| `Joined` | `-std=c23` |
+| `JoinedOrNext` | `-Idir`, `-I dir` |
+
+An exact name wins over `name=value`, which wins over the longest prefix. After `--`, every argument is a `Word`. `scan.at` is the index of the next argument, `scan.rest()` the arguments that are left, and `scan.name()` the spelling from the table. `scan` accepts a slice of `str` or `ByteBuf`. `Table.find` looks up one exact name, such as a subcommand.
+
 ## Shell completions
 
 ```vel
