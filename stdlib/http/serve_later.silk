@@ -1,0 +1,244 @@
+// Replies that other threads give after the handler has returned.
+import std.http.head as head { Header, HttpError }
+import std.http.serve_reply { Held, checkReply }
+import std.http.waker { Waker }
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops as ops
+import std.sync.arc { Arc }
+import std.sync.atomic { AtomicBool, Ordering }
+import std.sync.locks { Mutex }
+
+/// A reply on its way to its loop.
+pub owned struct Answer {
+  /// The connection, and its stream if that speaks HTTP/2.
+  pub token: u64,
+  pub stream: u32,
+  /// Zero if the handle was dropped without a reply.
+  pub status: u16,
+  pub close: bool,
+  /// The reason and the fields point into the storage behind them.
+  pub reason: str<'static>,
+  pub fields: Vec<Header>,
+  pub text: ByteBuf,
+  pub body: Held,
+}
+
+unsafe impl Send for Answer {}
+
+owned struct Posted {
+  // Has room for the answers of all handles that are still open, so that
+  // posting one cannot fail.
+  answers: Vec<Option<Answer>>,
+  open: usize,
+  closed: bool,
+}
+
+owned struct Mailbox {
+  posted: Mutex<Posted>,
+  waker: Waker,
+}
+
+unsafe impl Send for Mailbox {}
+unsafe impl Sync for Mailbox {}
+
+impl Mailbox {
+  // False if the loop has ended.
+  fn post(self: &Self, answer: Answer) -> bool {
+    var first = false
+    {
+      var guard = self.posted.lock()
+      var posted = guard.getMut()
+      posted.open--
+      if (posted.closed) return false
+      first = posted.answers.isEmpty()
+      _ = posted.answers.push(.Some(answer))
+    }
+    if (first) self.waker.wake()
+    return true
+  }
+}
+
+/// A reply that a connection waits for.
+pub owned struct Later {
+  // Set once nobody waits any more.
+  _gone: Arc<AtomicBool>,
+  pub answer: Option<Answer>,
+  /// How the request wants to be answered.
+  pub headOnly: bool,
+  pub persistent: bool,
+  pub keep: bool,
+}
+
+impl Drop for Later {
+  fn drop(self: &mut Self) { self.abandon() }
+}
+
+impl Later {
+  /// The peer has closed its side or the connection is gone.
+  pub fn abandon(self: &Self) { self._gone.get().store(true, Ordering.Release) }
+}
+
+/// The reply to one request, for any thread and any time. The client waits for
+/// as long as this is open. Dropping it without a reply sends status 500 and
+/// closes the connection.
+pub owned struct Deferred {
+  _a: SyncAllocRef,
+  _box: Arc<Mailbox>,
+  _gone: Arc<AtomicBool>,
+  _token: u64,
+  _stream: u32,
+  _close: bool,
+  _sent: bool,
+}
+
+unsafe impl Send for Deferred {}
+
+impl Drop for Deferred {
+  fn drop(self: &mut Self) {
+    if (self._sent) return
+    var a = self._a.asAllocRef()
+    var answer: Answer = {
+      self._token, self._stream, 0, true, "", Vec<Header>.new(a), ByteBuf.new(a), Held.none()
+    }
+    _ = self._box.get().post(answer)
+  }
+}
+
+// Append to a buffer that has room.
+fn copied(to: &mut ByteBuf, part: str) -> str<'static> {
+  var from = to.len()
+  _ = to.pushBytes(part)
+  var bytes = to.asBytes()[from..]
+  var same: str<'static> = { .ptr = bytes.ptr, .len = bytes.len }
+  return same
+}
+
+impl Deferred {
+  /// Whether nobody seems to wait for the reply any more: the client has closed
+  /// its side or cancelled, or the server has stopped. Then the work is
+  /// probably in vain, though a client may close its side and still read.
+  pub fn gone(self: &Self) -> bool { return self._gone.get().load(Ordering.Acquire) }
+
+  pub fn sent(self: &Self) -> bool { return self._sent }
+
+  /// End the connection after this reply. Over HTTP/2 this has no effect.
+  pub fn close(self: &mut Self) { self._close = true }
+
+  fn check(self: &Self, status: u16, reason: str, fields: &[Header], length: usize) -> Result<bool, HttpError> {
+    if (self._sent) return .Err(.InvalidFraming)
+    if (!head.validValue(reason)) return .Err(.InvalidStartLine)
+    if (reason.len > 4096) return .Err(.HeadTooLarge)
+    return checkReply(status, fields, length)
+  }
+
+  fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], held: Held) -> Result<bool, HttpError> {
+    try self.check(status, reason, fields, held.len())
+    var a = self._a.asAllocRef()
+    var answer: Answer = {
+      self._token, self._stream, status, self._close, "", Vec<Header>.new(a), ByteBuf.new(a), held
+    }
+    var size = reason.len
+    for (var i: usize = 0; i < fields.len; i++) size += fields[i].name.len + fields[i].value.len
+    // This storage must not move again.
+    if let .Err(_) = answer.text.reserve(size) { return .Err(.OutOfMemory) }
+    if let .Err(_) = answer.fields.reserve(fields.len) { return .Err(.OutOfMemory) }
+    answer.reason = copied(&mut answer.text, reason)
+    for (var i: usize = 0; i < fields.len; i++) {
+      var field: Header = {
+        copied(&mut answer.text, fields[i].name), copied(&mut answer.text, fields[i].value)
+      }
+      _ = answer.fields.push(field)
+    }
+    self._sent = true
+    return self._box.get().post(answer) ? .Ok(true) : .Err(.IoFailed)
+  }
+
+  /// Reply with a copy of the body. Any error but IoFailed leaves the reply
+  /// open. That one means that the server has stopped. Without an error the
+  /// reply is on its way, and nothing tells whether the client gets it.
+  pub fn send(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8]) -> Result<bool, HttpError> {
+    try self.check(status, reason, fields, body.len)
+    var copy = match ByteBuf.fromSlice(self._a.asAllocRef(), body) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) }, }
+    return self.reply(status, reason, fields, Held.buffer(copy))
+  }
+
+  /// Like send with bytes that live as long as the program.
+  pub fn sendStatic(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &'static [u8]) -> Result<bool, HttpError> {
+    return self.reply(status, reason, fields, Held.fixed(body))
+  }
+
+  /// Hand over a buffer. The thread of the server frees it.
+  pub fn sendOwned(self: &mut Self, status: u16, reason: str, fields: &[Header], body: ByteBuf) -> Result<bool, HttpError> {
+    return self.reply(status, reason, fields, Held.buffer(body))
+  }
+
+  /// Reply with body[start..end] and keep the buffer alive until it is sent.
+  pub fn sendShared(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &Arc<ByteBuf>,
+    start: usize, end: usize) -> Result<bool, HttpError> {
+    if (start > end || end > body.get().len()) return .Err(.InvalidFraming)
+    return self.reply(status, reason, fields, Held.shared(body.clone(), start, end))
+  }
+}
+
+/// The end of the mailbox that belongs to a loop.
+pub owned struct Mail {
+  _a: SyncAllocRef,
+  _box: Arc<Mailbox>,
+  // Takes the place of the list in the mailbox, and has as much room.
+  _taken: Vec<Option<Answer>>,
+}
+
+impl Drop for Mail {
+  fn drop(self: &mut Self) {
+    var guard = self._box.get().posted.lock()
+    guard.getMut().closed = true
+    guard.getMut().answers.clear()
+  }
+}
+
+impl Mail {
+  pub fn new(a: SyncAllocRef) -> Option<Self> {
+    var posted: Posted = { Vec<Option<Answer>>.new(a.asAllocRef()), 0, false }
+    var mailbox: Mailbox = { Mutex<Posted>.new(posted), Waker.new() }
+    var shared = match Arc<Mailbox>.new(a, mailbox) { .Ok(b) => b, .Err(_) => { return .None }, }
+    var mail: Mail = { a, shared, Vec<Option<Answer>>.new(a.asAllocRef()) }
+    return .Some(mail)
+  }
+
+  /// Readable once there are answers, or -1 if they have to be looked for.
+  pub fn fd(self: &Self) -> i32 { return self._box.get().waker.fd() }
+
+  /// Whether a handle is open or an answer has not been taken.
+  pub fn expects(self: &Self) -> bool {
+    var guard = self._box.get().posted.lock()
+    return guard.get().open != 0 || !guard.get().answers.isEmpty()
+  }
+
+  /// Make a handle and note it with the connection.
+  pub fn defer(self: &mut Self, token: u64, stream: u32, later: &mut Vec<Later>) -> Result<Deferred, HttpError> {
+    var gone = match Arc<AtomicBool>.new(self._a, AtomicBool.new(false)) { .Ok(g) => g, .Err(_) => { return .Err(.OutOfMemory) }, }
+    var guard = self._box.get().posted.lock()
+    var posted = guard.getMut()
+    if let .Err(_) = posted.answers.reserve(posted.open + 1) { return .Err(.OutOfMemory) }
+    if let .Err(_) = self._taken.reserve(posted.open + 1) { return .Err(.OutOfMemory) }
+    var note: Later = { gone.clone(), .None, false, true, true }
+    if let .Err(_) = later.push(note) { return .Err(.OutOfMemory) }
+    posted.open++
+    var deferred: Deferred = { self._a, self._box.clone(), gone, token, stream, false, false }
+    return .Ok(deferred)
+  }
+
+  /// Collect what has been posted, and return how much that is. Take each
+  /// answer out, and call clear before the next handler runs.
+  pub fn collect(self: &mut Self) -> usize {
+    self._box.get().waker.clear()
+    var guard = self._box.get().posted.lock()
+    ops.swap<Vec<Option<Answer>>>(&mut guard.getMut().answers, &mut self._taken)
+    return self._taken.len()
+  }
+
+  pub fn take(self: &mut Self, index: usize) -> Option<Answer> { return ops.take(&mut self._taken.asMutSlice()[index]) }
+
+  pub fn clear(self: &mut Self) { self._taken.clear() }
+}

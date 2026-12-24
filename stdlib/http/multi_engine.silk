@@ -4,9 +4,10 @@
 // modules is an implementation detail.
 import std.http as http { Header, Head, HttpError, Message }
 import std.http.message as message { Incoming }
-import std.http.multi_socket { Socket, Transport, Trust, Poller, Interest, hasDescriptors }
+import std.http.multi_lookup { Answer, LOOKUPS, Lookups, MAX_ADDRESSES, isSlow, lookUp }
+import std.http.multi_socket { Socket, Transport, Trust, Poller, Interest }
 import std.http.pool { Route, RESTED_NS }
-import std.net { Endpoint, NetError }
+import std.net { Endpoint }
 import std.net as net
 import std.collections { Vec, ByteBuf }
 import std.io { Writer, IoError }
@@ -15,12 +16,12 @@ import std.text
 import std.time { Instant }
 test import std.mem.arena as arena
 test import std.mem.system { SystemAllocator }
-test import std.net { UdpSocket }
+test import std.net { NetError, UdpSocket }
+test import std.thread
 test import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectTrue }
 
 pub const MS: u64 = 1000000
 pub const NEVER: u64 = 0xffffffffffffffff
-pub const MAX_ADDRESSES: usize = 16
 // How long the outcome of a lookup is used for new connections.
 pub const RESOLVED_NS: u64 = 5000000000
 pub const UNRESOLVED_NS: u64 = 1000000000
@@ -34,6 +35,10 @@ pub const EXTRA_NS: u64 = 250000000
 pub const PATIENCE_NS: u64 = 10000000
 // Times that an idle connection may ask for attention.
 pub const STIRS: u32 = 16
+// The key for finished lookups. No connection has this number.
+pub const LOOKED_UP: u64 = 0xffffffff
+// How long to sleep during a lookup that has no way to end the sleep.
+pub const DOZE_NS: u64 = 10000000
 
 pub struct Limits {
   /// Connections to one host and port. Further requests to it wait in line.
@@ -230,6 +235,9 @@ pub owned struct Host {
   waiting: usize,
   idle: u32,
   line: u32,
+  // A lookup is under way, or waits in this line until another one is done.
+  asked: bool,
+  inLookup: u32,
   // When the last lookup ended, and its error if there are no addresses.
   resolved: u64,
   error: HttpError,
@@ -295,6 +303,10 @@ pub owned struct Engine<T> {
   // Connections with input at hand, and those whose turn it is.
   _ahead: u32,
   _turns: u32,
+  // Hosts whose lookup has not begun.
+  _unasked: u32,
+  _lookups: Lookups,
+  _watching: bool,
   _pending: usize,
   _idle: usize,
   _serial: u64,
@@ -330,13 +342,13 @@ impl<T: Transport> Engine<T> {
     var buffer = ByteBuf.new(a)
     if let .Err(_) = buffer.pushRepeated(0, message.REQUEST_BUFFER) { return .Err(.OutOfMemory) }
     var rings: Rings = { Vec<Node>.new(a) }
-    var ends: [8]u32 = {}
-    for (var i: usize = 0; i < 8; i++) ends[i] = try rings.add(0)
+    var ends: [9]u32 = {}
+    for (var i: usize = 0; i < 9; i++) ends[i] = try rings.add(0)
     if (limits.perHost == 0) limits.perHost = 1
     var multi: Self = {
       a, limits, poller, Route.new(a), buffer, Vec<Host>.new(a), Vec<u64>.new(a), 0, Vec<Conn<T>>.new(a),
       Vec<Exchange>.new(a), rings, ends[0], ends[1], ends[2], ends[3], ends[4], ends[5], ends[6], ends[7],
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make, make(), trust
+      ends[8], Lookups.new(net.resolve), false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make, make(), trust
     }
     return .Ok(multi)
   }
@@ -455,6 +467,7 @@ impl<T: Transport> Engine<T> {
       if (self._nextEvent < self._events) {
         var key = self._poller.key(self._nextEvent)
         self._nextEvent++
+        if (key == LOOKED_UP) continue
         c = @cast<usize>(key & 0xffffffff)
         if (self._conns.at(c).turn != @cast<u32>(key >> 32)) continue
       } else {
@@ -497,6 +510,7 @@ impl<T: Transport> Engine<T> {
       .Some(c) => { if (self._conns.at(c).when < until) until = self._conns.at(c).when },
       .None => {},
     }
+    if (self._lookups.running() != 0 && !self._watching && now + DOZE_NS < until) until = now + DOZE_NS
     // No event announces input that has left the socket already.
     if (self._closed.secure() && Type.isVariant(self._rings.first(self._ahead), .Some)) until = now
     var ms: i32 = -1
@@ -510,11 +524,11 @@ impl<T: Transport> Engine<T> {
     self._events = self._poller.wait(ms)
     self._nextEvent = 0
     // The poller takes turns, so each connection comes up in as many events as
-    // there are connections. Without that bound a steady load would put off
-    // the timeouts.
+    // there are connections, and the lookups in one more. Without that bound a
+    // steady load would put off the timeouts.
     self._reported += self._events
     var more = self._poller.more()
-    if (!more || self._reported >= self._conns.len()) {
+    if (!more || self._reported > self._conns.len()) {
       self._looked = more ? self._round : now
       self._reported = 0
     }
@@ -524,12 +538,18 @@ impl<T: Transport> Engine<T> {
     // that the caller submits between two events could go out on it.
     for (var i: usize = 0; i < self._events; i++) {
       var key = self._poller.key(i)
+      if (key == LOOKED_UP) {
+        // Its answer may have been taken before the thread got to wake us.
+        self._lookups.clear()
+        continue
+      }
       var c = @cast<usize>(key & 0xffffffff)
       var conn = &mut self._conns.asMutSlice()[c]
       if (conn.phase != Phase.Idle || conn.turn != @cast<u32>(key >> 32)) continue
       conn.stirred++
       if (!conn.socket.secure()) self.close(c)
     }
+    if (self._lookups.running() != 0) self.collect()
   }
 
   // Fail what was already late at a time whose events have all been handled. A
@@ -568,13 +588,14 @@ impl<T: Transport> Engine<T> {
     var spare: usize = 0
     while (spare < self._hosts.len()) {
       var host = &self._hosts.asSlice()[spare]
-      if (host.open == 0 && host.waiting == 0 && now - host.resolved > RESOLVED_NS) break
+      if (host.open == 0 && host.waiting == 0 && !host.asked && now - host.resolved > RESOLVED_NS) break
       spare++
     }
     var label = match ByteBuf.fromStr(self._a, name) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) }, }
     if (spare == self._hosts.len()) {
       var host: Host = {
-        ByteBuf.new(self._a), 0, 0, 0, 0, try self._rings.add(spare), try self._rings.add(spare), 0, .ResolveFailed, 0, {}
+        ByteBuf.new(self._a), 0, 0, 0, 0, try self._rings.add(spare), try self._rings.add(spare), false,
+        try self._rings.add(spare), 0, .ResolveFailed, 0, {}
       }
       if let .Err(_) = self._hosts.reserve(1) { return .Err(.OutOfMemory) }
       if let .Err(_) = self._hashes.push(0) { return .Err(.OutOfMemory) }
@@ -598,49 +619,74 @@ impl<T: Transport> Engine<T> {
     return host.port == port && text.eqIgnoreAsciiCase(host.name.asStr(), name)
   }
 
-  // Look the host up unless a recent answer is at hand. That can take long, so
-  // now is brought up to date.
-  fn resolve(self: &mut Self, h: usize, now: &mut u64) -> Result<bool, HttpError> {
-    var host = &mut self._hosts.asMutSlice()[h]
+  // Look the host up unless a recent answer is at hand. False if that goes on.
+  fn resolved(self: &mut Self, h: usize, now: u64) -> bool {
+    var host = &self._hosts.asSlice()[h]
+    if (host.asked) return false
     var lasts = host.count == 0 ? UNRESOLVED_NS : RESOLVED_NS
-    if (host.resolved == 0 || *now - host.resolved > lasts) {
-      while (true) {
-        match net.resolve(host.name.asStr(), host.port, host.addresses[..]) {
-          .Ok(n) => { host.count = n },
-          .Err(e) => {
-            // The lookup may have had no descriptor for its own files.
-            var lacking = !hasDescriptors()
-            if (lacking) {
-              match self._rings.first(self._rested) {
-                .Some(oldest) => {
-                  self.close(oldest)
-                  host = &mut self._hosts.asMutSlice()[h]
-                  continue
-                },
-                .None => {},
-              }
-            }
-            host.error = e == NetError.InvalidHost ? .InvalidHost : .ResolveFailed
-            // A working connection vouches for the addresses known so far.
-            if (host.open == (lacking ? 0 : host.connecting)) host.count = 0
-          },
+    if (host.resolved != 0 && now - host.resolved <= lasts) return true
+    return self.ask(h)
+  }
+
+  // True if the answer is there at once.
+  fn ask(self: &mut Self, h: usize) -> bool {
+    var host = &mut self._hosts.asMutSlice()[h]
+    if (isSlow(host.name.asStr())) {
+      host.asked = true
+      if (self._lookups.start(h, host.name.asStr(), host.port)) {
+        if (!self._watching && self._lookups.fd() >= 0) {
+          self._watching = self._poller.watch(self._lookups.fd(), LOOKED_UP, .None, .Read)
         }
-        break
+        return false
       }
-      host.resolved = Instant.now().ns
-      var spent = host.resolved - *now
-      *now = host.resolved
-      // No attempt could go on meanwhile. The same delay for all of them keeps
-      // their order.
-      if (spent > MS) {
-        for (var c: usize = 0; c < self._conns.len(); c++) {
-          var conn = &mut self._conns.asMutSlice()[c]
-          if (conn.phase == Phase.Connecting && conn.when != NEVER) conn.when += spent
-        }
+      // Another lookup that ends makes room. Without one, this thread has to wait.
+      if (self._lookups.running() != 0) {
+        self._rings.append(self._unasked, host.inLookup)
+        return false
       }
     }
-    if (host.count == 0) return .Err(host.error)
-    return .Ok(true)
+    var answer = lookUp(self._lookups.resolver, h, host.name.asStr(), host.port)
+    return self.settle(&answer)
+  }
+
+  // False if the host has to be looked up once more.
+  fn settle(self: &mut Self, answer: &Answer) -> bool {
+    var h = answer.host
+    if (answer.lacking) {
+      match self._rings.first(self._rested) {
+        .Some(oldest) => {
+          self.close(oldest)
+          return self.ask(h)
+        },
+        .None => {},
+      }
+    }
+    var host = &mut self._hosts.asMutSlice()[h]
+    host.asked = false
+    host.resolved = Instant.now().ns
+    host.error = answer.error
+    // A working connection vouches for the addresses known so far.
+    if (answer.count != 0 || host.open == (answer.lacking ? 0 : host.connecting)) {
+      host.count = answer.count
+      for (var i: usize = 0; i < answer.count; i++) host.addresses[i] = answer.addresses[i]
+    }
+    return true
+  }
+
+  // Go on with the hosts whose lookup is done.
+  fn collect(self: &mut Self) {
+    self._lookups.clear()
+    while (true) {
+      var answer = match self._lookups.take() { .Some(a) => a, .None => { break }, }
+      if (self.settle(&answer)) self.grow(answer.host, Instant.now().ns)
+      while (self._lookups.running() != LOOKUPS) {
+        var h = match self._rings.first(self._unasked) { .Some(i) => i, .None => { break }, }
+        self._rings.remove(self._hosts.at(h).inLookup)
+        var before = self._lookups.running()
+        if (self.ask(h)) self.grow(h, Instant.now().ns)
+        else if (self._lookups.running() == before) break
+      }
+    }
   }
 
   // Connect for requests in line that no attempt under way will serve.
@@ -648,10 +694,12 @@ impl<T: Transport> Engine<T> {
     while (true) {
       var host = &self._hosts.asSlice()[h]
       if (host.waiting <= host.connecting || host.open >= self._limits.perHost) return
-      if let .Err(e) = self.resolve(h, &mut now) {
-        host = &self._hosts.asSlice()[h]
+      if (!self.resolved(h, now)) return
+      host = &self._hosts.asSlice()[h]
+      if (host.count == 0) {
         // The line moves on when a working connection becomes free.
         if (host.open > host.connecting) return
+        var e = host.error
         // The attempts under way have their addresses already.
         while (host.waiting > host.connecting) {
           match self._rings.last(host.line) { .Some(x) => self.fail(x, e), .None => { return }, }
@@ -973,6 +1021,7 @@ impl<T: Transport> Engine<T> {
       match self._rings.first(self._rested) { .Some(oldest) => self.close(oldest), .None => {}, }
     }
     var conn = &mut self._conns.asMutSlice()[c]
+    conn.socket.rest()
     conn.phase = .Idle
     conn.when = Instant.now().ns
     conn.stirred = 0
@@ -1156,6 +1205,7 @@ static if (Build.isTest) {
     fn dry(self: &Self) -> bool { return true }
     fn wants(self: &Self, unsent: bool) -> Interest { return .Both }
     fn buffered(self: &Self) -> bool { return self.ready && self.at < ANSWER.len }
+    fn rest(self: &mut Self) {}
     fn quiet(self: &mut Self) -> bool { return true }
     fn silent(self: &mut Self) -> bool { return true }
   }
@@ -1272,4 +1322,58 @@ test "std.http.multi lets go of large response storage with each response and ea
   expectTrue(client._conns.at(0).response.capacity() > KEEP)
   expectTrue(client.cancel(ticket))
   expectTrue(client._conns.at(0).response.capacity() <= KEEP)
+}
+
+static if (Build.isTest) {
+  static gate: u32 = 0
+
+  fn resolveSlowly(name: str, port: u16, out: []Endpoint) -> Result<usize, NetError> {
+    if (text.eq(name, "none.test")) return .Err(.ResolveFailed)
+    while (name[0] == 's' && unsafe { @atomicLoad(@cast<*u32>(&mut gate), 2) } == 0) thread.sleepMs(1)
+    out[0] = Endpoint.loopback(port)
+    return .Ok(1)
+  }
+}
+
+test "std.http.multi goes on with other requests and timeouts while names are looked up" {
+  var limits = Limits.defaults()
+  limits.timeoutMs = 50
+  var done = Completion.new(testAlloc())
+  var client = expectOk(Engine<Fake>.over(testAlloc(), limits, Fake.none, Trust.none(testAlloc())))
+  client._lookups.resolver = resolveSlowly
+  for (var i: usize = 0; i < LOOKUPS; i++) {
+    var url = expectOk(ByteBuf.fromStr(testAlloc(), "https://slow.test:"))
+    _ = expectOk(url.pushU64(@cast<u64>(1000 + i)))
+    _ = expectOk(client.get(url.asStr(), 1))
+  }
+  _ = expectOk(client.get("https://127.0.0.1:2/", 2))
+  client._conns.asMutSlice()[0].socket.ready = true
+  expectTrue(client.next(&mut done, -1))
+  expectEqual(done.token, 2u64)
+  expectEqual(expectOk(done.head()).status, 204u16)
+  for (var i: usize = 0; i < LOOKUPS; i++) {
+    expectTrue(client.next(&mut done, -1))
+    expectEqual(expectErr(done.head()), HttpError.Timeout)
+  }
+
+  // The threads may outlive their client. The next name waits for one of them.
+  {
+    var gone = expectOk(Engine<Fake>.over(testAlloc(), limits, Fake.none, Trust.none(testAlloc())))
+    gone._lookups.resolver = resolveSlowly
+    _ = expectOk(gone.get("https://slow.test:1000/", 0))
+  }
+  client._limits.timeoutMs = 30000
+  _ = expectOk(client.get("https://none.test/", 3))
+  expectTrue(!client.next(&mut done, 0))
+  unsafe { @atomicStore(@cast<*u32>(&mut gate), 1u32, 3) }
+  expectTrue(client.next(&mut done, -1))
+  expectEqual(expectErr(done.head()), HttpError.ResolveFailed)
+
+  // A thread may come to wake the client after its answer was taken. The
+  // client sleeps on after that.
+  while (client._lookups.running() != 0) client.wait(0, MS)
+  client._lookups.wake()
+  client.wait(0, MS)
+  client.wait(0, MS)
+  expectEqual(client._events, 0usize)
 }

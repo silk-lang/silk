@@ -1,6 +1,8 @@
 // What a server loop passes to handlers and asks of transports.
 import std.http.head { Head, Header, Headers, HttpError }
 import std.http.hpack { FieldBlock }
+import std.http.serve_later { Answer, Deferred }
+import std.http.serve_reply { Held }
 import std.collections { ByteBuf }
 import std.net { TcpStream, Endpoint, NetError }
 import std.os.thread as os
@@ -16,6 +18,9 @@ pub struct Options {
   pub maxRequests: usize,
   /// Open connections of one loop. More wait in the listener's queue.
   pub maxConnections: usize,
+  /// Requests in progress on one HTTP/2 connection, from 1 to 1024. A client
+  /// keeps more to itself until earlier ones are answered.
+  pub maxStreams: usize,
   /// TLS handshakes in progress on one loop. Each holds about 70 KiB. One more
   /// drops the connection whose handshake began first, or waits if that one
   /// has answered and only the server is behind. Zero means no limit.
@@ -24,7 +29,8 @@ pub struct Options {
   /// must send its first head within this time.
   pub headMs: u32,
   /// For each 16 KiB of a request body or a WebSocket message, or its rest.
-  /// The unfinished request bodies of an HTTP/2 connection count together.
+  /// The unfinished request bodies of an HTTP/2 connection count together,
+  /// and so do those whose memory others wait for.
   pub bodyMs: u32,
   /// Between a response and the next request. A WebSocket that was silent
   /// for this long gets a Ping, and headMs to react. An HTTP/2 peer that is
@@ -50,7 +56,7 @@ pub struct Options {
 impl Options {
   pub fn defaults() -> Self {
     var options: Options = {
-      .maxBody = 1048576, .maxFields = 100, .maxRequests = ~0usize, .maxConnections = 65536, .maxHandshakes = 2048,
+      .maxBody = 1048576, .maxFields = 100, .maxRequests = ~0usize, .maxConnections = 65536, .maxStreams = 128, .maxHandshakes = 2048,
       .headMs = 10000, .bodyMs = 30000, .idleMs = 60000, .writeMs = 30000, .stopMs = 10000,
       .maxMessage = 1048576, .maxBacklog = 1048576,
       .http2 = true, .date = true,
@@ -195,10 +201,6 @@ impl Transport for Plain {
   }
 }
 
-/// Output of one connection before the others have a turn. A peer that reads as
-/// fast could keep its loop busy.
-pub const SHARE: usize = 4194304
-
 /// What a slow peer has to move within each deadline.
 pub const PROGRESS: usize = 16384
 
@@ -253,67 +255,6 @@ impl Turn {
   pub fn look(self: &mut Self) {
     self.now = os.monotonicNowMs()
     if (self.now - self._from >= TURN_MS) self.spent = true
-  }
-}
-
-enum Owner { Nobody, Buffer(ByteBuf), Shared(Arc<ByteBuf>) }
-
-/// Body bytes that stay valid without a copy until they have been sent.
-pub owned struct Held {
-  _owner: Owner,
-  // Into the storage of the owner, which does not move with it.
-  _at: *const u8,
-  _left: usize,
-}
-
-impl Held {
-  pub fn none() -> Self {
-    var held: Held = { .Nobody, nullptr, 0 }
-    return held
-  }
-
-  pub fn fixed(data: &'static [u8]) -> Self {
-    var held: Held = { .Nobody, data.ptr, data.len }
-    return held
-  }
-
-  pub fn buffer(data: ByteBuf) -> Self {
-    var bytes = data.asBytes()
-    var at = bytes.ptr
-    var left = bytes.len
-    var held: Held = { .Buffer(data), at, left }
-    return held
-  }
-
-  /// The range must lie within the buffer.
-  pub fn shared(data: Arc<ByteBuf>, start: usize, end: usize) -> Self {
-    var bytes = data.get().asBytes()[start..end]
-    var at = bytes.ptr
-    var left = bytes.len
-    var held: Held = { .Shared(data), at, left }
-    return held
-  }
-
-  /// What to write next: everything, or the first SHARE bytes.
-  pub fn bytes(self: &Self) -> &[u8] {
-    var rest: &[u8] = { .ptr = self._at, .len = self._left < SHARE ? self._left : SHARE }
-    return rest
-  }
-
-  pub fn len(self: &Self) -> usize { return self._left }
-
-  /// The memory that is freed once all bytes are sent.
-  pub fn weight(self: &Self) -> usize {
-    return match &self._owner { .Buffer(b) => b.cap(), .Shared(_) => 0, .Nobody => 0, }
-  }
-
-  pub fn skip(self: &mut Self, count: usize) {
-    if (count >= self._left) {
-      *self = Held.none()
-      return
-    }
-    self._at = unsafe { self._at + count }
-    self._left -= count
   }
 }
 
@@ -416,6 +357,7 @@ pub interface Exchange {
   /// held owns body if it is not empty. Otherwise body is borrowed for the call.
   fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8], held: Held) -> Result<bool, HttpError>
   fn upgrade(self: &mut Self, request: &Request, protocol: str, tag: usize) -> Result<bool, HttpError>
+  fn defer(self: &mut Self) -> Result<Deferred, HttpError>
   fn close(self: &mut Self)
   fn peerAddress(self: &Self) -> Result<Endpoint, NetError>
 }
@@ -458,9 +400,7 @@ impl<'a> Response<'a> {
   /// Hand over a buffer. The server frees it once it is sent.
   pub fn sendOwned(self: &mut Self, status: u16, reason: str, fields: &[Header], body: ByteBuf) -> Result<bool, HttpError> {
     var held = Held.buffer(body)
-    // The storage does not move together with its owner.
-    var bytes: &[u8] = { .ptr = held._at, .len = held._left }
-    return self.reply(status, reason, fields, bytes, held)
+    return self.reply(status, reason, fields, held.whole(), held)
   }
 
   /// Reply with body[start..end] and keep the buffer alive until it is sent.
@@ -483,6 +423,16 @@ impl<'a> Response<'a> {
     return .Ok(true)
   }
 
+  /// Reply later, from any thread. The handler returns, and this connection or
+  /// HTTP/2 stream waits without holding up others. Copy what the answer needs
+  /// from the request first.
+  pub fn defer(self: &mut Self) -> Result<Deferred, HttpError> {
+    if (self._sent) return .Err(.InvalidFraming)
+    var deferred = try self._to.defer()
+    self._sent = true
+    return .Ok(deferred)
+  }
+
   /// End the connection after this reply. Over HTTP/2 this has no effect.
   pub fn close(self: &mut Self) { self._to.close() }
 
@@ -501,10 +451,24 @@ impl<'a> Response<'a> {
   pub fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return self._to.peerAddress() }
 }
 
+/// Pass a deferred reply on as if the handler had sent it now. False if not
+/// even an error could be sent. For the loops of this package.
+pub fn replay(answer: Answer, to: &mut dyn Exchange) -> bool {
+  if (answer.close) to.close()
+  if (answer.status != 0) {
+    var body = answer.body.whole()
+    if let .Ok(_) = to.reply(answer.status, answer.reason, answer.fields.asSlice(), body, answer.body) { return true }
+  }
+  var none: [1]Header = {}
+  to.close()
+  return Type.isVariant(to.reply(500, "Internal Server Error", none[..0], "", Held.none()), .Ok)
+}
+
 /// Answers requests. A handler runs on the thread of its loop and holds up
-/// every other connection there, so it must not block or compute for long.
+/// every other connection there, so it must not block or compute for long. Work
+/// that takes longer belongs on another thread, which answers a deferred reply.
 pub interface Handler {
-  /// Send one reply. If this returns without one, the client gets status 500
-  /// and the connection closes.
+  /// Send or defer one reply. If this returns without one, the client gets
+  /// status 500 and the connection closes.
   fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError>
 }

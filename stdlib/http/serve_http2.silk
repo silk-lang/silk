@@ -8,9 +8,10 @@ import std.http.hpack { Field, FieldBlock }
 import std.http.head as head { Header, HttpError }
 import std.http.http2_connection { BufferedConnection, Event, Kind, Limits, Role }
 import std.http.http2_frame { Http2Error }
-import std.http.message as message
+import std.http.serve_later { Answer, Deferred, Later, Mail }
+import std.http.serve_reply { Held, SHARE, checkReply }
 import std.http.serve_rings { NONE, Rings }
-import std.http.serve_types { Exchange, Held, Options, PROGRESS, Request, Response, SHARE, Step, Transport, Turn }
+import std.http.serve_types { Exchange, Options, PROGRESS, Request, Response, Transport, Turn, replay }
 import std.http.serve_ws { App }
 import std.collections { ByteBuf, Vec }
 import std.encoding.endian
@@ -22,15 +23,18 @@ import std.mem.ops as ops
 import std.net { Endpoint, NetError }
 import std.text
 
-const STREAMS: usize = 128
 const WINDOW: u32 = 1048576
+// What a client may send of each request body in any case. Clients can use as
+// much before they know the settings of this side.
+const START: u32 = 65535
 // Frames that wait for the socket before more input is processed.
 const QUEUE: usize = 65536
 // Memory of responses that wait for the peer before more requests are
 // answered. The largest one does not count, so that a single paused stream
 // never holds up the others.
 const BACKLOG: usize = 4194304
-// Unfinished request bodies of one connection, in units of maxBody.
+// Larger request bodies that one connection may send at a time. The others get
+// no more credit until one of these is answered or given up.
 const BODIES: usize = 4
 // Reads in one turn. A read from a TLS connection gets a quarter as much.
 const TURNS: usize = 16
@@ -53,6 +57,12 @@ const SENDING: usize = 2
 // A part of the response waits for credit of its own.
 const PAUSED: usize = 3
 const FREE: usize = 4
+// Like OPEN, but the body waits for its turn among the larger ones.
+const QUEUED: usize = 5
+// The reply was deferred.
+const AWAY: usize = 6
+// The deferred reply has come. Sending it frees memory, so it never waits.
+const READY: usize = 7
 
 /// The transport of a connection as a reader and writer. TimedOut stands for
 /// a socket that is not ready.
@@ -140,20 +150,28 @@ pub struct Context<'a, 'b> {
   pub answered: bool,
   /// Has the time as well.
   pub turn: &'a mut Turn,
+  /// For deferred replies.
+  pub mail: &'a mut Mail,
+  pub token: u64,
 }
 
 owned struct Stream {
   id: u32,
   fields: FieldBlock,
   body: ByteBuf,
+  // Its body is one of the larger ones that have credit.
+  large: bool,
   rest: Held,
   weight: usize,
+  // The reply that was deferred. At most one element.
+  later: Vec<Later>,
   // When an open or paused stream is given up.
   due: u64,
-  // How long it may still be paused, and what it has sent since that was set.
+  // How long it may still be paused.
   left: u64,
+  // Bytes of the response that have moved since the deadline was set.
   moved: usize,
-  // The PING that asks whether the peer has read all of it so far, or 0.
+  // The PING that asks whether the peer has read all of the response so far, or 0.
   probe: u64,
 }
 
@@ -175,15 +193,30 @@ pub owned struct Session {
   _event: Event,
   _streams: Vec<Stream>,
   _queues: Rings,
-  // Memory of the responses that wait, and of the largest of them.
+  // Memory of the responses that wait and of the deferred replies that have come,
+  // and of the largest of them.
   _held: usize,
   _largest: usize,
-  _bodies: usize,
+  // Streams with a large body.
+  _large: usize,
+  // While others wait for their turn: what the large bodies have sent since they
+  // last came to PROGRESS, and when that was.
+  _advance: usize,
+  _advancedAt: u64,
+  // Request bodies may come to that before the large ones have to go on, or
+  // zero if those are not late.
+  _allowed: u64,
+  // The PING that asks whether the peer has got the credit for them, or zero,
+  // and when that was sent.
+  _urge: u64,
+  _urgedAt: u64,
   _requests: usize,
   // No open or paused stream has an earlier deadline.
   _due: u64,
-  // Bytes of request bodies, and when they last came to PROGRESS. Streams that
-  // share a slow connection wait for each other.
+  // Bytes of all request bodies. Of those the ones since they last came to
+  // PROGRESS, and when that was. Streams that share a slow connection wait for
+  // each other.
+  _total: u64,
   _received: usize,
   _receivedAt: u64,
   // The PING that asks whether the peer has got the credit for more of them, or
@@ -276,6 +309,9 @@ struct Reply<'a, 'b> {
   rest: Held,
   // How much of the body it did take.
   taken: usize,
+  mail: &'a mut Mail,
+  token: u64,
+  later: Vec<Later>,
 }
 
 impl<'a, 'b> Reply<'a, 'b> {
@@ -302,9 +338,7 @@ impl<'a, 'b> Reply<'a, 'b> {
 
 impl<'a, 'b> Exchange for Reply<'a, 'b> {
   fn reply(self: &mut Self, status: u16, reason: str, fields: &[Header], body: &[u8], held: Held) -> Result<bool, HttpError> {
-    if (status < 200 || status > 599) return .Err(.InvalidStartLine)
-    try message.checkHeaders(fields)
-    if ((status == 204 || status == 205 || status == 304) && body.len != 0) return .Err(.InvalidFraming)
+    try checkReply(status, fields, body.len)
     var codeText: [3]u8 = {}
     var lengthText: [20]u8 = {}
     self.lists.fields.clear()
@@ -330,9 +364,9 @@ impl<'a, 'b> Exchange for Reply<'a, 'b> {
     if (date.len != 0) try self.add("date", date)
     var sent: usize = 0
     if (self.behind && body.len != 0) {
-      if let .Err(e) = self.conn.sendHeaders(self.wire, self.id, self.lists.fields.asSlice(), false) { return .Err(failure(e)) }
+      if let .Err(e) = self.conn.sendHeaders(self.id, self.lists.fields.asSlice(), false) { return .Err(failure(e)) }
     } else {
-      sent = match self.conn.respond(self.wire, self.id, self.lists.fields.asSlice(), body) {
+      sent = match self.conn.respond(self.id, self.lists.fields.asSlice(), body) {
         .Ok(n) => n, .Err(e) => { return .Err(failure(e)) },
       }
     }
@@ -340,7 +374,7 @@ impl<'a, 'b> Exchange for Reply<'a, 'b> {
     if (sent == body.len) return .Ok(true)
     if let .Err(_) = self.remember(body, held, sent) {
       // The head is out, so only a reset can tell the peer.
-      _ = self.conn.reset(self.wire, self.id, 2)
+      _ = self.conn.reset(self.id, 2)
     }
     return .Ok(true)
   }
@@ -349,14 +383,23 @@ impl<'a, 'b> Exchange for Reply<'a, 'b> {
     return .Err(.Unsupported)
   }
 
+  fn defer(self: &mut Self) -> Result<Deferred, HttpError> { return self.mail.defer(self.token, self.id, &mut self.later) }
   fn close(self: &mut Self) {}
   fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return self.wire.io.peerAddress() }
 }
 
-// Run the handler for a complete request. Returns the rest of its response.
-// taken receives the size of what the peer had credit for.
+// What is left of a reply after the connection took all it could.
+owned struct Given {
+  rest: Held,
+  // The size of what the peer had credit for.
+  taken: usize,
+  // It was deferred.
+  later: Vec<Later>,
+}
+
+// Run the handler for a complete request.
 fn answer<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>, id: u32,
-  fields: &FieldBlock, body: &[u8], behind: bool, taken: &mut usize) -> Held {
+  fields: &FieldBlock, body: &[u8], behind: bool) -> Given {
   var method: str = ""
   var target: str = ""
   var authority: str = ""
@@ -372,7 +415,8 @@ fn answer<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
   // The body of a response to HEAD needs no credit.
   var bare = text.eq(method, "HEAD")
   var reply: Reply = {
-    conn, wire, context.lists, context.a, id, context.date, behind && !bare, Held.none(), 0
+    conn, wire, context.lists, context.a, id, context.date, behind && !bare, Held.none(), 0,
+    context.mail, context.token, Vec<Later>.new(context.a),
   }
   var request = Request.http2(method, target, authority, fields, body)
   {
@@ -381,16 +425,33 @@ fn answer<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, contex
     if (!response.sent()) {
       var none: [1]Header = {}
       // Without memory for that, a reset has to do.
-      if let .Err(_) = response.send(500, "", none[..0], "") { _ = reply.conn.reset(reply.wire, id, 2) }
+      if let .Err(_) = response.send(500, "", none[..0], "") { _ = reply.conn.reset(id, 2) }
     }
   }
-  *taken = bare ? 0usize : reply.taken
-  return ops.replace(&mut reply.rest, Held.none())
+  if (reply.later.len() != 0) reply.later.asMutSlice()[0].headOnly = bare
+  var given: Given = { reply.rest, bare ? 0usize : reply.taken, reply.later }
+  return given
+}
+
+// Send a reply that was deferred.
+fn resume<'a, 'b, 'c>(conn: &mut BufferedConnection, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>, id: u32,
+  later: Later, behind: bool) -> Given {
+  context.answered = true
+  var bare = later.headOnly
+  var reply: Reply = {
+    conn, wire, context.lists, context.a, id, context.date, behind && !bare, Held.none(), 0,
+    context.mail, context.token, Vec<Later>.new(context.a),
+  }
+  if let .Some(answer) = ops.take(&mut later.answer) {
+    if (!replay(answer, &mut reply)) _ = reply.conn.reset(id, 2)
+  }
+  var given: Given = { reply.rest, bare ? 0usize : reply.taken, reply.later }
+  return given
 }
 
 impl Session {
   pub fn new(a: AllocRef, options: &Options) -> Result<Self, Http2Error> {
-    var limits: Limits = { STREAMS, options.maxBody, WINDOW }
+    var limits: Limits = { options.maxStreams, options.maxBody, WINDOW, START }
     var conn = try BufferedConnection.new(a, Role.Server, limits)
     var session: Session = {
       ._conn = conn, ._event = Event.new(a), ._streams = Vec<Stream>.new(a), ._queues = Rings.new(a), ._due = NEVER,
@@ -409,6 +470,27 @@ impl Session {
   pub fn busy(self: &Self) -> bool {
     return self._queues.counts[FREE] != self._streams.len() || self._asking
   }
+  /// Whether nothing but deferred replies is outstanding, which have no deadline.
+  pub fn waits(self: &Self) -> bool {
+    var away = self._queues.counts[AWAY]
+    return away != 0 && away + self._queues.counts[FREE] == self._streams.len() && !self._asking
+  }
+  /// Whether the peer sends no more.
+  pub fn ended(self: &Self) -> bool { return self._ended }
+
+  /// A deferred reply has come. The next run sends it, unless the peer has
+  /// cancelled the request.
+  pub fn fulfil(self: &mut Self, answer: Answer) {
+    var i = match self.find(answer.stream) { .Some(i) => i, .None => { return }, }
+    if (!self._queues.has(AWAY, i)) return
+    var stream = &mut self._streams.asMutSlice()[i]
+    stream.weight = answer.body.weight()
+    self._held += stream.weight
+    if (stream.weight > self._largest) self._largest = stream.weight
+    stream.later.asMutSlice()[0].answer = .Some(answer)
+    self._queues.put(READY, i)
+  }
+
   /// When to call expire, if the session is busy.
   pub fn due(self: &Self, options: &Options) -> u64 {
     if (self._asking) {
@@ -488,7 +570,11 @@ impl Session {
       var due = NEVER
       if (self._queues.has(OPEN, i)) {
         due = self._streams.asSlice()[i].due
-        if (due <= now) due = self.wanted(wire, pings, now, @cast<u64>(options.bodyMs))
+        if (self.blocks(i)) {
+          // One that has just had its turn has all of bodyMs in any case.
+          var all = self.hurry(wire, pings, now, @cast<u64>(options.bodyMs))
+          if (all > due) due = all
+        } else if (due <= now) due = self.wanted(wire, pings, now, @cast<u64>(options.bodyMs))
       } else if (self._queues.has(PAUSED, i)) {
         due = self._streams.asSlice()[i].due
         if (due <= now) due = self.persist(wire, i, pings, now, @cast<u64>(options.writeMs))
@@ -496,7 +582,7 @@ impl Session {
         due = 0
       }
       if (due <= now) {
-        if (!self._queues.has(OPEN, i)) {
+        if (!self._queues.has(OPEN, i) || self.blocks(i)) {
           // A peer that takes nothing at all could go on like this for long.
           if (self._lapsedAt != 0 && now >= self._lapsedAt + @cast<u64>(options.writeMs)) {
             self.leave(wire)
@@ -504,7 +590,7 @@ impl Session {
           }
           if (self._lapsedAt == 0) self._lapsedAt = now
         }
-        _ = self._conn.reset(wire, self._streams.asSlice()[i].id, 8)
+        _ = self._conn.reset(self._streams.asSlice()[i].id, 8)
         self.forget(i)
         continue
       }
@@ -541,6 +627,39 @@ impl Session {
     // All bodies share the PING, so each has the time from then on.
     var since = self._movedAt > self._demandedAt ? self._movedAt : self._demandedAt
     return since + ms
+  }
+
+  // Whether others wait until this stream has sent its body.
+  fn blocks(self: &Self, i: usize) -> bool { return self._streams.asSlice()[i].large && self._queues.counts[QUEUED] != 0 }
+
+  // Like wanted for the bodies that others wait for. One of them has to advance.
+  fn hurry<'a>(self: &mut Self, wire: &mut Wire<'a>, pings: u64, now: u64, ms: u64) -> u64 {
+    var due = self._advancedAt + ms
+    if (due > now) return due
+    due = self._receivedAt + ms
+    if (due > now) {
+      // The client may send first what it can of all others.
+      var others = self._queues.counts[OPEN] + self._queues.counts[QUEUED]
+      if (self._allowed == 0) self._allowed = self._total + @cast<u64>(START) * @cast<u64>(others)
+      if (self._total < self._allowed) return due
+    }
+    if (self._urge > self._pongs) {
+      var heard = self.heardAt()
+      return (heard > self._urgedAt ? heard : self._urgedAt) + ms
+    }
+    if (self._urge != 0 || self._unread < PROGRESS) return 0
+    if (self._pings == pings) self.ping(wire)
+    self._urge = self._pings
+    self._urgedAt = now
+    return now + ms
+  }
+
+  // The bodies that others wait for have as much time again.
+  fn renew(self: &mut Self, now: u64) {
+    self._advance = 0
+    self._advancedAt = now
+    self._allowed = 0
+    self._urge = 0
   }
 
   // A response was paused for as long as it may be. Returns until when it has
@@ -599,7 +718,7 @@ impl Session {
     self._pings++
     var number: [8]u8 = {}
     endian.writeU64Be(number[..], 0, self._pings)
-    _ = self._conn.ping(wire, number[..])
+    _ = self._conn.ping(number[..])
   }
 
   // The peer has read everything before a PING, so paused streams have the
@@ -618,6 +737,7 @@ impl Session {
       }
     }
     if (self._demand > self._pongs && self._demand <= number) self._receivedAt = now
+    if (self._urge > self._pongs && self._urge <= number) self._advancedAt = now
     self._pongs = number
     if (number == self._plea || (number == self._pings && self._covered >= PROGRESS)) {
       self._queuedAt = now
@@ -651,7 +771,10 @@ impl Session {
 
   /// Accept no more requests and tell the peer. The session is done once the
   /// accepted ones are answered.
-  pub fn leave<'a>(self: &mut Self, wire: &mut Wire<'a>) { _ = self._conn.shutdown(wire, 0) }
+  pub fn leave<'a>(self: &mut Self, wire: &mut Wire<'a>) {
+    _ = self._conn.queueShutdown(0)
+    _ = self._conn.flush(wire)
+  }
 
   /// Do everything that is possible without waiting.
   pub fn run<'a, 'b, 'c>(self: &mut Self, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>) -> Standing {
@@ -661,6 +784,7 @@ impl Session {
   }
 
   fn proceed<'a, 'b, 'c>(self: &mut Self, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>) -> Standing {
+    self.grant(context)
     var layered = wire.io.layered()
     var turns = layered ? 4 * TURNS : TURNS
     // Room for the answers to more input.
@@ -672,7 +796,7 @@ impl Session {
       // is on its way.
       var reads = self._queues.counts[SENDING] == 0 ? 0usize : layered ? RECORDS : 1usize
       while (self._conn.pending() < QUEUE && !context.turn.spent) {
-        if (self._queues.counts[WAITING] != 0 && !self.crowded()) {
+        if (self.serves()) {
           context.turn.step()
           if (context.turn.spent) break
           if let .Err(_) = self.answerNext(wire, context) { return .Lost }
@@ -705,7 +829,7 @@ impl Session {
       // must not wait behind more than this turn has written so far.
       if (wire.moved >= SHARE || context.turn.spent || (turns == 0 && self.expects(wire))) return .Again
       // The queue has room again.
-      if (self.flows() || self._conn.ready() || (self._queues.counts[WAITING] != 0 && !self.crowded())) continue
+      if (self.flows() || self._conn.ready() || self.serves()) continue
       if (self._conn.draining() && self._conn.active() == 0) {
         if (self._unread < PROGRESS) return .Done
         if (!self._asking) {
@@ -717,10 +841,23 @@ impl Session {
           self._askedUntil = context.turn.now + LINGER_MS
         }
       }
-      if (self._ended) return .Lost
+      if (self._ended) {
+        if (self._queues.counts[AWAY] == 0) return .Lost
+        self.isolate()
+        if (!self.serves()) return .Idle
+        continue
+      }
       if (!self.expects(wire)) return .Idle
       turns--
       self.listen(wire)
+    }
+  }
+
+  // The peer may still read deferred replies. No other stream can go on.
+  fn isolate(self: &mut Self) {
+    for (var i: usize = 0; i < self._streams.len(); i++) {
+      if (self._queues.has(AWAY, i)) self._streams.asSlice()[i].later.asSlice()[0].abandon()
+      else if (!self._queues.has(WAITING, i) && !self._queues.has(READY, i) && !self._queues.has(FREE, i)) self.forget(i)
     }
   }
 
@@ -761,10 +898,12 @@ impl Session {
 
   fn forget(self: &mut Self, i: usize) {
     var a = self._conn.allocator()
-    var none: Stream = { .fields = FieldBlock.new(a), .body = ByteBuf.new(a), .rest = Held.none() }
+    var none: Stream = {
+      .fields = FieldBlock.new(a), .body = ByteBuf.new(a), .rest = Held.none(), .later = Vec<Later>.new(a)
+    }
     var stream = ops.replace(&mut self._streams.asMutSlice()[i], none)
     self._queues.put(FREE, i)
-    self._bodies -= stream.body.len()
+    if (stream.large) self._large--
     self._held -= stream.weight
     if (stream.weight == 0 || stream.weight != self._largest) return
     self._largest = 0
@@ -774,8 +913,42 @@ impl Session {
     }
   }
 
+  // A body needs more credit than all get. It has that now or in its turn, and
+  // no deadline until then.
+  fn enlarge(self: &mut Self, i: usize, context: &Context) {
+    if (!self._queues.has(OPEN, i)) return
+    self._streams.asMutSlice()[i].due = NEVER
+    self._queues.put(QUEUED, i)
+    self.grant(context)
+    // Nobody has waited for the large ones until now, so any body counted. That
+    // a line forms is no advance: a client could make one again and again.
+    if (self._queues.counts[QUEUED] == 1 && self._receivedAt > self._advancedAt) self.renew(self._receivedAt)
+  }
+
+  // Give credit to the bodies that are next, which have their deadline from now on.
+  fn grant(self: &mut Self, context: &Context) {
+    while (self._large < BODIES) {
+      var i = self._queues.front(QUEUED)
+      if (i == NONE) return
+      var stream = &mut self._streams.asMutSlice()[i]
+      stream.large = true
+      _ = self._conn.admit(stream.id)
+      // It gains no time for the others.
+      if (self._large == 0) self.renew(context.turn.now)
+      self._large++
+      var due = self.watch(context.turn.now + @cast<u64>(context.options.bodyMs))
+      self._streams.asMutSlice()[i].due = due
+      self._queues.put(OPEN, i)
+    }
+  }
+
   // Whether requests have to wait until earlier responses are gone.
   fn crowded(self: &Self) -> bool { return self._held - self._largest >= BACKLOG }
+
+  // Whether a request can be answered.
+  fn serves(self: &Self) -> bool {
+    return self._queues.counts[READY] != 0 || (self._queues.counts[WAITING] != 0 && !self.crowded())
+  }
 
   fn watch(self: &mut Self, due: u64) -> u64 {
     if (due < self._due) self._due = due
@@ -793,43 +966,48 @@ impl Session {
       // The four pseudo fields do not count.
       if (self._event.fields.len() > 4 && self._event.fields.len() - 4 > context.options.maxFields) return self.refuse(wire, id, 431, end)
       if (end && !self.crowded()) {
-        var taken: usize = 0
         var behind = self._queues.counts[SENDING] != 0
-        var rest = answer(&mut self._conn, wire, context, id, &self._event.fields, "", behind, &mut taken)
-        return self.hold(context, id, rest, taken)
+        var given = answer(&mut self._conn, wire, context, id, &self._event.fields, "", behind)
+        return self.hold(context, id, given)
       }
       var stream: Stream = {
-        .id = id, .body = ByteBuf.new(context.a), .rest = Held.none(),
+        .id = id, .body = ByteBuf.new(context.a), .rest = Held.none(), .later = Vec<Later>.new(context.a),
         .fields = ops.replace(&mut self._event.fields, FieldBlock.new(context.a)), .due = NEVER,
       }
       if (!end) {
         stream.due = self.watch(context.turn.now + @cast<u64>(context.options.bodyMs))
-        try self.encourage(wire, id, &stream.fields)
+        var large = self.encourage(id, &stream.fields)
+        try self.keep(OPEN, stream)
+        if (large) self.enlarge(self._queues.last(OPEN), context)
+        return .Ok(true)
       }
-      return self.keep(end ? WAITING : OPEN, stream)
+      return self.keep(WAITING, stream)
     }
     if (self._event.kind == Kind.Data || self._event.kind == Kind.Trailers) {
       var i = match self.find(id) { .Some(i) => i, .None => { return .Ok(true) }, }
-      if (!self._queues.has(OPEN, i)) return .Ok(true)
+      if (!self._queues.has(OPEN, i) && !self._queues.has(QUEUED, i)) return .Ok(true)
       if (self._event.kind == Kind.Data) {
         var data = self._conn.payload()
         self._received += data.len
+        self._total += @cast<u64>(data.len)
         if (data.len != 0) self._lapsedAt = 0
         if (self._received >= PROGRESS) {
           self._received = 0
           self._demand = 0
           self._receivedAt = context.turn.now
         }
-        if (data.len > context.options.maxBody * BODIES - self._bodies) {
-          self.forget(i)
-          // REFUSED_STREAM: no handler has seen the request, so the peer may repeat it.
-          _ = self._conn.reset(wire, id, 7)
-          return .Ok(true)
+        var stream = &mut self._streams.asMutSlice()[i]
+        if let .Err(_) = stream.body.pushBytes(data) { return .Err(.OutOfMemory) }
+        if (stream.large) {
+          self._advance += data.len
+          if (self._advance >= PROGRESS) self.renew(context.turn.now)
+          // Half of what it may send, so that the rest arrives without a pause.
+        } else if (!self._event.endStream && self._conn.used(id) > @cast<usize>(START / 2)) {
+          self.enlarge(i, context)
         }
-        self._bodies += data.len
-        if let .Err(_) = self._streams.asMutSlice()[i].body.pushBytes(data) { return .Err(.OutOfMemory) }
       }
       if (self._event.endStream || self._event.kind == Kind.Trailers) {
+        if (self._streams.asSlice()[i].large) self.renew(context.turn.now)
         self._queues.put(WAITING, i)
       }
       return .Ok(true)
@@ -855,58 +1033,79 @@ impl Session {
       return .Ok(true)
     }
     if (self._event.kind == Kind.Reset || self._event.kind == Kind.StreamError) {
-      if let .Some(i) = self.find(id) { self.forget(i) }
+      if let .Some(i) = self.find(id) {
+        self.forget(i)
+        self.grant(context)
+      }
     }
     return .Ok(true)
   }
 
-  // A client that asked first may send its body.
-  fn encourage<'a>(self: &mut Self, wire: &mut Wire<'a>, id: u32, fields: &FieldBlock) -> Result<bool, HttpError> {
+  // A client that asked first may send its body. Returns whether that is large.
+  fn encourage(self: &mut Self, id: u32, fields: &FieldBlock) -> bool {
+    var large = false
+    var asks = false
     for (var i: usize = 0; i < fields.len(); i++) {
       var f = match fields.get(i) { .Some(f) => f, .None => { break }, }
-      if (!text.eq(f.name, "expect") || !text.eqIgnoreAsciiCase(f.value, "100-continue")) continue
-      var interim: [1]Field = { { ":status", "100", false } }
-      _ = self._conn.sendHeaders(wire, id, interim[..], false)
-      break
+      if (text.eq(f.name, "content-length")) {
+        large = match text.parseU64(f.value) { .Some(n) => n > @cast<u64>(START), .None => false, }
+      } else if (text.eq(f.name, "expect") && text.eqIgnoreAsciiCase(f.value, "100-continue")) {
+        asks = true
+      }
     }
-    return .Ok(true)
+    if (asks) {
+      var interim: [1]Field = { { ":status", "100", false } }
+      _ = self._conn.sendHeaders(id, interim[..], false)
+    }
+    return large
   }
 
   fn refuse<'a>(self: &mut Self, wire: &mut Wire<'a>, id: u32, status: usize, end: bool) -> Result<bool, HttpError> {
     var codeText: [3]u8 = {}
     var fields: [2]Field = { { ":status", decimal(codeText[..], status), false }, { "content-length", "0", false } }
     // Without a reply, a reset has to tell the peer.
-    var sent = Type.isVariant(self._conn.sendHeaders(wire, id, fields[..], true), .Ok)
-    if (!end || !sent) _ = self._conn.reset(wire, id, sent ? 0 : 2)
+    var sent = Type.isVariant(self._conn.sendHeaders(id, fields[..], true), .Ok)
+    if (!end || !sent) _ = self._conn.reset(id, sent ? 0 : 2)
     return .Ok(true)
   }
 
-  // Answer the request that was complete first.
+  // Send the deferred reply that came first, or answer the request that was
+  // complete first.
   fn answerNext<'a, 'b, 'c>(self: &mut Self, wire: &mut Wire<'a>, context: &mut Context<'b, 'c>) -> Result<bool, HttpError> {
-    var i = self._queues.front(WAITING)
+    var i = self._queues.front(READY)
+    if (i == NONE) i = self._queues.front(WAITING)
     var stream = &mut self._streams.asMutSlice()[i]
     var id = stream.id
     var fields = ops.replace(&mut stream.fields, FieldBlock.new(context.a))
     var body = ops.replace(&mut stream.body, ByteBuf.new(context.a))
-    self._bodies -= body.len()
+    var later = stream.later.pop()
     self.forget(i)
-    var taken: usize = 0
+    self.grant(context)
     var behind = self._queues.counts[SENDING] != 0
-    var rest = answer(&mut self._conn, wire, context, id, &fields, body.asBytes(), behind, &mut taken)
-    return self.hold(context, id, rest, taken)
+    var given = match later {
+      .Some(l) => resume(&mut self._conn, wire, context, id, l, behind),
+      .None => answer(&mut self._conn, wire, context, id, &fields, body.asBytes(), behind),
+    }
+    return self.hold(context, id, given)
   }
 
   // Keep what the connection did not take of a response.
-  fn hold<'b, 'c>(self: &mut Self, context: &mut Context<'b, 'c>, id: u32, rest: Held, taken: usize) -> Result<bool, HttpError> {
-    if (taken != 0) self.gave(taken, context.turn.now)
-    if (rest.len() == 0) return .Ok(true)
+  fn hold<'b, 'c>(self: &mut Self, context: &mut Context<'b, 'c>, id: u32, given: Given) -> Result<bool, HttpError> {
+    if (given.taken != 0) self.gave(given.taken, context.turn.now)
+    if (given.later.len() != 0) {
+      var away: Stream = {
+        .id = id, .fields = FieldBlock.new(context.a), .body = ByteBuf.new(context.a), .rest = Held.none(), .later = given.later, .due = NEVER,
+      }
+      return self.keep(AWAY, away)
+    }
+    if (given.rest.len() == 0) return .Ok(true)
     // The handler may have taken long.
     context.turn.check()
-    var weight = rest.weight()
+    var weight = given.rest.weight()
     self._held += weight
     if (weight > self._largest) self._largest = weight
     var stream: Stream = {
-      .id = id, .fields = FieldBlock.new(context.a), .body = ByteBuf.new(context.a), .rest = rest, .weight = weight,
+      .id = id, .fields = FieldBlock.new(context.a), .body = ByteBuf.new(context.a), .rest = given.rest, .weight = weight, .later = given.later,
       .left = @cast<u64>(context.options.writeMs),
     }
     self.await(context.turn.now)
@@ -952,7 +1151,7 @@ impl Session {
       if (rest.len > PIECE && self._queues.counts[SENDING] != 1) rest = rest[..PIECE]
       var whole = rest.len == stream.rest.len()
       var n: usize = 0
-      match self._conn.sendData(wire, stream.id, rest, whole) {
+      match self._conn.sendData(stream.id, rest, whole) {
         .Ok(count) => { n = count },
         // A stream that is gone has no credit, and is forgotten with its event.
         .Err(_) => { if (self._conn.credit(stream.id) != 0) return false },

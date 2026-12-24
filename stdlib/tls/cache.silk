@@ -1,64 +1,105 @@
-// Process-wide reuse of OpenSSL client contexts and of the sessions negotiated
-// under them. Loading a CA bundle costs far more than a handshake.
+// What client connections of a process share: loaded trust stores, chains
+// verified under them and sessions to resume. Loading a CA bundle costs far
+// more than a handshake, and checking a chain more than all the rest of one.
 //
 // A context is found by two digests. `config` names the trust sources and the
 // identity. `state` fingerprints the files behind them. Any difference in
 // `state`, or an age of MAX_AGE_MS, discards the context along with every
-// session made under it, so a session never outlives the trust it was
-// verified with and never crosses into another configuration. Every connection
+// chain and session made under it, so neither outlives the trust it was
+// verified with or crosses into another configuration. Every connection
 // sweeps out all old contexts, because they can hold private keys.
-//
-// Objects in the cache stay private to it. Contexts leave with their own
-// reference. OpenSSL may write to a session in use, so sessions are copied
-// unless the cache gives up its only reference.
 import std.os.thread as os
 import std.sync.locks { RawMutex }
-
-extern fn SSL_CTX_up_ref(ctx: *void) -> i32
-extern fn SSL_CTX_free(ctx: *void)
-extern fn SSL_SESSION_dup(session: *const void) -> *void
-extern fn SSL_SESSION_free(session: *void)
-extern fn SSL_SESSION_get_protocol_version(session: *const void) -> i32
+import std.tls.secrets { Secret }
+import std.tls.trust { Context, Peer, inForce }
+import std.tls.wire { allocate, dispose, view }
 
 const MAX_CONTEXTS: usize = 16
-const MAX_PEERS: usize = 64
+const MAX_HOSTS: usize = 64
 const MAX_SESSIONS: usize = 4
-const TLS13: i32 = 0x0304
+// Several servers behind one name can have different certificates.
+const MAX_CHAINS: usize = 2
 
 /// Bounds the life of a cached context where file metadata hides a change.
 pub const MAX_AGE_MS: u64 = 300000
 
-struct Context {
+/// A session that can be resumed. The ticket follows it in memory.
+pub struct Session {
+  pub modern: bool,
+  pub suite: u16,
+  /// The pre-shared key of TLS 1.3 or the master secret of TLS 1.2.
+  pub secret: Secret,
+  pub ticketLen: usize,
+  // The name that a TLS 1.2 server gave it, if any.
+  pub id: [32]u8,
+  pub idLen: usize,
+  pub ageAdd: u32,
+  pub bornMs: u64,
+  pub lifeMs: u64,
+  // From the certificates of the first handshake.
+  pub leaf: [32]u8,
+  pub from: i64,
+  pub until: i64,
+}
+
+impl Session {
+  /// A session with room for its ticket, or null.
+  pub fn make(ticket: &[u8]) -> *Self {
+    unsafe {
+      var s = @cast<*Self>(allocate(Type.sizeOf<Self>() + ticket.len))
+      if (s == nullptr) return nullptr
+      (*s).ticketLen = ticket.len
+      _ = @memcpy(@cast<*void>(s + 1), @cast<*const void>(ticket.ptr), ticket.len)
+      return s
+    }
+  }
+
+  pub unsafe fn release(s: *Self) {
+    if (s != nullptr) dispose(@cast<*void>(s), Type.sizeOf<Self>() + (*s).ticketLen)
+  }
+
+  pub fn ticket(self: &Self) -> &[u8] {
+    return view(unsafe { @cast<*const u8>(@cast<*const Self>(self) + 1) }, self.ticketLen)
+  }
+
+  fn usable(self: &Self) -> bool {
+    return os.monotonicNowMs() - self.bornMs < self.lifeMs && inForce(self.from, self.until)
+  }
+}
+
+struct Slot {
   config: [32]u8,
   state: [32]u8,
   // Null marks a free slot.
-  native: *void,
+  native: *Context,
   // Never reused, so a stale id finds nothing.
   id: u64,
   bornMs: u64,
   used: u64,
 }
 
-struct Peer {
+// One host name, port and protocol list under one context.
+struct Host {
   key: [32]u8,
   // Zero marks a free slot.
   context: u64,
-  sessions: [MAX_SESSIONS]*void,
+  sessions: [MAX_SESSIONS]*Session,
   count: usize,
+  chains: [MAX_CHAINS]*Peer,
   used: u64,
 }
 
 /// The holder owns one reference to `native`.
 pub struct Lease {
-  pub native: *void,
+  pub native: *Context,
   pub id: u64,
 }
 
 // A RawMutex, which is unlocked when zero. It guards every other static.
 static lockWord: u32 = 0
 static assert(Type.sizeOf<RawMutex>() == Type.sizeOf<u32>())
-static contexts: [MAX_CONTEXTS]Context = {}
-static peers: [MAX_PEERS]Peer = {}
+static contexts: [MAX_CONTEXTS]Slot = {}
+static hosts: [MAX_HOSTS]Host = {}
 static tick: u64 = 0
 
 unsafe fn enter() { (*@cast<*RawMutex>(&mut lockWord)).lock() }
@@ -76,36 +117,37 @@ unsafe fn nextTick() -> u64 {
   return tick
 }
 
-unsafe fn emptyPeer(p: *Peer) {
-  while ((*p).count > 0) {
-    (*p).count--
-    SSL_SESSION_free((*p).sessions[(*p).count])
+unsafe fn dropSessions(h: *Host) {
+  while ((*h).count > 0) {
+    (*h).count--
+    Session.release((*h).sessions[(*h).count])
   }
-  (*p).context = 0
 }
 
-unsafe fn discard(c: *Context) {
-  if ((*c).native == nullptr) return
-  for (var i: usize = 0; i < MAX_PEERS; i++) {
-    if (peers[i].context == (*c).id) emptyPeer(&mut peers[i])
+unsafe fn empty(h: *Host) {
+  dropSessions(h)
+  for (var i: usize = 0; i < MAX_CHAINS; i++) {
+    Peer.release((*h).chains[i])
+    (*h).chains[i] = nullptr
   }
-  SSL_CTX_free((*c).native)
+  (*h).context = 0
+}
+
+unsafe fn discard(c: *Slot) {
+  if ((*c).native == nullptr) return
+  for (var i: usize = 0; i < MAX_HOSTS; i++) {
+    if (hosts[i].context == (*c).id) empty(&mut hosts[i])
+  }
+  Context.release((*c).native)
   (*c).native = nullptr
   (*c).id = 0
 }
 
-unsafe fn findContext(config: &[32]u8) -> *Context {
+unsafe fn findContext(config: &[32]u8) -> *Slot {
   for (var i: usize = 0; i < MAX_CONTEXTS; i++) {
     if (contexts[i].native != nullptr && same(&contexts[i].config, config)) return &mut contexts[i]
   }
   return nullptr
-}
-
-unsafe fn leaseOf(c: *Context) -> Option<Lease> {
-  if (SSL_CTX_up_ref((*c).native) != 1) return .None
-  (*c).used = nextTick()
-  var lease: Lease = { (*c).native, (*c).id }
-  return .Some(lease)
 }
 
 unsafe fn sweepLocked() {
@@ -132,7 +174,10 @@ unsafe fn acquireLocked(config: &[32]u8, state: &[32]u8) -> Option<Lease> {
     discard(c)
     return .None
   }
-  return leaseOf(c)
+  (*(*c).native).hold()
+  (*c).used = nextTick()
+  var lease: Lease = { (*c).native, (*c).id }
+  return .Some(lease)
 }
 
 /// A context still valid for exactly these digests.
@@ -145,11 +190,11 @@ pub fn acquire(config: &[32]u8, state: &[32]u8) -> Option<Lease> {
   }
 }
 
-/// Share a new, fully configured context. The caller keeps its reference and
-/// must not change the context afterwards. Returns the id for its sessions.
-pub fn publish(config: &[32]u8, state: &[32]u8, native: *void) -> u64 {
+/// Share a new context. The caller keeps its reference. Returns the id under
+/// which its chains and sessions are kept.
+pub fn publish(config: &[32]u8, state: &[32]u8, native: *Context) -> u64 {
   unsafe {
-    if (SSL_CTX_up_ref(native) != 1) return 0
+    (*native).hold()
     enter()
     var slot = findContext(config)
     if (slot == nullptr) {
@@ -171,86 +216,141 @@ pub fn publish(config: &[32]u8, state: &[32]u8, native: *void) -> u64 {
   }
 }
 
-unsafe fn findPeer(context: u64, key: &[32]u8) -> *Peer {
-  for (var i: usize = 0; i < MAX_PEERS; i++) {
-    if (peers[i].context == context && same(&peers[i].key, key)) return &mut peers[i]
+unsafe fn findHost(context: u64, key: &[32]u8) -> *Host {
+  if (context == 0) return nullptr
+  for (var i: usize = 0; i < MAX_HOSTS; i++) {
+    if (hosts[i].context == context && same(&hosts[i].key, key)) {
+      hosts[i].used = nextTick()
+      return &mut hosts[i]
+    }
   }
   return nullptr
 }
 
-/// An owned session for this peer, or null. A TLS 1.3 ticket is used once.
-pub fn takeSession(context: u64, key: &[32]u8) -> *void {
-  if (context == 0) return nullptr
-  var session: *void = nullptr
-  unsafe {
-    enter()
-    var p = findPeer(context, key)
-    if (p != nullptr && (*p).count > 0) {
-      (*p).used = nextTick()
-      session = (*p).sessions[(*p).count - 1]
-      if (SSL_SESSION_get_protocol_version(session) == TLS13) {
-        (*p).count--
-      } else {
-        session = SSL_SESSION_dup(session)
-      }
-    }
-    leave()
-  }
-  return session
-}
-
-unsafe fn putLocked(context: u64, key: &[32]u8, session: *void) -> bool {
+// The slot of a host, new if it has none, or null once the context is gone.
+unsafe fn hostFor(context: u64, key: &[32]u8) -> *Host {
+  var h = findHost(context, key)
+  if (h != nullptr) return h
   var live = false
   for (var i: usize = 0; i < MAX_CONTEXTS; i++) {
     if (contexts[i].native != nullptr && contexts[i].id == context) live = true
   }
-  if (!live) return false
-  var p = findPeer(context, key)
-  if (p == nullptr) {
-    p = &mut peers[0]
-    for (var i: usize = 0; i < MAX_PEERS && (*p).context != 0; i++) {
-      if (peers[i].context == 0 || peers[i].used < (*p).used) p = &mut peers[i]
+  if (!live) return nullptr
+  h = &mut hosts[0]
+  for (var i: usize = 0; i < MAX_HOSTS && (*h).context != 0; i++) {
+    if (hosts[i].context == 0 || hosts[i].used < (*h).used) h = &mut hosts[i]
+  }
+  empty(h)
+  (*h).context = context
+  (*h).key = *key
+  (*h).used = nextTick()
+  return h
+}
+
+// The newest session that is still good. A TLS 1.3 ticket is used once.
+unsafe fn takeLocked(h: *Host) -> *Session {
+  while ((*h).count > 0) {
+    var s = (*h).sessions[(*h).count - 1]
+    if ((*s).usable()) {
+      if ((*s).modern) {
+        (*h).count--
+        return s
+      }
+      var copy = Session.make((*s).ticket())
+      if (copy != nullptr) *copy = *s
+      return copy
     }
-    emptyPeer(p)
-    (*p).context = context
-    (*p).key = *key
+    (*h).count--
+    Session.release(s)
   }
-  (*p).used = nextTick()
-  if ((*p).count == MAX_SESSIONS) {
-    SSL_SESSION_free((*p).sessions[0])
-    for (var i: usize = 1; i < MAX_SESSIONS; i++) (*p).sessions[i - 1] = (*p).sessions[i]
-    (*p).count--
-  }
-  (*p).sessions[(*p).count] = session
-  (*p).count++
-  return true
+  return nullptr
 }
 
-/// Copy a session that belongs to a verified connection.
-pub fn putSession(context: u64, key: &[32]u8, session: *const void) {
-  if (context == 0) return
-  unsafe {
-    var copy = SSL_SESSION_dup(session)
-    if (copy == nullptr) return
-    enter()
-    var kept = putLocked(context, key, copy)
-    leave()
-    if (!kept) SSL_SESSION_free(copy)
-  }
-}
-
-/// Drop the sessions of a peer after a failure that forbids resuming them.
-pub fn forgetPeer(context: u64, key: &[32]u8) {
-  if (context == 0) return
+/// An owned session for this host, or null.
+pub fn takeSession(context: u64, key: &[32]u8) -> *Session {
   unsafe {
     enter()
-    var p = findPeer(context, key)
-    if (p != nullptr) emptyPeer(p)
+    var h = findHost(context, key)
+    var s = h == nullptr ? nullptr : takeLocked(h)
+    leave()
+    return s
+  }
+}
+
+/// Keep a session of a verified connection. Consumes it.
+pub fn putSession(context: u64, key: &[32]u8, s: *Session) {
+  unsafe {
+    enter()
+    var h = hostFor(context, key)
+    var old = s
+    if (h != nullptr) {
+      old = nullptr
+      if ((*h).count == MAX_SESSIONS) {
+        old = (*h).sessions[0]
+        for (var i: usize = 1; i < MAX_SESSIONS; i++) (*h).sessions[i - 1] = (*h).sessions[i]
+        (*h).count--
+      }
+      (*h).sessions[(*h).count] = s
+      (*h).count++
+    }
+    leave()
+    Session.release(old)
+  }
+}
+
+/// What is known about a host that presents exactly this chain again, or
+/// null. The caller owns a reference and must check that it is still in force.
+pub fn findPeer(context: u64, key: &[32]u8, chain: &[32]u8) -> *Peer {
+  unsafe {
+    enter()
+    var found: *Peer = nullptr
+    var h = findHost(context, key)
+    if (h != nullptr) {
+      for (var i: usize = 0; i < MAX_CHAINS; i++) {
+        var p = (*h).chains[i]
+        if (p != nullptr && same(&(*p).chain, chain)) {
+          (*p).hold()
+          found = p
+          break
+        }
+      }
+    }
+    leave()
+    return found
+  }
+}
+
+/// Keep a verified chain, in place of the same one from another thread or an
+/// earlier time. The caller keeps its reference.
+pub fn putPeer(context: u64, key: &[32]u8, peer: *Peer) {
+  unsafe {
+    (*peer).hold()
+    enter()
+    var h = hostFor(context, key)
+    var old = peer
+    if (h != nullptr) {
+      var at: usize = 0
+      while (at + 1 < MAX_CHAINS && ((*h).chains[at] == nullptr || !same(&(*(*h).chains[at]).chain, &(*peer).chain))) at++
+      old = (*h).chains[at]
+      for (var i: usize = at; i > 0; i--) (*h).chains[i] = (*h).chains[i - 1]
+      (*h).chains[0] = peer
+    }
+    leave()
+    Peer.release(old)
+  }
+}
+
+/// Drop what is known about a host after a failure that forbids resuming.
+pub fn forget(context: u64, key: &[32]u8) {
+  unsafe {
+    enter()
+    var h = findHost(context, key)
+    if (h != nullptr) empty(h)
     leave()
   }
 }
 
-/// Release every cached context, session and private key.
+/// Release every cached context, chain, session and private key.
 pub fn clear() {
   unsafe {
     enter()
