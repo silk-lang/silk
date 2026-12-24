@@ -13,7 +13,7 @@ Import `Vec`, `ByteBuf`, `HashMap`, `HashSet`, `Id` and `ColumnList` from `std.c
 
 `ColumnList<T>` stores each field of a nonempty Copy struct in a contiguous column. Use plain row structs with public fields. The list reserves one allocation with the same size as an array of rows, including padding. Read a whole row with `get`, update with `set`, or access a column by field name and element type. A mismatched type yields None.
 
-```vel
+```silk
 import std.collections { ColumnList }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }

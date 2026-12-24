@@ -1,17 +1,17 @@
 # WebAssembly
 
-The [working example](../../examples/wasm_bridge/) compiles a freestanding Vel guest, passes strings through its linear memory, resolves deferred operations out of order in Node.js, propagates tracing IDs and generates TypeScript declarations from the linked module.
+The [working example](../../examples/wasm_bridge/) compiles a freestanding Silk guest, passes strings through its linear memory, resolves deferred operations out of order in Node.js, propagates tracing IDs and generates TypeScript declarations from the linked module.
 
 | Import | Runs in | Purpose |
 | --- | --- | --- |
-| [`std.wasm.bridge`](bridge.vel) | Guest and host | Checked positional wire format and result headers |
-| [`std.wasm.codec`](codec.vel) | Guest and host | Reflection-driven positional record codecs |
-| [`std.wasm.handles`](handles.vel) | Guest and host | Generation-checked keys into caller-owned slots |
-| [`std.wasm.async_bridge`](async_bridge.vel) | Guest and host | Deferred completion, cancellation, stream credit and polling |
-| [`std.wasm.trace_bridge`](trace_bridge.vel) | Guest and host | Explicit trace contexts and completed span records |
-| [`std.wasm.memory`](memory.vel) | Freestanding wasm32 guest | Optional linker support for compiler-generated memory operations |
-| [`std.wasm.trace_host`](trace_host.vel) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
-| [`std.wasm.bindgen`](bindgen.vel) | Native host | Generate a TypeScript `GuestExports` interface |
+| [`std.wasm.bridge`](bridge.silk) | Guest and host | Checked positional wire format and result headers |
+| [`std.wasm.codec`](codec.silk) | Guest and host | Reflection-driven positional record codecs |
+| [`std.wasm.handles`](handles.silk) | Guest and host | Generation-checked keys into caller-owned slots |
+| [`std.wasm.async_bridge`](async_bridge.silk) | Guest and host | Deferred completion, cancellation, stream credit and polling |
+| [`std.wasm.trace_bridge`](trace_bridge.silk) | Guest and host | Explicit trace contexts and completed span records |
+| [`std.wasm.memory`](memory.silk) | Freestanding wasm32 guest | Optional linker support for compiler-generated memory operations |
+| [`std.wasm.trace_host`](trace_host.silk) | Native host | Transfer a `std.trace.SpanContext` into the guest and record returned spans |
+| [`std.wasm.bindgen`](bindgen.silk) | Native host | Generate a TypeScript `GuestExports` interface |
 
 The first five modules require no OS services or allocator. The host modules use the regular native library. The APIs adapt the [Silk Wasm bridge](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/wasm) under its [MIT license](../LICENSE-silk).
 
@@ -35,7 +35,7 @@ Use `codec.encodeInto(&value, output)` for the written prefix length and `codec.
 
 Define Copy records with **public fields** and fixed-width numeric types. Reflection walks fields in declaration order without native alignment or padding. Arrays contain consecutive elements with no count. An option adds a one-byte boolean, followed by its value for Some. Other enums use a u32 zero-based declaration index followed by the active payload, regardless of explicit native discriminants. Reordering fields or variants changes the wire contract. Use `u32` for a wasm32 size on both sides to avoid differences in native pointer width.
 
-```vel
+```silk
 import std.wasm.codec
 import std.wasm.bridge { WireError }
 
@@ -69,4 +69,4 @@ Use `trace_host.fromContext` on a W3C span context and call `Context.write` to s
 
 `bindgen.declarations(alloc, wasm)` returns an owned TypeScript declaration buffer. The generator reads a linked core v1 module's type, import, function and export sections, including imported function index offsets. It quotes exported names and maps i64 to `bigint`, other scalar numbers to `number`, and multiple results to tuples. It supports ordinary numeric function signatures, memories, tables and globals. Reference-typed and SIMD function signatures, tags and shared or memory64 imports are unsupported. Limits include 65,536 entries per inspected section, 128 parameters or results per signature, and 16 MiB of output.
 
-Pass a validated module. This is an ABI inspector. It skips code and unrelated sections and cannot recover Vel source names for parameters, signedness or higher-level codecs. Linker-selected exports determine the output. Host code handles instantiation, typed errors, memory ownership and Promise integration explicitly.
+Pass a validated module. This is an ABI inspector. It skips code and unrelated sections and cannot recover Silk source names for parameters, signedness or higher-level codecs. Linker-selected exports determine the output. Host code handles instantiation, typed errors, memory ownership and Promise integration explicitly.

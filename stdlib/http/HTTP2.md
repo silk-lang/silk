@@ -1,12 +1,12 @@
 # HTTP/2 and HPACK
 
-Use [std.http.http2](http2.vel) for HTTP/2 client and server streams. The convenience function `get` handles one GET on a fresh connection. Use `Session` for concurrent streams, uploads, trailers or responses. The caller supplies a transport implementing `Reader` and `Writer`. The module performs no DNS, dialing or TLS setup. HTTP/1.x clients remain separate.
+Use [std.http.http2](http2.silk) for HTTP/2 client and server streams. The convenience function `get` handles one GET on a fresh connection. Use `Session` for concurrent streams, uploads, trailers or responses. The caller supplies a transport implementing `Reader` and `Writer`. The module performs no DNS, dialing or TLS setup. HTTP/1.x clients remain separate.
 
 ## TLS
 
 For HTTPS, verify the host and require ALPN `h2` before sending the connection preface. This example uses the [optional TLS provider](../tls/) and requires OpenSSL 3 with `-lssl -lcrypto`.
 
-```vel
+```silk
 import std.http
 import std.http.http2
 import std.mem.allocator { AllocRef }
@@ -51,7 +51,7 @@ Use one `Session` per transport. Set socket timeouts and establish TLS with ALPN
 
 This example submits a body whenever both send windows have capacity. A successful `sendData` may accept only a prefix. It sets END_STREAM only after accepting the final byte. When blocked, process incoming frames before continuing. The loop returns the final HTTP status, consuming the response and discarding its body. Adapt the event dispatch for a shared connection.
 
-```vel
+```silk
 import std.http.http2 as h2 { Session, Event, Field, Http2Error, Kind, Role, Limits }
 import std.mem.allocator { AllocRef }
 import std.tls { Client }
@@ -85,7 +85,7 @@ fn upload(a: AllocRef, tls: Client, authority: str, body: &[u8]) -> Result<u16, 
 
 Use `Server.acceptWithAlpn` with only `h2` as the offered protocol. This example drains incoming request data and answers each completed stream with 204. Real servers should inspect the authority, method and route at `Kind.Headers`, keep per-request state keyed by `event.stream`, and release that state on cancellation or completion. The HTTP parser does not establish whether the server may serve a particular origin.
 
-```vel
+```silk
 import std.http.http2 as h2 { Session, Event, Field, Http2Error, Kind, Role, Limits }
 import std.mem.allocator { AllocRef }
 import std.tls { Stream }
@@ -106,7 +106,7 @@ fn serve(a: AllocRef, tls: Stream) -> Result<bool, Http2Error> {
 
 `tryReceive(&mut event)` never waits. It returns true with an event, or false once it can do no more without waiting. Only then wait for the socket. It works over a `TcpStream` and over TLS streams, whose handshake can be complete or still to be done after `Client.begin` or `Server.begin`. `tryReceiveView` leaves DATA to `payload()` like `receiveView`. Wait for exactly the directions that `wantsRead()` and `wantsWrite()` name. Ask them again after every call that sends, also one made outside the loop. `wantsRead()` is false while the session holds the peer back and after the end of the input, when the socket would stay readable. The loop sets the deadlines, since no timeouts apply. Calls that send never wait here either. Use `queueShutdown(code)` instead of `shutdown`, and go on until `pending()` is zero and `wantsWrite()` is false. During a TLS handshake output can wait for the socket to become readable.
 
-```vel
+```silk
 import std.http.http2 { Session, Event, Http2Error }
 import std.net { TcpStream }
 import std.os.thread as os { PollFd }
@@ -163,7 +163,7 @@ Exceeding these limits returns `Http2Error.Limit`. A session then sends GOAWAY w
 
 ## HPACK
 
-[std.http.hpack](hpack.vel) implements RFC 7541 field blocks independently of network I/O. Use one `Encoder.new(a, tableBytes)` and one `Decoder.new(a, tableBytes, maxFields, maxBytes)` per connection. Initially HTTP/2 uses 4096 table bytes. Keep these contexts across blocks. `encodeInto` appends to an existing buffer and `decodeInto` reuses an existing `FieldBlock`. `plan` and `emit` are the two halves of `encodeInto`. Apply peer table limits to the encoder with `setMaximum` and acknowledged local table limits to the decoder. Discard the context after any error.
+[std.http.hpack](hpack.silk) implements RFC 7541 field blocks independently of network I/O. Use one `Encoder.new(a, tableBytes)` and one `Decoder.new(a, tableBytes, maxFields, maxBytes)` per connection. Initially HTTP/2 uses 4096 table bytes. Keep these contexts across blocks. `encodeInto` appends to an existing buffer and `decodeInto` reuses an existing `FieldBlock`. `plan` and `emit` are the two halves of `encodeInto`. Apply peer table limits to the encoder with `setMaximum` and acknowledged local table limits to the decoder. Discard the context after any error.
 
 `encode(fields)` returns owned bytes using indexed references and literal strings. The standalone encoder uses raw strings by default. Use `setHuffman(true)` to compress literals when the encoded string is smaller. `Connection` and `writeGet` enable this automatically. Use `setSelective(true)` to index a new value of a name that is already in the dynamic table only once that value repeats. This keeps paths, entity tags and similar values from pushing out useful entries. `Connection` enables it. Set `Field.sensitive` for secrets so the encoder always uses a never-indexed literal with raw strings. `decode(input)` accepts raw and Huffman strings and returns an owned `FieldBlock`. Borrow fields with `get(i)`. Names and values contain wire bytes. Compression alone does not enforce HTTP semantics.
 

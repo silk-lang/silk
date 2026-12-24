@@ -1,12 +1,12 @@
 # Read Git repositories
 
-Use [`std.git.local`](local.vel) for read-only snapshots, [`std.git.objects`](objects.vel) for loose objects and payloads, [`std.git.pack`](pack.vel) for indexed and unindexed packs, and [`std.git.remote`](remote.vel) for Git protocol v2. The common [object ID and reference parser](refs.vel) handles SHA-1 and SHA-256. No Git executable or native Git library is required.
+Use [`std.git.local`](local.silk) for read-only snapshots, [`std.git.objects`](objects.silk) for loose objects and payloads, [`std.git.pack`](pack.silk) for indexed and unindexed packs, and [`std.git.remote`](remote.silk) for Git protocol v2. The common [object ID and reference parser](refs.silk) handles SHA-1 and SHA-256. No Git executable or native Git library is required.
 
 ## Current revision
 
 Run this program in a working tree to print the full commit ID. It exits 2 for an unborn branch and 1 when repository metadata cannot be read.
 
-```vel
+```silk
 import std.git.local { Repository }
 import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
@@ -53,7 +53,7 @@ Provide space for the inflated header and payload. `InflateFailed` covers broken
 
 ## Read packed objects
 
-```vel
+```silk
 import std.git.pack as pack { ObjectId, Limits, PackError }
 import std.git.local { Repository }
 import std.git.objects { Object }
@@ -69,27 +69,27 @@ fn lookup<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, output: &'a mut [u8
 - For a shared clone, use `pack.readWithAlternates(a, &repo, paths, &id, limits, output, temp, delta)`. Supply a slice of trusted objects directories in search order. Only a missing object permits fallback. No paths are taken automatically from `objects/info/alternates` or the environment. Use `pack.readFrom` or `objects.readLooseFrom` with one explicit objects directory in place of a repository.
 - Use separate, nonoverlapping buffers. Size both `output` and `temp` to hold the largest reconstructed object in a chain. Leave room for the canonical header for loose objects. Size `delta` for the largest inflated delta program. Discard all three buffers on error. A returned object borrows only `output`. `Object.fromPayload(kind, data, format)` creates a view over raw object bytes. Call `obj.id()` to compute its canonical object ID.
 - For repeated reads keep `var p = try Pack.open(a, packBytes, indexBytes, format, limits)` alive. The reader borrows the pack bytes and owns its lookup tables. Opening checks pack v2 or v3, index v1 or v2, checksums, fanout, sorted names, offsets and entry headers. For index v2, it checks CRCs and supports 64-bit offsets. Use `p.objectAt(i)` from zero to `p.count()` in index order. `p.offset(&id)` finds the offset. `p.read(&id, output, temp, delta)` validates zlib streams, resolves OFS_DELTA and REF_DELTA entries and checks the object ID at each step. `p.verifyAll(output, temp, delta)` checks all chains.
-- `p.peel(&id, output, temp, delta)` follows up to 128 annotated tags and checks the declared target types. `p.lookup(&id, "src/main.vel", output, temp, delta)` starts at a tag, commit or tree, then returns the final entry's mode and ID. It rejects empty, absolute and dot component paths. It never follows symlinks or crosses into submodules. Only intermediate objects need to be present. Read the leaf separately with `p.read(&entry.object, output, temp, delta)`.
+- `p.peel(&id, output, temp, delta)` follows up to 128 annotated tags and checks the declared target types. `p.lookup(&id, "src/main.silk", output, temp, delta)` starts at a tag, commit or tree, then returns the final entry's mode and ID. It rejects empty, absolute and dot component paths. It never follows symlinks or crosses into submodules. Only intermediate objects need to be present. Read the leaf separately with `p.read(&entry.object, output, temp, delta)`.
 - For an incoming self-contained PACK, call `Pack.scan(a, packBytes, format, limits, output, temp, delta)` to construct lookup tables without a preexisting index. This also handles forward references. `p.encodeIndex(a)` returns a complete v2 index. The module never installs a pack, updates a ref or extracts a tree. Thin packs need external bases and are unsupported.
 - Select `ObjectFormat.Sha1` or `ObjectFormat.Sha256`. The default limit is 1,048,576 entries. Delta depth is capped at 128. The default 1 GiB work budget charges each inflated byte and every reconstructed delta output, including repeated work on shared bases. It applies per call to `read`, `scan`, `peel`, `lookup` or `verifyAll`. Set separate input-size limits for pack and index bytes. Hashing a supplied file reads the entire file. The tables consume memory proportional to the entry count. Trust the source of expected IDs independently of the pack checksums.
 
 ## List remote references
 
-Use [the smart HTTP client](smart_http.vel) below or provide another transport. For a Git smart HTTP service, send the `Git-Protocol: version=2` header on both requests and check HTTP status and response types before decoding.
+Use [the smart HTTP client](smart_http.silk) below or provide another transport. For a Git smart HTTP service, send the `Git-Protocol: version=2` header on both requests and check HTTP status and response types before decoding.
 
 1. Fetch `info/refs?service=git-upload-pack` under the repository URL. Call `remote.capabilities(body)`. The parser also accepts the raw v2 advertisement of a stateless upload-pack service.
 2. Call `remote.lsRefsRequest(a, caps, prefixes)`. Use an empty slice for all references. Servers can return extra names, so apply `refs.matches(name, prefixes)` locally. The request asks for symbolic targets, peeled IDs and unborn references where supported.
 3. POST the resulting bytes to `git-upload-pack` with content type `application/x-git-upload-pack-request`. Pass the decoded response body to `remote.nextRef(body, caps, &mut offset)` starting at zero. Read through `Ok(None)` to verify the terminating flush. Names and targets borrow the response body.
 
-The [packet module](pkt_line.vel) provides lower-level framing. Use [std.git.fetch](fetch.vel) to encode requests and decode replies independently of HTTP.
+The [packet module](pkt_line.silk) provides lower-level framing. Use [std.git.fetch](fetch.silk) to encode requests and decode replies independently of HTTP.
 
-For older servers choose `service.listLegacy(&mut client, protocol)` explicitly. Use `Protocol.V0` or `Protocol.V1` with [`legacy.Refs.advertisement(response.body())`](legacy.vel). For a static repository use `Protocol.Dumb` with `legacy.Refs.dumb(response.body())`. Keep the response alive and call `next()` through `Ok(None)`. The iterator pairs annotated tags with their peeled IDs and reports advertised symbolic HEAD targets. Static listings usually omit HEAD. The client never downgrades after a v2 error.
+For older servers choose `service.listLegacy(&mut client, protocol)` explicitly. Use `Protocol.V0` or `Protocol.V1` with [`legacy.Refs.advertisement(response.body())`](legacy.silk). For a static repository use `Protocol.Dumb` with `legacy.Refs.dumb(response.body())`. Keep the response alive and call `next()` through `Ok(None)`. The iterator pairs annotated tags with their peeled IDs and reports advertised symbolic HEAD targets. Static listings usually omit HEAD. The client never downgrades after a v2 error.
 
 ## Fetch a pack over HTTPS
 
 The following read-only example fetches one commit at the remote HEAD. Link OpenSSL 3 with `-lssl -lcrypto` for HTTPS. A plain HTTP pool works for local test servers.
 
-```vel
+```silk
 import std.git.smart_http { Service }
 import std.git.remote
 import std.git.refs { ObjectId }

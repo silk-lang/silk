@@ -4,13 +4,13 @@
 
 This document covers local and commit-pinned dependencies, `std.build` targets and replayable build requests.
 For scheduling jobs across projects without changing package resolution, see [Workspaces](workspaces.md).
-Vel does not resolve registry packages or version ranges.
-For a runnable project, see [the package example](../examples/packages/app/tasks.vel) and
+Silk does not resolve registry packages or version ranges.
+For a runnable project, see [the package example](../examples/packages/app/tasks.silk) and
 [its commands](../README.md#local-packages).
 
 ## One project, two builds
 
-`vel.toml` registers one source root and the packages this package may use:
+`silk.toml` registers one source root and the packages this package may use:
 
 ```toml
 [package]
@@ -18,32 +18,32 @@ name = "viewer"
 source = "src"
 
 [dependencies]
-json = { path = "../vel-json" }
+json = { path = "../silk-json" }
 fixtures = { path = "../fixtures" }
 ```
 
 The `[package]` table requires `name`. `source` defaults to `src`. Paths are relative to the declaring
-manifest. A dependency path names a directory containing another `vel.toml`, not a directory to
+manifest. A dependency path names a directory containing another `silk.toml`, not a directory to
 search for imports. Package names and dependency aliases must be ASCII identifiers; `std` and `c`
-are reserved aliases. Here `vel-json` is a directory name, not a package name. Its package might
-be named `vel_json` even though the application imports it as `json`.
+are reserved aliases. Here `silk-json` is a directory name, not a package name. Its package might
+be named `silk_json` even though the application imports it as `json`.
 
 Unknown keys are errors. Keep the entry point, artifact kind, compiler options, generated files
-and native inputs in `tasks.vel`. There is no separate test dependency table or exports list.
+and native inputs in `tasks.silk`. There is no separate test dependency table or exports list.
 
-Select dependencies on each `build.TargetSpec` in `tasks.vel`:
+Select dependencies on each `build.TargetSpec` in `tasks.silk`:
 
-```vel
+```silk
 import std.build
 
 fn configure(project: &mut build.Build) -> i32 {
   var runtime: [1]str = { "json" }
   var testing: [2]str = { "json", "fixtures" }
   _ = project.addExe({
-    .name = "viewer", .entry = "src/main.vel", .dependencies = build.only(runtime),
+    .name = "viewer", .entry = "src/main.silk", .dependencies = build.only(runtime),
   })
   _ = project.addTest({
-    .name = "integration", .entry = "src/integration.vel", .dependencies = build.only(testing),
+    .name = "integration", .entry = "src/integration.silk", .dependencies = build.only(testing),
   })
   return 0
 }
@@ -54,22 +54,22 @@ fn main(argc: i32, argv: **u8) -> i32 {
 ```
 
 Resolve relative entries from the project directory, not from `source`. Both relative and absolute
-entries must name a `.vel` file under the declared source root. Below that root, each directory
-name and the filename stem must be an identifier: use `src/tools/viewer.vel`, not
-`src/tools.viewer.vel`. Omit `.root`; a conflicting root is an error.
+entries must name a `.silk` file under the declared source root. Below that root, each directory
+name and the filename stem must be an identifier: use `src/tools/viewer.silk`, not
+`src/tools.viewer.silk`. Omit `.root`; a conflicting root is an error.
 
-`vel build --target viewer` cannot import `fixtures`; `vel test --target integration` can.
+`silk build --target viewer` cannot import `fixtures`; `silk test --target integration` can.
 Neither opens `../fixtures` unless an import actually reaches it.
 
-- **No task file:** the built-in task uses `<source>/main.vel` and names the target after the
-  package. With neither file, the default is `src/main.vel`. Direct-file compilation and `--root`
+- **No task file:** the built-in task uses `<source>/main.silk` and names the target after the
+  package. With neither file, the default is `src/main.silk`. Direct-file compilation and `--root`
   do not opt into manifest resolution.
 - **Target policy:** omitting `.dependencies` makes every declared alias available on demand.
   `build.only(names)` narrows that set. To permit none, declare `none: [0]str = {};` and pass
   `build.only(none)`. An unknown alias in the selection fails at the target; a disabled alias
   fails at its import.
 - **Named tasks:** a callback can return `ctx.submit(spec)` to queue one `build.TargetSpec` for
-  compilation after the task succeeds. For example, `vel task release` in the sample reuses the
+  compilation after the task succeeds. For example, `silk task release` in the sample reuses the
   default target with `.opt = .O2`. An ordinary task that returns an exit code without submitting
   does not trigger a build, even if a previous invocation submitted one.
 
@@ -81,13 +81,13 @@ ID. Branch names, tags and abbreviated IDs are rejected. The optional relative
 
 ```toml
 [dependencies]
-greeting = { git = "https://github.com/silk-lang/vel.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
+greeting = { git = "https://github.com/silk-lang/silk.git", rev = "fd424da4e3b07de9ceec7cbf604e6a9447adf962", path = "examples/packages/salutations" }
 ```
 
 The first active import during a build, run, test or plan uses `git` on `PATH`
 to fetch the exact commit. The server must allow fetching that commit by ID.
-Vel checks the resolved commit, removes Git metadata and atomically publishes
-the source tree at `$VEL_HOME/git/<rev>` (default `~/.vel/git/<rev>`). Concurrent
+Silk checks the resolved commit, removes Git metadata and atomically publishes
+the source tree at `$SILK_HOME/git/<rev>` (default `~/.silk/git/<rev>`). Concurrent
 builds coordinate per commit. Later builds can run offline. Treat the shared
 tree as read-only. To fetch it again, remove the commit directory while no
 build is using it.
@@ -96,33 +96,33 @@ Use HTTPS URLs. Local projects can also use an absolute repository path or
 `file:///` URL. Within a Git checkout, source directories and local path
 dependencies must remain in that checkout. Further Git dependencies must use
 HTTPS and full pins. Git symlinks are materialized as text and submodules are
-not initialized. Imported packages expose the same `lib.vel` interface as
+not initialized. Imported packages expose the same `lib.silk` interface as
 local dependencies. A frozen request records absolute source directories,
 so replay requires those checkouts to remain available.
 
 ### Generated files in named tasks
 
-`b.step(spec, generate)` checks the step cache and runs the generator on a miss during `vel build`,
-`vel run` and `vel test`. During `vel task release` it only records the step. **Submitting a target
+`b.step(spec, generate)` checks the step cache and runs the generator on a miss during `silk build`,
+`silk run` and `silk test`. During `silk task release` it only records the step. **Submitting a target
 does not run its generators.** If the target needs generated files, build them first or explicitly
 call `b.runStep(spec, generate)` on the `build.Build` before submitting.
 
 `runStep` uses the same cache but can also run during unrelated tasks, listing and help. To limit
 it to `release`, use the selected branch of `b.beginTask("release", ...)`, run the step there,
 then get `b.taskContext()` to submit the target and pass the result to `b.finishTask(...)`.
-Neither `step` nor `runStep` runs the generator during `vel plan`.
+Neither `step` nor `runStep` runs the generator during `silk plan`.
 
 ### Sharing generated files
 
 Steps normally use local stamps. For a deterministic step whose only effects
 are writing regular, non-executable files, set `.shared = true` and give it a
-nonempty versioned `.salt`. See [the greeting generator](../examples/tasks_app/tasks.vel).
+nonempty versioned `.salt`. See [the greeting generator](../examples/tasks_app/tasks.silk).
 Include every input in the file list and encode any other influences, such as
 tool versions and configuration, in the salt. Keep steps that observe the
 clock, absolute checkout location or undeclared state local.
 
-After a local miss, Vel looks in `$VEL_HOME/cache/v1/steps` using the step name,
-salt, dependency output hashes, declared paths, input contents and `tasks.vel`.
+After a local miss, Silk looks in `$SILK_HOME/cache/v1/steps` using the step name,
+salt, dependency output hashes, declared paths, input contents and `tasks.silk`.
 Project-relative paths allow reuse across checkouts. A shared hit restores the
 declared outputs, updates the local stamp and reports `hit (shared)` with
 `--trace`. An explicit project `--cache-dir` disables shared step storage.
@@ -131,15 +131,15 @@ declared outputs, updates the local stamp and reports `hit (shared)` with
 
 Resolve the first import segment in the **importing package's** scope. `std` remains reserved;
 `import c` is unchanged. A declared alias stays reserved even when disabled. Other names resolve
-locally under the existing `a/b.vel` or `a/b/mod.vel` rule. Never search a list of roots.
+locally under the existing `a/b.silk` or `a/b/mod.silk` rule. Never search a list of roots.
 Each dependency uses its own manifest. Enabling `json` does not let the application import
 `json`'s dependencies directly.
 
 **One public facade per package.** A dependency alias resolves only to the package's
-`<source>/lib.vel`. Its `pub` declarations and `pub import` re-exports define the entire external
-API. There is no manifest `exports` list. Inside `vel-json`, for example:
+`<source>/lib.silk`. Its `pub` declarations and `pub import` re-exports define the entire external
+API. There is no manifest `exports` list. Inside `silk-json`, for example:
 
-```vel
+```silk
 pub import decoder { Decoder, decode }
 pub import encoder { encode }
 ```
@@ -147,10 +147,10 @@ pub import encoder { encode }
 Consumers write `import json { decode }` or `import json as Json` and call `Json.decode(...)`.
 Reject `import json.decoder` and `import json.lib` at the import without probing the dependency's
 filesystem for submodules. Even a re-exported namespace is a member of the facade, not a new import
-path. Inside `vel-json`, `import decoder` still resolves normally.
+path. Inside `silk-json`, `import decoder` still resolves normally.
 
-Executable-only packages need no `lib.vel`. If a consumer imports a package without a facade,
-report the alias and expected `lib.vel` location. Never fall back to `main.vel` or `mod.vel`.
+Executable-only packages need no `lib.silk`. If a consumer imports a package without a facade,
+report the alias and expected `lib.silk` location. Never fall back to `main.silk` or `mod.silk`.
 
 The compiler identifies a module by **(package name, canonical local module path)**. Within one
 target, reaching the same package by two aliases shares one definition. Reaching two different
@@ -162,7 +162,7 @@ reached packages must be acyclic. See [the module invariants](invariants.md) (`M
 A file can select imports before dependency resolution. In the import header, wrap
 one or more imports in a guard using a literal flag name or the target OS.
 
-```vel
+```silk
 import std.io
 static if (!Build.cfg("withoutDatabase")) {
   import database { Connection }
@@ -195,7 +195,7 @@ by an individual target apply only when compiling that target.
 
 ## From task to compiler
 
-1. **Bootstrap.** Compile only the root `tasks.vel` for the host, with its local helpers and `std`.
+1. **Bootstrap.** Compile only the root `tasks.silk` for the host, with its local helpers and `std`.
    Never run dependency tasks. Keep host bootstrap independent of the target it will describe.
 2. **Select.** The task returns target intent: entry, allowed aliases, artifact, settings and step
    outputs. Keep this internal to the runner. Select the requested target before resolving imports.
@@ -204,15 +204,15 @@ by an individual target apply only when compiling that target.
    Record a versioned `BuildRequest` with the root package ID, entry, normalized settings and a
    table of reached packages, each with its source root and its own alias-to-ID edges. Keep that
    table target-local. Do not serialize tasks or a flattened global import map.
-4. **Compile.** `vel compile request.json` validates and consumes that table without opening a
+4. **Compile.** `silk compile request.json` validates and consumes that table without opening a
    manifest, running tasks or fetching anything. Replay requires the referenced sources and generated
    files. A new import missing from the recorded graph requires a fresh plan, not ambient discovery.
 
 ## Planning, replay and editor analysis
 
-`vel plan --target viewer > request.json` runs project configuration, but not build steps. If a
+`silk plan --target viewer > request.json` runs project configuration, but not build steps. If a
 generated input is missing, build first to materialize it, then plan again. A successful build also
-writes the resolved request to `.vel-cache/requests/request.json` by default.
+writes the resolved request to `.silk-cache/requests/request.json` by default.
 
 With a manifest, the version 2 request contains only the selected target. Its `rootPackage` names
 the starting package. Each entry in `packages` records a `name`, an absolute `source` directory,
@@ -220,7 +220,7 @@ the starting package. Each entry in `packages` records a `name`, an absolute `so
 unreached aliases. Those names prevent a new import from silently resolving to a local module.
 Manifest-free projects retain version 1 requests without a package table.
 
-`vel compile request.json` reads current source contents, not a snapshot. It uses the recorded
+`silk compile request.json` reads current source contents, not a snapshot. It uses the recorded
 paths and bindings even if a manifest changes. Re-plan after moving packages, changing a binding
 or adding an import that needs a new package edge. Rebuild if a generated file needs refreshing.
 

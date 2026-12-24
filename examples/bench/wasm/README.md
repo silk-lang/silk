@@ -1,11 +1,11 @@
 # WebAssembly runtime benchmarks
 
-Run these from the repository root with a self-hosted Vel compiler, a Wasm-capable LLVM installation, `wasm-ld` and Node.js 22 or later.
+Run these from the repository root with a self-hosted Silk compiler, a Wasm-capable LLVM installation, `wasm-ld` and Node.js 22 or later.
 
 ```sh
 p=examples/bench/wasm
 out=build/wasm-bench
-VEL=vel bash "$p/build.sh" "$out"
+SILK=silk bash "$p/build.sh" "$out"
 node "$p/check.mjs" "$out"/{direct,scalar,llvm,full}
 node "$p/check-library.mjs" "$out"/{direct,scalar,llvm,full}
 node "$p/check-mixed.mjs" "$out"/{direct,scalar,llvm,full}

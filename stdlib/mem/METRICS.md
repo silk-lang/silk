@@ -3,7 +3,7 @@
 Wrap the allocator used by the operation you want to measure. Snapshots copy
 the current totals. The wrapper allocates no storage of its own.
 
-```vel
+```silk
 import std.mem.metrics { MeteredAllocator }
 import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }

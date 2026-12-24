@@ -1,22 +1,22 @@
-# Sharing SIMD optimizations in Vel
+# Sharing SIMD optimizations in Silk
 
-The Vel and C direct frontends pass an explicit `SsaTarget` into
+The Silk and C direct frontends pass an explicit `SsaTarget` into
 `ssa_pipeline.prepareWithData`. The Wasm frontend selects scalar or SIMD
 mode in `prepareWasm`. The generic entry point keeps target-specific
 optimizations disabled. LLVM runs its own optimization pipeline.
 
 ## Where to add a transformation
 
-1. Put the loop match and its legality checks in `compiler/src/backend/ssa_idioms.vel`.
+1. Put the loop match and its legality checks in `compiler/src/backend/ssa_idioms.silk`.
    For example, `streamReduction` proves bounds for every input and keeps a
    scalar tail. Use the function's address width for arithmetic and the
    explicit target for instruction availability.
 2. Describe the computation with ordinary SSA instructions when possible.
    For a shared SIMD intrinsic, document the lane and overflow rules in
-   `ssa_function.vel`, check its shape in `ssa_verification.vel`, and update
-   `ssa_text.vel` and `ssa_value_numbering.vel`.
+   `ssa_function.silk`, check its shape in `ssa_verification.silk`, and update
+   `ssa_text.silk` and `ssa_value_numbering.silk`.
 3. Supply the instruction selection in each participating emitter. On
-   AArch64, also list supported operations in `aarch64_frame/types.vel` so
+   AArch64, also list supported operations in `aarch64_frame/types.silk` so
    the allocator and emitter agree about vector registers.
 4. Gate the transformation before mutating the graph. Use a scalar fallback
    when a target lacks a lowering. Preserve feature checks for optional
@@ -43,14 +43,14 @@ remain local to x86-64.
 
 ## Inspect the generated ARM code on Linux
 
-With a rebuilt compiler in `$VEL` and LLVM tools on the path, the following
+With a rebuilt compiler in `$SILK` and LLVM tools on the path, the following
 commands compile the existing native probe without a Mac SDK.
 
 ```sh
 src=examples/bench/x86/guard
-"$VEL" --stdlib stdlib --root "$src" --target aarch64-apple-darwin \
-  --backend=direct -O3 --no-cache -c "$src/probe.vel" -o /tmp/vel-probe.o
-llvm-objdump -d --disassemble-symbols=_dotSigned /tmp/vel-probe.o
+"$SILK" --stdlib stdlib --root "$src" --target aarch64-apple-darwin \
+  --backend=direct -O3 --no-cache -c "$src/probe.silk" -o /tmp/silk-probe.o
+llvm-objdump -d --disassemble-symbols=_dotSigned /tmp/silk-probe.o
 ```
 
 ## Freestanding Wasm imports

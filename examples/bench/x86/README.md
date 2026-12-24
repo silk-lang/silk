@@ -1,9 +1,9 @@
 # Native x86-64 runtime benchmarks
 
-Run from the repository root on x86-64 Linux. The Vel compiler needs LLVM support for the two LLVM variants. Pick an available CPU for `taskset`.
+Run from the repository root on x86-64 Linux. The Silk compiler needs LLVM support for the two LLVM variants. Pick an available CPU for `taskset`.
 
 ```bash
-export VEL=/path/to/vel
+export SILK=/path/to/silk
 export OUT=build/native-bench
 bash examples/bench/x86/build.sh direct
 bash examples/bench/x86/build.sh llvm
@@ -14,7 +14,7 @@ taskset -c 2 python3 examples/bench/x86/measure.py run 31 direct,llvm,full
 To compare two compiler revisions, build another label with the older compiler and put it first in the timing command. Any label except `llvm` or `full` uses Direct.
 
 ```bash
-VEL=/path/to/older/vel bash examples/bench/x86/build.sh base
+SILK=/path/to/older/silk bash examples/bench/x86/build.sh base
 taskset -c 2 python3 examples/bench/x86/measure.py comparison 31 base,direct,llvm,full
 ```
 
@@ -32,11 +32,11 @@ bash examples/bench/x86/check.sh
 bash examples/bench/x86/check.sh -march=x86-64-v3
 ```
 
-The C reference checks 46 Vel functions on multiple input patterns, starting offsets and lengths. It compares strided writes against a reference buffer. For reductions it uses read-only buffers and inaccessible pages to catch writes and reads past the end. This check needs GCC.
+The C reference checks 46 Silk functions on multiple input patterns, starting offsets and lengths. It compares strided writes against a reference buffer. For reductions it uses read-only buffers and inaccessible pages to catch writes and reads past the end. This check needs GCC.
 
-## Mixed Vel and C calls
+## Mixed Silk and C calls
 
-Vel calls a C helper 20 million times, then C calls a Vel export 20 million
+Silk calls a C helper 20 million times, then C calls a Silk export 20 million
 times. By default, each call consumes the previous result. Pass `sum` to
 apply the same helpers to independent inputs and accumulate their results.
 Each run checks both directions against the same reference checksum and
@@ -45,8 +45,8 @@ exits with status zero on success.
 ```bash
 src=examples/bench/x86/interop
 mkdir -p "$OUT"
-"$VEL" --backend=direct -O3 --root "$src" --stdlib stdlib --no-cache \
-  "$src/main.vel" "$src/api.c" -o "$OUT/interop"
+"$SILK" --backend=direct -O3 --root "$src" --stdlib stdlib --no-cache \
+  "$src/main.silk" "$src/api.c" -o "$OUT/interop"
 time "$OUT/interop"
 time "$OUT/interop" sum
 objdump -d --disassemble=v_loop "$OUT/interop"

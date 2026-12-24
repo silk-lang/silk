@@ -2,7 +2,7 @@
 
 Use `std.color` for tagged colors, straight RGBA and linear-light compositing. The module re-exports `std.color.spaces` and `std.color.rgba`. For byte operations on packed pixels, import `std.color.packed` separately.
 
-```vel
+```silk
 import std.color { Color, ColorSpace, Interpolation }
 
 fn borderPixel() -> u32 {

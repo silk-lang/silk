@@ -1,8 +1,8 @@
 # Markdown fragments
 
-`std.markdown` reads a small Markdown dialect and produces UTF-8 HTML fragments. It has no Loom dependency. It adapts the [Vel modules block cursor](https://github.com/silk-lang/vel-modules/tree/34628a3/markdown) and the [Silk Markdown](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/markdown) rendering and heading APIs.
+`std.markdown` reads a small Markdown dialect and produces UTF-8 HTML fragments. It has no Loom dependency. It adapts the [Silk modules block cursor](https://github.com/silk-lang/vel-modules/tree/34628a3/markdown) and the [Silk Markdown](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/markdown) rendering and heading APIs.
 
-```vel
+```silk
 import std.markdown
 import std.io
 import std.mem.allocator { AllocRef }

@@ -1,0 +1,1021 @@
+//! §4.4 Function body and fragment template cache (`BodyCache`).
+//!
+//! Caches compiled per-function [`FragmentTemplate`]s keyed by:
+//! - `declDigest`: digest of the function's own declaration at its ordinal,
+//! - `tokensDigest`: digest of the expanded token spellings of the whole definition,
+//! - `modeHash`: §4.0 language/target/semantic-flag mode hash (warning-option-free),
+//! - `pragmaDigest`: active [`PragmaState`] digest on entry to the body.
+//!
+//! Each entry records every external read made while checking and lowering the body:
+//! - file-scope ordinary identifier lookups (`BodyIdentRead`),
+//! - file-scope tag queries (`BodyTagRead`),
+//! - folded loads from `const` objects with visible initializers (`BodyConstInitRead`),
+//! - optional M6 callee SSA digests considered by the inliner (`BodyCalleeRead`),
+//! - interface signature hashes (`BodyIfaceRead`) for `&dyn`/`&mut dyn` and service calls.
+//!
+//! Exposes exact §4.6 step counters (`bodiesReplayed`, `bodiesRun`, `fragmentsEmitted`) and
+//! `disableCache: bool` for `--differential` parity verification.
+import c.loc { Loc as SourceLoc }
+import lang.diag { DiagCode, StoredDiagnostic, WarnGroup }
+import lang.scope { DeclKind, Linkage, ScopeTable, TagKind }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue, testAlloc }
+
+const NO_BUCKET: u32 = ~0u32
+
+/// Four-part §4.4 lookup key for a cached function body.
+pub struct BodyCacheKey {
+  pub declDigest: ContentHash,
+  pub tokensDigest: ContentHash,
+  pub modeHash: ContentHash,
+  pub pragmaDigest: ContentHash,
+}
+
+/// One file-scope identifier lookup performed while checking/lowering a body (§4.4).
+pub struct BodyIdentRead {
+  pub name: u32,
+  pub found: bool,
+  pub isTypedef: bool,
+  pub declDigest: ContentHash,
+}
+
+/// One file-scope tag query performed while checking/lowering a body (§4.4).
+pub struct BodyTagRead {
+  pub name: u32,
+  pub found: bool,
+  pub kind: TagKind,
+  pub version: u32,
+  pub isComplete: bool,
+  pub contentDigest: ContentHash,
+}
+
+/// One folded load from a `const` file-scope object with a visible initializer (§4.4).
+pub struct BodyConstInitRead {
+  pub name: u32,
+  pub found: bool,
+  pub initDigest: ContentHash,
+}
+
+/// Extensible M6 read record for a callee considered by the inliner (§4.4).
+pub struct BodyCalleeRead {
+  pub calleeName: u32,
+  pub hasDefinition: bool,
+  pub ssaDigest: ContentHash,
+}
+
+/// One interface read recorded for `DynCall`/`DynPack`/`ServiceGet`/`AmbientCall` soundness:
+/// ensures `&dyn`/`&mut dyn` method or receiver changes invalidate cached bodies even when the
+/// interface arrives solely through a typedef or parameter.
+pub owned struct BodyIfaceRead {
+  pub ownerModule: ByteBuf,
+  pub ifaceName: ByteBuf,
+  pub found: bool,
+  pub ifaceHash: ContentHash,
+}
+
+/// One declaration a body uses by its link name: a method has no name of its own at file scope.
+/// `symbol` is [`linkNameHash`] of that name.
+pub struct BodyLinkRead {
+  pub symbol: u64,
+  pub digest: u64,
+}
+
+/// Complete set of external reads recorded while compiling one function body.
+pub owned struct BodyReadSet {
+  _alloc: AllocRef,
+  /// The file-scope ordinal of the body, while its reads are collected.
+  pub ordinal: u32,
+  pub identReads: Vec<BodyIdentRead>,
+  pub tagReads: Vec<BodyTagRead>,
+  pub constInitReads: Vec<BodyConstInitRead>,
+  pub calleeReads: Vec<BodyCalleeRead>,
+  pub ifaceReads: Vec<BodyIfaceRead>,
+  pub linkReads: Vec<BodyLinkRead>,
+}
+
+/// One live `const` object initializer digest entry in a unit's [`BodyReadEnv`].
+pub struct ConstInitBinding {
+  pub name: u32,
+  pub initDigest: ContentHash,
+}
+
+/// One live callee SSA digest entry in a unit's [`BodyReadEnv`] (M6 optimization hook).
+pub struct CalleeSsaBinding {
+  pub calleeName: u32,
+  pub ssaDigest: ContentHash,
+}
+
+/// One live interface hash binding in a unit's [`BodyReadEnv`] (non-circular bridge to
+/// `InterfaceRegistry`).
+pub owned struct IfaceHashBinding {
+  pub ownerModule: ByteBuf,
+  pub ifaceName: ByteBuf,
+  pub ifaceHash: ContentHash,
+}
+
+/// Read-only snapshot of a unit's file-scope environment used to validate cached body entries.
+pub struct BodyReadEnv<'a> {
+  pub scope: &'a ScopeTable,
+  /// The file-scope ordinal of the body the reads belong to.
+  pub ordinal: u32,
+  pub constInits: &'a [ConstInitBinding],
+  pub calleeSsas: &'a [CalleeSsaBinding],
+  pub ifaceHashes: &'a [IfaceHashBinding],
+  pub links: &'a LinkDigests,
+}
+
+/// What a caller has to know of each declaration of a unit that has a link name.
+pub owned struct LinkDigests {
+  digests: HashMap<u64, u64>,
+}
+
+impl LinkDigests {
+  pub fn empty(a: AllocRef) -> LinkDigests { return LinkDigests { .digests = HashMap<u64, u64>.new(a) } }
+
+  /// Adds a declaration. The first of a name stays.
+  pub fn add(self: &mut Self, symbol: u64, digest: u64) -> Result<bool, AllocError> {
+    if let .Some(_) = self.digests.get(&symbol) { return .Ok(false) }
+    _ = try self.digests.insert(symbol, digest)
+    return .Ok(true)
+  }
+
+  /// What a read of `symbol` has to equal, `0` without such a name.
+  pub fn digestOf(self: &Self, symbol: u64) -> u64 {
+    if let .Some(digest) = self.digests.get(&symbol) { return *digest }
+    return 0
+  }
+
+  /// Makes `digest` part of what is known of `symbol`, in any order.
+  pub fn mix(self: &mut Self, symbol: u64, digest: u64) -> Result<bool, AllocError> {
+    const old = self.digestOf(symbol)
+    _ = try self.digests.insert(symbol, old ^ digest)
+    return .Ok(true)
+  }
+
+  pub fn matches(self: &Self, read: BodyLinkRead) -> bool {
+    return self.digestOf(read.symbol) == read.digest
+  }
+}
+
+/// The key of a link name in [`BodyLinkRead`].
+pub fn linkNameHash(name: &[u8]) -> u64 { return ContentHash.of(name).low }
+
+/// Target category of a symbolic relocation inside a [`FragmentTemplate`].
+pub enum TemplateRelocTarget {
+  /// External linkage symbol (resolved by symbol name as-is).
+  ExternalSymbol,
+  /// Internal-linkage file-scope symbol in the instantiating unit ("this unit's `x`").
+  InternalUnitSymbol,
+  /// Function-local data slot owned by this template (static local, string/compound literal, `__func__`).
+  LocalDataSlot,
+  /// Recursive or address-taken reference to this function itself (bound to reconciled symbol name).
+  SelfFunction,
+}
+
+/// One symbolic relocation inside a [`FragmentTemplate`]'s machine code.
+pub owned struct TemplateReloc {
+  pub offset: u32,
+  pub kind: u16,
+  pub addend: i64,
+  pub targetKind: TemplateRelocTarget,
+  /// Symbol name for `ExternalSymbol` / `InternalUnitSymbol` (empty for `LocalDataSlot`/`SelfFunction`).
+  pub symbolName: ByteBuf,
+  /// Index into `FragmentTemplate.localData` when `targetKind == LocalDataSlot`.
+  pub localDataSlot: u32,
+}
+
+/// One pointer relocation inside a [`LocalDataTemplate`].
+pub owned struct LocalDataPointerTemplate {
+  pub offset: u32,
+  pub addend: i64,
+  pub targetKind: TemplateRelocTarget,
+  pub symbolName: ByteBuf,
+  pub localDataSlot: u32,
+}
+
+/// Kind of function-local data object owned by a [`FragmentTemplate`].
+pub enum LocalDataKind {
+  /// Block-scope `static` or `_Thread_local static` object (one distinct instance per TU).
+  StaticLocal,
+  /// String literal backing storage.
+  StringLiteral,
+  /// Block-scope static/const compound literal backing storage.
+  CompoundLiteral,
+  /// C99 `__func__` static const char array.
+  FuncName,
+}
+
+/// Immutable template for one function-local data object (static local, literal, or `__func__`).
+pub owned struct LocalDataTemplate {
+  pub slotId: u32,
+  pub kind: LocalDataKind,
+  /// Stable descriptive stem (e.g., variable name `counter` or `str0`).
+  pub stem: ByteBuf,
+  pub bytes: ByteBuf,
+  pub align: u32,
+  pub isReadOnly: bool,
+  pub isZeroFill: bool,
+  pub isThreadLocal: bool,
+  pub pointers: Vec<LocalDataPointerTemplate>,
+}
+
+/// Debug line-table entry recorded by body-relative token index (§4.4).
+pub struct TemplateDebugRow {
+  pub codeOffset: u32,
+  pub tokenIndex: u32,
+  pub isStatement: bool,
+}
+
+/// Block-scope `extern` declaration fact returned to unit-end reconciliation (§3.2).
+pub struct BlockExternFact {
+  pub name: u32,
+  pub typeDigest: ContentHash,
+  pub linkage: Linkage,
+  pub tokenIndex: u32,
+}
+
+/// Reconciliation facts extracted from a function body for serial unit-end checks (§3.2, §4.4).
+pub owned struct BodyReconcileFacts {
+  pub funcName: ByteBuf,
+  pub isInline: bool,
+  pub hasStaticStorage: bool,
+  /// The body has block-scope `extern` declarations. The end of the unit checks them against those
+  /// of the other bodies, so the body is parsed even if its code comes from the cache.
+  pub hasBlockExterns: bool,
+  pub addressTaken: bool,
+  pub usesModifiableStaticLocal: bool,
+  pub usesInternalLinkageRef: bool,
+  pub blockExternDecls: Vec<BlockExternFact>,
+}
+
+/// Immutable, unit-independent compiled function fragment template stored in [`BodyCacheStore`].
+pub owned struct FragmentTemplate {
+  pub codeBytes: ByteBuf,
+  pub relocs: Vec<TemplateReloc>,
+  pub localData: Vec<LocalDataTemplate>,
+  pub undefinedRefs: Vec<ByteBuf>,
+  pub internalRefs: Vec<ByteBuf>,
+  pub diagnostics: Vec<StoredDiagnostic>,
+  pub debugRows: Vec<TemplateDebugRow>,
+  /// With `-g`: the frame offset of each local declaration's stack slot, in the order of the
+  /// body's local declarations, zero for a local without a slot. Empty without `-g`.
+  pub localPlaces: Vec<i32>,
+  pub reconcileFacts: BodyReconcileFacts,
+  pub templateDigest: ContentHash,
+  pub seenDigest: ContentHash,
+  pub hasSeenDigest: bool,
+}
+
+/// Result of looking up a body in [`BodyCacheStore`].
+pub enum BodyLookupResult {
+  Hit { entryIdx: u32 },
+  Miss,
+}
+
+/// One cached §4.4 body entry.
+pub owned struct BodyCacheEntry {
+  pub key: BodyCacheKey,
+  pub reads: BodyReadSet,
+  pub template: FragmentTemplate,
+  nextInBucket: u32,
+  indexed: bool,
+}
+
+/// Telemetry counters exposed by [`BodyCacheStore`] for `silk --replay` (§4.6).
+pub struct BodyCacheCounters {
+  pub bodiesReplayed: u64,
+  pub bodiesRun: u64,
+  pub fragmentsEmitted: u64,
+}
+
+/// Hash-indexed §4.4 function body and fragment template cache.
+pub owned struct BodyCacheStore {
+  pub disableCache: bool,
+  /// Uncached CLI builds never replay these templates. Keep the replay API
+  /// independent: even a disabled replay cache exposes entries by index.
+  pub discardTemplates: bool,
+  /// Single-pass direct builds only need decoded disk hits until emission of this unit.
+  pub diskOnly: bool,
+  pub bodiesReplayed: u64,
+  pub bodiesRun: u64,
+  pub fragmentsEmitted: u64,
+  entries: Vec<BodyCacheEntry>,
+  buckets: Vec<u32>,
+}
+
+fn sameHash(a: ContentHash, b: ContentHash) -> bool {
+  return a.high == b.high && a.low == b.low
+}
+
+fn sameKey(a: BodyCacheKey, b: BodyCacheKey) -> bool {
+  return sameHash(a.declDigest, b.declDigest)
+  && sameHash(a.tokensDigest, b.tokensDigest)
+  && sameHash(a.modeHash, b.modeHash)
+  && sameHash(a.pragmaDigest, b.pragmaDigest)
+}
+
+fn hashBodyKey(key: BodyCacheKey) -> usize {
+  var h = key.declDigest.high ^ (key.declDigest.low * 0x9E3779B97F4A7C15u64)
+  h = h ^ (key.tokensDigest.high * 0xBF58476D1CE4E5B9u64)
+  h = h ^ (key.tokensDigest.low * 0x94D049BB133111EBu64)
+  h = h ^ (key.modeHash.high * 0x517CC1B727220A95u64)
+  h = h ^ (key.pragmaDigest.low * 0x2545F4914F6CDD1Du64)
+  h = h ^ (h >> 30)
+  return @cast<usize>(h)
+}
+
+fn findConstInit(bindings: &[ConstInitBinding], name: u32) -> Option<ContentHash> {
+  var i: usize = 0
+  while (i < bindings.len) {
+    if (bindings[i].name == name) {
+      return .Some(bindings[i].initDigest)
+    }
+    i = i + 1
+  }
+  return .None
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn findCalleeSsa(bindings: &[CalleeSsaBinding], calleeName: u32) -> Option<ContentHash> {
+  var i: usize = 0
+  while (i < bindings.len) {
+    if (bindings[i].calleeName == calleeName) {
+      return .Some(bindings[i].ssaDigest)
+    }
+    i = i + 1
+  }
+  return .None
+}
+
+fn findIfaceHash(bindings: &[IfaceHashBinding], ownerModule: &[u8], ifaceName: &[u8]) -> Option<ContentHash> {
+  var i: usize = 0
+  while (i < bindings.len) {
+    if (sameBytes(bindings[i].ownerModule.asBytes(), ownerModule)
+      && sameBytes(bindings[i].ifaceName.asBytes(), ifaceName)) {
+      return .Some(bindings[i].ifaceHash)
+    }
+    i = i + 1
+  }
+  return .None
+}
+
+fn validateBodyReads<'a>(reads: &BodyReadSet, env: &BodyReadEnv<'a>) -> bool {
+  const idents = reads.identReads.asSlice()
+  var i: usize = 0
+  while (i < idents.len) {
+    const r = idents[i]
+    match env.scope.peekFileOrdinary(r.name) {
+      .None => {
+        if (r.found) {
+          return false
+        }
+      },
+      .Some(value) => {
+        if (!r.found) {
+          return false
+        }
+        const curIsTypedef = value.kind == DeclKind.Typedef
+        if (curIsTypedef != r.isTypedef || !sameHash(env.scope.digestAt(&value, env.ordinal), r.declDigest)) {
+          return false
+        }
+      },
+    }
+    i = i + 1
+  }
+
+  const tags = reads.tagReads.asSlice()
+  var t: usize = 0
+  while (t < tags.len) {
+    const r = tags[t]
+    match env.scope.peekFileTag(r.name) {
+      .None => {
+        if (r.found) {
+          match env.scope.bodyImportedDigests.get(&r.name) {
+            .Some(digest) => { if (!sameHash(*digest, r.contentDigest)) return false },
+            .None => { return false },
+          }
+        }
+      },
+      .Some(value) => {
+        if (!r.found) {
+          return false
+        }
+        if (value.kind != r.kind
+          || value.version != r.version
+          || value.isComplete != r.isComplete
+          || !sameHash(env.scope.bodyTagDigest(&value), r.contentDigest)) {
+          return false
+        }
+      },
+    }
+    t = t + 1
+  }
+
+  const consts = reads.constInitReads.asSlice()
+  var c: usize = 0
+  while (c < consts.len) {
+    const r = consts[c]
+    match findConstInit(env.constInits, r.name) {
+      .None => {
+        if (r.found) {
+          return false
+        }
+      },
+      .Some(value) => {
+        if (!r.found || !sameHash(value, r.initDigest)) {
+          return false
+        }
+      },
+    }
+    c = c + 1
+  }
+
+  const callees = reads.calleeReads.asSlice()
+  var k: usize = 0
+  while (k < callees.len) {
+    const r = callees[k]
+    match findCalleeSsa(env.calleeSsas, r.calleeName) {
+      .None => {
+        if (r.hasDefinition) {
+          return false
+        }
+      },
+      .Some(value) => {
+        if (!r.hasDefinition || !sameHash(value, r.ssaDigest)) {
+          return false
+        }
+      },
+    }
+    k = k + 1
+  }
+
+  const ifaces = reads.ifaceReads.asSlice()
+  var ii: usize = 0
+  while (ii < ifaces.len) {
+    const r = &ifaces[ii]
+    match findIfaceHash(env.ifaceHashes, r.ownerModule.asBytes(), r.ifaceName.asBytes()) {
+      .None => {
+        if (r.found) {
+          return false
+        }
+      },
+      .Some(value) => {
+        if (!r.found || !sameHash(value, r.ifaceHash)) {
+          return false
+        }
+      },
+    }
+    ii = ii + 1
+  }
+
+  const links = reads.linkReads.asSlice()
+  for (var l = 0usize; l < links.len; l++) { if (!env.links.matches(links[l])) { return false } }
+  return true
+}
+
+fn relocTargetTag(target: TemplateRelocTarget) -> u8 {
+  return match target {
+    TemplateRelocTarget.ExternalSymbol => 1,
+    TemplateRelocTarget.InternalUnitSymbol => 2,
+    TemplateRelocTarget.LocalDataSlot => 3,
+    TemplateRelocTarget.SelfFunction => 4,
+  }
+}
+
+fn localDataKindTag(kind: LocalDataKind) -> u8 {
+  return match kind {
+    LocalDataKind.StaticLocal => 1,
+    LocalDataKind.StringLiteral => 2,
+    LocalDataKind.CompoundLiteral => 3,
+    LocalDataKind.FuncName => 4,
+  }
+}
+
+/// Computes a canonical content digest over a [`FragmentTemplate`]'s code, relocs, local data,
+/// and debug rows.
+pub fn computeTemplateDigest(
+  codeBytes: &[u8],
+  relocs: &[TemplateReloc],
+  localData: &[LocalDataTemplate],
+  debugRows: &[TemplateDebugRow],
+) -> ContentHash {
+  var s = ContentHash.stream()
+  ContentHash.append(&mut s, "c-frag-tpl-v1")
+  ContentHash.appendWord(&mut s, @cast<u64>(codeBytes.len), 8)
+  ContentHash.append(&mut s, codeBytes)
+
+  ContentHash.appendWord(&mut s, @cast<u64>(relocs.len), 4)
+  var i: usize = 0
+  while (i < relocs.len) {
+    const r = &relocs[i]
+    ContentHash.appendWord(&mut s, @cast<u64>(r.offset), 4)
+    ContentHash.appendWord(&mut s, @cast<u64>(r.kind), 2)
+    ContentHash.appendWord(&mut s, @cast<u64>(r.addend), 8)
+    ContentHash.appendByte(&mut s, relocTargetTag(r.targetKind))
+    ContentHash.appendWord(&mut s, @cast<u64>(r.localDataSlot), 4)
+    const sym = r.symbolName.asBytes()
+    ContentHash.appendWord(&mut s, @cast<u64>(sym.len), 4)
+    ContentHash.append(&mut s, sym)
+    i = i + 1
+  }
+
+  ContentHash.appendWord(&mut s, @cast<u64>(localData.len), 4)
+  var d: usize = 0
+  while (d < localData.len) {
+    const ld = &localData[d]
+    ContentHash.appendWord(&mut s, @cast<u64>(ld.slotId), 4)
+    ContentHash.appendByte(&mut s, localDataKindTag(ld.kind))
+    ContentHash.appendWord(&mut s, @cast<u64>(ld.align), 4)
+    ContentHash.appendByte(&mut s, ld.isReadOnly ? 1u8 : 0u8)
+    ContentHash.appendByte(&mut s, ld.isZeroFill ? 1u8 : 0u8)
+    ContentHash.appendByte(&mut s, ld.isThreadLocal ? 1u8 : 0u8)
+    const bytes = ld.bytes.asBytes()
+    ContentHash.appendWord(&mut s, @cast<u64>(bytes.len), 8)
+    ContentHash.append(&mut s, bytes)
+    d = d + 1
+  }
+
+  ContentHash.appendWord(&mut s, @cast<u64>(debugRows.len), 4)
+  var rIdx: usize = 0
+  while (rIdx < debugRows.len) {
+    const row = debugRows[rIdx]
+    ContentHash.appendWord(&mut s, @cast<u64>(row.codeOffset), 4)
+    ContentHash.appendWord(&mut s, @cast<u64>(row.tokenIndex), 4)
+    ContentHash.appendByte(&mut s, row.isStatement ? 1u8 : 0u8)
+    rIdx = rIdx + 1
+  }
+
+  return ContentHash.finish(s)
+}
+
+impl BodyReadSet {
+  pub fn empty(a: AllocRef) -> BodyReadSet {
+    return BodyReadSet {
+      ._alloc = a,
+      .ordinal = 0,
+      .identReads = Vec<BodyIdentRead>.new(a),
+      .tagReads = Vec<BodyTagRead>.new(a),
+      .constInitReads = Vec<BodyConstInitRead>.new(a),
+      .calleeReads = Vec<BodyCalleeRead>.new(a),
+      .ifaceReads = Vec<BodyIfaceRead>.new(a),
+      .linkReads = Vec<BodyLinkRead>.new(a),
+    }
+  }
+
+  /// Alias for [`BodyReadSet.empty`].
+  pub fn new(a: AllocRef) -> BodyReadSet {
+    return BodyReadSet.empty(a)
+  }
+
+  pub fn recordIdent(
+    self: &mut Self,
+    name: u32,
+    found: bool,
+    isTypedef: bool,
+    declDigest: ContentHash,
+  ) -> Result<bool, AllocError> {
+    {
+      const existing = self.identReads.asSlice()
+      var i: usize = 0
+      while (i < existing.len) {
+        if (existing[i].name == name) {
+          return .Ok(true)
+        }
+        i = i + 1
+      }
+    }
+    return self.identReads.push(BodyIdentRead {
+      .name = name,
+      .found = found,
+      .isTypedef = isTypedef,
+      .declDigest = declDigest,
+    })
+  }
+
+  pub fn recordTag(
+    self: &mut Self,
+    name: u32,
+    found: bool,
+    kind: TagKind,
+    version: u32,
+    isComplete: bool,
+    contentDigest: ContentHash,
+  ) -> Result<bool, AllocError> {
+    {
+      const existing = self.tagReads.asSlice()
+      var i: usize = 0
+      while (i < existing.len) {
+        if (existing[i].name == name) {
+          return .Ok(true)
+        }
+        i = i + 1
+      }
+    }
+    return self.tagReads.push(BodyTagRead {
+      .name = name,
+      .found = found,
+      .kind = kind,
+      .version = version,
+      .isComplete = isComplete,
+      .contentDigest = contentDigest,
+    })
+  }
+
+  pub fn recordConstInit(
+    self: &mut Self,
+    name: u32,
+    found: bool,
+    initDigest: ContentHash,
+  ) -> Result<bool, AllocError> {
+    return self.constInitReads.push(BodyConstInitRead {
+      .name = name,
+      .found = found,
+      .initDigest = initDigest,
+    })
+  }
+
+  pub fn recordCallee(
+    self: &mut Self,
+    calleeName: u32,
+    hasDefinition: bool,
+    ssaDigest: ContentHash,
+  ) -> Result<bool, AllocError> {
+    return self.calleeReads.push(BodyCalleeRead {
+      .calleeName = calleeName,
+      .hasDefinition = hasDefinition,
+      .ssaDigest = ssaDigest,
+    })
+  }
+
+  /// Records a deduplicated use of the declaration with link name hash `symbol`.
+  pub fn recordLink(self: &mut Self, symbol: u64, digest: u64) -> Result<bool, AllocError> {
+    const existing = self.linkReads.asSlice()
+    for (var i = 0usize; i < existing.len; i++) { if (existing[i].symbol == symbol) { return .Ok(true) } }
+    return self.linkReads.push(BodyLinkRead { .symbol = symbol, .digest = digest })
+  }
+
+  /// Records a deduplicated interface read (`(ownerModule, ifaceName) -> ifaceHash`) so `&dyn`
+  /// and service call bodies invalidate whenever an interface signature changes.
+  pub fn recordIface(
+    self: &mut Self,
+    ownerModule: &[u8],
+    ifaceName: &[u8],
+    found: bool,
+    ifaceHash: ContentHash,
+  ) -> Result<bool, AllocError> {
+    {
+      const existing = self.ifaceReads.asSlice()
+      var i: usize = 0
+      while (i < existing.len) {
+        if (sameBytes(existing[i].ownerModule.asBytes(), ownerModule)
+          && sameBytes(existing[i].ifaceName.asBytes(), ifaceName)) {
+          return .Ok(true)
+        }
+        i = i + 1
+      }
+    }
+    return self.ifaceReads.push(BodyIfaceRead {
+      .ownerModule = try ByteBuf.fromSlice(self._alloc, ownerModule),
+      .ifaceName = try ByteBuf.fromSlice(self._alloc, ifaceName),
+      .found = found,
+      .ifaceHash = ifaceHash,
+    })
+  }
+}
+
+impl BodyCacheStore {
+  /// Creates an empty §4.4 body cache store. Pass `disableCache = true` for `--differential`.
+  pub fn new(a: AllocRef, disableCache: bool) -> Result<BodyCacheStore, AllocError> {
+    const bucketCount: usize = 256
+    var buckets = try Vec<u32>.withCapacity(a, bucketCount)
+    var i: usize = 0
+    while (i < bucketCount) {
+      _ = try buckets.push(NO_BUCKET)
+      i = i + 1
+    }
+    return .Ok(BodyCacheStore {
+      .disableCache = disableCache,
+      .discardTemplates = false,
+      .diskOnly = false,
+      .bodiesReplayed = 0,
+      .bodiesRun = 0,
+      .fragmentsEmitted = 0,
+      .entries = Vec<BodyCacheEntry>.new(a),
+      .buckets = buckets,
+    })
+  }
+
+  /// Alias for [`BodyCacheStore.new`] matching Stage 0 naming.
+  pub fn make(a: AllocRef, disableCache: bool) -> Result<BodyCacheStore, AllocError> {
+    return BodyCacheStore.new(a, disableCache)
+  }
+
+  /// Replay sessions retain entries between steps. A single-pass CLI worker
+  /// has finished consuming every template from its previous unit.
+  pub fn resetStepCounters(self: &mut Self) {
+    if (self.diskOnly && self.entries.len() > 0) {
+      self.entries.clear()
+      var heads = self.buckets.asMutSlice()
+      for (var i: usize = 0; i < heads.len; i++) { heads[i] = NO_BUCKET }
+    }
+    self.bodiesReplayed = 0
+    self.bodiesRun = 0
+    self.fragmentsEmitted = 0
+  }
+
+  /// Snapshots the current per-step telemetry counters.
+  pub fn counters(self: &Self) -> BodyCacheCounters {
+    return BodyCacheCounters {
+      .bodiesReplayed = self.bodiesReplayed,
+      .bodiesRun = self.bodiesRun,
+      .fragmentsEmitted = self.fragmentsEmitted,
+    }
+  }
+
+  /// Number of immutable body entries stored in this cache.
+  pub fn entryCount(self: &Self) -> usize {
+    return self.entries.len()
+  }
+
+  /// Looks up a valid cached [`FragmentTemplate`] matching `key` and `env`.
+  /// Increments `bodiesReplayed` on hit; on miss (or when `disableCache` is `true`) returns `Miss`.
+  pub fn lookup<'a>(self: &mut Self, key: BodyCacheKey, env: &BodyReadEnv<'a>) -> BodyLookupResult {
+    if (self.disableCache) {
+      return BodyLookupResult.Miss
+    }
+    const bCount = self.buckets.len()
+    if (bCount == 0) {
+      return BodyLookupResult.Miss
+    }
+    const bucketIdx = hashBodyKey(key) & (bCount - 1)
+    const bucketSlice = self.buckets.asSlice()
+    const entrySlice = self.entries.asSlice()
+    var cur = bucketSlice[bucketIdx]
+    while (cur != NO_BUCKET) {
+      const entry = &entrySlice[@cast<usize>(cur)]
+      if (sameKey(entry.key, key) && validateBodyReads(&entry.reads, env)) {
+        self.bodiesReplayed = self.bodiesReplayed + 1
+        return .Hit { .entryIdx = cur }
+      }
+      cur = entry.nextInBucket
+    }
+    return BodyLookupResult.Miss
+  }
+
+  /// Borrows a cached [`FragmentTemplate`] by `entryIdx` returned from [`BodyCacheStore.lookup`]
+  /// or [`BodyCacheStore.recordCompiled`].
+  pub fn templateAt<'a>(self: &'a Self, entryIdx: u32) -> &'a FragmentTemplate {
+    const slice = self.entries.asSlice()
+    return &slice[@cast<usize>(entryIdx)].template
+  }
+
+  /// Borrows the recorded [`BodyReadSet`] of entry `entryIdx`.
+  pub fn readsAt<'a>(self: &'a Self, entryIdx: u32) -> &'a BodyReadSet {
+    const slice = self.entries.asSlice()
+    return &slice[@cast<usize>(entryIdx)].reads
+  }
+
+  /// Returns the [`BodyCacheKey`] of entry `entryIdx`.
+  pub fn keyAt(self: &Self, entryIdx: u32) -> BodyCacheKey {
+    const slice = self.entries.asSlice()
+    return slice[@cast<usize>(entryIdx)].key
+  }
+
+  /// Validates a deserialized [`BodyReadSet`] against the current unit's [`BodyReadEnv`].
+  pub fn validateReads<'a>(reads: &BodyReadSet, env: &BodyReadEnv<'a>) -> bool {
+    return validateBodyReads(reads, env)
+  }
+
+  // Entries outlive individual units and replay steps. Rebuild only the bucket
+  // links, in insertion order, so entry indices and newest-first lookup stay stable.
+  fn growIndex(self: &mut Self) -> Result<bool, AllocError> {
+    var count = self.buckets.len()
+    if (self.entries.len() < count) { return .Ok(false) }
+    try self.buckets.reserve(count)
+    for (var i: usize = 0; i < count; i++) {
+      self.buckets.asMutSlice()[i] = NO_BUCKET
+      try self.buckets.push(NO_BUCKET)
+    }
+    var heads = self.buckets.asMutSlice()
+    var entries = self.entries.asMutSlice()
+    for (var i: usize = 0; i < entries.len; i++) {
+      if (!entries[i].indexed) { continue }
+      var bucket = hashBodyKey(entries[i].key) & (heads.len - 1)
+      entries[i].nextInBucket = heads[bucket]
+      heads[bucket] = @cast<u32>(i)
+    }
+    return .Ok(true)
+  }
+
+  /// Inserts a validated entry loaded from the persistent on-disk cache (`DiskCache`), incrementing
+  /// `bodiesReplayed` without incrementing `bodiesRun`.
+  pub fn insertReplayed(
+    self: &mut Self,
+    key: BodyCacheKey,
+    reads: BodyReadSet,
+    template: FragmentTemplate,
+  ) -> Result<u32, AllocError> {
+    self.bodiesReplayed = self.bodiesReplayed + 1
+    const indexed = !self.diskOnly
+    return self.insert(key, reads, template, indexed)
+  }
+
+  /// Records a freshly compiled body run and stores its immutable [`FragmentTemplate`].
+  ///
+  /// Increments `bodiesRun` and `fragmentsEmitted`. When `disableCache == true`, `lookup` still
+  /// always misses so every body runs fresh.
+  pub fn recordCompiled(
+    self: &mut Self,
+    key: BodyCacheKey,
+    reads: BodyReadSet,
+    template: FragmentTemplate,
+  ) -> Result<u32, AllocError> {
+    self.bodiesRun = self.bodiesRun + 1
+    self.fragmentsEmitted = self.fragmentsEmitted + 1
+    const indexed = !self.disableCache && !self.diskOnly
+    return self.insert(key, reads, template, indexed)
+  }
+
+  fn insert(
+    self: &mut Self,
+    key: BodyCacheKey,
+    reads: BodyReadSet,
+    template: FragmentTemplate,
+    indexed: bool,
+  ) -> Result<u32, AllocError> {
+    const idx = @cast<u32>(self.entries.len())
+    var bucket: usize = 0
+    var head = NO_BUCKET
+    if (indexed) {
+      try self.growIndex()
+      bucket = hashBodyKey(key) & (self.buckets.len() - 1)
+      head = self.buckets.asSlice()[bucket]
+    }
+    _ = try self.entries.push(BodyCacheEntry {
+      .key = key,
+      .reads = reads,
+      .template = template,
+      .nextInBucket = head,
+      .indexed = indexed,
+    })
+    if (indexed) { self.buckets.asMutSlice()[bucket] = idx }
+    return .Ok(idx)
+  }
+}
+
+test "BodyCacheStore lookup hit/miss, read-set invalidation (ident/tag/const/callee/iface), and digest" {
+  var a = testAlloc()
+  var sc = expectOk<ScopeTable, AllocError>(ScopeTable.new(a))
+  const loc0 = SourceLoc { .chunkInstance = 0, .tokenIndex = 0 }
+  const hDecl = ContentHash.of("fn-add-decl")
+  const hTok = ContentHash.of("fn-add-body")
+  const hMode = ContentHash.of("silk-x86_64")
+  const hPrag = ContentHash.of("pragma-default")
+  const hObj = ContentHash.of("obj-k-v1")
+  const hTag = ContentHash.of("tag-point-v1")
+  const hConst = ContentHash.of("const-42")
+  const hCallee = ContentHash.of("callee-ssa-v1")
+  const hIface = ContentHash.of("iface-writer-v1")
+
+  _ = expectOk<u32, AllocError>(
+    sc.declareOrdinary(10, DeclKind.Object, Linkage.External, 1, 1, hObj, loc0, false, true)
+  )
+  const tagId = expectOk<u32, AllocError>(sc.declareTagInCurrentScope(20, TagKind.Struct, 2, loc0))
+  expectTrue(expectOk<bool, AllocError>(sc.completeTag(tagId, 2, hTag, loc0)))
+
+  var key = BodyCacheKey {
+    .declDigest = hDecl,
+    .tokensDigest = hTok,
+    .modeHash = hMode,
+    .pragmaDigest = hPrag,
+  }
+
+  var reads = BodyReadSet.empty(a)
+  _ = expectOk<bool, AllocError>(reads.recordIdent(10, true, false, hObj))
+  _ = expectOk<bool, AllocError>(reads.recordTag(20, true, TagKind.Struct, 2, true, hTag))
+  _ = expectOk<bool, AllocError>(reads.recordConstInit(10, true, hConst))
+  _ = expectOk<bool, AllocError>(reads.recordCallee(30, true, hCallee))
+  _ = expectOk<bool, AllocError>(reads.recordIface("std.io", "Writer", true, hIface))
+  _ = expectOk(reads.recordLink(linkNameHash("used"), 7))
+
+  var code = expectOk<ByteBuf, AllocError>(ByteBuf.fromSlice(a, "code"))
+  var relocs = Vec<TemplateReloc>.new(a)
+  var localData = Vec<LocalDataTemplate>.new(a)
+  var debugRows = Vec<TemplateDebugRow>.new(a)
+  const tplDigest = computeTemplateDigest(code.asBytes(), relocs.asSlice(), localData.asSlice(), debugRows.asSlice())
+
+  var tpl = FragmentTemplate {
+    .codeBytes = code,
+    .relocs = relocs,
+    .localData = localData,
+    .undefinedRefs = Vec<ByteBuf>.new(a),
+    .internalRefs = Vec<ByteBuf>.new(a),
+    .diagnostics = Vec<StoredDiagnostic>.new(a),
+    .debugRows = debugRows,
+    .localPlaces = Vec<i32>.new(a),
+    .reconcileFacts = BodyReconcileFacts {
+      .funcName = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "add")),
+      .isInline = false,
+      .hasStaticStorage = false,
+      .hasBlockExterns = false,
+      .addressTaken = false,
+      .usesModifiableStaticLocal = false,
+      .usesInternalLinkageRef = false,
+      .blockExternDecls = Vec<BlockExternFact>.new(a),
+    },
+    .templateDigest = tplDigest,
+    .seenDigest = ContentHash { .high = 0, .low = 0 },
+    .hasSeenDigest = false,
+  }
+
+  var store = expectOk<BodyCacheStore, AllocError>(BodyCacheStore.new(a, false))
+  var constsArr = Vec<ConstInitBinding>.new(a)
+  _ = expectOk<bool, AllocError>(constsArr.push(ConstInitBinding { .name = 10, .initDigest = hConst }))
+  var calleesArr = Vec<CalleeSsaBinding>.new(a)
+  _ = expectOk<bool, AllocError>(calleesArr.push(CalleeSsaBinding { .calleeName = 30, .ssaDigest = hCallee }))
+  var ifacesArr = Vec<IfaceHashBinding>.new(a)
+  _ = expectOk<bool, AllocError>(ifacesArr.push(IfaceHashBinding {
+    .ownerModule = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "std.io")),
+    .ifaceName = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "Writer")),
+    .ifaceHash = hIface,
+  }))
+
+  var links = LinkDigests.empty(a)
+  _ = expectOk(links.add(linkNameHash("used"), 7))
+  var env = BodyReadEnv {
+    .scope = &sc,
+    .ordinal = ~0u32,
+    .constInits = constsArr.asSlice(),
+    .calleeSsas = calleesArr.asSlice(),
+    .ifaceHashes = ifacesArr.asSlice(),
+    .links = &links,
+  }
+
+  // Initial miss, then compile & insert, then hit
+  match store.lookup(key, &env) {
+    .Hit { entryIdx } => { expectTrue(false) },
+    .Miss => {},
+  }
+  const idx = expectOk<u32, AllocError>(store.recordCompiled(key, reads, tpl))
+  expectEqual<u32>(idx, 0)
+  expectEqual<u64>(store.bodiesRun, 1)
+  expectEqual<u64>(store.fragmentsEmitted, 1)
+
+  match store.lookup(key, &env) {
+    .Hit { entryIdx } => {
+      expectEqual<u32>(entryIdx, 0)
+      expectEqual<u64>(store.templateAt(entryIdx).templateDigest.high, tplDigest.high)
+    },
+    .Miss => { expectTrue(false) },
+  }
+  expectEqual<u64>(store.bodiesReplayed, 1)
+
+  // Interface signature change invalidates cached body
+  var ifacesChanged = Vec<IfaceHashBinding>.new(a)
+  _ = expectOk<bool, AllocError>(ifacesChanged.push(IfaceHashBinding {
+    .ownerModule = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "std.io")),
+    .ifaceName = expectOk<ByteBuf, AllocError>(ByteBuf.fromStr(a, "Writer")),
+    .ifaceHash = ContentHash.of("iface-writer-v2"),
+  }))
+  var envChanged = BodyReadEnv {
+    .scope = &sc,
+    .ordinal = ~0u32,
+    .constInits = constsArr.asSlice(),
+    .calleeSsas = calleesArr.asSlice(),
+    .ifaceHashes = ifacesChanged.asSlice(),
+    .links = &links,
+  }
+  match store.lookup(key, &envChanged) {
+    .Hit { entryIdx } => { expectTrue(false) },
+    .Miss => {},
+  }
+  expectFalse(BodyCacheStore.validateReads(store.readsAt(0), &envChanged))
+
+  // So does a method called by its link name, once it has another signature or is gone
+  var relinked = LinkDigests.empty(a)
+  var envRelinked = env
+  envRelinked.links = &relinked
+  expectFalse(BodyCacheStore.validateReads(store.readsAt(0), &envRelinked))
+  var changed = LinkDigests.empty(a)
+  _ = expectOk(changed.add(linkNameHash("used"), 8))
+  envRelinked.links = &changed
+  expectFalse(BodyCacheStore.validateReads(store.readsAt(0), &envRelinked))
+}

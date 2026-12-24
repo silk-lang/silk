@@ -1,8 +1,8 @@
-# Vel standard library
+# Silk standard library
 
-Import a module by its dotted path. A path such as `std.text.utf8` resolves to [text/utf8.vel](text/utf8.vel). A directory with a `mod.vel` file also has a module at the directory path. Choose specific imports when you only need one codec or protocol.
+Import a module by its dotted path. A path such as `std.text.utf8` resolves to [text/utf8.silk](text/utf8.silk). A directory with a `mod.silk` file also has a module at the directory path. Choose specific imports when you only need one codec or protocol.
 
-```vel
+```silk
 import std.text.utf8
 import std.collections { ByteBuf }
 import std.mem.allocator { AllocRef }
@@ -24,13 +24,13 @@ fn main() -> i32 {
 
 | Task | Start here |
 | --- | --- |
-| Allocate, store and search | [Memory and allocators](mem/), [allocation metrics](mem/METRICS.md), [interning](mem/intern.vel), [collections and sorting](collections/), [key hashing](hash/) |
+| Allocate, store and search | [Memory and allocators](mem/), [allocation metrics](mem/METRICS.md), [interning](mem/intern.silk), [collections and sorting](collections/), [key hashing](hash/) |
 | Calculate and transform | [Numbers](num/), [math](math/), [numeric vectors and CPU features](simd/), [affine geometry](geometry/), [colors](color/) |
 | Process text | [UTF-8, Unicode, segmentation, bidi, patterns and edit distance](text/), [IDNA](text/IDNA.md), [dictionary line breaks](text/DICTIONARY.md), [formatting](fmt/), [Markdown](markdown/) |
 | Read or write documents | [JSON and JSON Schema](json/), [TOML](toml/), [YAML](yaml/), [XML](xml/), [MessagePack](msgpack/), [typed schemas](schema/) |
 | Work with binary data | [Endian, hex, Base64, UUID, PEM and protobuf wire fields](encoding/), [compression and archives](compress/) |
-| Use randomness and cryptography | [OS entropy](random/mod.vel), [seeded generator for simulations](random/seeded.vel), [hashes, HMAC and key derivation](crypto/), [OpenSSL 3 provider](crypto/openssl/) |
-| Connect to a service | [Addresses, DNS and sockets](net/), [URI references](uri/mod.vel), [percent and form encoding](uri/percent.vel), [URLs and international hosts](url/), [HTTP/1.1 and WebSockets](http/), [HTTP/2 and HPACK](http/HTTP2.md), [TLS and HTTPS](tls/) |
+| Use randomness and cryptography | [OS entropy](random/mod.silk), [seeded generator for simulations](random/seeded.silk), [hashes, HMAC and key derivation](crypto/), [OpenSSL 3 provider](crypto/openssl/) |
+| Connect to a service | [Addresses, DNS and sockets](net/), [URI references](uri/mod.silk), [percent and form encoding](uri/percent.silk), [URLs and international hosts](url/), [HTTP/1.1 and WebSockets](http/), [HTTP/2 and HPACK](http/HTTP2.md), [TLS and HTTPS](tls/) |
 | Measure and schedule | [Clocks, civil time and time zones](time/), [benchmark sampling and statistics](bench/), [Chrome and Perfetto traces](trace/), [OTLP](trace/OTLP.md), [logs](log/) |
 | Read, write and run processes | [buffered I/O and transfers](io/), [files and glob scans](fs/), [paths](path/), [environment](env/), [processes](proc/), [signal watches](os/SIGNALS.md), [OS interfaces](os/) |
 | Call a Wasm guest | [Wire codecs, handles, streams and TypeScript](wasm/), [Node example](../examples/wasm_bridge/) |
@@ -51,20 +51,20 @@ fn main() -> i32 {
 From the repository root, point both the import root and the standard library at this tree. The first command works without OpenSSL. The second requires OpenSSL 3 and includes the HTTPS, TLS, authenticated encryption, signature and key agreement tests. The third exercises the optional ICU dictionary tables.
 
 ```sh
-vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/tests.vel
-vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 -lssl -lcrypto stdlib/openssl_tests.vel
-vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/text/word_dictionary_tests.vel
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/tests.silk
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 -lssl -lcrypto stdlib/openssl_tests.silk
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/text/word_dictionary_tests.silk
 ```
 
-Use `--backend=llvm` to change backends and `-O3` for optimized checks. Add new tests to a reachable module under [the core root](tests.vel) or the applicable optional root. Each suite also runs tests in its dependencies. The [Unicode guide](text/) describes the larger conformance runs.
+Use `--backend=llvm` to change backends and `-O3` for optimized checks. Add new tests to a reachable module under [the core root](tests.silk) or the applicable optional root. Each suite also runs tests in its dependencies. The [Unicode guide](text/) describes the larger conformance runs.
 
 The [standalone regression probe](../tools/stdlib/README.md) checks nested results from map insertion and reading at EOF on Linux x86-64.
 
 ## Scope and compatibility
 
-These modules adapt parts of [Silk's library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk) to Vel. See [the Silk license](LICENSE-silk) and the data licenses inside individual modules.
+These modules adapt parts of [the original Silk library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk). See [the Silk license](LICENSE-silk) and the data licenses inside individual modules.
 
 - The network APIs cover blocking TCP and UDP, reusable HTTP/1.1 connections, multiplexed HTTP/2 clients and servers, content decoding, WebSocket sessions and optional OpenSSL 3 streams. The TLS client and server support ALPN and mutual authentication. Use `std.url.international.toAscii` explicitly for Unicode URLs.
 - The format guides document supported subsets, including JSON Schema keywords, YAML syntax, XML constructs, Markdown and archive encoders. Set output limits before decompressing untrusted data.
 - Git support includes worktree and bare reference snapshots, loose and packed objects, index validation and generation, HTTP reference discovery and protocol v2 fetch. npm reads configuration. Package resolution, workspaces and publication remain separate work.
-- Portable vectors use Vel operations. CPU feature queries and packed byte operations are available. Native vectorization depends on the compiler and target. Host-specific APIs focus on Linux and macOS.
+- Portable vectors use Silk operations. CPU feature queries and packed byte operations are available. Native vectorization depends on the compiler and target. Host-specific APIs focus on Linux and macOS.

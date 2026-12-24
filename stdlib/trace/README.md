@@ -2,7 +2,7 @@
 
 Record structured events, timed intervals and numeric counters. Open the exported Chrome Trace Event JSON in Perfetto. The example writes a trace to standard output.
 
-```vel
+```silk
 import std.trace { Recorder, Attribute, SpanContext, Event, EventKind, TraceError }
 import std.time { Instant }
 import std.collections.bytes { ByteBuf }
@@ -14,7 +14,7 @@ fn measure(rec: &mut Recorder) -> Result<bool, TraceError> {
   var start = Instant.now()
   var ctx = try SpanContext.root(true)
   var fields: [2]Attribute = {
-    Attribute.ofStr("source", "main.vel"),
+    Attribute.ofStr("source", "main.silk"),
     Attribute.ofUint("lines", 240),
   }
   var event = Event.new(EventKind.Instant, "compiler", "loaded")
@@ -54,7 +54,7 @@ fn main() -> i32 {
 
 ## Perfetto binary traces
 
-Use `std.trace.perfetto.Recorder.new(a, sequence, limit)` for native TrackEvent protobuf packets. The [runnable example](../../examples/trace/perfetto.vel) writes them to stdout. Redirect stdout to a file ending in `.pftrace` and open it with Perfetto.
+Use `std.trace.perfetto.Recorder.new(a, sequence, limit)` for native TrackEvent protobuf packets. The [runnable example](../../examples/trace/perfetto.silk) writes them to stdout. Redirect stdout to a file ending in `.pftrace` and open it with Perfetto.
 
 - Allocate a nonzero sequence ID for each writer. Call `track(uuid, name, kind)` once for each track, assigning nonzero UUIDs unique across the trace. Pass the returned track to `record`. Give each numeric counter its own `TrackKind.Counter` track and one numeric attribute per sample. The track name identifies the series. Unsigned values above signed 64-bit range use double precision.
 - Use `TrackKind.Events` for instants and complete intervals. Record intervals in timestamp order and use separate tracks for overlapping work. Keep all producers on the same monotonic clock. The output uses relative timing with no wall-clock synchronization.

@@ -22,13 +22,13 @@ def generate(root):
             lines += [f"{public}fn step{i}(x: i32) -> i32 {{", f"  var v = {arg}"]
             lines += ["  v += 1"] * 16
             lines += ["  return v", "}"]
-        (root / f"{module}.vel").write_text("\n".join(lines) + "\n")
+        (root / f"{module}.silk").write_text("\n".join(lines) + "\n")
 
     lines = [f"import {module}" for module in modules]
     lines += ["fn main() -> i32 {", "  var sum: i32 = 0"]
     lines += [f"  sum += {module}.step99(0)" for module in modules]
     lines += ["  return sum - 320000", "}"]
-    (root / "main.vel").write_text("\n".join(lines) + "\n")
+    (root / "main.silk").write_text("\n".join(lines) + "\n")
 
 
 def run_compiler(command, root, resources):
@@ -48,11 +48,11 @@ def run_compiler(command, root, resources):
 
 def measure(compiler, backend, root, resources=False):
     output = root / "app"
-    source = root / "leaf0.vel"
+    source = root / "leaf0.silk"
     command = [
         compiler, "--root", root, "--stdlib", Path(__file__).resolve().parents[1] / "stdlib",
         "--cache-dir", root / "cache", f"--backend={backend}", "-O0",
-        "-o", output, root / "main.vel",
+        "-o", output, root / "main.silk",
     ]
     for phase in ("cold", "unchanged", "leaf edit"):
         if phase == "leaf edit":
@@ -76,7 +76,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.resources and (sys.platform not in ("linux", "darwin") or not hasattr(os, "wait4")):
         parser.error("--resources requires Linux or macOS with wait4")
-    with tempfile.TemporaryDirectory(prefix="vel-400k-") as directory:
+    with tempfile.TemporaryDirectory(prefix="silk-400k-") as directory:
         root = Path(directory)
         generate(root)
         measure(args.compiler.resolve(strict=True), args.backend, root, args.resources)

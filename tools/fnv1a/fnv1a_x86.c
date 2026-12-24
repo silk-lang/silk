@@ -1,4 +1,4 @@
-/* Continues a 64-bit FNV-1a hash over n bytes. Source of the machine code in x86_fnv1a_code.vel;
+/* Continues a 64-bit FNV-1a hash over n bytes. Source of the machine code in x86_fnv1a_code.silk;
    regenerate with tools/fnv1a/generate.py.
 
    The low byte of h evolves on its own: multiplying by the prime modulo 256 multiplies by 0xb3,

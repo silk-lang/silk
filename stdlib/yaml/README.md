@@ -5,7 +5,7 @@ owned `std.json.JsonDoc`. Use the same accessors, entry iterators and JSON
 Schema checks for YAML and JSON. Mapping keys are strings. Duplicate keys are
 rejected after decoding escapes.
 
-```vel
+```silk
 import std.yaml
 import std.mem.allocator { AllocRef }
 
@@ -40,7 +40,7 @@ fn port(a: AllocRef, source: str) -> Option<u64> {
   Unknown and recursive aliases are errors. A mapping key named `<<`
   stays an ordinary key.
 
-```vel
+```silk
 import std.yaml
 import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }
@@ -65,7 +65,7 @@ anchor names and original formatting are discarded. Pass the slice from
 
 Use `Emitter.new(&mut out)` for incremental output without building a tree.
 
-```vel
+```silk
 import std.yaml
 import std.collections.bytes { ByteBuf }
 
@@ -112,7 +112,7 @@ Parse once and retain the document while reading any decoded strings.
 This keeps quoted escapes and multiline text valid even after the original
 source is released.
 
-```vel
+```silk
 import std.schema.yaml
 import std.schema { Schema, builder, build, field }
 import std.mem.allocator { AllocRef }

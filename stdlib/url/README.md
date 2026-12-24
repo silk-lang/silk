@@ -1,10 +1,10 @@
 # URLs
 
-[`std.url.parse`](mod.vel) borrows the components of an ASCII absolute URL. Use [`std.uri.parse`](../uri/mod.vel) for relative references and opaque URIs. Neither changes host spelling. `url.resolve(a, base, reference)` merges paths and removes literal dot segments. An absolute or authority-relative reference can change origin.
+[`std.url.parse`](mod.silk) borrows the components of an ASCII absolute URL. Use [`std.uri.parse`](../uri/mod.silk) for relative references and opaque URIs. Neither changes host spelling. `url.resolve(a, base, reference)` merges paths and removes literal dot segments. An absolute or authority-relative reference can change origin.
 
 ## International domain names
 
-```vel
+```silk
 import std.url.international
 import std.mem.system { SystemAllocator }
 import std.io

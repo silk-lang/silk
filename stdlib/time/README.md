@@ -12,7 +12,7 @@ POSIX rule string, or a fixed offset with a label. A zone borrows the input.
 Keep it alive and unchanged while using the zone or its abbreviations.
 Parsing and lookup need no allocation, host database, or global TZ setting.
 
-```vel
+```silk
 import std.time.zone { Zone, ZoneError }
 import std.time.civil { Date, Timestamp }
 

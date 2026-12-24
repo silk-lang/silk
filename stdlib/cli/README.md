@@ -1,14 +1,14 @@
 # Command lines
 
-Build one `CliSpec<T>` at compile time and use it for parsing, help text and shell completion. See [the typed example](../../examples/cli_app/main.vel) for long options, short names, default values, positional arguments and errors.
+Build one `CliSpec<T>` at compile time and use it for parsing, help text and shell completion. See [the typed example](../../examples/cli_app/main.silk) for long options, short names, default values, positional arguments and errors.
 
 The option names are hashed and the defaults are laid out during compilation. Parsing copies the defaults and spends one lookup per option, whatever the number of options, and it does not allocate. A spec holds up to 256 options. A default that does not parse as the type of its field is a compile error.
 
 ## Option tables
 
-Use `std.cli.table` when a command line does not fit a struct: options that repeat, whose order matters, that take a prefix such as `-Idir`, or that pass through to another tool. The Vel compiler reads its own arguments this way.
+Use `std.cli.table` when a command line does not fit a struct: options that repeat, whose order matters, that take a prefix such as `-Idir`, or that pass through to another tool. The Silk compiler reads its own arguments this way.
 
-```vel
+```silk
 import std.cli.table as cli { Name, Table }
 import std.io
 
@@ -55,7 +55,7 @@ An exact name wins over `name=value`, which wins over the longest prefix. After 
 
 ## Shell completions
 
-```vel
+```silk
 import std.cli
 import std.cli.completion
 import std.mem.system { SystemAllocator }

@@ -2,12 +2,12 @@
  * Start-up code and the part of libc that a small program needs, for x86-64 Linux.
  *
  * The linker uses this file instead of glibc for an executable that asks libc for nothing beyond the
- * functions below. For programs from `vel cc` it adds those in `clib.c`. Such a program has no
+ * functions below. For programs from `silk cc` it adds those in `clib.c`. Such a program has no
  * dynamic linker to run and no libc to initialize.
  * A program that needs anything else, such as threads, `fork`, sockets, or a C library, links with
  * glibc as usual. That is also why nothing here takes a lock: only one thread can exist.
  *
- * `_start`, `__vel_rt_syscall`, and the memory functions `memcpy`, `memmove`, `memset`, `memcmp`,
+ * `_start`, `__silk_rt_syscall`, and the memory functions `memcpy`, `memmove`, `memset`, `memcmp`,
  * `bcmp`, `memchr` and `strlen` are in `memory.s`. After a change to either file, run `build.sh`.
  */
 
@@ -20,7 +20,7 @@ typedef long i64;
 #define HIDDEN __attribute__((visibility("hidden")))
 #define NULL ((void *)0)
 
-HIDDEN i64 __vel_rt_syscall(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 number);
+HIDDEN i64 __silk_rt_syscall(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 number);
 void *memcpy(void *to, const void *from, u64 size);
 void *memmove(void *to, const void *from, u64 size);
 void *memset(void *to, int byte, u64 size);
@@ -46,10 +46,10 @@ enum {
 enum { ENOENT = 2, ENOMEM = 12, EACCES = 13, EEXIST = 17, ENODEV = 19, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ELOOP = 40 };
 
 /* `clib.c` replaces the first two. */
-HIDDEN extern const int __vel_rt_ordinary_pages;
-__attribute__((weak)) const int __vel_rt_ordinary_pages = 0;
-HIDDEN void __vel_rt_exit(int status);
-HIDDEN const char *__vel_rt_program = "";
+HIDDEN extern const int __silk_rt_ordinary_pages;
+__attribute__((weak)) const int __silk_rt_ordinary_pages = 0;
+HIDDEN void __silk_rt_exit(int status);
+HIDDEN const char *__silk_rt_program = "";
 
 /* ---- Errors ---- */
 
@@ -70,16 +70,16 @@ static i64 check(i64 result) {
   return result;
 }
 
-#define CALL0(n) check(__vel_rt_syscall(0, 0, 0, 0, 0, 0, n))
-#define CALL1(n, a) check(__vel_rt_syscall((i64)(a), 0, 0, 0, 0, 0, n))
-#define CALL2(n, a, b) check(__vel_rt_syscall((i64)(a), (i64)(b), 0, 0, 0, 0, n))
-#define CALL3(n, a, b, c) check(__vel_rt_syscall((i64)(a), (i64)(b), (i64)(c), 0, 0, 0, n))
-#define CALL4(n, a, b, c, d) check(__vel_rt_syscall((i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0, n))
+#define CALL0(n) check(__silk_rt_syscall(0, 0, 0, 0, 0, 0, n))
+#define CALL1(n, a) check(__silk_rt_syscall((i64)(a), 0, 0, 0, 0, 0, n))
+#define CALL2(n, a, b) check(__silk_rt_syscall((i64)(a), (i64)(b), 0, 0, 0, 0, n))
+#define CALL3(n, a, b, c) check(__silk_rt_syscall((i64)(a), (i64)(b), (i64)(c), 0, 0, 0, n))
+#define CALL4(n, a, b, c, d) check(__silk_rt_syscall((i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0, n))
 
 /* ---- Process ---- */
 
 void _exit(int status) {
-  for (;;) { __vel_rt_syscall(status, 0, 0, 0, 0, 0, SYS_exit_group); }
+  for (;;) { __silk_rt_syscall(status, 0, 0, 0, 0, 0, SYS_exit_group); }
 }
 
 void abort(void) {
@@ -87,15 +87,15 @@ void abort(void) {
   const int number = 6;
   u64 mask = 1ul << (number - 1);
   u64 standard[4] = {0, 0, 0, 0};
-  const i64 process = __vel_rt_syscall(0, 0, 0, 0, 0, 0, SYS_getpid);
-  const i64 thread = __vel_rt_syscall(0, 0, 0, 0, 0, 0, SYS_gettid);
-  __vel_rt_syscall(number, (i64)standard, 0, 8, 0, 0, SYS_rt_sigaction);
-  __vel_rt_syscall(1, (i64)&mask, 0, 8, 0, 0, SYS_rt_sigprocmask);
-  __vel_rt_syscall(process, thread, number, 0, 0, 0, SYS_tgkill);
+  const i64 process = __silk_rt_syscall(0, 0, 0, 0, 0, 0, SYS_getpid);
+  const i64 thread = __silk_rt_syscall(0, 0, 0, 0, 0, 0, SYS_gettid);
+  __silk_rt_syscall(number, (i64)standard, 0, 8, 0, 0, SYS_rt_sigaction);
+  __silk_rt_syscall(1, (i64)&mask, 0, 8, 0, 0, SYS_rt_sigprocmask);
+  __silk_rt_syscall(process, thread, number, 0, 0, 0, SYS_tgkill);
   _exit(127);
 }
 
-__attribute__((weak)) void __vel_rt_exit(int status) { _exit(status); }
+__attribute__((weak)) void __silk_rt_exit(int status) { _exit(status); }
 
 int getpid(void) { return (int)CALL0(SYS_getpid); }
 u32 getuid(void) { return (u32)CALL0(SYS_getuid); }
@@ -158,7 +158,7 @@ static u8 *heapFresh;  /* memory from here on has never been written */
 #define TAIL(c, size) (*(u64 *)((u8 *)(c) + (size) - 8))
 
 static void complain(const char *text) {
-  __vel_rt_syscall(2, (i64)text, (i64)strlen(text), 0, 0, 0, SYS_write);
+  __silk_rt_syscall(2, (i64)text, (i64)strlen(text), 0, 0, 0, SYS_write);
   abort();
 }
 
@@ -211,7 +211,7 @@ static void release(Chunk *c, u64 size) {
     /* A block that grew this large where it was. Its memory goes back as that of a mapping does. */
     const u64 from = ((u64)c + sizeof(Chunk) + PAGE - 1) & ~(PAGE - 1);
     const u64 to = ((u64)c + size - 8) & ~(PAGE - 1);
-    __vel_rt_syscall((i64)from, (i64)(to - from), 4, 0, 0, 0, SYS_madvise);
+    __silk_rt_syscall((i64)from, (i64)(to - from), 4, 0, 0, 0, SYS_madvise);
   }
   if (!before) {
     const u64 length = *(u64 *)((u8 *)c - 8);
@@ -255,11 +255,11 @@ static void flushSmall(void) {
 
 /* Ask for huge pages. They save most of the kernel's work for a page at its first touch. */
 static void useHugePages(u64 from, u64 to) {
-  if (!__vel_rt_ordinary_pages) { __vel_rt_syscall((i64)from, (i64)(to - from), 14, 0, 0, 0, SYS_madvise); }
+  if (!__silk_rt_ordinary_pages) { __silk_rt_syscall((i64)from, (i64)(to - from), 14, 0, 0, 0, SYS_madvise); }
 }
 
 static i64 map(u64 size) {
-  return __vel_rt_syscall(0, (i64)size, 3, 0x22, -1, 0, SYS_mmap);
+  return __silk_rt_syscall(0, (i64)size, 3, 0x22, -1, 0, SYS_mmap);
 }
 
 /* Make `top` larger than `size`, with about `more` bytes to spare. */
@@ -273,11 +273,11 @@ static int extendBy(u64 size, u64 more) {
        Memory is still only taken when touched, so a small program stays small. */
     const u64 lead = 260ul << 10;
     u64 huge;
-    at = (u64)__vel_rt_syscall(0, 0, 0, 0, 0, 0, SYS_brk);
+    at = (u64)__silk_rt_syscall(0, 0, 0, 0, 0, 0, SYS_brk);
     huge = (at + lead + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
     at = huge - lead;
     end = (at + wanted + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
-    if ((u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
+    if ((u64)__silk_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
       useHugePages(huge, end);
       heapEnd = (u8 *)end;
       heapFresh = (u8 *)at;
@@ -287,7 +287,7 @@ static int extendBy(u64 size, u64 more) {
     }
   } else if ((u8 *)top + topSize + 8 == heapEnd) {
     end = ((u64)heapEnd + wanted + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
-    if ((u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
+    if ((u64)__silk_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
       useHugePages((u64)heapEnd, end);
       topSize += end - (u64)heapEnd;
       heapEnd = (u8 *)end;
@@ -507,7 +507,7 @@ static void trim(void) {
   /* Keep one step of growth, and return the rest once it is at least as large. */
   const u64 end = ((u64)top + GROWTH + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
   if ((u8 *)top + topSize + 8 == heapEnd && end < (u64)heapEnd
-      && (u64)__vel_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
+      && (u64)__silk_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
     topSize -= (u64)heapEnd - end;
     heapEnd = (u8 *)end;
     if (heapFresh > heapEnd) { heapFresh = heapEnd; }
@@ -526,7 +526,7 @@ void free(void *data) {
   if (head & MAPPED) {
     const u64 at = ((u64)c - 8) & ~(PAGE - 1);
     const int error = lastError;
-    __vel_rt_syscall((i64)at, (i64)((u64)c + 8 + size - at), 0, 0, 0, 0, SYS_munmap);
+    __silk_rt_syscall((i64)at, (i64)((u64)c + 8 + size - at), 0, 0, 0, 0, SYS_munmap);
     lastError = error;
     return;
   }
@@ -589,7 +589,7 @@ void *realloc(void *data, u64 wanted) {
     const u64 lead = (u64)c - at;
     const u64 length = (lead + size + PAGE - 1) & ~(PAGE - 1);
     if (size >= MAP_LIMIT / 2) {
-      const i64 to = __vel_rt_syscall((i64)at, (i64)(lead + 8 + have), (i64)length, 1, 0, 0, SYS_mremap);
+      const i64 to = __silk_rt_syscall((i64)at, (i64)(lead + 8 + have), (i64)length, 1, 0, 0, SYS_mremap);
       if (to < 0 && to >= -4095) {
         lastError = ENOMEM;
         return NULL;
@@ -659,7 +659,7 @@ static void *aligned(u64 alignment, u64 size) {
     if (at != data) {
       const u64 start = (u64)c - 8;
       const u64 kept = ((u64)at - 16) & ~(PAGE - 1);
-      if (kept != start) { __vel_rt_syscall((i64)start, (i64)(kept - start), 0, 0, 0, 0, SYS_munmap); }
+      if (kept != start) { __silk_rt_syscall((i64)start, (i64)(kept - start), 0, 0, 0, 0, SYS_munmap); }
       CHUNK(at)->head = (have - (u64)(at - data)) | USED | MAPPED;
     }
     return at;
@@ -713,7 +713,7 @@ void *sbrk(i64 change) {
 }
 
 void *mmap(void *at, u64 size, int protection, int flags, int fd, i64 offset) {
-  return (void *)check(__vel_rt_syscall((i64)at, (i64)size, protection, flags, fd, offset, SYS_mmap));
+  return (void *)check(__silk_rt_syscall((i64)at, (i64)size, protection, flags, fd, offset, SYS_mmap));
 }
 
 int munmap(void *at, u64 size) { return (int)CALL2(SYS_munmap, at, size); }
@@ -757,7 +757,7 @@ int renameat(int fromDir, const char *from, int toDir, const char *to) {
 }
 
 int linkat(int fromDir, const char *from, int toDir, const char *to, int flags) {
-  return (int)check(__vel_rt_syscall(fromDir, (i64)from, toDir, (i64)to, flags, 0, SYS_linkat));
+  return (int)check(__silk_rt_syscall(fromDir, (i64)from, toDir, (i64)to, flags, 0, SYS_linkat));
 }
 
 int symlinkat(const char *target, int dir, const char *path) {
@@ -775,7 +775,7 @@ int utimensat(int dir, const char *path, const void *times, int flags) {
 }
 
 int futimens(int fd, const void *times) {
-  return (int)check(__vel_rt_syscall(fd, 0, (i64)times, 0, 0, 0, SYS_utimensat));
+  return (int)check(__silk_rt_syscall(fd, 0, (i64)times, 0, 0, 0, SYS_utimensat));
 }
 
 /* These two take their last argument in the same register as a variadic function would. */
@@ -833,7 +833,7 @@ Dir *opendir(const char *path) {
 void *readdir(Dir *dir) {
   u8 *entry;
   if (dir->at >= dir->end) {
-    const i64 count = __vel_rt_syscall(dir->fd, (i64)dir->data, sizeof(dir->data), 0, 0, 0, SYS_getdents64);
+    const i64 count = __silk_rt_syscall(dir->fd, (i64)dir->data, sizeof(dir->data), 0, 0, 0, SYS_getdents64);
     if (count <= 0) {
       /* A directory that was removed while open has no more entries. */
       if (count < 0 && count != -ENOENT) { lastError = (int)-count; }
@@ -865,7 +865,7 @@ typedef struct Stat {
 
 static int isTerminalAt(const char *path, const Stat *terminal) {
   Stat each;
-  return __vel_rt_syscall((i64)path, (i64)&each, 0, 0, 0, 0, SYS_stat) >= 0 && (each.mode & 0170000) == 0020000
+  return __silk_rt_syscall((i64)path, (i64)&each, 0, 0, 0, 0, SYS_stat) >= 0 && (each.mode & 0170000) == 0020000
     && each.device == terminal->device && each.file == terminal->file && each.special == terminal->special;
 }
 
@@ -889,7 +889,7 @@ char *ttyname(int fd) {
   } while (number != 0);
   while (count != 0) { link[at++] = digits[--count]; }
   link[at] = 0;
-  size = __vel_rt_syscall((i64)link, (i64)name, sizeof(name) - 1, 0, 0, 0, SYS_readlink);
+  size = __silk_rt_syscall((i64)link, (i64)name, sizeof(name) - 1, 0, 0, 0, SYS_readlink);
   if (size > 0) {
     name[size] = 0;
     if (name[0] == '/' && isTerminalAt(name, &terminal)) { return name; }
@@ -923,7 +923,7 @@ static char *longDirectory(char **block) {
   u64 room = 16384;
   char *path = malloc(room);
   u64 at = room - 1;
-  int fd = (int)check(__vel_rt_syscall((i64)".", 010000000 | 0200000 | 02000000, 0, 0, 0, 0, SYS_open));
+  int fd = (int)check(__silk_rt_syscall((i64)".", 010000000 | 0200000 | 02000000, 0, 0, 0, 0, SYS_open));
   *block = NULL;
   if (path == NULL || fd < 0 || CALL2(SYS_stat, "/", &root) < 0 || CALL2(SYS_fstat, fd, &here) < 0) { goto bad; }
   path[at] = 0;
@@ -948,7 +948,7 @@ static char *longDirectory(char **block) {
       Stat each;
       if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) { continue; }
       /* The number in the entry can be another one, as for a directory with a mount on it. */
-      if (__vel_rt_syscall(fd, (i64)name, (i64)&each, 0x100, 0, 0, SYS_newfstatat) < 0) { continue; }
+      if (__silk_rt_syscall(fd, (i64)name, (i64)&each, 0x100, 0, 0, SYS_newfstatat) < 0) { continue; }
       if (each.device != here.device || each.file != here.file) { continue; }
       length = strlen(name);
       if (at < length + 1) {
@@ -995,7 +995,7 @@ char *getcwd(char *out, u64 size) {
     lastError = EINVAL;
     return NULL;
   }
-  length = __vel_rt_syscall((i64)path, sizeof(path), 0, 0, 0, 0, SYS_getcwd);
+  length = __silk_rt_syscall((i64)path, sizeof(path), 0, 0, 0, 0, SYS_getcwd);
   if (length == -ENAMETOOLONG) {
     from = longDirectory(&block);
     if (from == NULL) { return NULL; }
@@ -1034,7 +1034,7 @@ char *mkdtemp(char *pattern) {
     int i;
     if (CALL3(SYS_getrandom, random, 6, 0) != 6) { break; }
     for (i = 0; i < 6; i++) { pattern[length - 6 + (u64)i] = letters[random[i] % 62]; }
-    result = __vel_rt_syscall((i64)pattern, 0700, 0, 0, 0, 0, SYS_mkdir);
+    result = __silk_rt_syscall((i64)pattern, 0700, 0, 0, 0, 0, SYS_mkdir);
     if (result == 0) { return pattern; }
     if (result != -EEXIST) {
       lastError = (int)-result;
@@ -1113,7 +1113,7 @@ char *realpath(const char *path, char *out) {
     memcpy(done + size + 1, rest + start, count);
     size += 1 + count;
     done[size] = 0;
-    linked = __vel_rt_syscall((i64)done, (i64)target, sizeof(target), 0, 0, 0, SYS_readlink);
+    linked = __silk_rt_syscall((i64)done, (i64)target, sizeof(target), 0, 0, 0, SYS_readlink);
     if (linked == -EINVAL) { /* it exists, and is no link */
       if (needsDirectory(rest + at)) {
         Stat found;
@@ -1333,7 +1333,7 @@ static u64 kernelImage;                      /* the library that the kernel maps
 static int (*kernelClock)(int clock, void *out);
 
 static int slowClock(int clock, void *out) {
-  return (int)__vel_rt_syscall(clock, (i64)out, 0, 0, 0, 0, SYS_clock_gettime);
+  return (int)__silk_rt_syscall(clock, (i64)out, 0, 0, 0, 0, SYS_clock_gettime);
 }
 
 /* Reading the clock through the kernel's library avoids a system call. */
@@ -1382,7 +1382,7 @@ HIDDEN extern Initializer *__init_array_end[];
 /* `stack` has the argument count, the arguments, the environment and the auxiliary vector. Until the
    relocations are applied, this must not touch any other data, since even its address may be read
    from a table that needs relocating. */
-HIDDEN void __vel_rt_start(i64 *stack) {
+HIDDEN void __silk_rt_start(i64 *stack) {
   const int argc = (int)stack[0];
   char **argv = (char **)(stack + 1);
   char **envp = argv + argc + 1;
@@ -1423,11 +1423,11 @@ HIDDEN void __vel_rt_start(i64 *stack) {
       /* Data that is constant once relocated comes after the dynamic section in the table. */
       const u64 from = (base + headers[i].address) & ~(PAGE - 1);
       const u64 to = (base + headers[i].address + headers[i].memorySize) & ~(PAGE - 1);
-      if (to > from) { __vel_rt_syscall((i64)from, (i64)(to - from), 1, 0, 0, 0, SYS_mprotect); }
+      if (to > from) { __silk_rt_syscall((i64)from, (i64)(to - from), 1, 0, 0, 0, SYS_mprotect); }
     }
   }
   environ = envp;
-  if (argc > 0) { __vel_rt_program = argv[0]; }
+  if (argc > 0) { __silk_rt_program = argv[0]; }
   kernelImage = image;
   {
     /* Thread-local data ends at the thread pointer, which holds its own address. Objects from other
@@ -1448,9 +1448,9 @@ HIDDEN void __vel_rt_start(i64 *stack) {
     self[0] = (u64)self;
     self[2] = (u64)self;
     if (random != 0) { self[5] = *(const u64 *)random & ~0xfful; }
-    __vel_rt_syscall(0x1002, (i64)self, 0, 0, 0, 0, SYS_arch_prctl);
+    __silk_rt_syscall(0x1002, (i64)self, 0, 0, 0, 0, SYS_arch_prctl);
   }
   for (each = __init_array_start; each < __init_array_end; each++) { (*each)(argc, argv, envp); }
-  __vel_rt_exit(main(argc, argv, envp));
+  __silk_rt_exit(main(argc, argv, envp));
   __builtin_unreachable();
 }

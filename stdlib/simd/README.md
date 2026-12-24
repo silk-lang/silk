@@ -1,16 +1,16 @@
 # Fixed-width vectors and byte scanning
 
-Use [`std.simd.bytes`](bytes.vel) to search slices. `findByte` and `findEither`
+Use [`std.simd.bytes`](bytes.silk) to search slices. `findByte` and `findEither`
 take a starting offset and return an absolute index or `None`. The module also
 provides `rfindByte`, `countByte`, `firstNonAscii` and `commonPrefix`.
-[Source scanners](../text/scan.vel) use the same packed byte predicates.
+[Source scanners](../text/scan.silk) use the same packed byte predicates.
 
 Use `std.simd.Vector<T, W>` for arithmetic on fixed-size groups. `T` is an
 8-, 16-, 32- or 64-bit integer, `f32` or `f64`. The width marker `W` is
 `u128` for 16 bytes or `u256` for 32 bytes. For example, a 128-bit vector
 holds four 32-bit integers.
 
-```vel
+```silk
 import std.simd { Vector }
 import std.simd.bytes
 
@@ -35,7 +35,7 @@ fn main() -> i32 {
   before access. `get` and `set` check individual indices. The `data` field
   holds the lanes in memory order. `shuffle` takes one index per output lane
   into the concatenation of two vectors.
-- Comparisons produce a [`Mask`](mask.vel). Bit zero corresponds to lane zero.
+- Comparisons produce a [`Mask`](mask.silk). Bit zero corresponds to lane zero.
   Use `any`, `all`, `count`, `first`, `last` or iterate using `popFirst`.
 - Integer addition, subtraction, multiplication and sums wrap at the lane
   width. Use `saturatingAdd` and `saturatingSubtract` for clamping. Shifts
@@ -50,23 +50,23 @@ fn main() -> i32 {
 
 ## Hardware and portability
 
-[`U8x16` and `U8x32`](mod.vel) process eight byte lanes per 64-bit word.
+[`U8x16` and `U8x32`](mod.silk) process eight byte lanes per 64-bit word.
 They provide packed comparisons, selection, wrapping and saturating addition
 and subtraction, high-bit masks, ASCII identifier and whitespace classification.
 On Linux, `findByte` delegates searches of at least 16 bytes to libc's
 `memchr`. Other searches use bounded word loads and scalar tails.
 
-[`CpuFeatures.detect()`](cpu.vel) queries process capabilities using glibc's
+[`CpuFeatures.detect()`](cpu.silk) queries process capabilities using glibc's
 active x86-64 features when available, Linux AArch64 auxiliary vectors or
 macOS arm64 system properties. Call once outside hot loops. Use `has(.Avx2)`
 or `has(.Neon)` to choose a kernel and keep a portable fallback.
 `baseline()` describes conservative architecture defaults. `byteWidth()`
 returns the widest detected packed-byte arithmetic width or zero if unknown.
 
-Vel currently exposes no general vector intrinsics or per-function CPU targets.
-The [numeric implementation](vector.vel) uses fixed-length loops. Optimized LLVM
+Silk currently exposes no general vector intrinsics or per-function CPU targets.
+The [numeric implementation](vector.silk) uses fixed-length loops. Optimized LLVM
 can emit native SIMD for these loops. Generated instructions depend on the
 target, backend and operation. All APIs also work with scalar code.
 
-Adapted from [Silk SIMD](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/simd)
+Adapted from [the original Silk SIMD](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/simd)
 under the [Silk license](../LICENSE-silk).

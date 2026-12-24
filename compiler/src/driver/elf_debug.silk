@@ -1,0 +1,414 @@
+//! DWARF v4 `.debug_line` builder for Linux x86-64 ELF64 executables and shared libraries
+//! (`driver.elf_debug`).
+//!
+//! # When to use
+//! Call [`DebugLineMap.addFile`] and [`DebugLineMap.addSymbol`] in the driver from emission
+//! source locations, then pass the [`DebugLineMap`] into `driver.elf_link` so `--debug true`
+//! binaries carry a valid DWARF v4 `.debug_line` section readable by `gdb`, `lldb`,
+//! `llvm-dwarfdump`, `llvm-symbolizer`, and `perf`.
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian {
+  appendU16Le,
+  appendU32Le,
+  appendU64Le,
+  readU16Le,
+  readU32Le,
+  readU64Le,
+  writeU32Le,
+}
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectOk,
+  expectTrue,
+  testAlloc,
+}
+
+const PLACE_COLUMN_MASK: u64 = 16777215u64
+
+fn absolutePlace(origin: u64, relative: u64) -> u64 {
+  if (relative == 0u64 || origin == 0u64) {
+    return relative
+  }
+  const line = (origin >> 24) + (relative >> 24) - 1u64
+  var column = relative & PLACE_COLUMN_MASK
+  if ((relative >> 24) == 1u64 && column != 0u64) {
+    column = (origin & PLACE_COLUMN_MASK) + column - 1u64
+    if (column > PLACE_COLUMN_MASK) {
+      column = 0u64
+    }
+  }
+  return (line << 24) | column
+}
+
+/// Maps emitted function symbols to their 1-based DWARF file index and declaration origin.
+pub owned struct DebugLineMap {
+  _alloc: AllocRef,
+  files: Vec<ByteBuf>,
+  symbols: Vec<ByteBuf>,
+  fileIndices: Vec<usize>,
+  origins: Vec<u64>,
+  index: InternIndex,
+}
+
+/// One emitted function's address range and `(codeOffset, relativePlace)` pairs for `.debug_line`.
+pub owned struct FunctionLineSpan {
+  /// Virtual address of the function's machine code body.
+  pub vaddr: u64,
+  /// Byte length of the function's machine code body.
+  pub codeSize: u64,
+  /// 1-based file index into `DebugLineMap.filePaths`.
+  pub fileIndex: usize,
+  /// Packed declaration origin `(line << 24) | column` for `absolutePlace`.
+  pub origin: u64,
+  /// Flat pairs `[codeOffset0, relPlace0, codeOffset1, relPlace1, ...]`.
+  pub locations: Vec<u64>,
+}
+
+/// Resolved `(fileIndex, origin)` lookup result for one symbol.
+pub struct SymbolSource {
+  /// 1-based file index into `DebugLineMap.filePaths` (0 if unknown).
+  pub fileIndex: usize,
+  /// Packed declaration origin `(line << 24) | column`.
+  pub origin: u64,
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn writeUleb128(out: &mut ByteBuf, value: u64) -> Result<bool, AllocError> {
+  var v = value
+  while (true) {
+    var b = @cast<u8>(v & 0x7Fu64)
+    v = v >> 7
+    if (v != 0u64) {
+      try out.push(b | 0x80)
+    } else {
+      return out.push(b)
+    }
+  }
+  return .Ok(true)
+}
+
+fn writeSleb128(out: &mut ByteBuf, value: i64) -> Result<bool, AllocError> {
+  var v = value
+  while (true) {
+    const raw = @cast<u64>(v)
+    var b = @cast<u8>(raw & 0x7Fu64)
+    v = v >> 7
+    const signBit = (b & 0x40) != 0
+    if ((v == 0 && !signBit) || (v == -1 && signBit)) {
+      return out.push(b)
+    }
+    try out.push(b | 0x80)
+  }
+  return .Ok(true)
+}
+
+impl DebugLineMap {
+  /// Creates an empty debug line map.
+  pub fn new(a: AllocRef) -> DebugLineMap {
+    var m: DebugLineMap = {
+      ._alloc = a,
+      .files = Vec<ByteBuf>.new(a),
+      .symbols = Vec<ByteBuf>.new(a),
+      .fileIndices = Vec<usize>.new(a),
+      .origins = Vec<u64>.new(a),
+      .index = InternIndex.new(a),
+    }
+    return m
+  }
+
+  /// Stage 0 alias for [`DebugLineMap.new`].
+  pub fn make(a: AllocRef) -> DebugLineMap {
+    return DebugLineMap.new(a)
+  }
+
+  /// True when at least one file and symbol have not both been registered.
+  pub fn isEmpty(self: &Self) -> bool {
+    return self.files.len() == 0 || self.symbols.len() == 0
+  }
+
+  /// Appends a source file path and returns its 1-based DWARF file index.
+  pub fn addFile(self: &mut Self, path: &[u8]) -> Result<usize, AllocError> {
+    var copy = try ByteBuf.fromSlice(self._alloc, path)
+    try self.files.push(copy)
+    return .Ok(self.files.len())
+  }
+
+  /// Registers `symbol` with its 1-based `fileIndex` and packed declaration `origin`.
+  pub fn addSymbol(
+    self: &mut Self,
+    symbol: &[u8],
+    fileIndex: usize,
+    origin: u64,
+  ) -> Result<bool, AllocError> {
+    const h = InternIndex.hashBytes(0u64, symbol)
+    var symCopy = try ByteBuf.fromSlice(self._alloc, symbol)
+    try self.symbols.push(symCopy)
+    try self.fileIndices.push(fileIndex)
+    try self.origins.push(origin)
+    _ = try self.index.record(h)
+    return .Ok(true)
+  }
+
+  /// Looks up the registered `(fileIndex, origin)` for `symbol`, returning `fileIndex == 0` when absent.
+  pub fn lookup(self: &Self, symbol: &[u8]) -> SymbolSource {
+    const syms = self.symbols.asSlice()
+    const indices = self.fileIndices.asSlice()
+    const origins = self.origins.asSlice()
+    const h = InternIndex.hashBytes(0u64, symbol)
+    var at = self.index.first(h)
+    while (at != NO_ENTRY) {
+      if (sameBytes(syms[at].asBytes(), symbol)) {
+        return SymbolSource {
+          .fileIndex = indices[at],
+          .origin = origins[at],
+        }
+      }
+      at = self.index.after(at)
+    }
+    return SymbolSource { .fileIndex = 0, .origin = 0u64 }
+  }
+
+  /// Returns all registered source file paths in 1-based DWARF file-table order.
+  pub fn filePaths(self: &Self) -> &[ByteBuf] {
+    return self.files.asSlice()
+  }
+}
+
+/// Encodes a complete DWARF v4 `.debug_line` section from `files` and `spans`.
+/// Returns an empty `ByteBuf` when `files` or `spans` is empty.
+pub fn encodeDebugLine(
+  a: AllocRef,
+  files: &[ByteBuf],
+  spans: &[FunctionLineSpan],
+) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  if (files.len == 0 || spans.len == 0) {
+    return .Ok(out)
+  }
+
+  // Reserve 4-byte `unit_length`.
+  try appendU32Le(&mut out, 0)
+  // DWARF version 4.
+  try appendU16Le(&mut out, 4)
+  // Reserve 4-byte `header_length`.
+  const headerLenPos = out.len()
+  try appendU32Le(&mut out, 0)
+  const headerStart = out.len()
+
+  // Standard DWARF v4 line number program prologue.
+  try out.push(1) // minimum_instruction_length = 1
+  try out.push(1) // maximum_operations_per_instruction = 1
+  try out.push(1) // default_is_stmt = 1
+  try out.push(251) // line_base = -5 (signed byte 0xFB)
+  try out.push(14) // line_range = 14
+  try out.push(13) // opcode_base = 13
+  // Standard opcode operand counts for opcodes 1..12.
+  const stdLens: [12]u8 = { 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1 }
+  var stdLensSlice: &[u8] = { .ptr = &stdLens[0], .len = 12 }
+  try out.pushBytes(stdLensSlice)
+
+  // `include_directories`: empty (NUL terminator only; full paths stored in `file_names`).
+  try out.push(0)
+
+  // `file_names`: each entry is `<path>\0`, dir=0, mtime=0, size=0.
+  var fi: usize = 0
+  while (fi < files.len) {
+    const p = files[fi].asBytes()
+    if (p.len == 0) {
+      try out.pushStr("<unknown>")
+    } else {
+      try out.pushBytes(p)
+    }
+    try out.push(0)
+    try out.push(0) // directory_index = 0
+    try out.push(0) // mtime = 0
+    try out.push(0) // size = 0
+    fi = fi + 1
+  }
+  // Terminate `file_names` table.
+  try out.push(0)
+
+  const headerEnd = out.len()
+  writeU32Le(out.asMutBytes(), headerLenPos, @cast<u32>(headerEnd - headerStart))
+
+  // Emit one DWARF line sequence per function span.
+  var si: usize = 0
+  while (si < spans.len) {
+    const sp = &spans[si]
+    if (sp.codeSize > 0u64 && sp.fileIndex > 0) {
+      // `DW_LNE_set_address`: 0x00, len=9, opcode=0x02, u64(vaddr)
+      try out.push(0)
+      try out.push(9)
+      try out.push(2)
+      try appendU64Le(&mut out, sp.vaddr)
+
+      // Set file if different from default 1.
+      if (sp.fileIndex != 1) {
+        try out.push(4) // DW_LNS_set_file
+        try writeUleb128(&mut out, @cast<u64>(sp.fileIndex))
+      }
+
+      var curOff: u64 = 0u64
+      var curLine: i64 = 1
+      var curCol: u64 = 0u64
+      var emittedAny = false
+
+      const locs = sp.locations.asSlice()
+      var li: usize = 0
+      while (li + 1 < locs.len) {
+        const off = locs[li]
+        const relPlace = locs[li + 1]
+        const placed = absolutePlace(sp.origin, relPlace)
+        if (placed != 0u64 && off >= curOff && off < sp.codeSize) {
+          const line = placed >> 24
+          const col = placed & PLACE_COLUMN_MASK
+          if (line > 0u64) {
+            const deltaPc = off - curOff
+            if (deltaPc > 0u64) {
+              try out.push(2) // DW_LNS_advance_pc
+              try writeUleb128(&mut out, deltaPc)
+              curOff = off
+            }
+            const targetLine = @cast<i64>(line)
+            if (targetLine != curLine) {
+              try out.push(3) // DW_LNS_advance_line
+              try writeSleb128(&mut out, targetLine - curLine)
+              curLine = targetLine
+            }
+            if (col != curCol) {
+              try out.push(5) // DW_LNS_set_column
+              try writeUleb128(&mut out, col)
+              curCol = col
+            }
+            try out.push(1) // DW_LNS_copy
+            emittedAny = true
+          }
+        }
+        li = li + 2
+      }
+
+      // If no inner locations were recorded, emit a single row at the function's declaration origin.
+      if (!emittedAny && sp.origin != 0u64) {
+        const origLine = sp.origin >> 24
+        const origCol = sp.origin & PLACE_COLUMN_MASK
+        if (origLine > 0u64) {
+          const targetLine = @cast<i64>(origLine)
+          if (targetLine != curLine) {
+            try out.push(3) // DW_LNS_advance_line
+            try writeSleb128(&mut out, targetLine - curLine)
+          }
+          if (origCol != curCol) {
+            try out.push(5) // DW_LNS_set_column
+            try writeUleb128(&mut out, origCol)
+          }
+          try out.push(1) // DW_LNS_copy
+        }
+      }
+
+      // Advance PC to end of function and emit `DW_LNE_end_sequence` (resets state machine).
+      if (sp.codeSize > curOff) {
+        try out.push(2) // DW_LNS_advance_pc
+        try writeUleb128(&mut out, sp.codeSize - curOff)
+      }
+      try out.push(0)
+      try out.push(1)
+      try out.push(1) // DW_LNE_end_sequence
+    }
+    si = si + 1
+  }
+
+  const totalLen = out.len() - 4
+  writeU32Le(out.asMutBytes(), 0, @cast<u32>(totalLen))
+  return .Ok(out)
+}
+
+test "driver.elf_debug DebugLineMap and DWARF v4 .debug_line encoding" {
+  var a = testAlloc()
+  var map = DebugLineMap.make(a)
+  expectTrue(map.isEmpty())
+
+  const f1 = expectOk(map.addFile("src/main.silk"))
+  const f2 = expectOk(map.addFile(""))
+  expectEqual(f1, 1usize)
+  expectEqual(f2, 2usize)
+  expectTrue(map.isEmpty())
+
+  const originMain: u64 = (10u64 << 24) | 3u64
+  const originHelper: u64 = (25u64 << 24) | 1u64
+  _ = expectOk(map.addSymbol("main", f1, originMain))
+  _ = expectOk(map.addSymbol("helper", f2, originHelper))
+  expectFalse(map.isEmpty())
+
+  const found = map.lookup("main")
+  expectEqual(found.fileIndex, 1usize)
+  expectEqual(found.origin, originMain)
+  const missing = map.lookup("nope")
+  expectEqual(missing.fileIndex, 0usize)
+  expectEqual(missing.origin, 0u64)
+
+  // Encode two spans: one with inner locations (including negative line delta SLEB128) and one origin-only.
+  var locs = Vec<u64>.new(a)
+  _ = expectOk(locs.push(0u64))
+  _ = expectOk(locs.push((1u64 << 24) | 5u64)) // line 10, col 7
+  _ = expectOk(locs.push(4u64))
+  _ = expectOk(locs.push((8u64 << 24) | 2u64)) // line 17, col 2
+  _ = expectOk(locs.push(12u64))
+  _ = expectOk(locs.push((2u64 << 24) | 4u64)) // line 11, col 4 (negative line delta = -6)
+  var spans = Vec<FunctionLineSpan>.new(a)
+  _ = expectOk(spans.push(FunctionLineSpan {
+    .vaddr = 0x401000u64,
+    .codeSize = 24u64,
+    .fileIndex = f1,
+    .origin = originMain,
+    .locations = locs,
+  }))
+  _ = expectOk(spans.push(FunctionLineSpan {
+    .vaddr = 0x401020u64,
+    .codeSize = 16u64,
+    .fileIndex = f2,
+    .origin = originHelper,
+    .locations = Vec<u64>.new(a),
+  }))
+
+  var encoded = expectOk(encodeDebugLine(a, map.filePaths(), spans.asSlice()))
+  const raw = encoded.asBytes()
+  expectTrue(raw.len > 40)
+  // Header verification: unit_length, DWARF v4, header_length.
+  expectEqual(readU32Le(raw, 0), @cast<u32>(raw.len - 4))
+  expectEqual(readU16Le(raw, 4), 4u16)
+  const headerLen = @cast<usize>(readU32Le(raw, 6))
+  const progStart = 10 + headerLen
+  expectTrue(progStart < raw.len)
+  // First instruction in program is DW_LNE_set_address (0, 9, 2, 0x401000).
+  expectEqual(raw[progStart], 0u8)
+  expectEqual(raw[progStart + 1], 9u8)
+  expectEqual(raw[progStart + 2], 2u8)
+  expectEqual(readU64Le(raw, progStart + 3), 0x401000u64)
+  // Program ends with DW_LNE_end_sequence (0, 1, 1).
+  expectEqual(raw[raw.len - 3], 0u8)
+  expectEqual(raw[raw.len - 2], 1u8)
+  expectEqual(raw[raw.len - 1], 1u8)
+
+  // Empty inputs produce an empty section.
+  var emptySpans: &[FunctionLineSpan] = { .ptr = nullptr, .len = 0 }
+  var emptyEncoded = expectOk(encodeDebugLine(a, map.filePaths(), emptySpans))
+  expectEqual(emptyEncoded.len(), 0usize)
+}

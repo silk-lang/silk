@@ -2,7 +2,7 @@
 
 Use `std.text.word_dictionary` with `std.text.line_break` for Thai, Lao, Khmer and Myanmar text. This example adds the Thai table only. The first line can end after ภาษา at byte 12. The final break is mandatory at byte 21.
 
-```vel
+```silk
 import std.text.word_dictionary as dictionary { Dictionaries }
 import std.text.word_dictionary_thai as thai
 import std.text.line_break as line_break { BreakOpportunity, LineOptions }
@@ -43,8 +43,8 @@ Import `std.text.word_dictionary_icu` and initialize `var tables = word_dictiona
 
 The engine and packed tries come from [Silk 2a50c925b](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/text) and [ICU 78.1](https://github.com/unicode-org/icu/tree/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source). The generated table headers record each source dictionary checksum. See [LICENSE-icu](LICENSE-icu) and [LICENSE-silk](LICENSE-silk).
 
-The [separate test root](word_dictionary_tests.vel) checks integration with line breaking and 51 cases from ICU's `rbbitst.txt` via [Silk's reference corpus](https://github.com/silk-lang/silk/tree/2a50c925b/corpus/native/unicode-word-dictionary). Run from the repository root.
+The [separate test root](word_dictionary_tests.silk) checks integration with line breaking and 51 cases from ICU's `rbbitst.txt` via [Silk's reference corpus](https://github.com/silk-lang/silk/tree/2a50c925b/corpus/native/unicode-word-dictionary). Run from the repository root.
 
 ```sh
-vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests stdlib/text/word_dictionary_tests.vel
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests stdlib/text/word_dictionary_tests.silk
 ```

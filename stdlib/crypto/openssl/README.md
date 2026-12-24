@@ -4,7 +4,7 @@ Import `std.crypto.openssl` and link with `-lcrypto`. This optional module uses 
 
 ## Seal and open a message
 
-```vel
+```silk
 import std.crypto.openssl
 import std.random
 import std.text
@@ -52,7 +52,7 @@ Use `std.random.fillBytes` for independent random secrets of the required length
 
 For each algorithm, `algorithm.keyLength()` gives the secret length and `algorithm.publicKey(secret, out)` derives its public key. EdDSA takes a raw RFC 8032 seed and signs the original message with empty context. Keep signing and agreement keys separate.
 
-`agree` rejects an all-zero result and clears its temporary shared secret on drop. The result is raw key material. Authenticate the peer separately and follow your protocol's key schedule, including public keys and transcript binding. See [HKDF](../hkdf.vel) and use [TLS](../../tls/) for a complete transport protocol.
+`agree` rejects an all-zero result and clears its temporary shared secret on drop. The result is raw key material. Authenticate the peer separately and follow your protocol's key schedule, including public keys and transcript binding. See [HKDF](../hkdf.silk) and use [TLS](../../tls/) for a complete transport protocol.
 
 ## Verify signatures
 
@@ -69,8 +69,8 @@ Use trusted, valid public keys provisioned independently of the signed message. 
 
 ## Test
 
-From the repository root with Vel and OpenSSL 3 available, run the isolated suite below. The tests use NIST AES-GCM, RFC 8439, RFC 7748, RFC 8032, RFC 6979 and RSA-PSS fixtures, plus tamper and capacity checks.
+From the repository root with Silk and OpenSSL 3 available, run the isolated suite below. The tests use NIST AES-GCM, RFC 8439, RFC 7748, RFC 8032, RFC 6979 and RSA-PSS fixtures, plus tamper and capacity checks.
 
 ```sh
-vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests -lcrypto stdlib/crypto/openssl/tests.vel
+silk test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests -lcrypto stdlib/crypto/openssl/tests.silk
 ```

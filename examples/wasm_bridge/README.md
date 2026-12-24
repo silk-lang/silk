@@ -1,4 +1,4 @@
-# Vel guest and Node.js host
+# Silk guest and Node.js host
 
 This example uses [the WebAssembly standard library](../../stdlib/wasm/). Run from the repository root with Node.js and the [self-hosted compiler](../../compiler/README.md) on your path.
 
@@ -7,9 +7,9 @@ This example uses [the WebAssembly standard library](../../stdlib/wasm/). Run fr
 ```sh
 set -e
 work=$(mktemp -d)
-vel --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
+silk --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
   --backend=direct --target wasm32-unknown-unknown -O3 \
-  -o "$work/guest.wasm" examples/wasm_bridge/guest.vel
+  -o "$work/guest.wasm" examples/wasm_bridge/guest.silk
 node examples/wasm_bridge/host.mjs "$work/guest.wasm"
 ```
 
@@ -17,30 +17,30 @@ Direct links a freestanding core module in process. It exposes memory, `main` wh
 
 For throughput, `-O3` can generate extra lookup tables and expand loops whose branches depend on a known iteration count. These optimizations can increase download size even with SIMD disabled. Use `-Os` or `-Oz` when module size matters most.
 
-The [guest](guest.vel) exposes fixed request and reply buffers and bounds-checks lengths before slicing. The [host](host.mjs) verifies Unicode, embedded zero bytes, malformed payloads and a full buffer. It then resolves deferred calls in reverse order across an event-loop turn and checks cancellation, stale keys and trace propagation. No WASI runtime or npm packages are needed.
+The [guest](guest.silk) exposes fixed request and reply buffers and bounds-checks lengths before slicing. The [host](host.mjs) verifies Unicode, embedded zero bytes, malformed payloads and a full buffer. It then resolves deferred calls in reverse order across an event-loop turn and checks cancellation, stale keys and trace propagation. No WASI runtime or npm packages are needed.
 
 The host pulls a countdown stream two items at a time. The guest only advances while the host has granted credit and the previous delivery has been consumed. A pending or deferred reply is a 16-byte result header. A stream delivery appends a 4-byte status for an item, stream end, error or batch boundary.
 
 To check the memory helpers themselves, link a separate test module and compare its results with JavaScript typed arrays. Keep these raw address exports out of the application module.
 
 ```sh
-vel --stdlib "$PWD/stdlib" --root stdlib/wasm \
+silk --stdlib "$PWD/stdlib" --root stdlib/wasm \
   --backend=direct --target wasm32-unknown-unknown -O3 \
-  -o "$work/memory.wasm" stdlib/wasm/memory.vel
+  -o "$work/memory.wasm" stdlib/wasm/memory.silk
 node examples/wasm_bridge/memory.mjs "$work/memory.wasm"
 ```
 
 ## LLVM
 
-Use LLVM and `wasm-ld` to choose the guest exports. Vel writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
+Use LLVM and `wasm-ld` to choose the guest exports. Silk writes the dependency objects alongside the entry object. Use a fresh directory to keep the link inputs isolated.
 
 ```sh
 set -e
 work=$(mktemp -d)
 mkdir "$work/objects"
-vel --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
+silk --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
   --backend=llvm --target wasm32-unknown-unknown -O3 -c \
-  --out-dir "$work/objects" examples/wasm_bridge/guest.vel
+  --out-dir "$work/objects" examples/wasm_bridge/guest.silk
 wasm-ld --no-entry --export=requestPtr --export=replyPtr --export=capacity \
   --export=echo --export=begin --export=resolve --export=poll --export=cancel \
   --export=countdown --export=pull --export=advance \
@@ -50,11 +50,11 @@ node examples/wasm_bridge/host.mjs "$work/guest.wasm"
 
 ## Generate TypeScript declarations
 
-Run in the same shell after linking the guest. The [declaration generator](bindings.vel) is a native Vel program.
+Run in the same shell after linking the guest. The [declaration generator](bindings.silk) is a native Silk program.
 
 ```sh
-vel --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
-  -o "$work/bindings" examples/wasm_bridge/bindings.vel
+silk --stdlib "$PWD/stdlib" --root examples/wasm_bridge \
+  -o "$work/bindings" examples/wasm_bridge/bindings.silk
 "$work/bindings" "$work/guest.wasm" > "$work/guest.d.ts"
 cat "$work/guest.d.ts"
 ```

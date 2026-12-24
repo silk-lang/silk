@@ -8,7 +8,7 @@ suites = ast.literal_eval('{'+re.sub(r'^(  )(\w+):', r"\1'\2':", s, flags=re.M)+
 for suite, tasks in suites.items():
     root = out/suite
     root.mkdir(exist_ok=True, parents=True)
-    code = (src/suite/'main.vel').read_text().replace('import std.wasm.memory','')
+    code = (src/suite/'main.silk').read_text().replace('import std.wasm.memory','')
     code = code.split('fn main()')[0]
     code += r'''
 extern fn clock_gettime(id: i32, ts: *void) -> i32
@@ -40,5 +40,5 @@ fn main() -> i32 {
       _ = printf("%u %u %llu\\n", @cast<u32>({i}), result, elapsed)
     }}
 '''
-    (root/'main.vel').write_text(code+'  }\n  return 0\n}\n')
+    (root/'main.silk').write_text(code+'  }\n  return 0\n}\n')
 (out/'tasks.json').write_text(json.dumps(suites,indent=2))

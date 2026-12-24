@@ -2,7 +2,7 @@
 set -eu
 
 fail() {
-  printf 'vel: %s\n' "$*" >&2
+  printf 'silk: %s\n' "$*" >&2
   exit 1
 }
 
@@ -20,8 +20,8 @@ case "$(uname -s)-$(uname -m)" in
   *) fail 'supported platforms are Linux x86_64 and macOS arm64' ;;
 esac
 
-base=${VEL_RELEASES:-https://releases.silklang.org}
-home=${VEL_HOME:-"$HOME/.vel"}
+base=${SILK_RELEASES:-https://releases.silklang.org}
+home=${SILK_HOME:-"$HOME/.silk"}
 mkdir -p "$home/bin" "$home/versions"
 tmp=$(mktemp -d "$home/.install.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -38,24 +38,24 @@ case "$id" in
 esac
 hash=$(sed -n "s/.*\"$id\":{[^}]*\"$target\":\"\([0-9a-f]*\)\".*/\1/p" "$tmp/manifest")
 [ "${#hash}" = 64 ] || fail "Unknown release $id for $target"
-[ "$hash" = "${VEL_EXPECTED_SHA256:-$hash}" ] || fail "Unexpected archive hash for $id"
+[ "$hash" = "${SILK_EXPECTED_SHA256:-$hash}" ] || fail "Unexpected archive hash for $id"
 
 dir="$home/versions/$id"
-if [ ! -x "$dir/bin/vel" ]; then
-  curl -fsSL "$base/$id/vel-$target.tar.gz" -o "$tmp/vel.tar.gz"
+if [ ! -x "$dir/bin/silk" ]; then
+  curl -fsSL "$base/$id/silk-$target.tar.gz" -o "$tmp/silk.tar.gz"
   if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$tmp/vel.tar.gz")
+    actual=$(sha256sum "$tmp/silk.tar.gz")
   else
-    actual=$(shasum -a 256 "$tmp/vel.tar.gz")
+    actual=$(shasum -a 256 "$tmp/silk.tar.gz")
   fi
   [ "${actual%% *}" = "$hash" ] || fail 'archive checksum mismatch'
   mkdir "$tmp/toolchain"
-  tar -xzf "$tmp/vel.tar.gz" -C "$tmp/toolchain"
-  [ -x "$tmp/toolchain/bin/vel" ] || fail 'missing compiler in archive'
+  tar -xzf "$tmp/silk.tar.gz" -C "$tmp/toolchain"
+  [ -x "$tmp/toolchain/bin/silk" ] || fail 'missing compiler in archive'
   mv "$tmp/toolchain" "$dir"
 fi
-ln -sfn "../versions/$id/bin/vel" "$home/bin/vel"
-printf 'Installed Vel %s in %s/bin\n' "$id" "$home"
+ln -sfn "../versions/$id/bin/silk" "$home/bin/silk"
+printf 'Installed Silk %s in %s/bin\n' "$id" "$home"
 case ":$PATH:" in
   *":$home/bin:"*) ;;
   *) printf "export PATH=\"%s/bin:\$PATH\"\n" "$home" ;;

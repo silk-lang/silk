@@ -12,7 +12,7 @@ function opacity(pixel, alpha) {
   return out >>> 0
 }
 
-// Vel advances a single byte for each invalid sequence, even if a valid
+// Silk advances a single byte for each invalid sequence, even if a valid
 // prefix of a multibyte sequence was consumed before seeing the error.
 function lossy(bytes) {
   let sum = 0

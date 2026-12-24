@@ -1,6 +1,6 @@
 # TLS streams
 
-Import `std.tls` or `std.http.https` and link OpenSSL 3 using `-lssl -lcrypto`. Supply a library search path if OpenSSL is outside the platform defaults. Only consumers importing these modules need those libraries. OpenSSL handles TLS. Vel handles the socket, certificate policy and client session reuse.
+Import `std.tls` or `std.http.https` and link OpenSSL 3 using `-lssl -lcrypto`. Supply a library search path if OpenSSL is outside the platform defaults. Only consumers importing these modules need those libraries. OpenSSL handles TLS. Silk handles the socket, certificate policy and client session reuse.
 
 Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its read and write timeouts before moving it. A timeout applies to each read from or write to the socket, so a slow transfer goes on while bytes arrive in time. Records without data cannot prolong a call without end. Once one `read` has taken as much as a whole record, a single read timeout covers the rest of the call. In a handshake that happens after 128 KiB. Set an overall deadline separately if needed. A socket switched with `useKernelTimeouts` keeps that mode under TLS. Both endpoints require TLS 1.2 or newer and disable renegotiation.
 
@@ -8,7 +8,7 @@ Each handshake takes ownership of a connected `std.net.TcpStream`. Configure its
 
 For a single HTTPS request, use the verified HTTP/1.x client.
 
-```vel
+```silk
 import std.http.https
 import std.http { HttpError }
 import std.mem.allocator { AllocRef }
@@ -38,7 +38,7 @@ A server performs a full handshake on every connection unless `server.allowResum
 
 Call `server.accept(socket)` for an ordinary TLS handshake. To require a specific application protocol, call `acceptWithAlpn`. This example accepts one connection and sends a greeting to clients that offer the custom protocol.
 
-```vel
+```silk
 import std.net { TcpListener, Endpoint }
 import std.tls { Server }
 import std.io.writer
@@ -78,7 +78,7 @@ openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname 
 
 Drive the stream with `advance`, `tryRead`, `tryWrite`, `tryWriteVectored` and `tryShutdown`. They never wait, never read the clock and ignore the socket timeouts. Each reports `WantsRead` or `WantsWrite` when the loop has to wait until the descriptor `stream.socket().fd()` is ready. The loop also enforces deadlines, by dropping the stream.
 
-```vel
+```silk
 import std.tls { Stream, Transfer, TlsError }
 
 // Returns what to wait for before the next call, or Closed.
@@ -112,7 +112,7 @@ With a nonempty list, both endpoints require a selection. The server chooses its
 
 `Server.withClientAuth(chainPath, keyPath, clientCaPath)` requires a valid client certificate on every connection. Use a dedicated CA bundle for allowed clients. Sessions of such a server are never resumed. The ordinary server constructor authenticates only the server.
 
-```vel
+```silk
 import std.net { TcpStream }
 import std.tls { Client, ClientOptions, PemFiles, Stream, TlsError }
 

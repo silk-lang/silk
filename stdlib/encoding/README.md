@@ -15,7 +15,7 @@ Inputs are borrowed. Use a separate output buffer. The encoders and decoders wri
 
 Call `protobuf.read(input, &mut offset)` while `offset < input.len`. Field data borrows the input and may contain arbitrary bytes. Varints and fixed-width values appear in `bits`. Interpret the field according to your schema, including signed values, ZigZag, packed repeated fields and UTF-8 validation. Deprecated groups are unsupported. Apply your own recursion limit to nested messages.
 
-Use `number`, `fixed64`, `bytes` or `append` to write a field. A failed append restores the length and a failed read leaves the offset unchanged. The [Perfetto exporter](../trace/perfetto.vel) uses this API for nested packets.
+Use `number`, `fixed64`, `bytes` or `append` to write a field. A failed append restores the length and a failed read leaves the offset unchanged. The [Perfetto exporter](../trace/perfetto.silk) uses this API for nested packets.
 
 ## Base64 and PEM
 
@@ -29,4 +29,4 @@ Use `Uuid.v4()` for OS-generated random IDs. Use `Uuid.v7(unixMilliseconds)` for
 
 Versions 1 and 6 require Gregorian 100 ns ticks, a 14-bit sequence and a 6-byte node. Version 2 uses the legacy DCE layout. Callers must prevent repeated combinations. Versions 3 and 5 hash the exact name bytes with MD5 and SHA-1 respectively. Use UUIDs as identifiers only.
 
-[Silk encoding reference](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/encoding) · [MIT license](../crypto/LICENSE-silk)
+[Original Silk encoding reference](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/encoding) · [MIT license](../crypto/LICENSE-silk)

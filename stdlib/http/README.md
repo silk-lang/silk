@@ -1,12 +1,12 @@
 # HTTP and WebSocket
 
-Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.vel) module uses the [TLS client](../tls/mod.vel) and requires OpenSSL 3 with `-lssl -lcrypto`.
+Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.silk) module uses the [TLS client](../tls/mod.silk) and requires OpenSSL 3 with `-lssl -lcrypto`.
 
 For multiplexed streams, uploads and HTTP/2 server responses, see [HTTP/2 and HPACK](HTTP2.md).
 
 ## Client
 
-```vel
+```silk
 import std.http as http { HttpError }
 import std.mem.allocator { AllocRef }
 
@@ -24,9 +24,9 @@ fn checkStatus(a: AllocRef, address: str) -> Result<u16, HttpError> {
 
 ## Content coding
 
-Import [`std.http.content`](content.vel) when you want to advertise, decode or serve compressed representations. The default HTTP modules deliver body bytes after transfer framing and do not include compression tables.
+Import [`std.http.content`](content.silk) when you want to advertise, decode or serve compressed representations. The default HTTP modules deliver body bytes after transfer framing and do not include compression tables.
 
-```vel
+```silk
 import std.http as http { Header, Message, HttpError }
 import std.http.pool
 import std.http.content
@@ -52,7 +52,7 @@ fn unpack(a: AllocRef, msg: &Message, output: &mut [u8], scratch: &mut [u8])
 
 ## Reuse HTTP/1.1 connections
 
-```vel
+```silk
 import std.http
 import std.http.pool
 import std.mem.allocator { AllocRef }
@@ -75,9 +75,9 @@ Use `https.pool(a, options, limits)` for verified HTTPS. Keep the client alive a
 
 ## Many requests at once
 
-[std.http.multi](multi.vel) runs many plaintext HTTP/1.1 requests from one thread over reused connections. [std.http.multi_https](multi_https.vel) does the same over TLS.
+[std.http.multi](multi.silk) runs many plaintext HTTP/1.1 requests from one thread over reused connections. [std.http.multi_https](multi_https.silk) does the same over TLS.
 
-```vel
+```silk
 import std.http as http { HttpError }
 import std.http.multi { Completion, Limits, Multi }
 import std.mem.allocator { AllocRef }
@@ -108,7 +108,7 @@ fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
 
 For HTTPS, link OpenSSL 3 with `-lssl -lcrypto` and open the client with a function. Everything else stays the same.
 
-```vel
+```silk
 import std.http { HttpError }
 import std.http.multi_https as https { ClientOptions, Limits, Multi }
 import std.mem.allocator { AllocRef }
@@ -127,7 +127,7 @@ fn internal(a: AllocRef, caFile: str) -> Result<Multi, HttpError> {
 
 ## Serve a connection
 
-```vel
+```silk
 import std.http as http { HttpError }
 import std.net { TcpStream }
 import std.mem.allocator { AllocRef }
@@ -145,7 +145,7 @@ fn reply(a: AllocRef, stream: &mut TcpStream) -> Result<bool, HttpError> {
 - Accept connections with `TcpListener`. Process one exchange, then close the connection on both success and error. The one-shot readers can discard read-ahead. For a HEAD response, supply the normal representation and set the final argument to true to send only headers.
 - `writeRequestWithHeaders` and `writeResponseWithHeaders` accept a borrowed slice of `Header` in place of the content type. These functions validate header names and values before writing. The writer reserves framing, host and connection headers. The cumulative application field budget is 12,000 bytes.
 - `parseRequest` and `parseResponse` parse a borrowed head from an input slice without consuming the body. `Head.bytes` is the payload offset. `Incomplete` means more data may be needed. The parser accepts HTTP/1.0 and HTTP/1.1 origin-form requests. Duplicate lengths, conflicting transfer framing, obsolete line folding and invalid host fields are rejected.
-- For a head that is still arriving, call `head.resumeRequest(bytes, &mut seen)` or `head.resumeResponse` from [std.http.head](head.vel) after each read. Start `seen` at zero and pass the whole head so far each time. Only the new bytes are checked until the head is complete. `Incomplete` asks for more input and every other error is final. A bare LF fails at once with `InvalidFraming`. To keep a parsed head after its buffer moves, store `head.layout()` and restore it with `layout.over(bytes)`.
+- For a head that is still arriving, call `head.resumeRequest(bytes, &mut seen)` or `head.resumeResponse` from [std.http.head](head.silk) after each read. Start `seen` at zero and pass the whole head so far each time. Only the new bytes are checked until the head is complete. `Incomplete` asks for more input and every other error is final. A bare LF fails at once with `InvalidFraming`. To keep a parsed head after its buffer moves, store `head.layout()` and restore it with `layout.over(bytes)`.
 - `readRequest` and `readResponse` bound the decoded body and each head (32 KiB). They handle Content-Length, chunked framing and close-delimited responses. The reader accepts up to eight interim responses. It skips chunk extensions and validates then discards trailers. The limits are 4 KiB per chunk-size line, 1 MiB for all chunk-size lines and 32 KiB of trailers. Expect requests, tunnel establishment and switching protocols require separate handling.
 
 - The writers validate the whole head first. They send it with as much of the body as fits, in one write when the message is small. Any `Writer` benefits. `message.RequestHead.check(...)` and its `send` method accept a caller-owned buffer for formatting, and `message.readResponseInto(&mut msg, buffer, stream, maxBody, headOnly)` reads through one.
@@ -154,9 +154,9 @@ For persistent HTTP/1.1 use one `std.http.message.RequestReader.new()` per conne
 
 ## HTTP/1.1 server
 
-Use [std.http.server](server.vel) on an accepted stream that implements both `Reader` and `Writer`. Set deadlines on the transport. Each connection handles requests in order and keeps any bytes read ahead for the next request.
+Use [std.http.server](server.silk) on an accepted stream that implements both `Reader` and `Writer`. Set deadlines on the transport. Each connection handles requests in order and keeps any bytes read ahead for the next request.
 
-```vel
+```silk
 import std.http.server { Connection, Limits }
 import std.http { Header, HttpError }
 import std.net { TcpStream }
@@ -188,9 +188,9 @@ For custom admission logic, call `RequestReader.begin` and inspect `pending.head
 
 ## Event-loop server
 
-Use [std.http.serve](serve.vel) to serve many connections per thread. One port accepts HTTP/1.1, WebSocket upgrades and cleartext HTTP/2 from clients that start with it. For HTTPS see [TLS on the event loop](#tls-on-the-event-loop).
+Use [std.http.serve](serve.silk) to serve many connections per thread. One port accepts HTTP/1.1, WebSocket upgrades and cleartext HTTP/2 from clients that start with it. For HTTPS see [TLS on the event loop](#tls-on-the-event-loop).
 
-```vel
+```silk
 import std.http.serve { Handler, Header, HttpError, Options, Request, Response, Server, Stop }
 import std.mem.allocator { SyncAllocRef }
 import std.net { Endpoint }
@@ -219,7 +219,7 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 ```
 
 - `run` serves on the calling thread. For several threads, pass their number to `bind` and give `runWorkers` a slice with one handler per thread. A handler stays on its thread, so it needs no locks for what it owns. Linux spreads connections over the threads by itself. Elsewhere the threads share one listener.
-- **A handler must not block.** It holds up every other connection of its thread, so leave slow work to threads of your own service or serve it with [std.http.server](server.vel). Connections with something to do are served in the order of arrival. Each gets about 10 ms at most and then goes behind the others, however much it asks for. A handler that has begun is never interrupted. New connections wait in a queue of their own until the head of their first request is there, which with TLS includes the handshake. While both queues have entries, each gets half of the time, or new connections three quarters if they have waited longer. A flood of new connections therefore cannot hold up established ones for long, nor the other way round. A handler that takes longer than 50 ms counts as 50 ms in this, so the others do not wait for as long once more.
+- **A handler must not block.** It holds up every other connection of its thread, so leave slow work to threads of your own service or serve it with [std.http.server](server.silk). Connections with something to do are served in the order of arrival. Each gets about 10 ms at most and then goes behind the others, however much it asks for. A handler that has begun is never interrupted. New connections wait in a queue of their own until the head of their first request is there, which with TLS includes the handshake. While both queues have entries, each gets half of the time, or new connections three quarters if they have waited longer. A flood of new connections therefore cannot hold up established ones for long, nor the other way round. A handler that takes longer than 50 ms counts as 50 ms in this, so the others do not wait for as long once more.
 - `request` borrows from the buffers of the server. Copy anything that must outlive the call. The compiler does not catch a borrowed `str` that is stored in the handler.
 - Send exactly one reply. A handler that returns without one causes status 500 and ends the connection. The field rules of `sendResponse` apply, and HEAD works as in the HTTP/1.1 server above. The server adds Content-Length and, unless `options.date` is false or you supply one, Date.
 - `send` accepts any borrowed body and copies what the socket does not take at once. `sendStatic` and `sendShared` never copy a long body. `sendOwned` takes over a buffer. `body()` returns a reusable buffer to write into, which `sendBody` sends.
@@ -231,7 +231,7 @@ fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
 
 Implement `SocketHandler` instead of `Handler` and call `runSockets` or `runSocketWorkers`. `handle` answers requests as before and accepts a socket with `response.upgrade(request, protocol, tag)`. Check the origin and credentials first. `opened`, `message` and `closed` then follow for that socket.
 
-```vel
+```silk
 import std.http.serve { HttpError, Opcode, Request, Response, Socket, SocketHandler }
 import std.collections { Vec }
 
@@ -280,9 +280,9 @@ The same handler answers HTTP/2 requests. `request.header("Host")` finds the aut
 
 ### TLS on the event loop
 
-[std.http.serve_tls](serve_tls.vel) puts the same handlers behind TLS. It needs OpenSSL 3, so link with `-lssl -lcrypto`. A program that imports only `std.http.serve` does not need OpenSSL.
+[std.http.serve_tls](serve_tls.silk) puts the same handlers behind TLS. It needs OpenSSL 3, so link with `-lssl -lcrypto`. A program that imports only `std.http.serve` does not need OpenSSL.
 
-```vel
+```silk
 import std.http.serve { Handler, Server, Stop }
 import std.http.serve_tls { SecureServer }
 import std.tls as tls
@@ -310,9 +310,9 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 ### Buffered client
 
-Use [std.http.websocket_client](websocket_client.vel) to connect a blocking client. `connect` accepts `ws://` addresses. With OpenSSL 3 and `-lssl -lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
+Use [std.http.websocket_client](websocket_client.silk) to connect a blocking client. `connect` accepts `ws://` addresses. With OpenSSL 3 and `-lssl -lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
 
-```vel
+```silk
 import std.http.websocket_client as ws { Buffers, Opcode }
 import std.mem.allocator { AllocRef }
 
@@ -350,9 +350,9 @@ One read can deliver many frames into the input buffer. A payload that is at lea
 
 ### Buffered server
 
-Use [std.http.websocket_server](websocket_server.vel) to run the same `Session` on an accepted stream. Keep one `Duplex` from the first byte, because the read that completes the request may already contain frames.
+Use [std.http.websocket_server](websocket_server.silk) to run the same `Session` on an accepted stream. Keep one `Duplex` from the first byte, because the read that completes the request may already contain frames.
 
-```vel
+```silk
 import std.http.websocket_server as ws { Duplex, Opcode }
 import std.net { TcpStream }
 import std.text
@@ -383,7 +383,7 @@ Set read and write timeouts on the stream before the first read. `accept` checks
 
 ### Stream helpers
 
-Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades, single frames and fragmented messages. Name the local role in every call.
+Use [std.http.websocket](websocket.silk) for RFC 6455 upgrades, single frames and fragmented messages. Name the local role in every call.
 
 1. The client calls `writeClientUpgrade`, retains the key, calls `readUpgrade` with `Role.Client` and checks `verifyServerUpgrade`.
 2. The server calls `readUpgrade` with `Role.Server`, checks origin, path and authorization, and calls `writeServerUpgrade`. The upgrade helper reads exactly the head. Prefer a buffered reader and continue reading from that same reader.

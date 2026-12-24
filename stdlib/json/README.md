@@ -17,7 +17,7 @@ exponents. Use `doc.asNumber(id)` for a borrowed `std.json.Number`, or
 `Number.parse(text)` for an independent view of a strict JSON number token.
 Keep the source alive and unchanged while using a view.
 
-```vel
+```silk
 import std.json { Number }
 import std.mem.allocator { AllocRef }
 
@@ -55,7 +55,7 @@ with no leading zero except `0`. Duplicate matches in the same object return
 
 ## std.json.schema
 
-```vel
+```silk
 import std.json { JsonDoc }
 import std.json.schema { Schema }
 import std.mem.allocator { AllocRef }
@@ -109,7 +109,7 @@ Relative references use the enclosing resource URI as a base. Absolute
 identifiers and retrieval URIs are matched by spelling. The validator
 never performs I/O.
 
-```vel
+```silk
 import std.json.schema { Schema, Resource }
 import std.mem.allocator { AllocRef }
 
@@ -169,7 +169,7 @@ schema requests one of these checks.
 meta-schemas](LICENSE-json-schema) with static JSON sources. They can be
 used to validate schemas as data, including recursive schema positions.
 
-```vel
+```silk
 import std.json.schema { Schema, SchemaError }
 import std.json.schema_metas
 import std.mem.allocator { AllocRef }
@@ -197,7 +197,7 @@ Use `validateWithOptions` to check recognized formats on string instances.
 Unknown format names remain annotations. A custom dialect that selects the
 format assertion vocabulary forces checks and rejects unknown format names.
 
-```vel
+```silk
 import std.json { JsonDoc }
 import std.json.schema { Schema, SchemaError, ValidationOptions }
 import std.mem.allocator { AllocRef }

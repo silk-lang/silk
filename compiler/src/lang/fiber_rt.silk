@@ -1,0 +1,1055 @@
+//! Pure-Silk native fiber context-switch runtime stubs (`__silk_fiber_switch` and
+//! `__silk_fiber_trampoline`) for `silk` concurrency (`lang.fiber_rt`).
+//!
+//! # Design Notes
+//! - Emits two naked, zero-syscall context-switch functions directly from `backend.x86_encode` and
+//!   `backend.aarch64_encode` with `UnwindInfo.naked()` so both the direct backends
+//!   (`--backend=direct`) and the LLVM backend (`--backend=llvm` / `-O1`..`-Oz`) share the exact
+//!   same ABI without any edits to `compiler/src/c/` or `compiler/src/backend/`.
+//! - x86-64 System V AMD64 `FiberContext` layout (64 bytes, align 8):
+//!   `+0 rsp, +8 rbp, +16 rbx, +24 r12 (entry), +32 r13 (arg), +40 r14, +48 r15, +56 mxcsr: u32,
+//!    +60 fcw: u16, +62 pad: u16`.
+//! - AArch64 AAPCS64 `FiberContext` layout (176 bytes, align 16, strictly avoiding `x18`):
+//!   `+0..79 x19..x28 (x19=entry, x20=arg), +80 x29(fp), +88 x30(lr), +96 sp, +104 fpcr: u64,
+//!    +112..175 d8..d15`.
+import backend.aarch64_encode as a64_enc
+import backend.aarch64_encode { PairMode }
+import backend.aarch64_macho_object as a64_macho
+import backend.aarch64_object {
+  Fragment as A64Fragment,
+  Function as A64Function,
+  Object as A64Object,
+  ObjectError as A64ObjectError,
+  Pointer as A64Pointer,
+  Relocation as A64Relocation,
+  RodataJumpEntry as A64RodataJumpEntry,
+  UnwindInfo as A64UnwindInfo,
+}
+import backend.bitcode as bitcode_mod
+import backend.bitcode { Module as BitcodeModule }
+import backend.x86_elf_object as x86_elf
+import backend.x86_encode as x86_enc
+import backend.x86_object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Object as X86Object,
+  ObjectError as X86ObjectError,
+  Pointer as X86Pointer,
+  Relocation as X86Relocation,
+  RodataJumpEntry as X86RodataJumpEntry,
+}
+import backend.x86_unwind { UnwindInfo as X86UnwindInfo }
+import driver.codegen_cache as codegen_cache
+import lang.llvm_codegen as llvm_codegen
+import lang.llvm_codegen { CcTools }
+import semantic.ctarget { CTarget }
+import semantic.target { Id as TargetId }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Le, readU32Le }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as os_fs
+import std.os.fs { FsError }
+import std.path as path_mod
+import std.proc { Command, ProcError, Stdio }
+test import std.testing {
+  expectEqual,
+  expectFalse,
+  expectNone,
+  expectOk,
+  expectSome,
+  expectStrEqual,
+  expectTrue,
+  tempDir,
+  testAlloc,
+}
+
+/// Link symbol of the low-level fiber context switch function.
+pub const SWITCH_SYMBOL: str = "__silk_fiber_switch"
+
+/// Link symbol of the initial fiber entry trampoline.
+pub const TRAMPOLINE_SYMBOL: str = "__silk_fiber_trampoline"
+
+const DARWIN_DEPLOY_VER: u32 = 0x000E0000
+
+/// Unified error returned when emitting, assembling, or caching the fiber runtime object.
+pub owned enum FiberRtError {
+  /// Diagnostic message from object packing, filesystem I/O, or Clang assembly.
+  Message(ByteBuf),
+  /// Memory allocation failed.
+  Alloc(AllocError),
+}
+
+impl FiberRtError {
+  /// Returns the diagnostic message bytes, or `"out of memory"` on allocation failures.
+  pub fn asBytes(self: &Self) -> &[u8] {
+    if (Type.isVariant(self, .Message)) {
+      var msg = &Type.payload(self, .Message)
+      return msg.asBytes()
+    }
+    var oom: &[u8] = "out of memory"
+    return oom
+  }
+}
+
+fn failMsg(a: AllocRef, text: &[u8]) -> FiberRtError {
+  return match ByteBuf.fromSlice(a, text) {
+    .Ok(b) => FiberRtError.Message(b),
+    .Err(e) => FiberRtError.Alloc(e),
+  }
+}
+
+fn mapAllocBuf(res: Result<ByteBuf, AllocError>) -> Result<ByteBuf, FiberRtError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, FiberRtError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocX86Fn(res: Result<X86Function, AllocError>) -> Result<X86Function, FiberRtError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn mapAllocA64Fn(res: Result<A64Function, AllocError>) -> Result<A64Function, FiberRtError> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  var i: usize = 0
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn x86FragReferencesSymbol(frag: &X86Fragment, sym: &[u8]) -> bool {
+  var fns = frag.functions.asSlice()
+  var fi: usize = 0
+  while (fi < fns.len) {
+    var syms = fns[fi].symbols.asSlice()
+    var si: usize = 0
+    while (si < syms.len) {
+      if (sameBytes(syms[si].asBytes(), sym)) {
+        return true
+      }
+      si = si + 1
+    }
+    fi = fi + 1
+  }
+  var objs = frag.objects.asSlice()
+  var oi: usize = 0
+  while (oi < objs.len) {
+    var ptrs = objs[oi].pointers.asSlice()
+    var pi: usize = 0
+    while (pi < ptrs.len) {
+      if (sameBytes(ptrs[pi].symbol.asBytes(), sym)) {
+        return true
+      }
+      pi = pi + 1
+    }
+    oi = oi + 1
+  }
+  return false
+}
+
+fn x86FragDefinesSymbol(frag: &X86Fragment, sym: &[u8]) -> bool {
+  var fns = frag.functions.asSlice()
+  var fi: usize = 0
+  while (fi < fns.len) {
+    if (sameBytes(fns[fi].symbol.asBytes(), sym) || sameBytes(fns[fi].exported.asBytes(), sym)) {
+      return true
+    }
+    fi = fi + 1
+  }
+  return false
+}
+
+fn a64FragReferencesSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
+  var fns = frag.functions.asSlice()
+  var fi: usize = 0
+  while (fi < fns.len) {
+    var syms = fns[fi].symbols.asSlice()
+    var si: usize = 0
+    while (si < syms.len) {
+      if (sameBytes(syms[si].asBytes(), sym)) {
+        return true
+      }
+      si = si + 1
+    }
+    fi = fi + 1
+  }
+  var objs = frag.objects.asSlice()
+  var oi: usize = 0
+  while (oi < objs.len) {
+    var ptrs = objs[oi].pointers.asSlice()
+    var pi: usize = 0
+    while (pi < ptrs.len) {
+      if (sameBytes(ptrs[pi].symbol.asBytes(), sym)) {
+        return true
+      }
+      pi = pi + 1
+    }
+    oi = oi + 1
+  }
+  return false
+}
+
+fn a64FragDefinesSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
+  var fns = frag.functions.asSlice()
+  var fi: usize = 0
+  while (fi < fns.len) {
+    if (sameBytes(fns[fi].symbol.asBytes(), sym) || sameBytes(fns[fi].exported.asBytes(), sym)) {
+      return true
+    }
+    fi = fi + 1
+  }
+  return false
+}
+
+// Builds naked x86-64 System V AMD64 `__silk_fiber_switch(from: rdi, to: rsi)` (69 bytes, RSB-balanced).
+fn buildX86Switch(a: AllocRef) -> Result<X86Function, AllocError> {
+  var code = ByteBuf.new(a)
+  var rdi = x86_enc.rdi()
+  var rsi = x86_enc.rsi()
+  var rsp = x86_enc.rsp()
+  var rbp = x86_enc.rbp()
+  var rbx = x86_enc.rbx()
+  var r12 = x86_enc.r12()
+  var r13 = x86_enc.r13()
+  var r14 = x86_enc.r14()
+  var r15 = x86_enc.r15()
+
+  // Save callee-saved GPRs and `rsp` into `[rdi + 0..48]`.
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 0), rsp)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 8), rbp)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 16), rbx)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 24), r12)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 32), r13)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 40), r14)
+  _ = try x86_enc.movMr64(&mut code, x86_enc.Mem.baseDisp(rdi, 48), r15)
+
+  // Save MXCSR (`stmxcsr 0x38(%rdi)`) and x87 FPU control word (`fnstcw 0x3c(%rdi)`).
+  var stmxcsr: [4]u8 = { 0x0F, 0xAE, 0x5F, 0x38 }
+  var fnstcw: [3]u8 = { 0xD9, 0x7F, 0x3C }
+  try code.pushBytes(stmxcsr[0..4])
+  try code.pushBytes(fnstcw[0..3])
+
+  // Restore MXCSR (`ldmxcsr 0x38(%rsi)`) and x87 FPU control word (`fldcw 0x3c(%rsi)`).
+  var ldmxcsr: [4]u8 = { 0x0F, 0xAE, 0x56, 0x38 }
+  var fldcw: [3]u8 = { 0xD9, 0x6E, 0x3C }
+  try code.pushBytes(ldmxcsr[0..4])
+  try code.pushBytes(fldcw[0..3])
+
+  // Restore callee-saved GPRs and `rsp` from `[rsi + 0..48]`, then return onto the new stack.
+  _ = try x86_enc.movRm64(&mut code, rsp, x86_enc.Mem.baseDisp(rsi, 0))
+  _ = try x86_enc.movRm64(&mut code, rbp, x86_enc.Mem.baseDisp(rsi, 8))
+  _ = try x86_enc.movRm64(&mut code, rbx, x86_enc.Mem.baseDisp(rsi, 16))
+  _ = try x86_enc.movRm64(&mut code, r12, x86_enc.Mem.baseDisp(rsi, 24))
+  _ = try x86_enc.movRm64(&mut code, r13, x86_enc.Mem.baseDisp(rsi, 32))
+  _ = try x86_enc.movRm64(&mut code, r14, x86_enc.Mem.baseDisp(rsi, 40))
+  _ = try x86_enc.movRm64(&mut code, r15, x86_enc.Mem.baseDisp(rsi, 48))
+  _ = try x86_enc.ret(&mut code)
+
+  var func: X86Function = {
+    .symbol = try ByteBuf.fromStr(a, SWITCH_SYMBOL),
+    .exported = try ByteBuf.fromStr(a, SWITCH_SYMBOL),
+    .code = code,
+    .relocations = Vec<X86Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<X86RodataJumpEntry>.new(a),
+    .unwind = X86UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align64 = false,
+  }
+  return .Ok(func)
+}
+
+// Builds naked x86-64 `__silk_fiber_trampoline`: `mov %r13, %rdi; call *%r12; ud2` (8 bytes).
+fn buildX86Trampoline(a: AllocRef) -> Result<X86Function, AllocError> {
+  var code = ByteBuf.new(a)
+  _ = try x86_enc.movRr64(&mut code, x86_enc.rdi(), x86_enc.r13())
+  _ = try x86_enc.callReg(&mut code, x86_enc.r12())
+  _ = try x86_enc.ud2(&mut code)
+
+  var func: X86Function = {
+    .symbol = try ByteBuf.fromStr(a, TRAMPOLINE_SYMBOL),
+    .exported = try ByteBuf.fromStr(a, TRAMPOLINE_SYMBOL),
+    .code = code,
+    .relocations = Vec<X86Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<X86RodataJumpEntry>.new(a),
+    .unwind = X86UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+    .align64 = false,
+  }
+  return .Ok(func)
+}
+
+// Builds naked AArch64 AAPCS64 `__silk_fiber_switch(from: x0, to: x1)` (strictly avoiding `x18`).
+fn buildA64Switch(a: AllocRef) -> Result<A64Function, AllocError> {
+  var code = ByteBuf.new(a)
+  var x0 = a64_enc.x0()
+  var x1 = a64_enc.x1()
+  var x9 = a64_enc.x9()
+  var sp = a64_enc.sp()
+  var fp = a64_enc.fp()
+  var lr = a64_enc.lr()
+
+  // Save callee-saved GPRs x19..x30 into `[x0 + 0..95]`.
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x19(), a64_enc.x20(), x0, 0)
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x21(), a64_enc.x22(), x0, 16)
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x23(), a64_enc.x24(), x0, 32)
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x25(), a64_enc.x26(), x0, 48)
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x27(), a64_enc.x28(), x0, 64)
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, fp, lr, x0, 80)
+
+  // Save `sp` and `fpcr` into `[x0 + 96..111]`: `mov x9, sp; mrs x10, fpcr; stp x9, x10, [x0, #96]`.
+  _ = try a64_enc.movSp64(&mut code, x9, sp)
+  _ = try a64_enc.u32Le(&mut code, 0xD53B440Au64) // mrs x10, fpcr
+  _ = try a64_enc.stpGp(&mut code, true, PairMode.SignedOffset, x9, a64_enc.x10(), x0, 96)
+
+  // Save callee-saved 64-bit FP registers `d8..d15` into `[x0 + 112..175]`.
+  _ = try a64_enc.stpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v8(), a64_enc.v9(), x0, 112)
+  _ = try a64_enc.stpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v10(), a64_enc.v11(), x0, 128)
+  _ = try a64_enc.stpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v12(), a64_enc.v13(), x0, 144)
+  _ = try a64_enc.stpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v14(), a64_enc.v15(), x0, 160)
+
+  // Restore callee-saved GPRs x19..x30 from `[x1 + 0..95]`.
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x19(), a64_enc.x20(), x1, 0)
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x21(), a64_enc.x22(), x1, 16)
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x23(), a64_enc.x24(), x1, 32)
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x25(), a64_enc.x26(), x1, 48)
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, a64_enc.x27(), a64_enc.x28(), x1, 64)
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, fp, lr, x1, 80)
+
+  // Restore `sp`, and write `fpcr` only when changed (avoids Apple Silicon `msr fpcr` pipeline flush).
+  _ = try a64_enc.ldpGp(&mut code, true, PairMode.SignedOffset, x9, a64_enc.x11(), x1, 96)
+  _ = try a64_enc.movSp64(&mut code, sp, x9)
+  _ = try a64_enc.u32Le(&mut code, 0xEB0B015Fu64) // cmp x10, x11
+  _ = try a64_enc.u32Le(&mut code, 0x54000040u64) // b.eq +8
+  _ = try a64_enc.u32Le(&mut code, 0xD51B440Bu64) // msr fpcr, x11
+  // Restore callee-saved `d8..d15` from `[x1 + 112..175]`, then `ret`.
+  _ = try a64_enc.ldpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v8(), a64_enc.v9(), x1, 112)
+  _ = try a64_enc.ldpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v10(), a64_enc.v11(), x1, 128)
+  _ = try a64_enc.ldpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v12(), a64_enc.v13(), x1, 144)
+  _ = try a64_enc.ldpFp(&mut code, 8, PairMode.SignedOffset, a64_enc.v14(), a64_enc.v15(), x1, 160)
+  _ = try a64_enc.ret(&mut code)
+
+  var func: A64Function = {
+    .symbol = try ByteBuf.fromStr(a, SWITCH_SYMBOL),
+    .exported = try ByteBuf.fromStr(a, SWITCH_SYMBOL),
+    .code = code,
+    .relocations = Vec<A64Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<A64RodataJumpEntry>.new(a),
+    .unwind = A64UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+  }
+  return .Ok(func)
+}
+
+// Builds naked AArch64 `__silk_fiber_trampoline`: `mov x0, x20; blr x19; brk #1` (12 bytes).
+fn buildA64Trampoline(a: AllocRef) -> Result<A64Function, AllocError> {
+  var code = ByteBuf.new(a)
+  _ = try a64_enc.movRr64(&mut code, a64_enc.x0(), a64_enc.x20())
+  _ = try a64_enc.blr(&mut code, a64_enc.x19())
+  _ = try a64_enc.brk(&mut code, 1)
+
+  var func: A64Function = {
+    .symbol = try ByteBuf.fromStr(a, TRAMPOLINE_SYMBOL),
+    .exported = try ByteBuf.fromStr(a, TRAMPOLINE_SYMBOL),
+    .code = code,
+    .relocations = Vec<A64Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<A64RodataJumpEntry>.new(a),
+    .unwind = A64UnwindInfo.naked(),
+    .locations = Vec<u64>.new(a),
+  }
+  return .Ok(func)
+}
+
+/// Appends naked `__silk_fiber_switch` and `__silk_fiber_trampoline` to `frag` when `frag`
+/// references either symbol and does not already define them.
+pub fn maybeAppendX86FiberRt(a: AllocRef, frag: &mut X86Fragment) -> Result<bool, AllocError> {
+  var need = x86FragReferencesSymbol(frag, SWITCH_SYMBOL)
+  || x86FragReferencesSymbol(frag, TRAMPOLINE_SYMBOL)
+  if (!need) {
+    return .Ok(false)
+  }
+  var appended = false
+  if (!x86FragDefinesSymbol(frag, SWITCH_SYMBOL)) {
+    var sw = try buildX86Switch(a)
+    try frag.functions.push(sw)
+    appended = true
+  }
+  if (!x86FragDefinesSymbol(frag, TRAMPOLINE_SYMBOL)) {
+    var tr = try buildX86Trampoline(a)
+    try frag.functions.push(tr)
+    appended = true
+  }
+  return .Ok(appended)
+}
+
+/// Appends naked `__silk_fiber_switch` and `__silk_fiber_trampoline` to `frag` when `frag`
+/// references either symbol and does not already define them.
+pub fn maybeAppendA64FiberRt(a: AllocRef, frag: &mut A64Fragment) -> Result<bool, AllocError> {
+  var need = a64FragReferencesSymbol(frag, SWITCH_SYMBOL)
+  || a64FragReferencesSymbol(frag, TRAMPOLINE_SYMBOL)
+  if (!need) {
+    return .Ok(false)
+  }
+  var appended = false
+  if (!a64FragDefinesSymbol(frag, SWITCH_SYMBOL)) {
+    var sw = try buildA64Switch(a)
+    try frag.functions.push(sw)
+    appended = true
+  }
+  if (!a64FragDefinesSymbol(frag, TRAMPOLINE_SYMBOL)) {
+    var tr = try buildA64Trampoline(a)
+    try frag.functions.push(tr)
+    appended = true
+  }
+  return .Ok(appended)
+}
+
+/// Returns `true` when any `SLKF` bitcode fragment in `fragments` (freshly emitted or loaded from
+/// the `VMFG` cache) references `__silk_fiber_switch` or `__silk_fiber_trampoline` and no fragment
+/// defines it.
+pub fn llvmFragmentsNeedFiberRt(fragments: &[ByteBuf]) -> bool {
+  var syms: [2]&[u8] = { SWITCH_SYMBOL, TRAMPOLINE_SYMBOL }
+  var si: usize = 0
+  while (si < 2) {
+    var needed = false
+    var defined = false
+    var fi: usize = 0
+    while (fi < fragments.len) {
+      var raw = fragments[fi].asBytes()
+      if (raw.len > 0) {
+        if (bitcode_mod.namesFunction(raw, syms[si])) {
+          needed = true
+        }
+        if (bitcode_mod.definesFunction(raw, syms[si])) {
+          defined = true
+        }
+      }
+      fi = fi + 1
+    }
+    if (needed && !defined) {
+      return true
+    }
+    si = si + 1
+  }
+  return false
+}
+
+fn asmSourceForTarget(tid: TargetId) -> Option<str<'static>> {
+  if (tid == TargetId.Aarch64UnknownLinuxGnu) {
+    var src: str<'static> =
+    ".text\n"
+    ".balign 16\n"
+    ".globl __silk_fiber_switch\n"
+    ".type __silk_fiber_switch, %function\n"
+    "__silk_fiber_switch:\n"
+    "  stp x19, x20, [x0, #0]\n"
+    "  stp x21, x22, [x0, #16]\n"
+    "  stp x23, x24, [x0, #32]\n"
+    "  stp x25, x26, [x0, #48]\n"
+    "  stp x27, x28, [x0, #64]\n"
+    "  stp x29, x30, [x0, #80]\n"
+    "  mov x9, sp\n"
+    "  mrs x10, fpcr\n"
+    "  stp x9, x10, [x0, #96]\n"
+    "  stp d8, d9, [x0, #112]\n"
+    "  stp d10, d11, [x0, #128]\n"
+    "  stp d12, d13, [x0, #144]\n"
+    "  stp d14, d15, [x0, #160]\n"
+    "  ldp x19, x20, [x1, #0]\n"
+    "  ldp x21, x22, [x1, #16]\n"
+    "  ldp x23, x24, [x1, #32]\n"
+    "  ldp x25, x26, [x1, #48]\n"
+    "  ldp x27, x28, [x1, #64]\n"
+    "  ldp x29, x30, [x1, #80]\n"
+    "  ldp x9, x11, [x1, #96]\n"
+    "  mov sp, x9\n"
+    "  cmp x10, x11\n"
+    "  b.eq 1f\n"
+    "  msr fpcr, x11\n"
+    "1:\n"
+    "  ldp d8, d9, [x1, #112]\n"
+    "  ldp d10, d11, [x1, #128]\n"
+    "  ldp d12, d13, [x1, #144]\n"
+    "  ldp d14, d15, [x1, #160]\n"
+    "  ret\n"
+    ".size __silk_fiber_switch, . - __silk_fiber_switch\n"
+    "\n"
+    ".balign 16\n"
+    ".globl __silk_fiber_trampoline\n"
+    ".type __silk_fiber_trampoline, %function\n"
+    "__silk_fiber_trampoline:\n"
+    "  mov x0, x20\n"
+    "  blr x19\n"
+    "  brk #1\n"
+    ".size __silk_fiber_trampoline, . - __silk_fiber_trampoline\n"
+    "\n"
+    ".section .note.GNU-stack,\"\",@progbits\n"
+    return .Some(src)
+  }
+  if (tid == TargetId.X8664AppleDarwin) {
+    var src: str<'static> =
+    ".text\n"
+    ".p2align 4\n"
+    ".globl ___silk_fiber_switch\n"
+    "___silk_fiber_switch:\n"
+    "  movq %rsp, 0(%rdi)\n"
+    "  movq %rbp, 8(%rdi)\n"
+    "  movq %rbx, 16(%rdi)\n"
+    "  movq %r12, 24(%rdi)\n"
+    "  movq %r13, 32(%rdi)\n"
+    "  movq %r14, 40(%rdi)\n"
+    "  movq %r15, 48(%rdi)\n"
+    "  stmxcsr 56(%rdi)\n"
+    "  fnstcw 60(%rdi)\n"
+    "  ldmxcsr 56(%rsi)\n"
+    "  fldcw 60(%rsi)\n"
+    "  movq 0(%rsi), %rsp\n"
+    "  movq 8(%rsi), %rbp\n"
+    "  movq 16(%rsi), %rbx\n"
+    "  movq 24(%rsi), %r12\n"
+    "  movq 32(%rsi), %r13\n"
+    "  movq 40(%rsi), %r14\n"
+    "  movq 48(%rsi), %r15\n"
+    "  retq\n"
+    "\n"
+    ".p2align 4\n"
+    ".globl ___silk_fiber_trampoline\n"
+    "___silk_fiber_trampoline:\n"
+    "  movq %r13, %rdi\n"
+    "  callq *%r12\n"
+    "  ud2\n"
+    return .Some(src)
+  }
+  if (tid == TargetId.X8664PcWindowsMsvc) {
+    // Microsoft x64: `from` in rcx, `to` in rdx. Also saves rdi, rsi, xmm6-15 and the TEB
+    // StackBase/StackLimit (gs:8, gs:16) so stack probes and the loader see the fiber stack.
+    // Layout matches `std.os.thread.FiberContext` on Windows. The trampoline reserves the
+    // 32-byte home area before calling the entry.
+    var src: str<'static> =
+    ".text\n"
+    ".p2align 4\n"
+    ".globl __silk_fiber_switch\n"
+    "__silk_fiber_switch:\n"
+    "  movq %rsp, 0(%rcx)\n"
+    "  movq %rbp, 8(%rcx)\n"
+    "  movq %rbx, 16(%rcx)\n"
+    "  movq %rdi, 24(%rcx)\n"
+    "  movq %rsi, 32(%rcx)\n"
+    "  movq %r12, 40(%rcx)\n"
+    "  movq %r13, 48(%rcx)\n"
+    "  movq %r14, 56(%rcx)\n"
+    "  movq %r15, 64(%rcx)\n"
+    "  stmxcsr 72(%rcx)\n"
+    "  fnstcw 76(%rcx)\n"
+    "  movq %gs:8, %rax\n"
+    "  movq %rax, 80(%rcx)\n"
+    "  movq %gs:16, %rax\n"
+    "  movq %rax, 88(%rcx)\n"
+    "  movups %xmm6, 96(%rcx)\n"
+    "  movups %xmm7, 112(%rcx)\n"
+    "  movups %xmm8, 128(%rcx)\n"
+    "  movups %xmm9, 144(%rcx)\n"
+    "  movups %xmm10, 160(%rcx)\n"
+    "  movups %xmm11, 176(%rcx)\n"
+    "  movups %xmm12, 192(%rcx)\n"
+    "  movups %xmm13, 208(%rcx)\n"
+    "  movups %xmm14, 224(%rcx)\n"
+    "  movups %xmm15, 240(%rcx)\n"
+    "  ldmxcsr 72(%rdx)\n"
+    "  fldcw 76(%rdx)\n"
+    "  movq 80(%rdx), %rax\n"
+    "  movq %rax, %gs:8\n"
+    "  movq 88(%rdx), %rax\n"
+    "  movq %rax, %gs:16\n"
+    "  movups 96(%rdx), %xmm6\n"
+    "  movups 112(%rdx), %xmm7\n"
+    "  movups 128(%rdx), %xmm8\n"
+    "  movups 144(%rdx), %xmm9\n"
+    "  movups 160(%rdx), %xmm10\n"
+    "  movups 176(%rdx), %xmm11\n"
+    "  movups 192(%rdx), %xmm12\n"
+    "  movups 208(%rdx), %xmm13\n"
+    "  movups 224(%rdx), %xmm14\n"
+    "  movups 240(%rdx), %xmm15\n"
+    "  movq 0(%rdx), %rsp\n"
+    "  movq 8(%rdx), %rbp\n"
+    "  movq 16(%rdx), %rbx\n"
+    "  movq 24(%rdx), %rdi\n"
+    "  movq 32(%rdx), %rsi\n"
+    "  movq 40(%rdx), %r12\n"
+    "  movq 48(%rdx), %r13\n"
+    "  movq 56(%rdx), %r14\n"
+    "  movq 64(%rdx), %r15\n"
+    "  retq\n"
+    "\n"
+    ".p2align 4\n"
+    ".globl __silk_fiber_trampoline\n"
+    "__silk_fiber_trampoline:\n"
+    "  movq %r13, %rcx\n"
+    "  subq $32, %rsp\n"
+    "  callq *%r12\n"
+    "  ud2\n"
+    return .Some(src)
+  }
+  return .None
+}
+
+fn drainFd(a: AllocRef, fd: i32) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  if (fd < 0) {
+    return .Ok(out)
+  }
+  var chunk: [4096]u8 = {}
+  while (true) {
+    var n = unsafe { os_fs.read(fd, @cast<*void>(&mut chunk[0]), 4096) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) {
+        continue
+      }
+      break
+    }
+    if (n == 0) {
+      break
+    }
+    var sl: &[u8] = { .ptr = @cast<*const u8>(&chunk[0]), .len = @cast<usize>(n) }
+    try out.pushBytes(sl)
+  }
+  return .Ok(out)
+}
+
+/// Emits and caches the native fiber runtime object file `silk_fiber_rt_<triple>_v1.o` inside
+/// `cacheDir` for the LLVM backend, returning `.Ok(.Some(path))` on supported targets and
+/// `.Ok(.None)` on targets without native fiber support.
+pub fn ensureLlvmFiberRtObject(
+  a: AllocRef,
+  tools: &CcTools,
+  target: &CTarget,
+  cacheDir: str,
+) -> Result<Option<ByteBuf>, FiberRtError> {
+  var tid = target.id()
+  var triple = llvm_codegen.clangTriple(target)
+  var isDirectX86 = tid == TargetId.X8664UnknownLinuxGnu
+  var isDirectA64 = tid == TargetId.Aarch64AppleDarwin
+  var asmOpt = asmSourceForTarget(tid)
+  var hasAsm = match asmOpt {
+    .Some(_) => true,
+    .None => false,
+  }
+  if (!isDirectX86 && !isDirectA64 && !hasAsm) {
+    return .Ok(.None)
+  }
+
+  _ = fs.mkdirAll(a, cacheDir)
+  var fileName = try mapAllocBuf(ByteBuf.fromStr(a, "silk_fiber_rt_"))
+  _ = try mapAllocBool(fileName.pushStr(triple))
+  _ = try mapAllocBool(fileName.pushStr("_v1.o"))
+  var objPath = try mapAllocBuf(path_mod.join(a, cacheDir, fileName.asStr()))
+  if (fs.exists(a, objPath.asStr())) {
+    return .Ok(.Some(objPath))
+  }
+
+  var emptyTag: &[u8] = ""
+  var pending = try mapAllocBuf(codegen_cache.pending(a, objPath.asStr(), emptyTag))
+
+  if (isDirectX86) {
+    var frag = X86Fragment.make(a)
+    var sw = try mapAllocX86Fn(buildX86Switch(a))
+    _ = try mapAllocBool(frag.functions.push(sw))
+    var tr = try mapAllocX86Fn(buildX86Trampoline(a))
+    _ = try mapAllocBool(frag.functions.push(tr))
+    var packed = match x86_elf.packFragment(a, &frag) {
+      .Ok(v) => v,
+      .Err(err) => {
+        var outErr: FiberRtError = match err {
+          X86ObjectError.Unsupported(u) => FiberRtError.Message(u.detail),
+          X86ObjectError.Alloc(e) => FiberRtError.Alloc(e),
+        }
+        return .Err(outErr)
+      },
+    }
+    match fs.writeFile(a, pending.asStr(), packed.asBytes()) {
+      .Ok(_) => {},
+      .Err(fe) => {
+        _ = fs.removeFile(a, pending.asStr())
+        if (fe == FsError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory))
+        }
+        return .Err(failMsg(a, "cannot write fiber runtime ELF object"))
+      },
+    }
+  } else if (isDirectA64) {
+    var frag = A64Fragment.make(a)
+    var sw = try mapAllocA64Fn(buildA64Switch(a))
+    _ = try mapAllocBool(frag.functions.push(sw))
+    var tr = try mapAllocA64Fn(buildA64Trampoline(a))
+    _ = try mapAllocBool(frag.functions.push(tr))
+    var packed = match a64_macho.packFragment(a, &frag, DARWIN_DEPLOY_VER) {
+      .Ok(v) => v,
+      .Err(err) => {
+        var outErr: FiberRtError = match err {
+          A64ObjectError.Unsupported(u) => FiberRtError.Message(u.detail),
+          A64ObjectError.Alloc(e) => FiberRtError.Alloc(e),
+        }
+        return .Err(outErr)
+      },
+    }
+    match fs.writeFile(a, pending.asStr(), packed.asBytes()) {
+      .Ok(_) => {},
+      .Err(fe) => {
+        _ = fs.removeFile(a, pending.asStr())
+        if (fe == FsError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory))
+        }
+        return .Err(failMsg(a, "cannot write fiber runtime Mach-O object"))
+      },
+    }
+  } else {
+    var asmBytes: &[u8] = match asmOpt {
+      .Some(s) => s,
+      .None => { return .Ok(.None) },
+    }
+    if (!tools.hasClang()) {
+      return .Err(failMsg(a, "clang is required to assemble fiber runtime for this target"))
+    }
+    var sPath = try mapAllocBuf(ByteBuf.fromStr(a, objPath.asStr()))
+    _ = try mapAllocBool(sPath.pushStr(".s"))
+    match fs.writeFile(a, sPath.asStr(), asmBytes) {
+      .Ok(_) => {},
+      .Err(fe) => {
+        if (fe == FsError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory))
+        }
+        return .Err(failMsg(a, "cannot write fiber runtime assembly"))
+      },
+    }
+    var cmd = Command.new(a, tools.clang.asStr())
+    if (tools.pathEnv.len() > 0) {
+      cmd.env("PATH", tools.pathEnv.asStr())
+    }
+    cmd.arg("-target")
+    cmd.arg(triple)
+    cmd.arg("-c")
+    cmd.arg(sPath.asStr())
+    cmd.arg("-o")
+    cmd.arg(pending.asStr())
+    cmd.stdinMode(Stdio.Null)
+    cmd.stdoutMode(Stdio.Null)
+    cmd.stderrMode(Stdio.Pipe)
+    var child = match cmd.spawn() {
+      .Ok(ch) => ch,
+      .Err(e) => {
+        _ = fs.removeFile(a, sPath.asStr())
+        _ = fs.removeFile(a, pending.asStr())
+        if (e == ProcError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory))
+        }
+        return .Err(failMsg(a, "cannot invoke clang to assemble fiber runtime"))
+      },
+    }
+    var errText = try mapAllocBuf(drainFd(a, child.stderrFd))
+    if (child.stderrFd >= 0) {
+      _ = unsafe { os_fs.close(child.stderrFd) }
+      child.stderrFd = -1
+    }
+    var statusRes = child.waitStatus()
+    _ = fs.removeFile(a, sPath.asStr())
+    var status = match statusRes {
+      .Ok(st) => st,
+      .Err(e) => {
+        _ = fs.removeFile(a, pending.asStr())
+        if (e == ProcError.AllocFailed) {
+          return .Err(.Alloc(.OutOfMemory))
+        }
+        return .Err(failMsg(a, "cannot invoke clang to assemble fiber runtime"))
+      },
+    }
+    var code: i32 = match status.code() {
+      .Some(c) => c,
+      .None => -1,
+    }
+    if (code != 0) {
+      _ = fs.removeFile(a, pending.asStr())
+      var msg = try mapAllocBuf(ByteBuf.fromStr(a, "clang failed to assemble fiber runtime"))
+      if (errText.len() > 0) {
+        _ = try mapAllocBool(msg.pushStr(":\n"))
+        _ = try mapAllocBool(msg.pushBytes(errText.asBytes()))
+      }
+      return .Err(.Message(msg))
+    }
+  }
+
+  var published = try mapAllocBool(codegen_cache.publish(a, objPath.asStr(), emptyTag, false))
+  if (!published) {
+    _ = fs.removeFile(a, pending.asStr())
+    return .Err(failMsg(a, "cannot publish fiber runtime object"))
+  }
+  return .Ok(.Some(objPath))
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+static if (Build.isTest) {
+  fn makeStubX86Fn(a: AllocRef, name: &[u8], refSym: Option<&[u8]>) -> X86Function {
+    var syms = Vec<ByteBuf>.new(a)
+    match refSym {
+      .Some(s) => { _ = expectOk(syms.push(expectOk(ByteBuf.fromSlice(a, s)))) },
+      .None => {},
+    }
+    var f: X86Function = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, name)),
+      .exported = expectOk(ByteBuf.fromSlice(a, name)),
+      .code = ByteBuf.new(a),
+      .relocations = Vec<X86Relocation>.new(a),
+      .symbols = syms,
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<X86RodataJumpEntry>.new(a),
+      .unwind = X86UnwindInfo.frameOnly(),
+      .locations = Vec<u64>.new(a),
+      .align64 = false,
+    }
+    return f
+  }
+
+  fn makeStubA64Fn(a: AllocRef, name: &[u8], refSym: Option<&[u8]>) -> A64Function {
+    var syms = Vec<ByteBuf>.new(a)
+    match refSym {
+      .Some(s) => { _ = expectOk(syms.push(expectOk(ByteBuf.fromSlice(a, s)))) },
+      .None => {},
+    }
+    var f: A64Function = {
+      .symbol = expectOk(ByteBuf.fromSlice(a, name)),
+      .exported = expectOk(ByteBuf.fromSlice(a, name)),
+      .code = ByteBuf.new(a),
+      .relocations = Vec<A64Relocation>.new(a),
+      .symbols = syms,
+      .rodata = ByteBuf.new(a),
+      .rodataJumps = Vec<A64RodataJumpEntry>.new(a),
+      .unwind = A64UnwindInfo.frameOnly(),
+      .locations = Vec<u64>.new(a),
+    }
+    return f
+  }
+
+  fn makeBitcodeFragmentWithFn(a: AllocRef, fnName: &[u8], defineBody: bool) -> ByteBuf {
+    var m = BitcodeModule.make(a)
+    var vTy = expectOk(m.voidType())
+    var emptyParams: &[u64] = { .ptr = nullptr, .len = 0 }
+    var fnTy = expectOk(m.function(vTy, emptyParams, false))
+    if (defineBody) {
+      var fnRef = expectOk(m.defineFunction(fnName, fnTy, bitcode_mod.linkExternal(), 0))
+      var emptyNames: &[u64] = { .ptr = nullptr, .len = 0 }
+      _ = expectOk(m.beginBody(fnRef, emptyParams, emptyNames))
+      var entry = expectOk(m.newBlock(bitcode_mod.named(bitcode_mod.prefixBlock, 0)))
+      m.startBlock(entry)
+      _ = expectOk(m.retVoid())
+      _ = expectOk(m.endBody())
+    } else {
+      _ = expectOk(m.declareFunction(fnName, fnTy, 0))
+    }
+    return expectOk(m.serialize())
+  }
+
+  test "lang.fiber_rt maybeAppendX86FiberRt ref, no-ref, object-ref, and already-defined" {
+    var a = testAlloc()
+
+    // 1. No reference -> nothing appended.
+    var noRef = X86Fragment.make(a)
+    _ = expectOk(noRef.functions.push(makeStubX86Fn(a, "plain_fn", .None)))
+    expectFalse(expectOk(maybeAppendX86FiberRt(a, &mut noRef)))
+    expectEqual(noRef.functions.len(), 1usize)
+
+    // 2. Function symbol reference -> appends 69-byte switch + 8-byte trampoline with naked unwind.
+    var withRef = X86Fragment.make(a)
+    var swSym: &[u8] = SWITCH_SYMBOL
+    _ = expectOk(withRef.functions.push(makeStubX86Fn(a, "caller_fn", .Some(swSym))))
+    expectTrue(expectOk(maybeAppendX86FiberRt(a, &mut withRef)))
+    expectEqual(withRef.functions.len(), 3usize)
+
+    var fns = withRef.functions.asSlice()
+    expectStrEqual(fns[1].symbol.asStr(), SWITCH_SYMBOL)
+    expectStrEqual(fns[1].exported.asStr(), SWITCH_SYMBOL)
+    expectEqual(fns[1].code.len(), 69usize)
+    expectEqual(fns[1].code.asBytes()[68], 0xC3u8) // ret
+    expectFalse(fns[1].unwind.hasFramePointer)
+    expectEqual(fns[1].unwind.framelessCfaOffset, 0u32)
+    expectEqual(fns[1].unwind.pushRbpEnd, 0u8)
+    expectEqual(fns[1].unwind.movRbpEnd, 0u8)
+
+    expectStrEqual(fns[2].symbol.asStr(), TRAMPOLINE_SYMBOL)
+    expectStrEqual(fns[2].exported.asStr(), TRAMPOLINE_SYMBOL)
+    expectEqual(fns[2].code.len(), 8usize)
+    expectEqual(fns[2].code.asBytes()[6], 0x0Fu8) // ud2
+    expectEqual(fns[2].code.asBytes()[7], 0x0Bu8)
+    expectFalse(fns[2].unwind.hasFramePointer)
+    expectEqual(fns[2].unwind.framelessCfaOffset, 0u32)
+
+    // 3. Calling again when already defined is a no-op (no duplicates).
+    expectFalse(expectOk(maybeAppendX86FiberRt(a, &mut withRef)))
+    expectEqual(withRef.functions.len(), 3usize)
+
+    // 4. Static object pointer reference to trampoline triggers appending both; pre-defined switch skipped.
+    var objRef = X86Fragment.make(a)
+    _ = expectOk(objRef.functions.push(makeStubX86Fn(a, SWITCH_SYMBOL, .None)))
+    var ptrs = Vec<X86Pointer>.new(a)
+    var p: X86Pointer = {
+      .offset = 0,
+      .symbol = expectOk(ByteBuf.fromStr(a, TRAMPOLINE_SYMBOL)),
+      .addend = 0,
+      .size = 8,
+    }
+    _ = expectOk(ptrs.push(p))
+    var img = expectOk(ByteBuf.fromStr(a, "\0\0\0\0\0\0\0\0"))
+    var obj: X86Object = {
+      .symbol = expectOk(ByteBuf.fromStr(a, "fiber_vtable")),
+      .alignment = 8,
+      .image = img,
+      .pointers = ptrs,
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .seen = false,
+    }
+    _ = expectOk(objRef.objects.push(obj))
+    expectTrue(expectOk(maybeAppendX86FiberRt(a, &mut objRef)))
+    expectEqual(objRef.functions.len(), 2usize)
+    expectStrEqual(objRef.functions.asSlice()[1].symbol.asStr(), TRAMPOLINE_SYMBOL)
+  }
+
+  test "lang.fiber_rt maybeAppendA64FiberRt ref, no-ref, and already-defined" {
+    var a = testAlloc()
+
+    var noRef = A64Fragment.make(a)
+    _ = expectOk(noRef.functions.push(makeStubA64Fn(a, "plain_a64", .None)))
+    expectFalse(expectOk(maybeAppendA64FiberRt(a, &mut noRef)))
+    expectEqual(noRef.functions.len(), 1usize)
+
+    var withRef = A64Fragment.make(a)
+    var trSym: &[u8] = TRAMPOLINE_SYMBOL
+    _ = expectOk(withRef.functions.push(makeStubA64Fn(a, "caller_a64", .Some(trSym))))
+    expectTrue(expectOk(maybeAppendA64FiberRt(a, &mut withRef)))
+    expectEqual(withRef.functions.len(), 3usize)
+
+    var fns = withRef.functions.asSlice()
+    expectStrEqual(fns[1].symbol.asStr(), SWITCH_SYMBOL)
+    expectStrEqual(fns[1].exported.asStr(), SWITCH_SYMBOL)
+    expectEqual(fns[1].code.len(), 116usize) // 29 AArch64 instructions
+    expectEqual(readU32Le(fns[1].code.asBytes(), 112), 0xD65F03C0u32) // ret
+    expectFalse(fns[1].unwind.hasFramePointer)
+    expectEqual(fns[1].unwind.frameBytes, 0u64)
+    expectEqual(fns[1].unwind.prologueEnd, 0u8)
+
+    expectStrEqual(fns[2].symbol.asStr(), TRAMPOLINE_SYMBOL)
+    expectStrEqual(fns[2].exported.asStr(), TRAMPOLINE_SYMBOL)
+    expectEqual(fns[2].code.len(), 12usize) // mov x0, x20; blr x19; brk #1
+    expectFalse(fns[2].unwind.hasFramePointer)
+    expectEqual(fns[2].unwind.frameBytes, 0u64)
+
+    // Already-defined -> idempotent.
+    expectFalse(expectOk(maybeAppendA64FiberRt(a, &mut withRef)))
+    expectEqual(withRef.functions.len(), 3usize)
+  }
+
+  test "lang.fiber_rt llvmFragmentsNeedFiberRt detection" {
+    var a = testAlloc()
+
+    var otherFrag = makeBitcodeFragmentWithFn(a, "some_other_fn", true)
+    var declSwitch = makeBitcodeFragmentWithFn(a, SWITCH_SYMBOL, false)
+    var defSwitch = makeBitcodeFragmentWithFn(a, SWITCH_SYMBOL, true)
+    var declTramp = makeBitcodeFragmentWithFn(a, TRAMPOLINE_SYMBOL, false)
+
+    // Unrelated fragment -> false.
+    var v1 = Vec<ByteBuf>.new(a)
+    _ = expectOk(v1.push(otherFrag))
+    expectFalse(llvmFragmentsNeedFiberRt(v1.asSlice()))
+
+    // Declaring switch without definition -> true.
+    var v2 = Vec<ByteBuf>.new(a)
+    _ = expectOk(v2.push(declSwitch))
+    expectTrue(llvmFragmentsNeedFiberRt(v2.asSlice()))
+
+    // Declaring + defining switch across fragments -> false.
+    _ = expectOk(v2.push(defSwitch))
+    expectFalse(llvmFragmentsNeedFiberRt(v2.asSlice()))
+
+    // Declaring trampoline without definition -> true.
+    _ = expectOk(v2.push(declTramp))
+    expectTrue(llvmFragmentsNeedFiberRt(v2.asSlice()))
+  }
+
+  test "lang.fiber_rt ensureLlvmFiberRtObject ELF, Mach-O, cache hit, and fallback checks" {
+    var a = testAlloc()
+    var td = expectOk(tempDir())
+    var tools = CcTools.none(a)
+
+    // 1. x86_64-unknown-linux-gnu direct ELF64 object + cache hit.
+    var linuxX64 = CTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var x86Path = expectSome(expectOk(ensureLlvmFiberRtObject(a, &tools, &linuxX64, td.path())))
+    expectTrue(fs.exists(a, x86Path.asStr()))
+    var elfBytes = expectOk(fs.readFile(a, x86Path.asStr()))
+    expectTrue(elfBytes.len() >= 64)
+    expectEqual(elfBytes.asBytes()[0], 0x7Fu8)
+    expectEqual(elfBytes.asBytes()[1], @cast<u8>('E'))
+    expectEqual(elfBytes.asBytes()[2], @cast<u8>('L'))
+    expectEqual(elfBytes.asBytes()[3], @cast<u8>('F'))
+    expectEqual(readU16Le(elfBytes.asBytes(), 18), 62u16) // EM_X86_64
+    var x86PathHit = expectSome(expectOk(ensureLlvmFiberRtObject(a, &tools, &linuxX64, td.path())))
+    expectStrEqual(x86PathHit.asStr(), x86Path.asStr())
+
+    // 2. aarch64-apple-darwin direct Mach-O 64-bit object + cache hit.
+    var darwinA64 = CTarget.forId(TargetId.Aarch64AppleDarwin)
+    var a64Path = expectSome(expectOk(ensureLlvmFiberRtObject(a, &tools, &darwinA64, td.path())))
+    expectTrue(fs.exists(a, a64Path.asStr()))
+    var machoBytes = expectOk(fs.readFile(a, a64Path.asStr()))
+    expectTrue(machoBytes.len() >= 32)
+    expectEqual(readU32Le(machoBytes.asBytes(), 0), 0xFEEDFACFu32) // MH_MAGIC_64
+    var a64PathHit = expectSome(expectOk(ensureLlvmFiberRtObject(a, &tools, &darwinA64, td.path())))
+    expectStrEqual(a64PathHit.asStr(), a64Path.asStr())
+
+    // 3. Unsupported target (wasm32) returns .Ok(.None).
+    var wasm32 = CTarget.forId(TargetId.Wasm32UnknownUnknown)
+    expectNone(expectOk(ensureLlvmFiberRtObject(a, &tools, &wasm32, td.path())))
+
+    // 4. Assembly-fallback target (aarch64-linux) with no Clang returns error message.
+    var linuxA64 = CTarget.forId(TargetId.Aarch64UnknownLinuxGnu)
+    match ensureLlvmFiberRtObject(a, &tools, &linuxA64, td.path()) {
+      .Ok(_) => { expectTrue(false) },
+      .Err(err) => {
+        expectTrue(err.asBytes().len > 0)
+      },
+    }
+  }
+}

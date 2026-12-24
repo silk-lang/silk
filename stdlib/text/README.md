@@ -1,4 +1,4 @@
-# Text in Vel
+# Text in Silk
 
 All positions in the string APIs below are UTF-8 byte offsets, and ranges exclude the end. Use `std.text.utf8.isValid` before processing untrusted input when malformed bytes must be rejected.
 
@@ -16,7 +16,7 @@ All positions in the string APIs below are UTF-8 byte offsets, and ranges exclud
 | `std.text.script_itemization` | `scripts(alloc, text, &mut out)` appends shaping runs, resolving shared script sets and paired brackets. |
 | `std.text.vertical_text` | `orientations(text, &mut out)` appends upright and rotated fallback runs at grapheme boundaries. |
 
-```vel
+```silk
 import std.text.segmentation { GraphemeCursor }
 
 fn main() -> i32 {
@@ -32,9 +32,9 @@ Segmentation and text layout use U+FFFD for each malformed byte. Keep the same i
 
 ## Source and verification
 
-The packed tables and algorithms come from [Silk 2a50c925b](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/text), [Unicode License v3](LICENSE-unicode) and [Silk MIT](LICENSE-silk). The packed values in `unicode_data.vel` and enum ordinals in `unicode_properties.vel` are one versioned unit. Regenerate together from [Silk's Unicode data generator](https://github.com/silk-lang/silk/tree/2a50c925b/scripts/unicode) when upgrading. The UTF-8 and normalization integration keeps Vel's permissive treatment of source bytes.
+The packed tables and algorithms come from [the original Silk library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/text), [Unicode License v3](LICENSE-unicode) and [Silk MIT](LICENSE-silk). The packed values in `unicode_data.silk` and enum ordinals in `unicode_properties.silk` are one versioned unit. Regenerate together from [Silk's Unicode data generator](https://github.com/silk-lang/silk/tree/2a50c925b/scripts/unicode) when upgrading. The UTF-8 and normalization integration keeps Silk's permissive treatment of source bytes.
 
-The optional conformance programs use the seven Unicode 18 test files identified in [test.sum](../../tools/unicode/test.sum). Run from the repository root on Linux with Vel on PATH. The fixtures live in a temporary directory, outside the regular test suite.
+The optional conformance programs use the seven Unicode 18 test files identified in [test.sum](../../tools/unicode/test.sum). Run from the repository root on Linux with Silk on PATH. The fixtures live in a temporary directory, outside the regular test suite.
 
 ```sh
 set -e
@@ -46,7 +46,7 @@ done < tools/unicode/test.sum
 manifest="$PWD/tools/unicode/test.sum"
 (cd "$fixtures" && sha256sum -c "$manifest")
 for name in boundaries bidi; do
-  vel --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$fixtures/$name" "tools/unicode/$name.vel"
+  silk --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$fixtures/$name" "tools/unicode/$name.silk"
   (cd "$fixtures" && "./$name")
 done
 ```

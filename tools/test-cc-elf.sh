@@ -3,16 +3,16 @@
 # and independent ELF producers/consumers. Requires clang, lld, binutils
 # and llvm-dwarfdump on PATH (install the Clang, LLD and LLVM packages).
 set -eu
-vel=$(realpath "${1:?usage: tools/test-cc-elf.sh /path/to/vel}")
-export VEL_NO_LLVM_DAEMON=1
+silk=$(realpath "${1:?usage: tools/test-cc-elf.sh /path/to/silk}")
+export SILK_NO_LLVM_DAEMON=1
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cd "$dir"
 
 # Exercise stdin and quoted includes without creating a source file named "-".
 printf '#define WORD 123\n' > value.h
-printf '#include "value.h"\nint n = WORD;\n' | "$vel" cc -E -P - | grep -q 'int n = 123;'
-"$vel" cc --version | grep -q 'vel cc'
+printf '#include "value.h"\nint n = WORD;\n' | "$silk" cc -E -P - | grep -q 'int n = 123;'
+"$silk" cc --version | grep -q 'silk cc'
 
 # These inputs test C semantics, including a change of signedness with a warm cache.
 printf '/* \377 */\nstatic const char bytes[] = "\377";\n' > main.c
@@ -58,7 +58,7 @@ ar rcs library.a lib.o
 printf 'extern int missing(void); int dead(void) {return missing();}\n' > dead.c
 clang -ffunction-sections -c dead.c
 for be in direct llvm; do
-  cc() { "$vel" cc --backend="$be" "$@"; }
+  cc() { "$silk" cc --backend="$be" "$@"; }
   cc -std=gnu99 -O0 -fsigned-char -funsigned-char main.c empty.o -o probe 2>log
   test ! -s log || { cat log; exit 1; }
   ./probe

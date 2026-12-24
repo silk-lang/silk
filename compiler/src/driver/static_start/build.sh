@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild `../elf_static_start.vel` from the files here. Needs Clang, LLD and llvm-objcopy.
+# Rebuild `../elf_static_start.silk` from the files here. Needs Clang, LLD and llvm-objcopy.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -47,9 +47,9 @@ pub fn object(a: AllocRef) -> Result<ByteBuf, AllocError> {
   return decoded(a, OBJECT)
 }
 
-/// What programs from `vel cc` can use on top of [`object`].
+/// What programs from `silk cc` can use on top of [`object`].
 pub fn cLibrary(a: AllocRef) -> Result<ByteBuf, AllocError> {
   return decoded(a, C_LIBRARY)
 }
 END
-} > "$here/../elf_static_start.vel"
+} > "$here/../elf_static_start.silk"

@@ -26,7 +26,7 @@ The token scanner has no depth limit and does not check container counts.
 
 ## Typed records
 
-```vel
+```silk
 import std.schema.msgpack as codec
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }

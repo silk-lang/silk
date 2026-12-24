@@ -1,10 +1,10 @@
 # Measuring a batch
 
-Run the [Levenshtein example](../../examples/bench/main.vel) from the repository root.
+Run the [Levenshtein example](../../examples/bench/main.silk) from the repository root.
 
 ```sh
-vel --stdlib "$PWD/stdlib" --root examples/bench -O3 -o /tmp/vel-bench examples/bench/main.vel
-/tmp/vel-bench > samples.jsonl
+silk --stdlib "$PWD/stdlib" --root examples/bench -O3 -o /tmp/silk-bench examples/bench/main.silk
+/tmp/silk-bench > samples.jsonl
 ```
 
 The example checks two warmups and records nine batches of 1,024 distances each. Each batch must return a checksum of 3,072. The program writes the median nanoseconds per distance to stderr. Each JSON line on stdout retains the name, iteration count, warmup count, checksum and chronological **nanoseconds per batch** in `samplesNs`. Divide by `iterations` for a per-operation time.
@@ -27,11 +27,11 @@ The ratio is the candidate median divided by the baseline median. A ratio of 0.8
 Append the example's stdout to one JSON Lines file per experiment. The history reader accepts both unlabelled records and records from `std.bench.report.appendRun(out, name, options, samples, run)`. A `report.Run` contains the revision, machine identifier and build profile, such as `direct-O3`. Keep the profile consistent across revisions.
 
 ```sh
-/tmp/vel-bench >> runs.jsonl
-vel --stdlib "$PWD/stdlib" --root examples/bench -O3 -o /tmp/vel-history examples/bench/history.vel
-/tmp/vel-history runs.jsonl
+/tmp/silk-bench >> runs.jsonl
+silk --stdlib "$PWD/stdlib" --root examples/bench -O3 -o /tmp/silk-history examples/bench/history.silk
+/tmp/silk-history runs.jsonl
 ```
 
-[History](history.vel) owns the parsed sample data. `History.parse(a, bytes)` handles CRLF, blank lines and a final record without a newline. `History.load(a, path)` reads the complete file first. Each trimmed record has a 1 MiB limit and accepts up to 65,536 unsigned timings. The reader reports the one-based physical line of malformed records. Use trusted, size-limited input files.
+[History](history.silk) owns the parsed sample data. `History.parse(a, bytes)` handles CRLF, blank lines and a final record without a newline. `History.load(a, path)` reads the complete file first. Each trimmed record has a 1 MiB limit and accepts up to 65,536 unsigned timings. The reader reports the one-based physical line of malformed records. Use trusted, size-limited input files.
 
 `history.rows()` preserves input order. `history.previous(i)` returns the previous matching index. `history.compare(i, j, tolerance, scratch, draws)` uses the same bootstrap as above. Comparisons require explicit machine and profile values, equal benchmark names, checksums, iteration counts and warmup counts. Unlabelled samples can still be summarized and displayed with `history.markdown(a)`. The report gives batch durations and iteration counts separately.

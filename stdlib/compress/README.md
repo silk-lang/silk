@@ -1,8 +1,8 @@
 # std.compress
 
-Bounded complete-buffer compression and archive codecs in Vel. Adapted from [Silk's compression library](https://github.com/silk-lang/silk/tree/2a50c925bba091f44bf96cb1e5de2d59ac27ce38/stdlib/silk/compress) under its [MIT license](LICENSE).
+Bounded complete-buffer compression and archive codecs in Silk. Adapted from [the original Silk compression library](https://github.com/silk-lang/silk/tree/2a50c925bba091f44bf96cb1e5de2d59ac27ce38/stdlib/silk/compress) under its [MIT license](LICENSE).
 
-```vel
+```silk
 import std.compress
 
 fn main() -> i32 {
@@ -32,7 +32,7 @@ Import only the codecs needed. These implementations require no external librari
 | Import | Operations and limits |
 |---|---|
 | `std.compress.brotli` | `decode(allocator, input, output)` consumes one RFC 7932 stream, including metadata, context maps, [dictionary and word transforms](LICENSE-brotli). The `AllocRef` supplies one temporary workspace of about 1.1 MiB, freed before return. `encode(input, output)` writes a 22-bit-window stream with stored or uniform-run blocks. |
-| `std.compress.lzma` | `decode(input, output)` for LZMA-alone and `decode2(input, output, dictionaryBytes)` for raw LZMA2. Uses a fixed probability table for lc + lp up to 4. Adapted from Silk and [Zig](LICENSE-zig). |
+| `std.compress.lzma` | `decode(input, output)` for LZMA-alone and `decode2(input, output, dictionaryBytes)` for raw LZMA2. Uses a fixed probability table for lc + lp up to 4. Adapted from the original Silk library and [Zig](LICENSE-zig). |
 | `std.compress.xz` | `decode(input, output)` supports multiple streams and blocks with one LZMA2 filter. Validates the index, header, footer and block integrity checks (none, CRC-32, CRC-64 or SHA-256). |
 | `std.compress.zstd` | `decode(input, output)` accepts concatenated and skippable frames, raw, RLE and compressed blocks, and checksums. No external dictionaries. Unused output bytes serve as literal scratch space. `encode(input, output)` writes checksummed frames using only raw and RLE blocks. |
 
@@ -40,7 +40,7 @@ Import only the codecs needed. These implementations require no external librari
 
 `std.compress.tar` and `std.compress.zip` share `std.compress.archive.File` and `ArchiveError`. Both accept `write(files, output)` and return the used length. Each input record has a relative name without a trailing slash, a data slice, an executable flag and a directory flag. Directories take empty data. Writers omit variable timestamps.
 
-```vel
+```silk
 import std.compress.zip
 import std.compress.archive { File, ArchiveError }
 

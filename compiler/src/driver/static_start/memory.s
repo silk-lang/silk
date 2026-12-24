@@ -10,21 +10,21 @@ _start:
   xor ebp, ebp
   mov rdi, rsp
   and rsp, -16
-  call __vel_rt_start
+  call __silk_rt_start
   hlt
 .size _start,.-_start
 
-# long __vel_rt_syscall(long a, long b, long c, long d, long e, long f, long number)
-.section .text.__vel_rt_syscall,"ax",@progbits
-.globl __vel_rt_syscall
-.type __vel_rt_syscall,@function
+# long __silk_rt_syscall(long a, long b, long c, long d, long e, long f, long number)
+.section .text.__silk_rt_syscall,"ax",@progbits
+.globl __silk_rt_syscall
+.type __silk_rt_syscall,@function
 .p2align 4
-__vel_rt_syscall:
+__silk_rt_syscall:
   mov r10, rcx
   mov rax, [rsp+8]
   syscall
   ret
-.size __vel_rt_syscall,.-__vel_rt_syscall
+.size __silk_rt_syscall,.-__silk_rt_syscall
 
 .section .text.memmove,"ax",@progbits
 .globl memmove

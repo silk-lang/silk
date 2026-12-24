@@ -1,0 +1,856 @@
+//! Silk / C23 typed-unit -> DWARF v4 debug info builder (`lang.dwarf_emit`, `-g`).
+//!
+//! Translates `lang.type.TypeArena` types (base types including `DW_ATE_decimal_float` for
+//! `_Decimal32`/`64`/`128`, `DW_ATE_complex_float`, `_BitInt(N)`, pointers, checked references
+//! `&T`/`&mut T`, brand/lifetime wrappers, qualifiers, typedefs, structs/unions with byte and
+//! bit-field members, enums, arrays), file-scope globals (respecting `isImported` and canonical
+//! `linkNameIdx`), and defined functions (with parameters and local variables) into a
+//! `backend.dwarf_debug.DwarfUnit` ready for `AArch64MachOObject.packFragmentWithDwarf` and
+//! `X86ElfObject.packFragmentWithDwarf`.
+import backend.aarch64_object { Fragment as A64Fragment }
+import backend.dwarf_debug {
+  BaseEncoding,
+  DwarfUnit,
+  EnumeratorDesc,
+  GlobalVarDesc,
+  InlinedDesc,
+  LineRow,
+  MemberDesc,
+  OriginDesc,
+  SubprogramDesc,
+  TextSpans,
+  TypeKind as DwarfTypeKind,
+  VarDesc,
+  voidTypeId,
+}
+import backend.ssa_function { copyOfPlace }
+import backend.x86_object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Relocation as X86Relocation,
+  RodataJumpEntry as X86RodataJump,
+}
+import backend.x86_unwind { UnwindInfo as X86UnwindInfo }
+import c.embed { EmbedPool }
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.loc { NO_INSTANCE, PositionMap }
+import c.macro_table { ChunkPool }
+import c.standard { LanguageMode }
+import lang.layout as Layout
+import lang.module_graph { ModuleImportEdge }
+import lang.module_interface { ModuleInterface }
+import lang.parser { DeclSession, SilkParseConfig, parseUnitWithSilk }
+import lang.scope { BodyScope, DeclKind, Linkage }
+import lang.stmt { LocalDecl, TypedBody, parseFunctionBody }
+import lang.token_stream { lexSilkUnit }
+import lang.type {
+  ArrayKind,
+  QUAL_CONST,
+  QUAL_RESTRICT,
+  QUAL_VOLATILE,
+  ScalarKind,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.typed_tree { LOCAL_MODULE, NO_LINK_NAME, TypedUnit }
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+/// A call in a function that a copy of a body with lines and variables of its own replaced.
+pub owned struct CopiedBody {
+  /// The index of the body in the unit.
+  pub body: usize,
+  /// The place of the call, as the line table has them.
+  pub call: u64,
+  /// Where each of the body's locals is in the frame of the function, or 0.
+  pub places: Vec<i32>,
+}
+
+const CACHE_UNSEEN: usize = ~0usize - 1usize
+const CACHE_IN_PROGRESS: usize = ~0usize - 2usize
+
+fn alignUpU64(v: u64, align: u64) -> u64 {
+  if (align <= 1) {
+    return v
+  }
+  const rem = v % align
+  if (rem == 0) {
+    return v
+  }
+  return v + (align - rem)
+}
+
+fn scalarDebugName(kind: ScalarKind) -> str<'static> {
+  match kind {
+    ScalarKind.Void => { return "void" },
+    ScalarKind.Bool => { return "_Bool" },
+    ScalarKind.Char => { return "char" },
+    ScalarKind.SignedChar => { return "signed char" },
+    ScalarKind.UnsignedChar => { return "unsigned char" },
+    ScalarKind.Short => { return "short" },
+    ScalarKind.UnsignedShort => { return "unsigned short" },
+    ScalarKind.Int => { return "int" },
+    ScalarKind.UnsignedInt => { return "unsigned int" },
+    ScalarKind.Long => { return "long" },
+    ScalarKind.UnsignedLong => { return "unsigned long" },
+    ScalarKind.LongLong => { return "long long" },
+    ScalarKind.UnsignedLongLong => { return "unsigned long long" },
+    ScalarKind.Int128 => { return "__int128" },
+    ScalarKind.UnsignedInt128 => { return "unsigned __int128" },
+    ScalarKind.Float => { return "float" },
+    ScalarKind.Double => { return "double" },
+    ScalarKind.LongDouble => { return "long double" },
+    ScalarKind.NullPtrT => { return "nullptr_t" },
+    ScalarKind.ComplexFloat => { return "complex float" },
+    ScalarKind.ComplexDouble => { return "complex double" },
+    ScalarKind.ComplexLongDouble => { return "complex long double" },
+    ScalarKind.Decimal32 => { return "_Decimal32" },
+    ScalarKind.Decimal64 => { return "_Decimal64" },
+    ScalarKind.Decimal128 => { return "_Decimal128" },
+    ScalarKind.Decimal64x => { return "_Decimal64x" },
+    ScalarKind.Decimal128x => { return "_Decimal128x" },
+    ScalarKind.Float16 => { return "_Float16" },
+    ScalarKind.Float32 => { return "_Float32" },
+    ScalarKind.Float64 => { return "_Float64" },
+    ScalarKind.Float128 => { return "_Float128" },
+    ScalarKind.Float32x => { return "_Float32x" },
+    ScalarKind.Float64x => { return "_Float64x" },
+    ScalarKind.Float128x => { return "_Float128x" },
+    ScalarKind.ImaginaryFloat => { return "float _Imaginary" },
+    ScalarKind.ImaginaryDouble => { return "double _Imaginary" },
+    ScalarKind.ImaginaryLongDouble => { return "long double _Imaginary" },
+    ScalarKind.ImaginaryFloat16 => { return "_Float16 _Imaginary" },
+    ScalarKind.ImaginaryFloat32 => { return "_Float32 _Imaginary" },
+    ScalarKind.ImaginaryFloat64 => { return "_Float64 _Imaginary" },
+    ScalarKind.ImaginaryFloat128 => { return "_Float128 _Imaginary" },
+    ScalarKind.ImaginaryFloat32x => { return "_Float32x _Imaginary" },
+    ScalarKind.ImaginaryFloat64x => { return "_Float64x _Imaginary" },
+    ScalarKind.ImaginaryFloat128x => { return "_Float128x _Imaginary" },
+    ScalarKind.ComplexFloat16 => { return "complex _Float16" },
+    ScalarKind.ComplexFloat32 => { return "complex _Float32" },
+    ScalarKind.ComplexFloat64 => { return "complex _Float64" },
+    ScalarKind.ComplexFloat128 => { return "complex _Float128" },
+    ScalarKind.ComplexFloat32x => { return "complex _Float32x" },
+    ScalarKind.ComplexFloat64x => { return "complex _Float64x" },
+    ScalarKind.ComplexFloat128x => { return "complex _Float128x" },
+  }
+}
+
+fn scalarDebugEncoding(kind: ScalarKind, target: &CTarget) -> u8 {
+  match kind {
+    ScalarKind.Bool => { return BaseEncoding.boolean() },
+    ScalarKind.Char => {
+      return target.charSigned() ? BaseEncoding.signedChar() : BaseEncoding.unsignedChar()
+    },
+    ScalarKind.SignedChar => { return BaseEncoding.signedChar() },
+    ScalarKind.UnsignedChar => { return BaseEncoding.unsignedChar() },
+    ScalarKind.Short => { return BaseEncoding.signedInt() },
+    ScalarKind.Int => { return BaseEncoding.signedInt() },
+    ScalarKind.Long => { return BaseEncoding.signedInt() },
+    ScalarKind.LongLong => { return BaseEncoding.signedInt() },
+    ScalarKind.Int128 => { return BaseEncoding.signedInt() },
+    ScalarKind.UnsignedShort => { return BaseEncoding.unsignedInt() },
+    ScalarKind.UnsignedInt => { return BaseEncoding.unsignedInt() },
+    ScalarKind.UnsignedLong => { return BaseEncoding.unsignedInt() },
+    ScalarKind.UnsignedLongLong => { return BaseEncoding.unsignedInt() },
+    ScalarKind.UnsignedInt128 => { return BaseEncoding.unsignedInt() },
+    ScalarKind.NullPtrT => { return BaseEncoding.unsignedInt() },
+    ScalarKind.Decimal32 => { return BaseEncoding.decimalFloat() },
+    ScalarKind.Decimal64 => { return BaseEncoding.decimalFloat() },
+    ScalarKind.Decimal128 => { return BaseEncoding.decimalFloat() },
+    ScalarKind.Decimal64x => { return BaseEncoding.decimalFloat() },
+    ScalarKind.Decimal128x => { return BaseEncoding.decimalFloat() },
+    ScalarKind.ComplexFloat => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexDouble => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexLongDouble => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat16 => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat32 => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat64 => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat128 => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat32x => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat64x => { return BaseEncoding.complexFloat() },
+    ScalarKind.ComplexFloat128x => { return BaseEncoding.complexFloat() },
+    _ => { return BaseEncoding.floating() },
+  }
+}
+
+fn appendDecimalU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  if (v >= 10) {
+    try appendDecimalU32(out, v / 10)
+  }
+  try out.push(@cast<u8>(48 + (v % 10)))
+  return .Ok(true)
+}
+
+owned struct DwarfTypeMapper {
+  typeCache: Vec<usize>,
+  arrayIndexType: usize,
+  ptrBytes: u64,
+}
+
+impl DwarfTypeMapper {
+  fn make(a: AllocRef, arena: &TypeArena, target: &CTarget) -> Result<DwarfTypeMapper, AllocError> {
+    const n = arena.typeCount()
+    var cache = try Vec<usize>.withCapacity(a, n)
+    var i: usize = 0
+    while (i < n) {
+      try cache.push(CACHE_UNSEEN)
+      i = i + 1usize
+    }
+    return .Ok(DwarfTypeMapper {
+      .typeCache = cache,
+      .arrayIndexType = CACHE_UNSEEN,
+      .ptrBytes = @cast<u64>(target.pointerLayout().size),
+    })
+  }
+
+  fn ensureIndexType(self: &mut Self, cu: &mut DwarfUnit) -> Result<usize, AllocError> {
+    if (self.arrayIndexType == CACHE_UNSEEN) {
+      const idxName: &[u8] = "__ARRAY_SIZE_TYPE__"
+      self.arrayIndexType = try cu.addBaseType(idxName, BaseEncoding.unsignedInt(), self.ptrBytes)
+    }
+    return .Ok(self.arrayIndexType)
+  }
+
+  fn emitType(
+    self: &mut Self,
+    a: AllocRef,
+    ty: TypeId,
+    arena: &TypeArena,
+    target: &CTarget,
+    cu: &mut DwarfUnit,
+    depth: u32,
+  ) -> Result<usize, AllocError> {
+    if (!ty.isValid() || depth > 24) {
+      return .Ok(voidTypeId())
+    }
+    const idx = @cast<usize>(ty.index)
+    if (idx >= self.typeCache.len()) {
+      return .Ok(voidTypeId())
+    }
+    const cached = self.typeCache.asSlice()[idx]
+    if (cached == CACHE_IN_PROGRESS) {
+      return .Ok(voidTypeId())
+    }
+    if (cached != CACHE_UNSEEN) {
+      return .Ok(cached)
+    }
+    self.typeCache.asMutSlice()[idx] = CACHE_IN_PROGRESS
+
+    const node = arena.node(ty)
+    var result: usize = voidTypeId()
+    match node.kind {
+      TypeKind.Scalar => {
+        if (node.scalar == ScalarKind.Void) {
+          result = voidTypeId()
+        } else {
+          var sz: u64 = 1
+          match Layout.scalarLayout(node.scalar, target) {
+            .Some(value) => { sz = value.size },
+            .None => {},
+          }
+          result = try cu.addBaseType(scalarDebugName(node.scalar), scalarDebugEncoding(node.scalar, target), sz)
+        }
+      },
+      TypeKind.BitInt => {
+        var name = ByteBuf.new(a)
+        if (!node.bitIntSigned) {
+          const unsPrefix: &[u8] = "unsigned "
+          try name.pushBytes(unsPrefix)
+        }
+        const biPrefix: &[u8] = "_BitInt("
+        try name.pushBytes(biPrefix)
+        try appendDecimalU32(&mut name, node.bitIntWidth)
+        try name.push(41) // ')'
+        const lay = Layout.bitIntLayout(node.bitIntWidth, target)
+        const enc = node.bitIntSigned ? BaseEncoding.signedInt() : BaseEncoding.unsignedInt()
+        result = try cu.addBaseType(name.asBytes(), enc, lay.size)
+      },
+      TypeKind.Pointer => {
+        const innerId = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+        result = try cu.addPointerType(innerId, self.ptrBytes)
+      },
+      TypeKind.Ref => {
+        const innerId = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+        result = try cu.addPointerType(innerId, self.ptrBytes)
+      },
+      TypeKind.Qualified => {
+        var curId = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+        if ((node.quals.bits & QUAL_CONST) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Const, curId)
+        }
+        if ((node.quals.bits & QUAL_VOLATILE) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Volatile, curId)
+        }
+        if ((node.quals.bits & QUAL_RESTRICT) != 0) {
+          curId = try cu.addQualifiedType(DwarfTypeKind.Restrict, curId)
+        }
+        result = curId
+      },
+      TypeKind.Atomic => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+      },
+      TypeKind.Brand => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+      },
+      TypeKind.LifetimeApp => {
+        result = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+      },
+      TypeKind.Typedef => {
+        const innerId = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+        const tdName = node.typedefName.asBytes()
+        if (tdName.len > 0usize) {
+          result = try cu.addTypedef(tdName, innerId)
+        } else {
+          result = innerId
+        }
+      },
+      TypeKind.Array => {
+        const elemId = try self.emitType(a, node.inner, arena, target, cu, depth + 1)
+        const idxTy = try self.ensureIndexType(cu)
+        const count: u64 = (node.arrayKind == ArrayKind.Constant && node.arrayLen > 0) ? node.arrayLen : 1
+        result = try cu.addArray(elemId, idxTy, count)
+      },
+      TypeKind.Tag => {
+        const rec = arena.tagRecord(node.tag)
+        if (!rec.isComplete) {
+          result = voidTypeId()
+        } else if (rec.kind == TagKind.Enum) {
+          const underId = try self.emitType(a, rec.enumUnderlying, arena, target, cu, depth + 1)
+          var lay: u64 = 4
+          match try Layout.typeLayout(a, arena, rec.enumUnderlying, target) {
+            .Some(value) => { lay = value.size },
+            .None => {},
+          }
+          const enc = arena.isSignedInteger(rec.enumUnderlying, target)
+          ? BaseEncoding.signedInt()
+          : BaseEncoding.unsignedInt()
+          var enums = Vec<EnumeratorDesc>.new(a)
+          const eSlice = rec.enumerators.asSlice()
+          var ei: usize = 0
+          while (ei < eSlice.len) {
+            var eNameBuf = try ByteBuf.fromSlice(a, eSlice[ei].name.asBytes())
+            try enums.push(EnumeratorDesc {
+              .name = eNameBuf,
+              .value = eSlice[ei].value.toI64Trunc(),
+            })
+            ei = ei + 1usize
+          }
+          var eName: &[u8] = "(anonymous enum)"
+          if (rec.identity.tagName.len() > 0usize) {
+            eName = rec.identity.tagName.asBytes()
+          }
+          result = try cu.addEnum(eName, enc, lay, underId, enums)
+        } else {
+          const isUnion = rec.kind == TagKind.Union
+          const optRlay = try Layout.layoutRecord(a, arena, node.tag, target)
+          match optRlay {
+            .Some(rlay) => {
+              const fSpecs = rec.fields.asSlice()
+              const fLays = rlay.fields.asSlice()
+              var members = Vec<MemberDesc>.new(a)
+              var fi: usize = 0
+              while (fi < fSpecs.len && fi < fLays.len) {
+                const fs = &fSpecs[fi]
+                const fl = fLays[fi]
+                if (fl.isBitField && fl.bitWidth == 0) {
+                  fi = fi + 1usize
+                  continue
+                }
+                const mTyId = try self.emitType(a, fs.ty, arena, target, cu, depth + 1)
+                var mName: &[u8] = ""
+                if (fs.name.len() > 0usize) {
+                  mName = fs.name.asBytes()
+                }
+                if (mTyId != voidTypeId()) {
+                  var mNameBuf = try ByteBuf.fromSlice(a, mName)
+                  try members.push(MemberDesc {
+                    .name = mNameBuf,
+                    .typeId = mTyId,
+                    .byteOffset = fl.byteOffset,
+                    .isBitField = fl.isBitField,
+                    .bitOffset = fl.bitOffset,
+                    .bitSize = @cast<u64>(fl.bitWidth),
+                  })
+                }
+                fi = fi + 1usize
+              }
+              var rName: &[u8] = "(anonymous struct)"
+              if (rec.identity.tagName.len() > 0usize) {
+                rName = rec.identity.tagName.asBytes()
+              } else if (isUnion) {
+                rName = "(anonymous union)"
+              }
+              result = try cu.addAggregate(isUnion, rName, rlay.size, members)
+            },
+            .None => {
+              result = voidTypeId()
+            },
+          }
+        }
+      },
+      TypeKind.Function => {
+        result = voidTypeId()
+      },
+    }
+    self.typeCache.asMutSlice()[idx] = result
+    return .Ok(result)
+  }
+}
+
+// Describes those of `locals` that have a place in the frame.
+fn describeLocals(a: AllocRef, cu: &mut DwarfUnit, mapper: &mut DwarfTypeMapper, session: &DeclSession, idents: &IdentTable,
+  target: &CTarget, locals: &[LocalDecl], places: &[i32], estimate: bool) -> Result<Vec<VarDesc>, AllocError> {
+  var vars = Vec<VarDesc>.new(a)
+  var li: usize = 0
+  var estFbOff: i64 = -8
+  while (li < locals.len) {
+    const ld = locals[li]
+    if (!ld.isExtern && !ld.isStaticLocal && ld.name != Ident.NONE && ld.ty.isValid()) {
+      const vTyId = try mapper.emitType(a, ld.ty, &session.types, target, cu, 0)
+      if (vTyId != voidTypeId()) {
+        var sz: u64 = 8
+        match try Layout.typeLayout(a, &session.types, ld.ty, target) {
+          .Some(value) => {
+            sz = (value.size == 0) ? 8u64 : alignUpU64(value.size, 8)
+          },
+          .None => {},
+        }
+        estFbOff = estFbOff - @cast<i64>(sz)
+        // On x86-64 a local is described only where its stack slot is known: a wrong place
+        // shows a wrong value, which is worse than none. AArch64 keeps its estimate.
+        var fbOffset = estFbOff
+        var known = estimate
+        if (!estimate && li < places.len) {
+          const place = places[li]
+          if (place != 0) {
+            fbOffset = @cast<i64>(place)
+            known = true
+          }
+        }
+        if (known) {
+          var vName = try ByteBuf.fromSlice(a, idents.spelling(ld.name))
+          try vars.push(VarDesc {
+            .name = vName,
+            .typeId = vTyId,
+            .declLine = @cast<u64>((ld.span.line == 0) ? 1u32 : ld.span.line),
+            .fbOffset = fbOffset,
+            .isParam = ld.isParam,
+          })
+        }
+      }
+    }
+    li = li + 1usize
+  }
+  return .Ok(vars)
+}
+
+// Ends at `offset` the stretches of code after the first `keep` open ones, and drops empty ones.
+fn closeStretches(inlined: &mut Vec<InlinedDesc>, open: &mut Vec<usize>, openCopies: &mut Vec<usize>, keep: usize, offset: u64) -> Result<bool, AllocError> {
+  while (open.len() > keep) {
+    const at = *open.at(open.len() - 1)
+    if (inlined.at(at).start == offset) { inlined.truncate(at) } else { inlined.asMutSlice()[at].end = offset }
+    const left = open.len() - 1
+    open.truncate(left)
+    openCopies.truncate(left)
+  }
+  return .Ok(true)
+}
+
+// The copies that `place` is inside of, the innermost first.
+fn copiesAround(place: u64, copies: &[CopiedBody], around: &mut Vec<usize>) -> Result<bool, AllocError> {
+  around.clear()
+  for (var at = copyOfPlace(place); at < copies.len; at = copyOfPlace(copies[at].call)) { try around.push(at) }
+  return .Ok(true)
+}
+
+/// Builds a `DwarfUnit` with full Silk/C type DIEs, functions (with parameters & locals), and
+/// file-scope globals for one compiled direct-backend translation unit (`-g`).
+pub fn buildDwarfUnit(
+  a: AllocRef,
+  sourceName: &[u8],
+  compDir: &[u8],
+  parsedUnit: &TypedUnit,
+  bodies: &[TypedBody],
+  session: &DeclSession,
+  idents: &IdentTable,
+  a64Frag: &A64Fragment,
+  x86Frag: &X86Fragment,
+  target: &CTarget,
+  positions: &PositionMap,
+  bodySymbols: &[ByteBuf],
+  localPlaces: &[Vec<i32>],
+  copiedBodies: &[Vec<CopiedBody>],
+) -> Result<DwarfUnit, AllocError> {
+  const tid = target.id()
+  const isAarch64 = tid == Id.Aarch64AppleDarwin || tid == Id.Aarch64UnknownLinuxGnu
+  const frameReg: u8 = isAarch64 ? 29 : 6
+
+  // 1. Compute exact `.text` function offsets & total `.text` size matching `AArch64MachOObject` / `X86ElfObject`.
+  // AArch64 prefixes nonempty text with a 4-byte personality stub.
+  const initialOffset: u64 = isAarch64 && !a64Frag.functions.isEmpty() ? 4 : 0
+  var spans = TextSpans.new(a, initialOffset)
+  if (isAarch64) {
+    const fns = a64Frag.functions.asSlice()
+    for (var fi: usize = 0; fi < fns.len; fi++) {
+      _ = try spans.add(fns[fi].symbol.asBytes(), fi, @cast<u64>(fns[fi].code.len()), 16)
+    }
+  } else {
+    const fns = x86Frag.functions.asSlice()
+    for (var fi: usize = 0; fi < fns.len; fi++) {
+      const fnAlign: u64 = fns[fi].align64 ? 64 : 16
+      _ = try spans.add(fns[fi].symbol.asBytes(), fi, @cast<u64>(fns[fi].code.len()), fnAlign)
+    }
+  }
+  const producer: &[u8] = "silk"
+  var cu = try DwarfUnit.make(a, producer, sourceName, compDir, spans.textSize(), frameReg)
+  var mapper = try DwarfTypeMapper.make(a, &session.types, target)
+
+  // 2. Emit file-scope typedefs, tagged types, and globals defined in this module.
+  const decls = parsedUnit.decls.asSlice()
+  var di: usize = 0
+  while (di < decls.len) {
+    const d = decls[di]
+    if (!d.isImported) {
+      if (d.kind == DeclKind.Typedef && d.ty.isValid()) {
+        const inner = try mapper.emitType(a, d.ty, &session.types, target, &mut cu, 0)
+        if (d.name != Ident.NONE) {
+          _ = try cu.addTypedef(idents.spelling(d.name), inner)
+        }
+      } else if (d.kind == DeclKind.Object && d.name != Ident.NONE && d.ty.isValid()) {
+        const tyId = try mapper.emitType(a, d.ty, &session.types, target, &mut cu, 0)
+        if (tyId != voidTypeId()) {
+          var gNameSlice: &[u8] = idents.spelling(d.name)
+          if (d.linkNameIdx != NO_LINK_NAME) {
+            const linked = session.getLinkName(d.linkNameIdx)
+            if (linked.len > 0usize) {
+              gNameSlice = linked
+            }
+          }
+          var gName = try ByteBuf.fromSlice(a, gNameSlice)
+          try cu.globals.push(GlobalVarDesc {
+            .name = gName,
+            .typeId = tyId,
+            .declLine = @cast<u64>((d.span.line == 0) ? 1u32 : d.span.line),
+            .external = d.linkage == Linkage.External,
+          })
+        }
+      }
+    }
+    di = di + 1usize
+  }
+
+  // 3. Emit `DW_TAG_subprogram` + parameters & local variables for each defined function body.
+  var originBodies = Vec<usize>.new(a)
+  var bi: usize = 0
+  while (bi < bodies.len) {
+    const b = &bodies[bi]
+    const fnName = idents.spelling(b.funcName)
+    var textOff: u64 = 0
+    var codeSz: u64 = 0
+    // A body's code is under its link symbol, which for an internal function may not be its name.
+    var linkName: &[u8] = fnName
+    if (bi < bodySymbols.len && bodySymbols[bi].len() != 0usize) {
+      linkName = bodySymbols[bi].asBytes()
+    }
+    var fi = ~0usize
+    match spans.find(linkName) {
+      .Some(span) => {
+        textOff = span.offset
+        codeSz = span.size
+        fi = span.fragmentIndex
+      },
+      .None => {},
+    }
+    if (codeSz > 0) {
+      const retId = try mapper.emitType(a, b.returnTy, &session.types, target, &mut cu, 0)
+      const noPlaces: &[i32] = { .ptr = nullptr, .len = 0 }
+      var vars = try describeLocals(a, &mut cu, &mut mapper, session, idents, target, b.localDecls.asSlice(),
+        bi < localPlaces.len ? localPlaces[bi].asSlice() : noPlaces, isAarch64)
+      const fnDeclIdx = @cast<usize>(b.declId)
+      const rawLine: u32 = (fnDeclIdx < decls.len) ? decls[fnDeclIdx].span.line : 1u32
+      const declLine = @cast<u64>((rawLine == 0) ? 1u32 : rawLine)
+      // The line table: an x86-64 function's `(codeOffset, place)` pairs, where a place of Silk/C
+      // lowering is `(chunkInstance + 1) << 48 | line << 24 | column` (`lowerFunctionBodyWith`).
+      var lines = Vec<LineRow>.new(a)
+      const noCopies: &[CopiedBody] = { .ptr = nullptr, .len = 0 }
+      const copies = bi < copiedBodies.len ? copiedBodies[bi].asSlice() : noCopies
+      var inlined = Vec<InlinedDesc>.new(a)
+      // The stretches of copies that the code is in, by their index, and the copies.
+      var open = Vec<usize>.new(a)
+      var openCopies = Vec<usize>.new(a)
+      var around = Vec<usize>.new(a)
+      if (!isAarch64) {
+        const fns = x86Frag.functions.asSlice()
+        if (fi < fns.len) {
+          const pairs = fns[fi].locations.asSlice()
+          var lastTag: u64 = 0
+          var file: u64 = 1
+          var pi: usize = 0
+          while (pi + 1usize < pairs.len) {
+            var place = pairs[pi + 1usize]
+            _ = try copiesAround(place, copies, &mut around)
+            if (lines.len() == 0usize && !around.isEmpty()) {
+              // The prologue belongs to the function itself.
+              const own = copies[*around.at(around.len() - 1)].call
+              try lines.push(LineRow {
+                .codeOffset = 0,
+                .file = try cu.fileNumber(positions.instancePath(@cast<u32>((own >> 48) - 1))),
+                .line = (own >> 24) & 0xFFFFFFu64,
+                .column = own & 0xFFFFFFu64,
+              })
+            }
+            if (copies.len != 0 && place != 0) {
+              var shared = 0usize
+              while (shared < open.len() && shared < around.len() && *openCopies.at(shared) == *around.at(around.len() - 1 - shared)) { shared++ }
+              _ = try closeStretches(&mut inlined, &mut open, &mut openCopies, shared, pairs[pi])
+              for (var depth = shared; depth < around.len(); depth++) {
+                const at = *around.at(around.len() - 1 - depth)
+                const copy = &copies[at]
+                const from = &bodies[copy.body]
+                const caller = copyOfPlace(copy.call)
+                const callTag = caller < copies.len ? @cast<u64>(parsedUnit.bodies.at(copies[caller].body).bodyRange.startChunkInstance)
+                : (copy.call >> 48) - 1
+                var origin = 0usize
+                while (origin < originBodies.len() && *originBodies.at(origin) != copy.body) { origin++ }
+                if (origin == originBodies.len()) {
+                  try originBodies.push(copy.body)
+                  const declared = @cast<usize>(from.declId)
+                  const line = declared < decls.len ? decls[declared].span.line : 1u32
+                  const returnType = try mapper.emitType(a, from.returnTy, &session.types, target, &mut cu, 0)
+                  try cu.origins.push(OriginDesc {
+                    .name = try ByteBuf.fromSlice(a, idents.spelling(from.funcName)),
+                    .returnType = returnType,
+                    .declLine = @cast<u64>(line == 0 ? 1u32 : line),
+                  })
+                }
+                try open.push(inlined.len())
+                try openCopies.push(at)
+                try inlined.push(InlinedDesc {
+                  .origin = origin,
+                  .callFile = try cu.fileNumber(positions.instancePath(@cast<u32>(callTag))),
+                  .callLine = (copy.call >> 24) & 0xFFFFFFu64,
+                  .callColumn = copy.call & 0xFFFFFFu64,
+                  .start = pairs[pi],
+                  .end = codeSz,
+                  .depth = depth,
+                  .vars = try describeLocals(a, &mut cu, &mut mapper, session, idents, target, from.localDecls.asSlice(), copy.places.asSlice(), false),
+                })
+              }
+              if (!around.isEmpty()) {
+                const from = parsedUnit.bodies.at(copies[*around.at(0)].body)
+                place = (place & 0xFFFFFFFFFFFFu64) | ((@cast<u64>(from.bodyRange.startChunkInstance) + 1) << 48)
+              }
+            }
+            const tag = place >> 48
+            const line = (place >> 24) & 0xFFFFFFu64
+            if (tag != 0 && line != 0) {
+              if (tag != lastTag) {
+                file = try cu.fileNumber(positions.instancePath(@cast<u32>(tag - 1)))
+                lastTag = tag
+              }
+              // The code before a function's first place, its prologue, takes that place: one
+              // row with it, so that a debugger's breakpoint on the function lands on the next
+              // line, after the parameters are in their slots.
+              if (lines.len() == 0usize && pairs[pi] != 0) {
+                try lines.push(LineRow {
+                  .codeOffset = 0,
+                  .file = file,
+                  .line = line,
+                  .column = place & 0xFFFFFFu64,
+                })
+              }
+              try lines.push(LineRow {
+                .codeOffset = pairs[pi],
+                .file = file,
+                .line = line,
+                .column = place & 0xFFFFFFu64,
+              })
+            }
+            pi = pi + 2usize
+          }
+        }
+      }
+      var spName = try ByteBuf.fromSlice(a, fnName)
+      var spSym = try ByteBuf.fromSlice(a, linkName)
+      try cu.subprograms.push(SubprogramDesc {
+        .name = spName,
+        .returnType = retId,
+        .declLine = declLine,
+        .textOffset = textOff,
+        .codeSize = codeSz,
+        .external = true,
+        .vars = vars,
+        .symbol = spSym,
+        .lines = lines,
+        .cachedProgram = ByteBuf.new(a),
+        .inlined = inlined,
+      })
+    }
+    bi = bi + 1usize
+  }
+
+  return .Ok(cu)
+}
+
+test "lang.dwarf_emit builds DWARF v4 DIEs for Silk refs, structs, enums, globals, subprograms, and multi-file lines" {
+  var a = testAlloc()
+  const mode = LanguageMode.defaultMode()
+  const target = CTarget.forId(Id.X8664UnknownLinuxGnu)
+  const src: &[u8] =
+  "struct Packet { tag: u32, len: i32 }\n"
+  "enum Color { Red = 1, Blue = 2 }\n"
+  "static g_pkt: Packet = { .tag = 3, .len = 10 }\n"
+  "export fn sum_pkt(p: &Packet, c: Color) -> i32 {\n"
+  "  var local_v: i32 = p.len + @cast<i32>(c)\n"
+  "  return local_v\n"
+  "}\n"
+  var idents = expectOk(IdentTable.new(a))
+  var chunkPool = ChunkPool.new(a)
+  var embedPool = EmbedPool.new(a)
+  const mainPath: &[u8] = "demo.silk"
+  const pp = expectOk(lexSilkUnit(a, mainPath, src, &mut chunkPool, &mut idents))
+  expectEqual(pp.errorCount, 0u64)
+  var session = expectOk(DeclSession.make(a, true))
+  var modPath = expectOk(ByteBuf.fromSlice(a, "demo"))
+  var silkCfg = SilkParseConfig {
+    .enabled = true,
+    .strictUnsafe = false,
+    .modulePath = modPath,
+    .moduleId = LOCAL_MODULE,
+    .isEntry = true,
+    .silkOptLevel = 0,
+    .silkDebugInfo = true,
+    .silkIsTestBuild = false,
+    .silkCfgFlags = Vec<ByteBuf>.new(a),
+  }
+  const noImports = Vec<ModuleImportEdge>.new(a)
+  const noIfaces = Vec<ModuleInterface>.new(a)
+  const noModIds = Vec<u32>.new(a)
+  const parsed = expectOk(parseUnitWithSilk(
+    a,
+    pp.chunks.asSlice(),
+    mode,
+    &target,
+    true,
+    ContentHash.of(src),
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &mut idents,
+    &silkCfg,
+    noImports.asSlice(),
+    noIfaces.asSlice(),
+    noModIds.asSlice()
+    ))
+  expectEqual(parsed.errorCount, 0u64)
+
+  var bodies = Vec<TypedBody>.new(a)
+  var bodyScope = expectOk(BodyScope.new(a))
+  const bRecs = parsed.typed.bodies.asSlice()
+  expectEqual(bRecs.len, 1usize)
+  const fDecl = parsed.typed.getDecl(bRecs[0].declId)
+  const tb = expectOk(parseFunctionBody(
+    a,
+    pp.chunks.asSlice(),
+    &bRecs[0],
+    fDecl,
+    &parsed.scope,
+    &mut bodyScope,
+    mode,
+    &target,
+    true,
+    &mut session,
+    &chunkPool,
+    &embedPool,
+    &idents
+    ))
+  expectEqual(tb.errorCount, 0u64)
+  _ = expectOk(bodies.push(tb))
+
+  var a64Frag = A64Fragment.new(a)
+  var x86Frag = X86Fragment.new(a)
+  var codeBytes = ByteBuf.new(a)
+  var ci: usize = 0
+  while (ci < 24usize) {
+    _ = expectOk(codeBytes.push(0x90))
+    ci = ci + 1usize
+  }
+  var locs = Vec<u64>.new(a)
+  _ = expectOk(locs.push(4u64))
+  _ = expectOk(locs.push((1u64 << 48) | (5u64 << 24) | 3u64))
+  _ = expectOk(locs.push(12u64))
+  _ = expectOk(locs.push((2u64 << 48) | (9u64 << 24) | 5u64))
+  var fnSym = expectOk(ByteBuf.fromSlice(a, "sum_pkt"))
+  var fnExp = expectOk(ByteBuf.fromSlice(a, "sum_pkt"))
+  _ = expectOk(x86Frag.functions.push(X86Function {
+    .symbol = fnSym,
+    .exported = fnExp,
+    .code = codeBytes,
+    .relocations = Vec<X86Relocation>.new(a),
+    .symbols = Vec<ByteBuf>.new(a),
+    .rodata = ByteBuf.new(a),
+    .rodataJumps = Vec<X86RodataJump>.new(a),
+    .unwind = X86UnwindInfo.frameOnly(),
+    .locations = locs,
+    .align64 = false,
+  }))
+
+  var positions = PositionMap.new(a)
+  const auxPath: &[u8] = "aux.silk"
+  _ = expectOk(positions.addInstance(0, 0, mainPath, NO_INSTANCE, 0, false))
+  _ = expectOk(positions.addInstance(1, 1, auxPath, 0, 0, false))
+
+  var bodySyms = Vec<ByteBuf>.new(a)
+  _ = expectOk(bodySyms.push(expectOk(ByteBuf.fromSlice(a, "sum_pkt"))))
+  var localPlaces = Vec<Vec<i32>>.new(a)
+  var fnPlaces = Vec<i32>.new(a)
+  _ = expectOk(fnPlaces.push(-8))
+  _ = expectOk(fnPlaces.push(-16))
+  _ = expectOk(fnPlaces.push(-24))
+  _ = expectOk(localPlaces.push(fnPlaces))
+
+  const noCopies = Vec<Vec<CopiedBody>>.new(a)
+  const compDir: &[u8] = "/work"
+  const cu = expectOk(buildDwarfUnit(
+    a,
+    mainPath,
+    compDir,
+    &parsed.typed,
+    bodies.asSlice(),
+    &session,
+    &idents,
+    &a64Frag,
+    &x86Frag,
+    &target,
+    &positions,
+    bodySyms.asSlice(),
+    localPlaces.asSlice(),
+    noCopies.asSlice()
+    ))
+
+  expectEqual(cu.frameReg, 6u8)
+  expectStrEqual(cu.producer.asStr(), "silk")
+  expectEqual(cu.globals.len(), 1usize)
+  expectEqual(cu.subprograms.len(), 1usize)
+  expectStrEqual(cu.subprograms.asSlice()[0].name.asStr(), "sum_pkt")
+  expectEqual(cu.subprograms.asSlice()[0].vars.len(), 3usize)
+  expectEqual(cu.subprograms.asSlice()[0].lines.len(), 3usize)
+  expectEqual(cu.files.len(), 1usize)
+  expectStrEqual(cu.files.asSlice()[0].asStr(), "aux.silk")
+
+  const enc = expectOk(cu.encode())
+  expectTrue(enc.debugInfo.len() > 0usize)
+  expectTrue(enc.debugAbbrev.len() > 0usize)
+  expectTrue(enc.debugStr.len() > 0usize)
+  expectTrue(enc.debugLine.len() > 0usize)
+}

@@ -1,8 +1,8 @@
 # Internet sockets
 
-Import `std.net` for `IpAddress`, `Endpoint`, `resolve`, `TcpListener`, `TcpStream`, `UdpSocket` and `NetError`. [Unix domain streams](unix.vel) have their own namespace. [Address parsing and formatting](address.vel) work without OS calls or allocation.
+Import `std.net` for `IpAddress`, `Endpoint`, `resolve`, `TcpListener`, `TcpStream`, `UdpSocket` and `NetError`. [Unix domain streams](unix.silk) have their own namespace. [Address parsing and formatting](address.silk) work without OS calls or allocation.
 
-```vel
+```silk
 import std.net { Endpoint, TcpListener, TcpStream, NetError }
 
 fn roundTrip() -> Result<bool, NetError> {

@@ -2,7 +2,7 @@
 
 `std.semver` parses strict SemVer 2.0.0, npm ranges and Cargo requirements. The parser borrows the input. Preserve the source while using the version or range. Validation and matching allocate no storage, and each match scans the requirement again.
 
-```vel
+```silk
 import std.semver { Version, VersionRange, SemverError }
 
 fn select(versions: &[Version]) -> Result<Option<usize>, SemverError> {
@@ -18,4 +18,4 @@ fn select(versions: &[Version]) -> Result<Option<usize>, SemverError> {
 - Cargo treats a bare version as a caret requirement. Use commas for conjunction, with up to 32 comparators. Both syntaxes support `^`, `~`, partial versions and wildcards.
 - `matches` excludes prereleases unless a comparator in the matching alternative names a prerelease with the same three numbers. `matchesIncludingPrerelease` removes this additional restriction while retaining each comparator's bounds.
 
-Adapted from [Silk semver](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/semver) under the [MIT license](LICENSE-silk).
+Adapted from [the original Silk semver](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/semver) under the [MIT license](LICENSE-silk).

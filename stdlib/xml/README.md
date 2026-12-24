@@ -4,7 +4,7 @@ Use `XmlDoc.parse(alloc, input)` to read one XML document, including SVG.
 The returned tree owns its bytes. IDs are local to the document. Use only IDs
 returned by that document, and finish using borrowed strings before dropping it.
 
-```vel
+```silk
 import std.xml { XmlDoc }
 import std.mem.allocator { AllocRef }
 import std.text
@@ -68,7 +68,7 @@ temporary UTF-8 transcoding and edits.
 
 ## Building and editing
 
-```vel
+```silk
 import std.xml as xml { Attribute, XmlDoc, XmlError }
 import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }

@@ -2,7 +2,7 @@
  * The part of libc that small C programs need on top of `start.c`: buffered files, formatted output,
  * strings, character classes, number parsing, sorting, and `exit`.
  *
- * The linker only adds this file to programs from `vel cc`. The rules of `start.c` hold here too: a
+ * The linker only adds this file to programs from `silk cc`. The rules of `start.c` hold here too: a
  * program that needs anything that neither file has links with glibc, so there is one thread and the
  * locale is always "C". Results, error numbers and output are meant to be those of glibc.
  */
@@ -51,9 +51,9 @@ void abort(void) __attribute__((noreturn));
 enum { EBADF = 9, EAGAIN = 11, ENOMEM = 12, EISDIR = 21, EINVAL = 22, ESPIPE = 29, ERANGE = 34, EOVERFLOW = 75, EILSEQ = 84 };
 
 /* Let the heap use ordinary pages only, as glibc does. */
-HIDDEN const int __vel_rt_ordinary_pages = 1;
+HIDDEN const int __silk_rt_ordinary_pages = 1;
 /* The first argument of the program, set by `start.c`. */
-HIDDEN extern const char *__vel_rt_program;
+HIDDEN extern const char *__silk_rt_program;
 
 /* ---- Strings ---- */
 
@@ -2340,11 +2340,11 @@ void exit(int status) {
 }
 
 /* `start.c` ends the program with this when it is there. */
-HIDDEN void __vel_rt_exit(int status) { exit(status); }
+HIDDEN void __silk_rt_exit(int status) { exit(status); }
 
 void __assert_fail(const char *what, const char *file, u32 line, const char *function) {
-  const char *name = strrchr(__vel_rt_program, '/');
-  name = name == NULL ? __vel_rt_program : name + 1;
+  const char *name = strrchr(__silk_rt_program, '/');
+  name = name == NULL ? __silk_rt_program : name + 1;
   fprintf(stderr, "%s%s%s:%u: %s%sAssertion `%s' failed.\n", name, *name != 0 ? ": " : "", file, line,
     function != NULL ? function : "", function != NULL ? ": " : "", what);
   abort();

@@ -8,7 +8,7 @@ All states and digests use fixed-size inline storage. Slices from `asBytes()` bo
 
 Use `std.crypto.digest` when selecting an algorithm at runtime.
 
-```vel
+```silk
 import std.crypto.digest { Hasher }
 import std.encoding.hex
 import std.io
@@ -51,4 +51,4 @@ The separate `std.crypto.sha1` and `std.crypto.md5` modules support legacy proto
 
 Use nonoverlapping input and output buffers. Key derivation and random fills return the number of bytes written or a typed error.
 
-The [Silk reference](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/crypto) is distributed under the [MIT license](LICENSE-silk).
+The [original Silk reference](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk/crypto) is distributed under the [MIT license](LICENSE-silk).

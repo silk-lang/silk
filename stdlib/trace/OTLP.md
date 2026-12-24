@@ -2,7 +2,7 @@
 
 Use `std.trace.otlp` to encode a batch as OTLP JSON. The optional `std.trace.exporter` sends one POST through a caller-owned HTTP pool. This example sends a synthetic span to a local collector.
 
-```vel
+```silk
 import std.trace.exporter
 import std.trace.otlp as otlp { Span, SpanKind, Resource, Batch }
 import std.trace { Attribute, SpanContext }
@@ -17,9 +17,9 @@ fn main() -> i32 {
   var options = http.Options.defaults()
   options.maxBody = 8192
   var client = pool.plain(a, options, pool.Limits.defaults())
-  var service: Resource = { "compiler", "v1", "vel" }
+  var service: Resource = { "compiler", "v1", "silk" }
   var ctx: SpanContext = { 1, 2, 3, 1 }
-  var fields: [1]Attribute = { Attribute.ofStr("source", "main.vel") }
+  var fields: [1]Attribute = { Attribute.ofStr("source", "main.silk") }
   var spans: [1]Span = { { ctx, 0, SpanKind.Internal, "compile", 1, 2, false, fields[..] } }
   var batch = Batch.Spans(spans[..])
   var receipt = match exporter.send<TcpStream>(a, &mut client, "http://127.0.0.1:27318", &service, &batch) {

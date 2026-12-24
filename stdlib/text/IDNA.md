@@ -2,7 +2,7 @@
 
 Use `std.text.idna` for UTS #46 nontransitional processing with Unicode 18.0.0. Both conversions return an owned `ByteBuf` or a typed `IdnaError`. Keep the allocator alive while using the buffer. A failed conversion exposes no partial name.
 
-```vel
+```silk
 import std.text.idna
 import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
@@ -32,13 +32,13 @@ The packed mapping data comes from [Silk 2a50c925b](https://github.com/silk-lang
 
 The IDNA2008 PVALID ranges used only by `toAscii2008` come from the same Silk source, with Unicode 16.0.0 data from idna v3.11. See [LICENSE-idna](LICENSE-idna) for the BSD 3-Clause notice. Preserve it in binary distributions.
 
-The [optional runner](../../tools/unicode/idna.vel) checks all 6,396 rows of the Unicode IDNA test file. It compares Unicode and nontransitional ASCII results for valid inputs and checks rejection for invalid inputs. It excludes the deprecated transitional columns. Run from the repository root on Linux with Vel on PATH.
+The [optional runner](../../tools/unicode/idna.silk) checks all 6,396 rows of the Unicode IDNA test file. It compares Unicode and nontransitional ASCII results for valid inputs and checks rejection for invalid inputs. It excludes the deprecated transitional columns. Run from the repository root on Linux with Silk on PATH.
 
 ```sh
 set -e
 fixtures=$(mktemp -d)
 curl -fsSL https://www.unicode.org/Public/18.0.0/idna/IdnaTestV2.txt -o "$fixtures/IdnaTestV2.txt"
 (cd "$fixtures" && echo '0236b75c5b20dfd857b3b5cf75509887959d6ab00d6c7bda9b7dc3df518c1fde  IdnaTestV2.txt' | sha256sum -c -)
-vel --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$fixtures/idna" tools/unicode/idna.vel
+silk --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$fixtures/idna" tools/unicode/idna.silk
 (cd "$fixtures" && ./idna)
 ```

@@ -8,4 +8,4 @@ typedef struct Vec2 {
 Vec2;
 
 int vec2_dot(Vec2 a, Vec2 b);
-int call_vel_hook(int x);
+int call_silk_hook(int x);

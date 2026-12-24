@@ -11,7 +11,7 @@ Run this example as a **separate process**. It sends itself `SIGUSR1`,
 which normally terminates a process. The regular test suite only opens empty
 descriptors and checks invalid or absent registrations.
 
-```vel
+```silk
 import std.os.signal_watch { SignalWatch, SignalError, SIGUSR1 }
 extern fn raise(number: i32) -> i32
 

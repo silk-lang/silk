@@ -1,8 +1,8 @@
 # Finding files
 
-Use [`std.fs`](mod.vel) for single paths, directory listings and file I/O. Use [`std.fs.glob`](glob.vel) to search a trusted tree with a [compiled path pattern](../text/README.md#comparing-and-matching-text).
+Use [`std.fs`](mod.silk) for single paths, directory listings and file I/O. Use [`std.fs.glob`](glob.silk) to search a trusted tree with a [compiled path pattern](../text/README.md#comparing-and-matching-text).
 
-```vel
+```silk
 import std.fs.glob
 import std.mem.system { SystemAllocator }
 import std.io
@@ -10,7 +10,7 @@ import std.io
 fn main() -> i32 {
   var sys = SystemAllocator.new()
   var a = sys.syncAllocRef().asAllocRef()
-  var files = match glob.scan(a, ".", "stdlib/**/*.{vel,md}", glob.Options.defaults()) {
+  var files = match glob.scan(a, ".", "stdlib/**/*.{silk,md}", glob.Options.defaults()) {
     .Ok(list) => list,
     .Err(_) => { return 1 },
   }

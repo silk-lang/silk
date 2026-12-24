@@ -11,7 +11,7 @@ or `registryFor(files, packageName)` in ascending priority order. Scoped
 settings beat unscoped ones. An invalid scoped registry blocks fallback.
 Only explicitly configured HTTPS URLs without user info, queries or fragments
 are accepted. Validate trusted destinations separately before network use.
-Flags are limited to the switches listed in config.vel.
+Flags are limited to the switches listed in config.silk.
 
 These functions do no file discovery, credential lookup, environment
 substitution or network access. They omit npm defaults, dotted object

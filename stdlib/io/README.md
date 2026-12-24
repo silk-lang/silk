@@ -1,8 +1,8 @@
 # Buffered streams
 
-Use [`std.io.buffered.Duplex`](buffered.vel) to keep read-ahead and pending writes across protocol operations on the same stream. The caller provides disjoint input and output slices. A zero-length buffer passes that direction through directly. The stream and buffers remain caller-owned.
+Use [`std.io.buffered.Duplex`](buffered.silk) to keep read-ahead and pending writes across protocol operations on the same stream. The caller provides disjoint input and output slices. A zero-length buffer passes that direction through directly. The stream and buffers remain caller-owned.
 
-```vel
+```silk
 import std.io.buffered { Duplex }
 import std.io.reader
 import std.io.writer
@@ -31,4 +31,4 @@ fn exchange(stream: &mut TcpStream, result: &mut [u8]) -> Result<bool, IoError> 
 
 ## Single-byte reads
 
-[`BufferedReader.readByte()`](reader.vel) returns `.Ok(.Some(byte))` for a byte and `.Ok(.None)` at EOF. Handle `.Err` separately from EOF.
+[`BufferedReader.readByte()`](reader.silk) returns `.Ok(.Some(byte))` for a byte and `.Ok(.None)` at EOF. Handle `.Err` separately from EOF.

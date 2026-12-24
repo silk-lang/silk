@@ -1,6 +1,6 @@
 # JSON Schema validation suite
 
-The optional Vel runner reads files from the official
+The optional Silk runner reads files from the official
 [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/c03f61e290a7f2d36f31ec16d2570c391c594797/validation).
 It selects draft 2020-12 groups by their compatibility ranges, supplies
 `externalSchemas` offline, and enables format assertions for groups
@@ -9,7 +9,7 @@ it also supplies the nine official 2020-12 meta-schemas. Each schema is compiled
 failed assertions and counts every instance blocked by a rejected schema.
 Either condition makes the exit status nonzero.
 
-Run from the Vel repository root on Linux with `vel` on PATH. The last line
+Run from the Silk repository root on Linux with `silk` on PATH. The last line
 runs all top-level suites. At the pinned revision, 447 applicable groups
 exercise 2,153 instances and 25 external resources.
 
@@ -17,7 +17,7 @@ exercise 2,153 instances and 25 external resources.
 work=$(mktemp -d)
 git clone https://github.com/json-schema-org/JSON-Schema-Test-Suite.git "$work/suite"
 git -C "$work/suite" checkout --detach c03f61e290a7f2d36f31ec16d2570c391c594797
-vel --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$work/schema" tools/json/schema.vel
+silk --stdlib "$PWD/stdlib" --root "$PWD/tools" -o "$work/schema" tools/json/schema.silk
 tests="$work/suite/validation/tests"
 "$work/schema" "$tests"/*.json
 ```
@@ -42,7 +42,7 @@ are blocked by rejected schemas, and this combined run exits nonzero.
 - `cross-draft.json` has two instances that require draft 7 or 2019-09.
 - `non-schemas.json` has thirteen instances using unknown keywords or
   references into non-schema locations. The suite identifies such reference
-  targets as undefined under section 9.4.2. Vel resolves only recognized
+  targets as undefined under section 9.4.2. Silk resolves only recognized
   schema positions.
 
 See [std.json.schema](../../stdlib/json/README.md) for supported keywords.

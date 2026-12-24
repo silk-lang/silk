@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two Vel installations on paired clean SQLbench builds."""
+"""Compare two Silk installations on paired clean SQLbench builds."""
 
 import argparse
 import json
@@ -31,7 +31,7 @@ def compare(args, work):
     sys.path.insert(0, str(args.sqlbench / "runner"))
     import main as runner
 
-    paths = runner.paths.select([f"vel-{args.backend}", f"c-velcc-{args.backend}"])
+    paths = runner.paths.select([f"silk-{args.backend}", f"c-silkcc-{args.backend}"])
     cases = [(p, profile) for p in paths for profile in p.profiles]
     pairs = {case: [] for case in cases}
     rng = random.Random(584)
@@ -45,7 +45,7 @@ def compare(args, work):
             if (i + index) % 2:
                 compilers.reverse()
             for label, compiler in compilers:
-                os.environ["VEL"] = str(compiler)
+                os.environ["SILK"] = str(compiler)
                 exe, record = runner.build(path, profile, sample=i)
                 if exe is None:
                     raise SystemExit(f"{label} failed to build {path.name}/{profile}")
@@ -74,8 +74,8 @@ def compare(args, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sqlbench", type=Path, help="trusted SQLbench M4 checkout")
-    parser.add_argument("base", type=Path, help="reference bin/vel")
-    parser.add_argument("candidate", type=Path, help="candidate bin/vel")
+    parser.add_argument("base", type=Path, help="reference bin/silk")
+    parser.add_argument("candidate", type=Path, help="candidate bin/silk")
     parser.add_argument("--backend", choices=("direct", "llvm"), default="direct")
     parser.add_argument("--limit", type=float, default=10, help="allowed slowdown in percent")
     parser.add_argument("--jsonl", type=argparse.FileType("x"), help="write raw records to a new file")
@@ -87,5 +87,5 @@ if __name__ == "__main__":
         parser.error("expected a SQLbench checkout with runner/main.py")
     if not 0 <= args.limit < float("inf"):
         parser.error("--limit must be a finite nonnegative percentage")
-    with tempfile.TemporaryDirectory(prefix="vel-sqlbench-") as directory:
+    with tempfile.TemporaryDirectory(prefix="silk-sqlbench-") as directory:
         sys.exit(compare(args, Path(directory)))

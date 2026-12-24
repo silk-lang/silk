@@ -1,0 +1,262 @@
+//! Command-line entry point for Silk, its C frontend and companion tools.
+import backend.llvm_native as llvm
+import c.driver as cc
+import c.llvm_codegen { CcTools as CTools }
+import driver.command_path as command_path
+import driver.installed_compiler { executable }
+import driver.native_toolchain as toolchain
+import lang.analyze as analyze
+import lang.build_request { Driver }
+import lang.driver as driver
+import lang.format as format
+import lang.init as init
+import lang.llvm_codegen { CcTools }
+import lang.workspace as workspace
+import semantic.target { Id, Target as SemTarget }
+import std.cli.table as cli { Name, Table }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.env as env
+import std.fs as fs
+import std.io as io
+import std.io { FdWriter, Writer }
+import std.mem.allocator { AllocRef }
+import std.mem.general { collectRemoteFrees, makeGeneralAllocator }
+import std.mem.layout { AllocError }
+import std.mem.system { makeSystemAllocator }
+import std.os.env as os_env
+import std.path as path
+import std.proc { Command, ExitStatus }
+import std.text { eq, startsWith }
+
+static if (Target.os == TargetOs.Linux && Target.libc == TargetLibc.Gnu && !Build.cfg("allocChecks")) {
+  extern fn mallopt(option: i32, value: i32) -> i32
+
+  // glibc normally commits worker heap space a few pages at a time.
+  // Give short-lived compiler threads room for their first batch of
+  // functions. Leave explicit allocator settings and preloaders alone.
+  fn tuneCompilerHeaps() {
+    const pad: str = "MALLOC_TOP_PAD_\0"
+    const tunables: str = "GLIBC_TUNABLES\0"
+    const preload: str = "LD_PRELOAD\0"
+    unsafe {
+      if (os_env.getenv(pad.ptr) == nullptr && os_env.getenv(tunables.ptr) == nullptr
+        && os_env.getenv(preload.ptr) == nullptr) {
+        const M_TOP_PAD: i32 = -2
+        _ = mallopt(M_TOP_PAD, 16 * 1024 * 1024)
+      }
+    }
+  }
+}
+
+fn hostTarget() -> SemTarget {
+  static if (Target.os == TargetOs.Darwin) {
+    static if (Target.arch == TargetArch.Aarch64) {
+      return SemTarget.forId(Id.Aarch64AppleDarwin)
+    } else {
+      return SemTarget.forId(Id.X8664AppleDarwin)
+    }
+  } else static if (Target.os == TargetOs.Windows) {
+    return SemTarget.forId(Id.X8664PcWindowsMsvc)
+  } else {
+    static if (Target.arch == TargetArch.Aarch64) {
+      return SemTarget.forId(Id.Aarch64UnknownLinuxGnu)
+    } else {
+      return SemTarget.forId(Id.X8664UnknownLinuxGnu)
+    }
+  }
+}
+
+fn flushOutcome(status: i32, output: &[u8], errors: &[u8]) -> i32 {
+  if (output.len > 0) {
+    var stdout = FdWriter.new(1)
+    var writer: &mut dyn Writer = &mut stdout
+    match io.writeAllWriter(writer, output) {
+      .Err(_) => { return 2 },
+      .Ok(_) => {},
+    }
+  }
+  if (errors.len > 0) { io.eprint(errors) }
+  return status
+}
+
+fn locateLsp(a: AllocRef, exe: str, searchPath: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  const parent = path.parent(exe)
+  if (parent.len > 0) {
+    var sibling = try path.join(a, parent, "silk-lsp")
+    if (command_path.exists(a, sibling.asStr(), false)) {
+      return .Ok(.Some(sibling))
+    }
+  }
+  if (searchPath.len == 0) { return .Ok(.None) }
+  return command_path.search(a, searchPath, "silk-lsp")
+}
+
+fn runLsp(a: AllocRef, args: &[ByteBuf], exe: str, searchPath: &[u8]) -> Result<i32, AllocError> {
+  var lsp = match try locateLsp(a, exe, searchPath) {
+    .Some(found) => found,
+    .None => {
+      io.eprintln("silk lsp: could not find 'silk-lsp' beside silk or on PATH.")
+      return .Ok(1)
+    },
+  }
+  var cmd = Command.new(a, lsp.asStr())
+  var hasSilk = false
+  var i = 0usize
+  while (i < args.len) {
+    const arg = args[i].asStr()
+    if (eq(arg, "--silk") || startsWith(arg, "--silk=")) {
+      hasSilk = true
+      break
+    }
+    i += 1
+  }
+  if (!hasSilk && exe.len > 0) {
+    cmd.arg("--silk")
+    cmd.arg(exe)
+  }
+  i = 0
+  while (i < args.len) {
+    cmd.arg(args[i].asStr())
+    i += 1
+  }
+  match cmd.status() {
+    .Ok(status) => {
+      match status {
+        ExitStatus.Exited(code) => { return .Ok(code) },
+        ExitStatus.Signaled(sig) => { return .Ok(128 + sig) },
+      }
+    },
+    .Err(_) => {
+      io.eprintln("silk lsp: failed to launch 'silk-lsp'")
+      return .Ok(1)
+    },
+  }
+}
+
+// The first argument may name a command. Anything else belongs to a direct compilation.
+enum Verb { Compile, LlvmDaemon, AnalyzeServer, Init, Format, Cc, Project, Lsp }
+
+const VERB_NAMES: [_]Name<Verb> = {
+  { "--llvm-daemon", .LlvmDaemon, .Nothing },
+  { "--analyze-server", .AnalyzeServer, .Nothing },
+  { "init", .Init, .Nothing },
+  { "fmt", .Format, .Nothing },
+  { "format", .Format, .Nothing },
+  { "cc", .Cc, .Nothing },
+  { "build", .Project, .Nothing },
+  { "test", .Project, .Nothing },
+  { "task", .Project, .Nothing },
+  { "run", .Project, .Nothing },
+  { "plan", .Project, .Nothing },
+  { "compile", .Project, .Nothing },
+  { "graph", .Project, .Nothing },
+  { "lsp", .Lsp, .Nothing },
+}
+
+const VERBS: Table<Verb> = static { cli.names<Verb>(VERB_NAMES[..]) |> cli.table() }
+
+fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
+  var raw = try env.argsFromMain(a, argc, argv)
+  const items = raw.asSlice()
+  if (items.len == 0) { return .Ok(1) }
+  var cmd: str = ""
+  if (items.len >= 2) { cmd = items[1] }
+  const verb = match VERBS.find(cmd) { .Some(found) => found, .None => Verb.Compile }
+  if (verb == Verb.LlvmDaemon) {
+    if (items.len < 3) { return .Ok(1) }
+    return llvm.runDaemon(a, items[2])
+  }
+  if (verb == Verb.Init) { return init.run(a, items[2..items.len]) }
+  const project = verb == Verb.Project
+  var args = Vec<ByteBuf>.new(a)
+  var i: usize = 1
+  if (verb != Verb.Compile && verb != Verb.AnalyzeServer) { i = 2 }
+  while (i < items.len) {
+    try args.push(try ByteBuf.fromStr(a, items[i]))
+    i += 1
+  }
+  var cwd = match fs.cwd(a) {
+    .Ok(dir) => dir,
+    .Err(_) => {
+      io.eprintln("silk: cannot determine working directory")
+      return .Ok(2)
+    },
+  }
+  if (verb == Verb.Format) {
+    var res = try format.runArgs(a, args.asSlice(), cwd.asBytes())
+    return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+  }
+  var searchPath = match try env.get(a, "PATH") {
+    .Some(value) => value,
+    .None => ByteBuf.new(a),
+  }
+  var pathOpt: Option<&[u8]> = .None
+  if (!searchPath.isEmpty()) { pathOpt = .Some(searchPath.asBytes()) }
+  var exe = match try executable(a, cwd.asStr(), items[0], pathOpt) {
+    .Some(resolved) => resolved,
+    .None => try ByteBuf.fromStr(a, items[0]),
+  }
+  const host = hostTarget()
+  if (verb == Verb.AnalyzeServer) {
+    return analyze.runStdio(a, host, cwd.asBytes(), exe.asBytes())
+  }
+  if (verb == Verb.Lsp) { return runLsp(a, args.asSlice(), exe.asStr(), searchPath.asBytes()) }
+  static if (Target.os == TargetOs.Linux && Target.libc == TargetLibc.Gnu && !Build.cfg("allocChecks")) {
+    if (!project) { tuneCompilerHeaps() }
+  }
+  llvm.setSelfExecutable(exe.asBytes())
+  var clang = match try toolchain.compiler(a, .None) {
+    .Some(found) => found,
+    .None => ByteBuf.new(a),
+  }
+  if (verb == Verb.Cc) {
+    var tools = CTools { .clang = clang, .pathEnv = searchPath }
+    var res = try cc.runArgsWithTools(a, args.asSlice(), host, cwd.asBytes(), exe.asBytes(), tools)
+    return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+  }
+  var tools = CcTools { .clang = clang, .pathEnv = searchPath }
+  if (project) {
+    var context = Driver {
+      .defaultTarget = host,
+      .workingDir = cwd,
+      .exePath = exe,
+      .tools = tools,
+      .compile = &driver.runWithPackage,
+    }
+    var res = try workspace.dispatch(a, cmd, args.asSlice(), &context)
+    return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+  }
+  var res = try driver.runArgsWithTools(a, args.asSlice(), host, cwd.asBytes(), exe.asBytes(), tools)
+  return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
+}
+
+pub fn main(argc: i32, argv: **u8) -> i32 {
+  static if (Build.cfg("allocChecks")) {
+    var gpa = makeGeneralAllocator()
+    var a = AllocRef.from(&mut gpa)
+    var status = match runProgram(a, argc, argv) {
+      .Ok(code) => code,
+      .Err(_) => {
+        io.eprintln("silk: allocation failed")
+        2
+      },
+    }
+    collectRemoteFrees(&mut gpa)
+    if (gpa.liveAllocCount != 0 || gpa.liveByteCount != 0) {
+      io.eprintln("silk: allocations still live at exit")
+      return 250
+    }
+    return status
+  } else {
+    var sys = makeSystemAllocator()
+    var a = AllocRef.from(&mut sys)
+    return match runProgram(a, argc, argv) {
+      .Ok(code) => code,
+      .Err(_) => {
+        io.eprintln("silk: allocation failed")
+        2
+      },
+    }
+  }
+}
