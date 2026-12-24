@@ -1,0 +1,285 @@
+//! What the bodies of closures and effects do with their captures (`lang.borrow_check.captures`).
+//!
+//! A body that runs at most once may give a capture away. It then owns that capture: the capture
+//! becomes a local of the body, and the environment records in a mask that it is gone.
+import lang.borrow_check.cfg { BorrowCfg, BorrowOpKind, CaptureStore, LoanKind, NO_LOAN, NO_PLACE, NestedUse, bit64 }
+import lang.type { FieldSpec, ScalarKind, TagId, TypeArena, TypeId }
+import lang.typed_tree { ExprKind, LambdaCapture, NO_DECL, NO_EXPR, TypedUnit, captureFrame, givesOwned }
+import lang.stmt { TypedBody }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// The most captures of a body that can give one away. Its frame id has room for 64, and so has the mask.
+pub const MAX_GIVEN: usize = 63
+
+fn frameUse<'a>(frame: u32, lambdas: &'a [NestedUse], thunks: &'a [NestedUse]) -> Option<&'a NestedUse> {
+  if (frame == NO_DECL) { return .None }
+  const index = @cast<usize>((frame & 0x0fffffffu32) >> 6)
+  const uses = (frame & 0x10000000u32) != 0 ? thunks : lambdas
+  return index < uses.len ? .Some(&uses[index]) : .None
+}
+
+/// Marks the captures that a body owns, and links those that come from one to its local.
+fn markGiven(captures: &mut Vec<LambdaCapture>, use: &NestedUse, lambdas: &[NestedUse], thunks: &[NestedUse]) {
+  const caps = captures.asMutSlice()
+  for (var i: usize = 0; i < caps.len; i++) {
+    const c = &mut caps[i]
+    if (i < 64 && (use.moved & bit64(@cast<u32>(i))) != 0) {
+      c.isGiven = true
+      c.byValue = true
+    }
+    if (!c.outerIsCapture || c.outerCaptureIdx >= 64) { continue }
+    if let .Some(outer) = frameUse(use.parent, lambdas, thunks) {
+      if ((outer.moved & bit64(c.outerCaptureIdx)) != 0) {
+        c.outerIsCapture = false
+        c.outerDeclId = use.parent | c.outerCaptureIdx
+      }
+    }
+  }
+}
+
+/// Stores the captures that a body owns by value, and adds the mask if one has a destructor.
+fn completeEnvironment(a: AllocRef, tag: TagId, captures: &[LambdaCapture], types: &mut TypeArena) -> Result<bool, AllocError> {
+  var fields = try Vec<FieldSpec>.withCapacity(a, captures.len + 1)
+  for (var i: usize = 0; i < captures.len; i++) {
+    const old = &types.tagRecord(tag).fields.asSlice()[i]
+    const name = try ByteBuf.fromSlice(a, old.name.asBytes())
+    try fields.push(FieldSpec {
+      .name = name, .ty = captures[i].isGiven ? types.unqualified(captures[i].outerTy) : old.ty
+    })
+  }
+  if (givesOwned(captures, types)) {
+    try fields.push(FieldSpec {
+      .name = try ByteBuf.fromSlice(a, "_live"), .ty = types.scalar(ScalarKind.UnsignedLongLong)
+    })
+  }
+  _ = types.completeRecord(tag, fields, 0, 0)
+  return .Ok(true)
+}
+
+/// Turns the captures that bodies give away into locals of these bodies.
+pub fn giveCaptures(a: AllocRef, body: &mut TypedBody, lambdas: &[NestedUse], thunks: &[NestedUse], types: &mut TypeArena) -> Result<bool, AllocError> {
+  var gives = false
+  for (var i: usize = 0; i < lambdas.len; i++) { gives = gives || lambdas[i].moved != 0 }
+  for (var i: usize = 0; i < thunks.len; i++) { gives = gives || thunks[i].moved != 0 }
+  if (!gives) { return .Ok(false) }
+  const tree: &mut TypedUnit = &mut body.typed
+  for (var i: usize = 0; i < lambdas.len; i++) {
+    const lam = &mut tree.lambdas.asMutSlice()[i]
+    markGiven(&mut lam.captures, &lambdas[i], lambdas, thunks)
+    if (lambdas[i].moved != 0) { _ = try completeEnvironment(a, lam.envTagId, lam.captures.asSlice(), types) }
+  }
+  for (var i: usize = 0; i < thunks.len; i++) {
+    const th = &mut tree.effectThunks.asMutSlice()[i]
+    markGiven(&mut th.captures, &thunks[i], lambdas, thunks)
+    if (thunks[i].moved != 0) { _ = try completeEnvironment(a, th.envTagId, th.captures.asSlice(), types) }
+  }
+  const exprs = tree.exprs.asMutSlice()
+  for (var i: usize = 0; i < exprs.len; i++) {
+    const ex = &mut exprs[i]
+    if (ex.kind != ExprKind.CaptureRef || ex.rhs >= 64) { continue }
+    const frame = captureFrame(ex.extra != 0, ex.lhs)
+    if let .Some(use) = frameUse(frame, lambdas, thunks) {
+      if ((use.moved & bit64(ex.rhs)) != 0) {
+        ex.kind = ExprKind.DeclRef
+        ex.declId = frame | ex.rhs
+        ex.declScopeDepth = 1
+        ex.lhs = NO_EXPR
+        ex.rhs = NO_EXPR
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// What the values of a place may hold: borrows of the captures `own`, and what the captures
+/// `held` hold.
+struct Held {
+  own: u64,
+  held: u64,
+}
+
+/// Finds which captures a body stores into which others. It ignores the order of the operations
+/// and does not tell the fields of a local apart.
+owned struct StoreFinder<'a> {
+  cfg: &'a BorrowCfg,
+  /// The places of the captures.
+  roots: &'a [u32],
+  exclusive: u64,
+  /// By root local, the local that stands for it: a `&mut` of one shares the values of the other.
+  stands: Vec<u32>,
+  /// What each of these holds.
+  values: Vec<Held>,
+  stores: Vec<CaptureStore>,
+  changed: bool,
+}
+
+impl StoreFinder {
+  fn local(self: &Self, place: u32) -> u32 {
+    var at = self.cfg.places.asSlice()[place].rootLocal
+    while (self.stands.asSlice()[at] != at) { at = self.stands.asSlice()[at] }
+    return at
+  }
+
+  /// The capture whose place `place` is or belongs to, or the number of captures.
+  fn captureOf(self: &Self, place: u32) -> usize {
+    const places = self.cfg.places.asSlice()
+    var i: usize = 0
+    while (i < self.roots.len && places[self.roots[i]].rootLocal != places[place].rootLocal) { i++ }
+    return i
+  }
+
+  fn valueOf(self: &Self, place: u32) -> Held {
+    if (place == NO_PLACE) { return Held { .own = 0, .held = 0 } }
+    const index = self.captureOf(place)
+    if (index < self.roots.len) { return Held { .own = 0, .held = index < 64 ? bit64(@cast<u32>(index)) : 0 } }
+    return self.values.asSlice()[self.local(place)]
+  }
+
+  fn borrowOf(self: &Self, place: u32) -> Held {
+    var value = self.valueOf(place)
+    const index = self.captureOf(place)
+    const places = self.cfg.places.asSlice()
+    if (index < self.roots.len && index < 64 && places[place].derefCount == places[self.roots[index]].derefCount) {
+      if (!places[place].canHoldLoan) { value.held = 0 }
+      value.own = bit64(@cast<u32>(index))
+    }
+    return value
+  }
+
+  fn add(self: &mut Self, local: u32, value: Held) {
+    const old = &mut self.values.asMutSlice()[local]
+    if (((value.own & ~old.own) | (value.held & ~old.held)) == 0) { return }
+    old.own |= value.own
+    old.held |= value.held
+    self.changed = true
+  }
+
+  fn addStore(self: &mut Self, to: u32, behind: bool, value: Held) -> Result<bool, AllocError> {
+    for (var from: u32 = 0; from < 64; from++) {
+      const bit = bit64(from)
+      if (from == to || ((value.own | value.held) & bit) == 0) { continue }
+      const store = CaptureStore {
+        .to = to, .behind = behind, .from = from, .own = (value.own & bit) != 0, .held = (value.held & bit) != 0
+      }
+      var known = false
+      const stores = self.stores.asMutSlice()
+      for (var i: usize = 0; i < stores.len; i++) {
+        const old = &mut stores[i]
+        if (old.to != to || old.behind != behind || old.from != from) { continue }
+        old.own = old.own || store.own
+        old.held = old.held || store.held
+        known = true
+      }
+      if (!known) { try self.stores.push(store) }
+    }
+    return .Ok(true)
+  }
+
+  /// Notes that `value` goes to `place`, or to what it leads to `extra` references further on.
+  fn store(self: &mut Self, place: u32, extra: u32, value: Held) -> Result<bool, AllocError> {
+    if (place == NO_PLACE || (value.own | value.held) == 0) { return .Ok(true) }
+    const node = &self.cfg.places.asSlice()[place]
+    if (node.isRawDeref) { return .Ok(true) }
+    const index = self.captureOf(place)
+    if (index < self.roots.len) {
+      const depth = @cast<u32>(node.derefCount - self.cfg.places.asSlice()[self.roots[index]].derefCount) + extra
+      return self.addStore(@cast<u32>(index), depth != 0, value)
+    }
+    const local = self.local(place)
+    const through = self.values.asSlice()[local]
+    self.add(local, value)
+    const depth = @cast<u32>(node.derefCount) + extra
+    if (depth == 0) { return .Ok(true) }
+    for (var to: u32 = 0; to < 64; to++) {
+      if ((through.own & self.exclusive & bit64(to)) != 0) { try self.addStore(to, depth > 1, value) }
+      if ((through.held & self.exclusive & bit64(to)) != 0) { try self.addStore(to, true, value) }
+    }
+    return .Ok(true)
+  }
+
+  /// Like `store` with what `from` holds.
+  fn pass(self: &mut Self, place: u32, extra: u32, from: u32) -> Result<bool, AllocError> {
+    const value = self.valueOf(from)
+    return self.store(place, extra, value)
+  }
+
+  fn step(self: &mut Self) -> Result<bool, AllocError> {
+    const cfg = self.cfg
+    const blocks = cfg.blocks.asSlice()
+    const args = cfg.callArgs.asSlice()
+    for (var b: usize = 0; b < blocks.len; b++) {
+      const ops = blocks[b].ops.asSlice()
+      for (var i: usize = 0; i < ops.len; i++) {
+        const op = &ops[i]
+        match op.kind {
+          BorrowOpKind.AssignOrigin | BorrowOpKind.Move | BorrowOpKind.StoreOutParam => {
+            _ = try self.pass(op.dstPlace, 0, op.srcPlace)
+          },
+          BorrowOpKind.BorrowShared | BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase
+            | BorrowOpKind.ReborrowShared | BorrowOpKind.ReborrowMut => {
+            if (op.loanId == NO_LOAN) { continue }
+            const loan = &cfg.loans.asSlice()[op.loanId]
+            if (loan.place == NO_PLACE || op.dstPlace == NO_PLACE) { continue }
+            if (loan.kind != LoanKind.Shared && self.captureOf(loan.place) == self.roots.len && self.captureOf(op.dstPlace) == self.roots.len) {
+              const a = self.local(op.dstPlace)
+              const b2 = self.local(loan.place)
+              if (a != b2) {
+                const value = self.values.asSlice()[a]
+                self.stands.asMutSlice()[a] = b2
+                self.add(b2, value)
+                self.changed = true
+              }
+            }
+            const value = self.borrowOf(loan.place)
+            _ = try self.store(op.dstPlace, 0, value)
+          },
+          BorrowOpKind.ClosurePack | BorrowOpKind.EffectPack => {
+            for (var k = op.argsStart; k < op.argsStart + op.argCount; k++) { try self.pass(op.dstPlace, 0, args[k]) }
+          },
+          BorrowOpKind.Call => {
+            const sig = &cfg.sigs.asSlice()[op.sigIdx]
+            const params = args[op.argsStart..op.argsStart + op.argCount]
+            for (var k: usize = 0; k < params.len; k++) {
+              if (k >= 64 || (sig.returnOriginMask & bit64(@cast<u32>(k))) != 0) { try self.pass(op.dstPlace, 0, params[k]) }
+            }
+            for (var e = sig.fieldEdgesStart; e < sig.fieldEdgesStart + sig.fieldEdgesLen; e++) {
+              const from = cfg.fieldOriginEdges.asSlice()[e].srcParamIdx
+              if (from < params.len) { try self.pass(op.dstPlace, 0, params[from]) }
+            }
+            for (var e = sig.storeEdgesStart; e < sig.storeEdgesStart + sig.storeEdgesLen; e++) {
+              const edge = &cfg.paramStoreEdges.asSlice()[e]
+              if (edge.srcParamIdx < params.len && edge.dstParamIdx < params.len) {
+                try self.pass(params[edge.dstParamIdx], 1, params[edge.srcParamIdx])
+              }
+            }
+          },
+          _ => {},
+        }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+/// The captures that the body `cfg` stores into others. `roots` are their places in it, and
+/// `exclusive` those that it changes.
+pub fn findCaptureStores(a: AllocRef, cfg: &BorrowCfg, roots: &[u32], exclusive: u64) -> Result<Vec<CaptureStore>, AllocError> {
+  var finder = StoreFinder {
+    .cfg = cfg, .roots = roots, .exclusive = exclusive, .changed = true,
+    .stands = Vec<u32>.new(a), .values = Vec<Held>.new(a), .stores = Vec<CaptureStore>.new(a),
+  }
+  if (exclusive != 0) {
+    for (var i: usize = 0; i < cfg.places.len(); i++) {
+      try finder.stands.push(@cast<u32>(i))
+      try finder.values.push(Held { .own = 0, .held = 0 })
+    }
+    while (finder.changed) {
+      finder.changed = false
+      try finder.step()
+    }
+  }
+  return .Ok(finder.stores)
+}

@@ -13,18 +13,22 @@ import lang.borrow_check.cfg {
   BorrowFinding,
   BorrowOpKind,
   CAPTURE_PARAM,
+  CaptureStore,
   FieldOriginEdge,
   LoanKind,
+  NestedUse,
   NO_BLOCK,
   NO_FIELD,
   REFERENT_FIELDS,
   NO_PLACE,
   ParamStoreEdge,
+  PartOwner,
   PlaceNode,
   ProjKind,
   bit64,
   elapsedNs,
 }
+import lang.borrow_check.captures { MAX_GIVEN, findCaptureStores }
 import lang.borrow_check.loans { solveBorrowCfgWithTiming }
 import lang.layout { isInlineClosureEnv, isInlineEffectEnv }
 import lang.stmt {
@@ -51,6 +55,7 @@ import lang.typed_tree {
   ExprKind,
   InitKind,
   LambdaCapture,
+  LambdaParam,
   NO_DECL,
   NO_EXPR,
   NO_INIT,
@@ -59,6 +64,7 @@ import lang.typed_tree {
   TypedDecl,
   TypedExpr,
   UnaryOpKind,
+  captureFrame,
 }
 import semantic.ctarget { CTarget }
 import std.collections.vec { Vec }
@@ -678,6 +684,19 @@ pub fn isTrivialTypedBody(body: &TypedBody, types: &TypeArena, strictUnsafe: boo
   return true
 }
 
+/// Whether a jump can lead into the statement `id`.
+fn hasLabel(id: u32, body: &TypedBody) -> bool {
+  if (id == NO_STMT) { return false }
+  const st = &body.stmts.asSlice()[id]
+  if (st.kind == StmtKind.Label || st.kind == StmtKind.Case || st.kind == StmtKind.Default) { return true }
+  if (st.kind == StmtKind.Compound) {
+    for (var i: u32 = 0; i < st.childrenLen; i++) {
+      if (hasLabel(body.stmtChildren.asSlice()[st.childrenStart + i], body)) { return true }
+    }
+  }
+  return hasLabel(st.bodyStmt, body) || hasLabel(st.auxStmt, body)
+}
+
 // =================================================================================================
 // 2. BodyCfgLowerer State & Scope / Label Helpers
 // =================================================================================================
@@ -689,7 +708,10 @@ struct ActiveDropInfo {
 struct LoopTarget {
   breakBlock: u32,
   continueBlock: u32,
+  /// The number of scopes around the loop or `switch` that a `break` leaves.
   scopeDepth: usize,
+  /// Those around the loop that a `continue` goes to.
+  continueDepth: usize,
 }
 
 struct LabelTarget {
@@ -714,27 +736,34 @@ struct SynthLocalMap {
   placeId: u32,
 }
 
-/// A closure or an effect whose body may be lowered already.
-struct NestedUse {
-  lowered: bool,
-  /// The captures that the body changes, or changes something through.
-  exclusive: u64,
-  /// The captures that the body moves away.
-  moved: u64,
-}
-
 /// The bodies of closures and effects. Each is lowered when the body that packs it is, because its
 /// use of a capture decides what the pack borrows.
-owned struct NestedBodies {
+pub owned struct NestedBodies {
   cfgs: Vec<BorrowCfg>,
+  stores: Vec<CaptureStore>,
   lambdas: Vec<NestedUse>,
   thunks: Vec<NestedUse>,
+}
+
+/// What `lowerNested` needs of a closure or an effect block.
+struct NestedBody<'a> {
+  frame: u32,
+  resTy: TypeId,
+  /// The type of the closure, whose lifetimes limit what it returns.
+  fnTy: TypeId,
+  params: &'a [LambdaParam],
+  captures: &'a [LambdaCapture],
+  once: bool,
+  bodyExprId: u32,
+  bodyStmtNode: u32,
+  hasBlockBody: bool,
+  span: Span,
 }
 
 impl NestedBodies {
   fn new(a: AllocRef) -> NestedBodies {
     return NestedBodies {
-      .cfgs = Vec<BorrowCfg>.new(a), .lambdas = Vec<NestedUse>.new(a), .thunks = Vec<NestedUse>.new(a)
+      .cfgs = Vec<BorrowCfg>.new(a), .stores = Vec<CaptureStore>.new(a), .lambdas = Vec<NestedUse>.new(a), .thunks = Vec<NestedUse>.new(a)
     }
   }
 }
@@ -775,6 +804,8 @@ owned struct BodyCfgLowerer {
   returnTy: TypeId,
   /// The body of a closure or an effect. It reaches the locals of `body` only as captures.
   nested: bool,
+  /// The first declaration id of its captures, or `NO_DECL` in a function.
+  frame: u32,
   /// The captures of a nested body, each the referent of a hidden parameter.
   capturePlaces: Vec<u32>,
   /// The nested bodies lowered so far.
@@ -1074,6 +1105,43 @@ fn collectCalleeProjectedFieldEdges(
   return .Ok(true)
 }
 
+/// Lets the result and the `&mut` parameters of a call hold the closures and effects of its
+/// arguments. A signature has no lifetime for an environment.
+fn addEnvironmentEdges(
+  callee: &TypeNode,
+  returnTy: TypeId,
+  types: &TypeArena,
+  returned: &mut u64,
+  stores: &mut Vec<ParamStoreEdge>,
+  fields: &mut Vec<FieldOriginEdge>,
+) -> Result<bool, AllocError> {
+  const params = callee.params.asSlice()
+  const n = params.len < 64 ? params.len : 64
+  const isReturned = types.holdsEnvironment(returnTy)
+  for (var i: usize = 0; i < n; i++) {
+    const to = types.valueNode(params[i])
+    const isRef = to.kind == TypeKind.Ref
+    if (!types.holdsEnvironment(isRef ? to.inner : params[i])) { continue }
+    if (isReturned && !isRef) { *returned |= bit64(@cast<u32>(i)) }
+    if (isReturned && isRef) {
+      try fields.push(FieldOriginEdge {
+        .dstFieldIdx = NO_FIELD, .srcParamIdx = @cast<u16>(i), .srcFieldIdx = REFERENT_FIELDS
+      })
+    }
+    if (!isRef || !to.refIsMut) { continue }
+    for (var j: usize = 0; j < n; j++) {
+      if (j == i) { continue }
+      const from = types.valueNode(params[j])
+      const ofReferent = from.kind == TypeKind.Ref
+      if (!types.holdsEnvironment(ofReferent ? from.inner : params[j])) { continue }
+      try stores.push(ParamStoreEdge {
+        .dstParamIdx = @cast<u16>(i), .srcParamIdx = @cast<u16>(j), .ofReferent = ofReferent
+      })
+    }
+  }
+  return .Ok(true)
+}
+
 impl BodyCfgLowerer {
   fn make(a: AllocRef, target: &CTarget, strictUnsafe: bool, returnTy: TypeId, nested: bool) -> Result<BodyCfgLowerer, AllocError> {
     var cfg = BorrowCfg.make(a)
@@ -1100,6 +1168,7 @@ impl BodyCfgLowerer {
       .pureSigIdx = pureSig,
       .returnTy = returnTy,
       .nested = nested,
+      .frame = NO_DECL,
       .capturePlaces = Vec<u32>.new(a),
       .bodies = NestedBodies.new(a),
       .viewDepth = 0,
@@ -1339,6 +1408,7 @@ impl BodyCfgLowerer {
     }
     _ = try collectCalleeProjectedFieldEdges(fnNode, types, &mut fEdges, &mut retOriginMask)
     retOriginMask |= alsoReturned
+    _ = try addEnvironmentEdges(fnNode, retTy, types, &mut retOriginMask, &mut sEdges, &mut fEdges)
     for (var held = bsig.returnReferentMask & ~retOriginMask; held != 0; held &= held - 1) {
       try fEdges.push(FieldOriginEdge {
         .dstFieldIdx = NO_FIELD, .srcParamIdx = @cast<u16>(ctz64(held)), .srcFieldIdx = REFERENT_FIELDS
@@ -1577,17 +1647,14 @@ impl BodyCfgLowerer {
   /// Lets the checker see whether the value that `part` belongs to is there as a whole. An
   /// owned one drops as a whole and keeps no record of the parts written before it was.
   fn requireWhole(self: &mut Self, part: u32) -> Result<bool, AllocError> {
-    const places = self.cfg.places.asSlice()
-    var node = places[@cast<usize>(part)]
-    const parent = node.parent
-    if (node.derefCount > 0) { return .Ok(true) }
-    while (node.projKind != ProjKind.Root) {
-      const outer = places[@cast<usize>(node.parent)]
-      if (outer.hasDrop || (!outer.isCopy && node.projKind == ProjKind.Index)) {
-        _ = try self.cfg.internProj(parent, ProjKind.Whole, 0, true, false, false, 0)
-        break
-      }
-      node = outer
+    var node = self.cfg.places.asSlice()[@cast<usize>(part)]
+    if (self.cfg.ownerOf(part) != PartOwner.None) {
+      _ = try self.cfg.internProj(node.parent, ProjKind.Whole, 0, true, false, false, 0)
+    }
+    // A field that moved out may come back here, which can make its parents whole again.
+    while (node.projKind == ProjKind.Field && node.derefCount == 0 && !node.isCopy) {
+      _ = try self.cfg.internProj(node.parent, ProjKind.Whole, 0, true, false, false, 0)
+      node = self.cfg.places.asSlice()[@cast<usize>(node.parent)]
     }
     return .Ok(true)
   }
@@ -1827,14 +1894,18 @@ impl BodyCfgLowerer {
     heldPlaces: &mut Vec<u32>,
   ) -> Result<bool, AllocError> {
     var allByValClean = caps.len > 0
+    var stores = Vec<CaptureStore>.new(self.alloc)
+    try stores.pushSlice(self.bodies.stores.asSlice()[use.storesStart..use.storesStart + use.storesLen])
+    const contents = try self.readStored(caps, stores.asSlice(), span, body, types)
+    // For each capture its value or a borrow of it.
+    var taken = Vec<u32>.new(self.alloc)
     var ci: usize = 0
     while (ci < caps.len) {
       var c = caps[ci]
       if (!c.byValue || c.isMutated) {
         allByValClean = false
       }
-      var cp = c.outerIsCapture ? self.capturePlace(c.outerCaptureIdx)
-      : try self.resolveLocalPlace(c.outerDeclId, c.outerTy, body, types)
+      var cp = try self.outerPlace(&caps[ci], body, types)
       if (cp != NO_PLACE) {
         const bit = ci < 64 ? bit64(@cast<u32>(ci)) : 0
         if (c.byValue || (use.moved & bit) != 0) {
@@ -1843,6 +1914,7 @@ impl BodyCfgLowerer {
             var mvTmp = try self.makeTempPlace(holdsLoan)
             _ = try self.cfg.emitMove(self.curBlock, mvTmp, cp, span)
             try outPlaces.push(mvTmp)
+            cp = mvTmp
             if (holdsLoan && types.hasDrop(c.outerTy)) { try heldPlaces.push(mvTmp) }
           } else {
             if (emitReadOnCopy) {
@@ -1857,11 +1929,51 @@ impl BodyCfgLowerer {
           const changes = c.isMutated || ci >= 64 || (use.exclusive & bit) != 0
           _ = try self.cfg.emitBorrow(self.curBlock, bTmp, cp, changes ? LoanKind.Mut : LoanKind.Shared, span)
           try outPlaces.push(bTmp)
+          cp = bTmp
         }
       }
+      try taken.push(cp)
       ci = ci + 1
     }
+    for (var i: usize = 0; i < stores.len(); i++) {
+      const s = &stores.asSlice()[i]
+      const byValue = caps[s.to].byValue || (use.moved & bit64(s.to)) != 0
+      var to = taken.asSlice()[s.to]
+      // The body stores into its own copy.
+      if (to == NO_PLACE || (byValue && !s.behind)) { continue }
+      if (!byValue && s.behind) { to = try self.cfg.internDeref(to, true, false, true, 0) }
+      const isBorrowed = !caps[s.from].byValue && (use.moved & bit64(s.from)) == 0
+      if (s.own && isBorrowed && taken.asSlice()[s.from] != NO_PLACE) {
+        _ = try self.cfg.emitStoreOutParam(self.curBlock, to, taken.asSlice()[s.from], span)
+      }
+      if (contents.asSlice()[i] != NO_PLACE) {
+        _ = try self.cfg.emitStoreOutParam(self.curBlock, to, contents.asSlice()[i], span)
+      }
+    }
     return .Ok(allByValClean)
+  }
+
+  fn outerPlace(self: &mut Self, c: &LambdaCapture, body: &TypedBody, types: &TypeArena) -> Result<u32, AllocError> {
+    if (c.outerIsCapture) { return .Ok(self.capturePlace(c.outerCaptureIdx)) }
+    return self.resolveLocalPlace(c.outerDeclId, c.outerTy, body, types)
+  }
+
+  /// For each of `stores` what its source holds before the body takes it, or `NO_PLACE`.
+  fn readStored(self: &mut Self, caps: &[LambdaCapture], stores: &[CaptureStore], span: Span, body: &TypedBody, types: &TypeArena) -> Result<Vec<u32>, AllocError> {
+    var out = Vec<u32>.new(self.alloc)
+    for (var i: usize = 0; i < stores.len; i++) {
+      const c = &caps[stores[i].from]
+      var tmp = NO_PLACE
+      if (stores[i].held && typeNeedsBorrowCheck(types, c.outerTy, self.strictUnsafe, 0)) {
+        const place = try self.outerPlace(c, body, types)
+        if (place != NO_PLACE) {
+          tmp = try self.makeTempPlace(true)
+          _ = try self.cfg.emitAssignOrigin(self.curBlock, tmp, place, span)
+        }
+      }
+      try out.push(tmp)
+    }
+    return .Ok(out)
   }
 
   /// Recursively lowers an `Effect` expression tree (`EffectComb`, `EffectThunk`, nested
@@ -2735,7 +2847,7 @@ impl BodyCfgLowerer {
     _ = try self.lowerCaptureList(caps, use, true, ex.span, body, types, &mut capTemps, &mut held)
     const inlineEnv = try isInlineClosureEnv(self.alloc, lam, types, &self.target)
     var hasEnv = self.strictUnsafe && !dp.asFnPtr && caps.len > 0 && !inlineEnv
-    const env = hasEnv && types.hasDrop(lam.envTy) ? try self.addEnvironment(held.asSlice(), ex.span) : NO_PLACE
+    const env = hasEnv && (types.hasDrop(lam.envTy) || held.len() != 0) ? try self.addEnvironment(held.asSlice(), ex.span) : NO_PLACE
     var dstTmp = try self.makeTempPlace(true)
     _ = try self.cfg.emitClosurePack(self.curBlock, dstTmp, hasEnv, env, capTemps.asSlice(), ex.span)
     return .Ok(dstTmp)
@@ -2913,7 +3025,7 @@ impl BodyCfgLowerer {
         hasEnv = self.strictUnsafe && caps.len > 0 && !inlineBlk
       },
     }
-    const env = hasEnv && types.hasDrop(th.envTy) ? try self.addEnvironment(held.asSlice(), ex.span) : NO_PLACE
+    const env = hasEnv && (types.hasDrop(th.envTy) || held.len() != 0) ? try self.addEnvironment(held.asSlice(), ex.span) : NO_PLACE
     var dstTmp = try self.makeTempPlace(true)
     _ = try self.cfg.emitEffectPack(self.curBlock, dstTmp, hasEnv, env, opsPlaces.asSlice(), ex.span)
     return .Ok(dstTmp)
@@ -3073,6 +3185,11 @@ impl BodyCfgLowerer {
     var scrutP: u32 = NO_PLACE
     if (types.isRef(md.scrutineeTy)) {
       scrutP = try self.lowerReborrowOrExpr(md.scrutineeId, md.scrutineeTy, body, types)
+    } else if (!types.isCopy(md.scrutineeTy) && body.typed.matchOnlyReads(&md, types)) {
+      scrutP = try self.lowerPlaceExpr(md.scrutineeId, body, types)
+      if (scrutP != NO_PLACE && !self.terminated) {
+        scrutP = try self.readPlace(scrutP, typeNeedsBorrowCheck(types, md.scrutineeTy, self.strictUnsafe, 0), body.typed.exprRef(md.scrutineeId).span)
+      }
     } else {
       scrutP = try self.lowerExpr(md.scrutineeId, body, types)
     }
@@ -3498,6 +3615,7 @@ impl BodyCfgLowerer {
       .breakBlock = exitBlk,
       .continueBlock = hdrBlk,
       .scopeDepth = self.scopeStarts.len(),
+      .continueDepth = self.scopeStarts.len(),
     }
     )
     self.curBlock = bodyBlk
@@ -3528,6 +3646,7 @@ impl BodyCfgLowerer {
       .breakBlock = exitBlk,
       .continueBlock = condBlk,
       .scopeDepth = self.scopeStarts.len(),
+      .continueDepth = self.scopeStarts.len(),
     }
     )
     self.curBlock = bodyBlk
@@ -3582,6 +3701,7 @@ impl BodyCfgLowerer {
         .breakBlock = exitBlk,
         .continueBlock = stepBlk,
         .scopeDepth = self.scopeStarts.len(),
+        .continueDepth = self.scopeStarts.len(),
       }
       )
       self.curBlock = bodyBlk
@@ -3658,7 +3778,7 @@ impl BodyCfgLowerer {
     var lsLen = self.loopStack.len()
     if (lsLen > 0 && !self.terminated) {
       var lt = self.loopStack.asSlice()[lsLen - 1]
-      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.emitUnwindToDepth(lt.continueDepth, span)
       _ = try self.cfg.addEdge(self.curBlock, lt.continueBlock)
       self.terminated = true
     }
@@ -3845,6 +3965,7 @@ impl BodyCfgLowerer {
       .breakBlock = exitBlk,
       .continueBlock = hdrBlk,
       .scopeDepth = self.scopeStarts.len(),
+      .continueDepth = self.scopeStarts.len(),
     }
     )
     self.curBlock = bodyBlk
@@ -3877,6 +3998,7 @@ impl BodyCfgLowerer {
       .breakBlock = exitBlk,
       .continueBlock = condBlk,
       .scopeDepth = self.scopeStarts.len(),
+      .continueDepth = self.scopeStarts.len(),
     }
     )
     self.curBlock = bodyBlk
@@ -3934,6 +4056,7 @@ impl BodyCfgLowerer {
         .breakBlock = exitBlk,
         .continueBlock = stepBlk,
         .scopeDepth = self.scopeStarts.len(),
+        .continueDepth = self.scopeStarts.len(),
       }
       )
       self.curBlock = bodyBlk
@@ -3988,14 +4111,18 @@ impl BodyCfgLowerer {
       _ = try self.cfg.addEdge(dispBlk, exitBlk)
     }
     var contTarget: u32 = exitBlk
+    var contDepth = self.scopeStarts.len()
     if (self.loopStack.len() > 0) {
-      contTarget = self.loopStack.asSlice()[self.loopStack.len() - 1].continueBlock
+      const outer = &self.loopStack.asSlice()[self.loopStack.len() - 1]
+      contTarget = outer.continueBlock
+      contDepth = outer.continueDepth
     }
     try self.loopStack.push(
       LoopTarget {
       .breakBlock = exitBlk,
       .continueBlock = contTarget,
       .scopeDepth = self.scopeStarts.len(),
+      .continueDepth = contDepth,
     }
     )
     self.terminated = true
@@ -4026,7 +4153,7 @@ impl BodyCfgLowerer {
     var lsLen = self.loopStack.len()
     if (lsLen > 0) {
       var lt = self.loopStack.asSlice()[lsLen - 1]
-      _ = try self.emitUnwindToDepth(lt.scopeDepth, span)
+      _ = try self.emitUnwindToDepth(lt.continueDepth, span)
       _ = try self.cfg.addEdge(self.curBlock, lt.continueBlock)
       self.terminated = true
     }
@@ -4106,7 +4233,10 @@ impl BodyCfgLowerer {
     }
 
     if (self.terminated) {
-      return .Ok(true)
+      if (!hasLabel(stmtId, body)) { return .Ok(true) }
+      // No path leads here, but one leads to the label.
+      self.curBlock = try self.cfg.newBlock()
+      self.terminated = false
     }
 
     match st.kind {
@@ -4241,21 +4371,27 @@ impl BodyCfgLowerer {
     return self.enterParam(pid, ty, index, span, types)
   }
 
-  /// Gives each capture its place. A body that runs `once` can move a capture away that needs no drop.
-  fn addCaptures(self: &mut Self, captures: &[LambdaCapture], once: bool, span: Span, types: &TypeArena) -> Result<bool, AllocError> {
+  /// Gives each capture its place. The body owns those in `given`, like parameters.
+  fn addCaptures(self: &mut Self, captures: &[LambdaCapture], given: u64, span: Span, body: &TypedBody, types: &TypeArena) -> Result<bool, AllocError> {
     const bit = bit64(@cast<u32>(CAPTURE_PARAM))
     self.cfg.allowedReturnParamMask |= bit
     self.cfg.shortReturnParamMask |= bit
     self.cfg.shortStoreParamMask |= bit
     for (var i: usize = 0; i < captures.len; i++) {
       const ty = captures[i].outerTy
-      const isCopy = effectiveIsCopy(types, ty, self.strictUnsafe)
-      const movable = once && !isCopy && !types.hasDrop(ty)
-      const root = try self.cfg.addLocalEx(true, !movable, false, false, true, movable ? structFieldCount(types, ty) : 0)
+      if (i < 64 && (given & bit64(@cast<u32>(i))) != 0) {
+        const decl = self.frame | @cast<u32>(i)
+        _ = try self.addNestedParam(decl, ty, @cast<u32>(CAPTURE_PARAM), span, body, types)
+        const place = try self.resolveLocalPlace(decl, ty, body, types)
+        try self.capturePlaces.push(place)
+        continue
+      }
+      const root = try self.cfg.addLocalEx(true, true, false, false, true, 0)
       _ = try self.cfg.emitInit(self.curBlock, root, span)
       _ = try self.cfg.emitParamOrigin(self.curBlock, root, CAPTURE_PARAM, span)
-      const place = movable ? root : try self.cfg.internDeref(
-        root, isCopy, types.hasDrop(ty), typeNeedsBorrowCheck(types, ty, self.strictUnsafe, 0), structFieldCount(types, ty)
+      const place = try self.cfg.internDeref(
+        root, effectiveIsCopy(types, ty, self.strictUnsafe), types.hasDrop(ty),
+        typeNeedsBorrowCheck(types, ty, self.strictUnsafe, 0), structFieldCount(types, ty)
       )
       const mask = refFieldMaskOf(types, ty)
       if (mask != 0) { self.cfg.setPartialFieldMask(place, mask) }
@@ -4264,10 +4400,30 @@ impl BodyCfgLowerer {
     return .Ok(true)
   }
 
+  /// The captures that this body moves out of its environment.
+  fn movedCaptures(self: &Self) -> u64 {
+    const places = self.cfg.places.asSlice()
+    const roots = self.capturePlaces.asSlice()
+    // The environment needs a bit for each capture and one for the mask.
+    if (roots.len == 0 || roots.len > MAX_GIVEN) { return 0 }
+    var moved = 0u64
+    const blocks = self.cfg.blocks.asSlice()
+    for (var b: usize = 0; b < blocks.len; b++) {
+      const ops = blocks[b].ops.asSlice()
+      for (var i: usize = 0; i < ops.len; i++) {
+        const src = ops[i].srcPlace
+        if (ops[i].kind != BorrowOpKind.Move || src == NO_PLACE || places[src].isCopy) { continue }
+        const index = captureOf(places, roots, src)
+        if (index < roots.len && places[src].derefCount == places[roots[index]].derefCount) { moved |= bit64(@cast<u32>(index)) }
+      }
+    }
+    return moved
+  }
+
   /// How this body uses its captures. A borrow that needs a capture for itself, or the environment,
   /// ends with the call.
   fn captureUse(self: &mut Self, captures: &[LambdaCapture]) -> NestedUse {
-    var use = NestedUse { .lowered = true, .exclusive = 0, .moved = 0 }
+    var use = NestedUse { .lowered = true, .parent = NO_DECL }
     const places = self.cfg.places.asSlice()
     const roots = self.capturePlaces.asSlice()
     if (roots.len == 0) { return use }
@@ -4276,9 +4432,6 @@ impl BodyCfgLowerer {
       const ops = blocks[b].ops.asSlice()
       for (var i: usize = 0; i < ops.len; i++) {
         use.exclusive |= changedCapture(places, roots, ops[i].dstPlace)
-        if (ops[i].kind != BorrowOpKind.Move) { continue }
-        const index = captureOf(places, roots, ops[i].srcPlace)
-        if (index < roots.len && index < 64) { use.moved |= bit64(@cast<u32>(index)) }
       }
     }
     const loans = self.cfg.loans.asMutSlice()
@@ -4314,14 +4467,6 @@ impl BodyCfgLowerer {
     return .Ok(true)
   }
 
-  /// Ends the body in `inner`.
-  fn endNested(self: &mut Self, inner: &mut BodyCfgLowerer, captures: &[LambdaCapture]) -> Result<NestedUse, AllocError> {
-    const use = inner.captureUse(captures)
-    _ = replace<NestedBodies>(&mut self.bodies, replace<NestedBodies>(&mut inner.bodies, NestedBodies.new(self.alloc)))
-    try self.bodies.cfgs.push(replace<BorrowCfg>(&mut inner.cfg, BorrowCfg.make(self.alloc)))
-    return .Ok(use)
-  }
-
   /// Lowers the body of a closure, unless that is done. One that runs `once` is called at most once.
   fn lowerLambda(self: &mut Self, index: u32, once: bool, body: &TypedBody, types: &TypeArena) -> Result<NestedUse, AllocError> {
     const lambdas = body.typed.lambdas.asSlice()
@@ -4329,44 +4474,75 @@ impl BodyCfgLowerer {
     if (self.bodies.lambdas.asSlice()[index].lowered) { return .Ok(self.bodies.lambdas.asSlice()[index]) }
     self.bodies.lambdas.asMutSlice()[index].lowered = true
     const lam = &lambdas[index]
-    var inner = try BodyCfgLowerer.make(self.alloc, &self.target, self.strictUnsafe, lam.retTy, true)
-    _ = replace<NestedBodies>(&mut inner.bodies, replace<NestedBodies>(&mut self.bodies, NestedBodies.new(self.alloc)))
-    inner.limitReturn(lam.logicalFnTy, types)
-    _ = try inner.pushScope()
-    const params = lam.params.asSlice()
-    var paramTypes = Vec<ParamType>.new(self.alloc)
-    for (var k: usize = 0; k < params.len; k++) { try paramTypes.push(ParamType { .index = @cast<u32>(k), .ty = params[k].ty }) }
-    _ = try collectShortParams(self.alloc, &mut inner.cfg, lam.retTy, paramTypes.asSlice(), types)
-    for (var k: usize = 0; k < params.len; k++) {
-      try inner.addNestedParam(params[k].declId, params[k].ty, @cast<u32>(k), params[k].span, body, types)
-    }
-    _ = try inner.addCaptures(lam.captures.asSlice(), once, lam.span, types)
-    _ = try inner.lowerNestedBody(lam.bodyExprId, lam.bodyStmtNode, lam.hasBlockBody, lam.span, body, types)
-    const use = try self.endNested(&mut inner, lam.captures.asSlice())
+    const use = try self.lowerNested(NestedBody {
+      .frame = captureFrame(false, index), .resTy = lam.retTy, .fnTy = lam.logicalFnTy, .params = lam.params.asSlice(),
+      .captures = lam.captures.asSlice(), .once = once, .bodyExprId = lam.bodyExprId, .bodyStmtNode = lam.bodyStmtNode,
+      .hasBlockBody = lam.hasBlockBody, .span = lam.span,
+    }, body, types)
     self.bodies.lambdas.asMutSlice()[index] = use
     return .Ok(use)
   }
 
-  /// Like `lowerLambda` for an effect block.
+  /// Like `lowerLambda` for an effect block, which always runs at most once.
   fn lowerThunk(self: &mut Self, index: u32, body: &TypedBody, types: &TypeArena) -> Result<NestedUse, AllocError> {
     const thunks = body.typed.effectThunks.asSlice()
     while (self.bodies.thunks.len() < thunks.len) { try self.bodies.thunks.push(NestedUse {}) }
     if (self.bodies.thunks.asSlice()[index].lowered) { return .Ok(self.bodies.thunks.asSlice()[index]) }
     self.bodies.thunks.asMutSlice()[index].lowered = true
     const th = &thunks[index]
-    var inner = try BodyCfgLowerer.make(self.alloc, &self.target, self.strictUnsafe, th.resTy, true)
-    _ = replace<NestedBodies>(&mut inner.bodies, replace<NestedBodies>(&mut self.bodies, NestedBodies.new(self.alloc)))
-    _ = try inner.pushScope()
     const services = th.services.asSlice()
     const ids = th.serviceParamDeclIds.asSlice()
+    var params = Vec<LambdaParam>.new(self.alloc)
     for (var k: usize = 0; k < ids.len && k < services.len; k++) {
-      try inner.addNestedParam(ids[k], services[k], @cast<u32>(k), th.span, body, types)
+      try params.push(LambdaParam { .declId = ids[k], .ident = 0, .ty = services[k], .span = th.span })
     }
-    _ = try inner.addCaptures(th.captures.asSlice(), true, th.span, types)
-    _ = try inner.lowerNestedBody(th.bodyExprId, th.bodyStmtNode, th.hasBlockBody, th.span, body, types)
-    const use = try self.endNested(&mut inner, th.captures.asSlice())
+    const use = try self.lowerNested(NestedBody {
+      .frame = captureFrame(true, index), .resTy = th.resTy, .fnTy = TypeId.invalid(), .params = params.asSlice(),
+      .captures = th.captures.asSlice(), .once = true, .bodyExprId = th.bodyExprId, .bodyStmtNode = th.bodyStmtNode,
+      .hasBlockBody = th.hasBlockBody, .span = th.span,
+    }, body, types)
     self.bodies.thunks.asMutSlice()[index] = use
     return .Ok(use)
+  }
+
+  /// Lowers the body `n`. One that runs once owns the captures it gives away, which the first
+  /// lowering finds.
+  fn lowerNested(self: &mut Self, n: NestedBody, body: &TypedBody, types: &TypeArena) -> Result<NestedUse, AllocError> {
+    var given = 0u64
+    while (true) {
+      var inner = try BodyCfgLowerer.make(self.alloc, &self.target, self.strictUnsafe, n.resTy, true)
+      inner.frame = n.frame
+      _ = replace<NestedBodies>(&mut inner.bodies, replace<NestedBodies>(&mut self.bodies, NestedBodies.new(self.alloc)))
+      _ = try inner.pushScope()
+      if (n.fnTy.isValid()) {
+        inner.limitReturn(n.fnTy, types)
+        var paramTypes = Vec<ParamType>.new(self.alloc)
+        for (var k: usize = 0; k < n.params.len; k++) {
+          try paramTypes.push(ParamType { .index = @cast<u32>(k), .ty = n.params[k].ty })
+        }
+        _ = try collectShortParams(self.alloc, &mut inner.cfg, n.resTy, paramTypes.asSlice(), types)
+      }
+      for (var k: usize = 0; k < n.params.len; k++) {
+        const p = &n.params[k]
+        try inner.addNestedParam(p.declId, p.ty, @cast<u32>(k), p.span, body, types)
+      }
+      _ = try inner.addCaptures(n.captures, given, n.span, body, types)
+      _ = try inner.lowerNestedBody(n.bodyExprId, n.bodyStmtNode, n.hasBlockBody, n.span, body, types)
+      _ = replace<NestedBodies>(&mut self.bodies, replace<NestedBodies>(&mut inner.bodies, NestedBodies.new(self.alloc)))
+      if (n.once && given == 0) {
+        given = inner.movedCaptures()
+        if (given != 0) { continue }
+      }
+      var use = inner.captureUse(n.captures)
+      use.moved = given
+      use.parent = self.frame
+      const stores = try findCaptureStores(self.alloc, &inner.cfg, inner.capturePlaces.asSlice(), use.exclusive)
+      use.storesStart = @cast<u32>(self.bodies.stores.len())
+      use.storesLen = @cast<u32>(stores.len())
+      try self.bodies.stores.pushSlice(stores.asSlice())
+      try self.bodies.cfgs.push(replace<BorrowCfg>(&mut inner.cfg, BorrowCfg.make(self.alloc)))
+      return .Ok(use)
+    }
   }
 }
 
@@ -4381,7 +4557,7 @@ pub fn buildCfgFromTypedBody(
   types: &TypeArena,
   target: &CTarget,
   strictUnsafe: bool,
-  nested: &mut Vec<BorrowCfg>,
+  nested: &mut NestedBodies,
 ) -> Result<BorrowCfg, AllocError> {
   _ = unitDecls
   var lowerer = try BodyCfgLowerer.make(a, target, strictUnsafe, body.returnTy, false)
@@ -4432,7 +4608,7 @@ pub fn buildCfgFromTypedBody(
   for (var i = 0u32; i < body.typed.effectThunks.len(); i++) {
     if (body.typed.getEffectThunk(i).kind == EffectThunkKind.Block) { _ = try lowerer.lowerThunk(i, body, types) }
   }
-  _ = replace<Vec<BorrowCfg>>(nested, replace<Vec<BorrowCfg>>(&mut lowerer.bodies.cfgs, Vec<BorrowCfg>.new(a)))
+  _ = replace<NestedBodies>(nested, replace<NestedBodies>(&mut lowerer.bodies, NestedBodies.new(a)))
   return .Ok(outCfg)
 }
 
@@ -4539,6 +4715,8 @@ pub fn checkTypedBody(
       .findings = Vec<BorrowFinding>.new(a),
       .dropFlagPlaces = Vec<u32>.new(a),
       .dropPlan = DropPlan.empty(a),
+      .lambdas = Vec<NestedUse>.new(a),
+      .thunks = Vec<NestedUse>.new(a),
       .skippedTrivial = true,
       .usedSingleWord = true,
       .numBlocks = 0,
@@ -4550,14 +4728,16 @@ pub fn checkTypedBody(
     }
     )
   }
-  var nested = Vec<BorrowCfg>.new(a)
+  var nested = NestedBodies.new(a)
   var cfg = try buildCfgFromTypedBody(a, body, unitDecls, types, target, strictUnsafe, &mut nested)
   var res = try solveBorrowCfgWithTiming(a, &mut cfg, false)
-  for (var i: usize = 0; i < nested.len(); i++) {
-    const part = try solveBorrowCfgWithTiming(a, &mut nested.asMutSlice()[i], false)
+  for (var i: usize = 0; i < nested.cfgs.len(); i++) {
+    const part = try solveBorrowCfgWithTiming(a, &mut nested.cfgs.asMutSlice()[i], false)
     try res.findings.pushSlice(part.findings.asSlice())
     try res.dropPlan.addNested(&part.dropPlan)
   }
+  _ = replace(&mut res.lambdas, replace(&mut nested.lambdas, Vec<NestedUse>.new(a)))
+  _ = replace(&mut res.thunks, replace(&mut nested.thunks, Vec<NestedUse>.new(a)))
   if (!res.dropPlan.hasAnyDrops && ownsTemporaries(body, types)) { res.dropPlan.hasAnyDrops = true }
   if (traceEnabled) {
     var t1 = Instant.now()
