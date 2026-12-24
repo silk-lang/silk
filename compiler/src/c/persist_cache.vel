@@ -39,6 +39,7 @@ import c.body_cache {
   computeTemplateDigest,
 }
 import c.diag { StoredDiagnostic }
+import driver.cache_gc as cache_gc
 import driver.cache_layout as CacheLayout
 import c.disk_cache {
   CommittedIndex,
@@ -82,7 +83,7 @@ const MAGIC_L1: u32 = 0x32544343 // "CCT2"
 const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
 const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
 const MAGIC_L4: u32 = 0x354C4343 // "CCL5"
-const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
+const MAGIC_NOOP: u32 = 0x324F4E43 // "CNO2"
 const MAGIC_FRAG: u32 = 0x33524643 // "CFR3"
 /// Permissions for link-time C load relaxation. Only Full units may
 /// supply definitions. Store this mode in the existing one-byte trailer.
@@ -1319,6 +1320,28 @@ fn decodeBodyRecord(
 // =================================================================================================
 // No-Op Build Record (`BuildInputs` + `std.fs.statBatch`, §4.5)
 // =================================================================================================
+/// An object that a link reads, and its state before that.
+pub owned struct LinkedObject {
+  pub path: ByteBuf,
+  pub stat: StatBatchEntry,
+  /// Whether its content counts when its times changed. Others are on the list of watched files.
+  pub byContent: bool,
+}
+
+pub fn linkedObjects(a: AllocRef, paths: &[ByteBuf], byContent: bool) -> Result<Vec<LinkedObject>, AllocError> {
+  batch := StatBatch.new(a)
+  out := try Vec<LinkedObject>.withCapacity(a, paths.len)
+  for (i: usize = 0; i < paths.len; i++) {
+    const path := paths[i].asBytes()
+    try out.push(LinkedObject {
+      .path = try ByteBuf.fromSlice(a, path),
+      .stat = try batch.stat(path),
+      .byContent = byContent && path.len >= 2 && sameBytes(path[path.len - 2..], ".o"),
+    })
+  }
+  return .Ok(out)
+}
+
 fn nonEmptyCount(paths: &[ByteBuf]) -> u32 {
   count: u32 = 0
   i: usize = 0
@@ -1394,10 +1417,40 @@ fn emptyCounters() -> PersistCounters {
   }
 }
 
+/// A build that has nothing left to do.
+pub owned struct NoOpHit {
+  pub stderrBytes: ByteBuf,
+  /// The record with the times the files have now, when an object was written again with the bytes it
+  /// had, or empty. [`PersistCache.restampNoOp`] stores it, so that the next build only looks at times.
+  pub restamped: ByteBuf,
+}
+
+/// Replaces the stamp at `pos` in a copy of `src`, which is made on first use.
+fn restamp(a: AllocRef, copy: &mut ByteBuf, src: &[u8], pos: usize, live: StatBatchEntry) -> Result<bool, AllocError> {
+  if (copy.len() == 0) { try copy.pushBytes(src) }
+  stamp := ByteBuf.new(a)
+  try pushStatEntry(&mut stamp, live)
+  bytes := copy.asMutBytes()
+  for (i: usize = 0; i < stamp.len(); i++) { bytes[pos + i] = stamp.asBytes()[i] }
+  return .Ok(true)
+}
+
 struct PendingRestore {
   path: str,
   hasArtifact: bool,
   key: Key128,
+}
+
+// The hash of what a file holds, or nothing when it cannot be read.
+fn fileHash(a: AllocRef, path: &[u8]) -> Result<Option<ContentHash>, AllocError> {
+  bytes := match fs.readFile(a, path) {
+    .Ok(b) => b,
+    .Err(err) => {
+      if (err == FsError.AllocFailed) { return .Err(AllocError.OutOfMemory) }
+      return .Ok(.None)
+    },
+  }
+  return .Ok(.Some(ContentHash.of(bytes.asBytes())))
 }
 
 fn pushWatchList(enc: &mut ByteBuf, batch: &mut StatBatch, paths: &[ByteBuf]) -> Result<bool, AllocError> {
@@ -1870,7 +1923,7 @@ impl PersistCache {
   }
 
   // ---- No-Op Build Cache (`BuildInputs` + `std.fs.statBatch`, §4.5) ----
-  fn validateCNoOp(a: AllocRef, src: &[u8], artifacts: Option<&DiskCache>) -> Result<Option<ByteBuf>, AllocError> {
+  fn validateCNoOp(a: AllocRef, src: &[u8], artifacts: Option<&DiskCache>) -> Result<Option<NoOpHit>, AllocError> {
     r: Reader = { .pos = 0, .ok = true }
     if (readU32(src, &mut r) != MAGIC_NOOP || !r.ok) {
       return .Ok(.None)
@@ -1893,6 +1946,29 @@ impl PersistCache {
       i = i + 1
     }
 
+    // An object that was compiled again to the same bytes has a new time and nothing to link.
+    updated := ByteBuf.new(a)
+    const objectCount := @cast<usize>(readU32(src, &mut r))
+    if (!r.ok || objectCount > (src.len - r.pos) / 54) {
+      return .Ok(.None)
+    }
+    for (o: usize = 0; o < objectCount; o++) {
+      const path := readBytesView(src, &mut r)
+      const stampPos := r.pos
+      const expected := readStatEntry(src, &mut r)
+      const content := readHash(src, &mut r)
+      if (!r.ok || path.len == 0) { return .Ok(.None) }
+      const live := try batch.stat(path)
+      if (sameStatEntry(live, expected)) { continue }
+      if (!live.exists || live.isDir || live.size != expected.size) { return .Ok(.None) }
+      if let .Some(now) = try fileHash(a, path) {
+        if (!ContentHash.equals(now, content)) { return .Ok(.None) }
+      } else {
+        return .Ok(.None)
+      }
+      try restamp(a, &mut updated, src, stampPos, live)
+    }
+
     // Snapshot every output before restoring any of them. A malformed record
     // must never trigger writes, even if an earlier output was missing.
     const outCount := @cast<usize>(readU32(src, &mut r))
@@ -1903,6 +1979,7 @@ impl PersistCache {
     i = 0
     while (i < outCount) {
       const path := readBytesView(src, &mut r)
+      const stampPos := r.pos
       const expected := readStatEntry(src, &mut r)
       const hasArt := readU8(src, &mut r) != 0
       const key := hasArt ? readKey128(src, &mut r) : Key128 { .high = 0, .low = 0 }
@@ -1911,6 +1988,11 @@ impl PersistCache {
       }
       if (!sameStatEntry(try batch.stat(path), expected)) {
         _ := try pending.push(PendingRestore { .path = path, .hasArtifact = hasArt, .key = key })
+      } else if (updated.len() != 0) {
+        // A build tool runs the link again as long as the program is older than its objects.
+        if (!cache_gc.touch(a, path)) { return .Ok(.None) }
+        after := StatBatch.new(a)
+        try restamp(a, &mut updated, src, stampPos, try after.stat(path))
       }
       i = i + 1
     }
@@ -1944,12 +2026,12 @@ impl PersistCache {
       }
       i = i + 1
     }
-    return .Ok(.Some(stderrBytes))
+    return .Ok(.Some(NoOpHit { .stderrBytes = stderrBytes, .restamped = updated }))
   }
 
   /// Check the published no-op record before loading the full index. The same
   /// validator handles both paths, including every watched input and output.
-  pub fn probeNoOp(a: AllocRef, cacheDir: &[u8], exePath: &[u8], key: Key128) -> Result<Option<ByteBuf>, AllocError> {
+  pub fn probeNoOp(a: AllocRef, cacheDir: &[u8], exePath: &[u8], key: Key128) -> Result<Option<NoOpHit>, AllocError> {
     root := ByteBuf.new(a)
     if (cacheDir.len > 0) {
       root = try ByteBuf.fromSlice(a, cacheDir)
@@ -1977,7 +2059,10 @@ impl PersistCache {
       .Some(disk) => {
         match disk.getSlice(buildKey) {
           .None => Option<ByteBuf>.None,
-          .Some(src) => try PersistCache.validateCNoOp(a, src, .Some(disk)),
+          .Some(src) => match try PersistCache.validateCNoOp(a, src, .Some(disk)) {
+            .Some(found) => Option<ByteBuf>.Some(found.stderrBytes),
+            .None => Option<ByteBuf>.None,
+          },
         }
       },
     }
@@ -1992,14 +2077,25 @@ impl PersistCache {
     return .Ok(result)
   }
 
+  /// Stores a record that a hit returned with current stamps.
+  pub fn restampNoOp(self: &mut Self, key: Key128, record: &[u8]) -> Result<bool, AllocError> {
+    if let .Some(disk) = &mut self.disk {
+      if let .Err(err) = disk.put(key, record) {
+        if let DiskCacheFailure.Alloc(oom) = err { return .Err(oom) }
+      }
+    }
+    return .Ok(true)
+  }
+
   /// Records watched input paths, output stats, and optional cached object artifacts for a clean
-  /// build. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
+  /// build. `objects` are what was linked, and nothing is recorded when one is another by now. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
   /// `__TIMESTAMP__`, per §4.2 / §4.5).
   pub fn recordNoOpBuild(
     self: &mut Self,
     buildKey: Key128,
     isTimeDependent: bool,
     watchedPaths: &[ByteBuf],
+    objects: &[LinkedObject],
     outputPaths: &[ByteBuf],
     outputArtifacts: &[ByteBuf],
     stderrBytes: &[u8],
@@ -2012,6 +2108,22 @@ impl PersistCache {
     enc := ByteBuf.new(a)
     _ := try pushU32(&mut enc, MAGIC_NOOP)
     _ := try pushWatchList(&mut enc, &mut batch, watchedPaths)
+    hashed: usize = 0
+    for (o: usize = 0; o < objects.len; o++) { hashed += objects[o].byContent ? 1usize : 0usize }
+    try pushU32(&mut enc, @cast<u32>(hashed))
+    for (o: usize = 0; o < objects.len; o++) {
+      const path := objects[o].path.asBytes()
+      if (!objects[o].byContent) {
+        if (!sameStatEntry(try batch.stat(path), objects[o].stat)) { return .Ok(true) }
+        continue
+      }
+      const content := match try fileHash(a, path) { .Some(h) => h, .None => { return .Ok(true) } }
+      // The state from before the link still holds, so what was read just now is what was linked.
+      if (!sameStatEntry(try batch.stat(path), objects[o].stat)) { return .Ok(true) }
+      try pushBytes(&mut enc, path)
+      try pushStatEntry(&mut enc, objects[o].stat)
+      try pushHash(&mut enc, content)
+    }
 
     const devNull: str = "/dev/null"
     validOutIdx := try Vec<usize>.withCapacity(a, outputPaths.len)
@@ -2573,6 +2685,7 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
     outPaths.asSlice()
     ))
   const fragKey := Key128.hash("unit-frag-main")
+  noObjects: &[LinkedObject] = { .ptr = nullptr, .len = 0 }
 
   {
     pc := expectOk(PersistCache.openAt(a, cacheDir.asStr(), RetentionPolicy.defaultPolicy()))
@@ -2580,6 +2693,7 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
       buildKey,
       false,
       inPaths.asSlice(),
+      noObjects,
       outPaths.asSlice(),
       outArts.asSlice(),
       "warning: sample\n"
@@ -2600,10 +2714,26 @@ test "c.persist_cache no-op statBatch hit, artifact restore, mtime invalidation,
       Key128.hash("noop-time-dependent"),
       true,
       inPaths.asSlice(),
+      noObjects,
       outPaths.asSlice(),
       outArts.asSlice(),
       "skip\n"
       ))
+    // An object that a compiler wrote while it was linked is not the one in the program.
+    const objects: [2]bool = { true, false }
+    for (o: usize = 0; o < 2; o++) {
+      read := expectOk(linkedObjects(a, outPaths.asSlice(), objects[o]))
+      _ := expectOk<bool, FsError>(fs.writeFile(a, outPath.asStr(), o == 0 ? "OBJ_BYTES_V22" : "OBJ_BYTES_V1"))
+      _ := expectOk(pc.recordNoOpBuild(
+        Key128.hash("noop-object-written-meanwhile"),
+        false,
+        inPaths.asSlice(),
+        read.asSlice(),
+        inPaths.asSlice(),
+        outArts.asSlice(),
+        ""
+        ))
+    }
     expectEqual<u64>(pc.counters.noopStores, 2)
     _ := expectOk(pc.flush())
   }
