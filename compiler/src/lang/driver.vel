@@ -94,6 +94,7 @@ import std.collections.vec { Vec }
 import std.fs as fs
 import std.io as io
 import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.arena as Arena
 import std.mem.general { makeGeneralAllocator }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as SortOrder, replace, swap }
@@ -2264,7 +2265,24 @@ fn lookupModPathIndex(idx: &ModPathIndex, path: &[u8]) -> Option<u32> {
   return .None
 }
 
+type ModuleHandle = JoinHandle<bool>
+
+// The threads that compiled modules. They have no work left when the build goes on, and end while
+// it links. Waiting for that comes last, before their allocator goes.
+owned struct Workers { handles: Vec<ModuleHandle> }
+
+impl Drop for Workers {
+  fn drop(self: &mut Self) {
+    while (!self.handles.isEmpty()) {
+      if let .Some(h) = self.handles.pop() { _ := h.join() }
+    }
+  }
+}
+
 owned struct Modules {
+  workers: Workers,
+  // The arena for interfaces from the cache.
+  lender: Option<AllocRef>,
   hasWarnings: bool,
   velModCount: usize,
   completed: usize,
@@ -2298,6 +2316,8 @@ fn moduleDone(alloc: AllocRef, mods: &mut Modules, reused: bool) {
 
 fn newModules(a: AllocRef) -> Result<Modules, AllocError> {
   return .Ok(Modules {
+    .lender = Option<AllocRef>.None,
+    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
     .hasWarnings = false,
     .velModCount = 0,
     .pathIndex = try newModPathIndex(a, 0),
@@ -2325,6 +2345,8 @@ fn initModulesForGraph(a: AllocRef, graph: &ModuleGraph) -> Result<Modules, Allo
   zeroKey: Key128 = { .high = 0, .low = 0 }
   zeroHash: ContentHash = { .high = 0, .low = 0 }
   mods: Modules = {
+    .lender = Option<AllocRef>.None,
+    .workers = Workers { .handles = Vec<ModuleHandle>.new(a) },
     .hasWarnings = false,
     .velModCount = n,
     .pathIndex = try newModPathIndex(a, n),
@@ -2376,11 +2398,7 @@ fn ensureInterfaceLoaded(
   if (modId >= mods.velModCount) {
     return .Ok(false)
   }
-  parsedOpt: Option<ModuleInterface> = .None
-  if let .Some(raw) = persist.tryGetVelInterfaceRaw(mods.ifaceKeys.asSlice()[modId]) {
-    parsedOpt = try MI.deserializeInterface(a, raw)
-  }
-  if let .Some(parsed) = parsedOpt {
+  if let .Some(parsed) = try persist.readVelInterface(a, mods.lender, mods.ifaceKeys.asSlice()[modId]) {
     _ := replace(&mut mods.ifaces.asMutSlice()[modId], parsed)
     mods.ifaceLoaded.asMutSlice()[modId] = true
     return .Ok(true)
@@ -2997,11 +3015,12 @@ owned struct VelWorkerUnitResult {
   elapsedMs: u64,
   bodiesHit: u64,
   bodiesBuilt: u64,
+  // For `--trace`: a line for each body that was built.
+  notes: Option<ByteBuf>,
 }
 
 unsafe impl Send for VelWorkerUnitResult {}
 
-type ModuleHandle = JoinHandle<bool>
 
 // Workers send owned interfaces and completion events. Only the coordinator
 // mutates the ready set, cache and interface table.
@@ -3178,6 +3197,7 @@ fn compileWorkerModule(
   cfg.mixedLink = spec.mixedLink
   cfg.x86Features = spec.x86Features
   body.discardTemplates = !workerPersist.isEnabled() || (cfg.enableInline && !cfg.emitSeenTable)
+  body.explain = spec.traceBorrow
   body.diskOnly = workerPersist.isEnabled() && !cfg.enableInline && !cfg.stagesSsa()
 
   t := &spec.task
@@ -3368,6 +3388,7 @@ fn compileWorkerModule(
     .elapsedMs = start.elapsed().asMs(),
     .bodiesHit = body.bodiesReplayed,
     .bodiesBuilt = body.bodiesRun,
+    .notes = .Some(try publishWorkerBytes(wa, replace(&mut body.notes, ByteBuf.new(la)))),
   })
 }
 
@@ -3892,6 +3913,7 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
         if (opts.trace || opts.dumpCache) {
           try appendTrace(errors, opts, node.canonicalPath.asBytes(), r.ifaceHash, false,
             r.elapsedMs, r.bodiesHit, r.bodiesBuilt, true)
+          if let .Some(notes) = &r.notes { try errors.pushBytes(notes.asBytes()) }
         }
 
         tests := try moveCachedTestsToRecords(a, &mut r.testDecls)
@@ -4046,27 +4068,17 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .available = Condvar.new(),
     .finished = Mutex<Vec<VelWorkerUnitResult>>.new(try Vec<VelWorkerUnitResult>.withCapacity(wa, limit)),
   })
-  handles := try Vec<ModuleHandle>.withCapacity(b.alloc, limit)
-  // Always join outstanding jobs, including on early returns. Tasks
-  // can still hold pointers to published slots on any error path.
-  outcome := scheduleModules(b, graph, &mut plan, &queue, &pool, &mut handles, encodePerMod, cacheable, mods, persist, errors)
-  // On early exit discard queued work and wait for in-flight jobs.
+  workers := Workers { .handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit) }
+  outcome := scheduleModules(b, graph, &mut plan, &queue, &pool, &mut workers.handles, encodePerMod, cacheable, mods, persist, errors)
+  // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
+  // to published slots.
   pool.get().close()
-  joined := true
-  while (!handles.isEmpty()) {
-    if let .Some(h) = handles.pop() {
-      if let .Err(_) = h.join() { joined = false }
-    }
-  }
   if (!(try outcome)) { return .Ok(false) }
-  if (!joined) {
-    try errors.pushStr("vel: worker thread compilation failed\n")
-    return .Ok(false)
-  }
   if (plan.nextLevel != graph.levels.len()) {
     try errors.pushStr("vel: incomplete parallel module graph\n")
     return .Ok(false)
   }
+  mods.workers = workers
   return .Ok(true)
 }
 
@@ -5134,6 +5146,18 @@ fn buildFreshGraph(
   return .Ok(true)
 }
 
+static buildEndsProcess: bool = false
+
+/// Tells that the process ends after the next build, which then leaves its memory to the system.
+pub fn endAfterBuild() { unsafe { buildEndsProcess = true } }
+
+// Gives up `value` without the work of freeing all that it holds.
+fn leave<T>(value: T) {
+  held: Option<T> = .Some(value)
+  const none: Option<T> = .None
+  unsafe { _ := @memcpy(@cast<*void>(&mut held), @cast<*const void>(&none), Type.sizeOf<Option<T>>()) }
+}
+
 fn compileGraph(
   b: BuildCtx,
   entry: &[u8],
@@ -5150,6 +5174,7 @@ fn compileGraph(
   output := try noOpOutput(b, entry)
   const allowNoOp := !opts.packages.planOnly && output.len() != 0 && !sameBytes(output.asBytes(), "/dev/null")
   key := Key128 { .high = 0, .low = 0 }
+  Events.lap("setup")
   if (allowNoOp) {
     key = try noOpKey(b, entry, stdlib.asBytes(), output.asBytes(), tools)
     if (!opts.dumpGraph && !opts.dumpInterface && !opts.dumpCache && !opts.dumpSsa && !opts.dumpLlvm) {
@@ -5174,6 +5199,7 @@ fn compileGraph(
     }
   }
   _ := replace(persist, try openPersistForDriver(a, !opts.noDiskCache, b.cacheDir, b.exePath))
+  Events.lap("open")
   modePP := PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts))
   predefs := match try buildCompilePredefs(a, opts, b.target, b.workingDir, &modePP) {
     .Ok(value) => value,
@@ -5228,8 +5254,12 @@ fn compileGraph(
     try errors.pushBytes(dump.asBytes())
   }
   const compStart := Instant.now()
+  Events.lap("discover")
   Events.phase(a, "compiling")
+  system := SystemAllocator.new()
+  arena := try Arena.makeArenaWithCapacity(&mut system, 65536)
   mods := try initModulesForGraph(a, &discovery.result.graph)
+  mods.lender = .Some(AllocRef.from(&mut arena))
   if (!(try buildGraphUnits(b, &mut discovery, entry, stdlib.asBytes(), predefs.asBytes(), sources, persist, &mut mods, &mut errors))) {
     return .Ok(failBuild(a, errors))
   }
@@ -5247,6 +5277,7 @@ fn compileGraph(
     }
     return .Ok(CcOutcome { .status = 0, .output = packageTable, .errors = errors })
   }
+  Events.lap("compile")
   const canRecord := allowNoOp && persist.isEnabled() && !mods.hasWarnings && !hasCHeaders
   const digest := linkDigest(key, mods.fragmentKeys.asSlice())
   if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.tryVelLinkUnchanged(key, digest, output.asBytes()))) {
@@ -5263,6 +5294,7 @@ fn compileGraph(
   }
   if (opts.action == CcAction.Link) Events.phase(a, "linking")
     outcome := try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, compStart, totalStart, errors)
+  Events.lap("link")
   if (outcome.status == 0 && canRecord) {
     try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist)
   } else if (outcome.status == 0 && Inputs.enabled()) {
@@ -5274,6 +5306,11 @@ fn compileGraph(
     }
   }
   if (outcome.status == 0 && packages.enabled() && !packages.frozen) { outcome.output = packageTable }
+  if (unsafe { buildEndsProcess }) {
+    mods.workers = Workers { .handles = Vec<ModuleHandle>.new(a) }
+    leave(mods)
+    leave(discovery)
+  }
   return .Ok(outcome)
 }
 
@@ -5455,7 +5492,10 @@ fn runVelCompileCommand(
     return .Ok(outcome)
   }
   outcome := try compileGraph(build, entry.asBytes(), sources.asSlice(), objects.asSlice(), tools, &mut persist)
+  Events.lap("record")
   try persist.flush()
+  Events.lap("store")
+  if (opts.trace) { _ := try Events.writeLaps(&mut outcome.errors) }
   return .Ok(outcome)
 }
 
