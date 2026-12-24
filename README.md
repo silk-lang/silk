@@ -40,7 +40,7 @@ The [Release workflow](https://github.com/silk-lang/silk/actions/workflows/relea
 
 ## Building `silk`
 
-For a development build, run `silk build --backend=direct` from the repository
+For a development build, run `silk build` from the repository
 root. The compiler lands at `compiler/.silk-cache/out/silk`. Add `--all` to build
 `lsp/.silk-cache/out/silk-lsp` too. If your installed compiler still requires statement
 semicolons, build the new CLI from the repository root first.
@@ -48,7 +48,7 @@ semicolons, build the new CLI from the repository root first.
 ```sh
 tools/build-stage0.sh
 tools/build-stage1.sh build/stage0/bin/silk build/silk
-./build/silk build --all --backend=direct --stdlib stdlib
+./build/silk build --all --stdlib stdlib
 ```
 
 ### Release build
@@ -146,10 +146,15 @@ Declare independent failures and required services with comma-separated rows, as
 # Multi-module build with explicit root, cache dir, and cache trace
 ./build/release/silk --root examples/pipeline --cache-dir /tmp/silk-cache -O2 --trace -o /tmp/silk-pipeline examples/pipeline/main.silk
 
-# Select backend explicitly (direct or llvm)
-./build/release/silk --backend=direct -O0 -o /tmp/app main.silk
+# Build with LLVM instead of the default direct backend
 ./build/release/silk --backend=llvm -O2 -o /tmp/app main.silk
 ```
+
+Every optimization level uses the direct backend by default on x86-64 Linux
+and Apple Silicon macOS, for `silk` and `silk cc`. Silk picks LLVM without
+being asked for other targets (WebAssembly included), and for `-shared`,
+`-flto`, `--clang=<path>` and `--dump=llvm`. Pass `--backend=direct` or
+`--backend=llvm` to choose yourself.
 
 Floating-point arithmetic rounds after every operation, so `a * b + c` gives
 the same result on every target. Call `std.math.fma` for a fused result, or
