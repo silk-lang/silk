@@ -31,6 +31,7 @@ For a byte stream, call `Client.connect(socket, host)`. The client verifies the 
 - Certificates with RSA, RSA-PSS, ECDSA and Ed25519 keys. RSA keys need 2048 bits and signatures SHA-256 or better. The leaf must be allowed to sign. In TLS 1.2 a server whose ECDSA key is not on one of the three curves above can refuse the connection.
 - In TLS 1.2 only forward secrecy and authenticated encryption, no compression, and only servers with the extended master secret and secure renegotiation.
 - Resumption in TLS 1.3 always with a new key exchange, and no early data. The client answers key updates and changes its own key in time.
+- TLS 1.2 cannot change keys, and the client does not end a connection because of its age. RFC 9325, section 4.4 recommends at most 2^24.5 records under one key of AES-GCM, which is about 380 GB of data in full records. Open a new connection earlier if one would transfer more.
 
 There is no fallback to other versions, suites or implementations. It has no hybrid post-quantum groups, encrypted ClientHello or certificate compression.
 
