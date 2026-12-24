@@ -1,0 +1,1125 @@
+//! Splits a function that often returns after a little work into that work and the rest.
+//!
+//! [`ssa_inline`]'s exit tests let a call return before the function saves any registers as long as
+//! nothing but loads and comparisons come first: where the tests do not return, the function starts
+//! over. A function that updates a few counters before it knows whether there is more to do cannot
+//! start over. Here a small function of the same signature, the front, does the updates too and goes
+//! on in the rest where it does not return, giving it what it has computed.
+//!
+//! # Details
+//! - [`plan`] finds the blocks of the front. Each stores only to memory, and only once on every way.
+//! - The rest can be entered at a few places. If it takes too many, or they need too many values, the
+//!   front leaves to the start of the function where it has not stored anything yet.
+//! - [`front`] makes the front, and [`intoRest`] turns the function into the rest. It keeps its
+//!   blocks and gets the entries. A value that differs with the way to it goes through a stack slot
+//!   which promotion makes a block parameter of.
+//! - Up to six arguments go in registers, which bounds what the rest can be given. An address is
+//!   computed again.
+import backend.ssa_function {
+  AbiValueClass,
+  Binary,
+  BlockExit,
+  CallingConvention,
+  Cast,
+  Definition,
+  Edge,
+  Instruction,
+  Kind,
+  Operation,
+  ParameterAbi,
+  SsaFunction,
+  expectNone as noHint,
+  expectTrue as usuallyTrue,
+  none,
+}
+import backend.ssa_graph { SsaGraph }
+import backend.ssa_inline { cloneConstant, emitRemappedInstruction, plainParameter, plainScalar }
+import backend.ssa_promotion as ssa_promotion
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import backend.ssa_function { Predicate }
+test import backend.ssa_verification as verify
+test import std.testing { expectEqual, expectNone, expectOk, expectTrue, testAlloc }
+
+const NO_INDEX: usize = ~0usize
+const ENTRY: &'static [u8] = ".entry"
+// The most blocks the front copies, the most instructions in them, and the most ways out of them that
+// do not lead back to the start.
+const BLOCKS: usize = 24
+const INSTRUCTIONS: usize = 64
+const ENTRIES: usize = 4
+// The arguments that go in registers.
+const REGISTERS: usize = 6
+
+// A stack slot that the entry block fills with one whole value, as it does for a parameter whose
+// address is taken.
+struct Filled {
+  slot: usize,
+  value: u64,
+  alignment: usize,
+}
+
+// A value that the front passes to the rest.
+struct Passed {
+  // A value of the function, or the parameter of an entry for which the front has several.
+  value: u64,
+  joined: bool,
+  // The entries that need it, and which of the further arguments it is. Two values can be the same one
+  // if no entry needs both.
+  ways: u64,
+  at: usize,
+}
+
+/// Where a function returns early, and what the rest of it needs to know.
+pub owned struct Plan {
+  // The blocks of the front, in the order the search met them, the entry first.
+  blocks: [BLOCKS]usize,
+  count: usize,
+  // Which of them are still wanted, and which store.
+  live: [BLOCKS]bool,
+  stores: [BLOCKS]bool,
+  // Which edges stay in the front, and the blocks that lead to each block along these.
+  kept: [BLOCKS][2]bool,
+  before: [BLOCKS]u64,
+  // Whether a way without stores leads to the start of each block, and whether one with stores does.
+  clean: [BLOCKS]bool,
+  dirty: [BLOCKS]bool,
+  // Where the rest goes on, whether the front may leave to the start where it has not stored yet, and
+  // whether it does.
+  entries: [ENTRIES]usize,
+  entryCount: usize,
+  over: bool,
+  starts: bool,
+  // By value: the one that it equals in the front.
+  stands: Vec<u64>,
+  // By value: whether it is an address in the frame, which the front does without.
+  framed: Vec<bool>,
+  filled: Vec<Filled>,
+  passed: Vec<Passed>,
+  // The kinds of the further arguments of the rest.
+  kinds: Vec<Kind>,
+  // The values of the function that the rest reads after an entry though a block of the front defines them.
+  read: Vec<u64>,
+}
+
+// Forward declarations
+fn joinedAt(p: &Plan, k: usize, parameter: u64, given: &[u64]) -> u64
+
+fn indexIn(items: &[usize], item: usize) -> usize {
+  for (i: usize = 0; i < items.len; i++) { if (items[i] == item) { return i } }
+  return items.len
+}
+
+fn bit(i: usize) -> u64 { return 1u64 << @cast<u64>(i) }
+
+impl Plan {
+  fn at(self: &Self, block: usize) -> usize { return indexIn(self.blocks[..self.count], block) }
+
+  // Where in the plan edge `e` of its block `i` leads within the front, `count` if out of it.
+  fn target(self: &Self, f: &SsaFunction, i: usize, e: usize) -> usize {
+    if (!self.kept[i][e]) { return self.count }
+    const to := self.at(f.block(self.blocks[i]).edges.asSlice()[e].block)
+    return to != self.count && self.live[to] ? to : self.count
+  }
+
+  // The value of `f` that `value` equals in the front.
+  fn stand(self: &Self, value: u64) -> u64 {
+    found := value
+    while (found != none()) {
+      const next := self.stands.asSlice()[@cast<usize>(found)]
+      if (next == found) { return found }
+      found = next
+    }
+    return found
+  }
+
+  fn isFramed(self: &Self, value: u64) -> bool { return self.framed.asSlice()[@cast<usize>(value)] }
+
+  // Whether the front leaves to the start from its block `i`.
+  fn startsOver(self: &Self, i: usize) -> bool { return self.over && !self.dirty[i] && !self.stores[i] }
+
+  /// How many ways the rest can be entered.
+  pub fn ways(self: &Self) -> usize { return self.entryCount + (self.starts ? 1usize : 0usize) }
+
+  /// How many instructions the front runs at most.
+  pub fn size(self: &Self, f: &SsaFunction) -> usize {
+    n: usize = 0
+    for (i: usize = 0; i < self.count; i++) { if (self.live[i]) { n += f.block(self.blocks[i]).instructions.len() } }
+    return n
+  }
+}
+
+// The slot whose address `value` is, or `NO_INDEX`.
+fn slotOf(f: &SsaFunction, value: u64) -> usize {
+  const by := f.producerOf(value)
+  if (by == NO_INDEX) { return NO_INDEX }
+  if let Operation.SlotAddress { slot } = f.instructionRef(by).operation { return slot }
+  return NO_INDEX
+}
+
+fn fillingOf(p: &Plan, slot: usize) -> usize {
+  const filled := p.filled.asSlice()
+  for (i: usize = 0; i < filled.len; i++) { if (filled[i].slot == slot) { return i } }
+  return NO_INDEX
+}
+
+// Whether the front can have instruction `id`, which is in the entry if `first`. Notes what it finds
+// out about its result.
+fn takes(p: &mut Plan, f: &SsaFunction, id: usize, first: bool, stores: &mut bool) -> Result<bool, AllocError> {
+  const inst := f.instructionRef(id)
+  const ops := f.operandsOfInst(inst)
+  match inst.operation {
+    Operation.SlotAddress { .. } => {
+      p.framed.asMutSlice()[@cast<usize>(inst.result)] = true
+      return .Ok(true)
+    },
+    Operation.SlotStart { .. } | Operation.SlotEnd { .. } => { return .Ok(true) },
+    Operation.Offset { .. } => {
+      if (!p.isFramed(ops[0])) { return .Ok(true) }
+      p.framed.asMutSlice()[@cast<usize>(inst.result)] = true
+      return .Ok(true)
+    },
+    Operation.Load { offset, isVolatile, .. } => {
+      if (isVolatile || !plainScalar(inst.kind)) { return .Ok(false) }
+      if (!p.isFramed(ops[0])) { return .Ok(true) }
+      const slot := slotOf(f, ops[0])
+      const at := slot == NO_INDEX ? NO_INDEX : fillingOf(p, slot)
+      if (at == NO_INDEX || offset != 0) { return .Ok(false) }
+      const value := p.filled.asSlice()[at].value
+      if (!f.kindOf(value).equals(inst.kind)) { return .Ok(false) }
+      p.stands.asMutSlice()[@cast<usize>(inst.result)] = value
+      return .Ok(true)
+    },
+    Operation.Store { offset, alignment, isVolatile } => {
+      if (isVolatile || p.isFramed(ops[0]) || !plainScalar(f.kindOf(ops[0]))) { return .Ok(false) }
+      if (!p.isFramed(ops[1])) {
+        *stores = true
+        return .Ok(true)
+      }
+      const slot := slotOf(f, ops[1])
+      if (!first || slot == NO_INDEX || offset != 0 || fillingOf(p, slot) != NO_INDEX
+        || f.slot(slot).size != @cast<u64>(f.kindOf(ops[0]).storeSize())) { return .Ok(false) }
+      try p.filled.push(Filled { .slot = slot, .value = ops[0], .alignment = alignment })
+      return .Ok(true)
+    },
+    Operation.Binary { .. } | Operation.Compare { .. } | Operation.Cast { .. } | Operation.Select | Operation.Index { .. }
+    | Operation.Overflow { .. } | Operation.Extreme { .. } | Operation.Rotate { .. } | Operation.Count { .. } => {},
+    _ => { return .Ok(false) },
+  }
+  if (!plainScalar(inst.kind) || f.mayTrap(id)) { return .Ok(false) }
+  for (i: usize = 0; i < ops.len; i++) { if (!plainScalar(f.kindOf(ops[i])) || p.isFramed(ops[i])) { return .Ok(false) } }
+  return .Ok(true)
+}
+
+// Whether the front can have block `b`; notes at position `i` of the plan whether it stores.
+fn admits(p: &mut Plan, f: &SsaFunction, b: usize, i: usize) -> Result<bool, AllocError> {
+  const blk := f.block(b)
+  const params := blk.parameters.asSlice()
+  if (b == 0 && params.len != 0) { return .Ok(false) }
+  for (j: usize = 0; j < params.len; j++) { if (!plainScalar(f.kindOf(params[j]))) { return .Ok(false) } }
+  if (blk.exit != BlockExit.Return && blk.exit != BlockExit.Branch && blk.exit != BlockExit.Jump) { return .Ok(false) }
+  stores := false
+  const ids := blk.instructions.asSlice()
+  for (j: usize = 0; j < ids.len; j++) {
+    const inst := f.instructionRef(ids[j])
+    // The front has no line numbers.
+    if (!inst.removed && (inst.place != 0 || !try takes(p, f, ids[j], i == 0, &mut stores))) { return .Ok(false) }
+  }
+  if (blk.value != none() && (p.isFramed(blk.value) || !plainScalar(f.kindOf(blk.value)))) { return .Ok(false) }
+  p.stores[i] = stores
+  return .Ok(true)
+}
+
+fn workOf(f: &SsaFunction, b: usize) -> usize {
+  n: usize = 0
+  const ids := f.block(b).instructions.asSlice()
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i])
+    if (inst.removed) { continue }
+    match inst.operation {
+      Operation.Offset { .. } | Operation.SlotAddress { .. } | Operation.SlotStart { .. } | Operation.SlotEnd { .. } => {},
+      _ => { n++ },
+    }
+  }
+  return n
+}
+
+// Whether the source calls edge `e` of `b` unusual.
+fn unusual(f: &SsaFunction, b: usize, e: usize) -> bool {
+  const blk := f.block(b)
+  return blk.exit == BlockExit.Branch && blk.expected != noHint && (blk.expected == usuallyTrue) != (e == 0)
+}
+
+fn passesFramed(p: &Plan, edge: &Edge) -> bool {
+  const passed := edge.arguments.asSlice()
+  for (i: usize = 0; i < passed.len; i++) { if (p.isFramed(passed[i])) { return true } }
+  return false
+}
+
+// Gathers the blocks that the front may have, and the edges between them that close no loop.
+fn gather(p: &mut Plan, f: &SsaFunction) -> Result<bool, AllocError> {
+  if (!try admits(p, f, 0, 0)) { return .Ok(false) }
+  p.count = 1
+  work := workOf(f, 0)
+  if (work > INSTRUCTIONS) { return .Ok(false) }
+  for (i: usize = 0; i < p.count; i++) {
+    const edges := f.block(p.blocks[i]).edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const to := edges[e].block
+      if (unusual(f, p.blocks[i], e) || p.count == BLOCKS || p.at(to) != p.count) { continue }
+      const more := workOf(f, to)
+      const next := p.count
+      if (work + more > INSTRUCTIONS || !try admits(p, f, to, next)) { continue }
+      work += more
+      p.blocks[p.count] = to
+      p.count++
+    }
+  }
+  for (i: usize = 0; i < p.count; i++) {
+    const edges := f.block(p.blocks[i]).edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      const to := p.at(edges[e].block)
+      if (to == p.count || to == i || unusual(f, p.blocks[i], e) || (p.before[i] & bit(to)) != 0 || passesFramed(p, &edges[e])) { continue }
+      p.kept[i][e] = true
+      const ahead := p.before[i] | bit(i)
+      for (j: usize = 0; j < p.count; j++) {
+        if (j == to || (p.before[j] & bit(to)) != 0) { p.before[j] = p.before[j] | ahead }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+// Leaves in the front the blocks with a return ahead. If `few`, a block whose stores only some of the
+// ways to a later way out make does not stay: what comes before the first store can leave to the start,
+// and takes neither an entry nor values. False if the front would not return after a store.
+fn settle(p: &mut Plan, f: &SsaFunction, few: bool) -> bool {
+  dropped: [BLOCKS]bool = {}
+  while (true) {
+    returns: [BLOCKS]bool = {}
+    p.live = {}
+    p.clean = {}
+    p.dirty = {}
+    for (i: usize = 0; i < p.count; i++) { returns[i] = !dropped[i] && f.block(p.blocks[i]).exit == BlockExit.Return }
+    for (round: usize = 0; round < p.count; round++) {
+      for (i: usize = 0; i < p.count; i++) {
+        for (e: usize = 0; e < 2; e++) {
+          if (p.kept[i][e] && !dropped[i] && returns[p.at(f.block(p.blocks[i]).edges.asSlice()[e].block)]) { returns[i] = true }
+        }
+      }
+    }
+    if (!returns[0]) { return false }
+    p.live[0] = true
+    p.clean[0] = true
+    for (round: usize = 0; round < p.count; round++) {
+      for (i: usize = 0; i < p.count; i++) {
+        for (e: usize = 0; e < 2; e++) {
+          if (!p.live[i] || !p.kept[i][e]) { continue }
+          const to := p.at(f.block(p.blocks[i]).edges.asSlice()[e].block)
+          if (!returns[to]) { continue }
+          p.live[to] = true
+          if (p.dirty[i] || p.stores[i]) { p.dirty[to] = true }
+          if (p.clean[i] && !p.stores[i]) { p.clean[to] = true }
+        }
+      }
+    }
+    // Which blocks have a way out of the front ahead.
+    leaves: [BLOCKS]bool = {}
+    for (round: usize = 0; round < p.count; round++) {
+      for (i: usize = 0; i < p.count; i++) {
+        const edges := f.block(p.blocks[i]).edges.len()
+        for (e: usize = 0; e < edges && p.live[i]; e++) {
+          const to := p.target(f, i, e)
+          if (to == p.count || leaves[to]) { leaves[i] = true }
+        }
+      }
+    }
+    drop := p.count
+    after := false
+    for (j: usize = 0; j < p.count; j++) {
+      if (!p.live[j]) { continue }
+      if (f.block(p.blocks[j]).exit == BlockExit.Return && (p.dirty[j] || p.stores[j])) { after = true }
+      if (!p.clean[j] || !p.dirty[j] || !leaves[j]) { continue }
+      for (i: usize = 0; i < p.count && drop == p.count; i++) {
+        if (p.live[i] && p.clean[i] && p.stores[i] && (p.before[j] & bit(i)) != 0) { drop = i }
+      }
+    }
+    if (drop == p.count || !few) { return after }
+    dropped[drop] = true
+  }
+  return false
+}
+
+// Finds the entries of the rest. The one that the longest way leads to comes first.
+fn findEntries(p: &mut Plan, f: &SsaFunction) -> bool {
+  p.entryCount = 0
+  p.starts = false
+  far: [ENTRIES]usize = {}
+  for (i: usize = 0; i < p.count; i++) {
+    if (!p.live[i]) { continue }
+    const edges := f.block(p.blocks[i]).edges.asSlice()
+    length: usize = 0
+    for (j: usize = 0; j < p.count; j++) { if (p.live[j] && (p.before[i] & bit(j)) != 0) { length++ } }
+    for (e: usize = 0; e < edges.len; e++) {
+      if (p.target(f, i, e) != p.count) { continue }
+      if (p.startsOver(i)) {
+        p.starts = true
+        continue
+      }
+      at := indexIn(p.entries[..p.entryCount], edges[e].block)
+      if (at == p.entryCount) {
+        if (at == ENTRIES) { return false }
+        p.entries[at] = edges[e].block
+        far[at] = 0
+        p.entryCount++
+      }
+      if (length > far[at]) { far[at] = length }
+    }
+  }
+  if (p.entryCount == 0) { return false }
+  for (k: usize = 1; k < p.entryCount; k++) {
+    if (far[k] <= far[0]) { continue }
+    const block := p.entries[0]
+    const length := far[0]
+    p.entries[0] = p.entries[k]
+    far[0] = far[k]
+    p.entries[k] = block
+    far[k] = length
+  }
+  return true
+}
+
+// What each parameter of the front's blocks always is, where all edges pass the same.
+fn matchParameters(p: &mut Plan, f: &SsaFunction) {
+  for (i: usize = 0; i < p.count; i++) {
+    const params := f.block(p.blocks[i]).parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) { p.stands.asMutSlice()[@cast<usize>(params[j])] = params[j] }
+  }
+  for (round: usize = 0; round < p.count; round++) {
+    changed := false
+    for (i: usize = 1; i < p.count; i++) {
+      if (!p.live[i]) { continue }
+      const params := f.block(p.blocks[i]).parameters.asSlice()
+      for (j: usize = 0; j < params.len; j++) {
+        if (p.stand(params[j]) != params[j]) { continue }
+        same := none()
+        differs := false
+        for (from: usize = 0; from < p.count; from++) {
+          const edges := f.block(p.blocks[from]).edges.asSlice()
+          for (e: usize = 0; e < edges.len && p.live[from]; e++) {
+            if (p.target(f, from, e) != i) { continue }
+            const given := p.stand(edges[e].arguments.asSlice()[j])
+            if (same != none() && same != given) { differs = true }
+            same = given
+          }
+        }
+        if (!differs && same != none()) {
+          p.stands.asMutSlice()[@cast<usize>(params[j])] = same
+          changed = true
+        }
+      }
+    }
+    if (!changed) { return }
+  }
+}
+
+// Whether the rest can compute `value` itself in few instructions, from arguments and constants.
+fn again(p: &Plan, f: &SsaFunction, value: u64, depth: usize) -> bool {
+  const v := p.stand(value)
+  const definition := f.valueRef(v).definition
+  if (definition == Definition.Argument || definition == Definition.Const) { return true }
+  const by := f.producerOf(v)
+  if (by == NO_INDEX || depth == 3) { return false }
+  const ops := f.operandsOf(by)
+  match f.instructionRef(by).operation {
+    Operation.SlotAddress { .. } => { return true },
+    Operation.Offset { .. } | Operation.Cast { .. } => { return again(p, f, ops[0], depth + 1) },
+    Operation.Index { .. } | Operation.Binary { .. } => {
+      return f.isBits(ops[1]) && !f.mayTrap(by) && again(p, f, ops[0], depth + 1)
+    },
+    _ => { return false },
+  }
+}
+
+// Whether `value` is an address that is the same wherever it is computed.
+fn fixed(f: &SsaFunction, value: u64, depth: usize) -> bool {
+  const definition := f.valueRef(value).definition
+  if (definition == Definition.Argument || definition == Definition.Const) { return true }
+  const by := f.producerOf(value)
+  if (by == NO_INDEX || depth == 3) { return false }
+  return match f.instructionRef(by).operation {
+    Operation.SlotAddress { .. } => true,
+    Operation.Offset { .. } => fixed(f, f.operandsOf(by)[0], depth + 1),
+    Operation.Index { .. } => f.isBits(f.operandsOf(by)[1]) && fixed(f, f.operandsOf(by)[0], depth + 1),
+    _ => false,
+  }
+}
+
+// The block that defines `value`, or `NO_INDEX`.
+fn homeOf(f: &SsaFunction, value: u64) -> usize {
+  const found := f.valueRef(value)
+  return match found.definition {
+    Definition.Parameter => found.owner,
+    Definition.InstResult => f.instructionRef(found.owner).block,
+    _ => NO_INDEX,
+  }
+}
+
+// Whether a value of `kind` can be a further argument: one that fills a register or a part with a name.
+fn passable(kind: Kind) -> bool { return plainScalar(kind) && (kind.isAddress() || kind.bits >= 8) }
+
+// Has the front pass `value` to the entries `ways` if they cannot compute it. False if it cannot be passed.
+fn addPassed(p: &mut Plan, f: &SsaFunction, value: u64, ways: u64) -> Result<bool, AllocError> {
+  if (again(p, f, value, 0)) { return .Ok(true) }
+  const v := p.stand(value)
+  if (p.isFramed(v) || !passable(f.kindOf(v))) { return .Ok(false) }
+  passed := p.passed.asMutSlice()
+  for (i: usize = 0; i < passed.len; i++) {
+    if (passed[i].joined || passed[i].value != v) { continue }
+    passed[i].ways = passed[i].ways | ways
+    return .Ok(true)
+  }
+  try p.passed.push(Passed { .value = v, .joined = false, .ways = ways, .at = 0 })
+  return .Ok(true)
+}
+
+// The single value that the front passes for parameter `j` of entry `k`, or `none()` if there are several.
+fn givenFor(p: &Plan, f: &SsaFunction, k: usize, j: usize) -> u64 {
+  same := none()
+  for (i: usize = 0; i < p.count; i++) {
+    if (!p.live[i]) { continue }
+    const edges := f.block(p.blocks[i]).edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) {
+      if (edges[e].block != p.entries[k] || p.target(f, i, e) != p.count || p.startsOver(i)) { continue }
+      const value := p.stand(edges[e].arguments.asSlice()[j])
+      if (same != none() && same != value) { return none() }
+      same = value
+    }
+  }
+  return same
+}
+
+// Whether some way passes an address in the frame for parameter `j` of entry `k`.
+fn framedFor(p: &Plan, f: &SsaFunction, k: usize, j: usize) -> bool {
+  for (i: usize = 0; i < p.count; i++) {
+    const edges := f.block(p.blocks[i]).edges.asSlice()
+    for (e: usize = 0; e < edges.len && p.live[i]; e++) {
+      if (edges[e].block == p.entries[k] && p.isFramed(edges[e].arguments.asSlice()[j])) { return true }
+    }
+  }
+  return false
+}
+
+// Lists the values that the rest reads after an entry though the front has defined them, and those
+// among them that it has to be given. False if they are too many.
+fn findValues(p: &mut Plan, f: &SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  const a := f.allocator()
+  p.passed.clear()
+  p.kinds.clear()
+  p.read.clear()
+  numbers := try Vec<usize>.withCapacity(a, f.valueSlice().len)
+  try numbers.pushRepeated(NO_INDEX, f.valueSlice().len)
+  values := Vec<u64>.new(a)
+  for (i: usize = 0; i < p.count; i++) {
+    if (!p.live[i]) { continue }
+    const blk := f.block(p.blocks[i])
+    const params := blk.parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) {
+      numbers.asMutSlice()[@cast<usize>(params[j])] = values.len()
+      try values.push(params[j])
+    }
+    const ids := blk.instructions.asSlice()
+    for (j: usize = 0; j < ids.len; j++) {
+      const inst := f.instructionRef(ids[j])
+      if (inst.removed || inst.result == none()) { continue }
+      for (r: usize = 0; r < inst.resultCount(); r++) {
+        const result := inst.result + @cast<u64>(r)
+        numbers.asMutSlice()[@cast<usize>(result)] = values.len()
+        try values.push(result)
+      }
+    }
+  }
+  // The blocks that read each of them, but for the one that defines it.
+  readers := try Vec<Vec<usize>>.withCapacity(a, values.len())
+  for (i: usize = 0; i < values.len(); i++) { try readers.push(Vec<usize>.new(a)) }
+  seen := Vec<u64>.new(a)
+  for (b: usize = 0; b < f.blockCount(); b++) {
+    if (!graph.reaches(b)) { continue }
+    const blk := f.block(b)
+    seen.clear()
+    const ids := blk.instructions.asSlice()
+    for (i: usize = 0; i < ids.len; i++) {
+      if (!f.instructionRef(ids[i]).removed) { try seen.pushSlice(f.operandsOf(ids[i])) }
+    }
+    try seen.push(blk.value)
+    const edges := blk.edges.asSlice()
+    for (e: usize = 0; e < edges.len; e++) { try seen.pushSlice(edges[e].arguments.asSlice()) }
+    const listed := seen.asSlice()
+    for (i: usize = 0; i < listed.len; i++) {
+      if (listed[i] == none()) { continue }
+      const number := numbers.asSlice()[@cast<usize>(listed[i])]
+      if (number == NO_INDEX || homeOf(f, listed[i]) == b) { continue }
+      by := &mut readers.asMutSlice()[number]
+      if (by.isEmpty() || by.asSlice()[by.len() - 1] != b) { try by.push(b) }
+    }
+  }
+  // Going back from its readers, a value is wanted on every way until the block that defines it.
+  marks := try Vec<usize>.withCapacity(a, f.blockCount())
+  try marks.pushRepeated(NO_INDEX, f.blockCount())
+  for (n: usize = 0; n < values.len(); n++) {
+    const value := values.asSlice()[n]
+    const home := homeOf(f, value)
+    work := &mut readers.asMutSlice()[n]
+    for (i: usize = 0; i < work.len(); i++) { marks.asMutSlice()[work.asSlice()[i]] = n }
+    for (i: usize = 0; i < work.len(); i++) {
+      const from := graph.predecessorsOf(work.asSlice()[i])
+      for (j: usize = 0; j < from.len; j++) {
+        if (from[j] == home || marks.asSlice()[from[j]] == n || !graph.reaches(from[j])) { continue }
+        marks.asMutSlice()[from[j]] = n
+        try work.push(from[j])
+      }
+    }
+    ways: u64 = 0
+    for (k: usize = 0; k < p.entryCount; k++) { if (marks.asSlice()[p.entries[k]] == n) { ways = ways | bit(k) } }
+    if (ways == 0) { continue }
+    try p.read.push(value)
+    if (!fixed(f, value, 0) && !try addPassed(p, f, value, ways)) { return .Ok(false) }
+  }
+  for (k: usize = 0; k < p.entryCount; k++) {
+    const params := f.block(p.entries[k]).parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) {
+      const given := givenFor(p, f, k, j)
+      if (given != none()) {
+        if (!try addPassed(p, f, given, bit(k))) { return .Ok(false) }
+      } else {
+        if (!passable(f.kindOf(params[j])) || framedFor(p, f, k, j)) { return .Ok(false) }
+        try p.passed.push(Passed { .value = params[j], .joined = true, .ways = bit(k), .at = 0 })
+      }
+    }
+  }
+  const all := bit(p.entryCount) - 1
+  for (i: usize = 0; i < p.filled.len(); i++) {
+    const value := p.filled.asSlice()[i].value
+    if (!try addPassed(p, f, value, all)) { return .Ok(false) }
+  }
+  taken := Vec<u64>.new(a)
+  // What the first entry needs comes first.
+  for (n: usize = 0; n < p.passed.len() * 2; n++) {
+    const i := n % p.passed.len()
+    const one := p.passed.asSlice()[i]
+    if (((one.ways & 1) != 0) != (n < p.passed.len())) { continue }
+    const kind := f.kindOf(one.value)
+    at: usize = 0
+    while (at < taken.len() && ((taken.asSlice()[at] & one.ways) != 0 || !p.kinds.asSlice()[at].equals(kind))) { at++ }
+    if (at == taken.len()) {
+      try taken.push(0)
+      try p.kinds.push(kind)
+    }
+    const others := taken.asSlice()[at]
+    taken.asMutSlice()[at] = others | one.ways
+    p.passed.asMutSlice()[i].at = at
+  }
+  return .Ok(f.arguments.len() + p.kinds.len() <= REGISTERS)
+}
+
+// Whether nothing in `f` depends on where its frame or its entry is.
+fn separable(f: &SsaFunction) -> bool {
+  const args := f.arguments.asSlice()
+  if (f.addressBits != 64 || f.variadic || f.strictFloat || f.resultClass != AbiValueClass.Default
+    || (!f.result.isUnit() && !plainScalar(f.result)) || !f.secondResultKind.isUnit()
+    || args.len > REGISTERS || f.blockCount() < 4 || f.hasReturnsTwice() || f.hasIndirectBranch()) { return false }
+  for (i: usize = 0; i < args.len; i++) {
+    if (!plainScalar(f.kindOf(args[i])) || !plainParameter(f.argumentAbi(i), f.argumentValueClass(i))) { return false }
+  }
+  for (b: usize = 0; b < f.blockCount(); b++) {
+    const ids := f.block(b).instructions.asSlice()
+    if (f.block(b).addressTag != 0) { return false }
+    for (i: usize = 0; i < ids.len; i++) {
+      match f.instructionRef(ids[i]).operation {
+        Operation.FrameAddress | Operation.BlockAddress { .. } | Operation.InlineAsm { .. } | Operation.DynamicSlot { .. }
+        | Operation.StackSave | Operation.VaStart => { return false },
+        _ => {},
+      }
+    }
+  }
+  return true
+}
+
+/// Finds how `f` can be split, or `none` if it does not return early behind a store.
+pub fn plan(a: AllocRef, f: &SsaFunction) -> Result<Option<Plan>, AllocError> {
+  if (!separable(f)) { return .Ok(.None) }
+  p := Plan {
+    .blocks = {}, .count = 0, .live = {}, .stores = {}, .kept = {}, .before = {}, .clean = {}, .dirty = {},
+    .entries = {}, .entryCount = 0, .over = false, .starts = false,
+    .stands = try Vec<u64>.withCapacity(a, f.valueSlice().len), .framed = try Vec<bool>.withCapacity(a, f.valueSlice().len),
+    .filled = Vec<Filled>.new(a), .passed = Vec<Passed>.new(a), .kinds = Vec<Kind>.new(a), .read = Vec<u64>.new(a),
+  }
+  for (i: usize = 0; i < f.valueSlice().len; i++) { try p.stands.push(@cast<u64>(i)) }
+  try p.framed.pushRepeated(false, f.valueSlice().len)
+  if (!try gather(&mut p, f) || !settle(&mut p, f, false)) { return .Ok(.None) }
+  graph := try SsaGraph.withoutChildren(a, f)
+  // To start over takes neither an entry nor values, but does what the front did once more.
+  for (turn: usize = 0; turn < 3; turn++) {
+    p.over = turn != 0
+    if ((turn == 2 && !settle(&mut p, f, true)) || !findEntries(&mut p, f)) { continue }
+    matchParameters(&mut p, f)
+    if (try findValues(&mut p, f, &graph)) { return .Ok(.Some(p)) }
+  }
+  return .Ok(.None)
+}
+
+// The value of the front that stands for `value` of `f`.
+fn frontValue(p: &Plan, dst: &mut SsaFunction, f: &SsaFunction, map: &[u64], value: u64) -> Result<u64, AllocError> {
+  const v := p.stand(value)
+  return f.isConstant(v) ? cloneConstant(dst, f, v) : .Ok(map[@cast<usize>(v)])
+}
+
+// Whether the front leaves out `inst`: it only concerns the frame, or its value is known.
+fn skipped(p: &Plan, f: &SsaFunction, inst: &Instruction) -> bool {
+  match inst.operation {
+    Operation.SlotStart { .. } | Operation.SlotEnd { .. } => { return true },
+    Operation.Store { .. } => { return p.isFramed(f.operandsOfInst(inst)[1]) },
+    _ => { return p.isFramed(inst.result) || p.stand(inst.result) != inst.result },
+  }
+}
+
+// What the front calls to go on at entry `way`.
+fn entryName(a: AllocRef, way: usize) -> Result<ByteBuf, AllocError> {
+  name := try ByteBuf.fromSlice(a, ENTRY)
+  try name.push(@cast<u8>(48 + way))
+  return .Ok(name)
+}
+
+/// Which entry a front goes on at when it calls `name`, or `none`.
+pub fn entryOf(name: &[u8]) -> Option<usize> {
+  if (name.len != ENTRY.len + 1) { return .None }
+  for (i: usize = 0; i < ENTRY.len; i++) { if (name[i] != ENTRY[i]) { return .None } }
+  return .Some(@cast<usize>(name[ENTRY.len] - 48))
+}
+
+// Ends the current block of the front with a call that goes on at way `way`. `joined` are the
+// parameters of the front's block for the parameters of entry `way` that differ.
+fn leave(a: AllocRef, p: &Plan, dst: &mut SsaFunction, f: &SsaFunction, map: &[u64], way: usize, joined: &[u64]) -> Result<bool, AllocError> {
+  passed := Vec<u64>.new(a)
+  try passed.pushSlice(dst.arguments.asSlice())
+  const own := passed.len()
+  const listed := p.passed.asSlice()
+  wanted: usize = 0
+  for (i: usize = 0; i < listed.len; i++) { if ((listed[i].ways & bit(way)) != 0 && listed[i].at >= wanted) { wanted = listed[i].at + 1 } }
+  for (i: usize = 0; i < wanted; i++) { try passed.push(try dst.constant(p.kinds.asSlice()[i], 0)) }
+  next: usize = 0
+  for (i: usize = 0; i < listed.len; i++) {
+    if ((listed[i].ways & bit(way)) == 0) { continue }
+    passed.asMutSlice()[own + listed[i].at] = listed[i].joined ? joined[next] : map[@cast<usize>(listed[i].value)]
+    if (listed[i].joined) { next++ }
+  }
+  params := Vec<ParameterAbi>.new(a)
+  classes := Vec<AbiValueClass>.new(a)
+  for (i: usize = 0; i < passed.len(); i++) {
+    try params.push(i < f.arguments.len() ? f.argumentAbi(i) : ParameterAbi.plain())
+    try classes.push(AbiValueClass.Default)
+  }
+  const abi := try dst.addCallAbiWithClasses(f.callingConvention, f.resultExtension, AbiValueClass.Default, params.asSlice(), classes.asSlice())
+  const entry := try entryName(a, way)
+  const result := try dst.callWithAbi(entry.asBytes(), passed.asSlice(), f.result, Kind.unit(), abi)
+  return dst.ret(f.result.isUnit() ? none() : result)
+}
+
+/// A function that does the work of `f` before the early returns as planned. It has the name, the
+/// arguments and the result of `f`. Each call in it goes on at an entry of the rest, which `entryOf` tells.
+pub fn front(a: AllocRef, p: &Plan, f: &SsaFunction) -> Result<SsaFunction, AllocError> {
+  dst := try SsaFunction.make(a, f.name(), 64)
+  _ := try dst.setFeatures(f.targetFeatures())
+  dst.setCallingConvention(f.callingConvention, false, f.resultExtension)
+  if (!f.result.isUnit()) { dst.setResult(f.result) }
+  dst.cAttributes = f.cAttributes
+  dst.inboundsIndex = f.inboundsIndex
+  map := try Vec<u64>.withCapacity(a, f.valueSlice().len)
+  try map.pushRepeated(none(), f.valueSlice().len)
+  const args := f.arguments.asSlice()
+  for (i: usize = 0; i < args.len; i++) {
+    const made := try dst.argument(f.kindOf(args[i]))
+    dst.setArgumentAbi(made, f.argumentAbi(i))
+    map.asMutSlice()[@cast<usize>(args[i])] = made
+  }
+  // The front's blocks, then one for each way out of it, the start last.
+  copies: [BLOCKS]usize = {}
+  for (i: usize = 0; i < p.count; i++) {
+    if (!p.live[i]) { continue }
+    copies[i] = try dst.newBlock()
+    const params := f.block(p.blocks[i]).parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) {
+      if (p.stand(params[j]) != params[j]) { continue }
+      map.asMutSlice()[@cast<usize>(params[j])] = try dst.addParameter(copies[i], f.kindOf(params[j]))
+    }
+  }
+  outs: [ENTRIES + 1]usize = {}
+  for (k: usize = 0; k <= p.entryCount; k++) {
+    if (k == p.entryCount && !p.starts) { break }
+    outs[k] = try dst.newBlock()
+    if (k == p.entryCount) { break }
+    const params := f.block(p.entries[k]).parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) {
+      if (givenFor(p, f, k, j) == none()) { _ := try dst.addParameter(outs[k], f.kindOf(params[j])) }
+    }
+  }
+  // A block comes after those that lead to it.
+  done: [BLOCKS]bool = {}
+  ops := Vec<u64>.new(a)
+  given: [2]Vec<u64> = { Vec<u64>.new(a), Vec<u64>.new(a) }
+  for (round: usize = 0; round < p.count; round++) {
+    for (i: usize = 0; i < p.count; i++) {
+      ready := p.live[i] && !done[i]
+      for (j: usize = 0; j < p.count; j++) { if (p.live[j] && !done[j] && (p.before[i] & bit(j)) != 0) { ready = false } }
+      if (!ready) { continue }
+      done[i] = true
+      const blk := f.block(p.blocks[i])
+      dst.startBlock(copies[i])
+      const ids := blk.instructions.asSlice()
+      for (j: usize = 0; j < ids.len; j++) {
+        const inst := f.instructionRef(ids[j])
+        if (inst.removed || skipped(p, f, inst)) { continue }
+        ops.clear()
+        const from := f.operandsOfInst(inst)
+        for (o: usize = 0; o < from.len; o++) { try ops.push(try frontValue(p, &mut dst, f, map.asSlice(), from[o])) }
+        const made := try emitRemappedInstruction(a, &mut dst, f, inst, ops.asSlice(), p.blocks[..0], false)
+        for (r: usize = 0; r < inst.resultCount(); r++) { map.asMutSlice()[@cast<usize>(inst.result) + r] = made + @cast<u64>(r) }
+      }
+      if (blk.exit == BlockExit.Return) {
+        const value := blk.value == none() ? none() : try frontValue(p, &mut dst, f, map.asSlice(), blk.value)
+        _ := try dst.ret(value)
+        continue
+      }
+      to: [2]usize = {}
+      const edges := blk.edges.asSlice()
+      for (e: usize = 0; e < edges.len; e++) {
+        given[e].clear()
+        const at := p.target(f, i, e)
+        const from := edges[e].arguments.asSlice()
+        k := p.entryCount
+        if (at != p.count) { to[e] = copies[at] } else {
+          if (!p.startsOver(i)) { k = indexIn(p.entries[..p.entryCount], edges[e].block) }
+          to[e] = outs[k]
+        }
+        for (j: usize = 0; j < from.len; j++) {
+          const passes := at != p.count ? p.stand(f.block(edges[e].block).parameters.asSlice()[j]) == f.block(edges[e].block).parameters.asSlice()[j]
+          : k != p.entryCount && givenFor(p, f, k, j) == none()
+          if (passes) { try given[e].push(try frontValue(p, &mut dst, f, map.asSlice(), from[j])) }
+        }
+      }
+      if (blk.exit == BlockExit.Jump) {
+        _ := try dst.jumpWith(to[0], given[0].asSlice())
+      } else {
+        const test := try frontValue(p, &mut dst, f, map.asSlice(), blk.value)
+        _ := try dst.branchWithExpecting(test, to[0], given[0].asSlice(), to[1], given[1].asSlice(), blk.expected)
+      }
+    }
+  }
+  joined := Vec<u64>.new(a)
+  for (k: usize = 0; k <= p.entryCount; k++) {
+    if (k == p.entryCount && !p.starts) { break }
+    dst.startBlock(outs[k])
+    joined.clear()
+    try joined.pushSlice(dst.block(outs[k]).parameters.asSlice())
+    _ := try leave(a, p, &mut dst, f, map.asSlice(), k, joined.asSlice())
+  }
+  _ := try dst.finish()
+  return .Ok(dst)
+}
+
+// Appends an instruction to block `b`.
+fn append(f: &mut SsaFunction, b: usize, operation: Operation, kind: Kind, operands: &[u64]) -> Result<u64, AllocError> {
+  const at := f.block(b).instructions.len()
+  const place := f.block(b).place
+  return f.insertInstruction(b, at, operation, kind, operands, place)
+}
+
+// The value `value` of the function at the end of block `b`, an entry: an argument, a constant, or
+// computed there from these. `given` are the further arguments. `none()` if entry `k` needs it not.
+fn valueAt(p: &Plan, f: &mut SsaFunction, k: usize, b: usize, value: u64, given: &[u64]) -> Result<u64, AllocError> {
+  const v := p.stand(value)
+  const listed := p.passed.asSlice()
+  for (i: usize = 0; i < listed.len; i++) {
+    if (!listed[i].joined && listed[i].value == v) { return .Ok((listed[i].ways & bit(k)) != 0 ? given[listed[i].at] : none()) }
+  }
+  const by := f.producerOf(v)
+  if (by == NO_INDEX) { return .Ok(v) }
+  const count := f.operandsOf(by).len
+  ops: [2]u64 = { none(), none() }
+  for (i: usize = 0; i < count; i++) {
+    const from := f.operandsOf(by)[i]
+    ops[i] = try valueAt(p, f, k, b, from, given)
+  }
+  const operation := f.instructionRef(by).operation
+  const kind := f.instructionRef(by).kind
+  return append(f, b, operation, kind, ops[..count])
+}
+
+// Computes the address `value` at the start of block `b`.
+fn addressAt(f: &mut SsaFunction, b: usize, value: u64) -> Result<u64, AllocError> {
+  const by := f.producerOf(value)
+  if (by == NO_INDEX) { return .Ok(value) }
+  const count := f.operandsOf(by).len
+  ops: [2]u64 = { none(), none() }
+  for (i: usize = 0; i < count; i++) {
+    const from := f.operandsOf(by)[i]
+    ops[i] = try addressAt(f, b, from)
+  }
+  // What it is made of went to the front of the block.
+  at: usize = 0
+  for (i: usize = 0; i < count; i++) {
+    const from := f.producerOf(ops[i])
+    if (from != NO_INDEX) { at = indexIn(f.block(b).instructions.asSlice(), from) + 1 }
+  }
+  const operation := f.instructionRef(by).operation
+  const kind := f.instructionRef(by).kind
+  const place := f.block(b).startPlace
+  return f.insertInstruction(b, at, operation, kind, ops[..count], place)
+}
+
+fn readsIn(f: &SsaFunction, b: usize, value: u64) -> bool {
+  const blk := f.block(b)
+  if (blk.value == value) { return true }
+  const ids := blk.instructions.asSlice()
+  for (i: usize = 0; i < ids.len; i++) {
+    const ops := f.operandsOf(ids[i])
+    for (j: usize = 0; j < ops.len; j++) { if (ops[j] == value) { return true } }
+  }
+  const edges := blk.edges.asSlice()
+  for (e: usize = 0; e < edges.len; e++) {
+    const passed := edges[e].arguments.asSlice()
+    for (j: usize = 0; j < passed.len; j++) { if (passed[j] == value) { return true } }
+  }
+  return false
+}
+
+// Forgets where the life of `slot` starts and ends.
+fn keepSlot(f: &mut SsaFunction, slot: usize) {
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i)
+    if (inst.removed) { continue }
+    const marks := match inst.operation {
+      Operation.SlotStart { slot: s } => s == slot,
+      Operation.SlotEnd { slot: s } => s == slot,
+      _ => false,
+    }
+    if (marks) { f.remove(i) }
+  }
+}
+
+// The further argument that entry `k` has for its parameter `parameter`.
+fn joinedAt(p: &Plan, k: usize, parameter: u64, given: &[u64]) -> u64 {
+  const listed := p.passed.asSlice()
+  for (i: usize = 0; i < listed.len; i++) {
+    if (listed[i].joined && listed[i].value == parameter && (listed[i].ways & bit(k)) != 0) { return given[listed[i].at] }
+  }
+  return none()
+}
+
+fn slotStore(alignment: usize) -> Operation { return Operation.Store { .offset = 0, .alignment = alignment, .isVolatile = false } }
+
+/// The block that entry `k` of the `ways` entries of the rest `f` leads to.
+pub fn entryBlock(f: &SsaFunction, k: usize, ways: usize) -> usize {
+  at: usize = 0
+  for (i: usize = 0; i < k && i + 2 < ways; i++) { at = f.block(at).edges.asSlice()[1].block }
+  return f.block(at).edges.asSlice()[k + 1 == ways && ways != 1 ? 1usize : 0usize].block
+}
+
+/// Makes `f` the rest that its `front` goes on in. Whoever emits it leads each call of the front to its
+/// entry: `entryBlock` tells which it is. The branches between them mean nothing.
+pub fn intoRest(p: &Plan, f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const a := f.allocator()
+  given := Vec<u64>.new(a)
+  for (i: usize = 0; i < p.kinds.len(); i++) { try given.push(try f.argument(p.kinds.asSlice()[i])) }
+  // What entry `k` passes on for each of its parameters: a value of the function, or a further argument.
+  sources: [ENTRIES]Vec<u64> = { Vec<u64>.new(a), Vec<u64>.new(a), Vec<u64>.new(a), Vec<u64>.new(a) }
+  own: [ENTRIES]Vec<bool> = { Vec<bool>.new(a), Vec<bool>.new(a), Vec<bool>.new(a), Vec<bool>.new(a) }
+  for (k: usize = 0; k < p.entryCount; k++) {
+    const params := f.block(p.entries[k]).parameters.asSlice()
+    for (j: usize = 0; j < params.len; j++) {
+      const from := givenFor(p, f, k, j)
+      try own[k].push(from == none())
+      try sources[k].push(from != none() ? from : joinedAt(p, k, params[j], given.asSlice()))
+    }
+  }
+  // A slot whose life starts in the front has to be there after every entry.
+  for (i: usize = 0; i < p.count; i++) {
+    if (!p.live[i]) { continue }
+    for (j: usize = 0; j < f.block(p.blocks[i]).instructions.len(); j++) {
+      match f.instructionRef(f.block(p.blocks[i]).instructions.asSlice()[j]).operation {
+        Operation.SlotStart { slot } => { keepSlot(f, slot) },
+        Operation.SlotEnd { slot } => { keepSlot(f, slot) },
+        _ => {},
+      }
+    }
+  }
+  // The start becomes an ordinary block.
+  const noArguments := given.asSlice()[..0]
+  const place := f.block(0).startPlace
+  const pointer := f.addressKind()
+  const start := try f.addJumpBlock(0, noArguments, place)
+  while (!f.block(0).instructions.isEmpty()) {
+    const id := f.block(0).instructions.asSlice()[0]
+    const at := f.block(start).instructions.len()
+    _ := try f.continueIn(id, start, at)
+  }
+  _ := try f.copyExit(0, start)
+  for (b: usize = 1; b < f.blockCount(); b++) {
+    for (e: usize = 0; e < f.block(b).edges.len(); e++) {
+      if (f.block(b).edges.asSlice()[e].block == 0) { _ := try f.setEdge(b, e, start, noArguments) }
+    }
+  }
+  _ := try f.setJump(0, start, noArguments)
+  // One block for each entry.
+  entries: [ENTRIES]usize = {}
+  passed := Vec<u64>.new(a)
+  for (k: usize = 0; k < p.entryCount; k++) {
+    const to := p.entries[k] == 0 ? start : p.entries[k]
+    const startsAt := f.block(to).startPlace
+    entries[k] = try f.addJumpBlock(to, noArguments, startsAt)
+    passed.clear()
+    for (j: usize = 0; j < sources[k].len(); j++) {
+      const from := sources[k].asSlice()[j]
+      try passed.push(own[k].asSlice()[j] ? from : try valueAt(p, f, k, entries[k], from, given.asSlice()))
+    }
+    _ := try f.setJump(entries[k], to, passed.asSlice())
+    for (i: usize = 0; i < p.filled.len(); i++) {
+      const filled := p.filled.asSlice()[i]
+      const value := try valueAt(p, f, k, entries[k], filled.value, given.asSlice())
+      const at := try append(f, entries[k], Operation.SlotAddress { .slot = filled.slot }, pointer, noArguments)
+      ops: [2]u64 = { value, at }
+      _ := try append(f, entries[k], slotStore(filled.alignment), Kind.unit(), ops[..])
+    }
+  }
+  // What the values that the rest reads are at each entry, before their readers change.
+  arrived := Vec<u64>.new(a)
+  for (i: usize = 0; i < p.read.len(); i++) {
+    const value := p.read.asSlice()[i]
+    for (k: usize = 0; k < p.entryCount; k++) {
+      try arrived.push(fixed(f, value, 0) ? none() : try valueAt(p, f, k, entries[k], value, given.asSlice()))
+    }
+  }
+  // An address is computed again in each block that reads it. What else the front defined comes from a
+  // slot in all blocks but its own.
+  const blocks := f.blockCount()
+  for (i: usize = 0; i < p.read.len(); i++) {
+    const value := p.read.asSlice()[i]
+    const home := homeOf(f, value)
+    if (fixed(f, value, 0)) {
+      for (b: usize = 1; b < blocks; b++) {
+        if (b == home || !readsIn(f, b, value)) { continue }
+        const address := try addressAt(f, b, value)
+        f.replaceInBlock(b, value, address)
+      }
+      continue
+    }
+    const kind := f.kindOf(value)
+    const slot := try f.addVariableSlot(kind)
+    const address := try f.insertInstruction(0, 0, Operation.SlotAddress { .slot = slot }, pointer, noArguments, place)
+    for (b: usize = 1; b < blocks; b++) {
+      if (b == home || !readsIn(f, b, value)) { continue }
+      ops: [1]u64 = { address }
+      const startsAt := f.block(b).startPlace
+      const loaded := try f.insertInstruction(b, 0, Operation.Load { .offset = 0, .alignment = 1, .isVolatile = false }, kind, ops[..], startsAt)
+      f.replaceInBlock(b, value, loaded)
+    }
+    const by := f.producerOf(value)
+    ops: [2]u64 = { value, address }
+    const after := by == NO_INDEX ? 0usize : indexIn(f.block(home).instructions.asSlice(), by) + 1
+    const startsAt := f.block(home).startPlace
+    _ := try f.insertInstruction(home, after, slotStore(1), Kind.unit(), ops[..], startsAt)
+    for (k: usize = 0; k < p.entryCount; k++) {
+      ops[0] = arrived.asSlice()[i * p.entryCount + k]
+      if (ops[0] != none()) { _ := try append(f, entries[k], slotStore(1), Kind.unit(), ops[..]) }
+    }
+  }
+  // Choose the entry. The start comes last.
+  at: usize = 0
+  for (k: usize = 0; k + 1 < p.ways(); k++) {
+    const test := try f.constant(Kind.flag(), 0)
+    const last := k + 2 == p.ways()
+    const next := !last ? try f.addJumpBlock(start, noArguments, place) : p.starts ? start : entries[k + 1]
+    _ := try f.setBranch(at, test, entries[k], noArguments, next, noArguments)
+    f.setBranchExpectation(at, usuallyTrue)
+    at = next
+  }
+  if (p.ways() == 1) { _ := try f.setJump(0, entries[0], noArguments) }
+  _ := try f.compact()
+  const graph := try SsaGraph.of(a, f)
+  return ssa_promotion.promote(f, &graph, false)
+}
+
+static if (Build.isTest) {
+  // How many stores and calls `f` has.
+  fn effects(f: &SsaFunction) -> [2]usize {
+    n: [2]usize = {}
+    for (b: usize = 0; b < f.blockCount(); b++) {
+      const ids := f.block(b).instructions.asSlice()
+      for (i: usize = 0; i < ids.len; i++) {
+        match f.instructionRef(ids[i]).operation {
+          Operation.Store { .. } => { n[0]++ },
+          Operation.Call { .. } => { n[1]++ },
+          _ => {},
+        }
+      }
+    }
+    return n
+  }
+}
+
+test "ssa_early_return leaves each effect to either the front or the rest, which goes on with the values of the way" {
+  const a := testAlloc()
+  const word := Kind.integer(32)
+  // 0: one way into the rest. 1: also one to its second half with another value. 2: a volatile store. 3: a call first.
+  for (variant := 0usize; variant < 4; variant++) {
+    f := expectOk(SsaFunction.make(a, "step", 64))
+    const p := expectOk(f.argument(Kind.address(64)))
+    const x := expectOk(f.argument(word))
+    for (i := 0usize; i < 5; i++) { _ := expectOk(f.newBlock()) }
+    const left := expectOk(f.addParameter(3, word))
+    one: [1]u64 = { p }
+    f.startBlock(0)
+    const zero := expectOk(f.integer(32, 0))
+    if (variant == 3) { _ := expectOk(f.call("note", one[..], Kind.unit())) }
+    const old := expectOk(f.load(word, p, 8, 4))
+    const sum := expectOk(f.binary(Binary.Add, old, x))
+    _ := expectOk(variant == 2 ? f.storeVolatile(sum, p, 8, 4) : f.store(sum, p, 8, 4))
+    const more := expectOk(f.compare(Predicate.Slt, sum, zero))
+    _ := expectOk(f.branchIf(more, 2, variant == 1 ? 1usize : 4usize))
+    f.startBlock(1)
+    const odd := expectOk(f.compare(Predicate.Eq, old, zero))
+    given: [1]u64 = { old }
+    _ := expectOk(f.branchWith(odd, 3, given[..], 4, given[..0]))
+    f.startBlock(2)
+    _ := expectOk(f.call("rare", one[..], Kind.unit()))
+    given[0] = sum
+    _ := expectOk(f.jumpWith(3, given[..]))
+    f.startBlock(3)
+    two: [2]u64 = { p, left }
+    _ := expectOk(f.call("work", two[..], Kind.unit()))
+    _ := expectOk(f.jump(4))
+    f.startBlock(4)
+    _ := expectOk(f.ret(none()))
+    _ := expectOk(f.finish())
+    const found := expectOk(plan(a, &f))
+    if let .Some(p) = found {
+      expectTrue(variant < 2)
+      expectEqual(p.ways(), variant + 1)
+      const made := expectOk(front(a, &p, &f))
+      _ := expectOk(intoRest(&p, &mut f))
+      expectNone(expectOk(verify.check(a, &made)))
+      expectNone(expectOk(verify.check(a, &f)))
+      // The front has a call for each way.
+      const first := effects(&made)
+      const rest := effects(&f)
+      expectEqual(first[0], 1usize)
+      expectEqual(first[1], p.ways())
+      expectEqual(rest[0], 0usize)
+      expectEqual(rest[1], 2usize)
+      expectTrue(variant == 0 || entryBlock(&f, 0, 2) != entryBlock(&f, 1, 2))
+      expectEqual(f.arguments.len(), 3usize)
+    } else { expectTrue(variant >= 2) }
+  }
+}
