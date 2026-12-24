@@ -99,6 +99,20 @@ import std.num { f64FromBits }
 import std.num.decimal { Dec128, Dec32, Dec64 }
 
 // Forward declarations for intra-module calls
+fn structOperand(session: &DeclSession, ty: TypeId) -> TypeId
+fn tryOperatorCall(
+  p: &mut Parser,
+  op: BinaryOpKind,
+  lhsId: u32,
+  rhsId: u32,
+  opSpan: Span,
+  fullSpan: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<Option<u32>, AllocError>
+fn isPlainPlace(p: &Parser, id: u32) -> bool
 pub fn parseExpr(
   p: &mut Parser,
   session: &mut DeclSession,
@@ -416,17 +430,39 @@ fn assignOpFromTokenRef(tok: &CToken) -> Option<BinaryOpKind> {
 fn finishAssignExpr(
   p: &mut Parser,
   lhsId: u32,
-  op: BinaryOpKind,
+  opIn: BinaryOpKind,
+  opSpan: Span,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError> {
+  var op = opIn
   const lhsForExp = p.typed.getExpr(lhsId)
   const expIn = (p.silkEnabled && op == BinaryOpKind.Assign) ? lhsForExp.ty : TypeId.invalid()
   const savedExpAssign = C.swapExpectedExprTy(p, expIn)
   var rhsId = try parseAssignExpr(p, session, chunkPool, embedPool, idents)
   p.expectedExprTy = savedExpAssign
+  // `a += b` on a struct is `a = a.add(b)`, which reads and writes the place.
+  if (p.silkEnabled && op != BinaryOpKind.Assign && structOperand(session, lhsForExp.ty).isValid()) {
+    const span = Span.merge(lhsForExp.span, p.typed.exprRef(rhsId).span)
+    if (p.typed.exprRef(rhsId).kind == ExprKind.Error) { return p.typed.addExpr(TT.makeExpr(ExprKind.Error, lhsForExp.ty, span)) }
+    if (!isPlainPlace(p, lhsId)) {
+      const why = "the place would be evaluated twice, so take a &mut reference to it first"
+      _ = try C.emitDiagWithDetail(p, DiagCode.IncompatibleArithmeticOperands, opSpan, why, session)
+      return p.typed.addExpr(TT.makeExpr(ExprKind.Error, lhsForExp.ty, span))
+    }
+    match try tryOperatorCall(p, op, lhsId, rhsId, opSpan, span, session, chunkPool, embedPool, idents) {
+      .Some(callId) => {
+        rhsId = callId
+        op = BinaryOpKind.Assign
+      },
+      .None => {
+        try C.emitDiag(p, DiagCode.IncompatibleArithmeticOperands, opSpan)
+        return p.typed.addExpr(TT.makeExpr(ExprKind.Error, lhsForExp.ty, span))
+      },
+    }
+  }
   const lhs = p.typed.getExpr(lhsId)
   const lhsSpan = lhs.span
   const lhsTy = lhs.ty
@@ -486,8 +522,9 @@ pub fn parseAssignExpr(
   if (!p.silkEnabled) { try C.ensurePeek(p, chunkPool, embedPool, idents) }
   const opOpt = assignOpFromTokenRef(&p.stream.peekTok)
   if let .Some(op) = opOpt {
+    const opSpan = C.spanFromRef(&p.stream.peekTok)
     p.stream.hasPeek = false
-    return finishAssignExpr(p, lhsId, op, session, chunkPool, embedPool, idents)
+    return finishAssignExpr(p, lhsId, op, opSpan, session, chunkPool, embedPool, idents)
   }
   return .Ok(lhsId)
 }
@@ -1975,6 +2012,133 @@ fn checkBinaryMulDivType(
   return .Ok(BinaryTypeCheckResult { .ok = typeOk, .resTy = resTy })
 }
 
+/// The struct type of an operand, behind at most one reference.
+fn structOperand(session: &DeclSession, ty: TypeId) -> TypeId {
+  var base = session.types.unbrandValue(ty)
+  if (!base.isValid()) { return TypeId.invalid() }
+  if (session.types.node(base).kind == TypeKind.Ref) {
+    base = session.types.unbrandValue(session.types.node(base).inner)
+  }
+  const target = Iface.canonicalTargetType(session.types.unwrapLifetimeApp(base), &session.types)
+  if (!target.isValid() || session.types.node(target).kind != TypeKind.Tag) { return TypeId.invalid() }
+  const rec = session.types.tagRecord(session.types.node(target).tag)
+  return rec.kind == TypeTagKind.Struct && !rec.isTaggedEnum ? target : TypeId.invalid()
+}
+
+/// Calls the method `name` behind an operator on a struct (`S15`), or returns `.None` when the
+/// struct has none that fits. `argId` is `NO_EXPR` for a prefix operator.
+fn tryOperatorMethod(
+  p: &mut Parser,
+  name: &[u8],
+  recvId: u32,
+  argId: u32,
+  opSpan: Span,
+  fullSpan: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<Option<u32>, AllocError> {
+  const target = structOperand(session, p.typed.exprRef(recvId).ty)
+  if (!target.isValid()) { return .Ok(.None) }
+  // The name is not in the source, so the body cache has to be told about it.
+  try p.typed.extraNameReads.push(Iface.methodReadKey(name))
+  const found = try session.interfaces.findInherentMethod(target, name, &session.types)
+  const index = match found { .Some(i) => i, .None => { return .Ok(.None) } }
+  const method = &session.interfaces.inherentMethods.asSlice()[@cast<usize>(index)]
+  const receiver = method.receiverKind
+  if (receiver != InherentReceiverKind.ByValue && receiver != InherentReceiverKind.RefShared) { return .Ok(.None) }
+  if (method.effectMeta.isEffectFn) { return .Ok(.None) }
+  const fnTy = method.fnTy
+  const signature = session.types.node(session.types.unqualified(fnTy))
+  const params = signature.params.asSlice()
+  if (params.len != (argId == NO_EXPR ? 1usize : 2usize)) { return .Ok(.None) }
+  const argTy = argId == NO_EXPR ? TypeId.invalid() : params[1]
+  const retTy = signature.inner
+  const mask = method.receiverFieldMask
+  const isPublic = method.isPublic
+  const isImported = method.isImported
+  const isUnsafe = method.isUnsafe
+  const declId = method.declId
+  const ident = method.nameIdent
+  if (!isPublic && !sameBytes(method.ownerModule.asBytes(), p.silkModulePath.asBytes())) {
+    try C.emitDiag(p, DiagCode.PrivateMemberAccess, opSpan)
+  }
+  if (isUnsafe && p.strictUnsafe && p.unsafeDepth == 0) {
+    try C.emitDiag(p, DiagCode.UnsafeOperationRequired, opSpan)
+  }
+  const selfId = try Parser.buildMethodReceiverExpr(p, recvId, receiver, mask, opSpan, session)
+  var count = 1u32
+  var valueId = NO_EXPR
+  if (argId != NO_EXPR) {
+    const argSpan = p.typed.exprRef(argId).span
+    valueId = try C.coerceAndCheckSilkTarget(p, argId, argTy, argSpan, session)
+    count = 2
+  }
+  const argsStart = @cast<u32>(p.typed.callArgs.len())
+  try p.typed.callArgs.push(selfId)
+  if (argId != NO_EXPR) { try p.typed.callArgs.push(valueId) }
+  var callee = TT.makeExpr(ExprKind.DeclRef, fnTy, opSpan)
+  callee.symIdent = ident
+  callee.declId = declId
+  callee.declScopeDepth = 0
+  callee.declLinkage = isPublic || isImported ? Linkage.External : Linkage.Internal
+  callee.declKind = DeclKind.Function
+  const calleeId = try p.typed.addExpr(callee)
+  return .Ok(.Some(try Parser.finishGenericCallExpr(
+    p, calleeId, retTy, argsStart, count, false, fullSpan, session, chunkPool, embedPool, idents
+    )))
+}
+
+/// `a + b` on structs. `v * 2` and `2 * v` are both `v.scale(2)`, so that `mul` can stay the
+/// product of two structs.
+fn tryOperatorCall(
+  p: &mut Parser,
+  op: BinaryOpKind,
+  lhsId: u32,
+  rhsId: u32,
+  opSpan: Span,
+  fullSpan: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<Option<u32>, AllocError> {
+  var name: &[u8] = ""
+  var recvId = lhsId
+  var argId = rhsId
+  if (op == BinaryOpKind.Add || op == BinaryOpKind.AddAssign) {
+    name = "add"
+  } else if (op == BinaryOpKind.Sub || op == BinaryOpKind.SubAssign) {
+    name = "sub"
+  } else if (op == BinaryOpKind.Div || op == BinaryOpKind.DivAssign) {
+    name = "div"
+  } else if (op == BinaryOpKind.Mul || op == BinaryOpKind.MulAssign) {
+    name = "mul"
+    if (session.types.isArithmetic(session.types.unbrandValue(p.typed.exprRef(rhsId).ty))) {
+      name = "scale"
+    } else if (op == BinaryOpKind.Mul && session.types.isArithmetic(session.types.unbrandValue(p.typed.exprRef(lhsId).ty))) {
+      name = "scale"
+      recvId = rhsId
+      argId = lhsId
+    }
+  } else {
+    return .Ok(.None)
+  }
+  return tryOperatorMethod(p, name, recvId, argId, opSpan, fullSpan, session, chunkPool, embedPool, idents)
+}
+
+/// Whether evaluating the place twice is the same as evaluating it once.
+fn isPlainPlace(p: &Parser, id: u32) -> bool {
+  if (id == NO_EXPR) { return false }
+  const ex = p.typed.exprRef(id)
+  if (ex.kind == ExprKind.DeclRef || ex.kind == ExprKind.IntLit) { return true }
+  if (ex.kind == ExprKind.MemberAccess) { return isPlainPlace(p, ex.lhs) }
+  if (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Deref) { return isPlainPlace(p, ex.lhs) }
+  if (ex.kind == ExprKind.Subscript) { return isPlainPlace(p, ex.lhs) && isPlainPlace(p, ex.rhs) }
+  return false
+}
+
 fn checkBinaryOpType(
   p: &mut Parser,
   op: BinaryOpKind,
@@ -2225,6 +2389,11 @@ fn parseBinaryStep(
 
   if (session.types.isNever(lhs.ty) || session.types.isNever(rhs.ty)) {
     return neverOperation(p, op, lhsId, rhsId, opSpan, fullSpan, session)
+  }
+  if (p.silkEnabled) {
+    if let .Some(callId) = try tryOperatorCall(p, op, lhsId, rhsId, opSpan, fullSpan, session, chunkPool, embedPool, idents) {
+      return .Ok(callId)
+    }
   }
   const lhsTy = try session.types.decay(lhs.ty)
   const rhsTy = try session.types.decay(rhs.ty)
@@ -3434,6 +3603,12 @@ fn parseUnaryArithExpr(
     }
     resTy = session.types.unbrandValue(session.types.integerPromote(subDec, (sub.isBitField) ? sub.bitFieldWidth : 0, &p.target))
   } else {
+    if (p.silkEnabled && uop == UnaryOpKind.Minus) {
+      const opSpan = Span.fromToken(opTok)
+      if let .Some(callId) = try tryOperatorMethod(p, "neg", subId, NO_EXPR, opSpan, fullSpan, session, chunkPool, embedPool, idents) {
+        return .Ok(callId)
+      }
+    }
     if (!session.types.isArithmetic(subDec)) {
       try C.emitDiag(p, DiagCode.IncompatibleArithmeticOperands, Span.fromToken(opTok))
       return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))

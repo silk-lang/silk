@@ -64,7 +64,7 @@ The [standalone regression probe](../tools/stdlib/README.md) checks nested resul
 
 These modules adapt parts of [the original Silk library](https://github.com/silk-lang/silk/tree/2a50c925b/stdlib/silk). See [the Silk license](LICENSE-silk) and the data licenses inside individual modules.
 
-- The network APIs cover blocking TCP and UDP, reusable HTTP/1.1 connections, multiplexed HTTP/2 clients and servers, content decoding, WebSocket sessions and optional OpenSSL 3 streams. The TLS client and server support ALPN and mutual authentication. Use `std.url.international.toAscii` explicitly for Unicode URLs.
+- The network APIs cover blocking TCP and UDP, reusable HTTP/1.1 connections, multiplexed HTTP/2 clients and servers, content decoding, WebSocket sessions and optional TLS streams over OpenSSL 3. The TLS client and server support ALPN and mutual authentication. Use `std.url.international.toAscii` explicitly for Unicode URLs.
 - The format guides document supported subsets, including JSON Schema keywords, YAML syntax, XML constructs, Markdown and archive encoders. Set output limits before decompressing untrusted data.
 - Git support includes worktree and bare reference snapshots, loose and packed objects, index validation and generation, HTTP reference discovery and protocol v2 fetch. npm reads configuration. Package resolution, workspaces and publication remain separate work.
 - Portable vectors use Silk operations. CPU feature queries and packed byte operations are available. Native vectorization depends on the compiler and target. Host-specific APIs focus on Linux and macOS.
