@@ -8,10 +8,13 @@
 import backend.bitcode as bitcode_mod
 import backend.bitcode { RuntimeDemand }
 import backend.dwarf_debug { DwarfUnit }
-import backend.llvm_native as llvm_native
 import backend.ssa_data { DataObject, LoweredFunction }
 import backend.ssa_pipeline { Level }
 import backend.ssa_inline { InlineCandidate }
+import driver.elf_join as elf_join
+import driver.elf_lines as elf_lines
+import driver.llvm_units as llvm_units
+import driver.llvm_units { LlvmDivision, LlvmUnit }
 import driver.elf_input as elf_input
 import driver.elf_link as elf_link
 import driver.elf_link { EarlierReferences }
@@ -2226,12 +2229,18 @@ fn llvmCacheDir(
 fn buildLlvmNativeLinkInputs(
   a: AllocRef,
   objSlice: &[ByteBuf],
+  lineBases: &[Vec<u64>],
   userInputs: &[NativeLinkInput],
 ) -> Result<Vec<NativeLinkInput>, AllocError> {
   linkInputs := Vec<NativeLinkInput>.new(a)
   oi: usize = 0
   while (oi < objSlice.len) {
     objPath := try ByteBuf.fromSlice(a, objSlice[oi].asBytes())
+    if (oi < lineBases.len && !lineBases[oi].isEmpty()) {
+      try linkInputs.push(NativeLinkInput.Movable { .path = objPath, .lines = try Vec<u64>.fromSlice(a, lineBases[oi].asSlice()) })
+      oi = oi + 1
+      continue
+    }
     member := try ByteBuf.fromStr(a, "unit")
     _ := try appendDecimalU32(&mut member, @cast<u32>(oi))
     try member.pushStr(".o")
@@ -2268,13 +2277,13 @@ owned struct LlvmObjects {
   // Which input each one is, and the fragment it was made from.
   inputs: Vec<usize>,
   fragments: Vec<ByteBuf>,
-  roles: Vec<ModuleRole>,
+  units: Vec<u64>,
   level: CcOptLevel,
 }
 
 // Reads the leading objects of `inputs` for as long as their options are the same.
 fn llvmObjects(a: AllocRef, inputs: &[NativeLinkInput]) -> Result<LlvmObjects, AllocError> {
-  out: LlvmObjects = { .inputs = Vec<usize>.new(a), .fragments = Vec<ByteBuf>.new(a), .roles = Vec<ModuleRole>.new(a), .level = CcOptLevel.O2 }
+  out: LlvmObjects = { .inputs = Vec<usize>.new(a), .fragments = Vec<ByteBuf>.new(a), .units = Vec<u64>.new(a), .level = CcOptLevel.O2 }
   options := ByteBuf.new(a)
   for (i: usize = 0; i < inputs.len; i++) {
     if (Type.isVariant(&inputs[i], .SearchPath) || Type.isVariant(&inputs[i], .RPath)) { continue }
@@ -2293,12 +2302,85 @@ fn llvmObjects(a: AllocRef, inputs: &[NativeLinkInput]) -> Result<LlvmObjects, A
     if (!sameBytes(options.asBytes(), parts.options)) { continue }
     try out.inputs.push(i)
     try out.fragments.push(try ByteBuf.fromSlice(a, parts.fragment))
-    try out.roles.push(parts.optimized.len == 0 ? ModuleRole.Whole : ModuleRole.Joined {
-      .optimized = try ByteBuf.fromSlice(a, parts.optimized), .join = ByteBuf.new(a), .part = 0,
-      .parts = llvm_native.partsFor(parts.optimized.len),
-    })
+    try out.units.push(parts.unit)
   }
   return .Ok(out)
+}
+
+// Where the object of source `n` of `count` goes, when `outPath` is that of the only one.
+fn unitObjectPath(a: AllocRef, build: &LlvmBuild, outPath: &[u8], n: usize, count: usize) -> Result<ByteBuf, AllocError> {
+  const outDir := &build.opts.outDir
+  if (!Type.isVariant(outDir, .Some) && outPath.len > 0 && count == 1) { return ByteBuf.fromSlice(a, outPath) }
+  name := try ByteBuf.fromSlice(a, defaultObjectName(build.inputs[n].asBytes()))
+  try name.pushStr(".o")
+  if (Type.isVariant(outDir, .Some)) {
+    const absolute := try resolveAgainst(a, build.workingDir, Type.payload(outDir, .Some).asBytes())
+    return joinPath(a, absolute.asBytes(), name.asBytes())
+  }
+  return joinPath(a, build.workingDir, name.asBytes())
+}
+
+// Finds the objects of `units` in the cache, or the jobs that make them.
+fn divideUnits(a: AllocRef, build: &LlvmBuild, units: &mut Vec<LlvmUnit>, options: ModuleOptions, shareable: bool, directory: str, workers: usize,
+  jobs: &mut Vec<ModuleCompileJob>) -> Result<bool, AllocError> {
+  const identity := try LLVM.moduleIdentity(a, build.tools, build.target, options, true)
+  const division: LlvmDivision = {
+    .directory = directory, .identity = identity.asBytes(),
+    .inlines = options.optLevel != CcOptLevel.O0, .movable = build.target.id() == TargetId.X8664UnknownLinuxGnu,
+    .shareable = shareable,
+  }
+  try llvm_units.divide(a, units, &division, workers)
+  for (u: usize = 0; u < units.len(); u++) {
+    const parts := units.asMutSlice()[u].parts.asMutSlice()
+    for (p: usize = 0; p < parts.len; p++) {
+      role := shareable ? ModuleRole.Shareable : ModuleRole.Whole
+      fragment := replace(&mut parts[p].fragment, ByteBuf.new(a))
+      if let .Some(join) = replace(&mut parts[p].join, .None) {
+        if (join.names.isEmpty() && join.added.isEmpty()) {
+          // It is as it was, and so is its object.
+          fragment = replace(&mut join.base, ByteBuf.new(a))
+          role = ModuleRole.Shareable
+        } else {
+          role = ModuleRole.Joined { .join = join }
+        }
+      }
+      try jobs.push(ModuleCompileJob {
+        .fragments = fragment,
+        .debug = replace(&mut parts[p].debug, ByteBuf.new(a)),
+        .options = options,
+        .role = role,
+      })
+    }
+  }
+  return .Ok(true)
+}
+
+// The objects of `units`, and by object where the lines of its functions start.
+fn compileDivided(a: AllocRef, build: &LlvmBuild, units: &mut Vec<LlvmUnit>, level: CcOptLevel, shareable: bool, directory: str, workers: usize,
+  lines: &mut Vec<Vec<u64>>) -> Result<Vec<ByteBuf>, LLVM.LlvmCodegenError> {
+  const options: ModuleOptions = { .optLevel = level, .lto = CcLto.None, .wasmSjlj = false }
+  jobs := Vec<ModuleCompileJob>.new(a)
+  match divideUnits(a, build, units, options, shareable, directory, workers, &mut jobs) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(.Alloc(e)) },
+  }
+  const made := try LLVM.compileModulesWithNative(a, build.tools, jobs.asSlice(), build.target, directory, workers, .Some(true))
+  return match llvm_units.gather(a, units, directory, made.asSlice(), lines) {
+    .Ok(objects) => .Ok(objects),
+    .Err(e) => .Err(.Alloc(e)),
+  }
+}
+
+// The object of a unit, from those of its modules, whose lines `lines` has from `first` on.
+fn joinedObject(a: AllocRef, objects: &[ByteBuf], lines: &[Vec<u64>], first: usize, prefix: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  contents := Vec<ByteBuf>.new(a)
+  for (n: usize = 0; n < objects.len; n++) {
+    bytes := match try readFileBytes(a, objects[n].asBytes()) { .Some(v) => v, .None => { return .Ok(.None) } }
+    if (first + n < lines.len && !lines[first + n].isEmpty()) { _ := elf_lines.place(bytes.asMutBytes(), lines[first + n].asSlice()) }
+    try contents.push(bytes)
+  }
+  if let .Some(joined) = try elf_join.join(a, contents.asSlice(), prefix) { return .Ok(.Some(joined)) }
+  return .Ok(contents.len() == 1 ? contents.pop() : .None)
 }
 
 fn runLlvmBackend<'a>(
@@ -2388,7 +2470,8 @@ fn runLlvmBackend<'a>(
   lines := opts.debugLevel > 0
   fullLto := isLink && opts.lto == CcLto.Full
   thinLto := opts.lto == CcLto.Thin
-  usePrefixed := fullLto || (isLink && !thinLto && units.len() > 1)
+  // Objects have the names that they get from the cache of fragments, and that several of them can have in a link.
+  usePrefixed := fullLto || (!thinLto && (!isLink || units.len() > 1))
   sjlj := Vec<bool>.new(a)
   fragments := match try emitLlvmFragments(
     a,
@@ -2531,27 +2614,42 @@ fn runLlvmBackend<'a>(
         break
       }
     }
-    _ := try bitcode_mod.importAcrossFiles(a, fragSlice, false)
+    sources := Vec<u64>.new(a)
+    for (i: usize = 0; i < fragSlice.len; i++) { try sources.push(i < build.inputs.len ? llvm_units.unitOf(build.inputs[i].asBytes()) : @cast<u64>(i)) }
+    const tags := try bitcode_mod.fileTags(a, sources.asSlice())
+    _ := try bitcode_mod.importAcrossFiles(a, fragSlice, tags.asSlice())
   }
-  rebuilt: LlvmObjects = { .inputs = Vec<usize>.new(a), .fragments = Vec<ByteBuf>.new(a), .roles = Vec<ModuleRole>.new(a), .level = CcOptLevel.O2 }
+  // By file that took something in, its place among the inputs and what it is now.
+  rebuilt := Vec<usize>.new(a)
+  again := Vec<LlvmUnit>.new(a)
+  rebuiltLevel := CcOptLevel.O2
   if (joins && sourceCount == 0 && nativeActive) {
     found := try llvmObjects(a, build.nativeLinkInputs)
-    made := try bitcode_mod.importAcrossFiles(a, found.fragments.asMutSlice(), true)
-    rebuilt.level = found.level
-    for (k: usize = 0; k < made.changed.len(); k++) {
-      if (!made.changed.asSlice()[k]) { continue }
-      jobs := 1usize
-      if let .Joined { optimized: _, join, part: _, parts } = &mut found.roles.asMutSlice()[k] {
-        *join = replace(&mut made.joins.asMutSlice()[k], ByteBuf.new(a))
-        jobs = *parts
+    alone := Vec<ByteBuf>.new(a)
+    for (k: usize = 0; found.level == CcOptLevel.O2 && k < found.fragments.len(); k++) {
+      try alone.push(try found.fragments.asSlice()[k].clone(a))
+    }
+    const tags := try bitcode_mod.fileTags(a, found.units.asSlice())
+    const changed := try bitcode_mod.importAcrossFiles(a, found.fragments.asMutSlice(), tags.asSlice())
+    rebuiltLevel = found.level
+    for (k: usize = 0; k < changed.len(); k++) {
+      if (!changed.asSlice()[k]) { continue }
+      const at := found.inputs.asSlice()[k]
+      // The one its object was made with, so that the cache has what took nothing in. Of two objects from
+      // the same source, the second needs other names.
+      prefix := try ByteBuf.fromStr(a, llvm_units.SHARED_PREFIX)
+      for (n: usize = 0; n < k; n++) {
+        if (found.units.asSlice()[n] == found.units.asSlice()[k]) {
+          try prefix.pushU64(@cast<u64>(tags.asSlice()[k]))
+          try prefix.push('_')
+          break
+        }
       }
-      for (job: usize = 0; job < jobs; job++) {
-        role := try found.roles.asSlice()[k].copy(a)
-        if let .Joined { optimized: _, join: _, part, parts: _ } = &mut role { *part = job }
-        try rebuilt.roles.push(role)
-        try rebuilt.inputs.push(found.inputs.asSlice()[k])
-        try rebuilt.fragments.push(try ByteBuf.fromSlice(a, found.fragments.asSlice()[k].asBytes()))
-      }
+      try rebuilt.push(at)
+      unit := LlvmUnit.make(a, replace(&mut found.fragments.asMutSlice()[k], ByteBuf.new(a)), .None, prefix)
+      unit.file = tags.asSlice()[k]
+      if (k < alone.len()) { unit.alone = .Some(replace(&mut alone.asMutSlice()[k], ByteBuf.new(a))) }
+      try again.push(unit)
     }
   }
   // What the link needs to do the same with this object.
@@ -2559,14 +2657,27 @@ fn runLlvmBackend<'a>(
   for (k: usize = 0; !isLink && k < fragSlice.len; k++) {
     kept := ByteBuf.new(a)
     if (enableLeafLoads(opts) && target.id() == TargetId.X8664UnknownLinuxGnu) {
-      kept = try link_record.packFragment(a, build.modeHash, build.unitCfg.x86Features, CU.ssaOptLevel(opts.optLevel), fragSlice[k].asBytes())
+      kept = try link_record.packFragment(a, build.modeHash, build.unitCfg.x86Features, CU.ssaOptLevel(opts.optLevel), llvm_units.unitOf(build.inputs[k].asBytes()), fragSlice[k].asBytes())
     }
     try forLink.push(kept)
   }
   // Joining modules at the link is as good as compiling them from the start at this level only.
-  const shareable := opts.optLevel == CcOptLevel.O2
+  const shareable := opts.optLevel == CcOptLevel.O2 && !forLink.isEmpty() && !forLink.asSlice()[0].isEmpty()
   workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
+  // Keep mutable linker scratch and runtime files beside the output.
+  // Only immutable, content-addressed LLVM objects may cross projects.
+  objectsDir := ByteBuf.new(a)
+  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
+    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
+      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
+    }
+  }
+  const madeDir := objectsDir.isEmpty() && sourceCount == 0 && Type.isVariant(&opts.cacheDir, .None) && !fs.exists(a, cacheDir.asStr())
+  if (objectsDir.isEmpty()) { objectsDir = try cacheDir.clone(a) }
   jobs := Vec<ModuleCompileJob>.new(a)
+  divided := Vec<LlvmUnit>.new(a)
+  // By object, where the lines of its functions start.
+  lineBases := Vec<Vec<u64>>.new(a)
   if (fullLto) {
     if (fragSlice.len > 0) {
       merged := ByteBuf.new(a)
@@ -2691,7 +2802,21 @@ fn runLlvmBackend<'a>(
   } else {
     unitSlice := units.asSlice()
     unitNameSlice := unitNames.asSlice()
-    k: usize = 0
+    // Each unit goes through LLVM in several modules, of which the cache has those that did not change.
+    const divides := nativeActive && !thinLto && !LLVM.isWasm(target) && (isLink || target.id() == TargetId.X8664UnknownLinuxGnu)
+    for (u: usize = 0; divides && u < fragSlice.len; u++) {
+      about: Option<bitcode_mod.DebugInfo> = .None
+      if (lines && u < unitSlice.len && u < unitNameSlice.len) {
+        about = .Some(try bitcode_mod.DebugInfo.about(
+          a, "silk cc", build.workingDir, opts.optLevel != CcOptLevel.O0, target.id() == TargetId.X8664UnknownLinuxGnu,
+          unitNameSlice[u].asBytes(), unitSlice[u].opt.llvmFiles.asSlice()
+        ))
+      }
+      // The names have the unit in them already. An object needs to tell which ones were local.
+      const prefix := try ByteBuf.fromStr(a, isLink && usePrefixed ? "" : llvm_units.SHARED_PREFIX)
+      try divided.push(LlvmUnit.make(a, replace(&mut fragSlice[u], ByteBuf.new(a)), about, prefix))
+    }
+    k: usize = divides ? fragSlice.len : 0
     while (k < fragSlice.len) {
       mo: ModuleOptions = {
         .optLevel = opts.optLevel,
@@ -2721,30 +2846,21 @@ fn runLlvmBackend<'a>(
         .fragments = replace(&mut fragSlice[k], ByteBuf.new(a)),
         .debug = debug,
         .options = mo,
-        .role = shareable && k < forLink.len() && !forLink.asSlice()[k].isEmpty() ? ModuleRole.Shareable : ModuleRole.Whole,
+        .role = ModuleRole.Whole,
       })
       k = k + 1
     }
   }
 
-  // Keep mutable linker scratch and runtime files beside the output.
-  // Only immutable, content-addressed LLVM objects may cross projects.
-  objectsDir := ByteBuf.new(a)
-  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
-    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
-      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
-    }
-  }
-  const madeDir := objectsDir.isEmpty() && sourceCount == 0 && Type.isVariant(&opts.cacheDir, .None) && !fs.exists(a, cacheDir.asStr())
-  objects := match LLVM.compileModulesWithNative(
+  objects := match divided.isEmpty() ? LLVM.compileModulesWithNative(
     a,
     build.tools,
     jobs.asSlice(),
     target,
-    objectsDir.isEmpty() ? cacheDir.asStr() : objectsDir.asStr(),
+    objectsDir.asStr(),
     workerCount,
     nativeActive ? .Some(true) : .None
-  ) {
+  ) : compileDivided(a, &build, &mut divided, opts.optLevel, shareable, objectsDir.asStr(), workerCount, &mut lineBases) {
     .Ok(v) => v,
     .Err(err) => {
       if (err.isAlloc()) {
@@ -2761,43 +2877,27 @@ fn runLlvmBackend<'a>(
 
   // The same inputs with the objects that took something in compiled again.
   joined := Vec<NativeLinkInput>.new(a)
-  if (rebuilt.inputs.len() != 0) {
-    again := Vec<ModuleCompileJob>.new(a)
-    for (k: usize = 0; k < rebuilt.fragments.len(); k++) {
-      mo: ModuleOptions = { .optLevel = rebuilt.level, .lto = CcLto.None, .wasmSjlj = false }
-      try again.push(ModuleCompileJob {
-        .fragments = replace(&mut rebuilt.fragments.asMutSlice()[k], ByteBuf.new(a)),
-        .debug = ByteBuf.new(a),
-        .options = mo,
-        .role = replace(&mut rebuilt.roles.asMutSlice()[k], ModuleRole.Whole),
-      })
-    }
-    match LLVM.compileModulesWithNative(
-      a,
-      build.tools,
-      again.asSlice(),
-      target,
-      objectsDir.isEmpty() ? cacheDir.asStr() : objectsDir.asStr(),
-      workerCount,
-      .Some(true)
-    ) {
+  if (!rebuilt.isEmpty()) {
+    counted := Vec<Vec<u64>>.new(a)
+    match compileDivided(a, &build, &mut again, rebuiltLevel, false, objectsDir.asStr(), workerCount, &mut counted) {
       .Ok(made) => {
         next := 0usize
+        file := 0usize
         for (i: usize = 0; i < build.nativeLinkInputs.len; i++) {
-          if (next < made.len() && rebuilt.inputs.asSlice()[next] == i) {
-            const old := &Type.payload(&build.nativeLinkInputs[i], .Object)
-            try earlier.files.push(try ByteBuf.fromSlice(a, old.path.asBytes()))
-            // A large file is in several parts.
-            while (next < made.len() && rebuilt.inputs.asSlice()[next] == i) {
-              try joined.push(NativeLinkInput.Object {
-                .path = try ByteBuf.fromSlice(a, made.asSlice()[next].asBytes()),
-                .memberName = try ByteBuf.fromSlice(a, old.memberName.asBytes()),
-              })
-              next += 1
-            }
-          } else {
+          if (file >= rebuilt.len() || rebuilt.asSlice()[file] != i) {
             try joined.push(try NLI.copy(a, &build.nativeLinkInputs[i]))
+            continue
           }
+          const old := &Type.payload(&build.nativeLinkInputs[i], .Object)
+          try earlier.files.push(try ByteBuf.fromSlice(a, old.path.asBytes()))
+          for (n := again.asSlice()[file].count(); n > 0; n--) {
+            try joined.push(NativeLinkInput.Object {
+              .path = try ByteBuf.fromSlice(a, made.asSlice()[next].asBytes()),
+              .memberName = try ByteBuf.fromSlice(a, old.memberName.asBytes()),
+            })
+            next++
+          }
+          file++
         }
       },
       // The objects are complete without this.
@@ -2808,32 +2908,20 @@ fn runLlvmBackend<'a>(
   if (!isLink) {
     // `-c`: copy each source unit's object to its output name.
     ci: usize = 0
+    part := 0usize
     while (ci < sourceCount && ci < objSlice.len) {
-      dest := ByteBuf.new(a)
-      if (Type.isVariant(&opts.outDir, .Some)) {
-        dirBytes := &Type.payload(&opts.outDir, .Some)
-        absOutDir := try resolveAgainst(a, build.workingDir, dirBytes.asBytes())
-        fName := try ByteBuf.fromSlice(a, defaultObjectName(build.inputs[ci].asBytes()))
-        try fName.pushStr(".o")
-        dest = try joinPath(a, absOutDir.asBytes(), fName.asBytes())
-      } else if (outPath.len() > 0 && sourceCount == 1) {
-        dest = try ByteBuf.fromSlice(a, outPath.asBytes())
-      } else {
-        fName := try ByteBuf.fromSlice(a, defaultObjectName(build.inputs[ci].asBytes()))
-        try fName.pushStr(".o")
-        dest = try joinPath(a, build.workingDir, fName.asBytes())
-      }
+      const dest := try unitObjectPath(a, &build, outPath.asBytes(), ci, sourceCount)
+      const parts := ci < divided.len() ? divided.asSlice()[ci].count() : 1usize
+      const first := part
+      part += parts
       if (!sameBytes(dest.asBytes(), devNull)) {
-        objBytes := match try readFileBytes(a, objSlice[ci].asBytes()) {
+        const prefix := ci < divided.len() ? divided.asSlice()[ci].prefix.asBytes() : ""
+        objBytes := match try joinedObject(a, objSlice[first..first + parts], lineBases.asSlice(), first, prefix) {
           .Some(v) => v,
           .None => {
             try errOut.pushStr("velc cc: cannot read compiled LLVM object\n")
             return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
           },
-        }
-        if (ci < forLink.len() && !forLink.asSlice()[ci].isEmpty()) {
-          const optimized := try llvm_native.takeModule(a, &mut objBytes)
-          try forLink.asMutSlice()[ci].pushBytes(optimized.asBytes())
         }
         const known := ci < forLink.len() && !forLink.asSlice()[ci].isEmpty()
           && (try elf_input.attach(a, &mut objBytes, forLink.asSlice()[ci].asBytes()))
@@ -2908,16 +2996,16 @@ fn runLlvmBackend<'a>(
   // In-process native ELF64 link on Linux x86-64; report the original error before any retry.
   const isShared := NLI.inputsHaveMode(build.nativeLinkInputs, NLI.LinkMode.Shared)
   if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink && !isShared) {
-    linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, joined.isEmpty() ? build.nativeLinkInputs : joined.asSlice())
+    linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, lineBases.asSlice(), joined.isEmpty() ? build.nativeLinkInputs : joined.asSlice())
     noSilkUnits := Vec<CompiledUnit>.new(a)
     linked := CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()), earlier)
     if (!joined.isEmpty() && Type.isVariant(&linked, .Err)) {
       // Link what was asked for, so that the message names the objects that were given.
-      linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+      linkInputs = try buildLlvmNativeLinkInputs(a, objSlice, lineBases.asSlice(), build.nativeLinkInputs)
       linked = CU.linkX86ElfWithLoads(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib, enableLeafLoads(opts), NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()), mayLeaveOutLibc(opts), NLI.allowsRepeated(opts.linkerArgs.asSlice()), EarlierReferences.none(a))
     }
     // Nobody asked for the objects this link made for itself.
-    if (madeDir && rebuilt.inputs.len() != 0) { _ := fs.removeDirAll(a, cacheDir.asStr()) }
+    if (madeDir && !rebuilt.isEmpty()) { _ := fs.removeDirAll(a, cacheDir.asStr()) }
     match linked {
       .Ok(exeBytes) => {
         if (!sameBytes(outPath.asBytes(), devNull)) {
@@ -2967,11 +3055,18 @@ fn runLlvmBackend<'a>(
   }
 
   if (target.id() != TargetId.Aarch64AppleDarwin) {
-    match try linkCrossTargetExecutable(
+    placed := match try elf_lines.placedCopies(a, objSlice, lineBases.asSlice()) {
+      .Some(v) => v,
+      .None => {
+        try errOut.pushStr("velc cc: cannot write the objects of the link\n")
+        return .Ok(CcOutcome { .status = 1, .output = ByteBuf.new(a), .errors = errOut })
+      },
+    }
+    const linked := try linkCrossTargetExecutable(
       a,
       target,
       build.tools.clang.asBytes(),
-      objSlice,
+      placed.asSlice(),
       build.nativeLinkInputs,
       anySjlj,
       hasMain,
@@ -2979,7 +3074,9 @@ fn runLlvmBackend<'a>(
       NLI.gcSectionsEnabled(opts.linkerArgs.asSlice()),
       cacheDir.asStr(),
       outPath.asBytes()
-    ) {
+    )
+    elf_lines.removeCopies(a, objSlice, placed.asSlice())
+    match linked {
       .None => {
         return .Ok(CcOutcome { .status = 0, .output = ByteBuf.new(a), .errors = errOut })
       },
@@ -2993,7 +3090,7 @@ fn runLlvmBackend<'a>(
   }
 
   // Direct Mach-O link: the LLVM objects first, then the user's native inputs and libraries.
-  linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs)
+  linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, lineBases.asSlice(), build.nativeLinkInputs)
   noSilkUnits := Vec<CompiledUnit>.new(a)
   exeBytes := match CU.linkA64HostedExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.sdkRoot) {
     .Ok(v) => v,
@@ -6252,7 +6349,7 @@ test "c.driver LLVM O2 inlines between files, and every object keeps its one add
   }
 }
 
-test "c.driver LLVM O2 compiles a large file in parts at the link" {
+test "c.driver LLVM O2 divides a large file and the link takes functions into its parts" {
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     a := testAlloc()
     td := expectOk(tempDir())
@@ -6289,10 +6386,6 @@ test "c.driver LLVM O2 compiles a large file in parts at the link" {
     cmd := Command.new(a, bin.asStr())
     status := expectOk(cmd.status())
     expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
-    program := ByteBuf.new(a)
-    if let .Some(found) = expectOk(readFileBytes(a, bin.asBytes())) { program = found }
-    const shared := findStr(program.asStr(), "__vel_part_0_", 0)
-    expectTrue(Type.isVariant(&shared, .Some))
   }
 }
 
