@@ -2,11 +2,12 @@
 // Keep one context per direction per connection. Discard it after any error.
 import std.http.hpack_tables as tables
 pub import std.http.hpack_tables { Field }
+import std.http.http2_fields as marks { ROLE, SECRET }
 import std.collections { ByteBuf, Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.num { clz32 }
-import std.text
+import std.hash.key { hashStringKey, splitmix64 }
+import std.encoding.endian
 test import std.testing { testAlloc, expectOk, expectErr, expectSome, expectEqual, expectStrEqual, expectTrue }
 
 pub enum HpackError { InvalidInteger, InvalidIndex, InvalidUpdate, InvalidHuffman, Truncated, Limit, OutOfMemory }
@@ -15,92 +16,228 @@ fn checked(result: Result<bool, AllocError>) -> Result<bool, HpackError> {
   return match result { .Ok(_) => .Ok(true), .Err(_) => .Err(HpackError.OutOfMemory), }
 }
 
-struct Span {
-  start: usize,
-  middle: usize,
-  end: usize,
-  sensitive: bool,
+/// Position of one field in the bytes of its block. The mark is the result of
+/// http2_fields.judge, plus SECRET for sensitive fields.
+pub struct Span {
+  start: u32,
+  middle: u32,
+  end: u32,
+  pub mark: u32,
 }
 
+/// Decoded fields in wire order.
 pub owned struct FieldBlock {
   _spans: Vec<Span>,
+  // Storage of which the first _used bytes hold names and values.
   _bytes: ByteBuf,
+  _used: usize,
 }
 
 impl FieldBlock {
   pub fn new(a: AllocRef) -> Self {
-    block: FieldBlock = { Vec<Span>.new(a), ByteBuf.new(a) }
+    block: FieldBlock = { Vec<Span>.new(a), ByteBuf.new(a), 0 }
     return block
   }
 
+  [[gnu::always_inline]]
   pub fn len(self: &Self) -> usize { return self._spans.len() }
 
+  /// Drop all fields but keep the storage for the next block.
+  pub fn clear(self: &mut Self) {
+    self._spans.clear()
+    self._used = 0
+  }
+
+  [[gnu::always_inline]]
   fn at(self: &Self, index: usize) -> Field {
     span := self._spans.asSlice()[index]
-    data := self._bytes.asStr()
-    f: Field = { data[span.start..span.middle], data[span.middle..span.end], span.sensitive }
+    data := self._bytes.asBytes()
+    middle := @cast<usize>(span.middle)
+    f: Field = {
+      data[@cast<usize>(span.start)..middle], data[middle..@cast<usize>(span.end)], (span.mark & SECRET) != 0
+    }
     return f
   }
 
+  [[gnu::always_inline]]
   pub fn get(self: &Self, index: usize) -> Option<Field> {
     if (index >= self.len()) return .None
       return .Some(self.at(index))
   }
+
+  /// Value of the first field with this name, which must be lowercase.
+  pub fn find(self: &Self, name: str) -> Option<str> {
+    for (i: usize = 0; i < self.len(); i++) {
+      f := self.at(i)
+      if (tables.same(f.name, name)) return .Some(f.value)
+    }
+    return .None
+  }
+
+  /// What http2_fields.judge found out about each field, for section validation.
+  [[gnu::always_inline]]
+  pub fn spans(self: &Self) -> &[Span] { return self._spans.asSlice() }
+
+  /// Size of all names and values.
+  [[gnu::always_inline]]
+  pub fn bytes(self: &Self) -> usize { return self._used }
+
+  // Make room for more bytes behind those in use.
+  inline fn room(self: &mut Self, n: usize) -> Result<bool, HpackError> {
+    if (n <= self._bytes.len() - self._used) return .Ok(true)
+      return self.grow(n)
+  }
+
+  [[gnu::noinline]]
+  fn grow(self: &mut Self, n: usize) -> Result<bool, HpackError> {
+    size := self._bytes.len()
+    try checked(self._bytes.reserve(self._used + n - size))
+    // Only bytes below _used are ever read.
+    unsafe { try checked(self._bytes.extendUninitialized(self._bytes.cap() - size)) }
+    return .Ok(true)
+  }
+
+  // Append bytes from elsewhere.
+  inline unsafe fn put(self: &mut Self, src: *const u8, n: usize) -> Result<bool, HpackError> {
+    try self.room(n)
+    tables.copyShort(self._bytes.asMutBytes().ptr + self._used, src, n)
+    self._used += n
+    return .Ok(true)
+  }
 }
 
-owned struct Entry {
-  data: ByteBuf,
+// Offsets into the byte arena count from the start of the connection. The
+// older links chain entries that share a hash bucket in an Encoder.
+struct Entry {
+  start: usize,
   middle: usize,
+  end: usize,
+  key: u64,
+  hash: u64,
+  olderName: usize,
+  olderField: usize,
+  mark: u32,
 }
 
+// Entries form a ring and carry consecutive serial numbers starting from one.
+// Their bytes sit in insertion order in a buffer that slides once at least half
+// of it belongs to evicted entries, so insertion and eviction take amortized
+// constant time per byte and the buffer stays within a small multiple of the
+// table size.
 owned struct Table {
   alloc: AllocRef,
-  items: Vec<Entry>,
+  ring: Vec<Entry>,
+  bytes: ByteBuf,
+  base: usize,
+  first: usize,
+  count: usize,
   size: usize,
   maximum: usize,
 }
 
 impl Table {
   fn new(a: AllocRef, maximum: usize) -> Self {
-    t: Table = { a, Vec<Entry>.new(a), 0, maximum }
+    t: Table = { a, Vec<Entry>.new(a), ByteBuf.new(a), 0, 1, 0, 0, maximum }
     return t
   }
 
-  fn evict(self: &mut Self, incoming: usize) {
-    while (self.items.len() != 0 && (self.size > self.maximum || incoming > self.maximum - self.size)) {
-      self.size -= self.items.asSlice()[0].data.len() + 32
-      _ := self.items.remove(0)
-    }
+  inline fn entry(self: &Self, serial: usize) -> &Entry {
+    ring := self.ring.asSlice()
+    return &ring[serial & (ring.len - 1)]
   }
 
-  fn insert(self: &mut Self, field: Field) -> Result<bool, HpackError> {
-    limit := self.maximum
-    if (limit < 32 || field.name.len > limit - 32 || field.value.len > limit - 32 - field.name.len) {
-      self.items.clear()
-      self.size = 0
-      return .Ok(true)
+  fn clear(self: &mut Self) {
+    self.first += self.count
+    self.count = 0
+    self.size = 0
+    self.base += self.bytes.len()
+    self.bytes.clear()
+  }
+
+  fn evict(self: &mut Self, incoming: usize) {
+    while (self.count != 0 && (self.size > self.maximum || incoming > self.maximum - self.size)) {
+      e := self.entry(self.first)
+      self.size -= e.end - e.start + 32
+      self.first++
+      self.count--
     }
-    n := field.name.len + field.value.len
-    self.evict(n + 32)
-    data := match ByteBuf.withCapacity(self.alloc, n) {
-      .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory) },
+    if (self.count == 0) self.clear()
+  }
+
+  fn makeRoom(self: &mut Self, n: usize) -> Result<bool, HpackError> {
+    if (self.count == self.ring.len()) {
+      size: usize = self.count == 0 ? 16 : self.count * 2
+      ring := match Vec<Entry>.withCapacity(self.alloc, size) {
+        .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) },
+      }
+      blank: Entry = {}
+      try checked(ring.pushRepeated(blank, size))
+      for (i: usize = 0; i < self.count; i++) {
+        ring.asMutSlice()[(self.first + i) & (size - 1)] = *self.entry(self.first + i)
+      }
+      self.ring = ring
     }
-    try checked(data.pushStr(field.name))
-    try checked(data.pushStr(field.value))
-    entry: Entry = { data, field.name.len }
-    try checked(self.items.push(entry))
-    self.size += n + 32
+    if (n > self.bytes.cap() - self.bytes.len()) {
+      dead := self.count == 0 ? self.bytes.len() : self.entry(self.first).start - self.base
+      live := self.bytes.len() - dead
+      if (dead >= live && dead != 0) {
+        bytes := self.bytes.asMutBytes()
+        unsafe {
+          _ := @memmove(@cast<*void>(bytes.ptr), @cast<*const void>(bytes.ptr + dead), live)
+        }
+        self.bytes.truncate(live)
+        self.base += dead
+      }
+      try checked(self.bytes.reserve(n))
+    }
     return .Ok(true)
   }
 
-  // The caller checks the one-based index. Index 62 is the newest dynamic entry.
-  fn at(self: &Self, index: usize) -> Field {
-    if (index <= 61) return tables.field(index)
-      e := &self.items.asSlice()[self.items.len() - (index - 61)]
-    data := e.data.asStr()
-    field: Field = { data[..e.middle], data[e.middle..], false }
-    return field
+  // Return the serial number of the new entry, or zero if the field alone
+  // exceeds the table. Either way older entries make room first.
+  fn insert(self: &mut Self, name: str, value: str, mark: u32) -> Result<usize, HpackError> {
+    limit := self.maximum
+    if (limit < 32 || name.len > limit - 32 || value.len > limit - 32 - name.len) {
+      self.clear()
+      return .Ok(0)
+    }
+    n := name.len + value.len
+    self.evict(n + 32)
+    try self.makeRoom(n)
+    start := self.base + self.bytes.len()
+    try checked(self.bytes.pushStr(name))
+    try checked(self.bytes.pushStr(value))
+    e: Entry = {}
+    e.start = start
+    e.middle = start + name.len
+    e.end = start + n
+    e.mark = mark
+    serial := self.first + self.count
+    ring := self.ring.asMutSlice()
+    ring[serial & (ring.len - 1)] = e
+    self.count++
+    self.size += n + 32
+    return .Ok(serial)
   }
+
+  fn load(self: &Self, serial: usize) -> Field {
+    e := self.entry(serial)
+    data := self.bytes.asStr()
+    f: Field = {
+      data[e.start - self.base..e.middle - self.base], data[e.middle - self.base..e.end - self.base], false
+    }
+    return f
+  }
+
+  fn indexOf(self: &Self, serial: usize) -> usize { return 61 + self.first + self.count - serial }
+}
+
+// A table entry as the decoder copies it: the name directly before the value.
+struct Known {
+  bytes: *const u8,
+  name: usize,
+  size: usize,
+  mark: u32,
 }
 
 fn integer(input: str, pos: &mut usize, mask: u8) -> Result<usize, HpackError> {
@@ -122,40 +259,78 @@ fn integer(input: str, pos: &mut usize, mask: u8) -> Result<usize, HpackError> {
   return .Err(.Truncated)
 }
 
-fn literal(input: str, pos: &mut usize, budget: usize, out: &mut ByteBuf) -> Result<bool, HpackError> {
+// Append the decoded string. A symbol takes at least five bits, which bounds
+// the output, and the budget stops it at the first byte in excess.
+fn expand(input: &[u8], budget: usize, out: &mut FieldBlock) -> Result<bool, HpackError> {
+  if (input.len == 0) return .Ok(true)
+    longest := (input.len / 5) * 8 + 8
+  room := longest < budget ? longest : budget
+  // Two spare bytes let every step store a pair of symbols unconditionally.
+  try out.room(room + 2)
+  dst := unsafe { out._bytes.asMutBytes().ptr + out._used }
+  emitted: usize = 0
+  pos: usize = 0
+  window: u64 = 0 // Left-aligned unread bits, followed by zeroes.
+  bits: u32 = 0
+  while (true) {
+    if (input.len - pos >= 8) {
+      window |= endian.readU64Be(input, pos) >> bits
+      pos += @cast<usize>((63 - bits) >> 3)
+      bits |= 56
+    } else {
+      while (bits <= 56 && pos < input.len) {
+        window |= @cast<u64>(input[pos]) << (56 - bits)
+        pos++
+        bits += 8
+      }
+    }
+    while (room - emitted >= 2) {
+      entry := tables.PAIRS[@cast<usize>(window >> 53)]
+      used := (entry >> 16) & 255
+      if (entry == 0 || used > bits) break
+        unsafe {
+        *(dst + emitted) = @cast<u8>(entry & 255)
+        *(dst + emitted + 1) = @cast<u8>((entry >> 8) & 255)
+      }
+      emitted += @cast<usize>(entry >> 28)
+      window = window << used
+      bits -= used
+    }
+    if (bits < 30 && pos < input.len) continue
+    // Take one symbol with every check: a long code, the last symbols of the
+    // input, or the byte that may exceed the budget.
+      entry := tables.PAIRS[@cast<usize>(window >> 53)]
+    value := @cast<u16>(entry & 255)
+    used := (entry >> 24) & 15
+    if (entry == 0) {
+      symbol := tables.longCode(@cast<u32>(window >> 32))
+      value = symbol.value
+      used = symbol.bits
+    }
+    if (used > bits) break
+      if (value > 255) return .Err(.InvalidHuffman)
+      if (emitted == budget) return .Err(.Limit)
+      unsafe { *(dst + emitted) = @cast<u8>(value) }
+    emitted++
+    window = window << used
+    bits -= used
+  }
+  out._used += emitted
+  // The rest must be a prefix of the end-of-string code shorter than one byte.
+  if (bits > 7 || (bits != 0 && (~window >> (64 - bits)) != 0)) return .Err(.InvalidHuffman)
+    return .Ok(true)
+}
+
+fn literal(input: str, pos: &mut usize, budget: usize, out: &mut FieldBlock) -> Result<bool, HpackError> {
   if (*pos >= input.len) return .Err(.Truncated)
     huffman := input[*pos] >= 128
   n := try integer(input, pos, 127)
   if (n > input.len - *pos) return .Err(.Truncated)
     bytes := input[*pos..*pos + n]
   *pos += n
-  if (!huffman) {
+  if (huffman) return expand(bytes, budget, out)
     if (n > budget) return .Err(.Limit)
-      return checked(out.pushStr(bytes))
-  }
-  node: usize = 0
-  emitted: usize = 0
-  pending: usize = 0
-  ones := true
-  for (i: usize = 0; i < n; i++) {
-    for (mask: u8 = 128; mask != 0; mask = mask >> 1) {
-      edge := (bytes[i] & mask) != 0
-      node = tables.step(node, edge ? 1 : 0)
-      pending++
-      if (!edge) ones = false
-        if (node == 512) return .Err(.InvalidHuffman)
-        if (node >= 256) {
-        if (emitted == budget) return .Err(.Limit)
-          try checked(out.push(@cast<u8>(node - 256)))
-        emitted++
-        node = 0
-        pending = 0
-        ones = true
-      }
-    }
-  }
-  if (pending > 7 || !ones) return .Err(.InvalidHuffman)
-    return .Ok(true)
+    return unsafe { out.put(bytes.ptr, n) }
 }
 
 pub owned struct Decoder {
@@ -172,7 +347,9 @@ impl Decoder {
 
   /// The byte limit includes a 32-byte charge per decoded field.
   pub fn new(a: AllocRef, tableBytes: usize, maxFields: usize, maxBytes: usize) -> Self {
-    d: Decoder = { Table.new(a, tableBytes), tableBytes, tableBytes, maxFields, maxBytes }
+    // Offsets within a block are stored in 32 bits.
+    limit: usize = maxBytes < 0x7fffffff ? maxBytes : 0x7fffffff
+    d: Decoder = { Table.new(a, tableBytes), tableBytes, tableBytes, maxFields, limit }
     return d
   }
 
@@ -183,64 +360,96 @@ impl Decoder {
   }
 
   pub fn decode(self: &mut Self, input: str) -> Result<FieldBlock, HpackError> {
-    updates: usize = 0
     out := FieldBlock.new(self._table.alloc)
+    try self.decodeInto(input, &mut out)
+    return .Ok(out)
+  }
+
+  /// Like decode, but replace the contents of an existing block and reuse its storage.
+  pub fn decodeInto(self: &mut Self, input: str, out: &mut FieldBlock) -> Result<bool, HpackError> {
+    out.clear()
+    // Most blocks expand less than this. The output limit caps the estimate.
+    try out.room(input.len < self._maxBytes / 2 ? input.len * 2 : self._maxBytes)
     pos: usize = 0
-    budget := self._maxBytes
-    while (pos < input.len) {
-      tag := input[pos]
-      if (tag >= 32 && tag < 64) {
-        if (out.len() != 0 || updates >= 2) return .Err(.InvalidUpdate)
-          size := try integer(input, &mut pos, 31)
-        if (updates == 1 && size < self._table.maximum) return .Err(.InvalidUpdate)
-          updates++
-        if (size > self._allowed || (self._table.maximum > self._required && size > self._required)) {
-          return .Err(.InvalidUpdate)
-        }
-        self._table.maximum = size
-        self._required = size
-        self._table.evict(0)
-        continue
-      }
-      if (self._table.maximum > self._required) return .Err(.InvalidUpdate)
-        if (budget < 32 || out.len() >= self._maxFields) return .Err(.Limit)
-        budget -= 32
-      indexed := tag >= 128
-      insert := tag >= 64 && !indexed
-      prefix: u8 = indexed ? 127 : (insert ? 63 : 15)
-      index := try integer(input, &mut pos, prefix)
-      if (index > 61 + self._table.items.len() || (indexed && index == 0)) return .Err(.InvalidIndex)
-        start := out._bytes.len()
-      if (index == 0) {
-        try literal(input, &mut pos, budget, &mut out._bytes)
-      } else {
-        field := self._table.at(index)
-        if (field.name.len > budget) return .Err(.Limit)
-          try checked(out._bytes.pushStr(field.name))
-      }
-      middle := out._bytes.len()
-      budget -= middle - start
-      if (indexed) {
-        field := self._table.at(index)
-        if (field.value.len > budget) return .Err(.Limit)
-          try checked(out._bytes.pushStr(field.value))
-      } else {
-        try literal(input, &mut pos, budget, &mut out._bytes)
-      }
-      end := out._bytes.len()
-      budget -= end - middle
-      span: Span = { start, middle, end, tag >= 16 && tag < 32 }
-      try checked(out._spans.push(span))
-      if (insert) try self._table.insert(out.at(out.len() - 1))
+    for (updates: usize = 0; pos < input.len && (input[pos] >> 5) == 1; updates++) {
+      if (updates >= 2) return .Err(.InvalidUpdate)
+        try self.update(try integer(input, &mut pos, 31), updates)
     }
     if (self._table.maximum > self._required) return .Err(.InvalidUpdate)
-      return .Ok(out)
+      budget := self._maxBytes
+    while (pos < input.len) {
+      tag := input[pos]
+      if ((tag >> 5) == 1) return .Err(.InvalidUpdate)
+        if (budget < 32 || out.len() >= self._maxFields) return .Err(.Limit)
+        budget -= 32
+      span: Span = { @cast<u32>(out._used), 0, 0, 0 }
+      if (tag >= 128) {
+        known := try self.lookUp(try integer(input, &mut pos, 127))
+        if (known.size > budget) return .Err(.Limit)
+          unsafe { try out.put(known.bytes, known.size) }
+        span.middle = span.start + @cast<u32>(known.name)
+        span.mark = known.mark
+      } else {
+        index := try integer(input, &mut pos, tag >= 64 ? 63 : 15)
+        if (index == 0) {
+          try literal(input, &mut pos, budget, out)
+        } else {
+          known := try self.lookUp(index)
+          if (known.name > budget) return .Err(.Limit)
+            unsafe { try out.put(known.bytes, known.name) }
+          span.mark = known.mark
+        }
+        span.middle = @cast<u32>(out._used)
+        try literal(input, &mut pos, budget - @cast<usize>(span.middle - span.start), out)
+        data := out._bytes.asBytes()
+        name := data[@cast<usize>(span.start)..@cast<usize>(span.middle)]
+        value := data[@cast<usize>(span.middle)..out._used]
+        role := index == 0 ? marks.role(name) : span.mark & ROLE
+        span.mark = marks.judge(role, value)
+        if (tag >= 64) try self._table.insert(name, value, span.mark)
+          if (tag >= 16 && tag < 32) span.mark |= SECRET
+      }
+      span.end = @cast<u32>(out._used)
+      budget -= @cast<usize>(span.end - span.start)
+      try checked(out._spans.push(span))
+    }
+    return .Ok(true)
+  }
+
+  // Apply a table size update at the start of a block.
+  fn update(self: &mut Self, size: usize, earlier: usize) -> Result<bool, HpackError> {
+    if ((earlier == 1 && size < self._table.maximum) || size > self._allowed ||
+      (self._table.maximum > self._required && size > self._required)) return .Err(.InvalidUpdate)
+      self._table.maximum = size
+    self._required = size
+    self._table.evict(0)
+    return .Ok(true)
+  }
+
+  // Entry for an index from the wire. Index 62 is the newest dynamic one.
+  inline fn lookUp(self: &Self, index: usize) -> Result<Known, HpackError> {
+    if (index == 0 || index > 61 + self._table.count) return .Err(.InvalidIndex)
+      known: Known = {}
+    if (index <= 61) {
+      all := tables.JOINED.bytes[..]
+      unsafe { known.bytes = all.ptr + @cast<usize>(tables.JOINED.starts[index]) }
+      known.name = tables.STATIC[index].name.len
+      known.size = known.name + tables.STATIC[index].value.len
+      known.mark = tables.MARKS[index]
+      return .Ok(known)
+    }
+    e := self._table.entry(self._table.first + self._table.count - (index - 61))
+    unsafe { known.bytes = self._table.bytes.asBytes().ptr + (e.start - self._table.base) }
+    known.name = e.middle - e.start
+    known.size = e.end - e.start
+    known.mark = e.mark
+    return .Ok(known)
   }
 }
 
-fn putNumber(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool, HpackError> {
-  if (value < @cast<usize>(mask)) return checked(out.push(tag | @cast<u8>(value)))
-    try checked(out.push(tag | mask))
+[[gnu::noinline]]
+fn putLarge(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool, HpackError> {
+  try checked(out.push(tag | mask))
   remaining := value - @cast<usize>(mask)
   while (remaining >= 128) {
     try checked(out.push(@cast<u8>(remaining & 127) | 128))
@@ -249,54 +458,108 @@ fn putNumber(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool,
   return checked(out.push(@cast<u8>(remaining)))
 }
 
-// Never choose a Huffman literal unless it saves at least one byte.
-fn compressedLength(data: str) -> usize {
-  bits: u64 = 0
-  for (i: usize = 0; i < data.len; i++) {
-    bits += @cast<u64>(31u32 - clz32(tables.code(data[i])))
-    if ((bits >> 3) >= @cast<u64>(data.len)) return data.len
-  }
-  return @cast<usize>((bits + 7) >> 3)
+inline fn putNumber(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool, HpackError> {
+  if (value < @cast<usize>(mask)) return checked(out.push(tag | @cast<u8>(value)))
+    return putLarge(out, value, mask, tag)
 }
 
-fn putHuffman(out: &mut ByteBuf, data: str, size: usize) -> Result<bool, HpackError> {
-  try putNumber(out, size, 127, 128)
-  try checked(out.reserve(size))
-  // At most seven pending bits plus one code of at most thirty bits.
+fn compressedLength(data: str) -> usize {
+  bits: usize = 0
+  i: usize = 0
+  while (i < data.len) {
+    // Codes of thirty bits cannot overflow within one chunk of the input.
+    end := data.len - i > 256 ? i + 256 : data.len
+    while (i < end) {
+      bits += @cast<usize>(tables.LENGTHS[data[i]])
+      i++
+    }
+    if ((bits >> 3) >= data.len) return data.len
+  }
+  return (bits + 7) >> 3
+}
+
+// Append the codes of a string that take at most this many bytes.
+fn putCodes(out: &mut ByteBuf, data: str, most: usize) -> Result<bool, HpackError> {
+  at := out.len()
+  // Whole words may run past the end by up to four bytes before truncation.
+  unsafe { try checked(out.extendUninitialized(most + 4)) }
+  dst := out.asMutBytes()
+  // At most 31 pending bits plus one code of at most thirty bits.
   bits: u64 = 0
   count: u32 = 0
   for (i: usize = 0; i < data.len; i++) {
-    packed := tables.code(data[i])
-    width := 31u32 - clz32(packed)
-    bits = (bits << width) | @cast<u64>(packed ^ (1u32 << width))
+    width := @cast<u32>(tables.LENGTHS[data[i]])
+    bits = (bits << width) | @cast<u64>(tables.PLAIN[data[i]])
     count += width
-    while (count >= 8) {
-      count -= 8
-      try checked(out.push(@cast<u8>(bits >> count)))
+    if (count >= 32) {
+      count -= 32
+      endian.writeU32Be(dst, at, @cast<u32>(bits >> count))
+      at += 4
     }
   }
   // RFC 7541 section 5.2 requires a high-bit prefix of EOS as padding.
   if (count != 0) {
-    padding := 8u32 - count
-    try checked(out.push(@cast<u8>((bits << padding) | ((1u64 << padding) - 1))))
+    tail := (bits << (32 - count)) | ((1u64 << (32 - count)) - 1)
+    endian.writeU32Be(dst, at, @cast<u32>(tail & 0xffffffffu64))
+    at += @cast<usize>((count + 7) >> 3)
   }
+  out.truncate(at)
   return .Ok(true)
 }
 
+// Never choose a Huffman literal unless it saves at least one byte.
 fn putLiteral(out: &mut ByteBuf, data: str, huffman: bool) -> Result<bool, HpackError> {
-  if (huffman) {
+  if (huffman && data.len > 126) {
     size := compressedLength(data)
-    if (size < data.len) return putHuffman(out, data, size)
+    if (size < data.len) {
+      try putNumber(out, size, 127, 128)
+      return putCodes(out, data, size)
+    }
+  } else if (huffman && data.len != 0) {
+    // The length of a shorter string takes one byte. Fill it in afterwards.
+    start := out.len()
+    try checked(out.push(0))
+    try putCodes(out, data, data.len * 30 / 8 + 1)
+    size := out.len() - start - 1
+    if (size < data.len) {
+      out.asMutBytes()[start] = 128 | @cast<u8>(size)
+      return .Ok(true)
+    }
+    out.truncate(start)
   }
   try putNumber(out, data.len, 127, 0)
   return checked(out.pushStr(data))
+}
+
+const BUCKETS: usize = 64
+
+const SEEN: usize = 64
+
+// How to encode one field. This carries over to the next block, where the same
+// field is likely to be at the same position.
+struct Plan {
+  // Exact match: static index, or serial number of a dynamic entry plus 61.
+  at: usize,
+  key: u64,
+  hash: u64,
+  name: usize,
+  mark: u32,
 }
 
 pub owned struct Encoder {
   _table: Table,
   _pending: bool,
   _huffman: bool,
+  _selective: bool,
   _minimum: usize,
+  // Serial number of the newest entry in each bucket. Older entries follow
+  // the links in the table until the first evicted one.
+  _names: [64]usize,
+  _fields: [64]usize,
+  // Part of the hash of fields that were recently sent without indexing.
+  _seen: [64]u32,
+  _plans: Vec<Plan>,
+  _planned: usize,
 }
 
 impl Encoder {
@@ -304,7 +567,9 @@ impl Encoder {
   pub fn tableBytes(self: &Self) -> usize { return self._table.size }
 
   pub fn new(a: AllocRef, tableBytes: usize) -> Self {
-    e: Encoder = { Table.new(a, tableBytes), false, false, tableBytes }
+    e: Encoder = {
+      ._table = Table.new(a, tableBytes), ._minimum = tableBytes, ._plans = Vec<Plan>.new(a)
+    }
     return e
   }
 
@@ -318,40 +583,166 @@ impl Encoder {
   /// Try static Huffman coding for non-sensitive literals. Off by default.
   pub fn setHuffman(self: &mut Self, enabled: bool) { self._huffman = enabled }
 
+  /// Keep values that change from message to message, such as paths and entity
+  /// tags, out of the table until they repeat. Off by default.
+  pub fn setSelective(self: &mut Self, enabled: bool) { self._selective = enabled }
+
+  // Newest dynamic entry with this name and, if exact, this value, or zero.
+  // The key is the static name index or a hash of the name.
+  fn find(self: &Self, f: Field, key: u64, hash: u64, exact: bool) -> usize {
+    serial := exact ? self._fields[@cast<usize>(hash) & (BUCKETS - 1)] : self._names[@cast<usize>(key) & (BUCKETS - 1)]
+    while (serial >= self._table.first) {
+      e := self._table.entry(serial)
+      if (e.key == key && (!exact || e.hash == hash)) {
+        found := self._table.load(serial)
+        if (tables.same(found.name, f.name) && (!exact || tables.same(found.value, f.value))) return serial
+      }
+      serial = exact ? e.olderField : e.olderName
+    }
+    return 0
+  }
+
+  fn insert(self: &mut Self, f: Field, p: &Plan) -> Result<usize, HpackError> {
+    serial := try self._table.insert(f.name, f.value, p.mark)
+    if (serial == 0) return .Ok(0)
+      byName := @cast<usize>(p.key) & (BUCKETS - 1)
+    byField := @cast<usize>(p.hash) & (BUCKETS - 1)
+    ring := self._table.ring.asMutSlice()
+    e := &mut ring[serial & (ring.len - 1)]
+    e.key = p.key
+    e.hash = p.hash
+    e.olderName = self._names[byName]
+    e.olderField = self._fields[byField]
+    self._names[byName] = serial
+    self._fields[byField] = serial
+    return .Ok(serial + 61)
+  }
+
+  // Whether an earlier plan matches this field. Evicted entries never do.
+  inline fn holds(self: &Self, at: usize, f: Field) -> bool {
+    if (at == 0 || f.sensitive || (at > 61 && at - 61 < self._table.first)) return false
+      entry := at <= 61 ? tables.STATIC[at] : self._table.load(at - 61)
+    return tables.same(entry.value, f.value) && tables.same(entry.name, f.name)
+  }
+
+  fn lookUp(self: &Self, f: Field) -> Plan {
+    p: Plan = {}
+    p.name = tables.staticName(f.name)
+    p.key = p.name != 0 ? @cast<u64>(p.name) : hashStringKey(f.name)
+    if (!f.sensitive) {
+      if (p.name != 0) p.at = tables.staticValue(p.name, f.value)
+        if (p.at != 0) {
+        p.mark = tables.MARKS[p.at]
+        return p
+      }
+      p.hash = splitmix64(hashStringKey(f.value) ^ p.key)
+      serial := self.find(f, p.key, p.hash, true)
+      if (serial != 0) {
+        p.at = serial + 61
+        p.mark = self._table.entry(serial).mark
+        return p
+      }
+    }
+    p.mark = marks.judge(p.name != 0 ? tables.MARKS[p.name] & ROLE : marks.role(f.name), f.value)
+    return p
+  }
+
+  /// First half of encodeInto. Look up all fields without changing the table.
+  /// Call emit with the same fields, or plan again. Returns whether these are
+  /// also the fields of the previous plan. False can mean that it is unknown.
+  pub fn plan(self: &mut Self, fields: &[Field]) -> Result<bool, HpackError> {
+    if (fields.len > self._plans.len()) {
+      blank: Plan = {}
+      try checked(self._plans.pushRepeated(blank, fields.len - self._plans.len()))
+    }
+    unchanged := fields.len == self._planned
+    self._planned = fields.len
+    for (i: usize = 0; i < fields.len; i++) {
+      if (self.holds(self._plans.asSlice()[i].at, fields[i])) continue
+        p := self.lookUp(fields[i])
+      self._plans.asMutSlice()[i] = p
+      unchanged = false
+    }
+    return .Ok(unchanged)
+  }
+
+  /// What http2_fields.judge says about a planned field.
+  pub inline fn plannedMark(self: &Self, index: usize) -> u32 { return self._plans.asSlice()[index].mark }
+
   /// Mark secrets sensitive to suppress both indexing and Huffman coding.
   pub fn encode(self: &mut Self, fields: &[Field]) -> Result<ByteBuf, HpackError> {
-    out := ByteBuf.new(self._table.alloc)
+    size: usize = 0
+    for (i: usize = 0; i < fields.len; i++) size += fields[i].name.len + fields[i].value.len
+      out := ByteBuf.new(self._table.alloc)
+    try checked(out.reserve(size))
+    try self.encodeInto(fields, &mut out)
+    return .Ok(out)
+  }
+
+  /// Like encode, but append the block to an existing buffer.
+  pub fn encodeInto(self: &mut Self, fields: &[Field], out: &mut ByteBuf) -> Result<bool, HpackError> {
+    try self.plan(fields)
+    return self.emit(fields, out)
+  }
+
+  // Whether to send a new field without indexing. Only a second value of a
+  // name in the table shows that the value varies.
+  fn passing(self: &mut Self, f: Field, p: &Plan) -> bool {
+    if (!self._selective) return false
+      if (f.name.len + f.value.len > self._table.maximum / 4 * 3) return true
+      if (self.find(f, p.key, 0, false) == 0) return false
+      tag := @cast<u32>(p.hash >> 32) | 1
+    slot := &mut self._seen[@cast<usize>(p.hash >> 6) & (SEEN - 1)]
+    if (*slot == tag) return false
+      *slot = tag
+    return true
+  }
+
+  /// Second half of encodeInto.
+  pub fn emit(self: &mut Self, fields: &[Field], out: &mut ByteBuf) -> Result<bool, HpackError> {
     if (self._pending) {
-      try putNumber(&mut out, self._minimum, 31, 32)
-      if (self._minimum != self._table.maximum) try putNumber(&mut out, self._table.maximum, 31, 32)
+      try putNumber(out, self._minimum, 31, 32)
+      if (self._minimum != self._table.maximum) try putNumber(out, self._table.maximum, 31, 32)
         self._pending = false
     }
     for (i: usize = 0; i < fields.len; i++) {
-      f := fields[i]
-      name: usize = 0
-      exact: usize = 0
-      for (j: usize = 1; j <= self._table.items.len() + 61; j++) {
-        candidate := self._table.at(j)
-        if (!text.eq(f.name, candidate.name)) continue
-          if (name == 0) name = j
-          if (f.sensitive) break
-          if (text.eq(f.value, candidate.value)) {
-          exact = j
-          break
-        }
+      at := self._plans.asSlice()[i].at
+      // Earlier fields of this block may have evicted or added the entry.
+      if (at == 0 || (at > 61 && at - 61 < self._table.first)) {
+        try self.emitNew(i, fields[i], out)
+        continue
       }
-      if (exact != 0) {
-        try putNumber(&mut out, exact, 127, 128)
-      } else {
-        if (f.sensitive) try putNumber(&mut out, name, 15, 16)
-          else try putNumber(&mut out, name, 63, 64)
-          compress := self._huffman && !f.sensitive
-        if (name == 0) try putLiteral(&mut out, f.name, compress)
-          try putLiteral(&mut out, f.value, compress)
-        if (!f.sensitive) try self._table.insert(f)
-      }
+      try putNumber(out, at <= 61 ? at : self._table.indexOf(at - 61), 127, 128)
     }
-    return .Ok(out)
+    return .Ok(true)
+  }
+
+  // Emit a field that had no exact match when it was planned, or whose match
+  // needs another look.
+  fn emitNew(self: &mut Self, i: usize, f: Field, out: &mut ByteBuf) -> Result<bool, HpackError> {
+    p := self._plans.asSlice()[i]
+    p.at = 0
+    if (!f.sensitive) {
+      serial := self.find(f, p.key, p.hash, true)
+      if (serial != 0) p.at = serial + 61
+    }
+    if (p.at != 0) {
+      try putNumber(out, self._table.indexOf(p.at - 61), 127, 128)
+    } else {
+      name := p.name
+      if (name == 0) {
+        serial := self.find(f, p.key, 0, false)
+        if (serial != 0) name = self._table.indexOf(serial)
+      }
+      insert := !f.sensitive && !self.passing(f, &p)
+      try putNumber(out, name, insert ? 63 : 15, insert ? 64 : (f.sensitive ? 16 : 0))
+      huffman := self._huffman && !f.sensitive
+      if (name == 0) try putLiteral(out, f.name, huffman)
+        try putLiteral(out, f.value, huffman)
+      if (insert) p.at = try self.insert(f, &p)
+    }
+    self._plans.asMutSlice()[i].at = p.at
+    return .Ok(true)
   }
 }
 
@@ -442,4 +833,31 @@ test "HPACK Huffman table covers all bytes, skips secrets and raw strings that w
   expectStrEqual(wire.asStr()[..20], "\x14\x0fwww.example.com\x44\x01\xff")
   block := expectOk(decoder.decode(wire.asStr()))
   expectStrEqual(expectSome(block.get(2)).value, bytes[..])
+}
+
+test "HPACK contexts stay in step while entries of varying size move through small tables" {
+  a := testAlloc()
+  sizes: [3]usize = { 64, 300, 4096 }
+  text := "abcdefghijklmnopqrstuvwxyz0123456789-_abcdefghijklmnopqrstuvwxyz"
+  for (s: usize = 0; s < 3; s++) {
+    encoder := Encoder.new(a, sizes[s])
+    encoder.setHuffman(s != 0)
+    decoder := Decoder.new(a, sizes[s], 4, 4096)
+    block := FieldBlock.new(a)
+    for (i: usize = 0; i < 1000; i++) {
+      // The first field repeats every 7 blocks and the third every 40.
+      fields: [3]Field = {
+        { "x-short", text[i % 7..20 + i % 7], false }, { text[i % 11..i % 11 + 3], text[i % 13..i % 37 + 13], false },
+        { ":path", text[..i % 40], false },
+      }
+      wire := expectOk(encoder.encode(fields[..]))
+      expectOk(decoder.decodeInto(wire.asStr(), &mut block))
+      expectEqual(decoder.tableBytes(), encoder.tableBytes())
+      for (j: usize = 0; j < 3; j++) {
+        f := expectSome(block.get(j))
+        expectStrEqual(f.name, fields[j].name)
+        expectStrEqual(f.value, fields[j].value)
+      }
+    }
+  }
 }

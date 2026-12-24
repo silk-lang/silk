@@ -1,0 +1,417 @@
+// std.http.multi over verified TLS. Requires OpenSSL 3 (-lssl -lcrypto).
+import std.http { HttpError, Message }
+import std.http.message { Incoming }
+import std.http.multi_engine { Engine }
+pub import std.http.multi_engine { Completion, Limits, Ticket }
+import std.http.multi_socket { Transport, Trust, Interest, begin, connected, hasDescriptors }
+import std.net { Endpoint, TcpStream }
+import std.tls { Client, TlsError, Progress, Transfer }
+pub import std.tls { ClientOptions, PemFiles }
+import std.io { Reader, IoError }
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.ops
+test import std.http.message as message
+test import std.mem.system { SystemAllocator }
+test import std.net { TcpListener, UdpSocket }
+test import std.sync.atomic { AtomicUsize, Ordering }
+test import std.text
+test import std.thread
+test import std.tls { Server, Stream }
+test import std.testing { testAlloc, tempDir, expectOk, expectErr, expectEqual, expectStrEqual, expectTrue }
+test import std.fs as files
+
+fn failure(e: TlsError) -> HttpError {
+  return match e {
+    .UntrustedPeer => .UntrustedPeer,
+    .InvalidHost => .InvalidHost,
+    .Timeout => .Timeout,
+    _ => .TlsFailed,
+  }
+}
+
+/// TLS over TCP. The TCP connection comes first and then turns into the client.
+pub owned struct Secure {
+  _socket: Option<TcpStream>,
+  _client: Option<Client>,
+  _fd: i32,
+  _dry: bool,
+  // A read has to send first, or a write has to receive.
+  _readWaits: bool,
+  _sendWaits: bool,
+}
+
+impl Secure {
+  fn none() -> Self {
+    secure: Secure = { .None, .None, -1, false, false, false }
+    return secure
+  }
+}
+
+impl Transport for Secure {
+  fn secure(self: &Self) -> bool { return true }
+
+  fn start(self: &mut Self, ep: Endpoint) -> Result<bool, IoError> {
+    self.close()
+    // The handshake reads the trust files. Taking the last descriptor would
+    // make it fail. The peer must not see an attempt that ends for this reason.
+    if (!hasDescriptors()) return .Err(.SystemError)
+      open := try begin(&mut self._socket, ep)
+    if let .Some(stream) = &self._socket { self._fd = stream.fd() }
+    return .Ok(open)
+  }
+
+  fn establish(self: &mut Self, host: str, trust: &Trust) -> Result<Option<Interest>, HttpError> {
+    if (!Type.isVariant(self._client, .Some)) {
+      if (!connected(&self._socket)) return .Err(.ConnectFailed)
+        options := ClientOptions.defaults()
+      options.fullHandshake = trust.fullHandshake
+      if let .Some(path) = &trust.caFile { options.caFile = .Some(path.asStr()) }
+      if let .Some(path) = &trust.chainPath {
+        files: PemFiles = { path.asStr(), trust.keyPath.asStr() }
+        options.identity = .Some(files)
+      }
+      socket := match ops.take<TcpStream>(&mut self._socket) { .Some(s) => s, .None => { return .Err(.ConnectFailed) }, }
+      none: &[str] = { .ptr = nullptr, .len = 0 }
+      match Client.beginWithOptions(socket, host, none, &options) {
+        .Ok(client) => { self._client = .Some(client) },
+        // The descriptor is closed. The poller still knows it by its number.
+        .Err(e) => { return .Err(failure(e)) },
+      }
+    }
+    match &mut self._client {
+      .Some(client) => {
+        match client.advance() {
+          .Ok(step) => {
+            return match step {
+              .Done => .Ok(.None),
+              .WantsRead => .Ok(.Some(Interest.Read)),
+              .WantsWrite => .Ok(.Some(Interest.Write)),
+            }
+          },
+          .Err(e) => { return .Err(failure(e)) },
+        }
+      },
+      .None => { return .Err(.TlsFailed) },
+    }
+  }
+
+  fn fd(self: &Self) -> i32 { return self._fd }
+  fn isOpen(self: &Self) -> bool { return self._fd >= 0 }
+
+  fn close(self: &mut Self) {
+    self._client = .None
+    self._socket = .None
+    self._fd = -1
+    self._readWaits = false
+    self._sendWaits = false
+  }
+
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    self._sendWaits = false
+    match &mut self._client {
+      .Some(client) => {
+        match client.tryWrite(data) {
+          .Ok(result) => {
+            match result {
+              .Done(n) => { return .Ok(n) },
+              .WantsRead => { self._sendWaits = true },
+              .WantsWrite => {},
+              .Closed => { return .Err(.SystemError) },
+            }
+            return .Err(.WouldBlock)
+          },
+          .Err(_) => { return .Err(.SystemError) },
+        }
+      },
+      .None => { return .Err(.SystemError) },
+    }
+  }
+
+  // Zero is a close notification. The end of the TCP stream alone is an error,
+  // so nobody else can cut a response short.
+  fn read(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    self._dry = false
+    self._readWaits = false
+    match &mut self._client {
+      .Some(client) => {
+        match client.tryRead(buf) {
+          .Ok(result) => {
+            match result {
+              .Done(n) => { return .Ok(n) },
+              .Closed => { return .Ok(0) },
+              .WantsRead => {},
+              .WantsWrite => { self._readWaits = true },
+            }
+            self._dry = true
+            return .Err(.WouldBlock)
+          },
+          .Err(_) => { return .Err(.SystemError) },
+        }
+      },
+      .None => { return .Err(.SystemError) },
+    }
+  }
+
+  fn receive(self: &mut Self, incoming: &mut Incoming, msg: &mut Message) -> Result<usize, HttpError> {
+    return incoming.receive(msg, self)
+  }
+
+  fn dry(self: &Self) -> bool { return self._dry }
+
+  fn wants(self: &Self, unsent: bool) -> Interest {
+    // Input can be left in the socket when a read has to send first. Only
+    // room for output helps then, and waiting for input would not wait.
+    return self._readWaits ? .Write : (unsent && !self._sendWaits ? .Both : .Read)
+  }
+
+  fn buffered(self: &Self) -> bool {
+    return match &self._client { .Some(client) => client.buffered(), .None => false, }
+  }
+
+  // A read goes through session tickets and key updates by itself.
+  fn quiet(self: &mut Self) -> bool {
+    byte: [1]u8 = {}
+    return match self.read(byte[..]) { .Ok(_) => false, .Err(_) => self._dry && !self._readWaits, }
+  }
+
+  fn silent(self: &mut Self) -> bool {
+    return match &mut self._client { .Some(client) => client.silent(), .None => false, }
+  }
+}
+
+impl Reader for Secure {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> { return self.read(buf) }
+}
+
+/// The client for https addresses. It works like std.http.multi.Multi.
+pub type Multi = Engine<Secure>
+
+fn copy(a: AllocRef, path: str) -> Result<ByteBuf, HttpError> {
+  return match ByteBuf.fromStr(a, path) { .Ok(b) => .Ok(b), .Err(_) => .Err(.OutOfMemory), }
+}
+
+/// Trust and present what the options name. They apply to every connection of
+/// this client, so no other client can share its connections.
+pub fn openWith(a: AllocRef, limits: Limits, options: &ClientOptions) -> Result<Multi, HttpError> {
+  trust := Trust.none(a)
+  trust.fullHandshake = options.fullHandshake
+  match options.caFile {
+    .Some(path) => { trust.caFile = .Some(try copy(a, path)) },
+    .None => {},
+  }
+  match options.identity {
+    .Some(files) => {
+      trust.chainPath = .Some(try copy(a, files.chainPath))
+      trust.keyPath = try copy(a, files.keyPath)
+    },
+    .None => {},
+  }
+  return Multi.over(a, limits, Secure.none, trust)
+}
+
+/// Trust the default CA certificates.
+pub fn open(a: AllocRef, limits: Limits) -> Result<Multi, HttpError> {
+  options := ClientOptions.defaults()
+  return openWith(a, limits, &options)
+}
+
+static if (Build.isTest) {
+  static if (Target.os == TargetOs.Linux) {
+    extern fn getrlimit(resource: i32, limits: *u64) -> i32
+    extern fn setrlimit(resource: i32, limits: *const u64) -> i32
+    const RLIMIT_NOFILE: i32 = 7
+  }
+
+  // TEST FIXTURE. A throwaway self-signed identity for localhost, made for these
+  // tests and the same as in std.tls. The key protects nothing. Valid until 2120.
+  const FIXTURE_PEM: str =
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIIBYTCCAQegAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2NhbGhv\n"
+  "c3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMM\n"
+  "CWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCgx+IDYOgP1WCaq\n"
+  "G2VZ7ZMDDkLVrr01Re3eUjJmyPXQQXeVbgFFgs7ba/5Ix6cGC6Ypki3uCF+QJ3TX\n"
+  "L4EPFdujSDBGMA8GA1UdEwEB/wQFMAMBAf8wFAYDVR0RBA0wC4IJbG9jYWxob3N0\n"
+  "MB0GA1UdDgQWBBTH+gyod3AaVhGrFoUlMVCT54uwRzAKBggqhkjOPQQDAgNIADBF\n"
+  "AiAs4lGtNns2FErkDJ84py/wkZj9XUcbnEuxsAFloSqpJQIhALKBpeWKPHX7jK3F\n"
+  "I9cEua9SDebMmaFu/BqwV6kqEHtz\n"
+  "-----END CERTIFICATE-----\n"
+  "-----BEGIN PRIVATE KEY-----\n"
+  "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIVRhhcAJcADnreGV\n"
+  "KFpXU/RnlgeDoeUVm+LCwiaSp+ehRANCAAQoMfiA2DoD9VgmqhtlWe2TAw5C1a69\n"
+  "NUXt3lIyZsj10EF3lW4BRYLO22v+SMenBgumKZIt7ghfkCd01y+BDxXb\n"
+  "-----END PRIVATE KEY-----\n"
+
+  owned struct Site { listener: TcpListener, server: Server, stage: *const AtomicUsize }
+  unsafe impl Send for Site {}
+
+  impl Site {
+    fn socket(self: &Self) -> Option<TcpStream> {
+      return match self.listener.acceptTimeoutMs(5000) {
+        .Ok(maybe) => {
+          if let .Some(stream) = &mut maybe {
+            stream.setReadTimeoutMs(5000)
+            stream.setWriteTimeoutMs(5000)
+          }
+          maybe
+        },
+        .Err(_) => .None,
+      }
+    }
+
+    fn accept(self: &Self) -> Option<Stream> {
+      socket := match self.socket() { .Some(s) => s, .None => { return .None }, }
+      return match self.server.accept(socket) { .Ok(s) => .Some(s), .Err(_) => .None, }
+    }
+  }
+
+  fn target(stream: &mut Stream, want: str) -> bool {
+    sys := SystemAllocator.new()
+    request := match message.readRequest(sys.syncAllocRef().asAllocRef(), stream, 8) { .Ok(m) => m, .Err(_) => { return false }, }
+    return match request.head() { .Ok(h) => text.eq(h.target, want), .Err(_) => false, }
+  }
+
+  fn say(stream: &mut Stream, data: &[u8]) -> bool {
+    return match stream.write(data) { .Ok(n) => n == data.len, .Err(_) => false, }
+  }
+
+  fn serve(site: Site) -> i32 {
+    first := match site.accept() { .Some(s) => s, .None => { return 1 }, }
+    // This handshake ends without a request, so the tickets after it reach an
+    // idle connection.
+    second := match site.accept() { .Some(s) => s, .None => { return 2 }, }
+    if (!target(&mut first, "/a")) return 3
+      thread.sleepMs(5)
+    if (!say(&mut first, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")) return 4
+      if (!target(&mut first, "/b") || !target(&mut second, "/c")) return 5
+      if (!say(&mut second, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nc")) return 6
+    // One read from the socket takes many of these records.
+      chunk: [1000]u8 = {}
+    for (i: usize = 0; i < 1000; i++) chunk[i] = 'b'
+      if (!say(&mut first, "HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n")) return 7
+      for (i: usize = 0; i < 300; i++) if (!say(&mut first, chunk[..])) return 8
+      while (unsafe { (*site.stage).load(Ordering.Acquire) } == 0) thread.sleepMs(1)
+      if (!say(&mut first, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")) return 9
+      if let .Err(_) = second.shutdown() { return 10 }
+    _ := unsafe { (*site.stage).fetchAdd(1, Ordering.Release) }
+    {
+      // Ends without a close notification.
+      third := match site.accept() { .Some(s) => s, .None => { return 11 }, }
+      if (!target(&mut third, "/d") || !say(&mut third, "HTTP/1.1 200 OK\r\n\r\ncut")) return 12
+    }
+    for (i: usize = 0; i < 2; i++) if (Type.isVariant(site.accept(), .Some)) return 13
+    // No handshake for this one. The client gives up and closes.
+      silent := match site.socket() { .Some(s) => s, .None => { return 14 }, }
+    buf: [2048]u8 = {}
+    while (true) {
+      match silent.read(buf[..]) {
+        .Ok(n) => { if (n == 0) return 0 },
+        .Err(_) => { return 15 },
+      }
+    }
+    return 16
+  }
+
+  fn urlOf(port: u16, host: str, path: str) -> ByteBuf {
+    url := expectOk(ByteBuf.fromStr(testAlloc(), "https://"))
+    _ := expectOk(url.pushStr(host))
+    _ := expectOk(url.push(':'))
+    _ := expectOk(url.pushU64(@cast<u64>(port)))
+    _ := expectOk(url.pushStr(path))
+    return url
+  }
+
+  fn expectBody(done: &Completion) -> str {
+    expectEqual(expectOk(done.head()).status, 200u16)
+    return done.response.body()
+  }
+
+  fn ask(client: &mut Multi, url: ByteBuf, token: u64) -> Ticket { return expectOk(client.get(url.asStr(), token)) }
+
+  fn outcome(client: &mut Multi, done: &mut Completion, url: ByteBuf) -> HttpError {
+    _ := ask(client, url, 0)
+    expectTrue(client.next(done, -1))
+    return expectErr(done.head())
+  }
+}
+
+test "std.http.multi_https keeps connections with tickets, drops stray ones and trusts only a verified peer" {
+  a := testAlloc()
+  sys := SystemAllocator.new()
+  dir := expectOk(tempDir())
+  file := expectOk(dir.join("site.pem"))
+  _ := expectOk(files.writeFile(a, file.asStr(), FIXTURE_PEM))
+  server := expectOk(Server.fromPemFiles(file.asStr(), file.asStr()))
+  expectTrue(server.allowResumption())
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 8))
+  port := expectOk(listener.localAddress()).port
+  stage := AtomicUsize.new(0)
+  site: Site = { listener, server, &stage }
+  worker := expectOk(thread.spawnWith<Site, i32>(sys.syncAllocRef(), site, serve))
+  options := ClientOptions.defaults()
+  options.caFile = .Some(file.asStr())
+  limits := Limits.defaults()
+  limits.perHost = 2
+  client := expectOk(openWith(a, limits, &options))
+  done := Completion.new(a)
+  expectEqual(expectErr(client.get("http://localhost/", 0)), HttpError.Unsupported)
+
+  _ := ask(&mut client, urlOf(port, "localhost", "/a"), 1)
+  extra := ask(&mut client, urlOf(port, "localhost", "/x"), 2)
+  expectTrue(client.cancel(extra))
+  expectTrue(client.next(&mut done, -1))
+  expectStrEqual(expectBody(&done), "a")
+  expectEqual(client.idleCount(), 2usize)
+  _ := ask(&mut client, urlOf(port, "localhost", "/b"), 3)
+  _ := ask(&mut client, urlOf(port, "LOCALHOST", "/c"), 4)
+  expectTrue(client.next(&mut done, -1))
+  expectEqual(done.token, 4u64)
+  expectStrEqual(expectBody(&done), "c")
+  expectTrue(client.next(&mut done, -1))
+  expectEqual(done.token, 3u64)
+  expectEqual(expectBody(&done).len, 300000usize)
+  expectEqual(client.idleCount(), 2usize)
+
+  // One idle connection receives data and the other a close notification.
+  stage.store(1, Ordering.Release)
+  while (stage.load(Ordering.Acquire) == 1) thread.sleepMs(1)
+    thread.sleepMs(1)
+  expectEqual(outcome(&mut client, &mut done, urlOf(port, "localhost", "/d")), HttpError.IoFailed)
+  expectEqual(client.idleCount(), 0usize)
+
+  // The certificate names localhost only, and the default roots do not know it.
+  expectEqual(outcome(&mut client, &mut done, urlOf(port, "127.0.0.1", "/")), HttpError.UntrustedPeer)
+  wary := expectOk(open(a, limits))
+  expectEqual(outcome(&mut wary, &mut done, urlOf(port, "localhost", "/")), HttpError.UntrustedPeer)
+  limits.connectMs = 100
+  hasty := expectOk(openWith(a, limits, &options))
+  expectEqual(outcome(&mut hasty, &mut done, urlOf(port, "localhost", "/")), HttpError.Timeout)
+  expectEqual(expectOk(worker.join()), 0)
+}
+
+static if (Target.os == TargetOs.Linux) {
+  test "std.http.multi_https does not contact the peer when only one descriptor is left" {
+    a := testAlloc()
+    listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 8))
+    port := expectOk(listener.localAddress()).port
+    client := expectOk(open(a, Limits.defaults()))
+    done := Completion.new(a)
+    url := urlOf(port, "127.0.0.1", "/")
+    free: i32 = 0
+    {
+      probe := expectOk(UdpSocket.bind(Endpoint.loopback(0)))
+      free = probe.fd()
+    }
+    before: [2]u64 = {}
+    expectEqual(unsafe { getrlimit(RLIMIT_NOFILE, &mut before[0]) }, 0)
+    tight := before
+    tight[0] = @cast<u64>(free) + 1
+    expectEqual(unsafe { setrlimit(RLIMIT_NOFILE, &tight[0]) }, 0)
+    asked := client.get(url.asStr(), 0)
+    expectEqual(unsafe { setrlimit(RLIMIT_NOFILE, &before[0]) }, 0)
+    _ := expectOk(asked)
+    expectTrue(client.next(&mut done, 0))
+    expectEqual(expectErr(done.head()), HttpError.ConnectFailed)
+    expectTrue(!Type.isVariant(expectOk(listener.acceptTimeoutMs(0)), .Some))
+  }
+}

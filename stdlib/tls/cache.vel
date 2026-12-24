@@ -1,0 +1,260 @@
+// Process-wide reuse of OpenSSL client contexts and of the sessions negotiated
+// under them. Loading a CA bundle costs far more than a handshake.
+//
+// A context is found by two digests. `config` names the trust sources and the
+// identity. `state` fingerprints the files behind them. Any difference in
+// `state`, or an age of MAX_AGE_MS, discards the context along with every
+// session made under it, so a session never outlives the trust it was
+// verified with and never crosses into another configuration. Every connection
+// sweeps out all old contexts, because they can hold private keys.
+//
+// Objects in the cache stay private to it. Contexts leave with their own
+// reference. OpenSSL may write to a session in use, so sessions are copied
+// unless the cache gives up its only reference.
+import std.os.thread as os
+import std.sync.locks { RawMutex }
+
+extern fn SSL_CTX_up_ref(ctx: *void) -> i32
+extern fn SSL_CTX_free(ctx: *void)
+extern fn SSL_SESSION_dup(session: *const void) -> *void
+extern fn SSL_SESSION_free(session: *void)
+extern fn SSL_SESSION_get_protocol_version(session: *const void) -> i32
+
+const MAX_CONTEXTS: usize = 16
+const MAX_PEERS: usize = 64
+const MAX_SESSIONS: usize = 4
+const TLS13: i32 = 0x0304
+
+/// Bounds the life of a cached context where file metadata hides a change.
+pub const MAX_AGE_MS: u64 = 300000
+
+struct Context {
+  config: [32]u8,
+  state: [32]u8,
+  // Null marks a free slot.
+  native: *void,
+  // Never reused, so a stale id finds nothing.
+  id: u64,
+  bornMs: u64,
+  used: u64,
+}
+
+struct Peer {
+  key: [32]u8,
+  // Zero marks a free slot.
+  context: u64,
+  sessions: [MAX_SESSIONS]*void,
+  count: usize,
+  used: u64,
+}
+
+/// The holder owns one reference to `native`.
+pub struct Lease {
+  pub native: *void,
+  pub id: u64,
+}
+
+// A RawMutex, which is unlocked when zero. It guards every other static.
+static lockWord: u32 = 0
+static assert(Type.sizeOf<RawMutex>() == Type.sizeOf<u32>())
+static contexts: [MAX_CONTEXTS]Context = {}
+static peers: [MAX_PEERS]Peer = {}
+static tick: u64 = 0
+
+unsafe fn enter() { (*@cast<*RawMutex>(&mut lockWord)).lock() }
+unsafe fn leave() { (*@cast<*RawMutex>(&mut lockWord)).unlock() }
+
+fn same(a: &[32]u8, b: &[32]u8) -> bool {
+  for (i: usize = 0; i < 32; i++) {
+    if (a[i] != b[i]) return false
+  }
+  return true
+}
+
+unsafe fn nextTick() -> u64 {
+  tick++
+  return tick
+}
+
+unsafe fn emptyPeer(p: *Peer) {
+  while ((*p).count > 0) {
+    (*p).count--
+    SSL_SESSION_free((*p).sessions[(*p).count])
+  }
+  (*p).context = 0
+}
+
+unsafe fn discard(c: *Context) {
+  if ((*c).native == nullptr) return
+    for (i: usize = 0; i < MAX_PEERS; i++) {
+    if (peers[i].context == (*c).id) emptyPeer(&mut peers[i])
+  }
+  SSL_CTX_free((*c).native)
+  (*c).native = nullptr
+  (*c).id = 0
+}
+
+unsafe fn findContext(config: &[32]u8) -> *Context {
+  for (i: usize = 0; i < MAX_CONTEXTS; i++) {
+    if (contexts[i].native != nullptr && same(&contexts[i].config, config)) return &mut contexts[i]
+  }
+  return nullptr
+}
+
+unsafe fn leaseOf(c: *Context) -> Option<Lease> {
+  if (SSL_CTX_up_ref((*c).native) != 1) return .None
+    (*c).used = nextTick()
+  lease: Lease = { (*c).native, (*c).id }
+  return .Some(lease)
+}
+
+unsafe fn sweepLocked() {
+  now := os.monotonicNowMs()
+  for (i: usize = 0; i < MAX_CONTEXTS; i++) {
+    if (contexts[i].native != nullptr && now - contexts[i].bornMs >= MAX_AGE_MS) discard(&mut contexts[i])
+  }
+}
+
+/// Release every context that has reached its maximum age. acquire does so too.
+pub fn sweep() {
+  unsafe {
+    enter()
+    sweepLocked()
+    leave()
+  }
+}
+
+unsafe fn acquireLocked(config: &[32]u8, state: &[32]u8) -> Option<Lease> {
+  sweepLocked()
+  c := findContext(config)
+  if (c == nullptr) return .None
+    if (!same(&(*c).state, state)) {
+    discard(c)
+    return .None
+  }
+  return leaseOf(c)
+}
+
+/// A context still valid for exactly these digests.
+pub fn acquire(config: &[32]u8, state: &[32]u8) -> Option<Lease> {
+  unsafe {
+    enter()
+    found := acquireLocked(config, state)
+    leave()
+    return found
+  }
+}
+
+/// Share a new, fully configured context. The caller keeps its reference and
+/// must not change the context afterwards. Returns the id for its sessions.
+pub fn publish(config: &[32]u8, state: &[32]u8, native: *void) -> u64 {
+  unsafe {
+    if (SSL_CTX_up_ref(native) != 1) return 0
+      enter()
+    slot := findContext(config)
+    if (slot == nullptr) {
+      slot = &mut contexts[0]
+      for (i: usize = 0; i < MAX_CONTEXTS && (*slot).native != nullptr; i++) {
+        if (contexts[i].native == nullptr || contexts[i].used < (*slot).used) slot = &mut contexts[i]
+      }
+    }
+    discard(slot)
+    (*slot).config = *config
+    (*slot).state = *state
+    (*slot).native = native
+    (*slot).used = nextTick()
+    (*slot).id = (*slot).used
+    (*slot).bornMs = os.monotonicNowMs()
+    id := (*slot).id
+    leave()
+    return id
+  }
+}
+
+unsafe fn findPeer(context: u64, key: &[32]u8) -> *Peer {
+  for (i: usize = 0; i < MAX_PEERS; i++) {
+    if (peers[i].context == context && same(&peers[i].key, key)) return &mut peers[i]
+  }
+  return nullptr
+}
+
+/// An owned session for this peer, or null. A TLS 1.3 ticket is used once.
+pub fn takeSession(context: u64, key: &[32]u8) -> *void {
+  if (context == 0) return nullptr
+    session: *void = nullptr
+  unsafe {
+    enter()
+    p := findPeer(context, key)
+    if (p != nullptr && (*p).count > 0) {
+      (*p).used = nextTick()
+      session = (*p).sessions[(*p).count - 1]
+      if (SSL_SESSION_get_protocol_version(session) == TLS13) {
+        (*p).count--
+      } else {
+        session = SSL_SESSION_dup(session)
+      }
+    }
+    leave()
+  }
+  return session
+}
+
+unsafe fn putLocked(context: u64, key: &[32]u8, session: *void) -> bool {
+  live := false
+  for (i: usize = 0; i < MAX_CONTEXTS; i++) {
+    if (contexts[i].native != nullptr && contexts[i].id == context) live = true
+  }
+  if (!live) return false
+    p := findPeer(context, key)
+  if (p == nullptr) {
+    p = &mut peers[0]
+    for (i: usize = 0; i < MAX_PEERS && (*p).context != 0; i++) {
+      if (peers[i].context == 0 || peers[i].used < (*p).used) p = &mut peers[i]
+    }
+    emptyPeer(p)
+    (*p).context = context
+    (*p).key = *key
+  }
+  (*p).used = nextTick()
+  if ((*p).count == MAX_SESSIONS) {
+    SSL_SESSION_free((*p).sessions[0])
+    for (i: usize = 1; i < MAX_SESSIONS; i++) (*p).sessions[i - 1] = (*p).sessions[i]
+      (*p).count--
+  }
+  (*p).sessions[(*p).count] = session
+  (*p).count++
+  return true
+}
+
+/// Copy a session that belongs to a verified connection.
+pub fn putSession(context: u64, key: &[32]u8, session: *const void) {
+  if (context == 0) return
+    unsafe {
+    copy := SSL_SESSION_dup(session)
+    if (copy == nullptr) return
+      enter()
+    kept := putLocked(context, key, copy)
+    leave()
+    if (!kept) SSL_SESSION_free(copy)
+  }
+}
+
+/// Drop the sessions of a peer after a failure that forbids resuming them.
+pub fn forgetPeer(context: u64, key: &[32]u8) {
+  if (context == 0) return
+    unsafe {
+    enter()
+    p := findPeer(context, key)
+    if (p != nullptr) emptyPeer(p)
+      leave()
+  }
+}
+
+/// Release every cached context, session and private key.
+pub fn clear() {
+  unsafe {
+    enter()
+    for (i: usize = 0; i < MAX_CONTEXTS; i++) discard(&mut contexts[i])
+      leave()
+  }
+}
