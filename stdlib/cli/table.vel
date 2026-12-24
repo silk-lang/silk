@@ -1,0 +1,514 @@
+// A compile-time index of option names, and a scanner that walks a command line with it.
+//
+// `table` turns a list of names into a hash table during compilation. At run time an
+// argument costs one hash of its first and last eight bytes and, for names of up to
+// sixteen bytes, two word comparisons. The number of options does not matter.
+// Nothing here allocates: values are slices of the arguments.
+import std.collections.bytes { ByteBuf }
+import std.simd.swar { eqByteExact }
+test import std.testing { expectEqual, expectStrEqual, expectTrue }
+
+/// How an option receives its value.
+pub enum Takes {
+  /// `--trace`. The option has no value.
+  Nothing,
+  /// `--color` or `--color=never`. The value is optional.
+  Maybe,
+  /// `--root dir` or `--root=dir`.
+  Value,
+  /// `-target triple`. Only the next argument can hold the value.
+  Next,
+  /// `-std=c23`. The rest of the argument is the value. It may be empty.
+  Joined,
+  /// `-Idir` or `-I dir`.
+  JoinedOrNext,
+}
+
+/// One spelling of an option, with its dashes. Several names can share an `id`.
+pub struct Name<K> {
+  pub name: str,
+  pub id: K,
+  pub takes: Takes,
+}
+
+// `head` and `tail` hold the first and last eight bytes. A shorter name packs all
+// of its bytes into `head`. `next` links prefixes that share a second byte. The full
+// name starts at `text` in one string that all names share. A list of strings would
+// cost the dynamic loader a relocation for each name, at every start of the program.
+pub struct Key {
+  head: u64,
+  tail: u64,
+  len: u16,
+  text: u16,
+  next: u16,
+  takes: u8,
+}
+
+/// The part of a table that does not depend on the type of the ids.
+pub struct Index {
+  _keys: []const Key,
+  _text: str,
+  // Row numbers plus one. Zero marks an empty slot.
+  _slots: []const u16,
+  _prefixes: []const u16,
+  _shift: u32,
+}
+
+pub struct Table<K> {
+  _index: Index,
+  _ids: []const K,
+}
+
+pub struct TableBuilder<K> {
+  names: StaticVec<Name<K>>,
+}
+
+/// Where an argument matched: `row` counts from one, and zero means no match.
+/// `value` is the offset of a value inside the argument, or zero.
+pub struct Match {
+  pub row: u32,
+  pub value: u32,
+}
+
+// `Takes` as the keys store it. `Nothing` and `Maybe` never read the next argument.
+const MAYBE: u8 = 1
+const VALUE: u8 = 2
+const JOINED: u8 = 4
+static assert(@cast<u8>(@cast<u32>(Takes.Maybe)) == MAYBE && @cast<u8>(@cast<u32>(Takes.Value)) == VALUE
+  && @cast<u8>(@cast<u32>(Takes.Joined)) == JOINED)
+
+const PREFIX_BUCKETS: usize = 128
+const MAX_NAMES: usize = 4096
+
+const fn hashOf(head: u64, tail: u64, len: usize, shift: u32) -> usize {
+  var mixed = (head ^ ((tail << 23) | (tail >> 41))) + @cast<u64>(len)
+  return @cast<usize>((mixed * 0x9E3779B97F4A7C15u64) >> shift)
+}
+
+// The compile-time twins of the loads in `Index.row`.
+const fn staticLoad(s: str, from: usize, count: usize) -> u64 {
+  var bits: u64 = 0
+  var i: usize = 0
+  while (i < count) {
+    bits = bits | (@cast<u64>(s[from + i]) << @cast<u32>(i * 8))
+    i = i + 1
+  }
+  return bits
+}
+
+const fn staticHead(s: str) -> u64 {
+  if (s.len >= 8) { return staticLoad(s, 0, 8) }
+  if (s.len >= 4) { return staticLoad(s, 0, 4) | (staticLoad(s, s.len - 4, 4) << 32) }
+  if (s.len == 0) { return 0 }
+  return @cast<u64>(s[0]) | (@cast<u64>(s[s.len >> 1]) << 8) | (@cast<u64>(s[s.len - 1]) << 16)
+}
+
+const fn staticTail(s: str) -> u64 {
+  return (s.len >= 8) ? staticLoad(s, s.len - 8, 8) : 0u64
+}
+
+const fn isPrefix(takes: Takes) -> bool {
+  return takes == Takes.Joined || takes == Takes.JoinedOrNext
+}
+
+const fn bucketOf(name: str) -> usize {
+  return (name.len > 1) ? @cast<usize>(name[1] & 127) : 0usize
+}
+
+/// Collect names for `table`. Call `add` to append more.
+pub const fn names<K>(rows: []const Name<K>) -> TableBuilder<K> {
+  return add<K>({ .names = StaticVec<Name<K>>.new() }, rows)
+}
+
+pub const fn add<K>(b: TableBuilder<K>, rows: []const Name<K>) -> TableBuilder<K> {
+  var i: usize = 0
+  while (i < rows.len) {
+    b.names.push(rows[i])
+    i = i + 1
+  }
+  return b
+}
+
+/// Index the collected names at compile time. Repeated names are a compile error.
+pub const fn table<K>(b: TableBuilder<K>) -> Table<K> {
+  var names = b.names.freeze()
+  if (names.len > MAX_NAMES) { @compileError("std.cli.table: too many names") }
+  var log: u32 = 4
+  while ((1usize << log) < names.len * 4) { log = log + 1 }
+  var size = 1usize << log
+  var shift: u32 = 64 - log
+
+  var slots = StaticVec<u16>.new()
+  var i: usize = 0
+  while (i < size) {
+    slots.push(0)
+    i = i + 1
+  }
+  var prefixes = StaticVec<u16>.new()
+  i = 0
+  while (i < PREFIX_BUCKETS) {
+    prefixes.push(0)
+    i = i + 1
+  }
+
+  var keys = StaticVec<Key>.new()
+  var text = StaticStr.new()
+  var end: usize = 0
+  var ids = StaticVec<K>.new()
+  i = 0
+  while (i < names.len) {
+    var name = names[i].name
+    var head = staticHead(name)
+    var tail = staticTail(name)
+    var slot = hashOf(head, tail, name.len, shift)
+    while (slots.get(slot) != 0) {
+      if (names[@cast<usize>(slots.get(slot)) - 1].name == name) {
+        @compileError("std.cli.table: duplicate name")
+      }
+      slot = (slot + 1) & (size - 1)
+    }
+    slots.set(slot, @cast<u16>(i + 1))
+    keys.push({
+      .head = head, .tail = tail, .len = @cast<u16>(name.len), .text = @cast<u16>(end), .next = 0,
+      .takes = @cast<u8>(@cast<u32>(names[i].takes)),
+    })
+    text.pushStr(name)
+    end = end + name.len
+    if (end > 65535) { @compileError("std.cli.table: the names are too long") }
+    ids.push(names[i].id)
+    i = i + 1
+  }
+
+  // Keep each chain sorted by falling length, so that the longest prefix wins.
+  i = 0
+  while (i < names.len) {
+    if (isPrefix(names[i].takes)) {
+      var bucket = bucketOf(names[i].name)
+      var before: usize = 0
+      var at = @cast<usize>(prefixes.get(bucket))
+      while (at != 0 && names[at - 1].name.len >= names[i].name.len) {
+        before = at
+        at = @cast<usize>(keys.get(at - 1).next)
+      }
+      var key = keys.get(i)
+      key.next = @cast<u16>(at)
+      keys.set(i, key)
+      if (before == 0) {
+        prefixes.set(bucket, @cast<u16>(i + 1))
+      } else {
+        var previous = keys.get(before - 1)
+        previous.next = @cast<u16>(i + 1)
+        keys.set(before - 1, previous)
+      }
+    }
+    i = i + 1
+  }
+  return {
+    ._index = {
+      ._keys = keys.freeze(),
+      ._text = text.freeze(),
+      ._slots = slots.freeze(),
+      ._prefixes = prefixes.freeze(),
+      ._shift = shift,
+    },
+    ._ids = ids.freeze(),
+  }
+}
+
+// Supported targets are little endian. Callers check the bounds.
+inline fn load64(s: str, at: usize) -> u64 {
+  var bits: u64 = 0
+  unsafe { _ = @memcpy(@cast<*void>(&mut bits), @cast<*const void>(s.ptr + at), 8) }
+  return bits
+}
+
+inline fn load32(s: str, at: usize) -> u64 {
+  var bits: u32 = 0
+  unsafe { _ = @memcpy(@cast<*void>(&mut bits), @cast<*const void>(s.ptr + at), 4) }
+  return @cast<u64>(bits)
+}
+
+// Compare the bytes that `head` and `tail` leave out of a name longer than sixteen.
+fn sameMiddle(s: str, name: str) -> bool {
+  var at: usize = 8
+  while (at + 8 < s.len) {
+    if (load64(s, at) != load64(name, at)) { return false }
+    at = at + 8
+  }
+  return true
+}
+
+fn hasPrefix(s: str, prefix: str) -> bool {
+  var i: usize = 0
+  while (i < prefix.len) {
+    if (s[i] != prefix[i]) { return false }
+    i = i + 1
+  }
+  return true
+}
+
+/// The offset of the first `=`, or the length of `s`.
+fn findEquals(s: str) -> usize {
+  if (s.len < 8) {
+    var i: usize = 0
+    while (i < s.len && s[i] != '=') { i = i + 1 }
+    return i
+  }
+  var last = s.len - 8
+  var at: usize = 0
+  while (true) {
+    var hits = eqByteExact(load64(s, at), '=')
+    if (hits != 0) { return at + (@cast<usize>(@ctz(hits)) >> 3) }
+    if (at == last) { return s.len }
+    at = (at + 8 < last) ? at + 8 : last
+  }
+  return s.len
+}
+
+impl Index {
+  /// The name in `row`, which counts from one.
+  pub fn name(self: &Self, row: usize) -> str {
+    var key = &self._keys[row - 1]
+    var at = @cast<usize>(key.text)
+    return self._text[at..at + @cast<usize>(key.len)]
+  }
+
+  /// The row of `s` counted from one, or zero.
+  pub fn row(self: &Self, s: str) -> usize {
+    var head: u64 = 0
+    var tail: u64 = 0
+    if (s.len >= 8) {
+      head = load64(s, 0)
+      tail = load64(s, s.len - 8)
+    } else if (s.len >= 4) {
+      head = load32(s, 0) | (load32(s, s.len - 4) << 32)
+    } else if (s.len > 0) {
+      head = @cast<u64>(s[0]) | (@cast<u64>(s[s.len >> 1]) << 8) | (@cast<u64>(s[s.len - 1]) << 16)
+    }
+    var slot = hashOf(head, tail, s.len, self._shift)
+    if (s.len > 16) { return self.longRow(s, head, tail, slot) }
+    while (true) {
+      var row = @cast<usize>(self._slots[slot])
+      if (row == 0) { return 0 }
+      var key = &self._keys[row - 1]
+      if (key.head == head && key.tail == tail && @cast<usize>(key.len) == s.len) { return row }
+      slot = (slot + 1) & (self._slots.len - 1)
+    }
+    return 0
+  }
+
+  // A lookup that also compares the middle. Kept apart so that `row` stays a leaf.
+  [[gnu::noinline]]
+  fn longRow(self: &Self, s: str, head: u64, tail: u64, first: usize) -> usize {
+    var slot = first
+    while (true) {
+      var row = @cast<usize>(self._slots[slot])
+      if (row == 0) { return 0 }
+      var key = &self._keys[row - 1]
+      if (key.head == head && key.tail == tail && @cast<usize>(key.len) == s.len
+        && sameMiddle(s, self._text[@cast<usize>(key.text)..])) { return row }
+      slot = (slot + 1) & (self._slots.len - 1)
+    }
+    return 0
+  }
+
+  /// Match one argument: its full text, then `name=value`, then the longest prefix.
+  pub inline fn resolve(self: &Self, arg: str) -> Match {
+    var row = self.row(arg)
+    if (row == 0) { return self.resolveParts(arg) }
+    var joined = self._keys[row - 1].takes == JOINED
+    return { .row = @cast<u32>(row), .value = joined ? @cast<u32>(arg.len) : 0u32 }
+  }
+
+  /// Match an argument that is no name as a whole.
+  pub fn resolveParts(self: &Self, arg: str) -> Match {
+    var row: usize = 0
+    var cut = findEquals(arg)
+    if (cut < arg.len) {
+      row = self.row(arg[..cut])
+      if (row != 0) {
+        var takes = self._keys[row - 1].takes
+        if (takes == VALUE || takes == MAYBE) {
+          return { .row = @cast<u32>(row), .value = @cast<u32>(cut + 1) }
+        }
+      }
+    }
+    row = (arg.len > 1) ? @cast<usize>(self._prefixes[@cast<usize>(arg[1] & 127)]) : 0usize
+    while (row != 0) {
+      var key = &self._keys[row - 1]
+      if (@cast<usize>(key.len) < arg.len && hasPrefix(arg, self.name(row))) {
+        return { .row = @cast<u32>(row), .value = @cast<u32>(key.len) }
+      }
+      row = @cast<usize>(key.next)
+    }
+    return { .row = 0, .value = 0 }
+  }
+
+  /// Whether the option in `row` needs a value and `found` did not hold one.
+  pub inline fn needsNext(self: &Self, found: Match) -> bool {
+    if (found.value != 0) { return false }
+    var takes = self._keys[@cast<usize>(found.row) - 1].takes
+    return takes > MAYBE
+  }
+}
+
+impl<K> Table<K> {
+  /// The id of an exact name, such as a subcommand.
+  pub fn find(self: &Self, name: str) -> Option<K> {
+    var row = self._index.row(name)
+    if (row == 0) { return .None }
+    return .Some(self._ids[row - 1])
+  }
+
+  /// Match one argument that starts with a dash.
+  pub inline fn resolve(self: &Self, arg: str) -> Match {
+    return self._index.resolve(arg)
+  }
+
+  /// The id of a match. `found.row` must not be zero.
+  pub inline fn idAt(self: &Self, found: Match) -> K {
+    return self._ids[@cast<usize>(found.row) - 1]
+  }
+
+  /// Walk `args`, a slice of `str` or `ByteBuf`.
+  pub fn scan<'a, A>(self: &'a Self, args: &'a [A]) -> Scan<'a, K, A> {
+    return {
+      ._table = self, ._args = args, .at = 0, .raw = "", .value = "", .hasValue = false, ._plain = false, ._row = 0
+    }
+  }
+}
+
+pub enum Step<K> {
+  /// No arguments are left.
+  Done,
+  /// An argument that is no option. `raw` holds it. A lone `-` counts as one.
+  Word,
+  /// The first `--`. Every later argument is a `Word`.
+  Separator,
+  /// A known option. `raw` holds the argument and `value` its value.
+  Option(K),
+  /// The command line ended where this option needs a value.
+  Missing(K),
+  /// An argument in `raw` that starts with a dash and has no entry in the table.
+  Unknown,
+}
+
+pub struct Scan<'a, K, A> {
+  _table: &'a Table<K>,
+  _args: &'a [A],
+  /// Index of the next argument.
+  pub at: usize,
+  pub raw: str<'a>,
+  pub value: str<'a>,
+  pub hasValue: bool,
+  _plain: bool,
+  _row: u32,
+}
+
+/// Read one argument of either supported type.
+pub inline fn wordAt<'a, A>(args: &'a [A], at: usize) -> str<'a> {
+  static if (Type.same<A, ByteBuf>()) {
+    return args[at].asStr()
+  } else {
+    return args[at]
+  }
+}
+
+impl<'a, K, A> Scan<'a, K, A> {
+  pub fn next(self: &mut Self) -> Step<K> {
+    if (self.at >= self._args.len) { return .Done }
+    var raw = wordAt<A>(self._args, self.at)
+    self.at = self.at + 1
+    self.raw = raw
+    self.value = ""
+    self.hasValue = false
+    self._row = 0
+    if (self._plain || raw.len < 2 || raw[0] != '-') { return .Word }
+    if (raw.len == 2 && raw[1] == '-') {
+      self._plain = true
+      return .Separator
+    }
+    var index = &self._table._index
+    var found = index.resolve(raw)
+    self._row = found.row
+    if (found.row == 0) { return .Unknown }
+    var id = self._table._ids[@cast<usize>(found.row) - 1]
+    if (found.value != 0) {
+      self.value = raw[@cast<usize>(found.value)..]
+      self.hasValue = true
+    } else if (index.needsNext(found)) {
+      if (self.at >= self._args.len) { return .Missing(id) }
+      self.value = wordAt<A>(self._args, self.at)
+      self.hasValue = true
+      self.at = self.at + 1
+    }
+    return .Option(id)
+  }
+
+  /// The current option as the table spells it, without an attached value.
+  pub fn name(self: &Self) -> str<'a> {
+    if (self._row == 0) { return self.raw }
+    return self.raw[..@cast<usize>(self._table._index._keys[@cast<usize>(self._row) - 1].len)]
+  }
+
+  /// The arguments that have not been scanned.
+  pub fn rest(self: &Self) -> &'a [A] {
+    return self._args[self.at..]
+  }
+}
+
+const TEST_NAMES: [_]Name<u32> = {
+  { "-f", 1, .Joined },
+  { "-fno-", 2, .Joined },
+  { "-fno-lto", 3, .Nothing },
+  { "-I", 4, .JoinedOrNext },
+  { "--root", 5, .Value },
+  { "--color", 6, .Maybe },
+  { "-target", 7, .Next },
+  // The same length, first and last eight bytes.
+  { "--first-aaaa-shared", 8, .Nothing },
+  { "--first-bbbb-shared", 9, .Nothing },
+}
+const TEST_TABLE: Table<u32> = static { names<u32>(TEST_NAMES[..]) |> table() }
+
+test "std.cli.table resolves exact names, attached values and the longest prefix" {
+  // Each row holds one argument and the id, value and spelling that it must give.
+  struct Case { arg: str, id: u32, value: str, name: str }
+  const cases: [_]Case = {
+    { "-fno-lto", 3, "", "-fno-lto" },
+    { "-fno-ltox", 2, "ltox", "-fno-" },
+    { "-fn", 1, "n", "-f" },
+    { "-f", 1, "", "-f" },
+    { "-Idir", 4, "dir", "-I" },
+    { "--root=", 5, "", "--root" },
+    { "--root=a=b", 5, "a=b", "--root" },
+    { "--color", 6, "", "--color" },
+    { "--color=never", 6, "never", "--color" },
+    { "-target=x", 0, "", "-target=x" },
+    { "--rootx", 0, "", "--rootx" },
+    { "--first-aaaa-shared", 8, "", "--first-aaaa-shared" },
+    { "--first-bbbb-shared", 9, "", "--first-bbbb-shared" },
+    { "--first-cccc-shared", 0, "", "--first-cccc-shared" },
+  }
+  for (var i: usize = 0; i < cases[..].len; i++) {
+    var args: [1]str = { cases[i].arg }
+    var scan = TEST_TABLE.scan<str>(args[..])
+    const id = match scan.next() { .Option(found) => found, _ => 0u32 }
+    expectEqual(id, cases[i].id)
+    expectStrEqual(scan.value, cases[i].value)
+    expectStrEqual(scan.name(), cases[i].name)
+  }
+
+  // A value may look like an option. Everything after `--` is a word.
+  var line: [7]str = { "-I", "--", "-", "--", "--root", "x", "-I" }
+  var scan = TEST_TABLE.scan<str>(line[..])
+  expectTrue(match scan.next() { .Option(id) => id == 4, _ => false })
+  expectStrEqual(scan.value, "--")
+  expectTrue(match scan.next() { .Word => true, _ => false })
+  expectTrue(match scan.next() { .Separator => true, _ => false })
+  expectEqual(scan.rest().len, 3usize)
+  expectTrue(match scan.next() { .Word => true, _ => false })
+  var last = TEST_TABLE.scan<str>(line[6..])
+  expectTrue(match last.next() { .Missing(id) => id == 4, _ => false })
+  expectTrue(match last.next() { .Done => true, _ => false })
+}
