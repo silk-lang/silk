@@ -25,7 +25,7 @@ curl -fsSL https://releases.silklang.org/install.sh | sh
 curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --latest
 
 # A specific ID from releases.json
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 746-17da0d324bc9
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 856-85868f96e99b
 ```
 
 Add `$HOME/.vel/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.vel/versions`, and switches the `vel` symlink. Set `VEL_HOME` to change the install directory.
@@ -299,8 +299,6 @@ vel fmt path/to/file.vel
 vel fmt --check path/to/dir/
 vel fmt --stdin < input.vel
 ```
-
-Vel code written with `x := value` or a bare `x: Type = value` is rewritten to `var` and `const`.
 
 ### Language Server (`vel lsp`)
 
