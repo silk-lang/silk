@@ -34,7 +34,8 @@ impl ThreadId {
     }
 }
 
-static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+/// The main thread has the first one.
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(2);
 
 fn alloc_thread_id() -> ThreadId {
     let id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
@@ -156,12 +157,11 @@ pub fn current() -> Thread {
     if !ptr.is_null() {
         return unsafe { (*ptr).clone() };
     }
-    let name = if is_main_thread() {
-        Some(String::from("main"))
+    let t = if is_main_thread() {
+        Thread::new(ThreadId(1), Some(String::from("main")))
     } else {
-        None
+        Thread::new(alloc_thread_id(), None)
     };
-    let t = Thread::new(alloc_thread_id(), name);
     set_current_thread(t.clone());
     t
 }
