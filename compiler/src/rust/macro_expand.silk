@@ -91,6 +91,7 @@ import rust.ast {
 }
 import rust.cfg { CfgEnv, evalCfg, evalCfgAttr }
 import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
+import rust.inline_asm { AsmOperand, buildAsm }
 import rust.lexer as lexer
 import rust.metadata { CrateMetadata, DefKind, Namespace, NO_META_IDX }
 test import rust.metadata { DefMeta, DirEntry, MetaVis }
@@ -4652,13 +4653,6 @@ impl MacroNames {
   }
 }
 
-/// Recorded `asm!(...)` invocation payload for downstream lowering/codegen.
-pub owned struct ParsedAsmCall {
-  pub exprId: ExprId,
-  pub tokens: TokenStream,
-  pub span: Span,
-}
-
 /// Result summary from [`expandCrate`].
 pub struct MacroExpandStats {
   pub passes: u32,
@@ -4697,7 +4691,6 @@ pub owned struct MacroState {
   curRoot: Span,
   /// The file that the last `include!` read.
   includedFile: u32,
-  pub asmCalls: Vec<ParsedAsmCall>,
   /// The definitions of the crate's own `macro_rules!` items.
   pub registeredMacroItems: HashMap<ItemId, u32>,
   /// The definitions with `#[macro_export]` found so far. The crate root has them from the next
@@ -4782,7 +4775,6 @@ impl MacroState {
       .lastRoot = Span.empty(),
       .curRoot = Span.empty(),
       .includedFile = 0,
-      .asmCalls = Vec<ParsedAsmCall>.new(a),
       .registeredMacroItems = HashMap<ItemId, u32>.new(a),
       .exportedMacros = Vec<u32>.new(a),
       .names = MacroNames.new(a),
@@ -5888,6 +5880,18 @@ fn pushIdentNode(
   return tokens.pushLeaf(tidx)
 }
 
+fn pushKeywordNode(
+  tokens: &mut TokenArena,
+  hygiene: &mut HygieneTable,
+  kind: KeywordKind,
+  sym: SymbolId,
+  sp: Span,
+) -> Result<TtId, AllocError> {
+  const tidx = try tokens.pushToken(Token.keyword(kind, sym, sp))
+  _ = try hygiene.setTokenContext(tidx, ROOT_HYGIENE)
+  return tokens.pushLeaf(tidx)
+}
+
 fn pushPunctNode(
   tokens: &mut TokenArena,
   hygiene: &mut HygieneTable,
@@ -6747,6 +6751,215 @@ fn expandCfgSelect(
   return .Ok(.Some(chosen))
 }
 
+/// Appends the lines of the template `lit` to `out`.
+fn pushAsmTemplate(tokens: &TokenArena, stream: TokenStream, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  const nodes = tokens.streamNodes(stream)
+  if (nodes.len != 1) { return .Ok(false) }
+  const n = tokens.nodes.asSlice()[@cast<usize>(nodes[0])]
+  if (n.kind == TtKind.Delimited && n.delim == DelimKind.None) {
+    return pushAsmTemplate(tokens, TokenStream { .start = n.firstChild, .len = n.childCount }, out)
+  }
+  if (n.kind != TtKind.Leaf || n.tokenIndex == NO_TT) { return .Ok(false) }
+  const tok = tokens.tokens.asSlice()[@cast<usize>(n.tokenIndex)]
+  if (tok.kind != TokenKind.StrLit && tok.kind != TokenKind.RawStrLit) { return .Ok(false) }
+  if (!out.isEmpty()) { try out.push('\n') }
+  return out.pushBytes(tokens.dataSlice(tok.dataStart, tok.dataLen))
+}
+
+/// Turns `asm!` into a block that puts the inputs into slots, runs the instructions, and assigns
+/// the outputs from their slots.
+fn expandAsmToStream(
+  a: AllocRef,
+  state: &mut MacroState,
+  cfgEnv: &CfgEnv,
+  sm: &mut SourceMap,
+  tokens: &mut TokenArena,
+  ast: &mut AstArena,
+  interner: &mut IdentInterner,
+  diags: &mut DiagBag,
+  procHost: &mut ProcMacroHost,
+  scopeIdx: u32,
+  argsStream: TokenStream,
+  callSpan: Span,
+  depth: u32,
+) -> Result<Option<TokenStream>, AllocError> {
+  var parts = try splitTopLevelCommaStreams(a, tokens, argsStream)
+  var template = ByteBuf.new(a)
+  var operands = Vec<AsmOperand>.new(a)
+  // The place each operand writes to, empty for `_`.
+  var outputs = Vec<TokenStream>.new(a)
+  var inputs = Vec<TokenStream>.new(a)
+  var unsupported = ByteBuf.new(a)
+  var isAtt = false
+  var isNoReturn = false
+  var inTemplate = true
+  for (var pi: usize = 0; pi < parts.len(); pi++) {
+    var part = parts.asSlice()[pi]
+    if (part.len == 0u32) { continue }
+    if (inTemplate) {
+      const lit = try eagerExpandTokenStream(a, state, cfgEnv, sm, tokens, ast, interner, diags, procHost, scopeIdx, part, depth + 1)
+      if (try pushAsmTemplate(tokens, lit, &mut template)) { continue }
+      if (pi == 0) {
+        _ = try diags.emitError(DiagCode.MacroExpansionError, callSpan, "asm template must be a string literal")
+        return .Ok(.None)
+      }
+      inTemplate = false
+    }
+    var sl = try Vec<TtId>.fromSlice(a, tokens.streamNodes(part))
+    var at: usize = 0
+    var op = AsmOperand {
+      .place = ByteBuf.new(a), .isFixed = false, .name = ByteBuf.new(a), .hasIn = false, .hasOut = false
+    }
+    if (sl.len() > 2 && isLeafOf(tokens, sl.asSlice()[1], TokenKind.Eq)) {
+      const nameNode = tokens.nodes.asSlice()[@cast<usize>(sl.asSlice()[0])]
+      if (nameNode.kind == TtKind.Leaf) {
+        try op.name.pushBytes(interner.resolve(tokens.tokens.asSlice()[@cast<usize>(nameNode.tokenIndex)].sym))
+      }
+      at = 2
+    }
+    const kwNode = tokens.nodes.asSlice()[@cast<usize>(sl.asSlice()[at])]
+    var kw: str = ""
+    if (kwNode.kind == TtKind.Leaf && kwNode.tokenIndex != NO_TT) {
+      const kwTok = tokens.tokens.asSlice()[@cast<usize>(kwNode.tokenIndex)]
+      kw = (kwTok.sym != NO_SYMBOL) ? interner.resolve(kwTok.sym) : (kwTok.kind == TokenKind.KwIn) ? "in" : ""
+    }
+    const hasGroup = at + 1 < sl.len() && tokens.nodes.asSlice()[@cast<usize>(sl.asSlice()[at + 1])].kind == TtKind.Delimited
+    var group = TokenStream { .start = 0u32, .len = 0u32 }
+    if (hasGroup) {
+      const g = tokens.nodes.asSlice()[@cast<usize>(sl.asSlice()[at + 1])]
+      group = TokenStream { .start = g.firstChild, .len = g.childCount }
+    }
+    if (text.eq(kw, "options") && hasGroup) {
+      const os = tokens.streamNodes(group)
+      for (var oi: usize = 0; oi < os.len; oi++) {
+        const on = tokens.nodes.asSlice()[@cast<usize>(os[oi])]
+        if (on.kind != TtKind.Leaf || on.tokenIndex == NO_TT) { continue }
+        const sym = tokens.tokens.asSlice()[@cast<usize>(on.tokenIndex)].sym
+        if (sym == NO_SYMBOL) { continue }
+        const word = interner.resolve(sym)
+        if (text.eq(word, "att_syntax")) { isAtt = true }
+        if (text.eq(word, "noreturn")) { isNoReturn = true }
+      }
+      continue
+    }
+    if (text.eq(kw, "clobber_abi") && hasGroup) {
+      const names: [9]str = [9]str { "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11" }
+      for (var ci: usize = 0; ci < 9; ci++) {
+        try operands.push(AsmOperand {
+          .place = try ByteBuf.fromStr(a, names[ci]), .isFixed = true, .name = ByteBuf.new(a), .hasIn = false, .hasOut = false
+        })
+        try inputs.push(group)
+        try outputs.push(TokenStream { .start = 0u32, .len = 0u32 })
+      }
+      continue
+    }
+    const isBoth = text.eq(kw, "inout") || text.eq(kw, "inlateout")
+    op.hasIn = isBoth || text.eq(kw, "in")
+    op.hasOut = isBoth || text.eq(kw, "out") || text.eq(kw, "lateout")
+    if (!hasGroup || (!op.hasIn && !op.hasOut) || group.len == 0u32) {
+      if (unsupported.isEmpty()) {
+        try unsupported.pushStr("!the operand `")
+        try unsupported.pushBytes(kw)
+        try unsupported.push('`')
+      }
+      continue
+    }
+    const placeNode = tokens.nodes.asSlice()[@cast<usize>(tokens.streamNodes(group)[0])]
+    if (placeNode.kind == TtKind.Leaf && placeNode.tokenIndex != NO_TT) {
+      const pt = tokens.tokens.asSlice()[@cast<usize>(placeNode.tokenIndex)]
+      op.isFixed = pt.kind == TokenKind.StrLit || pt.kind == TokenKind.RawStrLit
+      try op.place.pushBytes(op.isFixed ? tokens.dataSlice(pt.dataStart, pt.dataLen) : interner.resolve(pt.sym))
+    }
+    var arrow = at + 2
+    while (arrow < sl.len() && !isLeafOf(tokens, sl.asSlice()[arrow], TokenKind.FatArrow)) { arrow += 1 }
+    const first = try tokens.makeStream(sl.asSlice()[at + 2..arrow])
+    const second = (arrow < sl.len()) ? try tokens.makeStream(sl.asSlice()[arrow + 1..sl.len()]) : first
+    var target = isBoth ? second : first
+    if (target.len == 1u32 && isLeafOf(tokens, tokens.streamNodes(target)[0], TokenKind.Underscore)) {
+      target = TokenStream { .start = 0u32, .len = 0u32 }
+    }
+    if (target.len == 0u32) { op.hasOut = false }
+    try inputs.push(first)
+    try outputs.push(target)
+    try operands.push(op)
+  }
+
+  const built = unsupported.isEmpty() ? try buildAsm(a, operands.asSlice(), template.asBytes(), isAtt) : unsupported
+  const slotsSym = try interner.internStr("__asm_slots")
+  var slotNodes = Vec<TtId>.new(a)
+  for (var i: usize = 0; i < operands.len(); i++) {
+    if (operands.asSlice()[i].hasIn) {
+      var inSegs: [3]str = { "core", "intrinsics", "asm_in" }
+      _ = try pushGlobalPathNodes(tokens, &mut state.hygiene, interner, inSegs[0..3], callSpan, &mut slotNodes)
+      const value = try Vec<TtId>.fromSlice(a, tokens.streamNodes(inputs.asSlice()[i]))
+      try slotNodes.push(try tokens.pushGroup(DelimKind.Paren, NO_TT, NO_TT, value.asSlice(), callSpan))
+    } else {
+      try slotNodes.push(try pushIntLitNode(a, tokens, &mut state.hygiene, 0u64, NO_SYMBOL, callSpan))
+    }
+    try slotNodes.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Comma, callSpan))
+  }
+  // `let mut __asm_slots: [u64; N] = [..];`
+  var out = Vec<TtId>.new(a)
+  try out.push(try pushKeywordNode(tokens, &mut state.hygiene, KeywordKind.KwLet, interner.wk.kwLet, callSpan))
+  try out.push(try pushKeywordNode(tokens, &mut state.hygiene, KeywordKind.KwMut, interner.wk.kwMut, callSpan))
+  try out.push(try pushIdentNode(tokens, &mut state.hygiene, slotsSym, callSpan))
+  try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Colon, callSpan))
+  const u64Sym = try interner.internStr("u64")
+  var tyNodes: [3]TtId = {
+    try pushIdentNode(tokens, &mut state.hygiene, u64Sym, callSpan),
+    try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Semi, callSpan),
+    try pushIntLitNode(a, tokens, &mut state.hygiene, @cast<u64>(operands.len()), NO_SYMBOL, callSpan)
+  }
+  try out.push(try tokens.pushGroup(DelimKind.Bracket, NO_TT, NO_TT, tyNodes[0..3], callSpan))
+  try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Eq, callSpan))
+  try out.push(try tokens.pushGroup(DelimKind.Bracket, NO_TT, NO_TT, slotNodes.asSlice(), callSpan))
+  try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Semi, callSpan))
+  // `inline_asm("..", &raw mut __asm_slots as *mut u64);`
+  var asmSegs: [3]str = { "core", "intrinsics", "inline_asm" }
+  _ = try pushGlobalPathNodes(tokens, &mut state.hygiene, interner, asmSegs[0..3], callSpan, &mut out)
+  var args: [10]TtId = {
+    try pushStrLitNode(tokens, &mut state.hygiene, built.asBytes(), callSpan),
+    try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Comma, callSpan),
+    try pushPunctNode(tokens, &mut state.hygiene, TokenKind.And, callSpan),
+    try pushIdentNode(tokens, &mut state.hygiene, interner.wk.kwRaw, callSpan),
+    try pushKeywordNode(tokens, &mut state.hygiene, KeywordKind.KwMut, interner.wk.kwMut, callSpan),
+    try pushIdentNode(tokens, &mut state.hygiene, slotsSym, callSpan),
+    try pushKeywordNode(tokens, &mut state.hygiene, KeywordKind.KwAs, interner.wk.kwAs, callSpan),
+    try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Star, callSpan),
+    try pushKeywordNode(tokens, &mut state.hygiene, KeywordKind.KwMut, interner.wk.kwMut, callSpan),
+    try pushIdentNode(tokens, &mut state.hygiene, u64Sym, callSpan)
+  }
+  try out.push(try tokens.pushGroup(DelimKind.Paren, NO_TT, NO_TT, args[0..10], callSpan))
+  if (!isNoReturn) {
+    try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Semi, callSpan))
+  }
+  for (var i: usize = 0; i < operands.len(); i++) {
+    if (!operands.asSlice()[i].hasOut) { continue }
+    try out.pushSlice(tokens.streamNodes(outputs.asSlice()[i]))
+    try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Eq, callSpan))
+    var outSegs: [3]str = { "core", "intrinsics", "asm_out" }
+    _ = try pushGlobalPathNodes(tokens, &mut state.hygiene, interner, outSegs[0..3], callSpan, &mut out)
+    var index: [1]TtId = {
+      try pushIntLitNode(a, tokens, &mut state.hygiene, @cast<u64>(i), NO_SYMBOL, callSpan)
+    }
+    var slot: [2]TtId = {
+      try pushIdentNode(tokens, &mut state.hygiene, slotsSym, callSpan),
+      try tokens.pushGroup(DelimKind.Bracket, NO_TT, NO_TT, index[0..1], callSpan)
+    }
+    try out.push(try tokens.pushGroup(DelimKind.Paren, NO_TT, NO_TT, slot[0..2], callSpan))
+    try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Semi, callSpan))
+  }
+  if (isNoReturn) {
+    try out.push(try pushPunctNode(tokens, &mut state.hygiene, TokenKind.Semi, callSpan))
+    var endSegs: [3]str = { "core", "intrinsics", "unreachable" }
+    _ = try pushGlobalPathNodes(tokens, &mut state.hygiene, interner, endSegs[0..3], callSpan, &mut out)
+    var none: [0]TtId = {}
+    try out.push(try tokens.pushGroup(DelimKind.Paren, NO_TT, NO_TT, none[0..0], callSpan))
+  }
+  var whole: [1]TtId = { try tokens.pushGroup(DelimKind.Brace, NO_TT, NO_TT, out.asSlice(), callSpan) }
+  return .Ok(.Some(try tokens.makeStream(whole[0..1])))
+}
+
 /// Expands any built-in macro invocation into an output `TokenStream`.
 pub fn expandBuiltinMacroToStream(
   a: AllocRef,
@@ -7604,8 +7817,11 @@ pub fn expandBuiltinMacroToStream(
     return .Ok(.Some(try tokens.makeStream(out.asSlice())))
   }
 
-  if (kind == BuiltinMacroKind.BmAsm || kind == BuiltinMacroKind.BmGlobalAsm) {
-    // Handled directly at AST node level (`ItemKind.GlobalAsm` / `MacroState.asmCalls`)
+  if (kind == BuiltinMacroKind.BmAsm) {
+    return expandAsmToStream(a, state, cfgEnv, sm, tokens, ast, interner, diags, procHost, scopeIdx, argsStream, callSpan, depth)
+  }
+  if (kind == BuiltinMacroKind.BmGlobalAsm) {
+    // `ItemKind.GlobalAsm` takes the arguments.
     return .Ok(.Some(argsStream))
   }
 
@@ -8338,19 +8554,6 @@ fn stripCfgInExpr(
       const expOpt = try expandMacroCallToStream(a, state, cfgEnv, sm, tokens, ast, interner, diags, procHost, scopeIdx, macId)
       match expOpt {
         .Some(mo) => {
-          if (mo.hasBuiltin && mo.builtin == BuiltinMacroKind.BmAsm) {
-            try state.asmCalls.push(ParsedAsmCall { .exprId = exprId, .tokens = mo.stream, .span = macSpan })
-            var emptyStmts: [0]StmtId = {}
-            const emptyStmtsRange = try ast.pushStmtList(emptyStmts[0..0])
-            ast.exprs.asMutSlice()[@cast<usize>(exprId)].kind = ExprKind.Block {
-              .label = NO_SYMBOL,
-              .stmts = emptyStmtsRange,
-              .tail = NO_ID,
-              .safety = Safety.Unsafe,
-            }
-            state.changed = true
-            return .Ok(true)
-          }
           const flat = try prepareFlatTokensForParse(a, state, tokens, interner, mo.stream, macSpan.shrinkToHi())
           const newExpr = try parseStreamToExpr(a, flat.tokens.asSlice(), tokens, ast, interner, diags, state.edition, macSpan)
           if (newExpr != NO_ID && @cast<usize>(newExpr) < ast.exprs.len()) {
@@ -9079,21 +9282,6 @@ fn expandMacroCallIntoStmts(
   const expOpt = try expandMacroCallToStream(a, state, cfgEnv, sm, tokens, ast, interner, diags, procHost, scopeIdx, macId)
   match expOpt {
     .Some(mo) => {
-      if (mo.hasBuiltin && mo.builtin == BuiltinMacroKind.BmAsm) {
-        var emptyStmts: [0]StmtId = {}
-        const emptyStmtsRange = try ast.pushStmtList(emptyStmts[0..0])
-        const blkId = try ast.allocExpr(ExprNode {
-          .kind = ExprKind.Block {
-            .label = NO_SYMBOL, .stmts = emptyStmtsRange, .tail = NO_ID, .safety = Safety.Unsafe
-          },
-          .attrs = IdRange.empty(),
-          .span = macSpan,
-        })
-        try state.asmCalls.push(ParsedAsmCall { .exprId = blkId, .tokens = mo.stream, .span = macSpan })
-        try out.push(try ast.allocStmt(StmtNode { .kind = StmtKind.Semi(blkId), .span = macSpan }))
-        state.changed = true
-        return .Ok(true)
-      }
       const flat = try prepareFlatTokensForParse(a, state, tokens, interner, mo.stream, macSpan.shrinkToHi())
       const newStmts = try parseStreamToStmts(a, flat.tokens.asSlice(), tokens, ast, interner, diags, state.edition)
       // Expand any newly produced Item statements (like `macro_rules!`) immediately in this scope!
