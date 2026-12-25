@@ -131,6 +131,8 @@ enum {
 #define PAGE 4096ul
 #define HUGE_PAGE (2ul << 20)
 #define GROWTH (64ul << 20)
+#define ORDINARY (2ul << 20)  /* so much of the heap comes before its first huge page */
+#define FILL (256ul << 10)
 #define MAP_LIMIT (32ul << 20)
 #define LISTS 192
 
@@ -150,6 +152,8 @@ static Chunk *top;
 static u64 topSize;
 static u8 *heapEnd;    /* the end of the main heap */
 static u8 *heapFresh;  /* memory from here on has never been written */
+static u64 ordinaryEnd; /* the first huge page */
+static u64 filled;      /* ordinary pages up to here were asked for */
 
 #define SIZE(c) ((c)->head & ~(u64)FLAGS)
 #define AT(c, offset) ((Chunk *)((u8 *)(c) + (offset)))
@@ -255,7 +259,7 @@ static void flushSmall(void) {
 
 /* Ask for huge pages. They save most of the kernel's work for a page at its first touch. */
 static void useHugePages(u64 from, u64 to) {
-  if (!__silk_rt_ordinary_pages) { __silk_rt_syscall((i64)from, (i64)(to - from), 14, 0, 0, 0, SYS_madvise); }
+  if (from < to && !__silk_rt_ordinary_pages) { __silk_rt_syscall((i64)from, (i64)(to - from), 14, 0, 0, 0, SYS_madvise); }
 }
 
 static i64 map(u64 size) {
@@ -269,9 +273,10 @@ static int extendBy(u64 size, u64 more) {
   u64 end;
   if (heapEnd == NULL) {
     /* The kernel maps a page for each first touch, which can cost more than the work done in the
-       page. Let the heap past its first 260 KiB use huge pages, and start it just before one.
-       Memory is still only taken when touched, so a small program stays small. */
-    const u64 lead = 260ul << 10;
+       page. Huge pages save that, and make random access faster. But each is cleared as a whole and
+       stays in memory, however little of it is used, which small programs notice more. So only a
+       heap that has grown past its first 2 MiB gets them. */
+    const u64 lead = ORDINARY + PAGE;
     u64 huge;
     at = (u64)__silk_rt_syscall(0, 0, 0, 0, 0, 0, SYS_brk);
     huge = (at + lead + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
@@ -281,6 +286,7 @@ static int extendBy(u64 size, u64 more) {
       useHugePages(huge, end);
       heapEnd = (u8 *)end;
       heapFresh = (u8 *)at;
+      ordinaryEnd = huge;
       top = (Chunk *)(at + 8);
       topSize = end - at - 16;
       return 1;
@@ -288,7 +294,7 @@ static int extendBy(u64 size, u64 more) {
   } else if ((u8 *)top + topSize + 8 == heapEnd) {
     end = ((u64)heapEnd + wanted + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
     if ((u64)__silk_rt_syscall((i64)end, 0, 0, 0, 0, 0, SYS_brk) == end) {
-      useHugePages((u64)heapEnd, end);
+      useHugePages((u64)heapEnd > ordinaryEnd ? (u64)heapEnd : ordinaryEnd, end);
       topSize += end - (u64)heapEnd;
       heapEnd = (u8 *)end;
       return 1;
@@ -331,6 +337,22 @@ static Chunk *fromTop(u64 size) {
   c->head = size | USED | BEFORE;
   if ((u8 *)top > heapFresh) { heapFresh = (u8 *)top; }
   return c;
+}
+
+/* The same for a chunk that is soon written as a whole. Before the huge pages, ask for the pages of
+   several such chunks at once, which costs much less than a fault for each: as many as the heap has
+   already, up to a limit. Old kernels refuse, and then the pages come with the faults. */
+static Chunk *filledFromTop(u64 size) {
+  const u64 at = (u64)top;
+  const u64 limit = (u64)heapEnd < ordinaryEnd ? (u64)heapEnd : ordinaryEnd;
+  if (at + size > filled && at + size < limit) {
+    const u64 from = (at > filled ? at : filled) & ~(PAGE - 1);
+    const u64 used = at + size - (ordinaryEnd - ORDINARY - PAGE);
+    const u64 to = (at + size + (used < FILL ? used : FILL) + PAGE - 1) & ~(PAGE - 1);
+    filled = to < limit ? to : limit;
+    __silk_rt_syscall((i64)from, (i64)(filled - from), 23, 0, 0, 0, SYS_madvise);
+  }
+  return fromTop(size);
 }
 
 /* The same for a large block. A loop that reads one array and writes another is slow when both are at
@@ -417,7 +439,10 @@ static void *largeChunk(u64 size) {
     flushSmall();
     c = fromLists(size);
   }
-  if (c == NULL) { c = size < 32 * PAGE ? fromTop(size) : shadedFromTop(size); }
+  if (c == NULL) {
+    /* A program may use little of a larger buffer. */
+    c = size <= 8 * PAGE ? filledFromTop(size) : size < 32 * PAGE ? fromTop(size) : shadedFromTop(size);
+  }
   return c != NULL ? DATA(c) : NULL;
 }
 
@@ -454,7 +479,7 @@ static Chunk *toCut(u64 size) {
     if (c == NULL) { c = fromPieces(size + LEAST); }
   }
   if (c == NULL) { c = fromLists(size); }
-  return c != NULL ? c : fromTop(CUT_SIZE);
+  return c != NULL ? c : filledFromTop(CUT_SIZE);
 }
 
 static void *smallChunk(u64 size) {
