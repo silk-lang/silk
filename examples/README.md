@@ -102,7 +102,7 @@ Multi-module showcase of `silk`'s fast NLL borrow checker:
 ### 10. [`drop_and_closures/`](drop_and_closures/main.silk) (`guards.silk`, `main.silk`) (`B3`–`B4`, `std.mem.*`)
 Multi-module showcase of deterministic `Drop` elaboration and allocator-backed escaping closures & effects:
 - `impl Drop for ScopeGuard` verifying exact LIFO destruction order across nested blocks, early `return`, `try`, `fail`, and conditional-move dynamic drop flags (`guards.silk`, `main.silk`)
-- Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`), escaping effect combinators (`Effect.alloc` / `HeapEffect`), and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
+- Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`) and effect combinators (`Effect.alloc` / `HeapEffect`), which free their memory when they are dropped, and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
 
 ```sh
 ./build/release/silk --root examples/drop_and_closures --cache-dir /tmp/silk-drop-cache -O2 -o /tmp/silk-drop examples/drop_and_closures/main.silk && /tmp/silk-drop
