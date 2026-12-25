@@ -1,0 +1,283 @@
+//! The compiler's own memory (`driver.heap`): blocks of a few sizes, kept by each thread for itself.
+//!
+//! A build makes a few hundred thousand small blocks and frees nearly all of them soon after. The
+//! system's allocator looks for the best place for each one, joins freed neighbours and finds out
+//! what size a block was. Here every caller tells the size again when it frees, so a freed block
+//! goes on a list for its size, and the next block of that size comes from there. A thread that
+//! frees a block of another one keeps it. Large blocks still come from the system.
+//!
+//! Memory never goes back to the system. When a thread ends, the next one to start takes over what
+//! it kept.
+import std.mem.allocator { Allocator, SyncAllocRef }
+import std.mem.layout { AllocError, Layout }
+import std.mem.system { SystemAllocator }
+import std.sync.locks { RawMutex }
+test import std.collections.vec { Vec }
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectEqual, expectOk, expectTrue }
+test import std.thread as thread
+
+/// Larger blocks come from the system.
+const LARGEST: usize = 32768
+/// Sizes up to this are 16 bytes apart. Above it each doubling has four steps.
+const EVEN: usize = 1024
+const CLASSES: usize = 84
+/// A thread takes memory from the system in pieces of this size, the first ones smaller.
+const PIECE: usize = 1024 * 1024
+const FIRST_PIECE: usize = 128 * 1024
+
+static if (Target.os == TargetOs.Darwin) {
+  type ThreadKey = usize
+} else {
+  type ThreadKey = u32
+}
+
+static if (Target.os != TargetOs.Windows) {
+  extern fn pthread_key_create(key: *ThreadKey, atEnd: *fn(*void) -> void) -> i32
+  extern fn pthread_setspecific(key: ThreadKey, value: *const void) -> i32
+}
+
+struct Block { next: *Block }
+
+// What one thread keeps.
+struct Kept {
+  next: *Kept,
+  // The rest of the last piece.
+  at: usize,
+  end: usize,
+  piece: usize,
+  free: [84]*Block,
+}
+
+static _Thread_local _own: *Kept = nullptr
+// The lock for the ones below, a RawMutex.
+static _lockState: u32 = 0
+// A key whose only use is that its owner hears of a thread's end.
+static _key: ThreadKey = 0
+static _keyed: bool = false
+// What ended threads kept.
+static _idle: *Kept = nullptr
+
+/// Hands out blocks of the calling thread. All instances share the same memory.
+pub struct Heap { _reserved: u8 }
+
+unsafe impl Send for Heap {}
+unsafe impl Sync for Heap {}
+
+fn classOf(size: usize) -> usize {
+  if (size <= EVEN) { return (size - 1) >> 4 }
+  // 1025..1280 is the first class above EVEN.
+  const last = size - 1
+  const top = 63usize - @cast<usize>(@clz(@cast<u64>(last)))
+  return 64 + (top - 10) * 4 + ((last >> (top - 2)) & 3)
+}
+
+fn classSize(class: usize) -> usize {
+  if (class < 64) { return (class + 1) << 4 }
+  const step = class - 64
+  const top = 10 + step / 4
+  return (1usize << top) + ((step % 4 + 1) << (top - 2))
+}
+
+fn ours(layout: Layout) -> bool {
+  return layout.size - 1 < LARGEST && layout.align <= 16 && layout.align != 0
+}
+
+fn lock() -> &'static RawMutex {
+  return unsafe { &*@cast<*const RawMutex>(&_lockState) }
+}
+
+fn keepIdle(value: *void) {
+  unsafe {
+    const kept = @cast<*Kept>(value)
+    _own = nullptr
+    lock().lock()
+    (*kept).next = _idle
+    _idle = kept
+    lock().unlock()
+  }
+}
+
+[[gnu::noinline]]
+fn startThread() -> *Kept {
+  unsafe {
+    lock().lock()
+    static if (Target.os != TargetOs.Windows) {
+      if (!_keyed) { _keyed = pthread_key_create(&mut _key, keepIdle) == 0 }
+    }
+    var kept = _idle
+    if (kept != nullptr) { _idle = (*kept).next }
+    lock().unlock()
+    if (kept == nullptr) {
+      var system = SystemAllocator.new()
+      match system.syncAllocRef().allocZeroed({ .size = Type.sizeOf<Kept>(), .align = Type.alignOf<Kept>() }) {
+        .Ok(fresh) => { kept = @cast<*Kept>(fresh) },
+        .Err(_) => { return nullptr },
+      }
+    }
+    // Without the key, what the thread kept is only lost when it ends.
+    static if (Target.os != TargetOs.Windows) {
+      if (_keyed) { _ = pthread_setspecific(_key, @cast<*const void>(kept)) }
+    }
+    _own = kept
+    return kept
+  }
+}
+
+fn ownKept() -> *Kept {
+  const kept = unsafe { _own }
+  return kept != nullptr ? kept : startThread()
+}
+
+// A new block of `size` bytes from the current piece or the next one.
+[[gnu::noinline]]
+unsafe fn cut(kept: *Kept, size: usize) -> *void {
+  if ((*kept).end - (*kept).at < size) {
+    const want = (*kept).piece == 0 ? FIRST_PIECE : (*kept).piece
+    var system = SystemAllocator.new()
+    match system.syncAllocRef().alloc({ .size = want, .align = 16 }) {
+      .Ok(piece) => {
+        (*kept).at = @cast<usize>(piece)
+        (*kept).end = (*kept).at + want
+        (*kept).piece = want < PIECE ? want * 2 : PIECE
+      },
+      .Err(_) => { return nullptr },
+    }
+  }
+  const block = (*kept).at
+  (*kept).at = block + size
+  return @cast<*void>(block)
+}
+
+unsafe fn take(size: usize) -> *void {
+  const kept = ownKept()
+  if (kept == nullptr) { return nullptr }
+  const class = classOf(size)
+  const block = (*kept).free[class]
+  if (block == nullptr) { return cut(kept, classSize(class)) }
+  (*kept).free[class] = (*block).next
+  return @cast<*void>(block)
+}
+
+unsafe fn give(ptr: *void, size: usize) {
+  const kept = ownKept()
+  // Without a place to keep it, the block is lost until the process ends.
+  if (kept == nullptr) { return }
+  const class = classOf(size)
+  const block = @cast<*Block>(ptr)
+  (*block).next = (*kept).free[class]
+  (*kept).free[class] = block
+}
+
+impl Heap {
+  pub fn new() -> Self { return { ._reserved = 0 } }
+
+  pub fn syncAllocRef(self: &Self) -> SyncAllocRef {
+    return unsafe {
+      var raw = @cast<*Heap>(self)
+      SyncAllocRef.from(&mut *raw)
+    }
+  }
+}
+
+impl Allocator for Heap {
+  fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    if (ours(layout)) {
+      const block = unsafe { take(layout.size) }
+      return block == nullptr ? .Err(.OutOfMemory) : .Ok(block)
+    }
+    var system = SystemAllocator.new()
+    return system.syncAllocRef().alloc(layout)
+  }
+
+  fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    if (ours(layout)) {
+      const block = unsafe { take(layout.size) }
+      if (block == nullptr) { return .Err(.OutOfMemory) }
+      unsafe { _ = @memset(block, 0, layout.size) }
+      return .Ok(block)
+    }
+    var system = SystemAllocator.new()
+    return system.syncAllocRef().allocZeroed(layout)
+  }
+
+  unsafe fn realloc(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+    const was = ours(oldLayout)
+    const is = ours(newLayout)
+    if (was && is && classOf(oldLayout.size) == classOf(newLayout.size)) { return .Ok(ptr) }
+    var system = SystemAllocator.new()
+    if (!was && !is) { return system.syncAllocRef().realloc(ptr, oldLayout, newLayout) }
+    if (newLayout.size == 0) {
+      self.free(ptr, oldLayout)
+      return .Ok(@cast<*void>(newLayout.align))
+    }
+    const next = try self.alloc(newLayout)
+    if (oldLayout.size == 0 || ptr == nullptr) { return .Ok(next) }
+    _ = @memcpy(next, ptr, oldLayout.size < newLayout.size ? oldLayout.size : newLayout.size)
+    self.free(ptr, oldLayout)
+    return .Ok(next)
+  }
+
+  unsafe fn resizeInPlace(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+    // The new layout is the one the block is freed with.
+    const was = ours(oldLayout)
+    if (was != ours(newLayout)) { return false }
+    if (was) { return classOf(oldLayout.size) == classOf(newLayout.size) }
+    var system = SystemAllocator.new()
+    return system.syncAllocRef().resizeInPlace(ptr, oldLayout, newLayout)
+  }
+
+  unsafe fn free(self: &mut Self, ptr: *void, layout: Layout) {
+    if (ptr == nullptr || layout.size == 0) { return }
+    if (ours(layout)) {
+      give(ptr, layout.size)
+    } else {
+      var system = SystemAllocator.new()
+      system.syncAllocRef().free(ptr, layout)
+    }
+  }
+}
+
+test "every size gets the smallest class that holds it" {
+  expectEqual(classOf(LARGEST), CLASSES - 1)
+  expectEqual(classSize(CLASSES - 1), LARGEST)
+  for (var size: usize = 1; size <= LARGEST; size++) {
+    const class = classOf(size)
+    expectTrue(classSize(class) >= size)
+    if (class > 0) { expectTrue(classSize(class - 1) < size) }
+  }
+}
+
+test "blocks keep their contents as they grow and are used again" {
+  var heap = Heap.new()
+  const a = heap.syncAllocRef().asAllocRef()
+  var first = expectOk(a.alloc({ .size = 24, .align = 8 }))
+  unsafe { a.free(first, { .size = 24, .align = 8 }) }
+  var again = expectOk(a.alloc({ .size = 32, .align = 16 }))
+  expectTrue(first == again)
+  unsafe { a.free(again, { .size = 32, .align = 16 }) }
+  var list = Vec<u32>.new(a)
+  for (var i = 0u32; i < 40000; i++) { _ = expectOk(list.push(i)) }
+  for (var i = 0u32; i < 40000; i++) { expectEqual(list.asSlice()[@cast<usize>(i)], i) }
+  var zeroed = expectOk(Vec<u32>.zeroed(a, 8))
+  for (var i: usize = 0; i < 8; i++) { expectEqual(zeroed.asSlice()[i], 0u32) }
+}
+
+static if (Build.isTest) {
+  fn fillList(count: usize) -> Vec<usize> {
+    var heap = Heap.new()
+    var list = Vec<usize>.new(heap.syncAllocRef().asAllocRef())
+    for (var i: usize = 0; i < count; i++) { _ = expectOk(list.push(i)) }
+    return list
+  }
+}
+
+test "a block can be freed by another thread" {
+  var system = SystemAllocator.new()
+  for (var round: usize = 0; round < 8; round++) {
+    var handle = expectOk(thread.spawnWith<usize, Vec<usize>>(system.syncAllocRef(), 1000 + round, &fillList))
+    var list = expectOk(handle.join())
+    expectEqual(list.len(), 1000 + round)
+    expectEqual(list.asSlice()[999], 999usize)
+  }
+}
