@@ -309,7 +309,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 
 `--root`, `--stdlib`, `--cfg` and `--cache-dir` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. A proof holds for one target platform, because the size and layout of types depend on it. In a project, `--target <name>` selects a target from `tasks.silk`, and its `targetTriple` applies. With a file, `--target <triple>` names the platform. Without it that is the host.
 
-The budget counts work, not time, so a slow machine decides the same contracts as a fast one.
+The budget counts work, not time, so a slow machine decides the same contracts as a fast one. What comes before the solver is bounded in the same way: a contract whose code takes too many steps to follow is `unknown` because "there are too many paths", which a larger budget does not change. Each of these limits is reported once for a contract, with the number of other checks that it leaves open.
 
 ## Caching
 
