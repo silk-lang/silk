@@ -1,0 +1,469 @@
+//! Finding and loading the crates that a compilation depends on: `--extern` crates, crates that
+//! `extern crate` items name and `-L` directories hold, and everything those were built with
+//! (`rust.crate_loader`).
+import rust.metadata as meta
+import rust.metadata { CrateDep, CrateMetadata, NO_CRATE_MAP }
+import rust.mono as mono
+import rust.options { RustOptions, SearchPathKind }
+import rust.proc_macro { ProcMacroHost }
+import rust.span { IdentInterner, SymbolId }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.path as path_mod
+import std.text as text
+
+pub const VRLIB_MIR_NAME: str = "lib.vrmir"
+
+/// The file name endings of a compiled crate, in the order in which rustc prefers them.
+const LIBRARY_ENDING_COUNT: usize = 4
+const LIBRARY_ENDINGS: [LIBRARY_ENDING_COUNT]str = { ".rlib", ".rmeta", ".vrlib", ".vrmeta" }
+
+/// One loaded crate. Its crate number is its position in [`ExternCrates`] plus one.
+pub owned struct LoadedCrate {
+  /// The name that source code knows the crate by. A crate that only other crates name has one that
+  /// no identifier can spell.
+  pub name: SymbolId,
+  pub archive: ByteBuf,
+  pub meta: Option<CrateMetadata>,
+  pub mir: Option<mono.VrmirBytes>,
+  /// `crateMap[k]` is the number here of crate `k` in this crate's own numbering; `0` for itself.
+  pub crateMap: Vec<u32>,
+  crateName: SymbolId,
+  svh: ContentHash,
+  apiHash: ContentHash,
+}
+
+/// The crates of one compilation, dependencies before the crates that use them.
+pub owned struct ExternCrates {
+  _alloc: AllocRef,
+  workingDir: ByteBuf,
+  pub list: Vec<LoadedCrate>,
+  /// Where the built standard library is, once it has been needed.
+  pub sysrootDir: Option<ByteBuf>,
+}
+
+/// What loading a crate gave.
+pub enum LoadOutcome {
+  /// The crate has this number.
+  Loaded(u32),
+  /// It is a library of procedural macros, now known to the macro host.
+  ProcMacros,
+  /// It cannot be loaded, and the reason has been reported.
+  Failed,
+}
+
+pub fn extractArMemberBytes<'a>(bytes: &'a [u8], memberName: &[u8]) -> Option<&'a [u8]> {
+  if (bytes.len < 8usize || !text.eq(bytes[0..8], "!<arch>\n")) {
+    return .None
+  }
+  var extNames: &[u8] = ""
+  var pos: usize = 8usize
+  while (pos + 60usize <= bytes.len) {
+    if (bytes[pos + 58usize] != '`' || bytes[pos + 59usize] != '\n') {
+      return .None
+    }
+    const rawName = bytes[pos..(pos + 16usize)]
+    var szEnd = 10usize
+    const szField = bytes[(pos + 48usize)..(pos + 58usize)]
+    while (szEnd > 0usize && (szField[szEnd - 1usize] == ' ' || szField[szEnd - 1usize] == 0u8)) {
+      szEnd -= 1usize
+    }
+    const sz = match text.parseUsize(szField[0..szEnd]) {
+      .Some(v) => v,
+      .None => { return .None },
+    }
+    const payloadPos = pos + 60usize
+    if (payloadPos > bytes.len || bytes.len - payloadPos < sz) {
+      return .None
+    }
+    const payload = bytes[payloadPos..(payloadPos + sz)]
+    if (rawName[0] == '/' && rawName[1] == '/' && rawName[2] == ' ') {
+      extNames = payload
+    } else if (rawName[0] == '/' && rawName[1] == ' ') {
+      // symbol table
+    } else {
+      var nmSlice: &[u8] = ""
+      if (rawName[0] == '/' && rawName[1] >= '0' && rawName[1] <= '9') {
+        var nEnd = 16usize
+        while (nEnd > 1usize && rawName[nEnd - 1usize] == ' ') {
+          nEnd -= 1usize
+        }
+        if let .Some(off) = text.parseUsize(rawName[1..nEnd]) {
+          if (off < extNames.len) {
+            var e = off
+            while (e < extNames.len && extNames[e] != '/' && extNames[e] != '\n' && extNames[e] != 0u8) {
+              e += 1usize
+            }
+            nmSlice = extNames[off..e]
+          }
+        }
+      } else {
+        var nEnd = 16usize
+        while (nEnd > 0usize && rawName[nEnd - 1usize] == ' ') {
+          nEnd -= 1usize
+        }
+        if (nEnd > 0usize && rawName[nEnd - 1usize] == '/') {
+          nEnd -= 1usize
+        }
+        nmSlice = rawName[0..nEnd]
+      }
+      if (text.eq(nmSlice, memberName)) {
+        return .Some(payload)
+      }
+    }
+    pos = payloadPos + sz
+    if ((pos & 1usize) != 0usize && pos < bytes.len) {
+      pos += 1usize
+    }
+  }
+  return .None
+}
+
+fn sameHash(a: ContentHash, b: ContentHash) -> bool {
+  return a.high == b.high && a.low == b.low
+}
+
+/// Whether `file` is what a compiler may call the library of crate `name`: `lib<name>` and then an
+/// ending or a `-` and more text.
+fn mayHoldCrate(file: &[u8], name: &[u8]) -> bool {
+  if (!text.startsWith(file, "lib")) { return false }
+  const rest = file[3..]
+  if (rest.len <= name.len || !text.startsWith(rest, name)) { return false }
+  if (rest[name.len] != '.' && rest[name.len] != '-') { return false }
+  for (var i: usize = 0; i < LIBRARY_ENDING_COUNT; i++) {
+    if (text.endsWith(file, LIBRARY_ENDINGS[i])) { return true }
+  }
+  return false
+}
+
+fn isProcMacroPath(path: &[u8]) -> bool {
+  return text.endsWith(path, ".so") || text.endsWith(path, ".dylib") || text.endsWith(path, ".dll")
+}
+
+fn hiddenName(a: AllocRef, interner: &mut IdentInterner, crateName: str) -> Result<SymbolId, AllocError> {
+  var b = try ByteBuf.fromStr(a, crateName)
+  try b.pushStr("#dependency")
+  return interner.intern(b.asBytes())
+}
+
+fn reportPath(errors: &mut ByteBuf, what: str, path: str) -> Result<bool, AllocError> {
+  try errors.pushStr("error: ")
+  try errors.pushStr(what)
+  try errors.pushStr(path)
+  try errors.pushStr("`\n")
+  return .Ok(true)
+}
+
+fn reportBadMetadata(a: AllocRef, errors: &mut ByteBuf, path: str, e: &meta.MetaError) -> Result<bool, AllocError> {
+  var desc = try e.describe(a)
+  try errors.pushStr("error[E0786]: found invalid metadata files for crate `")
+  try errors.pushStr(path)
+  try errors.pushStr("`: ")
+  try errors.pushBytes(desc.asBytes())
+  try errors.push('\n')
+  return .Ok(true)
+}
+
+impl ExternCrates {
+  pub fn new(a: AllocRef, workingDir: &[u8]) -> Result<ExternCrates, AllocError> {
+    return .Ok(ExternCrates {
+      ._alloc = a,
+      .workingDir = try ByteBuf.fromSlice(a, workingDir),
+      .list = Vec<LoadedCrate>.new(a),
+      .sysrootDir = .None,
+    })
+  }
+
+  fn resolvePath(self: &Self, path: &[u8]) -> Result<ByteBuf, AllocError> {
+    if (path.len > 0 && path[0] == '/' || text.eq(self.workingDir.asBytes(), ".")) {
+      return ByteBuf.fromSlice(self._alloc, path)
+    }
+    return path_mod.join(self._alloc, self.workingDir.asStr(), path)
+  }
+
+  /// Whether source code can already name a loaded crate `name`.
+  pub fn hasName(self: &Self, interner: &IdentInterner, name: &[u8]) -> bool {
+    const l = self.list.asSlice()
+    for (var i: usize = 0; i < l.len; i++) {
+      if (text.eq(interner.resolve(l[i].name), name)) { return true }
+    }
+    return false
+  }
+
+  /// The file `lib<name>.*` for a crate that is given by name only.
+  pub fn findByName(self: &Self, opts: &RustOptions, name: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+    const a = self._alloc
+    const sps = opts.searchPaths.asSlice()
+    for (var i: usize = 0; i < sps.len; i++) {
+      if (sps[i].kind != SearchPathKind.All && sps[i].kind != SearchPathKind.Crate) { continue }
+      const dir = try self.resolvePath(sps[i].path.asBytes())
+      for (var e: usize = 0; e < LIBRARY_ENDING_COUNT + 1; e++) {
+        var file = try ByteBuf.fromStr(a, "lib")
+        try file.pushBytes(name)
+        try file.pushStr((e < LIBRARY_ENDING_COUNT) ? LIBRARY_ENDINGS[e] : ".so")
+        const full = try path_mod.join(a, dir.asStr(), file.asStr())
+        if (fs.exists(a, full.asStr())) { return .Ok(.Some(full)) }
+      }
+      const files = match fs.listDir(a, dir.asStr()) {
+        .Ok(f) => f,
+        .Err(_) => { continue },
+      }
+      for (var fi: usize = 0; fi < files.len(); fi++) {
+        const file = files.asSlice()[fi].asBytes()
+        if (mayHoldCrate(file, name)) {
+          return .Ok(.Some(try path_mod.join(a, dir.asStr(), file)))
+        }
+      }
+    }
+    return .Ok(.None)
+  }
+
+  /// Whether the library at `path` is the crate that `dep` stands for.
+  fn holdsDep(self: &Self, path: str, dep: &CrateDep, interner: &mut IdentInterner) -> Result<bool, AllocError> {
+    const file = match fs.MappedFile.openReadOnly(self._alloc, path) {
+      .Ok(m) => m,
+      .Err(_) => { return .Ok(false) },
+    }
+    const deps = match meta.readCrateDeps(self._alloc, file.asSlice(), interner) {
+      .Ok(d) => d,
+      .Err(_) => { return .Ok(false) },
+    }
+    const own = deps.asSlice()[0]
+    return .Ok(own.name == dep.name && sameHash(own.apiHash, dep.apiHash))
+  }
+
+  /// The library of the crate that `dep` stands for, among the `--extern` files and `-L` directories.
+  fn findDep(self: &Self, opts: &RustOptions, dep: &CrateDep, interner: &mut IdentInterner) -> Result<Option<ByteBuf>, AllocError> {
+    const a = self._alloc
+    const depName = try ByteBuf.fromSlice(a, interner.resolve(dep.name))
+    const exs = opts.externCrates.asSlice()
+    for (var i: usize = 0; i < exs.len; i++) {
+      if let .Some(p) = &exs[i].path {
+        const full = try self.resolvePath(p.asBytes())
+        if (!isProcMacroPath(full.asBytes()) && try self.holdsDep(full.asStr(), dep, interner)) {
+          return .Ok(.Some(full))
+        }
+      }
+    }
+    const sps = opts.searchPaths.asSlice()
+    for (var i: usize = 0; i < sps.len; i++) {
+      if (sps[i].kind == SearchPathKind.Native || sps[i].kind == SearchPathKind.Framework) { continue }
+      const dir = try self.resolvePath(sps[i].path.asBytes())
+      const files = match fs.listDir(a, dir.asStr()) {
+        .Ok(f) => f,
+        .Err(_) => { continue },
+      }
+      // Libraries with code first: the same crate may also be there as metadata only.
+      for (var e: usize = 0; e < LIBRARY_ENDING_COUNT; e++) {
+        for (var fi: usize = 0; fi < files.len(); fi++) {
+          const file = files.asSlice()[fi].asBytes()
+          if (!text.endsWith(file, LIBRARY_ENDINGS[e]) || !mayHoldCrate(file, depName.asBytes())) { continue }
+          const full = try path_mod.join(a, dir.asStr(), file)
+          if (try self.holdsDep(full.asStr(), dep, interner)) { return .Ok(.Some(full)) }
+        }
+      }
+    }
+    return .Ok(.None)
+  }
+
+  /// The number of the loaded crate that `dep` stands for, or `0`.
+  fn numberOf(self: &Self, dep: &CrateDep, interner: &IdentInterner) -> u32 {
+    const depName = interner.resolve(dep.name)
+    const ofSysroot = text.eq(depName, "core") || text.eq(depName, "alloc") || text.eq(depName, "std")
+    const l = self.list.asSlice()
+    for (var i: usize = 0; i < l.len; i++) {
+      if (l[i].crateName == dep.name && (ofSysroot || sameHash(l[i].apiHash, dep.apiHash))) {
+        return @cast<u32>(i + 1)
+      }
+    }
+    return 0
+  }
+
+  fn add(
+    self: &mut Self,
+    name: SymbolId,
+    archive: ByteBuf,
+    crate: CrateMetadata,
+    mir: Option<mono.VrmirBytes>,
+    crateMap: Vec<u32>,
+  ) -> Result<u32, AllocError> {
+    const crateName = crate.crateName
+    const svh = crate.svh
+    const apiHash = crate.apiHash
+    try self.list.push(LoadedCrate {
+      .name = name,
+      .archive = archive,
+      .meta = .Some(crate),
+      .mir = mir,
+      .crateMap = crateMap,
+      .crateName = crateName,
+      .svh = svh,
+      .apiHash = apiHash,
+    })
+    return .Ok(@cast<u32>(self.list.len()))
+  }
+
+  /// Loads a crate of the built standard library from `dir`. Gives false if it is not there.
+  pub fn loadSysrootCrate(self: &mut Self, crateName: str, dir: str, interner: &mut IdentInterner) -> Result<bool, AllocError> {
+    const a = self._alloc
+    var metaName = try ByteBuf.fromStr(a, "lib")
+    try metaName.pushStr(crateName)
+    try metaName.pushStr(".vrmeta")
+    var mirName = try ByteBuf.fromStr(a, "lib")
+    try mirName.pushStr(crateName)
+    try mirName.pushStr(".vrmir")
+    var libName = try ByteBuf.fromStr(a, "lib")
+    try libName.pushStr(crateName)
+    try libName.pushStr(".rlib")
+    var metaPath = try path_mod.join(a, dir, metaName.asStr())
+    var mirPath = try path_mod.join(a, dir, mirName.asStr())
+    var libPath = try path_mod.join(a, dir, libName.asStr())
+    if (!fs.exists(a, metaPath.asStr()) || !fs.exists(a, libPath.asStr())) {
+      return .Ok(false)
+    }
+    // Map rather than read: decoding copies what it keeps, the exported bodies' AST is decoded only
+    // if const evaluation needs it, and the MIR is decoded on demand.
+    var metaRaw = match fs.MappedFile.openReadOnly(a, metaPath.asStr()) {
+      .Ok(m) => m,
+      .Err(_) => { return .Ok(false) },
+    }
+    const deps = match meta.readCrateDeps(a, metaRaw.asSlice(), interner) {
+      .Ok(d) => d,
+      .Err(_) => { return .Ok(false) },
+    }
+    var crateMap = Vec<u32>.new(a)
+    try crateMap.push(0u32)
+    for (var i: usize = 1; i < deps.len(); i++) {
+      const depName = try ByteBuf.fromSlice(a, interner.resolve(deps.asSlice()[i].name))
+      if (self.numberOf(&deps.asSlice()[i], interner) == 0u32 && !try self.loadHiddenSysrootCrate(depName.asStr(), dir, interner)) {
+        return .Ok(false)
+      }
+      try crateMap.push(self.numberOf(&deps.asSlice()[i], interner))
+    }
+    var extMeta = match meta.decodeCrateMetadataMapped(a, metaRaw, crateMap.asSlice(), interner) {
+      .Ok(m) => m,
+      .Err(_) => { return .Ok(false) },
+    }
+    var mirBlob = match fs.MappedFile.openReadOnly(a, mirPath.asStr()) {
+      .Ok(m) => Option<mono.VrmirBytes>.Some(mono.VrmirBytes.Mapped(m)),
+      .Err(_) => Option<mono.VrmirBytes>.None,
+    }
+    _ = try self.add(try interner.internStr(crateName), libPath, extMeta, mirBlob, crateMap)
+    return .Ok(true)
+  }
+
+  fn loadHiddenSysrootCrate(self: &mut Self, crateName: str, dir: str, interner: &mut IdentInterner) -> Result<bool, AllocError> {
+    if (!try self.loadSysrootCrate(crateName, dir, interner)) { return .Ok(false) }
+    const at = self.list.len() - 1
+    self.list.asMutSlice()[at].name = try hiddenName(self._alloc, interner, crateName)
+    return .Ok(true)
+  }
+
+  /// Loads the crate at `path` and the crates it was built with. `name` is what source code calls
+  /// it; without one only other crates refer to it.
+  pub fn load(
+    self: &mut Self,
+    opts: &RustOptions,
+    name: Option<&[u8]>,
+    path: str,
+    interner: &mut IdentInterner,
+    procHost: &mut ProcMacroHost,
+    errors: &mut ByteBuf,
+  ) -> Result<LoadOutcome, AllocError> {
+    const a = self._alloc
+    if (isProcMacroPath(path)) {
+      const sym = match name {
+        .Some(n) => try interner.intern(n),
+        .None => { return .Ok(.Failed) },
+      }
+      match procHost.loadDylib(interner, sym, path) {
+        .Ok(_) => { return .Ok(.ProcMacros) },
+        .Err(_) => {
+          _ = try reportPath(errors, "failed to load proc-macro library `", path)
+          return .Ok(.Failed)
+        },
+      }
+    }
+    var raw = match fs.readFile(a, path) {
+      .Ok(b) => b,
+      .Err(_) => {
+        _ = try reportPath(errors, "failed to read external crate `", path)
+        return .Ok(.Failed)
+      },
+    }
+    const deps = match meta.readCrateDeps(a, raw.asBytes(), interner) {
+      .Ok(d) => d,
+      .Err(e) => {
+        _ = try reportBadMetadata(a, errors, path, &e)
+        return .Ok(.Failed)
+      },
+    }
+    const known = self.numberOf(&deps.asSlice()[0], interner)
+    if (known != 0u32) {
+      if let .Some(n) = name {
+        const sym = try interner.intern(n)
+        self.list.asMutSlice()[@cast<usize>(known - 1u32)].name = sym
+      }
+      return .Ok(.Loaded(known))
+    }
+
+    var crateMap = Vec<u32>.new(a)
+    try crateMap.push(0u32)
+    for (var i: usize = 1; i < deps.len(); i++) {
+      const dep = deps.asSlice()[i]
+      if (self.numberOf(&dep, interner) == 0u32) {
+        const depName = try ByteBuf.fromSlice(a, interner.resolve(dep.name))
+        var found = false
+        if let .Some(p) = try self.findDep(opts, &dep, interner) {
+          match try self.load(opts, .None, p.asStr(), interner, procHost, errors) {
+            .Loaded(_) => { found = true },
+            .ProcMacros => {},
+            .Failed => { return .Ok(.Failed) },
+          }
+        } else if (text.eq(depName.asBytes(), "core") || text.eq(depName.asBytes(), "alloc") || text.eq(depName.asBytes(), "std")) {
+          var dir = Option<ByteBuf>.None
+          if let .Some(d) = &self.sysrootDir { dir = .Some(try d.clone(a)) }
+          if let .Some(d) = dir {
+            found = try self.loadHiddenSysrootCrate(depName.asStr(), d.asStr(), interner)
+          }
+        }
+        if (!found) {
+          try errors.pushStr("error[E0463]: can't find crate for `")
+          try errors.pushBytes(depName.asBytes())
+          try errors.pushStr("` which `")
+          try errors.pushBytes(interner.resolve(deps.asSlice()[0].name))
+          try errors.pushStr("` depends on\n")
+          return .Ok(.Failed)
+        }
+      }
+      try crateMap.push(self.numberOf(&dep, interner))
+    }
+
+    var extMeta = match meta.decodeCrateMetadataAny(a, raw.asBytes(), crateMap.asSlice(), interner) {
+      .Ok(m) => m,
+      .Err(e) => {
+        _ = try reportBadMetadata(a, errors, path, &e)
+        return .Ok(.Failed)
+      },
+    }
+    var mir = Option<mono.VrmirBytes>.None
+    if let .Some(body) = extractArMemberBytes(raw.asBytes(), VRLIB_MIR_NAME) {
+      mir = .Some(mono.VrmirBytes.Owned(try ByteBuf.fromSlice(a, body)))
+    } else {
+      var sidecar = try ByteBuf.fromStr(a, path)
+      try sidecar.pushStr(".vrmir")
+      if let .Ok(m) = fs.readFile(a, sidecar.asStr()) {
+        mir = .Some(mono.VrmirBytes.Owned(m))
+      }
+    }
+    const sym = match name {
+      .Some(n) => try interner.intern(n),
+      .None => try hiddenName(a, interner, extMeta.crateNameText.asStr()),
+    }
+    return .Ok(.Loaded(try self.add(sym, try ByteBuf.fromStr(a, path), extMeta, mir, crateMap)))
+  }
+}
