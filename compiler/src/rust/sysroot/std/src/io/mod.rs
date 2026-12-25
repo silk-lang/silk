@@ -762,7 +762,6 @@ impl Write for Sink {
     }
 }
 
-#[derive(Clone)]
 pub struct Repeat {
     byte: u8,
 }

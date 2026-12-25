@@ -197,7 +197,6 @@ impl PartialEq for RawWakerVTable {
             && crate::ptr::fn_addr_eq(self.drop, other.drop)
     }
 }
-impl Eq for RawWakerVTable {}
 
 impl RawWakerVTable {
     #[inline]
@@ -232,7 +231,6 @@ impl PartialEq for RawWaker {
         self.data == other.data && self.vtable == other.vtable
     }
 }
-impl Eq for RawWaker {}
 
 impl RawWaker {
     #[inline]

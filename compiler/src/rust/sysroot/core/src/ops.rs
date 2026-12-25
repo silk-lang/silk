@@ -210,6 +210,7 @@ mod lang_ops {
     }
 
     /// A range only bounded inclusively below (`start..`).
+    #[derive(Hash)]
     #[lang = "RangeFrom"]
     pub struct RangeFrom<Idx> {
         pub start: Idx,
@@ -223,6 +224,7 @@ mod lang_ops {
     }
 
     /// A range bounded inclusively below and above (`start..=end`).
+    #[derive(Hash)]
     #[lang = "RangeInclusive"]
     pub struct RangeInclusive<Idx> {
         pub(crate) start: Idx,
@@ -231,6 +233,7 @@ mod lang_ops {
     }
 
     /// A range only bounded inclusively above (`..=end`).
+    #[derive(Hash)]
     #[lang = "RangeToInclusive"]
     pub struct RangeToInclusive<Idx> {
         pub end: Idx,
@@ -286,7 +289,6 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for Range<Idx> {}
     #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for Range<Idx> {
         #[inline]
@@ -334,7 +336,6 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for RangeFrom<Idx> {}
     #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeFrom<Idx> {
         #[inline]
@@ -447,7 +448,6 @@ mod lang_ops {
             }
         }
     }
-    impl<Idx: Copy> Copy for RangeInclusive<Idx> {}
     #[automatically_derived]
     impl<Idx: PartialEq> PartialEq for RangeInclusive<Idx> {
         #[inline]

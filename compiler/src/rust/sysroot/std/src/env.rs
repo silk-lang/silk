@@ -77,8 +77,6 @@ impl ExactSizeIterator for ArgsOs {
     }
 }
 
-impl FusedIterator for ArgsOs {}
-
 impl fmt::Debug for ArgsOs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ArgsOs").field("inner", &self.inner.as_slice()).finish()
@@ -118,8 +116,6 @@ impl ExactSizeIterator for Args {
         self.inner.len()
     }
 }
-
-impl FusedIterator for Args {}
 
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -253,8 +249,6 @@ impl Iterator for VarsOs {
     }
 }
 
-impl FusedIterator for VarsOs {}
-
 impl fmt::Debug for VarsOs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VarsOs").field("inner", &self.inner.as_slice()).finish()
@@ -278,8 +272,6 @@ impl Iterator for Vars {
         })
     }
 }
-
-impl FusedIterator for Vars {}
 
 impl fmt::Debug for Vars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

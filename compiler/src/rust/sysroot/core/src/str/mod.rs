@@ -476,6 +476,9 @@ pub unsafe trait Searcher<'a> {
     }
 }
 
+/// A searcher that finds the same matches from both ends.
+pub trait DoubleEndedSearcher<'a>: ReverseSearcher<'a> {}
+
 pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
     fn next_back(&mut self) -> SearchStep;
     fn next_match_back(&mut self) -> Option<(usize, usize)> {
@@ -550,6 +553,7 @@ unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
     }
 }
 
+impl<'a> DoubleEndedSearcher<'a> for CharSearcher<'a> {}
 unsafe impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -743,6 +747,7 @@ unsafe impl<'a, F: FnMut(char) -> bool> Searcher<'a> for CharPredicateSearcher<'
     }
 }
 
+impl<'a, F: FnMut(char) -> bool> DoubleEndedSearcher<'a> for CharPredicateSearcher<'a, F> {}
 unsafe impl<'a, F: FnMut(char) -> bool> ReverseSearcher<'a> for CharPredicateSearcher<'a, F> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -813,6 +818,7 @@ unsafe impl<'a, 'b> Searcher<'a> for CharSliceSearcher<'a, 'b> {
     }
 }
 
+impl<'a, 'b> DoubleEndedSearcher<'a> for CharSliceSearcher<'a, 'b> {}
 unsafe impl<'a, 'b> ReverseSearcher<'a> for CharSliceSearcher<'a, 'b> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -898,20 +904,20 @@ impl<'a, P: Pattern<'a>> Iterator for Split<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for Split<'a, P>
+impl<'a, P: Pattern<'a>> Split<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
         }
         if !self.allow_trailing_empty {
             self.allow_trailing_empty = true;
-            let s = self.next_back();
+            let s = self.from_back();
             if let Some("") = s {
-                return self.next_back();
+                return self.from_back();
             }
             return s;
         }
@@ -934,7 +940,19 @@ where
         }
     }
 }
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for Split<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
+    }
+}
 impl<'a, P: Pattern<'a>> FusedIterator for Split<'a, P> {}
+impl<'a, P: Pattern<'a>> FusedIterator for RSplit<'a, P> where P::Searcher: ReverseSearcher<'a> {}
+impl<'a, P: Pattern<'a>> FusedIterator for SplitN<'a, P> {}
 
 pub struct RSplit<'a, P: Pattern<'a>> {
     inner: Split<'a, P>,
@@ -947,13 +965,13 @@ where
     type Item = &'a str;
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        self.inner.next_back()
+        self.inner.from_back()
     }
 }
 
 impl<'a, P: Pattern<'a>> DoubleEndedIterator for RSplit<'a, P>
 where
-    P::Searcher: ReverseSearcher<'a>,
+    P::Searcher: DoubleEndedSearcher<'a>,
 {
     #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
@@ -1014,13 +1032,23 @@ impl<'a, P: Pattern<'a>> Iterator for SplitTerminator<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitTerminator<'a, P>
+impl<'a, P: Pattern<'a>> SplitTerminator<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
+    fn from_back(&mut self) -> Option<&'a str> {
+        self.inner.from_back()
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitTerminator<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
-        self.inner.next_back()
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for SplitTerminator<'a, P> {}
@@ -1045,7 +1073,7 @@ where
             }
             _ => {
                 self.count -= 1;
-                self.inner.next_back()
+                self.inner.from_back()
             }
         }
     }
@@ -1075,18 +1103,18 @@ impl<'a, P: Pattern<'a>> Iterator for SplitInclusive<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitInclusive<'a, P>
+impl<'a, P: Pattern<'a>> SplitInclusive<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         if self.inner.finished {
             return None;
         }
         if !self.inner.allow_trailing_empty {
             self.inner.allow_trailing_empty = true;
-            match self.next_back() {
+            match self.from_back() {
                 Some(elt) if !elt.is_empty() => return Some(elt),
                 _ => {
                     if self.inner.finished {
@@ -1111,6 +1139,16 @@ where
         }
     }
 }
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for SplitInclusive<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
+    }
+}
 impl<'a, P: Pattern<'a>> FusedIterator for SplitInclusive<'a, P> {}
 
 pub struct Matches<'a, P: Pattern<'a>> {
@@ -1129,17 +1167,27 @@ impl<'a, P: Pattern<'a>> Iterator for Matches<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for Matches<'a, P>
+impl<'a, P: Pattern<'a>> Matches<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a str> {
+    fn from_back(&mut self) -> Option<&'a str> {
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
             Some((a, b)) => Some(unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) }),
             None => None,
         }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for Matches<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for Matches<'a, P> {}
@@ -1160,17 +1208,27 @@ impl<'a, P: Pattern<'a>> Iterator for MatchIndices<'a, P> {
     }
 }
 
-impl<'a, P: Pattern<'a>> DoubleEndedIterator for MatchIndices<'a, P>
+impl<'a, P: Pattern<'a>> MatchIndices<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
     #[inline]
-    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+    fn from_back(&mut self) -> Option<(usize, &'a str)> {
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
             Some((a, b)) => Some((a, unsafe { from_utf8_unchecked(&haystack.as_bytes()[a..b]) })),
             None => None,
         }
+    }
+}
+
+impl<'a, P: Pattern<'a>> DoubleEndedIterator for MatchIndices<'a, P>
+where
+    P::Searcher: DoubleEndedSearcher<'a>,
+{
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        self.from_back()
     }
 }
 impl<'a, P: Pattern<'a>> FusedIterator for MatchIndices<'a, P> {}
@@ -1368,6 +1426,8 @@ impl<'a> Iterator for SplitWhitespace<'a> {
         Some(tok)
     }
 }
+
+impl FusedIterator for SplitWhitespace<'_> {}
 
 impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     fn next_back(&mut self) -> Option<&'a str> {
@@ -1904,9 +1964,10 @@ impl SliceIndex<str> for Range<usize> {
     #[inline]
     #[cfg_attr(silk_rustc, track_caller)]
     fn index(self, slice: &str) -> &str {
+        let (start, end) = (self.start, self.end);
         match self.get(slice) {
             Some(s) => s,
-            None => str_slice_error_fail(slice, self.start, self.end),
+            None => str_slice_error_fail(slice, start, end),
         }
     }
 

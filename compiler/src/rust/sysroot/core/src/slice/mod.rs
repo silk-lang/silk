@@ -1308,6 +1308,9 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for RSplit<'a, T, P> {
 }
 impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for RSplit<'a, T, P> {}
 
+impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for SplitN<'a, T, P> {}
+impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for RSplitN<'a, T, P> {}
+
 pub struct RSplitN<'a, T: 'a, P> {
     inner: RSplit<'a, T, P>,
     count: usize,

@@ -7,7 +7,7 @@ use core::mem::ManuallyDrop;
 
 use crate::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
 use crate::io::{self, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Seek, SeekFrom, Write};
-use crate::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use crate::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::{Path, PathBuf};
 use crate::sys::unix;
 use crate::time::SystemTime;
@@ -591,12 +591,6 @@ impl OpenOptions {
     }
 }
 
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub struct File {
     fd: RawFd,
 }
@@ -817,6 +811,12 @@ impl IntoRawFd for File {
     }
 }
 
+impl File {
+    pub(crate) fn from_owned(fd: OwnedFd) -> Self {
+        unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
+    }
+}
+
 impl FromRawFd for File {
     #[inline]
     unsafe fn from_raw_fd(fd: RawFd) -> File {
@@ -987,7 +987,22 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()>
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Result<u64> {
     let mut reader = File::open(from)?;
-    let mut writer = File::create(to)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            io::ErrorKind::InvalidInput,
+            "the source path is neither a regular file nor a symlink to a regular file",
+        ));
+    }
+    let perm = meta.permissions();
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    crate::os::unix::fs::OpenOptionsExt::mode(&mut options, crate::os::unix::fs::PermissionsExt::mode(&perm));
+    let mut writer = options.open(to)?;
+    // The mode given to `open` holds only for a new file, and only below the umask.
+    if writer.metadata()?.is_file() {
+        writer.set_permissions(perm)?;
+    }
     io::copy(&mut reader, &mut writer)
 }
 
@@ -1197,12 +1212,6 @@ impl DirBuilder {
             Err(_) if path.is_dir() => Ok(()),
             Err(e) => Err(e),
         }
-    }
-}
-
-impl Default for DirBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

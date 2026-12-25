@@ -111,7 +111,7 @@ macro_rules! owns_fd {
         impl From<OwnedFd> for $ty {
             #[inline]
             fn from(fd: OwnedFd) -> Self {
-                unsafe { Self::from_raw_fd(fd.into_raw_fd()) }
+                Self::from_owned(fd)
             }
         }
     };

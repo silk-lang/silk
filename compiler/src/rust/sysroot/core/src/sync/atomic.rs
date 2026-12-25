@@ -13,6 +13,7 @@ use crate::ptr;
 use crate::result::Result::{self, Err, Ok};
 
 /// Atomic memory orderings.
+#[derive(Hash)]
 pub enum Ordering {
     Relaxed,
     Release,

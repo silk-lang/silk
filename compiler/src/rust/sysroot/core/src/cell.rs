@@ -301,12 +301,6 @@ pub struct BorrowError {
     _private: (),
 }
 
-impl Clone for BorrowError {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl Copy for BorrowError {}
 impl fmt::Debug for BorrowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BorrowError").finish()
@@ -324,12 +318,6 @@ pub struct BorrowMutError {
     _private: (),
 }
 
-impl Clone for BorrowMutError {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl Copy for BorrowMutError {}
 impl fmt::Debug for BorrowMutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BorrowMutError").finish()

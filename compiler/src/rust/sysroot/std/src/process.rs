@@ -13,7 +13,7 @@ use crate::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::Path;
 use crate::sys::unix;
 
-#[derive(Copy, Clone, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, PartialEq)]
 pub struct ExitCode(u8);
 
 impl fmt::Debug for ExitCode {
@@ -354,6 +354,12 @@ pub struct ChildStdin {
     fd: RawFd,
 }
 
+impl ChildStdin {
+    pub(crate) fn from_owned(fd: OwnedFd) -> Self {
+        ChildStdin { fd: fd.into_raw_fd() }
+    }
+}
+
 impl Write for ChildStdin {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         if buf.is_empty() {
@@ -405,12 +411,6 @@ impl IntoRawFd for ChildStdin {
     }
 }
 
-impl FromRawFd for ChildStdin {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        Self { fd }
-    }
-}
-
 impl fmt::Debug for ChildStdin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildStdin").finish_non_exhaustive()
@@ -419,6 +419,12 @@ impl fmt::Debug for ChildStdin {
 
 pub struct ChildStdout {
     fd: RawFd,
+}
+
+impl ChildStdout {
+    pub(crate) fn from_owned(fd: OwnedFd) -> Self {
+        ChildStdout { fd: fd.into_raw_fd() }
+    }
 }
 
 impl Read for ChildStdout {
@@ -458,12 +464,6 @@ impl IntoRawFd for ChildStdout {
     }
 }
 
-impl FromRawFd for ChildStdout {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        Self { fd }
-    }
-}
-
 impl fmt::Debug for ChildStdout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildStdout").finish_non_exhaustive()
@@ -472,6 +472,12 @@ impl fmt::Debug for ChildStdout {
 
 pub struct ChildStderr {
     fd: RawFd,
+}
+
+impl ChildStderr {
+    pub(crate) fn from_owned(fd: OwnedFd) -> Self {
+        ChildStderr { fd: fd.into_raw_fd() }
+    }
 }
 
 impl Read for ChildStderr {
@@ -508,12 +514,6 @@ impl IntoRawFd for ChildStderr {
     fn into_raw_fd(self) -> RawFd {
         let me = ManuallyDrop::new(self);
         me.fd
-    }
-}
-
-impl FromRawFd for ChildStderr {
-    unsafe fn from_raw_fd(fd: RawFd) -> Self {
-        Self { fd }
     }
 }
 

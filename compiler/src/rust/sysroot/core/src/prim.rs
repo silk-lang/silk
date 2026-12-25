@@ -627,9 +627,8 @@ impl crate::str::FromStr for bool {
 
 pub struct ParseBoolError;
 impl crate::clone::Clone for ParseBoolError {
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self { ParseBoolError }
 }
-impl crate::marker::Copy for ParseBoolError {}
 #[automatically_derived]
 impl crate::cmp::PartialEq for ParseBoolError {
     fn eq(&self, _: &Self) -> bool { true }

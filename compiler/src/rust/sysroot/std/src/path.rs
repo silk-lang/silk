@@ -720,13 +720,6 @@ impl AsRef<Path> for OsString {
     }
 }
 
-impl Default for &Path {
-    #[inline]
-    fn default() -> Self {
-        Path::new("")
-    }
-}
-
 impl PathBuf {
     #[inline]
     pub const fn new() -> Self {

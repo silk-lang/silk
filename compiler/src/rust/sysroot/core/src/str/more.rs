@@ -9,7 +9,7 @@ use crate::result::Result;
 
 use super::{
     from_utf8_unchecked, from_utf8_unchecked_mut, CharSliceSearcher, Chars, Lines, MatchIndices, Matches, Pattern,
-    ReverseSearcher, SearchStep, Searcher, SliceIndex, Split, SplitAsciiWhitespace, SplitInclusive, SplitTerminator, Utf8Error,
+    DoubleEndedSearcher, ReverseSearcher, SearchStep, Searcher, SliceIndex, Split, SplitAsciiWhitespace, SplitInclusive, SplitTerminator, Utf8Error,
 };
 
 impl str {
@@ -360,13 +360,13 @@ macro_rules! reversed {
             type Item = $item;
             #[inline]
             fn next(&mut self) -> Option<$item> {
-                self.inner.next_back()
+                self.inner.from_back()
             }
         }
 
         impl<'a, P: Pattern<'a>> DoubleEndedIterator for $name<'a, P>
         where
-            P::Searcher: ReverseSearcher<'a>,
+            P::Searcher: DoubleEndedSearcher<'a>,
         {
             #[inline]
             fn next_back(&mut self) -> Option<$item> {
@@ -472,6 +472,7 @@ unsafe impl<'a, const N: usize> Searcher<'a> for CharArraySearcher<'a, N> {
     }
 }
 
+impl<'a, const N: usize> DoubleEndedSearcher<'a> for CharArraySearcher<'a, N> {}
 unsafe impl<'a, const N: usize> ReverseSearcher<'a> for CharArraySearcher<'a, N> {
     #[inline]
     fn next_back(&mut self) -> SearchStep {
@@ -526,5 +527,78 @@ impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
     #[inline]
     fn index_mut(self, s: &mut str) -> &mut str {
         checked_bounds(self, s.len()).index_mut(s)
+    }
+}
+
+/// Prints a splitter under the names that rustc's library has for its parts.
+struct ShowSplit<'s, 'a, P: Pattern<'a>>(&'s Split<'a, P>);
+
+impl<'a, P: Pattern<'a>> fmt::Debug for ShowSplit<'_, 'a, P>
+where
+    P::Searcher: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitInternal")
+            .field("start", &self.0.start)
+            .field("end", &self.0.end)
+            .field("matcher", &self.0.matcher)
+            .field("allow_trailing_empty", &self.0.allow_trailing_empty)
+            .field("finished", &self.0.finished)
+            .finish()
+    }
+}
+
+struct ShowSplitN<'s, 'a, P: Pattern<'a>>(&'s Split<'a, P>, usize);
+
+impl<'a, P: Pattern<'a>> fmt::Debug for ShowSplitN<'_, 'a, P>
+where
+    P::Searcher: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitNInternal").field("iter", &ShowSplit(self.0)).field("count", &self.1).finish()
+    }
+}
+
+struct ShowMatcher<'s, S>(&'static str, &'s S);
+
+impl<S: fmt::Debug> fmt::Debug for ShowMatcher<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(self.0).field(self.1).finish()
+    }
+}
+
+macro_rules! debug_by_part {
+    ($($name:ident |$it:ident| $part:expr;)*) => {$(
+        impl<'a, P: Pattern<'a>> fmt::Debug for super::$name<'a, P>
+        where
+            P::Searcher: fmt::Debug,
+        {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let $it = self;
+                f.debug_tuple(stringify!($name)).field(&$part).finish()
+            }
+        }
+    )*};
+}
+
+debug_by_part! {
+    Split |it| ShowSplit(it);
+    RSplit |it| ShowSplit(&it.inner);
+    SplitTerminator |it| ShowSplit(&it.inner);
+    RSplitTerminator |it| ShowSplit(&it.inner.inner);
+    SplitN |it| ShowSplitN(&it.inner, it.count);
+    RSplitN |it| ShowSplitN(&it.inner, it.count);
+    Matches |it| ShowMatcher("MatchesInternal", &it.matcher);
+    RMatches |it| ShowMatcher("MatchesInternal", &it.inner.matcher);
+    MatchIndices |it| ShowMatcher("MatchIndicesInternal", &it.matcher);
+    RMatchIndices |it| ShowMatcher("MatchIndicesInternal", &it.inner.matcher);
+}
+
+impl<'a, P: Pattern<'a>> fmt::Debug for super::SplitInclusive<'a, P>
+where
+    P::Searcher: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitInclusive").field("0", &ShowSplit(&self.inner)).finish()
     }
 }

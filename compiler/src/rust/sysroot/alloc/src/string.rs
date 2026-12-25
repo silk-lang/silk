@@ -629,3 +629,12 @@ impl<'a> Extend<Cow<'a, str>> for String {
         }
     }
 }
+
+impl<'a, 'b> core::str::Pattern<'a> for &'b String {
+    type Searcher = <&'b str as core::str::Pattern<'a>>::Searcher;
+
+    #[inline]
+    fn into_searcher(self, haystack: &'a str) -> Self::Searcher {
+        core::str::Pattern::into_searcher(self.as_str(), haystack)
+    }
+}

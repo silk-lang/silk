@@ -15,10 +15,9 @@ pub struct LayoutError;
 impl Clone for LayoutError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        LayoutError
     }
 }
-impl Copy for LayoutError {}
 #[automatically_derived]
 impl PartialEq for LayoutError {
     #[inline]

@@ -39,10 +39,9 @@ enum FloatSecsErrorKind {
 impl Clone for TryFromFloatSecsError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        TryFromFloatSecsError { kind: self.kind }
     }
 }
-impl Copy for TryFromFloatSecsError {}
 #[automatically_derived]
 impl PartialEq for TryFromFloatSecsError {
     #[inline]

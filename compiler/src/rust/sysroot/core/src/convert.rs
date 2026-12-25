@@ -222,3 +222,15 @@ impl_float_to_int! {
     f32 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
     f64 => u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize;
 }
+
+impl<T: ?Sized> AsRef<T> for ! {
+    fn as_ref(&self) -> &T {
+        *self
+    }
+}
+
+impl<T: ?Sized> AsMut<T> for ! {
+    fn as_mut(&mut self) -> &mut T {
+        *self
+    }
+}

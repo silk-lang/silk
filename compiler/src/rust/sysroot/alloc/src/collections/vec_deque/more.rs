@@ -133,45 +133,48 @@ debug_iter! {
     IterMut;
 }
 
-impl<T: PartialEq<U>, U> PartialEq<crate::vec::Vec<U>> for VecDeque<T> {
-    fn eq(&self, other: &crate::vec::Vec<U>) -> bool {
-        *self == other[..]
+impl<T> VecDeque<T> {
+    fn eq_slice<U>(&self, other: &[U]) -> bool
+    where
+        T: PartialEq<U>,
+    {
+        self.len == other.len() && self.iter().zip(other).all(|(a, b)| a == b)
     }
 }
 
-impl<T: PartialEq<U>, U> PartialEq<[U]> for VecDeque<T> {
-    fn eq(&self, other: &[U]) -> bool {
-        self.len == other.len() && self.iter().zip(other).all(|(a, b)| a == b)
+impl<T: PartialEq<U>, U> PartialEq<crate::vec::Vec<U>> for VecDeque<T> {
+    fn eq(&self, other: &crate::vec::Vec<U>) -> bool {
+        self.eq_slice(&other[..])
     }
 }
 
 impl<T: PartialEq<U>, U> PartialEq<&[U]> for VecDeque<T> {
     fn eq(&self, other: &&[U]) -> bool {
-        *self == **other
+        self.eq_slice(&**other)
     }
 }
 
 impl<T: PartialEq<U>, U> PartialEq<&mut [U]> for VecDeque<T> {
     fn eq(&self, other: &&mut [U]) -> bool {
-        *self == **other
+        self.eq_slice(&**other)
     }
 }
 
 impl<T: PartialEq<U>, U, const N: usize> PartialEq<[U; N]> for VecDeque<T> {
     fn eq(&self, other: &[U; N]) -> bool {
-        *self == other[..]
+        self.eq_slice(&other[..])
     }
 }
 
 impl<T: PartialEq<U>, U, const N: usize> PartialEq<&[U; N]> for VecDeque<T> {
     fn eq(&self, other: &&[U; N]) -> bool {
-        *self == other[..]
+        self.eq_slice(&other[..])
     }
 }
 
 impl<T: PartialEq<U>, U, const N: usize> PartialEq<&mut [U; N]> for VecDeque<T> {
     fn eq(&self, other: &&mut [U; N]) -> bool {
-        *self == other[..]
+        self.eq_slice(&other[..])
     }
 }
 

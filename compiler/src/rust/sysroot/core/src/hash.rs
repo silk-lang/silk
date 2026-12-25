@@ -143,8 +143,6 @@ impl<H> Clone for BuildHasherDefault<H> {
     }
 }
 
-impl<H> Copy for BuildHasherDefault<H> {}
-
 impl<H> Default for BuildHasherDefault<H> {
     #[inline]
     fn default() -> Self {

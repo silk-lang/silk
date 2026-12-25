@@ -16,6 +16,12 @@ pub struct PeekMut<'a, T: 'a + Ord> {
     sift: bool,
 }
 
+impl<T: Ord + fmt::Debug> fmt::Debug for PeekMut<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PeekMut").field(&self.heap.data[0]).finish()
+    }
+}
+
 impl<T: Ord> Drop for PeekMut<'_, T> {
     fn drop(&mut self) {
         if self.sift {
@@ -488,6 +494,7 @@ impl<T: Ord> ExactSizeIterator for IntoIterSorted<T> {
 
 impl<T: Ord> FusedIterator for IntoIterSorted<T> {}
 
+#[derive(Debug)]
 pub struct Drain<'a, T: 'a> {
     iter: VecDrain<'a, T>,
 }

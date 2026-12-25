@@ -172,10 +172,9 @@ enum CharErrorKind {
 impl Clone for ParseCharError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        ParseCharError { kind: self.kind }
     }
 }
-impl Copy for ParseCharError {}
 #[automatically_derived]
 impl PartialEq for ParseCharError {
     #[inline]
@@ -872,10 +871,9 @@ impl DecodeUtf16Error {
 impl Clone for DecodeUtf16Error {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        DecodeUtf16Error { code: self.code }
     }
 }
-impl Copy for DecodeUtf16Error {}
 #[automatically_derived]
 impl PartialEq for DecodeUtf16Error {
     #[inline]

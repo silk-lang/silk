@@ -60,10 +60,9 @@ impl ParseIntError {
 impl Clone for ParseIntError {
     #[inline]
     fn clone(&self) -> Self {
-        *self
+        ParseIntError { kind: self.kind }
     }
 }
-impl Copy for ParseIntError {}
 #[automatically_derived]
 impl PartialEq for ParseIntError {
     #[inline]

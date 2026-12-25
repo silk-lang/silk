@@ -1041,9 +1041,9 @@ pub trait FromIterator<A>: Sized {
     fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
 }
 
-impl<A> FromIterator<A> for () {
+impl FromIterator<()> for () {
     #[inline]
-    fn from_iter<T: IntoIterator<Item = A>>(iter: T) {
+    fn from_iter<T: IntoIterator<Item = ()>>(iter: T) {
         iter.into_iter().for_each(|_| {});
     }
 }
@@ -2569,8 +2569,6 @@ impl<T> Clone for Empty<T> {
         Empty(PhantomData)
     }
 }
-
-impl<T> Copy for Empty<T> {}
 
 impl<T> Iterator for Empty<T> {
     type Item = T;

@@ -399,6 +399,7 @@ impl<T> fmt::Debug for Receiver<T> {
     }
 }
 
+#[derive(Debug)]
 pub struct Iter<'a, T: 'a> {
     rx: &'a Receiver<T>,
 }
@@ -423,6 +424,7 @@ impl<T> Iterator for TryIter<'_, T> {
     }
 }
 
+#[derive(Debug)]
 pub struct IntoIter<T> {
     rx: Receiver<T>,
 }

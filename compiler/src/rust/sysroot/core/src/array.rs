@@ -23,13 +23,6 @@ impl Clone for TryFromSliceError {
     }
 }
 impl Copy for TryFromSliceError {}
-impl PartialEq for TryFromSliceError {
-    #[inline]
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-impl Eq for TryFromSliceError {}
 impl fmt::Debug for TryFromSliceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("TryFromSliceError").field(&()).finish()
@@ -291,11 +284,26 @@ impl<'a, T, const N: usize> IntoIterator for &'a mut [T; N] {
     }
 }
 
-#[cfg(silk_rustc)]
-impl<T: Default, const N: usize> Default for [T; N] {
+macro_rules! array_default {
+    ($($n:literal)*) => {
+        $(
+            impl<T: Default> Default for [T; $n] {
+                #[inline]
+                fn default() -> [T; $n] {
+                    from_fn(|_| T::default())
+                }
+            }
+        )*
+    };
+}
+array_default! {
+    1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+}
+
+impl<T> Default for [T; 0] {
     #[inline]
-    fn default() -> [T; N] {
-        from_fn(|_| T::default())
+    fn default() -> [T; 0] {
+        []
     }
 }
 
