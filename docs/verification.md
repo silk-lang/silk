@@ -19,7 +19,7 @@ fn midpoint(a: u32, b: u32) -> u32
 
 ```console
 $ silk verify mid.silk
-mid.silk:9:3: error: this `ensures` does not hold
+mid.silk:9:13: error: this `ensures` does not hold
   in the contract of `mid.midpoint`
   with a = 1, b = 4294967295
 2 contracts: 1 proved, 1 failed (1.5 ms)
@@ -39,11 +39,11 @@ In a project, run `silk verify` without a file. The examples below print paths a
 | `invariant { condition }` | `while`, `while let`, `for` | Holds before the first turn and after every turn |
 | `decreases { integer }` | `while`, `while let`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
 
-Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
+Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The sides of an `&&` are proved one after the other, and a message points at the one that fails. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
 
 ### Results and old values
 
-`old(e)` in an `ensures` is the value of `e` on entry, so `e` cannot use a name that the clause binds around it. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
+`old(e)` in an `ensures` is the value of `e` on entry, so `e` cannot use a name that the clause binds around it. If `e` has no value for some inputs, such as `a[n - 1]` for `n == 0`, the clause fails only where it uses it: `n == 0 || result == old(a[n - 1])` is fine, and so is an `old` in a clause for a variant that is not returned then. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
 
 ```silk
 enum ParseError { Empty, NotADigit }
@@ -193,7 +193,7 @@ A plain `enum`, one without payloads, may hold any value of its integer type. On
 
 ## Calls
 
-A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. A function without a contract is looked into at each call. If the address of the called function is a choice of up to eight functions of the program, as with `isUp ? next : last` or a small constant table, each of them is looked into.
+A call to a function with a contract is seen through that contract. The caller proves the `requires`, and then knows the `ensures` and nothing else. What the function writes through a `&mut T` or `&mut [T]` stays inside that value or slice, so the rest of an array keeps its content when a part of it is passed on. Through a raw pointer the function may write the whole object. The same goes for a reference or a slice inside a struct: a caller that has to know what is next to it passes the slice as an argument of its own. A function without a contract is looked into at each call. If the address of the called function is a choice of up to eight functions of the program, as with `isUp ? next : last` or a small constant table, each of them is looked into.
 
 ```silk
 fn next(x: u32) -> u32
@@ -215,6 +215,7 @@ fn twice(x: u32) -> u32
 $ silk verify calls.silk
 calls.silk:12:15: error: cannot show that this call keeps the `requires` of `calls.next`: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
   in the contract of `calls.twice`
+calls.silk:2:3: note: this is what the call has to keep
 calls.silk:10:3: error: cannot show that this `ensures` holds: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
   in the contract of `calls.twice`
 2 contracts: 1 proved, 1 unknown (1.8 ms)
@@ -313,6 +314,30 @@ The default methods of an ambient interface have to keep its contracts as well. 
   With `i <= data.len` alone the `ensures` is `unknown`, because `found` could be anything.
 - **Write bounds that cannot wrap.** Prefer `at <= len && n <= len - at` to `at + n <= len`.
 - **Split a function.** Give the hard step a function of its own with a `requires` and an `ensures`. Its proof does not see the rest, and its callers do not see its body.
+- **Fill a new `Vec` through a helper.** A new vector has no memory yet, and an `invariant` cannot say when that changes, since its fields are private. In a function that gets the vector as a `&mut Vec<T>`, its length is enough:
+
+  ```silk
+  fn addEvens(out: &mut Vec<u32>, xs: &[u32]) -> Result<bool, AllocError>
+    requires { out.len() == 0 }
+    ensures .Ok(_) { out.len() <= xs.len }
+  {
+    for (var i = 0usize; i < xs.len; i++)
+      invariant { i <= xs.len && out.len() <= i }
+      decreases { xs.len - i }
+    {
+      if (xs[i] % 2 == 0) { try out.push(xs[i]) }
+    }
+    return .Ok(true)
+  }
+
+  fn evens(a: AllocRef, xs: &[u32]) -> Result<Vec<u32>, AllocError>
+    ensures .Ok(v) { v.len() <= xs.len }
+  {
+    var v = Vec<u32>.new(a)
+    try addEvens(&mut v, xs)
+    return .Ok(v)
+  }
+  ```
 - **Say what a helper gives back.** "Say it in an `ensures`" names the function whose contract is too weak.
 - **Raise the budget last.** "The solver gave up" usually comes from multiplying or dividing unknown numbers. Rounding to a multiple, as in `n / size * size`, and counting elements, as in `count * size / size`, are fine, but products of products are not. A small multiple of `--budget` is worth a try. If that does not help, change the contract: use a narrower type, a bound in `requires`, or a statement without the product.
 
