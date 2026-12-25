@@ -1,0 +1,4126 @@
+//! Interpreter for MIR (`rust.const_mir`): evaluates the bodies of constants and statics on a
+//! byte-level memory model, as rustc's const evaluation does.
+//!
+//! An evaluation ends with a value, with an error of the program (undefined behavior, a panic, an
+//! invalid final value), or as unsupported when it needs a body or an operation this crate does
+//! not have. A caller must not report an unsupported evaluation as an error of the program.
+import rust.const_eval as ce
+import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
+import rust.layout {
+  AbiSpec, AdtKind, AdtRegistry, ctzU64, LayoutEngine, LayoutId, ScalarSpec, ScalarValueKind, TagEncodingKind, U128Val, WrappingRange
+}
+import rust.lower_ssa { closureEnvTyAsPassed, CtorTargetInfo, findCtorTargetInfo, isClosureEnvBody, isFnTraitDef }
+import rust.mir {
+  AggregateKind,
+  AssertKind,
+  BinOp,
+  BodyId,
+  CastKind,
+  CoroutineBodyKind,
+  LocalId,
+  MirBody,
+  MirConst,
+  MirCrate,
+  NO_BB,
+  NO_BODY,
+  NullOp,
+  Operand,
+  Place,
+  Projection,
+  Rvalue,
+  Statement,
+  StatementKind,
+  TerminatorKind,
+  UnOp,
+}
+import rust.mono {
+  BodyLoc,
+  ConstBodyEval,
+  ConstOutcome,
+  ensureLayout,
+  ensureTraitCallSelfArg,
+  eraseRegionsInArgs,
+  eraseRegionsInTy,
+  findTraitConstDecl,
+  implementsTrackCallerDecl,
+  instantiateErasedArgs,
+  instantiateErasedTy,
+  isIgnorableZstTy,
+  LazyExternalMir,
+  MonoCrate,
+  MonoItemKind,
+  resolveConcreteCall,
+  resolveCallableReceiverTarget,
+  selectedImplArgs,
+}
+import rust.options { RustOptions }
+import rust.span { IdentInterner, NO_SYMBOL, SourceMap, Span, SymbolId }
+import rust.traits { ImplSourceKind, InferTable, NO_TRAIT_IDX, substTy, TraitEnv, TraitSolver }
+import rust.metadata as meta
+import rust.metadata { CrateMetadata }
+import rust.typeck { CrateTypeckResult, DeferredConst }
+import rust.types {
+  Abi,
+  closureCapturesEnd,
+  ConstVal,
+  ConstValKind,
+  DefId,
+  ExistentialPredKind,
+  GenericArg,
+  GenericArgKind,
+  GenericArgs,
+  IntTy,
+  Mutability,
+  NO_TY,
+  REGION_ERASED,
+  TY_FLAG_PARAM,
+  TyId,
+  TyKind,
+  TyNode,
+  TypeArena,
+  UintTy,
+}
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.num { f32FromBits, f32ToBits, f64FromBits, f64ToBits }
+import std.text as text
+
+const U64_MAX: u64 = ~0u64
+const NO_SLOT: u32 = ~0u32
+/// rustc's limit on nested calls during const evaluation (`recursion_limit`'s default).
+const MAX_FRAMES: usize = 128usize
+/// Terminators after which rustc's `long_running_const_eval` lint fires.
+const LINT_STEPS: u64 = 2000000u64
+/// Terminators after which this evaluator gives up when that lint is allowed.
+const MAX_STEPS: u64 = 60000000u64
+const MAX_ALLOC_BYTES: u64 = 1u64 << 27u64
+const MAX_CONST_DEPTH: u32 = 48u32
+
+/// Why an evaluation stopped without a value.
+pub enum Fail : u8 {
+  Alloc,
+  /// An error of the program, described by the machine's `errMsg` and `errSpan`.
+  Program,
+  /// The value depends on another constant whose error was already reported.
+  Reported,
+  /// Something this evaluator does not model.
+  Unsupported,
+}
+
+fn isUtf8(s: &[u8]) -> bool {
+  var i: usize = 0usize
+  while (i < s.len) {
+    const b = s[i]
+    if (b < 0x80u8) {
+      i += 1usize
+      continue
+    }
+    const n: usize = (b >= 0xC2u8 && b <= 0xDFu8) ? 2usize : ((b >= 0xE0u8 && b <= 0xEFu8) ? 3usize : ((b >= 0xF0u8 && b <= 0xF4u8) ? 4usize : 0usize))
+    if (n == 0usize || i + n > s.len) { return false }
+    const c = s[i + 1usize]
+    if ((b == 0xE0u8 && c < 0xA0u8) || (b == 0xEDu8 && c > 0x9Fu8) || (b == 0xF0u8 && c < 0x90u8) || (b == 0xF4u8 && c > 0x8Fu8)) { return false }
+    for (var k: usize = 1usize; k < n; k++) {
+      if ((s[i + k] & 0xC0u8) != 0x80u8) { return false }
+    }
+    i += n
+  }
+  return true
+}
+
+fn containsStr(s: &[u8], needle: &[u8]) -> bool {
+  for (var i: usize = 0; i + needle.len <= s.len; i++) {
+    if (text.startsWith(s[i..s.len], needle)) { return true }
+  }
+  return false
+}
+
+fn al<T>(r: Result<T, AllocError>) -> Result<T, Fail> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(Fail.Alloc),
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Memory
+// -------------------------------------------------------------------------------------------------
+pub enum AllocKind : u8 {
+  Memory,
+  /// A function; its address is only good for calls and comparisons.
+  Fn,
+  /// The vtable of a concrete type for a trait.
+  Vtable,
+}
+
+/// Where a pointer stored in an allocation leads.
+pub struct Reloc {
+  off: u64,
+  slot: u32,
+  gen: u32,
+}
+
+/// Evaluation state of the initializer behind a static's allocation.
+pub enum StaticState : u8 {
+  NotStatic,
+  Pending,
+  Running,
+  Done,
+  Failed,
+  /// The value cannot be read at compile time (`extern` statics, thread locals).
+  Opaque,
+}
+
+pub owned struct Alloc {
+  /// Distinguishes the successive allocations that use this slot: a pointer with another
+  /// generation dangles.
+  gen: u32,
+  live: bool,
+  kind: AllocKind,
+  readonly: bool,
+  /// Whether a pointer to it was made.
+  exposed: bool,
+  isMutStatic: bool,
+  staticState: StaticState,
+  align: u32,
+  /// Index into the machine's function or vtable targets.
+  target: u32,
+  staticDef: DefId,
+  outId: ce.AllocId,
+  bytes: Vec<u8>,
+  init: Vec<u8>,
+  /// Sorted by offset.
+  relocs: Vec<Reloc>,
+}
+
+/// A pointer: an offset into an allocation, or an absolute address when `slot` is `NO_SLOT`.
+pub struct Ptr {
+  slot: u32,
+  gen: u32,
+  off: u64,
+}
+
+/// A scalar of up to 16 bytes. With a `slot`, it is a pointer and `lo` its offset.
+pub struct Sc {
+  lo: u64,
+  hi: u64,
+  slot: u32,
+  gen: u32,
+}
+
+/// A typed memory location.
+pub struct Loc {
+  ptr: Ptr,
+  meta: Sc,
+  hasMeta: bool,
+  ty: TyId,
+  variant: u32,
+  /// Alignment that an access must satisfy, when the location was reached through a pointer.
+  align: u32,
+}
+
+pub enum ValKind : u8 {
+  Zst,
+  One,
+  Two,
+  Mem,
+}
+
+/// The value of an operand: up to two scalars, or a location to copy it from.
+pub struct Val {
+  ty: TyId,
+  kind: ValKind,
+  a: Sc,
+  b: Sc,
+  aSize: u8,
+  bSize: u8,
+  bOff: u64,
+  loc: Loc,
+}
+
+pub struct FnTarget {
+  defId: DefId,
+  args: GenericArgs,
+  isClosure: bool,
+  slot: u32,
+}
+
+pub struct VtTarget {
+  concreteTy: TyId,
+  traitDef: DefId,
+  traitArgs: GenericArgs,
+  size: u64,
+  align: u32,
+  slot: u32,
+}
+
+pub struct FieldAt {
+  off: u64,
+  ty: TyId,
+}
+
+pub struct SizeAlign {
+  size: u64,
+  align: u32,
+}
+
+/// Whether a scalar of this kind holds a pointer.
+fn isPtrSpec(s: ScalarSpec) -> bool {
+  return s.kind == ScalarValueKind.Pointer
+}
+
+fn pushHex(b: &mut ByteBuf, v: u64) -> Result<bool, AllocError> {
+  var sh: i32 = 60
+  while (sh > 0 && ((v >> @cast<u64>(sh)) & 0xFu64) == 0u64) { sh -= 4 }
+  while (sh >= 0) {
+    const d = @cast<u8>((v >> @cast<u64>(sh)) & 0xFu64)
+    _ = try b.push((d < 10u8) ? ('0' + d) : ('a' + (d - 10u8)))
+    sh -= 4
+  }
+  return .Ok(true)
+}
+
+fn scalar(lo: u64, hi: u64) -> Sc {
+  return Sc { .lo = lo, .hi = hi, .slot = NO_SLOT, .gen = 0u32 }
+}
+
+fn scalarU64(v: u64) -> Sc {
+  return scalar(v, 0u64)
+}
+
+fn scalarOfPtr(p: Ptr) -> Sc {
+  return Sc { .lo = p.off, .hi = 0u64, .slot = p.slot, .gen = p.gen }
+}
+
+fn ptrOfScalar(s: Sc) -> Ptr {
+  return Ptr { .slot = s.slot, .gen = s.gen, .off = s.lo }
+}
+
+fn absolutePtr(addr: u64) -> Ptr {
+  return Ptr { .slot = NO_SLOT, .gen = 0u32, .off = addr }
+}
+
+fn ptrAdd(p: Ptr, off: u64) -> Ptr {
+  return Ptr { .slot = p.slot, .gen = p.gen, .off = p.off + off }
+}
+
+fn locOf(ptr: Ptr, ty: TyId) -> Loc {
+  return Loc {
+    .ptr = ptr, .meta = scalarU64(0u64), .hasMeta = false, .ty = ty, .variant = 0u32, .align = 0u32
+  }
+}
+
+fn zstVal(ty: TyId) -> Val {
+  return Val {
+    .ty = ty, .kind = ValKind.Zst, .a = scalarU64(0u64), .b = scalarU64(0u64), .aSize = 0u8, .bSize = 0u8, .bOff = 0u64,
+    .loc = locOf(absolutePtr(1u64), ty),
+  }
+}
+
+fn oneVal(ty: TyId, s: Sc, size: u8) -> Val {
+  var v = zstVal(ty)
+  v.kind = ValKind.One
+  v.a = s
+  v.aSize = size
+  return v
+}
+
+fn twoVal(ty: TyId, a: Sc, aSize: u8, b: Sc, bSize: u8, bOff: u64) -> Val {
+  var v = oneVal(ty, a, aSize)
+  v.kind = ValKind.Two
+  v.b = b
+  v.bSize = bSize
+  v.bOff = bOff
+  return v
+}
+
+fn memVal(loc: Loc) -> Val {
+  var v = zstVal(loc.ty)
+  v.kind = ValKind.Mem
+  v.loc = loc
+  return v
+}
+
+fn alignTo(v: u64, a: u64) -> u64 {
+  return (a <= 1u64) ? v : ((v + a - 1u64) & ~(a - 1u64))
+}
+
+/// Index of the first relocation at or after `off`.
+fn relocLowerBound(rs: &[Reloc], off: u64) -> usize {
+  var lo: usize = 0
+  var hi = rs.len
+  while (lo < hi) {
+    const mid = (lo + hi) / 2usize
+    if (rs[mid].off < off) { lo = mid + 1usize } else { hi = mid }
+  }
+  return lo
+}
+
+// -------------------------------------------------------------------------------------------------
+// Machine
+// -------------------------------------------------------------------------------------------------
+pub struct LocalSlot {
+  slot: u32,
+  ty: TyId,
+}
+
+pub owned struct Frame {
+  loc: BodyLoc,
+  args: GenericArgs,
+  selfTy: TyId,
+  bb: u32,
+  stmt: usize,
+  span: Span,
+  trackCaller: bool,
+  /// Whether the arithmetic of this body is always checked (the initializer of a constant).
+  checksOverflow: bool,
+  locals: Vec<LocalSlot>,
+  dest: Loc,
+  retBb: u32,
+}
+
+pub enum CalleeKind : u8 {
+  Missing,
+  Body,
+  Intrinsic,
+  Ctor,
+  Builtin,
+  CloneShim,
+  /// The first argument is a function pointer.
+  FnPointer,
+  Panic,
+}
+
+pub struct Callee {
+  kind: CalleeKind,
+  defId: DefId,
+  args: GenericArgs,
+  selfTy: TyId,
+  loc: BodyLoc,
+  name: SymbolId,
+  traitDef: DefId,
+  ctor: CtorTargetInfo,
+  trackCaller: bool,
+  isClosure: bool,
+  argCount: u32,
+}
+
+pub struct CalleeKey {
+  krate: u32,
+  index: u32,
+  argsStart: u32,
+  argsLen: u32,
+  arg0: TyId,
+}
+
+pub struct ConstKey {
+  krate: u32,
+  index: u32,
+  argsStart: u32,
+  argsLen: u32,
+}
+
+pub enum ConstState : u8 {
+  Running,
+  Done,
+  Failed,
+  Unsupported,
+}
+
+pub struct ConstEntry {
+  state: ConstState,
+  slot: u32,
+  ty: TyId,
+}
+
+/// The type of the static that `slot` holds.
+pub struct StaticTy {
+  slot: u32,
+  ty: TyId,
+}
+
+/// A failed evaluation: what it was of, and rustc's message for it.
+pub owned struct Report {
+  pub defId: DefId,
+  pub args: GenericArgs,
+  pub span: Span,
+  pub msg: ByteBuf,
+  pub uncoded: bool,
+  pub taken: bool,
+}
+
+/// State kept between evaluations: memory of finished constants and statics, and caches.
+pub owned struct Machine {
+  _alloc: AllocRef,
+  allocs: Vec<Alloc>,
+  freeSlots: Vec<u32>,
+  frames: Vec<Frame>,
+  fnTargets: Vec<FnTarget>,
+  vtTargets: Vec<VtTarget>,
+  callees: HashMap<CalleeKey, Callee>,
+  consts: HashMap<ConstKey, ConstEntry>,
+  statics: HashMap<DefId, u32>,
+  /// Allocations of the AST evaluator already copied into this machine's memory.
+  imported: HashMap<ce.AllocId, u32>,
+  scratchBytes: Vec<u8>,
+  scratchInit: Vec<u8>,
+  scratchRelocs: Vec<Reloc>,
+  steps: u64,
+  constDepth: u32,
+  /// The static whose initializer runs, if any: it may write to its own memory.
+  curRootIsStatic: bool,
+  rootSpan: Span,
+  errSpan: Span,
+  errMsg: ByteBuf,
+  /// Whether the error is reported without rustc's E0080 code.
+  errUncoded: bool,
+  pub reports: Vec<Report>,
+  staticTys: Vec<StaticTy>,
+  /// Whether `long_running_const_eval` is allowed in the crate.
+  pub longEvalAllowed: bool,
+}
+
+impl Machine {
+  pub fn new(a: AllocRef) -> Machine {
+    return Machine {
+      ._alloc = a,
+      .allocs = Vec<Alloc>.new(a),
+      .freeSlots = Vec<u32>.new(a),
+      .frames = Vec<Frame>.new(a),
+      .fnTargets = Vec<FnTarget>.new(a),
+      .vtTargets = Vec<VtTarget>.new(a),
+      .callees = HashMap<CalleeKey, Callee>.new(a),
+      .consts = HashMap<ConstKey, ConstEntry>.new(a),
+      .statics = HashMap<DefId, u32>.new(a),
+      .imported = HashMap<ce.AllocId, u32>.new(a),
+      .scratchBytes = Vec<u8>.new(a),
+      .scratchInit = Vec<u8>.new(a),
+      .scratchRelocs = Vec<Reloc>.new(a),
+      .steps = 0u64,
+      .constDepth = 0u32,
+      .curRootIsStatic = false,
+      .rootSpan = Span.empty(),
+      .errSpan = Span.empty(),
+      .errMsg = ByteBuf.new(a),
+      .errUncoded = false,
+      .reports = Vec<Report>.new(a),
+      .staticTys = Vec<StaticTy>.new(a),
+      .longEvalAllowed = false,
+    }
+  }
+
+  fn at(self: &mut Self, slot: u32) -> &mut Alloc {
+    return &mut self.allocs.asMutSlice()[@cast<usize>(slot)]
+  }
+
+  fn get(self: &Self, slot: u32) -> &Alloc {
+    return &self.allocs.asSlice()[@cast<usize>(slot)]
+  }
+
+  fn newAlloc(self: &mut Self, kind: AllocKind, size: u64, align: u32) -> Result<Ptr, Fail> {
+    if (size > MAX_ALLOC_BYTES) { return .Err(Fail.Unsupported) }
+    const n = @cast<usize>(size)
+    if let .Some(s) = self.freeSlots.pop() {
+      const m = self.at(s)
+      m.gen += 1u32
+      m.live = true
+      m.kind = kind
+      m.readonly = false
+      m.exposed = false
+      m.isMutStatic = false
+      m.staticState = StaticState.NotStatic
+      m.align = align
+      m.target = 0u32
+      m.staticDef = DefId.invalid()
+      m.outId = ce.NO_ALLOC
+      m.bytes.clear()
+      m.init.clear()
+      m.relocs.clear()
+      _ = try al(m.bytes.pushRepeated(0u8, n))
+      _ = try al(m.init.pushRepeated(0u8, n))
+      return .Ok(Ptr { .slot = s, .gen = m.gen, .off = 0u64 })
+    }
+    const s = @cast<u32>(self.allocs.len())
+    _ = try al(self.allocs.push(Alloc {
+      .gen = 1u32,
+      .live = true,
+      .kind = kind,
+      .readonly = false,
+      .exposed = false,
+      .isMutStatic = false,
+      .staticState = StaticState.NotStatic,
+      .align = align,
+      .target = 0u32,
+      .staticDef = DefId.invalid(),
+      .outId = ce.NO_ALLOC,
+      .bytes = try al(Vec<u8>.zeroed(self._alloc, n)),
+      .init = try al(Vec<u8>.zeroed(self._alloc, n)),
+      .relocs = Vec<Reloc>.new(self._alloc),
+    }))
+    return .Ok(Ptr { .slot = s, .gen = 1u32, .off = 0u64 })
+  }
+
+  fn freeAlloc(self: &mut Self, slot: u32) -> Result<bool, Fail> {
+    const al0 = self._alloc
+    const m = self.at(slot)
+    if (!m.live) { return .Ok(true) }
+    m.live = false
+    if (m.bytes.cap() > 4096usize) {
+      m.bytes = Vec<u8>.new(al0)
+      m.init = Vec<u8>.new(al0)
+      m.relocs = Vec<Reloc>.new(al0)
+    }
+    _ = try al(self.freeSlots.push(slot))
+    return .Ok(true)
+  }
+
+  fn hasRelocIn(self: &Self, slot: u32, off: u64, size: u64, ptrBytes: u64) -> bool {
+    const rs = self.get(slot).relocs.asSlice()
+    if (rs.len == 0usize) { return false }
+    const from = (off >= ptrBytes - 1u64) ? (off - (ptrBytes - 1u64)) : 0u64
+    const i = relocLowerBound(rs, from)
+    return i < rs.len && rs[i].off < off + size
+  }
+
+  fn relocAt(self: &Self, slot: u32, off: u64) -> Option<Reloc> {
+    const rs = self.get(slot).relocs.asSlice()
+    if (rs.len == 0usize) { return .None }
+    const i = relocLowerBound(rs, off)
+    if (i < rs.len && rs[i].off == off) { return .Some(rs[i]) }
+    return .None
+  }
+
+  /// Removes the pointers stored in `[off, off + size)`, including ones that straddle its ends.
+  fn clearRelocs(self: &mut Self, slot: u32, off: u64, size: u64, ptrBytes: u64) {
+    if (!self.hasRelocIn(slot, off, size, ptrBytes)) { return }
+    const m = self.at(slot)
+    const from = (off >= ptrBytes - 1u64) ? (off - (ptrBytes - 1u64)) : 0u64
+    const lo = relocLowerBound(m.relocs.asSlice(), from)
+    var hi = lo
+    const n = m.relocs.len()
+    while (hi < n && m.relocs.asSlice()[hi].off < off + size) { hi += 1usize }
+    // The rest of a partly overwritten pointer is not usable data any more.
+    const first = m.relocs.asSlice()[lo].off
+    for (var i = first; i < off; i++) { m.init.asMutSlice()[@cast<usize>(i)] = 0u8 }
+    const lastEnd = m.relocs.asSlice()[hi - 1usize].off + ptrBytes
+    for (var i = off + size; i < lastEnd; i++) { m.init.asMutSlice()[@cast<usize>(i)] = 0u8 }
+    for (var i = hi; i < n; i++) {
+      const r = m.relocs.asSlice()[i]
+      m.relocs.asMutSlice()[lo + (i - hi)] = r
+    }
+    m.relocs.truncate(n - (hi - lo))
+  }
+
+  fn addReloc(self: &mut Self, slot: u32, r: Reloc) -> Result<bool, Fail> {
+    const m = self.at(slot)
+    const i = relocLowerBound(m.relocs.asSlice(), r.off)
+    if (i == m.relocs.len()) {
+      _ = try al(m.relocs.push(r))
+    } else if (m.relocs.asSlice()[i].off == r.off) {
+      m.relocs.asMutSlice()[i] = r
+    } else {
+      _ = try al(m.relocs.insert(i, r))
+    }
+    return .Ok(true)
+  }
+
+  /// Writes a scalar without access checks.
+  fn putScalar(self: &mut Self, slot: u32, off: u64, size: u64, s: Sc, ptrBytes: u64) -> Result<bool, Fail> {
+    self.clearRelocs(slot, off, size, ptrBytes)
+    const m = self.at(slot)
+    const o = @cast<usize>(off)
+    ce.writeIntLeToSlice(m.bytes.asMutSlice(), o, @cast<usize>(size), s.lo, s.hi)
+    const ini = m.init.asMutSlice()
+    for (var i: usize = 0; i < @cast<usize>(size); i++) { ini[o + i] = 1u8 }
+    if (s.slot != NO_SLOT && size == ptrBytes) {
+      _ = try self.addReloc(slot, Reloc { .off = off, .slot = s.slot, .gen = s.gen })
+    }
+    return .Ok(true)
+  }
+
+  /// Copies `size` bytes with their initialization state and pointers, without access checks.
+  fn copyRaw(self: &mut Self, src: Ptr, dst: Ptr, size: u64, ptrBytes: u64) -> Result<bool, Fail> {
+    if (size == 0u64) { return .Ok(true) }
+    const n = @cast<usize>(size)
+    const so = @cast<usize>(src.off)
+    self.scratchBytes.clear()
+    self.scratchInit.clear()
+    self.scratchRelocs.clear()
+    {
+      const m = &self.allocs.asSlice()[@cast<usize>(src.slot)]
+      _ = try al(self.scratchBytes.pushSlice(m.bytes.asSlice()[so..(so + n)]))
+      _ = try al(self.scratchInit.pushSlice(m.init.asSlice()[so..(so + n)]))
+      const rs = m.relocs.asSlice()
+      if (rs.len > 0usize) {
+        for (var i = relocLowerBound(rs, src.off); i < rs.len && rs[i].off + ptrBytes <= src.off + size; i++) {
+          _ = try al(self.scratchRelocs.push(Reloc {
+            .off = rs[i].off - src.off + dst.off, .slot = rs[i].slot, .gen = rs[i].gen
+          }))
+        }
+      }
+    }
+    self.clearRelocs(dst.slot, dst.off, size, ptrBytes)
+    const dO = @cast<usize>(dst.off)
+    {
+      const m = &mut self.allocs.asMutSlice()[@cast<usize>(dst.slot)]
+      const db = m.bytes.asMutSlice()
+      const di = m.init.asMutSlice()
+      const sb = self.scratchBytes.asSlice()
+      const si = self.scratchInit.asSlice()
+      for (var i: usize = 0; i < n; i++) {
+        db[dO + i] = sb[i]
+        di[dO + i] = si[i]
+      }
+    }
+    for (var i: usize = 0; i < self.scratchRelocs.len(); i++) {
+      const r = self.scratchRelocs.asSlice()[i]
+      _ = try self.addReloc(dst.slot, r)
+    }
+    return .Ok(true)
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Interpreter
+// -------------------------------------------------------------------------------------------------
+/// The crate-wide state an evaluation reads.
+pub struct Interp<'a> {
+  pub a: AllocRef,
+  pub m: &'a mut Machine,
+  pub options: &'a RustOptions,
+  pub mir: &'a MirCrate,
+  pub lazyExts: &'a mut [LazyExternalMir],
+  pub externMeta: &'a [&'a CrateMetadata],
+  /// Where the bodies and attributes of all items are.
+  pub index: &'a MonoCrate,
+  pub types: &'a mut TypeArena,
+  pub layouts: &'a mut LayoutEngine,
+  pub adts: &'a AdtRegistry,
+  pub traitEnv: &'a mut TraitEnv,
+  pub solver: &'a mut TraitSolver,
+  pub constInterp: &'a mut ce.ConstInterp,
+  /// Allocations of the statics typeck's evaluator produced, by local index.
+  pub staticAllocs: &'a HashMap<u32, ce.AllocId>,
+  pub interner: &'a IdentInterner,
+  pub sourceMapOpt: Option<&'a SourceMap>,
+  /// Constants and statics whose own body has errors: their value is unknown.
+  pub tainted: &'a HashMap<u32, bool>,
+}
+
+impl<'a> Interp<'a> {
+  // -----------------------------------------------------------------------------------------------
+  // Errors
+  // -----------------------------------------------------------------------------------------------
+  /// Records an error of the program at the innermost frame that has a source position and is not
+  /// `#[track_caller]`.
+  fn ub(self: &mut Self, msg: &[u8]) -> Fail {
+    self.m.errMsg.clear()
+    self.m.errUncoded = false
+    if let .Err(_) = self.m.errMsg.pushBytes(msg) { return Fail.Alloc }
+    self.m.errSpan = self.errorSpan()
+    return Fail.Program
+  }
+
+  fn errorSpan(self: &Self) -> Span {
+    const fs = self.m.frames.asSlice()
+    for (var i = fs.len; i > 0usize; i--) {
+      const f = &fs[i - 1usize]
+      if (f.trackCaller || f.span.isEmpty()) { continue }
+      return f.span
+    }
+    return self.m.rootSpan
+  }
+
+  fn ptrBytes(self: &Self) -> u64 {
+    return @cast<u64>(self.layouts.ctarget.pointerLayout().size)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Types and layouts
+  // -----------------------------------------------------------------------------------------------
+  fn lay(self: &mut Self, tyIn: TyId) -> Result<LayoutId, Fail> {
+    if let .Some(l) = self.layouts.lookupCached(tyIn) { return .Ok(l) }
+    var ty = tyIn
+    if (isIgnorableZstTy(self.types, ty)) { ty = self.types.tyUnit }
+    if (ty != NO_TY && (self.types.tyFlags(ty) & TY_FLAG_PARAM) != 0u8) { return .Err(Fail.Unsupported) }
+    return match ensureLayout(self.a, self.types, self.traitEnv, self.solver, self.layouts, self.adts, ty, 0u32) {
+      .Ok(l) => .Ok(l),
+      .Err(_) => .Err(Fail.Unsupported),
+    }
+  }
+
+  fn sizeOf(self: &mut Self, ty: TyId) -> Result<u64, Fail> {
+    const l = try self.lay(ty)
+    return .Ok(self.layouts.get(l).size)
+  }
+
+  fn alignOf(self: &mut Self, ty: TyId) -> Result<u32, Fail> {
+    const l = try self.lay(ty)
+    const al0 = self.layouts.get(l).align
+    return .Ok((al0 == 0u32) ? 1u32 : al0)
+  }
+
+  /// Offset and type of field `idx` in variant `variant` of `ty`.
+  fn fieldOf(self: &mut Self, ty: TyId, variant: u32, idx: u32) -> Result<FieldAt, Fail> {
+    const l = try self.lay(ty)
+    const fi = @cast<usize>(idx)
+    const t = self.layouts.get(l)
+    if let .Multiple { variants, .. } = &t.variants {
+      const vs = variants.asSlice()
+      for (var vi: usize = 0; vi < vs.len; vi++) {
+        if (vs[vi].variantIdx != variant) { continue }
+        if let .Arbitrary { offsets, fieldTypes, .. } = &vs[vi].fields {
+          if (fi < offsets.len()) {
+            return .Ok(FieldAt { .off = offsets.asSlice()[fi], .ty = fieldTypes.asSlice()[fi] })
+          }
+        }
+        return .Err(Fail.Unsupported)
+      }
+      return .Err(Fail.Unsupported)
+    }
+    match &t.fields {
+      .Arbitrary { offsets, fieldTypes, .. } => {
+        if (fi < offsets.len()) {
+          return .Ok(FieldAt { .off = offsets.asSlice()[fi], .ty = fieldTypes.asSlice()[fi] })
+        }
+      },
+      .Union { fieldTypes } => {
+        if (fi < fieldTypes.len()) { return .Ok(FieldAt { .off = 0u64, .ty = fieldTypes.asSlice()[fi] }) }
+      },
+      _ => {},
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn inst(self: &mut Self, fi: usize, ty: TyId) -> Result<TyId, Fail> {
+    const args = self.m.frames.asSlice()[fi].args
+    const st = self.m.frames.asSlice()[fi].selfTy
+    return al(instantiateErasedTy(self.a, self.types, self.traitEnv, self.solver, ty, st, args))
+  }
+
+  fn intBits(self: &Self, ty: TyId) -> u16 {
+    const n = self.types.node(ty)
+    const pb = @cast<u32>(self.ptrBytes() * 8u64)
+    return match n.kind {
+      TyKind.Int => @cast<u16>(n.intTy.bitWidth(pb)),
+      TyKind.Uint => @cast<u16>(n.uintTy.bitWidth(pb)),
+      TyKind.Bool => 8u16,
+      TyKind.Char => 32u16,
+      _ => @cast<u16>(pb),
+    }
+  }
+
+  fn isSigned(self: &Self, ty: TyId) -> bool {
+    return self.types.node(ty).kind == TyKind.Int
+  }
+
+  fn isPtrTy(self: &Self, ty: TyId) -> bool {
+    const k = self.types.node(ty).kind
+    return k == TyKind.Ref || k == TyKind.RawPtr || k == TyKind.FnPtr
+  }
+
+  /// The pointee of a reference, raw pointer, `Box` or `NonNull`.
+  fn pointeeOf(self: &Self, ty: TyId) -> TyId {
+    const n = self.types.node(ty)
+    if (n.kind == TyKind.Ref || n.kind == TyKind.RawPtr) { return n.inner }
+    if (n.kind == TyKind.Adt && (n.defId.equals(self.traitEnv.wellKnown.tyBox) || n.defId.equals(self.traitEnv.wellKnown.tyNonNull))) {
+      const ga = self.types.genericArgsSlice(n.args)
+      if (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) { return ga[0].ty }
+    }
+    return NO_TY
+  }
+
+  /// The unsized type that decides the metadata of a pointer to `ty`, or `ty`'s sized tail.
+  fn tailOf(self: &mut Self, tyIn: TyId) -> Result<TyId, Fail> {
+    var ty = tyIn
+    for (var d: u32 = 0u32; d < 32u32 && ty != NO_TY; d++) {
+      const n = *self.types.node(ty)
+      if (n.kind == TyKind.Tuple && n.tyList.len > 0u32) {
+        ty = self.types.tyListSlice(n.tyList)[@cast<usize>(n.tyList.len) - 1usize]
+        continue
+      }
+      if (n.kind != TyKind.Adt) { return .Ok(ty) }
+      const def = match self.traitEnv.getAdt(n.defId) {
+        .Some(x) => x,
+        .None => { return .Ok(ty) },
+      }
+      if (def.adtKind != meta.AdtKind.Struct || def.fields.isEmpty()) { return .Ok(ty) }
+      const lastTy = def.fields.asSlice()[def.fields.len() - 1usize].ty
+      ty = try al(instantiateErasedTy(self.a, self.types, self.traitEnv, self.solver, lastTy, NO_TY, n.args))
+    }
+    return .Ok(ty)
+  }
+
+  fn isUnsizedTy(self: &mut Self, ty: TyId) -> Result<bool, Fail> {
+    const k = self.types.node(try self.tailOf(ty)).kind
+    return .Ok(k == TyKind.Slice || k == TyKind.Str || k == TyKind.Dynamic)
+  }
+
+  /// Size and alignment of the value at `p`, which may be unsized.
+  fn dynSizeAlign(self: &mut Self, p: Loc) -> Result<SizeAlign, Fail> {
+    const n = *self.types.node(p.ty)
+    if (n.kind == TyKind.Str) { return .Ok(SizeAlign { .size = p.meta.lo, .align = 1u32 }) }
+    if (n.kind == TyKind.Slice) {
+      const es = try self.sizeOf(n.inner)
+      const len = p.meta.lo
+      if (es != 0u64 && len > (1u64 << 62u64) / es) {
+        return .Err(self.ub("invalid metadata in wide pointer: slice is bigger than largest supported object"))
+      }
+      return .Ok(SizeAlign { .size = es * len, .align = try self.alignOf(n.inner) })
+    }
+    if (n.kind == TyKind.Dynamic) {
+      const vt = try self.vtableOf(p.meta)
+      return .Ok(SizeAlign { .size = vt.size, .align = vt.align })
+    }
+    if (!try self.isUnsizedTy(p.ty)) {
+      return .Ok(SizeAlign { .size = try self.sizeOf(p.ty), .align = try self.alignOf(p.ty) })
+    }
+    // The last field of a struct or tuple is the unsized one.
+    var last: u32 = 0u32
+    if (n.kind == TyKind.Tuple) {
+      last = n.tyList.len - 1u32
+    } else if let .Some(def) = self.traitEnv.getAdt(n.defId) {
+      last = @cast<u32>(def.fields.len()) - 1u32
+    }
+    const f = try self.fieldOf(p.ty, 0u32, last)
+    var tail = p
+    tail.ty = f.ty
+    const t = try self.dynSizeAlign(tail)
+    const headAl = try self.alignOf(p.ty)
+    const fullAl = (t.align > headAl) ? t.align : headAl
+    const sz = alignTo(alignTo(f.off, @cast<u64>(t.align)) + t.size, @cast<u64>(fullAl))
+    return .Ok(SizeAlign { .size = sz, .align = fullAl })
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Pointers to functions and vtables
+  // -----------------------------------------------------------------------------------------------
+  fn fnPtrTo(self: &mut Self, defId: DefId, args: GenericArgs, isClosure: bool) -> Result<Sc, Fail> {
+    const ts = self.m.fnTargets.asSlice()
+    for (var i: usize = 0; i < ts.len; i++) {
+      if (ts[i].defId.equals(defId) && ts[i].args.equals(args) && ts[i].isClosure == isClosure) {
+        const s = ts[i].slot
+        return .Ok(Sc { .lo = 0u64, .hi = 0u64, .slot = s, .gen = self.m.get(s).gen })
+      }
+    }
+    const p = try self.m.newAlloc(AllocKind.Fn, 0u64, 1u32)
+    const nt = @cast<u32>(self.m.fnTargets.len())
+    self.m.at(p.slot).target = nt
+    _ = try al(self.m.fnTargets.push(FnTarget { .defId = defId, .args = args, .isClosure = isClosure, .slot = p.slot }))
+    return .Ok(scalarOfPtr(p))
+  }
+
+  /// The vtable pointer of `concrete` for the principal trait of `dynTy`.
+  fn vtablePtr(self: &mut Self, concreteIn: TyId, dynTy: TyId) -> Result<Sc, Fail> {
+    const concrete = try al(eraseRegionsInTy(self.a, self.types, concreteIn))
+    var tDef = DefId.invalid()
+    var tArgs = GenericArgs.empty()
+    const preds = self.types.predListSlice(self.types.node(dynTy).preds)
+    for (var i: usize = 0; i < preds.len; i++) {
+      if (preds[i].kind == ExistentialPredKind.Trait && preds[i].defId.isValid()) {
+        tDef = preds[i].defId
+        tArgs = preds[i].args
+        break
+      }
+    }
+    tArgs = try al(eraseRegionsInArgs(self.a, self.types, tArgs))
+    const ts = self.m.vtTargets.asSlice()
+    for (var i: usize = 0; i < ts.len; i++) {
+      if (ts[i].concreteTy == concrete && ts[i].traitDef.equals(tDef) && ts[i].traitArgs.equals(tArgs)) {
+        const s = ts[i].slot
+        return .Ok(Sc { .lo = 0u64, .hi = 0u64, .slot = s, .gen = self.m.get(s).gen })
+      }
+    }
+    const sz = try self.sizeOf(concrete)
+    const alg = try self.alignOf(concrete)
+    const p = try self.m.newAlloc(AllocKind.Vtable, 0u64, 8u32)
+    const nt = @cast<u32>(self.m.vtTargets.len())
+    self.m.at(p.slot).target = nt
+    _ = try al(self.m.vtTargets.push(VtTarget {
+      .concreteTy = concrete, .traitDef = tDef, .traitArgs = tArgs, .size = sz, .align = alg, .slot = p.slot,
+    }))
+    return .Ok(scalarOfPtr(p))
+  }
+
+  fn vtableOf(self: &mut Self, s: Sc) -> Result<VtTarget, Fail> {
+    if (s.slot != NO_SLOT) {
+      const m = self.m.get(s.slot)
+      if (m.kind == AllocKind.Vtable && s.lo == 0u64) {
+        return .Ok(self.m.vtTargets.asSlice()[@cast<usize>(m.target)])
+      }
+    }
+    return .Err(self.ub("using ptr as vtable pointer but it does not point to a vtable"))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Checked access
+  // -----------------------------------------------------------------------------------------------
+  fn accessError(self: &mut Self, p: Ptr, size: u64, what: str) -> Fail {
+    var b = ByteBuf.new(self.a)
+    if let .Err(_) = self.accessMsg(&mut b, p, size, what) { return Fail.Alloc }
+    return self.ub(b.asBytes())
+  }
+
+  fn accessMsg(self: &Self, b: &mut ByteBuf, p: Ptr, size: u64, what: str) -> Result<bool, AllocError> {
+    _ = try b.pushStr(what)
+    _ = try b.pushStr(": ")
+    if (p.slot == NO_SLOT) {
+      _ = try b.pushStr("expected a pointer to ")
+      _ = try b.pushU64(size)
+      _ = try b.pushStr((size == 1u64) ? " byte of memory, but got " : " bytes of memory, but got ")
+      if (p.off == 0u64) { return b.pushStr("a null pointer") }
+      _ = try b.pushStr("0x")
+      _ = try pushHex(b, p.off)
+      return b.pushStr("[noalloc] which is a dangling pointer (it has no provenance)")
+    }
+    const m = self.m.get(p.slot)
+    if (!m.live || m.gen != p.gen) {
+      return b.pushStr("ALLOC has been freed, so this pointer is dangling")
+    }
+    const total = @cast<u64>(m.bytes.len())
+    _ = try b.pushStr("attempting to access ")
+    _ = try b.pushU64(size)
+    _ = try b.pushStr((size == 1u64) ? " byte, but got ALLOC" : " bytes, but got ALLOC")
+    if (p.off != 0u64) {
+      _ = try b.pushStr("+0x")
+      _ = try pushHex(b, p.off)
+    }
+    if (p.off >= total) {
+      _ = try b.pushStr(" which is at or beyond the end of the allocation of size ")
+      _ = try b.pushU64(total)
+      return b.pushStr((total == 1u64) ? " byte" : " bytes")
+    }
+    _ = try b.pushStr(" which is only ")
+    _ = try b.pushU64(total - p.off)
+    return b.pushStr(" bytes from the end of the allocation")
+  }
+
+  /// Checks that `p` leads to `size` bytes of live memory.
+  fn checkRange(self: &mut Self, p: Ptr, size: u64, what: str) -> Result<bool, Fail> {
+    if (size == 0u64) { return .Ok(true) }
+    if (p.slot != NO_SLOT) {
+      const m = self.m.get(p.slot)
+      const n = @cast<u64>(m.bytes.len())
+      if (m.live && m.gen == p.gen && p.off <= n && size <= n - p.off) { return .Ok(true) }
+    }
+    return .Err(self.accessError(p, size, what))
+  }
+
+  fn checkAlign(self: &mut Self, p: Ptr, align: u32) -> Result<bool, Fail> {
+    if (align <= 1u32) { return .Ok(true) }
+    const mask = @cast<u64>(align) - 1u64
+    var have: u32 = 0u32
+    if (p.slot == NO_SLOT) {
+      if ((p.off & mask) == 0u64) { return .Ok(true) }
+      have = 1u32 << ctzU64(p.off)
+    } else {
+      const ba = self.m.get(p.slot).align
+      if (ba >= align && (p.off & mask) == 0u64) { return .Ok(true) }
+      const offAl = (p.off == 0u64) ? ba : (1u32 << ctzU64(p.off))
+      have = (offAl < ba) ? offAl : ba
+    }
+    var b = ByteBuf.new(self.a)
+    _ = try al(b.pushStr("accessing memory based on pointer with alignment "))
+    _ = try al(b.pushU64(@cast<u64>(have)))
+    _ = try al(b.pushStr(", but alignment "))
+    _ = try al(b.pushU64(@cast<u64>(align)))
+    _ = try al(b.pushStr(" is required"))
+    return .Err(self.ub(b.asBytes()))
+  }
+
+  fn checkRead(self: &mut Self, l: Loc, size: u64) -> Result<bool, Fail> {
+    if (l.align > 1u32) { _ = try self.checkAlign(l.ptr, l.align) }
+    if (size == 0u64) { return .Ok(true) }
+    _ = try self.checkRange(l.ptr, size, "memory access failed")
+    const m = self.m.get(l.ptr.slot)
+    if (m.staticState == StaticState.NotStatic) { return .Ok(true) }
+    if (m.staticState == StaticState.Opaque) {
+      return .Err(self.ub("cannot access extern static"))
+    }
+    if (m.staticState == StaticState.Running) {
+      return .Err(self.ub("encountered static that tried to access itself during initialization"))
+    }
+    if (m.isMutStatic && !self.m.curRootIsStatic) {
+      return .Err(self.ub("constant accesses mutable global memory"))
+    }
+    if (m.staticState == StaticState.Done) { return .Ok(true) }
+    if (m.staticState == StaticState.Failed) { return .Err(Fail.Reported) }
+    return self.runStatic(l.ptr.slot)
+  }
+
+  fn checkWrite(self: &mut Self, l: Loc, size: u64) -> Result<bool, Fail> {
+    if (l.align > 1u32) { _ = try self.checkAlign(l.ptr, l.align) }
+    if (size == 0u64) { return .Ok(true) }
+    _ = try self.checkRange(l.ptr, size, "memory access failed")
+    const m = self.m.get(l.ptr.slot)
+    if (m.staticState != StaticState.NotStatic) {
+      if (m.staticState == StaticState.Running) { return .Ok(true) }
+      return .Err(self.ub("modifying a static's initial value from another static's initializer"))
+    }
+    if (m.readonly) {
+      return .Err(self.ub("writing to ALLOC which is read-only"))
+    }
+    return .Ok(true)
+  }
+
+  fn checkInit(self: &mut Self, p: Ptr, size: u64) -> Result<bool, Fail> {
+    const ini = self.m.get(p.slot).init.asSlice()
+    const o = @cast<usize>(p.off)
+    for (var i: usize = 0; i < @cast<usize>(size); i++) {
+      if (ini[o + i] == 0u8) {
+        return .Err(self.ub("using uninitialized data, but this operation requires initialized memory"))
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Reads the scalar of `size` bytes at `l`. Only a pointer may be read from bytes that hold one.
+  fn readScalar(self: &mut Self, l: Loc, size: u64, asPtr: bool) -> Result<Sc, Fail> {
+    if (size == 0u64) { return .Ok(scalarU64(0u64)) }
+    _ = try self.checkRead(l, size)
+    _ = try self.checkInit(l.ptr, size)
+    const pb = self.ptrBytes()
+    const m = self.m.get(l.ptr.slot)
+    const v = ce.readIntLeFromSlice(m.bytes.asSlice(), @cast<usize>(l.ptr.off), @cast<usize>(size), false)
+    if (m.relocs.len() > 0usize && self.m.hasRelocIn(l.ptr.slot, l.ptr.off, size, pb)) {
+      if (size == pb) {
+        if let .Some(r) = self.m.relocAt(l.ptr.slot, l.ptr.off) {
+          if (asPtr) { return .Ok(Sc { .lo = v.lo, .hi = 0u64, .slot = r.slot, .gen = r.gen }) }
+        }
+      }
+      return .Err(self.ub("unable to turn pointer into integer"))
+    }
+    return .Ok(scalar(v.lo, v.hi))
+  }
+
+  fn writeScalar(self: &mut Self, l: Loc, size: u64, s: Sc) -> Result<bool, Fail> {
+    if (size == 0u64) { return .Ok(true) }
+    _ = try self.checkWrite(l, size)
+    return self.m.putScalar(l.ptr.slot, l.ptr.off, size, s, self.ptrBytes())
+  }
+
+  fn copyLoc(self: &mut Self, src: Loc, dst: Loc, size: u64) -> Result<bool, Fail> {
+    _ = try self.checkRead(src, size)
+    _ = try self.checkWrite(dst, size)
+    return self.m.copyRaw(src.ptr, dst.ptr, size, self.ptrBytes())
+  }
+
+  /// A new allocation that holds a value of type `ty`.
+  fn newTemp(self: &mut Self, ty: TyId) -> Result<Loc, Fail> {
+    const size = try self.sizeOf(ty)
+    const alg = try self.alignOf(ty)
+    const p = try self.m.newAlloc(AllocKind.Memory, size, alg)
+    return .Ok(locOf(p, ty))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Values
+  // -----------------------------------------------------------------------------------------------
+  /// The scalars of `v` when its layout is one or two scalars.
+  fn toImm(self: &mut Self, v: Val) -> Result<Val, Fail> {
+    if (v.kind != ValKind.Mem) { return .Ok(v) }
+    const lid = try self.lay(v.ty)
+    if (self.layouts.get(lid).size == 0u64) { return .Ok(zstVal(v.ty)) }
+    match self.layouts.get(lid).abi {
+      .Scalar(s) => {
+        const sc = try self.readScalar(v.loc, @cast<u64>(s.size), isPtrSpec(s))
+        return .Ok(oneVal(v.ty, sc, s.size))
+      },
+      .ScalarPair { a, b } => {
+        const bOff = alignTo(@cast<u64>(a.size), @cast<u64>(b.size))
+        const s0 = try self.readScalar(v.loc, @cast<u64>(a.size), isPtrSpec(a))
+        var l1 = v.loc
+        l1.ptr = ptrAdd(l1.ptr, bOff)
+        l1.align = 0u32
+        const s1 = try self.readScalar(l1, @cast<u64>(b.size), isPtrSpec(b) || self.isPtrTy(v.ty))
+        return .Ok(twoVal(v.ty, s0, a.size, s1, b.size, bOff))
+      },
+      _ => { return .Ok(v) },
+    }
+  }
+
+  fn storeVal(self: &mut Self, dst: Loc, v: Val) -> Result<bool, Fail> {
+    match v.kind {
+      ValKind.Zst => { return .Ok(true) },
+      ValKind.One => { return self.writeScalar(dst, @cast<u64>(v.aSize), v.a) },
+      ValKind.Two => {
+        _ = try self.writeScalar(dst, @cast<u64>(v.aSize), v.a)
+        var d1 = dst
+        d1.ptr = ptrAdd(dst.ptr, v.bOff)
+        d1.align = 0u32
+        return self.writeScalar(d1, @cast<u64>(v.bSize), v.b)
+      },
+      ValKind.Mem => {
+        const size = try self.sizeOf(v.ty)
+        return self.copyLoc(v.loc, dst, size)
+      },
+    }
+  }
+
+  /// The first scalar of `v`, such as an integer operand or the address of a pointer.
+  fn scalarOf(self: &mut Self, v: Val) -> Result<Sc, Fail> {
+    const i = try self.toImm(v)
+    if (i.kind == ValKind.Mem) {
+      // A wrapper of one pointer-sized scalar that the layout does not present as such.
+      const size = try self.sizeOf(v.ty)
+      if (size > 16u64) { return .Err(Fail.Unsupported) }
+      return self.readScalar(v.loc, size, size == self.ptrBytes())
+    }
+    return .Ok(i.a)
+  }
+
+  /// A location that holds `v`.
+  fn spill(self: &mut Self, v: Val) -> Result<Loc, Fail> {
+    if (v.kind == ValKind.Mem) { return .Ok(v.loc) }
+    const t = try self.newTemp(v.ty)
+    _ = try self.storeVal(t, v)
+    return .Ok(t)
+  }
+
+  fn thinPtr(self: &Self, ty: TyId, s: Sc) -> Val {
+    return oneVal(ty, s, @cast<u8>(self.ptrBytes()))
+  }
+
+  fn widePtr(self: &Self, ty: TyId, s: Sc, metaV: Sc) -> Val {
+    const pb = self.ptrBytes()
+    return twoVal(ty, s, @cast<u8>(pb), metaV, @cast<u8>(pb), pb)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Bodies and frames
+  // -----------------------------------------------------------------------------------------------
+  /// The body at `loc`. The reference stays valid until the next body is decoded.
+  fn bodyAt(self: &Self, loc: BodyLoc) -> &'a MirBody {
+    if (loc.externCrateIdx == 0u32) {
+      return &self.mir.bodies.asSlice()[@cast<usize>(loc.bodyId)]
+    }
+    const p = @cast<*const MirBody>(&self.lazyExts[@cast<usize>(loc.externCrateIdx) - 1usize].decodedMir.bodies.asSlice()[@cast<usize>(loc.bodyId)])
+    return unsafe { &*p }
+  }
+
+  /// Finds and decodes the body of `defId`; `bodyId` is `NO_BODY` without one.
+  fn findBody(self: &mut Self, defId: DefId) -> Result<BodyLoc, Fail> {
+    const none = BodyLoc { .externCrateIdx = 0u32, .bodyId = NO_BODY }
+    const loc = match self.index.bodyByDef.get(&defId) {
+      .Some(l) => *l,
+      .None => { return .Ok(none) },
+    }
+    if (loc.externCrateIdx == 0u32) { return .Ok(loc) }
+    const li = @cast<usize>(loc.externCrateIdx) - 1usize
+    if (li >= self.lazyExts.len || li >= self.externMeta.len) { return .Ok(none) }
+    const bid = try al(self.lazyExts[li].ensureBodyDecoded(loc.bodyId, self.externMeta[li], self.types))
+    if (bid == NO_BODY) { return .Ok(none) }
+    return .Ok(BodyLoc { .externCrateIdx = loc.externCrateIdx, .bodyId = bid })
+  }
+
+  fn pushFrame(self: &mut Self, loc: BodyLoc, args: GenericArgs, selfTy: TyId, dest: Loc, retBb: u32) -> Result<usize, Fail> {
+    if (self.m.frames.len() >= MAX_FRAMES) {
+      return .Err(self.ub("reached the configured maximum number of stack frames"))
+    }
+    const body = self.bodyAt(loc)
+    if (body.coroutine != CoroutineBodyKind.None) { return .Err(Fail.Unsupported) }
+    var locals = Vec<LocalSlot>.new(self.a)
+    _ = try al(locals.pushRepeated(LocalSlot { .slot = NO_SLOT, .ty = NO_TY }, body.locals.len()))
+    const fi = self.m.frames.len()
+    _ = try al(self.m.frames.push(Frame {
+      .loc = loc,
+      .args = args,
+      .selfTy = selfTy,
+      .bb = 0u32,
+      .stmt = 0usize,
+      .span = Span.empty(),
+      .trackCaller = false,
+      .checksOverflow = false,
+      .locals = locals,
+      .dest = dest,
+      .retBb = retBb,
+    }))
+    return .Ok(fi)
+  }
+
+  fn localTy(self: &mut Self, fi: usize, l: LocalId) -> Result<TyId, Fail> {
+    const li = @cast<usize>(l)
+    const known = self.m.frames.asSlice()[fi].locals.asSlice()[li].ty
+    if (known != NO_TY) { return .Ok(known) }
+    const raw = self.bodyAt(self.m.frames.asSlice()[fi].loc).locals.asSlice()[li].ty
+    var ty = try self.inst(fi, raw)
+    if (l == 1u32) {
+      const b = @cast<*const MirBody>(self.bodyAt(self.m.frames.asSlice()[fi].loc))
+      ty = try al(closureEnvTyAsPassed(self.types, unsafe { &*b }, ty))
+    }
+    if (isIgnorableZstTy(self.types, ty)) { ty = self.types.tyUnit }
+    self.m.frames.asMutSlice()[fi].locals.asMutSlice()[li].ty = ty
+    return .Ok(ty)
+  }
+
+  /// The memory of local `l`, allocated on first use.
+  fn localLoc(self: &mut Self, fi: usize, l: LocalId) -> Result<Loc, Fail> {
+    const li = @cast<usize>(l)
+    const ty = try self.localTy(fi, l)
+    const s = self.m.frames.asSlice()[fi].locals.asSlice()[li].slot
+    if (s != NO_SLOT) {
+      return .Ok(locOf(Ptr { .slot = s, .gen = self.m.get(s).gen, .off = 0u64 }, ty))
+    }
+    const t = try self.newTemp(ty)
+    self.m.frames.asMutSlice()[fi].locals.asMutSlice()[li].slot = t.ptr.slot
+    return .Ok(t)
+  }
+
+  /// Ends the storage of local `l`. A temporary whose address was taken stays: a constant
+  /// expression behind a reference is promoted, and borrow checking rejected the other uses.
+  fn endLocal(self: &mut Self, fi: usize, l: LocalId) -> Result<bool, Fail> {
+    const li = @cast<usize>(l)
+    const s = self.m.frames.asSlice()[fi].locals.asSlice()[li].slot
+    if (s == NO_SLOT) { return .Ok(true) }
+    const isTemp = self.bodyAt(self.m.frames.asSlice()[fi].loc).locals.asSlice()[li].isTemp
+    if (!(isTemp && self.m.get(s).exposed)) { _ = try self.m.freeAlloc(s) }
+    self.m.frames.asMutSlice()[fi].locals.asMutSlice()[li].slot = NO_SLOT
+    return .Ok(true)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Places and operands
+  // -----------------------------------------------------------------------------------------------
+  /// Reads the pointer stored at `cur` and returns the location it leads to.
+  fn derefLoc(self: &mut Self, cur: Loc) -> Result<Loc, Fail> {
+    const pointee = self.pointeeOf(cur.ty)
+    if (pointee == NO_TY) { return .Err(Fail.Unsupported) }
+    const pb = self.ptrBytes()
+    const s = try self.readScalar(cur, pb, true)
+    var out = locOf(ptrOfScalar(s), pointee)
+    if (try self.sizeOf(cur.ty) >= pb * 2u64) {
+      var ml = cur
+      ml.ptr = ptrAdd(cur.ptr, pb)
+      ml.align = 0u32
+      out.meta = try self.readScalar(ml, pb, true)
+      out.hasMeta = true
+    } else {
+      out.align = try self.alignOf(pointee)
+    }
+    return .Ok(out)
+  }
+
+  fn evalPlace(self: &mut Self, fi: usize, pl: Place) -> Result<Loc, Fail> {
+    var cur = try self.localLoc(fi, pl.local)
+    if (pl.projLen == 0u32) { return .Ok(cur) }
+    const loc = self.m.frames.asSlice()[fi].loc
+    for (var pi: usize = 0; pi < @cast<usize>(pl.projLen); pi++) {
+      const pj = self.bodyAt(loc).placeProjections(pl)[pi]
+      match pj {
+        Projection.Deref => {
+          cur = try self.derefLoc(cur)
+        },
+        Projection.Downcast(v) => {
+          cur.variant = v
+        },
+        Projection.Field { fieldIdx, ty: rawTy } => {
+          // The body of a closure that borrows its environment may leave the dereference out.
+          if (pi == 0usize && pl.local == 1u32 && self.types.node(cur.ty).kind == TyKind.Ref) {
+            cur = try self.derefLoc(cur)
+          }
+          const f = try self.fieldOf(cur.ty, cur.variant, fieldIdx)
+          const isCl = self.types.node(cur.ty).kind == TyKind.Closure
+          var fTy = f.ty
+          if (!isCl && rawTy != NO_TY) { fTy = try self.inst(fi, rawTy) }
+          if (isIgnorableZstTy(self.types, fTy)) { fTy = self.types.tyUnit }
+          var off = f.off
+          if (cur.hasMeta) {
+            const tail = try self.tailOf(fTy)
+            const tk = self.types.node(tail).kind
+            if (tk == TyKind.Dynamic) {
+              var fl = cur
+              fl.ty = fTy
+              off = alignTo(off, @cast<u64>((try self.dynSizeAlign(fl)).align))
+            } else if (tk != TyKind.Slice && tk != TyKind.Str) {
+              cur.hasMeta = false
+            }
+          }
+          if (cur.align > 1u32) {
+            // The alignment that the pointer's own alignment guarantees at this offset.
+            const oa = (off == 0u64) ? cur.align : (1u32 << ctzU64(off | (1u64 << 28u64)))
+            if (oa < cur.align) { cur.align = oa }
+            const fa = try self.fieldAlign(fTy, cur.hasMeta)
+            if (fa < cur.align) { cur.align = fa }
+          }
+          cur.ptr = ptrAdd(cur.ptr, off)
+          cur.ty = fTy
+          cur.variant = 0u32
+        },
+        Projection.Index(il) => {
+          const idxLoc = try self.localLoc(fi, il)
+          const pb = self.ptrBytes()
+          const idx = try self.readScalar(idxLoc, pb, false)
+          cur = try self.elemLoc(cur, idx.lo)
+        },
+        Projection.ConstantIndex { offset, minLength: _, fromEnd } => {
+          const len = try self.seqLen(cur)
+          cur = try self.elemLoc(cur, fromEnd ? (len - offset) : offset)
+        },
+        Projection.Subslice { from, to, fromEnd } => {
+          const n = *self.types.node(cur.ty)
+          const len = try self.seqLen(cur)
+          const es = try self.sizeOf(n.inner)
+          const newLen = fromEnd ? (len - from - to) : (to - from)
+          cur.ptr = ptrAdd(cur.ptr, es * from)
+          if (n.kind == TyKind.Array) {
+            const newCv = ConstVal.fromUint(self.types.tyUsize, newLen)
+            cur.ty = try al(self.types.mkArray(n.inner, newCv))
+            cur.hasMeta = false
+          } else {
+            cur.meta = scalarU64(newLen)
+          }
+          cur.variant = 0u32
+        },
+        Projection.OpaqueCast(t) => {
+          cur.ty = try self.inst(fi, t)
+        },
+      }
+    }
+    return .Ok(cur)
+  }
+
+  fn fieldAlign(self: &mut Self, ty: TyId, isUnsized: bool) -> Result<u32, Fail> {
+    if (isUnsized) { return .Ok(1u32) }
+    return self.alignOf(ty)
+  }
+
+  fn seqLen(self: &mut Self, l: Loc) -> Result<u64, Fail> {
+    const n = self.types.node(l.ty)
+    if (n.kind == TyKind.Array) {
+      if (n.constVal.kind != ConstValKind.Uint && n.constVal.kind != ConstValKind.Int) { return .Err(Fail.Unsupported) }
+      return .Ok(n.constVal.lo)
+    }
+    if ((n.kind == TyKind.Slice || n.kind == TyKind.Str) && l.hasMeta) { return .Ok(l.meta.lo) }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn elemLoc(self: &mut Self, l: Loc, idx: u64) -> Result<Loc, Fail> {
+    const len = try self.seqLen(l)
+    if (idx >= len) {
+      return .Err(try self.ubNums("indexing out of bounds: the len is ", len, " but the index is ", idx))
+    }
+    const n = *self.types.node(l.ty)
+    const et = (n.kind == TyKind.Str) ? self.types.tyU8 : n.inner
+    const es = try self.sizeOf(et)
+    var out = locOf(ptrAdd(l.ptr, es * idx), et)
+    if (l.align > 1u32) {
+      const ea = try self.alignOf(et)
+      out.align = (ea < l.align) ? ea : l.align
+    }
+    return .Ok(out)
+  }
+
+  fn ubNums(self: &mut Self, s0: str, v0: u64, s1: str, v1: u64) -> Result<Fail, Fail> {
+    var b = ByteBuf.new(self.a)
+    _ = try al(b.pushStr(s0))
+    _ = try al(b.pushU64(v0))
+    _ = try al(b.pushStr(s1))
+    _ = try al(b.pushU64(v1))
+    return .Ok(self.ub(b.asBytes()))
+  }
+
+  fn evalOperand(self: &mut Self, fi: usize, op: &Operand) -> Result<Val, Fail> {
+    match *op {
+      Operand.Copy(pl) => { return .Ok(memVal(try self.evalPlace(fi, pl))) },
+      Operand.Move(pl) => { return .Ok(memVal(try self.evalPlace(fi, pl))) },
+      Operand.Constant(mc) => { return self.evalConst(fi, mc) },
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Constants
+  // -----------------------------------------------------------------------------------------------
+  fn evalConst(self: &mut Self, fi: usize, mc: MirConst) -> Result<Val, Fail> {
+    const ty = try self.inst(fi, mc.ty)
+    if (mc.defId.isValid()) {
+      if let .Some(vi) = self.traitEnv.getValue(mc.defId) {
+        if (vi.isStatic) {
+          // The body of a static whose value typeck already has stands for that value.
+          if (mc.val.kind == ConstValKind.Unevaluated && !self.isPtrTo(ty, vi.ty)) {
+            const id = match self.staticAllocs.get(&mc.defId.index) {
+              .Some(x) => *x,
+              .None => { return .Err(Fail.Unsupported) },
+            }
+            const s = try self.importAlloc(id)
+            return .Ok(memVal(locOf(Ptr { .slot = s, .gen = self.m.get(s).gen, .off = 0u64 }, ty)))
+          }
+          const h40 = try self.staticPtr(mc.defId)
+          return .Ok(self.thinPtr(ty, h40))
+        }
+      }
+    }
+    const tn = *self.types.node(ty)
+    if (mc.bytesLen > 0u32
+      || (self.isPtrTy(ty) && mc.val.kind == ConstValKind.Error && !mc.defId.isValid())) {
+      return self.embeddedConst(fi, mc, ty)
+    }
+    if (tn.kind == TyKind.FnDef) { return .Ok(zstVal(ty)) }
+    if (mc.val.kind != ConstValKind.Unevaluated && mc.defId.isValid() && (tn.kind == TyKind.FnPtr || tn.kind == TyKind.RawPtr)) {
+      if let .Some(_) = self.traitEnv.getFn(mc.defId) {
+        const args = try self.instArgs(fi, mc.genericArgs)
+        const c = try self.resolveDef(mc.defId, args, NO_TY)
+        const h39 = try self.fnPtrTo(c.defId, c.args, false)
+        return .Ok(self.thinPtr(ty, h39))
+      }
+    }
+    var v = mc.val
+    if (v.kind == ConstValKind.Param) {
+      const ga = self.types.genericArgsSlice(self.m.frames.asSlice()[fi].args)
+      if (v.lo < @cast<u64>(ga.len) && ga[@cast<usize>(v.lo)].kind == GenericArgKind.ConstArg) {
+        v = ga[@cast<usize>(v.lo)].constVal
+      }
+      if (v.kind == ConstValKind.Param) { return .Err(Fail.Unsupported) }
+    }
+    if (v.kind == ConstValKind.Unevaluated || (mc.defId.isValid() && v.kind == ConstValKind.Error)) {
+      const args = try self.instArgs(fi, mc.genericArgs)
+      const l = try self.evalConstItem(mc.defId, args)
+      var out = l
+      out.ty = ty
+      return .Ok(memVal(out))
+    }
+    return self.valOfTyConst(ty, v)
+  }
+
+  fn isPtrTo(self: &Self, ty: TyId, pointee: TyId) -> bool {
+    const n = self.types.node(ty)
+    return (n.kind == TyKind.Ref || n.kind == TyKind.RawPtr) && self.types.node(n.inner).kind == self.types.node(pointee).kind
+  }
+
+  fn valOfTyConst(self: &mut Self, ty: TyId, v: ConstVal) -> Result<Val, Fail> {
+    const size = try self.sizeOf(ty)
+    if (size == 0u64) { return .Ok(zstVal(ty)) }
+    if (v.kind == ConstValKind.Bool || v.kind == ConstValKind.Char || v.kind == ConstValKind.Int
+      || v.kind == ConstValKind.Uint || v.kind == ConstValKind.FloatBits) {
+      if (size > 16u64) { return .Err(Fail.Unsupported) }
+      const m = ce.maskBits128(v.lo, v.hi, @cast<u16>(size * 8u64))
+      return .Ok(oneVal(ty, scalar(m.lo, m.hi), @cast<u8>(size)))
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn instArgs(self: &mut Self, fi: usize, args: GenericArgs) -> Result<GenericArgs, Fail> {
+    if (args.isEmpty()) { return .Ok(args) }
+    const own = self.m.frames.asSlice()[fi].args
+    return al(instantiateErasedArgs(self.a, self.types, self.traitEnv, self.solver, args, own))
+  }
+
+  /// A constant whose bytes are in the constant data of the crate the running body is from.
+  fn embeddedConst(self: &mut Self, fi: usize, mc: MirConst, ty: TyId) -> Result<Val, Fail> {
+    const ext = self.m.frames.asSlice()[fi].loc.externCrateIdx
+    const tn = *self.types.node(ty)
+    const isPtr = tn.kind == TyKind.Ref || tn.kind == TyKind.RawPtr
+    const key = ConstKey {
+      .krate = 0xFFFF0000u32 + ext, .index = mc.bytesStart, .argsStart = mc.bytesLen, .argsLen = ty
+    }
+    var slot = NO_SLOT
+    if let .Some(e) = self.m.consts.get(&key) { slot = e.slot }
+    if (slot == NO_SLOT) {
+      const cd = (ext == 0u32)
+      ? self.mir.constData.asBytes()
+      : self.lazyExts[@cast<usize>(ext) - 1usize].decodedMir.constData.asBytes()
+      const st = @cast<usize>(mc.bytesStart)
+      const n = @cast<usize>(mc.bytesLen)
+      if (n > 0usize && st + n > cd.len) { return .Err(Fail.Unsupported) }
+      var alg: u32 = 1u32
+      if (isPtr) {
+        const inn = *self.types.node(tn.inner)
+        alg = (inn.kind == TyKind.Slice) ? try self.alignOf(inn.inner) : ((inn.kind == TyKind.Str) ? 1u32 : try self.alignOf(tn.inner))
+      } else {
+        alg = try self.alignOf(ty)
+      }
+      const p = try self.m.newAlloc(AllocKind.Memory, @cast<u64>(n), alg)
+      slot = p.slot
+      const m = self.m.at(slot)
+      m.readonly = true
+      m.exposed = true
+      const db = m.bytes.asMutSlice()
+      const di = m.init.asMutSlice()
+      for (var i: usize = 0; i < n; i++) {
+        db[i] = cd[st + i]
+        di[i] = 1u8
+      }
+      _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .slot = slot, .ty = ty }))
+    }
+    const p = Ptr { .slot = slot, .gen = self.m.get(slot).gen, .off = 0u64 }
+    if (!isPtr) { return .Ok(memVal(locOf(p, ty))) }
+    const ik = self.types.node(tn.inner).kind
+    if (ik == TyKind.Str) {
+      return .Ok(self.widePtr(ty, scalarOfPtr(p), scalarU64(@cast<u64>(mc.bytesLen))))
+    }
+    if (ik == TyKind.Slice) {
+      const es = try self.sizeOf(self.types.node(tn.inner).inner)
+      return .Ok(self.widePtr(ty, scalarOfPtr(p), scalarU64((es == 0u64) ? 0u64 : (@cast<u64>(mc.bytesLen) / es))))
+    }
+    return .Ok(self.thinPtr(ty, scalarOfPtr(p)))
+  }
+
+  /// Runs the body at `loc` to its end, on a fresh frame stack, with its result in `dest`.
+  fn runNested(self: &mut Self, loc: BodyLoc, args: GenericArgs, dest: Loc, isStatic: bool, span: Span) -> Result<bool, Fail> {
+    if (self.m.constDepth >= MAX_CONST_DEPTH) { return .Err(Fail.Unsupported) }
+    self.m.constDepth += 1u32
+    var saved = replace(&mut self.m.frames, Vec<Frame>.new(self.a))
+    const savedStatic = self.m.curRootIsStatic
+    const savedSpan = self.m.rootSpan
+    const savedSteps = self.m.steps
+    self.m.curRootIsStatic = isStatic
+    self.m.rootSpan = span
+    self.m.steps = 0u64
+    var res: Result<bool, Fail> = .Ok(true)
+    match self.pushFrame(loc, args, NO_TY, dest, NO_BB) {
+      .Ok(fi) => {
+        self.m.frames.asMutSlice()[fi].checksOverflow = true
+        res = self.run()
+        if (Type.isVariant(&res, .Ok)) {
+          if (isStatic) { self.m.at(dest.ptr.slot).staticState = StaticState.Done }
+          res = self.finish(dest)
+        }
+      },
+      .Err(e) => { res = .Err(e) },
+    }
+    // Memory that only the stack of a failed evaluation knew is left to the machine.
+    _ = replace(&mut self.m.frames, saved)
+    self.m.curRootIsStatic = savedStatic
+    self.m.rootSpan = savedSpan
+    self.m.steps = savedSteps
+    self.m.constDepth -= 1u32
+    return res
+  }
+
+  /// Checks a finished value as rustc does before it lets anything use it.
+  fn finish(self: &mut Self, dest: Loc) -> Result<bool, Fail> {
+    if (dest.ptr.slot == NO_SLOT) { return .Ok(true) }
+    _ = try self.checkDangling(dest.ptr.slot)
+    return self.validate(dest)
+  }
+
+  fn constKey(defId: DefId, args: GenericArgs) -> ConstKey {
+    return ConstKey {
+      .krate = defId.krate, .index = defId.index, .argsStart = args.start, .argsLen = args.len
+    }
+  }
+
+  /// Records a finished error, so that whatever needs the same constant stays silent.
+  fn reportFailure(self: &mut Self, defId: DefId, args: GenericArgs) -> Result<bool, Fail> {
+    _ = try al(self.m.reports.push(Report {
+      .defId = defId,
+      .args = args,
+      .span = self.m.errSpan,
+      .msg = replace(&mut self.m.errMsg, ByteBuf.new(self.m._alloc)),
+      .uncoded = self.m.errUncoded,
+      .taken = false,
+    }))
+    return .Ok(true)
+  }
+
+  /// The value of constant `defIn` for `argsIn` (`Self` first for a trait's constant).
+  pub fn evalConstItem(self: &mut Self, defIn: DefId, argsIn: GenericArgs) -> Result<Loc, Fail> {
+    const key = Interp.constKey(defIn, argsIn)
+    if let .Some(e) = self.m.consts.get(&key) {
+      match e.state {
+        ConstState.Done => {
+          return .Ok(locOf(Ptr { .slot = e.slot, .gen = self.m.get(e.slot).gen, .off = 0u64 }, e.ty))
+        },
+        ConstState.Failed => { return .Err(Fail.Reported) },
+        ConstState.Running | ConstState.Unsupported => { return .Err(Fail.Unsupported) },
+      }
+    }
+    _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Running, .slot = NO_SLOT, .ty = NO_TY }))
+    const r = self.evalConstUncached(defIn, argsIn)
+    match r {
+      .Ok(l) => {
+        const m = self.m.at(l.ptr.slot)
+        m.readonly = true
+        m.exposed = true
+        _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .slot = l.ptr.slot, .ty = l.ty }))
+        return .Ok(l)
+      },
+      .Err(e) => {
+        var st = ConstState.Unsupported
+        var out = e
+        if (e == Fail.Program) {
+          _ = try self.reportFailure(defIn, argsIn)
+          st = ConstState.Failed
+          out = Fail.Reported
+        } else if (e == Fail.Reported) {
+          st = ConstState.Failed
+        }
+        _ = try al(self.m.consts.insert(key, ConstEntry { .state = st, .slot = NO_SLOT, .ty = NO_TY }))
+        return .Err(out)
+      },
+    }
+  }
+
+  fn evalConstUncached(self: &mut Self, defIn: DefId, argsIn: GenericArgs) -> Result<Loc, Fail> {
+    var defId = defIn
+    var args = argsIn
+    if let .Some(tcd) = findTraitConstDecl(self.traitEnv, defIn) {
+      const ga = try al(Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(argsIn)))
+      if (ga.len() == 0usize || ga.asSlice()[0].kind != GenericArgKind.TypeArg) { return .Err(Fail.Unsupported) }
+      const selfTy = ga.asSlice()[0].ty
+      var n: usize = 0usize
+      if let .Some(tr) = self.traitEnv.getTrait(tcd.traitDefId) { n = @cast<usize>(tr.generics.explicitTypeAndConstCount) }
+      const tEnd = (1usize + n <= ga.len()) ? (1usize + n) : ga.len()
+      const tArgs = (tEnd > 1usize) ? try al(self.types.internGenericArgs(ga.asSlice()[1usize..tEnd])) : GenericArgs.empty()
+      var infer = InferTable.new(self.a)
+      const sol = try al(self.solver.solveTrait(self.traitEnv, self.types, &mut infer, 0u32, tcd.traitDefId, selfTy, tArgs))
+      if (!sol.isProven() || sol.sourceKind != ImplSourceKind.UserImpl || sol.implId == NO_TRAIT_IDX) { return .Err(Fail.Unsupported) }
+      if let .Some(imp) = self.traitEnv.getImpl(sol.implId) {
+        const ais = imp.assocItems.asSlice()
+        for (var i: usize = 0; i < ais.len; i++) {
+          if (ais[i].kind != meta.AssocItemKind.AssocConst || ais[i].name != tcd.methodName) { continue }
+          const item = ais[i].defId
+          const hasV = ais[i].hasConstVal && ais[i].constVal.kind != ConstValKind.Error
+          const cv = ais[i].constVal
+          const iArgs = try al(selectedImplArgs(self.a, imp, selfTy, tArgs, &mut infer, self.types, self.traitEnv, self.solver))
+          if (hasV && item.krate != 0u32) { return self.locOfScalarConst(item, cv) }
+          return self.evalConstItem(item, iArgs)
+        }
+      }
+      // The impl keeps the trait's default, whose body sees the trait's arguments.
+    }
+    if (defId.krate == 0u32 && self.tainted.contains(&defId.index)) { return .Err(Fail.Reported) }
+    const loc = try self.findBody(defId)
+    if (loc.bodyId == NO_BODY) {
+      if let .Some(vi) = self.traitEnv.getValue(defId) {
+        if (vi.hasConstVal && vi.constVal.kind != ConstValKind.Error) { return self.locOfScalarConst(defId, vi.constVal) }
+      }
+      return self.externConstObject(defId)
+    }
+    const body = self.bodyAt(loc)
+    if (!body.isConst) { return .Err(Fail.Unsupported) }
+    const rawTy = body.locals.asSlice()[0].ty
+    const ty = try al(instantiateErasedTy(self.a, self.types, self.traitEnv, self.solver, rawTy, NO_TY, args))
+    const dest = try self.newTemp(ty)
+    _ = try self.runNested(loc, args, dest, false, self.spanOfItem(defId))
+    return .Ok(dest)
+  }
+
+  fn locOfScalarConst(self: &mut Self, defId: DefId, cv: ConstVal) -> Result<Loc, Fail> {
+    var ty = cv.ty
+    if let .Some(vi) = self.traitEnv.getValue(defId) { ty = vi.ty }
+    if (ty == NO_TY) { return .Err(Fail.Unsupported) }
+    const v = try self.valOfTyConst(ty, cv)
+    const t = try self.newTemp(ty)
+    _ = try self.storeVal(t, v)
+    return .Ok(t)
+  }
+
+  /// The value of another crate's constant from the bytes its metadata keeps.
+  fn externConstObject(self: &mut Self, defId: DefId) -> Result<Loc, Fail> {
+    if (defId.krate == 0u32 || @cast<usize>(defId.krate) > self.lazyExts.len) { return .Err(Fail.Unsupported) }
+    var ty = NO_TY
+    if let .Some(vi) = self.traitEnv.getValue(defId) { ty = vi.ty }
+    if (ty == NO_TY || (self.types.tyFlags(ty) & TY_FLAG_PARAM) != 0u8) { return .Err(Fail.Unsupported) }
+    const mc = &self.lazyExts[@cast<usize>(defId.krate) - 1usize].decodedMir
+    const objs = mc.constObjects.asSlice()
+    for (var i: usize = 0; i < objs.len; i++) {
+      if (!objs[i].defId.equals(defId) || objs[i].isFatSlice) { continue }
+      const st = @cast<usize>(objs[i].bytesStart)
+      const n = @cast<usize>(objs[i].bytesLen)
+      const raw = mc.constData.asBytes()
+      if (st + n > raw.len) { break }
+      const t = try self.newTemp(ty)
+      const m = self.m.at(t.ptr.slot)
+      if (m.bytes.len() != n) { break }
+      for (var k: usize = 0; k < n; k++) {
+        m.bytes.asMutSlice()[k] = raw[st + k]
+        m.init.asMutSlice()[k] = 1u8
+      }
+      return .Ok(t)
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn spanOfItem(self: &Self, defId: DefId) -> Span {
+    if (defId.krate != 0u32) { return Span.empty() }
+    if let .Some(vi) = self.traitEnv.getValue(defId) { return vi.span }
+    return Span.empty()
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Statics
+  // -----------------------------------------------------------------------------------------------
+  fn staticPtr(self: &mut Self, defId: DefId) -> Result<Sc, Fail> {
+    if let .Some(s) = self.m.statics.get(&defId) {
+      return .Ok(Sc { .lo = 0u64, .hi = 0u64, .slot = *s, .gen = self.m.get(*s).gen })
+    }
+    var ty = NO_TY
+    var isMut = false
+    var isExtern = false
+    if let .Some(vi) = self.traitEnv.getValue(defId) {
+      ty = vi.ty
+      isMut = vi.mutability == Mutability.Mut
+      isExtern = vi.isExtern
+    }
+    if (ty == NO_TY) { return .Err(Fail.Unsupported) }
+    ty = try al(eraseRegionsInTy(self.a, self.types, ty))
+    var size: u64 = 0u64
+    var alg: u32 = 1u32
+    if (!isExtern) {
+      size = try self.sizeOf(ty)
+      alg = try self.alignOf(ty)
+    } else if let .Ok(s) = self.sizeOf(ty) {
+      size = s
+      alg = try self.alignOf(ty)
+    }
+    const p = try self.m.newAlloc(AllocKind.Memory, size, alg)
+    var st = isExtern ? StaticState.Opaque : StaticState.Pending
+    if let .Some(at) = self.index.lookupAttr(defId) {
+      if (at.isThreadLocal) { st = StaticState.Opaque }
+    }
+    const m = self.m.at(p.slot)
+    m.staticState = st
+    m.staticDef = defId
+    m.exposed = true
+    m.isMutStatic = isMut || try self.hasInteriorMut(ty)
+    _ = try al(self.m.staticTys.push(StaticTy { .slot = p.slot, .ty = ty }))
+    _ = try al(self.m.statics.insert(defId, p.slot))
+    return .Ok(scalarOfPtr(p))
+  }
+
+  fn isFreeze(self: &mut Self, ty: TyId) -> Result<bool, Fail> {
+    const fz = self.traitEnv.wellKnown.traitFreeze
+    if (!fz.isValid()) { return .Err(Fail.Unsupported) }
+    var infer = InferTable.new(self.a)
+    const sol = try al(self.solver.solveTrait(self.traitEnv, self.types, &mut infer, 0u32, fz, ty, GenericArgs.empty()))
+    return .Ok(sol.isProven())
+  }
+
+  fn hasInteriorMut(self: &mut Self, ty: TyId) -> Result<bool, Fail> {
+    return .Ok(!try self.isFreeze(ty))
+  }
+
+  fn runStatic(self: &mut Self, slot: u32) -> Result<bool, Fail> {
+    const defId = self.m.get(slot).staticDef
+    if (defId.krate == 0u32 && self.tainted.contains(&defId.index)) {
+      self.m.at(slot).staticState = StaticState.Failed
+      return .Err(Fail.Reported)
+    }
+    const loc = try self.findBody(defId)
+    if (loc.bodyId == NO_BODY) { return .Err(Fail.Unsupported) }
+    var ty = NO_TY
+    const sts = self.m.staticTys.asSlice()
+    for (var i: usize = 0; i < sts.len; i++) {
+      if (sts[i].slot == slot) { ty = sts[i].ty }
+    }
+    self.m.at(slot).staticState = StaticState.Running
+    const dest = locOf(Ptr { .slot = slot, .gen = self.m.get(slot).gen, .off = 0u64 }, ty)
+    if let .Err(e) = self.runNested(loc, GenericArgs.empty(), dest, true, self.spanOfItem(defId)) {
+      if (e == Fail.Unsupported || e == Fail.Alloc) {
+        self.m.at(slot).staticState = StaticState.Pending
+        return .Err(e)
+      }
+      if (e == Fail.Program) { _ = try self.reportFailure(defId, GenericArgs.empty()) }
+      self.m.at(slot).staticState = StaticState.Failed
+      return .Err(Fail.Reported)
+    }
+    self.m.at(slot).staticState = StaticState.Done
+    return .Ok(true)
+  }
+
+  /// Evaluates the initializer of static `defId` and returns its memory.
+  pub fn evalStaticItem(self: &mut Self, defId: DefId) -> Result<Loc, Fail> {
+    const s = try self.staticPtr(defId)
+    const st = self.m.get(s.slot).staticState
+    if (st == StaticState.Failed) { return .Err(Fail.Reported) }
+    if (st == StaticState.Opaque || st == StaticState.Running) { return .Err(Fail.Unsupported) }
+    if (st == StaticState.Pending) { _ = try self.runStatic(s.slot) }
+    var ty = NO_TY
+    if let .Some(vi) = self.traitEnv.getValue(defId) { ty = vi.ty }
+    return .Ok(locOf(ptrOfScalar(s), ty))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Main loop
+  // -----------------------------------------------------------------------------------------------
+  fn run(self: &mut Self) -> Result<bool, Fail> {
+    while (true) {
+      const nf = self.m.frames.len()
+      if (nf == 0usize) { return .Ok(true) }
+      const fi = nf - 1usize
+      const f = &self.m.frames.asSlice()[fi]
+      const body = self.bodyAt(f.loc)
+      const bb = f.bb
+      const si = f.stmt
+      const block = &body.basicBlocks.asSlice()[@cast<usize>(bb)]
+      const stmts = block.statements.asSlice()
+      if (si < stmts.len) {
+        const st = stmts[si]
+        {
+          const fm = &mut self.m.frames.asMutSlice()[fi]
+          fm.stmt = si + 1usize
+          if (!st.span.isEmpty()) { fm.span = st.span }
+        }
+        _ = try self.execStatement(fi, st)
+        continue
+      }
+      const term = &block.terminator
+      if (!term.span.isEmpty()) { self.m.frames.asMutSlice()[fi].span = term.span }
+      _ = try self.execTerminator(fi, &term.kind, stmts)
+    }
+    return .Ok(true)
+  }
+
+  fn goTo(self: &mut Self, fi: usize, bb: u32) -> Result<bool, Fail> {
+    if (bb == NO_BB) { return .Err(self.ub("entering unreachable code")) }
+    const f = &mut self.m.frames.asMutSlice()[fi]
+    if (bb <= f.bb) { self.m.steps += 1u64 }
+    f.bb = bb
+    f.stmt = 0usize
+    if (self.m.steps >= LINT_STEPS) { return .Err(self.tooManySteps()) }
+    return .Ok(true)
+  }
+
+  fn tooManySteps(self: &mut Self) -> Fail {
+    if (self.m.longEvalAllowed) { return (self.m.steps >= MAX_STEPS) ? Fail.Unsupported : self.ub("") }
+    const r = self.ub("constant evaluation is taking a long time")
+    self.m.errUncoded = true
+    return r
+  }
+
+  fn execStatement(self: &mut Self, fi: usize, st: Statement) -> Result<bool, Fail> {
+    match st.kind {
+      StatementKind.Assign { place, rvalue } => {
+        const dest = try self.evalPlace(fi, place)
+        return self.evalRvalue(fi, dest, rvalue)
+      },
+      StatementKind.SetDiscriminant { place, variantIdx } => {
+        const dest = try self.evalPlace(fi, place)
+        return self.writeDiscr(dest, variantIdx)
+      },
+      StatementKind.StorageLive(l) => { return self.endLocal(fi, l) },
+      StatementKind.StorageDead(l) => { return self.endLocal(fi, l) },
+      _ => { return .Ok(true) },
+    }
+  }
+
+  fn execTerminator(self: &mut Self, fi: usize, kind: &TerminatorKind, stmts: &[Statement]) -> Result<bool, Fail> {
+    match kind {
+      .Goto { target } => { return self.goTo(fi, *target) },
+      .SwitchInt { discr, targets } => {
+        const v = try self.evalOperand(fi, discr)
+        const s = try self.scalarOf(v)
+        if (s.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+        const vs = targets.values.asSlice()
+        for (var i: usize = 0; i < vs.len; i++) {
+          if (vs[i] == s.lo) { return self.goTo(fi, targets.targets.asSlice()[i]) }
+        }
+        return self.goTo(fi, targets.otherwise)
+      },
+      .Return => { return self.popFrame(fi) },
+      .Unreachable => { return .Err(self.ub("entering unreachable code")) },
+      .Drop { place, target, .. } => {
+        const l = try self.evalPlace(fi, *place)
+        if (!try self.dropIsNoop(l, 0u32)) { return .Err(Fail.Unsupported) }
+        return self.goTo(fi, *target)
+      },
+      .Assert { cond, expected, msg, target, .. } => {
+        if (*msg == AssertKind.UnwindEdge) { return self.goTo(fi, *target) }
+        const v = try self.evalOperand(fi, cond)
+        const s = try self.scalarOf(v)
+        if ((s.lo != 0u64) == *expected) { return self.goTo(fi, *target) }
+        return .Err(try self.assertError(fi, *msg, stmts))
+      },
+      .Call { func, args, destination, target, .. } => {
+        self.m.steps += 1u64
+        if (self.m.steps >= LINT_STEPS) { return .Err(self.tooManySteps()) }
+        return self.execCall(fi, func, args.asSlice(), *destination, *target)
+      },
+      _ => { return .Err(Fail.Unsupported) },
+    }
+  }
+
+  fn assertError(self: &mut Self, fi: usize, k: AssertKind, stmts: &[Statement]) -> Result<Fail, Fail> {
+    if (k == AssertKind.BoundsCheck && stmts.len > 0usize) {
+      if let StatementKind.Assign { place: _, rvalue } = stmts[stmts.len - 1usize].kind {
+        if let Rvalue.BinaryOp { op, lhs, rhs } = rvalue {
+          if (op == BinOp.Lt) {
+            const iv = try self.evalOperand(fi, &lhs)
+            const lv = try self.evalOperand(fi, &rhs)
+            const i = try self.scalarOf(iv)
+            const n = try self.scalarOf(lv)
+            return self.ubNums("index out of bounds: the length is ", n.lo, " but the index is ", i.lo)
+          }
+        }
+      }
+    }
+    const msg: str = match k {
+      AssertKind.BoundsCheck => "index out of bounds",
+      AssertKind.OverflowAdd => "attempt to add with overflow",
+      AssertKind.OverflowSub => "attempt to subtract with overflow",
+      AssertKind.OverflowMul => "attempt to multiply with overflow",
+      AssertKind.OverflowNeg => "attempt to negate with overflow",
+      AssertKind.DivByZero => "attempt to divide by zero",
+      AssertKind.RemByZero => "attempt to calculate the remainder with a divisor of zero",
+      AssertKind.ShiftOverflow => "attempt to shift with overflow",
+      _ => "constant evaluation failed",
+    }
+    return .Ok(self.ub(msg))
+  }
+
+  fn popFrame(self: &mut Self, fi: usize) -> Result<bool, Fail> {
+    const dest = self.m.frames.asSlice()[fi].dest
+    const retBb = self.m.frames.asSlice()[fi].retBb
+    const retTy = try self.localTy(fi, 0u32)
+    const size = try self.sizeOf(retTy)
+    if (size > 0u64) {
+      const src = try self.localLoc(fi, 0u32)
+      _ = try self.copyLoc(src, dest, size)
+    }
+    const n = self.m.frames.asSlice()[fi].locals.len()
+    for (var i: usize = 0; i < n; i++) { _ = try self.endLocal(fi, @cast<u32>(i)) }
+    _ = self.m.frames.pop()
+    if (fi == 0usize) { return .Ok(true) }
+    return self.goTo(fi - 1usize, retBb)
+  }
+
+  /// Whether dropping the value at `l` runs no code.
+  fn dropIsNoop(self: &mut Self, l: Loc, depth: u32) -> Result<bool, Fail> {
+    if (!try al(self.traitEnv.needsDrop(self.types, l.ty))) { return .Ok(true) }
+    if (depth > 16u32) { return .Ok(false) }
+    const n = *self.types.node(l.ty)
+    if (n.kind == TyKind.Array) {
+      const len = try self.seqLen(l)
+      for (var i: u64 = 0u64; i < len; i++) {
+        const h38 = try self.elemLoc(l, i)
+        if (!try self.dropIsNoop(h38, depth + 1u32)) { return .Ok(false) }
+      }
+      return .Ok(true)
+    }
+    var count: usize = 0usize
+    var variant: u32 = 0u32
+    if (n.kind == TyKind.Tuple) {
+      count = @cast<usize>(n.tyList.len)
+    } else if (n.kind == TyKind.Closure) {
+      return .Ok(false)
+    } else if (n.kind == TyKind.Adt) {
+      if (n.defId.equals(self.traitEnv.wellKnown.tyBox)) { return .Ok(false) }
+      if (try al(self.traitEnv.hasDropImpl(self.types, l.ty))) { return .Ok(false) }
+      const def = match self.traitEnv.getAdt(n.defId) {
+        .Some(d) => d,
+        .None => { return .Ok(false) },
+      }
+      if (def.adtKind == meta.AdtKind.Union) { return .Ok(true) }
+      count = def.fields.len()
+      if (def.adtKind == meta.AdtKind.Enum) {
+        const nv = def.variants.len()
+        variant = try self.readVariant(l)
+        if (@cast<usize>(variant) >= nv) { return .Ok(false) }
+        if let .Some(d2) = self.traitEnv.getAdt(n.defId) { count = d2.variants.asSlice()[@cast<usize>(variant)].fields.len() }
+      }
+    } else {
+      return .Ok(false)
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const f = try self.fieldOf(l.ty, variant, @cast<u32>(i))
+      if (!try self.dropIsNoop(locOf(ptrAdd(l.ptr, f.off), f.ty), depth + 1u32)) { return .Ok(false) }
+    }
+    return .Ok(true)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Discriminants
+  // -----------------------------------------------------------------------------------------------
+  /// Reads the active variant's index.
+  fn readVariant(self: &mut Self, l: Loc) -> Result<u32, Fail> {
+    const lid = try self.lay(l.ty)
+    var tagOff: u64 = 0u64
+    var tagSize: u8 = 0u8
+    var enc = TagEncodingKind.Direct
+    var untagged: u32 = 0u32
+    match &self.layouts.get(lid).variants {
+      .Single { index } => { return .Ok(*index) },
+      .Empty => { return .Err(self.ub("entering unreachable code")) },
+      .Multiple { tagEncoding, tagOffset, tagSize: ts, untaggedVariant, .. } => {
+        enc = *tagEncoding
+        tagOff = *tagOffset
+        tagSize = *ts
+        untagged = *untaggedVariant
+      },
+    }
+    var tl = l
+    tl.ptr = ptrAdd(l.ptr, tagOff)
+    tl.align = 0u32
+    const s = try self.readScalar(tl, @cast<u64>(tagSize), true)
+    if (s.slot != NO_SLOT) {
+      if (enc == TagEncodingKind.Niche) { return .Ok(untagged) }
+      return .Err(self.ub("unable to turn pointer into integer"))
+    }
+    if let .Multiple { variants, .. } = &self.layouts.get(lid).variants {
+      const vs = variants.asSlice()
+      const bits = @cast<u16>(tagSize) * 8u16
+      for (var i: usize = 0; i < vs.len; i++) {
+        if (enc == TagEncodingKind.Niche && vs[i].variantIdx == untagged) { continue }
+        const pt = ce.maskBits128(vs[i].physTagLo, vs[i].physTagHi, bits)
+        if (pt.lo == s.lo && pt.hi == s.hi) {
+          if (vs[i].isUninhabited) { break }
+          return .Ok(vs[i].variantIdx)
+        }
+      }
+    }
+    if (enc == TagEncodingKind.Niche) { return .Ok(untagged) }
+    var b = ByteBuf.new(self.a)
+    _ = try al(b.pushStr("enum value has invalid tag: 0x"))
+    for (var i = @cast<i32>(tagSize) * 2 - 1; i > 0 && i < 16; i--) {
+      if ((s.lo >> (@cast<u64>(i) * 4u64)) != 0u64) { break }
+      _ = try al(b.push('0'))
+    }
+    _ = try al(pushHex(&mut b, s.lo))
+    return .Err(self.ub(b.asBytes()))
+  }
+
+  /// The discriminant value of variant `variant` of `ty`.
+  fn discrOf(self: &mut Self, ty: TyId, variant: u32) -> Result<U128Val, Fail> {
+    const lid = try self.lay(ty)
+    if let .Multiple { variants, .. } = &self.layouts.get(lid).variants {
+      const vs = variants.asSlice()
+      for (var i: usize = 0; i < vs.len; i++) {
+        if (vs[i].variantIdx == variant) { return .Ok(U128Val { .lo = vs[i].discrLo, .hi = vs[i].discrHi }) }
+      }
+    }
+    const n = self.types.node(ty)
+    if (n.kind == TyKind.Adt) {
+      if let .Some(def) = self.adts.get(n.defId) {
+        const vs = def.variants.asSlice()
+        // A discriminant without a value continues from the last explicit one.
+        var i = @cast<usize>(variant)
+        if (i < vs.len) {
+          var add: u64 = 0u64
+          while (i > 0usize && !vs[i].hasExplicitDiscr) {
+            add += 1u64
+            i -= 1usize
+          }
+          if (vs[i].hasExplicitDiscr) {
+            return .Ok(ce.add128Raw(U128Val { .lo = vs[i].discrLo, .hi = vs[i].discrHi }, U128Val.fromU64(add)))
+          }
+          return .Ok(U128Val.fromU64(@cast<u64>(variant)))
+        }
+      }
+    }
+    return .Ok(U128Val.fromU64(0u64))
+  }
+
+  fn writeDiscr(self: &mut Self, l: Loc, variant: u32) -> Result<bool, Fail> {
+    const lid = try self.lay(l.ty)
+    if let .Multiple { tagEncoding, tagOffset, tagSize, untaggedVariant, variants, .. } = &self.layouts.get(lid).variants {
+      if (*tagEncoding == TagEncodingKind.Niche && variant == *untaggedVariant) { return .Ok(true) }
+      const vs = variants.asSlice()
+      for (var i: usize = 0; i < vs.len; i++) {
+        if (vs[i].variantIdx != variant) { continue }
+        if (vs[i].isUninhabited) { return .Err(self.ub("entering unreachable code")) }
+        const size = @cast<u64>(*tagSize)
+        const t = ce.maskBits128(vs[i].physTagLo, vs[i].physTagHi, @cast<u16>(size * 8u64))
+        var tl = l
+        tl.ptr = ptrAdd(l.ptr, *tagOffset)
+        tl.align = 0u32
+        return self.writeScalar(tl, size, scalar(t.lo, t.hi))
+      }
+      return .Err(Fail.Unsupported)
+    }
+    return .Ok(true)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Rvalues
+  // -----------------------------------------------------------------------------------------------
+  fn evalRvalue(self: &mut Self, fi: usize, dest: Loc, rv: Rvalue) -> Result<bool, Fail> {
+    match rv {
+      Rvalue.Use(op) => {
+        const h37 = try self.evalOperand(fi, &op)
+        return self.storeVal(dest, h37)
+      },
+      Rvalue.CopyForDeref(pl) => {
+        const h36 = try self.evalPlace(fi, pl)
+        return self.storeVal(dest, memVal(h36))
+      },
+      Rvalue.Repeat { operand, count: _ } => { return self.evalRepeat(fi, dest, &operand) },
+      Rvalue.Ref { regionIdx: _, kind: _, place } => { return self.evalAddrOf(fi, dest, place) },
+      Rvalue.RawPtr { mutability: _, place } => { return self.evalAddrOf(fi, dest, place) },
+      Rvalue.Len(pl) => {
+        const l = try self.evalPlace(fi, pl)
+        const h35 = try self.seqLen(l)
+        return self.writeScalar(dest, self.ptrBytes(), scalarU64(h35))
+      },
+      Rvalue.Cast { kind, operand, ty: _ } => { return self.evalCast(fi, dest, kind, &operand) },
+      Rvalue.BinaryOp { op, lhs, rhs } => {
+        const h34 = try self.evalOperand(fi, &lhs)
+        const a = try self.toImm(h34)
+        const h33 = try self.evalOperand(fi, &rhs)
+        const b = try self.toImm(h33)
+        const h32 = try self.evalBinary(fi, op, a, b, dest.ty)
+        return self.storeVal(dest, h32)
+      },
+      Rvalue.UnaryOp { op, operand } => {
+        const h31 = try self.evalOperand(fi, &operand)
+        const v = try self.toImm(h31)
+        return self.evalUnary(fi, dest, op, v)
+      },
+      Rvalue.NullaryOp { op, ty } => {
+        const t = try self.inst(fi, ty)
+        if (op == NullOp.SizeOf) {
+          const h30 = try self.sizeOf(t)
+          return self.writeScalar(dest, self.ptrBytes(), scalarU64(h30))
+        }
+        if (op == NullOp.AlignOf) {
+          const h29 = try self.alignOf(t)
+          return self.writeScalar(dest, self.ptrBytes(), scalarU64(@cast<u64>(h29)))
+        }
+        return .Err(Fail.Unsupported)
+      },
+      Rvalue.Discriminant(pl) => {
+        const l = try self.evalPlace(fi, pl)
+        const h28 = try self.readVariant(l)
+        const d = try self.discrOf(l.ty, h28)
+        return self.writeInt(dest, d)
+      },
+      Rvalue.Aggregate { kind, opsStart, opsLen } => { return self.evalAggregate(fi, dest, kind, opsStart, opsLen) },
+      Rvalue.ShallowInitBox { .. } => { return .Err(Fail.Unsupported) },
+    }
+  }
+
+  fn writeInt(self: &mut Self, dest: Loc, v: U128Val) -> Result<bool, Fail> {
+    const size = try self.sizeOf(dest.ty)
+    if (size > 16u64) { return .Err(Fail.Unsupported) }
+    const m = ce.maskBits128(v.lo, v.hi, @cast<u16>(size * 8u64))
+    return self.writeScalar(dest, size, scalar(m.lo, m.hi))
+  }
+
+  fn evalRepeat(self: &mut Self, fi: usize, dest: Loc, op: &Operand) -> Result<bool, Fail> {
+    const count = try self.seqLen(dest)
+    if (count == 0u64) { return .Ok(true) }
+    const v = try self.evalOperand(fi, op)
+    const es = try self.sizeOf(v.ty)
+    if (es == 0u64) { return .Ok(true) }
+    _ = try self.checkWrite(dest, es * count)
+    var first = dest
+    first.ty = v.ty
+    _ = try self.storeVal(first, v)
+    // Doubles the written part until the array is full.
+    var done: u64 = 1u64
+    while (done < count) {
+      const n = (done <= count - done) ? done : (count - done)
+      _ = try self.m.copyRaw(dest.ptr, ptrAdd(dest.ptr, done * es), n * es, self.ptrBytes())
+      done += n
+    }
+    return .Ok(true)
+  }
+
+  fn evalAddrOf(self: &mut Self, fi: usize, dest: Loc, pl: Place) -> Result<bool, Fail> {
+    const l = try self.evalPlace(fi, pl)
+    if (l.ptr.slot != NO_SLOT) { self.m.at(l.ptr.slot).exposed = true }
+    var p = l.ptr
+    const v = try self.pointerVal(dest.ty, scalarOfPtr(p), l.meta, l.hasMeta, l.ty)
+    return self.storeVal(dest, v)
+  }
+
+  /// A pointer of type `ptrTy` to `s`, whose pointee is of type `srcPointee` with metadata `m`,
+  /// unsized when `ptrTy` asks for it.
+  fn pointerVal(self: &mut Self, ptrTy: TyId, s: Sc, m: Sc, hasMeta: bool, srcPointee: TyId) -> Result<Val, Fail> {
+    const pb = self.ptrBytes()
+    if (try self.sizeOf(ptrTy) < pb * 2u64) { return .Ok(self.thinPtr(ptrTy, s)) }
+    const dst = self.pointeeOf(ptrTy)
+    if (hasMeta) {
+      if (dst != NO_TY && srcPointee != NO_TY) {
+        const st = try self.tailOf(srcPointee)
+        const dt = try self.tailOf(dst)
+        if (st != dt && self.types.node(st).kind == TyKind.Dynamic && self.types.node(dt).kind == TyKind.Dynamic) {
+          const vt = try self.vtableOf(m)
+          const h27 = try self.vtablePtr(vt.concreteTy, dt)
+          return .Ok(self.widePtr(ptrTy, s, h27))
+        }
+      }
+      return .Ok(self.widePtr(ptrTy, s, m))
+    }
+    if (dst == NO_TY) { return .Err(Fail.Unsupported) }
+    const h26 = try self.unsizeMeta(srcPointee, dst)
+    return .Ok(self.widePtr(ptrTy, s, h26))
+  }
+
+  fn unsizeMeta(self: &mut Self, srcPointee: TyId, dstPointee: TyId) -> Result<Sc, Fail> {
+    const dt = try self.tailOf(dstPointee)
+    const dk = self.types.node(dt).kind
+    // `Struct<[T; N]>` unsizes through its last field, and other types as a whole.
+    var st = srcPointee
+    const sameAdt = self.types.node(srcPointee).kind == TyKind.Adt && self.types.node(dstPointee).kind == TyKind.Adt
+      && self.types.node(srcPointee).defId.equals(self.types.node(dstPointee).defId)
+    if (sameAdt) {
+      var s = srcPointee
+      var d = dstPointee
+      for (var i: u32 = 0u32; i < 16u32; i++) {
+        const sn = *self.types.node(s)
+        const dn = *self.types.node(d)
+        if (sn.kind != TyKind.Adt || dn.kind != TyKind.Adt || !sn.defId.equals(dn.defId)) { break }
+        const def = match self.traitEnv.getAdt(sn.defId) {
+          .Some(x) => x,
+          .None => { break },
+        }
+        if (def.fields.isEmpty()) { break }
+        const lt = def.fields.asSlice()[def.fields.len() - 1usize].ty
+        s = try al(instantiateErasedTy(self.a, self.types, self.traitEnv, self.solver, lt, NO_TY, sn.args))
+        d = try al(instantiateErasedTy(self.a, self.types, self.traitEnv, self.solver, lt, NO_TY, dn.args))
+      }
+      st = s
+    }
+    if (dk == TyKind.Dynamic) { return self.vtablePtr(st, dt) }
+    if (dk == TyKind.Slice && self.types.node(st).kind == TyKind.Array) {
+      return .Ok(scalarU64(try self.seqLen(locOf(absolutePtr(0u64), st))))
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn intOf(self: &Self, v: Val) -> U128Val {
+    return ce.canonicalizeInt(v.a.lo, v.a.hi, self.isSigned(v.ty), self.intBits(v.ty))
+  }
+
+  fn floatOf(size: u8, bits: u64) -> f64 {
+    return (size == 4u8) ? @cast<f64>(f32FromBits(@cast<u32>(bits))) : f64FromBits(bits)
+  }
+
+  fn floatVal(ty: TyId, size: u8, f: f64) -> Val {
+    return oneVal(ty, scalarU64((size == 4u8) ? @cast<u64>(f32ToBits(@cast<f32>(f))) : f64ToBits(f)), size)
+  }
+
+  fn evalCast(self: &mut Self, fi: usize, dest: Loc, kind: CastKind, op: &Operand) -> Result<bool, Fail> {
+    const src = try self.evalOperand(fi, op)
+    const sn = *self.types.node(src.ty)
+    const dn = *self.types.node(dest.ty)
+    match kind {
+      CastKind.Transmute => { return self.transmuteTo(dest, src) },
+      CastKind.IntToInt | CastKind.IntToFloat | CastKind.FloatToInt | CastKind.FloatToFloat => {
+        if (sn.kind == TyKind.Adt) {
+          const l = try self.spill(src)
+          const h44 = try self.readVariant(l)
+          const h25 = try self.discrOf(l.ty, h44)
+          return self.writeInt(dest, h25)
+        }
+        const v = try self.toImm(src)
+        if (v.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+        if (v.a.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+        if (dn.kind == TyKind.RawPtr || dn.kind == TyKind.FnPtr) {
+          return self.storeVal(dest, self.thinPtr(dest.ty, scalarU64(v.a.lo)))
+        }
+        const ds = try self.sizeOf(dest.ty)
+        if (sn.kind == TyKind.Float) {
+          if (v.aSize != 4u8 && v.aSize != 8u8) { return .Err(Fail.Unsupported) }
+          const f = Interp.floatOf(v.aSize, v.a.lo)
+          if (dn.kind == TyKind.Float) {
+            if (ds != 4u64 && ds != 8u64) { return .Err(Fail.Unsupported) }
+            return self.storeVal(dest, Interp.floatVal(dest.ty, @cast<u8>(ds), f))
+          }
+          return self.writeInt(dest, ce.f64ToIntSaturating(f, dn.kind == TyKind.Int, self.intBits(dest.ty)))
+        }
+        const iv = self.intOf(v)
+        if (dn.kind == TyKind.Float) {
+          if (ds != 4u64 && ds != 8u64) { return .Err(Fail.Unsupported) }
+          return self.storeVal(dest, Interp.floatVal(dest.ty, @cast<u8>(ds), ce.u128ToF64(iv, sn.kind == TyKind.Int)))
+        }
+        return self.writeInt(dest, iv)
+      },
+      _ => {},
+    }
+    if (sn.kind == TyKind.FnDef) {
+      if (dn.kind != TyKind.FnPtr && dn.kind != TyKind.RawPtr) { return .Err(Fail.Unsupported) }
+      const c = try self.resolveDef(sn.defId, sn.args, NO_TY)
+      const h24 = try self.fnPtrTo(c.defId, c.args, false)
+      return self.storeVal(dest, self.thinPtr(dest.ty, h24))
+    }
+    if (sn.kind == TyKind.Closure && dn.kind == TyKind.FnPtr) {
+      const h23 = try self.fnPtrTo(sn.defId, sn.args, true)
+      return self.storeVal(dest, self.thinPtr(dest.ty, h23))
+    }
+    if (!self.isPtrTy(src.ty) && sn.kind != TyKind.Adt) {
+      // An integer that becomes a pointer.
+      const s = try self.scalarOf(src)
+      return self.storeVal(dest, self.thinPtr(dest.ty, s))
+    }
+    const ds = try self.sizeOf(dest.ty)
+    const ss = try self.sizeOf(src.ty)
+    if (self.isPtrTy(dest.ty) && self.isPtrTy(src.ty)) {
+      const v = try self.toImm(src)
+      const has = v.kind == ValKind.Two
+      const h22 = try self.pointerVal(dest.ty, v.a, v.b, has, self.pointeeOf(src.ty))
+      return self.storeVal(dest, h22)
+    }
+    if (ss == ds) { return self.transmuteTo(dest, src) }
+    // A smart pointer: its only sized field is the pointer that unsizes.
+    const sp = try self.smartPointee(src.ty, 0u32)
+    const dp = try self.smartPointee(dest.ty, 0u32)
+    if (sp == NO_TY || dp == NO_TY || ss != self.ptrBytes() || ds != ss * 2u64) { return .Err(Fail.Unsupported) }
+    const s = try self.scalarOf(src)
+    const h21 = try self.unsizeMeta(sp, dp)
+    return self.storeVal(dest, self.widePtr(dest.ty, s, h21))
+  }
+
+  /// The pointee of the pointer that smart pointer `ty` wraps.
+  fn smartPointee(self: &mut Self, ty: TyId, depth: u32) -> Result<TyId, Fail> {
+    const p = self.pointeeOf(ty)
+    if (p != NO_TY || depth > 8u32) { return .Ok(p) }
+    const n = *self.types.node(ty)
+    if (n.kind != TyKind.Adt) { return .Ok(NO_TY) }
+    var count: usize = 0usize
+    if let .Some(def) = self.traitEnv.getAdt(n.defId) { count = def.fields.len() }
+    for (var i: usize = 0; i < count; i++) {
+      const f = try self.fieldOf(ty, 0u32, @cast<u32>(i))
+      if (try self.sizeOf(f.ty) > 0u64) { return self.smartPointee(f.ty, depth + 1u32) }
+    }
+    return .Ok(NO_TY)
+  }
+
+  fn transmuteTo(self: &mut Self, dest: Loc, src: Val) -> Result<bool, Fail> {
+    const size = try self.sizeOf(src.ty)
+    if (size != try self.sizeOf(dest.ty)) { return .Err(Fail.Unsupported) }
+    if (size == 0u64) { return .Ok(true) }
+    const l = try self.spill(src)
+    return self.copyLoc(l, dest, size)
+  }
+
+  fn evalUnary(self: &mut Self, fi: usize, dest: Loc, op: UnOp, v: Val) -> Result<bool, Fail> {
+    const n = *self.types.node(v.ty)
+    if (op == UnOp.PtrMetadata) {
+      if (v.kind != ValKind.Two) { return .Ok(true) }
+      return self.writeScalar(dest, self.ptrBytes(), v.b)
+    }
+    if (v.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+    if (op == UnOp.Not) {
+      if (n.kind == TyKind.Bool) { return self.writeScalar(dest, 1u64, scalarU64(v.a.lo ^ 1u64)) }
+      return self.writeInt(dest, U128Val { .lo = ~v.a.lo, .hi = ~v.a.hi })
+    }
+    if (n.kind == TyKind.Float) {
+      if (v.aSize == 4u8) { return self.writeScalar(dest, 4u64, scalarU64(v.a.lo ^ 0x80000000u64)) }
+      if (v.aSize == 8u8) { return self.writeScalar(dest, 8u64, scalarU64(v.a.lo ^ (1u64 << 63u64))) }
+      return .Err(Fail.Unsupported)
+    }
+    const a = self.intOf(v)
+    const bits = self.intBits(v.ty)
+    const r = ce.neg128Raw(a)
+    if (self.checksIn(fi) && self.isSigned(v.ty) && !a.isZero() && ce.canonicalizeInt(r.lo, r.hi, true, bits).equals(a)) {
+      var b = ByteBuf.new(self.a)
+      _ = try al(b.pushStr("attempt to negate `"))
+      _ = try al(self.pushInt(&mut b, v.ty, a))
+      _ = try al(b.pushStr("`, which would overflow"))
+      return .Err(self.ub(b.asBytes()))
+    }
+    return self.writeInt(dest, r)
+  }
+
+  fn checksIn(self: &Self, fi: usize) -> bool {
+    if (self.m.frames.asSlice()[fi].checksOverflow) { return true }
+    const loc = self.m.frames.asSlice()[fi].loc
+    if (loc.externCrateIdx != 0u32 && !self.bodyAt(loc).inheritsOverflowChecks) { return false }
+    return match self.options.overflowChecks {
+      .Some(b) => b,
+      .None => true,
+    }
+  }
+
+  fn pushInt(self: &Self, b: &mut ByteBuf, ty: TyId, v: U128Val) -> Result<bool, AllocError> {
+    const n = self.types.node(ty)
+    const sgn = n.kind == TyKind.Int
+    const bits = self.intBits(ty)
+    var name = ByteBuf.new(self.a)
+    _ = try name.pushStr(sgn ? "i" : "u")
+    const isSize = sgn ? (n.intTy == IntTy.Isize) : (n.uintTy == UintTy.Usize)
+    if (isSize) { _ = try name.pushStr("size") } else { _ = try name.pushU64(@cast<u64>(bits)) }
+    const top = ce.shl128Raw(U128Val.fromU64(1u64), bits - 1u16)
+    const minV = sgn ? ce.canonicalizeInt(top.lo, top.hi, true, bits) : U128Val.zero()
+    const maxV = sgn ? ce.sub128Raw(top, U128Val.fromU64(1u64)) : ce.maskBits128(U64_MAX, U64_MAX, bits)
+    if (v.equals(maxV) || (sgn && v.equals(minV))) {
+      _ = try b.pushBytes(name.asBytes())
+      return b.pushStr(v.equals(maxV) ? "::MAX" : "::MIN")
+    }
+    const neg = sgn && (v.hi >> 63u64) != 0u64
+    var m = neg ? ce.neg128Raw(v) : v
+    if (neg) { _ = try b.push('-') }
+    var digits: [40]u8 = {}
+    var nd: usize = 0usize
+    while (nd == 0usize || !m.isZero()) {
+      var rem = U128Val.zero()
+      m = ce.divModU128(m, U128Val.fromU64(10u64), &mut rem)
+      digits[nd] = '0' + @cast<u8>(rem.lo)
+      nd += 1usize
+    }
+    while (nd > 0usize) {
+      nd -= 1usize
+      _ = try b.push(digits[nd])
+    }
+    _ = try b.push('_')
+    return b.pushBytes(name.asBytes())
+  }
+
+  fn overflowError(self: &mut Self, sym: str, ty: TyId, a: U128Val, b: U128Val) -> Result<Fail, Fail> {
+    var m = ByteBuf.new(self.a)
+    _ = try al(m.pushStr("attempt to compute `"))
+    _ = try al(self.pushInt(&mut m, ty, a))
+    _ = try al(m.pushStr(sym))
+    _ = try al(self.pushInt(&mut m, ty, b))
+    _ = try al(m.pushStr("`, which would overflow"))
+    return .Ok(self.ub(m.asBytes()))
+  }
+
+  fn boolVal(self: &Self, b: bool) -> Val {
+    return oneVal(self.types.tyBool, scalarU64(b ? 1u64 : 0u64), 1u8)
+  }
+
+  fn cmpHolds(op: BinOp, c: i32) -> bool {
+    return match op {
+      BinOp.Eq => c == 0,
+      BinOp.Ne => c != 0,
+      BinOp.Lt => c < 0,
+      BinOp.Le => c <= 0,
+      BinOp.Gt => c > 0,
+      _ => c >= 0,
+    }
+  }
+
+  fn isCompare(op: BinOp) -> bool {
+    return op == BinOp.Eq || op == BinOp.Ne || op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge
+  }
+
+  /// Compares two addresses, when that does not depend on where allocations end up.
+  fn cmpAddr(self: &mut Self, a: Sc, b: Sc, eqOnly: bool) -> Result<i32, Fail> {
+    if ((a.slot == NO_SLOT && b.slot == NO_SLOT) || (a.slot == b.slot && a.gen == b.gen)) {
+      return .Ok((a.lo < b.lo) ? -1 : ((a.lo > b.lo) ? 1 : 0))
+    }
+    if (eqOnly && (a.slot == NO_SLOT || b.slot == NO_SLOT)) {
+      const p = (a.slot == NO_SLOT) ? b : a
+      const i = (a.slot == NO_SLOT) ? a : b
+      const m = self.m.get(p.slot)
+      if (i.lo == 0u64 && m.live && m.gen == p.gen && (m.kind != AllocKind.Memory || p.lo <= @cast<u64>(m.bytes.len()))) { return .Ok(1) }
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn evalBinary(self: &mut Self, fi: usize, op: BinOp, a: Val, b: Val, destTy: TyId) -> Result<Val, Fail> {
+    const n = *self.types.node(a.ty)
+    if (op == BinOp.Offset) {
+      if (a.kind == ValKind.Two) { return .Err(Fail.Unsupported) }
+      const es = try self.sizeOf(self.pointeeOf(a.ty))
+      const cnt = self.intOf(b)
+      const p = try self.offsetPtr(ptrOfScalar(a.a), cnt.lo * es, true)
+      return .Ok(self.thinPtr(destTy, scalarOfPtr(p)))
+    }
+    if (self.isPtrTy(a.ty) || n.kind == TyKind.FnDef) {
+      if (!Interp.isCompare(op) || a.kind == ValKind.Mem || b.kind == ValKind.Mem) { return .Err(Fail.Unsupported) }
+      if (n.kind == TyKind.Ref) {
+        const h43 = try self.compareVals(a, b, 0u32)
+        return .Ok(self.boolVal(Interp.cmpHolds(op, h43)))
+      }
+      const eqOnly = op == BinOp.Eq || op == BinOp.Ne
+      var c = try self.cmpAddr(a.a, b.a, eqOnly)
+      if (c == 0 && a.kind == ValKind.Two && b.kind == ValKind.Two) { c = try self.cmpAddr(a.b, b.b, eqOnly) }
+      return .Ok(self.boolVal(Interp.cmpHolds(op, c)))
+    }
+    if (n.kind == TyKind.Float) {
+      if (a.aSize != 4u8 && a.aSize != 8u8) { return .Err(Fail.Unsupported) }
+      return self.evalFloatBinary(op, a, b)
+    }
+    if (n.kind != TyKind.Int && n.kind != TyKind.Uint && n.kind != TyKind.Bool && n.kind != TyKind.Char) {
+      if (!Interp.isCompare(op)) { return .Err(Fail.Unsupported) }
+      const h42 = try self.compareVals(a, b, 0u32)
+      return .Ok(self.boolVal(Interp.cmpHolds(op, h42)))
+    }
+    if (a.kind != ValKind.One || b.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+    if (a.a.slot != NO_SLOT || b.a.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+    const sgn = n.kind == TyKind.Int
+    const bits = self.intBits(a.ty)
+    const x = self.intOf(a)
+    const y = self.intOf(b)
+    if (Interp.isCompare(op)) {
+      return .Ok(self.boolVal(Interp.cmpHolds(op, sgn ? ce.cmpSigned128(x, y) : x.cmp(y))))
+    }
+    var r = U128Val.zero()
+    match op {
+      BinOp.BitAnd => { r = U128Val { .lo = x.lo & y.lo, .hi = x.hi & y.hi } },
+      BinOp.BitOr => { r = U128Val { .lo = x.lo | y.lo, .hi = x.hi | y.hi } },
+      BinOp.BitXor => { r = U128Val { .lo = x.lo ^ y.lo, .hi = x.hi ^ y.hi } },
+      BinOp.Add | BinOp.AddUnchecked | BinOp.Sub | BinOp.SubUnchecked | BinOp.Mul | BinOp.MulUnchecked => {
+        const isAdd = op == BinOp.Add || op == BinOp.AddUnchecked
+        const isSub = op == BinOp.Sub || op == BinOp.SubUnchecked
+        const c = isAdd ? ce.checkedAddInt(x, y, sgn, bits) : (isSub ? ce.checkedSubInt(x, y, sgn, bits) : ce.checkedMulInt(x, y, sgn, bits))
+        if let .Some(v) = c {
+          r = v
+        } else {
+          if ((op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul) && self.checksIn(fi)) {
+            return .Err(try self.overflowError(isAdd ? " + " : (isSub ? " - " : " * "), a.ty, x, y))
+          }
+          r = isAdd ? ce.add128Raw(x, y) : (isSub ? ce.sub128Raw(x, y) : Interp.mulWrap(x, y))
+        }
+      },
+      BinOp.Div | BinOp.Rem => {
+        const isRem = op == BinOp.Rem
+        if let .Some(k) = ce.checkedDivRem(x, y, sgn, bits, isRem, &mut r) {
+          if (k == ce.ConstEvalErrKind.Overflow) { return .Err(try self.overflowError(isRem ? " % " : " / ", a.ty, x, y)) }
+          var m = ByteBuf.new(self.a)
+          _ = try al(m.pushStr(isRem ? "attempt to calculate the remainder of `" : "attempt to divide `"))
+          _ = try al(self.pushInt(&mut m, a.ty, x))
+          _ = try al(m.pushStr(isRem ? "` with a divisor of zero" : "` by zero"))
+          return .Err(self.ub(m.asBytes()))
+        }
+      },
+      BinOp.Shl | BinOp.Shr | BinOp.ShlUnchecked | BinOp.ShrUnchecked => {
+        const isShl = op == BinOp.Shl || op == BinOp.ShlUnchecked
+        const neg = self.isSigned(b.ty) && (y.hi >> 63u64) != 0u64
+        if ((neg || y.hi != 0u64 || y.lo >= @cast<u64>(bits)) && (op == BinOp.Shl || op == BinOp.Shr) && self.checksIn(fi)) {
+          var m = ByteBuf.new(self.a)
+          _ = try al(m.pushStr(isShl ? "attempt to shift left by `" : "attempt to shift right by `"))
+          _ = try al(self.pushInt(&mut m, b.ty, y))
+          _ = try al(m.pushStr("`, which would overflow"))
+          return .Err(self.ub(m.asBytes()))
+        }
+        const sh = @cast<u16>(y.lo & @cast<u64>(bits - 1u16))
+        r = isShl ? ce.shl128Raw(x, sh) : (sgn ? ce.shrI128Raw(x, sh) : ce.shrU128Raw(x, sh))
+      },
+      BinOp.Cmp => {
+        const c = sgn ? ce.cmpSigned128(x, y) : x.cmp(y)
+        return .Ok(oneVal(destTy, scalarU64((c < 0) ? 0xFFu64 : @cast<u64>(c)), 1u8))
+      },
+      _ => { return .Err(Fail.Unsupported) },
+    }
+    const m = ce.maskBits128(r.lo, r.hi, bits)
+    return .Ok(oneVal(a.ty, scalar(m.lo, m.hi), a.aSize))
+  }
+
+  fn mulWrap(x: U128Val, y: U128Val) -> U128Val {
+    const m = ce.mulU128Full(x, y)
+    return U128Val { .lo = m.w0, .hi = m.w1 }
+  }
+
+  fn evalFloatBinary(self: &mut Self, op: BinOp, a: Val, b: Val) -> Result<Val, Fail> {
+    const x = Interp.floatOf(a.aSize, a.a.lo)
+    const y = Interp.floatOf(b.aSize, b.a.lo)
+    match op {
+      BinOp.Eq => { return .Ok(self.boolVal(x == y)) },
+      BinOp.Ne => { return .Ok(self.boolVal(!(x == y))) },
+      BinOp.Lt => { return .Ok(self.boolVal(x < y)) },
+      BinOp.Le => { return .Ok(self.boolVal(x <= y)) },
+      BinOp.Gt => { return .Ok(self.boolVal(x > y)) },
+      BinOp.Ge => { return .Ok(self.boolVal(x >= y)) },
+      _ => {},
+    }
+    if (a.aSize == 4u8) {
+      const p = f32FromBits(@cast<u32>(a.a.lo))
+      const q = f32FromBits(@cast<u32>(b.a.lo))
+      const r: f32 = match op {
+        BinOp.Add => p + q,
+        BinOp.Sub => p - q,
+        BinOp.Mul => p * q,
+        BinOp.Div => p / q,
+        _ => { return .Err(Fail.Unsupported) },
+      }
+      return .Ok(oneVal(a.ty, scalarU64(@cast<u64>(f32ToBits(r))), 4u8))
+    }
+    const r: f64 = match op {
+      BinOp.Add => x + y,
+      BinOp.Sub => x - y,
+      BinOp.Mul => x * y,
+      BinOp.Div => x / y,
+      _ => { return .Err(Fail.Unsupported) },
+    }
+    return .Ok(oneVal(a.ty, scalarU64(f64ToBits(r)), 8u8))
+  }
+
+  /// `p` moved by `delta` bytes (as a wrapped signed number), which must stay in its allocation.
+  fn offsetPtr(self: &mut Self, p: Ptr, delta: u64, inBounds: bool) -> Result<Ptr, Fail> {
+    const out = ptrAdd(p, delta)
+    if (!inBounds || delta == 0u64) { return .Ok(out) }
+    if (p.slot != NO_SLOT) {
+      const m = self.m.get(p.slot)
+      const n = @cast<u64>(m.bytes.len())
+      if (m.live && m.gen == p.gen && p.off <= n && out.off <= n) { return .Ok(out) }
+      if (m.live && m.gen == p.gen) {
+        const neg = (delta >> 63u64) != 0u64
+        var b = ByteBuf.new(self.a)
+        _ = try al(b.pushStr("in-bounds pointer arithmetic failed: attempting to offset pointer by "))
+        if (neg) { _ = try al(b.push('-')) }
+        _ = try al(b.pushU64(neg ? (0u64 - delta) : delta))
+        _ = try al(b.pushStr(" bytes, but got ALLOC which is only "))
+        _ = try al(b.pushU64((p.off <= n) ? (n - p.off) : 0u64))
+        _ = try al(b.pushStr(" bytes from the end of the allocation"))
+        return .Err(self.ub(b.asBytes()))
+      }
+    }
+    return .Err(self.accessError(p, delta, "in-bounds pointer arithmetic failed"))
+  }
+
+  fn aggregateOp(self: &Self, fi: usize, start: u32, len: u32, i: usize) -> Operand {
+    return self.bodyAt(self.m.frames.asSlice()[fi].loc).rvalueOperands(start, len)[i]
+  }
+
+  fn evalAggregate(self: &mut Self, fi: usize, dest: Loc, kind: AggregateKind, start: u32, len: u32) -> Result<bool, Fail> {
+    const n = @cast<usize>(len)
+    var vals = Vec<Val>.new(self.a)
+    for (var i: usize = 0; i < n; i++) {
+      const op = self.aggregateOp(fi, start, len, i)
+      var v = try self.evalOperand(fi, &op)
+      if (v.kind == ValKind.Mem && v.loc.ptr.slot == dest.ptr.slot) {
+        // The operand may overlap the destination.
+        const t = try self.newTemp(v.ty)
+        const h20 = try self.sizeOf(v.ty)
+        _ = try self.copyLoc(v.loc, t, h20)
+        v = memVal(t)
+      }
+      _ = try al(vals.push(v))
+    }
+    var variant: u32 = 0u32
+    var single: u32 = ~0u32
+    match kind {
+      AggregateKind.Array(_) => {
+        if (n == 0usize) { return .Ok(true) }
+        const es = try self.sizeOf(vals.asSlice()[0].ty)
+        for (var i: usize = 0; i < n; i++) {
+          var l = dest
+          l.ptr = ptrAdd(dest.ptr, es * @cast<u64>(i))
+          l.align = 0u32
+          _ = try self.storeVal(l, vals.asSlice()[i])
+        }
+        return .Ok(true)
+      },
+      AggregateKind.Adt { defId: _, variantIdx, args: _, activeField } => {
+        variant = variantIdx
+        single = activeField
+      },
+      AggregateKind.Coroutine { .. } => { return .Err(Fail.Unsupported) },
+      AggregateKind.RawPtr { .. } => {
+        if (n != 2usize) { return .Err(Fail.Unsupported) }
+        const p = try self.scalarOf(vals.asSlice()[0])
+        if (try self.sizeOf(dest.ty) == self.ptrBytes()) { return self.writeScalar(dest, self.ptrBytes(), p) }
+        const h19 = try self.scalarOf(vals.asSlice()[1])
+        return self.storeVal(dest, self.widePtr(dest.ty, p, h19))
+      },
+      _ => {},
+    }
+    return self.storeFields(dest, variant, single, vals.asSlice())
+  }
+
+  /// Builds a value of `dest`'s type from the values of its fields.
+  fn storeFields(self: &mut Self, dest: Loc, variant: u32, single: u32, vals: &[Val]) -> Result<bool, Fail> {
+    const size = try self.sizeOf(dest.ty)
+    if (size > 0u64) {
+      _ = try self.checkWrite(dest, size)
+      const pb = self.ptrBytes()
+      self.m.clearRelocs(dest.ptr.slot, dest.ptr.off, size, pb)
+      const ini = self.m.at(dest.ptr.slot).init.asMutSlice()
+      for (var i: u64 = 0u64; i < size; i++) { ini[@cast<usize>(dest.ptr.off + i)] = 0u8 }
+    }
+    for (var i: usize = 0; i < vals.len; i++) {
+      const idx = (single != ~0u32 && vals.len == 1usize) ? single : @cast<u32>(i)
+      const f = try self.fieldOf(dest.ty, variant, idx)
+      var l = locOf(ptrAdd(dest.ptr, f.off), f.ty)
+      l.align = 0u32
+      _ = try self.storeVal(l, vals[i])
+    }
+    return self.writeDiscr(dest, variant)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Structural comparison of built-in types
+  // -----------------------------------------------------------------------------------------------
+  fn peelRefs(self: &mut Self, vIn: Val) -> Result<Val, Fail> {
+    var v = vIn
+    for (var d: u32 = 0u32; d < 16u32; d++) {
+      if (self.types.node(v.ty).kind != TyKind.Ref) { break }
+      const h18 = try self.spill(v)
+      v = memVal(try self.derefLoc(h18))
+    }
+    return .Ok(v)
+  }
+
+  /// Compares two values of a built-in type; an unordered pair of floats gives 2.
+  fn compareVals(self: &mut Self, aIn: Val, bIn: Val, depth: u32) -> Result<i32, Fail> {
+    if (depth > 16u32) { return .Err(Fail.Unsupported) }
+    const a = try self.peelRefs(aIn)
+    const b = try self.peelRefs(bIn)
+    const n = *self.types.node(a.ty)
+    const bn = *self.types.node(b.ty)
+    if ((n.kind == TyKind.Slice || n.kind == TyKind.Array || n.kind == TyKind.Str)
+      && (bn.kind == TyKind.Slice || bn.kind == TyKind.Array || bn.kind == TyKind.Str)) {
+      const la = try self.spill(a)
+      const lb = try self.spill(b)
+      const na = try self.seqLen(la)
+      const nb = try self.seqLen(lb)
+      const m = (na < nb) ? na : nb
+      for (var i: u64 = 0u64; i < m; i++) {
+        const h17 = try self.elemLoc(la, i)
+        const h16 = try self.elemLoc(lb, i)
+        const c = try self.compareVals(memVal(h17), memVal(h16), depth + 1u32)
+        if (c != 0) { return .Ok(c) }
+      }
+      return .Ok((na < nb) ? -1 : ((na > nb) ? 1 : 0))
+    }
+    if (n.kind == TyKind.Tuple && bn.kind == TyKind.Tuple) {
+      const la = try self.spill(a)
+      const lb = try self.spill(b)
+      for (var i: u32 = 0u32; i < n.tyList.len; i++) {
+        const fa = try self.fieldOf(a.ty, 0u32, i)
+        const fb = try self.fieldOf(b.ty, 0u32, i)
+        const c = try self.compareVals(
+          memVal(locOf(ptrAdd(la.ptr, fa.off), fa.ty)), memVal(locOf(ptrAdd(lb.ptr, fb.off), fb.ty)), depth + 1u32
+        )
+        if (c != 0) { return .Ok(c) }
+      }
+      return .Ok(0)
+    }
+    if (n.kind == TyKind.Never) { return .Err(self.ub("entering unreachable code")) }
+    if (n.kind == TyKind.FnDef || n.kind == TyKind.Adt || n.kind == TyKind.Closure) { return .Err(Fail.Unsupported) }
+    const x = try self.toImm(a)
+    const y = try self.toImm(b)
+    if (n.kind == TyKind.RawPtr || n.kind == TyKind.FnPtr) { return self.cmpAddr(x.a, y.a, true) }
+    if (n.kind == TyKind.Float) {
+      if (x.aSize != 4u8 && x.aSize != 8u8) { return .Err(Fail.Unsupported) }
+      const f = Interp.floatOf(x.aSize, x.a.lo)
+      const g = Interp.floatOf(y.aSize, y.a.lo)
+      return .Ok((f < g) ? -1 : ((f > g) ? 1 : ((f == g) ? 0 : 2)))
+    }
+    if (x.kind != ValKind.One || y.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+    const p = self.intOf(x)
+    const q = self.intOf(y)
+    return .Ok((n.kind == TyKind.Int) ? ce.cmpSigned128(p, q) : p.cmp(q))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Calls
+  // -----------------------------------------------------------------------------------------------
+  /// The function that `defId` with `argsIn` stands for: an impl's method, a constructor, or
+  /// something built in. `arg0Ty` is the type of the first argument, if any.
+  fn resolveDef(self: &mut Self, defId: DefId, argsIn: GenericArgs, arg0Ty: TyId) -> Result<Callee, Fail> {
+    const key = CalleeKey {
+      .krate = defId.krate, .index = defId.index, .argsStart = argsIn.start, .argsLen = argsIn.len, .arg0 = arg0Ty
+    }
+    if let .Some(c) = self.m.callees.get(&key) { return .Ok(*c) }
+    const c = try self.resolveDefUncached(defId, argsIn, arg0Ty)
+    _ = try al(self.m.callees.insert(key, c))
+    return .Ok(c)
+  }
+
+  fn noCallee(kind: CalleeKind, defId: DefId, args: GenericArgs) -> Callee {
+    return Callee {
+      .kind = kind, .defId = defId, .args = args, .selfTy = NO_TY,
+      .loc = BodyLoc { .externCrateIdx = 0u32, .bodyId = NO_BODY },
+      .name = NO_SYMBOL, .traitDef = DefId.invalid(),
+      .ctor = CtorTargetInfo { .adtDefId = DefId.invalid(), .variantIdx = 0u32, .isEnum = false },
+      .trackCaller = false, .isClosure = false, .argCount = 0u32,
+    }
+  }
+
+  fn resolveDefUncached(self: &mut Self, defId: DefId, argsIn: GenericArgs, arg0Ty: TyId) -> Result<Callee, Fail> {
+    if let .Some(sig) = self.traitEnv.getFn(defId) {
+      if (sig.abi == Abi.RustIntrinsic) {
+        var c = Interp.noCallee(CalleeKind.Intrinsic, defId, argsIn)
+        c.name = sig.name
+        return .Ok(c)
+      }
+      if (defId.krate != 0u32 && self.isPanicFn(sig.name)) {
+        var c = Interp.noCallee(CalleeKind.Panic, defId, argsIn)
+        c.name = sig.name
+        return .Ok(c)
+      }
+    }
+    const eff = try al(ensureTraitCallSelfArg(self.a, defId, argsIn, arg0Ty, self.types, self.traitEnv))
+    const r = try al(resolveConcreteCall(
+      self.a, defId, eff, self.types, self.traitEnv, self.solver, &self.index.bodyByDef, self.index.langPanicImplDef, self.interner
+      ))
+    if (!r.defId.isValid()) {
+      var c = Interp.noCallee(CalleeKind.FnPointer, r.defId, r.args)
+      c.selfTy = r.selfTy
+      if (r.selfTy == NO_TY || self.types.node(r.selfTy).kind != TyKind.FnPtr) { c.kind = CalleeKind.Missing }
+      return .Ok(c)
+    }
+    var c = Interp.noCallee(CalleeKind.Missing, r.defId, r.args)
+    c.selfTy = r.selfTy
+    if (r.kind == MonoItemKind.CloneShim) {
+      c.kind = CalleeKind.CloneShim
+      return .Ok(c)
+    }
+    if (r.kind != MonoItemKind.Fn) { return .Ok(c) }
+    const loc = try self.findBody(r.defId)
+    if (loc.bodyId != NO_BODY) {
+      const b = self.bodyAt(loc)
+      c.kind = CalleeKind.Body
+      c.loc = loc
+      c.argCount = b.argCount
+      c.isClosure = isClosureEnvBody(self.types, b)
+      if let .Some(at) = self.index.lookupAttr(r.defId) { c.trackCaller = at.isTrackCaller }
+      if (!c.trackCaller) {
+        c.trackCaller = implementsTrackCallerDecl(self.index, self.traitEnv, self.interner, r.defId)
+      }
+      if let .Some(s) = self.traitEnv.getFn(r.defId) { c.name = s.name }
+      return .Ok(c)
+    }
+    if let .Some(ct) = findCtorTargetInfo(self.traitEnv, r.defId) {
+      c.kind = CalleeKind.Ctor
+      c.ctor = ct
+      return .Ok(c)
+    }
+    if let .Some(s) = self.traitEnv.getFn(r.defId) {
+      if (s.abi == Abi.RustIntrinsic) {
+        c.kind = CalleeKind.Intrinsic
+        c.name = s.name
+        return .Ok(c)
+      }
+      c.name = s.name
+      if let .Some(own) = self.traitEnv.findTraitFnDecl(r.defId) {
+        c.kind = CalleeKind.Builtin
+        c.traitDef = self.traitEnv.traits.asSlice()[@cast<usize>(own.ownerIdx)].defId
+      }
+    }
+    return .Ok(c)
+  }
+
+  fn isPanicFn(self: &Self, name: SymbolId) -> bool {
+    if (name == NO_SYMBOL) { return false }
+    const n = self.interner.resolve(name)
+    return text.eq(n, "panic_fmt") || text.eq(n, "panic_display") || text.eq(n, "panic_explicit") || text.eq(n, "panic_nounwind")
+    || text.eq(n, "panic_nounwind_fmt") || text.eq(n, "panic_bounds_check") || text.eq(n, "assert_failed")
+  }
+
+  fn execCall(self: &mut Self, fi: usize, func: &Operand, args: &[Operand], destPl: Place, target: u32) -> Result<bool, Fail> {
+    var vals = Vec<Val>.new(self.a)
+    for (var i: usize = 0; i < args.len; i++) { _ = try al(vals.push(try self.evalOperand(fi, &args[i]))) }
+    const dest = try self.evalPlace(fi, destPl)
+    if let Operand.Constant(mc) = *func {
+      if (mc.val.kind != ConstValKind.Unevaluated) {
+        const fTy = try self.inst(fi, mc.ty)
+        const fn0 = *self.types.node(fTy)
+        var gArgs = try self.instArgs(fi, mc.genericArgs)
+        var def = mc.defId
+        if (fn0.kind == TyKind.FnDef) {
+          if (gArgs.isEmpty()) { gArgs = fn0.args }
+          if (!def.isValid()) { def = fn0.defId }
+        }
+        if (!def.isValid()) { return .Err(Fail.Unsupported) }
+        return self.callDef(fi, def, gArgs, vals, dest, target)
+      }
+    }
+    const fv = try self.evalOperand(fi, func)
+    return self.callValue(fi, fv, vals, dest, target)
+  }
+
+  fn callDef(self: &mut Self, fi: usize, def: DefId, gArgs: GenericArgs, valsIn: Vec<Val>, dest: Loc, target: u32) -> Result<bool, Fail> {
+    var vals = valsIn
+    const arg0Ty = vals.isEmpty() ? NO_TY : vals.asSlice()[0].ty
+    var viaFnTrait = false
+    if let .Some(own) = self.traitEnv.findTraitFnDecl(def) {
+      const tr = self.traitEnv.traits.asSlice()[@cast<usize>(own.ownerIdx)].defId
+      viaFnTrait = isFnTraitDef(self.traitEnv, tr)
+      if (arg0Ty != NO_TY) {
+        const eff = try al(ensureTraitCallSelfArg(self.a, def, gArgs, arg0Ty, self.types, self.traitEnv))
+        const ga = try al(Vec<GenericArg>.fromSlice(self.a, self.types.genericArgsSlice(eff)))
+        if (ga.len() >= 1usize && ga.asSlice()[0].kind == GenericArgKind.TypeArg && self.types.node(ga.asSlice()[0].ty).kind == TyKind.Dynamic) {
+          // A call through a vtable: the concrete type takes the place of `dyn Trait`.
+          const v0 = try self.toImm(vals.asSlice()[0])
+          if (v0.kind != ValKind.Two) { return .Err(Fail.Unsupported) }
+          const vt = try self.vtableOf(v0.b)
+          var ga2 = ga
+          ga2.asMutSlice()[0] = GenericArg.ofType(vt.concreteTy)
+          const eff2 = try al(self.types.internGenericArgs(ga2.asSlice()))
+          const rt = try al(self.types.mkRef(REGION_ERASED, vt.concreteTy, Mutability.Mut))
+          vals.asMutSlice()[0] = self.thinPtr(rt, v0.a)
+          const c = try self.resolveDef(def, eff2, NO_TY)
+          return self.invoke(fi, c, vals, viaFnTrait, dest, target)
+        }
+      }
+    }
+    const c = try self.resolveDef(def, gArgs, arg0Ty)
+    return self.invoke(fi, c, vals, viaFnTrait, dest, target)
+  }
+
+  /// Calls `fv`: a closure, a function item, a function pointer or a reference to one of them.
+  fn callValue(self: &mut Self, fi: usize, fvIn: Val, vals: Vec<Val>, dest: Loc, target: u32) -> Result<bool, Fail> {
+    var fv = fvIn
+    for (var d: u32 = 0u32; d < 8u32; d++) {
+      const n = *self.types.node(fv.ty)
+      if (n.kind == TyKind.FnDef) {
+        const c = try self.resolveDef(n.defId, n.args, NO_TY)
+        return self.invoke(fi, c, vals, false, dest, target)
+      }
+      if (n.kind == TyKind.Closure) { return self.callClosure(n.defId, n.args, .Some(fv), vals, dest, target) }
+      if (n.kind == TyKind.FnPtr) {
+        const s = try self.scalarOf(fv)
+        if (s.slot != NO_SLOT) {
+          const m = self.m.get(s.slot)
+          if (m.kind == AllocKind.Fn && s.lo == 0u64) {
+            const t = self.m.fnTargets.asSlice()[@cast<usize>(m.target)]
+            if (t.isClosure) { return self.callClosure(t.defId, t.args, .None, vals, dest, target) }
+            const c = try self.resolveDef(t.defId, t.args, NO_TY)
+            return self.invoke(fi, c, vals, false, dest, target)
+          }
+        }
+        return .Err(self.ub("using ptr as function pointer but it does not point to a function"))
+      }
+      if (n.kind == TyKind.Dynamic) {
+        const l = try self.spill(fv)
+        const vt = try self.vtableOf(l.meta)
+        fv = memVal(locOf(l.ptr, vt.concreteTy))
+        continue
+      }
+      const p = self.pointeeOf(fv.ty)
+      if (p == NO_TY) { return .Err(Fail.Unsupported) }
+      const h15 = try self.spill(fv)
+      fv = memVal(try self.derefLoc(h15))
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  fn callClosure(self: &mut Self, defId: DefId, args: GenericArgs, envV: Option<Val>, vals: Vec<Val>, dest: Loc, target: u32) -> Result<bool, Fail> {
+    const loc = try self.findBody(defId)
+    if (loc.bodyId == NO_BODY) { return .Err(Fail.Unsupported) }
+    var c = Interp.noCallee(CalleeKind.Body, defId, args)
+    c.loc = loc
+    c.isClosure = true
+    const b = self.bodyAt(loc)
+    c.argCount = b.argCount
+    return self.enterBody(c, envV, vals.asSlice(), dest, target)
+  }
+
+  /// Pushes a frame for `c`. `envV` is a closure's own value (or a location of it).
+  fn enterBody(self: &mut Self, c: Callee, envV: Option<Val>, vals: &[Val], dest: Loc, target: u32) -> Result<bool, Fail> {
+    const nf = try self.pushFrame(c.loc, c.args, c.selfTy, dest, target)
+    self.m.frames.asMutSlice()[nf].trackCaller = c.trackCaller
+    var first: u32 = 1u32
+    if (c.isClosure) {
+      first = 2u32
+      const pTy = try self.localTy(nf, 1u32)
+      const pl = try self.localLoc(nf, 1u32)
+      const pn = *self.types.node(pTy)
+      if let .Some(ev) = envV {
+        var e = ev
+        for (var d: u32 = 0u32; d < 8u32 && self.types.node(e.ty).kind == TyKind.Ref; d++) {
+          const h14 = try self.spill(e)
+          e = memVal(try self.derefLoc(h14))
+        }
+        if (pn.kind == TyKind.Ref) {
+          const el = try self.spill(e)
+          if (el.ptr.slot != NO_SLOT) { self.m.at(el.ptr.slot).exposed = true }
+          _ = try self.storeVal(pl, self.thinPtr(pTy, scalarOfPtr(el.ptr)))
+        } else {
+          _ = try self.storeVal(pl, e)
+        }
+      } else if (pn.kind == TyKind.Ref) {
+        _ = try self.storeVal(pl, self.thinPtr(pTy, scalarU64(1u64)))
+      }
+    }
+    if (@cast<u32>(vals.len) + first - 1u32 != c.argCount) { return .Err(Fail.Unsupported) }
+    for (var i: usize = 0; i < vals.len; i++) {
+      const pl = try self.localLoc(nf, first + @cast<u32>(i))
+      const v = vals[i]
+      if (try self.sizeOf(v.ty) != try self.sizeOf(pl.ty)) { return .Err(Fail.Unsupported) }
+      _ = try self.storeVal(pl, v)
+    }
+    return .Ok(true)
+  }
+
+  /// The elements of the argument tuple of a call through `Fn*`.
+  fn untuple(self: &mut Self, v: Val) -> Result<Vec<Val>, Fail> {
+    var out = Vec<Val>.new(self.a)
+    const n = *self.types.node(v.ty)
+    if (n.kind != TyKind.Tuple) { return .Err(Fail.Unsupported) }
+    const l = try self.spill(v)
+    for (var i: u32 = 0u32; i < n.tyList.len; i++) {
+      const f = try self.fieldOf(v.ty, 0u32, i)
+      _ = try al(out.push(memVal(locOf(ptrAdd(l.ptr, f.off), f.ty))))
+    }
+    return .Ok(out)
+  }
+
+  fn invoke(self: &mut Self, fi: usize, c: Callee, vals: Vec<Val>, viaFnTrait: bool, dest: Loc, target: u32) -> Result<bool, Fail> {
+    const n = vals.len()
+    match c.kind {
+      CalleeKind.Missing => { return .Err(Fail.Unsupported) },
+      CalleeKind.Panic => { return .Err(try self.panicError(c.name, vals.asSlice())) },
+      CalleeKind.Intrinsic => { return self.intrinsic(fi, c, vals.asSlice(), dest, target) },
+      CalleeKind.FnPointer => {
+        if (!viaFnTrait || n != 2usize) { return .Err(Fail.Unsupported) }
+        const h13 = try self.untuple(vals.asSlice()[1])
+        return self.callValue(fi, vals.asSlice()[0], h13, dest, target)
+      },
+      CalleeKind.Ctor => {
+        if (viaFnTrait && n == 2usize) {
+          const fs = try self.untuple(vals.asSlice()[1])
+          _ = try self.storeFields(dest, c.ctor.variantIdx, ~0u32, fs.asSlice())
+        } else {
+          _ = try self.storeFields(dest, c.ctor.variantIdx, ~0u32, vals.asSlice())
+        }
+        return self.goTo(fi, target)
+      },
+      CalleeKind.CloneShim => { return self.cloneBuiltin(fi, vals.asSlice(), dest, target) },
+      CalleeKind.Builtin => { return self.builtinTrait(fi, c, vals.asSlice(), dest, target) },
+      CalleeKind.Body => {},
+    }
+    if (viaFnTrait && n == 2usize && self.types.node(vals.asSlice()[1].ty).kind == TyKind.Tuple) {
+      if (c.isClosure) {
+        const tup = try self.untuple(vals.asSlice()[1])
+        return self.enterBody(c, .Some(vals.asSlice()[0]), tup.asSlice(), dest, target)
+      }
+      // A user's impl of `Fn*` takes the tuple itself; a plain function takes its elements.
+      if let .Some(_) = self.traitEnv.firstImplWithFn(c.defId) {
+        const own = c.argCount == 2u32 && self.types.node(try self.recvOf(vals.asSlice()[0].ty)).kind != TyKind.FnDef
+        if (own) { return self.enterBody(c, .None, vals.asSlice(), dest, target) }
+      }
+      const tup = try self.untuple(vals.asSlice()[1])
+      return self.enterBody(c, .None, tup.asSlice(), dest, target)
+    }
+    if (c.isClosure && n >= 1usize) {
+      return self.enterBody(c, .Some(vals.asSlice()[0]), vals.asSlice()[1usize..n], dest, target)
+    }
+    return self.enterBody(c, .None, vals.asSlice(), dest, target)
+  }
+
+  fn recvOf(self: &Self, tyIn: TyId) -> Result<TyId, Fail> {
+    var ty = tyIn
+    for (var d: u32 = 0u32; d < 8u32 && self.types.node(ty).kind == TyKind.Ref; d++) { ty = self.types.node(ty).inner }
+    return .Ok(ty)
+  }
+
+  fn cloneBuiltin(self: &mut Self, fi: usize, vals: &[Val], dest: Loc, target: u32) -> Result<bool, Fail> {
+    if (vals.len != 1usize || self.types.node(vals[0].ty).kind != TyKind.Ref) { return .Err(Fail.Unsupported) }
+    const h12 = try self.spill(vals[0])
+    const l = try self.derefLoc(h12)
+    if (try al(self.traitEnv.needsDrop(self.types, l.ty))) { return .Err(Fail.Unsupported) }
+    const h11 = try self.sizeOf(l.ty)
+    _ = try self.copyLoc(l, dest, h11)
+    return self.goTo(fi, target)
+  }
+
+  fn builtinTrait(self: &mut Self, fi: usize, c: Callee, vals: &[Val], dest: Loc, target: u32) -> Result<bool, Fail> {
+    const nm = self.interner.resolve(c.name)
+    const wk = &self.traitEnv.wellKnown
+    if (c.traitDef.equals(wk.traitClone) && text.eq(nm, "clone")) { return self.cloneBuiltin(fi, vals, dest, target) }
+    if (vals.len == 2usize && (c.traitDef.equals(wk.traitPartialEq) || c.traitDef.equals(wk.traitPartialOrd) || c.traitDef.equals(wk.traitOrd))) {
+      const r = try self.compareVals(vals[0], vals[1], 0u32)
+      const dk = self.types.node(dest.ty).kind
+      if (dk == TyKind.Bool) {
+        var b = false
+        if (text.eq(nm, "eq")) { b = r == 0 } else if (text.eq(nm, "ne")) { b = r != 0 }
+        else if (text.eq(nm, "lt")) { b = r == -1 } else if (text.eq(nm, "le")) { b = r == -1 || r == 0 }
+        else if (text.eq(nm, "gt")) { b = r == 1 } else if (text.eq(nm, "ge")) { b = r == 1 || r == 0 }
+        else { return .Err(Fail.Unsupported) }
+        _ = try self.writeScalar(dest, 1u64, scalarU64(b ? 1u64 : 0u64))
+        return self.goTo(fi, target)
+      }
+      if (text.eq(nm, "cmp") || text.eq(nm, "partial_cmp")) {
+        // `Ordering` is a byte of -1, 0 or 1; `None` is the next value of that byte.
+        if (try self.sizeOf(dest.ty) != 1u64) { return .Err(Fail.Unsupported) }
+        _ = try self.writeScalar(dest, 1u64, scalarU64((r == -1) ? 0xFFu64 : @cast<u64>(r)))
+        return self.goTo(fi, target)
+      }
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  /// The text of the `&str` value `v`.
+  fn pushStrVal(self: &mut Self, b: &mut ByteBuf, vIn: Val) -> Result<bool, Fail> {
+    const v = try self.toImm(vIn)
+    if (v.kind != ValKind.Two) { return .Err(Fail.Unsupported) }
+    _ = try self.checkRange(ptrOfScalar(v.a), v.b.lo, "memory access failed")
+    if (v.b.lo == 0u64) { return .Ok(true) }
+    const o = @cast<usize>(v.a.lo)
+    _ = try al(b.pushBytes(self.m.get(v.a.slot).bytes.asSlice()[o..(o + @cast<usize>(v.b.lo))]))
+    return .Ok(true)
+  }
+
+  fn panicError(self: &mut Self, name: SymbolId, vals: &[Val]) -> Result<Fail, Fail> {
+    const nm = self.interner.resolve(name)
+    var b = ByteBuf.new(self.a)
+    _ = try al(b.pushStr("evaluation panicked: "))
+    if (text.eq(nm, "panic_explicit")) {
+      _ = try al(b.pushStr("explicit panic"))
+    } else if (vals.len >= 1usize) {
+      var v = vals[0]
+      for (var d: u32 = 0u32; d < 4u32; d++) {
+        const n = *self.types.node(v.ty)
+        if (n.kind != TyKind.Ref || self.types.node(n.inner).kind == TyKind.Str) { break }
+        const h10 = try self.spill(v)
+        v = memVal(try self.derefLoc(h10))
+      }
+      const n = *self.types.node(v.ty)
+      if (n.kind == TyKind.Ref) {
+        _ = try self.pushStrVal(&mut b, v)
+      } else if (n.kind == TyKind.Adt && (text.eq(nm, "panic_fmt") || text.eq(nm, "panic_nounwind_fmt"))) {
+        const h9 = try self.spill(v)
+        _ = try self.pushFmtPieces(&mut b, h9)
+      }
+    }
+    return .Ok(self.ub(b.asBytes()))
+  }
+
+  /// The literal text of a `fmt::Arguments`, whose first field is `&[&str]`.
+  fn pushFmtPieces(self: &mut Self, b: &mut ByteBuf, l: Loc) -> Result<bool, Fail> {
+    const f = try self.fieldOf(l.ty, 0u32, 0u32)
+    const arr = try self.derefLoc(locOf(ptrAdd(l.ptr, f.off), f.ty))
+    const n = try self.seqLen(arr)
+    for (var i: u64 = 0u64; i < n; i++) {
+      const h8 = try self.elemLoc(arr, i)
+      _ = try self.pushStrVal(b, memVal(h8))
+    }
+    return .Ok(true)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Intrinsics
+  // -----------------------------------------------------------------------------------------------
+  fn typeArg(self: &Self, args: GenericArgs) -> TyId {
+    const ga = self.types.genericArgsSlice(args)
+    return (ga.len >= 1usize && ga[0].kind == GenericArgKind.TypeArg) ? ga[0].ty : NO_TY
+  }
+
+  /// The memory a raw pointer argument leads to, as a value of type `ty`.
+  fn pointed(self: &mut Self, v: Val, ty: TyId, aligned: bool) -> Result<Loc, Fail> {
+    const i = try self.toImm(v)
+    var l = locOf(ptrOfScalar(i.a), ty)
+    if (i.kind == ValKind.Two) {
+      l.meta = i.b
+      l.hasMeta = true
+    }
+    if (aligned) { l.align = try self.alignOf(ty) }
+    return .Ok(l)
+  }
+
+  fn intrinsic(self: &mut Self, fi: usize, c: Callee, vals: &[Val], dest: Loc, target: u32) -> Result<bool, Fail> {
+    const nm = self.interner.resolve(c.name)
+    if (text.eq(nm, "transmute") || text.eq(nm, "transmute_unchecked")) {
+      _ = try self.transmuteTo(dest, vals[0])
+    } else if (text.eq(nm, "abort")) {
+      return .Err(self.ub("aborted execution"))
+    } else if (text.eq(nm, "unreachable")) {
+      return .Err(self.ub("entering unreachable code"))
+    } else if (text.eq(nm, "assume")) {
+      if ((try self.scalarOf(vals[0])).lo == 0u64) { return .Err(self.ub("`assume` called with `false`")) }
+    } else if (text.eq(nm, "likely") || text.eq(nm, "unlikely") || text.eq(nm, "black_box")) {
+      _ = try self.storeVal(dest, vals[0])
+    } else if (text.eq(nm, "overflow_checks")) {
+      _ = try self.writeScalar(dest, 1u64, scalarU64(match self.options.overflowChecks { .Some(b) => b, .None => true } ? 1u64 : 0u64))
+    } else if (text.eq(nm, "forget") || text.eq(nm, "spin_loop_hint")) {
+    } else if (text.eq(nm, "needs_drop")) {
+      const nd = try al(self.traitEnv.needsDrop(self.types, self.typeArg(c.args)))
+      _ = try self.writeScalar(dest, 1u64, scalarU64(nd ? 1u64 : 0u64))
+    } else if (text.eq(nm, "size_of")) {
+      const h7 = try self.sizeOf(self.typeArg(c.args))
+      _ = try self.writeScalar(dest, self.ptrBytes(), scalarU64(h7))
+    } else if (text.eq(nm, "min_align_of")) {
+      const h6 = try self.alignOf(self.typeArg(c.args))
+      _ = try self.writeScalar(dest, self.ptrBytes(), scalarU64(@cast<u64>(h6)))
+    } else if (text.eq(nm, "size_of_val") || text.eq(nm, "min_align_of_val")) {
+      const h5 = try self.pointed(vals[0], self.typeArg(c.args), false)
+      const sa = try self.dynSizeAlign(h5)
+      _ = try self.writeScalar(dest, self.ptrBytes(), scalarU64(text.eq(nm, "size_of_val") ? sa.size : @cast<u64>(sa.align)))
+    } else if (text.eq(nm, "discriminant_value")) {
+      const h4 = try self.spill(vals[0])
+      const l = try self.derefLoc(h4)
+      const h41 = try self.readVariant(l)
+      const h3 = try self.discrOf(l.ty, h41)
+      _ = try self.writeInt(dest, h3)
+    } else if (text.eq(nm, "copy") || text.eq(nm, "copy_nonoverlapping")) {
+      const t = self.typeArg(c.args)
+      const cnt = try self.scalarOf(vals[2])
+      const es = try self.sizeOf(t)
+      if (es != 0u64 && cnt.lo > (1u64 << 62u64) / es) {
+        return .Err(self.ub("overflow computing total size of `copy_nonoverlapping`"))
+      }
+      const s = try self.pointed(vals[0], t, true)
+      const d = try self.pointed(vals[1], t, true)
+      const size = es * cnt.lo
+      if (text.eq(nm, "copy_nonoverlapping") && size > 0u64 && s.ptr.slot != NO_SLOT && s.ptr.slot == d.ptr.slot && s.ptr.gen == d.ptr.gen) {
+        const gap = (s.ptr.off < d.ptr.off) ? (d.ptr.off - s.ptr.off) : (s.ptr.off - d.ptr.off)
+        if (gap < size) { return .Err(self.ub("`copy_nonoverlapping` called on overlapping ranges")) }
+      }
+      _ = try self.copyLoc(s, d, size)
+    } else if (text.eq(nm, "write_bytes")) {
+      const t = self.typeArg(c.args)
+      const d = try self.pointed(vals[0], t, true)
+      const b = try self.scalarOf(vals[1])
+      const size = try self.sizeOf(t) * (try self.scalarOf(vals[2])).lo
+      _ = try self.checkWrite(d, size)
+      for (var i: u64 = 0u64; i < size; i++) {
+        _ = try self.m.putScalar(d.ptr.slot, d.ptr.off + i, 1u64, scalarU64(b.lo & 0xFFu64), self.ptrBytes())
+      }
+    } else if (text.eq(nm, "read_via_copy") || text.eq(nm, "volatile_load") || text.eq(nm, "unaligned_volatile_load")) {
+      const s = try self.pointed(vals[0], self.typeArg(c.args), !text.eq(nm, "unaligned_volatile_load"))
+      const h2 = try self.sizeOf(s.ty)
+      _ = try self.copyLoc(s, dest, h2)
+    } else if (text.eq(nm, "write_via_move") || text.eq(nm, "volatile_store") || text.eq(nm, "unaligned_volatile_store")) {
+      const d = try self.pointed(vals[0], self.typeArg(c.args), !text.eq(nm, "unaligned_volatile_store"))
+      _ = try self.storeVal(d, vals[1])
+    } else if (text.eq(nm, "offset") || text.eq(nm, "arith_offset")) {
+      const p = try self.toImm(vals[0])
+      const cnt = try self.toImm(vals[1])
+      const pt = self.pointeeOf(p.ty)
+      if (pt == NO_TY || p.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+      const h1 = try self.sizeOf(pt)
+      const q = try self.offsetPtr(ptrOfScalar(p.a), self.intOf(cnt).lo * h1, text.eq(nm, "offset"))
+      _ = try self.writeScalar(dest, self.ptrBytes(), scalarOfPtr(q))
+    } else if (text.eq(nm, "ptr_offset_from") || text.eq(nm, "ptr_offset_from_unsigned")) {
+      const a = try self.scalarOf(vals[0])
+      const b = try self.scalarOf(vals[1])
+      const es = try self.sizeOf(self.typeArg(c.args))
+      if (es == 0u64) {
+        return .Err(self.ub("evaluation panicked: assertion failed: 0 < pointee_size && pointee_size <= isize::MAX as usize"))
+      }
+      if (a.slot != b.slot || a.gen != b.gen) {
+        return .Err(self.ub(text.eq(nm, "ptr_offset_from")
+          ? "`ptr_offset_from` called on two different pointers that are not both derived from the same allocation"
+          : "`ptr_offset_from_unsigned` called on two different pointers that are not both derived from the same allocation"))
+      }
+      const isNeg = a.lo < b.lo
+      if (isNeg && text.eq(nm, "ptr_offset_from_unsigned")) {
+        return .Err(try self.ubNums("`ptr_offset_from_unsigned` called when first pointer has smaller offset than second: ", a.lo, " < ", b.lo))
+      }
+      const d = isNeg ? (b.lo - a.lo) : (a.lo - b.lo)
+      if (d % es != 0u64) {
+        return .Err(try self.ubNums("exact_div: `", d, "_isize` cannot be divided without remainder by `", es))
+      }
+      const q = d / es
+      _ = try self.writeScalar(dest, self.ptrBytes(), scalarU64(isNeg ? (0u64 - q) : q))
+    } else if (text.eq(nm, "raw_eq")) {
+      const t = self.typeArg(c.args)
+      const size = try self.sizeOf(t)
+      const x = try self.pointed(vals[0], t, true)
+      const y = try self.pointed(vals[1], t, true)
+      var same = true
+      for (var i: u64 = 0u64; i < size; i++) {
+        const p = try self.readScalar(locOf(ptrAdd(x.ptr, i), t), 1u64, false)
+        const q = try self.readScalar(locOf(ptrAdd(y.ptr, i), t), 1u64, false)
+        if (p.lo != q.lo) { same = false }
+      }
+      _ = try self.writeScalar(dest, 1u64, scalarU64(same ? 1u64 : 0u64))
+    } else if (vals.len >= 1usize && vals.len <= 2usize) {
+      _ = try self.numericIntrinsic(fi, nm, vals, dest)
+    } else {
+      return .Err(Fail.Unsupported)
+    }
+    return self.goTo(fi, target)
+  }
+
+  fn numericIntrinsic(self: &mut Self, fi: usize, nm: &[u8], vals: &[Val], dest: Loc) -> Result<bool, Fail> {
+    const a = try self.toImm(vals[0])
+    const k = self.types.node(a.ty).kind
+    if (a.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+    if (k == TyKind.Float) {
+      const x = Interp.floatOf(a.aSize, a.a.lo)
+      const top = (a.aSize == 4u8) ? 0x80000000u64 : (1u64 << 63u64)
+      if (text.startsWith(nm, "fabsf")) {
+        return self.writeScalar(dest, @cast<u64>(a.aSize), scalarU64(a.a.lo & ~top))
+      }
+      if (vals.len != 2usize) { return .Err(Fail.Unsupported) }
+      const b = try self.toImm(vals[1])
+      if (b.kind != ValKind.One || b.aSize != a.aSize) { return .Err(Fail.Unsupported) }
+      const y = Interp.floatOf(b.aSize, b.a.lo)
+      if (text.startsWith(nm, "copysignf")) {
+        return self.writeScalar(dest, @cast<u64>(a.aSize), scalarU64((a.a.lo & ~top) | (b.a.lo & top)))
+      }
+      if (text.startsWith(nm, "minnumf")) { return self.storeVal(dest, (x < y || !(y == y)) ? a : b) }
+      if (text.startsWith(nm, "maxnumf")) { return self.storeVal(dest, (x > y || !(y == y)) ? a : b) }
+      return .Err(Fail.Unsupported)
+    }
+    if (k != TyKind.Int && k != TyKind.Uint && k != TyKind.Bool && k != TyKind.Char) { return .Err(Fail.Unsupported) }
+    if (a.a.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+    const bits = self.intBits(a.ty)
+    const sgn = k == TyKind.Int
+    const x = self.intOf(a)
+    const u = ce.maskBits128(x.lo, x.hi, bits)
+    if (vals.len == 1usize) {
+      if (text.eq(nm, "ctpop")) {
+        return self.writeInt(dest, U128Val.fromU64(ce.ConstInterp.countOnes128(u, bits)))
+      }
+      if (text.eq(nm, "ctlz") || text.eq(nm, "ctlz_nonzero") || text.eq(nm, "cttz") || text.eq(nm, "cttz_nonzero")) {
+        if (u.isZero() && text.endsWith(nm, "_nonzero")) { return .Err(self.ub("`ctlz_nonzero` called on 0")) }
+        return self.writeInt(dest, U128Val.fromU64(text.startsWith(nm, "ctlz") ? ce.ConstInterp.leadingZeros128(u, bits) : ce.ConstInterp.trailingZeros128(u, bits)))
+      }
+      if (text.eq(nm, "bitreverse")) { return self.writeInt(dest, ce.ConstInterp.revBits128(u, bits)) }
+      if (text.eq(nm, "bswap")) {
+        var r = U128Val.zero()
+        for (var i: u16 = 0u16; i < bits; i += 8u16) {
+          const by = ce.shrU128Raw(u, i).lo & 0xFFu64
+          const s = ce.shl128Raw(U128Val.fromU64(by), bits - 8u16 - i)
+          r = U128Val { .lo = r.lo | s.lo, .hi = r.hi | s.hi }
+        }
+        return self.writeInt(dest, r)
+      }
+      return .Err(Fail.Unsupported)
+    }
+    const b = try self.toImm(vals[1])
+    if (b.kind != ValKind.One) { return .Err(Fail.Unsupported) }
+    if (b.a.slot != NO_SLOT) { return .Err(self.ub("unable to turn pointer into integer")) }
+    const y = self.intOf(b)
+    if (text.eq(nm, "rotate_left") || text.eq(nm, "rotate_right")) {
+      var s = @cast<u16>(ce.maskBits128(y.lo, y.hi, bits).lo % @cast<u64>(bits))
+      if (text.eq(nm, "rotate_right")) { s = (bits - s) % bits }
+      if (s == 0u16) { return self.writeInt(dest, u) }
+      const h = ce.shl128Raw(u, s)
+      const l = ce.shrU128Raw(u, bits - s)
+      return self.writeInt(dest, U128Val { .lo = h.lo | l.lo, .hi = h.hi | l.hi })
+    }
+    const isAdd = containsStr(nm, "add")
+    const isSub = containsStr(nm, "sub")
+    if (isAdd || isSub || containsStr(nm, "mul")) {
+      const c = isAdd ? ce.checkedAddInt(x, y, sgn, bits) : (isSub ? ce.checkedSubInt(x, y, sgn, bits) : ce.checkedMulInt(x, y, sgn, bits))
+      const w = isAdd ? ce.add128Raw(x, y) : (isSub ? ce.sub128Raw(x, y) : Interp.mulWrap(x, y))
+      const over = Type.isVariant(&c, .None)
+      if (text.startsWith(nm, "wrapping_")) { return self.writeInt(dest, w) }
+      if (text.startsWith(nm, "unchecked_")) {
+        if (over) {
+          var m = ByteBuf.new(self.a)
+          _ = try al(m.pushStr("arithmetic overflow in `"))
+          _ = try al(m.pushBytes(nm))
+          _ = try al(m.push('`'))
+          return .Err(self.ub(m.asBytes()))
+        }
+        return self.writeInt(dest, w)
+      }
+      if (text.endsWith(nm, "_with_overflow")) {
+        const f0 = try self.fieldOf(dest.ty, 0u32, 0u32)
+        const f1 = try self.fieldOf(dest.ty, 0u32, 1u32)
+        _ = try self.writeInt(locOf(ptrAdd(dest.ptr, f0.off), f0.ty), w)
+        return self.writeScalar(locOf(ptrAdd(dest.ptr, f1.off), f1.ty), 1u64, scalarU64(over ? 1u64 : 0u64))
+      }
+      if (text.startsWith(nm, "saturating_")) {
+        if (!over) { return self.writeInt(dest, w) }
+        const top = ce.shl128Raw(U128Val.fromU64(1u64), bits - 1u16)
+        if (!sgn) {
+          return self.writeInt(dest, isAdd ? U128Val { .lo = U64_MAX, .hi = U64_MAX } : U128Val.zero())
+        }
+        const down = isAdd ? ((y.hi >> 63u64) != 0u64) : ((y.hi >> 63u64) == 0u64)
+        return self.writeInt(dest, down ? top : ce.sub128Raw(top, U128Val.fromU64(1u64)))
+      }
+      return .Err(Fail.Unsupported)
+    }
+    if (text.eq(nm, "unchecked_shl") || text.eq(nm, "unchecked_shr")) {
+      if (y.hi != 0u64 || y.lo >= @cast<u64>(bits)) {
+        return .Err(self.ub(text.eq(nm, "unchecked_shl") ? "overflowing shift in `unchecked_shl`" : "overflowing shift in `unchecked_shr`"))
+      }
+      const r = try self.evalBinary(fi, text.eq(nm, "unchecked_shl") ? BinOp.ShlUnchecked : BinOp.ShrUnchecked, a, b, a.ty)
+      return self.storeVal(dest, r)
+    }
+    if (text.eq(nm, "unchecked_div") || text.eq(nm, "unchecked_rem") || text.eq(nm, "exact_div")) {
+      const isRem = text.eq(nm, "unchecked_rem")
+      if (y.isZero()) {
+        return .Err(self.ub(isRem ? "calculating the remainder with a divisor of zero" : "dividing by zero"))
+      }
+      const r = try self.evalBinary(fi, isRem ? BinOp.Rem : BinOp.Div, a, b, a.ty)
+      if (text.eq(nm, "exact_div") && (try self.evalBinary(fi, BinOp.Rem, a, b, a.ty)).a.lo != 0u64) {
+        return .Err(self.ub("exact_div: the operands cannot be divided without remainder"))
+      }
+      return self.storeVal(dest, r)
+    }
+    return .Err(Fail.Unsupported)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Validation of final values
+  // -----------------------------------------------------------------------------------------------
+  /// Reports `what` as the way in which the finished constant is invalid.
+  fn invalid(self: &mut Self, what: &[u8]) -> Fail {
+    var b = ByteBuf.new(self.a)
+    if let .Err(_) = b.pushStr("constructing invalid value: encountered ") { return Fail.Alloc }
+    if let .Err(_) = b.pushBytes(what) { return Fail.Alloc }
+    return self.ub(b.asBytes())
+  }
+
+  /// Checks that the finished value at `l`, and everything it refers to, is valid for its type.
+  pub fn validate(self: &mut Self, root: Loc) -> Result<bool, Fail> {
+    var work = Vec<Loc>.new(self.a)
+    var seen = HashMap<ConstKey, bool>.new(self.a)
+    _ = try al(work.push(root))
+    while (true) {
+      const l = match work.pop() {
+        .Some(x) => x,
+        .None => { break },
+      }
+      _ = try self.validateAt(l, &mut work, &mut seen, 0u32)
+    }
+    return .Ok(true)
+  }
+
+  fn initAt(self: &Self, p: Ptr, size: u64) -> bool {
+    const ini = self.m.get(p.slot).init.asSlice()
+    for (var i: u64 = 0u64; i < size; i++) {
+      if (ini[@cast<usize>(p.off + i)] == 0u8) { return false }
+    }
+    return true
+  }
+
+  fn validateAt(self: &mut Self, l: Loc, work: &mut Vec<Loc>, seen: &mut HashMap<ConstKey, bool>, depth: u32) -> Result<bool, Fail> {
+    if (depth > 64u32) { return .Ok(true) }
+    const n = *self.types.node(l.ty)
+    const pb = self.ptrBytes()
+    match n.kind {
+      TyKind.Bool | TyKind.Char | TyKind.Int | TyKind.Uint | TyKind.Float => {
+        const size = try self.sizeOf(l.ty)
+        const isB = n.kind == TyKind.Bool
+        const isC = n.kind == TyKind.Char
+        if (!self.initAt(l.ptr, size)) {
+          return .Err(self.invalid(isB ? "uninitialized memory, but expected a boolean"
+            : (isC ? "uninitialized memory, but expected a unicode scalar value"
+            : (n.kind == TyKind.Float ? "uninitialized memory, but expected a floating point number" : "uninitialized memory, but expected an integer"))))
+        }
+        if (self.m.hasRelocIn(l.ptr.slot, l.ptr.off, size, pb)) {
+          return .Err(self.invalid(isB ? "a pointer, but expected a boolean"
+            : (isC ? "a pointer, but expected a unicode scalar value" : "a pointer, but expected an integer")))
+        }
+        if (isB || isC) {
+          const v = try self.readScalar(l, size, false)
+          const bad = isB ? (v.lo > 1u64) : (v.lo > 0x10FFFFu64 || (v.lo >= 0xD800u64 && v.lo < 0xE000u64))
+          if (bad) {
+            var b = ByteBuf.new(self.a)
+            _ = try al(b.pushStr("0x"))
+            _ = try al(pushHex(&mut b, v.lo))
+            _ = try al(b.pushStr(isB ? ", but expected a boolean" : ", but expected a valid unicode scalar value (in `0..=0x10FFFF` but not in `0xD800..=0xDFFF`)"))
+            return .Err(self.invalid(b.asBytes()))
+          }
+        }
+        return .Ok(true)
+      },
+      TyKind.Never => { return .Err(self.invalid("a value of the never type `!`")) },
+      TyKind.FnPtr => {
+        if (!self.initAt(l.ptr, pb)) { return .Err(self.invalid("uninitialized memory, but expected a function pointer")) }
+        const s = try self.readScalar(l, pb, true)
+        if (s.slot == NO_SLOT) {
+          return .Err(self.invalid((s.lo == 0u64) ? "null pointer, but expected a function pointer" : "a dangling pointer, but expected a function pointer"))
+        }
+        if (self.m.get(s.slot).kind != AllocKind.Fn || s.lo != 0u64) { return .Err(self.invalid("a pointer, but expected a function pointer")) }
+        return .Ok(true)
+      },
+      TyKind.RawPtr => {
+        const size = try self.sizeOf(l.ty)
+        if (!self.initAt(l.ptr, size)) { return .Err(self.invalid("uninitialized memory, but expected a raw pointer")) }
+        if (size > pb) {
+          const v = try self.toImm(memVal(l))
+          const tail = try self.tailOf(n.inner)
+          if (self.types.node(tail).kind == TyKind.Dynamic) { _ = try self.checkVtableMeta(v.b) }
+        }
+        return .Ok(true)
+      },
+      TyKind.Ref => { return self.validateRef(l, "reference", work, seen) },
+      TyKind.Array => {
+        const len = try self.seqLen(l)
+        const ek = self.types.node(n.inner).kind
+        const es = try self.sizeOf(n.inner)
+        if (ek == TyKind.Int || ek == TyKind.Uint || ek == TyKind.Float) {
+          if (es * len == 0u64) { return .Ok(true) }
+          if (self.initAt(l.ptr, es * len) && !self.m.hasRelocIn(l.ptr.slot, l.ptr.off, es * len, pb)) { return .Ok(true) }
+        }
+        for (var i: u64 = 0u64; i < len; i++) {
+          const h46 = try self.elemLoc(l, i)
+          _ = try self.validateAt(h46, work, seen, depth + 1u32)
+        }
+        return .Ok(true)
+      },
+      TyKind.Slice => {
+        const len = try self.seqLen(l)
+        for (var i: u64 = 0u64; i < len; i++) {
+          const h45 = try self.elemLoc(l, i)
+          _ = try self.validateAt(h45, work, seen, depth + 1u32)
+        }
+        return .Ok(true)
+      },
+      TyKind.Str => {
+        const len = try self.seqLen(l)
+        if (len == 0u64) { return .Ok(true) }
+        if (!self.initAt(l.ptr, len)) { return .Err(self.invalid("uninitialized data in `str`")) }
+        const o = @cast<usize>(l.ptr.off)
+        if (!isUtf8(self.m.get(l.ptr.slot).bytes.asSlice()[o..(o + @cast<usize>(len))])) {
+          return .Err(self.invalid("uninitialized or non-UTF-8 data in str"))
+        }
+        return .Ok(true)
+      },
+      TyKind.Tuple => {
+        return self.validateFields(l, 0u32, @cast<usize>(n.tyList.len), work, seen, depth)
+      },
+      TyKind.Dynamic => {
+        const vt = try self.vtableOf(l.meta)
+        return self.validateAt(locOf(l.ptr, vt.concreteTy), work, seen, depth + 1u32)
+      },
+      TyKind.Adt => {},
+      _ => { return .Ok(true) },
+    }
+    if (n.defId.equals(self.traitEnv.wellKnown.tyBox)) { return self.validateRef(l, "box", work, seen) }
+    var count: usize = 0usize
+    var isEnum = false
+    if let .Some(def) = self.traitEnv.getAdt(n.defId) {
+      if (def.adtKind == meta.AdtKind.Union) { return .Ok(true) }
+      count = def.fields.len()
+      isEnum = def.adtKind == meta.AdtKind.Enum
+    }
+    var variant: u32 = 0u32
+    if (isEnum) {
+      const lid = try self.lay(l.ty)
+      if (self.layouts.get(lid).isUninhabited) { return .Err(self.invalid("a value of an uninhabited type")) }
+      if let .Multiple { tagOffset, tagSize, .. } = &self.layouts.get(lid).variants {
+        if (!self.initAt(ptrAdd(l.ptr, *tagOffset), @cast<u64>(*tagSize))) {
+          return .Err(self.invalid("uninitialized memory, but expected a valid enum tag"))
+        }
+      }
+      match self.readVariant(l) {
+        .Ok(v) => { variant = v },
+        .Err(e) => {
+          return .Err((e == Fail.Program) ? self.invalid("an invalid enum tag, but expected a valid enum tag") : e)
+        },
+      }
+      if let .Some(def) = self.traitEnv.getAdt(n.defId) {
+        if (@cast<usize>(variant) < def.variants.len()) { count = def.variants.asSlice()[@cast<usize>(variant)].fields.len() }
+      }
+    }
+    _ = try self.validateFields(l, variant, count, work, seen, depth)
+    if (!isEnum) { _ = try self.validateRange(l) }
+    return .Ok(true)
+  }
+
+  /// Types such as `NonZero` restrict the values of the scalar they wrap.
+  fn validateRange(self: &mut Self, l: Loc) -> Result<bool, Fail> {
+    const lid = try self.lay(l.ty)
+    if (self.layouts.get(lid).size == 0u64) { return .Ok(true) }
+    const spec = match self.layouts.get(lid).abi {
+      .Scalar(s) => s,
+      _ => { return .Ok(true) },
+    }
+    const size = @cast<u64>(spec.size)
+    if (!self.initAt(l.ptr, size)) { return .Ok(true) }
+    var tl = l
+    tl.align = 0u32
+    const s = try self.readScalar(tl, size, true)
+    if (s.slot != NO_SLOT) { return .Ok(true) }
+    if (spec.validRange.contains(U128Val { .lo = s.lo, .hi = s.hi }, spec.size)) { return .Ok(true) }
+    var b = ByteBuf.new(self.a)
+    _ = try al(b.pushU64(s.lo))
+    _ = try al(b.pushStr((spec.validRange.start.lo == 1u64)
+      ? ", but expected something greater or equal to 1"
+      : ", but expected something in the type's valid range"))
+    return .Err(self.invalid(b.asBytes()))
+  }
+
+  fn validateFields(self: &mut Self, l: Loc, variant: u32, count: usize, work: &mut Vec<Loc>, seen: &mut HashMap<ConstKey, bool>, depth: u32) -> Result<bool, Fail> {
+    for (var i: usize = 0; i < count; i++) {
+      const f = try self.fieldOf(l.ty, variant, @cast<u32>(i))
+      var fl = locOf(ptrAdd(l.ptr, f.off), f.ty)
+      if (l.hasMeta && i + 1usize == count) {
+        fl.meta = l.meta
+        fl.hasMeta = true
+      }
+      _ = try self.validateAt(fl, work, seen, depth + 1u32)
+    }
+    return .Ok(true)
+  }
+
+  fn checkVtableMeta(self: &mut Self, s: Sc) -> Result<bool, Fail> {
+    if (s.slot == NO_SLOT || self.m.get(s.slot).kind != AllocKind.Vtable) {
+      return .Err(self.invalid("a pointer, but expected a vtable pointer"))
+    }
+    return .Ok(true)
+  }
+
+  fn validateRef(self: &mut Self, l: Loc, kind: str, work: &mut Vec<Loc>, seen: &mut HashMap<ConstKey, bool>) -> Result<bool, Fail> {
+    const pb = self.ptrBytes()
+    var b = ByteBuf.new(self.a)
+    if (!self.initAt(l.ptr, pb)) {
+      _ = try al(b.pushStr("uninitialized memory, but expected a "))
+      _ = try al(b.pushStr(kind))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    const t = try self.derefLoc(l)
+    if (t.hasMeta) {
+      const tail = try self.tailOf(t.ty)
+      if (self.types.node(tail).kind == TyKind.Dynamic) { _ = try self.checkVtableMeta(t.meta) }
+    }
+    if (t.ptr.slot == NO_SLOT && t.ptr.off == 0u64) {
+      _ = try al(b.pushStr("a null "))
+      _ = try al(b.pushStr(kind))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    const sa = try self.dynSizeAlign(t)
+    if (t.ptr.slot == NO_SLOT) {
+      if ((t.ptr.off & (@cast<u64>(sa.align) - 1u64)) != 0u64) {
+        _ = try al(b.pushStr("an unaligned "))
+        _ = try al(b.pushStr(kind))
+        return .Err(self.invalid(b.asBytes()))
+      }
+      if (sa.size == 0u64) { return .Ok(true) }
+      _ = try al(b.pushStr("a dangling "))
+      _ = try al(b.pushStr(kind))
+      _ = try al(b.pushStr(" (0x"))
+      _ = try al(pushHex(&mut b, t.ptr.off))
+      _ = try al(b.pushStr("[noalloc] has no provenance)"))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    const m = self.m.get(t.ptr.slot)
+    if (!m.live || m.gen != t.ptr.gen) {
+      _ = try al(b.pushStr("a dangling "))
+      _ = try al(b.pushStr(kind))
+      _ = try al(b.pushStr(" (use-after-free)"))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    if (m.staticState == StaticState.Opaque) { return .Ok(true) }
+    const total = @cast<u64>(m.bytes.len())
+    if (sa.size > 0u64 && (t.ptr.off > total || sa.size > total - t.ptr.off)) {
+      _ = try al(b.pushStr("a dangling "))
+      _ = try al(b.pushStr(kind))
+      _ = try al(b.pushStr(" (going beyond the bounds of its allocation)"))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    if (m.align < sa.align || (t.ptr.off & (@cast<u64>(sa.align) - 1u64)) != 0u64) {
+      _ = try al(b.pushStr("an unaligned "))
+      _ = try al(b.pushStr(kind))
+      return .Err(self.invalid(b.asBytes()))
+    }
+    if (m.staticState != StaticState.NotStatic || m.kind != AllocKind.Memory) { return .Ok(true) }
+    const key = ConstKey {
+      .krate = t.ptr.slot, .index = t.ty, .argsStart = @cast<u32>(t.ptr.off), .argsLen = 0u32
+    }
+    if (seen.contains(&key)) { return .Ok(true) }
+    _ = try al(seen.insert(key, true))
+    var tl = t
+    tl.align = 0u32
+    _ = try al(work.push(tl))
+    return .Ok(true)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Results
+  // -----------------------------------------------------------------------------------------------
+  /// Checks that no pointer reachable from `slot` leads to freed memory.
+  fn checkDangling(self: &mut Self, root: u32) -> Result<bool, Fail> {
+    var work = Vec<u32>.new(self.a)
+    var seen = HashMap<u32, bool>.new(self.a)
+    _ = try al(work.push(root))
+    while (true) {
+      const s = match work.pop() {
+        .Some(x) => x,
+        .None => { break },
+      }
+      if (seen.contains(&s)) { continue }
+      _ = try al(seen.insert(s, true))
+      const n = self.m.get(s).relocs.len()
+      for (var i: usize = 0; i < n; i++) {
+        const r = self.m.get(s).relocs.asSlice()[i]
+        const t = self.m.get(r.slot)
+        if (!t.live || t.gen != r.gen) {
+          const e = self.ub("encountered dangling pointer in final value of constant")
+          self.m.errUncoded = true
+          return .Err(e)
+        }
+        if (t.kind == AllocKind.Memory && t.staticState == StaticState.NotStatic) { _ = try al(work.push(r.slot)) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Copies allocation `id` of typeck's evaluator into this machine's memory.
+  fn importAlloc(self: &mut Self, id: ce.AllocId) -> Result<u32, Fail> {
+    if let .Some(s) = self.m.imported.get(&id) { return .Ok(*s) }
+    if (id == ce.NO_ALLOC || @cast<usize>(id) >= self.constInterp.memory.len()) { return .Err(Fail.Unsupported) }
+    const n = self.constInterp.memory.asSlice()[@cast<usize>(id)].bytes.len()
+    const p = try self.m.newAlloc(AllocKind.Memory, @cast<u64>(n), self.constInterp.memory.asSlice()[@cast<usize>(id)].align)
+    _ = try al(self.m.imported.insert(id, p.slot))
+    {
+      const src = &self.constInterp.memory.asSlice()[@cast<usize>(id)]
+      const m = self.m.at(p.slot)
+      m.exposed = true
+      m.readonly = src.mutability == Mutability.Not
+      const db = m.bytes.asMutSlice()
+      const di = m.init.asMutSlice()
+      const sb = src.bytes.asBytes()
+      const si = src.initMask.asSlice()
+      for (var i: usize = 0; i < n; i++) {
+        db[i] = sb[i]
+        di[i] = (i < si.len) ? si[i] : 1u8
+      }
+    }
+    const pb = @cast<usize>(self.ptrBytes())
+    const nr = self.constInterp.memory.asSlice()[@cast<usize>(id)].relocs.len()
+    for (var i: usize = 0; i < nr; i++) {
+      const r = self.constInterp.memory.asSlice()[@cast<usize>(id)].relocs.asSlice()[i]
+      var s = scalarU64(0u64)
+      if (r.isFn) {
+        if (r.special != ce.RelocKind.Plain || !r.targetDefId.isValid()) { return .Err(Fail.Unsupported) }
+        s = try self.fnPtrTo(r.targetDefId, r.targetArgs, r.isClosure)
+      } else {
+        if (self.constInterp.memory.asSlice()[@cast<usize>(r.targetAlloc)].isStatic
+          && self.constInterp.memory.asSlice()[@cast<usize>(r.targetAlloc)].symbol.len() > 0usize) { return .Err(Fail.Unsupported) }
+        const t = try self.importAlloc(r.targetAlloc)
+        s = Sc { .lo = r.targetOffset, .hi = 0u64, .slot = t, .gen = self.m.get(t).gen }
+      }
+      _ = try self.m.putScalar(p.slot, r.offset, @cast<u64>(pb), s, @cast<u64>(pb))
+    }
+    return .Ok(p.slot)
+  }
+
+  fn relocOut(self: &mut Self, r: Reloc, base: u64) -> Result<ce.ConstReloc, Fail> {
+    const t = self.m.get(r.slot)
+    var out = ce.ConstReloc {
+      .offset = r.off - base,
+      .targetAlloc = ce.NO_ALLOC,
+      .targetOffset = 0u64,
+      .targetSymbol = NO_SYMBOL,
+      .isFn = false,
+      .special = ce.RelocKind.Plain,
+      .targetDefId = DefId.invalid(),
+      .isClosure = false,
+      .targetArgs = GenericArgs.empty(),
+      .targetTy = NO_TY,
+    }
+    if (t.kind == AllocKind.Fn) {
+      const f = self.m.fnTargets.asSlice()[@cast<usize>(t.target)]
+      out.isFn = true
+      out.targetDefId = f.defId
+      out.targetArgs = f.args
+      out.isClosure = f.isClosure
+      return .Ok(out)
+    }
+    if (t.kind == AllocKind.Vtable) {
+      const v = self.m.vtTargets.asSlice()[@cast<usize>(t.target)]
+      out.isFn = true
+      out.special = ce.RelocKind.Vtable
+      out.targetDefId = v.traitDef
+      out.targetArgs = v.traitArgs
+      out.targetTy = v.concreteTy
+      return .Ok(out)
+    }
+    if (t.staticState != StaticState.NotStatic) {
+      out.isFn = true
+      out.special = ce.RelocKind.Static
+      out.targetDefId = t.staticDef
+      return .Ok(out)
+    }
+    out.targetAlloc = try self.exportAlloc(r.slot)
+    return .Ok(out)
+  }
+
+  /// Relocations of `[off, off + size)` of `slot`, relative to `off`. The offset into the target
+  /// is taken out of the bytes at `out`.
+  fn exportRange(self: &mut Self, slot: u32, off: u64, size: u64, out: &mut Vec<u8>, relocs: &mut Vec<ce.ConstReloc>) -> Result<bool, Fail> {
+    const o = @cast<usize>(off)
+    _ = try al(out.pushSlice(self.m.get(slot).bytes.asSlice()[o..(o + @cast<usize>(size))]))
+    const ini = self.m.get(slot).init.asSlice()
+    for (var i: usize = 0; i < @cast<usize>(size); i++) {
+      if (ini[o + i] == 0u8) { out.asMutSlice()[i] = 0u8 }
+    }
+    const pb = @cast<usize>(self.ptrBytes())
+    const n = self.m.get(slot).relocs.len()
+    for (var i: usize = 0; i < n; i++) {
+      const r = self.m.get(slot).relocs.asSlice()[i]
+      if (r.off < off || r.off + @cast<u64>(pb) > off + size) { continue }
+      var cr = try self.relocOut(r, off)
+      const at = @cast<usize>(r.off - off)
+      cr.targetOffset = ce.readIntLeFromSlice(out.asSlice(), at, pb, false).lo
+      ce.writeIntLeToSlice(out.asMutSlice(), at, pb, 0u64, 0u64)
+      _ = try al(relocs.push(cr))
+    }
+    return .Ok(true)
+  }
+
+  /// Copies allocation `slot`, with everything it refers to, into the memory codegen emits from.
+  fn exportAlloc(self: &mut Self, slot: u32) -> Result<ce.AllocId, Fail> {
+    if (self.m.get(slot).outId != ce.NO_ALLOC) { return .Ok(self.m.get(slot).outId) }
+    const id = @cast<ce.AllocId>(self.constInterp.memory.len())
+    const size = @cast<u64>(self.m.get(slot).bytes.len())
+    const isMut = !self.m.get(slot).readonly
+    _ = try al(self.constInterp.memory.push(ce.ConstAlloc {
+      .id = id,
+      .bytes = ByteBuf.new(self.constInterp.allocRef()),
+      .initMask = Vec<u8>.new(self.constInterp.allocRef()),
+      .align = self.m.get(slot).align,
+      .mutability = isMut ? Mutability.Mut : Mutability.Not,
+      .isStatic = true,
+      .isDead = false,
+      .relocs = Vec<ce.ConstReloc>.new(self.constInterp.allocRef()),
+      .symbol = ByteBuf.new(self.constInterp.allocRef()),
+    }))
+    self.m.at(slot).outId = id
+    var bytes = Vec<u8>.new(self.a)
+    var relocs = Vec<ce.ConstReloc>.new(self.constInterp.allocRef())
+    _ = try self.exportRange(slot, 0u64, size, &mut bytes, &mut relocs)
+    const ca = &mut self.constInterp.memory.asMutSlice()[@cast<usize>(id)]
+    _ = try al(ca.bytes.pushBytes(bytes.asSlice()))
+    _ = try al(ca.initMask.pushRepeated(1u8, bytes.len()))
+    ca.relocs = relocs
+    return .Ok(id)
+  }
+
+  /// The finished value at `l` in the form the rest of the compiler uses.
+  pub fn exportValue(self: &mut Self, l: Loc) -> Result<ce.ConstVal, Fail> {
+    const n = *self.types.node(l.ty)
+    const size = try self.sizeOf(l.ty)
+    if (size == 0u64 && n.kind == TyKind.Tuple) { return .Ok(ce.ConstVal.Unit { .ty = l.ty }) }
+    if (size > 0u64 && size <= 16u64 && !self.m.hasRelocIn(l.ptr.slot, l.ptr.off, size, self.ptrBytes())) {
+      if (n.kind == TyKind.Int || n.kind == TyKind.Uint || n.kind == TyKind.Bool || n.kind == TyKind.Char || n.kind == TyKind.Float) {
+        const s = try self.readScalar(l, size, false)
+        if (n.kind == TyKind.Bool) { return .Ok(ce.ConstVal.Bool { .ty = l.ty, .val = s.lo != 0u64 }) }
+        if (n.kind == TyKind.Char) { return .Ok(ce.ConstVal.Char { .ty = l.ty, .code = @cast<u32>(s.lo) }) }
+        if (n.kind != TyKind.Float) {
+          const bits = self.intBits(l.ty)
+          const v = ce.canonicalizeInt(s.lo, s.hi, n.kind == TyKind.Int, bits)
+          return .Ok(ce.ConstVal.Int {
+            .ty = l.ty, .lo = v.lo, .hi = v.hi, .isSigned = n.kind == TyKind.Int, .bits = bits
+          })
+        }
+        if (size == 4u64 || size == 8u64) {
+          return .Ok(ce.ConstVal.Float { .ty = l.ty, .bits = s.lo, .isF32 = size == 4u64 })
+        }
+      }
+    }
+    var bytes = Vec<u8>.new(self.a)
+    var relocs = Vec<ce.ConstReloc>.new(self.constInterp.allocRef())
+    if (size > 0u64) { _ = try self.exportRange(l.ptr.slot, l.ptr.off, size, &mut bytes, &mut relocs) }
+    const pb = @cast<usize>(self.ptrBytes())
+    if ((n.kind == TyKind.Ref || n.kind == TyKind.RawPtr) && relocs.len() == 1usize && relocs.asSlice()[0].offset == 0u64
+      && !relocs.asSlice()[0].isFn) {
+      const isWide = size > @cast<u64>(pb)
+      return .Ok(ce.ConstVal.Ptr {
+        .ty = l.ty,
+        .ptr = ce.ConstPointer {
+          .allocId = relocs.asSlice()[0].targetAlloc,
+          .offset = relocs.asSlice()[0].targetOffset,
+          .meta = isWide ? ce.readIntLeFromSlice(bytes.asSlice(), pb, pb, false).lo : 0u64,
+          .hasMeta = isWide,
+        },
+      })
+    }
+    return .Ok(ce.ConstVal.Bytes {
+      .ty = l.ty, .bytes = try al(ByteBuf.fromSlice(self.constInterp.allocRef(), bytes.asSlice())), .relocs = relocs,
+    })
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Entry points
+// -------------------------------------------------------------------------------------------------
+/// Evaluates the crate's constants and statics from their MIR.
+pub owned struct MirConstEval {
+  pub machine: Machine,
+}
+
+/// Local bodies with errors, by index.
+fn taintedBodies(a: AllocRef, typeck: &CrateTypeckResult) -> Result<HashMap<u32, bool>, AllocError> {
+  var out = HashMap<u32, bool>.new(a)
+  if (!typeck.hasErrors) { return .Ok(out) }
+  const frs = &typeck.fnResults
+  for (var i: usize = 0; i < frs.slotCount(); i++) {
+    if (frs.slotOccupied(i) && frs.slotVal(i).hasErrors) { _ = try out.insert(*frs.slotKey(i), true) }
+  }
+  return .Ok(out)
+}
+
+fn makeInterp<'a>(
+  a: AllocRef,
+  m: &'a mut Machine,
+  options: &'a RustOptions,
+  index: &'a MonoCrate,
+  mir: &'a MirCrate,
+  lazyExts: &'a mut [LazyExternalMir],
+  externMeta: &'a [&'a CrateMetadata],
+  sourceMapOpt: Option<&'a SourceMap>,
+  interner: &'a IdentInterner,
+  typeck: &'a mut CrateTypeckResult,
+  tainted: &'a HashMap<u32, bool>,
+) -> Interp<'a> {
+  return Interp {
+    .a = a,
+    .m = m,
+    .options = options,
+    .mir = mir,
+    .lazyExts = lazyExts,
+    .externMeta = externMeta,
+    .index = index,
+    .types = &mut typeck.types,
+    .layouts = &mut typeck.layoutEng,
+    .adts = &typeck.adts,
+    .traitEnv = &mut typeck.traitEnv,
+    .solver = &mut typeck.traitSolver,
+    .constInterp = &mut typeck.constInterp,
+    .staticAllocs = &typeck.staticAllocs,
+    .interner = interner,
+    .sourceMapOpt = sourceMapOpt,
+    .tainted = tainted,
+  }
+}
+
+impl MirConstEval {
+  pub fn new(a: AllocRef) -> MirConstEval {
+    return MirConstEval { .machine = Machine.new(a) }
+  }
+
+  /// Emits the errors found since the last call.
+  fn flushReports(self: &mut Self, fallback: Span, diags: &mut DiagBag) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.machine.reports.len(); i++) {
+      const r = &mut self.machine.reports.asMutSlice()[i]
+      if (r.taken) { continue }
+      r.taken = true
+      const sp = r.span.isEmpty() ? fallback : r.span
+      _ = try diags.emitError(r.uncoded ? DiagCode.None : DiagCode.ConstEvalError, sp, r.msg.asBytes())
+    }
+    return .Ok(true)
+  }
+
+  /// Evaluates every constant item and static of the crate, also unused ones, as rustc does.
+  /// Reports their errors, and gives a value to those typeck's evaluator could not evaluate.
+  pub fn evalCrate(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    diags: &mut DiagBag,
+  ) -> Result<bool, AllocError> {
+    const tainted = try taintedBodies(a, typeck)
+    const hadErrors = diags.hasErrors()
+    var deferred = replace(&mut typeck.deferredConsts, Vec<DeferredConst>.new(a))
+    var deferredAt = HashMap<u32, usize>.new(a)
+    for (var i: usize = 0; i < deferred.len(); i++) { _ = try deferredAt.insert(deferred.asSlice()[i].defId.index, i) }
+
+    const bodies = mir.bodies.asSlice()
+    for (var bi: usize = 0; bi < bodies.len; bi++) {
+      const b = &bodies[bi]
+      const defId = b.defId
+      if (!b.isConst || !defId.isValid() || defId.krate != 0u32 || b.argCount != 0u32) { continue }
+      if (tainted.contains(&defId.index)) { continue }
+      var dAt: usize = ~0usize
+      if let .Some(p) = deferredAt.get(&defId.index) { dAt = *p }
+      const isDeferred = dAt != ~0usize
+      var isItem = false
+      var isStatic = false
+      var span = b.span
+      if let .Some(vi) = typeck.traitEnv.getValue(defId) {
+        isItem = Type.isVariant(&typeck.traitEnv.getFn(defId), .None) && !vi.isExtern
+        isStatic = vi.isStatic
+        if (!vi.span.isEmpty()) { span = vi.span }
+      }
+      // An associated constant is only evaluated where it is used.
+      if (!isItem && !isDeferred) { continue }
+      const isAssoc = isDeferred && deferred.asSlice()[dAt].isAssoc
+      const out = try self.evalItem(
+        a, options, index, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, &tainted, defId, isStatic
+      )
+      if (isAssoc) {
+        for (var i: usize = 0; i < self.machine.reports.len(); i++) {
+          // Reported where the constant is used.
+          if (self.machine.reports.asSlice()[i].defId.equals(defId)) { self.machine.reports.asMutSlice()[i].taken = true }
+        }
+      }
+      _ = try self.flushReports(span, diags)
+      if (out != ConstOutcome.Unsupported || isAssoc) { continue }
+      if (isDeferred) {
+        const d = &mut deferred.asMutSlice()[dAt]
+        if (hadErrors && !d.isProgramError) { continue }
+        while (true) {
+          const x = match d.diags.pop() {
+            .Some(x) => x,
+            .None => { break },
+          }
+          _ = try diags.emit(x)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn evalItem(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    tainted: &HashMap<u32, bool>,
+    defId: DefId,
+    isStatic: bool,
+  ) -> Result<ConstOutcome, AllocError> {
+    var val = Option<ce.ConstVal>.None
+    var staticId = ce.NO_ALLOC
+    var res: Result<Loc, Fail> = .Err(Fail.Unsupported)
+    {
+      var it = makeInterp(
+        a, &mut self.machine, options, index, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, tainted
+      )
+      res = isStatic ? it.evalStaticItem(defId) : it.evalConstItem(defId, GenericArgs.empty())
+      if let .Ok(l) = res {
+        if (isStatic) {
+          match it.exportAlloc(l.ptr.slot) {
+            .Ok(id) => { staticId = id },
+            .Err(e) => { res = .Err(e) },
+          }
+        } else {
+          match it.exportValue(l) {
+            .Ok(v) => { val = .Some(v) },
+            .Err(e) => { res = .Err(e) },
+          }
+        }
+      }
+    }
+    if let .Err(e) = res {
+      if (e == Fail.Alloc) { return .Err(AllocError.OutOfMemory) }
+      return .Ok((e == Fail.Unsupported) ? ConstOutcome.Unsupported : ConstOutcome.Failed)
+    }
+    if (staticId != ce.NO_ALLOC) {
+      _ = try typeck.staticAllocs.insert(defId.index, staticId)
+    }
+    if let .Some(v) = val {
+      const ca = typeck.constInterp.allocRef()
+      if let .Some(ix) = typeck.constInterp.constByDef.get(&ce.defKey(defId)) {
+        const at = @cast<usize>(*ix)
+        if let .Ok(c) = v.clone(ca, Span.empty()) {
+          const it = &mut typeck.constInterp.constItems.asMutSlice()[at]
+          it.cachedVal = .Some(c)
+          it.isEvaluated = true
+        }
+      }
+      const tcv = v.toTyConstVal()
+      if (tcv.kind != ConstValKind.Error) { typeck.traitEnv.setConstVal(defId, tcv) }
+      _ = try typeck.constValues.insert(defId.index, v)
+    }
+    return .Ok(ConstOutcome.Value)
+  }
+}
+
+impl ConstBodyEval for MirConstEval {
+  fn evalInstance(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    defId: DefId,
+    args: GenericArgs,
+    span: Span,
+    diags: &mut DiagBag,
+  ) -> Result<ConstOutcome, AllocError> {
+    const tainted = try taintedBodies(a, typeck)
+    var val = Option<ce.ConstVal>.None
+    var failed = Fail.Unsupported
+    {
+      var it = makeInterp(
+        a, &mut self.machine, options, index, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, &tainted
+      )
+      match it.evalConstItem(defId, args) {
+        .Ok(l) => {
+          match it.exportValue(l) {
+            .Ok(v) => { val = .Some(v) },
+            .Err(e) => { failed = e },
+          }
+        },
+        .Err(e) => { failed = e },
+      }
+    }
+    _ = try self.flushReports(span, diags)
+    if let .Some(v) = val {
+      _ = try typeck.constInterp.recordInstConst(defId, args, v)
+      return .Ok(ConstOutcome.Value)
+    }
+    if (failed == Fail.Alloc) { return .Err(AllocError.OutOfMemory) }
+    return .Ok((failed == Fail.Unsupported) ? ConstOutcome.Unsupported : ConstOutcome.Failed)
+  }
+}

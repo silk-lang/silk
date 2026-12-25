@@ -3,7 +3,7 @@
 import rust.ast as ast
 import rust.const_eval as ce
 import rust.diag { DiagBag, DiagCode }
-import rust.layout { AdtKind, AdtRegistry, LayoutEngine }
+import rust.layout { AdtKind, AdtRegistry, LayoutEngine, LayoutError, LayoutId }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata, DefKind }
 import rust.mir {
@@ -72,6 +72,7 @@ import rust.types {
   ExistentialPredKind,
   GenericArg,
   GenericArgKind,
+  InferTyKind,
   GenericArgs,
   Mutability,
   NO_CRATE,
@@ -110,7 +111,7 @@ pub const VRMIR_MAGIC: u32 = 0x314D5256u32 ^ 0x10101010u32 // "FRV1" -> 0x215D42
 /// Format version of `.vrmir` blobs; part of the sysroot cache key, so it also changes when the
 /// code of cached libraries changes ABI or meaning (3: `#[track_caller]` bodies take a `Location`;
 /// 4-7: fixes to how patterns and `let` lower, 8: Rust field order and aggregate clone shims).
-pub const VRMIR_VERSION: u32 = 8u32
+pub const VRMIR_VERSION: u32 = 9u32
 
 /// Classification of one monomorphized codegen item.
 pub enum MonoItemKind : u8 {
@@ -281,9 +282,9 @@ pub struct ResolvedCallTarget {
   pub selfTy: TyId,
 }
 
-struct TraitMethodDecl {
-  traitDefId: DefId,
-  methodName: SymbolId,
+pub struct TraitMethodDecl {
+  pub traitDefId: DefId,
+  pub methodName: SymbolId,
 }
 
 struct UnsizePair {
@@ -291,10 +292,29 @@ struct UnsizePair {
   dynPointee: TyId,
 }
 
+/// How the evaluation of a constant from its MIR ended.
+pub enum ConstOutcome : u8 {
+  /// It has a value.
+  Value,
+  /// An error was reported, now or before.
+  Failed,
+  /// The evaluator cannot tell.
+  Unsupported,
+}
+
+/// A vtable that a constant's value refers to.
+struct PendingVtable {
+  concreteTy: TyId,
+  traitDef: DefId,
+  traitArgs: GenericArgs,
+}
+
 /// A constant with generic arguments, used by the instance of an external body.
 pub struct ExternConstUse {
   pub defId: DefId,
   pub args: GenericArgs,
+  /// An inline constant, of this crate or another.
+  pub isInline: bool,
 }
 
 /// Complete monomorphized crate ready for [`rust.lower_ssa`].
@@ -327,6 +347,10 @@ pub owned struct MonoCrate {
   /// Constants with generic arguments that the instances of external bodies use, with those
   /// arguments instantiated: evaluated per instance like the uses in local bodies.
   pub externConstUses: Vec<ExternConstUse>,
+  /// The types that `type_name` is called for, and their names (see `rust.type_names`).
+  pub typeNameTys: Vec<TyId>,
+  pub typeNames: HashMap<TyId, ByteBuf>,
+  pendingVtables: Vec<PendingVtable>,
 }
 
 /// Table-of-contents entry inside a `.vrmir` external MIR archive.
@@ -728,10 +752,11 @@ impl LazyExternalMir {
     const did = match r.readDefId(bytes, crateMap) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const nmSlot = match r.readU32(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const argCount = match r.readU32(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
-    const isConst = (match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }) != 0u8
+    const bodyFlags = match r.readU8(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
     const bSpan = match r.readSpan(bytes) { .Some(v) => v, .None => { return .Ok(NO_BODY) } }
 
-    var body = try MirBody.new(a, did, mapVrmirSym(symPool, nmSlot), argCount, isConst, bSpan)
+    var body = try MirBody.new(a, did, mapVrmirSym(symPool, nmSlot), argCount, (bodyFlags & 1u8) != 0u8, bSpan)
+    body.inheritsOverflowChecks = (bodyFlags & 2u8) != 0u8
     body.scopes.clear()
 
     const locCount = match r.readU32(bytes) { .Some(v) => @cast<usize>(v), .None => { return .Ok(NO_BODY) } }
@@ -1329,7 +1354,7 @@ fn revealOpaquesTyDepth(
 
 fn findTraitMethodDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl>
 
-fn selectedImplArgs(
+pub fn selectedImplArgs(
   a: AllocRef,
   imp: &ImplInfo,
   selfTy: TyId,
@@ -1643,6 +1668,163 @@ pub fn instantiateErasedArgs(
     _ = &old
   }
   return .Ok(res)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Layouts of Instantiated Types
+// -------------------------------------------------------------------------------------------------
+/// Whether `ty` is laid out as `()`: an error type, or a type variable nothing constrains.
+pub fn isIgnorableZstTy(types: &TypeArena, ty: TyId) -> bool {
+  if (ty == NO_TY) { return true }
+  const tn = types.node(ty)
+  if (tn.kind == TyKind.Error) { return true }
+  if (tn.kind == TyKind.Infer && tn.inferKind == InferTyKind.TyVar) { return true }
+  return false
+}
+
+const MAX_LAYOUT_DEPTH: u32 = 128u32
+
+fn orAllocFailed<T>(r: Result<T, AllocError>) -> Result<T, LayoutError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(LayoutError.AllocFailed),
+  }
+}
+
+fn normFieldTy(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  declTy: TyId,
+  args: GenericArgs,
+) -> Result<TyId, LayoutError> {
+  const t = try orAllocFailed(instantiateErasedTy(a, types, traitEnv, traitSolver, declTy, NO_TY, args))
+  return .Ok(isIgnorableZstTy(types, t) ? types.tyUnit : t)
+}
+
+/// The layout of `ty`. The engine only substitutes the declared field types of an ADT; this
+/// normalizes the ones that name projections before it asks the engine again.
+pub fn ensureLayout(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  layouts: &mut LayoutEngine,
+  adts: &AdtRegistry,
+  ty: TyId,
+  depth: u32,
+) -> Result<LayoutId, LayoutError> {
+  if (ty == NO_TY) {
+    return .Err(LayoutError.InvalidType)
+  }
+  if (depth > MAX_LAYOUT_DEPTH) {
+    return .Err(LayoutError.CycleDetected)
+  }
+  match layouts.layoutOf(types, adts, ty) {
+    .Ok(l) => { return .Ok(l) },
+    .Err(e) => {
+      if (e != LayoutError.InvalidType) {
+        return .Err(e)
+      }
+    },
+  }
+
+  const tn = *types.node(ty)
+  var parts = Vec<TyId>.new(a)
+  match tn.kind {
+    TyKind.Tuple => {
+      _ = try orAllocFailed(parts.pushSlice(types.tyListSlice(tn.tyList)))
+    },
+    TyKind.Array | TyKind.Slice => {
+      _ = try orAllocFailed(parts.push(tn.inner))
+    },
+    TyKind.Closure => {
+      const ga = types.genericArgsSlice(tn.args)
+      for (var ci: usize = 2usize; ci < closureCapturesEnd(ga); ci++) {
+        if (ga[ci].kind == GenericArgKind.TypeArg && ga[ci].ty != NO_TY) {
+          _ = try orAllocFailed(parts.push(ga[ci].ty))
+        }
+      }
+    },
+    TyKind.Adt | TyKind.Coroutine => {
+      const active = layouts.normalizing.asSlice()
+      for (var i: usize = 0; i < active.len; i++) {
+        if (active[i] == ty) { return .Err(LayoutError.CycleDetected) }
+      }
+      const def = match adts.get(tn.defId) {
+        .Some(d) => d,
+        .None => { return .Err(LayoutError.UnknownAdt) },
+      }
+      var fieldArgs = tn.args
+      if (tn.kind == TyKind.Coroutine) {
+        // The registered fields use the generics of the enclosing item: the arguments after the
+        // output and the upvar tuple.
+        fieldArgs = GenericArgs.empty()
+        const ga = try orAllocFailed(Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(tn.args)))
+        if (ga.len() > 2usize) {
+          fieldArgs = try orAllocFailed(types.internGenericArgs(ga.asSlice()[2usize..ga.len()]))
+        }
+      }
+      const vs = def.variants.asSlice()
+      for (var vi: usize = 0; vi < vs.len; vi++) {
+        const fs = vs[vi].fields.asSlice()
+        for (var fi: usize = 0; fi < fs.len; fi++) {
+          const ft = try normFieldTy(a, types, traitEnv, traitSolver, fs[fi].ty, fieldArgs)
+          _ = try orAllocFailed(parts.push(ft))
+        }
+      }
+      var old = try orAllocFailed(layouts.normFields.insert(ty, try orAllocFailed(Vec<TyId>.fromSlice(a, parts.asSlice()))))
+      _ = &old
+      _ = try orAllocFailed(layouts.normalizing.push(ty))
+      var res = Option<LayoutError>.None
+      for (var i: usize = 0; i < parts.len(); i++) {
+        const r = ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+        if let .Err(e) = r {
+          res = .Some(e)
+          break
+        }
+      }
+      _ = layouts.normalizing.pop()
+      if let .Some(e) = res { return .Err(e) }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    TyKind.Ref | TyKind.RawPtr => {
+      if (isIgnorableZstTy(types, tn.inner)) {
+        const unitPtrTy = (tn.kind == TyKind.Ref)
+        ? try orAllocFailed(types.mkRef(tn.region, types.tyUnit, tn.mutability))
+        : try orAllocFailed(types.mkRawPtr(types.tyUnit, tn.mutability))
+        const uLid = try layouts.layoutOf(types, adts, unitPtrTy)
+        _ = try orAllocFailed(layouts.cache.insert(ty, uLid))
+        return .Ok(uLid)
+      }
+      // Only the unsized tail of the pointee decides the layout of a pointer.
+      var tail = tn.inner
+      for (var d: u32 = 0u32; d < MAX_LAYOUT_DEPTH && tail != NO_TY; d++) {
+        const n = *types.node(tail)
+        if (n.kind == TyKind.Tuple && n.tyList.len > 0u32) {
+          tail = types.tyListSlice(n.tyList)[@cast<usize>(n.tyList.len) - 1usize]
+          continue
+        }
+        if (n.kind != TyKind.Adt) { break }
+        const def = match adts.get(n.defId) {
+          .Some(dd) => dd,
+          .None => { break },
+        }
+        if (def.kind != AdtKind.Struct || def.variants.isEmpty() || def.variants.asSlice()[0].fields.isEmpty()) { break }
+        const fs = def.variants.asSlice()[0].fields.asSlice()
+        const next = try normFieldTy(a, types, traitEnv, traitSolver, fs[fs.len - 1usize].ty, n.args)
+        _ = try orAllocFailed(layouts.normTails.insert(tail, next))
+        tail = next
+      }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    _ => { return .Err(LayoutError.InvalidType) },
+  }
+  for (var i: usize = 0; i < parts.len(); i++) {
+    _ = try ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+  }
+  return layouts.layoutOf(types, adts, ty)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2500,7 +2682,7 @@ pub fn ensureTraitCallSelfArg(
 
 /// Generic arguments of impl `imp` that make it apply to `selfTy` with trait arguments
 /// `tArgs`, once `infer` has proven the trait for them (region-erased).
-fn selectedImplArgs(
+pub fn selectedImplArgs(
   a: AllocRef,
   imp: &ImplInfo,
   selfTy: TyId,
@@ -2588,7 +2770,7 @@ fn selectedImplArgs(
 }
 
 /// The trait declaring associated constant `defId` and the constant's name, if `defId` is one.
-fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl> {
+pub fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDecl> {
   const trs = traitEnv.traits.asSlice()
   for (var ti: usize = 0; ti < trs.len; ti++) {
     const ais = trs[ti].assocItems.asSlice()
@@ -2599,15 +2781,6 @@ fn findTraitConstDecl(traitEnv: &TraitEnv, defId: DefId) -> Option<TraitMethodDe
     }
   }
   return .None
-}
-
-/// Whether a failed evaluation is an error of the program (rustc's E0080) rather than a form
-/// the evaluator does not model.
-fn isProgramConstEvalError(kind: ce.ConstEvalErrKind) -> bool {
-  return kind == ce.ConstEvalErrKind.Overflow || kind == ce.ConstEvalErrKind.DivByZero
-    || kind == ce.ConstEvalErrKind.OutOfBounds || kind == ce.ConstEvalErrKind.AssertionFailed
-    || kind == ce.ConstEvalErrKind.Panic || kind == ce.ConstEvalErrKind.NullDeref
-    || kind == ce.ConstEvalErrKind.DanglingPointer || kind == ce.ConstEvalErrKind.UninitRead
 }
 
 /// Evaluates associated constant `defId` for the generic arguments `args` into the instance
@@ -2760,6 +2933,7 @@ fn needsExternConstItems(mono: &MonoCrate, typeck: &CrateTypeckResult) -> bool {
   if (!typeck.externCtfePending) { return false }
   const uses = mono.externConstUses.asSlice()
   for (var ui: usize = 0; ui < uses.len; ui++) {
+    if (uses[ui].isInline) { continue }
     if let .Some(vi) = typeck.traitEnv.getValue(uses[ui].defId) {
       if (vi.hasConstVal) { continue }
     }
@@ -2771,10 +2945,64 @@ fn needsExternConstItems(mono: &MonoCrate, typeck: &CrateTypeckResult) -> bool {
   return false
 }
 
+/// Evaluates constants from their MIR (see `rust.const_mir`, which imports this module).
+pub interface ConstBodyEval {
+  /// Evaluates constant `defId` for the generic arguments `args`, records its value in
+  /// `typeck.constInterp`, and reports its errors, at `span` when they have no place of their own.
+  fn evalInstance(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    defId: DefId,
+    args: GenericArgs,
+    span: Span,
+    diags: &mut DiagBag,
+  ) -> Result<ConstOutcome, AllocError>
+}
+
+/// Evaluates nothing: for crates whose constants typeck already evaluated.
+struct NoConstEval {
+  _unused: u8,
+}
+
+impl ConstBodyEval for NoConstEval {
+  fn evalInstance(
+    self: &mut Self,
+    a: AllocRef,
+    options: &RustOptions,
+    index: &MonoCrate,
+    mir: &MirCrate,
+    lazyExts: &mut [LazyExternalMir],
+    externMeta: &[&CrateMetadata],
+    sourceMapOpt: Option<&SourceMap>,
+    interner: &IdentInterner,
+    typeck: &mut CrateTypeckResult,
+    defId: DefId,
+    args: GenericArgs,
+    span: Span,
+    diags: &mut DiagBag,
+  ) -> Result<ConstOutcome, AllocError> {
+    return .Ok(ConstOutcome.Unsupported)
+  }
+}
+
 /// Evaluates constant `defId` for `args`, and reports its first evaluation error (once per
 /// constant, in `reported`).
 fn ensureGenericConstUse(
   a: AllocRef,
+  options: &RustOptions,
+  mono: &MonoCrate,
+  mir: &MirCrate,
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  constEval: &mut dyn ConstBodyEval,
   astA: &ast.AstArena,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
@@ -2782,14 +3010,20 @@ fn ensureGenericConstUse(
   typeck: &mut CrateTypeckResult,
   defId: DefId,
   args: GenericArgs,
+  span: Span,
   reported: &mut Vec<DefId>,
   diags: &mut DiagBag,
 ) -> Result<bool, AllocError> {
+  if let .Some(_) = typeck.constInterp.lookupInstConst(defId, args) { return .Ok(true) }
+  const out = try constEval.evalInstance(
+    a, options, mono, mir, lazyExts, externMeta, sourceMapOpt, interner, typeck, defId, args, span, diags
+  )
+  if (out != ConstOutcome.Unsupported) { return .Ok(true) }
   var scratch = DiagBag.new(a)
   if let .Some(e) = try ensureInstConst(
     a, astA, tokensOpt, sourceMapOpt, interner, typeck, defId, args, Span.empty(), 0u32, &mut scratch
   ) {
-    if (isProgramConstEvalError(e.kind)) {
+    if (ce.isProgramError(e.kind)) {
       for (var ri: usize = 0; ri < reported.len(); ri++) {
         if (reported.asSlice()[ri].equals(defId)) { return .Ok(true) }
       }
@@ -2805,9 +3039,13 @@ fn ensureGenericConstUse(
 /// evaluation errors like rustc's post-monomorphization errors.
 fn evalGenericConstUses(
   a: AllocRef,
+  options: &RustOptions,
   mono: &MonoCrate,
   mir: &MirCrate,
   externMir: &[&MirCrate],
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  constEval: &mut dyn ConstBodyEval,
   astA: &ast.AstArena,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
@@ -2819,8 +3057,11 @@ fn evalGenericConstUses(
   const extUses = mono.externConstUses.asSlice()
   for (var ui: usize = 0; ui < extUses.len; ui++) {
     const u = extUses[ui]
-    if (!typeck.constInterp.isGenericAssocConst(u.defId)) { continue }
-    try ensureGenericConstUse(a, astA, tokensOpt, sourceMapOpt, interner, typeck, u.defId, u.args, &mut reported, diags)
+    if (!u.isInline && !typeck.constInterp.isGenericAssocConst(u.defId)) { continue }
+    try ensureGenericConstUse(
+      a, options, mono, mir, lazyExts, externMeta, constEval, astA, tokensOpt, sourceMapOpt, interner, typeck, u.defId, u.args, Span.empty(),
+      &mut reported, diags
+    )
   }
   const insts = mono.instances.asSlice()
   for (var ii: usize = 0; ii < insts.len; ii++) {
@@ -2846,7 +3087,10 @@ fn evalGenericConstUses(
       if (!typeck.constInterp.isGenericAssocConst(mc.defId) && Type.isVariant(&findTraitConstDecl(&typeck.traitEnv, mc.defId), .None)) {
         continue
       }
-      try ensureGenericConstUse(a, astA, tokensOpt, sourceMapOpt, interner, typeck, mc.defId, cArgs, &mut reported, diags)
+      try ensureGenericConstUse(
+        a, options, mono, mir, lazyExts, externMeta, constEval, astA, tokensOpt, sourceMapOpt, interner, typeck, mc.defId, cArgs, body.span,
+        &mut reported, diags
+      )
     }
   }
   return .Ok(true)
@@ -3228,6 +3472,15 @@ fn normalReachableBlocks(a: AllocRef, body: &MirBody) -> Result<Vec<bool>, Alloc
     }
   }
   return .Ok(reach)
+}
+
+/// Whether arithmetic in `body`, from crate `krate`, is checked for overflow.
+pub fn bodyChecksOverflow(options: &RustOptions, krate: u32, body: &MirBody) -> bool {
+  if (krate != 0u32 && !body.inheritsOverflowChecks) { return false }
+  return match options.overflowChecks {
+    .Some(v) => v,
+    .None => options.hasDebugAssertions(),
+  }
 }
 
 fn isOverflowCheckedBinOp(op: BinOp) -> bool {
@@ -3740,7 +3993,7 @@ fn enqueueVtable(
   }
 
   const vtLayoutId = try traitEnv.computeVtableLayout(types, layouts, traitDefId, traitArgs)
-  const lid = match layouts.layoutOf(types, adts, concreteTy) {
+  const lid = match ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, concreteTy, 0u32) {
     .Ok(l) => l,
     .Err(_) => 0u32,
   }
@@ -4171,8 +4424,13 @@ fn processOperandWithArg0(
         }
         if (!cArgs.isEmpty() && mono.instances.asSlice()[@cast<usize>(callerId)].externCrateIdx != 0u32
           && (types.argsFlags(cArgs) & TY_FLAG_PARAM) == 0u8 && !hasFnSig(traitEnv, effDefId)) {
-          try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs })
+          try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs, .isInline = false })
         }
+      } else if (mc.val.kind == ConstValKind.Unevaluated && tn.kind != TyKind.FnDef && tn.kind != TyKind.Closure
+        && mono.bodyByDef.contains(&effDefId) && !hasFnSig(traitEnv, effDefId)
+        && Type.isVariant(&findTraitConstDecl(traitEnv, effDefId), .None)) {
+        try mono.externConstUses.push(ExternConstUse { .defId = effDefId, .args = cArgs, .isInline = true })
+        return .Ok(true)
       }
 
       if (tn.kind == TyKind.Closure) {
@@ -4216,6 +4474,10 @@ fn processOperandWithArg0(
                 }
               }
               return .Ok(true)
+            }
+            if (text.eq(inm, "type_name")) {
+              const ga = types.genericArgsSlice(resolved.args)
+              if (ga.len >= 1 && ga[0].kind == GenericArgKind.TypeArg) { try mono.typeNameTys.push(ga[0].ty) }
             }
           }
         }
@@ -4512,6 +4774,63 @@ fn enqueueRelocsFromAlloc(
   traitSolver: &mut TraitSolver,
   interner: &IdentInterner,
   options: &RustOptions,
+) -> Result<bool, AllocError>
+
+/// Makes the function, static, vtable or allocation that `r` leads to part of the crate.
+fn enqueueRelocTarget(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  constInterp: &ce.ConstInterp,
+  r: &ce.ConstReloc,
+  visited: &mut HashMap<u32, u8>,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  options: &RustOptions,
+) -> Result<bool, AllocError> {
+  if (!r.isFn) {
+    if (r.targetAlloc == ce.NO_ALLOC) { return .Ok(true) }
+    return enqueueRelocsFromAlloc(
+      a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
+    )
+  }
+  if (!r.targetDefId.isValid()) { return .Ok(true) }
+  match r.special {
+    ce.RelocKind.Plain => {
+      _ = try enqueueFnPtrTarget(
+        a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
+      )
+    },
+    ce.RelocKind.Vtable => {
+      const key = makeVtableKey(r.targetTy, r.targetDefId, r.targetArgs)
+      if (!mono.vtableByKey.contains(&key)) {
+        try mono.pendingVtables.push(PendingVtable { .concreteTy = r.targetTy, .traitDef = r.targetDefId, .traitArgs = r.targetArgs })
+      }
+    },
+    ce.RelocKind.Static => {
+      if let .Some(vi) = traitEnv.getValue(r.targetDefId) {
+        _ = try enqueueStatic(
+          a, mono, r.targetDefId, vi.name, vi.ty, vi.mutability, vi.isExtern, "", ce.NO_ALLOC, NO_BODY,
+          types, traitEnv, interner, options
+        )
+      }
+    },
+  }
+  return .Ok(true)
+}
+
+fn enqueueRelocsFromAlloc(
+  a: AllocRef,
+  mono: &mut MonoCrate,
+  constInterp: &ce.ConstInterp,
+  allocId: ce.AllocId,
+  visited: &mut HashMap<u32, u8>,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  interner: &IdentInterner,
+  options: &RustOptions,
 ) -> Result<bool, AllocError> {
   if (allocId == ce.NO_ALLOC || @cast<usize>(allocId) >= constInterp.memory.len()) {
     return .Ok(true)
@@ -4525,15 +4844,7 @@ fn enqueueRelocsFromAlloc(
   const rels = mem.relocs.asSlice()
   for (var ri: usize = 0; ri < rels.len; ri++) {
     const r = rels[ri]
-    if (r.isFn && r.targetDefId.isValid()) {
-      _ = try enqueueFnPtrTarget(
-        a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-      )
-    } else if (r.targetAlloc != ce.NO_ALLOC) {
-      _ = try enqueueRelocsFromAlloc(
-        a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-      )
-    }
+    _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
   }
   return .Ok(true)
 }
@@ -4596,30 +4907,14 @@ fn enqueueRelocsFromConstVal(
       const rs = relocs.asSlice()
       for (var ri: usize = 0; ri < rs.len; ri++) {
         const r = rs[ri]
-        if (r.isFn && r.targetDefId.isValid()) {
-          _ = try enqueueFnPtrTarget(
-            a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-          )
-        } else if (r.targetAlloc != ce.NO_ALLOC) {
-          _ = try enqueueRelocsFromAlloc(
-            a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-          )
-        }
+        _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
       }
     },
     .Bytes { relocs, .. } => {
       const rs = relocs.asSlice()
       for (var ri: usize = 0; ri < rs.len; ri++) {
         const r = rs[ri]
-        if (r.isFn && r.targetDefId.isValid()) {
-          _ = try enqueueFnPtrTarget(
-            a, mono, r.isClosure, r.targetDefId, r.targetArgs, types, traitEnv, traitSolver, interner, options
-          )
-        } else if (r.targetAlloc != ce.NO_ALLOC) {
-          _ = try enqueueRelocsFromAlloc(
-            a, mono, constInterp, r.targetAlloc, visited, types, traitEnv, traitSolver, interner, options
-          )
-        }
+        _ = try enqueueRelocTarget(a, mono, constInterp, &r, visited, types, traitEnv, traitSolver, interner, options)
       }
     },
     _ => {},
@@ -4927,10 +5222,7 @@ fn expandFnInstance(
   // Unwind facts of this body (see `MonoInstance.unwindSource`), over the blocks reachable
   // without taking a cleanup edge: cleanup blocks run only while this body already unwinds.
   const reach = try normalReachableBlocks(a, body)
-  const ovfChecks = match options.overflowChecks {
-    .Some(v) => v,
-    .None => options.hasDebugAssertions(),
-  }
+  const ovfChecks = bodyChecksOverflow(options, mono.instances.asSlice()[@cast<usize>(instId)].externCrateIdx, body)
   var unwSrc = false
   var frmSrc = false
   var frmCallees = Vec<u32>.new(a)
@@ -5291,23 +5583,20 @@ fn partitionCodegenUnits(
 }
 
 /// Demand-driven monomorphization over `mir` (and optional `externMir` / `lazyExts` / `externMeta` / AST).
-pub fn collectMonoCrateWithLazy(
+/// Starts a [`MonoCrate`]: where the bodies and attributes of all items are.
+pub fn indexCrateBodies(
   a: AllocRef,
-  options: &RustOptions,
   astOpt: Option<&ast.AstArena>,
   tokensOpt: Option<&TokenArena>,
   sourceMapOpt: Option<&SourceMap>,
   resMapOpt: Option<&ResMap>,
-  resolverOpt: Option<&Resolver>,
   interner: &IdentInterner,
-  typeck: &mut CrateTypeckResult,
+  typeck: &CrateTypeckResult,
   mir: &MirCrate,
   externMir: &[&MirCrate],
-  lazyExts: &mut [LazyExternalMir],
+  lazyExts: &[LazyExternalMir],
   externMeta: &[&CrateMetadata],
-  diags: &mut DiagBag,
 ) -> Result<MonoCrate, AllocError> {
-  _ = diags
   var crateNameBuf = try ByteBuf.fromSlice(
     a,
     mir.crateName.len() > 0 ? mir.crateName.asBytes() : "rust_crate"
@@ -5338,6 +5627,9 @@ pub fn collectMonoCrateWithLazy(
     .langPanicImplDef = DefId.invalid(),
     .langStartDef = DefId.invalid(),
     .externConstUses = Vec<ExternConstUse>.new(a),
+    .typeNameTys = Vec<TyId>.new(a),
+    .typeNames = HashMap<TyId, ByteBuf>.new(a),
+    .pendingVtables = Vec<PendingVtable>.new(a),
   }
 
   // 1. Index all local & external MIR bodies by `DefId` (including lazy `.vrmir` TOCs!)
@@ -5413,6 +5705,31 @@ pub fn collectMonoCrateWithLazy(
       mono.langStartDef = am.defId
     }
   }
+  return .Ok(mono)
+}
+
+pub fn collectMonoCrateWithLazy(
+  a: AllocRef,
+  options: &RustOptions,
+  astOpt: Option<&ast.AstArena>,
+  tokensOpt: Option<&TokenArena>,
+  sourceMapOpt: Option<&SourceMap>,
+  resMapOpt: Option<&ResMap>,
+  resolverOpt: Option<&Resolver>,
+  interner: &IdentInterner,
+  typeck: &mut CrateTypeckResult,
+  indexed: MonoCrate,
+  constEval: &mut dyn ConstBodyEval,
+  mir: &MirCrate,
+  externMir: &[&MirCrate],
+  lazyExts: &mut [LazyExternalMir],
+  externMeta: &[&CrateMetadata],
+  diags: &mut DiagBag,
+) -> Result<MonoCrate, AllocError> {
+  // 1, 2. The bodies and attributes of all items were indexed by `indexCrateBodies`.
+  var mono = indexed
+  const localBodies = mir.bodies.asSlice()
+  const lazyBase = @cast<u32>(externMir.len)
 
   // 3. Seed statics from `MirCrate.statics`
   const mStatics = mir.statics.asSlice()
@@ -5763,6 +6080,17 @@ pub fn collectMonoCrateWithLazy(
       workIdx += 1usize
     }
 
+    if (!mono.pendingVtables.isEmpty()) {
+      const vts = replace(&mut mono.pendingVtables, Vec<PendingVtable>.new(a))
+      for (var vi: usize = 0; vi < vts.len(); vi++) {
+        const v = vts.asSlice()[vi]
+        _ = try enqueueVtable(
+          a, &mut mono, v.concreteTy, v.traitDef, v.traitArgs, &mut typeck.types, &mut typeck.layoutEng, &typeck.adts,
+          &mut typeck.traitEnv, &mut typeck.traitSolver, interner, options
+        )
+      }
+      continue
+    }
     if let .Some(astA) = astOpt {
       if let .Some(rv) = resolverOpt {
         if (needsExternConstItems(&mono, typeck)) {
@@ -5776,7 +6104,9 @@ pub fn collectMonoCrateWithLazy(
       var evalTokens = tokensOpt
       if let .Some(c) = &ctfeAst { evalAst = c }
       if let .Some(t) = &ctfeTokens { evalTokens = .Some(t) }
-      const r = evalGenericConstUses(a, &mono, mir, externMir, evalAst, evalTokens, sourceMapOpt, interner, typeck, diags)
+      const r = evalGenericConstUses(
+        a, options, &mono, mir, externMir, lazyExts, externMeta, constEval, evalAst, evalTokens, sourceMapOpt, interner, typeck, diags
+      )
       typeck.ctfeAst = ctfeAst
       typeck.ctfeTokens = ctfeTokens
       _ = try r
@@ -5793,7 +6123,7 @@ pub fn collectMonoCrateWithLazy(
         )
       }
     }
-    if (mono.instances.len() == instsBefore || constRounds >= 16u32) { break }
+    if (constRounds >= 64u32 || (mono.instances.len() == instsBefore && mono.pendingVtables.isEmpty())) { break }
     constRounds += 1u32
   }
 
@@ -5824,9 +6154,13 @@ pub fn collectMonoCrate(
   diags: &mut DiagBag,
 ) -> Result<MonoCrate, AllocError> {
   var emptyLazy = Vec<LazyExternalMir>.new(a)
+  const indexed = try indexCrateBodies(
+    a, astOpt, tokensOpt, sourceMapOpt, resMapOpt, interner, typeck, mir, externMir, emptyLazy.asSlice(), externMeta
+  )
+  var noEval = NoConstEval { ._unused = 0u8 }
   return collectMonoCrateWithLazy(
     a, options, astOpt, tokensOpt, sourceMapOpt, resMapOpt, .None,
-    interner, typeck, mir, externMir, emptyLazy.asMutSlice(), externMeta, diags
+    interner, typeck, indexed, &mut noEval, mir, externMir, emptyLazy.asMutSlice(), externMeta, diags
   )
 }
 

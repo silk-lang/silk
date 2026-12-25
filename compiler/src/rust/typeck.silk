@@ -138,6 +138,12 @@ pub struct ClosureInfo {
   pub captureLen: u32,
 }
 
+/// An inline constant: the definition its body is lowered as, and the generic arguments of its use.
+pub struct ConstBlockInfo {
+  pub defId: DefId,
+  pub args: GenericArgs,
+}
+
 /// Implicit coercion step recorded on an expression for MIR lowering.
 pub enum CoercionKind : u8 {
   Deref = 0,
@@ -277,6 +283,8 @@ pub owned struct FnTypeckResult {
   pub tryDesugars: HashMap<ast.ExprId, TryDesugarInfo>,
   pub forDesugars: HashMap<ast.ExprId, ForDesugarInfo>,
   pub constEvalResults: HashMap<ast.ExprId, ce.ConstVal>,
+  /// The inline constants that `constEvalResults` has no value for.
+  pub constBlocks: HashMap<ast.ExprId, ConstBlockInfo>,
   pub arrayLengths: HashMap<ast.ExprId, u64>,
   pub callableKinds: HashMap<ast.ExprId, u8>,
   /// The future each `.await` polls (`<T as IntoFuture>::IntoFuture` of its operand).
@@ -329,6 +337,7 @@ impl FnTypeckResult {
       .tryDesugars = HashMap<ast.ExprId, TryDesugarInfo>.new(a),
       .forDesugars = HashMap<ast.ExprId, ForDesugarInfo>.new(a),
       .constEvalResults = HashMap<ast.ExprId, ce.ConstVal>.new(a),
+      .constBlocks = HashMap<ast.ExprId, ConstBlockInfo>.new(a),
       .arrayLengths = HashMap<ast.ExprId, u64>.new(a),
       .callableKinds = HashMap<ast.ExprId, u8>.new(a),
       .awaitFutTys = HashMap<ast.ExprId, TyId>.new(a),
@@ -403,6 +412,16 @@ pub struct DeferredAutoCheck {
   pub span: Span,
 }
 
+/// A constant or static whose value `constInterp` could not compute. Its MIR is evaluated later;
+/// `diags` are only reported if that is not possible either.
+pub owned struct DeferredConst {
+  pub defId: DefId,
+  pub isAssoc: bool,
+  /// Whether the diagnostics are errors of the program, not limits of the evaluator.
+  pub isProgramError: bool,
+  pub diags: Vec<Diag>,
+}
+
 pub owned struct CrateTypeckResult {
   _alloc: AllocRef,
   pub types: TypeArena,
@@ -423,6 +442,50 @@ pub owned struct CrateTypeckResult {
   /// evaluator (see `typeckCrate`); `populatePendingExternCtfe` registers them.
   pub externCtfePending: bool,
   pub deferredAutoChecks: Vec<DeferredAutoCheck>,
+  pub deferredConsts: Vec<DeferredConst>,
+}
+
+fn fnResHasErrors(out: &CrateTypeckResult, defId: DefId) -> bool {
+  return match out.fnResults.get(&defId.index) {
+    .Some(r) => r.hasErrors,
+    .None => false,
+  }
+}
+
+/// Leaves the value of `defId` to the evaluation of its MIR, unless its body has errors.
+fn deferConst(
+  defId: DefId,
+  isAssoc: bool,
+  kind: ce.ConstEvalErrKind,
+  bodyFailed: bool,
+  evalDiags: &mut DiagBag,
+  out: &mut CrateTypeckResult,
+  diags: &mut DiagBag,
+) -> Result<bool, AllocError> {
+  if (bodyFailed) { return .Ok(true) }
+  if (kind == ce.ConstEvalErrKind.NonConstCall && !isAssoc) {
+    // A call that is not allowed in a constant is an error whatever it evaluates to.
+    out.hasErrors = true
+    for (var i: usize = 0; i < evalDiags.diags.len(); i++) {
+      const d = &evalDiags.diags.asSlice()[i]
+      _ = try diags.emitError(d.code, d.span, d.message.asBytes())
+    }
+    return .Ok(true)
+  }
+  var ds = Vec<Diag>.new(out._alloc)
+  if (!isAssoc) {
+    while (true) {
+      const d = match evalDiags.diags.pop() {
+        .Some(x) => x,
+        .None => { break },
+      }
+      try ds.push(d)
+    }
+  }
+  try out.deferredConsts.push(DeferredConst {
+    .defId = defId, .isAssoc = isAssoc, .isProgramError = ce.isProgramError(kind), .diags = ds,
+  })
+  return .Ok(true)
 }
 
 /// Whether `ty` mentions a coroutine or an `impl Trait` type.
@@ -3591,6 +3654,7 @@ impl TypeckEngine {
       .ctfeTokens = Option<token.TokenArena>.None,
       .externCtfePending = false,
       .deferredAutoChecks = Vec<DeferredAutoCheck>.new(self._alloc),
+      .deferredConsts = Vec<DeferredConst>.new(self._alloc),
     }
 
     out.traitEnv.setStaticLtSyms(interner)
@@ -3667,6 +3731,10 @@ impl TypeckEngine {
             _ = try out.constInterp.registerResolvedPath(@cast<ast.PathId>(pi), ce.ResolvedPathKind.Const, defId)
           } else if (kind == DefKind.Fn) {
             _ = try out.constInterp.registerResolvedPath(@cast<ast.PathId>(pi), ce.ResolvedPathKind.Fn, defId)
+          } else if (kind == DefKind.Static) {
+            _ = try out.constInterp.registerResolvedPath(@cast<ast.PathId>(pi), ce.ResolvedPathKind.Static, defId)
+          } else if (kind == DefKind.Variant) {
+            _ = try out.constInterp.registerResolvedPath(@cast<ast.PathId>(pi), ce.ResolvedPathKind.Variant, defId)
           }
         },
         .GenericParam { defId, isConst, .. } => {
@@ -3676,6 +3744,8 @@ impl TypeckEngine {
         _ => {},
       }
     }
+
+    _ = try self.registerConstItemDecls(effAst, resMap, interner, out)
 
     // Lower local items & check coherence.
     _ = try out.traitEnv.lowerCrateItems(
@@ -3702,6 +3772,65 @@ impl TypeckEngine {
     _ = try self.registerLocalFnsInConstInterp(effAst, topItems, resMap, true, out)
     _ = try self.checkItemListBodies(effAst, topItems, resMap, effTokens, sourceMap, interner, diags, out)
     if (diags.hasErrors()) { out.hasErrors = true }
+    return .Ok(true)
+  }
+
+  /// Makes every local item a constant can name known to the constant evaluator by its definition:
+  /// the types of signatures are lowered in item order, but their constants name any item.
+  fn registerConstItemDecls(
+    self: &Self,
+    astArena: &ast.AstArena,
+    resMap: &ResMap,
+    interner: &IdentInterner,
+    out: &mut CrateTypeckResult,
+  ) -> Result<bool, AllocError> {
+    const items = astArena.items.asSlice()
+    for (var i: usize = 0; i < items.len; i++) {
+      const itId = @cast<ast.ItemId>(i)
+      const defId = resMap.getItemDef(itId)
+      if (!defId.isValid()) { continue }
+      const it = items[i]
+      match it.kind {
+        .Const { ty, init, .. } => {
+          if (init != ast.NO_ID) {
+            _ = out.constInterp.defineConst(NO_SYMBOL, defId, ty, NO_TY, init, it.span)
+          }
+        },
+        .Static { mutability, name, ty, init, .. } => {
+          if (init != ast.NO_ID && name != NO_SYMBOL) {
+            const mt = (mutability == ast.Mutability.Mut) ? Mutability.Mut : Mutability.Not
+            _ = out.constInterp.defineStatic(NO_SYMBOL, defId, mt, ty, NO_TY, init, interner.resolve(name), it.span)
+          }
+        },
+        .Enum { variants, .. } => {
+          const vIds = astArena.variantList(variants)
+          for (var vi: usize = 0; vi < vIds.len; vi++) {
+            const vDef = resMap.variantDefs.asSlice()[@cast<usize>(vIds[vi])]
+            if (vDef.isValid()) {
+              _ = try out.constInterp.registerVariantDecl(vDef, defId, itId, @cast<u32>(vi))
+            }
+          }
+        },
+        .Fn { sig, body, .. } => {
+          if (body == ast.NO_ID) { continue }
+          const pIds = astArena.paramList(sig.params)
+          var fnParams = Vec<ce.ConstFnParam>.new(self._alloc)
+          for (var pi: usize = 0; pi < pIds.len; pi++) {
+            const pr = astArena.params.asSlice()[@cast<usize>(pIds[pi])]
+            var pName = NO_SYMBOL
+            if (pr.pat != ast.NO_ID) {
+              if let .Ident { name: pn, .. } = astArena.pats.asSlice()[@cast<usize>(pr.pat)].kind { pName = pn }
+            }
+            try fnParams.push(ce.ConstFnParam { .name = pName, .pat = pr.pat, .tyAst = pr.ty, .ty = NO_TY })
+          }
+          const retTy = (sig.retTy == ast.NO_ID) ? out.types.tyUnit : NO_TY
+          _ = out.constInterp.defineConstFn(
+            NO_SYMBOL, defId, sig.constness == ast.Constness.Const, fnParams, sig.retTy, retTy, body, it.span
+          )
+        },
+        _ => {},
+      }
+    }
     return .Ok(true)
   }
 
@@ -3832,6 +3961,32 @@ impl TypeckEngine {
             astArena, astArena.itemList(subItems), resMap, tokens, sourceMap, interner, diags, out
           )
         },
+        .Enum { variants, .. } => {
+          const discrTy = match out.traitEnv.getAdt(defId) {
+            .Some(adt) => adt.discrTy,
+            .None => { continue },
+          }
+          const vIds = astArena.variantList(variants)
+          for (var vi: usize = 0; vi < vIds.len; vi++) {
+            const discr = astArena.variants.asSlice()[@cast<usize>(vIds[vi])].discr
+            const vDef = resMap.variantDefs.asSlice()[@cast<usize>(vIds[vi])]
+            if (discr == ast.NO_ID || !vDef.isValid()) { continue }
+            const errsBefore = diags.errorCount
+            const fnRes = try self.checkExprBodyAsFn(
+              astArena, vDef, discrTy, discr, true, resMap, tokens, sourceMap, interner, diags, out
+            )
+            var held = out.constInterp.takeDiscrErrors(vIds[vi])
+            if (fnRes.hasErrors || diags.errorCount != errsBefore) {
+              out.hasErrors = true
+              continue
+            }
+            for (var hi: usize = 0; hi < held.len(); hi++) {
+              const d = &held.asSlice()[hi]
+              _ = try diags.emitError(d.code, d.span, d.message.asBytes())
+              out.hasErrors = true
+            }
+          }
+        },
         .Fn { sig, body, .. } => {
           if (body != ast.NO_ID) {
             const fnRes = try self.checkFnBody(
@@ -3858,15 +4013,17 @@ impl TypeckEngine {
             _ = try self.recordConstEvalGenericRefs(&fnRes, out)
             var oldFn = try out.fnResults.insert(defId.index, fnRes)
             _ = &oldFn
+            const bodyFailed = fnResHasErrors(out, defId)
             _ = out.constInterp.defineConst(name, defId, ty, expectedTy, init, it.span)
+            var evalDiags = DiagBag.new(self._alloc)
             match out.constInterp.evalConstByName(
-              astArena, name, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, diags, it.span
+              astArena, name, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, &mut evalDiags, it.span
             ) {
               .Ok(cv) => {
                 var oldCv = try out.constValues.insert(defId.index, cv)
                 _ = &oldCv
               },
-              .Err(_) => { out.hasErrors = true },
+              .Err(e) => { _ = try deferConst(defId, false, e.kind, bodyFailed, &mut evalDiags, out, diags) },
             }
           }
         },
@@ -3886,14 +4043,16 @@ impl TypeckEngine {
             const cMut = (mutability == ast.Mutability.Mut) ? Mutability.Mut : Mutability.Not
             const explicitLink = try self.staticExplicitLinkName(astArena, it.attrs, name, tokens, interner)
             _ = out.constInterp.defineStatic(name, defId, cMut, ty, expectedTy, init, explicitLink.asBytes(), it.span)
+            const bodyFailed = fnResHasErrors(out, defId)
+            var evalDiags = DiagBag.new(self._alloc)
             match out.constInterp.evalStaticByName(
-              astArena, name, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, diags, it.span
+              astArena, name, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, &mut evalDiags, it.span
             ) {
               .Ok(allocId) => {
                 var oldAl = try out.staticAllocs.insert(defId.index, allocId)
                 _ = &oldAl
               },
-              .Err(_) => { out.hasErrors = true },
+              .Err(e) => { _ = try deferConst(defId, false, e.kind, bodyFailed, &mut evalDiags, out, diags) },
             }
           }
         },
@@ -4052,6 +4211,7 @@ impl TypeckEngine {
                     var oldCv = try out.constValues.insert(aiDef.index, cv)
                     _ = &oldCv
                   } else {
+                    _ = try deferConst(aiDef, true, ce.ConstEvalErrKind.Unsupported, fnResHasErrors(out, aiDef), &mut scratchDiag, out, diags)
                     // Evaluated again where it is used, to report its error there.
                     _ = try out.constInterp.registerGenericAssocConst(aiDef, ce.GenericAssocConst {
                       .init = init, .ty = expectedTy, .selfTy = implSelfTy,
@@ -9797,11 +9957,26 @@ impl TypeckEngine {
           astArena, body, expectedTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         )
         ctx.inConstCtx = savedConst
-        if let .Ok(cv) = out.constInterp.evalExprWithTy(
-          astArena, body, resTy, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, diags
+        var evalDiags = DiagBag.new(self._alloc)
+        match out.constInterp.evalExprWithTy(
+          astArena, body, resTy, tokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, &mut evalDiags
         ) {
-          var oldCv = try fnRes.constEvalResults.insert(exprId, cv)
-          _ = &oldCv
+          .Ok(cv) => {
+            var oldCv = try fnRes.constEvalResults.insert(exprId, cv)
+            _ = &oldCv
+          },
+          .Err(e) => {
+            if (e.kind == ce.ConstEvalErrKind.NonConstCall) {
+              _ = try diags.emitError(DiagCode.NonConstFnCall, e.span, e.message.asBytes())
+            }
+            // Evaluated from its MIR for each instance of the function.
+            const defId = self.allocClosureDefId()
+            _ = try out.traitEnv.registerParamEnvForDef(defId, ctx.paramEnvId)
+            var ga = Vec<GenericArg>.new(self._alloc)
+            _ = try self.pushEnclosingGenericArgs(out, ctx, interner.wk.kwSelfUpper, &mut ga)
+            const args = try out.types.internGenericArgs(ga.asSlice())
+            _ = try fnRes.constBlocks.insert(exprId, ConstBlockInfo { .defId = defId, .args = args })
+          },
         }
       },
       .AsyncBlock { capture, body } => {
@@ -15742,6 +15917,29 @@ fn externCtfeDeferrable(rv: &res.Resolver, astArena: &ast.AstArena) -> bool {
     if let .Const { .. } = gps[i].kind { return false }
   }
   return true
+}
+
+impl CrateTypeckResult {
+  /// Interns `&T` and `&mut T` for the types of the crate's expressions: MIR building borrows
+  /// them for calls, method receivers and statics, but cannot intern types itself.
+  pub fn internBorrowTypes(self: &mut Self) -> Result<bool, AllocError> {
+    var seen = try Vec<u8>.zeroed(self._alloc, self.types.len())
+    const seenS = seen.asMutSlice()
+    const frs = &self.fnResults
+    for (var fi: usize = 0; fi < frs.slotCount(); fi++) {
+      if (!frs.slotOccupied(fi)) { continue }
+      const ets = &frs.slotVal(fi).exprTypes
+      for (var i: usize = 0; i < ets.slotCount(); i++) {
+        if (!ets.slotOccupied(i)) { continue }
+        const t = *ets.slotVal(i)
+        if (t == NO_TY || @cast<usize>(t) >= seenS.len || seenS[@cast<usize>(t)] != 0u8) { continue }
+        seenS[@cast<usize>(t)] = 1u8
+        _ = try self.types.mkRef(REGION_ERASED, t, Mutability.Not)
+        _ = try self.types.mkRef(REGION_ERASED, t, Mutability.Mut)
+      }
+    }
+    return .Ok(true)
+  }
 }
 
 /// Registers the external crates' const items with the evaluator when typechecking skipped them

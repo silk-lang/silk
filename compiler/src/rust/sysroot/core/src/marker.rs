@@ -39,7 +39,7 @@ mod imp {
     /// Trait implemented by enum types to identify their discriminant type.
     #[lang = "discriminant_kind"]
     pub trait DiscriminantKind {
-        type Discriminant: Clone + Copy + Eq + PartialEq + Hash;
+        type Discriminant: Clone + Copy + crate::fmt::Debug + Eq + PartialEq + Hash + Send + Sync + Unpin;
     }
 
     /// Trait representing pointer metadata for dynamically sized types.

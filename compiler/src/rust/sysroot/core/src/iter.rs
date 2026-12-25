@@ -15,6 +15,9 @@ pub trait Step: Clone + PartialOrd + Sized {
     fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>);
     fn forward_checked(start: Self, count: usize) -> Option<Self>;
     fn backward_checked(start: Self, count: usize) -> Option<Self>;
+    fn forward(start: Self, count: usize) -> Self {
+        Step::forward_checked(start, count).expect("overflow in `Step::forward`")
+    }
 }
 
 macro_rules! impl_step_uint {
@@ -33,6 +36,16 @@ macro_rules! impl_step_uint {
                     } else {
                         (0, Some(0))
                     }
+                }
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+                #[allow(arithmetic_overflow)]
+                #[inline]
+                fn forward(start: Self, count: usize) -> Self {
+                    // Panics where overflow is checked.
+                    if Self::forward_checked(start, count).is_none() {
+                        let _ = <$t>::MAX + 1;
+                    }
+                    start.wrapping_add(count as Self)
                 }
                 #[inline]
                 fn forward_checked(start: Self, count: usize) -> Option<Self> {
@@ -71,6 +84,16 @@ macro_rules! impl_step_int {
                     } else {
                         (0, Some(0))
                     }
+                }
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
+                #[allow(arithmetic_overflow)]
+                #[inline]
+                fn forward(start: Self, count: usize) -> Self {
+                    // Panics where overflow is checked.
+                    if Self::forward_checked(start, count).is_none() {
+                        let _ = <$t>::MAX + 1;
+                    }
+                    start.wrapping_add(count as Self)
                 }
                 #[inline]
                 fn forward_checked(start: Self, count: usize) -> Option<Self> {
@@ -163,6 +186,7 @@ pub trait Iterator {
         (0, None)
     }
 
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn count(self) -> usize
     where
@@ -575,6 +599,7 @@ pub trait Iterator {
         None
     }
 
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn position<P>(&mut self, mut predicate: P) -> Option<usize>
     where
@@ -1046,24 +1071,28 @@ macro_rules! impl_sum_product_int {
     ($($t:ty),*) => {
         $(
             impl Sum for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn sum<I: Iterator<Item = $t>>(iter: I) -> Self {
                     iter.fold(0, |a, b| a + b)
                 }
             }
             impl<'a> Sum<&'a $t> for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn sum<I: Iterator<Item = &'a $t>>(iter: I) -> Self {
                     iter.fold(0, |a, &b| a + b)
                 }
             }
             impl Product for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn product<I: Iterator<Item = $t>>(iter: I) -> Self {
                     iter.fold(1, |a, b| a * b)
                 }
             }
             impl<'a> Product<&'a $t> for $t {
+                #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)]
                 #[inline]
                 fn product<I: Iterator<Item = &'a $t>>(iter: I) -> Self {
                     iter.fold(1, |a, &b| a * b)
@@ -1263,12 +1292,14 @@ impl<A: Step> Iterator for RangeFrom<A> {
     type Item = A;
     #[inline]
     fn next(&mut self) -> Option<A> {
-        let n = match A::forward_checked(self.start.clone(), 1) {
-            Some(n) => n,
-            None => return None,
-        };
-        let cur = mem::replace(&mut self.start, n);
-        Some(cur)
+        let n = A::forward(self.start.clone(), 1);
+        Some(mem::replace(&mut self.start, n))
+    }
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let plus_n = A::forward(self.start.clone(), n);
+        self.start = A::forward(plus_n.clone(), 1);
+        Some(plus_n)
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1572,6 +1603,7 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     #[inline]
     fn next(&mut self) -> Option<(usize, I::Item)> {
         let a = match self.iter.next() {
