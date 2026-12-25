@@ -843,6 +843,12 @@ pub struct IntoIter<T> {
 unsafe impl<T: Send> Send for IntoIter<T> {}
 unsafe impl<T: Sync> Sync for IntoIter<T> {}
 
+impl<T> Default for IntoIter<T> {
+    fn default() -> Self {
+        Vec::new().into_iter()
+    }
+}
+
 impl<T> IntoIter<T> {
     #[inline]
     pub fn as_slice(&self) -> &[T] {
