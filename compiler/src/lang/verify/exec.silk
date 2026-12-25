@@ -16,7 +16,7 @@ import backend.ssa_function {
 }
 import lang.verify.arithmetic as Arithmetic
 import lang.verify.memory {
-  CONSTANT, GLOBAL, LOCAL, LOOP, Memory, NUMBER, OUTSIDE, Place, RegionKind, Source, Table, Target, WHOLE, WILD
+  CONSTANT, GIVEN_UP, GLOBAL, LOCAL, LOOP, Memory, NUMBER, OUTSIDE, Place, RegionKind, Source, Table, Target, WHOLE, WILD
 }
 import lang.verify.path { DEAD, Paths, START }
 import lang.verify.plan { Plan }
@@ -41,7 +41,7 @@ pub enum Check : u8 {
 
 /// Why something is unsupported.
 pub enum Reason : u8 {
-  None, Vector, Assembly, Atomic, Stack, Jump, Platform, WideNumber, Recursion, Depth, Steps, Loop, LoopShape, Contract,
+  None, Vector, Assembly, Atomic, Stack, Jump, Platform, WideNumber, Recursion, Depth, Steps, Loop, LoopShape, Contract, Type, Recast,
   // What a contract itself must not do.
   Impure, Changing, Ambient, OpaqueInContract, SelfCall,
 }
@@ -168,6 +168,9 @@ const MOST_DEPTH: usize = 96
 const MOST_CONCRETE_DEPTH: usize = 128
 const MOST_STEPS: u64 = 500000
 const MOST_TERMS: u32 = 1000000
+// Reads go through this many links of memory, and paths that meet are joined through this many regions, in
+// about the time of a step.
+const LINKS: u64 = 64
 // How many turns a loop without an invariant gets when each may be the last, and when a number says that
 // it is not but the turn still adds conditions. All further turns are run as one that knows nothing of
 // what earlier ones changed, as if the invariant were `true`.
@@ -183,6 +186,8 @@ const MOST_ROUNDS: u32 = 24
 const FIRST_ADDRESS: u64 = 4096
 // How deep to look for null in an address.
 const FEW_PARTS: u32 = 6
+// How many choices of a value to go through for what its type says.
+const MOST_CHOICES: u32 = 64
 const MOST_LANES: usize = 4
 const MANY_ARRIVALS: u32 = 12
 // How many bytes `memcmp` compares one by one, and on numbers.
@@ -276,7 +281,8 @@ pub owned struct Executor<'a> {
   // Values of operations that have no exact model, by what they were computed from.
   guesses: Table,
   query: Vec<u32>,
-  steps: u64,
+  /// What the current run has cost so far, see `MOST_STEPS`.
+  pub steps: u64,
   // For the contract of an interface method, the method that is to keep it.
   _method: u32,
 }
@@ -308,39 +314,71 @@ fn holdsOf(class: u32) -> u8 { return @cast<u8>(class) & (WILD | NUMBER) }
 
 fn emptyHeads(a: AllocRef) -> Vec<u32> { return Vec<u32>.new(a) }
 
-// The value of the only store to `offset` bytes past the slot address `address`, when no other code
-// can write there, or none.
-fn onlyStore(f: &SsaFunction, address: u64, offset: u64) -> u64 {
-  if (f.valueRef(address).definition != .InstResult) { return none() }
-  const wanted = match f.instructionRef(f.valueRef(address).owner).operation { .SlotAddress { slot } => slot, _ => { return none() } }
-  var stored = none()
-  for (var b = 0usize; b < f.blockCount(); b++) {
-    const instructions = f.block(b).instructions.asSlice()
-    for (var i = 0usize; i < instructions.len; i++) {
-      const instruction = f.instructionRef(instructions[i])
-      const operands = f.operandsOfInst(instruction)
-      for (var o = 0usize; o < operands.len; o++) {
-        if (f.valueRef(operands[o]).definition != .InstResult) { continue }
-        const isSlot = match f.instructionRef(f.valueRef(operands[o]).owner).operation {
-          .SlotAddress { slot } => slot == wanted,
-          _ => false,
-        }
-        if (!isSlot) { continue }
-        match instruction.operation {
-          .Load { .. } => {},
-          .Store { offset: low, .. } => {
-            if (o != 1) { return none() }
-            const size = f.kindOf(operands[0]).storeSize()
-            if (low + size <= offset || offset + 8 <= low) { continue }
-            if (low != offset || size != 8 || stored != none()) { return none() }
-            stored = operands[0]
-          },
-          _ => { return none() },
+// What a function stores to one of its slots, as a list.
+struct SlotStore {
+  offset: u64,
+  size: u64,
+  value: u64,
+  next: u32,
+}
+
+// The stores of a function to its slots, by slot.
+owned struct SlotStores {
+  // The last one, `NONE`, or `SHARED` when other code can write there.
+  last: Vec<u32>,
+  stores: Vec<SlotStore>,
+}
+const SHARED: u32 = NONE - 1
+
+fn slotAt(f: &SsaFunction, address: u64) -> u32 {
+  if (f.valueRef(address).definition != .InstResult) { return NONE }
+  return match f.instructionRef(f.valueRef(address).owner).operation { .SlotAddress { slot } => @cast<u32>(slot), _ => NONE }
+}
+
+impl SlotStores {
+  fn of(a: AllocRef, f: &SsaFunction) -> Result<SlotStores, AllocError> {
+    var all = SlotStores { .last = Vec<u32>.new(a), .stores = Vec<SlotStore>.new(a) }
+    try all.last.pushRepeated(NONE, f.slotCount())
+    for (var b = 0usize; b < f.blockCount(); b++) {
+      const instructions = f.block(b).instructions.asSlice()
+      for (var i = 0usize; i < instructions.len; i++) {
+        const instruction = f.instructionRef(instructions[i])
+        const operands = f.operandsOfInst(instruction)
+        for (var o = 0usize; o < operands.len; o++) {
+          const slot = slotAt(f, operands[o])
+          if (slot == NONE || *all.last.at(slot) == SHARED) { continue }
+          match instruction.operation {
+            .Load { .. } => {},
+            .Store { offset, .. } => {
+              if (o == 1) {
+                try all.stores.push(SlotStore {
+                  .offset = offset, .size = f.kindOf(operands[0]).storeSize(), .value = operands[0], .next = *all.last.at(slot)
+                })
+              }
+              all.last.asMutSlice()[slot] = o == 1 ? @cast<u32>(all.stores.len() - 1) : SHARED
+            },
+            _ => { all.last.asMutSlice()[slot] = SHARED },
+          }
         }
       }
     }
+    return .Ok(all)
   }
-  return stored
+
+  // The value of the only store to `offset` bytes past the slot address `address`, when no other code
+  // can write there, or none.
+  fn only(self: &Self, f: &SsaFunction, address: u64, offset: u64) -> u64 {
+    const slot = slotAt(f, address)
+    if (slot == NONE || *self.last.at(slot) == SHARED) { return none() }
+    var stored = none()
+    for (var at = *self.last.at(slot); at != NONE; at = self.stores.at(at).next) {
+      const store = self.stores.at(at)
+      if (store.offset + store.size <= offset || offset + 8 <= store.offset) { continue }
+      if (store.offset != offset || store.size != 8 || stored != none()) { return none() }
+      stored = store.value
+    }
+    return stored
+  }
 }
 
 impl<'a> Executor<'a> {
@@ -449,6 +487,8 @@ impl<'a> Executor<'a> {
   /// Whether something can be on `path` when `extra` holds as well.
   pub fn ask(self: &mut Self, path: u32, extra: u32) -> Result<Answer, AllocError> {
     if (path == DEAD || extra == FALSE) { return .Ok(.Unsat) }
+    // Without an answer to come, even collecting the question takes too long.
+    if (self.solver.isExhausted()) { return .Ok(.Unknown) }
     self.query.clear()
     if (extra != TRUE) { try self.query.push(extra) }
     var at = path
@@ -1166,6 +1206,7 @@ impl<'a> Executor<'a> {
       }
     }
     const cells = self.cells.len()
+    self.steps += cells / LINKS
     for (var i = 0usize; i < cells; i++) {
       // One of them may be from before a region was made.
       if (i == self.pool.at(x.heads).len()) { try self.pool.asMutSlice()[x.heads].push(NONE) }
@@ -1248,7 +1289,9 @@ impl<'a> Executor<'a> {
     }
     if (marker != NONE) { self.pure-- }
     if (self.path == DEAD) { return .Ok(false) }
-    self.steps += instructions.len + 1
+    // A read that gave up made a value up, so this run has to end as if it had taken too long.
+    self.steps = self.memory.looks >= GIVEN_UP ? MOST_STEPS + 1 : self.steps + instructions.len + 1 + self.memory.looks / LINKS
+    self.memory.looks = self.memory.looks >= GIVEN_UP ? 0 : self.memory.looks % LINKS
     if (self.steps > MOST_STEPS || self.memory.terms.count() > MOST_TERMS) { return self.give(.Steps, NONE, block.place) }
     const edges = block.edges.asSlice()
     match block.exit {
@@ -1415,15 +1458,16 @@ impl<'a> Executor<'a> {
   }
 
   // Whether each part of `condition` depends on something unknown that is no older than `fresh`, such as
-  // what a call of this turn gave back. Then more turns teach nothing.
-  fn isUnforeseen(self: &Self, condition: u32, fresh: u32) -> bool {
-    if (condition == NONE || condition < fresh) { return false }
+  // what a call of this turn gave back. Then more turns teach nothing. After `room` parts it does not.
+  fn isUnforeseen(self: &Self, condition: u32, fresh: u32, room: &mut u32) -> bool {
+    if (condition == NONE || condition < fresh || *room == 0) { return false }
+    *room -= 1
     const n = self.memory.terms.node(condition)
     if (n.op == .Variable) { return self.memory.originOf(condition).source == .Opaque }
     const arity = arityOf(n.op)
-    const isFirst = arity > 0 && self.isUnforeseen(n.a, fresh)
-    if (n.op == .And && n.width == 1) { return isFirst && self.isUnforeseen(n.b, fresh) }
-    return isFirst || (arity > 1 && self.isUnforeseen(n.b, fresh)) || (arity > 2 && self.isUnforeseen(n.c, fresh))
+    const isFirst = arity > 0 && self.isUnforeseen(n.a, fresh, room)
+    if (n.op == .And && n.width == 1) { return isFirst && self.isUnforeseen(n.b, fresh, room) }
+    return isFirst || (arity > 1 && self.isUnforeseen(n.b, fresh, room)) || (arity > 2 && self.isUnforeseen(n.c, fresh, room))
   }
 
   // Runs one turn after the other for as long as there can be another.
@@ -1460,7 +1504,8 @@ impl<'a> Executor<'a> {
       conditions[1] = conditions[2]
       conditions[2] = self.stay
       const isTime = !self.isCounted && (unsure == FEW_TURNS || unsure == MANY_TURNS)
-      var isHopeless = unsure > MOST_TURNS || (isTime && (self.isUnforeseen(self.stay, fresh) || try self.isEndless(conditions[..], unsure)))
+      var room = MOST_CONTINUED
+      var isHopeless = unsure > MOST_TURNS || (isTime && (self.isUnforeseen(self.stay, fresh, &mut room) || try self.isEndless(conditions[..], unsure)))
       if (!isHopeless) {
         const answer = try self.ask(next, TRUE)
         if (answer == .Unsat) { self.path = DEAD }
@@ -2133,14 +2178,15 @@ impl<'a> Executor<'a> {
     self.summaries.asMutSlice()[function] = Summary { .isDone = true, .other = true, .casts = false, .arguments = 0 }
     const f = self.program.function(function)
     var summary = Summary { .isDone = true, .other = false, .casts = false, .arguments = 0 }
+    const stores = try SlotStores.of(self.cells.allocator(), f)
     for (var b = 0usize; b < f.blockCount(); b++) {
       const instructions = f.block(b).instructions.asSlice()
       for (var i = 0usize; i < instructions.len && !summary.other; i++) {
         const instruction = f.instructionRef(instructions[i])
         const operands = f.operandsOfInst(instruction)
         match instruction.operation {
-          .Store { .. } => { self.addWrite(f, function, operands[1], &mut summary) },
-          .CopyBytes { .. } | .Fill { .. } | .CopyCounted | .CopyLong | .FillCounted => { self.addWrite(f, function, operands[0], &mut summary) },
+          .Store { .. } => { self.addWrite(f, function, &stores, operands[1], &mut summary) },
+          .CopyBytes { .. } | .Fill { .. } | .CopyCounted | .CopyLong | .FillCounted => { self.addWrite(f, function, &stores, operands[0], &mut summary) },
           .Call { symbol, .. } => {
             const what = self.program.entity(self.program.link(function, symbol))
             if (what.function != NONE) {
@@ -2149,10 +2195,10 @@ impl<'a> Executor<'a> {
               if (inner.other) { summary.other = true }
               if (inner.casts) { summary.casts = true }
               for (var o = 0usize; o < operands.len && o < 64; o++) {
-                if (((inner.arguments >> o) & 1) != 0) { self.addWrite(f, function, operands[o], &mut summary) }
+                if (((inner.arguments >> o) & 1) != 0) { self.addWrite(f, function, &stores, operands[o], &mut summary) }
               }
             } else if (what.role == .CopiesBytes || what.role == .FillsBytes) {
-              self.addWrite(f, function, operands[0], &mut summary)
+              self.addWrite(f, function, &stores, operands[0], &mut summary)
             } else if (what.role == .Ordinary || what.role == .DropGlue) {
               summary.other = true
             }
@@ -2171,7 +2217,7 @@ impl<'a> Executor<'a> {
     return .Ok(summary)
   }
 
-  fn addWrite(self: &Self, f: &SsaFunction, function: u32, address: u64, summary: &mut Summary) {
+  fn addWrite(self: &Self, f: &SsaFunction, function: u32, stores: &SlotStores, address: u64, summary: &mut Summary) {
     var at = address
     for (var steps = 0u32; steps < 64; steps++) {
       const made = *f.valueRef(at)
@@ -2194,7 +2240,7 @@ impl<'a> Executor<'a> {
             .SlotAddress { .. } => { return },
             .Offset { .. } | .Index { .. } => { at = f.operandsOfInst(maker)[0] },
             .Load { offset, .. } => {
-              const stored = onlyStore(f, f.operandsOfInst(maker)[0], offset)
+              const stored = stores.only(f, f.operandsOfInst(maker)[0], offset)
               if (stored == none()) {
                 summary.other = true
                 return
@@ -2244,6 +2290,11 @@ impl<'a> Executor<'a> {
         const isLess = try self.memory.terms.ult(first, before)
         return self.demand(.Decreases, place, isLess)
       },
+      .Unsigned | .Signed => {
+        const bits = try self.valueOf(frame, operands[1])
+        return self.respect(first, @cast<u32>(self.memory.terms.constLow(bits)), role == .Signed, place)
+      },
+      .Recast => { return self.give(.Recast, NONE, place) },
       _ => {},
     }
     const flag = try Arithmetic.isSet(&mut self.memory.terms, first)
@@ -2277,19 +2328,24 @@ impl<'a> Executor<'a> {
     return self.memory.isConcrete ? .Ok(true) : self.assume(flag)
   }
 
+  // Whether `t` is a number of `bits` bits, extended to its width.
+  fn fits(self: &mut Self, t: u32, bits: u32, isSigned: bool) -> Result<u32, AllocError> {
+    const width = self.memory.terms.widthOf(t)
+    if (bits >= width) { return .Ok(TRUE) }
+    if (!isSigned) {
+      const most = try self.memory.terms.wide(width, (1u128 << bits) - 1)
+      return self.memory.terms.ule(t, most)
+    }
+    const low = try self.memory.terms.extract(t, 0, bits)
+    const whole = try self.memory.terms.sext(low, width)
+    return self.memory.terms.eq(t, whole)
+  }
+
   // What the type of a leaf says about its value.
   fn typeFact(self: &mut Self, leaf: &Leaf, value: u32, element: u64) -> Result<u32, AllocError> {
     const width = leaf.bytes * 8
-    if ((leaf.kind == 'u' || leaf.kind == 's') && leaf.count < width) {
-      // An integer of an odd width is extended to its bytes.
-      const low = try self.memory.terms.extract(value, 0, @cast<u32>(leaf.count))
-      const whole = leaf.kind == 'u' ? try self.memory.terms.zext(low, width) : try self.memory.terms.sext(low, width)
-      return self.memory.terms.eq(value, whole)
-    }
-    if (leaf.kind == 'b') {
-      const one = try self.memory.terms.constant(width, 1, 0)
-      return self.memory.terms.ule(value, one)
-    }
+    if (leaf.kind == 'u' || leaf.kind == 's') { return self.fits(value, @cast<u32>(leaf.count), leaf.kind == 's') }
+    if (leaf.kind == 'b') { return self.fits(value, 1, false) }
     if (leaf.kind == 't') {
       if (width < 64 && leaf.count >> width != 0) { return .Ok(TRUE) }
       const count = try self.memory.terms.constant(width, leaf.count, 0)
@@ -2496,20 +2552,46 @@ impl<'a> Executor<'a> {
     return .Ok(try self.isTraceable(n.b, depth - 1) && try self.isTraceable(n.c, depth - 1))
   }
 
-  // That the byte `t` is 0 or 1 where it is computed, or where it is not known when not `isComputed`.
-  fn isFlag(self: &mut Self, t: u32, isComputed: bool, depth: u32) -> Result<u32, AllocError> {
+  // Whether nothing but bytes that the proof does not know is in `t`.
+  fn isGiven(self: &Self, t: u32) -> bool {
     const n = self.memory.terms.node(t)
-    if (n.op == .Ite && depth != 0) {
-      const then = try self.isFlag(n.b, isComputed, depth - 1)
-      const other = try self.isFlag(n.c, isComputed, depth - 1)
+    if (n.op == .Extract) { return self.isGiven(n.a) }
+    if (n.op == .Concat) { return self.isGiven(n.a) && self.isGiven(n.b) }
+    if (n.op != .Variable) { return false }
+    const source = self.memory.originOf(t).source
+    return source == .Entry || source == .Opaque
+  }
+
+  // That `t` fits `bits` bits in the cases where it is given, or where it is computed. After `room` choices
+  // the rest counts as computed.
+  fn fitsWhen(self: &mut Self, isGiven: bool, t: u32, bits: u32, isSigned: bool, room: &mut u32) -> Result<u32, AllocError> {
+    const n = self.memory.terms.node(t)
+    if (n.op == .Ite && *room != 0) {
+      *room -= 1
+      const then = try self.fitsWhen(isGiven, n.b, bits, isSigned, room)
+      const other = try self.fitsWhen(isGiven, n.c, bits, isSigned, room)
       return self.memory.terms.ite(n.a, then, other)
     }
-    const from = n.op == .Extract ? n.a : t
-    const source: Source = self.memory.terms.isVariable(from) ? self.memory.originOf(from).source : .Input
-    const isKnown = source != .Entry && source != .Opaque
-    if (isKnown != isComputed) { return .Ok(TRUE) }
-    const one = try self.memory.terms.constant(8, 1, 0)
-    return self.memory.terms.ule(t, one)
+    return self.isGiven(t) == isGiven ? self.fits(t, bits, isSigned) : .Ok(TRUE)
+  }
+
+  // Says that `value` was read, or given back by a call, as a number of `bits` bits. Memory and code that the
+  // proof does not know respect their types. What the program put there has to: `unsafe` code can break that.
+  // It can also read unknown bytes as another type, but then it vouches for them as it does for a pointer.
+  fn respect(self: &mut Self, value: u32, bits: u32, isSigned: bool, place: u64) -> Result<bool, AllocError> {
+    var room = MOST_CHOICES
+    const given = try self.fitsWhen(true, value, bits, isSigned, &mut room)
+    try self.assume(given)
+    room = MOST_CHOICES
+    const computed = try self.fitsWhen(false, value, bits, isSigned, &mut room)
+    return self.quiet != 0 ? .Ok(true) : self.oblige(.Unsupported, .Type, NONE, place, computed)
+  }
+
+  // Says that the result of `instruction` is 0 or 1 if it is a `bool`.
+  fn respectFlag(self: &mut Self, frame: &Frame, instruction: &Instruction) -> Result<bool, AllocError> {
+    if (!instruction.boolean || self.path == DEAD || instruction.kind.bits != 8) { return .Ok(true) }
+    const value = try self.valueOf(frame, instruction.result)
+    return self.respect(value, 1, false, instruction.place)
   }
 
   // The address that the program takes from the number or the bytes `t`.
@@ -2546,8 +2628,14 @@ impl<'a> Executor<'a> {
     const operands = f.operandsOfInst(instruction)
     const place = instruction.place
     match instruction.operation {
-      .Call { symbol, .. } => { return self.call(frame, instruction, self.program.link(frame.function, symbol)) },
-      .CallIndirect { .. } => { return self.callIndirect(frame, f, instruction) },
+      .Call { symbol, .. } => {
+        try self.call(frame, instruction, self.program.link(frame.function, symbol))
+        return self.respectFlag(frame, instruction)
+      },
+      .CallIndirect { .. } => {
+        try self.callIndirect(frame, f, instruction)
+        return self.respectFlag(frame, instruction)
+      },
       .SlotAddress { slot } => {
         var region = *self.values.at(frame.slots + slot)
         if (region == NONE) {
@@ -2621,13 +2709,8 @@ impl<'a> Executor<'a> {
         const found = try self.load(address, @cast<u32>(instruction.kind.storeSize()), place)
         value = try Arithmetic.resize(&mut self.memory.terms, found, width)
         if (instruction.kind.form == .Address) { value = try self.asAddress(value) }
-        if (instruction.boolean && width == 8) {
-          // Memory that the proof does not know respects its types. What the program put there has to.
-          const isGiven = try self.isFlag(value, false, FEW_PARTS)
-          try self.assume(isGiven)
-          const isOwn = try self.isFlag(value, true, FEW_PARTS)
-          if (self.quiet == 0) { try self.oblige(.Unsupported, .None, NONE, place, isOwn) }
-        }
+        self.setValue(frame, instruction.result, value)
+        return self.respectFlag(frame, instruction)
       },
       .Store { offset, .. } => {
         const size = @cast<u32>(f.kindOf(operands[0]).storeSize())

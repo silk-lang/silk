@@ -157,7 +157,7 @@ A `requires` that no input satisfies would make every `ensures` true. That is re
 
 A proof is about the program as the compiler lowers it, before optimization. It relies on the compiler and on the following. If one of these is wrong, so is the proof.
 
-- **Raw pointers are valid.** `unsafe` says so, and dangling pointers or an index past the end of raw memory are not found. Two raw pointers may point to the same place. A pointer that the program compares with null must not be null where it is used.
+- **Raw pointers are valid.** They point at values of the type that they are read as. `unsafe` says so, and dangling pointers, an index past the end of raw memory or a `u8` from outside that is read as a `bool` are not found. Two raw pointers may point to the same place. A pointer that the program compares with null must not be null where it is used.
 - **References obey the borrow checker.** An exclusive reference points at memory that no other parameter and no unknown code can reach. A raw pointer stored in that memory is taken to point elsewhere, not back into it. `unsafe` code that breaks this breaks the proof.
 - **Unknown code returns and respects its types.** This covers `extern` functions, C headers, and function pointers and interface methods whose code is not known. Such a call can give back any value and change any memory it can reach. An allocator call is one of them, so an allocation may fail in every proof.
 - **There is one thread and enough stack.** Atomic values count as unknown.
@@ -167,6 +167,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - the values of floats
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
+- casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
 A plain `enum`, one without payloads, may hold any value of its integer type. A contract about its number can fail with a value that has no name.
@@ -309,7 +310,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 
 `--root`, `--stdlib`, `--cfg` and `--cache-dir` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. A proof holds for one target platform, because the size and layout of types depend on it. In a project, `--target <name>` selects a target from `tasks.silk`, and its `targetTriple` applies. With a file, `--target <triple>` names the platform. Without it that is the host.
 
-The budget counts work, not time, so a slow machine decides the same contracts as a fast one.
+The budget counts work, not time, so a slow machine decides the same contracts as a fast one. What comes before the solver is bounded in the same way: a contract whose code takes too many steps to follow is `unknown` because "there are too many paths", which a larger budget does not change. Each of these limits is reported once for a contract, with the number of other checks that it leaves open.
 
 ## Caching
 
