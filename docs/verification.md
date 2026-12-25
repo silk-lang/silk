@@ -43,7 +43,7 @@ Clauses follow the header. There can be several of a kind, but only one `decreas
 
 ### Results and old values
 
-`old(e)` in an `ensures` is the value of `e` on entry. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum.
+`old(e)` in an `ensures` is the value of `e` on entry. A variant pattern covers one outcome of a `Result`, an `Option` or another tagged enum. A variant with named fields needs a `match` in the condition: `ensures { match &result { .Box { w } => *w == 3, _ => true } }`.
 
 ```silk
 enum ParseError { Empty, NotADigit }
