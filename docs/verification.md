@@ -39,7 +39,7 @@ In a project, run `silk verify` without a file. The examples below print paths a
 | `invariant { condition }` | `while`, `for` | Holds before the first turn and after every turn |
 | `decreases { integer }` | `while`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
 
-Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
+Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
 
 ### Results and old values
 
@@ -269,7 +269,7 @@ source.silk:18:1: error: `source.readTwice` relies on the contract of `source.So
 2 contracts: 1 conditional, 1 failed (1.8 ms)
 ```
 
-The default methods of an ambient interface have to keep its contracts as well. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported.
+The default methods of an ambient interface have to keep its contracts as well. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. A method can have a contract only if the interface works behind `dyn` and the receiver is `&Self` or `&mut Self`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported.
 
 ## Help a proof
 
