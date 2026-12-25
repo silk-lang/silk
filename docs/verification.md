@@ -205,7 +205,7 @@ calls.silk:10:3: error: cannot show that this `ensures` holds: too little is kno
 
 A run covers the contracts of the project. Contracts of the standard library that these proofs rely on are proved too, and counted separately. The rest of the library is left out. To verify a library module itself, name its file.
 
-The project is what its targets import. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file.
+The project is what its targets import. A run without `--target` goes through every target of `tasks.silk` and names each one. As for the members of a [workspace](workspaces.md), the exit status is then 0 only if it is 0 for all of them, else 1. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file.
 
 ### Generic functions
 
@@ -264,7 +264,7 @@ fn readTwice(source: &mut dyn Source, out: &mut [u8]) -> usize
 ```console
 $ silk verify source.silk
 source.silk:4:5: error: this `ensures` does not hold
-  in the contract of `source.Source.read` as implemented by `Broken.read`
+  in the contract of `source.Source.read` as implemented by `source.Broken.read`
   with out.len = 0, self.left = 1
 source.silk:18:1: error: `source.readTwice` relies on the contract of `source.Source.read`, which is not proved
 2 contracts: 1 conditional, 1 failed (1.8 ms)
@@ -308,7 +308,11 @@ The default methods of an ambient interface have to keep its contracts as well. 
 | `--no-cache` | Prove everything again |
 | `-j <n>` | Limit parallel work |
 
-`--root`, `--stdlib`, `--cfg` and `--cache-dir` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. A proof holds for one target platform, because the size and layout of types depend on it. In a project, `--target <name>` selects a target from `tasks.silk`, and its `targetTriple` applies. With a file, `--target <triple>` names the platform. Without it that is the host.
+`--root`, `--stdlib`, `--cfg`, `--cache-dir` and `-O` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. In a project, `--target <name>` selects one target of `tasks.silk`. With a file, `--target <triple>` names the platform, which is the host otherwise.
+
+A proof holds for the code that one configuration compiles: one platform, because the size and layout of types depend on it, one set of `--cfg` flags and one `-O` level, because `static if` can ask for `Build.cfg` and `Build.optLevel`. Verify a release with the `-O` it is built with. In a project all of these come from the target. `Build.isTest` is false in a proof, so code that only a test build has is not checked.
+
+C sources, objects and archives of a target are unknown code. If one of them defines a function of the C library such as `exit` or `memcpy`, that function is unknown too. Libraries that `-l` names are not looked into.
 
 The budget counts work, not time, so a slow machine decides the same contracts as a fast one. What comes before the solver is bounded in the same way: a contract whose code takes too many steps to follow is `unknown` because "there are too many paths", which a larger budget does not change. Each of these limits is reported once for a contract, with the number of other checks that it leaves open.
 
