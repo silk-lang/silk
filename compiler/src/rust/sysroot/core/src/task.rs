@@ -63,6 +63,16 @@ impl<T, E> Poll<Result<T, E>> {
 
 impl<T, E> Poll<Option<Result<T, E>>> {
     #[inline]
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Poll<Option<Result<T, U>>> {
+        match self {
+            Ready(Some(Ok(t))) => Ready(Some(Ok(t))),
+            Ready(Some(Err(e))) => Ready(Some(Err(f(e)))),
+            Ready(None) => Ready(None),
+            Pending => Pending,
+        }
+    }
+
+    #[inline]
     pub fn map_ok<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<Option<Result<U, E>>> {
         match self {
             Ready(Some(Ok(t))) => Ready(Some(Ok(f(t)))),
@@ -240,6 +250,12 @@ unsafe impl Sync for Waker {}
 
 impl Waker {
     #[inline]
+    #[rustc_promotable]
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Self {
+        Waker { waker: RawWaker { data, vtable } }
+    }
+
+    #[inline]
     pub const unsafe fn from_raw(waker: RawWaker) -> Waker {
         Waker { waker }
     }
@@ -338,3 +354,19 @@ impl fmt::Debug for Context<'_> {
         f.debug_struct("Context").field("waker", &self.waker).finish()
     }
 }
+
+/// The value of a poll that is ready. Returns from the function when it is pending.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __silk_ready {
+    ($e:expr) => {
+        match $e {
+            $crate::task::Poll::Ready(t) => t,
+            $crate::task::Poll::Pending => {
+                return $crate::task::Poll::Pending;
+            }
+        }
+    };
+}
+
+pub use crate::__silk_ready as ready;

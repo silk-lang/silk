@@ -266,7 +266,6 @@ fn decode_stat_buf(buf: &[u8; STAT_BUF_SIZE]) -> Metadata {
 /// Reads the metadata of `path`, or of the open file `fd` when it is empty.
 #[cfg(target_os = "linux")]
 fn read_metadata(fd: c_int, path: &CStr, follow: bool) -> Result<Metadata> {
-    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
     const AT_EMPTY_PATH: c_int = 0x1000;
     const STATX_BASIC_AND_BIRTH: u32 = 0xfff;
     let mut flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
@@ -344,6 +343,11 @@ fn read_metadata(fd: c_int, path: &CStr, follow: bool) -> Result<Metadata> {
 }
 
 /// The directory that relative paths start from.
+#[cfg(target_os = "linux")]
+const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+#[cfg(not(target_os = "linux"))]
+const AT_SYMLINK_NOFOLLOW: c_int = 0x20;
+
 #[cfg(target_os = "linux")]
 const AT_FDCWD: c_int = -100;
 #[cfg(target_os = "macos")]
@@ -1358,3 +1362,23 @@ const _: () = {
     let _ = core::mem::size_of::<IoSlice<'_>>();
     let _ = core::mem::size_of::<IoSliceMut<'_>>();
 };
+
+fn set_path_times(path: &Path, times: FileTimes, flags: c_int) -> Result<()> {
+    let path = cstr_from_path(path)?;
+    let raw = times.raw()?;
+    if unsafe { unix::utimensat(AT_FDCWD, path.as_ptr(), raw.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
+}
+
+/// Sets the times of what `path` leads to.
+pub fn set_times<P: AsRef<Path>>(path: P, times: FileTimes) -> Result<()> {
+    set_path_times(path.as_ref(), times, 0)
+}
+
+/// Sets the times of `path` itself, also when it is a symbolic link.
+pub fn set_times_nofollow<P: AsRef<Path>>(path: P, times: FileTimes) -> Result<()> {
+    set_path_times(path.as_ref(), times, AT_SYMLINK_NOFOLLOW)
+}

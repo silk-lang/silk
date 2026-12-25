@@ -650,3 +650,15 @@ impl<T, const N: usize> crate::convert::From<MaybeUninit<[T; N]>> for [MaybeUnin
         unsafe { transmute_copy(&array) }
     }
 }
+
+#[deprecated(since = "1.2.0", note = "use `align_of` instead")]
+#[inline]
+pub fn min_align_of<T>() -> usize {
+    align_of::<T>()
+}
+
+#[deprecated(since = "1.2.0", note = "use `align_of_val` instead")]
+#[inline]
+pub fn min_align_of_val<T: ?Sized>(val: &T) -> usize {
+    align_of_val(val)
+}

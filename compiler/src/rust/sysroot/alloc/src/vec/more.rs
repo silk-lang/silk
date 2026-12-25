@@ -178,3 +178,15 @@ impl<T, const N: usize> TryFrom<Vec<T>> for [T; N] {
         Ok(unsafe { ptr::read(vec.as_ptr() as *const [T; N]) })
     }
 }
+
+impl<T: Clone, const N: usize> From<&[T; N]> for Vec<T> {
+    fn from(array: &[T; N]) -> Self {
+        Self::from(array.as_slice())
+    }
+}
+
+impl<T: Clone, const N: usize> From<&mut [T; N]> for Vec<T> {
+    fn from(array: &mut [T; N]) -> Self {
+        Self::from(array.as_slice())
+    }
+}

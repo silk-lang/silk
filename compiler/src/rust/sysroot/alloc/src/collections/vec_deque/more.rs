@@ -174,3 +174,15 @@ impl<T: PartialEq<U>, U, const N: usize> PartialEq<&mut [U; N]> for VecDeque<T> 
         *self == other[..]
     }
 }
+
+impl<T> Default for super::Iter<'_, T> {
+    fn default() -> Self {
+        super::Iter { i1: Default::default(), i2: Default::default() }
+    }
+}
+
+impl<T> Default for super::IterMut<'_, T> {
+    fn default() -> Self {
+        super::IterMut { i1: Default::default(), i2: Default::default() }
+    }
+}

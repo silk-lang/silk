@@ -8,7 +8,7 @@ extern crate alloc as alloc_crate;
 
 #[allow(deprecated)]
 pub use core::{
-    any, array, ascii, cell, char, clone, cmp, convert, default, f32, f64, future,
+    any, array, cell, char, clone, cmp, convert, default, f32, f64, future,
     hint, i128, i16, i32, i64, i8, isize, iter, marker, mem, num, ops, option, primitive, ptr, range, result, u128,
     u16, u32, u64, u8, usize,
 };
@@ -28,6 +28,7 @@ pub use alloc_crate::{boxed, rc, string, vec};
 
 pub mod alloc;
 pub mod arch;
+pub mod ascii;
 pub mod backtrace;
 pub mod borrow {
     pub use alloc_crate::borrow::*;

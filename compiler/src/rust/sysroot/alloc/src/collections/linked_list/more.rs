@@ -92,3 +92,25 @@ impl<T> Default for IterMut<'_, T> {
         IterMut { head: ptr::null_mut(), tail: ptr::null_mut(), len: 0, marker: PhantomData }
     }
 }
+
+impl<T> Default for super::IntoIter<T> {
+    fn default() -> Self {
+        LinkedList::new().into_iter()
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for IterMut<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// The elements that the iterator has not given yet.
+        struct Rest<'a, T>(Iter<'a, T>);
+
+        impl<T: fmt::Debug> fmt::Debug for Rest<'_, T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.clone()).finish()
+            }
+        }
+
+        let rest = Iter { head: self.head, tail: self.tail, len: self.len, marker: PhantomData };
+        f.debug_tuple("IterMut").field(&Rest(rest)).field(&self.len).finish()
+    }
+}

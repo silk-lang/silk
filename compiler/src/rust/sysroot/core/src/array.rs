@@ -570,3 +570,53 @@ impl<T, const N: usize> crate::default::Default for IntoIter<T, N> {
         IntoIter { data: MaybeUninit::uninit_array(), alive_start: 0, alive_end: 0 }
     }
 }
+
+/// Replaces an identifier in a repetition.
+macro_rules! item_type {
+    ($name:ident) => {
+        T
+    };
+}
+
+macro_rules! from_tuples {
+    ($($len:literal: $($name:ident)*;)*) => {$(
+        impl<T> crate::convert::From<[T; $len]> for ($(item_type!($name),)*) {
+            #[inline]
+            fn from([$($name),*]: [T; $len]) -> Self {
+                ($($name,)*)
+            }
+        }
+
+        impl<T> crate::convert::From<($(item_type!($name),)*)> for [T; $len] {
+            #[inline]
+            fn from(($($name,)*): ($(item_type!($name),)*)) -> Self {
+                [$($name),*]
+            }
+        }
+    )*};
+}
+
+from_tuples! {
+    1: a;
+    2: a b;
+    3: a b c;
+    4: a b c d;
+    5: a b c d e;
+    6: a b c d e f;
+    7: a b c d e f g;
+    8: a b c d e f g h;
+    9: a b c d e f g h i;
+    10: a b c d e f g h i j;
+    11: a b c d e f g h i j k;
+    12: a b c d e f g h i j k l;
+}
+
+/// An array of `N` clones of `value`.
+#[inline]
+pub fn repeat<T: Clone, const N: usize>(value: T) -> [T; N] {
+    let mut rest = crate::iter::repeat_n(value, N);
+    from_fn(|_| match rest.next() {
+        Some(item) => item,
+        None => unreachable!(),
+    })
+}

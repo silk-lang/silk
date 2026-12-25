@@ -427,6 +427,14 @@ impl<T> [T] {
         Concat::concat(self)
     }
 
+    #[deprecated(since = "1.3.0", note = "renamed to join")]
+    pub fn connect<Separator>(&self, sep: Separator) -> <[T] as Join<Separator>>::Output
+    where
+        [T]: Join<Separator>,
+    {
+        Join::join(self, sep)
+    }
+
     #[inline]
     pub fn join<Separator>(&self, sep: Separator) -> <[T] as Join<Separator>>::Output
     where

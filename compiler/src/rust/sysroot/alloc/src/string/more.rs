@@ -148,8 +148,11 @@ macro_rules! text_eq {
     )*};
 }
 text_eq! {
+    String, str;
+    String, &'a str;
     Cow<'a, str>, str;
     Cow<'a, str>, &'b str;
+    Cow<'a, str>, String;
 }
 
 /// Iterator that takes the characters of a part, see `String::drain`.

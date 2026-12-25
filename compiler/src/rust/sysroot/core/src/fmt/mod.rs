@@ -2,6 +2,9 @@
 
 pub mod float;
 pub mod num;
+mod num_buffer;
+
+pub use num_buffer::NumBuffer;
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, PartialEq};
@@ -1482,13 +1485,13 @@ impl<T: ?Sized + Display> Display for &mut T {
         Display::fmt(&**self, f)
     }
 }
-impl<T: ?Sized + Pointer> Pointer for &T {
+impl<T: ?Sized> Pointer for &T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let ptr: *const T = *self;
         Pointer::fmt(&ptr, f)
     }
 }
-impl<T: ?Sized + Pointer> Pointer for &mut T {
+impl<T: ?Sized> Pointer for &mut T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let ptr: *const T = *self;
         Pointer::fmt(&ptr, f)

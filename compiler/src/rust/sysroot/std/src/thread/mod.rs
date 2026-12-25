@@ -408,6 +408,17 @@ impl Builder {
         unsafe { self.spawn_unchecked_(f, None) }
     }
 
+    /// Like `spawn`, for closures whose borrows the caller keeps alive until the thread ends.
+    pub unsafe fn spawn_unchecked<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T,
+        F: Send,
+        T: Send,
+    {
+        let (inner, thread) = unsafe { self.spawn_unchecked_raw(f, None) }?;
+        Ok(JoinHandle { inner: unsafe { core::mem::transmute(inner) }, thread })
+    }
+
     pub fn spawn_scoped<'scope, 'env, F, T>(
         self,
         scope: &'scope Scope<'scope, 'env>,

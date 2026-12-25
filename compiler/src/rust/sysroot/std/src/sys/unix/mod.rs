@@ -407,6 +407,7 @@ extern "C" {
     pub fn fchmod(fd: c_int, mode: u32) -> c_int;
     pub fn flock(fd: c_int, operation: c_int) -> c_int;
     pub fn futimens(fd: c_int, times: *const Timespec) -> c_int;
+    pub fn utimensat(dir: c_int, path: *const c_char, times: *const Timespec, flags: c_int) -> c_int;
     pub fn getpid() -> c_int;
     pub fn exit(status: c_int) -> !;
     pub fn _exit(status: c_int) -> !;
