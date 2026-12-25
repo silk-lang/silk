@@ -885,6 +885,11 @@ mod silk_prim_impls {
     impl Ord for char {
         #[inline]
         fn cmp(&self, other: &char) -> Ordering { (*self as u32).cmp(&(*other as u32)) }
+        #[inline]
+        fn clamp(self, min: char, max: char) -> char {
+            if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
+            if self < min { min } else if self > max { max } else { self }
+        }
     }
 
     impl char {
@@ -1063,6 +1068,11 @@ mod silk_prim_impls {
                         if *self < *other { Ordering::Less }
                         else if *self > *other { Ordering::Greater }
                         else { Ordering::Equal }
+                    }
+                    #[inline]
+                    fn clamp(self, min: $t, max: $t) -> $t {
+                        if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
+                        if self < min { min } else if self > max { max } else { self }
                     }
                 }
                 impl Add for $t { type Output = $t; #[cfg_attr(silk_rustc, track_caller, rustc_inherit_overflow_checks)] #[inline] fn add(self, rhs: $t) -> $t { self + rhs } }
@@ -1314,7 +1324,7 @@ mod silk_prim_impls {
                 #[inline] pub const fn min(self, other: Self) -> Self { if self < other { self } else { other } }
                 #[inline] pub const fn max(self, other: Self) -> Self { if self > other { self } else { other } }
                 #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
-                    if min > max { crate::panicking::panic("min > max"); }
+                    if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
                     if self < min { min } else if self > max { max } else { self }
                 }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn div_ceil(self, rhs: Self) -> Self {
@@ -1691,7 +1701,7 @@ mod silk_prim_impls {
                 #[inline] pub const fn min(self, other: Self) -> Self { if self < other { self } else { other } }
                 #[inline] pub const fn max(self, other: Self) -> Self { if self > other { self } else { other } }
                 #[inline] pub const fn clamp(self, min: Self, max: Self) -> Self {
-                    if min > max { crate::panicking::panic("min > max"); }
+                    if min > max { crate::panicking::clamp_failed(&min, &max, ""); }
                     if self < min { min } else if self > max { max } else { self }
                 }
                 #[cfg_attr(silk_rustc, track_caller)] #[inline] pub const fn strict_add(self, rhs: Self) -> Self {
@@ -2068,7 +2078,7 @@ mod silk_prim_impls {
         #[inline] pub const fn min(self, other: f32) -> f32 { if self.is_nan() { other } else if other.is_nan() { self } else if self < other { self } else { other } }
         #[inline] pub const fn max(self, other: f32) -> f32 { if self.is_nan() { other } else if other.is_nan() { self } else if self > other { self } else { other } }
         #[inline] pub const fn clamp(self, min: f32, max: f32) -> f32 {
-            if min > max { crate::panicking::panic("min > max"); }
+            if !(min <= max) { crate::panicking::clamp_failed(&min, &max, ", or either was NaN"); }
             if self < min { min } else if self > max { max } else { self }
         }
         #[inline] pub const fn total_cmp(&self, other: &f32) -> Ordering { f32_total_cmp(*self, *other) }
@@ -2183,7 +2193,7 @@ mod silk_prim_impls {
         #[inline] pub const fn min(self, other: f64) -> f64 { if self.is_nan() { other } else if other.is_nan() { self } else if self < other { self } else { other } }
         #[inline] pub const fn max(self, other: f64) -> f64 { if self.is_nan() { other } else if other.is_nan() { self } else if self > other { self } else { other } }
         #[inline] pub const fn clamp(self, min: f64, max: f64) -> f64 {
-            if min > max { crate::panicking::panic("min > max"); }
+            if !(min <= max) { crate::panicking::clamp_failed(&min, &max, ", or either was NaN"); }
             if self < min { min } else if self > max { max } else { self }
         }
         #[inline] pub const fn total_cmp(&self, other: &f64) -> Ordering { f64_total_cmp(*self, *other) }

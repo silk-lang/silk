@@ -207,9 +207,7 @@ mod imp {
         where
             Self: Sized,
         {
-            if min > max {
-                crate::panicking::panic("min > max");
-            }
+            assert!(min <= max);
             if self < min {
                 min
             } else if self > max {

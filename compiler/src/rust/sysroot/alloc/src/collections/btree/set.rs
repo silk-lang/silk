@@ -176,6 +176,7 @@ impl<T> BTreeSet<T> {
     {
         // The checks of the map, with the name of this type.
         match (range.start_bound(), range.end_bound()) {
+            _ if self.map.is_unused() => {}
             (Bound::Excluded(s), Bound::Excluded(e)) if s == e => {
                 panic!("range start and end are equal and excluded in BTreeSet")
             }

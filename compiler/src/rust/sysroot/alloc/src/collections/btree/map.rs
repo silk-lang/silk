@@ -920,6 +920,11 @@ impl<K, V> BTreeMap<K, V> {
         }
     }
 
+    /// Whether the map never had an entry, so that it has no nodes.
+    pub(super) fn is_unused(&self) -> bool {
+        self.root.is_none()
+    }
+
     fn compute_range_cursors<T: ?Sized, R>(
         &self,
         range: &R,
@@ -929,6 +934,10 @@ impl<K, V> BTreeMap<K, V> {
         T: Ord,
         R: RangeBounds<T>,
     {
+        // A map that never had an entry takes any range.
+        if self.is_unused() {
+            return (None, None);
+        }
         match (range.start_bound(), range.end_bound()) {
             (Bound::Included(s), Bound::Included(e)) if s > e => {
                 panic!("range start is greater than range end in BTreeMap");

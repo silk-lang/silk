@@ -155,6 +155,14 @@ pub fn panic_bounds_check(index: usize, len: usize) -> ! {
     panic_fmt(fmt::Arguments::new_v1(&pieces2, &args2))
 }
 
+/// The failure of `clamp` for the limits of a number or character; `more` is a second reason.
+#[cold]
+#[inline(never)]
+#[cfg_attr(silk_rustc, track_caller)]
+pub(crate) fn clamp_failed<T: fmt::Debug>(min: &T, max: &T, more: &str) -> ! {
+    panic!("min > max{more}. min = {min:?}, max = {max:?}")
+}
+
 /// Assertion failure entry point called by `assert_eq!` and `assert_ne!`.
 #[cold]
 #[inline(never)]

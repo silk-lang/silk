@@ -938,7 +938,7 @@ impl<T, F: FnOnce() -> T> LazyCell<T, F> {
         let state = unsafe { &mut *this.state.get() };
         match state {
             LazyState::Init(ref val) => return val,
-            LazyState::Poisoned => crate::panicking::panic("LazyCell has previously panicked"),
+            LazyState::Poisoned => crate::panicking::panic("LazyCell instance has previously been poisoned"),
             LazyState::Uninit(_) => {}
         }
         let f = match mem::replace(state, LazyState::Poisoned) {
