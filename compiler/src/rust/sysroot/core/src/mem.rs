@@ -14,12 +14,14 @@ use crate::ptr;
 
 /// Returns the size of a type in bytes.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn size_of<T>() -> usize {
     intrinsics::size_of::<T>()
 }
 
 /// Returns the ABI-required minimum alignment of a type in bytes.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn align_of<T>() -> usize {
     intrinsics::min_align_of::<T>()
 }

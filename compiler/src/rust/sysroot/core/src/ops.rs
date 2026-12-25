@@ -4,6 +4,7 @@
 mod lang_ops {
     use crate::clone::Clone;
     use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
+    use crate::default::Default;
     use crate::fmt;
     use crate::hash::{Hash, Hasher};
     use crate::marker::{Copy, Sized};
@@ -258,6 +259,22 @@ mod lang_ops {
         }
     }
 
+    impl Default for RangeFull {
+        #[inline]
+        fn default() -> Self {
+            RangeFull
+        }
+    }
+    impl<Idx: Default> Default for Range<Idx> {
+        #[inline]
+        fn default() -> Self {
+            Range {
+                start: Idx::default(),
+                end: Idx::default(),
+            }
+        }
+    }
+
     impl<Idx: Clone> Clone for Range<Idx> {
         #[inline]
         fn clone(&self) -> Self {
@@ -374,6 +391,7 @@ mod lang_ops {
 
     impl<Idx> RangeInclusive<Idx> {
         #[inline]
+        #[rustc_promotable]
         pub const fn new(start: Idx, end: Idx) -> Self {
             RangeInclusive {
                 start,
@@ -656,6 +674,30 @@ mod lang_ops {
         fn end_bound(&self) -> Bound<&T> {
             Bound::Included(&self.end)
         }
+    }
+
+    macro_rules! impl_ref_range_bounds {
+        ($($range:ty, $r:ident, $start:expr, $end:expr;)*) => {
+            $(impl<T> RangeBounds<T> for $range {
+                #[inline]
+                fn start_bound(&self) -> Bound<&T> {
+                    let $r = self;
+                    $start
+                }
+                #[inline]
+                fn end_bound(&self) -> Bound<&T> {
+                    let $r = self;
+                    $end
+                }
+            })*
+        };
+    }
+    impl_ref_range_bounds! {
+        Range<&T>, r, Bound::Included(r.start), Bound::Excluded(r.end);
+        RangeFrom<&T>, r, Bound::Included(r.start), Bound::Unbounded;
+        RangeTo<&T>, _r, Bound::Unbounded, Bound::Excluded(_r.end);
+        RangeInclusive<&T>, r, Bound::Included(r.start), Bound::Included(r.end);
+        RangeToInclusive<&T>, _r, Bound::Unbounded, Bound::Included(_r.end);
     }
 
     impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {

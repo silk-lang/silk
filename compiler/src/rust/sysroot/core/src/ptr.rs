@@ -13,12 +13,14 @@ use crate::option::Option::{self, None, Some};
 
 /// Creates a null raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null<T>() -> *const T {
     0usize as *const T
 }
 
 /// Creates a null mutable raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null_mut<T>() -> *mut T {
     0usize as *mut T
 }
@@ -216,9 +218,10 @@ pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
     let mut b = y as *mut u8;
     let total = count * mem::size_of::<T>();
     let mut i = 0usize;
+    // The bytes may be padding, or parts of pointers.
     while i + 8 <= total {
-        let pa = a.add(i) as *mut u64;
-        let pb = b.add(i) as *mut u64;
+        let pa = a.add(i) as *mut MaybeUninit<u64>;
+        let pb = b.add(i) as *mut MaybeUninit<u64>;
         let va = read_unaligned(pa);
         let vb = read_unaligned(pb);
         write_unaligned(pa, vb);
@@ -226,10 +229,11 @@ pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
         i += 8;
     }
     while i < total {
-        let va = *a.add(i);
-        let vb = *b.add(i);
-        *a.add(i) = vb;
-        *b.add(i) = va;
+        let pa = a.add(i) as *mut MaybeUninit<u8>;
+        let pb = b.add(i) as *mut MaybeUninit<u8>;
+        let va = *pa;
+        *pa = *pb;
+        *pb = va;
         i += 1;
     }
 }

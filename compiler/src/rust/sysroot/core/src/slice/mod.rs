@@ -2385,6 +2385,15 @@ impl<T> [T] {
     }
 
     #[inline]
+    pub fn select_nth_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(
+        &mut self,
+        index: usize,
+        mut f: F,
+    ) -> (&mut [T], &mut T, &mut [T]) {
+        sort::select_nth_by(self, index, |a, b| f(a).cmp(&f(b)))
+    }
+
+    #[inline]
     pub fn reverse(&mut self) {
         slice_reverse(self)
     }

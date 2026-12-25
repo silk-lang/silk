@@ -10,7 +10,9 @@ import rust.diag { Diag, DiagBag, DiagCode, DiagLevel }
 import rust.layout {
   AbiSpec, AdtKind, AdtRegistry, ctzU64, LayoutEngine, LayoutId, ScalarSpec, ScalarValueKind, TagEncodingKind, U128Val, WrappingRange
 }
-import rust.lower_ssa { closureEnvTyAsPassed, CtorTargetInfo, findCtorTargetInfo, isClosureEnvBody, isFnTraitDef }
+import rust.lower_ssa {
+  closureEnvTyAsPassed, CtorTargetInfo, findCtorTargetInfo, isClosureEnvBody, isFnTraitDef, locationColOffset, locationFileOffset, locationLineOffset, spanLineCol
+}
 import rust.mir {
   AggregateKind,
   AssertKind,
@@ -103,7 +105,7 @@ const LINT_STEPS: u64 = 2000000u64
 /// Terminators after which this evaluator gives up when that lint is allowed.
 const MAX_STEPS: u64 = 60000000u64
 const MAX_ALLOC_BYTES: u64 = 1u64 << 27u64
-const MAX_CONST_DEPTH: u32 = 48u32
+const MAX_CONST_DEPTH: u32 = 128u32
 
 /// Why an evaluation stopped without a value.
 pub enum Fail : u8 {
@@ -444,6 +446,8 @@ pub enum ConstState : u8 {
 
 pub struct ConstEntry {
   state: ConstState,
+  /// What made it fail.
+  report: usize,
   slot: u32,
   ty: TyId,
 }
@@ -460,8 +464,10 @@ pub owned struct Report {
   pub args: GenericArgs,
   pub span: Span,
   pub msg: ByteBuf,
-  pub uncoded: bool,
+  pub code: DiagCode,
   pub taken: bool,
+  /// Of an associated constant, which only has errors where it is used.
+  pub held: bool,
 }
 
 /// State kept between evaluations: memory of finished constants and statics, and caches.
@@ -484,11 +490,15 @@ pub owned struct Machine {
   constDepth: u32,
   /// The static whose initializer runs, if any: it may write to its own memory.
   curRootIsStatic: bool,
+  /// Whether a static is exported, whose mutable parts the program may write to.
+  exportMutable: bool,
   rootSpan: Span,
   errSpan: Span,
   errMsg: ByteBuf,
   /// Whether the error is reported without rustc's E0080 code.
-  errUncoded: bool,
+  errCode: DiagCode,
+  /// The report of the failure that the last evaluation ran into.
+  errReport: usize,
   pub reports: Vec<Report>,
   staticTys: Vec<StaticTy>,
   /// Whether `long_running_const_eval` is allowed in the crate.
@@ -514,10 +524,12 @@ impl Machine {
       .steps = 0u64,
       .constDepth = 0u32,
       .curRootIsStatic = false,
+      .exportMutable = false,
       .rootSpan = Span.empty(),
       .errSpan = Span.empty(),
       .errMsg = ByteBuf.new(a),
-      .errUncoded = false,
+      .errCode = DiagCode.ConstEvalError,
+      .errReport = ~0usize,
       .reports = Vec<Report>.new(a),
       .staticTys = Vec<StaticTy>.new(a),
       .longEvalAllowed = false,
@@ -780,7 +792,7 @@ impl<'a> Interp<'a> {
   /// `#[track_caller]`.
   fn ub(self: &mut Self, msg: &[u8]) -> Fail {
     self.m.errMsg.clear()
-    self.m.errUncoded = false
+    self.m.errCode = DiagCode.ConstEvalError
     if let .Err(_) = self.m.errMsg.pushBytes(msg) { return Fail.Alloc }
     self.m.errSpan = self.errorSpan()
     return Fail.Program
@@ -841,7 +853,7 @@ impl<'a> Interp<'a> {
         }
         return .Err(Fail.Unsupported)
       }
-      return .Err(Fail.Unsupported)
+      return .Ok(FieldAt { .off = 0u64, .ty = NO_TY })
     }
     match &t.fields {
       .Arbitrary { offsets, fieldTypes, .. } => {
@@ -851,6 +863,10 @@ impl<'a> Interp<'a> {
       },
       .Union { fieldTypes } => {
         if (fi < fieldTypes.len()) { return .Ok(FieldAt { .off = 0u64, .ty = fieldTypes.asSlice()[fi] }) }
+      },
+      // A variant that no value can have is only left out of the layout when it has no size.
+      .Primitive => {
+        if (Type.isVariant(&t.variants, .Empty)) { return .Ok(FieldAt { .off = 0u64, .ty = NO_TY }) }
       },
       _ => {},
     }
@@ -1511,7 +1527,7 @@ impl<'a> Interp<'a> {
       if let .Some(vi) = self.traitEnv.getValue(mc.defId) {
         if (vi.isStatic) {
           // The body of a static whose value typeck already has stands for that value.
-          if (mc.val.kind == ConstValKind.Unevaluated && !self.isPtrTo(ty, vi.ty)) {
+          if (mc.defId.krate == 0u32 && mc.val.kind == ConstValKind.Unevaluated && !self.isPtrTo(ty, vi.ty)) {
             const id = match self.staticAllocs.get(&mc.defId.index) {
               .Some(x) => *x,
               .None => { return .Err(Fail.Unsupported) },
@@ -1614,7 +1630,7 @@ impl<'a> Interp<'a> {
         db[i] = cd[st + i]
         di[i] = 1u8
       }
-      _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .slot = slot, .ty = ty }))
+      _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .report = ~0usize, .slot = slot, .ty = ty }))
     }
     const p = Ptr { .slot = slot, .gen = self.m.get(slot).gen, .off = 0u64 }
     if (!isPtr) { return .Ok(memVal(locOf(p, ty))) }
@@ -1631,6 +1647,13 @@ impl<'a> Interp<'a> {
 
   /// Runs the body at `loc` to its end, on a fresh frame stack, with its result in `dest`.
   fn runNested(self: &mut Self, loc: BodyLoc, args: GenericArgs, dest: Loc, isStatic: bool, span: Span) -> Result<bool, Fail> {
+    // rustc's evaluation of a constant takes two nested queries.
+    if (self.m.constDepth * 2u32 >= self.index.recursionLimit) {
+      _ = self.ub("queries overflow the depth limit!")
+      self.m.errCode = DiagCode.None
+      self.m.errSpan = Span.empty()
+      return .Err(Fail.Program)
+    }
     if (self.m.constDepth >= MAX_CONST_DEPTH) { return .Err(Fail.Unsupported) }
     self.m.constDepth += 1u32
     var saved = replace(&mut self.m.frames, Vec<Frame>.new(self.a))
@@ -1676,13 +1699,15 @@ impl<'a> Interp<'a> {
 
   /// Records a finished error, so that whatever needs the same constant stays silent.
   fn reportFailure(self: &mut Self, defId: DefId, args: GenericArgs) -> Result<bool, Fail> {
+    self.m.errReport = self.m.reports.len()
     _ = try al(self.m.reports.push(Report {
       .defId = defId,
       .args = args,
       .span = self.m.errSpan,
       .msg = replace(&mut self.m.errMsg, ByteBuf.new(self.m._alloc)),
-      .uncoded = self.m.errUncoded,
+      .code = self.m.errCode,
       .taken = false,
+      .held = false,
     }))
     return .Ok(true)
   }
@@ -1695,18 +1720,27 @@ impl<'a> Interp<'a> {
         ConstState.Done => {
           return .Ok(locOf(Ptr { .slot = e.slot, .gen = self.m.get(e.slot).gen, .off = 0u64 }, e.ty))
         },
-        ConstState.Failed => { return .Err(Fail.Reported) },
-        ConstState.Running | ConstState.Unsupported => { return .Err(Fail.Unsupported) },
+        ConstState.Failed => {
+          self.m.errReport = e.report
+          return .Err(Fail.Reported)
+        },
+        ConstState.Running => {
+          _ = self.ub("cycle detected when evaluating a constant")
+          self.m.errCode = DiagCode.CyclicTypeAlias
+          self.m.errSpan = self.spanOfItem(defIn)
+          return .Err(Fail.Program)
+        },
+        ConstState.Unsupported => { return .Err(Fail.Unsupported) },
       }
     }
-    _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Running, .slot = NO_SLOT, .ty = NO_TY }))
+    _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Running, .report = ~0usize, .slot = NO_SLOT, .ty = NO_TY }))
     const r = self.evalConstUncached(defIn, argsIn)
     match r {
       .Ok(l) => {
         const m = self.m.at(l.ptr.slot)
         m.readonly = true
         m.exposed = true
-        _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .slot = l.ptr.slot, .ty = l.ty }))
+        _ = try al(self.m.consts.insert(key, ConstEntry { .state = ConstState.Done, .report = ~0usize, .slot = l.ptr.slot, .ty = l.ty }))
         return .Ok(l)
       },
       .Err(e) => {
@@ -1719,7 +1753,7 @@ impl<'a> Interp<'a> {
         } else if (e == Fail.Reported) {
           st = ConstState.Failed
         }
-        _ = try al(self.m.consts.insert(key, ConstEntry { .state = st, .slot = NO_SLOT, .ty = NO_TY }))
+        _ = try al(self.m.consts.insert(key, ConstEntry { .state = st, .report = self.m.errReport, .slot = NO_SLOT, .ty = NO_TY }))
         return .Err(out)
       },
     }
@@ -1949,7 +1983,7 @@ impl<'a> Interp<'a> {
   fn tooManySteps(self: &mut Self) -> Fail {
     if (self.m.longEvalAllowed) { return (self.m.steps >= MAX_STEPS) ? Fail.Unsupported : self.ub("") }
     const r = self.ub("constant evaluation is taking a long time")
-    self.m.errUncoded = true
+    self.m.errCode = DiagCode.None
     return r
   }
 
@@ -2056,7 +2090,8 @@ impl<'a> Interp<'a> {
     const n = *self.types.node(l.ty)
     if (n.kind == TyKind.Array) {
       const len = try self.seqLen(l)
-      for (var i: u64 = 0u64; i < len; i++) {
+      const es = try self.sizeOf(n.inner)
+      for (var i: u64 = 0u64; i < len && (es != 0u64 || i == 0u64); i++) {
         const h38 = try self.elemLoc(l, i)
         if (!try self.dropIsNoop(h38, depth + 1u32)) { return .Ok(false) }
       }
@@ -3260,6 +3295,33 @@ impl<'a> Interp<'a> {
     return .Ok(l)
   }
 
+  /// Stores the address of the `Location` of the innermost call to a function without
+  /// `#[track_caller]`.
+  fn callerLocation(self: &mut Self, fi: usize, dest: Loc) -> Result<bool, Fail> {
+    var at = fi
+    while (at > 0usize && self.m.frames.asSlice()[at].trackCaller) { at -= 1usize }
+    const f = &self.m.frames.asSlice()[at]
+    const lc = spanLineCol(self.sourceMapOpt, f.span, f.loc.externCrateIdx != 0u32)
+    const pb = self.ptrBytes()
+    const fp = try self.m.newAlloc(AllocKind.Memory, @cast<u64>(lc.file.len), 1u32)
+    const fm = self.m.at(fp.slot)
+    for (var i: usize = 0; i < lc.file.len; i++) {
+      fm.bytes.asMutSlice()[i] = lc.file[i]
+      fm.init.asMutSlice()[i] = 1u8
+    }
+    fm.readonly = true
+    fm.exposed = true
+    const lp = try self.m.newAlloc(AllocKind.Memory, 2u64 * pb + 8u64, @cast<u32>(pb))
+    _ = try self.m.putScalar(lp.slot, locationFileOffset(), pb, scalarOfPtr(fp), pb)
+    _ = try self.m.putScalar(lp.slot, locationFileOffset() + pb, pb, scalarU64(@cast<u64>(lc.file.len)), pb)
+    _ = try self.m.putScalar(lp.slot, locationLineOffset(pb), 4u64, scalarU64(@cast<u64>(lc.line)), pb)
+    _ = try self.m.putScalar(lp.slot, locationColOffset(pb), 4u64, scalarU64(@cast<u64>(lc.col)), pb)
+    const lm = self.m.at(lp.slot)
+    lm.readonly = true
+    lm.exposed = true
+    return self.writeScalar(dest, pb, scalarOfPtr(lp))
+  }
+
   fn intrinsic(self: &mut Self, fi: usize, c: Callee, vals: &[Val], dest: Loc, target: u32) -> Result<bool, Fail> {
     const nm = self.interner.resolve(c.name)
     if (text.eq(nm, "transmute") || text.eq(nm, "transmute_unchecked")) {
@@ -3281,6 +3343,8 @@ impl<'a> Interp<'a> {
     } else if (text.eq(nm, "type_id")) {
       const h = computeTypeIdHash(self.types, self.traitEnv, self.interner, self.typeArg(c.args))
       _ = try self.writeInt(dest, U128Val { .lo = h.low, .hi = h.high })
+    } else if (text.eq(nm, "caller_location")) {
+      _ = try self.callerLocation(fi, dest)
     } else if (text.eq(nm, "forget") || text.eq(nm, "spin_loop_hint")) {
     } else if (text.eq(nm, "needs_drop")) {
       const nd = try al(self.traitEnv.needsDrop(self.types, self.typeArg(c.args)))
@@ -3590,7 +3654,8 @@ impl<'a> Interp<'a> {
           if (es * len == 0u64) { return .Ok(true) }
           if (self.initAt(l.ptr, es * len) && !self.m.hasRelocIn(l.ptr.slot, l.ptr.off, es * len, pb)) { return .Ok(true) }
         }
-        for (var i: u64 = 0u64; i < len; i++) {
+        // Elements without a size are all the same.
+        for (var i: u64 = 0u64; i < len && (es != 0u64 || i == 0u64); i++) {
           const h46 = try self.elemLoc(l, i)
           _ = try self.validateAt(h46, work, seen, depth + 1u32)
         }
@@ -3598,7 +3663,8 @@ impl<'a> Interp<'a> {
       },
       TyKind.Slice => {
         const len = try self.seqLen(l)
-        for (var i: u64 = 0u64; i < len; i++) {
+        const es = try self.sizeOf(n.inner)
+        for (var i: u64 = 0u64; i < len && (es != 0u64 || i == 0u64); i++) {
           const h45 = try self.elemLoc(l, i)
           _ = try self.validateAt(h45, work, seen, depth + 1u32)
         }
@@ -3784,13 +3850,13 @@ impl<'a> Interp<'a> {
         const r = self.m.get(s).relocs.asSlice()[i]
         if (r.part != 0u8) {
           const e = self.ub("encountered partial pointer in final value of constant")
-          self.m.errUncoded = true
+          self.m.errCode = DiagCode.None
           return .Err(e)
         }
         const t = self.m.get(r.slot)
         if (!t.live || t.gen != r.gen) {
           const e = self.ub("encountered dangling pointer in final value of constant")
-          self.m.errUncoded = true
+          self.m.errCode = DiagCode.None
           return .Err(e)
         }
         if (t.kind == AllocKind.Memory && t.staticState == StaticState.NotStatic) { _ = try al(work.push(r.slot)) }
@@ -3908,13 +3974,19 @@ impl<'a> Interp<'a> {
     if (self.m.get(slot).outId != ce.NO_ALLOC) { return .Ok(self.m.get(slot).outId) }
     const id = @cast<ce.AllocId>(self.constInterp.memory.len())
     const size = @cast<u64>(self.m.get(slot).bytes.len())
-    const isMut = !self.m.get(slot).readonly
+    const isMut = self.m.exportMutable && !self.m.get(slot).readonly
+    var key = 0u64
+    if (isMut) {
+      const crateName = try al(self.options.resolvedCrateName(self.a))
+      key = (ce.ConstInterp.fnv1aSymHash(crateName.asBytes()) + @cast<u64>(id)) | (1u64 << 63u32)
+    }
     _ = try al(self.constInterp.memory.push(ce.ConstAlloc {
       .id = id,
       .bytes = ByteBuf.new(self.constInterp.allocRef()),
       .initMask = Vec<u8>.new(self.constInterp.allocRef()),
       .align = self.m.get(slot).align,
       .mutability = isMut ? Mutability.Mut : Mutability.Not,
+      .uniqueKey = key,
       .isStatic = true,
       .isDead = false,
       .relocs = Vec<ce.ConstReloc>.new(self.constInterp.allocRef()),
@@ -4029,6 +4101,10 @@ fn makeInterp<'a>(
   }
 }
 
+fn isAssocConst(traitEnv: &TraitEnv, defId: DefId) -> bool {
+  return match traitEnv.getValue(defId) { .Some(vi) => vi.isAssoc, .None => false }
+}
+
 impl MirConstEval {
   pub fn new(a: AllocRef) -> MirConstEval {
     return MirConstEval { .machine = Machine.new(a) }
@@ -4038,11 +4114,11 @@ impl MirConstEval {
   fn flushReports(self: &mut Self, fallback: Span, diags: &mut DiagBag) -> Result<bool, AllocError> {
     for (var i: usize = 0; i < self.machine.reports.len(); i++) {
       const r = &mut self.machine.reports.asMutSlice()[i]
-      if (r.taken) { continue }
+      if (r.taken || r.held) { continue }
       r.taken = true
       const sp = r.span.isEmpty() ? fallback : r.span
-      if (diags.hasSame(DiagCode.ConstEvalError, sp)) { continue }
-      _ = try diags.emitError(r.uncoded ? DiagCode.None : DiagCode.ConstEvalError, sp, r.msg.asBytes())
+      if (diags.hasSame(r.code, sp)) { continue }
+      _ = try diags.emitError(r.code, sp, r.msg.asBytes())
     }
     return .Ok(true)
   }
@@ -4081,7 +4157,7 @@ impl MirConstEval {
       var isStatic = false
       var span = b.span
       if let .Some(vi) = typeck.traitEnv.getValue(defId) {
-        isItem = Type.isVariant(&typeck.traitEnv.getFn(defId), .None) && !vi.isExtern
+        isItem = Type.isVariant(&typeck.traitEnv.getFn(defId), .None) && !vi.isExtern && !vi.isAssoc
         isStatic = vi.isStatic
         if (!vi.span.isEmpty()) { span = vi.span }
       }
@@ -4094,7 +4170,7 @@ impl MirConstEval {
       if (isAssoc) {
         for (var i: usize = 0; i < self.machine.reports.len(); i++) {
           // Reported where the constant is used.
-          if (self.machine.reports.asSlice()[i].defId.equals(defId)) { self.machine.reports.asMutSlice()[i].taken = true }
+          if (self.machine.reports.asSlice()[i].defId.equals(defId)) { self.machine.reports.asMutSlice()[i].held = true }
         }
       }
       _ = try self.flushReports(span, diags)
@@ -4146,7 +4222,8 @@ impl MirConstEval {
         )
         for (var r: usize = 0; r < self.machine.reports.len(); r++) {
           // The errors of constant items are reported with those.
-          if (!self.machine.reports.asSlice()[r].defId.equals(acDef)) { self.machine.reports.asMutSlice()[r].taken = true }
+          const rd = self.machine.reports.asSlice()[r].defId
+          if (!rd.equals(acDef) && !isAssocConst(&typeck.traitEnv, rd)) { self.machine.reports.asMutSlice()[r].taken = true }
         }
         _ = try self.flushReports(Span.empty(), errors)
         if (res == ConstOutcome.Failed) { tc.state = ce.TypeConstState.Failed }
@@ -4204,10 +4281,12 @@ impl MirConstEval {
       res = isStatic ? it.evalStaticItem(defId) : it.evalConstItem(defId, GenericArgs.empty())
       if let .Ok(l) = res {
         if (isStatic) {
+          it.m.exportMutable = true
           match it.exportAlloc(l.ptr.slot) {
             .Ok(id) => { staticId = id },
             .Err(e) => { res = .Err(e) },
           }
+          it.m.exportMutable = false
         } else {
           match it.exportValue(l) {
             .Ok(v) => { val = .Some(v) },
@@ -4274,6 +4353,9 @@ impl ConstBodyEval for MirConstEval {
         },
         .Err(e) => { failed = e },
       }
+    }
+    if (failed == Fail.Reported && self.machine.errReport < self.machine.reports.len()) {
+      self.machine.reports.asMutSlice()[self.machine.errReport].held = false
     }
     _ = try self.flushReports(span, diags)
     if let .Some(v) = val {

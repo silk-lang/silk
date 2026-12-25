@@ -547,54 +547,27 @@ impl FromStr for String {
     }
 }
 
-impl PartialEq<str> for String {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        &**self == other
-    }
+macro_rules! impl_str_eq {
+    ($lhs:ty, $rhs:ty) => {
+        impl PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                self[..] == other[..]
+            }
+        }
+        impl PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                self[..] == other[..]
+            }
+        }
+    };
 }
-
-impl PartialEq<&str> for String {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        &**self == *other
-    }
-}
-
-impl PartialEq<&mut str> for String {
-    #[inline]
-    fn eq(&self, other: &&mut str) -> bool {
-        &**self == &**other
-    }
-}
-
-impl PartialEq<String> for str {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        self == &**other
-    }
-}
-
-impl PartialEq<String> for &str {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        *self == &**other
-    }
-}
-
-impl PartialEq<Cow<'_, str>> for String {
-    #[inline]
-    fn eq(&self, other: &Cow<'_, str>) -> bool {
-        &**self == &**other
-    }
-}
-
-impl PartialEq<String> for Cow<'_, str> {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        &**self == &**other
-    }
-}
+impl_str_eq! { String, str }
+impl_str_eq! { String, &str }
+impl_str_eq! { Cow<'_, str>, str }
+impl_str_eq! { Cow<'_, str>, &str }
+impl_str_eq! { Cow<'_, str>, String }
 
 impl AsRef<str> for String {
     #[inline]
