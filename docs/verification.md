@@ -296,7 +296,7 @@ The default methods of an ambient interface have to keep its contracts as well. 
 - **Write bounds that cannot wrap.** Prefer `at <= len && n <= len - at` to `at + n <= len`.
 - **Split a function.** Give the hard step a function of its own with a `requires` and an `ensures`. Its proof does not see the rest, and its callers do not see its body.
 - **Say what a helper gives back.** "Say it in an `ensures`" names the function whose contract is too weak.
-- **Raise the budget last.** "The solver gave up" usually comes from multiplying or dividing unknown numbers. A small multiple of `--budget` is worth a try. If that does not help, change the contract: use a narrower type, a bound in `requires`, or a statement without the product.
+- **Raise the budget last.** "The solver gave up" usually comes from multiplying or dividing unknown numbers. Rounding to a multiple, as in `n / size * size`, and counting elements, as in `count * size / size`, are fine, but products of products are not. A small multiple of `--budget` is worth a try. If that does not help, change the contract: use a narrower type, a bound in `requires`, or a statement without the product.
 
 ## Options
 
