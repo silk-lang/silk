@@ -679,6 +679,36 @@ fn byteOffset(module: &mut Module, addressBits: usize, base: u64, offset: u64) -
   return module.gep(0, i8Ty, base, idxSlice)
 }
 
+// A `memmove` of `size` bytes as LLVM lowers it for x86-64, which its fast instruction selector does
+// not do by itself: all loads before the first store. False when a call is shorter.
+fn emitShortMove(module: &mut Module, addressBits: usize, dst: u64, src: u64, size: u64) -> Result<bool, AllocError> {
+  const MOST: usize = 8
+  var values: [MOST]u64 = {}
+  var offsets: [MOST]u64 = {}
+  if (size > 16 * MOST) { return .Ok(false) }
+  var count = 0usize
+  for (var at = 0u64; at < size;) {
+    if (count == MOST) { return .Ok(false) }
+    offsets[count] = at
+    count++
+    const left = size - at
+    at += left >= 16 ? 16u64 : left >= 8 ? 8u64 : left >= 4 ? 4u64 : left >= 2 ? 2u64 : 1u64
+  }
+  for (var i: usize = 0; i < count; i++) {
+    const end = i + 1 < count ? offsets[i + 1] : size
+    const width = @cast<usize>(end - offsets[i])
+    const single = try module.floating(32)
+    const ty = width == 16 ? (try module.vector(4, single)) : try module.integer(width * 8)
+    const from = try byteOffset(module, addressBits, src, offsets[i])
+    values[i] = try module.load(ty, from, 1, false)
+  }
+  for (var i: usize = 0; i < count; i++) {
+    const to = try byteOffset(module, addressBits, dst, offsets[i])
+    try module.store(values[i], to, 1, false)
+  }
+  return .Ok(true)
+}
+
 fn floatOne(module: &mut Module, kind: Kind) -> Result<u64, EmitError> {
   if (kind.bits == 16) {
     return mapAllocU64(module.halfBits(15360))
@@ -1672,7 +1702,7 @@ impl Emitter {
   // LLVM 22 still reads and upgrades. Stack coloring then lets slots with
   // disjoint lifetimes share frame space.
   fn emitLifetime(self: &Self, module: &mut Module, f: &SsaFunction, slot: usize, start: bool) -> Result<bool, AllocError> {
-    if (slot >= self.slotPointers.len()) { return .Ok(true) }
+    if (slot >= self.slotPointers.len() || self.slotPointers.asSlice()[slot] == U64_MAX) { return .Ok(true) }
     const info = f.slot(slot)
     const ptrTy = try module.pointer()
     const i64Ty = try module.integer(64)
@@ -2218,6 +2248,9 @@ impl Emitter {
       Operation.CopyBytes { size, isVolatile } => {
         const dst = try self.getValue(module, f, ops[0], renames)
         const src = try self.getValue(module, f, ops[1], renames)
+        if (self.fastSelection && !isVolatile && try mapAllocBool(emitShortMove(module, f.addressBits, dst, src, size))) {
+          return .Ok(true)
+        }
         const wordTy = try mapAllocU64(module.integer(f.addressBits))
         const lenVal = try mapAllocU64(module.intConst(wordTy, size))
         _ = try mapAllocBool(self.emitMemMove(module, f.addressBits, dst, src, lenVal, isVolatile))
@@ -3034,21 +3067,32 @@ impl Emitter {
     return .Ok(true)
   }
 
-  // Allocates every function stack slot at the start of the entry block and pre-binds every
-  // `SlotAddress` instruction result to its `alloca` pointer so backward-referenced phis see a
-  // concrete entry-block local value.
+  // Allocates the function's stack slots at the start of the entry block, for fast selection only
+  // those whose address is taken, and pre-binds every `SlotAddress` instruction result to its
+  // `alloca` pointer so backward-referenced phis see a concrete entry-block local value.
   fn emitEntryAllocas(self: &mut Self, module: &mut Module, f: &SsaFunction) -> Result<bool, AllocError> {
     const slotCount = f.slotCount()
-    try self.slotPointers.reserve(slotCount)
+    // Promotion leaves most slots without a use. LLVM drops them by itself when it optimizes, and
+    // would inline and divide differently without them.
+    try self.slotPointers.pushRepeated(self.fastSelection ? U64_MAX : 0u64, slotCount)
+    const taken = f.instructionSlice()
+    for (var i: usize = 0; self.fastSelection && slotCount != 0 && i < taken.len; i++) {
+      if (taken[i].removed) { continue }
+      if let .SlotAddress { slot: s } = taken[i].operation { self.slotPointers.asMutSlice()[s] = 0 }
+    }
     const i8Ty = try module.integer(8)
     var slot: usize = 0
     while (slot < slotCount) {
+      if (self.slotPointers.asSlice()[slot] == U64_MAX) {
+        slot = slot + 1
+        continue
+      }
       const info = f.slot(slot)
       const size: usize = info.size == 0 ? 1 : @cast<usize>(info.size)
       const arrTy = try module.array(size, i8Ty)
       const ptr = try module.alloca(arrTy, info.alignment)
       module.setName(ptr, Bitcode.named(Bitcode.prefixLocal, slot))
-      try self.slotPointers.push(ptr)
+      self.slotPointers.asMutSlice()[slot] = ptr
       slot = slot + 1
     }
     // Without slots there are no SlotAddress results to pre-bind.
@@ -4514,6 +4558,43 @@ test "backend.ssa_llvm loads bytes into whole registers unless a conversion does
     expectTrue((containsBytes(ir.asBytes(), "zext i8") ? 1usize : 0usize) == fast)
     expectTrue((containsBytes(ir.asBytes(), "zext i16") ? 1usize : 0usize) == fast)
     expectTrue(containsBytes(ir.asBytes(), "sext i8"))
+  }
+}
+
+test "backend.ssa_llvm copies a few bytes without a call for fast selection, and allocates the slots in use" {
+  const a = testAlloc()
+  const word = Kind.integer(64)
+  // Too many pieces, as many as there can be, and too long.
+  var sizes: [3]u64 = { 127, 128, 129 }
+  var few: [3]bool = { false, true, false }
+  for (var n = 0usize; n < 3; n++) {
+    var f = expectOk(SsaFunction.new(a, "copy", 64))
+    const p = expectOk(f.argument(Kind.address(64)))
+    f.setResult(word)
+    const entry = expectOk(f.newBlock())
+    f.startBlock(entry)
+    _ = expectOk(f.declareSlot(1000, 8))
+    const slot = expectOk(f.declareSlot(200, 8))
+    const to = expectOk(f.slotAddress(slot))
+    expectOk(f.copyBytes(to, p, sizes[n]))
+    const first = expectOk(f.load(word, to, 0, 8))
+    _ = expectOk(f.ret(first))
+    _ = expectOk(f.finish())
+    var unit = Lowered.make(a)
+    var lowered: LoweredFunction = { .function = f, .exported = expectOk(ByteBuf.fromStr(a, "copy")) }
+    _ = expectOk(unit.functions.push(lowered))
+    for (var fast = 0usize; fast < 2; fast++) {
+      var opts = EmitOptions.plain(a)
+      opts.fastSelection = fast == 1
+      var mod = Module.make(a)
+      _ = expectOk(emitUnit(&mut mod, &unit, 64, &opts))
+      const ir = expectOk(BitcodeText.print(&mod))
+      const pieces = fast == 1 && few[n]
+      expectTrue(containsBytes(ir.asBytes(), "call void @llvm.memmove") != pieces)
+      expectTrue(containsBytes(ir.asBytes(), "load <4 x float>") == pieces)
+      expectTrue(containsBytes(ir.asBytes(), "alloca [200 x i8]"))
+      expectTrue(containsBytes(ir.asBytes(), "alloca [1000 x i8]") != (fast == 1))
+    }
   }
 }
 

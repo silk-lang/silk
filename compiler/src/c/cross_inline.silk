@@ -8,18 +8,27 @@
 //!
 //! A name private to one file gets that file's prefix first, as the link would do, so a function
 //! that uses one can move into another file.
+//!
+//! What becomes of a function depends on it, on all that it calls, directly or not, and on how the
+//! program uses those. The cache keeps the outcome under a hash of that, and only functions
+//! without a kept outcome, and what they call, are read and put through the inliner.
 import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function { OptLevel, SsaFunction }
-import backend.ssa_inline { InlineBudget, InlineCandidate, InlineHint, TrapOriginTable, inlineForBuild }
+import backend.ssa_inline {
+  CallCount, InlineBudget, InlineCandidate, InlineHint, ModuleCalls, TrapOriginTable, inlineSome
+}
 import c.compile_unit as CU
 import c.compile_unit { CompiledUnit }
 import c.link_record
 import c.persist_cache { PersistCache }
 import driver.worker_group { WorkerContext, runWorkers }
 import c.disk_cache { Key128 }
+import c.optimized_cache as OC
+import semantic.content_hash { ContentHash, Stream }
 import std.collections.bytes { ByteBuf }
 import std.collections.slice { sortBy }
 import std.collections.vec { Vec }
+import std.encoding.endian { appendU64Le, readU64Le }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { Ordering as Order, replace }
@@ -140,27 +149,29 @@ fn runJobs(worker: WorkerContext) -> bool {
   return true
 }
 
-owned struct ReadJob {
-  record: *const ByteBuf,
-  unit: Option<link_record.UnitRecord>,
+// A function to read from its record.
+owned struct ReadJob<'a> {
+  candidate: usize,
+  recorded: link_record.RecordedFunction<'a>,
+  function: Option<SsaFunction>,
 }
 
-struct ReadQueue {
+struct ReadQueue<'a> {
   alloc: AllocRef,
   next: AtomicUsize,
-  jobs: *ReadJob,
+  jobs: *ReadJob<'a>,
   count: usize,
 }
 
 fn runReads(worker: WorkerContext) -> bool {
   unsafe {
-    var q = &*@cast<*const ReadQueue>(worker.context)
+    var q = &*@cast<*const ReadQueue<'static>>(worker.context)
     while (true) {
       const i = q.next.fetchAdd(1, Ordering.Relaxed)
       if (i >= q.count) { break }
       var job = &mut *(q.jobs + i)
-      match link_record.read(q.alloc, (*job.record).asBytes()) {
-        .Ok(unit) => { job.unit = unit },
+      match job.recorded.function(q.alloc) {
+        .Ok(found) => { job.function = found },
         .Err(_) => { return false },
       }
     }
@@ -168,38 +179,97 @@ fn runReads(worker: WorkerContext) -> bool {
   return true
 }
 
+// Bytes of functions that are read in about the time that it takes to start a thread.
+const THREAD_BYTES: usize = 32768
+
+// What the cache keeps of a function: whether it took something in or changed otherwise, and then
+// the key of its code, or the code itself when that has none.
+const INLINED: u8 = 1
+const CHANGED: u8 = 2
+const HAS_KEY: u8 = 4
+
+struct Outcome {
+  known: bool,
+  flags: u8,
+  code: Key128,
+}
+
 fn markNamed(name: &[u8], names: &[ByteBuf], slots: &[usize], marks: &mut [bool]) {
   const at = CU.renameLookup(name, names, slots)
   if (at != NONE) { marks[at] = true }
 }
 
+// The names that the program gives those that a unit has.
+fn programNames<'a>(
+  a: AllocRef,
+  names: &[&'a [u8]],
+  unit: &link_record.UnitRecord<'a>,
+  merged: &[usize],
+  prefix: &CU.LocalPrefix,
+  locals: &[ByteBuf],
+) -> Result<Vec<ByteBuf>, AllocError> {
+  var out = try Vec<ByteBuf>.withCapacity(a, names.len)
+  for (var i: usize = 0; i < names.len; i++) {
+    const at = CU.renameLookup(names[i], unit.folded.asSlice(), merged)
+    const name = at == NONE ? names[i] : unit.foldedTo.asSlice()[at].asBytes()
+    if let .Some(new) = try prefix.give(name, locals) { try out.push(new) } else { try out.push(try ByteBuf.fromSlice(a, name)) }
+  }
+  return .Ok(out)
+}
+
+// The constants that `f` may read.
+fn readableBy(a: AllocRef, units: &[CompiledUnit], constants: &Places, slots: &[usize], f: &SsaFunction) -> Result<Vec<DataObject>, AllocError> {
+  var readable = Vec<DataObject>.new(a)
+  for (var s: usize = 0; s < f.symbolCount(); s++) {
+    const at = CU.renameLookup(f.symbolName(s), constants.names.asSlice(), slots)
+    if (at == NONE) { continue }
+    const o = &units[constants.units.asSlice()[at]].x86Fragment.objects.asSlice()[constants.places.asSlice()[at]]
+    try readable.push(DataObject {
+      .symbol = try ByteBuf.fromSlice(a, o.symbol.asBytes()),
+      .alignment = o.alignment,
+      .image = try ByteBuf.fromSlice(a, o.image.asBytes()),
+      .pointers = Vec<DataPointer>.new(a),
+      .framed = false,
+      .local = false,
+      .readonly = true,
+      .exported = false,
+    })
+  }
+  return .Ok(readable)
+}
+
 // Which candidates something in `units` names that is no candidate itself: a table of functions,
 // a weak function, or a unit without a record.
-fn namedByOthers(a: AllocRef, units: &[CompiledUnit], candidates: &[InlineCandidate], owners: &[usize]) -> Result<Vec<bool>, AllocError> {
-  var names = try Vec<ByteBuf>.withCapacity(a, candidates.len)
-  for (var i: usize = 0; i < candidates.len; i++) { try names.push(try ByteBuf.fromSlice(a, candidates[i].function.name())) }
-  var slots = try CU.renameIndex(a, names.asSlice())
-  var named = try Vec<bool>.zeroed(a, candidates.len)
+fn namedByOthers(a: AllocRef, units: &[CompiledUnit], names: &[ByteBuf], slots: &[usize], owners: &[usize]) -> Result<Vec<bool>, AllocError> {
+  var named = try Vec<bool>.zeroed(a, names.len)
   for (var u: usize = 0; u < units.len; u++) {
     const objects = units[u].x86Fragment.objects.asSlice()
     for (var i: usize = 0; i < objects.len; i++) {
       const pointers = objects[i].pointers.asSlice()
-      for (var k: usize = 0; k < pointers.len; k++) {
-        markNamed(pointers[k].symbol.asBytes(), names.asSlice(), slots.asSlice(), named.asMutSlice())
-      }
+      for (var k: usize = 0; k < pointers.len; k++) { markNamed(pointers[k].symbol.asBytes(), names, slots, named.asMutSlice()) }
     }
     const functions = units[u].x86Fragment.functions.asSlice()
     for (var i: usize = 0; i < functions.len; i++) {
-      const own = CU.renameLookup(functions[i].symbol.asBytes(), names.asSlice(), slots.asSlice())
+      const own = CU.renameLookup(functions[i].symbol.asBytes(), names, slots)
       if (own != NONE && owners[own] == u) { continue }
       const symbols = functions[i].symbols.asSlice()
-      for (var k: usize = 0; k < symbols.len; k++) {
-        markNamed(symbols[k].asBytes(), names.asSlice(), slots.asSlice(), named.asMutSlice())
-      }
+      for (var k: usize = 0; k < symbols.len; k++) { markNamed(symbols[k].asBytes(), names, slots, named.asMutSlice()) }
     }
   }
   return .Ok(named)
 }
+
+fn hashInto(s: &mut Stream, hash: ContentHash) {
+  s.appendWord(hash.high, 8)
+  s.appendWord(hash.low, 8)
+}
+
+fn nameInto(s: &mut Stream, name: &[u8]) {
+  s.appendWord(@cast<u64>(name.len), 8)
+  s.append(name)
+}
+
+fn outcomeKey(hash: ContentHash) -> Key128 { return Key128 { .high = hash.high, .low = hash.low } }
 
 /// Inlines calls between `units`, which are linked together in this order, and returns how many
 /// functions got new code. Every unit must have been compiled for x86-64 Linux by Direct.
@@ -221,28 +291,26 @@ pub fn inlineAcross(
     if (link_record.agree(units[first].opt.linkRecord.asBytes(), units[u].opt.linkRecord.asBytes())) { try members.push(u) }
   }
   if (members.len() < 2) { return .Ok(0) }
-
-  var reads = try Vec<ReadJob>.withCapacity(a, members.len())
+  var texts = try Vec<ByteBuf>.withCapacity(a, members.len())
   for (var i: usize = 0; i < members.len(); i++) {
-    try reads.push(ReadJob {
-      .record = unsafe { @cast<*const ByteBuf>(&units[members.asSlice()[i]].opt.linkRecord) }, .unit = .None
-    })
-  }
-  unsafe {
-    var queue: ReadQueue = {
-      .alloc = shared, .next = AtomicUsize.new(0), .jobs = reads.asMutSlice().ptr, .count = reads.len()
-    }
-    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runReads, reads.len(), workers)
+    try texts.push(replace(&mut units[members.asSlice()[i]].opt.linkRecord, ByteBuf.new(a)))
   }
 
-  var candidates = Vec<InlineCandidate>.new(a)
   var records = Vec<link_record.UnitRecord>.new(a)
-  // The unit and the record of each candidate.
+  // The name, the unit, the record and the place in the record of each candidate.
+  var names = Vec<ByteBuf>.new(a)
   var owners = Vec<usize>.new(a)
   var recordOf = Vec<usize>.new(a)
+  var recorded = Vec<usize>.new(a)
+  // The names of the symbols of all candidates, one after another, and where those of each start.
+  var symbols = Vec<ByteBuf>.new(a)
+  var symbolStarts = Vec<usize>.new(a)
+  var prefixes = Vec<CU.LocalPrefix>.new(a)
+  var localNames = Vec<Vec<ByteBuf>>.new(a)
+  var foldIndexes = Vec<Vec<usize>>.new(a)
   for (var i: usize = 0; i < members.len(); i++) {
     const u = members.asSlice()[i]
-    var found = replace(&mut reads.asMutSlice()[i].unit, Option<link_record.UnitRecord>.None)
+    var found = try link_record.read(a, texts.asSlice()[i].asBytes())
     if let .Some(unit) = found {
       var locals = replace(&mut units[u].localSymbols, Vec<ByteBuf>.new(a))
       _ = try CU.qualifyX86LocalSymbols(a, &mut units[u].x86Fragment, locals.asSlice(), u)
@@ -250,110 +318,314 @@ pub fn inlineAcross(
       for (var k: usize = 0; k < locals.len(); k++) {
         if (CU.isRoutineName(locals.asSlice()[k].asBytes())) { locals.asMutSlice()[k] = ByteBuf.new(a) }
       }
-      var names = try CU.LocalPrefix.of(shared, locals.asSlice(), u)
+      var prefix = try CU.LocalPrefix.of(shared, locals.asSlice(), u)
       var merged = try CU.renameIndex(a, unit.folded.asSlice())
       var weak = units[u].x86Fragment.weakFunctions.asSlice()
-      while (unit.functions.len() != 0) {
-        if let .Some(made) = unit.functions.pop() {
-          var f = &mut made.function
-          if (holds(weak, f.name())) { continue }
-          _ = try CU.renameFunction(shared, f, unit.folded.asSlice(), unit.foldedTo.asSlice(), merged.asSlice())
-          _ = try names.apply(f, locals.asSlice())
-          try candidates.push(InlineCandidate {
-            .function = replace(f, try SsaFunction.new(shared, "", 64)),
-            .hint = made.callable ? made.hint : InlineHint.Never,
-            .internal = false,
-            .addressTaken = false,
-            .trapOrigins = TrapOriginTable.empty(a),
-          })
-          try owners.push(u)
-          try recordOf.push(records.len())
+      for (var k = unit.functions.len(); k > 0; k--) {
+        const f = &unit.functions.asSlice()[k - 1]
+        var given = Vec<&[u8]>.new(a)
+        if let .Some(own) = try f.names(a) { given = own } else { continue }
+        if (holds(weak, given.asSlice()[0])) { continue }
+        var own = try programNames(a, given.asSlice(), &unit, merged.asSlice(), &prefix, locals.asSlice())
+        try symbolStarts.push(symbols.len())
+        while (own.len() > 1) {
+          if let .Some(name) = own.pop() { try symbols.push(name) }
         }
+        if let .Some(name) = own.pop() { try names.push(name) }
+        try owners.push(u)
+        try recordOf.push(records.len())
+        try recorded.push(k - 1)
       }
       try records.push(unit)
+      try prefixes.push(prefix)
+      try localNames.push(locals)
+      try foldIndexes.push(merged)
     }
   }
   if (records.len() < 2) { return .Ok(0) }
-  for (var r: usize = 0; r < records.len(); r++) {
-    const kept = records.asSlice()[r].kept.asSlice()
-    for (var i: usize = 0; kept.len != 0 && i < candidates.len(); i++) {
-      if (holds(kept, candidates.asSlice()[i].function.name())) { candidates.asMutSlice()[i].hint = InlineHint.Never }
+  try symbolStarts.push(symbols.len())
+  const n = names.len()
+  var nameSlots = try CU.renameIndex(a, names.asSlice())
+
+  // Who calls whom, from the summaries in the records.
+  var hints = try Vec<InlineHint>.withCapacity(a, n)
+  var calls = Vec<CallCount>.new(a)
+  var callStarts = try Vec<usize>.withCapacity(a, n + 1)
+  var taken = try Vec<bool>.zeroed(a, n)
+  var tangled = try Vec<bool>.zeroed(a, n)
+  for (var i: usize = 0; i < n; i++) {
+    const f = &records.asSlice()[recordOf.asSlice()[i]].functions.asSlice()[recorded.asSlice()[i]]
+    try hints.push(f.callable ? f.hint : InlineHint.Never)
+    try callStarts.push(calls.len())
+    var summary = try f.readCalls(a)
+    tangled.asMutSlice()[i] = summary.tangled
+    // The names are in reverse, as `pop` gave them.
+    const last = symbolStarts.asSlice()[i + 1]
+    const count = last - symbolStarts.asSlice()[i]
+    for (var k: usize = 0; k < summary.calls.len(); k++) {
+      const call = summary.calls.asSlice()[k]
+      if (call.callee >= count) { continue }
+      const callee = CU.renameLookup(symbols.asSlice()[last - 1 - call.callee].asBytes(), names.asSlice(), nameSlots.asSlice())
+      if (callee != NONE) {
+        try calls.push(CallCount { .callee = callee, .sites = call.sites, .once = call.once })
+      }
+    }
+    for (var k: usize = 0; k < summary.addresses.len(); k++) {
+      const symbol = summary.addresses.asSlice()[k]
+      if (symbol >= count) { continue }
+      markNamed(symbols.asSlice()[last - 1 - symbol].asBytes(), names.asSlice(), nameSlots.asSlice(), taken.asMutSlice())
     }
   }
-
-  const level = records.asSlice()[0].level
+  try callStarts.push(calls.len())
+  for (var r: usize = 0; r < records.len(); r++) {
+    const kept = records.asSlice()[r].kept.asSlice()
+    for (var k: usize = 0; k < kept.len; k++) {
+      const at = CU.renameLookup(kept[k].asBytes(), names.asSlice(), nameSlots.asSlice())
+      if (at != NONE) { hints.asMutSlice()[at] = InlineHint.Never }
+    }
+  }
   var elsewhere = Vec<bool>.new(a)
-  if (whole) { elsewhere = try namedByOthers(a, units, candidates.asSlice(), owners.asSlice()) }
-  var result = try inlineForBuild(a, &mut candidates, InlineBudget.directSpeed(), level == OptLevel.O3, false, elsewhere.asSlice())
-  if (result.totalInlined == 0) { return .Ok(0) }
+  if (whole) {
+    elsewhere = try namedByOthers(a, units, names.asSlice(), nameSlots.asSlice(), owners.asSlice())
+  }
+  var program = try ModuleCalls.of(a, callStarts.asSlice(), calls.asSlice(), taken, tangled.asSlice(), elsewhere.asSlice(),
+    CU.renameLookup("main", names.asSlice(), nameSlots.asSlice()))
 
   var constants = try constantsOf(a, units)
   var slots = try CU.renameIndex(a, constants.names.asSlice())
   var places = try functionPlaces(a, units)
   var placeSlots = try CU.renameIndex(a, places.names.asSlice())
+
+  // What each function depends on, callees first.
+  const level = records.asSlice()[0].level
+  var contents = Vec<ContentHash>.new(a)
+  try contents.pushRepeated(ContentHash { .high = 0, .low = 0 }, constants.names.len())
+  var noObjects: &[DataObject] = {}
+  var seeds = try Vec<ContentHash>.withCapacity(a, records.len())
+  for (var r: usize = 0; r < records.len(); r++) {
+    const record = &records.asSlice()[r]
+    var s = OC.prefix(record.mode, false, level, record.features, noObjects)
+    s.appendStr("across files v1")
+    for (var i: usize = 0; i < record.stable.len(); i++) {
+      s.appendWord(@cast<u64>(record.stable.asSlice()[i].len()), 8)
+      s.append(record.stable.asSlice()[i].asBytes())
+    }
+    try seeds.push(s.finish())
+  }
+  var hashes = Vec<ContentHash>.new(a)
+  try hashes.pushRepeated(ContentHash { .high = 0, .low = 0 }, n)
+  var outcomes = Vec<Outcome>.new(a)
+  try outcomes.pushRepeated(Outcome { .known = false, .flags = 0, .code = Key128 { .high = 0, .low = 0 } }, n)
+  var wanted = try Vec<bool>.zeroed(a, n)
+  var missing = false
+  for (var g: usize = 0; g < program.groupCount(); g++) {
+    const group = program.group(g)
+    var all = ContentHash.stream()
+    all.appendWord(@cast<u64>(group.len), 8)
+    for (var m: usize = 0; m < group.len; m++) {
+      const i = group[m]
+      const f = &records.asSlice()[recordOf.asSlice()[i]].functions.asSlice()[recorded.asSlice()[i]]
+      hashInto(&mut all, seeds.asSlice()[recordOf.asSlice()[i]])
+      hashInto(&mut all, f.hash)
+      all.appendByte(@cast<u8>(Type.tagOf(hints.asSlice()[i])))
+      all.appendByte(program.isRare(i) ? 1 : 0)
+      const from = symbolStarts.asSlice()[i]
+      const own = symbols.asSlice()[from..symbolStarts.asSlice()[i + 1]]
+      nameInto(&mut all, names.asSlice()[i].asBytes())
+      const code = CU.renameLookup(names.asSlice()[i].asBytes(), places.names.asSlice(), placeSlots.asSlice())
+      if (code != NONE) {
+        nameInto(&mut all, units[places.units.asSlice()[code]].x86Fragment.functions.asSlice()[places.places.asSlice()[code]].exported.asBytes())
+      }
+      for (var k: usize = 0; k < own.len; k++) {
+        nameInto(&mut all, own[k].asBytes())
+        const at = CU.renameLookup(own[k].asBytes(), constants.names.asSlice(), slots.asSlice())
+        if (at == NONE) { continue }
+        if (contents.asSlice()[at].high == 0 && contents.asSlice()[at].low == 0) {
+          const o = &units[constants.units.asSlice()[at]].x86Fragment.objects.asSlice()[constants.places.asSlice()[at]]
+          var s = ContentHash.stream()
+          s.appendWord(@cast<u64>(o.alignment), 8)
+          s.append(o.image.asBytes())
+          contents.asMutSlice()[at] = s.finish()
+        }
+        all.appendByte(1)
+        hashInto(&mut all, contents.asSlice()[at])
+      }
+      for (var k = callStarts.asSlice()[i]; k < callStarts.asSlice()[i + 1]; k++) {
+        const callee = calls.asSlice()[k].callee
+        nameInto(&mut all, names.asSlice()[callee].asBytes())
+        // Calls of this one stay whatever it is.
+        const stays = hints.asSlice()[callee] == InlineHint.Never
+        all.appendByte(stays ? 1 : 0)
+        if (stays) { continue }
+        all.appendWord(@cast<u64>(program.sitesOf(callee)), 8)
+        all.appendByte((program.isTaken(callee) ? 1u8 : 0u8) | (program.isCyclic(callee) ? 2u8 : 0u8))
+        // Of the group itself this is still zero.
+        hashInto(&mut all, hashes.asSlice()[callee])
+      }
+    }
+    const together = all.finish()
+    for (var m: usize = 0; m < group.len; m++) {
+      const i = group[m]
+      var s = ContentHash.stream()
+      hashInto(&mut s, together)
+      s.appendWord(@cast<u64>(m), 8)
+      hashes.asMutSlice()[i] = s.finish()
+    }
+    for (var m: usize = 0; m < group.len; m++) {
+      const i = group[m]
+      if let .Some(kept) = persist.optimizedBody(outcomeKey(hashes.asSlice()[i])) {
+        if (kept.len != 0) {
+          var found: Outcome = { .known = true, .flags = kept[0], .code = Key128 { .high = 0, .low = 0 } }
+          if ((kept[0] & HAS_KEY) != 0) {
+            found.known = kept.len == 17
+            if (found.known) {
+              found.code = Key128 { .high = readU64Le(kept, 1), .low = readU64Le(kept, 9) }
+              found.known = Type.isVariant(&persist.optimizedBody(found.code), .Some)
+            }
+          }
+          outcomes.asMutSlice()[i] = found
+        }
+      }
+      if (!outcomes.asSlice()[i].known) {
+        wanted.asMutSlice()[i] = true
+        missing = true
+      }
+    }
+  }
+
+  var candidates = Vec<InlineCandidate>.new(a)
   var jobs = Vec<Job>.new(a)
-  for (var i: usize = 0; i < candidates.len(); i++) {
-    if (!result.changed.asSlice()[i]) { continue }
-    const f = &candidates.asSlice()[i].function
-    const own = CU.renameLookup(f.name(), places.names.asSlice(), placeSlots.asSlice())
-    if (own == NONE || places.units.asSlice()[own] != owners.asSlice()[i]) { continue }
-    const place = places.places.asSlice()[own]
-    var readable = Vec<DataObject>.new(shared)
-    for (var s: usize = 0; s < f.symbolCount(); s++) {
-      const at = CU.renameLookup(f.symbolName(s), constants.names.asSlice(), slots.asSlice())
-      if (at == NONE) { continue }
-      const o = &units[constants.units.asSlice()[at]].x86Fragment.objects.asSlice()[constants.places.asSlice()[at]]
-      try readable.push(DataObject {
-        .symbol = try ByteBuf.fromSlice(shared, o.symbol.asBytes()),
-        .alignment = o.alignment,
-        .image = try ByteBuf.fromSlice(shared, o.image.asBytes()),
-        .pointers = Vec<DataPointer>.new(shared),
-        .framed = false,
-        .local = false,
-        .readonly = true,
-        .exported = false,
+  if (missing) {
+    // What a function calls has to be there too, and the rest of its group.
+    for (var g = program.groupCount(); g > 0; g--) {
+      const group = program.group(g - 1)
+      var any = false
+      for (var m: usize = 0; m < group.len; m++) { if (wanted.asSlice()[group[m]]) { any = true } }
+      if (!any) { continue }
+      for (var m: usize = 0; m < group.len; m++) {
+        wanted.asMutSlice()[group[m]] = true
+        for (var k = callStarts.asSlice()[group[m]]; k < callStarts.asSlice()[group[m] + 1]; k++) {
+          const callee = calls.asSlice()[k].callee
+          if (hints.asSlice()[callee] != InlineHint.Never) { wanted.asMutSlice()[callee] = true }
+        }
+      }
+    }
+    var reads = Vec<ReadJob>.new(a)
+    var size: usize = 0
+    for (var i: usize = 0; i < n; i++) {
+      if (!wanted.asSlice()[i]) { continue }
+      const f = records.asSlice()[recordOf.asSlice()[i]].functions.asSlice()[recorded.asSlice()[i]]
+      size += f.bytes.len
+      try reads.push(ReadJob { .candidate = i, .recorded = f, .function = .None })
+    }
+    unsafe {
+      var queue: ReadQueue = {
+        .alloc = shared, .next = AtomicUsize.new(0), .jobs = reads.asMutSlice().ptr, .count = reads.len()
+      }
+      const useful = size / THREAD_BYTES + 1
+      _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runReads, reads.len(), useful < workers ? useful : workers)
+    }
+    var next: usize = 0
+    for (var i: usize = 0; i < n; i++) {
+      var f = try SsaFunction.new(shared, wanted.asSlice()[i] ? "" : names.asSlice()[i].asBytes(), 64)
+      if (wanted.asSlice()[i]) {
+        var made = replace(&mut reads.asMutSlice()[next].function, Option<SsaFunction>.None)
+        next++
+        const r = recordOf.asSlice()[i]
+        const unit = &records.asSlice()[r]
+        if let .Some(body) = made { f = body } else { return .Err(AllocError.OutOfMemory) }
+        _ = try CU.renameFunction(shared, &mut f, unit.folded.asSlice(), unit.foldedTo.asSlice(), foldIndexes.asSlice()[r].asSlice())
+        _ = try prefixes.asSlice()[r].apply(&mut f, localNames.asSlice()[r].asSlice())
+      }
+      try candidates.push(InlineCandidate {
+        .function = f,
+        .hint = hints.asSlice()[i],
+        .internal = false,
+        .addressTaken = false,
+        .trapOrigins = TrapOriginTable.empty(a),
       })
     }
+    var result = try inlineSome(a, &mut candidates, InlineBudget.directSpeed(), level == OptLevel.O3, &program, wanted.asSlice())
+    for (var i: usize = 0; i < n; i++) {
+      if (!wanted.asSlice()[i]) { continue }
+      // The code of a function that is here for its callers alone is known.
+      if (outcomes.asSlice()[i].known) { continue }
+      const flags = (result.changed.asSlice()[i] ? CHANGED : 0u8) | (result.inlined.asSlice()[i] != 0 ? INLINED : 0u8)
+      outcomes.asMutSlice()[i].flags = flags
+      const kept: [1]u8 = { flags }
+      if ((flags & CHANGED) == 0) { _ = try persist.storeOptimizedBody(outcomeKey(hashes.asSlice()[i]), kept[..]) }
+    }
+  }
+  var inlined = false
+  for (var i: usize = 0; i < n; i++) { if ((outcomes.asSlice()[i].flags & INLINED) != 0) { inlined = true } }
+  if (!inlined) { return .Ok(0) }
+
+  for (var i: usize = 0; i < n; i++) {
+    const outcome = outcomes.asSlice()[i]
+    if ((outcome.flags & CHANGED) == 0) { continue }
+    const own = CU.renameLookup(names.asSlice()[i].asBytes(), places.names.asSlice(), placeSlots.asSlice())
+    if (own == NONE || places.units.asSlice()[own] != owners.asSlice()[i]) { continue }
+    const place = places.places.asSlice()[own]
     try jobs.push(Job {
       .candidate = i,
       .place = place,
       .record = recordOf.asSlice()[i],
       .exported = try ByteBuf.fromSlice(shared, units[owners.asSlice()[i]].x86Fragment.functions.asSlice()[place].exported.asBytes()),
-      .readable = readable,
+      .readable = outcome.known ? Vec<DataObject>.new(shared) : try readableBy(shared, units, &constants, slots.asSlice(), &candidates.asSlice()[i].function),
       .key = .None,
       .code = ByteBuf.new(shared),
-      .cached = false,
+      .cached = outcome.known,
     })
   }
-  var turns = try Vec<Turn>.withCapacity(a, jobs.len())
+  var turns = Vec<Turn>.new(a)
   for (var i: usize = 0; i < jobs.len(); i++) {
-    try turns.push(Turn {
-      .job = i, .size = candidates.asSlice()[jobs.asSlice()[i].candidate].function.heldCount()
-    })
-  }
-  sortBy<Turn>(turns.asMutSlice(), largestFirst)
-  unsafe {
-    var queue: Queue = {
-      .alloc = shared, .next = AtomicUsize.new(0), .jobs = jobs.asMutSlice().ptr, .order = turns.asSlice().ptr, .count = jobs.len(),
-      .candidates = candidates.asMutSlice().ptr, .records = records.asSlice().ptr, .persist = @cast<*const PersistCache>(persist),
+    if (!jobs.asSlice()[i].cached) {
+      try turns.push(Turn {
+        .job = i, .size = candidates.asSlice()[jobs.asSlice()[i].candidate].function.heldCount()
+      })
     }
-    _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runJobs, jobs.len(), workers)
+  }
+  if (!turns.isEmpty()) {
+    sortBy<Turn>(turns.asMutSlice(), largestFirst)
+    unsafe {
+      var queue: Queue = {
+        .alloc = shared, .next = AtomicUsize.new(0), .jobs = jobs.asMutSlice().ptr, .order = turns.asSlice().ptr, .count = turns.len(),
+        .candidates = candidates.asMutSlice().ptr, .records = records.asSlice().ptr, .persist = @cast<*const PersistCache>(persist),
+      }
+      _ = try runWorkers(a, { .context = @cast<*const void>(&queue) }, &runJobs, turns.len(), workers)
+    }
   }
 
   var changed: usize = 0
   for (var i: usize = 0; i < jobs.len(); i++) {
     const job = &jobs.asSlice()[i]
     var unit = &mut units[owners.asSlice()[job.candidate]]
+    const outcome = outcomes.asSlice()[job.candidate]
+    const id = outcomeKey(hashes.asSlice()[job.candidate])
     var done = false
-    if (job.cached) {
-      if let .Some(key) = job.key {
-        if let .Some(code) = persist.optimizedBody(key) { done = try CU.replaceFunction(a, unit, job.place, code) }
+    if (outcome.known) {
+      const code = persist.optimizedBody((outcome.flags & HAS_KEY) != 0 ? outcome.code : id)
+      if let .Some(bytes) = code {
+        done = try CU.replaceFunction(a, unit, job.place, bytes[((outcome.flags & HAS_KEY) != 0 ? 0usize : 1usize)..])
       }
     } else {
-      done = try CU.replaceFunction(a, unit, job.place, job.code.asBytes())
+      var kept = ByteBuf.new(a)
       if let .Some(key) = job.key {
-        if (!job.code.isEmpty()) { _ = try persist.storeOptimizedBody(key, job.code.asBytes()) }
+        try kept.push(outcome.flags | HAS_KEY)
+        try appendU64Le(&mut kept, key.high)
+        try appendU64Le(&mut kept, key.low)
+        if (job.cached) {
+          if let .Some(code) = persist.optimizedBody(key) { done = try CU.replaceFunction(a, unit, job.place, code) }
+        } else {
+          done = try CU.replaceFunction(a, unit, job.place, job.code.asBytes())
+          if (!job.code.isEmpty()) { _ = try persist.storeOptimizedBody(key, job.code.asBytes()) }
+        }
+      } else {
+        done = try CU.replaceFunction(a, unit, job.place, job.code.asBytes())
+        try kept.push(outcome.flags)
+        try kept.pushBytes(job.code.asBytes())
       }
+      _ = try persist.storeOptimizedBody(id, kept.asBytes())
     }
     if (done) { changed++ }
   }

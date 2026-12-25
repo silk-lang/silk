@@ -1,0 +1,447 @@
+//! LLVM work for modules of the program that are done while the front end still has others. It leaves
+//! nothing but objects and their lists in the cache (`driver.llvm_units`), where the link finds them. What is
+//! missing there, or fails here, the link compiles, so nothing depends on this.
+//!
+//! The work comes in pieces that threads without other work take ([`LlvmAhead.work`]): reading what
+//! others may copy of a unit, dividing a unit, and compiling one of its modules. One thread loads LLVM
+//! while the others go on with something else.
+import backend.bitcode { DebugInfo, ImportUnit, UnitImports }
+import backend.llvm_native as llvm_native
+import driver.llvm_units as llvm_units
+import driver.llvm_units { LlvmDivision, LlvmUnit }
+import driver.timeline as timeline
+import lang.llvm_codegen as LLVM
+import lang.llvm_codegen { CcTools, ModuleOptions }
+import lang.options { CcOptLevel }
+import semantic.ctarget { CTarget }
+import semantic.target { Id }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.sync { Condvar, Mutex, RwLock }
+import std.sync.atomic { AtomicUsize, Ordering }
+test import backend.bitcode { Module, linkExternal }
+test import lang.options { CcLto }
+test import std.mem.system { SystemAllocator }
+test import std.testing { expectEqual, expectOk, expectTrue, tempDir, testAlloc }
+
+/// How the link is going to compile its units (`driver.runLlvmBackend`).
+pub owned struct AheadPlan {
+  pub target: Id,
+  pub options: ModuleOptions,
+  /// `LlvmDivision`.
+  pub directory: ByteBuf,
+  pub identity: ByteBuf,
+  pub movable: bool,
+  /// Whether units take in functions of others.
+  pub imports: bool,
+  /// Whether there is debug information, and the directory it names.
+  pub lines: bool,
+  pub workingDir: ByteBuf,
+}
+
+/// The code of a module.
+pub owned struct AheadUnit {
+  /// The number of the module, and of those it imports.
+  pub id: usize,
+  pub needs: Vec<usize>,
+  pub fragments: ByteBuf,
+  pub file: ByteBuf,
+  /// `LlvmUnit.prefix`.
+  pub prefix: ByteBuf,
+  /// Its number in the link.
+  pub place: usize,
+}
+
+owned struct Waiting {
+  unit: AheadUnit,
+  // Its number in `LlvmAhead.imports`.
+  added: usize,
+}
+
+owned struct Part { unit: usize, index: usize, fragment: ByteBuf, debug: ByteBuf }
+
+// A unit that has modules left to compile.
+owned struct Open { unit: LlvmUnit, objects: Vec<ByteBuf>, left: usize, failed: bool }
+
+enum Library { Unknown, Wanted, Loading, Ready }
+
+owned struct Work {
+  // Modules wait until it is ready.
+  library: Library,
+  // Units that others may copy from, but nobody has read yet.
+  unread: Vec<AheadUnit>,
+  // Those that miss something that they import, and by module, whether it is there with all that it imports.
+  held: Vec<Waiting>,
+  arrived: Vec<bool>,
+  units: Vec<Waiting>,
+  open: Vec<Open>,
+  parts: Vec<Part>,
+  // The pieces that wait or that somebody has, and how many of them are units.
+  left: usize,
+  undivided: usize,
+  // Whether no more units come.
+  closed: bool,
+  // Whether nobody needs what is left.
+  dropped: bool,
+}
+
+pub owned struct LlvmAhead {
+  plan: AheadPlan,
+  work: Mutex<Work>,
+  // No piece is left.
+  finished: Condvar,
+  imports: RwLock<UnitImports>,
+  alloc: AllocRef,
+  tag: AtomicUsize,
+}
+
+// The parts have their own locks, and `plan` does not change.
+unsafe impl Send for LlvmAhead {}
+unsafe impl Sync for LlvmAhead {}
+
+owned enum Piece { Load, Read(AheadUnit), Unit(Waiting), Module(Part), None }
+
+fn hasNeeds(unit: &Waiting, arrived: &[bool]) -> bool {
+  const needs = unit.unit.needs.asSlice()
+  for (var n: usize = 0; n < needs.len; n++) {
+    if (needs[n] >= arrived.len || !arrived[needs[n]]) { return false }
+  }
+  return true
+}
+
+fn nextPiece(work: &mut Work) -> Piece {
+  if (work.library == Library.Wanted) {
+    work.library = .Loading
+    return .Load
+  }
+  if let .Some(unit) = work.unread.pop() { return .Read(unit) }
+  if let .Some(unit) = work.units.pop() { return .Unit(unit) }
+  if (work.library != Library.Ready) { return .None }
+  // The largest, so that no large one is left when all others are done.
+  const parts = work.parts.asSlice()
+  var best = 0usize
+  for (var n: usize = 1; n < parts.len; n++) {
+    if (parts[n].fragment.len() + parts[n].debug.len() > parts[best].fragment.len() + parts[best].debug.len()) { best = n }
+  }
+  if (parts.len != 0) {
+    if let .Some(part) = work.parts.swapRemove(best) { return .Module(part) }
+  }
+  return .None
+}
+
+impl LlvmAhead {
+  /// `alloc` is for all threads.
+  pub fn new(alloc: AllocRef, plan: AheadPlan) -> Self {
+    const work: Work = {
+      .library = .Unknown, .unread = Vec<AheadUnit>.new(alloc), .held = Vec<Waiting>.new(alloc),
+      .arrived = Vec<bool>.new(alloc), .units = Vec<Waiting>.new(alloc), .open = Vec<Open>.new(alloc),
+      .parts = Vec<Part>.new(alloc), .left = 0, .undivided = 0, .closed = false, .dropped = false,
+    }
+    return {
+      .plan = plan, .work = Mutex<Work>.new(work), .finished = Condvar.new(), .imports = RwLock<UnitImports>.new(UnitImports.new(alloc)),
+      .alloc = alloc, .tag = AtomicUsize.new(0),
+    }
+  }
+
+  /// Whether modules take in functions of others.
+  pub fn copies(self: &Self) -> bool { return self.plan.imports }
+
+  /// Whether pieces wait or somebody has some.
+  pub fn busy(self: &Self) -> bool {
+    var guard = self.work.lock()
+    return guard.get().left != 0
+  }
+
+  /// Adds the one piece that a unit starts with.
+  pub fn offer(self: &Self, unit: AheadUnit) -> Result<bool, AllocError> {
+    var guard = self.work.lock()
+    const work = guard.getMut()
+    if (self.plan.imports) { try work.unread.push(unit) } else { try work.units.push(Waiting { .unit = unit, .added = 0 }) }
+    work.left++
+    work.undivided++
+    return .Ok(true)
+  }
+
+  // Lets others copy from `unit`. Answers how many units have all they need now.
+  fn read(self: &Self, unit: AheadUnit) -> Result<usize, AllocError> {
+    const own = try ImportUnit.read(self.alloc, unit.fragments.asBytes())
+    var added = 0usize
+    {
+      var guard = self.imports.write()
+      const all = guard.getMut()
+      added = all.len()
+      try all.add(own, unit.place)
+    }
+    var guard = self.work.lock()
+    const work = guard.getMut()
+    if (work.dropped) { return .Ok(0) }
+    while (work.arrived.len() <= unit.id) { try work.arrived.push(false) }
+    try work.held.push(Waiting { .unit = unit, .added = added })
+    var found = 0usize
+    var n = 0usize
+    while (n < work.held.len()) {
+      if (!hasNeeds(&work.held.asSlice()[n], work.arrived.asSlice())) {
+        n++
+        continue
+      }
+      if let .Some(ready) = work.held.swapRemove(n) {
+        work.arrived.asMutSlice()[ready.unit.id] = true
+        try work.units.push(ready)
+        work.left++
+        work.undivided++
+        found++
+      }
+      // Others can have waited for this one.
+      n = 0
+    }
+    return .Ok(found)
+  }
+
+  // Answers how many pieces there are now.
+  fn divide(self: &Self, waiting: Waiting) -> Result<usize, AllocError> {
+    const a = self.alloc
+    const plan = &self.plan
+    var fragments = waiting.unit.fragments
+    if (plan.imports) {
+      var all = self.imports.read()
+      const copies = try all.get().copiesFor(a, waiting.added)
+      try fragments.pushBytes(copies.asBytes())
+    }
+    var about: Option<DebugInfo> = .None
+    if (plan.lines) {
+      const file = waiting.unit.file.asBytes()
+      var files = Vec<ByteBuf>.new(a)
+      try files.push(try ByteBuf.fromSlice(a, file))
+      about = .Some(try DebugInfo.about(a, "silk", plan.workingDir.asBytes(), plan.options.optLevel != CcOptLevel.O0,
+        plan.target == Id.X8664UnknownLinuxGnu, file, files.asSlice()))
+    }
+    var units = Vec<LlvmUnit>.new(a)
+    try units.push(LlvmUnit.make(a, fragments, about, waiting.unit.prefix))
+    const division: LlvmDivision = {
+      .directory = plan.directory.asStr(), .identity = plan.identity.asBytes(),
+      .inlines = plan.options.optLevel != CcOptLevel.O0, .movable = plan.movable, .shareable = false,
+    }
+    try llvm_units.divide(a, &mut units, &division, 1)
+    var unit = match units.pop() { .Some(v) => v, .None => { return .Ok(0) } }
+    const count = unit.parts.len()
+    if (!unit.objects.isEmpty() || count == 0) { return .Ok(0) }
+    unit.fragments = ByteBuf.new(a)
+    var objects = try Vec<ByteBuf>.withCapacity(a, count)
+    var parts = try Vec<Part>.withCapacity(a, count)
+    for (var n: usize = 0; n < count; n++) {
+      const part = &mut unit.parts.asMutSlice()[n]
+      try objects.push(ByteBuf.new(a))
+      try parts.push(Part {
+        .unit = 0, .index = n, .fragment = replace(&mut part.fragment, ByteBuf.new(a)), .debug = replace(&mut part.debug, ByteBuf.new(a))
+      })
+    }
+    var guard = self.work.lock()
+    const work = guard.getMut()
+    if (work.dropped) { return .Ok(0) }
+    const at = work.open.len()
+    try work.parts.reserve(count)
+    try work.open.push(Open { .unit = unit, .objects = objects, .left = count, .failed = false })
+    while (true) {
+      if let .Some(part) = parts.pop() {
+        part.unit = at
+        try work.parts.push(part)
+      } else { break }
+    }
+    work.left += count
+    if (work.library == Library.Ready) { return .Ok(count) }
+    if (work.library != Library.Unknown) { return .Ok(0) }
+    work.library = .Wanted
+    work.left++
+    return .Ok(1)
+  }
+
+  fn compile(self: &Self, part: &Part) -> Result<bool, AllocError> {
+    const a = self.alloc
+    const plan = &self.plan
+    const target = CTarget.forId(plan.target)
+    var tag = try ByteBuf.fromStr(a, "a")
+    try tag.pushU64(@cast<u64>(self.tag.fetchAdd(1, Ordering.Relaxed)))
+    // The link falls back on Clang.
+    const tools = CcTools.none(a)
+    var made: Option<ByteBuf> = match LLVM.moduleObject(a, &tools, part.fragment.asBytes(), part.debug.asBytes(), &target,
+      plan.options, plan.directory.asStr(), plan.identity.asBytes(), tag.asBytes()) {
+      .Ok(object) => .Some(object),
+      .Err(_) => .None,
+    }
+    var done: Option<Open> = .None
+    {
+      var guard = self.work.lock()
+      const open = &mut guard.getMut().open.asMutSlice()[part.unit]
+      if let .Some(object) = made { open.objects.asMutSlice()[part.index] = object } else { open.failed = true }
+      open.left--
+      if (open.left == 0) {
+        const empty: Open = {
+          .unit = LlvmUnit.make(a, ByteBuf.new(a), .None, ByteBuf.new(a)), .objects = Vec<ByteBuf>.new(a), .left = 0, .failed = false,
+        }
+        done = .Some(replace(open, empty))
+      }
+    }
+    if let .Some(open) = done {
+      if (open.failed) { return .Ok(false) }
+      var units = Vec<LlvmUnit>.new(a)
+      try units.push(open.unit)
+      var lines = Vec<Vec<u64>>.new(a)
+      _ = try llvm_units.gather(a, &mut units, plan.directory.asStr(), open.objects.asSlice(), &mut lines)
+    }
+    return .Ok(true)
+  }
+
+  /// Does a piece if one waits. Answers how many it led to.
+  pub fn work(self: &Self) -> usize {
+    var piece: Piece = .None
+    {
+      var guard = self.work.lock()
+      piece = nextPiece(guard.getMut())
+    }
+    var more = 0usize
+    var unit = false
+    match piece {
+      .Load => {
+        timeline.mark("load", timeline.NO_MODULE, false)
+        llvm_native.load()
+        timeline.mark("load", timeline.NO_MODULE, true)
+        var guard = self.work.lock()
+        const work = guard.getMut()
+        work.library = .Ready
+        more = work.parts.len()
+      },
+      .Read(own) => {
+        unit = true
+        timeline.mark("read", @cast<u32>(own.id), false)
+        more = match self.read(own) { .Ok(n) => n, .Err(_) => 0 }
+        timeline.mark("read", timeline.NO_MODULE, true)
+      },
+      .Unit(own) => {
+        unit = true
+        timeline.mark("divide", @cast<u32>(own.unit.id), false)
+        more = match self.divide(own) { .Ok(n) => n, .Err(_) => 0 }
+        timeline.mark("divide", timeline.NO_MODULE, true)
+      },
+      .Module(part) => {
+        timeline.mark("llvm", timeline.NO_MODULE, false)
+        _ = self.compile(&part)
+        timeline.mark("llvm", timeline.NO_MODULE, true)
+      },
+      .None => { return 0 },
+    }
+    var last = false
+    {
+      var guard = self.work.lock()
+      const work = guard.getMut()
+      work.left--
+      if (unit) { work.undivided-- }
+      last = unit && work.closed && work.undivided == 0
+      if (work.left == 0) { self.finished.notifyAll() }
+    }
+    if (last) { self.forget() }
+    return more
+  }
+
+  // Nobody copies from the units any more.
+  fn forget(self: &Self) {
+    var guard = self.imports.write()
+    _ = replace(guard.getMut(), UnitImports.new(self.alloc))
+  }
+
+  /// Leaves what nobody has begun with to the link.
+  pub fn discard(self: &Self) {
+    var guard = self.work.lock()
+    const work = guard.getMut()
+    work.dropped = true
+    work.left -= work.unread.len() + work.units.len() + work.parts.len() + (work.library == Library.Wanted ? 1usize : 0usize)
+    work.undivided -= work.unread.len() + work.units.len()
+    if (work.library == Library.Wanted) { work.library = .Unknown }
+    work.unread.clear()
+    work.units.clear()
+    work.parts.clear()
+    if (work.left == 0) { self.finished.notifyAll() }
+  }
+
+  /// Waits until no piece is left. No more units may come.
+  pub fn finish(self: &Self) {
+    var last = false
+    {
+      var guard = self.work.lock()
+      const work = guard.getMut()
+      last = !work.closed && work.undivided == 0
+      work.closed = true
+    }
+    if (last) { self.forget() }
+    var guard = self.work.lock()
+    while (guard.get().left != 0) { self.finished.wait(&mut guard) }
+  }
+}
+
+test "lang.llvm_ahead leaves the objects that a link looks for, whatever the order modules are done in" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    const a = testAlloc()
+    var td = expectOk(tempDir())
+    // The second calls the first.
+    var fragments = Vec<ByteBuf>.new(a)
+    var none: [1]u64 = {}
+    for (var n: usize = 0; n < 2; n++) {
+      var m = Module.new(a)
+      const word = expectOk(m.integer(32))
+      const ty = expectOk(m.function(word, none[0..0], false))
+      const callee = n == 0 ? 0u64 : expectOk(m.declareFunction("small", ty, 0))
+      const f = expectOk(m.defineFunction(n == 0 ? "small" : "user", ty, linkExternal(), 0))
+      expectOk(m.beginBody(f, none[0..0], none[0..0]))
+      const entry = expectOk(m.newBlock(0))
+      m.startBlock(entry)
+      const value = n == 0 ? expectOk(m.intConst(word, 7)) : expectOk(m.call(ty, callee, none[0..0], 0, false))
+      expectOk(m.ret(value))
+      expectOk(m.endBody())
+      expectOk(fragments.push(expectOk(m.serialize())))
+    }
+    const target = CTarget.forId(Id.X8664UnknownLinuxGnu)
+    const options: ModuleOptions = { .optLevel = CcOptLevel.O2, .lto = CcLto.None, .wasmSjlj = false }
+    expectTrue(expectOk(LLVM.nativeBackendActive(a, &target, options)))
+    const identity = expectOk(LLVM.moduleIdentity(a, &CcTools.none(a), &target, options, true))
+    var system: SystemAllocator = { ._reserved = 0 }
+    const shared = unsafe { (*@cast<*SystemAllocator>(&system)).syncAllocRef() }.asAllocRef()
+    // What nobody took before `discard` is left to the link.
+    for (var round: usize = 0; round < 2; round++) {
+      const dropped = round == 0
+      const plan: AheadPlan = {
+        .target = Id.X8664UnknownLinuxGnu, .options = options, .directory = expectOk(ByteBuf.fromStr(shared, td.path())),
+        .identity = expectOk(identity.clone(shared)), .movable = true, .imports = true, .lines = false, .workingDir = ByteBuf.new(shared),
+      }
+      const ahead = LlvmAhead.new(shared, plan)
+      for (var n: usize = 2; n > 0; n--) {
+        var needs = Vec<usize>.new(shared)
+        if (n == 2) { expectOk(needs.push(0)) }
+        expectOk(ahead.offer(AheadUnit {
+          .id = n - 1, .needs = needs, .fragments = expectOk(fragments.asSlice()[n - 1].clone(shared)), .file = ByteBuf.new(shared),
+          .prefix = ByteBuf.new(shared), .place = n - 1,
+        }))
+        // The second has to wait for the first.
+        if (!dropped) { expectEqual(ahead.work(), n == 2 ? 0usize : 2usize) }
+      }
+      if (dropped) { ahead.discard() }
+      while (ahead.busy()) { _ = ahead.work() }
+      ahead.finish()
+
+      const copies = expectOk(llvm_units.copiesOf(a, fragments.asSlice(), 2))
+      expectTrue(!copies.asSlice()[1].isEmpty())
+      var units = Vec<LlvmUnit>.new(a)
+      for (var n: usize = 0; n < 2; n++) {
+        var unit = expectOk(fragments.asSlice()[n].clone(a))
+        expectOk(unit.pushBytes(copies.asSlice()[n].asBytes()))
+        expectOk(units.push(LlvmUnit.make(a, unit, .None, ByteBuf.new(a))))
+      }
+      const division: LlvmDivision = {
+        .directory = td.path(), .identity = identity.asBytes(), .inlines = true, .movable = true, .shareable = false,
+      }
+      expectOk(llvm_units.divide(a, &mut units, &division, 1))
+      for (var n: usize = 0; n < 2; n++) { expectEqual(units.asSlice()[n].objects.len(), dropped ? 0usize : 1usize) }
+    }
+  }
+}
