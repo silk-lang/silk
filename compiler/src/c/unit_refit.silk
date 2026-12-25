@@ -1,0 +1,200 @@
+//! Reuse of a compiled unit whose sources changed only where that does not matter to it.
+//!
+//! A comment, a blank line or other spacing leaves the tokens of a file as they were. The unit then
+//! compiles to the same code, and only the places in its debug information are different. `refit`
+//! recognizes such a unit from the sources alone, without preprocessing it, and moves those places.
+import backend.dwarf_debug { readPlaces, withPlaces }
+import c.ident { IdentTable }
+import c.persist_cache {
+  CachedUnitFragment,
+  INPUT_LINES,
+  INPUT_SOURCE,
+  PersistCache,
+  TokenPlaces,
+  tokenPlaces,
+}
+import c.token { TokenFile }
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// The entry of `UnitInputs.sites` for a line number that belongs to no file.
+pub const NO_SITE: u16 = 0xFFFF
+
+const USIZE_MAX: usize = ~0usize
+
+// A file whose tokens are the same as before at other places.
+owned struct Moved {
+  input: usize,
+  old: TokenPlaces,
+  now: TokenPlaces,
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i: usize = 0; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+fn sameWords(left: &[u32], right: &[u32]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i: usize = 0; i < left.len; i++) { if (left[i] != right[i]) { return false } }
+  return true
+}
+
+impl Moved {
+  // The first token that was at `line`, `column` or after it.
+  fn tokenFrom(self: &Self, line: u32, column: u32) -> usize {
+    const lines = self.old.lines.asSlice()
+    const cols = self.old.cols.asSlice()
+    var low: usize = 0
+    var high = lines.len
+    while (low < high) {
+      const mid = low + (high - low) / 2
+      if (lines[mid] < line || (lines[mid] == line && cols[mid] < column)) {
+        low = mid + 1
+      } else {
+        high = mid
+      }
+    }
+    return low
+  }
+
+  // The line where everything that was on `line` is now.
+  fn lineOf(self: &Self, line: u64) -> Option<u64> {
+    if (line > 0xFFFFFFFF) { return .None }
+    const old = self.old.lines.asSlice()
+    const now = self.now.lines.asSlice()
+    const first = self.tokenFrom(@cast<u32>(line), 0)
+    if (first == old.len || @cast<u64>(old[first]) != line) { return .None }
+    for (var i = first + 1; i < old.len && @cast<u64>(old[i]) == line; i++) {
+      if (now[i] != now[first]) { return .None }
+    }
+    return .Some(@cast<u64>(now[first]))
+  }
+}
+
+fn indexOf(moved: &[Moved], input: usize) -> usize {
+  for (var i: usize = 0; i < moved.len; i++) { if (moved[i].input == input) { return i } }
+  return USIZE_MAX
+}
+
+// Moves the line number that the next entry of `sites` belongs to.
+fn moveSite(line: &mut u64, sites: &[u8], next: &mut usize, moved: &[Moved]) -> bool {
+  if (*next + 2 > sites.len) { return false }
+  const site = @cast<u16>(sites[*next]) | (@cast<u16>(sites[*next + 1]) << 8)
+  *next += 2
+  if (site == NO_SITE) { return true }
+  const which = indexOf(moved, @cast<usize>(site))
+  if (which == USIZE_MAX) { return true }
+  if let .Some(now) = moved[which].lineOf(*line) {
+    *line = now
+    return true
+  }
+  return false
+}
+
+fn moveLines(a: AllocRef, unit: &mut CachedUnitFragment, moved: &[Moved]) -> Result<bool, AllocError> {
+  var debug = match try readPlaces(a, unit.encodedDwarf.asBytes()) {
+    .Some(found) => found,
+    .None => { return .Ok(false) },
+  }
+  // For each file of the line table, which entry of `moved` it is.
+  const inputs = unit.inputs.files.asSlice()
+  var byFile = Vec<usize>.new(a)
+  for (var f: usize = 0; f < debug.files.len(); f++) {
+    const path = debug.files.asSlice()[f].asBytes()
+    var at: usize = 0
+    while (at < inputs.len && !sameBytes(inputs[at].path.asBytes(), path)) { at++ }
+    if (at == inputs.len) { return .Ok(false) }
+    try byFile.push(indexOf(moved, at))
+  }
+
+  const sites = unit.inputs.sites.asBytes()
+  var next: usize = 0
+  var globals = debug.globals.asMutSlice()
+  for (var i: usize = 0; i < globals.len; i++) {
+    if (!moveSite(&mut globals[i], sites, &mut next, moved)) { return .Ok(false) }
+  }
+  var subs = debug.functions.asMutSlice()
+  for (var i: usize = 0; i < subs.len; i++) {
+    var vars = subs[i].vars.asMutSlice()
+    for (var k: usize = 0; k < vars.len; k++) {
+      if (!moveSite(&mut vars[k], sites, &mut next, moved)) { return .Ok(false) }
+    }
+    if (!moveSite(&mut subs[i].declLine, sites, &mut next, moved)) { return .Ok(false) }
+    var rows = subs[i].lines.asMutSlice()
+    for (var k: usize = 0; k < rows.len; k++) {
+      const file = rows[k].file
+      if (file == 0 || file > @cast<u64>(byFile.len()) || rows[k].line > 0xFFFFFFFF) { return .Ok(false) }
+      const which = byFile.asSlice()[@cast<usize>(file - 1)]
+      if (which == USIZE_MAX) { continue }
+      const map = &moved[which]
+      const line = @cast<u32>(rows[k].line)
+      const column = @cast<u32>(rows[k].column)
+      const at = map.tokenFrom(line, column)
+      if (at == map.now.lines.len() || map.old.lines.asSlice()[at] != line || map.old.cols.asSlice()[at] != column) {
+        return .Ok(false)
+      }
+      rows[k].line = @cast<u64>(map.now.lines.asSlice()[at])
+      rows[k].column = @cast<u64>(map.now.cols.asSlice()[at])
+    }
+  }
+  if (next != sites.len) { return .Ok(false) }
+  var placed = match try withPlaces(a, unit.encodedDwarf.asBytes(), &debug) {
+    .Some(bytes) => bytes,
+    .None => { return .Ok(false) },
+  }
+  unit.encodedDwarf = placed
+  return .Ok(true)
+}
+
+/// Brings `unit`, of which some files have changed, up to date with them. Returns `false` when it
+/// has to be compiled again, and leaves it in no useful state then.
+///
+/// `fixedPlaces` says that `unit` has places in a form that this cannot change.
+pub fn refit(
+  a: AllocRef,
+  unit: &mut CachedUnitFragment,
+  persist: &mut PersistCache,
+  fixedPlaces: bool,
+) -> Result<bool, AllocError> {
+  const changed = unit.changed.asSlice()
+  var moved = Vec<Moved>.new(a)
+  var idents: Option<IdentTable> = .None
+  for (var i: usize = 0; i < changed.len; i++) {
+    var file = &mut unit.inputs.files.asMutSlice()[changed[i]]
+    if ((file.flags & INPUT_SOURCE) == 0) { return .Ok(false) }
+    var text = match fs.readFile(a, file.path.asStr()) {
+      .Ok(read) => read,
+      .Err(_) => { return .Ok(false) },
+    }
+    const hash = ContentHash.of(text.asBytes())
+    if (ContentHash.equals(hash, file.hash)) { continue }
+    var old = match try persist.loadTokenPlaces(file.hash, file.dialect) {
+      .Some(found) => found,
+      .None => { return .Ok(false) },
+    }
+    if (Type.isVariant(&idents, .None)) { idents = .Some(try IdentTable.new(a)) }
+    var names = &mut Type.payload(&mut idents, .Some)
+    var tokens = try TokenFile.lex(a, text.asBytes(), hash, file.dialect, names)
+    var now = try tokenPlaces(a, &tokens)
+    // A diagnostic has a place of its own.
+    if (old.hasDiags || now.hasDiags || !ContentHash.equals(old.digest, now.digest)) { return .Ok(false) }
+    // The next edit is compared with this one.
+    try persist.storeTokenPlaces(hash, file.dialect, &now)
+    file.hash = hash
+    if (sameWords(old.lines.asSlice(), now.lines.asSlice()) && sameWords(old.cols.asSlice(), now.cols.asSlice())) {
+      continue
+    }
+    if ((file.flags & INPUT_LINES) != 0) { return .Ok(false) }
+    try moved.push(Moved { .input = changed[i], .old = old, .now = now })
+  }
+  if (moved.len() == 0) { return .Ok(true) }
+  if (fixedPlaces || !unit.stderrBytes.isEmpty()) { return .Ok(false) }
+  if (unit.encodedDwarf.isEmpty()) { return .Ok(true) }
+  return moveLines(a, unit, moved.asSlice())
+}

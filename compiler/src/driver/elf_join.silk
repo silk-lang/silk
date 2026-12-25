@@ -1,0 +1,532 @@
+//! Makes one relocatable ELF64 object for x86-64 of several that LLVM compiled from the modules of a
+//! unit (`backend.bitcode.partition`). It reads as if the unit had been one module: sections of the same
+//! name become one, and a `static` that several modules use is local again.
+import backend.bitcode as bitcode
+import semantic.intern_index { InternIndex, NO_ENTRY }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { appendU16Le, appendU32Le, appendU64Le, readU16Le, readU32Le, readU64Le }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text as text
+test import driver.elf_input { parseRelocatable }
+test import driver.llvm_units { SHARED_PREFIX }
+test import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, testAlloc }
+
+const SHT_NULL: u32 = 0
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
+const SHT_RELA: u32 = 4
+const SHT_NOBITS: u32 = 8
+const SHT_REL: u32 = 9
+const SHT_GROUP: u32 = 17
+const SHT_SYMTAB_SHNDX: u32 = 18
+const SHT_LLVM_ADDRSIG: u32 = 0x6fff4c03
+const SHF_LINK_ORDER: u64 = 0x80
+const SHN_LORESERVE: u32 = 0xff00
+const SHF_INFO_LINK: u64 = 0x40
+const STT_SECTION: u8 = 3
+const STT_FILE: u8 = 4
+const HEADER: usize = 64
+const NOWHERE: usize = ~0usize
+
+// A section of the result. Section `n` has the number `n + 1`, and so has its symbol.
+owned struct Section {
+  name: ByteBuf,
+  kind: u32,
+  flags: u64,
+  entry: u64,
+  align: u64,
+  size: u64,
+  bytes: ByteBuf,
+  relocations: ByteBuf,
+}
+
+struct Symbol { name: usize, length: usize, info: u8, other: u8, section: u32, value: u64, size: u64 }
+
+owned struct Join {
+  alloc: AllocRef,
+  sections: Vec<Section>,
+  /// Their places by name.
+  byTitle: InternIndex,
+  /// The names of both kinds of symbols.
+  names: ByteBuf,
+  locals: Vec<Symbol>,
+  globals: Vec<Symbol>,
+  byName: InternIndex,
+}
+
+struct Header {
+  name: u32, kind: u32, flags: u64, offset: usize, size: usize, link: u32, info: u32, align: u64, entry: u64
+}
+
+// Section `n` of `bytes`, whose table is at `table`. None when it lies outside.
+fn headerAt(bytes: &[u8], table: usize, n: usize) -> Option<Header> {
+  const at = table + n * 64
+  const h: Header = {
+    .name = readU32Le(bytes, at), .kind = readU32Le(bytes, at + 4), .flags = readU64Le(bytes, at + 8),
+    .offset = @cast<usize>(readU64Le(bytes, at + 24)), .size = @cast<usize>(readU64Le(bytes, at + 32)),
+    .link = readU32Le(bytes, at + 40), .info = readU32Le(bytes, at + 44), .align = readU64Le(bytes, at + 48), .entry = readU64Le(bytes, at + 56),
+  }
+  if (h.kind != SHT_NULL && h.kind != SHT_NOBITS && (h.offset > bytes.len || h.size > bytes.len - h.offset)) { return .None }
+  return .Some(h)
+}
+
+// The text at `at` of a string table up to its zero.
+fn nameAt<'a>(strings: &'a [u8], at: usize) -> &'a [u8] {
+  if (at >= strings.len) { return strings[0..0] }
+  var end = at
+  while (end < strings.len && strings[end] != 0) { end++ }
+  return strings[at..end]
+}
+
+// Where the contents of an input section are in the result.
+struct Placed { section: usize, offset: u64 }
+
+impl Join {
+  fn sectionFor(self: &mut Self, name: &[u8], h: &Header) -> Result<usize, AllocError> {
+    const hash = InternIndex.hashBytes(0, name)
+    for (var n = self.byTitle.first(hash); n != NO_ENTRY; n = self.byTitle.after(n)) {
+      const s = &self.sections.asSlice()[n]
+      if (s.kind == h.kind && s.flags == h.flags && s.entry == h.entry && text.eq(s.name.asStr(), name)) { return .Ok(n) }
+    }
+    const a = self.alloc
+    try self.sections.push(Section {
+      .name = try ByteBuf.fromSlice(a, name), .kind = h.kind, .flags = h.flags, .entry = h.entry, .align = 1, .size = 0,
+      .bytes = ByteBuf.new(a), .relocations = ByteBuf.new(a),
+    })
+    _ = try self.byTitle.record(hash)
+    return .Ok(self.sections.len() - 1)
+  }
+
+  fn place(self: &mut Self, name: &[u8], h: &Header, contents: &[u8]) -> Result<Placed, AllocError> {
+    const n = try self.sectionFor(name, h)
+    const s = &mut self.sections.asMutSlice()[n]
+    // Every module says the same.
+    if (text.eq(name, ".comment") && text.eq(s.bytes.asStr(), contents)) { return .Ok(Placed { .section = n, .offset = 0 }) }
+    const align = h.align == 0 ? 1u64 : h.align
+    if (align > s.align) { s.align = align }
+    const offset = (s.size + align - 1) / align * align
+    if (h.kind != SHT_NOBITS) {
+      try s.bytes.pushRepeated((h.flags & 4) != 0 ? 0x90 : 0, @cast<usize>(offset - s.size))
+      try s.bytes.pushBytes(contents)
+    }
+    s.size = offset + @cast<u64>(h.size)
+    return .Ok(Placed { .section = n, .offset = offset })
+  }
+
+  fn nameOf<'a>(self: &'a Self, symbol: &Symbol) -> &'a [u8] { return self.names.asBytes()[symbol.name..symbol.name + symbol.length] }
+
+  fn addSymbol(self: &mut Self, symbol: Symbol, name: &[u8]) -> Result<Symbol, AllocError> {
+    var made = symbol
+    made.name = self.names.len()
+    made.length = name.len
+    try self.names.pushBytes(name)
+    return .Ok(made)
+  }
+
+  // The place of global `name`, which `symbol` defines or names. None when two modules define it.
+  fn global(self: &mut Self, name: &[u8], symbol: Symbol) -> Result<Option<usize>, AllocError> {
+    const hash = InternIndex.hashBytes(0, name)
+    var at = self.byName.first(hash)
+    while (at != NO_ENTRY) {
+      const known = self.globals.asSlice()[at]
+      if (text.eq(self.nameOf(&known), name)) { break }
+      at = self.byName.after(at)
+    }
+    if (at == NO_ENTRY) {
+      const made = try self.addSymbol(symbol, name)
+      try self.globals.push(made)
+      _ = try self.byName.record(hash)
+      return .Ok(.Some(self.globals.len() - 1))
+    }
+    var old = self.globals.asSlice()[at]
+    if (old.section != 0 && symbol.section != 0) { return .Ok(.None) }
+    var made = old.section == 0 ? symbol : old
+    made.name = old.name
+    made.length = old.length
+    // A name that nobody defines here has to be there if any of them needs it.
+    if (old.section == 0 && symbol.section == 0 && (old.info >> 4) == 1) { made.info = old.info }
+    const left = old.other & 3
+    const right = symbol.other & 3
+    // The least visible one counts: internal, hidden, protected, default.
+    made.other = left == 0 ? right : right == 0 || left < right ? left : right
+    self.globals.asMutSlice()[at] = made
+    return .Ok(.Some(at))
+  }
+}
+
+// What a symbol of an input is in the result.
+enum Target : u8 {
+  Nothing,
+  // The start of a section, for this many bytes less than the input means.
+  Section { number: usize, offset: u64 },
+  Local { number: usize },
+  Global { number: usize },
+}
+
+owned struct Input<'a> {
+  bytes: &'a [u8], headers: Vec<Header>, placed: Vec<Placed>, targets: Vec<Target>
+}
+
+// Takes in the sections and symbols of `bytes`. None when it has something that cannot be joined.
+fn takeIn<'a>(join: &mut Join, bytes: &'a [u8]) -> Result<Option<Input<'a>>, AllocError> {
+  const a = join.alloc
+  if (bytes.len < HEADER || readU32Le(bytes, 0) != 0x464c457f || bytes[4] != 2 || bytes[5] != 1
+    || readU16Le(bytes, 16) != 1 || readU16Le(bytes, 18) != 62 || readU16Le(bytes, 58) != 64) { return .Ok(.None) }
+  const table = @cast<usize>(readU64Le(bytes, 40))
+  const count = @cast<usize>(readU16Le(bytes, 60))
+  const namesAt = @cast<usize>(readU16Le(bytes, 62))
+  if (count == 0 || namesAt >= count || table > bytes.len || count > (bytes.len - table) / 64) { return .Ok(.None) }
+  var input: Input = {
+    .bytes = bytes, .headers = Vec<Header>.new(a), .placed = Vec<Placed>.new(a), .targets = Vec<Target>.new(a)
+  }
+  for (var n: usize = 0; n < count; n++) {
+    match headerAt(bytes, table, n) {
+      .Some(h) => { try input.headers.push(h) },
+      .None => { return .Ok(.None) },
+    }
+  }
+  const headers = input.headers.asSlice()
+  const names = bytes[headers[namesAt].offset..headers[namesAt].offset + headers[namesAt].size]
+  var symbols = NOWHERE
+  for (var n: usize = 0; n < count; n++) {
+    const h = &headers[n]
+    var placed: Placed = { .section = NOWHERE, .offset = 0 }
+    if (h.kind == SHT_SYMTAB) {
+      symbols = n
+    } else if (h.kind == SHT_GROUP || h.kind == SHT_REL || h.kind == SHT_SYMTAB_SHNDX || (h.flags & SHF_LINK_ORDER) != 0 && h.kind != SHT_LLVM_ADDRSIG) {
+      return .Ok(.None)
+    } else if (h.kind != SHT_NULL && h.kind != SHT_STRTAB && h.kind != SHT_RELA && h.kind != SHT_LLVM_ADDRSIG) {
+      placed = try join.place(nameAt(names, @cast<usize>(h.name)), h, h.kind == SHT_NOBITS ? bytes[0..0] : bytes[h.offset..h.offset + h.size])
+    }
+    try input.placed.push(placed)
+  }
+  if (symbols == NOWHERE || @cast<usize>(headers[symbols].link) >= count) { return .Ok(.None) }
+  const texts = &headers[@cast<usize>(headers[symbols].link)]
+  const strings = bytes[texts.offset..texts.offset + texts.size]
+  for (var at = headers[symbols].offset; at + 24 <= headers[symbols].offset + headers[symbols].size; at += 24) {
+    var symbol: Symbol = {
+      .name = 0, .length = 0, .info = bytes[at + 4], .other = bytes[at + 5],
+      .section = @cast<u32>(readU16Le(bytes, at + 6)), .value = readU64Le(bytes, at + 8), .size = readU64Le(bytes, at + 16),
+    }
+    const kind = symbol.info & 15
+    var offset = 0u64
+    if (symbol.section != 0 && symbol.section < SHN_LORESERVE) {
+      if (@cast<usize>(symbol.section) >= count) { return .Ok(.None) }
+      const placed = input.placed.asSlice()[@cast<usize>(symbol.section)]
+      if (placed.section == NOWHERE) { return .Ok(.None) }
+      symbol.section = @cast<u32>(placed.section) + 1
+      symbol.value += placed.offset
+      offset = placed.offset
+    }
+    const name = nameAt(strings, @cast<usize>(readU32Le(bytes, at)))
+    var target = Target.Nothing
+    if (kind == STT_SECTION) {
+      if (symbol.section != 0) {
+        target = Target.Section { .number = @cast<usize>(symbol.section), .offset = offset }
+      }
+    } else if (kind == STT_FILE) {
+      // All of them are of one file.
+      if (join.locals.isEmpty()) {
+        const made = try join.addSymbol(symbol, name)
+        try join.locals.push(made)
+      }
+    } else if ((symbol.info >> 4) != 0) {
+      match try join.global(name, symbol) {
+        .Some(number) => { target = Target.Global { .number = number } },
+        .None => { return .Ok(.None) },
+      }
+    } else if (at != headers[symbols].offset) {
+      const made = try join.addSymbol(symbol, bitcode.sourceName(name))
+      try join.locals.push(made)
+      target = Target.Local { .number = join.locals.len() - 1 }
+    }
+    try input.targets.push(target)
+  }
+  return .Ok(.Some(input))
+}
+
+fn pushSymbol(out: &mut ByteBuf, name: usize, symbol: &Symbol) -> Result<bool, AllocError> {
+  try appendU32Le(out, @cast<u32>(name))
+  try out.push(symbol.info)
+  try out.push(symbol.other)
+  try appendU16Le(out, @cast<u16>(symbol.section))
+  try appendU64Le(out, symbol.value)
+  return appendU64Le(out, symbol.size)
+}
+
+fn pushHeader(out: &mut ByteBuf, h: &Header) -> Result<bool, AllocError> {
+  try appendU32Le(out, h.name)
+  try appendU32Le(out, h.kind)
+  try appendU64Le(out, h.flags)
+  try appendU64Le(out, 0)
+  try appendU64Le(out, @cast<u64>(h.offset))
+  try appendU64Le(out, @cast<u64>(h.size))
+  try appendU32Le(out, h.link)
+  try appendU32Le(out, h.info)
+  try appendU64Le(out, h.align)
+  return appendU64Le(out, h.entry)
+}
+
+// Adds `name` to a string table and answers where.
+fn addName(strings: &mut ByteBuf, name: &[u8]) -> Result<usize, AllocError> {
+  if (name.len == 0) { return .Ok(0) }
+  const at = strings.len()
+  try strings.pushBytes(name)
+  try strings.push(0)
+  return .Ok(at)
+}
+
+/// One object of `objects`. A hidden symbol whose name starts with `prefix` gets the rest for a name and
+/// is local, and everything local has the name of the source (`bitcode.sourceName`). None when one of them is not what LLVM writes for a module of `partition`.
+pub fn join(a: AllocRef, objects: &[ByteBuf], prefix: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  var j: Join = {
+    .alloc = a, .sections = Vec<Section>.new(a), .byTitle = InternIndex.make(a), .names = ByteBuf.new(a), .locals = Vec<Symbol>.new(a),
+    .globals = Vec<Symbol>.new(a), .byName = InternIndex.make(a),
+  }
+  var inputs = Vec<Input>.new(a)
+  for (var n: usize = 0; n < objects.len; n++) {
+    match try takeIn(&mut j, objects[n].asBytes()) {
+      .Some(input) => { try inputs.push(input) },
+      .None => { return .Ok(.None) },
+    }
+  }
+  const count = j.sections.len()
+  if (count > 32000) { return .Ok(.None) }
+
+  // The table of symbols: nothing, the sections, what is local, and the rest.
+  var strings = ByteBuf.new(a)
+  try strings.push(0)
+  var table = ByteBuf.new(a)
+  try table.pushRepeated(0, 24)
+  for (var n: usize = 0; n < count; n++) {
+    const start: Symbol = {
+      .name = 0, .length = 0, .info = STT_SECTION, .other = 0, .section = @cast<u32>(n) + 1, .value = 0, .size = 0
+    }
+    try pushSymbol(&mut table, 0, &start)
+  }
+  const firstLocal = count + 1
+  for (var n: usize = 0; n < j.locals.len(); n++) {
+    const symbol = j.locals.asSlice()[n]
+    const name = try addName(&mut strings, j.nameOf(&symbol))
+    try pushSymbol(&mut table, name, &symbol)
+  }
+  var next = firstLocal + j.locals.len()
+  var places = try Vec<usize>.withCapacity(a, j.globals.len())
+  for (var n: usize = 0; n < j.globals.len(); n++) {
+    var symbol = j.globals.asSlice()[n]
+    try places.push(0)
+    if (prefix.len == 0 || symbol.section == 0 || (symbol.other & 3) != 2 || !text.startsWith(j.nameOf(&symbol), prefix)) { continue }
+    const name = try addName(&mut strings, bitcode.sourceName(j.nameOf(&symbol)[prefix.len..]))
+    symbol.info = symbol.info & 15
+    symbol.other = symbol.other & ~3u8
+    try pushSymbol(&mut table, name, &symbol)
+    places.asMutSlice()[n] = next
+    next++
+  }
+  const firstGlobal = next
+  for (var n: usize = 0; n < j.globals.len(); n++) {
+    if (places.asSlice()[n] != 0) { continue }
+    const symbol = j.globals.asSlice()[n]
+    const name = try addName(&mut strings, j.nameOf(&symbol))
+    try pushSymbol(&mut table, name, &symbol)
+    places.asMutSlice()[n] = next
+    next++
+  }
+
+  for (var n: usize = 0; n < inputs.len(); n++) {
+    const input = &inputs.asSlice()[n]
+    const bytes = input.bytes
+    for (var r: usize = 0; r < input.headers.len(); r++) {
+      const h = input.headers.asSlice()[r]
+      if (h.kind != SHT_RELA) { continue }
+      if (@cast<usize>(h.info) >= input.headers.len()) { return .Ok(.None) }
+      const placed = input.placed.asSlice()[@cast<usize>(h.info)]
+      // It belongs to a section that is left out.
+      if (placed.section == NOWHERE) { continue }
+      const out = &mut j.sections.asMutSlice()[placed.section].relocations
+      for (var at = h.offset; at + 24 <= h.offset + h.size; at += 24) {
+        const info = readU64Le(bytes, at + 8)
+        const symbol = @cast<usize>(info >> 32)
+        if (symbol >= input.targets.len()) { return .Ok(.None) }
+        var addend = readU64Le(bytes, at + 16)
+        var index = 0usize
+        match input.targets.asSlice()[symbol] {
+          .Nothing => { if (symbol != 0) { return .Ok(.None) } },
+          .Section { number, offset } => {
+            index = number
+            addend += offset
+          },
+          .Local { number } => { index = firstLocal + number },
+          .Global { number } => { index = places.asSlice()[number] },
+        }
+        try appendU64Le(out, readU64Le(bytes, at) + placed.offset)
+        try appendU64Le(out, (@cast<u64>(index) << 32) | (info & 0xffffffff))
+        try appendU64Le(out, addend)
+      }
+    }
+  }
+
+  var out = ByteBuf.new(a)
+  try out.pushRepeated(0, HEADER)
+  var headers = try Vec<Header>.withCapacity(a, count * 2 + 3)
+  try headers.push(Header {
+    .name = 0, .kind = SHT_NULL, .flags = 0, .offset = 0, .size = 0, .link = 0, .info = 0, .align = 0, .entry = 0
+  })
+  for (var n: usize = 0; n < count; n++) {
+    const s = &j.sections.asSlice()[n]
+    try out.pushRepeated(0, @cast<usize>((s.align - @cast<u64>(out.len()) % s.align) % s.align))
+    const name = try addName(&mut strings, s.name.asBytes())
+    try headers.push(Header {
+      .name = @cast<u32>(name), .kind = s.kind, .flags = s.flags, .offset = out.len(), .size = @cast<usize>(s.size), .link = 0, .info = 0,
+      .align = s.align, .entry = s.entry,
+    })
+    try out.pushBytes(s.bytes.asBytes())
+  }
+  var relocated = 0usize
+  for (var n: usize = 0; n < count; n++) { if (!j.sections.asSlice()[n].relocations.isEmpty()) { relocated++ } }
+  const symbolsAt = count + relocated + 1
+  try out.pushRepeated(0, (8 - out.len() % 8) % 8)
+  for (var n: usize = 0; n < count; n++) {
+    const s = &j.sections.asSlice()[n]
+    if (s.relocations.isEmpty()) { continue }
+    var full = try ByteBuf.fromStr(a, ".rela")
+    try full.pushBytes(s.name.asBytes())
+    const name = try addName(&mut strings, full.asBytes())
+    try headers.push(Header {
+      .name = @cast<u32>(name), .kind = SHT_RELA, .flags = SHF_INFO_LINK, .offset = out.len(), .size = s.relocations.len(),
+      .link = @cast<u32>(symbolsAt), .info = @cast<u32>(n + 1), .align = 8, .entry = 24,
+    })
+    try out.pushBytes(s.relocations.asBytes())
+  }
+  const symbolsName = try addName(&mut strings, ".symtab")
+  try headers.push(Header {
+    .name = @cast<u32>(symbolsName), .kind = SHT_SYMTAB, .flags = 0, .offset = out.len(), .size = table.len(),
+    .link = @cast<u32>(symbolsAt + 1), .info = @cast<u32>(firstGlobal), .align = 8, .entry = 24,
+  })
+  try out.pushBytes(table.asBytes())
+  const stringsName = try addName(&mut strings, ".strtab")
+  try headers.push(Header {
+    .name = @cast<u32>(stringsName), .kind = SHT_STRTAB, .flags = 0, .offset = out.len(), .size = strings.len(),
+    .link = 0, .info = 0, .align = 1, .entry = 0,
+  })
+  try out.pushBytes(strings.asBytes())
+  try out.pushRepeated(0, (8 - out.len() % 8) % 8)
+
+  var head = ByteBuf.new(a)
+  const start: [20]u8 = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 62, 0 }
+  try head.pushBytes(start[0..])
+  try appendU32Le(&mut head, 1)
+  try head.pushRepeated(0, 16)
+  try appendU64Le(&mut head, @cast<u64>(out.len()))
+  try appendU32Le(&mut head, 0)
+  try appendU16Le(&mut head, @cast<u16>(HEADER))
+  try head.pushRepeated(0, 4)
+  try appendU16Le(&mut head, 64)
+  try appendU16Le(&mut head, @cast<u16>(headers.len()))
+  try appendU16Le(&mut head, @cast<u16>(headers.len() - 1))
+  const to = out.asMutBytes()
+  for (var n: usize = 0; n < HEADER; n++) { to[n] = head.asBytes()[n] }
+  for (var n: usize = 0; n < headers.len(); n++) { try pushHeader(&mut out, &headers.asSlice()[n]) }
+  return .Ok(.Some(out))
+}
+
+static if (Build.isTest) {
+  struct TestSymbol { name: str, defined: bool, hidden: bool }
+
+  // An object with `size` bytes of code and one relocation in it, to the symbol `to` of `symbols`.
+  fn testObject(a: AllocRef, size: usize, symbols: &[TestSymbol], to: usize) -> ByteBuf {
+    var code = ByteBuf.new(a)
+    expectOk(code.pushRepeated(0x90, size))
+    var strings = ByteBuf.new(a)
+    expectOk(strings.push(0))
+    var table = ByteBuf.new(a)
+    expectOk(table.pushRepeated(0, 24))
+    for (var n: usize = 0; n < symbols.len; n++) {
+      const name = expectOk(addName(&mut strings, symbols[n].name))
+      const symbol: Symbol = {
+        .name = 0, .length = 0, .info = 0x12, .other = symbols[n].hidden ? 2 : 0, .section = symbols[n].defined ? 1 : 0, .value = 0, .size = 4,
+      }
+      expectOk(pushSymbol(&mut table, name, &symbol))
+    }
+    var relocations = ByteBuf.new(a)
+    expectOk(appendU64Le(&mut relocations, 1))
+    expectOk(appendU64Le(&mut relocations, (@cast<u64>(to + 1) << 32) | 4))
+    expectOk(appendU64Le(&mut relocations, ~3u64))
+    const text = expectOk(addName(&mut strings, ".text"))
+    var out = ByteBuf.new(a)
+    expectOk(out.pushRepeated(0, HEADER))
+    var headers = Vec<Header>.new(a)
+    expectOk(headers.push(Header {
+      .name = 0, .kind = 0, .flags = 0, .offset = 0, .size = 0, .link = 0, .info = 0, .align = 0, .entry = 0
+    }))
+    expectOk(headers.push(Header {
+      .name = @cast<u32>(text), .kind = 1, .flags = 6, .offset = out.len(), .size = size, .link = 0, .info = 0, .align = 16, .entry = 0
+    }))
+    expectOk(out.pushBytes(code.asBytes()))
+    expectOk(headers.push(Header {
+      .name = 0, .kind = SHT_RELA, .flags = 0, .offset = out.len(), .size = 24, .link = 3, .info = 1, .align = 8, .entry = 24
+    }))
+    expectOk(out.pushBytes(relocations.asBytes()))
+    expectOk(headers.push(Header {
+      .name = 0, .kind = SHT_SYMTAB, .flags = 0, .offset = out.len(), .size = table.len(), .link = 4, .info = 1, .align = 8, .entry = 24
+    }))
+    expectOk(out.pushBytes(table.asBytes()))
+    expectOk(headers.push(Header {
+      .name = 0, .kind = SHT_STRTAB, .flags = 0, .offset = out.len(), .size = strings.len(), .link = 0, .info = 0, .align = 1, .entry = 0
+    }))
+    expectOk(out.pushBytes(strings.asBytes()))
+    const start: [20]u8 = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 62, 0 }
+    const at = @cast<u64>(out.len())
+    const bytes = out.asMutBytes()
+    for (var n: usize = 0; n < 20; n++) { bytes[n] = start[n] }
+    for (var n: usize = 0; n < 8; n++) { bytes[40 + n] = @cast<u8>((at >> @cast<u64>(8 * n)) & 255) }
+    bytes[52] = 64
+    bytes[58] = 64
+    bytes[60] = 5
+    bytes[62] = 4
+    for (var n: usize = 0; n < headers.len(); n++) { expectOk(pushHeader(&mut out, &headers.asSlice()[n])) }
+    return out
+  }
+}
+
+test "driver.elf_join makes one object in which a shared static is local again" {
+  const a = testAlloc()
+  // The static `once`, and `__u_mine`, which the program itself hides.
+  const once: str = "__u.__u_0123456789abcdef_once"
+  const defines: [2]TestSymbol = {
+    { .name = once, .defined = true, .hidden = true }, { .name = "puts", .defined = false, .hidden = false }
+  }
+  const uses: [2]TestSymbol = {
+    { .name = "__u_mine", .defined = true, .hidden = true }, { .name = once, .defined = false, .hidden = true }
+  }
+  var objects = Vec<ByteBuf>.new(a)
+  expectOk(objects.push(testObject(a, 5, defines[0..], 1)))
+  expectOk(objects.push(testObject(a, 7, uses[0..], 1)))
+  const joined = expectOk(join(a, objects.asSlice(), SHARED_PREFIX))
+  if let .Some(object) = &joined {
+    const unit = expectOk(parseRelocatable(a, object.asBytes(), "joined"))
+    // Only the other one is left to see, in one section with the code of both.
+    expectEqual(unit.symbols.len(), 1usize)
+    expectStrEqual(unit.symbols.asSlice()[0].name, "__u_mine")
+    // A debugger finds the static by the name it has in the source.
+    const named = text.findStr(object.asStr(), "\0once\0", 0)
+    expectTrue(Type.isVariant(&named, .Some))
+    expectEqual(unit.symbols.asSlice()[0].offset, 16u64)
+    expectEqual(unit.sections.len(), 1usize)
+    const code = &unit.sections.asSlice()[0]
+    expectEqual(code.data.len, 23usize)
+    expectEqual(code.relocs.len(), 2usize)
+    expectStrEqual(unit.names.asSlice()[@cast<usize>(code.relocs.asSlice()[0].target)], "puts")
+    expectEqual(code.relocs.asSlice()[1].offset, 17u64)
+    expectTrue(code.relocs.asSlice()[1].targetLocal)
+    expectEqual(code.relocs.asSlice()[1].localOffset, 0u64)
+  } else {
+    expectTrue(false)
+  }
+  // Something else than an object of LLVM is left alone.
+  expectOk(objects.push(expectOk(ByteBuf.fromStr(a, "not an object"))))
+  const refused = expectOk(join(a, objects.asSlice(), SHARED_PREFIX))
+  expectTrue(!Type.isVariant(&refused, .Some))
+}
