@@ -7,6 +7,10 @@ use core::ptr;
 
 use crate::boxed::Box;
 
+mod more;
+
+pub use more::ExtractIf;
+
 /// A doubly-linked list with owned nodes.
 pub struct LinkedList<T> {
     head: *mut Node<T>,

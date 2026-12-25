@@ -3,6 +3,7 @@ use core::cmp::Ordering;
 use core::ffi::{c_char, CStr, FromBytesWithNulError};
 use core::fmt;
 use core::hash::{Hash, Hasher};
+use core::mem::{self, ManuallyDrop};
 use core::ops::{Deref, Index, RangeFrom};
 use core::str;
 
@@ -10,6 +11,8 @@ use crate::borrow::{Cow, ToOwned};
 use crate::boxed::Box;
 use crate::string::String;
 use crate::vec::Vec;
+
+mod more;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NulError(usize, Vec<u8>);
@@ -54,7 +57,12 @@ impl FromVecWithNulError {
 
 impl fmt::Display for FromVecWithNulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.error_kind, f)
+        match self.error_kind {
+            FromBytesWithNulError::InteriorNul { position } => {
+                write!(f, "data provided contains an interior nul byte at pos {position}")
+            }
+            FromBytesWithNulError::NotNulTerminated => f.write_str("data provided is not nul terminated"),
+        }
     }
 }
 
@@ -80,11 +88,15 @@ impl IntoStringError {
 
 impl fmt::Display for IntoStringError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "C string contained non-utf8 bytes: {}", self.error)
+        write!(f, "C string contained non-utf8 bytes")
     }
 }
 
-impl core::error::Error for IntoStringError {}
+impl core::error::Error for IntoStringError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 #[derive(Clone)]
 pub struct CString {
@@ -138,24 +150,31 @@ impl CString {
 
     #[inline]
     pub fn into_raw(self) -> *mut c_char {
-        Box::into_raw(self.inner) as *mut c_char
+        Box::into_raw(self.into_inner()) as *mut c_char
+    }
+
+    /// The bytes without dropping the string, which would clear the first one.
+    #[inline]
+    fn into_inner(self) -> Box<[u8]> {
+        let mut this = ManuallyDrop::new(self);
+        mem::take(&mut this.inner)
     }
 
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
-        let mut v = self.inner.into_vec();
+        let mut v = self.into_inner().into_vec();
         let _ = v.pop();
         v
     }
 
     #[inline]
     pub fn into_bytes_with_nul(self) -> Vec<u8> {
-        self.inner.into_vec()
+        self.into_inner().into_vec()
     }
 
     #[inline]
     pub fn into_boxed_c_str(self) -> Box<CStr> {
-        unsafe { Box::from_raw(Box::into_raw(self.inner) as *mut CStr) }
+        unsafe { Box::from_raw(Box::into_raw(self.into_inner()) as *mut CStr) }
     }
 
     #[inline]

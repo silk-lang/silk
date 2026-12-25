@@ -13,6 +13,10 @@ use crate::alloc::{alloc, alloc_zeroed, dangling_for, dealloc, handle_alloc_erro
 use crate::string::String;
 use crate::vec::Vec;
 
+mod more;
+
+pub use more::BoxedArrayIntoIter;
+
 #[cfg_attr(silk_rustc, lang = "owned_box")]
 #[repr(transparent)]
 pub struct Box<T: ?Sized>(NonNull<T>);

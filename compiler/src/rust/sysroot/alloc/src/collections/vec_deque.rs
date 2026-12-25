@@ -10,6 +10,8 @@ use crate::collections::TryReserveError;
 use crate::raw_vec::{unwrap_try_reserve, RawVec};
 use crate::vec::{resolve_range, Vec};
 
+mod more;
+
 pub struct VecDeque<T> {
     // head is index of first element; len is number of elements; ring wraps modulo cap().
     head: usize,

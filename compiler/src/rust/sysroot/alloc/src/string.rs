@@ -9,8 +9,11 @@ use core::str::{self, FromStr, Utf8Error};
 use crate::borrow::Cow;
 use crate::boxed::Box;
 use crate::collections::TryReserveError;
-use crate::str::{replacen_str, replace_str, StrPattern};
-use crate::vec::{resolve_range, Drain, Vec};
+use crate::vec::{resolve_range, Vec};
+
+mod more;
+
+pub use more::{Drain, FromUtf16Error, ParseError};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FromUtf8Error {
@@ -121,60 +124,6 @@ impl String {
     #[inline]
     pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> Self {
         Self { vec: bytes }
-    }
-
-    pub fn from_utf16(v: &[u16]) -> Result<Self, ()> {
-        let mut out = String::with_capacity(v.len());
-        let mut i = 0;
-        while i < v.len() {
-            let u = v[i];
-            if u < 0xD800 || u > 0xDFFF {
-                let ch = unsafe { char::from_u32_unchecked(u as u32) };
-                out.push(ch);
-                i += 1;
-            } else if u <= 0xDBFF && i + 1 < v.len() {
-                let low = v[i + 1];
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                    let ch = unsafe { char::from_u32_unchecked(cp) };
-                    out.push(ch);
-                    i += 2;
-                } else {
-                    return Err(());
-                }
-            } else {
-                return Err(());
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn from_utf16_lossy(v: &[u16]) -> Self {
-        let mut out = String::with_capacity(v.len());
-        let mut i = 0;
-        while i < v.len() {
-            let u = v[i];
-            if u < 0xD800 || u > 0xDFFF {
-                let ch = unsafe { char::from_u32_unchecked(u as u32) };
-                out.push(ch);
-                i += 1;
-            } else if u <= 0xDBFF && i + 1 < v.len() {
-                let low = v[i + 1];
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                    let ch = unsafe { char::from_u32_unchecked(cp) };
-                    out.push(ch);
-                    i += 2;
-                } else {
-                    out.push('\u{FFFD}');
-                    i += 1;
-                }
-            } else {
-                out.push('\u{FFFD}');
-                i += 1;
-            }
-        }
-        out
     }
 
     #[inline]
@@ -370,7 +319,7 @@ impl String {
     }
 
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn drain<R>(&mut self, range: R) -> StringDrain<'_>
+    pub fn drain<R>(&mut self, range: R) -> Drain<'_>
     where
         R: RangeBounds<usize>,
     {
@@ -378,8 +327,8 @@ impl String {
         let (start, end) = resolve_range(&range, len);
         assert!(self.is_char_boundary(start));
         assert!(self.is_char_boundary(end));
-        StringDrain {
-            vec_drain: self.vec.drain(start..end),
+        Drain {
+            bytes: self.vec.drain(start..end),
         }
     }
 
@@ -404,53 +353,6 @@ impl String {
     pub fn leak<'a>(self) -> &'a mut str {
         let bytes = self.vec.leak();
         unsafe { str::from_utf8_unchecked_mut(bytes) }
-    }
-
-    #[inline]
-    pub fn replace<P: StrPattern>(&self, from: P, to: &str) -> String {
-        replace_str(self.as_str(), from, to)
-    }
-
-    #[inline]
-    pub fn replacen<P: StrPattern>(&self, from: P, to: &str, count: usize) -> String {
-        replacen_str(self.as_str(), from, to, count)
-    }
-}
-
-pub struct StringDrain<'a> {
-    vec_drain: Drain<'a, u8>,
-}
-
-impl<'a> StringDrain<'a> {
-    #[inline]
-    pub const fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(self.vec_drain.as_slice()) }
-    }
-}
-
-impl Iterator for StringDrain<'_> {
-    type Item = char;
-
-    #[inline]
-    fn next(&mut self) -> Option<char> {
-        let s = self.as_str();
-        let ch = s.chars().next()?;
-        for _ in 0..ch.len_utf8() {
-            let _ = self.vec_drain.next();
-        }
-        Some(ch)
-    }
-}
-
-impl DoubleEndedIterator for StringDrain<'_> {
-    #[inline]
-    fn next_back(&mut self) -> Option<char> {
-        let s = self.as_str();
-        let ch = s.chars().next_back()?;
-        for _ in 0..ch.len_utf8() {
-            let _ = self.vec_drain.next_back();
-        }
-        Some(ch)
     }
 }
 

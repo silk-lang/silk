@@ -15,6 +15,8 @@ use crate::boxed::Box;
 use crate::string::String;
 use crate::vec::Vec;
 
+mod more;
+
 #[repr(C)]
 struct RcBox<T: ?Sized> {
     strong: Cell<usize>,
@@ -221,26 +223,6 @@ impl<T: ?Sized> Rc<T> {
     }
 }
 
-impl<T: Clone> Rc<T> {
-    pub fn make_mut(this: &mut Self) -> &mut T {
-        if Self::strong_count(this) != 1 {
-            *this = Rc::new((**this).clone());
-        } else if Self::weak_count(this) != 0 {
-            let swap = unsafe {
-                let inner = this.ptr.as_ptr();
-                let val = ptr::read(&*(*inner).value);
-                (*inner).strong.set(0);
-                let _weak = Weak { ptr: this.ptr };
-                Rc::new(val)
-            };
-            unsafe {
-                ptr::write(this, swap);
-            }
-        }
-        unsafe { &mut *(*this.ptr.as_ptr()).value }
-    }
-}
-
 impl Rc<dyn Any> {
     #[inline]
     pub fn downcast<T: Any>(self) -> Result<Rc<T>, Self> {
@@ -318,7 +300,7 @@ impl<T: Default> Default for Rc<T> {
 impl<T: ?Sized + PartialEq> PartialEq for Rc<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || **self == **other
+        **self == **other
     }
 }
 

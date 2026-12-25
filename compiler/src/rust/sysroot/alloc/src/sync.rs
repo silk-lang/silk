@@ -17,6 +17,8 @@ use crate::vec::Vec;
 
 const MAX_REFCOUNT: usize = isize::MAX as usize;
 
+mod more;
+
 #[repr(C)]
 struct ArcInner<T: ?Sized> {
     strong: AtomicUsize,
@@ -254,31 +256,6 @@ impl<T: ?Sized> Arc<T> {
     }
 }
 
-impl<T: Clone> Arc<T> {
-    pub fn make_mut(this: &mut Self) -> &mut T {
-        if this
-            .inner()
-            .strong
-            .compare_exchange(1, 0, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
-            .is_err()
-        {
-            *this = Arc::new((**this).clone());
-        } else if this.inner().weak.load(AtomicOrdering::Acquire) != 1 {
-            let swap = unsafe {
-                let val = ptr::read(&*this.inner().data);
-                let _weak = Weak { ptr: this.ptr };
-                Arc::new(val)
-            };
-            unsafe {
-                ptr::write(this, swap);
-            }
-        } else {
-            this.inner().strong.store(1, AtomicOrdering::Release);
-        }
-        unsafe { &mut *(*this.ptr.as_ptr()).data }
-    }
-}
-
 impl Arc<dyn Any + Send + Sync> {
     #[inline]
     pub fn downcast<T: Any + Send + Sync>(self) -> Result<Arc<T>, Self> {
@@ -360,7 +337,7 @@ impl<T: Default> Default for Arc<T> {
 impl<T: ?Sized + PartialEq> PartialEq for Arc<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || **self == **other
+        **self == **other
     }
 }
 
