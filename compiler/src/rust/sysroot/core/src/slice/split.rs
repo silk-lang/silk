@@ -254,7 +254,7 @@ impl<T> [T] {
 
     /// The range of indices that `subslice` covers, if it is a part of this slice.
     #[cfg_attr(silk_rustc, track_caller)]
-    pub fn subslice_range(&self, subslice: &[T]) -> Option<Range<usize>> {
+    pub fn subslice_range(&self, subslice: &[T]) -> Option<crate::range::Range<usize>> {
         let size = mem::size_of::<T>();
         if size == 0 {
             crate::panicking::panic("elements are zero-sized");
@@ -265,7 +265,7 @@ impl<T> [T] {
         }
         let start = bytes / size;
         let end = start.wrapping_add(subslice.len());
-        if start <= self.len() && end <= self.len() { Some(start..end) } else { None }
+        if start <= self.len() && end <= self.len() { Some(crate::range::Range { start, end }) } else { None }
     }
 }
 

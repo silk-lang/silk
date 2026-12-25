@@ -9,29 +9,32 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 
 use super::Box;
+use crate::alloc::{AllocError, Allocator, Layout};
 use crate::borrow::Cow;
 use crate::string::String;
 use crate::vec::{self, Vec};
 
-impl<T> Box<T> {
+impl<T, A: Allocator> Box<T, A> {
     /// The value, and its memory to use again.
     #[inline]
-    pub fn take(boxed: Self) -> (T, Box<MaybeUninit<T>>) {
-        unsafe {
-            let raw = Box::into_raw(boxed);
-            (ptr::read(raw), Box::from_raw(raw as *mut MaybeUninit<T>))
-        }
+    pub fn take(boxed: Self) -> (T, Box<MaybeUninit<T>, A>) {
+        let (raw, alloc) = Box::into_non_null_with_allocator(boxed);
+        unsafe { (raw.read(), Box::from_non_null_in(raw.cast(), alloc)) }
     }
 
     /// The result of `f` for the value, in the same memory if it fits.
-    pub fn map<U>(this: Self, f: impl FnOnce(T) -> U) -> Box<U> {
+    pub fn map<U>(this: Self, f: impl FnOnce(T) -> U) -> Box<U, A> {
         let (value, memory) = Box::take(this);
+        let (raw, alloc) = Box::into_non_null_with_allocator(memory);
         if mem::size_of::<T>() == mem::size_of::<U>() && mem::align_of::<T>() == mem::align_of::<U>() {
-            let memory = unsafe { Box::from_raw(Box::into_raw(memory) as *mut MaybeUninit<U>) };
+            let memory: Box<MaybeUninit<U>, A> = unsafe { Box::from_non_null_in(raw.cast(), alloc) };
             Box::write(memory, f(value))
         } else {
-            drop(memory);
-            Box::new(f(value))
+            let layout = Layout::new::<T>();
+            if layout.size() != 0 {
+                unsafe { alloc.deallocate(raw.cast(), layout) };
+            }
+            Box::new_in(f(value), alloc)
         }
     }
 }
@@ -56,10 +59,10 @@ downcast_error! {
     dyn Error + Send + Sync;
 }
 
-impl<T> Box<MaybeUninit<T>> {
+impl<T, A: Allocator> Box<MaybeUninit<T>, A> {
     /// Puts `value` into the memory.
     #[inline]
-    pub fn write(mut boxed: Self, value: T) -> Box<T> {
+    pub fn write(mut boxed: Self, value: T) -> Box<T, A> {
         unsafe {
             (*boxed).write(value);
             boxed.assume_init()
@@ -74,6 +77,9 @@ impl<T: ?Sized> Box<T> {
         Self::from_raw(ptr.as_ptr())
     }
 
+}
+
+impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// Where the value is.
     #[inline]
     pub fn as_ptr(b: &Self) -> *const T {
@@ -94,14 +100,14 @@ impl<T: Default> Default for Pin<Box<T>> {
     }
 }
 
-impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
+impl<T: ?Sized, A: Allocator + 'static> From<Box<T, A>> for Pin<Box<T, A>> {
     #[inline]
-    fn from(boxed: Box<T>) -> Self {
+    fn from(boxed: Box<T, A>) -> Self {
         Box::into_pin(boxed)
     }
 }
 
-impl<T: ?Sized + Hasher> Hasher for Box<T> {
+impl<T: ?Sized + Hasher, A: Allocator> Hasher for Box<T, A> {
     fn finish(&self) -> u64 {
         (**self).finish()
     }
@@ -146,7 +152,7 @@ impl<T: ?Sized + Hasher> Hasher for Box<T> {
     }
 }
 
-impl<E: core::error::Error> core::error::Error for Box<E> {
+impl<E: core::error::Error, A: Allocator> core::error::Error for Box<E, A> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         (**self).source()
     }
@@ -213,17 +219,17 @@ collect_str! {
     ['a] Cow<'a, str>;
 }
 
-impl<T> IntoIterator for Box<[T]> {
+impl<T, A: Allocator> IntoIterator for Box<[T], A> {
     type Item = T;
-    type IntoIter = vec::IntoIter<T>;
+    type IntoIter = vec::IntoIter<T, A>;
 
     #[inline]
-    fn into_iter(self) -> vec::IntoIter<T> {
-        self.into_vec().into_iter()
+    fn into_iter(self) -> vec::IntoIter<T, A> {
+        crate::slice::into_vec(self).into_iter()
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut Box<[T]> {
+impl<'a, T, A: Allocator> IntoIterator for &'a mut Box<[T], A> {
     type Item = &'a mut T;
     type IntoIter = core::slice::IterMut<'a, T>;
 
@@ -306,5 +312,26 @@ impl<T: Clone, const N: usize> Clone for BoxedArrayIntoIter<T, N> {
 impl<T: fmt::Debug, const N: usize> fmt::Debug for BoxedArrayIntoIter<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("BoxedArrayIntoIter").field(&self.as_slice()).finish()
+    }
+}
+
+unsafe impl<T: ?Sized + Allocator, A: Allocator> Allocator for Box<T, A> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate(layout)
+    }
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(ptr, layout) }
+    }
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow(ptr, old, new) }
+    }
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow_zeroed(ptr, old, new) }
+    }
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).shrink(ptr, old, new) }
     }
 }

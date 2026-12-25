@@ -82,13 +82,13 @@ pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
 
 /// Converts an address back to a pointer, with some previously exposed provenance.
 #[inline(always)]
-pub fn with_exposed_provenance<T>(addr: usize) -> *const T {
+pub const fn with_exposed_provenance<T>(addr: usize) -> *const T {
     addr as *const T
 }
 
 /// Converts an address back to a mutable pointer, with some previously exposed provenance.
 #[inline(always)]
-pub fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
     addr as *mut T
 }
 

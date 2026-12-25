@@ -230,7 +230,7 @@ impl str {
     }
 
     /// The range of bytes that `substr` covers, if it is a part of this string.
-    pub fn substr_range(&self, substr: &str) -> Option<Range<usize>> {
+    pub fn substr_range(&self, substr: &str) -> Option<crate::range::Range<usize>> {
         self.as_bytes().subslice_range(substr.as_bytes())
     }
 }

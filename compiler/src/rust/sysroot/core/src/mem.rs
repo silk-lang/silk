@@ -118,8 +118,8 @@ pub use crate::intrinsics::transmute;
 
 /// Interprets `src` as having type `&Dst` and reads a copy of it.
 #[inline(always)]
-pub const unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst {
-    if align_of::<Dst>() > align_of::<Src>() {
+pub const unsafe fn transmute_copy<Src: ?Sized, Dst>(src: &Src) -> Dst {
+    if align_of::<Dst>() > align_of_val(src) {
         ptr::read_unaligned(src as *const Src as *const Dst)
     } else {
         ptr::read(src as *const Src as *const Dst)

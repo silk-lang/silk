@@ -2,6 +2,7 @@ pub use alloc_crate::alloc::*;
 
 use core::ffi::c_void;
 use core::mem::size_of;
+use core::ptr::NonNull;
 
 extern "C" {
     fn malloc(size: usize) -> *mut c_void;
@@ -76,6 +77,37 @@ unsafe impl GlobalAlloc for System {
                 self.dealloc(ptr, layout);
             }
             block
+        }
+    }
+}
+
+#[inline]
+fn memory_block(raw: *mut u8, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    let ptr = NonNull::new(raw).ok_or(AllocError)?;
+    Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+}
+
+unsafe impl Allocator for System {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
+        }
+        memory_block(unsafe { GlobalAlloc::alloc(self, layout) }, layout)
+    }
+
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
+        }
+        memory_block(unsafe { GlobalAlloc::alloc_zeroed(self, layout) }, layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            unsafe { GlobalAlloc::dealloc(self, ptr.as_ptr(), layout) }
         }
     }
 }

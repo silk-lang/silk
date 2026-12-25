@@ -614,3 +614,39 @@ impl<T: ?Sized> fmt::Debug for Weak<T> {
         write!(f, "(Weak)")
     }
 }
+
+unsafe impl<T: ?Sized + crate::alloc::Allocator> crate::alloc::Allocator for Arc<T> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        (**self).allocate(layout)
+    }
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(ptr, layout) }
+    }
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).grow(ptr, old, new) }
+    }
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).grow_zeroed(ptr, old, new) }
+    }
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, crate::alloc::AllocError> {
+        unsafe { (**self).shrink(ptr, old, new) }
+    }
+}

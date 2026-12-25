@@ -1,5 +1,5 @@
 #[allow(deprecated)]
-pub use core::alloc::{GlobalAlloc, Layout, LayoutErr, LayoutError};
+pub use core::alloc::{AllocError, Allocator, GlobalAlloc, Layout, LayoutErr, LayoutError};
 
 use core::ptr::NonNull;
 
@@ -57,28 +57,89 @@ pub fn handle_alloc_error(layout: Layout) -> ! {
 
 /// Marker type representing the global allocator.
 #[derive(Copy, Clone, Default, Debug)]
+#[cfg_attr(silk_rustc, lang = "global_alloc_ty")]
 pub struct Global;
 
-unsafe impl GlobalAlloc for Global {
+#[inline]
+fn memory_block(raw: *mut u8, size: usize) -> Result<NonNull<[u8]>, AllocError> {
+    match NonNull::new(raw) {
+        Some(ptr) => Ok(NonNull::slice_from_raw_parts(ptr, size)),
+        None => Err(AllocError),
+    }
+}
+
+unsafe impl Allocator for Global {
     #[inline]
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { alloc(layout) }
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+        }
+        memory_block(unsafe { alloc(layout) }, layout.size())
     }
 
     #[inline]
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { alloc_zeroed(layout) }
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+        }
+        memory_block(unsafe { alloc_zeroed(layout) }, layout.size())
     }
 
     #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { dealloc(ptr, layout) }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            unsafe { dealloc(ptr.as_ptr(), layout) }
+        }
     }
 
     #[inline]
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { realloc(ptr, layout, new_size) }
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { resize(ptr, old_layout, new_layout) }
     }
+
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let old_size = old_layout.size();
+        unsafe {
+            let block = resize(ptr, old_layout, new_layout)?;
+            block.cast::<u8>().as_ptr().add(old_size).write_bytes(0, new_layout.size() - old_size);
+            Ok(block)
+        }
+    }
+
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { resize(ptr, old_layout, new_layout) }
+    }
+}
+
+/// Gives the block at `ptr` another layout.
+unsafe fn resize(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    if old.size() != 0 && new.size() != 0 && old.align() == new.align() {
+        return memory_block(unsafe { realloc(ptr.as_ptr(), old, new.size()) }, new.size());
+    }
+    let block = Global.allocate(new)?;
+    let size = if old.size() < new.size() { old.size() } else { new.size() };
+    unsafe {
+        block.cast::<u8>().as_ptr().copy_from_nonoverlapping(ptr.as_ptr(), size);
+        Global.deallocate(ptr, old);
+    }
+    Ok(block)
 }
 
 #[inline]

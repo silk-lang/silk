@@ -6,6 +6,7 @@ use core::ops::RangeBounds;
 use core::ptr::{self, NonNull};
 
 use super::{Drain, IntoIter, Vec};
+use crate::alloc::{Allocator, Global};
 use crate::borrow::{Cow, ToOwned};
 
 impl<T> Vec<T> {
@@ -31,6 +32,22 @@ impl<T> Vec<T> {
         v
     }
 
+}
+
+impl<T, A: Allocator> Vec<T, A> {
+    /// The vector that owns the `length` values at `ptr`, in memory of `alloc` for `capacity`.
+    #[inline]
+    pub const unsafe fn from_parts_in(ptr: NonNull<T>, length: usize, capacity: usize, alloc: A) -> Self {
+        unsafe { Self::from_raw_parts_in(ptr.as_ptr(), length, capacity, alloc) }
+    }
+
+    /// The memory of the vector, the length, the capacity and the allocator.
+    #[inline]
+    pub const fn into_parts_with_allocator(self) -> (NonNull<T>, usize, usize, A) {
+        let (ptr, len, capacity, alloc) = self.into_raw_parts_with_allocator();
+        (unsafe { NonNull::new_unchecked(ptr) }, len, capacity, alloc)
+    }
+
     /// Adds `value` at the end and returns where it is.
     #[inline]
     pub fn push_mut(&mut self, value: T) -> &mut T {
@@ -54,7 +71,7 @@ impl<T> Vec<T> {
 
     /// Takes the values of `range` for which `filter` holds, as the iterator goes over them.
     #[track_caller]
-    pub fn extract_if<F, R>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F>
+    pub fn extract_if<F, R>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F, A>
     where
         F: FnMut(&mut T) -> bool,
         R: RangeBounds<usize>,
@@ -67,22 +84,22 @@ impl<T> Vec<T> {
     }
 }
 
-impl<T, const N: usize> Vec<[T; N]> {
+impl<T, A: Allocator, const N: usize> Vec<[T; N], A> {
     /// The elements of all arrays, in the same memory.
-    pub fn into_flattened(self) -> Vec<T> {
-        let (ptr, len, capacity) = self.into_raw_parts();
+    pub fn into_flattened(self) -> Vec<T, A> {
+        let (ptr, len, capacity, alloc) = self.into_raw_parts_with_allocator();
         let (len, capacity) = if mem::size_of::<T>() == 0 {
             (len.checked_mul(N).expect("vec len overflow"), usize::MAX)
         } else {
             (len * N, capacity * N)
         };
-        unsafe { Vec::from_raw_parts(ptr.cast(), len, capacity) }
+        unsafe { Vec::from_raw_parts_in(ptr.cast(), len, capacity, alloc) }
     }
 }
 
 /// Iterator that takes the matching values, see `Vec::extract_if`.
-pub struct ExtractIf<'a, T, F> {
-    vec: &'a mut Vec<T>,
+pub struct ExtractIf<'a, T, F, A: Allocator = Global> {
+    vec: &'a mut Vec<T, A>,
     at: usize,
     end: usize,
     taken: usize,
@@ -90,7 +107,7 @@ pub struct ExtractIf<'a, T, F> {
     pred: F,
 }
 
-impl<T, F> Iterator for ExtractIf<'_, T, F>
+impl<T, F, A: Allocator> Iterator for ExtractIf<'_, T, F, A>
 where
     F: FnMut(&mut T) -> bool,
 {
@@ -120,7 +137,7 @@ where
     }
 }
 
-impl<T, F> Drop for ExtractIf<'_, T, F> {
+impl<T, F, A: Allocator> Drop for ExtractIf<'_, T, F, A> {
     fn drop(&mut self) {
         unsafe {
             if self.taken > 0 {
@@ -132,28 +149,28 @@ impl<T, F> Drop for ExtractIf<'_, T, F> {
     }
 }
 
-impl<T: fmt::Debug, F> fmt::Debug for ExtractIf<'_, T, F> {
+impl<T: fmt::Debug, F, A: Allocator> fmt::Debug for ExtractIf<'_, T, F, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let next = if self.at < self.end { unsafe { Some(&*self.vec.as_ptr().add(self.at)) } } else { None };
         f.debug_struct("ExtractIf").field("peek", &next).finish_non_exhaustive()
     }
 }
 
-impl<T> AsRef<[T]> for Drain<'_, T> {
+impl<T, A: Allocator> AsRef<[T]> for Drain<'_, T, A> {
     fn as_ref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T> AsRef<[T]> for IntoIter<T> {
+impl<T, A: Allocator> AsRef<[T]> for IntoIter<T, A> {
     fn as_ref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T> Default for IntoIter<T> {
+impl<T, A: Allocator + Default> Default for IntoIter<T, A> {
     fn default() -> Self {
-        Vec::new().into_iter()
+        Vec::new_in(A::default()).into_iter()
     }
 }
 
@@ -166,11 +183,11 @@ where
     }
 }
 
-impl<T, const N: usize> TryFrom<Vec<T>> for [T; N] {
-    type Error = Vec<T>;
+impl<T, A: Allocator, const N: usize> TryFrom<Vec<T, A>> for [T; N] {
+    type Error = Vec<T, A>;
 
     /// The elements as an array, if there are exactly `N`.
-    fn try_from(mut vec: Vec<T>) -> Result<[T; N], Vec<T>> {
+    fn try_from(mut vec: Vec<T, A>) -> Result<[T; N], Vec<T, A>> {
         if vec.len != N {
             return Err(vec);
         }
