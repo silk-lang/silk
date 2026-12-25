@@ -224,6 +224,6 @@ Manifest-free projects retain version 1 requests without a package table.
 paths and bindings even if a manifest changes. Re-plan after moving packages, changing a binding
 or adding an import that needs a new package edge. Rebuild if a generated file needs refreshing.
 
-For editor analysis, open the project directory as the workspace and build the desired target with
-the default cache location. The analysis server reads the last successful request from that
-workspace instead of running project tasks. Rebuild to switch targets or refresh package bindings.
+Editor analysis needs neither a plan nor a build. It reads the nearest `silk.toml` whose source
+directory holds the open file and follows its dependencies, all of them enabled. It never runs
+project tasks or fetches a Git dependency. Build once to fetch those and to create generated inputs.
