@@ -5,7 +5,7 @@
 //! and text has its length in front. A span is a number that the compiler gives; the first three
 //! stand for the call, mixed and definition site.
 
-use crate::{Delimiter, Group, Ident, LexError, Literal, Punct, Spacing, Span, TokenStream, TokenTree, Tree};
+use crate::{Delimiter, Group, Ident, LexError, Literal, Punct, Source, Spacing, Span, TokenStream, TokenTree, Tree};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -122,14 +122,14 @@ impl<'a> Reader<'a> {
 
     fn stream(&mut self) -> TokenStream {
         let mut trees = Vec::new();
-        let mut doc = None;
+        let mut source = Source::Unknown;
         loop {
             let kind = self.u8();
             if kind == END {
                 return TokenStream::from_trees(trees);
             }
             if kind == DOC {
-                doc = Some(Rc::from(self.text()));
+                source = Source::Doc(Rc::from(self.text()));
                 continue;
             }
             let glued = self.u8() != 0;
@@ -142,6 +142,10 @@ impl<'a> Reader<'a> {
                         _ => Delimiter::None,
                     };
                     let (open, close, entire) = (self.span(), self.span(), self.span());
+                    let fragment = self.u32();
+                    if fragment != 0 {
+                        source = Source::Fragment(fragment);
+                    }
                     TokenTree::Group(Group { delimiter, stream: self.stream(), open, close, entire })
                 }
                 IDENT => {
@@ -160,7 +164,8 @@ impl<'a> Reader<'a> {
                     TokenTree::Literal(Literal { text: Rc::from(self.text()), suffix, span })
                 }
             };
-            trees.push(Tree { tt, glued, doc: doc.take() });
+            trees.push(Tree { tt, glued, source });
+            source = Source::Unknown;
         }
     }
 }
@@ -179,6 +184,7 @@ fn put_stream(out: &mut Vec<u8>, stream: &TokenStream) {
                 put_u32(out, g.open.id);
                 put_u32(out, g.close.id);
                 put_u32(out, g.entire.id);
+                put_u32(out, if let Source::Fragment(n) = tree.source { n } else { 0 });
                 put_stream(out, &g.stream);
             }
             TokenTree::Ident(t) => {

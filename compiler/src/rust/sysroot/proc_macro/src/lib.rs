@@ -28,14 +28,24 @@ pub fn is_available() -> bool {
     host::is_connected()
 }
 
+/// What a tree was in the compiler. Only a tree that no macro has taken out of its stream knows.
+#[derive(Clone)]
+#[doc(hidden)]
+pub enum Source {
+    Unknown,
+    /// The first tree of the attribute that this documentation comment stands for.
+    Doc(Rc<str>),
+    /// A part of the input that `macro_rules!` has parsed as a whole.
+    Fragment(u32),
+}
+
 /// A tree with whether the token after it follows without a space.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct Tree {
     pub tt: TokenTree,
     pub glued: bool,
-    /// For the first tree of a documentation comment's attribute: the comment.
-    pub doc: Option<Rc<str>>,
+    pub source: Source,
 }
 
 /// A sequence of token trees.
@@ -121,13 +131,13 @@ impl fmt::Debug for TokenStream {
 
 impl From<TokenTree> for TokenStream {
     fn from(tt: TokenTree) -> TokenStream {
-        TokenStream::from_trees(vec![Tree { tt, glued: false, doc: None }])
+        TokenStream::from_trees(vec![Tree { tt, glued: false, source: Source::Unknown }])
     }
 }
 
 impl FromIterator<TokenTree> for TokenStream {
     fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
-        TokenStream::from_trees(trees.into_iter().map(|tt| Tree { tt, glued: false, doc: None }).collect())
+        TokenStream::from_trees(trees.into_iter().map(|tt| Tree { tt, glued: false, source: Source::Unknown }).collect())
     }
 }
 
@@ -141,7 +151,7 @@ impl FromIterator<TokenStream> for TokenStream {
 
 impl Extend<TokenTree> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-        self.trees_mut().extend(trees.into_iter().map(|tt| Tree { tt, glued: false, doc: None }));
+        self.trees_mut().extend(trees.into_iter().map(|tt| Tree { tt, glued: false, source: Source::Unknown }));
     }
 }
 

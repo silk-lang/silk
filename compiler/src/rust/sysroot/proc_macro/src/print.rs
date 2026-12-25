@@ -1,7 +1,7 @@
 //! The text of a token stream, spaced and broken into lines as rustc's pretty printer does. Macros
 //! compare and show this text, so the line breaks matter.
 
-use crate::{Delimiter, Spacing, TokenStream, TokenTree};
+use crate::{Delimiter, Source, Spacing, TokenStream, TokenTree};
 use std::collections::VecDeque;
 
 const MARGIN: isize = 78;
@@ -204,7 +204,7 @@ impl<'a> Printer<'a> {
         while let Some(tree) = trees.get(i) {
             i += 1;
             let mut spaced = !tree.glued;
-            if let Some(doc) = &tree.doc {
+            if let Source::Doc(doc) = &tree.source {
                 self.text(Item::Text(doc));
                 self.line_break(HUGE, 0);
                 // The attribute that the comment stands for: `#`, maybe `!`, and the brackets.
