@@ -148,6 +148,8 @@
 - **`P7` — Semantic & position-insensitive invalidation.**
   - Whole-module caching hashes tokens and potentially significant line breaks (`moduleTokensHash`). Horizontal spacing, comment text and extra blank lines preserve cache hits when tokenization and line boundaries stay the same. Adding or removing a line break between tokens can change the parse and invalidate cached results.
   - Per-function caching (`BodyCache`) and DWARF debug info (`-g`) store line offsets relative to each function's `baseLine` and patch DWARF line tables on cache hit (Zig-style), so shifting a function's line position never triggers re-checking, re-lowering, or re-codegen. Code with effects is the exception: the line of each `fail`, `run` and `try` that an error passes is in the code for the error trace, so a body, template or module that names an effect counts with its lines. Optimized Direct builds and LLVM builds keep each function as it is lowered, before anything is inlined, so an edit re-checks and re-lowers only the bodies whose own reads changed.
+  - A module whose tokens only moved is not compiled again at all: `lang.module_refit` moves the places in its cached fragment and interface. Whatever cannot be moved exactly is compiled.
+  - `-O0 -g` programs for x86-64 Linux from the Direct backend are changed in place after an edit (`driver.elf_patch`) if nobody else touched the file. Such a program can be laid out differently from a linked one, but has the same code, data, unwind and debug information. All other links, and objects, are byte for byte what a clean build gives.
   - `ModuleInterface` (`interfaceHash` and per-item `itemHash`) contains zero source line or column numbers; shifting a `pub` declaration's position never invalidates any importer.
   - The `itemHash` of an item covers each type that it leads to with the layout, the signatures of the methods and the implementations of that type (`digestTags`), because an importer can call them without naming the type. A changed body counts only where importers compile it again, as in a generic template.
 
@@ -156,7 +158,7 @@
 ## Pipeline Observability (`D1`)
 
 - **`D1` — Zero-overhead-when-off tracing and stage dumps.**
-  - `--trace` emits chronological pipeline progress (`[1/discover]`, `[2/compile]`, `[3/link]`), per-phase timings, cache hits, and early-cutoff skips. For each rebuilt module it names the functions compiled again with the read that changed, and the time of each part. When `--trace` is off, tracing performs zero allocations and zero I/O.
+  - `--trace` emits chronological pipeline progress (`[1/discover]`, `[2/compile]`, `[3/link]`), per-phase timings, cache hits, and early-cutoff skips. For each rebuilt module it names the functions compiled again with the read that changed, and the time of each part, and why a program was linked in full instead of changed in place. When `--trace` is off, tracing performs zero allocations and zero I/O.
   - `--dump=<stage>` (comma-separated: `graph`, `interface`, `cache`, `ssa`, `llvm`, `all`) prints deterministic human-readable representations of the module dependency graph, exported module interfaces, cache key/hit decisions, SSA IR, or LLVM bitcode.
 
 ---
