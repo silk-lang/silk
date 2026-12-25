@@ -12,9 +12,12 @@ import backend.ssa_function {
   Binary,
   CallingConvention,
   Cast,
+  Definition,
   Kind,
+  Operation,
   ParameterAbi,
   Predicate,
+  SsaFunction,
   expectFalse,
   expectNone,
   expectTrue,
@@ -26,7 +29,6 @@ import c.ident { IdentTable }
 import lang.closures as Closures
 import lang.config as Config
 import lang.const_val { ConstVal }
-import lang.effect_env { isInlineEffectEnv }
 import lang.effects as Effects
 import lang.layout as Layout
 import lang.lower_data as LD
@@ -40,18 +42,17 @@ import lang.lower_ssa.state {
   HeapAllocCleanupItem,
   SizeAlign,
   SsaLowerer,
-  allDropFieldsMask,
   cTypeToSsaKind,
   emitLoad,
   emptyU64,
   isAggregateType,
-  isInlineClosureEnv,
-  sharedValueRoot,
   isVolatileType,
+  isWideBitIntCType,
   mangleHeapClosureDropSymbol,
   mangleHeapEffectDropSymbol,
   maxU64,
   plainLValue,
+  ptrSignedScalarForBits,
   ptrUnsignedScalarForBits,
   resolveAllocatorMethods,
   resolveDeclLinkSymbol,
@@ -60,11 +61,13 @@ import lang.lower_ssa.state {
   unwrapMoveAndBrandExpr,
 }
 import lang.parser { DeclSession }
+import lang.packages as Packages
 import lang.scope { DeclKind }
 import lang.slices as Slices
 import lang.stmt { TypedBody }
 import lang.type { ScalarKind, TagId, TypeArena, TypeId, TypeKind }
 import lang.typed_tree {
+  BinaryOpKind,
   EffectRunData,
   EffectThunkKind,
   EffectThunkRecord,
@@ -74,6 +77,7 @@ import lang.typed_tree {
   NO_CONST,
   NO_DECL,
   NO_EXPR,
+  NO_MONO_TEMPLATE,
   SC_THREAD_LOCAL,
   TraceReadKind,
   TypeTableReadKind,
@@ -83,12 +87,6 @@ import lang.typed_tree {
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
-
-/// Initialized dynamic drop-flag metadata for a heap or stack `EffectThunk` env struct.
-struct EffectEnvDropFlag {
-  flagAddr: u64,
-  partialMask: u64,
-}
 
 /// Result of lowering a combinator's optional `argExprId` inside `lowerHeapEffectCombNode`.
 struct HeapCombArgVal {
@@ -403,7 +401,7 @@ pub fn lowerClosurePack(
     envPtrVal = try ctx.f.null()
   } else {
     const envLay = try ctx.layoutOf(&session.types, lam.envTy)
-    const inlineEnv = try isInlineClosureEnv(ctx._alloc, lam, &session.types, &ctx.target, ctx.ptrBytes)
+    const inlineEnv = try Layout.isInlineClosureEnv(ctx._alloc, lam, &session.types, &ctx.target)
     const envSlotSize = inlineEnv ? ctx.ptrBytes : envLay.size
     const minAlign: u64 = inlineEnv ? ctx.ptrBytes : 1u64
     const envSlotAlign = maxU64(envLay.align, minAlign)
@@ -415,14 +413,8 @@ pub fn lowerClosurePack(
       envPtrVal = try ctx.f.cast(Cast.IntToPtr, word, Kind.address(ctx.ptrBits))
     } else {
       if (ctx.hasActiveDrops && lam.envTy.isValid() && session.types.hasDrop(lam.envTy)) {
-        try ctx.dropEntries.push(DropEntry {
-          .addr = envSlot,
-          .ty = lam.envTy,
-          .localId = NO_DECL,
-          .flagAddr = none(),
-          .partialMask = 0,
-          .stmtLocalId = NO_DECL,
-        })
+        const env = try ctx.captureEnvironment(envSlot, caps, lam.envTagId, lam.envTy, &session.types)
+        try ctx.addEnvironment(env)
       }
       envPtrVal = envSlot
     }
@@ -502,12 +494,7 @@ pub fn lowerClosureCall(
   ctx.locateAt(ex.span)
   const cc = body.typed.getClosureCall(ex.lhs)
   const clEx = body.typed.exprRef(cc.closureExprId)
-  var closureAddr = none()
-  if (clEx.isLvalue) {
-    closureAddr = (try ctx.callLowerLValue(cc.closureExprId, body, unitDecls, session, embedPool, idents)).addr
-  } else {
-    closureAddr = try ctx.callLowerExpr(cc.closureExprId, body, unitDecls, session, embedPool, idents)
-  }
+  const closureAddr = (try ctx.callLowerLValue(cc.closureExprId, body, unitDecls, session, embedPool, idents)).addr
 
   const ptrKind = Kind.address(ctx.ptrBits)
   const ptrAlign = @cast<usize>(ctx.ptrBytes)
@@ -804,7 +791,6 @@ pub fn lowerEffectFail(
   if (ctx.isTestFallible && !ctx.inClosureScope()) {
     try pushErrorTraceFrame(ctx, ex.span.line, fd.traceKind, session, idents)
     if (ctx.hasActiveDrops) {
-      try ctx.emitActiveTempDropsNoPop(&session.types)
       try ctx.emitUnwindDropsToDepth(0usize, &session.types)
     }
     try emitTestFailUnhandled(ctx, &session.types)
@@ -823,7 +809,6 @@ pub fn lowerEffectFail(
   try Calls.storeFailure(ctx, dstErr, fd.errTy, errRaw, errEx.ty, &session.types)
   try pushErrorTraceFrame(ctx, ex.span.line, fd.traceKind, session, idents)
   if (ctx.hasActiveDrops) {
-    try ctx.emitActiveTempDropsNoPop(&session.types)
     try ctx.emitUnwindDropsToDepth(0usize, &session.types)
   }
   try Calls.emitReturn(ctx, retSlot, fd.wireRetTy, &session.types)
@@ -846,7 +831,6 @@ pub fn lowerEffectInterrupt(
   }
   const retSlot = try Calls.buildInterruptResult(ctx, wireTy, types)
   if (ctx.hasActiveDrops) {
-    try ctx.emitActiveTempDropsNoPop(types)
     try ctx.emitUnwindDropsToDepth(0usize, types)
   }
   try Calls.emitReturn(ctx, retSlot, wireTy, types)
@@ -897,11 +881,16 @@ fn lowerEffectRunCall(
   var vals = Vec<u64>.new(ctx._alloc)
   var tys = Vec<TypeId>.new(ctx._alloc)
   if (er.isDirectCall) {
+    ctx.pendingDepth = ctx.pendingDepth + 1
     var ai: usize = 0
     while (ai < userCount) {
       const aId = callArgSlice[userStart + ai]
       const aEx = body.typed.exprRef(aId)
       const v = try ctx.callLowerExpr(aId, body, unitDecls, session, embedPool, idents)
+      if (ctx.hasExits && ctx.f.isOpen()
+        && body.typed.argPends(@cast<u32>(userStart), @cast<u32>(userCount), @cast<u32>(ai), &session.types)) {
+        try Calls.addPending(ctx, v, aEx.ty)
+      }
       try vals.push(v)
       try tys.push(aEx.ty)
       ai = ai + 1usize
@@ -921,6 +910,7 @@ fn lowerEffectRunCall(
     si = si + 1usize
   }
 
+  if (er.isDirectCall) { Calls.finishPending(ctx) }
   if (calleePtrId != NO_EXPR) {
     const ptrTy = session.types.unbrandValue(body.typed.exprRef(calleePtrId).ty)
     const emptySym: &[u8] = ""
@@ -1007,7 +997,6 @@ fn emitEffectRunPropagateInterrupt(
 ) -> Result<bool, AllocError> {
   const intSlot = try Calls.buildInterruptResult(ctx, encWire, types)
   if (ctx.hasActiveDrops) {
-    try ctx.emitActiveTempDropsNoPop(types)
     try ctx.emitUnwindDropsToDepth(0usize, types)
   }
   return Calls.emitReturn(ctx, intSlot, encWire, types)
@@ -1030,7 +1019,6 @@ fn emitEffectRunPropagateErr(
   if (ctx.isTestFallible && !ctx.inClosureScope()) {
     try pushErrorTraceFrame(ctx, line, Effects.TRACE_KIND_PROPAGATE, session, idents)
     if (ctx.hasActiveDrops) {
-      try ctx.emitActiveTempDropsNoPop(&session.types)
       try ctx.emitUnwindDropsToDepth(0usize, &session.types)
     }
     return emitTestFailUnhandled(ctx, &session.types)
@@ -1048,7 +1036,6 @@ fn emitEffectRunPropagateErr(
   const dstErrAddr = retPayOff != 0 ? try ctx.f.offset(retSlot, retPayOff) : retSlot
   try Calls.copyErrorPayload(ctx, dstErrAddr, dstErrTy, srcErrAddr, er.errTy, ~0u32, &session.types)
   if (ctx.hasActiveDrops) {
-    try ctx.emitActiveTempDropsNoPop(&session.types)
     try ctx.emitUnwindDropsToDepth(0usize, &session.types)
   }
   return Calls.emitReturn(ctx, retSlot, encWire, &session.types)
@@ -1228,7 +1215,49 @@ pub fn populateCaptureEnv(
     }
     ci = ci + 1usize
   }
+  const env = try ctx.captureEnvironment(envSlot, caps, envTagId, envTy, &session.types)
+  if (env.partialMask != 0) {
+    const live = try ctx.f.integer(64, env.partialMask)
+    try ctx.f.store(live, env.flagAddr, 0, 8)
+  }
   return .Ok(true)
+}
+
+/// Makes the captures that a body gives away its locals. What it leaves of them, it drops.
+pub fn takeCaptures(
+  ctx: &mut SsaLowerer, frame: u32, caps: &[LambdaCapture], envTagId: TagId, envTy: TypeId, body: &TypedBody, types: &TypeArena,
+) -> Result<bool, AllocError> {
+  const env = try ctx.captureEnvironment(ctx.envParamVal, caps, envTagId, envTy, types)
+  var kept = env.partialMask
+  for (var i: usize = 0; i < caps.len; i++) {
+    const c = &caps[i]
+    if (!c.isGiven) { continue }
+    const offset = try ctx.recordTagOrTyFieldOffset(types, envTagId, envTy, c.envFieldIdx)
+    const addr = offset == 0 ? ctx.envParamVal : try ctx.f.offset(ctx.envParamVal, offset)
+    try ctx.stmtExprLocalIds.push(frame | @cast<u32>(i))
+    try ctx.stmtExprLocalAddrs.push(addr)
+    if (!types.hasDrop(c.outerTy)) { continue }
+    kept &= ~(1u64 << @cast<u64>(c.envFieldIdx))
+    try ctx.registerStmtDrop(frame | @cast<u32>(i), addr, c.outerTy, true, body, types)
+  }
+  if (env.partialMask != 0) {
+    const live = try ctx.f.integer(64, kept)
+    try ctx.f.store(live, env.flagAddr, 0, 8)
+  }
+  return .Ok(true)
+}
+
+/// How the environment of an effect is dropped. That of an effect fn call has a live flag,
+/// since `run` moves the arguments into the function.
+pub fn effectEnvironment(ctx: &mut SsaLowerer, envBase: u64, th: &EffectThunkRecord, types: &TypeArena) -> Result<DropEntry, AllocError> {
+  if (th.kind == EffectThunkKind.Block) {
+    return ctx.captureEnvironment(envBase, th.captures.asSlice(), th.envTagId, th.envTy, types)
+  }
+  const liveOff = try ctx.recordTagOrTyFieldOffset(types, th.envTagId, th.envTy, th.argCount)
+  const flag = liveOff == 0 ? envBase : try ctx.f.offset(envBase, liveOff)
+  return .Ok(DropEntry {
+    .addr = envBase, .ty = th.envTy, .localId = NO_DECL, .flagAddr = flag, .partialMask = 0, .stmtLocalId = NO_DECL
+  })
 }
 
 /// Shared helper: fills an `EffectThunk` env slot (either `FnCall` arguments or `Block` captures).
@@ -1252,6 +1281,7 @@ fn populateEffectThunkEnv(
         calleeTy = types.unbrandValue(unitDecls[di].ty)
       }
       const calleeNode = types.node(calleeTy)
+      ctx.pendingDepth = ctx.pendingDepth + 1
       var ai: usize = 0
       while (ai < @cast<usize>(th.argCount)) {
         const aId = callArgSlice[@cast<usize>(th.argsStart) + ai]
@@ -1267,7 +1297,16 @@ fn populateEffectThunkEnv(
           dst = try ctx.f.offset(envBase, off)
         }
         try Numeric.storeValueAt(ctx, dst, raw, aEx.ty, fieldTy, types)
+        if (ctx.hasExits && ctx.f.isOpen() && body.typed.argPends(th.argsStart, th.argCount, @cast<u32>(ai), types)) {
+          try Calls.addPending(ctx, dst, aEx.ty)
+        }
         ai = ai + 1usize
+      }
+      Calls.finishPending(ctx)
+      if (types.hasDrop(th.envTy)) {
+        const env = try effectEnvironment(ctx, envBase, th, types)
+        const live = try ctx.f.integer(8, 1)
+        try ctx.f.store(live, env.flagAddr, 0, 1usize)
       }
     },
     EffectThunkKind.Block => {
@@ -1275,41 +1314,6 @@ fn populateEffectThunkEnv(
     },
   }
   return .Ok(true)
-}
-
-/// Shared helper: initializes the dynamic live flag (`u8` for `FnCall`, `u64` field mask for `Block`)
-/// on a non-inline `EffectThunk` env whose type `hasDrop`.
-fn initEffectThunkDropFlag(
-  ctx: &mut SsaLowerer,
-  envBase: u64,
-  th: &EffectThunkRecord,
-  types: &TypeArena,
-) -> Result<EffectEnvDropFlag, AllocError> {
-  var dropFlagAddr = none()
-  var dropMask: u64 = 0
-  match th.kind {
-    EffectThunkKind.FnCall => {
-      const liveOff = try ctx.recordTagOrTyFieldOffset(types, th.envTagId, th.envTy, th.argCount)
-      dropFlagAddr = envBase
-      if (liveOff != 0) {
-        dropFlagAddr = try ctx.f.offset(envBase, liveOff)
-      }
-      const one8 = try ctx.f.integer(8, 1)
-      _ = try ctx.f.store(one8, dropFlagAddr, 0, 1usize)
-    },
-    EffectThunkKind.Block => {
-      const maskIdx = @cast<u32>(th.captures.len())
-      const maskOff = try ctx.recordTagOrTyFieldOffset(types, th.envTagId, th.envTy, maskIdx)
-      dropFlagAddr = envBase
-      if (maskOff != 0) {
-        dropFlagAddr = try ctx.f.offset(envBase, maskOff)
-      }
-      dropMask = allDropFieldsMask(types, th.envTy)
-      const maskC = try ctx.f.integer(64, dropMask)
-      _ = try ctx.f.store(maskC, dropFlagAddr, 0, 8)
-    },
-  }
-  return .Ok(EffectEnvDropFlag { .flagAddr = dropFlagAddr, .partialMask = dropMask })
 }
 
 /// Lowers a lazy effect value (`ExprKind.EffectThunk`): `{ env, &thunk }` where `env` packs the evaluated
@@ -1335,7 +1339,7 @@ pub fn lowerEffectThunk(
     envPtrVal = try ctx.f.null()
   } else {
     const envLay = try ctx.layoutOf(&session.types, th.envTy)
-    const inlineEnv = try isInlineEffectEnv(ctx._alloc, th, &session.types, &ctx.target, ctx.ptrBytes)
+    const inlineEnv = try Layout.isInlineEffectEnv(ctx._alloc, th, &session.types, &ctx.target)
     const envSlotSize = inlineEnv ? ctx.ptrBytes : envLay.size
     const minAlign: u64 = inlineEnv ? ctx.ptrBytes : 1u64
     const envSlot = try ctx.f.slotOf(envSlotSize, maxU64(envLay.align, minAlign))
@@ -1345,18 +1349,9 @@ pub fn lowerEffectThunk(
       const word = try ctx.f.load(Kind.integer(ctx.ptrBits), envSlot, 0, ptrAlign)
       envPtrVal = try ctx.f.cast(Cast.IntToPtr, word, Kind.address(ctx.ptrBits))
     } else {
-      if (th.envTy.isValid() && session.types.hasDrop(th.envTy)) {
-        const df = try initEffectThunkDropFlag(ctx, envSlot, th, &session.types)
-        if (ctx.hasActiveDrops) {
-          try ctx.dropEntries.push(DropEntry {
-            .addr = envSlot,
-            .ty = th.envTy,
-            .localId = NO_DECL,
-            .flagAddr = df.flagAddr,
-            .partialMask = df.partialMask,
-            .stmtLocalId = NO_DECL,
-          })
-        }
+      if (ctx.hasActiveDrops && session.types.hasDrop(th.envTy)) {
+        const env = try effectEnvironment(ctx, envSlot, th, &session.types)
+        try ctx.addEnvironment(env)
       }
       envPtrVal = envSlot
     }
@@ -1410,7 +1405,7 @@ pub fn lowerEffectComb(
   }
 
   if (ctx.hasActiveDrops && cb.envTy.isValid() && session.types.hasDrop(cb.envTy)) {
-    try ctx.dropEntries.push(DropEntry {
+    try ctx.addEnvironment(DropEntry {
       .addr = envSlot,
       .ty = cb.envTy,
       .localId = NO_DECL,
@@ -1720,7 +1715,7 @@ pub fn lowerClosureAlloc(
   const caps = lam.captures.asSlice()
 
   // Zero captures or <=8-byte `!hasDrop` inline move closure: zero heap allocation needed!
-  const inlineEnv = try isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target, ctx.ptrBytes)
+  const inlineEnv = try Layout.isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target)
   if (caps.len == 0usize || inlineEnv) {
     var envVal = none()
     if (caps.len == 0usize) {
@@ -1845,7 +1840,7 @@ fn countHeapEffectAllocSlots(
     if (!th.envTy.isValid()) {
       return .Ok(0)
     }
-    if (try isInlineEffectEnv(ctx._alloc, th, types, &ctx.target, ctx.ptrBytes)) {
+    if (try Layout.isInlineEffectEnv(ctx._alloc, th, types, &ctx.target)) {
       return .Ok(0)
     }
     return .Ok(1)
@@ -1864,7 +1859,7 @@ fn countHeapEffectAllocSlots(
           if (!dp.asFnPtr) {
             const lam = body.typed.getLambda(dp.lambdaIdx)
             const caps = lam.captures.asSlice()
-            const isInl = try isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target, ctx.ptrBytes)
+            const isInl = try Layout.isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target)
             if (caps.len > 0usize && !isInl) {
               total = total + 1
             }
@@ -1999,7 +1994,7 @@ fn lowerHeapEffectThunkNode(
     return .Ok(EffectPair { .envPtr = try ctx.f.null(), .runPtr = runPtr, .envSize = 0, .envAlign = 1 })
   }
   const envLay = try ctx.layoutOf(types, th.envTy)
-  const inlineEnv = try isInlineEffectEnv(ctx._alloc, th, types, &ctx.target, ctx.ptrBytes)
+  const inlineEnv = try Layout.isInlineEffectEnv(ctx._alloc, th, types, &ctx.target)
   if (inlineEnv) {
     const tmpSlot = try ctx.f.slotOf(ctx.ptrBytes, ctx.ptrBytes)
     try ctx.f.fill(tmpSlot, 0, ctx.ptrBytes)
@@ -2026,9 +2021,6 @@ fn lowerHeapEffectThunkNode(
     idents
   )
   try populateEffectThunkEnv(ctx, heapPtr, th, body, unitDecls, session, embedPool, idents)
-  if (types.hasDrop(th.envTy)) {
-    _ = try initEffectThunkDropFlag(ctx, heapPtr, th, types)
-  }
   try recordHeapTrackSlot(ctx, heapPtr, th.envTy, envLay.size, envLay.align, isArena, trackBase, nextTrackIdx, cleanupNodes)
   return .Ok(EffectPair { .envPtr = heapPtr, .runPtr = runPtr, .envSize = envLay.size, .envAlign = envLay.align })
 }
@@ -2089,7 +2081,7 @@ fn lowerHeapCombArg(
     if (!dp.asFnPtr) {
       const lam = body.typed.getLambda(dp.lambdaIdx)
       const caps = lam.captures.asSlice()
-      const isInl = try isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target, ctx.ptrBytes)
+      const isInl = try Layout.isInlineClosureEnv(ctx._alloc, lam, types, &ctx.target)
       if (caps.len > 0usize && !isInl) {
         const cEnvLay = try ctx.layoutOf(types, lam.envTy)
         const cHeapPtr = try emitHeapAllocOrOom(
@@ -2770,6 +2762,23 @@ pub fn lowerTraceRead(
 // ---------------------------------------------------------------------------
 // Slices, compile-time constants, `str` equality & reflection (`S12a`–`S12c`)
 // ---------------------------------------------------------------------------
+/// The address of the first element that a new slice covers. An array is
+/// borrowed in place, so a fresh one must outlive the slice.
+fn lowerSliceBase(
+  ctx: &mut SsaLowerer,
+  exprId: u32,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<u64, AllocError> {
+  if (session.types.valueNode(body.typed.exprRef(exprId).ty).kind == TypeKind.Array) {
+    return .Ok((try ctx.callLowerBorrowed(exprId, body, unitDecls, session, embedPool, idents)).addr)
+  }
+  return ctx.callLowerExpr(exprId, body, unitDecls, session, embedPool, idents)
+}
+
 /// Lowers a `{ ptr, len }` slice fat-pointer pack (`ExprKind.SlicePack`, `S12a`).
 pub fn lowerSlicePack(
   ctx: &mut SsaLowerer,
@@ -2780,10 +2789,7 @@ pub fn lowerSlicePack(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u64, AllocError> {
-  // A slice over the elements of a value borrows it.
-  const ptrVal = sharedValueRoot(body, ex.lhs, &session.types) != NO_EXPR
-    ? (try ctx.callLowerBorrowed(ex.lhs, body, unitDecls, session, embedPool, idents)).addr
-    : try ctx.callLowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
+  const ptrVal = try lowerSliceBase(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
   const lenRaw = try ctx.callLowerExpr(ex.rhs, body, unitDecls, session, embedPool, idents)
   const lenEx = body.typed.exprRef(ex.rhs)
   const usizeTy = session.types.scalar(ptrUnsignedScalarForBits(ctx.ptrBits))
@@ -2793,6 +2799,107 @@ pub fn lowerSlicePack(
   try ctx.f.store(ptrVal, slot, 0, pAlign)
   try ctx.f.store(lenVal, slot, ctx.ptrBytes, pAlign)
   return .Ok(slot)
+}
+
+/// What is wrong when `failBounds` is reached.
+pub enum BoundsFault : u8 {
+  Index,
+  RangeStart,
+  RangeEnd,
+  /// The start of a range is after its end, which the program gives as well.
+  RangeOrder,
+}
+
+fn compareIndex(ctx: &mut SsaLowerer, op: BinaryOpKind, a: u64, b: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+  if (isWideBitIntCType(types, ty)) {
+    const flag = try Numeric.lowerWideBitIntCmp(ctx, op, a, b, ty, types)
+    const no = try ctx.f.constant(ctx.f.kindOf(flag), 0)
+    return ctx.f.compare(Predicate.Ne, flag, no)
+  }
+  return ctx.f.compare(op == .Eq ? Predicate.Eq : Predicate.Slt, a, b)
+}
+
+/// The index `value` as an address-sized word. If `isBounded`, one that does not fit becomes the
+/// nearest word that does, which no length reaches, and does not wrap into the bounds.
+pub fn indexWord(ctx: &mut SsaLowerer, value: u64, ty: TypeId, isBounded: bool, types: &TypeArena) -> Result<u64, AllocError> {
+  const isSigned = types.isSignedInteger(ty, &ctx.target)
+  const wordTy = types.scalar(isSigned ? ptrSignedScalarForBits(ctx.ptrBits) : ptrUnsignedScalarForBits(ctx.ptrBits))
+  const word = try Numeric.convertValue(ctx, value, ty, wordTy, types)
+  if (!isBounded || @cast<usize>(types.integerWidthBits(ty, &ctx.target)) <= ctx.ptrBits) { return .Ok(word) }
+  const back = try Numeric.convertValue(ctx, word, wordTy, ty, types)
+  const fits = try compareIndex(ctx, .Eq, value, back, ty, types)
+  var nearest = try ctx.f.integer(ctx.ptrBits, ~0u64)
+  if (isSigned) {
+    const smallest = 1u64 << @cast<u64>(ctx.ptrBits - 1)
+    const low = try ctx.f.integer(ctx.ptrBits, smallest)
+    const high = try ctx.f.integer(ctx.ptrBits, smallest - 1)
+    const none = try ctx.f.integer(ctx.ptrBits, 0)
+    const zero = try Numeric.convertValue(ctx, none, wordTy, ty, types)
+    const isNegative = try compareIndex(ctx, .Lt, value, zero, ty, types)
+    nearest = try ctx.f.select(isNegative, low, high)
+  }
+  return ctx.f.select(fits, word, nearest)
+}
+
+// The largest value that `value` can have by the instruction it comes from.
+fn largest(f: &SsaFunction, value: u64) -> u64 {
+  if (f.value(value).definition != Definition.InstResult) { return ~0u64 }
+  const id = f.producerOf(value)
+  const ops = f.operandsOf(id)
+  return match f.instructionRef(id).operation {
+    Operation.Cast { operation } => {
+      const bits = f.kindOf(ops[0]).bits
+      return operation == Cast.ZExt && bits < 64 ? (1u64 << @cast<u64>(bits)) - 1 : ~0u64
+    },
+    Operation.Binary { operation } => {
+      if (!f.isBits(ops[1])) { return ~0u64 }
+      const by = f.constantOf(ops[1]).low
+      if (operation == Binary.And) { return by }
+      return operation == Binary.URem && by != 0 ? by - 1 : ~0u64
+    },
+    _ => ~0u64,
+  }
+}
+
+/// Continues only where the word `index` of `exprId` is below `limit`, or at most `limit` if
+/// `fault` is not `Index`. Else the program stops with the place that has the number `place`, the
+/// index and the limit.
+pub fn checkBounds(
+  ctx: &mut SsaLowerer,
+  fault: BoundsFault,
+  exprId: u32,
+  index: u64,
+  limit: u64,
+  place: u32,
+  body: &TypedBody,
+  session: &DeclSession,
+) -> Result<bool, AllocError> {
+  const inclusive = fault != .Index
+  if (ctx.f.isBits(limit)) {
+    const most = ctx.f.isBits(index) ? ctx.f.constantOf(index).low : largest(&ctx.f, index)
+    const end = ctx.f.constantOf(limit).low
+    if (most < end || inclusive && most == end) { return .Ok(true) }
+  }
+  const negative: u32 = session.types.isSignedInteger(body.typed.exprRef(exprId).ty, &ctx.target) ? 4 : 0
+  const word = place | @cast<u32>(fault) | negative
+  if (session.checksInPlace) {
+    return ctx.f.check(session.silkBoundsTraps ? "" : Config.BOUNDS_FAIL, word, index, limit, inclusive)
+  }
+  const ok = try ctx.f.compare(inclusive ? Predicate.Ule : Predicate.Ult, index, limit)
+  const failBlk = try ctx.f.newBlock()
+  const okBlk = try ctx.f.newBlock()
+  // At -O0 LLVM makes one step of a comparison and its branch, but not with a hint between them.
+  try ctx.f.branchExpecting(ok, okBlk, failBlk, session.silkOptLevel == 0 ? expectNone : expectTrue)
+  ctx.f.startBlock(failBlk)
+  if (session.silkBoundsTraps) {
+    try ctx.f.trap()
+  } else {
+    const args: [3]u64 = { try ctx.f.integer(32, @cast<u64>(word)), index, limit }
+    _ = try ctx.f.call(Config.BOUNDS_FAIL, args[..], Kind.unit())
+    try ctx.f.unreachable()
+  }
+  ctx.f.startBlock(okBlk)
+  return .Ok(true)
 }
 
 /// Lowers sub-slice `base[lo..hi]` (`ExprKind.SliceRange`, `S12a`).
@@ -2807,10 +2914,10 @@ pub fn lowerSliceRange(
 ) -> Result<u64, AllocError> {
   const pKind = Kind.address(ctx.ptrBits)
   const usizeKind = Kind.integer(ctx.ptrBits)
-  const usizeTy = session.types.scalar(ptrUnsignedScalarForBits(ctx.ptrBits))
   const pAlign = @cast<usize>(ctx.ptrBytes)
   const baseEx = body.typed.exprRef(ex.lhs)
   const uqBase = session.types.unbrandValue(baseEx.ty)
+  const checked = session.silkBoundsChecks
   var basePtr = none()
   var baseLen = none()
   if (Slices.isSliceFatPtrType(&session.types, uqBase)) {
@@ -2818,9 +2925,7 @@ pub fn lowerSliceRange(
     basePtr = try ctx.f.load(pKind, sAddr, 0, pAlign)
     baseLen = try ctx.f.load(usizeKind, sAddr, ctx.ptrBytes, pAlign)
   } else {
-    basePtr = sharedValueRoot(body, ex.lhs, &session.types) != NO_EXPR
-      ? (try ctx.callLowerBorrowed(ex.lhs, body, unitDecls, session, embedPool, idents)).addr
-      : try ctx.callLowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
+    basePtr = try lowerSliceBase(ctx, ex.lhs, body, unitDecls, session, embedPool, idents)
     const bn = session.types.node(uqBase)
     baseLen = try ctx.f.integer(ctx.ptrBits, bn.arrayLen)
   }
@@ -2828,7 +2933,7 @@ pub fn lowerSliceRange(
   if (ex.rhs != NO_EXPR) {
     const loRaw = try ctx.callLowerExpr(ex.rhs, body, unitDecls, session, embedPool, idents)
     const loEx = body.typed.exprRef(ex.rhs)
-    loW = try Numeric.convertValue(ctx, loRaw, loEx.ty, usizeTy, &session.types)
+    loW = try indexWord(ctx, loRaw, loEx.ty, true, &session.types)
   } else {
     loW = try ctx.f.integer(ctx.ptrBits, 0)
   }
@@ -2836,20 +2941,30 @@ pub fn lowerSliceRange(
   if (ex.extra != NO_EXPR) {
     const hiRaw = try ctx.callLowerExpr(ex.extra, body, unitDecls, session, embedPool, idents)
     const hiEx = body.typed.exprRef(ex.extra)
-    hiW = try Numeric.convertValue(ctx, hiRaw, hiEx.ty, usizeTy, &session.types)
+    hiW = try indexWord(ctx, hiRaw, hiEx.ty, true, &session.types)
   }
   if (session.verify) { try Contracts.markRange(ctx, loW, hiW, baseLen, ex.span) }
   // A bound the program leaves out needs no check.
   var hiC = baseLen
   if (hiW != baseLen) {
-    const hiOk = try ctx.f.compare(Predicate.Ule, hiW, baseLen)
-    hiC = try ctx.f.select(hiOk, hiW, baseLen)
+    if (checked) {
+      try checkBounds(ctx, .RangeEnd, ex.extra, hiW, baseLen, ex.stringDataLen, body, session)
+      hiC = hiW
+    } else {
+      const hiOk = try ctx.f.compare(Predicate.Ule, hiW, baseLen)
+      hiC = try ctx.f.select(hiOk, hiW, baseLen)
+    }
   }
   var newPtr = basePtr
   var newLen = hiC
   if (!ctx.f.isBits(loW) || ctx.f.constantOf(loW).low != 0) {
-    const loOk = try ctx.f.compare(Predicate.Ule, loW, hiC)
-    const loC = try ctx.f.select(loOk, loW, hiC)
+    var loC = loW
+    if (checked) {
+      try checkBounds(ctx, ex.extra == NO_EXPR ? .RangeStart : .RangeOrder, ex.rhs, loW, hiC, ex.stringDataStart, body, session)
+    } else {
+      const loOk = try ctx.f.compare(Predicate.Ule, loW, hiC)
+      loC = try ctx.f.select(loOk, loW, hiC)
+    }
     newLen = try ctx.f.binary(Binary.Sub, hiC, loC)
     const elemTy = Slices.sliceElemType(&session.types, session.types.unbrandValue(ex.ty))
     const elemSz = (try ctx.layoutOf(&session.types, elemTy)).size
@@ -2927,7 +3042,10 @@ pub fn lowerStaticVal(
   if (Type.isVariant(cv, .Address)) {
     const addr = &(&Type.payload(cv, .Address)).addr
     var ptrV = none()
-    if (addr.symbolName.len() > 0usize) {
+    if let .Some(text) = addr.literalText() {
+      const sym = try LD.internStringLiteral(ctx._alloc, &mut ctx.localObjects, text.bytes, text.unitWidth)
+      ptrV = try ctx.f.definedSymbolAddress(sym.asBytes(), @cast<u64>(addr.byteAddend), false)
+    } else if (addr.symbolName.len() > 0usize) {
       ptrV = try ctx.f.symbolAddress(addr.symbolName.asBytes(), @cast<u64>(addr.byteAddend), false)
     } else {
       const n = try ctx.f.null()

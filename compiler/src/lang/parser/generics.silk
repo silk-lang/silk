@@ -39,6 +39,7 @@ import c.standard { LanguageMode }
 import c.token as Tok
 import lang.token_stream as TS { CToken, CTokenKind, TokenStream }
 import lang.type as Ty {
+  BorrowSigSummary,
   FieldSpec,
   FuncAttrs,
   LIFETIME_ELIDED,
@@ -884,13 +885,14 @@ fn registerGenericTemplateDecl(
   session: &mut DeclSession,
   idents: &IdentTable,
 ) -> Result<bool, AllocError> {
-  const baseHash = Gen.computeTemplateTokensHash(
+  var baseHash = Gen.computeTemplateTokensHash(
     hdr.tKind,
     tpIdents.asSlice(),
     tmplTokens.asSlice(),
     tmplArena.asBytes(),
     idents
   )
+  session.places.mark(tmplTokens.asMutSlice(), &mut baseHash)
   const boundHash = Gen.mixGenericBoundsHash(baseHash, tpBounds.asSlice())
   const ltHash = Gen.mixGenericLifetimeParamsHash(boundHash, ltIdents.asSlice(), idents)
   const defHash = mixParamDefaults(ltHash, defaults.asSlice(), &session.types)
@@ -1754,6 +1756,122 @@ fn buildMonoFnEffectMeta(
   })
 }
 
+fn parseGenericCallPatternParams(
+  p: &mut Parser,
+  templateIdx: u32,
+  tvarSlice: &[TypeId],
+  errSpan: Span,
+  result: Option<&mut TypeId>,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<SilkParamListResult, AllocError> {
+  const tIdx = @cast<usize>(templateIdx)
+  const tmplRef = &session.generics.templates.asSlice()[tIdx]
+  const tmplKindInf = tmplRef.kind
+  var tmplLtCopyInf = try Vec<u32>.fromSlice(p.alloc, tmplRef.lifetimeParamIdents.asSlice())
+  const hasTmplLtsInf = tmplLtCopyInf.len() > 0usize
+  const arenaCopy = try ByteBuf.fromSlice(p.alloc, tmplRef.dataArena.asBytes())
+
+  if (hasTmplLtsInf) {
+    try C.pushLifetimeFrame(p, tmplLtCopyInf)
+  }
+  try C.pushTypeParamFrame(p, templateIdx, tvarSlice, session)
+  var inferSelfTy = TypeId.invalid()
+  if (tmplKindInf == GenericTemplateKind.GenericInherentMethod || tmplKindInf == GenericTemplateKind.GenericDropImpl) {
+    inferSelfTy = try resolveGenericImplSelfType(p, templateIdx, tvarSlice, errSpan, session, chunkPool, embedPool, idents)
+  }
+  if (inferSelfTy.isValid()) {
+    try ScopeTable.pushScope(&mut p.scope, ScopeKind.Block)
+    if let .Some(selfIdent) = IdentTable.lookup(idents, "Self") {
+      _ = try ScopeTable.declareLocalAlias(&mut p.scope, selfIdent, inferSelfTy.index, errSpan.toLoc())
+    }
+  }
+  try pushTemplateTokens(p, session, templateIdx, true, arenaCopy)
+  const unsafeMarkInf = try C.peek(p, chunkPool, embedPool, idents)
+  if (unsafeMarkInf.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, unsafeMarkInf.ident), "unsafe")) {
+    _ = try C.next(p, chunkPool, embedPool, idents)
+  }
+  const effMarkInf = try C.peek(p, chunkPool, embedPool, idents)
+  if (effMarkInf.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, effMarkInf.ident), "effect")) {
+    _ = try C.next(p, chunkPool, embedPool, idents)
+  }
+  const patParams = try Parser.parseSilkParamList(p, session, chunkPool, embedPool, idents)
+  if let .Some(out) = result {
+    if (optIsSome(try C.eatPunct(p, Tok.TK_ARROW, chunkPool, embedPool, idents))) {
+      *out = try Parser.parseSilkTypeExpr(p, session, chunkPool, embedPool, idents)
+    }
+  }
+  TokenStream.popSynthetic(&mut p.stream)
+  if (inferSelfTy.isValid()) {
+    ScopeTable.popScope(&mut p.scope)
+  }
+  C.popTypeParamFrame(p)
+  if (hasTmplLtsInf) {
+    C.popLifetimeFrame(p)
+  }
+  return .Ok(patParams)
+}
+
+/// Adds what a call does with the borrows in a value of a type parameter: it can store the value
+/// behind a `&mut` that holds the same parameter, as `Vec<T>.push` does, or return it. Type arguments
+/// have no lifetimes that would show it.
+fn addTypeArgBorrows(
+  p: &mut Parser,
+  templateIdx: u32,
+  argTypes: &[TypeId],
+  sp: Span,
+  sig: &mut BorrowSigSummary,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  var known = try Vec<TypeId>.withCapacity(p.alloc, argTypes.len)
+  var borrows = false
+  for (var i: usize = 0; i < argTypes.len; i++) {
+    const holds = Gen.holdsBorrow(argTypes[i], &session.types, 0)
+    borrows = borrows || holds
+    try known.push(holds ? TypeId.invalid() : argTypes[i])
+  }
+  if (!borrows) { return .Ok(true) }
+  _ = try ensureInferTVars(session, argTypes.len, p.silkModulePath.asBytes())
+  const vars = try copyTypeIds(p.alloc, session.generics.inferTVars.asSlice()[..argTypes.len])
+  const checksFields = p.structFieldCheckActive
+  p.structFieldCheckActive = false
+  var result = session.types.voidType()
+  const list = try parseGenericCallPatternParams(p, templateIdx, vars.asSlice(), sp, .Some(&mut result), session, chunkPool, embedPool, idents)
+  p.structFieldCheckActive = checksFields
+  const params = list.sigTypes.asSlice()
+  const types = &session.types
+  for (var to: usize = 0; to < params.len && to < 64; to++) {
+    const slot = types.node(types.unbrandValue(params[to]))
+    if (slot.kind != TypeKind.Ref || !slot.refIsMut || !patternUsesUnboundTVar(slot.inner, vars.asSlice(), known.asSlice(), types, 0)) { continue }
+    for (var from: usize = 0; from < params.len && from < 64; from++) {
+      if (from == to || !patternUsesUnboundTVar(params[from], vars.asSlice(), known.asSlice(), types, 0)) { continue }
+      const isRef = types.node(types.unbrandValue(params[from])).kind == TypeKind.Ref
+      sig.addStoreEdge(@cast<u8>(from), @cast<u8>(to), isRef)
+    }
+  }
+  if (!patternUsesUnboundTVar(result, vars.asSlice(), known.asSlice(), types, 0)) { return .Ok(true) }
+  var lifetimes: [16]u16 = { 0 }
+  var count: usize = 0
+  types.collectTypeLifetimes(result, false, &mut lifetimes, &mut count)
+  // A result without a reference of its own holds nothing else of the arguments.
+  if (count == 0) {
+    sig.returnOriginMask = 0
+    sig.retSlotCount = 0
+  }
+  for (var from: usize = 0; from < params.len && from < 64; from++) {
+    if (!patternUsesUnboundTVar(params[from], vars.asSlice(), known.asSlice(), types, 0)) { continue }
+    const isRef = types.node(types.unbrandValue(params[from])).kind == TypeKind.Ref
+    const bit = 1u64 << @cast<u32>(from)
+    if (!isRef) { sig.returnOriginMask |= bit } else { sig.returnReferentMask |= bit }
+  }
+  return .Ok(true)
+}
+
 pub fn instantiateGenericFn(
   p: &mut Parser,
   templateIdx: u32,
@@ -1841,9 +1959,8 @@ pub fn instantiateGenericFn(
   }
   const hasSelfRecvI = tmplKind == GenericTemplateKind.GenericDropImpl
     || (tmplKind == GenericTemplateKind.GenericInherentMethod && tmplRecvKind != 0)
-  const bResG = session.types.computeBorrowSigSummary(pList.sigTypes.asSlice(), sigRetTy, isUnsafeI, hasSelfRecvI)
-  var sumG = bResG.summary
-  session.types.addTypeArgEdges(&mut sumG, pList.sigTypes.asSlice(), sigRetTy, argTypes.asSlice())
+  var bResG = session.types.computeBorrowSigSummary(pList.sigTypes.asSlice(), sigRetTy, isUnsafeI, hasSelfRecvI)
+  try addTypeArgBorrows(p, templateIdx, argTypes.asSlice(), sp, &mut bResG.summary, session, chunkPool, embedPool, idents)
   const fnSigTypes = replace(&mut pList.sigTypes, Vec<TypeId>.new(p.alloc))
   const fnParamNames = replace(&mut pList.paramNames, Vec<u32>.new(p.alloc))
   const fnParamTypes = replace(&mut pList.localTypes, Vec<TypeId>.new(p.alloc))
@@ -1855,7 +1972,7 @@ pub fn instantiateGenericFn(
     FuncAttrs.none(),
     isUnsafeI,
     tmplLtCount,
-    sumG
+    bResG.summary
   )
   const mangled = try Gen.mangleGenericFnSymbol(p.alloc, defMod.asBytes(), fnName.asBytes(), argTypes.asSlice(), &session.types, session.verify)
   const linkIdx = try session.addLinkName(mangled.asBytes())
@@ -1977,58 +2094,6 @@ pub fn parseAndInferGenericCall(
   )
 }
 
-fn parseGenericCallPatternParams(
-  p: &mut Parser,
-  templateIdx: u32,
-  tvarSlice: &[TypeId],
-  errSpan: Span,
-  session: &mut DeclSession,
-  chunkPool: &ChunkPool,
-  embedPool: &EmbedPool,
-  idents: &IdentTable,
-) -> Result<SilkParamListResult, AllocError> {
-  const tIdx = @cast<usize>(templateIdx)
-  const tmplRef = &session.generics.templates.asSlice()[tIdx]
-  const tmplKindInf = tmplRef.kind
-  var tmplLtCopyInf = try Vec<u32>.fromSlice(p.alloc, tmplRef.lifetimeParamIdents.asSlice())
-  const hasTmplLtsInf = tmplLtCopyInf.len() > 0usize
-  const arenaCopy = try ByteBuf.fromSlice(p.alloc, tmplRef.dataArena.asBytes())
-
-  if (hasTmplLtsInf) {
-    try C.pushLifetimeFrame(p, tmplLtCopyInf)
-  }
-  try C.pushTypeParamFrame(p, templateIdx, tvarSlice, session)
-  var inferSelfTy = TypeId.invalid()
-  if (tmplKindInf == GenericTemplateKind.GenericInherentMethod || tmplKindInf == GenericTemplateKind.GenericDropImpl) {
-    inferSelfTy = try resolveGenericImplSelfType(p, templateIdx, tvarSlice, errSpan, session, chunkPool, embedPool, idents)
-  }
-  if (inferSelfTy.isValid()) {
-    try ScopeTable.pushScope(&mut p.scope, ScopeKind.Block)
-    if let .Some(selfIdent) = IdentTable.lookup(idents, "Self") {
-      _ = try ScopeTable.declareLocalAlias(&mut p.scope, selfIdent, inferSelfTy.index, errSpan.toLoc())
-    }
-  }
-  try pushTemplateTokens(p, session, templateIdx, true, arenaCopy)
-  const unsafeMarkInf = try C.peek(p, chunkPool, embedPool, idents)
-  if (unsafeMarkInf.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, unsafeMarkInf.ident), "unsafe")) {
-    _ = try C.next(p, chunkPool, embedPool, idents)
-  }
-  const effMarkInf = try C.peek(p, chunkPool, embedPool, idents)
-  if (effMarkInf.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, effMarkInf.ident), "effect")) {
-    _ = try C.next(p, chunkPool, embedPool, idents)
-  }
-  const patParams = try Parser.parseSilkParamList(p, session, chunkPool, embedPool, idents)
-  TokenStream.popSynthetic(&mut p.stream)
-  if (inferSelfTy.isValid()) {
-    ScopeTable.popScope(&mut p.scope)
-  }
-  C.popTypeParamFrame(p)
-  if (hasTmplLtsInf) {
-    C.popLifetimeFrame(p)
-  }
-  return .Ok(patParams)
-}
-
 fn unifyGenericCallArgExpr(
   p: &Parser,
   argExprId: u32,
@@ -2044,10 +2109,13 @@ fn unifyGenericCallArgExpr(
     const aEx = p.typed.getExpr(argExprId)
     const literalBorrow = aEx.kind == ExprKind.UnaryOp && aEx.unaryOp == UnaryOpKind.BorrowShared
       && p.typed.getExpr(aEx.lhs).isUnsuffixedLiteral
-    if (aEx.kind == ExprKind.IntLit || literalBorrow) {
+    if (aEx.kind == ExprKind.IntLit || literalBorrow || session.types.isNever(aEx.ty)) {
       try literalArgIndices.push(argIdx)
     } else if (aEx.kind != ExprKind.Error) {
-      const decArg = try session.types.decay(aEx.ty)
+      // A literal is a `str` here as in `const x = "a"`, unless the parameter is a pointer.
+      const strTy = try C.inferredStringType(p, argExprId, session)
+      const pattern = session.types.node(session.types.desugarTypedef(patTypes[argIdx])).kind
+      const decArg = strTy.isValid() && pattern != TypeKind.Pointer ? strTy : try session.types.decay(aEx.ty)
       unifyTypePattern(
         patTypes[argIdx],
         decArg,
@@ -2084,7 +2152,7 @@ fn literalArgType(
   if (patternUsesUnboundTVar(patTypes[argIdx], tvarSlice, bound, &session.types, 0)) { return .Ok(TypeId.invalid()) }
   var known = try Vec<TypeId>.withCapacity(p.alloc, tvarSlice.len)
   for (var i: usize = 0; i < tvarSlice.len; i++) { try known.push(bound[i].isValid() ? bound[i] : tvarSlice[i]) }
-  const params = try parseGenericCallPatternParams(p, templateIdx, known.asSlice(), errSpan, session, chunkPool, embedPool, idents)
+  const params = try parseGenericCallPatternParams(p, templateIdx, known.asSlice(), errSpan, .None, session, chunkPool, embedPool, idents)
   return .Ok(argIdx < params.sigTypes.len() ? params.sigTypes.asSlice()[argIdx] : TypeId.invalid())
 }
 
@@ -2098,10 +2166,11 @@ fn resolveDeferredLiteralGenericArgs(
   hasConflict: &mut bool,
   session: &DeclSession,
 ) {
-  var ii = 0usize
-  while (ii < literalArgIndices.len) {
-    const argIdx = literalArgIndices[ii]
+  // An argument that never arrives has the last word: any other type suits it.
+  for (var ii = 0usize; ii < literalArgIndices.len * 2; ii++) {
+    const argIdx = literalArgIndices[ii % literalArgIndices.len]
     const aEx = p.typed.getExpr(argExprIds[argIdx])
+    if (session.types.isNever(aEx.ty) != (ii >= literalArgIndices.len)) { continue }
     if (patternUsesUnboundTVar(patTypes[argIdx], tvarSlice, bound.asSlice(), &session.types, 0)) {
       unifyTypePattern(
         patTypes[argIdx],
@@ -2116,7 +2185,6 @@ fn resolveDeferredLiteralGenericArgs(
         0
       )
     }
-    ii = ii + 1usize
   }
 }
 
@@ -2380,16 +2448,15 @@ fn inferEffectRows(
   session: &mut DeclSession,
 ) -> Result<bool, AllocError> {
   const bounds = session.generics.templates.at(templateIdx).typeParamBounds.asSlice()
-  // What each type parameter stands for. Most templates have no rows.
-  var rows = Vec<Gen.RowKind>.new(p.alloc)
-  for (var i: usize = 0; i < bounds.len; i++) {
-    const kind = Gen.rowBound(&bounds[i])
-    if (kind == Gen.RowKind.Value) { continue }
-    if (rows.isEmpty()) { try rows.pushRepeated(Gen.RowKind.Value, tvars.len) }
-    const index = @cast<usize>(bounds[i].paramIdx)
-    if (index < rows.len() && Gen.rowParamKind(bounds, index) == kind) { rows.asMutSlice()[index] = kind }
+  if (bounds.len == 0) { return .Ok(true) }
+  var rows = try Vec<Gen.RowKind>.withCapacity(p.alloc, tvars.len)
+  var hasRows = false
+  for (var i: usize = 0; i < tvars.len; i++) {
+    const kind = Gen.rowParamKind(bounds, i)
+    if (kind != Gen.RowKind.Value) { hasRows = true }
+    try rows.push(kind)
   }
-  if (rows.isEmpty()) { return .Ok(true) }
+  if (!hasRows) { return .Ok(true) }
   for (var i: usize = 0; i < patTypes.len && i < args.len; i++) {
     const pattern = try effectArgument(&mut session.types, patTypes[i])
     if (!pattern.isValid()) { continue }
@@ -2446,7 +2513,7 @@ pub fn parseAndInferGenericCallWithPreBound(
     ti = ti + 1usize
   }
 
-  const patParams = try parseGenericCallPatternParams(p, templateIdx, tvarArgs.asSlice(), errSpan, session, chunkPool, embedPool, idents)
+  const patParams = try parseGenericCallPatternParams(p, templateIdx, tvarArgs.asSlice(), errSpan, .None, session, chunkPool, embedPool, idents)
 
   var bound = try Vec<TypeId>.withCapacity(p.alloc, tpCount)
   ti = 0usize

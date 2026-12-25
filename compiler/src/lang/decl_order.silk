@@ -1,0 +1,1080 @@
+//! The order in which the parser reads a module's top-level declarations.
+//!
+//! A `silk` module may use a name before it declares it. The parser itself needs a declaration's
+//! names resolved before it reads the declaration, so [`DeclOrder`] splits the module's tokens
+//! into declarations once and answers, from the tokens alone, which others one of them names. The
+//! driver (`parser.unit`) reads those first and then parses the declaration in place.
+//!
+//! A token scan cannot tell every local name from a top-level one, so a reported name can be
+//! unrelated. That only moves a declaration ahead of its place. A name that is left out would make
+//! the order of the source matter.
+import c.ident as Ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.token as Tok
+import lang.config { CONTRACT_SUFFIX }
+import lang.token_stream { RawPos, TK_SILK_LIFETIME }
+import lang.type { TypeId }
+import lang.typed_tree { Span }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { endsWith }
+test import lang.token_stream as TS
+test import std.testing { expectEqual, expectOk, expectTrue, testAlloc }
+
+pub const NO_UNIT: u32 = ~0u32
+pub const NO_LEVEL: u32 = ~0u32
+/// The level of a unit that has to wait because `MAX_STARTED` were `Started`.
+const CUT_LEVEL: u32 = 0
+/// Declaring a unit recurses into those it names. Longer chains take several passes.
+const MAX_STARTED: u32 = 256
+
+pub enum DeclClass {
+  /// Declares no name another declaration can wait for, for example a test.
+  Other,
+  Function,
+  ConstFunction,
+  /// A generic function or type: only its bounds are resolved where it stands.
+  Template,
+  Record,
+  Enum,
+  Alias,
+  Interface,
+  Impl,
+  /// A variable, a constant or a `static assert`.
+  Value,
+  /// `static if`: the declarations of the branch taken become units of their own.
+  Conditional,
+}
+
+pub enum DeclState {
+  Pending,
+  /// The units it names are being declared, or it is being parsed.
+  Started,
+  /// It needs a unit that was `Started` at that time.
+  Waiting,
+  Done,
+}
+
+pub struct DeclUnit {
+  pub class: DeclClass,
+  pub state: DeclState,
+  pub start: u32,
+  /// One past the last token.
+  pub end: u32,
+  /// Token of the declared name, or `NO_UNIT`.
+  pub name: u32,
+  pub isPublic: bool,
+  /// The name alone is declared, for a cycle of types.
+  pub isNamed: bool,
+  /// How many units are `Started`, with it as the last.
+  pub depth: u32,
+  /// While `Waiting`: the depth of the unit it waits for, and how many were done when it stopped.
+  level: u32,
+  stoppedAt: usize,
+  forcedFrom: u32,
+  /// Everything that evaluating or instantiating it can reach is parsed too. The second flag also
+  /// covers the implementations of the types on the way.
+  isClosed: bool,
+  isClosedWithImpls: bool,
+  /// The units of the branch taken of a `Conditional`.
+  pub childStart: u32,
+  pub childEnd: u32,
+  /// It was parsed before, up to a type it had to wait for.
+  pub wasTried: bool,
+  stamp: u32,
+  walk: u32,
+}
+
+impl DeclUnit {
+  /// Whether its name can be declared before its definition.
+  pub fn hasName(self: &Self) -> bool {
+    return self.class == DeclClass.Record || self.class == DeclClass.Enum || self.class == DeclClass.Interface
+  }
+}
+
+/// A generic instantiation whose bounds are checked once every implementation is known.
+pub owned struct PendingBounds {
+  pub templateIdx: u32,
+  pub argTypes: Vec<TypeId>,
+  pub span: Span,
+}
+
+struct UnitToken {
+  kind: u8,
+  startsLine: bool,
+  ident: u32,
+  chunk: u32,
+  index: u32,
+}
+
+enum NameRole { Declared, Enumerator, Implemented }
+
+/// A unit that another one names.
+pub struct NamedUnit {
+  pub unit: u32,
+  /// Every time as the target of a pointer or a reference.
+  pub isBehindPointer: bool,
+}
+
+/// Names bound since `shadowed` go out of scope at token `end`.
+struct NameScope { shadowed: usize, end: u32 }
+
+struct NameLink {
+  unit: u32,
+  role: NameRole,
+  next: u32,
+}
+
+/// `dyn` of an interface whose methods were not parsed yet.
+pub struct PendingDyn {
+  pub ifaceIdx: u32,
+  pub span: Span,
+}
+
+/// A type that has to be `Send` or `Sync` for the interface it implements.
+pub struct PendingMarker {
+  pub ty: TypeId,
+  pub isSend: bool,
+  pub span: Span,
+}
+
+/// Identifiers of the words the scan looks for.
+struct Words {
+  pubW: u32, exportW: u32, externW: u32, staticW: u32, inlineW: u32, ownedW: u32, ambientW: u32,
+  suspendW: u32, unsafeW: u32, effectW: u32, constW: u32,
+  varW: u32, fnW: u32, typeW: u32, structW: u32, unionW: u32, enumW: u32, interfaceW: u32,
+  implW: u32, testW: u32, ifW: u32, elseW: u32, forW: u32, assertW: u32, staticAssertW: u32,
+  compileErrorW: u32, returnW: u32, whileW: u32, mutW: u32, dynW: u32,
+}
+
+fn word(idents: &IdentTable, spelling: &[u8]) -> u32 {
+  return match idents.lookup(spelling) { .Some(id) => id, .None => Ident.NONE }
+}
+
+impl Words {
+  fn of(idents: &IdentTable) -> Words {
+    return Words {
+      .pubW = word(idents, "pub"), .exportW = word(idents, "export"), .externW = word(idents, "extern"),
+      .staticW = word(idents, "static"), .inlineW = word(idents, "inline"), .ownedW = word(idents, "owned"),
+      .ambientW = word(idents, "ambient"), .suspendW = word(idents, "suspend"),
+      .unsafeW = word(idents, "unsafe"), .effectW = word(idents, "effect"), .constW = word(idents, "const"),
+      .varW = word(idents, "var"), .fnW = word(idents, "fn"), .typeW = word(idents, "type"),
+      .structW = word(idents, "struct"), .unionW = word(idents, "union"), .enumW = word(idents, "enum"),
+      .interfaceW = word(idents, "interface"), .implW = word(idents, "impl"), .testW = word(idents, "test"),
+      .ifW = word(idents, "if"), .elseW = word(idents, "else"), .forW = word(idents, "for"),
+      .assertW = word(idents, "assert"), .staticAssertW = word(idents, "static_assert"),
+      .compileErrorW = word(idents, "compileError"), .returnW = word(idents, "return"),
+      .whileW = word(idents, "while"), .mutW = word(idents, "mut"), .dynW = word(idents, "dyn"),
+    }
+  }
+
+  fn isModifier(self: &Self, id: u32) -> bool {
+    return id != Ident.NONE && (id == self.pubW || id == self.constW || id == self.staticW || id == self.externW
+      || id == self.exportW || id == self.inlineW || id == self.ownedW || id == self.unsafeW
+      || id == self.effectW || id == self.ambientW || id == self.suspendW)
+  }
+
+  fn startsDecl(self: &Self, id: u32) -> bool {
+    return self.isModifier(id) || (id != Ident.NONE && (id == self.fnW || id == self.implW || id == self.structW
+      || id == self.varW || id == self.enumW || id == self.testW || id == self.typeW
+      || id == self.interfaceW || id == self.unionW || id == self.staticAssertW || id == self.compileErrorW))
+  }
+}
+
+pub owned struct DeclOrder {
+  _alloc: AllocRef,
+  tokens: Vec<UnitToken>,
+  pub units: Vec<DeclUnit>,
+  /// The latest link of each identifier. Those to what implements it follow all others.
+  heads: Vec<u32>,
+  links: Vec<NameLink>,
+  startedCount: u32,
+  pub doneCount: usize,
+  /// Set while the top-level declarations are being parsed.
+  pub isActive: bool,
+  /// Set while a record that may be parsed again is: a field without a layout is no error yet.
+  pub mayWait: bool,
+  /// Such a field was found, after this many diagnostics and errors.
+  pub mustWait: bool,
+  pub waitDiags: usize,
+  pub waitErrors: u64,
+  pub pendingBounds: Vec<PendingBounds>,
+  pub pendingDyns: Vec<PendingDyn>,
+  pub pendingMarkers: Vec<PendingMarker>,
+  words: Words,
+  chunkCount: usize,
+  stamp: u32,
+  walks: u32,
+  /// Names bound inside the declaration being scanned, and the scopes around the current token.
+  shadow: Vec<u32>,
+  scopes: Vec<NameScope>,
+  /// Units that ask for the definition of a type that is `Started` from this depth on are parsed
+  /// without it.
+  pub forcedFrom: u32,
+}
+
+impl DeclOrder {
+  pub fn new(a: AllocRef) -> DeclOrder {
+    const none = Ident.NONE
+    return DeclOrder {
+      ._alloc = a,
+      .tokens = Vec<UnitToken>.new(a),
+      .units = Vec<DeclUnit>.new(a),
+      .heads = Vec<u32>.new(a),
+      .links = Vec<NameLink>.new(a),
+      .startedCount = 0,
+      .doneCount = 0,
+      .isActive = false,
+      .mayWait = false,
+      .mustWait = false,
+      .waitDiags = 0,
+      .waitErrors = 0,
+      .pendingBounds = Vec<PendingBounds>.new(a),
+      .pendingDyns = Vec<PendingDyn>.new(a),
+      .pendingMarkers = Vec<PendingMarker>.new(a),
+      .words = {
+        none, none, none, none, none, none, none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none, none, none, none, none, none, none,
+        none, none
+      },
+      .chunkCount = 0,
+      .stamp = 0,
+      .walks = 0,
+      .shadow = Vec<u32>.new(a),
+      .scopes = Vec<NameScope>.new(a),
+      .forcedFrom = NO_LEVEL,
+    }
+  }
+
+  /// Splits the module `chunkIds` into its declarations, from `start` on.
+  pub fn build(
+    a: AllocRef, chunkIds: &[u32], start: RawPos, chunkPool: &ChunkPool, idents: &IdentTable,
+  ) -> Result<DeclOrder, AllocError> {
+    var order = DeclOrder.new(a)
+    order.words = Words.of(idents)
+    order.chunkCount = chunkIds.len
+    const chunks = chunkPool.chunks.asSlice()
+    var count = 0usize
+    for (var ci: usize = 0; ci < chunkIds.len; ci++) {
+      if (@cast<usize>(chunkIds[ci]) < chunks.len) { count += chunks[@cast<usize>(chunkIds[ci])].tokens.len() }
+    }
+    try order.tokens.reserve(count)
+    // The first `used` are written below, the rest is cut off.
+    unsafe { _ = try order.tokens.extendUninitialized(count) }
+    var slots = order.tokens.asMutSlice()
+    var used = 0usize
+    for (var ci: usize = 0; ci < chunkIds.len; ci++) {
+      if (@cast<usize>(chunkIds[ci]) >= chunks.len) { continue }
+      const toks = chunks[@cast<usize>(chunkIds[ci])].tokens.asSlice()
+      var startsLine = true
+      for (var ti: usize = 0; ti < toks.len; ti++) {
+        const token = &toks[ti]
+        const kind = token.kind
+        if (kind == Tok.TK_NEWLINE) {
+          startsLine = true
+          continue
+        }
+        if (kind == Tok.TK_PLACEMARKER || kind == Tok.TK_EOF) { continue }
+        slots[used] = UnitToken {
+          .kind = kind,
+          .startsLine = startsLine || (token.flags & Tok.FLAG_BOL) != 0,
+          .ident = kind == Tok.TK_IDENT ? token.ident : Ident.NONE,
+          .chunk = @cast<u32>(ci),
+          .index = @cast<u32>(ti),
+        }
+        used++
+        startsLine = false
+      }
+    }
+    order.tokens.truncate(used)
+    try order.heads.reserve(idents.count())
+    try order.heads.pushRepeated(NO_UNIT, idents.count())
+    try order.scan(order.tokenAt(start), @cast<u32>(order.tokens.len()), NO_UNIT)
+    order.isActive = true
+    return .Ok(order)
+  }
+
+  pub fn unit(self: &Self, u: u32) -> &DeclUnit { return self.units.at(@cast<usize>(u)) }
+
+  pub fn unitMut(self: &mut Self, u: u32) -> &mut DeclUnit { return &mut self.units.asMutSlice()[@cast<usize>(u)] }
+
+  /// Where token `i` stands in the module, one past the end for the token after the last.
+  pub fn posOf(self: &Self, i: u32) -> RawPos {
+    if (@cast<usize>(i) >= self.tokens.len()) { return RawPos { .chunkIdx = self.chunkCount, .tokIdx = 0 } }
+    const t = self.tokens.at(@cast<usize>(i))
+    return RawPos { .chunkIdx = @cast<usize>(t.chunk), .tokIdx = @cast<usize>(t.index) }
+  }
+
+  /// The first token at or after `pos`.
+  fn tokenAt(self: &Self, pos: RawPos) -> u32 {
+    const toks = self.tokens.asSlice()
+    var lo = 0usize
+    var hi = toks.len
+    while (lo < hi) {
+      const mid = lo + (hi - lo) / 2
+      if (self.posOf(@cast<u32>(mid)).isBefore(pos)) { lo = mid + 1 } else { hi = mid }
+    }
+    return @cast<u32>(lo)
+  }
+
+  fn kind(self: &Self, i: u32) -> u8 {
+    return @cast<usize>(i) < self.tokens.len() ? self.tokens.at(@cast<usize>(i)).kind : Tok.TK_EOF
+  }
+
+  fn ident(self: &Self, i: u32) -> u32 {
+    return @cast<usize>(i) < self.tokens.len() ? self.tokens.at(@cast<usize>(i)).ident : Ident.NONE
+  }
+
+  fn isWord(self: &Self, i: u32, id: u32) -> bool { return id != Ident.NONE && self.ident(i) == id }
+
+  /// The declared name of `u`, or `Ident.NONE`.
+  pub fn nameOf(self: &Self, u: u32) -> u32 { return self.ident(self.unit(u).name) }
+
+  /// The lifetime parameters of the type declaration `u`.
+  pub fn lifetimeCount(self: &Self, u: u32) -> u32 {
+    var i = self.unit(u).name + 1
+    if (self.kind(i) != Tok.TK_LT) { return 0 }
+    const end = self.unit(u).end
+    var count = 1u32
+    while (i < end && self.kind(i) != Tok.TK_GT) {
+      if (self.kind(i) == Tok.TK_COMMA) { count++ }
+      i++
+    }
+    return count
+  }
+
+  // ---------------------------------------------------------------------------
+  // The state of the declarations
+  // ---------------------------------------------------------------------------
+  /// Marks `u` as `Started`, or returns `false` if there is nothing to do for it now.
+  pub fn start(self: &mut Self, u: u32) -> bool {
+    const depth = self.startedCount + 1
+    const doneCount = self.doneCount
+    const forcedFrom = self.forcedFrom
+    if (depth > MAX_STARTED) { return false }
+    const unit = self.unitMut(u)
+    if (unit.state == DeclState.Started || unit.state == DeclState.Done) { return false }
+    if (unit.state == DeclState.Waiting && depth > 1 && unit.stoppedAt == doneCount
+      && unit.forcedFrom <= forcedFrom) { return false }
+    unit.state = .Started
+    unit.forcedFrom = forcedFrom
+    unit.depth = depth
+    self.startedCount++
+    return true
+  }
+
+  pub fn stop(self: &mut Self, u: u32, state: DeclState, level: u32) {
+    if (state == DeclState.Done) { self.doneCount++ }
+    const doneCount = self.doneCount
+    const unit = self.unitMut(u)
+    unit.state = state
+    unit.level = level
+    unit.stoppedAt = doneCount
+    self.startedCount--
+  }
+
+  fn levelOf(self: &Self, r: u32) -> u32 {
+    const unit = self.unit(r)
+    return match unit.state {
+      .Started => unit.depth,
+      .Waiting => unit.level,
+      .Pending => CUT_LEVEL,
+      .Done => NO_LEVEL,
+    }
+  }
+
+  /// The least depth of a unit that `u` has to wait for, because one of the units in `used` is not
+  /// parsed yet. The name of a type is enough, unless `u` is an interface, an `impl` or `evaluates`.
+  /// If only `u` itself is in the way, `forcedFrom` gets the others parsed without its definition.
+  pub fn blockLevel(self: &Self, u: u32, used: &[NamedUnit], evaluates: bool) -> u32 {
+    const class = self.unit(u).class
+    if (class == DeclClass.Interface || class == DeclClass.Impl) { return self.typeLevel(u, used) }
+    var level = NO_LEVEL
+    for (var i: usize = 0; i < used.len; i++) {
+      const r = self.unit(used[i].unit)
+      if (used[i].unit == u || r.class == DeclClass.Impl) { continue }
+      if (r.hasName() && (!evaluates || r.class == DeclClass.Interface
+        || (r.state != DeclState.Waiting && used[i].isBehindPointer)
+        || (r.state == DeclState.Started && r.depth >= self.forcedFrom))) { continue }
+      if (self.levelOf(used[i].unit) < level) { level = self.levelOf(used[i].unit) }
+    }
+    return level
+  }
+
+  /// Like `blockLevel` for a unit that needs the definitions of the types in `used`.
+  pub fn typeLevel(self: &Self, u: u32, used: &[NamedUnit]) -> u32 {
+    const isImpl = self.unit(u).class == DeclClass.Impl
+    var level = NO_LEVEL
+    for (var i: usize = 0; i < used.len; i++) {
+      const r = self.unit(used[i].unit)
+      if (used[i].unit == u || (!isImpl && r.class == DeclClass.Interface)) { continue }
+      if (used[i].isBehindPointer && r.state == DeclState.Pending) { continue }
+      if (self.levelOf(used[i].unit) < level) { level = self.levelOf(used[i].unit) }
+    }
+    return level
+  }
+
+  /// `CUT_LEVEL` if a unit in `used` was not started because too many were.
+  pub fn cutLevel(self: &Self, used: &[NamedUnit]) -> u32 {
+    for (var i: usize = 0; i < used.len; i++) {
+      if (self.unit(used[i].unit).state == DeclState.Pending) { return CUT_LEVEL }
+    }
+    return NO_LEVEL
+  }
+
+  pub fn areDone(self: &Self, used: &[NamedUnit]) -> bool {
+    for (var i: usize = 0; i < used.len; i++) {
+      if (self.unit(used[i].unit).state != DeclState.Done) { return false }
+    }
+    return true
+  }
+
+  /// Whether parsing `u` evaluates code or asks what its types implement.
+  pub fn evaluates(self: &Self, u: u32, used: &[NamedUnit]) -> bool {
+    const unit = self.unit(u)
+    if (unit.class == DeclClass.Value || unit.class == DeclClass.Conditional) { return true }
+    for (var i: usize = 0; i < used.len; i++) {
+      if (self.unit(used[i].unit).class == DeclClass.ConstFunction) { return true }
+    }
+    if (unit.class != DeclClass.Record) { return false }
+    for (var i = unit.start; i < unit.end; i++) {
+      if (self.isWord(i, self.words.staticW) || self.isWord(i, self.words.unionW)) { return true }
+    }
+    return false
+  }
+
+  /// A mark for the units visited while one closure is computed.
+  pub fn startWalk(self: &mut Self) -> u32 {
+    self.walks++
+    return self.walks
+  }
+
+  /// Adds the units in `used`, named by `from`, that evaluation can continue in and that `walk` did
+  /// not visit: a `const fn` or a template to `hard`, the rest to `soft`.
+  pub fn visit(
+    self: &mut Self, from: u32, used: &[NamedUnit], withImpls: bool, walk: u32, hard: &mut Vec<u32>, soft: &mut Vec<u32>,
+  ) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < used.len; i++) {
+      const x = used[i].unit
+      const r = self.unitMut(x)
+      const runs = r.class == DeclClass.ConstFunction || r.class == DeclClass.Template
+      if (x == from || r.walk == walk || !(withImpls || runs)) { continue }
+      if (r.isClosedWithImpls || (r.isClosed && !withImpls)) { continue }
+      r.walk = walk
+      if (runs) { try hard.push(x) } else { try soft.push(x) }
+    }
+    return .Ok(true)
+  }
+
+  /// Marks units whose closure is parsed completely.
+  pub fn close(self: &mut Self, units: &[u32], withImpls: bool) {
+    for (var i: usize = 0; i < units.len; i++) {
+      const unit = self.unitMut(units[i])
+      unit.isClosed = true
+      if (withImpls) { unit.isClosedWithImpls = true }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Splitting into declarations
+  // ---------------------------------------------------------------------------
+  /// Whether token `i` can end a declaration, so that the next line can start another.
+  fn endsDecl(self: &Self, i: u32) -> bool {
+    const k = self.kind(i)
+    if (k == Tok.TK_IDENT) {
+      return !self.isWord(i, self.words.elseW) && !self.isWord(i, self.words.returnW)
+    }
+    return k == Tok.TK_RBRACE || k == Tok.TK_RPAREN || k == Tok.TK_RBRACKET || k == Tok.TK_SEMI || k == Tok.TK_GT
+      || k == Tok.TK_RSHIFT || k == Tok.TK_PP_NUMBER || k == Tok.TK_STRING || k == Tok.TK_CHAR || k == Tok.TK_PRAGMA_TOKEN
+  }
+
+  fn startsUnit(self: &Self, i: u32) -> bool {
+    const k = self.kind(i)
+    if (k == Tok.TK_IDENT) {
+      if (!self.words.startsDecl(self.ident(i))) { return false }
+    } else if (k != Tok.TK_LBRACKET || self.kind(i + 1) != Tok.TK_LBRACKET) { return false }
+    const before = self.kind(i - 1)
+    if (before == Tok.TK_RBRACE || before == Tok.TK_SEMI) { return true }
+    return self.tokens.at(@cast<usize>(i)).startsLine && self.endsDecl(i - 1)
+  }
+
+  /// The token after the bracket that closes the one at `i`, at most `hi`.
+  fn pastGroup(self: &Self, i: u32, hi: u32) -> u32 {
+    const tokens = self.tokens.asSlice()
+    var depth = 0
+    for (var j = i; j < hi; j++) {
+      const k = tokens[j].kind
+      // The brackets have consecutive numbers.
+      if (k < Tok.TK_LPAREN || k > Tok.TK_RBRACE) { continue }
+      if (k == Tok.TK_LBRACE || k == Tok.TK_LPAREN || k == Tok.TK_LBRACKET) { depth++ }
+      else {
+        depth--
+        if (depth <= 0) { return j + 1 }
+      }
+    }
+    return hi
+  }
+
+  /// The token after the `>` that closes the `<` at `i`, at most `hi`.
+  fn pastAngles(self: &Self, i: u32, hi: u32) -> u32 {
+    var depth = 0
+    for (var j = i; j < hi; j++) {
+      const k = self.kind(j)
+      if (k == Tok.TK_LT) { depth++ }
+      else if (k == Tok.TK_GT) { depth-- }
+      else if (k == Tok.TK_RSHIFT) { depth -= 2 }
+      if (depth <= 0) { return j + 1 }
+    }
+    return hi
+  }
+
+  /// Adds the declarations of the tokens `lo` to `hi`. With `owner` only their names are added,
+  /// as names of that `Conditional`.
+  fn scan(self: &mut Self, lo: u32, hi: u32, owner: u32) -> Result<bool, AllocError> {
+    var start = lo
+    // Only modifiers and attributes of the declaration at `start` were read so far.
+    var inHead = true
+    var i = lo
+    while (i < hi) {
+      const k = self.kind(i)
+      if (i > start && !inHead && self.startsUnit(i)) {
+        try self.addUnit(start, i, owner)
+        start = i
+        inHead = true
+      }
+      if (k == Tok.TK_LBRACE || k == Tok.TK_LPAREN || k == Tok.TK_LBRACKET) {
+        if (k != Tok.TK_LBRACKET) { inHead = false }
+        i = self.pastGroup(i, hi)
+        continue
+      }
+      if (k != Tok.TK_IDENT || !self.words.isModifier(self.ident(i))) { inHead = false }
+      i++
+    }
+    if (start < hi) { try self.addUnit(start, hi, owner) }
+    return .Ok(true)
+  }
+
+  fn addName(self: &mut Self, name: u32, unit: u32, role: NameRole) -> Result<bool, AllocError> {
+    if (name == Ident.NONE || @cast<usize>(name) >= self.heads.len()) { return .Ok(false) }
+    const link = @cast<u32>(self.links.len())
+    var last = NO_UNIT
+    var next = *self.heads.at(@cast<usize>(name))
+    while (role == NameRole.Implemented && next != NO_UNIT && self.links.at(@cast<usize>(next)).role != NameRole.Implemented) {
+      last = next
+      next = self.links.at(@cast<usize>(last)).next
+    }
+    if (last == NO_UNIT) { self.heads.asMutSlice()[@cast<usize>(name)] = link }
+    else { self.links.asMutSlice()[@cast<usize>(last)].next = link }
+    try self.links.push(NameLink { .unit = unit, .role = role, .next = next })
+    return .Ok(true)
+  }
+
+  /// For verify builds: whatever names a generic function of the units from `first` on also needs the contract that
+  /// `lang.contract_weave` put behind it, because an instance looks for the contract when it is made.
+  pub fn linkContracts(self: &mut Self, first: u32, idents: &IdentTable) -> Result<bool, AllocError> {
+    for (var u = first; @cast<usize>(u) < self.units.len(); u++) {
+      if (self.unit(u).class != DeclClass.Template) { continue }
+      const name = idents.spelling(self.nameOf(u))
+      if (!endsWith(name, CONTRACT_SUFFIX)) { continue }
+      const function = word(idents, name[..name.len - CONTRACT_SUFFIX.len])
+      if (function == Ident.NONE || @cast<usize>(function) >= self.heads.len()) { continue }
+      var at = *self.heads.at(@cast<usize>(function))
+      while (at != NO_UNIT && self.links.at(@cast<usize>(at)).role != NameRole.Declared) { at = self.links.at(@cast<usize>(at)).next }
+      if (at == NO_UNIT) { continue }
+      // The function goes first.
+      const link = @cast<u32>(self.links.len())
+      const next = self.links.at(@cast<usize>(at)).next
+      self.links.asMutSlice()[@cast<usize>(at)].next = link
+      try self.links.push(NameLink { .unit = u, .role = NameRole.Declared, .next = next })
+    }
+    return .Ok(true)
+  }
+
+  fn addUnit(self: &mut Self, start: u32, end: u32, owner: u32) -> Result<bool, AllocError> {
+    const w = self.words
+    var isPublic = false
+    var isConst = false
+    var isStorage = false
+    var i = start
+    while (i < end) {
+      if (self.kind(i) == Tok.TK_LBRACKET) {
+        i = self.pastGroup(i, end)
+        continue
+      }
+      if (!w.isModifier(self.ident(i))) { break }
+      if (self.isWord(i, w.pubW)) { isPublic = true }
+      if (self.isWord(i, w.constW)) { isConst = true }
+      if (self.isWord(i, w.staticW) || self.isWord(i, w.externW)) { isStorage = true }
+      i++
+    }
+    var class = DeclClass.Other
+    var name = NO_UNIT
+    if (self.isWord(i, w.fnW)) {
+      name = i + 1
+      class = self.hasTypeParams(i + 2, end) ? DeclClass.Template : isConst ? DeclClass.ConstFunction : DeclClass.Function
+    } else if (self.isWord(i, w.structW) || self.isWord(i, w.unionW) || self.isWord(i, w.enumW)) {
+      if (self.kind(i + 1) == Tok.TK_IDENT && self.bodyStart(i, end) < end) {
+        name = i + 1
+        class = self.hasTypeParams(i + 2, end) ? DeclClass.Template
+          : self.isWord(i, w.enumW) ? DeclClass.Enum : DeclClass.Record
+      }
+    } else if (self.isWord(i, w.typeW)) {
+      name = i + 1
+      class = self.hasTypeParams(i + 2, end) ? DeclClass.Template : DeclClass.Alias
+    } else if (self.isWord(i, w.interfaceW)) {
+      name = i + 1
+      class = DeclClass.Interface
+    } else if (self.isWord(i, w.implW)) {
+      class = DeclClass.Impl
+    } else if (self.isWord(i, w.varW)) {
+      name = i + 1
+      class = DeclClass.Value
+    } else if (isStorage && self.isWord(i, w.ifW)) {
+      class = DeclClass.Conditional
+    } else if (self.isWord(i, w.assertW) || self.isWord(i, w.staticAssertW)) {
+      class = DeclClass.Value
+    } else if ((isConst || isStorage) && self.kind(i) == Tok.TK_IDENT
+      && (self.kind(i + 1) == Tok.TK_COLON || self.kind(i + 1) == Tok.TK_EQ)) {
+      name = i
+      class = DeclClass.Value
+    }
+
+    // Whatever follows the last branch is not part of the conditional.
+    const last = class == DeclClass.Conditional ? self.pastBranches(i, end) : end
+    const unit = owner != NO_UNIT ? owner : @cast<u32>(self.units.len())
+    if (owner == NO_UNIT) {
+      try self.units.push(DeclUnit {
+        .class = class,
+        .state = DeclState.Pending,
+        .start = start,
+        .end = last,
+        .name = name,
+        .isPublic = isPublic,
+        .isNamed = false,
+        .depth = 0,
+        .level = NO_LEVEL,
+        .stoppedAt = 0,
+        .forcedFrom = NO_LEVEL,
+        .isClosed = false,
+        .isClosedWithImpls = false,
+        .childStart = 0,
+        .childEnd = 0,
+        .wasTried = false,
+        .stamp = 0,
+        .walk = 0,
+      })
+    }
+    if (name != NO_UNIT) {
+      const id = self.ident(name)
+      try self.addName(id, unit, .Declared)
+    }
+    match class {
+      .Enum => { _ = try self.addEnumerators(name, end, unit) },
+      .Impl => { _ = try self.addImplemented(i + 1, end, unit) },
+      .Conditional => {
+        while (i < last) {
+          const next = self.isGroupOpen(i) ? self.pastGroup(i, last) : i + 1
+          if (self.kind(i) == Tok.TK_LBRACE) { _ = try self.scan(i + 1, next - 1, unit) }
+          i = next
+        }
+        if (last < end) { _ = try self.addUnit(last, end, owner) }
+      },
+      _ => {},
+    }
+    return .Ok(true)
+  }
+
+  /// The token after the last branch of the `static if` whose `if` is at `from`.
+  fn pastBranches(self: &Self, from: u32, end: u32) -> u32 {
+    var i = from
+    while (i < end) {
+      while (i < end && self.kind(i) != Tok.TK_LBRACE) { i = self.isGroupOpen(i) ? self.pastGroup(i, end) : i + 1 }
+      i = self.pastGroup(i, end)
+      if (!self.isWord(i, self.words.elseW)) { break }
+    }
+    return i
+  }
+
+  fn isGroupOpen(self: &Self, i: u32) -> bool {
+    const k = self.kind(i)
+    return k == Tok.TK_LBRACE || k == Tok.TK_LPAREN || k == Tok.TK_LBRACKET
+  }
+
+  /// The enumerators of an enum without payloads, which its module can also use unqualified.
+  fn addEnumerators(self: &mut Self, name: u32, end: u32, unit: u32) -> Result<bool, AllocError> {
+    const open = self.bodyStart(name, end)
+    for (var j = open + 1; j < end; j++) {
+      if ((self.kind(j) == Tok.TK_LPAREN || self.kind(j) == Tok.TK_LBRACE) && self.startsVariant(j - 1)) {
+        return .Ok(false)
+      }
+      if (self.isGroupOpen(j)) { j = self.pastGroup(j, end) - 1 }
+    }
+    for (var j = open + 1; j < end; j++) {
+      if (self.kind(j) == Tok.TK_IDENT && self.startsVariant(j)) {
+        const name = self.ident(j)
+        try self.addName(name, unit, .Enumerator)
+      }
+      if (self.isGroupOpen(j)) { j = self.pastGroup(j, end) - 1 }
+    }
+    return .Ok(true)
+  }
+
+  fn startsVariant(self: &Self, i: u32) -> bool {
+    return self.kind(i - 1) == Tok.TK_LBRACE || self.kind(i - 1) == Tok.TK_COMMA
+  }
+
+  /// Links an `impl` to the interface and to the type it is for.
+  fn addImplemented(self: &mut Self, from: u32, end: u32, unit: u32) -> Result<bool, AllocError> {
+    var i = from
+    if (self.kind(i) == Tok.TK_LT) { i = self.pastAngles(i, end) }
+    var last = Ident.NONE
+    while (i < end) {
+      if (self.kind(i) == Tok.TK_LBRACE || self.isWord(i, self.words.forW)) {
+        try self.addName(last, unit, .Implemented)
+        if (self.kind(i) == Tok.TK_LBRACE) { break }
+      } else if (self.kind(i) == Tok.TK_LT) {
+        i = self.pastAngles(i, end)
+        continue
+      } else if (self.kind(i) == Tok.TK_IDENT) { last = self.ident(i) }
+      i++
+    }
+    return .Ok(true)
+  }
+
+  /// Whether the list `<...>` at `i` has a type parameter, not only lifetimes.
+  fn hasTypeParams(self: &Self, i: u32, end: u32) -> bool {
+    if (self.kind(i) != Tok.TK_LT) { return false }
+    const past = self.pastAngles(i, end)
+    for (var j = i + 1; j < past; j++) {
+      if (self.kind(j) == Tok.TK_IDENT && (self.kind(j - 1) == Tok.TK_LT || self.kind(j - 1) == Tok.TK_COMMA)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// The `{` of the body of a declaration, or `end`. The braces of a field mask `Self.{a, b}`
+  /// belong to a type.
+  fn bodyStart(self: &Self, from: u32, end: u32) -> u32 {
+    var i = from
+    while (i < end) {
+      const k = self.kind(i)
+      if (k == Tok.TK_LBRACE && self.kind(i - 1) != Tok.TK_DOT) { return i }
+      i = self.isGroupOpen(i) ? self.pastGroup(i, end) : i + 1
+    }
+    return end
+  }
+
+  // ---------------------------------------------------------------------------
+  // The names a declaration uses
+  // ---------------------------------------------------------------------------
+  /// Appends the units that `u` names to `out`, each once: those that parsing it needs, or with
+  /// `deep` those that evaluating or instantiating it needs. `withImpls` adds the implementations
+  /// of the types among them.
+  pub fn usedBy(self: &mut Self, u: u32, deep: bool, withImpls: bool, out: &mut Vec<NamedUnit>) -> Result<bool, AllocError> {
+    const unit = *self.unit(u)
+    const end = unit.end
+    self.stamp++
+    self.shadow.clear()
+    self.scopes.clear()
+    match unit.class {
+      .Function => {
+        const body = self.bodyStart(unit.name + 1, end)
+        _ = try self.namesIn(unit.name + 1, body, false, out)
+      },
+      .ConstFunction => {
+        const body = self.bodyStart(unit.name + 1, end)
+        _ = try self.namesIn(unit.name + 1, body, deep, out)
+        if (deep) { _ = try self.namesIn(body, end, true, out) }
+      },
+      .Template => {
+        const past = self.pastAngles(unit.name + 1, end)
+        _ = try self.addTypeParams(unit.name + 1, end)
+        const isFn = self.isWord(unit.name - 1, self.words.fnW)
+        const isConst = isFn && self.isConstFn(unit)
+        const to = !deep ? past : isFn && !isConst ? self.bodyStart(past, end) : end
+        _ = try self.namesIn(unit.name + 1, to, isConst, out)
+      },
+      .Record | .Alias | .Value => {
+        _ = try self.namesIn(unit.name == NO_UNIT ? unit.start : unit.name + 1, end, false, out)
+      },
+      .Enum => { _ = try self.enumNames(unit.name + 1, end, out) },
+      .Interface => { _ = try self.memberNames(unit.name + 1, end, out) },
+      .Impl => { _ = try self.memberNames(unit.start, end, out) },
+      .Conditional => {
+        for (var i = unit.start; i < end; i++) {
+          if (self.isGroupOpen(i)) {
+            const past = self.pastGroup(i, end)
+            if (self.kind(i) == Tok.TK_LPAREN) { _ = try self.namesIn(i, past, false, out) }
+            i = past - 1
+          }
+        }
+      },
+      .Other => {
+        if (!self.isWord(unit.start, self.words.testW)) {
+          const body = self.bodyStart(unit.start, end)
+          _ = try self.namesIn(unit.start, body, false, out)
+        }
+      },
+    }
+    if (withImpls && unit.name != NO_UNIT) {
+      const name = self.ident(unit.name)
+      try self.addLinked(name, true, false, out)
+    }
+    return .Ok(true)
+  }
+
+  fn isConstFn(self: &Self, unit: DeclUnit) -> bool {
+    for (var i = unit.start; i < unit.name; i++) {
+      if (self.isWord(i, self.words.constW)) { return true }
+    }
+    return false
+  }
+
+  /// Appends the units that declare `name`, or those that implement it.
+  fn addLinked(self: &mut Self, name: u32, implemented: bool, isBehindPointer: bool, out: &mut Vec<NamedUnit>) -> Result<bool, AllocError> {
+    if (name == Ident.NONE || @cast<usize>(name) >= self.heads.len()) { return .Ok(false) }
+    const isDeclared = self.isDeclared(name)
+    var l = *self.heads.at(@cast<usize>(name))
+    while (l != NO_UNIT) {
+      const link = *self.links.at(@cast<usize>(l))
+      if (link.role == NameRole.Implemented && !implemented) { break }
+      const wanted = match link.role {
+        .Implemented => implemented,
+        .Declared => !implemented,
+        .Enumerator => !implemented && !isDeclared,
+      }
+      if (wanted && self.unit(link.unit).stamp != self.stamp) {
+        const stamp = self.stamp
+        self.unitMut(link.unit).stamp = stamp
+        try out.push(NamedUnit { .unit = link.unit, .isBehindPointer = isBehindPointer })
+      } else if (wanted && !isBehindPointer) {
+        const found = out.asMutSlice()
+        for (var i: usize = 0; i < found.len; i++) {
+          if (found[i].unit == link.unit) { found[i].isBehindPointer = false }
+        }
+      }
+      l = link.next
+    }
+    return .Ok(true)
+  }
+
+  fn isDeclared(self: &Self, name: u32) -> bool {
+    var l = *self.heads.at(@cast<usize>(name))
+    while (l != NO_UNIT) {
+      const link = self.links.at(@cast<usize>(l))
+      if (link.role == NameRole.Implemented) { break }
+      if (link.role == NameRole.Declared && self.unit(link.unit).class != DeclClass.Conditional) { return true }
+      l = link.next
+    }
+    return false
+  }
+
+  /// Whether the unqualified enumerator `name` stands for something else, or for nothing because
+  /// several enums have it. Every other declaration of the name comes before an enumerator.
+  pub fn hidesEnumerator(self: &Self, name: u32) -> bool {
+    if (!self.isActive || @cast<usize>(name) >= self.heads.len()) { return false }
+    var first = NO_UNIT
+    var l = *self.heads.at(@cast<usize>(name))
+    while (l != NO_UNIT) {
+      const link = *self.links.at(@cast<usize>(l))
+      l = link.next
+      if (link.role == NameRole.Implemented) { break }
+      // The names of a conditional are only those of the branch taken.
+      if (self.unit(link.unit).class == DeclClass.Conditional) { continue }
+      if (link.role == NameRole.Declared || (first != NO_UNIT && first != link.unit)) { return true }
+      first = link.unit
+    }
+    return false
+  }
+
+  fn isShadowed(self: &Self, name: u32) -> bool {
+    const names = self.shadow.asSlice()
+    for (var i: usize = 0; i < names.len; i++) {
+      if (names[i] == name) { return true }
+    }
+    return false
+  }
+
+  /// Whether the identifier at `i` names a field, a parameter or a type parameter: `name:`. The
+  /// second operand of a conditional also stands before a colon.
+  fn isBinder(self: &Self, i: u32) -> bool {
+    if (self.kind(i + 1) != Tok.TK_COLON) { return false }
+    const before = self.kind(i - 1)
+    return before == Tok.TK_LPAREN || before == Tok.TK_COMMA || before == Tok.TK_LBRACE || before == Tok.TK_PIPE
+      || before == Tok.TK_LT || before == Tok.TK_SEMI || self.words.isModifier(self.ident(i - 1))
+    || self.isWord(i - 1, self.words.varW)
+    || (self.tokens.at(@cast<usize>(i)).startsLine && self.endsDecl(i - 1))
+  }
+
+  /// Whether the name at `i` follows `*`, `&` or `[]`. A product looks the same if its second operand
+  /// is a type, but then a member follows.
+  fn isBehindPointer(self: &Self, i: u32) -> bool {
+    var j = i - 1
+    while (self.isWord(j, self.words.constW) || self.isWord(j, self.words.mutW) || self.isWord(j, self.words.dynW)
+      || self.kind(j) == TK_SILK_LIFETIME) { j-- }
+    const k = self.kind(j)
+    return self.kind(i + 1) != Tok.TK_DOT && (k == Tok.TK_STAR || k == Tok.TK_AMP
+      || (k == Tok.TK_RBRACKET && self.kind(j - 1) == Tok.TK_LBRACKET))
+  }
+
+  /// Opens the scope that starts at token `i`: a block, or a statement with a header, whose
+  /// variables also hold for its body.
+  fn openScope(self: &mut Self, i: u32, hi: u32) -> Result<bool, AllocError> {
+    var end = i
+    if (self.kind(i) == Tok.TK_LBRACE) { end = self.pastGroup(i, hi) }
+    else if (self.kind(i + 1) == Tok.TK_LPAREN
+      && (self.isWord(i, self.words.forW) || self.isWord(i, self.words.ifW) || self.isWord(i, self.words.whileW))) {
+      end = self.pastGroup(i + 1, hi)
+      if (self.kind(end) == Tok.TK_LBRACE) { end = self.pastGroup(end, hi) } else {
+        // The rest of the line. A longer body can only name too much.
+        end++
+        while (end < hi && self.kind(end) != Tok.TK_SEMI && !self.tokens.at(@cast<usize>(end)).startsLine) { end++ }
+      }
+    } else { return .Ok(false) }
+    try self.scopes.push(NameScope { .shadowed = self.shadow.len(), .end = end })
+    return .Ok(true)
+  }
+
+  fn closeScopes(self: &mut Self, i: u32) {
+    while (self.scopes.len() > 0) {
+      const scope = *self.scopes.at(self.scopes.len() - 1)
+      if (i < scope.end) { return }
+      self.shadow.truncate(scope.shadowed)
+      _ = self.scopes.pop()
+    }
+  }
+
+  /// Appends the units named by the tokens `lo` to `hi`. `bindsLocals` hides the parameters
+  /// declared there, and each local variable up to the end of its block.
+  fn namesIn(self: &mut Self, lo: u32, hi: u32, bindsLocals: bool, out: &mut Vec<NamedUnit>) -> Result<bool, AllocError> {
+    for (var i = lo; i < hi; i++) {
+      if (bindsLocals) {
+        self.closeScopes(i)
+        if (self.kind(i - 1) != Tok.TK_DOT) { try self.openScope(i, hi) }
+      }
+      const id = self.ident(i)
+      if (id == Ident.NONE || self.kind(i - 1) == Tok.TK_DOT || self.isWord(i - 1, self.words.fnW)) { continue }
+      const isLocal = self.isWord(i - 1, self.words.varW) || self.isWord(i - 1, self.words.constW)
+      if (self.isBinder(i) || (isLocal && self.kind(i + 1) == Tok.TK_EQ)) {
+        // Inside a block `name:` is also a field or a label.
+        if (bindsLocals && (isLocal || self.scopes.len() == 0)) { try self.shadow.push(id) }
+        continue
+      }
+      if (self.isShadowed(id)) { continue }
+      const isBehindPointer = self.isBehindPointer(i)
+      try self.addLinked(id, false, isBehindPointer, out)
+    }
+    return .Ok(true)
+  }
+
+  fn enumNames(self: &mut Self, lo: u32, hi: u32, out: &mut Vec<NamedUnit>) -> Result<bool, AllocError> {
+    const open = self.bodyStart(lo, hi)
+    try self.namesIn(lo, open, false, out)
+    var i = open + 1
+    while (i < hi) {
+      if (self.isGroupOpen(i)) {
+        const past = self.pastGroup(i, hi)
+        try self.namesIn(i, past, false, out)
+        i = past
+        continue
+      }
+      if (!self.startsVariant(i)) { try self.namesIn(i, i + 1, false, out) }
+      i++
+    }
+    return .Ok(true)
+  }
+
+  /// Names of an `interface` or an `impl` without the bodies of its methods.
+  fn memberNames(self: &mut Self, lo: u32, hi: u32, out: &mut Vec<NamedUnit>) -> Result<bool, AllocError> {
+    var i = lo
+    while (i < hi && !self.isWord(i, self.words.implW) && self.isInHead(i)) { i++ }
+    if (self.isWord(i, self.words.implW) && self.kind(i + 1) == Tok.TK_LT) {
+      try self.addTypeParams(i + 1, hi)
+    }
+    const outer = self.shadow.len()
+    var inMethod = false
+    while (i < hi) {
+      if (self.isWord(i, self.words.fnW) && self.kind(i + 1) == Tok.TK_IDENT) {
+        inMethod = true
+        self.shadow.truncate(outer)
+        if (self.kind(i + 2) == Tok.TK_LT) { try self.addTypeParams(i + 2, hi) }
+      }
+      if (inMethod && self.kind(i) == Tok.TK_LBRACE && self.kind(i - 1) != Tok.TK_DOT) {
+        inMethod = false
+        i = self.pastGroup(i, hi)
+        continue
+      }
+      try self.namesIn(i, i + 1, false, out)
+      i++
+    }
+    return .Ok(true)
+  }
+
+  fn isInHead(self: &Self, i: u32) -> bool { return self.words.isModifier(self.ident(i)) }
+
+  /// Hides the type parameters of the list at `lo`, which ends before `end`.
+  fn addTypeParams(self: &mut Self, lo: u32, end: u32) -> Result<bool, AllocError> {
+    const hi = self.pastAngles(lo, end)
+    for (var i = lo + 1; i < hi; i++) {
+      if (self.kind(i) == Tok.TK_IDENT && (self.kind(i - 1) == Tok.TK_LT || self.kind(i - 1) == Tok.TK_COMMA)) {
+        try self.shadow.push(self.ident(i))
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Makes the declarations of the branch taken, which starts at `body`, the units of `u`.
+  pub fn enterBranch(self: &mut Self, u: u32, body: RawPos) -> Result<bool, AllocError> {
+    const lo = self.tokenAt(body)
+    // `body` follows the `{` of the branch.
+    const hi = self.pastGroup(lo - 1, self.unit(u).end) - 1
+    const first = @cast<u32>(self.units.len())
+    try self.scan(lo, hi, NO_UNIT)
+    const last = @cast<u32>(self.units.len())
+    const unit = self.unitMut(u)
+    unit.childStart = first
+    unit.childEnd = last
+    return .Ok(true)
+  }
+}
+
+test "declarations are split at their first word and name each other" {
+  const a = testAlloc()
+  var chunks = ChunkPool.new(a)
+  var idents = expectOk(IdentTable.new(a))
+  const source = "[[noinline]]\npub fn f(x: S.{a, b}) -> N { return g() }\nstruct S { a: L<S>, b: [n()]u8 }; const fn n() -> usize {\n  return K\n}\nstatic if (K == 1) { type N = u32 } else static if (K == 2) { type N = u8 }\nconst K: usize = 1\n+ 1\nenum E { A(K), K }\n"
+  const unit = expectOk(TS.lexSilkUnit(a, "/mem/order.silk", source, &mut chunks, &mut idents))
+  const ids = unit.chunks.asSlice()
+  var order = expectOk(DeclOrder.build(a, ids, RawPos { .chunkIdx = 0, .tokIdx = 0 }, &chunks, &idents))
+  const classes: [6]DeclClass = { .Function, .Record, .ConstFunction, .Conditional, .Value, .Enum }
+  expectEqual(order.units.len(), 6usize)
+  for (var i: usize = 0; i < 6; i++) { expectTrue(order.units.at(i).class == classes[i]) }
+  // The units each one names. The enumerator `K` is not the constant.
+  const named: [6]str = { "\x01\x03", "\x01\x02", "", "\x04", "", "\x04" }
+  for (var u = 0u32; u < 6; u++) {
+    var used = Vec<NamedUnit>.new(a)
+    _ = expectOk(order.usedBy(u, false, false, &mut used))
+    expectEqual(used.len(), named[u].len)
+    for (var i: usize = 0; i < used.len(); i++) { expectEqual(used.at(i).unit, @cast<u32>(named[u][i])) }
+  }
+  var body = Vec<NamedUnit>.new(a)
+  _ = expectOk(order.usedBy(2, true, false, &mut body))
+  expectEqual(body.len(), 1usize)
+}
+
+test "a use of a generic function needs its contract too" {
+  const a = testAlloc()
+  var chunks = ChunkPool.new(a)
+  var idents = expectOk(IdentTable.new(a))
+  const source = "const K = f<u8>()\nfn f<T>() -> u8 { return 1 }\nfn f$contract<T>() {}\n"
+  const unit = expectOk(TS.lexSilkUnit(a, "/mem/contract.silk", source, &mut chunks, &mut idents))
+  var order = expectOk(DeclOrder.build(a, unit.chunks.asSlice(), RawPos { .chunkIdx = 0, .tokIdx = 0 }, &chunks, &idents))
+  _ = expectOk(order.linkContracts(0, &idents))
+  var used = Vec<NamedUnit>.new(a)
+  _ = expectOk(order.usedBy(0, false, false, &mut used))
+  expectEqual(used.len(), 2usize)
+  expectEqual(used.at(0).unit, 1u32)
+  expectEqual(used.at(1).unit, 2u32)
+}
