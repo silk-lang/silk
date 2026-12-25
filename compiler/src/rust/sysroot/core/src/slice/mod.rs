@@ -432,6 +432,57 @@ impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
     }
 }
 
+/// The range of `len` items that a pair of bounds is.
+fn bounds_range((start, end): (Bound<usize>, Bound<usize>), len: usize) -> Option<Range<usize>> {
+    let start = match start {
+        Bound::Included(i) => i,
+        Bound::Excluded(i) => i.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let end = match end {
+        Bound::Included(i) => i.checked_add(1)?,
+        Bound::Excluded(i) => i,
+        Bound::Unbounded => len,
+    };
+    Some(start..end)
+}
+
+impl<T> SliceIndex<[T]> for (Bound<usize>, Bound<usize>) {
+    type Output = [T];
+    #[inline]
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        bounds_range(self, slice.len())?.get(slice)
+    }
+    #[inline]
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        bounds_range(self, slice.len())?.get_mut(slice)
+    }
+    #[inline]
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        bounds_range(self, slice.len()).unwrap_unchecked().get_unchecked(slice)
+    }
+    #[inline]
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        bounds_range(self, slice.len()).unwrap_unchecked().get_unchecked_mut(slice)
+    }
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    fn index(self, slice: &[T]) -> &[T] {
+        match bounds_range(self, slice.len()) {
+            Some(r) => r.index(slice),
+            None => slice_index_fail(usize::MAX, usize::MAX, slice.len()),
+        }
+    }
+    #[inline]
+    #[cfg_attr(silk_rustc, track_caller)]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        match bounds_range(self, slice.len()) {
+            Some(r) => r.index_mut(slice),
+            None => slice_index_fail(usize::MAX, usize::MAX, slice.len()),
+        }
+    }
+}
+
 #[cfg(silk_rustc)]
 impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
     type Output = I::Output;

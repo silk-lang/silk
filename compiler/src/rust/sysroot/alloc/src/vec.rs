@@ -580,6 +580,21 @@ impl<#[cfg_attr(silk_rustc, may_dangle)] T> Drop for Vec<T> {
     }
 }
 
+impl<T, const N: usize> TryFrom<Vec<T>> for [T; N] {
+    type Error = Vec<T>;
+
+    fn try_from(mut vec: Vec<T>) -> Result<[T; N], Vec<T>> {
+        if vec.len() != N {
+            return Err(vec);
+        }
+        unsafe {
+            // The items move into the array; the vector frees only its buffer.
+            vec.set_len(0);
+            Ok(ptr::read(vec.as_ptr() as *const [T; N]))
+        }
+    }
+}
+
 impl<T: Clone> Clone for Vec<T> {
     fn clone(&self) -> Self {
         let mut out = Vec::with_capacity(self.len);

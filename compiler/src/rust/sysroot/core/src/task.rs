@@ -96,7 +96,6 @@ impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Result<T, F>
     fn from_residual(residual: Result<Infallible, E>) -> Self {
         match residual {
             Err(e) => Ready(Err(From::from(e))),
-            Ok(never) => match never {},
         }
     }
 }
@@ -126,7 +125,6 @@ impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Poll<Option<Resul
     fn from_residual(residual: Result<Infallible, E>) -> Self {
         match residual {
             Err(e) => Ready(Some(Err(From::from(e)))),
-            Ok(never) => match never {},
         }
     }
 }

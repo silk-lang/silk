@@ -577,7 +577,6 @@ impl<T> FromResidual for Option<T> {
     fn from_residual(residual: Option<Infallible>) -> Self {
         match residual {
             None => None,
-            Some(inf) => match inf {},
         }
     }
 }

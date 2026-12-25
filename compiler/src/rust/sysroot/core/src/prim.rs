@@ -1925,6 +1925,18 @@ mod silk_prim_impls {
         #[inline] pub unsafe fn drop_in_place(self) { crate::ptr::drop_in_place(self); }
     }
 
+    impl<T> *const [T] {
+        #[inline] pub const fn len(self) -> usize { unsafe { (&*self).len() } }
+        #[inline] pub const fn is_empty(self) -> bool { self.len() == 0 }
+        #[inline] pub const fn as_ptr(self) -> *const T { self as *const T }
+    }
+
+    impl<T> *mut [T] {
+        #[inline] pub const fn len(self) -> usize { unsafe { (&*self).len() } }
+        #[inline] pub const fn is_empty(self) -> bool { self.len() == 0 }
+        #[inline] pub const fn as_mut_ptr(self) -> *mut T { self as *mut T }
+    }
+
     impl<T> *mut T {
         #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { intrinsics::ptr_offset_from_unsigned(self as *const T, origin) }
         #[inline] pub const fn is_aligned(self) -> bool { (self as usize) % mem::align_of::<T>() == 0 }
@@ -1948,6 +1960,7 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn sub(self, count: usize) -> *mut T { self.offset((count as isize).wrapping_neg()) }
         #[inline] pub const fn wrapping_add(self, count: usize) -> *mut T { self.wrapping_offset(count as isize) }
         #[inline] pub const fn wrapping_sub(self, count: usize) -> *mut T { self.wrapping_offset((count as isize).wrapping_neg()) }
+        #[inline] pub const unsafe fn offset_from(self, origin: *const T) -> isize { intrinsics::ptr_offset_from(self as *const T, origin) }
         #[inline] pub const unsafe fn read(self) -> T { crate::ptr::read(self) }
         #[inline] pub unsafe fn read_volatile(self) -> T { crate::ptr::read_volatile(self) }
         #[inline] pub const unsafe fn read_unaligned(self) -> T { crate::ptr::read_unaligned(self) }
