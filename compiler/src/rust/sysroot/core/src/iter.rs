@@ -1674,7 +1674,7 @@ where
 }
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FusedIterator for FlatMap<I, U, F> {}
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Enumerate<I> {
     iter: I,
     count: usize,
@@ -1787,6 +1787,12 @@ where
 pub struct Chain<A, B> {
     a: Option<A>,
     b: Option<B>,
+}
+
+impl<A: Default, B: Default> Default for Chain<A, B> {
+    fn default() -> Self {
+        Chain { a: Some(A::default()), b: Some(B::default()) }
+    }
 }
 
 impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
@@ -2002,7 +2008,7 @@ impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P>
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Rev<T> {
     iter: T,
 }
@@ -2028,7 +2034,7 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
 impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {}
 impl<I: DoubleEndedIterator + FusedIterator> FusedIterator for Rev<I> {}
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Cloned<I> {
     it: I,
 }
@@ -2072,7 +2078,7 @@ where
 {
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Copied<I> {
     it: I,
 }
@@ -2290,6 +2296,12 @@ impl<I: Clone + Iterator> FusedIterator for Cycle<I> {}
 #[derive(Clone)]
 pub struct Fuse<I> {
     iter: Option<I>,
+}
+
+impl<I: Default> Default for Fuse<I> {
+    fn default() -> Self {
+        Fuse { iter: Some(I::default()) }
+    }
 }
 
 impl<I: Iterator> Iterator for Fuse<I> {

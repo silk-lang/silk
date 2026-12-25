@@ -11,6 +11,8 @@ extern "rust-intrinsic" {
     /// Whether the crate that instantiates the caller checks arithmetic overflow.
     pub fn overflow_checks() -> bool;
     pub fn spin_loop_hint();
+    /// Runs the instructions of an `asm!` call. `text` must be a literal, as the compiler writes it.
+    pub fn inline_asm(text: &'static str, slots: *mut u64);
     pub fn caller_location() -> &'static crate::panic::Location<'static>;
 
     pub fn size_of<T>() -> usize;
@@ -364,4 +366,22 @@ pub use shims::{
 #[inline(always)]
 pub unsafe fn abort() -> ! {
     ::core::panic!("intrinsic abort")
+}
+
+/// The bits of an input of `asm!`.
+#[inline(always)]
+pub fn asm_in<T>(value: T) -> u64 {
+    let value = crate::mem::ManuallyDrop::new(value);
+    let mut bits = 0u64;
+    let size = crate::mem::size_of::<T>();
+    assert!(size <= 8);
+    unsafe { crate::ptr::copy_nonoverlapping(&raw const value as *const u8, &raw mut bits as *mut u8, size) };
+    bits
+}
+
+/// The output of `asm!` that has these bits.
+#[inline(always)]
+pub fn asm_out<T>(bits: u64) -> T {
+    assert!(crate::mem::size_of::<T>() <= 8);
+    unsafe { crate::ptr::read(&raw const bits as *const T) }
 }

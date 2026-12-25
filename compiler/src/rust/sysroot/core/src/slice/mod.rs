@@ -522,6 +522,12 @@ pub struct Iter<'a, T: 'a> {
 unsafe impl<T: Sync> Sync for Iter<'_, T> {}
 unsafe impl<T: Sync> Send for Iter<'_, T> {}
 
+impl<T> crate::default::Default for Iter<'_, T> {
+    fn default() -> Self {
+        Iter::new(&[])
+    }
+}
+
 impl<'a, T> Iter<'a, T> {
     #[inline]
     pub(crate) fn new(slice: &'a [T]) -> Self {
@@ -616,6 +622,12 @@ pub struct IterMut<'a, T: 'a> {
 
 unsafe impl<T: Sync> Sync for IterMut<'_, T> {}
 unsafe impl<T: Send> Send for IterMut<'_, T> {}
+
+impl<T> crate::default::Default for IterMut<'_, T> {
+    fn default() -> Self {
+        IterMut::new(&mut [])
+    }
+}
 
 impl<'a, T> IterMut<'a, T> {
     #[inline]

@@ -2264,6 +2264,7 @@ mod silk_prim_impls {
         #[inline] pub const unsafe fn copy_to(self, dest: *mut T, count: usize) { crate::ptr::copy(self, dest, count); }
         #[inline] pub const unsafe fn copy_to_nonoverlapping(self, dest: *mut T, count: usize) { crate::ptr::copy_nonoverlapping(self, dest, count); }
         #[inline] pub const unsafe fn offset_from(self, origin: *const T) -> isize { intrinsics::ptr_offset_from(self, origin) }
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { self.offset_from(origin) as usize }
     }
 
     impl<T: ?Sized> *mut T {
@@ -2316,6 +2317,7 @@ mod silk_prim_impls {
         #[inline] pub const fn wrapping_add(self, count: usize) -> *mut T { self.wrapping_offset(count as isize) }
         #[inline] pub const fn wrapping_sub(self, count: usize) -> *mut T { self.wrapping_offset((count as isize).wrapping_neg()) }
         #[inline] pub const unsafe fn offset_from(self, origin: *const T) -> isize { intrinsics::ptr_offset_from(self as *const T, origin) }
+        #[inline] pub const unsafe fn offset_from_unsigned(self, origin: *const T) -> usize { self.offset_from(origin) as usize }
         #[inline] pub const unsafe fn read(self) -> T { crate::ptr::read(self) }
         #[inline] pub unsafe fn read_volatile(self) -> T { crate::ptr::read_volatile(self) }
         #[inline] pub const unsafe fn read_unaligned(self) -> T { crate::ptr::read_unaligned(self) }
