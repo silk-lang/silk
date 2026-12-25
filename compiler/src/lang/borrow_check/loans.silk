@@ -55,8 +55,8 @@ import lang.borrow_check.cfg {
   wordsForCount,
 }
 import lang.borrow_check.init_drop { Pass1Output, runPass1Multi, runPass1Single }
-import lang.stmt { DropPlan }
-import lang.typed_tree { Span }
+import lang.stmt { DropPlan, OverwriteDropKind }
+import lang.typed_tree { NO_DECL, Span }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -695,6 +695,47 @@ fn pushOnce(findings: &mut Vec<BorrowFinding>, finding: BorrowFinding) -> Result
   return .Ok(true)
 }
 
+/// Whether every way from the store `opIdx` of `blockId` to an end of the body gives its target
+/// behind a parameter another value first, so that the caller never sees the stored one.
+fn isReplaced(cfg: &BorrowCfg, blockId: u32, opIdx: u32) -> Result<bool, AllocError> {
+  const places = cfg.places.asSlice()
+  const blocks = cfg.blocks.asSlice()
+  const store = &blocks[blockId].ops.asSlice()[opIdx]
+  const target = store.dstPlace
+  if (store.kind != BorrowOpKind.StoreOutParam || target == NO_PLACE || !places[places[target].rootLocal].isParam) { return .Ok(false) }
+  for (var at = target; at != NO_PLACE; at = places[at].parent) {
+    const kind = places[at].projKind
+    if (places[at].isRawDeref || places[at].isShared || (kind != ProjKind.Deref && kind != ProjKind.Field && kind != ProjKind.Root)) { return .Ok(false) }
+  }
+  var seen = try Vec<bool>.zeroed(cfg.alloc, blocks.len)
+  var open = Vec<u32>.new(cfg.alloc)
+  try open.push(blockId)
+  var first = @cast<usize>(opIdx) + 1
+  while (true) {
+    const block = match open.pop() { .Some(b) => b, .None => { return .Ok(true) } }
+    const ops = blocks[block].ops.asSlice()
+    var replaced = false
+    for (var i = first; i < ops.len && !replaced; i++) {
+      if (ops[i].kind == BorrowOpKind.Return) { return .Ok(false) }
+      const isBorrow = ops[i].kind == BorrowOpKind.BorrowMut || ops[i].kind == BorrowOpKind.BorrowTwoPhase
+      for (var at = target; at != NO_PLACE; at = places[at].parent) {
+        const isPointer = places[at].derefCount < places[target].derefCount
+        if (ops[i].dstPlace != at && !(isBorrow && isPointer && ops[i].srcPlace == at)) { continue }
+        // The target is somewhere else once a pointer to it changes.
+        if (isPointer) { return .Ok(false) }
+        replaced = true
+      }
+    }
+    first = 0
+    if (replaced) { continue }
+    if (blocks[block].isExit) { return .Ok(false) }
+    const next = blocks[block].succs.asSlice()
+    for (var i: usize = 0; i < next.len; i++) {
+      if (!replace(&mut seen.asMutSlice()[next[i]], true)) { try open.push(next[i]) }
+    }
+  }
+}
+
 /// Checks if any loan in `loanMask` is a local-stack or stack-env loan, or lives too short for the
 /// return type or the place it is stored to, and records the escape.
 fn checkEscapeMask(
@@ -745,18 +786,18 @@ fn checkEscapeMask(
   }
   if (fromShortParam && ltMismatchLoan == NO_LOAN) { ltMismatchLoan = outerLoan }
   if (envLoan != NO_LOAN) {
+    // What the environment captured from this frame needs no message of its own.
     _ = try pushOnce(
       findings,
       makeFinding(BorrowDiagKind.StackEnvEscape, placeId, envLoan, blockId, opIdx, span, loans[@cast<usize>(envLoan)].span, Span.empty())
     )
-  }
-  if (localLoan != NO_LOAN) {
+  } else if (localLoan != NO_LOAN) {
     var dk = isOutParamStore ? BorrowDiagKind.StoreEscapingLoan : BorrowDiagKind.DanglingReturn
     try findings.push(
       makeFinding(dk, placeId, localLoan, blockId, opIdx, span, loans[@cast<usize>(localLoan)].span, Span.empty())
     )
   }
-  if (ltMismatchLoan != NO_LOAN) {
+  if (ltMismatchLoan != NO_LOAN && !(isOutParamStore && try isReplaced(cfg, blockId, opIdx))) {
     // An argument of a closure may end with the call.
     const keepsArgument = isOutParamStore && @cast<usize>(loans[ltMismatchLoan].paramIdx) < CAPTURE_PARAM
       && (cfg.shortStoreParamMask & bit64(@cast<u32>(CAPTURE_PARAM))) != 0
@@ -4373,6 +4414,46 @@ fn runPass2And3Multi(
 // =================================================================================================
 // 4. Top-Level 3-Pass Borrow-Checker Entry Points
 // =================================================================================================
+fn isIn(list: &[u32], place: u32) -> bool {
+  for (var i: usize = 0; i < list.len; i++) {
+    if (list[i] == place) { return true }
+  }
+  return false
+}
+
+/// A body has no drop flags for the captures it puts back: where it gives one a new value, the old
+/// one is gone on every path or on none, and where it ends, all are there (`V0079`). The findings
+/// of the first pass start at `first`.
+fn checkLentPlaces(cfg: &BorrowCfg, plan: &mut DropPlan, first: usize, findings: &mut Vec<BorrowFinding>) -> Result<bool, AllocError> {
+  const places = cfg.places.asSlice()
+  const lent = cfg.lentPlaces.asSlice()
+  const blocks = cfg.blocks.asSlice()
+  const found = findings.asMutSlice()
+  for (var i = first; i < found.len; i++) {
+    const f = &mut found[i]
+    if (f.blockId < blocks.len && blocks[f.blockId].ops.asSlice()[f.opIdx].kind == BorrowOpKind.Return && isIn(lent, f.placeId)) {
+      *f = makeFinding(BorrowDiagKind.CannotMoveOutOfRef, f.placeId, NO_LOAN, f.blockId, f.opIdx, f.borrowSpan, Span.empty(), Span.empty())
+    }
+  }
+  const drops = plan.overwriteDrops.asMutSlice()
+  for (var i: usize = 0; i < drops.len; i++) {
+    const drop = &mut drops[i]
+    if (drop.targetPlace == NO_PLACE || !isIn(lent, places[drop.targetPlace].rootLocal)) { continue }
+    drop.localId = NO_DECL
+    if (drop.kind != OverwriteDropKind.FlagDrop) { continue }
+    for (var b: usize = 0; b < blocks.len; b++) {
+      const ops = blocks[b].ops.asSlice()
+      for (var k: usize = 0; k < ops.len; k++) {
+        if (ops[k].sourceExprId != drop.exprId || ops[k].dstPlace != drop.targetPlace) { continue }
+        try findings.push(makeFinding(
+          BorrowDiagKind.CannotMoveOutOfRef, drop.targetPlace, NO_LOAN, @cast<u32>(b), @cast<u32>(k), ops[k].span, Span.empty(), Span.empty()
+          ))
+      }
+    }
+  }
+  return .Ok(true)
+}
+
 fn runPass1Dispatch(
   a: AllocRef,
   cfg: &BorrowCfg,
@@ -4380,10 +4461,12 @@ fn runPass1Dispatch(
   findings: &mut Vec<BorrowFinding>,
   dropFlagPlaces: &mut Vec<u32>,
 ) -> Result<Pass1Output, AllocError> {
-  if (meta.nPlaces <= 64) {
-    return runPass1Single(a, cfg, meta, findings, dropFlagPlaces)
-  }
-  return runPass1Multi(a, cfg, meta, findings, dropFlagPlaces)
+  const first = findings.len()
+  var out = meta.nPlaces <= 64
+    ? try runPass1Single(a, cfg, meta, findings, dropFlagPlaces)
+  : try runPass1Multi(a, cfg, meta, findings, dropFlagPlaces)
+  if (cfg.lentPlaces.len() != 0) { try checkLentPlaces(cfg, &mut out.dropPlan, first, findings) }
+  return .Ok(out)
 }
 
 // Incoming parameter origins have no borrowed place, so they can never
@@ -4446,6 +4529,7 @@ pub fn solveBorrowCfgWithTiming(
     elNs = elapsedNs(&t0, &t1)
   }
   var outDropPlan = replace(&mut p1.dropPlan, DropPlan.empty(a))
+  outDropPlan.endedTemporaries = replace(&mut cfg.endedTemporaries, Vec<u32>.new(a))
   return .Ok(
     BorrowCheckResult {
     .findings = findings,
