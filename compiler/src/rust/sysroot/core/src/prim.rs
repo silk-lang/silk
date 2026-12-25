@@ -1761,6 +1761,13 @@ mod silk_prim_impls {
         pub const MAX_EXP: i32 = 128;
 
         #[inline] pub const fn to_bits(self) -> u32 { unsafe { mem::transmute(self) } }
+        #[inline]
+        pub unsafe fn to_int_unchecked<Int>(self) -> Int
+        where
+            Self: crate::convert::FloatToInt<Int>,
+        {
+            unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) }
+        }
         #[inline] pub const fn from_bits(v: u32) -> f32 { unsafe { mem::transmute(v) } }
         #[inline] pub const fn to_le_bytes(self) -> [u8; 4] { self.to_bits().to_le_bytes() }
         #[inline] pub const fn to_be_bytes(self) -> [u8; 4] { self.to_bits().to_be_bytes() }
@@ -1839,6 +1846,13 @@ mod silk_prim_impls {
         pub const MAX_EXP: i32 = 1024;
 
         #[inline] pub const fn to_bits(self) -> u64 { unsafe { mem::transmute(self) } }
+        #[inline]
+        pub unsafe fn to_int_unchecked<Int>(self) -> Int
+        where
+            Self: crate::convert::FloatToInt<Int>,
+        {
+            unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) }
+        }
         #[inline] pub const fn from_bits(v: u64) -> f64 { unsafe { mem::transmute(v) } }
         #[inline] pub const fn to_le_bytes(self) -> [u8; 8] { self.to_bits().to_le_bytes() }
         #[inline] pub const fn to_be_bytes(self) -> [u8; 8] { self.to_bits().to_be_bytes() }
