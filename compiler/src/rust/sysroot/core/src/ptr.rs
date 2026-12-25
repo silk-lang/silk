@@ -13,12 +13,14 @@ use crate::option::Option::{self, None, Some};
 
 /// Creates a null raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null<T>() -> *const T {
     0usize as *const T
 }
 
 /// Creates a null mutable raw pointer.
 #[inline(always)]
+#[rustc_promotable]
 pub const fn null_mut<T>() -> *mut T {
     0usize as *mut T
 }
