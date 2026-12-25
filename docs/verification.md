@@ -168,6 +168,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
 - a write through one object at an address that was computed from the address of another
+- an index into an array whose type does not say its length, such as an `extern` array of a C header
 - casts that take memory for another type: `@cast<&bool>(byte)`, or a `@bitcast` to a struct or an array with a `bool` or an integer of an odd width in it
 - addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
