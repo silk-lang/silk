@@ -48,6 +48,7 @@ import rust.layout {
   VariantsLayout,
   WrappingRange,
 }
+import rust.borrowck { ScalarInfo, evalKnownBinOp }
 import rust.mir {
   AggregateKind,
   AssertKind,
@@ -58,6 +59,7 @@ import rust.mir {
   CastKind,
   CoroutineBodyKind,
   LocalId,
+  NO_LOCAL,
   MirBody,
   MirConst,
   MirCrate,
@@ -592,6 +594,9 @@ owned struct FnLowerCtx {
   cArgClasses: Vec<Classification>,
   paramSsaArgs: Vec<u64>,
   constTempReady: bool,
+  /// The local that is read from static storage at `promoAddr` for now, or `NO_LOCAL`.
+  promoLocal: LocalId,
+  promoAddr: u64,
   constTempState: Vec<u8>,
   constTempBb: Vec<u32>,
   constTempSi: Vec<u32>,
@@ -2127,6 +2132,7 @@ fn arrayOrSliceInfo(
 }
 
 fn localBaseAddr(ctx: &mut FnLowerCtx, localId: u32) -> Result<u64, AllocError> {
+  if (localId == ctx.promoLocal) { return .Ok(ctx.promoAddr) }
   if (ctx.isCleanupFn) {
     const ls = ctx.locals.asSlice()[@cast<usize>(localId)]
     if (ls.cleanupIdx != USIZE_MAX) {
@@ -3904,6 +3910,16 @@ fn writeConstOperandImage(
   }
 }
 
+/// Width and signedness of an integer or `bool` type of at most 64 bits; width 0 otherwise.
+fn knownScalarInfo(env: &mut LowerCtxEnv, ty: TyId) -> Result<ScalarInfo, AllocError> {
+  if (ty == NO_TY) { return .Ok(ScalarInfo { .width = 0u32, .isSignedTy = false }) }
+  const k = env.types.node(ty).kind
+  if (k == TyKind.Bool) { return .Ok(ScalarInfo { .width = 1u32, .isSignedTy = false }) }
+  if (k != TyKind.Int && k != TyKind.Uint) { return .Ok(ScalarInfo { .width = 0u32, .isSignedTy = false }) }
+  const size = (try computeTypeReprEnv(env, ty)).size
+  return .Ok(ScalarInfo { .width = size > 8u64 ? 0u32 : @cast<u32>(size) * 8u32, .isSignedTy = k == TyKind.Int })
+}
+
 fn constOperandTy(
   env: &mut LowerCtxEnv,
   ctx: &FnLowerCtx,
@@ -4092,6 +4108,28 @@ fn writeConstTempImage(
         }
         return .Ok(true)
       },
+      Rvalue.BinaryOp { op: bOp, lhs, rhs } => {
+        const lTy = try constOperandTy(env, ctx, &lhs)
+        const rTy = try constOperandTy(env, ctx, &rhs)
+        const li2 = try knownScalarInfo(env, lTy)
+        const ri2 = try knownScalarInfo(env, rTy)
+        const sz = @cast<usize>(dstRepr.size)
+        if (li2.width == 0u32 || ri2.width == 0u32 || dstRepr.cls != ReprClass.Scalar || sz > 8usize) { return .Ok(false) }
+        var bufs: [16]u8 = {}
+        var noPtrs = Vec<DataPointer>.new(env.a)
+        if (!(try writeConstOperandImage(env, ctx, body, &lhs, bufs[0..8], 0usize, &mut noPtrs, depth))
+          || !(try writeConstOperandImage(env, ctx, body, &rhs, bufs[8..16], 0usize, &mut noPtrs, depth)) || !noPtrs.isEmpty()) {
+          return .Ok(false)
+        }
+        var l: u64 = 0u64
+        var r: u64 = 0u64
+        for (var i: usize = 0; i < 8usize; i++) {
+          l |= @cast<u64>(bufs[i]) << (@cast<u64>(i) * 8u64)
+          r |= @cast<u64>(bufs[8usize + i]) << (@cast<u64>(i) * 8u64)
+        }
+        const v = evalKnownBinOp(bOp, l, r, li2, ri2).val
+        return .Ok(v.known && writeLeBytes(out, baseOff, sz, v.bits, 0u64))
+      },
       Rvalue.Ref { kind, place: srcPl, .. } => {
         if (kind != BorrowKind.Shared || srcPl.projLen != 0u32) { return .Ok(false) }
         if (dstRepr.cls != ReprClass.Scalar || !dstRepr.isPtr) { return .Ok(false) }
@@ -4230,6 +4268,14 @@ fn internConstTempObject(
   return .Ok(.Some(sym))
 }
 
+fn placeHasDeref(body: &MirBody, place: Place) -> bool {
+  const projs = body.placeProjections(place)
+  for (var i: usize = 0; i < projs.len; i++) {
+    if (Type.isVariant(&projs[i], .Deref)) { return true }
+  }
+  return false
+}
+
 fn lowerAssignRvalue(
   env: &mut LowerCtxEnv,
   ctx: &mut FnLowerCtx,
@@ -4308,6 +4354,16 @@ fn lowerAssignRvalue(
         if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
           const promoAddr = try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false)
           return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = promoAddr, .v1 = none() })
+        }
+      }
+      if (kind == BorrowKind.Shared && srcPlace.projLen != 0u32 && !placeHasDeref(body, srcPlace)) {
+        // A part of a promoted temporary.
+        if let .Some(promoSym) = try internConstTempObject(env, ctx, body, srcPlace.local, 0u32) {
+          ctx.promoAddr = try ctx.f.symbolAddress(promoSym.asBytes(), 0u64, false)
+          ctx.promoLocal = srcPlace.local
+          const r = try emitAddrOfPlace(env, ctx, body, destPlace, &dstRepr, srcPlace)
+          ctx.promoLocal = NO_LOCAL
+          return .Ok(r)
         }
       }
       return emitAddrOfPlace(env, ctx, body, destPlace, &dstRepr, srcPlace)
@@ -8576,7 +8632,7 @@ fn lowerMonoFnInstance(
     .cRetCls = Classification.ignored(env.a),
     .cArgClasses = Vec<Classification>.new(env.a),
     .paramSsaArgs = Vec<u64>.new(env.a),
-    .constTempReady = false,
+    .constTempReady = false, .promoLocal = NO_LOCAL, .promoAddr = none(),
     .constTempState = Vec<u8>.new(env.a),
     .constTempBb = Vec<u32>.new(env.a),
     .constTempSi = Vec<u32>.new(env.a),
@@ -8692,7 +8748,7 @@ fn lowerMonoFnInstance(
       .cRetCls = Classification.ignored(env.a),
       .cArgClasses = Vec<Classification>.new(env.a),
       .paramSsaArgs = Vec<u64>.new(env.a),
-      .constTempReady = false,
+      .constTempReady = false, .promoLocal = NO_LOCAL, .promoAddr = none(),
       .constTempState = Vec<u8>.new(env.a),
       .constTempBb = Vec<u32>.new(env.a),
       .constTempSi = Vec<u32>.new(env.a),
