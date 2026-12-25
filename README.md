@@ -151,7 +151,8 @@ Declare independent failures and required services with comma-separated rows, as
 ```
 
 At `-O0` an index or a subslice outside its array, slice or `str` stops the
-program with its place, the index and the length, and fails a test. Optimized
+program with its place, the index and the length, and fails a test. In an
+object from `-c` or `-S` it stops the program without a message. Optimized
 builds leave the checks out. `-fbounds-checks` and `-fno-bounds-checks` choose
 either at any level. Raw pointers and C files are never checked.
 
