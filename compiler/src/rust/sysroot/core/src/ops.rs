@@ -391,6 +391,7 @@ mod lang_ops {
 
     impl<Idx> RangeInclusive<Idx> {
         #[inline]
+        #[rustc_promotable]
         pub const fn new(start: Idx, end: Idx) -> Self {
             RangeInclusive {
                 start,

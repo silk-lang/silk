@@ -187,6 +187,7 @@ impl Eq for RawWakerVTable {}
 
 impl RawWakerVTable {
     #[inline]
+    #[rustc_promotable]
     pub const fn new(
         clone: unsafe fn(*const ()) -> RawWaker,
         wake: unsafe fn(*const ()),
@@ -219,6 +220,7 @@ impl Eq for RawWaker {}
 
 impl RawWaker {
     #[inline]
+    #[rustc_promotable]
     pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
         RawWaker { data, vtable }
     }

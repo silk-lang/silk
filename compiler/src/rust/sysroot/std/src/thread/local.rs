@@ -15,125 +15,6 @@ impl fmt::Display for AccessError {
 
 impl core::error::Error for AccessError {}
 
-#[cfg(all(silk_rustc, not(silk_rustc)))]
-mod imp {
-    use super::*;
-    use crate::ffi::c_void;
-    use crate::sys::unix::{
-        pthread_getspecific, pthread_key_create, pthread_key_t, pthread_setspecific,
-    };
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    enum Slot<T> {
-        Uninit,
-        Alive(T),
-        Destroyed,
-    }
-
-    pub struct InnerKey<T: 'static> {
-        init: fn() -> T,
-        slot: UnsafeCell<Slot<T>>,
-        dtor_key_state: AtomicU32,
-        dtor_key: UnsafeCell<pthread_key_t>,
-    }
-
-    unsafe impl<T: 'static> Sync for InnerKey<T> {}
-
-    struct DropEntry<T: 'static> {
-        slot_ptr: *mut Slot<T>,
-    }
-
-    unsafe extern "C" fn destroy_slot<T: 'static>(raw: *mut c_void) {
-        if raw.is_null() {
-            return;
-        }
-        let entry = unsafe { Box::from_raw(raw as *mut DropEntry<T>) };
-        unsafe {
-            let slot = &mut *entry.slot_ptr;
-            *slot = Slot::Destroyed;
-        }
-    }
-
-    impl<T: 'static> InnerKey<T> {
-        pub const fn new(init: fn() -> T) -> Self {
-            Self {
-                init,
-                slot: UnsafeCell::new(Slot::Uninit),
-                dtor_key_state: AtomicU32::new(0),
-                dtor_key: UnsafeCell::new(0),
-            }
-        }
-
-        fn register_dtor(&'static self) {
-            if !core::mem::needs_drop::<T>() {
-                return;
-            }
-            loop {
-                match self.dtor_key_state.load(Ordering::Acquire) {
-                    2 => break,
-                    0 => {
-                        if self
-                            .dtor_key_state
-                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            let mut key: pthread_key_t = 0;
-                            let rc = unsafe {
-                                pthread_key_create(&mut key, Some(destroy_slot::<T>))
-                            };
-                            if rc == 0 {
-                                unsafe {
-                                    *self.dtor_key.get() = key;
-                                }
-                                self.dtor_key_state.store(2, Ordering::Release);
-                            } else {
-                                self.dtor_key_state.store(0, Ordering::Release);
-                                return;
-                            }
-                            break;
-                        }
-                    }
-                    _ => core::hint::spin_loop(),
-                }
-            }
-            let key = unsafe { *self.dtor_key.get() };
-            if unsafe { pthread_getspecific(key) }.is_null() {
-                let entry = Box::into_raw(Box::new(DropEntry {
-                    slot_ptr: self.slot.get(),
-                }));
-                unsafe {
-                    let _ = pthread_setspecific(key, entry as *const c_void);
-                }
-            }
-        }
-
-        pub fn try_with<F, R>(&'static self, f: F) -> Result<R, AccessError>
-        where
-            F: FnOnce(&T) -> R,
-        {
-            unsafe {
-                match &*self.slot.get() {
-                    Slot::Alive(v) => return Ok(f(v)),
-                    Slot::Destroyed => return Err(AccessError),
-                    Slot::Uninit => {}
-                }
-                let val = (self.init)();
-                match &*self.slot.get() {
-                    Slot::Destroyed => return Err(AccessError),
-                    Slot::Alive(v) => return Ok(f(v)),
-                    Slot::Uninit => {}
-                }
-                *self.slot.get() = Slot::Alive(val);
-                self.register_dtor();
-                match &*self.slot.get() {
-                    Slot::Alive(v) => Ok(f(v)),
-                    _ => Err(AccessError),
-                }
-            }
-        }
-    }
-}
-
 mod imp {
     use super::*;
     use crate::ffi::c_void;
@@ -155,13 +36,44 @@ mod imp {
 
     unsafe impl<T: 'static> Sync for InnerKey<T> {}
 
-    unsafe extern "C" fn destroy_slot<T: 'static>(raw: *mut c_void) {
-        if raw.is_null() {
-            return;
+    // The C library runs these when a thread ends, the main thread too, the last registered first.
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn __cxa_thread_atexit_impl(
+            dtor: unsafe extern "C" fn(*mut c_void),
+            obj: *mut c_void,
+            dso_symbol: *const c_void,
+        ) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        fn _tlv_atexit(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void);
+    }
+
+    unsafe fn register_dtor(dtor: unsafe extern "C" fn(*mut c_void), obj: *mut c_void) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            __cxa_thread_atexit_impl(dtor, obj, dtor as *const c_void);
         }
-        let mut boxed = unsafe { Box::from_raw(raw as *mut Slot<T>) };
-        *boxed = Slot::Destroyed;
-        drop(boxed);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            _tlv_atexit(dtor, obj);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (dtor, obj);
+    }
+
+    /// Drops the value. The slot stays: later uses see that the value is gone.
+    unsafe extern "C" fn destroy_value<T: 'static>(raw: *mut c_void) {
+        let value = unsafe { core::mem::replace(&mut *(raw as *mut Slot<T>), Slot::Destroyed) };
+        drop(value);
+    }
+
+    /// Frees the slot, after all values are dropped.
+    unsafe extern "C" fn free_slot<T: 'static>(raw: *mut c_void) {
+        if !raw.is_null() {
+            drop(unsafe { Box::from_raw(raw as *mut Slot<T>) });
+        }
     }
 
     impl<T: 'static> InnerKey<T> {
@@ -185,7 +97,7 @@ mod imp {
                         {
                             let mut key: pthread_key_t = 0;
                             let rc = unsafe {
-                                pthread_key_create(&mut key, Some(destroy_slot::<T>))
+                                pthread_key_create(&mut key, Some(free_slot::<T>))
                             };
                             assert_eq!(rc, 0, "pthread_key_create failed");
                             unsafe {
@@ -227,6 +139,9 @@ mod imp {
             let boxed = Box::into_raw(Box::new(Slot::Alive(val)));
             unsafe {
                 let _ = pthread_setspecific(key, boxed as *const c_void);
+                if core::mem::needs_drop::<T>() {
+                    register_dtor(destroy_value::<T>, boxed as *mut c_void);
+                }
                 match &*boxed {
                     Slot::Alive(v) => Ok(f(v)),
                     Slot::Destroyed => Err(AccessError),
