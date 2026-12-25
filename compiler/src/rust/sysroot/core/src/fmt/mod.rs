@@ -368,6 +368,13 @@ impl<'a> Arguments<'a> {
         }
     }
 
+    /// Like `new_const`, for a string that had arguments; `rust.const_check` rejects it by its name.
+    #[doc(hidden)]
+    #[inline]
+    pub fn new_inlined(pieces: &'a [&'static str]) -> Arguments<'a> {
+        Arguments::new_const(pieces)
+    }
+
     #[inline]
     pub const fn new_v1(
         pieces: &'a [&'static str],

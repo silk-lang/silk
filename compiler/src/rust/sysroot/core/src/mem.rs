@@ -470,25 +470,41 @@ impl<T> MaybeUninit<T> {
 
 /// The offset of a field from the start of its type, in bytes.
 #[cfg(silk_rustc)]
+/// A pointer to a `T` that is nowhere, for `offset_of!`. What an unsized `T` has beside the address
+/// is not used, since only fields with a known size have a known place.
+#[doc(hidden)]
+#[inline]
+pub const fn __unread_pointer<T: ?Sized>() -> *const T {
+    union Parts<T: ?Sized> {
+        words: [usize; 2],
+        pointer: *const T,
+    }
+    unsafe { Parts { words: [1 << 28, 1] }.pointer }
+}
+
+#[doc(hidden)]
+#[inline]
+pub const fn __field_address<T>(field: *const T) -> *const u8 {
+    field as *const u8
+}
+
 pub macro offset_of {
     ($Container:ty, $($field:tt).+ $(,)?) => {
         {
-            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
-            let base = base.as_ptr();
+            let base = $crate::mem::__unread_pointer::<$Container>();
             #[allow(unused_unsafe)]
             unsafe {
-                (&raw const (*base).$($field).+ as *const u8).offset_from(base as *const u8) as usize
+                $crate::mem::__field_address(&raw const (*base).$($field).+).offset_from(base as *const u8) as usize
             }
         }
     },
     // Fields such as `0. 1`, which the lexer cuts differently.
     ($Container:ty, $($field:tt)+) => {
         {
-            let base = $crate::mem::MaybeUninit::<$Container>::uninit();
-            let base = base.as_ptr();
+            let base = $crate::mem::__unread_pointer::<$Container>();
             #[allow(unused_unsafe)]
             unsafe {
-                (&raw const (*base).$($field)+ as *const u8).offset_from(base as *const u8) as usize
+                $crate::mem::__field_address(&raw const (*base).$($field)+).offset_from(base as *const u8) as usize
             }
         }
     },

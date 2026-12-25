@@ -342,6 +342,7 @@ macro_rules! nonzero_signed {
             impl Neg for NonZero<$int> {
                 type Output = Self;
                 #[inline]
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
                 fn neg(self) -> Self {
                     NonZero(-self.0)
                 }
@@ -349,6 +350,7 @@ macro_rules! nonzero_signed {
             impl Neg for &NonZero<$int> {
                 type Output = NonZero<$int>;
                 #[inline]
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
                 fn neg(self) -> NonZero<$int> {
                     NonZero(-self.0)
                 }
