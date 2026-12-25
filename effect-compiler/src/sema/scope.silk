@@ -1,0 +1,1190 @@
+//! Name resolution: scopes, symbols, references, parents and captures.
+//!
+//! Three passes over the tree, none of them recursive, so long operator chains
+//! cannot exhaust the stack:
+//!   1. `link` records parents and lists identifiers in source order,
+//!   2. `declare` creates scopes and symbols and notes the scope of each reference,
+//!   3. `resolve` looks references up once every declaration is known.
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.panic
+import std.text { findByte }
+import base.util { oom, push }
+import syntax.ast { Ast, FN_ARROW, FN_DECL, List, NONE, NodeId, VarKind }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectOk, expectStrEq, testAlloc }
+test import base.util { put, putNum }
+test import syntax.parser { parse }
+
+pub type SymbolId = u32
+pub type ScopeId = u32
+
+pub enum SymbolKind : u8 {
+  Var, Let, Const, Using, Func, Class, Param, Catch, Import, Enum, Namespace, FuncExprName, ClassExprName, Unresolved
+}
+
+pub struct Symbol {
+  pub kind: SymbolKind,
+  /// The declaring Ident. For Unresolved and `arguments`, the first reference.
+  /// For enum members, the key.
+  pub name: NodeId,
+  /// Declarator, Func, Class, Param, Import/ImportSpec, Try, TsEnum, TsNamespace,
+  /// TsEnumMember or TsImportEquals. The Func for `arguments`. NONE for Unresolved.
+  pub decl: NodeId,
+  pub scope: ScopeId,
+  /// Assignments other than the declaration's own initialiser. A `for (const x of ...)`
+  /// head counts as the initialiser. `let x` without one, then `x = 1`, counts 1.
+  /// A second declaration of the same name that gives it a value counts, and so does
+  /// the initialiser of a `var` inside a loop, which runs again for the same variable.
+  pub writes: u32,
+  /// Value references, in `Scopes.refs` order. Assignments to the name are included,
+  /// its declaration is not. References inside erased types do not exist.
+  pub firstRef: u32,
+  pub refCount: u32,
+  /// Offset after which the binding is initialised: the end of its declaration;
+  /// 0 for function declarations, parameters and imports. Code inside a function
+  /// declaration can run before the offset is reached, see `isInitialized`.
+  pub readyAt: u32,
+}
+
+pub struct Scope {
+  pub parent: ScopeId,
+  /// Program, Func (its name or parameters), Block, For*, Try (the catch parameter),
+  /// Switch, Class, StaticBlock, TsEnum or TsNamespace.
+  pub node: NodeId,
+  pub func: NodeId, // enclosing Func or Program: where `var` lands
+}
+
+pub owned struct Scopes {
+  pub symbols: Vec<Symbol>,
+  pub scopes: Vec<Scope>,
+  /// Ident nodes grouped by symbol, each group in source order.
+  pub refs: Vec<NodeId>,
+  /// Node id to parent node id. NONE for the root.
+  pub parents: Vec<NodeId>,
+  /// Ident node id to symbol, for bindings and references. NONE for other nodes.
+  pub symbolOf: Vec<SymbolId>,
+  /// Direct `eval` or `with` somewhere in the file: names cannot be trusted.
+  /// Also set for names spelled with escapes, whose text is not their value.
+  pub dynamic: bool,
+  /// Functions with at least one fact set.
+  facts: HashMap<NodeId, FuncFacts>,
+}
+
+pub struct FuncFacts {
+  pub usesThis: bool, // own `this`, also through nested arrows
+  pub usesArguments: bool, // likewise
+  pub usesSuper: bool,
+  pub usesNewTarget: bool,
+  pub usesPrivateName: bool, // `#x` in the body, unless the declaring class is inside it
+}
+
+const MODULE: ScopeId = 0
+
+/// Pseudo scope of names that no declaration in the file explains.
+const GLOBALS: ScopeId = NONE
+
+/// Parts of a function's environment that arrows inherit.
+enum Inherited : u8 { This, Arguments, Super, NewTarget }
+
+struct ScopeInfo {
+  /// Where a `var` in this scope is declared.
+  varScope: ScopeId,
+  /// For a function body, the scope of the parameters; else NONE. `var x` and
+  /// `function x` in the body reuse a parameter `x`.
+  params: ScopeId,
+  /// Ring of the bodies of one merged enum or namespace; else NONE.
+  nextBody: ScopeId,
+  bindings: u32,
+}
+
+struct Task {
+  node: NodeId,
+  scope: ScopeId,
+  /// Between here and the enclosing function, code can run more than once.
+  inLoop: bool,
+}
+
+/// What a pattern does to the names in it.
+struct Target {
+  kind: SymbolKind,
+  decl: NodeId,
+  readyAt: u32,
+  hasValue: bool, // the declaration gives the names a value
+  declares: bool, // false: it assigns to existing names
+}
+
+const ASSIGN: Target = { .Unresolved, NONE, 0, true, false }
+
+fn keyOf(scope: ScopeId, name: u32) -> u64 {
+  return (@cast<u64>(scope) << 32) | @cast<u64>(name)
+}
+
+fn insert<K, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+  match map.insert(key, value) {
+    .Ok(_) => {},
+    .Err(_) => { oom() },
+  }
+}
+
+/// The class stands where a statement does, so its name binds outside of it.
+fn isClassDeclaration(ast: &Ast, parent: NodeId, id: NodeId) -> bool {
+  if (parent == NONE) return false
+  return match ast.node(parent) {
+    .Program { .. } | .Block { .. } | .StaticBlock { .. } | .TsNamespace { .. } => true,
+    .ExportNamed { .. } | .ExportDefault { .. } => true,
+    .Case { test, .. } => test != id,
+    _ => false,
+  }
+}
+
+fn isArrow(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(id) {
+    .Func { flags, .. } => (flags & FN_ARROW) != 0,
+    _ => false,
+  }
+}
+
+fn declaresPrivate(ast: &Ast, src: str, members: List, name: str) -> bool {
+  for (var i = 0u32; i < members.len; i++) {
+    match ast.node(ast.item(members, i)) {
+      .ClassMember { key, .. } => {
+        if (key != NONE && ast.text(src, key) == name) return true
+      },
+      _ => {},
+    }
+  }
+  return false
+}
+
+fn varKind(kind: VarKind) -> SymbolKind {
+  return match kind {
+    .Var => .Var,
+    .Let => .Let,
+    .Const => .Const,
+    .Using | .AwaitUsing => .Using,
+  }
+}
+
+fn reverse<T>(items: &mut [T], from: usize) {
+  var lo = from
+  var hi = items.len
+  while (lo + 1 < hi) {
+    hi--
+    var held = items[lo]
+    items[lo] = items[hi]
+    items[hi] = held
+    lo++
+  }
+}
+
+owned struct Resolver<'a> {
+  alloc: AllocRef,
+  ast: &'a Ast,
+  src: str<'a>,
+  out: Scopes,
+  info: Vec<ScopeInfo>, // parallel to out.scopes
+  names: HashMap<str, u32>,
+  bindings: HashMap<u64, SymbolId>, // by keyOf
+  /// Latest body scope of each enum and namespace.
+  bodies: HashMap<SymbolId, ScopeId>,
+  /// Every Ident in source order.
+  idents: Vec<NodeId>,
+  privateNames: Vec<NodeId>,
+  /// `this`, `super` and `new.target`.
+  receivers: Vec<NodeId>,
+  /// Scope each reference is looked up from. NONE for other nodes.
+  lookupFrom: Vec<ScopeId>,
+  written: Vec<NodeId>,
+  tasks: Vec<Task>,
+  scratch: Vec<NodeId>,
+}
+
+impl<'a> Resolver<'a> {
+  fn new(a: AllocRef, ast: &'a Ast, src: str<'a>) -> Resolver<'a> {
+    var r = Resolver<'a> {
+      .alloc = a,
+      .ast = ast,
+      .src = src,
+      .out = Scopes {
+        .symbols = Vec<Symbol>.new(a),
+        .scopes = Vec<Scope>.new(a),
+        .refs = Vec<NodeId>.new(a),
+        .parents = Vec<NodeId>.new(a),
+        .symbolOf = Vec<SymbolId>.new(a),
+        .dynamic = false,
+        .facts = HashMap<NodeId, FuncFacts>.new(a),
+      },
+      .info = Vec<ScopeInfo>.new(a),
+      .names = HashMap<str, u32>.new(a),
+      .bindings = HashMap<u64, SymbolId>.new(a),
+      .bodies = HashMap<SymbolId, ScopeId>.new(a),
+      .idents = Vec<NodeId>.new(a),
+      .privateNames = Vec<NodeId>.new(a),
+      .receivers = Vec<NodeId>.new(a),
+      .lookupFrom = Vec<ScopeId>.new(a),
+      .written = Vec<NodeId>.new(a),
+      .tasks = Vec<Task>.new(a),
+      .scratch = Vec<NodeId>.new(a),
+    }
+    for (var i = 0u32; i < ast.len(); i++) {
+      push<NodeId>(&mut r.out.parents, NONE)
+      push<SymbolId>(&mut r.out.symbolOf, NONE)
+      push<ScopeId>(&mut r.lookupFrom, NONE)
+    }
+    return r
+  }
+
+  // ---- pass 1: parents and source order
+  fn link(self: &mut Self) {
+    push<NodeId>(&mut self.scratch, self.ast.root)
+    while (true) {
+      var id = match self.scratch.pop() {
+        .Some(top) => top,
+        .None => { return },
+      }
+      match self.ast.node(id) {
+        .Ident => { push<NodeId>(&mut self.idents, id) },
+        .PrivateName => { push<NodeId>(&mut self.privateNames, id) },
+        .This | .Super | .NewTarget => { push<NodeId>(&mut self.receivers, id) },
+        _ => { self.linkChildren(id) },
+      }
+    }
+  }
+
+  fn linkChildren(self: &mut Self, id: NodeId) {
+    var mark = self.scratch.len()
+    self.ast.children(id, &mut self.scratch)
+    var end = mark
+    for (var i = mark; i < self.scratch.len(); i++) {
+      var child = *self.scratch.at(i)
+      if (child == NONE) continue
+      self.out.parents.asMutSlice()[child] = id
+      self.scratch.asMutSlice()[end] = child
+      end++
+    }
+    self.scratch.truncate(end)
+    reverse<NodeId>(self.scratch.asMutSlice(), mark)
+  }
+
+  // ---- pass 2: scopes and declarations
+  fn declareAll(self: &mut Self) {
+    var root = self.ast.root
+    _ = self.varScope(NONE, root, root)
+    match self.ast.node(root) {
+      .Program { body } => { self.laterAll(body, MODULE, false) },
+      _ => {},
+    }
+    reverse<Task>(self.tasks.asMutSlice(), 0)
+    while (true) {
+      match self.tasks.pop() {
+        .Some(task) => {
+          var mark = self.tasks.len()
+          self.visit(task)
+          reverse<Task>(self.tasks.asMutSlice(), mark)
+        },
+        .None => { return },
+      }
+    }
+  }
+
+  fn later(self: &mut Self, node: NodeId, scope: ScopeId, inLoop: bool) {
+    if (node == NONE) return
+    push<Task>(&mut self.tasks, { node, scope, inLoop })
+  }
+
+  fn laterAll(self: &mut Self, list: List, scope: ScopeId, inLoop: bool) {
+    for (var i = 0u32; i < list.len; i++) self.later(self.ast.item(list, i), scope, inLoop)
+  }
+
+  fn visit(self: &mut Self, t: Task) {
+    var ast = self.ast
+    var scope = t.scope
+    match ast.node(t.node) {
+      .Ident => { self.lookupFrom.asMutSlice()[t.node] = scope },
+      .Func { name, params, body, flags, .. } => { self.visitFunc(t, flags, name, params, body) },
+      .Class { decorators, name, superClass, body, .. } => {
+        self.visitClass(t, decorators, name, superClass, body)
+      },
+      .StaticBlock { body } => {
+        var inner = self.varScope(scope, t.node, self.funcOf(scope))
+        self.laterAll(body, inner, false)
+      },
+      .Block { body } => {
+        var inner = self.blockScope(scope, t.node)
+        self.laterAll(body, inner, t.inLoop)
+      },
+      .For { init, test, update, body } => {
+        var head = self.blockScope(scope, t.node)
+        self.later(init, head, t.inLoop)
+        self.later(test, head, true)
+        self.later(update, head, true)
+        self.later(body, head, true)
+      },
+      .ForIn { left, right, body } => { self.visitForEach(t, left, right, body) },
+      .ForOf { left, right, body, .. } => { self.visitForEach(t, left, right, body) },
+      .While { test, body } => {
+        self.later(test, scope, true)
+        self.later(body, scope, true)
+      },
+      .DoWhile { body, test } => {
+        self.later(body, scope, true)
+        self.later(test, scope, true)
+      },
+      .Switch { disc, cases } => {
+        self.later(disc, scope, t.inLoop)
+        var inner = self.blockScope(scope, t.node)
+        self.laterAll(cases, inner, t.inLoop)
+      },
+      .Try { block, param, handler, finalizer, .. } => {
+        self.later(block, scope, t.inLoop)
+        self.visitCatch(t, param, handler)
+        self.later(finalizer, scope, t.inLoop)
+      },
+      .VarDecl { kind, decls } => { self.visitVars(t, kind, decls, NONE) },
+      .Assign { target, value, .. } => {
+        self.pattern(target, t, ASSIGN)
+        self.later(value, scope, t.inLoop)
+      },
+      .Update { arg, .. } => { self.pattern(arg, t, ASSIGN) },
+      .Import { defaultName, namespace, specs, .. } => {
+        var target: Target = { .Import, t.node, 0, true, true }
+        if (defaultName != NONE) self.pattern(defaultName, t, target)
+        if (namespace != NONE) self.pattern(namespace, t, target)
+        self.laterAll(specs, scope, false)
+      },
+      .ImportSpec { local, .. } => { self.pattern(local, t, { .Import, t.node, 0, true, true }) },
+      .TsImportEquals { name, value } => {
+        self.pattern(name, t, { .Const, t.node, ast.end(t.node), true, true })
+        self.later(value, scope, t.inLoop)
+      },
+      .TsEnum { name, members, .. } => { self.visitEnum(t, name, members) },
+      .TsNamespace { name, body, .. } => {
+        var symbol = self.declareContainer(name, t, { .Namespace, t.node, ast.end(t.node), false, true })
+        var inner = self.varScope(scope, t.node, self.funcOf(scope))
+        self.joinBodies(symbol, inner)
+        self.laterAll(body, inner, false)
+      },
+      // The rest neither opens a scope nor binds names.
+      _ => { self.visitChildren(t) },
+    }
+  }
+
+  fn visitChildren(self: &mut Self, t: Task) {
+    self.scratch.clear()
+    self.ast.children(t.node, &mut self.scratch)
+    for (var i = 0usize; i < self.scratch.len(); i++) {
+      var child = *self.scratch.at(i)
+      self.later(child, t.scope, t.inLoop)
+    }
+  }
+
+  fn visitFunc(self: &mut Self, t: Task, flags: u32, name: NodeId, params: List, body: NodeId) {
+    var outer = t.scope
+    if (name != NONE && (flags & FN_DECL) != 0) {
+      _ = self.declare(name, t, { .Func, t.node, 0, true, true })
+    } else if (name != NONE) {
+      outer = self.blockScope(t.scope, t.node)
+      _ = self.declare(name, { t.node, outer, false }, { .FuncExprName, t.node, 0, true, true })
+    }
+    var head: Task = { t.node, self.varScope(outer, t.node, t.node), false }
+    for (var i = 0u32; i < params.len; i++) {
+      var param = self.ast.item(params, i)
+      match self.ast.node(param) {
+        .Param { decorators, target, init, .. } => {
+          self.laterAll(decorators, t.scope, t.inLoop)
+          self.pattern(target, head, { .Param, param, 0, true, true })
+          self.later(init, head.scope, false)
+        },
+        _ => {},
+      }
+    }
+    match self.ast.node(body) {
+      .Block { body: statements } => {
+        var inner = self.varScope(head.scope, body, t.node)
+        self.info.asMutSlice()[inner].params = head.scope
+        self.laterAll(statements, inner, false)
+      },
+      _ => { self.later(body, head.scope, false) },
+    }
+  }
+
+  fn visitClass(self: &mut Self, t: Task, decorators: List, name: NodeId, superClass: NodeId, body: List) {
+    self.laterAll(decorators, t.scope, t.inLoop)
+    var inner = self.blockScope(t.scope, t.node)
+    if (name != NONE) {
+      var end = self.ast.end(t.node)
+      if (isClassDeclaration(self.ast, self.out.parent(t.node), t.node)) {
+        _ = self.declare(name, t, { .Class, t.node, end, true, true })
+      } else {
+        _ = self.declare(name, { t.node, inner, false }, { .ClassExprName, t.node, end, true, true })
+      }
+    }
+    self.later(superClass, inner, t.inLoop)
+    self.laterAll(body, inner, t.inLoop)
+  }
+
+  fn visitForEach(self: &mut Self, t: Task, left: NodeId, right: NodeId, body: NodeId) {
+    var head: Task = { t.node, self.blockScope(t.scope, t.node), true }
+    match self.ast.node(left) {
+      .VarDecl { kind, decls } => { self.visitVars(head, kind, decls, right) },
+      _ => { self.pattern(left, head, ASSIGN) },
+    }
+    self.later(right, head.scope, t.inLoop)
+    self.later(body, head.scope, true)
+  }
+
+  /// `iterated` is what a `for...of` or `for...in` head draws its values from, else NONE.
+  fn visitVars(self: &mut Self, t: Task, kind: VarKind, decls: List, iterated: NodeId) {
+    for (var i = 0u32; i < decls.len; i++) {
+      var decl = self.ast.item(decls, i)
+      match self.ast.node(decl) {
+        .Declarator { target, init, .. } => {
+          var hasValue = init != NONE || iterated != NONE
+          var readyAt = self.ast.end(iterated == NONE ? decl : iterated)
+          self.pattern(target, t, { varKind(kind), decl, readyAt, hasValue, true })
+          self.later(init, t.scope, t.inLoop)
+        },
+        _ => {},
+      }
+    }
+  }
+
+  fn visitCatch(self: &mut Self, t: Task, param: NodeId, handler: NodeId) {
+    if (handler == NONE) return
+    var scope = t.scope
+    if (param != NONE) {
+      scope = self.blockScope(t.scope, t.node)
+      var readyAt = self.ast.end(param)
+      self.pattern(param, { t.node, scope, t.inLoop }, { .Catch, t.node, readyAt, true, true })
+    }
+    self.later(handler, scope, t.inLoop)
+  }
+
+  fn visitEnum(self: &mut Self, t: Task, name: NodeId, members: List) {
+    var symbol = self.declareContainer(name, t, { .Enum, t.node, self.ast.end(t.node), false, true })
+    var inner = self.blockScope(t.scope, t.node)
+    self.joinBodies(symbol, inner)
+    for (var i = 0u32; i < members.len; i++) {
+      var member = self.ast.item(members, i)
+      match self.ast.node(member) {
+        .TsEnumMember { key, init } => {
+          self.declareMember(key, inner, member)
+          self.later(init, inner, false)
+        },
+        _ => {},
+      }
+    }
+  }
+
+  /// Members are in scope in the initialisers of the enum.
+  fn declareMember(self: &mut Self, key: NodeId, scope: ScopeId, member: NodeId) {
+    var name = self.ast.text(self.src, key)
+    if (name.len >= 2 && (name[0] == '"' || name[0] == '\'')) name = name[1..name.len - 1]
+    var id = self.intern(name)
+    _ = self.addSymbol(key, scope, id, { .Const, member, self.ast.end(member), true, true })
+  }
+
+  fn pattern(self: &mut Self, id: NodeId, t: Task, target: Target) {
+    match self.ast.node(id) {
+      .Ident => {
+        if (target.declares) {
+          _ = self.declare(id, t, target)
+        } else {
+          self.lookupFrom.asMutSlice()[id] = t.scope
+          push<NodeId>(&mut self.written, id)
+        }
+      },
+      .Default { target: inner, init } => {
+        self.pattern(inner, t, target)
+        self.later(init, t.scope, t.inLoop)
+      },
+      .ObjectPat { props } => { self.patterns(props, t, target) },
+      .ArrayPat { elems } => { self.patterns(elems, t, target) },
+      .PatProp { computed, key, value } => {
+        if (computed) self.later(key, t.scope, t.inLoop)
+        self.pattern(value, t, target)
+      },
+      .Rest { arg } => { self.pattern(arg, t, target) },
+      .Paren { expr } => { self.pattern(expr, t, target) },
+      .TsAs { expr, .. } => { self.pattern(expr, t, target) },
+      .TsAssert { expr, .. } => { self.pattern(expr, t, target) },
+      // Only assignments get here: `a.b = 1` reads `a`.
+      _ => { self.later(id, t.scope, t.inLoop) },
+    }
+  }
+
+  fn patterns(self: &mut Self, list: List, t: Task, target: Target) {
+    for (var i = 0u32; i < list.len; i++) {
+      var item = self.ast.item(list, i)
+      if (item != NONE) self.pattern(item, t, target)
+    }
+  }
+
+  // ---- scopes and symbols
+  fn blockScope(self: &mut Self, parent: ScopeId, node: NodeId) -> ScopeId {
+    var id = @cast<ScopeId>(self.info.len())
+    var func = self.funcOf(parent)
+    var varScope = self.info.at(parent).varScope
+    push<Scope>(&mut self.out.scopes, { parent, node, func })
+    push<ScopeInfo>(&mut self.info, { varScope, NONE, NONE, 0 })
+    return id
+  }
+
+  /// A scope that `var` declarations stay in.
+  fn varScope(self: &mut Self, parent: ScopeId, node: NodeId, func: NodeId) -> ScopeId {
+    var id = @cast<ScopeId>(self.info.len())
+    push<Scope>(&mut self.out.scopes, { parent, node, func })
+    push<ScopeInfo>(&mut self.info, { id, NONE, NONE, 0 })
+    return id
+  }
+
+  fn funcOf(self: &Self, scope: ScopeId) -> NodeId {
+    return self.out.scopes.at(scope).func
+  }
+
+  fn intern(self: &mut Self, name: str<'a>) -> u32 {
+    if let .Some(id) = self.names.get(&name) { return *id }
+    if let .Some(_) = findByte(name, '\\', 0) { self.out.dynamic = true }
+    var id = @cast<u32>(self.names.len())
+    insert<str, u32>(&mut self.names, name, id)
+    return id
+  }
+
+  fn bound(self: &Self, scope: ScopeId, name: u32) -> SymbolId {
+    if (scope != GLOBALS && self.info.at(scope).bindings == 0) return NONE
+    var key = keyOf(scope, name)
+    return match self.bindings.get(&key) {
+      .Some(symbol) => *symbol,
+      .None => NONE,
+    }
+  }
+
+  fn isParam(self: &Self, symbol: SymbolId) -> bool {
+    return symbol != NONE && self.out.symbols.at(symbol).kind == .Param
+  }
+
+  fn addWrite(self: &mut Self, symbol: SymbolId) {
+    self.out.symbols.asMutSlice()[symbol].writes++
+  }
+
+  fn declare(self: &mut Self, ident: NodeId, t: Task, target: Target) -> SymbolId {
+    var name = self.intern(self.ast.text(self.src, ident))
+    var home = t.scope
+    if (target.kind == .Var) {
+      home = self.info.at(t.scope).varScope
+      if (target.hasValue) self.writeCatchParam(t.scope, home, name)
+    }
+    var params = self.info.at(home).params
+    var symbol = self.bound(home, name)
+    if (symbol == NONE && params != NONE && self.isParam(self.bound(params, name))) {
+      symbol = self.bound(params, name)
+    }
+    if (symbol == NONE) {
+      symbol = self.addSymbol(ident, home, name, target)
+      if (target.kind == .Var && target.hasValue && t.inLoop) self.addWrite(symbol)
+    } else if (target.hasValue) {
+      self.addWrite(symbol)
+    }
+    self.out.symbolOf.asMutSlice()[ident] = symbol
+    return symbol
+  }
+
+  /// In `catch (e) { var e = 1 }` the initialiser assigns the parameter.
+  fn writeCatchParam(self: &mut Self, from: ScopeId, home: ScopeId, name: u32) {
+    var scope = from
+    while (scope != home && scope != NONE) {
+      var symbol = self.bound(scope, name)
+      if (symbol != NONE && self.out.symbols.at(symbol).kind == .Catch) self.addWrite(symbol)
+      scope = self.out.scopes.at(scope).parent
+    }
+  }
+
+  fn addSymbol(self: &mut Self, ident: NodeId, scope: ScopeId, name: u32, target: Target) -> SymbolId {
+    var id = @cast<SymbolId>(self.out.symbols.len())
+    push<Symbol>(&mut self.out.symbols, Symbol {
+      .kind = target.kind,
+      .name = ident,
+      .decl = target.decl,
+      .scope = scope == GLOBALS ? MODULE : scope,
+      .writes = 0,
+      .firstRef = 0,
+      .refCount = 0,
+      .readyAt = target.readyAt,
+    })
+    if (scope != GLOBALS) self.info.asMutSlice()[scope].bindings++
+    insert<u64, SymbolId>(&mut self.bindings, keyOf(scope, name), id)
+    return id
+  }
+
+  /// Declares an enum or namespace. In `namespace N.M {} namespace N.M {}` the
+  /// second M continues the first, though each body of N has one.
+  fn declareContainer(self: &mut Self, ident: NodeId, t: Task, target: Target) -> SymbolId {
+    var name = self.intern(self.ast.text(self.src, ident))
+    var other = self.isExported(target.decl) ? self.info.at(t.scope).nextBody : NONE
+    while (other != NONE && other != t.scope) {
+      var earlier = self.bound(other, name)
+      if (earlier != NONE && self.bodies.contains(&earlier) && self.isShared(earlier)) {
+        self.out.symbolOf.asMutSlice()[ident] = earlier
+        return earlier
+      }
+      other = self.info.at(other).nextBody
+    }
+    return self.declare(ident, t, target)
+  }
+
+  fn joinBodies(self: &mut Self, symbol: SymbolId, body: ScopeId) {
+    if let .Some(latest) = self.bodies.get(&symbol) {
+      var previous = *latest
+      var first = self.info.at(previous).nextBody
+      self.info.asMutSlice()[body].nextBody = first == NONE ? previous : first
+      self.info.asMutSlice()[previous].nextBody = body
+    }
+    insert<SymbolId, ScopeId>(&mut self.bodies, symbol, body)
+  }
+
+  // ---- pass 3: references
+  fn resolveAll(self: &mut Self) {
+    var count = 0usize
+    for (var i = 0usize; i < self.idents.len(); i++) {
+      var ident = *self.idents.at(i)
+      var scope = *self.lookupFrom.at(ident)
+      if (scope == NONE) continue
+      var symbol = self.lookUp(ident, scope)
+      self.out.symbolOf.asMutSlice()[ident] = symbol
+      self.out.symbols.asMutSlice()[symbol].refCount++
+      self.idents.asMutSlice()[count] = ident
+      count++
+    }
+    self.idents.truncate(count)
+    for (var i = 0usize; i < self.written.len(); i++) {
+      var symbol = self.out.symbol(*self.written.at(i))
+      self.addWrite(symbol)
+    }
+    self.groupRefs()
+  }
+
+  /// Fills `refs` from the references left in `idents`.
+  fn groupRefs(self: &mut Self) {
+    var next = Vec<u32>.new(self.alloc)
+    var total = 0u32
+    for (var i = 0usize; i < self.out.symbols.len(); i++) {
+      push<u32>(&mut next, total)
+      self.out.symbols.asMutSlice()[i].firstRef = total
+      total += self.out.symbols.at(i).refCount
+    }
+    for (var i = 0u32; i < total; i++) push<NodeId>(&mut self.out.refs, NONE)
+    for (var i = 0usize; i < self.idents.len(); i++) {
+      var ident = *self.idents.at(i)
+      var symbol = self.out.symbol(ident)
+      self.out.refs.asMutSlice()[*next.at(symbol)] = ident
+      next.asMutSlice()[symbol]++
+    }
+  }
+
+  fn lookUp(self: &mut Self, ident: NodeId, from: ScopeId) -> SymbolId {
+    var word = self.ast.text(self.src, ident)
+    var name = self.intern(word)
+    var scope = from
+    while (scope != NONE) {
+      var symbol = self.boundInBodies(scope, name)
+      if (symbol != NONE) {
+        if (word == "arguments" && self.isImplicit(symbol)) self.markInherited(ident, .Arguments)
+        return symbol
+      }
+      if (word == "arguments" && self.hasArguments(scope)) {
+        self.markInherited(ident, .Arguments)
+        var func = self.out.scopes.at(scope).node
+        return self.addSymbol(ident, scope, name, { .Param, func, 0, true, true })
+      }
+      scope = self.out.scopes.at(scope).parent
+    }
+    var global = self.bound(GLOBALS, name)
+    if (global == NONE) global = self.addSymbol(ident, GLOBALS, name, ASSIGN)
+    if (word == "eval" && self.isCallee(ident)) self.out.dynamic = true
+    return global
+  }
+
+  /// Merged namespaces see each other's exports, merged enums each other's members.
+  fn boundInBodies(self: &Self, scope: ScopeId, name: u32) -> SymbolId {
+    var symbol = self.bound(scope, name)
+    if (symbol != NONE) return symbol
+    var other = self.info.at(scope).nextBody
+    while (other != NONE && other != scope) {
+      symbol = self.bound(other, name)
+      if (symbol != NONE && self.isShared(symbol)) return symbol
+      other = self.info.at(other).nextBody
+    }
+    return NONE
+  }
+
+  fn isShared(self: &Self, symbol: SymbolId) -> bool {
+    return self.isExported(self.out.symbols.at(symbol).decl)
+  }
+
+  fn isExported(self: &Self, decl: NodeId) -> bool {
+    var parent = self.out.parent(decl)
+    match self.ast.node(decl) {
+      .TsEnumMember { .. } => { return true },
+      // `namespace A.B {}` exports B from A.
+      .TsNamespace { .. } => {
+        var start = self.ast.start(decl)
+        if (start > 0 && self.src[start - 1] == '.') return true
+      },
+      .Declarator { .. } => { parent = self.out.parent(parent) },
+      _ => {},
+    }
+    return match self.ast.node(parent) {
+      .ExportNamed { .. } => true,
+      _ => false,
+    }
+  }
+
+  /// The `arguments` of a function, not a variable declared with that name.
+  fn isImplicit(self: &Self, symbol: SymbolId) -> bool {
+    var s = *self.out.symbols.at(symbol)
+    if (s.kind != .Param) return false
+    return match self.ast.node(s.decl) {
+      .Func { .. } => true,
+      _ => false,
+    }
+  }
+
+  /// The scope holds the parameters of a function with its own `arguments`.
+  fn hasArguments(self: &Self, scope: ScopeId) -> bool {
+    var s = *self.out.scopes.at(scope)
+    if (s.node != s.func || s.node == self.ast.root) return false
+    return !isArrow(self.ast, s.node)
+  }
+
+  fn isCallee(self: &Self, ident: NodeId) -> bool {
+    var child = ident
+    var at = self.out.parent(ident)
+    while (at != NONE) {
+      match self.ast.node(at) {
+        .Paren { .. } | .TsAs { .. } | .TsAssert { .. } => {},
+        .Call { callee, .. } => { return callee == child },
+        _ => { return false },
+      }
+      child = at
+      at = self.out.parent(at)
+    }
+    return false
+  }
+
+  // ---- facts
+  fn collectFacts(self: &mut Self) {
+    for (var i = 0usize; i < self.receivers.len(); i++) {
+      var id = *self.receivers.at(i)
+      match self.ast.node(id) {
+        .Super => { self.markInherited(id, .Super) },
+        .NewTarget => { self.markInherited(id, .NewTarget) },
+        _ => { self.markInherited(id, .This) },
+      }
+    }
+    for (var i = 0usize; i < self.privateNames.len(); i++) {
+      var id = *self.privateNames.at(i)
+      self.markPrivate(id)
+    }
+  }
+
+  /// Records the use in the function that provides the value and the arrows between.
+  fn markInherited(self: &mut Self, id: NodeId, what: Inherited) {
+    var child = id
+    var at = self.out.parent(id)
+    while (at != NONE) {
+      match self.ast.node(at) {
+        .Func { flags, .. } => {
+          var facts = self.factsAt(at)
+          match what {
+            .This => { facts.usesThis = true },
+            .Arguments => { facts.usesArguments = true },
+            .Super => { facts.usesSuper = true },
+            .NewTarget => { facts.usesNewTarget = true },
+          }
+          insert<NodeId, FuncFacts>(&mut self.out.facts, at, facts)
+          if ((flags & FN_ARROW) == 0) return
+        },
+        .StaticBlock { .. } => { return },
+        .ClassMember { value, .. } => { if (value == child) return },
+        _ => {},
+      }
+      child = at
+      at = self.out.parent(at)
+    }
+  }
+
+  /// Records the use in every function between the name and its class.
+  fn markPrivate(self: &mut Self, id: NodeId) {
+    var name = self.ast.text(self.src, id)
+    var child = id
+    var at = self.out.parent(id)
+    while (at != NONE) {
+      match self.ast.node(at) {
+        .Func { .. } => {
+          var facts = self.factsAt(at)
+          facts.usesPrivateName = true
+          insert<NodeId, FuncFacts>(&mut self.out.facts, at, facts)
+        },
+        .ClassMember { key, .. } => { if (key == id) return },
+        .Class { superClass, body, .. } => {
+          if (child != superClass && declaresPrivate(self.ast, self.src, body, name)) return
+        },
+        _ => {},
+      }
+      child = at
+      at = self.out.parent(at)
+    }
+  }
+
+  fn factsAt(self: &Self, func: NodeId) -> FuncFacts {
+    return match self.out.facts.get(&func) {
+      .Some(facts) => *facts,
+      .None => FuncFacts {},
+    }
+  }
+}
+
+/// Resolves every name in the file.
+pub fn analyze(a: AllocRef, ast: &Ast, src: str) -> Scopes {
+  var r = Resolver.new(a, ast, src)
+  r.link()
+  r.collectFacts()
+  r.declareAll()
+  r.resolveAll()
+  return r.out
+}
+
+impl Scopes {
+  pub fn parent(self: &Self, id: NodeId) -> NodeId {
+    panic.assert(@cast<usize>(id) < self.parents.len(), "node id")
+    return *self.parents.at(id)
+  }
+
+  /// The symbol an Ident binds or refers to. Globals resolve to an Unresolved symbol.
+  pub fn symbol(self: &Self, id: NodeId) -> SymbolId {
+    panic.assert(@cast<usize>(id) < self.symbolOf.len(), "node id")
+    return *self.symbolOf.at(id)
+  }
+
+  pub fn info(self: &Self, sym: SymbolId) -> Symbol {
+    panic.assert(@cast<usize>(sym) < self.symbols.len(), "symbol id")
+    return *self.symbols.at(sym)
+  }
+}
+
+/// Never assigned after initialisation. Decided by assignments, not by `const`.
+pub fn isConstant(s: &Scopes, sym: SymbolId) -> bool {
+  return s.info(sym).writes == 0
+}
+
+/// Declared in the module's top-level scope, or an import, or a global.
+pub fn isModuleLevel(s: &Scopes, sym: SymbolId) -> bool {
+  return s.info(sym).scope == MODULE
+}
+
+/// Nearest Func (or Program) strictly containing `id`.
+pub fn enclosingFunc(ast: &Ast, s: &Scopes, id: NodeId) -> NodeId {
+  var at = s.parent(id)
+  while (at != NONE) {
+    match ast.node(at) {
+      .Func { .. } => { return at },
+      _ => {},
+    }
+    at = s.parent(at)
+  }
+  return ast.root
+}
+
+/// True when `outer` contains `id` or is `id`.
+pub fn contains(s: &Scopes, outer: NodeId, id: NodeId) -> bool {
+  var at = id
+  while (at != NONE) {
+    if (at == outer) return true
+    at = s.parent(at)
+  }
+  return false
+}
+
+fn isCapture(s: &Scopes, root: NodeId, sym: SymbolId) -> bool {
+  return !isModuleLevel(s, sym) && !contains(s, root, s.scopes.at(s.info(sym).scope).node)
+}
+
+fn has(symbols: &[SymbolId], sym: SymbolId) -> bool {
+  for (var i = 0usize; i < symbols.len; i++) {
+    if (symbols[i] == sym) return true
+  }
+  return false
+}
+
+/// The name a function or class gives itself, which is no reference to it.
+fn ownName(ast: &Ast, id: NodeId) -> NodeId {
+  return match ast.node(id) {
+    .Func { name, .. } => name,
+    .Class { name, .. } => name,
+    _ => NONE,
+  }
+}
+
+/// Symbols declared outside `root` but inside some function, that are referenced
+/// within it, in order of first reference. These become parameters when `root`
+/// moves to module level. Bindings of a block, class or namespace at the top of
+/// the module are included, since code at module level cannot see them either.
+pub fn captures(a: AllocRef, ast: &Ast, s: &Scopes, root: NodeId) -> Vec<SymbolId> {
+  var found = Vec<SymbolId>.new(a)
+  var stack = Vec<NodeId>.new(a)
+  var name = ownName(ast, root)
+  push<NodeId>(&mut stack, root)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return found },
+    }
+    if (id == NONE || id == name) continue
+    var sym = s.symbol(id)
+    if (sym != NONE) {
+      if (isCapture(s, root, sym) && !has(found.asSlice(), sym)) push<SymbolId>(&mut found, sym)
+      continue
+    }
+    var mark = stack.len()
+    ast.children(id, &mut stack)
+    reverse<NodeId>(stack.asMutSlice(), mark)
+  }
+  return found
+}
+
+/// Facts about the code of `func` itself, looking through nested arrows only.
+pub fn factsOf(ast: &Ast, s: &Scopes, func: NodeId) -> FuncFacts {
+  panic.assert(func < ast.len(), "node id")
+  return match s.facts.get(&func) {
+    .Some(facts) => *facts,
+    .None => FuncFacts {},
+  }
+}
+
+/// Importers in a cycle can call an exported function before the module body runs.
+fn isExport(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(id) {
+    .ExportNamed { .. } | .ExportSpec { .. } | .ExportDefault { .. } => true,
+    _ => false,
+  }
+}
+
+const MAX_CHAIN: usize = 16
+
+/// Function declarations being checked by `isInitialized`.
+struct Chain {
+  funcs: [MAX_CHAIN]NodeId,
+  len: usize,
+}
+
+fn isCalledReady(ast: &Ast, s: &Scopes, sym: SymbolId, func: NodeId, name: NodeId, chain: &mut Chain) -> bool
+
+/// Code at `at` follows the declaration in the text, yet can run without it:
+/// parameter defaults run in order, a `switch` can enter at a later clause, and a
+/// `var` is visible outside the statement that assigns it.
+fn isBypassed(ast: &Ast, s: &Scopes, info: Symbol, at: NodeId) -> bool {
+  if (info.decl == NONE) return false
+  if (info.kind == .Param) {
+    return match ast.node(info.decl) {
+      .Param { .. } => ast.start(at) < ast.end(info.decl),
+      _ => false,
+    }
+  }
+  if (info.readyAt == 0) return false
+  var up = s.parent(info.decl)
+  if (info.kind == .Var && up != NONE) {
+    var holder = s.parent(up)
+    if (holder != NONE && isExport(ast, holder)) holder = s.parent(holder)
+    if (holder != NONE && !contains(s, holder, at)) return true
+  }
+  while (up != NONE) {
+    match ast.node(up) {
+      .Case { .. } => { return !contains(s, up, at) },
+      .Block { .. } | .Func { .. } => { return false },
+      _ => {},
+    }
+    up = s.parent(up)
+  }
+  return false
+}
+
+fn isReadyAt(ast: &Ast, s: &Scopes, sym: SymbolId, at: NodeId, chain: &mut Chain) -> bool {
+  var info = s.info(sym)
+  if (isBypassed(ast, s, info, at)) return false
+  if (info.readyAt == 0) return true
+  if (ast.start(at) < info.readyAt) return false
+  var home = s.scopes.at(info.scope).node
+  var up = at
+  while (up != NONE && up != home) {
+    match ast.node(up) {
+      .Func { flags, name, .. } => {
+        if ((flags & FN_DECL) != 0 && !isCalledReady(ast, s, sym, up, name, chain)) return false
+      },
+      _ => {},
+    }
+    up = s.parent(up)
+  }
+  return true
+}
+
+/// Every mention of the function declaration `func` comes after `sym` is ready.
+fn isCalledReady(ast: &Ast, s: &Scopes, sym: SymbolId, func: NodeId, name: NodeId, chain: &mut Chain) -> bool {
+  for (var i = 0usize; i < chain.len; i++) {
+    if (chain.funcs[i] == func) return true
+  }
+  if (chain.len == MAX_CHAIN || name == NONE || isExport(ast, s.parent(func))) return false
+  chain.funcs[chain.len] = func
+  chain.len++
+  var f = s.info(s.symbol(name))
+  for (var i = 0u32; i < f.refCount; i++) {
+    var ref = *s.refs.at(f.firstRef + i)
+    if (contains(s, func, ref)) continue
+    if (isExport(ast, s.parent(ref)) || !isReadyAt(ast, s, sym, ref, chain)) return false
+  }
+  return true
+}
+
+/// `sym` has its value whenever code at `at` runs. `readyAt` alone does not say so:
+/// in `f(); const x = 1; function f() { x }` the use follows the declaration, but
+/// `f` is hoisted and can be called earlier.
+pub fn isInitialized(ast: &Ast, s: &Scopes, sym: SymbolId, at: NodeId) -> bool {
+  var chain: Chain = {}
+  return isReadyAt(ast, s, sym, at, &mut chain)
+}
+
+static if (Build.isTest) {
+  /// Each identifier as the ordinal of the one declaring it, `-` for globals, with
+  /// `!n` after a declaration that is assigned n times.
+  fn describeNames(a: AllocRef, ast: &Ast, s: &Scopes) -> ByteBuf {
+    var idents = Vec<NodeId>.new(a)
+    for (var i = 0u32; i < ast.len(); i++) {
+      if (s.symbol(i) == NONE) continue
+      var at = idents.len()
+      push<NodeId>(&mut idents, i)
+      var ids = idents.asMutSlice()
+      while (at > 0 && ast.start(ids[at - 1]) > ast.start(i)) {
+        ids[at] = ids[at - 1]
+        at--
+      }
+      ids[at] = i
+    }
+    var out = ByteBuf.new(a)
+    for (var i = 0usize; i < idents.len(); i++) {
+      var id = *idents.at(i)
+      var info = s.info(s.symbol(id))
+      if (i > 0) put(&mut out, " ")
+      if (info.kind == .Unresolved) {
+        put(&mut out, "-")
+        continue
+      }
+      for (var k = 0usize; k < idents.len(); k++) {
+        if (*idents.at(k) == info.name) putNum(&mut out, k)
+      }
+      if (id == info.name && info.writes > 0) {
+        put(&mut out, "!")
+        putNum(&mut out, info.writes)
+      }
+    }
+    return out
+  }
+
+  struct NamesCase {
+    source: str<'static>,
+    names: str<'static>,
+  }
+
+  const NAMES: []const NamesCase = {
+    // Hoisting, merged declarations and shadowing.
+    { "a; var a = 1; { var a = 2; let a = 3; a }", "1 1!1 1 3 3" },
+    { "f(); { function f() {} } function g(x) { var x = 1; function x() {} }", "- 1 2 3!2 3 3" },
+    // Parameter defaults see parameters, not the body.
+    { "let y; function f(a = y, b = a) { let y; y }", "0 1 2 0 4 2 6 6" },
+    { "const f = function g() { g }; g; class C { m() { C } }", "0 1 1 - 4 4" },
+    // Loop heads, catch and switch have scopes of their own.
+    { "for (let i = 0; i < 1; i++) i; i", "0!1 0 0 0 -" },
+    { "let k; for (k of k) {} for (const v of v) v", "0!1 0 0 3 3 3" },
+    { "try {} catch ({ e, ...r }) { e; r } e", "0 1 0 1 -" },
+    { "switch (x) { case x: let x; default: x }", "- 2 2 2" },
+    // Labels, keys and members are not references, shorthands and exports are.
+    { "l: for (;;) break l; let p; ({ p, q: p.q }); export { p as q }", "0 0 0 0" },
+    // Destructuring targets, defaults and updates.
+    { "let a, b, c; [a, { b, x: c = a }] = b; a++", "0!2 1!1 2!1 0 1 2 0 1 0" },
+    { "class A { static #p = A; static { var A; A } [A] }", "0 0 2 2 0" },
+    // TypeScript: merged bodies share exports, enum members are names inside.
+    { "namespace N { export const a = 1; const b = 1 } namespace N { a; b } N", "0 1 2 0 1 - 0" },
+    { "function f(this: T, x: x) { return x as x } type x = f", "0 1 1" },
+  }
+
+  test "sema.scope resolves names and counts assignments" {
+    for (var i = 0usize; i < NAMES.len; i++) {
+      var a = testAlloc()
+      var ast = expectOk(parse(a, NAMES[i].source, .Ts))
+      var s = analyze(a, &ast, NAMES[i].source)
+      var names = describeNames(a, &ast, &s)
+      expectStrEq(names.asStr(), NAMES[i].names, NAMES[i].source)
+    }
+  }
+
+  struct FunctionCase {
+    source: str<'static>,
+    /// Captures of the function after `/**/`, `?` before those it can see uninitialised, then
+    /// its facts: this, arguments, super, new.target, private names.
+    expected: str<'static>,
+  }
+
+  const MARK: str<'static> = "/**/"
+  const FUNCTIONS: []const FunctionCase = {
+    { "let m; function f(p) { let l; /**/() => { p; l; m; p; q } }", "p l | " },
+    { "function f() { const g = /**/() => x; const x = 1 }", "?x | " },
+    { "function f() { g(); const x = 1; /**/function g() { x } }", "?x | " },
+    { "function f() { const x = 1; g(); /**/function g() { x; g } }", "x g | " },
+    { "function f(a = /**/() => b, b) {}", "?b | " },
+    { "function f(c) { if (c) { var x = 1 } /**/() => x }", "?x | " },
+    { "function f(c) { switch (c) { case 0: const x = 1; case 1: /**/() => x } }", "?x | " },
+    { "function f() { /**/() => { () => [this, new.target]; arguments } }", "arguments | tan" },
+    { "class A { #p; m/**/() { this.#p; super.m } }", " | tsp" },
+    { "class A { m() { /**/function f() { class B { #p; n = this.#p } } } }", " | " },
+  }
+
+  fn markedFunction(ast: &Ast, source: str) -> NodeId {
+    for (var i = 0u32; i < ast.len(); i++) {
+      match ast.node(i) {
+        .Func { .. } => {
+          var start = ast.start(i)
+          if (start >= MARK.len && source[start - MARK.len..start] == MARK) return i
+        },
+        _ => {},
+      }
+    }
+    return NONE
+  }
+
+  test "sema.scope finds what a function takes from around it" {
+    for (var i = 0usize; i < FUNCTIONS.len; i++) {
+      var a = testAlloc()
+      var source = FUNCTIONS[i].source
+      var ast = expectOk(parse(a, source, .Ts))
+      var s = analyze(a, &ast, source)
+      var func = markedFunction(&ast, source)
+      var found = captures(a, &ast, &s, func)
+      var out = ByteBuf.new(a)
+      for (var k = 0usize; k < found.len(); k++) {
+        var sym = *found.at(k)
+        if (!isInitialized(&ast, &s, sym, func)) put(&mut out, "?")
+        put(&mut out, ast.text(source, s.info(sym).name))
+        put(&mut out, " ")
+      }
+      if (found.len() == 0) put(&mut out, " ")
+      put(&mut out, "| ")
+      var facts = factsOf(&ast, &s, func)
+      if (facts.usesThis) put(&mut out, "t")
+      if (facts.usesArguments) put(&mut out, "a")
+      if (facts.usesSuper) put(&mut out, "s")
+      if (facts.usesNewTarget) put(&mut out, "n")
+      if (facts.usesPrivateName) put(&mut out, "p")
+      expectStrEq(out.asStr(), FUNCTIONS[i].expected, source)
+    }
+  }
+}

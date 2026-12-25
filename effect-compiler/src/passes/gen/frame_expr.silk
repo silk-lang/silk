@@ -1,0 +1,991 @@
+//! Takes yields out of expressions, keeping the order of evaluation.
+//!
+//! `lower(b, id)` emits the ops that run every yield inside `id`. Afterwards the
+//! node still stands for its value, but evaluating it only does the work that
+//! came after the last yield. Operands that JavaScript evaluates before a yield
+//! are stored first, unless evaluating them later gives the same value.
+import std.collections.vec { Vec }
+import base.util { push }
+import passes.gen.frame_ir { Body, CellId, Code, LabelId, Part }
+import sema.api { apiOf, isApi, isClosed, isYieldable }
+import sema.scope { SymbolId, isConstant, isInitialized }
+import syntax.ast { AssignOp, BinOp, List, NONE, NodeId }
+
+/// What has to be stored for an operand.
+enum How : u8 {
+  Value,
+  Elements, // a spread in an array or in arguments
+  Properties, // a spread in an object
+  Text, // converted to a string, as templates do for each part in turn
+  Callee, // called without a receiver
+}
+
+struct Operand {
+  id: NodeId,
+  how: How,
+}
+
+/// Globals that programs do not replace while they run.
+const FIXED_GLOBALS: []const str = {
+  "Math", "JSON", "Object", "Array", "String", "Number", "Boolean", "BigInt", "Symbol", "Map", "Set", "Error", "TypeError",
+  "RangeError", "RegExp", "parseInt", "parseFloat", "isNaN", "undefined", "NaN", "Infinity"
+}
+
+fn within(b: &Body, id: NodeId) -> bool
+fn isVarWrite(b: &Body, declarator: NodeId, init: NodeId) -> bool
+pub fn lower(b: &mut Body, id: NodeId)
+pub fn lowerEffect(b: &mut Body, id: NodeId)
+pub fn condition(b: &mut Body, id: NodeId, label: LabelId, when: bool)
+
+/// The expression inside parentheses and erased TypeScript.
+pub fn core(b: &Body, id: NodeId) -> NodeId {
+  var at = id
+  while (true) {
+    match b.ast.node(at) {
+      .Paren { expr } => { at = expr },
+      .TsAs { expr, .. } => { at = expr },
+      .TsAssert { expr, .. } => { at = expr },
+      _ => { return at },
+    }
+  }
+  return at
+}
+
+fn anyHot(b: &Body, list: List) -> bool {
+  for (var i = 0u32; i < list.len; i++) {
+    if (b.isHot(b.ast.item(list, i))) return true
+  }
+  return false
+}
+
+// ---- which operands can wait
+/// `ref` runs later than the code around it: inside a function or a class member.
+fn isDeferred(b: &Body, ref: NodeId) -> bool {
+  for (var up = b.scopes.parent(ref); up != NONE && up != b.func; up = b.scopes.parent(up)) {
+    match b.ast.node(up) {
+      .Func { .. } | .ClassMember { .. } | .StaticBlock { .. } => { return true },
+      _ => {},
+    }
+  }
+  return false
+}
+
+/// The Ident `id` is assigned here, not read. False for declarations of `let` and `const`.
+pub fn isWrite(b: &Body, id: NodeId) -> bool {
+  var child = id
+  var at = b.scopes.parent(id)
+  while (at != NONE) {
+    match b.ast.node(at) {
+      .Paren { .. } | .TsAs { .. } | .TsAssert { .. } | .ObjectPat { .. } | .ArrayPat { .. } | .Rest { .. } => {},
+      .PatProp { value, .. } => { if (value != child) return false },
+      .Default { target, .. } => { if (target != child) return false },
+      .Assign { target, .. } => { return target == child },
+      .Update { .. } => { return true },
+      .ForIn { left, .. } => { return left == child },
+      .ForOf { left, .. } => { return left == child },
+      .Declarator { target, init, .. } => { return target == child && isVarWrite(b, at, init) },
+      _ => { return false },
+    }
+    child = at
+    at = b.scopes.parent(at)
+  }
+  return false
+}
+
+/// A `var` declarator assigns when it has a value, from its initialiser or a loop.
+fn isVarWrite(b: &Body, declarator: NodeId, init: NodeId) -> bool {
+  var decl = b.scopes.parent(declarator)
+  match b.ast.node(decl) {
+    .VarDecl { kind, .. } => {
+      if (kind != .Var) return false
+      if (init != NONE) return true
+    },
+    _ => { return false },
+  }
+  return match b.ast.node(b.scopes.parent(decl)) {
+    .ForIn { left, .. } => left == decl,
+    .ForOf { left, .. } => left == decl,
+    _ => false,
+  }
+}
+
+/// The variable keeps its value until the expression `b.root` is done. Only
+/// that expression can assign to a local that no nested function mentions.
+/// `own` is an assignment to leave out of account.
+fn isQuiet(b: &Body, symbol: SymbolId, own: NodeId) -> bool {
+  var info = b.scopes.info(symbol)
+  if (info.scope == NONE || b.scopes.scopes.at(info.scope).func != b.func) return false
+  for (var i = 0u32; i < info.refCount; i++) {
+    var ref = *b.scopes.refs.at(info.firstRef + i)
+    if (isDeferred(b, ref)) return false
+    if (ref != own && isWrite(b, ref) && within(b, ref)) return false
+  }
+  return true
+}
+
+/// `id` is part of the expression being lowered.
+fn within(b: &Body, id: NodeId) -> bool {
+  for (var at = id; at != NONE && at != b.func; at = b.scopes.parent(at)) {
+    if (at == b.root) return true
+  }
+  return false
+}
+
+fn isFixedGlobal(name: str) -> bool {
+  for (var i = 0usize; i < FIXED_GLOBALS.len; i++) {
+    if (FIXED_GLOBALS[i] == name) return true
+  }
+  return false
+}
+
+fn isLibraryImport(b: &Body, symbol: SymbolId) -> bool {
+  for (var i = 0usize; i < b.apis.imports.len(); i++) {
+    if (b.apis.imports.at(i).symbol == symbol) return true
+  }
+  return false
+}
+
+fn isStableName(b: &Body, id: NodeId) -> bool {
+  var symbol = b.scopes.symbol(id)
+  if (symbol == NONE) return false
+  return match b.scopes.info(symbol).kind {
+    // The exporting module can assign to an import.
+    .Import => isLibraryImport(b, symbol),
+    .Unresolved => isFixedGlobal(b.text(id)),
+    // Reading a variable too early throws, so that must not come late.
+    _ => (isConstant(b.scopes, symbol) || isQuiet(b, symbol, NONE)) && isInitialized(b.ast, b.scopes, symbol, id),
+  }
+}
+
+fn isLiteral(b: &Body, id: NodeId) -> bool {
+  return match b.ast.node(core(b, id)) {
+    .Str | .Num | .BigInt | .True | .False | .Null => true,
+    .Template { exprs, .. } => exprs.len == 0,
+    _ => false,
+  }
+}
+
+/// `Effect.gen(function*() {})` only allocates, and its captures never change.
+fn isGenerator(b: &Body, callee: NodeId, args: List) -> bool {
+  if (args.len != 1) return false
+  match apiOf(b.apis, callee) {
+    .Some(api) => { if (!isApi(b.apis, &api, .Effect, "gen")) return false },
+    .None => { return false },
+  }
+  if let .Func { .. } = b.ast.node(core(b, b.ast.item(args, 0))) { return true }
+  return false
+}
+
+/// Evaluating `id` later gives the same value and has no other effect.
+fn isStable(b: &Body, id: NodeId) -> bool {
+  if (b.isHot(id)) return false
+  var inner = core(b, id)
+  if (isLiteral(b, inner)) return true
+  match b.ast.node(inner) {
+    .Ident => { return isStableName(b, inner) },
+    .This | .Func { .. } => { return true },
+    .Member { object, .. } => {
+      if let .Some(_) = apiOf(b.apis, inner) { return true }
+      var root = core(b, object)
+      if let .Ident = b.ast.node(root) {
+        var symbol = b.scopes.symbol(root)
+        if (symbol != NONE && b.scopes.info(symbol).kind == .Unresolved) return isFixedGlobal(b.text(root))
+      }
+    },
+    .Call { callee, args, .. } => { if (isGenerator(b, callee, args)) return true },
+    _ => {},
+  }
+  return isClosed(b.apis, inner)
+}
+
+/// Cheap enough to print twice, besides being stable.
+fn isAtom(b: &Body, id: NodeId) -> bool {
+  var i = b.rewriteAt(id)
+  if (i != NONE) {
+    var code = b.rewrites.at(i).code
+    return code.len == 1 && Type.isVariant(b.parts.at(code.start), .Cell)
+  }
+  if (!isStable(b, id)) return false
+  return match b.ast.node(core(b, id)) {
+    .Ident | .This | .Str | .Num => true,
+    _ => false,
+  }
+}
+
+// ---- storing operands
+/// Writes the current text of `id`, for a place that takes any expression but a comma.
+fn current(b: &mut Body, id: NodeId) {
+  var i = b.rewriteAt(id)
+  if (i == NONE) {
+    var isSequence = Type.isVariant(b.ast.node(id), .Seq)
+    if (isSequence) b.part(.Text("("))
+    b.part(.Inner(id))
+    if (isSequence) b.part(.Text(")"))
+    return
+  }
+  var known = *b.rewrites.at(i)
+  if (known.prec == .Seq) b.part(.Text("("))
+  b.copy(known.code)
+  if (known.prec == .Seq) b.part(.Text(")"))
+}
+
+fn save(b: &mut Body, operand: Operand) {
+  var cell = b.temp()
+  var start = b.mark()
+  b.part(.Cell(cell))
+  b.part(.Text(" = "))
+  b.part(.Text(match operand.how {
+    .Value | .Callee => "",
+    .Elements => "[...",
+    .Properties => "{ ...",
+    .Text => "`${",
+  }))
+  current(b, operand.id)
+  b.part(.Text(match operand.how {
+    .Value | .Callee => "",
+    .Elements => "]",
+    .Properties => " }",
+    .Text => "}`",
+  }))
+  b.runSince(start)
+  if (operand.how == .Callee) b.rewriteTo(operand.id, .Primary, &[_]Part { .Text("(0, "), .Cell(cell), .Text(")") })
+  else b.rewriteTo(operand.id, .Primary, &[_]Part { .Cell(cell) })
+}
+
+fn canWait(b: &Body, operand: Operand) -> bool {
+  return match operand.how {
+    .Value | .Callee => isStable(b, operand.id),
+    .Elements | .Properties => false,
+    .Text => isLiteral(b, operand.id),
+  }
+}
+
+/// Operands in the order JavaScript evaluates them.
+fn lowerOperands(b: &mut Body, list: &Vec<Operand>) {
+  var hot = 0usize // number of operands up to the last with a yield
+  for (var i = 0usize; i < list.len(); i++) {
+    if (b.isHot(list.at(i).id)) hot = i + 1
+  }
+  for (var i = 0usize; i < hot; i++) {
+    var operand = *list.at(i)
+    if (b.isHot(operand.id)) lower(b, operand.id)
+    if (i + 1 < hot && !canWait(b, operand)) save(b, operand)
+  }
+}
+
+fn addValue(list: &mut Vec<Operand>, id: NodeId) {
+  if (id != NONE) push<Operand>(list, { id, .Value })
+}
+
+fn addElements(b: &Body, list: &mut Vec<Operand>, items: List) {
+  for (var i = 0u32; i < items.len; i++) {
+    var id = b.ast.item(items, i)
+    if (id == NONE) continue
+    match b.ast.node(id) {
+      .Spread { arg } => { push<Operand>(list, { arg, .Elements }) },
+      _ => { addValue(list, id) },
+    }
+  }
+}
+
+fn lowerValues(b: &mut Body, first: NodeId, second: NodeId) {
+  var list = Vec<Operand>.new(b.alloc)
+  addValue(&mut list, first)
+  addValue(&mut list, second)
+  lowerOperands(b, &list)
+}
+
+fn lowerArray(b: &mut Body, elems: List) {
+  var list = Vec<Operand>.new(b.alloc)
+  addElements(b, &mut list, elems)
+  lowerOperands(b, &list)
+}
+
+fn lowerObject(b: &mut Body, props: List) {
+  var list = Vec<Operand>.new(b.alloc)
+  for (var i = 0u32; i < props.len; i++) {
+    match b.ast.node(b.ast.item(props, i)) {
+      .Property { computed, key, value, .. } => {
+        if (computed) addValue(&mut list, key)
+        addValue(&mut list, value)
+      },
+      .Spread { arg } => { push<Operand>(&mut list, { arg, .Properties }) },
+      _ => {},
+    }
+  }
+  lowerOperands(b, &list)
+}
+
+fn lowerTemplate(b: &mut Body, exprs: List, how: How) {
+  var list = Vec<Operand>.new(b.alloc)
+  for (var i = 0u32; i < exprs.len; i++) push<Operand>(&mut list, { b.ast.item(exprs, i), how })
+  lowerOperands(b, &list)
+}
+
+// ---- calls
+/// An optional link of the chain `id` decides whether a yield further out runs.
+fn skipsYield(b: &Body, id: NodeId) -> bool {
+  var at = id
+  var hot = false
+  while (true) {
+    match b.ast.node(at) {
+      .Member { optional, object, .. } => {
+        if (optional && hot) return true
+        at = object
+      },
+      .Index { optional, object, index } => {
+        hot = hot || b.isHot(index)
+        if (optional && hot) return true
+        at = object
+      },
+      .Call { optional, callee, args, .. } => {
+        hot = hot || anyHot(b, args)
+        if (optional && hot) return true
+        at = callee
+      },
+      .TsAs { expr, .. } => { at = expr },
+      _ => { return false },
+    }
+  }
+  return false
+}
+
+fn isOptionalLink(b: &Body, id: NodeId) -> bool {
+  return match b.ast.node(id) {
+    .Member { optional, .. } => optional,
+    .Index { optional, .. } => optional,
+    .Call { optional, .. } => optional,
+    _ => false,
+  }
+}
+
+/// What a link of a chain is applied to, or NONE if `id` is not a link.
+fn sourceOf(b: &Body, id: NodeId) -> NodeId {
+  return match b.ast.node(id) {
+    .Member { object, .. } => object,
+    .Index { object, .. } => object,
+    .Call { callee, .. } => callee,
+    _ => NONE,
+  }
+}
+
+fn hasOptionalLink(b: &Body, id: NodeId) -> bool {
+  var at = id
+  while (at != NONE) {
+    at = core(b, at)
+    if (isOptionalLink(b, at)) return true
+    at = sourceOf(b, at)
+  }
+  return false
+}
+
+/// The links of a chain, outermost first, and what it starts with.
+fn linksOf(b: &Body, id: NodeId, links: &mut Vec<NodeId>) -> NodeId {
+  var at = id
+  while (true) {
+    match b.ast.node(at) {
+      .TsAs { expr, .. } => {
+        at = expr
+        continue
+      },
+      .Paren { expr } => {
+        // Parentheses end what a missing value skips.
+        if (hasOptionalLink(b, expr) || sourceOf(b, core(b, expr)) == NONE) return at
+        at = expr
+        continue
+      },
+      _ => {},
+    }
+    var source = sourceOf(b, at)
+    if (source == NONE) return at
+    push<NodeId>(links, at)
+    at = source
+  }
+  return at
+}
+
+fn isHotLink(b: &Body, id: NodeId) -> bool {
+  return match b.ast.node(id) {
+    .Index { index, .. } => b.isHot(index),
+    .Call { args, .. } => anyHot(b, args),
+    _ => false,
+  }
+}
+
+/// The outermost link that has to be evaluated by its own op: the last with a
+/// yield, or the call that needs the receiver of that link.
+fn lastSplit(b: &Body, links: &Vec<NodeId>) -> usize {
+  var i = 0usize
+  while (i < links.len() && !isHotLink(b, *links.at(i))) i++
+  if (i == 0) return 0
+  if let .Call { .. } = b.ast.node(*links.at(i)) { return i }
+  if let .Call { .. } = b.ast.node(*links.at(i - 1)) { return i - 1 }
+  return i
+}
+
+/// `method.call(object, ...args)` looks for `call` before it evaluates `args`,
+/// so with a missing method their effects would be lost. This runs them first.
+fn settleArguments(b: &mut Body, args: List) {
+  var list = Vec<Operand>.new(b.alloc)
+  addElements(b, &mut list, args)
+  for (var i = 0usize; i < list.len(); i++) {
+    var operand = *list.at(i)
+    var known = b.rewriteAt(operand.id)
+    if (known != NONE && b.rewrites.at(known).code.len == 1) continue
+    if (operand.how == .Elements || !canWait(b, operand)) save(b, operand)
+  }
+}
+
+fn writeArguments(b: &mut Body, args: List, separate: bool) {
+  for (var i = 0u32; i < args.len; i++) {
+    if (separate || i > 0) b.part(.Text(", "))
+    b.part(.Expr { id: b.ast.item(args, i), min: .Assign })
+  }
+  b.part(.Text(")"))
+}
+
+/// `value(...args)`, with the receiver it was read from, if any.
+fn writeCall(b: &mut Body, value: CellId, receiver: CellId, args: List) {
+  if (receiver == NONE) {
+    b.part(.Text("(0, "))
+    b.part(.Cell(value))
+    b.part(.Text(")("))
+    writeArguments(b, args, false)
+    return
+  }
+  b.part(.Cell(value))
+  b.part(.Text(".call("))
+  b.part(.Cell(receiver))
+  writeArguments(b, args, true)
+}
+
+fn isCall(b: &Body, id: NodeId) -> bool {
+  return match b.ast.node(id) {
+    .Call { .. } => true,
+    _ => false,
+  }
+}
+
+/// Emits one link of a chain, applied to `from`, and returns its value.
+fn lowerLink(b: &mut Body, link: NodeId, from: CellId, receiver: CellId) -> CellId {
+  match b.ast.node(link) {
+    .Index { index, .. } => { if (b.isHot(index)) lower(b, index) },
+    .Call { args, .. } => {
+      lowerArray(b, args)
+      if (receiver != NONE) settleArguments(b, args)
+    },
+    _ => {},
+  }
+  var value = b.temp()
+  var start = b.mark()
+  b.part(.Cell(value))
+  b.part(.Text(" = "))
+  match b.ast.node(link) {
+    .Member { property, .. } => {
+      b.part(.Cell(from))
+      b.part(.Text("."))
+      b.part(.Node(property))
+    },
+    .Index { index, .. } => {
+      b.part(.Cell(from))
+      b.part(.Text("["))
+      b.part(.Expr { id: index, min: .Seq })
+      b.part(.Text("]"))
+    },
+    .Call { args, .. } => { writeCall(b, from, receiver, args) },
+    _ => {},
+  }
+  b.runSince(start)
+  return value
+}
+
+fn storeCurrent(b: &mut Body, cell: CellId, id: NodeId) {
+  var start = b.mark()
+  b.part(.Cell(cell))
+  b.part(.Text(" = "))
+  current(b, id)
+  b.runSince(start)
+}
+
+/// `a?.b(yield* c)`: one op for each link up to the last with a yield, so that a
+/// missing value can jump over the rest.
+fn lowerOptionalChain(b: &mut Body, id: NodeId) {
+  var links = Vec<NodeId>.new(b.alloc)
+  var head = linksOf(b, id, &mut links)
+  var split = lastSplit(b, &links)
+  if (isCall(b, *links.at(links.len() - 1)) && hasOptionalLink(b, head)) b.fail("a call of a parenthesised optional chain")
+  var skip = b.newLabel()
+  var end = b.newLabel()
+  var result = b.temp()
+  if (b.isHot(head)) lower(b, head)
+  var value = b.temp()
+  storeCurrent(b, value, head)
+  var receiver = NONE
+  for (var i = links.len(); i > split; i--) {
+    var link = *links.at(i - 1)
+    if (isOptionalLink(b, link)) b.branch(skip, &[_]Part { .Cell(value), .Text(" == null") })
+    var from = value
+    value = lowerLink(b, link, from, receiver)
+    receiver = isCall(b, link) ? NONE : from
+  }
+  b.rewriteTo(*links.at(split), .Primary, &[_]Part { .Cell(value) })
+  storeCurrent(b, result, id)
+  b.op(.Goto(end))
+  b.op(.Label(skip))
+  b.run(&[_]Part { .Cell(result), .Text(" = void 0") })
+  b.op(.Label(end))
+  b.rewriteTo(id, .Primary, &[_]Part { .Cell(result) })
+}
+
+/// Lowers `id` and makes it safe to print twice.
+fn settle(b: &mut Body, id: NodeId) {
+  if (b.isHot(id)) lower(b, id)
+  if (!isAtom(b, id)) save(b, { id, .Value })
+}
+
+/// `object.method(yield* x)` reads the method before the yield.
+fn lowerMethodCall(b: &mut Body, id: NodeId, member: NodeId, args: List) {
+  var object = NONE
+  var key = NONE
+  match b.ast.node(member) {
+    .Member { optional, object: o, .. } => {
+      object = o
+      if (optional) b.fail("a yield in the arguments of a parenthesised optional chain")
+    },
+    .Index { optional, object: o, index } => {
+      object = o
+      key = index
+      if (optional) b.fail("a yield in the arguments of a parenthesised optional chain")
+    },
+    _ => { return },
+  }
+  settle(b, object)
+  if (b.isHot(key)) lower(b, key)
+  var method = b.temp()
+  b.run(&[_]Part { .Cell(method), .Text(" = "), .Inner(member) })
+  lowerArray(b, args)
+  settleArguments(b, args)
+  var start = b.mark()
+  b.part(.Cell(method))
+  b.part(.Text(".call("))
+  b.part(.Expr { id: object, min: .Assign })
+  writeArguments(b, args, true)
+  b.rewriteSince(id, .Call, start)
+}
+
+fn lowerCall(b: &mut Body, id: NodeId, callee: NodeId, args: List) {
+  if (!anyHot(b, args)) {
+    lower(b, callee)
+    return
+  }
+  var target = core(b, callee)
+  var member = match b.ast.node(target) {
+    .Member { .. } | .Index { .. } => true,
+    _ => false,
+  }
+  if (member && !isStable(b, target)) {
+    lowerMethodCall(b, id, target, args)
+    return
+  }
+  var list = Vec<Operand>.new(b.alloc)
+  push<Operand>(&mut list, { callee, .Callee })
+  addElements(b, &mut list, args)
+  lowerOperands(b, &list)
+}
+
+fn lowerNew(b: &mut Body, callee: NodeId, args: List) {
+  var list = Vec<Operand>.new(b.alloc)
+  addValue(&mut list, callee)
+  addElements(b, &mut list, args)
+  lowerOperands(b, &list)
+}
+
+fn lowerTagged(b: &mut Body, tag: NodeId, quasi: NodeId) {
+  if (b.isHot(tag)) lower(b, tag)
+  if (!b.isHot(quasi)) return
+  if (b.isHot(tag) || !isStable(b, tag)) {
+    match b.ast.node(core(b, tag)) {
+      .Member { .. } | .Index { .. } => {
+        b.fail("a yield in a template tagged by a method")
+        return
+      },
+      _ => { save(b, { tag, .Callee }) },
+    }
+  }
+  match b.ast.node(quasi) {
+    .Template { exprs, .. } => { lowerTemplate(b, exprs, .Value) },
+    _ => {},
+  }
+}
+
+// ---- operators that skip operands
+fn store(b: &mut Body, cell: CellId, id: NodeId) {
+  b.run(&[_]Part { .Cell(cell), .Text(" = "), .Expr { id: id, min: .Assign } })
+}
+
+/// Jumps if the operator `op` stops at the value in `cell`.
+fn shortCircuit(b: &mut Body, op: BinOp, cell: CellId, label: LabelId) {
+  match op {
+    .And => { b.branch(label, &[_]Part { .Text("!"), .Cell(cell) }) },
+    .Or => { b.branch(label, &[_]Part { .Cell(cell) }) },
+    _ => { b.branch(label, &[_]Part { .Cell(cell), .Text(" != null") }) },
+  }
+}
+
+fn lowerLogical(b: &mut Body, id: NodeId, op: BinOp, left: NodeId, right: NodeId) {
+  if (b.isHot(left)) lower(b, left)
+  if (!b.isHot(right)) return
+  var result = b.temp()
+  var end = b.newLabel()
+  store(b, result, left)
+  shortCircuit(b, op, result, end)
+  lower(b, right)
+  store(b, result, right)
+  b.op(.Label(end))
+  b.rewriteTo(id, .Primary, &[_]Part { .Cell(result) })
+}
+
+fn lowerConditional(b: &mut Body, id: NodeId, test: NodeId, then: NodeId, other: NodeId) {
+  if (!b.isHot(then) && !b.isHot(other)) {
+    lower(b, test)
+    return
+  }
+  var result = b.temp()
+  var otherwise = b.newLabel()
+  var end = b.newLabel()
+  condition(b, test, otherwise, false)
+  if (b.isHot(then)) lower(b, then)
+  store(b, result, then)
+  b.op(.Goto(end))
+  b.op(.Label(otherwise))
+  if (b.isHot(other)) lower(b, other)
+  store(b, result, other)
+  b.op(.Label(end))
+  b.rewriteTo(id, .Primary, &[_]Part { .Cell(result) })
+}
+
+/// Emits all but the last operands of a comma expression that need their own op,
+/// and returns how many.
+fn lowerSequence(b: &mut Body, exprs: List) -> u32 {
+  var last = 0u32
+  for (var i = 0u32; i < exprs.len; i++) {
+    if (b.isHot(b.ast.item(exprs, i))) last = i
+  }
+  for (var i = 0u32; i < last; i++) lowerEffect(b, b.ast.item(exprs, i))
+  lower(b, b.ast.item(exprs, last))
+  return last
+}
+
+fn lowerComma(b: &mut Body, id: NodeId, exprs: List) {
+  var first = lowerSequence(b, exprs)
+  var start = b.mark()
+  for (var i = first; i < exprs.len; i++) {
+    if (i > first) b.part(.Text(", "))
+    b.part(.Expr { id: b.ast.item(exprs, i), min: .Assign })
+  }
+  b.rewriteSince(id, .Seq, start)
+}
+
+// ---- assignments
+fn operatorOf(op: AssignOp) -> str<'static> {
+  return match op {
+    .Add => " + ",
+    .Sub => " - ",
+    .Mul => " * ",
+    .Div => " / ",
+    .Mod => " % ",
+    .Exp => " ** ",
+    .Shl => " << ",
+    .Shr => " >> ",
+    .UShr => " >>> ",
+    .BitAnd => " & ",
+    .BitOr => " | ",
+    .BitXor => " ^ ",
+    .Assign | .And | .Or | .Nullish => "",
+  }
+}
+
+fn logicalOf(op: AssignOp) -> Option<BinOp> {
+  return match op {
+    .And => .Some(.And),
+    .Or => .Some(.Or),
+    .Nullish => .Some(.Nullish),
+    _ => .None,
+  }
+}
+
+/// Makes the object and key of an assignment target safe to print twice.
+fn settleTarget(b: &mut Body, target: NodeId) {
+  match b.ast.node(core(b, target)) {
+    .Member { object, .. } => { settle(b, object) },
+    .Index { object, index, .. } => {
+      settle(b, object)
+      settle(b, index)
+    },
+    _ => {},
+  }
+}
+
+fn lowerPlainAssign(b: &mut Body, target: NodeId, value: NodeId) {
+  var list = Vec<Operand>.new(b.alloc)
+  match b.ast.node(core(b, target)) {
+    .Member { object, .. } => { addValue(&mut list, object) },
+    .Index { object, index, .. } => {
+      addValue(&mut list, object)
+      addValue(&mut list, index)
+    },
+    _ => { if (b.isHot(target)) b.fail("a yield inside a destructuring pattern") },
+  }
+  addValue(&mut list, value)
+  lowerOperands(b, &list)
+}
+
+/// `x += yield* y` reads `x` before the yield.
+fn lowerCompoundAssign(b: &mut Body, id: NodeId, op: AssignOp, target: NodeId, value: NodeId) {
+  var place = core(b, target)
+  if let .Ident = b.ast.node(place) {
+    if (isQuiet(b, b.scopes.symbol(place), place)) {
+      lower(b, value)
+      return
+    }
+  }
+  settleTarget(b, target)
+  var old = b.temp()
+  store(b, old, target)
+  lower(b, value)
+  b.rewriteTo(id, .Assign, &[_]Part {
+    .Node(target), .Text(" = "), .Cell(old), .Text(operatorOf(op)), .Expr { id: value, min: .Unary }
+  })
+}
+
+/// `x ??= yield* y`. The result is only stored when it is `used`.
+fn lowerLogicalAssign(b: &mut Body, id: NodeId, op: BinOp, target: NodeId, value: NodeId, used: bool) {
+  settleTarget(b, target)
+  var result = b.temp()
+  var end = b.newLabel()
+  store(b, result, target)
+  shortCircuit(b, op, result, end)
+  lower(b, value)
+  if (used) {
+    b.run(&[_]Part {
+      .Cell(result), .Text(" = "), .Node(target), .Text(" = "), .Expr { id: value, min: .Assign }
+    })
+  } else {
+    b.run(&[_]Part { .Node(target), .Text(" = "), .Expr { id: value, min: .Assign } })
+  }
+  b.op(.Label(end))
+  b.rewriteTo(id, .Primary, &[_]Part { .Cell(result) })
+}
+
+fn lowerAssign(b: &mut Body, id: NodeId, op: AssignOp, target: NodeId, value: NodeId, used: bool) {
+  if (op == .Assign) {
+    lowerPlainAssign(b, target, value)
+    return
+  }
+  if (!b.isHot(value)) {
+    var place = core(b, target)
+    lower(b, place)
+    return
+  }
+  if let .Some(logical) = logicalOf(op) {
+    lowerLogicalAssign(b, id, logical, target, value, used)
+    return
+  }
+  lowerCompoundAssign(b, id, op, target, value)
+}
+
+// ---- yields
+/// The operand of a yield as an effect the driver accepts.
+pub fn operandCode(b: &mut Body, delegate: bool, arg: NodeId) -> Code {
+  var start = b.mark()
+  if (!delegate || isYieldable(b.apis, arg)) {
+    b.part(.Expr { id: arg, min: .Assign })
+    return b.since(start)
+  }
+  b.part(.Text("$fx.y("))
+  b.part(.Expr { id: arg, min: .Assign })
+  // An iterator that throws closes the for...of loops around the yield.
+  var around = b.innermostLoop()
+  if (around != NONE) {
+    b.part(.Text(", "))
+    b.part(.Cell(around))
+  }
+  b.part(.Text(")"))
+  return b.since(start)
+}
+
+fn lowerYield(b: &mut Body, id: NodeId, delegate: bool, arg: NodeId) {
+  if (arg == NONE) {
+    b.fail("a `yield` without an operand")
+    return
+  }
+  if (b.isHot(arg)) lower(b, arg)
+  var operand = operandCode(b, delegate, arg)
+  var label = b.newLabel()
+  b.op(.Suspend { operand: operand, label: label })
+  b.op(.Label(label))
+  b.rewriteTo(id, .Primary, &[_]Part { .Value })
+}
+
+/// `(yield* x)` needs no parentheses once it is a plain name.
+fn lowerParen(b: &mut Body, id: NodeId, expr: NodeId) {
+  lower(b, expr)
+  var i = b.rewriteAt(expr)
+  if (i == NONE) return
+  var inner = *b.rewrites.at(i)
+  if (inner.prec == .Primary) b.rewrite(id, .Primary, inner.code)
+}
+
+/// Runs the yields inside `id`, which has at least one.
+pub fn lower(b: &mut Body, id: NodeId) {
+  if (!b.isHot(id)) return
+  if (skipsYield(b, id)) {
+    lowerOptionalChain(b, id)
+    return
+  }
+  match b.ast.node(id) {
+    .Paren { expr } => { lowerParen(b, id, expr) },
+    .TsAs { expr, .. } => { lower(b, expr) },
+    .TsAssert { expr, .. } => { lower(b, expr) },
+    .Yield { delegate, arg } => { lowerYield(b, id, delegate, arg) },
+    .Unary { arg, .. } => { lower(b, arg) },
+    .Update { arg, .. } => { lower(b, arg) },
+    .Array { elems } => { lowerArray(b, elems) },
+    .Object { props } => { lowerObject(b, props) },
+    .Template { exprs, .. } => { lowerTemplate(b, exprs, .Text) },
+    .TaggedTemplate { tag, quasi, .. } => { lowerTagged(b, tag, quasi) },
+    .Member { object, .. } => { lower(b, object) },
+    .Index { object, index, .. } => { lowerValues(b, object, index) },
+    .Call { callee, args, .. } => { lowerCall(b, id, callee, args) },
+    .New { callee, args, .. } => { lowerNew(b, callee, args) },
+    .ImportCall { args } => { lowerArray(b, args) },
+    .Binary { op, left, right } => {
+      if (op == .And || op == .Or || op == .Nullish) lowerLogical(b, id, op, left, right)
+      else lowerValues(b, left, right)
+    },
+    .Cond { test, then, other } => { lowerConditional(b, id, test, then, other) },
+    .Seq { exprs } => { lowerComma(b, id, exprs) },
+    .Assign { op, target, value } => { lowerAssign(b, id, op, target, value, true) },
+    _ => { b.fail("a yield in an unsupported expression") },
+  }
+}
+
+// ---- expressions whose value is not used
+/// Source that would read as a declaration or a block at the start of a statement.
+fn needsParens(text: str) -> bool {
+  if (text.len == 0) return false
+  if (text[0] == '{') return true
+  var words = [_]str { "function", "class", "async", "let" }
+  for (var i = 0usize; i < 4; i++) {
+    var word = words[i]
+    if (text.len >= word.len && text[0..word.len] == word) return true
+  }
+  return false
+}
+
+fn evaluate(b: &mut Body, id: NodeId) {
+  if (needsParens(b.text(id))) b.run(&[_]Part { .Text("("), .Expr { id: id, min: .Seq }, .Text(")") })
+  else b.run(&[_]Part { .Expr { id: id, min: .Seq } })
+}
+
+fn effectOfLogical(b: &mut Body, op: BinOp, left: NodeId, right: NodeId) {
+  var end = b.newLabel()
+  if (op == .Nullish) {
+    if (b.isHot(left)) lower(b, left)
+    b.branch(end, &[_]Part { .Expr { id: left, min: .Shift }, .Text(" != null") })
+  } else {
+    condition(b, left, end, op == .Or)
+  }
+  lowerEffect(b, right)
+  b.op(.Label(end))
+}
+
+fn effectOfConditional(b: &mut Body, test: NodeId, then: NodeId, other: NodeId) {
+  var otherwise = b.newLabel()
+  var end = b.newLabel()
+  condition(b, test, otherwise, false)
+  lowerEffect(b, then)
+  b.op(.Goto(end))
+  b.op(.Label(otherwise))
+  lowerEffect(b, other)
+  b.op(.Label(end))
+}
+
+/// Evaluates `id` for its effects alone.
+pub fn lowerEffect(b: &mut Body, id: NodeId) {
+  if (!b.isHot(id)) {
+    evaluate(b, id)
+    return
+  }
+  var inner = core(b, id)
+  match b.ast.node(inner) {
+    .Yield { delegate, arg } => {
+      lowerYield(b, inner, delegate, arg)
+      return
+    },
+    .Cond { test, then, other } => {
+      effectOfConditional(b, test, then, other)
+      return
+    },
+    .Binary { op, left, right } => {
+      if ((op == .And || op == .Or || op == .Nullish) && b.isHot(right)) {
+        effectOfLogical(b, op, left, right)
+        return
+      }
+    },
+    .Seq { exprs } => {
+      for (var i = 0u32; i < exprs.len; i++) lowerEffect(b, b.ast.item(exprs, i))
+      return
+    },
+    .Assign { op, target, value } => {
+      if let .Some(_) = logicalOf(op) {
+        if (b.isHot(value)) {
+          lowerAssign(b, inner, op, target, value, false)
+          return
+        }
+      }
+    },
+    _ => {},
+  }
+  lower(b, id)
+  evaluate(b, id)
+}
+
+// ---- conditions
+/// `a && b` fails as soon as `a` does; `a || b` is its mirror image.
+fn conditionOfLogical(b: &mut Body, op: BinOp, left: NodeId, right: NodeId, label: LabelId, when: bool) {
+  if (when == (op == .Or)) {
+    condition(b, left, label, when)
+    condition(b, right, label, when)
+    return
+  }
+  var skip = b.newLabel()
+  condition(b, left, skip, !when)
+  condition(b, right, label, when)
+  b.op(.Label(skip))
+}
+
+/// Jumps to `label` if the truth of `id` is `when`.
+pub fn condition(b: &mut Body, id: NodeId, label: LabelId, when: bool) {
+  if (b.isHot(id)) {
+    var inner = core(b, id)
+    match b.ast.node(inner) {
+      .Unary { op, arg } => {
+        if (op == .Not) {
+          condition(b, arg, label, !when)
+          return
+        }
+      },
+      .Binary { op, left, right } => {
+        if ((op == .And || op == .Or) && b.isHot(right)) {
+          conditionOfLogical(b, op, left, right, label, when)
+          return
+        }
+      },
+      _ => {},
+    }
+    lower(b, id)
+  }
+  if (when) b.branch(label, &[_]Part { .Expr { id: id, min: .Seq } })
+  else b.branch(label, &[_]Part { .Text("!"), .Expr { id: id, min: .Unary } })
+}

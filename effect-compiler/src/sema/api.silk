@@ -1,0 +1,1149 @@
+//! Knowledge about the effect library: which expressions name its members,
+//! what they build, and which rewrites their semantics allow.
+//! The member table is in `sema.members`.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text { findByte }
+import base.util { push }
+import sema.members { constantKind, findCombinator, modNamed }
+import sema.scope { FuncFacts, Scopes, SymbolId, captures, factsOf, isConstant, isInitialized, isModuleLevel }
+import syntax.ast { Ast, FN_ASYNC, FN_EXPR_BODY, FN_GENERATOR, List, MEMBER_COMPUTED, NONE, NodeId, Span }
+test import std.collections.bytes { ByteBuf }
+test import std.testing { expectOk, expectStrEq, testAlloc }
+test import base.util { put }
+test import sema.scope { analyze }
+test import syntax.parser { parse }
+
+pub import sema.members { Combinator, Dual, Kind, Mod, Test }
+
+/// `Effect.map`, however it was imported.
+pub struct Api {
+  pub mod: Mod,
+  pub name: Span, // the member's name in the source; compare with `isApi`
+}
+
+pub struct ApiCall {
+  pub node: NodeId, // the Call
+  pub api: Api,
+  pub args: List,
+  pub spread: bool,
+}
+
+pub enum PipeStyle : u8 { Method, Function } // `x.pipe(...)`, `pipe(x, ...)`
+pub struct Pipe {
+  pub node: NodeId, // the Call
+  pub style: PipeStyle,
+  pub source: NodeId, // x
+  pub stages: Vec<NodeId>, // without x
+  pub spread: bool,
+}
+
+pub owned struct Apis<'a> {
+  pub alloc: AllocRef,
+  pub src: str<'a>,
+  pub ast: &'a Ast,
+  pub scopes: &'a Scopes,
+  /// First import whose source is `effect` or `effect/...`, else NONE.
+  pub firstImport: NodeId,
+  /// Import symbols that name a library module namespace or a member.
+  pub imports: Vec<ImportInfo>,
+}
+
+pub struct ImportInfo {
+  pub symbol: SymbolId,
+  pub mod: Mod,
+  pub member: Span, // empty when the symbol is a whole module
+  /// `import * as E from "effect"`: the symbol holds every module, `mod` is Other.
+  pub isRoot: bool,
+}
+
+// ---- imports
+/// What the names imported from one path are.
+enum Source : u8 {
+  None, // not the library
+  Root, // "effect": modules, and the functions of `Function` in lower case
+  Module, // "effect/Effect": members
+  Barrel, // "effect/http": modules the table does not cover
+}
+
+fn isLower(c: u8) -> bool {
+  return c >= 'a' && c <= 'z'
+}
+
+const PREFIX: str<'static> = "effect/"
+
+/// Text of a Str without its quotes.
+fn inner(ast: &Ast, id: NodeId) -> Span {
+  var s = ast.span(id)
+  if (s.end < s.start + 2) return { s.start, s.start }
+  return { s.start + 1, s.end - 1 }
+}
+
+fn textAt<'s>(src: str<'s>, at: Span) -> str<'s> {
+  return src[at.start..at.end]
+}
+
+fn sourceOf(path: str) -> Source {
+  if (path == "effect") return .Root
+  if (path.len <= PREFIX.len || path[0..PREFIX.len] != PREFIX) return .None
+  return isLower(path[PREFIX.len]) ? .Barrel : .Module
+}
+
+/// Name of an import specifier in the exporting module.
+fn importedName(ast: &Ast, imported: NodeId, local: NodeId) -> Span {
+  if (imported == NONE) return ast.span(local)
+  return match ast.node(imported) {
+    .Str => inner(ast, imported),
+    _ => ast.span(imported),
+  }
+}
+
+fn addSpecs(x: &mut Apis, specs: List, from: Source, mod: Mod) {
+  var ast = x.ast
+  for (var i = 0u32; i < specs.len; i++) {
+    match ast.node(ast.item(specs, i)) {
+      .ImportSpec { imported, local } => {
+        var symbol = x.scopes.symbol(local)
+        var name = importedName(ast, imported, local)
+        var info: ImportInfo = { symbol, .Other, { name.start, name.start }, false }
+        var text = textAt(x.src, name)
+        if (from == .Module) {
+          info.mod = mod
+          info.member = name
+        } else if (from == .Root && text.len > 0 && isLower(text[0])) {
+          info.mod = .Function
+          info.member = name
+        } else if (from == .Root) {
+          info.mod = modNamed(text)
+        }
+        if (symbol != NONE) push<ImportInfo>(&mut x.imports, info)
+      },
+      _ => {},
+    }
+  }
+}
+
+fn addImport(x: &mut Apis, id: NodeId) {
+  match x.ast.node(id) {
+    .Import { namespace, specs, source, .. } => {
+      var path = textAt(x.src, inner(x.ast, source))
+      var from = sourceOf(path)
+      if (from == .None) return
+      if (x.firstImport == NONE) x.firstImport = id
+      var mod: Mod = .Other
+      if (from == .Module) mod = modNamed(path[PREFIX.len..path.len])
+      if (namespace != NONE) {
+        var symbol = x.scopes.symbol(namespace)
+        var at = x.ast.start(namespace)
+        // The modules of a barrel are not modelled, so it is no different from one.
+        if (symbol != NONE) push<ImportInfo>(&mut x.imports, { symbol, mod, { at, at }, from == .Root })
+      }
+      addSpecs(x, specs, from, mod)
+    },
+    _ => {},
+  }
+}
+
+pub fn build<'a>(a: AllocRef, src: str<'a>, ast: &'a Ast, scopes: &'a Scopes) -> Apis<'a> {
+  var x = Apis<'a> {
+    .alloc = a, .src = src, .ast = ast, .scopes = scopes, .firstImport = NONE, .imports = Vec<ImportInfo>.new(a)
+  }
+  match ast.node(ast.root) {
+    .Program { body } => {
+      for (var i = 0u32; i < body.len; i++) addImport(&mut x, ast.item(body, i))
+    },
+    _ => {},
+  }
+  return x
+}
+
+// ---- resolving names
+/// Parentheses and erased types around an expression.
+fn strip(ast: &Ast, id: NodeId) -> NodeId {
+  var at = id
+  while (true) {
+    match ast.node(at) {
+      .Paren { expr } => { at = expr },
+      .TsAs { expr, .. } => { at = expr },
+      .TsAssert { expr, .. } => { at = expr },
+      _ => { return at },
+    }
+  }
+  return at
+}
+
+enum Target {
+  None,
+  Root,
+  Module { mod: Mod },
+  Member { api: Api },
+}
+
+/// Aliases followed, as in `const E = Effect; const { map } = E`.
+const MAX_ALIASES: u32 = 8
+
+fn memberOf(x: &Apis, base: Target, name: Span) -> Target {
+  return match base {
+    .Root => {
+      var text = textAt(x.src, name)
+      if (text.len > 0 && isLower(text[0])) {
+        return .Member { api: { .Function, name } }
+      }
+      return .Module { mod: modNamed(text) }
+    },
+    .Module { mod } => .Member { api: { mod, name } },
+    _ => .None,
+  }
+}
+
+fn importTarget(x: &Apis, sym: SymbolId) -> Target {
+  for (var i = 0usize; i < x.imports.len(); i++) {
+    var info = *x.imports.at(i)
+    if (info.symbol != sym) continue
+    if (info.isRoot) return .Root
+    if (info.member.start == info.member.end) return .Module { mod: info.mod }
+    return .Member { api: { info.mod, info.member } }
+  }
+  return .None
+}
+
+/// The key that `name` is bound to in `const { key: name } = init`. None for
+/// nested patterns, defaults and rest elements.
+fn destructuredKey(x: &Apis, name: NodeId) -> Option<Span> {
+  var prop = x.scopes.parent(name)
+  if (prop == NONE) return .None
+  match x.ast.node(prop) {
+    .PatProp { computed, key, value } => {
+      if (computed || value != name) return .None
+      var pattern = x.scopes.parent(prop)
+      match x.ast.node(x.scopes.parent(pattern)) {
+        .Declarator { .. } => {},
+        _ => { return .None },
+      }
+      if (key == NONE) return .Some(x.ast.span(name))
+      return match x.ast.node(key) {
+        .Name => .Some(x.ast.span(key)),
+        .Str => .Some(inner(x.ast, key)),
+        _ => .None,
+      }
+    },
+    _ => {},
+  }
+  return .None
+}
+
+fn resolve(x: &Apis, id: NodeId, depth: u32) -> Target
+
+/// The variable holds one value from its declaration on, and has it at `at`.
+fn isSettled(x: &Apis, sym: SymbolId, at: NodeId) -> bool {
+  return !x.scopes.dynamic && isConstant(x.scopes, sym) && isInitialized(x.ast, x.scopes, sym, at)
+}
+
+fn resolveName(x: &Apis, id: NodeId, depth: u32) -> Target {
+  var sym = x.scopes.symbol(id)
+  if (sym == NONE || x.scopes.dynamic) return .None
+  var s = x.scopes.info(sym)
+  if (s.kind == .Import) return importTarget(x, sym)
+  if (s.decl == NONE) return .None
+  return match x.ast.node(s.decl) {
+    .Declarator { target, init, .. } => {
+      if (init == NONE || !isSettled(x, sym, id)) return .None
+      if (target == s.name) return resolve(x, init, depth - 1)
+      return match destructuredKey(x, s.name) {
+        .Some(key) => memberOf(x, resolve(x, init, depth - 1), key),
+        .None => .None,
+      }
+    },
+    _ => .None,
+  }
+}
+
+fn resolve(x: &Apis, id: NodeId, depth: u32) -> Target {
+  if (id == NONE || depth == 0) return .None
+  var at = strip(x.ast, id)
+  return match x.ast.node(at) {
+    .Ident => resolveName(x, at, depth),
+    .Member { optional, object, property } => {
+      if (optional) return .None
+      return match x.ast.node(property) {
+        .Name => memberOf(x, resolve(x, object, depth - 1), x.ast.span(property)),
+        _ => .None,
+      }
+    },
+    .Index { optional, object, index } => {
+      if (optional) return .None
+      return match x.ast.node(index) {
+        .Str => memberOf(x, resolve(x, object, depth - 1), inner(x.ast, index)),
+        _ => .None,
+      }
+    },
+    _ => .None,
+  }
+}
+
+/// The library member `id` evaluates to. Looks through parentheses and erased
+/// TypeScript (`as`, `!`), never through optional chaining.
+pub fn apiOf(x: &Apis, id: NodeId) -> Option<Api> {
+  return match resolve(x, id, MAX_ALIASES) {
+    .Member { api } => .Some(api),
+    _ => .None,
+  }
+}
+
+fn hasSpread(ast: &Ast, args: List) -> bool {
+  for (var i = 0u32; i < args.len; i++) {
+    match ast.node(ast.item(args, i)) {
+      .Spread { .. } => { return true },
+      _ => {},
+    }
+  }
+  return false
+}
+
+/// `id` as a call of a library member.
+pub fn callOf(x: &Apis, id: NodeId) -> Option<ApiCall> {
+  if (id == NONE) return .None
+  var node = strip(x.ast, id)
+  return match x.ast.node(node) {
+    .Call { optional, callee, args, .. } => {
+      if (optional) return .None
+      return match apiOf(x, callee) {
+        .Some(api) => .Some({ node, api, args, hasSpread(x.ast, args) }),
+        .None => .None,
+      }
+    },
+    _ => .None,
+  }
+}
+
+pub fn isApi(x: &Apis, api: &Api, mod: Mod, name: str) -> bool {
+  return api.mod == mod && textAt(x.src, api.name) == name
+}
+
+/// Table entry of a member, None when it is not modelled.
+pub fn combinator(x: &Apis, api: &Api) -> Option<&'static Combinator> {
+  return findCombinator(api.mod, textAt(x.src, api.name))
+}
+
+// ---- pipelines
+/// `a?.b` in the chain that ends in `id`: when `a` is nullish, everything after
+/// it is skipped, so the parts cannot be taken apart.
+fn isInOptionalChain(ast: &Ast, id: NodeId) -> bool {
+  var at = id
+  while (true) {
+    match ast.node(at) {
+      .Member { optional, object, .. } => {
+        if (optional) return true
+        at = object
+      },
+      .Index { optional, object, .. } => {
+        if (optional) return true
+        at = object
+      },
+      .Call { optional, callee, .. } => {
+        if (optional) return true
+        at = callee
+      },
+      .TsAs { expr, .. } => { at = expr },
+      _ => { return false },
+    }
+  }
+  return false
+}
+
+fn itemsFrom(x: &Apis, list: List, first: u32) -> Vec<NodeId> {
+  var items = Vec<NodeId>.new(x.alloc)
+  for (var i = first; i < list.len; i++) push<NodeId>(&mut items, x.ast.item(list, i))
+  return items
+}
+
+fn isSpread(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(id) {
+    .Spread { .. } => true,
+    _ => false,
+  }
+}
+
+/// Any `.pipe(...)` call, or a call of the library's `pipe`. For method style
+/// the source's kind is not checked. A call inside an optional chain is none.
+pub fn pipeOf(x: &Apis, id: NodeId) -> Option<Pipe> {
+  if (id == NONE) return .None
+  var node = strip(x.ast, id)
+  return match x.ast.node(node) {
+    .Call { optional, callee, args, .. } => {
+      if (optional) return .None
+      var spread = hasSpread(x.ast, args)
+      if let .Some(api) = apiOf(x, callee) {
+        if (!isApi(x, &api, .Function, "pipe") || args.len == 0) return .None
+        var first = x.ast.item(args, 0)
+        if (isSpread(x.ast, first)) return .None
+        return .Some({ node, .Function, first, itemsFrom(x, args, 1), spread })
+      }
+      return match x.ast.node(strip(x.ast, callee)) {
+        .Member { optional, object, property } => {
+          if (optional || x.ast.text(x.src, property) != "pipe" || isInOptionalChain(x.ast, object)) return .None
+          return match x.ast.node(object) {
+            .Super => .None,
+            _ => .Some({ node, .Method, object, itemsFrom(x, args, 0), spread }),
+          }
+        },
+        _ => .None,
+      }
+    },
+    _ => .None,
+  }
+}
+
+// ---- kinds
+/// Work left for one question, so that code calling itself cannot make it long.
+struct Budget {
+  steps: u32,
+}
+
+const MAX_STEPS: u32 = 2000
+const MAX_DEPTH: u32 = 32
+
+fn isEffectKind(k: Kind) -> bool {
+  return k == .Effect || k == .Exit || k == .Tag
+}
+
+/// Kind of a value that is one or the other.
+fn join(a: Kind, b: Kind) -> Kind {
+  if (a == b) return a
+  if (isEffectKind(a) && isEffectKind(b)) return .Effect
+  return .Unknown
+}
+
+fn kindAt(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind
+
+/// The library member at the bottom of `Context.Service<A, B>()("id", {...})`.
+fn baseApi(x: &Apis, id: NodeId) -> Option<Api> {
+  var at = strip(x.ast, id)
+  while (true) {
+    match x.ast.node(at) {
+      .Call { optional, callee, .. } => {
+        if (optional) return .None
+        at = strip(x.ast, callee)
+      },
+      _ => { return apiOf(x, at) },
+    }
+  }
+  return .None
+}
+
+fn oneOf(name: str, names: &[str]) -> bool {
+  for (var i = 0usize; i < names.len; i++) {
+    if (names[i] == name) return true
+  }
+  return false
+}
+
+const SCHEMA_CLASSES: [5]str = { "Class", "TaggedClass", "Error", "TaggedError", "Opaque" }
+const CAUSE_ERRORS: [6]str = {
+  "NoSuchElementError", "TimeoutError", "IllegalArgumentError", "ExceededCapacityError", "UnknownError", "AsyncFiberError"
+}
+
+/// Kind of a class built on `api`, as a value.
+fn classKind(x: &Apis, api: &Api) -> Kind {
+  var name = textAt(x.src, api.name)
+  if (api.mod == .Context && (name == "Service" || name == "Reference")) return .Tag
+  if (api.mod == .Schema && oneOf(name, SCHEMA_CLASSES[..])) return .Schema
+  return .Unknown
+}
+
+/// Kind of the instances of a class built on `api`: errors can be yielded.
+fn instanceKind(x: &Apis, api: &Api) -> Kind {
+  var name = textAt(x.src, api.name)
+  var isError = match api.mod {
+    .Data | .Schema => name == "Error" || name == "TaggedError",
+    .Cause => oneOf(name, CAUSE_ERRORS[..]),
+    _ => false,
+  }
+  return isError ? .Effect : .Unknown
+}
+
+fn returnsValue(x: &Apis, func: NodeId) -> bool
+
+/// Methods of the library's objects that this module knows the result of.
+const INHERITED: [4]str = { "pipe", "check", "annotate", "annotateKey" }
+
+/// A quoted key with an escape in it could spell any of them.
+fn isInheritedKey(x: &Apis, key: NodeId) -> bool {
+  if (key == NONE) return false
+  if let .Str = x.ast.node(key) {
+    var text = textAt(x.src, inner(x.ast, key))
+    return oneOf(text, INHERITED[..]) || !Type.isVariant(&findByte(text, '\\', 0), .None)
+  }
+  return oneOf(x.ast.text(x.src, key), INHERITED[..])
+}
+
+/// Members that could replace what the class inherits: known methods, computed
+/// keys that may be the library's symbols, and a constructor returning another object.
+fn overrides(x: &Apis, members: List) -> bool {
+  for (var i = 0u32; i < members.len; i++) {
+    match x.ast.node(x.ast.item(members, i)) {
+      .ClassMember { kind, flags, key, value, .. } => {
+        if ((flags & MEMBER_COMPUTED) != 0 || isInheritedKey(x, key)) return true
+        if (kind == .Constructor && value != NONE && returnsValue(x, value)) return true
+      },
+      _ => {},
+    }
+  }
+  return false
+}
+
+/// The class declared in this file that `id` evaluates to.
+fn localClass(x: &Apis, id: NodeId) -> Option<NodeId> {
+  var at = strip(x.ast, id)
+  match x.ast.node(at) {
+    .Class { .. } => { return .Some(at) },
+    .Ident => {},
+    _ => { return .None },
+  }
+  var sym = x.scopes.symbol(at)
+  if (sym == NONE || !isSettled(x, sym, at)) return .None
+  var s = x.scopes.info(sym)
+  if (s.decl == NONE) return .None
+  return match x.ast.node(s.decl) {
+    .Class { .. } => .Some(s.decl),
+    .Declarator { target, init, .. } => {
+      if (target != s.name || init == NONE) return .None
+      var value = strip(x.ast, init)
+      return match x.ast.node(value) {
+        .Class { .. } => .Some(value),
+        _ => .None,
+      }
+    },
+    _ => .None,
+  }
+}
+
+/// The library member a class is built on, through local base classes.
+fn classBase(x: &Apis, class: NodeId, depth: u32) -> Option<Api> {
+  if (depth == 0) return .None
+  return match x.ast.node(class) {
+    .Class { decorators, superClass, body, .. } => {
+      if (superClass == NONE || decorators.len > 0 || overrides(x, body)) return .None
+      return match localClass(x, superClass) {
+        .Some(base) => classBase(x, base, depth - 1),
+        .None => baseApi(x, superClass),
+      }
+    },
+    _ => .None,
+  }
+}
+
+fn newKind(x: &Apis, callee: NodeId) -> Kind {
+  var base = match localClass(x, callee) {
+    .Some(class) => classBase(x, class, MAX_ALIASES),
+    .None => apiOf(x, callee),
+  }
+  return match base {
+    .Some(api) => instanceKind(x, &api),
+    .None => .Unknown,
+  }
+}
+
+fn nameKind(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  var sym = x.scopes.symbol(id)
+  if (sym == NONE || !isSettled(x, sym, id)) return .Unknown
+  var s = x.scopes.info(sym)
+  if (s.decl == NONE) return .Unknown
+  return match x.ast.node(s.decl) {
+    .Declarator { target, init, .. } => target == s.name ? kindAt(x, init, depth, left) : .Unknown,
+    .Class { .. } => kindAt(x, s.decl, depth, left),
+    // `arguments` also has the function as its declaration.
+    .Func { name, .. } => name == s.name ? .Func : .Unknown,
+    _ => .Unknown,
+  }
+}
+
+/// Adds the `return` statements of a function body, without nested functions.
+fn collectReturns(x: &Apis, body: NodeId) -> Vec<NodeId> {
+  var found = Vec<NodeId>.new(x.alloc)
+  var stack = Vec<NodeId>.new(x.alloc)
+  push<NodeId>(&mut stack, body)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return found },
+    }
+    if (id == NONE) continue
+    match x.ast.node(id) {
+      .Func { .. } | .Class { .. } => {},
+      .Return { .. } => { push<NodeId>(&mut found, id) },
+      _ => { x.ast.children(id, &mut stack) },
+    }
+  }
+  return found
+}
+
+fn returnsValue(x: &Apis, func: NodeId) -> bool {
+  return match x.ast.node(func) {
+    .Func { body, .. } => {
+      if (body == NONE) return false
+      var returns = collectReturns(x, body)
+      for (var i = 0usize; i < returns.len(); i++) {
+        match x.ast.node(*returns.at(i)) {
+          .Return { arg } => { if (arg != NONE) return true },
+          _ => {},
+        }
+      }
+      return false
+    },
+    _ => false,
+  }
+}
+
+fn lastEnds(ast: &Ast, body: List) -> bool
+
+/// Control never continues after the statement.
+fn ends(ast: &Ast, id: NodeId) -> bool {
+  if (id == NONE) return false
+  return match ast.node(id) {
+    .Return { .. } | .Throw { .. } => true,
+    .Block { body } => lastEnds(ast, body),
+    .If { then, other, .. } => ends(ast, then) && ends(ast, other),
+    .Try { block, handler, finalizer, .. } => ends(ast, finalizer) || (ends(ast, block) && (handler == NONE || ends(ast, handler))),
+    _ => false,
+  }
+}
+
+fn lastEnds(ast: &Ast, body: List) -> bool {
+  return body.len > 0 && ends(ast, ast.item(body, body.len - 1))
+}
+
+/// Kind of what a call of the function literal `func` returns.
+fn returnKind(x: &Apis, func: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  return match x.ast.node(func) {
+    .Func { flags, body, .. } => {
+      if (body == NONE || (flags & (FN_ASYNC | FN_GENERATOR)) != 0) return .Unknown
+      if ((flags & FN_EXPR_BODY) != 0) return kindAt(x, body, depth, left)
+      if (!ends(x.ast, body)) return .Unknown
+      var returns = collectReturns(x, body)
+      var kind: Kind = .Unknown
+      for (var i = 0usize; i < returns.len(); i++) {
+        var arg = match x.ast.node(*returns.at(i)) {
+          .Return { arg } => arg,
+          _ => NONE,
+        }
+        var one = kindAt(x, arg, depth, left)
+        kind = i == 0 ? one : join(kind, one)
+        if (kind == .Unknown) return .Unknown
+      }
+      return kind
+    },
+    _ => .Unknown,
+  }
+}
+
+fn stageKind(x: &Apis, stage: NodeId, before: Kind, depth: u32, left: &mut Budget) -> Kind
+
+/// `Effect.fn` and its variants, which build functions returning effects.
+fn isFnApi(x: &Apis, api: &Api) -> bool {
+  return isApi(x, api, .Effect, "fn") || isApi(x, api, .Effect, "fnUntraced")
+}
+
+/// Kind of what the function built by `Effect.fn` returns, from the arguments
+/// after its name. The last of the functions after the body has the last word.
+fn fnResult(x: &Apis, args: List, depth: u32, left: &mut Budget) -> Kind {
+  if (args.len == 0 || hasSpread(x.ast, args)) return .Unknown
+  if (kindAt(x, x.ast.item(args, 0), depth, left) != .Func) return .Unknown
+  if (args.len == 1) return .Effect
+  var kind: Kind = .Effect
+  for (var i = 1u32; i < args.len; i++) kind = stageKind(x, x.ast.item(args, i), kind, depth, left)
+  return kind
+}
+
+fn isName(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(strip(ast, id)) {
+    .Str | .Template { .. } => true,
+    _ => false,
+  }
+}
+
+/// Kind of what calling the value of the call `id` returns: `Effect.fn(...)`,
+/// `Effect.fn("name")(...)`, and curried library functions such as `Match.when(p, f)`.
+fn builtFunctionResult(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  match x.ast.node(id) {
+    .Call { optional, callee, args, .. } => {
+      if (optional) return .Unknown
+      if let .Some(outer) = callOf(x, callee) {
+        if (!isFnApi(x, &outer.api) || outer.args.len != 1 || !isName(x.ast, x.ast.item(outer.args, 0))) return .Unknown
+        return fnResult(x, args, depth, left)
+      }
+    },
+    _ => { return .Unknown },
+  }
+  if let .Some(call) = callOf(x, id) {
+    if (isFnApi(x, &call.api)) return fnResult(x, call.args, depth, left)
+  }
+  return .Unknown
+}
+
+/// Kind of what calling `id` returns, when it is a function of this file.
+fn resultOf(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  if (depth == 0 || left.steps == 0) return .Unknown
+  left.steps--
+  var at = strip(x.ast, id)
+  match x.ast.node(at) {
+    .Func { .. } => { return returnKind(x, at, depth - 1, left) },
+    .Call { .. } => { return builtFunctionResult(x, at, depth - 1, left) },
+    .Ident => {},
+    _ => { return .Unknown },
+  }
+  var sym = x.scopes.symbol(at)
+  if (sym == NONE || !isSettled(x, sym, at)) return .Unknown
+  var s = x.scopes.info(sym)
+  if (s.decl == NONE) return .Unknown
+  return match x.ast.node(s.decl) {
+    .Declarator { target, init, .. } => target == s.name && init != NONE ? resultOf(x, init, depth - 1, left) : .Unknown,
+    .Func { name, .. } => name == s.name ? returnKind(x, s.decl, depth - 1, left) : .Unknown,
+    _ => .Unknown,
+  }
+}
+
+fn hasCount(bits: u32, count: u32) -> bool {
+  return count < 32 && ((bits >> count) & 1) == 1
+}
+
+/// More arguments than any data-last form takes.
+fn isBeyond(bits: u32, count: u32) -> bool {
+  return count >= 32 || (bits >> count) == 0
+}
+
+/// A value of this kind passes the module's own type test.
+fn isInstance(mod: Mod, kind: Kind) -> bool {
+  return match mod {
+    .Stream => kind == .Stream,
+    .Layer => kind == .Layer,
+    .Effect | .Console => isEffectKind(kind),
+    _ => false,
+  }
+}
+
+/// Kind of the value a pipeline has after `stage`, given what it was before.
+fn stageKind(x: &Apis, stage: NodeId, before: Kind, depth: u32, left: &mut Budget) -> Kind {
+  if let .Some(call) = callOf(x, stage) {
+    if (call.spread) return .Unknown
+    return match combinator(x, &call.api) {
+      // Were it recognised as a data-first call instead, applying it would throw.
+      .Some(c) => hasCount(c.dataLast, call.args.len) ? c.result : .Unknown,
+      .None => .Unknown,
+    }
+  }
+  if let .Some(api) = apiOf(x, stage) {
+    return match combinator(x, &api) {
+      .Some(c) => {
+        if (!hasCount(c.dataLast, 1)) return c.dual == .None ? c.result : .Unknown
+        return c.dual == .Predicate && c.test == .Self && isInstance(c.mod, before) ? c.result : .Unknown
+      },
+      .None => .Unknown,
+    }
+  }
+  return resultOf(x, stage, depth, left)
+}
+
+fn isArrayLiteral(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(strip(ast, id)) {
+    .Array { .. } => true,
+    _ => false,
+  }
+}
+
+/// A call of a `Predicate` dual with `args` is data-first for certain.
+fn isDataFirst(x: &Apis, c: &Combinator, args: List, depth: u32, left: &mut Budget) -> bool {
+  if (isBeyond(c.dataLast, args.len)) return true
+  if (args.len == 0) return false
+  var first = x.ast.item(args, 0)
+  if (c.test == .Iterable) return isArrayLiteral(x.ast, first)
+  if (c.test == .Option) return args.len >= 2 || kindAt(x, first, depth, left) == .Option
+  if (c.test == .Self || c.test == .NotName) return isInstance(c.mod, kindAt(x, first, depth, left))
+  if (args.len < 2) return false
+  var second = kindAt(x, x.ast.item(args, 1), depth, left)
+  if (c.test == .Callback) return second == .Func
+  if (c.test == .Other) return isEffectKind(second)
+  return c.test == .Both && second == .Stream && kindAt(x, first, depth, left) == .Stream
+}
+
+fn apiCallKind(x: &Apis, call: &ApiCall, depth: u32, left: &mut Budget) -> Kind {
+  if (call.spread) return .Unknown
+  if (isFnApi(x, &call.api)) return .Func
+  if (isApi(x, &call.api, .Context, "Service")) return call.args.len > 0 ? .Tag : .Unknown
+  var c = match combinator(x, &call.api) {
+    .Some(found) => found,
+    .None => { return .Unknown },
+  }
+  if (c.dual == .Predicate) return isDataFirst(x, c, call.args, depth, left) ? c.result : .Unknown
+  if (hasCount(c.dataLast, call.args.len)) return .Func
+  return isBeyond(c.dataLast, call.args.len) ? c.result : .Unknown
+}
+
+/// A `pipe` method applies its stages for certain only when the library made the
+/// object. The value before a stage may then be unknown.
+fn pipeKind(x: &Apis, p: &Pipe, depth: u32, left: &mut Budget) -> Kind {
+  if (p.spread) return .Unknown
+  var kind = kindAt(x, p.source, depth, left)
+  if (p.style == .Method && (kind == .Unknown || kind == .Func)) return .Unknown
+  for (var i = 0usize; i < p.stages.len(); i++) kind = stageKind(x, *p.stages.at(i), kind, depth, left)
+  return kind
+}
+
+/// The object of `schema.check(...)` and the other methods returning a new schema.
+/// Whether it is a schema is not checked.
+fn refinedSchema(x: &Apis, callee: NodeId) -> Option<NodeId> {
+  return match x.ast.node(strip(x.ast, callee)) {
+    .Member { optional, object, property } => {
+      if (optional || isInOptionalChain(x.ast, object)) return .None
+      return oneOf(x.ast.text(x.src, property), INHERITED[1..4]) ? .Some(object) : .None
+    },
+    _ => .None,
+  }
+}
+
+fn callKind(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  if let .Some(p) = pipeOf(x, id) { return pipeKind(x, &p, depth, left) }
+  if let .Some(call) = callOf(x, id) { return apiCallKind(x, &call, depth, left) }
+  return match x.ast.node(id) {
+    .Call { optional, callee, args, .. } => {
+      if (optional) return .Unknown
+      if let .Some(outer) = callOf(x, callee) {
+        // `Context.Service<A, B>()("id")`, `Effect.fn("name")(body)`
+        if (isApi(x, &outer.api, .Context, "Service") && outer.args.len == 0) return .Tag
+        if (isFnApi(x, &outer.api) && outer.args.len == 1 && isName(x.ast, x.ast.item(outer.args, 0))) return .Func
+        if (outer.spread) return .Unknown
+        return match combinator(x, &outer.api) {
+          .Some(c) => args.len == 1 && c.dual != .Predicate && hasCount(c.dataLast, outer.args.len) ? c.result : .Unknown,
+          .None => .Unknown,
+        }
+      }
+      if let .Some(object) = refinedSchema(x, callee) {
+        return kindAt(x, object, depth, left) == .Schema ? .Schema : .Unknown
+      }
+      return resultOf(x, callee, depth, left)
+    },
+    _ => .Unknown,
+  }
+}
+
+fn classValueKind(x: &Apis, class: NodeId) -> Kind {
+  return match classBase(x, class, MAX_ALIASES) {
+    .Some(api) => classKind(x, &api),
+    .None => .Unknown,
+  }
+}
+
+fn memberKind(x: &Apis, api: &Api) -> Kind {
+  if let .Some(_) = combinator(x, api) { return .Func }
+  return constantKind(api.mod, textAt(x.src, api.name))
+}
+
+fn kindAt(x: &Apis, id: NodeId, depth: u32, left: &mut Budget) -> Kind {
+  if (id == NONE || depth == 0 || left.steps == 0) return .Unknown
+  left.steps--
+  var at = strip(x.ast, id)
+  var next = depth - 1
+  if let .Some(api) = apiOf(x, at) { return memberKind(x, &api) }
+  return match x.ast.node(at) {
+    .Ident => nameKind(x, at, next, left),
+    .Func { .. } => .Func,
+    .Class { .. } => classValueKind(x, at),
+    .Call { .. } => callKind(x, at, next, left),
+    .New { callee, .. } => newKind(x, callee),
+    .Cond { then, other, .. } => {
+      var kind = kindAt(x, then, next, left)
+      return kind == .Unknown ? .Unknown : join(kind, kindAt(x, other, next, left))
+    },
+    .Seq { exprs } => exprs.len > 0 ? kindAt(x, x.ast.item(exprs, exprs.len - 1), next, left) : .Unknown,
+    _ => .Unknown,
+  }
+}
+
+/// Proven kind of a value, by provenance through constant bindings, known
+/// constructors, and local functions whose every return is proven. Types are
+/// not proof. `Func` is any value known to be a function.
+pub fn kindOf(x: &Apis, id: NodeId) -> Kind {
+  var left: Budget = { MAX_STEPS }
+  return kindAt(x, id, MAX_DEPTH, &mut left)
+}
+
+/// Effect, Exit or Tag: `yield* id` equals `yield id`.
+pub fn isYieldable(x: &Apis, id: NodeId) -> bool {
+  return isEffectKind(kindOf(x, id))
+}
+
+// ---- harmless and closed expressions
+const GLOBALS: [20]str = {
+  "undefined", "NaN", "Infinity", "Array", "BigInt", "Boolean", "Date", "Error", "JSON", "Map", "Math", "Number", "Object", "Promise", "RegExp", "Set", "String", "Symbol", "TypeError", "Uint8Array"
+}
+
+/// Reading the variable cannot throw.
+fn isReadable(x: &Apis, id: NodeId) -> bool {
+  var sym = x.scopes.symbol(id)
+  if (sym == NONE || x.scopes.dynamic) return false
+  if (x.scopes.info(sym).kind == .Unresolved) return oneOf(x.ast.text(x.src, id), GLOBALS[..])
+  return isInitialized(x.ast, x.scopes, sym, id)
+}
+
+/// `this` can be read: not in a derived constructor, where `super()` comes first.
+fn hasThis(x: &Apis, id: NodeId) -> bool {
+  var at = x.scopes.parent(id)
+  while (at != NONE) {
+    match x.ast.node(at) {
+      .ClassMember { kind, .. } => { return kind != .Constructor },
+      _ => {},
+    }
+    at = x.scopes.parent(at)
+  }
+  return true
+}
+
+/// Rule H of the soundness notes: evaluating `id` cannot run unknown code,
+/// throw or have side effects. Property reads count as harmless, and so do
+/// the conversions made by operators and templates.
+pub fn isHarmless(x: &Apis, id: NodeId) -> bool {
+  if (id == NONE) return false
+  var stack = Vec<NodeId>.new(x.alloc)
+  push<NodeId>(&mut stack, id)
+  while (true) {
+    var at = match stack.pop() {
+      .Some(top) => top,
+      .None => { return true },
+    }
+    if (at == NONE) continue
+    match x.ast.node(at) {
+      .Str | .Num | .BigInt | .Regex | .True | .False | .Null | .NewTarget | .ImportMeta | .Func { .. } => {},
+      .Name | .PrivateName | .Quasi | .Erase { .. } => {},
+      .Ident => { if (!isReadable(x, at)) return false },
+      .This => { if (!hasThis(x, at)) return false },
+      .Unary { op, .. } => {
+        if (op == .Delete) return false
+        x.ast.children(at, &mut stack)
+      },
+      .Binary { op, .. } => {
+        // These throw when the right side is not an object or a class.
+        if (op == .In || op == .InstanceOf) return false
+        x.ast.children(at, &mut stack)
+      },
+      .Paren { .. } | .Template { .. } | .Array { .. } | .Object { .. } | .Property { .. } | .Cond { .. } | .Member { .. } | .Index { .. } | .Seq { .. } | .TsAs { .. } | .TsAssert { .. } => { x.ast.children(at, &mut stack) },
+      _ => { return false },
+    }
+  }
+  return true
+}
+
+/// Modules whose functions build values that hold no state of their own.
+fn isStateless(mod: Mod) -> bool {
+  return mod == .Effect || mod == .Exit || mod == .Option || mod == .Result
+}
+
+fn isClosedAt(x: &Apis, id: NodeId, depth: u32) -> bool
+
+fn isPrimitive(ast: &Ast, id: NodeId) -> bool {
+  return match ast.node(id) {
+    .Str | .Num | .BigInt | .True | .False | .Null => true,
+    .Template { exprs, .. } => exprs.len == 0,
+    .Unary { op, arg } => op == .Neg && match ast.node(arg) { .Num | .BigInt => true, _ => false },
+    _ => false,
+  }
+}
+
+/// Every import but the library's can be reassigned by the module exporting it.
+fn isClosedName(x: &Apis, id: NodeId) -> bool {
+  var sym = x.scopes.symbol(id)
+  if (sym == NONE || x.scopes.dynamic) return false
+  var s = x.scopes.info(sym)
+  if (s.kind == .Unresolved) {
+    return s.writes == 0 && oneOf(x.ast.text(x.src, id), GLOBALS[0..3])
+  }
+  if (!isConstant(x.scopes, sym) || !isModuleLevel(x.scopes, sym)) return false
+  return s.kind == .Func || s.kind == .Var || s.kind == .Let || s.kind == .Const
+}
+
+fn isClosedFunc(x: &Apis, id: NodeId) -> bool {
+  var facts: FuncFacts = factsOf(x.ast, x.scopes, id)
+  if (x.scopes.dynamic || facts.usesThis || facts.usesArguments || facts.usesSuper || facts.usesNewTarget || facts.usesPrivateName) return false
+  var taken = captures(x.alloc, x.ast, x.scopes, id)
+  return taken.len() == 0
+}
+
+/// Without `g` and `y` a regular expression has no state.
+fn isStatelessRegex(text: str) -> bool {
+  for (var i = text.len; i-- > 0;) {
+    if (text[i] == '/') return true
+    if (text[i] == 'g' || text[i] == 'y') return false
+  }
+  return false
+}
+
+/// A function of the library that only builds a value from its arguments.
+fn isPureBuilder(x: &Apis, api: &Api) -> bool {
+  if (!isStateless(api.mod)) return false
+  return match combinator(x, api) {
+    .Some(c) => c.allocOnly,
+    .None => false,
+  }
+}
+
+fn isClosedCall(x: &Apis, id: NodeId, depth: u32) -> bool {
+  if let .Some(call) = callOf(x, id) {
+    if (call.spread || !isPureBuilder(x, &call.api)) return false
+    for (var i = 0u32; i < call.args.len; i++) {
+      if (!isClosedAt(x, x.ast.item(call.args, i), depth)) return false
+    }
+    return true
+  }
+  return false
+}
+
+/// Applying a stage runs it, so a function of the file does not qualify.
+fn isClosedPipe(x: &Apis, p: &Pipe, depth: u32) -> bool {
+  var kind = kindOf(x, p.source)
+  if (p.spread || (!isEffectKind(kind) && kind != .Option && kind != .Result)) return false
+  for (var i = 0usize; i < p.stages.len(); i++) {
+    var stage = *p.stages.at(i)
+    var closed = match apiOf(x, stage) {
+      .Some(api) => isPureBuilder(x, &api),
+      .None => isClosedCall(x, strip(x.ast, stage), depth),
+    }
+    if (!closed) return false
+  }
+  return isClosedAt(x, p.source, depth)
+}
+
+/// Object and array literals are not closed: each evaluation makes a new one.
+fn isClosedAt(x: &Apis, id: NodeId, depth: u32) -> bool {
+  if (id == NONE || depth == 0) return false
+  var at = strip(x.ast, id)
+  if let .Some(api) = apiOf(x, at) { return api.mod != .Other }
+  if (isPrimitive(x.ast, at)) return true
+  if let .Some(p) = pipeOf(x, at) { return isClosedPipe(x, &p, depth - 1) }
+  return match x.ast.node(at) {
+    .Regex => isStatelessRegex(x.ast.text(x.src, at)),
+    .Ident => isClosedName(x, at),
+    .Func { .. } => isClosedFunc(x, at),
+    .Call { .. } => isClosedCall(x, at, depth - 1),
+    _ => false,
+  }
+}
+
+/// The value never changes and can be computed anywhere: literals, constant
+/// module-level bindings, library members, and effects, options and results
+/// built from those by the library. Imports from other packages and files are not closed: their bindings
+/// are live, and one file cannot show that nobody reassigns them.
+pub fn isClosed(x: &Apis, id: NodeId) -> bool {
+  return isClosedAt(x, id, MAX_DEPTH)
+}
+
+static if (Build.isTest) {
+  const PRELUDE: str<'static> = "import { Context, Data, Effect, Layer, Option as O, Schema, Stream, pipe } from 'effect'\n" "import * as Fx from 'effect/Effect'\n" "import * as All from 'effect'\n" "import { HttpClient } from 'effect/http'\n" "import { other } from './other'\n" "const { map, sync: later } = Effect; let { flatMap } = Effect; flatMap = 1\n" "class Tag extends Context.Service<Tag, {}>()('Tag') {}\n" "class Err extends Data.TaggedError('Err')<{}> {}\n" "class Sub extends Err {}\n" "class Odd extends Err { constructor() { super(); return other } }\n" "class User extends Schema.Class<User>('User')({}) {}\n" "const one = Effect.succeed(1), text = 'a'; let mutable = one; mutable = 2\n" "const typed: Effect.Effect<number> = other\n" "const pick = (b) => { if (b) return one; else return Effect.never }\n" "function open(b) { if (b) return one }\n" "const named = Effect.fn('named')(function*() {}, O.some)\n" "const plain = Effect.fnUntraced(function*() {})\n" "probe("
+
+  struct Case {
+    code: str<'static>,
+    /// Kind, then `h` for harmless and `c` for closed.
+    expected: str<'static>,
+  }
+
+  const CASES: []const Case = {
+    // Every way to name a member.
+    { "Effect.sync(f)", "Effect" },
+    { "Fx['try']({})", "Effect" },
+    { "All.Effect.void", "Exit hc" },
+    { "later(f)", "Effect" },
+    { "flatMap(one, f)", "Unknown" },
+    { "Effect?.sync(f)", "Unknown" },
+    { "HttpClient.get('/')", "Unknown" },
+    // Bindings and functions of the file. Types prove nothing.
+    { "one", "Exit hc" },
+    { "mutable", "Unknown h" },
+    { "typed", "Unknown hc" },
+    { "pick(1)", "Effect" },
+    { "open(1)", "Unknown" },
+    { "named()", "Option" },
+    { "plain()", "Effect" },
+    { "b ? one : Effect.never", "Effect" },
+    // Classes and their instances.
+    { "Tag", "Tag h" },
+    { "User", "Schema h" },
+    { "new Sub()", "Effect" },
+    { "new Odd()", "Unknown" },
+    // Data-first, data-last and curried calls.
+    { "Effect.map(f)", "Func" },
+    { "map(other, f)", "Effect" },
+    { "Effect.provide(other, other)", "Unknown" },
+    { "Effect.provide(one, other)", "Effect" },
+    { "Effect.forEach(other, (x) => one)", "Effect" },
+    { "Effect.forEach(other, f)", "Unknown" },
+    { "Layer.succeed(Tag)({})", "Layer" },
+    { "Effect.map(...f)", "Unknown" },
+    // Pipelines. Another object's `pipe` need not apply its arguments.
+    { "one.pipe(map(f), O.some)", "Option" },
+    { "one.pipe(f, map(f))", "Effect" },
+    { "pipe(other, map(f))", "Effect" },
+    { "other.pipe(map(f))", "Unknown" },
+    { "Stream.make(1).pipe(Stream.runCollect)", "Effect" },
+    // Harmless and closed.
+    { "{ a: [other.b, `${text}`], c: () => f() }", "Unknown h" },
+    { "[...other]", "Unknown" },
+    { "'a' in other", "Unknown" },
+    { "missing", "Unknown" },
+    { "other", "Unknown h" },
+    { "Schema.Struct({ a: Schema.String })", "Schema" },
+    { "Schema.String.check(Schema.isMinLength(1))", "Schema" },
+    { "one.pipe(map(pick), Effect.asVoid)", "Effect c" },
+    { "one.pipe(map(pick), pick)", "Effect" },
+    { "one.pipe(Effect.runSync)", "Unknown" },
+    { "Effect.succeed(text)", "Exit c" },
+    { "Effect.succeed({})", "Exit" },
+    { "Effect.withSpan(one, 'a')", "Effect" },
+    { "Effect.succeed(Date.now())", "Exit" },
+  }
+
+  fn kindName(kind: Kind) -> str<'static> {
+    return match kind {
+      .Unknown => "Unknown",
+      .Effect => "Effect",
+      .Exit => "Exit",
+      .Tag => "Tag",
+      .Option => "Option",
+      .Result => "Result",
+      .Schema => "Schema",
+      .Layer => "Layer",
+      .Stream => "Stream",
+      .Matcher => "Matcher",
+      .Func => "Func",
+    }
+  }
+
+  /// The argument of `probe(...)`, the last statement.
+  fn probed(ast: &Ast) -> NodeId {
+    if let .Program { body } = ast.node(ast.root) {
+      if let .ExprStmt { expr, .. } = ast.node(ast.item(body, body.len - 1)) {
+        if let .Call { args, .. } = ast.node(expr) { return ast.item(args, 0) }
+      }
+    }
+    return NONE
+  }
+
+  test "sema.api proves kinds, harmless and closed expressions" {
+    for (var i = 0usize; i < CASES.len; i++) {
+      var a = testAlloc()
+      var source = ByteBuf.new(a)
+      put(&mut source, PRELUDE)
+      put(&mut source, CASES[i].code)
+      put(&mut source, ")")
+      var ast = expectOk(parse(a, source.asStr(), .Ts))
+      var scopes = analyze(a, &ast, source.asStr())
+      var x = build(a, source.asStr(), &ast, &scopes)
+      var id = probed(&ast)
+      var out = ByteBuf.new(a)
+      put(&mut out, kindName(kindOf(&x, id)))
+      var harmless = isHarmless(&x, id)
+      var closed = isClosed(&x, id)
+      if (harmless || closed) put(&mut out, " ")
+      if (harmless) put(&mut out, "h")
+      if (closed) put(&mut out, "c")
+      expectStrEq(out.asStr(), CASES[i].expected, CASES[i].code)
+    }
+  }
+}

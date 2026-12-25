@@ -1,0 +1,646 @@
+//! Writes a planned body as a step function:
+//!
+//! ```js
+//! function load$1(v) {
+//!   for (;;) switch (this.pc) {
+//!     case 1:
+//!       this.pc = 2;
+//!       return find(this.s0);
+//!     case 2: {
+//!       const user = v;
+//!       ...
+//! ```
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import base.util { push, put }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import passes.gen.frame_expr { core }
+import passes.gen.frame_ir { Body, CellId, Code, LabelId, Part, RegionId }
+import passes.gen.frame_plan { Plan }
+import passes.gen.frame_stmt { boundNames }
+import sema.scope { SymbolId, contains }
+import syntax.ast { NONE, NodeId, VarKind }
+
+/// Slots of the larger frame class. Values beyond that share an array in the last.
+const MAX_SLOTS: u32 = 12
+const SMALL_FRAME: u32 = 4
+
+/// How the initial values are passed.
+pub struct Layout {
+  /// Number of slots they take.
+  pub slots: u32,
+  /// They are one array in the first slot.
+  pub packed: bool,
+}
+
+pub owned struct Writer<'a, 'b> {
+  b: &'b Body<'a>,
+  plan: &'b Plan,
+  layout: Layout,
+  pub out: Frag,
+  value: ByteBuf, // name of the step's argument
+  receiver: ByteBuf, // name of the variable with the user's `this`
+  label: ByteBuf, // name of the loop around the switch
+  segment: u32,
+  /// Regions around the current op, and for each whether its braces are open.
+  regions: Vec<RegionId>,
+  opened: Vec<bool>,
+  depth: u32,
+}
+
+/// Declared by a function inside the generator.
+fn isNested(b: &Body, symbol: SymbolId) -> bool {
+  if (symbol == NONE) return false
+  var scope = b.scopes.info(symbol).scope
+  if (scope == NONE) return false
+  var func = b.scopes.scopes.at(scope).func
+  return func != b.func && contains(b.scopes, b.func, func)
+}
+
+/// No code outside of nested functions uses `name`.
+fn isFree(b: &Body, name: str) -> bool {
+  var stack = Vec<NodeId>.new(b.alloc)
+  b.ast.children(b.func, &mut stack)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return true },
+    }
+    if (id == NONE) continue
+    match b.ast.node(id) {
+      .Ident => { if (b.text(id) == name && !isNested(b, b.scopes.symbol(id))) return false },
+      .Labeled { label, .. } => { if (b.text(label) == name) return false },
+      _ => {},
+    }
+    b.ast.children(id, &mut stack)
+  }
+  return true
+}
+
+fn nameFor(cx: &mut Cx, b: &Body, name: str) -> ByteBuf {
+  if (!isFree(b, name)) return cx.fresh(name)
+  var out = ByteBuf.new(b.alloc)
+  put(&mut out, name)
+  return out
+}
+
+fn needsSemicolon(b: &Body, id: NodeId) -> bool {
+  var text = b.text(id)
+  if (text.len == 0 || text[text.len - 1] == ';') return false
+  return match b.ast.node(id) {
+    .ExprStmt { .. } | .Throw { .. } | .DoWhile { .. } | .VarDecl { .. } | .Debugger => true,
+    .If { then, other, .. } => needsSemicolon(b, other == NONE ? then : other),
+    .For { body, .. } => needsSemicolon(b, body),
+    .ForIn { body, .. } => needsSemicolon(b, body),
+    .ForOf { body, .. } => needsSemicolon(b, body),
+    .While { body, .. } => needsSemicolon(b, body),
+    .Labeled { body, .. } => needsSemicolon(b, body),
+    _ => false,
+  }
+}
+
+/// JavaScript names a function after the variable `name` it is assigned to. Returns
+/// that function, or NONE if the value is something else.
+fn namedAfter(b: &Body, name: NodeId) -> NodeId {
+  var value = match b.ast.node(b.scopes.parent(name)) {
+    .Declarator { target, init, .. } => target == name ? init : NONE,
+    .Assign { target, value, .. } => target == name ? value : NONE,
+    .Default { target, init } => target == name ? init : NONE,
+    _ => NONE,
+  }
+  if (value == NONE) return NONE
+  var isAnonymous = match b.ast.node(core(b, value)) {
+    .Func { name: own, .. } => own == NONE,
+    .Class { name: own, .. } => own == NONE,
+    _ => false,
+  }
+  return isAnonymous ? value : NONE
+}
+
+/// `id` is called as a function. In its slot it would look like a method.
+fn isCalled(b: &Body, id: NodeId) -> bool {
+  var child = id
+  while (child != NONE) {
+    var up = b.scopes.parent(child)
+    match b.ast.node(up) {
+      .Paren { .. } | .TsAs { .. } | .TsAssert { .. } => {},
+      .Call { callee, .. } => { return callee == child },
+      .TaggedTemplate { tag, .. } => { return tag == child },
+      _ => { return false },
+    }
+    child = up
+  }
+  return false
+}
+
+fn isSpace(c: u8) -> bool {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+impl<'a, 'b> Writer<'a, 'b> {
+  pub fn new(cx: &mut Cx<'a>, b: &'b Body<'a>, plan: &'b Plan, layout: Layout) -> Writer<'a, 'b> {
+    return Writer<'a, 'b> {
+      .b = b,
+      .plan = plan,
+      .layout = layout,
+      .out = cx.frag(),
+      .value = nameFor(cx, b, "v"),
+      .receiver = nameFor(cx, b, "self"),
+      .label = nameFor(cx, b, "step"),
+      .segment = 0,
+      .regions = Vec<RegionId>.new(b.alloc),
+      .opened = Vec<bool>.new(b.alloc),
+      .depth = 1,
+    }
+  }
+
+  // ---- values
+  /// Slots the frame needs in total.
+  pub fn slotsNeeded(self: &Self) -> u32 {
+    return self.layout.slots + self.plan.slotCount
+  }
+
+  fn slotText(self: &Self, out: &mut Frag, slot: u32) {
+    var number = self.layout.slots + slot
+    if (self.slotsNeeded() <= MAX_SLOTS || number < MAX_SLOTS - 1) {
+      out.str("this.s")
+      out.num(number)
+      return
+    }
+    out.str("this.s")
+    out.num(MAX_SLOTS - 1)
+    out.str("[")
+    out.num(number - (MAX_SLOTS - 1))
+    out.str("]")
+  }
+
+  fn paramText(self: &Self, out: &mut Frag, param: u32) {
+    if (!self.layout.packed) {
+      out.str("this.s")
+      out.num(param)
+      return
+    }
+    out.str("this.s0[")
+    out.num(param)
+    out.str("]")
+  }
+
+  /// Where a cell is kept between segments.
+  fn homeText(self: &Self, out: &mut Frag, cell: CellId) {
+    var param = self.b.cells.at(cell).param
+    if (param != NONE) self.paramText(out, param)
+    else self.slotText(out, *self.plan.slots.at(cell))
+  }
+
+  fn nameText(self: &Self, out: &mut Frag, cell: CellId) {
+    if (cell == self.b.self) {
+      out.str(self.receiver.asStr())
+      return
+    }
+    out.str(self.b.text(self.b.scopes.info(self.b.cells.at(cell).symbol).name))
+  }
+
+  fn jumpText(self: &Self, out: &mut Frag, label: LabelId, far: bool) {
+    out.str("this.pc = ")
+    out.num(*self.plan.labelSegments.at(label) + 1)
+    out.str(far ? "; continue " : "; continue")
+    if (far) out.str(self.label.asStr())
+    out.str(";")
+  }
+
+  fn partText(self: &Self, out: &mut Frag, part: Part) {
+    match part {
+      .Text(s) => { out.str(s) },
+      .Expr { id, min } => { out.expr(id, min) },
+      .Node(id) => { out.node(id) },
+      .Inner(id) => { self.innerText(out, id) },
+      .Cell(cell) => { self.homeText(out, cell) },
+      .Param(param) => { self.paramText(out, param) },
+      .Rest(param) => {
+        out.str("this.s0.slice(")
+        out.num(param)
+        out.str(")")
+      },
+      .Value => { out.str(self.value.asStr()) },
+      .Jump { label, far } => { self.jumpText(out, label, far) },
+    }
+  }
+
+  /// The original value of a node that itself prints as a saved copy.
+  fn innerText(self: &Self, out: &mut Frag, id: NodeId) {
+    match self.b.ast.node(id) {
+      .Ident => {
+        var cell = self.b.lookup(self.b.scopes.symbol(id))
+        if (cell != NONE && *self.plan.homes.at(cell) == .Slot) self.homeText(out, cell)
+        else out.inner(id)
+      },
+      .This => { self.thisText(out) },
+      _ => { out.inner(id) },
+    }
+  }
+
+  fn thisText(self: &Self, out: &mut Frag) {
+    if (self.b.self == NONE) out.str("void 0")
+    else self.nameText(out, self.b.self)
+  }
+
+  fn codeText(self: &Self, out: &mut Frag, code: Code) {
+    for (var i = 0u32; i < code.len; i++) self.partText(out, *self.b.parts.at(code.start + i))
+  }
+
+  fn code(self: &mut Self, code: Code) {
+    var out = Frag.new(self.b.alloc)
+    self.codeText(&mut out, code)
+    self.out.append(&out)
+  }
+
+  fn home(self: &mut Self, cell: CellId) {
+    var out = Frag.new(self.b.alloc)
+    self.homeText(&mut out, cell)
+    self.out.append(&out)
+  }
+
+  fn name(self: &mut Self, cell: CellId) {
+    var out = Frag.new(self.b.alloc)
+    self.nameText(&mut out, cell)
+    self.out.append(&out)
+  }
+
+  // ---- lines and blocks
+  fn newline(self: &mut Self) {
+    self.out.str("\n")
+    for (var i = 0u32; i < self.depth; i++) self.out.str("  ")
+  }
+
+  /// Starts a line inside the regions around the current op.
+  fn line(self: &mut Self) {
+    for (var i = 0usize; i < self.regions.len(); i++) {
+      if (*self.opened.at(i)) continue
+      self.opened.asMutSlice()[i] = true
+      var region = *self.regions.at(i)
+      self.openBraces(region)
+    }
+    self.newline()
+  }
+
+  fn hasBraces(self: &Self, region: RegionId) -> bool {
+    if (self.b.regions.at(region).kind == .LoopBody) return true
+    if (region == 0 && self.plan.segmentCount() == 1) return false
+    return self.plan.hasNames(self.segment, region)
+  }
+
+  fn openBraces(self: &mut Self, region: RegionId) {
+    if (self.hasBraces(region)) {
+      if (region == 0) {
+        self.out.str(" {")
+      } else {
+        self.newline()
+        self.out.str(self.b.regions.at(region).kind == .LoopBody ? "try {" : "{")
+        self.depth++
+      }
+    }
+    for (var i = 0usize; i < self.plan.reloads.len(); i++) {
+      var reload = *self.plan.reloads.at(i)
+      if (reload.segment != self.segment || self.b.cells.at(reload.cell).region != region) continue
+      self.newline()
+      self.out.str("const ")
+      self.name(reload.cell)
+      self.out.str(" = ")
+      self.home(reload.cell)
+      self.out.str(";")
+    }
+  }
+
+  fn closeBraces(self: &mut Self, region: RegionId) {
+    if (!self.hasBraces(region)) return
+    self.depth--
+    self.newline()
+    self.out.str("}")
+    var info = *self.b.regions.at(region)
+    if (info.kind == .LoopBody) {
+      self.out.str(" catch (e) {")
+      self.depth++
+      self.newline()
+      self.out.str("throw ")
+      self.home(info.cell)
+      self.out.str(".abort(e);")
+      self.depth--
+      self.newline()
+      self.out.str("}")
+    }
+    if (region == 0) self.depth++
+  }
+
+  fn enter(self: &mut Self, region: RegionId) {
+    push<RegionId>(&mut self.regions, region)
+    push<bool>(&mut self.opened, false)
+  }
+
+  fn leave(self: &mut Self) {
+    var last = self.regions.len() - 1
+    var region = *self.regions.at(last)
+    if (*self.opened.at(last)) self.closeBraces(region)
+    self.regions.truncate(last)
+    self.opened.truncate(last)
+  }
+
+  fn openSegment(self: &mut Self, segment: u32) {
+    self.segment = segment
+    self.depth = 2
+    self.newline()
+    self.out.str("case ")
+    self.out.num(segment + 1)
+    self.out.str(":")
+    self.depth = 3
+  }
+
+  fn closeSegment(self: &mut Self) {
+    for (var i = self.regions.len(); i > 0; i--) {
+      var region = *self.regions.at(i - 1)
+      if (*self.opened.at(i - 1)) self.closeBraces(region)
+      self.opened.asMutSlice()[i - 1] = false
+    }
+  }
+
+  // ---- ops
+  fn storeCell(self: &mut Self, cell: CellId) {
+    self.newline()
+    self.home(cell)
+    self.out.str(" = ")
+    self.name(cell)
+    self.out.str(";")
+  }
+
+  /// Keeps the names of a declaration for later segments.
+  fn storeNames(self: &mut Self, names: &Vec<NodeId>) {
+    for (var i = 0usize; i < names.len(); i++) {
+      var cell = self.b.lookup(self.b.scopes.symbol(*names.at(i)))
+      if (cell != NONE && *self.plan.homes.at(cell) == .Constant) self.storeCell(cell)
+    }
+  }
+
+  fn declaration(self: &mut Self, kind: VarKind, target: NodeId, init: Code) {
+    var names = Vec<NodeId>.new(self.b.alloc)
+    boundNames(self.b, target, &mut names)
+    var inSlots = 0usize
+    for (var i = 0usize; i < names.len(); i++) {
+      var cell = self.b.lookup(self.b.scopes.symbol(*names.at(i)))
+      if (cell != NONE && *self.plan.homes.at(cell) == .Slot) inSlots++
+    }
+    self.line()
+    if (inSlots > 0) {
+      if (inSlots < names.len()) self.declareOthers(&names)
+      self.assignment(target, init)
+    } else {
+      self.out.str(kind == .Const ? "const " : "let ")
+      self.out.node(target)
+      if (init.len > 0) self.out.str(" = ")
+      self.code(init)
+      self.out.str(";")
+    }
+    self.storeNames(&names)
+  }
+
+  /// A pattern that fills both slots and variables assigns to all of them.
+  fn declareOthers(self: &mut Self, names: &Vec<NodeId>) {
+    self.out.str("let ")
+    var count = 0u32
+    for (var i = 0usize; i < names.len(); i++) {
+      var id = *names.at(i)
+      if (*self.plan.homes.at(self.b.lookup(self.b.scopes.symbol(id))) == .Slot) continue
+      if (count > 0) self.out.str(", ")
+      self.out.str(self.b.text(id))
+      count++
+    }
+    self.out.str(";")
+    self.newline()
+  }
+
+  fn assignment(self: &mut Self, target: NodeId, init: Code) {
+    if let .Ident = self.b.ast.node(target) {
+      self.out.node(target)
+      self.out.str(" = ")
+      if (init.len == 0) {
+        self.out.str("void 0;")
+      } else {
+        self.code(init)
+        self.out.str(";")
+      }
+      return
+    }
+    self.out.str("(")
+    self.out.node(target)
+    self.out.str(" = ")
+    self.code(init)
+    self.out.str(");")
+  }
+
+  fn statement(self: &mut Self, id: NodeId) {
+    self.line()
+    self.out.node(id)
+    if (needsSemicolon(self.b, id)) self.out.str(";")
+    var name = match self.b.ast.node(id) {
+      .Func { name, .. } => name,
+      .Class { name, .. } => name,
+      _ => NONE,
+    }
+    if (name == NONE) return
+    var cell = self.b.lookup(self.b.scopes.symbol(name))
+    if (cell != NONE && *self.plan.homes.at(cell) != .Name) self.storeCell(cell)
+  }
+
+  fn receive(self: &mut Self, code: Code) {
+    if (self.b.self == NONE) return
+    self.line()
+    self.out.str("const ")
+    self.name(self.b.self)
+    self.out.str(" = ")
+    self.code(code)
+    self.out.str(";")
+    if (*self.plan.homes.at(self.b.self) == .Constant) self.storeCell(self.b.self)
+  }
+
+  fn comment(self: &mut Self, start: u32, end: u32) {
+    var first = start
+    var last = end
+    while (first < last && isSpace(self.b.src[first])) first++
+    while (last > first && isSpace(self.b.src[last - 1])) last--
+    self.line()
+    self.out.source(first, last)
+  }
+
+  fn jumpOp(self: &mut Self, label: LabelId) {
+    var out = Frag.new(self.b.alloc)
+    self.jumpText(&mut out, label, false)
+    self.out.append(&out)
+  }
+
+  fn op(self: &mut Self, index: usize) {
+    match *self.b.ops.at(index) {
+      .Nop | .Label(_) => {},
+      .Goto(label) => {
+        self.line()
+        self.jumpOp(label)
+      },
+      .Branch { test, label } => {
+        self.line()
+        self.out.str("if (")
+        self.code(test)
+        self.out.str(") { ")
+        self.jumpOp(label)
+        self.out.str(" }")
+      },
+      .Suspend { operand, label } => {
+        self.line()
+        self.out.str("this.pc = ")
+        self.out.num(*self.plan.labelSegments.at(label) + 1)
+        self.out.str(";")
+        self.newline()
+        self.out.str("return ")
+        self.code(operand)
+        self.out.str(";")
+      },
+      .Statement(id) => { self.statement(id) },
+      .Declare { kind, target, init } => { self.declaration(kind, target, init) },
+      .Receive(code) => { self.receive(code) },
+      .Run(code) => {
+        self.line()
+        self.code(code)
+        self.out.str(";")
+      },
+      .Exit(code) => {
+        self.line()
+        self.code(code)
+      },
+      .Open(region) => { self.enter(region) },
+      .Close(_) => { self.leave() },
+      .Comment { start, end } => { self.comment(start, end) },
+    }
+  }
+
+  // ---- the function
+  /// Some kept statement leaves a loop of its own for another segment.
+  fn hasFarJump(self: &Self) -> bool {
+    for (var i = 0usize; i < self.b.parts.len(); i++) {
+      if let .Jump { far, .. } = *self.b.parts.at(i) { if (far) return true }
+    }
+    return false
+  }
+
+  fn hasJump(self: &Self) -> bool {
+    for (var i = 0usize; i < self.b.ops.len(); i++) {
+      match *self.b.ops.at(i) {
+        .Goto(_) | .Branch { .. } => { return true },
+        _ => {},
+      }
+    }
+    for (var i = 0usize; i < self.b.parts.len(); i++) {
+      if let .Jump { .. } = *self.b.parts.at(i) { return true }
+    }
+    return false
+  }
+
+  fn openSpill(self: &mut Self) {
+    if (self.slotsNeeded() <= MAX_SLOTS) return
+    self.out.str("\n")
+    self.out.str("  if (this.pc === 1) this.s")
+    self.out.num(MAX_SLOTS - 1)
+    self.out.str(" = [];")
+  }
+
+  /// Writes `function name(v) { ... }`.
+  pub fn function(self: &mut Self, name: str) {
+    self.out.str("function ")
+    self.out.str(name)
+    self.out.str("(")
+    self.out.str(self.value.asStr())
+    self.out.str(") {")
+    self.openSpill()
+    var isSplit = self.plan.segmentCount() > 1
+    if (isSplit) {
+      self.newline()
+      if (self.hasFarJump()) {
+        self.out.str(self.label.asStr())
+        self.out.str(": ")
+      }
+      self.out.str(self.hasJump() ? "for (;;) switch (this.pc) {" : "switch (this.pc) {")
+      self.openSegment(0)
+    }
+    for (var i = 0usize; i < self.b.ops.len(); i++) {
+      var segment = *self.plan.segments.at(i)
+      if (segment != self.segment) {
+        self.closeSegment()
+        self.openSegment(segment)
+      }
+      self.op(i)
+    }
+    if (isSplit) self.out.str("\n  }")
+    self.out.str("\n}")
+  }
+
+  // ---- original nodes with a new text
+  fn rewriteNodes(self: &Self, cx: &mut Cx) {
+    for (var i = 0usize; i < self.b.rewrites.len(); i++) {
+      var rewrite = *self.b.rewrites.at(i)
+      var out = Frag.new(self.b.alloc)
+      var isSlot = rewrite.code.len == 1 && Type.isVariant(self.b.parts.at(rewrite.code.start), .Cell)
+      var isFunction = isSlot && isCalled(self.b, rewrite.node)
+      if (isFunction) out.str("(0, ")
+      self.codeText(&mut out, rewrite.code)
+      if (isFunction) out.str(")")
+      _ = cx.rw.replace(rewrite.node, rewrite.prec, out)
+    }
+  }
+
+  /// A function keeps its name although it is assigned to a slot.
+  fn keepName(self: &Self, cx: &mut Cx, target: NodeId) {
+    var value = namedAfter(self.b, target)
+    if (value == NONE) return
+    var out = Frag.new(self.b.alloc)
+    // Bun turns `{ x: f }.x` into plain `f`, without a name, but not this.
+    out.str("{ [\"")
+    out.str(self.b.text(target))
+    out.str("\"]: ")
+    out.inner(value)
+    out.str(" }.")
+    out.str(self.b.text(target))
+    _ = cx.rw.replace(value, .Member, out)
+  }
+
+  fn rewriteNames(self: &Self, cx: &mut Cx) {
+    for (var i = 0usize; i < self.plan.refs.len(); i++) {
+      var ref = *self.plan.refs.at(i)
+      if (ref.node == NONE) continue
+      var out = Frag.new(self.b.alloc)
+      if (ref.cell == self.b.self) {
+        self.nameText(&mut out, ref.cell)
+      } else {
+        // Nested functions, and the declaration of a function, use the name.
+        if (*self.plan.homes.at(ref.cell) != .Slot || ref.isDeferred) continue
+        if (ref.isBinding && self.b.cells.at(ref.cell).statement != NONE) continue
+        var isFunction = isCalled(self.b, ref.node)
+        if (isFunction) out.str("(0, ")
+        self.homeText(&mut out, ref.cell)
+        if (isFunction) out.str(")")
+        self.keepName(cx, ref.node)
+      }
+      _ = cx.rw.replace(ref.node, .Primary, out)
+    }
+    for (var i = 0usize; i < self.plan.looseThis.len(); i++) {
+      var out = Frag.new(self.b.alloc)
+      self.thisText(&mut out)
+      _ = cx.rw.replace(*self.plan.looseThis.at(i), .Unary, out)
+    }
+  }
+
+  /// Registers the new texts. Nothing in `cx` changes before this.
+  pub fn commit(self: &Self, cx: &mut Cx) {
+    self.rewriteNodes(cx)
+    self.rewriteNames(cx)
+  }
+
+  pub fn frameClass(self: &Self) -> str<'static> {
+    return self.slotsNeeded() <= SMALL_FRAME ? "$fx.F4" : "$fx.F12"
+  }
+}

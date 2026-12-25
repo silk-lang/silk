@@ -1,0 +1,298 @@
+//! Moves a site's generator to module level and runs it on the `$fx` driver,
+//! where `yield` replaces the slower `yield*`:
+//!
+//! ```js
+//! const load = (id) => $fx.gen(load$1, id)
+//! function* load$1(id) { const user = yield find(id); return user.name }
+//! ```
+//!
+//! Without the helper only the move remains, through `Effect.gen` itself.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import base.util { push }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import passes.gen.site { Signature, Site, install, nameOf, operand, parameters, signature }
+import sema.api { isYieldable }
+import syntax.ast { MEMBER_STATIC, NONE, NodeId }
+test import base.util { put }
+test import emit.printer { Printer }
+test import passes.gen.site { collect }
+test import sema.api
+test import sema.scope
+test import std.testing { expectOk, expectStrEqual, testAlloc }
+test import syntax.parser { parse }
+
+/// Values `$fx.gen` takes without an array around them.
+const DIRECT_VALUES: u32 = 2
+
+/// The yields of the generator itself, in no particular order.
+fn ownYields(cx: &Cx, func: NodeId) -> Vec<NodeId> {
+  var found = Vec<NodeId>.new(cx.alloc)
+  var stack = Vec<NodeId>.new(cx.alloc)
+  cx.ast.children(func, &mut stack)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return found },
+    }
+    if (id == NONE) continue
+    match cx.ast.node(id) {
+      .Func { .. } => { continue },
+      .Yield { .. } => { push<NodeId>(&mut found, id) },
+      _ => {},
+    }
+    cx.ast.children(id, &mut stack)
+  }
+  return found
+}
+
+/// `yield` hands its operand to the driver as it is, so only effects qualify.
+fn hasForeignYield(cx: &Cx, yields: &Vec<NodeId>) -> bool {
+  for (var i = 0usize; i < yields.len(); i++) {
+    match cx.ast.node(*yields.at(i)) {
+      .Yield { delegate, arg } => {
+        if (!delegate && (arg == NONE || !isYieldable(cx.apis, arg))) return true
+      },
+      _ => {},
+    }
+  }
+  return false
+}
+
+fn yieldDirectly(cx: &mut Cx, yields: &Vec<NodeId>) {
+  for (var i = 0usize; i < yields.len(); i++) {
+    var id = *yields.at(i)
+    match cx.ast.node(id) {
+      .Yield { delegate, arg } => {
+        if (!delegate) continue
+        // The operand must start on this line: `yield` ends at a line break.
+        var out = cx.frag()
+        out.str("yield ")
+        operand(cx, &mut out, arg)
+        _ = cx.rw.replace(id, .Assign, out)
+      },
+      _ => {},
+    }
+  }
+}
+
+/// Evaluated a single time, as the module loads.
+fn createdOnce(cx: &Cx, call: NodeId) -> bool {
+  for (var up = cx.scopes.parent(call); up != NONE; up = cx.scopes.parent(up)) {
+    match cx.ast.node(up) {
+      .Func { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } => { return false },
+      .ClassMember { flags, .. } => { if ((flags & MEMBER_STATIC) == 0) return false },
+      _ => {},
+    }
+  }
+  return true
+}
+
+fn putCaptures(cx: &Cx, out: &mut Frag, site: &Site) {
+  for (var i = 0usize; i < site.captures.len(); i++) {
+    if (i > 0) out.str(", ")
+    out.str(cx.text(cx.scopes.info(*site.captures.at(i)).name))
+  }
+}
+
+/// Appends the generator to the module as a declaration that takes the captured
+/// names before its own parameters.
+fn declare(cx: &mut Cx, site: &Site) -> ByteBuf {
+  var base = nameOf(cx, site)
+  var name = cx.fresh(base)
+  var out = cx.frag()
+  out.str("function* ")
+  out.str(name.asStr())
+  out.str("(")
+  putCaptures(cx, &mut out, site)
+  var params = Vec<NodeId>.new(cx.alloc)
+  parameters(cx, site.func, &mut params)
+  for (var i = 0usize; i < params.len(); i++) {
+    if (i > 0 || site.captures.len() > 0) out.str(", ")
+    out.node(*params.at(i))
+  }
+  out.str(") ")
+  match cx.ast.node(site.func) {
+    .Func { body, .. } => { out.node(body) },
+    _ => {},
+  }
+  push<Frag>(&mut cx.rw.tail, out)
+  return name
+}
+
+/// The captured names and the arguments of the call, as passed to the moved body.
+fn putValues(cx: &Cx, out: &mut Frag, site: &Site, sig: &Signature) {
+  putCaptures(cx, out, site)
+  if (sig.count == 0) return
+  if (site.captures.len() > 0) out.str(", ")
+  out.str(sig.values.asStr())
+}
+
+/// The call of the driver that creates the effect.
+fn driverCall(cx: &Cx, site: &Site, name: &ByteBuf, sig: &Signature) -> Frag {
+  var out = cx.frag()
+  var receiver = site.form == .GenSelf || (site.form != .Gen && site.facts.usesThis)
+  var count = @cast<u32>(site.captures.len()) + sig.count
+  if (!receiver && !sig.rest && count <= DIRECT_VALUES) {
+    out.str("$fx.gen(")
+    out.str(name.asStr())
+    if (count > 0) out.str(", ")
+    putValues(cx, &mut out, site, sig)
+    out.str(")")
+    return out
+  }
+  out.str(receiver ? "$fx.genSelf(" : "$fx.genArgs(")
+  out.str(name.asStr())
+  out.str(", ")
+  if (receiver) {
+    if (site.form == .GenSelf) out.expr(site.selfArg, .Assign)
+    else out.str("{ self: this }")
+    out.str(", ")
+  }
+  out.str("[")
+  putValues(cx, &mut out, site, sig)
+  out.str("])")
+  return out
+}
+
+/// How the body receives its parameters. The library passes nothing to those of
+/// `Effect.gen`, which a rest parameter can tell from `undefined`.
+fn signatureOf(cx: &mut Cx, site: &Site) -> Signature {
+  if (site.form == .Fn || site.form == .FnUntraced) return signature(cx, site.func)
+  var params = Vec<NodeId>.new(cx.alloc)
+  parameters(cx, site.func, &mut params)
+  return Signature {
+    .params = ByteBuf.new(cx.alloc), .values = ByteBuf.new(cx.alloc), .count = 0, .rest = params.len() > 0
+  }
+}
+
+fn lowerWithDriver(cx: &mut Cx, site: &Site) -> bool {
+  var yields = ownYields(cx, site.func)
+  if (hasForeignYield(cx, &yields)) {
+    cx.skipped("gen", site.call, "yields a value that is not known to be an effect")
+    return false
+  }
+  yieldDirectly(cx, &yields)
+  var sig = signatureOf(cx, site)
+  var once = createdOnce(cx, site.call)
+  if (site.form == .Gen && once && !sig.rest) {
+    var inPlace = cx.frag()
+    inPlace.str("$fx.stored($fx.gen(")
+    inPlace.node(site.func)
+    inPlace.str("))")
+    cx.optimized("gen", site.call, "runs on the generator driver")
+    return install(cx, site, &sig, &inPlace)
+  }
+  var name = declare(cx, site)
+  var effect = driverCall(cx, site, &name, &sig)
+  if (site.form == .GenSelf && once) {
+    var stored = cx.frag()
+    stored.str("$fx.stored(")
+    stored.append(&effect)
+    stored.str(")")
+    effect = stored
+  }
+  cx.optimized("gen", site.call, "moved to module level and runs on the generator driver")
+  return install(cx, site, &sig, &effect)
+}
+
+/// `Effect.gen(() => body(a, b))`: a module-level generator function is compiled
+/// and optimised once, one inside a function anew for every closure.
+fn lowerWithoutHelper(cx: &mut Cx, site: &Site) -> bool {
+  if (site.form == .Fn || site.form == .FnUntraced) {
+    cx.skipped("gen", site.call, "moving this function gains nothing without the runtime helper")
+    return false
+  }
+  if (createdOnce(cx, site.call)) {
+    cx.skipped("gen", site.call, "already created only once")
+    return false
+  }
+  var callee = match cx.ast.node(site.call) {
+    .Call { callee: c, .. } => c,
+    _ => { return false },
+  }
+  var name = declare(cx, site)
+  var out = cx.frag()
+  out.expr(callee, .Call)
+  out.str("(")
+  var receiver = site.form == .GenSelf
+  if (receiver) {
+    out.expr(site.selfArg, .Assign)
+    out.str(", ")
+  }
+  if (site.captures.len() == 0) {
+    out.str(name.asStr())
+  } else {
+    out.str(receiver ? "function() { return " : "() => ")
+    out.str(name.asStr())
+    out.str(receiver ? ".call(this, " : "(")
+    putCaptures(cx, &mut out, site)
+    out.str(receiver ? ") }" : ")")
+  }
+  out.str(")")
+  cx.optimized("gen", site.call, "moved to module level")
+  return cx.rw.replace(site.call, .Call, out)
+}
+
+/// False leaves the site untouched for the next strategy.
+pub fn lower(cx: &mut Cx, site: &Site) -> bool {
+  return cx.opts.helper ? lowerWithDriver(cx, site) : lowerWithoutHelper(cx, site)
+}
+
+test "a generator moves with its captures, parameters, receiver and length" {
+  var a = testAlloc()
+  var cases: [9][2]str = {
+    {
+      "const f = (a) => Effect.gen(function*() { return a + (yield* Effect.sync(g)) })",
+      "const f = (a) => $fx.gen(f$1, a)\nfunction* f$1(a) { return a + (yield Effect.sync(g)) }\n"
+    },
+    {
+      "const f = (a, b, c) => Effect.gen(function*() { yield* // why\n  a[b]; return c })",
+      "const f = (a, b, c) => $fx.genArgs(f$1, [a, b, c])\nfunction* f$1(a, b, c) { yield $fx.y(a[b]); return c }\n"
+    },
+    {
+      "const f = (a) => Effect.gen({ self: a }, function*() { return this })",
+      "const f = (a) => $fx.genSelf(f$1, { self: a }, [])\nfunction* f$1() { return this }\n"
+    },
+    {
+      "const main = Effect.gen(function*() { yield* Effect.void })",
+      "const main = $fx.stored($fx.gen(function*() { yield Effect.void }))"
+    },
+    {
+      "const f = Effect.fnUntraced(function*(a, { b }, c = 1) { return this })",
+      "const f = (0, function(a, arg$1) { return $fx.genSelf(f$2, { self: this }, [a, arg$1, arguments[2]]) })\nfunction* f$2(a, { b }, c = 1) { return this }\n"
+    },
+    {
+      "const f = Effect.fnUntraced(function*(a) { return a }, p, q)",
+      "const f = ((pipe$2, pipe$3) => function(a) { return pipe$3(pipe$2($fx.gen(f$1, a), ...arguments), ...arguments) })(p, q)\nfunction* f$1(a) { return a }\n"
+    },
+    {
+      "const f = Effect.fn(\"n\")(function*(a, ...b) { return b }, p)",
+      "const f = Effect.fn(\"n\")(function(a, ...rest$1) { return $fx.begin($fx.genArgs(f$2, [a, ...rest$1])) }, p)\nfunction* f$2(a, ...b) { return b }\n"
+    },
+    {
+      "const f = (a) => Effect.gen(function*() { const b = 1; return yield* Effect.gen(function* g() { return a + b }) })",
+      "const f = (a) => $fx.gen(f$1, a)\nfunction* f$1(a) { const b = 1; return yield $fx.gen(g$2, a, b) }\nfunction* g$2(a, b) { return a + b }\n"
+    },
+    {
+      "const f = Effect.gen(function*() { yield 1 })",
+      "const f = Effect.gen(function*() { yield 1 })"
+    },
+  }
+  var header: str = "import { Effect } from \"effect\"\n"
+  for (var i = 0usize; i < 9; i++) {
+    var src = ByteBuf.new(a)
+    put(&mut src, header)
+    put(&mut src, cases[i][0])
+    var ast = expectOk(parse(a, src.asStr(), .Js))
+    var scopes = scope.analyze(a, &ast, src.asStr())
+    var apis = api.build(a, src.asStr(), &ast, &scopes)
+    var cx = Cx.new(a, src.asStr(), &ast, &scopes, &apis, { true, false })
+    var sites = collect(&mut cx)
+    for (var j = 0usize; j < sites.len(); j++) _ = lower(&mut cx, sites.at(j))
+    var p = Printer.new(a, src.asStr(), &ast, &scopes.parents, &cx.rw, { NONE, "" })
+    p.file()
+    expectStrEqual(p.out.asStr()[header.len..], cases[i][1])
+  }
+}

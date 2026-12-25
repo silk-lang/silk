@@ -1,0 +1,217 @@
+//! Compiles one file of a project: reads it, uses the cache, writes the results.
+import std.collections { ByteBuf, Vec }
+import std.fs
+import std.hash { Hasher128 }
+import std.mem.allocator { AllocRef }
+import std.path
+import std.text { endsWith }
+import std.text.utf8 { invalidOffset }
+import base.util { put, putNum }
+import compile { compileSource }
+import driver.cache { Artifact, Cache, Slot }
+import driver.output
+import driver.paths { copyOf, join, relative }
+import driver.report
+import emit.sourcemap
+import emit.sourcemap { Positions }
+import passes.cx { NoteKind, Options }
+import runtime.helper
+import specifiers
+import syntax.parser { Lang, ParseError }
+
+/// What a run does, shared by every worker.
+pub owned struct Project {
+  pub root: ByteBuf, // canonical
+  pub label: ByteBuf, // the root as the user wrote it, for messages
+  pub outDir: ByteBuf, // canonical; empty writes nothing
+  pub sources: Vec<ByteBuf>,
+  pub opts: Options,
+  pub sourceMap: bool,
+  pub explain: bool,
+  /// Copy JavaScript that does not parse instead of failing.
+  pub copyUnparsed: bool,
+  pub cache: Cache,
+}
+
+pub enum Status : u8 { Compiled, Copied, Failed }
+
+pub owned struct Outcome {
+  pub index: usize,
+  pub status: Status,
+  pub optimized: bool,
+  pub cached: bool,
+  pub needsHelper: bool,
+  pub notes: ByteBuf,
+  /// `path:line:column: text` of an error, or of a warning when not failed.
+  pub message: ByteBuf,
+}
+
+/// `path` below the root in the form the user can open.
+pub fn putShown(out: &mut ByteBuf, p: &Project, rel: str) {
+  var label = p.label.asStr()
+  if (label != ".") {
+    put(out, label)
+    if (label.len > 0 && label[label.len - 1] != '/') put(out, "/")
+  }
+  put(out, rel)
+}
+
+/// How a module at `rel` imports the helper at the top of the output.
+fn putHelperSpecifier(out: &mut ByteBuf, rel: str) {
+  var depth = 0usize
+  for (var i = 0usize; i < rel.len; i++) {
+    if (rel[i] != '/') continue
+    put(out, "../")
+    depth++
+  }
+  if (depth == 0) put(out, "./")
+  put(out, helper.FILE_NAME)
+}
+
+/// Where the cache keeps this file and what the entry must match.
+fn slotOf(p: &Project, rel: str, source: str, mapSource: str) -> Slot {
+  var name = Hasher128.new()
+  name.writeLenPrefixed(p.root.asBytes())
+  name.writeLenPrefixed(rel)
+  name.writeByte(p.opts.helper ? 1 : 0)
+  name.writeByte(p.opts.relaxedScheduling ? 1 : 0)
+  name.writeByte(p.sourceMap ? 1 : 0)
+  name.writeByte(p.explain ? 1 : 0)
+  var key = Hasher128.new()
+  key.writeU64(p.cache.compiler.lo)
+  key.writeU64(p.cache.compiler.hi)
+  key.writeLenPrefixed(mapSource)
+  key.writeLenPrefixed(source)
+  return { name.finish(), key.finish() }
+}
+
+fn compileText(a: AllocRef, p: &Project, rel: str, lang: Lang, source: str, mapSource: str) -> Result<Artifact, ParseError> {
+  var specifier = ByteBuf.new(a)
+  putHelperSpecifier(&mut specifier, rel)
+  var opts = p.opts
+  opts.commonJs = path.extension(rel) == "cts"
+  var made = try compileSource(a, { source, lang, opts, specifier.asStr() })
+  var x = Artifact.new(a)
+  x.needsHelper = made.needsHelper
+  for (var i = 0usize; i < made.notes.len(); i++) {
+    if (made.notes.at(i).kind == NoteKind.Optimized) x.optimized = true
+  }
+  if (p.explain) report.putNotes(a, &mut x.notes, source, &made.notes, &made.noteOffsets)
+  x.code = made.code
+  if (p.sourceMap) {
+    var file = copyOf(a, "")
+    specifiers.putOutputPath(&mut file, path.fileName(rel))
+    sourcemap.write(a, &mut x.map, file.asStr(), mapSource, source, x.code.asStr(), made.segments.asSlice())
+    if (!endsWith(x.code.asStr(), "\n")) put(&mut x.code, "\n")
+    put(&mut x.code, "//# sourceMappingURL=")
+    sourcemap.putUrl(&mut x.code, file.asStr())
+    put(&mut x.code, ".map\n")
+  }
+  return .Ok(x)
+}
+
+fn putError(a: AllocRef, out: &mut ByteBuf, p: &Project, rel: str, source: str, e: ParseError) {
+  var at = Positions.new(a, source).at(e.offset)
+  putShown(out, p, rel)
+  put(out, ":")
+  putNum(out, at.line + 1)
+  put(out, ":")
+  putNum(out, at.column + 1)
+  put(out, ": ")
+  put(out, e.message)
+}
+
+fn fail(o: &mut Outcome, p: &Project, rel: str, what: str) {
+  o.status = .Failed
+  o.message.clear()
+  putShown(&mut o.message, p, rel)
+  put(&mut o.message, ": ")
+  put(&mut o.message, what)
+}
+
+fn save(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, x: &Artifact, mode: u32) {
+  if (p.outDir.isEmpty()) return
+  var to = ByteBuf.new(a)
+  specifiers.putOutputPath(&mut to, rel)
+  var ok = Type.isVariant(&output.write(a, p.outDir.asStr(), to.asStr(), x.code.asStr(), mode), .Ok)
+  if (ok && !x.map.isEmpty()) {
+    put(&mut to, ".map")
+    ok = Type.isVariant(&output.write(a, p.outDir.asStr(), to.asStr(), x.map.asStr(), 0), .Ok)
+  }
+  if (!ok) fail(o, p, rel, "cannot write the output")
+}
+
+/// Text that is not UTF-8 has no defined meaning as a module.
+fn validate(source: str) -> Result<bool, ParseError> {
+  if (source.len >= 0x7FFFFFFF) return .Err({ 0, "file too large" })
+  match invalidOffset(source) {
+    .Some(at) => { return .Err({ @cast<u32>(at), "invalid UTF-8" }) },
+    .None => {},
+  }
+  return .Ok(true)
+}
+
+fn build(a: AllocRef, o: &mut Outcome, p: &Project, rel: str, lang: Lang, source: str) -> Result<Artifact, ParseError> {
+  try validate(source)
+  var mapSource = ByteBuf.new(a)
+  if (p.sourceMap) {
+    // A check has no output directory; the path only has to be some path.
+    var to = join(a, p.outDir.isEmpty() ? p.root.asStr() : p.outDir.asStr(), rel)
+    var from = join(a, p.root.asStr(), rel)
+    mapSource = relative(a, path.parent(to.asStr()), from.asStr())
+  }
+  var slot = slotOf(p, rel, source, mapSource.asStr())
+  match p.cache.load(a, slot) {
+    .Some(x) => {
+      o.cached = true
+      return .Ok(x)
+    },
+    .None => {},
+  }
+  var x = try compileText(a, p, rel, lang, source, mapSource.asStr())
+  p.cache.store(a, slot, &x)
+  return .Ok(x)
+}
+
+/// Compiles source `index`. The outcome lives in `keep`, all other memory in `a`.
+pub fn compileFile(a: AllocRef, keep: AllocRef, p: &Project, index: usize) -> Outcome {
+  var rel = p.sources.at(index).asStr()
+  var o = Outcome {
+    .index = index,
+    .status = .Compiled,
+    .optimized = false,
+    .cached = false,
+    .needsHelper = false,
+    .notes = ByteBuf.new(keep),
+    .message = ByteBuf.new(keep),
+  }
+  var from = join(a, p.root.asStr(), rel)
+  var mode = match fs.stat(a, from.asStr()) { .Ok(m) => m.mode, .Err(_) => 0u32 }
+  var source = match fs.readFile(a, from.asStr()) {
+    .Ok(s) => s,
+    .Err(_) => {
+      fail(&mut o, p, rel, "cannot read")
+      return o
+    },
+  }
+  var lang = match specifiers.langOf(rel) { .Some(l) => l, .None => Lang.Js }
+  match build(a, &mut o, p, rel, lang, source.asStr()) {
+    .Ok(x) => {
+      o.optimized = x.optimized
+      o.needsHelper = x.needsHelper
+      put(&mut o.notes, x.notes.asStr())
+      save(a, &mut o, p, rel, &x, mode)
+    },
+    .Err(e) => {
+      putError(a, &mut o.message, p, rel, source.asStr(), e)
+      o.status = .Failed
+      if (p.copyUnparsed && lang == .Jsx) {
+        o.status = .Copied
+        var x = Artifact.new(a)
+        put(&mut x.code, source.asStr())
+        save(a, &mut o, p, rel, &x, mode)
+      }
+    },
+  }
+  return o
+}

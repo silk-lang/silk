@@ -1,0 +1,289 @@
+//! Removes TypeScript. Types are erased; enums, namespaces and parameter
+//! properties become the code `tsc` emits for them.
+import std.collections.vec { Vec }
+import emit.printer { precOf }
+import emit.rewrite { Prec }
+import passes.cx { Cx }
+import passes.ts.classes
+import passes.ts.containers
+import passes.ts.modules
+import passes.ts.text { addSpan, byteAt, copyWithout, hasNewline, keepLines, skipToken, skipTrivia }
+import syntax.ast { EraseKind, FN_ARROW, FN_ASYNC, List, NONE, NodeId, Span }
+test import std.testing { expectOk, expectStrEq, testAlloc }
+test import emit.printer { Printer }
+test import sema.api { build }
+test import sema.scope { analyze }
+test import syntax.parser { parse }
+
+fn isWord(c: u8) -> bool {
+  var lower = c | 0x20
+  return (lower >= 'a' && lower <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+}
+
+/// The text on both sides of a dropped range would read as one token.
+fn wouldJoin(src: str, span: Span) -> bool {
+  if (span.start == 0) return false
+  var before = src[span.start - 1]
+  var after = byteAt(src, span.end)
+  if (isWord(before) && (isWord(after) || after == '<')) return true
+  if (before >= '0' && before <= '9' && after == '.') return true // `1!.x`
+  return before == after && (before == '+' || before == '-' || before == '/')
+}
+
+/// A line break in place of the type would end the statement or is not allowed.
+fn mustStayOnLine(cx: &Cx, id: NodeId, kind: EraseKind) -> bool {
+  if (kind == .Assertion) return true
+  if (kind != .TypeAnn && kind != .TypeParams) return false
+  if let .Func { flags, .. } = cx.ast.node(cx.scopes.parent(id)) { return (flags & FN_ARROW) != 0 }
+  return false
+}
+
+/// `a as T` at the end of a line without a semicolon. A type cannot be called
+/// or indexed across lines, but `a` can.
+fn endsStatement(src: str, end: u32) -> bool {
+  var next = skipTrivia(src, end)
+  var c = byteAt(src, next)
+  return (c == '(' || c == '[' || c == '`') && hasNewline(src, end, next)
+}
+
+fn eraseType(cx: &mut Cx, id: NodeId, kind: EraseKind) {
+  if (cx.rw.has(id)) return
+  var span = cx.ast.span(id)
+  var frag = cx.frag()
+  if (kind == .AsType && endsStatement(cx.src, span.end)) frag.str(";")
+  else if (wouldJoin(cx.src, span)) frag.str(" ")
+  if (!mustStayOnLine(cx, id, kind)) keepLines(&mut frag, cx.src, span.start, span.end)
+  _ = cx.rw.replaceRaw(id, frag)
+}
+
+/// `a + b as T * c` casts the sum: without the cast it needs parentheses.
+fn needsParens(cx: &Cx, id: NodeId, expr: NodeId) -> bool {
+  match cx.ast.node(cx.scopes.parent(id)) {
+    .Binary { op, left, .. } => {
+      if (left != id) return false
+      var inner = @cast<u32>(precOf(cx.ast, expr))
+      if (op == .Exp) return inner <= @cast<u32>(Prec.Unary)
+      return inner < @cast<u32>(precOf(cx.ast, cx.scopes.parent(id)))
+    },
+    _ => { return false },
+  }
+  return false
+}
+
+/// `x as T`, `x satisfies T`, `x!` and `f<T>`.
+fn castAfter(cx: &mut Cx, id: NodeId, expr: NodeId, erase: NodeId) {
+  if (cx.scopes.parent(id) == NONE || !needsParens(cx, id, expr)) return
+  var frag = cx.frag()
+  frag.str("(")
+  frag.node(expr)
+  frag.str(")")
+  frag.source(cx.ast.end(expr), cx.ast.start(erase))
+  frag.node(erase)
+  _ = cx.rw.replace(id, .Primary, frag)
+}
+
+/// What is left of `<T>expr` would mean something else at the start of a
+/// statement or arrow body.
+fn startsDeclaration(src: str, at: u32) -> bool {
+  if (byteAt(src, at) == '{') return true
+  var end = at
+  while (isWord(byteAt(src, end))) end++
+  var word = src[at..end]
+  return word == "function" || word == "class" || word == "async"
+}
+
+/// `<T>expr`.
+fn castBefore(cx: &mut Cx, id: NodeId, erase: NodeId, expr: NodeId) {
+  var from = cx.ast.end(erase)
+  var to = cx.ast.start(expr)
+  if (!hasNewline(cx.src, from, to) && !startsDeclaration(cx.src, to) && !needsParens(cx, id, expr)) return
+  var frag = cx.frag()
+  frag.str("(")
+  frag.source(from, to)
+  frag.node(expr)
+  frag.str(")")
+  _ = cx.rw.replace(id, .Primary, frag)
+}
+
+/// Offset after the `)` that closes the parameters of an arrow function.
+fn paramsEnd(cx: &Cx, id: NodeId, flags: u32, typeParams: NodeId, params: List) -> u32 {
+  var at = cx.ast.start(id)
+  if (params.len > 0) {
+    at = skipToken(cx.src, cx.ast.end(cx.ast.item(params, params.len - 1)), ',')
+  } else {
+    if (typeParams != NONE) at = cx.ast.end(typeParams)
+    else if ((flags & FN_ASYNC) != 0) at += 5 // `async`
+    at = skipToken(cx.src, at, '(')
+  }
+  return skipToken(cx.src, at, ')')
+}
+
+/// Removes line breaks around the types of an arrow function where JavaScript
+/// does not allow them: before `=>`, after `async`, and after `return`.
+fn joinArrowHead(cx: &mut Cx, id: NodeId, flags: u32, typeParams: NodeId, params: List, returnType: NodeId) {
+  var cuts = Vec<Span>.new(cx.alloc)
+  if (typeParams != NONE) {
+    var from = cx.ast.end(typeParams)
+    var to = skipTrivia(cx.src, from)
+    if (hasNewline(cx.src, from, to)) addSpan(&mut cuts, from, to)
+  }
+  if (returnType != NONE) {
+    var from = paramsEnd(cx, id, flags, typeParams, params)
+    var to = cx.ast.start(returnType)
+    if (from < to && hasNewline(cx.src, from, to)) addSpan(&mut cuts, from, to)
+  }
+  if (cuts.len() == 0) return
+  _ = cx.rw.replace(id, .Assign, copyWithout(cx, id, &cuts))
+}
+
+/// Runs last, on TypeScript files only. Nodes other passes already replaced are left to them.
+pub fn run(cx: &mut Cx) {
+  var objects = containers.collect(cx)
+  modules.run(cx)
+  objects.emit(cx)
+  classes.run(cx)
+  for (var i = 0u32; i < cx.ast.len(); i++) {
+    match cx.ast.node(i) {
+      .Erase { kind } => { eraseType(cx, i, kind) },
+      .TsAs { expr, erase } => { castAfter(cx, i, expr, erase) },
+      .TsAssert { erase, expr } => { castBefore(cx, i, erase, expr) },
+      .Func { flags, typeParams, params, returnType, .. } => {
+        if ((flags & FN_ARROW) != 0) joinArrowHead(cx, i, flags, typeParams, params, returnType)
+      },
+      _ => {},
+    }
+  }
+}
+
+static if (Build.isTest) {
+  struct Case {
+    name: str,
+    source: str,
+    expected: str,
+  }
+
+  fn expectStripped(cases: []const Case) {
+    for (var i = 0usize; i < cases.len; i++) {
+      var a = testAlloc()
+      var src = cases[i].source
+      var ast = expectOk(parse(a, src, .Ts))
+      var scopes = analyze(a, &ast, src)
+      var apis = build(a, src, &ast, &scopes)
+      var cx = Cx.new(a, src, &ast, &scopes, &apis, { false, false })
+      run(&mut cx)
+      var p = Printer.new(a, src, &ast, &scopes.parents, &cx.rw, { NONE, "" })
+      p.file()
+      expectStrEq(p.out.asStr(), cases[i].expected, cases[i].name)
+    }
+  }
+}
+
+test "strip keeps the meaning of code around erased types" {
+  expectStripped({
+    {
+      .name = "cast at the end of a line",
+      .source = "a = b as T\n(c)()",
+      .expected = "a = b ;\n(c)()",
+    },
+    {
+      .name = "erased statement before a bracket",
+      .source = "a\ntype T = 1\n[b].c()",
+      .expected = "a\n\n;[b].c()",
+    },
+    {
+      .name = "cast binds weaker than the next operator",
+      .source = "x = a + b as T * 2",
+      .expected = "x = (a + b)  * 2",
+    },
+    {
+      .name = "assertion on its own line",
+      .source = "() => { return <T>\n  a }",
+      .expected = "() => { return (\n  a) }",
+    },
+    {
+      .name = "assertion on an object in an arrow body",
+      .source = "() => <T>{ a: 1 }",
+      .expected = "() => ({ a: 1 })",
+    },
+    {
+      .name = "assertion glued to a keyword",
+      .source = "typeof<T>a",
+      .expected = "typeof a",
+    },
+    {
+      .name = "arrow types on their own lines",
+      .source = "async <T>\n(a)\n: T => a",
+      .expected = "async (a) => a",
+    },
+    {
+      .name = "fields without semicolons",
+      .source = "class A {\n get: T\n a() {}\n b = 1\n declare c: T\n [\"d\"] = 2\n}",
+      .expected = "class A {\n get;\n a() {}\n b = 1;\n \n [\"d\"] = 2\n}",
+    },
+  })
+}
+
+test "strip emits enums, namespaces and parameter properties" {
+  expectStripped({
+    {
+      .name = "enum",
+      .source = "enum E { A, B = A | 2, C, S = \"s\", F = 1.5, G }",
+      .expected = "var E; (function (E) { E[E[\"A\"] = 0] = \"A\"; E[E[\"B\"] = E.A | 2] = \"B\"; E[E[\"C\"] = 3] = \"C\"; E[\"S\"] = \"s\"; E[E[\"F\"] = 1.5] = \"F\"; E[E[\"G\"] = E[\"F\"] + 1] = \"G\"; })(E || (E = {}));",
+    },
+    {
+      .name = "merged enum",
+      .source = "export enum E { A = 1 }\nexport enum E { B = A }",
+      .expected = "export var E; (function (E) { E[E[\"A\"] = 1] = \"A\"; })(E || (E = {}));\n;(function (E) { E[E[\"B\"] = E.A] = \"B\"; })(E || (E = {}));",
+    },
+    {
+      .name = "nested namespace",
+      .source = "namespace A.B { export const { x } = y; export function f() { return { x } } }",
+      .expected = "var A; (function (A) { let B; (function (B) { ;({ x: B.x } = y); function f() { return { x: B.x } } B.f = f; })(B = A.B || (A.B = {})); })(A || (A = {}));",
+    },
+    {
+      .name = "merged nested namespace",
+      .source = "namespace A.B { export const x = 1 }\nnamespace A.B { x }",
+      .expected = "var A; (function (A) { let B; (function (B) { B.x = 1; })(B = A.B || (A.B = {})); })(A || (A = {}));\n;(function (A) { let B; (function (B) { B.x; })(B = A.B || (A.B = {})); })(A || (A = {}));",
+    },
+    {
+      .name = "string constant from an enum in a namespace",
+      .source = "namespace N { export enum E { S = \"s\" } }\nenum F { A = N.E.S }",
+      .expected = "var N; (function (N) { let E; (function (E) { E[\"S\"] = \"s\"; })(E = N.E || (N.E = {})); })(N || (N = {}));\nvar F; (function (F) { F[\"A\"] = N.E.S; })(F || (F = {}));",
+    },
+    {
+      .name = "namespace on a function, shadowing its name",
+      .source = "function f() {}\nnamespace f { const f = 1; export let a = f }",
+      .expected = "function f() {}\n;(function (f$1) { const f = 1; f$1.a = f; })(f || (f = {}));",
+    },
+    {
+      .name = "parameter properties",
+      .source = "class A extends B { a = 1; constructor(private b, readonly c = 2) { d(); super(); e() } }",
+      .expected = "class A extends B { b; c; a = 1; constructor( b,  c = 2) { d(); super(); this.b = b; this.c = c; e(); } }",
+    },
+  })
+}
+
+test "strip drops imports and exports without a value" {
+  expectStripped({
+    {
+      .name = "specifiers",
+      .source = "import A, { B, c, type D } from \"x\"\nlet a: A = c\nimport \"y\"",
+      .expected = "import {  c,  } from \"x\"\nlet a = c\nimport \"y\"",
+    },
+    {
+      .name = "whole imports",
+      .source = "import * as N from \"x\"\nimport { A } from \"y\"\nlet a: N.T<A>\nexport { a }",
+      .expected = "\n\nlet a\nexport { a }",
+    },
+    {
+      .name = "local types",
+      .source = "interface T {}\nclass C {}\nnamespace N { export type A = T }\nexport { T, C, N }\nexport default T",
+      .expected = "\nclass C {}\n\nexport {  C,  }\n",
+    },
+    {
+      .name = "alias of an alias",
+      .source = "import { A } from \"x\"\nimport B = A.b\nimport C = B.c\nlet c: C",
+      .expected = "\n\n\nlet c\nexport {};\n",
+    },
+  })
+}

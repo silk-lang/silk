@@ -1,0 +1,732 @@
+//! Pipelines become nested data-first calls: `x.pipe(A(a), B(b))` prints as
+//! `B(A(x, a), b)`. Both build the same value; the nested form skips one closure
+//! and one argument array per stage.
+//!
+//! A pipeline evaluates every argument before it applies the first stage. The
+//! nested form applies a stage before it evaluates the next one's arguments, so
+//! each conversion needs a proof that nobody can tell. Stages without one stay
+//! in a `.pipe(...)` of their own.
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import base.util { oom, push, put }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import sema.api { Pipe, apiOf, callOf, combinator, isApi, isHarmless, kindOf, pipeOf }
+import sema.members { Combinator, Kind, Mod }
+import sema.scope { isConstant, isInitialized }
+import syntax.ast { List, NONE, NodeId }
+test import std.testing { check, reportStrDiffFailure, testAlloc }
+test import emit.printer { Printer }
+test import sema.api
+test import sema.scope
+test import syntax.parser { parse }
+
+enum Form : u8 {
+  First, // a data-last library call: `Effect.map(f)` becomes `Effect.map(x, f)`
+  Apply, // a function: `f` becomes `f(x)`
+  Keep, // stays an argument of `.pipe(...)`
+}
+
+struct Stage {
+  /// As written, with parentheses and casts.
+  node: NodeId,
+  /// Without them.
+  core: NodeId,
+  form: Form,
+  /// What the value is after this stage.
+  result: Kind,
+  /// Applying the stage only allocates.
+  silent: bool,
+  /// Applying it can throw, but runs no user code.
+  onlyThrows: bool,
+}
+
+/// Everything a pipeline is made of, whichever way it was written.
+owned struct Chain {
+  source: NodeId,
+  stages: Vec<Stage>,
+}
+
+/// The expression inside parentheses and erased types.
+pub fn unwrap(cx: &Cx, id: NodeId) -> NodeId {
+  var at = id
+  while (true) {
+    match cx.ast.node(at) {
+      .Paren { expr } => { at = expr },
+      .TsAs { expr, .. } => { at = expr },
+      .TsAssert { expr, .. } => { at = expr },
+      _ => { return at },
+    }
+  }
+  return at
+}
+
+fn isEffectKind(k: Kind) -> bool {
+  return k == .Effect || k == .Exit || k == .Tag
+}
+
+/// Values whose `pipe` method is the library's.
+fn isPipeable(k: Kind) -> bool {
+  return k != .Unknown && k != .Func
+}
+
+// ---- what is safe to evaluate at another time
+/// Reading the variable gives the same value before and after any other code
+/// of the expression. An import can be reassigned by the module exporting it.
+fn isSteadyName(cx: &Cx, id: NodeId) -> bool {
+  var sym = cx.scopes.symbol(id)
+  if (sym == NONE || !isConstant(cx.scopes, sym)) return false
+  return match cx.scopes.info(sym).kind {
+    .Import => false,
+    .Unresolved => true,
+    _ => isInitialized(cx.ast, cx.scopes, sym, id),
+  }
+}
+
+/// A library call that does nothing but build a value from its arguments.
+fn isAllocation(cx: &Cx, id: NodeId) -> bool {
+  var call = match callOf(cx.apis, id) {
+    .Some(c) => c,
+    .None => { return false },
+  }
+  if (call.spread) return false
+  return match combinator(cx.apis, &call.api) {
+    .Some(c) => c.allocOnly,
+    .None => false,
+  }
+}
+
+fn allSteady(cx: &Cx, list: List) -> bool
+
+/// The expression can be evaluated before or after arbitrary user code with the
+/// same outcome.
+fn isSteady(cx: &Cx, id: NodeId) -> bool {
+  if (id == NONE) return true
+  var at = unwrap(cx, id)
+  if let .Some(_) = apiOf(cx.apis, at) { return true }
+  return match cx.ast.node(at) {
+    .Str | .Num | .BigInt | .Regex | .True | .False | .Null | .Func { .. } => true,
+    .Ident => isSteadyName(cx, at),
+    .Template { exprs, .. } => exprs.len == 0,
+    .Unary { op, arg } => op == .Neg && match cx.ast.node(arg) { .Num | .BigInt => true, _ => false },
+    .Array { elems } => allSteady(cx, elems),
+    .Object { props } => allSteady(cx, props),
+    .Property { computed, value, .. } => !computed && isSteady(cx, value),
+    .Call { args, .. } => isAllocation(cx, at) && allSteady(cx, args),
+    _ => false,
+  }
+}
+
+fn allSteady(cx: &Cx, list: List) -> bool {
+  for (var i = 0u32; i < list.len; i++) {
+    if (!isSteady(cx, cx.ast.item(list, i))) return false
+  }
+  return true
+}
+
+/// Evaluating the stage expression may move past `earlier` being applied.
+fn canFollow(cx: &Cx, stage: &Stage, earlier: &Stage) -> bool {
+  if (stage.form == .Apply) return isSteady(cx, stage.core) || (earlier.onlyThrows && isHarmless(cx.apis, stage.core))
+  var call = match callOf(cx.apis, stage.core) {
+    .Some(c) => c,
+    .None => { return false },
+  }
+  if (call.spread) return false
+  for (var i = 0u32; i < call.args.len; i++) {
+    var arg = cx.ast.item(call.args, i)
+    if (!isSteady(cx, arg) && !(earlier.onlyThrows && isHarmless(cx.apis, arg))) return false
+  }
+  return true
+}
+
+// ---- classifying stages
+/// These record where they are written, for traces. They stay where they are.
+fn capturesCallSite(c: &Combinator) -> bool {
+  return c.name == "withSpan" || c.name == "withParentSpan" || c.name == "withSpanScoped"
+}
+
+fn isInstance(mod: Mod, k: Kind) -> bool {
+  return match mod {
+    .Effect | .Console => isEffectKind(k),
+    .Stream => k == .Stream,
+    .Layer => k == .Layer,
+    _ => false,
+  }
+}
+
+/// The library will take the data-first call for one. `args` are those of the
+/// data-last form.
+fn isRecognised(cx: &Cx, c: &Combinator, value: Kind, args: List) -> bool {
+  var first = args.len > 0 ? kindOf(cx.apis, cx.ast.item(args, 0)) : Kind.Unknown
+  return match c.test {
+    .Count => true,
+    .Self => isInstance(c.mod, value),
+    .Other => isEffectKind(first),
+    .Both => value == .Stream && first == .Stream,
+    .Callback => first == .Func,
+    .Option => value == .Option || args.len > 0,
+    .Iterable => false,
+    .NotName => isPipeable(value),
+  }
+}
+
+fn hasDataLastCount(c: &Combinator, count: u32) -> bool {
+  return count < 32 && ((c.dataLast >> count) & 1) == 1
+}
+
+/// The value may be null, which most of the library fails on when it looks at it.
+fn setSilence(stage: &mut Stage, c: &Combinator, value: Kind) {
+  stage.silent = c.allocOnly && value != .Unknown
+  stage.onlyThrows = !stage.silent && (c.allocOnly || (c.mod == .Effect && c.name == "timeout"))
+}
+
+fn callStage(cx: &Cx, node: NodeId, core: NodeId, value: Kind) -> Stage {
+  var stage: Stage = { node, core, .Keep, .Unknown, false, false }
+  var call = match callOf(cx.apis, core) {
+    .Some(c) => c,
+    .None => { return stage },
+  }
+  if (call.spread) return stage
+  var c = match combinator(cx.apis, &call.api) {
+    .Some(found) => found,
+    .None => { return stage },
+  }
+  if (!hasDataLastCount(c, call.args.len)) return stage
+  var recognised = isRecognised(cx, c, value, call.args)
+  // Given something else than an effect, `catchTag` and its like return a function.
+  if (recognised || c.test != .Self) stage.result = c.result
+  setSilence(&mut stage, c, value)
+  if (c.dual != .None && !capturesCallSite(c) && recognised) stage.form = .First
+  return stage
+}
+
+/// `quiet`: evaluating the pipeline up to here has no effect a read could notice.
+fn functionStage(cx: &Cx, node: NodeId, core: NodeId, value: Kind, quiet: bool) -> Stage {
+  var stage: Stage = { node, core, .Keep, .Unknown, false, false }
+  if let .Some(api) = apiOf(cx.apis, core) {
+    stage.form = .Apply
+    if let .Some(c) = combinator(cx.apis, &api) {
+      var whole = c.dual == .None ? !hasDataLastCount(c, 1) : c.dual == .Predicate && isRecognised(cx, c, value, { 0, 0 })
+      if (whole) {
+        stage.result = c.result
+        setSilence(&mut stage, c, value)
+      }
+    }
+    return stage
+  }
+  match cx.ast.node(core) {
+    .Func { .. } => { stage.form = .Apply },
+    // `eval(x)` is not `f(x)` with `f` being `eval`.
+    .Ident => {
+      if (cx.text(core) != "eval" && (quiet || isSteady(cx, core))) stage.form = .Apply
+    },
+    .Member { .. } | .Index { .. } => {
+      if (quiet && isHarmless(cx.apis, core)) stage.form = .Apply
+    },
+    _ => {},
+  }
+  return stage
+}
+
+fn argsHarmless(cx: &Cx, stage: &Stage) -> bool {
+  if (stage.form != .First) return true
+  if let .Some(call) = callOf(cx.apis, stage.core) {
+    for (var i = 0u32; i < call.args.len; i++) {
+      if (!isHarmless(cx.apis, cx.ast.item(call.args, i))) return false
+    }
+    return true
+  }
+  return false
+}
+
+fn classify(cx: &Cx, source: NodeId, nodes: &[NodeId], sourceQuiet: bool) -> Chain {
+  var chain = Chain { .source = source, .stages = Vec<Stage>.new(cx.alloc) }
+  var kind = kindOf(cx.apis, source)
+  var quiet = sourceQuiet
+  for (var i = 0usize; i < nodes.len; i++) {
+    var core = unwrap(cx, nodes[i])
+    var isCall = match cx.ast.node(core) { .Call { .. } => true, _ => false }
+    var stage = isCall ? callStage(cx, nodes[i], core, kind) : functionStage(cx, nodes[i], core, kind, quiet)
+    quiet = quiet && stage.form != .Keep && (stage.silent || stage.onlyThrows) && argsHarmless(cx, &stage)
+    kind = stage.result
+    push<Stage>(&mut chain.stages, stage)
+  }
+  return chain
+}
+
+/// Index of the first stage whose application would be noticed by the stages
+/// after it. It and all of those must keep their order.
+fn firstBarrier(cx: &Cx, stages: &[Stage]) -> usize {
+  for (var i = 0usize; i < stages.len; i++) {
+    if (stages[i].silent) continue
+    for (var j = i + 1; j < stages.len; j++) {
+      if (!canFollow(cx, &stages[j], &stages[i])) return i
+    }
+  }
+  return stages.len
+}
+
+fn keepUnproven(cx: &Cx, chain: &mut Chain, isMethod: bool) {
+  var barrier = firstBarrier(cx, chain.stages.asSlice())
+  var stages = chain.stages.asMutSlice()
+  for (var i = barrier; i < stages.len; i++) stages[i].form = .Keep
+  if (!isMethod) return
+  // A kept stage needs a value with a `pipe` method in front of it.
+  for (var i = stages.len; i-- > 1;) {
+    if (stages[i].form != .Keep || isPipeable(stages[i - 1].result)) continue
+    stages[i - 1].form = .Keep
+  }
+}
+
+fn count(stages: &[Stage], form: Form) -> usize {
+  var n = 0usize
+  for (var i = 0usize; i < stages.len; i++) {
+    if (stages[i].form == form) n++
+  }
+  return n
+}
+
+// ---- printing
+/// Copies the white space and comments between two nodes, which hold nothing
+/// else but punctuation. Returns false when there were none.
+fn trivia(cx: &Cx, f: &mut Frag, from: u32, to: u32) -> bool {
+  var src = cx.src
+  var i = from
+  var any = false
+  while (i < to) {
+    var start = i
+    var c = src[i]
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      i++
+    } else if (c == '/' && i + 1 < to && src[i + 1] == '/') {
+      while (i < to && src[i] != '\n') i++
+    } else if (c == '/' && i + 1 < to && src[i + 1] == '*') {
+      i += 2
+      while (i + 1 < to && !(src[i] == '*' && src[i + 1] == '/')) i++
+      i = i + 2 < to ? i + 2 : to
+    } else {
+      i++
+      continue
+    }
+    f.source(start, i)
+    any = true
+  }
+  return any
+}
+
+/// The same next to a parenthesis, where spaces alone are not worth keeping.
+fn innerTrivia(cx: &Cx, f: &mut Frag, from: u32, to: u32) -> bool {
+  for (var i = from; i < to; i++) {
+    if (cx.src[i] == '\n' || cx.src[i] == '/') return trivia(cx, f, from, to)
+  }
+  return false
+}
+
+/// Where the parts of a pipeline are in the source, to keep its layout.
+struct Layout {
+  /// End of the source expression, or NONE to print everything on one line.
+  sourceEnd: u32,
+  /// End of `.pipe`, with its type arguments; `sourceEnd` for `pipe(x, ...)`.
+  open: u32,
+  end: u32,
+}
+
+/// End of the part before stage `i`.
+fn endBefore(cx: &Cx, stages: &[Stage], i: usize, at: &Layout) -> u32 {
+  return i > 0 ? cx.ast.end(stages[i - 1].node) : at.open
+}
+
+fn openStage(cx: &Cx, f: &mut Frag, stage: &Stage) {
+  if (stage.form == .First) {
+    if let .Call { callee, .. } = cx.ast.node(stage.core) { f.expr(callee, .Call) }
+    f.str("(")
+    return
+  }
+  var api = false
+  if let .Some(_) = apiOf(cx.apis, stage.core) { api = true }
+  match cx.ast.node(stage.core) {
+    .Func { .. } => {
+      f.str("(")
+      f.expr(stage.core, .Assign)
+      f.str(")(")
+      return
+    },
+    // The function must not see the object as its `this`.
+    .Member { .. } | .Index { .. } => {
+      if (!api) {
+        f.str("(0, ")
+        f.expr(stage.core, .Assign)
+        f.str(")(")
+        return
+      }
+    },
+    _ => {},
+  }
+  f.expr(stage.core, .Call)
+  f.str("(")
+}
+
+/// Prints what follows the value of stage `i`: its other arguments, but not the
+/// closing parenthesis.
+fn closeStage(cx: &Cx, f: &mut Frag, stages: &[Stage], i: usize, at: &Layout) {
+  var stage = stages[i]
+  if (stage.form == .Apply) {
+    if (at.sourceEnd != NONE) _ = innerTrivia(cx, f, endBefore(cx, stages, i, at), cx.ast.start(stage.node))
+    return
+  }
+  if let .Call { callee, typeArgs, args, .. } = cx.ast.node(stage.core) {
+    if (args.len > 0) f.str(",")
+    var spaced = at.sourceEnd != NONE && trivia(cx, f, endBefore(cx, stages, i, at), cx.ast.start(stage.node))
+    var from = cx.ast.end(typeArgs != NONE ? typeArgs : callee)
+    for (var k = 0u32; k < args.len; k++) {
+      var arg = cx.ast.item(args, k)
+      if (k > 0) f.str(",")
+      spaced = trivia(cx, f, from, cx.ast.start(arg)) || spaced
+      if (!spaced) f.str(" ")
+      f.expr(arg, .Assign)
+      from = cx.ast.end(arg)
+      spaced = false
+    }
+    _ = innerTrivia(cx, f, from, cx.ast.end(stage.core))
+  }
+}
+
+/// Prints the kept stages from `i` on and returns the index after them.
+fn closeKept(cx: &Cx, f: &mut Frag, stages: &[Stage], i: usize, isMethod: bool, at: &Layout) -> usize {
+  f.str(isMethod ? ".pipe(" : ",")
+  var k = i
+  while (k < stages.len && stages[k].form == .Keep) {
+    if (k > i) f.str(",")
+    var from = endBefore(cx, stages, k, at)
+    var to = cx.ast.start(stages[k].node)
+    if (k == i && isMethod) {
+      _ = innerTrivia(cx, f, from, to)
+    } else if (!trivia(cx, f, from, to)) {
+      f.str(" ")
+    }
+    f.expr(stages[k].node, .Assign)
+    k++
+  }
+  return k
+}
+
+/// `pipe` is the callee to repeat for kept stages of `pipe(x, ...)`, or NONE
+/// when they go through the method.
+fn print(cx: &Cx, chain: &Chain, pipe: NodeId, at: Layout) -> Frag {
+  var f = cx.frag()
+  var stages = chain.stages.asSlice()
+  var isMethod = pipe == NONE
+  for (var i = stages.len; i-- > 0;) {
+    if (stages[i].form != .Keep) {
+      openStage(cx, &mut f, &stages[i])
+    } else if (!isMethod && (i == 0 || stages[i - 1].form != .Keep)) {
+      f.expr(pipe, .Call)
+      f.str("(")
+    }
+  }
+  if (!isMethod && at.sourceEnd != NONE) _ = innerTrivia(cx, &mut f, cx.ast.end(pipe), cx.ast.start(chain.source))
+  f.expr(chain.source, isMethod && stages[0].form == .Keep ? .Call : .Assign)
+  var i = 0usize
+  while (i < stages.len) {
+    if (stages[i].form == .Keep) {
+      i = closeKept(cx, &mut f, stages, i, isMethod, &at)
+    } else {
+      closeStage(cx, &mut f, stages, i, &at)
+      i++
+    }
+    if (i == stages.len && at.sourceEnd != NONE) {
+      _ = innerTrivia(cx, &mut f, cx.ast.end(stages[i - 1].node), at.end)
+    }
+    f.str(")")
+  }
+  return f
+}
+
+// ---- the rewrites
+fn nestPipe(cx: &mut Cx, id: NodeId, p: Pipe) {
+  if (p.spread || p.stages.len() == 0) return
+  var isMethod = p.style == .Method
+  if (isMethod && !isPipeable(kindOf(cx.apis, p.source))) {
+    cx.skipped("pipe", id, "the value is not known to come from the library")
+    return
+  }
+  var pipe = NONE
+  var open = cx.ast.end(p.source)
+  if let .Call { optional, callee, typeArgs, .. } = cx.ast.node(id) {
+    match cx.ast.node(callee) {
+      .Ident => {},
+      .Member { optional: guarded, .. } => { if (guarded) return },
+      _ => { return },
+    }
+    if (optional) return
+    pipe = isMethod ? NONE : callee
+    if (isMethod) {
+      open = cx.ast.end(typeArgs != NONE ? typeArgs : callee)
+    }
+  }
+  var chain = classify(cx, p.source, p.stages.asSlice(), isHarmless(cx.apis, p.source))
+  keepUnproven(cx, &mut chain, isMethod)
+  if (count(chain.stages.asSlice(), .Keep) == chain.stages.len()) {
+    cx.skipped("pipe", id, "no stage can be applied directly")
+    return
+  }
+  var layout: Layout = { cx.ast.end(p.source), open, cx.ast.end(id) }
+  var f = print(cx, &chain, pipe, layout)
+  if (cx.rw.replace(id, .Call, f)) cx.optimized("pipe", id, "stages applied directly")
+}
+
+/// `flow(a, b)(x)` and `Effect.map(f)(x)`, which evaluate the stages before `x`.
+fn applyAtOnce(cx: &mut Cx, id: NodeId) {
+  var callee = NONE
+  var source = NONE
+  if let .Call { optional, callee: c, args, .. } = cx.ast.node(id) {
+    if (optional || args.len != 1) return
+    callee = unwrap(cx, c)
+    source = cx.ast.item(args, 0)
+  }
+  if (source == NONE) return
+  if let .Spread { .. } = cx.ast.node(source) { return }
+  var made = match callOf(cx.apis, callee) {
+    .Some(c) => c,
+    .None => { return },
+  }
+  if (made.spread) return
+  var nodes = Vec<NodeId>.new(cx.alloc)
+  if (isApi(cx.apis, &made.api, .Function, "flow")) {
+    if (made.args.len == 0 || made.args.len > 9) return
+    for (var i = 0u32; i < made.args.len; i++) push<NodeId>(&mut nodes, cx.ast.item(made.args, i))
+  } else {
+    push<NodeId>(&mut nodes, callee)
+  }
+  var chain = classify(cx, source, nodes.asSlice(), true)
+  var stages = chain.stages.asSlice()
+  if (count(stages, .Keep) > 0 || firstBarrier(cx, stages) != stages.len) return
+  if (!isSteady(cx, source)) {
+    var user: Stage = { source, source, .Keep, .Unknown, false, false }
+    for (var i = 0usize; i < stages.len; i++) {
+      if (!canFollow(cx, &stages[i], &user)) return
+    }
+  }
+  var f = print(cx, &chain, NONE, { NONE, NONE, NONE })
+  if (cx.rw.replace(id, .Call, f)) cx.optimized("pipe", id, "applied directly")
+}
+
+// ---- catchTag
+fn allStrings(cx: &Cx, elems: List) -> bool {
+  for (var i = 0u32; i < elems.len; i++) {
+    var id = cx.ast.item(elems, i)
+    if (id == NONE) return false
+    match cx.ast.node(id) { .Str => {}, _ => { return false } }
+  }
+  return true
+}
+
+/// Index of the argument naming the tags: a string literal, or an array of them.
+fn tagArgument(cx: &Cx, args: List) -> u32 {
+  for (var i = 0u32; i < 2 && i < args.len; i++) {
+    if (args.len - i < 2 || args.len - i > 3) continue
+    match cx.ast.node(unwrap(cx, cx.ast.item(args, i))) {
+      .Str => { return i },
+      .Array { elems } => {
+        if (elems.len > 0 && allStrings(cx, elems)) return i
+      },
+      _ => {},
+    }
+  }
+  return NONE
+}
+
+fn putTest(cx: &Cx, out: &mut ByteBuf, tag: NodeId) {
+  put(out, "e._tag === ")
+  put(out, cx.text(tag))
+}
+
+/// The condition `catchTag` itself tests, for the tags at `id`.
+fn testText(cx: &Cx, id: NodeId) -> ByteBuf {
+  var out = ByteBuf.new(cx.alloc)
+  match cx.ast.node(id) {
+    .Array { elems } => {
+      if (elems.len > 1) put(&mut out, "(")
+      for (var i = 0u32; i < elems.len; i++) {
+        if (i > 0) put(&mut out, " || ")
+        putTest(cx, &mut out, cx.ast.item(elems, i))
+      }
+      if (elems.len > 1) put(&mut out, ")")
+    },
+    _ => { putTest(cx, &mut out, id) },
+  }
+  return out
+}
+
+/// `isNotFound` for the tag "NotFound", without characters names cannot have.
+fn predicateName(cx: &Cx, id: NodeId) -> ByteBuf {
+  var out = ByteBuf.new(cx.alloc)
+  put(&mut out, "is")
+  var text = cx.text(id)
+  for (var i = 0usize; i < text.len; i++) {
+    var c = text[i]
+    var letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    if (letter) put(&mut out, text[i..i + 1])
+    if (c == ',') put(&mut out, "Or")
+  }
+  return out
+}
+
+/// Another pass printed the call, or the pipeline around it, in its own way.
+fn isTaken(cx: &Cx, id: NodeId) -> bool {
+  if (cx.rw.has(id)) return true
+  var up = cx.scopes.parent(id)
+  if (up == NONE || !cx.rw.has(up)) return false
+  return match cx.ast.node(up) { .Call { .. } => true, _ => false }
+}
+
+/// The predicates written so far, by the source text of their tag argument.
+owned struct Predicates {
+  index: HashMap<str, u32>,
+  names: Vec<ByteBuf>,
+}
+
+fn predicateFor(cx: &mut Cx, known: &mut Predicates, tag: NodeId) -> u32 {
+  var text = cx.text(tag)
+  if let .Some(at) = known.index.get(&text) { return *at }
+  var base = predicateName(cx, tag)
+  var name = cx.fresh(base.asStr())
+  var test = testText(cx, tag)
+  var f = cx.frag()
+  f.str("function ")
+  f.str(name.asStr())
+  f.str("(e) { return e != null && ")
+  f.str(test.asStr())
+  f.str(" }")
+  push<Frag>(&mut cx.rw.tail, f)
+  var at = @cast<u32>(known.names.len())
+  push<ByteBuf>(&mut known.names, name)
+  match known.index.insert(text, at) {
+    .Ok(_) => {},
+    .Err(_) => { oom() },
+  }
+  return at
+}
+
+/// `catchTag("A", f)` is `catchIf(test, f)` with a test it builds anew for every
+/// call. Both decide between data-first and data-last by whether the first
+/// argument is an effect, so every call form carries over argument by argument.
+fn nameCatchTag(cx: &mut Cx, known: &mut Predicates, id: NodeId) {
+  var call = match callOf(cx.apis, id) {
+    .Some(c) => c,
+    .None => { return },
+  }
+  if (call.spread || !isApi(cx.apis, &call.api, .Effect, "catchTag") || isTaken(cx, id)) return
+  var at = tagArgument(cx, call.args)
+  if (at == NONE) return
+  var tag = unwrap(cx, cx.ast.item(call.args, at))
+  var property = NONE
+  if let .Call { callee, .. } = cx.ast.node(id) {
+    if let .Member { property: p, .. } = cx.ast.node(unwrap(cx, callee)) { property = p }
+  }
+  // A `catchTag` imported by name gives no way to reach `catchIf`.
+  if (property == NONE || cx.rw.has(property) || cx.rw.has(tag)) return
+  var name = cx.frag()
+  name.str("catchIf")
+  _ = cx.rw.replaceRaw(property, name)
+  var which = predicateFor(cx, known, tag)
+  var test = cx.frag()
+  test.str(known.names.at(which).asStr())
+  _ = cx.rw.replace(tag, .Primary, test)
+  cx.optimized("pipe", id, "catchTag tests a shared predicate")
+}
+
+fn isCall(cx: &Cx, id: NodeId) -> bool {
+  // Nodes the parser gave up on have no parent.
+  if (cx.scopes.parent(id) == NONE) return false
+  return match cx.ast.node(id) { .Call { .. } => true, _ => false }
+}
+
+pub fn run(cx: &mut Cx) {
+  var known = Predicates {
+    .index = HashMap<str, u32>.new(cx.alloc), .names = Vec<ByteBuf>.new(cx.alloc)
+  }
+  for (var id = 0u32; id < cx.ast.len(); id++) {
+    if (!isCall(cx, id)) continue
+    nameCatchTag(cx, &mut known, id)
+    if (cx.rw.has(id)) continue
+    match pipeOf(cx.apis, id) {
+      .Some(p) => { nestPipe(cx, id, p) },
+      .None => { applyAtOnce(cx, id) },
+    }
+  }
+}
+
+static if (Build.isTest) {
+  /// An expression, and what a pass turns it into.
+  pub struct Rewrite {
+    pub source: str<'static>,
+    /// Empty if the pass leaves it alone.
+    pub expected: str<'static>,
+  }
+
+  const PRELUDE: str = "import { Effect, flow, Option, pipe, Schema } from 'effect'\n"
+  "import { Imported } from './other.mjs'\n"
+  "const User = Schema.Struct({}), names = ['a'], f = (x) => x, load = () => Effect.void\n"
+  "let u, late\n"
+  "const change = () => { late = f }\n"
+  "u = "
+
+  /// The declarations a pass appends are left out of the comparison.
+  pub fn expectRewrites(pass: *fn(&mut Cx), rows: []const Rewrite) {
+    var a = testAlloc()
+    for (var i = 0usize; i < rows.len; i++) {
+      var text = ByteBuf.new(a)
+      put(&mut text, PRELUDE)
+      put(&mut text, rows[i].source)
+      var src = text.asStr()
+      var ast = match parse(a, src, .Js) {
+        .Ok(tree) => tree,
+        .Err(_) => {
+          check(false, rows[i].source)
+          return
+        },
+      }
+      var scopes = scope.analyze(a, &ast, src)
+      var apis = api.build(a, src, &ast, &scopes)
+      var cx = Cx.new(a, src, &ast, &scopes, &apis, { false, false })
+      pass(&mut cx)
+      cx.rw.tail.clear()
+      var p = Printer.new(a, src, &ast, &scopes.parents, &cx.rw, { NONE, "" })
+      p.file()
+      var actual = p.out.asStr()[PRELUDE.len..]
+      var expected = rows[i].expected.len == 0 ? rows[i].source : rows[i].expected
+      if (actual != expected) reportStrDiffFailure(rows[i].source, "", expected, actual)
+    }
+  }
+}
+
+test "stages are applied directly unless the order of evaluation would show" {
+  expectRewrites(run, {
+    { "load().pipe(Effect.map(f), Effect.as(1))", "Effect.as(Effect.map(load(), f), 1)" },
+    { "pipe(u, Effect.map(f), f)", "f(Effect.map(u, f))" },
+    { "Effect.void.pipe(\n  // why\n  Effect.map(f),\n)", "Effect.map(Effect.void,\n  // why\n  f\n)" },
+    { "flow(Effect.map(f), f)(Effect.void)", "f(Effect.map(Effect.void, f))" },
+    { "Effect.catchTag(u, 'A', f)", "Effect.catchIf(u, isA$1, f)" },
+    { "u.pipe(Effect.catchTag(['A', 'B'], f))", "u.pipe(Effect.catchIf(isAOrB$1, f))" },
+    { "Effect.void.pipe(u.wrap)", "(0, u.wrap)(Effect.void)" },
+    // Not known to be the pipe of the library, or how the stage is called.
+    { "u.pipe(Effect.map(f))" },
+    { "Effect.void.pipe(...u)" },
+    { "pipe(u, Effect.catchTags({}))" },
+    // The spans record where these are written.
+    {
+      "Effect.void.pipe(Effect.withSpan('a'), Effect.map(f))", "Effect.map(Effect.void.pipe(Effect.withSpan('a')), f)"
+    },
+    // `f`, `timeout` and `u()` run in the order written.
+    {
+      "Effect.void.pipe(Effect.map(f), f, Effect.as(u()))", "Effect.map(Effect.void, f).pipe(f, Effect.as(u()))"
+    },
+    { "Effect.void.pipe(Effect.timeout(u), Effect.as(u()))" },
+    { "load().pipe(late)" },
+    // The number has no `pipe` for the stage that has to stay.
+    { "Option.some(1).pipe(Option.getOrNull, u())" },
+    { "flow(Effect.as(u()))(u())" },
+  })
+}

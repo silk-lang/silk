@@ -1,0 +1,435 @@
+//! Enums and namespaces. Both become a function that fills an object:
+//! `var E; (function (E) { ... })(E || (E = {}));`
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import base.util { push, put, putNum }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import passes.ts.constants { Constants, Value }
+import passes.ts.text {
+  byteAt, copyStatements, declarationIn, eraseLines, keepLines, skipToken, skipTrivia, statementOf, statementsOf
+}
+import sema.scope { SymbolId, contains }
+import syntax.ast { List, NONE, NodeId }
+
+/// A container whose function parameter cannot have the container's name,
+/// because something inside declares that name again.
+struct Renamed {
+  node: NodeId,
+  name: ByteBuf,
+}
+
+pub owned struct Containers {
+  nodes: Vec<NodeId>,
+  renamed: Vec<Renamed>,
+}
+
+fn nameOf(cx: &Cx, container: NodeId) -> NodeId {
+  return match cx.ast.node(container) {
+    .TsEnum { name, .. } => name,
+    .TsNamespace { name, .. } => name,
+    .Func { name, .. } => name,
+    .Class { name, .. } => name,
+    .TsImportEquals { name, .. } => name,
+    _ => NONE,
+  }
+}
+
+fn symbolOfDecl(cx: &Cx, decl: NodeId) -> SymbolId {
+  var name = nameOf(cx, decl)
+  return name == NONE ? NONE : cx.scopes.symbol(name)
+}
+
+fn isNamespace(cx: &Cx, id: NodeId) -> bool {
+  if (id == NONE) return false
+  if let .TsNamespace { .. } = cx.ast.node(id) { return true }
+  return false
+}
+
+fn isContainer(cx: &Cx, id: NodeId) -> bool {
+  if let .TsEnum { .. } = cx.ast.node(id) { return true }
+  return isNamespace(cx, id)
+}
+
+/// `B` of `namespace A.B {}`, which A exports without saying so.
+fn isDotted(cx: &Cx, id: NodeId) -> bool {
+  if (!isNamespace(cx, id) || !isNamespace(cx, cx.scopes.parent(id))) return false
+  var outer = nameOf(cx, cx.scopes.parent(id))
+  return byteAt(cx.src, skipTrivia(cx.src, cx.ast.end(outer))) == '.'
+}
+
+/// The namespace that exports the declaration `decl`, or NONE.
+fn exporterOf(cx: &Cx, decl: NodeId) -> NodeId {
+  if (isDotted(cx, decl)) return cx.scopes.parent(decl)
+  var stmt = statementOf(cx, decl)
+  if (stmt == decl) return NONE
+  var up = cx.scopes.parent(stmt)
+  return isNamespace(cx, up) ? up : NONE
+}
+
+/// Whether a namespace holds anything that exists at run time.
+fn hasValues(cx: &Cx, namespace: NodeId) -> bool {
+  var body = statementsOf(cx, namespace)
+  for (var i = 0u32; i < body.len; i++) {
+    var stmt = cx.ast.item(body, i)
+    var decl = declarationIn(cx, stmt)
+    if (decl == NONE) return true
+    match cx.ast.node(decl) {
+      .Erase { .. } => {},
+      .TsNamespace { .. } => { if (hasValues(cx, decl)) return true },
+      .TsImportEquals { .. } => { if (stmt != decl) return true },
+      _ => { return true },
+    }
+  }
+  return false
+}
+
+fn isValueDecl(cx: &Cx, decl: NodeId) -> bool {
+  return match cx.ast.node(decl) {
+    .TsEnum { .. } => true,
+    .TsNamespace { .. } => hasValues(cx, decl),
+    .Func { .. } | .Class { .. } => true,
+    _ => false,
+  }
+}
+
+/// A namespace that only holds types.
+pub fn isErased(cx: &Cx, decl: NodeId) -> bool {
+  return isNamespace(cx, decl) && !hasValues(cx, decl)
+}
+
+/// Whether statements `0..to` of `block` declare `sym` with a run-time value.
+fn declaresIn(cx: &Cx, block: NodeId, to: u32, sym: SymbolId) -> bool {
+  var body = statementsOf(cx, block)
+  for (var i = 0u32; i < to && i < body.len; i++) {
+    var decl = declarationIn(cx, cx.ast.item(body, i))
+    if (decl != NONE && isValueDecl(cx, decl) && symbolOfDecl(cx, decl) == sym) return true
+  }
+  return false
+}
+
+/// Whether a namespace symbol exists at run time: any of its bodies, or the
+/// class, function or enum it extends.
+pub fn namespaceHasValue(cx: &Cx, sym: SymbolId) -> bool {
+  var decl = cx.scopes.symbols.at(sym).decl
+  if (decl == NONE) return false
+  return declaresIn(cx, cx.scopes.parent(statementOf(cx, decl)), NONE, sym)
+}
+
+fn indexIn(cx: &Cx, body: List, stmt: NodeId) -> u32 {
+  for (var i = 0u32; i < body.len; i++) {
+    if (cx.ast.item(body, i) == stmt) return i
+  }
+  return body.len
+}
+
+fn isDeclaredBefore(cx: &Cx, decl: NodeId) -> bool {
+  var stmt = statementOf(cx, decl)
+  var block = cx.scopes.parent(stmt)
+  return declaresIn(cx, block, indexIn(cx, statementsOf(cx, block), stmt), symbolOfDecl(cx, decl))
+}
+
+/// Something inside `container` declares its name again.
+fn isShadowed(cx: &Cx, container: NodeId) -> bool {
+  var name = nameOf(cx, container)
+  var own = cx.scopes.symbol(name)
+  var text = cx.text(name)
+  for (var i = 0u32; i < cx.scopes.symbols.len(); i++) {
+    var sym = cx.scopes.symbols.at(i)
+    if (i == own || sym.decl == NONE || cx.text(sym.name) != text) continue
+    if let .TsEnumMember { .. } = cx.ast.node(sym.decl) { continue }
+    if (contains(cx.scopes, container, sym.decl)) return true
+  }
+  return false
+}
+
+pub fn collect(cx: &mut Cx) -> Containers {
+  var out = Containers { .nodes = Vec<NodeId>.new(cx.alloc), .renamed = Vec<Renamed>.new(cx.alloc) }
+  for (var i = 0u32; i < cx.ast.len(); i++) {
+    if (!isContainer(cx, i)) continue
+    push<NodeId>(&mut out.nodes, i)
+    if (!isShadowed(cx, i)) continue
+    var base = cx.text(nameOf(cx, i))
+    push<Renamed>(&mut out.renamed, Renamed { .node = i, .name = cx.fresh(base) })
+  }
+  return out
+}
+
+/// `export const a = 1, { b } = c` as assignments, whose targets `qualify` rewrites.
+fn exportedVariables(cx: &Cx, frag: &mut Frag, stmt: NodeId, decls: List) {
+  var at = cx.ast.start(stmt)
+  var written = false
+  for (var i = 0u32; i < decls.len; i++) {
+    var decl = cx.ast.item(decls, i)
+    if let .Declarator { target, init, .. } = cx.ast.node(decl) {
+      keepLines(frag, cx.src, at, cx.ast.start(decl))
+      at = cx.ast.end(decl)
+      if (init == NONE) continue
+      var isPattern = match cx.ast.node(target) {
+        .ObjectPat { .. } | .ArrayPat { .. } => true,
+        _ => false,
+      }
+      // A leading bracket could continue an unterminated line.
+      if (written) frag.str(", ")
+      else if (isPattern) frag.str(";")
+      written = true
+      if (isPattern) frag.str("(")
+      frag.node(target)
+      frag.str(" = ")
+      frag.expr(init, .Assign)
+      if (isPattern) frag.str(")")
+    }
+  }
+  if (written) frag.str(";")
+}
+
+fn namespaceBody(cx: &Cx, frag: &mut Frag, id: NodeId, body: List) {
+  // The braces of `namespace A.B {}` belong to B.
+  var dotted = body.len > 0 && isDotted(cx, cx.ast.item(body, 0))
+  var at = skipToken(cx.src, cx.ast.end(nameOf(cx, id)), '{')
+  if (dotted) {
+    at = cx.ast.start(cx.ast.item(body, 0))
+    frag.str(" ")
+  }
+  at = copyStatements(cx, frag, body, 0, body.len, at)
+  if (dotted) frag.str(" ")
+  else frag.source(at, cx.ast.end(id) - 1)
+}
+
+fn isZero(v: Value) -> bool {
+  return match v {
+    .Int(n) => n == 0,
+    .Unknown | .Num | .Str { .. } => false,
+  }
+}
+
+/// Appends the key of an enum member as an expression.
+fn memberKey(cx: &Cx, frag: &mut Frag, key: NodeId) {
+  if let .Name = cx.ast.node(key) {
+    frag.str("\"")
+    frag.str(cx.text(key))
+    frag.str("\"")
+    return
+  }
+  frag.node(key)
+}
+
+impl Containers {
+  /// Appends the name `container` has inside its own body.
+  fn param(self: &Self, cx: &Cx, frag: &mut Frag, container: NodeId) {
+    for (var i = 0usize; i < self.renamed.len(); i++) {
+      if (self.renamed.at(i).node != container) continue
+      frag.str(self.renamed.at(i).name.asStr())
+      return
+    }
+    frag.str(cx.text(nameOf(cx, container)))
+  }
+
+  /// Replaces all enums, namespaces and names that live on their objects.
+  pub fn emit(self: &Self, cx: &mut Cx) {
+    if (self.nodes.len() == 0) return
+    for (var i = 0u32; i < cx.ast.len(); i++) {
+      match cx.ast.node(i) {
+        .Ident => { self.qualify(cx, i) },
+        .ExportNamed { decl, .. } => {
+          if (decl != NONE && isNamespace(cx, cx.scopes.parent(i))) self.exported(cx, i, decl)
+        },
+        _ => {},
+      }
+    }
+    var constants = Constants.new(cx.alloc)
+    for (var i = 0usize; i < self.nodes.len(); i++) self.container(cx, *self.nodes.at(i), &mut constants)
+  }
+
+  /// The body around `id` that belongs to the same enum or namespace as `home`.
+  fn bodyAround(self: &Self, cx: &Cx, id: NodeId, home: NodeId) -> NodeId {
+    var sym = symbolOfDecl(cx, home)
+    var up = cx.scopes.parent(id)
+    while (up != NONE) {
+      if (isContainer(cx, up) && symbolOfDecl(cx, up) == sym) return up
+      up = cx.scopes.parent(up)
+    }
+    return NONE
+  }
+
+  /// The body whose object holds the variable `id` names, or NONE for a name
+  /// that is an ordinary binding where `id` stands.
+  fn ownerOf(self: &Self, cx: &Cx, id: NodeId) -> NodeId {
+    var sym = cx.scopes.symbol(id)
+    if (sym == NONE) return NONE
+    var decl = cx.scopes.symbols.at(sym).decl
+    if (decl == NONE) return NONE
+    match cx.ast.node(decl) {
+      .TsEnumMember { .. } => { return self.bodyAround(cx, id, cx.scopes.parent(decl)) },
+      .Declarator { .. } => {
+        var home = exporterOf(cx, cx.scopes.parent(decl))
+        return home == NONE ? NONE : self.bodyAround(cx, id, home)
+      },
+      .TsImportEquals { .. } => {
+        var home = exporterOf(cx, decl)
+        return home == NONE ? NONE : self.bodyAround(cx, id, home)
+      },
+      .Func { .. } | .Class { .. } | .TsEnum { .. } | .TsNamespace { .. } => {
+        var home = exporterOf(cx, decl)
+        if (home == NONE) return NONE
+        var body = self.bodyAround(cx, id, home)
+        if (body == NONE || declaresIn(cx, body, NONE, sym)) return NONE
+        return body
+      },
+      _ => { return NONE },
+    }
+    return NONE
+  }
+
+  /// `x` becomes `N.x` when N exports the variable x.
+  fn qualify(self: &Self, cx: &mut Cx, id: NodeId) {
+    var owner = self.ownerOf(cx, id)
+    if (owner == NONE) return
+    var frag = cx.frag()
+    self.param(cx, &mut frag, owner)
+    frag.str(".")
+    frag.str(cx.text(id))
+    _ = cx.rw.replaceRaw(id, frag) // `N.x` fits wherever a name does
+  }
+
+  /// `export` of a variable, function, class or alias inside a namespace.
+  fn exported(self: &Self, cx: &mut Cx, stmt: NodeId, decl: NodeId) {
+    var frag = cx.frag()
+    match cx.ast.node(decl) {
+      .VarDecl { decls, .. } => { exportedVariables(cx, &mut frag, stmt, decls) },
+      .Func { name, .. } => { self.exportedBinding(cx, &mut frag, stmt, decl, name) },
+      .Class { name, .. } => { self.exportedBinding(cx, &mut frag, stmt, decl, name) },
+      .TsImportEquals { name, value } => {
+        frag.node(name)
+        frag.str(" = ")
+        frag.node(value)
+        frag.str(";")
+      },
+      _ => { return },
+    }
+    _ = cx.rw.replaceRaw(stmt, frag)
+  }
+
+  fn exportedBinding(self: &Self, cx: &Cx, frag: &mut Frag, stmt: NodeId, decl: NodeId, name: NodeId) {
+    frag.node(decl)
+    frag.str(" ")
+    self.param(cx, frag, cx.scopes.parent(stmt))
+    frag.str(".")
+    frag.str(cx.text(name))
+    frag.str(" = ")
+    frag.str(cx.text(name))
+    frag.str(";")
+  }
+
+  fn container(self: &Self, cx: &mut Cx, id: NodeId, constants: &mut Constants) {
+    var stmt = statementOf(cx, id)
+    if (cx.rw.has(stmt)) return
+    if (isErased(cx, id)) {
+      eraseLines(cx, stmt)
+      return
+    }
+    var name = cx.text(nameOf(cx, id))
+    var exporter = exporterOf(cx, id)
+    var top = cx.scopes.parent(stmt) == cx.ast.root
+    var frag = cx.frag()
+    if (isDeclaredBefore(cx, id)) {
+      // A leading `(` could continue an unterminated line.
+      frag.str(";")
+    } else {
+      if (top && stmt != id) frag.str("export ")
+      frag.str(top ? "var " : "let ")
+      frag.str(name)
+      frag.str("; ")
+    }
+    frag.str("(function (")
+    self.param(cx, &mut frag, id)
+    frag.str(") {")
+    match cx.ast.node(id) {
+      .TsEnum { members, .. } => { self.enumBody(cx, &mut frag, id, members, constants) },
+      .TsNamespace { body, .. } => { namespaceBody(cx, &mut frag, id, body) },
+      _ => {},
+    }
+    frag.str("})(")
+    if (exporter == NONE) {
+      frag.str(name)
+      frag.str(" || (")
+      frag.str(name)
+    } else {
+      frag.str(name)
+      frag.str(" = ")
+      self.param(cx, &mut frag, exporter)
+      frag.str(".")
+      frag.str(name)
+      frag.str(" || (")
+      self.param(cx, &mut frag, exporter)
+      frag.str(".")
+      frag.str(name)
+    }
+    frag.str(" = {}));")
+    _ = cx.rw.replaceRaw(stmt, frag)
+  }
+
+  fn enumBody(self: &Self, cx: &Cx, frag: &mut Frag, id: NodeId, members: List, constants: &mut Constants) {
+    var at = skipToken(cx.src, cx.ast.end(nameOf(cx, id)), '{')
+    for (var i = 0u32; i < members.len; i++) {
+      var member = cx.ast.item(members, i)
+      frag.source(at, cx.ast.start(member))
+      self.enumMember(cx, frag, id, members, i, constants)
+      at = cx.ast.end(member)
+      var comma = skipTrivia(cx.src, at)
+      if (byteAt(cx.src, comma) != ',') continue
+      frag.source(at, comma)
+      at = comma + 1
+    }
+    frag.source(at, cx.ast.end(id) - 1)
+  }
+
+  /// `E[E["A"] = 0] = "A";`, or `E["A"] = "a";` for a string.
+  fn enumMember(self: &Self, cx: &Cx, frag: &mut Frag, id: NodeId, members: List, i: u32, constants: &mut Constants) {
+    var member = cx.ast.item(members, i)
+    if let .TsEnumMember { key, init } = cx.ast.node(member) {
+      var value = constants.member(cx, member)
+      var isString = match value {
+        .Str { .. } => true,
+        .Unknown | .Int(_) | .Num => false,
+      }
+      if (!isString) {
+        self.param(cx, frag, id)
+        frag.str("[")
+      }
+      self.param(cx, frag, id)
+      frag.str("[")
+      memberKey(cx, frag, key)
+      frag.str("] = ")
+      // tsc writes the constant 0 even where evaluating the initialiser gives -0.
+      if (init != NONE && !isZero(value)) frag.expr(init, .Assign)
+      else self.autoValue(cx, frag, id, members, i, value)
+      if (!isString) {
+        frag.str("] = ")
+        memberKey(cx, frag, key)
+      }
+      frag.str(";")
+    }
+  }
+
+  /// The value of a member without an initialiser: one more than the previous.
+  fn autoValue(self: &Self, cx: &Cx, frag: &mut Frag, id: NodeId, members: List, i: u32, value: Value) {
+    match value {
+      .Int(n) => {
+        var digits = ByteBuf.new(cx.alloc)
+        if (n < 0) put(&mut digits, "-")
+        putNum(&mut digits, @cast<u64>(n < 0 ? -n : n))
+        frag.str(digits.asStr())
+      },
+      .Num => {
+        self.param(cx, frag, id)
+        frag.str("[")
+        if (i > 0) {
+          if let .TsEnumMember { key, .. } = cx.ast.node(cx.ast.item(members, i - 1)) { memberKey(cx, frag, key) }
+        }
+        frag.str("] + 1")
+      },
+      .Unknown | .Str { .. } => { frag.str("void 0") },
+    }
+  }
+}

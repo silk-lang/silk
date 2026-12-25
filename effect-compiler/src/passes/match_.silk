@@ -1,0 +1,1126 @@
+//! Matchers become conditional expressions.
+//!
+//! ```js
+//! Match.value(shape).pipe(
+//!   Match.tag("Circle", ({ radius }) => Math.PI * radius ** 2),
+//!   Match.orElse(() => 0)
+//! )
+//! ```
+//!
+//! prints as
+//!
+//! ```js
+//! shape?._tag === "Circle" ? Math.PI * shape.radius ** 2
+//!   : 0
+//! ```
+//!
+//! and a `Match.type` matcher as an arrow function around the same expression. The
+//! library evaluates all patterns and handlers first and then tries the cases in
+//! order, so everything that could show the difference is evaluated up front.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import base.util { push, put }
+import emit.rewrite { Frag, Prec }
+import passes.cx { Cx }
+import passes.hoist { isClosedSchema }
+import passes.inline {
+  Locals, Value, apply, breakBefore, copyValue, ignoresReceiver, isIdentifierText, isSteady, isSteadyName, joinValues, memberValue, nodeValue, propertyAccess, propertyFunction, propertyKey, putValue, textValue, wordValue
+}
+import passes.pipe { unwrap }
+import sema.api { Api, Mod, apiOf, callOf, isApi, isClosed, isHarmless, pipeOf }
+import sema.scope { SymbolId, isConstant }
+import syntax.ast { BinOp, List, NONE, NodeId }
+test import passes.pipe { expectRewrites }
+
+// ---- stages
+enum StageKind : u8 {
+  Unknown,
+  When,
+  Not,
+  WhenOr,
+  WhenAnd,
+  Tag,
+  Fields, // `tags({ A: f })`
+  Literals, // `literals({ a: f })`
+  Nothing, // `withReturnType()`
+  OrElse,
+  Exhaustive,
+  Absurd,
+  AsOption,
+  AsResult,
+}
+
+struct Stage {
+  /// As written.
+  node: NodeId,
+  kind: StageKind,
+  args: List,
+  /// Str naming the property that `discriminator` tests; NONE for `_tag`.
+  field: NodeId,
+  /// Ends the matcher, throwing when no case applies.
+  isExhaustive: bool,
+}
+
+struct StageName {
+  name: str<'static>,
+  kind: StageKind,
+  isExhaustive: bool,
+}
+
+const CALLS: []const StageName = {
+  { "when", .When, false },
+  { "not", .Not, false },
+  { "whenOr", .WhenOr, false },
+  { "whenAnd", .WhenAnd, false },
+  { "tag", .Tag, false },
+  { "tags", .Fields, false },
+  { "tagsExhaustive", .Fields, true },
+  { "literals", .Literals, false },
+  { "literalsExhaustive", .Literals, true },
+  { "withReturnType", .Nothing, false },
+  { "orElse", .OrElse, false },
+}
+
+const BY_FIELD: []const StageName = {
+  { "discriminator", .Tag, false }, { "discriminators", .Fields, false }, { "discriminatorsExhaustive", .Fields, true }
+}
+
+/// Stages that are no calls.
+const ENDS: []const StageName = {
+  { "exhaustive", .Exhaustive, false },
+  { "orElseAbsurd", .Absurd, false },
+  { "option", .AsOption, false },
+  { "result", .AsResult, false },
+}
+
+fn unknownStage(node: NodeId) -> Stage {
+  return { node, .Unknown, { 0, 0 }, NONE, false }
+}
+
+fn find(cx: &Cx, names: []const StageName, api: &Api) -> Option<StageName> {
+  for (var i = 0usize; i < names.len; i++) {
+    if (isApi(cx.apis, api, .Match, names[i].name)) return .Some(names[i])
+  }
+  return .None
+}
+
+fn hasSpread(cx: &Cx, list: List) -> bool {
+  for (var i = 0u32; i < list.len; i++) {
+    match cx.ast.node(cx.ast.item(list, i)) { .Spread { .. } => { return true }, _ => {} }
+  }
+  return false
+}
+
+/// `Match.discriminator("kind")(...)`
+fn fieldStage(cx: &Cx, node: NodeId, core: NodeId) -> Stage {
+  var stage = unknownStage(node)
+  if let .Call { optional, callee, args, .. } = cx.ast.node(core) {
+    var made = match callOf(cx.apis, callee) {
+      .Some(c) => c,
+      .None => { return stage },
+    }
+    if (optional || made.spread || made.args.len != 1 || hasSpread(cx, args)) return stage
+    var field = unwrap(cx, cx.ast.item(made.args, 0))
+    match cx.ast.node(field) { .Str => {}, _ => { return stage } }
+    if let .Some(known) = find(cx, BY_FIELD, &made.api) {
+      return { node, known.kind, args, field, known.isExhaustive }
+    }
+  }
+  return stage
+}
+
+fn stageOf(cx: &Cx, node: NodeId) -> Stage {
+  var core = unwrap(cx, node)
+  var stage = unknownStage(node)
+  if let .Some(api) = apiOf(cx.apis, core) {
+    if let .Some(known) = find(cx, ENDS, &api) { stage.kind = known.kind }
+    return stage
+  }
+  var call = match callOf(cx.apis, core) {
+    .Some(c) => c,
+    .None => { return fieldStage(cx, node, core) },
+  }
+  if (call.spread) return stage
+  if let .Some(known) = find(cx, CALLS, &call.api) {
+    return { node, known.kind, call.args, NONE, known.isExhaustive }
+  }
+  return stage
+}
+
+fn isLast(stage: &Stage) -> bool {
+  if (stage.isExhaustive) return true
+  return match stage.kind {
+    .OrElse | .Exhaustive | .Absurd | .AsOption | .AsResult => true,
+    .Unknown | .When | .Not | .WhenOr | .WhenAnd | .Tag | .Fields | .Literals | .Nothing => false,
+  }
+}
+
+/// How the file calls a module of the library. Empty unless the name means the
+/// module everywhere, and is used as a value, without which the import may go.
+fn moduleName<'a>(cx: &Cx<'a>, mod: Mod) -> str<'a> {
+  for (var i = 0usize; i < cx.apis.imports.len(); i++) {
+    var known = *cx.apis.imports.at(i)
+    if (known.mod != mod || known.isRoot || known.member.start != known.member.end) continue
+    var symbol = cx.scopes.info(known.symbol)
+    if (symbol.refCount == 0) continue
+    var name = cx.text(symbol.name)
+    for (var k = 0usize; k < cx.scopes.symbols.len(); k++) {
+      if (@cast<SymbolId>(k) != known.symbol && cx.text(cx.scopes.symbols.at(k).name) == name) return ""
+    }
+    return name
+  }
+  return ""
+}
+
+// ---- patterns
+/// What a pattern tests, as far as the compiler can tell from its text.
+enum Shape {
+  Unknown,
+  Any,
+  Defined,
+  NonEmptyString,
+  Record,
+  TypeOf(str<'static>),
+  InstanceOf(NodeId),
+  Is(List),
+  /// `value === pattern`
+  Primitive,
+  /// A function deciding with `true`.
+  Guard,
+  Properties(List),
+}
+
+struct TypeTest {
+  name: str<'static>,
+  predicate: str<'static>,
+  type_: str<'static>,
+}
+
+const TYPE_TESTS: []const TypeTest = {
+  { "string", "isString", "string" },
+  { "number", "isNumber", "number" },
+  { "boolean", "isBoolean", "boolean" },
+  { "bigint", "isBigInt", "bigint" },
+  { "symbol", "isSymbol", "symbol" },
+}
+
+fn apiShape(cx: &Cx, api: &Api) -> Shape {
+  for (var i = 0usize; i < TYPE_TESTS.len; i++) {
+    var known = isApi(cx.apis, api, .Match, TYPE_TESTS[i].name) || isApi(cx.apis, api, .Predicate, TYPE_TESTS[i].predicate)
+    if (known) return .TypeOf(TYPE_TESTS[i].type_)
+  }
+  if (isApi(cx.apis, api, .Match, "any")) return .Any
+  if (isApi(cx.apis, api, .Match, "defined")) return .Defined
+  if (isApi(cx.apis, api, .Match, "nonEmptyString")) return .NonEmptyString
+  if (isApi(cx.apis, api, .Match, "record")) return .Record
+  return .Guard
+}
+
+fn callShape(cx: &Cx, id: NodeId) -> Shape {
+  if let .Some(call) = callOf(cx.apis, id) {
+    if (call.spread) return .Unknown
+    var isClass = isApi(cx.apis, &call.api, .Match, "instanceOf") || isApi(cx.apis, &call.api, .Match, "instanceOfUnsafe")
+    if (isClass && call.args.len == 1) return .InstanceOf(cx.ast.item(call.args, 0))
+    if (isApi(cx.apis, &call.api, .Match, "is") && call.args.len > 0) return .Is(call.args)
+  }
+  return ignoresReceiver(cx, id) ? .Guard : .Unknown
+}
+
+fn isPrimitiveOp(op: BinOp) -> bool {
+  return op != .And && op != .Or && op != .Nullish
+}
+
+fn isPrimitiveName(cx: &Cx, id: NodeId) -> bool
+
+/// The value of the expression is no object and no function.
+fn isPrimitive(cx: &Cx, id: NodeId) -> bool {
+  var at = unwrap(cx, id)
+  return match cx.ast.node(at) {
+    .Str | .Num | .BigInt | .True | .False | .Null | .Template { .. } | .Unary { .. } => true,
+    .Binary { op, .. } => isPrimitiveOp(op),
+    .Ident => isPrimitiveName(cx, at),
+    _ => false,
+  }
+}
+
+fn isPrimitiveName(cx: &Cx, id: NodeId) -> bool {
+  if (!isSteadyName(cx, id)) return false
+  var s = cx.scopes.info(cx.scopes.symbol(id))
+  if (s.decl == NONE) {
+    var name = cx.text(id)
+    return name == "undefined" || name == "NaN" || name == "Infinity"
+  }
+  return match cx.ast.node(s.decl) {
+    .Declarator { target, init, .. } => target == s.name && init != NONE && isPrimitive(cx, init),
+    _ => false,
+  }
+}
+
+/// Certainly neither null nor undefined.
+fn isSolid(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(unwrap(cx, id)) {
+    .Str | .Num | .BigInt | .True | .False | .Template { .. } | .Binary { .. } => true,
+    .Unary { op, .. } => op != .Void,
+    _ => false,
+  }
+}
+
+/// Keys that arrays and numbers cannot be mistaken for, each used once.
+fn hasPlainKeys(cx: &Cx, props: List) -> bool {
+  for (var i = 0u32; i < props.len; i++) {
+    var key = propertyKey(cx, cx.ast.item(props, i))
+    if (key.len == 0 || key == "__proto__" || (key[0] >= '0' && key[0] <= '9') || key[0] == '-') return false
+    for (var k = 0u32; k < i; k++) {
+      if (propertyKey(cx, cx.ast.item(props, k)) == key) return false
+    }
+  }
+  return true
+}
+
+fn propertyValue(cx: &Cx, prop: NodeId) -> NodeId {
+  return match cx.ast.node(prop) {
+    .Property { kind, value, .. } => kind == .Init || kind == .Shorthand ? value : NONE,
+    _ => NONE,
+  }
+}
+
+fn shapeOf(cx: &Cx, id: NodeId) -> Shape
+
+fn isKnown(cx: &Cx, id: NodeId) -> bool {
+  return match shapeOf(cx, id) {
+    .Unknown => false,
+    .InstanceOf(class) => isSteady(cx, class),
+    .Is(list) => {
+      for (var i = 0u32; i < list.len; i++) {
+        if (!isSteady(cx, cx.ast.item(list, i))) return false
+      }
+      return true
+    },
+    .Properties(props) => {
+      if (!hasPlainKeys(cx, props)) return false
+      for (var i = 0u32; i < props.len; i++) {
+        var value = propertyValue(cx, cx.ast.item(props, i))
+        if (value == NONE || !isKnown(cx, value)) return false
+      }
+      return true
+    },
+    _ => true,
+  }
+}
+
+fn shapeOf(cx: &Cx, id: NodeId) -> Shape {
+  var at = unwrap(cx, id)
+  if let .Some(api) = apiOf(cx.apis, at) { return ignoresReceiver(cx, at) ? apiShape(cx, &api) : .Unknown }
+  if (isPrimitive(cx, at)) return .Primitive
+  return match cx.ast.node(at) {
+    .Func { .. } | .Ident => ignoresReceiver(cx, at) ? .Guard : .Unknown,
+    .Call { .. } => callShape(cx, at),
+    .Object { props } => .Properties(props),
+    _ => .Unknown,
+  }
+}
+
+/// The pattern can match undefined, so a missing property has to be told apart.
+fn needsPresence(cx: &Cx, id: NodeId) -> bool {
+  return match shapeOf(cx, id) {
+    .Unknown | .Any | .Guard | .Is(_) => true,
+    .Primitive => !isSolid(cx, id) && match cx.ast.node(unwrap(cx, id)) { .Null => false, _ => true },
+    .Defined | .NonEmptyString | .Record | .TypeOf(_) | .InstanceOf(_) | .Properties(_) => false,
+  }
+}
+
+/// A guard such as `Schema.is(User)`, the same on every evaluation but costly to make.
+fn isConstantGuard(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(unwrap(cx, id)) {
+    .Call { .. } => isClosedSchema(cx, id) || isClosed(cx.apis, id),
+    _ => false,
+  }
+}
+
+/// The parts of a pattern can be evaluated when they are needed.
+fn isLatePattern(cx: &Cx, id: NodeId) -> bool {
+  return match shapeOf(cx, id) {
+    .Unknown => false,
+    .Primitive | .Guard => isSteady(cx, id) || isConstantGuard(cx, id),
+    .Properties(props) => {
+      for (var i = 0u32; i < props.len; i++) {
+        var value = propertyValue(cx, cx.ast.item(props, i))
+        if (value == NONE || !isLatePattern(cx, value)) return false
+      }
+      return true
+    },
+    _ => true,
+  }
+}
+
+// ---- which matchers can be taken apart
+fn isPlainHandler(cx: &Cx, id: NodeId) -> bool {
+  return id != NONE && isSteady(cx, id) && ignoresReceiver(cx, id)
+}
+
+/// Names that values other than strings turn into when used as a key.
+fn isSpecialKey(key: str) -> bool {
+  return key == "null" || key == "undefined" || key == "true" || key == "false" || key == "NaN" || key == "Infinity"
+}
+
+/// `{ A: f, B: g }`
+fn fieldsProblem(cx: &Cx, args: List) -> str<'static> {
+  if (args.len != 1) return "unexpected number of arguments"
+  if let .Object { props } = cx.ast.node(unwrap(cx, cx.ast.item(args, 0))) {
+    if (!hasPlainKeys(cx, props)) return "handlers under unusual keys"
+    for (var i = 0u32; i < props.len; i++) {
+      var prop = cx.ast.item(props, i)
+      if (isSpecialKey(propertyKey(cx, prop))) return "handlers under unusual keys"
+      if (!isPlainHandler(cx, propertyFunction(cx, prop))) return "a handler is not known to ignore its receiver"
+    }
+    return ""
+  }
+  return "handlers that are not an object literal"
+}
+
+/// `isType`: the matcher outlives its construction, so nothing can be evaluated up front.
+fn casesProblem(cx: &Cx, stage: &Stage, isType: bool) -> str<'static> {
+  var isTag = stage.kind == .Tag
+  var isSingle = stage.kind == .When || stage.kind == .Not
+  if (stage.args.len < 2 || (isSingle && stage.args.len != 2)) return "unexpected number of arguments"
+  for (var i = 0u32; i + 1 < stage.args.len; i++) {
+    var pattern = cx.ast.item(stage.args, i)
+    if (isTag) {
+      match cx.ast.node(unwrap(cx, pattern)) { .Str => {}, _ => { return "a tag that is not a string literal" } }
+      continue
+    }
+    if (!isKnown(cx, pattern)) return "a pattern whose value is not known"
+    if (isType && !isLatePattern(cx, pattern)) return "a pattern that is not constant"
+  }
+  var handler = cx.ast.item(stage.args, stage.args.len - 1)
+  return isPlainHandler(cx, handler) ? "" : "a handler is not known to ignore its receiver"
+}
+
+fn stageProblem(cx: &Cx, stage: &Stage, isType: bool) -> str<'static> {
+  return match stage.kind {
+    .Unknown => "a stage the compiler does not know",
+    .When | .Not | .WhenOr | .WhenAnd | .Tag => casesProblem(cx, stage, isType),
+    .Fields | .Literals => fieldsProblem(cx, stage.args),
+    .Nothing => stage.args.len == 0 ? "" : "unexpected number of arguments",
+    .OrElse => {
+      if (stage.args.len != 1) return "unexpected number of arguments"
+      return !isType || isSteady(cx, cx.ast.item(stage.args, 0)) ? "" : "a fallback that is not constant"
+    },
+    .Exhaustive | .Absurd => "",
+    .AsOption => moduleName(cx, .Option).len > 0 ? "" : "Option is not imported",
+    .AsResult => moduleName(cx, .Result).len > 0 ? "" : "Result is not imported",
+  }
+}
+
+fn problemOf(cx: &Cx, stages: &Vec<Stage>, isType: bool) -> str<'static> {
+  if (stages.len() == 0 || !isLast(stages.at(stages.len() - 1))) return "the matcher is not finished here"
+  for (var i = 0usize; i < stages.len(); i++) {
+    if (i + 1 < stages.len() && isLast(stages.at(i))) return "stages after the matcher is finished"
+    var problem = stageProblem(cx, stages.at(i), isType)
+    if (problem.len > 0) return problem
+  }
+  return ""
+}
+
+// ---- printing
+/// Module-level functions that throw what the library throws.
+owned struct Errors {
+  exhaustive: ByteBuf,
+  orElse: ByteBuf,
+}
+
+fn absurd(cx: &mut Cx, name: &mut ByteBuf, message: str) -> Value {
+  if (name.len() == 0) {
+    var fresh = cx.fresh("absurd")
+    put(name, fresh.asStr())
+    var f = cx.frag()
+    f.str("function ")
+    f.str(name.asStr())
+    f.str("() { throw new Error(\"")
+    f.str(message)
+    f.str("\") }")
+    push<Frag>(&mut cx.rw.tail, f)
+  }
+  var call = wordValue(cx, name.asStr(), .Call)
+  call.text.str("()")
+  return call
+}
+
+struct Test {
+  /// Passing it proves that the value is not null or undefined.
+  isObject: bool,
+  /// Passes always.
+  isCertain: bool,
+}
+
+owned struct Matcher {
+  value: Value,
+  locals: Locals,
+  out: Frag,
+  /// `Option.some(` around the result of every handler, or empty.
+  wrapper: ByteBuf,
+  /// Cases printed with a condition.
+  count: u32,
+  /// Guards of the user run before what comes next.
+  ran: bool,
+  /// A case without a condition was printed, so the rest never runs.
+  isDone: bool,
+}
+
+/// The comparison operators and `!` return booleans, whatever they are given.
+fn isBoolean(cx: &Cx, id: NodeId) -> bool {
+  var at = unwrap(cx, id)
+  return match cx.ast.node(at) {
+    .True | .False => true,
+    .Unary { op, .. } => op == .Not,
+    .Binary { op, left, right } => match op {
+      .Eq | .NotEq | .EqEq | .NotEqEq | .Lt | .LtEq | .Gt | .GtEq | .In | .InstanceOf => true,
+      .And | .Or => isBoolean(cx, left) && isBoolean(cx, right),
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+fn equals(cx: &Cx, a: &Value, b: &Value) -> Value {
+  var v = joinValues(cx, a, " === ", b, .Relational)
+  v.prec = .Equality
+  return v
+}
+
+fn typeIs(cx: &Cx, v: &Value, name: str) -> Value {
+  var f = cx.frag()
+  f.str("typeof ")
+  putValue(&mut f, v, .Unary)
+  f.str(" === \"")
+  f.str(name)
+  f.str("\"")
+  return textValue(f, .Equality)
+}
+
+fn followedBy(cx: &Cx, v: &Value, text: str, prec: Prec) -> Value {
+  var f = cx.frag()
+  putValue(&mut f, v, prec)
+  f.str(text)
+  return textValue(f, prec)
+}
+
+fn negate(cx: &Cx, v: &Value) -> Value {
+  var f = cx.frag()
+  f.str("!")
+  putValue(&mut f, v, .Unary)
+  return textValue(f, .Unary)
+}
+
+/// Adds `next` to the conditions in `all`; the first has nothing to join.
+fn both(cx: &Cx, all: Option<Value>, op: str, next: Value, prec: Prec) -> Value {
+  return match &all {
+    .Some(before) => joinValues(cx, before, op, &next, prec),
+    .None => next,
+  }
+}
+
+impl Matcher {
+  fn new(cx: &Cx, value: Value, locals: Locals) -> Self {
+    return Matcher {
+      .value = value,
+      .locals = locals,
+      .out = cx.frag(),
+      .wrapper = ByteBuf.new(cx.alloc),
+      .count = 0,
+      .ran = false,
+      .isDone = false,
+    }
+  }
+
+  /// An expression evaluated where it is written, or up front when that matters.
+  fn operand(self: &mut Self, cx: &mut Cx, id: NodeId, base: str) -> Value {
+    if (isSteady(cx, id)) return nodeValue(cx, unwrap(cx, id))
+    return self.locals.param(cx, base, id)
+  }
+
+  fn guard(self: &mut Self, cx: &mut Cx, id: NodeId) -> Value {
+    var at = unwrap(cx, id)
+    if (isSteady(cx, at) || !isConstantGuard(cx, at)) return self.operand(cx, at, "guard")
+    if (!cx.rw.has(at)) {
+      var name = cx.fresh("guard")
+      var once = cx.frag()
+      once.str(name.asStr())
+      once.str(" ??= ")
+      once.inner(at)
+      _ = cx.rw.replace(at, .Assign, once)
+      var decl = cx.frag()
+      decl.str("var ")
+      decl.str(name.asStr())
+      push<Frag>(&mut cx.rw.tail, decl)
+    }
+    return nodeValue(cx, at)
+  }
+
+  /// Calls a guard of the user. At the top the library asks for `true`, inside a pattern
+  /// for anything but `false`.
+  fn runGuard(self: &mut Self, cx: &mut Cx, id: NodeId, u: &Value, wanted: str) -> Value {
+    var f = self.guard(cx, id)
+    var result = apply(cx, &f, .Some(u), false)
+    self.ran = true
+    if (result.node != NONE && isBoolean(cx, result.node)) return wanted == " === false" ? negate(cx, &result) : result
+    var tested = followedBy(cx, &result, wanted, .Relational)
+    tested.prec = .Equality
+    return tested
+  }
+
+  /// A test that mentions the value more than once reads it only once.
+  fn pin(self: &mut Self, cx: &mut Cx, u: &Value, pinned: &mut Value) -> Value {
+    if (u.atom) {
+      *pinned = copyValue(cx, u)
+      return copyValue(cx, u)
+    }
+    *pinned = self.locals.temp(cx, "part")
+    var f = cx.frag()
+    putValue(&mut f, pinned, .Primary)
+    f.str(" = ")
+    putValue(&mut f, u, .Assign)
+    return textValue(f, .Assign)
+  }
+
+  fn isRecord(self: &mut Self, cx: &mut Cx, u: &Value, pinned: &mut Value) -> Value {
+    var first = self.pin(cx, u, pinned)
+    var isObject = typeIs(cx, &first, "object")
+    var exists = followedBy(cx, pinned, " !== null", .Relational)
+    exists.prec = .Equality
+    return joinValues(cx, &isObject, " && ", &exists, .And)
+  }
+
+  fn properties(self: &mut Self, cx: &mut Cx, props: List, u: &Value) -> Value {
+    var pinned = wordValue(cx, "", .Primary)
+    var all = self.isRecord(cx, u, &mut pinned)
+    for (var i = 0u32; i < props.len; i++) {
+      var prop = cx.ast.item(props, i)
+      var key = propertyKey(cx, prop)
+      var value = propertyValue(cx, prop)
+      var access = propertyAccess(cx, key)
+      var part = memberValue(cx, &pinned, access.asStr())
+      part.atom = false
+      if (needsPresence(cx, value)) {
+        var f = cx.frag()
+        f.str("\"")
+        f.str(key)
+        f.str("\" in ")
+        putValue(&mut f, &pinned, .Shift)
+        var present = textValue(f, .Relational)
+        all = joinValues(cx, &all, " && ", &present, .And)
+      }
+      var known: Test = { false, false }
+      var test = self.test(cx, value, &part, " !== false", &mut known)
+      if (!known.isCertain) all = joinValues(cx, &all, " && ", &test, .And)
+    }
+    return all
+  }
+
+  /// The condition for the pattern `id` to match `u`.
+  fn test(self: &mut Self, cx: &mut Cx, id: NodeId, u: &Value, wanted: str, known: &mut Test) -> Value {
+    var pinned = wordValue(cx, "", .Primary)
+    known.isObject = true
+    known.isCertain = false
+    match shapeOf(cx, id) {
+      .Any | .Unknown => {
+        known.isObject = false
+        known.isCertain = true
+        return wordValue(cx, "true", .Primary)
+      },
+      .Defined => {
+        var v = followedBy(cx, u, " != null", .Relational)
+        v.prec = .Equality
+        return v
+      },
+      .TypeOf(name) => { return typeIs(cx, u, name) },
+      .NonEmptyString => {
+        var first = self.pin(cx, u, &mut pinned)
+        var isString = typeIs(cx, &first, "string")
+        var length = followedBy(cx, &pinned, ".length > 0", .Call)
+        length.prec = .Relational
+        return joinValues(cx, &isString, " && ", &length, .And)
+      },
+      .Record => {
+        var isObject = self.isRecord(cx, u, &mut pinned)
+        var f = cx.frag()
+        f.str("!Array.isArray(")
+        putValue(&mut f, &pinned, .Assign)
+        f.str(")")
+        var single = textValue(f, .Unary)
+        return joinValues(cx, &isObject, " && ", &single, .And)
+      },
+      .InstanceOf(class) => {
+        var c = nodeValue(cx, class)
+        var f = cx.frag()
+        putValue(&mut f, u, .Relational)
+        f.str(" instanceof ")
+        putValue(&mut f, &c, .Shift)
+        return textValue(f, .Relational)
+      },
+      .Is(list) => {
+        known.isObject = false
+        var first = self.pin(cx, u, &mut pinned)
+        var any: Option<Value> = .None
+        for (var i = 0u32; i < list.len; i++) {
+          var literal = nodeValue(cx, unwrap(cx, cx.ast.item(list, i)))
+          any = .Some(both(cx, any, " || ", equals(cx, i == 0 ? &first : &pinned, &literal), .Or))
+        }
+        return match any { .Some(v) => v, .None => wordValue(cx, "false", .Primary) }
+      },
+      .Primitive => {
+        known.isObject = isSolid(cx, id)
+        var literal = self.operand(cx, id, "pattern")
+        return equals(cx, u, &literal)
+      },
+      .Guard => {
+        known.isObject = false
+        return self.runGuard(cx, id, u, wanted)
+      },
+      .Properties(props) => { return self.properties(cx, props, u) },
+    }
+    return wordValue(cx, "false", .Primary)
+  }
+
+  /// `test ? handler(value) : `, on the line of `at`.
+  fn addCase(self: &mut Self, cx: &mut Cx, test: &Value, known: Test, handler: NodeId, at: NodeId) {
+    if (self.isDone) return
+    var f = nodeValue(cx, handler)
+    var plain = apply(cx, &f, .Some(&self.value), known.isObject)
+    var result = self.wrapped(cx, plain)
+    self.next(cx, at)
+    if (known.isCertain) {
+      self.finish(&result)
+      return
+    }
+    self.count++
+    putValue(&mut self.out, test, .Nullish)
+    self.out.str(" ? ")
+    putValue(&mut self.out, &result, .Assign)
+  }
+
+  fn wrapped(self: &Self, cx: &Cx, v: Value) -> Value {
+    if (self.wrapper.len() == 0) return v
+    var f = cx.frag()
+    f.str(self.wrapper.asStr())
+    putValue(&mut f, &v, .Assign)
+    f.str(")")
+    return textValue(f, .Call)
+  }
+
+  fn next(self: &mut Self, cx: &Cx, at: NodeId) {
+    if (self.out.pieces.len() == 0) return
+    var gap = breakBefore(cx, at)
+    self.out.str(gap)
+    self.out.str(": ")
+  }
+
+  fn finish(self: &mut Self, result: &Value) {
+    putValue(&mut self.out, result, .Assign)
+    self.isDone = true
+  }
+
+  fn addPatterns(self: &mut Self, cx: &mut Cx, stage: &Stage) {
+    var isAnd = stage.kind == .WhenAnd
+    var known: Test = { isAnd, isAnd }
+    var all: Option<Value> = .None
+    var count = stage.args.len - 1
+    for (var i = 0u32; i < count; i++) {
+      var one: Test = { false, false }
+      var wanted = isAnd ? " !== false" : stage.kind == .Not ? " === false" : " === true"
+      var pattern = cx.ast.item(stage.args, i)
+      var subject = copyValue(cx, &self.value)
+      var test = self.test(cx, pattern, &subject, wanted, &mut one)
+      if (stage.kind == .Not) {
+        // A guard was already asked for `false`.
+        var isGuard = match shapeOf(cx, pattern) { .Guard => true, _ => false }
+        if (!isGuard) test = negate(cx, &test)
+        // Failing a pattern proves nothing about the value.
+        known = { false, false }
+      } else if (isAnd) {
+        known.isObject = known.isObject || one.isObject
+        known.isCertain = known.isCertain && one.isCertain
+      } else {
+        known.isObject = i == 0 ? one.isObject : known.isObject && one.isObject
+        known.isCertain = known.isCertain || one.isCertain
+      }
+      all = .Some(both(cx, all, isAnd ? " && " : " || ", test, isAnd ? .And : .Or))
+    }
+    var handler = cx.ast.item(stage.args, count)
+    if let .Some(test) = &all { self.addCase(cx, test, known, handler, stage.node) }
+  }
+
+  /// `value?._tag === "A"`
+  fn tagTest(self: &Self, cx: &Cx, field: NodeId, tag: &Value) -> Value {
+    var f = cx.frag()
+    putValue(&mut f, &self.value, .Call)
+    f.str("?.")
+    var name: str = "_tag"
+    if (field != NONE) name = cx.src[cx.ast.start(field) + 1..cx.ast.end(field) - 1]
+    if (isIdentifierText(name)) {
+      f.str(name)
+    } else {
+      f.str("[")
+      f.node(field)
+      f.str("]")
+    }
+    var read = textValue(f, .Call)
+    return equals(cx, &read, tag)
+  }
+
+  fn addTags(self: &mut Self, cx: &mut Cx, stage: &Stage) {
+    var any: Option<Value> = .None
+    var count = stage.args.len - 1
+    for (var i = 0u32; i < count; i++) {
+      var tag = nodeValue(cx, unwrap(cx, cx.ast.item(stage.args, i)))
+      any = .Some(both(cx, any, " || ", self.tagTest(cx, stage.field, &tag), .Or))
+    }
+    var handler = cx.ast.item(stage.args, count)
+    if let .Some(test) = &any { self.addCase(cx, test, { true, false }, handler, stage.node) }
+  }
+
+  fn addFields(self: &mut Self, cx: &mut Cx, stage: &Stage) {
+    if let .Object { props } = cx.ast.node(unwrap(cx, cx.ast.item(stage.args, 0))) {
+      for (var i = 0u32; i < props.len; i++) {
+        var prop = cx.ast.item(props, i)
+        var key = cx.frag()
+        key.str("\"")
+        key.str(propertyKey(cx, prop))
+        key.str("\"")
+        var tag = textValue(key, .Primary)
+        var test = stage.kind == .Literals ? equals(cx, &self.value, &tag) : self.tagTest(cx, stage.field, &tag)
+        var handler = propertyFunction(cx, prop)
+        self.addCase(cx, &test, { true, false }, handler, prop)
+      }
+    }
+  }
+
+  fn addFallback(self: &mut Self, cx: &mut Cx, stage: &Stage) {
+    var id = cx.ast.item(stage.args, 0)
+    var late = isSteady(cx, id) || (!self.ran && isHarmless(cx.apis, id))
+    var f = late ? nodeValue(cx, id) : self.locals.param(cx, "orElse", id)
+    if (self.isDone) return
+    var result = apply(cx, &f, .Some(&self.value), false)
+    self.next(cx, stage.node)
+    self.finish(&result)
+  }
+
+  /// What happens when no case applies.
+  fn addEnd(self: &mut Self, cx: &mut Cx, stage: &Stage, errors: &mut Errors) {
+    if (self.isDone) return
+    var result = wordValue(cx, "", .Call)
+    if (stage.kind == .Exhaustive || stage.isExhaustive) {
+      result = absurd(cx, &mut errors.exhaustive, "effect/match/Match/exhaustive: absurd")
+    } else if (stage.kind == .Absurd) {
+      result = absurd(cx, &mut errors.orElse, "effect/Match/orElseAbsurd: absurd")
+    } else if (stage.kind == .AsOption) {
+      result.text.str(moduleName(cx, .Option))
+      result.text.str(".none()")
+    } else if (stage.kind == .AsResult) {
+      result.text.str(moduleName(cx, .Result))
+      result.text.str(".fail(")
+      putValue(&mut result.text, &self.value, .Assign)
+      result.text.str(")")
+    } else {
+      return
+    }
+    self.next(cx, stage.node)
+    self.finish(&result)
+  }
+
+  fn add(self: &mut Self, cx: &mut Cx, stage: &Stage) {
+    match stage.kind {
+      .When | .Not | .WhenOr | .WhenAnd => { self.addPatterns(cx, stage) },
+      .Tag => { self.addTags(cx, stage) },
+      .Fields | .Literals => { self.addFields(cx, stage) },
+      .OrElse => { self.addFallback(cx, stage) },
+      .Exhaustive | .Absurd | .AsOption | .AsResult | .Nothing | .Unknown => {},
+    }
+  }
+
+  /// The expression for all stages; `errors` has the functions made so far.
+  fn print(self: &mut Self, cx: &mut Cx, stages: &Vec<Stage>, errors: &mut Errors) -> Value {
+    var end = *stages.at(stages.len() - 1)
+    if (end.kind == .AsOption) {
+      put(&mut self.wrapper, moduleName(cx, .Option))
+      put(&mut self.wrapper, ".some(")
+    } else if (end.kind == .AsResult) {
+      put(&mut self.wrapper, moduleName(cx, .Result))
+      put(&mut self.wrapper, ".succeed(")
+    }
+    for (var i = 0usize; i < stages.len(); i++) self.add(cx, stages.at(i))
+    self.addEnd(cx, &end, errors)
+    var body = cx.frag()
+    body.append(&self.out)
+    return textValue(body, self.count == 0 ? .Seq : .Cond)
+  }
+}
+
+// ---- finding matchers
+enum Source : u8 {
+  None,
+  Value, // `Match.value(x)`
+  Type, // `Match.type<T>()`
+}
+
+owned struct Found {
+  source: Source,
+  /// The matched expression of `Match.value`, else NONE.
+  subject: NodeId,
+  stages: Vec<Stage>,
+}
+
+fn sourceOf(cx: &Cx, id: NodeId, subject: &mut NodeId) -> Source {
+  if let .Some(call) = callOf(cx.apis, id) {
+    if (call.spread) return .None
+    if (isApi(cx.apis, &call.api, .Match, "type") && call.args.len == 0) return .Type
+    if (isApi(cx.apis, &call.api, .Match, "value") && call.args.len == 1) {
+      *subject = cx.ast.item(call.args, 0)
+      return .Value
+    }
+  }
+  return .None
+}
+
+fn isMatchApi(cx: &Cx, id: NodeId, name: str) -> bool {
+  return match apiOf(cx.apis, id) {
+    .Some(api) => isApi(cx.apis, &api, .Match, name),
+    .None => false,
+  }
+}
+
+fn addStages(cx: &Cx, found: &mut Found, nodes: &Vec<NodeId>, from: usize) {
+  for (var i = from; i < nodes.len(); i++) push<Stage>(&mut found.stages, stageOf(cx, *nodes.at(i)))
+}
+
+/// `Match.valueTags(x, { ... })` and `Match.typeTags<T>()({ ... })`
+fn findTags(cx: &Cx, id: NodeId, found: &mut Found) {
+  if let .Some(call) = callOf(cx.apis, id) {
+    if (call.spread || !isApi(cx.apis, &call.api, .Match, "valueTags") || call.args.len != 2) return
+    found.source = .Value
+    found.subject = cx.ast.item(call.args, 0)
+    push<Stage>(&mut found.stages, { id, .Fields, { call.args.start + 1, 1 }, NONE, true })
+    return
+  }
+  if let .Call { optional, callee, args, .. } = cx.ast.node(id) {
+    if (optional || args.len != 1 || hasSpread(cx, args)) return
+    if let .Some(made) = callOf(cx.apis, callee) {
+      if (!isApi(cx.apis, &made.api, .Match, "typeTags") || made.args.len > 0) return
+      found.source = .Type
+      push<Stage>(&mut found.stages, { id, .Fields, args, NONE, true })
+    }
+  }
+}
+
+fn findMatcher(cx: &Cx, id: NodeId) -> Found {
+  var found = Found { .source = .None, .subject = NONE, .stages = Vec<Stage>.new(cx.alloc) }
+  var p = match pipeOf(cx.apis, id) {
+    .Some(pipe) => pipe,
+    .None => {
+      findTags(cx, id, &mut found)
+      return found
+    },
+  }
+  if (p.spread || p.stages.len() == 0) return found
+  var first = *p.stages.at(0)
+  if (p.style == .Function && isMatchApi(cx, first, "value")) {
+    found.source = .Value
+    found.subject = p.source
+    addStages(cx, &mut found, &p.stages, 1)
+    return found
+  }
+  found.source = sourceOf(cx, p.source, &mut found.subject)
+  if (found.source != .None) addStages(cx, &mut found, &p.stages, 0)
+  return found
+}
+
+/// The matched value can be read any number of times where it is written.
+fn isAtom(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(unwrap(cx, id)) {
+    .Ident | .Str | .True | .False => isSteady(cx, id),
+    _ => false,
+  }
+}
+
+fn openValue(cx: &mut Cx, id: NodeId, found: &Found, errors: &mut Errors) {
+  var locals = Locals.new(cx)
+  var value = nodeValue(cx, unwrap(cx, found.subject))
+  if (isAtom(cx, found.subject)) {
+    value.atom = true
+    if let .Ident = cx.ast.node(value.node) { value.name = value.node }
+  } else {
+    value = locals.param(cx, "value", found.subject)
+  }
+  var m = Matcher.new(cx, value, locals)
+  var body = m.print(cx, &found.stages, errors)
+  var whole = m.locals.wrap(cx, body)
+  if (cx.rw.replace(id, whole.prec, whole.text)) cx.optimized("match", id, "cases tested directly")
+}
+
+/// `isTags`: made by `Match.typeTags`. The others take any number of arguments,
+/// which shows as a `length` of 0.
+fn openType(cx: &mut Cx, id: NodeId, found: &Found, isTags: bool, errors: &mut Errors) {
+  var name = cx.fresh("value")
+  var value = wordValue(cx, name.asStr(), .Primary)
+  value.atom = true
+  var m = Matcher.new(cx, value, Locals.new(cx))
+  var body = m.print(cx, &found.stages, errors)
+  var f = cx.frag()
+  f.str("(")
+  f.str(name.asStr())
+  if (!isTags) f.str(" = undefined")
+  m.locals.putTemps(&mut f)
+  f.str(") => ")
+  putValue(&mut f, &body, .Assign)
+  if (cx.rw.replace(id, .Assign, f)) cx.optimized("match", id, "matcher compiled to a function")
+}
+
+// ---- matchers that stay but need building only once
+/// Every evaluation of the pattern or handler gives the same.
+fn isClosedPart(cx: &Cx, id: NodeId) -> bool {
+  match cx.ast.node(unwrap(cx, id)) {
+    .Object { props } => {
+      for (var i = 0u32; i < props.len; i++) {
+        var value = propertyValue(cx, cx.ast.item(props, i))
+        if (propertyKey(cx, cx.ast.item(props, i)).len == 0 || value == NONE || !isClosedPart(cx, value)) return false
+      }
+      return true
+    },
+    _ => { return isClosedSchema(cx, id) || isClosed(cx.apis, id) },
+  }
+}
+
+/// The function is only ever called, so nobody can tell it from another like it.
+fn isOnlyCalled(cx: &Cx, id: NodeId) -> bool {
+  var child = id
+  var up = cx.scopes.parent(id)
+  match cx.ast.node(up) {
+    .Call { callee, .. } => { return callee == child },
+    .Declarator { target, .. } => {
+      match cx.ast.node(target) { .Ident => {}, _ => { return false } }
+      var sym = cx.scopes.symbol(target)
+      if (sym == NONE || !isConstant(cx.scopes, sym)) return false
+      var s = cx.scopes.info(sym)
+      for (var i = 0u32; i < s.refCount; i++) {
+        child = *cx.scopes.refs.at(s.firstRef + i)
+        var called = match cx.ast.node(cx.scopes.parent(child)) { .Call { callee, .. } => callee == child, _ => false }
+        if (!called) return false
+      }
+      return true
+    },
+    _ => {},
+  }
+  return false
+}
+
+fn keep(cx: &mut Cx, id: NodeId, found: &Found) -> bool {
+  if (!isLast(found.stages.at(found.stages.len() - 1)) || !isOnlyCalled(cx, id)) return false
+  for (var i = 0usize; i < found.stages.len(); i++) {
+    var stage = found.stages.at(i)
+    if (stage.kind == .Unknown) return false
+    for (var k = 0u32; k < stage.args.len; k++) {
+      if (!isClosedPart(cx, cx.ast.item(stage.args, k))) return false
+    }
+  }
+  var name = cx.fresh("matcher")
+  var f = cx.frag()
+  f.str(name.asStr())
+  f.str(" ??= ")
+  f.inner(id)
+  if (!cx.rw.replace(id, .Assign, f)) return false
+  var decl = cx.frag()
+  decl.str("var ")
+  decl.str(name.asStr())
+  push<Frag>(&mut cx.rw.tail, decl)
+  cx.optimized("match", id, "constant matcher is built once")
+  return true
+}
+
+// ---- the pass
+fn lower(cx: &mut Cx, id: NodeId, inFunction: bool, errors: &mut Errors) {
+  if (cx.rw.has(id)) return
+  var found = findMatcher(cx, id)
+  if (found.source == .None || (found.source == .Value && !inFunction)) return
+  var isType = found.source == .Type
+  var problem = problemOf(cx, &found.stages, isType)
+  if (problem.len == 0) {
+    var isTags = match pipeOf(cx.apis, id) { .Some(_) => false, .None => true }
+    if (isType) openType(cx, id, &found, isTags, errors)
+    else openValue(cx, id, &found, errors)
+    return
+  }
+  if (isType && inFunction && keep(cx, id, &found)) return
+  cx.skipped("match", id, problem)
+}
+
+struct Visit {
+  node: NodeId,
+  inFunction: bool,
+}
+
+/// Outer matchers come first: their handlers dissolve around the inner ones.
+pub fn run(cx: &mut Cx) {
+  var errors = Errors { .exhaustive = ByteBuf.new(cx.alloc), .orElse = ByteBuf.new(cx.alloc) }
+  var stack = Vec<Visit>.new(cx.alloc)
+  var kids = Vec<NodeId>.new(cx.alloc)
+  push<Visit>(&mut stack, { cx.ast.root, false })
+  while let .Some(at) = stack.pop() {
+    var inFunction = at.inFunction
+    match cx.ast.node(at.node) {
+      .Call { .. } => { lower(cx, at.node, inFunction, &mut errors) },
+      .Func { .. } => { inFunction = true },
+      _ => {},
+    }
+    kids.clear()
+    cx.ast.children(at.node, &mut kids)
+    for (var i = kids.len(); i-- > 0;) {
+      if (*kids.at(i) != NONE) push<Visit>(&mut stack, { *kids.at(i), inFunction })
+    }
+  }
+}
+
+test "matchers keep what a pattern accepts and when their parts are evaluated" {
+  expectRewrites(run, {
+    {
+      "Option\nimport { Match } from 'effect'\n"
+      "a = (x) => Match.value(x).pipe(Match.tag('A', 'B', (v) => v.n), Match.orElse(() => 0))\n"
+      "b = (x) => Match.value(x).pipe(\n  Match.when({ k: 1, o: { p: null, q: undefined } }, ({ k }) => k),\n  Match.exhaustive\n)\n"
+      // Only `true` from a guard counts, but anything other than `false` inside an object.
+      "c = (x) => Match.value(x).pipe(Match.when((n) => n & 1, () => 1), Match.when({ n: (n) => n & 1 }, () => 2), Match.orElse(f))\n"
+      "d = (o) => Match.value(o.x).pipe(Match.not(Match.string, (v) => [v, o]), Match.option)\n"
+      "e = Match.type().pipe(Match.when(Match.is(1, 2), (n) => n), Match.orElseAbsurd)\n"
+      "g = (x) => Match.value(x).pipe(Match.when(Schema.is(User), () => 1), Match.orElse(late))\n"
+      // The handlers name the value in ways that leave no room for it.
+      "h = (x) => Match.valueTags(x, { A: (v) => [0].map((x) => v), B(v) { return v }, C: ({ n }) => () => n })\n",
+      "Option\nimport { Match } from 'effect'\n"
+      "a = (x) => (x?._tag === 'A' || x?._tag === 'B' ? x.n : 0)\n"
+      "b = (x) => ((part$1) => typeof x === \"object\" && x !== null && x.k === 1 && typeof (part$1 = x.o) === \"object\" && part$1 !== null && part$1.p === null && \"q\" in part$1 && part$1.q === undefined ? x.k\n  : absurd$2())()\n"
+      "c = (x) => ((x & 1) === true ? 1 : typeof x === \"object\" && x !== null && \"n\" in x && (x.n & 1) !== false ? 2 : f(x))\n"
+      "d = (o) => ((value$3) => !(typeof value$3 === \"string\") ? Option.some([value$3, o]) : Option.none())(o.x)\n"
+      "e = ((value$4 = undefined) => value$4 === 1 || value$4 === 2 ? value$4 : absurd$5())\n"
+      "g = (x) => ((orElse$7) => (guard$6 ??= Schema.is(User))(x) === true ? 1 : orElse$7(x))(late)\n"
+      "h = (x) => (x?._tag === \"A\" ? ((v) => [0].map((x) => v))(x) : x?._tag === \"B\" ? (function(v) { return v })(x) : x?._tag === \"C\" ? (({ n }) => () => n)(x) : absurd$2())\n",
+    },
+  })
+}
+
+test "matchers stay when a pattern or receiver could show, and are built once if closed" {
+  expectRewrites(run, {
+    {
+      "Option\nimport { Match } from 'effect'\n"
+      "a = (x) => Match.value(x).pipe(Match.when(u.pattern, () => 1), Match.orElse(f))\n"
+      "b = (x) => Match.value(x).pipe(Match.when(1, function() { return this }), Match.orElse(f))\n"
+      "c = (x) => Match.value(x).pipe(Match.when(1, f))\n"
+      "d = Match.value(u).pipe(Match.when(1, () => 1), Match.orElse(f))\n"
+      "e = (x) => Match.type().pipe(Match.when(names, () => 1), Match.exhaustive)(x)\n"
+      "g = () => Match.type().pipe(Match.when(names, () => 1), Match.exhaustive)\n",
+      "Option\nimport { Match } from 'effect'\n"
+      "a = (x) => Match.value(x).pipe(Match.when(u.pattern, () => 1), Match.orElse(f))\n"
+      "b = (x) => Match.value(x).pipe(Match.when(1, function() { return this }), Match.orElse(f))\n"
+      "c = (x) => Match.value(x).pipe(Match.when(1, f))\n"
+      "d = Match.value(u).pipe(Match.when(1, () => 1), Match.orElse(f))\n"
+      "e = (x) => (matcher$1 ??= Match.type().pipe(Match.when(names, () => 1), Match.exhaustive))(x)\n"
+      "g = () => Match.type().pipe(Match.when(names, () => 1), Match.exhaustive)\n",
+    },
+  })
+}

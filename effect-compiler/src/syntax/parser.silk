@@ -1,0 +1,3278 @@
+//! JavaScript, TypeScript and JSX parser producing `syntax.ast`.
+//!
+//! Recursive descent over one token of lookahead. Arrow functions and patterns
+//! are parsed as the expressions they look like and converted when `=>` or `=`
+//! follows. Where TypeScript is ambiguous the parser tries one reading and
+//! rewinds, following the rules of the reference compiler. Types are only
+//! skipped: each becomes an `Erase` leaf.
+//!
+//! Spans of note:
+//! - A method's or accessor's `Func` starts at its type parameters or `(`.
+//! - A `Class` with decorators before `export` starts at the first decorator.
+//! - Statements include their semicolon, or end at their last token without one.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import base.util { push }
+import syntax.ast {
+  AssignOp, Ast, BinOp, EraseKind, FN_ARROW, FN_ASYNC, FN_DECL, FN_EXPR_BODY, FN_GENERATOR, List, MEMBER_COMPUTED,
+  MEMBER_STATIC, Mark, MemberKind, NONE, Node, NodeId, PARAM_PROPERTY, PropKind, UnOp, VarKind
+}
+import syntax.lexer { Lexer, Tok, Token, isIdent, isName }
+test import std.collections.bytes { ByteBuf }
+test import std.mem.arena { makeArena }
+test import std.mem.system { SystemAllocator }
+test import std.testing { expectOk, expectStrEq, expectTrue, testAlloc }
+test import std.thread
+test import base.util { put, putNum }
+
+pub enum Lang : u8 { Js, Jsx, Ts, Tsx }
+
+pub struct ParseError {
+  pub offset: u32,
+  pub message: str<'static>,
+}
+
+/// Nesting beyond this is an error, so that recursion here and in later stages
+/// stays within a worker's stack.
+const MAX_DEPTH: u32 = 1000
+
+/// Parsing stopped. The reason is in `Parser.failure`.
+enum Stop : u8 { Failed }
+
+type Parsed = Result<NodeId, Stop>
+type Done = Result<bool, Stop>
+
+/// What surrounding syntax allows.
+struct Context {
+  canAwait: bool,
+  generator: bool,
+  /// In the head of a `for`, where `in` is not an operator.
+  noIn: bool,
+  /// In a decorator, where `[` starts the decorated member.
+  decorator: bool,
+}
+
+struct TreeMark {
+  ast: Mark,
+  covers: usize,
+}
+
+/// A position to return to when a speculative reading fails.
+struct Saved<'a> {
+  lx: Lexer<'a>,
+  tree: TreeMark,
+  scratch: usize,
+  depth: u32,
+  cx: Context,
+}
+
+/// A property or member name.
+struct Key {
+  id: NodeId,
+  computed: bool,
+}
+
+/// Function modifiers before a member's name, and its accessor kind.
+struct MemberHead {
+  flags: u32,
+  getter: bool,
+  setter: bool,
+}
+
+/// The `( ... )` that may turn out to be parameters. Its items are on `scratch`.
+struct Cover {
+  start: u32,
+  /// First item on `scratch`.
+  mark: usize,
+  /// An item has a type, which only parameters have.
+  mustBeArrow: bool,
+  trailingComma: bool,
+}
+
+/// What follows the parameters of an arrow function.
+struct ArrowTail {
+  flags: u32,
+  returnType: NodeId,
+  body: NodeId,
+}
+
+owned struct Parser<'a> {
+  lx: Lexer<'a>,
+  ast: Ast,
+  ts: bool,
+  jsx: bool,
+  cx: Context,
+  depth: u32,
+  failure: ParseError,
+  /// An import or export was seen, so the source is certainly a module.
+  isModule: bool,
+  /// Children of unfinished lists. Each list uses the part above its own mark.
+  scratch: Vec<NodeId>,
+  /// Properties `{ x = 1 }`, valid only once converted to patterns.
+  covers: Vec<NodeId>,
+  /// Offsets of `(` where a reading as arrow parameters failed.
+  notArrow: Vec<u32>,
+  /// Bytes read more than once by speculation.
+  rewound: u64,
+  /// Type arguments of a `new` callee, read before its arguments.
+  newTypeArgs: NodeId,
+  /// Set after `infer T extends C` in front of `?`, where `extends C` belongs
+  /// to the enclosing conditional type.
+  tookExtends: bool,
+}
+
+const fn binaryPowers() -> [256]u8 {
+  var t: [256]u8 = {}
+  t[Tok.QuestionQuestion] = 1
+  t[Tok.PipePipe] = 2
+  t[Tok.AmpAmp] = 3
+  t[Tok.Pipe] = 4
+  t[Tok.Caret] = 5
+  t[Tok.Amp] = 6
+  t[Tok.EqEq] = 7
+  t[Tok.NotEq] = 7
+  t[Tok.EqEqEq] = 7
+  t[Tok.NotEqEq] = 7
+  t[Tok.Lt] = 8
+  t[Tok.LtEq] = 8
+  t[Tok.Gt] = 8
+  t[Tok.GtEq] = 8
+  t[Tok.In] = 8
+  t[Tok.InstanceOf] = 8
+  t[Tok.As] = 8
+  t[Tok.Satisfies] = 8
+  t[Tok.Shl] = 9
+  t[Tok.Shr] = 9
+  t[Tok.UShr] = 9
+  t[Tok.Plus] = 10
+  t[Tok.Minus] = 10
+  t[Tok.Star] = 11
+  t[Tok.Slash] = 11
+  t[Tok.Percent] = 11
+  t[Tok.StarStar] = 12
+  return t
+}
+
+const BINARY_POWER: [256]u8 = binaryPowers()
+const EXP_POWER: u8 = 12
+
+fn binaryOp(t: Tok) -> BinOp {
+  return match t {
+    .Plus => .Add,
+    .Minus => .Sub,
+    .Star => .Mul,
+    .Slash => .Div,
+    .Percent => .Mod,
+    .StarStar => .Exp,
+    .EqEq => .Eq,
+    .NotEq => .NotEq,
+    .EqEqEq => .EqEq,
+    .NotEqEq => .NotEqEq,
+    .Lt => .Lt,
+    .LtEq => .LtEq,
+    .Gt => .Gt,
+    .GtEq => .GtEq,
+    .Amp => .BitAnd,
+    .Pipe => .BitOr,
+    .Caret => .BitXor,
+    .Shl => .Shl,
+    .Shr => .Shr,
+    .UShr => .UShr,
+    .AmpAmp => .And,
+    .PipePipe => .Or,
+    .QuestionQuestion => .Nullish,
+    .In => .In,
+    _ => .InstanceOf,
+  }
+}
+
+fn assignOp(t: Tok) -> Option<AssignOp> {
+  return match t {
+    .Eq => .Some(.Assign),
+    .PlusEq => .Some(.Add),
+    .MinusEq => .Some(.Sub),
+    .StarEq => .Some(.Mul),
+    .SlashEq => .Some(.Div),
+    .PercentEq => .Some(.Mod),
+    .StarStarEq => .Some(.Exp),
+    .ShlEq => .Some(.Shl),
+    .ShrEq => .Some(.Shr),
+    .UShrEq => .Some(.UShr),
+    .AmpEq => .Some(.BitAnd),
+    .PipeEq => .Some(.BitOr),
+    .CaretEq => .Some(.BitXor),
+    .AmpAmpEq => .Some(.And),
+    .PipePipeEq => .Some(.Or),
+    .QuestionQuestionEq => .Some(.Nullish),
+    _ => .None,
+  }
+}
+
+fn unaryOp(t: Tok) -> Option<UnOp> {
+  return match t {
+    .Minus => .Some(.Neg),
+    .Plus => .Some(.Plus),
+    .Bang => .Some(.Not),
+    .Tilde => .Some(.BitNot),
+    .TypeOf => .Some(.TypeOf),
+    .Void => .Some(.Void),
+    .Delete => .Some(.Delete),
+    _ => .None,
+  }
+}
+
+/// Tokens a property name can start with.
+fn startsKey(t: Tok) -> bool {
+  return isName(t) || t == .Str || t == .Num || t == .BigInt || t == .LBracket || t == .PrivateName
+}
+
+/// Tokens that end an expression, so that a `yield` before them has no operand.
+fn endsYield(t: Tok) -> bool {
+  return match t {
+    .RParen | .RBracket | .RBrace | .Comma | .Semi | .Colon | .Eof | .In => true,
+    _ => false,
+  }
+}
+
+/// Whether `f<T>` followed by this token on the same line is `f < T > ...`.
+fn startsOperand(t: Tok) -> bool {
+  if (isIdent(t)) return true
+  return match t {
+    .This | .Super | .Null | .True | .False | .Num | .BigInt | .Str | .LBracket | .LBrace | .Function | .Class | .New | .Import | .Tilde | .Bang | .Delete | .TypeOf | .Void | .PlusPlus | .MinusMinus | .PrivateName | .At => true,
+    _ => false,
+  }
+}
+
+impl<'a> Parser<'a> {
+  fn new(a: AllocRef, src: str<'a>, lang: Lang, module: bool) -> Parser<'a> {
+    var p = Parser<'a> {
+      .lx = Lexer.new(src, !module),
+      .ast = Ast.new(a),
+      .ts = lang == .Ts || lang == .Tsx,
+      .jsx = lang == .Jsx || lang == .Tsx,
+      .cx = { .canAwait = module },
+      .depth = 0,
+      .failure = { 0, "" },
+      .isModule = false,
+      .scratch = Vec<NodeId>.new(a),
+      .covers = Vec<NodeId>.new(a),
+      .notArrow = Vec<u32>.new(a),
+      .rewound = 0,
+      .newTypeArgs = NONE,
+      .tookExtends = false,
+    }
+    p.lx.next()
+    return p
+  }
+
+  // ---- tokens
+  inline fn kind(self: &Self) -> Tok { return self.lx.tok.kind }
+
+  inline fn start(self: &Self) -> u32 { return self.lx.tok.start }
+
+  inline fn at(self: &Self, t: Tok) -> bool { return self.lx.tok.kind == t }
+
+  inline fn next(self: &mut Self) { self.lx.next() }
+
+  fn failAt(self: &mut Self, message: str<'static>, offset: u32) -> Stop {
+    self.failure = { offset, message }
+    return .Failed
+  }
+
+  /// Fails at the current token.
+  fn fail(self: &mut Self, message: str<'static>) -> Stop {
+    var known = self.at(.Error) ? self.lx.message : message
+    return self.failAt(known, self.start())
+  }
+
+  fn eat(self: &mut Self, t: Tok) -> bool {
+    if (!self.at(t)) return false
+    self.next()
+    return true
+  }
+
+  fn expect(self: &mut Self, t: Tok, message: str<'static>) -> Done {
+    if (!self.eat(t)) return .Err(self.fail(message))
+    return .Ok(true)
+  }
+
+  /// Automatic semicolon insertion.
+  fn semicolon(self: &mut Self) -> Done {
+    if (self.eat(.Semi) || self.at(.RBrace) || self.at(.Eof) || self.lx.tok.nl) return .Ok(true)
+    return .Err(self.fail("Expected ';'"))
+  }
+
+  /// Whether the current token can name a binding here.
+  fn canBind(self: &Self) -> bool {
+    var t = self.kind()
+    if (t == .Await) return self.lx.html && !self.cx.canAwait
+    if (t == .Yield) return !self.cx.generator
+    return isIdent(t)
+  }
+
+  fn enter(self: &mut Self) -> Done {
+    self.depth++
+    if (self.depth > MAX_DEPTH) return .Err(self.fail("Nested too deeply"))
+    return .Ok(true)
+  }
+
+  // ---- speculation
+  fn treeMark(self: &Self) -> TreeMark {
+    return { self.ast.mark(), self.covers.len() }
+  }
+
+  /// Forgets nodes made since `m`, for syntax that becomes one `Erase`.
+  fn forget(self: &mut Self, m: TreeMark) {
+    self.ast.rewind(m.ast)
+    self.covers.truncate(m.covers)
+  }
+
+  fn save(self: &Self) -> Saved<'a> {
+    return {
+      .lx = self.lx,
+      .tree = self.treeMark(),
+      .scratch = self.scratch.len(),
+      .depth = self.depth,
+      .cx = self.cx,
+    }
+  }
+
+  /// Returns to `s`. Fails when malformed input makes the parser read the same
+  /// text over and over.
+  fn restore(self: &mut Self, s: &Saved<'a>) -> Done {
+    self.rewound += self.lx.pos - s.lx.pos
+    self.lx = s.lx
+    self.forget(s.tree)
+    self.scratch.truncate(s.scratch)
+    self.depth = s.depth
+    self.cx = s.cx
+    self.tookExtends = false
+    if (self.rewound > 1'000'000 + 64 * @cast<u64>(self.lx.src.len)) {
+      return .Err(self.fail("Too ambiguous to parse"))
+    }
+    return .Ok(true)
+  }
+
+  // ---- tree building
+  /// Adds a node from `start` to the end of the last consumed token.
+  fn add(self: &mut Self, node: Node, start: u32) -> NodeId {
+    return self.ast.add(node, start, self.lx.prevEnd)
+  }
+
+  /// Adds a node for the current token and moves on.
+  fn leaf(self: &mut Self, node: Node) -> NodeId {
+    var t = self.lx.tok
+    self.next()
+    return self.ast.add(node, t.start, t.end)
+  }
+
+  /// Makes the current token an `Erase` leaf.
+  fn eraseToken(self: &mut Self, kind: EraseKind) -> NodeId {
+    return self.leaf(.Erase { kind: kind })
+  }
+
+  /// Replaces everything parsed since `m` with one `Erase` leaf.
+  fn eraseFrom(self: &mut Self, m: TreeMark, kind: EraseKind, start: u32) -> NodeId {
+    self.forget(m)
+    return self.add(.Erase { kind: kind }, start)
+  }
+
+  fn hold(self: &mut Self, id: NodeId) {
+    push<NodeId>(&mut self.scratch, id)
+  }
+
+  /// Moves the nodes held since `mark` into the tree.
+  fn take(self: &mut Self, mark: usize) -> List {
+    var list = self.ast.addList(self.scratch.asSlice()[mark..self.scratch.len()])
+    self.scratch.truncate(mark)
+    return list
+  }
+
+  fn emptyList(self: &mut Self) -> List {
+    return self.take(self.scratch.len())
+  }
+
+  // ---- program and statements
+  fn program(self: &mut Self) -> Done {
+    var body = try self.statements(.Eof)
+    for (var i = 0usize; i < self.covers.len(); i++) {
+      var id = *self.covers.at(i)
+      if let .Property { .. } = self.ast.node(id) {
+        return .Err(self.failAt("Only patterns can have defaults", self.ast.start(id)))
+      }
+    }
+    var end = @cast<u32>(self.lx.src.len)
+    self.ast.root = self.ast.add(.Program { body: body }, 0, end)
+    return .Ok(true)
+  }
+
+  /// Statements up to `end`, which is left as the current token. Leading
+  /// strings are directives where a function body or program starts.
+  fn statements(self: &mut Self, end: Tok) -> Result<List, Stop> {
+    var mark = self.scratch.len()
+    var prologue = true
+    while (!self.at(end)) {
+      var id = try self.statement()
+      if (prologue) prologue = self.markDirective(id)
+      self.hold(id)
+    }
+    return .Ok(self.take(mark))
+  }
+
+  fn markDirective(self: &mut Self, id: NodeId) -> bool {
+    match self.ast.node(id) {
+      .ExprStmt { expr, .. } => {
+        if (Type.tagOf(self.ast.node(expr)) != .Str) return false
+        self.ast.replace(id, .ExprStmt { expr: expr, directive: true })
+        return true
+      },
+      _ => { return false },
+    }
+    return false
+  }
+
+  fn statement(self: &mut Self) -> Parsed {
+    try self.enter()
+    var id = try self.statementHere()
+    self.depth--
+    return .Ok(id)
+  }
+
+  fn statementHere(self: &mut Self) -> Parsed {
+    var start = self.start()
+    match self.kind() {
+      .Semi => { return .Ok(self.leaf(.Empty)) },
+      .LBrace => { return self.block() },
+      .Var => { return self.variables(.Var, start) },
+      .Const => {
+        if (self.ts && self.lx.peek().kind == .Enum) return self.enumDeclaration(start, true)
+        return self.variables(.Const, start)
+      },
+      .Let => { if (self.letDeclares()) return self.variables(.Let, start) },
+      .Using => { if (self.usingDeclares(false)) return self.variables(.Using, start) },
+      .Await => { if (self.awaitUsing()) return self.variables(.AwaitUsing, start) },
+      .Function => {
+        var decl = try self.functionStatement(start)
+        return self.named(decl)
+      },
+      .Async => {
+        var after = self.lx.peek()
+        if (after.kind == .Function && !after.nl) {
+          var decl = try self.functionStatement(start)
+          return self.named(decl)
+        }
+      },
+      .Class => { return self.classStatement(start, self.scratch.len()) },
+      .At => { return self.decoratedStatement(start) },
+      .If => { return self.ifStatement() },
+      .For => { return self.forStatement() },
+      .While => { return self.whileStatement() },
+      .Do => { return self.doStatement() },
+      .Return => {
+        self.next()
+        var arg = NONE
+        if (!self.lx.tok.nl && !self.at(.Semi) && !self.at(.RBrace) && !self.at(.Eof)) arg = try self.expression()
+        try self.semicolon()
+        return .Ok(self.add(.Return { arg: arg }, start))
+      },
+      .Break | .Continue => { return self.jump(start) },
+      .Throw => {
+        self.next()
+        if (self.lx.tok.nl) return .Err(self.fail("Expected an expression on the same line as 'throw'"))
+        var arg = try self.expression()
+        try self.semicolon()
+        return .Ok(self.add(.Throw { arg: arg }, start))
+      },
+      .Try => { return self.tryStatement() },
+      .Switch => { return self.switchStatement() },
+      .With => {
+        self.next()
+        var object = try self.parenthesized()
+        var body = try self.statement()
+        return .Ok(self.add(.With { object: object, body: body }, start))
+      },
+      .Debugger => {
+        self.next()
+        try self.semicolon()
+        return .Ok(self.add(.Debugger, start))
+      },
+      .Import => {
+        var after = self.lx.peek().kind
+        if (after != .LParen && after != .Dot) return self.importDeclaration()
+      },
+      .Export => { return self.exportDeclaration(self.scratch.len(), start) },
+      _ => {
+        if (self.ts) {
+          var id = try self.typeScriptStatement(start)
+          if (id != NONE) return .Ok(id)
+        }
+      },
+    }
+    return self.expressionStatement()
+  }
+
+  fn expressionStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var expr = try self.expression()
+    if (self.at(.Colon) && Type.tagOf(self.ast.node(expr)) == .Ident) {
+      self.ast.replace(expr, .Name)
+      self.next()
+      var body = try self.statement()
+      return .Ok(self.add(.Labeled { label: expr, body: body }, start))
+    }
+    try self.semicolon()
+    return .Ok(self.add(.ExprStmt { expr: expr, directive: false }, start))
+  }
+
+  fn block(self: &mut Self) -> Parsed {
+    var start = self.start()
+    try self.expect(.LBrace, "Expected '{'")
+    var mark = self.scratch.len()
+    while (!self.at(.RBrace)) {
+      var item = try self.statement()
+      self.hold(item)
+    }
+    self.next()
+    var body = self.take(mark)
+    return .Ok(self.add(.Block { body: body }, start))
+  }
+
+  fn parenthesized(self: &mut Self) -> Parsed {
+    try self.expect(.LParen, "Expected '('")
+    var expr = try self.expression()
+    try self.expect(.RParen, "Expected ')'")
+    return .Ok(expr)
+  }
+
+  fn letDeclares(self: &Self) -> bool {
+    var t = self.lx.peek().kind
+    return isIdent(t) || t == .LBracket || t == .LBrace
+  }
+
+  /// `using x`. In a `for` head `using of` starts a loop over `of`, unless it
+  /// is itself declared.
+  fn usingDeclares(self: &Self, loopHead: bool) -> bool {
+    var ahead = self.lx
+    ahead.next()
+    if (ahead.tok.nl || !isIdent(ahead.tok.kind)) return false
+    if (!loopHead || ahead.tok.kind != .Of) return true
+    ahead.next()
+    return ahead.tok.kind == .Eq || ahead.tok.kind == .Semi || ahead.tok.kind == .Colon
+  }
+
+  fn awaitUsing(self: &Self) -> bool {
+    if (!self.cx.canAwait) return false
+    var ahead = self.lx
+    ahead.next()
+    if (ahead.tok.nl || ahead.tok.kind != .Using) return false
+    ahead.next()
+    return !ahead.tok.nl && isIdent(ahead.tok.kind)
+  }
+
+  fn variables(self: &mut Self, kind: VarKind, start: u32) -> Parsed {
+    var decls = try self.declarators(kind)
+    try self.semicolon()
+    return .Ok(self.add(.VarDecl { kind: kind, decls: decls }, start))
+  }
+
+  fn declarators(self: &mut Self, kind: VarKind) -> Result<List, Stop> {
+    self.next()
+    if (kind == .AwaitUsing) self.next()
+    var mark = self.scratch.len()
+    var item = try self.declarator()
+    self.hold(item)
+    while (self.eat(.Comma)) {
+      var item = try self.declarator()
+      self.hold(item)
+    }
+    return .Ok(self.take(mark))
+  }
+
+  fn declarator(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var target = try self.bindingTarget()
+    var definite = NONE
+    if (self.ts && self.at(.Bang) && !self.lx.tok.nl) definite = self.eraseToken(.Modifier)
+    var typeAnn = try self.typeAnnotation()
+    var init = NONE
+    if (self.eat(.Eq)) init = try self.assignment(true)
+    return .Ok(self.add(.Declarator { target: target, definite: definite, typeAnn: typeAnn, init: init }, start))
+  }
+
+  fn functionStatement(self: &mut Self, start: u32) -> Parsed {
+    var m = self.treeMark()
+    var id = try self.function(FN_DECL)
+    if (self.hasBody(id)) return .Ok(id)
+    try self.semicolon()
+    return .Ok(self.eraseFrom(m, .Statement, start))
+  }
+
+  fn hasBody(self: &Self, func: NodeId) -> bool {
+    return match self.ast.node(func) { .Func { body, .. } => body != NONE, _ => true }
+  }
+
+  /// Chains of `else if` can be long, so they are collected in a loop.
+  fn ifStatement(self: &mut Self) -> Parsed {
+    var mark = self.scratch.len()
+    var other = NONE
+    while (true) {
+      var item = self.start()
+      self.hold(item)
+      try self.expect(.If, "Expected 'if'")
+      var item = try self.parenthesized()
+      self.hold(item)
+      var item = try self.statement()
+      self.hold(item)
+      if (!self.eat(.Else)) break
+      if (!self.at(.If)) {
+        other = try self.statement()
+        break
+      }
+    }
+    while (self.scratch.len() > mark) {
+      var from = self.scratch.len() - 3
+      var start = *self.scratch.at(from)
+      var test = *self.scratch.at(from + 1)
+      var then = *self.scratch.at(from + 2)
+      self.scratch.truncate(from)
+      other = self.add(.If { test: test, then: then, other: other }, start)
+    }
+    return .Ok(other)
+  }
+
+  fn whileStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var test = try self.parenthesized()
+    var body = try self.statement()
+    return .Ok(self.add(.While { test: test, body: body }, start))
+  }
+
+  fn doStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var body = try self.statement()
+    try self.expect(.While, "Expected 'while'")
+    var test = try self.parenthesized()
+    // The semicolon is optional here even on the same line.
+    _ = self.eat(.Semi)
+    return .Ok(self.add(.DoWhile { body: body, test: test }, start))
+  }
+
+  fn jump(self: &mut Self, start: u32) -> Parsed {
+    var isBreak = self.at(.Break)
+    self.next()
+    var label = NONE
+    if (!self.lx.tok.nl && isIdent(self.kind())) label = self.leaf(.Name)
+    try self.semicolon()
+    if (isBreak) return .Ok(self.add(.Break { label: label }, start))
+    return .Ok(self.add(.Continue { label: label }, start))
+  }
+
+  fn forStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var isAwait = self.eat(.Await)
+    try self.expect(.LParen, "Expected '('")
+    var init = NONE
+    if (!self.at(.Semi)) {
+      var saved = self.cx
+      self.cx.noIn = true
+      init = try self.forInit()
+      self.cx = saved
+    }
+    if (self.at(.Of) && init != NONE) {
+      self.next()
+      var right = try self.assignment(true)
+      var body = try self.loopBody()
+      return .Ok(self.add(.ForOf { isAwait: isAwait, left: init, right: right, body: body }, start))
+    }
+    if (isAwait) return .Err(self.fail("Expected 'of'"))
+    if (self.at(.In) && init != NONE) {
+      self.next()
+      var right = try self.expression()
+      var body = try self.loopBody()
+      return .Ok(self.add(.ForIn { left: init, right: right, body: body }, start))
+    }
+    try self.expect(.Semi, "Expected ';'")
+    var test = NONE
+    if (!self.at(.Semi)) test = try self.expression()
+    try self.expect(.Semi, "Expected ';'")
+    var update = NONE
+    if (!self.at(.RParen)) update = try self.expression()
+    var body = try self.loopBody()
+    return .Ok(self.add(.For { init: init, test: test, update: update, body: body }, start))
+  }
+
+  fn loopBody(self: &mut Self) -> Parsed {
+    try self.expect(.RParen, "Expected ')'")
+    return self.statement()
+  }
+
+  fn forInit(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var kind = VarKind.Var
+    var declares = false
+    match self.kind() {
+      .Var => { declares = true },
+      .Const => {
+        kind = .Const
+        declares = true
+      },
+      .Let => {
+        kind = .Let
+        declares = self.letDeclares()
+      },
+      .Using => {
+        kind = .Using
+        declares = self.usingDeclares(true)
+      },
+      .Await => {
+        kind = .AwaitUsing
+        declares = self.awaitUsing()
+      },
+      _ => {},
+    }
+    if (declares) {
+      var decls = try self.declarators(kind)
+      return .Ok(self.add(.VarDecl { kind: kind, decls: decls }, start))
+    }
+    var expr = try self.expression()
+    if (self.at(.Of) || self.at(.In)) try self.toPattern(expr, false)
+    return .Ok(expr)
+  }
+
+  fn tryStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var block = try self.block()
+    var param = NONE
+    var typeAnn = NONE
+    var handler = NONE
+    if (self.eat(.Catch)) {
+      if (self.eat(.LParen)) {
+        param = try self.bindingTarget()
+        typeAnn = try self.typeAnnotation()
+        try self.expect(.RParen, "Expected ')'")
+      }
+      handler = try self.block()
+    }
+    var finalizer = NONE
+    if (self.eat(.Finally)) finalizer = try self.block()
+    if (handler == NONE && finalizer == NONE) return .Err(self.fail("Expected 'catch' or 'finally'"))
+    return .Ok(self.add(.Try {
+      block: block, param: param, typeAnn: typeAnn, handler: handler, finalizer: finalizer
+    }, start))
+  }
+
+  fn switchStatement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var disc = try self.parenthesized()
+    try self.expect(.LBrace, "Expected '{'")
+    var mark = self.scratch.len()
+    while (!self.eat(.RBrace)) {
+      var item = try self.switchCase()
+      self.hold(item)
+    }
+    var cases = self.take(mark)
+    return .Ok(self.add(.Switch { disc: disc, cases: cases }, start))
+  }
+
+  fn switchCase(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var test = NONE
+    if (!self.eat(.Default)) {
+      try self.expect(.Case, "Expected 'case' or 'default'")
+      test = try self.expression()
+    }
+    try self.expect(.Colon, "Expected ':'")
+    var mark = self.scratch.len()
+    while (!self.at(.Case) && !self.at(.Default) && !self.at(.RBrace)) {
+      var item = try self.statement()
+      self.hold(item)
+    }
+    var body = self.take(mark)
+    return .Ok(self.add(.Case { test: test, body: body }, start))
+  }
+
+  /// Decorators are held on `scratch` for the class that follows.
+  fn decoratedStatement(self: &mut Self, start: u32) -> Parsed {
+    var mark = self.scratch.len()
+    var m = self.treeMark()
+    try self.holdDecorators()
+    if (self.at(.Export)) {
+      match self.lx.peek().kind {
+        .Class | .Abstract | .Default => { return self.exportDeclaration(mark, start) },
+        _ => { return .Err(self.fail("Expected a class after the decorators")) },
+      }
+    }
+    if (self.ts && self.at(.Declare)) {
+      self.next()
+      _ = try self.class(start, mark)
+      return .Ok(self.eraseFrom(m, .Statement, start))
+    }
+    return self.classStatement(start, mark)
+  }
+
+  fn classStatement(self: &mut Self, start: u32, decorators: usize) -> Parsed {
+    var decl = try self.class(start, decorators)
+    return self.named(decl)
+  }
+
+  /// Only a default export can declare a function or class without a name.
+  fn named(self: &mut Self, decl: NodeId) -> Parsed {
+    var anonymous = match self.ast.node(decl) {
+      .Func { name, .. } => name == NONE,
+      .Class { name, .. } => name == NONE,
+      _ => false,
+    }
+    if (anonymous) return .Err(self.failAt("Expected a name for the declaration", self.ast.start(decl)))
+    return .Ok(decl)
+  }
+
+  // ---- modules
+  /// `import` declarations. The keyword is the current token.
+  fn importDeclaration(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var m = self.treeMark()
+    self.isModule = true
+    self.next()
+    if (self.at(.Str)) return self.importFrom(start, NONE, NONE, self.scratch.len())
+    var typeOnly = self.importPhase()
+    var name = NONE
+    if (isIdent(self.kind())) {
+      name = self.leaf(.Ident)
+      if (self.ts && self.at(.Eq)) {
+        var id = try self.importEquals(start, name)
+        return .Ok(typeOnly ? self.eraseFrom(m, .Statement, start) : id)
+      }
+      if (!self.at(.From)) try self.expect(.Comma, "Expected 'from'")
+    }
+    var namespace = NONE
+    var mark = self.scratch.len()
+    if (self.eat(.Star)) {
+      try self.expect(.As, "Expected 'as'")
+      if (!self.canBind()) return .Err(self.fail("Expected a name"))
+      namespace = self.leaf(.Ident)
+    } else if (self.at(.LBrace)) {
+      try self.holdSpecifiers(true)
+    } else if (!self.at(.From)) {
+      return .Err(self.fail("Expected '{'"))
+    }
+    try self.expect(.From, "Expected 'from'")
+    var id = try self.importFrom(start, name, namespace, mark)
+    return .Ok(typeOnly ? self.eraseFrom(m, .Statement, start) : id)
+  }
+
+  /// Moves over `type`, `defer` or `source` unless it is the default import.
+  /// True for `import type`.
+  fn importPhase(self: &mut Self) -> bool {
+    var word = self.kind()
+    if (word != .Defer && word != .Source && !(word == .Type && self.ts)) return false
+    var ahead = self.lx
+    ahead.next()
+    var t = ahead.tok.kind
+    if (t == .From) {
+      ahead.next()
+      if (ahead.tok.kind != .From && !(word == .Type && ahead.tok.kind == .Eq)) return false
+    } else if (!isIdent(t) && t != .Star && t != .LBrace) {
+      return false
+    }
+    self.next()
+    return word == .Type
+  }
+
+  fn importFrom(self: &mut Self, start: u32, name: NodeId, namespace: NodeId, mark: usize) -> Parsed {
+    var source = try self.moduleSource()
+    var attrs = try self.attributes()
+    try self.semicolon()
+    var specs = self.take(mark)
+    return .Ok(self.add(.Import {
+      attrs: attrs, defaultName: name, namespace: namespace, specs: specs, source: source
+    }, start))
+  }
+
+  fn moduleSource(self: &mut Self) -> Parsed {
+    if (!self.at(.Str)) return .Err(self.fail("Expected a module name"))
+    return .Ok(self.leaf(.Str))
+  }
+
+  /// `with { type: "json" }`, or the older `assert`.
+  fn attributes(self: &mut Self) -> Parsed {
+    if (!self.at(.With) && !(self.at(.Assert) && !self.lx.tok.nl)) return .Ok(NONE)
+    var start = self.start()
+    self.next()
+    try self.expect(.LBrace, "Expected '{'")
+    while (!self.at(.RBrace)) {
+      if (!isName(self.kind()) && !self.at(.Str)) return .Err(self.fail("Expected an attribute name"))
+      self.next()
+      try self.expect(.Colon, "Expected ':'")
+      try self.expect(.Str, "Expected a string")
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBrace, "Expected '}'")
+    return .Ok(self.add(.Attributes, start))
+  }
+
+  /// `import x = A.B` or `import x = require("m")`, from the `=`.
+  fn importEquals(self: &mut Self, start: u32, name: NodeId) -> Parsed {
+    self.next()
+    if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
+    var value = try self.leftHandSide()
+    try self.semicolon()
+    return .Ok(self.add(.TsImportEquals { name: name, value: value }, start))
+  }
+
+  fn holdSpecifiers(self: &mut Self, isImport: bool) -> Done {
+    try self.expect(.LBrace, "Expected '{'")
+    while (!self.at(.RBrace)) {
+      var start = self.start()
+      var m = self.treeMark()
+      var id = try self.specifier(isImport)
+      var more = self.eat(.Comma)
+      if (id == NONE) id = self.eraseFrom(m, .ListItem, start)
+      self.hold(id)
+      if (!more) break
+    }
+    return self.expect(.RBrace, "Expected '}'")
+  }
+
+  fn atSpecifierName(self: &Self) -> bool {
+    return isName(self.kind()) || self.at(.Str)
+  }
+
+  fn specifierName(self: &mut Self) -> Parsed {
+    if (self.at(.Str)) return .Ok(self.leaf(.Str))
+    if (!isName(self.kind())) return .Err(self.fail("Expected a name"))
+    return .Ok(self.leaf(isIdent(self.kind()) ? .Ident : .Name))
+  }
+
+  /// One `a`, `a as b` or `type a as b`. NONE when it only names a type.
+  fn specifier(self: &mut Self, isImport: bool) -> Parsed {
+    var start = self.start()
+    var typeWord = self.ts && self.at(.Type)
+    var first = try self.specifierName()
+    var second = NONE
+    if (typeWord && self.at(.As)) {
+      // `type as`, `type as as`, `type as x` and `type as as x` all differ.
+      try self.specifierName()
+      if (self.at(.As)) {
+        var as2 = try self.specifierName()
+        if (self.atSpecifierName()) {
+          self.next()
+          return .Ok(NONE)
+        }
+        second = as2
+      } else if (self.atSpecifierName()) {
+        second = try self.specifierName()
+      } else {
+        return .Ok(NONE)
+      }
+    } else if (typeWord && self.atSpecifierName()) {
+      self.next()
+      if (self.eat(.As)) try self.specifierName()
+      return .Ok(NONE)
+    } else if (self.eat(.As)) {
+      second = try self.specifierName()
+    }
+    if (isImport) return self.importSpec(first, second, start)
+    if (second != NONE) self.asName(second)
+    return .Ok(self.add(.ExportSpec { local: first, exported: second }, start))
+  }
+
+  fn importSpec(self: &mut Self, first: NodeId, second: NodeId, start: u32) -> Parsed {
+    var local = second == NONE ? first : second
+    if (Type.tagOf(self.ast.node(local)) != .Ident) {
+      return .Err(self.failAt("Expected a local name", self.ast.start(local)))
+    }
+    if (second != NONE) self.asName(first)
+    return .Ok(self.add(.ImportSpec { imported: second == NONE ? NONE : first, local: local }, start))
+  }
+
+  fn asName(self: &mut Self, id: NodeId) {
+    if (Type.tagOf(self.ast.node(id)) == .Ident) self.ast.replace(id, .Name)
+  }
+
+  /// `export` declarations. Decorators written before are on `scratch` from
+  /// `decorators`; `start` is where the first of them, or `export`, starts.
+  fn exportDeclaration(self: &mut Self, decorators: usize, start: u32) -> Parsed {
+    var m = self.treeMark()
+    self.isModule = true
+    self.next()
+    match self.kind() {
+      .Default => { return self.exportDefault(decorators, start, m) },
+      .Star => {
+        self.next()
+        var exported = NONE
+        if (self.eat(.As)) {
+          exported = try self.specifierName()
+          self.asName(exported)
+        }
+        return self.exportAllFrom(exported, start)
+      },
+      .LBrace => { return self.exportNames(start) },
+      .Eq => {
+        if (!self.ts) return .Err(self.fail("Unexpected '='"))
+        self.next()
+        var value = try self.expression()
+        try self.semicolon()
+        return .Ok(self.add(.TsExportAssign { value: value }, start))
+      },
+      .Import => {
+        if (!self.ts) return .Err(self.fail("Unexpected 'import'"))
+        var decl = try self.importDeclaration()
+        return self.exported(decl, start, m)
+      },
+      .As => {
+        if (!self.ts) return .Err(self.fail("Unexpected 'as'"))
+        self.next()
+        try self.expect(.Namespace, "Expected 'namespace'")
+        if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
+        self.next()
+        try self.semicolon()
+        return .Ok(self.eraseFrom(m, .Statement, start))
+      },
+      .Type => {
+        var after = self.lx.peek().kind
+        if (self.ts && (after == .LBrace || after == .Star)) {
+          self.next()
+          if (after == .LBrace) {
+            try self.exportNames(start)
+          } else {
+            self.next()
+            if (self.eat(.As)) try self.specifierName()
+            try self.exportAllFrom(NONE, start)
+          }
+          return .Ok(self.eraseFrom(m, .Statement, start))
+        }
+      },
+      .At => {
+        try self.holdDecorators()
+        var from = self.ast.start(*self.scratch.at(decorators))
+        var decl = try self.classStatement(from, decorators)
+        return self.exported(decl, start, m)
+      },
+      _ => {},
+    }
+    var decl = self.scratch.len() > decorators ? try self.classStatement(start, decorators) : try self.statement()
+    return self.exported(decl, start, m)
+  }
+
+  /// Wraps a declaration after `export`. Exported types vanish as a whole.
+  fn exported(self: &mut Self, decl: NodeId, start: u32, m: TreeMark) -> Parsed {
+    match self.ast.node(decl) {
+      .VarDecl { .. } | .Func { .. } | .Class { .. } | .TsEnum { .. } | .TsNamespace { .. } | .TsImportEquals { .. } => {},
+      .Erase { .. } => { return .Ok(self.eraseFrom(m, .Statement, start)) },
+      _ => { return .Err(self.failAt("Expected a declaration", self.ast.start(decl))) },
+    }
+    var specs = self.emptyList()
+    return .Ok(self.add(.ExportNamed { decl: decl, specs: specs, source: NONE, attrs: NONE }, start))
+  }
+
+  fn exportAllFrom(self: &mut Self, exported: NodeId, start: u32) -> Parsed {
+    try self.expect(.From, "Expected 'from'")
+    var source = try self.moduleSource()
+    var attrs = try self.attributes()
+    try self.semicolon()
+    return .Ok(self.add(.ExportAll { exported: exported, source: source, attrs: attrs }, start))
+  }
+
+  fn exportNames(self: &mut Self, start: u32) -> Parsed {
+    var mark = self.scratch.len()
+    try self.holdSpecifiers(false)
+    var source = NONE
+    var attrs = NONE
+    if (self.eat(.From)) {
+      source = try self.moduleSource()
+      attrs = try self.attributes()
+    }
+    try self.semicolon()
+    for (var i = mark; i < self.scratch.len(); i++) {
+      if let .ExportSpec { local, .. } = self.ast.node(*self.scratch.at(i)) {
+        if (source != NONE) {
+          self.asName(local)
+        } else if (Type.tagOf(self.ast.node(local)) != .Ident) {
+          return .Err(self.failAt("Expected a local name", self.ast.start(local)))
+        }
+      }
+    }
+    var specs = self.take(mark)
+    return .Ok(self.add(.ExportNamed { decl: NONE, specs: specs, source: source, attrs: attrs }, start))
+  }
+
+  fn exportDefault(self: &mut Self, decorators: usize, start: u32, m: TreeMark) -> Parsed {
+    self.next()
+    var from = self.scratch.len() > decorators ? start : self.start()
+    var after = self.lx.peek()
+    var value = NONE
+    var isClass = self.at(.Class) || self.at(.At) || self.scratch.len() > decorators
+    if (isClass || (self.ts && self.at(.Abstract) && after.kind == .Class && !after.nl)) {
+      try self.holdDecorators()
+      value = try self.class(from, decorators)
+    } else if (self.at(.Function) || (self.at(.Async) && after.kind == .Function && !after.nl)) {
+      value = try self.functionStatement(from)
+    } else if (self.ts && self.at(.Interface) && isIdent(after.kind) && !after.nl) {
+      value = try self.interfaceDeclaration(from)
+    } else {
+      value = try self.assignment(true)
+      try self.semicolon()
+    }
+    if let .Erase { .. } = self.ast.node(value) { return .Ok(self.eraseFrom(m, .Statement, start)) }
+    return .Ok(self.add(.ExportDefault { value: value }, start))
+  }
+
+  // ---- TypeScript declarations
+  /// Declarations that start with a contextual word. NONE when the word is an
+  /// ordinary identifier here.
+  fn typeScriptStatement(self: &mut Self, start: u32) -> Parsed {
+    var after: Token = { .Eof, false, 0, 0 }
+    match self.kind() {
+      .Enum => { return self.enumDeclaration(start, false) },
+      .Type | .Interface | .Abstract | .Declare | .Namespace | .Module | .Global => { after = self.lx.peek() },
+      _ => { return .Ok(NONE) },
+    }
+    if (after.nl) return .Ok(NONE)
+    match self.kind() {
+      .Type => { if (isIdent(after.kind)) return self.typeAlias(start) },
+      .Interface => { if (isIdent(after.kind)) return self.interfaceDeclaration(start) },
+      .Abstract => { if (after.kind == .Class) return self.classStatement(start, self.scratch.len()) },
+      .Namespace | .Module => { if (isIdent(after.kind)) return self.namespace(start) },
+      .Global => { if (after.kind == .LBrace) return self.ambient(start) },
+      .Declare => {
+        if (isIdent(after.kind)) {
+          self.next()
+          return self.ambient(start)
+        }
+        match after.kind {
+          .Var | .Const | .Function | .Class | .Enum | .Import => {
+            self.next()
+            return self.ambient(start)
+          },
+          _ => {},
+        }
+      },
+      _ => {},
+    }
+    return .Ok(NONE)
+  }
+
+  /// A declaration after `declare`. It has no effect, whatever it is.
+  fn ambient(self: &mut Self, start: u32) -> Parsed {
+    var m = self.treeMark()
+    var after = self.lx.peek().kind
+    if ((self.at(.Module) && after == .Str) || (self.at(.Global) && after == .LBrace)) {
+      self.next()
+      _ = self.eat(.Str)
+      if (self.at(.LBrace)) try self.block()
+      else try self.semicolon()
+    } else {
+      var id = try self.statement()
+      if let .ExprStmt { .. } = self.ast.node(id) {
+        return .Err(self.failAt("Expected a declaration", self.ast.start(id)))
+      }
+    }
+    return .Ok(self.eraseFrom(m, .Statement, start))
+  }
+
+  fn typeAlias(self: &mut Self, start: u32) -> Parsed {
+    var m = self.treeMark()
+    self.next()
+    self.next()
+    try self.skipTypeParams()
+    try self.expect(.Eq, "Expected '='")
+    try self.skipType(true)
+    try self.semicolon()
+    return .Ok(self.eraseFrom(m, .Statement, start))
+  }
+
+  fn interfaceDeclaration(self: &mut Self, start: u32) -> Parsed {
+    var m = self.treeMark()
+    self.next()
+    self.next()
+    try self.skipTypeParams()
+    if (self.eat(.Extends)) try self.skipHeritage()
+    try self.skipObjectType()
+    return .Ok(self.eraseFrom(m, .Statement, start))
+  }
+
+  fn enumDeclaration(self: &mut Self, start: u32, isConst: bool) -> Parsed {
+    if (isConst) self.next()
+    self.next()
+    if (!self.canBind()) return .Err(self.fail("Expected a name"))
+    var name = self.leaf(.Ident)
+    try self.expect(.LBrace, "Expected '{'")
+    var mark = self.scratch.len()
+    while (!self.at(.RBrace)) {
+      var from = self.start()
+      var key = try self.key()
+      var init = NONE
+      if (self.eat(.Eq)) init = try self.assignment(true)
+      var item = self.add(.TsEnumMember { key: key.id, init: init }, from)
+      self.hold(item)
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBrace, "Expected '}'")
+    var members = self.take(mark)
+    var mods = self.emptyList()
+    return .Ok(self.add(.TsEnum { mods: mods, isConst: isConst, name: name, members: members }, start))
+  }
+
+  /// `namespace A.B { ... }`, from the keyword or, for `B`, from its name.
+  fn namespace(self: &mut Self, start: u32) -> Parsed {
+    try self.enter()
+    self.next()
+    if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
+    var name = self.leaf(.Ident)
+    var mark = self.scratch.len()
+    if (self.at(.Dot)) {
+      var item = try self.namespace(self.lx.peek().start)
+      self.hold(item)
+    } else {
+      try self.expect(.LBrace, "Expected '{'")
+      while (!self.at(.RBrace)) {
+        var item = try self.statement()
+        self.hold(item)
+      }
+      self.next()
+    }
+    self.depth--
+    var body = self.take(mark)
+    var mods = self.emptyList()
+    return .Ok(self.add(.TsNamespace { mods: mods, name: name, body: body }, start))
+  }
+
+  // ---- functions
+  /// A function declaration or expression from `async` or `function`.
+  fn function(self: &mut Self, base: u32) -> Parsed {
+    var start = self.start()
+    var flags = base
+    if (self.eat(.Async)) flags = flags | FN_ASYNC
+    try self.expect(.Function, "Expected 'function'")
+    if (self.eat(.Star)) flags = flags | FN_GENERATOR
+    var name = NONE
+    if (isIdent(self.kind())) {
+      // An expression's own name is bound inside it, a declaration's outside.
+      if (self.at(.Await) && !self.canBind()) return .Err(self.fail("Unexpected 'await'"))
+      name = self.leaf(.Ident)
+    }
+    return self.functionRest(start, flags, name)
+  }
+
+  fn functionExpression(self: &mut Self) -> Parsed {
+    var id = try self.function(0)
+    if (!self.hasBody(id)) return .Err(self.fail("Expected '{'"))
+    return .Ok(id)
+  }
+
+  /// Parameters, return type and body. In TypeScript the body can be missing,
+  /// which leaves `Func.body` NONE for the caller to erase.
+  fn functionRest(self: &mut Self, start: u32, flags: u32, name: NodeId) -> Parsed {
+    var saved = self.cx
+    self.cx = { .canAwait = (flags & FN_ASYNC) != 0, .generator = (flags & FN_GENERATOR) != 0 }
+    var typeParams = try self.typeParameters()
+    var params = try self.parameters()
+    var returnType = try self.typeAnnotation()
+    var body = NONE
+    if (self.at(.LBrace) || !self.ts) body = try self.functionBody()
+    self.cx = saved
+    return .Ok(self.add(.Func {
+      flags: flags, name: name, typeParams: typeParams, params: params, returnType: returnType, body: body
+    }, start))
+  }
+
+  fn functionBody(self: &mut Self) -> Parsed {
+    var start = self.start()
+    try self.expect(.LBrace, "Expected '{'")
+    var body = try self.statements(.RBrace)
+    self.next()
+    return .Ok(self.add(.Block { body: body }, start))
+  }
+
+  fn parameters(self: &mut Self) -> Result<List, Stop> {
+    try self.expect(.LParen, "Expected '('")
+    var mark = self.scratch.len()
+    while (!self.at(.RParen)) {
+      var start = self.start()
+      if (self.ts && self.at(.This)) {
+        var m = self.treeMark()
+        self.next()
+        try self.typeAnnotation()
+        var more = self.eat(.Comma)
+        var item = self.eraseFrom(m, .ThisParam, start)
+        self.hold(item)
+        if (!more) break
+        continue
+      }
+      var item = try self.parameter()
+      self.hold(item)
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RParen, "Expected ')'")
+    return .Ok(self.take(mark))
+  }
+
+  fn parameter(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var mark = self.scratch.len()
+    try self.holdDecorators()
+    var decorators = self.take(mark)
+    var flags = 0u32
+    while (self.ts && self.atParameterModifier()) {
+      flags = PARAM_PROPERTY
+      var item = self.eraseToken(.Modifier)
+      self.hold(item)
+    }
+    var mods = self.take(mark)
+    var target = NONE
+    var from = self.start()
+    if (self.eat(.Ellipsis)) {
+      var arg = try self.bindingTarget()
+      target = self.add(.Rest { arg: arg }, from)
+    } else {
+      target = try self.bindingTarget()
+    }
+    var optional = NONE
+    if (self.ts && self.at(.Question)) optional = self.eraseToken(.Modifier)
+    var typeAnn = try self.typeAnnotation()
+    var init = NONE
+    if (self.eat(.Eq)) init = try self.assignment(true)
+    return .Ok(self.add(.Param {
+      flags: flags, decorators: decorators, mods: mods, target: target, optional: optional, typeAnn: typeAnn, init: init
+    }, start))
+  }
+
+  fn atParameterModifier(self: &Self) -> bool {
+    match self.kind() {
+      .Public | .Private | .Protected | .Readonly | .Override => {},
+      _ => { return false },
+    }
+    var after = self.lx.peek()
+    return !after.nl && (isIdent(after.kind) || after.kind == .LBrace || after.kind == .LBracket)
+  }
+
+  /// Items between parentheses that are arguments, an expression or the
+  /// parameters of an arrow function. The caller decides once `)` is consumed.
+  fn coverItems(self: &mut Self, allowArrow: bool) -> Result<Cover, Stop> {
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    var cover: Cover = { .start = self.start(), .mark = self.scratch.len() }
+    self.next()
+    while (!self.at(.RParen)) {
+      var start = self.start()
+      var item = NONE
+      if (self.eat(.Ellipsis)) {
+        var arg = try self.assignment(true)
+        item = self.add(.Spread { arg: arg }, start)
+      } else {
+        item = try self.assignment(true)
+      }
+      if (self.ts && allowArrow && (self.at(.Colon) || self.at(.Question))) {
+        item = try self.typedItem(item, start)
+        cover.mustBeArrow = true
+      }
+      self.hold(item)
+      cover.trailingComma = self.eat(.Comma)
+      if (!cover.trailingComma) break
+    }
+    try self.expect(.RParen, "Expected ')'")
+    self.cx = saved
+    return .Ok(cover)
+  }
+
+  /// `a?: T = 1` after `a` was read as an expression.
+  fn typedItem(self: &mut Self, item: NodeId, start: u32) -> Parsed {
+    var target = try self.toParamTarget(item)
+    var optional = NONE
+    if (self.at(.Question)) optional = self.eraseToken(.Modifier)
+    var typeAnn = try self.typeAnnotation()
+    var init = NONE
+    if (self.eat(.Eq)) init = try self.assignment(true)
+    var none = self.emptyList()
+    return .Ok(self.add(.Param {
+      flags: 0, decorators: none, mods: none, target: target, optional: optional, typeAnn: typeAnn, init: init
+    }, start))
+  }
+
+  fn toParamTarget(self: &mut Self, item: NodeId) -> Parsed {
+    if let .Spread { arg } = self.ast.node(item) {
+      try self.toPattern(arg, true)
+      self.ast.replace(item, .Rest { arg: arg })
+      return .Ok(item)
+    }
+    try self.toPattern(item, true)
+    return .Ok(item)
+  }
+
+  fn toParam(self: &mut Self, item: NodeId) -> Parsed {
+    var none = self.emptyList()
+    match self.ast.node(item) {
+      .Param { .. } => { return .Ok(item) },
+      .Assign { op, target, value } => {
+        if (op != .Assign) return .Err(self.failAt("Invalid parameter", self.ast.start(item)))
+        try self.toPattern(target, true)
+        self.ast.replace(item, .Param {
+          flags: 0, decorators: none, mods: none, target: target, optional: NONE, typeAnn: NONE, init: value
+        })
+        return .Ok(item)
+      },
+      _ => {},
+    }
+    var target = try self.toParamTarget(item)
+    var span = self.ast.span(item)
+    return .Ok(self.ast.add(.Param {
+      flags: 0, decorators: none, mods: none, target: target, optional: NONE, typeAnn: NONE, init: NONE
+    }, span.start, span.end))
+  }
+
+  inline fn atArrow(self: &Self) -> bool {
+    return self.at(.Arrow) && !self.lx.tok.nl
+  }
+
+  /// Decides whether consumed `( ... )` are the parameters of an arrow function
+  /// and parses the rest of it. NONE, with nothing consumed, when they are not.
+  fn arrowAfter(self: &mut Self, cover: Cover, start: u32, flags: u32, typeParams: NodeId, allowReturn: bool) -> Parsed {
+    if (self.atArrow()) {
+      var tail = try self.arrowTail(flags, NONE, allowReturn)
+      return self.finishArrow(cover.mark, start, typeParams, tail)
+    }
+    if (!self.ts || !self.at(.Colon)) return .Ok(NONE)
+    var certain = cover.mustBeArrow || self.scratch.len() == cover.mark
+    if (certain) {
+      var returnType = try self.typeAnnotation()
+      var tail = try self.arrowTail(flags, returnType, true)
+      return self.finishArrow(cover.mark, start, typeParams, tail)
+    }
+    return self.guessArrow(cover, start, flags, typeParams, allowReturn)
+  }
+
+  /// `(a): T => b` where `(a)` could also end the middle of a conditional
+  /// expression, as in `x ? (a) : b => c`. The items are converted last so that
+  /// the other reading still finds them unchanged.
+  fn guessArrow(self: &mut Self, cover: Cover, start: u32, flags: u32, typeParams: NodeId, allowReturn: bool) -> Parsed {
+    for (var i = 0usize; i < self.notArrow.len(); i++) if (*self.notArrow.at(i) == cover.start) return .Ok(NONE)
+    for (var i = cover.mark; i < self.scratch.len(); i++) {
+      if (!self.looksLikeParam(*self.scratch.at(i))) return .Ok(NONE)
+    }
+    var saved = self.save()
+    match self.typedArrowTail(flags, allowReturn) {
+      .Ok(tail) => {
+        if (allowReturn || self.at(.Colon)) return self.finishArrow(cover.mark, start, typeParams, tail)
+      },
+      .Err(_) => {},
+    }
+    try self.restore(&saved)
+    push<u32>(&mut self.notArrow, cover.start)
+    return .Ok(NONE)
+  }
+
+  fn looksLikeParam(self: &Self, id: NodeId) -> bool {
+    return match self.ast.node(id) {
+      .Ident | .Object { .. } | .Array { .. } | .ObjectPat { .. } | .ArrayPat { .. } | .Spread { .. } => true,
+      .Assign { op, target, .. } => op == .Assign && self.looksLikeParam(target),
+      _ => false,
+    }
+  }
+
+  fn typedArrowTail(self: &mut Self, flags: u32, allowReturn: bool) -> Result<ArrowTail, Stop> {
+    var returnType = try self.typeAnnotation()
+    return self.arrowTail(flags, returnType, allowReturn)
+  }
+
+  /// `=>` and the body.
+  fn arrowTail(self: &mut Self, base: u32, returnType: NodeId, allowReturn: bool) -> Result<ArrowTail, Stop> {
+    if (!self.atArrow()) return .Err(self.fail("Expected '=>'"))
+    self.next()
+    var saved = self.cx
+    var flags = base | FN_ARROW
+    self.cx = { .canAwait = (flags & FN_ASYNC) != 0, .noIn = saved.noIn && !self.at(.LBrace) }
+    var body = NONE
+    if (self.at(.LBrace)) {
+      body = try self.functionBody()
+    } else {
+      flags = flags | FN_EXPR_BODY
+      body = try self.assignment(allowReturn)
+    }
+    self.cx = saved
+    return .Ok({ flags, returnType, body })
+  }
+
+  /// Converts the held items to parameters.
+  fn finishArrow(self: &mut Self, mark: usize, start: u32, typeParams: NodeId, tail: ArrowTail) -> Parsed {
+    for (var i = mark; i < self.scratch.len(); i++) {
+      var item = *self.scratch.at(i)
+      var param = try self.toParam(item)
+      self.scratch.asMutSlice()[i] = param
+    }
+    var params = self.take(mark)
+    return .Ok(self.add(.Func {
+      flags: tail.flags, name: NONE, typeParams: typeParams, params: params, returnType: tail.returnType, body: tail.body
+    }, start))
+  }
+
+  /// `x => ...`, or `async x => ...` with `async` consumed.
+  fn simpleArrow(self: &mut Self, start: u32, flags: u32, allowReturn: bool) -> Parsed {
+    var mark = self.scratch.len()
+    if (!self.canBind()) return .Err(self.fail("Expected a name"))
+    var item = self.leaf(.Ident)
+    self.hold(item)
+    var tail = try self.arrowTail(flags, NONE, allowReturn)
+    return self.finishArrow(mark, start, NONE, tail)
+  }
+
+  /// Arrow functions and calls that start with `async`. NONE, with nothing
+  /// consumed, for anything else.
+  fn asyncStart(self: &mut Self, allowReturn: bool) -> Parsed {
+    var word = self.lx.tok
+    if (self.lx.arrowNext()) return self.simpleArrow(word.start, 0, allowReturn)
+    var ahead = self.lx
+    ahead.next()
+    if (ahead.tok.nl) return .Ok(NONE)
+    if (isIdent(ahead.tok.kind) && ahead.arrowNext()) {
+      self.next()
+      return self.simpleArrow(word.start, FN_ASYNC, allowReturn)
+    }
+    if (ahead.tok.kind == .LParen) {
+      self.next()
+      var cover = try self.coverItems(true)
+      var arrow = try self.arrowAfter(cover, word.start, FN_ASYNC, NONE, allowReturn)
+      if (arrow != NONE) return .Ok(arrow)
+      if (cover.mustBeArrow) return .Err(self.fail("Expected '=>'"))
+      var callee = self.ast.add(.Ident, word.start, word.end)
+      var args = self.take(cover.mark)
+      return .Ok(self.add(.Call { optional: false, callee: callee, typeArgs: NONE, args: args }, word.start))
+    }
+    if (self.ts && (ahead.tok.kind == .Lt || ahead.tok.kind == .Shl)) {
+      var saved = self.save()
+      self.next()
+      match self.typeParameters() {
+        .Ok(typeParams) => {
+          if (self.at(.LParen)) {
+            var cover = try self.coverItems(true)
+            var arrow = try self.arrowAfter(cover, word.start, FN_ASYNC, typeParams, allowReturn)
+            if (arrow != NONE) return .Ok(arrow)
+          }
+        },
+        .Err(_) => {},
+      }
+      try self.restore(&saved)
+    }
+    return .Ok(NONE)
+  }
+
+  /// `<` at the start of an expression in TypeScript: a generic arrow function,
+  /// or an assertion whose operand is parenthesized. NONE, with nothing
+  /// consumed, for other assertions and for JSX.
+  fn genericStart(self: &mut Self, allowReturn: bool) -> Parsed {
+    if (self.jsx && !self.typeParametersInJsx()) return .Ok(NONE)
+    var start = self.start()
+    var saved = self.save()
+    match self.typeParameters() {
+      .Ok(typeParams) => {
+        if (self.at(.LParen)) {
+          var cover = try self.coverItems(true)
+          var arrow = try self.arrowAfter(cover, start, 0, typeParams, allowReturn)
+          if (arrow != NONE) return .Ok(arrow)
+          if (self.jsx) return .Err(self.fail("Expected '=>'"))
+          var inner = try self.closeParen(cover)
+          var expr = try self.postfix(inner)
+          self.ast.replace(typeParams, .Erase { kind: .Assertion })
+          return .Ok(self.add(.TsAssert { erase: typeParams, expr: expr }, start))
+        }
+      },
+      .Err(_) => {},
+    }
+    try self.restore(&saved)
+    return .Ok(NONE)
+  }
+
+  /// In `.tsx`, `<T,>` and `<T extends U>` start type parameters and `<T>` JSX.
+  fn typeParametersInJsx(self: &Self) -> bool {
+    var ahead = self.lx
+    ahead.next()
+    if (ahead.tok.kind == .Const) ahead.next()
+    if (!isIdent(ahead.tok.kind)) return false
+    ahead.next()
+    if (ahead.tok.kind != .Extends) return ahead.tok.kind == .Comma || ahead.tok.kind == .Eq
+    ahead.next()
+    return ahead.tok.kind != .Eq && ahead.tok.kind != .Gt && ahead.tok.kind != .Slash
+  }
+
+  // ---- expressions
+  fn expression(self: &mut Self) -> Parsed {
+    var first = try self.assignment(true)
+    if (!self.at(.Comma)) return .Ok(first)
+    var mark = self.scratch.len()
+    self.hold(first)
+    while (self.eat(.Comma)) {
+      var item = try self.assignment(true)
+      self.hold(item)
+    }
+    var exprs = self.take(mark)
+    return .Ok(self.add(.Seq { exprs: exprs }, self.ast.start(first)))
+  }
+
+  /// An AssignmentExpression. `allowReturn` is false in the middle of a
+  /// conditional, where `(a) : b => c` is not an arrow function unless
+  /// another `:` follows.
+  fn assignment(self: &mut Self, allowReturn: bool) -> Parsed {
+    try self.enter()
+    var id = try self.assignmentHere(allowReturn)
+    self.depth--
+    return .Ok(id)
+  }
+
+  fn assignmentHere(self: &mut Self, allowReturn: bool) -> Parsed {
+    var start = self.start()
+    var left = NONE
+    match self.kind() {
+      .LParen => { left = try self.paren(true, allowReturn) },
+      .Async => { left = try self.asyncStart(allowReturn) },
+      .Lt | .Shl => {
+        if (self.ts) {
+          left = try self.genericStart(allowReturn)
+          if (left != NONE && !self.isArrow(left)) {
+            return self.assignmentRest(left, start, allowReturn)
+          }
+        }
+      },
+      _ => {
+        if (self.at(.Yield) && self.cx.generator) return self.yieldExpression()
+        if (isIdent(self.kind()) && self.lx.arrowNext()) return self.simpleArrow(start, 0, allowReturn)
+      },
+    }
+    if (left == NONE) {
+      left = try self.unary()
+    } else {
+      if (self.isArrow(left)) return .Ok(left)
+      left = try self.postfix(left)
+    }
+    return self.assignmentRest(left, start, allowReturn)
+  }
+
+  /// Operators after the first operand of an assignment expression.
+  fn assignmentRest(self: &mut Self, operand: NodeId, start: u32, allowReturn: bool) -> Parsed {
+    var left = try self.binaryRest(operand, 0)
+    if (self.at(.Question)) return self.conditionalRest(left, start, allowReturn)
+    match assignOp(self.kind()) {
+      .Some(op) => {
+        if (op == .Assign) try self.toPattern(left, false)
+        else try self.toReference(left)
+        self.next()
+        var value = try self.assignment(allowReturn)
+        return .Ok(self.add(.Assign { op: op, target: left, value: value }, start))
+      },
+      .None => {},
+    }
+    return .Ok(left)
+  }
+
+  fn isArrow(self: &Self, id: NodeId) -> bool {
+    return match self.ast.node(id) { .Func { flags, .. } => (flags & FN_ARROW) != 0, _ => false }
+  }
+
+  fn conditionalRest(self: &mut Self, test: NodeId, start: u32, allowReturn: bool) -> Parsed {
+    if (self.ts) {
+      // `(a?: T) => ...` was read as an expression up to the `?`.
+      var after = self.lx.peek().kind
+      if (after == .Colon || after == .Comma || after == .RParen || after == .Eq) return .Ok(test)
+    }
+    self.next()
+    var saved = self.cx
+    self.cx.noIn = false
+    var then = try self.assignment(false)
+    self.cx = saved
+    try self.expect(.Colon, "Expected ':'")
+    var other = try self.assignment(allowReturn)
+    return .Ok(self.add(.Cond { test: test, then: then, other: other }, start))
+  }
+
+  fn yieldExpression(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var delegate = false
+    var arg = NONE
+    if (!self.lx.tok.nl) {
+      delegate = self.eat(.Star)
+      if (delegate || !endsYield(self.kind())) arg = try self.assignment(true)
+    }
+    return .Ok(self.add(.Yield { delegate: delegate, arg: arg }, start))
+  }
+
+  /// Binding power of the current token as a binary operator, or 0.
+  fn power(self: &mut Self) -> u8 {
+    if (self.at(.Gt)) self.lx.joinGreater()
+    var t = self.kind()
+    if (t == .In && self.cx.noIn) return 0
+    if ((t == .As || t == .Satisfies) && (!self.ts || self.lx.tok.nl)) return 0
+    return BINARY_POWER[t]
+  }
+
+  fn binaryRest(self: &mut Self, first: NodeId, min: u8) -> Parsed {
+    var left = first
+    while (true) {
+      var p = self.power()
+      if (p <= min) return .Ok(left)
+      var start = self.ast.start(left)
+      var t = self.kind()
+      if (t == .As || t == .Satisfies) {
+        var erase = try self.typeOperator()
+        left = self.add(.TsAs { expr: left, erase: erase }, start)
+        continue
+      }
+      if (t == .StarStar && self.isUnary(left)) return .Err(self.fail("Unexpected '**' after a unary expression"))
+      self.next()
+      var right = try self.unary()
+      if (p == EXP_POWER) {
+        try self.enter()
+        right = try self.binaryRest(right, p - 1)
+        self.depth--
+      } else {
+        right = try self.binaryRest(right, p)
+      }
+      left = self.add(.Binary { op: binaryOp(t), left: left, right: right }, start)
+    }
+    return .Ok(left)
+  }
+
+  fn isUnary(self: &Self, id: NodeId) -> bool {
+    return match self.ast.node(id) { .Unary { .. } | .Await { .. } | .TsAssert { .. } => true, _ => false }
+  }
+
+  /// `as T` or `satisfies T`.
+  fn typeOperator(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var m = self.treeMark()
+    self.next()
+    if (!self.eat(.Const)) try self.skipType(true)
+    return .Ok(self.eraseFrom(m, .AsType, start))
+  }
+
+  fn unary(self: &mut Self) -> Parsed {
+    var start = self.start()
+    match unaryOp(self.kind()) {
+      .Some(op) => {
+        var arg = try self.operand()
+        return .Ok(self.add(.Unary { op: op, arg: arg }, start))
+      },
+      .None => {},
+    }
+    match self.kind() {
+      .PlusPlus | .MinusMinus => {
+        var inc = self.at(.PlusPlus)
+        var arg = try self.operand()
+        try self.toReference(arg)
+        return .Ok(self.add(.Update { inc: inc, prefix: true, arg: arg }, start))
+      },
+      .Await => {
+        if (self.cx.canAwait) {
+          var arg = try self.operand()
+          return .Ok(self.add(.Await { arg: arg }, start))
+        }
+      },
+      .Lt | .Shl => { if (self.ts && !self.jsx) return self.typeAssertion() },
+      _ => {},
+    }
+    var first = try self.primary()
+    return self.postfix(first)
+  }
+
+  /// The operand after the current prefix operator.
+  fn operand(self: &mut Self) -> Parsed {
+    try self.enter()
+    self.next()
+    var arg = try self.unary()
+    self.depth--
+    return .Ok(arg)
+  }
+
+  /// `<T>expr`.
+  fn typeAssertion(self: &mut Self) -> Parsed {
+    try self.enter()
+    var start = self.start()
+    var m = self.treeMark()
+    self.lx.splitLess()
+    self.next()
+    if (!(self.at(.Const) && self.lx.peek().kind == .Gt)) try self.skipType(true)
+    else self.next()
+    try self.expect(.Gt, "Expected '>'")
+    var erase = self.eraseFrom(m, .Assertion, start)
+    var expr = try self.unary()
+    self.depth--
+    return .Ok(self.add(.TsAssert { erase: erase, expr: expr }, start))
+  }
+
+  /// Everything that can follow a primary expression, up to `++` or `--`.
+  fn postfix(self: &mut Self, first: NodeId) -> Parsed {
+    var expr = try self.subscripts(first, false)
+    if ((!self.at(.PlusPlus) && !self.at(.MinusMinus)) || self.lx.tok.nl) return .Ok(expr)
+    var inc = self.at(.PlusPlus)
+    try self.toReference(expr)
+    self.next()
+    return .Ok(self.add(.Update { inc: inc, prefix: false, arg: expr }, self.ast.start(expr)))
+  }
+
+  fn leftHandSide(self: &mut Self) -> Parsed {
+    var first = try self.primary()
+    return self.subscripts(first, false)
+  }
+
+  /// Member accesses, calls and tagged templates. As the callee of `new` this
+  /// stops at `(`, leaving type arguments in `newTypeArgs`.
+  fn subscripts(self: &mut Self, first: NodeId, isNew: bool) -> Parsed {
+    var expr = first
+    var start = self.ast.start(first)
+    while (true) {
+      match self.kind() {
+        .Dot => {
+          self.next()
+          var property = try self.memberName()
+          expr = self.add(.Member { optional: false, object: expr, property: property }, start)
+        },
+        .QuestionDot => {
+          if (isNew) return .Err(self.fail("Unexpected '?.' in 'new'"))
+          self.next()
+          expr = try self.optionalSubscript(expr, start)
+        },
+        .LBracket => {
+          if (self.cx.decorator) return .Ok(expr)
+          expr = try self.index(expr, start, false)
+        },
+        .LParen => {
+          if (isNew) return .Ok(expr)
+          var args = try self.arguments()
+          expr = self.add(.Call { optional: false, callee: expr, typeArgs: NONE, args: args }, start)
+        },
+        .Template => {
+          var quasi = try self.template(true)
+          expr = self.add(.TaggedTemplate { tag: expr, typeArgs: NONE, quasi: quasi }, start)
+        },
+        .Bang => {
+          if (!self.ts || self.lx.tok.nl) return .Ok(expr)
+          var erase = self.eraseToken(.NonNull)
+          expr = self.add(.TsAs { expr: expr, erase: erase }, start)
+        },
+        .Lt | .Shl => {
+          var typeArgs = try self.guessTypeArguments()
+          if (typeArgs == NONE) return .Ok(expr)
+          if (self.at(.Template)) {
+            var quasi = try self.template(true)
+            expr = self.add(.TaggedTemplate { tag: expr, typeArgs: typeArgs, quasi: quasi }, start)
+          } else if (isNew) {
+            self.newTypeArgs = typeArgs
+            return .Ok(expr)
+          } else if (self.at(.LParen)) {
+            var args = try self.arguments()
+            expr = self.add(.Call { optional: false, callee: expr, typeArgs: typeArgs, args: args }, start)
+          } else {
+            expr = self.add(.TsAs { expr: expr, erase: typeArgs }, start)
+          }
+        },
+        _ => { return .Ok(expr) },
+      }
+    }
+    return .Ok(expr)
+  }
+
+  /// What follows a consumed `?.`.
+  fn optionalSubscript(self: &mut Self, object: NodeId, start: u32) -> Parsed {
+    if (self.at(.LBracket)) return self.index(object, start, true)
+    var typeArgs = try self.typeArguments()
+    if (typeArgs != NONE || self.at(.LParen)) {
+      var args = try self.arguments()
+      return .Ok(self.add(.Call { optional: true, callee: object, typeArgs: typeArgs, args: args }, start))
+    }
+    var property = try self.memberName()
+    return .Ok(self.add(.Member { optional: true, object: object, property: property }, start))
+  }
+
+  fn memberName(self: &mut Self) -> Parsed {
+    if (self.at(.PrivateName)) return .Ok(self.leaf(.PrivateName))
+    if (!isName(self.kind())) return .Err(self.fail("Expected a property name"))
+    return .Ok(self.leaf(.Name))
+  }
+
+  fn index(self: &mut Self, object: NodeId, start: u32, optional: bool) -> Parsed {
+    self.next()
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    var index = try self.expression()
+    self.cx = saved
+    try self.expect(.RBracket, "Expected ']'")
+    return .Ok(self.add(.Index { optional: optional, object: object, index: index }, start))
+  }
+
+  fn arguments(self: &mut Self) -> Result<List, Stop> {
+    if (!self.at(.LParen)) return .Err(self.fail("Expected '('"))
+    var cover = try self.coverItems(false)
+    return .Ok(self.take(cover.mark))
+  }
+
+  fn paren(self: &mut Self, allowArrow: bool, allowReturn: bool) -> Parsed {
+    var cover = try self.coverItems(allowArrow)
+    if (allowArrow) {
+      var arrow = try self.arrowAfter(cover, cover.start, 0, NONE, allowReturn)
+      if (arrow != NONE) return .Ok(arrow)
+    }
+    return self.closeParen(cover)
+  }
+
+  /// Makes a parenthesized expression of the held items.
+  fn closeParen(self: &mut Self, cover: Cover) -> Parsed {
+    var count = self.scratch.len() - cover.mark
+    if (count == 0 || cover.mustBeArrow || cover.trailingComma) return .Err(self.fail("Expected '=>'"))
+    var first = *self.scratch.at(cover.mark)
+    var last = *self.scratch.at(self.scratch.len() - 1)
+    if let .Spread { .. } = self.ast.node(last) { return .Err(self.fail("Expected '=>'")) }
+    var expr = first
+    if (count > 1) {
+      var exprs = self.take(cover.mark)
+      expr = self.ast.add(.Seq { exprs: exprs }, self.ast.start(first), self.ast.end(last))
+    }
+    self.scratch.truncate(cover.mark)
+    return .Ok(self.add(.Paren { expr: expr }, cover.start))
+  }
+
+  fn primary(self: &mut Self) -> Parsed {
+    var start = self.start()
+    match self.kind() {
+      .Num => { return .Ok(self.leaf(.Num)) },
+      .BigInt => { return .Ok(self.leaf(.BigInt)) },
+      .Str => { return .Ok(self.leaf(.Str)) },
+      .Null => { return .Ok(self.leaf(.Null)) },
+      .True => { return .Ok(self.leaf(.True)) },
+      .False => { return .Ok(self.leaf(.False)) },
+      .This => { return .Ok(self.leaf(.This)) },
+      .Super => { return .Ok(self.leaf(.Super)) },
+      .LParen => { return self.paren(false, false) },
+      .LBracket => { return self.array() },
+      .LBrace => { return self.object() },
+      .Function => { return self.functionExpression() },
+      .Class => { return self.class(start, self.scratch.len()) },
+      .At => {
+        var mark = self.scratch.len()
+        try self.holdDecorators()
+        return self.class(start, mark)
+      },
+      .New => { return self.newExpression() },
+      .Import => { return self.importExpression() },
+      .Template => { return self.template(false) },
+      .Slash | .SlashEq => {
+        self.lx.regex()
+        if (self.at(.Error)) return .Err(self.fail(""))
+        return .Ok(self.leaf(.Regex))
+      },
+      .PrivateName => {
+        var name = self.leaf(.PrivateName)
+        if (!self.at(.In)) return .Err(self.fail("Expected 'in'"))
+        return .Ok(name)
+      },
+      .Lt => { if (self.jsx) return self.jsxElement(false) },
+      .Async => {
+        var after = self.lx.peek()
+        if (after.kind == .Function && !after.nl) return self.functionExpression()
+        return .Ok(self.leaf(.Ident))
+      },
+      _ => { if (self.canBind()) return .Ok(self.leaf(.Ident)) },
+    }
+    return .Err(self.fail(self.at(.Eof) ? "Unexpected end of file" : "Expected an expression"))
+  }
+
+  fn array(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    self.next()
+    var mark = self.scratch.len()
+    while (!self.at(.RBracket)) {
+      var from = self.start()
+      if (self.eat(.Comma)) {
+        self.hold(NONE)
+        continue
+      }
+      if (self.eat(.Ellipsis)) {
+        var arg = try self.assignment(true)
+        var item = self.add(.Spread { arg: arg }, from)
+        self.hold(item)
+      } else {
+        var item = try self.assignment(true)
+        self.hold(item)
+      }
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBracket, "Expected ']'")
+    self.cx = saved
+    var elems = self.take(mark)
+    return .Ok(self.add(.Array { elems: elems }, start))
+  }
+
+  fn object(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    self.next()
+    var mark = self.scratch.len()
+    while (!self.at(.RBrace)) {
+      var item = try self.property()
+      self.hold(item)
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBrace, "Expected '}'")
+    self.cx = saved
+    var props = self.take(mark)
+    return .Ok(self.add(.Object { props: props }, start))
+  }
+
+  fn property(self: &mut Self) -> Parsed {
+    var start = self.start()
+    if (self.eat(.Ellipsis)) {
+      var arg = try self.assignment(true)
+      return .Ok(self.add(.Spread { arg: arg }, start))
+    }
+    var head = self.memberHead()
+    var bindable = self.canBind()
+    var key = try self.key()
+    var kind = PropKind.Init
+    var value = NONE
+    if (head.getter || head.setter || head.flags != 0 || self.at(.LParen) || self.at(.Lt)) {
+      kind = head.getter ? .Get : (head.setter ? .Set : .Method)
+      value = try self.functionRest(self.start(), head.flags, NONE)
+      if (!self.hasBody(value)) return .Err(self.fail("Expected '{'"))
+    } else if (self.eat(.Colon)) {
+      value = try self.assignment(true)
+    } else {
+      if (!bindable) return .Err(self.fail("Expected ':'"))
+      return self.shorthand(key.id, start)
+    }
+    return .Ok(self.add(.Property { kind: kind, computed: key.computed, key: key.id, value: value }, start))
+  }
+
+  /// `{ x }`, or `{ x = 1 }` that must become a pattern later.
+  fn shorthand(self: &mut Self, name: NodeId, start: u32) -> Parsed {
+    self.ast.replace(name, .Ident)
+    var value = name
+    var isPattern = self.eat(.Eq)
+    if (isPattern) {
+      var init = try self.assignment(true)
+      value = self.add(.Default { target: name, init: init }, start)
+    }
+    var id = self.add(.Property { kind: .Shorthand, computed: false, key: NONE, value: value }, start)
+    if (isPattern) push<NodeId>(&mut self.covers, id)
+    return .Ok(id)
+  }
+
+  /// `async`, `get`, `set` and `*` before the name of a member.
+  fn memberHead(self: &mut Self) -> MemberHead {
+    var head: MemberHead = {}
+    var t = self.kind()
+    if (t == .Async || t == .Get || t == .Set) {
+      var after = self.lx.peek()
+      if (startsKey(after.kind) || (t == .Async && after.kind == .Star)) {
+        if (t == .Get) head.getter = true
+        if (t == .Set) head.setter = true
+        if (t == .Async && !after.nl) head.flags = FN_ASYNC
+        if (t != .Async || !after.nl) self.next()
+      }
+    }
+    if (self.eat(.Star)) head.flags = head.flags | FN_GENERATOR
+    return head
+  }
+
+  fn key(self: &mut Self) -> Result<Key, Stop> {
+    var id = NONE
+    var computed = false
+    match self.kind() {
+      .Str => { id = self.leaf(.Str) },
+      .Num => { id = self.leaf(.Num) },
+      .BigInt => { id = self.leaf(.BigInt) },
+      .LBracket => {
+        var saved = self.cx
+        self.cx.noIn = false
+        self.next()
+        id = try self.assignment(true)
+        self.cx = saved
+        try self.expect(.RBracket, "Expected ']'")
+        computed = true
+      },
+      _ => { id = try self.memberName() },
+    }
+    return .Ok({ id, computed })
+  }
+
+  fn newExpression(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    if (self.eat(.Dot)) {
+      if (!self.atWord("target")) return .Err(self.fail("Expected 'target'"))
+      self.next()
+      return .Ok(self.add(.NewTarget, start))
+    }
+    try self.enter()
+    var importMeta = self.at(.Import) && self.lx.peek().kind == .Dot
+    if (self.at(.Import) && !importMeta) return .Err(self.fail("Unexpected 'import' in 'new'"))
+    self.newTypeArgs = NONE
+    var callee = try self.primary()
+    callee = try self.subscripts(callee, true)
+    self.depth--
+    var typeArgs = self.newTypeArgs
+    self.newTypeArgs = NONE
+    var args = self.at(.LParen) ? try self.arguments() : self.emptyList()
+    return .Ok(self.add(.New { callee: callee, typeArgs: typeArgs, args: args }, start))
+  }
+
+  fn atWord(self: &Self, word: str) -> bool {
+    var t = self.lx.tok
+    return self.lx.src[t.start..t.end] == word
+  }
+
+  /// `import.meta`, `import(x)`, `import.defer(x)` or `import.source(x)`.
+  fn importExpression(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    if (self.eat(.Dot)) {
+      if (self.atWord("meta")) {
+        self.next()
+        self.isModule = true
+        return .Ok(self.add(.ImportMeta, start))
+      }
+      if (!self.at(.Defer) && !self.at(.Source)) return .Err(self.fail("Expected 'meta'"))
+      self.next()
+    }
+    var args = try self.arguments()
+    return .Ok(self.add(.ImportCall { args: args }, start))
+  }
+
+  /// Only tagged templates can hold malformed escapes.
+  fn template(self: &mut Self, tagged: bool) -> Parsed {
+    var start = self.start()
+    var mark = self.scratch.len()
+    try self.templateParts(false, !tagged)
+    // Text and expressions alternate on `scratch`; split them into two lists.
+    var end = self.scratch.len()
+    for (var i = mark; i < end; i += 2) {
+      var item = *self.scratch.at(i)
+      self.hold(item)
+    }
+    var quasis = self.take(end)
+    for (var i = mark + 1; i < end; i += 2) {
+      var item = *self.scratch.at(i)
+      self.hold(item)
+    }
+    var exprs = self.take(end)
+    self.scratch.truncate(mark)
+    return .Ok(self.add(.Template { quasis: quasis, exprs: exprs }, start))
+  }
+
+  /// Holds the parts of a template, or for a template type only its texts.
+  fn templateParts(self: &mut Self, isType: bool, checked: bool) -> Done {
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    var from = self.lx.tok.end
+    while (true) {
+      var last = self.lx.templateText(from, checked)
+      if (self.at(.Error)) return .Err(self.fail(""))
+      var item = self.ast.add(.Quasi, self.lx.tok.start, self.lx.tok.end)
+      self.hold(item)
+      if (last) break
+      self.next()
+      if (isType) try self.skipType(true)
+      else {
+        var item = try self.expression()
+        self.hold(item)
+      }
+      if (!self.at(.RBrace)) return .Err(self.fail("Expected '}'"))
+      from = self.lx.tok.end
+    }
+    self.cx = saved
+    self.lx.tok.end = self.lx.pos
+    self.next()
+    return .Ok(true)
+  }
+
+  // ---- patterns
+  /// Something `op=`, `++` or `--` can update.
+  fn toReference(self: &mut Self, id: NodeId) -> Done {
+    match self.ast.node(id) {
+      .Object { .. } | .Array { .. } => { return .Err(self.failAt("Invalid assignment target", self.ast.start(id))) },
+      _ => {},
+    }
+    return self.toPattern(id, false)
+  }
+
+  /// Turns an expression into the pattern it covers, in place. A binding
+  /// pattern has only names at its leaves.
+  fn toPattern(self: &mut Self, id: NodeId, binding: bool) -> Done {
+    match self.ast.node(id) {
+      .Ident | .ObjectPat { .. } | .ArrayPat { .. } => { return .Ok(true) },
+      .Member { .. } | .Index { .. } => { if (!binding) return .Ok(true) },
+      .Paren { expr } => { if (!binding) return self.toReference(expr) },
+      .TsAs { expr, .. } => { if (!binding) return self.toPattern(expr, false) },
+      .TsAssert { expr, .. } => { if (!binding) return self.toPattern(expr, false) },
+      .Object { props } => {
+        for (var i = 0u32; i < props.len; i++) {
+          var prop = self.ast.item(props, i)
+          try self.toPatternProperty(prop, binding)
+        }
+        self.ast.replace(id, .ObjectPat { props: props })
+        return .Ok(true)
+      },
+      .Array { elems } => {
+        for (var i = 0u32; i < elems.len; i++) {
+          var elem = self.ast.item(elems, i)
+          if (elem != NONE) try self.toElement(elem, binding)
+        }
+        self.ast.replace(id, .ArrayPat { elems: elems })
+        return .Ok(true)
+      },
+      _ => {},
+    }
+    return .Err(self.failAt("Invalid assignment target", self.ast.start(id)))
+  }
+
+  fn toPatternProperty(self: &mut Self, id: NodeId, binding: bool) -> Done {
+    match self.ast.node(id) {
+      .Property { kind, computed, key, value } => {
+        if (kind == .Init) try self.toElement(value, binding)
+        else if (kind != .Shorthand) return .Err(self.failAt("Invalid assignment target", self.ast.start(id)))
+        self.ast.replace(id, .PatProp { computed: computed, key: key, value: value })
+        return .Ok(true)
+      },
+      _ => {},
+    }
+    return self.toElement(id, binding)
+  }
+
+  fn toElement(self: &mut Self, id: NodeId, binding: bool) -> Done {
+    match self.ast.node(id) {
+      .Spread { arg } => {
+        try self.toPattern(arg, binding)
+        self.ast.replace(id, .Rest { arg: arg })
+        return .Ok(true)
+      },
+      .Assign { op, target, value } => {
+        if (op != .Assign) return .Err(self.failAt("Invalid assignment target", self.ast.start(id)))
+        try self.toPattern(target, binding)
+        self.ast.replace(id, .Default { target: target, init: value })
+        return .Ok(true)
+      },
+      _ => {},
+    }
+    return self.toPattern(id, binding)
+  }
+
+  /// A name or destructuring pattern being declared.
+  fn bindingTarget(self: &mut Self) -> Parsed {
+    if (self.canBind()) return .Ok(self.leaf(.Ident))
+    var isArray = self.at(.LBracket)
+    if (!isArray && !self.at(.LBrace)) return .Err(self.fail("Expected a name"))
+    try self.enter()
+    var saved = self.cx
+    self.cx.noIn = false
+    var id = isArray ? try self.arrayPattern() : try self.objectPattern()
+    self.cx = saved
+    self.depth--
+    return .Ok(id)
+  }
+
+  fn arrayPattern(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var mark = self.scratch.len()
+    while (!self.at(.RBracket)) {
+      if (self.eat(.Comma)) {
+        self.hold(NONE)
+        continue
+      }
+      var item = try self.bindingElement()
+      self.hold(item)
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBracket, "Expected ']'")
+    var elems = self.take(mark)
+    return .Ok(self.add(.ArrayPat { elems: elems }, start))
+  }
+
+  fn objectPattern(self: &mut Self) -> Parsed {
+    var start = self.start()
+    self.next()
+    var mark = self.scratch.len()
+    while (!self.at(.RBrace)) {
+      if (self.at(.Ellipsis)) {
+        var item = try self.bindingElement()
+        self.hold(item)
+      } else {
+        var item = try self.bindingProperty()
+        self.hold(item)
+      }
+      if (!self.eat(.Comma)) break
+    }
+    try self.expect(.RBrace, "Expected '}'")
+    var props = self.take(mark)
+    return .Ok(self.add(.ObjectPat { props: props }, start))
+  }
+
+  fn bindingProperty(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var bindable = self.canBind()
+    var key = try self.key()
+    var name = key.id
+    var value = name
+    if (self.eat(.Colon)) {
+      value = try self.bindingElement()
+    } else {
+      if (!bindable) return .Err(self.fail("Expected ':'"))
+      self.ast.replace(name, .Ident)
+      name = NONE
+      if (self.eat(.Eq)) {
+        var init = try self.assignment(true)
+        value = self.add(.Default { target: value, init: init }, start)
+      }
+    }
+    return .Ok(self.add(.PatProp { computed: key.computed, key: name, value: value }, start))
+  }
+
+  fn bindingElement(self: &mut Self) -> Parsed {
+    var start = self.start()
+    if (self.eat(.Ellipsis)) {
+      var arg = try self.bindingTarget()
+      return .Ok(self.add(.Rest { arg: arg }, start))
+    }
+    var target = try self.bindingTarget()
+    if (!self.eat(.Eq)) return .Ok(target)
+    var init = try self.assignment(true)
+    return .Ok(self.add(.Default { target: target, init: init }, start))
+  }
+
+  // ---- classes
+  fn holdDecorators(self: &mut Self) -> Done {
+    while (self.at(.At)) {
+      var start = self.start()
+      self.next()
+      var saved = self.cx
+      self.cx.decorator = true
+      self.cx.noIn = false
+      var expr = try self.leftHandSide()
+      self.cx = saved
+      var item = self.add(.Decorator { expr: expr }, start)
+      self.hold(item)
+    }
+    return .Ok(true)
+  }
+
+  /// A class from `abstract` or `class`. Its decorators are held from
+  /// `decorators` on.
+  fn class(self: &mut Self, start: u32, decorators: usize) -> Parsed {
+    var saved = self.cx
+    self.cx.decorator = false
+    self.cx.noIn = false
+    var decoratorList = self.take(decorators)
+    if (self.ts && self.at(.Abstract)) {
+      var item = self.eraseToken(.Modifier)
+      self.hold(item)
+    }
+    var mods = self.take(decorators)
+    try self.expect(.Class, "Expected 'class'")
+    var name = NONE
+    var implementsNext = self.ts && self.at(.Implements) && isName(self.lx.peek().kind)
+    if (isIdent(self.kind()) && !implementsNext) name = self.leaf(.Ident)
+    var typeParams = try self.typeParameters()
+    var superClass = NONE
+    var superArgs = NONE
+    if (self.eat(.Extends)) {
+      superClass = try self.leftHandSide()
+      if let .TsAs { expr, erase } = self.ast.node(superClass) {
+        if (self.isTypeArguments(erase)) {
+          superClass = expr
+          superArgs = erase
+        }
+      }
+      if (superArgs == NONE) superArgs = try self.typeArguments()
+    }
+    var implements = NONE
+    if (self.ts && self.at(.Implements)) implements = try self.implementsClause()
+    var body = try self.classBody()
+    self.cx = saved
+    return .Ok(self.add(.Class {
+      decorators: decoratorList, mods: mods, name: name, typeParams: typeParams, superClass: superClass, superArgs: superArgs, implements: implements, body: body
+    }, start))
+  }
+
+  fn isTypeArguments(self: &Self, id: NodeId) -> bool {
+    return match self.ast.node(id) { .Erase { kind } => kind == .TypeArgs, _ => false }
+  }
+
+  fn implementsClause(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var m = self.treeMark()
+    self.next()
+    try self.skipHeritage()
+    return .Ok(self.eraseFrom(m, .Implements, start))
+  }
+
+  /// The types after `extends` or `implements`. Unlike elsewhere, their type
+  /// arguments can start on a new line.
+  fn skipHeritage(self: &mut Self) -> Done {
+    while (true) {
+      try self.skipType(true)
+      if (self.at(.Lt)) try self.skipTypeArgs()
+      if (!self.eat(.Comma)) break
+    }
+    return .Ok(true)
+  }
+
+  fn classBody(self: &mut Self) -> Result<List, Stop> {
+    try self.expect(.LBrace, "Expected '{'")
+    var mark = self.scratch.len()
+    while (!self.eat(.RBrace)) {
+      if (!self.eat(.Semi)) {
+        var item = try self.classMember()
+        self.hold(item)
+      }
+    }
+    return .Ok(self.take(mark))
+  }
+
+  fn classMember(self: &mut Self) -> Parsed {
+    var start = self.start()
+    if (self.at(.Static) && self.lx.peek().kind == .LBrace) return self.staticBlock()
+    var m = self.treeMark()
+    var mark = self.scratch.len()
+    try self.holdDecorators()
+    var decorators = self.take(mark)
+    var flags = 0u32
+    var kind = MemberKind.Field
+    var erased = false
+    while (self.atMemberModifier(flags)) {
+      if (self.at(.Static)) {
+        self.next()
+        flags = flags | MEMBER_STATIC
+      } else if (self.at(.Accessor)) {
+        self.next()
+        kind = .Accessor
+      } else {
+        if (self.at(.Abstract) || self.at(.Declare)) erased = true
+        var item = self.eraseToken(.Modifier)
+        self.hold(item)
+      }
+    }
+    var mods = self.take(mark)
+    var head = self.memberHead()
+    if (self.ts && self.at(.LBracket) && self.atIndexSignature()) {
+      try self.skipTypeMember()
+      return .Ok(self.eraseFrom(m, .Member, start))
+    }
+    var key = try self.key()
+    if (key.computed) flags = flags | MEMBER_COMPUTED
+    var optional = NONE
+    if (self.ts && (self.at(.Question) || (self.at(.Bang) && !self.lx.tok.nl))) optional = self.eraseToken(.Modifier)
+    var typeAnn = NONE
+    var value = NONE
+    if (head.getter || head.setter || head.flags != 0 || self.at(.LParen) || self.at(.Lt)) {
+      kind = head.getter ? .Get : (head.setter ? .Set : .Method)
+      if (flags == 0 && self.isConstructor(key.id)) kind = .Constructor
+      value = try self.functionRest(self.start(), head.flags, NONE)
+      if (!self.hasBody(value)) {
+        try self.semicolon()
+        erased = true
+      }
+    } else {
+      typeAnn = try self.typeAnnotation()
+      if (self.eat(.Eq)) value = try self.fieldInit()
+      try self.semicolon()
+    }
+    if (erased) return .Ok(self.eraseFrom(m, .Member, start))
+    return .Ok(self.add(.ClassMember {
+      kind: kind, flags: flags, decorators: decorators, mods: mods, key: key.id, optional: optional, typeAnn: typeAnn, value: value
+    }, start))
+  }
+
+  fn fieldInit(self: &mut Self) -> Parsed {
+    var saved = self.cx
+    self.cx = {}
+    var value = try self.assignment(true)
+    self.cx = saved
+    return .Ok(value)
+  }
+
+  fn staticBlock(self: &mut Self) -> Parsed {
+    var start = self.start()
+    var saved = self.cx
+    self.cx = {}
+    self.next()
+    self.next()
+    var mark = self.scratch.len()
+    while (!self.at(.RBrace)) {
+      var item = try self.statement()
+      self.hold(item)
+    }
+    self.next()
+    self.cx = saved
+    var body = self.take(mark)
+    return .Ok(self.add(.StaticBlock { body: body }, start))
+  }
+
+  fn isConstructor(self: &Self, key: NodeId) -> bool {
+    var text = self.ast.text(self.lx.src, key)
+    return text == "constructor" || text == "'constructor'" || text == "\"constructor\""
+  }
+
+  /// Whether the current word modifies a member instead of naming it.
+  fn atMemberModifier(self: &Self, flags: u32) -> bool {
+    var t = self.kind()
+    match t {
+      .Static | .Accessor => {},
+      .Abstract | .Declare | .Override | .Private | .Protected | .Public | .Readonly => { if (!self.ts) return false },
+      _ => { return false },
+    }
+    var after = self.lx.peek()
+    if (t == .Static) {
+      if ((flags & MEMBER_STATIC) != 0) return false
+      return startsKey(after.kind) || after.kind == .Star
+    }
+    return !after.nl && (startsKey(after.kind) || after.kind == .Star)
+  }
+
+  /// `[k: string]` rather than the computed name `[k]`.
+  fn atIndexSignature(self: &Self) -> bool {
+    var ahead = self.lx
+    ahead.next()
+    if (!isIdent(ahead.tok.kind)) return false
+    ahead.next()
+    return ahead.tok.kind == .Colon
+  }
+
+  // ---- types, which are skipped
+  /// `: T`, as an `Erase` leaf. NONE without a colon.
+  fn typeAnnotation(self: &mut Self) -> Parsed {
+    if (!self.ts || !self.at(.Colon)) return .Ok(NONE)
+    var start = self.start()
+    var m = self.treeMark()
+    self.next()
+    try self.skipType(true)
+    return .Ok(self.eraseFrom(m, .TypeAnn, start))
+  }
+
+  fn typeParameters(self: &mut Self) -> Parsed {
+    if (!self.ts || (!self.at(.Lt) && !self.at(.Shl))) return .Ok(NONE)
+    var start = self.start()
+    var m = self.treeMark()
+    try self.skipTypeParams()
+    return .Ok(self.eraseFrom(m, .TypeParams, start))
+  }
+
+  /// `<T>` where nothing else can stand.
+  fn typeArguments(self: &mut Self) -> Parsed {
+    if (!self.ts || (!self.at(.Lt) && !self.at(.Shl))) return .Ok(NONE)
+    var start = self.start()
+    var m = self.treeMark()
+    try self.skipTypeArgs()
+    return .Ok(self.eraseFrom(m, .TypeArgs, start))
+  }
+
+  /// `<` after an expression: type arguments, or NONE when it compares.
+  fn guessTypeArguments(self: &mut Self) -> Parsed {
+    if (!self.ts) return .Ok(NONE)
+    var start = self.start()
+    var saved = self.save()
+    match self.skipTypeArgs() {
+      .Ok(_) => {
+        if (self.endsTypeArguments()) return .Ok(self.eraseFrom(saved.tree, .TypeArgs, start))
+      },
+      .Err(_) => {},
+    }
+    try self.restore(&saved)
+    return .Ok(NONE)
+  }
+
+  /// Whether what follows a consumed `<...>` agrees with type arguments.
+  fn endsTypeArguments(self: &Self) -> bool {
+    var joined = self.lx.byte(self.lx.prevEnd)
+    if (joined == '>' || joined == '=') return false
+    var t = self.kind()
+    match t {
+      .LParen | .Template => { return true },
+      .Lt | .Gt | .Plus | .Minus => { return false },
+      _ => {},
+    }
+    return self.lx.tok.nl || BINARY_POWER[t] != 0 || !startsOperand(t)
+  }
+
+  fn skipTypeArgs(self: &mut Self) -> Done {
+    self.lx.splitLess()
+    try self.expect(.Lt, "Expected '<'")
+    while (true) {
+      try self.skipType(true)
+      if (!self.eat(.Comma)) break
+    }
+    return self.expect(.Gt, "Expected '>'")
+  }
+
+  fn skipTypeParams(self: &mut Self) -> Done {
+    if (!self.at(.Lt) && !self.at(.Shl)) return .Ok(true)
+    self.lx.splitLess()
+    self.next()
+    while (!self.at(.Gt)) {
+      while (self.at(.Const) || self.at(.In) || (self.at(.Out) && isName(self.lx.peek().kind) && self.lx.peek().kind != .Extends)) {
+        self.next()
+      }
+      if (!isIdent(self.kind())) return .Err(self.fail("Expected a type parameter"))
+      self.next()
+      if (self.eat(.Extends)) try self.skipType(true)
+      if (self.eat(.Eq)) try self.skipType(true)
+      if (!self.eat(.Comma)) break
+    }
+    return self.expect(.Gt, "Expected '>'")
+  }
+
+  /// Any type or type predicate. `conditional` is false after `extends`, where
+  /// an unparenthesized conditional type cannot stand.
+  fn skipType(self: &mut Self, conditional: bool) -> Done {
+    try self.enter()
+    while (true) {
+      if (try self.skipFunctionType()) break
+      try self.skipUnion(conditional)
+      var tookExtends = self.tookExtends
+      self.tookExtends = false
+      if (!tookExtends) {
+        if (!conditional || !self.at(.Extends) || self.lx.tok.nl) break
+        self.next()
+        try self.skipType(false)
+      }
+      try self.expect(.Question, "Expected '?'")
+      try self.skipType(true)
+      try self.expect(.Colon, "Expected ':'")
+    }
+    self.depth--
+    return .Ok(true)
+  }
+
+  /// False, with nothing consumed, when no function type starts here.
+  fn skipFunctionType(self: &mut Self) -> Done {
+    if (self.at(.New) || (self.at(.Abstract) && self.lx.peek().kind == .New)) {
+      _ = self.eat(.Abstract)
+      self.next()
+    } else if (self.at(.LParen)) {
+      if (!(try self.atParameters())) return .Ok(false)
+    } else if (!self.at(.Lt) && !self.at(.Shl)) {
+      return .Ok(false)
+    }
+    try self.skipTypeParams()
+    _ = try self.parameters()
+    try self.expect(.Arrow, "Expected '=>'")
+    try self.skipType(true)
+    return .Ok(true)
+  }
+
+  /// Whether `(` starts the parameters of a function type.
+  fn atParameters(self: &mut Self) -> Done {
+    var ahead = self.lx
+    ahead.next()
+    var t = ahead.tok.kind
+    if (t == .RParen || t == .Ellipsis) return .Ok(true)
+    if (t == .LBrace || t == .LBracket) {
+      var saved = self.save()
+      self.next()
+      var isPattern = false
+      match self.bindingTarget() {
+        .Ok(_) => { isPattern = true },
+        .Err(_) => {},
+      }
+      ahead = self.lx
+      try self.restore(&saved)
+      if (!isPattern) return .Ok(false)
+    } else if (isIdent(t) || t == .This) {
+      ahead.next()
+    } else {
+      return .Ok(false)
+    }
+    match ahead.tok.kind {
+      .Colon | .Comma | .Question | .Eq => { return .Ok(true) },
+      .RParen => {
+        ahead.next()
+        return .Ok(ahead.tok.kind == .Arrow)
+      },
+      _ => { return .Ok(false) },
+    }
+    return .Ok(false)
+  }
+
+  fn skipUnion(self: &mut Self, conditional: bool) -> Done {
+    if (!self.eat(.Pipe)) _ = self.eat(.Amp)
+    while (true) {
+      try self.skipTypeOperand(conditional)
+      if (!self.eat(.Pipe) && !self.eat(.Amp)) return .Ok(true)
+      // `A | & B` is legal: each side may have its own leading operator.
+      _ = self.eat(.Amp)
+      if (try self.skipFunctionType()) return .Ok(true)
+    }
+    return .Ok(true)
+  }
+
+  fn skipTypeOperand(self: &mut Self, conditional: bool) -> Done {
+    while (self.at(.KeyOf) || self.at(.Readonly) || self.at(.Unique)) self.next()
+    if (self.eat(.Infer)) {
+      if (!isIdent(self.kind())) return .Err(self.fail("Expected a name"))
+      self.next()
+      if (!self.eat(.Extends)) return .Ok(true)
+      try self.skipType(false)
+      self.tookExtends = conditional && self.at(.Question)
+      return .Ok(true)
+    }
+    try self.skipTypePrimary()
+    while (self.at(.LBracket) && !self.lx.tok.nl) {
+      self.next()
+      if (!self.at(.RBracket)) try self.skipType(true)
+      try self.expect(.RBracket, "Expected ']'")
+    }
+    return .Ok(true)
+  }
+
+  fn skipTypePrimary(self: &mut Self) -> Done {
+    match self.kind() {
+      .Str | .Num | .BigInt | .True | .False | .Null | .Void => {
+        self.next()
+        return .Ok(true)
+      },
+      .Minus => {
+        self.next()
+        if (!self.at(.Num) && !self.at(.BigInt)) return .Err(self.fail("Expected a number"))
+        self.next()
+        return .Ok(true)
+      },
+      .Template => {
+        var mark = self.scratch.len()
+        try self.templateParts(true, true)
+        self.scratch.truncate(mark)
+        return .Ok(true)
+      },
+      .LParen => {
+        self.next()
+        try self.skipType(true)
+        return self.expect(.RParen, "Expected ')'")
+      },
+      .LBracket => { return self.skipTuple() },
+      .LBrace => { return self.skipObjectType() },
+      .TypeOf => {
+        self.next()
+        if (self.at(.Import)) return self.skipImportType()
+        if (!isName(self.kind())) return .Err(self.fail("Expected a name"))
+        self.next()
+        return self.skipTypeReference()
+      },
+      .Import => { return self.skipImportType() },
+      .This => {
+        self.next()
+        return self.skipPredicate()
+      },
+      _ => {},
+    }
+    if (!isIdent(self.kind())) return .Err(self.fail("Expected a type"))
+    if (self.at(.Asserts)) {
+      var after = self.lx.peek()
+      if (!after.nl && (isIdent(after.kind) || after.kind == .This) && after.kind != .Is) {
+        self.next()
+        self.next()
+        return self.eat(.Is) ? self.skipType(true) : .Ok(true)
+      }
+    }
+    self.next()
+    if (self.at(.Is) && !self.lx.tok.nl) return self.skipPredicate()
+    return self.skipTypeReference()
+  }
+
+  /// `is T` after the subject of a type predicate, if present.
+  fn skipPredicate(self: &mut Self) -> Done {
+    if (!self.at(.Is) || self.lx.tok.nl) return .Ok(true)
+    self.next()
+    return self.skipType(true)
+  }
+
+  /// `.B.C<T>` after the first name.
+  fn skipTypeReference(self: &mut Self) -> Done {
+    while (self.eat(.Dot)) {
+      if (!isName(self.kind()) && !self.at(.PrivateName)) return .Err(self.fail("Expected a name"))
+      self.next()
+    }
+    if ((self.at(.Lt) || self.at(.Shl)) && !self.lx.tok.nl) return self.skipTypeArgs()
+    return .Ok(true)
+  }
+
+  fn skipImportType(self: &mut Self) -> Done {
+    self.next()
+    try self.expect(.LParen, "Expected '('")
+    try self.skipType(true)
+    if (self.eat(.Comma) && !self.at(.RParen)) {
+      try self.assignment(true)
+      _ = self.eat(.Comma)
+    }
+    try self.expect(.RParen, "Expected ')'")
+    return self.skipTypeReference()
+  }
+
+  fn skipTuple(self: &mut Self) -> Done {
+    self.next()
+    while (!self.at(.RBracket)) {
+      _ = self.eat(.Ellipsis)
+      if (self.atTupleName()) {
+        self.next()
+        _ = self.eat(.Question)
+        self.next()
+        _ = self.eat(.Ellipsis)
+      }
+      try self.skipType(true)
+      _ = self.eat(.Question)
+      if (!self.eat(.Comma)) break
+    }
+    return self.expect(.RBracket, "Expected ']'")
+  }
+
+  /// `name:` or `name?:`.
+  fn atTupleName(self: &Self) -> bool {
+    if (!isName(self.kind())) return false
+    var ahead = self.lx
+    ahead.next()
+    if (ahead.tok.kind == .Question) ahead.next()
+    return ahead.tok.kind == .Colon
+  }
+
+  fn skipObjectType(self: &mut Self) -> Done {
+    try self.expect(.LBrace, "Expected '{'")
+    while (!self.eat(.RBrace)) try self.skipTypeMember()
+    return .Ok(true)
+  }
+
+  fn atSignature(self: &Self) -> bool {
+    return self.at(.LParen) || self.at(.Lt) || self.at(.Shl)
+  }
+
+  fn skipSignature(self: &mut Self) -> Done {
+    try self.skipTypeParams()
+    _ = try self.parameters()
+    if (self.eat(.Colon)) try self.skipType(true)
+    return .Ok(true)
+  }
+
+  /// A property, method, signature, index signature or mapped type, and its
+  /// separator.
+  fn skipTypeMember(self: &mut Self) -> Done {
+    if (self.at(.New)) {
+      var after = self.lx.peek().kind
+      if (after == .LParen || after == .Lt) self.next()
+    }
+    if (!self.atSignature()) try self.skipTypeMemberName()
+    if (self.atSignature()) try self.skipSignature()
+    else if (self.eat(.Colon)) try self.skipType(true)
+    if (self.eat(.Semi) || self.eat(.Comma) || self.at(.RBrace) || self.lx.tok.nl) return .Ok(true)
+    return .Err(self.fail("Expected ';'"))
+  }
+
+  fn skipTypeMemberName(self: &mut Self) -> Done {
+    if (self.eat(.Plus) || self.eat(.Minus)) try self.expect(.Readonly, "Expected 'readonly'")
+    while (self.atTypeMemberModifier()) self.next()
+    if (self.eat(.LBracket)) {
+      try self.skipBracketName()
+      if (self.eat(.Plus) || self.eat(.Minus)) {
+        if (!self.at(.Question)) return .Err(self.fail("Expected '?'"))
+      }
+    } else if (startsKey(self.kind())) {
+      self.next()
+    } else {
+      return .Err(self.fail("Expected a member name"))
+    }
+    _ = self.eat(.Question)
+    return .Ok(true)
+  }
+
+  fn atTypeMemberModifier(self: &Self) -> bool {
+    var after = self.lx.peek()
+    return match self.kind() {
+      .Readonly | .Static | .Public | .Private | .Protected => !after.nl && startsKey(after.kind),
+      .Get | .Set => startsKey(after.kind),
+      _ => false,
+    }
+  }
+
+  /// `K in T as U]`, `k: T]` or the expression of a computed name.
+  fn skipBracketName(self: &mut Self) -> Done {
+    var after = self.lx.peek().kind
+    if (isIdent(self.kind()) && (after == .In || after == .Colon)) {
+      self.next()
+      self.next()
+      try self.skipType(true)
+      if (after == .In && self.eat(.As)) try self.skipType(true)
+    } else {
+      try self.assignment(true)
+    }
+    return self.expect(.RBracket, "Expected ']'")
+  }
+
+  // ---- JSX
+  /// An element or fragment from its `<`. Nested elements are followed by more
+  /// child text, others by ordinary tokens.
+  fn jsxElement(self: &mut Self, nested: bool) -> Parsed {
+    try self.enter()
+    var start = self.start()
+    self.next()
+    if (self.at(.Gt)) {
+      var children = try self.jsxChildren()
+      try self.closeJsx(nested)
+      self.depth--
+      return .Ok(self.add(.JsxFragment { children: children }, start))
+    }
+    var name = try self.jsxName()
+    var typeArgs = try self.typeArguments()
+    var mark = self.scratch.len()
+    while (!self.at(.Gt) && !self.at(.Slash)) {
+      var item = try self.jsxAttribute()
+      self.hold(item)
+    }
+    var attrs = self.take(mark)
+    var children = self.emptyList()
+    var closing = NONE
+    if (self.at(.Slash)) {
+      self.next()
+    } else {
+      children = try self.jsxChildren()
+      closing = try self.jsxName()
+      if (self.ast.text(self.lx.src, name) != self.ast.text(self.lx.src, closing)) {
+        return .Err(self.failAt("Closing tag does not match", self.ast.start(closing)))
+      }
+    }
+    try self.closeJsx(nested)
+    self.depth--
+    return .Ok(self.add(.JsxElement {
+      name: name, typeArgs: typeArgs, attrs: attrs, children: children, closing: closing
+    }, start))
+  }
+
+  /// The final `>` of an element.
+  fn closeJsx(self: &mut Self, nested: bool) -> Done {
+    if (!self.at(.Gt)) return .Err(self.fail("Expected '>'"))
+    if (nested) self.lx.nextJsxChild()
+    else self.next()
+    return .Ok(true)
+  }
+
+  /// Children after the `>` of the opening tag, up to and including the `</`.
+  fn jsxChildren(self: &mut Self) -> Result<List, Stop> {
+    var mark = self.scratch.len()
+    self.lx.nextJsxChild()
+    while (true) {
+      match self.kind() {
+        .JsxText => {
+          var t = self.lx.tok
+          var item = self.ast.add(.JsxText, t.start, t.end)
+          self.hold(item)
+          self.lx.nextJsxChild()
+        },
+        .LBrace => {
+          var item = try self.jsxContainer(true)
+          self.hold(item)
+        },
+        .Lt => {
+          if (self.lx.peek().kind == .Slash) {
+            self.next()
+            self.next()
+            return .Ok(self.take(mark))
+          }
+          var item = try self.jsxElement(true)
+          self.hold(item)
+        },
+        _ => { return .Err(self.fail("Expected a closing tag")) },
+      }
+    }
+    return .Ok(self.take(mark))
+  }
+
+  /// `{ expr }`, `{ ...expr }` or an empty `{}`.
+  fn jsxContainer(self: &mut Self, nested: bool) -> Parsed {
+    var start = self.start()
+    var saved = self.cx
+    self.cx.noIn = false
+    self.cx.decorator = false
+    self.next()
+    var spread = self.eat(.Ellipsis)
+    var expr = NONE
+    if (spread) expr = try self.assignment(true)
+    else if (!self.at(.RBrace)) expr = try self.expression()
+    if (!self.at(.RBrace)) return .Err(self.fail("Expected '}'"))
+    self.cx = saved
+    if (nested) self.lx.nextJsxChild()
+    else self.next()
+    if (spread) return .Ok(self.add(.JsxSpread { arg: expr }, start))
+    return .Ok(self.add(.JsxExpr { expr: expr }, start))
+  }
+
+  fn jsxAttribute(self: &mut Self) -> Parsed {
+    var start = self.start()
+    if (self.at(.LBrace)) {
+      if (self.lx.peek().kind != .Ellipsis) return .Err(self.fail("Expected an attribute"))
+      return self.jsxContainer(false)
+    }
+    self.lx.jsxName()
+    if (!isName(self.kind())) return .Err(self.fail("Expected an attribute"))
+    var name = self.leaf(.Name)
+    if (self.at(.Colon)) name = try self.jsxNamespaced(start)
+    var value = NONE
+    if (self.at(.Eq)) {
+      self.lx.nextJsxValue()
+      if (self.at(.Str)) value = self.leaf(.Str)
+      else if (self.at(.LBrace)) value = try self.jsxContainer(false)
+      else if (self.at(.Lt)) value = try self.jsxElement(false)
+      else return .Err(self.fail("Expected an attribute value"))
+    }
+    return .Ok(self.add(.JsxAttr { name: name, value: value }, start))
+  }
+
+  /// `:b` after the `a` that starts at `start`.
+  fn jsxNamespaced(self: &mut Self, start: u32) -> Parsed {
+    self.next()
+    self.lx.jsxName()
+    if (!isName(self.kind())) return .Err(self.fail("Expected a name"))
+    self.next()
+    return .Ok(self.add(.JsxNamespaced, start))
+  }
+
+  fn jsxName(self: &mut Self) -> Parsed {
+    self.lx.jsxName()
+    if (!isName(self.kind())) return .Err(self.fail("Expected a tag name"))
+    var word = self.lx.tok
+    var first = self.lx.byte(word.start)
+    var intrinsic = (first >= 'a' && first <= 'z') || self.isDashed(word)
+    self.next()
+    if (self.at(.Colon)) return self.jsxNamespaced(word.start)
+    var node: Node = .Ident
+    if (word.kind == .This) node = .This
+    else if (intrinsic && !self.at(.Dot)) node = .Name
+    var name = self.ast.add(node, word.start, word.end)
+    while (self.eat(.Dot)) {
+      var property = try self.memberName()
+      name = self.add(.Member { optional: false, object: name, property: property }, word.start)
+    }
+    return .Ok(name)
+  }
+
+  fn isDashed(self: &Self, word: Token) -> bool {
+    for (var i = word.start; i < word.end; i++) if (self.lx.byte(i) == '-') return true
+    return false
+  }
+}
+
+struct Attempt {
+  result: Result<Ast, ParseError>,
+  isModule: bool,
+}
+
+fn attempt(a: AllocRef, src: str, lang: Lang, module: bool) -> Attempt {
+  var p = Parser.new(a, src, lang, module)
+  match p.program() {
+    .Ok(_) => { return { .result = .Ok(p.ast), .isModule = p.isModule } },
+    .Err(_) => {},
+  }
+  return { .result = .Err(p.failure), .isModule = p.isModule }
+}
+
+/// Parses a module, or a script when the source is only valid as one. Any
+/// syntax the parser does not understand is an error, and the driver then
+/// reports the file instead of guessing.
+pub fn parse(a: AllocRef, src: str, lang: Lang) -> Result<Ast, ParseError> {
+  if (src.len >= NONE) return .Err({ 0, "File too large" })
+  var first = attempt(a, src, lang, true)
+  match &first.result {
+    .Ok(_) => { return first.result },
+    .Err(_) => { if (first.isModule) return first.result },
+  }
+  var script = attempt(a, src, lang, false)
+  match &script.result {
+    .Ok(_) => { return script.result },
+    .Err(_) => {},
+  }
+  return first.result
+}
+
+static if (Build.isTest) {
+  struct ShapeCase {
+    lang: Lang,
+    src: str<'static>,
+    shape: str<'static>,
+  }
+
+  /// One reading per ambiguity. Leaves show their text, erased ones in braces.
+  const SHAPES: []const ShapeCase = {
+    // `<` as type arguments or a comparison
+    { .Ts, "a < b > (c)", "(Call a {< b >} c)" },
+    { .Js, "a < b > (c)", "(Binary (Binary a b) (Paren c))" },
+    { .Ts, "a<b>\nc", "(TsAs a {<b>}) c" },
+    { .Ts, "f(a<b, c>>d)", "(Call f (Binary a b) (Binary c d))" },
+    { .Ts, "f<<T>(x: T) => T>(y)", "(Call f {<<T>(x: T) => T>} y)" },
+    { .Ts, "<T>(a)(b)", "(TsAssert {<T>} (Call (Paren a) b))" },
+    {
+      .Tsx, "<T,>(a: T) => <b c='d'>{e}f</b>", "(Func {<T,>} (Param a {: T}) (JsxElement b (JsxAttr c 'd') (JsxExpr e) f b))"
+    },
+    // `:` as a return type or the end of a branch
+    { .Ts, "a ? (b) : c => d", "(Cond a (Paren b) (Func (Param c) d))" },
+    { .Ts, "a ? (b): c => d : e", "(Cond a (Func (Param b) {: c} d) e)" },
+    { .Js, "a ? (b) : (c) => d", "(Cond a (Paren b) (Func (Param c) d))" },
+    // where types end
+    { .Ts, "a + b as C || d!", "(Binary (TsAs (Binary a b) {as C}) (TsAs d {!}))" },
+    {
+      .Ts, "type T = A extends [infer U extends B] ? (b: U) => b is U : { c\nd }\ne",
+      "{type T = A extends [infer U extends B] ? (b: U) => b is U : { c\nd }} e"
+    },
+    {
+      .Ts, "function f(this: A, b?): asserts b\nfunction f(b) {}", "{function f(this: A, b?): asserts b} (Func f (Param b) {})"
+    },
+    // contextual words and line breaks
+    { .Ts, "type\nA = B", "type (Assign A B)" },
+    { .Ts, "declare\nenum A { B = 1 }", "declare (TsEnum A (TsEnumMember B 1))" },
+    { .Js, "a\n++b\nc\n/d/g", "a (Update b) (Binary (Binary c d) g)" },
+    { .Js, "async\nx => await / 1", "async (Func (Param x) (Binary await 1))" },
+    {
+      .Ts, "import { type A, b, type as, type as c } from 'd'; import type from 'e'; import type f from 'g'",
+      "(Import {type A,} (ImportSpec b) {type as,} (ImportSpec type c) 'd') (Import type 'e') {import type f from 'g'}"
+    },
+    {
+      .Ts, "class A<T> extends B<T> implements C { static static; declare d; get\ne() {} [f: string]: G; static { g } }",
+      "(Class A {<T>} B {<T>} {implements C} (ClassMember static) {declare d;} (ClassMember e (Func {})) {[f: string]: G;} (StaticBlock g))"
+    },
+    {
+      .Ts, "class A { constructor(private b = 1) {} accessor c!: D }",
+      "(Class A (ClassMember constructor (Func (Param {private} b 1) {})) (ClassMember c {!} {: D}))"
+    },
+    {
+      .Ts, "@a.b(c) export abstract class D {}", "(ExportNamed (Class (Decorator (Call (Member a b) c)) {abstract} D))"
+    },
+    // cover grammars
+    {
+      .Js, "({ a = 1, b: [c] } = d)", "(Paren (Assign (ObjectPat (PatProp (Default a 1)) (PatProp b (ArrayPat c))) d))"
+    },
+    { .Js, "({ a = 1 })", "error at 3" },
+    { .Js, "(a, 1) => b", "error at 4" },
+    { .Js, "async (a, ...b) => { }", "(Func (Param a) (Param (Rest b)) { })" },
+  }
+
+  fn putShape(a: AllocRef, ast: &Ast, id: NodeId, src: str, out: &mut ByteBuf) {
+    var kids = Vec<NodeId>.new(a)
+    ast.children(id, &mut kids)
+    var node = ast.node(id)
+    if let .ExprStmt { expr, .. } = node {
+      putShape(a, ast, expr, src, out)
+      return
+    }
+    var erased = Type.tagOf(node) == .Erase
+    var count = 0u32
+    for (var i = 0usize; i < kids.len(); i++) count += *kids.at(i) == NONE ? 0 : 1
+    if (count == 0) {
+      if (erased) put(out, "{")
+      put(out, ast.text(src, id))
+      if (erased) put(out, "}")
+      return
+    }
+    var inner = id != ast.root
+    if (inner) {
+      put(out, "(")
+      put(out, Type.variantName<Node>(Type.tagOf(node)))
+    }
+    for (var i = 0usize; i < kids.len(); i++) {
+      if (*kids.at(i) == NONE) continue
+      if (inner || i > 0) put(out, " ")
+      putShape(a, ast, *kids.at(i), src, out)
+    }
+    if (inner) put(out, ")")
+  }
+
+  fn shapeOf(a: AllocRef, src: str, lang: Lang) -> ByteBuf {
+    var out = ByteBuf.new(a)
+    match parse(a, src, lang) {
+      .Ok(ast) => { putShape(a, &ast, ast.root, src, &mut out) },
+      .Err(e) => {
+        put(&mut out, "error at ")
+        putNum(&mut out, e.offset)
+      },
+    }
+    return out
+  }
+
+  /// Whether siblings are in order, apart and inside their parent.
+  fn inOrder(a: AllocRef, ast: &Ast, id: NodeId) -> bool {
+    var kids = Vec<NodeId>.new(a)
+    ast.children(id, &mut kids)
+    var at = ast.start(id)
+    for (var i = 0usize; i < kids.len(); i++) {
+      var kid = *kids.at(i)
+      if (kid == NONE) continue
+      if (ast.start(kid) < at || !inOrder(a, ast, kid)) return false
+      at = ast.end(kid)
+    }
+    return at <= ast.end(id)
+  }
+
+  struct Nesting {
+    first: str<'static>,
+    again: str<'static>,
+  }
+
+  /// Each recurses through different rules.
+  const NESTINGS: []const Nesting = {
+    { "", "(" },
+    { "", "{" },
+    { "", "a:" },
+    { "", "a=>" },
+    { "", "`${" },
+    { "x=", "!" },
+    { "x=", "{a:[" },
+    { "x=", "a?" },
+    { "x=", "class{a=" },
+    { "let ", "{a:[" },
+    { "type A=", "[" },
+    { "type A=", "{a:(" },
+  }
+
+  /// Runs on a thread of its own, since test stacks are small.
+  fn refusesDeepNesting(limit: u32) -> bool {
+    var sys = SystemAllocator.new()
+    var arena = makeArena(&mut sys)
+    var a = AllocRef.from(&mut arena)
+    for (var i = 0usize; i < NESTINGS.len; i++) {
+      var src = ByteBuf.new(a)
+      put(&mut src, NESTINGS[i].first)
+      for (var n = 0u32; n < limit; n++) put(&mut src, NESTINGS[i].again)
+      var refused = match parse(a, src.asStr(), .Ts) { .Ok(_) => false, .Err(e) => e.message == "Nested too deeply" }
+      if (!refused) return false
+    }
+    return true
+  }
+}
+
+test "syntax.parser resolves ambiguities like the reference compiler" {
+  var a = testAlloc()
+  for (var i = 0usize; i < SHAPES.len; i++) {
+    var c = SHAPES[i]
+    var shape = shapeOf(a, c.src, c.lang)
+    expectStrEq(shape.asStr(), c.shape, c.src)
+  }
+}
+
+test "syntax.parser gives an error or an ordered tree for truncated input" {
+  var a = testAlloc()
+  for (var i = 0usize; i < SHAPES.len; i++) {
+    var c = SHAPES[i]
+    for (var end = 0usize; end <= c.src.len; end++) {
+      match parse(a, c.src[0..end], c.lang) {
+        .Ok(ast) => { expectTrue(inOrder(a, &ast, ast.root)) },
+        .Err(e) => { expectTrue(e.offset <= end && e.message.len > 0) },
+      }
+    }
+  }
+}
+
+test "syntax.parser refuses deep nesting before the stack runs out" {
+  var sys = SystemAllocator.new()
+  var handle = expectOk(thread.spawnWithStack<u32, bool>(sys.syncAllocRef(), MAX_DEPTH * 2, refusesDeepNesting, 16 * 1024 * 1024))
+  expectTrue(expectOk(handle.join()))
+}

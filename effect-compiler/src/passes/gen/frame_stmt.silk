@@ -1,0 +1,997 @@
+//! Takes statements that contain a yield apart into jumps and labels. All others
+//! are kept whole; only the ways out of them are rewritten.
+import std.collections.vec { Vec }
+import base.util { push }
+import passes.gen.frame_expr { condition, core, lower, lowerEffect, operandCode }
+import passes.gen.frame_ir { Body, CellId, Code, LabelId, LateExit, Loop, Part, Target }
+import sema.scope { contains, isConstant }
+import syntax.ast { List, NONE, NodeId, VarKind }
+
+/// Where a node sits inside a statement that is kept whole.
+struct Place {
+  inLoop: bool, // `continue` belongs to a kept loop
+  inBreakable: bool, // `break` belongs to a kept loop or switch
+  /// Leaving runs code of the kept statement: a `finally`, or closing its iterator.
+  /// It also cannot close the loops outside, whose errors a `catch` must not see.
+  isGuarded: bool,
+}
+
+fn statement(b: &mut Body, id: NodeId)
+fn exits(b: &mut Body, id: NodeId, place: Place)
+fn labelled(b: &mut Body, id: NodeId, names: u32)
+
+// ---- names
+/// The names a pattern binds.
+pub fn boundNames(b: &Body, id: NodeId, out: &mut Vec<NodeId>) {
+  if (id == NONE) return
+  match b.ast.node(id) {
+    .Ident => { push<NodeId>(out, id) },
+    .ObjectPat { props } => {
+      for (var i = 0u32; i < props.len; i++) boundNames(b, b.ast.item(props, i), out)
+    },
+    .ArrayPat { elems } => {
+      for (var i = 0u32; i < elems.len; i++) boundNames(b, b.ast.item(elems, i), out)
+    },
+    .PatProp { value, .. } => { boundNames(b, value, out) },
+    .Default { target, .. } => { boundNames(b, target, out) },
+    .Rest { arg } => { boundNames(b, arg, out) },
+    _ => {},
+  }
+}
+
+/// Registers the names of `target`, which the next op declares.
+fn declareNames(b: &mut Body, kind: VarKind, target: NodeId) {
+  var names = Vec<NodeId>.new(b.alloc)
+  boundNames(b, target, &mut names)
+  for (var i = 0usize; i < names.len(); i++) {
+    var symbol = b.scopes.symbol(*names.at(i))
+    if (kind == .Const && !isConstant(b.scopes, symbol)) b.fail("an assignment to a constant")
+    var region = b.region
+    b.declare(.Lexical, symbol, region)
+  }
+}
+
+fn declare(b: &mut Body, kind: VarKind, target: NodeId, init: Code) {
+  declareNames(b, kind, target)
+  b.op(.Declare { kind: kind, target: target, init: init })
+}
+
+// ---- jumps
+/// Closes for...of loops until `open` are left.
+fn writeClosers(b: &mut Body, open: u32) {
+  for (var i = b.openLoops.len(); i > @cast<usize>(open); i--) {
+    var cell = *b.openLoops.at(i - 1)
+    b.part(.Cell(cell))
+    b.part(.Text(".close(); "))
+  }
+}
+
+fn hasName(b: &Body, target: &Target, label: NodeId) -> bool {
+  for (var i = 0u32; i < target.nameCount; i++) {
+    if (b.text(*b.labelNames.at(target.firstName + i)) == b.text(label)) return true
+  }
+  return false
+}
+
+/// Index of the construct a `break` or `continue` belongs to, or NONE if that
+/// one was kept whole.
+fn targetOf(b: &Body, label: NodeId, isContinue: bool) -> u32 {
+  for (var i = b.targets.len(); i > 0; i--) {
+    var target = b.targets.at(i - 1)
+    var found = label != NONE
+      ? hasName(b, target, label)
+    : isContinue ? target.continueTo != NONE : target.unnamed
+    if (found) return @cast<u32>(i - 1)
+  }
+  return NONE
+}
+
+fn writeJump(b: &mut Body, index: u32, isContinue: bool, far: bool) {
+  var target = *b.targets.at(index)
+  writeClosers(b, isContinue ? target.openAfterContinue : target.openAfterBreak)
+  b.part(.Jump { label: isContinue ? target.continueTo : target.breakTo, far: far })
+}
+
+fn jump(b: &mut Body, label: NodeId, isContinue: bool) {
+  var index = targetOf(b, label, isContinue)
+  if (index == NONE) {
+    b.fail("a jump to an unknown label")
+    return
+  }
+  var start = b.mark()
+  writeJump(b, index, isContinue, false)
+  var code = b.since(start)
+  match *b.parts.at(start) {
+    // Nothing to close.
+    .Jump { label: to, .. } => { b.op(.Goto(to)) },
+    _ => { b.op(.Exit(code)) },
+  }
+}
+
+/// Leaves the generator. The value is computed before the loops are closed.
+fn writeReturn(b: &mut Body, arg: NodeId) {
+  if (b.openLoops.len() == 0) {
+    b.part(.Text(arg == NONE ? "this.pc = -1; return;" : "this.pc = -1; return "))
+    if (arg == NONE) return
+    b.part(.Expr { id: arg, min: .Seq })
+    b.part(.Text(";"))
+    return
+  }
+  b.part(.Value)
+  b.part(.Text(" = "))
+  if (arg == NONE) b.part(.Text("void 0"))
+  else b.part(.Expr { id: arg, min: .Assign })
+  b.part(.Text("; "))
+  writeClosers(b, 0)
+  b.part(.Text("this.pc = -1; return "))
+  b.part(.Value)
+  b.part(.Text(";"))
+}
+
+fn lowerReturn(b: &mut Body, arg: NodeId) {
+  if (b.isHot(arg)) {
+    var inner = core(b, arg)
+    if let .Yield { delegate, arg: operand } = b.ast.node(inner) {
+      // The frame is done, unless a for...of loop has to be closed afterwards.
+      if (operand != NONE && b.openLoops.len() == 0) {
+        if (b.isHot(operand)) lower(b, operand)
+        var effect = operandCode(b, delegate, operand)
+        var start = b.mark()
+        b.part(.Text("this.pc = -2; return "))
+        b.copy(effect)
+        b.part(.Text(";"))
+        var tail = b.since(start)
+        b.op(.Exit(tail))
+        return
+      }
+    }
+    lower(b, arg)
+  }
+  var start = b.mark()
+  writeReturn(b, arg)
+  var code = b.since(start)
+  b.op(.Exit(code))
+}
+
+/// Control does not get past the last op.
+fn isEnded(b: &Body) -> bool {
+  for (var i = b.ops.len(); i > 0; i--) {
+    match *b.ops.at(i - 1) {
+      .Goto(_) | .Exit(_) => { return true },
+      .Statement(id) => {
+        return match b.ast.node(id) {
+          .Throw { .. } => true,
+          _ => false,
+        }
+      },
+      .Open(_) | .Close(_) | .Comment { .. } | .Nop => {},
+      .Label(_) | .Branch { .. } | .Suspend { .. } | .Declare { .. } | .Receive(_) | .Run(_) => { return false },
+    }
+  }
+  return false
+}
+
+fn goto_(b: &mut Body, label: LabelId) {
+  if (!isEnded(b)) b.op(.Goto(label))
+}
+
+// ---- statements that are kept
+fn nameIsKept(b: &Body, id: NodeId, label: NodeId) -> bool {
+  for (var at = id; at != NONE; at = b.scopes.parent(at)) {
+    match b.ast.node(at) {
+      .Labeled { label: name, .. } => { if (b.text(name) == b.text(label)) return true },
+      _ => {},
+    }
+    if (at == b.kept) return false
+  }
+  return false
+}
+
+fn rewriteJump(b: &mut Body, id: NodeId, label: NodeId, isContinue: bool, place: Place) {
+  if (label != NONE ? nameIsKept(b, id, label) : isContinue ? place.inLoop : place.inBreakable) return
+  var index = targetOf(b, label, isContinue)
+  if (index == NONE) {
+    b.fail("a jump to an unknown label")
+    return
+  }
+  var target = *b.targets.at(index)
+  var open = isContinue ? target.openAfterContinue : target.openAfterBreak
+  var start = b.mark()
+  b.part(.Text("{ "))
+  if (place.isGuarded && b.openLoops.len() > @cast<usize>(open)) {
+    var exit = b.newLabel()
+    push<LateExit>(&mut b.lateExits, { exit, NONE, index, isContinue })
+    b.part(.Jump { label: exit, far: place.inLoop })
+  } else {
+    writeJump(b, index, isContinue, place.inLoop)
+  }
+  b.part(.Text(" }"))
+  b.rewriteSince(id, .Primary, start)
+}
+
+/// The value is kept in a slot until the loops outside are closed.
+fn rewriteLateReturn(b: &mut Body, id: NodeId, arg: NodeId, place: Place) {
+  var exit = b.newLabel()
+  var value = b.temp()
+  push<LateExit>(&mut b.lateExits, { exit, value, NONE, false })
+  var start = b.mark()
+  b.part(.Text("{ "))
+  b.part(.Cell(value))
+  b.part(.Text(" = "))
+  if (arg == NONE) b.part(.Text("void 0"))
+  else b.part(.Expr { id: arg, min: .Assign })
+  b.part(.Text("; "))
+  b.part(.Jump { label: exit, far: place.inLoop })
+  b.part(.Text(" }"))
+  b.rewriteSince(id, .Primary, start)
+}
+
+fn rewriteReturn(b: &mut Body, id: NodeId, arg: NodeId, place: Place) {
+  if (place.isGuarded && b.openLoops.len() > 0) {
+    rewriteLateReturn(b, id, arg, place)
+    return
+  }
+  var start = b.mark()
+  b.part(.Text("{ "))
+  writeReturn(b, arg)
+  b.part(.Text(" }"))
+  b.rewriteSince(id, .Primary, start)
+}
+
+/// `target = init`, as an expression.
+fn writeAssignment(b: &mut Body, target: NodeId, init: NodeId) {
+  var object = match b.ast.node(target) {
+    .ObjectPat { .. } => true,
+    _ => false,
+  }
+  if (object) b.part(.Text("("))
+  b.part(.Node(target))
+  b.part(.Text(" = "))
+  b.part(.Expr { id: init, min: .Assign })
+  if (object) b.part(.Text(")"))
+}
+
+/// The variables themselves live in slots, so only the assignments remain.
+fn rewriteVar(b: &mut Body, id: NodeId, decls: List) {
+  var isStatement = true
+  var isHead = false
+  match b.ast.node(b.scopes.parent(id)) {
+    .For { init, .. } => { isStatement = init != id },
+    .ForIn { left, .. } => { isHead = left == id },
+    .ForOf { left, .. } => { isHead = left == id },
+    _ => {},
+  }
+  var start = b.mark()
+  var count = 0u32
+  for (var i = 0u32; i < decls.len; i++) {
+    match b.ast.node(b.ast.item(decls, i)) {
+      .Declarator { target, init, .. } => {
+        if (isHead) b.part(.Node(target))
+        if (isHead || init == NONE) continue
+        if (count > 0) b.part(.Text(", "))
+        writeAssignment(b, target, init)
+        count++
+      },
+      _ => {},
+    }
+  }
+  if (isStatement && !isHead) b.part(.Text(";"))
+  b.rewriteSince(id, .Primary, start)
+}
+
+fn exitsOfAll(b: &mut Body, list: List, place: Place) {
+  for (var i = 0u32; i < list.len; i++) exits(b, b.ast.item(list, i), place)
+}
+
+/// Rewrites every way out of the kept statement `id`, and its `var`s.
+fn exits(b: &mut Body, id: NodeId, place: Place) {
+  if (id == NONE) return
+  var loop = Place { .inLoop = true, .inBreakable = true, .isGuarded = place.isGuarded }
+  var guarded = Place { .inLoop = place.inLoop, .inBreakable = place.inBreakable, .isGuarded = true }
+  match b.ast.node(id) {
+    .Return { arg } => { rewriteReturn(b, id, arg, place) },
+    .Break { label } => { rewriteJump(b, id, label, false, place) },
+    .Continue { label } => { rewriteJump(b, id, label, true, place) },
+    .VarDecl { kind, decls } => { if (kind == .Var) rewriteVar(b, id, decls) },
+    .Block { body } => { exitsOfAll(b, body, place) },
+    .If { then, other, .. } => {
+      exits(b, then, place)
+      exits(b, other, place)
+    },
+    .For { init, body, .. } => {
+      exits(b, init, place)
+      exits(b, body, loop)
+    },
+    .ForIn { left, body, .. } => {
+      exits(b, left, place)
+      exits(b, body, loop)
+    },
+    .ForOf { left, body, .. } => {
+      exits(b, left, place)
+      loop.isGuarded = true
+      exits(b, body, loop)
+    },
+    .While { body, .. } => { exits(b, body, loop) },
+    .DoWhile { body, .. } => { exits(b, body, loop) },
+    .Labeled { body, .. } => { exits(b, body, place) },
+    .Try { block, handler, finalizer, .. } => {
+      exits(b, block, guarded)
+      exits(b, handler, guarded)
+      exits(b, finalizer, guarded)
+    },
+    .Switch { cases, .. } => { exitsOfAll(b, cases, { place.inLoop, true, place.isGuarded }) },
+    .Case { body, .. } => { exitsOfAll(b, body, place) },
+    _ => {},
+  }
+}
+
+/// Closes the loops around a kept statement that was left from a guarded place.
+fn finishExits(b: &mut Body) {
+  var after = b.newLabel()
+  b.op(.Goto(after))
+  for (var i = 0usize; i < b.lateExits.len(); i++) {
+    var exit = *b.lateExits.at(i)
+    b.op(.Label(exit.label))
+    var start = b.mark()
+    if (exit.value == NONE) {
+      writeJump(b, exit.target, exit.isContinue, false)
+    } else {
+      writeClosers(b, 0)
+      b.part(.Text("this.pc = -1; return "))
+      b.part(.Cell(exit.value))
+      b.part(.Text(";"))
+    }
+    var code = b.since(start)
+    b.op(.Exit(code))
+  }
+  b.lateExits.clear()
+  b.op(.Label(after))
+}
+
+fn keep(b: &mut Body, id: NodeId) {
+  b.kept = id
+  exits(b, id, { false, false, false })
+  b.op(.Statement(id))
+  if (b.lateExits.len() > 0) finishExits(b)
+}
+
+/// Keeps a statement together with its last `names` labels.
+fn keepLabelled(b: &mut Body, id: NodeId, names: u32) {
+  var at = id
+  for (var i = 0u32; i < names; i++) at = b.scopes.parent(at)
+  keep(b, at)
+}
+
+/// A function or class declaration. Its name is ready where it is written;
+/// uses before that point are found later.
+fn keepDeclaration(b: &mut Body, id: NodeId, name: NodeId) {
+  if (name != NONE) {
+    var symbol = b.scopes.symbol(name)
+    var region = b.region
+    var cell = b.declare(.Lexical, symbol, region)
+    b.cells.asMutSlice()[cell].statement = id
+  }
+  b.op(.Statement(id))
+}
+
+// ---- declarations
+fn lowerDeclarator(b: &mut Body, kind: VarKind, target: NodeId, init: NodeId) {
+  if (b.isHot(target)) {
+    b.fail("a yield inside a destructuring pattern")
+    return
+  }
+  b.root = init
+  if (b.isHot(init)) lower(b, init)
+  var start = b.mark()
+  if (kind == .Var) {
+    if (init == NONE) return
+    writeAssignment(b, target, init)
+    b.runSince(start)
+    return
+  }
+  if (init != NONE) b.part(.Expr { id: init, min: .Assign })
+  var code = b.since(start)
+  declare(b, kind, target, code)
+}
+
+fn lowerVarDecl(b: &mut Body, kind: VarKind, decls: List) {
+  if (kind == .Using || kind == .AwaitUsing) {
+    b.fail("a yield in the scope of `using`")
+    return
+  }
+  for (var i = 0u32; i < decls.len; i++) {
+    match b.ast.node(b.ast.item(decls, i)) {
+      .Declarator { target, init, .. } => { lowerDeclarator(b, kind, target, init) },
+      _ => {},
+    }
+  }
+}
+
+fn declareVar(b: &mut Body, declarator: NodeId) {
+  var names = Vec<NodeId>.new(b.alloc)
+  match b.ast.node(declarator) {
+    .Declarator { target, .. } => { boundNames(b, target, &mut names) },
+    _ => {},
+  }
+  for (var i = 0usize; i < names.len(); i++) {
+    var symbol = b.scopes.symbol(*names.at(i))
+    if (b.lookup(symbol) != NONE) continue
+    var cell = b.declare(.Var, symbol, 0)
+    b.run(&[_]Part { .Cell(cell), .Text(" = void 0") })
+  }
+}
+
+/// `var`s are visible in the whole function and `undefined` until assigned.
+fn declareVars(b: &mut Body, id: NodeId) {
+  var kids = Vec<NodeId>.new(b.alloc)
+  match b.ast.node(id) {
+    .Func { .. } | .Class { .. } => { return },
+    .VarDecl { kind, .. } => {
+      if (kind == .Var) {
+        b.ast.children(id, &mut kids)
+        for (var i = 0usize; i < kids.len(); i++) declareVar(b, *kids.at(i))
+      }
+      return
+    },
+    .Program { .. } | .Block { .. } | .If { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } => {},
+    .DoWhile { .. } | .Labeled { .. } | .Try { .. } | .Switch { .. } | .Case { .. } => {},
+    _ => { return },
+  }
+  b.ast.children(id, &mut kids)
+  for (var i = 0usize; i < kids.len(); i++) {
+    if (*kids.at(i) != NONE) declareVars(b, *kids.at(i))
+  }
+}
+
+// ---- compound statements
+fn addTarget(b: &mut Body, names: u32, breakTo: LabelId, continueTo: LabelId, unnamed: bool) {
+  var open = @cast<u32>(b.openLoops.len())
+  push<Target>(&mut b.targets, {
+    .firstName = @cast<u32>(b.labelNames.len()) - names,
+    .nameCount = names,
+    .breakTo = breakTo,
+    .continueTo = continueTo,
+    .unnamed = unnamed,
+    .openAfterBreak = open,
+    .openAfterContinue = open,
+  })
+}
+
+fn dropTarget(b: &mut Body) {
+  b.targets.truncate(b.targets.len() - 1)
+}
+
+/// Adds a loop whose ops start here.
+fn openLoop(b: &mut Body) -> u32 {
+  var at = b.at()
+  var id = @cast<u32>(b.loops.len())
+  push<Loop>(&mut b.loops, { at, at, at, at })
+  return id
+}
+
+fn closeLoop(b: &mut Body, id: u32) {
+  var at = b.at()
+  b.loops.asMutSlice()[id].end = at
+}
+
+/// Text between two statements holds nothing but space and comments.
+fn hasComment(text: str) -> bool {
+  for (var i = 0usize; i < text.len; i++) {
+    if (text[i] == '/') return true
+  }
+  return false
+}
+
+fn statements(b: &mut Body, list: List, from: u32) {
+  var end = from
+  for (var i = 0u32; i < list.len; i++) {
+    var id = b.ast.item(list, i)
+    if (hasComment(b.src[end..b.ast.start(id)])) b.op(.Comment { start: end, end: b.ast.start(id) })
+    statement(b, id)
+    end = b.ast.end(id)
+  }
+}
+
+fn lowerBlock(b: &mut Body, id: NodeId, body: List) {
+  var outer = b.region
+  var region = b.openRegion(.Scope, NONE)
+  statements(b, body, b.ast.start(id) + 1)
+  b.closeRegion(region, outer)
+}
+
+fn lowerIf(b: &mut Body, id: NodeId, test: NodeId, then: NodeId, other: NodeId) {
+  b.root = test
+  if (!b.isHot(then) && !b.isHot(other)) {
+    lower(b, test)
+    keep(b, id)
+    return
+  }
+  var otherwise = b.newLabel()
+  condition(b, test, otherwise, false)
+  statement(b, then)
+  if (other == NONE) {
+    b.op(.Label(otherwise))
+    return
+  }
+  var end = b.newLabel()
+  goto_(b, end)
+  b.op(.Label(otherwise))
+  statement(b, other)
+  b.op(.Label(end))
+}
+
+fn lowerWhile(b: &mut Body, test: NodeId, body: NodeId, names: u32) {
+  var head = b.newLabel()
+  var end = b.newLabel()
+  addTarget(b, names, end, head, true)
+  var loop = openLoop(b)
+  b.op(.Label(head))
+  b.root = test
+  condition(b, test, end, false)
+  statement(b, body)
+  goto_(b, head)
+  closeLoop(b, loop)
+  b.op(.Label(end))
+  dropTarget(b)
+}
+
+fn lowerDoWhile(b: &mut Body, body: NodeId, test: NodeId, names: u32) {
+  var start = b.newLabel()
+  var next = b.newLabel()
+  var end = b.newLabel()
+  addTarget(b, names, end, next, true)
+  var loop = openLoop(b)
+  b.op(.Label(start))
+  statement(b, body)
+  b.op(.Label(next))
+  b.root = test
+  condition(b, test, start, true)
+  closeLoop(b, loop)
+  b.op(.Label(end))
+  dropTarget(b)
+}
+
+fn lowerForInit(b: &mut Body, init: NodeId) {
+  if (init == NONE) return
+  match b.ast.node(init) {
+    .VarDecl { kind, decls } => { lowerVarDecl(b, kind, decls) },
+    _ => {
+      b.root = init
+      lowerEffect(b, init)
+    },
+  }
+}
+
+/// Marks the cells added since `first` as bound by the head of `loop`.
+fn bindToLoop(b: &mut Body, first: usize, loop: u32) {
+  for (var i = first; i < b.cells.len(); i++) {
+    if (b.cells.at(i).kind == .Lexical) b.cells.asMutSlice()[i].loop = loop
+  }
+}
+
+/// A `for` whose only yields are in its first part. The loop itself is kept.
+fn lowerForHead(b: &mut Body, id: NodeId, init: NodeId, names: u32) {
+  match b.ast.node(init) {
+    .VarDecl { decls, .. } => {
+      match b.ast.node(b.ast.item(decls, 0)) {
+        .Declarator { target, init: value, .. } => {
+          if (b.isHot(target)) b.fail("a yield inside a destructuring pattern")
+          b.root = value
+          lower(b, value)
+        },
+        _ => {},
+      }
+    },
+    _ => {
+      b.root = init
+      lower(b, init)
+    },
+  }
+  keepLabelled(b, id, names)
+}
+
+/// The first part of a `for` is one expression, so the loop can stay as it is.
+fn hasOneValue(b: &Body, init: NodeId) -> bool {
+  return match b.ast.node(init) {
+    .VarDecl { decls, .. } => decls.len == 1,
+    _ => true,
+  }
+}
+
+fn lowerFor(b: &mut Body, id: NodeId, init: NodeId, test: NodeId, update: NodeId, body: NodeId, names: u32) {
+  if (!b.isHot(test) && !b.isHot(update) && !b.isHot(body) && hasOneValue(b, init)) {
+    lowerForHead(b, id, init, names)
+    return
+  }
+  var outer = b.region
+  var region = b.openRegion(.Scope, NONE)
+  var firstCell = b.cells.len()
+  lowerForInit(b, init)
+  var head = b.newLabel()
+  var next = b.newLabel()
+  var end = b.newLabel()
+  addTarget(b, names, end, next, true)
+  var loop = openLoop(b)
+  bindToLoop(b, firstCell, loop)
+  b.op(.Label(head))
+  if (test != NONE) {
+    b.root = test
+    condition(b, test, end, false)
+  }
+  var at = b.at()
+  b.loops.asMutSlice()[loop].body = at
+  statement(b, body)
+  at = b.at()
+  b.loops.asMutSlice()[loop].update = at
+  b.op(.Label(next))
+  if (update != NONE) {
+    b.root = update
+    lowerEffect(b, update)
+  }
+  goto_(b, head)
+  closeLoop(b, loop)
+  b.op(.Label(end))
+  dropTarget(b)
+  b.closeRegion(region, outer)
+}
+
+/// Gives the head of a for...of or for...in its value.
+fn bindElement(b: &mut Body, left: NodeId, cell: CellId) {
+  if (b.isHot(left)) {
+    b.fail("a yield inside a destructuring pattern")
+    return
+  }
+  var target = left
+  var kind = VarKind.Var
+  match b.ast.node(left) {
+    .VarDecl { kind: k, decls } => {
+      kind = k
+      match b.ast.node(b.ast.item(decls, 0)) {
+        .Declarator { target: t, .. } => { target = t },
+        _ => {},
+      }
+    },
+    _ => {},
+  }
+  if (kind == .Using || kind == .AwaitUsing) b.fail("a yield in the scope of `using`")
+  if (kind != .Var) {
+    var value = b.code(&[_]Part { .Cell(cell), .Text(".value") })
+    declare(b, kind, target, value)
+    return
+  }
+  var object = match b.ast.node(target) {
+    .ObjectPat { .. } => true,
+    _ => false,
+  }
+  if (object) b.run(&[_]Part { .Text("("), .Node(target), .Text(" = "), .Cell(cell), .Text(".value)") })
+  else b.run(&[_]Part { .Node(target), .Text(" = "), .Cell(cell), .Text(".value") })
+}
+
+/// `right` mentions a variable of the loop, which has no value yet.
+fn usesNamesOf(b: &Body, right: NodeId, left: NodeId) -> bool {
+  var names = Vec<NodeId>.new(b.alloc)
+  match b.ast.node(left) {
+    .VarDecl { kind, decls } => {
+      if (kind == .Var || decls.len == 0) return false
+      if let .Declarator { target, .. } = b.ast.node(b.ast.item(decls, 0)) { boundNames(b, target, &mut names) }
+    },
+    _ => {},
+  }
+  for (var i = 0usize; i < names.len(); i++) {
+    var info = b.scopes.info(b.scopes.symbol(*names.at(i)))
+    for (var j = 0u32; j < info.refCount; j++) {
+      if (contains(b.scopes, right, *b.scopes.refs.at(info.firstRef + j))) return true
+    }
+  }
+  return false
+}
+
+/// for...of, and for...in over a generator of its keys. Leaving a for...of early
+/// closes its iterator, also when the body throws, but not when a yielded effect
+/// fails, because then the generator is never resumed.
+fn lowerForEach(b: &mut Body, id: NodeId, left: NodeId, right: NodeId, body: NodeId, names: u32, isOf: bool) {
+  b.root = right
+  if (usesNamesOf(b, right, left)) b.fail("a loop over a value that uses the loop variable")
+  if (b.isHot(right)) lower(b, right)
+  if (!b.isHot(body) && !b.isHot(left)) {
+    keepLabelled(b, id, names)
+    return
+  }
+  var state = b.loopCell()
+  var around = b.innermostLoop()
+  if (isOf && around != NONE) {
+    b.run(&[_]Part {
+      .Cell(state), .Text(" = $fx.each("), .Expr { id: right, min: .Assign }, .Text(", "), .Cell(around), .Text(")")
+    })
+  } else {
+    b.run(&[_]Part {
+      .Cell(state), .Text(isOf ? " = $fx.each(" : " = $fx.each($fx.keys("), .Expr { id: right, min: .Assign }, .Text(isOf ? ")" : "))")
+    })
+  }
+  var head = b.newLabel()
+  var end = b.newLabel()
+  addTarget(b, names, end, head, true)
+  var loop = openLoop(b)
+  b.op(.Label(head))
+  b.branch(end, &[_]Part { .Text("!"), .Cell(state), .Text(".next()") })
+  var outer = b.region
+  var region = b.openRegion(isOf ? .LoopBody : .Scope, state)
+  if (isOf) {
+    push<CellId>(&mut b.openLoops, state)
+    b.targets.asMutSlice()[b.targets.len() - 1].openAfterContinue++
+  }
+  bindElement(b, left, state)
+  statement(b, body)
+  if (isOf) b.openLoops.truncate(b.openLoops.len() - 1)
+  b.closeRegion(region, outer)
+  goto_(b, head)
+  closeLoop(b, loop)
+  b.op(.Label(end))
+  dropTarget(b)
+}
+
+fn caseTest(b: &Body, id: NodeId) -> NodeId {
+  return match b.ast.node(id) {
+    .Case { test, .. } => test,
+    _ => NONE,
+  }
+}
+
+fn hasHotTest(b: &Body, cases: List) -> bool {
+  for (var i = 0u32; i < cases.len; i++) {
+    if (b.isHot(caseTest(b, b.ast.item(cases, i)))) return true
+  }
+  return false
+}
+
+/// A native `switch` that only jumps. `first` is the label of the first clause.
+fn dispatch(b: &mut Body, disc: NodeId, cases: List, first: LabelId, end: LabelId) {
+  var start = b.mark()
+  b.part(.Text("switch ("))
+  b.part(.Expr { id: disc, min: .Seq })
+  b.part(.Text(") { "))
+  var hasDefault = false
+  for (var i = 0u32; i < cases.len; i++) {
+    var test = caseTest(b, b.ast.item(cases, i))
+    if (test == NONE) {
+      hasDefault = true
+      b.part(.Text("default: "))
+    } else {
+      b.part(.Text("case "))
+      b.part(.Expr { id: test, min: .Seq })
+      b.part(.Text(": "))
+    }
+    b.part(.Jump { label: first + i, far: false })
+    b.part(.Text(" "))
+  }
+  if (!hasDefault) {
+    b.part(.Text("default: "))
+    b.part(.Jump { label: end, far: false })
+    b.part(.Text(" "))
+  }
+  b.part(.Text("}"))
+  var code = b.since(start)
+  b.op(.Exit(code))
+}
+
+/// Tests the clauses one by one, because some of the tests yield.
+fn compareCases(b: &mut Body, disc: NodeId, cases: List, first: LabelId, end: LabelId) {
+  var value = b.temp()
+  b.run(&[_]Part { .Cell(value), .Text(" = "), .Expr { id: disc, min: .Assign } })
+  var otherwise = end
+  for (var i = 0u32; i < cases.len; i++) {
+    var test = caseTest(b, b.ast.item(cases, i))
+    if (test == NONE) {
+      otherwise = first + i
+      continue
+    }
+    b.root = test
+    if (b.isHot(test)) lower(b, test)
+    b.branch(first + i, &[_]Part { .Cell(value), .Text(" === "), .Expr { id: test, min: .Shift } })
+  }
+  b.op(.Goto(otherwise))
+}
+
+fn lowerClause(b: &mut Body, body: List) {
+  var outer = b.region
+  var region = b.openRegion(.Scope, NONE)
+  statements(b, body, b.ast.start(b.ast.item(body, 0)))
+  b.closeRegion(region, outer)
+}
+
+fn lowerSwitch(b: &mut Body, id: NodeId, disc: NodeId, cases: List, names: u32) {
+  b.root = disc
+  if (b.isHot(disc)) lower(b, disc)
+  var hot = false
+  for (var i = 0u32; i < cases.len; i++) hot = hot || b.isHot(b.ast.item(cases, i))
+  if (!hot) {
+    keepLabelled(b, id, names)
+    return
+  }
+  var first = b.labels
+  for (var i = 0u32; i < cases.len; i++) _ = b.newLabel()
+  var end = b.newLabel()
+  if (hasHotTest(b, cases)) compareCases(b, disc, cases, first, end)
+  else dispatch(b, disc, cases, first, end)
+  addTarget(b, names, end, NONE, true)
+  for (var i = 0u32; i < cases.len; i++) {
+    b.op(.Label(first + i))
+    match b.ast.node(b.ast.item(cases, i)) {
+      .Case { body, .. } => {
+        // The clauses share one scope. A name used in a clause that does not
+        // declare it falls outside of its region and is refused later.
+        if (body.len > 0) lowerClause(b, body)
+      },
+      _ => {},
+    }
+  }
+  b.op(.Label(end))
+  dropTarget(b)
+}
+
+/// A labelled statement. Loops take the labels over, for `continue`.
+fn lowerLabeled(b: &mut Body, label: NodeId, body: NodeId, names: u32) {
+  push<NodeId>(&mut b.labelNames, label)
+  match b.ast.node(body) {
+    .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Labeled { .. } | .Switch { .. } => {
+      labelled(b, body, names + 1)
+    },
+    _ => {
+      var end = b.newLabel()
+      addTarget(b, names + 1, end, NONE, false)
+      statement(b, body)
+      b.op(.Label(end))
+      dropTarget(b)
+    },
+  }
+  b.labelNames.truncate(b.labelNames.len() - 1)
+}
+
+/// A statement with a yield that the last `names` labels belong to.
+fn labelled(b: &mut Body, id: NodeId, names: u32) {
+  match b.ast.node(id) {
+    .For { init, test, update, body } => { lowerFor(b, id, init, test, update, body, names) },
+    .ForIn { left, right, body } => { lowerForEach(b, id, left, right, body, names, false) },
+    .ForOf { isAwait, left, right, body } => {
+      if (isAwait) b.fail("`for await`")
+      lowerForEach(b, id, left, right, body, names, true)
+    },
+    .While { test, body } => { lowerWhile(b, test, body, names) },
+    .DoWhile { body, test } => { lowerDoWhile(b, body, test, names) },
+    .Switch { disc, cases } => { lowerSwitch(b, id, disc, cases, names) },
+    .Labeled { label, body } => { lowerLabeled(b, label, body, names) },
+    _ => { b.fail("a yield in an unsupported statement") },
+  }
+}
+
+/// Statements without a yield whose names or jumps concern the rest of the body.
+fn plainStatement(b: &mut Body, id: NodeId) {
+  match b.ast.node(id) {
+    .VarDecl { kind, decls } => { lowerVarDecl(b, kind, decls) },
+    .Func { name, .. } => { keepDeclaration(b, id, name) },
+    .Class { name, .. } => { keepDeclaration(b, id, name) },
+    .Return { arg } => { lowerReturn(b, arg) },
+    .Break { label } => { jump(b, label, false) },
+    .Continue { label } => { jump(b, label, true) },
+    .TsEnum { .. } => { b.fail("a TypeScript enum between yields") },
+    .Empty | .Erase { .. } => {},
+    _ => { keep(b, id) },
+  }
+}
+
+fn statement(b: &mut Body, id: NodeId) {
+  if (!b.isHot(id)) {
+    plainStatement(b, id)
+    return
+  }
+  match b.ast.node(id) {
+    .VarDecl { kind, decls } => { lowerVarDecl(b, kind, decls) },
+    .ExprStmt { expr, .. } => {
+      b.root = expr
+      lowerEffect(b, expr)
+    },
+    .Block { body } => { lowerBlock(b, id, body) },
+    .If { test, then, other } => { lowerIf(b, id, test, then, other) },
+    .Return { arg } => {
+      b.root = arg
+      lowerReturn(b, arg)
+    },
+    .Throw { arg } => {
+      b.root = arg
+      lower(b, arg)
+      b.op(.Statement(id))
+    },
+    .Try { .. } => { b.fail("a yield inside `try`") },
+    _ => { labelled(b, id, 0) },
+  }
+}
+
+// ---- the whole function
+/// Marks the nodes around every yield of the generator itself.
+pub fn findYields(b: &mut Body) {
+  var stack = Vec<NodeId>.new(b.alloc)
+  b.ast.children(b.func, &mut stack)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return },
+    }
+    if (id == NONE) continue
+    match b.ast.node(id) {
+      .Func { .. } => { continue },
+      .Yield { .. } => {
+        for (var up = id; up != b.func && !b.isHot(up); up = b.scopes.parent(up)) b.markHot(up)
+      },
+      _ => {},
+    }
+    b.ast.children(id, &mut stack)
+  }
+}
+
+/// Declares parameter `index`: either its initial value is used as it is, or a
+/// new variable is made from it on every run.
+fn lowerParameter(b: &mut Body, id: NodeId, index: u32) {
+  match b.ast.node(id) {
+    .Param { target, init, .. } => {
+      var symbol = b.scopes.symbol(target)
+      if (init == NONE && symbol != NONE && isConstant(b.scopes, symbol)) {
+        var cell = b.declare(.Param, symbol, 0)
+        b.cells.asMutSlice()[cell].param = index
+        return
+      }
+      var pattern = target
+      var start = b.mark()
+      if let .Rest { arg } = b.ast.node(target) {
+        pattern = arg
+        b.part(.Rest(index))
+      } else {
+        b.part(.Param(index))
+      }
+      if (init != NONE) {
+        b.part(.Text(" === void 0 ? "))
+        b.part(.Expr { id: init, min: .Assign })
+        b.part(.Text(" : "))
+        b.part(.Param(index))
+      }
+      var value = b.since(start)
+      declare(b, .Let, pattern, value)
+    },
+    _ => {},
+  }
+}
+
+fn isSimple(b: &Body, params: &Vec<NodeId>) -> bool {
+  for (var i = 0usize; i < params.len(); i++) {
+    match b.ast.node(*params.at(i)) {
+      .Param { target, init, .. } => { if (init != NONE || b.scopes.symbol(target) == NONE) return false },
+      _ => {},
+    }
+  }
+  return true
+}
+
+/// Lowers the body. Parameter `i` is initial value `firstParam + i`. If `options`
+/// is not NONE, `this` comes from the `self` of that initial value.
+pub fn lowerFunction(b: &mut Body, params: &Vec<NodeId>, firstParam: u32, options: u32) {
+  var top = b.openRegion(.Scope, NONE)
+  if (options != NONE) {
+    b.self = b.receiver(NONE)
+    var value = b.code(&[_]Part { .Param(options), .Text(".self") })
+    b.op(.Receive(value))
+  }
+  for (var i = 0usize; i < params.len(); i++) lowerParameter(b, *params.at(i), firstParam + @cast<u32>(i))
+  var block = NONE
+  if let .Func { body, .. } = b.ast.node(b.func) { block = body }
+  if (block == NONE) return
+  declareVars(b, block)
+  match b.ast.node(block) {
+    .Block { body } => {
+      if (isSimple(b, params)) statements(b, body, b.ast.start(block) + 1)
+      // A default value can use an outer name that the body declares again.
+      else lowerBlock(b, block, body)
+    },
+    _ => {},
+  }
+  if (!isEnded(b)) lowerReturn(b, NONE)
+  b.closeRegion(top, NONE)
+}

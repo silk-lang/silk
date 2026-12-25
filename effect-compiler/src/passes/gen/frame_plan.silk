@@ -1,0 +1,578 @@
+//! Decides where every value of a lowered body lives.
+//!
+//! The ops fall into segments, the stretches between labels. A step runs from the
+//! start of a segment, so a name used in one segment only stays a plain variable.
+//! Every other value gets a slot of the frame:
+//!
+//! - One that is never assigned again is loaded into a `const` of its own name at
+//!   the start of each segment that uses it. Nested functions capture that.
+//! - One that changes is read and written in its slot. Nested functions may
+//!   mention it only when no assignment can follow, which makes it a constant
+//!   from there on.
+import std.collections.hashset { HashSet }
+import std.collections.slice { sortBy }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { Ordering }
+import base.util { oom, push }
+import passes.gen.frame_expr { isWrite }
+import passes.gen.frame_ir { Body, Cell, CellId, Code, LabelId, RegionId }
+import syntax.ast { FN_ARROW, NONE, NodeId }
+
+pub enum Home : u8 {
+  Name, // a variable of one segment
+  Constant, // a slot, read through its name
+  Slot, // a slot, read and written in place
+}
+
+/// A mention of a cell.
+pub struct Ref {
+  pub op: u32,
+  pub cell: CellId,
+  /// The Ident or This to rewrite, else NONE.
+  pub node: NodeId,
+  pub isDeferred: bool, // inside a nested function
+  pub isWrite: bool,
+  /// The declaration itself.
+  pub isBinding: bool,
+  /// Next mention of the same cell.
+  next: u32,
+}
+
+/// `const name = slot`, at the start of a segment.
+pub struct Reload {
+  pub segment: u32,
+  pub cell: CellId,
+}
+
+struct Uses {
+  first: u32,
+  last: u32,
+}
+
+pub owned struct Plan {
+  alloc: AllocRef,
+  pub refs: Vec<Ref>,
+  uses: Vec<Uses>, // by cell
+  pub homes: Vec<Home>, // by cell
+  /// By cell, counted after the initial values. NONE for those without one.
+  pub slots: Vec<u32>,
+  pub slotCount: u32,
+  /// By op, and by label.
+  pub segments: Vec<u32>,
+  pub labelSegments: Vec<u32>,
+  pub reloads: Vec<Reload>,
+  /// `this` nodes of the generator itself, when it has no receiver.
+  pub looseThis: Vec<NodeId>,
+  labelUses: Vec<u32>,
+  /// Ops that have to start a segment, by op.
+  splits: Vec<bool>,
+  /// Regions that declare a name in a segment.
+  named: HashSet<u64>,
+}
+
+/// How the code around a node is evaluated.
+struct Context {
+  op: u32,
+  isDeferred: bool,
+  /// `this` still means the generator's.
+  ownThis: bool,
+}
+
+fn filled(a: AllocRef, count: u32, value: u32) -> Vec<u32> {
+  var v = Vec<u32>.new(a)
+  for (var i = 0u32; i < count; i++) push<u32>(&mut v, value)
+  return v
+}
+
+// ---- unreachable ops and unused labels
+fn countLabels(b: &Body, uses: &mut Vec<u32>) {
+  var counts = uses.asMutSlice()
+  for (var i = 0usize; i < counts.len; i++) counts[i] = 0
+  for (var i = 0usize; i < b.parts.len(); i++) {
+    if let .Jump { label, .. } = *b.parts.at(i) { counts[label] = counts[label] + 1 }
+  }
+  for (var i = 0usize; i < b.ops.len(); i++) {
+    match *b.ops.at(i) {
+      .Goto(label) => { counts[label] = counts[label] + 1 },
+      .Branch { label, .. } => { counts[label] = counts[label] + 1 },
+      .Suspend { label, .. } => { counts[label] = counts[label] + 1 },
+      _ => {},
+    }
+  }
+}
+
+/// Where a jump to `label` ends up, following the jumps found there. A loop
+/// without a body leads back to its start, hence the limit.
+fn destination(b: &Body, positions: &Vec<u32>, label: LabelId) -> LabelId {
+  var to = label
+  for (var hops = 0u32; hops < b.labels; hops++) {
+    var next = to
+    for (var i = @cast<usize>(*positions.at(to)); i < b.ops.len(); i++) {
+      match *b.ops.at(i) {
+        .Label(_) | .Nop | .Comment { .. } | .Open(_) | .Close(_) => { continue },
+        .Goto(l) => { next = l },
+        _ => {},
+      }
+      break
+    }
+    if (next == to) return to
+    to = next
+  }
+  return to
+}
+
+/// Makes every jump go straight to where it ends up.
+fn shorten(b: &mut Body) {
+  var positions = filled(b.alloc, b.labels, 0)
+  for (var i = 0u32; i < b.at(); i++) {
+    if let .Label(label) = *b.ops.at(i) { positions.asMutSlice()[label] = i }
+  }
+  for (var i = 0usize; i < b.parts.len(); i++) {
+    if let .Jump { label, far } = *b.parts.at(i) {
+      var to = destination(b, &positions, label)
+      b.parts.asMutSlice()[i] = .Jump { label: to, far: far }
+    }
+  }
+  for (var i = 0usize; i < b.ops.len(); i++) {
+    match *b.ops.at(i) {
+      .Goto(label) => {
+        var to = destination(b, &positions, label)
+        b.ops.asMutSlice()[i] = .Goto(to)
+      },
+      .Branch { test, label } => {
+        var to = destination(b, &positions, label)
+        b.ops.asMutSlice()[i] = .Branch { test: test, label: to }
+      },
+      .Suspend { operand, label } => {
+        var to = destination(b, &positions, label)
+        b.ops.asMutSlice()[i] = .Suspend { operand: operand, label: to }
+      },
+      _ => {},
+    }
+  }
+}
+
+/// Nothing happens between op `at` and `label`.
+fn fallsTo(b: &Body, at: usize, label: LabelId) -> bool {
+  for (var i = at + 1; i < b.ops.len(); i++) {
+    match *b.ops.at(i) {
+      .Label(l) => { if (l == label) return true },
+      .Nop | .Comment { .. } | .Open(_) | .Close(_) => {},
+      _ => { return false },
+    }
+  }
+  return false
+}
+
+fn isThrow(b: &Body, id: NodeId) -> bool {
+  return match b.ast.node(id) {
+    .Throw { .. } => true,
+    _ => false,
+  }
+}
+
+/// Drops ops that never run and jumps to the next op. True if anything changed.
+fn sweep(b: &mut Body, uses: &Vec<u32>) -> bool {
+  var isLive = true
+  var changed = false
+  for (var i = 0usize; i < b.ops.len(); i++) {
+    var drop = false
+    match *b.ops.at(i) {
+      .Label(label) => { if (*uses.at(label) > 0) isLive = true },
+      .Goto(label) => {
+        drop = !isLive || fallsTo(b, i, label)
+        if (!drop) isLive = false
+      },
+      .Exit(_) | .Suspend { .. } => {
+        drop = !isLive
+        isLive = false
+      },
+      .Statement(id) => { if (isThrow(b, id)) isLive = false },
+      .Branch { .. } | .Run(_) | .Receive(_) => { drop = !isLive },
+      .Declare { .. } | .Open(_) | .Close(_) | .Comment { .. } | .Nop => {},
+    }
+    if (!drop) continue
+    b.ops.asMutSlice()[i] = .Nop
+    changed = true
+  }
+  return changed
+}
+
+struct Span {
+  start: u32,
+  end: u32,
+  cell: CellId,
+}
+
+fn byStart(a: &Span, b: &Span) -> Ordering {
+  if (a.start != b.start) return a.start < b.start ? .Less : .Greater
+  if (a.cell == b.cell) return .Equal
+  return a.cell < b.cell ? .Less : .Greater
+}
+
+impl Plan {
+  fn new(b: &Body) -> Self {
+    var a = b.alloc
+    var plan = Plan {
+      .alloc = a,
+      .refs = Vec<Ref>.new(a),
+      .uses = Vec<Uses>.new(a),
+      .homes = Vec<Home>.new(a),
+      .slots = filled(a, @cast<u32>(b.cells.len()), NONE),
+      .slotCount = 0,
+      .segments = filled(a, b.at(), 0),
+      .labelSegments = filled(a, b.labels, 0),
+      .reloads = Vec<Reload>.new(a),
+      .looseThis = Vec<NodeId>.new(a),
+      .labelUses = filled(a, b.labels, 0),
+      .splits = Vec<bool>.new(a),
+      .named = HashSet<u64>.new(a),
+    }
+    for (var i = 0usize; i < b.cells.len(); i++) {
+      push<Uses>(&mut plan.uses, { NONE, NONE })
+      push<Home>(&mut plan.homes, .Slot)
+    }
+    for (var i = 0u32; i < b.at(); i++) push<bool>(&mut plan.splits, false)
+    return plan
+  }
+
+  // ---- segments
+  fn number(self: &mut Self, b: &Body) {
+    var segment = 0u32
+    var isEmpty = true
+    for (var i = 0usize; i < b.ops.len(); i++) {
+      var starts = *self.splits.at(i)
+      match *b.ops.at(i) {
+        .Label(label) => { if (*self.labelUses.at(label) > 0) starts = true },
+        _ => {},
+      }
+      if (starts && !isEmpty) {
+        segment++
+        isEmpty = true
+      }
+      match *b.ops.at(i) {
+        .Label(label) => { self.labelSegments.asMutSlice()[label] = segment },
+        .Open(_) | .Close(_) | .Nop | .Comment { .. } => {},
+        _ => { isEmpty = false },
+      }
+      self.segments.asMutSlice()[i] = segment
+    }
+  }
+
+  pub fn segmentCount(self: &Self) -> u32 {
+    return match self.segments.last() {
+      .Some(last) => *last + 1,
+      .None => 0,
+    }
+  }
+
+  fn segmentOf(self: &Self, op: u32) -> u32 {
+    return *self.segments.at(op)
+  }
+
+  // ---- mentions
+  fn mention(self: &mut Self, cell: CellId, node: NodeId, c: Context, isWrite: bool, isBinding: bool) {
+    var id = @cast<u32>(self.refs.len())
+    push<Ref>(&mut self.refs, {
+      .op = c.op,
+      .cell = cell,
+      .node = node,
+      .isDeferred = c.isDeferred,
+      .isWrite = isWrite,
+      .isBinding = isBinding,
+      .next = NONE,
+    })
+    var uses = *self.uses.at(cell)
+    if (uses.first == NONE) uses.first = id
+    else self.refs.asMutSlice()[uses.last].next = id
+    uses.last = id
+    self.uses.asMutSlice()[cell] = uses
+  }
+
+  fn name(self: &mut Self, b: &Body, id: NodeId, c: Context, canRewrite: bool) {
+    var symbol = b.scopes.symbol(id)
+    var cell = b.lookup(symbol)
+    if (cell == NONE) return
+    var isBinding = b.cells.at(cell).kind != .Var && b.scopes.info(symbol).name == id
+    self.mention(cell, canRewrite ? id : NONE, c, !isBinding && isWrite(b, id), isBinding)
+  }
+
+  fn node(self: &mut Self, b: &Body, id: NodeId, c: Context) {
+    var i = b.rewriteAt(id)
+    if (i != NONE) {
+      self.code(b, b.rewrites.at(i).code, c)
+      return
+    }
+    self.inner(b, id, c, true)
+  }
+
+  fn inner(self: &mut Self, b: &Body, id: NodeId, c: Context, canRewrite: bool) {
+    var within = c
+    match b.ast.node(id) {
+      .Ident => {
+        self.name(b, id, c, canRewrite)
+        return
+      },
+      .This => {
+        if (!c.ownThis) return
+        if (b.self == NONE) push<NodeId>(&mut self.looseThis, id)
+        else self.mention(b.self, id, c, false, false)
+        return
+      },
+      .Func { flags, .. } => { within = { c.op, true, c.ownThis && (flags & FN_ARROW) != 0 } },
+      .ClassMember { value, .. } => {
+        self.member(b, id, value, c)
+        return
+      },
+      .StaticBlock { .. } => { within = { c.op, true, false } },
+      _ => {},
+    }
+    self.children(b, id, within)
+  }
+
+  fn children(self: &mut Self, b: &Body, id: NodeId, c: Context) {
+    var kids = Vec<NodeId>.new(self.alloc)
+    b.ast.children(id, &mut kids)
+    for (var i = 0usize; i < kids.len(); i++) {
+      if (*kids.at(i) != NONE) self.node(b, *kids.at(i), c)
+    }
+  }
+
+  /// Keys are evaluated with the class, values once for each instance.
+  fn member(self: &mut Self, b: &Body, id: NodeId, value: NodeId, c: Context) {
+    var kids = Vec<NodeId>.new(self.alloc)
+    b.ast.children(id, &mut kids)
+    for (var i = 0usize; i < kids.len(); i++) {
+      var kid = *kids.at(i)
+      if (kid == NONE) continue
+      self.node(b, kid, kid == value ? { c.op, true, false } : c)
+    }
+  }
+
+  fn code(self: &mut Self, b: &Body, code: Code, c: Context) {
+    for (var i = 0u32; i < code.len; i++) {
+      match *b.parts.at(code.start + i) {
+        .Expr { id, .. } => { self.node(b, id, c) },
+        .Node(id) => { self.node(b, id, c) },
+        .Inner(id) => { self.inner(b, id, c, false) },
+        .Cell(cell) => { self.mention(cell, NONE, c, false, false) },
+        .Text(_) | .Param(_) | .Rest(_) | .Value | .Jump { .. } => {},
+      }
+    }
+  }
+
+  fn collect(self: &mut Self, b: &Body) {
+    for (var i = 0u32; i < b.at(); i++) {
+      var c: Context = { i, false, true }
+      match *b.ops.at(i) {
+        .Branch { test, .. } => { self.code(b, test, c) },
+        .Suspend { operand, .. } => { self.code(b, operand, c) },
+        .Run(code) => { self.code(b, code, c) },
+        .Receive(code) => { self.code(b, code, c) },
+        .Exit(code) => { self.code(b, code, c) },
+        .Statement(id) => { self.node(b, id, c) },
+        .Declare { target, init, .. } => {
+          self.node(b, target, c)
+          self.code(b, init, c)
+        },
+        .Close(region) => {
+          // The handler that closes the iterator.
+          var info = *b.regions.at(region)
+          if (info.kind == .LoopBody) self.mention(info.cell, NONE, c, false, false)
+        },
+        .Nop | .Label(_) | .Goto(_) | .Open(_) | .Comment { .. } => {},
+      }
+    }
+  }
+
+  // ---- homes
+  fn isMutable(self: &Self, cell: CellId) -> bool {
+    for (var r = self.uses.at(cell).first; r != NONE; r = self.refs.at(r).next) {
+      if (self.refs.at(r).isWrite) return true
+    }
+    return false
+  }
+
+  fn isLocal(self: &Self, cell: &Cell, id: CellId) -> bool {
+    if (cell.kind != .Lexical && cell.kind != .Receiver) return false
+    var home = self.segmentOf(cell.decl)
+    for (var r = self.uses.at(id).first; r != NONE; r = self.refs.at(r).next) {
+      if (self.segmentOf(self.refs.at(r).op) != home) return false
+    }
+    return true
+  }
+
+  /// A value in a slot has no temporal dead zone, so uses that could come before
+  /// the declaration are refused.
+  fn checkOrder(self: &Self, b: &mut Body, cell: &Cell, id: CellId, isMutable: bool) {
+    if (cell.kind != .Lexical) return
+    var region = *b.regions.at(cell.region)
+    for (var r = self.uses.at(id).first; r != NONE; r = self.refs.at(r).next) {
+      var ref = *self.refs.at(r)
+      if (ref.isBinding) continue
+      if (ref.op > region.close || ref.op < region.open) b.fail("a name shared by the clauses of a `switch`")
+      // Within its own segment the declaration is a real one.
+      var isEarly = isMutable
+        ? ref.op < cell.decl || (ref.op == cell.decl && !ref.isDeferred)
+      : ref.op < cell.decl && self.segmentOf(ref.op) != self.segmentOf(cell.decl)
+      if (isEarly) b.fail("a variable that may be used before its declaration")
+    }
+  }
+
+  /// `write` cannot run after the function at op `at` was created.
+  fn isBefore(self: &Self, b: &Body, cell: &Cell, write: u32, at: u32) -> bool {
+    if (write >= at) return false
+    for (var i = 0usize; i < b.loops.len(); i++) {
+      var loop = *b.loops.at(i)
+      if (cell.decl < loop.start && loop.start <= write && at < loop.end) return false
+    }
+    return true
+  }
+
+  /// `for (let i...)` makes a new variable for each round. If only the update
+  /// part assigns to it, it is constant within a round.
+  fn isRoundConstant(self: &Self, b: &Body, cell: &Cell, id: CellId) -> bool {
+    if (cell.loop == NONE) return false
+    var loop = *b.loops.at(cell.loop)
+    for (var r = self.uses.at(id).first; r != NONE; r = self.refs.at(r).next) {
+      var ref = *self.refs.at(r)
+      if (ref.isBinding) continue
+      if (ref.isWrite && (ref.isDeferred || ref.op < loop.update || ref.op >= loop.end)) return false
+      if (ref.isDeferred && (ref.op < loop.body || ref.op >= loop.update)) return false
+    }
+    return true
+  }
+
+  /// Checks the nested functions that mention a value kept in its slot. False
+  /// when a segment had to be split so that the function can load the final value.
+  fn checkFunctions(self: &mut Self, b: &mut Body, cell: &Cell, id: CellId) -> bool {
+    var isRound = self.isRoundConstant(b, cell, id)
+    for (var f = self.uses.at(id).first; f != NONE; f = self.refs.at(f).next) {
+      var function = *self.refs.at(f)
+      if (!function.isDeferred) continue
+      if (function.isWrite) b.fail("a nested function assigns to a variable that lives across a yield")
+      for (var w = self.uses.at(id).first; w != NONE; w = self.refs.at(w).next) {
+        var write = *self.refs.at(w)
+        if (!write.isWrite && !write.isBinding) continue
+        if (!isRound && !self.isBefore(b, cell, write.op, function.op)) {
+          b.fail("a nested function reads a variable that is assigned later")
+          return true
+        }
+        if (write.op < function.op && self.segmentOf(write.op) == self.segmentOf(function.op)) {
+          self.splits.asMutSlice()[function.op] = true
+          return false
+        }
+      }
+    }
+    return true
+  }
+
+  /// Finds a home for every cell. False when a segment was split, which can
+  /// move values that were local to it.
+  fn settle(self: &mut Self, b: &mut Body) -> bool {
+    self.number(b)
+    for (var i = 0u32; i < @cast<u32>(b.cells.len()); i++) {
+      var cell = *b.cells.at(i)
+      if (cell.kind == .Temp || cell.kind == .Loop) continue
+      var home = Home.Constant
+      if (self.isLocal(&cell, i)) home = .Name
+      else if (cell.kind == .Var || self.isMutable(i)) home = .Slot
+      self.homes.asMutSlice()[i] = home
+      if (home == .Name) continue
+      self.checkOrder(b, &cell, i, home == .Slot)
+      if (home == .Slot && !self.checkFunctions(b, &cell, i)) return false
+      if (b.reason.len > 0) return true
+    }
+    return true
+  }
+
+  // ---- slots
+  fn lastUse(self: &Self, b: &Body, id: CellId, first: u32) -> u32 {
+    var last = first
+    for (var r = self.uses.at(id).first; r != NONE; r = self.refs.at(r).next) {
+      if (self.refs.at(r).op > last) last = self.refs.at(r).op
+    }
+    // A value from outside of a loop is needed again in the next round.
+    var end = last
+    for (var i = 0usize; i < b.loops.len(); i++) {
+      var loop = *b.loops.at(i)
+      if (first >= loop.start || end >= loop.end) continue
+      for (var r = self.uses.at(id).first; r != NONE; r = self.refs.at(r).next) {
+        var op = self.refs.at(r).op
+        if (op >= loop.start && op < loop.end) end = loop.end
+      }
+    }
+    return end
+  }
+
+  /// Gives values that are never needed at the same time one slot.
+  fn allocate(self: &mut Self, b: &Body) {
+    var order = Vec<Span>.new(self.alloc)
+    for (var i = 0u32; i < @cast<u32>(b.cells.len()); i++) {
+      var cell = *b.cells.at(i)
+      if (*self.homes.at(i) == .Name || cell.kind == .Param || self.uses.at(i).first == NONE) continue
+      push<Span>(&mut order, { cell.decl, self.lastUse(b, i, cell.decl), i })
+    }
+    sortBy(order.asMutSlice(), byStart)
+    var ends = Vec<u32>.new(self.alloc)
+    for (var i = 0usize; i < order.len(); i++) {
+      var span = *order.at(i)
+      var slot = 0usize
+      while (slot < ends.len() && *ends.at(slot) >= span.start) slot++
+      if (slot == ends.len()) push<u32>(&mut ends, span.end)
+      else ends.asMutSlice()[slot] = span.end
+      self.slots.asMutSlice()[span.cell] = @cast<u32>(slot)
+    }
+    self.slotCount = @cast<u32>(ends.len())
+  }
+
+  // ---- names
+  fn declareName(self: &mut Self, segment: u32, region: RegionId) {
+    match self.named.insert((@cast<u64>(segment) << 32) | @cast<u64>(region)) {
+      .Ok(_) => {},
+      .Err(_) => { oom() },
+    }
+  }
+
+  /// `region` declares names in `segment`, so it needs braces there.
+  pub fn hasNames(self: &Self, segment: u32, region: RegionId) -> bool {
+    var key = (@cast<u64>(segment) << 32) | @cast<u64>(region)
+    return self.named.contains(&key)
+  }
+
+  fn findReloads(self: &mut Self, b: &Body) {
+    for (var i = 0u32; i < @cast<u32>(b.cells.len()); i++) {
+      var cell = *b.cells.at(i)
+      if (cell.region == NONE) continue
+      var home = *self.homes.at(i)
+      var declared = cell.kind == .Param ? NONE : self.segmentOf(cell.decl)
+      if (home != .Slot && declared != NONE) self.declareName(declared, cell.region)
+      if (home == .Name) continue
+      var done = NONE
+      for (var r = self.uses.at(i).first; r != NONE; r = self.refs.at(r).next) {
+        var ref = *self.refs.at(r)
+        var segment = self.segmentOf(ref.op)
+        if (ref.isBinding || segment == done || (home == .Constant && segment == declared)) continue
+        if (home == .Slot && !ref.isDeferred) continue
+        push<Reload>(&mut self.reloads, { segment, i })
+        self.declareName(segment, cell.region)
+        done = segment
+      }
+    }
+  }
+}
+
+/// Plans a lowered body. Sets `b.reason` if it cannot become a frame.
+pub fn plan(b: &mut Body) -> Plan {
+  var p = Plan.new(b)
+  shorten(b)
+  countLabels(b, &mut p.labelUses)
+  while (sweep(b, &p.labelUses)) countLabels(b, &mut p.labelUses)
+  p.collect(b)
+  while (!p.settle(b)) {}
+  if (b.reason.len > 0) return p
+  p.allocate(b)
+  p.findReloads(b)
+  return p
+}

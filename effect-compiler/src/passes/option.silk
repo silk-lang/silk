@@ -1,0 +1,714 @@
+//! `Option` and `Result` become tests of `_tag`.
+//!
+//! ```js
+//! Option.getOrElse(Option.map(o, (n) => n + 1), () => 0)
+//! ```
+//!
+//! prints as `o._tag === "None" ? 0 : o.value + 1`. The values between two stages
+//! are never built. A chain that ends in an `Option` builds only the last one, with
+//! the library's constructors.
+//!
+//! The functions of the library do nothing but these tests, so a direct call needs
+//! no proof that its argument is an `Option`. The `pipe` method does.
+import std.collections.hashset { HashSet }
+import std.collections.vec { Vec }
+import base.util { push }
+import passes.cx { Cx }
+import passes.inline {
+  Locals, Value, apply, choose, copyValue, isSteady, joinValues, memberValue, nodeValue, propertyFunction, propertyKey, putValue, textValue, wordValue
+}
+import passes.pipe { unwrap }
+import sema.api { Api, Mod, apiOf, callOf, isApi, isHarmless, kindOf, pipeOf }
+import syntax.ast { NONE, NodeId }
+test import passes.pipe { expectRewrites }
+
+// ---- operations
+enum Op : u8 {
+  FromNullish, FromUndefined, FromNull,
+  Map, Filter, FlatMap, OrElse, OrElseSome, MapError, MapBoth,
+  // The rest end a chain.
+  Match, GetOrElse, GetOrNull, GetOrUndefined, Exists, Merge, IsPresent, IsAbsent
+}
+
+/// What a function takes besides the value.
+enum Extra : u8 { Nothing, Function, Handlers }
+
+struct Operation {
+  mod: Mod,
+  name: str<'static>,
+  op: Op,
+  extra: Extra,
+}
+
+const OPERATIONS: []const Operation = {
+  { .Option, "fromNullishOr", .FromNullish, .Nothing },
+  { .Option, "fromUndefinedOr", .FromUndefined, .Nothing },
+  { .Option, "fromNullOr", .FromNull, .Nothing },
+  { .Option, "map", .Map, .Function },
+  { .Option, "filter", .Filter, .Function },
+  { .Option, "flatMap", .FlatMap, .Function },
+  { .Option, "orElse", .OrElse, .Function },
+  { .Option, "orElseSome", .OrElseSome, .Function },
+  { .Option, "match", .Match, .Handlers },
+  { .Option, "getOrElse", .GetOrElse, .Function },
+  { .Option, "getOrNull", .GetOrNull, .Nothing },
+  { .Option, "getOrUndefined", .GetOrUndefined, .Nothing },
+  { .Option, "exists", .Exists, .Function },
+  { .Option, "isSome", .IsPresent, .Nothing },
+  { .Option, "isNone", .IsAbsent, .Nothing },
+  { .Result, "map", .Map, .Function },
+  { .Result, "mapError", .MapError, .Function },
+  { .Result, "mapBoth", .MapBoth, .Handlers },
+  { .Result, "flatMap", .FlatMap, .Function },
+  { .Result, "orElse", .OrElse, .Function },
+  { .Result, "match", .Match, .Handlers },
+  { .Result, "getOrElse", .GetOrElse, .Function },
+  { .Result, "getOrNull", .GetOrNull, .Nothing },
+  { .Result, "getOrUndefined", .GetOrUndefined, .Nothing },
+  { .Result, "merge", .Merge, .Nothing },
+  { .Result, "isSuccess", .IsPresent, .Nothing },
+  { .Result, "isFailure", .IsAbsent, .Nothing },
+}
+
+struct Stage {
+  mod: Mod,
+  op: Op,
+  /// The function, or the handler of the absent case; NONE without one.
+  first: NodeId,
+  /// The handler of the present case.
+  second: NodeId,
+}
+
+fn endsChain(op: Op) -> bool {
+  return @cast<u32>(op) >= @cast<u32>(Op.Match)
+}
+
+fn startsChain(op: Op) -> bool {
+  return op == .FromNullish || op == .FromUndefined || op == .FromNull
+}
+
+fn find(cx: &Cx, api: &Api) -> Option<&'static Operation> {
+  for (var i = 0usize; i < OPERATIONS.len; i++) {
+    if (isApi(cx.apis, api, OPERATIONS[i].mod, OPERATIONS[i].name)) return .Some(&OPERATIONS[i])
+  }
+  return .None
+}
+
+/// The handlers of `{ onNone, onSome }` or `{ onFailure, onSuccess }`.
+fn readHandlers(cx: &Cx, options: NodeId, stage: &mut Stage) -> bool {
+  if let .Object { props } = cx.ast.node(unwrap(cx, options)) {
+    if (props.len != 2) return false
+    for (var i = 0u32; i < 2; i++) {
+      var prop = cx.ast.item(props, i)
+      var key = propertyKey(cx, prop)
+      if (key == (stage.mod == .Option ? "onNone" : "onFailure")) stage.first = propertyFunction(cx, prop)
+      else if (key == (stage.mod == .Option ? "onSome" : "onSuccess")) stage.second = propertyFunction(cx, prop)
+    }
+    return stage.first != NONE && stage.second != NONE
+  }
+  return false
+}
+
+fn makeStage(cx: &Cx, known: &Operation, extra: NodeId) -> Option<Stage> {
+  var stage: Stage = { known.mod, known.op, NONE, NONE }
+  match known.extra {
+    .Nothing => {},
+    .Function => { stage.first = extra },
+    .Handlers => { if (!readHandlers(cx, extra, &mut stage)) return .None },
+  }
+  return .Some(stage)
+}
+
+/// `Option.map(f)` or `Option.getOrNull` as a stage of a pipeline.
+fn pipeStage(cx: &Cx, id: NodeId) -> Option<Stage> {
+  if let .Some(api) = apiOf(cx.apis, id) {
+    if let .Some(known) = find(cx, &api) {
+      if (known.extra == .Nothing) return makeStage(cx, known, NONE)
+    }
+    return .None
+  }
+  if let .Some(call) = callOf(cx.apis, id) {
+    if let .Some(known) = find(cx, &call.api) {
+      if (known.extra != .Nothing && !call.spread && call.args.len == 1) return makeStage(cx, known, cx.ast.item(call.args, 0))
+    }
+  }
+  return .None
+}
+
+// ---- chains
+/// Stages applied to one value, innermost first.
+owned struct Chain {
+  source: NodeId,
+  stages: Vec<Stage>,
+  /// Calls the chain is made of, besides the outermost.
+  inner: Vec<NodeId>,
+  /// `Option` or `Result` as written in one of the stages, or NONE.
+  namespace: NodeId,
+}
+
+/// `Option` in `Option.map` or `Option.map(f)`.
+fn namespaceOf(cx: &Cx, id: NodeId) -> NodeId {
+  var at = unwrap(cx, id)
+  if let .Call { callee, .. } = cx.ast.node(at) { at = unwrap(cx, callee) }
+  return match cx.ast.node(at) {
+    .Member { object, .. } => object,
+    _ => NONE,
+  }
+}
+
+/// One call: a pipeline or a function given its value directly.
+fn readUnit(cx: &Cx, id: NodeId) -> Option<Chain> {
+  var unit = Chain {
+    .source = NONE, .stages = Vec<Stage>.new(cx.alloc), .inner = Vec<NodeId>.new(cx.alloc), .namespace = NONE
+  }
+  if let .Some(p) = pipeOf(cx.apis, id) {
+    if (p.spread || p.stages.len() == 0) return .None
+    var kind = kindOf(cx.apis, p.source)
+    if (p.style == .Method && (kind == .Unknown || kind == .Func)) return .None
+    unit.source = p.source
+    for (var i = 0usize; i < p.stages.len(); i++) {
+      match pipeStage(cx, *p.stages.at(i)) {
+        .Some(stage) => { push<Stage>(&mut unit.stages, stage) },
+        .None => { return .None },
+      }
+      if (unit.namespace == NONE) unit.namespace = namespaceOf(cx, *p.stages.at(i))
+    }
+    return .Some(unit)
+  }
+  if let .Some(call) = callOf(cx.apis, id) {
+    var known = match find(cx, &call.api) {
+      .Some(k) => k,
+      .None => { return .None },
+    }
+    var wanted = known.extra == .Nothing ? 1u32 : 2u32
+    if (call.spread || call.args.len != wanted) return .None
+    unit.source = cx.ast.item(call.args, 0)
+    unit.namespace = namespaceOf(cx, id)
+    match makeStage(cx, known, wanted == 2 ? cx.ast.item(call.args, 1) : NONE) {
+      .Some(stage) => { push<Stage>(&mut unit.stages, stage) },
+      .None => { return .None },
+    }
+    return .Some(unit)
+  }
+  return .None
+}
+
+/// Each stage takes what the one before it makes.
+fn fits(cx: &Cx, unit: &Chain, hasMore: bool) -> bool {
+  var count = unit.stages.len()
+  var first = unit.stages.at(0)
+  for (var i = 0usize; i < count; i++) {
+    var stage = unit.stages.at(i)
+    if (stage.mod != first.mod || (i > 0 && startsChain(stage.op))) return false
+    if (endsChain(stage.op) && (i + 1 < count || hasMore)) return false
+  }
+  // `Result.map` asks for a success and all the others for a failure, which is
+  // the same question only for a proven `Result`.
+  var isLoose = first.mod == .Result && first.op == .Map && (count > 1 || hasMore)
+  return !isLoose || kindOf(cx.apis, unit.source) == .Result
+}
+
+fn isLate(cx: &Cx, id: NodeId) -> bool {
+  return id == NONE || isSteady(cx, id)
+}
+
+fn allSteady(cx: &Cx, stages: &Vec<Stage>) -> bool {
+  for (var i = 0usize; i < stages.len(); i++) {
+    if (!isLate(cx, stages.at(i).first) || !isLate(cx, stages.at(i).second)) return false
+  }
+  return true
+}
+
+/// `after` can follow in the same expression. The calls of `unit` came before the
+/// arguments of `after` were evaluated, which shows unless one side does nothing.
+fn canContinue(cx: &Cx, unit: &Chain, after: &Vec<Stage>) -> bool {
+  var next = after.at(0)
+  if (unit.stages.at(0).mod != next.mod || startsChain(next.op)) return false
+  var isConstructor = unit.stages.len() == 1 && startsChain(unit.stages.at(0).op)
+  return isConstructor || allSteady(cx, after)
+}
+
+fn collect(cx: &Cx, id: NodeId) -> Chain {
+  var chain = Chain {
+    .source = id, .stages = Vec<Stage>.new(cx.alloc), .inner = Vec<NodeId>.new(cx.alloc), .namespace = NONE
+  }
+  while (true) {
+    var at = unwrap(cx, chain.source)
+    if (cx.rw.has(at)) return chain
+    var unit = match readUnit(cx, at) {
+      .Some(u) => u,
+      .None => { return chain },
+    }
+    var hasMore = chain.stages.len() > 0
+    if (!fits(cx, &unit, hasMore)) return chain
+    if (hasMore && !canContinue(cx, &unit, &chain.stages)) return chain
+    for (var i = 0usize; i < chain.stages.len(); i++) push<Stage>(&mut unit.stages, *chain.stages.at(i))
+    for (var i = 0usize; i < chain.inner.len(); i++) push<NodeId>(&mut unit.inner, *chain.inner.at(i))
+    if (hasMore) push<NodeId>(&mut unit.inner, at)
+    if (unit.namespace == NONE) unit.namespace = chain.namespace
+    chain = unit
+  }
+  return chain
+}
+
+/// Printing the chain takes a constructor of the library.
+fn builds(chain: &Chain) -> bool {
+  var count = chain.stages.len()
+  if (!endsChain(chain.stages.at(count - 1).op)) return true
+  for (var i = 0usize; i < count; i++) {
+    var op = chain.stages.at(i).op
+    if (op == .OrElse || op == .OrElseSome || (op == .FlatMap && chain.stages.at(i).mod == .Result)) return true
+  }
+  return false
+}
+
+/// The value can be read any number of times where it is written.
+fn isAtom(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(id) {
+    .Ident => isSteady(cx, id),
+    _ => false,
+  }
+}
+
+/// The callbacks of some stages return an `Option` or `Result` that the chain
+/// has to look into, or it makes one itself.
+fn allocates(chain: &Chain) -> bool {
+  for (var i = 0usize; i < chain.stages.len(); i++) {
+    if (chain.stages.at(i).op == .FlatMap) return true
+  }
+  return builds(chain)
+}
+
+/// The expression needs variables, so it takes a function around it.
+fn needsNames(cx: &Cx, chain: &Chain) -> bool {
+  if (!isAtom(cx, unwrap(cx, chain.source)) || !allSteady(cx, &chain.stages)) return true
+  var isMapped = false
+  for (var i = 0usize; i < chain.stages.len(); i++) {
+    var op = chain.stages.at(i).op
+    var isLast = i + 1 == chain.stages.len()
+    if (!isLast && (op == .FlatMap || op == .OrElse || op == .OrElseSome)) return true
+    if (isMapped && op == .Filter) return true
+    isMapped = isMapped || op == .Map || op == .MapBoth
+  }
+  return false
+}
+
+/// The expression has been measured to be faster than calls of the library. That
+/// is not so for a single stage that ends in an `Option`, for allocations in a
+/// function made on the spot unless they save the handlers of `match`, and for a
+/// `Result` of which both sides are made anew.
+fn isWorthwhile(cx: &Cx, chain: &Chain) -> bool {
+  var count = chain.stages.len()
+  if (count == 0) return false
+  var last = chain.stages.at(count - 1).op
+  var isWhole = endsChain(last)
+  if (count == 1 && !isWhole) return false
+  if (!allocates(chain) || last == .Match) return true
+  if (!isWhole && chain.stages.at(0).mod == .Result) {
+    for (var i = 0usize; i < count; i++) {
+      var op = chain.stages.at(i).op
+      if (op != .Map && op != .FlatMap) return false
+    }
+  }
+  return !needsNames(cx, chain)
+}
+
+// ---- printing
+/// Builds the expression for a chain, stage by stage. The value after a stage is
+/// either `object`, unless `test` holds, or it is absent when `test` holds and
+/// contains `present` when not.
+owned struct Printer {
+  mod: Mod,
+  namespace: NodeId,
+  source: NodeId,
+  locals: Locals,
+  /// The functions of each stage, see `Stage`.
+  firsts: Vec<Value>,
+  seconds: Vec<Value>,
+  isObject: bool,
+  object: Value,
+  /// `object` is the source, not yet evaluated.
+  isSource: bool,
+  hasTest: bool,
+  test: Value,
+  present: Value,
+  /// The content of a failure.
+  absent: Value,
+  /// The last `object` that was tested, and whether it is still the right value
+  /// when present, or absent.
+  whole: Value,
+  keepsPresent: bool,
+  keepsAbsent: bool,
+}
+
+fn blank(cx: &Cx) -> Value {
+  return wordValue(cx, "", .Primary)
+}
+
+fn compareTo(cx: &Cx, v: &Value, text: str) -> Value {
+  var f = cx.frag()
+  putValue(&mut f, v, .Relational)
+  f.str(text)
+  return textValue(f, .Equality)
+}
+
+fn negate(cx: &Cx, v: &Value) -> Value {
+  var f = cx.frag()
+  f.str("!")
+  putValue(&mut f, v, .Unary)
+  return textValue(f, .Unary)
+}
+
+/// `(v, word)`: evaluates `v` for its effects, if it can have any.
+fn after(cx: &Cx, v: &Value, word: str) -> Value {
+  var last = wordValue(cx, word, .Primary)
+  if (v.atom) return last
+  return joinValues(cx, v, ", ", &last, .Seq)
+}
+
+impl Printer {
+  fn new(cx: &Cx, chain: &Chain) -> Self {
+    var source = unwrap(cx, chain.source)
+    var object = nodeValue(cx, source)
+    if (isAtom(cx, source)) {
+      object.atom = true
+      object.name = source
+    }
+    return Printer {
+      .mod = chain.stages.at(0).mod,
+      .namespace = chain.namespace,
+      .source = chain.source,
+      .locals = Locals.new(cx),
+      .firsts = Vec<Value>.new(cx.alloc),
+      .seconds = Vec<Value>.new(cx.alloc),
+      .isObject = true,
+      .object = object,
+      .isSource = true,
+      .hasTest = false,
+      .test = blank(cx),
+      .present = blank(cx),
+      .absent = blank(cx),
+      .whole = blank(cx),
+      .keepsPresent = false,
+      .keepsAbsent = false,
+    }
+  }
+
+  /// Evaluates the source, giving it a name unless it can be read again.
+  fn pinSource(self: &mut Self, cx: &mut Cx) {
+    if (self.isSource && !self.object.atom) self.object = self.locals.param(cx, "value", self.source)
+    self.isSource = false
+  }
+
+  fn functionOf(self: &mut Self, cx: &mut Cx, id: NodeId, upFront: bool) -> Value {
+    if (id == NONE) return blank(cx)
+    if (!upFront || isSteady(cx, id)) return nodeValue(cx, id)
+    self.pinSource(cx)
+    return self.locals.param(cx, "f", id)
+  }
+
+  /// The library has the functions of all stages before it applies the first.
+  fn addFunctions(self: &mut Self, cx: &mut Cx, stages: &Vec<Stage>) {
+    var upFront = false
+    var ran = false
+    for (var i = 0usize; i < stages.len(); i++) {
+      var stage = *stages.at(i)
+      if (!isLate(cx, stage.first)) upFront = upFront || ran || !isHarmless(cx.apis, stage.first)
+      if (!isLate(cx, stage.second)) upFront = upFront || ran || !isHarmless(cx.apis, stage.second)
+      ran = ran || stage.first != NONE
+    }
+    for (var i = 0usize; i < stages.len(); i++) {
+      var stage = *stages.at(i)
+      var isSwapped = stage.second != NONE && cx.ast.start(stage.second) < cx.ast.start(stage.first)
+      var early = self.functionOf(cx, isSwapped ? stage.second : stage.first, upFront)
+      var late = self.functionOf(cx, isSwapped ? stage.first : stage.second, upFront)
+      push<Value>(isSwapped ? &mut self.seconds : &mut self.firsts, early)
+      push<Value>(isSwapped ? &mut self.firsts : &mut self.seconds, late)
+    }
+  }
+
+  /// `Option.some(v)`, with `open` being `.some(`.
+  fn construct(self: &Self, cx: &Cx, open: str, v: &Value) -> Value {
+    var f = cx.frag()
+    f.expr(self.namespace, .Call)
+    f.str(open)
+    putValue(&mut f, v, .Assign)
+    f.str(")")
+    return textValue(f, .Call)
+  }
+
+  fn makePresent(self: &Self, cx: &Cx) -> Value {
+    if (self.keepsPresent) return copyValue(cx, &self.whole)
+    return self.construct(cx, self.mod == .Option ? ".some(" : ".succeed(", &self.present)
+  }
+
+  fn makeAbsent(self: &Self, cx: &Cx) -> Value {
+    if (self.mod == .Result) {
+      return self.keepsAbsent ? copyValue(cx, &self.whole) : self.construct(cx, ".fail(", &self.absent)
+    }
+    var f = cx.frag()
+    f.expr(self.namespace, .Call)
+    f.str(".none()")
+    return textValue(f, .Call)
+  }
+
+  /// A name for `v`, and in `v` the expression that sets it.
+  fn pin(self: &mut Self, cx: &mut Cx, v: &mut Value) -> Value {
+    var name = self.locals.temp(cx, "part")
+    var f = cx.frag()
+    putValue(&mut f, &name, .Primary)
+    f.str(" = ")
+    putValue(&mut f, v, .Assign)
+    *v = textValue(f, .Assign)
+    return name
+  }
+
+  fn addTest(self: &mut Self, cx: &Cx, test: Value) {
+    if (self.hasTest) self.test = joinValues(cx, &self.test, " || ", &test, .Or)
+    else self.test = test
+    self.hasTest = true
+  }
+
+  /// Describes the value by its content instead of as an object.
+  fn split(self: &mut Self, cx: &mut Cx) {
+    if (!self.isObject) return
+    self.pinSource(cx)
+    var first = copyValue(cx, &self.object)
+    self.whole = self.object.atom ? copyValue(cx, &self.object) : self.pin(cx, &mut first)
+    var tag = memberValue(cx, &first, "._tag")
+    var isOption = self.mod == .Option
+    self.addTest(cx, compareTo(cx, &tag, isOption ? " === \"None\"" : " === \"Failure\""))
+    self.present = memberValue(cx, &self.whole, isOption ? ".value" : ".success")
+    self.absent = isOption ? blank(cx) : memberValue(cx, &self.whole, ".failure")
+    if (isOption) self.absent.atom = true
+    self.keepsPresent = true
+    self.keepsAbsent = true
+    self.isObject = false
+  }
+
+  fn setObject(self: &mut Self, object: Value) {
+    self.object = object
+    self.isObject = true
+    self.isSource = false
+    self.hasTest = false
+  }
+
+  /// `Option.fromNullishOr` and its like, with `comparison` being ` == null`.
+  fn fromPlain(self: &mut Self, cx: &mut Cx, comparison: str) {
+    self.pinSource(cx)
+    self.addTest(cx, compareTo(cx, &self.object, comparison))
+    self.present = copyValue(cx, &self.object)
+    self.absent.atom = true
+    self.isObject = false
+  }
+
+  fn filter(self: &mut Self, cx: &mut Cx, i: usize) {
+    var set = copyValue(cx, &self.present)
+    if (!self.present.atom) self.present = self.pin(cx, &mut set)
+    var passes = apply(cx, self.firsts.at(i), .Some(&self.present), false)
+    var fails = negate(cx, &passes)
+    if (set.atom) self.addTest(cx, fails)
+    else self.addTest(cx, joinValues(cx, &set, ", ", &fails, .Seq))
+    self.keepsPresent = false
+  }
+
+  /// `isPresent`: ask for a present value, else for an absent one.
+  fn presence(self: &mut Self, cx: &mut Cx, isPresent: bool) -> Value {
+    if (self.isObject) {
+      var tag = memberValue(cx, &self.object, "._tag")
+      var names: [2]str = { " === \"None\"", " === \"Some\"" }
+      if (self.mod == .Result) names = { " === \"Failure\"", " === \"Success\"" }
+      var matches = compareTo(cx, &tag, names[isPresent ? 1 : 0])
+      if (!self.hasTest) return matches
+      if (!isPresent) return joinValues(cx, &self.test, " || ", &matches, .Or)
+      var some = negate(cx, &self.test)
+      return joinValues(cx, &some, " && ", &matches, .And)
+    }
+    if (self.present.atom && self.absent.atom) return isPresent ? negate(cx, &self.test) : copyValue(cx, &self.test)
+    var absent = after(cx, &self.absent, isPresent ? "false" : "true")
+    var present = after(cx, &self.present, isPresent ? "true" : "false")
+    return choose(cx, &self.test, &absent, &present)
+  }
+
+  /// Applies stage `i` to the value inside.
+  fn change(self: &mut Self, cx: &mut Cx, op: Op, i: usize) {
+    var f = self.firsts.at(i)
+    var isOption = self.mod == .Option
+    match op {
+      .Map => {
+        self.present = apply(cx, f, .Some(&self.present), false)
+        self.keepsPresent = false
+      },
+      .MapError => {
+        self.absent = apply(cx, f, .Some(&self.absent), false)
+        self.keepsAbsent = false
+      },
+      .MapBoth => {
+        self.absent = apply(cx, f, .Some(&self.absent), false)
+        self.present = apply(cx, self.seconds.at(i), .Some(&self.present), false)
+        self.keepsPresent = false
+        self.keepsAbsent = false
+      },
+      .Filter => { self.filter(cx, i) },
+      .FlatMap => {
+        var next = apply(cx, f, .Some(&self.present), false)
+        self.keepsAbsent = false
+        if (isOption) {
+          self.object = next
+          self.isObject = true
+        } else {
+          var absent = self.makeAbsent(cx)
+          self.setObject(choose(cx, &self.test, &absent, &next))
+        }
+      },
+      .OrElse => {
+        var other = isOption ? apply(cx, f, .None, false) : apply(cx, f, .Some(&self.absent), false)
+        // The library makes another success, but returns the same `Some`.
+        if (!isOption) self.keepsPresent = false
+        var present = self.makePresent(cx)
+        self.setObject(choose(cx, &self.test, &other, &present))
+      },
+      .OrElseSome => {
+        var other = apply(cx, f, .None, false)
+        var some = self.construct(cx, ".some(", &other)
+        var present = self.makePresent(cx)
+        self.setObject(choose(cx, &self.test, &some, &present))
+      },
+      _ => {},
+    }
+  }
+
+  /// The result of the last stage `i`.
+  fn end(self: &mut Self, cx: &mut Cx, op: Op, i: usize) -> Value {
+    if (op == .IsPresent || op == .IsAbsent) return self.presence(cx, op == .IsPresent)
+    self.split(cx)
+    var isOption = self.mod == .Option
+    match op {
+      .Match => {
+        var absent = apply(cx, self.firsts.at(i), isOption ? .None : .Some(&self.absent), false)
+        var present = apply(cx, self.seconds.at(i), .Some(&self.present), false)
+        return choose(cx, &self.test, &absent, &present)
+      },
+      .GetOrElse => {
+        var absent = apply(cx, self.firsts.at(i), isOption ? .None : .Some(&self.absent), false)
+        return choose(cx, &self.test, &absent, &self.present)
+      },
+      .Exists => {
+        var passes = apply(cx, self.firsts.at(i), .Some(&self.present), false)
+        var no = wordValue(cx, "false", .Primary)
+        return choose(cx, &self.test, &no, &passes)
+      },
+      .Merge => { return choose(cx, &self.test, &self.absent, &self.present) },
+      _ => {},
+    }
+    var nothing = after(cx, &self.absent, op == .GetOrNull ? "null" : "undefined")
+    return choose(cx, &self.test, &nothing, &self.present)
+  }
+
+  fn finish(self: &Self, cx: &Cx) -> Value {
+    if (self.isObject && !self.hasTest) return copyValue(cx, &self.object)
+    var present = self.isObject ? copyValue(cx, &self.object) : self.makePresent(cx)
+    var absent = self.makeAbsent(cx)
+    return choose(cx, &self.test, &absent, &present)
+  }
+
+  fn print(self: &mut Self, cx: &mut Cx, stages: &Vec<Stage>) -> Value {
+    for (var i = 0usize; i < stages.len(); i++) {
+      match stages.at(i).op {
+        .FromNullish => { self.fromPlain(cx, " == null") },
+        .FromUndefined => { self.fromPlain(cx, " === undefined") },
+        .FromNull => { self.fromPlain(cx, " === null") },
+        .Map | .Filter | .FlatMap | .OrElse | .OrElseSome | .MapError | .MapBoth => {
+          self.split(cx)
+          self.change(cx, stages.at(i).op, i)
+        },
+        .Match | .GetOrElse | .GetOrNull | .GetOrUndefined | .Exists | .Merge | .IsPresent | .IsAbsent => {
+          return self.end(cx, stages.at(i).op, i)
+        },
+      }
+    }
+    return self.finish(cx)
+  }
+}
+
+// ---- the pass
+fn lower(cx: &mut Cx, id: NodeId, done: &mut HashSet<NodeId>) {
+  if (done.contains(&id) || cx.rw.has(id)) return
+  var chain = collect(cx, id)
+  if (!isWorthwhile(cx, &chain) || (builds(&chain) && chain.namespace == NONE)) return
+  var p = Printer.new(cx, &chain)
+  p.addFunctions(cx, &chain.stages)
+  var body = p.print(cx, &chain.stages)
+  var whole = p.locals.wrap(cx, body)
+  if (!cx.rw.replace(id, whole.prec, whole.text)) return
+  for (var i = 0usize; i < chain.inner.len(); i++) _ = done.insert(*chain.inner.at(i))
+  cx.optimized("option", id, "tag tested directly")
+}
+
+struct Visit {
+  node: NodeId,
+  inFunction: bool,
+}
+
+/// Longest chains first. Outside of functions the code runs once and stays.
+pub fn run(cx: &mut Cx) {
+  var done = HashSet<NodeId>.new(cx.alloc)
+  var stack = Vec<Visit>.new(cx.alloc)
+  var kids = Vec<NodeId>.new(cx.alloc)
+  push<Visit>(&mut stack, { cx.ast.root, false })
+  while let .Some(at) = stack.pop() {
+    var inFunction = at.inFunction
+    match cx.ast.node(at.node) {
+      .Call { .. } => { if (inFunction) lower(cx, at.node, &mut done) },
+      .Func { .. } => { inFunction = true },
+      _ => {},
+    }
+    kids.clear()
+    cx.ast.children(at.node, &mut kids)
+    for (var i = kids.len(); i-- > 0;) {
+      if (*kids.at(i) != NONE) push<Visit>(&mut stack, { *kids.at(i), inFunction })
+    }
+  }
+}
+
+test "chains test the tag once per value that can be absent" {
+  expectRewrites(run, {
+    {
+      "a = (o) => Option.getOrElse(Option.map(o, (n) => n + 1), () => 0)",
+      "a = (o) => (o._tag === \"None\" ? 0 : o.value + 1)",
+    },
+    { "a = (o) => Option.isSome(o.x)", "a = (o) => (o.x._tag === \"Some\")" },
+    {
+      "a = (o) => Option.fromNullishOr(o.x).pipe(Option.map(f), Option.filter((n) => n > 1), Option.getOrNull)",
+      "a = (o) => ((value$1, part$2) => value$1 == null || (part$2 = f(value$1), !(part$2 > 1)) ? null : part$2)(o.x)",
+    },
+    // `f` runs even though nobody looks at its result.
+    {
+      "a = (o) => Option.isNone(Option.map(o, f))",
+      "a = (o) => (o._tag === \"None\" ? true : (f(o.value), false))",
+    },
+    // `load` runs before the tag is looked at.
+    {
+      "a = (o) => Option.match(o, { onNone: load(), onSome(v) { return v } })",
+      "a = (o) => ((f$1) => o._tag === \"None\" ? f$1() : (function(v) { return v })(o.value))(load())",
+    },
+    {
+      "a = (o) => Option.flatMap(Option.filter(o, u.test), f)",
+      "a = (o) => Option.flatMap(Option.filter(o, u.test), f)",
+    },
+    {
+      "a = (o) => Option.flatMap(Option.filter(o, f), f)",
+      "a = (o) => (o._tag === \"None\" || !f(o.value) ? Option.none() : f(o.value))",
+    },
+    // Not faster, or `u` need not be an Option.
+    { "a = (o) => Option.map(o, f)" },
+    { "a = () => u.pipe(Option.getOrNull)" },
+    { "a = (o) => Option.match(o, u)" },
+    { "a = Option.getOrNull(u)" },
+    // A `Result` keeps its failure.
+    {
+      "0\nimport { Result } from 'effect'\na = (r) => pipe(r, Result.flatMap(f), Result.match({ onSuccess: (v) => v, onFailure: (e) => [e] }))",
+      "0\nimport { Result } from 'effect'\na = (r) => ((part$1) => (part$1 = r._tag === \"Failure\" ? Result.fail(r.failure) : f(r.success))._tag === \"Failure\" ? [part$1.failure] : part$1.success)()",
+    },
+  })
+}

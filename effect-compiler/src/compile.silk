@@ -1,0 +1,159 @@
+//! One source file in, one output file out. No I/O and no globals, so workers
+//! can run it in parallel and tests can call it directly.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text { findStr, trimAscii }
+import base.util { push }
+import emit.printer { HelperImport, Printer, Segment }
+import passes.cx { Cx, Note, Options }
+import passes.fuse
+import passes.gen
+import passes.hoist
+import passes.match_
+import passes.option
+import passes.pipe
+import passes.strip
+import sema.api
+import sema.scope
+import sema.scope { Scopes }
+import specifiers
+import syntax.ast { Ast, NONE }
+import syntax.parser { Lang, ParseError, parse }
+test import std.testing { expectFalse, expectTrue }
+
+pub struct Input<'a> {
+  pub source: str<'a>,
+  pub lang: Lang,
+  pub opts: Options,
+  /// How this file imports the runtime helper, e.g. `../_effect-runtime.mjs`.
+  pub helperSpecifier: str<'a>,
+}
+
+pub owned struct Output {
+  pub code: ByteBuf,
+  pub segments: Vec<Segment>,
+  pub notes: Vec<Note>,
+  /// Source offset of each note.
+  pub noteOffsets: Vec<u32>,
+  pub needsHelper: bool,
+}
+
+const OPT_OUT: str = "@effect-compiler off"
+
+fn startsAt(src: str, i: usize, what: str) -> bool {
+  return src.len - i >= what.len && src[i..i + what.len] == what
+}
+
+fn lineEndFrom(src: str, from: usize) -> usize {
+  var i = from
+  while (i < src.len && src[i] != '\n' && src[i] != '\r') i++
+  return i
+}
+
+/// Whether one of the comments before the first token is `@effect-compiler off`.
+fn optedOut(src: str) -> bool {
+  var i = startsAt(src, 0, "\xEF\xBB\xBF") ? 3usize : 0
+  if (startsAt(src, i, "#!")) i = lineEndFrom(src, i)
+  while (i < src.len) {
+    var c = src[i]
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      i++
+      continue
+    }
+    var line = startsAt(src, i, "//")
+    if (!line && !startsAt(src, i, "/*")) return false
+    var end = lineEndFrom(src, i)
+    if (!line) {
+      end = match findStr(src, "*/", i + 2) { .Some(at) => at, .None => src.len }
+    }
+    if (trimAscii(src[i + 2..end]) == OPT_OUT) return true
+    i = line ? end : end + 2
+  }
+  return false
+}
+
+/// Module declarations would have to become `require` calls and assignments,
+/// which only TypeScript does.
+fn findModuleSyntax(ast: &Ast) -> Option<ParseError> {
+  if let .Program { body } = ast.node(ast.root) {
+    for (var i = 0u32; i < body.len; i++) {
+      var id = ast.item(body, i)
+      match ast.node(id) {
+        .Import { .. } | .ExportNamed { .. } | .ExportDefault { .. } | .ExportAll { .. } => {
+          return .Some({ ast.start(id), "import and export declarations are not supported in .cts files" })
+        },
+        _ => {},
+      }
+    }
+  }
+  return .None
+}
+
+/// Only TypeScript's own `experimentalDecorators` transform gives these a
+/// meaning: they are no JavaScript, not even a proposal.
+fn findParameterDecorator(ast: &Ast) -> Option<ParseError> {
+  for (var i = 0u32; i < ast.len(); i++) {
+    if let .Param { decorators, .. } = ast.node(i) {
+      if (decorators.len > 0) return .Some({ ast.start(i), "parameter decorators are not supported" })
+    }
+  }
+  return .None
+}
+
+fn optimize(cx: &mut Cx) {
+  // The first pass to claim a node wins, so the most profitable run first.
+  gen.run(cx)
+  match_.run(cx)
+  option.run(cx)
+  hoist.run(cx)
+  if (cx.opts.relaxedScheduling) fuse.run(cx)
+  pipe.run(cx)
+}
+
+/// Why the passes must leave the whole file alone, or an empty string.
+fn exemption(src: str, scopes: &Scopes) -> str<'static> {
+  if (optedOut(src)) return "the file opts out"
+  if (scopes.dynamic) return "direct eval or with makes names unreliable"
+  return ""
+}
+
+/// Files without an effect import, and those exempt from optimisation, only
+/// lose their types and have their import specifiers renamed.
+pub fn compileSource(a: AllocRef, input: Input) -> Result<Output, ParseError> {
+  var src = input.source
+  var ast = try parse(a, src, input.lang)
+  if (input.opts.commonJs) {
+    if let .Some(e) = findModuleSyntax(&ast) { return .Err(e) }
+  }
+  if let .Some(e) = findParameterDecorator(&ast) { return .Err(e) }
+  var scopes = scope.analyze(a, &ast, src)
+  var apis = api.build(a, src, &ast, &scopes)
+  var cx = Cx.new(a, src, &ast, &scopes, &apis, input.opts)
+  specifiers.rewriteImports(&mut cx, input.lang)
+  if (apis.firstImport != NONE) {
+    var reason = exemption(src, &scopes)
+    if (reason.len == 0) optimize(&mut cx)
+    else cx.skipped("file", ast.root, reason)
+  }
+  if (input.lang == .Ts || input.lang == .Tsx) strip.run(&mut cx)
+  var helper: HelperImport = { apis.firstImport, input.helperSpecifier }
+  var p = Printer.new(a, src, &ast, &scopes.parents, &cx.rw, helper)
+  p.file()
+  var offsets = Vec<u32>.new(a)
+  for (var i = 0usize; i < cx.notes.len(); i++) push<u32>(&mut offsets, ast.start(cx.notes.at(i).node))
+  return .Ok(Output {
+    .code = p.out, .segments = p.segments, .notes = cx.notes, .noteOffsets = offsets, .needsHelper = cx.rw.needsHelper
+  })
+}
+
+test "compile finds the opt-out comment only before the first token" {
+  var yes: [3]str = {
+    "#!/usr/bin/env node\n// other\n//@effect-compiler off\nx",
+    "\xEF\xBB\xBF/* @effect-compiler off */ x",
+    "// @effect-compiler off",
+  }
+  var no: [4]str = { "x // @effect-compiler off", "// @effect-compiler offline", "/* open", "" }
+  for (var i = 0usize; i < 3; i++) expectTrue(optedOut(yes[i]))
+  for (var i = 0usize; i < 4; i++) expectFalse(optedOut(no[i]))
+}

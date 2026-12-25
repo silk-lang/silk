@@ -1,0 +1,343 @@
+//! Lowers a site to a step function run by the `$fx` driver.
+//!
+//! ```js
+//! const load = (id) => Effect.gen(function*() {
+//!   const user = yield* find(id)
+//!   return user.name
+//! })
+//! ```
+//!
+//! becomes
+//!
+//! ```js
+//! const load = (id) => $fx.stored(new $fx.F4(load$1, id))
+//! function load$1(v) {
+//!   switch (this.pc) {
+//!     case 1: {
+//!       const id = this.s0;
+//!       this.pc = 2;
+//!       return $fx.y(find(id));
+//!     }
+//!     case 2: {
+//!       const user = v;
+//!       this.pc = -1; return user.name;
+//!     }
+//!   }
+//! }
+//! ```
+//!
+//! `frame_stmt` and `frame_expr` turn the body into the ops of `frame_ir`,
+//! `frame_plan` decides which values need a slot, `frame_print` writes the result.
+import std.collections.vec { Vec }
+import base.util { push }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import passes.gen.frame_ir { Body }
+import passes.gen.frame_plan { plan }
+import passes.gen.frame_print { Layout, Writer }
+import passes.gen.frame_stmt { findYields, lowerFunction }
+import passes.gen.site { Signature, Site, install, nameOf, parameters, signature }
+import sema.scope { isInitialized }
+import syntax.ast { NONE, NodeId }
+test import std.collections.bytes { ByteBuf }
+test import std.mem.allocator { AllocRef }
+test import std.testing { expectOk, expectStrEq, testAlloc }
+test import std.text { findStr }
+test import base.util { put }
+test import emit.printer { Printer }
+test import passes.gen.site { collect }
+test import sema.api
+test import sema.scope
+test import syntax.parser { parse }
+
+/// Slots that later runs copy from the first.
+const INITIAL_SLOTS: u32 = 4
+
+/// Positions of the initial values.
+struct Positions {
+  args: u32,
+  /// The user's `this`, or the options object it is read from. NONE without one.
+  receiver: u32,
+  captures: u32,
+  count: u32,
+}
+
+/// Evaluating the options of `Effect.gen` does nothing that could be noticed.
+fn isPlainOptions(cx: &Cx, id: NodeId) -> bool {
+  match cx.ast.node(id) {
+    .Object { props } => {
+      for (var i = 0u32; i < props.len; i++) {
+        match cx.ast.node(cx.ast.item(props, i)) {
+          .Property { kind, computed, value, .. } => { if (kind != .Init || computed || !isPlainOptions(cx, value)) return false },
+          _ => { return false },
+        }
+      }
+      return true
+    },
+    .Ident => { return isInitialized(cx.ast, cx.scopes, cx.scopes.symbol(id), id) },
+    .This | .Str | .Num => { return true },
+    _ => { return false },
+  }
+}
+
+/// Whether the body needs a value for `this`, or reading that value matters.
+fn hasReceiver(cx: &Cx, site: &Site) -> bool {
+  return match site.form {
+    .Gen => false,
+    .GenSelf => site.facts.usesThis || !isPlainOptions(cx, site.selfArg),
+    .Fn | .FnUntraced => site.facts.usesThis,
+  }
+}
+
+/// Arguments come first, as a reader expects, unless they end in a spread.
+fn positionsOf(cx: &Cx, site: &Site, sig: &Signature) -> Positions {
+  var receivers = hasReceiver(cx, site) ? 1u32 : 0u32
+  var captures = @cast<u32>(site.captures.len())
+  var count = sig.count + receivers + captures
+  if (sig.rest) return { receivers + captures, receivers > 0 ? 0u32 : NONE, receivers, count }
+  return { 0, receivers > 0 ? sig.count : NONE, sig.count + receivers, count }
+}
+
+fn layoutOf(positions: &Positions, sig: &Signature) -> Layout {
+  var packed = sig.rest || positions.count > INITIAL_SLOTS
+  return Layout { .slots = packed ? 1 : positions.count, .packed = packed }
+}
+
+fn addText(cx: &Cx, values: &mut Vec<Frag>, text: str) {
+  var value = cx.frag()
+  value.str(text)
+  push<Frag>(values, value)
+}
+
+/// `new $fx.F4(name, ...)` with the initial values in the order of their positions.
+fn newFrame(cx: &Cx, site: &Site, sig: &Signature, layout: Layout, class: str, name: str) -> Frag {
+  var values = Vec<Frag>.new(cx.alloc)
+  if (!sig.rest && sig.count > 0) addText(cx, &mut values, sig.values.asStr())
+  if (hasReceiver(cx, site)) {
+    var receiver = cx.frag()
+    if (site.form == .GenSelf) receiver.expr(site.selfArg, .Assign)
+    else receiver.str("this")
+    push<Frag>(&mut values, receiver)
+  }
+  for (var i = 0usize; i < site.captures.len(); i++) {
+    addText(cx, &mut values, cx.text(cx.scopes.info(*site.captures.at(i)).name))
+  }
+  if (sig.rest) addText(cx, &mut values, sig.values.asStr())
+  var out = cx.frag()
+  out.str("new ")
+  out.str(class)
+  out.str("(")
+  out.str(name)
+  if (values.len() > 0) out.str(layout.packed ? ", [" : ", ")
+  for (var i = 0usize; i < values.len(); i++) {
+    if (i > 0) out.str(", ")
+    out.append(values.at(i))
+  }
+  out.str(layout.packed ? "])" : ")")
+  return out
+}
+
+/// Makes the values from outside visible to the body, except for its parameters.
+fn bindCaptures(b: &mut Body, site: &Site, positions: &Positions) {
+  for (var i = 0usize; i < site.captures.len(); i++) {
+    var cell = b.declare(.Param, *site.captures.at(i), 0)
+    b.cells.asMutSlice()[cell].param = positions.captures + @cast<u32>(i)
+  }
+  if (positions.receiver != NONE && site.form != .GenSelf) b.self = b.receiver(positions.receiver)
+}
+
+fn reject(cx: &mut Cx, site: &Site, reason: str<'static>) -> bool {
+  cx.skipped("frame", site.call, reason)
+  return false
+}
+
+/// False leaves the site untouched for the next strategy.
+pub fn lower(cx: &mut Cx, site: &Site) -> bool {
+  if (!cx.opts.helper) return false
+  if (cx.rw.has(site.form == .Fn ? site.func : site.call)) return reject(cx, site, "an operand that was moved")
+  var sig = signature(cx, site.func)
+  var positions = positionsOf(cx, site, &sig)
+  var layout = layoutOf(&positions, &sig)
+  var params = Vec<NodeId>.new(cx.alloc)
+  parameters(cx, site.func, &mut params)
+  var b = Body.new(cx, site)
+  bindCaptures(&mut b, site, &positions)
+  findYields(&mut b)
+  lowerFunction(&mut b, &params, positions.args, site.form == .GenSelf ? positions.receiver : NONE)
+  if (b.reason.len > 0) return reject(cx, site, b.reason)
+  var p = plan(&mut b)
+  if (b.reason.len > 0) return reject(cx, site, b.reason)
+  var base = nameOf(cx, site)
+  var name = cx.fresh(base)
+  var w = Writer.new(cx, &b, &p, layout)
+  w.function(name.asStr())
+  w.commit(cx)
+  var frame = newFrame(cx, site, &sig, layout, w.frameClass(), name.asStr())
+  var effect = cx.frag()
+  var isStored = site.form == .Gen || site.form == .GenSelf
+  if (isStored) effect .str("$fx.stored(")
+  effect .append(&frame)
+  if (isStored) effect .str(")")
+  push<Frag>(&mut cx.rw.tail, w.out)
+  _ = install(cx, site, &sig, &effect)
+  cx.optimized("frame", site.call, "generator compiled to a step function")
+  return true
+}
+
+static if (Build.isTest) {
+  struct Case {
+    what: str<'static>,
+    body: str<'static>,
+    step: str<'static>, // empty if there must be none
+  }
+
+  /// What a step stores, and in which order it leaves loops.
+  const STEPS: []const Case = {
+    {
+      "values that are not needed together share a slot",
+      "const a = yield* f(p)\nyield* f(1)\nconst b = yield* f(a)\nyield* f(2)\nreturn () => b",
+      "function main$1(v) {\n"
+      "  switch (this.pc) {\n"
+      "    case 1: {\n"
+      "      const f = this.s0;\n"
+      "      const p = this.s1;\n"
+      "      this.pc = 2;\n"
+      "      return $fx.y(f(p));\n"
+      "    }\n"
+      "    case 2: {\n"
+      "      const f = this.s0;\n"
+      "      const a = v;\n"
+      "      this.s2 = a;\n"
+      "      this.pc = 3;\n"
+      "      return $fx.y(f(1));\n"
+      "    }\n"
+      "    case 3: {\n"
+      "      const f = this.s0;\n"
+      "      const a = this.s2;\n"
+      "      this.pc = 4;\n"
+      "      return $fx.y(f(a));\n"
+      "    }\n"
+      "    case 4: {\n"
+      "      const f = this.s0;\n"
+      "      const b = v;\n"
+      "      this.s2 = b;\n"
+      "      this.pc = 5;\n"
+      "      return $fx.y(f(2));\n"
+      "    }\n"
+      "    case 5: {\n"
+      "      const b = this.s2;\n"
+      "      this.pc = -1; return () => b;\n"
+      "    }\n"
+      "  }\n"
+      "}\n",
+    },
+    {
+      "return inside a kept loop closes the inner iterator first",
+      "for (const x of p) {\nyield* f(x)\nfor (const y of p) if (y) return y\n}",
+      "function main$1(v) {\n"
+      "  step: for (;;) switch (this.pc) {\n"
+      "    case 1: {\n"
+      "      const p = this.s0;\n"
+      "      this.s2 = $fx.each(p);\n"
+      "    }\n"
+      "    case 2: {\n"
+      "      const f = this.s1;\n"
+      "      if (!this.s2.next()) { this.pc = 5; continue; }\n"
+      "      try {\n"
+      "        const x = this.s2.value;\n"
+      "        this.pc = 3;\n"
+      "        return $fx.y(f(x), this.s2);\n"
+      "      } catch (e) {\n"
+      "        throw this.s2.abort(e);\n"
+      "      }\n"
+      "    }\n"
+      "    case 3: {\n"
+      "      const p = this.s0;\n"
+      "      try {\n"
+      "        for (const y of p) if (y) { this.s3 = y; this.pc = 4; continue step; }\n"
+      "        this.pc = 2; continue;\n"
+      "      } catch (e) {\n"
+      "        throw this.s2.abort(e);\n"
+      "      }\n"
+      "    }\n"
+      "    case 4:\n"
+      "      try {\n"
+      "        this.s2.close(); this.pc = -1; return this.s3;\n"
+      "      } catch (e) {\n"
+      "        throw this.s2.abort(e);\n"
+      "      }\n"
+      "    case 5:\n"
+      "      this.pc = -1; return;\n"
+      "  }\n"
+      "}\n",
+    },
+    {
+      "a changing variable keeps its function's name and gets no receiver",
+      "let g = () => 1\nyield* f(p)\ng = () => 2\nreturn g()",
+      "function main$1(v) {\n"
+      "  switch (this.pc) {\n"
+      "    case 1: {\n"
+      "      const f = this.s0;\n"
+      "      const p = this.s1;\n"
+      "      this.s2 = { [\"g\"]: () => 1 }.g;\n"
+      "      this.pc = 2;\n"
+      "      return $fx.y(f(p));\n"
+      "    }\n"
+      "    case 2:\n"
+      "      this.s2 = { [\"g\"]: () => 2 }.g;\n"
+      "      this.pc = -1; return (0, this.s2)();\n"
+      "  }\n"
+      "}\n",
+    },
+  }
+
+  /// Bodies whose slots could be told apart from variables.
+  const REFUSED: []const Case = {
+    { "a caught error", "try { yield* f(p) } catch {}", "" },
+    { "a constant that is assigned", "const a = 1\nyield* f(a)\na = 2", "" },
+    {
+      "a variable shared by clauses", "switch (p) {\ncase 1: let a = yield* f(1)\ncase 2: a = 2\nreturn a }", ""
+    },
+    {
+      "a function that sees later assignments", "let a = 1\nconst g = () => a\na = yield* f(g)\nreturn g()", ""
+    },
+    { "a function that assigns", "let a = 1\nyield* f(() => { a++ })\nreturn a", "" },
+    { "a loop over its own variable", "for (const a of [() => a]) yield* f(a)", "" },
+    { "a disposed resource", "using a = p\nyield* f(a)", "" },
+  }
+
+  fn stepOf(a: AllocRef, body: str) -> ByteBuf {
+    var src = ByteBuf.new(a)
+    put(&mut src, "import { Effect } from 'effect'\nconst main = (f, p) => Effect.gen(function*() {\n")
+    put(&mut src, body)
+    put(&mut src, "\n})")
+    var ast = expectOk(parse(a, src.asStr(), .Js))
+    var scopes = scope.analyze(a, &ast, src.asStr())
+    var apis = api.build(a, src.asStr(), &ast, &scopes)
+    var cx = Cx.new(a, src.asStr(), &ast, &scopes, &apis, { .helper = true, .relaxedScheduling = false })
+    var sites = collect(&mut cx)
+    if (!lower(&mut cx, sites.at(0))) return ByteBuf.new(a)
+    var p = Printer.new(a, src.asStr(), &ast, &scopes.parents, &cx.rw, { ast.root, "" })
+    p.file()
+    var text = p.out.asStr()
+    var from = match findStr(text, "function main$1", 0) { .Some(at) => at, .None => text.len }
+    var out = ByteBuf.new(a)
+    put(&mut out, text[from..])
+    return out
+  }
+
+  fn expectSteps(cases: []const Case) {
+    for (var i = 0usize; i < cases.len; i++) {
+      var step = stepOf(testAlloc(), cases[i].body)
+      expectStrEq(step.asStr(), cases[i].step, cases[i].what)
+    }
+  }
+}
+
+test "gen.frame stores what later steps need and leaves loops from the inside out" {
+  expectSteps(STEPS)
+}
+
+test "gen.frame leaves bodies alone that would notice their slots" {
+  expectSteps(REFUSED)
+}
