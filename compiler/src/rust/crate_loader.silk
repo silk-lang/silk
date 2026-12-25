@@ -1,10 +1,12 @@
 //! Finding and loading the crates that a compilation depends on: `--extern` crates, crates that
 //! `extern crate` items name and `-L` directories hold, and everything those were built with
 //! (`rust.crate_loader`).
+import rust.diag { DiagCode }
 import rust.metadata as meta
 import rust.metadata { CrateDep, CrateMetadata, NO_CRATE_MAP }
 import rust.mono as mono
 import rust.options { RustOptions, SearchPathKind }
+import rust.resolve { CrateProblem, LostCrate }
 import rust.span { IdentInterner, SymbolId }
 import semantic.content_hash { ContentHash }
 import std.collections.bytes { ByteBuf }
@@ -45,6 +47,8 @@ pub owned struct ExternCrates {
   pub sysrootDir: Option<ByteBuf>,
   /// A crate depends on `proc_macro`, which this compilation did not have built.
   pub lacksProcMacro: bool,
+  /// The crates that `--extern` names and that could not be loaded.
+  pub lost: Vec<LostCrate>,
 }
 
 /// What loading a crate gave.
@@ -145,22 +149,64 @@ fn hiddenName(a: AllocRef, interner: &mut IdentInterner, crateName: str) -> Resu
   return interner.intern(b.asBytes())
 }
 
-fn reportPath(errors: &mut ByteBuf, what: str, path: str) -> Result<bool, AllocError> {
-  try errors.pushStr("error: ")
-  try errors.pushStr(what)
-  try errors.pushStr(path)
-  try errors.pushStr("`\n")
+fn addProblem(
+  a: AllocRef, problems: &mut Vec<CrateProblem>, code: DiagCode, before: str, name: &[u8], after: str
+) -> Result<bool, AllocError> {
+  var message = try ByteBuf.fromStr(a, before)
+  try message.pushBytes(name)
+  try message.pushStr(after)
+  try problems.push(CrateProblem { .code = code, .message = message, .note = ByteBuf.new(a) })
   return .Ok(true)
 }
 
-fn reportBadMetadata(a: AllocRef, errors: &mut ByteBuf, path: str, e: &meta.MetaError) -> Result<bool, AllocError> {
-  var desc = try e.describe(a)
-  try errors.pushStr("error[E0786]: found invalid metadata files for crate `")
-  try errors.pushStr(path)
-  try errors.pushStr("`: ")
-  try errors.pushBytes(desc.asBytes())
-  try errors.push('\n')
+fn addBadMetadata(
+  a: AllocRef, problems: &mut Vec<CrateProblem>, name: &[u8], path: str, e: &meta.MetaError
+) -> Result<bool, AllocError> {
+  _ = try addProblem(a, problems, DiagCode.InvalidCrateMetadata, "found invalid metadata files for crate `", name, "`")
+  var note = try ByteBuf.fromStr(a, "failed to parse '")
+  try note.pushStr(path)
+  try note.pushStr("': ")
+  const desc = try e.describe(a)
+  try note.pushBytes(desc.asBytes())
+  problems.asMutSlice()[problems.len() - 1].note = note
   return .Ok(true)
+}
+
+/// Writes `problems` as errors without a place.
+pub fn printProblems(problems: &Vec<CrateProblem>, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  const list = problems.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    try out.pushStr("error")
+    if (list[i].code != DiagCode.None) {
+      try out.pushStr("[E0")
+      try out.pushU64(@cast<u64>(@cast<u16>(list[i].code)))
+      try out.push(']')
+    }
+    try out.pushStr(": ")
+    try out.pushBytes(list[i].message.asBytes())
+    try out.push('\n')
+    if (list[i].note.isEmpty()) { continue }
+    try out.pushStr("  = note: ")
+    try out.pushBytes(list[i].note.asBytes())
+    try out.push('\n')
+  }
+  return .Ok(true)
+}
+
+/// Whether the file name of `path` is that of a library. If not, `problems` says so.
+pub fn checkLibraryName(
+  a: AllocRef, name: &[u8], path: str, problems: &mut Vec<CrateProblem>
+) -> Result<bool, AllocError> {
+  const file = path_mod.fileName(path)
+  for (var i: usize = 0; i < LIBRARY_ENDING_COUNT; i++) {
+    if (text.startsWith(file, "lib") && text.endsWith(file, LIBRARY_ENDINGS[i])) { return .Ok(true) }
+  }
+  var after = try ByteBuf.fromStr(a, " is of an unknown type: ")
+  try after.pushStr(path)
+  _ = try addProblem(a, problems, DiagCode.None, "extern location for ", name, after.asStr())
+  _ = try addProblem(a, problems, DiagCode.None, "file name should be lib*.rlib or lib*.so", "", "")
+  _ = try addProblem(a, problems, DiagCode.CannotFindCrate, "can't find crate for `", name, "`")
+  return .Ok(false)
 }
 
 pub fn isSysrootName(name: &[u8]) -> bool {
@@ -175,6 +221,7 @@ impl ExternCrates {
       .list = Vec<LoadedCrate>.new(a),
       .sysrootDir = .None,
       .lacksProcMacro = false,
+      .lost = Vec<LostCrate>.new(a),
     })
   }
 
@@ -185,41 +232,74 @@ impl ExternCrates {
     return path_mod.join(self._alloc, self.workingDir.asStr(), path)
   }
 
-  /// Whether source code can already name a loaded crate `name`.
+  /// Whether the crate that source code calls `name` has been loaded, or has been tried.
   pub fn hasName(self: &Self, interner: &IdentInterner, name: &[u8]) -> bool {
     const l = self.list.asSlice()
     for (var i: usize = 0; i < l.len; i++) {
       if (text.eq(interner.resolve(l[i].name), name)) { return true }
     }
+    const lost = self.lost.asSlice()
+    for (var i: usize = 0; i < lost.len; i++) {
+      if (text.eq(interner.resolve(lost[i].name), name)) { return true }
+    }
     return false
   }
 
-  /// The file `lib<name>.*` for a crate that is given by name only.
-  pub fn findByName(self: &Self, opts: &RustOptions, name: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  /// The library that `path` holds, or none where it is not one of crate `name`.
+  fn identify(self: &Self, path: str, name: &[u8], interner: &mut IdentInterner) -> Result<Option<CrateDep>, AllocError> {
+    const file = match fs.MappedFile.openReadOnly(self._alloc, path) {
+      .Ok(m) => m,
+      .Err(_) => { return .Ok(.None) },
+    }
+    const deps = match meta.readCrateDeps(self._alloc, file.asSlice(), interner) {
+      .Ok(d) => d,
+      .Err(_) => { return .Ok(.None) },
+    }
+    const own = deps.asSlice()[0]
+    return .Ok(text.eq(interner.resolve(own.name), name) ? .Some(own) : .None)
+  }
+
+  /// The libraries in the search directories for a crate that is given by name only. The first is
+  /// the one to use; more of them are different crates of that name.
+  pub fn findByName(
+    self: &Self, opts: &RustOptions, name: &[u8], interner: &mut IdentInterner
+  ) -> Result<Vec<ByteBuf>, AllocError> {
     const a = self._alloc
+    var paths = Vec<ByteBuf>.new(a)
     const sps = opts.searchPaths.asSlice()
-    for (var i: usize = 0; i < sps.len; i++) {
-      if (sps[i].kind != SearchPathKind.All && sps[i].kind != SearchPathKind.Crate) { continue }
-      const dir = try self.resolvePath(sps[i].path.asBytes())
-      for (var e: usize = 0; e < LIBRARY_ENDING_COUNT; e++) {
-        var file = try ByteBuf.fromStr(a, "lib")
-        try file.pushBytes(name)
-        try file.pushStr(LIBRARY_ENDINGS[e])
-        const full = try path_mod.join(a, dir.asStr(), file.asStr())
-        if (fs.exists(a, full.asStr())) { return .Ok(.Some(full)) }
-      }
-      const files = match fs.listDir(a, dir.asStr()) {
-        .Ok(f) => f,
-        .Err(_) => { continue },
-      }
-      for (var fi: usize = 0; fi < files.len(); fi++) {
-        const file = files.asSlice()[fi].asBytes()
-        if (mayHoldCrate(file, name)) {
-          return .Ok(.Some(try path_mod.join(a, dir.asStr(), file)))
+    for (var e: usize = 0; e < LIBRARY_ENDING_COUNT; e++) {
+      for (var i: usize = 0; i < sps.len; i++) {
+        if (sps[i].kind != SearchPathKind.All && sps[i].kind != SearchPathKind.Crate) { continue }
+        const dir = try self.resolvePath(sps[i].path.asBytes())
+        const files = match fs.listDir(a, dir.asStr()) {
+          .Ok(f) => f,
+          .Err(_) => { continue },
+        }
+        for (var fi: usize = 0; fi < files.len(); fi++) {
+          const file = files.asSlice()[fi].asBytes()
+          if (text.endsWith(file, LIBRARY_ENDINGS[e]) && mayHoldCrate(file, name)) {
+            try paths.push(try path_mod.join(a, dir.asStr(), file))
+          }
         }
       }
     }
-    return .Ok(.None)
+    if (paths.len() < 2usize) { return .Ok(paths) }
+    var out = Vec<ByteBuf>.new(a)
+    var known = Vec<CrateDep>.new(a)
+    for (var i: usize = 0; i < paths.len(); i++) {
+      const found = match try self.identify(paths.asSlice()[i].asStr(), name, interner) {
+        .Some(d) => d,
+        .None => { continue },
+      }
+      var isNew = true
+      for (var k: usize = 0; k < known.len() && isNew; k++) { isNew = !sameHash(known.asSlice()[k].svh, found.svh) }
+      if (!isNew) { continue }
+      try known.push(found)
+      try out.push(try paths.asSlice()[i].clone(a))
+    }
+    if (!out.isEmpty()) { return .Ok(out) }
+    paths.truncate(1usize)
+    return .Ok(paths)
   }
 
   /// Whether the library at `path` is the crate that `dep` stands for.
@@ -371,20 +451,25 @@ impl ExternCrates {
     name: Option<&[u8]>,
     path: str,
     interner: &mut IdentInterner,
-    errors: &mut ByteBuf,
+    problems: &mut Vec<CrateProblem>,
   ) -> Result<LoadOutcome, AllocError> {
     const a = self._alloc
+    // What messages call it
+    var called = try ByteBuf.fromSlice(a, path_mod.fileName(path))
+    if let .Some(n) = name { called = try ByteBuf.fromSlice(a, n) }
     var raw = match fs.readFile(a, path) {
       .Ok(b) => b,
       .Err(_) => {
-        _ = try reportPath(errors, "failed to read external crate `", path)
+        var after = try ByteBuf.fromStr(a, fs.exists(a, path) ? " is not a file: " : " does not exist: ")
+        try after.pushStr(path)
+        _ = try addProblem(a, problems, DiagCode.None, "extern location for ", called.asBytes(), after.asStr())
         return .Ok(.Failed)
       },
     }
     const deps = match meta.readCrateDeps(a, raw.asBytes(), interner) {
       .Ok(d) => d,
       .Err(e) => {
-        _ = try reportBadMetadata(a, errors, path, &e)
+        _ = try addBadMetadata(a, problems, called.asBytes(), path, &e)
         return .Ok(.Failed)
       },
     }
@@ -405,7 +490,7 @@ impl ExternCrates {
         const depName = try ByteBuf.fromSlice(a, interner.resolve(dep.name))
         var found = false
         if let .Some(p) = try self.findDep(opts, &dep, interner) {
-          match try self.load(opts, .None, p.asStr(), interner, errors) {
+          match try self.load(opts, .None, p.asStr(), interner, problems) {
             .Loaded(_) => { found = true },
             .Failed => { return .Ok(.Failed) },
           }
@@ -418,11 +503,10 @@ impl ExternCrates {
         }
         if (!found) {
           if (text.eq(depName.asBytes(), "proc_macro")) { self.lacksProcMacro = true }
-          try errors.pushStr("error[E0463]: can't find crate for `")
-          try errors.pushBytes(depName.asBytes())
-          try errors.pushStr("` which `")
-          try errors.pushBytes(interner.resolve(deps.asSlice()[0].name))
-          try errors.pushStr("` depends on\n")
+          var after = try ByteBuf.fromStr(a, "` which `")
+          try after.pushBytes(interner.resolve(deps.asSlice()[0].name))
+          try after.pushStr("` depends on")
+          _ = try addProblem(a, problems, DiagCode.CannotFindCrate, "can't find crate for `", depName.asBytes(), after.asStr())
           return .Ok(.Failed)
         }
       }
@@ -432,7 +516,7 @@ impl ExternCrates {
     var extMeta = match meta.decodeCrateMetadataAny(a, raw.asBytes(), crateMap.asSlice(), interner) {
       .Ok(m) => m,
       .Err(e) => {
-        _ = try reportBadMetadata(a, errors, path, &e)
+        _ = try addBadMetadata(a, problems, called.asBytes(), path, &e)
         return .Ok(.Failed)
       },
     }

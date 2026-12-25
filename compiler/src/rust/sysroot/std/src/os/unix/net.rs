@@ -7,7 +7,7 @@ use core::fmt;
 use core::time::Duration;
 
 use crate::ffi::OsStr;
-use crate::io::{Error, ErrorKind, Read, Result, Write};
+use crate::io::{Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Write};
 use crate::net::Shutdown;
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::os::unix::ffi::OsStrExt;
@@ -263,17 +263,34 @@ impl Read for UnixStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.0.recv(buf, 0)
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.as_raw_fd(), bufs)
+    }
 }
 
 impl Read for &UnixStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.0.recv(buf, 0)
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.as_raw_fd(), bufs)
+    }
 }
 
 impl Write for UnixStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.0.send(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.as_raw_fd(), bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -285,6 +302,15 @@ impl Write for UnixStream {
 impl Write for &UnixStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.0.send(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.as_raw_fd(), bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     #[inline]

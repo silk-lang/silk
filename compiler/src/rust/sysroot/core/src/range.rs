@@ -453,12 +453,17 @@ impl<A: Step> Iterator for RangeFromIter<A> {
     type Item = A;
 
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn next(&mut self) -> Option<A> {
         if self.exhausted {
             self.start = A::forward(self.start.clone(), 1);
             self.exhausted = false;
         }
         let value = self.start.clone();
+        if !crate::intrinsics::overflow_checks() {
+            self.start = A::forward(value.clone(), 1);
+            return Some(value);
+        }
         match A::forward_checked(value.clone(), 1) {
             Some(next) => self.start = next,
             None => self.exhausted = true,
@@ -472,6 +477,7 @@ impl<A: Step> Iterator for RangeFromIter<A> {
     }
 
     #[inline]
+    #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
     fn nth(&mut self, n: usize) -> Option<A> {
         if n > 0 {
             let skipped = if self.exhausted { n + 1 } else { n };

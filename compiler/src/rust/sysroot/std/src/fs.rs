@@ -483,6 +483,10 @@ pub struct OpenOptions {
     mode: u32,
 }
 
+fn invalid_input(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
 impl OpenOptions {
     #[must_use]
     pub fn new() -> OpenOptions {
@@ -545,7 +549,12 @@ impl OpenOptions {
             (true, true, false) => Ok(unix::O_RDWR),
             (false, _, true) => Ok(unix::O_WRONLY | unix::O_APPEND),
             (true, _, true) => Ok(unix::O_RDWR | unix::O_APPEND),
-            (false, false, false) => Err(Error::from_raw_os_error(unix::EINVAL)),
+            (false, false, false) if self.create || self.create_new || self.truncate => {
+                Err(invalid_input("creating or truncating a file requires write or append access"))
+            }
+            (false, false, false) => {
+                Err(invalid_input("must specify at least one of read, write, or append access"))
+            }
         }
     }
 
@@ -554,12 +563,14 @@ impl OpenOptions {
             (true, false) => {}
             (false, false) => {
                 if self.truncate || self.create || self.create_new {
-                    return Err(Error::from_raw_os_error(unix::EINVAL));
+                    return Err(invalid_input(
+                        "creating or truncating a file requires write or append access",
+                    ));
                 }
             }
             (_, true) => {
                 if self.truncate && !self.create_new {
-                    return Err(Error::from_raw_os_error(unix::EINVAL));
+                    return Err(invalid_input("append and truncate cannot both be enabled"));
                 }
             }
         }
@@ -703,6 +714,10 @@ impl Read for File {
         <&File as Read>::read(&mut &*self, buf)
     }
 
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
+    }
+
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
         <&File as Read>::read_to_end(&mut &*self, buf)
     }
@@ -724,11 +739,24 @@ impl Read for &File {
             Ok(n as usize)
         }
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        crate::os::unix::io::read_vectored_fd(self.fd, bufs)
+    }
 }
 
 impl Write for File {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         <&File as Write>::write(&mut &*self, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -747,6 +775,15 @@ impl Write for &File {
         } else {
             Ok(n as usize)
         }
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::os::unix::io::write_vectored_fd(self.fd, bufs)
+    }
+
+    #[inline]
+    fn __is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {

@@ -53,6 +53,14 @@ pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
     panic_fmt(fmt::Arguments::new_v1(&pieces, &args))
 }
 
+/// `panic!` of `core` with one argument before the edition 2021.
+#[cold]
+#[inline(never)]
+#[cfg_attr(silk_rustc, track_caller)]
+pub fn panic_str_2015(expr: &str) -> ! {
+    panic_display(&expr)
+}
+
 /// Triggers a non-unwinding panic.
 #[cold]
 #[inline(never)]

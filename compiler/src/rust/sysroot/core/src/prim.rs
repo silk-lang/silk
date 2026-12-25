@@ -1403,6 +1403,7 @@ mod silk_prim_impls {
                 #[inline] pub const fn saturating_pow(self, exp: u32) -> Self {
                     match self.checked_pow(exp) { Some(v) => v, None => Self::MAX }
                 }
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
                 #[cfg_attr(silk_rustc, track_caller)]
                 #[inline] pub const fn pow(self, exp: u32) -> Self {
                     if intrinsics::overflow_checks() {
@@ -1906,6 +1907,7 @@ mod silk_prim_impls {
                         None => if self < 0 && exp % 2 == 1 { Self::MIN } else { Self::MAX },
                     }
                 }
+                #[cfg_attr(silk_rustc, rustc_inherit_overflow_checks)]
                 #[cfg_attr(silk_rustc, track_caller)]
                 #[inline] pub const fn pow(self, exp: u32) -> Self {
                     if intrinsics::overflow_checks() {
