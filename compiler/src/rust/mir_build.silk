@@ -101,7 +101,7 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.num { f32ToBits, f64ToBits }
 import std.text as text
-test import rust.options { Edition }
+import rust.options { Edition }
 test import rust.parser { parseSourceString }
 test import rust.typeck { typeckCrate }
 test import std.testing {
@@ -2941,6 +2941,8 @@ owned struct MirBodyBuilder {
   patOrs: Vec<OrBinds>,
   /// Where an arm goes on when its guard fails: another alternative of an or-pattern may match too.
   guardRetry: BasicBlockId,
+  /// The block tails whose temporaries live as long as the variable of a `let`.
+  extendedTails: Vec<ast.ExprId>,
 }
 
 fn buildClosureMirBody(
@@ -3176,6 +3178,7 @@ impl MirBodyBuilder {
       .patBinds = Vec<PatBind>.new(a),
       .patOrs = Vec<OrBinds>.new(a),
       .guardRetry = NO_BB,
+      .extendedTails = Vec<ast.ExprId>.new(a),
     })
   }
 
@@ -4429,7 +4432,7 @@ impl MirBodyBuilder {
     fallbackIdx: u32,
     fallbackTy: TyId,
   ) -> ConstParamSlot {
-    var slot = fallbackIdx
+    var slot = typeck.constInterp.paramSlot(paramDefId, fallbackIdx)
     var pTy = (fallbackTy != NO_TY && fallbackTy != typeck.types.tyError) ? fallbackTy : typeck.types.tyUsize
     if (self.body.defId.isValid()) {
       if let .Some(fsig) = typeck.traitEnv.getFn(self.body.defId) {
@@ -6585,7 +6588,9 @@ impl MirBodyBuilder {
       lTy = safeTy(&typeck.types, typeck.types.node(lTy).inner)
     }
     const rTy = self.exprTy(typeck, fnRes, rhs)
-    if (rTy != NO_TY && typeck.types.node(rTy).kind == TyKind.Ref) {
+    // A reference compared with a raw pointer was coerced to one.
+    const rIsRawPtr = isComparisonBinOp(op) && lTy != NO_TY && typeck.types.node(lTy).kind == TyKind.RawPtr
+    if (rTy != NO_TY && typeck.types.node(rTy).kind == TyKind.Ref && !rIsRawPtr) {
       rOp = try self.derefBinaryOperand(cs, astArena, crateRes, typeck, fnRes, tokens, interner, rhs, rTy, rOp, span)
     }
     const mOp = mapAstBinOp(op)
@@ -7322,15 +7327,29 @@ impl MirBodyBuilder {
       _ = try self.lowerStmt(cs, astArena, crateRes, typeck, fnRes, tokens, interner, ss[si])
     }
 
+    var tailTemps = Vec<ActiveLocal>.new(self._alloc)
     if (!self.terminated) {
       if (tail != ast.NO_ID) {
+        const tailStart = self.activeLocals.len()
         _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, tail, dest, ty)
+        // Before edition 2024 the temporaries of the tail live as long as those around the block, so
+        // the block's locals are dropped first. In every edition those of an extended `let` do.
+        if (!self.terminated && !hasLabel && (typeck.traitEnv.edition != Edition.E2024 || self.isExtendedTail(tail))
+          && self.activeLocals.len() > tailStart) {
+          try tailTemps.pushSlice(self.activeLocals.asSlice()[tailStart..self.activeLocals.len()])
+          self.activeLocals.truncate(tailStart)
+        }
       } else if (!hasLabel || typeck.types.isUnit(ty)) {
         _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
       }
     }
 
     _ = try self.exitScope(blkScope, span)
+    for (var ti: usize = 0; ti < tailTemps.len(); ti++) {
+      var tt = tailTemps.asSlice()[ti]
+      tt.scope = self.curScope
+      try self.activeLocals.push(tt)
+    }
     if (hasLabel) {
       _ = self.loopStack.pop()
       if (!self.terminated) {
@@ -7338,6 +7357,31 @@ impl MirBodyBuilder {
       }
       var sc = self.curScope
       self.switchTo(joinBb, sc)
+    }
+    return .Ok(true)
+  }
+
+  fn isExtendedTail(self: &Self, tail: ast.ExprId) -> bool {
+    const ts = self.extendedTails.asSlice()
+    for (var i: usize = 0; i < ts.len; i++) {
+      if (ts[i] == tail) { return true }
+    }
+    return false
+  }
+
+  /// Records the block tails whose temporaries `let _ = init` keeps alive.
+  fn pushExtendedTails(self: &mut Self, astArena: &ast.AstArena, init: ast.ExprId) -> Result<bool, AllocError> {
+    var cur = init
+    while (cur != ast.NO_ID) {
+      match astArena.exprs.asSlice()[@cast<usize>(cur)].kind {
+        .Paren { inner } => { cur = inner },
+        .AddrOf { expr, .. } => { cur = expr },
+        .Block { tail, .. } => {
+          if (tail != ast.NO_ID) { try self.extendedTails.push(tail) }
+          cur = tail
+        },
+        _ => { cur = ast.NO_ID },
+      }
     }
     return .Ok(true)
   }
@@ -7396,6 +7440,7 @@ impl MirBodyBuilder {
             const started = try self.beginUserLocalStorage(lid, ml, st.span)
             const lTy = self.body.locals.asSlice()[@cast<usize>(ml)].ty
             const extend = isLifetimeExtendedLetInit(astArena, crateRes, pat, init)
+            if (extend) { _ = try self.pushExtendedTails(astArena, init) }
             var initScope = NO_SCOPE
             if (!extend) {
               initScope = try self.enterScope(st.span)
@@ -8872,6 +8917,26 @@ impl MirBodyBuilder {
     return .Ok(true)
   }
 
+  /// Lowers a branch of an `if`, whose temporaries are dropped before the branches join.
+  fn lowerBranchInto(
+    self: &mut Self,
+    cs: &mut MirCrateState,
+    astArena: &ast.AstArena,
+    crateRes: &res.ResMap,
+    typeck: &CrateTypeckResult,
+    fnRes: Option<&FnTypeckResult>,
+    tokens: Option<&token.TokenArena>,
+    interner: Option<&IdentInterner>,
+    expr: ast.ExprId,
+    dest: Place,
+    ty: TyId,
+    span: Span,
+  ) -> Result<bool, AllocError> {
+    const branchScope = try self.enterScope(span)
+    _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, expr, dest, ty)
+    return self.exitScope(branchScope, span)
+  }
+
   fn lowerIfExpr(
     self: &mut Self,
     cs: &mut MirCrateState,
@@ -8908,12 +8973,12 @@ impl MirBodyBuilder {
       self.terminateGoto(elseBb, span)
 
       self.switchTo(thenBb, outerScope)
-      _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty)
+      _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, thenBranch, dest, ty, span)
       self.terminateGoto(joinBb, span)
 
       self.switchTo(elseBb, outerScope)
       if (elseBranch != ast.NO_ID) {
-        _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty)
+        _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
       } else {
         _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
       }
@@ -8942,7 +9007,7 @@ impl MirBodyBuilder {
 
     self.switchTo(elseBb, outerScope)
     if (elseBranch != ast.NO_ID) {
-      _ = try self.lowerExprInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty)
+      _ = try self.lowerBranchInto(cs, astArena, crateRes, typeck, fnRes, tokens, interner, elseBranch, dest, ty, span)
     } else {
       _ = try self.emitAssign(dest, Rvalue.Use(Operand.Constant(MirConst.zeroSized(ty))), span)
     }
