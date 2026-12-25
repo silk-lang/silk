@@ -10,6 +10,7 @@
 import lang.borrow_check.cfg {
   BorrowCfg,
   BorrowCheckResult,
+  BorrowDiagKind,
   BorrowFinding,
   FieldOriginEdge,
   LoanKind,
@@ -795,6 +796,9 @@ owned struct BodyCfgLowerer {
   labels: Vec<LabelTarget>,
   gotos: Vec<GotoSite>,
   synthLocals: Vec<SynthLocalMap>,
+  /// The places of the captures of closure `lambdaIdx`, while its body is checked.
+  captures: Vec<u32>,
+  lambdaIdx: u32,
   pureSigIdx: u32,
 }
 
@@ -930,6 +934,7 @@ fn ownsResult(body: &TypedBody, id: u32) -> bool {
       | ExprKind.AmbientCall
       | ExprKind.EffectRun
       | ExprKind.Try
+      | ExprKind.Match
       | ExprKind.CompoundLit => true,
     ExprKind.Conditional => ownsResult(body, ex.rhs) && ownsResult(body, ex.extra),
     ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
@@ -945,16 +950,49 @@ fn ownsResult(body: &TypedBody, id: u32) -> bool {
   }
 }
 
+fn namesLifetime(types: &TypeArena, ty: TypeId) -> bool {
+  var top = unwrapToRefOrLifetimeApp(types, ty)
+  if (!top.isValid()) return false
+  var node = types.node(top)
+  return node.kind == TypeKind.LifetimeApp || (node.kind == TypeKind.Ref && node.refLifetimeIdx != LIFETIME_ELIDED)
+}
+
+/// Returns `true` if an argument for a closure's parameter of type `ty` may be
+/// borrowed for no longer than the call.
+fn endsWithCall(types: &TypeArena, ty: TypeId) -> bool {
+  return holdsBorrow(types, ty, 0) && !namesLifetime(types, ty) && !typeIsStaticOnlyBorrow(types, ty)
+}
+
+/// Returns `true` if `lam` captured a place that a borrowed argument fits in.
+fn canStoreArgument(types: &TypeArena, lam: &LambdaRecord) -> bool {
+  var room = false
+  var caps = lam.captures.asSlice()
+  for (var i: usize = 0; i < caps.len; i++) {
+    if ((caps[i].isMutated || !effectiveIsCopy(types, caps[i].outerTy, true))
+      && holdsBorrow(types, caps[i].outerTy, 0)) { room = true }
+  }
+  var params = lam.params.asSlice()
+  for (var i: usize = 0; room && i < params.len; i++) {
+    if (endsWithCall(types, params[i].ty)) return true
+  }
+  return false
+}
+
 /// Returns `true` if a callee may hold on to argument `idx` after it returns:
 /// the parameter asks for a `'static` borrow, or another parameter refers to a
 /// place with room for a loan. Generic instances lose their lifetimes and with
 /// them their store edges, so the second case goes by the types alone.
-fn keepsArgument(types: &TypeArena, fnNode: &TypeNode, idx: u32) -> bool {
-  var ps = fnNode.params.asSlice()
+/// A closure can store only an argument whose lifetime its type names, since that
+/// lifetime belongs to the function around it (`checkClosureStores`).
+fn keepsArgument(types: &TypeArena, ps: &[TypeId], idx: u32, isClosure: bool) -> bool {
   if (@cast<usize>(idx) >= ps.len) return false
   if (typeIsStaticOnlyBorrow(types, ps[@cast<usize>(idx)])) return true
-  // A borrowed receiver belongs to its method chain.
-  if (idx == 0 && types.isRef(ps[0])) return false
+  if (isClosure) {
+    if (namesLifetime(types, ps[@cast<usize>(idx)])) return true
+  } else if (idx == 0 && types.isRef(ps[0])) {
+    // A borrowed receiver belongs to its method chain.
+    return false
+  }
   var i: usize = 0
   while (i < ps.len) {
     var p = types.node(stripTypeWrappers(types, ps[i]))
@@ -1150,6 +1188,8 @@ impl BodyCfgLowerer {
       .labels = Vec<LabelTarget>.new(a),
       .gotos = Vec<GotoSite>.new(a),
       .synthLocals = Vec<SynthLocalMap>.new(a),
+      .captures = Vec<u32>.new(a),
+      .lambdaIdx = ~0u32,
       .pureSigIdx = pureSig,
     }
     )
@@ -1319,6 +1359,11 @@ impl BodyCfgLowerer {
     self.cfg.places.asMutSlice()[@cast<usize>(pid)].stmtDeclId = declId
     try self.synthLocals.push(SynthLocalMap { .declId = declId, .placeId = pid })
     return .Ok(pid)
+  }
+
+  fn capturePlace(self: &Self, lambdaIdx: u32, idx: u32) -> u32 {
+    if (lambdaIdx != self.lambdaIdx || @cast<usize>(idx) >= self.captures.len()) return NO_PLACE
+    return self.captures.asSlice()[@cast<usize>(idx)]
   }
 
   fn makeTempPlace(self: &mut Self, canHoldLoan: bool) -> Result<u32, AllocError> {
@@ -1614,6 +1659,7 @@ impl BodyCfgLowerer {
         }
         return .Ok(NO_PLACE)
       },
+      ExprKind.CaptureRef => { return .Ok(self.capturePlace(ex.lhs, ex.rhs)) },
       ExprKind.MemberAccess => {
         return self.lowerPlaceMemberAccessTracked(exprId, body, types, evaluated)
       },
@@ -2412,6 +2458,7 @@ impl BodyCfgLowerer {
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
     var dc = body.typed.getDynCall(ex.lhs)
+    _ = try self.planCallTemporaries(exprId, ex.ty, body, types)
     var argPlaces = Vec<u32>.new(self.alloc)
     var dynEx = body.typed.exprRef(dc.dynExprId)
     var recvLval = try self.lowerPlaceExpr(dc.dynExprId, body, types)
@@ -2574,9 +2621,19 @@ impl BodyCfgLowerer {
           cur = ex.lhs
           borrowed = true
         },
-        ExprKind.Call => {
+        ExprKind.Call
+          | ExprKind.DynCall
+          | ExprKind.ClosureCall
+          | ExprKind.AmbientCall
+          | ExprKind.EffectRun
+          | ExprKind.EffectThunk
+          | ExprKind.EffectComb => {
           if (!mayCarryLoan(types, ex.ty)) return .Ok(true)
           return self.planCallTemporaries(cur, rootTy, body, types)
+        },
+        ExprKind.DynPack => {
+          cur = body.typed.getDynPack(ex.lhs).srcExprId
+          borrowed = false
         },
         ExprKind.CompoundLit => { return self.planInitTemporaries(ex.lhs, rootTy, body, types) },
         _ => { return .Ok(true) },
@@ -2649,8 +2706,8 @@ impl BodyCfgLowerer {
     return .Ok(true)
   }
 
-  // Plans the temporaries borrowed by the arguments of one call. An argument
-  // that the callee can store outside the chain needs a longer lifetime.
+  // Plans the temporaries borrowed by the callee and the arguments of a call of
+  // any kind, or by a lazy effect that the expression runs.
   fn planCallTemporaries(
     self: &mut Self,
     callId: u32,
@@ -2659,26 +2716,100 @@ impl BodyCfgLowerer {
     types: &TypeArena,
   ) -> Result<bool, AllocError> {
     var ex = body.typed.exprRef(callId)
-    var fnTy = stripTypeWrappers(types, body.typed.exprRef(ex.lhs).ty)
-    if (fnTy.isValid() && types.node(fnTy).kind == TypeKind.Pointer) {
-      fnTy = stripTypeWrappers(types, types.node(fnTy).inner)
+    match ex.kind {
+      ExprKind.Call => {
+        _ = try self.planTemporaries(ex.lhs, rootTy, false, body, types)
+        return self.planArguments(body.typed.exprRef(ex.lhs).ty, 0, false, ex.rhs, ex.extra, rootTy, body, types)
+      },
+      ExprKind.DynCall => {
+        const call = body.typed.getDynCall(ex.lhs)
+        _ = try self.planTemporaries(call.dynExprId, rootTy, false, body, types)
+        return self.planArguments(call.fnPtrTy, 1, false, call.argsStart, call.argCount, rootTy, body, types)
+      },
+      ExprKind.ClosureCall => {
+        const call = body.typed.getClosureCall(ex.lhs)
+        _ = try self.planTemporaries(call.closureExprId, rootTy, true, body, types)
+        return self.planArguments(call.logicalFnTy, 0, true, call.argsStart, call.argCount, rootTy, body, types)
+      },
+      ExprKind.AmbientCall => {
+        const call = body.typed.getAmbientCall(ex.lhs)
+        return self.planArguments(call.fnPtrTy, 1, false, call.argsStart, call.argCount, rootTy, body, types)
+      },
+      ExprKind.EffectRun => {
+        const run = body.typed.getEffectRun(ex.lhs)
+        // An error leaves the function past the temporaries.
+        if (run.errTy.isValid() && mayCarryLoan(types, run.errTy)) return .Ok(true)
+        if (run.isDirectCall) return self.planCallTemporaries(run.operandId, rootTy, body, types)
+        return self.planTemporaries(run.operandId, rootTy, false, body, types)
+      },
+      ExprKind.EffectThunk => {
+        const thunk = body.typed.getEffectThunk(ex.lhs)
+        if (thunk.kind != EffectThunkKind.FnCall) return .Ok(true)
+        return self.planArguments(TypeId.invalid(), 0, false, thunk.argsStart, thunk.argCount, rootTy, body, types)
+      },
+      ExprKind.EffectComb => {
+        const comb = body.typed.getEffectComb(ex.lhs)
+        _ = try self.planTemporaries(comb.srcExprId, rootTy, false, body, types)
+        return self.planTemporaries(comb.argExprId, rootTy, false, body, types)
+      },
+      _ => { return .Ok(true) },
     }
-    if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function) return .Ok(true)
-    var node = types.node(fnTy)
-    if (node.borrowSig.storeEdgeCount != 0) return .Ok(true)
-    // The callee can be a function a temporary holds.
-    _ = try self.planTemporaries(ex.lhs, rootTy, false, body, types)
+  }
+
+  // Plans the temporaries borrowed by `count` arguments of a function of type
+  // `calleeTy`, whose first `skip` parameters are not among them. An argument
+  // that the callee can store outside the chain needs a longer lifetime. With
+  // no `calleeTy` the types of the arguments stand for the parameters.
+  fn planArguments(
+    self: &mut Self,
+    calleeTy: TypeId,
+    skip: u32,
+    isClosure: bool,
+    start: u32,
+    count: u32,
+    rootTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
     var args = body.typed.callArgs.asSlice()
-    var i: u32 = 0
-    while (i < ex.extra) {
-      var argId = args[@cast<usize>(ex.rhs + i)]
-      var kind = body.typed.exprRef(argId).kind
-      if ((kind == ExprKind.UnaryOp || kind == ExprKind.Call || kind == ExprKind.Cast
-        || kind == ExprKind.MemberAccess || kind == ExprKind.Subscript || kind == ExprKind.SliceRange
-        || kind == ExprKind.SlicePack || kind == ExprKind.CompoundLit) && !keepsArgument(types, node, i)) {
-        _ = try self.planTemporaries(argId, rootTy, false, body, types)
+    var own = Vec<TypeId>.new(self.alloc)
+    var params: &[TypeId] = own.asSlice()
+    if (calleeTy.isValid()) {
+      var fnTy = stripTypeWrappers(types, calleeTy)
+      if (fnTy.isValid() && types.node(fnTy).kind == TypeKind.Pointer) {
+        fnTy = stripTypeWrappers(types, types.node(fnTy).inner)
       }
-      i = i + 1
+      if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function) return .Ok(true)
+      if (types.node(fnTy).borrowSig.storeEdgeCount != 0) return .Ok(true)
+      params = types.node(fnTy).params.asSlice()
+    } else {
+      for (var i: u32 = 0; i < count; i++) {
+        try own.push(body.typed.exprRef(args[@cast<usize>(start + i)]).ty)
+      }
+      params = own.asSlice()
+    }
+    for (var i: u32 = 0; i < count; i++) {
+      var argId = args[@cast<usize>(start + i)]
+      match body.typed.exprRef(argId).kind {
+        ExprKind.UnaryOp
+          | ExprKind.Call
+          | ExprKind.DynCall
+          | ExprKind.ClosureCall
+          | ExprKind.AmbientCall
+          | ExprKind.EffectRun
+          | ExprKind.DynPack
+          | ExprKind.Cast
+          | ExprKind.MemberAccess
+          | ExprKind.Subscript
+          | ExprKind.SliceRange
+          | ExprKind.SlicePack
+          | ExprKind.CompoundLit => {
+          if (!keepsArgument(types, params, i + skip, isClosure)) {
+            _ = try self.planTemporaries(argId, rootTy, false, body, types)
+          }
+        },
+        _ => {},
+      }
     }
     return .Ok(true)
   }
@@ -2817,6 +2948,7 @@ impl BodyCfgLowerer {
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
     var cc = body.typed.getClosureCall(ex.lhs)
+    _ = try self.planCallTemporaries(exprId, ex.ty, body, types)
     var clTy = body.typed.exprs.asSlice()[@cast<usize>(cc.closureExprId)].ty
     var isMutCl = !effectiveIsCopy(types, clTy, true)
     var argPlaces = Vec<u32>.new(self.alloc)
@@ -3016,6 +3148,7 @@ impl BodyCfgLowerer {
   ) -> Result<u32, AllocError> {
     var ex = body.typed.exprRef(exprId)
     var er = body.typed.getEffectRun(ex.lhs)
+    _ = try self.planCallTemporaries(exprId, ex.ty, body, types)
     var argPlaces = Vec<u32>.new(self.alloc)
     if (er.isDirectCall) {
       var callee = body.typed.exprRef(body.typed.exprRef(er.operandId).lhs)
@@ -3154,7 +3287,7 @@ impl BodyCfgLowerer {
       }
       var armRes: u32 = NO_PLACE
       if (arm.hasBlockBody) {
-        armRes = try self.lowerStmtExprNode(arm.bodyId, body, types)
+        armRes = try self.lowerStmtExprNode(arm.bodyId, !types.isVoid(ex.ty), body, types)
       } else {
         armRes = try self.lowerReborrowOrExpr(arm.bodyId, ex.ty, body, types)
       }
@@ -3258,8 +3391,9 @@ impl BodyCfgLowerer {
     body: &TypedBody,
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
-    var lhs = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
-    var ac = body.typed.getAmbientCall(lhs)
+    var ex = body.typed.exprRef(exprId)
+    var ac = body.typed.getAmbientCall(ex.lhs)
+    _ = try self.planCallTemporaries(exprId, ex.ty, body, types)
     var callArgs = body.typed.callArgs.asSlice()
     var ai: u32 = 0
     while (ai < ac.argCount) {
@@ -3333,6 +3467,14 @@ impl BodyCfgLowerer {
       ExprKind.DeclRef => {
         return self.lowerExprDeclRef(exprId, body, types)
       },
+      ExprKind.CaptureRef => {
+        var ex = body.typed.exprRef(exprId)
+        var place = self.capturePlace(ex.lhs, ex.rhs)
+        if (place != NO_PLACE) {
+          _ = try self.cfg.emitRead(self.curBlock, place, ex.span)
+        }
+        return .Ok(place)
+      },
       ExprKind.MemberAccess => {
         return self.lowerExprMemberAccess(exprId, false, body, types)
       },
@@ -3403,8 +3545,8 @@ impl BodyCfgLowerer {
         return self.lowerExprCompoundLit(exprId, body, types)
       },
       ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
-        var rootNode = body.typed.exprs.asSlice()[@cast<usize>(exprId)].lhs
-        return self.lowerStmtExprNode(rootNode, body, types)
+        var block = body.typed.exprRef(exprId)
+        return self.lowerStmtExprNode(block.lhs, !types.isVoid(block.ty), body, types)
       },
       ExprKind.DropInPlace => {
         return self.lowerExprDropInPlace(exprId, body, types)
@@ -3433,9 +3575,43 @@ impl BodyCfgLowerer {
   // ===============================================================================================
   // 6. StmtExprNode Lowering (Per-Kind Helpers for Lean Direct `-O0` Stack Frames)
   // ===============================================================================================
+  // Lowers an expression whose value nobody uses, inside a block that is an expression.
+  fn lowerDiscarded(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<u32, AllocError> {
+    if (exprId == NO_EXPR || self.terminated) return .Ok(NO_PLACE)
+    _ = try self.planDiscarded(exprId, body, types)
+    const place = try self.lowerExpr(exprId, body, types)
+    var root = exprId
+    while (body.typed.exprRef(root).kind == ExprKind.MemberAccess && !body.typed.exprRef(root).isArrow) {
+      root = body.typed.exprRef(root).lhs
+    }
+    if (types.hasDrop(body.typed.exprRef(exprId).ty) && ownsResult(body, root)) {
+      _ = try self.cfg.recordTempDrop(NO_STMT, exprId)
+    }
+    return .Ok(place)
+  }
+
+  // The value is discarded, so a loan it carries ends with the statement.
+  fn planDiscarded(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    var valueId = exprId
+    while (body.typed.exprRef(valueId).kind == ExprKind.Cast) valueId = body.typed.exprRef(valueId).lhs
+    if (!mayCarryLoan(types, body.typed.exprRef(valueId).ty)) return .Ok(true)
+    return self.planTemporaries(valueId, types.voidType(), false, body, types)
+  }
+
   fn lowerStmtExprBlock(
     self: &mut Self,
     nodeId: u32,
+    isValue: bool,
     body: &TypedBody,
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
@@ -3447,6 +3623,7 @@ impl BodyCfgLowerer {
     while (ci < nd.childrenLen) {
       lastRes = try self.lowerStmtExprNode(
         children[@cast<usize>(nd.childrenStart + ci)],
+        isValue && ci + 1 == nd.childrenLen,
         body,
         types
       )
@@ -3511,14 +3688,14 @@ impl BodyCfgLowerer {
     _ = try self.cfg.addEdge(condBlk, (elseBlk != NO_BLOCK) ? elseBlk : mergeBlk)
     self.curBlock = thenBlk
     self.terminated = false
-    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, types)
     if (!self.terminated) {
       _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
     }
     if (elseBlk != NO_BLOCK) {
       self.curBlock = elseBlk
       self.terminated = false
-      _ = try self.lowerStmtExprNode(nd.auxNode, body, types)
+      _ = try self.lowerStmtExprNode(nd.auxNode, false, body, types)
       if (!self.terminated) {
         _ = try self.cfg.addEdge(self.curBlock, mergeBlk)
       }
@@ -3555,7 +3732,7 @@ impl BodyCfgLowerer {
     )
     self.curBlock = bodyBlk
     self.terminated = false
-    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, types)
     if (!self.terminated) {
       _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
     }
@@ -3585,7 +3762,7 @@ impl BodyCfgLowerer {
     )
     self.curBlock = bodyBlk
     self.terminated = false
-    _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+    _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, types)
     if (!self.terminated) {
       _ = try self.cfg.addEdge(self.curBlock, condBlk)
     }
@@ -3611,9 +3788,9 @@ impl BodyCfgLowerer {
     var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
     _ = try self.pushScope()
     if (nd.auxNode != NO_EXPR) {
-      _ = try self.lowerStmtExprNode(nd.auxNode, body, types)
+      _ = try self.lowerStmtExprNode(nd.auxNode, false, body, types)
     } else if (nd.expr2Id != NO_EXPR) {
-      _ = try self.lowerExpr(nd.expr2Id, body, types)
+      _ = try self.lowerDiscarded(nd.expr2Id, body, types)
     }
     if (!self.terminated) {
       var hdrBlk = try self.cfg.newBlock()
@@ -3639,7 +3816,7 @@ impl BodyCfgLowerer {
       )
       self.curBlock = bodyBlk
       self.terminated = false
-      _ = try self.lowerStmtExprNode(nd.bodyNode, body, types)
+      _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, types)
       if (!self.terminated) {
         _ = try self.cfg.addEdge(self.curBlock, stepBlk)
       }
@@ -3647,7 +3824,7 @@ impl BodyCfgLowerer {
       self.curBlock = stepBlk
       self.terminated = false
       if (nd.expr3Id != NO_EXPR) {
-        _ = try self.lowerExpr(nd.expr3Id, body, types)
+        _ = try self.lowerDiscarded(nd.expr3Id, body, types)
       }
       if (!self.terminated) {
         _ = try self.cfg.addEdge(self.curBlock, hdrBlk)
@@ -3678,6 +3855,7 @@ impl BodyCfgLowerer {
         retSlot = rt
       }
       _ = try self.emitUnwindToDepth(0, nd.span)
+      _ = try self.readCaptures(nd.span)
       _ = try self.cfg.emitReturn(self.curBlock, retSlot, nd.span)
       self.terminated = true
     }
@@ -3717,9 +3895,11 @@ impl BodyCfgLowerer {
   }
 
   /// Lowers one `StmtExprNode` inside a GNU statement expression / `unsafe { ... }` / `match` block arm.
+  // `isValue` says that the block's value is used, not discarded.
   fn lowerStmtExprNode(
     self: &mut Self,
     nodeId: u32,
+    isValue: bool,
     body: &TypedBody,
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
@@ -3729,9 +3909,10 @@ impl BodyCfgLowerer {
     var nd = &body.typed.stmtExprNodes.asSlice()[@cast<usize>(nodeId)]
     match nd.kind {
       StmtExprNodeKind.Block => {
-        return self.lowerStmtExprBlock(nodeId, body, types)
+        return self.lowerStmtExprBlock(nodeId, isValue, body, types)
       },
       StmtExprNodeKind.Expr => {
+        if (!isValue) return self.lowerDiscarded(nd.exprId, body, types)
         return self.lowerExpr(nd.exprId, body, types)
       },
       StmtExprNodeKind.LocalDecl => {
@@ -3762,6 +3943,113 @@ impl BodyCfgLowerer {
         return .Ok(NO_PLACE)
       },
     }
+  }
+
+  // Lowers the body of a closure or an `effect` block into the current block.
+  fn lowerClosureBody(
+    self: &mut Self,
+    isBlock: bool,
+    nodeId: u32,
+    exprId: u32,
+    isValue: bool,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    if (isBlock) {
+      _ = try self.lowerStmtExprNode(nodeId, isValue, body, types)
+    } else if (isValue) {
+      _ = try self.lowerExpr(exprId, body, types)
+    } else {
+      _ = try self.lowerDiscarded(exprId, body, types)
+    }
+    return .Ok(true)
+  }
+
+  // Checks that the closure does not leave a borrowed argument in a captured
+  // variable. The caller may end the argument right after the call: it is a
+  // local here that dies before the captures are read once more.
+  fn checkClosureStores(
+    self: &mut Self,
+    lam: &LambdaRecord,
+    body: &TypedBody,
+    types: &TypeArena,
+    findings: &mut Vec<BorrowFinding>,
+  ) -> Result<bool, AllocError> {
+    var caps = lam.captures.asSlice()
+    for (var i: usize = 0; i < caps.len; i++) {
+      var place = try self.cfg.addLocalEx(false, true, false, false, true, structFieldCount(types, caps[i].outerTy))
+      _ = try self.cfg.emitInit(self.curBlock, place, lam.span)
+      try self.captures.push(place)
+    }
+    // A captured reference stores into the place it refers to, which follows the captures.
+    for (var i: usize = 0; i < caps.len; i++) {
+      if (!isCheckedMutRefLike(types, caps[i].outerTy)) continue
+      var place = try self.cfg.addLocal(false, true, false, true, 0)
+      _ = try self.cfg.emitInit(self.curBlock, place, lam.span)
+      _ = try self.cfg.emitBorrow(self.curBlock, self.captures.asSlice()[i], place, LoanKind.Mut, lam.span)
+      try self.captures.push(place)
+    }
+    self.lambdaIdx = lam.idx
+    _ = try self.pushScope()
+    var firstArg = @cast<u32>(self.cfg.places.len())
+    var params = lam.params.asSlice()
+    for (var i: usize = 0; i < params.len; i++) {
+      if (!endsWithCall(types, params[i].ty)) continue
+      var arg = try self.cfg.addLocal(false, true, false, false, 0)
+      _ = try self.cfg.emitInit(self.curBlock, arg, params[i].span)
+      try self.scopeLocals.push(arg)
+    }
+    var endArg = @cast<u32>(self.cfg.places.len())
+    var arg = firstArg
+    for (var i: usize = 0; i < params.len; i++) {
+      if (!endsWithCall(types, params[i].ty)) continue
+      var place = try self.resolveLocalPlace(params[i].declId, params[i].ty, body, types)
+      var kind = isCheckedMutRefLike(types, params[i].ty) ? LoanKind.Mut : LoanKind.Shared
+      _ = try self.cfg.emitBorrow(self.curBlock, place, arg, kind, params[i].span)
+      arg = arg + 1
+    }
+    _ = try self.lowerClosureBody(lam.hasBlockBody, lam.bodyStmtNode, lam.bodyExprId, !types.isVoid(lam.retTy), body, types)
+    if (!self.terminated) {
+      _ = try self.popScope(lam.span)
+      _ = try self.readCaptures(lam.span)
+      self.cfg.markExit(self.curBlock)
+    }
+    var res = try solveBorrowCfgWithTiming(self.alloc, &mut self.cfg, false)
+    var found = res.findings.asSlice()
+    for (var i: usize = 0; i < found.len; i++) {
+      if (found[i].kind != BorrowDiagKind.DropWhileBorrowed) continue
+      if (found[i].placeId < firstArg || found[i].placeId >= endArg) continue
+      var finding = found[i]
+      finding.span = finding.borrowSpan
+      finding.borrowSpan = Span.empty()
+      finding.laterUseSpan = Span.empty()
+      try findings.push(finding)
+      break
+    }
+    return .Ok(true)
+  }
+
+  fn readCaptures(self: &mut Self, span: Span) -> Result<bool, AllocError> {
+    var places = self.captures.asSlice()
+    for (var i: usize = 0; i < places.len; i++) {
+      _ = try self.cfg.emitRead(self.curBlock, places[i], span)
+    }
+    return .Ok(true)
+  }
+
+  // A lowerer for the closures of `body`. The index of a local is its place.
+  fn makeClosure(a: AllocRef, body: &TypedBody, strictUnsafe: bool) -> Result<BodyCfgLowerer, AllocError> {
+    var lowerer = try BodyCfgLowerer.make(a, strictUnsafe)
+    for (var i: usize = 0; i < body.localDecls.len(); i++) {
+      _ = try lowerer.cfg.addLocal(false, true, false, false, 0)
+    }
+    return .Ok(lowerer)
+  }
+
+  fn startClosure(self: &mut Self) -> Result<bool, AllocError> {
+    self.curBlock = try self.cfg.newBlock()
+    self.terminated = false
+    return .Ok(true)
   }
 
   // ===============================================================================================
@@ -3820,12 +4108,7 @@ impl BodyCfgLowerer {
   ) -> Result<bool, AllocError> {
     var exprId = body.stmts.asSlice()[@cast<usize>(stmtId)].exprId
     if (exprId != NO_EXPR) {
-      // The value is discarded, so a loan it carries ends with the statement.
-      var valueId = exprId
-      while (body.typed.exprRef(valueId).kind == ExprKind.Cast) valueId = body.typed.exprRef(valueId).lhs
-      if (mayCarryLoan(types, body.typed.exprRef(valueId).ty)) {
-        _ = try self.planTemporaries(valueId, types.voidType(), false, body, types)
-      }
+      _ = try self.planDiscarded(exprId, body, types)
       _ = try self.lowerExpr(exprId, body, types)
       var ex = body.typed.exprRef(exprId)
       if (
@@ -4304,6 +4587,40 @@ pub fn buildCfgFromTypedBody(
   return .Ok(outCfg)
 }
 
+/// Adds the temporaries in the bodies of closures and `effect` blocks to the
+/// drop plan. Of the borrow rules these bodies are held to `checkClosureStores`.
+fn checkClosureBodies(
+  a: AllocRef,
+  body: &TypedBody,
+  types: &TypeArena,
+  strictUnsafe: bool,
+  res: &mut BorrowCheckResult,
+) -> Result<bool, AllocError> {
+  var lambdas = body.typed.lambdas.asSlice()
+  var thunks = body.typed.effectThunks.asSlice()
+  if (lambdas.len + thunks.len == 0) return .Ok(true)
+  var lowerer = try BodyCfgLowerer.makeClosure(a, body, strictUnsafe)
+  for (var i: usize = 0; i < lambdas.len; i++) {
+    var lam = &lambdas[i]
+    _ = try lowerer.startClosure()
+    _ = try lowerer.lowerClosureBody(lam.hasBlockBody, lam.bodyStmtNode, lam.bodyExprId, !types.isVoid(lam.retTy), body, types)
+    if (strictUnsafe && canStoreArgument(types, lam)) {
+      var checker = try BodyCfgLowerer.makeClosure(a, body, strictUnsafe)
+      _ = try checker.checkClosureStores(lam, body, types, &mut res.findings)
+    }
+  }
+  for (var i: usize = 0; i < thunks.len; i++) {
+    var thunk = &thunks[i]
+    if (thunk.kind != EffectThunkKind.Block) continue
+    _ = try lowerer.startClosure()
+    _ = try lowerer.lowerClosureBody(thunk.hasBlockBody, thunk.bodyStmtNode, thunk.bodyExprId, !types.isVoid(thunk.resTy), body, types)
+  }
+  var temps = lowerer.cfg.tempDropExprs.asSlice()
+  for (var i: usize = 0; i < temps.len; i++) { try res.dropPlan.tempDropExprs.push(temps[i]) }
+  if (temps.len > 0) { res.dropPlan.hasAnyDrops = true }
+  return .Ok(true)
+}
+
 /// Runs the full Fast Bitset NLL Borrow Checker on one `TypedBody` (with O(1) trivial-function skip
 /// and `traceEnabled`-gated nanosecond `Instant` instrumentation — zero timing syscalls when
 /// `--trace` is off!).
@@ -4340,6 +4657,7 @@ pub fn checkTypedBody(
   }
   var cfg = try buildCfgFromTypedBody(a, body, unitDecls, types, strictUnsafe)
   var res = try solveBorrowCfgWithTiming(a, &mut cfg, false)
+  _ = try checkClosureBodies(a, body, types, strictUnsafe, &mut res)
   if (traceEnabled) {
     var t1 = Instant.now()
     res.elapsedNs = elapsedNs(&t0, &t1)
