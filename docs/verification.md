@@ -129,14 +129,14 @@ read.silk:4:21: error: this index is out of bounds
 
 `requires { data.len >= 2 && at <= data.len - 2 }` cannot wrap and is proved. To check a function that has nothing to promise, give it `ensures { true }`.
 
-**Code that no contract reaches is not checked.** A `main` without a contract can break the `requires` of a function it calls, and nothing is reported. The same goes for an `invariant` in a function that no contract reaches.
+**Code that no contract reaches is not checked.** A `main` without a contract can break the `requires` of a function it calls, and nothing is reported. The same goes for an `invariant` in a function that no contract reaches, and for code there that does not even compile. An ordinary build finds that.
 
 ## Outcomes
 
 | Outcome | Meaning |
 | --- | --- |
 | `proved` | Kept by every call that satisfies the `requires` |
-| `partial` | Kept by every call that returns. A loop has no `decreases`, or a function calls itself |
+| `partial` | Kept by every call that returns. A loop has no `decreases`, or a function can call itself, directly or through others |
 | `conditional` | Proved, but from another contract that is not proved. The message names it |
 | `unknown` | Not decided. The message says why |
 | `failed` | Broken. The inputs in the message were run through the function to confirm it |
@@ -145,7 +145,7 @@ read.silk:4:21: error: this index is out of bounds
 | Exit status | Meaning |
 | --- | --- |
 | 0 | Every contract is `proved` or `partial`, or there is none |
-| 1 | A contract is `failed`, or the program does not compile |
+| 1 | A contract is `failed`, or code that a contract needs does not compile |
 | 2 | The command line is wrong |
 | 3 | Something is `conditional`, `unknown` or `not checked`, or no contract matches the filter |
 
@@ -167,6 +167,7 @@ These are not modeled. A contract that depends on one is `unknown`:
 - the values of floats
 - products and quotients of integers wider than 128 bits, and SIMD vectors
 - what a mutable global holds, which can be any value on entry
+- addresses of 32 bits: for such a target most contracts about references and slices are `unknown`
 
 A plain `enum`, one without payloads, may hold any value of its integer type. A contract about its number can fail with a value that has no name.
 
@@ -202,6 +203,8 @@ calls.silk:10:3: error: cannot show that this `ensures` holds: too little is kno
 `ensures { result == x + 1 }` on `next` proves both. For the same reason a new contract on a helper can turn a proved caller into an unknown one.
 
 A run covers the contracts of the project. Contracts of the standard library that these proofs rely on are proved too, and counted separately. The rest of the library is left out. To verify a library module itself, name its file.
+
+The project is what its targets import. A module with contracts that only a `test import` reaches is named in a note and not checked, unless you name its file.
 
 ### Generic functions
 
@@ -266,7 +269,7 @@ source.silk:18:1: error: `source.readTwice` relies on the contract of `source.So
 2 contracts: 1 conditional, 1 failed (1.8 ms)
 ```
 
-If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported.
+The default methods of an ambient interface have to keep its contracts as well. If no type of the program implements the method, its contract is `not checked` and its users are `conditional`. An implementation can have a contract of its own for direct calls. If its `requires` asks for more than the interface does, that is not reported.
 
 ## Help a proof
 
@@ -304,7 +307,7 @@ If no type of the program implements the method, its contract is `not checked` a
 | `--no-cache` | Prove everything again |
 | `-j <n>` | Limit parallel work |
 
-`--root`, `--stdlib`, `--cfg` and `--cache-dir` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. A proof holds for one target platform, because the size and layout of types depend on it. In a project, `--target <name>` selects a target from `tasks.silk`, and its `targetTriple` applies. A single file is always verified for the host.
+`--root`, `--stdlib`, `--cfg` and `--cache-dir` work as for a build, and `-m <member>` selects a [workspace](workspaces.md) member. A proof holds for one target platform, because the size and layout of types depend on it. In a project, `--target <name>` selects a target from `tasks.silk`, and its `targetTriple` applies. With a file, `--target <triple>` names the platform. Without it that is the host.
 
 The budget counts work, not time, so a slow machine decides the same contracts as a fast one.
 
@@ -313,7 +316,7 @@ The budget counts work, not time, so a slow machine decides the same contracts a
 Proofs are kept in the [compiler cache](workspaces.md#cache-locations).
 
 - When no file changed, the last report is printed again. The summary says "no change".
-- After an edit, a contract is proved again only if something its proof can see has changed. Comments, moved lines and renamed locals change nothing.
+- After an edit, a contract is proved again only if code or data that it can reach has changed. That includes the bodies of functions with contracts of their own, because a proof looks up what they write and whether they can call back. Comments, moved lines and renamed locals change nothing.
 - Only `proved` and `partial` are kept. Everything else is tried again, so messages always point at the current source.
 
 ```console
@@ -321,8 +324,7 @@ $ silk verify --timings calls.silk
 0.0 ms  cached  proved  `calls.next`
 0.0 ms  cached  proved  `calls.twice`
 0.3 ms  discover
-0.0 ms  interfaces
-0.9 ms  lower
+0.9 ms  load
 0.0 ms  prove
 1 of 1 modules parsed, 4 functions lowered
 2 contracts: 2 proved (1.4 ms)
