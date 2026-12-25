@@ -2362,6 +2362,31 @@ impl str {
         str_trim_start_matches(self, pat)
     }
 
+    #[deprecated(since = "1.33.0", note = "superseded by `trim_start`", suggestion = "trim_start")]
+    #[inline]
+    pub fn trim_left(&self) -> &str {
+        self.trim_start()
+    }
+
+    #[deprecated(since = "1.33.0", note = "superseded by `trim_end`", suggestion = "trim_end")]
+    #[inline]
+    pub fn trim_right(&self) -> &str {
+        self.trim_end()
+    }
+
+    #[deprecated(since = "1.33.0", note = "superseded by `trim_start_matches`", suggestion = "trim_start_matches")]
+    pub fn trim_left_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str {
+        self.trim_start_matches(pat)
+    }
+
+    #[deprecated(since = "1.33.0", note = "superseded by `trim_end_matches`", suggestion = "trim_end_matches")]
+    pub fn trim_right_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str
+    where
+        P::Searcher: ReverseSearcher<'a>,
+    {
+        self.trim_end_matches(pat)
+    }
+
     #[inline]
     pub fn trim_end_matches<'a, P: Pattern<'a>>(&'a self, pat: P) -> &'a str
     where
@@ -2427,6 +2452,18 @@ impl str {
     #[inline]
     pub fn split_ascii_whitespace(&self) -> SplitAsciiWhitespace<'_> {
         str_split_ascii_whitespace(self)
+    }
+
+    #[inline]
+    pub fn make_ascii_uppercase(&mut self) {
+        // SAFETY: changing the case of ASCII letters leaves the text valid UTF-8.
+        unsafe { self.as_bytes_mut().make_ascii_uppercase() }
+    }
+
+    #[inline]
+    pub fn make_ascii_lowercase(&mut self) {
+        // SAFETY: as above.
+        unsafe { self.as_bytes_mut().make_ascii_lowercase() }
     }
 
     #[inline]

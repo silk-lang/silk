@@ -7,9 +7,16 @@ use core::ops::{BitAnd, BitOr, BitXor, RangeBounds, Sub};
 
 use super::map::{self, BTreeMap};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BTreeSet<T> {
     map: BTreeMap<T, ()>,
+}
+
+impl<T> Default for BTreeSet<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> BTreeSet<T> {

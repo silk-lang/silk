@@ -936,3 +936,10 @@ impl<P: AsRef<Path>> Extend<P> for PathBuf {
         }
     }
 }
+
+impl Clone for Box<Path> {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.to_path_buf().into_boxed_path()
+    }
+}

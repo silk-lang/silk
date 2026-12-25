@@ -10,6 +10,7 @@ use core::ptr::{self, NonNull};
 use core::slice::SliceIndex;
 
 use crate::alloc::handle_alloc_error;
+use crate::borrow::Cow;
 use crate::boxed::Box;
 use crate::collections::TryReserveError;
 use crate::raw_vec::RawVec;
@@ -659,61 +660,32 @@ impl<T: fmt::Debug> fmt::Debug for Vec<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self[..] == other[..]
-    }
+macro_rules! impl_slice_eq {
+    ([$($param:tt)*] $lhs:ty, $rhs:ty $(where $ty:ty: $bound:path)?) => {
+        impl<T, U, $($param)*> PartialEq<$rhs> for $lhs
+        where
+            T: PartialEq<U>,
+            $($ty: $bound)?
+        {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                self[..] == other[..]
+            }
+        }
+    };
 }
-
-impl<T: PartialEq> PartialEq<[T]> for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &[T]) -> bool {
-        &self[..] == other
-    }
-}
-
-impl<T: PartialEq> PartialEq<&[T]> for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &&[T]) -> bool {
-        &self[..] == *other
-    }
-}
-
-impl<T: PartialEq> PartialEq<&mut [T]> for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &&mut [T]) -> bool {
-        &self[..] == &**other
-    }
-}
-
-impl<T: PartialEq> PartialEq<Vec<T>> for &[T] {
-    #[inline]
-    fn eq(&self, other: &Vec<T>) -> bool {
-        *self == &other[..]
-    }
-}
-
-impl<T: PartialEq> PartialEq<Vec<T>> for [T] {
-    #[inline]
-    fn eq(&self, other: &Vec<T>) -> bool {
-        self == &other[..]
-    }
-}
-
-impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &[T; N]) -> bool {
-        &self[..] == &other[..]
-    }
-}
-
-impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for Vec<T> {
-    #[inline]
-    fn eq(&self, other: &&[T; N]) -> bool {
-        &self[..] == &other[..]
-    }
-}
+impl_slice_eq! { [] Vec<T>, Vec<U> }
+impl_slice_eq! { [] Vec<T>, [U] }
+impl_slice_eq! { [] Vec<T>, &[U] }
+impl_slice_eq! { [] Vec<T>, &mut [U] }
+impl_slice_eq! { [] [T], Vec<U> }
+impl_slice_eq! { [] &[T], Vec<U> }
+impl_slice_eq! { [] &mut [T], Vec<U> }
+impl_slice_eq! { [const N: usize] Vec<T>, [U; N] }
+impl_slice_eq! { [const N: usize] Vec<T>, &[U; N] }
+impl_slice_eq! { [] Cow<'_, [T]>, Vec<U> where T: Clone }
+impl_slice_eq! { [] Cow<'_, [T]>, &[U] where T: Clone }
+impl_slice_eq! { [] Cow<'_, [T]>, &mut [U] where T: Clone }
 
 impl<T: Eq> Eq for Vec<T> {}
 
