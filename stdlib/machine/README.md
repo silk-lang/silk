@@ -36,7 +36,7 @@ const CHECKOUT = machine.define<State, Event, Order, Task>({
 
 fn main() -> i32 {
   var system = SystemAllocator.new()
-  var order = CHECKOUT.start(AllocRef.from(&mut system), {})
+  var order = CHECKOUT.start(system.allocRef(), {})
   if (order.can(.Checkout)) return 1
   order.send(.Add(40))
   order.send(.Checkout)
