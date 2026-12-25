@@ -1,8 +1,10 @@
 //! Utilities related to FFI bindings (`c_void`, C integer types, `CStr`).
 
 pub mod c_str;
+mod va_list;
 
 pub use c_str::{CStr, FromBytesUntilNulError, FromBytesWithNulError};
+pub use va_list::VaList;
 
 use crate::clone::Clone;
 use crate::fmt;

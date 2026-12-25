@@ -16,6 +16,8 @@ extern "rust-intrinsic" {
     pub fn inline_asm<const N: usize, S>(text: &'static str, slots: *mut u128, values: [i128; N], symbols: S);
     /// The body of a naked function.
     pub fn naked_asm<const N: usize, S>(text: &'static str, values: [i128; N], symbols: S) -> !;
+    /// The variable arguments of the function that calls it, with the lifetime of a local of that function.
+    pub fn va_start<'f>(frame: &'f ()) -> crate::ffi::VaList<'f>;
     pub fn caller_location() -> &'static crate::panic::Location<'static>;
 
     pub fn size_of<T>() -> usize;
