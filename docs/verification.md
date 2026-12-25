@@ -19,7 +19,7 @@ fn midpoint(a: u32, b: u32) -> u32
 
 ```console
 $ silk verify mid.silk
-mid.silk:9:3: error: this `ensures` does not hold
+mid.silk:9:13: error: this `ensures` does not hold
   in the contract of `mid.midpoint`
   with a = 1, b = 4294967295
 2 contracts: 1 proved, 1 failed (1.5 ms)
@@ -39,7 +39,7 @@ In a project, run `silk verify` without a file. The examples below print paths a
 | `invariant { condition }` | `while`, `while let`, `for` | Holds before the first turn and after every turn |
 | `decreases { integer }` | `while`, `while let`, `for` | Gets smaller on every turn, so the loop ends. It is compared as an unsigned number, so it cannot step below zero |
 
-Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
+Clauses follow the header. There can be several of a kind, but only one `decreases` for a loop. Each holds one expression: a `bool`, or an integer for `decreases`. The sides of an `&&` are proved one after the other, and a message points at the one that fails. A loop with clauses needs braces around its body. The words are not reserved, so existing names such as `result` or `invariant` still work. Only a parameter of a function with a contract cannot be called `result`.
 
 ### Results and old values
 
@@ -215,6 +215,7 @@ fn twice(x: u32) -> u32
 $ silk verify calls.silk
 calls.silk:12:15: error: cannot show that this call keeps the `requires` of `calls.next`: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
   in the contract of `calls.twice`
+calls.silk:2:3: note: this is what the call has to keep
 calls.silk:10:3: error: cannot show that this `ensures` holds: too little is known of what `calls.next` gives back or writes; say it in an `ensures`
   in the contract of `calls.twice`
 2 contracts: 1 proved, 1 unknown (1.8 ms)
