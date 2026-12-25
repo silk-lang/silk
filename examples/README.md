@@ -134,10 +134,10 @@ Multi-module showcase of Silk's unified Effect-style fibers, explicit `Io` servi
 ./build/release/silk --root examples/fibers_and_io --backend=llvm -O2 --cfg allocChecks -o /tmp/silk-fio-chk examples/fibers_and_io/main.silk && /tmp/silk-fio-chk
 ```
 
-### 13. [`c_interop/`](c_interop/main.silk) (`mylib.h`, `mylib.c`, `main.silk`) (`import c`, `export fn`, `--emit-header`, `std.io`, `std.log`)
+### 13. [`c_interop/`](c_interop/main.silk) (`mylib.h`, `mylib.c`, `main.silk`) (`import c`, `unsafe export fn`, `--emit-header`, `std.io`, `std.log`)
 Preprocessor-free bidirectional C ↔ Silk interop built directly in one command (mixed `.silk` + `.c` compilation):
 - Cached namespaced C header import (`import c "mylib.h" as clib;`) bringing C structs (`clib.Vec2`), constant macros (`clib.MYLIB_BIAS`), and `unsafe`-gated C functions (`clib.vec2_dot`, `clib.call_silk_hook`) into Silk with zero `#include` directives
-- Silk-to-C callback export (`pub export fn silk_double(x: i32) -> i32`) called directly from `mylib.c` (`call_silk_hook`), plus `--emit-header` generation of a C header for exported Silk symbols
+- Silk-to-C callback export (`pub unsafe export fn silk_double(x: i32) -> i32`) called directly from `mylib.c` (`call_silk_hook`), plus `--emit-header` generation of a C header for exported Silk symbols
 - Structured logging via `std.log` (`StderrLogger` + `log.infoWith`) and zero-allocation formatted stdout via `std.io.StackBufWriter` + `std.fmt.writeTemplate`
 
 ```sh
