@@ -1,0 +1,560 @@
+//! What a function does with the addresses that it gets: whether one may be left somewhere after the call or come back
+//! from it, and which words behind an argument it may write.
+//!
+//! The memory model forgets whatever a called function may have changed, and then an address found there can be any that
+//! the function could find. Two references that were apart before the call would have to be compared by numbers that
+//! nobody knows. Most functions leave the addresses that they get alone, and this says so for those where it is plain to
+//! see. `Flow` asks for less in one way: it is about every bit that lets an address be computed. This is only about
+//! addresses that are moved in one piece, as references are, but it goes on where a function writes behind an address
+//! that it found, or calls code that is not known.
+//!
+//! What it finds behind an argument is told apart by how far it went: a struct that holds an exclusive reference to
+//! another one is common, and that one is only found by the function if it goes no further.
+//!
+//! Such code keeps nothing that it was lent, as docs/verification.md says. The contract of an interface method promises
+//! the same, which `Executor.checkKeeping` asks of each method that implements it. The address behind an address counts as
+//! kept whenever that cannot be excluded.
+import backend.ssa_function { BlockExit, Cast, Instruction, Kind, Operation, SsaFunction, none }
+import lang.verify.program { NONE }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// In the list of the callees of a function: the function itself, `memcpy` or `memmove`, and `memset`.
+pub const ITSELF: u32 = NONE - 1
+pub const COPIES: u32 = NONE - 2
+pub const FILLS: u32 = NONE - 3
+
+const ALL: u64 = ~0u64
+const ANYWHERE: u64 = ~0u64
+const MOST_ARGUMENTS: usize = 64
+// The arguments whose words are told apart. For the others, a write is one to all words.
+const TRACKED: usize = 8
+// Slots keep what is in each of their first words. The last one stands for the rest.
+const SLOT_WORDS: u64 = 24
+const FARTHEST: u32 = 64
+const MOST_PASSES: u32 = 40
+
+/// What a function may do with its arguments. Each number has a bit for every argument.
+pub struct Kept {
+  /// The address itself is left in memory, or in what the function gives back, or it can be told from that.
+  left: u64,
+  given: u64,
+  // The same for the addresses that are next to each other behind it, and for all that are found further on.
+  leftFirst: u64,
+  givenFirst: u64,
+  leftBehind: u64,
+  givenBehind: u64,
+  // Something is written behind such an address.
+  writtenFirst: u64,
+  writtenBehind: u64,
+  // What it gives back is no address when its type is a number.
+  isPlain: bool,
+  // The words behind the first arguments that are written. The last bit stands for all far ones.
+  words: [8]u64,
+}
+
+// The last bit stands for all words that are far out.
+fn bitOfWord(word: u64) -> u64 { return 1u64 << (word < 63 ? word : 63) }
+fn has(mask: u64, index: usize) -> bool { return index >= MOST_ARGUMENTS || ((mask >> index) & 1) != 0 }
+
+impl Kept {
+  /// What is said of code that is not looked at. If it `isLent`, it keeps no address, but it may give back any. That
+  /// it does not hide one in a number is part of the trust in such code.
+  pub fn anything(isLent: bool) -> Kept {
+    const left: u64 = isLent ? 0 : ALL
+    return Kept {
+      .left = left, .given = ALL, .leftFirst = left, .givenFirst = ALL, .leftBehind = left, .givenBehind = ALL,
+      .writtenFirst = ALL, .writtenBehind = ALL, .isPlain = isLent,
+      .words = { ALL, ALL, ALL, ALL, ALL, ALL, ALL, ALL },
+    }
+  }
+
+  /// What is said of an interface method with a contract: see `Executor.checkKeeping`.
+  pub fn promised() -> Kept {
+    var all = Self.anything(false)
+    all.left = 0
+    return all
+  }
+
+  /// Whether the address in argument `index` may be found anywhere after the call: in what it gave back, or only elsewhere
+  /// if it `mayGive` it.
+  pub fn keeps(self: &Self, index: usize, mayGive: bool) -> bool { return has(mayGive ? self.left : self.left | self.given, index) }
+
+  /// The same for the addresses that are next to each other behind it.
+  pub fn keepsFirst(self: &Self, index: usize) -> bool { return has(self.leftFirst | self.givenFirst, index) }
+
+  /// Whether the function may write anything behind these.
+  pub fn writesFirst(self: &Self, index: usize) -> bool { return has(self.writtenFirst, index) }
+
+  /// Whether the function may write anything by way of the address in argument `index` alone.
+  pub fn writesAny(self: &Self, index: usize) -> bool { return index >= TRACKED || self.words[index] != 0 }
+
+  /// The same for anything after the first `size` bytes.
+  pub fn writesPast(self: &Self, index: usize, size: u64) -> bool {
+    const words = (size + 7) / 8
+    return index >= TRACKED || words > 63 || (self.words[index] >> words) != 0
+  }
+
+  /// Whether the function may write any of the 8 bytes at `offset` behind argument `index`, by way of that argument.
+  pub fn writes(self: &Self, index: usize, offset: u64) -> bool {
+    if (index >= TRACKED || offset % 8 != 0) { return true }
+    return (self.words[index] & bitOfWord(offset / 8)) != 0
+  }
+}
+
+// What a value may be: an address in one of the arguments `own`, `by` bytes past it when that is known, one that was
+// found next to it behind the arguments `first`, or one from further on behind the arguments `behind`. `tells` and
+// `tellsFirst` are for numbers that were made of the first two.
+struct Trace {
+  own: u64,
+  first: u64,
+  behind: u64,
+  tells: u64,
+  tellsFirst: u64,
+  by: u64,
+}
+
+const NOTHING: Trace = Trace { .own = 0, .first = 0, .behind = 0, .tells = 0, .tellsFirst = 0, .by = 0 }
+
+fn both(x: &Trace, y: &Trace) -> Trace {
+  const by: u64 = x.own == 0 ? y.by : y.own == 0 || x.by == y.by ? x.by : ANYWHERE
+  return Trace {
+    .own = x.own | y.own, .first = x.first | y.first, .behind = x.behind | y.behind, .tells = x.tells | y.tells,
+    .tellsFirst = x.tellsFirst | y.tellsFirst, .by = by,
+  }
+}
+
+// What is found behind `x`.
+fn behindOf(x: &Trace) -> Trace {
+  return Trace {
+    .own = 0, .first = x.own, .behind = x.first | x.behind, .tells = 0, .tellsFirst = 0, .by = 0
+  }
+}
+
+// What a number that was made of the addresses `x` tells.
+fn toldOf(x: &Trace) -> Trace {
+  return Trace {
+    .own = 0, .first = 0, .behind = 0, .tells = x.own | x.tells, .tellsFirst = x.first | x.tellsFirst, .by = 0
+  }
+}
+
+struct Spot { slot: u32, offset: u64 }
+
+/// Follows the arguments through one function.
+pub owned struct Keeper<'a> {
+  f: &'a SsaFunction,
+  traces: Vec<Trace>,
+  // The words of all slots, and where those of each start.
+  words: Vec<Trace>,
+  starts: Vec<u32>,
+  // Whether the address of a slot is anywhere but in the instructions that use it, and what is in all such slots.
+  isShared: Vec<bool>,
+  pool: Trace,
+  out: Kept,
+  isChanged: bool,
+}
+
+impl<'a> Keeper<'a> {
+  pub fn new(a: AllocRef, f: &'a SsaFunction) -> Result<Keeper<'a>, AllocError> {
+    var traces = Vec<Trace>.new(a)
+    try traces.pushRepeated(NOTHING, f.valueCount())
+    var starts = Vec<u32>.new(a)
+    var count = 0usize
+    for (var s = 0usize; s < f.slotCount(); s++) {
+      try starts.push(@cast<u32>(count))
+      const words = f.slot(s).size / 8 + 1
+      count += words < SLOT_WORDS ? words : SLOT_WORDS
+    }
+    try starts.push(@cast<u32>(count))
+    var words = Vec<Trace>.new(a)
+    try words.pushRepeated(NOTHING, count)
+    var isShared = Vec<bool>.new(a)
+    try isShared.pushRepeated(false, f.slotCount())
+    const arguments = f.arguments.asSlice()
+    for (var i = 0usize; i < arguments.len && i < MOST_ARGUMENTS; i++) {
+      if (f.isReturnAddress(arguments[i]) || f.kindOf(arguments[i]).storeSize() < 8) { continue }
+      traces.asMutSlice()[arguments[i]] = Trace { .own = 1u64 << i, .first = 0, .behind = 0, .tells = 0, .tellsFirst = 0, .by = 0 }
+    }
+    return .Ok(Keeper {
+      .f = f, .traces = traces, .words = words, .starts = starts, .isShared = isShared, .pool = NOTHING,
+      .out = Kept {
+        .left = 0, .given = 0, .leftFirst = 0, .givenFirst = 0, .leftBehind = 0, .givenBehind = 0, .writtenFirst = 0,
+        .writtenBehind = 0, .isPlain = false,
+        .words = { 0, 0, 0, 0, 0, 0, 0, 0 },
+      },
+      .isChanged = false,
+    })
+  }
+
+  /// What the function does. `callees` says it of its calls, one after the other in the order of the blocks and their
+  /// instructions: `NONE` for one that never comes back or does nothing, else a place in `known`, or `ITSELF`.
+  pub fn run(self: &mut Self, callees: &[u32], known: &[Kept]) -> Kept {
+    const f = self.f
+    if (f.arguments.len() > MOST_ARGUMENTS) { return Kept.anything(false) }
+    self.isChanged = true
+    for (var round = 0u32; self.isChanged; round++) {
+      if (round == MOST_PASSES) { return Kept.anything(false) }
+      self.isChanged = false
+      var call = 0usize
+      for (var b = 0usize; b < f.blockCount(); b++) {
+        const block = f.block(b)
+        const instructions = block.instructions.asSlice()
+        for (var i = 0usize; i < instructions.len; i++) {
+          const instruction = f.instructionRef(instructions[i])
+          if (instruction.removed) { continue }
+          const isCall = match instruction.operation { .Call { .. } => true, .CallIndirect { .. } => true, _ => false }
+          if (isCall) {
+            const callee = callees[call]
+            call++
+            if (callee == NONE) { continue }
+            if (callee == COPIES || callee == FILLS) {
+              self.move (instruction, callee == COPIES)
+              continue
+            }
+            const does: Kept = callee == ITSELF ? self.closed() : known[callee]
+            self.call(instruction, &does)
+          } else if (!self.step(instruction)) {
+            return Kept.anything(false)
+          }
+        }
+        match block.exit {
+          .Jump | .Trap | .Unreachable => {},
+          // Where it goes can be seen from outside.
+          .Branch | .Switch => {
+            const told = toldOf(self.traces.at(block.value))
+            self.giveBack(&told)
+          },
+          .Return => {
+            const values: [4]u64 = { block.value, block.secondValue, block.thirdValue, block.fourthValue }
+            for (var i = 0usize; i < 4 && values[i] != none(); i++) {
+              self.share(values[i])
+              const trace = *self.traces.at(values[i])
+              self.giveBack(&trace)
+            }
+          },
+          _ => { return Kept.anything(false) },
+        }
+        const edges = block.edges.asSlice()
+        for (var e = 0usize; e < edges.len; e++) {
+          const arguments = edges[e].arguments.asSlice()
+          const parameters = f.block(edges[e].block).parameters.asSlice()
+          for (var i = 0usize; i < arguments.len && i < parameters.len; i++) {
+            self.share(arguments[i])
+            const trace = *self.traces.at(arguments[i])
+            self.mark(parameters[i], &trace)
+          }
+        }
+      }
+    }
+    return self.closed()
+  }
+
+  // Whatever is left somewhere can be found there again, and given back or written to.
+  fn closed(self: &Self) -> Kept {
+    var all = self.out
+    all.given |= all.left
+    all.givenFirst |= all.leftFirst
+    all.givenBehind |= all.leftBehind
+    all.writtenFirst |= all.leftFirst
+    all.writtenBehind |= all.leftBehind
+    for (var i = 0usize; i < TRACKED; i++) { if (has(all.left, i)) { all.words[i] = ALL } }
+    return all
+  }
+
+  // Each of these makes something grow.
+  fn grown(self: &mut Self, before: u64, more: u64) -> u64 {
+    if ((before | more) != before) { self.isChanged = true }
+    return before | more
+  }
+  fn joined(self: &mut Self, before: Trace, more: &Trace) -> Trace {
+    const all = both(&before, more)
+    const isSame = all.own == before.own && all.first == before.first && all.behind == before.behind && all.tells == before.tells
+      && all.tellsFirst == before.tellsFirst && all.by == before.by
+    if (!isSame) { self.isChanged = true }
+    return all
+  }
+  fn mark(self: &mut Self, value: u64, trace: &Trace) {
+    const before = *self.traces.at(value)
+    const all = self.joined(before, trace)
+    self.traces.asMutSlice()[value] = all
+  }
+  fn leave(self: &mut Self, trace: &Trace) {
+    const known = self.out
+    const left = self.grown(known.left, trace.own | trace.tells)
+    self.out.left = left
+    const first = self.grown(known.leftFirst, trace.first | trace.tellsFirst)
+    self.out.leftFirst = first
+    const behind = self.grown(known.leftBehind, trace.behind)
+    self.out.leftBehind = behind
+  }
+  fn giveBack(self: &mut Self, trace: &Trace) {
+    const known = self.out
+    const given = self.grown(known.given, trace.own | trace.tells)
+    self.out.given = given
+    const first = self.grown(known.givenFirst, trace.first | trace.tellsFirst)
+    self.out.givenFirst = first
+    const behind = self.grown(known.givenBehind, trace.behind)
+    self.out.givenBehind = behind
+  }
+
+  // Notes a write of `size` bytes at `offset` past `to`, or of any when `size` is 0.
+  fn write(self: &mut Self, to: &Trace, offset: u64, size: u64) {
+    const known = self.out
+    const next = self.grown(known.writtenFirst, to.first)
+    self.out.writtenFirst = next
+    const behind = self.grown(known.writtenBehind, to.behind)
+    self.out.writtenBehind = behind
+    if (to.own == 0) { return }
+    var words = ALL
+    const first = to.by + offset
+    if (to.by != ANYWHERE && size != 0 && size <= SLOT_WORDS * 8 && first < 1u64 << 32) {
+      words = 0
+      for (var w = first / 8; w <= (first + size - 1) / 8; w++) { words |= bitOfWord(w) }
+    }
+    self.writeWords(to.own, words)
+  }
+  fn writeWords(self: &mut Self, arguments: u64, words: u64) {
+    for (var i = 0usize; i < TRACKED; i++) {
+      if (!has(arguments, i)) { continue }
+      const before = self.out.words[i]
+      const all = self.grown(before, words)
+      self.out.words[i] = all
+    }
+  }
+
+  // The slot that the address `value` is in, or `NONE`.
+  fn spotOf(self: &Self, value: u64) -> Spot {
+    const f = self.f
+    var offset = 0u64
+    var at = value
+    for (var steps = 0u32; steps < FARTHEST && f.valueRef(at).definition == .InstResult; steps++) {
+      const maker = f.instructionRef(f.valueRef(at).owner)
+      match maker.operation {
+        .SlotAddress { slot } => { return Spot { .slot = @cast<u32>(slot), .offset = offset } },
+        .Offset { offset: more } => { offset = offset == ANYWHERE ? ANYWHERE : offset + more },
+        .Index { .. } => { offset = ANYWHERE },
+        _ => { break },
+      }
+      at = f.operandsOfInst(maker)[0]
+    }
+    return Spot { .slot = NONE, .offset = 0 }
+  }
+
+  // The words of `size` bytes at `offset` past `spot`, or of the whole slot when either is not known.
+  fn wordsAt(self: &Self, spot: Spot, offset: u64, size: u64) -> [2]u32 {
+    const first = *self.starts.at(spot.slot)
+    const last = *self.starts.at(spot.slot + 1) - 1
+    if (spot.offset == ANYWHERE || size == 0) { return { first, last } }
+    const from = (spot.offset + offset) / 8
+    const to = (spot.offset + offset + size - 1) / 8
+    const least: u32 = from < last - first ? first + @cast<u32>(from) : last
+    const most: u32 = to < last - first ? first + @cast<u32>(to) : last
+    return { least, most }
+  }
+  fn contentAt(self: &Self, spot: Spot, offset: u64, size: u64) -> Trace {
+    const words = self.wordsAt(spot, offset, size)
+    var all = NOTHING
+    for (var w = words[0]; w <= words[1]; w++) { all = both(&all, self.words.at(w)) }
+    return all
+  }
+
+  // Notes that the address `value`, if it is one of a slot, goes where it is not followed.
+  fn share(self: &mut Self, value: u64) {
+    const spot = self.spotOf(value)
+    if (spot.slot == NONE || *self.isShared.at(spot.slot)) { return }
+    self.isShared.asMutSlice()[spot.slot] = true
+    self.isChanged = true
+    const inside = self.contentAt(spot, 0, 0)
+    const pool = self.joined(self.pool, &inside)
+    self.pool = pool
+  }
+
+  // Puts `trace` into `size` bytes at `offset` past `to`, or into any number of them when `size` is 0.
+  fn put(self: &mut Self, to: u64, offset: u64, size: u64, trace: &Trace) {
+    const spot = self.spotOf(to)
+    if (spot.slot != NONE) {
+      const words = self.wordsAt(spot, offset, size)
+      for (var w = words[0]; w <= words[1]; w++) {
+        const before = *self.words.at(w)
+        const all = self.joined(before, trace)
+        self.words.asMutSlice()[w] = all
+      }
+      if (*self.isShared.at(spot.slot)) {
+        const pool = self.joined(self.pool, trace)
+        self.pool = pool
+      }
+      return
+    }
+    if (self.isResult(to)) {
+      self.giveBack(trace)
+      return
+    }
+    self.leave(trace)
+    const place = *self.traces.at(to)
+    self.write(&place, offset, size)
+  }
+
+  // Whether `value` is an address where the caller wants the result.
+  fn isResult(self: &Self, value: u64) -> bool {
+    const f = self.f
+    var at = value
+    for (var steps = 0u32; steps < FARTHEST; steps++) {
+      if (f.valueRef(at).definition == .Argument) { return f.isReturnAddress(at) }
+      if (f.valueRef(at).definition != .InstResult) { return false }
+      const maker = f.instructionRef(f.valueRef(at).owner)
+      const isMoved = match maker.operation { .Offset { .. } => true, .Index { .. } => true, _ => false }
+      if (!isMoved) { return false }
+      at = f.operandsOfInst(maker)[0]
+    }
+    return false
+  }
+
+  // What `size` bytes at `offset` past the address `from` may be.
+  fn found(self: &Self, from: u64, offset: u64, size: u64) -> Trace {
+    const spot = self.spotOf(from)
+    if (spot.slot != NONE) { return self.contentAt(spot, offset, size) }
+    return both(&behindOf(self.traces.at(from)), &self.pool)
+  }
+
+  fn copy(self: &mut Self, to: u64, from: u64, size: u64) {
+    const isShort = size != 0 && size <= SLOT_WORDS * 8 && size % 8 == 0
+    if (!isShort) {
+      const all = self.found(from, 0, size)
+      self.put(to, 0, size, &all)
+      return
+    }
+    for (var o = 0u64; o < size; o += 8) {
+      const word = self.found(from, o, 8)
+      self.put(to, o, 8, &word)
+    }
+  }
+
+  fn give(self: &mut Self, instruction: &Instruction, trace: &Trace) {
+    for (var i = 0usize; i < instruction.resultCount(); i++) { self.mark(instruction.result + i, trace) }
+  }
+
+  // Follows one instruction. False when it is one that is not known.
+  fn step(self: &mut Self, instruction: &Instruction) -> bool {
+    const operands = self.f.operandsOfInst(instruction)
+    match instruction.operation {
+      .SlotAddress { .. } | .SlotStart { .. } | .SlotEnd { .. } | .Fence => {},
+      .Compare { .. } => {
+        // Whether it is null says nothing about where it is. Most numbers behind an address are only that.
+        var told = NOTHING
+        for (var i = 0usize; i < 2; i++) {
+          var trace = *self.traces.at(operands[i])
+          if (self.f.kindOf(operands[i]).form != .Address) { trace.first = 0 }
+          const more = toldOf(&trace)
+          if (!self.isNull(operands[1 - i])) { told = both(&told, &more) }
+        }
+        self.give(instruction, &told)
+      },
+      .Load { offset, .. } => {
+        const size = instruction.kind.storeSize()
+        const found = self.found(operands[0], offset, size)
+        // What is behind an address is mostly a number, and one that is so small is taken for one.
+        const isNumber = size < 8 && found.own == 0
+        self.give(instruction, isNumber ? &NOTHING : &found)
+      },
+      .Store { offset, .. } => {
+        self.share(operands[0])
+        const trace = *self.traces.at(operands[0])
+        self.put(operands[1], offset, self.f.kindOf(operands[0]).storeSize(), &trace)
+      },
+      .Offset { offset } => {
+        var trace = *self.traces.at(operands[0])
+        if (trace.by != ANYWHERE) { trace.by += offset }
+        self.give(instruction, &trace)
+      },
+      .Cast { .. } => {
+        self.share(operands[0])
+        var trace = *self.traces.at(operands[0])
+        if (self.f.kindOf(operands[0]).form == .Address && instruction.kind.form != .Address) {
+          const told = toldOf(&trace)
+          trace = both(&trace, &told)
+        }
+        self.give(instruction, &trace)
+      },
+      .CopyBytes { size, .. } => { if (size != 0) { self.copy(operands[0], operands[1], size) } },
+      .CopyCounted | .CopyLong => { self.copy(operands[0], operands[1], 0) },
+      .Fill { size, .. } => { if (size != 0) { self.put(operands[0], 0, size, &NOTHING) } },
+      .FillCounted => { self.put(operands[0], 0, 0, &NOTHING) },
+      _ => {
+        if (instruction.operation.hasSideEffects()) { return false }
+        const isIndex = match instruction.operation { .Index { .. } => true, _ => false }
+        var all = NOTHING
+        for (var i = 0usize; i < operands.len; i++) {
+          if (!isIndex || i != 0) { self.share(operands[i]) }
+          all = both(&all, self.traces.at(operands[i]))
+        }
+        if (all.own != 0) { all.by = ANYWHERE }
+        self.give(instruction, &all)
+      },
+    }
+    return true
+  }
+
+  fn isNull(self: &Self, value: u64) -> bool {
+    if (self.f.valueRef(value).definition != .Const) { return false }
+    const constant = self.f.constantRef(value)
+    return constant.form == .Bits && constant.low == 0 && constant.high == 0
+  }
+
+  // A call that copies or fills bytes.
+  fn move (self: &mut Self, instruction: &Instruction, isCopy: bool) {
+    const operands = self.f.operandsOfInst(instruction)
+    if (operands.len != 3) { return }
+    if (isCopy) { self.copy(operands[0], operands[1], 0) } else { self.put(operands[0], 0, 0, &NOTHING) }
+    self.share(operands[0])
+    const to = *self.traces.at(operands[0])
+    self.give(instruction, &to)
+  }
+
+  fn call(self: &mut Self, instruction: &Instruction, does: &Kept) {
+    const f = self.f
+    const operands = f.operandsOfInst(instruction)
+    const isIndirect = match instruction.operation { .CallIndirect { .. } => true, _ => false }
+    const first: usize = isIndirect ? 1 : 0
+    const abi: usize = match instruction.operation {
+      .Call { abi, .. } => abi,
+      .CallIndirect { abi, .. } => abi,
+      _ => ~0usize,
+    }
+    const hasPlace = abi != ~0usize && f.callParameterAbisOf(abi).len != 0 && f.callParameterAbisOf(abi)[0].sret
+    var result = NOTHING
+    for (var i = first; i < operands.len; i++) {
+      const index = i - first
+      const own = *self.traces.at(operands[i])
+      const spot = self.spotOf(operands[i])
+      // What is right behind it, and further on.
+      const near: Trace = spot.slot == NONE ? both(&self.pool, &behindOf(&own)) : self.contentAt(spot, 0, 0)
+      const far = both(&self.pool, &both(&behindOf(&near), &behindOf(&self.pool)))
+      if (index == 0 && hasPlace) { continue }
+      if (has(does.left | does.given, index)) { self.share(operands[i]) }
+      if (has(does.left, index)) { self.leave(&own) }
+      if (has(does.leftFirst, index)) { self.leave(&near) }
+      if (has(does.leftBehind, index)) { self.leave(&far) }
+      if (has(does.given, index)) { result = both(&result, &own) }
+      if (has(does.givenFirst, index)) { result = both(&result, &near) }
+      if (has(does.givenBehind, index)) { result = both(&result, &far) }
+      if (has(does.writtenFirst, index)) { self.write(&near, 0, 0) }
+      if (has(does.writtenBehind, index)) { self.write(&far, 0, 0) }
+      const words: u64 = index < TRACKED ? does.words[index] : ALL
+      if (words == 0) { continue }
+      const known = self.out
+      const next = self.grown(known.writtenFirst, own.first)
+      self.out.writtenFirst = next
+      const written = self.grown(known.writtenBehind, own.behind)
+      self.out.writtenBehind = written
+      // The last bit stands for all far words, so it stays where it is.
+      const by = own.by / 8
+      const isPlain = own.by != ANYWHERE && own.by % 8 == 0 && by < 63
+      const moved: u64 = by == 0 ? words : (words << by) | (words >> (64 - by) != 0 ? 1u64 << 63 : 0u64)
+      self.writeWords(own.own, isPlain ? moved : ALL)
+    }
+    if (result.own != 0) { result.by = ANYWHERE }
+    if (!does.isPlain || instruction.kind.form == .Address) { self.give(instruction, &result) }
+    if (hasPlace && operands.len > first) { self.put(operands[first], 0, 0, &result) }
+  }
+}
