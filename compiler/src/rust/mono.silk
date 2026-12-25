@@ -3,7 +3,7 @@
 import rust.ast as ast
 import rust.const_eval as ce
 import rust.diag { DiagBag, DiagCode }
-import rust.layout { AdtKind, AdtRegistry, LayoutEngine }
+import rust.layout { AdtKind, AdtRegistry, LayoutEngine, LayoutError, LayoutId }
 import rust.metadata as meta
 import rust.metadata { CrateMetadata, DefKind }
 import rust.mir {
@@ -70,6 +70,7 @@ import rust.types {
   ExistentialPredKind,
   GenericArg,
   GenericArgKind,
+  InferTyKind,
   GenericArgs,
   Mutability,
   NO_CRATE,
@@ -1636,6 +1637,163 @@ pub fn instantiateErasedArgs(
     _ = &old
   }
   return .Ok(res)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Layouts of Instantiated Types
+// -------------------------------------------------------------------------------------------------
+/// Whether `ty` is laid out as `()`: an error type, or a type variable nothing constrains.
+pub fn isIgnorableZstTy(types: &TypeArena, ty: TyId) -> bool {
+  if (ty == NO_TY) { return true }
+  const tn = types.node(ty)
+  if (tn.kind == TyKind.Error) { return true }
+  if (tn.kind == TyKind.Infer && tn.inferKind == InferTyKind.TyVar) { return true }
+  return false
+}
+
+const MAX_LAYOUT_DEPTH: u32 = 128u32
+
+fn orAllocFailed<T>(r: Result<T, AllocError>) -> Result<T, LayoutError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(LayoutError.AllocFailed),
+  }
+}
+
+fn normFieldTy(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  declTy: TyId,
+  args: GenericArgs,
+) -> Result<TyId, LayoutError> {
+  const t = try orAllocFailed(instantiateErasedTy(a, types, traitEnv, traitSolver, declTy, NO_TY, args))
+  return .Ok(isIgnorableZstTy(types, t) ? types.tyUnit : t)
+}
+
+/// The layout of `ty`. The engine only substitutes the declared field types of an ADT; this
+/// normalizes the ones that name projections before it asks the engine again.
+pub fn ensureLayout(
+  a: AllocRef,
+  types: &mut TypeArena,
+  traitEnv: &TraitEnv,
+  traitSolver: &mut TraitSolver,
+  layouts: &mut LayoutEngine,
+  adts: &AdtRegistry,
+  ty: TyId,
+  depth: u32,
+) -> Result<LayoutId, LayoutError> {
+  if (ty == NO_TY) {
+    return .Err(LayoutError.InvalidType)
+  }
+  if (depth > MAX_LAYOUT_DEPTH) {
+    return .Err(LayoutError.CycleDetected)
+  }
+  match layouts.layoutOf(types, adts, ty) {
+    .Ok(l) => { return .Ok(l) },
+    .Err(e) => {
+      if (e != LayoutError.InvalidType) {
+        return .Err(e)
+      }
+    },
+  }
+
+  const tn = *types.node(ty)
+  var parts = Vec<TyId>.new(a)
+  match tn.kind {
+    TyKind.Tuple => {
+      _ = try orAllocFailed(parts.pushSlice(types.tyListSlice(tn.tyList)))
+    },
+    TyKind.Array | TyKind.Slice => {
+      _ = try orAllocFailed(parts.push(tn.inner))
+    },
+    TyKind.Closure => {
+      const ga = types.genericArgsSlice(tn.args)
+      for (var ci: usize = 2usize; ci < closureCapturesEnd(ga); ci++) {
+        if (ga[ci].kind == GenericArgKind.TypeArg && ga[ci].ty != NO_TY) {
+          _ = try orAllocFailed(parts.push(ga[ci].ty))
+        }
+      }
+    },
+    TyKind.Adt | TyKind.Coroutine => {
+      const active = layouts.normalizing.asSlice()
+      for (var i: usize = 0; i < active.len; i++) {
+        if (active[i] == ty) { return .Err(LayoutError.CycleDetected) }
+      }
+      const def = match adts.get(tn.defId) {
+        .Some(d) => d,
+        .None => { return .Err(LayoutError.UnknownAdt) },
+      }
+      var fieldArgs = tn.args
+      if (tn.kind == TyKind.Coroutine) {
+        // The registered fields use the generics of the enclosing item: the arguments after the
+        // output and the upvar tuple.
+        fieldArgs = GenericArgs.empty()
+        const ga = try orAllocFailed(Vec<GenericArg>.fromSlice(a, types.genericArgsSlice(tn.args)))
+        if (ga.len() > 2usize) {
+          fieldArgs = try orAllocFailed(types.internGenericArgs(ga.asSlice()[2usize..ga.len()]))
+        }
+      }
+      const vs = def.variants.asSlice()
+      for (var vi: usize = 0; vi < vs.len; vi++) {
+        const fs = vs[vi].fields.asSlice()
+        for (var fi: usize = 0; fi < fs.len; fi++) {
+          const ft = try normFieldTy(a, types, traitEnv, traitSolver, fs[fi].ty, fieldArgs)
+          _ = try orAllocFailed(parts.push(ft))
+        }
+      }
+      var old = try orAllocFailed(layouts.normFields.insert(ty, try orAllocFailed(Vec<TyId>.fromSlice(a, parts.asSlice()))))
+      _ = &old
+      _ = try orAllocFailed(layouts.normalizing.push(ty))
+      var res = Option<LayoutError>.None
+      for (var i: usize = 0; i < parts.len(); i++) {
+        const r = ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+        if let .Err(e) = r {
+          res = .Some(e)
+          break
+        }
+      }
+      _ = layouts.normalizing.pop()
+      if let .Some(e) = res { return .Err(e) }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    TyKind.Ref | TyKind.RawPtr => {
+      if (isIgnorableZstTy(types, tn.inner)) {
+        const unitPtrTy = (tn.kind == TyKind.Ref)
+        ? try orAllocFailed(types.mkRef(tn.region, types.tyUnit, tn.mutability))
+        : try orAllocFailed(types.mkRawPtr(types.tyUnit, tn.mutability))
+        const uLid = try layouts.layoutOf(types, adts, unitPtrTy)
+        _ = try orAllocFailed(layouts.cache.insert(ty, uLid))
+        return .Ok(uLid)
+      }
+      // Only the unsized tail of the pointee decides the layout of a pointer.
+      var tail = tn.inner
+      for (var d: u32 = 0u32; d < MAX_LAYOUT_DEPTH && tail != NO_TY; d++) {
+        const n = *types.node(tail)
+        if (n.kind == TyKind.Tuple && n.tyList.len > 0u32) {
+          tail = types.tyListSlice(n.tyList)[@cast<usize>(n.tyList.len) - 1usize]
+          continue
+        }
+        if (n.kind != TyKind.Adt) { break }
+        const def = match adts.get(n.defId) {
+          .Some(dd) => dd,
+          .None => { break },
+        }
+        if (def.kind != AdtKind.Struct || def.variants.isEmpty() || def.variants.asSlice()[0].fields.isEmpty()) { break }
+        const fs = def.variants.asSlice()[0].fields.asSlice()
+        const next = try normFieldTy(a, types, traitEnv, traitSolver, fs[fs.len - 1usize].ty, n.args)
+        _ = try orAllocFailed(layouts.normTails.insert(tail, next))
+        tail = next
+      }
+      return layouts.layoutOf(types, adts, ty)
+    },
+    _ => { return .Err(LayoutError.InvalidType) },
+  }
+  for (var i: usize = 0; i < parts.len(); i++) {
+    _ = try ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, parts.asSlice()[i], depth + 1u32)
+  }
+  return layouts.layoutOf(types, adts, ty)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -3710,7 +3868,7 @@ fn enqueueVtable(
   }
 
   const vtLayoutId = try traitEnv.computeVtableLayout(types, layouts, traitDefId, traitArgs)
-  const lid = match layouts.layoutOf(types, adts, concreteTy) {
+  const lid = match ensureLayout(a, types, traitEnv, traitSolver, layouts, adts, concreteTy, 0u32) {
     .Ok(l) => l,
     .Err(_) => 0u32,
   }
