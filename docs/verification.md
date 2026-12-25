@@ -108,7 +108,7 @@ while let .Some(item) = queue.pop()
 }
 ```
 
-Braces in the condition of a `while let` with clauses, such as those of a struct literal, need parentheses around them. Only `match`, `if` and `unsafe` do without.
+Braces in the condition of a `while let` with clauses, such as those of a struct literal, need parentheses around them. Those of `match` and `unsafe` do not.
 
 ### What an expression can use
 
