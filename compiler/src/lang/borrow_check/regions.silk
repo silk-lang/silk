@@ -1468,7 +1468,7 @@ impl<'x, 'a> Solver<'x, 'a> {
       const v = self.r.views.asSlice()[root]
       for (var k: u32 = 0; k < v.len; k++) {
         const region = self.r.at(v, k) & ~EXCLUSIVE
-        if (self.live.asSlice()[region] && self.classOf.asSlice()[region] == c) { own++ }
+        if (region != UNKNOWN && self.live.asSlice()[region] && self.classOf.asSlice()[region] == c) { own++ }
       }
       if (own < self.liveCount.asSlice()[c]) { return true }
     }
@@ -2019,6 +2019,253 @@ impl<'x, 'a> Solver<'x, 'a> {
   }
 }
 
+// =================================================================================================
+// Bodies without a finding
+// =================================================================================================
+/// Where a loan can be live: from the operation `from` to `last`, which are in one block, with the first use
+/// at `first`. Any place in the body counts if `last` is `~0`.
+struct Extent { from: u32, first: u32, last: u32 }
+
+/// What an operation does with a place that a loan can forbid.
+struct Access { place: u32, isRead: bool }
+
+fn accessOf(cfg: &BorrowCfg, op: &BorrowOp) -> Access {
+  match op.kind {
+    BorrowOpKind.Read | BorrowOpKind.BorrowShared => { return { op.srcPlace, true } },
+    BorrowOpKind.Write | BorrowOpKind.StoreOutParam => { return { op.dstPlace, false } },
+    BorrowOpKind.Move => {
+      return {
+        op.srcPlace, op.srcPlace != NO_PLACE && cfg.places.asSlice()[op.srcPlace].isCopy
+      }
+    },
+    BorrowOpKind.BorrowMut | BorrowOpKind.BorrowTwoPhase | BorrowOpKind.StorageDead => { return { op.srcPlace, false } },
+    BorrowOpKind.ReborrowShared => { return { cfg.loans.asSlice()[op.loanId].place, true } },
+    BorrowOpKind.ReborrowMut => { return { cfg.loans.asSlice()[op.loanId].place, false } },
+    _ => { return { NO_PLACE, true } },
+  }
+}
+
+/// Looks at where each loan can get to at all, whatever the order of the operations. Most bodies need no more.
+owned struct Survey<'x, 'a> {
+  alloc: AllocRef,
+  r: &'x Regions<'a>,
+  classOf: &'x [u32],
+  /// By class, its lifetime plus one.
+  lifetime: &'x [u32],
+  /// By class, its first and last use.
+  first: Vec<u32>,
+  last: Vec<u32>,
+  /// The bounds of a class form a list.
+  boundOf: Vec<u32>,
+  nextBound: Vec<u32>,
+  hasSinks: bool,
+  /// The flows out of the class `c` are those from `outAt[c]` to `outAt[c + 1]`.
+  outAt: Vec<u32>,
+  outs: Vec<u32>,
+  seen: Vec<u32>,
+  open: Vec<u32>,
+  /// How many steps are left before the exact way is the cheaper one.
+  budget: usize,
+}
+
+impl<'x, 'a> Survey<'x, 'a> {
+  fn prepare(self: &mut Self) -> Result<bool, AllocError> {
+    const classes = self.lifetime.len
+    const steps = self.r.steps.asSlice()
+    const uses = self.r.uses.asSlice()
+    const flows = self.r.flows.asSlice()
+    self.first = try filled<u32>(self.alloc, classes, NONE)
+    self.last = try Vec<u32>.zeroed(self.alloc, classes)
+    self.outAt = try Vec<u32>.zeroed(self.alloc, classes + 2)
+    self.seen = try Vec<u32>.zeroed(self.alloc, classes)
+    const first = self.first.asMutSlice()
+    const last = self.last.asMutSlice()
+    for (var o: u32 = 0; o + 1 < steps.len; o++) {
+      for (var u = steps[o].uses; u < steps[o + 1].uses; u++) {
+        const c = self.classOf[uses[u]]
+        if (first[c] == NONE) { first[c] = o }
+        last[c] = o
+      }
+    }
+    const at = self.outAt.asMutSlice()
+    for (var i: usize = 0; i < flows.len; i++) {
+      const to = self.classOf[flows[i].to & ~LASTING]
+      if (self.lifetime[to] != 0) { self.hasSinks = true }
+      if ((flows[i].from & IS_LOAN) == 0 && self.classOf[flows[i].from] != to) { at[self.classOf[flows[i].from] + 2] += 1 }
+    }
+    for (var i: usize = 2; i < at.len; i++) { at[i] += at[i - 1] }
+    const total = at[classes + 1]
+    try self.outs.pushRepeated(0, total)
+    const outs = self.outs.asMutSlice()
+    for (var i: usize = 0; i < flows.len; i++) {
+      if ((flows[i].from & IS_LOAN) != 0) { continue }
+      const to = self.classOf[flows[i].to & ~LASTING]
+      const from = self.classOf[flows[i].from]
+      if (from == to) { continue }
+      outs[at[from + 1]] = to
+      at[from + 1] += 1
+    }
+    const bounds = self.r.bounds.asSlice()
+    if (bounds.len > 0) {
+      self.hasSinks = true
+      self.boundOf = try filled<u32>(self.alloc, classes, NONE)
+      try self.nextBound.pushRepeated(NONE, bounds.len)
+      for (var i: u32 = 0; i < bounds.len; i++) {
+        const c = self.classOf[bounds[i].region]
+        const next = self.boundOf.asSlice()[c]
+        self.nextBound.asMutSlice()[i] = next
+        self.boundOf.asMutSlice()[c] = i
+      }
+    }
+    self.budget = (flows.len + classes) * 16 + 256
+    return .Ok(true)
+  }
+
+  /// Whether `loan` may live too short for `lifetime`, or the body around this one has to know of it.
+  fn isDoubtful(self: &Self, loan: u32, lifetime: u32, kind: BorrowDiagKind) -> Result<bool, AllocError> {
+    if (loan < self.r.loanCount) {
+      const l = &self.r.cfg.loans.asSlice()[loan]
+      return .Ok(l.isLocal || l.isStackEnv)
+    }
+    const u = &self.r.universals.asSlice()[loan - self.r.loanCount]
+    if (u.capture != NONE && u.at == 0 && kind != BorrowDiagKind.StoreEscapingLoan) { return .Ok(true) }
+    return .Ok(!try self.r.lasts(loan - self.r.loanCount, lifetime))
+  }
+
+  /// Follows `loan` from the class `start`, which gets it at the operation `at` of a block that ends before `end`.
+  /// Returns `.None` if it may reach a place that it does not outlive.
+  fn follow(self: &mut Self, loan: u32, start: u32, at: u32, end: u32) -> Result<Option<Extent>, AllocError> {
+    var extent = Extent { .from = at, .first = NONE, .last = at }
+    const mark = loan + 1
+    try self.open.push(start)
+    self.seen.asMutSlice()[start] = mark
+    while (true) {
+      const c = match self.open.pop() { .Some(c) => c, .None => { break } }
+      const last = self.outAt.asSlice()[c + 1]
+      const count = last - self.outAt.asSlice()[c]
+      if (self.budget < count + 1) { return .Ok(.None) }
+      self.budget -= count + 1
+      if (self.lifetime[c] != 0) {
+        extent.last = NONE
+        if (try self.isDoubtful(loan, self.lifetime[c] - 1, BorrowDiagKind.StoreEscapingLoan)) { return .Ok(.None) }
+      }
+      for (var b = self.boundOf.isEmpty() ? NONE : self.boundOf.asSlice()[c]; b != NONE; b = self.nextBound.asSlice()[b]) {
+        const bound = self.r.bounds.asSlice()[b]
+        if (try self.isDoubtful(loan, bound.lifetime, bound.kind)) { return .Ok(.None) }
+      }
+      const first = self.first.asSlice()[c]
+      if (first < extent.first) { extent.first = first }
+      if (first != NONE && extent.last != NONE) {
+        const used = self.last.asSlice()[c]
+        if (first <= at || used >= end) { extent.last = NONE } else if (used > extent.last) { extent.last = used }
+      }
+      for (var i = last - count; i < last; i++) {
+        const to = self.outs.asSlice()[i]
+        if (self.seen.asSlice()[to] == mark) { continue }
+        self.seen.asMutSlice()[to] = mark
+        try self.open.push(to)
+      }
+    }
+    return .Ok(.Some(extent))
+  }
+
+  /// Whether the loans certainly forbid nothing and stay where they may.
+  fn isClean(self: &mut Self, rpo: &[u32], base: &[u32]) -> Result<bool, AllocError> {
+    const cfg = self.r.cfg
+    const blocks = cfg.blocks.asSlice()
+    const loans = cfg.loans.asSlice()
+    const places = cfg.places.asSlice()
+    const steps = self.r.steps.asSlice()
+    const flows = self.r.flows.asSlice()
+    const cells = self.r.cells.asSlice()
+    for (var i: usize = 0; i < cells.len; i++) {
+      if (self.lifetime[self.classOf[cells[i].a]] != cells[i].b + 1) { return .Ok(false) }
+    }
+    var extents = try filled<Extent>(self.alloc, loans.len, { 0, NONE, 0 })
+    // The loans of a root that can be live anywhere form a list.
+    var wide = Vec<u32>.new(self.alloc)
+    var nextWide = Vec<u32>.new(self.alloc)
+    for (var i: usize = 0; i < rpo.len; i++) {
+      const start = base[rpo[i]]
+      const end = start + @cast<u32>(blocks[rpo[i]].ops.len())
+      for (var o = start; o < end; o++) {
+        for (var f = steps[o].flows; f < steps[o + 1].flows; f++) {
+          if ((flows[f].from & IS_LOAN) == 0) { continue }
+          const loan = flows[f].from & ~IS_LOAN
+          if (loan >= self.r.loanCount && !self.hasSinks) { continue }
+          const c = self.classOf[flows[f].to & ~LASTING]
+          const found = match try self.follow(loan, c, o, end) {
+            .Some(e) => e, .None => { return .Ok(false) }
+          }
+          if (loan >= self.r.loanCount || loans[loan].place == NO_PLACE) { continue }
+          extents.asMutSlice()[loan] = found
+          if (found.last != NONE) { continue }
+          if (wide.isEmpty()) {
+            wide = try filled<u32>(self.alloc, places.len, NONE)
+            nextWide = try filled<u32>(self.alloc, loans.len, NONE)
+          }
+          const root = places[loans[loan].place].rootLocal
+          const next = wide.asSlice()[root]
+          nextWide.asMutSlice()[loan] = next
+          wide.asMutSlice()[root] = loan
+        }
+      }
+    }
+    // The loans that are live at an operation, but for those that can be live anywhere.
+    var near = Vec<u32>.new(self.alloc)
+    for (var i: usize = 0; i < rpo.len; i++) {
+      const ops = blocks[rpo[i]].ops.asSlice()
+      near.truncate(0)
+      for (var k: u32 = 0; k < ops.len; k++) {
+        const o = base[rpo[i]] + k
+        const op = &ops[k]
+        const access = accessOf(cfg, op)
+        if (access.place != NO_PLACE) {
+          for (var n: usize = 0; n < near.len();) {
+            const loan = near.asSlice()[n]
+            const extent = extents.asSlice()[loan]
+            if (extent.last < o) {
+              const other = near.asSlice()[near.len() - 1]
+              near.asMutSlice()[n] = other
+              _ = near.pop()
+              continue
+            }
+            n++
+            const kind = loans[loan].kind
+            if (access.isRead && kind == LoanKind.Shared) { continue }
+            if (access.isRead && kind == LoanKind.TwoPhase && o < extent.first
+              && (op.loanId == NO_LOAN || extents.asSlice()[op.loanId].last < extent.first)) { continue }
+            if (loanCovers(places, access.place, loans[loan].place)) { return .Ok(false) }
+          }
+          var loan = wide.isEmpty() ? NONE : wide.asSlice()[places[access.place].rootLocal]
+          while (loan != NONE) {
+            if (self.budget == 0) { return .Ok(false) }
+            self.budget--
+            if (loan != op.loanId && !(access.isRead && loans[loan].kind == LoanKind.Shared) && loanCovers(places, access.place, loans[loan].place)) {
+              return .Ok(false)
+            }
+            loan = nextWide.asSlice()[loan]
+          }
+        }
+        if (op.loanId != NO_LOAN && loans[op.loanId].place != NO_PLACE && extents.asSlice()[op.loanId].last != NONE && extents.asSlice()[op.loanId].last > o) {
+          try near.push(op.loanId)
+        }
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+fn isClean<'a>(a: AllocRef, r: &mut Regions<'a>, rpo: &[u32], base: &[u32], classOf: &[u32], lifetime: &[u32]) -> Result<bool, AllocError> {
+  var survey = Survey {
+    .alloc = a, .r = r, .classOf = classOf, .lifetime = lifetime, .first = Vec<u32>.new(a), .last = Vec<u32>.new(a),
+    .boundOf = Vec<u32>.new(a), .nextBound = Vec<u32>.new(a), .hasSinks = false, .outAt = Vec<u32>.new(a), .outs = Vec<u32>.new(a),
+    .seen = Vec<u32>.new(a), .open = Vec<u32>.new(a), .budget = 0,
+  }
+  _ = try survey.prepare()
+  return survey.isClean(rpo, base)
+}
+
 fn solveRegions<'a>(a: AllocRef, r: &mut Regions<'a>, rpo: &[u32], base: &[u32]) -> Result<bool, AllocError> {
   const count = r.parent.len()
   var classOf = try Vec<u32>.zeroed(a, count)
@@ -2043,6 +2290,7 @@ fn solveRegions<'a>(a: AllocRef, r: &mut Regions<'a>, rpo: &[u32], base: &[u32])
   }
   for (var i: usize = 0; i < r.cells.len(); i++) { isPinned.asMutSlice()[classOf.asSlice()[r.cells.asSlice()[i].a]] = true }
   isPinned.asMutSlice()[classOf.asSlice()[STATIC]] = true
+  if (try isClean(a, r, rpo, base, classOf.asSlice(), lifetime.asSlice())) { return .Ok(true) }
   const classes = @cast<u32>(lifetime.len())
   const loans: usize = r.loanCount
   const words = (loans + r.universals.len() + 63) / 64
